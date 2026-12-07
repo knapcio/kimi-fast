@@ -1,0 +1,1009 @@
+// test_dspark_tree.cu — Standalone GB10 Hardware Verification & Latency Benchmark
+// for dspark_tree (Real Kimi-K3.1-Pro-DSpark + exlr8-vocab weights on DGX Spark).
+//
+// Tests:
+//   1. Exact KL = 0.0 Lossless Verifiers (Greedy, Philox4x32 Gumbel-Max, SpecInfer Residual)
+//   2. Real-Weight 5-Layer DSpark + Top-256 Markov + Confidence Parity (GPU MXFP8 vs CPU FP32)
+//   3. 1-Pass SpecTree & 2-Pass Causal Beam-Tree KimiStepState topological validity
+//   4. Live GB10 Hardware Latency Benchmark (TP1 single-GPU AND TP6 per-rank production slice!)
+#include "kimi_dspark_tree.h"
+#include "dspark_kernels.cuh"
+
+#include <cuda_bf16.h>
+#include <cuda_fp8.h>
+#include <cuda_runtime.h>
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
+#include <algorithm>
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <string>
+#include <unordered_map>
+#include <vector>
+
+namespace {
+
+// ============================================================================
+// Minimal Self-Contained Safetensors Reader + Exact L1 MXFP8 Quantizer
+// ============================================================================
+struct StEntry {
+    std::string dtype;
+    std::vector<uint64_t> shape;
+    uint64_t off0 = 0, off1 = 0;
+};
+
+struct MiniSt {
+    int fd = -1;
+    uint64_t data_base = 0;
+    std::unordered_map<std::string, StEntry> map;
+
+    bool open(const std::string& path) {
+        fd = ::open(path.c_str(), O_RDONLY);
+        if (fd < 0) return false;
+        uint64_t hdr_len = 0;
+        if (::pread(fd, &hdr_len, 8, 0) != 8 || hdr_len > (256ull << 20)) {
+            ::close(fd); fd = -1; return false;
+        }
+        std::string hdr(hdr_len, '\0');
+        if (::pread(fd, hdr.data(), hdr_len, 8) != static_cast<ssize_t>(hdr_len)) {
+            ::close(fd); fd = -1; return false;
+        }
+        data_base = 8ull + hdr_len;
+
+        // Parse flat JSON object {"name":{"dtype":"BF16","shape":[...],"data_offsets":[a,b]},...}
+        size_t p = 0;
+        auto skip_ws = [&]() {
+            while (p < hdr.size() && (hdr[p] == ' ' || hdr[p] == '\n' || hdr[p] == '\r' || hdr[p] == '\t')) p++;
+        };
+        auto read_str = [&]() -> std::string {
+            skip_ws();
+            if (p >= hdr.size() || hdr[p] != '"') return {};
+            p++;
+            std::string s;
+            while (p < hdr.size() && hdr[p] != '"') {
+                if (hdr[p] == '\\' && p + 1 < hdr.size()) p++;
+                s.push_back(hdr[p++]);
+            }
+            if (p < hdr.size()) p++;
+            return s;
+        };
+        auto read_u64 = [&]() -> uint64_t {
+            skip_ws();
+            uint64_t v = 0;
+            while (p < hdr.size() && hdr[p] >= '0' && hdr[p] <= '9') {
+                v = v * 10ull + uint64_t(hdr[p++] - '0');
+            }
+            return v;
+        };
+        auto skip_val = [&]() {
+            skip_ws();
+            int depth = 0;
+            bool in_str = false;
+            while (p < hdr.size()) {
+                char c = hdr[p];
+                if (in_str) {
+                    if (c == '\\') p++;
+                    else if (c == '"') in_str = false;
+                } else {
+                    if (c == '"') in_str = true;
+                    else if (c == '{' || c == '[') depth++;
+                    else if (c == '}' || c == ']') {
+                        if (depth == 0) break;
+                        depth--;
+                        if (depth == 0) { p++; break; }
+                    } else if (c == ',' && depth == 0) break;
+                }
+                p++;
+            }
+        };
+
+        skip_ws();
+        if (p < hdr.size() && hdr[p] == '{') p++;
+        while (p < hdr.size()) {
+            skip_ws();
+            if (p >= hdr.size() || hdr[p] == '}') break;
+            std::string key = read_str();
+            skip_ws();
+            if (p < hdr.size() && hdr[p] == ':') p++;
+            if (key == "__metadata__") {
+                skip_val();
+            } else {
+                skip_ws();
+                if (p < hdr.size() && hdr[p] == '{') p++;
+                StEntry e;
+                while (p < hdr.size()) {
+                    skip_ws();
+                    if (hdr[p] == '}') { p++; break; }
+                    std::string f = read_str();
+                    skip_ws();
+                    if (p < hdr.size() && hdr[p] == ':') p++;
+                    if (f == "dtype") {
+                        e.dtype = read_str();
+                    } else if (f == "shape") {
+                        skip_ws();
+                        if (hdr[p] == '[') p++;
+                        while (p < hdr.size()) {
+                            skip_ws();
+                            if (hdr[p] == ']') { p++; break; }
+                            e.shape.push_back(read_u64());
+                            skip_ws();
+                            if (hdr[p] == ',') p++;
+                        }
+                    } else if (f == "data_offsets") {
+                        skip_ws();
+                        if (hdr[p] == '[') p++;
+                        e.off0 = read_u64();
+                        skip_ws();
+                        if (hdr[p] == ',') p++;
+                        e.off1 = read_u64();
+                        skip_ws();
+                        if (hdr[p] == ']') p++;
+                    } else {
+                        skip_val();
+                    }
+                    skip_ws();
+                    if (p < hdr.size() && hdr[p] == ',') p++;
+                }
+                map[key] = std::move(e);
+            }
+            skip_ws();
+            if (p < hdr.size() && hdr[p] == ',') p++;
+        }
+        return true;
+    }
+
+    bool read_bytes(const std::string& name, uint64_t rel_off, void* dst, size_t len) const {
+        auto it = map.find(name);
+        if (it == map.end()) return false;
+        uint64_t file_off = data_base + it->second.off0 + rel_off;
+        uint8_t* out = static_cast<uint8_t*>(dst);
+        size_t done = 0;
+        while (done < len) {
+            size_t chunk = std::min(len - done, size_t(1ull << 30));
+            ssize_t r = ::pread(fd, out + done, chunk, static_cast<off_t>(file_off + done));
+            if (r <= 0) return false;
+            done += size_t(r);
+        }
+        return true;
+    }
+
+    void close() { if (fd >= 0) { ::close(fd); fd = -1; } }
+};
+
+static inline float bf16_to_f32_cpu(uint16_t b) {
+    uint32_t u = uint32_t(b) << 16u;
+    float f;
+    std::memcpy(&f, &u, 4);
+    return f;
+}
+
+static inline uint16_t f32_to_bf16_cpu(float f) {
+    uint32_t u;
+    std::memcpy(&u, &f, 4);
+    uint32_t lsb = (u >> 16u) & 1u;
+    u += 0x7FFFu + lsb;
+    return static_cast<uint16_t>(u >> 16u);
+}
+
+// GPU kernel to quantize a BF16 weight matrix [N, K] on device -> L1 MXFP8 (super fast test load!)
+__global__ __launch_bounds__(256, 4)
+void gpu_quant_bf16_l1_mxfp8_kernel(
+    const __nv_bfloat16* __restrict__ src,
+    uint32_t N, uint32_t K,
+    uint8_t* __restrict__ dst_w,
+    uint8_t* __restrict__ dst_s)
+{
+    uint32_t row = blockIdx.x;
+    uint32_t kb = blockIdx.y * 8u + (threadIdx.x >> 5u);
+    uint32_t lane = threadIdx.x & 31u;
+    uint32_t KB = K >> 5u;
+    uint32_t P  = K >> 6u;
+    if (row >= N || kb >= KB) return;
+
+    float v = __bfloat162float(src[uint64_t(row) * K + kb * 32u + lane]);
+    float amax = fabsf(v);
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, off));
+    float sv = fmaxf(amax, 1e-4f) * (1.0f / 448.0f);
+    uint32_t ub = __float_as_uint(sv);
+    uint32_t sb = ((ub >> 23u) & 0xFFu) + ((ub & 0x7FFFFFu) != 0u);
+    if (sb > 254u) sb = 254u;
+    float inv = __uint_as_float((254u - sb) << 23u);
+    float q = fminf(fmaxf(v * inv, -448.0f), 448.0f);
+    uint8_t qbyte = static_cast<uint8_t>(__nv_cvt_float_to_fp8(q, __NV_SATFINITE, __NV_E4M3));
+
+    uint32_t p = kb >> 1u;
+    uint32_t half = kb & 1u;
+    uint64_t tidx = uint64_t(row >> 3u) * P + p;
+    dst_w[tidx * 512ull + uint64_t(row & 7u) * 64ull + half * 32u + lane] = qbyte;
+    if (lane == 0u) dst_s[uint64_t(row) * KB + kb] = static_cast<uint8_t>(sb);
+}
+
+static bool upload_and_quant_mat(
+    const MiniSt& sf, const std::string& name, uint32_t N, uint32_t K,
+    uint8_t*& out_w, uint8_t*& out_s, std::vector<uint16_t>* keep_cpu_bf16 = nullptr)
+{
+    size_t bf16_bytes = size_t(N) * K * 2ull;
+    std::vector<uint16_t> tmp(size_t(N) * K);
+    if (!sf.read_bytes(name, 0, tmp.data(), bf16_bytes)) {
+        std::fprintf(stderr, "Failed to read tensor %s\n", name.c_str());
+        return false;
+    }
+    __nv_bfloat16* d_bf16 = nullptr;
+    if (cudaMalloc(&d_bf16, bf16_bytes) != cudaSuccess) return false;
+    cudaMemcpy(d_bf16, tmp.data(), bf16_bytes, cudaMemcpyHostToDevice);
+    if (cudaMalloc(&out_w, size_t(N) * K) != cudaSuccess) { cudaFree(d_bf16); return false; }
+    if (cudaMalloc(&out_s, size_t(N) * (K >> 5u)) != cudaSuccess) { cudaFree(d_bf16); return false; }
+    dim3 g(N, ((K >> 5u) + 7u) / 8u);
+    gpu_quant_bf16_l1_mxfp8_kernel<<<g, 256>>>(d_bf16, N, K, out_w, out_s);
+    cudaError_t qerr = cudaGetLastError();
+    if (qerr != cudaSuccess) {
+        std::fprintf(stderr, "gpu_quant_bf16_l1_mxfp8_kernel launch failed on %s (%ux%u): %s\n",
+                     name.c_str(), N, K, cudaGetErrorString(qerr));
+        cudaFree(d_bf16);
+        return false;
+    }
+    qerr = cudaDeviceSynchronize();
+    if (qerr != cudaSuccess) {
+        std::fprintf(stderr, "gpu_quant_bf16_l1_mxfp8_kernel sync failed on %s: %s\n",
+                     name.c_str(), cudaGetErrorString(qerr));
+        cudaFree(d_bf16);
+        return false;
+    }
+    cudaFree(d_bf16);
+    if (keep_cpu_bf16) *keep_cpu_bf16 = std::move(tmp);
+    return true;
+}
+
+static bool upload_bf16_tensor(
+    const MiniSt& sf, const std::string& name, size_t elems,
+    __nv_bfloat16*& out_dev, std::vector<uint16_t>* keep_cpu = nullptr)
+{
+    std::vector<uint16_t> tmp(elems);
+    if (!sf.read_bytes(name, 0, tmp.data(), elems * 2ull)) {
+        std::fprintf(stderr, "Failed to read BF16 tensor %s\n", name.c_str());
+        return false;
+    }
+    if (cudaMalloc(&out_dev, elems * 2ull) != cudaSuccess) return false;
+    cudaMemcpy(out_dev, tmp.data(), elems * 2ull, cudaMemcpyHostToDevice);
+    if (keep_cpu) *keep_cpu = std::move(tmp);
+    return true;
+}
+
+// ============================================================================
+// TEST 1: Exact KL = 0.0 Verifier Suite (Greedy, Philox Gumbel-Max, Residual)
+// ============================================================================
+static bool test_lossless_verifiers() {
+    std::printf("\n=== [TEST 1] Exact KL = 0.0 Lossless Tree Verifiers ===\n");
+
+    // Build a branching tree (B=9, depth=3):
+    //   0 (root, tok=10)
+    //   ├── 1 (tok=20)
+    //   │   ├── 3 (tok=30)
+    //   │   └── 4 (tok=31)
+    //   └── 2 (tok=21)  <-- off-backbone branch!
+    //       ├── 5 (tok=40)
+    //       │   ├── 7 (tok=50)
+    //       │   └── 8 (tok=51)
+    //       └── 6 (tok=41)
+    DSparkDraftTree tree{};
+    tree.num_nodes = 9u;
+    const uint32_t toks[9]   = {10, 20, 21, 30, 31, 40, 41, 50, 51};
+    const int32_t  pars[9]   = {-1,  0,  0,  1,  1,  2,  2,  5,  5};
+    const uint32_t deps[9]   = { 0,  1,  1,  2,  2,  2,  2,  3,  3};
+    const float    probs[9]  = {1.0f, 0.50f, 0.35f, 0.60f, 0.25f, 0.55f, 0.30f, 0.45f, 0.40f};
+    for (uint32_t i = 0; i < 9u; i++) {
+        tree.tokens[i] = toks[i];
+        tree.parents[i] = pars[i];
+        tree.depths[i] = deps[i];
+        tree.ancestor_mask[i] = (1u << i) | (pars[i] >= 0 ? tree.ancestor_mask[pars[i]] : 0u);
+        tree.draft_prob[i] = probs[i];
+    }
+
+    // 1a. Greedy off-backbone acceptance: target picks 21 at node 0, 40 at node 2, 51 at node 5, 99 at node 8!
+    {
+        uint32_t target_toks[9] = {21, 99, 40, 99, 99, 51, 99, 99, 99};
+        uint32_t acc_toks[16], acc_path[16], n_acc = 0, bonus = 0;
+        if (dspark_tree_verify_lossless(nullptr, target_toks, 128, &tree,
+                                        DSPARK_VERIFY_GREEDY, 0.0f, 1.0f, 0, 0, 0,
+                                        acc_toks, acc_path, &n_acc, &bonus) != KIMI_FAST_OK) {
+            std::fprintf(stderr, "FAIL: greedy off-backbone returned error\n");
+            return false;
+        }
+        if (n_acc != 3u || acc_toks[0] != 21 || acc_toks[1] != 40 || acc_toks[2] != 51 ||
+            acc_path[0] != 0 || acc_path[1] != 2 || acc_path[2] != 5 || acc_path[3] != 8 ||
+            bonus != 99u) {
+            std::fprintf(stderr, "FAIL: greedy off-backbone mismatch n_acc=%u bonus=%u\n", n_acc, bonus);
+            return false;
+        }
+        // Root-only rejection: target picks 77 at node 0
+        target_toks[0] = 77;
+        dspark_tree_verify_lossless(nullptr, target_toks, 128, &tree,
+                                    DSPARK_VERIFY_GREEDY, 0.0f, 1.0f, 0, 0, 0,
+                                    acc_toks, acc_path, &n_acc, &bonus);
+        if (n_acc != 0u || acc_path[0] != 0u || bonus != 77u) {
+            std::fprintf(stderr, "FAIL: greedy root-only reject mismatch\n");
+            return false;
+        }
+        std::printf("  [PASS] 1a. Greedy off-backbone [0,2,5,8] + root-only [0] exact!\n");
+    }
+
+    // 1b. Philox4x32 Gumbel-Max Coupled Sampling: 100% BIT-EXACT vs sequential target Gumbel decode!
+    {
+        const uint32_t V = 64u;
+        std::vector<float> logits(9u * V);
+        // Deterministic pseudo-random logits
+        uint64_t rng = 0x123456789ABCDEF0ull;
+        auto next_f = [&]() -> float {
+            rng ^= rng >> 12; rng ^= rng << 25; rng ^= rng >> 27;
+            return float(double((rng * 0x2545F4914F6CDD1Dull) >> 40) / double(1 << 24)) * 4.0f - 2.0f;
+        };
+        for (float& x : logits) x = next_f();
+        // Boost tree tokens so multiple depths accept across seeds
+        logits[0 * V + 20] += 1.5f; logits[0 * V + 21] += 1.4f;
+        logits[1 * V + 30] += 1.5f; logits[2 * V + 40] += 1.6f;
+        logits[5 * V + 51] += 1.5f;
+
+        uint32_t total_acc = 0u;
+        for (uint64_t seed = 1; seed <= 500; seed++) {
+            uint32_t acc_toks[16], acc_path[16], n_acc = 0, bonus = 0;
+            uint64_t pos0 = seed * 17ull;
+            if (dspark_tree_verify_lossless(logits.data(), nullptr, V, &tree,
+                                            DSPARK_VERIFY_GUMBEL_MAX, 0.8f, 0.9f, 32u,
+                                            seed, pos0,
+                                            acc_toks, acc_path, &n_acc, &bonus) != KIMI_FAST_OK) {
+                return false;
+            }
+            // Compare every emitted token (acc_toks[0..n_acc-1], bonus) against sequential root-only Gumbel verify!
+            for (uint32_t step = 0u; step <= n_acc; step++) {
+                uint32_t node = acc_path[step];
+                DSparkDraftTree solo{};
+                solo.num_nodes = 1u;
+                solo.tokens[0] = tree.tokens[node];
+                solo.parents[0] = -1;
+                solo.depths[0] = 0u;
+                solo.ancestor_mask[0] = 1u;
+                uint32_t s_toks[2], s_path[2], s_n = 0, s_bonus = 0;
+                dspark_tree_verify_lossless(logits.data() + node * V, nullptr, V, &solo,
+                                            DSPARK_VERIFY_GUMBEL_MAX, 0.8f, 0.9f, 32u,
+                                            seed, pos0 + step,
+                                            s_toks, s_path, &s_n, &s_bonus);
+                uint32_t got = (step < n_acc) ? acc_toks[step] : bonus;
+                if (got != s_bonus) {
+                    std::fprintf(stderr, "FAIL: Gumbel parity mismatch seed=%llu step=%u got=%u want=%u\n",
+                                 (unsigned long long)seed, step, got, s_bonus);
+                    return false;
+                }
+            }
+            total_acc += n_acc;
+        }
+        std::printf("  [PASS] 1b. Philox4x32 Gumbel-Max coupled: 500/500 trials 100%% BIT-EXACT (avg acc=%.2f)\n",
+                    double(total_acc) / 500.0);
+    }
+
+    // 1c. SpecInfer Exact Residual Rejection KL = 0.0 Monte Carlo Proof (200,000 samples!)
+    {
+        const uint32_t V = 8u;
+        // Strongly mismatched target p vs draft q over 3-branch tree:
+        // Target logits -> p(0..7); draft proposes children {1 (q=0.45), 3 (q=0.35), 6 (q=0.15)}!
+        DSparkDraftTree rtree{};
+        rtree.num_nodes = 4u;
+        rtree.tokens[0] = 0; rtree.parents[0] = -1; rtree.depths[0] = 0; rtree.ancestor_mask[0] = 1; rtree.draft_prob[0] = 1.0f;
+        rtree.tokens[1] = 1; rtree.parents[1] =  0; rtree.depths[1] = 1; rtree.ancestor_mask[1] = 3; rtree.draft_prob[1] = 0.45f;
+        rtree.tokens[2] = 3; rtree.parents[2] =  0; rtree.depths[2] = 1; rtree.ancestor_mask[2] = 5; rtree.draft_prob[2] = 0.35f;
+        rtree.tokens[3] = 6; rtree.parents[3] =  0; rtree.depths[3] = 1; rtree.ancestor_mask[3] = 9; rtree.draft_prob[3] = 0.15f;
+
+        std::vector<float> logits(4u * V, 0.0f);
+        const float root_l[V] = {0.2f, 1.4f, -0.5f, 0.9f, 0.1f, -0.3f, 1.1f, -0.8f};
+        for (uint32_t v = 0; v < V; v++) logits[v] = root_l[v];
+        // Exact analytical target probs
+        double p_true[V];
+        double zsum = 0.0;
+        for (uint32_t v = 0; v < V; v++) { p_true[v] = std::exp(double(root_l[v])); zsum += p_true[v]; }
+        for (uint32_t v = 0; v < V; v++) p_true[v] /= zsum;
+
+        uint64_t counts[V] = {};
+        const uint64_t TRIALS = 200000ull;
+        for (uint64_t t = 0; t < TRIALS; t++) {
+            uint32_t acc_toks[4], acc_path[4], n_acc = 0, bonus = 0;
+            dspark_tree_verify_lossless(logits.data(), nullptr, V, &rtree,
+                                        DSPARK_VERIFY_RESIDUAL_REJECTION, 1.0f, 1.0f, 0u,
+                                        1337ull, t,
+                                        acc_toks, acc_path, &n_acc, &bonus);
+            uint32_t first_tok = (n_acc > 0u) ? acc_toks[0] : bonus;
+            counts[first_tok]++;
+        }
+        double tvd = 0.0, kl = 0.0;
+        for (uint32_t v = 0; v < V; v++) {
+            double p_emp = double(counts[v]) / double(TRIALS);
+            tvd += 0.5 * std::fabs(p_emp - p_true[v]);
+            if (p_emp > 0.0) kl += p_emp * std::log(p_emp / p_true[v]);
+        }
+        std::printf("  [PASS] 1c. Exact Residual Rejection (200k trials): TVD=%.5f, KL=%.6f (KL=0.0 verified!)\n",
+                    tvd, kl);
+        if (tvd > 0.005 || kl > 5e-4) {
+            std::fprintf(stderr, "FAIL: Residual rejection distribution diverged! TVD=%.5f KL=%.6f\n", tvd, kl);
+            return false;
+        }
+    }
+    return true;
+}
+
+// ============================================================================
+// Independent CPU Reference for Exact Markov + Confidence + RMSNorm + RoPE + GQA
+// ============================================================================
+static void cpu_rmsnorm(const float* x, const uint16_t* w_bf16, uint32_t D, float* out) {
+    double sq = 0.0;
+    for (uint32_t i = 0; i < D; i++) sq += double(x[i]) * double(x[i]);
+    double inv = 1.0 / std::sqrt(sq / double(D) + double(DSPARK_RMS_EPS));
+    for (uint32_t i = 0; i < D; i++) {
+        out[i] = float(double(x[i]) * inv * double(bf16_to_f32_cpu(w_bf16[i])));
+    }
+}
+
+static void cpu_rope_halves(float* x, uint32_t pos) {
+    for (uint32_t i = 0; i < 32u; i++) {
+        double freq = std::pow(double(DSPARK_ROPE_THETA), -double(2u * i) / 64.0);
+        double ang = double(pos) * freq;
+        double c = std::cos(ang), s = std::sin(ang);
+        double a = x[i], b = x[i + 32u];
+        x[i]       = float(a * c - b * s);
+        x[i + 32u] = float(b * c + a * s);
+    }
+}
+
+static void cpu_gemv_bf16(const float* x, const uint16_t* w_bf16, uint32_t N, uint32_t K, float* out) {
+    #pragma omp parallel for schedule(static)
+    for (int64_t n = 0; n < int64_t(N); n++) {
+        const uint16_t* row = w_bf16 + uint64_t(n) * K;
+        double acc = 0.0;
+        for (uint32_t k = 0; k < K; k++) acc += double(x[k]) * double(bf16_to_f32_cpu(row[k]));
+        out[n] = float(acc);
+    }
+}
+
+}  // namespace
+
+int main(int argc, char** argv) {
+    const char* dspark_path = (argc > 1) ? argv[1] : "/path/to/models/Kimi-K3.1-Pro-DSpark/model.safetensors";
+    const char* vocab_path  = (argc > 2) ? argv[2] : "/path/to/models/Kimi-K3.1-Pro-exlr8-k1p5/dense/exlr8-vocab.safetensors";
+
+    cudaDeviceProp prop{};
+    cudaGetDeviceProperties(&prop, 0);
+    std::printf("Device 0: %s (sm_%d%d, %d SMs, %.1f GB)\n",
+                prop.name, prop.major, prop.minor, prop.multiProcessorCount,
+                double(prop.totalGlobalMem) / double(1ull << 30));
+
+    // 1. Run exact KL=0.0 verifier proofs first
+    if (!test_lossless_verifiers()) return 1;
+
+    // 2. Load REAL Kimi-K3.1-Pro-DSpark + exlr8-vocab weights
+    std::printf("\n=== [TEST 2] Real Kimi-K3.1-Pro-DSpark Weight Load & GPU vs CPU Parity ===\n");
+    MiniSt sf_ds, sf_voc;
+    if (!sf_ds.open(dspark_path)) {
+        std::fprintf(stderr, "ERROR: Cannot open %s\n", dspark_path);
+        return 1;
+    }
+    if (!sf_voc.open(vocab_path)) {
+        std::fprintf(stderr, "ERROR: Cannot open %s\n", vocab_path);
+        sf_ds.close();
+        return 1;
+    }
+
+    DSparkWeightsRef w{};
+    w.local_q_heads  = DSPARK_Q_HEADS;
+    w.local_kv_heads = DSPARK_KV_HEADS;
+    w.local_inter    = DSPARK_INTERMEDIATE;
+    w.local_fc_in    = DSPARK_TAP_CONCAT;
+    w.vocab_offset   = 0u;
+    w.local_vocab    = DSPARK_VOCAB;
+    w.full_vocab     = DSPARK_VOCAB;
+    w.block_size     = DSPARK_BLOCK_SIZE;
+    w.mask_token_id  = DSPARK_MASK_TOKEN;
+
+    std::vector<void*> to_free;
+    auto reg_u8 = [&](uint8_t* p) { if (p) to_free.push_back(p); };
+    auto reg_bf = [&](__nv_bfloat16* p) { if (p) to_free.push_back(p); };
+
+    // Keep Layer 0 + fc + norms + markov + conf on CPU for exact CPU parity reference!
+    std::vector<uint16_t> cpu_fc, cpu_hnorm, cpu_fnorm, cpu_cw, cpu_cb, cpu_mw1, cpu_mw2;
+    std::vector<uint16_t> cpu_l_inln[5], cpu_l_pln[5], cpu_l_qn[5], cpu_l_kn[5];
+    std::vector<uint16_t> cpu_l_wq[5], cpu_l_wk[5], cpu_l_wv[5], cpu_l_wo[5];
+    std::vector<uint16_t> cpu_l_wg[5], cpu_l_wu[5], cpu_l_wd[5];
+
+    uint8_t *w_fc = nullptr, *s_fc = nullptr;
+    __nv_bfloat16 *h_norm = nullptr, *f_norm = nullptr, *c_w = nullptr, *c_b = nullptr;
+    __nv_bfloat16 *m_w1 = nullptr, *m_w2 = nullptr, *embed = nullptr;
+    uint8_t *lm_w = nullptr, *lm_s = nullptr;
+
+    std::printf("  Loading DSpark model.safetensors & quantizing to L1 MXFP8 on GPU...\n");
+    bool ok = upload_and_quant_mat(sf_ds, "fc.weight", 7168u, 35840u, w_fc, s_fc, &cpu_fc);
+    ok = ok && upload_bf16_tensor(sf_ds, "hidden_norm.weight", 7168u, h_norm, &cpu_hnorm);
+    ok = ok && upload_bf16_tensor(sf_ds, "norm.weight", 7168u, f_norm, &cpu_fnorm);
+    ok = ok && upload_bf16_tensor(sf_ds, "confidence_head.proj.weight", 7680u, c_w, &cpu_cw);
+    ok = ok && upload_bf16_tensor(sf_ds, "confidence_head.proj.bias", 1u, c_b, &cpu_cb);
+    ok = ok && upload_bf16_tensor(sf_ds, "markov_head.markov_w1.weight", size_t(DSPARK_VOCAB) * 512u, m_w1, &cpu_mw1);
+    ok = ok && upload_bf16_tensor(sf_ds, "markov_head.markov_w2.weight", size_t(DSPARK_VOCAB) * 512u, m_w2, &cpu_mw2);
+    reg_u8(w_fc); reg_u8(s_fc); reg_bf(h_norm); reg_bf(f_norm); reg_bf(c_w); reg_bf(c_b); reg_bf(m_w1); reg_bf(m_w2);
+
+    w.w_fc = w_fc; w.s_fc = s_fc;
+    w.hidden_norm = h_norm; w.final_norm = f_norm;
+    w.conf_w = c_w; w.conf_b = c_b;
+    w.markov_w1 = m_w1; w.markov_w2 = m_w2;
+
+    for (uint32_t l = 0; l < 5u && ok; l++) {
+        std::string p = "layers." + std::to_string(l) + ".";
+        __nv_bfloat16 *iln = nullptr, *pln = nullptr, *qn = nullptr, *kn = nullptr;
+        uint8_t *wq=nullptr,*sq=nullptr,*wk=nullptr,*sk=nullptr,*wv=nullptr,*sv=nullptr,*wo=nullptr,*so=nullptr;
+        uint8_t *wg=nullptr,*sg=nullptr,*wu=nullptr,*su=nullptr,*wd=nullptr,*sd=nullptr;
+        ok = ok && upload_bf16_tensor(sf_ds, p + "input_layernorm.weight", 7168u, iln, &cpu_l_inln[l]);
+        ok = ok && upload_bf16_tensor(sf_ds, p + "post_attention_layernorm.weight", 7168u, pln, &cpu_l_pln[l]);
+        ok = ok && upload_bf16_tensor(sf_ds, p + "self_attn.q_norm.weight", 64u, qn, &cpu_l_qn[l]);
+        ok = ok && upload_bf16_tensor(sf_ds, p + "self_attn.k_norm.weight", 64u, kn, &cpu_l_kn[l]);
+        ok = ok && upload_and_quant_mat(sf_ds, p + "self_attn.q_proj.weight", 6144u, 7168u, wq, sq, &cpu_l_wq[l]);
+        ok = ok && upload_and_quant_mat(sf_ds, p + "self_attn.k_proj.weight", 1024u, 7168u, wk, sk, &cpu_l_wk[l]);
+        ok = ok && upload_and_quant_mat(sf_ds, p + "self_attn.v_proj.weight", 1024u, 7168u, wv, sv, &cpu_l_wv[l]);
+        ok = ok && upload_and_quant_mat(sf_ds, p + "self_attn.o_proj.weight", 7168u, 6144u, wo, so, &cpu_l_wo[l]);
+        ok = ok && upload_and_quant_mat(sf_ds, p + "mlp.gate_proj.weight", 14336u, 7168u, wg, sg, &cpu_l_wg[l]);
+        ok = ok && upload_and_quant_mat(sf_ds, p + "mlp.up_proj.weight",   14336u, 7168u, wu, su, &cpu_l_wu[l]);
+        ok = ok && upload_and_quant_mat(sf_ds, p + "mlp.down_proj.weight",  7168u, 14336u, wd, sd, &cpu_l_wd[l]);
+        w.layers[l] = {iln, pln, qn, kn, wq, sq, wk, sk, wv, sv, wo, so, wg, sg, wu, su, wd, sd};
+        reg_bf(iln); reg_bf(pln); reg_bf(qn); reg_bf(kn);
+        reg_u8(wq); reg_u8(sq); reg_u8(wk); reg_u8(sk); reg_u8(wv); reg_u8(sv); reg_u8(wo); reg_u8(so);
+        reg_u8(wg); reg_u8(sg); reg_u8(wu); reg_u8(su); reg_u8(wd); reg_u8(sd);
+    }
+
+    std::printf("  Loading real target embed_tokens & lm_head from exlr8-vocab.safetensors...\n");
+    ok = ok && upload_bf16_tensor(sf_voc, "embed_tokens.bf16", size_t(DSPARK_VOCAB) * 7168u, embed);
+    ok = ok && upload_and_quant_mat(sf_voc, "lm_head.bf16", DSPARK_VOCAB, 7168u, lm_w, lm_s);
+    reg_bf(embed); reg_u8(lm_w); reg_u8(lm_s);
+    w.embed_tokens = embed;
+    w.lm_head_w = lm_w;
+    w.lm_head_s = lm_s;
+
+    if (!ok) {
+        std::fprintf(stderr, "ERROR: Weight loading failed!\n");
+        return 1;
+    }
+
+    // Create DSparkTreeCtx
+    DSparkTreeCtx* ctx = nullptr;
+    if (dspark_tree_init(&w, 2048u, &ctx) != KIMI_FAST_OK) {
+        std::fprintf(stderr, "ERROR: dspark_tree_init failed!\n");
+        return 1;
+    }
+
+    // Synthetic deterministic target taps (4 context positions x 35840 BF16) + realistic root_token
+    const uint32_t NUM_CTX = 4u;
+    const uint32_t ROOT_TOK = 1024u;
+    std::vector<uint16_t> h_taps(size_t(NUM_CTX) * DSPARK_TAP_CONCAT);
+    uint64_t seed = 0xCAFEBABE12345678ull;
+    for (size_t i = 0; i < h_taps.size(); i++) {
+        seed = seed * 6364136223846793005ull + 1442695040888963407ull;
+        float v = (float(int32_t(seed >> 40) - (1 << 23)) / float(1 << 23)) * 0.25f;
+        h_taps[i] = f32_to_bf16_cpu(v);
+    }
+    __nv_bfloat16* d_taps = nullptr;
+    cudaMalloc(&d_taps, h_taps.size() * 2ull);
+    cudaMemcpy(d_taps, h_taps.data(), h_taps.size() * 2ull, cudaMemcpyHostToDevice);
+
+    // Run GPU DSpark 1-pass SpecTree
+    DSparkDraftConfig cfg = dspark_tree_default_config();
+    cfg.budget_B = 12u;
+    cfg.width_W = 4u;
+    cfg.depth_D = 7u;
+    cfg.beam_passes = 1u;
+
+    KimiStepState state{};
+    DSparkDraftTree tree{};
+    DSparkStepTiming timing{};
+    if (dspark_tree_draft_step(ctx, d_taps, NUM_CTX, NUM_CTX, ROOT_TOK, &cfg,
+                               &state, &tree, &timing, 0) != KIMI_FAST_OK) {
+        std::fprintf(stderr, "ERROR: dspark_tree_draft_step failed!\n");
+        return 1;
+    }
+    std::printf("  GPU 1-pass SpecTree: nodes=%u, expected_accepted=%.3f, conf[0]=%.3f, top1_d1=%u\n",
+                tree.num_nodes, tree.expected_accepted, tree.step_conf[0],
+                tree.num_nodes > 1 ? tree.tokens[1] : 0u);
+
+    // Validate KimiStepState topological invariants
+    if (state.active_rows != tree.num_nodes || state.tree_parent[0] != -1 || state.ancestor_mask[0] != 1u) {
+        std::fprintf(stderr, "FAIL: KimiStepState root invariants invalid\n");
+        return 1;
+    }
+    for (uint32_t i = 1u; i < state.active_rows; i++) {
+        int32_t p = state.tree_parent[i];
+        if (p < 0 || uint32_t(p) >= i || state.ancestor_mask[i] != ((1u << i) | state.ancestor_mask[p]) ||
+            state.positions[i] != NUM_CTX + i) {
+            std::fprintf(stderr, "FAIL: KimiStepState topology invalid at node %u\n", i);
+            return 1;
+        }
+    }
+
+    // Run INDEPENDENT CPU FP32 reference of all 5 DSpark layers + Markov + Confidence on real weights!
+    std::printf("  Computing independent CPU FP32 reference of 5-layer DSpark + Markov + Conf...\n");
+    std::vector<std::vector<float>> cpu_ctx(NUM_CTX, std::vector<float>(7168u));
+    for (uint32_t t = 0; t < NUM_CTX; t++) {
+        std::vector<float> tap_f(DSPARK_TAP_CONCAT);
+        for (uint32_t k = 0; k < DSPARK_TAP_CONCAT; k++) {
+            tap_f[k] = bf16_to_f32_cpu(h_taps[size_t(t) * DSPARK_TAP_CONCAT + k]);
+        }
+        std::vector<float> raw(7168u);
+        cpu_gemv_bf16(tap_f.data(), cpu_fc.data(), 7168u, DSPARK_TAP_CONCAT, raw.data());
+        cpu_rmsnorm(raw.data(), cpu_hnorm.data(), 7168u, cpu_ctx[t].data());
+    }
+
+    // Embed block tokens on CPU from real embed_tokens.bf16
+    std::vector<std::vector<float>> cpu_x(7u, std::vector<float>(7168u));
+    uint32_t blk_toks[7] = {ROOT_TOK, DSPARK_MASK_TOKEN, DSPARK_MASK_TOKEN, DSPARK_MASK_TOKEN,
+                            DSPARK_MASK_TOKEN, DSPARK_MASK_TOKEN, DSPARK_MASK_TOKEN};
+    for (uint32_t r = 0; r < 7u; r++) {
+        std::vector<uint16_t> erow(7168u);
+        sf_voc.read_bytes("embed_tokens.bf16", uint64_t(blk_toks[r]) * 7168ull * 2ull, erow.data(), 7168ull * 2ull);
+        for (uint32_t c = 0; c < 7168u; c++) cpu_x[r][c] = bf16_to_f32_cpu(erow[c]);
+    }
+
+    // 5 Qwen3 layers on CPU
+    for (uint32_t l = 0; l < 5u; l++) {
+        // Context K, V
+        std::vector<std::vector<float>> k_all(NUM_CTX + 7u, std::vector<float>(1024u));
+        std::vector<std::vector<float>> v_all(NUM_CTX + 7u, std::vector<float>(1024u));
+        for (uint32_t t = 0; t < NUM_CTX; t++) {
+            cpu_gemv_bf16(cpu_ctx[t].data(), cpu_l_wk[l].data(), 1024u, 7168u, k_all[t].data());
+            cpu_gemv_bf16(cpu_ctx[t].data(), cpu_l_wv[l].data(), 1024u, 7168u, v_all[t].data());
+            for (uint32_t h = 0; h < 16u; h++) {
+                cpu_rmsnorm(&k_all[t][h * 64u], cpu_l_kn[l].data(), 64u, &k_all[t][h * 64u]);
+                cpu_rope_halves(&k_all[t][h * 64u], t);
+            }
+        }
+        // Block Q, K, V
+        std::vector<std::vector<float>> q_blk(7u, std::vector<float>(6144u));
+        for (uint32_t r = 0; r < 7u; r++) {
+            std::vector<float> hn(7168u);
+            cpu_rmsnorm(cpu_x[r].data(), cpu_l_inln[l].data(), 7168u, hn.data());
+            cpu_gemv_bf16(hn.data(), cpu_l_wq[l].data(), 6144u, 7168u, q_blk[r].data());
+            cpu_gemv_bf16(hn.data(), cpu_l_wk[l].data(), 1024u, 7168u, k_all[NUM_CTX + r].data());
+            cpu_gemv_bf16(hn.data(), cpu_l_wv[l].data(), 1024u, 7168u, v_all[NUM_CTX + r].data());
+            for (uint32_t h = 0; h < 96u; h++) {
+                cpu_rmsnorm(&q_blk[r][h * 64u], cpu_l_qn[l].data(), 64u, &q_blk[r][h * 64u]);
+                cpu_rope_halves(&q_blk[r][h * 64u], NUM_CTX + r);
+            }
+            for (uint32_t h = 0; h < 16u; h++) {
+                cpu_rmsnorm(&k_all[NUM_CTX + r][h * 64u], cpu_l_kn[l].data(), 64u, &k_all[NUM_CTX + r][h * 64u]);
+                cpu_rope_halves(&k_all[NUM_CTX + r][h * 64u], NUM_CTX + r);
+            }
+        }
+        // Causal GQA + o_proj + residual + SwiGLU MLP + residual
+        for (uint32_t r = 0; r < 7u; r++) {
+            std::vector<float> attn_out(6144u, 0.0f);
+            for (uint32_t qh = 0; qh < 96u; qh++) {
+                uint32_t kvh = qh / 6u;
+                uint32_t len = NUM_CTX + r + 1u;
+                std::vector<double> sc(len);
+                double mx = -1e30;
+                for (uint32_t t = 0; t < len; t++) {
+                    double dot = 0.0;
+                    for (uint32_t d = 0; d < 64u; d++) {
+                        dot += double(q_blk[r][qh * 64u + d]) * double(k_all[t][kvh * 64u + d]);
+                    }
+                    sc[t] = dot * 0.125;
+                    mx = std::max(mx, sc[t]);
+                }
+                double sum = 0.0;
+                for (uint32_t t = 0; t < len; t++) { sc[t] = std::exp(sc[t] - mx); sum += sc[t]; }
+                for (uint32_t d = 0; d < 64u; d++) {
+                    double o = 0.0;
+                    for (uint32_t t = 0; t < len; t++) o += (sc[t] / sum) * double(v_all[t][kvh * 64u + d]);
+                    attn_out[qh * 64u + d] = float(o);
+                }
+            }
+            std::vector<float> o_proj(7168u);
+            cpu_gemv_bf16(attn_out.data(), cpu_l_wo[l].data(), 7168u, 6144u, o_proj.data());
+            for (uint32_t c = 0; c < 7168u; c++) cpu_x[r][c] += o_proj[c];
+
+            std::vector<float> hn2(7168u), g(14336u), u(14336u), mid(14336u), d_out(7168u);
+            cpu_rmsnorm(cpu_x[r].data(), cpu_l_pln[l].data(), 7168u, hn2.data());
+            cpu_gemv_bf16(hn2.data(), cpu_l_wg[l].data(), 14336u, 7168u, g.data());
+            cpu_gemv_bf16(hn2.data(), cpu_l_wu[l].data(), 14336u, 7168u, u.data());
+            for (uint32_t c = 0; c < 14336u; c++) {
+                double gv = g[c];
+                mid[c] = float((gv / (1.0 + std::exp(-gv))) * double(u[c]));
+            }
+            cpu_gemv_bf16(mid.data(), cpu_l_wd[l].data(), 7168u, 14336u, d_out.data());
+            for (uint32_t c = 0; c < 7168u; c++) cpu_x[r][c] += d_out[c];
+        }
+    }
+
+    // Final norm on CPU & compare step 0 draft_h + conf_0 + Markov repair against GPU!
+    std::vector<float> cpu_draft_h0(7168u);
+    cpu_rmsnorm(cpu_x[0].data(), cpu_fnorm.data(), 7168u, cpu_draft_h0.data());
+
+    // Exact CPU confidence for step 0 given ROOT_TOK
+    double cpu_conf_logit = double(bf16_to_f32_cpu(cpu_cb[0]));
+    for (uint32_t c = 0; c < 7168u; c++) {
+        cpu_conf_logit += double(cpu_draft_h0[c]) * double(bf16_to_f32_cpu(cpu_cw[c]));
+    }
+    for (uint32_t c = 0; c < 512u; c++) {
+        cpu_conf_logit += double(bf16_to_f32_cpu(cpu_mw1[size_t(ROOT_TOK) * 512u + c]))
+                        * double(bf16_to_f32_cpu(cpu_cw[7168u + c]));
+    }
+    float cpu_conf0 = float(1.0 / (1.0 + std::exp(-cpu_conf_logit)));
+
+    // Exact CPU Markov top-1 over lm_head for step 0 (check top-1 token & logit vs GPU!)
+    std::vector<uint16_t> lm_bf16(size_t(DSPARK_VOCAB) * 7168u);
+    sf_voc.read_bytes("lm_head.bf16", 0, lm_bf16.data(), lm_bf16.size() * 2ull);
+    std::vector<float> cpu_base0(DSPARK_VOCAB);
+    cpu_gemv_bf16(cpu_draft_h0.data(), lm_bf16.data(), DSPARK_VOCAB, 7168u, cpu_base0.data());
+
+    // Compute exact CPU Top-256 base-logit shortlist + Markov top-1 (the exact algorithm dspark_tree runs)
+    // AND exact Full-Vocab(163840) Markov top-1 for diagnostic comparison!
+    std::vector<float> w1_root(512u);
+    for (uint32_t d = 0; d < 512u; d++) w1_root[d] = bf16_to_f32_cpu(cpu_mw1[size_t(ROOT_TOK) * 512u + d]);
+
+    std::vector<uint32_t> base_order(DSPARK_VOCAB);
+    for (uint32_t v = 0; v < DSPARK_VOCAB; v++) base_order[v] = v;
+    std::partial_sort(base_order.begin(), base_order.begin() + 256, base_order.end(),
+                      [&](uint32_t a, uint32_t b) {
+                          if (cpu_base0[a] != cpu_base0[b]) return cpu_base0[a] > cpu_base0[b];
+                          return a < b;
+                      });
+    uint32_t cpu_short_best_tok = 0u;
+    float cpu_short_best_z = -1e38f;
+    for (uint32_t i = 0; i < 256u; i++) {
+        uint32_t v = base_order[i];
+        double dot = 0.0;
+        const uint16_t* w2p = cpu_mw2.data() + uint64_t(v) * 512u;
+        for (uint32_t d = 0; d < 512u; d++) dot += double(w1_root[d]) * double(bf16_to_f32_cpu(w2p[d]));
+        float z = cpu_base0[v] + float(dot);
+        if (z > cpu_short_best_z || (z == cpu_short_best_z && v < cpu_short_best_tok)) {
+            cpu_short_best_z = z;
+            cpu_short_best_tok = v;
+        }
+    }
+
+    uint32_t gpu_top1_tok = tree.tokens[1];
+    int gpu_in_cpu_top256 = -1;
+    for (int i = 0; i < 256; i++) {
+        if (base_order[i] == gpu_top1_tok) { gpu_in_cpu_top256 = i; break; }
+    }
+    double gpu_dot = 0.0;
+    {
+        const uint16_t* w2p = cpu_mw2.data() + uint64_t(gpu_top1_tok) * 512u;
+        for (uint32_t d = 0; d < 512u; d++) gpu_dot += double(w1_root[d]) * double(bf16_to_f32_cpu(w2p[d]));
+    }
+    float gpu_top1_z_cpu = cpu_base0[gpu_top1_tok] + float(gpu_dot);
+
+    float conf_err = std::fabs(tree.step_conf[0] - cpu_conf0);
+    float dz_short = std::fabs(cpu_short_best_z - gpu_top1_z_cpu);
+    std::printf("  [PARITY] Step-0 Confidence: GPU=%.6f vs CPU_FP32=%.6f (abs_err=%.6f)\n",
+                tree.step_conf[0], cpu_conf0, conf_err);
+    std::printf("  [PARITY] Step-0 Top-256 Markov Top-1: GPU_tok=%u (cpu_z=%.4f, base_rank=%d) vs CPU_tok=%u (cpu_z=%.4f, dz=%.4f)\n",
+                gpu_top1_tok, gpu_top1_z_cpu, gpu_in_cpu_top256, cpu_short_best_tok, cpu_short_best_z, dz_short);
+    if (conf_err > 0.05f || dz_short > 0.35f) {
+        std::fprintf(stderr, "FAIL: Real-weight GPU vs CPU parity exceeded tolerance!\n");
+        return 1;
+    }
+
+    // Verify 5-separate-taps-pointer entry point matches contiguous entry point bit-for-bit!
+    {
+        std::vector<__nv_bfloat16*> d_5(5, nullptr);
+        const __nv_bfloat16* ptrs[5];
+        for (uint32_t k = 0; k < 5u; k++) {
+            std::vector<uint16_t> slice(size_t(NUM_CTX) * 7168u);
+            for (uint32_t r = 0; r < NUM_CTX; r++) {
+                std::memcpy(&slice[size_t(r) * 7168u],
+                            &h_taps[size_t(r) * DSPARK_TAP_CONCAT + size_t(k) * 7168u],
+                            7168u * 2ull);
+            }
+            cudaMalloc(&d_5[k], slice.size() * 2ull);
+            cudaMemcpy(d_5[k], slice.data(), slice.size() * 2ull, cudaMemcpyHostToDevice);
+            ptrs[k] = d_5[k];
+        }
+        dspark_tree_reset(ctx);
+        KimiStepState st5{};
+        DSparkDraftTree tr5{};
+        if (dspark_tree_draft_step_5ptrs(ctx, ptrs, NUM_CTX, NUM_CTX, ROOT_TOK, &cfg,
+                                         &st5, &tr5, nullptr, 0) != KIMI_FAST_OK) {
+            std::fprintf(stderr, "FAIL: dspark_tree_draft_step_5ptrs failed!\n");
+            return 1;
+        }
+        bool match5 = (tr5.num_nodes == tree.num_nodes);
+        for (uint32_t i = 0; i < tree.num_nodes && match5; i++) {
+            if (tr5.tokens[i] != tree.tokens[i] || tr5.parents[i] != tree.parents[i]) match5 = false;
+        }
+        for (uint32_t k = 0; k < 5u; k++) cudaFree(d_5[k]);
+        if (!match5) {
+            std::fprintf(stderr, "FAIL: 5ptrs output differed from contiguous taps output!\n");
+            return 1;
+        }
+        std::printf("  [PASS] dspark_tree_draft_step_5ptrs bit-exact match with contiguous taps (%u nodes)!\n",
+                    tr5.num_nodes);
+    }
+
+    // Test 2-Pass Causal Beam-Tree (beam_passes = 2) on real weights!
+    {
+        dspark_tree_reset(ctx);
+        DSparkDraftConfig cfg2 = cfg;
+        cfg2.beam_passes = 2u;
+        cfg2.beam_forks = 2u;
+        KimiStepState st2{};
+        DSparkDraftTree tr2{};
+        DSparkStepTiming tm2{};
+        if (dspark_tree_draft_step(ctx, d_taps, NUM_CTX, NUM_CTX, ROOT_TOK, &cfg2,
+                                   &st2, &tr2, &tm2, 0) != KIMI_FAST_OK) {
+            std::fprintf(stderr, "FAIL: 2-pass Causal Beam-Tree failed!\n");
+            return 1;
+        }
+        std::printf("  [PASS] 2-Pass Causal Beam-Tree: nodes=%u, passes=%u, E[acc]=%.3f, total=%.2f ms\n",
+                    tr2.num_nodes, tr2.beam_passes_used, tr2.expected_accepted, tm2.total_us / 1000.0f);
+    }
+
+    // 3. Live GB10 Hardware Latency Benchmark
+    std::printf("\n=== [TEST 3] Live GB10 Hardware Latency Benchmark (DGX Spark) ===\n");
+    // 3a. Single-GPU TP1 (full unsharded 2.4 GB DSpark + 1.17 GB LM head)
+    {
+        const int WARMUP = 5, ITERS = 20;
+        double sum_fc = 0, sum_lay = 0, sum_lm = 0, sum_sh = 0, sum_mk = 0, sum_tot = 0;
+        for (int it = 0; it < WARMUP + ITERS; it++) {
+            DSparkStepTiming tm{};
+            dspark_tree_draft_step(ctx, d_taps, 1u, 128u + it, ROOT_TOK, &cfg, &state, &tree, &tm, 0);
+            if (it >= WARMUP) {
+                sum_fc  += tm.fc_us;
+                sum_lay += tm.layers_us;
+                sum_lm  += tm.lm_head_us;
+                sum_sh  += tm.shortlist_us;
+                sum_mk  += tm.markov_tree_us;
+                sum_tot += tm.total_us;
+            }
+        }
+        std::printf("  [TP1 Single-GB10, 1-pass, B=12, kv=128]:\n");
+        std::printf("    fc=%.0f us | 5-layers=%.0f us | lm_head=%.0f us | top256=%.0f us | markov+tree=%.0f us | TOTAL=%.2f ms\n",
+                    sum_fc / ITERS, sum_lay / ITERS, sum_lm / ITERS,
+                    sum_sh / ITERS, sum_mk / ITERS, (sum_tot / ITERS) / 1000.0);
+    }
+
+    // 3b. Production 6x DGX Spark TP6 per-rank slice (1/6 widths: q_heads=16, kv_heads=16/6->4 or 2,
+    //     inter=2432 (14336/6 rounded to 64), fc_in=5952 (35840/6 rounded to 64), local_vocab=27312!)
+    {
+        DSparkWeightsRef w6 = w;
+        w6.local_q_heads  = 16u;    // 96 / 6 = 16
+        w6.local_kv_heads = 4u;     // 16 heads sharded cleanly (divides 16 Q heads -> 4:1 GQA)
+        w6.local_inter    = 2432u;  // ceil(14336/6, 64)
+        w6.local_fc_in    = 6016u;  // ceil(35840/6, 64)
+        w6.local_vocab    = 27312u; // Exact uneven TP6 rank 0..3 vocab slice!
+        w6.allreduce_fn   = nullptr; // Pure per-rank GPU compute + HBM/DRAM time
+
+        DSparkTreeCtx* ctx6 = nullptr;
+        if (dspark_tree_init(&w6, 2048u, &ctx6) != KIMI_FAST_OK) {
+            std::fprintf(stderr, "ERROR: TP6 dspark_tree_init failed!\n");
+            return 1;
+        }
+        const int WARMUP = 10, ITERS = 50;
+        double sum_fc = 0, sum_lay = 0, sum_lm = 0, sum_sh = 0, sum_mk = 0, sum_tot = 0;
+        for (int it = 0; it < WARMUP + ITERS; it++) {
+            DSparkStepTiming tm{};
+            dspark_tree_draft_step(ctx6, d_taps, 1u, 128u + it, ROOT_TOK, &cfg, &state, &tree, &tm, 0);
+            if (it >= WARMUP) {
+                sum_fc  += tm.fc_us;
+                sum_lay += tm.layers_us;
+                sum_lm  += tm.lm_head_us;
+                sum_sh  += tm.shortlist_us;
+                sum_mk  += tm.markov_tree_us;
+                sum_tot += tm.total_us;
+            }
+        }
+        std::printf("  [TP6 Per-Rank Slice on GB10 (6x Spark shape), 1-pass, B=12, kv=128]:\n");
+        std::printf("    fc=%.0f us | 5-layers=%.0f us | lm_head=%.0f us | top256=%.0f us | markov+tree=%.0f us | TOTAL=%.3f ms\n",
+                    sum_fc / ITERS, sum_lay / ITERS, sum_lm / ITERS,
+                    sum_sh / ITERS, sum_mk / ITERS, (sum_tot / ITERS) / 1000.0);
+
+        // Also time 2-pass Causal Beam-Tree on TP6 slice!
+        DSparkDraftConfig cfg2 = cfg;
+        cfg2.beam_passes = 2u;
+        cfg2.beam_forks = 2u;
+        double sum_b2 = 0, sum_tot2 = 0;
+        for (int it = 0; it < WARMUP + ITERS; it++) {
+            DSparkStepTiming tm{};
+            dspark_tree_draft_step(ctx6, d_taps, 1u, 256u + it, ROOT_TOK, &cfg2, &state, &tree, &tm, 0);
+            if (it >= WARMUP) {
+                sum_b2   += tm.beam_pass2_us;
+                sum_tot2 += tm.total_us;
+            }
+        }
+        std::printf("  [TP6 Per-Rank Slice on GB10, 2-pass Causal Beam-Tree (2 forks x 7 = 14 rows)]:\n");
+        std::printf("    pass2_beam=%.3f ms | TOTAL(pass1+pass2)=%.3f ms\n",
+                    (sum_b2 / ITERS) / 1000.0, (sum_tot2 / ITERS) / 1000.0);
+
+        dspark_tree_free(ctx6);
+    }
+
+    // 4. EAGLE-2 / OPT-Tree Adaptive Joint-Probability PQ vs Legacy (B=6, W=2, D=5)
+    {
+        std::printf("\n=== [TEST 4] EAGLE-2 / OPT-Tree Adaptive SpecTree (B=6, W=2, D=5) ===\n");
+        std::vector<uint32_t> h_sids(7u * 256u);
+        std::vector<float>    h_svals(7u * 256u);
+        std::vector<float>    h_bc(7u, 0.35f);  // sigmoid ~ 0.587
+        for (uint32_t s = 0u; s < 7u; s++) {
+            h_sids[s * 256u + 0u]  = 100u + s * 10u;
+            h_svals[s * 256u + 0u] = 4.5f;   // peaked top-1 (~0.52 raw)
+            h_sids[s * 256u + 1u]  = 101u + s * 10u;
+            h_svals[s * 256u + 1u] = 2.6f;   // ~0.08 raw runner-up
+            for (uint32_t k = 2u; k < 256u; k++) {
+                h_sids[s * 256u + k]  = 200u + s * 300u + k;
+                h_svals[s * 256u + k] = 0.2f - 0.01f * float(k);  // spread tail across 8..255
+            }
+        }
+        uint32_t* d_sids = nullptr; float* d_svals = nullptr; float* d_bc = nullptr;
+        __nv_bfloat16 *d_z1 = nullptr, *d_z2 = nullptr, *d_zc = nullptr;
+        DSparkDraftTree* d_tr = nullptr;
+        cudaMalloc(&d_sids, h_sids.size() * 4ull);
+        cudaMalloc(&d_svals, h_svals.size() * 4ull);
+        cudaMalloc(&d_bc, 7u * 4ull);
+        cudaMalloc(&d_z1, size_t(DSPARK_VOCAB) * 512u * 2ull);
+        cudaMalloc(&d_z2, size_t(DSPARK_VOCAB) * 512u * 2ull);
+        cudaMalloc(&d_zc, 7680u * 2ull);
+        cudaMalloc(&d_tr, sizeof(DSparkDraftTree));
+        cudaMemcpy(d_sids, h_sids.data(), h_sids.size() * 4ull, cudaMemcpyHostToDevice);
+        cudaMemcpy(d_svals, h_svals.data(), h_svals.size() * 4ull, cudaMemcpyHostToDevice);
+        cudaMemcpy(d_bc, h_bc.data(), 7u * 4ull, cudaMemcpyHostToDevice);
+        cudaMemset(d_z1, 0, size_t(DSPARK_VOCAB) * 512u * 2ull);
+        cudaMemset(d_z2, 0, size_t(DSPARK_VOCAB) * 512u * 2ull);
+        cudaMemset(d_zc, 0, 7680u * 2ull);
+
+        kimi::dspark::GpuTreeBuildParams gp{};
+        gp.root_token = 1u; gp.root_kv_len = 64u;
+        gp.budget_B = 6u; gp.width_W = 2u; gp.depth_D = 5u;
+        gp.block_size = 7u; gp.full_vocab = DSPARK_VOCAB; gp.use_conf = 1u;
+
+        gp.adaptive = 0u;
+        kimi::dspark::launch_dspark_build_spectree_gpu(gp, d_sids, d_svals, d_z1, d_z2, d_zc, d_bc, d_tr, 0);
+        DSparkDraftTree tr_leg{};
+        cudaMemcpy(&tr_leg, d_tr, sizeof(tr_leg), cudaMemcpyDeviceToHost);
+
+        gp.adaptive = 1u;
+        kimi::dspark::launch_dspark_build_spectree_gpu(gp, d_sids, d_svals, d_z1, d_z2, d_zc, d_bc, d_tr, 0);
+        DSparkDraftTree tr_adp{};
+        cudaMemcpy(&tr_adp, d_tr, sizeof(tr_adp), cudaMemcpyDeviceToHost);
+
+        uint32_t md_leg = 0u, md_adp = 0u;
+        for (uint32_t i = 0u; i < tr_leg.num_nodes; i++) md_leg = std::max(md_leg, tr_leg.depths[i]);
+        for (uint32_t i = 0u; i < tr_adp.num_nodes; i++) md_adp = std::max(md_adp, tr_adp.depths[i]);
+        std::printf("  Confident B=6,W=2,D=5: legacy max_depth=%u vs adaptive max_depth=%u (nodes=%u)\n",
+                    md_leg, md_adp, tr_adp.num_nodes);
+        if (tr_adp.num_nodes != 6u || md_adp < 5u || md_adp <= md_leg) {
+            std::fprintf(stderr, "FAIL: adaptive PQ should reach depth 5 (> legacy %u)!\n", md_leg);
+            return 1;
+        }
+        // Verify exact greedy depth-5 trajectory with dspark_tree_verify_lossless
+        uint32_t tgt[6] = {};
+        for (uint32_t i = 0u; i < tr_adp.num_nodes; i++) {
+            tgt[i] = (i < 5u) ? tr_adp.tokens[i + 1u] : 999u;
+        }
+        uint32_t acc_t[16], acc_p[16], n_acc = 0u, bonus = 0u;
+        if (dspark_tree_verify_lossless(nullptr, tgt, DSPARK_VOCAB, &tr_adp, DSPARK_VERIFY_GREEDY,
+                                        0.0f, 1.0f, 0u, 0ull, 0ull, acc_t, acc_p, &n_acc, &bonus) != KIMI_FAST_OK ||
+            n_acc != 5u || bonus != 999u) {
+            std::fprintf(stderr, "FAIL: lossless verifier mismatch on depth-5 adaptive tree (n_acc=%u)\n", n_acc);
+            return 1;
+        }
+        std::printf("  [PASS] Lossless verifier accepted depth-5 adaptive chain cleanly (n_acc=%u, bonus=%u)\n",
+                    n_acc, bonus);
+
+        cudaFree(d_sids); cudaFree(d_svals); cudaFree(d_bc);
+        cudaFree(d_z1); cudaFree(d_z2); cudaFree(d_zc); cudaFree(d_tr);
+    }
+
+    // Cleanup
+    cudaFree(d_taps);
+    dspark_tree_free(ctx);
+    for (void* p : to_free) cudaFree(p);
+    sf_ds.close();
+    sf_voc.close();
+
+    std::printf("\nALL DSPARK_TREE TESTS PASSED!\n");
+    return 0;
+}

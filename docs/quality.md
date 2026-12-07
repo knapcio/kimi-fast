@@ -1,0 +1,76 @@
+# Quality, Precision & Verification
+
+This document specifies the exact numerical precision used by `kimi-fast` on `Kimi-K3.1-Pro` (`exlr8-k1p5`), which invariants are exact relative to the engine's own target path, and the measured KL divergence against the reference engine (`Tessera Wave 7a` in BF16 KV / BF16 sum-wire mode).
+
+---
+
+## 1. Precision Contract
+
+Relative to the published `kindlingai/Kimi-K3.1-Pro-exlr8-k1p5` checkpoint (1.5-bit Trellis MoE experts + BF16 dense weights), `kimi-fast` uses the following precision at runtime:
+
+| Component | Precision in `kimi-fast` | Notes |
+|---|---|---|
+| **MoE routed experts** | `exlr8-k1p5` (1.5-bit Trellis) | Loaded directly from checkpoint; FP32 accumulation |
+| **Dense weights** (`KDA`, `MLA`, `o_proj`, dense FFN, shared expert, `lm_head`) | **BF16 → MXFP8 at load** | Same dense quantization recipe as Tessera |
+| **Dense activations** | **Quantized to FP8 (E4M3)** in both prefill and decode | Applies to dense MXFP8 GEMV/GEMM inputs |
+| **Attention & dense-FFN partial sums** | **BF16 on the wire**, summed in **FP32** | Deterministic rank order `rank 0..5` across 6 Sparks |
+| **MoE & shared-expert partial sums** | **FP32** on the wire, summed in **FP32** | Deterministic rank order `rank 0..5`; post-reduction FP32 `RMSNorm -> up_proj` |
+| **MLA KV cache & DSA index keys** | **BF16** | Default 6-way token-page sharded (`1M` context / `2M` KV pool, `2.5M` opt-in); replicated only for `<=32K` single-node/small tests |
+| **KDA recurrent state & `AttnRes` mixing** | **FP32** | Exact causal decay ordering and FP32 router top-16 with deterministic ID tie-breaking |
+
+### Prefill vs. Token-by-Token Decode Sensitivity
+Chunked prefill (`prefill_v7/`) and single-step decode use the same precision contract (MXFP8 weights, E4M3 activations, BF16-wire attention sums, FP32 MoE sums), but differ in floating-point reduction order (GEMM tile blocking, WY/grouped KDA accumulation, expert-ID vs. router-rank MoE reduction, and Tensor Core vs. scalar MLA V-unabsorb reduction). On short prompts (38–49 tokens), matching all four reduction orders (`GEMV`, sequential `KDA`, decode `MoE`, and scalar `mla_unabsorb_v_coalesced_decode_kernel`) makes **all `93 / 93` layers bit-identical (`0 / 7168` diffs, `top10_KL = 0.00000000`) on 3/3 prompts (`p01_prose`, `p07_math`, `p09_agent`)**. Without forced reduction-order equalization, 1-ULP floating-point differences amplify across 93 layers through discontinuous E4M3 activation quantization and discrete Top-16/896 MoE routing, causing measurable first-token KL divergence between chunked prefill and sequential decode. On a `6,664`-token long-context prompt crossing the `4096` chunk boundary, multi-block WY KDA (`104` blocks), and `DSA` Top-2048 (`4,616` sparse positions), `prefill_v7 (chunk=4096)`, `prefill_v7 (chunk=2048)`, and `prefill_v5 (chunk=1024)` produce identical 20-token completions (`exact_text_match = True`, retrieving the exact mid-context record checksum `467`) with first-token `KL(v7@4096 vs v7@2048) = 0.00553`, `KL(v5@1024 vs v7@2048) = 0.00502`, and `KL(v5@1024 vs v7@4096) = 0.02115`. Consequently, chunked prefill is **not** claimed to be bit-identical to sequential decode.
+
+---
+
+## 2. Exact Engine-Internal Invariants
+
+Within the engine's precision contract above, the following optimizations preserve the engine's own target distribution and state:
+
+1. **Speculative Verification (Lossless Target-Equivalent Decode):**
+   - **Greedy (`T = 0`):** exact argmax verification along the accepted draft tree path (token-identical to no-draft decode).
+   - **Stochastic (`T > 0`, `top_p`):** exact sharded FP64 `Philox4x32` Gumbel-Max coupled sampling (inlined in `src/kernels_extra_dspark.cu`, token-identical to sequential target decode; verified `500/500` bit-exact against sequential target decode and against a CPU FP64 golden reference) and SpecInfer residual rejection sampling (distribution-equivalent to target decode; verified `KL = 0.000002`, `TVD = 0.00067` over `200,000` trials).
+   - Both `DSpark` Markov `SpecTree` candidates and `spec_boost_v7` Suffix-Automaton (SAM) drafts affect only which candidate tokens are proposed, never the target distribution of emitted tokens.
+   - Verified on live 6× Spark: `DRAFT=1` (`B=6, W=4, COMMIT_OVERLAP=1`) matches `DRAFT=0` identically (see Section 3 for exact verified prompt and token counts).
+2. **Certified DSA Page Pruning & Sharded MLA (`ctx_v6/`):**
+   - Per-page `[min, max]` key bounds compute a mathematical upper bound on each page's maximum DSA score; a page is pruned only when its upper bound is strictly below the certified 2048th lower bound.
+   - Verified **`0/2048` diffs** against exhaustive FP32 top-2048 over the same scores across clustered semantic keys (`90.5%` pruned at `1M`), shuffled random worst-case keys (`0%` pruned), 1-ULP adversarial near-ties, and 65,536 all-equal ties.
+   - 6-way split-KV FP32 log-sum-exp merge distinguishes empty shards (`l = 0, m = -inf`) from corrupted shards and propagates `NaN` rather than silently masking faults.
+3. **Continuous Batching, Deterministic TP6 Reclaim & Radix Prefix-Tree Cache (`sched_v7/`):**
+   - Interleaved `C = 1..16` heterogeneous batches (mixing chunked prefill and branching decode with mid-flight cancellations) match isolated single-sequence runs on the same kernel path with `0` bit-diffs across KDA state, conv state, MLA KV pages, and Philox RNG state.
+   - Deterministic TP6 lockstep reclaim mode (active whenever distributed control is enabled) removes rank-local `cudaEventQuery()` LIFO pool ordering jitter across the 6 ranks via Phase 2a/2b commits, `node_id` LRU tie-breaking, and rank-uniform page-boundary sync gates (`prev_pos % SCHED_PAGE_TOKENS`).
+   - 256-token Radix Prefix-Tree Cache hits restore cached prefill KV pages and KDA+conv checkpoints produced by the same prefill path (`0` bit-diffs vs. re-running the identical chunked prefill on those blocks).
+4. **Fail-Closed Runtime & Frontend Contract (`front/`, `src/`, `comm_v5/`):**
+   - Startup initialization failures — missing required tensors, mismatched dtypes/shapes/byte lengths (including embeddings on both safetensors and `pack_v6` load paths), or `StartupDigest` mismatches across ranks — fail closed and exit non-zero before `kimi-serve` binds its HTTP listener. Runtime faults after startup — out-of-range context positions, RDMA completion failures (`ibv_wc.status != IBV_WC_SUCCESS`), or failed sequence releases — fail loudly and latch `/health` → `503 Service Unavailable`.
+   - `kimi-serve` fails closed to safe single-stream greedy mode unless native `kimi_fast_query_caps()` returns `abi_version == 1`, enforces `--max-model-len` independently of `--kv-cache-tokens`, validates model IDs and `f32`-narrowed sampling bounds before inference, enforces pre-tokenization admission limits (`max_in_flight=64`), requires explicit terminal `Done` events on batched streams, and maps `top_k == 1` explicitly to greedy decoding.
+
+---
+
+## 3. Reference Parity Gate vs. Tessera BF16 & Live Quality Checks
+
+### Full Reference KL Gate (`tesserax-wave7a --kv-dtype bf16 --sum-wire bf16 --slots 1`, no drafter)
+Measured directly on the 6× DGX Spark cluster (separate from the `results/` `speedbench` archive) across 88 prompts (6 domains: `prose`, `code`, `math`, `struct`, `agent`, `long_dsa > 2K`), `13,288` total reference tokens (`13,264` clean tokens excluding `24` split-UTF8 `U+FFFD` positions in `math_15`):
+
+| Comparison | Scope (`N` positions) | Mean KL | p95 KL | p99 KL | Top-1 Match | Flips (`<0.2 / 0.2–1.0 / >1.0 nat`) |
+|---|---|---:|---:|---:|---:|---:|
+| **Tessera R1 vs. R2** (self-noise floor, 23 prompts) | Decode (`pos>=1`, `N=3,117`) | `0.00021` | — | `0.00562` | — | `4 / 0 / 0` |
+| **Tessera R1 vs. R2** (`>2K DSA`, 3 prompts) | Long DSA decode (`N=210`) | `0.00180` | — | — | — | `0 / 0 / 0` |
+| **`kimi-fast DRAFT=0` teacher-forced** (88 prompts, zero truncation) | Clean decode (`pos>=1`, `N=13,176`) | **`0.00599`** | `0.03104` | `0.07961` | `97.71%` | `163 / 138 / 1` (`1 / 10,967` at `>1 nat`) |
+| **`kimi-fast DRAFT=0` teacher-forced** (`>2K DSA`, 8 prompts) | Clean long DSA decode (`N=665`) | **`0.00506`** | — | `0.06775` | `98.20%` | `4 / 8 / 0` (`0 / 574` at `>1 nat`) |
+| **`kimi-fast DRAFT=0` teacher-forced** (88 prompts) | First token after prefill (`N=88`) | **`0.03458`** | — | `0.14698` | `84.09%` | `9 / 5 / 0` |
+| **`kimi-fast DRAFT=0` free-gen** (prefix-matched, 88 prompts; `74/88` diverged, median prefix `38.0`) | Decode (`N=4,565`) | `0.00297` | — | `0.04167` | — | `37 / 23 / 0` |
+| **`kimi-fast DRAFT=1 (B=6 W=4 OV=1)` vs. `DRAFT=0`** (23 prompts, incl. `312` `>2K DSA`) | All tokens (`N=3,465`, `0/23` diverged) | **`0.00000`** | `0.00000` | `0.00000` | **`100.00%`** | **`0 / 0 / 0`** |
+
+- **Per-domain teacher-forced decode (`N` / mean KL / `>1.0 nat` flips):** `struct` (`2,505` / `0.00123` / `0`), `math` (`2,425` / `0.00378` / `0`), `long_dsa` (`673` / `0.00514` / `0`), `code` (`2,541` / `0.00645` / `0`), `prose` (`2,560` / `0.00750` / `0`), `agent` (`2,560` / `0.01196` / `1` — `agent_02 pos=145`, margin `1.125`, `KL=0.1554`, `' limits'` vs. `' running'`).
+- **Math domain accuracy (`16` prompts, `max_tokens=160`):** Tessera R1 **`8/16`** vs. `kimi-fast DRAFT=0` **`8/16`** (`0` wrong answers on either engine; remaining 8 truncated mid-derivation at 160 tokens). On the no-think mental-arithmetic probe `(17*23)+(41*19)-108` (`p07_math`, `reasoning_effort=none`), Tessera BF16 itself outputs `'1002'` (`'100'` at `9.6–10.2%`, `'106'` at `<=3.3%`), matching `kimi-fast` sequential decode (`'100'` `11.4%`, `'106'` `7.8%`).
+
+### Verified Component & Serving Gates
+
+| Gate | Scope | Verified Result | Artifact / Test |
+|---|---|---|---|
+| **Live 6× Spark Quality Guard (`v1.0.0`)** | 30 deterministic arithmetic, fact, JSON/format, code & multilingual prompts (`speedbench-guard-v1`) + 2 sentinels | **`30 / 30` PASS**, **`2 / 2` identical sentinels** (`0.056%` drift, `0` errors) | [`results/kimi_fast_v100_quick.json`](../results/kimi_fast_v100_quick.json) |
+| **Real Layer-3 DSA + MLA Parity** | Real `Kimi-K3.1-Pro-exlr8-k1p5` weights on GB10 | `2048/2048` exact top-K match (`max_score_err = 3.81e-6`), incremental bounds bit-exact | `ctx_v6/test_ctx_v6` |
+| **1M Sharded Top-2048 + Tree MLA** | 6-way sharded `1,048,576`-token pool + 12-node branching SpecTree | `2048/2048` bit-exact (`0` diffs), dense tree `0` bit-diffs, strided slab bit-exact, `NaN` propagation verified | `ctx_v6/test_ctx_v6` |
+| **Batched KDA + Prefix Cache + Soak** | 8-session interleaved batch, 4-agent 4K prefix cache, 32K single-seq 16-slot soak, 100-cycle soak | `0` bit-diffs across KDA/conv/MLA/Philox (same kernel path), `0` stalls, `0` leaked pages/slots | `sched_v7/test_sched_v7` |
+| **DSpark + Speculative Verifiers** | Real `DSpark` + `exlr8-vocab` weights on GB10 | Top-256 Top-1 `dz = 0.0000`, Gumbel-Max `500/500` bit-exact vs sequential target, SpecInfer `KL = 0.000002` | `dspark_tree/test_dspark_tree` |
+| **Standalone Frontend (`kimi-serve 1.0.0`)** | Rust `clippy -D warnings`, XTML parser, C17/C++17 ABI, `C=8` concurrent HTTP/SSE, independent `--max-model-len` cap, overload `503`, terminal-event validation, Prometheus `/metrics` | **`28 / 28` PASS** (`24` lib + `1` bin + `3` mock-FFI), `0` warnings | `cargo test --locked` (`front/`) |

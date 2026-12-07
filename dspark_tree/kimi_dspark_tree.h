@@ -1,0 +1,379 @@
+// kimi_dspark_tree.h — Standalone GPU DSpark + Top-256 Markov + Best-First SpecTree
+// + 100% Lossless (KL = 0.0) Tree Verifier for Kimi-K3.1-Pro on Blackwell GB10 (sm_121a).
+//
+// Zero-conflict module under dspark_tree/: reads KimiStepState / LoadedDSpark from
+// ../include/kimi_fast.h and ../include/kimi_loader.h without modifying src/ or include/.
+#pragma once
+
+#include <cuda_bf16.h>
+#include <cuda_runtime.h>
+#include <stddef.h>
+#include <stdint.h>
+#include "../include/kimi_fast.h"
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+// ============================================================================
+// Kimi-K3.1-Pro-DSpark Architecture Constants
+// ============================================================================
+#define DSPARK_HIDDEN           7168u
+#define DSPARK_NUM_TAPS         5u
+#define DSPARK_TAP_CONCAT       35840u   // 5 * 7168
+#define DSPARK_NUM_LAYERS       5u
+#define DSPARK_Q_HEADS          96u
+#define DSPARK_KV_HEADS         16u
+#define DSPARK_HEAD_DIM         64u
+#define DSPARK_Q_DIM            6144u    // 96 * 64
+#define DSPARK_KV_DIM           1024u    // 16 * 64
+#define DSPARK_INTERMEDIATE     14336u
+#define DSPARK_VOCAB            163840u
+#define DSPARK_BLOCK_SIZE       7u       // 1 anchor + 6 mask tokens (sample_from_anchor=true)
+#define DSPARK_MASK_TOKEN       163839u
+#define DSPARK_MARKOV_RANK      512u
+#define DSPARK_CONF_IN_DIM      7680u    // 7168 + 512
+#define DSPARK_SHORTLIST_K      256u
+#define DSPARK_SLIDING_WINDOW   2048u
+#define DSPARK_MAX_TREE_NODES   KIMI_MAX_DECODE_M  // 16
+#define DSPARK_MAX_BEAM_FORKS   2u       // Pass 2 batches 2 forks x 7 = 14 <= 16 rows
+#define DSPARK_TOPK_PER_PARENT  8u
+#define DSPARK_RMS_EPS          1e-5f
+#define DSPARK_ROPE_THETA       10000.0f
+#define DSPARK_MULTI_MAX_SLOTS         8u   // Concurrent DSpark KV slots for C=2..8
+#define DSPARK_MULTI_MAX_TAPS_PER_SLOT 6u   // Max pending accepted taps per slot (B_seq <= 6)
+
+// ============================================================================
+// Lossless Verification Modes (all mathematically KL = 0.0)
+// ============================================================================
+typedef enum DSparkVerifyMode {
+    DSPARK_VERIFY_GREEDY             = 0,  // Deterministic argmax (T == 0)
+    DSPARK_VERIFY_GUMBEL_MAX         = 1,  // Philox4x32 Gumbel-Max coupled sampling
+    DSPARK_VERIFY_RESIDUAL_REJECTION = 2   // Exact SpecInfer residual rejection sampling
+} DSparkVerifyMode;
+
+// ============================================================================
+// Optional TP AllReduce Hook (for TP=6 6x DGX Spark mode; nullptr = single GPU)
+// ============================================================================
+typedef int (*DSparkAllReduceFn)(void* user_data, __nv_bfloat16* buf,
+                                 uint32_t rows, uint32_t cols, cudaStream_t stream);
+
+// Optional TP Shortlist Merge Hook (merges 6 ranks' local [rows, 256] shortlists -> global Top-256!)
+typedef int (*DSparkShortlistMergeFn)(void* user_data, uint32_t* short_ids, float* short_vals,
+                                      float* short_lse, uint32_t rows, cudaStream_t stream);
+
+// Optional TP6 Column AllGather Hook (gathers local [rows, fc_out_count] -> full [rows, 7168] BF16!)
+typedef int (*DSparkAllGatherColsFn)(void* user_data, const __nv_bfloat16* local_in,
+                                     uint32_t local_cols, __nv_bfloat16* full_out,
+                                     uint32_t rows, cudaStream_t stream);
+
+// ============================================================================
+// Attached DSpark + Shared Target Vocab Weights (Zero-Copy Reference)
+// ============================================================================
+typedef struct DSparkLayerWeightsRef {
+    const __nv_bfloat16* input_ln;  // [7168]
+    const __nv_bfloat16* post_ln;   // [7168]
+    const __nv_bfloat16* q_norm;    // [64]
+    const __nv_bfloat16* k_norm;    // [64]
+    // L1 tile-packed MXFP8 weights [N/8][K/64][8][64] + per-row UE8M0 scales [N][K/32]
+    const uint8_t* w_q;    const uint8_t* s_q;    // [local_q_dim, 7168]
+    const uint8_t* w_k;    const uint8_t* s_k;    // [local_kv_dim, 7168]
+    const uint8_t* w_v;    const uint8_t* s_v;    // [local_kv_dim, 7168]
+    const uint8_t* w_o;    const uint8_t* s_o;    // [7168, local_q_dim]
+    const uint8_t* w_gate; const uint8_t* s_gate; // [local_inter, 7168]
+    const uint8_t* w_up;   const uint8_t* s_up;   // [local_inter, 7168]
+    const uint8_t* w_down; const uint8_t* s_down; // [7168, local_inter]
+} DSparkLayerWeightsRef;
+
+typedef struct DSparkWeightsRef {
+    // Geometry (defaults to full unsharded Kimi-K3.1-Pro-DSpark when 0)
+    uint32_t local_q_heads;     // 96 (TP1) or 16 (TP6)
+    uint32_t local_kv_heads;    // 16 (TP1) or 16/ceil (if TP6 sharded: e.g. 2/3 or replicated 16)
+    uint32_t local_inter;       // 14336 (TP1) or 2384..2400 (TP6, multiple of 64)
+    uint32_t local_fc_in;       // 35840 (TP1) or sharded K (multiple of 64)
+    uint32_t vocab_offset;      // 0 (TP1) or uneven TP6 vocab offset
+    uint32_t local_vocab;       // 163840 (TP1) or 27312/27296 (TP6)
+    uint32_t full_vocab;        // 163840
+    uint32_t block_size;        // 7
+    uint32_t mask_token_id;     // 163839
+
+    // Tap projection & norms
+    const uint8_t*       w_fc;        // L1 MXFP8 [7168, local_fc_in]
+    const uint8_t*       s_fc;        // UE8M0 [7168, local_fc_in/32]
+    const __nv_bfloat16* hidden_norm; // [7168]
+    const __nv_bfloat16* final_norm;  // [7168]
+
+    // Confidence head & Markov head (exact BF16)
+    const __nv_bfloat16* conf_w;      // [7680] (7168 hidden + 512 markov)
+    const __nv_bfloat16* conf_b;      // [1]
+    const __nv_bfloat16* markov_w1;   // [163840, 512]
+    const __nv_bfloat16* markov_w2;   // [163840, 512]
+
+    // Shared target embeddings & LM head
+    const __nv_bfloat16* embed_tokens;// [163840, 7168] BF16 (pinned HOST_NUMA or GPU)
+    const uint8_t*       lm_head_w;   // L1 MXFP8 [local_vocab, 7168]
+    const uint8_t*       lm_head_s;   // UE8M0 [local_vocab, 224]
+
+    // 5 Qwen3 layers
+    DSparkLayerWeightsRef layers[DSPARK_NUM_LAYERS];
+
+    // Optional TP all-reduce, vocab shortlist merge, & TP6 w_fc column allgather callbacks
+    DSparkAllReduceFn      allreduce_fn;
+    void*                  allreduce_user;
+    DSparkShortlistMergeFn shortlist_merge_fn;
+    void*                  shortlist_merge_user;
+    uint32_t               fc_out_offset;      // 0 (replicated) or TP6 row offset (multiple of 8)
+    uint32_t               fc_out_count;       // 0/7168 (replicated) or TP6 row count (1216 / 1184)
+    DSparkAllGatherColsFn  fc_allgather_fn;
+    void*                  fc_allgather_user;
+} DSparkWeightsRef;
+
+// ============================================================================
+// Draft Configuration, Output SpecTree, and Per-Stage Microsecond Timing
+// ============================================================================
+typedef struct DSparkDraftConfig {
+    uint32_t budget_B;          // Total tree nodes including root (4..16, default 12)
+    uint32_t width_W;           // Max children per parent node (1..4, default 4)
+    uint32_t depth_D;           // Max speculative depth beyond root (1..7, default 7)
+    uint32_t beam_passes;       // 1 = single-pass Markov SpecTree; 2 = 2-pass Causal Beam-Tree
+    uint32_t beam_forks;        // 2 (max 2: 2 * 7 = 14 <= 16 rows in single m16n8k32 pass!)
+    uint32_t use_confidence;    // 1 = calibrate branch probabilities with confidence_head
+    uint32_t verify_mode;       // DSparkVerifyMode (0=greedy, 1=gumbel, 2=residual)
+    float    temperature;       // 0.0f for greedy
+    float    top_p;             // 1.0f = disabled
+    uint32_t top_k;             // 0 = disabled
+    float    gumbel_tau;        // Logit-drift scale for Gumbel tree ranking (default 0.55f)
+    uint64_t seed;              // Deterministic seed for coupled Gumbel-Max drafting
+    uint64_t step_pos;          // Position counter for Philox4x32 Gumbel-Max
+    uint32_t adaptive;          // 1 = adaptive EAGLE-2 residual calibration + W>=4 (0 = off)
+} DSparkDraftConfig;
+
+typedef struct DSparkDraftTree {
+    uint32_t num_nodes;                          // B in 1..16 (strict topological order)
+    uint32_t root_kv_len;                        // Target kv_len at root node 0
+    uint32_t tokens[DSPARK_MAX_TREE_NODES];      // Node token IDs (tokens[0] = root_token)
+    int32_t  parents[DSPARK_MAX_TREE_NODES];     // Parent index (-1 for root, 0 <= p < i)
+    uint32_t depths[DSPARK_MAX_TREE_NODES];      // Tree depth (0 for root, 1..7)
+    uint32_t ancestor_mask[DSPARK_MAX_TREE_NODES];// Bitmask of ancestors including self
+    float    draft_prob[DSPARK_MAX_TREE_NODES];  // Conditional proposal prob q(tok[i] | parent)
+    float    path_prob[DSPARK_MAX_TREE_NODES];   // Cumulative root-to-node acceptance prob
+    float    step_conf[DSPARK_BLOCK_SIZE];       // Backbone confidence head output per depth
+    float    expected_accepted;                  // Predicted E[accepted tokens] = sum_{i>0} path_prob[i]
+    uint32_t beam_passes_used;                   // 1 or 2
+} DSparkDraftTree;
+
+typedef struct DSparkBatchSeqReq {
+    uint32_t slot_id;                            // 0 .. DSPARK_MULTI_MAX_SLOTS - 1
+    uint32_t anchor_token;                       // Last accepted/committed token for this seq
+    uint32_t anchor_pos;                         // Absolute logical position of anchor_token
+    uint32_t draft_len;                          // Branch length L (2..6), sum(L) <= 16
+    uint32_t tree_budget;                        // Target SpecTree node budget B_seq (2..draft_len)
+    uint32_t width_W;                            // Max children per parent (1..4)
+    uint32_t max_depth;                          // Max SpecTree depth (1..draft_len - 1)
+    uint32_t n_pending_taps;                     // Pending accepted taps to ingest (0..6)
+    uint32_t tap_start_pos;                      // Absolute pos of first pending tap
+    uint32_t kv_min_pos;                         // Sliding-window lower bound (prefix-cache/reset safe)
+    const __nv_bfloat16* d_taps[DSPARK_NUM_TAPS];// 5 device pointers, each [n_pending_taps, 7168] BF16
+} DSparkBatchSeqReq;
+
+typedef struct DSparkStepTiming {
+    float fc_us;
+    float layers_us;
+    float lm_head_us;
+    float shortlist_us;
+    float markov_tree_us;
+    float beam_pass2_us;
+    float total_us;
+} DSparkStepTiming;
+
+typedef struct DSparkTreeCtx DSparkTreeCtx;
+
+// ============================================================================
+// Public C API
+// ============================================================================
+
+// Initializes DSpark GPU workspace and sliding-window KV cache (default max_kv_len = 2048).
+KimiFastStatus dspark_tree_init(const DSparkWeightsRef* weights,
+                                uint32_t max_kv_len,
+                                DSparkTreeCtx** out_ctx);
+
+// Resets cached context KV state for a new request/sequence.
+void dspark_tree_reset(DSparkTreeCtx* ctx);
+
+// Sets the earliest valid KV position (inclusive) in DSpark's sliding-window ring buffer.
+// Allows lossless speculative drafting after a prefix-cache hit without reading stale KV below min_pos.
+void dspark_tree_set_kv_min_pos(DSparkTreeCtx* ctx, uint32_t min_pos);
+
+// Frees all GPU & pinned host resources owned by ctx (does NOT free attached weights).
+void dspark_tree_free(DSparkTreeCtx* ctx);
+
+// Returns a default DSparkDraftConfig (B=12, W=4, D=7, beam_passes=1, greedy).
+DSparkDraftConfig dspark_tree_default_config(void);
+
+// Runs full GPU DSpark forward pass + Top-256 Shortlist Markov + Best-First SpecTree builder
+// using concatenated target taps [num_new_taps, 35840] BF16 (device pointer).
+// Populates out_step_state (ready for Kimi-K3.1-Pro verify!) and out_draft_tree.
+KimiFastStatus dspark_tree_draft_step(
+    DSparkTreeCtx* ctx,
+    const __nv_bfloat16* target_taps_concat,
+    uint32_t num_new_taps,
+    uint32_t kv_len,
+    uint32_t root_token,
+    const DSparkDraftConfig* cfg,
+    KimiStepState* out_step_state,
+    DSparkDraftTree* out_draft_tree,
+    DSparkStepTiming* out_timing,
+    cudaStream_t stream);
+
+// Ingests a chunk of target taps (5 separate [num_taps, 7168] BF16 pointers) directly into
+// DSpark's sliding-window KV cache at positions [start_pos .. start_pos + num_taps - 1].
+// Used during multi-chunk prompt prefill so DSpark sees 100% of prompt context!
+KimiFastStatus dspark_tree_ingest_taps_5ptrs(
+    DSparkTreeCtx* ctx,
+    const __nv_bfloat16* const target_taps[DSPARK_NUM_TAPS],
+    uint32_t num_taps,
+    uint32_t start_pos,
+    cudaStream_t stream);
+
+// Same as dspark_tree_draft_step, taking 5 separate target tap pointers
+// target_taps[0..4] (each [num_new_taps, 7168] BF16) with fused zero-copy quant!
+KimiFastStatus dspark_tree_draft_step_5ptrs(
+    DSparkTreeCtx* ctx,
+    const __nv_bfloat16* const target_taps[DSPARK_NUM_TAPS],
+    uint32_t num_new_taps,
+    uint32_t kv_len,
+    uint32_t root_token,
+    const DSparkDraftConfig* cfg,
+    KimiStepState* out_step_state,
+    DSparkDraftTree* out_draft_tree,
+    DSparkStepTiming* out_timing,
+    cudaStream_t stream);
+
+// Incremental side-stream overlap of DSpark tap w_fc slices across target layers
+// {76, 80, 84, 88, 92} and fc_allgather across final_norm + lm_head + argmax
+// (design inspired by kindlingai/tessera PR #2367 by mmastrac).
+
+// Quantizes a single target tap [active_rows, 7168] BF16 -> MXFP8 E4M3 + UE8M0,
+// reading runtime active_rows from d_state (CUDA Graph safe).
+void dspark_tree_quant_single_tap_state(
+    const __nv_bfloat16* tap_bf16,
+    uint8_t* out_q,
+    uint8_t* out_s,
+    const KimiStepState* d_state,
+    uint32_t max_m,
+    cudaStream_t stream);
+
+// Computes 1/5 K-slice (k_off = tap_idx * 7168, K_slice = 7168) of L1-MXFP8 w_fc [N_rows, 35840]
+// with stride K_full = 35840:
+//   tap_idx == 0:   acc_f32 = partial
+//   tap_idx 1..3:   acc_f32 += partial
+//   tap_idx == 4:   out_bf16 = bf16(acc_f32 + partial)
+void dspark_tree_fc_kslice_state(
+    const uint8_t* xq,
+    const uint8_t* xs,
+    const uint8_t* w_fc_slice,
+    const uint8_t* s_fc_slice,
+    float* acc_f32,
+    __nv_bfloat16* out_bf16,
+    const KimiStepState* d_state,
+    uint32_t max_m,
+    uint32_t N_rows,
+    uint32_t tap_idx,
+    cudaStream_t stream);
+
+// Ingests pre-projected context states [num_taps, 7168] BF16 directly into DSpark's
+// 5-layer sliding-window KV cache (skipping taps5_quant, w_fc, and fc_allgather).
+KimiFastStatus dspark_tree_ingest_ctx_bf16(
+    DSparkTreeCtx* ctx,
+    const __nv_bfloat16* ctx_bf16,
+    uint32_t num_taps,
+    uint32_t start_pos,
+    cudaStream_t stream);
+
+// Same as dspark_tree_draft_step_5ptrs, consuming pre-projected ctx_bf16 [num_new_taps, 7168]
+// (skipping taps5_quant, w_fc, and fc_allgather inside the captured DSpark CUDA Graph).
+KimiFastStatus dspark_tree_draft_step_ctx_bf16(
+    DSparkTreeCtx* ctx,
+    const __nv_bfloat16* ctx_bf16,
+    uint32_t num_new_taps,
+    uint32_t kv_len,
+    uint32_t root_token,
+    const DSparkDraftConfig* cfg,
+    KimiStepState* out_step_state,
+    DSparkDraftTree* out_draft_tree,
+    DSparkStepTiming* out_timing,
+    cudaStream_t stream);
+
+// Lazily allocates multi-sequence sliding-window KV slots inside an existing DSparkTreeCtx
+// (reuses all attached weights & scratch buffers; safe to call repeatedly as a no-op once allocated).
+KimiFastStatus dspark_tree_init_multi_slots(
+    DSparkTreeCtx* ctx,
+    uint32_t num_slots,
+    uint32_t slot_kv_window);
+
+// Resets a single multi-sequence KV slot (sets kv_min_pos so stale ring entries are never attended).
+void dspark_tree_reset_slot(
+    DSparkTreeCtx* ctx,
+    uint32_t slot_id,
+    uint32_t kv_min_pos);
+
+// Batched 1-Pass Eager DSpark Forward + Multi-CTA GPU SpecTree Build across num_reqs streams (1..8)
+// in ONE M_blk = sum(reqs[q].draft_len) <= 16 pass! Writes out_trees[0..num_reqs-1].
+KimiFastStatus dspark_tree_build_batched_1pass(
+    DSparkTreeCtx* ctx,
+    const DSparkBatchSeqReq* reqs,
+    uint32_t num_reqs,
+    uint32_t use_confidence,
+    uint32_t adaptive,
+    DSparkDraftTree* out_trees,
+    cudaStream_t stream);
+
+// 100% Lossless (KL = 0.0) Tree Verifier:
+// - GREEDY: uses target_tokens[num_nodes] (fast path) OR argmax of target_logits[num_nodes, vocab].
+// - GUMBEL_MAX: exact 10-round Philox4x32 coupled Gumbel-Max matching sequential decode bit-for-bit.
+// - RESIDUAL_REJECTION: exact SpecInfer residual rejection sampling (KL = 0.0 for arbitrary draft q).
+//
+// Outputs:
+// - out_accepted_tokens[0..*out_num_accepted - 1]: accepted draft tokens along winning branch
+//   (NOT including root_token, NOT including bonus_token; count is 0..depth_D).
+// - out_accepted_path[0..*out_num_accepted]: node indices [0, n_1, ..., n_L] (length = *out_num_accepted + 1)
+//   for exact Tree-KDA leaf commit & MLA KV compaction!
+// - *out_bonus_token: exact target token sampled at winning leaf n_L (next step's root_token!).
+KimiFastStatus dspark_tree_verify_lossless(
+    const float* target_logits,
+    const uint32_t* target_tokens,
+    uint32_t vocab_size,
+    const DSparkDraftTree* draft_tree,
+    uint32_t verify_mode,
+    float temperature,
+    float top_p,
+    uint32_t top_k,
+    uint64_t seed,
+    uint64_t step_pos,
+    uint32_t* out_accepted_tokens,
+    uint32_t* out_accepted_path,
+    uint32_t* out_num_accepted,
+    uint32_t* out_bonus_token);
+
+// Exact 10-round Philox4x32 Gumbel(0, 1) helper (bit-exact match to Tessera gumbel/mod.rs).
+double dspark_philox_uniform(uint64_t seed, uint64_t pos, uint32_t id);
+double dspark_philox_gumbel(uint64_t seed, uint64_t pos, uint32_t id);
+
+// Helper to bind a kimi::LoadedDSpark (C++ only) into DSparkWeightsRef.
+#ifdef __cplusplus
+}  // extern "C"
+
+namespace kimi {
+struct LoadedDSpark;
+}
+namespace kimi::dspark {
+void fill_weights_from_loaded(
+    const kimi::LoadedDSpark& loaded,
+    const __nv_bfloat16* embed_tokens,
+    const uint8_t* lm_head_w,
+    const uint8_t* lm_head_s,
+    uint32_t vocab_offset,
+    uint32_t local_vocab,
+    DSparkWeightsRef& out);
+}  // namespace kimi::dspark
+#endif

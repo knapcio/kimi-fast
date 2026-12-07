@@ -1,0 +1,544 @@
+// kimi_kernels.cuh — Internal launcher declarations for Phase 1 sm_121a kernels
+#pragma once
+
+#include <cuda_bf16.h>
+#include <cuda_fp16.h>
+#include <cuda_runtime.h>
+#include <stdint.h>
+#include "kimi_fast.h"
+
+namespace kimi {
+
+// ============================================================================
+// 1. Fused Block AttnRes + RmsNorm (+ optional MXFP8 act_quant epilogue)
+// ============================================================================
+struct AttnResPtrs {
+    const __nv_bfloat16* cands[KIMI_MAX_BANK + 1];  // bank[0..n-2], prefix = cands[n-1]
+    uint32_t num_cands;                             // 1..9
+};
+
+void launch_attn_res_norm(
+    const AttnResPtrs& ptrs,
+    const __nv_bfloat16* res_norm,   // [7168]
+    const __nv_bfloat16* res_proj,   // [7168]
+    const __nv_bfloat16* out_norm,   // [7168]
+    __nv_bfloat16* out_bf16,         // [M, 7168]
+    uint8_t* out_fp8,                // optional [M, 7168] E4M3 (nullptr to skip)
+    uint8_t* out_fp8_scales,         // optional [M, 224] UE8M0
+    const KimiStepState* d_state,    // nullptr for explicit M (prefill)
+    uint32_t explicit_m,
+    cudaStream_t stream);
+
+// ============================================================================
+// 2. Fused BF16 Router GEMV + Sigmoid + Bias + Top-16 + Unit-Sum
+// ============================================================================
+struct RouterCand {
+    float    biased;
+    float    sig;
+    uint32_t id;
+};
+
+void launch_router_bf16_topk16(
+    const __nv_bfloat16* x,          // [M, 7168]
+    const __nv_bfloat16* w_router,   // [num_experts_local, 7168] (896 full or 152 TP6-sharded)
+    const float* bias,               // [896]
+    uint32_t* out_ids,               // [M, 16]
+    float* out_gates,                // [M, 16]
+    float* d_logits_scratch,         // [M, 896] scratch
+    const KimiStepState* d_state,    // nullptr for explicit M
+    uint32_t explicit_m,
+    cudaStream_t stream,
+    uint32_t num_experts_local = KIMI_EXPERTS);
+
+void launch_router_bf16_local_topk16(
+    const __nv_bfloat16* x,          // [M, 7168] BF16
+    const __nv_bfloat16* w_router,   // [router_count, 7168] BF16
+    const float* bias,               // [router_count] FP32
+    uint32_t router_offset,
+    uint32_t router_count,
+    RouterCand* out_local_cands,     // [M, 16] local Top-16 candidates
+    float* d_logits_scratch,         // [M, 896] FP32 scratch
+    const KimiStepState* d_state,
+    uint32_t explicit_m,
+    cudaStream_t stream);
+
+// ============================================================================
+// 3. Blackwell sm_121a L1 Tile-Packed MXFP8 Dense GEMV (M=1..16) & Prefill GEMM
+// ============================================================================
+struct Fp8Seg {
+    const uint8_t* w;      // L1 tiled [N/8][K/64][8][64] E4M3
+    const uint8_t* s;      // [N/32][K/32] UE8M0
+    __nv_bfloat16* out;    // [M, N]
+    uint32_t N;
+};
+
+struct RdmaQuarterHook {
+    __nv_bfloat16* stage_buf;        // Direct-stage RDMA send slot (nullptr = disabled)
+    uint32_t* quarter_counters;      // [4] atomic completion counters
+    uint64_t* proxy_doorbell;        // [4] sys-scope doorbell words for dual-rail proxy
+    uint32_t seq;
+};
+
+void launch_mxfp8_gemv_multi(
+    const uint8_t* xq,               // [M, K] E4M3
+    const uint8_t* xs,               // [M, K/32] UE8M0
+    const Fp8Seg* segs,
+    uint32_t num_segs,
+    uint32_t K,
+    const KimiStepState* d_state,    // reads active_rows on device (1..16)
+    uint32_t explicit_m,
+    const RdmaQuarterHook* rdma,     // optional quarter-tile RDMA staging
+    cudaStream_t stream);
+
+void launch_mxfp8_prefill_gemm(
+    const uint8_t* xq,               // [M, K] E4M3
+    const uint8_t* xs,               // [M, K/32] UE8M0
+    const uint8_t* w_tiled,          // L1 tiled [N/8][K/64][8][64] E4M3
+    const uint8_t* ws,               // [N/32][K/32] UE8M0
+    __nv_bfloat16* out,              // [M, N]
+    uint32_t M, uint32_t N, uint32_t K,
+    cudaStream_t stream);
+
+void launch_act_quant_bf16_to_mxfp8(
+    const __nv_bfloat16* x,
+    uint8_t* xq,
+    uint8_t* xs,
+    uint32_t M, uint32_t K,
+    const KimiStepState* d_state,
+    cudaStream_t stream);
+
+// ============================================================================
+// 7. Auxiliary 93-Layer Runtime & DSpark Kernels
+// ============================================================================
+struct ArgmaxPair {
+    float    val;
+    uint32_t id;
+};
+
+void launch_embed_gather(
+    const __nv_bfloat16* embed_table, __nv_bfloat16* out_h,
+    const KimiStepState* d_state, const uint32_t* explicit_tokens,
+    uint32_t explicit_m, cudaStream_t stream);
+
+void launch_situ_quant(
+    const __nv_bfloat16* gate, const __nv_bfloat16* up,
+    uint8_t* out_q, uint8_t* out_s, uint32_t width,
+    const KimiStepState* d_state, uint32_t explicit_m, cudaStream_t stream);
+
+void launch_routed_norm_quant(
+    const float* x_in, const __nv_bfloat16* norm_w,
+    uint8_t* out_q, uint8_t* out_s,
+    const KimiStepState* d_state, uint32_t explicit_m, cudaStream_t stream);
+
+void launch_vocab_local_argmax(
+    const __nv_bfloat16* logits, uint32_t vocab_offset, uint32_t local_vocab,
+    float* out_val, uint32_t* out_id,
+    const KimiStepState* d_state, uint32_t explicit_m, cudaStream_t stream);
+
+#ifndef KIMI_LOGPROB_SHARD_DEFINED
+#define KIMI_LOGPROB_SHARD_DEFINED
+struct alignas(16) KimiLogprobShard {
+    double   shard_sum;
+    float    local_max;
+    float    chosen_logit;
+    uint32_t top_k;
+    uint32_t inf_count;
+    uint32_t chosen_valid;   // 0 = non-owner rank, 1 = finite/-Inf, 2 = NaN
+    uint32_t reserved0;
+    uint32_t top_ids[KIMI_MAX_TOP_LOGPROBS];
+    float    top_logits[KIMI_MAX_TOP_LOGPROBS];
+};
+static_assert(sizeof(KimiLogprobShard) == 192u, "KimiLogprobShard size mismatch");
+static_assert(alignof(KimiLogprobShard) == 16u, "KimiLogprobShard align mismatch");
+#endif
+
+void launch_vocab_local_logprobs(
+    const __nv_bfloat16* logits,
+    uint32_t vocab_offset,
+    uint32_t local_vocab,
+    const uint32_t* d_row_indices,
+    const uint32_t* d_chosen_tokens,
+    uint32_t num_rows,
+    uint32_t top_k,
+    KimiLogprobShard* out_shards,
+    cudaStream_t stream);
+
+void launch_dspark_markov_shortlist(
+    const uint32_t* shortlist_ids, const float* shortlist_base,
+    const __nv_bfloat16* markov_w1, const __nv_bfloat16* markov_w2,
+    uint32_t prev_tok, float* out_scores, uint32_t* out_best_tok,
+    cudaStream_t stream);
+
+void launch_kda_commit_leaf(
+    const float* kda_tree_states, float* kda_committed_state,
+    const KimiStepState* d_state, cudaStream_t stream,
+    const __nv_bfloat16* conv_tree_hist = nullptr,
+    __nv_bfloat16* conv_committed_hist = nullptr);
+
+// v7 Log-Structured Tree-KDA: compact (k, v, dec, rate) log per (node, head) = 388 floats = 1552 B
+// Saves 1.05 GiB/rank (26.7 MiB vs 1,104 MiB) & cuts tree-KDA DRAM traffic 4.7x!
+static constexpr uint32_t KIMI_KDA_LOG_STRIDE = 388u;  // k[128], v[128], dec[128], rate[1], pad[3]
+static constexpr size_t   KIMI_KDA_LOG_LAYER_BYTES =
+    size_t(KIMI_MAX_DECODE_M) * size_t(KIMI_HEADS_TP6) * size_t(KIMI_KDA_LOG_STRIDE) * sizeof(float);
+
+void launch_kda_tree_log_decode(
+    const __nv_bfloat16* q_raw, const __nv_bfloat16* k_raw,
+    const __nv_bfloat16* v_raw, const __nv_bfloat16* g_raw,
+    const __nv_bfloat16* fb_raw, const __nv_bfloat16* b_raw,
+    const __nv_bfloat16* conv_q, const __nv_bfloat16* conv_k, const __nv_bfloat16* conv_v,
+    const float* dt_bias, const float* a_log, const __nv_bfloat16* o_norm,
+    __nv_bfloat16* conv_hist_q, __nv_bfloat16* conv_hist_k, __nv_bfloat16* conv_hist_v,
+    const float* kda_state,          // [16, 128, 128] read-only committed root!
+    float* kda_tree_log,             // [16, 16, 388] compact per-node log!
+    __nv_bfloat16* conv_tree_hist,   // [16, 9 * 2048] post-node conv history
+    float* kda_y_scratch,            // [16, 2048] FP32 scratch
+    __nv_bfloat16* out_bf16, uint8_t* out_fp8, uint8_t* out_fp8_scales,
+    const KimiStepState* d_state, uint32_t explicit_m, cudaStream_t stream);
+
+cudaError_t launch_kda_commit_log(
+    const float* kda_tree_log,       // [16, 16, 388]
+    float* kda_committed_state,      // [16, 128, 128] updated in-place along accepted_path!
+    const KimiStepState* d_state,
+    cudaStream_t stream,
+    const __nv_bfloat16* conv_tree_hist = nullptr,
+    __nv_bfloat16* conv_committed_hist = nullptr);
+
+cudaError_t launch_kda_commit_log_multi(
+    const float* kda_tree_log0,
+    float* kda_committed_state0,
+    const __nv_bfloat16* conv_tree_hist0,
+    __nv_bfloat16* conv_committed_hist0,
+    uint64_t layer_stride_bytes,
+    uint32_t num_layers,
+    const KimiStepState* d_state,
+    cudaStream_t stream);
+
+void launch_add_residual_bf16(
+    __nv_bfloat16* dst_prefix, const __nv_bfloat16* delta_a, const float* delta_b_f32,
+    uint32_t width, const KimiStepState* d_state, uint32_t explicit_m, cudaStream_t stream);
+
+// Pack [moe_accum_f32(3584) || shared_f32(7168)] -> [M, 10752] BF16 for 1 combined FFN AllReduce!
+static constexpr uint32_t KIMI_MOE_SHARED_COLS = KIMI_ROUTED_HIDDEN + KIMI_HIDDEN;  // 10,752
+
+void launch_pack_moe_shared_bf16(
+    const float* moe_accum_f32, const float* shared_f32,
+    __nv_bfloat16* packed_out, const KimiStepState* d_state, uint32_t explicit_m, cudaStream_t stream);
+
+// Exact post-AllReduce routed_norm on full [M, 3584] inside packed [M, 10752] -> MXFP8 for up_proj!
+void launch_routed_norm_quant_packed_bf16(
+    const __nv_bfloat16* packed_full, const __nv_bfloat16* norm_w,
+    uint8_t* out_q, uint8_t* out_s,
+    const KimiStepState* d_state, uint32_t explicit_m, cudaStream_t stream);
+
+// Final FFN residual add: prefix += up_proj_out + packed_full[:, 3584..10752]
+void launch_add_routed_shared_residual(
+    __nv_bfloat16* dst_prefix, const __nv_bfloat16* up_proj_out, const __nv_bfloat16* packed_full,
+    const KimiStepState* d_state, uint32_t explicit_m, cudaStream_t stream);
+
+// Pure-FP32 variants (zero intermediate BF16 rounding before routed_norm or shared residual add!)
+void launch_pack_moe_shared_f32(
+    const float* moe_accum_f32, const float* shared_f32, float* packed_out_f32,
+    const KimiStepState* d_state, uint32_t explicit_m, cudaStream_t stream);
+
+void launch_routed_norm_quant_packed_f32(
+    const float* packed_full_f32, const __nv_bfloat16* norm_w,
+    uint8_t* out_q, uint8_t* out_s,
+    const KimiStepState* d_state, uint32_t explicit_m, cudaStream_t stream);
+
+void launch_add_routed_shared_residual_f32(
+    __nv_bfloat16* dst_prefix, const __nv_bfloat16* up_proj_out, const float* packed_full_f32,
+    const KimiStepState* d_state, uint32_t explicit_m, cudaStream_t stream);
+
+// ============================================================================
+// 4. Fused KDA (Conv1d + SiLU + RMS + Decay + Tree-KDA + O-Norm*Gate)
+// ============================================================================
+void launch_kda_fused_decode(
+    const __nv_bfloat16* q_raw,      // [M, 2048]
+    const __nv_bfloat16* k_raw,      // [M, 2048]
+    const __nv_bfloat16* v_raw,      // [M, 2048]
+    const __nv_bfloat16* g_raw,      // [M, 2048]
+    const __nv_bfloat16* fb_raw,     // [M, 2048]
+    const __nv_bfloat16* b_raw,      // [M, 16]
+    const __nv_bfloat16* conv_q,     // [2048, 4]
+    const __nv_bfloat16* conv_k,     // [2048, 4]
+    const __nv_bfloat16* conv_v,     // [2048, 4]
+    const float* dt_bias,            // [2048]
+    const float* a_log,              // [16]
+    const __nv_bfloat16* o_norm,     // [128]
+    __nv_bfloat16* conv_hist_q,      // [3, 2048] committed history
+    __nv_bfloat16* conv_hist_k,      // [3, 2048]
+    __nv_bfloat16* conv_hist_v,      // [3, 2048]
+    float* kda_state,                // [16, 128, 128] FP32 recurrent state (committed)
+    float* kda_tree_states,          // [16, 16, 128, 128] per-node scratch states
+    __nv_bfloat16* out_bf16,         // [M, 2048]
+    uint8_t* out_fp8,                // [M, 2048] fused act_quant for o_proj
+    uint8_t* out_fp8_scales,         // [M, 64]
+    const KimiStepState* d_state,
+    uint32_t explicit_m,
+    cudaStream_t stream,
+    __nv_bfloat16* conv_tree_hist = nullptr,   // optional [16, 3, 3, 2048] post-node conv history
+    float* kda_y_scratch = nullptr);           // optional [16, 2048] FP32 scratch -> enables 64-CTA split-V KDA!
+
+// v8 Heterogeneous Batched Tree-KDA + Fused FP32->MXFP8 Act-Quant (0-ULP match to single-stream KDA!)
+void launch_batched_kda_step_quant(
+    const uint32_t* d_row_in_slots,  // [B] KDA slab input slot per row
+    const uint32_t* d_row_out_slots, // [B] KDA slab output slot per row
+    const uint32_t* d_seq_starts,    // [num_seqs] starting row index per seq
+    const uint32_t* d_seq_counts,    // [num_seqs] row count per seq
+    uint32_t num_seqs,
+    uint32_t layer,
+    uint32_t num_kda_layers,
+    const __nv_bfloat16* q_raw,      // [B, 2048]
+    const __nv_bfloat16* k_raw,      // [B, 2048]
+    const __nv_bfloat16* v_raw,      // [B, 2048]
+    const __nv_bfloat16* g_raw,      // [B, 2048]
+    const __nv_bfloat16* fb_raw,     // [B, 2048]
+    const __nv_bfloat16* b_raw,      // [B, 16]
+    const __nv_bfloat16* conv_q,     // [2048, 4]
+    const __nv_bfloat16* conv_k,     // [2048, 4]
+    const __nv_bfloat16* conv_v,     // [2048, 4]
+    const float* dt_bias,            // [2048]
+    const float* a_log,              // [16]
+    const __nv_bfloat16* o_norm,     // [128]
+    float* kda_state_slab,           // [slots, num_kda_layers, 16, 128, 128] FP32
+    __nv_bfloat16* kda_conv_slab,    // [slots, num_kda_layers, 9, 2048] BF16
+    __nv_bfloat16* out_bf16,         // [B, 2048]
+    uint8_t* out_fp8,                // [B, 2048] fused FP32->MXFP8 act_quant for o_proj
+    uint8_t* out_fp8_scales,         // [B, 64]
+    cudaStream_t stream);
+
+// v8 Strided Batched Exact Causal DSA Top-2048 (0-ULP match to ctx_v6 over sched_v7 d_dsa_kv_slab!)
+// Supports both replicated (world=1) and 6-way sharded (rank scores owned pages + rank 0 scores staged).
+void launch_batched_dsa_select_topk_strided(
+    const __nv_bfloat16* d_dsa_layer_base,  // sched_v7 dsa_slab + mla_idx * 256 * 128
+    uint64_t dsa_page_stride_elems,         // num_mla_layers * 256 * 128
+    uint32_t max_local_pages,
+    const uint32_t* d_local_page_table,     // [max_logical_pages] -> local phys page or 0xFFFFFFFF
+    uint32_t max_logical_pages,
+    const uint32_t* d_owned_logical_pages,  // [num_owned_pages] ascending logical page IDs owned here
+    uint32_t num_owned_pages,
+    uint32_t committed_kv_len,
+    const __nv_bfloat16* d_stage_dsa,       // [M, 128] or nullptr
+    uint32_t include_staged,                // 1 on rank 0 / replicated; 0 on sharded ranks 1..5
+    const __nv_bfloat16* d_q_idx,           // [M, 32, 128]
+    const __nv_bfloat16* d_head_w_bf16,     // [M, 32]
+    uint32_t M,                             // 1..16
+    uint32_t keep_k,                        // 2048
+    float* d_scr_scores,                    // [M, max_keys_cap]
+    uint32_t* d_scr_pos,                    // [M, max_keys_cap]
+    uint32_t* d_scr_slots,                  // [M, max_keys_cap]
+    uint32_t max_keys_cap,
+    uint32_t* d_scr_hist,                   // [M, 2048]
+    uint32_t* d_scr_meta,                   // [M, 4]
+    uint32_t* d_out_slots,                  // [M, keep_k]
+    uint32_t* d_out_pos,                    // [M, keep_k]
+    float* d_out_scores,                    // [M, keep_k]
+    uint32_t* d_out_counts,                 // [M]
+    cudaStream_t stream);
+
+// Helper: populate [0..committed_kv_len-1] identity slots for shared committed KV gather
+void launch_build_identity_slots(uint32_t* d_slots, uint32_t count, cudaStream_t stream);
+
+// Helper: broadcast shared gathered committed KV [committed_kv_len, 576] + causal staged [0..row]
+// into per-row [M, keep_k, 576] + d_counts[M] ready for ctx_v6_mla_attend_gathered!
+void launch_broadcast_shared_kv_with_staged(
+    const __nv_bfloat16* d_shared_committed_kv,  // [committed_kv_len, 576] (nullable if 0)
+    uint32_t committed_kv_len,
+    const __nv_bfloat16* d_stage_mla,            // [M, 576]
+    uint32_t M,
+    uint32_t keep_k,
+    __nv_bfloat16* d_out_gathered_kv,            // [M, keep_k, 576]
+    uint32_t* d_out_counts,                      // [M]
+    cudaStream_t stream);
+
+// ============================================================================
+// 5. Fused MLA-DSA Tree Attention (Index + Top-2048 + Absorbed MLA64 + Gate)
+// ============================================================================
+void launch_mla_dsa_decode(
+    const __nv_bfloat16* q_nope,     // [M, 16, 512] absorbed q_nope @ W_uk
+    const __nv_bfloat16* q_rope,     // [M, 16, 64]
+    const __nv_bfloat16* kv_cache,   // [kv_len, 576] latent(512) + rope(64)
+    const __nv_bfloat16* g_raw,      // [M, 2048]
+    const uint32_t* topk_idx,        // [M, keep] selected KV indices (nullptr = full kv_len)
+    uint32_t kv_len,
+    uint32_t keep_k,
+    __nv_bfloat16* out_latent,       // [M, 16, 512]
+    const KimiStepState* d_state,
+    uint32_t explicit_m,
+    cudaStream_t stream,
+    float* partial_acc = nullptr,
+    float* partial_ml  = nullptr,
+    const __nv_bfloat16* tree_kv = nullptr);  // optional [16, 576] node-staged tree KV!
+
+void launch_rms_norm_quant(
+    const __nv_bfloat16* x_in, const __nv_bfloat16* norm_w,
+    __nv_bfloat16* out_bf16, uint8_t* out_q, uint8_t* out_s,
+    uint32_t D, const KimiStepState* d_state, uint32_t explicit_m, cudaStream_t stream);
+
+void launch_mla_absorb_q(
+    const __nv_bfloat16* q_b_out, const __nv_bfloat16* kv_b_w,
+    __nv_bfloat16* out_q_abs, __nv_bfloat16* out_q_pe,
+    const KimiStepState* d_state, uint32_t explicit_m, cudaStream_t stream,
+    uint32_t wuk_stride_rows = 256u);
+
+void launch_mla_kv_norm_append(
+    const __nv_bfloat16* kv_a_out, const __nv_bfloat16* kv_norm_w,
+    __nv_bfloat16* kv_cache, uint32_t start_pos, uint32_t kv_cap,
+    const KimiStepState* d_state, uint32_t explicit_m, cudaStream_t stream,
+    __nv_bfloat16* tree_kv = nullptr);
+
+// Centered affine DSA k_norm + append into dsa_cache[pos] (M=1 in-place) OR stage_dsa[row] (tree)!
+void launch_dsa_k_norm_append(
+    const __nv_bfloat16* k_proj,      // [M, 128]
+    const __nv_bfloat16* k_norm_w,    // [128]
+    const __nv_bfloat16* k_norm_b,    // [128]
+    __nv_bfloat16* dsa_cache,         // [kv_cap, 128]
+    uint32_t start_pos, uint32_t kv_cap,
+    const KimiStepState* d_state, uint32_t explicit_m, cudaStream_t stream,
+    __nv_bfloat16* stage_dsa = nullptr);
+
+// Fused v5 coalesced W_uv unabsorb * sigmoid(g) + optional MXFP8 act_quant (supports d_state inside CUDA Graph!)
+void launch_mla_unabsorb_v_coalesced_state(
+    const __nv_bfloat16* out_latent,      // [M, 16, 512]
+    const __nv_bfloat162* wuv_packed,     // [16, 256, 128] bf16x2
+    const __nv_bfloat16* g_raw,           // [M, 2048]
+    __nv_bfloat16* out_bf16, uint8_t* out_q, uint8_t* out_s,
+    const KimiStepState* d_state, uint32_t explicit_m, cudaStream_t stream);
+
+// Fast causal MLA prefill for start_pos + M <= 2048 (1 CTA per token row, 16 heads share SMEM KV, 0 spills!)
+void launch_mla_prefill_causal(
+    const __nv_bfloat16* q_nope,          // [M, 16, 512]
+    const __nv_bfloat16* q_rope,          // [M, 16, 64]
+    const __nv_bfloat16* kv_cache,        // [kv_cap, 576] (already contains [0 .. start_pos + M - 1])
+    uint32_t start_pos,
+    uint32_t M,
+    __nv_bfloat16* out_latent,            // [M, 16, 512]
+    cudaStream_t stream);
+
+void launch_mla_commit_kv_path(
+    const __nv_bfloat16* tree_kv,
+    __nv_bfloat16* kv_cache,
+    uint32_t kv_cap,
+    const KimiStepState* d_state,
+    cudaStream_t stream);
+
+void launch_mla_unabsorb_v_gate_quant(
+    const __nv_bfloat16* out_latent, const __nv_bfloat16* kv_b_w,
+    const __nv_bfloat16* g_raw, __nv_bfloat16* out_bf16,
+    uint8_t* out_q, uint8_t* out_s,
+    const KimiStepState* d_state, uint32_t explicit_m, cudaStream_t stream);
+
+void launch_dsa_indexer_score_topk(
+    const __nv_bfloat16* q_idx,      // [M, 32, 128]
+    const __nv_bfloat16* k_cache,    // [kv_len, 128]
+    const float* head_weights,       // [M, 32]
+    uint32_t kv_len,
+    uint32_t keep_k,
+    uint32_t* out_topk_idx,          // [M, keep_k]
+    const KimiStepState* d_state,
+    uint32_t explicit_m,
+    cudaStream_t stream);
+
+// ============================================================================
+// 6. Contiguous TP6 k1p5 MoE (Fused FC1 + QUAD-ob Down + Prefill bm=64 PF_WT_DB)
+//    & Fast trellis_k2 Shared MLP
+// ============================================================================
+struct ActiveExpertGroup {
+    uint32_t expert_id;              // 0..895
+    uint32_t nr;                     // 1..8 active rows in this group
+    uint32_t row_ids[8];             // token row index in 0..M-1
+    float    gates[8];               // routing weight per row
+    uint8_t  k_slots[8];             // top-k rank index in 0..15 for deterministic partial reduction!
+};
+
+// Build grouped expert dispatch table on GPU from router outputs (M <= 16)
+void launch_moe_group_dispatch(
+    const uint32_t* topk_ids,        // [M, 16]
+    const float* topk_gates,         // [M, 16]
+    ActiveExpertGroup* groups,       // [max_groups]
+    uint32_t* d_num_groups,          // [1]
+    const KimiStepState* d_state,
+    uint32_t explicit_m,
+    cudaStream_t stream);
+
+// Single-CTA Fused TP6 k1p5 FC1 (gate + up + situ_join + wht128 -> compact down_btab)
+// Weight blob per expert: [gate_k1p5(344064B) | up_k1p5(344064B) | down_k1p5(344064B) | f16_scales(24576B)]
+void launch_moe_tp6_k1p5_fc1_fused(
+    const __nv_bfloat16* x_latent,   // [M, 3584]
+    const uint8_t* moe_blobs,        // [896 * KIMI_EXPERT_STRIDE_BYTES] contiguous
+    const ActiveExpertGroup* groups,
+    const uint32_t* d_num_groups,
+    uint32_t max_groups,
+    uint32_t* down_btab,             // [max_groups, 4, 512] compact f16 B-fragments
+    cudaStream_t stream);
+
+// QUAD-ob (4 output blocks = 512 cols/CTA) TP6 k1p5 Down with L2::evict_first
+// When moe_partials != nullptr ([M, 16, 3584] L2-resident), writes non-atomic float4 partials
+// and reduces k=0..15 in exact fixed order (100% deterministic, zero atomicAdd, zero memset!).
+void launch_moe_tp6_k1p5_down_quadob(
+    const uint32_t* down_btab,       // [max_groups, 4, 512]
+    const uint8_t* moe_blobs,        // [896 * KIMI_EXPERT_STRIDE_BYTES] contiguous
+    const ActiveExpertGroup* groups,
+    const uint32_t* d_num_groups,
+    uint32_t max_groups,
+    float* out_accum,                // [M, 3584] FP32
+    cudaStream_t stream,
+    float* moe_partials = nullptr,   // optional [16, 16, 3584] FP32 deterministic partials
+    const KimiStepState* d_state = nullptr,
+    uint32_t explicit_m = 0u,
+    const uint32_t* topk_ids = nullptr);
+
+// Fast trellis_k2 (K2=4) Shared MLP (FFN_TP6 = 1024, HIDDEN = 7168, supports M=1..16!)
+void launch_shared_k2_mlp(
+    const __nv_bfloat16* x_ffn,      // [M, 7168]
+    const uint8_t* gate_k2,          // [8 * 56 * 64 * 64B] = 1,835,008 B
+    const uint8_t* up_k2,            // 1,835,008 B
+    const uint8_t* down_k2,          // 1,835,008 B
+    const __half* scales_f16,        // gate_su[7168], gate_sv[1024], up_su[7168], up_sv[1024], down_su[1024], down_sv[7168]
+    uint32_t* btab_scratch,          // [8 * 512]
+    float* out_hidden,               // [M, 7168] FP32
+    const KimiStepState* d_state,
+    uint32_t explicit_m,
+    cudaStream_t stream,
+    float* partial_scratch = nullptr);  // optional dedicated 64 KiB [16384] FP32 scratch (required for M>8!)
+
+// Prefill TP6 k1p5 MoE (bm = 64 WITH PF_WT_DB = true!)
+void launch_moe_tp6_k1p5_prefill(
+    const uint32_t* xpre_btab,       // [num_tiles, 28, 8 * 512] pre-WHT'd f16 B-frags (bm=64)
+    const uint32_t* tile_expert_id,  // [num_tiles]
+    const uint32_t* tile_active_ti,  // [num_tiles] (1..8 active 8-row sub-tiles)
+    const uint8_t* moe_blobs,        // [896 * KIMI_EXPERT_STRIDE_BYTES]
+    uint32_t num_tiles,
+    uint32_t* down_pre_btab,         // [num_tiles, 4, 8 * 512]
+    float* out_tile_buf,             // [num_tiles, 64, 3584]
+    cudaStream_t stream);
+
+}  // namespace kimi
+
+// Exact sharded FP64 Philox4x32-10 Gumbel-Max argmax (inlined from lmhead_cert)
+typedef enum KimiLmHeadCertStatus {
+    KIMI_LMHEAD_CERT_OK              = 0,
+    KIMI_LMHEAD_CERT_ERR_INVALID_ARG = -1,
+    KIMI_LMHEAD_CERT_ERR_CUDA        = -2,
+    KIMI_LMHEAD_CERT_ERR_OOM         = -3,
+    KIMI_LMHEAD_CERT_ERR_UNSUPPORTED = -4
+} KimiLmHeadCertStatus;
+
+typedef struct KimiLmHeadArgmaxPairF64 {
+    double   score;
+    uint32_t global_id;
+    uint32_t _pad;
+} KimiLmHeadArgmaxPairF64;
+
+static_assert(sizeof(KimiLmHeadArgmaxPairF64) == 16u, "KimiLmHeadArgmaxPairF64 must be 16 bytes");
+
+extern "C" KimiLmHeadCertStatus kimi_lmhead_sharded_gumbel_argmax_f64(
+    const uint16_t*          d_bf16_logits,
+    uint32_t                 M,
+    uint32_t                 N_local,
+    uint32_t                 vocab_offset,
+    float                    temperature,
+    uint64_t                 seed,
+    const uint64_t*          d_abs_pos,
+    KimiLmHeadArgmaxPairF64* d_out_pairs,
+    cudaStream_t             stream);

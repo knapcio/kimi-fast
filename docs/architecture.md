@@ -1,0 +1,87 @@
+# Architecture
+
+`kimi-fast` is a **100% standalone, zero-Tessera** inference engine engineered specifically for **Kimi-K3.1-Pro (2.8T, `exlr8-k1p5`) + DSpark** on a **6× NVIDIA DGX Spark (Blackwell GB10 `sm_121a`)** dual-rail 200G RoCE cluster.
+
+```text
+                       ┌────────────────────────────────────────────────┐
+   HTTP / SSE (OpenAI) │  front/ — kimi-serve v1.0.0 (Standalone Rust)  │
+  ◄───────────────────►│  Hyper 1.x · HF Tokenizer · XTML · StopFilter │
+                       │  C=1..16 Async Scheduler · Prometheus /metrics │
+                       └───────────────────────┬────────────────────────┘
+                                               │ dlopen (kimi_fast.h + kimi_fast_batch.h)
+                                               ▼
+                       ┌────────────────────────────────────────────────┐
+                       │  src/ — libkimi_fast.so (C++17 / CUDA sm_121a) │
+                       │  93-layer static engine (69 KDA + 24 MLA/DSA)  │
+                       └──┬───────┬───────┬───────┬───────┬───────┬─────┘
+                          │       │       │       │       │       │
+        ┌─────────────────┘       │       │       │       │       └─────────────────┐
+        ▼                         ▼       │       │       ▼                         ▼
+┌───────────────┐ ┌───────────────┐       │       │ ┌───────────────┐ ┌───────────────┐
+│ pack_v6/      │ │ prefill_v7/   │       │       │ │ ctx_v6/       │ │ sched_v7/ +   │
+│ O_DIRECT VMM  │ │ 1-Shot Bulk   │       │       │ │ 6-Way Sharded │ │ nvme_cache_v8 │
+│ rank{r}.kimi  │ │ Sharded KDA & │       │       │ │ 1M/2M BF16 KV │ │ Lockstep TP6  │
+│ ~13s/17s Boot │ │ MoE Prefill   │       │       │ │ Certified DSA │ │ Radix Prefix  │
+└───────────────┘ └───────────────┘       │       │ └───────────────┘ └───────────────┘
+                                          │       │
+                          ┌───────────────┘       └───────────────┐
+                          ▼                                       ▼
+                ┌───────────────────┐                   ┌───────────────────┐
+                │ comm_v5/          │                   │ dspark_tree/ +    │
+                │ Raw libibverbs    │                   │ spec_boost_v7/    │
+                │ Dual-Rail CX-7    │                   │ SpecTree + SAM +  │
+                │ Fast-30 Mesh      │                   │ FP64 Gumbel-Max   │
+                └───────────────────┘                   └───────────────────┘
+```
+
+---
+
+## Subsystem Breakdown
+
+### 1. Standalone Frontend (`front/`, `kimi-serve 1.0.0`)
+- Zero-Tessera, zero-CUDA-link Rust OpenAI HTTP/SSE server (`rust-version = "1.88"`) built on `tokio` + `hyper` 1.x + Hugging Face `tokenizers`.
+- Dynamically loads `libkimi_fast.so` via `dlopen` (`include/kimi_fast.h` for single-stream and `include/kimi_fast_batch.h` for `C=1..16` continuous batching with fail-closed `abi_version == 1` capability negotiation and authoritative `--lib` resolution).
+- Enforces `--max-model-len` independently of `--kv-cache-tokens` (default verified launch: `1M` per-request context / `2M` exact 6-way sharded BF16 KV pool; `2.5M` opt-in).
+- Enforces pre-tokenization admission bounds (`max_in_flight=64`), explicit HTTP error classification (`400`/`404`/`503`/`500`), and explicit terminal `Done` events on batched streams.
+- Native Kimi XTML chat template renderer and streaming parser (`reasoning_content`, `content`, `tool_calls`) with unified incremental `StopFilter` and bounded SSE backpressure (`28/28` unit & mock-FFI integration tests passing).
+- Exports Prometheus `/metrics` (`vllm:spec_decode_num_drafts*`, `vllm:spec_decode_num_draft_tokens*`, `vllm:spec_decode_num_accepted_tokens*`, `vllm:prefix_cache_*`, `vllm:kv_cache_size_tokens`, `tessera:prefix_cache_*`, `tessera:batch_concurrency_max`) plus per-request `usage.step_stats`.
+
+### 2. Core Engine & Compute (`src/`, `kernels_v5/`)
+- Targets Kimi-K3.1-Pro (`2.8T`, 93 layers = 69 KDA + 24 NoPE MLA/DSA, 896 Trellis `k1p5` experts, `top_k = 16`, `hidden = 7,168`, `vocab = 163,840`, `AttnRes`).
+- All `sm_121a` CUDA kernels compiled with `0 B` stack frame and `0 B` register spills.
+- Shards `down_proj`, `up_proj`, and router projections across TP6 to minimize per-step LPDDR5x traffic on GB10 (`273 GB/s` unified memory), with high-priority side-stream router overlap (`RTR_OVERLAP`) and multi-row MLA decode (`MLA_MULTIROW`).
+- Enforces exact embedding and tensor dtype/shape/byte-size checks on both safetensors and `pack_v6` load paths.
+
+### 3. Fast `O_DIRECT` VMM Boot (`pack_v6/`)
+- Pre-packs each rank's exact TP6/EP6 weight shard into `rank{r}.kimi` aligned for `O_DIRECT` direct-to-VMM streaming, avoiding Linux page-cache pressure on unified-memory GB10 nodes.
+- Loads `92.36 GiB`/Spark in **`11.68–13.16 s`** (`~13 s` rank 0, **`~17 s`** full 6-node cluster ready — `~3.9×` faster than Tessera Wave 7a's `66.7 s`).
+
+### 4. Sharded 1-Shot Bulk Prefill (`prefill_v7/`)
+- Chunked, batched KDA + MLA + MoE prefill with `KIMI_FAST_SHARDED_PF_BULK_KV=1` (`<=64K` 1-shot bulk KV+DSA gather across 6-way sharded KV) and `KIMI_PF_MOE_DOWN_PREFETCH=1` (`0 B` spills).
+- Sustains **`711.9 / 705.5 / 659.9 / 588.7 / 426.2 tok/s`** cold prefill across `4K / 8K / 16K / 32K / 64K` and **`227.9 tok/s` cold / `21.9 tok/s` decode** at `128K` (`143,461` tokens) in default `2M` sharded KV mode, cutting `speedbench quick` median TTFT to **`502 ms`**.
+
+### 5. Dual-Rail RoCE Transport (`comm_v5/`)
+- Raw `libibverbs` dual-rail 200G ConnectX-7 mesh (devices and RoCE v2 GID indices selected via `--verbs`, fixed `IBV_MTU_1024` path MTU) over a dedicated RoCE switch (e.g. MikroTik CRS812).
+- Deterministic rank-ordered summation (`rank 0..5`) with BF16-wire / FP32-summed attention and dense-FFN collectives, FP32 MoE+shared collectives, Fast-30 decode collectives (`DR_FAST`, `CREDIT_FAST`, `DECODE_SPLIT_SHARED` paired owner-slice AR + owner-fused `up_proj` AllGather), and explicit workaround for the CUDA 13.0.88 `ptxas` `sm_121a` `ULEA.HI` codegen bug.
+- Rank 0 binds its TCP bootstrap listener strictly to rank 0's configured `--peers` IPv4 (default port `29500`), verifies peer source IPv4 membership and `StartupDigest`, and exchanges RDMA QP metadata over an **isolated, trusted RoCE fabric** (see [docs/running.md](running.md)).
+
+### 6. Distributed Exact Sharded Context & Certified DSA (`ctx_v6/`)
+- **6-way token-page sharding** across all 6 Sparks: each rank stores `1/6` of MLA KV + DSA keys + per-page bounds, reducing `1M` exact BF16 context from `33.00 GiB/rank` replicated to **`5.53 GiB/rank`** (`4.50 GiB` MLA + `1.00 GiB` DSA + `24.3 MiB` bounds).
+- **Live-verified default:** **`1M` (`1,048,576`) native per-request context / `2M` (`2,097,152`) exact BF16 sharded KV pool** (`~11.0 GiB/rank`, leaving `9.5–10.6 GiB` free unified RAM/node on 128 GB GB10), with up to **`2.5M`** (`2,621,440`) exact sharded BF16 KV opt-in.
+- **Certified lossless DSA page pruning:** Per-page `[min, max]` key bounds prune up to `90.5%` of pages at `1M` with **`0/2048` diffs** against exhaustive FP32 top-2048 selection (including adversarial 1-ULP ties and all-equal ties).
+- **6-way split-KV MLA merge:** Online log-sum-exp FP32 merge (`32.1 KiB/row/layer`, `4.6 µs` at `M=1` on GB10) with explicit `NaN` propagation on corrupted shards and strided multi-layer slab support.
+
+### 7. Continuous Batching, Lockstep TP6 Reclaim & Prefix-Tree Cache (`sched_v7/`)
+- Heterogeneous `C = 1..16` continuous batching mixing chunked prefill slices and branching SpecTree decode rows in a single forward pass.
+- **Deterministic TP6 lockstep reclaim:** Eliminates non-deterministic `cudaEventQuery()` LIFO page-pool reordering across TP6 ranks via lockstep reclaim mode, Phase 2a/2b commit splitting, deterministic `node_id` LRU tie-breaking, and rank-uniform page-boundary sync gating.
+- **0-byte KDA pointer-swap commit (`4.2 µs` mean on GB10):** Commits accepted KDA recurrent states by swapping slot indices instead of copying 71 MiB/seq states.
+- **256-token Radix Prefix-Tree Cache:** Shares both MLA KV pages and KDA+conv checkpoints across concurrent requests (`61.0×` cached TTFT speedup at `32K`), with explicit `SCHED_ERR_ADMISSION` backpressure (never OOM).
+
+### 8. Speculative Decoding (`dspark_tree/`, `spec_boost_v7/`)
+- **`dspark_tree/`:** 5-layer `sm_121a` GPU `DSpark` backbone (`3.484 ms` TP6 1-pass on GB10, `lm_head` at `240.4 GB/s`), sharded `fc` + overlapped tap ingest, Top-256 Markov shortlist (`56 µs`), single-CTA GPU Best-First `SpecTree` (`142 µs`), and dynamic draft sizing (`SPEC_DYN_M`).
+- **`spec_boost_v7/`:** Suffix-Automaton (SAM) exact prompt/context n-gram draft augmentation fused with DSpark tree candidates (zero extra target cost, output-identical target verification).
+- **Lossless Verification (`src/kernels_extra_dspark.cu` + `dspark_tree/`):** Exact greedy and coupled sharded FP64 `Philox4x32` Gumbel-Max verification guaranteeing token-identical output to no-draft decode of the engine, alongside SpecInfer residual rejection sampling guaranteeing distribution equivalence (`KL = 0.0`).
+
+### 9. Opt-In L2 NVMe Prefix Cache (`nvme_cache_v8/`)
+- Disabled by default (`0` directories/files created unless `--nvme-cache-dir` is passed or a non-empty `KIMI_FAST_NVME_CACHE_DIR` environment variable is inherited on all 6 ranks in lockstep).
+- Persists 256-token prefix blocks (header token IDs + BF16 MLA KV + FP32 KDA checkpoints) with `0700`/`0600` permissions, bounded disk budget (`200 GiB` default), `150 GiB` min-free floor, `72 h` idle TTL, and `30 d` hard max age. See [docs/running.md](running.md) for retention and purge guidance.

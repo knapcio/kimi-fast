@@ -1,0 +1,404 @@
+// sched_internal.h — Internal C++17 ownership structures for sched_v7
+#pragma once
+
+#include "sched_v7.h"
+
+#include <cstdint>
+#include <deque>
+#include <memory>
+#include <unordered_map>
+#include <vector>
+
+namespace kimi::sched {
+
+// ============================================================================
+// Exact Prefix-Tree Cache Node (256-token block aligned, zero hash-collision!)
+// ============================================================================
+struct PrefixBlockKey {
+    uint64_t parent_node_id;
+    uint64_t hash_lo;
+    uint64_t hash_hi;
+    uint64_t model_precision_id;
+
+    bool operator==(const PrefixBlockKey& o) const {
+        return parent_node_id == o.parent_node_id &&
+               hash_lo == o.hash_lo &&
+               hash_hi == o.hash_hi &&
+               model_precision_id == o.model_precision_id;
+    }
+};
+
+struct PrefixBlockKeyHash {
+    size_t operator()(const PrefixBlockKey& k) const {
+        uint64_t h = k.parent_node_id ^ (k.hash_lo * 0x9E3779B97F4A7C15ull);
+        h ^= (k.hash_hi * 0xBF58476D1CE4E5B9ull) ^ (k.model_precision_id * 0x94D049BB133111EBull);
+        h ^= h >> 33;
+        return static_cast<size_t>(h);
+    }
+};
+
+struct PrefixNode {
+    uint64_t node_id = 0;
+    uint64_t parent_id = 0;
+    PrefixBlockKey key{};
+    uint32_t tokens[SCHED_PAGE_TOKENS] = {};
+    uint32_t kv_phys_page = SCHED_INVALID_SLOT;
+    uint32_t kda_ckpt_slot = SCHED_INVALID_SLOT;
+    uint32_t pin_count = 0;      // Live sequences holding this block or descendants
+    uint64_t lru_tick = 0;
+    uint64_t last_use_epoch = 0; // Highest GPU epoch that may still read kv_phys_page / kda_ckpt_slot
+    std::vector<uint64_t> children;
+};
+
+struct PrefixTreeCache {
+    uint64_t next_node_id = 1;
+    uint64_t tick = 0;
+    std::unordered_map<uint64_t, std::unique_ptr<PrefixNode>> nodes;
+    // Bucket map handles theoretical 128-bit hash collisions via exact 256-token memcmp!
+    std::unordered_map<PrefixBlockKey, std::vector<uint64_t>, PrefixBlockKeyHash> index;
+};
+
+// ============================================================================
+// Refcounted Shared Global KV Page Pool (4M BF16 / 7M FP8-MLA + BF16-DSA!)
+// Epoch-safe retirement mirrors KdaSlabPool so GPU kernels NEVER read freed pages!
+// ============================================================================
+struct RetiredKvPage {
+    uint32_t page;
+    uint64_t retire_epoch;
+};
+
+struct KvPagePool {
+    uint32_t total_pages = 0;
+    uint32_t used_pages = 0;
+    uint32_t prefix_only_pages = 0;
+    uint32_t world_size = 1;
+    uint32_t free_pages_count = 0;
+    uint32_t next_rr_owner = 0;
+    std::vector<uint32_t> refcount;
+    std::vector<uint8_t>  in_prefix_cache;
+    // Owner-bucketed free lists: owner_free[r] stores free global pages p with (p % world_size) == r.
+    std::vector<std::vector<uint32_t>> owner_free;
+    std::deque<RetiredKvPage> retired;
+
+    void init(uint32_t n, uint32_t ws = 1u) {
+        total_pages = n;
+        used_pages = 0;
+        prefix_only_pages = 0;
+        world_size = (ws > 0u) ? ws : 1u;
+        free_pages_count = n;
+        next_rr_owner = 0u;
+        refcount.assign(n, 0u);
+        in_prefix_cache.assign(n, 0u);
+        owner_free.assign(world_size, {});
+        for (uint32_t r = 0u; r < world_size; r++) {
+            owner_free[r].reserve((n + world_size - 1u) / world_size);
+        }
+        // Push descending so pop_back() yields ascending global page IDs (0, 1, 2, ...)
+        // deterministically across all ranks.
+        for (uint32_t i = n; i > 0u; i--) {
+            uint32_t p = i - 1u;
+            owner_free[p % world_size].push_back(p);
+        }
+        retired.clear();
+    }
+
+    uint32_t free_count() const {
+        return free_pages_count;
+    }
+
+    uint32_t free_count_for_owner(uint32_t owner_rank) const {
+        if (world_size == 0u || owner_free.empty()) return 0u;
+        return static_cast<uint32_t>(owner_free[owner_rank % world_size].size());
+    }
+
+    // Allocates a physical global page owned by `owner_rank % world_size` in O(1).
+    // When `strict == false` and the target bucket is empty, falls back to the next non-empty bucket.
+    uint32_t alloc_page_for_owner(uint32_t owner_rank, bool strict = false) {
+        if (free_pages_count == 0u || world_size == 0u) return SCHED_INVALID_SLOT;
+        uint32_t target = owner_rank % world_size;
+        uint32_t chosen = target;
+        if (owner_free[chosen].empty()) {
+            if (strict) return SCHED_INVALID_SLOT;
+            bool found = false;
+            for (uint32_t off = 1u; off < world_size; off++) {
+                uint32_t cand = (target + off) % world_size;
+                if (!owner_free[cand].empty()) {
+                    chosen = cand;
+                    found = true;
+                    break;
+                }
+            }
+            if (!found) return SCHED_INVALID_SLOT;
+        }
+        uint32_t p = owner_free[chosen].back();
+        owner_free[chosen].pop_back();
+        free_pages_count--;
+        refcount[p] = 1u;
+        used_pages++;
+        return p;
+    }
+
+    uint32_t alloc_page() {
+        uint32_t owner = next_rr_owner;
+        next_rr_owner = (world_size > 0u) ? ((next_rr_owner + 1u) % world_size) : 0u;
+        return alloc_page_for_owner(owner, false);
+    }
+
+    void retain(uint32_t p, bool as_prefix = false) {
+        if (p >= total_pages) return;
+        refcount[p]++;
+        if (as_prefix && !in_prefix_cache[p]) {
+            in_prefix_cache[p] = 1u;
+        }
+    }
+
+    // Immediate release ONLY for never-launched rollback pages (never exposed to any GPU kernel!).
+    void release_immediate(uint32_t p, bool from_prefix = false) {
+        if (p >= total_pages || refcount[p] == 0u) return;
+        if (from_prefix) in_prefix_cache[p] = 0u;
+        refcount[p]--;
+        if (refcount[p] == 0u) {
+            used_pages--;
+            owner_free[p % world_size].push_back(p);
+            free_pages_count++;
+        }
+    }
+
+    // Epoch-safe release: queues into retired with `retire_epoch` when refcount hits 0
+    // so in-flight GPU work reading `p` NEVER gets overwritten until GPU completion!
+    void release_safe(uint32_t p, uint64_t retire_epoch, bool from_prefix = false) {
+        if (p >= total_pages || refcount[p] == 0u) return;
+        if (from_prefix) in_prefix_cache[p] = 0u;
+        refcount[p]--;
+        if (refcount[p] == 0u) {
+            retired.push_back(RetiredKvPage{p, retire_epoch});
+        }
+    }
+
+    // Non-head-of-line-blocking reclaim across arbitrary retirement epochs.
+    uint32_t reclaim(uint64_t completed_epoch) {
+        uint32_t reclaimed = 0u;
+        size_t n = retired.size();
+        for (size_t i = 0; i < n; i++) {
+            RetiredKvPage e = retired.front();
+            retired.pop_front();
+            if (e.retire_epoch <= completed_epoch) {
+                if (refcount[e.page] == 0u) {
+                    used_pages--;
+                    owner_free[e.page % world_size].push_back(e.page);
+                    free_pages_count++;
+                    reclaimed++;
+                }
+            } else {
+                retired.push_back(e);
+            }
+        }
+        return reclaimed;
+    }
+
+    uint32_t count_prefix_cached() const {
+        uint32_t c = 0u;
+        for (uint32_t i = 0; i < total_pages; i++) {
+            if (in_prefix_cache[i]) c++;
+        }
+        return c;
+    }
+};
+
+// ============================================================================
+// Generation-Safe KDA State Slab Pool (0-Byte Pointer Swap + Safe Reclamation!)
+// ============================================================================
+struct RetiredKdaSlot {
+    uint32_t slot;
+    uint64_t retire_epoch;
+};
+
+struct KdaSlabPool {
+    uint32_t total_slots = 0;
+    uint32_t used_slots = 0;
+    std::vector<uint32_t> refcount;
+    std::vector<uint64_t> generation;
+    std::vector<uint8_t>  in_prefix_cache;
+    std::vector<uint32_t> free_list;
+    std::deque<RetiredKdaSlot> retired;
+
+    void init(uint32_t n) {
+        total_slots = n;
+        used_slots = 0;
+        refcount.assign(n, 0u);
+        generation.assign(n, 1ull);
+        in_prefix_cache.assign(n, 0u);
+        free_list.resize(n);
+        for (uint32_t i = 0; i < n; i++) free_list[i] = n - 1u - i;
+        retired.clear();
+    }
+
+    uint32_t alloc_slot(uint64_t* out_gen = nullptr) {
+        if (free_list.empty()) return SCHED_INVALID_SLOT;
+        uint32_t s = free_list.back();
+        free_list.pop_back();
+        refcount[s] = 1u;
+        used_slots++;
+        if (out_gen) *out_gen = generation[s];
+        return s;
+    }
+
+    void retain(uint32_t s, bool as_prefix = false) {
+        if (s >= total_slots) return;
+        refcount[s]++;
+        if (as_prefix) in_prefix_cache[s] = 1u;
+    }
+
+    // Immediate release ONLY for never-launched rollback slots.
+    void release_immediate(uint32_t s, bool from_prefix = false) {
+        if (s >= total_slots || refcount[s] == 0u) return;
+        if (from_prefix) in_prefix_cache[s] = 0u;
+        refcount[s]--;
+        if (refcount[s] == 0u) {
+            generation[s]++;
+            used_slots--;
+            free_list.push_back(s);
+        }
+    }
+
+    // Generation-safe release: if refcount hits 0, queues into retired with `retire_epoch`
+    // so in-flight GPU kernels reading `s` NEVER get overwritten until completed_epoch >= retire_epoch!
+    void release_safe(uint32_t s, uint64_t retire_epoch, bool from_prefix = false) {
+        if (s >= total_slots || refcount[s] == 0u) return;
+        if (from_prefix) in_prefix_cache[s] = 0u;
+        refcount[s]--;
+        if (refcount[s] == 0u) {
+            generation[s]++;
+            retired.push_back(RetiredKdaSlot{s, retire_epoch});
+        }
+    }
+
+    // Non-head-of-line-blocking reclaim across arbitrary retirement epochs.
+    uint32_t reclaim(uint64_t completed_epoch) {
+        uint32_t reclaimed = 0u;
+        size_t n = retired.size();
+        for (size_t i = 0; i < n; i++) {
+            RetiredKdaSlot e = retired.front();
+            retired.pop_front();
+            if (e.retire_epoch <= completed_epoch) {
+                if (refcount[e.slot] == 0u) {
+                    used_slots--;
+                    free_list.push_back(e.slot);
+                    reclaimed++;
+                }
+            } else {
+                retired.push_back(e);
+            }
+        }
+        return reclaimed;
+    }
+};
+
+// ============================================================================
+// Per-Sequence State (Strict Domain B Ownership)
+// ============================================================================
+struct SequenceState {
+    uint32_t          seq_id = SCHED_INVALID_SEQ;
+    SchedSeqLifecycle state = SCHED_SEQ_FREE;
+
+    std::vector<uint32_t> tokens;      // Full token history (prompt + generated)
+    uint32_t prompt_len = 0;
+    uint32_t prefill_done = 0;
+    uint32_t committed_pos = 0;
+    uint32_t max_new_tokens = 0;
+    uint32_t generated_tokens = 0;
+    uint32_t prefix_cached_tokens = 0;
+
+    // Committed KDA + conv_hist root slot (updated via 0-Byte Pointer Swap!)
+    uint32_t kda_root_slot = SCHED_INVALID_SLOT;
+    uint64_t kda_root_gen = 0;
+
+    // Sequence logical -> physical 256-token KV page table
+    std::vector<uint32_t> kv_pages;
+    uint32_t* d_page_table = nullptr;  // Stable device buffer [max_seq_pages]
+    uint32_t  d_page_table_synced = 0; // How many entries uploaded to d_page_table
+
+    // Independent per-sequence Philox4x32 RNG state
+    uint64_t rng_seed = 0;
+    uint64_t rng_step = 0;
+
+    // Prefix cache attachment: deepest matched/inserted block node id (0 = root)
+    uint64_t prefix_tip_node = 0;
+    uint32_t prefix_cached_blocks = 0;  // Number of 256-token blocks already registered/pinned in prefix cache
+    std::vector<uint64_t> pinned_prefix_nodes;
+
+    // Ephemeral speculative KDA slots & generations allocated for this sequence in current in-flight batch
+    std::vector<uint32_t> pending_spec_kda_slots;
+    std::vector<uint64_t> pending_spec_kda_gens;
+
+    // Epoch at which a released sequence slot may safely transition SCHED_SEQ_RETIRED -> SCHED_SEQ_FREE
+    uint64_t retire_epoch = 0ull;
+};
+
+struct PendingEpochEvent {
+    uint64_t    epoch = 0ull;
+    cudaEvent_t event = nullptr;
+};
+
+// ============================================================================
+// Shared ExecutionArena (Domain C — ONE Arena Shared Across C=1..16!)
+// ============================================================================
+struct ExecutionArena {
+    SchedRowDesc* d_rows = nullptr;          // [max_batch_rows]
+    uint32_t*     d_seq_kda_roots = nullptr; // [max_seqs] device indirection table for 0-byte swap!
+    uint32_t*     d_swap_seqs = nullptr;     // [max_seqs]
+    uint32_t*     d_swap_slots = nullptr;    // [max_seqs]
+    uint32_t*     d_kv_src_rows = nullptr;   // [max_batch_rows]
+    uint32_t*     d_kv_dst_pages = nullptr;  // [max_batch_rows]
+    uint32_t*     d_kv_dst_offs = nullptr;   // [max_batch_rows]
+};
+
+// Prefix-cache internal helpers (defined in prefix_cache.cpp)
+void prefix_hash_block(const uint32_t* tokens_256, uint64_t* out_lo, uint64_t* out_hi);
+SchedPrefixMatch prefix_cache_lookup_and_pin(
+    SchedEngine* eng, SequenceState& seq, const uint32_t* prompt_tokens, uint32_t prompt_len);
+void prefix_cache_unpin_seq(SchedEngine* eng, SequenceState& seq, uint64_t retire_epoch);
+void prefix_cache_register_completed_blocks(
+    SchedEngine* eng, SequenceState& seq, uint32_t kda_slot_at_block_end);
+
+}  // namespace kimi::sched
+
+// ============================================================================
+// Top-Level SchedEngine Struct
+// ============================================================================
+struct SchedEngine {
+    SchedConfig       cfg{};
+    SchedPhysicalPlan physical_plan{};
+    uint64_t          kv_page_bytes = 0;
+    uint64_t          kda_slot_bytes = 0;
+    uint32_t          inplace_non_speculative = 0u;
+    uint32_t          lockstep_reclaim = 0u;
+    uint64_t          current_epoch = 1;
+    uint64_t          completed_epoch = 0;
+
+    kimi::sched::KvPagePool      kv_pool;
+    kimi::sched::KdaSlabPool     kda_pool;
+    kimi::sched::PrefixTreeCache prefix_cache;
+    kimi::sched::ExecutionArena  arena;
+    std::vector<kimi::sched::SequenceState> seqs;
+    std::deque<kimi::sched::PendingEpochEvent> pending_events;
+
+    // Real GPU slabs (allocated when cfg.allocate_gpu_slabs != 0, matching physical_plan!)
+    uint32_t         gpu_kv_pages_allocated = 0;
+    float*           d_kda_state_slab = nullptr;   // [kda_slab_slots, num_kda_layers, 16, 128, 128]
+    __nv_bfloat16*   d_kda_conv_slab = nullptr;    // [kda_slab_slots, num_kda_layers, 9, 2048]
+    __nv_bfloat16*   d_mla_kv_slab = nullptr;      // BF16 mode: [gpu_kv_pages, num_mla_layers, 256, 576] BF16
+    uint8_t*         d_mla_kv_slab_fp8 = nullptr;  // FP8 mode:  [gpu_kv_pages, num_mla_layers, 256, 594] B
+    __nv_bfloat16*   d_dsa_kv_slab = nullptr;      // [gpu_kv_pages, num_mla_layers, 256, 128] BF16
+    CtxV6PageBounds* d_kv_page_bounds = nullptr;   // [gpu_kv_pages, num_mla_layers] CtxV6PageBounds
+
+    // Epoch & CUDA-event lifetime management (P0 #13)
+    uint64_t    poll_completed_gpu_events();
+    uint64_t    safe_reclaim_epoch(uint64_t requested_epoch);
+    uint32_t    reclaim_all(uint64_t requested_epoch);
+    uint32_t    reclaim_explicit(uint64_t requested_epoch);
+    SchedStatus record_epoch_event(uint64_t epoch, cudaStream_t stream);
+
+    // Helper: check explicit admission inequality (auto-evicts LRU prefix blocks if needed!)
+    bool ensure_admission(uint32_t need_kv_pages, uint32_t need_kda_slots);
+};

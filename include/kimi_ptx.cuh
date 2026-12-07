@@ -1,0 +1,292 @@
+// kimi_ptx.cuh — Verified Blackwell sm_121a PTX primitives for libkimi_fast.so
+// Blackwell sm_121a math and Trellis codebook primitives for Kimi-K3.1-Pro exlr8-k1p5.
+#pragma once
+
+#include <cuda_bf16.h>
+#include <cuda_fp16.h>
+#include <cuda_fp8.h>
+#include <cuda_runtime.h>
+#include <stdint.h>
+
+namespace kimi {
+
+// ============================================================================
+// Trellis Codebook Constants (BOOK_PMUL1X_F16 exlr8-trellis-v4 specification)
+// ============================================================================
+static constexpr uint32_t PMUL1X_1    = 0x13755EC1u;
+static constexpr uint32_t PMUL1X_2    = 0xF8D9B559u;
+static constexpr float    INV_SQRT128 = 0.08838834764831844f;
+static constexpr float    MUL1_SCALE  = 1774.0f / 262144.0f;
+
+// ============================================================================
+// Streaming / L2 Cache Policy & PDL Primitives (sm_121a)
+// ============================================================================
+__device__ __forceinline__ uint64_t l2_evict_first_policy() {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    uint64_t pol;
+    asm("createpolicy.fractional.L2::evict_first.b64 %0, 1.0;" : "=l"(pol));
+    return pol;
+#else
+    return 0ull;
+#endif
+}
+
+__device__ __forceinline__ uint4 ld_evict_v4(const void* p, uint64_t pol) {
+    uint4 v;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    asm volatile("ld.global.L1::no_allocate.L2::cache_hint.v4.u32 {%0,%1,%2,%3}, [%4], %5;"
+                 : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w)
+                 : "l"(p), "l"(pol));
+#else
+    v = *reinterpret_cast<const uint4*>(p);
+#endif
+    return v;
+}
+
+__device__ __forceinline__ uint4 ld_stream_v4(const void* p) {
+    uint4 v;
+    asm volatile("ld.global.nc.L1::no_allocate.v4.u32 {%0,%1,%2,%3}, [%4];"
+                 : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w)
+                 : "l"(p));
+    return v;
+}
+
+__device__ __forceinline__ void l2_prefetch_256b(const void* p) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+    asm volatile("prefetch.global.L2::evict_normal [%0];" :: "l"(p));
+#else
+    (void)p;
+#endif
+}
+
+__device__ __forceinline__ void cp_async16(void* smem, const void* gmem) {
+    asm volatile("cp.async.cg.shared.global [%0], [%1], 16;"
+                 :: "r"(static_cast<uint32_t>(__cvta_generic_to_shared(smem))), "l"(gmem)
+                 : "memory");
+}
+
+__device__ __forceinline__ void cp_async_commit() {
+    asm volatile("cp.async.commit_group;" ::: "memory");
+}
+
+template <int N>
+__device__ __forceinline__ void cp_async_wait() {
+    asm volatile("cp.async.wait_group %0;" :: "n"(N) : "memory");
+}
+
+__device__ __forceinline__ void pdl_launch_dependents() {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+    asm volatile("griddepcontrol.launch_dependents;" ::: "memory");
+#endif
+}
+
+__device__ __forceinline__ void pdl_wait() {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+    asm volatile("griddepcontrol.wait;" ::: "memory");
+#endif
+}
+
+__device__ __forceinline__ void fence_sys() {
+    asm volatile("fence.acq_rel.sys;" ::: "memory");
+}
+
+// ============================================================================
+// Warp Reductions (using sm_121a redux.sync where applicable)
+// ============================================================================
+__device__ __forceinline__ float warp_sum_f32(float v) {
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        v += __shfl_xor_sync(0xFFFFFFFFu, v, off);
+    }
+    return v;
+}
+
+__device__ __forceinline__ float warp_max_f32(float v) {
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        v = fmaxf(v, __shfl_xor_sync(0xFFFFFFFFu, v, off));
+    }
+    return v;
+}
+
+__device__ __forceinline__ uint32_t warp_max_u32_redux(uint32_t v) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    uint32_t out;
+    asm("redux.sync.max.u32 %0, %1, 0xffffffff;" : "=r"(out) : "r"(v));
+    return out;
+#else
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) v = max(v, __shfl_xor_sync(0xFFFFFFFFu, v, off));
+    return v;
+#endif
+}
+
+// ============================================================================
+// Exact Conversion & Packing Helpers
+// ============================================================================
+__device__ __forceinline__ uint32_t f32x2_to_f16x2(float lo, float hi) {
+    uint32_t packed;
+    asm("cvt.rn.f16x2.f32 %0, %1, %2;" : "=r"(packed) : "f"(hi), "f"(lo));
+    return packed;
+}
+
+__device__ __forceinline__ uint32_t f32x2_to_bf16x2(float lo, float hi) {
+    __nv_bfloat162 h = __floats2bfloat162_rn(lo, hi);
+    return *reinterpret_cast<uint32_t*>(&h);
+}
+
+__device__ __forceinline__ float bf16_to_f32(__nv_bfloat16 v) {
+    return __bfloat162float(v);
+}
+
+__device__ __forceinline__ float f16_to_f32(__half v) {
+    return __half2float(v);
+}
+
+__device__ __forceinline__ uint32_t shf_l(uint32_t lo, uint32_t hi, uint32_t shift) {
+    uint32_t out;
+    asm("shf.l.clamp.b32 %0, %1, %2, %3;" : "=r"(out) : "r"(lo), "r"(hi), "r"(shift));
+    return out;
+}
+
+__device__ __forceinline__ uint32_t prmt(uint32_t a, uint32_t b, uint32_t sel) {
+    uint32_t out;
+    asm("prmt.b32 %0, %1, %2, %3;" : "=r"(out) : "r"(a), "r"(b), "r"(sel));
+    return out;
+}
+
+// ============================================================================
+// Exact Blackwell Tensor Core MMAs
+// ============================================================================
+
+// FP16 m16n8k16 MMA (for exact BOOK_PMUL1X_F16 trellis decode — lossless [-510,+510])
+__device__ __forceinline__ void mma_m16n8k16_f16(float acc[4], const uint32_t a[4], const uint32_t b[2]) {
+    asm volatile(
+        "mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 "
+        "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
+        : "+f"(acc[0]), "+f"(acc[1]), "+f"(acc[2]), "+f"(acc[3])
+        : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b[0]), "r"(b[1]));
+}
+
+// BF16 m16n8k16 MMA
+__device__ __forceinline__ void mma_m16n8k16_bf16(float acc[4], const uint32_t a[4], const uint32_t b[2]) {
+    asm volatile(
+        "mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
+        "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
+        : "+f"(acc[0]), "+f"(acc[1]), "+f"(acc[2]), "+f"(acc[3])
+        : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b[0]), "r"(b[1]));
+}
+
+// Blackwell sm_121a MXFP8 block-scaled m16n8k32 MMA (E4M3 x E4M3 with UE8M0 scales)
+__device__ __forceinline__ void mma_mxfp8_m16n8k32(float d[4], uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3,
+                                                   uint32_t b0, uint32_t b1, uint32_t sfa, uint32_t sfb) {
+    asm volatile(
+        "mma.sync.aligned.kind::mxf8f6f4.block_scale.scale_vec::1X.m16n8k32.row.col.f32.e4m3.e4m3.f32.ue8m0 "
+        "{%0,%1,%2,%3},{%4,%5,%6,%7},{%8,%9},{%0,%1,%2,%3},{%10},{%11,%12},{%13},{%14,%15};"
+        : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
+        : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1),
+          "r"(sfa), "h"(uint16_t(0)), "h"(uint16_t(0)),
+          "r"(sfb), "h"(uint16_t(0)), "h"(uint16_t(0)));
+}
+
+// ============================================================================
+// Exact BOOK_PMUL1X_F16 Trellis Decode & Register-Only WHT128 (exlr8-trellis-v4)
+// ============================================================================
+__device__ __forceinline__ uint32_t decode_pmul1x_f16_int_f16x2(uint32_t w) {
+    uint32_t x1 = w * PMUL1X_1;
+    uint32_t x2 = w * PMUL1X_2;
+    uint32_t b0 = prmt(x1, x2, 0x7610u);
+    uint32_t b1 = prmt(x1, x2, 0x5432u);
+    uint32_t s0, s1, out;
+    asm("dp4a.u32.u32 %0, %1, %2, %3;" : "=r"(s0) : "r"(b0), "r"(0x01010101u), "r"(0x6400u));
+    asm("dp4a.u32.u32 %0, %1, %2, %3;" : "=r"(s1) : "r"(b1), "r"(0x01010101u), "r"(0x6400u));
+    uint32_t sums = prmt(s0, s1, 0x5410u);
+    asm("sub.rn.f16x2 %0, %1, %2;" : "=r"(out) : "r"(sums), "r"(0x65FE65FEu));
+    return out;
+}
+
+struct WordMap {
+    uint32_t i0, i1, sh;
+};
+
+template <uint32_t K2>
+__device__ __forceinline__ WordMap map_word_pair(uint32_t lane) {
+    constexpr uint32_t ring = 128u * K2;
+    constexpr uint32_t words = 4u * K2;
+    uint32_t b0 = (K2 * (4u * lane + 1u) + ring - 20u) % ring;
+    uint32_t i0 = b0 >> 5u;
+    return {i0, (i0 + 1u) % words, b0 & 31u};
+}
+
+__device__ __forceinline__ uint32_t word_at_12(uint32_t hi, uint32_t lo, uint32_t n) {
+    if (n <= 12u) return (hi >> (12u - n)) & 0xFFFFFu;
+    return shf_l(lo, hi, n) >> 12u;
+}
+
+// Register-direct decode of a 16x16 tile from staged SMEM `tw` (4*K2 words) into m16n8k16 A-frag
+template <uint32_t K2>
+__device__ __forceinline__ void decode_tile_pmul1x_f16(const uint32_t* tw, const WordMap& wm, uint32_t frag[4]) {
+    uint32_t a = tw[wm.i0];
+    uint32_t b = tw[wm.i1];
+    uint32_t hi = shf_l(b, a, wm.sh);
+    uint32_t lo = b << wm.sh;
+    frag[0] = decode_pmul1x_f16_int_f16x2(word_at_12(hi, lo, 0u));
+    frag[2] = decode_pmul1x_f16_int_f16x2(word_at_12(hi, lo, K2));
+    frag[1] = decode_pmul1x_f16_int_f16x2(word_at_12(hi, lo, 2u * K2));
+    frag[3] = decode_pmul1x_f16_int_f16x2(word_at_12(hi, lo, 3u * K2));
+}
+
+// Register-only 128-point Walsh-Hadamard transform over one warp (4 floats/lane)
+__device__ __forceinline__ void wht128(float v[4], float scale) {
+    uint32_t lane = threadIdx.x & 31u;
+    float a0 = v[0] + v[1], a1 = v[0] - v[1];
+    float a2 = v[2] + v[3], a3 = v[2] - v[3];
+    v[0] = a0 + a2;
+    v[1] = a1 + a3;
+    v[2] = a0 - a2;
+    v[3] = a1 - a3;
+#pragma unroll
+    for (uint32_t mask = 1u; mask < 32u; mask <<= 1u) {
+        float sign = (lane & mask) ? -1.0f : 1.0f;
+#pragma unroll
+        for (uint32_t i = 0u; i < 4u; i++) {
+            v[i] = __shfl_xor_sync(0xFFFFFFFFu, v[i], mask) + sign * v[i];
+        }
+    }
+#pragma unroll
+    for (uint32_t i = 0u; i < 4u; i++) v[i] *= scale;
+}
+
+// Exact Kimi-K3.1-Pro SiTU join (beta=4.0, lin_beta=25.0)
+__device__ __forceinline__ float situ_join_f32(float gate, float up, float beta, float lin_beta) {
+    float half = (beta * tanhf(gate * (1.0f / beta))) * 0.5f;
+    float g = half + half * tanhf(0.5f * gate);
+    float u = (lin_beta > 0.0f) ? (lin_beta * tanhf(up * (1.0f / lin_beta))) : up;
+    return g * u;
+}
+
+// Exact activation quantisation to MXFP8 (per-32 block, UE8M0 power-of-2 scale)
+__device__ __forceinline__ uint32_t act_scale_ue8m0(float amax) {
+    float v = fmaxf(amax, 1e-4f) * (1.0f / 448.0f);
+    uint32_t b = __float_as_uint(v);
+    return ((b >> 23) & 0xFFu) + ((b & 0x7FFFFFu) != 0u);
+}
+
+__device__ __forceinline__ uint8_t quant_e4m3_byte(float x, uint32_t e) {
+    float inv = __uint_as_float((254u - e) << 23);
+    float q = fminf(fmaxf(x * inv, -448.0f), 448.0f);
+    return static_cast<uint8_t>(__nv_cvt_float_to_fp8(q, __NV_SATFINITE, __NV_E4M3));
+}
+
+// Store 4-element warp row into m16n8k16 B-fragment SMEM table (8 rows x 128 cols)
+__device__ __forceinline__ void store_bfrag(uint32_t* tab, uint32_t row, uint32_t lane, const float v[4]) {
+    uint32_t ks = lane >> 2u;
+    uint32_t q  = lane & 3u;
+    uint32_t reg = q >> 1u;
+    uint32_t c   = (q & 1u) << 1u;
+    uint32_t* p = tab + ((ks * 32u + row * 4u + c) * 2u + reg);
+    p[0] = f32x2_to_f16x2(v[0], v[1]);
+    p[2] = f32x2_to_f16x2(v[2], v[3]);
+}
+
+}  // namespace kimi

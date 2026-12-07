@@ -1,0 +1,115 @@
+# Changelog
+
+All notable milestones for `kimi-fast` are recorded here. Component measurements and full 6-node serving results are kept strictly separate; see [docs/benchmarks.md](docs/benchmarks.md).
+
+| Release | Date | Cold Boot (6× Spark) | 6× Spark `speedbench` (`ALL` med / geo) | Highlights |
+|---|---|---:|---:|---|
+| [v1.0.0](#v100-2026-12-07) | 2026-12-07 | **`~13 s` VMM / `~17 s` cluster** | **`27.99` / `28.43`** (`+51.5%` vs Wave 7a, `+33.6%` vs `v0.8.2`) | **Fast-30 decode** (`97.56 ms/step`, `31.3` prose / `42.4` code pure `C=1`), **1-shot bulk sharded prefill** (`712/706/660/589/426 tok/s` @ `4K..64K`, `21.9 tok/s` decode @ `143K`), **`sched_v7` TP6 lockstep reclaim**, **`O_DIRECT` VMM boot**, default **`1M` ctx / `2M` exact sharded BF16 KV** (`2.5M` opt-in), CUDA 13.0.88 `ULEA.HI` workaround, full security/validation/build hardening (`28/28` frontend tests, `30/30` guard) |
+| [v0.8.2](#v082-2026-12-07) | 2026-12-07 | **`16.1–17.9 s`** | **`20.95` / `20.96`** (`+12.66%` vs Wave 7a, `p=0.000166`) | Full Wave 2 live on 6× Spark: **`30/30` guard**, **`2/2` identical sentinels (`-0.17%` drift)**, `v0.8.1` `C=1..16` (`52/52` OK, `33.56` block / `49.3` steady-state), `32K` cached TTFT `1.13 s` (`98.6×` faster), live `2M` 6-way sharded exact BF16 KV |
+| [v0.7.0](#v070-2026-12-07) | 2026-12-07 | **`15.68 s`** | `18.65` / `19.30` (`agentic` **`24.65`**) | `pack_v6` **`15.68 s`** 6× Spark cold boot (`4.25×` faster than Wave 7a), `prefill_v7` (`5.0×` faster longctx TTFT), **`30/30`** `speedbench-guard-v1` PASS |
+| [v0.4.0](#v040-2026-12-06) | 2026-12-06 | `~82 s` | **`20.99` / `22.28`** (`code` **`25.01`**, `structured` **`27.14`**) | Standalone `libkimi_fast.so` + `dspark_tree` (`B=6`) + `kimi-serve` surpassing Tessera Wave 7a (`+13.6%` median / `+19.7%` geomean) |
+| [v0.1.0-alpha](#v010-alpha-2026-12-06) | 2026-12-06 | `82.3 s` | *bring-up* | Initial standalone modules: `src/` (`sm_121a` + `ibverbs`), `dspark_tree/` (`3.484 ms` GB10), `front/` (`kimi-serve` Rust ARM64) |
+
+### Reference Comparison (`knapcio/speedbench` `run --mode quick --metrics`, 6× DGX Spark)
+
+*(Cross-session `quick` screens; `v0.8.2` vs Tessera Wave 7a also includes a paired `speedbench compare` analysis in [docs/benchmarks.md](docs/benchmarks.md).)*
+
+| Engine / Build | Cold Boot | `ALL` med / geo (`tok/s`) | `prose` | `code` | `agentic` | `structured` | `ALL` / `longctx` TTFT | Guard (`30`) | Raw JSON |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---|
+| Tessera `Wave 7a` (`512`, `sl=3`, ref) | `66.7 s` | `18.48` / `18.61` | `16.92` | `19.50` | `21.13` | `21.58` | `679 ms` / `7,330 ms` | — | [`baseline_tessera_wave7a_quick.json`](results/baseline_tessera_wave7a_quick.json) |
+| `kimi-fast` `v0.4.0` (`B=6` DSpark) | `~82 s` | `20.99` / `22.28` | `20.74` | `25.01` | `24.24` | `27.14` | `2,166 ms` / `51,377 ms` | — | [`kimi_fast_v4_b6_quick.json`](results/kimi_fast_v4_b6_quick.json) |
+| `kimi-fast` `v0.7.0` (`pack_v6` + `prefill_v7`) | `15.68 s` | `18.65` / `19.30` | `16.44` | `18.65` | `24.65` | `22.54` | `848 ms` / `10,283 ms` | `30/30` | [`kimi_fast_v7_quick.json`](results/kimi_fast_v7_quick.json) |
+| `kimi-fast` `v0.8.2` | `16.1–17.9 s` | `20.95` / `20.96` | `18.60` | `22.56` | `23.87` | `25.21` | `827 ms` / `1,214.1 ms` | `30/30` (`2/2` sent.) | [`kimi_fast_v82_quick.json`](results/kimi_fast_v82_quick.json) |
+| **`kimi-fast` `v1.0.0`** | **`~13 s` VMM / `~17 s`** | **`27.99` / `28.43`** | **`27.65`** | **`30.09`** | **`30.15`** | **`34.87`** | **`502 ms` / `755 ms`** | **`30/30`** (`2/2` sent.) | [`kimi_fast_v100_quick.json`](results/kimi_fast_v100_quick.json) |
+
+---
+
+## v1.0.0 (2026-12-07)
+
+First public release of `kimi-fast` (`libkimi_fast/1.0.0` + `kimi-serve 1.0.0`), verified live across all 6 NVIDIA DGX Sparks (`0` compiler warnings, `0 B` stack/register spills across all `sm_121a` kernels):
+
+- **Fast-30 Decode Pipeline & Default Tuning (`comm_v5/`, `src/`, `dspark_tree/`):**
+  - Promoted `DR_FAST=1`, `CREDIT_FAST=1`, `MLA_MULTIROW=1`, `SKIP_CTRL_SYNC=1`, and `KIMI_COMM_V5_DECODE_SPLIT_SHARED=1` (paired owner-slice AllReduce in batched/fallback decode and owner-fused `up_proj` AllGather) to production defaults.
+  - Locked in `KIMI_FAST_SPEC_BUDGET=6`, `WIDTH=4` (cap `8`), `DEPTH=5`, `SPEC_DYN_M=1` (`M4_CONF=0.35`, `M8_CONF=1.0`), `SINGLE_RAIL_THRESH=12288`, `COMMIT_OVERLAP=1`, `RTR_OVERLAP=1` (high-priority side-stream bitonic Top-16 router overlapped behind `down_proj`), `DSPARK_SHARD_FC=1`, `DECODE_SH_OVERLAP=1`, `LOCAL_SAM=1`, `DSPARK_TAP_OVERLAP=1`, `BATCH_SPEC=1`, `L2_PREFETCH=1`, `FAST_PROXY=1`, and `PF_SH_COMM_OVERLAP=1`.
+  - Lifts `speedbench quick` (`results/kimi_fast_v100_quick.json`, commit `e9ab27a`) to **`27.99 tok/s` median / `28.43 tok/s` geomean** (`+51.5%` median vs Tessera Wave 7a, `+33.6%` median vs `v0.8.2`), **`502 ms` median TTFT**, **`97.56 ms/step`**, **`2.789 tok/step`**, **`30/30` quality guard PASS**, and **`2/2` identical sentinels (`0.056%` drift)**; pure `C=1` decode reaches **`31.3 tok/s` prose / `42.4 tok/s` code**.
+- **Sharded 1-Shot Bulk Prefill & MoE Prefetch (`prefill_v7/`, `src/kimi_prefill_v7_bridge.cu`):**
+  - Enabled `KIMI_FAST_SHARDED_PF_BULK_KV=1` (`<=64K` 1-shot bulk KV+DSA gather delivering `2.0×–3.0×` faster default `2M` sharded prefill with `0.00000` top-5 parity) and `KIMI_PF_MOE_DOWN_PREFETCH=1` (`0 B` spills) by default, while demoting `KIMI_PF_V7_SP_BF16_ONLY` and `KIMI_PF_V7_UP_A2A_F32_FUSE` to opt-in (`0`).
+  - Live `longctx` in default `1M` native context / `2M` exact sharded BF16 KV mode: **`711.9 tok/s`** (`4K`, `0.46 s` cached), **`705.5 tok/s`** (`8K`, `1.00 s` cached), **`659.9 tok/s`** (`16K`, `0.94 s` cached), **`588.7 tok/s`** (`32K`, `1.00 s` cached), **`426.2 tok/s`** (`64K`, `12.88 s` cached), and **`227.9 tok/s` cold / `21.9 tok/s` decode** at **`128K` (`143,461` tokens)**.
+- **Deterministic TP6 Lockstep Reclaim (`sched_v7/`, `src/engine_api.cu`, `src/engine_batch.cu`):**
+  - Eliminated non-deterministic `cudaEventQuery()` LIFO page-pool reordering across TP6 ranks in `sched_v7_commit_batch()` via lockstep reclaim mode (active whenever distributed control is enabled), Phase 2a/2b commit split, deterministic `node_id` LRU tie-breaking, and bounded/checked `cudaEventSynchronize()`.
+  - Fixed `est_batch_spec` OOM guard to use rank-uniform KV head counts (`3` for TP6, `16` otherwise) and made `C=1` `det_need_ctrl_sync` page-boundary gating independent of rank-local `num_kv_pages` via `prev_pos % SCHED_PAGE_TOKENS`.
+- **`O_DIRECT` VMM Cold Boot & Default `1M`/`2M` Memory Envelope (`pack_v6/`, `ctx_v6/`):**
+  - `O_DIRECT` direct-to-VMM `pack_v6` streaming loads `92.36 GiB`/Spark in **`11.68–13.16 s`** (`~13 s` rank 0, `~17 s` full 6-node cluster ready) without polluting the Linux page cache.
+  - Default cluster launch runs **`1M` (`1,048,576`) native per-request context / `2M` (`2,097,152`) exact 6-way sharded BF16 KV** leaving **`9.51–10.65 GiB`** free unified RAM per Spark (`2.5M` exact sharded BF16 KV supported opt-in via `--kv-cache-tokens`).
+- **CUDA 13.0.88 `ULEA.HI` Codegen Workaround (`comm_v5/`):**
+  - Added explicit PTX/addressing workaround for the CUDA 13.0.88 `ptxas` `sm_121a` `ULEA.HI` codegen bug in `comm_v5` device collectives.
+- **Security, Validation, Frontend & Reproducible Build Hardening:**
+  - **Transport (`comm_v5/`):** Rank 0 binds the RDMA TCP bootstrap socket strictly to rank 0's configured `--peers` IPv4 (default port `29500`, `INADDR_ANY` only if `0.0.0.0` is explicitly configured), verifies peer source IPv4 membership and geometry, carries bounded in-flight frame deadlines, and expands `StartupDigest` to negotiate collective-affecting settings across all 6 ranks.
+  - **Native Loader & Engine (`src/`):** Enforced exact embedding/tensor dtype, shape, and checked byte-count validation across both safetensors and `pack_v6` load paths; aligned engine version string to `libkimi_fast/1.0.0`.
+  - **Rust Frontend (`front/`, `kimi-serve 1.0.0`):** Enforced per-request `--max-model-len` independently of `--kv-cache-tokens`; added pre-tokenization admission bounds (`max_in_flight=64`) and explicit HTTP error classification (`400`/`404`/`503`/`500`); required explicit terminal `Done` events on batched streams; made explicit `--lib` paths authoritative; fixed `--help` exit status; pinned `rust-version = "1.88"`, `repository`, and `readme` in `Cargo.toml`; expanded test suite to **`28/28` PASS** (`0` clippy warnings).
+  - **Reproducible Builds (`Makefile`, sub-Makefiles):** Standardized `CUDA_HOME`, `NVCC`, `CUDA_INC`, and `CUDA_LIB` propagation across all sub-Makefiles, added full source prerequisites to `$(PREFILL_V7_LIB)`, and made `pack_v6` object builds consistently `-fPIC`.
+- **Concurrency Load Suite (`speedbench load` & Steady-State `BatchDSpark`, commit `f59af45`):**
+  - Official `speedbench load` ([`results/kimi_fast_v100_load.json`](results/kimi_fast_v100_load.json), `C=1/2/4/8`, `--duration 45`, `--max-tokens 160`, `--effort low`, **`42/42` completed**, `0` failed, `0` plan-digest mismatches across all 6 ranks): `C=1`: **`27.73 tok/s`** block (`30.28` med / `30.54` geo, `499.4 / 552.1 ms` TTFT med/p90, `2.88 tok/step`, `39.2%` accept), `C=2`: **`24.67 tok/s`** block (`14.04` med / `15.25` geo, `1,761.2 / 2,214.4 ms` TTFT, `1.66 tok/step`, `51.3%` accept), `C=4`: **`29.22 tok/s`** block (`9.29` med / `9.93` geo, `3,198.9 / 4,064.0 ms` TTFT, `1.17 tok/step`, `57.0%` accept), `C=8`: **`42.92 tok/s`** block (`7.02` med / `7.07` geo, `6,356.5 / 6,513.9 ms` TTFT, `1.07 tok/step`, `63.6%` accept).
+  - Steady-state concurrent decode (`BatchDSpark`, `max_tokens=128`, `enable_thinking=False`, distinct from mixed-arrival `speedbench load`): `C=2`: **`35.69 tok/s`** agg (`19.23`/stream, `2/2` OK), `C=4`: **`41.22 tok/s`** agg (`12.50`/stream, `4/4` OK), `C=8`: **`51.00 tok/s`** agg (`6.44`/stream, `8/8` OK).
+
+---
+
+## v0.8.2 (2026-12-07)
+
+Full end-to-end Wave 2 integration verified live across all 6 NVIDIA DGX Sparks (`0` warnings, `0 B` spills across every `sm_121a` kernel):
+
+- **Deterministic Chunked Prefill & Pipelined Collectives (`prefill_v7/`, `src/kimi_prefill_v7_bridge.cu`):**
+  - `BM=128` super-batched streaming-store deterministic MoE prefill (bank-conflict-free `out[8][132]`) + 4-slot sliding-window pipelined `comm_pf_ar_bf16`/`comm_pf_ar_f32` and `allgather_down_router`.
+  - Cold `4K–32K` prefill at **`323–358 tok/s`** live across 6× Spark; combined with 256-token Radix Prefix Cache (KV-only intermediate nodes + exact KDA checkpoints), **`32K` (`35,904` tok) cached TTFT drops `111.02 s` → `1.13 s` (`98.6×` faster, `99.8%` cached)**.
+- **Decode Latency & Speculative Prefix-Hit Recovery (`src/engine_decode.cu`, `src/engine_api.cu`, `dspark_tree/`):**
+  - Post-`c_dr` `shared_k2` fork, warp-0 parallel Top-16 router (`c_dr` `19.49` → `7.41 ms`), multi-CTA `up_ag` (`7.01` → `5.14 ms`), async 5-pointer DSpark tap ingest, and `dspark_tree_set_kv_min_pos` lower-bound clamping so prefix-cached `longctx`/`agentic` prompts run full lossless DSpark speculative decode (`121.23 ms` 93L verify GPU, `129.94 ms` real server step).
+  - Exact `max_accept_cap` clamping in `exec_verify_local` prevents partial page-boundary split-commits when `generated + accepted` crosses `max_tokens`.
+- **Live 6× Spark `speedbench` & `2M` Sharded KV Verification:**
+  - `speedbench quick` (`results/kimi_fast_v82_quick.json`): **`20.95` median / `20.96` geomean (`+12.66%` vs Tessera Wave 7a, `p = 0.000166`, faster in 6/6 categories)**, **`30/30` guard**, **`2/2` identical sentinels (`drift = -0.17%`)**, `-12.94%` measured TTFT.
+  - `speedbench load` (`v0.8.1`, `results/kimi_fast_v8_load.json`): **`52/52` OK** (`C=1: 19.76`, `C=4: 24.31`, `C=8: 27.07`, `C=16: 33.56 tok/s` block / `49.3 tok/s` steady-state decode).
+  - `speedbench longctx` (`v0.8.1`, `results/kimi_fast_v8_longctx.json`): `8K` (`14.9×` cached TTFT), `16K` (`42.1×`), `32K` (`98.6×`, `1.13 s` TTFT, `18.5–22.3 tok/s` decode).
+  - Live `2M` exact BF16 6-way sharded KV (`2,097,152` tok): **`17.66 s`** cold boot, **`6.95–8.49 GiB`** free RAM/Spark, verified on `>2K` sharded DSA + zero-head-mixing Selected-KV Gather needle retrieval, `91%` sharded prefix cache hit, tool calling, and `C=4` concurrency.
+
+---
+
+## v0.8.0-wave2-prep (2026-12-07)
+
+Wave 2 continuous batching (`C=1..16`), `1M+` exact sharded BF16 context, and exact prefix caching modules silicon-verified on GB10 (`0` warnings, `0 B` register spills across every kernel):
+
+- **Distributed Exact Sharded Context & Certified DSA (`ctx_v6/`, `libkimi_ctx_v6.a`):**
+  - 6-way token-page sharding cuts `1M` exact BF16 KV from `33.00 GiB/rank` to **`5.53 GiB/rank`**.
+  - Certified lossless DSA page pruning achieves `90.5%` page skip at `1M` (`523 µs` at `M=1`, `847 µs` at `M=8`) with **`0/2048` diffs** against exhaustive FP32 top-2048.
+  - 6-way split-KV FP32 log-sum-exp MLA merge (`4.6 µs` at `M=1`), strided multi-layer slab support, malformed sparse metadata clamping, and explicit `NaN` propagation on corrupted shards.
+- **Continuous Batching & Exact Prefix-Tree Cache (`sched_v7/`, `libkimi_sched_v7.a`):**
+  - Heterogeneous `C=1..16` batching (`0` bit-diffs across KDA/conv/MLA/Philox vs isolated runs), `4.2 µs` 0-byte KDA pointer-swap commit, and stream-deferred GPU-epoch page retirement.
+  - Exact 256-token Radix Prefix-Tree Cache (`3.29×` KV page reduction across 4 concurrent agents, `0` bit-diffs vs re-running identical chunked prefill, bounded KDA checkpoint retention verified over a 32,768-token single request with 16 KDA slots).
+  - Explicit `SCHED_ERR_ADMISSION` admission guard.
+- **Batched Serving ABI & Standalone Frontend (`include/kimi_fast_batch.h`, `front/`):**
+  - Strict C17 / C++17 64-byte aligned ABI (`KimiFastCaps`, `KimiBatchSeqResult`) with fail-closed `abi_version == 1` capability negotiation.
+  - Non-blocking `C=1..16` scheduler in `kimi-serve`, unified token-by-token `StopFilter`, strict SSE stall aborts, `f32`-narrowed sampling validation (`top_k=1` → greedy), `vllm:spec_decode_*` + `vllm:prefix_cache_*` + `tessera:*` Prometheus `/metrics`, and per-request `usage.step_stats` (`14/14` initial tests at `v0.8.0`, expanded to `28/28` in `v1.0.0`).
+- **Speculative Verification Subsystems (`spec_boost_v7/`, inlined FP64 Gumbel-Max):**
+  - Added Suffix-Automaton (SAM) prompt n-gram draft augmentation and sharded FP64 `Philox4x32` Gumbel-Max verification (output-identical to no-draft decode).
+
+---
+
+## v0.7.0 (2026-12-07)
+
+- **`pack_v6/` Fast Cold Boot:** Pre-packed per-rank `rank{r}.kimi` shards cut live 6× DGX Spark cold boot to **`15.68 s`** (`4.25×` faster than Tessera Wave 7a's `66.7 s`).
+- **`prefill_v7/` Batched Prefill:** Reduced overall median TTFT by `2.55×` (`2,166 ms` → `848 ms`) and long-context TTFT by **`5.00×`** (`51,377 ms` → `10,283 ms`).
+- **Live 6× Spark Verification (`results/kimi_fast_v7_quick.json`):** `30/30` prompts (`0` failed), **`30/30` PASS** on `speedbench-guard-v1` (`0` truncated), `ALL` `18.65` median / `19.30` geomean `tok/s`, `agentic` **`24.65 tok/s`** (`3.60 tok/step`).
+
+---
+
+## v0.4.0 (2026-12-06)
+
+- Integrated standalone `libkimi_fast.so` + `dspark_tree` (`B=6`) + `front/kimi-serve` on all 6 DGX Sparks with zero Tessera dependencies.
+- **Live 6× Spark Verification (`results/kimi_fast_v4_b6_quick.json`):** `30/30` prompts (`0` failed), **`20.99 tok/s` median / `22.28 tok/s` geomean** (`+13.6%` median / `+19.7%` geomean over Tessera Wave 7a): `prose` `20.74`, `code` `25.01`, `agentic` `24.24`, `structured` `27.14`, `multilingual` `19.37`, `longctx` `19.71`.
+
+---
+
+## v0.1.0-alpha (2026-12-06)
+
+Initial bring-up of all three foundational standalone modules (`src/`, `dspark_tree/`, `front/`):
+- **Core Engine (`src/`, `libkimi_fast.so`):** `sm_121a` CUDA kernels with `0 B` spills, direct `exlr8-v4` `HOST_NUMA` VMM loader, dual-rail ConnectX-7 `ibverbs` mesh, first 6× Spark 93-layer load (`82.3 s`, `8.04–8.85 GiB/Spark` free).
+- **Speculative Drafter (`dspark_tree/`, `libdspark_tree.a`):** 14 `sm_121a` kernels (`0 B` spills), **`3.484 ms`** TP6 1-pass on live GB10 (`lm_head` `240.4 GB/s`, Top-256 `56 µs`, GPU `SpecTree` `142 µs`).
+- **Standalone Frontend (`front/`, `kimi-serve`):** Zero-Tessera ARM64 Rust OpenAI HTTP/SSE server (`5.5 MB` binary, XTML renderer/parser, loopback-safe default, Prometheus `/metrics`).

@@ -1,0 +1,179 @@
+// kimi_pack_v6_main.cpp — Standalone CLI Tool for Packing & Verifying rank{r}.kimi (ModelManifest v6)
+#include "kimi_pack_v6.h"
+
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <fcntl.h>
+#include <string>
+#include <unistd.h>
+
+static void print_usage(const char* prog) {
+    std::fprintf(stderr,
+        "Usage:\n"
+        "  Pack:   %s --model <exlr8-k1p5-dir> --out <rank.kimi> [options]\n"
+        "  Verify: %s --verify <rank.kimi> [--threads N] [--alloc-threads N] [--no-tensor-hash]\n"
+        "Options:\n"
+        "  --dspark <dir>         Optional DSpark checkpoint directory\n"
+        "  --rank <0..5>          TP6 rank index (default: 0)\n"
+        "  --start-layer <0..92>  First layer to pack (default: 0)\n"
+        "  --num-layers <1..93>   Number of layers to pack (default: 93)\n"
+        "  --threads <N>          Parallel worker threads (default: 8 pack / 4 verify)\n"
+        "  --alloc-threads <N>    Parallel VMM slab allocator threads (default: 4)\n"
+        "  --ec-mxfp8             [REMOVED] Unsupported; libkimi_fast requires raw L1 MXFP8\n"
+        "  --compact-scales       Use compact 4 KiB expert scales (default: full F16 serving scales)\n"
+        "  --full-scales          Use full 24 KiB F16 serving scales (default)\n"
+        "  --sharded-embed        Shard embed_tokens across TP6 (default: full self-contained SEC_EMBED)\n"
+        "  --no-vocab             Skip vocab section\n"
+        "  --no-moe               Skip MoE k1p5 + shared k2 sections\n"
+        "  --quiet                Minimal output\n",
+        prog, prog);
+}
+
+static uint64_t read_self_rss_mb() {
+    FILE* f = std::fopen("/proc/self/status", "r");
+    if (!f) return 0;
+    char line[256];
+    uint64_t kb = 0;
+    while (std::fgets(line, sizeof(line), f)) {
+        long long v = 0;
+        if (std::sscanf(line, "VmRSS: %lld kB", &v) == 1) { kb = static_cast<uint64_t>(v); break; }
+    }
+    std::fclose(f);
+    return kb / 1024ull;
+}
+
+static int run_verify(const std::string& path, uint32_t io_threads, uint32_t alloc_threads,
+                      bool verify_tensors, bool evict_cache) {
+    if (evict_cache) {
+        int fd = ::open(path.c_str(), O_RDONLY);
+        if (fd >= 0) {
+#ifdef POSIX_FADV_DONTNEED
+            ::posix_fadvise(fd, 0, 0, POSIX_FADV_DONTNEED);
+#endif
+            ::close(fd);
+        }
+    }
+    kimi_v6::LoadV6Options lo{};
+    lo.num_threads = io_threads;
+    lo.alloc_threads = alloc_threads;
+    lo.chunk_bytes = 8ull << 20;
+    lo.vmm_slab_bytes = 128ull << 20;
+    lo.io_mode = kimi_v6::LoadIoMode::DIRECT_AUTO;
+    lo.pipeline_alloc_and_hash = true;
+    lo.verify_checksums = true;
+    lo.verify_tensor_hashes = verify_tensors;
+    lo.allow_managed_fallback = false;
+
+    kimi_v6::LoadedPackV6 lp;
+    kimi_v6::LoadV6Stats st{};
+    std::string err;
+    if (!kimi_v6::load_pack_v6(path, lo, lp, &st, &err)) {
+        std::fprintf(stderr, "[kimi_pack_v6 --verify] FAILED (%s): %s\n", path.c_str(), err.c_str());
+        return 1;
+    }
+    const auto& h = lp.header;
+    double cached_delta_mb = double(st.cached_after_kb - st.cached_before_kb) / 1024.0;
+    double avail_delta_mb  = double(st.mem_avail_after_kb - st.mem_avail_before_kb) / 1024.0;
+    const char* path_str = st.used_direct_vmm ? "DIRECT_VMM"
+                         : (st.used_direct_bounce ? "DIRECT_BOUNCE" : "BUF_DONTNEED");
+
+    // Verify self-contained serving invariants
+    const auto* emb = lp.find_tensor("vocab.embed_tokens");
+    bool has_sec_embed = false;
+    if (emb && emb->section_idx < lp.sections.size() &&
+        lp.sections[emb->section_idx].kind == kimi_v6::SEC_EMBED &&
+        lp.section_bufs[emb->section_idx].slabs.size() == 1u) {
+        has_sec_embed = true;
+    }
+
+    std::printf("[kimi_pack_v6 --verify] PASS %s [%s]\n"
+                "  rank=%u/%u layers=%u..%u flags=0x%x expert_stride=%u sections=%u tensors=%u self_contained_embed=%d\n"
+                "  bytes=%.2f GiB (%.2f GB) | alloc=%.3fs pipe=%.3fs total=%.3fs | pipe_bw=%.2f GB/s e2e_bw=%.2f GB/s\n"
+                "  dCached=%+.1f MiB dAvail=%+.1f MiB RSS=%llu MiB\n",
+                path.c_str(), path_str,
+                h.rank, h.world_size, h.start_layer, h.start_layer + h.num_layers - 1u,
+                h.flags, h.expert_stride_bytes, h.num_sections, h.num_tensors, int(has_sec_embed),
+                double(st.bytes_read) / double(1ull << 30), double(st.bytes_read) / 1e9,
+                st.alloc_sec, st.io_and_hash_sec, st.total_sec,
+                st.effective_gbps, st.total_gbps,
+                cached_delta_mb, avail_delta_mb, (unsigned long long)read_self_rss_mb());
+    lp.clear();
+    return 0;
+}
+
+int main(int argc, char** argv) {
+    kimi_v6::PackV6Options opts;
+    std::string verify_path;
+    uint32_t verify_threads = 4u;
+    uint32_t alloc_threads = 4u;
+    bool verify_tensors = false;
+    bool threads_explicit = false;
+
+    for (int i = 1; i < argc; i++) {
+        if (std::strcmp(argv[i], "--verify") == 0 && i + 1 < argc) {
+            verify_path = argv[++i];
+        } else if (std::strcmp(argv[i], "--model") == 0 && i + 1 < argc) {
+            opts.model_dir = argv[++i];
+        } else if (std::strcmp(argv[i], "--dspark") == 0 && i + 1 < argc) {
+            opts.dspark_dir = argv[++i];
+        } else if (std::strcmp(argv[i], "--out") == 0 && i + 1 < argc) {
+            opts.out_path = argv[++i];
+        } else if (std::strcmp(argv[i], "--rank") == 0 && i + 1 < argc) {
+            opts.rank = static_cast<uint32_t>(std::atoi(argv[++i]));
+        } else if (std::strcmp(argv[i], "--start-layer") == 0 && i + 1 < argc) {
+            opts.start_layer = static_cast<uint32_t>(std::atoi(argv[++i]));
+        } else if (std::strcmp(argv[i], "--num-layers") == 0 && i + 1 < argc) {
+            opts.num_layers = static_cast<uint32_t>(std::atoi(argv[++i]));
+        } else if (std::strcmp(argv[i], "--threads") == 0 && i + 1 < argc) {
+            uint32_t n = static_cast<uint32_t>(std::atoi(argv[++i]));
+            opts.num_threads = n;
+            verify_threads = n;
+            threads_explicit = true;
+        } else if (std::strcmp(argv[i], "--alloc-threads") == 0 && i + 1 < argc) {
+            alloc_threads = static_cast<uint32_t>(std::atoi(argv[++i]));
+        } else if (std::strcmp(argv[i], "--verify-tensors") == 0) {
+            verify_tensors = true;
+        } else if (std::strcmp(argv[i], "--ec-mxfp8") == 0) {
+            std::fprintf(stderr,
+                "[kimi_pack_v6] ERROR: --ec-mxfp8 has been removed because libkimi_fast requires raw L1 MXFP8 shards.\n"
+                "[kimi_pack_v6] Re-run without --ec-mxfp8.\n");
+            return 1;
+        } else if (std::strcmp(argv[i], "--compact-scales") == 0) {
+            opts.compact_scales = true;
+        } else if (std::strcmp(argv[i], "--full-scales") == 0) {
+            opts.compact_scales = false;
+        } else if (std::strcmp(argv[i], "--sharded-embed") == 0) {
+            opts.sharded_embed = true;
+        } else if (std::strcmp(argv[i], "--no-vocab") == 0) {
+            opts.pack_vocab = false;
+        } else if (std::strcmp(argv[i], "--no-moe") == 0) {
+            opts.pack_moe = false;
+        } else if (std::strcmp(argv[i], "--quiet") == 0) {
+            opts.verbose = false;
+        } else {
+            print_usage(argv[0]);
+            return 1;
+        }
+    }
+
+    if (!verify_path.empty()) {
+        return run_verify(verify_path, threads_explicit ? verify_threads : 4u,
+                          alloc_threads, verify_tensors, true);
+    }
+
+    if (opts.model_dir.empty() || opts.out_path.empty()) {
+        print_usage(argv[0]);
+        return 1;
+    }
+
+    kimi_v6::PackV6Summary sum{};
+    if (!kimi_v6::pack_shard_v6(opts, &sum)) {
+        std::fprintf(stderr, "[kimi_pack_v6] FAILED!\n");
+        return 1;
+    }
+    if (opts.use_ec_mxfp8 && opts.verbose) {
+        std::printf("[kimi_pack_v6] Average EC-MXFP8 density: %.3f bits/weight\n", sum.avg_ec_bpw);
+    }
+    return 0;
+}

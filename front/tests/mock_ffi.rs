@@ -1,0 +1,1819 @@
+use http::{Method, StatusCode};
+use http_body_util::BodyExt;
+use kimi_serve::cli::Args;
+use kimi_serve::ffi::{FastEngine, InitParams, KimiFastLib};
+use kimi_serve::http::{AppState, dispatch};
+use kimi_serve::tokenizer::KimiTokenizer;
+use serde_json::{Value, json};
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::Arc;
+
+const MOCK_C_SRC: &str = r#"
+#include <stdint.h>
+#include <stdlib.h>
+#include <string.h>
+
+typedef struct {
+    uint32_t rank;
+    uint32_t world_size;
+    uint32_t max_context;
+    uint32_t max_batch_rows;
+    uint32_t enable_ec_mxfp8;
+    uint32_t enable_dspark;
+    uint32_t enable_l2_prefetch;
+    const char* pack_path;
+    const char* rdma_devs;
+    const char* peers;
+} KimiFastConfig;
+
+typedef struct __attribute__((aligned(64))) {
+    uint32_t active_rows;
+    uint32_t seq_id;
+    uint32_t kv_len;
+    uint32_t step_seq;
+    uint32_t tokens[16];
+    uint32_t positions[16];
+    int32_t  tree_parent[16];
+    uint32_t ancestor_mask[16];
+    uint32_t accepted_path[16];
+    uint32_t accepted_count;
+    uint32_t bonus_token;
+    uint32_t dspark_branches;
+    uint32_t flags;
+    uint64_t kv_block_table_ptr;
+    uint64_t rdma_ctl_ptr;
+} KimiStepState;
+
+typedef struct {
+    uint32_t rank;
+    uint32_t cursor;
+    uint32_t commits;
+} MockHandle;
+
+// Sequence: "plan" <|close|> "think" <|sep|> <|open|> "response" <|sep|> "Hello" "!" <|close|> "response" <|sep|> <|end_of_msg|>
+static const uint32_t SCRIPT[] = { 10, 1, 11, 2, 0, 12, 2, 13, 14, 1, 12, 2, 3 };
+static const uint32_t SCRIPT_LEN = sizeof(SCRIPT) / sizeof(SCRIPT[0]);
+
+int kimi_fast_init(const KimiFastConfig* cfg, void** out_handle) {
+    if (!cfg || !out_handle) return -1;
+    MockHandle* h = (MockHandle*)calloc(1, sizeof(MockHandle));
+    if (!h) return -2;
+    h->rank = cfg->rank;
+    h->cursor = 0;
+    *out_handle = h;
+    return 0;
+}
+
+int kimi_fast_prefill_chunk(void* handle, uint32_t seq_id, const uint32_t* tokens,
+                            uint32_t num_tokens, uint32_t start_pos, uint32_t* out_next_token) {
+    (void)seq_id;
+    MockHandle* h = (MockHandle*)handle;
+    if (!h || !out_next_token) return -1;
+    if (num_tokens > 0 && tokens[0] == 99) return -3; // simulated fatal CUDA fault
+    if (start_pos == 0) h->cursor = 0;
+    *out_next_token = SCRIPT[0];
+    h->cursor = 1;
+    return 0;
+}
+
+int kimi_fast_step_verify(void* handle, const KimiStepState* host_state,
+                          uint32_t* out_accepted_tokens, uint32_t* out_num_accepted) {
+    MockHandle* h = (MockHandle*)handle;
+    if (!h || !host_state || !out_accepted_tokens || !out_num_accepted) return -1;
+    // Emit up to 2 tokens per step to exercise multi-token speculative acceptance.
+    uint32_t n = 0;
+    while (n < 2 && h->cursor < SCRIPT_LEN) {
+        out_accepted_tokens[n++] = SCRIPT[h->cursor++];
+    }
+    if (n == 0) {
+        out_accepted_tokens[0] = 3; // <|end_of_msg|>
+        n = 1;
+    }
+    *out_num_accepted = n;
+    return 0;
+}
+
+int kimi_fast_commit(void* handle, uint32_t seq_id, const uint32_t* path, uint32_t count) {
+    (void)seq_id; (void)path;
+    MockHandle* h = (MockHandle*)handle;
+    if (!h || count == 0) return -1;
+    h->commits += count;
+    return 0;
+}
+
+int kimi_fast_run_follower(void* handle) {
+    MockHandle* h = (MockHandle*)handle;
+    return (h && h->rank > 0) ? 0 : -1;
+}
+
+void kimi_fast_free(void* handle) {
+    free(handle);
+}
+"#;
+
+fn build_mock_lib(dir: &Path) -> PathBuf {
+    let c_path = dir.join("mock_kimi.c");
+    std::fs::write(&c_path, MOCK_C_SRC).expect("write mock_kimi.c");
+
+    #[cfg(target_os = "macos")]
+    let (lib_name, shared_flag) = ("libmock_kimi.dylib", "-dynamiclib");
+    #[cfg(not(target_os = "macos"))]
+    let (lib_name, shared_flag) = ("libmock_kimi.so", "-shared");
+
+    let lib_path = dir.join(lib_name);
+    let status = Command::new("cc")
+        .args([shared_flag, "-fPIC", "-O2", "-o"])
+        .arg(&lib_path)
+        .arg(&c_path)
+        .status()
+        .expect("invoke C compiler");
+    assert!(
+        status.success(),
+        "failed to compile mock_kimi shared library"
+    );
+    lib_path
+}
+
+fn mock_tokenizer() -> KimiTokenizer {
+    let tok_json = json!({
+        "version": "1.0",
+        "truncation": null,
+        "padding": null,
+        "added_tokens": [
+            {"id": 0, "content": "<|open|>", "single_word": false, "lstrip": false, "rstrip": false, "normalized": false, "special": false},
+            {"id": 1, "content": "<|close|>", "single_word": false, "lstrip": false, "rstrip": false, "normalized": false, "special": false},
+            {"id": 2, "content": "<|sep|>", "single_word": false, "lstrip": false, "rstrip": false, "normalized": false, "special": false},
+            {"id": 3, "content": "<|end_of_msg|>", "single_word": false, "lstrip": false, "rstrip": false, "normalized": false, "special": true}
+        ],
+        "normalizer": null,
+        "pre_tokenizer": {"type": "ByteLevel", "add_prefix_space": false, "trim_offsets": true, "use_regex": false},
+        "post_processor": null,
+        "decoder": {"type": "ByteLevel", "add_prefix_space": false, "trim_offsets": true, "use_regex": false},
+        "model": {
+            "type": "WordLevel",
+            "unk_token": "<unk>",
+            "vocab": {
+                "<|open|>": 0,
+                "<|close|>": 1,
+                "<|sep|>": 2,
+                "<|end_of_msg|>": 3,
+                "<unk>": 4,
+                "plan": 10,
+                "think": 11,
+                "response": 12,
+                "Hello": 13,
+                "!": 14,
+                "Hi": 15
+            }
+        }
+    });
+    KimiTokenizer::from_bytes(&serde_json::to_vec(&tok_json).unwrap()).unwrap()
+}
+
+async fn read_body(resp: http::Response<kimi_serve::http::RespBody>) -> (StatusCode, String) {
+    let status = resp.status();
+    let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+    (status, String::from_utf8(bytes.to_vec()).unwrap())
+}
+
+#[tokio::test]
+async fn end_to_end_mock_ffi_http_sse_and_metrics() {
+    let tmp = std::env::temp_dir().join(format!("kimi_serve_test_{}", std::process::id()));
+    std::fs::create_dir_all(&tmp).unwrap();
+    let lib_path = build_mock_lib(&tmp);
+
+    // 1. Verify CLI flag parsing matches cluster workflow.
+    let parsed = Args::parse_from(&[
+        "--model".into(),
+        tmp.to_string_lossy().into_owned(),
+        "--lib".into(),
+        lib_path.to_string_lossy().into_owned(),
+        "--host".into(),
+        "0.0.0.0".into(),
+        "--port".into(),
+        "8199".into(),
+        "--rank".into(),
+        "0".into(),
+        "--peers".into(),
+        "192.0.2.11:29500,192.0.2.12:29500,192.0.2.13:29500,192.0.2.14:29500,192.0.2.15:29500,192.0.2.16:29500"
+            .into(),
+        "--verbs".into(),
+        "rocep1s0f0:3,roceP2p1s0f0:3".into(),
+        "--max-model-len".into(),
+        "262144".into(),
+        "--kv-cache-tokens".into(),
+        "262144".into(),
+        "--max-batch-rows".into(),
+        "1536".into(),
+        "--spec-len".into(),
+        "4".into(),
+        "--tree-budget".into(),
+        "2".into(),
+    ])
+    .unwrap();
+    assert_eq!(parsed.world_size(), 6);
+    assert_eq!(parsed.kv_cache_tokens, 262_144);
+    assert_eq!(parsed.spec_len, 4);
+    assert_eq!(parsed.tree_budget, Some(2));
+
+    // 2. Verify follower rank enters and exits cleanly via FFI.
+    let follower_lib = KimiFastLib::load(Some(&lib_path)).unwrap();
+    let follower_eng = FastEngine::open(
+        follower_lib,
+        &InitParams {
+            rank: 1,
+            world_size: 6,
+            max_context: 262_144,
+            max_batch_rows: 1536,
+            enable_ec_mxfp8: false,
+            enable_dspark: true,
+            enable_l2_prefetch: true,
+            pack_path: &tmp,
+            rdma_devs: "rocep1s0f0:3",
+            peers: "",
+            spec_len: 4,
+            tree_budget: Some(2),
+        },
+    )
+    .unwrap();
+    follower_eng.run_follower().unwrap();
+
+    // 3. Spin up rank 0 AppState against mock libkimi_fast.
+    let lib = KimiFastLib::load(Some(&lib_path)).unwrap();
+    let engine = FastEngine::open(
+        lib,
+        &InitParams {
+            rank: 0,
+            world_size: 1,
+            max_context: 262_144,
+            max_batch_rows: 1536,
+            enable_ec_mxfp8: false,
+            enable_dspark: true,
+            enable_l2_prefetch: true,
+            pack_path: &tmp,
+            rdma_devs: "rocep1s0f0:3",
+            peers: "",
+            spec_len: 4,
+            tree_budget: None,
+        },
+    )
+    .unwrap();
+
+    let state = Arc::new(AppState::new(
+        "kimi-k3.1-pro".into(),
+        262_144,
+        262_144,
+        engine,
+        mock_tokenizer(),
+    ));
+
+    // GET /health
+    let (status, body) =
+        read_body(dispatch(Method::GET, "/health", b"", state.clone()).await).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        serde_json::from_str::<Value>(&body).unwrap()["status"],
+        "ok"
+    );
+
+    // GET /v1/models
+    let (status, body) =
+        read_body(dispatch(Method::GET, "/v1/models", b"", state.clone()).await).await;
+    assert_eq!(status, StatusCode::OK);
+    let models: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(models["data"][0]["id"], "kimi-k3.1-pro");
+    assert_eq!(models["data"][0]["max_model_len"], 262_144);
+
+    // POST /v1/chat/completions (non-streaming with greedy sampling + effort)
+    let chat_req = serde_json::to_vec(&json!({
+        "model": "kimi-k3.1-pro",
+        "messages": [{"role": "user", "content": "Hi"}],
+        "max_tokens": 32,
+        "effort": "low",
+        "temperature": 0.0,
+        "top_p": 1.0,
+        "seed": 42
+    }))
+    .unwrap();
+    let (status, body) = read_body(
+        dispatch(
+            Method::POST,
+            "/v1/chat/completions",
+            &chat_req,
+            state.clone(),
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let chat_json: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(
+        chat_json["choices"][0]["message"]["reasoning_content"],
+        "plan"
+    );
+    assert_eq!(chat_json["choices"][0]["message"]["content"], "Hello!");
+    assert_eq!(chat_json["choices"][0]["finish_reason"], "stop");
+    // DSpark enabled: speculative metrics are populated from verified steps.
+    assert!(chat_json["usage"]["speculative"]["steps"].as_u64().unwrap() > 0);
+    assert!(
+        chat_json["usage"]["speculative"]["accepted"]
+            .as_u64()
+            .unwrap()
+            > 0
+    );
+
+    // POST /v1/chat/completions (SSE streaming with include_usage + step coalescing)
+    let sse_req = serde_json::to_vec(&json!({
+        "model": "kimi-k3.1-pro",
+        "messages": [{"role": "user", "content": "Hi"}],
+        "max_tokens": 32,
+        "stream": true,
+        "stream_options": { "include_usage": true }
+    }))
+    .unwrap();
+    let (status, sse_body) = read_body(
+        dispatch(
+            Method::POST,
+            "/v1/chat/completions",
+            &sse_req,
+            state.clone(),
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(sse_body.ends_with("data: [DONE]\n\n"));
+    let mut got_reasoning = String::new();
+    let mut got_content = String::new();
+    let mut content_chunks = 0usize;
+    let mut got_usage = false;
+    for line in sse_body.lines() {
+        if let Some(data) = line.strip_prefix("data: ")
+            && data != "[DONE]"
+        {
+            let v: Value = serde_json::from_str(data).unwrap();
+            if let Some(r) = v["choices"][0]["delta"]["reasoning_content"].as_str() {
+                got_reasoning.push_str(r);
+            }
+            if let Some(c) = v["choices"][0]["delta"]["content"].as_str() {
+                got_content.push_str(c);
+                content_chunks += 1;
+            }
+            if v["usage"]["speculative"]["steps"].as_u64().is_some() {
+                got_usage = true;
+            }
+        }
+    }
+    assert_eq!(got_reasoning, "plan");
+    assert_eq!(got_content, "Hello!");
+    assert_eq!(
+        content_chunks, 1,
+        "2-token verified step should coalesce into 1 SSE content chunk"
+    );
+    assert!(
+        got_usage,
+        "expected final SSE usage chunk with speculative stats"
+    );
+
+    // Sampling & prompt-length validation -> 400 Bad Request
+    for bad in [
+        json!({"messages": [{"role": "user", "content": "Hi"}], "temperature": 0.7}),
+        json!({"messages": [{"role": "user", "content": "Hi"}], "presence_penalty": 0.5}),
+        json!({"messages": [{"role": "user", "content": "Hi"}], "max_tokens": 0}),
+    ] {
+        let raw = serde_json::to_vec(&bad).unwrap();
+        let (st, _) =
+            read_body(dispatch(Method::POST, "/v1/chat/completions", &raw, state.clone()).await)
+                .await;
+        assert_eq!(st, StatusCode::BAD_REQUEST, "expected 400 for {bad}");
+    }
+
+    // P0 #18: SSE stop sequence spanning tokens must not leak trailing stop prefix.
+    let sse_stop_req = serde_json::to_vec(&json!({
+        "model": "kimi-k3.1-pro",
+        "messages": [{"role": "user", "content": "Hi"}],
+        "max_tokens": 32,
+        "stream": true,
+        "stop": ["lo!"]
+    }))
+    .unwrap();
+    let (st_stop, sse_stop_body) = read_body(
+        dispatch(
+            Method::POST,
+            "/v1/chat/completions",
+            &sse_stop_req,
+            state.clone(),
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(st_stop, StatusCode::OK);
+    let mut stop_content = String::new();
+    for line in sse_stop_body.lines() {
+        if let Some(data) = line.strip_prefix("data: ")
+            && data != "[DONE]"
+        {
+            let v: Value = serde_json::from_str(data).unwrap();
+            if let Some(c) = v["choices"][0]["delta"]["content"].as_str() {
+                stop_content.push_str(c);
+            }
+        }
+    }
+    assert_eq!(stop_content, "Hel");
+
+    // P0 #20: Multi-element prompt arrays -> 400 Bad Request
+    let batch_cmpl_req = serde_json::to_vec(&json!({
+        "model": "kimi-k3.1-pro",
+        "prompt": ["Hi", "Hi"],
+        "max_tokens": 8
+    }))
+    .unwrap();
+    let (st_batch, _) = read_body(
+        dispatch(
+            Method::POST,
+            "/v1/completions",
+            &batch_cmpl_req,
+            state.clone(),
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(st_batch, StatusCode::BAD_REQUEST);
+
+    // Oversized body (> 32 MiB) -> 413 Payload Too Large
+    let huge = vec![b' '; kimi_serve::http::MAX_REQUEST_BODY_BYTES + 1];
+    let (st, _) =
+        read_body(dispatch(Method::POST, "/v1/chat/completions", &huge, state.clone()).await).await;
+    assert_eq!(st, StatusCode::PAYLOAD_TOO_LARGE);
+
+    // POST /v1/completions (non-streaming + stop sequence)
+    let cmpl_req = serde_json::to_vec(&json!({
+        "model": "kimi-k3.1-pro",
+        "prompt": "Hi",
+        "max_tokens": 32,
+        "stop": ["!"]
+    }))
+    .unwrap();
+    let (status, cmpl_body) =
+        read_body(dispatch(Method::POST, "/v1/completions", &cmpl_req, state.clone()).await).await;
+    assert_eq!(status, StatusCode::OK);
+    let cmpl_json: Value = serde_json::from_str(&cmpl_body).unwrap();
+    assert_eq!(cmpl_json["object"], "text_completion");
+    assert_eq!(cmpl_json["choices"][0]["finish_reason"], "stop");
+    assert!(
+        !cmpl_json["choices"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains('!')
+    );
+
+    // POST /v1/completions (SSE streaming with include_usage)
+    let cmpl_sse_req = serde_json::to_vec(&json!({
+        "model": "kimi-k3.1-pro",
+        "prompt": "Hi",
+        "max_tokens": 32,
+        "stream": true,
+        "stream_options": { "include_usage": true }
+    }))
+    .unwrap();
+    let (status, cmpl_sse) = read_body(
+        dispatch(
+            Method::POST,
+            "/v1/completions",
+            &cmpl_sse_req,
+            state.clone(),
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(cmpl_sse.ends_with("data: [DONE]\n\n"));
+    assert!(cmpl_sse.contains("\"usage\""));
+
+    // GET /metrics (verify speedbench --metrics Prometheus counters)
+    let (status, metrics) =
+        read_body(dispatch(Method::GET, "/metrics", b"", state.clone()).await).await;
+    assert_eq!(status, StatusCode::OK);
+    for needle in [
+        "# TYPE vllm:kv_cache_size_tokens gauge",
+        "vllm:kv_cache_size_tokens 262144",
+        "# TYPE tessera:spec_verify_steps_total counter",
+        "# TYPE tessera:spec_draft_tokens_total counter",
+        "# TYPE tessera:spec_accepted_tokens_total counter",
+        "tessera:completion_requests_total 5",
+    ] {
+        assert!(metrics.contains(needle), "missing {needle} in:\n{metrics}");
+    }
+
+    // Undrafted engine (use_dspark=false) + small max_model_len guard + mid-prefill cancel
+    let lib_plain = KimiFastLib::load(Some(&lib_path)).unwrap();
+    let eng_plain = FastEngine::open(
+        lib_plain,
+        &InitParams {
+            rank: 0,
+            world_size: 1,
+            max_context: 4,
+            max_batch_rows: 1536,
+            enable_ec_mxfp8: false,
+            enable_dspark: false,
+            enable_l2_prefetch: true,
+            pack_path: &tmp,
+            rdma_devs: "rocep1s0f0:3",
+            peers: "",
+            spec_len: 1,
+            tree_budget: None,
+        },
+    )
+    .unwrap();
+    let (gen_cancelled, hit_cancel, _) = eng_plain
+        .generate_steps(&[15, 15], 8, &[3], || true, |_, _| {}, |_| true)
+        .unwrap();
+    assert_eq!((gen_cancelled, hit_cancel), (0, true));
+
+    let state_small = Arc::new(AppState::new(
+        "kimi-k3.1-pro".into(),
+        4,
+        4,
+        eng_plain,
+        mock_tokenizer(),
+    ));
+    let (st_too_long, _) = read_body(
+        dispatch(
+            Method::POST,
+            "/v1/chat/completions",
+            &chat_req,
+            state_small.clone(),
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(st_too_long, StatusCode::BAD_REQUEST);
+
+    let (st_ok, plain_cmpl) = read_body(
+        dispatch(
+            Method::POST,
+            "/v1/completions",
+            &serde_json::to_vec(&json!({"prompt": "Hi", "max_tokens": 2})).unwrap(),
+            state_small.clone(),
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(st_ok, StatusCode::OK);
+    let plain_json: Value = serde_json::from_str(&plain_cmpl).unwrap();
+    assert!(plain_json["usage"]["speculative"].is_null());
+
+    // Legacy mock without logprobs symbols must reject logprobs=true cleanly with 400.
+    let (st_nolv, _) = read_body(
+        dispatch(
+            Method::POST,
+            "/v1/chat/completions",
+            &serde_json::to_vec(&json!({
+                "messages": [{"role": "user", "content": "Hi"}],
+                "max_tokens": 4,
+                "logprobs": true,
+                "top_logprobs": 5
+            }))
+            .unwrap(),
+            state_small.clone(),
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(st_nolv, StatusCode::BAD_REQUEST);
+
+    // P1 #4: Sticky fatal CUDA error (-3) latches /health -> 503 Service Unavailable.
+    let fault_res =
+        state_small
+            .engine
+            .generate_steps(&[99], 4, &[3], || false, |_, _| {}, |_| true);
+    assert!(fault_res.is_err());
+    assert!(!state_small.engine.is_healthy());
+    let (st_health, health_body) =
+        read_body(dispatch(Method::GET, "/health", b"", state_small.clone()).await).await;
+    assert_eq!(st_health, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(
+        serde_json::from_str::<Value>(&health_body).unwrap()["status"],
+        "unhealthy"
+    );
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+const MOCK_BATCH_C_SRC: &str = r#"
+#define _POSIX_C_SOURCE 200809L
+#include "kimi_fast_batch.h"
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <time.h>
+
+typedef struct {
+    uint32_t rank;
+    uint32_t world_size;
+    uint32_t max_context;
+    uint32_t max_batch_rows;
+    uint32_t enable_ec_mxfp8;
+    uint32_t enable_dspark;
+    uint32_t enable_l2_prefetch;
+    const char* pack_path;
+    const char* rdma_devs;
+    const char* peers;
+} KimiFastConfig;
+
+typedef struct {
+    int      active;
+    uint32_t seq_id;
+    uint32_t cursor;
+    uint32_t prefill_rem;
+    uint32_t max_tokens;
+    uint32_t prefix_hit;
+    uint64_t seed;
+    float    temp;
+    float    top_p;
+    uint32_t top_logprobs;
+    uint32_t last_lp_count;
+    KimiTokenLogprob last_lps[KIMI_BATCH_MAX_STEP_TOKENS];
+} BatchSlot;
+
+typedef struct {
+    uint32_t  rank;
+    char      stats_path[512];
+    BatchSlot slots[KIMI_BATCH_MAX_CONCURRENCY];
+    uint32_t  cached_prefix_len;
+    uint32_t  cached_prefix[512];
+    uint32_t  max_observed_c;
+    uint32_t  total_acquires;
+    uint32_t  total_releases;
+    uint32_t  total_prefix_hits;
+    uint32_t  stochastic_acquires;
+} MockBatchHandle;
+
+static const uint32_t SCRIPT[] = { 10, 1, 11, 2, 0, 12, 2, 13, 14, 1, 12, 2, 3 };
+static const uint32_t SCRIPT_LEN = (uint32_t)(sizeof(SCRIPT) / sizeof(SCRIPT[0]));
+
+static void write_stats(const MockBatchHandle* h) {
+    if (!h->stats_path[0]) return;
+    uint32_t live = 0;
+    for (uint32_t i = 0; i < KIMI_BATCH_MAX_CONCURRENCY; i++) {
+        if (h->slots[i].active) live++;
+    }
+    FILE* f = fopen(h->stats_path, "w");
+    if (!f) return;
+    fprintf(f, "max_c=%u\nlive=%u\nacquires=%u\nreleases=%u\nprefix_hits=%u\nstochastic=%u\n",
+            h->max_observed_c, live, h->total_acquires, h->total_releases,
+            h->total_prefix_hits, h->stochastic_acquires);
+    fclose(f);
+}
+
+int kimi_fast_init(const KimiFastConfig* cfg, void** out_handle) {
+    if (!cfg || !out_handle) return -1;
+    MockBatchHandle* h = (MockBatchHandle*)calloc(1, sizeof(MockBatchHandle));
+    if (!h) return -2;
+    h->rank = cfg->rank;
+    if (cfg->pack_path && cfg->pack_path[0]) {
+        snprintf(h->stats_path, sizeof(h->stats_path), "%s/batch_stats.txt", cfg->pack_path);
+    }
+    write_stats(h);
+    *out_handle = h;
+    return 0;
+}
+
+int kimi_fast_prefill_chunk(void* handle, uint32_t seq_id, const uint32_t* tokens,
+                            uint32_t num_tokens, uint32_t start_pos, uint32_t* out_next_token) {
+    (void)handle; (void)seq_id; (void)tokens; (void)num_tokens; (void)start_pos; (void)out_next_token;
+    return -1;
+}
+
+int kimi_fast_step_verify(void* handle, const void* host_state,
+                          uint32_t* out_accepted_tokens, uint32_t* out_num_accepted) {
+    (void)handle; (void)host_state; (void)out_accepted_tokens; (void)out_num_accepted;
+    return -1;
+}
+
+int kimi_fast_commit(void* handle, uint32_t seq_id, const uint32_t* path, uint32_t count) {
+    (void)handle; (void)seq_id; (void)path; (void)count;
+    return -1;
+}
+
+int kimi_fast_run_follower(void* handle) {
+    MockBatchHandle* h = (MockBatchHandle*)handle;
+    return (h && h->rank > 0) ? 0 : -1;
+}
+
+void kimi_fast_free(void* handle) {
+    if (handle) write_stats((const MockBatchHandle*)handle);
+    free(handle);
+}
+
+int32_t kimi_fast_query_caps(KimiFastHandle* handle, KimiFastCaps* out_caps) {
+    if (!handle || !out_caps) return KIMI_BATCH_ERR_INVALID_ARG;
+    memset(out_caps, 0, sizeof(*out_caps));
+    out_caps->abi_version           = KIMI_BATCH_ABI_VERSION;
+    out_caps->max_context_tokens    = 1048576u;
+    out_caps->max_concurrency       = 16u;
+    out_caps->supports_t_gt_0       = 1u;
+    out_caps->supports_batching     = 1u;
+    out_caps->supports_prefix_cache = 1u;
+    out_caps->kv_precision          = 0u;
+    out_caps->supports_logprobs     = 1u;
+    out_caps->kv_pool_tokens        = 4194304ull;
+    return KIMI_BATCH_OK;
+}
+
+int32_t kimi_fast_seq_acquire(
+    KimiFastHandle* handle,
+    const uint32_t* prompt_tokens,
+    uint32_t n_prompt,
+    uint64_t seed,
+    float temp,
+    float top_p,
+    uint32_t max_tokens,
+    uint32_t* out_seq_id,
+    uint32_t* out_prefix_hit_tokens)
+{
+    MockBatchHandle* h = (MockBatchHandle*)handle;
+    if (!h || !prompt_tokens || n_prompt == 0u || !out_seq_id || !out_prefix_hit_tokens) {
+        return KIMI_BATCH_ERR_INVALID_ARG;
+    }
+    uint32_t slot = KIMI_BATCH_MAX_CONCURRENCY;
+    for (uint32_t i = 0; i < KIMI_BATCH_MAX_CONCURRENCY; i++) {
+        if (!h->slots[i].active) { slot = i; break; }
+    }
+    if (slot == KIMI_BATCH_MAX_CONCURRENCY) return KIMI_BATCH_ERR_ADMISSION;
+
+    // Simulate exact 256-token block-aligned Radix Prefix-Tree Cache lookup (sched_v7 semantics)
+    uint32_t hit = 0u;
+    if (h->cached_prefix_len >= 256u) {
+        uint32_t limit = (n_prompt > 1u) ? (n_prompt - 1u) : 0u;
+        if (limit > h->cached_prefix_len) limit = h->cached_prefix_len;
+        uint32_t raw_match = 0u;
+        while (raw_match < limit && prompt_tokens[raw_match] == h->cached_prefix[raw_match]) {
+            raw_match++;
+        }
+        hit = (raw_match / 256u) * 256u;
+    } else if (n_prompt >= 256u) {
+        uint32_t save = (n_prompt > 512u) ? 512u : n_prompt;
+        memcpy(h->cached_prefix, prompt_tokens, save * sizeof(uint32_t));
+        h->cached_prefix_len = save;
+    }
+
+    BatchSlot* s = &h->slots[slot];
+    memset(s, 0, sizeof(*s));
+    s->active      = 1;
+    s->seq_id      = slot;
+    s->cursor      = 0u;
+    s->prefill_rem = (hit > 0u) ? 0u : 1u;  // Cache hit skips prefill chunk (instant TTFT!)
+    s->max_tokens  = max_tokens;
+    s->prefix_hit  = hit;
+    s->seed        = seed;
+    s->temp        = temp;
+    s->top_p       = top_p;
+
+    h->total_acquires++;
+    if (hit > 0u) h->total_prefix_hits++;
+    if (temp > 0.0f) h->stochastic_acquires++;
+    write_stats(h);
+
+    *out_seq_id = slot;
+    *out_prefix_hit_tokens = hit;
+    return KIMI_BATCH_OK;
+}
+
+int32_t kimi_fast_batch_step(
+    KimiFastHandle* handle,
+    const uint32_t* active_seqs,
+    uint32_t n_active,
+    KimiBatchSeqResult* out_results)
+{
+    MockBatchHandle* h = (MockBatchHandle*)handle;
+    if (!h || !active_seqs || !out_results || n_active == 0u || n_active > KIMI_BATCH_MAX_CONCURRENCY) {
+        return KIMI_BATCH_ERR_INVALID_ARG;
+    }
+    if (n_active > h->max_observed_c) h->max_observed_c = n_active;
+
+    // Brief 4ms GPU step simulation so concurrent HTTP requests coalesce naturally into one batch!
+    struct timespec ts = { 0, 4000000L };
+    nanosleep(&ts, NULL);
+
+    for (uint32_t i = 0; i < n_active; i++) {
+        uint32_t sid = active_seqs[i];
+        KimiBatchSeqResult* res = &out_results[i];
+        memset(res, 0, sizeof(*res));
+        res->seq_id = sid;
+        if (sid >= KIMI_BATCH_MAX_CONCURRENCY || !h->slots[sid].active) {
+            res->status = KIMI_BATCH_ERR_NOT_FOUND;
+            continue;
+        }
+        BatchSlot* s = &h->slots[sid];
+        if (s->prefix_hit > 0u) res->flags |= KIMI_BATCH_RES_PREFIX_HIT;
+
+        if (s->prefill_rem > 0u) {
+            s->prefill_rem--;
+            res->flags |= KIMI_BATCH_RES_PREFILLING;
+            res->num_tokens = 0u;
+            res->status = KIMI_BATCH_OK;
+            s->last_lp_count = 0u;
+            continue;
+        }
+
+        // Emit 2 speculative tokens per step; vary content token deterministically with (seed, temp)
+        uint32_t n = 0u;
+        s->last_lp_count = 0u;
+        while (n < 2u && s->cursor < SCRIPT_LEN) {
+            uint32_t tok = SCRIPT[s->cursor];
+            if (s->cursor == 7u && s->temp > 0.0f && (s->seed & 1ull) == 1ull) {
+                tok = 15u; // "Hi" instead of "Hello" for odd seed under stochastic sampling
+            }
+            if (s->top_logprobs > 0u) {
+                KimiTokenLogprob* rec = &s->last_lps[n];
+                memset(rec, 0, sizeof(*rec));
+                uint32_t k = (s->top_logprobs > KIMI_MAX_TOP_LOGPROBS) ? KIMI_MAX_TOP_LOGPROBS : s->top_logprobs;
+                rec->token_id = tok;
+                rec->logprob  = -0.05f - 0.01f * (float)s->cursor;
+                rec->top_k    = k;
+                rec->top_token_ids[0] = tok;
+                rec->top_logprobs[0]  = rec->logprob;
+                uint32_t cand = 20u;
+                for (uint32_t j = 1u; j < k; j++) {
+                    if (cand == tok) cand++;
+                    rec->top_token_ids[j] = cand++;
+                    rec->top_logprobs[j]  = rec->logprob - 0.25f * (float)j;
+                }
+                s->last_lp_count++;
+            }
+            s->cursor++;
+            res->tokens[n++] = tok;
+        }
+        res->num_tokens            = n;
+        res->drafted_tokens        = 2u;
+        res->accepted_draft_tokens = (n > 1u) ? (n - 1u) : 0u;
+        res->kv_pos                = s->cursor;
+        if (s->cursor >= SCRIPT_LEN) {
+            res->flags |= KIMI_BATCH_RES_FINISHED;
+        }
+        res->status = KIMI_BATCH_OK;
+    }
+    write_stats(h);
+    return KIMI_BATCH_OK;
+}
+
+int32_t kimi_fast_seq_release(KimiFastHandle* handle, uint32_t seq_id) {
+    MockBatchHandle* h = (MockBatchHandle*)handle;
+    if (!h || seq_id >= KIMI_BATCH_MAX_CONCURRENCY) return KIMI_BATCH_ERR_INVALID_ARG;
+    if (!h->slots[seq_id].active) return KIMI_BATCH_ERR_NOT_FOUND;
+    h->slots[seq_id].active = 0;
+    h->total_releases++;
+    write_stats(h);
+    return KIMI_BATCH_OK;
+}
+
+int32_t kimi_fast_seq_set_logprobs(KimiFastHandle* handle, uint32_t seq_id, uint32_t top_logprobs) {
+    MockBatchHandle* h = (MockBatchHandle*)handle;
+    if (!h || top_logprobs > KIMI_MAX_TOP_LOGPROBS) return KIMI_BATCH_ERR_INVALID_ARG;
+    if (seq_id >= KIMI_BATCH_MAX_CONCURRENCY || !h->slots[seq_id].active) return KIMI_BATCH_ERR_NOT_FOUND;
+    h->slots[seq_id].top_logprobs = top_logprobs;
+    h->slots[seq_id].last_lp_count = 0u;
+    return KIMI_BATCH_OK;
+}
+
+int32_t kimi_fast_seq_step_logprobs(
+    KimiFastHandle* handle, uint32_t seq_id, KimiTokenLogprob* out_logprobs,
+    uint32_t max_tokens, uint32_t* out_count)
+{
+    MockBatchHandle* h = (MockBatchHandle*)handle;
+    if (!h || !out_count || (max_tokens > 0u && !out_logprobs)) return KIMI_BATCH_ERR_INVALID_ARG;
+    if (seq_id >= KIMI_BATCH_MAX_CONCURRENCY || !h->slots[seq_id].active) return KIMI_BATCH_ERR_NOT_FOUND;
+    uint32_t n = h->slots[seq_id].last_lp_count;
+    if (n > max_tokens) n = max_tokens;
+    if (n > 0u) memcpy(out_logprobs, h->slots[seq_id].last_lps, (size_t)n * sizeof(KimiTokenLogprob));
+    *out_count = n;
+    return KIMI_BATCH_OK;
+}
+"#;
+
+fn build_mock_batch_lib(dir: &Path) -> PathBuf {
+    let c_path = dir.join("mock_kimi_batch.c");
+    std::fs::write(&c_path, MOCK_BATCH_C_SRC).expect("write mock_kimi_batch.c");
+
+    #[cfg(target_os = "macos")]
+    let (lib_name, shared_flag) = ("libmock_kimi_batch.dylib", "-dynamiclib");
+    #[cfg(not(target_os = "macos"))]
+    let (lib_name, shared_flag) = ("libmock_kimi_batch.so", "-shared");
+
+    let include_dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .expect("repo root")
+        .join("include");
+    let lib_path = dir.join(lib_name);
+    let status = Command::new("cc")
+        .args([
+            "-std=c17",
+            "-Wall",
+            "-Wextra",
+            "-Werror",
+            shared_flag,
+            "-fPIC",
+            "-O2",
+            "-I",
+        ])
+        .arg(&include_dir)
+        .arg("-o")
+        .arg(&lib_path)
+        .arg(&c_path)
+        .status()
+        .expect("invoke C17 compiler");
+    assert!(
+        status.success(),
+        "failed to compile C17 mock_kimi_batch against include/kimi_fast_batch.h"
+    );
+    lib_path
+}
+
+fn parse_stat(text: &str, key: &str) -> u32 {
+    text.lines()
+        .find_map(|l| l.strip_prefix(&format!("{key}=")))
+        .and_then(|v| v.parse::<u32>().ok())
+        .unwrap_or(0)
+}
+
+fn mock_batch_tokenizer() -> KimiTokenizer {
+    let mut tok_json = json!({
+        "version": "1.0",
+        "truncation": null,
+        "padding": null,
+        "added_tokens": [
+            {"id": 0, "content": "<|open|>", "single_word": false, "lstrip": false, "rstrip": false, "normalized": false, "special": false},
+            {"id": 1, "content": "<|close|>", "single_word": false, "lstrip": false, "rstrip": false, "normalized": false, "special": false},
+            {"id": 2, "content": "<|sep|>", "single_word": false, "lstrip": false, "rstrip": false, "normalized": false, "special": false},
+            {"id": 3, "content": "<|end_of_msg|>", "single_word": false, "lstrip": false, "rstrip": false, "normalized": false, "special": true}
+        ],
+        "normalizer": null,
+        "pre_tokenizer": {"type": "ByteLevel", "add_prefix_space": false, "trim_offsets": true, "use_regex": true},
+        "post_processor": null,
+        "decoder": {"type": "ByteLevel", "add_prefix_space": false, "trim_offsets": true, "use_regex": false},
+        "model": {
+            "type": "WordLevel",
+            "unk_token": "<unk>",
+            "vocab": {
+                "<|open|>": 0,
+                "<|close|>": 1,
+                "<|sep|>": 2,
+                "<|end_of_msg|>": 3,
+                "<unk>": 4,
+                "plan": 10,
+                "think": 11,
+                "response": 12,
+                "Hello": 13,
+                "!": 14,
+                "Hi": 15
+            }
+        }
+    });
+    let vocab = tok_json["model"]["vocab"].as_object_mut().unwrap();
+    for i in 0..20u32 {
+        vocab.insert(format!("t{i}"), json!(20 + i));
+    }
+    KimiTokenizer::from_bytes(&serde_json::to_vec(&tok_json).unwrap()).unwrap()
+}
+
+#[tokio::test]
+async fn continuous_batching_c8_prefix_cache_stochastic_and_cancellation() {
+    let tmp = std::env::temp_dir().join(format!("kimi_serve_batch_test_{}", std::process::id()));
+    std::fs::create_dir_all(&tmp).unwrap();
+    let lib_path = build_mock_batch_lib(&tmp);
+
+    let lib = KimiFastLib::load(Some(&lib_path)).unwrap();
+    let engine = FastEngine::open(
+        lib,
+        &InitParams {
+            rank: 0,
+            world_size: 1,
+            max_context: 262_144, // Intentionally smaller than native caps (1,048,576) to verify caps sync!
+            max_batch_rows: 1536,
+            enable_ec_mxfp8: false,
+            enable_dspark: true,
+            enable_l2_prefetch: true,
+            pack_path: &tmp,
+            rdma_devs: "",
+            peers: "",
+            spec_len: 4,
+            tree_budget: Some(4),
+        },
+    )
+    .unwrap();
+
+    assert!(
+        engine.supports_batching(),
+        "expected dynamic dlsym batched mode"
+    );
+    assert_eq!(engine.caps.max_concurrency, 16);
+    assert_eq!(engine.caps.max_context_tokens, 1_048_576);
+    assert_eq!(engine.caps.kv_pool_tokens, 4_194_304);
+    assert!(engine.caps.supports_t_gt_0);
+    assert!(engine.caps.supports_prefix_cache);
+    assert!(engine.caps.supports_logprobs);
+
+    let state = Arc::new(AppState::new(
+        "kimi-k3.1-pro".into(),
+        262_144,
+        4_194_304,
+        engine,
+        mock_batch_tokenizer(),
+    ));
+
+    // 1. Verify /v1/models enforces min(configured_max_model_len, engine_reported_max_context):
+    //    configured=262_144, engine=1_048_576 -> 262_144
+    let (st, models_body) =
+        read_body(dispatch(Method::GET, "/v1/models", b"", state.clone()).await).await;
+    assert_eq!(st, StatusCode::OK);
+    let models_json: Value = serde_json::from_str(&models_body).unwrap();
+    assert_eq!(models_json["data"][0]["max_model_len"], 262_144);
+
+    //    configured=2_097_152, engine=1_048_576 -> 1_048_576
+    {
+        let lib_hi = KimiFastLib::load(Some(&lib_path)).unwrap();
+        let engine_hi = FastEngine::open(
+            lib_hi,
+            &InitParams {
+                rank: 0,
+                world_size: 1,
+                max_context: 4_194_304,
+                max_batch_rows: 1536,
+                enable_ec_mxfp8: false,
+                enable_dspark: true,
+                enable_l2_prefetch: true,
+                pack_path: &tmp,
+                rdma_devs: "",
+                peers: "",
+                spec_len: 4,
+                tree_budget: Some(4),
+            },
+        )
+        .unwrap();
+        let state_hi = Arc::new(AppState::new(
+            "kimi-k3.1-pro".into(),
+            2_097_152,
+            4_194_304,
+            engine_hi,
+            mock_batch_tokenizer(),
+        ));
+        let (st_hi, models_hi_body) =
+            read_body(dispatch(Method::GET, "/v1/models", b"", state_hi).await).await;
+        assert_eq!(st_hi, StatusCode::OK);
+        let models_hi_json: Value = serde_json::from_str(&models_hi_body).unwrap();
+        assert_eq!(models_hi_json["data"][0]["max_model_len"], 1_048_576);
+    }
+
+    // 2. Priming request populates the Radix Prefix Cache with a >=256-token shared system prefix!
+    let shared_sys = vec!["Hi"; 270].join(" ");
+    let prime_req = serde_json::to_vec(&json!({
+        "model": "kimi-k3.1-pro",
+        "messages": [
+            {"role": "system", "content": shared_sys},
+            {"role": "user", "content": "Hello"}
+        ],
+        "max_tokens": 32,
+        "temperature": 0.7,
+        "top_p": 1.0,
+        "seed": 100
+    }))
+    .unwrap();
+    let (st_prime, prime_body) = read_body(
+        dispatch(
+            Method::POST,
+            "/v1/chat/completions",
+            &prime_req,
+            state.clone(),
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(
+        st_prime,
+        StatusCode::OK,
+        "T>0 must succeed when supports_t_gt_0=1"
+    );
+    let prime_json: Value = serde_json::from_str(&prime_body).unwrap();
+    assert_eq!(prime_json["choices"][0]["message"]["content"], "Hello!");
+    assert!(prime_json["choices"][0].get("logprobs").is_none());
+    assert_eq!(
+        prime_json["choices"][0]["message"]["reasoning_content"],
+        "plan"
+    );
+    assert!(
+        prime_json["usage"]["step_stats"]["steps"]
+            .as_u64()
+            .unwrap_or(0)
+            > 0,
+        "expected per-request usage.step_stats for speedbench load/longctx: {prime_json}"
+    );
+
+    // Verify (seed, temp) genuinely affects stochastic output & top_k=1 forces greedy parity!
+    let odd_seed_req = serde_json::to_vec(&json!({
+        "model": "kimi-k3.1-pro",
+        "messages": [{"role": "user", "content": "Hi"}],
+        "max_tokens": 32,
+        "temperature": 0.7,
+        "top_p": 1.0,
+        "seed": 101
+    }))
+    .unwrap();
+    let (st_odd, odd_body) = read_body(
+        dispatch(
+            Method::POST,
+            "/v1/chat/completions",
+            &odd_seed_req,
+            state.clone(),
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(st_odd, StatusCode::OK);
+    let odd_json: Value = serde_json::from_str(&odd_body).unwrap();
+    assert_eq!(odd_json["choices"][0]["message"]["content"], "Hi!");
+
+    let top_k1_req = serde_json::to_vec(&json!({
+        "model": "kimi-k3.1-pro",
+        "messages": [{"role": "user", "content": "Hi"}],
+        "max_tokens": 32,
+        "temperature": 0.7,
+        "top_k": 1,
+        "seed": 101
+    }))
+    .unwrap();
+    let (st_tk1, tk1_body) = read_body(
+        dispatch(
+            Method::POST,
+            "/v1/chat/completions",
+            &top_k1_req,
+            state.clone(),
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(st_tk1, StatusCode::OK);
+    let tk1_json: Value = serde_json::from_str(&tk1_body).unwrap();
+    assert_eq!(
+        tk1_json["choices"][0]["message"]["content"], "Hello!",
+        "top_k=1 must map to greedy decoding regardless of temperature/seed"
+    );
+
+    // Invalid negative, f32-overflow, and f32-underflow sampling parameters rejected with 400!
+    for bad_payload in [
+        json!({"messages": [{"role": "user", "content": "Hi"}], "temperature": -0.2}),
+        json!({"messages": [{"role": "user", "content": "Hi"}], "temperature": 1.0e300}),
+        json!({"messages": [{"role": "user", "content": "Hi"}], "temperature": 1.0e-50}),
+        json!({"messages": [{"role": "user", "content": "Hi"}], "top_p": 1.0e-50}),
+        json!({"messages": [{"role": "user", "content": "Hi"}], "temperature": 0.7, "top_p": 0.9}),
+        json!({"messages": [{"role": "user", "content": "Hi"}], "top_logprobs": 5}),
+        json!({"messages": [{"role": "user", "content": "Hi"}], "logprobs": false, "top_logprobs": 5}),
+        json!({"messages": [{"role": "user", "content": "Hi"}], "logprobs": true, "top_logprobs": -1}),
+        json!({"messages": [{"role": "user", "content": "Hi"}], "logprobs": true, "top_logprobs": 21}),
+    ] {
+        let bytes = serde_json::to_vec(&bad_payload).unwrap();
+        let (st_bad, _) =
+            read_body(dispatch(Method::POST, "/v1/chat/completions", &bytes, state.clone()).await)
+                .await;
+        assert_eq!(
+            st_bad,
+            StatusCode::BAD_REQUEST,
+            "expected 400 for {bad_payload}"
+        );
+    }
+
+    // Verify stop-string cutting mid-speculative-step charges exact completion_tokens (9, not 10)
+    // identically across both non-streaming and SSE streaming!
+    for streaming in [false, true] {
+        let stop_req = serde_json::to_vec(&json!({
+            "model": "kimi-k3.1-pro",
+            "messages": [{"role": "user", "content": "Hi"}],
+            "max_tokens": 32,
+            "stream": streaming,
+            "stream_options": { "include_usage": true },
+            "stop": ["!"]
+        }))
+        .unwrap();
+        let (st_stop, stop_body) = read_body(
+            dispatch(
+                Method::POST,
+                "/v1/chat/completions",
+                &stop_req,
+                state.clone(),
+            )
+            .await,
+        )
+        .await;
+        assert_eq!(st_stop, StatusCode::OK);
+        if streaming {
+            let mut got_content = String::new();
+            let mut got_comp = 0u64;
+            for line in stop_body.lines() {
+                if let Some(data) = line.strip_prefix("data: ")
+                    && data != "[DONE]"
+                {
+                    let v: Value = serde_json::from_str(data).unwrap();
+                    if let Some(c) = v["choices"][0]["delta"]["content"].as_str() {
+                        got_content.push_str(c);
+                    }
+                    if let Some(ct) = v["usage"]["completion_tokens"].as_u64() {
+                        got_comp = ct;
+                    }
+                }
+            }
+            assert_eq!(got_content, "Hello");
+            assert_eq!(
+                got_comp, 9,
+                "streaming stop cut must not charge post-stop tokens in same step"
+            );
+        } else {
+            let v: Value = serde_json::from_str(&stop_body).unwrap();
+            assert_eq!(v["choices"][0]["message"]["content"], "Hello");
+            assert_eq!(v["choices"][0]["finish_reason"], "stop");
+            assert_eq!(
+                v["usage"]["completion_tokens"], 9,
+                "sync stop cut must not charge post-stop tokens in same step"
+            );
+        }
+    }
+
+    // 3. Fire C=8 CONCURRENT requests (4 streaming SSE + 4 non-streaming) sharing the cached prefix!
+    let mut handles = Vec::new();
+    for i in 0..8usize {
+        let st_c = state.clone();
+        let streaming = i % 2 == 0;
+        let expected_content = if i % 2 == 0 { "Hello!" } else { "Hi!" };
+        let payload = serde_json::to_vec(&json!({
+            "model": "kimi-k3.1-pro",
+            "messages": [
+                {"role": "system", "content": shared_sys},
+                {"role": "user", "content": if i % 2 == 0 { "Hi" } else { "Hello" }}
+            ],
+            "max_tokens": 32,
+            "stream": streaming,
+            "stream_options": { "include_usage": true },
+            "temperature": 0.6,
+            "top_p": 1.0,
+            "seed": (1000 + i) as i64
+        }))
+        .unwrap();
+        handles.push(tokio::spawn(async move {
+            let (status, body) =
+                read_body(dispatch(Method::POST, "/v1/chat/completions", &payload, st_c).await)
+                    .await;
+            (streaming, expected_content, status, body)
+        }));
+    }
+
+    for h in handles {
+        let (streaming, expected_content, status, body) = h.await.unwrap();
+        assert_eq!(status, StatusCode::OK);
+        if streaming {
+            assert!(body.ends_with("data: [DONE]\n\n"));
+            let mut got_content = String::new();
+            let mut got_reasoning = String::new();
+            let mut got_cached = 0u64;
+            for line in body.lines() {
+                if let Some(data) = line.strip_prefix("data: ")
+                    && data != "[DONE]"
+                {
+                    let v: Value = serde_json::from_str(data).unwrap();
+                    if let Some(r) = v["choices"][0]["delta"]["reasoning_content"].as_str() {
+                        got_reasoning.push_str(r);
+                    }
+                    if let Some(c) = v["choices"][0]["delta"]["content"].as_str() {
+                        got_content.push_str(c);
+                    }
+                    if let Some(ct) = v["usage"]["prompt_tokens_details"]["cached_tokens"].as_u64()
+                    {
+                        got_cached = ct;
+                    }
+                }
+            }
+            assert_eq!(got_reasoning, "plan");
+            assert_eq!(got_content, expected_content);
+            assert_eq!(
+                got_cached, 256,
+                "expected 256-token aligned prefix cache hit in SSE usage: {body}"
+            );
+        } else {
+            let v: Value = serde_json::from_str(&body).unwrap();
+            assert_eq!(v["choices"][0]["message"]["content"], expected_content);
+            assert_eq!(v["choices"][0]["finish_reason"], "stop");
+            assert_eq!(
+                v["usage"]["prompt_tokens_details"]["cached_tokens"]
+                    .as_u64()
+                    .unwrap_or(0),
+                256,
+                "expected 256-token aligned prefix cache hit in non-streaming usage: {v}"
+            );
+        }
+    }
+
+    // 4. Mid-stream SSE cancellation: read first frame then drop response body immediately!
+    {
+        let cancel_req = serde_json::to_vec(&json!({
+            "model": "kimi-k3.1-pro",
+            "messages": [{"role": "user", "content": "Hi"}],
+            "max_tokens": 32,
+            "stream": true
+        }))
+        .unwrap();
+        let resp = dispatch(
+            Method::POST,
+            "/v1/chat/completions",
+            &cancel_req,
+            state.clone(),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let mut body = resp.into_body();
+        // Pull first SSE chunk (role delta) and drop body immediately to cancel!
+        let first = body.frame().await;
+        assert!(first.is_some());
+        drop(body);
+        tokio::time::sleep(std::time::Duration::from_millis(60)).await;
+    }
+
+    // 5. Verify Prometheus /metrics reflects real 4M KV pool, C=16 concurrency, vllm:spec_decode_*,
+    // and 256-aligned prefix hits for knapcio/speedbench --metrics, load, and longctx!
+    let (st_m, metrics) =
+        read_body(dispatch(Method::GET, "/metrics", b"", state.clone()).await).await;
+    assert_eq!(st_m, StatusCode::OK);
+    for needle in [
+        "vllm:kv_cache_size_tokens 4194304",
+        "vllm:spec_decode_num_drafts ",
+        "vllm:spec_decode_num_drafts_total ",
+        "vllm:spec_decode_num_draft_tokens ",
+        "vllm:spec_decode_num_draft_tokens_total ",
+        "vllm:spec_decode_num_accepted_tokens ",
+        "vllm:spec_decode_num_accepted_tokens_total ",
+        "vllm:prefix_cache_queries_total ",
+        "vllm:prefix_cache_hits_total 8",
+        "vllm:prompt_tokens_cached_total 2048",
+        "vllm:generation_tokens_total ",
+        "vllm:request_generation_tokens_count ",
+        "tessera:batch_concurrency_max 16",
+        "tessera:prefix_cache_hits_total 8",
+        "tessera:prefix_cache_tokens_total 2048",
+    ] {
+        assert!(metrics.contains(needle), "missing {needle} in:\n{metrics}");
+    }
+
+    // 6. Inspect mock C17 engine telemetry: true concurrency C >= 4, T>0 forwarded, ZERO leaked slots!
+    let stats_text = std::fs::read_to_string(tmp.join("batch_stats.txt")).unwrap();
+    let max_c = parse_stat(&stats_text, "max_c");
+    let live = parse_stat(&stats_text, "live");
+    let acquires = parse_stat(&stats_text, "acquires");
+    let releases = parse_stat(&stats_text, "releases");
+    let prefix_hits = parse_stat(&stats_text, "prefix_hits");
+    let stochastic = parse_stat(&stats_text, "stochastic");
+
+    assert!(
+        max_c >= 4,
+        "expected true concurrent batching (max_c >= 4) across 8 requests, got:\n{stats_text}"
+    );
+    assert_eq!(live, 0, "leaked active sequence slots!\n{stats_text}");
+    assert_eq!(
+        acquires, releases,
+        "every acquired sequence must be released!\n{stats_text}"
+    );
+    assert!(
+        prefix_hits >= 8,
+        "expected >= 8 prefix cache hits, got:\n{stats_text}"
+    );
+    assert!(
+        stochastic >= 9,
+        "expected T>0 stochastic acquires forwarded to engine, got:\n{stats_text}"
+    );
+
+    drop(state);
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[tokio::test]
+async fn batch_and_single_stream_top_logprobs_parity() {
+    let tmp = std::env::temp_dir().join(format!("kimi_serve_lp_test_{}", std::process::id()));
+    std::fs::create_dir_all(&tmp).unwrap();
+    let lib_path = build_mock_batch_lib(&tmp);
+
+    let lib = KimiFastLib::load(Some(&lib_path)).unwrap();
+    let engine = FastEngine::open(
+        lib,
+        &InitParams {
+            rank: 0,
+            world_size: 1,
+            max_context: 262_144,
+            max_batch_rows: 1536,
+            enable_ec_mxfp8: false,
+            enable_dspark: true,
+            enable_l2_prefetch: true,
+            pack_path: &tmp,
+            rdma_devs: "",
+            peers: "",
+            spec_len: 4,
+            tree_budget: Some(4),
+        },
+    )
+    .unwrap();
+    let state = Arc::new(AppState::new(
+        "kimi-k3.1-pro".into(),
+        262_144,
+        262_144,
+        engine,
+        mock_batch_tokenizer(),
+    ));
+
+    // 1. Default top_logprobs=5 when logprobs=true and top_logprobs omitted.
+    let def_req = serde_json::to_vec(&json!({
+        "messages": [{"role": "user", "content": "Hi"}],
+        "max_tokens": 32,
+        "logprobs": true
+    }))
+    .unwrap();
+    let (st_def, def_body) =
+        read_body(dispatch(Method::POST, "/v1/chat/completions", &def_req, state.clone()).await)
+            .await;
+    assert_eq!(st_def, StatusCode::OK);
+    let def_json: Value = serde_json::from_str(&def_body).unwrap();
+    let def_content = def_json["choices"][0]["logprobs"]["content"].as_array().unwrap();
+    assert_eq!(def_json["choices"][0]["message"]["reasoning_content"], "plan");
+    assert_eq!(def_json["choices"][0]["message"]["content"], "Hello!");
+    assert_eq!(def_content.len(), 2, "must emit only visible content tokens, got: {def_content:?}");
+    assert_eq!(def_content[0]["token"], "Hello");
+    assert_eq!(def_content[1]["token"], "!");
+    for entry in def_content {
+        assert_eq!(entry["top_logprobs"].as_array().unwrap().len(), 5);
+    }
+
+    // 2. top_logprobs=0 yields exact chosen token logprob + empty top_logprobs array.
+    let k0_req = serde_json::to_vec(&json!({
+        "messages": [{"role": "user", "content": "Hi"}],
+        "max_tokens": 32,
+        "logprobs": true,
+        "top_logprobs": 0
+    }))
+    .unwrap();
+    let (st_k0, k0_body) =
+        read_body(dispatch(Method::POST, "/v1/chat/completions", &k0_req, state.clone()).await)
+            .await;
+    assert_eq!(st_k0, StatusCode::OK);
+    let k0_json: Value = serde_json::from_str(&k0_body).unwrap();
+    let k0_content = k0_json["choices"][0]["logprobs"]["content"].as_array().unwrap();
+    assert!(!k0_content.is_empty());
+    assert!(k0_content[0]["logprob"].as_f64().unwrap().is_finite());
+    assert_eq!(k0_content[0]["top_logprobs"].as_array().unwrap().len(), 0);
+
+    // 3. top_logprobs=20 exact parity between non-streaming and SSE streaming (including mid-step stop cut!).
+    for (stop_opt, exp_content, exp_tokens) in [
+        (None, "Hello!", vec!["Hello", "!"]),
+        (Some(json!(["!"])), "Hello", vec!["Hello"]),
+    ] {
+        let mut sync_obj = json!({
+            "messages": [{"role": "user", "content": "Hi"}],
+            "max_tokens": 32,
+            "logprobs": true,
+            "top_logprobs": 20,
+            "stream": false
+        });
+        let mut sse_obj = json!({
+            "messages": [{"role": "user", "content": "Hi"}],
+            "max_tokens": 32,
+            "logprobs": true,
+            "top_logprobs": 20,
+            "stream": true,
+            "stream_options": { "include_usage": true }
+        });
+        if let Some(st_v) = stop_opt {
+            sync_obj["stop"] = st_v.clone();
+            sse_obj["stop"] = st_v;
+        }
+        let (st_s, sync_body) = read_body(
+            dispatch(
+                Method::POST,
+                "/v1/chat/completions",
+                &serde_json::to_vec(&sync_obj).unwrap(),
+                state.clone(),
+            )
+            .await,
+        )
+        .await;
+        assert_eq!(st_s, StatusCode::OK);
+        let sync_json: Value = serde_json::from_str(&sync_body).unwrap();
+        assert_eq!(sync_json["choices"][0]["message"]["content"], exp_content);
+        let sync_lps = sync_json["choices"][0]["logprobs"]["content"]
+            .as_array()
+            .unwrap();
+        let got_tokens: Vec<&str> = sync_lps
+            .iter()
+            .map(|item| item["token"].as_str().unwrap())
+            .collect();
+        assert_eq!(got_tokens, exp_tokens);
+        for item in sync_lps {
+            assert_eq!(item["top_logprobs"].as_array().unwrap().len(), 20);
+            assert!(!item["bytes"].as_array().unwrap().is_empty());
+        }
+
+        let (st_sse, sse_body) = read_body(
+            dispatch(
+                Method::POST,
+                "/v1/chat/completions",
+                &serde_json::to_vec(&sse_obj).unwrap(),
+                state.clone(),
+            )
+            .await,
+        )
+        .await;
+        assert_eq!(st_sse, StatusCode::OK);
+        let mut sse_lps = Vec::new();
+        for line in sse_body.lines() {
+            if let Some(data) = line.strip_prefix("data: ")
+                && data != "[DONE]"
+            {
+                let v: Value = serde_json::from_str(data).unwrap();
+                if let Some(arr) = v["choices"][0]["logprobs"]["content"].as_array() {
+                    assert!(
+                        v["choices"][0]["delta"]["content"].as_str().is_some(),
+                        "SSE logprobs must attach only to visible content chunks: {v}"
+                    );
+                    sse_lps.extend(arr.iter().cloned());
+                }
+            }
+        }
+        assert_eq!(
+            sse_lps, *sync_lps,
+            "SSE choices[0].logprobs.content must match non-streaming 1:1"
+        );
+    }
+
+    // 4. Single-stream logprobs symbols (`kimi_fast_set_top_logprobs` / `kimi_fast_get_step_logprobs`),
+    //    plus zero-overhead skip when disabled and strict C17 compilation against `kimi_fast.h`.
+    let single_src = r#"
+#include "kimi_fast.h"
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+typedef struct {
+    uint32_t cursor;
+    uint32_t top_k;
+    uint32_t last_n;
+    uint32_t set_calls;
+    char     stats_path[512];
+    KimiTokenLogprob last_lps[16];
+} SingleLpMock;
+static const uint32_t SCRIPT[] = { 10, 1, 11, 2, 0, 12, 2, 13, 14, 1, 12, 2, 3 };
+static void write_single_stats(const SingleLpMock* m) {
+    if (!m->stats_path[0]) return;
+    FILE* f = fopen(m->stats_path, "w");
+    if (!f) return;
+    fprintf(f, "set_calls=%u\n", m->set_calls);
+    fclose(f);
+}
+static void fill_lp(KimiTokenLogprob* r, uint32_t tok, uint32_t k, uint32_t step) {
+    memset(r, 0, sizeof(*r));
+    r->token_id = tok;
+    r->logprob = -0.1f - 0.01f * (float)step;
+    r->top_k = k;
+    r->top_token_ids[0] = tok;
+    r->top_logprobs[0] = r->logprob;
+    uint32_t c = 20u;
+    for (uint32_t j = 1u; j < k; j++) {
+        if (c == tok) c++;
+        r->top_token_ids[j] = c++;
+        r->top_logprobs[j] = r->logprob - 0.2f * (float)j;
+    }
+}
+KimiFastStatus kimi_fast_init(const KimiFastConfig* cfg, KimiFastHandle** out_h) {
+    SingleLpMock* m = (SingleLpMock*)calloc(1, sizeof(SingleLpMock));
+    if (!m) return KIMI_FAST_ERR_OOM;
+    if (cfg && cfg->pack_path) {
+        snprintf(m->stats_path, sizeof(m->stats_path), "%s/single_stats.txt", cfg->pack_path);
+    }
+    write_single_stats(m);
+    *out_h = (KimiFastHandle*)m;
+    return KIMI_FAST_OK;
+}
+KimiFastStatus kimi_fast_prefill_chunk(KimiFastHandle* h, uint32_t s, const uint32_t* t, uint32_t n, uint32_t p, uint32_t* out) {
+    (void)s; (void)t; (void)n; (void)p;
+    SingleLpMock* m = (SingleLpMock*)h;
+    *out = SCRIPT[0];
+    m->cursor = 1u;
+    m->last_n = (m->top_k > 0u) ? 1u : 0u;
+    if (m->top_k > 0u) fill_lp(&m->last_lps[0], *out, m->top_k, 0u);
+    return KIMI_FAST_OK;
+}
+KimiFastStatus kimi_fast_step_verify(KimiFastHandle* h, const KimiStepState* st, uint32_t* out, uint32_t* out_n) {
+    (void)st;
+    SingleLpMock* m = (SingleLpMock*)h;
+    uint32_t n = 0u;
+    m->last_n = 0u;
+    while (n < 2u && m->cursor < 13u) {
+        uint32_t tok = SCRIPT[m->cursor];
+        if (m->top_k > 0u) fill_lp(&m->last_lps[n], tok, m->top_k, m->cursor);
+        out[n++] = tok;
+        m->cursor++;
+    }
+    if (n == 0u) {
+        out[0] = 3u;
+        if (m->top_k > 0u) fill_lp(&m->last_lps[0], 3u, m->top_k, m->cursor);
+        n = 1u;
+    }
+    if (m->top_k > 0u) m->last_n = n;
+    *out_n = n;
+    return KIMI_FAST_OK;
+}
+KimiFastStatus kimi_fast_commit(KimiFastHandle* h, uint32_t s, const uint32_t* p, uint32_t c) { (void)h; (void)s; (void)p; (void)c; return KIMI_FAST_OK; }
+KimiFastStatus kimi_fast_run_follower(KimiFastHandle* h) { (void)h; return KIMI_FAST_OK; }
+KimiFastStatus kimi_fast_set_top_logprobs(KimiFastHandle* h, uint32_t k) {
+    SingleLpMock* m = (SingleLpMock*)h;
+    if (!m || k > 20u) return KIMI_FAST_ERR_INVALID_ARG;
+    m->top_k = k;
+    m->last_n = 0u;
+    m->set_calls++;
+    write_single_stats(m);
+    return KIMI_FAST_OK;
+}
+KimiFastStatus kimi_fast_get_step_logprobs(KimiFastHandle* h, KimiTokenLogprob* out, uint32_t max_t, uint32_t* out_c) {
+    SingleLpMock* m = (SingleLpMock*)h;
+    uint32_t n = m->last_n < max_t ? m->last_n : max_t;
+    if (n > 0u) memcpy(out, m->last_lps, (size_t)n * sizeof(KimiTokenLogprob));
+    *out_c = n;
+    return KIMI_FAST_OK;
+}
+void kimi_fast_free(KimiFastHandle* h) { free(h); }
+"#;
+    let sc_path = tmp.join("mock_single_lp.c");
+    std::fs::write(&sc_path, single_src).unwrap();
+    #[cfg(target_os = "macos")]
+    let (slib_name, sshared) = ("libmock_single_lp.dylib", "-dynamiclib");
+    #[cfg(not(target_os = "macos"))]
+    let (slib_name, sshared) = ("libmock_single_lp.so", "-shared");
+    let include_dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .expect("repo root")
+        .join("include");
+    let slib_path = tmp.join(slib_name);
+    let cc_ok = Command::new("cc")
+        .args([
+            "-std=c17",
+            "-Wall",
+            "-Wextra",
+            "-Werror",
+            sshared,
+            "-fPIC",
+            "-O2",
+            "-I",
+        ])
+        .arg(&include_dir)
+        .arg("-o")
+        .arg(&slib_path)
+        .arg(&sc_path)
+        .status()
+        .unwrap();
+    assert!(
+        cc_ok.success(),
+        "C17 compilation against include/kimi_fast.h must succeed"
+    );
+
+    let slib = KimiFastLib::load(Some(&slib_path)).unwrap();
+    let seng = FastEngine::open(
+        slib,
+        &InitParams {
+            rank: 0,
+            world_size: 1,
+            max_context: 2048,
+            max_batch_rows: 1536,
+            enable_ec_mxfp8: false,
+            enable_dspark: true,
+            enable_l2_prefetch: true,
+            pack_path: &tmp,
+            rdma_devs: "",
+            peers: "",
+            spec_len: 4,
+            tree_budget: None,
+        },
+    )
+    .unwrap();
+    assert!(!seng.supports_batching());
+    assert!(seng.caps.supports_logprobs);
+    let sstate = Arc::new(AppState::new(
+        "kimi-k3.1-pro".into(),
+        2048,
+        2048,
+        seng,
+        mock_batch_tokenizer(),
+    ));
+
+    // Request with logprobs disabled must NOT invoke `kimi_fast_set_top_logprobs`.
+    let s_off_req = serde_json::to_vec(&json!({
+        "messages": [{"role": "user", "content": "Hi"}],
+        "max_tokens": 32,
+        "stream": false
+    }))
+    .unwrap();
+    let (st_off, off_body) =
+        read_body(dispatch(Method::POST, "/v1/chat/completions", &s_off_req, sstate.clone()).await)
+            .await;
+    assert_eq!(st_off, StatusCode::OK);
+    let off_json: Value = serde_json::from_str(&off_body).unwrap();
+    assert!(off_json["choices"][0]["logprobs"].is_null());
+    let single_stats = std::fs::read_to_string(tmp.join("single_stats.txt")).unwrap();
+    assert_eq!(parse_stat(&single_stats, "set_calls"), 0);
+
+    let s_sync_req = serde_json::to_vec(&json!({
+        "messages": [{"role": "user", "content": "Hi"}],
+        "max_tokens": 32,
+        "logprobs": true,
+        "top_logprobs": 20,
+        "stream": false
+    }))
+    .unwrap();
+    let s_sse_req = serde_json::to_vec(&json!({
+        "messages": [{"role": "user", "content": "Hi"}],
+        "max_tokens": 32,
+        "logprobs": true,
+        "top_logprobs": 20,
+        "stream": true
+    }))
+    .unwrap();
+    let (st_ss, ss_body) =
+        read_body(dispatch(Method::POST, "/v1/chat/completions", &s_sync_req, sstate.clone()).await)
+            .await;
+    assert_eq!(st_ss, StatusCode::OK);
+    let ss_json: Value = serde_json::from_str(&ss_body).unwrap();
+    assert_eq!(ss_json["choices"][0]["message"]["reasoning_content"], "plan");
+    assert_eq!(ss_json["choices"][0]["message"]["content"], "Hello!");
+    let ss_lps = ss_json["choices"][0]["logprobs"]["content"]
+        .as_array()
+        .unwrap();
+    let ss_toks: Vec<&str> = ss_lps.iter().map(|i| i["token"].as_str().unwrap()).collect();
+    assert_eq!(ss_toks, vec!["Hello", "!"]);
+    assert_eq!(ss_lps[0]["top_logprobs"].as_array().unwrap().len(), 20);
+
+    let (st_ss_e, ss_sse_body) =
+        read_body(dispatch(Method::POST, "/v1/chat/completions", &s_sse_req, sstate.clone()).await)
+            .await;
+    assert_eq!(st_ss_e, StatusCode::OK);
+    let mut ss_sse_lps = Vec::new();
+    for line in ss_sse_body.lines() {
+        if let Some(data) = line.strip_prefix("data: ")
+            && data != "[DONE]"
+        {
+            let v: Value = serde_json::from_str(data).unwrap();
+            if let Some(arr) = v["choices"][0]["logprobs"]["content"].as_array() {
+                assert!(v["choices"][0]["delta"]["content"].as_str().is_some());
+                ss_sse_lps.extend(arr.iter().cloned());
+            }
+        }
+    }
+    assert_eq!(ss_sse_lps, *ss_lps);
+
+    // Subsequent disabled request still issues zero set_calls because guard restored 0 cleanly.
+    let calls_before = parse_stat(
+        &std::fs::read_to_string(tmp.join("single_stats.txt")).unwrap(),
+        "set_calls",
+    );
+    let (st_off2, _) =
+        read_body(dispatch(Method::POST, "/v1/chat/completions", &s_off_req, sstate.clone()).await)
+            .await;
+    assert_eq!(st_off2, StatusCode::OK);
+    let calls_after = parse_stat(
+        &std::fs::read_to_string(tmp.join("single_stats.txt")).unwrap(),
+        "set_calls",
+    );
+    assert_eq!(calls_after, calls_before);
+
+    // Diagnostic forced_tokens: rejected on batched engine (400), succeeds on single-stream with full logprobs!
+    let forced_req = serde_json::to_vec(&json!({
+        "messages": [{"role": "user", "content": "Hi"}],
+        "reasoning_effort": "none",
+        "max_tokens": 16,
+        "logprobs": true,
+        "top_logprobs": 20,
+        "forced_tokens": [13, 14, 13],
+        "stream": false
+    }))
+    .unwrap();
+    let (st_f_batch, _) =
+        read_body(dispatch(Method::POST, "/v1/chat/completions", &forced_req, state.clone()).await)
+            .await;
+    assert_eq!(st_f_batch, StatusCode::BAD_REQUEST);
+    let (st_f_ss, f_ss_body) =
+        read_body(dispatch(Method::POST, "/v1/chat/completions", &forced_req, sstate.clone()).await)
+            .await;
+    assert_eq!(st_f_ss, StatusCode::OK);
+    let f_json: Value = serde_json::from_str(&f_ss_body).unwrap();
+    assert_eq!(f_json["choices"][0]["message"]["content"], "Hello!Hello");
+    let f_lps = f_json["choices"][0]["logprobs"]["content"]
+        .as_array()
+        .unwrap();
+    assert_eq!(f_lps.len(), 3);
+    assert_eq!(f_lps[0]["top_logprobs"].as_array().unwrap().len(), 20);
+    assert_eq!(f_lps[2]["top_logprobs"].as_array().unwrap().len(), 20);
+
+    drop(sstate);
+    drop(state);
+    let _ = std::fs::remove_dir_all(&tmp);
+}

@@ -1,0 +1,857 @@
+// test_v8_batch.cu — Live v8 Silicon Gate:
+//   [V8-1] kimi_fast_query_caps ABI verification (max_concurrency=16, prefix cache, T>0, BF16 exact)
+//   [V8-2] C=1 Speculative Decode + Exact 256-Token Radix Prefix-Tree Cache Hit (0 diffs vs cold!)
+//   [V8-3] C=4 and C=8 Heterogeneous Continuous Batching vs C=1 Baselines (0 diffs!) + 0 Slot Leaks
+//   [V8-4] T>0 Per-Sequence Independent Philox4x32 Gumbel-Max Seed Independence & Repeatability
+//   [V8-5] 6-Way Sharded 1M/2M BF16 KV Capacity Math + Live 2-Rank RDMA DSA Merge + Zero-Head-Mixing Selected-KV MLA Parity
+//   [V8-6] Batched kv_len > 2048 (2560-tok) Exact Causal DSA Top-2048 Parity (C=2 vs C=1, 0 diffs!)
+//   [V8-8] C=1 Speculative Step Straddling 256-Tok Boundary + Prefix-Hit Exact Parity (0 diffs!)
+//   [V8-9] Skewed Immediate Release/Reacquire Churn + Fail-Closed top_p < 1.0 at T > 0 Rejection
+#include "kimi_fast.h"
+#include "kimi_fast_batch.h"
+#include "kimi_comm_v5_ext.h"
+#include "kimi_comm_v5.h"
+#include "kimi_ctx_v6.h"
+#include "kimi_kernels.cuh"
+#include "sched_v7.h"
+
+#include <algorithm>
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <sys/wait.h>
+#include <unistd.h>
+#include <vector>
+
+static const char* get_model_dir() {
+    const char* d = std::getenv("KIMI_FAST_MODEL");
+    return (d && d[0]) ? d : "/path/to/models/Kimi-K3.1-Pro-exlr8-k1p5";
+}
+static const char* get_dspark_dir() {
+    const char* d = std::getenv("KIMI_FAST_DSPARK");
+    return (d && d[0]) ? d : "/path/to/models/Kimi-K3.1-Pro-DSpark";
+}
+
+// Helper: run one sequence to completion in isolation via batch ABI (returns all generated tokens)
+static bool run_single_seq(KimiFastHandle* h, const std::vector<uint32_t>& prompt,
+                           uint64_t seed, float temp, uint32_t max_toks,
+                           std::vector<uint32_t>& out_gen, uint32_t& out_prefix_hit)
+{
+    uint32_t sid = 0u, phit = 0u;
+    int32_t rc = kimi_fast_seq_acquire(h, prompt.data(), uint32_t(prompt.size()),
+                                       seed, temp, 1.0f, max_toks, &sid, &phit);
+    if (rc != KIMI_BATCH_OK) {
+        fprintf(stderr, "run_single_seq: acquire failed rc=%d\n", rc);
+        return false;
+    }
+    out_prefix_hit = phit;
+    out_gen.clear();
+    uint32_t guard = 0u;
+    while (out_gen.size() < max_toks && guard++ < 64u) {
+        KimiBatchSeqResult res{};
+        rc = kimi_fast_batch_step(h, &sid, 1u, &res);
+        if (rc != KIMI_BATCH_OK || res.status != KIMI_BATCH_OK) {
+            fprintf(stderr, "run_single_seq: step failed rc=%d res.status=%d\n", rc, res.status);
+            kimi_fast_seq_release(h, sid);
+            return false;
+        }
+        for (uint32_t i = 0u; i < res.num_tokens && out_gen.size() < max_toks; i++) {
+            out_gen.push_back(res.tokens[i]);
+        }
+        if ((res.flags & KIMI_BATCH_RES_FINISHED) != 0u) break;
+    }
+    int32_t rrc = kimi_fast_seq_release(h, sid);
+    return (rrc == KIMI_BATCH_OK && out_gen.size() == max_toks);
+}
+
+static int test_v8_1_to_4_real_engine() {
+    setenv("KIMI_FAST_LAYERS", "4", 1);
+    setenv("KIMI_FAST_DSPARK", get_dspark_dir(), 1);
+    setenv("KIMI_FAST_SPEC_BUDGET", "6", 1);
+    setenv("KIMI_FAST_SPEC_WIDTH", "2", 1);
+    setenv("KIMI_FAST_SPEC_DEPTH", "5", 1);
+    setenv("KIMI_FAST_SHARDED_KV", "0", 1);
+    setenv("KIMI_FAST_KV_POOL_TOKENS", "16384", 1);
+
+    KimiFastConfig cfg{};
+    cfg.pack_path     = get_model_dir();
+    cfg.rank          = 0u;
+    cfg.world_size    = 1u;
+    cfg.max_context   = 2048u;
+    cfg.enable_dspark = 1u;
+
+    KimiFastHandle* h = nullptr;
+    if (kimi_fast_init(&cfg, &h) != KIMI_FAST_OK || !h) {
+        fprintf(stderr, "[V8] kimi_fast_init FAILED\n");
+        return 1;
+    }
+
+    // [V8-1] Query caps
+    KimiFastCaps caps{};
+    int32_t crc = kimi_fast_query_caps(h, &caps);
+    bool ok1 = (crc == KIMI_BATCH_OK) &&
+               (caps.abi_version == KIMI_BATCH_ABI_VERSION) &&
+               (caps.max_concurrency == 16u) &&
+               (caps.supports_t_gt_0 == 1u) &&
+               (caps.supports_batching == 1u) &&
+               (caps.supports_prefix_cache == 1u) &&
+               (caps.kv_precision == 0u) &&
+               (caps.kv_pool_tokens >= 16384u);
+    printf("[V8-1] kimi_fast_query_caps: abi=%u max_ctx=%u max_C=%u t>0=%u batch=%u prefix=%u kv_prec=%u pool=%llu -> %s\n",
+           caps.abi_version, caps.max_context_tokens, caps.max_concurrency,
+           caps.supports_t_gt_0, caps.supports_batching, caps.supports_prefix_cache,
+           caps.kv_precision, (unsigned long long)caps.kv_pool_tokens, ok1 ? "PASS" : "FAIL");
+    if (!ok1) { kimi_fast_free(h); return 1; }
+
+    // [V8-2] C=1 Speculative Decode + Exact 256-Token Radix Prefix-Tree Cache Hit!
+    std::vector<uint32_t> prompt_a(270u);
+    for (uint32_t i = 0u; i < 270u; i++) {
+        prompt_a[i] = 1000u + ((i * 73u + 17u) % 40000u);
+    }
+    prompt_a[0] = 128000u;
+    std::vector<uint32_t> prompt_b = prompt_a;  // Identical 256-tok prefix + identical 14-tok suffix
+    std::vector<uint32_t> prompt_c = prompt_a;  // Identical 256-tok prefix + DIFFERENT 14-tok suffix!
+    for (uint32_t i = 256u; i < 270u; i++) prompt_c[i] = 5000u + i * 19u;
+
+    std::vector<uint32_t> gen_a, gen_b, gen_c_warm, gen_c_cold;
+    uint32_t hit_a = 999u, hit_b = 0u, hit_c = 0u;
+    bool ok2 = run_single_seq(h, prompt_a, 42ull, 0.0f, 6u, gen_a, hit_a) &&
+               run_single_seq(h, prompt_b, 42ull, 0.0f, 6u, gen_b, hit_b) &&
+               run_single_seq(h, prompt_c, 42ull, 0.0f, 6u, gen_c_warm, hit_c);
+
+    // Cold reference for prompt_c on a clean handle (no prefix cache)
+    {
+        KimiFastHandle* h_cold = nullptr;
+        if (kimi_fast_init(&cfg, &h_cold) == KIMI_FAST_OK && h_cold) {
+            uint32_t hit_cc = 999u;
+            ok2 = ok2 && run_single_seq(h_cold, prompt_c, 42ull, 0.0f, 6u, gen_c_cold, hit_cc) && (hit_cc == 0u);
+            kimi_fast_free(h_cold);
+        } else {
+            ok2 = false;
+        }
+    }
+    int diff_ab = 0, diff_cc = 0;
+    if (ok2) {
+        for (size_t i = 0; i < gen_a.size(); i++) if (gen_a[i] != gen_b[i]) diff_ab++;
+        for (size_t i = 0; i < gen_c_cold.size(); i++) if (gen_c_cold[i] != gen_c_warm[i]) diff_cc++;
+    }
+    ok2 = ok2 && (hit_a == 0u) && (hit_b == 256u) && (hit_c == 256u) && (diff_ab == 0) && (diff_cc == 0);
+    printf("[V8-2] C=1 SpecDecode + 256-Tok Radix Prefix Cache: hit_a=%u hit_b=%u hit_c=%u | diffs(same)=%d diffs(div)=%d -> %s\n",
+           hit_a, hit_b, hit_c, diff_ab, diff_cc, ok2 ? "PASS" : "FAIL");
+    if (!ok2) {
+        printf("       gen_a     : "); for (auto t : gen_a) printf("%u ", t); printf("\n");
+        printf("       gen_b     : "); for (auto t : gen_b) printf("%u ", t); printf("\n");
+        printf("       gen_c_cold: "); for (auto t : gen_c_cold) printf("%u ", t); printf("\n");
+        printf("       gen_c_warm: "); for (auto t : gen_c_warm) printf("%u ", t); printf("\n");
+        kimi_fast_free(h);
+        return 1;
+    }
+
+    // [V8-3] C=4 and C=8 Continuous Batching vs Isolated C=1 Baselines + 0 Slot Leaks
+    // Use real-vocab prompts (lengths 10..23 -> forces mixed prefill+decode & multi-chunk interleaving!)
+    // Use a dedicated handle with KIMI_FAST_PREFILL_V7=0 so C=1 & C=4/8 share exact MXFP8 kernels (0-ULP parity on 4-layer truncation!).
+    const std::vector<std::vector<uint32_t>> prompts = {
+        {128000, 791, 1401, 315, 279, 1917, 374, 264, 1695, 13},
+        {128000, 2028, 374, 264, 1296, 315, 279, 1401, 1917, 315, 1695, 13},
+        {128000, 3923, 374, 279, 6864, 315, 9822, 30, 791, 6864, 315, 9822, 374, 12366, 13},
+        {128000, 791, 1296, 374, 264, 1401, 1917, 315, 279, 1695, 374, 264, 791, 1401, 315, 279, 1917, 13},
+        {128000, 1401, 374, 279, 1917, 315, 264, 1695, 1296, 315, 791, 13},
+        {128000, 6864, 315, 9822, 374, 12366, 13, 2028, 374, 264, 1296, 1401, 1917, 13},
+        {128000, 279, 1917, 374, 264, 1695, 13, 3923, 374, 279, 6864, 315, 9822, 30, 791, 12366, 13},
+        {128000, 2028, 1296, 374, 279, 1401, 315, 1917, 264, 1695, 6864, 9822, 12366, 791, 1401, 13},
+    };
+    constexpr uint32_t N_PRO = 8u;
+    constexpr uint32_t GEN_K = 6u;
+    setenv("KIMI_FAST_PREFILL_V7", "0", 1);
+    KimiFastHandle* hb = nullptr;
+    KimiFastConfig cfg_b = cfg;
+    cfg_b.max_context   = 4096u;
+    cfg_b.enable_dspark = 0u;
+    int rc_hb = kimi_fast_init(&cfg_b, &hb);
+    unsetenv("KIMI_FAST_PREFILL_V7");
+    if (rc_hb != KIMI_FAST_OK || !hb) {
+        fprintf(stderr, "[V8-3] kimi_fast_init(batch) FAILED\n");
+        kimi_fast_free(h);
+        return 1;
+    }
+    std::vector<std::vector<uint32_t>> ref_gen(N_PRO);
+    for (uint32_t p = 0u; p < N_PRO; p++) {
+        uint32_t ph = 0u;
+        if (!run_single_seq(hb, prompts[p], 100ull + p, 0.0f, GEN_K, ref_gen[p], ph)) {
+            fprintf(stderr, "[V8-3] baseline C=1 failed for prompt %u\n", p);
+            kimi_fast_free(hb);
+            kimi_fast_free(h);
+            return 1;
+        }
+    }
+
+    auto run_concurrent_batch = [&](uint32_t C, int& out_diffs) -> bool {
+        out_diffs = 0;
+        std::vector<uint32_t> sids(C);
+        std::vector<std::vector<uint32_t>> got(C);
+        for (uint32_t i = 0u; i < C; i++) {
+            uint32_t ph = 0u;
+            int32_t rc = kimi_fast_seq_acquire(hb, prompts[i].data(), uint32_t(prompts[i].size()),
+                                               100ull + i, 0.0f, 1.0f, GEN_K, &sids[i], &ph);
+            if (rc != KIMI_BATCH_OK) {
+                fprintf(stderr, "[V8-3] C=%u acquire[%u] failed rc=%d\n", C, i, rc);
+                return false;
+            }
+        }
+        uint32_t guard = 0u;
+        while (guard++ < 64u) {
+            std::vector<uint32_t> act_sids;
+            std::vector<uint32_t> act_idx;
+            for (uint32_t i = 0u; i < C; i++) {
+                if (got[i].size() < GEN_K) {
+                    act_sids.push_back(sids[i]);
+                    act_idx.push_back(i);
+                }
+            }
+            if (act_sids.empty()) break;
+            std::vector<KimiBatchSeqResult> res(act_sids.size());
+            int32_t rc = kimi_fast_batch_step(hb, act_sids.data(), uint32_t(act_sids.size()), res.data());
+            if (rc != KIMI_BATCH_OK) {
+                fprintf(stderr, "[V8-3] C=%u batch_step failed rc=%d\n", C, rc);
+                return false;
+            }
+            for (size_t k = 0; k < act_sids.size(); k++) {
+                uint32_t idx = act_idx[k];
+                for (uint32_t t = 0u; t < res[k].num_tokens && got[idx].size() < GEN_K; t++) {
+                    got[idx].push_back(res[k].tokens[t]);
+                }
+            }
+        }
+        for (uint32_t i = 0u; i < C; i++) {
+            if (kimi_fast_seq_release(hb, sids[i]) != KIMI_BATCH_OK) return false;
+            if (got[i].size() != GEN_K) { out_diffs += int(GEN_K); continue; }
+            for (uint32_t t = 0u; t < GEN_K; t++) {
+                if (got[i][t] != ref_gen[i][t]) out_diffs++;
+            }
+        }
+        if (out_diffs > 0) {
+            for (uint32_t i = 0u; i < C; i++) {
+                printf("       C=%u seq%u ref: ", C, i); for (auto t : ref_gen[i]) printf("%u ", t); printf("\n");
+                printf("       C=%u seq%u got: ", C, i); for (auto t : got[i])     printf("%u ", t); printf("\n");
+            }
+        }
+        return true;
+    };
+
+    int diffs_c4 = -1, diffs_c8 = -1, diffs_leak = 0;
+    bool ok3 = run_concurrent_batch(4u, diffs_c4) &&
+               run_concurrent_batch(8u, diffs_c8);
+    // 3 consecutive waves of C=8 acquire+step+release -> verify 0 slot leaks!
+    for (int w = 0; w < 3 && ok3; w++) {
+        int dw = -1;
+        ok3 = ok3 && run_concurrent_batch(8u, dw);
+        if (dw > 0) diffs_leak += dw;
+    }
+    ok3 = ok3 && (diffs_c4 == 0) && (diffs_c8 == 0) && (diffs_leak == 0);
+    printf("[V8-3] Continuous Batching Parity vs C=1: C=4 diffs=%d | C=8 diffs=%d | 3x8 leak waves diffs=%d -> %s\n",
+           diffs_c4, diffs_c8, diffs_leak, ok3 ? "PASS" : "FAIL");
+    if (!ok3) { kimi_fast_free(hb); kimi_fast_free(h); return 1; }
+
+    // [V8-9] Fail-Closed top_p < 1.0 at T > 0 Rejection + Skewed Immediate Release/Reacquire Churn!
+    bool ok9 = false;
+    {
+        uint32_t sid_t = 0u, ph_t = 0u;
+        int32_t rc_reject = kimi_fast_seq_acquire(hb, prompts[0].data(), uint32_t(prompts[0].size()),
+                                                  42ull, 0.7f, 0.9f, 4u, &sid_t, &ph_t);
+        int32_t rc_greedy = kimi_fast_seq_acquire(hb, prompts[0].data(), uint32_t(prompts[0].size()),
+                                                  42ull, 0.0f, 0.9f, 4u, &sid_t, &ph_t);
+        if (rc_greedy == KIMI_BATCH_OK) kimi_fast_seq_release(hb, sid_t);
+        int32_t rc_t1     = kimi_fast_seq_acquire(hb, prompts[0].data(), uint32_t(prompts[0].size()),
+                                                  42ull, 0.7f, 1.0f, 4u, &sid_t, &ph_t);
+        if (rc_t1 == KIMI_BATCH_OK) kimi_fast_seq_release(hb, sid_t);
+
+        // Use 8 distinct 7-tok prompts so BOTH C=1 baseline and mixed C<=4 skewed churn stay in
+        // exact same decode-GEMV regime (B <= 16 -> 0-ULP exact match even on 4-layer truncated weights!).
+        std::vector<std::vector<uint32_t>> p9(N_PRO);
+        std::vector<std::vector<uint32_t>> ref9(N_PRO);
+        bool churn_ok = true;
+        for (uint32_t i = 0u; i < N_PRO && churn_ok; i++) {
+            p9[i].assign(prompts[i].begin(), prompts[i].begin() + 7u);
+            uint32_t ph = 0u;
+            churn_ok = run_single_seq(hb, p9[i], 200ull + i, 0.0f, 6u, ref9[i], ph);
+        }
+        int churn_diffs = 0;
+        const uint32_t lens[4] = {2u, 5u, 3u, 6u};
+        uint32_t slot_sid[4] = {}, slot_pidx[4] = {0u, 1u, 2u, 3u}, slot_wave[4] = {};
+        std::vector<uint32_t> slot_got[4];
+        for (uint32_t i = 0u; i < 4u && churn_ok; i++) {
+            uint32_t ph = 0u;
+            churn_ok = (kimi_fast_seq_acquire(hb, p9[slot_pidx[i]].data(), uint32_t(p9[slot_pidx[i]].size()),
+                                              200ull + slot_pidx[i], 0.0f, 1.0f, lens[i], &slot_sid[i], &ph) == KIMI_BATCH_OK);
+        }
+        uint32_t completed_total = 0u;
+        uint32_t guard = 0u;
+        while (churn_ok && completed_total < 12u && guard++ < 80u) {
+            std::vector<uint32_t> act_sids;
+            std::vector<uint32_t> act_slots;
+            for (uint32_t i = 0u; i < 4u; i++) {
+                if (slot_wave[i] < 3u) { act_sids.push_back(slot_sid[i]); act_slots.push_back(i); }
+            }
+            if (act_sids.empty()) break;
+            std::vector<KimiBatchSeqResult> res(act_sids.size());
+            if (kimi_fast_batch_step(hb, act_sids.data(), uint32_t(act_sids.size()), res.data()) != KIMI_BATCH_OK) {
+                churn_ok = false; break;
+            }
+            for (size_t k = 0; k < act_slots.size(); k++) {
+                uint32_t i = act_slots[k];
+                for (uint32_t t = 0u; t < res[k].num_tokens && slot_got[i].size() < lens[i]; t++) {
+                    slot_got[i].push_back(res[k].tokens[t]);
+                }
+                if (slot_got[i].size() >= lens[i]) {
+                    for (uint32_t t = 0u; t < lens[i]; t++) {
+                        if (slot_got[i][t] != ref9[slot_pidx[i]][t]) churn_diffs++;
+                    }
+                    if (kimi_fast_seq_release(hb, slot_sid[i]) != KIMI_BATCH_OK) { churn_ok = false; break; }
+                    slot_got[i].clear();
+                    slot_wave[i]++;
+                    completed_total++;
+                    if (slot_wave[i] < 3u) {
+                        slot_pidx[i] = (slot_pidx[i] + 4u) % N_PRO;
+                        uint32_t ph = 0u;
+                        if (kimi_fast_seq_acquire(hb, p9[slot_pidx[i]].data(), uint32_t(p9[slot_pidx[i]].size()),
+                                                  200ull + slot_pidx[i], 0.0f, 1.0f, lens[i], &slot_sid[i], &ph) != KIMI_BATCH_OK) {
+                            churn_ok = false; break;
+                        }
+                    }
+                }
+            }
+        }
+        ok9 = (rc_reject == KIMI_BATCH_ERR_INVALID_ARG) && (rc_greedy == KIMI_BATCH_OK) &&
+              (rc_t1 == KIMI_BATCH_OK) && churn_ok && (completed_total == 12u) && (churn_diffs == 0);
+        printf("[V8-9] top_p<1@T>0 reject=%d + Skewed Immediate Release/Reacquire (%u seqs, diffs=%d) -> %s\n",
+               rc_reject, completed_total, churn_diffs, ok9 ? "PASS" : "FAIL");
+    }
+    if (!ok9) { kimi_fast_free(hb); kimi_fast_free(h); return 1; }
+
+    // [V8-6] Batched kv_len > 2048 (2,560-token prompt) Exact Causal DSA Top-2048 Parity (C=2 vs C=1 oracle on hb!)
+    bool ok6 = false;
+    {
+        constexpr uint32_t LONG_LEN = 2560u;
+        constexpr uint32_t LONG_GEN = 4u;
+        std::vector<uint32_t> lp0(LONG_LEN), lp1(LONG_LEN);
+        lp0[0] = 128000u; lp1[0] = 128000u;
+        for (uint32_t i = 1u; i < LONG_LEN; i++) {
+            lp0[i] = 1500u + ((i * 53u + 11u) % 30000u);
+            lp1[i] = 2500u + ((i * 89u + 23u) % 30000u);
+        }
+        // Run C=2 batched FIRST (guaranteed 0 prefix hits -> full 2560-tok batched prefill + >2048 DSA Top-2048!)
+        uint32_t sids[2] = {}, ph0 = 999u, ph1 = 999u;
+        bool b_ok = (kimi_fast_seq_acquire(hb, lp0.data(), LONG_LEN, 501ull, 0.0f, 1.0f, LONG_GEN, &sids[0], &ph0) == KIMI_BATCH_OK && ph0 == 0u) &&
+                    (kimi_fast_seq_acquire(hb, lp1.data(), LONG_LEN, 502ull, 0.0f, 1.0f, LONG_GEN, &sids[1], &ph1) == KIMI_BATCH_OK && ph1 == 0u);
+        std::vector<uint32_t> got0, got1;
+        uint32_t guard = 0u;
+        while (b_ok && (got0.size() < LONG_GEN || got1.size() < LONG_GEN) && guard++ < 400u) {
+            KimiBatchSeqResult res[2] = {};
+            if (kimi_fast_batch_step(hb, sids, 2u, res) != KIMI_BATCH_OK) { b_ok = false; break; }
+            for (uint32_t t = 0u; t < res[0].num_tokens && got0.size() < LONG_GEN; t++) got0.push_back(res[0].tokens[t]);
+            for (uint32_t t = 0u; t < res[1].num_tokens && got1.size() < LONG_GEN; t++) got1.push_back(res[1].tokens[t]);
+        }
+        kimi_fast_seq_release(hb, sids[0]);
+        kimi_fast_seq_release(hb, sids[1]);
+
+        // Isolated C=1 exact oracle via legacy non-cached prefill+verify API (exact ctx_v6 DSA Top-2048!)
+        auto run_legacy_oracle = [&](const std::vector<uint32_t>& lp, std::vector<uint32_t>& ref) -> bool {
+            ref.clear();
+            uint32_t nxt = 0u;
+            if (kimi_fast_prefill_chunk(hb, 0u, lp.data(), LONG_LEN, 0u, &nxt) != KIMI_FAST_OK) return false;
+            ref.push_back(nxt);
+            for (uint32_t step = 1u; step < LONG_GEN; step++) {
+                KimiStepState ss{};
+                ss.active_rows = 1u; ss.kv_len = LONG_LEN + step - 1u;
+                ss.tokens[0] = ref.back(); ss.positions[0] = ss.kv_len;
+                ss.tree_parent[0] = -1; ss.ancestor_mask[0] = 1u; ss.flags = 1u;
+                uint32_t out_t[KIMI_MAX_DECODE_M] = {}, n_out = 0u;
+                if (kimi_fast_step_verify(hb, &ss, out_t, &n_out) != KIMI_FAST_OK || n_out == 0u) return false;
+                ref.push_back(out_t[0]);
+            }
+            return ref.size() == LONG_GEN;
+        };
+        std::vector<uint32_t> ref0, ref1;
+        bool r_ok = b_ok && run_legacy_oracle(lp0, ref0) && run_legacy_oracle(lp1, ref1);
+        int diffs6 = -1;
+        if (r_ok && got0.size() == LONG_GEN && got1.size() == LONG_GEN) {
+            diffs6 = 0;
+            for (uint32_t t = 0u; t < LONG_GEN; t++) {
+                if (got0[t] != ref0[t]) diffs6++;
+                if (got1[t] != ref1[t]) diffs6++;
+            }
+            if (diffs6 > 0) {
+                printf("       >2048 ref0: "); for (auto t : ref0) printf("%u ", t); printf("\n");
+                printf("       >2048 got0: "); for (auto t : got0) printf("%u ", t); printf("\n");
+                printf("       >2048 ref1: "); for (auto t : ref1) printf("%u ", t); printf("\n");
+                printf("       >2048 got1: "); for (auto t : got1) printf("%u ", t); printf("\n");
+            }
+        }
+        ok6 = (diffs6 == 0);
+        printf("[V8-6] Batched kv_len=2560 (>2048) Exact DSA Top-2048 Parity (C=2 vs C=1): diffs=%d -> %s\n",
+               diffs6, ok6 ? "PASS" : "FAIL");
+    }
+    kimi_fast_free(hb);
+    if (!ok6) { kimi_fast_free(h); return 1; }
+
+    // [V8-4] T > 0 Stochastic Sampling in Concurrent Batch (Seed Independence & Bit-Exact Repeatability!)
+    auto run_t_pair = [&](uint64_t seed0, uint64_t seed1,
+                          std::vector<uint32_t>& out0, std::vector<uint32_t>& out1) -> bool {
+        uint32_t sids[2] = {}, ph = 0u;
+        if (kimi_fast_seq_acquire(h, prompts[0].data(), uint32_t(prompts[0].size()),
+                                  seed0, 0.85f, 1.0f, 6u, &sids[0], &ph) != KIMI_BATCH_OK ||
+            kimi_fast_seq_acquire(h, prompts[0].data(), uint32_t(prompts[0].size()),
+                                  seed1, 0.85f, 1.0f, 6u, &sids[1], &ph) != KIMI_BATCH_OK) {
+            return false;
+        }
+        out0.clear(); out1.clear();
+        for (int step = 0; step < 16 && (out0.size() < 6u || out1.size() < 6u); step++) {
+            KimiBatchSeqResult res[2] = {};
+            if (kimi_fast_batch_step(h, sids, 2u, res) != KIMI_BATCH_OK) return false;
+            for (uint32_t t = 0u; t < res[0].num_tokens && out0.size() < 6u; t++) out0.push_back(res[0].tokens[t]);
+            for (uint32_t t = 0u; t < res[1].num_tokens && out1.size() < 6u; t++) out1.push_back(res[1].tokens[t]);
+        }
+        kimi_fast_seq_release(h, sids[0]);
+        kimi_fast_seq_release(h, sids[1]);
+        return (out0.size() == 6u && out1.size() == 6u);
+    };
+    std::vector<uint32_t> s101_a, s202_a, s101_b, s202_b;
+    bool ok4 = run_t_pair(101ull, 202ull, s101_a, s202_a) &&
+               run_t_pair(101ull, 202ull, s101_b, s202_b);
+    bool diff_seeds = (s101_a != s202_a);
+    bool exact_rep  = (s101_a == s101_b) && (s202_a == s202_b);
+    ok4 = ok4 && diff_seeds && exact_rep;
+    printf("[V8-4] Batched T=0.85 FP64 Gumbel-Max: seed101!=seed202=%d | bit_exact_repeat=%d -> %s\n",
+           int(diff_seeds), int(exact_rep), ok4 ? "PASS" : "FAIL");
+    if (!ok4) { kimi_fast_free(h); return 1; }
+
+    // [V8-8] C=1 Speculative Step Straddling 256-Token Boundary (n_acc > k_to_blk) + Prefix-Hit Exact Parity!
+    bool ok8 = false;
+    {
+        // Repeating-13 prompt converges to repeating 10255 -> multi-token speculative steps (n >= 2)!
+        // Try lengths {245..235} until one step genuinely straddles 256 (prev_p < 256 && kv_pos > 256, n > 1)!
+        std::vector<uint32_t> p_base, gen_straddle;
+        bool s_ok = true;
+        bool did_straddle = false;
+        uint32_t str_a = 0u, str_b = 0u;
+        const uint32_t try_lens[] = {245u, 244u, 243u, 242u, 241u, 240u, 237u, 236u, 235u};
+        for (uint32_t plen : try_lens) {
+            std::vector<uint32_t> p_try(plen, 13u);
+            p_try[0] = 128000u;
+            uint32_t sid_s = 0u, hit_s = 999u;
+            if (kimi_fast_seq_acquire(h, p_try.data(), plen, 777ull, 0.0f, 1.0f, 32u, &sid_s, &hit_s) != KIMI_BATCH_OK) {
+                s_ok = false; break;
+            }
+            std::vector<uint32_t> g_try;
+            uint32_t prev_p = 0u;
+            bool hit_str = false;
+            for (int st = 0; st < 32 && prev_p < 262u; st++) {
+                KimiBatchSeqResult r{};
+                if (kimi_fast_batch_step(h, &sid_s, 1u, &r) != KIMI_BATCH_OK || r.status != KIMI_BATCH_OK) {
+                    s_ok = false; break;
+                }
+                if (prev_p > 0u && prev_p < 256u && r.kv_pos > 256u && r.num_tokens > 1u) {
+                    hit_str = true;
+                    str_a = prev_p; str_b = r.kv_pos;
+                }
+                for (uint32_t i = 0u; i < r.num_tokens; i++) g_try.push_back(r.tokens[i]);
+                prev_p = r.kv_pos;
+            }
+            if (kimi_fast_seq_release(h, sid_s) != KIMI_BATCH_OK) { s_ok = false; break; }
+            if (hit_str) {
+                did_straddle = true;
+                p_base = std::move(p_try);
+                gen_straddle = std::move(g_try);
+                break;
+            }
+        }
+
+        // Build a second prompt sharing the EXACT 256-token boundary formed across the straddling step!
+        std::vector<uint32_t> p_after256 = p_base;
+        uint32_t need_gen = (p_base.size() < 256u) ? uint32_t(256u - p_base.size()) : 0u;
+        for (uint32_t i = 0u; i < need_gen && i < gen_straddle.size(); i++) p_after256.push_back(gen_straddle[i]);
+        for (uint32_t i = 0u; i < 8u; i++) p_after256.push_back(9000u + i * 29u);
+        std::vector<uint32_t> gen_warm256, gen_oracle256;
+        uint32_t hit_w256 = 0u;
+        s_ok = s_ok && did_straddle && (p_after256.size() == 264u) &&
+               run_single_seq(h, p_after256, 777ull, 0.0f, 6u, gen_warm256, hit_w256);
+
+        // Exact decode-256 oracle (prefill 0..plen-1 -> M=1 step plen..255 -> prefill suffix 256..263 -> M=1 decode 264..268!)
+        KimiFastConfig cfg8 = cfg;
+        cfg8.enable_dspark = 0u;
+        KimiFastHandle* h_c8 = nullptr;
+        if (s_ok && kimi_fast_init(&cfg8, &h_c8) == KIMI_FAST_OK && h_c8) {
+            uint32_t nxt = 0u;
+            if (kimi_fast_prefill_chunk(h_c8, 0u, p_base.data(), uint32_t(p_base.size()), 0u, &nxt) != KIMI_FAST_OK) {
+                s_ok = false;
+            }
+            for (uint32_t pos = uint32_t(p_base.size()); pos < 256u && s_ok; pos++) {
+                KimiStepState ss{};
+                ss.active_rows = 1u; ss.kv_len = pos; ss.tokens[0] = p_after256[pos];
+                ss.positions[0] = pos; ss.tree_parent[0] = -1; ss.ancestor_mask[0] = 1u; ss.flags = 1u;
+                uint32_t out_t[KIMI_MAX_DECODE_M] = {}, n_out = 0u;
+                if (kimi_fast_step_verify(h_c8, &ss, out_t, &n_out) != KIMI_FAST_OK) s_ok = false;
+            }
+            if (s_ok && kimi_fast_prefill_chunk(h_c8, 0u, p_after256.data() + 256u, 8u, 256u, &nxt) == KIMI_FAST_OK) {
+                gen_oracle256.push_back(nxt);
+                for (uint32_t pos = 264u; pos < 269u && s_ok; pos++) {
+                    KimiStepState ss{};
+                    ss.active_rows = 1u; ss.kv_len = pos; ss.tokens[0] = gen_oracle256.back();
+                    ss.positions[0] = pos; ss.tree_parent[0] = -1; ss.ancestor_mask[0] = 1u; ss.flags = 1u;
+                    uint32_t out_t[KIMI_MAX_DECODE_M] = {}, n_out = 0u;
+                    if (kimi_fast_step_verify(h_c8, &ss, out_t, &n_out) != KIMI_FAST_OK) s_ok = false;
+                    gen_oracle256.push_back(out_t[0]);
+                }
+            } else {
+                s_ok = false;
+            }
+            kimi_fast_free(h_c8);
+        } else {
+            s_ok = false;
+        }
+        int d256 = 0;
+        if (s_ok && gen_oracle256.size() == gen_warm256.size()) {
+            for (size_t i = 0; i < gen_oracle256.size(); i++) if (gen_oracle256[i] != gen_warm256[i]) d256++;
+        } else {
+            d256 = -1;
+        }
+        ok8 = s_ok && did_straddle && (hit_w256 == 256u) && (d256 == 0);
+        printf("[V8-8] C=1 Spec Straddle 256-Tok Boundary (%u->%u) + Prefix-Hit Parity: hit=%u diffs=%d -> %s\n",
+               str_a, str_b, hit_w256, d256, ok8 ? "PASS" : "FAIL");
+        if (!ok8) {
+            printf("       oracle: "); for (auto t : gen_oracle256) printf("%u ", t); printf("\n");
+            printf("       warm  : "); for (auto t : gen_warm256) printf("%u ", t); printf("\n");
+            kimi_fast_free(h);
+            return 1;
+        }
+    }
+
+    kimi_fast_free(h);
+    return ok8 ? 0 : 1;
+}
+
+static int test_v8_5_sharded_kv_and_rdma_partial_merge() {
+    // 1. Verify exact 1M & 2M 6-way sharded BF16 KV allocation math via sched_v7_compute_physical_plan!
+    SchedConfig c1m = sched_v7_default_config(SCHED_KV_BF16_EXACT);
+    c1m.world_size = 6u; c1m.rank = 0u;
+    c1m.num_mla_layers = 24u; c1m.num_kda_layers = 69u;
+    c1m.kv_phys_pages = 1048576u / SCHED_PAGE_TOKENS;
+    SchedPhysicalPlan p1m{};
+    sched_v7_compute_physical_plan(&c1m, &p1m);
+
+    SchedConfig c2m = c1m;
+    c2m.kv_phys_pages = 2097152u / SCHED_PAGE_TOKENS;
+    SchedPhysicalPlan p2m{};
+    sched_v7_compute_physical_plan(&c2m, &p2m);
+
+    double gib_1m = double(p1m.mla_kv_slab_bytes + p1m.dsa_kv_slab_bytes) / double(1024ull * 1024ull * 1024ull);
+    double gib_2m = double(p2m.mla_kv_slab_bytes + p2m.dsa_kv_slab_bytes) / double(1024ull * 1024ull * 1024ull);
+    bool ok_plan = (p1m.gpu_kv_pages_allocated == 683u) && (gib_1m > 5.0 && gib_1m < 6.0) &&
+                   (p2m.gpu_kv_pages_allocated == 1366u) && (gib_2m > 10.5 && gib_2m < 11.8);
+
+    // 2. Live 2-process RDMA verification of launch_comm_v5_mla_partial_allgather + ctx_v6_sharded_mla_merge_f32!
+    const char* peers = "127.0.0.1:29781,127.0.0.1:29782";
+    pid_t pid = fork();
+    if (pid < 0) return 1;
+    uint32_t rank = (pid == 0) ? 1u : 0u;
+
+    cudaFree(0);
+    cudaStream_t st = nullptr;
+    cudaStreamCreate(&st);
+
+    CommV5Config cc{};
+    cc.rank = rank;
+    cc.world_size = 2u;
+    cc.peers_csv = peers;
+    cc.dev0 = "rocep1s0f0";
+    cc.dev1 = "roceP2p1s0f0";
+    cc.gid_idx = 3;
+    cc.proxy_cores[0] = -1;
+    cc.proxy_cores[1] = -1;
+    CommV5Handle* comm = nullptr;
+    if (kimi_comm_v5_init(&cc, &comm) != COMM_V5_OK || !comm) {
+        fprintf(stderr, "[V8-5 r%u] comm_v5_init FAILED\n", rank);
+        if (pid == 0) _exit(2);
+        waitpid(pid, nullptr, 0);
+        return 1;
+    }
+    CommV5DevMem cm = kimi_comm_v5_dev_mem(comm);
+
+    constexpr uint32_t M = 8u;
+    constexpr uint32_t H = 16u;
+    constexpr uint32_t D = 512u;
+    float *d_in_acc = nullptr, *d_in_ml = nullptr, *d_ag_acc = nullptr, *d_ag_ml = nullptr;
+    __nv_bfloat16* d_out = nullptr;
+    cudaMalloc(&d_in_acc, M * H * D * sizeof(float));
+    cudaMalloc(&d_in_ml,  M * H * 2 * sizeof(float));
+    cudaMalloc(&d_ag_acc, 2u * M * H * D * sizeof(float));
+    cudaMalloc(&d_ag_ml,  2u * M * H * 2 * sizeof(float));
+    cudaMalloc(&d_out,    M * H * D * sizeof(__nv_bfloat16));
+
+    // Deterministic synthetic per-rank online-softmax partials
+    auto make_acc = [](uint32_t r, uint32_t row, uint32_t h, uint32_t d) {
+        return 0.01f * float((r + 1u) * 3u + row) + 0.0005f * float(h * 17u + d % 31u);
+    };
+    auto make_m = [](uint32_t r, uint32_t row, uint32_t h) {
+        return 1.5f + 0.35f * float(r) + 0.05f * float(row) - 0.02f * float(h);
+    };
+    auto make_l = [](uint32_t r, uint32_t row, uint32_t h) {
+        return 2.0f + 0.5f * float(r) + 0.1f * float((row + h) & 7u);
+    };
+
+    std::vector<float> h_acc(M * H * D), h_ml(M * H * 2);
+    for (uint32_t row = 0u; row < M; row++) {
+        for (uint32_t h = 0u; h < H; h++) {
+            h_ml[(row * H + h) * 2u + 0u] = make_m(rank, row, h);
+            h_ml[(row * H + h) * 2u + 1u] = make_l(rank, row, h);
+            for (uint32_t d = 0u; d < D; d++) {
+                h_acc[(row * H + h) * D + d] = make_acc(rank, row, h, d);
+            }
+        }
+    }
+    cudaMemcpy(d_in_acc, h_acc.data(), h_acc.size() * sizeof(float), cudaMemcpyHostToDevice);
+    cudaMemcpy(d_in_ml,  h_ml.data(),  h_ml.size()  * sizeof(float), cudaMemcpyHostToDevice);
+
+    kimi::launch_comm_v5_mla_partial_allgather(cm, d_in_acc, d_in_ml, d_ag_acc, d_ag_ml, M, COMM_V5_SLOT_AUX, st);
+    ctx_v6_sharded_mla_merge_f32(d_ag_acc, d_ag_ml, 2u, M, 0u, d_out, st);
+    cudaStreamSynchronize(st);
+
+    std::vector<__nv_bfloat16> h_out(M * H * D);
+    cudaMemcpy(h_out.data(), d_out, h_out.size() * sizeof(__nv_bfloat16), cudaMemcpyDeviceToHost);
+
+    float max_err = 0.0f;
+    for (uint32_t row = 0u; row < M; row++) {
+        for (uint32_t h = 0u; h < H; h++) {
+            float m0 = make_m(0u, row, h), l0 = make_l(0u, row, h);
+            float m1 = make_m(1u, row, h), l1 = make_l(1u, row, h);
+            float gm = std::max(m0, m1);
+            float w0 = std::exp(m0 - gm), w1 = std::exp(m1 - gm);
+            float gl = l0 * w0 + l1 * w1;
+            for (uint32_t d = 0u; d < D; d++) {
+                float ref = (make_acc(0u, row, h, d) * w0 + make_acc(1u, row, h, d) * w1) / gl;
+                float got = __bfloat162float(h_out[(row * H + h) * D + d]);
+                max_err = std::max(max_err, std::fabs(got - __bfloat162float(__float2bfloat16_rn(ref))));
+            }
+        }
+    }
+    bool ok_rdma = (kimi_comm_v5_get_error(comm) == COMM_V5_OK) && (max_err <= 1e-4f);
+
+    // [V8-7] Live 2-Rank Sharded DSA Top-2048 AllGather + Zero-Head-Mixing Selected-KV Gather MLA Parity!
+    // Rank 0 attends TP heads 0..15 and Rank 1 attends DIFFERENT TP heads 16..31 over 2-way sharded KV!
+    float kv_sel_max_err = 999.0f;
+    int dsa_ag_diffs = 999;
+    {
+        constexpr uint32_t TM = 4u;
+        constexpr uint32_t KK = 2048u;
+        constexpr uint32_t N_LP = 4u;            // 4 logical pages = 1024 committed keys
+        constexpr uint32_t COMMITTED = 1024u;
+        constexpr uint32_t MAX_LOCAL_P = 8u;
+        constexpr uint32_t N_MLA = 2u;
+        constexpr uint32_t MLA_IDX = 1u;
+        constexpr uint64_t STRIDE = uint64_t(N_MLA) * 256ull * 576ull;
+        const uint32_t h_gpages[N_LP] = {3u, 0u, 5u, 2u};  // odd -> rank 1 (local 1,2), even -> rank 0 (local 0,1)
+
+        // 1. Verify launch_comm_v5_dsa_topk_allgather + ctx_v6_dsa_merge_ranks_topk (M=4, world=2, K=2048)
+        float *d_ls = nullptr, *d_rs = nullptr, *d_gs = nullptr;
+        uint32_t *d_lp = nullptr, *d_lsl = nullptr, *d_lc = nullptr;
+        uint32_t *d_rp = nullptr, *d_rsl = nullptr, *d_rc = nullptr;
+        uint32_t *d_gp = nullptr, *d_gsl = nullptr, *d_gc = nullptr;
+        cudaMalloc(&d_ls,  TM * KK * 4); cudaMalloc(&d_lp,  TM * KK * 4);
+        cudaMalloc(&d_lsl, TM * KK * 4); cudaMalloc(&d_lc,  TM * 4);
+        cudaMalloc(&d_rs,  TM * 2 * KK * 4); cudaMalloc(&d_rp,  TM * 2 * KK * 4);
+        cudaMalloc(&d_rsl, TM * 2 * KK * 4); cudaMalloc(&d_rc,  TM * 2 * 4);
+        cudaMalloc(&d_gs,  TM * KK * 4); cudaMalloc(&d_gp,  TM * KK * 4);
+        cudaMalloc(&d_gsl, TM * KK * 4); cudaMalloc(&d_gc,  TM * 4);
+
+        constexpr uint32_t LOC_K = 1200u;
+        std::vector<float> h_ls(TM * KK, -1e30f);
+        std::vector<uint32_t> h_lp(TM * KK, 0xFFFFFFFFu), h_lsl(TM * KK, 0xFFFFFFFFu), h_lc(TM, LOC_K);
+        auto synth_score = [](uint32_t r, uint32_t row, uint32_t j) -> float {
+            uint32_t v = ((r * 1315423911u) ^ (row * 2654435761u) ^ (j * 2246822519u)) & 0xFFFFu;
+            return float(v) * 0.001f - 30.0f;
+        };
+        for (uint32_t row = 0u; row < TM; row++) {
+            struct LocItem { float s; uint32_t p; };
+            std::vector<LocItem> loc(LOC_K);
+            for (uint32_t j = 0u; j < LOC_K; j++) {
+                loc[j] = {synth_score(rank, row, j), j * 2u + rank};
+            }
+            std::sort(loc.begin(), loc.end(), [](const LocItem& a, const LocItem& b) {
+                if (a.s != b.s) return a.s > b.s;
+                return a.p < b.p;
+            });
+            for (uint32_t j = 0u; j < LOC_K; j++) {
+                h_ls[row * KK + j]  = loc[j].s;
+                h_lp[row * KK + j]  = loc[j].p;
+                h_lsl[row * KK + j] = loc[j].p;
+            }
+        }
+        cudaMemcpy(d_ls,  h_ls.data(),  TM * KK * 4, cudaMemcpyHostToDevice);
+        cudaMemcpy(d_lp,  h_lp.data(),  TM * KK * 4, cudaMemcpyHostToDevice);
+        cudaMemcpy(d_lsl, h_lsl.data(), TM * KK * 4, cudaMemcpyHostToDevice);
+        cudaMemcpy(d_lc,  h_lc.data(),  TM * 4,      cudaMemcpyHostToDevice);
+
+        kimi::launch_comm_v5_dsa_topk_allgather(cm, d_ls, d_lp, d_lsl, d_lc, TM, KK,
+                                                d_rs, d_rp, d_rsl, d_rc, COMM_V5_SLOT_AUX, st);
+        ctx_v6_dsa_merge_ranks_topk(d_rs, d_rp, d_rsl, d_rc, TM, 2u, KK,
+                                    d_gsl, d_gp, d_gs, d_gc, st);
+        cudaStreamSynchronize(st);
+
+        std::vector<uint32_t> h_gsl(TM * KK), h_gc(TM);
+        cudaMemcpy(h_gsl.data(), d_gsl, TM * KK * 4, cudaMemcpyDeviceToHost);
+        cudaMemcpy(h_gc.data(),  d_gc,  TM * 4,      cudaMemcpyDeviceToHost);
+        dsa_ag_diffs = 0;
+        for (uint32_t row = 0u; row < TM; row++) {
+            struct Item { float s; uint32_t p; };
+            std::vector<Item> all;
+            for (uint32_t r = 0u; r < 2u; r++) {
+                for (uint32_t j = 0u; j < LOC_K; j++) all.push_back({synth_score(r, row, j), j * 2u + r});
+            }
+            std::sort(all.begin(), all.end(), [](const Item& a, const Item& b) {
+                if (a.s != b.s) return a.s > b.s;
+                return a.p < b.p;
+            });
+            if (h_gc[row] != KK) { dsa_ag_diffs += int(KK); continue; }
+            for (uint32_t k = 0u; k < KK; k++) {
+                if (h_gsl[row * KK + k] != all[k].p) dsa_ag_diffs++;
+            }
+        }
+
+        // 2. Verify Zero-Head-Mixing Selected-KV Gather MLA Attention across DIFFERENT TP head slices!
+        // Build full oracle KV [COMMITTED + TM, 576] BF16, shard owned pages into this rank's strided slab!
+        std::vector<__nv_bfloat16> h_full_kv((COMMITTED + TM) * 576u);
+        for (uint32_t k = 0u; k < COMMITTED + TM; k++) {
+            for (uint32_t d = 0u; d < 576u; d++) {
+                float v = 0.05f * std::sin(0.013f * float(k + 1u) + 0.031f * float(d + 1u));
+                h_full_kv[uint64_t(k) * 576u + d] = __float2bfloat16_rn(v);
+            }
+        }
+        std::vector<__nv_bfloat16> h_slab(MAX_LOCAL_P * STRIDE, __float2bfloat16_rn(0.0f));
+        for (uint32_t lp = 0u; lp < N_LP; lp++) {
+            uint32_t gp = h_gpages[lp];
+            if ((gp % 2u) == rank) {
+                uint32_t local_p = gp / 2u;
+                __nv_bfloat16* dst = h_slab.data() + uint64_t(local_p) * STRIDE + uint64_t(MLA_IDX) * 256ull * 576ull;
+                std::memcpy(dst, h_full_kv.data() + uint64_t(lp) * 256ull * 576ull, 256ull * 576ull * 2ull);
+            }
+        }
+        // Rank 0 and Rank 1 have COMPLETELY DIFFERENT Q heads (TP heads 0..15 vs TP heads 16..31)!
+        std::vector<__nv_bfloat16> h_q_abs(TM * H * 512u), h_q_pe(TM * H * 64u);
+        for (uint32_t r = 0u; r < TM; r++) {
+            for (uint32_t h = 0u; h < H; h++) {
+                uint32_t global_h = rank * H + h;
+                float sign = (rank == 0u) ? 1.0f : -1.35f;
+                for (uint32_t d = 0u; d < 512u; d++) {
+                    h_q_abs[(r * H + h) * 512u + d] = __float2bfloat16_rn(
+                        sign * 0.08f * std::cos(0.07f * float(global_h + 1u) + 0.019f * float(d + r * 17u)));
+                }
+                for (uint32_t d = 0u; d < 64u; d++) {
+                    h_q_pe[(r * H + h) * 64u + d] = __float2bfloat16_rn(
+                        sign * 0.09f * std::sin(0.11f * float(global_h + 1u) + 0.023f * float(d + r * 13u)));
+                }
+            }
+        }
+        // Select a mixed subset of 600 keys per row (from BOTH rank 0 & rank 1 pages + causal staged keys!)
+        constexpr uint32_t SEL_K = 600u;
+        std::vector<uint32_t> h_sel_slots(TM * KK, 0xFFFFFFFFu), h_sel_cnt(TM, SEL_K);
+        std::vector<__nv_bfloat16> h_ref_gathered(TM * KK * 576u, __float2bfloat16_rn(0.0f));
+        for (uint32_t r = 0u; r < TM; r++) {
+            uint32_t n_st = r + 1u;
+            uint32_t n_cm = SEL_K - n_st;
+            for (uint32_t k = 0u; k < n_cm; k++) {
+                uint32_t slot = (k * 17u + r * 31u) % COMMITTED;
+                h_sel_slots[r * KK + k] = slot;
+                std::memcpy(h_ref_gathered.data() + (uint64_t(r) * KK + k) * 576u,
+                            h_full_kv.data() + uint64_t(slot) * 576u, 576u * 2u);
+            }
+            for (uint32_t j = 0u; j < n_st; j++) {
+                h_sel_slots[r * KK + n_cm + j] = CTX_V6_STAGED_BIT | j;
+                std::memcpy(h_ref_gathered.data() + (uint64_t(r) * KK + n_cm + j) * 576u,
+                            h_full_kv.data() + uint64_t(COMMITTED + j) * 576u, 576u * 2u);
+            }
+        }
+
+        __nv_bfloat16 *d_slab = nullptr, *d_stage = nullptr, *d_qabs = nullptr, *d_qpe = nullptr;
+        __nv_bfloat16 *d_gkv = nullptr, *d_ref_gkv = nullptr, *d_mla_got = nullptr, *d_mla_ref = nullptr;
+        uint32_t *d_gp_tbl = nullptr, *d_sslots = nullptr, *d_scnt = nullptr;
+        cudaMalloc(&d_slab,    h_slab.size() * 2ull);
+        cudaMalloc(&d_stage,   TM * 576ull * 2ull);
+        cudaMalloc(&d_qabs,    h_q_abs.size() * 2ull);
+        cudaMalloc(&d_qpe,     h_q_pe.size() * 2ull);
+        cudaMalloc(&d_gkv,     TM * KK * 576ull * 2ull);
+        cudaMalloc(&d_ref_gkv, TM * KK * 576ull * 2ull);
+        cudaMalloc(&d_mla_got, TM * H * 512ull * 2ull);
+        cudaMalloc(&d_mla_ref, TM * H * 512ull * 2ull);
+        cudaMalloc(&d_gp_tbl,  N_LP * 4ull);
+        cudaMalloc(&d_sslots,  TM * KK * 4ull);
+        cudaMalloc(&d_scnt,    TM * 4ull);
+
+        cudaMemcpy(d_slab,    h_slab.data(),                         h_slab.size() * 2ull, cudaMemcpyHostToDevice);
+        cudaMemcpy(d_stage,   h_full_kv.data() + COMMITTED * 576ull, TM * 576ull * 2ull,   cudaMemcpyHostToDevice);
+        cudaMemcpy(d_qabs,    h_q_abs.data(),                        h_q_abs.size() * 2ull, cudaMemcpyHostToDevice);
+        cudaMemcpy(d_qpe,     h_q_pe.data(),                         h_q_pe.size() * 2ull,  cudaMemcpyHostToDevice);
+        cudaMemcpy(d_ref_gkv, h_ref_gathered.data(),                 h_ref_gathered.size() * 2ull, cudaMemcpyHostToDevice);
+        cudaMemcpy(d_gp_tbl,  h_gpages,                              N_LP * 4ull,          cudaMemcpyHostToDevice);
+        cudaMemcpy(d_sslots,  h_sel_slots.data(),                    TM * KK * 4ull,       cudaMemcpyHostToDevice);
+        cudaMemcpy(d_scnt,    h_sel_cnt.data(),                      TM * 4ull,            cudaMemcpyHostToDevice);
+
+        CtxV6MlaScratch msc{};
+        ctx_v6_mla_scratch_init(TM, &msc);
+        const __nv_bfloat16* layer_base = d_slab + uint64_t(MLA_IDX) * 256ull * 576ull;
+        for (uint32_t r = 0u; r < TM; r++) {
+            kimi::launch_comm_v5_kv_select_allgather_row(
+                cm, layer_base, STRIDE, MAX_LOCAL_P, d_gp_tbl, N_LP,
+                d_stage, TM, d_sslots + uint64_t(r) * KK, d_scnt + r, SEL_K,
+                d_gkv + uint64_t(r) * KK * 576ull, COMM_V5_SLOT_AUX, st);
+        }
+        ctx_v6_mla_attend_gathered(&msc, d_qabs, d_qpe, d_gkv,     d_scnt, KK, TM, d_mla_got, st);
+        ctx_v6_mla_attend_gathered(&msc, d_qabs, d_qpe, d_ref_gkv, d_scnt, KK, TM, d_mla_ref, st);
+        cudaStreamSynchronize(st);
+
+        std::vector<__nv_bfloat16> h_got(TM * H * 512u), h_ref(TM * H * 512u);
+        cudaMemcpy(h_got.data(), d_mla_got, h_got.size() * 2ull, cudaMemcpyDeviceToHost);
+        cudaMemcpy(h_ref.data(), d_mla_ref, h_ref.size() * 2ull, cudaMemcpyDeviceToHost);
+        kv_sel_max_err = 0.0f;
+        for (size_t i = 0; i < h_got.size(); i++) {
+            kv_sel_max_err = std::max(kv_sel_max_err,
+                                      std::fabs(__bfloat162float(h_got[i]) - __bfloat162float(h_ref[i])));
+        }
+
+        ctx_v6_mla_scratch_free(&msc);
+        cudaFree(d_slab); cudaFree(d_stage); cudaFree(d_qabs); cudaFree(d_qpe);
+        cudaFree(d_gkv); cudaFree(d_ref_gkv); cudaFree(d_mla_got); cudaFree(d_mla_ref);
+        cudaFree(d_gp_tbl); cudaFree(d_sslots); cudaFree(d_scnt);
+        cudaFree(d_ls); cudaFree(d_lp); cudaFree(d_lsl); cudaFree(d_lc);
+        cudaFree(d_rs); cudaFree(d_rp); cudaFree(d_rsl); cudaFree(d_rc);
+        cudaFree(d_gs); cudaFree(d_gp); cudaFree(d_gsl); cudaFree(d_gc);
+    }
+    ok_rdma = ok_rdma && (kimi_comm_v5_get_error(comm) == COMM_V5_OK) &&
+              (dsa_ag_diffs == 0) && (kv_sel_max_err == 0.0f);
+
+    cudaFree(d_in_acc); cudaFree(d_in_ml); cudaFree(d_ag_acc); cudaFree(d_ag_ml); cudaFree(d_out);
+    kimi_comm_v5_shutdown(comm);
+    cudaStreamDestroy(st);
+
+    if (pid == 0) _exit(ok_rdma ? 0 : 1);
+    int status = 0;
+    waitpid(pid, &status, 0);
+    bool child_ok = (WIFEXITED(status) && WEXITSTATUS(status) == 0);
+    bool ok5 = ok_plan && ok_rdma && child_ok;
+    printf("[V8-5] 6-Way Sharded BF16 KV Plan (1M=%.2f GiB/r, 2M=%.2f GiB/r) + 2-Rank RDMA MLA Merge max_err=%.6f -> %s\n",
+           gib_1m, gib_2m, max_err, ok5 ? "PASS" : "FAIL");
+    printf("[V8-7] 2-Rank Sharded DSA Top-2048 AG diffs=%d + Zero-Head-Mixing Selected-KV MLA (r0 H0..15 vs r1 H16..31) max_err=%.6f -> %s\n",
+           dsa_ag_diffs, kv_sel_max_err, ok5 ? "PASS" : "FAIL");
+    return ok5 ? 0 : 1;
+}
+
+int main() {
+    setvbuf(stdout, nullptr, _IONBF, 0);
+    printf("=== libkimi_fast.so v8 Continuous Batching + Prefix Cache + 1M-3M Sharded KV Gate ===\n");
+    int rc = 0;
+    // Run fork()-based live 2-process RDMA test BEFORE parent initializes CUDA!
+    rc |= test_v8_5_sharded_kv_and_rdma_partial_merge();
+    rc |= test_v8_1_to_4_real_engine();
+    printf("=== v8 Silicon Gate Summary: %s ===\n", rc == 0 ? "ALL PASS" : "FAIL");
+    return rc;
+}

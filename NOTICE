@@ -1,0 +1,18 @@
+kimi-fast
+Copyright (c) 2026 knapcio
+
+This software is licensed under the MIT License (see LICENSE).
+
+No model weights, tokenizers, or third-party checkpoints are distributed in this
+repository. Users must obtain the required checkpoints directly from their
+upstream publishers and comply with each checkpoint's respective license:
+
+- Target checkpoint: https://huggingface.co/kindlingai/Kimi-K3.1-Pro-exlr8-k1p5
+- Speculative draft checkpoint: https://huggingface.co/Inferact/Kimi-K3.1-Pro-DSpark
+- Base model & tokenizer: Moonshot AI (Kimi-K3.1-Pro)
+
+Third-party Rust dependencies used by `front/` (`tokio`, `hyper`, `serde`,
+`serde_json`, `tokenizers`, etc.) and system libraries (`libibverbs`, CUDA
+Runtime/Driver) remain governed by their respective licenses.
+
+See CREDITS.md for full upstream, research, and format attributions.

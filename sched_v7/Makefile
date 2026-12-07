@@ -1,0 +1,46 @@
+# Makefile — Standalone sm_121a build for kimi-fast/sched_v7/
+# Builds libkimi_sched_v7.a + test_sched_v7 with zero conflicts outside sched_v7/.
+
+CUDA_HOME ?= /usr/local/cuda
+NVCC      ?= $(CUDA_HOME)/bin/nvcc
+CUDA_INC  ?= $(CUDA_HOME)/include
+CUDA_LIB  ?= $(CUDA_HOME)/lib64
+CXX       ?= g++
+AR        ?= ar
+
+ARCH      := -gencode arch=compute_121a,code=sm_121a
+NVCCFLAGS := -O3 -std=c++17 $(ARCH) -I. -I../include -I../ctx_v6 --expt-relaxed-constexpr \
+             --ptxas-options=-v -Xcompiler -fPIC -lineinfo
+CXXFLAGS  := -O3 -std=c++17 -I. -I../include -I../ctx_v6 -I$(CUDA_INC) -fPIC -Wall -Wextra
+LDFLAGS   := -L$(CUDA_LIB) -lcudart -lpthread
+
+OBJS      := seq_pool.o prefix_cache.o batch_sched.o batched_kda_swap.o
+
+.PHONY: all lib test clean
+
+all: lib test
+
+lib: libkimi_sched_v7.a
+
+libkimi_sched_v7.a: $(OBJS)
+	$(AR) rcs $@ $(OBJS)
+
+seq_pool.o: seq_pool.cpp sched_internal.h sched_v7.h
+	$(CXX) $(CXXFLAGS) -c $< -o $@
+
+prefix_cache.o: prefix_cache.cpp sched_internal.h sched_v7.h
+	$(CXX) $(CXXFLAGS) -c $< -o $@
+
+batch_sched.o: batch_sched.cpp sched_internal.h sched_v7.h
+	$(CXX) $(CXXFLAGS) -c $< -o $@
+
+batched_kda_swap.o: batched_kda_swap.cu sched_internal.h sched_v7.h ../include/kimi_ptx.cuh
+	$(NVCC) $(NVCCFLAGS) -c $< -o $@
+
+test: test_sched_v7
+
+test_sched_v7: test_sched_v7.cu libkimi_sched_v7.a
+	$(NVCC) $(NVCCFLAGS) test_sched_v7.cu libkimi_sched_v7.a $(LDFLAGS) -o $@
+
+clean:
+	rm -f $(OBJS) libkimi_sched_v7.a test_sched_v7

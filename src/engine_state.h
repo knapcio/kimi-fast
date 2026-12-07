@@ -1,0 +1,1068 @@
+#pragma once
+// engine_state.h — Shared internal state, workspaces, and declarations for libkimi_fast.so
+#include "kimi_fast.h"
+#include "kimi_fast_batch.h"
+#include "kimi_kernels.cuh"
+#include "kimi_loader.h"
+#include "kimi_comm_v5_ext.h"
+#include "kimi_pack_bridge.h"
+#include "kimi_dspark_tree.h"
+#include "kimi_spec_boost_v7.h"
+#include "../kernels_v5/kda_mla_v5.cuh"
+#include "../kernels_v5/moe_prefill_full.cuh"
+#include "../ctx_v6/kimi_ctx_v6.h"
+#include "../comm_v5/kimi_comm_v5.h"
+#include "../comm_v5/comm_ptx_v5.cuh"
+#include "../sched_v7/sched_v7.h"
+#include "../nvme_cache_v8/kimi_nvme_cache.h"
+#ifdef KIMI_HAS_PREFILL_V7
+#include "kimi_prefill_v7_bridge.h"
+#endif
+
+#include <algorithm>
+#include <chrono>
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <exception>
+#include <new>
+#include <string>
+#include <vector>
+
+namespace kimi {
+
+static constexpr uint32_t PF_CHUNK_MAX = 1024u;
+
+static inline bool engine_env_flag(const char* name, bool def_val) {
+    const char* v = std::getenv(name);
+    if (!v || !v[0]) return def_val;
+    return std::atoi(v) != 0;
+}
+
+static inline int32_t engine_env_i32(const char* name, int32_t def_val) {
+    const char* v = std::getenv(name);
+    if (!v || !v[0]) return def_val;
+    return static_cast<int32_t>(std::atoi(v));
+}
+
+static inline uint32_t engine_env_u32(const char* name, uint32_t def_val) {
+    const char* v = std::getenv(name);
+    if (!v || !v[0]) return def_val;
+    char* endp = nullptr;
+    unsigned long val = std::strtoul(v, &endp, 10);
+    return (endp == v) ? def_val : static_cast<uint32_t>(val);
+}
+
+static inline uint64_t engine_env_u64(const char* name, uint64_t def_val) {
+    const char* v = std::getenv(name);
+    if (!v || !v[0]) return def_val;
+    char* endp = nullptr;
+    unsigned long long val = std::strtoull(v, &endp, 10);
+    return (endp == v) ? def_val : static_cast<uint64_t>(val);
+}
+
+static inline float engine_env_f32(const char* name, float def_val) {
+    const char* v = std::getenv(name);
+    if (!v || !v[0]) return def_val;
+    char* endp = nullptr;
+    float val = std::strtof(v, &endp);
+    return (endp == v || !std::isfinite(val)) ? def_val : val;
+}
+
+// Startup cross-rank handshake digest (prevents silent collective desync across 6 Sparks!)
+struct StartupDigest {
+    uint64_t magic;
+    uint32_t world_size;
+    uint32_t num_layers;
+    uint32_t tp6_sharded_moe_dense;
+    uint32_t dspark_loaded;
+    uint32_t max_context;
+    uint32_t spec_budget_B;
+    uint32_t spec_width_W;
+    uint32_t spec_depth_D;
+    uint32_t spec_beam_passes;
+    uint32_t dspark_nvfp4;
+    uint32_t dspark_dinkelbach;
+    uint32_t sam_enabled;
+    uint32_t sam_bypass;
+    uint32_t sam_ready;
+    uint32_t temp_bits;
+    uint32_t seed_lo;
+    uint32_t seed_hi;
+    uint32_t use_prefill_v7;
+    uint32_t sched_ready;
+    uint32_t max_concurrency;
+    uint32_t sharded_kv;
+    uint32_t kv_pool_tokens;
+    uint32_t debug_bcast_tree;
+    uint32_t opt_flags;
+    uint32_t pf_v7_chunk_m;
+    uint32_t kda_slab_slots;
+    uint32_t spec_dyn_m;
+    uint32_t spec_dyn_m4_bits;
+    uint32_t spec_dyn_m8_bits;
+    int32_t  decode_split_shared;
+    uint32_t batch_digest_interval;
+    uint32_t batch_spec_cfg;
+};
+static_assert(sizeof(StartupDigest) == 136u, "StartupDigest wire size must remain 136 bytes");
+static constexpr uint64_t KIMI_V8_DIGEST_MAGIC = 0x4B494D4956383033ull;  // "KIMIV803"
+
+// Lazily allocated chunked-prefill workspace (supports req_m=256 ~85 MiB or 1024 ~330 MiB, reused across prompts!)
+struct PrefillWorkspace {
+    bool initialized = false;
+    bool has_taps    = false;
+    uint32_t max_m_cap = 0u;
+    void* dev_ptr = nullptr;
+    kimi_v5::KdaPrefillScratch kda_sc;
+    kimi_v5::MoePrefillScratch moe_sc;
+
+    __nv_bfloat16* bank[KIMI_MAX_BANK + 2] = {};  // [10][M, 7168]
+    __nv_bfloat16* norm_bf16  = nullptr;          // [M, 7168]
+    uint8_t*       norm_fp8   = nullptr;          // [M, 7168]
+    uint8_t*       norm_sc    = nullptr;          // [M, 224]
+    __nv_bfloat16* q_raw      = nullptr;          // [M, 2048]
+    __nv_bfloat16* k_raw      = nullptr;          // [M, 2048]
+    __nv_bfloat16* v_raw      = nullptr;          // [M, 2048]
+    __nv_bfloat16* g_raw      = nullptr;          // [M, 2048]
+    __nv_bfloat16* fa_out     = nullptr;          // [M, 128]
+    uint8_t*       fa_fp8     = nullptr;          // [M, 128]
+    uint8_t*       fa_sc      = nullptr;          // [M, 4]
+    __nv_bfloat16* fb_out     = nullptr;          // [M, 2048]
+    __nv_bfloat16* b_out      = nullptr;          // [M, 16]
+    __nv_bfloat16* attn_out   = nullptr;          // [M, 2048]
+    uint8_t*       attn_fp8   = nullptr;          // [M, 2048]
+    uint8_t*       attn_sc    = nullptr;          // [M, 64]
+    __nv_bfloat16* proj_out   = nullptr;          // [M, 7168]
+    __nv_bfloat16* ar_out     = nullptr;          // [M, 7168]
+    __nv_bfloat16* mla_qa     = nullptr;          // [M, 1536]
+    uint8_t*       mla_qr_fp8 = nullptr;          // [M, 1536]
+    uint8_t*       mla_qr_sc  = nullptr;          // [M, 48]
+    __nv_bfloat16* mla_qb     = nullptr;          // [M, 3072]
+    __nv_bfloat16* mla_kva    = nullptr;          // [M, 576]
+    __nv_bfloat16* mla_q_abs  = nullptr;          // [M, 16, 512]
+    __nv_bfloat16* mla_q_pe   = nullptr;          // [M, 16, 64]
+    __nv_bfloat16* mla_out    = nullptr;          // [M, 16, 512]
+    __nv_bfloat16* idx_q      = nullptr;          // [M, 4096]
+    __nv_bfloat16* idx_k      = nullptr;          // [M, 128]
+    __nv_bfloat16* idx_w      = nullptr;          // [M, 32]
+    __nv_bfloat16* dense_gate = nullptr;          // [M, 5632]
+    __nv_bfloat16* dense_up   = nullptr;          // [M, 5632]
+    uint8_t*       dense_fp8  = nullptr;          // [M, 5632]
+    uint8_t*       dense_sc   = nullptr;          // [M, 176]
+    __nv_bfloat16* down_loc   = nullptr;          // [M, 608]
+    __nv_bfloat16* down_lat   = nullptr;          // [M, 3584]
+    __nv_bfloat16* up_loc     = nullptr;          // [M, 1216]
+    RouterCand*    r_cands    = nullptr;          // [M, 16]
+    float*         r_scr      = nullptr;          // [M, 896]
+    uint32_t*      topk_ids   = nullptr;          // [M, 16]
+    float*         topk_gates = nullptr;          // [M, 16]
+    float*         moe_f32    = nullptr;          // [M, 3584]
+    float*         shared_f32 = nullptr;          // [M, 7168]
+    float*         ms_in_f32  = nullptr;          // [M, 10752]
+    float*         ms_ar_f32  = nullptr;          // [M, 10752]
+    uint8_t*       routed_fp8 = nullptr;          // [M, 3584]
+    uint8_t*       routed_sc  = nullptr;          // [M, 112]
+    __nv_bfloat16* taps[5]    = {};               // [5][M, 7168]
+    uint32_t*      d_toks     = nullptr;          // [M]
+    __nv_bfloat16* sh_stage_mla = nullptr;        // [M, 576] (normalized MLA KV for sharded prefill)
+    __nv_bfloat16* sh_stage_dsa = nullptr;        // [M, 128] (normalized DSA K for sharded prefill)
+    uint32_t*      sh_pf_sr     = nullptr;        // [M]
+    uint32_t*      sh_pf_pg     = nullptr;        // [M]
+    uint32_t*      sh_pf_off    = nullptr;        // [M]
+
+
+    bool alloc(bool need_taps, uint32_t req_m = PF_CHUNK_MAX);
+    void free();
+};
+
+// ============================================================================
+// v8.3 Shared Infrastructure: Host Staging, 1-Kernel C1 Sync, Batch Page Builder,
+// Unique-Union Key Deduplication, and Compact Selected-KV RDMA (SLOT_AUX + BULK)
+// ============================================================================
+struct BatchStepGpuMeta {
+    uint32_t num_seqs;
+    uint32_t total_rows;
+    uint32_t kv_world;
+    uint32_t kv_rank;
+    uint32_t include_staged;
+    uint32_t n_mla_total;
+    uint32_t max_lpt_pages;
+    uint32_t dsa_needed_any;
+    uint32_t uu_num_rows;
+    uint32_t sample_count;
+    uint32_t max_b_stride;
+    uint32_t uu_unique_cap;
+    uint32_t seq_id[SCHED_MAX_SEQS];
+    uint32_t row_start[SCHED_MAX_SEQS];
+    uint32_t row_count[SCHED_MAX_SEQS];
+    uint32_t prev_pos[SCHED_MAX_SEQS];
+    uint32_t n_lp[SCHED_MAX_SEQS];
+    uint32_t need_dsa_seq[SCHED_MAX_SEQS];
+    uint32_t is_prefill[SCHED_MAX_SEQS];
+    uint32_t sample_rows[SCHED_MAX_SEQS];
+    uint32_t b_cap;
+    uint32_t s_cap;
+    uint32_t has_tree_spec;
+    uint32_t _pad_f2;
+};
+
+
+// Per-sequence serving metadata tracked alongside sched_v7
+struct BatchSeqMeta {
+    bool                  active = false;
+    uint32_t              seq_id = SCHED_INVALID_SEQ;
+    float                 temp = 0.0f;
+    float                 top_p = 1.0f;
+    uint64_t              seed = 42ull;
+    uint32_t              max_tokens = 0u;
+    uint32_t              generated = 0u;
+    uint32_t              prefix_hit_tokens = 0u;
+    uint32_t              prefill_pos = 0u;
+    uint32_t              nvme_spilled_blocks = 0u;
+    uint32_t              next_input_token = 0u;
+    uint32_t              top_logprobs = 0u;
+    bool                  in_decode = false;
+    std::vector<uint32_t> prompt_tokens;
+    std::vector<uint32_t> all_tokens;
+    std::vector<KimiTokenLogprob> last_logprobs;
+    int32_t  dspark_slot        = -1;   // -1 = unallocated; 0..DSPARK_MULTI_MAX_SLOTS-1
+    uint32_t dspark_kv_min_pos  = 0u;   // Earliest valid KV pos in DSpark multi-slot ring
+    uint32_t dspark_kv_len      = 0u;   // Next expected tap pos in DSpark multi-slot
+    uint32_t dspark_pending_n   = 0u;   // Pending accepted taps in ba.dspark_acc_taps[dspark_slot] (0..6)
+    uint32_t dspark_pending_pos = 0u;   // Absolute pos of first pending tap
+};
+
+// Pinned host staging block (eliminates unpinned pageable copies & per-array DMA overhead)
+struct BatchHostStaging {
+    BatchStepGpuMeta meta;
+    KimiStepState    step_state;
+    uint32_t toks[SCHED_MAX_BATCH_ROWS];
+    uint32_t kda_in[SCHED_MAX_BATCH_ROWS];
+    uint32_t kda_out[SCHED_MAX_BATCH_ROWS];
+    uint32_t kda_st[SCHED_MAX_SEQS];
+    uint32_t kda_cnt[SCHED_MAX_SEQS];
+    uint32_t pf_sr[SCHED_MAX_BATCH_ROWS];
+    uint32_t pf_pg[SCHED_MAX_BATCH_ROWS];
+    uint32_t pf_off[SCHED_MAX_BATCH_ROWS];
+    uint32_t dec_seq[SCHED_MAX_SEQS];
+    uint32_t dec_sr[SCHED_MAX_SEQS];
+    uint32_t dec_pos[SCHED_MAX_SEQS];
+    const uint32_t* sched_pt_ptrs[SCHED_MAX_SEQS];
+    __nv_bfloat16*  sample_src_banks[KIMI_MAX_BANK + 2];
+    __nv_bfloat16*  sample_dst_banks[KIMI_MAX_BANK + 2];
+    uint32_t ancestor_mask[SCHED_MAX_BATCH_ROWS];
+    uint32_t node_depths[SCHED_MAX_BATCH_ROWS];
+    uint32_t tap_src_row[KIMI_MAX_DECODE_M];
+    uint32_t tap_dst_slot[KIMI_MAX_DECODE_M];
+    uint32_t tap_dst_pos[KIMI_MAX_DECODE_M];
+};
+
+static inline uint32_t dsa_blks_bucket(uint32_t blks) {
+    if (blks == 0u) return 0u;
+    if (blks <= 8u)  return 8u;
+    if (blks <= 16u) return 16u;
+    if (blks <= 32u) return 32u;
+    if (blks <= 64u) return 64u;
+    return (blks + 31u) & ~31u;
+}
+
+// Lazily allocated continuous-batching GPU scratch (B <= 64 rows, lazy moe_sc saves 124.8 MiB!)
+struct BatchExecArena {
+    static constexpr uint32_t MAX_B = SCHED_MAX_BATCH_ROWS;  // 64
+    bool     initialized = false;
+    bool     moe_sc_ready = false;
+    bool     h2d_dma_pending = false;
+    void*    dev_ptr     = nullptr;
+    void*    dsa_scr_ptr = nullptr;
+    uint32_t dsa_scr_cap = 0u;
+    uint32_t dsa_scr_rows = 0u;
+    uint32_t max_lpt_pages = 0u;
+    uint32_t pt_seqs       = SCHED_MAX_SEQS;
+    uint32_t world_size    = 1u;
+    uint32_t num_mla       = 0u;
+
+    BatchHostStaging* h_staging  = nullptr;
+    cudaEvent_t       ev_h2d_dma = nullptr;
+    std::vector<uint32_t> tmp_pages_buf;
+
+    kimi_v5::MoePrefillScratch moe_sc;
+
+    __nv_bfloat16* bank[KIMI_MAX_BANK + 2] = {};  // [10][64, 7168]
+    __nv_bfloat16* norm_bf16  = nullptr;          // [64, 7168]
+    uint8_t*       norm_fp8   = nullptr;          // [64, 7168]
+    uint8_t*       norm_sc    = nullptr;          // [64, 224]
+    __nv_bfloat16* q_raw      = nullptr;          // [64, 2048]
+    __nv_bfloat16* k_raw      = nullptr;          // [64, 2048]
+    __nv_bfloat16* v_raw      = nullptr;          // [64, 2048]
+    __nv_bfloat16* g_raw      = nullptr;          // [64, 2048]
+    __nv_bfloat16* fa_out     = nullptr;          // [64, 128]
+    uint8_t*       fa_fp8     = nullptr;          // [64, 128]
+    uint8_t*       fa_sc      = nullptr;          // [64, 4]
+    __nv_bfloat16* fb_out     = nullptr;          // [64, 2048]
+    __nv_bfloat16* b_out      = nullptr;          // [64, 16]
+    float*         kda_y_f32  = nullptr;          // [64, 2048] FP32 scratch for split-V=4 KDA
+    __nv_bfloat16* attn_out   = nullptr;          // [64, 2048]
+    uint8_t*       attn_fp8   = nullptr;          // [64, 2048]
+    uint8_t*       attn_sc    = nullptr;          // [64, 64]
+    __nv_bfloat16* proj_out   = nullptr;          // [64, 7168]
+    __nv_bfloat16* ar_out     = nullptr;          // [64, 7168]
+    __nv_bfloat16* mla_qa     = nullptr;          // [64, 1536]
+    uint8_t*       mla_qr_fp8 = nullptr;          // [64, 1536]
+    uint8_t*       mla_qr_sc  = nullptr;          // [64, 48]
+    __nv_bfloat16* mla_qb     = nullptr;          // [64, 3072]
+    __nv_bfloat16* mla_kva    = nullptr;          // [64, 576]
+    __nv_bfloat16* mla_q_abs  = nullptr;          // [64, 16, 512]
+    __nv_bfloat16* mla_q_pe   = nullptr;          // [64, 16, 64]
+    __nv_bfloat16* mla_out    = nullptr;          // [64, 16, 512]
+    __nv_bfloat16* kv_normed  = nullptr;          // [64, 576]
+    __nv_bfloat16* dsa_k_raw  = nullptr;          // [64, 128]
+    __nv_bfloat16* dsa_normed = nullptr;          // [64, 128]
+    __nv_bfloat16* dsa_q      = nullptr;          // [64, 4096]
+    __nv_bfloat16* dsa_w      = nullptr;          // [64, 32]
+    __nv_bfloat16* stage_mla  = nullptr;          // [num_mla, 64, 576]
+    __nv_bfloat16* stage_dsa  = nullptr;          // [num_mla, 64, 128]
+    float*         part_acc   = nullptr;          // [64, 16, 512]
+    float*         part_ml    = nullptr;          // [64, 16, 2]
+    __nv_bfloat16* shared_kv   = nullptr;         // [2048, 576]
+    __nv_bfloat16* gathered_kv = nullptr;         // [16 * 2048, 576] (unique pool up to 32,768 keys)
+    uint32_t*      id_slots    = nullptr;         // [2048]
+    uint32_t*      dsa_loc_slots  = nullptr;      // [64, 2048]
+    uint32_t*      dsa_loc_pos    = nullptr;      // [64, 2048]
+    float*         dsa_loc_scores = nullptr;      // [64, 2048]
+    uint32_t*      dsa_loc_counts = nullptr;      // [64]
+    uint32_t*      dsa_rk_slots   = nullptr;      // [64, world, 2048]
+    uint32_t*      dsa_rk_pos     = nullptr;      // [64, world, 2048]
+    float*         dsa_rk_scores  = nullptr;      // [64, world, 2048]
+    uint32_t*      dsa_rk_counts  = nullptr;      // [64, world]
+    uint32_t*      dsa_glb_slots  = nullptr;      // [64, 2048]
+    uint32_t*      dsa_glb_pos    = nullptr;      // [64, 2048]
+    float*         dsa_glb_scores = nullptr;      // [64, 2048]
+    uint32_t*      dsa_glb_counts = nullptr;      // [64]
+    uint32_t*      dsa_hist       = nullptr;      // [64, 2048]
+    uint32_t*      dsa_meta       = nullptr;      // [64, 4]
+    float*         dsa_scr_scores = nullptr;      // [dsa_scr_rows, dsa_scr_cap] (lazy >2K DSA)
+    uint32_t*      dsa_scr_pos    = nullptr;      // [dsa_scr_rows, dsa_scr_cap]
+    uint32_t*      dsa_scr_slots  = nullptr;      // [dsa_scr_rows, dsa_scr_cap]
+    __nv_bfloat16* dense_gate = nullptr;          // [64, 5632]
+    __nv_bfloat16* dense_up   = nullptr;          // [64, 5632]
+    uint8_t*       dense_fp8  = nullptr;          // [64, 5632]
+    uint8_t*       dense_sc   = nullptr;          // [64, 176]
+    __nv_bfloat16* down_loc   = nullptr;          // [64, 608]
+    __nv_bfloat16* down_lat   = nullptr;          // [64, 3584]
+    __nv_bfloat16* up_loc     = nullptr;          // [64, 1216]
+    RouterCand*    r_cands    = nullptr;          // [64, 16]
+    float*         r_scr      = nullptr;          // [64, 896]
+    uint32_t*      topk_ids   = nullptr;          // [64, 16]
+    float*         topk_gates = nullptr;          // [64, 16]
+    float*         moe_f32    = nullptr;          // [64, 3584]
+    float*         shared_f32 = nullptr;          // [64, 7168]
+    float*         ms_in_f32  = nullptr;          // [64, 10752]
+    float*         ms_ar_f32  = nullptr;          // [64, 10752]
+    uint8_t*       routed_fp8 = nullptr;          // [64, 3584]
+    uint8_t*       routed_sc  = nullptr;          // [64, 112]
+    uint32_t*      d_toks     = nullptr;          // [64]
+    uint32_t*      d_lpt      = nullptr;          // [max_lpt_pages] (C=1 scratch)
+    uint32_t*      d_owned    = nullptr;          // [max_lpt_pages]
+    uint32_t*      d_gpages   = nullptr;          // [max_lpt_pages]
+    uint32_t*      d_dsa_sr   = nullptr;          // [64]
+    uint32_t*      d_dsa_pg   = nullptr;          // [64]
+    uint32_t*      d_dsa_off  = nullptr;          // [64]
+    uint32_t*      d_kda_in   = nullptr;          // [64]
+    uint32_t*      d_kda_out  = nullptr;          // [64]
+    uint32_t*      d_kda_st   = nullptr;          // [64]
+    uint32_t*      d_kda_cnt  = nullptr;          // [64]
+
+    // Unique-Union + Batch GPU Metadata & Page Builder Arrays
+    uint64_t* uu_buf_A            = nullptr;      // [16, 2048]
+    uint64_t* uu_buf_B            = nullptr;      // [16, 2048]
+    uint32_t* uu_cnt_A            = nullptr;      // [16]
+    uint32_t* uu_cnt_B            = nullptr;      // [16]
+    uint64_t* uu_unique_keys      = nullptr;      // [16 * 2048]
+    uint32_t* uu_owner_offs       = nullptr;      // [8]
+    uint32_t* uu_owner_cnts       = nullptr;      // [8]
+    uint32_t* uu_meta             = nullptr;      // [8]
+    const uint32_t** uu_seq_gpages_ptrs = nullptr; // [SCHED_MAX_SEQS]
+    uint32_t* uu_seq_n_gp         = nullptr;      // [SCHED_MAX_SEQS]
+    uint32_t* uu_row_seq          = nullptr;      // [64]
+    uint32_t* uu_row_mode         = nullptr;      // [64]
+    uint32_t* uu_row_comm         = nullptr;      // [64]
+    uint32_t* uu_remap_slots      = nullptr;      // [64, 2048]
+    uint32_t* uu_row_out_cnts     = nullptr;      // [64]
+    const uint32_t** d_sched_pt_ptrs = nullptr;   // [SCHED_MAX_SEQS]
+    uint32_t* d_batch_lpt         = nullptr;      // [pt_seqs, max_lpt_pages]
+    uint32_t* d_batch_owned       = nullptr;      // [pt_seqs, max_lpt_pages]
+    uint32_t* d_batch_gpages      = nullptr;      // [pt_seqs, max_lpt_pages]
+    CtxV6BatchSeqMlaDesc*      d_batch_mla_descs  = nullptr; // [num_mla, SCHED_MAX_SEQS]
+    CtxV6BatchDsaSeqDesc*      d_batch_dsa_descs  = nullptr; // [num_mla, SCHED_MAX_SEQS]
+    CtxV6BatchGatheredSeqDesc* d_batch_gath_descs = nullptr; // [num_mla, SCHED_MAX_SEQS]
+    uint32_t* d_row_seq_map       = nullptr;      // [64]
+    BatchStepGpuMeta* d_step_meta = nullptr;
+    KimiStepState* d_batch_state  = nullptr;      // Dynamic active_rows / tokens for bucketed CUDA Graphs!
+    uint32_t* d_sample_rows       = nullptr;      // [16]
+    __nv_bfloat16** d_sample_src_banks = nullptr; // [10]
+    __nv_bfloat16** d_sample_dst_banks = nullptr; // [10]
+    uint32_t* d_dec_seq           = nullptr;      // [16]
+    uint32_t* d_dec_sr            = nullptr;      // [16]
+    uint32_t* d_dec_pos           = nullptr;      // [16]
+    uint32_t* d_dec_pg            = nullptr;      // [16]
+    uint32_t* d_dec_off           = nullptr;      // [16]
+    uint32_t* d_c1_owned_cnt      = nullptr;      // [1]
+    uint32_t* d_ancestor_mask     = nullptr;      // [64]
+    uint32_t* d_node_depths       = nullptr;      // [64]
+    uint32_t* d_tap_src_row       = nullptr;      // [16]
+    uint32_t* d_tap_dst_slot      = nullptr;      // [16]
+    uint32_t* d_tap_dst_pos       = nullptr;      // [16]
+    void*          dspark_taps_ptr = nullptr;     // Lazy 4.38 MiB slab (0 B when KIMI_FAST_BATCH_SPEC=0)
+    __nv_bfloat16* dspark_taps     = nullptr;     // [5, 16, 7168] BF16 (1.09 MiB)
+    __nv_bfloat16* dspark_acc_taps = nullptr;     // [8, 5, 6, 7168] BF16 (3.28 MiB)
+
+    bool wait_h2d_dma() {
+        if (h2d_dma_pending && ev_h2d_dma) {
+            if (cudaEventSynchronize(ev_h2d_dma) != cudaSuccess) return false;
+            h2d_dma_pending = false;
+        }
+        return true;
+    }
+
+    bool mark_h2d_dma(cudaStream_t st) {
+        if (!ev_h2d_dma) return true;
+        if (cudaEventRecord(ev_h2d_dma, st) != cudaSuccess) return false;
+        h2d_dma_pending = true;
+        return true;
+    }
+
+    bool ensure_moe_sc() {
+        if (moe_sc_ready) return true;
+        if (!moe_sc.alloc()) return false;
+        moe_sc_ready = true;
+        return true;
+    }
+
+
+    bool alloc(uint32_t ws_ranks, uint32_t n_mla, uint32_t max_seq_pages,
+               bool alloc_moe_sc_eager = false);
+    bool needs_dsa_score_scratch_realloc(uint32_t need_keys, uint32_t need_rows = CTX_V6_MAX_TREE_M) const {
+        uint32_t rows = std::max<uint32_t>(need_rows, CTX_V6_MAX_TREE_M);
+        if (rows > MAX_B) rows = MAX_B;
+        return (dsa_scr_ptr == nullptr || need_keys > dsa_scr_cap || rows > dsa_scr_rows);
+    }
+
+    bool ensure_dsa_score_scratch(uint32_t need_keys, uint32_t need_rows = CTX_V6_MAX_TREE_M,
+                                  bool* out_realloced = nullptr, cudaStream_t sync_stream = nullptr);
+    bool ensure_batch_dspark_taps();
+    void free();
+};
+
+struct ProfileAcc {
+    enum Bucket : uint32_t {
+        B_EMBED = 0, B_ATTN_RES, B_KDA_DENSE, B_KDA_CORE, B_MLA_DENSE, B_MLA_ATTN,
+        B_O_PROJ, B_COMM_ATTN, B_DENSE_FFN, B_RTR_DOWN, B_COMM_DR, B_MOE,
+        B_COMM_MS, B_UP_PROJ, B_COMM_UP, B_LM_HEAD, B_OTHER, B_COUNT
+    };
+    struct Span { cudaEvent_t a; cudaEvent_t b; Bucket bucket; };
+    std::vector<cudaEvent_t> pool;
+    std::vector<Span> spans;
+    std::vector<Span> side_spans;
+
+    cudaEvent_t mark(cudaStream_t st) {
+        cudaEvent_t e = nullptr;
+        cudaEventCreate(&e);
+        cudaEventRecord(e, st);
+        pool.push_back(e);
+        return e;
+    }
+    void add(cudaEvent_t a, cudaEvent_t b, Bucket bk, bool side = false) {
+        if (side) side_spans.push_back({a, b, bk});
+        else spans.push_back({a, b, bk});
+    }
+    void report_and_free(uint32_t rank, uint32_t max_m, uint32_t active_m) {
+        double ms[B_COUNT] = {};
+        double side_ms = 0.0;
+        for (const auto& s : spans) {
+            float dt = 0.0f;
+            if (cudaEventElapsedTime(&dt, s.a, s.b) == cudaSuccess) ms[s.bucket] += double(dt);
+        }
+        for (const auto& s : side_spans) {
+            float dt = 0.0f;
+            if (cudaEventElapsedTime(&dt, s.a, s.b) == cudaSuccess) side_ms += double(dt);
+        }
+        double tot = 0.0;
+        for (uint32_t i = 0; i < B_COUNT; i++) tot += ms[i];
+        std::fprintf(stderr,
+            "[kimi_fast r%u v7 profile M=%u(cap=%u)] sum=%.2f ms | ares=%.2f kda_d=%.2f kda=%.2f mla_d=%.2f mla=%.2f o=%.2f c_attn=%.2f | "
+            "rtr_dn=%.2f c_dr=%.2f moe=%.2f (sh_side=%.2f) c_ms=%.2f up=%.2f c_up=%.2f dffn=%.2f | lm=%.2f emb=%.2f oth=%.2f\n",
+            rank, active_m, max_m, tot,
+            ms[B_ATTN_RES], ms[B_KDA_DENSE], ms[B_KDA_CORE], ms[B_MLA_DENSE], ms[B_MLA_ATTN],
+            ms[B_O_PROJ], ms[B_COMM_ATTN],
+            ms[B_RTR_DOWN], ms[B_COMM_DR], ms[B_MOE], side_ms, ms[B_COMM_MS],
+            ms[B_UP_PROJ], ms[B_COMM_UP], ms[B_DENSE_FFN],
+            ms[B_LM_HEAD], ms[B_EMBED], ms[B_OTHER]);
+        for (auto e : pool) cudaEventDestroy(e);
+        pool.clear(); spans.clear(); side_spans.clear();
+    }
+};
+
+
+// Cross-TU CUDA kernel launch wrappers (defined in the TU that owns each device kernel)
+void set_mla_multirow_enabled(bool enabled);
+
+void launch_extract_gumbel_f64_ids(
+    const KimiLmHeadArgmaxPairF64* pairs, uint32_t* out_ids, uint32_t M, cudaStream_t st);
+
+void launch_batched_dsa_kv_write(
+    const __nv_bfloat16* d_dsa_rows, const uint32_t* src_rows,
+    const uint32_t* dst_pages, const uint32_t* dst_offs,
+    uint32_t num_writes, uint32_t mla_layer, uint32_t num_mla_layers,
+    uint32_t rank, uint32_t world_size, uint32_t max_local_pages,
+    __nv_bfloat16* d_dsa_slab, cudaStream_t st);
+
+void launch_build_c1_sharded_page_tables(
+    const uint32_t* sched_pt, uint32_t num_logical_pages,
+    uint32_t world_size, uint32_t rank,
+    uint32_t* out_lpt, uint32_t* out_owned,
+    uint32_t* out_gpages, uint32_t* out_num_owned, cudaStream_t st);
+
+void launch_c1_copy_dspark_taps(
+    const __nv_bfloat16* dspark_taps, __nv_bfloat16* dspark_acc_taps,
+    const uint32_t* accepted_path, uint32_t count, cudaStream_t st);
+
+void launch_c1_copy_dspark_ctx_bf16(
+    const __nv_bfloat16* src_all, __nv_bfloat16* dst_acc,
+    const uint32_t* accepted_path, uint32_t count, cudaStream_t st);
+
+void launch_c1_commit_staged_kv_to_sched(
+    __nv_bfloat16* const* stage_mla_ptrs, __nv_bfloat16* const* stage_dsa_ptrs,
+    const uint32_t* accepted_path, const uint32_t* seq_page_table,
+    uint32_t start_pos, uint32_t count, uint32_t num_mla_layers,
+    uint32_t world_size, uint32_t rank, uint32_t max_local_pages,
+    __nv_bfloat16* mla_slab, __nv_bfloat16* dsa_slab, cudaStream_t st);
+
+struct KimiEngine {
+    KimiFastConfig cfg{};
+    uint32_t num_layers = KIMI_NUM_LAYERS;
+    uint32_t vocab_offset = 0;
+    uint32_t vocab_count  = 0;
+    bool rdma_enabled = false;
+    bool tp6_sharded_moe_dense = false;
+    bool last_verify_inplace = false;
+    bool has_pending_tree_commit = false;
+    bool used_pack_v6 = false;
+    bool use_prefill_v7 = false;
+    bool debug_bcast_tree = false;
+
+    // Modular Optimization Toggles (all env-overridable for strict 1-lever A/B gating!)
+    bool opt_inplace_kda_batch    = true;
+    bool opt_lazy_pf_v7           = true;
+    bool opt_lazy_batch_moe_sc    = true;
+    bool opt_skip_pf_graph        = true;
+    bool opt_lazy_tree_graphs     = true;
+    bool opt_c1_gpu_sync          = true;
+    bool opt_c1_sharded           = true;
+    bool opt_sharded_pf_v8        = true;
+    bool opt_sharded_pf_v7        = true;
+    bool opt_union_kv_ag          = true;
+    bool opt_compact_kv_ag        = true;
+    bool opt_kv_ag_bulk           = false;
+    bool opt_kda_splitv           = true;
+    bool opt_batch_fused_kv_write = true;
+    bool opt_batch_graph          = true;
+    bool opt_batch_sharded_graph  = true;
+    bool opt_batch_fast_ctrl      = true;
+    bool opt_batch_bucket_b       = true;
+    bool opt_batch_async_kv_write = true;
+    uint32_t batch_digest_interval = 64u;
+    bool opt_batch_full_page_hash = false;
+    bool     opt_batch_spec           = true;   // KIMI_FAST_BATCH_SPEC (batched 1-pass DSpark for C=2..8)
+    uint32_t batch_spec_max_bseq      = 6u;     // KIMI_FAST_BATCH_SPEC_MAX_BSEQ (2..6)
+    uint32_t batch_spec_max_rows      = 16u;    // KIMI_FAST_BATCH_SPEC_MAX_ROWS (4..16)
+    uint32_t batch_spec_window        = 2048u;  // KIMI_FAST_BATCH_SPEC_WINDOW (1024 in 2M mode, else 2048)
+    bool     batch_dspark_slots_ready = false;
+    uint8_t  dspark_slot_used[DSPARK_MULTI_MAX_SLOTS] = {};
+    bool opt_v8_profile           = false;
+    bool opt_v8_profile_done      = false;
+    uint32_t pf_v7_chunk_m        = 4096u;
+    uint32_t opt_kda_slots        = 0u;
+    bool     opt_spec_dyn_m       = true;
+    bool     opt_spec_adaptive    = true;
+    bool     opt_commit_overlap   = true;
+    bool     opt_local_sam        = true;
+    bool     opt_prefill_micro    = false;
+    bool     opt_rtr_overlap      = true;
+    bool     opt_dspark_shard_fc  = true;
+    bool     opt_dspark_tap_overlap = true;
+    bool     opt_skip_ctrl_sync   = true;
+    bool     opt_mla_multirow     = true;
+    int32_t  opt_decode_split_shared = 1;
+    float    spec_dyn_m4_conf     = 0.35f;
+    float    spec_dyn_m8_conf     = 1.0f;
+
+    // v8 Continuous Batching (C=1..16) + 1M-3M 6-Way Sharded BF16 KV + 256-Tok Radix Prefix Cache!
+    SchedEngine*   sched = nullptr;
+    BatchExecArena batch_arena;
+    bool           batch_arena_ptrs_bound = false;
+    BatchSeqMeta   batch_seqs[SCHED_MAX_SEQS];
+    uint32_t       max_concurrency      = KIMI_BATCH_MAX_CONCURRENCY;
+    uint32_t       kv_pool_tokens       = 262144u;
+    uint32_t       max_context_tokens   = 262144u;
+    uint32_t       max_seq_pages        = 1024u;
+    bool           sharded_kv           = false;
+    uint32_t       c1_mirror_seq_id     = SCHED_INVALID_SEQ;
+    uint32_t       dspark_primed_seq_id = SCHED_INVALID_SEQ;
+    uint32_t       dspark_primed_kv_len = 0u;
+    uint64_t       batch_step_seq       = 0ull;
+
+    // Opt-in L2 NVMe Prefix-Tree Block Cache (disabled unless KIMI_FAST_NVME_CACHE_DIR is set)
+    NvmeCacheHandle*     nvme_cache           = nullptr;
+    uint64_t             nvme_env_fingerprint = 0ull;
+    uint32_t             nvme_min_prompt_toks = 2048u;
+    std::vector<uint8_t> nvme_stage_kv;
+    std::vector<uint8_t> nvme_stage_kda;
+
+    struct BatchGraphKey {
+        uint32_t s_cap        = 0u;
+        uint32_t b_cap        = 0u;
+        uint32_t any_dsa      = 0u;
+        uint32_t sharded_mode = 0u;
+        uint32_t max_blks_bkt = 0u;
+        uint32_t max_eff_bkt  = 0u;
+        uint32_t max_own_bkt  = 0u;
+        uint32_t dsa_scr_cap  = 0u;
+        uint32_t dsa_scr_rows = 0u;
+        uint32_t flags_bits   = 0u;  // bit0=kda_splitv, bit1=rtr_overlap, bit2=bucket_b, bit3..4=decode_split_shared
+        bool operator==(const BatchGraphKey& o) const {
+            return s_cap == o.s_cap && b_cap == o.b_cap && any_dsa == o.any_dsa &&
+                   sharded_mode == o.sharded_mode && max_blks_bkt == o.max_blks_bkt &&
+                   max_eff_bkt == o.max_eff_bkt && max_own_bkt == o.max_own_bkt &&
+                   dsa_scr_cap == o.dsa_scr_cap && dsa_scr_rows == o.dsa_scr_rows &&
+                   flags_bits == o.flags_bits;
+        }
+    };
+    struct BatchDecodeGraphEntry {
+        BatchGraphKey   key{};
+        cudaGraph_t     graph = nullptr;
+        cudaGraphExec_t exec  = nullptr;
+        uint64_t        last_use = 0ull;
+    };
+    std::vector<BatchDecodeGraphEntry> batch_graphs;
+    uint64_t batch_graph_tick = 0ull;
+
+    void invalidate_batch_decode_graphs() {
+        for (auto& e : batch_graphs) {
+            if (e.exec) cudaGraphExecDestroy(e.exec);
+            if (e.graph) cudaGraphDestroy(e.graph);
+        }
+        batch_graphs.clear();
+    }
+
+    void invalidate_dspark_prime() {
+        dspark_primed_seq_id = SCHED_INVALID_SEQ;
+        dspark_primed_kv_len = 0u;
+    }
+
+    int32_t alloc_dspark_slot(uint32_t kv_min_pos) {
+        for (uint32_t s = 0u; s < DSPARK_MULTI_MAX_SLOTS; s++) {
+            if (dspark_slot_used[s] == 0u) {
+                dspark_slot_used[s] = 1u;
+                if (dspark_ctx) dspark_tree_reset_slot(dspark_ctx, s, kv_min_pos);
+                return int32_t(s);
+            }
+        }
+        return -1;
+    }
+
+    void free_dspark_slot(int32_t& slot) {
+        if (slot >= 0 && uint32_t(slot) < DSPARK_MULTI_MAX_SLOTS) {
+            dspark_slot_used[slot] = 0u;
+        }
+        slot = -1;
+    }
+
+    cudaStream_t stream_main  = nullptr;
+    cudaStream_t stream_side  = nullptr;
+    cudaEvent_t  ev_split     = nullptr;
+    cudaEvent_t  ev_join      = nullptr;
+    cudaEvent_t  ev_t0        = nullptr;
+    cudaEvent_t  ev_t1        = nullptr;
+    cudaEvent_t  ev_state_dma = nullptr;
+    cudaEvent_t  ev_commit_done = nullptr;
+    cudaEvent_t  ev_tap_split   = nullptr;
+    cudaEvent_t  ev_tap_join    = nullptr;
+    bool         state_dma_pending = false;
+    bool         commit_pending_on_side = false;
+
+    // Device & pinned StepState + sampling & dynamic depth staging
+    KimiStepState  last_host_state{};
+    KimiStepState* d_state = nullptr;
+    KimiStepState* h_pinned_state = nullptr;
+    uint32_t*      d_out_tokens = nullptr;
+    uint32_t*      h_pinned_tokens = nullptr;
+    uint32_t*      h_pinned_depths = nullptr;
+    uint64_t*      h_pinned_abs_pos = nullptr;
+    uint32_t*      h_pinned_acc_path = nullptr;
+    uint32_t*      d_acc_path = nullptr;
+    uint64_t*      d_abs_pos = nullptr;
+    KimiLmHeadArgmaxPairF64* d_gumbel_pairs_f64 = nullptr;
+
+    // Opt-in exact full-vocab top-K logprobs staging (0 overhead when top_logprobs == 0!)
+    uint32_t*          d_lp_row_idx       = nullptr;
+    uint32_t*          h_pinned_lp_row_idx = nullptr;
+    KimiLogprobShard*  d_lp_local_shards  = nullptr;
+    KimiLogprobShard*  d_lp_all_shards    = nullptr;
+    KimiLogprobShard*  h_pinned_lp_shards = nullptr;
+    uint32_t           single_top_logprobs = 0u;
+    std::vector<KimiTokenLogprob> last_step_logprobs;
+
+    float**         d_eng_kda_ptrs = nullptr;
+    __nv_bfloat16** d_eng_conv_ptrs = nullptr;
+    __nv_bfloat16** d_ctx_mla_ptrs = nullptr;
+    __nv_bfloat16** d_ctx_dsa_ptrs = nullptr;
+    __nv_bfloat16** d_ctx_stage_mla_ptrs = nullptr;
+    __nv_bfloat16** d_ctx_stage_dsa_ptrs = nullptr;
+
+    // Sampling controls (T=0 greedy default; T>0 uses Zero-RDMA FP64 Philox4x32 Gumbel-Max!)
+    float    sampling_temp = 0.0f;
+    uint64_t sampling_seed = 42ull;
+
+    // Loaded weights (2 MiB HOST_NUMA VMM — either pack_v6 or Exlr8Loader!)
+    PackV6OwnedHandle* pack_v6_handle = nullptr;
+    std::vector<LoadedLayer> layers;
+    LoadedDSpark           dspark;
+    DSparkTreeCtx*         dspark_ctx = nullptr;
+    DSparkDraftConfig      dspark_cfg{};
+    uint32_t               pending_dspark_taps = 0;
+    bool                   pending_dspark_ctx_preproj = false;
+    bool                   last_verify_tap_preproj = false;
+
+    // v7 Speculative Boosters: Grace L3 SAM (48 ns copy-tree fusion + bypass) & Draft Recycling
+    SamGraceCtx*          sam_ctx = nullptr;
+    bool                  sam_enabled = true;
+    bool                  sam_bypass_enabled = true;
+    std::vector<uint32_t> session_tokens;
+    DSparkDraftTree       prev_draft_tree{};
+    bool                  has_prev_draft_tree = false;
+
+    bool has_dspark_loaded() const { return dspark.loaded; }
+    bool has_dspark_ctx() const { return dspark_ctx != nullptr; }
+    uint32_t dspark_tap_layer(uint32_t ti) const { return dspark.tap_layers[ti]; }
+    uint32_t dspark_budget_B() const { return dspark_cfg.budget_B; }
+
+    // Event-gated H2D staging (waits before overwriting ANY pinned H2D buffer: state, depths, abs_pos!)
+    bool wait_h2d_pinned() {
+        if (state_dma_pending) {
+            if (cudaEventSynchronize(ev_state_dma) != cudaSuccess) return false;
+            state_dma_pending = false;
+        }
+        return true;
+    }
+
+    bool mark_h2d_pinned(cudaStream_t st) {
+        if (cudaEventRecord(ev_state_dma, st) != cudaSuccess) return false;
+        state_dma_pending = true;
+        return true;
+    }
+
+    bool wait_pending_side_commit(cudaStream_t st) {
+        if (!commit_pending_on_side) return true;
+        if (cudaStreamWaitEvent(st, ev_commit_done, 0) != cudaSuccess) return false;
+        commit_pending_on_side = false;
+        return true;
+    }
+
+    bool upload_step_state_on(const KimiStepState& s, cudaStream_t st) {
+        if (!wait_h2d_pinned()) return false;
+        last_host_state = s;
+        std::memcpy(h_pinned_state, &s, sizeof(KimiStepState));
+        if (cudaMemcpyAsync(d_state, h_pinned_state, sizeof(KimiStepState),
+                            cudaMemcpyHostToDevice, st) != cudaSuccess) {
+            return false;
+        }
+        return mark_h2d_pinned(st);
+    }
+
+    bool upload_step_state(const KimiStepState& s) {
+        return upload_step_state_on(s, stream_main);
+    }
+
+    void reset_dspark_ctx() {
+        if (dspark_ctx) dspark_tree_reset(dspark_ctx);
+        pending_dspark_taps = 0u;
+        pending_dspark_ctx_preproj = false;
+        last_verify_tap_preproj = false;
+    }
+
+    // Pure const predicate shared by capture_one/record_pass, dynamic passes, and replay!
+    // Incremental side-stream overlap of DSpark tap w_fc slices across target layers {76,80,84,88,92}
+    // and fc_allgather across final_norm + lm_head + argmax
+    // (design inspired by kindlingai/tessera PR #2367 by mmastrac).
+    bool dspark_tap_overlap_active_for_pass(bool with_head) const {
+        if (!opt_dspark_tap_overlap || !with_head || !w_lm_head || !final_norm ||
+            !has_dspark_ctx() || !dspark.w_fc || !dspark.s_fc ||
+            !dspark_fc_tap_q || !dspark_ctx_all_bf16 ||
+            !ev_tap_split || !ev_tap_join || !stream_side) {
+            return false;
+        }
+        for (uint32_t ti = 0u; ti < 5u; ti++) {
+            uint32_t tl = dspark_tap_layer(ti);
+            if (tl == 0u || tl >= num_layers) return false;
+            if (ti > 0u && tl <= dspark_tap_layer(ti - 1u)) return false;
+        }
+        return true;
+    }
+
+    KimiFastStatus flush_pending_dspark_taps(uint32_t start_pos, cudaStream_t st) {
+        if (pending_dspark_taps == 0u || !has_dspark_ctx()) {
+            pending_dspark_taps = 0u;
+            pending_dspark_ctx_preproj = false;
+            return KIMI_FAST_OK;
+        }
+        KimiFastStatus rc = KIMI_FAST_OK;
+        if (pending_dspark_ctx_preproj) {
+            rc = dspark_tree_ingest_ctx_bf16(dspark_ctx, dspark_acc_ctx_bf16, pending_dspark_taps, start_pos, st);
+        } else {
+            const __nv_bfloat16* t5[5];
+            for (uint32_t ti = 0u; ti < 5u; ti++) {
+                t5[ti] = dspark_acc_taps + uint64_t(ti) * 16ull * KIMI_HIDDEN;
+            }
+            rc = dspark_tree_ingest_taps_5ptrs(dspark_ctx, t5, pending_dspark_taps, start_pos, st);
+        }
+        if (rc == KIMI_FAST_OK) {
+            pending_dspark_taps = 0u;
+            pending_dspark_ctx_preproj = false;
+        }
+        return rc;
+    }
+
+    KimiFastStatus ingest_dspark_taps(const __nv_bfloat16* const t5[5], uint32_t count,
+                                      uint32_t start_pos, cudaStream_t st) {
+        if (count == 0u) return KIMI_FAST_OK;
+        if (dspark_ctx) {
+            return dspark_tree_ingest_taps_5ptrs(dspark_ctx, t5, count, start_pos, st);
+        }
+        return KIMI_FAST_OK;
+    }
+
+    HostNumaBuf embed_buf;
+    HostNumaBuf lm_head_buf;
+    uint8_t*       w_lm_head = nullptr;
+    uint8_t*       s_lm_head = nullptr;
+    __nv_bfloat16* final_norm = nullptr;
+    __nv_bfloat16* out_res_norm = nullptr;
+    __nv_bfloat16* out_res_proj = nullptr;
+
+    // comm_v5 Dual-Rail CX-7 Collective Engine (split-phase 0-SM decode + 3x-lighter prefill!)
+    CommV5Handle*        comm = nullptr;
+    CommV5DevMem         comm_mem{};
+    CommV5DownRouterDesc dr_desc{};
+    bool                 has_ctrl = false;
+
+    // GPU-local activation & scratch arena (pure device memory, static addresses for CUDA Graphs!)
+    void*          act_dev_ptr = nullptr;
+    __nv_bfloat16* attn_bank[KIMI_MAX_BANK + 2] = {};  // [10][16 * 7168]
+    __nv_bfloat16* norm_bf16  = nullptr;               // [16 * 7168]
+    uint8_t*       norm_fp8   = nullptr;               // [16 * 7168]
+    uint8_t*       norm_sc    = nullptr;               // [16 * 224]
+    __nv_bfloat16* qkvg_out   = nullptr;               // [16 * 8192]
+    __nv_bfloat16* fa_out     = nullptr;               // [16 * 128]
+    uint8_t*       fa_fp8     = nullptr;               // [16 * 128]
+    uint8_t*       fa_sc      = nullptr;               // [16 * 4]
+    __nv_bfloat16* fb_out     = nullptr;               // [16 * 2048]
+    __nv_bfloat16* b_out      = nullptr;               // [16 * 16]
+    float*         kda_y_f32  = nullptr;               // [16 * 2048] FP32 scratch for 64-CTA split-V KDA!
+    __nv_bfloat16* attn_out   = nullptr;               // [16 * 2048]
+    uint8_t*       attn_fp8   = nullptr;               // [16 * 2048]
+    uint8_t*       attn_sc    = nullptr;               // [16 * 64]
+    __nv_bfloat16* proj_out   = nullptr;               // [16 * 7168]
+    __nv_bfloat16* ar_out     = nullptr;               // [16 * 7168]
+    float*         ms_pack_in_f32 = nullptr;           // [16 * 10752] FP32
+    float*         ms_pack_ar_f32 = nullptr;           // [16 * 10752] FP32
+    __nv_bfloat16* down_lat_local = nullptr;           // [16 * 608]
+    __nv_bfloat16* down_lat   = nullptr;               // [16 * 3584]
+    __nv_bfloat16* up_local   = nullptr;               // [16 * 1216]
+    RouterCand*    router_local_cands = nullptr;       // [16 * 16]
+    float*         moe_accum    = nullptr;             // [16 * 3584]
+    float*         moe_partials = nullptr;             // [16 * 16 * 3584] 3.67 MiB deterministic L2-resident partials!
+    uint8_t*       routed_fp8   = nullptr;             // [16 * 3584]
+    uint8_t*       routed_sc  = nullptr;               // [16 * 112]
+    float*         shared_out = nullptr;               // [16 * 7168]
+    float*         shared_part = nullptr;              // [7 * 16384] deterministic 448 KiB
+    uint32_t*      shared_bt  = nullptr;               // [8 * 512]
+    float*         router_scr = nullptr;               // [16 * 896]
+    uint32_t*      topk_ids   = nullptr;               // [16 * 16]
+    float*         topk_gates = nullptr;               // [16 * 16]
+    ActiveExpertGroup* moe_groups = nullptr;           // [256]
+    uint32_t*      d_num_groups   = nullptr;           // [1]
+    uint32_t*      down_btab      = nullptr;           // [256 * 4 * 512]
+    __nv_bfloat16* dense_gate     = nullptr;           // [16 * 5632]
+    __nv_bfloat16* dense_up       = nullptr;           // [16 * 5632]
+    uint8_t*       dense_fp8      = nullptr;           // [16 * 5632]
+    uint8_t*       dense_sc       = nullptr;           // [16 * 176]
+    // MLA + DSA intermediates
+    __nv_bfloat16* mla_qa_out     = nullptr;           // [16 * 1536]
+    uint8_t*       mla_qr_fp8     = nullptr;           // [16 * 1536]
+    uint8_t*       mla_qr_sc      = nullptr;           // [16 * 48]
+    __nv_bfloat16* mla_qb_out     = nullptr;           // [16 * 3072]
+    __nv_bfloat16* mla_kva_out    = nullptr;           // [16 * 576]
+    __nv_bfloat16* mla_q_nope     = nullptr;           // [16 * 16 * 512]
+    __nv_bfloat16* mla_q_rope     = nullptr;           // [16 * 16 * 64]
+    __nv_bfloat16* mla_out_lat    = nullptr;           // [16 * 16 * 512]
+    float*         mla_part_acc   = nullptr;           // [16 * 8 * 16 * 512]
+    float*         mla_part_ml    = nullptr;           // [16 * 8 * 16 * 2]
+    __nv_bfloat16* dsa_q_out      = nullptr;           // [16 * 4096]
+    __nv_bfloat16* dsa_k_out      = nullptr;           // [16 * 128]
+    __nv_bfloat16* dsa_w_out      = nullptr;           // [16 * 32]
+    uint32_t*      dsa_topk_slots = nullptr;           // [16 * 2048]
+    uint32_t*      dsa_topk_pos   = nullptr;           // [16 * 2048]
+    float*         dsa_topk_scores = nullptr;          // [16 * 2048]
+    uint32_t*      dsa_topk_counts = nullptr;          // [16]
+    uint32_t*      d_node_depths  = nullptr;           // [16]
+    // DSpark captured target taps [5][16 * 7168] + compacted accepted taps [5][16 * 7168]
+    // + incremental side-stream w_fc / fc_allgather overlap scratch (1.05 MiB inside act_dev_ptr)
+    __nv_bfloat16* dspark_taps          = nullptr;          // [5 * 16 * 7168]
+    __nv_bfloat16* dspark_acc_taps      = nullptr;          // [5 * 16 * 7168]
+    uint8_t*       dspark_fc_tap_q      = nullptr;          // [16 * 7168]
+    uint8_t*       dspark_fc_tap_s      = nullptr;          // [16 * 224]
+    float*         dspark_fc_acc_f32    = nullptr;          // [16 * 7168]
+    __nv_bfloat16* dspark_fc_local_bf16 = nullptr;          // [16 * 1216]
+    __nv_bfloat16* dspark_ctx_all_bf16  = nullptr;          // [16 * 7168]
+    __nv_bfloat16* dspark_acc_ctx_bf16  = nullptr;          // [16 * 7168]
+    __nv_bfloat16* logits_local   = nullptr;           // [16 * 27312]
+    float*         argmax_val     = nullptr;           // [16]
+    uint32_t*      argmax_id      = nullptr;           // [16]
+
+    // GPU-local KDA state arena (v7 Log-Structured Tree-KDA saves 1.05 GiB/rank!) + zero-copy ctx_v6 pools!
+    void*                       state_dev_ptr = nullptr;
+    std::vector<float*>         kda_states;       // [num_kda] -> [16, 128, 128] committed
+    std::vector<float*>         kda_tree_logs;    // [num_kda] -> [16, 16, 388] compact log (26.7 MiB total vs 1.1 GiB!)
+    std::vector<__nv_bfloat16*> conv_hist;        // [num_kda] -> [9 * 2048] committed
+    std::vector<__nv_bfloat16*> conv_tree_hist;   // [num_kda] -> [16 * 9 * 2048]
+    std::vector<CtxV6LayerPool> ctx_pools;        // [num_mla] owns d_mla_pages + d_dsa_pages + bounds + stage!
+    std::vector<bool>           dsa_bounds_dirty; // [num_mla]
+    CtxV6DsaScratch             dsa_scratch{};
+    CtxV6MlaScratch             mla_scratch{};
+    bool                        ctx_scratch_ok = false;
+    uint32_t                    kv_cap = 2048;
+
+    // Lazy chunked-prefill workspaces (allocated on first prompt > 8 tokens!)
+    PrefillWorkspace pf_ws;
+#ifdef KIMI_HAS_PREFILL_V7
+    kimi_prefill_v7::PrefillV7Workspace pf_v7_ws;
+#endif
+
+    // Cached Static CUDA Graphs (for kv_len + M <= 2048!) + Lazy T>0 Gumbel Graphs (1 LM-head collective!)
+    cudaGraph_t     graph_m1 = nullptr;
+    cudaGraphExec_t graph_m1_exec = nullptr;
+    cudaGraph_t     graph_m4 = nullptr;
+    cudaGraphExec_t graph_m4_exec = nullptr;
+    cudaGraph_t     graph_m6 = nullptr;
+    cudaGraphExec_t graph_m6_exec = nullptr;
+    cudaGraph_t     graph_m8 = nullptr;
+    cudaGraphExec_t graph_m8_exec = nullptr;
+    cudaGraph_t     graph_m12 = nullptr;
+    cudaGraphExec_t graph_m12_exec = nullptr;
+    cudaGraph_t     graph_prefill = nullptr;
+    cudaGraphExec_t graph_prefill_exec = nullptr;
+    bool            graphs_captured = false;
+
+    cudaGraph_t     graph_m1_noarg = nullptr;
+    cudaGraphExec_t graph_m1_noarg_exec = nullptr;
+    cudaGraph_t     graph_m4_noarg = nullptr;
+    cudaGraphExec_t graph_m4_noarg_exec = nullptr;
+    cudaGraph_t     graph_m6_noarg = nullptr;
+    cudaGraphExec_t graph_m6_noarg_exec = nullptr;
+    cudaGraph_t     graph_m8_noarg = nullptr;
+    cudaGraphExec_t graph_m8_noarg_exec = nullptr;
+    cudaGraph_t     graph_m12_noarg = nullptr;
+    cudaGraphExec_t graph_m12_noarg_exec = nullptr;
+    bool            gumbel_graphs_captured = false;
+
+    // Lightweight KIMI_FAST_TIMING=1 & KIMI_FAST_PROFILE=1 counters
+    bool     timing_on = false;
+    bool     profile_on = false;
+    bool     profile_done = false;
+    uint32_t profile_step_cnt = 0;
+    uint32_t timing_steps = 0;
+    uint64_t sum_tokens = 0;
+    double   sum_ctrl_ms = 0.0;
+    double   sum_draft_ms = 0.0;
+    double   sum_gpu_ms  = 0.0;
+    double   sum_wall_ms = 0.0;
+    double   sum_commit_ms = 0.0;
+
+
+    // Lifecycle & allocation (src/engine_api.cu)
+    ~KimiEngine();
+    static int dspark_allreduce_cb(void* user, __nv_bfloat16* buf, uint32_t rows, uint32_t cols, cudaStream_t st);
+    static int dspark_shortlist_merge_cb(void* user, uint32_t* short_ids, float* short_vals,
+                                         float* short_lse, uint32_t rows, cudaStream_t st);
+    static int dspark_fc_allgather_cb(void* user, const __nv_bfloat16* local_in, uint32_t local_cols,
+                                      __nv_bfloat16* full_out, uint32_t rows, cudaStream_t st);
+    bool alloc_activations_and_state(uint32_t max_ctx_tokens);
+
+    // Decode, CUDA graphs, logprobs & dynamic ctx_v6 pass (src/engine_decode.cu)
+    void record_pass(cudaStream_t st, uint32_t max_m, uint32_t max_groups,
+                     bool inplace_kda, bool tree_mla, bool with_head,
+                     ProfileAcc* prof = nullptr, bool with_greedy_argmax = true);
+    KimiFastStatus apply_gumbel_sampling_if_needed(const uint64_t* abs_positions, uint32_t M, cudaStream_t st);
+    KimiFastStatus enqueue_extract_logprobs(
+        const uint32_t* row_indices, uint32_t count, uint32_t top_k, cudaStream_t st);
+    KimiFastStatus finalize_logprobs_host(
+        uint32_t count, const uint32_t* row_top_ks, const uint32_t* chosen_tokens,
+        std::vector<KimiTokenLogprob>* out_vec) const;
+    KimiFastStatus finalize_logprobs_synced(
+        uint32_t count, const uint32_t* row_top_ks, const uint32_t* chosen_tokens,
+        std::vector<KimiTokenLogprob>* out_vec);
+    KimiFastStatus run_profiled_pass(uint32_t active_m, bool inplace_kda, bool tree_mla, bool with_greedy_argmax);
+    bool capture_one(cudaGraph_t& g, cudaGraphExec_t& ge, uint32_t max_m, uint32_t max_groups,
+                     bool inplace_kda, bool tree_mla, bool with_head, bool with_greedy_argmax = true);
+    bool capture_graphs();
+    bool ensure_prefill_graph_synced();
+    bool ensure_gumbel_graphs();
+    bool ensure_gumbel_graphs_synced();
+    bool ensure_static_graph_synced(uint32_t active_rows, bool inplace_m1, bool is_gumbel, cudaGraphExec_t* out_ge);
+    KimiFastStatus run_dynamic_ctx_v6_pass(const KimiStepState& eff_state, bool with_head);
+
+    // Chunked & sharded prefill (src/engine_prefill.cu)
+    bool ensure_pf_v7_ws();
+    KimiFastStatus exec_prefill_v7_all(const uint32_t* tokens, uint32_t num_tokens, uint32_t start_pos,
+                                       bool need_head_last, uint32_t* out_next_token,
+                                       uint32_t top_logprobs = 0u);
+    KimiFastStatus exec_prefill_chunk_v5(const uint32_t* tokens, uint32_t M, uint32_t start_pos,
+                                         bool is_last_chunk, bool need_head, uint32_t* out_next_token,
+                                         uint32_t top_logprobs = 0u);
+    KimiFastStatus exec_prefill_sharded_v8(uint32_t sid, const uint32_t* tokens, uint32_t M,
+                                           uint32_t start_pos, bool is_last_chunk,
+                                           bool need_head, uint32_t* out_next_token,
+                                           uint32_t top_logprobs = 0u);
+
+    // Continuous batching, sched_v7 sync & sharded KV decode (src/engine_batch.cu)
+    bool ensure_batch_arena_ready(bool need_moe_sc = false);
+    uint32_t sched_v7_max_seqs_bound() const {
+        return std::min<uint32_t>(SCHED_MAX_SEQS, std::max<uint32_t>(max_concurrency * 2u, 16u));
+    }
+    void launch_uu_and_compact_kv(
+        const __nv_bfloat16* mla_base, uint64_t page_stride, uint32_t max_local_pages,
+        uint32_t r0, uint32_t n_rows, uint32_t row_base,
+        const uint32_t* d_in_slots, const uint32_t* d_in_counts,
+        const uint32_t* d_seq_row_starts,
+        uint32_t upper_keys_bound, bool in_graph,
+        __nv_bfloat16* out_unique_kv, cudaStream_t st,
+        const uint32_t* d_ancestor_mask = nullptr);
+    bool sync_kda_slot_to_engine(uint32_t slot, cudaStream_t st);
+    bool sync_engine_to_kda_slot(uint32_t slot, cudaStream_t st);
+    bool sync_sched_pages_to_ctx_pools_sharded(uint32_t seq_id, uint32_t num_tokens, cudaStream_t st);
+    bool sync_sched_pages_to_ctx_pools(uint32_t seq_id, uint32_t num_tokens, cudaStream_t st);
+    bool sync_ctx_pools_range_to_sched(uint32_t seq_id, uint32_t start_pos, uint32_t count, cudaStream_t st);
+    int32_t flush_c1_mirror_to_sched(cudaStream_t st);
+    int32_t sync_ctrl_status(int32_t local_status);
+    KimiFastStatus run_dynamic_ctx_v6_sharded_pass(uint32_t sid, const KimiStepState& eff_state, bool with_head);
+    int32_t exec_batched_forward_v8(const uint32_t* active_seqs, uint32_t n_active,
+                                    KimiBatchSeqResult* out_results);
+};
+
+}  // namespace kimi
+
+struct KimiFastHandle {
+    kimi::KimiEngine* eng;
+};

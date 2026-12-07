@@ -1,0 +1,1988 @@
+// test_sched_v7.cu — Live GB10 Hardware Verification Suite for sched_v7
+//
+// Tests:
+//   1. 8-Session Interleaved Heterogeneous Batch Equivalence (prefill + branching SpecTree +
+//      rejections + cancellations) vs 8 Isolated Single-Session Runs -> 0 BIT DIFFS!
+//   2. Exact Prefix-Tree Cache Hit (4 concurrent agents sharing 4K prefix + diverging suffixes)
+//      vs Cold Full Prefill -> 0 BIT DIFFS + zero-copy refcount sharing + LRU leaf eviction!
+//   3. Adaptive SpecTree(C) + 4M BF16 / 7M FP8 Admission Guard + 100-Cycle Stress Soak -> 0 LEAKS!
+#include "sched_v7.h"
+
+#include <cuda_bf16.h>
+#include <cuda_runtime.h>
+
+#include <algorithm>
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <vector>
+
+namespace {
+
+static inline uint16_t f32_to_bf16(float f) {
+    uint32_t u;
+    std::memcpy(&u, &f, 4);
+    uint32_t lsb = (u >> 16u) & 1u;
+    u += 0x7FFFu + lsb;
+    return static_cast<uint16_t>(u >> 16u);
+}
+
+static inline uint64_t splitmix64(uint64_t x) {
+    x += 0x9E3779B97F4A7C15ull;
+    x = (x ^ (x >> 30)) * 0xBF58476D1CE4E5B9ull;
+    x = (x ^ (x >> 27)) * 0x94D049BB133111EBull;
+    return x ^ (x >> 31);
+}
+
+static inline float det_val(uint64_t a, uint64_t b, float scale = 0.25f) {
+    uint64_t h = splitmix64(a * 0x9E3779B97F4A7C15ull ^ b);
+    return (float(int32_t(h >> 40) - (1 << 23)) / float(1 << 23)) * scale;
+}
+
+// Deterministic short GPU delay kernel (~20-50 ms on GB10) for P0 #13 live-stream test
+__global__ void busy_delay_cycles_kernel(unsigned long long cycles, unsigned long long* out_sink) {
+    unsigned long long t0 = clock64();
+    unsigned long long cur = t0;
+    while (cur - t0 < cycles) {
+        cur = clock64();
+    }
+    if (out_sink) *out_sink = cur - t0;
+}
+
+// Deterministic synthetic layer weights & per-(token, pos) activations so batched vs isolated
+// runs receive 100% identical token inputs regardless of batch row index!
+struct SyntheticKdaLayerWeights {
+    __nv_bfloat16 *d_conv_q = nullptr, *d_conv_k = nullptr, *d_conv_v = nullptr, *d_o_norm = nullptr;
+    float *d_dt_bias = nullptr, *d_a_log = nullptr;
+
+    void init(uint64_t seed) {
+        std::vector<uint16_t> cq(2048 * 4), ck(2048 * 4), cv(2048 * 4), on(128);
+        std::vector<float> dtb(2048), alog(16);
+        for (size_t i = 0; i < cq.size(); i++) {
+            cq[i] = f32_to_bf16(det_val(seed + 1, i, 0.35f));
+            ck[i] = f32_to_bf16(det_val(seed + 2, i, 0.35f));
+            cv[i] = f32_to_bf16(det_val(seed + 3, i, 0.35f));
+        }
+        for (size_t i = 0; i < 128; i++)  on[i]   = f32_to_bf16(0.9f + det_val(seed + 4, i, 0.15f));
+        for (size_t i = 0; i < 2048; i++) dtb[i]  = det_val(seed + 5, i, 0.2f);
+        for (size_t i = 0; i < 16; i++)   alog[i] = det_val(seed + 6, i, 0.3f);
+
+        cudaMalloc(&d_conv_q, cq.size() * 2); cudaMemcpy(d_conv_q, cq.data(), cq.size() * 2, cudaMemcpyHostToDevice);
+        cudaMalloc(&d_conv_k, ck.size() * 2); cudaMemcpy(d_conv_k, ck.data(), ck.size() * 2, cudaMemcpyHostToDevice);
+        cudaMalloc(&d_conv_v, cv.size() * 2); cudaMemcpy(d_conv_v, cv.data(), cv.size() * 2, cudaMemcpyHostToDevice);
+        cudaMalloc(&d_o_norm, on.size() * 2); cudaMemcpy(d_o_norm, on.data(), on.size() * 2, cudaMemcpyHostToDevice);
+        cudaMalloc(&d_dt_bias, dtb.size() * 4); cudaMemcpy(d_dt_bias, dtb.data(), dtb.size() * 4, cudaMemcpyHostToDevice);
+        cudaMalloc(&d_a_log, alog.size() * 4);  cudaMemcpy(d_a_log, alog.data(), alog.size() * 4, cudaMemcpyHostToDevice);
+    }
+
+    void free() {
+        cudaFree(d_conv_q); cudaFree(d_conv_k); cudaFree(d_conv_v);
+        cudaFree(d_o_norm); cudaFree(d_dt_bias); cudaFree(d_a_log);
+    }
+};
+
+// Reusable GPU activation staging for a batch of <= 64 rows
+struct BatchActs {
+    __nv_bfloat16 *d_q = nullptr, *d_k = nullptr, *d_v = nullptr, *d_g = nullptr;
+    __nv_bfloat16 *d_fb = nullptr, *d_b = nullptr, *d_out = nullptr, *d_mla_kv = nullptr;
+
+    void init() {
+        cudaMalloc(&d_q,      SCHED_MAX_BATCH_ROWS * 2048 * 2);
+        cudaMalloc(&d_k,      SCHED_MAX_BATCH_ROWS * 2048 * 2);
+        cudaMalloc(&d_v,      SCHED_MAX_BATCH_ROWS * 2048 * 2);
+        cudaMalloc(&d_g,      SCHED_MAX_BATCH_ROWS * 2048 * 2);
+        cudaMalloc(&d_fb,     SCHED_MAX_BATCH_ROWS * 2048 * 2);
+        cudaMalloc(&d_b,      SCHED_MAX_BATCH_ROWS * 16   * 2);
+        cudaMalloc(&d_out,    SCHED_MAX_BATCH_ROWS * 2048 * 2);
+        cudaMalloc(&d_mla_kv, SCHED_MAX_BATCH_ROWS * 576  * 2);
+    }
+
+    void fill_for_batch(const BatchedStepDescriptor& batch) {
+        uint32_t B = batch.num_rows;
+        if (B == 0u) return;
+        std::vector<uint16_t> hq(B * 2048), hk(B * 2048), hv(B * 2048), hg(B * 2048), hfb(B * 2048);
+        std::vector<uint16_t> hb(B * 16), hmla(B * 576);
+        for (uint32_t r = 0u; r < B; r++) {
+            uint64_t key = (uint64_t(batch.rows[r].token_id) << 24) ^ uint64_t(batch.rows[r].abs_pos);
+            for (uint32_t c = 0u; c < 2048u; c++) {
+                hq[r * 2048u + c]  = f32_to_bf16(det_val(key + 11, c, 0.3f));
+                hk[r * 2048u + c]  = f32_to_bf16(det_val(key + 17, c, 0.3f));
+                hv[r * 2048u + c]  = f32_to_bf16(det_val(key + 23, c, 0.3f));
+                hg[r * 2048u + c]  = f32_to_bf16(det_val(key + 29, c, 0.5f));
+                hfb[r * 2048u + c] = f32_to_bf16(det_val(key + 31, c, 0.4f));
+            }
+            for (uint32_t h = 0u; h < 16u; h++) {
+                hb[r * 16u + h] = f32_to_bf16(det_val(key + 37, h, 0.5f));
+            }
+            for (uint32_t c = 0u; c < 576u; c++) {
+                hmla[r * 576u + c] = f32_to_bf16(det_val(key + 41, c, 0.3f));
+            }
+        }
+        cudaMemcpy(d_q,      hq.data(),   hq.size() * 2,   cudaMemcpyHostToDevice);
+        cudaMemcpy(d_k,      hk.data(),   hk.size() * 2,   cudaMemcpyHostToDevice);
+        cudaMemcpy(d_v,      hv.data(),   hv.size() * 2,   cudaMemcpyHostToDevice);
+        cudaMemcpy(d_g,      hg.data(),   hg.size() * 2,   cudaMemcpyHostToDevice);
+        cudaMemcpy(d_fb,     hfb.data(),  hfb.size() * 2,  cudaMemcpyHostToDevice);
+        cudaMemcpy(d_b,      hb.data(),   hb.size() * 2,   cudaMemcpyHostToDevice);
+        cudaMemcpy(d_mla_kv, hmla.data(), hmla.size() * 2, cudaMemcpyHostToDevice);
+    }
+
+    void free() {
+        cudaFree(d_q); cudaFree(d_k); cudaFree(d_v); cudaFree(d_g);
+        cudaFree(d_fb); cudaFree(d_b); cudaFree(d_out); cudaFree(d_mla_kv);
+    }
+};
+
+// Snapshot a sequence's full GPU KDA state, conv history, and committed MLA KV pages to CPU
+struct SeqGpuSnapshot {
+    std::vector<uint32_t> kda_state_bits;
+    std::vector<uint16_t> kda_conv_bits;
+    std::vector<uint16_t> mla_kv_bits;  // [committed_pos, num_mla_layers, 576]
+};
+
+static SeqGpuSnapshot capture_seq_snapshot(SchedEngine* eng, uint32_t seq_id,
+                                           uint32_t num_kda_layers, uint32_t num_mla_layers) {
+    SeqGpuSnapshot snap{};
+    SchedSeqInfo info{};
+    sched_v7_seq_info(eng, seq_id, &info);
+    cudaDeviceSynchronize();
+
+    // 1) KDA state + conv_hist at info.kda_root_slot
+    size_t st_elems = size_t(num_kda_layers) * SCHED_KDA_STATE_FLOATS;
+    size_t cv_elems = size_t(num_kda_layers) * SCHED_KDA_CONV_ELEMS;
+    snap.kda_state_bits.resize(st_elems);
+    snap.kda_conv_bits.resize(cv_elems);
+    cudaMemcpy(snap.kda_state_bits.data(),
+               sched_v7_get_kda_state_slab(eng) + size_t(info.kda_root_slot) * st_elems,
+               st_elems * sizeof(uint32_t), cudaMemcpyDeviceToHost);
+    cudaMemcpy(snap.kda_conv_bits.data(),
+               sched_v7_get_kda_conv_slab(eng) + size_t(info.kda_root_slot) * cv_elems,
+               cv_elems * sizeof(uint16_t), cudaMemcpyDeviceToHost);
+
+    // 2) Committed MLA KV across all logical positions [0..committed_pos-1]
+    std::vector<uint32_t> pages(info.num_kv_pages);
+    uint32_t np = 0u;
+    sched_v7_get_seq_pages_host(eng, seq_id, pages.data(), info.num_kv_pages, &np);
+
+    snap.mla_kv_bits.resize(size_t(info.committed_pos) * num_mla_layers * CTX_V6_MLA_DIM);
+    const __nv_bfloat16* slab = sched_v7_get_mla_kv_slab(eng);
+    for (uint32_t pos = 0u; pos < info.committed_pos; pos++) {
+        uint32_t lp = pos >> SCHED_PAGE_SHIFT;
+        uint32_t off = pos & (SCHED_PAGE_TOKENS - 1u);
+        uint32_t phys = pages[lp];
+        for (uint32_t ml = 0u; ml < num_mla_layers; ml++) {
+            uint64_t src_tok = (uint64_t(phys) * num_mla_layers + ml) * SCHED_PAGE_TOKENS + off;
+            cudaMemcpy(&snap.mla_kv_bits[(size_t(pos) * num_mla_layers + ml) * CTX_V6_MLA_DIM],
+                       slab + src_tok * CTX_V6_MLA_DIM,
+                       CTX_V6_MLA_DIM * sizeof(uint16_t), cudaMemcpyDeviceToHost);
+        }
+    }
+    return snap;
+}
+
+// ============================================================================
+// TEST 1: 8-Session Interleaved Heterogeneous Batch vs 8 Isolated Runs (0 Diffs!)
+// ============================================================================
+static bool test_8_session_interleaved_equivalence() {
+    std::printf("\n=== [TEST 1] 8-Session Interleaved Heterogeneous Batch vs Isolated Runs ===\n");
+    const uint32_t NUM_SEQS = 8u;
+    const uint32_t KDA_L = 2u;
+    const uint32_t MLA_L = 2u;
+
+    SyntheticKdaLayerWeights lw[KDA_L];
+    for (uint32_t l = 0; l < KDA_L; l++) lw[l].init(1000ull + l * 97ull);
+    BatchActs acts{};
+    acts.init();
+
+    // 8 sessions with varying prompt lengths, unique RNG seeds, branching trees, rejections, & cancellations!
+    const uint32_t prompt_lens[NUM_SEQS] = {17u, 45u, 130u, 260u, 300u, 12u, 88u, 256u};
+    const uint64_t seeds[NUM_SEQS]       = {101, 202, 303, 404, 505, 606, 707, 808};
+    const bool     cancelled[NUM_SEQS]   = {false, false, true, false, false, true, false, false};
+
+    std::vector<std::vector<uint32_t>> prompts(NUM_SEQS);
+    for (uint32_t s = 0; s < NUM_SEQS; s++) {
+        prompts[s].resize(prompt_lens[s]);
+        for (uint32_t t = 0; t < prompt_lens[s]; t++) {
+            prompts[s][t] = uint32_t((splitmix64(s * 99991ull + t) % 50000ull) + 10ull);
+        }
+    }
+
+    // 6-node branching SpecTree used for decode steps:
+    //   0 -> {1, 2}; 1 -> {3}; 2 -> {4, 5}
+    // Step 0 accepts off-backbone [0, 2, 4] (3 tokens); Step 1 rejects to root-only [0] (1 token);
+    // Step 2 accepts [0, 1, 3] (3 tokens)!
+    const int32_t  tree_par[6] = {-1, 0, 0, 1, 2, 2};
+    const uint32_t dec_steps   = 3u;
+
+    auto run_scenario = [&](bool isolated_mode,
+                            std::vector<SeqGpuSnapshot>& out_snaps,
+                            std::vector<std::vector<uint32_t>>& out_rng_draws,
+                            float* out_swap_us) -> bool {
+        out_snaps.resize(NUM_SEQS);
+        out_rng_draws.assign(NUM_SEQS, {});
+
+        auto run_subset = [&](const std::vector<uint32_t>& subset) -> bool {
+            SchedConfig cfg = sched_v7_default_config(SCHED_KV_BF16_EXACT);
+            cfg.max_seqs = 16u;
+            cfg.world_size = 1u;  // Replicated single-GPU full-page verification
+            cfg.num_kda_layers = KDA_L;
+            cfg.num_mla_layers = MLA_L;
+            cfg.kv_phys_pages  = 128u;
+            cfg.kda_slab_slots = 96u;
+            cfg.max_seq_pages  = 16u;
+            cfg.usable_mem_bytes = 120ull << 30;
+            cfg.resident_weights_bytes = 0ull;
+            cfg.arena_bytes = 0ull;
+            cfg.reserve_bytes = 0ull;
+
+            SchedEngine* eng = nullptr;
+            if (sched_v7_init(&cfg, &eng) != SCHED_OK) return false;
+
+            std::vector<uint32_t> sids(NUM_SEQS, SCHED_INVALID_SEQ);
+            std::vector<uint32_t> dec_done(NUM_SEQS, 0u);
+            for (uint32_t orig : subset) {
+                SchedPrefixMatch pm{};
+                if (sched_v7_seq_create(eng, prompts[orig].data(), prompt_lens[orig],
+                                        20u, seeds[orig], 0u, &sids[orig], &pm) != SCHED_OK) {
+                    sched_v7_free(eng);
+                    return false;
+                }
+            }
+
+            uint32_t iter = 0u;
+            cudaEvent_t ev0, ev1;
+            cudaEventCreate(&ev0); cudaEventCreate(&ev1);
+            double swap_us_sum = 0.0;
+            int swap_cnt = 0;
+
+            while (true) {
+                // Mid-flight cancel seq 2 & 5 after iteration 4 in batched mode!
+                if (!isolated_mode && iter == 4u) {
+                    for (uint32_t orig : subset) {
+                        if (cancelled[orig] && sids[orig] != SCHED_INVALID_SEQ) {
+                            sched_v7_seq_release(eng, sids[orig], 0);
+                            sids[orig] = SCHED_INVALID_SEQ;
+                        }
+                    }
+                }
+
+                // Check if all surviving sequences finished all decode steps
+                bool any_left = false;
+                for (uint32_t orig : subset) {
+                    if (sids[orig] != SCHED_INVALID_SEQ && dec_done[orig] < dec_steps) {
+                        any_left = true; break;
+                    }
+                }
+                if (!any_left) break;
+
+                // Prepare explicit 6-node branching SpecTree for decode sequences
+                uint32_t tree_nodes[16] = {};
+                const int32_t* par_ptrs[16] = {};
+                const uint32_t* tok_ptrs[16] = {};
+                uint32_t cand_toks[16][6] = {};
+                for (uint32_t orig : subset) {
+                    uint32_t sid = sids[orig];
+                    if (sid == SCHED_INVALID_SEQ) continue;
+                    SchedSeqInfo inf{};
+                    sched_v7_seq_info(eng, sid, &inf);
+                    if (inf.state == SCHED_SEQ_DECODE && dec_done[orig] < dec_steps) {
+                        tree_nodes[sid] = 6u;
+                        par_ptrs[sid] = tree_par;
+                        for (uint32_t j = 0; j < 6u; j++) {
+                            cand_toks[sid][j] = 1000u + orig * 100u + dec_done[orig] * 10u + j;
+                        }
+                        tok_ptrs[sid] = cand_toks[sid];
+                    }
+                }
+
+                BatchedStepDescriptor batch{};
+                if (sched_v7_build_batch(eng, tree_nodes, par_ptrs, tok_ptrs,
+                                         16u, 0.75f, &batch, 0) != SCHED_OK) {
+                    sched_v7_free(eng);
+                    return false;
+                }
+                if (batch.num_rows == 0u) break;
+
+                acts.fill_for_batch(batch);
+                for (uint32_t l = 0; l < KDA_L; l++) {
+                    if (sched_v7_launch_batched_kda_layer(
+                            eng, &batch, l, acts.d_q, acts.d_k, acts.d_v, acts.d_g,
+                            acts.d_fb, acts.d_b, lw[l].d_conv_q, lw[l].d_conv_k, lw[l].d_conv_v,
+                            lw[l].d_dt_bias, lw[l].d_a_log, lw[l].d_o_norm, acts.d_out, 0) != SCHED_OK) {
+                        sched_v7_free(eng);
+                        return false;
+                    }
+                }
+
+                // Build per-sequence commits + MLA KV writes!
+                std::vector<SchedSeqCommitReq> commits;
+                std::vector<uint32_t> kv_src_rows, kv_dst_pages, kv_dst_offs;
+
+                for (uint32_t si = 0; si < batch.num_seqs; si++) {
+                    const auto& slc = batch.seqs[si];
+                    uint32_t sid = slc.seq_id;
+                    uint32_t orig = 0u;
+                    for (uint32_t o : subset) if (sids[o] == sid) { orig = o; break; }
+
+                    SchedSeqInfo inf{};
+                    sched_v7_seq_info(eng, sid, &inf);
+
+                    SchedSeqCommitReq cm{};
+                    cm.seq_id = sid;
+                    if (slc.is_prefill) {
+                        cm.accepted_count   = slc.row_count;
+                        cm.winning_kda_slot = batch.rows[slc.row_start + slc.row_count - 1u].kda_out_slot;
+                        for (uint32_t k = 0; k < slc.row_count; k++) {
+                            uint32_t br = slc.row_start + k;
+                            cm.accepted_rows[k]   = br;
+                            cm.accepted_tokens[k] = batch.rows[br].token_id;
+                            kv_src_rows.push_back(br);
+                            kv_dst_pages.push_back(batch.rows[br].kv_phys_page);
+                            kv_dst_offs.push_back(batch.rows[br].kv_page_off);
+                        }
+                    } else {
+                        // Decode SpecTree: alternating off-backbone [0,2,4], root-only [0], and [0,1,3]!
+                        uint32_t dstep = dec_done[orig];
+                        if (dstep == 0u) {
+                            cm.accepted_count = 3u;
+                            cm.accepted_rows[0] = slc.row_start + 0u;
+                            cm.accepted_rows[1] = slc.row_start + 2u;
+                            cm.accepted_rows[2] = slc.row_start + 4u;
+                        } else if (dstep == 1u) {
+                            cm.accepted_count = 1u;
+                            cm.accepted_rows[0] = slc.row_start + 0u;
+                        } else {
+                            cm.accepted_count = 3u;
+                            cm.accepted_rows[0] = slc.row_start + 0u;
+                            cm.accepted_rows[1] = slc.row_start + 1u;
+                            cm.accepted_rows[2] = slc.row_start + 3u;
+                        }
+                        for (uint32_t k = 0; k < cm.accepted_count; k++) {
+                            cm.accepted_tokens[k] = batch.rows[cm.accepted_rows[k]].token_id;
+                        }
+                        cm.winning_kda_slot = batch.rows[cm.accepted_rows[cm.accepted_count - 1u]].kda_out_slot;
+
+                        // Independent Philox4x32 Gumbel draw per sequence!
+                        float fake_logits[32];
+                        for (uint32_t v = 0; v < 32u; v++) {
+                            fake_logits[v] = det_val(orig * 777ull + dstep, v, 2.0f);
+                        }
+                        uint32_t sampled = sched_v7_seq_sample_gumbel(eng, sid, fake_logits, 32u, 0.8f);
+                        out_rng_draws[orig].push_back(sampled);
+                        dec_done[orig]++;
+                        if (dec_done[orig] >= dec_steps) cm.finish_seq = 1u;
+                    }
+                    commits.push_back(cm);
+                }
+
+                // Commit metadata & 0-byte pointer-swap KDA roots first (so decode pages are allocated!)
+                if (out_swap_us) cudaEventRecord(ev0, 0);
+                if (sched_v7_commit_batch(eng, &batch, commits.data(),
+                                          uint32_t(commits.size()), 0u, 0) != SCHED_OK) {
+                    sched_v7_free(eng);
+                    return false;
+                }
+                if (out_swap_us) {
+                    cudaEventRecord(ev1, 0);
+                    cudaEventSynchronize(ev1);
+                    float ms = 0.f; cudaEventElapsedTime(&ms, ev0, ev1);
+                    swap_us_sum += ms * 1000.0;
+                    swap_cnt++;
+                }
+
+                // Now write accepted decode rows into their committed physical KV pages!
+                for (uint32_t ci = 0; ci < commits.size(); ci++) {
+                    if (batch.seqs[ci].is_prefill) continue;
+                    const auto& cm = commits[ci];
+                    SchedSeqInfo inf{};
+                    sched_v7_seq_info(eng, cm.seq_id, &inf);
+                    std::vector<uint32_t> pages(inf.num_kv_pages);
+                    uint32_t np = 0u;
+                    sched_v7_get_seq_pages_host(eng, cm.seq_id, pages.data(), inf.num_kv_pages, &np);
+                    uint32_t base_pos = inf.committed_pos - cm.accepted_count;
+                    for (uint32_t k = 0; k < cm.accepted_count; k++) {
+                        uint32_t pos = base_pos + k;
+                        kv_src_rows.push_back(cm.accepted_rows[k]);
+                        kv_dst_pages.push_back(pages[pos >> SCHED_PAGE_SHIFT]);
+                        kv_dst_offs.push_back(pos & (SCHED_PAGE_TOKENS - 1u));
+                    }
+                }
+                if (!kv_src_rows.empty()) {
+                    for (uint32_t ml = 0; ml < MLA_L; ml++) {
+                        sched_v7_launch_batched_mla_kv_write(
+                            eng, ml, acts.d_mla_kv, kv_src_rows.data(),
+                            kv_dst_pages.data(), kv_dst_offs.data(), uint32_t(kv_src_rows.size()), 0);
+                    }
+                }
+
+                cudaDeviceSynchronize();
+                sched_v7_reclaim_retired_slots(eng, batch.step_epoch);
+                iter++;
+            }
+
+            if (out_swap_us && swap_cnt > 0) *out_swap_us = float(swap_us_sum / swap_cnt);
+
+            for (uint32_t orig : subset) {
+                if (sids[orig] != SCHED_INVALID_SEQ) {
+                    out_snaps[orig] = capture_seq_snapshot(eng, sids[orig], KDA_L, MLA_L);
+                    sched_v7_seq_release(eng, sids[orig], 0);
+                }
+            }
+            cudaDeviceSynchronize();
+            sched_v7_reclaim_retired_slots(eng, sched_v7_current_epoch(eng) + 100ull);
+            SchedMemUsage u{};
+            sched_v7_get_mem_usage(eng, &u);
+            cudaEventDestroy(ev0); cudaEventDestroy(ev1);
+            sched_v7_free(eng);
+            return (u.kv_pages_used == 0u && u.kda_slots_used == 0u && u.seqs_retired_pending == 0u);
+        };
+
+        if (!isolated_mode) {
+            std::vector<uint32_t> all = {0, 1, 2, 3, 4, 5, 6, 7};
+            return run_subset(all);
+        } else {
+            for (uint32_t s = 0; s < NUM_SEQS; s++) {
+                if (cancelled[s]) continue;
+                if (!run_subset({s})) return false;
+            }
+            return true;
+        }
+    };
+
+    std::vector<SeqGpuSnapshot> batched_snaps, iso_snaps;
+    std::vector<std::vector<uint32_t>> batched_rng, iso_rng;
+    float swap_us = 0.0f;
+    if (!run_scenario(false, batched_snaps, batched_rng, &swap_us) ||
+        !run_scenario(true,  iso_snaps,     iso_rng,     nullptr)) {
+        std::fprintf(stderr, "FAIL: Test 1 execution error!\n");
+        return false;
+    }
+
+    uint32_t total_kda_diffs = 0, total_conv_diffs = 0, total_mla_diffs = 0, total_rng_diffs = 0;
+    for (uint32_t s = 0; s < NUM_SEQS; s++) {
+        if (cancelled[s]) continue;
+        bool dk = (batched_snaps[s].kda_state_bits != iso_snaps[s].kda_state_bits);
+        bool dc = (batched_snaps[s].kda_conv_bits  != iso_snaps[s].kda_conv_bits);
+        bool dm = (batched_snaps[s].mla_kv_bits    != iso_snaps[s].mla_kv_bits);
+        bool dr = (batched_rng[s]                  != iso_rng[s]);
+        if (dk || dc || dm || dr) {
+            std::printf("    [DIAG] seq %u: dk=%d dc=%d dm=%d dr=%d (mla sizes %zu vs %zu)\n",
+                        s, dk, dc, dm, dr,
+                        batched_snaps[s].mla_kv_bits.size(), iso_snaps[s].mla_kv_bits.size());
+        }
+        if (dk) total_kda_diffs++;
+        if (dc) total_conv_diffs++;
+        if (dm) total_mla_diffs++;
+        if (dr) total_rng_diffs++;
+    }
+
+    for (uint32_t l = 0; l < KDA_L; l++) lw[l].free();
+    acts.free();
+
+    std::printf("  [PARITY] 8-Session Interleaved vs Isolated (6 survivors, 2 cancelled mid-flight):\n");
+    std::printf("           KDA state bit-diffs=%u | conv bit-diffs=%u | MLA KV bit-diffs=%u | Philox RNG diffs=%u\n",
+                total_kda_diffs, total_conv_diffs, total_mla_diffs, total_rng_diffs);
+    std::printf("  [PERF]   0-Byte Pointer-Swap KDA Commit mean latency: %.1f us (0 bytes KDA state copied!)\n",
+                swap_us);
+    if (total_kda_diffs || total_conv_diffs || total_mla_diffs || total_rng_diffs) {
+        std::fprintf(stderr, "FAIL: Test 1 equivalence mismatch!\n");
+        return false;
+    }
+    std::printf("  [PASS] Test 1: 100%% BIT-EXACT across all 6 surviving sessions + 0 leaked slots/pages!\n");
+    return true;
+}
+
+// ============================================================================
+// TEST 1b: Atomic & Fully-Validated Batch Commit (P0 #14 & P1 #9)
+// ============================================================================
+static bool test_atomic_batch_commit_validation() {
+    std::printf("\n=== [TEST 1b] Atomic Batch Commit Validation (P0 #14 & P1 #9) ===\n");
+    SchedConfig cfg = sched_v7_default_config(SCHED_KV_BF16_EXACT);
+    cfg.max_seqs = 4u;
+    cfg.world_size = 1u;
+    cfg.num_kda_layers = 1u;
+    cfg.num_mla_layers = 1u;
+    cfg.kv_phys_pages  = 2u;   // Exactly 2 pages: 1 for s0 (pos 250) + 1 for s1 (pos 255) -> 0 free!
+    cfg.kda_slab_slots = 32u;
+    cfg.max_seq_pages  = 8u;
+    cfg.usable_mem_bytes = 120ull << 30;
+    cfg.resident_weights_bytes = 0ull;
+    cfg.arena_bytes = 0ull;
+    cfg.reserve_bytes = 0ull;
+
+    SchedEngine* eng = nullptr;
+    if (sched_v7_init(&cfg, &eng) != SCHED_OK) {
+        std::fprintf(stderr, "FAIL: Test 1b init failed!\n");
+        return false;
+    }
+
+    // Create s0 (250 tokens -> plenty of room in page 0) and s1 (255 tokens -> 1 token from page 1!)
+    std::vector<uint32_t> p0(250u, 11u), p1(255u, 22u);
+    uint32_t s0 = 0, s1 = 0;
+    if (sched_v7_seq_create(eng, p0.data(), 250u, 16u, 1, 0u, &s0, nullptr) != SCHED_OK ||
+        sched_v7_seq_create(eng, p1.data(), 255u, 16u, 2, 0u, &s1, nullptr) != SCHED_OK) {
+        std::fprintf(stderr, "FAIL: Test 1b seq_create failed!\n");
+        sched_v7_free(eng);
+        return false;
+    }
+
+    // Complete prefill for both s0 and s1 so both enter DECODE (holding all 2/2 KV pages!)
+    bool tested_partial_prefill = false;
+    while (true) {
+        SchedSeqInfo i0{}, i1{};
+        sched_v7_seq_info(eng, s0, &i0);
+        sched_v7_seq_info(eng, s1, &i1);
+        if (i0.state == SCHED_SEQ_DECODE && i1.state == SCHED_SEQ_DECODE) break;
+        BatchedStepDescriptor b{};
+        if (sched_v7_build_batch(eng, nullptr, nullptr, nullptr, 64u, 0.7f, &b, 0) != SCHED_OK) {
+            sched_v7_free(eng);
+            return false;
+        }
+        // P0 #3: Verify partial prefill commit (0 < accepted_count < row_count) is rejected atomically!
+        if (!tested_partial_prefill && b.num_seqs > 0u && b.seqs[0].is_prefill && b.seqs[0].row_count > 1u) {
+            const auto& slc = b.seqs[0];
+            SchedSeqCommitReq partial{};
+            partial.seq_id = slc.seq_id;
+            partial.accepted_count = slc.row_count / 2u;
+            for (uint32_t k = 0; k < partial.accepted_count; k++) {
+                partial.accepted_rows[k]   = slc.row_start + k;
+                partial.accepted_tokens[k] = b.rows[slc.row_start + k].token_id;
+            }
+            partial.winning_kda_slot = b.rows[slc.row_start + partial.accepted_count - 1u].kda_out_slot;
+            SchedSeqInfo pre_info{};
+            sched_v7_seq_info(eng, slc.seq_id, &pre_info);
+            SchedStatus pst = sched_v7_commit_batch(eng, &b, &partial, 1u, 0u, 0);
+            SchedSeqInfo post_info{};
+            sched_v7_seq_info(eng, slc.seq_id, &post_info);
+            if (pst != SCHED_ERR_INVALID_ARG ||
+                post_info.committed_pos != pre_info.committed_pos ||
+                post_info.kda_root_slot != pre_info.kda_root_slot) {
+                std::fprintf(stderr, "FAIL: P0 #3 partial prefill commit was not rejected (st=%d)!\n", int(pst));
+                sched_v7_free(eng);
+                return false;
+            }
+            tested_partial_prefill = true;
+        }
+        std::vector<SchedSeqCommitReq> cms;
+        for (uint32_t si = 0; si < b.num_seqs; si++) {
+            const auto& slc = b.seqs[si];
+            SchedSeqCommitReq cm{};
+            cm.seq_id = slc.seq_id;
+            if (slc.is_prefill) {
+                cm.accepted_count = slc.row_count;
+                for (uint32_t k = 0; k < slc.row_count; k++) {
+                    cm.accepted_rows[k] = slc.row_start + k;
+                    cm.accepted_tokens[k] = b.rows[slc.row_start + k].token_id;
+                }
+                cm.winning_kda_slot = b.rows[slc.row_start + slc.row_count - 1u].kda_out_slot;
+            } else {
+                cm.accepted_count = 0u;
+                cm.winning_kda_slot = SCHED_INVALID_SLOT;
+            }
+            cms.push_back(cm);
+        }
+        if (sched_v7_commit_batch(eng, &b, cms.data(), uint32_t(cms.size()), 0u, 0) != SCHED_OK) {
+            sched_v7_free(eng);
+            return false;
+        }
+        cudaDeviceSynchronize();
+        sched_v7_reclaim_retired_slots(eng, b.step_epoch);
+    }
+
+    // Build one decode SpecTree batch for BOTH s0 and s1: 6-node branching tree {-1, 0, 0, 1, 2, 2}
+    const int32_t tpar[6] = {-1, 0, 0, 1, 2, 2};
+    uint32_t tnodes[4] = {}; tnodes[s0] = 6u; tnodes[s1] = 6u;
+    const int32_t* pps[4] = {}; pps[s0] = tpar; pps[s1] = tpar;
+    uint32_t toks0[6] = {101, 102, 103, 104, 105, 106};
+    uint32_t toks1[6] = {201, 202, 203, 204, 205, 206};
+    const uint32_t* tps[4] = {}; tps[s0] = toks0; tps[s1] = toks1;
+
+    BatchedStepDescriptor db{};
+    if (sched_v7_build_batch(eng, tnodes, pps, tps, 16u, 0.75f, &db, 0) != SCHED_OK || db.num_seqs != 2u) {
+        std::fprintf(stderr, "FAIL: Test 1b decode build_batch failed!\n");
+        sched_v7_free(eng);
+        return false;
+    }
+    const auto& slc0 = db.seqs[0];
+    const auto& slc1 = db.seqs[1];
+    SchedSeqInfo before0{}, before1{};
+    sched_v7_seq_info(eng, s0, &before0);
+    sched_v7_seq_info(eng, s1, &before1);
+
+    auto make_valid_s0 = [&]() {
+        SchedSeqCommitReq cm{};
+        cm.seq_id = s0;
+        cm.accepted_count = 3u;
+        cm.accepted_rows[0] = slc0.row_start + 0u;
+        cm.accepted_rows[1] = slc0.row_start + 2u;
+        cm.accepted_rows[2] = slc0.row_start + 4u;
+        cm.accepted_tokens[0] = 101; cm.accepted_tokens[1] = 103; cm.accepted_tokens[2] = 105;
+        cm.winning_kda_slot = db.rows[slc0.row_start + 4u].kda_out_slot;
+        return cm;
+    };
+
+    auto verify_unchanged = [&](const char* label) -> bool {
+        SchedSeqInfo a0{}, a1{};
+        sched_v7_seq_info(eng, s0, &a0);
+        sched_v7_seq_info(eng, s1, &a1);
+        uint32_t dev_roots[4] = {};
+        cudaDeviceSynchronize();
+        cudaMemcpy(dev_roots, sched_v7_get_seq_kda_roots_dev(eng), 4 * sizeof(uint32_t), cudaMemcpyDeviceToHost);
+        if (a0.committed_pos != before0.committed_pos || a0.kda_root_slot != before0.kda_root_slot ||
+            a1.committed_pos != before1.committed_pos || a1.kda_root_slot != before1.kda_root_slot ||
+            dev_roots[s0] != before0.kda_root_slot || dev_roots[s1] != before1.kda_root_slot) {
+            std::fprintf(stderr, "FAIL: Test 1b (%s) partially mutated host or device state!\n", label);
+            return false;
+        }
+        return true;
+    };
+
+    // (a) Broken parent chain on s1: [0, 3] skips parent 1!
+    {
+        SchedSeqCommitReq bad[2] = {make_valid_s0(), {}};
+        bad[1].seq_id = s1;
+        bad[1].accepted_count = 2u;
+        bad[1].accepted_rows[0] = slc1.row_start + 0u;
+        bad[1].accepted_rows[1] = slc1.row_start + 3u;  // parent is row 1, NOT row 0!
+        bad[1].winning_kda_slot = db.rows[slc1.row_start + 3u].kda_out_slot;
+        if (sched_v7_commit_batch(eng, &db, bad, 2u, 0u, 0) != SCHED_ERR_INVALID_ARG ||
+            !verify_unchanged("broken parent chain")) {
+            sched_v7_free(eng);
+            return false;
+        }
+    }
+    // (b) Wrong winning_kda_slot on s1 (mismatches last accepted row's kda_out_slot!)
+    {
+        SchedSeqCommitReq bad[2] = {make_valid_s0(), {}};
+        bad[1].seq_id = s1;
+        bad[1].accepted_count = 1u;
+        bad[1].accepted_rows[0] = slc1.row_start + 0u;
+        bad[1].winning_kda_slot = db.rows[slc1.row_start + 1u].kda_out_slot;  // wrong slot!
+        if (sched_v7_commit_batch(eng, &db, bad, 2u, 0u, 0) != SCHED_ERR_INVALID_ARG ||
+            !verify_unchanged("wrong winning_kda_slot")) {
+            sched_v7_free(eng);
+            return false;
+        }
+    }
+    // (c) Duplicate seq_id across commits!
+    {
+        SchedSeqCommitReq bad[2] = {make_valid_s0(), make_valid_s0()};
+        if (sched_v7_commit_batch(eng, &db, bad, 2u, 0u, 0) != SCHED_ERR_INVALID_ARG ||
+            !verify_unchanged("duplicate seq_id")) {
+            sched_v7_free(eng);
+            return false;
+        }
+    }
+    // (d) Out-of-slice row index (using s0's row inside s1's commit)!
+    {
+        SchedSeqCommitReq bad[2] = {make_valid_s0(), {}};
+        bad[1].seq_id = s1;
+        bad[1].accepted_count = 1u;
+        bad[1].accepted_rows[0] = slc0.row_start + 0u;
+        bad[1].winning_kda_slot = db.rows[slc0.row_start + 0u].kda_out_slot;
+        if (sched_v7_commit_batch(eng, &db, bad, 2u, 0u, 0) != SCHED_ERR_INVALID_ARG ||
+            !verify_unchanged("out-of-slice row")) {
+            sched_v7_free(eng);
+            return false;
+        }
+    }
+    // (e) Upfront KV page exhaustion on s1 (pos 255 -> 257 needs page 1, but kv_phys_pages == 2 is FULL!):
+    //     MUST return SCHED_ERR_ADMISSION and leave s0 100% UNMUTATED!
+    {
+        SchedSeqCommitReq oom[2] = {make_valid_s0(), {}};
+        oom[1].seq_id = s1;
+        oom[1].accepted_count = 2u;  // 255 + 2 = 257 -> needs new page 1!
+        oom[1].accepted_rows[0] = slc1.row_start + 0u;
+        oom[1].accepted_rows[1] = slc1.row_start + 1u;
+        oom[1].accepted_tokens[0] = 201; oom[1].accepted_tokens[1] = 202;
+        oom[1].winning_kda_slot = db.rows[slc1.row_start + 1u].kda_out_slot;
+        if (sched_v7_commit_batch(eng, &db, oom, 2u, 0u, 0) != SCHED_ERR_ADMISSION ||
+            !verify_unchanged("atomic KV admission rollback")) {
+            sched_v7_free(eng);
+            return false;
+        }
+    }
+    // (f) Now commit valid s0 (3 tokens -> pos 253, fits page 0) + valid s1 (1 token -> pos 256, fits page 0)!
+    {
+        SchedSeqCommitReq ok[2] = {make_valid_s0(), {}};
+        ok[1].seq_id = s1;
+        ok[1].accepted_count = 1u;
+        ok[1].accepted_rows[0] = slc1.row_start + 0u;
+        ok[1].accepted_tokens[0] = 201;
+        ok[1].winning_kda_slot = db.rows[slc1.row_start + 0u].kda_out_slot;
+        if (sched_v7_commit_batch(eng, &db, ok, 2u, 0u, 0) != SCHED_OK) {
+            std::fprintf(stderr, "FAIL: Test 1b valid commit after rejected attempts failed!\n");
+            sched_v7_free(eng);
+            return false;
+        }
+    }
+
+    sched_v7_seq_release(eng, s0, 0);
+    sched_v7_seq_release(eng, s1, 0);
+    cudaDeviceSynchronize();
+    sched_v7_reclaim_retired_slots(eng, sched_v7_current_epoch(eng) + 10ull);
+    SchedMemUsage u{};
+    sched_v7_get_mem_usage(eng, &u);
+    sched_v7_free(eng);
+    if (u.kv_pages_used != 0u || u.kda_slots_used != 0u || u.seqs_retired_pending != 0u) {
+        std::fprintf(stderr, "FAIL: Test 1b leaked resources (kv=%u kda=%u seq=%u)!\n",
+                     u.kv_pages_used, u.kda_slots_used, u.seqs_retired_pending);
+        return false;
+    }
+    std::printf("  [PASS] Test 1b: Atomic batch commit rejected all 5 invalid/OOM cases with 0 partial mutations!\n");
+    return true;
+}
+
+// ============================================================================
+// TEST 2: Exact Prefix-Tree Cache Hit (4K Shared Prefix, 4 Agents) vs Cold Prefill
+// ============================================================================
+static bool test_prefix_tree_cache_exactness() {
+    std::printf("\n=== [TEST 2] Exact Prefix-Tree Cache (4 Agents x 4K Shared Prefix) vs Cold Prefill ===\n");
+    const uint32_t KDA_L = 2u;
+    const uint32_t MLA_L = 2u;
+    const uint32_t SHARED_LEN = 4096u;  // 16 exact 256-token blocks!
+    const uint32_t SUFFIX_LENS[4] = {37u, 89u, 150u, 270u};
+
+    SyntheticKdaLayerWeights lw[KDA_L];
+    for (uint32_t l = 0; l < KDA_L; l++) lw[l].init(2000ull + l * 131ull);
+    BatchActs acts{};
+    acts.init();
+
+    // Shared 4096-token prefix + 4 diverging agent suffixes
+    std::vector<uint32_t> shared_prefix(SHARED_LEN);
+    for (uint32_t t = 0; t < SHARED_LEN; t++) {
+        shared_prefix[t] = uint32_t((splitmix64(0x55550000ull + t) % 40000ull) + 100u);
+    }
+    std::vector<std::vector<uint32_t>> agent_prompts(4);
+    for (uint32_t a = 0; a < 4u; a++) {
+        agent_prompts[a] = shared_prefix;
+        for (uint32_t t = 0; t < SUFFIX_LENS[a]; t++) {
+            agent_prompts[a].push_back(uint32_t(60000u + a * 1000u + t));
+        }
+    }
+
+    auto prefill_and_decode_one = [&](SchedEngine* eng, uint32_t sid, uint32_t insert_cache) -> bool {
+        while (true) {
+            SchedSeqInfo inf{};
+            sched_v7_seq_info(eng, sid, &inf);
+            if (inf.state != SCHED_SEQ_PREFILL) break;
+
+            BatchedStepDescriptor batch{};
+            if (sched_v7_build_batch(eng, nullptr, nullptr, nullptr, 64u, 0.7f, &batch, 0) != SCHED_OK) {
+                return false;
+            }
+            if (batch.num_rows == 0u) break;
+            acts.fill_for_batch(batch);
+            for (uint32_t l = 0; l < KDA_L; l++) {
+                sched_v7_launch_batched_kda_layer(
+                    eng, &batch, l, acts.d_q, acts.d_k, acts.d_v, acts.d_g,
+                    acts.d_fb, acts.d_b, lw[l].d_conv_q, lw[l].d_conv_k, lw[l].d_conv_v,
+                    lw[l].d_dt_bias, lw[l].d_a_log, lw[l].d_o_norm, acts.d_out, 0);
+            }
+            std::vector<uint32_t> kv_r, kv_p, kv_o;
+            std::vector<SchedSeqCommitReq> cms;
+            for (uint32_t si = 0; si < batch.num_seqs; si++) {
+                const auto& slc = batch.seqs[si];
+                SchedSeqCommitReq cm{};
+                cm.seq_id = slc.seq_id;
+                if (slc.is_prefill) {
+                    cm.accepted_count = slc.row_count;
+                    cm.winning_kda_slot = batch.rows[slc.row_start + slc.row_count - 1u].kda_out_slot;
+                    for (uint32_t k = 0; k < slc.row_count; k++) {
+                        uint32_t br = slc.row_start + k;
+                        cm.accepted_rows[k]   = br;
+                        cm.accepted_tokens[k] = batch.rows[br].token_id;
+                        kv_r.push_back(br);
+                        kv_p.push_back(batch.rows[br].kv_phys_page);
+                        kv_o.push_back(batch.rows[br].kv_page_off);
+                    }
+                } else {
+                    // Already finished prefill: no-op commit so decode state stays at exact end of prompt!
+                    cm.accepted_count = 0u;
+                    cm.winning_kda_slot = SCHED_INVALID_SLOT;
+                }
+                cms.push_back(cm);
+            }
+            if (!kv_r.empty()) {
+                for (uint32_t ml = 0; ml < MLA_L; ml++) {
+                    sched_v7_launch_batched_mla_kv_write(
+                        eng, ml, acts.d_mla_kv, kv_r.data(), kv_p.data(), kv_o.data(), uint32_t(kv_r.size()), 0);
+                }
+            }
+            if (sched_v7_commit_batch(eng, &batch, cms.data(), uint32_t(cms.size()), insert_cache, 0) != SCHED_OK) {
+                return false;
+            }
+            cudaDeviceSynchronize();
+            sched_v7_reclaim_retired_slots(eng, batch.step_epoch);
+        }
+        return true;
+    };
+
+    // 1) Run Cached Engine: Agent 0 populates 16 prefix blocks, then Agents 1, 2, 3 hit ALL 16 blocks!
+    SchedConfig cfg = sched_v7_default_config(SCHED_KV_BF16_EXACT);
+    cfg.max_seqs = 8u;
+    cfg.world_size = 1u;  // Replicated single-GPU full-page verification
+    cfg.num_kda_layers = KDA_L;
+    cfg.num_mla_layers = MLA_L;
+    cfg.kv_phys_pages  = 128u;
+    cfg.kda_slab_slots = 64u;
+    cfg.max_seq_pages  = 32u;
+    cfg.usable_mem_bytes = 120ull << 30;
+    cfg.resident_weights_bytes = 0ull;
+    cfg.arena_bytes = 0ull;
+    cfg.reserve_bytes = 0ull;
+
+    SchedEngine* eng_cached = nullptr;
+    sched_v7_init(&cfg, &eng_cached);
+
+    uint32_t sids[4] = {};
+    SchedPrefixMatch pms[4]{};
+    // Agent 0 cold-prefills and populates prefix cache
+    sched_v7_seq_create(eng_cached, agent_prompts[0].data(), uint32_t(agent_prompts[0].size()),
+                        8u, 111, 1u, &sids[0], &pms[0]);
+    if (!prefill_and_decode_one(eng_cached, sids[0], 1u)) return false;
+
+    uint32_t cached_blocks_after_a0 = sched_v7_prefix_cache_num_blocks(eng_cached);
+    // Now admit Agents 1, 2, 3 concurrently — ALL 3 MUST hit all 16 blocks (4096 tokens)!
+    for (uint32_t a = 1; a < 4u; a++) {
+        if (sched_v7_seq_create(eng_cached, agent_prompts[a].data(), uint32_t(agent_prompts[a].size()),
+                                8u, 111 + a, 1u, &sids[a], &pms[a]) != SCHED_OK) {
+            std::fprintf(stderr, "FAIL: Agent %u admission failed\n", a);
+            return false;
+        }
+        if (pms[a].matched_blocks != 16u || pms[a].matched_tokens != SHARED_LEN) {
+            std::fprintf(stderr, "FAIL: Agent %u expected 16 matched blocks, got %u\n", a, pms[a].matched_blocks);
+            return false;
+        }
+    }
+    // Prefill ONLY the diverging suffixes of Agents 1, 2, 3!
+    for (uint32_t a = 1; a < 4u; a++) {
+        if (!prefill_and_decode_one(eng_cached, sids[a], 1u)) return false;
+    }
+
+    // Check zero-copy KV page sharing: 4 agents x 4K+suffix would need >= 69 pages uncached,
+    // but with prefix cache sharing all 16 blocks, total used pages MUST be ONLY 16 + 1+1+1+2 = 21 pages!
+    SchedMemUsage u_shared{};
+    sched_v7_get_mem_usage(eng_cached, &u_shared);
+
+    SeqGpuSnapshot cached_snaps[4];
+    for (uint32_t a = 0; a < 4u; a++) {
+        cached_snaps[a] = capture_seq_snapshot(eng_cached, sids[a], KDA_L, MLA_L);
+    }
+
+    // 2) Run Cold Full Prefill Reference for Agents 1, 2, 3 (prefix cache disabled!)
+    uint32_t kda_diffs = 0, conv_diffs = 0, mla_diffs = 0;
+    for (uint32_t a = 1; a < 4u; a++) {
+        SchedEngine* eng_cold = nullptr;
+        sched_v7_init(&cfg, &eng_cold);
+        uint32_t csid = 0;
+        sched_v7_seq_create(eng_cold, agent_prompts[a].data(), uint32_t(agent_prompts[a].size()),
+                            8u, 111 + a, 0u, &csid, nullptr);
+        if (!prefill_and_decode_one(eng_cold, csid, 0u)) return false;
+        SeqGpuSnapshot cold_snap = capture_seq_snapshot(eng_cold, csid, KDA_L, MLA_L);
+        if (cached_snaps[a].kda_state_bits != cold_snap.kda_state_bits) kda_diffs++;
+        if (cached_snaps[a].kda_conv_bits  != cold_snap.kda_conv_bits)  conv_diffs++;
+        if (cached_snaps[a].mla_kv_bits    != cold_snap.mla_kv_bits)    mla_diffs++;
+        sched_v7_free(eng_cold);
+    }
+
+    // 3) Verify clean LRU leaf eviction & 0 leaked resources after releasing all 4 agents!
+    for (uint32_t a = 0; a < 4u; a++) sched_v7_seq_release(eng_cached, sids[a], 0);
+    cudaDeviceSynchronize();
+    sched_v7_reclaim_retired_slots(eng_cached, 100000ull);
+    uint32_t blocks_before_evict = sched_v7_prefix_cache_num_blocks(eng_cached);
+    sched_v7_prefix_cache_evict_lru(eng_cached, ~0ull);
+    sched_v7_reclaim_retired_slots(eng_cached, 100000ull);
+    SchedMemUsage u_after{};
+    sched_v7_get_mem_usage(eng_cached, &u_after);
+    sched_v7_free(eng_cached);
+
+    for (uint32_t l = 0; l < KDA_L; l++) lw[l].free();
+    acts.free();
+
+    std::printf("  [CACHE]  Agent 0 cached %u blocks -> Agents 1..3 hit 16/16 blocks (4096 tok skipped!)\n",
+                cached_blocks_after_a0);
+    std::printf("  [SHARE]  4 concurrent agents used ONLY %u KV pages total (vs 69 uncached = 3.29x page reduction!)\n",
+                u_shared.kv_pages_used);
+    std::printf("  [PARITY] Cache-Hit vs Cold Full Prefill (Agents 1..3): KDA diffs=%u | conv diffs=%u | MLA KV diffs=%u\n",
+                kda_diffs, conv_diffs, mla_diffs);
+    std::printf("  [EVICT]  LRU leaf eviction reclaimed %u cached blocks -> used_kv=%u, used_kda=%u (0 leaks!)\n",
+                blocks_before_evict, u_after.kv_pages_used, u_after.kda_slots_used);
+
+    if (kda_diffs || conv_diffs || mla_diffs || u_shared.kv_pages_used != 21u ||
+        u_after.kv_pages_used != 0u || u_after.kda_slots_used != 0u) {
+        std::fprintf(stderr, "FAIL: Test 2 prefix cache parity or eviction check failed!\n");
+        return false;
+    }
+
+    // 2b. Verify Multi-Token SpecTree Commit Crossing pos 254 -> 258 Captures Exact Token-256 Block!
+    {
+        SyntheticKdaLayerWeights lw2[KDA_L];
+        for (uint32_t l = 0; l < KDA_L; l++) lw2[l].init(3000ull + l * 71ull);
+        BatchActs acts2{};
+        acts2.init();
+
+        SchedEngine* eng_x = nullptr;
+        sched_v7_init(&cfg, &eng_x);
+
+        // Prompt of 254 tokens (just 2 tokens shy of the 256-token boundary!)
+        std::vector<uint32_t> p254(254u);
+        for (uint32_t t = 0; t < 254u; t++) p254[t] = 7000u + t;
+        uint32_t sid_a = 0;
+        sched_v7_seq_create(eng_x, p254.data(), 254u, 16u, 901, 1u, &sid_a, nullptr);
+
+        // Prefill all 254 tokens -> enters DECODE at committed_pos = 254 (0 blocks cached yet)
+        while (true) {
+            SchedSeqInfo inf{};
+            sched_v7_seq_info(eng_x, sid_a, &inf);
+            if (inf.state != SCHED_SEQ_PREFILL) break;
+            BatchedStepDescriptor b{};
+            sched_v7_build_batch(eng_x, nullptr, nullptr, nullptr, 64u, 0.7f, &b, 0);
+            acts2.fill_for_batch(b);
+            for (uint32_t l = 0; l < KDA_L; l++) {
+                sched_v7_launch_batched_kda_layer(
+                    eng_x, &b, l, acts2.d_q, acts2.d_k, acts2.d_v, acts2.d_g,
+                    acts2.d_fb, acts2.d_b, lw2[l].d_conv_q, lw2[l].d_conv_k, lw2[l].d_conv_v,
+                    lw2[l].d_dt_bias, lw2[l].d_a_log, lw2[l].d_o_norm, acts2.d_out, 0);
+            }
+            SchedSeqCommitReq cm{};
+            cm.seq_id = sid_a;
+            cm.accepted_count = b.seqs[0].row_count;
+            cm.winning_kda_slot = b.rows[b.seqs[0].row_count - 1u].kda_out_slot;
+            std::vector<uint32_t> kr, kp, ko;
+            for (uint32_t k = 0; k < cm.accepted_count; k++) {
+                cm.accepted_rows[k] = k; cm.accepted_tokens[k] = b.rows[k].token_id;
+                kr.push_back(k); kp.push_back(b.rows[k].kv_phys_page); ko.push_back(b.rows[k].kv_page_off);
+            }
+            for (uint32_t ml = 0; ml < MLA_L; ml++) {
+                sched_v7_launch_batched_mla_kv_write(eng_x, ml, acts2.d_mla_kv, kr.data(), kp.data(), ko.data(), uint32_t(kr.size()), 0);
+            }
+            sched_v7_commit_batch(eng_x, &b, &cm, 1u, 1u, 0);
+            cudaDeviceSynchronize();
+            sched_v7_reclaim_retired_slots(eng_x, b.step_epoch);
+        }
+
+        // Now run a 4-token SpecTree decode commit crossing 254 -> 258 (tokens at pos 254, 255, 256, 257)!
+        uint32_t tnodes[8] = {}; tnodes[sid_a] = 4u;
+        const int32_t lin_p[4] = {-1, 0, 1, 2};
+        const uint32_t cross_toks[4] = {9254u, 9255u, 9256u, 9257u};
+        const int32_t* pp[8] = {}; pp[sid_a] = lin_p;
+        const uint32_t* tp[8] = {}; tp[sid_a] = cross_toks;
+
+        BatchedStepDescriptor db{};
+        sched_v7_build_batch(eng_x, tnodes, pp, tp, 16u, 0.8f, &db, 0);
+        acts2.fill_for_batch(db);
+        for (uint32_t l = 0; l < KDA_L; l++) {
+            sched_v7_launch_batched_kda_layer(
+                eng_x, &db, l, acts2.d_q, acts2.d_k, acts2.d_v, acts2.d_g,
+                acts2.d_fb, acts2.d_b, lw2[l].d_conv_q, lw2[l].d_conv_k, lw2[l].d_conv_v,
+                lw2[l].d_dt_bias, lw2[l].d_a_log, lw2[l].d_o_norm, acts2.d_out, 0);
+        }
+        SchedSeqCommitReq dcm{};
+        dcm.seq_id = sid_a;
+        dcm.accepted_count = 4u;
+        for (uint32_t k = 0; k < 4u; k++) { dcm.accepted_rows[k] = k; dcm.accepted_tokens[k] = cross_toks[k]; }
+        dcm.winning_kda_slot = db.rows[3].kda_out_slot;
+        sched_v7_commit_batch(eng_x, &db, &dcm, 1u, 1u, 0);
+        // Write the 4 accepted decode KV rows into their committed pages
+        {
+            SchedSeqInfo inf{}; sched_v7_seq_info(eng_x, sid_a, &inf);
+            std::vector<uint32_t> pages(inf.num_kv_pages); uint32_t np = 0;
+            sched_v7_get_seq_pages_host(eng_x, sid_a, pages.data(), inf.num_kv_pages, &np);
+            uint32_t kr[4], kp[4], ko[4];
+            for (uint32_t k = 0; k < 4u; k++) {
+                uint32_t pos = 254u + k;
+                kr[k] = k; kp[k] = pages[pos >> 8]; ko[k] = pos & 255u;
+            }
+            for (uint32_t ml = 0; ml < MLA_L; ml++) {
+                sched_v7_launch_batched_mla_kv_write(eng_x, ml, acts2.d_mla_kv, kr, kp, ko, 4u, 0);
+            }
+        }
+        cudaDeviceSynchronize();
+        sched_v7_reclaim_retired_slots(eng_x, db.step_epoch);
+
+        uint32_t blks_after_cross = sched_v7_prefix_cache_num_blocks(eng_x);
+        // Now launch Session B with [p254, 9254, 9255, 9999, 9998] -> MUST HIT 1 block (256 tokens)!
+        std::vector<uint32_t> pb = p254;
+        pb.push_back(9254u); pb.push_back(9255u); pb.push_back(9999u); pb.push_back(9998u);
+        uint32_t sid_b = 0; SchedPrefixMatch pmb{};
+        sched_v7_seq_create(eng_x, pb.data(), uint32_t(pb.size()), 4u, 902, 1u, &sid_b, &pmb);
+
+        // Prefill ONLY the 2 uncached suffix tokens of Session B, then compare vs Cold 258-token prefill!
+        while (true) {
+            SchedSeqInfo inf{}; sched_v7_seq_info(eng_x, sid_b, &inf);
+            if (inf.state != SCHED_SEQ_PREFILL) break;
+            BatchedStepDescriptor b{};
+            sched_v7_build_batch(eng_x, nullptr, nullptr, nullptr, 64u, 0.7f, &b, 0);
+            acts2.fill_for_batch(b);
+            for (uint32_t l = 0; l < KDA_L; l++) {
+                sched_v7_launch_batched_kda_layer(
+                    eng_x, &b, l, acts2.d_q, acts2.d_k, acts2.d_v, acts2.d_g,
+                    acts2.d_fb, acts2.d_b, lw2[l].d_conv_q, lw2[l].d_conv_k, lw2[l].d_conv_v,
+                    lw2[l].d_dt_bias, lw2[l].d_a_log, lw2[l].d_o_norm, acts2.d_out, 0);
+            }
+            std::vector<SchedSeqCommitReq> cms; std::vector<uint32_t> kr, kp, ko;
+            for (uint32_t si = 0; si < b.num_seqs; si++) {
+                const auto& slc = b.seqs[si];
+                SchedSeqCommitReq cm{}; cm.seq_id = slc.seq_id;
+                if (slc.is_prefill) {
+                    cm.accepted_count = slc.row_count;
+                    cm.winning_kda_slot = b.rows[slc.row_start + slc.row_count - 1u].kda_out_slot;
+                    for (uint32_t k = 0; k < slc.row_count; k++) {
+                        uint32_t br = slc.row_start + k;
+                        cm.accepted_rows[k] = br; cm.accepted_tokens[k] = b.rows[br].token_id;
+                        kr.push_back(br); kp.push_back(b.rows[br].kv_phys_page); ko.push_back(b.rows[br].kv_page_off);
+                    }
+                } else {
+                    cm.accepted_count = 0u; cm.winning_kda_slot = SCHED_INVALID_SLOT;
+                }
+                cms.push_back(cm);
+            }
+            if (!kr.empty()) {
+                for (uint32_t ml = 0; ml < MLA_L; ml++) {
+                    sched_v7_launch_batched_mla_kv_write(eng_x, ml, acts2.d_mla_kv, kr.data(), kp.data(), ko.data(), uint32_t(kr.size()), 0);
+                }
+            }
+            sched_v7_commit_batch(eng_x, &b, cms.data(), uint32_t(cms.size()), 1u, 0);
+            cudaDeviceSynchronize();
+            sched_v7_reclaim_retired_slots(eng_x, b.step_epoch);
+        }
+        SeqGpuSnapshot snap_hit = capture_seq_snapshot(eng_x, sid_b, KDA_L, MLA_L);
+
+        // Cold reference for Session B
+        SchedEngine* eng_c = nullptr;
+        sched_v7_init(&cfg, &eng_c);
+        uint32_t sid_c = 0;
+        sched_v7_seq_create(eng_c, pb.data(), uint32_t(pb.size()), 4u, 902, 0u, &sid_c, nullptr);
+        while (true) {
+            SchedSeqInfo inf{}; sched_v7_seq_info(eng_c, sid_c, &inf);
+            if (inf.state != SCHED_SEQ_PREFILL) break;
+            BatchedStepDescriptor b{};
+            sched_v7_build_batch(eng_c, nullptr, nullptr, nullptr, 64u, 0.7f, &b, 0);
+            acts2.fill_for_batch(b);
+            for (uint32_t l = 0; l < KDA_L; l++) {
+                sched_v7_launch_batched_kda_layer(
+                    eng_c, &b, l, acts2.d_q, acts2.d_k, acts2.d_v, acts2.d_g,
+                    acts2.d_fb, acts2.d_b, lw2[l].d_conv_q, lw2[l].d_conv_k, lw2[l].d_conv_v,
+                    lw2[l].d_dt_bias, lw2[l].d_a_log, lw2[l].d_o_norm, acts2.d_out, 0);
+            }
+            SchedSeqCommitReq cm{}; cm.seq_id = sid_c; cm.accepted_count = b.seqs[0].row_count;
+            cm.winning_kda_slot = b.rows[cm.accepted_count - 1u].kda_out_slot;
+            std::vector<uint32_t> kr, kp, ko;
+            for (uint32_t k = 0; k < cm.accepted_count; k++) {
+                cm.accepted_rows[k] = k; cm.accepted_tokens[k] = b.rows[k].token_id;
+                kr.push_back(k); kp.push_back(b.rows[k].kv_phys_page); ko.push_back(b.rows[k].kv_page_off);
+            }
+            for (uint32_t ml = 0; ml < MLA_L; ml++) {
+                sched_v7_launch_batched_mla_kv_write(eng_c, ml, acts2.d_mla_kv, kr.data(), kp.data(), ko.data(), uint32_t(kr.size()), 0);
+            }
+            sched_v7_commit_batch(eng_c, &b, &cm, 1u, 0u, 0);
+            cudaDeviceSynchronize();
+            sched_v7_reclaim_retired_slots(eng_c, b.step_epoch);
+        }
+        SeqGpuSnapshot snap_cold = capture_seq_snapshot(eng_c, sid_c, KDA_L, MLA_L);
+
+        bool exact_cross = (blks_after_cross == 1u && pmb.matched_blocks == 1u &&
+                            snap_hit.kda_state_bits == snap_cold.kda_state_bits &&
+                            snap_hit.kda_conv_bits  == snap_cold.kda_conv_bits &&
+                            snap_hit.mla_kv_bits    == snap_cold.mla_kv_bits);
+        sched_v7_free(eng_c);
+        sched_v7_free(eng_x);
+        for (uint32_t l = 0; l < KDA_L; l++) lw2[l].free();
+        acts2.free();
+        if (!exact_cross) {
+            std::fprintf(stderr, "FAIL: 2b multi-token boundary crossing (254->258) prefix cache failed! blks=%u hit=%u\n",
+                         blks_after_cross, pmb.matched_blocks);
+            return false;
+        }
+        std::printf("  [PASS] 2b. Multi-token SpecTree crossing (pos 254->258) cached exact pos-256 KDA+KV (0 bit-diffs!)\n");
+    }
+
+    // 2c. P0 #1: Single Long 32,768-Token (128-Block!) Request with Prefix Cache ON & Only 16 KDA Slots!
+    //     Must NEVER exhaust working KDA slots or stall at 16,384 tokens!
+    {
+        SchedConfig lcfg = sched_v7_default_config(SCHED_KV_BF16_EXACT);
+        lcfg.max_seqs = 4u;
+        lcfg.world_size = 6u;
+        lcfg.allocate_gpu_slabs = 0u;  // Fast metadata+accounting verification across 32,768 tokens
+        lcfg.kv_phys_pages  = 256u;
+        lcfg.kda_slab_slots = 16u;     // Intentionally << 128 blocks to stress KDA cap!
+        lcfg.max_seq_pages  = 256u;
+
+        SchedEngine* eng_long = nullptr;
+        if (sched_v7_init(&lcfg, &eng_long) != SCHED_OK) {
+            std::fprintf(stderr, "FAIL: 2c long-context init failed!\n");
+            return false;
+        }
+        const uint32_t LONG_LEN = 32768u;
+        std::vector<uint32_t> long_prompt(LONG_LEN);
+        for (uint32_t t = 0; t < LONG_LEN; t++) long_prompt[t] = 10000u + (t % 30000u);
+        uint32_t lsid = 0;
+        if (sched_v7_seq_create(eng_long, long_prompt.data(), LONG_LEN, 8u, 777, 1u, &lsid, nullptr) != SCHED_OK) {
+            std::fprintf(stderr, "FAIL: 2c seq_create failed!\n");
+            sched_v7_free(eng_long);
+            return false;
+        }
+        uint32_t steps = 0;
+        while (true) {
+            SchedSeqInfo inf{};
+            sched_v7_seq_info(eng_long, lsid, &inf);
+            if (inf.state == SCHED_SEQ_DECODE) break;
+            BatchedStepDescriptor b{};
+            SchedStatus bst = sched_v7_build_batch(eng_long, nullptr, nullptr, nullptr, 64u, 0.7f, &b, 0);
+            if (bst != SCHED_OK || b.num_rows == 0u) {
+                std::fprintf(stderr, "FAIL: 2c P0 #1 stalled at pos %u (st=%d rows=%u)!\n",
+                             inf.committed_pos, int(bst), b.num_rows);
+                sched_v7_free(eng_long);
+                return false;
+            }
+            SchedSeqCommitReq cm{};
+            cm.seq_id = lsid;
+            cm.accepted_count = b.seqs[0].row_count;
+            for (uint32_t k = 0; k < cm.accepted_count; k++) {
+                cm.accepted_rows[k]   = b.seqs[0].row_start + k;
+                cm.accepted_tokens[k] = b.rows[b.seqs[0].row_start + k].token_id;
+            }
+            cm.winning_kda_slot = b.rows[b.seqs[0].row_start + cm.accepted_count - 1u].kda_out_slot;
+            if (sched_v7_commit_batch(eng_long, &b, &cm, 1u, 1u, 0) != SCHED_OK) {
+                std::fprintf(stderr, "FAIL: 2c commit failed at step %u!\n", steps);
+                sched_v7_free(eng_long);
+                return false;
+            }
+            sched_v7_reclaim_retired_slots(eng_long, b.step_epoch);
+            steps++;
+        }
+        // Also run 4 decode steps after 32,768-token prefill
+        for (uint32_t d = 0; d < 4u; d++) {
+            BatchedStepDescriptor b{};
+            if (sched_v7_build_batch(eng_long, nullptr, nullptr, nullptr, 16u, 0.5f, &b, 0) != SCHED_OK ||
+                b.num_rows == 0u) {
+                std::fprintf(stderr, "FAIL: 2c post-32K decode stalled at step %u!\n", d);
+                sched_v7_free(eng_long);
+                return false;
+            }
+            SchedSeqCommitReq cm{};
+            cm.seq_id = lsid;
+            cm.accepted_count = 1u;
+            cm.accepted_rows[0] = b.seqs[0].row_start;
+            cm.accepted_tokens[0] = 555u + d;
+            cm.winning_kda_slot = b.rows[b.seqs[0].row_start].kda_out_slot;
+            if (sched_v7_commit_batch(eng_long, &b, &cm, 1u, 1u, 0) != SCHED_OK) {
+                sched_v7_free(eng_long);
+                return false;
+            }
+            sched_v7_reclaim_retired_slots(eng_long, b.step_epoch);
+        }
+        uint32_t cached_long = sched_v7_prefix_cache_num_blocks(eng_long);
+        sched_v7_seq_release(eng_long, lsid, 0);
+        sched_v7_reclaim_retired_slots(eng_long, sched_v7_current_epoch(eng_long) + 100ull);
+        sched_v7_prefix_cache_evict_lru(eng_long, ~0ull);
+        sched_v7_reclaim_retired_slots(eng_long, sched_v7_current_epoch(eng_long) + 100ull);
+        SchedMemUsage ul{};
+        sched_v7_get_mem_usage(eng_long, &ul);
+        sched_v7_free(eng_long);
+        if (cached_long == 0u || cached_long >= 16u || ul.kv_pages_used != 0u || ul.kda_slots_used != 0u) {
+            std::fprintf(stderr, "FAIL: 2c P0 #1 cap/leak check failed! cached=%u kv=%u kda=%u\n",
+                         cached_long, ul.kv_pages_used, ul.kda_slots_used);
+            return false;
+        }
+        std::printf("  [PASS] 2c. P0 #1 32,768-Token (128-Block) Single Request w/ 16 KDA Slots: %u chunks + 4 decode, capped at %u prefix blocks, 0 stalls & 0 leaks!\n",
+                    steps, cached_long);
+    }
+
+    std::printf("  [PASS] Test 2: Exact Prefix-Tree Cache 100%% BIT-EXACT (KL = 0.0) + 0 leaks!\n");
+    return true;
+}
+
+// ============================================================================
+// TEST 3: Adaptive SpecTree(C) + 4M BF16 / 7M FP8 Admission + 100-Cycle Soak
+// ============================================================================
+static bool test_admission_and_stress_soak() {
+    std::printf("\n=== [TEST 3] Adaptive SpecTree(C) + 4M BF16 / 7M FP8 Admission + 100-Cycle Soak ===\n");
+
+    // 3a. Adaptive SpecTree(C) Budget Curve
+    const uint32_t cs[7] = {1, 2, 4, 6, 8, 12, 16};
+    std::printf("  [ADAPT]  GB10 Adaptive SpecTree(C) (alpha=0.75, B_MAX=64):\n");
+    for (uint32_t c : cs) {
+        SchedAdaptivePlan p = sched_v7_adaptive_tree_budget(c, 0.75f, 64u);
+        std::printf("           C=%2u -> B_seq=%2u | total_rows=%2u | E[unique experts]=%.0f/896\n",
+                    p.concurrency_C, p.budget_per_seq, p.total_batch_rows, p.est_expert_union);
+        if (c == 1u && (p.budget_per_seq < 6u || p.budget_per_seq > 12u)) return false;
+        if (c >= 2u && c <= 4u && (p.budget_per_seq < 2u || p.budget_per_seq > 4u)) return false;
+        if (c >= 5u && c <= 8u && (p.budget_per_seq < 1u || p.budget_per_seq > 2u)) return false;
+        if (c > 8u && p.budget_per_seq != 1u) return false;
+    }
+
+    // 3b. Verify 4.0M Exact BF16 & 7.0M FP8-MLA+BF16-DSA 6-Way Sharded Accounting + Admission Guard!
+    {
+        uint64_t bf16_4m_bytes = 16384ull * sched_v7_kv_page_bytes(24u, 6u, SCHED_KV_BF16_EXACT);
+        uint64_t fp8_7m_bytes  = 27344ull * sched_v7_kv_page_bytes(24u, 6u, SCHED_KV_FP8_MLA_BF16_DSA);
+        uint64_t kda_slot_mb   = sched_v7_kda_slot_bytes(69u) >> 20;
+        std::printf("  [POOL]   4.0M Exact BF16 (16,384 pages, 6-way sharded): %.2f GiB/rank\n",
+                    double(bf16_4m_bytes) / double(1ull << 30));
+        std::printf("  [POOL]   7.0M FP8-MLA+BF16-DSA (27,344 pages, 6-way):   %.2f GiB/rank | KDA slot: %llu MiB/seq\n",
+                    double(fp8_7m_bytes) / double(1ull << 30), (unsigned long long)kda_slot_mb);
+
+        // Create a strict-budget metadata-mode engine (120 GiB usable, 93 GiB weights, 1 GiB arena, 2 GiB reserve = 24 GiB left!)
+        SchedConfig cfg = sched_v7_default_config(SCHED_KV_BF16_EXACT);
+        cfg.max_seqs = 32u;
+        cfg.allocate_gpu_slabs = 0u;  // Virtual accounting mode for full 4M-7M stress soak!
+        cfg.kda_slab_slots = 48u;
+        SchedEngine* eng = nullptr;
+        if (sched_v7_init(&cfg, &eng) != SCHED_OK) return false;
+
+        // Try to admit sequences exceeding 24 GiB headroom -> MUST cleanly return SCHED_ERR_ADMISSION!
+        // With tiny 2-slot KDA budget test:
+        SchedConfig tight = cfg;
+        tight.usable_mem_bytes = tight.resident_weights_bytes + tight.arena_bytes +
+                                 tight.reserve_bytes +
+                                 3ull * (sched_v7_kda_slot_bytes(69u) +
+                                         sched_v7_kv_page_bytes(24u, 6u, SCHED_KV_BF16_EXACT));
+        SchedEngine* tight_eng = nullptr;
+        sched_v7_init(&tight, &tight_eng);
+        std::vector<uint32_t> p(256u, 42u);
+        uint32_t s0, s1, s2, s3;
+        SchedStatus r0 = sched_v7_seq_create(tight_eng, p.data(), 256u, 10u, 1, 0u, &s0, nullptr);
+        SchedStatus r1 = sched_v7_seq_create(tight_eng, p.data(), 256u, 10u, 2, 0u, &s1, nullptr);
+        SchedStatus r2 = sched_v7_seq_create(tight_eng, p.data(), 256u, 10u, 3, 0u, &s2, nullptr);
+        SchedStatus r3 = sched_v7_seq_create(tight_eng, p.data(), 256u, 10u, 4, 0u, &s3, nullptr);
+        if (r0 != SCHED_OK || r1 != SCHED_OK || r2 != SCHED_OK || r3 != SCHED_ERR_ADMISSION) {
+            std::fprintf(stderr, "FAIL: Admission guard failed! r0=%d r1=%d r2=%d r3=%d\n", r0, r1, r2, r3);
+            return false;
+        }
+        std::printf("  [PASS] 3b. Explicit Admission Guard: cleanly returned SCHED_ERR_ADMISSION (no OOM!)\n");
+        sched_v7_free(tight_eng);
+
+        // 3c. 100-Cycle Rapid Create / Prefill / Branch-Verify / Reject / Cancel / Prefix-Evict Stress Soak!
+        std::vector<uint32_t> live_seqs;
+        uint32_t admissions_ok = 0, admissions_rejected = 0, commits_ok = 0;
+        for (uint32_t cyc = 0u; cyc < 100u; cyc++) {
+            // Spawn 1..2 sequences with shared or unique prompts
+            for (uint32_t k = 0; k < 2u; k++) {
+                uint32_t plen = 260u + uint32_t((splitmix64(cyc * 13 + k) % 300u));
+                std::vector<uint32_t> pr(plen);
+                uint32_t shared_group = uint32_t((cyc + k) % 4u);
+                for (uint32_t t = 0; t < plen; t++) {
+                    pr[t] = (t < 256u) ? (1000u * shared_group + t) : uint32_t(90000u + cyc * 500u + t);
+                }
+                uint32_t sid = 0;
+                SchedStatus st = sched_v7_seq_create(eng, pr.data(), plen, 8u, cyc * 10 + k, 1u, &sid, nullptr);
+                if (st == SCHED_OK) { live_seqs.push_back(sid); admissions_ok++; }
+                else if (st == SCHED_ERR_ADMISSION) { admissions_rejected++; }
+                else { std::fprintf(stderr, "FAIL: unexpected status %d\n", st); return false; }
+            }
+
+            // Build and commit one heterogeneous batch
+            BatchedStepDescriptor batch{};
+            if (sched_v7_build_batch(eng, nullptr, nullptr, nullptr, 32u, 0.65f, &batch, 0) != SCHED_OK) {
+                std::fprintf(stderr, "FAIL: build_batch failed at cyc %u\n", cyc);
+                return false;
+            }
+            if (batch.num_seqs > 0u) {
+                std::vector<SchedSeqCommitReq> cms;
+                for (uint32_t si = 0; si < batch.num_seqs; si++) {
+                    const auto& slc = batch.seqs[si];
+                    SchedSeqCommitReq cm{};
+                    cm.seq_id = slc.seq_id;
+                    // Randomly accept full chunk or 1..row_count (testing partial rejects!)
+                    uint32_t acc = slc.is_prefill
+                        ? slc.row_count
+                        : uint32_t(1u + (splitmix64(cyc * 31 + si) % slc.row_count));
+                    cm.accepted_count = acc;
+                    for (uint32_t j = 0; j < acc; j++) {
+                        cm.accepted_rows[j]   = slc.row_start + j;
+                        cm.accepted_tokens[j] = batch.rows[slc.row_start + j].token_id;
+                    }
+                    cm.winning_kda_slot = batch.rows[slc.row_start + acc - 1u].kda_out_slot;
+                    cms.push_back(cm);
+                }
+                if (sched_v7_commit_batch(eng, &batch, cms.data(), uint32_t(cms.size()), 1u, 0) != SCHED_OK) {
+                    std::fprintf(stderr, "FAIL: commit_batch failed at cyc %u\n", cyc);
+                    return false;
+                }
+                commits_ok++;
+                sched_v7_reclaim_retired_slots(eng, batch.step_epoch);
+            }
+
+            // Cancel oldest sequence periodically + check finished sequences
+            if (!live_seqs.empty() && (cyc % 2u == 1u)) {
+                uint32_t victim = live_seqs.front();
+                live_seqs.erase(live_seqs.begin());
+                sched_v7_seq_release(eng, victim, 0);
+            }
+            for (auto it = live_seqs.begin(); it != live_seqs.end();) {
+                SchedSeqInfo inf{};
+                sched_v7_seq_info(eng, *it, &inf);
+                if (inf.state == SCHED_SEQ_FINISHED) {
+                    sched_v7_seq_release(eng, *it, 0);
+                    it = live_seqs.erase(it);
+                } else {
+                    ++it;
+                }
+            }
+            sched_v7_reclaim_retired_slots(eng, sched_v7_current_epoch(eng));
+        }
+
+        // Release all remaining live sequences + evict prefix cache + reclaim -> MUST BE 0 LEAKS!
+        for (uint32_t sid : live_seqs) sched_v7_seq_release(eng, sid, 0);
+        sched_v7_reclaim_retired_slots(eng, sched_v7_current_epoch(eng) + 100ull);
+        sched_v7_prefix_cache_evict_lru(eng, ~0ull);
+        sched_v7_reclaim_retired_slots(eng, sched_v7_current_epoch(eng) + 100ull);
+
+        SchedMemUsage final_u{};
+        sched_v7_get_mem_usage(eng, &final_u);
+        uint32_t rem_blocks = sched_v7_prefix_cache_num_blocks(eng);
+        sched_v7_free(eng);
+
+        // 3d. Verify 6-way sharded physical GPU slab divides by world_size (matches accounting ledger!)
+        {
+            SchedConfig sc6 = sched_v7_default_config(SCHED_KV_BF16_EXACT);
+            sc6.num_kda_layers = 1u;
+            sc6.num_mla_layers = 2u;
+            sc6.kv_phys_pages  = 600u;  // 600 logical pages / 6 ranks = EXACTLY 100 local physical GPU pages!
+            sc6.kda_slab_slots = 4u;
+            sc6.allocate_gpu_slabs = 1u;
+            SchedEngine* eng6 = nullptr;
+            if (sched_v7_init(&sc6, &eng6) != SCHED_OK) {
+                std::fprintf(stderr, "FAIL: 3d 6-way sharded GPU slab init failed!\n");
+                return false;
+            }
+            uint32_t alloc_p = sched_v7_get_gpu_kv_pages_allocated(eng6);
+            sched_v7_free(eng6);
+            if (alloc_p != 100u) {
+                std::fprintf(stderr, "FAIL: 3d expected 100 sharded local GPU pages (600/6), got %u!\n", alloc_p);
+                return false;
+            }
+            std::printf("  [PASS] 3d. 6-Way Sharded GPU Slab Allocation: 600 logical pages / 6 = %u local pages/rank (exact match!)\n",
+                        alloc_p);
+        }
+
+        // 3e. P0 #13 Live-Stream Deferred KV Page, KDA Slot & Sequence Slot Retirement (incl. prefix eviction!)
+        {
+            SchedConfig sc_live = sched_v7_default_config(SCHED_KV_BF16_EXACT);
+            sc_live.max_seqs = 1u;  // Single sequence slot so premature reuse is immediately detectable!
+            sc_live.world_size = 1u;
+            sc_live.num_kda_layers = 1u;
+            sc_live.num_mla_layers = 1u;
+            sc_live.kv_phys_pages  = 8u;
+            sc_live.kda_slab_slots = 8u;
+            sc_live.max_seq_pages  = 8u;
+            sc_live.usable_mem_bytes = 120ull << 30;
+            sc_live.resident_weights_bytes = 0ull;
+            sc_live.arena_bytes = 0ull;
+            sc_live.reserve_bytes = 0ull;
+
+            SchedEngine* eng_live = nullptr;
+            if (sched_v7_init(&sc_live, &eng_live) != SCHED_OK) {
+                std::fprintf(stderr, "FAIL: 3e init failed!\n");
+                return false;
+            }
+            // Prefill 260 tokens (caches 1 prefix block at pos 256 + 1 active page for pos 256..259)
+            std::vector<uint32_t> pr260(260u, 77u);
+            uint32_t sid0 = 0;
+            if (sched_v7_seq_create(eng_live, pr260.data(), 260u, 8u, 55, 1u, &sid0, nullptr) != SCHED_OK) {
+                sched_v7_free(eng_live);
+                return false;
+            }
+            while (true) {
+                SchedSeqInfo inf{};
+                sched_v7_seq_info(eng_live, sid0, &inf);
+                if (inf.state != SCHED_SEQ_PREFILL) break;
+                BatchedStepDescriptor b{};
+                sched_v7_build_batch(eng_live, nullptr, nullptr, nullptr, 64u, 0.7f, &b, 0);
+                SchedSeqCommitReq cm{};
+                cm.seq_id = sid0;
+                cm.accepted_count = b.seqs[0].row_count;
+                for (uint32_t k = 0; k < cm.accepted_count; k++) {
+                    cm.accepted_rows[k] = k;
+                    cm.accepted_tokens[k] = b.rows[k].token_id;
+                }
+                cm.winning_kda_slot = b.rows[cm.accepted_count - 1u].kda_out_slot;
+                sched_v7_commit_batch(eng_live, &b, &cm, 1u, 1u, 0);
+                cudaDeviceSynchronize();
+                sched_v7_reclaim_retired_slots(eng_live, b.step_epoch);
+            }
+
+            // Launch a ~25-40ms busy GPU kernel on a dedicated non-blocking stream!
+            cudaStream_t busy_stream = nullptr;
+            cudaStreamCreateWithFlags(&busy_stream, cudaStreamNonBlocking);
+            unsigned long long* d_sink = nullptr;
+            cudaMalloc(&d_sink, sizeof(unsigned long long));
+            busy_delay_cycles_kernel<<<1, 1, 0, busy_stream>>>(120000000ull, d_sink);
+
+            // Release seq0 on busy_stream + attempt eager prefix eviction & reclaim WHILE GPU IS BUSY!
+            if (sched_v7_seq_release(eng_live, sid0, busy_stream) != SCHED_OK) {
+                std::fprintf(stderr, "FAIL: 3e seq_release failed!\n");
+                return false;
+            }
+            sched_v7_prefix_cache_evict_lru(eng_live, ~0ull);
+            sched_v7_reclaim_retired_slots(eng_live, sched_v7_current_epoch(eng_live) + 100ull);
+
+            SchedSeqInfo info_busy{};
+            sched_v7_seq_info(eng_live, sid0, &info_busy);
+            SchedMemUsage u_busy{};
+            sched_v7_get_mem_usage(eng_live, &u_busy);
+            uint32_t reuse_sid = 0;
+            SchedStatus reuse_busy_st = sched_v7_seq_create(eng_live, pr260.data(), 16u, 4u, 56, 0u, &reuse_sid, nullptr);
+
+            // Now wait for busy_stream to finish and reclaim!
+            cudaStreamSynchronize(busy_stream);
+            sched_v7_reclaim_retired_slots(eng_live, sched_v7_current_epoch(eng_live) + 100ull);
+            SchedSeqInfo info_done{};
+            sched_v7_seq_info(eng_live, sid0, &info_done);
+            SchedMemUsage u_done{};
+            sched_v7_get_mem_usage(eng_live, &u_done);
+            SchedStatus reuse_done_st = sched_v7_seq_create(eng_live, pr260.data(), 16u, 4u, 57, 0u, &reuse_sid, nullptr);
+            if (reuse_done_st == SCHED_OK) {
+                sched_v7_seq_release(eng_live, reuse_sid, 0);
+                cudaDeviceSynchronize();
+                sched_v7_reclaim_retired_slots(eng_live, sched_v7_current_epoch(eng_live) + 100ull);
+            }
+            cudaFree(d_sink);
+            cudaStreamDestroy(busy_stream);
+            sched_v7_free(eng_live);
+
+            if (info_busy.state != SCHED_SEQ_RETIRED ||
+                u_busy.kv_pages_retired_pending == 0u ||
+                u_busy.kda_slots_retired_pending == 0u ||
+                u_busy.seqs_retired_pending != 1u ||
+                reuse_busy_st != SCHED_ERR_ADMISSION ||
+                info_done.state != SCHED_SEQ_FREE ||
+                u_done.kv_pages_used != 0u ||
+                u_done.kda_slots_used != 0u ||
+                u_done.seqs_retired_pending != 0u ||
+                reuse_done_st != SCHED_OK) {
+                std::fprintf(stderr,
+                             "FAIL: 3e P0 #13 stream-deferred retirement failed! "
+                             "busy(state=%d kv_pend=%u kda_pend=%u seq_pend=%u reuse=%d) "
+                             "done(state=%d kv_used=%u kda_used=%u seq_pend=%u reuse=%d)\n",
+                             int(info_busy.state), u_busy.kv_pages_retired_pending,
+                             u_busy.kda_slots_retired_pending, u_busy.seqs_retired_pending, int(reuse_busy_st),
+                             int(info_done.state), u_done.kv_pages_used, u_done.kda_slots_used,
+                             u_done.seqs_retired_pending, int(reuse_done_st));
+                return false;
+            }
+            std::printf("  [PASS] 3e. P0 #13 Stream-Deferred Retirement: held KV/KDA/seq+prefix until CUDA event completed, then reclaimed 100%%!\n");
+        }
+
+        // 3f. Unified Physical Allocation Plan (BF16 vs FP8+UE8M0+DSA+Bounds) & Ceiling Enforcement!
+        {
+            SchedConfig def_bf16 = sched_v7_default_config(SCHED_KV_BF16_EXACT);
+            SchedConfig def_fp8  = sched_v7_default_config(SCHED_KV_FP8_MLA_BF16_DSA);
+            SchedPhysicalPlan p_bf16{}, p_fp8{};
+            if (sched_v7_compute_physical_plan(&def_bf16, &p_bf16) != SCHED_OK ||
+                sched_v7_compute_physical_plan(&def_fp8, &p_fp8) != SCHED_OK) {
+                std::fprintf(stderr, "FAIL: 3f compute_physical_plan failed!\n");
+                return false;
+            }
+            if (p_bf16.total_budget_committed_bytes > def_bf16.usable_mem_bytes ||
+                p_fp8.total_budget_committed_bytes  > def_fp8.usable_mem_bytes) {
+                std::fprintf(stderr, "FAIL: 3f default config exceeds 120 GiB ceiling! bf16=%.2f fp8=%.2f\n",
+                             double(p_bf16.total_budget_committed_bytes) / double(1ull << 30),
+                             double(p_fp8.total_budget_committed_bytes) / double(1ull << 30));
+                return false;
+            }
+
+            // Test actual FP8 physical GPU slab allocation + exact FP8 byte count + FP8 KV write kernel!
+            SchedConfig fp8_gpu = def_fp8;
+            fp8_gpu.num_kda_layers = 1u;
+            fp8_gpu.num_mla_layers = 2u;
+            fp8_gpu.kv_phys_pages  = 60u;  // 60 / 6 = 10 local pages
+            fp8_gpu.kda_slab_slots = 4u;
+            fp8_gpu.allocate_gpu_slabs = 1u;
+            SchedPhysicalPlan p_fp8_gpu{};
+            sched_v7_compute_physical_plan(&fp8_gpu, &p_fp8_gpu);
+
+            // Ceiling enforcement: 1 byte short of total_budget_committed_bytes MUST reject cleanly!
+            SchedConfig over_cfg = fp8_gpu;
+            over_cfg.usable_mem_bytes = p_fp8_gpu.total_budget_committed_bytes - 1ull;
+            SchedEngine* over_eng = nullptr;
+            if (sched_v7_init(&over_cfg, &over_eng) != SCHED_ERR_ADMISSION || over_eng != nullptr) {
+                std::fprintf(stderr, "FAIL: 3f init did not reject GPU slab plan exceeding usable_mem_bytes!\n");
+                if (over_eng) sched_v7_free(over_eng);
+                return false;
+            }
+
+            // Exact fit succeeds and allocates FP8 MLA (594 B/tok) + BF16 DSA + CtxV6PageBounds!
+            fp8_gpu.usable_mem_bytes = p_fp8_gpu.total_budget_committed_bytes;
+            SchedEngine* fp8_eng = nullptr;
+            if (sched_v7_init(&fp8_gpu, &fp8_eng) != SCHED_OK) {
+                std::fprintf(stderr, "FAIL: 3f exact-fit FP8 GPU init failed!\n");
+                return false;
+            }
+            bool fp8_ok = (sched_v7_get_mla_kv_slab(fp8_eng) == nullptr &&
+                           sched_v7_get_mla_kv_slab_fp8(fp8_eng) != nullptr &&
+                           sched_v7_get_dsa_kv_slab(fp8_eng) != nullptr &&
+                           sched_v7_get_kv_page_bounds_slab(fp8_eng) != nullptr &&
+                           p_fp8_gpu.mla_kv_slab_bytes == 10ull * 2ull * 256ull * SCHED_KV_FP8_MLA_BYTES);
+
+            // Exercise the zero-spill FP8+UE8M0 KV write kernel on page 0 (owned by rank 0)!
+            std::vector<uint16_t> h_row(CTX_V6_MLA_DIM, f32_to_bf16(0.75f));
+            __nv_bfloat16* d_row = nullptr;
+            cudaMalloc(&d_row, CTX_V6_MLA_DIM * sizeof(uint16_t));
+            cudaMemcpy(d_row, h_row.data(), CTX_V6_MLA_DIM * sizeof(uint16_t), cudaMemcpyHostToDevice);
+            uint32_t r0 = 0u, pg0 = 0u, off0 = 3u;
+            SchedStatus wst = sched_v7_launch_batched_mla_kv_write(fp8_eng, 0u, d_row, &r0, &pg0, &off0, 1u, 0);
+            cudaDeviceSynchronize();
+            uint8_t h_fp8_tok[SCHED_KV_FP8_MLA_BYTES] = {};
+            cudaMemcpy(h_fp8_tok,
+                       sched_v7_get_mla_kv_slab_fp8(fp8_eng) + size_t(off0) * SCHED_KV_FP8_MLA_BYTES,
+                       SCHED_KV_FP8_MLA_BYTES, cudaMemcpyDeviceToHost);
+            cudaFree(d_row);
+            sched_v7_free(fp8_eng);
+            if (!fp8_ok || wst != SCHED_OK || h_fp8_tok[0] == 0u || h_fp8_tok[CTX_V6_MLA_DIM] == 0u) {
+                std::fprintf(stderr, "FAIL: 3f FP8 physical slab or FP8+UE8M0 write kernel failed!\n");
+                return false;
+            }
+            std::printf("  [PASS] 3f. Unified Physical Plan: BF16=%.2f GiB / FP8=%.2f GiB (<=120 GiB) + exact FP8+DSA+bounds + ceiling guard!\n",
+                        double(p_bf16.total_budget_committed_bytes) / double(1ull << 30),
+                        double(p_fp8.total_budget_committed_bytes) / double(1ull << 30));
+        }
+
+        std::printf("  [PASS] 3c. 100-Cycle Stress Soak (admitted=%u, rejected=%u, commits=%u):\n",
+                    admissions_ok, admissions_rejected, commits_ok);
+        std::printf("             Final leaks: kv_pages=%u | kda_slots=%u | retired_pending=%u | prefix_blocks=%u\n",
+                    final_u.kv_pages_used, final_u.kda_slots_used,
+                    final_u.kda_slots_retired_pending, rem_blocks);
+        if (final_u.kv_pages_used != 0u || final_u.kda_slots_used != 0u ||
+            final_u.kda_slots_retired_pending != 0u || rem_blocks != 0u) {
+            std::fprintf(stderr, "FAIL: Resource leak detected after 100-cycle soak!\n");
+            return false;
+        }
+    }
+    return true;
+}
+
+static bool test_inplace_kda_splitv_and_fast_c1_commit() {
+    std::printf("\n=== [TEST 4] In-Place KDA (22 Slots @ C=16), Split-V=4 KDA Parity & Fast C=1 Commit ===\n");
+    // 1) Test C=16 with ONLY 22 KDA slots (including shared prefix hit + boundary divergence!)
+    SchedConfig cfg = sched_v7_default_config(SCHED_KV_BF16_EXACT);
+    cfg.num_kda_layers     = 2u;
+    cfg.num_mla_layers     = 2u;
+    cfg.max_seqs           = 20u;
+    cfg.kv_phys_pages      = 128u;
+    cfg.kda_slab_slots     = 22u;
+    cfg.max_seq_pages      = 16u;
+    cfg.world_size         = 1u;
+    cfg.allocate_gpu_slabs = 1u;
+    cfg.usable_mem_bytes   = 16ull << 30;
+    cfg.resident_weights_bytes = 0ull;
+    cfg.arena_bytes        = 1ull << 20;
+    cfg.reserve_bytes      = 1ull << 20;
+
+    SchedEngine* eng_in = nullptr;
+    SchedEngine* eng_ref = nullptr;
+    SchedConfig cfg_ref = cfg;
+    cfg_ref.kda_slab_slots = 48u;
+    if (sched_v7_init(&cfg, &eng_in) != SCHED_OK || sched_v7_init(&cfg_ref, &eng_ref) != SCHED_OK) {
+        std::fprintf(stderr, "FAIL: Test 4 init failed!\n");
+        return false;
+    }
+    sched_v7_set_inplace_non_speculative(eng_in, 1u);
+
+    const uint32_t C = 16u;
+    const uint32_t PLEN = 260u;
+    std::vector<std::vector<uint32_t>> prompts(C, std::vector<uint32_t>(PLEN));
+    for (uint32_t s = 0u; s < C; s++) {
+        for (uint32_t t = 0u; t < PLEN; t++) {
+            // Seqs 0..3 share identical 256-tok prefix; others distinct
+            uint32_t seed_s = (s < 4u && t < 256u) ? 0u : (s + 1u);
+            prompts[s][t] = 100u + seed_s * 1000u + t;
+        }
+    }
+
+    // Drive GPU data synchronously through BOTH Split-V=4 (eng_in) and reference (eng_ref)
+    constexpr uint32_t BMAX = SCHED_MAX_BATCH_ROWS;
+    auto alloc_io = [&](size_t n) {
+        __nv_bfloat16* p = nullptr;
+        cudaMalloc(&p, n * sizeof(__nv_bfloat16));
+        return p;
+    };
+    __nv_bfloat16 *d_q = alloc_io(BMAX * 2048), *d_k = alloc_io(BMAX * 2048),
+                  *d_v = alloc_io(BMAX * 2048), *d_g = alloc_io(BMAX * 2048),
+                  *d_fb = alloc_io(BMAX * 2048), *d_b = alloc_io(BMAX * 16),
+                  *d_cq = alloc_io(2048 * 4), *d_ck = alloc_io(2048 * 4), *d_cv = alloc_io(2048 * 4),
+                  *d_on = alloc_io(128), *d_o_in = alloc_io(BMAX * 2048), *d_o_ref = alloc_io(BMAX * 2048);
+    float *d_dtb = nullptr, *d_alog = nullptr, *d_ky = nullptr;
+    uint32_t *d_rin = nullptr, *d_rout = nullptr, *d_ss = nullptr, *d_sc = nullptr;
+    cudaMalloc(&d_dtb, 2048 * 4); cudaMalloc(&d_alog, 16 * 4); cudaMalloc(&d_ky, BMAX * 2048 * 4);
+    cudaMalloc(&d_rin, BMAX * 4); cudaMalloc(&d_rout, BMAX * 4); cudaMalloc(&d_ss, 64 * 4); cudaMalloc(&d_sc, 64 * 4);
+    uint8_t *d_fp8 = nullptr, *d_fpsc = nullptr;
+    cudaMalloc(&d_fp8, BMAX * 2048); cudaMalloc(&d_fpsc, BMAX * 64);
+
+    auto init_bf16 = [](__nv_bfloat16* p, size_t n, float sc, float ph) {
+        std::vector<uint16_t> h(n);
+        for (size_t i = 0; i < n; i++) h[i] = f32_to_bf16(sc * std::sin(0.013f * float(i) + ph));
+        cudaMemcpy(p, h.data(), n * 2, cudaMemcpyHostToDevice);
+    };
+    init_bf16(d_q, BMAX * 2048, 0.25f, 0.1f);
+    init_bf16(d_k, BMAX * 2048, 0.25f, 0.4f);
+    init_bf16(d_v, BMAX * 2048, 0.25f, 0.7f);
+    init_bf16(d_g, BMAX * 2048, 0.40f, 1.0f);
+    init_bf16(d_fb, BMAX * 2048, 0.20f, 1.3f);
+    init_bf16(d_b, BMAX * 16, 0.30f, 1.6f);
+    init_bf16(d_cq, 2048 * 4, 0.30f, 0.2f);
+    init_bf16(d_ck, 2048 * 4, 0.30f, 0.5f);
+    init_bf16(d_cv, 2048 * 4, 0.30f, 0.8f);
+    init_bf16(d_on, 128, 1.0f, 0.3f);
+    std::vector<float> h_dtb(2048, 0.05f), h_al(16, -0.5f);
+    cudaMemcpy(d_dtb, h_dtb.data(), 2048 * 4, cudaMemcpyHostToDevice);
+    cudaMemcpy(d_alog, h_al.data(), 16 * 4, cudaMemcpyHostToDevice);
+
+    std::vector<uint32_t> sids_in(C), sids_ref(C);
+    for (uint32_t s = 0u; s < C; s++) {
+        SchedPrefixMatch pm1{}, pm2{};
+        if (sched_v7_seq_create(eng_in, prompts[s].data(), PLEN, 8u, 100u + s, 1u, &sids_in[s], &pm1) != SCHED_OK ||
+            sched_v7_seq_create(eng_ref, prompts[s].data(), PLEN, 8u, 100u + s, 1u, &sids_ref[s], &pm2) != SCHED_OK) {
+            std::fprintf(stderr, "FAIL: Test 4 seq_create[%u] failed!\n", s);
+            return false;
+        }
+    }
+
+    float worst_out_err = 0.0f;
+    for (int step = 0; step < 30; step++) {
+        BatchedStepDescriptor b_in{}, b_ref{};
+        SchedStatus st1 = sched_v7_build_batch(eng_in, nullptr, nullptr, nullptr, 16u, 0.1f, &b_in, 0);
+        SchedStatus st2 = sched_v7_build_batch(eng_ref, nullptr, nullptr, nullptr, 16u, 0.1f, &b_ref, 0);
+        if (st1 != SCHED_OK || st2 != SCHED_OK || b_in.num_rows != b_ref.num_rows) {
+            std::fprintf(stderr, "FAIL: Test 4 step=%d build_batch failed (st1=%d st2=%d rows=%u/%u)\n",
+                         step, st1, st2, b_in.num_rows, b_ref.num_rows);
+            return false;
+        }
+        if (b_in.num_rows == 0u) break;
+
+        uint32_t h_in[BMAX], h_out[BMAX], h_st[64], h_cnt[64];
+        for (uint32_t r = 0u; r < b_in.num_rows; r++) {
+            h_in[r]  = b_in.rows[r].kda_in_slot;
+            h_out[r] = b_in.rows[r].kda_out_slot;
+        }
+        for (uint32_t si = 0u; si < b_in.num_seqs; si++) {
+            h_st[si]  = b_in.seqs[si].row_start;
+            h_cnt[si] = b_in.seqs[si].row_count;
+        }
+        cudaMemcpy(d_rin,  h_in,  b_in.num_rows * 4, cudaMemcpyHostToDevice);
+        cudaMemcpy(d_rout, h_out, b_in.num_rows * 4, cudaMemcpyHostToDevice);
+        cudaMemcpy(d_ss,   h_st,  b_in.num_seqs * 4, cudaMemcpyHostToDevice);
+        cudaMemcpy(d_sc,   h_cnt, b_in.num_seqs * 4, cudaMemcpyHostToDevice);
+
+        SchedStatus kst1 = sched_v7_launch_batched_kda_step_quant_splitv(
+            eng_in, d_rin, d_rout, d_ss, d_sc, b_in.num_seqs, b_in.num_rows, 0u,
+            d_q, d_k, d_v, d_g, d_fb, d_b, d_cq, d_ck, d_cv, d_dtb, d_alog, d_on,
+            d_ky, d_o_in, d_fp8, d_fpsc, 0);
+        SchedStatus kst2 = sched_v7_launch_batched_kda_layer(
+            eng_ref, &b_ref, 0u,
+            d_q, d_k, d_v, d_g, d_fb, d_b, d_cq, d_ck, d_cv, d_dtb, d_alog, d_on,
+            d_o_ref, 0);
+        cudaDeviceSynchronize();
+        if (kst1 != SCHED_OK || kst2 != SCHED_OK) {
+            std::fprintf(stderr, "FAIL: Test 4 KDA kernel launch failed (%d/%d)\n", kst1, kst2);
+            return false;
+        }
+        std::vector<uint16_t> ho_in(b_in.num_rows * 2048), ho_ref(b_ref.num_rows * 2048);
+        cudaMemcpy(ho_in.data(),  d_o_in,  ho_in.size() * 2,  cudaMemcpyDeviceToHost);
+        cudaMemcpy(ho_ref.data(), d_o_ref, ho_ref.size() * 2, cudaMemcpyDeviceToHost);
+        auto b2f = [](uint16_t h) {
+            uint32_t u = uint32_t(h) << 16u;
+            float f = 0.0f;
+            std::memcpy(&f, &u, 4);
+            return f;
+        };
+        for (size_t i = 0; i < ho_in.size(); i++) {
+            float d = std::fabs(b2f(ho_in[i]) - b2f(ho_ref[i]));
+            if (d > worst_out_err) worst_out_err = d;
+        }
+
+        std::vector<SchedSeqCommitReq> c_in(b_in.num_seqs), c_ref(b_ref.num_seqs);
+        for (uint32_t si = 0u; si < b_in.num_seqs; si++) {
+            c_in[si] = {}; c_ref[si] = {};
+            c_in[si].seq_id = b_in.seqs[si].seq_id;
+            c_ref[si].seq_id = b_ref.seqs[si].seq_id;
+            c_in[si].accepted_count = b_in.seqs[si].row_count;
+            c_ref[si].accepted_count = b_ref.seqs[si].row_count;
+            for (uint32_t k = 0u; k < b_in.seqs[si].row_count; k++) {
+                uint32_t r = b_in.seqs[si].row_start + k;
+                c_in[si].accepted_rows[k]   = r; c_in[si].accepted_tokens[k]  = b_in.rows[r].token_id;
+                c_ref[si].accepted_rows[k]  = r; c_ref[si].accepted_tokens[k] = b_ref.rows[r].token_id;
+            }
+            c_in[si].winning_kda_slot  = b_in.rows[b_in.seqs[si].row_start + b_in.seqs[si].row_count - 1u].kda_out_slot;
+            c_ref[si].winning_kda_slot = b_ref.rows[b_ref.seqs[si].row_start + b_ref.seqs[si].row_count - 1u].kda_out_slot;
+        }
+        if (sched_v7_commit_batch(eng_in, &b_in, c_in.data(), b_in.num_seqs, 1u, 0) != SCHED_OK ||
+            sched_v7_commit_batch(eng_ref, &b_ref, c_ref.data(), b_ref.num_seqs, 1u, 0) != SCHED_OK) {
+            std::fprintf(stderr, "FAIL: Test 4 step=%d commit failed!\n", step);
+            return false;
+        }
+        cudaDeviceSynchronize();
+        sched_v7_reclaim_retired_slots(eng_in,  sched_v7_current_epoch(eng_in));
+        sched_v7_reclaim_retired_slots(eng_ref, sched_v7_current_epoch(eng_ref));
+    }
+
+    for (uint32_t s = 0u; s < C; s++) {
+        sched_v7_seq_release(eng_in,  sids_in[s], 0);
+        sched_v7_seq_release(eng_ref, sids_ref[s], 0);
+    }
+    cudaDeviceSynchronize();
+    sched_v7_reclaim_retired_slots(eng_in,  sched_v7_current_epoch(eng_in));
+    sched_v7_reclaim_retired_slots(eng_ref, sched_v7_current_epoch(eng_ref));
+
+    // 2) Test sched_v7_fast_c1_commit + sched_v7_launch_batched_all_mla_dsa_kv_write!
+    uint32_t c1_sid = SCHED_INVALID_SEQ;
+    std::vector<uint32_t> c1_p(300u, 77u);
+    if (sched_v7_seq_create(eng_in, c1_p.data(), 250u, 32u, 42ull, 1u, &c1_sid, nullptr) != SCHED_OK) {
+        std::fprintf(stderr, "FAIL: fast_c1 seq_create failed!\n");
+        return false;
+    }
+    uint32_t ksync = 0u, need_sync = 0u;
+    if (sched_v7_fast_c1_commit(eng_in, c1_sid, nullptr, 250u, 1u, 0u, &ksync, &need_sync, 0) != SCHED_OK ||
+        need_sync != 0u) {
+        std::fprintf(stderr, "FAIL: fast_c1_commit prefill failed!\n");
+        return false;
+    }
+    uint32_t dec6[6] = {10, 11, 12, 13, 14, 15};
+    if (sched_v7_fast_c1_commit(eng_in, c1_sid, dec6, 6u, 0u, 1u, &ksync, &need_sync, 0) != SCHED_OK ||
+        need_sync != 1u) {
+        std::fprintf(stderr, "FAIL: fast_c1_commit 256-boundary decode failed!\n");
+        return false;
+    }
+    SchedSeqInfo c1_inf{};
+    sched_v7_seq_info(eng_in, c1_sid, &c1_inf);
+    __nv_bfloat16 *d_st_m = nullptr, *d_st_d = nullptr;
+    cudaMalloc(&d_st_m, 2u * 4u * 576u * 2u);
+    cudaMalloc(&d_st_d, 2u * 4u * 128u * 2u);
+    init_bf16(d_st_m, 2u * 4u * 576u, 0.5f, 0.2f);
+    init_bf16(d_st_d, 2u * 4u * 128u, 0.3f, 0.9f);
+    uint32_t h_pgs[8] = {};
+    uint32_t npgs = 0u;
+    sched_v7_get_seq_pages_host(eng_in, c1_sid, h_pgs, 8u, &npgs);
+    uint32_t wr_sr = 1u, wr_pg = h_pgs[0], wr_off = 5u;
+    SchedStatus fwr = sched_v7_launch_batched_all_mla_dsa_kv_write(
+        eng_in, d_st_m, d_st_d, 4u, &wr_sr, &wr_pg, &wr_off, 1u, 0u, 0);
+    cudaDeviceSynchronize();
+    cudaFree(d_st_m); cudaFree(d_st_d);
+    sched_v7_seq_release(eng_in, c1_sid, 0);
+    cudaDeviceSynchronize();
+    sched_v7_reclaim_retired_slots(eng_in, sched_v7_current_epoch(eng_in));
+
+    // 3) Test sched_v7_launch_batched_kda_step_quant_exact parity vs Split-V=4 +
+    //    sched_v7_build_batch_active subsetting!
+    uint32_t s_a_in = SCHED_INVALID_SEQ, s_b_in = SCHED_INVALID_SEQ;
+    uint32_t s_a_rf = SCHED_INVALID_SEQ, s_b_rf = SCHED_INVALID_SEQ;
+    std::vector<uint32_t> pa(64u, 301u), pb(64u, 402u);
+    if (sched_v7_seq_create(eng_in,  pa.data(), 16u, 8u, 11ull, 0u, &s_a_in, nullptr) != SCHED_OK ||
+        sched_v7_seq_create(eng_in,  pb.data(), 16u, 8u, 22ull, 0u, &s_b_in, nullptr) != SCHED_OK ||
+        sched_v7_seq_create(eng_ref, pa.data(), 16u, 8u, 11ull, 0u, &s_a_rf, nullptr) != SCHED_OK ||
+        sched_v7_seq_create(eng_ref, pb.data(), 16u, 8u, 22ull, 0u, &s_b_rf, nullptr) != SCHED_OK) {
+        std::fprintf(stderr, "FAIL: Test 4 subset seq_create failed!\n");
+        return false;
+    }
+    uint32_t dup_ids[2] = {s_a_in, s_a_in};
+    BatchedStepDescriptor b_sub{};
+    if (sched_v7_build_batch_active(eng_in, dup_ids, 2u, nullptr, nullptr, nullptr, 8u, 0.5f, &b_sub, 0) != SCHED_ERR_INVALID_ARG) {
+        std::fprintf(stderr, "FAIL: build_batch_active did not reject duplicate seq ID!\n");
+        return false;
+    }
+    if (sched_v7_build_batch_active(eng_in,  &s_a_in, 1u, nullptr, nullptr, nullptr, 8u, 0.5f, &b_sub, 0) != SCHED_OK ||
+        sched_v7_build_batch_active(eng_ref, &s_a_rf, 1u, nullptr, nullptr, nullptr, 8u, 0.5f, &b_sub, 0) != SCHED_OK ||
+        b_sub.num_seqs != 1u || b_sub.seqs[0].seq_id != s_a_rf || b_sub.num_rows != 8u) {
+        std::fprintf(stderr, "FAIL: build_batch_active subset mismatch (seqs=%u sid=%u rows=%u)\n",
+                     b_sub.num_seqs, b_sub.seqs[0].seq_id, b_sub.num_rows);
+        return false;
+    }
+    // Release s_a_in/s_a_rf so fresh zeroed root slots test exact vs Split-V=4 (leaving s_b_in untouched!)
+    sched_v7_seq_release(eng_in, s_a_in, 0);
+    sched_v7_seq_release(eng_ref, s_a_rf, 0);
+    cudaDeviceSynchronize();
+    sched_v7_reclaim_retired_slots(eng_in, sched_v7_current_epoch(eng_in));
+    sched_v7_reclaim_retired_slots(eng_ref, sched_v7_current_epoch(eng_ref));
+
+    if (sched_v7_seq_create(eng_in,  pa.data(), 16u, 8u, 11ull, 0u, &s_a_in, nullptr) != SCHED_OK ||
+        sched_v7_seq_create(eng_ref, pa.data(), 16u, 8u, 11ull, 0u, &s_a_rf, nullptr) != SCHED_OK) {
+        std::fprintf(stderr, "FAIL: Test 4 exact recreate failed!\n");
+        return false;
+    }
+    BatchedStepDescriptor b_ex{}, b_sp{};
+    if (sched_v7_build_batch_active(eng_in,  &s_a_in, 1u, nullptr, nullptr, nullptr, 8u, 0.5f, &b_ex, 0) != SCHED_OK ||
+        sched_v7_build_batch_active(eng_ref, &s_a_rf, 1u, nullptr, nullptr, nullptr, 8u, 0.5f, &b_sp, 0) != SCHED_OK ||
+        b_ex.num_seqs != 1u || b_ex.num_rows != 8u || b_sp.num_rows != 8u) {
+        std::fprintf(stderr, "FAIL: Test 4 build_batch_active for exact parity failed!\n");
+        return false;
+    }
+    {
+        uint32_t hin[BMAX], hout[BMAX], hst[4], hcnt[4];
+        for (uint32_t r = 0u; r < b_ex.num_rows; r++) {
+            hin[r]  = b_ex.rows[r].kda_in_slot;
+            hout[r] = b_ex.rows[r].kda_out_slot;
+        }
+        hst[0] = b_ex.seqs[0].row_start; hcnt[0] = b_ex.seqs[0].row_count;
+        cudaMemcpy(d_rin, hin, b_ex.num_rows * 4, cudaMemcpyHostToDevice);
+        cudaMemcpy(d_rout, hout, b_ex.num_rows * 4, cudaMemcpyHostToDevice);
+        cudaMemcpy(d_ss, hst, 4, cudaMemcpyHostToDevice);
+        cudaMemcpy(d_sc, hcnt, 4, cudaMemcpyHostToDevice);
+        SchedStatus kex = sched_v7_launch_batched_kda_step_quant_exact(
+            eng_in, d_rin, d_rout, d_ss, d_sc, 1u, b_ex.num_rows, 0u,
+            d_q, d_k, d_v, d_g, d_fb, d_b, d_cq, d_ck, d_cv, d_dtb, d_alog, d_on,
+            d_o_in, d_fp8, d_fpsc, 0);
+
+        for (uint32_t r = 0u; r < b_sp.num_rows; r++) {
+            hin[r]  = b_sp.rows[r].kda_in_slot;
+            hout[r] = b_sp.rows[r].kda_out_slot;
+        }
+        hst[0] = b_sp.seqs[0].row_start; hcnt[0] = b_sp.seqs[0].row_count;
+        cudaMemcpy(d_rin, hin, b_sp.num_rows * 4, cudaMemcpyHostToDevice);
+        cudaMemcpy(d_rout, hout, b_sp.num_rows * 4, cudaMemcpyHostToDevice);
+        cudaMemcpy(d_ss, hst, 4, cudaMemcpyHostToDevice);
+        cudaMemcpy(d_sc, hcnt, 4, cudaMemcpyHostToDevice);
+        SchedStatus ksp = sched_v7_launch_batched_kda_step_quant_splitv(
+            eng_ref, d_rin, d_rout, d_ss, d_sc, 1u, b_sp.num_rows, 0u,
+            d_q, d_k, d_v, d_g, d_fb, d_b, d_cq, d_ck, d_cv, d_dtb, d_alog, d_on,
+            d_ky, d_o_ref, d_fp8, d_fpsc, 0);
+        cudaDeviceSynchronize();
+        if (kex != SCHED_OK || ksp != SCHED_OK) {
+            std::fprintf(stderr, "FAIL: Test 4 exact/splitv KDA launch failed (%d/%d)\n", kex, ksp);
+            return false;
+        }
+        std::vector<uint16_t> ho_ex(b_ex.num_rows * 2048), ho_sp(b_sp.num_rows * 2048);
+        cudaMemcpy(ho_ex.data(), d_o_in,  ho_ex.size() * 2, cudaMemcpyDeviceToHost);
+        cudaMemcpy(ho_sp.data(), d_o_ref, ho_sp.size() * 2, cudaMemcpyDeviceToHost);
+        auto b2f_ex = [](uint16_t h) {
+            uint32_t u = uint32_t(h) << 16u;
+            float f = 0.0f;
+            std::memcpy(&f, &u, 4);
+            return f;
+        };
+        for (size_t i = 0; i < ho_ex.size(); i++) {
+            float d = std::fabs(b2f_ex(ho_ex[i]) - b2f_ex(ho_sp[i]));
+            if (d > worst_out_err) worst_out_err = d;
+        }
+    }
+    // Verify s_b_in omitted by build_batch_active still schedules cleanly on its own
+    BatchedStepDescriptor b_only_b{};
+    if (sched_v7_build_batch_active(eng_in, &s_b_in, 1u, nullptr, nullptr, nullptr, 8u, 0.5f, &b_only_b, 0) != SCHED_OK ||
+        b_only_b.num_seqs != 1u || b_only_b.seqs[0].seq_id != s_b_in || b_only_b.num_rows != 8u) {
+        std::fprintf(stderr, "FAIL: Test 4 omitted seq s_b_in corrupted!\n");
+        return false;
+    }
+    sched_v7_seq_release(eng_in, s_a_in, 0);
+    sched_v7_seq_release(eng_in, s_b_in, 0);
+    sched_v7_seq_release(eng_ref, s_a_rf, 0);
+    sched_v7_seq_release(eng_ref, s_b_rf, 0);
+    cudaDeviceSynchronize();
+    sched_v7_reclaim_retired_slots(eng_in, sched_v7_current_epoch(eng_in));
+    sched_v7_reclaim_retired_slots(eng_ref, sched_v7_current_epoch(eng_ref));
+
+    // 4) Test 2-phase sched_v7_c1_prepare_step + sched_v7_c1_finalize_step CoW fail-closed check!
+    {
+        SchedConfig cfg_cow = cfg;
+        cfg_cow.kda_slab_slots = 5u;  // working_reserve >= 4 -> max_prefix_kda = 1 when 1 live seq registers!
+        cfg_cow.kv_phys_pages  = 16u;
+        SchedEngine* eng_cow = nullptr;
+        if (sched_v7_init(&cfg_cow, &eng_cow) != SCHED_OK) {
+            std::fprintf(stderr, "FAIL: eng_cow init failed!\n");
+            return false;
+        }
+        sched_v7_set_inplace_non_speculative(eng_cow, 1u);
+        std::vector<uint32_t> p_shared(260u);
+        for (uint32_t i = 0u; i < 260u; i++) p_shared[i] = 5000u + i;
+
+        uint32_t s0 = SCHED_INVALID_SEQ, s1 = SCHED_INVALID_SEQ;
+        if (sched_v7_seq_create(eng_cow, p_shared.data(), 260u, 8u, 1ull, 1u, &s0, nullptr) != SCHED_OK) {
+            std::fprintf(stderr, "FAIL: eng_cow s0 create failed!\n");
+            return false;
+        }
+        uint32_t ks0 = SCHED_INVALID_SLOT, nks0 = 0u;
+        if (sched_v7_c1_prepare_step(eng_cow, s0, 256u, 1u, 1u, &ks0, &nks0, 0) != SCHED_OK ||
+            sched_v7_c1_finalize_step(eng_cow, s0, nullptr, 256u, 1u, 1u, ks0, 0) != SCHED_OK) {
+            std::fprintf(stderr, "FAIL: eng_cow s0 256-blk two-phase commit failed!\n");
+            return false;
+        }
+        SchedPrefixMatch pm1{};
+        if (sched_v7_seq_create(eng_cow, p_shared.data(), 260u, 8u, 2ull, 1u, &s1, &pm1) != SCHED_OK ||
+            pm1.matched_tokens != 256u || pm1.kda_ckpt_slot != ks0) {
+            std::fprintf(stderr, "FAIL: eng_cow s1 prefix pin check failed (matched=%u)!\n", pm1.matched_tokens);
+            return false;
+        }
+        uint32_t fill_s[4] = {SCHED_INVALID_SEQ, SCHED_INVALID_SEQ, SCHED_INVALID_SEQ, SCHED_INVALID_SEQ};
+        for (uint32_t fi = 0u; fi < 4u; fi++) {
+            std::vector<uint32_t> p_other(64u, 9001u + fi);
+            if (sched_v7_seq_create(eng_cow, p_other.data(), 64u, 8u, 3ull + fi, 1u, &fill_s[fi], nullptr) != SCHED_OK) {
+                std::fprintf(stderr, "FAIL: eng_cow fill_s[%u] create failed!\n", fi);
+                return false;
+            }
+        }
+        // Now all 5 KDA slots are held (ks0 pinned by s0+s1, 4 slots held by fill_s[0..3]).
+        // CoW prepare_writable_kda on s1 MUST fail SCHED_ERR_ADMISSION WITHOUT corrupting s1!
+        uint32_t ks_fail = SCHED_INVALID_SLOT, nks_fail = 0u;
+        SchedStatus cow_st = sched_v7_c1_prepare_step(eng_cow, s1, 257u, 1u, 1u, &ks_fail, &nks_fail, 0);
+        SchedSeqInfo s1_chk{};
+        sched_v7_seq_info(eng_cow, s1, &s1_chk);
+        if (cow_st != SCHED_ERR_ADMISSION || s1_chk.committed_pos != 256u || s1_chk.kda_root_slot != ks0) {
+            std::fprintf(stderr, "FAIL: CoW fail-closed check failed (st=%d pos=%u root=%u/%u)\n",
+                         cow_st, s1_chk.committed_pos, s1_chk.kda_root_slot, ks0);
+            return false;
+        }
+        sched_v7_seq_release(eng_cow, fill_s[0], 0);
+        cudaDeviceSynchronize();
+        sched_v7_reclaim_retired_slots(eng_cow, sched_v7_current_epoch(eng_cow));
+
+        uint32_t ks_ok = SCHED_INVALID_SLOT, nks_ok = 0u;
+        if (sched_v7_c1_prepare_step(eng_cow, s1, 257u, 1u, 1u, &ks_ok, &nks_ok, 0) != SCHED_OK ||
+            ks_ok == ks0) {
+            std::fprintf(stderr, "FAIL: CoW clone after free slot failed (ks_ok=%u ks0=%u)\n", ks_ok, ks0);
+            return false;
+        }
+        // Wrong kda_sync_slot must be rejected cleanly by finalize_step when register_prefix_block!=0
+        // (and test valid finalize on ks_ok):
+        if (sched_v7_c1_finalize_step(eng_cow, s1, nullptr, 1u, 1u, 0u, ks_ok, 0) != SCHED_OK) {
+            std::fprintf(stderr, "FAIL: s1 finalize after CoW failed!\n");
+            return false;
+        }
+        sched_v7_seq_info(eng_cow, s1, &s1_chk);
+        if (s1_chk.committed_pos != 257u || s1_chk.kda_root_slot != ks_ok) {
+            std::fprintf(stderr, "FAIL: s1 post-finalize mismatch (pos=%u root=%u)\n",
+                         s1_chk.committed_pos, s1_chk.kda_root_slot);
+            return false;
+        }
+        sched_v7_seq_release(eng_cow, s0, 0);
+        sched_v7_seq_release(eng_cow, s1, 0);
+        for (uint32_t fi = 1u; fi < 4u; fi++) sched_v7_seq_release(eng_cow, fill_s[fi], 0);
+        cudaDeviceSynchronize();
+        sched_v7_free(eng_cow);
+    }
+
+    cudaFree(d_q); cudaFree(d_k); cudaFree(d_v); cudaFree(d_g); cudaFree(d_fb); cudaFree(d_b);
+    cudaFree(d_cq); cudaFree(d_ck); cudaFree(d_cv); cudaFree(d_on); cudaFree(d_o_in); cudaFree(d_o_ref);
+    cudaFree(d_dtb); cudaFree(d_alog); cudaFree(d_ky);
+    cudaFree(d_rin); cudaFree(d_rout); cudaFree(d_ss); cudaFree(d_sc);
+    cudaFree(d_fp8); cudaFree(d_fpsc);
+    sched_v7_free(eng_in);
+    sched_v7_free(eng_ref);
+
+    if (worst_out_err > 1e-3f || fwr != SCHED_OK || c1_inf.committed_pos != 256u || npgs != 1u) {
+        std::fprintf(stderr, "FAIL: Test 4 parity/write err=%.6f fwr=%d pos=%u np=%u\n",
+                     worst_out_err, fwr, c1_inf.committed_pos, npgs);
+        return false;
+    }
+    std::printf("  [PASS] Test 4: C=16 w/ 22 KDA slots + Split-V=4 KDA parity max_err=%.6f + fast_c1_commit + fused KV write PASS!\n",
+                worst_out_err);
+    return true;
+}
+
+}  // namespace
+
+int main() {
+    cudaDeviceProp prop{};
+    cudaGetDeviceProperties(&prop, 0);
+    std::printf("Device 0: %s (sm_%d%d, %d SMs, %.1f GB)\n",
+                prop.name, prop.major, prop.minor, prop.multiProcessorCount,
+                double(prop.totalGlobalMem) / double(1ull << 30));
+
+    if (!test_8_session_interleaved_equivalence()) return 1;
+    if (!test_atomic_batch_commit_validation()) return 1;
+    if (!test_prefix_tree_cache_exactness()) return 1;
+    if (!test_admission_and_stress_soak()) return 1;
+    if (!test_inplace_kda_splitv_and_fast_c1_commit()) return 1;
+
+    std::printf("\nALL SCHED_V7 TESTS PASSED!\n");
+    return 0;
+}

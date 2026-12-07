@@ -1,0 +1,1748 @@
+use serde::Serialize;
+use std::collections::VecDeque;
+use std::ffi::{CStr, CString, c_char, c_int, c_void};
+use std::path::Path;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, Mutex, TryLockError};
+use tokio::sync::mpsc as tokio_mpsc;
+
+pub const KIMI_MAX_DECODE_M: usize = 16;
+pub const KIMI_BATCH_ABI_VERSION: u32 = 1;
+pub const KIMI_BATCH_MAX_CONCURRENCY: usize = 16;
+pub const KIMI_BATCH_MAX_STEP_TOKENS: usize = 16;
+pub const KIMI_BATCH_PREFIX_BLOCK_TOKENS: u32 = 256;
+pub const KIMI_MAX_TOP_LOGPROBS: usize = 20;
+
+pub const KIMI_BATCH_ERR_ADMISSION: i32 = -10;
+pub const KIMI_BATCH_ERR_NOT_FOUND: i32 = -11;
+pub const KIMI_BATCH_RES_PREFILLING: u32 = 1 << 0;
+pub const KIMI_BATCH_RES_FINISHED: u32 = 1 << 1;
+pub const KIMI_BATCH_RES_PREFIX_HIT: u32 = 1 << 2;
+
+const BATCH_EVENT_CHANNEL_CAPACITY: usize = 256;
+
+/// Shared atomic counters incremented immediately upon native `kimi_fast_seq_acquire`
+/// prefix-cache hits so Prometheus metrics always reflect engine state directly.
+#[derive(Default)]
+pub struct PrefixCacheCounters {
+    pub queries_total: AtomicU64,
+    pub hits_total: AtomicU64,
+    pub tokens_total: AtomicU64,
+}
+
+impl PrefixCacheCounters {
+    pub fn record_acquire(&self, hit_tokens: u64) {
+        self.queries_total.fetch_add(1, Ordering::Relaxed);
+        if hit_tokens > 0 {
+            self.hits_total.fetch_add(1, Ordering::Relaxed);
+            self.tokens_total.fetch_add(hit_tokens, Ordering::Relaxed);
+        }
+    }
+}
+
+#[repr(C)]
+pub struct KimiFastHandle {
+    _opaque: [u8; 0],
+}
+
+#[repr(C)]
+pub struct KimiFastConfig {
+    pub rank: u32,
+    pub world_size: u32,
+    pub max_context: u32,
+    pub max_batch_rows: u32,
+    pub enable_ec_mxfp8: u32,
+    pub enable_dspark: u32,
+    pub enable_l2_prefetch: u32,
+    pub pack_path: *const c_char,
+    pub rdma_devs: *const c_char,
+    pub peers: *const c_char,
+}
+
+#[repr(C, align(64))]
+#[derive(Clone, Copy, Debug)]
+pub struct KimiStepState {
+    pub active_rows: u32,
+    pub seq_id: u32,
+    pub kv_len: u32,
+    pub step_seq: u32,
+    pub tokens: [u32; KIMI_MAX_DECODE_M],
+    pub positions: [u32; KIMI_MAX_DECODE_M],
+    pub tree_parent: [i32; KIMI_MAX_DECODE_M],
+    pub ancestor_mask: [u32; KIMI_MAX_DECODE_M],
+    pub accepted_path: [u32; KIMI_MAX_DECODE_M],
+    pub accepted_count: u32,
+    pub bonus_token: u32,
+    pub dspark_branches: u32,
+    pub flags: u32,
+    pub kv_block_table_ptr: u64,
+    pub rdma_ctl_ptr: u64,
+}
+
+impl Default for KimiStepState {
+    fn default() -> Self {
+        Self {
+            active_rows: 1,
+            seq_id: 0,
+            kv_len: 0,
+            step_seq: 0,
+            tokens: [0; KIMI_MAX_DECODE_M],
+            positions: [0; KIMI_MAX_DECODE_M],
+            tree_parent: [-1; KIMI_MAX_DECODE_M],
+            ancestor_mask: [0; KIMI_MAX_DECODE_M],
+            accepted_path: [0; KIMI_MAX_DECODE_M],
+            accepted_count: 0,
+            bonus_token: 0,
+            dspark_branches: 1,
+            flags: 1,
+            kv_block_table_ptr: 0,
+            rdma_ctl_ptr: 0,
+        }
+    }
+}
+
+/// C17/C++17 ABI struct matching `include/kimi_fast_batch.h::KimiFastCaps` (64 bytes, align 64).
+#[repr(C, align(64))]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct KimiFastCaps {
+    pub abi_version: u32,
+    pub max_context_tokens: u32,
+    pub max_concurrency: u32,
+    pub supports_t_gt_0: u32,
+    pub supports_batching: u32,
+    pub supports_prefix_cache: u32,
+    pub kv_precision: u32,
+    pub supports_logprobs: u32,
+    pub kv_pool_tokens: u64,
+    pub reserved: [u64; 3],
+}
+
+/// C17/C++17 ABI struct matching `include/kimi_fast_batch.h::KimiTokenLogprob` (176 bytes).
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct KimiTokenLogprob {
+    pub token_id: u32,
+    pub logprob: f32,
+    pub top_k: u32,
+    pub reserved: u32,
+    pub top_token_ids: [u32; KIMI_MAX_TOP_LOGPROBS],
+    pub top_logprobs: [f32; KIMI_MAX_TOP_LOGPROBS],
+}
+
+impl Default for KimiTokenLogprob {
+    fn default() -> Self {
+        Self {
+            token_id: 0,
+            logprob: 0.0,
+            top_k: 0,
+            reserved: 0,
+            top_token_ids: [0; KIMI_MAX_TOP_LOGPROBS],
+            top_logprobs: [0.0; KIMI_MAX_TOP_LOGPROBS],
+        }
+    }
+}
+
+/// Exact full-vocab token logprob + top-K alternatives passed to HTTP/SSE handlers.
+#[derive(Clone, Debug)]
+pub struct TokenLogprob {
+    pub token_id: u32,
+    pub logprob: f32,
+    pub top_alternatives: Vec<(u32, f32)>,
+}
+
+impl KimiTokenLogprob {
+    pub fn into_token_logprob(self, max_alts: usize) -> TokenLogprob {
+        let k = (self.top_k as usize)
+            .min(KIMI_MAX_TOP_LOGPROBS)
+            .min(max_alts);
+        let mut top_alternatives = Vec::with_capacity(k);
+        for i in 0..k {
+            top_alternatives.push((self.top_token_ids[i], self.top_logprobs[i]));
+        }
+        TokenLogprob {
+            token_id: self.token_id,
+            logprob: self.logprob,
+            top_alternatives,
+        }
+    }
+}
+
+/// C17/C++17 ABI struct matching `include/kimi_fast_batch.h::KimiBatchSeqResult` (128 bytes, align 64).
+#[repr(C, align(64))]
+#[derive(Clone, Copy, Debug)]
+pub struct KimiBatchSeqResult {
+    pub seq_id: u32,
+    pub num_tokens: u32,
+    pub tokens: [u32; KIMI_BATCH_MAX_STEP_TOKENS],
+    pub drafted_tokens: u32,
+    pub accepted_draft_tokens: u32,
+    pub kv_pos: u32,
+    pub flags: u32,
+    pub status: i32,
+    pub reserved0: u32,
+    pub reserved: [u64; 4],
+}
+
+impl Default for KimiBatchSeqResult {
+    fn default() -> Self {
+        Self {
+            seq_id: 0,
+            num_tokens: 0,
+            tokens: [0; KIMI_BATCH_MAX_STEP_TOKENS],
+            drafted_tokens: 0,
+            accepted_draft_tokens: 0,
+            kv_pos: 0,
+            flags: 0,
+            status: 0,
+            reserved0: 0,
+            reserved: [0; 4],
+        }
+    }
+}
+
+/// Resolved runtime capabilities exposed to HTTP frontend & metrics.
+#[derive(Clone, Copy, Debug)]
+pub struct EngineCaps {
+    pub max_context_tokens: u32,
+    pub max_concurrency: u32,
+    pub kv_pool_tokens: u64,
+    pub supports_t_gt_0: bool,
+    pub supports_batching: bool,
+    pub supports_prefix_cache: bool,
+    pub kv_precision: u32,
+    pub supports_logprobs: bool,
+}
+
+type FnInit = unsafe extern "C" fn(*const KimiFastConfig, *mut *mut KimiFastHandle) -> c_int;
+type FnVerify =
+    unsafe extern "C" fn(*mut KimiFastHandle, *const KimiStepState, *mut u32, *mut u32) -> c_int;
+type FnPrefill =
+    unsafe extern "C" fn(*mut KimiFastHandle, u32, *const u32, u32, u32, *mut u32) -> c_int;
+type FnCommit = unsafe extern "C" fn(*mut KimiFastHandle, u32, *const u32, u32) -> c_int;
+type FnFollower = unsafe extern "C" fn(*mut KimiFastHandle) -> c_int;
+type FnFree = unsafe extern "C" fn(*mut KimiFastHandle);
+type FnSetTopLogprobs = unsafe extern "C" fn(*mut KimiFastHandle, u32) -> c_int;
+type FnGetStepLogprobs =
+    unsafe extern "C" fn(*mut KimiFastHandle, *mut KimiTokenLogprob, u32, *mut u32) -> c_int;
+
+// Optional v8 continuous-batching symbols (`include/kimi_fast_batch.h`)
+type FnQueryCaps = unsafe extern "C" fn(*mut KimiFastHandle, *mut KimiFastCaps) -> i32;
+type FnSeqAcquire = unsafe extern "C" fn(
+    *mut KimiFastHandle,
+    *const u32,
+    u32,
+    u64,
+    f32,
+    f32,
+    u32,
+    *mut u32,
+    *mut u32,
+) -> i32;
+type FnBatchStep =
+    unsafe extern "C" fn(*mut KimiFastHandle, *const u32, u32, *mut KimiBatchSeqResult) -> i32;
+type FnSeqRelease = unsafe extern "C" fn(*mut KimiFastHandle, u32) -> i32;
+type FnSeqSetLogprobs = unsafe extern "C" fn(*mut KimiFastHandle, u32, u32) -> i32;
+type FnSeqStepLogprobs = unsafe extern "C" fn(
+    *mut KimiFastHandle,
+    u32,
+    *mut KimiTokenLogprob,
+    u32,
+    *mut u32,
+) -> i32;
+
+#[derive(Clone, Copy)]
+struct SingleLogprobsVtable {
+    set_top_logprobs: FnSetTopLogprobs,
+    get_step_logprobs: FnGetStepLogprobs,
+}
+
+#[derive(Clone, Copy)]
+struct BatchVtable {
+    seq_acquire: FnSeqAcquire,
+    batch_step: FnBatchStep,
+    seq_release: FnSeqRelease,
+    seq_set_logprobs: Option<FnSeqSetLogprobs>,
+    seq_step_logprobs: Option<FnSeqStepLogprobs>,
+}
+
+#[cfg(unix)]
+const RTLD_NOW: c_int = 2;
+#[cfg(target_os = "macos")]
+const RTLD_LOCAL: c_int = 4;
+#[cfg(all(unix, not(target_os = "macos")))]
+const RTLD_LOCAL: c_int = 0;
+
+#[cfg(unix)]
+#[cfg_attr(target_os = "linux", link(name = "dl"))]
+unsafe extern "C" {
+    fn dlopen(filename: *const c_char, flags: c_int) -> *mut c_void;
+    fn dlsym(handle: *mut c_void, symbol: *const c_char) -> *mut c_void;
+    fn dlclose(handle: *mut c_void) -> c_int;
+    fn dlerror() -> *const c_char;
+}
+
+struct DlHandle(*mut c_void);
+
+// Safety: dynamic library handle is immutable and released once on drop.
+unsafe impl Send for DlHandle {}
+unsafe impl Sync for DlHandle {}
+
+impl Drop for DlHandle {
+    fn drop(&mut self) {
+        #[cfg(unix)]
+        if !self.0.is_null() {
+            // Safety: handle came from dlopen.
+            unsafe {
+                dlclose(self.0);
+            }
+        }
+    }
+}
+
+pub struct KimiFastLib {
+    _dl: DlHandle,
+    init: FnInit,
+    step_verify: FnVerify,
+    prefill_chunk: FnPrefill,
+    commit: FnCommit,
+    run_follower: FnFollower,
+    free: FnFree,
+    single_logprobs: Option<SingleLogprobsVtable>,
+    query_caps: Option<FnQueryCaps>,
+    batch: Option<BatchVtable>,
+}
+
+// Safety: loaded shared library function pointers are immutable and thread-safe.
+unsafe impl Send for KimiFastLib {}
+unsafe impl Sync for KimiFastLib {}
+
+impl KimiFastLib {
+    #[cfg(unix)]
+    pub fn load(explicit: Option<&Path>) -> Result<Self, String> {
+        let mut candidates: Vec<String> = Vec::new();
+        if let Some(p) = explicit {
+            let path_str = p.to_string_lossy().into_owned();
+            if path_str.is_empty() {
+                return Err("explicit --lib path must not be empty".into());
+            }
+            candidates.push(path_str);
+        } else {
+            if let Ok(env_p) = std::env::var("KIMI_FAST_LIB")
+                && !env_p.is_empty()
+            {
+                candidates.push(env_p);
+            }
+            candidates.push("./build/libkimi_fast.so".into());
+            candidates.push("libkimi_fast.so".into());
+            candidates.push("/usr/local/lib/libkimi_fast.so".into());
+            #[cfg(target_os = "macos")]
+            {
+                candidates.push("./build/libkimi_fast.dylib".into());
+                candidates.push("libkimi_fast.dylib".into());
+            }
+        }
+
+        let mut last_err = String::from("libkimi_fast.so not found");
+        for path in &candidates {
+            let cpath = match CString::new(path.as_str()) {
+                Ok(c) => c,
+                Err(_) => {
+                    last_err = format!("library path contains interior NUL byte: {path:?}");
+                    continue;
+                }
+            };
+            // Safety: valid NUL-terminated path passed to POSIX dlopen.
+            let raw = unsafe { dlopen(cpath.as_ptr(), RTLD_NOW | RTLD_LOCAL) };
+            if raw.is_null() {
+                // Safety: dlerror returns static/TLS NUL-terminated string.
+                let err = unsafe { dlerror() };
+                if !err.is_null() {
+                    last_err = unsafe { CStr::from_ptr(err) }
+                        .to_string_lossy()
+                        .into_owned();
+                }
+                continue;
+            }
+            // Immediately bind RAII guard so any missing symbol closes the handle cleanly.
+            let dl = DlHandle(raw);
+            let sym = |name: &str| -> Result<*mut c_void, String> {
+                let cname = CString::new(name).map_err(|e| e.to_string())?;
+                // Safety: valid dl handle and NUL-terminated symbol name.
+                let ptr = unsafe { dlsym(dl.0, cname.as_ptr()) };
+                if ptr.is_null() {
+                    return Err(format!("missing symbol {name} in {path}"));
+                }
+                Ok(ptr)
+            };
+            let opt_sym = |name: &str| -> Option<*mut c_void> {
+                let cname = CString::new(name).ok()?;
+                // Safety: valid dl handle and NUL-terminated symbol name.
+                let ptr = unsafe { dlsym(dl.0, cname.as_ptr()) };
+                (!ptr.is_null()).then_some(ptr)
+            };
+
+            let resolved = (|| -> Result<(FnInit, FnVerify, FnPrefill, FnCommit, FnFollower, FnFree), String> {
+                // Safety: symbol signatures match `include/kimi_fast.h` C ABI.
+                Ok((
+                    unsafe { std::mem::transmute::<*mut c_void, FnInit>(sym("kimi_fast_init")?) },
+                    unsafe {
+                        std::mem::transmute::<*mut c_void, FnVerify>(sym("kimi_fast_step_verify")?)
+                    },
+                    unsafe {
+                        std::mem::transmute::<*mut c_void, FnPrefill>(sym(
+                            "kimi_fast_prefill_chunk",
+                        )?)
+                    },
+                    unsafe {
+                        std::mem::transmute::<*mut c_void, FnCommit>(sym("kimi_fast_commit")?)
+                    },
+                    unsafe {
+                        std::mem::transmute::<*mut c_void, FnFollower>(sym(
+                            "kimi_fast_run_follower",
+                        )?)
+                    },
+                    unsafe { std::mem::transmute::<*mut c_void, FnFree>(sym("kimi_fast_free")?) },
+                ))
+            })();
+
+            match resolved {
+                Ok((init, step_verify, prefill_chunk, commit, run_follower, free)) => {
+                    // Dynamically probe optional logprobs + v8 batched serving symbols.
+                    // Safety: symbol signatures match `include/kimi_fast.h` & `include/kimi_fast_batch.h`.
+                    let single_logprobs = match (
+                        opt_sym("kimi_fast_set_top_logprobs"),
+                        opt_sym("kimi_fast_get_step_logprobs"),
+                    ) {
+                        (Some(set_fn), Some(get_fn)) => Some(SingleLogprobsVtable {
+                            set_top_logprobs: unsafe {
+                                std::mem::transmute::<*mut c_void, FnSetTopLogprobs>(set_fn)
+                            },
+                            get_step_logprobs: unsafe {
+                                std::mem::transmute::<*mut c_void, FnGetStepLogprobs>(get_fn)
+                            },
+                        }),
+                        _ => None,
+                    };
+                    let query_caps = opt_sym("kimi_fast_query_caps")
+                        .map(|p| unsafe { std::mem::transmute::<*mut c_void, FnQueryCaps>(p) });
+                    let (seq_set_logprobs, seq_step_logprobs) = match (
+                        opt_sym("kimi_fast_seq_set_logprobs"),
+                        opt_sym("kimi_fast_seq_step_logprobs"),
+                    ) {
+                        (Some(set_fn), Some(step_fn)) => (
+                            Some(unsafe {
+                                std::mem::transmute::<*mut c_void, FnSeqSetLogprobs>(set_fn)
+                            }),
+                            Some(unsafe {
+                                std::mem::transmute::<*mut c_void, FnSeqStepLogprobs>(step_fn)
+                            }),
+                        ),
+                        _ => (None, None),
+                    };
+                    let batch = match (
+                        opt_sym("kimi_fast_seq_acquire"),
+                        opt_sym("kimi_fast_batch_step"),
+                        opt_sym("kimi_fast_seq_release"),
+                    ) {
+                        (Some(acq), Some(step), Some(rel)) => Some(BatchVtable {
+                            seq_acquire: unsafe {
+                                std::mem::transmute::<*mut c_void, FnSeqAcquire>(acq)
+                            },
+                            batch_step: unsafe {
+                                std::mem::transmute::<*mut c_void, FnBatchStep>(step)
+                            },
+                            seq_release: unsafe {
+                                std::mem::transmute::<*mut c_void, FnSeqRelease>(rel)
+                            },
+                            seq_set_logprobs,
+                            seq_step_logprobs,
+                        }),
+                        _ => None,
+                    };
+
+                    return Ok(Self {
+                        _dl: dl,
+                        init,
+                        step_verify,
+                        prefill_chunk,
+                        commit,
+                        run_follower,
+                        free,
+                        single_logprobs,
+                        query_caps,
+                        batch,
+                    });
+                }
+                Err(e) => {
+                    last_err = e;
+                    // `dl` drops here, invoking dlclose before trying the next candidate.
+                }
+            }
+        }
+        if let Some(p) = explicit {
+            return Err(format!(
+                "failed to load explicitly specified --lib {}: {last_err}",
+                p.display()
+            ));
+        }
+        Err(format!("failed to load libkimi_fast.so ({last_err})"))
+    }
+
+    #[cfg(not(unix))]
+    pub fn load(_explicit: Option<&Path>) -> Result<Self, String> {
+        Err("kimi-serve requires Unix dlopen".into())
+    }
+}
+
+#[derive(Clone, Debug, Default, Serialize)]
+pub struct SpecStats {
+    pub steps: u64,
+    pub drafted: u64,
+    pub accepted: u64,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub accepted_hist: Vec<u64>,
+}
+
+impl SpecStats {
+    pub fn record(&mut self, drafted: u64, accepted: u64) {
+        self.steps += 1;
+        self.drafted += drafted;
+        self.accepted += accepted;
+        let idx = accepted as usize;
+        if self.accepted_hist.len() <= idx {
+            self.accepted_hist.resize(idx + 1, 0);
+        }
+        self.accepted_hist[idx] += 1;
+    }
+}
+
+pub struct InitParams<'a> {
+    pub rank: u32,
+    pub world_size: u32,
+    pub max_context: u32,
+    pub max_batch_rows: u32,
+    pub enable_ec_mxfp8: bool,
+    pub enable_dspark: bool,
+    pub enable_l2_prefetch: bool,
+    pub pack_path: &'a Path,
+    pub rdma_devs: &'a str,
+    pub peers: &'a str,
+    pub spec_len: usize,
+    pub tree_budget: Option<u32>,
+}
+
+/// Parameters for one request submitted to the async continuous-batching scheduler.
+pub struct BatchGenParams {
+    pub prompt: Vec<u32>,
+    pub max_tokens: usize,
+    pub stop_ids: Vec<u32>,
+    pub seed: u64,
+    pub temperature: f32,
+    pub top_p: f32,
+    pub top_logprobs: Option<usize>,
+}
+
+/// Asynchronous events streamed from the continuous-batching worker to an HTTP handler.
+#[derive(Debug)]
+pub enum BatchEvent {
+    Admitted {
+        prefix_hit_tokens: u32,
+    },
+    Tokens {
+        tokens: Vec<u32>,
+        logprobs: Vec<TokenLogprob>,
+        drafted: u64,
+        accepted: u64,
+    },
+    Done {
+        generated: usize,
+        hit_stop: bool,
+        prefix_hit_tokens: u32,
+        stats: SpecStats,
+    },
+    Error(String),
+}
+
+struct HandleGuard {
+    lib: KimiFastLib,
+    handle: *mut KimiFastHandle,
+    step_seq: u32,
+    last_single_top_logprobs: u32,
+}
+
+// Safety: exclusively owned by either `Mutex<HandleGuard>` or the single `BatchWorker` thread.
+unsafe impl Send for HandleGuard {}
+
+impl Drop for HandleGuard {
+    fn drop(&mut self) {
+        if !self.handle.is_null() {
+            // Safety: handle returned by `kimi_fast_init`.
+            unsafe {
+                (self.lib.free)(self.handle);
+            }
+        }
+    }
+}
+
+struct PendingBatchReq {
+    params: BatchGenParams,
+    cancel: Arc<AtomicBool>,
+    tx: tokio_mpsc::Sender<BatchEvent>,
+}
+
+struct ActiveBatchSeq {
+    seq_id: u32,
+    max_tokens: usize,
+    stop_ids: Vec<u32>,
+    top_logprobs: Option<usize>,
+    generated: usize,
+    prefix_hit_tokens: u32,
+    stats: SpecStats,
+    cancel: Arc<AtomicBool>,
+    tx: tokio_mpsc::Sender<BatchEvent>,
+}
+
+struct SchedInbox {
+    queue: VecDeque<PendingBatchReq>,
+    shutdown: bool,
+}
+
+struct BatchScheduler {
+    inbox: Arc<(Mutex<SchedInbox>, Condvar)>,
+    worker: Option<std::thread::JoinHandle<()>>,
+}
+
+impl BatchScheduler {
+    fn start(
+        guard: HandleGuard,
+        vtable: BatchVtable,
+        max_concurrency: usize,
+        healthy: Arc<AtomicBool>,
+        prefix_counters: Arc<PrefixCacheCounters>,
+    ) -> Result<Self, String> {
+        let inbox = Arc::new((
+            Mutex::new(SchedInbox {
+                queue: VecDeque::new(),
+                shutdown: false,
+            }),
+            Condvar::new(),
+        ));
+        let inbox_bg = inbox.clone();
+        let max_c = max_concurrency.clamp(1, KIMI_BATCH_MAX_CONCURRENCY);
+        let worker = std::thread::Builder::new()
+            .name("kimi-batch-sched".into())
+            .spawn(move || {
+                run_batch_worker(guard, vtable, max_c, inbox_bg, healthy, prefix_counters);
+            })
+            .map_err(|e| format!("failed to spawn kimi-batch-sched thread: {e}"))?;
+        Ok(Self {
+            inbox,
+            worker: Some(worker),
+        })
+    }
+
+    fn submit(
+        &self,
+        params: BatchGenParams,
+        cancel: Arc<AtomicBool>,
+    ) -> Result<tokio_mpsc::Receiver<BatchEvent>, String> {
+        let (tx, rx) = tokio_mpsc::channel(BATCH_EVENT_CHANNEL_CAPACITY);
+        let (lock, cvar) = &*self.inbox;
+        let mut g = lock.lock().map_err(|_| "batch scheduler inbox poisoned")?;
+        if g.shutdown {
+            return Err("batch scheduler shutting down".into());
+        }
+        g.queue.push_back(PendingBatchReq { params, cancel, tx });
+        cvar.notify_one();
+        Ok(rx)
+    }
+
+    fn notify(&self) {
+        let (lock, cvar) = &*self.inbox;
+        if let Ok(_g) = lock.lock() {
+            cvar.notify_one();
+        }
+    }
+}
+
+impl Drop for BatchScheduler {
+    fn drop(&mut self) {
+        let (lock, cvar) = &*self.inbox;
+        if let Ok(mut g) = lock.lock() {
+            g.shutdown = true;
+            cvar.notify_all();
+        }
+        if let Some(handle) = self.worker.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+fn run_batch_worker(
+    guard: HandleGuard,
+    vtable: BatchVtable,
+    max_concurrency: usize,
+    inbox: Arc<(Mutex<SchedInbox>, Condvar)>,
+    healthy: Arc<AtomicBool>,
+    prefix_counters: Arc<PrefixCacheCounters>,
+) {
+    let mut pending: VecDeque<PendingBatchReq> = VecDeque::new();
+    let mut active: Vec<ActiveBatchSeq> = Vec::with_capacity(max_concurrency);
+    let mut zombie_releases: Vec<u32> = Vec::new();
+    let mut raw_lps: Vec<KimiTokenLogprob> = Vec::new();
+
+    let release_seq = |seq_id: u32, zombies: &mut Vec<u32>| {
+        // Safety: handle owned exclusively by this worker thread; seq_id came from seq_acquire.
+        let mut rc = unsafe { (vtable.seq_release)(guard.handle, seq_id) };
+        if rc != 0 && rc != KIMI_BATCH_ERR_NOT_FOUND {
+            rc = unsafe { (vtable.seq_release)(guard.handle, seq_id) };
+        }
+        if rc != 0 && rc != KIMI_BATCH_ERR_NOT_FOUND {
+            healthy.store(false, Ordering::Release);
+            if !zombies.contains(&seq_id) {
+                zombies.push(seq_id);
+            }
+        }
+    };
+
+    loop {
+        // 1. Drain newly arrived requests (sleep on condvar only when completely idle).
+        let shutdown = {
+            let (lock, cvar) = &*inbox;
+            let Ok(mut g) = lock.lock() else {
+                break;
+            };
+            while !g.shutdown && g.queue.is_empty() && active.is_empty() && pending.is_empty() {
+                g = match cvar.wait(g) {
+                    Ok(ng) => ng,
+                    Err(_) => return,
+                };
+            }
+            while let Some(req) = g.queue.pop_front() {
+                pending.push_back(req);
+            }
+            g.shutdown
+        };
+
+        // Best-effort retry of any previously failed sequence releases.
+        if !zombie_releases.is_empty() {
+            zombie_releases.retain(|&seq_id| {
+                // Safety: handle owned exclusively by this worker thread.
+                let rc = unsafe { (vtable.seq_release)(guard.handle, seq_id) };
+                rc != 0 && rc != KIMI_BATCH_ERR_NOT_FOUND
+            });
+        }
+
+        if shutdown {
+            for seq in active.drain(..) {
+                release_seq(seq.seq_id, &mut zombie_releases);
+            }
+            for req in pending.drain(..) {
+                let _ = req
+                    .tx
+                    .try_send(BatchEvent::Error("server shutting down".into()));
+            }
+            break;
+        }
+
+        // 2. Immediate cancellation sweep across BOTH pending and active sequences!
+        pending.retain(|req| !req.cancel.load(Ordering::Acquire) && !req.tx.is_closed());
+        let mut i = 0;
+        while i < active.len() {
+            if active[i].cancel.load(Ordering::Acquire) || active[i].tx.is_closed() {
+                let seq = active.swap_remove(i);
+                release_seq(seq.seq_id, &mut zombie_releases);
+            } else {
+                i += 1;
+            }
+        }
+
+        // 3. Admit pending requests up to `max_concurrency` (counting unreleased zombie slots!).
+        while active.len() + zombie_releases.len() < max_concurrency {
+            let Some(req) = pending.pop_front() else {
+                break;
+            };
+            if req.cancel.load(Ordering::Acquire) || req.tx.is_closed() {
+                continue;
+            }
+            if req.params.prompt.is_empty() {
+                let _ = req.tx.try_send(BatchEvent::Error("empty prompt".into()));
+                continue;
+            }
+            if !healthy.load(Ordering::Acquire) {
+                let _ = req.tx.try_send(BatchEvent::Error(
+                    "engine unhealthy after prior fatal device/RDMA error".into(),
+                ));
+                continue;
+            }
+
+            let mut seq_id: u32 = 0;
+            let mut prefix_hit: u32 = 0;
+            // Safety: handle owned exclusively by worker; prompt buffer lives across the FFI call.
+            let rc = unsafe {
+                (vtable.seq_acquire)(
+                    guard.handle,
+                    req.params.prompt.as_ptr(),
+                    req.params.prompt.len() as u32,
+                    req.params.seed,
+                    req.params.temperature,
+                    req.params.top_p,
+                    req.params.max_tokens.max(1) as u32,
+                    &mut seq_id,
+                    &mut prefix_hit,
+                )
+            };
+
+            if rc == 0 {
+                let prompt_len_u32 = req.params.prompt.len() as u32;
+                if prefix_hit > prompt_len_u32
+                    || !prefix_hit.is_multiple_of(KIMI_BATCH_PREFIX_BLOCK_TOKENS)
+                {
+                    release_seq(seq_id, &mut zombie_releases);
+                    let _ = req.tx.try_send(BatchEvent::Error(format!(
+                        "kimi_fast_seq_acquire returned invalid prefix_hit_tokens={prefix_hit} for prompt_len={prompt_len_u32}"
+                    )));
+                    continue;
+                }
+                prefix_counters.record_acquire(u64::from(prefix_hit));
+                if let Some(req_k) = req.params.top_logprobs {
+                    let Some(set_lp) = vtable.seq_set_logprobs else {
+                        release_seq(seq_id, &mut zombie_releases);
+                        let _ = req.tx.try_send(BatchEvent::Error(
+                            "logprobs symbols unavailable in loaded libkimi_fast.so".into(),
+                        ));
+                        continue;
+                    };
+                    let extract_k = (req_k as u32).clamp(1, KIMI_MAX_TOP_LOGPROBS as u32);
+                    // Safety: seq_id was just acquired and guard.handle is exclusively owned here.
+                    let lprc = unsafe { set_lp(guard.handle, seq_id, extract_k) };
+                    if lprc != 0 {
+                        release_seq(seq_id, &mut zombie_releases);
+                        let _ = req.tx.try_send(BatchEvent::Error(format!(
+                            "kimi_fast_seq_set_logprobs failed: {lprc}"
+                        )));
+                        continue;
+                    }
+                }
+                if req
+                    .tx
+                    .try_send(BatchEvent::Admitted {
+                        prefix_hit_tokens: prefix_hit,
+                    })
+                    .is_err()
+                {
+                    release_seq(seq_id, &mut zombie_releases);
+                    continue;
+                }
+                active.push(ActiveBatchSeq {
+                    seq_id,
+                    max_tokens: req.params.max_tokens.max(1),
+                    stop_ids: req.params.stop_ids,
+                    top_logprobs: req.params.top_logprobs,
+                    generated: 0,
+                    prefix_hit_tokens: prefix_hit,
+                    stats: SpecStats::default(),
+                    cancel: req.cancel,
+                    tx: req.tx,
+                });
+            } else if rc == KIMI_BATCH_ERR_ADMISSION || (rc == -2 && !active.is_empty()) {
+                // Transient admission backpressure: requeue at front and step active sequences first.
+                pending.push_front(req);
+                break;
+            } else {
+                if rc <= -2 && rc != KIMI_BATCH_ERR_ADMISSION && rc != -11 && rc != -12 {
+                    healthy.store(false, Ordering::Release);
+                }
+                let _ = req.tx.try_send(BatchEvent::Error(format!(
+                    "kimi_fast_seq_acquire failed: {rc}"
+                )));
+            }
+        }
+
+        if active.is_empty() {
+            // If no sequences are active and pending requests cannot be admitted, fail cleanly
+            // rather than spinning forever.
+            if let Some(req) = pending.pop_front() {
+                let msg = if !healthy.load(Ordering::Acquire) {
+                    "engine unhealthy after prior fatal device/RDMA error"
+                } else {
+                    "engine memory admission rejected request"
+                };
+                let _ = req.tx.try_send(BatchEvent::Error(msg.into()));
+            }
+            continue;
+        }
+
+        // 4. Execute ONE heterogeneous continuous-batching step across all active sequences!
+        let n_active = active.len().min(KIMI_BATCH_MAX_CONCURRENCY);
+        let mut seq_ids = [0u32; KIMI_BATCH_MAX_CONCURRENCY];
+        let mut results = [KimiBatchSeqResult::default(); KIMI_BATCH_MAX_CONCURRENCY];
+        for (idx, seq) in active.iter().take(n_active).enumerate() {
+            seq_ids[idx] = seq.seq_id;
+        }
+
+        // Safety: handle owned exclusively by worker; arrays sized to n_active <= 16.
+        let rc = unsafe {
+            (vtable.batch_step)(
+                guard.handle,
+                seq_ids.as_ptr(),
+                n_active as u32,
+                results.as_mut_ptr(),
+            )
+        };
+
+        if rc != 0 {
+            if rc <= -2 && rc != KIMI_BATCH_ERR_ADMISSION && rc != -11 && rc != -12 {
+                healthy.store(false, Ordering::Release);
+            }
+            let msg = format!("kimi_fast_batch_step failed: {rc}");
+            for seq in active.drain(..) {
+                release_seq(seq.seq_id, &mut zombie_releases);
+                let _ = seq.tx.try_send(BatchEvent::Error(msg.clone()));
+            }
+            continue;
+        }
+
+        // 5. Route per-sequence results back to each async HTTP handler and release finished/cancelled seqs.
+        let mut finished_indices: Vec<usize> = Vec::new();
+        for (res_idx, res) in results.iter().take(n_active).enumerate() {
+            let Some(active_idx) = active
+                .iter()
+                .position(|s| s.seq_id == res.seq_id)
+                .or_else(|| (res_idx < active.len()).then_some(res_idx))
+            else {
+                continue;
+            };
+            let seq = &mut active[active_idx];
+            if res.status != 0 {
+                let _ = seq.tx.try_send(BatchEvent::Error(format!(
+                    "kimi_fast_batch_step seq {} failed: {}",
+                    seq.seq_id, res.status
+                )));
+                finished_indices.push(active_idx);
+                continue;
+            }
+
+            let drafted = u64::from(res.drafted_tokens);
+            let accepted_draft = u64::from(res.accepted_draft_tokens);
+            if drafted > 0 {
+                seq.stats.record(drafted, accepted_draft);
+            }
+
+            let count = (res.num_tokens as usize).min(KIMI_BATCH_MAX_STEP_TOKENS);
+            let mut lp_ready = false;
+            if count > 0
+                && let Some(req_k) = seq.top_logprobs
+            {
+                let Some(step_lp) = vtable.seq_step_logprobs else {
+                    let _ = seq.tx.try_send(BatchEvent::Error(
+                        "kimi_fast_seq_step_logprobs unavailable".into(),
+                    ));
+                    finished_indices.push(active_idx);
+                    continue;
+                };
+                if raw_lps.len() < KIMI_BATCH_MAX_STEP_TOKENS {
+                    raw_lps.resize(KIMI_BATCH_MAX_STEP_TOKENS, KimiTokenLogprob::default());
+                }
+                let mut lp_cnt: u32 = 0;
+                // Safety: guard.handle owned exclusively by worker; raw_lps sized to KIMI_BATCH_MAX_STEP_TOKENS.
+                let lprc = unsafe {
+                    step_lp(
+                        guard.handle,
+                        seq.seq_id,
+                        raw_lps.as_mut_ptr(),
+                        KIMI_BATCH_MAX_STEP_TOKENS as u32,
+                        &mut lp_cnt,
+                    )
+                };
+                if lprc != 0 || (lp_cnt as usize) < count {
+                    let _ = seq.tx.try_send(BatchEvent::Error(format!(
+                        "kimi_fast_seq_step_logprobs failed for seq {}: rc={lprc}, count={lp_cnt}/{count}",
+                        seq.seq_id
+                    )));
+                    finished_indices.push(active_idx);
+                    continue;
+                }
+                lp_ready = req_k <= KIMI_MAX_TOP_LOGPROBS;
+            }
+
+            let mut emit_toks: Vec<u32> = Vec::with_capacity(count);
+            let mut emit_logprobs: Vec<TokenLogprob> = if lp_ready {
+                Vec::with_capacity(count)
+            } else {
+                Vec::new()
+            };
+            let mut hit_stop = false;
+            let mut hit_len = false;
+            for (tok_idx, &tok) in res.tokens.iter().take(count).enumerate() {
+                if seq.stop_ids.contains(&tok) {
+                    hit_stop = true;
+                    break;
+                }
+                emit_toks.push(tok);
+                if lp_ready && let Some(req_k) = seq.top_logprobs {
+                    emit_logprobs.push(raw_lps[tok_idx].into_token_logprob(req_k));
+                }
+                seq.generated += 1;
+                if seq.generated >= seq.max_tokens {
+                    hit_len = true;
+                    break;
+                }
+            }
+
+            let mut client_gone = seq.cancel.load(Ordering::Acquire) || seq.tx.is_closed();
+            if !client_gone
+                && (!emit_toks.is_empty() || drafted > 0)
+                && seq
+                    .tx
+                    .try_send(BatchEvent::Tokens {
+                        tokens: emit_toks,
+                        logprobs: emit_logprobs,
+                        drafted,
+                        accepted: accepted_draft,
+                    })
+                    .is_err()
+            {
+                // Bounded channel full or closed: abort sequence immediately to protect worker memory.
+                client_gone = true;
+            }
+
+            let engine_finished = (res.flags & KIMI_BATCH_RES_FINISHED) != 0;
+            if hit_stop || hit_len || engine_finished || client_gone {
+                if !client_gone {
+                    let _ = seq.tx.try_send(BatchEvent::Done {
+                        generated: seq.generated,
+                        hit_stop: hit_stop || (engine_finished && !hit_len),
+                        prefix_hit_tokens: seq.prefix_hit_tokens,
+                        stats: seq.stats.clone(),
+                    });
+                }
+                finished_indices.push(active_idx);
+            }
+        }
+
+        // Remove & release finished/cancelled sequences in descending index order.
+        finished_indices.sort_unstable();
+        finished_indices.dedup();
+        for idx in finished_indices.into_iter().rev() {
+            let seq = active.swap_remove(idx);
+            release_seq(seq.seq_id, &mut zombie_releases);
+        }
+    }
+}
+
+enum EngineMode {
+    SingleStream(Mutex<HandleGuard>),
+    Batched(BatchScheduler),
+}
+
+pub struct FastEngine {
+    mode: EngineMode,
+    healthy: Arc<AtomicBool>,
+    prefix_counters: Arc<PrefixCacheCounters>,
+    pub caps: EngineCaps,
+    pub max_batch_rows: usize,
+    pub spec_len: usize,
+    pub use_dspark: bool,
+    pub tree_budget: Option<u32>,
+}
+
+impl FastEngine {
+    pub fn open(lib: KimiFastLib, p: &InitParams<'_>) -> Result<Self, String> {
+        let pack_c =
+            CString::new(p.pack_path.to_string_lossy().as_ref()).map_err(|e| e.to_string())?;
+        let rdma_c = CString::new(p.rdma_devs).map_err(|e| e.to_string())?;
+        let peers_c = CString::new(p.peers).map_err(|e| e.to_string())?;
+
+        let cfg = KimiFastConfig {
+            rank: p.rank,
+            world_size: p.world_size,
+            max_context: p.max_context,
+            max_batch_rows: p.max_batch_rows,
+            enable_ec_mxfp8: u32::from(p.enable_ec_mxfp8),
+            enable_dspark: u32::from(p.enable_dspark),
+            enable_l2_prefetch: u32::from(p.enable_l2_prefetch),
+            pack_path: pack_c.as_ptr(),
+            rdma_devs: rdma_c.as_ptr(),
+            peers: peers_c.as_ptr(),
+        };
+
+        let mut handle: *mut KimiFastHandle = std::ptr::null_mut();
+        // Safety: config pointers remain valid for the duration of `kimi_fast_init`.
+        let rc = unsafe { (lib.init)(&cfg, &mut handle) };
+        if rc != 0 || handle.is_null() {
+            return Err(format!("kimi_fast_init failed with status {rc}"));
+        }
+
+        // Fail-closed capability negotiation via `kimi_fast_query_caps`.
+        // Batched mode & stochastic sampling require a valid `abi_version == 1` caps response.
+        let batch_vtable = lib.batch;
+        let mut raw_caps = KimiFastCaps::default();
+        let has_valid_caps = match lib.query_caps {
+            Some(qfn) => {
+                // Safety: handle just returned by `kimi_fast_init`.
+                unsafe {
+                    qfn(handle, &mut raw_caps) == 0
+                        && raw_caps.abi_version == KIMI_BATCH_ABI_VERSION
+                }
+            }
+            None => false,
+        };
+
+        let caps = if has_valid_caps {
+            let can_batch = batch_vtable.is_some()
+                && raw_caps.supports_batching != 0
+                && raw_caps.max_concurrency > 0;
+            EngineCaps {
+                max_context_tokens: if raw_caps.max_context_tokens > 0 {
+                    raw_caps.max_context_tokens
+                } else {
+                    p.max_context
+                },
+                max_concurrency: if can_batch {
+                    raw_caps
+                        .max_concurrency
+                        .clamp(1, KIMI_BATCH_MAX_CONCURRENCY as u32)
+                } else {
+                    1
+                },
+                kv_pool_tokens: if raw_caps.kv_pool_tokens > 0 {
+                    raw_caps.kv_pool_tokens
+                } else {
+                    u64::from(p.max_context)
+                },
+                supports_t_gt_0: can_batch && raw_caps.supports_t_gt_0 != 0,
+                supports_batching: can_batch,
+                supports_prefix_cache: can_batch && raw_caps.supports_prefix_cache != 0,
+                kv_precision: raw_caps.kv_precision,
+                supports_logprobs: if can_batch {
+                    raw_caps.supports_logprobs != 0
+                        && batch_vtable.is_some_and(|b| {
+                            b.seq_set_logprobs.is_some() && b.seq_step_logprobs.is_some()
+                        })
+                } else {
+                    lib.single_logprobs.is_some()
+                },
+            }
+        } else {
+            EngineCaps {
+                max_context_tokens: p.max_context,
+                max_concurrency: 1,
+                kv_pool_tokens: u64::from(p.max_context),
+                supports_t_gt_0: false,
+                supports_batching: false,
+                supports_prefix_cache: false,
+                kv_precision: 0,
+                supports_logprobs: lib.single_logprobs.is_some(),
+            }
+        };
+
+        let aligned_chunk = {
+            let m = (p.max_batch_rows as usize).max(6);
+            m - (m % 6)
+        };
+
+        let guard = HandleGuard {
+            lib,
+            handle,
+            step_seq: 0,
+            last_single_top_logprobs: 0,
+        };
+        let healthy = Arc::new(AtomicBool::new(true));
+        let prefix_counters = Arc::new(PrefixCacheCounters::default());
+
+        let force_single = std::env::var("KIMI_SERVE_SINGLE_STREAM")
+            .ok()
+            .as_deref()
+            == Some("1");
+        // Follower ranks (rank > 0) stay in SingleStream mode to call `run_follower`.
+        let mode = if p.rank == 0 && caps.supports_batching && !force_single {
+            let vt = batch_vtable.expect("batch vtable present when supports_batching is true");
+            EngineMode::Batched(BatchScheduler::start(
+                guard,
+                vt,
+                caps.max_concurrency as usize,
+                healthy.clone(),
+                prefix_counters.clone(),
+            )?)
+        } else {
+            EngineMode::SingleStream(Mutex::new(guard))
+        };
+
+        Ok(Self {
+            mode,
+            healthy,
+            prefix_counters,
+            caps,
+            max_batch_rows: aligned_chunk,
+            spec_len: p.spec_len.clamp(1, KIMI_MAX_DECODE_M),
+            use_dspark: p.enable_dspark,
+            tree_budget: p.tree_budget,
+        })
+    }
+
+    pub fn supports_batching(&self) -> bool {
+        matches!(self.mode, EngineMode::Batched(_))
+    }
+
+    pub fn prefix_counters(&self) -> Arc<PrefixCacheCounters> {
+        self.prefix_counters.clone()
+    }
+
+    /// Submits a request to the async continuous-batching scheduler (zero global mutex!).
+    pub fn submit_batch(
+        &self,
+        params: BatchGenParams,
+        cancel: Arc<AtomicBool>,
+    ) -> Result<tokio_mpsc::Receiver<BatchEvent>, String> {
+        if !self.healthy.load(Ordering::Acquire) {
+            return Err("engine unhealthy after prior fatal device/RDMA error".into());
+        }
+        match &self.mode {
+            EngineMode::Batched(sched) => sched.submit(params, cancel),
+            EngineMode::SingleStream(_) => {
+                Err("batched API unavailable on single-stream libkimi_fast.so".into())
+            }
+        }
+    }
+
+    /// Wakes the continuous-batching worker promptly after a client cancels.
+    pub fn notify_cancel(&self) {
+        if let EngineMode::Batched(sched) = &self.mode {
+            sched.notify();
+        }
+    }
+
+    /// Returns true if the native engine handle is initialized and not poisoned.
+    pub fn is_healthy(&self) -> bool {
+        if !self.healthy.load(Ordering::Acquire) {
+            return false;
+        }
+        match &self.mode {
+            EngineMode::SingleStream(inner) => match inner.try_lock() {
+                Ok(g) => !g.handle.is_null(),
+                Err(TryLockError::WouldBlock) => true,
+                Err(TryLockError::Poisoned(_)) => false,
+            },
+            EngineMode::Batched(_) => true,
+        }
+    }
+
+    /// Blocks on follower lockstep command loop until rank 0 sends SHUTDOWN.
+    pub fn run_follower(self) -> Result<(), String> {
+        let inner = match &self.mode {
+            EngineMode::SingleStream(m) => m,
+            EngineMode::Batched(_) => {
+                return Err("run_follower cannot be invoked on rank 0 batched scheduler".into());
+            }
+        };
+        let guard = inner.lock().map_err(|_| "engine lock poisoned")?;
+        // Safety: handle is valid; runs follower loop until shutdown.
+        let rc = unsafe { (guard.lib.run_follower)(guard.handle) };
+        if rc != 0 {
+            return Err(format!("kimi_fast_run_follower exited with status {rc}"));
+        }
+        Ok(())
+    }
+
+    /// Prefills `prompt` in chunks (checking `is_cancelled` between chunks) and streams
+    /// each verified step's accepted token slice into `on_step`.
+    /// Used for legacy single-stream `libkimi_fast.so` builds (100% backward-compatible).
+    pub fn generate_steps<F, C>(
+        &self,
+        prompt: &[u32],
+        max_tokens: usize,
+        stop_ids: &[u32],
+        is_cancelled: C,
+        on_spec_step: impl Fn(u64, u64),
+        mut on_step: F,
+    ) -> Result<(usize, bool, SpecStats), String>
+    where
+        F: FnMut(&[u32]) -> bool,
+        C: Fn() -> bool,
+    {
+        self.generate_steps_with_logprobs(
+            prompt,
+            max_tokens,
+            stop_ids,
+            None,
+            is_cancelled,
+            on_spec_step,
+            |toks, _lps| on_step(toks),
+        )
+    }
+
+    /// Prefills `prompt` in chunks and streams each verified step's accepted tokens
+    /// alongside optional exact top-K logprobs into `on_step`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn generate_steps_with_logprobs<F, C>(
+        &self,
+        prompt: &[u32],
+        max_tokens: usize,
+        stop_ids: &[u32],
+        top_logprobs: Option<usize>,
+        is_cancelled: C,
+        on_spec_step: impl Fn(u64, u64),
+        on_step: F,
+    ) -> Result<(usize, bool, SpecStats), String>
+    where
+        F: FnMut(&[u32], &[TokenLogprob]) -> bool,
+        C: Fn() -> bool,
+    {
+        self.generate_steps_with_logprobs_forced(
+            prompt,
+            max_tokens,
+            stop_ids,
+            top_logprobs,
+            None,
+            is_cancelled,
+            on_spec_step,
+            on_step,
+        )
+    }
+
+    /// Diagnostic variant supporting optional teacher-forced token trajectories (`forced_tokens`):
+    /// runs the exact target forward pass at every position, emits the engine's exact logprobs,
+    /// and feeds `forced_tokens[t]` into step `t + 1` without stopping early.
+    #[allow(clippy::too_many_arguments)]
+    pub fn generate_steps_with_logprobs_forced<F, C>(
+        &self,
+        prompt: &[u32],
+        max_tokens: usize,
+        stop_ids: &[u32],
+        top_logprobs: Option<usize>,
+        forced_tokens: Option<&[u32]>,
+        is_cancelled: C,
+        on_spec_step: impl Fn(u64, u64),
+        mut on_step: F,
+    ) -> Result<(usize, bool, SpecStats), String>
+    where
+        F: FnMut(&[u32], &[TokenLogprob]) -> bool,
+        C: Fn() -> bool,
+    {
+        if prompt.is_empty() {
+            return Err("empty prompt".into());
+        }
+        if !self.healthy.load(Ordering::Acquire) {
+            return Err("engine unhealthy after prior fatal device/RDMA error".into());
+        }
+        if is_cancelled() {
+            return Ok((0, true, SpecStats::default()));
+        }
+        let inner = match &self.mode {
+            EngineMode::SingleStream(m) => m,
+            EngineMode::Batched(_) => {
+                return Err("use submit_batch when continuous batching is active".into());
+            }
+        };
+        let mut eng = inner.lock().map_err(|_| "engine lock poisoned")?;
+        if eng.handle.is_null() {
+            self.healthy.store(false, Ordering::Release);
+            return Err("engine handle is null".into());
+        }
+
+        let lp_vt = match top_logprobs {
+            Some(_) => {
+                let vt = eng.lib.single_logprobs.ok_or_else(|| {
+                    "logprobs symbols unavailable in loaded libkimi_fast.so".to_string()
+                })?;
+                Some(vt)
+            }
+            None => {
+                if eng.last_single_top_logprobs != 0
+                    && let Some(vt) = eng.lib.single_logprobs
+                {
+                    // Reset only when previously non-zero so disabled requests avoid RDMA control bcast.
+                    // Safety: handle owned by locked mutex.
+                    if unsafe { (vt.set_top_logprobs)(eng.handle, 0) } == 0 {
+                        eng.last_single_top_logprobs = 0;
+                    }
+                }
+                None
+            }
+        };
+
+        struct LogprobResetGuard<'a> {
+            eng: &'a mut HandleGuard,
+            vt: Option<SingleLogprobsVtable>,
+        }
+        impl Drop for LogprobResetGuard<'_> {
+            fn drop(&mut self) {
+                if let Some(vt) = self.vt
+                    && !self.eng.handle.is_null()
+                    && self.eng.last_single_top_logprobs != 0
+                {
+                    // Safety: handle still valid while mutex guard `eng` is alive.
+                    if unsafe { (vt.set_top_logprobs)(self.eng.handle, 0) } == 0 {
+                        self.eng.last_single_top_logprobs = 0;
+                    }
+                }
+            }
+        }
+        let lp_guard = LogprobResetGuard {
+            eng: &mut *eng,
+            vt: lp_vt,
+        };
+
+        let mut next_tok: u32 = *prompt.last().unwrap_or(&0);
+        let mut pos: u32 = 0;
+        let chunks: Vec<&[u32]> = prompt.chunks(self.max_batch_rows).collect();
+        let last_chunk_idx = chunks.len().saturating_sub(1);
+        for (cidx, chunk) in chunks.into_iter().enumerate() {
+            if is_cancelled() {
+                return Ok((0, true, SpecStats::default()));
+            }
+            if let (Some(vt), Some(req_k)) = (lp_vt, top_logprobs) {
+                let k_val = if cidx == last_chunk_idx {
+                    (req_k as u32).clamp(1, KIMI_MAX_TOP_LOGPROBS as u32)
+                } else {
+                    0
+                };
+                if lp_guard.eng.last_single_top_logprobs != k_val {
+                    // Safety: handle owned by locked mutex.
+                    let lprc = unsafe { (vt.set_top_logprobs)(lp_guard.eng.handle, k_val) };
+                    if lprc != 0 {
+                        return Err(format!("kimi_fast_set_top_logprobs failed: {lprc}"));
+                    }
+                    lp_guard.eng.last_single_top_logprobs = k_val;
+                }
+            }
+            let mut out_tok: u32 = 0;
+            // Safety: valid handle and contiguous slice of token IDs.
+            let rc = unsafe {
+                (lp_guard.eng.lib.prefill_chunk)(
+                    lp_guard.eng.handle,
+                    0,
+                    chunk.as_ptr(),
+                    chunk.len() as u32,
+                    pos,
+                    &mut out_tok,
+                )
+            };
+            if rc != 0 {
+                if rc <= -2 {
+                    self.healthy.store(false, Ordering::Release);
+                }
+                return Err(format!("kimi_fast_prefill_chunk failed: {rc}"));
+            }
+            pos = pos.saturating_add(chunk.len() as u32);
+            next_tok = out_tok;
+        }
+
+        let forced = forced_tokens.filter(|ft| !ft.is_empty());
+        let max_tokens = match forced {
+            Some(ft) => ft.len().min(max_tokens.max(1)),
+            None => max_tokens.max(1),
+        };
+        let mut generated: usize = 0;
+        let mut stats = SpecStats::default();
+
+        let mut prefill_lps: Vec<TokenLogprob> = Vec::new();
+        if let (Some(vt), Some(req_k)) = (lp_vt, top_logprobs) {
+            let mut raw = [KimiTokenLogprob::default(); 1];
+            let mut cnt: u32 = 0;
+            // Safety: handle owned by locked mutex.
+            let lprc = unsafe { (vt.get_step_logprobs)(lp_guard.eng.handle, raw.as_mut_ptr(), 1, &mut cnt) };
+            if lprc != 0 || cnt < 1 {
+                return Err(format!(
+                    "kimi_fast_get_step_logprobs failed after prefill: rc={lprc}, count={cnt}"
+                ));
+            }
+            prefill_lps.push(raw[0].into_token_logprob(req_k));
+        }
+
+        if let Some(ft) = forced {
+            if is_cancelled() {
+                return Ok((0, true, stats));
+            }
+            next_tok = ft[0];
+            generated += 1;
+            if !on_step(&[next_tok], &prefill_lps) {
+                return Ok((generated, true, stats));
+            }
+        } else {
+            if stop_ids.contains(&next_tok) || is_cancelled() {
+                return Ok((0, true, stats));
+            }
+            generated += 1;
+            if !on_step(&[next_tok], &prefill_lps) {
+                return Ok((generated, true, stats));
+            }
+        }
+
+        let dspark_branches = self.tree_budget.unwrap_or(1).clamp(1, 3);
+        let mut raw_lps: Vec<KimiTokenLogprob> = Vec::new();
+
+        while generated < max_tokens {
+            if is_cancelled() {
+                return Ok((generated, true, stats));
+            }
+            lp_guard.eng.step_seq = lp_guard.eng.step_seq.wrapping_add(1);
+            let active_rows: usize = 1;
+            let flags =
+                1u32 | if active_rows > 1 && self.tree_budget.is_some() {
+                    1 << 1
+                } else {
+                    0
+                } | if active_rows > 1 && self.use_dspark {
+                    1 << 2
+                } else {
+                    0
+                };
+            let mut state = KimiStepState {
+                active_rows: active_rows as u32,
+                seq_id: 0,
+                kv_len: pos,
+                step_seq: lp_guard.eng.step_seq,
+                dspark_branches,
+                flags,
+                ..Default::default()
+            };
+            state.tokens[0] = next_tok;
+            state.positions[0] = pos;
+            state.tree_parent[0] = -1;
+            state.ancestor_mask[0] = 1;
+
+            let mut accepted = [0u32; KIMI_MAX_DECODE_M];
+            let mut n_acc: u32 = 0;
+            // Safety: valid handle and stack-allocated output buffers.
+            let rc = unsafe {
+                (lp_guard.eng.lib.step_verify)(
+                    lp_guard.eng.handle,
+                    &state,
+                    accepted.as_mut_ptr(),
+                    &mut n_acc,
+                )
+            };
+            if rc != 0 {
+                if rc <= -2 {
+                    self.healthy.store(false, Ordering::Release);
+                }
+                return Err(format!("kimi_fast_step_verify failed: {rc}"));
+            }
+            let count = (n_acc as usize).clamp(1, KIMI_MAX_DECODE_M);
+            if let Some(vt) = lp_vt {
+                if raw_lps.len() < KIMI_MAX_DECODE_M {
+                    raw_lps.resize(KIMI_MAX_DECODE_M, KimiTokenLogprob::default());
+                }
+                let mut lp_cnt: u32 = 0;
+                // Safety: handle owned by locked mutex.
+                let lprc = unsafe {
+                    (vt.get_step_logprobs)(
+                        lp_guard.eng.handle,
+                        raw_lps.as_mut_ptr(),
+                        KIMI_MAX_DECODE_M as u32,
+                        &mut lp_cnt,
+                    )
+                };
+                if lprc != 0 || (lp_cnt as usize) < count {
+                    return Err(format!(
+                        "kimi_fast_get_step_logprobs failed: rc={lprc}, count={lp_cnt}/{count}"
+                    ));
+                }
+            }
+
+            let mut path = [0u32; KIMI_MAX_DECODE_M];
+            for (i, slot) in path.iter_mut().take(count).enumerate() {
+                *slot = i as u32;
+            }
+            // Safety: commits accepted KDA/KV leaf on device.
+            let rc = unsafe {
+                (lp_guard.eng.lib.commit)(lp_guard.eng.handle, 0, path.as_ptr(), count as u32)
+            };
+            if rc != 0 {
+                if rc <= -2 {
+                    self.healthy.store(false, Ordering::Release);
+                }
+                return Err(format!("kimi_fast_commit failed: {rc}"));
+            }
+
+            if active_rows > 1 || self.use_dspark {
+                let eff_rows = if active_rows > 1 {
+                    active_rows
+                } else {
+                    self.tree_budget
+                        .map(|b| b as usize)
+                        .unwrap_or(self.spec_len)
+                        .max(count)
+                        .clamp(2, KIMI_MAX_DECODE_M)
+                };
+                let drafted_this = (eff_rows - 1) as u64;
+                let accepted_draft = count.saturating_sub(1).min(eff_rows - 1) as u64;
+                stats.record(drafted_this, accepted_draft);
+                on_spec_step(drafted_this, accepted_draft);
+            }
+
+            let mut batch = [0u32; KIMI_MAX_DECODE_M];
+            let mut lp_batch: Vec<TokenLogprob> = if top_logprobs.is_some() {
+                Vec::with_capacity(count)
+            } else {
+                Vec::new()
+            };
+            let mut batch_len = 0usize;
+            let mut hit_stop = false;
+            let mut hit_len = false;
+            if let Some(ft) = forced {
+                pos = pos.saturating_add(1);
+                let forced_tok = ft[generated];
+                next_tok = forced_tok;
+                batch[0] = forced_tok;
+                if let Some(req_k) = top_logprobs {
+                    lp_batch.push(raw_lps[0].into_token_logprob(req_k));
+                }
+                batch_len = 1;
+                generated += 1;
+                if generated >= max_tokens {
+                    hit_len = true;
+                }
+            } else {
+                for (tok_idx, &tok) in accepted.iter().take(count).enumerate() {
+                    pos = pos.saturating_add(1);
+                    next_tok = tok;
+                    if stop_ids.contains(&tok) {
+                        hit_stop = true;
+                        break;
+                    }
+                    batch[batch_len] = tok;
+                    if let Some(req_k) = top_logprobs {
+                        lp_batch.push(raw_lps[tok_idx].into_token_logprob(req_k));
+                    }
+                    batch_len += 1;
+                    generated += 1;
+                    if generated >= max_tokens {
+                        hit_len = true;
+                        break;
+                    }
+                }
+            }
+            if batch_len > 0 && !on_step(&batch[..batch_len], &lp_batch) {
+                return Ok((generated, true, stats));
+            }
+            if hit_stop {
+                return Ok((generated, true, stats));
+            }
+            if hit_len {
+                return Ok((generated, false, stats));
+            }
+        }
+
+        Ok((generated, false, stats))
+    }
+
+    /// Convenience wrapper invoking `on_token` once per generated token.
+    pub fn generate_tokens<F>(
+        &self,
+        prompt: &[u32],
+        max_tokens: usize,
+        stop_ids: &[u32],
+        on_spec_step: impl Fn(u64, u64),
+        mut on_token: F,
+    ) -> Result<(usize, bool, SpecStats), String>
+    where
+        F: FnMut(u32) -> bool,
+    {
+        self.generate_steps(
+            prompt,
+            max_tokens,
+            stop_ids,
+            || false,
+            on_spec_step,
+            |step_tokens| {
+                for &tok in step_tokens {
+                    if !on_token(tok) {
+                        return false;
+                    }
+                }
+                true
+            },
+        )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::mem::{align_of, offset_of, size_of};
+
+    #[test]
+    fn abi_layout_matches_c_header() {
+        assert_eq!(align_of::<KimiFastConfig>(), 8);
+        assert_eq!(size_of::<KimiFastConfig>(), 56);
+        assert_eq!(offset_of!(KimiFastConfig, rank), 0);
+        assert_eq!(offset_of!(KimiFastConfig, world_size), 4);
+        assert_eq!(offset_of!(KimiFastConfig, max_context), 8);
+        assert_eq!(offset_of!(KimiFastConfig, max_batch_rows), 12);
+        assert_eq!(offset_of!(KimiFastConfig, enable_ec_mxfp8), 16);
+        assert_eq!(offset_of!(KimiFastConfig, enable_dspark), 20);
+        assert_eq!(offset_of!(KimiFastConfig, enable_l2_prefetch), 24);
+        assert_eq!(offset_of!(KimiFastConfig, pack_path), 32);
+        assert_eq!(offset_of!(KimiFastConfig, rdma_devs), 40);
+        assert_eq!(offset_of!(KimiFastConfig, peers), 48);
+
+        assert_eq!(align_of::<KimiStepState>(), 64);
+        assert_eq!(size_of::<KimiStepState>(), 384);
+        assert_eq!(offset_of!(KimiStepState, active_rows), 0);
+        assert_eq!(offset_of!(KimiStepState, seq_id), 4);
+        assert_eq!(offset_of!(KimiStepState, kv_len), 8);
+        assert_eq!(offset_of!(KimiStepState, step_seq), 12);
+        assert_eq!(offset_of!(KimiStepState, tokens), 16);
+        assert_eq!(offset_of!(KimiStepState, positions), 80);
+        assert_eq!(offset_of!(KimiStepState, tree_parent), 144);
+        assert_eq!(offset_of!(KimiStepState, ancestor_mask), 208);
+        assert_eq!(offset_of!(KimiStepState, accepted_path), 272);
+        assert_eq!(offset_of!(KimiStepState, accepted_count), 336);
+        assert_eq!(offset_of!(KimiStepState, bonus_token), 340);
+        assert_eq!(offset_of!(KimiStepState, dspark_branches), 344);
+        assert_eq!(offset_of!(KimiStepState, flags), 348);
+        assert_eq!(offset_of!(KimiStepState, kv_block_table_ptr), 352);
+        assert_eq!(offset_of!(KimiStepState, rdma_ctl_ptr), 360);
+
+        assert_eq!(align_of::<KimiFastCaps>(), 64);
+        assert_eq!(size_of::<KimiFastCaps>(), 64);
+        assert_eq!(offset_of!(KimiFastCaps, abi_version), 0);
+        assert_eq!(offset_of!(KimiFastCaps, max_context_tokens), 4);
+        assert_eq!(offset_of!(KimiFastCaps, max_concurrency), 8);
+        assert_eq!(offset_of!(KimiFastCaps, supports_t_gt_0), 12);
+        assert_eq!(offset_of!(KimiFastCaps, supports_batching), 16);
+        assert_eq!(offset_of!(KimiFastCaps, supports_prefix_cache), 20);
+        assert_eq!(offset_of!(KimiFastCaps, kv_precision), 24);
+        assert_eq!(offset_of!(KimiFastCaps, supports_logprobs), 28);
+        assert_eq!(offset_of!(KimiFastCaps, kv_pool_tokens), 32);
+        assert_eq!(offset_of!(KimiFastCaps, reserved), 40);
+
+        assert_eq!(align_of::<KimiBatchSeqResult>(), 64);
+        assert_eq!(size_of::<KimiBatchSeqResult>(), 128);
+        assert_eq!(offset_of!(KimiBatchSeqResult, seq_id), 0);
+        assert_eq!(offset_of!(KimiBatchSeqResult, num_tokens), 4);
+        assert_eq!(offset_of!(KimiBatchSeqResult, tokens), 8);
+        assert_eq!(offset_of!(KimiBatchSeqResult, drafted_tokens), 72);
+        assert_eq!(offset_of!(KimiBatchSeqResult, accepted_draft_tokens), 76);
+        assert_eq!(offset_of!(KimiBatchSeqResult, kv_pos), 80);
+        assert_eq!(offset_of!(KimiBatchSeqResult, flags), 84);
+        assert_eq!(offset_of!(KimiBatchSeqResult, status), 88);
+        assert_eq!(offset_of!(KimiBatchSeqResult, reserved0), 92);
+        assert_eq!(offset_of!(KimiBatchSeqResult, reserved), 96);
+
+        assert_eq!(align_of::<KimiTokenLogprob>(), 4);
+        assert_eq!(size_of::<KimiTokenLogprob>(), 176);
+        assert_eq!(offset_of!(KimiTokenLogprob, token_id), 0);
+        assert_eq!(offset_of!(KimiTokenLogprob, logprob), 4);
+        assert_eq!(offset_of!(KimiTokenLogprob, top_k), 8);
+        assert_eq!(offset_of!(KimiTokenLogprob, reserved), 12);
+        assert_eq!(offset_of!(KimiTokenLogprob, top_token_ids), 16);
+        assert_eq!(offset_of!(KimiTokenLogprob, top_logprobs), 96);
+    }
+
+    #[test]
+    fn explicit_lib_path_is_authoritative_and_does_not_fallback() {
+        let missing = Path::new("/nonexistent/kimi_explicit_missing_lib.so");
+        let err = match KimiFastLib::load(Some(missing)) {
+            Ok(_) => panic!("explicit missing --lib must not fall back to another library"),
+            Err(e) => e,
+        };
+        assert!(
+            err.contains("kimi_explicit_missing_lib.so"),
+            "error should reference explicit --lib path: {err}"
+        );
+    }
+}
