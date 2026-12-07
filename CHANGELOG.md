@@ -24,6 +24,22 @@ All notable milestones for `kimi-fast` are recorded here. Component measurements
 
 ---
 
+## [1.0.1] - 2026-12-07
+
+Targeted hotfix for concurrent long-context batched prefill (`B > 16`) and error diagnostics in `libkimi_fast`:
+
+- **Chunked Sharded DSA Top-2048 Merge (`src/engine_batch.cu`, `ctx_v6/dsa_indexer.cu`):**
+  - Chunked `ctx_v6_dsa_merge_ranks_topk` in lockstep with the `CTX_V6_MAX_TREE_M` (`16`-row) rank all-gather slices inside `exec_batched_forward_v8`, eliminating `KIMI_FAST_ERR_INVALID_ARG` failures when `B_grid > CTX_V6_MAX_M` (`16`) during concurrent batched prefill (`C >= 2`).
+  - Switched `ctx_v6_dsa_merge_ranks_topk` to `cudaPeekAtLastError()` so kernel launch errors remain available to caller diagnostics instead of being cleared before logging.
+- **Safe `C >= 2` → `C=1` Mid-Prefill Transition (`src/engine_api.cu`):**
+  - Gated replicated `ctx_pools` prefill routing on `init_prefill_pos == 0u` / `m.prefill_pos == 0u` rather than `prefix_hit_tokens == 0u`, ensuring sequences that start prefill in a concurrent `C >= 2` batch and transition to `C=1` mid-prefill under `sharded_kv` route safely without stale or missing `ctx_pools` KV pages.
+- **MoE Prefill Error Propagation & Fail-Closed Diagnostics (`src/engine_batch.cu`, `src/engine_api.cu`):**
+  - Checked the `bool` return value of `kimi_v5::launch_moe_prefill_full` in `exec_batched_forward_v8` after joining `stream_side` (`ev_join`), preventing KV commit and sampling on MoE prefill failure while preserving CUDA stream/graph-capture join invariants.
+  - Signaled `kimi_comm_v5_inject_error(comm, COMM_V5_ERR_STOPPED)` before eager-path `stderr` logging in `exec_batched_forward_v8` (`fail_body` and `fail_fast_closed`) so stderr backpressure cannot delay peer fault propagation.
+  - Added concise `stderr` diagnostics across `exec_batched_forward_v8` failure sites and `kimi_fast_run_follower` RPC handlers, and checked `cudaStreamSynchronize(eng->stream_main)` in `CTRL_VERIFY`, `CTRL_COMMIT`, and synchronous `CTRL_BATCH_STEP`.
+
+---
+
 ## v1.0.0 (2026-12-07)
 
 First public release of `kimi-fast` (`libkimi_fast/1.0.0` + `kimi-serve 1.0.0`), verified live across all 6 NVIDIA DGX Sparks (`0` compiler warnings, `0 B` stack/register spills across all `sm_121a` kernels):

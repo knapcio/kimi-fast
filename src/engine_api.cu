@@ -2241,9 +2241,13 @@ int32_t exec_batch_c1_fast_prefill(kimi::KimiEngine* eng, uint32_t sid, KimiBatc
     eng->sampling_temp = m.temp;
     eng->sampling_seed = m.seed;
 
-    const uint32_t n_prompt = uint32_t(m.prompt_tokens.size());
+    const uint32_t n_prompt         = uint32_t(m.prompt_tokens.size());
+    const uint32_t init_prefill_pos = m.prefill_pos;
+    // Note: a sequence may also enter C=1 mid-prefill (init_prefill_pos > 0, prefix_hit_tokens == 0)
+    // after a concurrent C>=2 peer finishes; under sharded_kv, only fresh pos==0 or <=2K prompts can
+    // use the replicated ctx_pools prefill path safely!
     const bool use_ctx_pf_whole = !eng->sharded_kv ||
-                                  (m.prefix_hit_tokens == 0u && n_prompt <= eng->kv_cap) ||
+                                  (init_prefill_pos == 0u && n_prompt <= eng->kv_cap) ||
                                   (n_prompt <= KIMI_IDX_KEEP);
 
     // Restore cached 256-token prefix blocks (exact KDA checkpoint + optional <=2K MLA pages) if hit!
@@ -2297,7 +2301,7 @@ int32_t exec_batch_c1_fast_prefill(kimi::KimiEngine* eng, uint32_t sid, KimiBatc
 
     while (m.prefill_pos < n_prompt) {
         const bool can_ctx_pf = !eng->sharded_kv ||
-            (m.prefix_hit_tokens == 0u && m.prefill_pos < ctx_pf_limit) ||
+            (init_prefill_pos == 0u && m.prefill_pos < ctx_pf_limit) ||
             (n_prompt <= KIMI_IDX_KEEP);
         if (can_ctx_pf) {
             uint32_t rem   = ctx_pf_limit - m.prefill_pos;
@@ -2543,8 +2547,8 @@ int32_t exec_batch_c1_fast_prefill(kimi::KimiEngine* eng, uint32_t sid, KimiBatc
         m.last_logprobs.clear();
     }
     eng->c1_mirror_seq_id = sid;
-    if ((m.prefix_hit_tokens == 0u && eng->has_dspark_ctx()) ||
-        (m.prefix_hit_tokens > 0u && eng->dspark_ctx != nullptr)) {
+    if ((init_prefill_pos == 0u && eng->has_dspark_ctx()) ||
+        (init_prefill_pos > 0u && eng->dspark_ctx != nullptr)) {
         eng->dspark_primed_seq_id = sid;
         eng->dspark_primed_kv_len = n_prompt;
     } else {
@@ -3094,7 +3098,7 @@ int32_t exec_batch_step_local(
         auto& m = eng->batch_seqs[sid];
         const uint32_t c1_cap = eng->sharded_kv ? eng->max_context_tokens : eng->kv_cap;
         const bool can_sharded_pf = !eng->sharded_kv || eng->opt_sharded_pf_v8 ||
-                                    (m.prompt_tokens.size() <= eng->kv_cap && m.prefix_hit_tokens == 0u) ||
+                                    (m.prompt_tokens.size() <= eng->kv_cap && m.prefill_pos == 0u) ||
                                     (m.prompt_tokens.size() <= KIMI_IDX_KEEP);
         if (!m.in_decode && can_sharded_pf && m.prompt_tokens.size() <= c1_cap) {
             return exec_batch_c1_fast_prefill(eng, sid, out_results ? &out_results[0] : nullptr);
@@ -3284,29 +3288,48 @@ KimiFastStatus kimi_fast_run_follower(KimiFastHandle* h) {
             if (kimi_comm_v5_recv_ctrl(eng->comm, tok_buf.data(), uint64_t(cmd.count) * sizeof(uint32_t)) == 0) {
                 return KIMI_FAST_ERR_RDMA;
             }
-            if (exec_prefill_local(eng, cmd.seq_id, tok_buf.data(), cmd.count, cmd.start_pos, nullptr,
-                                   eng->single_top_logprobs) != KIMI_FAST_OK) {
+            KimiFastStatus prc = exec_prefill_local(eng, cmd.seq_id, tok_buf.data(), cmd.count, cmd.start_pos, nullptr,
+                                                    eng->single_top_logprobs);
+            if (prc != KIMI_FAST_OK) {
+                std::fprintf(stderr, "[kimi_fast r%u] follower CTRL_PREFILL failed: prc=%d (seq=%u cnt=%u start=%u)\n",
+                             eng->cfg.rank, int(prc), cmd.seq_id, cmd.count, cmd.start_pos);
                 return KIMI_FAST_ERR_CUDA;
             }
         } else if (cmd.op == CTRL_VERIFY) {
             KimiStepState s{};
             if (kimi_comm_v5_recv_ctrl(eng->comm, &s, sizeof(s)) == 0) return KIMI_FAST_ERR_RDMA;
             if (s.active_rows == 0u || s.active_rows > KIMI_MAX_DECODE_M) return KIMI_FAST_ERR_INVALID_ARG;
-            if (exec_verify_local(eng, &s, nullptr, nullptr, nullptr, nullptr, nullptr,
-                                  true, false, nullptr, 0u, nullptr, eng->single_top_logprobs) != KIMI_FAST_OK) {
+            KimiFastStatus vrc = exec_verify_local(eng, &s, nullptr, nullptr, nullptr, nullptr, nullptr,
+                                                   true, false, nullptr, 0u, nullptr, eng->single_top_logprobs);
+            if (vrc != KIMI_FAST_OK) {
+                std::fprintf(stderr, "[kimi_fast r%u] follower CTRL_VERIFY failed: vrc=%d (rows=%u kv_len=%u)\n",
+                             eng->cfg.rank, int(vrc), s.active_rows, s.kv_len);
                 return KIMI_FAST_ERR_CUDA;
             }
-            cudaStreamSynchronize(eng->stream_main);
+            cudaError_t se = cudaStreamSynchronize(eng->stream_main);
+            if (se != cudaSuccess) {
+                std::fprintf(stderr, "[kimi_fast r%u] follower CTRL_VERIFY sync failed: %s (rows=%u kv_len=%u)\n",
+                             eng->cfg.rank, cudaGetErrorString(se), s.active_rows, s.kv_len);
+                return KIMI_FAST_ERR_CUDA;
+            }
         } else if (cmd.op == CTRL_COMMIT) {
             if (cmd.count == 0 || cmd.count > KIMI_MAX_DECODE_M) return KIMI_FAST_ERR_INVALID_ARG;
             uint32_t path[KIMI_MAX_DECODE_M] = {};
             if (kimi_comm_v5_recv_ctrl(eng->comm, path, uint64_t(cmd.count) * sizeof(uint32_t)) == 0) {
                 return KIMI_FAST_ERR_RDMA;
             }
-            if (exec_commit_local(eng, path, cmd.count, true) != KIMI_FAST_OK) {
+            KimiFastStatus crc = exec_commit_local(eng, path, cmd.count, true);
+            if (crc != KIMI_FAST_OK) {
+                std::fprintf(stderr, "[kimi_fast r%u] follower CTRL_COMMIT failed: crc=%d (cnt=%u)\n",
+                             eng->cfg.rank, int(crc), cmd.count);
                 return KIMI_FAST_ERR_CUDA;
             }
-            cudaStreamSynchronize(eng->stream_main);
+            cudaError_t se = cudaStreamSynchronize(eng->stream_main);
+            if (se != cudaSuccess) {
+                std::fprintf(stderr, "[kimi_fast r%u] follower CTRL_COMMIT sync failed: %s (cnt=%u)\n",
+                             eng->cfg.rank, cudaGetErrorString(se), cmd.count);
+                return KIMI_FAST_ERR_CUDA;
+            }
         } else if (cmd.op == CTRL_SET_SAMPLING) {
             float temp = 0.0f;
             std::memcpy(&temp, &cmd.count, sizeof(float));
@@ -3325,7 +3348,11 @@ KimiFastStatus kimi_fast_run_follower(KimiFastHandle* h) {
             int32_t arc = exec_batch_acquire_local(eng, tok_buf.data(), hdr.n_prompt,
                                                    hdr.seed, hdr.temp, hdr.top_p, hdr.max_tokens,
                                                    nullptr, nullptr);
-            if (arc != KIMI_BATCH_OK && arc != KIMI_BATCH_ERR_ADMISSION) return KIMI_FAST_ERR_CUDA;
+            if (arc != KIMI_BATCH_OK && arc != KIMI_BATCH_ERR_ADMISSION) {
+                std::fprintf(stderr, "[kimi_fast r%u] follower CTRL_BATCH_ACQUIRE failed: arc=%d (n_prompt=%u max_tokens=%u)\n",
+                             eng->cfg.rank, arc, hdr.n_prompt, hdr.max_tokens);
+                return KIMI_FAST_ERR_CUDA;
+            }
         } else if (cmd.op == CTRL_BATCH_STEP) {
             uint32_t n_act = cmd.count;
             if (n_act == 0u || n_act > KIMI_BATCH_MAX_CONCURRENCY) return KIMI_FAST_ERR_INVALID_ARG;
@@ -3334,13 +3361,26 @@ KimiFastStatus kimi_fast_run_follower(KimiFastHandle* h) {
                 return KIMI_FAST_ERR_RDMA;
             }
             int32_t brc = exec_batch_step_local(eng, sids, n_act, nullptr);
-            if (brc != KIMI_BATCH_OK && brc != KIMI_BATCH_ERR_ADMISSION) return KIMI_FAST_ERR_CUDA;
+            if (brc != KIMI_BATCH_OK && brc != KIMI_BATCH_ERR_ADMISSION) {
+                std::fprintf(stderr, "[kimi_fast r%u] follower CTRL_BATCH_STEP failed: brc=%d (n_act=%u s0=%u cuda=%s)\n",
+                             eng->cfg.rank, brc, n_act, sids[0], cudaGetErrorString(cudaPeekAtLastError()));
+                return KIMI_FAST_ERR_CUDA;
+            }
             if (!eng->opt_batch_async_kv_write) {
-                cudaStreamSynchronize(eng->stream_main);
+                cudaError_t se = cudaStreamSynchronize(eng->stream_main);
+                if (se != cudaSuccess) {
+                    std::fprintf(stderr, "[kimi_fast r%u] follower CTRL_BATCH_STEP sync failed: %s (n_act=%u s0=%u)\n",
+                                 eng->cfg.rank, cudaGetErrorString(se), n_act, sids[0]);
+                    return KIMI_FAST_ERR_CUDA;
+                }
             }
         } else if (cmd.op == CTRL_BATCH_RELEASE) {
             int32_t rrc = exec_batch_release_local(eng, cmd.seq_id);
-            if (rrc != KIMI_BATCH_OK && rrc != KIMI_BATCH_ERR_NOT_FOUND) return KIMI_FAST_ERR_CUDA;
+            if (rrc != KIMI_BATCH_OK && rrc != KIMI_BATCH_ERR_NOT_FOUND) {
+                std::fprintf(stderr, "[kimi_fast r%u] follower CTRL_BATCH_RELEASE failed: rrc=%d (seq_id=%u)\n",
+                             eng->cfg.rank, rrc, cmd.seq_id);
+                return KIMI_FAST_ERR_CUDA;
+            }
         } else if (cmd.op == CTRL_SET_LOGPROBS) {
             if (cmd.count > KIMI_MAX_TOP_LOGPROBS) return KIMI_FAST_ERR_INVALID_ARG;
             eng->single_top_logprobs = cmd.count;

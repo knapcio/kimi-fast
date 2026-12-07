@@ -2536,7 +2536,7 @@ KimiFastStatus ctx_v6_dsa_merge_ranks_topk(
         d_rank_scores, d_rank_pos, d_rank_slots, d_rank_counts,
         num_ranks, keep_k, M, out_global_slots, out_global_pos,
         out_global_scores, out_global_counts);
-    return (cudaGetLastError() == cudaSuccess) ? KIMI_FAST_OK : KIMI_FAST_ERR_CUDA;
+    return (cudaPeekAtLastError() == cudaSuccess) ? KIMI_FAST_OK : KIMI_FAST_ERR_CUDA;
 }
 
 KimiFastStatus ctx_v6_dsa_select_topk_strided(
