@@ -42,6 +42,7 @@ namespace {
 __device__ __forceinline__ uint32_t f32_to_ord_u32(float f) {
     if (isnan(f)) return 0u;
     uint32_t bits = __float_as_uint(f);
+    if (bits == 0x80000000u) bits = 0u;  // canonicalize -0.0f -> +0.0f for exact tie parity with dsa_pair_better_v7
     uint32_t mask = (bits & 0x80000000u) ? 0xFFFFFFFFu : 0x80000000u;
     return bits ^ mask;
 }
@@ -201,6 +202,7 @@ __global__ __launch_bounds__(256, 2)
 void dsa_qblock_page_ub_kernel(
     const DsaQBlockEnv* __restrict__ qenv,
     const DsaPageBoundsV7* __restrict__ pbounds,
+    const uint32_t* __restrict__ page_lps,  // nullable (identity pg if nullptr)
     uint32_t q_start_pos,
     uint32_t M,
     uint32_t num_pages,
@@ -214,7 +216,8 @@ void dsa_qblock_page_ub_kernel(
     if (qb >= num_qblocks || pg >= num_pages) return;
 
     uint32_t q_last_pos = q_start_pos + min(M, (qb + 1u) * DSA_V7_BQ) - 1u;
-    uint32_t p_first    = pg << DSA_V7_PAGE_SHIFT;
+    uint32_t lp         = page_lps ? page_lps[pg] : pg;
+    uint32_t p_first    = lp << DSA_V7_PAGE_SHIFT;
     if (p_first > q_last_pos || pbounds[pg].valid_count == 0u) {
         if (lane == 0u) out_page_ub[uint64_t(qb) * num_pages + pg] = -FLT_MAX;
         return;
@@ -320,6 +323,8 @@ void dsa_tc_score_64x64_kernel(
     const __nv_bfloat16* __restrict__ k_idx,    // [kv_len, 128] BF16
     const uint32_t* __restrict__ page_list,     // [num_qblocks, page_stride] or nullptr (exhaustive)
     const uint32_t* __restrict__ page_counts,   // [num_qblocks] or nullptr
+    const uint32_t* __restrict__ page_lps,      // [num_pages] logical page IDs or nullptr (identity)
+    uint32_t num_pages,
     uint32_t page_stride,
     uint32_t page_offset,                       // starting page index inside page_list (or exhaustive page offset)
     uint32_t out_col_offset,                    // starting column in out_scores / out_pos (0 or keep_k)
@@ -335,20 +340,25 @@ void dsa_tc_score_64x64_kernel(
     uint32_t q0   = qb * DSA_V7_BQ;
     if (q0 >= M) return;
 
-    uint32_t k0 = 0u;
+    uint32_t pg     = 0u;
+    uint32_t sub    = kblk & 3u;
     uint32_t out_k0 = out_col_offset + kblk * DSA_V7_BK;
     if (page_list != nullptr) {
         uint32_t pg_idx = page_offset + (kblk >> 2u);  // 4 x 64-key tiles per 256-key page
-        uint32_t sub    = kblk & 3u;
         uint32_t npg    = page_counts[qb];
         if (pg_idx >= npg) return;
-        uint32_t pg = page_list[uint64_t(qb) * page_stride + pg_idx];
-        k0 = (pg << DSA_V7_PAGE_SHIFT) + sub * DSA_V7_BK;
+        pg = page_list[uint64_t(qb) * page_stride + pg_idx];
     } else {
-        k0 = ((page_offset << 2u) + kblk) * DSA_V7_BK;
-        // Causal early exit: if entire K-tile is strictly after last query in this block!
+        pg = page_offset + (kblk >> 2u);
+    }
+    uint32_t k0      = (pg << DSA_V7_PAGE_SHIFT) + sub * DSA_V7_BK;
+    uint32_t lp      = (page_lps && pg < num_pages) ? page_lps[pg] : pg;
+    uint32_t gk0_pos = (lp << DSA_V7_PAGE_SHIFT) + sub * DSA_V7_BK;
+
+    if (page_list == nullptr) {
+        // Causal early exit: if entire K-tile is out-of-range or strictly after last query in this block!
         uint32_t q_last_pos = q_start_pos + min(M, q0 + DSA_V7_BQ) - 1u;
-        if (k0 > q_last_pos) {
+        if (k0 >= kv_len || gk0_pos > q_last_pos) {
             uint32_t tid = threadIdx.x;
             for (uint32_t r = 0u; r < DSA_V7_BQ && (q0 + r) < M; r++) {
                 if (tid < DSA_V7_BK && (out_k0 + tid) < out_stride_keys) {
@@ -471,36 +481,38 @@ void dsa_tc_score_64x64_kernel(
         }
     }
 
-    // 3. Causal mask & write scores (+ optional exact logical key positions)
+    // 3. Causal mask & write scores (+ optional exact global logical key positions)
     uint32_t qp0 = q_start_pos + gq0;
     uint32_t qp1 = q_start_pos + gq1;
 #pragma unroll
     for (uint32_t ni = 0u; ni < 4u; ni++) {
         uint32_t kc_local = wx * 32u + ni * 8u + 2u * t;
-        uint32_t gk_a     = k0 + kc_local;
-        uint32_t gk_b     = gk_a + 1u;
+        uint32_t lk_a     = k0 + kc_local;
+        uint32_t lk_b     = lk_a + 1u;
+        uint32_t gpos_a   = gk0_pos + kc_local;
+        uint32_t gpos_b   = gpos_a + 1u;
         uint32_t oc_a     = out_k0 + kc_local;
         uint32_t oc_b     = oc_a + 1u;
 
         if (gq0 < M && oc_a < out_stride_keys) {
-            bool va = (gk_a < kv_len && gk_a <= qp0);
+            bool va = (lk_a < kv_len && gpos_a <= qp0);
             out_scores[uint64_t(gq0) * out_stride_keys + oc_a] = va ? tot[ni][0] : -FLT_MAX;
-            if (out_pos) out_pos[uint64_t(gq0) * out_stride_keys + oc_a] = va ? gk_a : 0xFFFFFFFFu;
+            if (out_pos) out_pos[uint64_t(gq0) * out_stride_keys + oc_a] = va ? gpos_a : 0xFFFFFFFFu;
         }
         if (gq0 < M && oc_b < out_stride_keys) {
-            bool vb = (gk_b < kv_len && gk_b <= qp0);
+            bool vb = (lk_b < kv_len && gpos_b <= qp0);
             out_scores[uint64_t(gq0) * out_stride_keys + oc_b] = vb ? tot[ni][1] : -FLT_MAX;
-            if (out_pos) out_pos[uint64_t(gq0) * out_stride_keys + oc_b] = vb ? gk_b : 0xFFFFFFFFu;
+            if (out_pos) out_pos[uint64_t(gq0) * out_stride_keys + oc_b] = vb ? gpos_b : 0xFFFFFFFFu;
         }
         if (gq1 < M && oc_a < out_stride_keys) {
-            bool va = (gk_a < kv_len && gk_a <= qp1);
+            bool va = (lk_a < kv_len && gpos_a <= qp1);
             out_scores[uint64_t(gq1) * out_stride_keys + oc_a] = va ? tot[ni][2] : -FLT_MAX;
-            if (out_pos) out_pos[uint64_t(gq1) * out_stride_keys + oc_a] = va ? gk_a : 0xFFFFFFFFu;
+            if (out_pos) out_pos[uint64_t(gq1) * out_stride_keys + oc_a] = va ? gpos_a : 0xFFFFFFFFu;
         }
         if (gq1 < M && oc_b < out_stride_keys) {
-            bool vb = (gk_b < kv_len && gk_b <= qp1);
+            bool vb = (lk_b < kv_len && gpos_b <= qp1);
             out_scores[uint64_t(gq1) * out_stride_keys + oc_b] = vb ? tot[ni][3] : -FLT_MAX;
-            if (out_pos) out_pos[uint64_t(gq1) * out_stride_keys + oc_b] = vb ? gk_b : 0xFFFFFFFFu;
+            if (out_pos) out_pos[uint64_t(gq1) * out_stride_keys + oc_b] = vb ? gpos_b : 0xFFFFFFFFu;
         }
     }
 }
@@ -512,7 +524,8 @@ void dsa_tc_score_64x64_kernel(
 // ============================================================================
 __global__ __launch_bounds__(256, 2)
 void dsa_select_seed_pages_kernel(
-    const float* __restrict__ page_ub,   // [num_qblocks, num_pages]
+    const float* __restrict__ page_ub,      // [num_qblocks, num_pages]
+    const uint32_t* __restrict__ page_lps,  // [num_pages] ascending logical page IDs or nullptr
     uint32_t q_start_pos,
     uint32_t M,
     uint32_t num_pages,
@@ -526,27 +539,51 @@ void dsa_select_seed_pages_kernel(
     if (qb >= num_qblocks) return;
 
     uint32_t q_first_pos = q_start_pos + qb * DSA_V7_BQ;
-    uint32_t max_full_pg = q_first_pos >> DSA_V7_PAGE_SHIFT;  // guaranteed 100% causal for ALL 64 queries!
+    uint32_t max_full_gp = q_first_pos >> DSA_V7_PAGE_SHIFT;  // global lp < max_full_gp => 100% causal for ALL 64 queries!
     uint32_t q_last_pos  = q_start_pos + min(M, (qb + 1u) * DSA_V7_BQ) - 1u;
-    uint32_t max_any_pg  = min(num_pages - 1u, q_last_pos >> DSA_V7_PAGE_SHIFT);
+    uint32_t max_any_gp  = q_last_pos >> DSA_V7_PAGE_SHIFT;
 
     __shared__ uint32_t sm_best_pg[DSA_V7_SEED_PAGES + 4u];
     __shared__ uint32_t sm_sel_cnt;
+    __shared__ uint32_t sm_num_full;
+    __shared__ uint32_t sm_num_any;
     __shared__ float    sm_wval[256];
     __shared__ uint32_t sm_widx[256];
 
-    if (tid == 0u) sm_sel_cnt = 0u;
+    if (tid == 0u) {
+        sm_sel_cnt = 0u;
+        if (page_lps != nullptr) {
+            uint32_t lo = 0u, hi = num_pages;
+            while (lo < hi) {
+                uint32_t mid = (lo + hi) >> 1u;
+                if (page_lps[mid] < max_full_gp) lo = mid + 1u; else hi = mid;
+            }
+            sm_num_full = lo;
+            lo = sm_num_full;
+            hi = num_pages;
+            while (lo < hi) {
+                uint32_t mid = (lo + hi) >> 1u;
+                if (page_lps[mid] <= max_any_gp) lo = mid + 1u; else hi = mid;
+            }
+            sm_num_any = lo;
+        } else {
+            sm_num_full = min(num_pages, max_full_gp);
+            sm_num_any  = min(num_pages, max_any_gp + 1u);
+        }
+    }
     __syncthreads();
 
+    const uint32_t num_full_pg = sm_num_full;
+    const uint32_t num_any_pg  = sm_num_any;
     const float* ubs = page_ub + uint64_t(qb) * num_pages;
 
-    // Pick top DSA_V7_SEED_PAGES full causal pages (pages < max_full_pg) by U_block descending
-    uint32_t target = min(DSA_V7_SEED_PAGES, max_any_pg + 1u);
+    // Pick top DSA_V7_SEED_PAGES full causal pages (pages < num_full_pg) by U_block descending
+    uint32_t target = min(DSA_V7_SEED_PAGES, num_any_pg);
     for (uint32_t s = 0u; s < target; s++) {
         float best_v = -FLT_MAX;
         uint32_t best_p = 0xFFFFFFFFu;
-        // First prefer full causal pages (< max_full_pg) so every query in B gets full 256 valid keys!
-        uint32_t limit = (s < min(DSA_V7_SEED_PAGES, max_full_pg)) ? max_full_pg : (max_any_pg + 1u);
+        // First prefer full causal pages (< num_full_pg) so every query in B gets full 256 valid keys!
+        uint32_t limit = (s < min(DSA_V7_SEED_PAGES, num_full_pg)) ? num_full_pg : num_any_pg;
         for (uint32_t p = tid; p < limit; p += 256u) {
             bool used = false;
             for (uint32_t j = 0u; j < s; j++) if (sm_best_pg[j] == p) used = true;
@@ -890,6 +927,7 @@ void dsa_filter_surviving_pages_kernel(
     const float* __restrict__ tau_q,        // [M]
     const uint32_t* __restrict__ seed_ids,  // [num_qblocks, seed_stride]
     const uint32_t* __restrict__ seed_cnt,  // [num_qblocks]
+    const uint32_t* __restrict__ page_lps,  // [num_pages] logical page IDs or nullptr
     uint32_t seed_stride,
     uint32_t q_start_pos,
     uint32_t M,
@@ -934,7 +972,8 @@ void dsa_filter_surviving_pages_kernel(
     uint32_t* dst = out_extra_ids + uint64_t(qb) * num_pages;
 
     for (uint32_t p = tid; p < num_pages; p += 256u) {
-        uint32_t p_first = p << DSA_V7_PAGE_SHIFT;
+        uint32_t lp      = page_lps ? page_lps[p] : p;
+        uint32_t p_first = lp << DSA_V7_PAGE_SHIFT;
         if (p_first <= q_last_pos && ubs[p] >= tau_b) {
             atomicAdd(&sm_total_cnt, 1u);
             bool in_seed = false;
@@ -951,6 +990,102 @@ void dsa_filter_surviving_pages_kernel(
     if (tid == 0u) {
         out_extra_cnt[qb]  = sm_extra_cnt;
         out_total_surv[qb] = sm_total_cnt;
+    }
+}
+
+// ============================================================================
+// 8. Batched Multi-Rank Exact Top-2048 Bitonic Merge Kernel (1 CTA = 1024 threads/row)
+//    32 KB SMEM -> 2 CTAs/SM; exact (score DESC, global_pos ASC) tie-breaking matching
+//    dsa_exact_radix_topk_row_kernel and dsa_merge_6ranks_topk2048_kernel!
+// ============================================================================
+__device__ __forceinline__ bool dsa_pair_better_v7(float sa, uint32_t pa, float sb, uint32_t pb) {
+    const bool va = (pa != 0xFFFFFFFFu) && (sa > -1e37f);
+    const bool vb = (pb != 0xFFFFFFFFu) && (sb > -1e37f);
+    if (va != vb) return va;
+    if (!va) return false;
+    return (sa > sb) || (sa == sb && pa < pb);
+}
+
+__global__ __launch_bounds__(1024, 1)
+void dsa_merge_ranks_topk2048_v7_kernel(
+    const DsaScorePosV7* __restrict__ rank_pairs,  // [num_ranks, M, keep_k]
+    uint32_t num_ranks,
+    uint32_t M,
+    uint32_t keep_k,
+    uint32_t* __restrict__ out_pos,                // [M, keep_k]
+    float* __restrict__ out_scores)                // optional [M, keep_k]
+{
+    const uint32_t row = blockIdx.x;
+    const uint32_t tid = threadIdx.x;  // 0..1023
+    if (row >= M) return;
+
+    __shared__ float    sm_s[4096];
+    __shared__ uint32_t sm_p[4096];
+
+    const uint64_t rank_stride = uint64_t(M) * uint64_t(keep_k);
+    const uint64_t row_off     = uint64_t(row) * uint64_t(keep_k);
+
+    // Load Rank 0 sorted DESC into sm[0..2047] (sentinel-padded to 2048)
+    for (uint32_t k = 0u; k < 2u; k++) {
+        const uint32_t i = tid + k * 1024u;
+        if (i < keep_k) {
+            const DsaScorePosV7 pr = rank_pairs[row_off + i];
+            sm_s[i] = pr.score;
+            sm_p[i] = pr.pos;
+        } else {
+            sm_s[i] = -FLT_MAX;
+            sm_p[i] = 0xFFFFFFFFu;
+        }
+    }
+    __syncthreads();
+
+    // Merge Ranks 1 .. num_ranks - 1 via exact bitonic half-cleaner + 2048-elem bitonic merge
+    for (uint32_t r = 1u; r < num_ranks; r++) {
+        const uint64_t rbase = uint64_t(r) * rank_stride + row_off;
+        for (uint32_t k = 0u; k < 2u; k++) {
+            const uint32_t i   = tid + k * 1024u;
+            const uint32_t rev = 2047u - i;
+            if (rev < keep_k) {
+                const DsaScorePosV7 pr = rank_pairs[rbase + rev];
+                sm_s[2048u + i] = pr.score;
+                sm_p[2048u + i] = pr.pos;
+            } else {
+                sm_s[2048u + i] = -FLT_MAX;
+                sm_p[2048u + i] = 0xFFFFFFFFu;
+            }
+        }
+        __syncthreads();
+
+        // Step A: Half-cleaner (stride 2048) -> exact Top-2048 (bitonic) in sm[0..2047]
+        for (uint32_t k = 0u; k < 2u; k++) {
+            const uint32_t i0 = tid + k * 1024u;
+            const uint32_t i1 = i0 + 2048u;
+            if (dsa_pair_better_v7(sm_s[i1], sm_p[i1], sm_s[i0], sm_p[i0])) {
+                const float ts    = sm_s[i0]; sm_s[i0] = sm_s[i1]; sm_s[i1] = ts;
+                const uint32_t tp = sm_p[i0]; sm_p[i0] = sm_p[i1]; sm_p[i1] = tp;
+            }
+        }
+        __syncthreads();
+
+        // Step B: Bitonic merge on sm[0..2047] -> sorted DESC by (score DESC, pos ASC)
+        for (uint32_t stride = 1024u; stride > 0u; stride >>= 1u) {
+            const uint32_t lo_mask = stride - 1u;
+            const uint32_t i0 = ((tid & ~lo_mask) << 1u) | (tid & lo_mask);
+            const uint32_t i1 = i0 | stride;
+            if (dsa_pair_better_v7(sm_s[i1], sm_p[i1], sm_s[i0], sm_p[i0])) {
+                const float ts    = sm_s[i0]; sm_s[i0] = sm_s[i1]; sm_s[i1] = ts;
+                const uint32_t tp = sm_p[i0]; sm_p[i0] = sm_p[i1]; sm_p[i1] = tp;
+            }
+            __syncthreads();
+        }
+    }
+
+    for (uint32_t k = 0u; k < 2u; k++) {
+        const uint32_t i = tid + k * 1024u;
+        if (i < keep_k) {
+            out_pos[row_off + i] = sm_p[i];
+            if (out_scores) out_scores[row_off + i] = sm_s[i];
+        }
     }
 }
 
@@ -988,8 +1123,9 @@ bool launch_dsa_tc_score_exhaustive_v7(
     if (!ensure_dsa_tc_smem()) return false;
     uint32_t num_qb = (M + DSA_V7_BQ - 1u) / DSA_V7_BQ;
     uint32_t num_kb = (kv_len + DSA_V7_BK - 1u) / DSA_V7_BK;
+    uint32_t num_pages = (kv_len + DSA_V7_PAGE_TOKENS - 1u) / DSA_V7_PAGE_TOKENS;
     dsa_tc_score_64x64_kernel<<<dim3(num_kb, num_qb), 256, sizeof(DsaTcSmem), stream>>>(
-        q_idx, head_w, k_idx, nullptr, nullptr, 0u, 0u, 0u,
+        q_idx, head_w, k_idx, nullptr, nullptr, nullptr, num_pages, 0u, 0u, 0u,
         q_start_pos, M, kv_len, kv_len, out_scores, nullptr);
     return cudaGetLastError() == cudaSuccess;
 }
@@ -1000,12 +1136,24 @@ bool launch_dsa_tc_pruned_topk_v7(
     uint32_t q_start_pos, uint32_t M, uint32_t kv_len, uint32_t keep_k,
     uint32_t enable_pruning,
     uint32_t* out_topk_pos, float* out_topk_scores,
-    DsaTcScratch& sc, DsaPruneStats* out_stats_host, cudaStream_t stream)
+    DsaTcScratch& sc, DsaPruneStats* out_stats_host, cudaStream_t stream,
+    const uint32_t* page_lps)
 {
-    if (M == 0u || kv_len == 0u || keep_k == 0u || keep_k > DSA_V7_KEEP ||
-        !q_idx || !head_w || !k_idx || !out_topk_pos || !out_topk_scores) {
+    if (M == 0u || keep_k == 0u || keep_k > DSA_V7_KEEP ||
+        !q_idx || !head_w || !out_topk_pos || !out_topk_scores) {
         return false;
     }
+    if (kv_len == 0u) {
+        if (!page_lps) return false;
+        dsa_exact_radix_topk_row_kernel<<<M, 256, 0, stream>>>(
+            sc.d_wave_scores, sc.d_wave_pos, nullptr, 0u, 0u, 0u, sc.wave_cap_keys, 0u, M, keep_k,
+            out_topk_pos, out_topk_scores, nullptr);
+        if (out_stats_host) {
+            *out_stats_host = DsaPruneStats{};
+        }
+        return cudaGetLastError() == cudaSuccess;
+    }
+    if (!k_idx) return false;
     if (!ensure_dsa_tc_smem()) return false;
 
     uint32_t num_pages = (kv_len + DSA_V7_PAGE_TOKENS - 1u) / DSA_V7_PAGE_TOKENS;
@@ -1024,7 +1172,7 @@ bool launch_dsa_tc_pruned_topk_v7(
                     q_start_pos + m0, cur_m, kv_len, keep_k, enable_pruning,
                     out_topk_pos + uint64_t(m0) * keep_k,
                     out_topk_scores + uint64_t(m0) * keep_k,
-                    sc, out_stats_host ? &sub : nullptr, stream)) {
+                    sc, out_stats_host ? &sub : nullptr, stream, page_lps)) {
                 return false;
             }
             if (out_stats_host) {
@@ -1060,14 +1208,14 @@ bool launch_dsa_tc_pruned_topk_v7(
         if (total_pg <= max_wave_pg) {
             uint32_t wave_keys = (pg_list != nullptr) ? (total_pg * DSA_V7_PAGE_TOKENS) : kv_len;
             uint32_t num_kb = (pg_list != nullptr) ? (total_pg * 4u) : ((kv_len + DSA_V7_BK - 1u) / DSA_V7_BK);
+            uint32_t* pos_buf = (pg_list != nullptr || page_lps != nullptr) ? sc.d_wave_pos : nullptr;
             dsa_tc_score_64x64_kernel<<<dim3(num_kb, num_qb), 256, sizeof(DsaTcSmem), stream>>>(
-                q_idx, head_w, k_idx, pg_list, pg_cnts, pg_stride, 0u, 0u,
-                q_start_pos, M, kv_len, wave_keys, sc.d_wave_scores,
-                (pg_list != nullptr) ? sc.d_wave_pos : nullptr);
+                q_idx, head_w, k_idx, pg_list, pg_cnts, page_lps, num_pages, pg_stride, 0u, 0u,
+                q_start_pos, M, kv_len, wave_keys, sc.d_wave_scores, pos_buf);
             if (cudaGetLastError() != cudaSuccess) return false;
 
             dsa_exact_radix_topk_row_kernel<<<M, 256, 0, stream>>>(
-                sc.d_wave_scores, (pg_list != nullptr) ? sc.d_wave_pos : nullptr,
+                sc.d_wave_scores, pos_buf,
                 pg_cnts, 0u, total_pg, 0u, wave_keys, wave_keys, M, keep_k,
                 out_topk_pos, out_topk_scores, nullptr);
             return cudaGetLastError() == cudaSuccess;
@@ -1088,7 +1236,7 @@ bool launch_dsa_tc_pruned_topk_v7(
             }
 
             dsa_tc_score_64x64_kernel<<<dim3(cur_pg * 4u, num_qb), 256, sizeof(DsaTcSmem), stream>>>(
-                q_idx, head_w, k_idx, pg_list, pg_cnts, pg_stride, p_off, prefix,
+                q_idx, head_w, k_idx, pg_list, pg_cnts, page_lps, num_pages, pg_stride, p_off, prefix,
                 q_start_pos, M, kv_len, wave_stride, sc.d_wave_scores, sc.d_wave_pos);
             if (cudaGetLastError() != cudaSuccess) return false;
 
@@ -1130,20 +1278,20 @@ bool launch_dsa_tc_pruned_topk_v7(
 
     // 2. Compute certified Dual-Ball ∩ Dual-Box uniform upper bound U_block(B, P)
     dsa_qblock_page_ub_kernel<<<dim3((num_pages + 7u) / 8u, num_qb), 256, 0, stream>>>(
-        sc.d_qenv, page_bounds, q_start_pos, M, num_pages, num_qb, sc.d_page_ub);
+        sc.d_qenv, page_bounds, page_lps, q_start_pos, M, num_pages, num_qb, sc.d_page_ub);
     if (cudaGetLastError() != cudaSuccess) return false;
 
     // 3. Select top-16 seed pages (>= 4096 keys) per query block
     uint32_t seed_stride = DSA_V7_SEED_PAGES + 4u;
     dsa_select_seed_pages_kernel<<<num_qb, 256, 0, stream>>>(
-        sc.d_page_ub, q_start_pos, M, num_pages, num_qb, seed_stride, sc.d_seed_ids, sc.d_seed_cnt);
+        sc.d_page_ub, page_lps, q_start_pos, M, num_pages, num_qb, seed_stride, sc.d_seed_ids, sc.d_seed_cnt);
     if (cudaGetLastError() != cudaSuccess) return false;
 
     // 4. Score seed pages with 64x64 BF16 TC kernel -> extract exact incumbent Top-K AND tau_q!
     uint32_t seed_keys = seed_stride * DSA_V7_PAGE_TOKENS;
     if (seed_keys > sc.wave_cap_keys) return false;
     dsa_tc_score_64x64_kernel<<<dim3(seed_stride * 4u, num_qb), 256, sizeof(DsaTcSmem), stream>>>(
-        q_idx, head_w, k_idx, sc.d_seed_ids, sc.d_seed_cnt, seed_stride, 0u, 0u,
+        q_idx, head_w, k_idx, sc.d_seed_ids, sc.d_seed_cnt, page_lps, num_pages, seed_stride, 0u, 0u,
         q_start_pos, M, kv_len, seed_keys, sc.d_wave_scores, sc.d_wave_pos);
     if (cudaGetLastError() != cudaSuccess) return false;
 
@@ -1154,18 +1302,23 @@ bool launch_dsa_tc_pruned_topk_v7(
 
     // 5. Seed-deduplicated certified whole-block filter: keep ONLY causal NON-SEED pages with U_block >= tau_B!
     dsa_filter_surviving_pages_kernel<<<num_qb, 256, 0, stream>>>(
-        sc.d_page_ub, sc.d_tau_q, sc.d_seed_ids, sc.d_seed_cnt, seed_stride,
+        sc.d_page_ub, sc.d_tau_q, sc.d_seed_ids, sc.d_seed_cnt, page_lps, seed_stride,
         q_start_pos, M, num_pages, num_qb,
         sc.d_surv_ids, sc.d_surv_cnt, sc.d_tot_surv, sc.d_tau_b);
     if (cudaGetLastError() != cudaSuccess) return false;
 
-    // Read extra (non-seed) surviving counts (and total surviving counts if stats requested)
-    std::vector<uint32_t> h_extra(num_qb), h_tot_surv(num_qb);
+    // Read extra (non-seed) surviving counts (and total surviving counts + page_lps if stats requested)
+    std::vector<uint32_t> h_extra(num_qb), h_tot_surv(num_qb), h_page_lps;
     if (cudaMemcpyAsync(h_extra.data(), sc.d_surv_cnt, num_qb * sizeof(uint32_t), cudaMemcpyDeviceToHost, stream) != cudaSuccess)
         return false;
     if (out_stats_host) {
         if (cudaMemcpyAsync(h_tot_surv.data(), sc.d_tot_surv, num_qb * sizeof(uint32_t), cudaMemcpyDeviceToHost, stream) != cudaSuccess)
             return false;
+        if (page_lps) {
+            h_page_lps.resize(num_pages);
+            if (cudaMemcpyAsync(h_page_lps.data(), page_lps, num_pages * sizeof(uint32_t), cudaMemcpyDeviceToHost, stream) != cudaSuccess)
+                return false;
+        }
     }
     if (cudaStreamSynchronize(stream) != cudaSuccess) return false;
 
@@ -1177,8 +1330,19 @@ bool launch_dsa_tc_pruned_topk_v7(
         if (out_stats_host) {
             sum_surv += h_tot_surv[qb];
             uint32_t q_last = q_start_pos + ((qb + 1u) * DSA_V7_BQ < M ? (qb + 1u) * DSA_V7_BQ : M) - 1u;
-            uint32_t cpg_raw = (q_last >> DSA_V7_PAGE_SHIFT) + 1u;
-            uint32_t cpg = (num_pages < cpg_raw) ? num_pages : cpg_raw;
+            uint32_t cpg = 0u;
+            if (page_lps) {
+                uint32_t lo = 0u, hi = num_pages;
+                while (lo < hi) {
+                    uint32_t mid = (lo + hi) >> 1u;
+                    if ((h_page_lps[mid] << DSA_V7_PAGE_SHIFT) <= q_last) lo = mid + 1u;
+                    else hi = mid;
+                }
+                cpg = lo;
+            } else {
+                uint32_t cpg_raw = (q_last >> DSA_V7_PAGE_SHIFT) + 1u;
+                cpg = (num_pages < cpg_raw) ? num_pages : cpg_raw;
+            }
             sum_causal += cpg;
         }
     }
@@ -1203,7 +1367,7 @@ bool launch_dsa_tc_pruned_topk_v7(
         if (cudaGetLastError() != cudaSuccess) return false;
 
         dsa_tc_score_64x64_kernel<<<dim3(cur_pg * 4u, num_qb), 256, sizeof(DsaTcSmem), stream>>>(
-            q_idx, head_w, k_idx, sc.d_surv_ids, sc.d_surv_cnt, num_pages, p_off, keep_k,
+            q_idx, head_w, k_idx, sc.d_surv_ids, sc.d_surv_cnt, page_lps, num_pages, num_pages, p_off, keep_k,
             q_start_pos, M, kv_len, wave_stride, sc.d_wave_scores, sc.d_wave_pos);
         if (cudaGetLastError() != cudaSuccess) return false;
 
@@ -1215,6 +1379,23 @@ bool launch_dsa_tc_pruned_topk_v7(
         p_off += cur_pg;
     }
     return true;
+}
+
+bool launch_dsa_merge_ranks_topk_v7(
+    const DsaScorePosV7* rank_pairs,
+    uint32_t num_ranks,
+    uint32_t M,
+    uint32_t keep_k,
+    uint32_t* out_pos,
+    float* out_scores,
+    cudaStream_t stream)
+{
+    if (!rank_pairs || !out_pos || num_ranks == 0u || M == 0u || keep_k == 0u || keep_k > DSA_V7_KEEP) {
+        return false;
+    }
+    dsa_merge_ranks_topk2048_v7_kernel<<<M, 1024, 0, stream>>>(
+        rank_pairs, num_ranks, M, keep_k, out_pos, out_scores);
+    return cudaGetLastError() == cudaSuccess;
 }
 
 }  // namespace kimi_v7

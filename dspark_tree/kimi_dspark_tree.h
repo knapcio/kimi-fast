@@ -304,6 +304,16 @@ KimiFastStatus dspark_tree_draft_step_ctx_bf16(
     DSparkStepTiming* out_timing,
     cudaStream_t stream);
 
+// Asynchronously updates optional online TTT adapters (KIMI_FAST_DSPARK_TTT=1) on side_stream
+// using deterministically stashed pre-TTT hidden states & shortlists from the last draft step
+// and newly verified ground-truth tokens accepted_tokens[0..n_accepted-1] (TP6 bit-identical!).
+// Safe no-op when KIMI_FAST_DSPARK_TTT=0 or no stashed draft step is available.
+void dspark_tree_ttt_update_async(
+    DSparkTreeCtx* ctx,
+    const uint32_t* accepted_tokens,
+    uint32_t n_accepted,
+    cudaStream_t side_stream);
+
 // Lazily allocates multi-sequence sliding-window KV slots inside an existing DSparkTreeCtx
 // (reuses all attached weights & scratch buffers; safe to call repeatedly as a no-op once allocated).
 KimiFastStatus dspark_tree_init_multi_slots(

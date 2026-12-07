@@ -197,10 +197,13 @@ void dspark_rmsnorm_quant_kernel(
     uint8_t* __restrict__ out_q,
     uint8_t* __restrict__ out_s,
     uint32_t M,
-    uint32_t D)
+    uint32_t D,
+    const uint32_t* __restrict__ M_dev)
 {
+    uint32_t M_eff = M_dev ? (*M_dev) : M;
+    if (M_eff > M) M_eff = M;
     uint32_t row = blockIdx.x;
-    if (row >= M) return;
+    if (row >= M_eff) return;
     uint32_t tid = threadIdx.x;
     uint32_t warp = tid >> 5u;
     uint32_t lane = tid & 31u;
@@ -250,9 +253,14 @@ void dspark_mxfp8_gemv_kernel(
     const uint8_t* __restrict__ xs,
     Mxfp8SegPack segs,
     uint32_t M,
-    uint32_t K)
+    uint32_t K,
+    const uint32_t* __restrict__ M_dev)
 {
     constexpr int ROWS_CTA = WN * 8 * MT;
+    if (M_dev) {
+        uint32_t md = *M_dev;
+        if (md < M) M = md;
+    }
     if (M == 0u) return;
     __shared__ float sm_red[WK][16][ROWS_CTA + 4];
 
@@ -620,16 +628,19 @@ void dspark_qk_norm_rope_kernel(
     uint32_t pos_base,
     const uint32_t* __restrict__ pos_base_dev,
     uint32_t M,
+    const uint32_t* __restrict__ M_dev,
     uint32_t num_heads,
     __nv_bfloat16* __restrict__ kv_cache_k,
     const __nv_bfloat16* __restrict__ v_in,
     __nv_bfloat16* __restrict__ kv_cache_v,
     uint32_t cache_cap)
 {
+    uint32_t M_eff = M_dev ? (*M_dev) : M;
+    if (M_eff > M) M_eff = M;
     uint32_t row = blockIdx.y;
     uint32_t head = blockIdx.x * 8u + (threadIdx.x >> 5u);
     uint32_t lane = threadIdx.x & 31u;
-    if (row >= M || head >= num_heads) return;
+    if (row >= M_eff || head >= num_heads) return;
 
     uint64_t h_off = (uint64_t(row) * num_heads + head) * DSPARK_HEAD_DIM;
     float v0 = __bfloat162float(qk[h_off + lane]);
@@ -1301,7 +1312,7 @@ __device__ __forceinline__ void dspark_build_spectree_gpu_impl(
 
         if (B <= 1u || D == 0u) {
             sm_active = 0u;
-        } else if (params.ran_beam2) {
+        } else if (params.ran_beam2 == 1u) {
             sm_node_conf[0] = (conf_w && base_conf && params.use_conf) ? params.root_conf : -1.0f;
             uint32_t seed_k = (W_eff < DSPARK_TOPK_PER_PARENT) ? W_eff : DSPARK_TOPK_PER_PARENT;
             for (uint32_t k = 0u; k < seed_k; k++) {
@@ -1488,10 +1499,14 @@ __device__ __forceinline__ void dspark_build_spectree_gpu_impl(
                 float cp = sm_top_probs[k];
                 if (cid >= params.full_vocab || cp <= 0.0f || sm_f_n >= GPU_MAX_FRONTIER) continue;
                 uint32_t slot = sm_f_n++;
+                uint32_t child_br = sm_exp_branch;
+                if (params.ran_beam2 == 2u && sm_exp_depth == 0u) {
+                    child_br = (cid == sm_beam_forks[0]) ? 1u : 0u;
+                }
                 sm_f_par[slot]  = sm_exp_par_idx;
                 sm_f_tok[slot]  = cid;
                 sm_f_dep[slot]  = sm_exp_depth + 1u;
-                sm_f_br[slot]   = sm_exp_branch;
+                sm_f_br[slot]   = child_br;
                 sm_f_cond[slot] = cp;
                 sm_f_path[slot] = sm_exp_path_prob * cp;
                 sm_f_used[slot] = 0u;
@@ -1894,16 +1909,16 @@ void launch_dspark_embed_gather(
 void launch_dspark_rmsnorm_quant(
     const __nv_bfloat16* x_in, const __nv_bfloat16* norm_w,
     __nv_bfloat16* out_bf16, uint8_t* out_q, uint8_t* out_s,
-    uint32_t M, uint32_t D, cudaStream_t stream)
+    uint32_t M, uint32_t D, cudaStream_t stream, const uint32_t* M_dev)
 {
     if (M == 0u) return;
-    dspark_rmsnorm_quant_kernel<<<M, 256, 0, stream>>>(x_in, norm_w, out_bf16, out_q, out_s, M, D);
+    dspark_rmsnorm_quant_kernel<<<M, 256, 0, stream>>>(x_in, norm_w, out_bf16, out_q, out_s, M, D, M_dev);
 }
 
 void launch_dspark_mxfp8_gemv(
     const uint8_t* xq, const uint8_t* xs,
     const Mxfp8Seg* segs, uint32_t num_segs,
-    uint32_t M, uint32_t K, cudaStream_t stream)
+    uint32_t M, uint32_t K, cudaStream_t stream, const uint32_t* M_dev)
 {
     if (M == 0u || num_segs == 0u || K == 0u) return;
     uint32_t kb = K >> 5u;
@@ -1914,6 +1929,7 @@ void launch_dspark_mxfp8_gemv(
 
     for (uint32_t m0 = 0u; m0 < M; m0 += 16u) {
         uint32_t mc = (M - m0 > 16u) ? 16u : (M - m0);
+        const uint32_t* mdev_chunk = (M <= 16u) ? M_dev : nullptr;
         Mxfp8SegPack sp{};
         sp.num = num_segs;
         sp.row0[0] = 0u;
@@ -1927,10 +1943,10 @@ void launch_dspark_mxfp8_gemv(
         if (grid_x == 0u) continue;
         if (use_fine) {
             dspark_mxfp8_gemv_kernel<1, 1, 4, 2, 4><<<grid_x, 128, 0, stream>>>(
-                xq + uint64_t(m0) * K, xs + uint64_t(m0) * kb, sp, mc, K);
+                xq + uint64_t(m0) * K, xs + uint64_t(m0) * kb, sp, mc, K, mdev_chunk);
         } else {
             dspark_mxfp8_gemv_kernel<1, 2, 4, 4, 2><<<grid_x, 256, 0, stream>>>(
-                xq + uint64_t(m0) * K, xs + uint64_t(m0) * kb, sp, mc, K);
+                xq + uint64_t(m0) * K, xs + uint64_t(m0) * kb, sp, mc, K, mdev_chunk);
         }
     }
 }
@@ -1990,12 +2006,13 @@ void launch_dspark_qk_norm_rope(
     __nv_bfloat16* q_or_k, const __nv_bfloat16* norm_w, const uint32_t* positions,
     uint32_t M, uint32_t num_heads,
     __nv_bfloat16* kv_cache_k, const __nv_bfloat16* v_in, __nv_bfloat16* kv_cache_v,
-    uint32_t cache_cap, cudaStream_t stream, uint32_t pos_base, const uint32_t* pos_base_dev)
+    uint32_t cache_cap, cudaStream_t stream, uint32_t pos_base, const uint32_t* pos_base_dev,
+    const uint32_t* M_dev)
 {
     if (M == 0u || num_heads == 0u) return;
     dim3 g((num_heads + 7u) / 8u, M);
     dspark_qk_norm_rope_kernel<<<g, 256, 0, stream>>>(
-        q_or_k, norm_w, positions, pos_base, pos_base_dev, M, num_heads,
+        q_or_k, norm_w, positions, pos_base, pos_base_dev, M, M_dev, num_heads,
         kv_cache_k, v_in, kv_cache_v, cache_cap);
 }
 

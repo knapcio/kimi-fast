@@ -8,10 +8,20 @@
 #include <float.h>
 #include <math.h>
 #include <algorithm>
+#include <cstdlib>
 #include <cstring>
 #include <vector>
 
 namespace {
+
+static inline bool dsa_sharded_fast_enabled() {
+    static const bool cached = []() -> bool {
+        const char* s = std::getenv("KIMI_FAST_SHARDED_DSA_FAST");
+        if (!s || s[0] == '\0') return true;
+        return std::atoi(s) != 0;
+    }();
+    return cached;
+}
 
 // ============================================================================
 // Device Helpers (Exact Order-Preserving FP32 <-> u32 & Warp Reductions)
@@ -1963,6 +1973,131 @@ void dsa_strided_extract_kernel(
 }
 
 template <bool Batched>
+__global__ __launch_bounds__(1024, 1)
+void dsa_strided_allfit_sort_kernel(
+    const float* __restrict__ scores,
+    const uint32_t* __restrict__ logical_pos,
+    const uint32_t* __restrict__ phys_slots,
+    const CtxV6BatchDsaSeqDesc* __restrict__ seq_descs,
+    const uint32_t* __restrict__ row_seq_map,
+    uint32_t num_seqs,
+    CtxV6BatchDsaSeqDesc single_desc,
+    uint32_t total_rows,
+    uint32_t max_blks,
+    uint32_t max_keys_cap,
+    uint32_t keep_k,
+    uint32_t* __restrict__ out_slots,
+    uint32_t* __restrict__ out_pos,
+    float* __restrict__ out_scores,
+    uint32_t* __restrict__ out_counts)
+{
+    uint32_t row = blockIdx.x;
+    uint32_t tid = threadIdx.x;  // 0..1023 (2 elements per thread = 2048!)
+    if (row >= total_rows) return;
+
+    __shared__ CtxV6BatchDsaSeqDesc sm_desc;
+    __shared__ uint32_t sm_active;
+    __shared__ uint32_t sm_n_slots;
+    __shared__ uint32_t sm_wcnt[32];
+    __shared__ float    sm_s[2048];
+    __shared__ uint32_t sm_p[2048];
+    __shared__ uint32_t sm_sl[2048];
+
+    if (tid == 0u) {
+        sm_desc = load_dsa_seq_desc<Batched>(seq_descs, row_seq_map, num_seqs, row, single_desc);
+        bool ok = (sm_desc.need_dsa != 0u) && (row >= sm_desc.row_start) &&
+                  ((row - sm_desc.row_start) < sm_desc.row_count);
+        sm_active = ok ? 1u : 0u;
+        uint32_t blks = sm_desc.num_owned_pages + dsa_seq_staged_blks(sm_desc);
+        uint32_t cap_blks = max_keys_cap >> CTX_V6_PAGE_SHIFT;
+        if (blks > max_blks) blks = max_blks;
+        if (blks > cap_blks) blks = cap_blks;
+        uint32_t ns = blks << CTX_V6_PAGE_SHIFT;
+        if (ns > keep_k) ns = keep_k;
+        sm_n_slots = ns;
+    }
+    __syncthreads();
+
+    uint64_t out_base = uint64_t(row) * keep_k;
+    if (!sm_active || sm_n_slots == 0u) {
+        for (uint32_t k = 0u; k < 2u; k++) {
+            uint32_t i = tid + k * 1024u;
+            if (i < keep_k) {
+                out_scores[out_base + i] = -FLT_MAX;
+                out_pos[out_base + i]    = CTX_V6_INVALID_SLOT;
+                out_slots[out_base + i]  = CTX_V6_INVALID_SLOT;
+            }
+        }
+        if (tid == 0u) out_counts[row] = 0u;
+        return;
+    }
+
+    uint64_t row_base = uint64_t(row) * max_keys_cap;
+    uint32_t n_slots  = sm_n_slots;
+    uint32_t local_valid = 0u;
+    for (uint32_t k = 0u; k < 2u; k++) {
+        uint32_t i = tid + k * 1024u;
+        if (i < n_slots) {
+            uint32_t sl = phys_slots[row_base + i];
+            if (sl != CTX_V6_INVALID_SLOT) {
+                sm_s[i]  = scores[row_base + i];
+                sm_p[i]  = logical_pos[row_base + i];
+                sm_sl[i] = sl;
+                local_valid++;
+                continue;
+            }
+        }
+        sm_s[i]  = -FLT_MAX;
+        sm_p[i]  = CTX_V6_INVALID_SLOT;
+        sm_sl[i] = CTX_V6_INVALID_SLOT;
+    }
+
+    uint32_t warp = tid >> 5u;
+    uint32_t lane = tid & 31u;
+    uint32_t wsum = local_valid;
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) wsum += __shfl_xor_sync(0xFFFFFFFFu, wsum, off);
+    if (lane == 0u) sm_wcnt[warp] = wsum;
+    __syncthreads();
+
+    if (warp == 0u) {
+        uint32_t v = sm_wcnt[lane];
+#pragma unroll
+        for (int off = 16; off > 0; off >>= 1) v += __shfl_xor_sync(0xFFFFFFFFu, v, off);
+        if (lane == 0u) out_counts[row] = (v < keep_k) ? v : keep_k;
+    }
+
+    // Exact 2048-element bitonic sort descending by (score DESC, logical_pos ASC)
+    for (uint32_t size = 2u; size <= 2048u; size <<= 1u) {
+        for (uint32_t stride = size >> 1u; stride > 0u; stride >>= 1u) {
+            uint32_t lo_mask = stride - 1u;
+            uint32_t i0 = ((tid & ~lo_mask) << 1u) | (tid & lo_mask);
+            uint32_t i1 = i0 | stride;
+            bool asc = ((i0 & size) != 0u);  // size=2048 -> asc=false (descending overall!)
+            float s0 = sm_s[i0], s1 = sm_s[i1];
+            uint32_t p0 = sm_p[i0], p1 = sm_p[i1];
+            bool first_worse = score_pos_better(s1, p1, s0, p0);
+            if (first_worse != asc) {
+                sm_s[i0] = s1; sm_s[i1] = s0;
+                sm_p[i0] = p1; sm_p[i1] = p0;
+                uint32_t sl0 = sm_sl[i0];
+                sm_sl[i0] = sm_sl[i1]; sm_sl[i1] = sl0;
+            }
+            __syncthreads();
+        }
+    }
+
+    for (uint32_t k = 0u; k < 2u; k++) {
+        uint32_t i = tid + k * 1024u;
+        if (i < keep_k) {
+            out_scores[out_base + i] = sm_s[i];
+            out_pos[out_base + i]    = sm_p[i];
+            out_slots[out_base + i]  = sm_sl[i];
+        }
+    }
+}
+
+template <bool Batched>
 static KimiFastStatus launch_dsa_strided_pipeline(
     const __nv_bfloat16* d_dsa_layer_base,
     uint64_t dsa_page_stride_elems,
@@ -2013,6 +2148,17 @@ static KimiFastStatus launch_dsa_strided_pipeline(
         d_seq_descs, d_row_seq_map, num_seqs, single_desc,
         d_q_idx, d_head_w_bf16, d_head_w_f32,
         total_rows, max_keys_cap, d_scr_scores, d_scr_pos, d_scr_slots);
+
+    // Direct-emit all-fit fast path when every local key fits in keep_k (<= 8 local blocks = <= 12K sharded):
+    // replaces the 10-kernel radix histogram/pivot/extract pipeline + separate sort with 1 fused SMEM sort!
+    if (dsa_sharded_fast_enabled() && (max_blks * CTX_V6_PAGE_TOKENS <= keep_k)) {
+        dsa_strided_allfit_sort_kernel<Batched><<<total_rows, 1024, 0, stream>>>(
+            d_scr_scores, d_scr_pos, d_scr_slots,
+            d_seq_descs, d_row_seq_map, num_seqs, single_desc,
+            total_rows, max_blks, max_keys_cap, keep_k,
+            d_out_slots, d_out_pos, d_out_scores, d_out_counts);
+        return (cudaGetLastError() == cudaSuccess) ? KIMI_FAST_OK : KIMI_FAST_ERR_CUDA;
+    }
 
     uint32_t sg = (max_blks < 48u) ? max_blks : 48u;
     if (sg == 0u) sg = 1u;

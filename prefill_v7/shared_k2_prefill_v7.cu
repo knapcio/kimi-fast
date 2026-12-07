@@ -1306,7 +1306,8 @@ bool launch_build_mla_sparse_union_v7(
     uint32_t kv_len,
     MlaSparseUnionScratch& sc,
     uint32_t* out_num_active,
-    cudaStream_t stream)
+    cudaStream_t stream,
+    uint32_t max_active_cap)
 {
     if (!d_topk_pos || !out_num_active || M_slab == 0u || keep_k == 0u) return false;
     if (kv_len > sc.max_kv_len) return false;
@@ -1337,6 +1338,7 @@ bool launch_build_mla_sparse_union_v7(
     uint32_t num_active = *sc.h_num_active;
     *out_num_active = num_active;
     if (num_active == 0u) return true;
+    if (max_active_cap > 0u && num_active > max_active_cap) return true;
 
     uint32_t mask_words = (num_active + 63u) >> 6u;
     if (size_t(M_slab) * size_t(mask_words) > sc.max_mask_u64) return false;

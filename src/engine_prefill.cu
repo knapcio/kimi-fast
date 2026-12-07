@@ -216,8 +216,18 @@ bool KimiEngine::ensure_pf_v7_ws() {
     if (pf_v7_ws.initialized) return true;
     kimi_prefill_v7::PrefillV7Config pcfg{};
     const bool sh_bulk         = sharded_kv && engine_env_flag("KIMI_FAST_SHARDED_PF_BULK_KV", true);
+    const bool sh_2stage       = sh_bulk && engine_env_flag("KIMI_FAST_SHARDED_PF_2STAGE", true);
+    uint32_t pf_kv_len         = kv_cap;
+    if (sh_bulk) {
+        pf_kv_len = std::max<uint32_t>(pf_kv_len, 65536u);
+        if (sh_2stage) {
+            const uint32_t target_2stage =
+                std::min<uint32_t>(std::max<uint32_t>(max_context_tokens, 65536u), 1048576u);
+            pf_kv_len = std::max<uint32_t>(pf_kv_len, target_2stage);
+        }
+    }
     pcfg.max_chunk_m           = pf_v7_chunk_m;
-    pcfg.max_kv_len            = sh_bulk ? std::max<uint32_t>(kv_cap, 65536u) : kv_cap;
+    pcfg.max_kv_len            = pf_kv_len;
     pcfg.rdma_enabled          = rdma_enabled;
     pcfg.tp6_sharded_moe_dense = tp6_sharded_moe_dense;
     pcfg.need_dspark_taps      = has_dspark_loaded();
@@ -1049,6 +1059,13 @@ KimiFastStatus KimiEngine::exec_prefill_sharded_v8(uint32_t sid, const uint32_t*
     const uint32_t end_pos = start_pos + M;
     const uint32_t n_lp    = (end_pos + SCHED_PAGE_TOKENS - 1u) >> SCHED_PAGE_SHIFT;
 
+    uint32_t pf_wave_req_used = CTX_V6_MAX_TREE_M;
+    uint32_t pf_need_keys_cap = 0u;
+    bool     pf_scr_grew      = false;
+    extern uint32_t get_synced_dsa_scr_cap(const BatchExecArena* ba);
+    extern uint32_t get_synced_dsa_scr_rows(const BatchExecArena* ba);
+    extern void     note_synced_dsa_scr(const BatchExecArena* ba, uint32_t need_keys, uint32_t need_rows);
+    extern void     reset_synced_dsa_scr(const BatchExecArena* ba);
     int32_t prep_rc = KIMI_BATCH_OK;
     bool ws_ok = false;
 #ifdef KIMI_HAS_PREFILL_V7
@@ -1071,31 +1088,89 @@ KimiFastStatus KimiEngine::exec_prefill_sharded_v8(uint32_t sid, const uint32_t*
             prep_rc = KIMI_BATCH_ERR_INVALID_ARG;
         } else {
             const uint32_t* seq_pages = ba.tmp_pages_buf.data();
-            uint32_t total_own = 0u;
+            uint32_t own_per_rank[COMM_V5_MAX_RANKS] = {};
+            bool has_page_hole = false;
             for (uint32_t lp = 0u; lp < n_lp; lp++) {
-                if (seq_pages[lp] != SCHED_INVALID_SLOT && (seq_pages[lp] % kv_world) == kv_rank) {
-                    total_own++;
+                if (seq_pages[lp] == SCHED_INVALID_SLOT) {
+                    has_page_hole = true;
+                    std::fprintf(stderr, "[kimi_fast r%u] exec_prefill_sharded_v8 invalid page slot at lp=%u (sid=%u n_lp=%u)\n",
+                                 cfg.rank, lp, sid, n_lp);
+                    break;
+                }
+                const uint32_t r = seq_pages[lp] % kv_world;
+                if (r < COMM_V5_MAX_RANKS) own_per_rank[r]++;
+            }
+            if (has_page_hole) {
+                prep_rc = KIMI_BATCH_ERR_STATE;
+            }
+            uint32_t max_own_all = 0u;
+            for (uint32_t r = 0u; !has_page_hole && r < kv_world && r < COMM_V5_MAX_RANKS; r++) {
+                if (own_per_rank[r] > max_own_all) max_own_all = own_per_rank[r];
+            }
+            if (!has_page_hole) {
+            bool expect_bulk_pf = false;
+#ifdef KIMI_HAS_PREFILL_V7
+            if (sh_use_v7 &&
+                engine_env_flag("KIMI_FAST_SHARDED_PF_BULK_KV", true) &&
+                pf_v7_ws.sh_tmp_mla != nullptr && pf_v7_ws.sh_tmp_dsa != nullptr &&
+                pf_v7_ws.d_sh_bulk_rank_lps != nullptr && pf_v7_ws.d_sh_bulk_rank_cnts != nullptr &&
+                end_pos <= pf_v7_ws.cfg.max_kv_len &&
+                kv_world >= 1u && kv_world <= COMM_V5_MAX_RANKS &&
+                comm_mem.prefill_peer_bytes >= 256u * 1408u) {
+                if (end_pos <= pf_v7_ws.sh_tmp_cap) {
+                    expect_bulk_pf = true;
+                } else if (engine_env_flag("KIMI_FAST_SHARDED_PF_2STAGE", true) &&
+                           end_pos <= 1048576u &&
+                           start_pos >= KIMI_IDX_KEEP &&
+                           pf_v7_ws.sh_tmp_cap >= 4096u &&
+                           kv_world >= 2u &&
+                           end_pos <= pf_v7_ws.su_sc.max_kv_len &&
+                           comm_mem.prefill_peer_bytes >= KIMI_IDX_KEEP * 8u) {
+                    const uint32_t max_loc_dsa_pg = static_cast<uint32_t>(
+                        (size_t(pf_v7_ws.sh_tmp_cap) * 576ull) / (size_t(KIMI_IDX_DIM) * 256ull));
+                    if (max_own_all <= max_loc_dsa_pg &&
+                        max_own_all <= pf_v7_ws.dsa_sc.max_pages &&
+                        max_own_all <= 4096u) {
+                        expect_bulk_pf = true;
+                    }
                 }
             }
-            const uint32_t est_own_pages = std::max<uint32_t>(total_own, (n_lp + kv_world - 1u) / kv_world + 2u);
+#endif
+            const uint32_t est_own_pages = std::max<uint32_t>(max_own_all, (n_lp + kv_world - 1u) / kv_world + 2u);
             const uint32_t blks_bkt = kimi::dsa_blks_bucket(est_own_pages + 1u);
             const uint32_t need_keys_cap = blks_bkt * SCHED_PAGE_TOKENS;
-            const uint32_t pf_wave_req = sh_use_v7 ? sharded_pf_wave_size(opt_compact_kv_ag) : CTX_V6_MAX_TREE_M;
-            if (ba.needs_dsa_score_scratch_realloc(need_keys_cap, pf_wave_req)) {
+            // Avoid blowing +144 MiB on 64-row scalar DSA scratch at 1M when 1-stage/2-stage bulk TC path runs!
+            const uint32_t pf_wave_req = (sh_use_v7 && !expect_bulk_pf)
+                ? sharded_pf_wave_size(opt_compact_kv_ag)
+                : CTX_V6_MAX_TREE_M;
+            pf_wave_req_used = pf_wave_req;
+            pf_need_keys_cap = need_keys_cap;
+            const uint32_t prev_synced_cap  = get_synced_dsa_scr_cap(&ba);
+            const uint32_t prev_synced_rows = get_synced_dsa_scr_rows(&ba);
+            pf_scr_grew = ba.needs_dsa_score_scratch_realloc(need_keys_cap, pf_wave_req) ||
+                          (need_keys_cap > prev_synced_cap) ||
+                          (pf_wave_req > prev_synced_rows);
+            if (pf_scr_grew) {
                 invalidate_batch_decode_graphs();
             }
             if (!ba.ensure_dsa_score_scratch(need_keys_cap, pf_wave_req, nullptr)) {
                 prep_rc = KIMI_BATCH_ERR_OOM;
             }
+            }  // !has_page_hole
         }
     }
     if (has_ctrl) {
         prep_rc = sync_ctrl_status(prep_rc);
     }
     if (prep_rc != KIMI_BATCH_OK) {
+        invalidate_batch_decode_graphs();
+        reset_synced_dsa_scr(&ba);
         if (prep_rc == KIMI_BATCH_ERR_OOM) return KIMI_FAST_ERR_OOM;
         if (prep_rc == KIMI_BATCH_ERR_INVALID_ARG) return KIMI_FAST_ERR_INVALID_ARG;
         return KIMI_FAST_ERR_RDMA;
+    }
+    if (pf_need_keys_cap > 0u) {
+        note_synced_dsa_scr(&ba, pf_need_keys_cap, pf_wave_req_used);
     }
 
     const uint32_t* seq_pages = ba.tmp_pages_buf.data();
@@ -1149,42 +1224,55 @@ KimiFastStatus KimiEngine::exec_prefill_sharded_v8(uint32_t sid, const uint32_t*
         mla_ctx.include_staged     = include_staged;
         mla_ctx.n_mla_total        = n_mla_total;
         mla_ctx.max_local_kv_pages = max_local_kv_pages;
-        mla_ctx.wave_m             = sharded_pf_wave_size(opt_compact_kv_ag);
+        mla_ctx.wave_m             = pf_wave_req_used;
         mla_ctx.dsa_slab           = dsa_slab;
         mla_ctx.d_sh_pf_sr         = pf_v7_ws.d_sh_pf_sr;
         mla_ctx.d_sh_pf_pg         = pf_v7_ws.d_sh_pf_pg;
         mla_ctx.d_sh_pf_off        = pf_v7_ws.d_sh_pf_off;
 
-        const bool use_bulk_kv =
-            engine_env_flag("KIMI_FAST_SHARDED_PF_BULK_KV", true) &&
+        const bool env_bulk_kv = engine_env_flag("KIMI_FAST_SHARDED_PF_BULK_KV", true);
+        const bool env_2stage  = env_bulk_kv && engine_env_flag("KIMI_FAST_SHARDED_PF_2STAGE", true);
+        const bool bulk_hw_ok  =
             (pf_v7_ws.sh_tmp_mla != nullptr) &&
             (pf_v7_ws.sh_tmp_dsa != nullptr) &&
             (pf_v7_ws.d_sh_bulk_rank_lps != nullptr) &&
             (pf_v7_ws.d_sh_bulk_rank_cnts != nullptr) &&
-            (end_pos <= pf_v7_ws.sh_tmp_cap) &&
             (end_pos <= pf_v7_ws.cfg.max_kv_len) &&
             (kv_world >= 1u && kv_world <= COMM_V5_MAX_RANKS) &&
             (comm_mem.prefill_peer_bytes >= 256u * 1408u);
+        const bool use_bulk_kv_1stage = env_bulk_kv && bulk_hw_ok && (end_pos <= pf_v7_ws.sh_tmp_cap);
+        const bool want_bulk_kv_2stage =
+            env_2stage && bulk_hw_ok &&
+            (end_pos > pf_v7_ws.sh_tmp_cap) &&
+            (end_pos <= 1048576u) &&
+            (start_pos >= KIMI_IDX_KEEP) &&
+            (pf_v7_ws.sh_tmp_cap >= 4096u) &&
+            (kv_world >= 2u) &&
+            (end_pos <= pf_v7_ws.su_sc.max_kv_len) &&
+            (comm_mem.prefill_peer_bytes >= KIMI_IDX_KEEP * 8u) &&
+            (n_lp <= 4096u);
 
+        bool use_bulk_kv = false;
         kimi_prefill_v7::ShardedBulkKvArgs bulk_kv{};
         uint32_t h_rank_cnts[COMM_V5_MAX_RANKS] = {};
-        uint32_t h_rank_lps[COMM_V5_MAX_RANKS * 256u] = {};
-        if (use_bulk_kv) {
+        std::vector<uint32_t> h_rank_lps_vec;
+        if (use_bulk_kv_1stage) {
             constexpr uint32_t BULK_LP_STRIDE = 256u;
             uint32_t max_own_pages = 0u;
             if (start_pos > 0u) {
+                h_rank_lps_vec.assign(size_t(kv_world) * BULK_LP_STRIDE, 0u);
                 const uint32_t prefix_lp = (start_pos + SCHED_PAGE_TOKENS - 1u) >> SCHED_PAGE_SHIFT;
                 for (uint32_t lp = 0u; lp < prefix_lp; lp++) {
                     const uint32_t gp = seq_pages[lp];
                     if (gp != SCHED_INVALID_SLOT) {
                         const uint32_t r = gp % kv_world;
-                        h_rank_lps[r * BULK_LP_STRIDE + h_rank_cnts[r]++] = lp;
+                        h_rank_lps_vec[size_t(r) * BULK_LP_STRIDE + h_rank_cnts[r]++] = lp;
                     }
                 }
                 for (uint32_t r = 0u; r < kv_world; r++) {
                     if (h_rank_cnts[r] > max_own_pages) max_own_pages = h_rank_cnts[r];
                 }
-                if (cudaMemcpyAsync(pf_v7_ws.d_sh_bulk_rank_lps, h_rank_lps,
+                if (cudaMemcpyAsync(pf_v7_ws.d_sh_bulk_rank_lps, h_rank_lps_vec.data(),
                                     uint64_t(kv_world) * BULK_LP_STRIDE * sizeof(uint32_t),
                                     cudaMemcpyHostToDevice, st) != cudaSuccess ||
                     cudaMemcpyAsync(pf_v7_ws.d_sh_bulk_rank_cnts, h_rank_cnts,
@@ -1202,6 +1290,54 @@ KimiFastStatus KimiEngine::exec_prefill_sharded_v8(uint32_t sid, const uint32_t*
             bulk_kv.max_own_stride    = BULK_LP_STRIDE;
             bulk_kv.max_own_pages     = max_own_pages;
             bulk_kv.max_local_pages   = max_local_kv_pages;
+            use_bulk_kv               = true;
+        } else if (want_bulk_kv_2stage) {
+            // 2-Stage Tiled Sharded Bulk Path (>64K..1M): partition ALL pages [0..n_lp-1] (prefix + chunk)
+            // in strictly ascending logical-page order by owner (gp % kv_world)!
+            uint32_t max_own_pages = 0u;
+            for (uint32_t lp = 0u; lp < n_lp; lp++) {
+                const uint32_t gp = seq_pages[lp];
+                if (gp != SCHED_INVALID_SLOT) {
+                    h_rank_cnts[gp % kv_world]++;
+                }
+            }
+            for (uint32_t r = 0u; r < kv_world; r++) {
+                if (h_rank_cnts[r] > max_own_pages) max_own_pages = h_rank_cnts[r];
+            }
+            const uint32_t max_loc_dsa_pg = static_cast<uint32_t>(
+                (size_t(pf_v7_ws.sh_tmp_cap) * 576ull) / (size_t(KIMI_IDX_DIM) * 256ull));
+            if (max_own_pages <= max_loc_dsa_pg &&
+                max_own_pages <= pf_v7_ws.dsa_sc.max_pages &&
+                max_own_pages <= 4096u) {
+                const uint32_t lp_stride = std::max<uint32_t>(max_own_pages, 1u);
+                h_rank_lps_vec.assign(size_t(kv_world) * lp_stride, 0u);
+                uint32_t cur_cnts[COMM_V5_MAX_RANKS] = {};
+                for (uint32_t lp = 0u; lp < n_lp; lp++) {
+                    const uint32_t gp = seq_pages[lp];
+                    if (gp != SCHED_INVALID_SLOT) {
+                        const uint32_t r = gp % kv_world;
+                        h_rank_lps_vec[size_t(r) * lp_stride + cur_cnts[r]++] = lp;
+                    }
+                }
+                if (cudaMemcpyAsync(pf_v7_ws.d_sh_bulk_rank_lps, h_rank_lps_vec.data(),
+                                    uint64_t(kv_world) * lp_stride * sizeof(uint32_t),
+                                    cudaMemcpyHostToDevice, st) != cudaSuccess ||
+                    cudaMemcpyAsync(pf_v7_ws.d_sh_bulk_rank_cnts, h_rank_cnts,
+                                    uint64_t(kv_world) * sizeof(uint32_t),
+                                    cudaMemcpyHostToDevice, st) != cudaSuccess) {
+                    return KIMI_FAST_ERR_CUDA;
+                }
+                bulk_kv.layer_view_fn     = sharded_bulk_layer_view_cb;
+                bulk_kv.commit_fn         = sharded_bulk_commit_cb;
+                bulk_kv.user              = &mla_ctx;
+                bulk_kv.seq_gpages_dev    = ba.d_gpages;
+                bulk_kv.rank_lps_dev      = pf_v7_ws.d_sh_bulk_rank_lps;
+                bulk_kv.rank_own_cnts_dev = pf_v7_ws.d_sh_bulk_rank_cnts;
+                bulk_kv.max_own_stride    = lp_stride;
+                bulk_kv.max_own_pages     = max_own_pages;
+                bulk_kv.max_local_pages   = max_local_kv_pages;
+                use_bulk_kv               = true;
+            }
         }
 
         const uint32_t final_prompt_end =

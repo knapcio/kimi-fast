@@ -94,6 +94,8 @@ struct MlaSparseUnionScratch {
 // Builds sorted ascending d_active_keys[0..*out_num_active-1] and per-query membership bitmap
 // d_active_mask[M_slab, ceil(U/64)] from DSA topk_pos[M_slab, keep_k].
 // Synchronizes on `stream` ONLY to return `*out_num_active` (4-byte pinned D2H).
+// If `max_active_cap > 0` and `*out_num_active > max_active_cap`, returns true early without
+// building d_active_mask so callers can auto-halve M_slab cleanly.
 bool launch_build_mla_sparse_union_v7(
     const uint32_t* d_topk_pos,      // [M_slab, keep_k] (invalid slots = 0xFFFFFFFFu)
     uint32_t M_slab,
@@ -101,6 +103,7 @@ bool launch_build_mla_sparse_union_v7(
     uint32_t kv_len,
     MlaSparseUnionScratch& sc,
     uint32_t* out_num_active,
-    cudaStream_t stream);
+    cudaStream_t stream,
+    uint32_t max_active_cap = 0u);
 
 }  // namespace kimi_v7

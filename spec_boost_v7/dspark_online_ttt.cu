@@ -163,7 +163,7 @@ __device__ __forceinline__ float lookup_bigram_bias(
     float decay,
     float scale)
 {
-    if (!tbl || scale <= 0.0f) return 0.0f;
+    if (!tbl || scale <= 0.0f || prev_tok >= DSPARK_VOCAB || prev_tok == DSPARK_MASK_TOKEN) return 0.0f;
     uint64_t key = (uint64_t(prev_tok) << 32) | uint64_t(next_tok);
     uint32_t idx = static_cast<uint32_t>(dev_mix64(key)) & BIGRAM_MASK;
     #pragma unroll 4
@@ -257,7 +257,7 @@ __global__ __launch_bounds__(256) void k_ttt_ce_and_grad_dm(
     const float*         __restrict__ short_vals_base,
     TokBatch16           target_tokens,
     float*               __restrict__ g_dm_out,
-    TttDeviceMetrics*    __restrict__ metrics,
+    TttRowMetric*        __restrict__ row_metrics,
     uint32_t N,
     uint32_t full_vocab)
 {
@@ -274,6 +274,10 @@ __global__ __launch_bounds__(256) void k_ttt_ce_and_grad_dm(
     __shared__ float    s_grad_k[DSPARK_SHORTLIST_K];
     __shared__ int32_t  s_tgt_k;
     __shared__ float    s_red[8];
+    __shared__ float    s_max_b;
+    __shared__ float    s_max_t;
+    __shared__ float    s_sum_b;
+    __shared__ float    s_sum_t;
 
     for (uint32_t c = tid; c < DSPARK_MARKOV_RANK; c += 256u) {
         s_dm[c] = dm_buf[size_t(n) * DSPARK_MARKOV_RANK + c];
@@ -286,14 +290,17 @@ __global__ __launch_bounds__(256) void k_ttt_ce_and_grad_dm(
     __syncthreads();
 
     const uint32_t tgt = target_tokens.tok[n];
-    if (tok_id == tgt) s_tgt_k = static_cast<int32_t>(tid);
+    if (tgt < full_vocab && tok_id == tgt) s_tgt_k = static_cast<int32_t>(tid);
     __syncthreads();
 
-    // If target token is outside Top-256 shortlist, zero gradient for this row.
+    // If target token is outside Top-256 shortlist, zero gradient & per-row metric deterministically.
     const int32_t tgt_k = s_tgt_k;
     if (tgt_k < 0) {
         for (uint32_t c = tid; c < DSPARK_MARKOV_RANK; c += 256u) {
             g_dm_out[size_t(n) * DSPARK_MARKOV_RANK + c] = 0.0f;
+        }
+        if (tid == 0u && row_metrics) {
+            row_metrics[n] = TttRowMetric{0.0f, 0.0f, 0u, 0u, 0u};
         }
         return;
     }
@@ -329,6 +336,8 @@ __global__ __launch_bounds__(256) void k_ttt_ce_and_grad_dm(
     __syncthreads();
 
     // Compute exact softmax & CE loss for both base and TTT logits (256 threads = 1/item).
+    // Uses dedicated broadcast scalars (s_max_b/s_max_t/s_sum_b/s_sum_t) so warp 0 can never
+    // overwrite a prior broadcast slot in s_red[] before slower warps read it!
     float vb = (s_ids[tid] < full_vocab) ? s_base[tid] : -1e30f;
     float vt = (s_ids[tid] < full_vocab) ? s_ttt[tid]  : -1e30f;
 
@@ -339,10 +348,10 @@ __global__ __launch_bounds__(256) void k_ttt_ce_and_grad_dm(
         float g = s_red[0];
         #pragma unroll
         for (int w = 1; w < 8; ++w) g = fmaxf(g, s_red[w]);
-        s_red[0] = g;
+        s_max_b = g;
     }
     __syncthreads();
-    float max_b = s_red[0];
+    float max_b = s_max_b;
 
     float mt = warp_max(vt);
     if (lane == 0u) s_red[warp_id] = mt;
@@ -351,10 +360,10 @@ __global__ __launch_bounds__(256) void k_ttt_ce_and_grad_dm(
         float g = s_red[0];
         #pragma unroll
         for (int w = 1; w < 8; ++w) g = fmaxf(g, s_red[w]);
-        s_red[0] = g;
+        s_max_t = g;
     }
     __syncthreads();
-    float max_t = s_red[0];
+    float max_t = s_max_t;
 
     float eb = (s_ids[tid] < full_vocab) ? expf(vb - max_b) : 0.0f;
     float et = (s_ids[tid] < full_vocab) ? expf(vt - max_t) : 0.0f;
@@ -366,10 +375,10 @@ __global__ __launch_bounds__(256) void k_ttt_ce_and_grad_dm(
         float g = 0.0f;
         #pragma unroll
         for (int w = 0; w < 8; ++w) g += s_red[w];
-        s_red[0] = fmaxf(g, 1e-12f);
+        s_sum_b = fmaxf(g, 1e-12f);
     }
     __syncthreads();
-    float sum_b = s_red[0];
+    float sum_b = s_sum_b;
 
     float st = warp_sum(et);
     if (lane == 0u) s_red[warp_id] = st;
@@ -378,10 +387,10 @@ __global__ __launch_bounds__(256) void k_ttt_ce_and_grad_dm(
         float g = 0.0f;
         #pragma unroll
         for (int w = 0; w < 8; ++w) g += s_red[w];
-        s_red[0] = fmaxf(g, 1e-12f);
+        s_sum_t = fmaxf(g, 1e-12f);
     }
     __syncthreads();
-    float sum_t = s_red[0];
+    float sum_t = s_sum_t;
 
     // Exact chain-rule gradient w.r.t. raw dot_k: ((p_k - 1[k == tgt_k]) / N) * sech^2(dot_k / 8)
     float pt = et / sum_t;
@@ -389,14 +398,16 @@ __global__ __launch_bounds__(256) void k_ttt_ce_and_grad_dm(
     float sech2 = s_grad_k[tid];
     s_grad_k[tid] = (s_ids[tid] < full_vocab) ? (d_logit * sech2) : 0.0f;
 
-    if (tid == 0u && metrics) {
+    if (tid == 0u && row_metrics) {
         float loss_b = (max_b + logf(sum_b)) - s_base[tgt_k];
         float loss_t = (max_t + logf(sum_t)) - s_ttt[tgt_k];
-        atomicAdd(&metrics->loss_base_sum, loss_b);
-        atomicAdd(&metrics->loss_ttt_sum,  loss_t);
-        atomicAdd(&metrics->valid_rows, 1u);
-        if (s_base[tgt_k] >= max_b - 1e-6f) atomicAdd(&metrics->top1_base_hits, 1u);
-        if (s_ttt[tgt_k]  >= max_t - 1e-6f) atomicAdd(&metrics->top1_ttt_hits,  1u);
+        TttRowMetric rm{};
+        rm.loss_base = loss_b;
+        rm.loss_ttt  = loss_t;
+        rm.valid     = 1u;
+        rm.hit_base  = (s_base[tgt_k] >= max_b - 1e-6f) ? 1u : 0u;
+        rm.hit_ttt   = (s_ttt[tgt_k]  >= max_t - 1e-6f) ? 1u : 0u;
+        row_metrics[n] = rm;
     }
     __syncthreads();
 
@@ -427,7 +438,7 @@ __global__ __launch_bounds__(256) void k_ttt_grad_Bm_and_gr(
     const float*      __restrict__ B_m,
     float*            __restrict__ g_Bm_out,
     float*            __restrict__ g_r_out,
-    TttDeviceMetrics* __restrict__ metrics,
+    float*            __restrict__ norm_partials,
     float lora_scale,
     uint32_t N,
     uint32_t rank)
@@ -466,23 +477,23 @@ __global__ __launch_bounds__(256) void k_ttt_grad_Bm_and_gr(
     __shared__ float s_norm[8];
     if ((tid & 31u) == 0u) s_norm[tid >> 5u] = norm_sq;
     __syncthreads();
-    if (tid == 0u && metrics) {
+    if (tid == 0u && norm_partials) {
         float tot = 0.0f;
         #pragma unroll
         for (int w = 0; w < 8; ++w) tot += s_norm[w];
-        atomicAdd(&metrics->grad_norm_sq, tot);
+        norm_partials[0] = tot;
     }
 }
 
 // ============================================================================
-// Kernel 7: Compute g_A[rank, 7168] = sum_n g_r[n, j] * h_verified[n, d] + ||g_A||^2
+// Kernel 7: Compute g_A[rank, 7168] = sum_n g_r[n, j] * h_verified[n, d] + deterministic ||g_A||^2 partial
 // Grid = (rank, 28), Block = 256
 // ============================================================================
 __global__ __launch_bounds__(256) void k_ttt_grad_A(
     const float*         __restrict__ g_r,
     const __nv_bfloat16* __restrict__ h_verified,
     float*               __restrict__ g_A_out,
-    TttDeviceMetrics*    __restrict__ metrics,
+    float*               __restrict__ norm_partials,
     uint32_t N,
     uint32_t rank)
 {
@@ -500,11 +511,105 @@ __global__ __launch_bounds__(256) void k_ttt_grad_A(
     __shared__ float s_norm[8];
     if ((threadIdx.x & 31u) == 0u) s_norm[threadIdx.x >> 5u] = sq;
     __syncthreads();
-    if (threadIdx.x == 0u && metrics) {
+    if (threadIdx.x == 0u && norm_partials) {
         float tot = 0.0f;
         #pragma unroll
         for (int w = 0; w < 8; ++w) tot += s_norm[w];
-        atomicAdd(&metrics->grad_norm_sq, tot);
+        norm_partials[1u + j * gridDim.y + blockIdx.y] = tot;
+    }
+}
+
+// ============================================================================
+// Kernel 7b: 100% Deterministic Reduction of grad_norm_sq, per-row CE losses,
+//            and GPU-side EMA + Topic-Shift Rollback Detector (ZERO float atomics!)
+// Grid = 1, Block = 256
+// ============================================================================
+__global__ __launch_bounds__(256) void k_ttt_reduce_metrics_and_rollback(
+    const TttRowMetric*     __restrict__ row_metrics,
+    const float*            __restrict__ norm_partials,
+    TttDeviceRollbackState* __restrict__ rb_state,
+    TttDeviceMetrics*       __restrict__ metrics,
+    uint32_t N,
+    uint32_t num_partials,
+    uint32_t step_num,
+    float    rollback_margin,
+    uint32_t rollback_patience)
+{
+    const uint32_t tid = threadIdx.x;
+    float acc = 0.0f;
+    for (uint32_t i = tid; i < num_partials; i += 256u) {
+        acc += norm_partials[i];
+    }
+    acc = warp_sum(acc);
+    __shared__ float s_norm[8];
+    if ((tid & 31u) == 0u) s_norm[tid >> 5u] = acc;
+    __syncthreads();
+
+    if (tid == 0u && metrics) {
+        float gnorm_sq = 0.0f;
+        #pragma unroll
+        for (int w = 0; w < 8; ++w) gnorm_sq += s_norm[w];
+
+        float lb_sum = 0.0f;
+        float lt_sum = 0.0f;
+        uint32_t valid = 0u;
+        uint32_t hb = 0u;
+        uint32_t ht = 0u;
+        for (uint32_t n = 0u; n < N; ++n) {
+            TttRowMetric rm = row_metrics[n];
+            if (rm.valid) {
+                lb_sum += rm.loss_base;
+                lt_sum += rm.loss_ttt;
+                valid  += 1u;
+                hb     += rm.hit_base;
+                ht     += rm.hit_ttt;
+            }
+        }
+
+        uint32_t triggered = 0u;
+        float ema_b = rb_state ? rb_state->ema_loss_base : 0.0f;
+        float ema_t = rb_state ? rb_state->ema_loss_ttt  : 0.0f;
+        uint32_t rbs = rb_state ? rb_state->rollbacks    : 0u;
+
+        if (valid > 0u && rb_state) {
+            float lb = lb_sum / float(valid);
+            float lt = lt_sum / float(valid);
+            if (!rb_state->has_loss_ema) {
+                ema_b = lb;
+                ema_t = lt;
+                rb_state->has_loss_ema = 1u;
+            } else {
+                ema_b = 0.85f * ema_b + 0.15f * lb;
+                ema_t = 0.85f * ema_t + 0.15f * lt;
+            }
+            rb_state->ema_loss_base = ema_b;
+            rb_state->ema_loss_ttt  = ema_t;
+
+            bool worse = (lt > lb + rollback_margin) || (lt > 1.85f * ema_b + 0.5f);
+            if (worse) {
+                rb_state->bad_streak += 1u;
+                if (rollback_patience > 0u && rb_state->bad_streak >= rollback_patience) {
+                    rb_state->bad_streak = 0u;
+                    rb_state->rollbacks += 1u;
+                    rbs = rb_state->rollbacks;
+                    triggered = 1u;
+                }
+            } else {
+                rb_state->bad_streak = 0u;
+            }
+        }
+
+        metrics->loss_base_sum  = lb_sum;
+        metrics->loss_ttt_sum   = lt_sum;
+        metrics->grad_norm_sq   = gnorm_sq;
+        metrics->valid_rows     = valid;
+        metrics->top1_base_hits = hb;
+        metrics->top1_ttt_hits  = ht;
+        metrics->rollback_flag  = triggered;
+        metrics->step_count     = step_num;
+        metrics->ema_loss_base  = ema_b;
+        metrics->ema_loss_ttt   = ema_t;
+        metrics->rollbacks      = rbs;
     }
 }
 
@@ -603,6 +708,17 @@ __global__ __launch_bounds__(256) void k_ttt_scale_f32(float* __restrict__ p, ui
     if (idx < n) p[idx] *= scale;
 }
 
+__global__ __launch_bounds__(256) void k_ttt_cond_scale_f32(
+    float*                  __restrict__ p,
+    const TttDeviceMetrics* __restrict__ metrics,
+    uint32_t n,
+    float scale)
+{
+    if (!metrics || metrics->rollback_flag == 0u) return;
+    uint32_t idx = blockIdx.x * 256u + threadIdx.x;
+    if (idx < n) p[idx] *= scale;
+}
+
 // ============================================================================
 // Kernel 11: Update 4096-slot Device Bigram Table (1 block, single thread per transition)
 // ============================================================================
@@ -616,7 +732,10 @@ __global__ __launch_bounds__(32) void k_ttt_bigram_update(
 {
     if (threadIdx.x != 0u || blockIdx.x != 0u) return;
     for (uint32_t n = 0u; n < N; ++n) {
-        uint64_t key = (uint64_t(prev_toks.tok[n]) << 32) | uint64_t(target_toks.tok[n]);
+        uint32_t pt = prev_toks.tok[n];
+        uint32_t tt = target_toks.tok[n];
+        if (pt >= DSPARK_VOCAB || pt == DSPARK_MASK_TOKEN || tt >= DSPARK_VOCAB) continue;
+        uint64_t key = (uint64_t(pt) << 32) | uint64_t(tt);
         uint32_t idx = static_cast<uint32_t>(dev_mix64(key)) & BIGRAM_MASK;
         uint32_t victim = idx;
         float    min_eff = 1e30f;
@@ -729,58 +848,70 @@ void launch_ttt_apply_shortlist(
 }
 
 void launch_ttt_adamw_update(
-    const __nv_bfloat16* h_verified,
-    const __nv_bfloat16* markov_w2,
-    const uint32_t*      short_ids,
-    const float*         short_vals_base,
-    TokBatch16           target_tokens,
-    float*               A,
-    float*               A_m1,
-    float*               A_m2,
-    float*               B_m,
-    float*               B_m_m1,
-    float*               B_m_m2,
-    float*               B_h,
-    float*               B_h_m1,
-    float*               B_h_m2,
-    float*               r_buf,
-    float*               dm_buf,
-    float*               g_dm_buf,
-    float*               g_r_buf,
-    float*               g_A_buf,
-    float*               g_Bm_buf,
-    TttDeviceMetrics*    d_metrics,
-    float                lr,
-    float                weight_decay,
-    float                grad_clip,
-    float                beta1,
-    float                beta2,
-    float                eps,
-    float                lora_scale,
-    uint32_t             N,
-    uint32_t             rank,
-    uint32_t             full_vocab,
-    uint32_t             step_num,
-    cudaStream_t         stream)
+    const __nv_bfloat16*    h_verified,
+    const __nv_bfloat16*    markov_w2,
+    const uint32_t*         short_ids,
+    const float*            short_vals_base,
+    TokBatch16              target_tokens,
+    float*                  A,
+    float*                  A_m1,
+    float*                  A_m2,
+    float*                  B_m,
+    float*                  B_m_m1,
+    float*                  B_m_m2,
+    float*                  B_h,
+    float*                  B_h_m1,
+    float*                  B_h_m2,
+    float*                  r_buf,
+    float*                  dm_buf,
+    float*                  g_dm_buf,
+    float*                  g_r_buf,
+    float*                  g_A_buf,
+    float*                  g_Bm_buf,
+    TttRowMetric*           row_metrics,
+    float*                  norm_partials,
+    TttDeviceRollbackState* rb_state,
+    TttDeviceMetrics*       d_metrics,
+    float                   lr,
+    float                   weight_decay,
+    float                   grad_clip,
+    float                   beta1,
+    float                   beta2,
+    float                   eps,
+    float                   lora_scale,
+    float                   rollback_margin,
+    float                   rollback_decay,
+    uint32_t                rollback_patience,
+    uint32_t                N,
+    uint32_t                rank,
+    uint32_t                full_vocab,
+    uint32_t                step_num,
+    cudaStream_t            stream)
 {
     if (N == 0u || rank == 0u) return;
-    cudaMemsetAsync(d_metrics, 0, sizeof(TttDeviceMetrics), stream);
 
     // 1) Forward r = A * h_verified, d_m = lora_scale * B_m * r
     dim3 gA(N, rank);
     k_ttt_project_A<<<gA, 256, 0, stream>>>(h_verified, A, r_buf, N, rank);
     k_ttt_expand_Bm<<<N, 256, 0, stream>>>(B_m, r_buf, dm_buf, lora_scale, N, rank);
 
-    // 2) Shortlist CE loss (base vs TTT) + exact gradient dL/d(d_m)
+    // 2) Shortlist CE loss (base vs TTT) + exact gradient dL/d(d_m) -> deterministic row_metrics[0..N-1]
     k_ttt_ce_and_grad_dm<<<N, 256, 0, stream>>>(
         dm_buf, markov_w2, short_ids, short_vals_base, target_tokens,
-        g_dm_buf, d_metrics, N, full_vocab);
+        g_dm_buf, row_metrics, N, full_vocab);
 
-    // 3) Gradients g_Bm [512, rank], g_r [N, rank], and g_A [rank, 7168]
+    // 3) Gradients g_Bm [512, rank], g_r [N, rank], and g_A [rank, 7168] -> deterministic norm_partials[]
     k_ttt_grad_Bm_and_gr<<<1, 256, 0, stream>>>(
-        g_dm_buf, r_buf, B_m, g_Bm_buf, g_r_buf, d_metrics, lora_scale, N, rank);
-    dim3 gGA(rank, (DSPARK_HIDDEN + 255u) / 256u);
-    k_ttt_grad_A<<<gGA, 256, 0, stream>>>(g_r_buf, h_verified, g_A_buf, d_metrics, N, rank);
+        g_dm_buf, r_buf, B_m, g_Bm_buf, g_r_buf, norm_partials, lora_scale, N, rank);
+    const uint32_t a_blocks = (DSPARK_HIDDEN + 255u) / 256u;
+    dim3 gGA(rank, a_blocks);
+    k_ttt_grad_A<<<gGA, 256, 0, stream>>>(g_r_buf, h_verified, g_A_buf, norm_partials, N, rank);
+
+    // 3b) 100% deterministic reduction of grad_norm_sq, per-row CE losses, & GPU-side rollback check
+    const uint32_t num_partials = 1u + rank * a_blocks;
+    k_ttt_reduce_metrics_and_rollback<<<1, 256, 0, stream>>>(
+        row_metrics, norm_partials, rb_state, d_metrics,
+        N, num_partials, step_num, rollback_margin, rollback_patience);
 
     // 4) Bias-corrected clipped AdamW step on B_m and A (and optional B_h)
     float bc1_inv = 1.0f / fmaxf(1e-6f, 1.0f - std::pow(beta1, float(step_num)));
@@ -801,6 +932,15 @@ void launch_ttt_adamw_update(
         k_ttt_bh_update<<<(DSPARK_HIDDEN + 255u) / 256u, 256, 0, stream>>>(
             g_r_buf, h_verified, B_h, B_h_m1, B_h_m2, d_metrics, N, rank,
             lr, weight_decay, grad_clip, beta1, beta2, eps, bc1_inv, bc2_inv);
+    }
+
+    // 5) Conditional GPU-side rollback scaling (100% deterministic across TP6 ranks; ~1 us no-op otherwise!)
+    if (rollback_patience > 0u) {
+        k_ttt_cond_scale_f32<<<(n_bm + 255u) / 256u, 256, 0, stream>>>(B_m, d_metrics, n_bm, rollback_decay);
+        if (B_h) {
+            uint32_t n_bh = DSPARK_HIDDEN * rank;
+            k_ttt_cond_scale_f32<<<(n_bh + 255u) / 256u, 256, 0, stream>>>(B_h, d_metrics, n_bh, rollback_decay);
+        }
     }
 }
 
@@ -846,6 +986,7 @@ struct DSparkOnlineTttCtx {
     float    conf_temp = 1.0f;
     bool     has_loss_ema = false;
     bool     ttt_in_flight = false;
+    bool     apply_in_flight = false;
     bool     has_new_metrics = false;
     uint32_t snap_slot = 0u;
     bool     slot_in_flight[2] = {false, false};
@@ -854,6 +995,8 @@ struct DSparkOnlineTttCtx {
     cudaEvent_t  main_ready_ev[2] = {nullptr, nullptr};
     cudaEvent_t  ttt_done_ev = nullptr;
     cudaEvent_t  slot_done_ev[2] = {nullptr, nullptr};
+    cudaEvent_t  reset_in_ev = nullptr;
+    cudaEvent_t  apply_done_ev = nullptr;
 
     // L2-resident LoRA weights & AdamW state
     float* d_A = nullptr;      // [16, 7168]
@@ -881,10 +1024,14 @@ struct DSparkOnlineTttCtx {
     uint32_t*      d_snap_ids[2] = {nullptr, nullptr};    // [16, 256] x 2
     float*         d_snap_vals[2] = {nullptr, nullptr};   // [16, 256] x 2
 
-    kimi::spec_boost::BigramSlot*       d_bigram = nullptr;  // [4096]
-    kimi::spec_boost::TttDeviceMetrics* d_metrics = nullptr; // [1]
-    kimi::spec_boost::TttDeviceMetrics* h_metrics = nullptr; // Pinned [1]
+    kimi::spec_boost::BigramSlot*             d_bigram = nullptr;       // [4096]
+    kimi::spec_boost::TttRowMetric*           d_row_metrics = nullptr;  // [SPEC_BOOST_TTT_MAX_BATCH]
+    float*                                    d_norm_partials = nullptr;// [SPEC_BOOST_TTT_MAX_NORM_PARTIALS]
+    kimi::spec_boost::TttDeviceRollbackState* d_rb_state = nullptr;     // [1]
+    kimi::spec_boost::TttDeviceMetrics*       d_metrics = nullptr;      // [1]
+    kimi::spec_boost::TttDeviceMetrics*       h_metrics = nullptr;      // Pinned [1]
 
+    // Telemetry-only host mirror (NEVER mutates GPU weights or launches kernels -> 100% TP6 deterministic!)
     void harvest_metrics_nonblocking() {
         if (!ttt_in_flight) return;
         if (cudaEventQuery(ttt_done_ev) != cudaSuccess) return;
@@ -894,35 +1041,18 @@ struct DSparkOnlineTttCtx {
         if (!has_new_metrics) return;
         has_new_metrics = false;
         const auto& m = *h_metrics;
-        if (m.valid_rows == 0u) return;
-        float lb = m.loss_base_sum / float(m.valid_rows);
-        float lt = m.loss_ttt_sum  / float(m.valid_rows);
-        if (!has_loss_ema) {
-            ema_loss_base = lb;
-            ema_loss_ttt  = lt;
-            has_loss_ema  = true;
-        } else {
-            ema_loss_base = 0.85f * ema_loss_base + 0.15f * lb;
-            ema_loss_ttt  = 0.85f * ema_loss_ttt  + 0.15f * lt;
-        }
-        // Automatic topic-shift detection & rollback/decay!
-        bool worse = (lt > lb + cfg.rollback_margin) || (lt > 1.85f * ema_loss_base + 0.5f);
-        if (worse) {
-            bad_streak++;
-            if (bad_streak >= cfg.rollback_patience) {
-                kimi::spec_boost::launch_ttt_scale_adapters(
-                    d_Bm, d_Bh, cfg.rollback_decay, rank, ttt_stream);
-                cudaEventRecord(ttt_done_ev, ttt_stream);
-                ttt_in_flight = true;
-                bad_streak = 0u;
-                rollbacks++;
-            }
-        } else {
-            bad_streak = 0u;
-        }
+        if (m.step_count == 0u) return;
+        ema_loss_base = m.ema_loss_base;
+        ema_loss_ttt  = m.ema_loss_ttt;
+        rollbacks     = m.rollbacks;
+        has_loss_ema  = (m.valid_rows > 0u) || (m.ema_loss_base > 0.0f) || has_loss_ema;
     }
 
     void release() {
+        if (apply_in_flight && apply_done_ev) {
+            cudaEventSynchronize(apply_done_ev);
+            apply_in_flight = false;
+        }
         if (ttt_stream) { cudaStreamSynchronize(ttt_stream); }
         auto dfree = [](auto*& p) { if (p) { cudaFree(p); p = nullptr; } };
         auto hfree = [](auto*& p) { if (p) { cudaFreeHost(p); p = nullptr; } };
@@ -936,9 +1066,11 @@ struct DSparkOnlineTttCtx {
             if (main_ready_ev[s]) { cudaEventDestroy(main_ready_ev[s]); main_ready_ev[s] = nullptr; }
             if (slot_done_ev[s])  { cudaEventDestroy(slot_done_ev[s]);  slot_done_ev[s] = nullptr; }
         }
-        dfree(d_bigram); dfree(d_metrics);
+        dfree(d_bigram); dfree(d_row_metrics); dfree(d_norm_partials); dfree(d_rb_state); dfree(d_metrics);
         hfree(h_metrics);
         if (ttt_done_ev)   { cudaEventDestroy(ttt_done_ev);   ttt_done_ev = nullptr; }
+        if (reset_in_ev)   { cudaEventDestroy(reset_in_ev);   reset_in_ev = nullptr; }
+        if (apply_done_ev) { cudaEventDestroy(apply_done_ev); apply_done_ev = nullptr; }
         if (ttt_stream)    { cudaStreamDestroy(ttt_stream);   ttt_stream = nullptr; }
     }
 };
@@ -989,6 +1121,8 @@ KimiFastStatus dspark_online_ttt_init(const DSparkOnlineTttConfig* cfg,
     bool ok = true;
     ok = ok && (cudaStreamCreateWithFlags(&ctx->ttt_stream, cudaStreamNonBlocking) == cudaSuccess);
     ok = ok && (cudaEventCreateWithFlags(&ctx->ttt_done_ev, cudaEventDisableTiming) == cudaSuccess);
+    ok = ok && (cudaEventCreateWithFlags(&ctx->reset_in_ev, cudaEventDisableTiming) == cudaSuccess);
+    ok = ok && (cudaEventCreateWithFlags(&ctx->apply_done_ev, cudaEventDisableTiming) == cudaSuccess);
     for (int s = 0; s < 2; ++s) {
         ok = ok && (cudaEventCreateWithFlags(&ctx->main_ready_ev[s], cudaEventDisableTiming) == cudaSuccess);
         ok = ok && (cudaEventCreateWithFlags(&ctx->slot_done_ev[s], cudaEventDisableTiming) == cudaSuccess);
@@ -1018,6 +1152,9 @@ KimiFastStatus dspark_online_ttt_init(const DSparkOnlineTttConfig* cfg,
         ok = ok && dalloc(ctx->d_snap_vals[s], size_t(SPEC_BOOST_TTT_MAX_BATCH) * DSPARK_SHORTLIST_K);
     }
     ok = ok && dalloc(ctx->d_bigram, SPEC_BOOST_TTT_BIGRAM_SLOTS);
+    ok = ok && dalloc(ctx->d_row_metrics, SPEC_BOOST_TTT_MAX_BATCH);
+    ok = ok && dalloc(ctx->d_norm_partials, kimi::spec_boost::SPEC_BOOST_TTT_MAX_NORM_PARTIALS);
+    ok = ok && dalloc(ctx->d_rb_state, 1u);
     ok = ok && dalloc(ctx->d_metrics, 1u);
 
     ok = ok && halloc(ctx->h_metrics, 1u);
@@ -1034,17 +1171,31 @@ KimiFastStatus dspark_online_ttt_init(const DSparkOnlineTttConfig* cfg,
         delete ctx;
         return st;
     }
-    cudaStreamSynchronize(ctx->ttt_stream);
+    if (cudaStreamSynchronize(ctx->ttt_stream) != cudaSuccess) {
+        ctx->release();
+        delete ctx;
+        return KIMI_FAST_ERR_CUDA;
+    }
+    ctx->ttt_in_flight = false;
+    ctx->slot_in_flight[0] = false;
+    ctx->slot_in_flight[1] = false;
     *out_ctx = ctx;
     return KIMI_FAST_OK;
 }
 
 KimiFastStatus dspark_online_ttt_reset(DSparkOnlineTttCtx* ctx, cudaStream_t stream) {
     if (!ctx) return KIMI_FAST_ERR_INVALID_ARG;
-    cudaStream_t s = stream ? stream : ctx->ttt_stream;
-    if (ctx->ttt_in_flight) {
-        cudaStreamWaitEvent(s, ctx->ttt_done_ev, 0);
-        ctx->ttt_in_flight = false;
+    // Always execute reset kernels on ctx->ttt_stream (FIFO after all prior async updates/reads!),
+    // waiting on both caller's `stream` and any in-flight `apply_*` stream before overwriting adapters.
+    cudaStream_t s = ctx->ttt_stream;
+    bool ok = true;
+    if (ctx->apply_in_flight) {
+        ok = ok && (cudaStreamWaitEvent(s, ctx->apply_done_ev, 0) == cudaSuccess);
+        ctx->apply_in_flight = false;
+    }
+    if (stream != s) {
+        ok = ok && (cudaEventRecord(ctx->reset_in_ev, stream) == cudaSuccess);
+        ok = ok && (cudaStreamWaitEvent(s, ctx->reset_in_ev, 0) == cudaSuccess);
     }
 
     size_t n_a  = size_t(ctx->rank) * DSPARK_HIDDEN;
@@ -1052,21 +1203,34 @@ KimiFastStatus dspark_online_ttt_reset(DSparkOnlineTttCtx* ctx, cudaStream_t str
     size_t n_bh = size_t(DSPARK_HIDDEN) * ctx->rank;
 
     kimi::spec_boost::k_ttt_init_A<<<(n_a + 255u) / 256u, 256, 0, s>>>(ctx->d_A, ctx->rank);
-    cudaMemsetAsync(ctx->d_A_m1, 0, n_a * sizeof(float), s);
-    cudaMemsetAsync(ctx->d_A_m2, 0, n_a * sizeof(float), s);
-    cudaMemsetAsync(ctx->d_Bm,   0, n_bm * sizeof(float), s);  // Exact 0 -> identity at step 0!
-    cudaMemsetAsync(ctx->d_Bm_m1, 0, n_bm * sizeof(float), s);
-    cudaMemsetAsync(ctx->d_Bm_m2, 0, n_bm * sizeof(float), s);
+    ok = ok && (cudaGetLastError() == cudaSuccess);
+    ok = ok && (cudaMemsetAsync(ctx->d_A_m1, 0, n_a * sizeof(float), s) == cudaSuccess);
+    ok = ok && (cudaMemsetAsync(ctx->d_A_m2, 0, n_a * sizeof(float), s) == cudaSuccess);
+    ok = ok && (cudaMemsetAsync(ctx->d_Bm,   0, n_bm * sizeof(float), s) == cudaSuccess);  // Exact 0 -> identity at step 0!
+    ok = ok && (cudaMemsetAsync(ctx->d_Bm_m1, 0, n_bm * sizeof(float), s) == cudaSuccess);
+    ok = ok && (cudaMemsetAsync(ctx->d_Bm_m2, 0, n_bm * sizeof(float), s) == cudaSuccess);
     if (ctx->d_Bh) {
-        cudaMemsetAsync(ctx->d_Bh,   0, n_bh * sizeof(float), s);
-        cudaMemsetAsync(ctx->d_Bh_m1, 0, n_bh * sizeof(float), s);
-        cudaMemsetAsync(ctx->d_Bh_m2, 0, n_bh * sizeof(float), s);
+        ok = ok && (cudaMemsetAsync(ctx->d_Bh,   0, n_bh * sizeof(float), s) == cudaSuccess);
+        ok = ok && (cudaMemsetAsync(ctx->d_Bh_m1, 0, n_bh * sizeof(float), s) == cudaSuccess);
+        ok = ok && (cudaMemsetAsync(ctx->d_Bh_m2, 0, n_bh * sizeof(float), s) == cudaSuccess);
     }
     kimi::spec_boost::k_ttt_init_bigram<<<(SPEC_BOOST_TTT_BIGRAM_SLOTS + 255u) / 256u, 256, 0, s>>>(
         ctx->d_bigram, SPEC_BOOST_TTT_BIGRAM_SLOTS);
-    cudaMemsetAsync(ctx->d_metrics, 0, sizeof(kimi::spec_boost::TttDeviceMetrics), s);
-    std::memset(ctx->h_metrics, 0, sizeof(kimi::spec_boost::TttDeviceMetrics));
+    ok = ok && (cudaGetLastError() == cudaSuccess);
+    ok = ok && (cudaMemsetAsync(ctx->d_rb_state, 0, sizeof(kimi::spec_boost::TttDeviceRollbackState), s) == cudaSuccess);
+    ok = ok && (cudaMemsetAsync(ctx->d_metrics,  0, sizeof(kimi::spec_boost::TttDeviceMetrics), s) == cudaSuccess);
+    // Zero pinned h_metrics asynchronously in FIFO order on ttt_stream (avoids racing prior D2H copy!)
+    ok = ok && (cudaMemcpyAsync(ctx->h_metrics, ctx->d_metrics, sizeof(kimi::spec_boost::TttDeviceMetrics),
+                                cudaMemcpyDeviceToHost, s) == cudaSuccess);
 
+    ok = ok && (cudaEventRecord(ctx->slot_done_ev[0], s) == cudaSuccess);
+    ok = ok && (cudaEventRecord(ctx->slot_done_ev[1], s) == cudaSuccess);
+    ok = ok && (cudaEventRecord(ctx->ttt_done_ev, s) == cudaSuccess);
+    if (stream != s) {
+        ok = ok && (cudaStreamWaitEvent(stream, ctx->ttt_done_ev, 0) == cudaSuccess);
+    }
+
+    ctx->ttt_in_flight = true;
     ctx->step_num = 0ull;
     ctx->bad_streak = 0u;
     ctx->rollbacks = 0u;
@@ -1076,10 +1240,10 @@ KimiFastStatus dspark_online_ttt_reset(DSparkOnlineTttCtx* ctx, cudaStream_t str
     ctx->conf_temp = 1.0f;
     ctx->has_loss_ema = false;
     ctx->has_new_metrics = false;
-    ctx->slot_in_flight[0] = false;
-    ctx->slot_in_flight[1] = false;
+    ctx->slot_in_flight[0] = true;
+    ctx->slot_in_flight[1] = true;
     ctx->snap_slot = 0u;
-    return KIMI_FAST_OK;
+    return ok ? KIMI_FAST_OK : KIMI_FAST_ERR_CUDA;
 }
 
 void dspark_online_ttt_free(DSparkOnlineTttCtx* ctx) {
@@ -1105,12 +1269,17 @@ KimiFastStatus dspark_online_ttt_apply_hidden(
         }
         return KIMI_FAST_OK;
     }
+    if (ctx->apply_in_flight && ctx->apply_done_ev) {
+        cudaStreamWaitEvent(main_stream, ctx->apply_done_ev, 0);
+    }
     if (ctx->ttt_in_flight) {
         cudaStreamWaitEvent(main_stream, ctx->ttt_done_ev, 0);
     }
     kimi::spec_boost::launch_ttt_apply_hidden(
         d_h_in, ctx->d_A, ctx->d_Bh, ctx->d_r_main, d_h_out,
         ctx->cfg.lora_scale, M, ctx->rank, main_stream);
+    cudaEventRecord(ctx->apply_done_ev, main_stream);
+    ctx->apply_in_flight = true;
     return KIMI_FAST_OK;
 }
 
@@ -1134,6 +1303,9 @@ KimiFastStatus dspark_online_ttt_apply_shortlist(
     bool do_bigram = (ctx->cfg.enable_bigram_cal != 0u) && (h_prev_tokens != nullptr) && (ctx->step_num > 0ull);
     if (!do_lora && !do_bigram) return KIMI_FAST_OK;
 
+    if (ctx->apply_in_flight && ctx->apply_done_ev) {
+        cudaStreamWaitEvent(main_stream, ctx->apply_done_ev, 0);
+    }
     if (ctx->ttt_in_flight) {
         cudaStreamWaitEvent(main_stream, ctx->ttt_done_ev, 0);
     }
@@ -1155,6 +1327,8 @@ KimiFastStatus dspark_online_ttt_apply_shortlist(
         do_bigram ? ctx->cfg.bigram_bias_scale : 0.0f,
         do_lora ? ctx->cfg.lora_scale : 0.0f,
         M, ctx->rank, ctx->full_vocab, main_stream);
+    cudaEventRecord(ctx->apply_done_ev, main_stream);
+    ctx->apply_in_flight = true;
     return KIMI_FAST_OK;
 }
 
@@ -1178,12 +1352,11 @@ KimiFastStatus dspark_online_ttt_update_async(
     ctx->harvest_metrics_nonblocking();
 
     // Alternate double-buffered snapshot slots (0, 1) so back-to-back async updates never race!
+    // Uses GPU-side cudaStreamWaitEvent (zero CPU blocking, 100% deterministic ordering).
     const uint32_t slot = ctx->snap_slot & 1u;
     ctx->snap_slot ^= 1u;
     if (ctx->slot_in_flight[slot]) {
-        // Ensure this slot's previous side-stream update (2 steps ago) finished reading both
-        // d_snap_*[slot] and pinned h_*_ttt[slot] before overwriting them.
-        cudaEventSynchronize(ctx->slot_done_ev[slot]);
+        cudaStreamWaitEvent(main_stream, ctx->slot_done_ev[slot], 0);
         ctx->slot_in_flight[slot] = false;
     }
 
@@ -1199,7 +1372,14 @@ KimiFastStatus dspark_online_ttt_update_async(
                     cudaMemcpyDeviceToDevice, main_stream);
     cudaEventRecord(ctx->main_ready_ev[slot], main_stream);
 
-    // Side stream waits for snapshot completion; main_stream returns IMMEDIATELY (zero blocking!).
+    // Side stream waits for prior apply reads, prior reset/update event, and snapshot completion.
+    if (ctx->apply_in_flight) {
+        cudaStreamWaitEvent(ctx->ttt_stream, ctx->apply_done_ev, 0);
+        ctx->apply_in_flight = false;
+    }
+    if (ctx->ttt_in_flight) {
+        cudaStreamWaitEvent(ctx->ttt_stream, ctx->ttt_done_ev, 0);
+    }
     cudaStreamWaitEvent(ctx->ttt_stream, ctx->main_ready_ev[slot], 0);
 
     kimi::spec_boost::TokBatch16 tgt_pack{};
@@ -1224,9 +1404,10 @@ KimiFastStatus dspark_online_ttt_update_async(
             ctx->cfg.enable_hidden_lora ? ctx->d_Bh_m1 : nullptr,
             ctx->cfg.enable_hidden_lora ? ctx->d_Bh_m2 : nullptr,
             ctx->d_r_ttt, ctx->d_dm_ttt, ctx->d_g_dm, ctx->d_g_r, ctx->d_g_A, ctx->d_g_Bm,
-            ctx->d_metrics,
+            ctx->d_row_metrics, ctx->d_norm_partials, ctx->d_rb_state, ctx->d_metrics,
             ctx->cfg.lr, ctx->cfg.weight_decay, ctx->cfg.grad_clip,
             ctx->cfg.beta1, ctx->cfg.beta2, ctx->cfg.eps, ctx->cfg.lora_scale,
+            ctx->cfg.rollback_margin, ctx->cfg.rollback_decay, ctx->cfg.rollback_patience,
             N, ctx->rank, ctx->full_vocab,
             static_cast<uint32_t>(ctx->step_num), ctx->ttt_stream);
         cudaMemcpyAsync(ctx->h_metrics, ctx->d_metrics, sizeof(kimi::spec_boost::TttDeviceMetrics),
@@ -1313,3 +1494,23 @@ void dspark_online_ttt_get_advice(const DSparkOnlineTttCtx* ctx, DSparkTttCalibA
 }
 
 }  // extern "C"
+
+namespace kimi::spec_boost {
+
+bool debug_get_ttt_state_view(const DSparkOnlineTttCtx* ctx, TttDebugStateView* out) {
+    if (!ctx || !out) return false;
+    out->d_A      = ctx->d_A;
+    out->d_A_m1   = ctx->d_A_m1;
+    out->d_A_m2   = ctx->d_A_m2;
+    out->d_Bm     = ctx->d_Bm;
+    out->d_Bm_m1  = ctx->d_Bm_m1;
+    out->d_Bm_m2  = ctx->d_Bm_m2;
+    out->d_Bh     = ctx->d_Bh;
+    out->d_Bh_m1  = ctx->d_Bh_m1;
+    out->d_Bh_m2  = ctx->d_Bh_m2;
+    out->d_bigram = ctx->d_bigram;
+    out->rank     = ctx->rank;
+    return true;
+}
+
+}  // namespace kimi::spec_boost

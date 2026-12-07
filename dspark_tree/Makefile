@@ -4,12 +4,18 @@ NVCC      ?= $(CUDA_HOME)/bin/nvcc
 CXX       ?= g++
 ARCH      ?= compute_121a
 CODE      ?= sm_121a
-NVCCFLAGS := -O3 -std=c++17 -gencode arch=$(ARCH),code=$(CODE) -I. -I../include \
+NVCCFLAGS := -O3 -std=c++17 -gencode arch=$(ARCH),code=$(CODE) -I. -I../include -I../spec_boost_v7 \
              --expt-relaxed-constexpr --ptxas-options=-v -Xcompiler -fPIC -lineinfo
-CXXFLAGS  := -O3 -std=c++17 -I. -I../include -I$(CUDA_HOME)/include -fPIC -Wall -Wextra -fopenmp
+CXXFLAGS  := -O3 -std=c++17 -I. -I../include -I../spec_boost_v7 -I$(CUDA_HOME)/include -fPIC -Wall -Wextra -fopenmp
 LDFLAGS   := -L$(CUDA_HOME)/lib64 -lcudart -lpthread -lgomp
 
-OBJS := dspark_kernels.o dspark_tree_builder.o
+OBJS            := dspark_kernels.o dspark_tree_builder.o
+SPEC_BOOST_LIB  := ../spec_boost_v7/libkimi_spec_boost_v7.a
+SPEC_BOOST_DEPS := kimi_dspark_tree.h ../include/kimi_fast.h \
+                   ../spec_boost_v7/kimi_spec_boost_v7.h \
+                   ../spec_boost_v7/sam_grace.hpp ../spec_boost_v7/sam_grace.cpp \
+                   ../spec_boost_v7/dspark_online_ttt.cuh ../spec_boost_v7/dspark_online_ttt.cu \
+                   ../spec_boost_v7/Makefile
 
 .PHONY: all clean test
 
@@ -18,14 +24,17 @@ all: libdspark_tree.a test_dspark_tree
 dspark_kernels.o: dspark_kernels.cu dspark_kernels.cuh kimi_dspark_tree.h ../include/kimi_fast.h ../include/kimi_ptx.cuh
 	$(NVCC) $(NVCCFLAGS) -c $< -o $@
 
-dspark_tree_builder.o: dspark_tree_builder.cpp kimi_dspark_tree.h dspark_kernels.cuh ../include/kimi_fast.h ../include/kimi_loader.h
+dspark_tree_builder.o: dspark_tree_builder.cpp kimi_dspark_tree.h dspark_kernels.cuh ../include/kimi_fast.h ../include/kimi_loader.h ../spec_boost_v7/kimi_spec_boost_v7.h
 	$(CXX) $(CXXFLAGS) -c $< -o $@
 
 libdspark_tree.a: $(OBJS)
 	ar rcs $@ $(OBJS)
 
-test_dspark_tree: test_dspark_tree.cu $(OBJS) kimi_dspark_tree.h dspark_kernels.cuh
-	$(NVCC) $(NVCCFLAGS) -Xcompiler -fopenmp test_dspark_tree.cu $(OBJS) $(LDFLAGS) -o $@
+$(SPEC_BOOST_LIB): $(SPEC_BOOST_DEPS)
+	$(MAKE) -C ../spec_boost_v7 CUDA_HOME="$(CUDA_HOME)" NVCC="$(NVCC)" libkimi_spec_boost_v7.a
+
+test_dspark_tree: test_dspark_tree.cu $(OBJS) $(SPEC_BOOST_LIB) kimi_dspark_tree.h dspark_kernels.cuh
+	$(NVCC) $(NVCCFLAGS) -Xcompiler -fopenmp test_dspark_tree.cu $(OBJS) $(SPEC_BOOST_LIB) $(LDFLAGS) -o $@
 
 test: test_dspark_tree
 	./test_dspark_tree

@@ -1,7 +1,147 @@
 // engine_batch.cu — Continuous batching, sched_v7 sync, sharded KV & Unique-Union compact RDMA
 #include "engine_state.h"
 
+#include <mutex>
+#include <unordered_map>
+#include <utility>
+
 namespace kimi {
+
+// Rank-uniform synced DSA scratch watermark keyed by BatchExecArena*.
+// Updated ONLY at cross-rank lockstep agreement points so det_need_ctrl_sync,
+// graph-cache invalidation, and BatchGraphKey stay strictly identical across all ranks.
+static std::mutex g_synced_dsa_scr_mu;
+static std::unordered_map<const BatchExecArena*, std::pair<uint32_t, uint32_t>> g_synced_dsa_scr_map;
+
+uint32_t aligned_dsa_scr_cap(uint32_t need_keys) {
+    uint32_t cap = std::max<uint32_t>(4096u, need_keys);
+    return (cap + 1023u) & ~1023u;
+}
+
+uint32_t aligned_dsa_scr_rows(uint32_t need_rows) {
+    uint32_t rows = std::max<uint32_t>(need_rows, CTX_V6_MAX_TREE_M);
+    return std::min<uint32_t>(rows, BatchExecArena::MAX_B);
+}
+
+uint32_t get_synced_dsa_scr_cap(const BatchExecArena* ba) {
+    std::lock_guard<std::mutex> lk(g_synced_dsa_scr_mu);
+    auto it = g_synced_dsa_scr_map.find(ba);
+    return (it != g_synced_dsa_scr_map.end()) ? it->second.first : 0u;
+}
+
+uint32_t get_synced_dsa_scr_rows(const BatchExecArena* ba) {
+    std::lock_guard<std::mutex> lk(g_synced_dsa_scr_mu);
+    auto it = g_synced_dsa_scr_map.find(ba);
+    return (it != g_synced_dsa_scr_map.end()) ? it->second.second : 0u;
+}
+
+void note_synced_dsa_scr(const BatchExecArena* ba, uint32_t need_keys, uint32_t need_rows) {
+    const uint32_t cap  = aligned_dsa_scr_cap(need_keys);
+    const uint32_t rows = aligned_dsa_scr_rows(need_rows);
+    std::lock_guard<std::mutex> lk(g_synced_dsa_scr_mu);
+    auto& e = g_synced_dsa_scr_map[ba];
+    if (cap  > e.first)  e.first  = cap;
+    if (rows > e.second) e.second = rows;
+}
+
+void reset_synced_dsa_scr(const BatchExecArena* ba) {
+    std::lock_guard<std::mutex> lk(g_synced_dsa_scr_mu);
+    g_synced_dsa_scr_map.erase(ba);
+}
+
+// Extended comm_v5_ext launchers (defined in src/kimi_comm_v5_ext.cu)
+void launch_comm_v5_up_allgather_add_residual_f32_pf(
+    const CommV5DevMem& mem, const __nv_bfloat16* local_up_bf16, uint32_t up_count,
+    const float* ms_full_f32, __nv_bfloat16* dst_prefix, const KimiStepState* d_state,
+    uint32_t explicit_m, uint32_t slot, cudaStream_t stream, int split_shared,
+    const void* prefetch_ptr, uint32_t prefetch_bytes);
+
+void launch_comm_v5_dsa_topk_allgather_capped(
+    const CommV5DevMem& mem,
+    const float* d_local_scores,
+    const uint32_t* d_local_pos,
+    const uint32_t* d_local_slots,
+    const uint32_t* d_local_counts,
+    uint32_t M,
+    uint32_t keep_k,
+    uint32_t send_k,
+    float* d_out_rank_scores,
+    uint32_t* d_out_rank_pos,
+    uint32_t* d_out_rank_slots,
+    uint32_t* d_out_rank_counts,
+    uint32_t slot,
+    cudaStream_t stream);
+
+static uint32_t batch_decode_l2_prefetch_cap_bytes() {
+    static const uint32_t cached = []() -> uint32_t {
+        if (!engine_env_flag("KIMI_COMM_V5_L2_PREFETCH", true)) return 0u;
+        const char* kb_s = std::getenv("KIMI_COMM_V5_L2_PREFETCH_KB");
+        uint32_t kb = 4096u;
+        if (kb_s && kb_s[0] != '\0') {
+            unsigned long v = std::strtoul(kb_s, nullptr, 10);
+            kb = (v > 65536ul) ? 65536u : static_cast<uint32_t>(v);
+        }
+        return kb * 1024u;
+    }();
+    return cached;
+}
+
+static bool batch_decode_sh_overlap_enabled() {
+    static const bool cached = []() -> bool {
+        if (const char* s = std::getenv("KIMI_FAST_DECODE_SH_OVERLAP"); s && s[0] != '\0') {
+            return std::atoi(s) != 0;
+        }
+        return engine_env_flag("KIMI_COMM_V5_DECODE_SH_OVERLAP", true);
+    }();
+    return cached;
+}
+
+static bool sharded_dsa_fast_enabled() {
+    static const bool cached = engine_env_flag("KIMI_FAST_SHARDED_DSA_FAST", true);
+    return cached;
+}
+
+static bool sharded_c1_graph_enabled() {
+    static const bool cached = engine_env_flag("KIMI_FAST_SHARDED_C1_GRAPH", true);
+    return cached;
+}
+
+static uint32_t mixed_pf_cap_max() {
+    static const uint32_t cached = []() -> uint32_t {
+        uint32_t v = engine_env_u32("KIMI_FAST_MIXED_PF_CAP", CTX_V6_MAX_TREE_M);
+        if (v < CTX_V6_MAX_TREE_M) v = CTX_V6_MAX_TREE_M;
+        if (v > SCHED_MAX_BATCH_ROWS - 1u) v = SCHED_MAX_BATCH_ROWS - 1u;
+        return v;
+    }();
+    return cached;
+}
+
+static constexpr uint32_t KIMI_BATCH_SH_K2_PREFETCH_BYTES = 3u * 8u * 56u * 4096u; // 5,505,024 B (gate+up+down)
+
+static inline uint32_t c1_dsa_blks_bucket(uint32_t blks) {
+    if (blks == 0u) return 0u;
+    if (blks <= 4u) return 4u;
+    if (blks <= 8u) return 8u;
+    return dsa_blks_bucket(blks);
+}
+
+static inline uint32_t dsa_send_k_bucket(uint32_t k) {
+    if (k <= 544u)  return 544u;   // <= 2 owned pages + 16 staged (3.8x less RDMA)
+    if (k <= 800u)  return 800u;   // <= 3 owned pages + 16 staged (2.6x less RDMA)
+    if (k <= 1056u) return 1056u;  // <= 4 owned pages + 16 staged (1.9x less RDMA)
+    if (k <= 1568u) return 1568u;  // <= 6 owned pages + 16 staged (1.3x less RDMA)
+    return KIMI_IDX_KEEP;
+}
+
+static inline uint32_t c1_own_keys_bucket(uint32_t k) {
+    if (k <= 608u)   return 608u;    // 1 AUX round/layer
+    if (k <= 1216u)  return 1216u;   // 2 AUX rounds/layer
+    if (k <= 2432u)  return 2432u;   // 4 AUX rounds/layer
+    if (k <= 4864u)  return 4864u;   // 8 AUX rounds/layer
+    if (k <= 9728u)  return 9728u;   // 16 AUX rounds/layer
+    if (k <= 19456u) return 19456u;  // 32 AUX rounds/layer
+    return 32768u;                   // 54 AUX rounds/layer
+}
 
 __global__ __launch_bounds__(128, 4)
 void batched_dsa_kv_write_kernel(
@@ -53,6 +193,24 @@ void patch_c1_sharded_descs_kernel(
     dsa_descs[idx].d_ancestor_mask  = d_ancestor_mask;
     dsa_descs[idx].d_node_depths    = d_node_depths;
     gath_descs[idx].d_stage_mla     = stage_mla_ptrs[ml];
+}
+
+// 1-Warp Sub-Slice Descriptor Patch for >16-row Prefill Sequences in Sharded Batched UU+MLA
+__global__ __launch_bounds__(32, 1)
+void patch_batch_gath_subslice_kernel(
+    CtxV6BatchGatheredSeqDesc* __restrict__ gath_desc,
+    const uint32_t* __restrict__ topk_slots,
+    const uint32_t* __restrict__ topk_counts,
+    uint32_t slice_row_count,
+    uint32_t full_staged_count)
+{
+    if (threadIdx.x == 0u) {
+        gath_desc->d_topk_slots     = topk_slots;
+        gath_desc->d_topk_counts    = topk_counts;
+        gath_desc->row_start        = 0u;
+        gath_desc->row_count        = slice_row_count;
+        gath_desc->staged_mla_count = full_staged_count;
+    }
 }
 
 
@@ -1834,6 +1992,7 @@ bool BatchExecArena::ensure_batch_dspark_taps() {
 
 void BatchExecArena::free() {
     wait_h2d_dma();
+    reset_synced_dsa_scr(this);
     if (dspark_taps_ptr) { cudaFree(dspark_taps_ptr); dspark_taps_ptr = nullptr; dspark_taps = nullptr; dspark_acc_taps = nullptr; }
     if (dsa_scr_ptr) { cudaFree(dsa_scr_ptr); dsa_scr_ptr = nullptr; dsa_scr_cap = 0u; dsa_scr_rows = 0u; }
     if (dev_ptr) { cudaFree(dev_ptr); dev_ptr = nullptr; }
@@ -2248,82 +2407,172 @@ int32_t KimiEngine::sync_ctrl_status(int32_t local_status) {
 }
 
 // Full-speed C=1 Long-Context (>2K) Dynamic Forward Pass directly over 6-way sharded sched_v7 KV!
-KimiFastStatus KimiEngine::run_dynamic_ctx_v6_sharded_pass(uint32_t sid, const KimiStepState& eff_state, bool with_head) {
-    if (!sched || !rdma_enabled || ctx_pools.empty()) return KIMI_FAST_ERR_INVALID_ARG;
-
-    cudaStream_t st = stream_main;
+// Includes Fast-30 92-layer MoE/Comm overlap + 4 MiB L2 prefetch, tight DSA/compact-KV bounds,
+// optional skip of redundant ctrl sync when caller pre-validated scratch, and bucketed CUDA Graph!
+KimiFastStatus run_dynamic_ctx_v6_sharded_pass_ex(
+    KimiEngine* eng, uint32_t sid, const KimiStepState& eff_state, bool with_head,
+    bool scratch_already_synced)
+{
+    if (!eng || !eng->sched || !eng->rdma_enabled || eng->ctx_pools.empty()) {
+        return KIMI_FAST_ERR_INVALID_ARG;
+    }
+    auto& e = *eng;
+    cudaStream_t st = e.stream_main;
     const uint32_t M = eff_state.active_rows;
     const uint32_t kv_len = eff_state.kv_len;
     const uint32_t max_groups = std::min<uint32_t>(256u, M * KIMI_TOP_K);
-    const uint32_t kv_world = cfg.world_size;
-    const uint32_t kv_rank  = cfg.rank;
+    const uint32_t kv_world = e.cfg.world_size;
+    const uint32_t kv_rank  = e.cfg.rank;
     const uint32_t include_staged = (kv_rank == 0u) ? 1u : 0u;
-    const uint32_t n_mla_total = uint32_t(ctx_pools.size());
-    const uint32_t max_local_kv_pages = sched_v7_get_gpu_kv_pages_allocated(sched);
-    __nv_bfloat16* dsa_slab = sched_v7_get_dsa_kv_slab(sched);
+    const uint32_t n_mla_total = uint32_t(e.ctx_pools.size());
+    const uint32_t max_local_kv_pages = sched_v7_get_gpu_kv_pages_allocated(e.sched);
+    __nv_bfloat16* dsa_slab = sched_v7_get_dsa_kv_slab(e.sched);
     if (!dsa_slab) return KIMI_FAST_ERR_INVALID_ARG;
 
     const uint32_t n_lp = (kv_len + SCHED_PAGE_TOKENS - 1u) >> SCHED_PAGE_SHIFT;
-    int32_t prep_rc = KIMI_BATCH_OK;
-    uint32_t actual_own_pages = (n_lp + kv_world - 1u) / kv_world + 2u;
-    uint32_t est_own_pages = actual_own_pages;
-    if (!ensure_batch_arena_ready(false)) {
-        prep_rc = KIMI_BATCH_ERR_OOM;
-    } else if (n_lp > batch_arena.max_lpt_pages) {
-        prep_rc = KIMI_BATCH_ERR_INVALID_ARG;
-    } else {
-        if (n_lp > 0u) {
-            if (batch_arena.tmp_pages_buf.size() < n_lp + 2u) {
-                batch_arena.tmp_pages_buf.resize(n_lp + 2u);
-            }
-            uint32_t np = 0u;
-            if (sched_v7_get_seq_pages_host(sched, sid, batch_arena.tmp_pages_buf.data(), n_lp + 2u, &np) == SCHED_OK) {
-                // Phase 2a G1: Peak owned pages across ALL ranks so dsa_scr_cap stays identical cross-rank.
-                uint32_t rk_pages[8] = {};
-                const uint32_t eff_np = std::min<uint32_t>(np, n_lp);
-                for (uint32_t i = 0u; i < eff_np; i++) {
-                    uint32_t gp = batch_arena.tmp_pages_buf[i];
-                    if (gp != SCHED_INVALID_SLOT) rk_pages[gp % kv_world]++;
-                }
-                uint32_t peak_own = 0u;
-                for (uint32_t r = 0u; r < kv_world; r++) {
-                    if (rk_pages[r] > peak_own) peak_own = rk_pages[r];
-                }
-                actual_own_pages = peak_own;
-            }
-        }
-        est_own_pages = std::max<uint32_t>(actual_own_pages, (n_lp + kv_world - 1u) / kv_world + 2u);
-        const uint32_t blks_bkt = kimi::dsa_blks_bucket(est_own_pages + 1u);
-        const uint32_t need_keys_cap = blks_bkt * SCHED_PAGE_TOKENS;
-        if (batch_arena.needs_dsa_score_scratch_realloc(need_keys_cap, M)) {
-            invalidate_batch_decode_graphs();
-        }
-        if (!batch_arena.ensure_dsa_score_scratch(need_keys_cap, M, nullptr, st) ||
-            batch_arena.dsa_scr_cap < (est_own_pages + 1u) * SCHED_PAGE_TOKENS) {
+    // Rank-uniform barrier decision: NEVER let rank-local arena/scratch state trigger a one-sided barrier!
+    const bool need_prep_ctrl_sync = (!scratch_already_synced || !e.opt_skip_ctrl_sync);
+    bool     scr_grew         = false;
+    int32_t  prep_rc          = KIMI_BATCH_OK;
+    uint32_t actual_own_pages = 0u;
+    uint32_t peak_own_toks    = 0u;
+    uint32_t est_own_pages    = (n_lp + kv_world - 1u) / kv_world + 2u;
+    uint32_t blks_bkt         = kimi::dsa_blks_bucket(est_own_pages + 1u);
+    uint32_t need_keys_cap    = blks_bkt * SCHED_PAGE_TOKENS;
+    const uint32_t need_scr_rows = std::max<uint32_t>(M, CTX_V6_MAX_TREE_M);
+
+    if (need_prep_ctrl_sync) {
+        if (!e.ensure_batch_arena_ready(false)) {
             prep_rc = KIMI_BATCH_ERR_OOM;
         }
-    }
-    if (has_ctrl) {
-        prep_rc = sync_ctrl_status(prep_rc);
-    }
-    if (prep_rc != KIMI_BATCH_OK) {
-        if (prep_rc == KIMI_BATCH_ERR_OOM) return KIMI_FAST_ERR_OOM;
-        if (prep_rc == KIMI_BATCH_ERR_INVALID_ARG) return KIMI_FAST_ERR_INVALID_ARG;
-        return KIMI_FAST_ERR_RDMA;
+    } else if (!e.batch_arena.initialized || !e.batch_arena_ptrs_bound) {
+        std::fprintf(stderr,
+                     "[kimi_fast r%u] run_dynamic_ctx_v6_sharded_pass: cold batch_arena on synced fast path\n",
+                     kv_rank);
+        prep_rc = KIMI_BATCH_ERR_STATE;
     }
 
-    // Event-gated host upload: depths + C1 BatchStepGpuMeta + 1-kernel page-table & descriptor build!
-    if (!wait_h2d_pinned()) return KIMI_FAST_ERR_CUDA;
+    if (prep_rc == KIMI_BATCH_OK && n_lp > e.batch_arena.max_lpt_pages) {
+        prep_rc = KIMI_BATCH_ERR_INVALID_ARG;
+    }
+
+    if (prep_rc == KIMI_BATCH_OK) {
+        if (n_lp > 0u) {
+            if (e.batch_arena.tmp_pages_buf.size() < n_lp + 2u) {
+                e.batch_arena.tmp_pages_buf.resize(n_lp + 2u);
+            }
+            uint32_t np = 0u;
+            if (sched_v7_get_seq_pages_host(e.sched, sid, e.batch_arena.tmp_pages_buf.data(), n_lp + 2u, &np) != SCHED_OK ||
+                np < n_lp) {
+                std::fprintf(stderr,
+                             "[kimi_fast r%u] run_dynamic_ctx_v6_sharded_pass: incomplete page map for sid=%u (np=%u < n_lp=%u kv_len=%u)\n",
+                             kv_rank, sid, np, n_lp, kv_len);
+                prep_rc = KIMI_BATCH_ERR_STATE;
+            } else {
+                // Peak owned pages & exact tokens across ALL ranks so bounds/buckets stay rank-identical.
+                uint32_t rk_pages[8] = {};
+                uint32_t rk_toks[8]  = {};
+                bool invalid_page = false;
+                for (uint32_t i = 0u; i < n_lp; i++) {
+                    uint32_t gp = e.batch_arena.tmp_pages_buf[i];
+                    if (gp == SCHED_INVALID_SLOT) {
+                        std::fprintf(stderr,
+                                     "[kimi_fast r%u] run_dynamic_ctx_v6_sharded_pass: invalid page slot at lp=%u/%u for sid=%u\n",
+                                     kv_rank, i, n_lp, sid);
+                        invalid_page = true;
+                        break;
+                    }
+                    uint32_t owner = gp % kv_world;
+                    rk_pages[owner]++;
+                    uint32_t page_start = i * SCHED_PAGE_TOKENS;
+                    uint32_t ptoks = (kv_len > page_start)
+                        ? std::min<uint32_t>(SCHED_PAGE_TOKENS, kv_len - page_start)
+                        : 0u;
+                    rk_toks[owner] += ptoks;
+                }
+                if (invalid_page) {
+                    prep_rc = KIMI_BATCH_ERR_STATE;
+                } else {
+                    uint32_t peak_own = 0u;
+                    uint32_t peak_tok = 0u;
+                    for (uint32_t r = 0u; r < kv_world; r++) {
+                        if (rk_pages[r] > peak_own) peak_own = rk_pages[r];
+                        if (rk_toks[r]  > peak_tok) peak_tok = rk_toks[r];
+                    }
+                    actual_own_pages = peak_own;
+                    peak_own_toks    = peak_tok;
+                }
+            }
+        }
+    }
+
+    if (prep_rc == KIMI_BATCH_OK) {
+        est_own_pages = std::max<uint32_t>(actual_own_pages, (n_lp + kv_world - 1u) / kv_world + 2u);
+        blks_bkt = kimi::dsa_blks_bucket(est_own_pages + 1u);
+        need_keys_cap = blks_bkt * SCHED_PAGE_TOKENS;
+        const uint32_t prev_synced_cap  = get_synced_dsa_scr_cap(&e.batch_arena);
+        const uint32_t prev_synced_rows = get_synced_dsa_scr_rows(&e.batch_arena);
+        if (need_prep_ctrl_sync) {
+            scr_grew = e.batch_arena.needs_dsa_score_scratch_realloc(need_keys_cap, need_scr_rows) ||
+                       (need_keys_cap > prev_synced_cap) ||
+                       (need_scr_rows > prev_synced_rows);
+            if (scr_grew) {
+                e.invalidate_batch_decode_graphs();
+            }
+            if (!e.batch_arena.ensure_dsa_score_scratch(need_keys_cap, need_scr_rows, nullptr, st) ||
+                e.batch_arena.dsa_scr_cap < (est_own_pages + 1u) * SCHED_PAGE_TOKENS) {
+                prep_rc = KIMI_BATCH_ERR_OOM;
+            }
+        } else {
+            // Fast path: scratch was already agreed by caller; NEVER reallocate or invalidate graphs locally!
+            if (e.batch_arena.dsa_scr_ptr == nullptr ||
+                e.batch_arena.dsa_scr_cap < need_keys_cap ||
+                e.batch_arena.dsa_scr_rows < M ||
+                prev_synced_cap < need_keys_cap ||
+                prev_synced_rows < M) {
+                std::fprintf(stderr,
+                             "[kimi_fast r%u] run_dynamic_ctx_v6_sharded_pass: unsynced DSA scratch on fast path "
+                             "(need=%u/%u local=%u/%u synced=%u/%u)\n",
+                             kv_rank, need_keys_cap, M,
+                             e.batch_arena.dsa_scr_cap, e.batch_arena.dsa_scr_rows,
+                             prev_synced_cap, prev_synced_rows);
+                prep_rc = KIMI_BATCH_ERR_STATE;
+            }
+        }
+    }
+
+    if (e.has_ctrl && need_prep_ctrl_sync) {
+        prep_rc = e.sync_ctrl_status(prep_rc);
+    }
+    if (prep_rc != KIMI_BATCH_OK) {
+        if (need_prep_ctrl_sync) {
+            e.invalidate_batch_decode_graphs();
+            reset_synced_dsa_scr(&e.batch_arena);
+        }
+        if (!need_prep_ctrl_sync && e.has_ctrl && e.comm) {
+            kimi_comm_v5_inject_error(e.comm, COMM_V5_ERR_STOPPED);
+        }
+        if (prep_rc == KIMI_BATCH_ERR_OOM) return KIMI_FAST_ERR_OOM;
+        if (prep_rc == KIMI_BATCH_ERR_INVALID_ARG) return KIMI_FAST_ERR_INVALID_ARG;
+        if (prep_rc == KIMI_BATCH_ERR_STATE) return KIMI_FAST_ERR_CUDA;
+        return KIMI_FAST_ERR_RDMA;
+    }
+    if (need_prep_ctrl_sync) {
+        note_synced_dsa_scr(&e.batch_arena, need_keys_cap, need_scr_rows);
+    }
+
+    // Event-gated host upload: depths + C1 BatchStepGpuMeta (runs outside graph on every step!)
+    if (!e.wait_h2d_pinned()) return KIMI_FAST_ERR_CUDA;
     for (uint32_t i = 0u; i < M; i++) {
         int32_t p = eff_state.tree_parent[i];
-        h_pinned_depths[i] = (p >= 0 && uint32_t(p) < i) ? (h_pinned_depths[p] + 1u) : 0u;
+        e.h_pinned_depths[i] = (p >= 0 && uint32_t(p) < i) ? (e.h_pinned_depths[p] + 1u) : 0u;
     }
-    if (cudaMemcpyAsync(d_node_depths, h_pinned_depths, M * sizeof(uint32_t), cudaMemcpyHostToDevice, st) != cudaSuccess ||
-        !mark_h2d_pinned(st)) {
+    if (cudaMemcpyAsync(e.d_node_depths, e.h_pinned_depths, M * sizeof(uint32_t), cudaMemcpyHostToDevice, st) != cudaSuccess ||
+        !e.mark_h2d_pinned(st)) {
         return KIMI_FAST_ERR_CUDA;
     }
 
-    auto& ba = batch_arena;
+    auto& ba = e.batch_arena;
     if (!ba.wait_h2d_dma()) return KIMI_FAST_ERR_CUDA;
     auto& meta = ba.h_staging->meta;
     std::memset(&meta, 0, sizeof(meta));
@@ -2351,349 +2600,532 @@ KimiFastStatus KimiEngine::run_dynamic_ctx_v6_sharded_pass(uint32_t sid, const K
         return KIMI_FAST_ERR_CUDA;
     }
 
-    // Build per-rank page tables + batch DSA/Gathered descriptors on GPU using ctx_pools stage_mla/stage_dsa!
-    build_batch_seq_page_tables_kernel<<<1, 256, 0, st>>>(
-        ba.d_step_meta, ba.d_sched_pt_ptrs,
-        ba.d_batch_lpt, ba.d_batch_owned, ba.d_batch_gpages,
-        ba.uu_seq_gpages_ptrs, ba.uu_seq_n_gp, ba.d_row_seq_map, ba.d_sample_rows,
-        ba.uu_row_seq, ba.uu_row_mode, ba.uu_row_comm,
-        nullptr, nullptr,
-        ba.dsa_loc_slots, ba.dsa_loc_counts,
-        ba.gathered_kv, ba.uu_remap_slots, ba.uu_row_out_cnts,
-        nullptr, nullptr,
-        ba.d_batch_mla_descs, ba.d_batch_dsa_descs, ba.d_batch_gath_descs);
-    patch_c1_sharded_descs_kernel<<<1, 32, 0, st>>>(
-        ba.d_batch_dsa_descs, ba.d_batch_gath_descs,
-        d_ctx_stage_dsa_ptrs, d_ctx_stage_mla_ptrs,
-        &d_state->ancestor_mask[0], d_node_depths, n_mla_total);
+    const bool     is_gumbel   = (e.sampling_temp > 0.0f);
+    const uint32_t pf_cap      = batch_decode_l2_prefetch_cap_bytes();
+    const bool     opt_sh_ov   = batch_decode_sh_overlap_enabled();
+    const bool     dsa_fast    = sharded_dsa_fast_enabled();
+    const bool     opt_tap_ov  = e.dspark_tap_overlap_active_for_pass(with_head);
+    const bool     fc_sharded  = (opt_tap_ov && e.opt_dspark_shard_fc && e.rdma_enabled &&
+                                  e.cfg.world_size == 6u && e.comm_mem.loopback_mode == 0u);
+    const uint32_t fc_off  = fc_sharded ? ((e.cfg.rank < 2u) ? (e.cfg.rank * 1216u) : (2432u + (e.cfg.rank - 2u) * 1184u)) : 0u;
+    const uint32_t fc_cnt  = fc_sharded ? ((e.cfg.rank < 2u) ? 1216u : 1184u) : KIMI_HIDDEN;
+    const uint8_t* w_fc_sl = opt_tap_ov ? (e.dspark.w_fc + uint64_t(fc_off) * DSPARK_TAP_CONCAT) : nullptr;
+    const uint8_t* s_fc_sl = opt_tap_ov ? (e.dspark.s_fc + uint64_t(fc_off) * (DSPARK_TAP_CONCAT >> 5u)) : nullptr;
 
-    if (embed_buf.ptr) {
-        launch_embed_gather(static_cast<const __nv_bfloat16*>(embed_buf.ptr),
-                            attn_bank[0], d_state, nullptr, M, st);
-    }
+    const uint32_t synced_scr_cap  = get_synced_dsa_scr_cap(&ba);
+    const uint32_t synced_scr_rows = get_synced_dsa_scr_rows(&ba);
+    const uint32_t raw_dsa_blks    = actual_own_pages + 1u;
+    const uint32_t dsa_blks_graph  = std::min<uint32_t>(
+        ((synced_scr_cap > 0u) ? synced_scr_cap : ba.dsa_scr_cap) >> SCHED_PAGE_SHIFT,
+        dsa_fast ? c1_dsa_blks_bucket(raw_dsa_blks) : blks_bkt);
+    const uint32_t dsa_blks_eager  = dsa_fast ? raw_dsa_blks : (est_own_pages + 1u);
+    const uint32_t dsa_send_k_raw  = std::min<uint32_t>(
+        KIMI_IDX_KEEP, std::max<uint32_t>(1u, peak_own_toks + M));
+    const uint32_t dsa_send_k      = dsa_fast ? dsa_send_k_bucket(dsa_send_k_raw) : KIMI_IDX_KEEP;
+    const uint32_t tight_own_upper = std::min<uint32_t>(
+        M * KIMI_IDX_KEEP, std::max<uint32_t>(1u, peak_own_toks));
+    const uint32_t max_own_bkt     = dsa_fast ? c1_own_keys_bucket(tight_own_upper) : (M * KIMI_IDX_KEEP);
 
-    const bool is_gumbel   = (sampling_temp > 0.0f);
-    const bool opt_tap_ov  = dspark_tap_overlap_active_for_pass(with_head);
-    const bool fc_sharded  = (opt_tap_ov && opt_dspark_shard_fc && rdma_enabled &&
-                              cfg.world_size == 6u && comm_mem.loopback_mode == 0u);
-    const uint32_t fc_off  = fc_sharded ? ((cfg.rank < 2u) ? (cfg.rank * 1216u) : (2432u + (cfg.rank - 2u) * 1184u)) : 0u;
-    const uint32_t fc_cnt  = fc_sharded ? ((cfg.rank < 2u) ? 1216u : 1184u) : KIMI_HIDDEN;
-    const uint8_t* w_fc_sl = opt_tap_ov ? (dspark.w_fc + uint64_t(fc_off) * DSPARK_TAP_CONCAT) : nullptr;
-    const uint8_t* s_fc_sl = opt_tap_ov ? (dspark.s_fc + uint64_t(fc_off) * (DSPARK_TAP_CONCAT >> 5u)) : nullptr;
-    uint32_t kda_idx = 0u, mla_idx = 0u, bank_cnt = 0u;
-    for (uint32_t l = 0u; l < num_layers; l++) {
-        const LoadedLayer& L = layers[l];
-        const bool writes = ((l % KIMI_ATTN_RES_BLOCK) == 0u);
+    auto record_c1_sharded_body = [&](bool in_graph, uint32_t dsa_blks_arg, uint32_t own_upper_arg) -> KimiFastStatus {
+        // Build per-rank page tables + batch DSA/Gathered descriptors on GPU using ctx_pools stage_mla/stage_dsa!
+        build_batch_seq_page_tables_kernel<<<1, 256, 0, st>>>(
+            ba.d_step_meta, ba.d_sched_pt_ptrs,
+            ba.d_batch_lpt, ba.d_batch_owned, ba.d_batch_gpages,
+            ba.uu_seq_gpages_ptrs, ba.uu_seq_n_gp, ba.d_row_seq_map, ba.d_sample_rows,
+            ba.uu_row_seq, ba.uu_row_mode, ba.uu_row_comm,
+            nullptr, nullptr,
+            ba.dsa_loc_slots, ba.dsa_loc_counts,
+            ba.gathered_kv, ba.uu_remap_slots, ba.uu_row_out_cnts,
+            nullptr, nullptr,
+            ba.d_batch_mla_descs, ba.d_batch_dsa_descs, ba.d_batch_gath_descs);
+        patch_c1_sharded_descs_kernel<<<1, 32, 0, st>>>(
+            ba.d_batch_dsa_descs, ba.d_batch_gath_descs,
+            e.d_ctx_stage_dsa_ptrs, e.d_ctx_stage_mla_ptrs,
+            &e.d_state->ancestor_mask[0], e.d_node_depths, n_mla_total);
 
-        AttnResPtrs ap_attn{};
-        ap_attn.num_cands = bank_cnt + 1u;
-        for (uint32_t b = 0u; b < ap_attn.num_cands; b++) ap_attn.cands[b] = attn_bank[b];
-        launch_attn_res_norm(ap_attn, L.attn_res_norm, L.attn_res_proj, L.input_ln,
-                             norm_bf16, norm_fp8, norm_sc, d_state, M, st);
-        if (writes && bank_cnt < KIMI_MAX_BANK) {
-            bank_cnt++;
-            cudaMemsetAsync(attn_bank[bank_cnt], 0, uint64_t(M) * KIMI_HIDDEN * 2ull, st);
+        if (e.embed_buf.ptr) {
+            launch_embed_gather(static_cast<const __nv_bfloat16*>(e.embed_buf.ptr),
+                                e.attn_bank[0], e.d_state, nullptr, M, st);
         }
-        __nv_bfloat16* prefix_ptr = attn_bank[bank_cnt];
 
-        if (!L.is_mla) {
-            Fp8Seg segs[6] = {
-                {L.w_qkvg,                         L.s_qkvg,                         qkvg_out,                2048u},
-                {L.w_qkvg + 2048ull * 7168ull,     L.s_qkvg + 2048ull * 224ull,      qkvg_out + 16u * 2048u,  2048u},
-                {L.w_qkvg + 4096ull * 7168ull,     L.s_qkvg + 4096ull * 224ull,      qkvg_out + 32u * 2048u,  2048u},
-                {L.w_qkvg + 6144ull * 7168ull,     L.s_qkvg + 6144ull * 224ull,      qkvg_out + 48u * 2048u,  2048u},
-                {L.w_fa,                           L.s_fa,                           fa_out,                  128u},
-                {L.w_b,                            L.s_b,                            b_out,                   16u},
-            };
-            launch_mxfp8_gemv_multi(norm_fp8, norm_sc, segs, 6u, KIMI_HIDDEN, d_state, M, nullptr, st);
-            launch_act_quant_bf16_to_mxfp8(fa_out, fa_fp8, fa_sc, M, 128u, d_state, st);
-            Fp8Seg fb_seg = {L.w_fb, L.s_fb, fb_out, 2048u};
-            launch_mxfp8_gemv_multi(fa_fp8, fa_sc, &fb_seg, 1u, 128u, d_state, M, nullptr, st);
-
-            __nv_bfloat16* ch = conv_hist[kda_idx];
-            launch_kda_tree_log_decode(
-                qkvg_out, qkvg_out + 16u * 2048u, qkvg_out + 32u * 2048u, qkvg_out + 48u * 2048u,
-                fb_out, b_out, L.conv_q, L.conv_k, L.conv_v, L.dt_bias, L.a_log, L.o_norm,
-                ch, ch + 3u * 2048u, ch + 6u * 2048u,
-                kda_states[kda_idx], kda_tree_logs[kda_idx], conv_tree_hist[kda_idx], kda_y_f32,
-                attn_out, attn_fp8, attn_sc, d_state, M, st);
-            kda_idx++;
-        } else {
-            auto& pool = ctx_pools[mla_idx];
-            Fp8Seg mla_in[5] = {
-                {L.w_qa,     L.s_qa,     mla_qa_out,  1536u},
-                {L.w_kva,    L.s_kva,    mla_kva_out, 576u},
-                {L.w_g,      L.s_g,      qkvg_out,    2048u},
-                {L.w_idx_wk, L.s_idx_wk, dsa_k_out,   128u},
-                {L.w_idx_w,  L.s_idx_w,  dsa_w_out,   32u},
-            };
-            launch_mxfp8_gemv_multi(norm_fp8, norm_sc, mla_in, 4u, KIMI_HIDDEN, d_state, M, nullptr, st);
-            if (L.w_idx_w) {
-                launch_mxfp8_gemv_multi(norm_fp8, norm_sc, &mla_in[4], 1u, KIMI_HIDDEN, d_state, M, nullptr, st);
+        uint32_t kda_idx = 0u, mla_idx = 0u, bank_cnt = 0u;
+        for (uint32_t l = 0u; l < e.num_layers; l++) {
+            const LoadedLayer& L = e.layers[l];
+            const bool writes = ((l % KIMI_ATTN_RES_BLOCK) == 0u);
+            const void* pf_next_attn   = nullptr;
+            uint32_t    pf_next_attn_b = 0u;
+            if (pf_cap > 0u) {
+                if (l + 1u < e.num_layers) {
+                    const LoadedLayer& NL = e.layers[l + 1u];
+                    if (NL.is_mla && NL.w_qa) {
+                        pf_next_attn   = static_cast<const void*>(NL.w_qa);
+                        pf_next_attn_b = std::min<uint32_t>(pf_cap, 1536u * KIMI_HIDDEN);
+                    } else if (!NL.is_mla && NL.w_qkvg) {
+                        pf_next_attn   = static_cast<const void*>(NL.w_qkvg);
+                        pf_next_attn_b = std::min<uint32_t>(pf_cap, 8192u * KIMI_HIDDEN);
+                    }
+                } else if (with_head && e.w_lm_head && e.vocab_count > 0u) {
+                    pf_next_attn   = static_cast<const void*>(e.w_lm_head);
+                    pf_next_attn_b = static_cast<uint32_t>(
+                        std::min<uint64_t>(pf_cap, uint64_t(e.vocab_count) * KIMI_HIDDEN));
+                }
             }
-            launch_rms_norm_quant(mla_qa_out, L.q_norm, nullptr, mla_qr_fp8, mla_qr_sc, 1536u, d_state, M, st);
-            Fp8Seg q_segs[2] = {
-                {L.w_qb,     L.s_qb,     mla_qb_out, 3072u},
-                {L.w_idx_wq, L.s_idx_wq, dsa_q_out,  4096u},
-            };
-            launch_mxfp8_gemv_multi(mla_qr_fp8, mla_qr_sc, q_segs, L.w_idx_wq ? 2u : 1u, 1536u, d_state, M, nullptr, st);
-            launch_mla_absorb_q(mla_qb_out, L.kv_b_bf16, mla_q_nope, mla_q_rope, d_state, M, st, L.wuk_stride_rows);
 
-            KimiFastStatus rc = ctx_v6_mla_stage_kv(&pool, mla_kva_out, L.kv_norm, M, st);
-            if (rc != KIMI_FAST_OK) return rc;
-            if (L.w_idx_wk && L.idx_knorm_w && L.idx_knorm_b) {
-                rc = ctx_v6_dsa_stage_keys(&pool, dsa_k_out, L.idx_knorm_w, L.idx_knorm_b, M, st);
+            AttnResPtrs ap_attn{};
+            ap_attn.num_cands = bank_cnt + 1u;
+            for (uint32_t b = 0u; b < ap_attn.num_cands; b++) ap_attn.cands[b] = e.attn_bank[b];
+            launch_attn_res_norm(ap_attn, L.attn_res_norm, L.attn_res_proj, L.input_ln,
+                                 e.norm_bf16, e.norm_fp8, e.norm_sc, e.d_state, M, st);
+            if (writes && bank_cnt < KIMI_MAX_BANK) {
+                bank_cnt++;
+                cudaMemsetAsync(e.attn_bank[bank_cnt], 0, uint64_t(M) * KIMI_HIDDEN * 2ull, st);
+            }
+            __nv_bfloat16* prefix_ptr = e.attn_bank[bank_cnt];
+
+            if (!L.is_mla) {
+                Fp8Seg segs[6] = {
+                    {L.w_qkvg,                         L.s_qkvg,                         e.qkvg_out,                2048u},
+                    {L.w_qkvg + 2048ull * 7168ull,     L.s_qkvg + 2048ull * 224ull,      e.qkvg_out + 16u * 2048u,  2048u},
+                    {L.w_qkvg + 4096ull * 7168ull,     L.s_qkvg + 4096ull * 224ull,      e.qkvg_out + 32u * 2048u,  2048u},
+                    {L.w_qkvg + 6144ull * 7168ull,     L.s_qkvg + 6144ull * 224ull,      e.qkvg_out + 48u * 2048u,  2048u},
+                    {L.w_fa,                           L.s_fa,                           e.fa_out,                  128u},
+                    {L.w_b,                            L.s_b,                            e.b_out,                   16u},
+                };
+                launch_mxfp8_gemv_multi(e.norm_fp8, e.norm_sc, segs, 6u, KIMI_HIDDEN, e.d_state, M, nullptr, st);
+                launch_act_quant_bf16_to_mxfp8(e.fa_out, e.fa_fp8, e.fa_sc, M, 128u, e.d_state, st);
+                Fp8Seg fb_seg = {L.w_fb, L.s_fb, e.fb_out, 2048u};
+                launch_mxfp8_gemv_multi(e.fa_fp8, e.fa_sc, &fb_seg, 1u, 128u, e.d_state, M, nullptr, st);
+
+                __nv_bfloat16* ch = e.conv_hist[kda_idx];
+                launch_kda_tree_log_decode(
+                    e.qkvg_out, e.qkvg_out + 16u * 2048u, e.qkvg_out + 32u * 2048u, e.qkvg_out + 48u * 2048u,
+                    e.fb_out, e.b_out, L.conv_q, L.conv_k, L.conv_v, L.dt_bias, L.a_log, L.o_norm,
+                    ch, ch + 3u * 2048u, ch + 6u * 2048u,
+                    e.kda_states[kda_idx], e.kda_tree_logs[kda_idx], e.conv_tree_hist[kda_idx], e.kda_y_f32,
+                    e.attn_out, e.attn_fp8, e.attn_sc, e.d_state, M, st);
+                kda_idx++;
+            } else {
+                auto& pool = e.ctx_pools[mla_idx];
+                // Fuse q_a, kv_a, g, dsa_wk, AND dsa_w into ONE multi-segment MXFP8 GEMV!
+                Fp8Seg mla_in[5];
+                uint32_t n_in = 0u;
+                mla_in[n_in++] = {L.w_qa,  L.s_qa,  e.mla_qa_out,  1536u};
+                mla_in[n_in++] = {L.w_kva, L.s_kva, e.mla_kva_out, 576u};
+                mla_in[n_in++] = {L.w_g,   L.s_g,   e.qkvg_out,    2048u};
+                if (L.w_idx_wk) mla_in[n_in++] = {L.w_idx_wk, L.s_idx_wk, e.dsa_k_out, 128u};
+                if (L.w_idx_w)  mla_in[n_in++] = {L.w_idx_w,  L.s_idx_w,  e.dsa_w_out, 32u};
+                launch_mxfp8_gemv_multi(e.norm_fp8, e.norm_sc, mla_in, n_in, KIMI_HIDDEN, e.d_state, M, nullptr, st);
+                launch_rms_norm_quant(e.mla_qa_out, L.q_norm, nullptr, e.mla_qr_fp8, e.mla_qr_sc, 1536u, e.d_state, M, st);
+                Fp8Seg q_segs[2] = {
+                    {L.w_qb,     L.s_qb,     e.mla_qb_out, 3072u},
+                    {L.w_idx_wq, L.s_idx_wq, e.dsa_q_out,  4096u},
+                };
+                launch_mxfp8_gemv_multi(e.mla_qr_fp8, e.mla_qr_sc, q_segs, L.w_idx_wq ? 2u : 1u, 1536u, e.d_state, M, nullptr, st);
+                launch_mla_absorb_q(e.mla_qb_out, L.kv_b_bf16, e.mla_q_nope, e.mla_q_rope, e.d_state, M, st, L.wuk_stride_rows);
+
+                KimiFastStatus rc = ctx_v6_mla_stage_kv(&pool, e.mla_kva_out, L.kv_norm, M, st);
                 if (rc != KIMI_FAST_OK) return rc;
-            }
+                if (L.w_idx_wk && L.idx_knorm_w && L.idx_knorm_b) {
+                    rc = ctx_v6_dsa_stage_keys(&pool, e.dsa_k_out, L.idx_knorm_w, L.idx_knorm_b, M, st);
+                    if (rc != KIMI_FAST_OK) return rc;
+                }
 
-            // Patch seq[0] d_stage_dsa, d_stage_mla, d_ancestor_mask, d_node_depths into C=1 sharded descriptors
-            // by passing single-seq strided DSA + batched/single Gathered MLA!
-            const __nv_bfloat16* mla_base = nullptr;
-            uint64_t page_stride = 0ull;
-            if (sched_v7_get_mla_layer_view(sched, mla_idx, &mla_base, &page_stride) != SCHED_OK) {
-                return KIMI_FAST_ERR_INVALID_ARG;
-            }
-            const __nv_bfloat16* dsa_layer_base = dsa_slab + uint64_t(mla_idx) * SCHED_PAGE_TOKENS * KIMI_IDX_DIM;
-            const uint64_t dsa_page_stride = uint64_t(n_mla_total) * SCHED_PAGE_TOKENS * KIMI_IDX_DIM;
+                const __nv_bfloat16* mla_base = nullptr;
+                uint64_t page_stride = 0ull;
+                if (sched_v7_get_mla_layer_view(e.sched, mla_idx, &mla_base, &page_stride) != SCHED_OK) {
+                    return KIMI_FAST_ERR_INVALID_ARG;
+                }
+                const __nv_bfloat16* dsa_layer_base = dsa_slab + uint64_t(mla_idx) * SCHED_PAGE_TOKENS * KIMI_IDX_DIM;
+                const uint64_t dsa_page_stride = uint64_t(n_mla_total) * SCHED_PAGE_TOKENS * KIMI_IDX_DIM;
 
-            CtxV6BatchDsaSeqDesc* d_dd = ba.d_batch_dsa_descs + uint64_t(mla_idx) * SCHED_MAX_SEQS;
-            CtxV6BatchGatheredSeqDesc* d_gd = ba.d_batch_gath_descs + uint64_t(mla_idx) * SCHED_MAX_SEQS;
+                CtxV6BatchDsaSeqDesc* d_dd = ba.d_batch_dsa_descs + uint64_t(mla_idx) * SCHED_MAX_SEQS;
+                CtxV6BatchGatheredSeqDesc* d_gd = ba.d_batch_gath_descs + uint64_t(mla_idx) * SCHED_MAX_SEQS;
 
-            rc = ctx_v6_dsa_select_topk_strided_batched(
-                dsa_layer_base, dsa_page_stride, max_local_kv_pages,
-                d_dd, ba.d_row_seq_map, 1u, M, est_own_pages + 1u,
-                dsa_q_out, dsa_w_out, nullptr, KIMI_IDX_KEEP,
-                ba.dsa_scr_scores, ba.dsa_scr_pos, ba.dsa_scr_slots, ba.dsa_scr_cap,
-                ba.dsa_hist, ba.dsa_meta,
-                ba.dsa_loc_slots, ba.dsa_loc_pos, ba.dsa_loc_scores, ba.dsa_loc_counts, st);
-            // Phase 2a G6: Bounds/scratch pre-validated pre-loop; remove 24x per-MLA TCP sync!
-            if (rc != KIMI_FAST_OK) {
-                return rc;
-            }
+                rc = ctx_v6_dsa_select_topk_strided_batched(
+                    dsa_layer_base, dsa_page_stride, max_local_kv_pages,
+                    d_dd, ba.d_row_seq_map, 1u, M, dsa_blks_arg,
+                    e.dsa_q_out, e.dsa_w_out, nullptr, KIMI_IDX_KEEP,
+                    ba.dsa_scr_scores, ba.dsa_scr_pos, ba.dsa_scr_slots, ba.dsa_scr_cap,
+                    ba.dsa_hist, ba.dsa_meta,
+                    ba.dsa_loc_slots, ba.dsa_loc_pos, ba.dsa_loc_scores, ba.dsa_loc_counts, st);
+                if (rc != KIMI_FAST_OK) return rc;
 
-            launch_comm_v5_dsa_topk_allgather(
-                comm_mem, ba.dsa_loc_scores, ba.dsa_loc_pos, ba.dsa_loc_slots, ba.dsa_loc_counts,
-                M, KIMI_IDX_KEEP,
-                ba.dsa_rk_scores, ba.dsa_rk_pos, ba.dsa_rk_slots, ba.dsa_rk_counts,
-                COMM_V5_SLOT_AUX, st);
-            rc = ctx_v6_dsa_merge_ranks_topk(
-                ba.dsa_rk_scores, ba.dsa_rk_pos, ba.dsa_rk_slots, ba.dsa_rk_counts,
-                M, kv_world, KIMI_IDX_KEEP,
-                ba.dsa_glb_slots, ba.dsa_glb_pos, ba.dsa_glb_scores, ba.dsa_glb_counts, st);
-            if (rc != KIMI_FAST_OK) return rc;
+                launch_comm_v5_dsa_topk_allgather_capped(
+                    e.comm_mem, ba.dsa_loc_scores, ba.dsa_loc_pos, ba.dsa_loc_slots, ba.dsa_loc_counts,
+                    M, KIMI_IDX_KEEP, dsa_send_k,
+                    ba.dsa_rk_scores, ba.dsa_rk_pos, ba.dsa_rk_slots, ba.dsa_rk_counts,
+                    COMM_V5_SLOT_AUX, st);
+                rc = ctx_v6_dsa_merge_ranks_topk(
+                    ba.dsa_rk_scores, ba.dsa_rk_pos, ba.dsa_rk_slots, ba.dsa_rk_counts,
+                    M, kv_world, KIMI_IDX_KEEP,
+                    ba.dsa_glb_slots, ba.dsa_glb_pos, ba.dsa_glb_scores, ba.dsa_glb_counts, st);
+                if (rc != KIMI_FAST_OK) return rc;
 
-            if (opt_compact_kv_ag) {
-                if (opt_union_kv_ag) {
-                    launch_uu_and_compact_kv(
-                        mla_base, page_stride, max_local_kv_pages,
-                        0u, M, 0u, ba.dsa_glb_slots, ba.dsa_glb_counts, nullptr,
-                        M * KIMI_IDX_KEEP, false, ba.gathered_kv, st);
-                    rc = ctx_v6_mla_attend_gathered_batched(
-                        d_gd, ba.d_row_seq_map, 1u, M, KIMI_IDX_KEEP,
-                        &mla_scratch, mla_q_nope, mla_q_rope, mla_out_lat, st);
+                if (e.opt_compact_kv_ag) {
+                    if (e.opt_union_kv_ag) {
+                        e.launch_uu_and_compact_kv(
+                            mla_base, page_stride, max_local_kv_pages,
+                            0u, M, 0u, ba.dsa_glb_slots, ba.dsa_glb_counts, nullptr,
+                            own_upper_arg, in_graph, ba.gathered_kv, st);
+                        rc = ctx_v6_mla_attend_gathered_batched(
+                            d_gd, ba.d_row_seq_map, 1u, M, KIMI_IDX_KEEP,
+                            &e.mla_scratch, e.mla_q_nope, e.mla_q_rope, e.mla_out_lat, st);
+                    } else {
+                        const uint32_t row_upper = dsa_fast
+                            ? std::min<uint32_t>(KIMI_IDX_KEEP, std::max<uint32_t>(1u, tight_own_upper))
+                            : KIMI_IDX_KEEP;
+                        for (uint32_t rr = 0u; rr < M; rr++) {
+                            e.launch_uu_and_compact_kv(
+                                mla_base, page_stride, max_local_kv_pages,
+                                rr, 1u, rr,
+                                ba.dsa_glb_slots + uint64_t(rr) * KIMI_IDX_KEEP,
+                                ba.dsa_glb_counts + rr,
+                                nullptr, row_upper, in_graph, ba.shared_kv, st);
+                            scatter_remapped_kv_to_shared_kernel<<<std::min<uint32_t>(KIMI_IDX_KEEP, 256u), 256, 0, st>>>(
+                                ba.shared_kv, pool.d_stage_mla, M,
+                                ba.uu_remap_slots + uint64_t(rr) * KIMI_IDX_KEEP,
+                                ba.uu_row_out_cnts + rr, ba.uu_meta,
+                                KIMI_IDX_KEEP, ba.gathered_kv + uint64_t(rr) * KIMI_IDX_KEEP * 576ull);
+                        }
+                        rc = ctx_v6_mla_attend_gathered(
+                            &e.mla_scratch, e.mla_q_nope, e.mla_q_rope, ba.gathered_kv,
+                            ba.dsa_glb_counts, KIMI_IDX_KEEP, M, e.mla_out_lat, st);
+                    }
                 } else {
                     for (uint32_t rr = 0u; rr < M; rr++) {
-                        launch_uu_and_compact_kv(
-                            mla_base, page_stride, max_local_kv_pages,
-                            rr, 1u, rr,
+                        launch_comm_v5_kv_select_allgather_row(
+                            e.comm_mem, mla_base, page_stride, max_local_kv_pages,
+                            ba.d_batch_gpages, n_lp, pool.d_stage_mla, M,
                             ba.dsa_glb_slots + uint64_t(rr) * KIMI_IDX_KEEP,
-                            ba.dsa_glb_counts + rr,
-                            nullptr, KIMI_IDX_KEEP, false, ba.shared_kv, st);
-                        scatter_remapped_kv_to_shared_kernel<<<std::min<uint32_t>(KIMI_IDX_KEEP, 256u), 256, 0, st>>>(
-                            ba.shared_kv, pool.d_stage_mla, M,
-                            ba.uu_remap_slots + uint64_t(rr) * KIMI_IDX_KEEP,
-                            ba.uu_row_out_cnts + rr, ba.uu_meta,
-                            KIMI_IDX_KEEP, ba.gathered_kv + uint64_t(rr) * KIMI_IDX_KEEP * 576ull);
+                            ba.dsa_glb_counts + rr, KIMI_IDX_KEEP,
+                            ba.gathered_kv + uint64_t(rr) * KIMI_IDX_KEEP * 576ull,
+                            COMM_V5_SLOT_AUX, st);
                     }
                     rc = ctx_v6_mla_attend_gathered(
-                        &mla_scratch, mla_q_nope, mla_q_rope, ba.gathered_kv,
-                        ba.dsa_glb_counts, KIMI_IDX_KEEP, M, mla_out_lat, st);
+                        &e.mla_scratch, e.mla_q_nope, e.mla_q_rope, ba.gathered_kv,
+                        ba.dsa_glb_counts, KIMI_IDX_KEEP, M, e.mla_out_lat, st);
                 }
-            } else {
-                for (uint32_t rr = 0u; rr < M; rr++) {
-                    launch_comm_v5_kv_select_allgather_row(
-                        comm_mem, mla_base, page_stride, max_local_kv_pages,
-                        ba.d_batch_gpages, n_lp, pool.d_stage_mla, M,
-                        ba.dsa_glb_slots + uint64_t(rr) * KIMI_IDX_KEEP,
-                        ba.dsa_glb_counts + rr, KIMI_IDX_KEEP,
-                        ba.gathered_kv + uint64_t(rr) * KIMI_IDX_KEEP * 576ull,
-                        COMM_V5_SLOT_AUX, st);
-                }
-                rc = ctx_v6_mla_attend_gathered(
-                    &mla_scratch, mla_q_nope, mla_q_rope, ba.gathered_kv,
-                    ba.dsa_glb_counts, KIMI_IDX_KEEP, M, mla_out_lat, st);
-            }
-            if (rc != KIMI_FAST_OK) return rc;
+                if (rc != KIMI_FAST_OK) return rc;
 
-            if (L.wuv_packed) {
-                kimi_v5::launch_mla_unabsorb_v_coalesced(
-                    mla_out_lat, L.wuv_packed, qkvg_out, attn_out, attn_fp8, attn_sc, M, st);
-            } else {
-                launch_mla_unabsorb_v_gate_quant(mla_out_lat, L.kv_b_bf16, qkvg_out,
-                                                 attn_out, attn_fp8, attn_sc, d_state, M, st);
-            }
-            mla_idx++;
-        }
-
-        Fp8Seg oseg = {L.w_o, L.s_o, proj_out, KIMI_HIDDEN};
-        launch_mxfp8_gemv_multi(attn_fp8, attn_sc, &oseg, 1u, 2048u, d_state, M, nullptr, st);
-        {
-            const void* pf_next = L.is_dense_ffn
-                ? static_cast<const void*>(L.w_dense_gate)
-                : static_cast<const void*>(L.w_down_proj);
-            kimi_comm_v5_ar_bf16_fused(&comm_mem, proj_out, ar_out, M * KIMI_HIDDEN,
-                                       COMM_V5_SLOT_ATTN_AR, pf_next, pf_next ? 262144u : 0u, st);
-        }
-        launch_add_residual_bf16(prefix_ptr, ar_out, nullptr, KIMI_HIDDEN, d_state, M, st);
-
-        AttnResPtrs ap_mlp{};
-        ap_mlp.num_cands = bank_cnt + 1u;
-        for (uint32_t b = 0u; b < ap_mlp.num_cands; b++) ap_mlp.cands[b] = attn_bank[b];
-        launch_attn_res_norm(ap_mlp, L.mlp_res_norm, L.mlp_res_proj, L.post_attn_ln,
-                             norm_bf16, norm_fp8, norm_sc, d_state, M, st);
-
-        if (L.is_dense_ffn) {
-            Fp8Seg ffn_segs[2] = {
-                {L.w_dense_gate, L.s_dense_gate, dense_gate, 5632u},
-                {L.w_dense_up,   L.s_dense_up,   dense_up,   5632u},
-            };
-            launch_mxfp8_gemv_multi(norm_fp8, norm_sc, ffn_segs, 2u, KIMI_HIDDEN, d_state, M, nullptr, st);
-            launch_situ_quant(dense_gate, dense_up, dense_fp8, dense_sc, 5632u, d_state, M, st);
-            Fp8Seg dn_seg = {L.w_dense_down, L.s_dense_down, proj_out, KIMI_HIDDEN};
-            launch_mxfp8_gemv_multi(dense_fp8, dense_sc, &dn_seg, 1u, 5632u, d_state, M, nullptr, st);
-            const void* pf_next = (l + 1u < num_layers)
-                ? (layers[l + 1u].is_mla ? static_cast<const void*>(layers[l + 1u].w_qa)
-                                         : static_cast<const void*>(layers[l + 1u].w_qkvg))
-                : nullptr;
-            kimi_comm_v5_ar_bf16_fused(&comm_mem, proj_out, ar_out, M * KIMI_HIDDEN,
-                                       COMM_V5_SLOT_MOE_SHARED_AR, pf_next, pf_next ? 262144u : 0u, st);
-            launch_add_residual_bf16(prefix_ptr, ar_out, nullptr, KIMI_HIDDEN, d_state, M, st);
-        } else {
-            if (tp6_sharded_moe_dense) {
-                launch_router_bf16_local_topk16(norm_bf16, L.w_router, L.router_bias,
-                                                L.router_offset, L.router_count,
-                                                router_local_cands, router_scr, d_state, M, st);
-                Fp8Seg dp_seg = {L.w_down_proj, L.s_down_proj, down_lat_local, L.down_count};
-                launch_mxfp8_gemv_multi(norm_fp8, norm_sc, &dp_seg, 1u, KIMI_HIDDEN, d_state, M, nullptr, st);
-                kimi_comm_v5_down_router_ag_fused(
-                    &comm_mem, &dr_desc, down_lat_local,
-                    reinterpret_cast<const CommV5RouterCand*>(router_local_cands),
-                    down_lat, nullptr, nullptr, topk_gates, topk_ids,
-                    M, COMM_V5_SLOT_DOWN_ROUTER_AG, st);
-            } else {
-                launch_router_bf16_topk16(norm_bf16, L.w_router, L.router_bias,
-                                          topk_ids, topk_gates, router_scr, d_state, M, st);
-                Fp8Seg dp_seg = {L.w_down_proj, L.s_down_proj, down_lat, KIMI_ROUTED_HIDDEN};
-                launch_mxfp8_gemv_multi(norm_fp8, norm_sc, &dp_seg, 1u, KIMI_HIDDEN, d_state, M, nullptr, st);
-            }
-            cudaEventRecord(ev_split, st);
-            cudaStreamWaitEvent(stream_side, ev_split, 0);
-            if (L.shared_gate_k2) {
-                launch_shared_k2_mlp(norm_bf16, L.shared_gate_k2, L.shared_up_k2, L.shared_down_k2,
-                                     L.shared_scales, shared_bt, shared_out, d_state, M,
-                                     stream_side, shared_part);
-            }
-            cudaEventRecord(ev_join, stream_side);
-
-            launch_moe_group_dispatch(topk_ids, topk_gates, moe_groups, d_num_groups, d_state, M, st);
-            if (L.moe_tp6_buf.ptr) {
-                launch_moe_tp6_k1p5_fc1_fused(down_lat, static_cast<const uint8_t*>(L.moe_tp6_buf.ptr),
-                                              moe_groups, d_num_groups, max_groups, down_btab, st);
-                launch_moe_tp6_k1p5_down_quadob(down_btab, static_cast<const uint8_t*>(L.moe_tp6_buf.ptr),
-                                                moe_groups, d_num_groups, max_groups, moe_accum, st,
-                                                moe_partials, d_state, M, topk_ids);
-            } else {
-                cudaMemsetAsync(moe_accum, 0, uint64_t(M) * KIMI_ROUTED_HIDDEN * 4ull, st);
-            }
-
-            cudaStreamWaitEvent(st, ev_join, 0);
-            launch_pack_moe_shared_f32(moe_accum, L.shared_gate_k2 ? shared_out : nullptr,
-                                       ms_pack_in_f32, d_state, M, st);
-            const float* ms_full = ms_pack_in_f32;
-            {
-                const void* pf_up = static_cast<const void*>(L.w_up_proj);
-                if (tp6_sharded_moe_dense && opt_decode_split_shared != 0) {
-                    kimi_comm_v5_ar_f32_owner_fused(&comm_mem, ms_pack_in_f32, ms_pack_ar_f32,
-                                                    M * KIMI_MOE_SHARED_COLS, COMM_V5_SLOT_MOE_SHARED_AR,
-                                                    pf_up, pf_up ? 262144u : 0u, st);
+                if (L.wuv_packed) {
+                    kimi_v5::launch_mla_unabsorb_v_coalesced(
+                        e.mla_out_lat, L.wuv_packed, e.qkvg_out, e.attn_out, e.attn_fp8, e.attn_sc, M, st);
                 } else {
-                    kimi_comm_v5_ar_f32_fused(&comm_mem, ms_pack_in_f32, ms_pack_ar_f32,
-                                              M * KIMI_MOE_SHARED_COLS, COMM_V5_SLOT_MOE_SHARED_AR,
-                                              pf_up, pf_up ? 262144u : 0u, st);
+                    launch_mla_unabsorb_v_gate_quant(e.mla_out_lat, L.kv_b_bf16, e.qkvg_out,
+                                                     e.attn_out, e.attn_fp8, e.attn_sc, e.d_state, M, st);
                 }
-                ms_full = ms_pack_ar_f32;
+                mla_idx++;
             }
-            launch_routed_norm_quant_packed_f32(ms_full, L.routed_norm, routed_fp8, routed_sc, d_state, M, st);
-            if (tp6_sharded_moe_dense) {
-                Fp8Seg up_seg = {L.w_up_proj, L.s_up_proj, up_local, L.up_count};
-                launch_mxfp8_gemv_multi(routed_fp8, routed_sc, &up_seg, 1u, KIMI_ROUTED_HIDDEN, d_state, M, nullptr, st);
-                launch_comm_v5_up_allgather_add_residual_f32(
-                    comm_mem, up_local, L.up_count, ms_full, prefix_ptr, d_state, M,
-                    COMM_V5_SLOT_UP_AG, st, opt_decode_split_shared);
-            } else {
-                Fp8Seg up_seg = {L.w_up_proj, L.s_up_proj, proj_out, KIMI_HIDDEN};
-                launch_mxfp8_gemv_multi(routed_fp8, routed_sc, &up_seg, 1u, KIMI_ROUTED_HIDDEN, d_state, M, nullptr, st);
-                launch_add_routed_shared_residual_f32(prefix_ptr, proj_out, ms_full, d_state, M, st);
-            }
-        }
 
-        if (has_dspark_loaded()) {
-            uint32_t layer_1b = l + 1u;
-            for (uint32_t ti = 0u; ti < 5u; ti++) {
-                if (layer_1b == dspark_tap_layer(ti)) {
-                    if (opt_tap_ov) {
-                        // Incremental side-stream overlap of DSpark tap w_fc slices across target layers
-                        // {76, 80, 84, 88, 92} (design inspired by kindlingai/tessera PR #2367 by mmastrac).
-                        dspark_tree_quant_single_tap_state(
-                            prefix_ptr, dspark_fc_tap_q, dspark_fc_tap_s, d_state, M, st);
-                        cudaEventRecord(ev_tap_split, st);
-                        cudaStreamWaitEvent(stream_side, ev_tap_split, 0);
-                        dspark_tree_fc_kslice_state(
-                            dspark_fc_tap_q, dspark_fc_tap_s, w_fc_sl, s_fc_sl,
-                            dspark_fc_acc_f32,
-                            fc_sharded ? dspark_fc_local_bf16 : dspark_ctx_all_bf16,
-                            d_state, M, fc_cnt, ti, stream_side);
+            Fp8Seg oseg = {L.w_o, L.s_o, e.proj_out, KIMI_HIDDEN};
+            launch_mxfp8_gemv_multi(e.attn_fp8, e.attn_sc, &oseg, 1u, 2048u, e.d_state, M, nullptr, st);
+            {
+                const void* pf_next = L.is_dense_ffn
+                    ? static_cast<const void*>(L.w_dense_gate)
+                    : static_cast<const void*>(L.w_down_proj);
+                const uint32_t pf_raw_b = L.is_dense_ffn
+                    ? (5632u * KIMI_HIDDEN)
+                    : ((L.down_count ? L.down_count : KIMI_ROUTED_HIDDEN) * KIMI_HIDDEN);
+                const uint32_t pf_b = (pf_next && pf_cap > 0u) ? std::min<uint32_t>(pf_cap, pf_raw_b) : 0u;
+                kimi_comm_v5_ar_bf16_fused(&e.comm_mem, e.proj_out, e.ar_out, M * KIMI_HIDDEN,
+                                           COMM_V5_SLOT_ATTN_AR, pf_b ? pf_next : nullptr, pf_b, st);
+            }
+            launch_add_residual_bf16(prefix_ptr, e.ar_out, nullptr, KIMI_HIDDEN, e.d_state, M, st);
+
+            AttnResPtrs ap_mlp{};
+            ap_mlp.num_cands = bank_cnt + 1u;
+            for (uint32_t b = 0u; b < ap_mlp.num_cands; b++) ap_mlp.cands[b] = e.attn_bank[b];
+            launch_attn_res_norm(ap_mlp, L.mlp_res_norm, L.mlp_res_proj, L.post_attn_ln,
+                                 e.norm_bf16, e.norm_fp8, e.norm_sc, e.d_state, M, st);
+
+            if (L.is_dense_ffn) {
+                Fp8Seg ffn_segs[2] = {
+                    {L.w_dense_gate, L.s_dense_gate, e.dense_gate, 5632u},
+                    {L.w_dense_up,   L.s_dense_up,   e.dense_up,   5632u},
+                };
+                launch_mxfp8_gemv_multi(e.norm_fp8, e.norm_sc, ffn_segs, 2u, KIMI_HIDDEN, e.d_state, M, nullptr, st);
+                launch_situ_quant(e.dense_gate, e.dense_up, e.dense_fp8, e.dense_sc, 5632u, e.d_state, M, st);
+                Fp8Seg dn_seg = {L.w_dense_down, L.s_dense_down, e.proj_out, KIMI_HIDDEN};
+                launch_mxfp8_gemv_multi(e.dense_fp8, e.dense_sc, &dn_seg, 1u, 5632u, e.d_state, M, nullptr, st);
+                kimi_comm_v5_ar_bf16_fused(&e.comm_mem, e.proj_out, e.ar_out, M * KIMI_HIDDEN,
+                                           COMM_V5_SLOT_MOE_SHARED_AR,
+                                           pf_next_attn_b ? pf_next_attn : nullptr, pf_next_attn_b, st);
+                launch_add_residual_bf16(prefix_ptr, e.ar_out, nullptr, KIMI_HIDDEN, e.d_state, M, st);
+            } else {
+                if (e.tp6_sharded_moe_dense) {
+                    if (e.opt_rtr_overlap) {
+                        cudaEventRecord(e.ev_split, st);
+                        cudaStreamWaitEvent(e.stream_side, e.ev_split, 0);
+                        launch_router_bf16_local_topk16(e.norm_bf16, L.w_router, L.router_bias,
+                                                        L.router_offset, L.router_count,
+                                                        e.router_local_cands, e.router_scr, e.d_state, M, e.stream_side);
+                        cudaEventRecord(e.ev_join, e.stream_side);
+                        Fp8Seg dp_seg = {L.w_down_proj, L.s_down_proj, e.down_lat_local, L.down_count};
+                        launch_mxfp8_gemv_multi(e.norm_fp8, e.norm_sc, &dp_seg, 1u, KIMI_HIDDEN, e.d_state, M, nullptr, st);
+                        cudaStreamWaitEvent(st, e.ev_join, 0);
                     } else {
-                        cudaMemcpyAsync(dspark_taps + uint64_t(ti) * 16ull * KIMI_HIDDEN,
-                                        prefix_ptr, uint64_t(M) * KIMI_HIDDEN * 2ull,
-                                        cudaMemcpyDeviceToDevice, st);
+                        launch_router_bf16_local_topk16(e.norm_bf16, L.w_router, L.router_bias,
+                                                        L.router_offset, L.router_count,
+                                                        e.router_local_cands, e.router_scr, e.d_state, M, st);
+                        Fp8Seg dp_seg = {L.w_down_proj, L.s_down_proj, e.down_lat_local, L.down_count};
+                        launch_mxfp8_gemv_multi(e.norm_fp8, e.norm_sc, &dp_seg, 1u, KIMI_HIDDEN, e.d_state, M, nullptr, st);
+                    }
+                    const uint32_t pf_sh_b = (L.shared_gate_k2 && pf_cap > 0u)
+                        ? std::min<uint32_t>(pf_cap, KIMI_BATCH_SH_K2_PREFETCH_BYTES) : 0u;
+                    kimi_comm_v5_down_router_ag_fused_pf(
+                        &e.comm_mem, &e.dr_desc, e.down_lat_local,
+                        reinterpret_cast<const CommV5RouterCand*>(e.router_local_cands),
+                        e.down_lat, nullptr, nullptr, e.topk_gates, e.topk_ids,
+                        M, COMM_V5_SLOT_DOWN_ROUTER_AG,
+                        pf_sh_b ? static_cast<const void*>(L.shared_gate_k2) : nullptr, pf_sh_b, st);
+                } else {
+                    launch_router_bf16_topk16(e.norm_bf16, L.w_router, L.router_bias,
+                                              e.topk_ids, e.topk_gates, e.router_scr, e.d_state, M, st);
+                    Fp8Seg dp_seg = {L.w_down_proj, L.s_down_proj, e.down_lat, KIMI_ROUTED_HIDDEN};
+                    launch_mxfp8_gemv_multi(e.norm_fp8, e.norm_sc, &dp_seg, 1u, KIMI_HIDDEN, e.d_state, M, nullptr, st);
+                }
+
+                // Overlap shared_k2 + shared_col_reduce_f32 (AUX slot) on stream_side with MoE + routed-only c_ms;
+                // MLA attention already finished on stream_main before ev_split, and ev_join closes before c_up.
+                const bool use_sh_ov = (opt_sh_ov && e.tp6_sharded_moe_dense && e.rdma_enabled &&
+                                        e.opt_decode_split_shared >= 0 && L.shared_gate_k2 != nullptr &&
+                                        uint64_t(M) * KIMI_HIDDEN * 4ull <= COMM_V5_DECODE_SLOT_BYTES);
+
+                cudaEventRecord(e.ev_split, st);
+                cudaStreamWaitEvent(e.stream_side, e.ev_split, 0);
+                if (L.shared_gate_k2) {
+                    launch_shared_k2_mlp(e.norm_bf16, L.shared_gate_k2, L.shared_up_k2, L.shared_down_k2,
+                                         L.shared_scales, e.shared_bt, e.shared_out, e.d_state, M,
+                                         e.stream_side, e.shared_part);
+                    if (use_sh_ov) {
+                        kimi_comm_v5_shared_col_reduce_f32(
+                            &e.comm_mem, e.shared_out, e.ms_pack_in_f32, M, COMM_V5_SLOT_AUX, e.stream_side);
+                    }
+                }
+                cudaEventRecord(e.ev_join, e.stream_side);
+
+                launch_moe_group_dispatch(e.topk_ids, e.topk_gates, e.moe_groups, e.d_num_groups, e.d_state, M, st);
+                if (L.moe_tp6_buf.ptr) {
+                    launch_moe_tp6_k1p5_fc1_fused(e.down_lat, static_cast<const uint8_t*>(L.moe_tp6_buf.ptr),
+                                                  e.moe_groups, e.d_num_groups, max_groups, e.down_btab, st);
+                    launch_moe_tp6_k1p5_down_quadob(e.down_btab, static_cast<const uint8_t*>(L.moe_tp6_buf.ptr),
+                                                    e.moe_groups, e.d_num_groups, max_groups, e.moe_accum, st,
+                                                    e.moe_partials, e.d_state, M, e.topk_ids);
+                } else {
+                    cudaMemsetAsync(e.moe_accum, 0, uint64_t(M) * KIMI_ROUTED_HIDDEN * 4ull, st);
+                }
+
+                const void* pf_up = static_cast<const void*>(L.w_up_proj);
+                const uint32_t pf_up_raw_b = (L.up_count ? L.up_count : KIMI_HIDDEN) * KIMI_ROUTED_HIDDEN;
+                const uint32_t pf_up_b     = (pf_up && pf_cap > 0u) ? std::min<uint32_t>(pf_cap, pf_up_raw_b) : 0u;
+
+                if (use_sh_ov) {
+                    kimi_comm_v5_ar_f32_plain_fused(
+                        &e.comm_mem, e.moe_accum, e.ms_pack_ar_f32, M * KIMI_ROUTED_HIDDEN,
+                        COMM_V5_SLOT_MOE_SHARED_AR, pf_up_b ? pf_up : nullptr, pf_up_b, st);
+                    launch_routed_norm_quant(e.ms_pack_ar_f32, L.routed_norm, e.routed_fp8, e.routed_sc, e.d_state, M, st);
+                    Fp8Seg up_seg = {L.w_up_proj, L.s_up_proj, e.up_local, L.up_count};
+                    launch_mxfp8_gemv_multi(e.routed_fp8, e.routed_sc, &up_seg, 1u, KIMI_ROUTED_HIDDEN, e.d_state, M, nullptr, st);
+                    cudaStreamWaitEvent(st, e.ev_join, 0);
+                    launch_comm_v5_up_allgather_add_residual_f32_pf(
+                        e.comm_mem, e.up_local, L.up_count, e.ms_pack_in_f32, prefix_ptr, e.d_state, M,
+                        COMM_V5_SLOT_UP_AG, st, 4, pf_next_attn_b ? pf_next_attn : nullptr, pf_next_attn_b);
+                } else {
+                    cudaStreamWaitEvent(st, e.ev_join, 0);
+                    launch_pack_moe_shared_f32(e.moe_accum, L.shared_gate_k2 ? e.shared_out : nullptr,
+                                               e.ms_pack_in_f32, e.d_state, M, st);
+                    const float* ms_full = e.ms_pack_in_f32;
+                    {
+                        if (e.tp6_sharded_moe_dense && e.opt_decode_split_shared != 0) {
+                            kimi_comm_v5_ar_f32_owner_fused(&e.comm_mem, e.ms_pack_in_f32, e.ms_pack_ar_f32,
+                                                            M * KIMI_MOE_SHARED_COLS, COMM_V5_SLOT_MOE_SHARED_AR,
+                                                            pf_up_b ? pf_up : nullptr, pf_up_b, st);
+                        } else {
+                            kimi_comm_v5_ar_f32_fused(&e.comm_mem, e.ms_pack_in_f32, e.ms_pack_ar_f32,
+                                                      M * KIMI_MOE_SHARED_COLS, COMM_V5_SLOT_MOE_SHARED_AR,
+                                                      pf_up_b ? pf_up : nullptr, pf_up_b, st);
+                        }
+                        ms_full = e.ms_pack_ar_f32;
+                    }
+                    launch_routed_norm_quant_packed_f32(ms_full, L.routed_norm, e.routed_fp8, e.routed_sc, e.d_state, M, st);
+                    if (e.tp6_sharded_moe_dense) {
+                        Fp8Seg up_seg = {L.w_up_proj, L.s_up_proj, e.up_local, L.up_count};
+                        launch_mxfp8_gemv_multi(e.routed_fp8, e.routed_sc, &up_seg, 1u, KIMI_ROUTED_HIDDEN, e.d_state, M, nullptr, st);
+                        launch_comm_v5_up_allgather_add_residual_f32_pf(
+                            e.comm_mem, e.up_local, L.up_count, ms_full, prefix_ptr, e.d_state, M,
+                            COMM_V5_SLOT_UP_AG, st, e.opt_decode_split_shared,
+                            pf_next_attn_b ? pf_next_attn : nullptr, pf_next_attn_b);
+                    } else {
+                        Fp8Seg up_seg = {L.w_up_proj, L.s_up_proj, e.proj_out, KIMI_HIDDEN};
+                        launch_mxfp8_gemv_multi(e.routed_fp8, e.routed_sc, &up_seg, 1u, KIMI_ROUTED_HIDDEN, e.d_state, M, nullptr, st);
+                        launch_add_routed_shared_residual_f32(prefix_ptr, e.proj_out, ms_full, e.d_state, M, st);
+                    }
+                }
+            }
+
+            if (e.has_dspark_loaded()) {
+                uint32_t layer_1b = l + 1u;
+                for (uint32_t ti = 0u; ti < 5u; ti++) {
+                    if (layer_1b == e.dspark_tap_layer(ti)) {
+                        if (opt_tap_ov) {
+                            // Incremental side-stream overlap of DSpark tap w_fc slices across target layers
+                            // {76, 80, 84, 88, 92} (design inspired by kindlingai/tessera PR #2367 by mmastrac).
+                            dspark_tree_quant_single_tap_state(
+                                prefix_ptr, e.dspark_fc_tap_q, e.dspark_fc_tap_s, e.d_state, M, st);
+                            cudaEventRecord(e.ev_tap_split, st);
+                            cudaStreamWaitEvent(e.stream_side, e.ev_tap_split, 0);
+                            dspark_tree_fc_kslice_state(
+                                e.dspark_fc_tap_q, e.dspark_fc_tap_s, w_fc_sl, s_fc_sl,
+                                e.dspark_fc_acc_f32,
+                                fc_sharded ? e.dspark_fc_local_bf16 : e.dspark_ctx_all_bf16,
+                                e.d_state, M, fc_cnt, ti, e.stream_side);
+                        } else {
+                            cudaMemcpyAsync(e.dspark_taps + uint64_t(ti) * 16ull * KIMI_HIDDEN,
+                                            prefix_ptr, uint64_t(M) * KIMI_HIDDEN * 2ull,
+                                            cudaMemcpyDeviceToDevice, st);
+                        }
                     }
                 }
             }
         }
+
+        if (with_head && e.w_lm_head && e.final_norm) {
+            if (opt_tap_ov && fc_sharded) {
+                // Overlap fc_allgather (COMM_V5_SLOT_AUX) on stream_side with final_norm + lm_head + argmax
+                // (design inspired by kindlingai/tessera PR #2367 by mmastrac).
+                cudaEventRecord(e.ev_tap_split, st);
+                cudaStreamWaitEvent(e.stream_side, e.ev_tap_split, 0);
+                launch_comm_v5_up_allgather_add_residual_f32(
+                    e.comm_mem, e.dspark_fc_local_bf16, fc_cnt, nullptr, e.dspark_ctx_all_bf16,
+                    e.d_state, M, COMM_V5_SLOT_AUX, e.stream_side, 3);
+            }
+            if (opt_tap_ov) {
+                cudaEventRecord(e.ev_tap_join, e.stream_side);
+            }
+            AttnResPtrs ap_out{};
+            ap_out.num_cands = bank_cnt + 1u;
+            for (uint32_t b = 0u; b < ap_out.num_cands; b++) ap_out.cands[b] = e.attn_bank[b];
+            launch_attn_res_norm(ap_out, e.out_res_norm, e.out_res_proj, e.final_norm,
+                                 e.norm_bf16, e.norm_fp8, e.norm_sc, e.d_state, M, st);
+            Fp8Seg lm_seg = {e.w_lm_head, e.s_lm_head, e.logits_local, e.vocab_count};
+            launch_mxfp8_gemv_multi(e.norm_fp8, e.norm_sc, &lm_seg, 1u, KIMI_HIDDEN, e.d_state, M, nullptr, st);
+            if (!is_gumbel) {
+                launch_vocab_local_argmax(e.logits_local, e.vocab_offset, e.vocab_count,
+                                          e.argmax_val, e.argmax_id, e.d_state, M, st);
+                launch_comm_v5_argmax_allgather(e.comm_mem, e.argmax_val, e.argmax_id,
+                                                e.d_state, M, e.d_out_tokens, COMM_V5_SLOT_ARGMAX_AG, st);
+            }
+            if (opt_tap_ov) {
+                cudaStreamWaitEvent(st, e.ev_tap_join, 0);
+            }
+        }
+        return KIMI_FAST_OK;
+    };
+
+    const bool c1_graph_eligible =
+        sharded_c1_graph_enabled() &&
+        e.opt_compact_kv_ag && e.opt_union_kv_ag &&
+        (!e.opt_kv_ag_bulk || max_own_bkt <= 608u);
+
+    if (c1_graph_eligible) {
+        KimiEngine::BatchGraphKey key{};
+        key.s_cap        = 1u;
+        key.b_cap        = M;
+        key.any_dsa      = 1u;
+        key.sharded_mode = 0x100u |
+                           (e.opt_compact_kv_ag ? 2u : 0u) |
+                           (e.opt_union_kv_ag ? 4u : 0u) |
+                           (with_head ? 8u : 0u) |
+                           (is_gumbel ? 16u : 0u) |
+                           (opt_tap_ov ? 32u : 0u) |
+                           (fc_sharded ? 64u : 0u);
+        key.max_blks_bkt = dsa_blks_graph;
+        key.max_eff_bkt  = dsa_send_k;
+        key.max_own_bkt  = max_own_bkt;
+        key.dsa_scr_cap  = (synced_scr_cap  > 0u) ? synced_scr_cap  : ba.dsa_scr_cap;
+        key.dsa_scr_rows = (synced_scr_rows > 0u) ? synced_scr_rows : ba.dsa_scr_rows;
+        key.flags_bits   = (e.opt_rtr_overlap ? 1u : 0u) |
+                           (opt_sh_ov ? 2u : 0u) |
+                           ((uint32_t(e.opt_decode_split_shared) & 3u) << 2u) |
+                           (dsa_fast ? 16u : 0u) |
+                           ((pf_cap > 0u) ? 32u : 0u) |
+                           (e.tp6_sharded_moe_dense ? 64u : 0u) |
+                           (e.has_dspark_loaded() ? 128u : 0u);
+
+        KimiEngine::BatchDecodeGraphEntry* launch_match = nullptr;
+        for (auto& ge : e.batch_graphs) {
+            if (ge.key == key) { launch_match = &ge; break; }
+        }
+        if (launch_match) {
+            launch_match->last_use = ++e.batch_graph_tick;
+            if (cudaGraphLaunch(launch_match->exec, st) != cudaSuccess) {
+                if (e.has_ctrl && e.comm) kimi_comm_v5_inject_error(e.comm, COMM_V5_ERR_STOPPED);
+                return KIMI_FAST_ERR_CUDA;
+            }
+            for (auto& pool : e.ctx_pools) {
+                pool.staged_mla_count = M;
+                pool.staged_dsa_count = M;
+                pool.staged_count     = M;
+            }
+            return KIMI_FAST_OK;
+        }
+
+        // Cold capture (all ranks agree deterministically on !launch_match -> sync capture status!)
+        KimiEngine::BatchDecodeGraphEntry cold{};
+        cold.key = key;
+        cold.last_use = ++e.batch_graph_tick;
+        int32_t cap_rc = KIMI_BATCH_OK;
+        if (cudaStreamBeginCapture(st, cudaStreamCaptureModeRelaxed) != cudaSuccess) {
+            cap_rc = KIMI_BATCH_ERR_CUDA;
+        } else {
+            KimiFastStatus body_rc = record_c1_sharded_body(true, dsa_blks_graph, max_own_bkt);
+            if (cudaStreamEndCapture(st, &cold.graph) != cudaSuccess ||
+                body_rc != KIMI_FAST_OK ||
+                cudaGraphInstantiate(&cold.exec, cold.graph, 0) != cudaSuccess) {
+                if (cold.exec)  { cudaGraphExecDestroy(cold.exec); cold.exec = nullptr; }
+                if (cold.graph) { cudaGraphDestroy(cold.graph);    cold.graph = nullptr; }
+                cap_rc = KIMI_BATCH_ERR_CUDA;
+            } else {
+                if (cold.graph) { cudaGraphDestroy(cold.graph); cold.graph = nullptr; }
+            }
+        }
+        if (e.has_ctrl) {
+            cap_rc = e.sync_ctrl_status(cap_rc);
+        }
+        if (cap_rc != KIMI_BATCH_OK) {
+            if (cold.exec) cudaGraphExecDestroy(cold.exec);
+            return KIMI_FAST_ERR_CUDA;
+        }
+
+        const size_t max_cached = (e.sharded_kv && e.kv_pool_tokens >= 2097152u) ? 3u : 4u;
+        while (e.batch_graphs.size() >= max_cached) {
+            size_t vic = 0u;
+            for (size_t i = 1u; i < e.batch_graphs.size(); i++) {
+                if (e.batch_graphs[i].last_use < e.batch_graphs[vic].last_use) vic = i;
+            }
+            if (e.batch_graphs[vic].exec)  cudaGraphExecDestroy(e.batch_graphs[vic].exec);
+            if (e.batch_graphs[vic].graph) cudaGraphDestroy(e.batch_graphs[vic].graph);
+            e.batch_graphs.erase(e.batch_graphs.begin() + long(vic));
+        }
+        e.batch_graphs.push_back(cold);
+        if (cudaGraphLaunch(e.batch_graphs.back().exec, st) != cudaSuccess) {
+            if (e.has_ctrl && e.comm) kimi_comm_v5_inject_error(e.comm, COMM_V5_ERR_STOPPED);
+            return KIMI_FAST_ERR_CUDA;
+        }
+        for (auto& pool : e.ctx_pools) {
+            pool.staged_mla_count = M;
+            pool.staged_dsa_count = M;
+            pool.staged_count     = M;
+        }
+        return KIMI_FAST_OK;
     }
 
-    if (with_head && w_lm_head && final_norm) {
-        if (opt_tap_ov && fc_sharded) {
-            // Overlap fc_allgather (COMM_V5_SLOT_AUX) on stream_side with final_norm + lm_head + argmax
-            // (design inspired by kindlingai/tessera PR #2367 by mmastrac).
-            cudaEventRecord(ev_tap_split, st);
-            cudaStreamWaitEvent(stream_side, ev_tap_split, 0);
-            launch_comm_v5_up_allgather_add_residual_f32(
-                comm_mem, dspark_fc_local_bf16, fc_cnt, nullptr, dspark_ctx_all_bf16,
-                d_state, M, COMM_V5_SLOT_AUX, stream_side, 3);
-        }
-        if (opt_tap_ov) {
-            cudaEventRecord(ev_tap_join, stream_side);
-        }
-        AttnResPtrs ap_out{};
-        ap_out.num_cands = bank_cnt + 1u;
-        for (uint32_t b = 0u; b < ap_out.num_cands; b++) ap_out.cands[b] = attn_bank[b];
-        launch_attn_res_norm(ap_out, out_res_norm, out_res_proj, final_norm,
-                             norm_bf16, norm_fp8, norm_sc, d_state, M, st);
-        Fp8Seg lm_seg = {w_lm_head, s_lm_head, logits_local, vocab_count};
-        launch_mxfp8_gemv_multi(norm_fp8, norm_sc, &lm_seg, 1u, KIMI_HIDDEN, d_state, M, nullptr, st);
-        if (!is_gumbel) {
-            launch_vocab_local_argmax(logits_local, vocab_offset, vocab_count,
-                                      argmax_val, argmax_id, d_state, M, st);
-            launch_comm_v5_argmax_allgather(comm_mem, argmax_val, argmax_id,
-                                            d_state, M, d_out_tokens, COMM_V5_SLOT_ARGMAX_AG, st);
-        }
-        if (opt_tap_ov) {
-            cudaStreamWaitEvent(st, ev_tap_join, 0);
-        }
-    }
-    return KIMI_FAST_OK;
+    const uint32_t eager_own_upper = dsa_fast ? tight_own_upper : (M * KIMI_IDX_KEEP);
+    return record_c1_sharded_body(false, dsa_blks_eager, eager_own_upper);
+}
+
+KimiFastStatus KimiEngine::run_dynamic_ctx_v6_sharded_pass(uint32_t sid, const KimiStepState& eff_state, bool with_head) {
+    return run_dynamic_ctx_v6_sharded_pass_ex(this, sid, eff_state, with_head, false);
 }
 
 
@@ -2778,7 +3210,11 @@ int32_t KimiEngine::exec_batched_forward_v8(const uint32_t* active_seqs, uint32_
     uint32_t pf_row_lim = (n_pf > 0u && all_micro_pf && n_dec + n_pf <= 16u) ? 16u : SCHED_MAX_BATCH_ROWS;
     uint32_t pf_budget  = (pf_row_lim > n_dec) ? (pf_row_lim - n_dec) : 0u;
     uint32_t pf_cap     = (n_pf > 0u) ? std::max<uint32_t>(1u, pf_budget / n_pf) : 16u;
-    if (pf_cap > CTX_V6_MAX_TREE_M) pf_cap = CTX_V6_MAX_TREE_M;
+    uint32_t max_pf_cap = mixed_pf_cap_max();
+    if (sharded_kv && rdma_enabled && (!opt_compact_kv_ag || !opt_union_kv_ag)) {
+        max_pf_cap = CTX_V6_MAX_TREE_M;
+    }
+    if (pf_cap > max_pf_cap) pf_cap = max_pf_cap;
 
     // Concave-MoE k_i budget allocation for batched speculation (inspired by kindlingai/tessera):
     // Unique active MoE experts U(B_tot) = E * (1 - (1 - K/E)^B_tot) is concave in B_tot, and
@@ -3124,6 +3560,7 @@ int32_t KimiEngine::exec_batched_forward_v8(const uint32_t* active_seqs, uint32_
     bool     any_seq_needs_dsa = false;
     uint32_t max_dsa_keys_cap = 0u;
     uint32_t max_seq_blks = 1u;
+    uint32_t max_dsa_send_k_raw = 0u;
     uint32_t max_eff_keys = 1u;
     uint32_t batch_rk_tok_upper[8] = {};
     bool     use_gpu_pages = true;
@@ -3132,7 +3569,8 @@ int32_t KimiEngine::exec_batched_forward_v8(const uint32_t* active_seqs, uint32_
         uint32_t sid = batch.seqs[si].seq_id;
         uint32_t rs  = batch.seqs[si].row_start;
         uint32_t rc  = batch.seqs[si].row_count;
-        if (rc > CTX_V6_MAX_TREE_M) { prep_rc = KIMI_BATCH_ERR_STATE; break; }
+        const uint32_t max_seq_rc = (batch.seqs[si].is_prefill != 0u) ? SCHED_MAX_BATCH_ROWS : CTX_V6_MAX_TREE_M;
+        if (rc > max_seq_rc) { prep_rc = KIMI_BATCH_ERR_STATE; break; }
         SchedSeqInfo inf{};
         if (sched_v7_seq_info(sched, sid, &inf) != SCHED_OK) { prep_rc = KIMI_BATCH_ERR_STATE; break; }
         seq_prev_pos[si] = inf.committed_pos;
@@ -3157,8 +3595,13 @@ int32_t KimiEngine::exec_batched_forward_v8(const uint32_t* active_seqs, uint32_
         uint32_t est_own = (kv_world > 1u) ? ((req_lp + kv_world - 1u) / kv_world + 2u) : req_lp;
         if (req_lp > 0u && (seq_dsa || (sharded_kv && rdma_enabled))) {
             if (ba.tmp_pages_buf.size() < req_lp + 2u) ba.tmp_pages_buf.resize(req_lp + 2u);
+            const uint32_t committed_lp = (inf.committed_pos + SCHED_PAGE_TOKENS - 1u) >> SCHED_PAGE_SHIFT;
             uint32_t np = 0u;
-            if (sched_v7_get_seq_pages_host(sched, sid, ba.tmp_pages_buf.data(), req_lp + 2u, &np) != SCHED_OK) {
+            if (sched_v7_get_seq_pages_host(sched, sid, ba.tmp_pages_buf.data(), req_lp + 2u, &np) != SCHED_OK ||
+                np < committed_lp) {
+                std::fprintf(stderr,
+                             "[kimi_fast r%u] exec_batched_forward_v8: incomplete page map for sid=%u (np=%u < committed_lp=%u)\n",
+                             cfg.rank, sid, np, committed_lp);
                 prep_rc = KIMI_BATCH_ERR_STATE;
                 break;
             }
@@ -3166,9 +3609,21 @@ int32_t KimiEngine::exec_batched_forward_v8(const uint32_t* active_seqs, uint32_
             // (0 comm) -> bit-identical max_seq_blks, dsa_scr_cap, max_own_bkt, and BatchGraphKey!
             uint32_t rk_pages[8] = {};
             const uint32_t eff_np = std::min<uint32_t>(np, req_lp);
+            bool bad_slot = false;
             for (uint32_t k = 0u; k < eff_np; k++) {
                 uint32_t gp = ba.tmp_pages_buf[k];
-                if (gp != SCHED_INVALID_SLOT) rk_pages[gp % kv_world]++;
+                if (gp == SCHED_INVALID_SLOT) {
+                    if (k < committed_lp) { bad_slot = true; break; }
+                    continue;
+                }
+                rk_pages[gp % kv_world]++;
+            }
+            if (bad_slot) {
+                std::fprintf(stderr,
+                             "[kimi_fast r%u] exec_batched_forward_v8: invalid page slot for sid=%u (committed_lp=%u)\n",
+                             cfg.rank, sid, committed_lp);
+                prep_rc = KIMI_BATCH_ERR_STATE;
+                break;
             }
             uint32_t peak_rk_pages = 0u;
             const uint32_t seq_tok_cap = seq_dsa ? (rc * KIMI_IDX_KEEP) : inf.committed_pos;
@@ -3181,6 +3636,8 @@ int32_t KimiEngine::exec_batched_forward_v8(const uint32_t* active_seqs, uint32_
                 uint32_t cap_k = (max_own + 1u) * SCHED_PAGE_TOKENS;
                 max_dsa_keys_cap = std::max<uint32_t>(max_dsa_keys_cap, cap_k);
                 max_seq_blks = std::max<uint32_t>(max_seq_blks, max_own + 1u);
+                uint32_t seq_send_k = std::min<uint32_t>(KIMI_IDX_KEEP, peak_rk_pages * SCHED_PAGE_TOKENS + rc);
+                if (seq_send_k > max_dsa_send_k_raw) max_dsa_send_k_raw = seq_send_k;
             }
         }
         uint32_t eff_seq = seq_dsa ? KIMI_IDX_KEEP : (inf.committed_pos + rc);
@@ -3333,6 +3790,11 @@ int32_t KimiEngine::exec_batched_forward_v8(const uint32_t* active_seqs, uint32_
     }
 
     const uint32_t max_blks_bkt = any_seq_needs_dsa ? kimi::dsa_blks_bucket(max_seq_blks) : 0u;
+    const uint32_t batch_dsa_send_k = (any_seq_needs_dsa && sharded_kv && rdma_enabled)
+        ? (sharded_dsa_fast_enabled()
+               ? dsa_send_k_bucket(std::max<uint32_t>(1u, max_dsa_send_k_raw))
+               : KIMI_IDX_KEEP)
+        : KIMI_IDX_KEEP;
     const uint32_t max_eff_bkt = (max_eff_keys <= 128u) ? 128u
         : ((max_eff_keys <= 256u) ? 256u
            : ((max_eff_keys <= 512u) ? 512u
@@ -3359,16 +3821,21 @@ int32_t KimiEngine::exec_batched_forward_v8(const uint32_t* active_seqs, uint32_
     if (prep_rc == KIMI_BATCH_OK && !use_decode_gemv && !ba.ensure_moe_sc()) {
         prep_rc = KIMI_BATCH_ERR_OOM;
     }
-    bool dsa_need_realloc = false;
+    bool     dsa_need_realloc   = false;
+    uint32_t batch_dsa_need_cap = 0u;
     if (any_seq_needs_dsa) {
-        const uint32_t need_dsa_keys_cap = std::max<uint32_t>(
+        batch_dsa_need_cap = std::max<uint32_t>(
             max_dsa_keys_cap, max_blks_bkt * SCHED_PAGE_TOKENS);
-        dsa_need_realloc = ba.needs_dsa_score_scratch_realloc(need_dsa_keys_cap, b_cap);
+        const uint32_t prev_synced_cap  = get_synced_dsa_scr_cap(&ba);
+        const uint32_t prev_synced_rows = get_synced_dsa_scr_rows(&ba);
+        dsa_need_realloc = ba.needs_dsa_score_scratch_realloc(batch_dsa_need_cap, b_cap) ||
+                           (batch_dsa_need_cap > prev_synced_cap) ||
+                           (b_cap > prev_synced_rows);
         if (prep_rc == KIMI_BATCH_OK) {
             if (dsa_need_realloc) {
                 invalidate_batch_decode_graphs();
             }
-            if (!ba.ensure_dsa_score_scratch(need_dsa_keys_cap, b_cap, nullptr, st) ||
+            if (!ba.ensure_dsa_score_scratch(batch_dsa_need_cap, b_cap, nullptr, st) ||
                 ba.dsa_scr_cap < max_blks_bkt * SCHED_PAGE_TOKENS) {
                 prep_rc = KIMI_BATCH_ERR_OOM;
             }
@@ -3557,7 +4024,7 @@ int32_t KimiEngine::exec_batched_forward_v8(const uint32_t* active_seqs, uint32_
 
                 const CtxV6BatchSeqMlaDesc*      d_md = ba.d_batch_mla_descs + uint64_t(mla_idx) * SCHED_MAX_SEQS;
                 const CtxV6BatchDsaSeqDesc*      d_dd = ba.d_batch_dsa_descs + uint64_t(mla_idx) * SCHED_MAX_SEQS;
-                const CtxV6BatchGatheredSeqDesc* d_gd = ba.d_batch_gath_descs + uint64_t(mla_idx) * SCHED_MAX_SEQS;
+                CtxV6BatchGatheredSeqDesc*       d_gd = ba.d_batch_gath_descs + uint64_t(mla_idx) * SCHED_MAX_SEQS;
 
                 if (!sharded_kv || !rdma_enabled) {
                     if (layer_has_dsa) {
@@ -3594,13 +4061,13 @@ int32_t KimiEngine::exec_batched_forward_v8(const uint32_t* active_seqs, uint32_
                         }
                         for (uint32_t r0 = 0u; r0 < B_grid; r0 += CTX_V6_MAX_TREE_M) {
                             uint32_t rw = std::min<uint32_t>(CTX_V6_MAX_TREE_M, B_grid - r0);
-                            launch_comm_v5_dsa_topk_allgather(
+                            launch_comm_v5_dsa_topk_allgather_capped(
                                 comm_mem,
                                 ba.dsa_loc_scores + uint64_t(r0) * KIMI_IDX_KEEP,
                                 ba.dsa_loc_pos    + uint64_t(r0) * KIMI_IDX_KEEP,
                                 ba.dsa_loc_slots  + uint64_t(r0) * KIMI_IDX_KEEP,
                                 ba.dsa_loc_counts + r0,
-                                rw, KIMI_IDX_KEEP,
+                                rw, KIMI_IDX_KEEP, batch_dsa_send_k,
                                 ba.dsa_rk_scores  + uint64_t(r0) * kv_world * KIMI_IDX_KEEP,
                                 ba.dsa_rk_pos     + uint64_t(r0) * kv_world * KIMI_IDX_KEEP,
                                 ba.dsa_rk_slots   + uint64_t(r0) * kv_world * KIMI_IDX_KEEP,
@@ -3643,6 +4110,41 @@ int32_t KimiEngine::exec_batched_forward_v8(const uint32_t* active_seqs, uint32_
                         } else {
                             uint32_t s0 = 0u;
                             while (s0 < S) {
+                                const uint32_t seq_rc = batch.seqs[s0].row_count;
+                                if (seq_rc > CTX_V6_MAX_TREE_M) {
+                                    // Sub-slice >16-row prefill sequence in 16-row UU waves (matches engine_prefill.cu:834-858).
+                                    const uint32_t seq_rs = batch.seqs[s0].row_start;
+                                    for (uint32_t r_sub = 0u; r_sub < seq_rc; r_sub += CTX_V6_MAX_TREE_M) {
+                                        const uint32_t sm  = std::min<uint32_t>(CTX_V6_MAX_TREE_M, seq_rc - r_sub);
+                                        const uint32_t gr0 = seq_rs + r_sub;
+                                        const uint32_t slice_comm_upper = sm * std::min<uint32_t>(KIMI_IDX_KEEP, seq_prev_pos[s0]);
+                                        const uint32_t upper_k = std::min<uint32_t>(
+                                            slice_comm_upper, std::max<uint32_t>(peak_batch_own_toks, 1u));
+                                        launch_uu_and_compact_kv(
+                                            mla_base, page_stride, max_local_kv_pages,
+                                            gr0, sm, gr0,
+                                            layer_has_dsa ? (ba.dsa_glb_slots + uint64_t(gr0) * KIMI_IDX_KEEP) : nullptr,
+                                            layer_has_dsa ? (ba.dsa_glb_counts + gr0) : nullptr,
+                                            ba.d_kda_st, upper_k, false, ba.gathered_kv,
+                                            st, nullptr);
+                                        patch_batch_gath_subslice_kernel<<<1, 32, 0, st>>>(
+                                            d_gd + s0,
+                                            ba.uu_remap_slots + uint64_t(gr0) * KIMI_IDX_KEEP,
+                                            ba.uu_row_out_cnts + gr0,
+                                            sm, seq_rc);
+                                        KimiFastStatus gst = ctx_v6_mla_attend_gathered_batched(
+                                                d_gd, ba.d_row_seq_map + gr0, S, sm, KIMI_IDX_KEEP,
+                                                &mla_scratch,
+                                                ba.mla_q_abs + uint64_t(gr0) * 16ull * 512ull,
+                                                ba.mla_q_pe  + uint64_t(gr0) * 16ull * 64ull,
+                                                ba.mla_out   + uint64_t(gr0) * 16ull * 512ull, st);
+                                        if (gst != KIMI_FAST_OK) {
+                                            return fail_body("mla_attend_gathered_pf_subslice", l, int32_t(gst));
+                                        }
+                                    }
+                                    s0++;
+                                    continue;
+                                }
                                 uint32_t r0 = batch.seqs[s0].row_start;
                                 uint32_t s1 = s0;
                                 uint32_t rw = 0u;
@@ -4000,10 +4502,14 @@ int32_t KimiEngine::exec_batched_forward_v8(const uint32_t* active_seqs, uint32_
         key.sharded_mode = (sharded_kv && rdma_enabled)
             ? (1u | (opt_compact_kv_ag ? 2u : 0u) | (opt_union_kv_ag ? 4u : 0u)) : 0u;
         key.max_blks_bkt = max_blks_bkt;
-        key.max_eff_bkt  = (sharded_kv && rdma_enabled) ? 0u : max_eff_bkt;
+        key.max_eff_bkt  = (sharded_kv && rdma_enabled) ? (any_seq_needs_dsa ? batch_dsa_send_k : 0u) : max_eff_bkt;
         key.max_own_bkt  = max_own_bkt;
-        key.dsa_scr_cap  = any_seq_needs_dsa ? ba.dsa_scr_cap : 0u;
-        key.dsa_scr_rows = any_seq_needs_dsa ? ba.dsa_scr_rows : 0u;
+        const uint32_t eff_synced_cap  = any_seq_needs_dsa
+            ? std::max<uint32_t>(get_synced_dsa_scr_cap(&ba), aligned_dsa_scr_cap(batch_dsa_need_cap)) : 0u;
+        const uint32_t eff_synced_rows = any_seq_needs_dsa
+            ? std::max<uint32_t>(get_synced_dsa_scr_rows(&ba), aligned_dsa_scr_rows(b_cap)) : 0u;
+        key.dsa_scr_cap  = eff_synced_cap;
+        key.dsa_scr_rows = eff_synced_rows;
         key.flags_bits   = (opt_kda_splitv ? 1u : 0u) |
                            (opt_rtr_overlap ? 2u : 0u) |
                            (opt_batch_bucket_b ? 4u : 0u) |
@@ -4040,12 +4546,25 @@ int32_t KimiEngine::exec_batched_forward_v8(const uint32_t* active_seqs, uint32_
     if (has_ctrl && det_plan_sync) {
         int32_t drc = run_plan_digest(prep_rc);
         if (drc != KIMI_BATCH_OK || prep_rc != KIMI_BATCH_OK) {
+            if (any_seq_needs_dsa) {
+                invalidate_batch_decode_graphs();
+                reset_synced_dsa_scr(&ba);
+            }
             if (has_cold_entry && cold_entry.exec) cudaGraphExecDestroy(cold_entry.exec);
             return (drc != KIMI_BATCH_OK) ? drc : prep_rc;
         }
+        if (any_seq_needs_dsa && dsa_need_realloc) {
+            note_synced_dsa_scr(&ba, batch_dsa_need_cap, b_cap);
+        }
     } else if (prep_rc != KIMI_BATCH_OK) {
+        if (any_seq_needs_dsa && dsa_need_realloc) {
+            invalidate_batch_decode_graphs();
+            reset_synced_dsa_scr(&ba);
+        }
         if (has_cold_entry && cold_entry.exec) cudaGraphExecDestroy(cold_entry.exec);
         return fail_fast_closed(prep_rc);
+    } else if (any_seq_needs_dsa && dsa_need_realloc) {
+        note_synced_dsa_scr(&ba, batch_dsa_need_cap, b_cap);
     }
 
     if (graph_eligible) {

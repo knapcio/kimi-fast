@@ -69,11 +69,12 @@ struct alignas(128) ExpandKvSmem {
 
 __global__ __launch_bounds__(128, 4)
 void mla_expand_kv_tile256_tc_kernel(
-    const __nv_bfloat16* __restrict__ kv_cache,     // [kv_len, 576]
+    const __nv_bfloat16* __restrict__ kv_cache,     // [kv_len, 576] or compact [num_active_keys, 576]
     const __nv_bfloat16* __restrict__ kv_b_bf16,    // [16, wuk_stride_rows, 512]
     const __nv_bfloat162* __restrict__ wuv_packed,  // nullable; [16, 256, 128] when wuk_stride_rows==128
     uint32_t wuk_stride_rows,
     const uint32_t* __restrict__ active_keys,       // nullable
+    uint32_t kv_is_compact_active,                  // 1 => kv_cache[t_base + tl] directly
     uint32_t t_base,
     uint32_t t_count,                               // <= 256
     uint32_t h_base,
@@ -113,7 +114,7 @@ void mla_expand_kv_tile256_tc_kernel(
             uint32_t tl  = t0 + r;
             uint4 v = make_uint4(0u, 0u, 0u, 0u);
             if (tl < t_count) {
-                uint32_t kpos = active_keys ? active_keys[t_base + tl] : (t_base + tl);
+                uint32_t kpos = (active_keys && !kv_is_compact_active) ? active_keys[t_base + tl] : (t_base + tl);
                 v = *reinterpret_cast<const uint4*>(
                     kv_cache + uint64_t(kpos) * MLA_V7_KV_STRIDE + MLA_V7_KV_LATENT + seg * 8u);
             }
@@ -137,7 +138,7 @@ void mla_expand_kv_tile256_tc_kernel(
 
             uint32_t tl = t0 + r;
             if (tl < t_count) {
-                uint32_t kpos = active_keys ? active_keys[t_base + tl] : (t_base + tl);
+                uint32_t kpos = (active_keys && !kv_is_compact_active) ? active_keys[t_base + tl] : (t_base + tl);
                 kimi::cp_async16(&sm.c_tile[st][r][dst_seg * 8u],
                                  kv_cache + uint64_t(kpos) * MLA_V7_KV_STRIDE + l_off + seg * 8u);
             } else {
@@ -785,10 +786,12 @@ bool launch_flash_mla_unabsorbed_v7(
     cudaStream_t stream,
     const uint64_t* active_key_mask,
     uint32_t wuk_stride_rows,
-    const __nv_bfloat162* wuv_packed)
+    const __nv_bfloat162* wuv_packed,
+    bool kv_is_compact_active)
 {
     if (M == 0u || !q_b_out || !kv_cache || !kv_b_bf16) return false;
     if (wuk_stride_rows != 256u && !(wuk_stride_rows == 128u && wuv_packed != nullptr)) return false;
+    if (kv_is_compact_active && !active_keys) return false;
     if (!active_keys && kv_len == 0u) return false;
     if (M > sc.max_m) return false;
     if (!ensure_flash_mla_smem()) return false;
@@ -835,7 +838,7 @@ bool launch_flash_mla_unabsorbed_v7(
             // 1. Expand 256-key tile into <= 2.0 MiB L2-resident (exp_k, exp_v, exp_kr)
             mla_expand_kv_tile256_tc_kernel<<<dim3(16u, cur_h), 128, 0, stream>>>(
                 kv_cache, kv_b_bf16, wuv_packed, wuk_stride_rows,
-                active_keys, t_base, t_count,
+                active_keys, kv_is_compact_active ? 1u : 0u, t_base, t_count,
                 h_base, cur_h, sc.d_exp_k, sc.d_exp_v, sc.d_exp_kr);
             if (cudaGetLastError() != cudaSuccess) return false;
 

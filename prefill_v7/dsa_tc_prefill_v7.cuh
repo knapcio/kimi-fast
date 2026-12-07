@@ -98,6 +98,11 @@ bool launch_dsa_tc_score_exhaustive_v7(
 
 // 3. Complete Query-Block (B_q=64) Certified Lossless Page Pruning + TC Scoring + Exact Top-K!
 //    Guarantees 0/keep_k index diff vs exhaustive scoring while pruning dead pages before TC compute!
+//    Optional `page_lps` ([ceil(kv_len / 256)], strictly ascending logical page IDs):
+//      - When nullptr (default): key index k in [0..kv_len-1] is its own global logical position.
+//      - When non-null: k_idx holds locally-packed owned 256-token pages (only the last local page
+//        may be partial), where local key (pg << 8) + off maps to global position
+//        (page_lps[pg] << 8) + off for BOTH exact causal masking and output out_topk_pos!
 bool launch_dsa_tc_pruned_topk_v7(
     const __nv_bfloat16* q_idx,         // [M, 32, 128] BF16
     const float* head_w,                // [M, 32] FP32
@@ -112,6 +117,27 @@ bool launch_dsa_tc_pruned_topk_v7(
     float* out_topk_scores,             // [M, keep_k]
     DsaTcScratch& sc,
     DsaPruneStats* out_stats_host = nullptr,
+    cudaStream_t stream = nullptr,
+    const uint32_t* page_lps = nullptr);
+
+// Packed 8-byte (score, global_pos) pair for pipelined multi-rank Top-K AllGather & merge
+struct alignas(8) DsaScorePosV7 {
+    float    score;
+    uint32_t pos;
+};
+static_assert(sizeof(DsaScorePosV7) == 8u, "DsaScorePosV7 must be exactly 8 bytes");
+
+// 4. Batched Multi-Rank Exact Top-2048 Bitonic Merge (handles arbitrary M, num_ranks >= 1, keep_k <= 2048)
+//    Input `rank_pairs` is rank-major [num_ranks, M, keep_k], where each rank's [keep_k] row is
+//    already sorted by (score DESC, pos ASC) with (-FLT_MAX, 0xFFFFFFFFu) sentinel padding.
+//    Produces exact global Top-K sorted by (score DESC, pos ASC) matching dsa_tc_pruned_topk_v7!
+bool launch_dsa_merge_ranks_topk_v7(
+    const DsaScorePosV7* rank_pairs,    // [num_ranks, M, keep_k]
+    uint32_t num_ranks,
+    uint32_t M,
+    uint32_t keep_k,                    // <= DSA_V7_KEEP (2048)
+    uint32_t* out_pos,                  // [M, keep_k]
+    float* out_scores = nullptr,        // optional [M, keep_k]
     cudaStream_t stream = nullptr);
 
 }  // namespace kimi_v7

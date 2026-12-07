@@ -993,6 +993,50 @@ int main(int argc, char** argv) {
         std::printf("  [PASS] Lossless verifier accepted depth-5 adaptive chain cleanly (n_acc=%u, bonus=%u)\n",
                     n_acc, bonus);
 
+        // Verify Confidence-Gated 2-Pass GPU SpecTree merge (ran_beam2 == 2):
+        // Branch 0 (rows 0..6) = Pass 1; Branch 1 (rows 8..13) = Pass 2 conditioned on top1_d1_tok = 100!
+        std::vector<uint32_t> h_sids2(14u * 256u);
+        std::vector<float>    h_svals2(14u * 256u);
+        std::vector<float>    h_bc2(14u, 0.35f);
+        std::copy(h_sids.begin(), h_sids.end(), h_sids2.begin());
+        std::copy(h_svals.begin(), h_svals.end(), h_svals2.begin());
+        for (uint32_t s = 1u; s < 7u; s++) {
+            uint32_t row = 7u + s;
+            h_sids2[row * 256u + 0u]  = 5000u + s * 10u;  // Distinct Pass-2 conditioned tokens!
+            h_svals2[row * 256u + 0u] = 5.5f;
+            h_sids2[row * 256u + 1u]  = 5001u + s * 10u;
+            h_svals2[row * 256u + 1u] = 2.0f;
+            for (uint32_t k = 2u; k < 256u; k++) {
+                h_sids2[row * 256u + k]  = 6000u + s * 300u + k;
+                h_svals2[row * 256u + k] = 0.1f - 0.01f * float(k);
+            }
+        }
+        uint32_t* d_sids2 = nullptr; float* d_svals2 = nullptr; float* d_bc2 = nullptr;
+        cudaMalloc(&d_sids2, h_sids2.size() * 4ull);
+        cudaMalloc(&d_svals2, h_svals2.size() * 4ull);
+        cudaMalloc(&d_bc2, 14u * 4ull);
+        cudaMemcpy(d_sids2, h_sids2.data(), h_sids2.size() * 4ull, cudaMemcpyHostToDevice);
+        cudaMemcpy(d_svals2, h_svals2.data(), h_svals2.size() * 4ull, cudaMemcpyHostToDevice);
+        cudaMemcpy(d_bc2, h_bc2.data(), 14u * 4ull, cudaMemcpyHostToDevice);
+
+        kimi::dspark::GpuTreeBuildParams gp2 = gp;
+        gp2.adaptive = 1u;
+        gp2.ran_beam2 = 2u;
+        gp2.num_forks = 1u;
+        gp2.beam_forks[0] = 100u;  // Pass-1 depth-1 top-1 token
+        kimi::dspark::launch_dspark_build_spectree_gpu(gp2, d_sids2, d_svals2, d_z1, d_z2, d_zc, d_bc2, d_tr, 0);
+        DSparkDraftTree tr_g2p{};
+        cudaMemcpy(&tr_g2p, d_tr, sizeof(tr_g2p), cudaMemcpyDeviceToHost);
+        if (tr_g2p.num_nodes != 6u || tr_g2p.beam_passes_used != 2u ||
+            tr_g2p.tokens[1] != 100u || tr_g2p.tokens[2] != 5010u || tr_g2p.tokens[3] != 5020u) {
+            std::fprintf(stderr, "FAIL: Gated 2-Pass merge mismatch (nodes=%u passes=%u t1=%u t2=%u t3=%u)\n",
+                         tr_g2p.num_nodes, tr_g2p.beam_passes_used, tr_g2p.tokens[1], tr_g2p.tokens[2], tr_g2p.tokens[3]);
+            return 1;
+        }
+        std::printf("  [PASS] Gated 2-Pass GPU SpecTree merge cleanly combined Pass-1 d1=%u + Pass-2 d2..5=[%u,%u,%u,%u]\n",
+                    tr_g2p.tokens[1], tr_g2p.tokens[2], tr_g2p.tokens[3], tr_g2p.tokens[4], tr_g2p.tokens[5]);
+        cudaFree(d_sids2); cudaFree(d_svals2); cudaFree(d_bc2);
+
         cudaFree(d_sids); cudaFree(d_svals); cudaFree(d_bc);
         cudaFree(d_z1); cudaFree(d_z2); cudaFree(d_zc); cudaFree(d_tr);
     }

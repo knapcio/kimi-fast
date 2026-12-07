@@ -56,6 +56,9 @@ void free_flash_mla_v7_scratch(FlashMlaV7Scratch& sc);
 //                    Bit (k & 63) of word (k >> 6) = 1 iff query q selected active_keys[k] in its Top-K.
 //                    If nullptr when active_keys != nullptr, every active_key with pos <= q_pos is eligible.
 //                    Queries with 0 eligible causal/member keys always emit canonical zero outputs!
+//   kv_is_compact_active: if true (requires active_keys != nullptr), kv_cache is stored compactly
+//                    as [num_active_keys, 576] BF16 in exact active_keys[0..num_active_keys-1] order
+//                    (tile expander reads kv_cache[k] directly while causal mask compares active_keys[k] <= q_pos).
 // Outputs:
 //   out_bf16:        [M, 2048] BF16 (nullable if only quantizing)
 //   out_q/out_s:     optional MXFP8 [M, 2048] / [M, 64]
@@ -76,6 +79,7 @@ bool launch_flash_mla_unabsorbed_v7(
     cudaStream_t stream,
     const uint64_t* active_key_mask = nullptr,
     uint32_t wuk_stride_rows = 256u,
-    const __nv_bfloat162* wuv_packed = nullptr);
+    const __nv_bfloat162* wuv_packed = nullptr,
+    bool kv_is_compact_active = false);
 
 }  // namespace kimi_v7

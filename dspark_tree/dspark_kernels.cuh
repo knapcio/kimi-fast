@@ -72,7 +72,8 @@ void launch_dspark_rmsnorm_quant(
     uint8_t* out_s,
     uint32_t M,
     uint32_t D,
-    cudaStream_t stream);
+    cudaStream_t stream,
+    const uint32_t* M_dev = nullptr);
 
 // 5. Blackwell sm_121a L1-tiled MXFP8 m16n8k32 GEMV (M = 1..16, up to 3 fused segments!)
 void launch_dspark_mxfp8_gemv(
@@ -82,7 +83,8 @@ void launch_dspark_mxfp8_gemv(
     uint32_t num_segs,
     uint32_t M,
     uint32_t K,
-    cudaStream_t stream);
+    cudaStream_t stream,
+    const uint32_t* M_dev = nullptr);
 
 // 5b. Strided-K L1-MXFP8 GEMV for incremental w_fc tap slices (K_slice = 7168, K_full = 35840).
 //     mode == 0: acc_f32 = sum; mode == 1: acc_f32 += sum; mode == 2: out_bf16 = bf16(acc_f32 + sum).
@@ -135,7 +137,8 @@ void launch_dspark_qk_norm_rope(
     uint32_t cache_cap,
     cudaStream_t stream,
     uint32_t pos_base = 0u,
-    const uint32_t* pos_base_dev = nullptr);
+    const uint32_t* pos_base_dev = nullptr,
+    const uint32_t* M_dev = nullptr);
 
 // 8. Fused Causal Sliding-Window GQA (head_dim=64, window=2048) + output MXFP8 act_quant
 //    Supports num_branches >= 1 (branch_len = 7): each branch attends to committed context KV
@@ -232,7 +235,7 @@ struct DSparkGraphState {
     uint32_t kv_len;
     uint32_t ctx_pos0;
     uint32_t kv_min_pos;
-    uint32_t _pad0;
+    uint32_t num_new_taps;
     uint32_t blk_toks[DSPARK_MAX_TREE_NODES];
     uint32_t blk_pos[DSPARK_MAX_TREE_NODES];
     GpuTreeBuildParams tree_params;

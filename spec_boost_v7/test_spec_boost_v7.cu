@@ -707,6 +707,134 @@ static void test_online_ttt_gpu_and_real_dspark() {
     std::printf("  Topic-shift rollback detector: rollbacks %u -> %u (PASS!)\n", rb_before, adv.rollbacks);
     CHECK_TRUE(adv.rollbacks > rb_before, "expected automatic topic-shift rollback to trigger");
 
+    // Verify TP6 Bit-Exact Determinism: two independent TTT instances fed identical verified batches
+    // (20 adaptation steps + 8 topic-shift steps triggering rollback!) MUST produce bit-identical
+    // adapter weights (A, B_m, B_h), AdamW moments (m1, m2), bigram table, rollback counts, and logits!
+    {
+        DSparkOnlineTttCtx* det0 = nullptr;
+        DSparkOnlineTttCtx* det1 = nullptr;
+        CHECK_TRUE(dspark_online_ttt_init(&tcfg, DSPARK_VOCAB, &det0) == KIMI_FAST_OK, "det0 init failed");
+        CHECK_TRUE(dspark_online_ttt_init(&tcfg, DSPARK_VOCAB, &det1) == KIMI_FAST_OK, "det1 init failed");
+        for (uint32_t step = 0u; step < 28u; ++step) {
+            for (uint32_t n = 0u; n < N_step; ++n) {
+                uint32_t p = (step < 20u) ? ((step * N_step + n) % NUM_PROTOS) : (n % NUM_PROTOS);
+                std::memcpy(&step_h[size_t(n) * DSPARK_HIDDEN], &h_protos[size_t(p) * DSPARK_HIDDEN],
+                            DSPARK_HIDDEN * sizeof(__nv_bfloat16));
+                std::memcpy(&step_ids[size_t(n) * DSPARK_SHORTLIST_K], &proto_short_ids[size_t(p) * DSPARK_SHORTLIST_K],
+                            DSPARK_SHORTLIST_K * sizeof(uint32_t));
+                std::memcpy(&step_vals[size_t(n) * DSPARK_SHORTLIST_K], &proto_base_vals[size_t(p) * DSPARK_SHORTLIST_K],
+                            DSPARK_SHORTLIST_K * sizeof(float));
+                step_prev[n] = proto_prev_tok[p];
+                step_tgt[n]  = (step < 20u) ? proto_tgt_tok[p] : proto_short_ids[size_t(p) * DSPARK_SHORTLIST_K + 0u];
+            }
+            CHECK_CUDA(cudaMemcpyAsync(d_h, step_h.data(), step_h.size() * sizeof(__nv_bfloat16),
+                                       cudaMemcpyHostToDevice, main_stream));
+            CHECK_CUDA(cudaMemcpyAsync(d_ids, step_ids.data(), step_ids.size() * sizeof(uint32_t),
+                                       cudaMemcpyHostToDevice, main_stream));
+            CHECK_CUDA(cudaMemcpyAsync(d_vals_base, step_vals.data(), step_vals.size() * sizeof(float),
+                                       cudaMemcpyHostToDevice, main_stream));
+            CHECK_TRUE(dspark_online_ttt_update_async(
+                           det0, d_h, d_markov_w2, d_ids, d_vals_base, step_prev, step_tgt, N_step, main_stream) == KIMI_FAST_OK,
+                       "det0 update failed");
+            CHECK_TRUE(dspark_online_ttt_update_async(
+                           det1, d_h, d_markov_w2, d_ids, d_vals_base, step_prev, step_tgt, N_step, main_stream) == KIMI_FAST_OK,
+                       "det1 update failed");
+        }
+        CHECK_TRUE(dspark_online_ttt_sync(det0) == KIMI_FAST_OK, "det0 sync failed");
+        CHECK_TRUE(dspark_online_ttt_sync(det1) == KIMI_FAST_OK, "det1 sync failed");
+
+        DSparkTttCalibAdvice adv0{}, adv1{};
+        dspark_online_ttt_get_advice(det0, &adv0);
+        dspark_online_ttt_get_advice(det1, &adv1);
+        CHECK_TRUE(adv0.rollbacks > 0u, "determinism test must trigger at least one topic-shift rollback");
+        CHECK_TRUE(adv0.rollbacks == adv1.rollbacks, "rollback counts diverged across instances!");
+        CHECK_TRUE(std::memcmp(&adv0.ema_loss_base, &adv1.ema_loss_base, sizeof(float)) == 0,
+                   "ema_loss_base diverged!");
+        CHECK_TRUE(std::memcmp(&adv0.ema_loss_ttt, &adv1.ema_loss_ttt, sizeof(float)) == 0,
+                   "ema_loss_ttt diverged!");
+
+        kimi::spec_boost::TttDebugStateView v0{}, v1{};
+        CHECK_TRUE(kimi::spec_boost::debug_get_ttt_state_view(det0, &v0), "view det0 failed");
+        CHECK_TRUE(kimi::spec_boost::debug_get_ttt_state_view(det1, &v1), "view det1 failed");
+        CHECK_TRUE(v0.rank == v1.rank, "rank mismatch");
+
+        auto check_dev_buf_eq = [](const void* p0, const void* p1, size_t nbytes, const char* label) {
+            std::vector<uint8_t> b0(nbytes), b1(nbytes);
+            CHECK_CUDA(cudaMemcpy(b0.data(), p0, nbytes, cudaMemcpyDeviceToHost));
+            CHECK_CUDA(cudaMemcpy(b1.data(), p1, nbytes, cudaMemcpyDeviceToHost));
+            CHECK_TRUE(std::memcmp(b0.data(), b1.data(), nbytes) == 0, label);
+        };
+        const size_t bytes_a  = size_t(v0.rank) * DSPARK_HIDDEN * sizeof(float);
+        const size_t bytes_bm = size_t(DSPARK_MARKOV_RANK) * v0.rank * sizeof(float);
+        const size_t bytes_bh = size_t(DSPARK_HIDDEN) * v0.rank * sizeof(float);
+        check_dev_buf_eq(v0.d_A,     v1.d_A,     bytes_a,  "d_A diverged across instances!");
+        check_dev_buf_eq(v0.d_A_m1,  v1.d_A_m1,  bytes_a,  "d_A_m1 diverged across instances!");
+        check_dev_buf_eq(v0.d_A_m2,  v1.d_A_m2,  bytes_a,  "d_A_m2 diverged across instances!");
+        check_dev_buf_eq(v0.d_Bm,    v1.d_Bm,    bytes_bm, "d_Bm diverged across instances!");
+        check_dev_buf_eq(v0.d_Bm_m1, v1.d_Bm_m1, bytes_bm, "d_Bm_m1 diverged across instances!");
+        check_dev_buf_eq(v0.d_Bm_m2, v1.d_Bm_m2, bytes_bm, "d_Bm_m2 diverged across instances!");
+        if (v0.d_Bh && v1.d_Bh) {
+            check_dev_buf_eq(v0.d_Bh,    v1.d_Bh,    bytes_bh, "d_Bh diverged across instances!");
+            check_dev_buf_eq(v0.d_Bh_m1, v1.d_Bh_m1, bytes_bh, "d_Bh_m1 diverged across instances!");
+            check_dev_buf_eq(v0.d_Bh_m2, v1.d_Bh_m2, bytes_bh, "d_Bh_m2 diverged across instances!");
+        }
+        check_dev_buf_eq(v0.d_bigram, v1.d_bigram,
+                         size_t(SPEC_BOOST_TTT_BIGRAM_SLOTS) * sizeof(kimi::spec_boost::BigramSlot),
+                         "d_bigram diverged across instances!");
+
+        std::vector<float> out0(DSPARK_SHORTLIST_K), out1(DSPARK_SHORTLIST_K);
+        CHECK_CUDA(cudaMemcpyAsync(d_h, &h_protos[0], DSPARK_HIDDEN * sizeof(__nv_bfloat16),
+                                   cudaMemcpyHostToDevice, main_stream));
+        CHECK_CUDA(cudaMemcpyAsync(d_ids, &proto_short_ids[0], DSPARK_SHORTLIST_K * sizeof(uint32_t),
+                                   cudaMemcpyHostToDevice, main_stream));
+        CHECK_CUDA(cudaMemcpyAsync(d_vals_work, &proto_base_vals[0], DSPARK_SHORTLIST_K * sizeof(float),
+                                   cudaMemcpyHostToDevice, main_stream));
+        CHECK_TRUE(dspark_online_ttt_apply_shortlist(det0, d_h, d_markov_w2, d_ids, d_vals_work, &proto_prev_tok[0], 1u, main_stream) == KIMI_FAST_OK,
+                   "det0 apply failed");
+        CHECK_CUDA(cudaMemcpyAsync(out0.data(), d_vals_work, DSPARK_SHORTLIST_K * sizeof(float),
+                                   cudaMemcpyDeviceToHost, main_stream));
+        CHECK_CUDA(cudaMemcpyAsync(d_vals_work, &proto_base_vals[0], DSPARK_SHORTLIST_K * sizeof(float),
+                                   cudaMemcpyHostToDevice, main_stream));
+        CHECK_TRUE(dspark_online_ttt_apply_shortlist(det1, d_h, d_markov_w2, d_ids, d_vals_work, &proto_prev_tok[0], 1u, main_stream) == KIMI_FAST_OK,
+                   "det1 apply failed");
+        CHECK_CUDA(cudaMemcpyAsync(out1.data(), d_vals_work, DSPARK_SHORTLIST_K * sizeof(float),
+                                   cudaMemcpyDeviceToHost, main_stream));
+        CHECK_CUDA(cudaStreamSynchronize(main_stream));
+        CHECK_TRUE(std::memcmp(out0.data(), out1.data(), DSPARK_SHORTLIST_K * sizeof(float)) == 0,
+                   "TP6 determinism violated: independent TTT instances diverged!");
+
+        // Verify cross-stream apply -> reset (reset_stream) -> immediate async update (update_stream)
+        // using two distinct non-blocking streams produces bit-identical weights vs synced reset.
+        cudaStream_t reset_stream = nullptr;
+        cudaStream_t update_stream = nullptr;
+        CHECK_CUDA(cudaStreamCreateWithFlags(&reset_stream, cudaStreamNonBlocking));
+        CHECK_CUDA(cudaStreamCreateWithFlags(&update_stream, cudaStreamNonBlocking));
+        CHECK_TRUE(dspark_online_ttt_apply_shortlist(det0, d_h, d_markov_w2, d_ids, d_vals_work, &proto_prev_tok[0], 1u, update_stream) == KIMI_FAST_OK,
+                   "det0 pre-reset apply failed");
+        CHECK_TRUE(dspark_online_ttt_reset(det0, reset_stream) == KIMI_FAST_OK, "det0 cross-stream reset failed");
+        CHECK_TRUE(dspark_online_ttt_reset(det1, nullptr) == KIMI_FAST_OK, "det1 reset failed");
+        CHECK_TRUE(dspark_online_ttt_sync(det1) == KIMI_FAST_OK, "det1 post-reset sync failed");
+        CHECK_TRUE(dspark_online_ttt_update_async(
+                       det0, d_h, d_markov_w2, d_ids, d_vals_base, step_prev, step_tgt, 1u, update_stream) == KIMI_FAST_OK,
+                   "det0 post-reset update failed");
+        CHECK_TRUE(dspark_online_ttt_update_async(
+                       det1, d_h, d_markov_w2, d_ids, d_vals_base, step_prev, step_tgt, 1u, update_stream) == KIMI_FAST_OK,
+                   "det1 post-reset update failed");
+        CHECK_CUDA(cudaStreamSynchronize(reset_stream));
+        CHECK_CUDA(cudaStreamSynchronize(update_stream));
+        CHECK_TRUE(dspark_online_ttt_sync(det0) == KIMI_FAST_OK, "det0 post-reset sync failed");
+        CHECK_TRUE(dspark_online_ttt_sync(det1) == KIMI_FAST_OK, "det1 post-reset sync failed");
+        check_dev_buf_eq(v0.d_A,  v1.d_A,  bytes_a,  "post-reset d_A diverged!");
+        check_dev_buf_eq(v0.d_Bm, v1.d_Bm, bytes_bm, "post-reset d_Bm diverged!");
+        CHECK_CUDA(cudaStreamDestroy(reset_stream));
+        CHECK_CUDA(cudaStreamDestroy(update_stream));
+
+        std::printf("  TP6 Bit-Exact TTT Determinism (28 steps, rollbacks=%u): A/Bm/Bh/m1/m2/bigram/logits & cross-stream reset 100%% bit-identical (PASS!)\n",
+                    adv0.rollbacks);
+        dspark_online_ttt_free(det0);
+        dspark_online_ttt_free(det1);
+    }
+
     cudaEventDestroy(ev0);
     cudaEventDestroy(ev1);
     cudaFree(d_h); cudaFree(d_h_out); cudaFree(d_ids); cudaFree(d_vals_base); cudaFree(d_vals_work);

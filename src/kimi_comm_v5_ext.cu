@@ -1011,6 +1011,7 @@ void kimi_comm_v5_dsa_topk_ag_kernel(
     const uint32_t* __restrict__ local_counts,
     uint32_t M,
     uint32_t keep_k,
+    uint32_t send_k,
     float* __restrict__ out_rank_scores,
     uint32_t* __restrict__ out_rank_pos,
     uint32_t* __restrict__ out_rank_slots,
@@ -1018,9 +1019,10 @@ void kimi_comm_v5_dsa_topk_ag_kernel(
     uint32_t slot)
 {
     if (M == 0u || keep_k == 0u) return;
-    const uint32_t tid = threadIdx.x;
-    const uint32_t row_bytes = (keep_k * 12u + 16u) & ~15u;
-    const uint32_t bytes     = M * row_bytes;
+    const uint32_t tid        = threadIdx.x;
+    const uint32_t eff_send_k = (send_k == 0u || send_k > keep_k) ? keep_k : send_k;
+    const uint32_t row_bytes  = (eff_send_k * 12u + 16u) & ~15u;
+    const uint32_t bytes      = M * row_bytes;
     if (bytes > COMM_V5_DECODE_SLOT_BYTES) {
         if (blockIdx.x == 0u && tid == 0u) set_gpu_err(mem, COMM_V5_ERR_GPU_OVERFLOW);
         return;
@@ -1050,18 +1052,18 @@ void kimi_comm_v5_dsa_topk_ag_kernel(
     for (uint32_t r = blockIdx.x; r < M; r += gridDim.x) {
         uint8_t* rp = send_dst + uint64_t(r) * row_bytes;
         float*    ds = reinterpret_cast<float*>(rp);
-        uint32_t* dp = reinterpret_cast<uint32_t*>(rp + uint64_t(keep_k) * 4u);
-        uint32_t* dl = reinterpret_cast<uint32_t*>(rp + uint64_t(keep_k) * 8u);
+        uint32_t* dp = reinterpret_cast<uint32_t*>(rp + uint64_t(eff_send_k) * 4u);
+        uint32_t* dl = reinterpret_cast<uint32_t*>(rp + uint64_t(eff_send_k) * 8u);
         uint32_t  cnt = local_counts[r];
-        if (cnt > keep_k) cnt = keep_k;
+        if (cnt > eff_send_k) cnt = eff_send_k;
         const uint64_t off = uint64_t(r) * keep_k;
-        for (uint32_t i = tid; i < keep_k; i += 256u) {
+        for (uint32_t i = tid; i < eff_send_k; i += 256u) {
             ds[i] = (i < cnt) ? local_scores[off + i] : -1e38f;
             dp[i] = (i < cnt) ? local_pos[off + i]    : 0xFFFFFFFFu;
             dl[i] = (i < cnt) ? local_slots[off + i]  : 0xFFFFFFFFu;
         }
         if (tid == 0u) {
-            *reinterpret_cast<uint32_t*>(rp + uint64_t(keep_k) * 12u) = cnt;
+            *reinterpret_cast<uint32_t*>(rp + uint64_t(eff_send_k) * 12u) = cnt;
         }
     }
 
@@ -1131,11 +1133,11 @@ void kimi_comm_v5_dsa_topk_ag_kernel(
             const uint8_t* base_rk = (rk == mem.rank) ? send_dst : ext_recv_ptr(mem, slot, parity, rk);
             const uint8_t* rp      = base_rk + uint64_t(r) * row_bytes;
             const float*    ss = reinterpret_cast<const float*>(rp);
-            const uint32_t* sp = reinterpret_cast<const uint32_t*>(rp + uint64_t(keep_k) * 4u);
-            const uint32_t* sl = reinterpret_cast<const uint32_t*>(rp + uint64_t(keep_k) * 8u);
-            const uint32_t  cnt = *reinterpret_cast<const uint32_t*>(rp + uint64_t(keep_k) * 12u);
+            const uint32_t* sp = reinterpret_cast<const uint32_t*>(rp + uint64_t(eff_send_k) * 4u);
+            const uint32_t* sl = reinterpret_cast<const uint32_t*>(rp + uint64_t(eff_send_k) * 8u);
+            const uint32_t  cnt = *reinterpret_cast<const uint32_t*>(rp + uint64_t(eff_send_k) * 12u);
             const uint64_t dst_off = (uint64_t(r) * mem.ranks + rk) * keep_k;
-            for (uint32_t i = tid; i < keep_k; i += 256u) {
+            for (uint32_t i = tid; i < eff_send_k; i += 256u) {
                 out_rank_scores[dst_off + i] = ss[i];
                 out_rank_pos[dst_off + i]    = sp[i];
                 out_rank_slots[dst_off + i]  = sl[i];
@@ -1443,6 +1445,31 @@ void launch_comm_v5_mla_partial_allgather(
     }
 }
 
+void launch_comm_v5_dsa_topk_allgather_capped(
+    const CommV5DevMem& mem,
+    const float* d_local_scores,
+    const uint32_t* d_local_pos,
+    const uint32_t* d_local_slots,
+    const uint32_t* d_local_counts,
+    uint32_t M,
+    uint32_t keep_k,
+    uint32_t send_k,
+    float* d_out_rank_scores,
+    uint32_t* d_out_rank_pos,
+    uint32_t* d_out_rank_slots,
+    uint32_t* d_out_rank_counts,
+    uint32_t slot,
+    cudaStream_t stream)
+{
+    if (M == 0u || keep_k == 0u || slot >= COMM_V5_DECODE_SLOTS) return;
+    const uint32_t eff_send_k = (send_k == 0u || send_k > keep_k) ? keep_k : send_k;
+    uint32_t cap  = (mem.max_wait_ctas > 0u && mem.max_wait_ctas < 8u) ? mem.max_wait_ctas : 8u;
+    uint32_t grid = (M > cap) ? cap : M;
+    kimi_comm_v5_dsa_topk_ag_kernel<<<grid, 256, 0, stream>>>(
+        mem, d_local_scores, d_local_pos, d_local_slots, d_local_counts,
+        M, keep_k, eff_send_k, d_out_rank_scores, d_out_rank_pos, d_out_rank_slots, d_out_rank_counts, slot);
+}
+
 void launch_comm_v5_dsa_topk_allgather(
     const CommV5DevMem& mem,
     const float* d_local_scores,
@@ -1458,12 +1485,9 @@ void launch_comm_v5_dsa_topk_allgather(
     uint32_t slot,
     cudaStream_t stream)
 {
-    if (M == 0u || keep_k == 0u || slot >= COMM_V5_DECODE_SLOTS) return;
-    uint32_t cap  = (mem.max_wait_ctas > 0u && mem.max_wait_ctas < 8u) ? mem.max_wait_ctas : 8u;
-    uint32_t grid = (M > cap) ? cap : M;
-    kimi_comm_v5_dsa_topk_ag_kernel<<<grid, 256, 0, stream>>>(
+    launch_comm_v5_dsa_topk_allgather_capped(
         mem, d_local_scores, d_local_pos, d_local_slots, d_local_counts,
-        M, keep_k, d_out_rank_scores, d_out_rank_pos, d_out_rank_slots, d_out_rank_counts, slot);
+        M, keep_k, keep_k, d_out_rank_scores, d_out_rank_pos, d_out_rank_slots, d_out_rank_counts, slot, stream);
 }
 
 void launch_comm_v5_kv_select_allgather_row(
