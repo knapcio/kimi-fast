@@ -8,39 +8,50 @@ A bespoke, standalone C++17 + CUDA (`sm_121a`) + raw `libibverbs` + Rust inferen
 
 ## Results
 
-6× NVIDIA DGX Spark cluster (`v1.0.0`, `pack_v6` `O_DIRECT` VMM boot, `DSpark`, verified **`1M` native context / `2M` exact 6-way sharded BF16 KV** profile), measured with [`knapcio/speedbench`](https://github.com/knapcio/speedbench) (`THINKING ON`, `effort: low`, `T=0`, `max_tokens=160`). Raw scrubbed JSON outputs live in [`results/`](results/); detailed version history and baseline comparisons are in [CHANGELOG.md](CHANGELOG.md) and [docs/benchmarks.md](docs/benchmarks.md).
+6× NVIDIA DGX Spark cluster (`v1.0.0`, `pack_v6` `O_DIRECT` VMM boot, `DSpark`, **`1M` native context / `2M` exact 6-way sharded BF16 KV**), measured with [`knapcio/speedbench`](https://github.com/knapcio/speedbench) (`THINKING ON`, `effort=low`, `T=0`, `max_tokens=160`). Raw JSON outputs live in [`results/`](results/); detailed notes are in [docs/benchmarks.md](docs/benchmarks.md).
 
-**`speedbench quick`** (`c1`, `T=0`, `160` tokens, `effort=low`, 30 prompts + 2 sentinels; decode `tok/s` median / geomean per category — cross-session screen vs archived baselines):
+**Highlights:**
 
-| Build | prose | code | structured | agentic | multilingual | long context | ALL med / geo | ALL TTFT | Guard (`30`) |
-|---|---:|---:|---:|---:|---:|---:|---:|---:|---|
-| Tessera `Wave 7a` (ref) | `16.92` / `17.42` | `19.50` / `19.22` | `21.58` / `21.81` | `21.13` / `21.79` | `17.08` / `16.91` | `16.83` / `16.20` | `18.48` / `18.61` | `679 ms` | — |
-| `kimi-fast` `v0.8.2` | `18.60` / `18.53` | `22.56` / `21.94` | `25.21` / `25.29` | `23.87` / `25.37` | `19.81` / `19.40` | `17.25` / `18.54` | `20.95` / `20.96` | `827 ms` | `30/30` |
-| **`kimi-fast` `v1.0.0`** | **`27.65`** / `27.57` | **`30.09`** / `29.39` | **`34.87`** / `34.80` | **`30.15`** / `32.14` | **`27.58`** / `27.25` | **`21.99`** / `21.71` | **`27.99`** / **`28.43`** | **`502 ms`** | **`30/30`** (`2/2` sent.) |
+- **`speedbench quick` (`C=1`, THINKING ON):** **`27.99 tok/s`** median (`28.43 tok/s` geomean, **`502 ms`** median TTFT, `97.56 ms/step`, `2.789 tok/step`, `30/30` quality guard PASS, `2/2` identical sentinels with `0.056%` drift)
+- **Single-stream decode (`C=1`):** **`31.3 tok/s`** prose (no-think), **`42.4 tok/s`** code
+- **Aggregate decode:** **`35.7 tok/s`** at `C=2`, **`41.2 tok/s`** at `C=4`, **`51.0 tok/s`** at `C=8` (`42.9 tok/s` mixed-prefill load at `C=8`)
+- **Prefill (`2M` sharded BF16 KV):** **`712 tok/s`** (`4K`), **`706 tok/s`** (`8K`), **`660 tok/s`** (`16K`), **`589 tok/s`** (`32K`), **`426 tok/s`** (`64K`)
+- **Cold boot:** **`~13 s`** per-node `O_DIRECT` VMM load (`~17 s` full 6-node cluster ready)
+- **Long context:** **`1M`** context, **`2M`**-token exact BF16 sharded KV pool (`2.5M` opt-in), **`21.9 tok/s`** decode at `143K`
 
-- **`v1.0.0` headline `speedbench quick`:** **`27.99 tok/s`** median (`28.43 tok/s` geomean, **`+51.5%`** median vs Tessera Wave 7a, **`+33.6%`** median vs `v0.8.2`), **`502 ms`** median TTFT, **`97.56 ms/step`**, **`2.789 tok/step`**, **`30/30`** quality guard PASS, **`2/2`** identical sentinels (`0.056%` drift).
-- **Pure `C=1` decode:** **`31.3 tok/s`** prose / **`42.4 tok/s`** code (Fast-30 defaults).
+**`speedbench quick` by category** (`C=1`, `T=0`, `160` tokens, `effort=low`, 30 prompts + 2 sentinels):
 
-**Decode by concurrency** (`v1.0.0`, commit `f59af45`, `1M` context / `2M` exact sharded BF16 KV):
-
-- **Mixed-arrival `speedbench load`** ([`results/kimi_fast_v100_load.json`](results/kimi_fast_v100_load.json), `T=0`, `45 s`/level, `max_tokens=160`, `effort=low`, `42/42` completed, `0` failed, `0` plan-digest mismatches across all 6 ranks): aggregate block throughput (`block_tok_s`) and per-stream median (`tok/s`).
-- **Steady-state concurrent decode** (`BatchDSpark`, `max_tokens=128`, `enable_thinking=False`, no mixed-arrival prefill interleaving): aggregate and mean per-stream `tok/s`.
-
-| Workload (`kimi-fast` `v1.0.0`) | c1 | c2 | c4 | c8 |
+| Category | Prompts | Median (`tok/s`) | Geomean (`tok/s`) | Median TTFT |
 |---|---:|---:|---:|---:|
-| **`speedbench load`** (block / stream med `tok/s`) | **`27.73`** (`30.28` med) | **`24.67`** (`14.04` med) | **`29.22`** (`9.29` med) | **`42.92`** (`7.02` med) |
-| **Steady-state `BatchDSpark`** (agg / mean stream `tok/s`) | — | **`35.69`** (`19.23`/stream) | **`41.22`** (`12.50`/stream) | **`51.00`** (`6.44`/stream) |
+| Prose | 8 | 27.65 | 27.57 | 487 ms |
+| Code | 6 | 30.09 | 29.39 | 502 ms |
+| Structured | 4 | 34.87 | 34.80 | 510 ms |
+| Agentic | 4 | 30.15 | 32.14 | 616 ms |
+| Multilingual | 4 | 27.58 | 27.25 | 491 ms |
+| Long context | 4 | 21.99 | 21.71 | 755 ms |
+| **Overall** | **30** | **27.99** | **28.43** | **502 ms** |
 
-**Prefill & prefix cache (`v1.0.0`, `1M` context / `2M` exact sharded BF16 KV)** (`speedbench longctx`, `T=0`, cold vs cached second-turn TTFT):
+**Concurrency** (`C=1..8`, `1M` context / `2M` exact sharded BF16 KV, `0` failed requests):
 
-| context | prompt tok | cold prefill (`tok/s`) | cold TTFT | cached TTFT | decode cold / cached (`tok/s`) |
+| Concurrency | Steady-State Decode Agg (`tok/s`) | Mixed-Prefill Load Agg (`tok/s`) | Load Per-Stream Med (`tok/s`) |
+|---|---:|---:|---:|
+| `C=1` | — | **27.73** | 30.28 |
+| `C=2` | **35.69** | **24.67** | 14.04 |
+| `C=4` | **41.22** | **29.22** | 9.29 |
+| `C=8` | **51.00** | **42.92** | 7.02 |
+
+*(Steady-state decode: `BatchDSpark`, `max_tokens=128`, `enable_thinking=False`. Mixed-prefill load: [`results/kimi_fast_v100_load.json`](results/kimi_fast_v100_load.json), `speedbench load`, `45 s`/level, `effort=low`, `42/42` ok.)*
+
+**Prefill & prefix cache** (`speedbench longctx`, `T=0`, cold vs cached second-turn TTFT):
+
+| Context | Prompt tok | Cold prefill (`tok/s`) | Cold TTFT | Cached TTFT | Decode (`tok/s`) |
 |---|---:|---:|---:|---:|---:|
-| 4K | 3,873 | **711.9** | 5.44 s | **0.46 s** (`11.8×`) | — |
-| 8K | 8,184 | **705.5** | 11.60 s | **1.00 s** (`11.6×`) | 20.6 / **23.2** |
-| 16K | 18,034 | **659.9** | 27.33 s | **0.94 s** (`29.1×`) | **25.6** / 18.9 |
-| 32K | 35,904 | **588.7** | 60.99 s | **1.00 s** (`61.0×`) | 19.4 / **21.6** |
-| 64K | 71,688 | **426.2** | 168.22 s | **12.88 s** (`13.1×`) | **24.1** / 22.3 |
-| 128K | 143,461 | **227.9** | 629.54 s | — | **21.9** / — |
+| 4K | 3,873 | **711.9** | 5.44 s | **0.46 s** (11.8×) | — |
+| 8K | 8,184 | **705.5** | 11.60 s | **1.00 s** (11.6×) | 20.6 / 23.2 |
+| 16K | 18,034 | **659.9** | 27.33 s | **0.94 s** (29.1×) | 25.6 / 18.9 |
+| 32K | 35,904 | **588.7** | 60.99 s | **1.00 s** (61.0×) | 19.4 / 21.6 |
+| 64K | 71,688 | **426.2** | 168.22 s | **12.88 s** (13.1×) | 24.1 / 22.3 |
+| 128K | 143,461 | **227.9** | 629.54 s | — | **21.9** |
 
 **Boot, memory and quality:**
 
