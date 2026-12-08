@@ -978,13 +978,15 @@ static constexpr uint32_t SU_WORDS_PER_BLK = 1024u;
 __global__ __launch_bounds__(256, 4)
 void su_mark_bitmap_kernel(
     const uint32_t* __restrict__ topk_pos,
-    uint32_t total_entries,
+    uint64_t total_entries,
     uint32_t kv_len,
     uint32_t* __restrict__ word_bitmap)
 {
-    uint32_t idx = blockIdx.x * 256u + threadIdx.x;
-    uint32_t stride = gridDim.x * 256u;
-    for (uint32_t i = idx; i < total_entries; i += stride) {
+    // 64-bit index/stride: M_slab * keep_k can reach or exceed 2^32 entries,
+    // and a 32-bit `i += stride` would wrap and revisit entries.
+    const uint64_t idx = uint64_t(blockIdx.x) * blockDim.x + threadIdx.x;
+    const uint64_t stride = uint64_t(gridDim.x) * blockDim.x;
+    for (uint64_t i = idx; i < total_entries; i += stride) {
         uint32_t pos = topk_pos[i];
         if (pos < kv_len) {
             atomicOr(&word_bitmap[pos >> 5u], 1u << (pos & 31u));
@@ -1315,8 +1317,8 @@ bool launch_build_mla_sparse_union_v7(
         return false;
     }
 
-    uint32_t total_entries = M_slab * keep_k;
-    uint32_t grid_mark = std::min<uint32_t>(512u, (total_entries + 255u) / 256u);
+    const uint64_t total_entries = uint64_t(M_slab) * keep_k;
+    const uint32_t grid_mark = uint32_t(std::min<uint64_t>(512u, (total_entries + 255u) / 256u));
     su_mark_bitmap_kernel<<<grid_mark, 256, 0, stream>>>(d_topk_pos, total_entries, kv_len, sc.d_word_bitmap);
     su_block_popcnt_kernel<<<num_blocks, 256, 0, stream>>>(sc.d_word_bitmap, num_words, sc.d_block_counts);
     su_scan_blocks_kernel<<<1, 256, 0, stream>>>(sc.d_block_counts, num_blocks, sc.d_block_offsets, sc.d_num_active);

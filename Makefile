@@ -60,6 +60,8 @@ KIMI_TEST_URL      ?= http://127.0.0.1:8199
 KIMI_NO_DRAFT_URL  ?=
 GOLDEN_FILE        ?= tests/golden_20.json
 REQUIRE_REGRESSION ?= 0
+# 1 => sched_v7 Test 6 (2M/2.5M tail pages) must run; a low-memory skip fails test-unit.
+REQUIRE_TAIL_PAGES ?= 0
 CHECK_FLAGS        ?=
 SPEEDBENCH_DIR     ?= ../speedbench
 
@@ -165,7 +167,7 @@ test-unit: test-unit-build
 	}; \
 	run_step "build/test_gumbel_golden" ./build/test_gumbel_golden; \
 	run_step "spec_boost_v7/test_spec_boost_v7" env KIMI_DSPARK_DIR="$(DRAFT_DIR)" ./spec_boost_v7/test_spec_boost_v7; \
-	run_step "sched_v7/test_sched_v7" ./sched_v7/test_sched_v7; \
+	run_step "sched_v7/test_sched_v7" ./sched_v7/test_sched_v7 $(if $(filter 1,$(REQUIRE_TAIL_PAGES)),--require-tail-pages,); \
 	run_step "nvme_cache_v8/test_nvme_cache" ./nvme_cache_v8/test_nvme_cache; \
 	if [ -f "$(MODEL_DIR)/dense/exlr8-dense-003.safetensors" ]; then \
 		run_step "ctx_v6/test_ctx_v6" ./ctx_v6/test_ctx_v6 "$(MODEL_DIR)/dense/exlr8-dense-003.safetensors"; \
