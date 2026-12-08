@@ -28,6 +28,132 @@ void launch_extract_gumbel_f64_ids(
     extract_gumbel_f64_ids_kernel<<<1, 16, 0, st>>>(pairs, out_ids, M);
 }
 
+
+// Shared-expert fork + routed MoE (dispatch, FC1, Down) + MoE/shared AllReduce + up_proj + residual for one
+// MoE layer of a decode pass. Called by record_pass (graph capture, optional profiling) and
+// run_dynamic_ctx_v6_pass (prof == nullptr); `rows` is the launch row bound, active rows come from d_state.
+void KimiEngine::record_moe_ffn_tail(const LoadedLayer& L, uint32_t l, cudaStream_t st, uint32_t rows,
+                                     uint32_t max_groups, __nv_bfloat16* prefix_ptr, const void* pf_next_attn,
+                                     uint32_t pf_next_attn_b, ProfileAcc* prof, cudaEvent_t& e_cur) {
+    auto mk = [&](cudaStream_t s) -> cudaEvent_t { return prof ? prof->mark(s) : nullptr; };
+    auto ad = [&](cudaEvent_t a, cudaEvent_t b, ProfileAcc::Bucket bk, bool side = false) {
+        if (prof && a && b) prof->add(a, b, bk, side);
+    };
+    const uint32_t pf_cap = DECODE_L2_PREFETCH_BYTES;
+    // Lever A2: when enabled, overlap shared_k2 + shared_col_reduce_f32 (AUX slot) on stream_side
+    // while MoE + routed-only c_ms + routed_norm + up_proj run on main stream; join right before c_up.
+    const bool use_sh_ov = (tp6_sharded_moe_dense && rdma_enabled &&
+                            opt_decode_split_shared >= 0 && L.shared_gate_k2 != nullptr &&
+                            uint64_t(rows) * KIMI_HIDDEN * 4ull <= COMM_V5_DECODE_SLOT_BYTES);
+    const bool use_ar_routed_fuse = (use_sh_ov &&
+                                     L.moe_tp6_buf.ptr != nullptr && moe_partials != nullptr &&
+                                     rows >= 1u && rows <= 8u);
+
+    // Fork Shared k2 AFTER c_dr so it overlaps 100% inside MoE (33.3 ms >> 7.2 ms) with ZERO c_dr preemption!
+    cudaEventRecord(ev_split, st);
+    cudaStreamWaitEvent(stream_side, ev_split, 0);
+    cudaEvent_t es0 = mk(stream_side);
+    if (L.shared_gate_k2) {
+        launch_shared_k2_mlp(norm_bf16, L.shared_gate_k2, L.shared_up_k2, L.shared_down_k2,
+                             L.shared_scales, shared_bt, shared_out, d_state, rows,
+                             stream_side, shared_part);
+        if (use_sh_ov) {
+            kimi_comm_v5_shared_col_reduce_f32(
+                &comm_mem, shared_out, ms_pack_in_f32, rows, COMM_V5_SLOT_AUX, stream_side);
+        }
+    }
+    cudaEvent_t es1 = mk(stream_side);
+    ad(es0, es1, ProfileAcc::B_OTHER, true);
+    cudaEventRecord(ev_join, stream_side);
+
+    const MoeDecodeWht* moe_wht = moe_dec_wht.get(l);
+    launch_moe_group_dispatch(topk_ids, topk_gates, moe_groups, d_num_groups, d_state, rows, st,
+                              moe_wht, down_lat);
+
+    if (L.moe_tp6_buf.ptr) {
+        launch_moe_tp6_k1p5_fc1_fused(
+            down_lat, static_cast<const uint8_t*>(L.moe_tp6_buf.ptr),
+            moe_groups, d_num_groups, max_groups, down_btab, st, moe_wht);
+        launch_moe_tp6_k1p5_down_quadob(
+            down_btab, static_cast<const uint8_t*>(L.moe_tp6_buf.ptr),
+            moe_groups, d_num_groups, max_groups, moe_accum, st,
+            moe_partials, d_state, rows, topk_ids, use_ar_routed_fuse, moe_wht);
+    } else {
+        cudaMemsetAsync(moe_accum, 0, uint64_t(rows) * KIMI_ROUTED_HIDDEN * 4ull, st);
+    }
+    { cudaEvent_t e_nxt = mk(st); ad(e_cur, e_nxt, ProfileAcc::B_MOE); e_cur = e_nxt; }
+
+    const void* pf_up    = static_cast<const void*>(L.w_up_proj);
+    const uint32_t pf_up_raw_b = (L.up_count ? L.up_count : KIMI_HIDDEN) * KIMI_ROUTED_HIDDEN;
+    const uint32_t pf_up_b     = (pf_up && pf_cap > 0u) ? std::min<uint32_t>(pf_cap, pf_up_raw_b) : 0u;
+
+    if (use_sh_ov) {
+        if (use_ar_routed_fuse) {
+            // Fused topk16 partial reduce + 3584-col FP32 AllReduce + routed RMSNorm + MXFP8 quant!
+            kimi_comm_v5_ar_f32_routed_norm_quant_fused_postwht(
+                &comm_mem, moe_partials, topk_ids, moe_dec_postwht_mask(moe_wht),
+                L.routed_norm, routed_fp8, routed_sc,
+                rows, d_state ? &d_state->active_rows : nullptr,
+                COMM_V5_SLOT_MOE_SHARED_AR, pf_up_b ? pf_up : nullptr, pf_up_b, st);
+            { cudaEvent_t e_nxt = mk(st); ad(e_cur, e_nxt, ProfileAcc::B_COMM_MS); e_cur = e_nxt; }
+        } else {
+            // Routed-only 3584-col FP32 AllReduce (3x smaller payload, no pack_moe_shared_f32!)
+            kimi_comm_v5_ar_f32_plain_fused(
+                &comm_mem, moe_accum, ms_pack_ar_f32, rows * KIMI_ROUTED_HIDDEN,
+                COMM_V5_SLOT_MOE_SHARED_AR, pf_up_b ? pf_up : nullptr, pf_up_b, st);
+            { cudaEvent_t e_nxt = mk(st); ad(e_cur, e_nxt, ProfileAcc::B_COMM_MS); e_cur = e_nxt; }
+            launch_routed_norm_quant(ms_pack_ar_f32, L.routed_norm, routed_fp8, routed_sc, d_state, rows, st);
+        }
+        Fp8Seg up_seg = {L.w_up_proj, L.s_up_proj, up_local, L.up_count};
+        launch_mxfp8_gemv_multi(routed_fp8, routed_sc, &up_seg, 1u, KIMI_ROUTED_HIDDEN, d_state, rows, nullptr, st, weights_v7_repacked);
+        { cudaEvent_t e_nxt = mk(st); ad(e_cur, e_nxt, ProfileAcc::B_UP_PROJ); e_cur = e_nxt; }
+        // Join shared_col_reduce_f32 right before c_up (owner_fuse_mode=2 via split_shared=4)
+        cudaStreamWaitEvent(st, ev_join, 0);
+        launch_comm_v5_up_allgather_add_residual_f32_pf(
+            comm_mem, up_local, L.up_count, ms_pack_in_f32, prefix_ptr, d_state, rows,
+            COMM_V5_SLOT_UP_AG, st, 4, pf_next_attn_b ? pf_next_attn : nullptr, pf_next_attn_b);
+        { cudaEvent_t e_nxt = mk(st); ad(e_cur, e_nxt, ProfileAcc::B_COMM_UP); e_cur = e_nxt; }
+    } else {
+        // Pure-FP32 combined [moe(3584) || shared(7168)] fused 1-kernel AllReduce!
+        cudaStreamWaitEvent(st, ev_join, 0);
+        launch_pack_moe_shared_f32(moe_accum, L.shared_gate_k2 ? shared_out : nullptr,
+                                   ms_pack_in_f32, d_state, rows, st);
+        { cudaEvent_t e_nxt = mk(st); ad(e_cur, e_nxt, ProfileAcc::B_OTHER); e_cur = e_nxt; }
+        const float* ms_full = ms_pack_in_f32;
+        if (rdma_enabled) {
+            if (tp6_sharded_moe_dense && opt_decode_split_shared != 0) {
+                kimi_comm_v5_ar_f32_owner_fused(&comm_mem, ms_pack_in_f32, ms_pack_ar_f32,
+                                                rows * KIMI_MOE_SHARED_COLS, COMM_V5_SLOT_MOE_SHARED_AR,
+                                                pf_up_b ? pf_up : nullptr, pf_up_b, st);
+            } else {
+                kimi_comm_v5_ar_f32_fused(&comm_mem, ms_pack_in_f32, ms_pack_ar_f32,
+                                          rows * KIMI_MOE_SHARED_COLS, COMM_V5_SLOT_MOE_SHARED_AR,
+                                          pf_up_b ? pf_up : nullptr, pf_up_b, st);
+            }
+            ms_full = ms_pack_ar_f32;
+        }
+        { cudaEvent_t e_nxt = mk(st); ad(e_cur, e_nxt, ProfileAcc::B_COMM_MS); e_cur = e_nxt; }
+        launch_routed_norm_quant_packed_f32(ms_full, L.routed_norm, routed_fp8, routed_sc, d_state, rows, st);
+
+        if (tp6_sharded_moe_dense) {
+            Fp8Seg up_seg = {L.w_up_proj, L.s_up_proj, up_local, L.up_count};
+            launch_mxfp8_gemv_multi(routed_fp8, routed_sc, &up_seg, 1u, KIMI_ROUTED_HIDDEN, d_state, rows, nullptr, st, weights_v7_repacked);
+            { cudaEvent_t e_nxt = mk(st); ad(e_cur, e_nxt, ProfileAcc::B_UP_PROJ); e_cur = e_nxt; }
+            launch_comm_v5_up_allgather_add_residual_f32_pf(
+                comm_mem, up_local, L.up_count, ms_full, prefix_ptr, d_state, rows,
+                COMM_V5_SLOT_UP_AG, st, opt_decode_split_shared,
+                pf_next_attn_b ? pf_next_attn : nullptr, pf_next_attn_b);
+            { cudaEvent_t e_nxt = mk(st); ad(e_cur, e_nxt, ProfileAcc::B_COMM_UP); e_cur = e_nxt; }
+        } else {
+            Fp8Seg up_seg = {L.w_up_proj, L.s_up_proj, proj_out, KIMI_HIDDEN};
+            launch_mxfp8_gemv_multi(routed_fp8, routed_sc, &up_seg, 1u, KIMI_ROUTED_HIDDEN, d_state, rows, nullptr, st, weights_v7_repacked);
+            { cudaEvent_t e_nxt = mk(st); ad(e_cur, e_nxt, ProfileAcc::B_UP_PROJ); e_cur = e_nxt; }
+            launch_add_routed_shared_residual_f32(prefix_ptr, proj_out, ms_full, d_state, rows, st);
+            { cudaEvent_t e_nxt = mk(st); ad(e_cur, e_nxt, ProfileAcc::B_OTHER); e_cur = e_nxt; }
+        }
+    }
+}
+
 // Record exact 93-layer forward pass into a static CUDA Graph (kv_len + M <= 2048)!
 // Uses comm_v5 split-phase 0-SM decode RDMA + coalesced W_uv MLA (331x faster) + DSA key staging!
 void KimiEngine::record_pass(cudaStream_t st, uint32_t max_m, uint32_t max_groups,
@@ -253,115 +379,7 @@ void KimiEngine::record_pass(cudaStream_t st, uint32_t max_m, uint32_t max_group
                 { cudaEvent_t e_nxt = mk(st); ad(e_cur, e_nxt, ProfileAcc::B_RTR_DOWN); e_cur = e_nxt; }
             }
 
-            // Lever A2: when enabled, overlap shared_k2 + shared_col_reduce_f32 (AUX slot) on stream_side
-            // while MoE + routed-only c_ms + routed_norm + up_proj run on main stream; join right before c_up.
-            const bool use_sh_ov = (tp6_sharded_moe_dense && rdma_enabled &&
-                                    opt_decode_split_shared >= 0 && L.shared_gate_k2 != nullptr &&
-                                    uint64_t(max_m) * KIMI_HIDDEN * 4ull <= COMM_V5_DECODE_SLOT_BYTES);
-            const bool use_ar_routed_fuse = (use_sh_ov &&
-                                             L.moe_tp6_buf.ptr != nullptr && moe_partials != nullptr &&
-                                             max_m >= 1u && max_m <= 8u);
-
-            // Fork Shared k2 AFTER c_dr so it overlaps 100% inside MoE (33.3 ms >> 7.2 ms) with ZERO c_dr preemption!
-            cudaEventRecord(ev_split, st);
-            cudaStreamWaitEvent(stream_side, ev_split, 0);
-            cudaEvent_t es0 = mk(stream_side);
-            if (L.shared_gate_k2) {
-                launch_shared_k2_mlp(norm_bf16, L.shared_gate_k2, L.shared_up_k2, L.shared_down_k2,
-                                     L.shared_scales, shared_bt, shared_out, d_state, max_m,
-                                     stream_side, shared_part);
-                if (use_sh_ov) {
-                    kimi_comm_v5_shared_col_reduce_f32(
-                        &comm_mem, shared_out, ms_pack_in_f32, max_m, COMM_V5_SLOT_AUX, stream_side);
-                }
-            }
-            cudaEvent_t es1 = mk(stream_side);
-            ad(es0, es1, ProfileAcc::B_OTHER, true);
-            cudaEventRecord(ev_join, stream_side);
-
-            launch_moe_group_dispatch(topk_ids, topk_gates, moe_groups, d_num_groups, d_state, max_m, st);
-
-            if (L.moe_tp6_buf.ptr) {
-                launch_moe_tp6_k1p5_fc1_fused(
-                    down_lat, static_cast<const uint8_t*>(L.moe_tp6_buf.ptr),
-                    moe_groups, d_num_groups, max_groups, down_btab, st);
-                launch_moe_tp6_k1p5_down_quadob(
-                    down_btab, static_cast<const uint8_t*>(L.moe_tp6_buf.ptr),
-                    moe_groups, d_num_groups, max_groups, moe_accum, st,
-                    moe_partials, d_state, max_m, topk_ids, use_ar_routed_fuse);
-            } else {
-                cudaMemsetAsync(moe_accum, 0, uint64_t(max_m) * KIMI_ROUTED_HIDDEN * 4ull, st);
-            }
-            { cudaEvent_t e_nxt = mk(st); ad(e_cur, e_nxt, ProfileAcc::B_MOE); e_cur = e_nxt; }
-
-            const void* pf_up    = static_cast<const void*>(L.w_up_proj);
-            const uint32_t pf_up_raw_b = (L.up_count ? L.up_count : KIMI_HIDDEN) * KIMI_ROUTED_HIDDEN;
-            const uint32_t pf_up_b     = (pf_up && pf_cap > 0u) ? std::min<uint32_t>(pf_cap, pf_up_raw_b) : 0u;
-
-            if (use_sh_ov) {
-                if (use_ar_routed_fuse) {
-                    // Fused topk16 partial reduce + 3584-col FP32 AllReduce + routed RMSNorm + MXFP8 quant!
-                    kimi_comm_v5_ar_f32_routed_norm_quant_fused(
-                        &comm_mem, moe_partials, topk_ids, L.routed_norm, routed_fp8, routed_sc,
-                        max_m, d_state ? &d_state->active_rows : nullptr,
-                        COMM_V5_SLOT_MOE_SHARED_AR, pf_up_b ? pf_up : nullptr, pf_up_b, st);
-                    { cudaEvent_t e_nxt = mk(st); ad(e_cur, e_nxt, ProfileAcc::B_COMM_MS); e_cur = e_nxt; }
-                } else {
-                    // Routed-only 3584-col FP32 AllReduce (3x smaller payload, no pack_moe_shared_f32!)
-                    kimi_comm_v5_ar_f32_plain_fused(
-                        &comm_mem, moe_accum, ms_pack_ar_f32, max_m * KIMI_ROUTED_HIDDEN,
-                        COMM_V5_SLOT_MOE_SHARED_AR, pf_up_b ? pf_up : nullptr, pf_up_b, st);
-                    { cudaEvent_t e_nxt = mk(st); ad(e_cur, e_nxt, ProfileAcc::B_COMM_MS); e_cur = e_nxt; }
-                    launch_routed_norm_quant(ms_pack_ar_f32, L.routed_norm, routed_fp8, routed_sc, d_state, max_m, st);
-                }
-                Fp8Seg up_seg = {L.w_up_proj, L.s_up_proj, up_local, L.up_count};
-                launch_mxfp8_gemv_multi(routed_fp8, routed_sc, &up_seg, 1u, KIMI_ROUTED_HIDDEN, d_state, max_m, nullptr, st, weights_v7_repacked);
-                { cudaEvent_t e_nxt = mk(st); ad(e_cur, e_nxt, ProfileAcc::B_UP_PROJ); e_cur = e_nxt; }
-                // Join shared_col_reduce_f32 right before c_up (owner_fuse_mode=2 via split_shared=4)
-                cudaStreamWaitEvent(st, ev_join, 0);
-                launch_comm_v5_up_allgather_add_residual_f32_pf(
-                    comm_mem, up_local, L.up_count, ms_pack_in_f32, prefix_ptr, d_state, max_m,
-                    COMM_V5_SLOT_UP_AG, st, 4, pf_next_attn_b ? pf_next_attn : nullptr, pf_next_attn_b);
-                { cudaEvent_t e_nxt = mk(st); ad(e_cur, e_nxt, ProfileAcc::B_COMM_UP); e_cur = e_nxt; }
-            } else {
-                // Pure-FP32 combined [moe(3584) || shared(7168)] fused 1-kernel AllReduce!
-                cudaStreamWaitEvent(st, ev_join, 0);
-                launch_pack_moe_shared_f32(moe_accum, L.shared_gate_k2 ? shared_out : nullptr,
-                                           ms_pack_in_f32, d_state, max_m, st);
-                { cudaEvent_t e_nxt = mk(st); ad(e_cur, e_nxt, ProfileAcc::B_OTHER); e_cur = e_nxt; }
-                const float* ms_full = ms_pack_in_f32;
-                if (rdma_enabled) {
-                    if (tp6_sharded_moe_dense && opt_decode_split_shared != 0) {
-                        kimi_comm_v5_ar_f32_owner_fused(&comm_mem, ms_pack_in_f32, ms_pack_ar_f32,
-                                                        max_m * KIMI_MOE_SHARED_COLS, COMM_V5_SLOT_MOE_SHARED_AR,
-                                                        pf_up_b ? pf_up : nullptr, pf_up_b, st);
-                    } else {
-                        kimi_comm_v5_ar_f32_fused(&comm_mem, ms_pack_in_f32, ms_pack_ar_f32,
-                                                  max_m * KIMI_MOE_SHARED_COLS, COMM_V5_SLOT_MOE_SHARED_AR,
-                                                  pf_up_b ? pf_up : nullptr, pf_up_b, st);
-                    }
-                    ms_full = ms_pack_ar_f32;
-                }
-                { cudaEvent_t e_nxt = mk(st); ad(e_cur, e_nxt, ProfileAcc::B_COMM_MS); e_cur = e_nxt; }
-                launch_routed_norm_quant_packed_f32(ms_full, L.routed_norm, routed_fp8, routed_sc, d_state, max_m, st);
-
-                if (tp6_sharded_moe_dense) {
-                    Fp8Seg up_seg = {L.w_up_proj, L.s_up_proj, up_local, L.up_count};
-                    launch_mxfp8_gemv_multi(routed_fp8, routed_sc, &up_seg, 1u, KIMI_ROUTED_HIDDEN, d_state, max_m, nullptr, st, weights_v7_repacked);
-                    { cudaEvent_t e_nxt = mk(st); ad(e_cur, e_nxt, ProfileAcc::B_UP_PROJ); e_cur = e_nxt; }
-                    launch_comm_v5_up_allgather_add_residual_f32_pf(
-                        comm_mem, up_local, L.up_count, ms_full, prefix_ptr, d_state, max_m,
-                        COMM_V5_SLOT_UP_AG, st, opt_decode_split_shared,
-                        pf_next_attn_b ? pf_next_attn : nullptr, pf_next_attn_b);
-                    { cudaEvent_t e_nxt = mk(st); ad(e_cur, e_nxt, ProfileAcc::B_COMM_UP); e_cur = e_nxt; }
-                } else {
-                    Fp8Seg up_seg = {L.w_up_proj, L.s_up_proj, proj_out, KIMI_HIDDEN};
-                    launch_mxfp8_gemv_multi(routed_fp8, routed_sc, &up_seg, 1u, KIMI_ROUTED_HIDDEN, d_state, max_m, nullptr, st, weights_v7_repacked);
-                    { cudaEvent_t e_nxt = mk(st); ad(e_cur, e_nxt, ProfileAcc::B_UP_PROJ); e_cur = e_nxt; }
-                    launch_add_routed_shared_residual_f32(prefix_ptr, proj_out, ms_full, d_state, max_m, st);
-                    { cudaEvent_t e_nxt = mk(st); ad(e_cur, e_nxt, ProfileAcc::B_OTHER); e_cur = e_nxt; }
-                }
-            }
+            record_moe_ffn_tail(L, l, st, max_m, max_groups, prefix_ptr, pf_next_attn, pf_next_attn_b, prof, e_cur);
         }
 
         // Capture DSpark target taps at 1-based layers {76, 80, 84, 88, 92}
@@ -926,91 +944,8 @@ KimiFastStatus KimiEngine::run_dynamic_ctx_v6_pass(const KimiStepState& eff_stat
                 launch_mxfp8_gemv_multi(norm_fp8, norm_sc, &dp_seg, 1u, KIMI_HIDDEN, d_state, M, nullptr, st, weights_v7_repacked);
             }
 
-            const bool use_sh_ov = (tp6_sharded_moe_dense && rdma_enabled &&
-                                    opt_decode_split_shared >= 0 && L.shared_gate_k2 != nullptr &&
-                                    uint64_t(M) * KIMI_HIDDEN * 4ull <= COMM_V5_DECODE_SLOT_BYTES);
-            const bool use_ar_routed_fuse = (use_sh_ov &&
-                                             L.moe_tp6_buf.ptr != nullptr && moe_partials != nullptr &&
-                                             M >= 1u && M <= 8u);
-
-            cudaEventRecord(ev_split, st);
-            cudaStreamWaitEvent(stream_side, ev_split, 0);
-            if (L.shared_gate_k2) {
-                launch_shared_k2_mlp(norm_bf16, L.shared_gate_k2, L.shared_up_k2, L.shared_down_k2,
-                                     L.shared_scales, shared_bt, shared_out, d_state, M,
-                                     stream_side, shared_part);
-                if (use_sh_ov) {
-                    kimi_comm_v5_shared_col_reduce_f32(
-                        &comm_mem, shared_out, ms_pack_in_f32, M, COMM_V5_SLOT_AUX, stream_side);
-                }
-            }
-            cudaEventRecord(ev_join, stream_side);
-
-            launch_moe_group_dispatch(topk_ids, topk_gates, moe_groups, d_num_groups, d_state, M, st);
-            if (L.moe_tp6_buf.ptr) {
-                launch_moe_tp6_k1p5_fc1_fused(down_lat, static_cast<const uint8_t*>(L.moe_tp6_buf.ptr),
-                                              moe_groups, d_num_groups, max_groups, down_btab, st);
-                launch_moe_tp6_k1p5_down_quadob(down_btab, static_cast<const uint8_t*>(L.moe_tp6_buf.ptr),
-                                                moe_groups, d_num_groups, max_groups, moe_accum, st,
-                                                moe_partials, d_state, M, topk_ids, use_ar_routed_fuse);
-            } else {
-                cudaMemsetAsync(moe_accum, 0, uint64_t(M) * KIMI_ROUTED_HIDDEN * 4ull, st);
-            }
-
-            const void* pf_up    = static_cast<const void*>(L.w_up_proj);
-            const uint32_t pf_up_raw_b = (L.up_count ? L.up_count : KIMI_HIDDEN) * KIMI_ROUTED_HIDDEN;
-            const uint32_t pf_up_b     = (pf_up && pf_cap > 0u) ? std::min<uint32_t>(pf_cap, pf_up_raw_b) : 0u;
-
-            if (use_sh_ov) {
-                if (use_ar_routed_fuse) {
-                    kimi_comm_v5_ar_f32_routed_norm_quant_fused(
-                        &comm_mem, moe_partials, topk_ids, L.routed_norm, routed_fp8, routed_sc,
-                        M, d_state ? &d_state->active_rows : nullptr,
-                        COMM_V5_SLOT_MOE_SHARED_AR, pf_up_b ? pf_up : nullptr, pf_up_b, st);
-                } else {
-                    kimi_comm_v5_ar_f32_plain_fused(
-                        &comm_mem, moe_accum, ms_pack_ar_f32, M * KIMI_ROUTED_HIDDEN,
-                        COMM_V5_SLOT_MOE_SHARED_AR, pf_up_b ? pf_up : nullptr, pf_up_b, st);
-                    launch_routed_norm_quant(ms_pack_ar_f32, L.routed_norm, routed_fp8, routed_sc, d_state, M, st);
-                }
-                Fp8Seg up_seg = {L.w_up_proj, L.s_up_proj, up_local, L.up_count};
-                launch_mxfp8_gemv_multi(routed_fp8, routed_sc, &up_seg, 1u, KIMI_ROUTED_HIDDEN, d_state, M, nullptr, st, weights_v7_repacked);
-                cudaStreamWaitEvent(st, ev_join, 0);
-                launch_comm_v5_up_allgather_add_residual_f32_pf(
-                    comm_mem, up_local, L.up_count, ms_pack_in_f32, prefix_ptr, d_state, M,
-                    COMM_V5_SLOT_UP_AG, st, 4, pf_next_attn_b ? pf_next_attn : nullptr, pf_next_attn_b);
-            } else {
-                cudaStreamWaitEvent(st, ev_join, 0);
-                launch_pack_moe_shared_f32(moe_accum, L.shared_gate_k2 ? shared_out : nullptr,
-                                           ms_pack_in_f32, d_state, M, st);
-                const float* ms_full = ms_pack_in_f32;
-                if (rdma_enabled) {
-                    if (tp6_sharded_moe_dense && opt_decode_split_shared != 0) {
-                        kimi_comm_v5_ar_f32_owner_fused(&comm_mem, ms_pack_in_f32, ms_pack_ar_f32,
-                                                        M * KIMI_MOE_SHARED_COLS, COMM_V5_SLOT_MOE_SHARED_AR,
-                                                        pf_up_b ? pf_up : nullptr, pf_up_b, st);
-                    } else {
-                        kimi_comm_v5_ar_f32_fused(&comm_mem, ms_pack_in_f32, ms_pack_ar_f32,
-                                                  M * KIMI_MOE_SHARED_COLS, COMM_V5_SLOT_MOE_SHARED_AR,
-                                                  pf_up_b ? pf_up : nullptr, pf_up_b, st);
-                    }
-                    ms_full = ms_pack_ar_f32;
-                }
-                launch_routed_norm_quant_packed_f32(ms_full, L.routed_norm, routed_fp8, routed_sc, d_state, M, st);
-
-                if (tp6_sharded_moe_dense) {
-                    Fp8Seg up_seg = {L.w_up_proj, L.s_up_proj, up_local, L.up_count};
-                    launch_mxfp8_gemv_multi(routed_fp8, routed_sc, &up_seg, 1u, KIMI_ROUTED_HIDDEN, d_state, M, nullptr, st, weights_v7_repacked);
-                    launch_comm_v5_up_allgather_add_residual_f32_pf(
-                        comm_mem, up_local, L.up_count, ms_full, prefix_ptr, d_state, M,
-                        COMM_V5_SLOT_UP_AG, st, opt_decode_split_shared,
-                        pf_next_attn_b ? pf_next_attn : nullptr, pf_next_attn_b);
-                } else {
-                    Fp8Seg up_seg = {L.w_up_proj, L.s_up_proj, proj_out, KIMI_HIDDEN};
-                    launch_mxfp8_gemv_multi(routed_fp8, routed_sc, &up_seg, 1u, KIMI_ROUTED_HIDDEN, d_state, M, nullptr, st, weights_v7_repacked);
-                    launch_add_routed_shared_residual_f32(prefix_ptr, proj_out, ms_full, d_state, M, st);
-                }
-            }
+            cudaEvent_t e_none = nullptr;
+            record_moe_ffn_tail(L, l, st, M, max_groups, prefix_ptr, pf_next_attn, pf_next_attn_b, nullptr, e_none);
         }
 
         if (has_dspark_loaded()) {

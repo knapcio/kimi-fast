@@ -44,6 +44,24 @@ void kimi_comm_v5_ar_f32_routed_norm_quant_fused(
     uint32_t l2_prefetch_bytes,
     cudaStream_t stream);
 
+// Same, for Post-WHT MoE Down partials (decode sign factoring): each 128-column block of the local
+// k=0..15 sum is finalized as signs.out * WHT128 / sqrt(128) (`postwht_sign_mask`, [112] words of
+// MoeV7SignMeta::sign_out_mask) before the AllReduce. A NULL mask is exactly the function above.
+void kimi_comm_v5_ar_f32_routed_norm_quant_fused_postwht(
+    const CommV5DevMem* mem,
+    const float* moe_partials,
+    const uint32_t* topk_ids,
+    const uint32_t* postwht_sign_mask,
+    const comm_v5_bf16_t* norm_w,
+    uint8_t* out_q,
+    uint8_t* out_s,
+    uint32_t rows,
+    const uint32_t* d_active_rows,
+    uint32_t slot,
+    const void* l2_prefetch_ptr,
+    uint32_t l2_prefetch_bytes,
+    cudaStream_t stream);
+
 #ifdef __cplusplus
 }
 #endif

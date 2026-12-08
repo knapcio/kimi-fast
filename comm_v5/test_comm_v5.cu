@@ -3900,6 +3900,169 @@ static void test_6rank_postwht_scatter() {
     kimi_comm_v5_sim_destroy(mesh);
 }
 
+// ============================================================================
+// Test 14: 6-Rank Post-WHT routed fused AR (decode MoE sign factoring)
+//   kimi_comm_v5_ar_f32_routed_norm_quant_fused_postwht vs reference reduce (+ signs.out * WHT128)
+//   -> plain AR -> routed norm/quant: exact 0-byte diff. The reference reduce is also checked against
+//   an FP64 CPU WHT of the k-sum (independent of kimi::postwht_signs128).
+// ============================================================================
+__global__ void ref_moe_reduce_topk16_postwht_kernel(
+    const float* __restrict__ partials, const uint32_t* __restrict__ topk_ids, float* __restrict__ out_accum,
+    const uint32_t* __restrict__ d_active_rows, uint32_t explicit_m, const uint32_t* __restrict__ sign_mask)
+{
+    uint32_t M = d_active_rows ? *d_active_rows : explicit_m;
+    uint32_t row = blockIdx.y;
+    if (row >= M) return;
+    uint32_t col = (blockIdx.x * 64u + threadIdx.x) * 4u;
+    const float* rbase = partials + uint64_t(row) * (16u * 3584u) + col;
+    float v[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    for (uint32_t k = 0u; k < 16u; k++) {
+        if (topk_ids[uint64_t(row) * 16u + k] < 896u) {
+            float4 p = *reinterpret_cast<const float4*>(rbase + uint64_t(k) * 3584u);
+            v[0] += p.x; v[1] += p.y; v[2] += p.z; v[3] += p.w;
+        }
+    }
+    kimi::postwht_signs128(v, sign_mask, col >> 7u);
+    *reinterpret_cast<float4*>(out_accum + uint64_t(row) * 3584u + col) = make_float4(v[0], v[1], v[2], v[3]);
+}
+
+static void t14_cpu_check(const std::vector<float>& part, const std::vector<uint32_t>& ids,
+                          const std::vector<uint32_t>& mask, const std::vector<float>& got, uint32_t act) {
+    constexpr uint32_t W = 3584u, K = 16u;
+    double max_err = 0.0, max_ref = 0.0;
+    for (uint32_t m = 0; m < act; m++) {
+        for (uint32_t b = 0; b < 28u; b++) {
+            double y[128];
+            for (uint32_t c = 0; c < 128u; c++) {
+                float acc = 0.0f;
+                for (uint32_t k = 0; k < K; k++) {
+                    if (ids[m * K + k] < 896u) acc += part[(size_t(m) * K + k) * W + b * 128u + c];
+                }
+                y[c] = double(acc);
+            }
+            for (uint32_t h = 1u; h < 128u; h <<= 1u) {
+                for (uint32_t i = 0; i < 128u; i++) {
+                    if ((i & h) == 0u) { double a = y[i], bb = y[i + h]; y[i] = a + bb; y[i + h] = a - bb; }
+                }
+            }
+            for (uint32_t c = 0; c < 128u; c++) {
+                double ref = y[c] / std::sqrt(128.0);
+                if ((mask[b * 4u + c / 32u] >> (c & 31u)) & 1u) ref = -ref;
+                max_err = std::max(max_err, std::fabs(ref - double(got[size_t(m) * W + b * 128u + c])));
+                max_ref = std::max(max_ref, std::fabs(ref));
+            }
+        }
+    }
+    CHECK_TRUE(max_err <= 1e-5 * std::max(1.0, max_ref), "Test 14 reference Post-WHT reduce deviates from FP64 CPU WHT");
+}
+
+static void t14_case(CommV5SimMesh* mesh, cudaStream_t* streams, const __nv_bfloat16* d_nw,
+                     uint32_t M, uint32_t act, uint32_t iter) {
+    constexpr uint32_t W = 3584u, K = 16u, S = 112u;
+    const uint8_t canary = 0xA5u;
+    uint32_t* d_act = nullptr;
+    CHECK_CUDA(cudaMalloc(&d_act, 4));
+    CHECK_CUDA(cudaMemcpy(d_act, &act, 4, cudaMemcpyHostToDevice));
+    float *d_part[6], *d_accum[6], *d_ar[6];
+    uint32_t *d_ids[6], *d_mask[6];
+    uint8_t *d_q_ref[6], *d_s_ref[6], *d_q_fus[6], *d_s_fus[6];
+    std::vector<float> h_part0;
+    std::vector<uint32_t> h_ids0, h_mask0;
+    for (uint32_t r = 0; r < 6u; r++) {
+        std::vector<float> hp(size_t(M) * K * W);
+        std::vector<uint32_t> hi(size_t(M) * K), hm(S);
+        for (uint32_t w = 0; w < S; w++) hm[w] = 0x9E3779B9u * (w + 1u + r * 131u + iter * 7u) ^ (w * 0x85EBCA6Bu);
+        for (uint32_t m = 0; m < M; m++) {
+            for (uint32_t k = 0; k < K; k++) {
+                const bool invalid = ((m & 1u) != 0u && k == 15u);
+                hi[m * K + k] = invalid ? 0xFFFFFFFFu : ((m * 19u + k * 7u + iter) % 896u);
+                for (uint32_t c = 0; c < W; c++) {
+                    const size_t idx = (size_t(m) * K + k) * W + c;
+                    const float sgn = (((r + k + c * 3u + m) % 5u) < 2u) ? -1.0f : 1.0f;
+                    hp[idx] = (invalid || m >= act) ? std::numeric_limits<float>::quiet_NaN()
+                            : sgn * (0.02f * float(r + 1) + 0.001f * float((c * 7u + k * 13u + iter) % 97));
+                }
+            }
+        }
+        CHECK_CUDA(cudaMalloc(&d_part[r], hp.size() * 4));  CHECK_CUDA(cudaMalloc(&d_ids[r], hi.size() * 4));
+        CHECK_CUDA(cudaMalloc(&d_mask[r], S * 4));           CHECK_CUDA(cudaMalloc(&d_accum[r], size_t(M) * W * 4));
+        CHECK_CUDA(cudaMalloc(&d_ar[r], size_t(M) * W * 4));
+        CHECK_CUDA(cudaMalloc(&d_q_ref[r], size_t(M) * W)); CHECK_CUDA(cudaMalloc(&d_s_ref[r], size_t(M) * S));
+        CHECK_CUDA(cudaMalloc(&d_q_fus[r], size_t(M) * W)); CHECK_CUDA(cudaMalloc(&d_s_fus[r], size_t(M) * S));
+        CHECK_CUDA(cudaMemcpy(d_part[r], hp.data(), hp.size() * 4, cudaMemcpyHostToDevice));
+        CHECK_CUDA(cudaMemcpy(d_ids[r], hi.data(), hi.size() * 4, cudaMemcpyHostToDevice));
+        CHECK_CUDA(cudaMemcpy(d_mask[r], hm.data(), S * 4, cudaMemcpyHostToDevice));
+        CHECK_CUDA(cudaMemset(d_accum[r], 0, size_t(M) * W * 4));
+        CHECK_CUDA(cudaMemset(d_q_ref[r], canary, size_t(M) * W)); CHECK_CUDA(cudaMemset(d_s_ref[r], canary, size_t(M) * S));
+        CHECK_CUDA(cudaMemset(d_q_fus[r], canary, size_t(M) * W)); CHECK_CUDA(cudaMemset(d_s_fus[r], canary, size_t(M) * S));
+        if (r == 0u) { h_part0.swap(hp); h_ids0.swap(hi); h_mask0.swap(hm); }
+    }
+    for (int r = 0; r < 6; r++) {
+        ref_moe_reduce_topk16_postwht_kernel<<<dim3(W / 256u, M), 64, 0, streams[r]>>>(
+            d_part[r], d_ids[r], d_accum[r], d_act, M, d_mask[r]);
+    }
+    for (int r = 0; r < 6; r++) CHECK_CUDA(cudaStreamSynchronize(streams[r]));
+    {
+        std::vector<float> got(size_t(M) * W);
+        CHECK_CUDA(cudaMemcpy(got.data(), d_accum[0], got.size() * 4, cudaMemcpyDeviceToHost));
+        t14_cpu_check(h_part0, h_ids0, h_mask0, got, act);
+    }
+    for (int r = 0; r < 6; r++) {
+        CommV5DevMem m = kimi_comm_v5_sim_dev_mem(mesh, r);
+        kimi_comm_v5_ar_f32_plain_fused(&m, d_accum[r], d_ar[r], M * W, COMM_V5_SLOT_AUX, nullptr, 0, streams[r]);
+    }
+    for (int r = 0; r < 6; r++) CHECK_CUDA(cudaStreamSynchronize(streams[r]));
+    for (int r = 0; r < 6; r++) {
+        ref_routed_norm_quant_kernel<<<M, 256, 0, streams[r]>>>(d_ar[r], d_nw, d_q_ref[r], d_s_ref[r], d_act, M);
+    }
+    for (int r = 0; r < 6; r++) {
+        CommV5DevMem m = kimi_comm_v5_sim_dev_mem(mesh, r);
+        kimi_comm_v5_ar_f32_routed_norm_quant_fused_postwht(
+            &m, d_part[r], d_ids[r], d_mask[r], d_nw, d_q_fus[r], d_s_fus[r],
+            M, d_act, COMM_V5_SLOT_MOE_SHARED_AR, nullptr, 0u, streams[r]);
+    }
+    for (int r = 0; r < 6; r++) CHECK_CUDA(cudaStreamSynchronize(streams[r]));
+    for (int r = 0; r < 6; r++) {
+        CHECK_TRUE(kimi_comm_v5_sim_get_error(mesh, r) == COMM_V5_OK, "Test 14 sim error");
+        std::vector<uint8_t> qa(size_t(M) * W), qb(size_t(M) * W), sa(size_t(M) * S), sb(size_t(M) * S);
+        CHECK_CUDA(cudaMemcpy(qa.data(), d_q_ref[r], qa.size(), cudaMemcpyDeviceToHost));
+        CHECK_CUDA(cudaMemcpy(qb.data(), d_q_fus[r], qb.size(), cudaMemcpyDeviceToHost));
+        CHECK_CUDA(cudaMemcpy(sa.data(), d_s_ref[r], sa.size(), cudaMemcpyDeviceToHost));
+        CHECK_CUDA(cudaMemcpy(sb.data(), d_s_fus[r], sb.size(), cudaMemcpyDeviceToHost));
+        CHECK_TRUE(qa == qb, "Test 14 fused Post-WHT out_q mismatch vs reference");
+        CHECK_TRUE(sa == sb, "Test 14 fused Post-WHT out_s mismatch vs reference");
+    }
+    for (int r = 0; r < 6; r++) {
+        CHECK_CUDA(cudaFree(d_part[r]));  CHECK_CUDA(cudaFree(d_ids[r]));   CHECK_CUDA(cudaFree(d_mask[r]));
+        CHECK_CUDA(cudaFree(d_accum[r])); CHECK_CUDA(cudaFree(d_ar[r]));
+        CHECK_CUDA(cudaFree(d_q_ref[r])); CHECK_CUDA(cudaFree(d_s_ref[r]));
+        CHECK_CUDA(cudaFree(d_q_fus[r])); CHECK_CUDA(cudaFree(d_s_fus[r]));
+    }
+    CHECK_CUDA(cudaFree(d_act));
+    std::printf("  PASS: 14 routed_norm_quant_fused_postwht (M=%u, act=%u, iter=%u) — 0-byte diff, FP64 WHT check\n",
+                M, act, iter);
+}
+
+static void test_6rank_moe_decode_postwht_fused() {
+    std::printf("\n[Test 14] 6-Rank Post-WHT Routed Fused AR+Norm+Quant (decode MoE sign factoring)...\n");
+    CommV5SimMesh* mesh = nullptr;
+    CHECK_TRUE(kimi_comm_v5_sim_create(6, 256 * 1024, 0, COMM_V5_DEFAULT_SINGLE_RAIL, &mesh) == COMM_V5_OK,
+               "Test 14 sim_create failed");
+    cudaStream_t streams[6];
+    check_nonblocking_streams(streams, 6);
+    std::vector<uint16_t> h_nw(3584u);
+    for (uint32_t c = 0; c < 3584u; c++) h_nw[c] = host_f32_to_bf16(0.8f + 0.003f * float(c % 61));
+    __nv_bfloat16* d_nw = nullptr;
+    CHECK_CUDA(cudaMalloc(&d_nw, 3584u * 2u));
+    CHECK_CUDA(cudaMemcpy(d_nw, h_nw.data(), 3584u * 2u, cudaMemcpyHostToDevice));
+    const uint32_t cases[][2] = {{1u, 1u}, {6u, 6u}, {6u, 4u}, {16u, 16u}, {16u, 11u}};
+    uint32_t iter = 0u;
+    for (const auto& c : cases) t14_case(mesh, streams, d_nw, c[0], c[1], iter++);
+    CHECK_CUDA(cudaFree(d_nw));
+    for (int r = 0; r < 6; r++) CHECK_CUDA(cudaStreamDestroy(streams[r]));
+    kimi_comm_v5_sim_destroy(mesh);
+}
+
 int main() {
     std::printf("==========================================================================\n");
     std::printf(" kimi-fast/comm_v5 — 6x DGX Spark Dual-Rail CX-7 IB-Verbs Verification\n");
@@ -3917,8 +4080,9 @@ int main() {
     test_6rank_prefill_wire_cuts();
     test_6rank_router_owner_merge();
     test_6rank_postwht_scatter();
+    test_6rank_moe_decode_postwht_fused();
     std::printf("\n==========================================================================\n");
-    std::printf(" ALL 13 COMM_V5 HARDWARE & PARITY TESTS PASSED (0 ERRORS, 0-BYTE DIFF!)\n");
+    std::printf(" ALL 14 COMM_V5 HARDWARE & PARITY TESTS PASSED (0 ERRORS, 0-BYTE DIFF!)\n");
     std::printf("==========================================================================\n");
     return 0;
 }

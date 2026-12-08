@@ -3,6 +3,7 @@
 #include "kimi_fast.h"
 #include "kimi_fast_batch.h"
 #include "kimi_kernels.cuh"
+#include "kimi_moe_decode_wht.h"
 #include "kimi_loader.h"
 #include "kimi_comm_v5_ext.h"
 #include "kimi_pack_bridge.h"
@@ -874,6 +875,7 @@ struct KimiEngine {
     RouterCand*    router_local_cands = nullptr;       // [16 * 16]
     float*         moe_accum    = nullptr;             // [16 * 3584]
     float*         moe_partials = nullptr;             // [16 * 16 * 3584] 3.67 MiB deterministic L2-resident partials!
+    MoeDecodeWhtTable moe_dec_wht;                     // per-layer decode Pre-/Post-WHT state (15.4 MiB when all 92 layers verify)
     uint8_t*       routed_fp8   = nullptr;             // [16 * 3584]
     uint8_t*       routed_sc  = nullptr;               // [16 * 112]
     float*         shared_out = nullptr;               // [16 * 7168]
@@ -982,6 +984,9 @@ struct KimiEngine {
     bool alloc_activations_and_state(uint32_t max_ctx_tokens);
 
     // Decode, CUDA graphs, logprobs & dynamic ctx_v6 pass (src/engine_decode.cu)
+    void record_moe_ffn_tail(const LoadedLayer& L, uint32_t l, cudaStream_t st, uint32_t rows, uint32_t max_groups,
+                             __nv_bfloat16* prefix_ptr, const void* pf_next_attn, uint32_t pf_next_attn_b,
+                             ProfileAcc* prof, cudaEvent_t& e_cur);
     void record_pass(cudaStream_t st, uint32_t max_m, uint32_t max_groups,
                      bool inplace_kda, bool tree_mla, bool with_head,
                      ProfileAcc* prof = nullptr, bool with_greedy_argmax = true);
