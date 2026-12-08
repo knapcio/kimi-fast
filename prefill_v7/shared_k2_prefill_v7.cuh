@@ -43,6 +43,22 @@ bool launch_shared_k2_prefill_v7(
     SharedK2PrefillScratch& sc,
     cudaStream_t stream);
 
+// Prefill-only replicated shared MLP: same kernels as launch_shared_k2_prefill_v7 for one TP6 shard, but the
+// down epilogue folds into acc_f32 (first_shard: acc = 0.f + p; otherwise acc = acc + p, both _rn). Calling
+// it for shards 0..5 in rank order on a row owner's rows yields exactly the comm_v5 owner reduce of the six
+// TP6 partials, (((((0 + p0) + p1) + p2) + p3) + p4) + p5, with no shared FFN traffic on the wire.
+bool launch_shared_k2_prefill_v7_fold(
+    const __nv_bfloat16* x_ffn,      // [M, 7168] BF16 (owner rows)
+    const uint8_t* gate_k2,          // shard r [8, 56, 4096] B
+    const uint8_t* up_k2,            // shard r [8, 56, 4096] B
+    const uint8_t* down_k2,          // shard r [56, 8, 4096] B
+    const __half* scales_f16,        // shard r [24576] F16
+    float* acc_f32,                  // [M, 7168] FP32 running fold
+    uint32_t M,
+    bool first_shard,
+    SharedK2PrefillScratch& sc,
+    cudaStream_t stream);
+
 // ============================================================================
 // 2. BF16 Tensor-Core Router Prefill GEMM + Exact FP32 Top-16 (Full & TP6-Local)
 // ============================================================================
@@ -67,6 +83,24 @@ bool launch_router_bf16_tc_local_prefill_v7(
     uint32_t router_count,
     kimi::RouterCand* out_cands,     // [M, 16]
     float* d_logits_scratch,         // [M, 896] FP32
+    uint32_t M,
+    cudaStream_t stream);
+
+// Prefill-only replicated router: every TP shard's local candidates for the same rows in one launch
+// (shard s -> out_cands[s, M, 16]), computed by the same per-tile code as the single-shard launcher.
+struct RouterShardsV7 {
+    const __nv_bfloat16* w[KIMI_TP_RANKS];       // [count[s], 7168] BF16
+    const float*         bias[KIMI_TP_RANKS];    // [count[s]] FP32
+    uint32_t             offset[KIMI_TP_RANKS];  // first global expert id of shard s
+    uint32_t             count[KIMI_TP_RANKS];   // experts in shard s (<= 256)
+};
+
+bool launch_router_bf16_tc_local_multi_prefill_v7(
+    const __nv_bfloat16* x,          // [M, 7168] BF16
+    const RouterShardsV7& shards,
+    uint32_t n_shards,               // <= KIMI_TP_RANKS
+    kimi::RouterCand* out_cands,     // [n_shards, M, 16]
+    float* d_logits_scratch,         // [M, 896] FP32 (per-shard fallback path only)
     uint32_t M,
     cudaStream_t stream);
 

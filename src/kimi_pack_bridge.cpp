@@ -70,6 +70,15 @@ const kimi_v6::PackV6TensorDesc* find_desc(const PackV6Box* box, const std::stri
     return box->pack.find_tensor(name.c_str());
 }
 
+// Only expose bytes covered by both the named descriptor and its backing mapping.
+void* gather_source(const PackV6Box* box, const std::string& name, size_t required, size_t& bytes) {
+    const auto* td = find_desc(box, name);
+    if (!td || td->byte_len < required) return nullptr;
+    const void* ptr = box->pack.tensor_ptr(*td);
+    if (ptr) bytes = td->byte_len;
+    return const_cast<void*>(ptr);
+}
+
 bool is_valid_full_embed_desc(const kimi_v6::PackV6TensorDesc* td) {
     constexpr uint64_t kExpectedEmbedBytes =
         uint64_t(kimi_v6::KIMI_VOCAB) * uint64_t(kimi_v6::KIMI_HIDDEN) * sizeof(uint16_t);
@@ -337,20 +346,23 @@ bool try_load_pack_v6_bridge(
             L.router_offset = lm->router_row0; L.router_count = lm->router_rows;
             L.down_offset   = lm->down_row0;   L.down_count   = lm->down_rows;
             L.up_offset     = lm->up_row0;     L.up_count     = lm->up_rows;
-            L.w_router      = get_bf(sp + "router_w");
-            L.router_bias   = get_f32(sp + "router_bias");
+            const size_t w_bytes = size_t(L.router_count) * KIMI_HIDDEN * sizeof(__nv_bfloat16);
+            const size_t bias_bytes = size_t(L.router_count) * sizeof(float);
+            L.w_router = static_cast<__nv_bfloat16*>(gather_source(box, sp + "router_w", w_bytes, L.router_w_bytes));
+            L.router_bias = static_cast<float*>(gather_source(box, sp + "router_bias", bias_bytes, L.router_bias_bytes));
             L.routed_norm   = get_bf(sp + "routed_norm");
             L.w_down_proj   = get_u8(sp + "down_proj.w"); L.s_down_proj = get_u8(sp + "down_proj.s");
             L.w_up_proj     = get_u8(sp + "up_proj.w");   L.s_up_proj   = get_u8(sp + "up_proj.s");
             if (!has_moe) return fail_close("PACK_V6_FLAG_HAS_MOE not set", l);
-            uint8_t* sh = get_u8(sp + "shared_k2");
+            constexpr size_t sh_bytes = 3ull * kimi_v6::KIMI_SHARED_CODES_BYTES + kimi_v6::KIMI_SHARED_SCALES_BYTES;
+            auto* sh = static_cast<uint8_t*>(gather_source(box, sp + "shared_k2", sh_bytes, L.shared_k2_bytes));
             uint8_t* moe_p = get_u8(sp + "moe_k1p5");
             if (!L.w_router || !L.router_bias || !L.routed_norm ||
                 !L.w_down_proj || !L.s_down_proj || !L.w_up_proj || !L.s_up_proj ||
                 !sh || !moe_p) {
                 return fail_close("missing MoE/shared/router tensor", l);
             }
-            constexpr size_t SH_CODES = 8ull * 56ull * 4096ull;
+            constexpr size_t SH_CODES = kimi_v6::KIMI_SHARED_CODES_BYTES;
             L.shared_gate_k2 = sh;
             L.shared_up_k2   = sh + SH_CODES;
             L.shared_down_k2 = sh + 2ull * SH_CODES;

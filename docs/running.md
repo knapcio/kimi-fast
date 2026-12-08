@@ -13,6 +13,7 @@ On NVIDIA GB10, Linux page cache and GPU memory share the same 128 GB LPDDR5x po
 - **Never** launch the cluster while a large checkpoint download, `rsync`, or `tar` is running.
 - Keep a per-node `MemAvailable` watchdog floor (`>= 1.5–3.5 GiB`) so no Spark hits the kernel OOM killer.
 - The recommended `v1.0.0` launch profile (`--max-model-len 1048576 --kv-cache-tokens 2097152`) leaves **`~9.5–10.6 GiB`** free unified RAM per node across all 6 Sparks. An expanded **`2.5M`** (`2,621,440`) exact sharded BF16 KV pool is available opt-in via `--kv-cache-tokens 2621440`; larger pool settings are clamped by the engine's unified-RAM guard.
+- TP6 prefill replicates the peer `shared_k2` and router shards when every rank has room for them: up to **`3.30 GiB`** per node (`2.38 GiB` with shared K2 only), so free RAM after boot drops by that amount. Ranks agree in lockstep and skip the replicas when the RAM plan or live `MemAvailable` leaves less than a `2 GiB` margin over the lazily allocated workspaces. Rank 0 logs the outcome as `prefill replicas: shared_k2=… router=…` at startup.
 
 ### Security & Trust Boundaries
 - **HTTP API (`kimi-serve`):** Binds to loopback (`127.0.0.1:8199`) by default and implements **no built-in API-key authentication**. Access remotely via an SSH tunnel, Tailscale, or an authenticating reverse proxy — never expose `--host 0.0.0.0` directly on an untrusted network.

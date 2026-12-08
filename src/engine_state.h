@@ -916,6 +916,7 @@ struct KimiEngine {
     PrefillWorkspace pf_ws;
 #ifdef KIMI_HAS_PREFILL_V7
     kimi_prefill_v7::PrefillV7Workspace pf_v7_ws;
+    kimi_prefill_v7::PrefillReplicaSet  pf_replicas;  // prefill-only replicated shared K2 / router shards
 #endif
 
     // Cached Static CUDA Graphs (for kv_len + M <= 2048!) + Lazy T>0 Gumbel Graphs (1 LM-head collective!)

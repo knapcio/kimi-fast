@@ -2889,6 +2889,51 @@ void prefill_sharded_prefix_kv_dsa_bulk_wait_kernel(
 }
 
 // ============================================================================
+// Row-owner router merge (local, no wire): the owner holds every rank's router shard, computes the rank-major
+// [ranks, own_rows, top_k] candidate lists for its own rows and merges them with the exact block_bitonic
+// comparator of prefill_bulk_ag_down_router_wait_kernel. Owned rows carry the sorted winners; all other rows
+// carry invalid sentinels. A second merge of {one rank's sorted winners + sentinels} returns the same
+// (biased, sig, id) list in the same order, so the receivers' ids and gates are bit-identical.
+// ============================================================================
+__global__ __launch_bounds__(256, 2)
+void router_owner_merge_kernel(
+    const CommV5RouterCand* __restrict__ shard_cands,
+    uint32_t ranks,
+    uint32_t top_k,
+    uint32_t own_rows,
+    uint32_t own_off,
+    CommV5RouterCand* __restrict__ out_cands,
+    uint32_t half_rows)
+{
+    __shared__ CommV5RouterCand sm_cands[COMM_V5_MAX_RANKS * COMM_V5_ROUTER_TOP_K];
+    __shared__ SortCandV5       sm_top[48];
+    __shared__ float            sm_win_biased[COMM_V5_ROUTER_TOP_K];
+    __shared__ float            sm_win_sig[COMM_V5_ROUTER_TOP_K];
+    __shared__ uint32_t         sm_win_id[COMM_V5_ROUTER_TOP_K];
+    const uint32_t tid = threadIdx.x;
+    const uint32_t tot = ranks * top_k;
+    for (uint32_t row = blockIdx.x; row < half_rows; row += gridDim.x) {
+        CommV5RouterCand* dst = out_cands + uint64_t(row) * top_k;
+        if (row < own_off || row - own_off >= own_rows) {  // CTA-uniform branch
+            if (tid < top_k) dst[tid] = CommV5RouterCand{-INFINITY, 0.0f, 0xFFFFFFFFu};
+            continue;
+        }
+        const uint32_t lr = row - own_off;
+        if (tid < tot) {
+            const uint32_t rk = tid / top_k;
+            const uint32_t ti = tid - rk * top_k;
+            sm_cands[tid] = shard_cands[(uint64_t(rk) * own_rows + lr) * top_k + ti];
+        }
+        __syncthreads();
+        block_bitonic_merge_topk(sm_cands, sm_top, tot, top_k, 1.0f, 0u,
+                                 sm_win_biased, sm_win_sig, nullptr, sm_win_id, tid);
+        __syncthreads();
+        if (tid < top_k) dst[tid] = CommV5RouterCand{sm_win_biased[tid], sm_win_sig[tid], sm_win_id[tid]};
+        __syncthreads();
+    }
+}
+
+// ============================================================================
 // DSA query-owner Top-K merge (lossless wire cut vs the all-to-all (score, pos) gather):
 //   Phase A: scatter each row's local (score, pos) pairs to its row owner      (8 B/entry)
 //   Phase B: the owner runs the unchanged rank-ordered merge (bridge side)
@@ -4222,6 +4267,29 @@ void kimi_comm_v5_prefill_dsa_pos_gather_wait(
     kimi_comm_v5::prefill_dsa_pos_gather_wait_kernel<<<prefill_grid(mem, work), 256, 0, stream>>>(
         *mem, out_global_pos, chunk_rows, keep_k, prefill_slot, skip_wait);
     prefill_check_cuda_err(mem, pre);
+}
+
+int kimi_comm_v5_router_owner_merge(
+    const CommV5DownRouterDesc* desc,
+    uint32_t ranks,
+    const CommV5RouterCand* shard_cands,
+    uint32_t own_rows,
+    uint32_t own_off,
+    CommV5RouterCand* out_cands,
+    uint32_t half_rows,
+    cudaStream_t stream)
+{
+    uint32_t top_k = 0u;
+    if (!desc || !out_cands || half_rows == 0u ||
+        !kimi_comm_v5::dr_validate_desc(*desc, ranks, 131072u, top_k) ||
+        uint64_t(own_off) + uint64_t(own_rows) > uint64_t(half_rows) ||
+        (own_rows > 0u && !shard_cands)) {
+        return 0;
+    }
+    const uint32_t grid = (half_rows < 4096u) ? half_rows : 4096u;
+    kimi_comm_v5::router_owner_merge_kernel<<<grid, 256, 0, stream>>>(
+        shard_cands, ranks, top_k, own_rows, own_off, out_cands, half_rows);
+    return (cudaGetLastError() == cudaSuccess) ? 1 : 0;
 }
 
 }  // extern "C"

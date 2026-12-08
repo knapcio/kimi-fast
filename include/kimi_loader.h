@@ -22,7 +22,8 @@ struct HostNumaBuf {
     uint64_t vmm_handle = 0;  // CUmemGenericAllocationHandle
 
     bool alloc(size_t nbytes);
-    void free();
+    cudaError_t alloc_cuda(size_t nbytes);
+    bool free();
 };
 
 // Minimal safetensors header entry
@@ -107,6 +108,7 @@ struct LoadedLayer {
     uint32_t       up_offset     = 0;  uint32_t up_count     = KIMI_HIDDEN;       // TP6: [1216x2, 1184x4]
     __nv_bfloat16* w_router      = nullptr;  // [router_count, 7168]
     float*         router_bias   = nullptr;  // [router_count]
+    size_t         router_w_bytes = 0, router_bias_bytes = 0;
     uint8_t*       w_down_proj   = nullptr;  uint8_t* s_down_proj = nullptr; // [down_count, 7168]
     uint8_t*       w_up_proj     = nullptr;  uint8_t* s_up_proj   = nullptr; // [up_count, 3584]
     __nv_bfloat16* routed_norm   = nullptr;  // [3584]
@@ -116,6 +118,7 @@ struct LoadedLayer {
 
     // Shared trellis_k2 MLP (TP6: 1024 cols): 3 * 1,835,008 B + F16 scales
     HostNumaBuf shared_k2_buf;
+    size_t shared_k2_bytes = 0;
     uint8_t* shared_gate_k2 = nullptr;
     uint8_t* shared_up_k2   = nullptr;
     uint8_t* shared_down_k2 = nullptr;
@@ -190,6 +193,7 @@ public:
                                           uint8_t* dst_l1_w, uint8_t* dst_scales);
 
 private:
+    bool load_dense_weights(uint32_t layer_idx, LoadedLayer& out);
     std::string model_dir_;
     uint32_t rank_;
     uint32_t world_;

@@ -47,6 +47,7 @@ KimiEngine::~KimiEngine() {
     pf_ws.free();
 #ifdef KIMI_HAS_PREFILL_V7
     pf_v7_ws.free();
+    pf_replicas.free();
 #endif
     if (ctx_scratch_ok) {
         ctx_v6_dsa_scratch_free(&dsa_scratch);
@@ -305,6 +306,29 @@ bool KimiEngine::alloc_activations_and_state(uint32_t max_ctx_tokens) {
 
 namespace {
 
+#ifdef KIMI_HAS_PREFILL_V7
+// Prefer Linux MemAvailable on unified-memory hosts.
+cudaError_t host_mem_available_bytes(uint64_t& available) {
+    if (FILE* f = std::fopen("/proc/meminfo", "r")) {
+        char line[256];
+        unsigned long long kb = 0ull;
+        bool found = false;
+        while (!found && std::fgets(line, sizeof(line), f)) {
+            found = (std::sscanf(line, "MemAvailable: %llu kB", &kb) == 1);
+        }
+        std::fclose(f);
+        if (found) {
+            available = uint64_t(kb) << 10u;
+            return cudaSuccess;
+        }
+    }
+    size_t free_b = 0u, total_b = 0u;
+    const cudaError_t rc = cudaMemGetInfo(&free_b, &total_b);
+    if (rc == cudaSuccess) available = free_b;
+    return rc;
+}
+#endif
+
 struct EngineInit {
     kimi::KimiEngine* eng;
     const KimiFastConfig* cfg;
@@ -318,6 +342,11 @@ struct EngineInit {
     const char* nvme_dir_env{};
     bool nvme_dir_set{};
     kimi::StartupDigest local_d{};
+    // Node RAM plan from init_scheduler (rank-uniform inputs), consumed by the prefill replica headroom check.
+    bool     ram_plan_ok{};
+    uint64_t ram_plan_total{};    // planned resident bytes (== ceiling once the KV pool was trimmed to fit)
+    uint64_t ram_plan_lazy{};     // planned bytes still allocated after boot (prefill/batch workspaces, graphs)
+    uint64_t ram_plan_ceiling{};
 
     KimiFastStatus init_streams_and_buffers() {
         uint32_t r = cfg->rank;
@@ -673,6 +702,10 @@ struct EngineInit {
                                              est_legacy + est_batch + est_sched;
                 const uint64_t ceiling_gib = std::max<uint32_t>(kimi::engine_env_u32("KIMI_FAST_NODE_RAM_CEILING_GIB", 116u), 16u);
                 const uint64_t NODE_RAM_CEILING = ceiling_gib << 30;
+                ram_plan_ok      = true;
+                ram_plan_total   = std::min<uint64_t>(est_total, NODE_RAM_CEILING);
+                ram_plan_lazy    = est_graphs + est_pf_v7 + est_pf_ws + est_batch;
+                ram_plan_ceiling = NODE_RAM_CEILING;
                 if (est_total > NODE_RAM_CEILING) {
                     const uint64_t base_fixed = est_weights + est_graphs + est_pf_v7 + est_pf_ws +
                                                 est_legacy + est_batch +
@@ -760,11 +793,12 @@ struct EngineInit {
                 (7u << 19) |                     // ping-pong, grouped GEMM, fused routed AR
                 (15u << 25) | (1u << 30);        // sort, concurrent prefill, HGRP16, absorbed MLA, S1 overlap
             // Bits 17..18 record the compiled prefill wire schedule (shared direct-row owner, DSA owner merge;
-            // PrefillV7RunArgs defaults). They are bit-identical (KL = 0.0), so the NVMe fingerprint masks
-            // them, but every rank must run the same collectives.
+            // PrefillV7RunArgs defaults); bits 19..20 record the compiled prefill replica schedule (row-owner
+            // shared K2 and row-owner router, agreed per boot by init_prefill_replicas). They are bit-identical
+            // (KL = 0.0), so the NVMe fingerprint masks them, but every rank must run the same collectives.
             constexpr uint32_t pf_wire_cut_bits =
 #ifdef KIMI_HAS_PREFILL_V7
-                (1u << 17) | (1u << 18);
+                (1u << 17) | (1u << 18) | (1u << 19) | (1u << 20);
 #else
                 0u;
 #endif
@@ -849,13 +883,73 @@ struct EngineInit {
         return KIMI_FAST_OK;
     }
 
+    // 4a. Prefill-only replicated shared K2 + router shards, after the digest proved identical builds. Tier 0
+    //     replicates shared K2 and the router, tier 1 shared K2 only. A tier is used only when every rank has
+    //     the RAM for it (lockstep AND); otherwise all ranks keep the zero-RAM shared direct-row schedule.
+    KimiFastStatus init_prefill_replicas() {
+#ifdef KIMI_HAS_PREFILL_V7
+        eng->pf_replicas.free();
+        if (!eng->use_prefill_v7 || !eng->rdma_enabled || !eng->has_ctrl || !eng->tp6_sharded_moe_dense ||
+            cfg->world_size != 6u || eng->comm_mem.loopback_mode != 0u) {
+            return KIMI_FAST_OK;
+        }
+        const uint32_t rk = eng->comm_mem.ranks;
+        kimi_prefill_v7::PrefillReplicaLayout layout;
+        const KimiFastStatus layout_rc = kimi_prefill_v7::agree_prefill_replica_layout(
+            eng->comm, eng->layers.data(), eng->num_layers, layout);
+        if (layout_rc != KIMI_FAST_OK) {
+            delete eng;
+            return layout_rc;
+        }
+        const uint64_t need[2] = {layout.peer_bytes(rk, true), layout.peer_bytes(rk, false)};
+        uint64_t avail = 0;
+        const cudaError_t headroom_rc = host_mem_available_bytes(avail);
+        constexpr uint64_t margin = 2ull << 30;
+        // Vote on query success alongside both tiers so every rank sees a query fault.
+        uint8_t fits[3] = {0u, 0u, uint8_t(headroom_rc == cudaSuccess)};
+        uint8_t all_fit[3] = {};
+        for (int t = 0; t < 2; t++) {
+            fits[t] = (need[t] > 0ull && ram_plan_ok && ram_plan_total + need[t] <= ram_plan_ceiling &&
+                       avail >= need[t] + ram_plan_lazy + margin) ? 1u : 0u;
+        }
+        if (kimi_comm_v5_ctrl_allreduce_and_bytes(eng->comm, fits, all_fit, sizeof(fits)) == 0) {
+            delete eng;
+            return KIMI_FAST_ERR_RDMA;
+        }
+        if (!all_fit[2]) {
+            delete eng;
+            return KIMI_FAST_ERR_CUDA;
+        }
+        for (int t = 0; t < 2 && !eng->pf_replicas.shared; t++) {
+            if (all_fit[t] == 0u) continue;
+            const KimiFastStatus rc = kimi_prefill_v7::build_prefill_replicas(
+                eng->comm, &eng->comm_mem, eng->layers.data(), layout, t == 0, eng->stream_main,
+                eng->pf_replicas);
+            if (rc != KIMI_FAST_OK && rc != KIMI_FAST_ERR_OOM) {
+                std::fprintf(stderr, "[kimi_fast r%u] prefill replica gather failed (rc=%d)\n", cfg->rank, int(rc));
+                delete eng;
+                return rc;
+            }
+        }
+        if (cfg->rank == 0u) {
+            const int t = eng->pf_replicas.router ? 0 : 1;
+            std::fprintf(stderr, "[kimi_fast r0] prefill replicas: shared_k2=%d router=%d (+%.2f GiB/rank; "
+                         "MemAvailable %.2f GiB; fit all/shared=%u/%u)\n",
+                         int(eng->pf_replicas.shared), int(eng->pf_replicas.router),
+                         eng->pf_replicas.shared ? double(need[t]) / double(1ull << 30) : 0.0,
+                         double(avail) / double(1ull << 30), unsigned(all_fit[0]), unsigned(all_fit[1]));
+        }
+#endif
+        return KIMI_FAST_OK;
+    }
+
     KimiFastStatus open_nvme_cache() {
         // 4b. Opt-in L2 NVMe Prefix-Tree Block Cache (zero dirs created and zero overhead unless env var is set)
         if (nvme_dir_set && eng->sched != nullptr) {
             // Mask off 0-ULP scheduling-only knobs (concurrent-prefill + Wave D HGRP16 / WAIT_1CTA /
             // S1_OVERLAP / 2STAGE_MIN_KV + Wave E1-A/B MOE_RS_OVERLAP / MOE_DOWN_OB_STEP / SH_W_BATCH4 +
-            // Wave F bit 11 BOOT_REPACK_V7 + sched_ready bits 17..18 shared direct-row owner / DSA owner merge)
-            // and keep persistent cache magic at KIMIV807 so upgrades &
+            // Wave F bit 11 BOOT_REPACK_V7 + sched_ready bits 17..18 shared direct-row owner / DSA owner merge
+            // + bits 19..20 replicated shared K2 / router schedule) and keep persistent cache magic at KIMIV807 so upgrades &
             // 0-ULP toggles preserve on-disk L2 NVMe cache. Retain bit 28 (absorbed sparse MLA),
             // sharded_kv bits 18..28 (SH_TMP_MLA_CAP), and sched_ready bits 12..14 (KDA inter48,
             // MoE pre-WHT FC1 and post-WHT Down) because they can alter arithmetic/state.
@@ -990,6 +1084,8 @@ KimiFastStatus kimi_fast_init(const KimiFastConfig* cfg, KimiFastHandle** out_ha
             rc = init.init_scheduler();
             if (rc != KIMI_FAST_OK) return rc;
             rc = init.agree_startup_digest();
+            if (rc != KIMI_FAST_OK) return rc;
+            rc = init.init_prefill_replicas();
             if (rc != KIMI_FAST_OK) return rc;
             rc = init.open_nvme_cache();
             if (rc != KIMI_FAST_OK) return rc;
