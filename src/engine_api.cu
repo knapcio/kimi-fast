@@ -1131,8 +1131,27 @@ struct EngineInit {
         return KIMI_FAST_OK;
     }
 
+    // The DSpark context holds W6 copies of its layer weights and norms (draft_w6a8_layers): return the MXFP8 layer
+    // storage (the safetensors layer arena, or the pack's SEC_DSPARK slabs that hold only layer tensors) and clear
+    // the now dangling layer pointers.
+    KimiFastStatus release_dspark_mxfp8_layers() {
+        uint64_t released = 0ull;
+        if (eng->dspark.layer_buf.ptr) {
+            released = eng->dspark.layer_buf.alloc_bytes;
+            eng->dspark.layer_buf.free();
+        } else if (eng->pack_v6_handle &&
+                   !kimi::pack_v6_release_dspark_layer_slabs(eng->pack_v6_handle, eng->dspark, &released)) {
+            std::fprintf(stderr, "[kimi_fast r%u] releasing the MXFP8 DSpark layer slabs failed\n", cfg->rank);
+            return KIMI_FAST_ERR_CUDA;
+        }
+        for (auto& L : eng->dspark.layers) L = kimi::LoadedDSparkLayer{};
+        std::fprintf(stderr, "[kimi_fast r%u] DSpark W6A8 draft layers (draft-only, lossless): %.1f MiB of MXFP8 "
+                     "layer weights released\n", cfg->rank, double(released) / 1048576.0);
+        return KIMI_FAST_OK;
+    }
+
     KimiFastStatus init_draft_and_capture_graphs() {
-        // 5. Initialize TP6 MXFP8 DSpark SpecTree runtime
+        // 5. Initialize the TP6 DSpark SpecTree runtime (draft-only W6A8 layers)
         if (eng->dspark.loaded) {
             DSparkWeightsRef dref{};
             kimi::dspark::fill_weights_from_loaded(
@@ -1175,7 +1194,11 @@ struct EngineInit {
                     return agreed[0] ? KIMI_FAST_OK : KIMI_FAST_ERR_CUDA;
                 };
             }
+            // Draft-only W6A8 layers: lossless (the target verifies every draft token) and the context keeps its
+            // own copies, so the MXFP8 layer storage is released before the ranks agree on the init status.
+            dref.draft_w6a8_layers = 1u;
             auto init_status = dspark_tree_init(&dref, DSPARK_SLIDING_WINDOW, &eng->dspark_ctx);
+            if (init_status == KIMI_FAST_OK) init_status = release_dspark_mxfp8_layers();
             if (dref.agree_batch_launch) {
                 uint8_t ready = 1;
                 init_status = dref.agree_batch_launch(eng, init_status, &ready);

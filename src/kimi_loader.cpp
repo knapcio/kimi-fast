@@ -966,18 +966,45 @@ bool Exlr8Loader::load_dspark(const std::string& dspark_dir, LoadedDSpark& out,
     const uint32_t q_dim  = qh_cnt * 64u;
     const uint32_t kv_dim = kvh_cnt * 64u;
 
-    // TP6: fc(256M) + markov(336M) + 5 layers*(~73M) = ~980 MiB (vs 2,760 MiB TP1 — saves 1.78 GiB/Spark!)
-    const size_t arena_sz = tp6 ? (1080ull << 20) : (2760ull << 20);
-    if (!out.buf.alloc(arena_sz)) { sf.close(); return false; }
-    uint8_t* base = static_cast<uint8_t*>(out.buf.ptr);
-    size_t cur = 0;
-    auto bump = [&](size_t n) -> uint8_t* {
-        cur = (cur + 255ull) & ~255ull;
-        if (cur + n > arena_sz) return nullptr;
-        uint8_t* r = base + cur;
-        cur += n;
-        return r;
+    // Head tensors (w_fc, norms, confidence + Markov heads) and the 5 layers live in separate exact-size arenas, so
+    // the engine can free the MXFP8 layer storage once a draft-only W6A8 context holds its own copy.
+    auto al = [](uint64_t n) { return (n + 255ull) & ~255ull; };
+    auto mat = [&](uint64_t N, uint64_t K) { return al(N * K) + al(N * (K >> 5u)); };
+    auto raw_len = [&](const std::string& name) -> uint64_t {
+        auto it = sf.tensors.find(name);
+        return (it == sf.tensors.end() || it->second.off_end < it->second.off_begin)
+                   ? 0ull : al(it->second.off_end - it->second.off_begin);
     };
+    uint64_t head_sz = mat(7168u, 35840u);
+    for (const char* n : {"hidden_norm.weight", "norm.weight", "confidence_head.proj.weight",
+                          "confidence_head.proj.bias", "markov_head.markov_w1.weight", "markov_head.markov_w2.weight"}) {
+        head_sz += raw_len(n);
+    }
+    uint64_t layer_sz = 0ull;
+    for (uint32_t l = 0; l < 5u; l++) {
+        const std::string sp = "layers." + std::to_string(l) + ".";
+        for (const char* n : {"input_layernorm.weight", "post_attention_layernorm.weight", "self_attn.q_norm.weight",
+                              "self_attn.k_norm.weight"}) {
+            layer_sz += raw_len(sp + n);
+        }
+        layer_sz += 2u * mat(q_dim, 7168u) + 2u * mat(kv_dim, 7168u) + 3u * mat(inter_cnt, 7168u);
+    }
+    if (!out.buf.alloc(head_sz) || !out.layer_buf.alloc(layer_sz)) { sf.close(); out.free(); return false; }
+    struct Bump {
+        uint8_t* base;
+        size_t   cap, cur;
+        uint8_t* take(size_t n) {
+            cur = (cur + 255ull) & ~255ull;
+            if (cur + n > cap) return nullptr;
+            uint8_t* r = base + cur;
+            cur += n;
+            return r;
+        }
+    };
+    Bump head{static_cast<uint8_t*>(out.buf.ptr), head_sz, 0u};
+    Bump lay{static_cast<uint8_t*>(out.layer_buf.ptr), layer_sz, 0u};
+    Bump* arena = &head;  // switched to the layer arena before the layer tensors
+    auto bump = [&](size_t n) -> uint8_t* { return arena->take(n); };
     auto copy_raw = [&](const std::string& name) -> __nv_bfloat16* {
         auto it = sf.tensors.find(name);
         if (it == sf.tensors.end()) return nullptr;
@@ -1026,6 +1053,7 @@ bool Exlr8Loader::load_dspark(const std::string& dspark_dir, LoadedDSpark& out,
         sf.close(); out.free(); return false;
     }
 
+    arena = &lay;
     for (uint32_t l = 0; l < 5u; l++) {
         char pre[64];
         std::snprintf(pre, sizeof(pre), "layers.%u.", l);

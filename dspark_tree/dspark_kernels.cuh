@@ -94,6 +94,24 @@ void launch_dspark_mxfp8_gemv(
     cudaStream_t stream,
     const uint32_t* M_dev = nullptr);
 
+// 5a. Same GEMV on draft-only W6 weights (MXFP6 E2M3 tiles of include/kimi_turbo_w6a8.cuh, UE8M0 [N][K/32] scales)
+//     with MXFP8 activations: 0-ULP identical to launch_dspark_mxfp8_gemv on the exactly expanded weights.
+void launch_dspark_w6a8_gemv(
+    const uint8_t* xq,
+    const uint8_t* xs,
+    const Mxfp8Seg* segs,   // w/s = W6 tiles and scales
+    uint32_t num_segs,
+    uint32_t M,
+    uint32_t K,
+    cudaStream_t stream,
+    const uint32_t* M_dev = nullptr);
+
+// Draft-only boot quantizer: L1 MXFP8 [N, K] -> W6 tiles [N/8][K/64][384 B] + UE8M0 [N][K/32] (N % 8 == 0,
+// K % 64 == 0, w8 16-byte and w6 8-byte aligned). Any E4M3 NaN byte or reserved 0xff scale sets *d_bad to 1.
+// Returns false on invalid arguments or a launch error.
+bool launch_dspark_quant_w6(const uint8_t* w8, const uint8_t* s8, uint8_t* w6, uint8_t* s6,
+                            uint32_t N, uint32_t K, uint32_t* d_bad, cudaStream_t stream);
+
 // 5b. Strided-K L1-MXFP8 GEMV for incremental w_fc tap slices (K_slice = 7168, K_full = 35840).
 //     mode == 0: acc_f32 = sum; mode == 1: acc_f32 += sum; mode == 2: out_bf16 = bf16(acc_f32 + sum).
 //     Design inspired by kindlingai/tessera PR #2367 by mmastrac.

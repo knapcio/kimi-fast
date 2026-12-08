@@ -139,6 +139,11 @@ typedef struct DSparkWeightsRef {
     // Returns OK only if local_status and the communicator are healthy; otherwise fails closed so
     // blocked peers wake up. Uses agree_batch_launch_user.
     KimiFastStatus (*check_draft_status)(void* user, KimiFastStatus local_status);
+    // 1 = dspark_tree_init requantizes the 5 layers' q/k/v/o/gate/up/down MXFP8 weights to draft-only W6A8 tiles
+    // (MXFP6 E2M3 x MXFP8 activations, 6.25 bits/weight) in a context-owned arena and copies the per-layer norms
+    // beside them. Lossless (KL = 0): the target verifies every draft token. After a successful init the context
+    // no longer reads layers[], so the caller may release that storage. w_fc stays MXFP8. 0 = MXFP8 layers.
+    uint32_t               draft_w6a8_layers;
 } DSparkWeightsRef;
 
 // ============================================================================

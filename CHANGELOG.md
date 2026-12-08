@@ -29,6 +29,10 @@ All notable milestones for `kimi-fast` are recorded here. Component measurements
 
 ---
 
+## Unreleased
+
+- **Draft-only `W6A8` DSpark layers (`dspark_tree/`, `src/engine_api.cu`, default ON, lossless `KL = 0`):** the 5 draft layers' `q/k/v/o/gate/up/down` weights are requantized on-GPU at boot from MXFP8 to MXFP6 `E2M3` (`6.25` bits/weight) and run on Blackwell `kind::mxf8f6f4 .e4m3.e2m3` tensor cores. TP6-slice 5-layer draft time `2,311 → 1,857 µs` (`−454 µs` per `C=1` step, default and `--turbo`), layer weights `351.9 → 266.6 MiB`/rank, and the MXFP8 layer storage is released after init (`286.0 MiB` of `SEC_DSPARK` slabs on the real `rank2.kimi` pack, net `~19 MiB`/rank). Quantizer bit-exact and GEMV `0`-ULP vs MXFP8 on the expanded weights; draft agreement with the MXFP8 drafter stays inside the MXFP8 rounding noise floor on real weights. `W4A8` was measured on the same real weights and rejected (depth-1 top-1 agreement `27–39%` vs a `54–61%` MXFP8 noise floor). `0` new `KIMI_*` env vars, `0` warnings / `0 B` spills, all pre-existing `dspark_tree` kernels SASS-identical.
+
 ## v1.2.0 (2026-12-08)
 
 Major exact-BF16-KV throughput, prefill, concurrency, drafter, opt-in `--turbo`, and serving release (`0` new `KIMI_*` env vars — still `39`, exact speculative verification against the same-engine reference path, `0` build warnings / `0 B` register spills on `sm_121a`, `15/15` `comm_v5` tests, `15/15` `REQUIRE_TAIL_PAGES=1 make test-unit` checks including `build/test_turbo_nvfp4` and 2M/2.5M 64-bit KV tail pages, `51/51` Rust frontend tests, `0/6` rank errors across the full official 6× Spark gate):

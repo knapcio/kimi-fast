@@ -6,9 +6,11 @@
 //   2. Real-Weight 5-Layer DSpark + Top-256 Markov + Confidence Parity (GPU MXFP8 vs CPU FP32)
 //   3. 1-Pass SpecTree & 2-Pass Causal Beam-Tree KimiStepState topological validity
 //   4. Live GB10 Hardware Latency Benchmark (TP1 single-GPU AND TP6 per-rank production slice!)
+//   6. Draft-only W6A8 layers: quantizer / GEMV exactness, caller-storage independence, TP6 slice latency
 #include "kimi_dspark_tree.h"
 #include "dspark_kernels.cuh"
 #include "kimi_kernels.cuh"
+#include "kimi_turbo_w6a8.cuh"
 
 #include <cuda_bf16.h>
 #include <cuda_fp8.h>
@@ -738,6 +740,208 @@ static bool test_single_graph(DSparkWeightsRef weights, cudaStream_t stream) {
     return ok && vote.votes == 16 && vote.checks == 34;
 }
 
+// ============================================================================
+// Draft-only W6A8 layers (MXFP6 E2M3 weights x MXFP8 activations). Lossless by construction: the target verifies
+// every draft token, so only draft speed and draft agreement change.
+// ============================================================================
+// Host expansion of W6 tiles to MXFP8 L1 tiles (exact: every E2M3 value is an E4M3 value).
+static void expand_w6_host(const std::vector<uint8_t>& w6, uint32_t N, uint32_t K, std::vector<uint8_t>& w8) {
+    const uint32_t P = K / 64u;
+    w8.assign(size_t(N) * K, 0u);
+    for (uint64_t tile = 0; tile < uint64_t(N / 8u) * P; tile++)
+        for (uint32_t g = 0; g < 8u; g++)
+            for (uint32_t kk = 0; kk < 64u; kk++)
+                w8[tile * 512u + g * 64u + kk] =
+                    kimi::turbo_e2m3_to_e4m3(kimi::turbo_w6_tile_code(w6.data() + tile * kimi::kW6TileBytes, g, kk));
+}
+
+// 6a. GPU quantizer == host turbo_w6_quant_block32 (bit-exact) and W6A8 GEMV == MXFP8 GEMV on the exactly expanded
+//     weights (0-ULP, same split-K order) for the fine (fused QKV) and wide (o / gate / down) launch paths,
+//     M = 1 / 7 / 16 / 23 (23 = the chunked context-ingest path) and the residual-add epilogue.
+static bool test_w6_gemv_exact(const DSparkWeightsRef& w, cudaStream_t stream) {
+    using namespace kimi::dspark;
+    struct Shape { const char* name; const uint8_t* w; const uint8_t* s; uint32_t N, K, add; };
+    const auto& L0 = w.layers[0];
+    const Shape shapes[] = {{"qkv 1536x7168", L0.w_q, L0.s_q, 1536u, 7168u, 0u},
+                            {"o 7168x1152", L0.w_o, L0.s_o, 7168u, 1152u, 1u},
+                            {"gate 2432x7168", L0.w_gate, L0.s_gate, 2432u, 7168u, 0u},
+                            {"down 7168x2432", L0.w_down, L0.s_down, 7168u, 2432u, 1u}};
+    constexpr uint32_t kMaxM = 23u;
+    bool ok = true;
+    for (const Shape& sh : shapes) {
+        const size_t wb = size_t(sh.N) * sh.K, sb = wb / 32u;
+        DeviceArray<uint8_t> w6(wb / 4u * 3u), s6(sb), w8x(wb), xq(kMaxM * sh.K), xs(kMaxM * sh.K / 32u);
+        DeviceArray<uint32_t> bad(1);
+        DeviceArray<__nv_bfloat16> y8(size_t(kMaxM) * sh.N), y6(size_t(kMaxM) * sh.N);
+        if (!w6.p || !s6.p || !w8x.p || !xq.p || !xs.p || !bad.p || !y8.p || !y6.p) return false;
+        std::vector<uint8_t> h8(wb), hs8(sb), h6(wb / 4u * 3u), hs6(sb), hx;
+        bool step = cudaMemset(bad.p, 0, 4) == cudaSuccess &&
+                    launch_dspark_quant_w6(sh.w, sh.s, w6.p, s6.p, sh.N, sh.K, bad.p, stream) &&
+                    cudaStreamSynchronize(stream) == cudaSuccess &&
+                    cudaMemcpy(h8.data(), sh.w, wb, cudaMemcpyDeviceToHost) == cudaSuccess &&
+                    cudaMemcpy(hs8.data(), sh.s, sb, cudaMemcpyDeviceToHost) == cudaSuccess &&
+                    cudaMemcpy(h6.data(), w6.p, h6.size(), cudaMemcpyDeviceToHost) == cudaSuccess &&
+                    cudaMemcpy(hs6.data(), s6.p, sb, cudaMemcpyDeviceToHost) == cudaSuccess;
+        uint32_t h_bad = 1u;
+        step = step && cudaMemcpy(&h_bad, bad.p, 4, cudaMemcpyDeviceToHost) == cudaSuccess && h_bad == 0u;
+        // Host reference of every (row, 64-K tile).
+        size_t quant_mism = 0;
+        const uint32_t P = sh.K / 64u, KB = sh.K / 32u;
+        for (uint32_t n = 0; step && n < sh.N; n++) {
+            for (uint32_t p = 0; p < P; p++) {
+                const uint64_t tile = uint64_t(n / 8u) * P + p;
+                uint32_t lo[2][4], hi[4] = {0u, 0u, 0u, 0u};
+                for (uint32_t blk = 0; blk < 2u; blk++) {
+                    uint32_t q8[8];
+                    std::memcpy(q8, h8.data() + tile * 512u + (n % 8u) * 64u + blk * 32u, 32u);
+                    const uint8_t sc = kimi::turbo_w6_quant_block32(q8, hs8[size_t(n) * KB + 2u * p + blk], blk,
+                                                                    lo[blk], hi);
+                    quant_mism += sc != hs6[size_t(n) * KB + 2u * p + blk];
+                }
+                const uint8_t* t6 = h6.data() + tile * kimi::kW6TileBytes;
+                for (uint32_t t = 0; t < 4u; t++) {
+                    uint32_t glo[2], ghi;
+                    std::memcpy(glo, t6 + (n % 8u) * 32u + t * 8u, 8u);
+                    std::memcpy(&ghi, t6 + kimi::kW6HiOffset + (n % 8u) * 16u + t * 4u, 4u);
+                    quant_mism += (glo[0] != lo[0][t]) + (glo[1] != lo[1][t]) + (ghi != hi[t]);
+                }
+            }
+        }
+        expand_w6_host(h6, sh.N, sh.K, hx);
+        step = step && quant_mism == 0 &&
+               cudaMemcpy(w8x.p, hx.data(), wb, cudaMemcpyHostToDevice) == cudaSuccess;
+        // Real activations: embedding rows viewed as [kMaxM, K].
+        launch_dspark_act_quant(w.embed_tokens + 4096u * DSPARK_HIDDEN, xq.p, xs.p, kMaxM, sh.K, stream);
+        size_t gemv_mism = 0;
+        for (uint32_t m : {1u, 7u, 16u, 23u}) {
+            const size_t ob = size_t(m) * sh.N * sizeof(__nv_bfloat16);
+            // Residual epilogue: both outputs start from the same real BF16 values.
+            step = step && cudaMemcpyAsync(y8.p, w.embed_tokens, ob, cudaMemcpyDeviceToDevice, stream) == cudaSuccess &&
+                   cudaMemcpyAsync(y6.p, w.embed_tokens, ob, cudaMemcpyDeviceToDevice, stream) == cudaSuccess;
+            const Mxfp8Seg s8{w8x.p, s6.p, y8.p, sh.N, sh.add}, s6g{w6.p, s6.p, y6.p, sh.N, sh.add};
+            launch_dspark_mxfp8_gemv(xq.p, xs.p, &s8, 1u, m, sh.K, stream);
+            launch_dspark_w6a8_gemv(xq.p, xs.p, &s6g, 1u, m, sh.K, stream);
+            std::vector<uint16_t> a(ob / 2u), b(ob / 2u);
+            step = step && cudaStreamSynchronize(stream) == cudaSuccess &&
+                   cudaMemcpy(a.data(), y8.p, ob, cudaMemcpyDeviceToHost) == cudaSuccess &&
+                   cudaMemcpy(b.data(), y6.p, ob, cudaMemcpyDeviceToHost) == cudaSuccess;
+            for (size_t i = 0; step && i < a.size(); i++) gemv_mism += a[i] != b[i];
+        }
+        std::printf("  [6a] %-15s quantizer vs host: %zu mismatches | W6A8 GEMV vs MXFP8(expanded), M=1/7/16/23: "
+                    "%zu BF16 diffs%s\n", sh.name, quant_mism, gemv_mism, sh.add ? " (residual add)" : "");
+        ok &= step && quant_mism == 0 && gemv_mism == 0;
+    }
+    return ok;
+}
+
+// Copies the first N*K weight bytes and N*K/32 scale bytes a geometry reads from each layer tensor.
+struct LayerCopies {
+    std::vector<std::pair<void*, size_t>> bufs;
+    ~LayerCopies() { for (auto& b : bufs) cudaFree(b.first); }
+    bool poison(int value) const {  // E4M3 NaN bytes / reserved UE8M0 scales / BF16 NaN norms
+        bool ok = true;
+        for (const auto& b : bufs) ok = ok && cudaMemset(b.first, value, b.second) == cudaSuccess;
+        return ok && cudaDeviceSynchronize() == cudaSuccess;
+    }
+    const uint8_t* dup(const uint8_t* src, size_t bytes) {
+        void* d = nullptr;
+        if (cudaMalloc(&d, bytes) != cudaSuccess) return nullptr;
+        bufs.push_back({d, bytes});
+        return cudaMemcpy(d, src, bytes, cudaMemcpyDeviceToDevice) == cudaSuccess ? static_cast<uint8_t*>(d) : nullptr;
+    }
+};
+
+static bool test_w6a8_layers(const DSparkWeightsRef& w, cudaStream_t stream) {
+    std::printf("\n=== [TEST 6] Draft-only W6A8 DSpark layers (lossless, KL = 0) ===\n");
+    if (!test_w6_gemv_exact(w, stream)) {
+        std::fprintf(stderr, "FAIL: W6 quantizer / GEMV exactness\n");
+        return false;
+    }
+    // TP6 per-rank slice geometry (as in TEST 3b).
+    DSparkWeightsRef w6 = w;
+    w6.local_q_heads = 16u; w6.local_kv_heads = 4u; w6.local_inter = 2432u; w6.local_fc_in = 6016u;
+    w6.local_vocab = 27312u;
+    const uint32_t q = 16u * DSPARK_HEAD_DIM, kv = 4u * DSPARK_HEAD_DIM, ff = 2432u, H = DSPARK_HIDDEN;
+    // 6b. The W6 context must not read the caller's layer storage after init: build one context from private
+    //     copies, poison the copies with E4M3 NaN bytes / reserved scales, and require bit-identical trees (graph
+    //     replay and eager) to a context built from the originals. The poisoned copies must be rejected by init.
+    LayerCopies cp;
+    DSparkWeightsRef wd = w6;
+    bool ok = true;
+    uint64_t mx_bytes = 0, w6_bytes = 0;
+    for (uint32_t l = 0; l < DSPARK_NUM_LAYERS && ok; l++) {
+        auto& L = wd.layers[l];
+        struct T { const uint8_t** w; const uint8_t** s; uint64_t nk; } ts[] = {
+            {&L.w_q, &L.s_q, uint64_t(q) * H}, {&L.w_k, &L.s_k, uint64_t(kv) * H}, {&L.w_v, &L.s_v, uint64_t(kv) * H},
+            {&L.w_o, &L.s_o, uint64_t(H) * q}, {&L.w_gate, &L.s_gate, uint64_t(ff) * H},
+            {&L.w_up, &L.s_up, uint64_t(ff) * H}, {&L.w_down, &L.s_down, uint64_t(H) * ff}};
+        for (auto& t : ts) {
+            *t.w = cp.dup(*t.w, t.nk);
+            *t.s = cp.dup(*t.s, t.nk / 32u);
+            ok &= *t.w && *t.s;
+            mx_bytes += t.nk + t.nk / 32u;
+            w6_bytes += t.nk / 4u * 3u + t.nk / 32u;
+        }
+        for (const __nv_bfloat16** n : {&L.input_ln, &L.post_ln}) {
+            *n = reinterpret_cast<const __nv_bfloat16*>(cp.dup(reinterpret_cast<const uint8_t*>(*n), H * 2u));
+            ok &= *n != nullptr;
+        }
+        for (const __nv_bfloat16** n : {&L.q_norm, &L.k_norm}) {
+            *n = reinterpret_cast<const __nv_bfloat16*>(cp.dup(reinterpret_cast<const uint8_t*>(*n), DSPARK_HEAD_DIM * 2u));
+            ok &= *n != nullptr;
+        }
+    }
+    DSparkWeightsRef wr = w6;
+    wr.draft_w6a8_layers = wd.draft_w6a8_layers = 1u;
+    DSparkTreeCtx *c_ref = nullptr, *c_dup = nullptr, *c_mx = nullptr, *c_bad = nullptr;
+    ok = ok && dspark_tree_init(&wr, 2048u, &c_ref) == KIMI_FAST_OK && dspark_tree_init(&wd, 2048u, &c_dup) == KIMI_FAST_OK &&
+         dspark_tree_init(&w6, 2048u, &c_mx) == KIMI_FAST_OK;
+    ok = ok && cp.poison(0xFF);
+    const KimiFastStatus bad_rc = ok ? dspark_tree_init(&wd, 2048u, &c_bad) : KIMI_FAST_ERR_CUDA;
+    ok = ok && bad_rc == KIMI_FAST_ERR_FORMAT && !c_bad;
+    uint32_t same = 0, steps = 0;
+    for (uint32_t i = 0; ok && i < 6u; i++) {
+        auto cfg = dspark_tree_default_config();
+        DSparkDraftTree ta{}, tb{};
+        cudaStream_t st = (i & 1u) ? stream : nullptr;  // graph capture + replay and eager
+        const __nv_bfloat16* ctx_rows = w.embed_tokens + (300u + i) * DSPARK_HIDDEN;
+        dspark_tree_set_kv_min_pos(c_ref, 38u + i);  // attend only to the two fresh context rows
+        dspark_tree_set_kv_min_pos(c_dup, 38u + i);
+        ok = dspark_tree_draft_step_ctx_bf16(c_ref, ctx_rows, 2u, 40u + i, 500u + i, &cfg, nullptr, &ta, nullptr, st) == KIMI_FAST_OK &&
+             dspark_tree_draft_step_ctx_bf16(c_dup, ctx_rows, 2u, 40u + i, 500u + i, &cfg, nullptr, &tb, nullptr, st) == KIMI_FAST_OK &&
+             cudaStreamSynchronize(stream) == cudaSuccess;
+        same += ok && !std::memcmp(&ta, &tb, sizeof(ta));
+        steps++;
+    }
+    std::printf("  [6b] private-copy context vs original-pointer context after poisoning the copies: %u/%u identical "
+                "trees | poisoned init -> %d (expect %d)\n", same, steps, int(bad_rc), int(KIMI_FAST_ERR_FORMAT));
+    ok = ok && same == steps;
+    // 6c. TP6 per-rank slice latency, 1-pass B = 12, kv = 128: MXFP8 vs W6A8 layers (eager, CUDA-event stages).
+    double lay[2] = {}, tot[2] = {};
+    const int WARMUP = 10, ITERS = 50;
+    for (int v = 0; ok && v < 2; v++) {
+        DSparkTreeCtx* c = v ? c_ref : c_mx;
+        auto cfg = dspark_tree_default_config();
+        KimiStepState state{};
+        DSparkDraftTree tree{};
+        for (int it = 0; it < WARMUP + ITERS && ok; it++) {
+            DSparkStepTiming tm{};
+            ok = dspark_tree_draft_step_ctx_bf16(c, w.embed_tokens + 1000u * DSPARK_HIDDEN, 1u, 128u + it, 1024u, &cfg,
+                                                 &state, &tree, &tm, nullptr) == KIMI_FAST_OK;
+            if (it >= WARMUP) { lay[v] += tm.layers_us / ITERS; tot[v] += tm.total_us / ITERS; }
+        }
+    }
+    std::printf("  [6c] TP6 slice 5-layers: MXFP8 %.0f us -> W6A8 %.0f us (-%.0f us, %.2fx) | draft total %.3f -> %.3f ms\n",
+                lay[0], lay[1], lay[0] - lay[1], lay[0] / std::max(1.0, lay[1]), tot[0] / 1000.0, tot[1] / 1000.0);
+    std::printf("  [6d] TP6 slice layer weights: MXFP8 %.1f MiB -> W6 %.1f MiB (6.25 bits/weight)\n",
+                double(mx_bytes) / 1048576.0, double(w6_bytes) / 1048576.0);
+    ok = ok && lay[1] < lay[0];
+    dspark_tree_free(c_ref);
+    dspark_tree_free(c_dup);
+    dspark_tree_free(c_mx);
+    return ok;
+}
+
 // Batched draft slots, KV history updates, sharded FC, and invalid requests.
 // ============================================================================
 static bool test_batched_dspark_slots(const DSparkWeightsRef& w) {
@@ -749,7 +953,7 @@ static bool test_batched_dspark_slots(const DSparkWeightsRef& w) {
         return false;
     }
 
-    if (!test_single_graph(w, st) || !test_draft_head(w, st)) {
+    if (!test_single_graph(w, st) || !test_draft_head(w, st) || !test_w6a8_layers(w, st)) {
         cudaStreamDestroy(st);
         std::fprintf(stderr, "C=1 graph parity or draft head benchmark failed\n");
         return false;

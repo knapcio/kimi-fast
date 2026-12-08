@@ -2,6 +2,7 @@
 // Top-256 Shortlist Markov Head + Causal Sliding-Window GQA (1-pass & 2-pass Beam-Tree).
 #include "dspark_kernels.cuh"
 #include "../include/kimi_ptx.cuh"
+#include "../include/kimi_turbo_w6a8.cuh"
 #include <math.h>
 
 namespace kimi::dspark {
@@ -352,9 +353,13 @@ void draft_int4_gemv(const uint4* weights, const uint16_t* params,
 }
 
 // ============================================================================
-// 5. Blackwell sm_121a L1 Tile-Packed MXFP8 m16n8k32 GEMV (M = 1..16, 0 spills!)
-//    Layout matches Exlr8Loader::quantize_bf16_to_l1_mxfp8 exactly:
+// 5. Blackwell sm_121a L1 Tile-Packed m16n8k32 GEMV with MXFP8 activations (M = 1..16, 0 spills!)
+//    MXFP8 weights (kW6 = false), layout of Exlr8Loader::quantize_bf16_to_l1_mxfp8:
 //      W[N/8][K/64][8 rows][64 bytes E4M3], S[N][K/32] UE8M0.
+//    W6 weights (kW6 = true, draft-only), the MXFP6 tiles of include/kimi_turbo_w6a8.cuh:
+//      W6[N/8][K/64][384 B: LO plane 8 x 4 lanes x 8 B, HI plane 8 x 4 lanes x 4 B], S[N][K/32] UE8M0.
+//    Both share activation fragments, scales and split-K reduction order, so the W6 kernel is 0-ULP identical
+//    to the MXFP8 kernel on the exactly expanded W6 weights.
 // ============================================================================
 struct Mxfp8SegPack {
     Mxfp8Seg s[3];
@@ -362,9 +367,46 @@ struct Mxfp8SegPack {
     uint32_t num;
 };
 
-template <int MT, int WN, int WK, int KU, int OCC>
+struct W6Frag {
+    uint2    lo;  // code bits [3:0] of the lane's 16 K values
+    uint32_t hi;  // code bits [5:4]
+};
+template <bool kW6> struct DsparkTileVec { using type = uint4; };  // 16 MXFP8 bytes per lane and 8x64 tile
+template <> struct DsparkTileVec<true> { using type = W6Frag; };   // 12 W6 bytes per lane and 8x64 tile
+
+__device__ __forceinline__ uint2 ld_evict_u2(const void* p, uint64_t pol) {
+    uint2 v;
+    asm volatile("ld.global.L1::no_allocate.L2::cache_hint.v2.u32 {%0,%1}, [%2], %3;"
+                 : "=r"(v.x), "=r"(v.y) : "l"(p), "l"(pol));
+    return v;
+}
+
+__device__ __forceinline__ uint32_t ld_evict_u32(const void* p, uint64_t pol) {
+    uint32_t v;
+    asm volatile("ld.global.L1::no_allocate.L2::cache_hint.u32 %0, [%1], %2;" : "=r"(v) : "l"(p), "l"(pol));
+    return v;
+}
+
+// E4M3 activations (A) x E2M3 weights (B) with UE8M0 block-32 scales.
+__device__ __forceinline__ void mma_a8w6_m16n8k32(float d[4], uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3,
+                                                  uint32_t b0, uint32_t b1, uint32_t sfa, uint32_t sfb) {
+    asm volatile(
+        "mma.sync.aligned.kind::mxf8f6f4.block_scale.scale_vec::1X.m16n8k32.row.col.f32.e4m3.e2m3.f32.ue8m0 "
+        "{%0,%1,%2,%3},{%4,%5,%6,%7},{%8,%9},{%0,%1,%2,%3},{%10},{%11,%12},{%13},{%14,%15};"
+        : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
+        : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1),
+          "r"(sfa), "h"(uint16_t(0)), "h"(uint16_t(0)),
+          "r"(sfb), "h"(uint16_t(0)), "h"(uint16_t(0)));
+}
+
+// Bits [3:0] of each byte from `lo`, bits [7:4] from `hi` (one LOP3; the MMA ignores bits [7:6]).
+__device__ __forceinline__ uint32_t w6_merge(uint32_t lo, uint32_t hi) {
+    return (lo & 0x0F0F0F0Fu) | (hi & 0xF0F0F0F0u);
+}
+
+template <int MT, int WN, int WK, int KU, int OCC, bool kW6>
 __global__ __launch_bounds__(WN * WK * 32, OCC)
-void dspark_mxfp8_gemv_kernel(
+void dspark_a8_gemv_kernel(
     const uint8_t* __restrict__ xq,
     const uint8_t* __restrict__ xs,
     Mxfp8SegPack segs,
@@ -408,6 +450,8 @@ void dspark_mxfp8_gemv_kernel(
 
     uint64_t pol = l2_evict_first_policy();
 
+    using WVec = typename DsparkTileVec<kW6>::type;
+    constexpr uint32_t kTileBytes = kW6 ? kW6TileBytes : 512u;
     float c[MT][4];
     const uint8_t* wrow[MT];
     const uint8_t* srow[MT];
@@ -416,7 +460,8 @@ void dspark_mxfp8_gemv_kernel(
         c[i][0] = c[i][1] = c[i][2] = c[i][3] = 0.0f;
         uint32_t nr = n0 + 8u * i;
         nr = (nr < N) ? nr : 0u;
-        wrow[i] = W + uint64_t(nr >> 3u) * (uint64_t(K) * 8u) + g * 64u + t * 16u;
+        wrow[i] = kW6 ? W + uint64_t(nr >> 3u) * (uint64_t(P) * kW6TileBytes) + lane * 8u
+                      : W + uint64_t(nr >> 3u) * (uint64_t(K) * 8u) + g * 64u + t * 16u;
         srow[i] = S + uint64_t(min(nr + g, N - 1u)) * KB;
     }
 
@@ -424,27 +469,33 @@ void dspark_mxfp8_gemv_kernel(
     bool live0 = (g < M);
     bool live1 = (g + 8u < M);
     bool odd   = (lane & 1u) != 0u;
-    bool lo    = (t < 2u);
+    [[maybe_unused]] bool lo = (t < 2u);  // MXFP8 B-fragment shuffle side (unused by W6)
 
     const uint8_t* arow0 = xq + uint64_t(live0 ? g : 0u) * K + off;
     const uint8_t* arow1 = xq + uint64_t(live1 ? (g + 8u) : 0u) * K + off;
     const uint8_t* srowa = xs + uint64_t(odd ? (live1 ? g + 8u : 0u) : (live0 ? g : 0u)) * KB;
     bool slive = odd ? live1 : live0;
 
-    uint4 ba[KU][MT], bb[KU][MT];
-    auto load_w = [&](uint4 (&b)[KU][MT], uint32_t p) {
+    WVec ba[KU][MT], bb[KU][MT];
+    auto load_w = [&](WVec (&b)[KU][MT], uint32_t p) {
 #pragma unroll
         for (int u = 0; u < KU; u++) {
             if (p + u < p1) {
 #pragma unroll
                 for (int i = 0; i < MT; i++) {
-                    b[u][i] = ld_evict_v4(wrow[i] + uint64_t(p + u) * 512u, pol);
+                    const uint8_t* tp = wrow[i] + uint64_t(p + u) * kTileBytes;
+                    if constexpr (kW6) {
+                        b[u][i].lo = ld_evict_u2(tp, pol);                                 // LO plane: lane * 8
+                        b[u][i].hi = ld_evict_u32(tp + (kW6HiOffset - 4u * lane), pol);    // HI plane: lane * 4
+                    } else {
+                        b[u][i] = ld_evict_v4(tp, pol);
+                    }
                 }
             }
         }
     };
 
-    auto compute = [&](const uint4 (&b)[KU][MT], uint32_t p) {
+    auto compute = [&](const WVec (&b)[KU][MT], uint32_t p) {
 #pragma unroll
         for (int u = 0; u < KU; u++) {
             if (p + u >= p1) break;
@@ -463,15 +514,22 @@ void dspark_mxfp8_gemv_kernel(
                 uint16_t sfbp = __ldg(reinterpret_cast<const uint16_t*>(srow[i] + kb0));
                 uint32_t sfb0 = uint32_t(sfbp & 0xFFu);
                 uint32_t sfb1 = uint32_t(sfbp >> 8u);
-                const uint4 w = b[u][i];
-                uint32_t s0 = lo ? w.z : w.x;
-                uint32_t s1 = lo ? w.w : w.y;
-                uint32_t r0 = __shfl_xor_sync(0xFFFFFFFFu, s0, 2);
-                uint32_t r1 = __shfl_xor_sync(0xFFFFFFFFu, s1, 2);
-                mma_mxfp8_m16n8k32(c[i], a0_0.x, a1_0.x, a0_0.y, a1_0.y,
-                                   lo ? w.x : r0, lo ? w.y : r1, sfa0, sfb0);
-                mma_mxfp8_m16n8k32(c[i], a0_1.x, a1_1.x, a0_1.y, a1_1.y,
-                                   lo ? r0 : w.z, lo ? r1 : w.w, sfa1, sfb1);
+                const WVec w = b[u][i];
+                if constexpr (kW6) {
+                    const uint32_t b00 = w6_merge(w.lo.x, w.hi << 4u), b01 = w6_merge(w.lo.x >> 4u, w.hi << 2u);
+                    const uint32_t b10 = w6_merge(w.lo.y, w.hi),       b11 = w6_merge(w.lo.y >> 4u, w.hi >> 2u);
+                    mma_a8w6_m16n8k32(c[i], a0_0.x, a1_0.x, a0_0.y, a1_0.y, b00, b01, sfa0, sfb0);
+                    mma_a8w6_m16n8k32(c[i], a0_1.x, a1_1.x, a0_1.y, a1_1.y, b10, b11, sfa1, sfb1);
+                } else {
+                    uint32_t s0 = lo ? w.z : w.x;
+                    uint32_t s1 = lo ? w.w : w.y;
+                    uint32_t r0 = __shfl_xor_sync(0xFFFFFFFFu, s0, 2);
+                    uint32_t r1 = __shfl_xor_sync(0xFFFFFFFFu, s1, 2);
+                    mma_mxfp8_m16n8k32(c[i], a0_0.x, a1_0.x, a0_0.y, a1_0.y,
+                                       lo ? w.x : r0, lo ? w.y : r1, sfa0, sfb0);
+                    mma_mxfp8_m16n8k32(c[i], a0_1.x, a1_1.x, a0_1.y, a1_1.y,
+                                       lo ? r0 : w.z, lo ? r1 : w.w, sfa1, sfb1);
+                }
             }
         }
     };
@@ -519,7 +577,7 @@ void dspark_mxfp8_gemv_kernel(
 }
 
 // Strided-K L1-MXFP8 GEMV for incremental w_fc tap slices (K_slice = 7168, K_full = 35840).
-// Preserves exact register footprint of dspark_mxfp8_gemv_kernel (0 B spills).
+// Preserves exact register footprint of dspark_a8_gemv_kernel (0 B spills).
 // Design inspired by kindlingai/tessera PR #2367 by mmastrac.
 template <int MT, int WN, int WK, int KU, int OCC>
 __global__ __launch_bounds__(WN * WK * 32, OCC)
@@ -2146,7 +2204,10 @@ cudaError_t draft_int4_head_local_bytes(size_t* bytes) {
     return cudaSuccess;
 }
 
-void launch_dspark_mxfp8_gemv(
+namespace {
+
+template <bool kW6>
+void launch_dspark_a8_gemv(
     const uint8_t* xq, const uint8_t* xs,
     const Mxfp8Seg* segs, uint32_t num_segs,
     uint32_t M, uint32_t K, cudaStream_t stream, const uint32_t* M_dev)
@@ -2173,13 +2234,31 @@ void launch_dspark_mxfp8_gemv(
         uint32_t grid_x = sp.row0[num_segs] / rows_cta;
         if (grid_x == 0u) continue;
         if (use_fine) {
-            dspark_mxfp8_gemv_kernel<1, 1, 4, 2, 4><<<grid_x, 128, 0, stream>>>(
+            dspark_a8_gemv_kernel<1, 1, 4, 2, 4, kW6><<<grid_x, 128, 0, stream>>>(
                 xq + uint64_t(m0) * K, xs + uint64_t(m0) * kb, sp, mc, K, mdev_chunk);
         } else {
-            dspark_mxfp8_gemv_kernel<1, 2, 4, 4, 2><<<grid_x, 256, 0, stream>>>(
+            dspark_a8_gemv_kernel<1, 2, 4, 4, 2, kW6><<<grid_x, 256, 0, stream>>>(
                 xq + uint64_t(m0) * K, xs + uint64_t(m0) * kb, sp, mc, K, mdev_chunk);
         }
     }
+}
+
+}  // namespace
+
+void launch_dspark_mxfp8_gemv(
+    const uint8_t* xq, const uint8_t* xs,
+    const Mxfp8Seg* segs, uint32_t num_segs,
+    uint32_t M, uint32_t K, cudaStream_t stream, const uint32_t* M_dev)
+{
+    launch_dspark_a8_gemv<false>(xq, xs, segs, num_segs, M, K, stream, M_dev);
+}
+
+void launch_dspark_w6a8_gemv(
+    const uint8_t* xq, const uint8_t* xs,
+    const Mxfp8Seg* segs, uint32_t num_segs,
+    uint32_t M, uint32_t K, cudaStream_t stream, const uint32_t* M_dev)
+{
+    launch_dspark_a8_gemv<true>(xq, xs, segs, num_segs, M, K, stream, M_dev);
 }
 
 void launch_dspark_mxfp8_gemv_kslice(
