@@ -3,9 +3,10 @@
 // Tests:
 //   1. Real Layer 3 Kimi-K3.1-Pro-exlr8-k1p5 DSA Indexer + MLA Parity vs CPU FP32
 //   2. Exact Top-2048 Oracle (All-Equal Ties, 1-ULP Near-Ties, 6-Way Sharded 1M Context!)
-//   3. Certified Lossless DSA Page Pruning Oracle Check (0 diffs across 4 hard regimes!)
+//   3. Certified Lossless DSA Sub-Page Pruning Oracle Check (0 diffs + CPU-certified bounds)
 //   4. 12-Node Branching SpecTree-Causal Paged MLA Equivalence + Accepted-Path Commit + OOM Gate
 //   5. Live GB10 CUDA-Event Latency Table (8k, 64k, 262k, 1M 6-way sharded per-rank)
+//   7. Commit-Path Page + Sub-Page Bounds Bit-Exactness (single + batched commit)
 #include "kimi_ctx_v6.h"
 
 #include <cuda_bf16.h>
@@ -15,6 +16,7 @@
 #include <unistd.h>
 
 #include <algorithm>
+#include <cfenv>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -297,6 +299,21 @@ static void cpu_mla_attend_row(
     }
 }
 
+__device__ __forceinline__ uint64_t mix64_dev(uint64_t x) {
+    x = (x ^ (x >> 30)) * 0xBF58476D1CE4E5B9ull;
+    x = (x ^ (x >> 27)) * 0x94D049BB133111EBull;
+    return x ^ (x >> 31);
+}
+
+__device__ __forceinline__ uint32_t temporal_topic_id(uint32_t pos, uint64_t seed) {
+    uint32_t s = pos >> 5u;
+    for (uint32_t back = 0u; back < 32u && s > 0u; back++) {
+        if ((mix64_dev(seed ^ (uint64_t(s) * 0xD1B54A32D192ED03ull)) & 7u) < 3u) break;
+        s--;
+    }
+    return uint32_t(mix64_dev(seed ^ 0x5151ull ^ (uint64_t(s) * 0x9E3779B97F4A7C15ull)) >> 59u);
+}
+
 // Fast GPU clustered page generator for 64k / 262k / 1M stress & pruning benchmarks!
 __global__ __launch_bounds__(256, 4)
 void gen_clustered_dsa_keys_kernel(
@@ -304,7 +321,8 @@ void gen_clustered_dsa_keys_kernel(
     const uint32_t* __restrict__ owned_pages,
     uint32_t num_owned_pages,
     uint32_t committed_kv_len,
-    uint32_t mode,  // 0 = clustered semantic pages, 1 = shuffled random, 2 = all-equal ties, 3 = near-tie ULP
+    uint32_t mode,  // 0 = clustered semantic pages, 1 = shuffled random, 2 = all-equal ties, 3 = near-tie ULP,
+                    // 4 = temporal topic segments
     uint64_t seed)
 {
     uint32_t phys = blockIdx.x;
@@ -326,7 +344,11 @@ void gen_clustered_dsa_keys_kernel(
     }
 
     // Topic cluster id per logical page (32 distinct clusters -> realistic semantic locality!)
-    uint32_t topic = (mode == 0u) ? ((lp * 2654435761u) >> 27u) : ((pos * 2654435761u) >> 27u);
+    // Mode 4: temporal topic segments (new topic at a 32-token boundary with p = 3/8, mean
+    // ~85 tokens, NOT aligned to 64/256-token sub-pages/pages).
+    uint32_t topic = (mode == 0u) ? ((lp * 2654435761u) >> 27u)
+                   : (mode == 4u) ? temporal_topic_id(pos, seed)
+                                  : ((pos * 2654435761u) >> 27u);
     uint64_t h_base = seed ^ (uint64_t(pos) * 0x9E3779B97F4A7C15ull);
 
     for (uint32_t d = 0u; d < CTX_V6_DSA_DIM; d++) {
@@ -337,7 +359,7 @@ void gen_clustered_dsa_keys_kernel(
         float noise = (float(int32_t(x >> 40) - (1 << 23)) / float(1 << 23));
 
         float val;
-        if (mode == 0u) {
+        if (mode == 0u || mode == 4u) {
             // Clustered semantic page: strong topic direction on 4 dims + small per-token jitter
             float c = ((d >> 2u) == topic) ? 1.8f : -0.15f;
             val = c + noise * 0.12f;
@@ -374,6 +396,80 @@ void gen_synthetic_mla_pages_kernel(
             page[uint64_t(t) * CTX_V6_MLA_DIM + KIMI_KV_LATENT + tid * 2u + 1u] = __float2bfloat16_rn(v * 0.2f);
         }
     }
+}
+
+// Page + sub-page bounds after incremental updates must equal a full rebuild bit-for-bit.
+static bool bounds_match_full_rebuild(CtxV6LayerPool& pool) {
+    const size_t np = pool.max_local_pages, ns = np * CTX_V6_SUBS_PER_PAGE;
+    std::vector<CtxV6PageBounds> p_inc(np), p_full(np);
+    std::vector<CtxV6SubBounds> s_inc(ns), s_full(ns);
+    cudaDeviceSynchronize();
+    cudaMemcpy(p_inc.data(), pool.d_page_bounds, np * sizeof(CtxV6PageBounds), cudaMemcpyDeviceToHost);
+    cudaMemcpy(s_inc.data(), pool.d_sub_bounds, ns * sizeof(CtxV6SubBounds), cudaMemcpyDeviceToHost);
+    ctx_v6_dsa_rebuild_bounds(&pool, pool.committed_kv_len, 0);
+    cudaDeviceSynchronize();
+    cudaMemcpy(p_full.data(), pool.d_page_bounds, np * sizeof(CtxV6PageBounds), cudaMemcpyDeviceToHost);
+    cudaMemcpy(s_full.data(), pool.d_sub_bounds, ns * sizeof(CtxV6SubBounds), cudaMemcpyDeviceToHost);
+    return std::memcmp(p_inc.data(), p_full.data(), np * sizeof(CtxV6PageBounds)) == 0 &&
+           std::memcmp(s_inc.data(), s_full.data(), ns * sizeof(CtxV6SubBounds)) == 0;
+}
+
+// CPU replica of the device decode frame: step = RU(RU(k_max - k_min) * 0x1.010102p-8).
+static float sub_code_step_cpu(float mn, float mx) {
+    const int old = std::fegetround();
+    std::fesetround(FE_UPWARD);
+    volatile float a = mx, b = mn, c = 0x1.010102p-8f;
+    volatile float d = a - b;
+    volatile float st = d * c;
+    std::fesetround(old);
+    return st;
+}
+
+// Independent CPU certification of every committed sub-page: all keys lie inside the decoded
+// box, and inside the decoded-center ball of the stored radius. Returns #violations.
+static uint64_t verify_sub_bounds_cpu(const CtxV6LayerPool& pool, uint32_t kv_len, uint32_t* n_checked) {
+    const uint32_t np = pool.max_local_pages;
+    std::vector<uint32_t> owned(np);
+    std::vector<CtxV6PageBounds> pb(np);
+    std::vector<CtxV6SubBounds> sb(size_t(np) * CTX_V6_SUBS_PER_PAGE);
+    std::vector<uint16_t> keys(size_t(np) * CTX_V6_PAGE_TOKENS * CTX_V6_DSA_DIM);
+    cudaDeviceSynchronize();
+    cudaMemcpy(owned.data(), pool.d_owned_pages, np * 4u, cudaMemcpyDeviceToHost);
+    cudaMemcpy(pb.data(), pool.d_page_bounds, pb.size() * sizeof(CtxV6PageBounds), cudaMemcpyDeviceToHost);
+    cudaMemcpy(sb.data(), pool.d_sub_bounds, sb.size() * sizeof(CtxV6SubBounds), cudaMemcpyDeviceToHost);
+    cudaMemcpy(keys.data(), pool.d_dsa_pages, keys.size() * 2u, cudaMemcpyDeviceToHost);
+    uint64_t bad = 0u;
+    uint32_t checked = 0u;
+    for (uint32_t p = 0u; p < np; p++) {
+        const uint32_t page_start = owned[p] << CTX_V6_PAGE_SHIFT;
+        for (uint32_t s = 0u; s < CTX_V6_SUBS_PER_PAGE; s++) {
+            const uint32_t s0 = page_start + s * CTX_V6_SUB_TOKENS;
+            const uint32_t sv = (kv_len > s0) ? std::min(kv_len - s0, CTX_V6_SUB_TOKENS) : 0u;
+            const CtxV6SubBounds& b = sb[size_t(p) * CTX_V6_SUBS_PER_PAGE + s];
+            if (b.valid_count != sv) { bad++; continue; }
+            if (sv == 0u) continue;
+            checked++;
+            float lo[CTX_V6_DSA_DIM], hi[CTX_V6_DSA_DIM], cc[CTX_V6_DSA_DIM];
+            for (uint32_t d = 0u; d < CTX_V6_DSA_DIM; d++) {
+                const float st = sub_code_step_cpu(pb[p].k_min[d], pb[p].k_max[d]);
+                lo[d] = std::fmaf(float(b.lo_code[d]), st, pb[p].k_min[d]);
+                hi[d] = std::fmaf(float(b.hi_code[d]), st, pb[p].k_min[d]);
+                cc[d] = std::fmaf(float(b.c_code[d]), st, pb[p].k_min[d]);
+            }
+            for (uint32_t t = 0u; t < sv; t++) {
+                const uint16_t* k = &keys[(size_t(p) * CTX_V6_PAGE_TOKENS + s * CTX_V6_SUB_TOKENS + t) * CTX_V6_DSA_DIM];
+                double r2 = 0.0;
+                for (uint32_t d = 0u; d < CTX_V6_DSA_DIM; d++) {
+                    const float v = bf16_to_f32(k[d]);
+                    if (!(v >= lo[d] && v <= hi[d])) bad++;
+                    r2 += (double(v) - double(cc[d])) * (double(v) - double(cc[d]));
+                }
+                if (!(std::sqrt(r2) <= double(b.radius))) bad++;
+            }
+        }
+    }
+    if (n_checked) *n_checked = checked;
+    return bad;
 }
 
 // ============================================================================
@@ -553,16 +649,18 @@ static bool test_real_layer3_parity(const char* layer3_path) {
     }
     cudaDeviceSynchronize();
     {
-        std::vector<CtxV6PageBounds> b_inc(pool.max_local_pages), b_full(pool.max_local_pages);
-        cudaMemcpy(b_inc.data(), pool.d_page_bounds, b_inc.size() * sizeof(CtxV6PageBounds), cudaMemcpyDeviceToHost);
-        ctx_v6_dsa_rebuild_bounds(&pool, pool.committed_kv_len, 0);
-        cudaDeviceSynchronize();
-        cudaMemcpy(b_full.data(), pool.d_page_bounds, b_full.size() * sizeof(CtxV6PageBounds), cudaMemcpyDeviceToHost);
-        if (std::memcmp(b_inc.data(), b_full.data(), b_inc.size() * sizeof(CtxV6PageBounds)) != 0) {
+        if (!bounds_match_full_rebuild(pool)) {
             std::fprintf(stderr, "FAIL: Incremental chunked ingest bounds differed from full rebuild!\n");
             return false;
         }
-        std::printf("  [PARITY] Incremental O(new_tokens) 137-tok chunk ingest bounds: BIT-EXACT vs full rebuild!\n");
+        uint32_t n_sub = 0u;
+        uint64_t viol = verify_sub_bounds_cpu(pool, pool.committed_kv_len, &n_sub);
+        if (viol != 0u) {
+            std::fprintf(stderr, "FAIL: %llu sub-page bound violations (CPU certification)!\n",
+                         (unsigned long long)viol);
+            return false;
+        }
+        std::printf("  [PARITY] Incremental O(new_tokens) 137-tok chunk ingest page + sub-page bounds: BIT-EXACT vs full rebuild; %u sub-pages CPU-certified (0 violations)\n", n_sub);
     }
 
     // Run GPU Exact DSA Top-2048 (Exhaustive + Certified Pruned) & MLA Attention on row 0..3
@@ -717,8 +815,10 @@ static bool test_exact_ties_and_sharded_1m() {
         // Report exact 24-layer BF16 RAM footprint!
         double mla_gib = double(24ull * rpools[0].max_local_pages * 256ull * 576ull * 2ull) / double(1ull << 30);
         double dsa_gib = double(24ull * rpools[0].max_local_pages * 256ull * 128ull * 2ull) / double(1ull << 30);
-        double bnd_mib = double(24ull * rpools[0].max_local_pages * sizeof(CtxV6PageBounds)) / double(1ull << 20);
-        std::printf("  [MEM]  1M (1,048,576) 6-Way Sharded Exact BF16 (24 MLA layers): %.2f GiB MLA + %.2f GiB DSA + %.1f MiB bounds = %.2f GiB/rank (vs 33.00 GiB replicated!)\n",
+        double bnd_mib = double(24ull * rpools[0].max_local_pages *
+                                (sizeof(CtxV6PageBounds) + CTX_V6_SUBS_PER_PAGE * sizeof(CtxV6SubBounds))) /
+                         double(1ull << 20);
+        std::printf("  [MEM]  1M (1,048,576) 6-Way Sharded Exact BF16 (24 MLA layers): %.2f GiB MLA + %.2f GiB DSA + %.1f MiB page+sub-page bounds = %.2f GiB/rank (vs 33.00 GiB replicated!)\n",
                     mla_gib, dsa_gib, bnd_mib, mla_gib + dsa_gib + bnd_mib / 1024.0);
 
         CtxV6DsaScratch sc{};
@@ -801,7 +901,7 @@ static bool test_exact_ties_and_sharded_1m() {
 // TEST 3: Certified Lossless DSA Page Pruning Oracle Check (0 Diffs!)
 // ============================================================================
 static bool test_certified_pruning_oracle() {
-    std::printf("\n=== [TEST 3] Certified Lossless DSA Page Pruning Oracle Check (0 Diffs!) ===\n");
+    std::printf("\n=== [TEST 3] Certified Lossless DSA Sub-Page Pruning Oracle Check (0 Diffs!) ===\n");
     Rng rng(0x55AA55AA12345678ull);
 
     struct Regime { const char* name; uint32_t kv_len; uint32_t world; uint32_t mode; bool neg_weights; };
@@ -811,19 +911,25 @@ static bool test_certified_pruning_oracle() {
         {"64K Adversarial Near-Ties (1-ULP)",  65536u,   1u, 3u, true},
         {"262K Clustered Semantic (signed w)", 262144u,  1u, 0u, true},
         {"1M Sharded Rank-0 (175K local)",     1048576u, 6u, 0u, true},
+        {"262K Temporal Topics (~85-tok segs)", 262144u, 1u, 4u, true},
+        {"1M Sharded Temporal (175K local)",   1048576u, 6u, 4u, true},
     };
 
-    // Build realistic topic-aligned query with mixed positive + negative head weights!
-    std::vector<uint16_t> h_q(32u * 128u);
-    std::vector<float> h_w(32u);
-    for (uint32_t h = 0; h < 32u; h++) {
-        uint32_t fav_topic = h % 3u;  // Query attends strongly to 3 of 32 topics!
-        for (uint32_t d = 0; d < 128u; d++) {
-            float v = ((d >> 2u) == fav_topic) ? 1.5f : rng.uniform_signed(0.15f);
-            h_q[h * 128u + d] = f32_to_bf16(v);
+    // Build realistic topic-aligned queries (2 rows -> the pruned path is active for every
+    // regime) with mixed positive + negative head weights!
+    const uint32_t R = 2u;
+    std::vector<uint16_t> h_q(R * 32u * 128u);
+    std::vector<float> h_w(R * 32u);
+    for (uint32_t r = 0; r < R; r++) {
+        for (uint32_t h = 0; h < 32u; h++) {
+            uint32_t fav_topic = h % 3u + 3u * r;  // Each row attends strongly to 3 of 32 topics!
+            for (uint32_t d = 0; d < 128u; d++) {
+                float v = ((d >> 2u) == fav_topic) ? 1.5f : rng.uniform_signed(0.15f);
+                h_q[(r * 32u + h) * 128u + d] = f32_to_bf16(v);
+            }
+            // Mix positive and negative head weights (every 4th head negative!)
+            h_w[r * 32u + h] = ((h & 3u) == 3u) ? -0.4f : 0.8f;
         }
-        // Mix positive and negative head weights (every 4th head negative!)
-        h_w[h] = ((h & 3u) == 3u) ? -0.4f : 0.8f;
     }
     __nv_bfloat16* d_q = nullptr;
     float* d_w = nullptr;
@@ -835,15 +941,15 @@ static bool test_certified_pruning_oracle() {
     uint32_t *d_sl0 = nullptr, *d_pos0 = nullptr, *d_cnt0 = nullptr;
     uint32_t *d_sl1 = nullptr, *d_pos1 = nullptr, *d_cnt1 = nullptr;
     float *d_sc0 = nullptr, *d_sc1 = nullptr;
-    cudaMalloc(&d_sl0, 2048 * 4); cudaMalloc(&d_pos0, 2048 * 4); cudaMalloc(&d_sc0, 2048 * 4); cudaMalloc(&d_cnt0, 4);
-    cudaMalloc(&d_sl1, 2048 * 4); cudaMalloc(&d_pos1, 2048 * 4); cudaMalloc(&d_sc1, 2048 * 4); cudaMalloc(&d_cnt1, 4);
+    cudaMalloc(&d_sl0, R * 2048 * 4); cudaMalloc(&d_pos0, R * 2048 * 4); cudaMalloc(&d_sc0, R * 2048 * 4); cudaMalloc(&d_cnt0, R * 4);
+    cudaMalloc(&d_sl1, R * 2048 * 4); cudaMalloc(&d_pos1, R * 2048 * 4); cudaMalloc(&d_sc1, R * 2048 * 4); cudaMalloc(&d_cnt1, R * 4);
 
     for (const auto& rg : regimes) {
         CtxV6PoolConfig pc{rg.kv_len, 0u, rg.world, 1u};
         CtxV6LayerPool pool{};
         CtxV6DsaScratch sc{};
         ctx_v6_pool_init(&pc, &pool);
-        ctx_v6_dsa_scratch_init(pool.max_local_pages, 1u, &sc);
+        ctx_v6_dsa_scratch_init(pool.max_local_pages, R, &sc);
         pool.committed_kv_len = rg.kv_len;
         gen_clustered_dsa_keys_kernel<<<pool.max_local_pages, 256>>>(
             pool.d_dsa_pages, pool.d_owned_pages, pool.max_local_pages, rg.kv_len, rg.mode, 777ull);
@@ -852,34 +958,41 @@ static bool test_certified_pruning_oracle() {
 
         // Oracle: Exhaustive Top-2048
         ctx_v6_dsa_select_topk(&pool, &sc, d_q, nullptr, d_w, nullptr, nullptr,
-                               1u, 2048u, 0u, 0u, d_sl0, d_pos0, d_sc0, d_cnt0, nullptr, 0);
+                               R, 2048u, 0u, 0u, d_sl0, d_pos0, d_sc0, d_cnt0, nullptr, 0);
         // Candidate: Certified Lossless Pruned Top-2048
         CtxV6DsaStats stats{};
         ctx_v6_dsa_select_topk(&pool, &sc, d_q, nullptr, d_w, nullptr, nullptr,
-                               1u, 2048u, 0u, 1u, d_sl1, d_pos1, d_sc1, d_cnt1, &stats, 0);
+                               R, 2048u, 0u, 1u, d_sl1, d_pos1, d_sc1, d_cnt1, &stats, 0);
         cudaDeviceSynchronize();
 
-        std::vector<uint32_t> p0(2048u), p1(2048u);
-        std::vector<float> s0(2048u), s1(2048u);
-        uint32_t c0 = 0, c1 = 0;
-        cudaMemcpy(p0.data(), d_pos0, 2048 * 4, cudaMemcpyDeviceToHost);
-        cudaMemcpy(p1.data(), d_pos1, 2048 * 4, cudaMemcpyDeviceToHost);
-        cudaMemcpy(s0.data(), d_sc0,  2048 * 4, cudaMemcpyDeviceToHost);
-        cudaMemcpy(s1.data(), d_sc1,  2048 * 4, cudaMemcpyDeviceToHost);
-        cudaMemcpy(&c0, d_cnt0, 4, cudaMemcpyDeviceToHost);
-        cudaMemcpy(&c1, d_cnt1, 4, cudaMemcpyDeviceToHost);
+        std::vector<uint32_t> p0(R * 2048u), p1(R * 2048u), l0(R * 2048u), l1(R * 2048u), c0(R), c1(R);
+        std::vector<float> s0(R * 2048u), s1(R * 2048u);
+        cudaMemcpy(p0.data(), d_pos0, R * 2048 * 4, cudaMemcpyDeviceToHost);
+        cudaMemcpy(p1.data(), d_pos1, R * 2048 * 4, cudaMemcpyDeviceToHost);
+        cudaMemcpy(l0.data(), d_sl0,  R * 2048 * 4, cudaMemcpyDeviceToHost);
+        cudaMemcpy(l1.data(), d_sl1,  R * 2048 * 4, cudaMemcpyDeviceToHost);
+        cudaMemcpy(s0.data(), d_sc0,  R * 2048 * 4, cudaMemcpyDeviceToHost);
+        cudaMemcpy(s1.data(), d_sc1,  R * 2048 * 4, cudaMemcpyDeviceToHost);
+        cudaMemcpy(c0.data(), d_cnt0, R * 4, cudaMemcpyDeviceToHost);
+        cudaMemcpy(c1.data(), d_cnt1, R * 4, cudaMemcpyDeviceToHost);
 
-        uint32_t diffs = 0u;
-        for (uint32_t i = 0; i < 2048u; i++) {
-            if (p0[i] != p1[i] || s0[i] != s1[i]) diffs++;
+        uint32_t diffs = 0u;  // worst row
+        for (uint32_t r = 0; r < R; r++) {
+            uint32_t d = (c0[r] != c1[r]) ? 2048u : 0u;
+            for (uint32_t i = r * 2048u; i < (r + 1u) * 2048u && d == 0u; i++) {
+                if (p0[i] != p1[i] || l0[i] != l1[i] || std::memcmp(&s0[i], &s1[i], 4) != 0) d++;
+            }
+            diffs = std::max(diffs, d);
         }
-        std::printf("  [%s] %-36s | diffs=%u/2048 | pruned=%u/%u pages (%.1f%%)\n",
-                    (diffs == 0u && c0 == c1) ? "PASS" : "FAIL",
-                    rg.name, diffs, stats.pruned_pages, stats.total_pages, stats.prune_ratio * 100.0f);
+        uint64_t viol = verify_sub_bounds_cpu(pool, rg.kv_len, nullptr);
+        std::printf("  [%s] %-36s | diffs=%u/2048 | pruned=%u/%u sub-pages (%.1f%%), %u/%u whole pages | bound violations=%llu\n",
+                    (diffs == 0u && viol == 0u) ? "PASS" : "FAIL",
+                    rg.name, diffs, stats.pruned_subpages, stats.total_subpages, stats.prune_ratio * 100.0f,
+                    stats.pruned_pages, stats.total_pages, (unsigned long long)viol);
 
         ctx_v6_dsa_scratch_free(&sc);
         ctx_v6_pool_free(&pool);
-        if (diffs != 0u || c0 != c1) return false;
+        if (diffs != 0u || viol != 0u) return false;
     }
 
     cudaFree(d_q); cudaFree(d_w);
@@ -1442,6 +1555,66 @@ static bool test_tree_mla_and_commit() {
     cudaFree(d_k_proj); cudaFree(d_knw); cudaFree(d_knb); cudaFree(d_q_idx);
     cudaFree(d_hw); cudaFree(d_mask); cudaFree(d_dep);
     return true;
+}
+
+// ============================================================================
+// TEST 7: Commit-Path Page + Sub-Page Bounds (single-layer + 2-layer batched commit)
+//   After 120 accepted-path commits (crossing 64-token sub-page and 256-token page
+//   boundaries), incrementally maintained bounds must equal a full rebuild bit-for-bit
+//   and every sub-page bound must pass the independent CPU certification.
+// ============================================================================
+static bool test_commit_sub_bounds() {
+    std::printf("\n=== [TEST 7] Commit-Path Page + Sub-Page Bounds (single + 2-layer batched) ===\n");
+    Rng rng(0x7A7A7A7A01234567ull);
+    const uint32_t KV0 = 1000u, CAP = 4096u, L = 2u, NODES = 8u;
+    CtxV6LayerPool pools[L]{};
+    std::vector<uint16_t> h_dsa(size_t(KV0) * 128u), h_mla(size_t(KV0) * 576u);
+    for (auto& v : h_dsa) v = f32_to_bf16(rng.uniform_signed(1.0f));
+    for (auto& v : h_mla) v = f32_to_bf16(rng.uniform_signed(0.5f));
+    __nv_bfloat16 *d_dsa = nullptr, *d_mla = nullptr;
+    cudaMalloc(&d_dsa, h_dsa.size() * 2);
+    cudaMalloc(&d_mla, h_mla.size() * 2);
+    cudaMemcpy(d_dsa, h_dsa.data(), h_dsa.size() * 2, cudaMemcpyHostToDevice);
+    cudaMemcpy(d_mla, h_mla.data(), h_mla.size() * 2, cudaMemcpyHostToDevice);
+    for (uint32_t l = 0; l < L; l++) {
+        CtxV6PoolConfig pc{CAP, 0u, 1u, 1u};
+        if (ctx_v6_pool_init(&pc, &pools[l]) != KIMI_FAST_OK) return false;
+        ctx_v6_dsa_ingest_committed(&pools[l], d_dsa, 0u, KV0, 0);
+        ctx_v6_mla_ingest_committed(&pools[l], d_mla, 0u, KV0, 0);
+    }
+    std::vector<uint16_t> h_sd(NODES * 128u), h_sm(NODES * 576u);
+    const uint32_t path[3] = {0u, 2u, 5u};
+    bool ok = true;
+    for (uint32_t step = 0u; step < 120u && ok; step++) {
+        for (uint32_t l = 0; l < L; l++) {
+            for (auto& v : h_sd) v = f32_to_bf16(rng.uniform_signed(step % 7u == 0u ? 3.0f : 1.0f));
+            for (auto& v : h_sm) v = f32_to_bf16(rng.uniform_signed(0.5f));
+            cudaMemcpy(pools[l].d_stage_dsa, h_sd.data(), h_sd.size() * 2, cudaMemcpyHostToDevice);
+            cudaMemcpy(pools[l].d_stage_mla, h_sm.data(), h_sm.size() * 2, cudaMemcpyHostToDevice);
+            pools[l].staged_dsa_count = pools[l].staged_mla_count = pools[l].staged_count = NODES;
+        }
+        KimiFastStatus st = (step & 1u)
+            ? ctx_v6_commit_tree_path_multi(pools, L, path, 3u, 0u, 0)
+            : ctx_v6_commit_tree_path(&pools[step % L], path, 3u, 0u, 0);
+        if (!(step & 1u)) {  // keep both layers at the same length: commit the other layer too
+            st = (st == KIMI_FAST_OK) ? ctx_v6_commit_tree_path(&pools[(step + 1u) % L], path, 3u, 0u, 0) : st;
+        }
+        ok = (st == KIMI_FAST_OK);
+    }
+    uint32_t n_sub = 0u;
+    uint64_t viol = 0u;
+    for (uint32_t l = 0; l < L && ok; l++) {
+        ok = bounds_match_full_rebuild(pools[l]);
+        uint32_t n = 0u;
+        viol += verify_sub_bounds_cpu(pools[l], pools[l].committed_kv_len, &n);
+        n_sub += n;
+    }
+    ok = ok && (viol == 0u) && (pools[0].committed_kv_len == KV0 + 360u);
+    std::printf("  [%s] 7a. 120 commits (kv %u -> %u, single + batched): page + sub-page bounds BIT-EXACT vs full rebuild | %u sub-pages CPU-certified, violations=%llu\n",
+                ok ? "PASS" : "FAIL", KV0, pools[0].committed_kv_len, n_sub, (unsigned long long)viol);
+    for (uint32_t l = 0; l < L; l++) ctx_v6_pool_free(&pools[l]);
+    cudaFree(d_dsa); cudaFree(d_mla);
+    return ok;
 }
 
 // ============================================================================
@@ -2133,6 +2306,7 @@ int main(int argc, char** argv) {
     if (!test_certified_pruning_oracle()) return 1;
     if (!test_tree_mla_and_commit()) return 1;
     if (!test_batched_multi_seq_mla()) return 1;
+    if (!test_commit_sub_bounds()) return 1;
     bench_gb10_latency_table();
 
     std::printf("\nALL CTX_V6 TESTS PASSED!\n");

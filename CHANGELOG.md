@@ -29,6 +29,17 @@ All notable milestones for `kimi-fast` are recorded here. Component measurements
 
 ---
 
+## Unreleased
+
+### Certified 64-Token Sub-Page DSA Pruning (`ctx_v6/`, exact `0/2048`)
+
+- **Sub-page certificates:** each 64-token sub-page stores an 8-bit box + ball certificate inside its page box (`400 B`). Every code is checked against the exact device decode, and pruning uses `min(box, ball)` per head with FP32 rounding slack. Metadata is `49.3 MiB/rank` at `1M` sharded and `98.5 MiB/rank` at `2M` (`+25.0` / `+50.0 MiB` over page bounds). No new `KIMI_*` env vars.
+- **Faster selection:**
+  - Seeds come from a radix-select of the top sub-pages by bound.
+  - The persistent, row-balanced 4-key scorer stays bit-identical to the strided pipeline.
+  - The radix passes walk the work list; `find_pivot` and the tie scan are now block-parallel.
+- **Cold-L2 GB10 at `1M` sharded (`M = 1 / 6 / 8`):** page-topic keys `551 / 756 / 885 µs` → **`211 / 342 / 392 µs`**. Temporal topic keys go from `0%` to **`87.6%`** pruned: `825 / 3,138 / 3,956 µs` → **`199 / 369 / 415 µs`**. Exhaustive selection is `1.9–2.7×` faster. `0/2048` diffs on every row across all regimes. See [docs/benchmarks.md](docs/benchmarks.md).
+
 ## v1.2.0 (2026-12-08)
 
 Major exact-BF16-KV throughput, prefill, concurrency, drafter, opt-in `--turbo`, and serving release (`0` new `KIMI_*` env vars — still `39`, exact speculative verification against the same-engine reference path, `0` build warnings / `0 B` register spills on `sm_121a`, `15/15` `comm_v5` tests, `15/15` `REQUIRE_TAIL_PAGES=1 make test-unit` checks including `build/test_turbo_nvfp4` and 2M/2.5M 64-bit KV tail pages, `51/51` Rust frontend tests, `0/6` rank errors across the full official 6× Spark gate):

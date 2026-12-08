@@ -1,5 +1,5 @@
 // kimi_ctx_v6.h — Exact Kimi-K3.1-Pro Causal Top-2048 DSA Indexer (Replicated +
-// 6-Way Token-Page Sharded 1M Context + Certified Lossless Page Pruning) &
+// 6-Way Token-Page Sharded 1M Context + Certified Lossless Sub-Page Pruning) &
 // Node-Staged Tree-Causal Paged MLA Attention + Accepted-Path Commit.
 //
 // Target: NVIDIA GB10 (sm_121a), 0 register spills / 0 stack frame.
@@ -34,9 +34,14 @@ extern "C" {
 #define CTX_V6_STAGED_BIT       0x80000000u
 #define CTX_V6_INVALID_SLOT     0xFFFFFFFFu
 
+// Certified DSA pruning granularity: 64-token sub-pages (4 per 256-token page).
+#define CTX_V6_SUB_SHIFT        6u
+#define CTX_V6_SUB_TOKENS       64u
+#define CTX_V6_SUBS_PER_PAGE    (CTX_V6_PAGE_TOKENS / CTX_V6_SUB_TOKENS)  // 4
+
 // Certified per-page key bounds (1544 B/page -> only 24.6 MiB/rank at 1M sharded!)
-// Stores BOTH exact coordinate box [k_min, k_max] AND L2 ball (center, radius) so
-// certified pruning takes min(box_ub, ball_ub) per head with conservative FP32 slack.
+// Exact coordinate box [k_min, k_max] + L2 ball (center, radius). The page box is also the
+// decode frame of the 4 CtxV6SubBounds of the same page.
 typedef struct alignas(16) CtxV6PageBounds {
     float    k_min[CTX_V6_DSA_DIM];   // Exact coordinate minimum across valid keys
     float    k_max[CTX_V6_DSA_DIM];   // Exact coordinate maximum across valid keys
@@ -44,6 +49,21 @@ typedef struct alignas(16) CtxV6PageBounds {
     float    radius;                  // Conservative max_i ||k_i - center||_2 * (1 + 1e-4)
     uint32_t valid_count;             // Number of committed keys in this page (0..256)
 } CtxV6PageBounds;
+
+// Certified per-sub-page (64-token) key bounds, 400 B/sub-page = 1600 B/page.
+// Coordinates are 8-bit codes inside the owning page box: dec(c) = fmaf(c, step, k_min) with
+// step = (k_max - k_min) / 255 rounded up. The builder verifies every code against the exact
+// device decode, so dec(lo_code) <= every key coordinate <= dec(hi_code) holds bit-for-bit.
+// The ball is centered at dec(c_code) and radius is a rounded-up max ||k_i - dec(c)||_2.
+// Pruning uses min(box_ub, ball_ub) per head with conservative FP32 slack.
+typedef struct alignas(16) CtxV6SubBounds {
+    uint8_t  lo_code[CTX_V6_DSA_DIM]; // Conservative (floor) coordinate minimum code
+    uint8_t  hi_code[CTX_V6_DSA_DIM]; // Conservative (ceil) coordinate maximum code
+    uint8_t  c_code[CTX_V6_DSA_DIM];  // Ball center code (any point is valid)
+    float    radius;                  // Rounded-up ball radius; +INF => non-finite key (never pruned)
+    uint32_t valid_count;             // Number of committed keys in this sub-page (0..64)
+    uint32_t reserved[2];             // Zero
+} CtxV6SubBounds;
 
 // Configuration for one MLA+DSA layer's paged KV pool
 typedef struct CtxV6PoolConfig {
@@ -81,6 +101,9 @@ typedef struct CtxV6LayerPool {
 
     // Certified DSA page bounds validity flag (0 if any commit skipped bounds rebuild)
     uint32_t         bounds_valid;
+
+    // Certified 64-token sub-page bounds (maintained together with d_page_bounds)
+    CtxV6SubBounds*  d_sub_bounds;   // [max_local_pages * 4] (nullable if enable_bounds == 0)
 } CtxV6LayerPool;
 
 // Reusable device scratch buffers for Exact DSA Top-2048 + Certified Pruning
@@ -94,12 +117,12 @@ typedef struct CtxV6DsaScratch {
     uint32_t* d_logical_pos;     // Exact logical pos for deterministic tie-break
     uint32_t* d_phys_slots;      // Physical slot (logical_pos OR CTX_V6_STAGED_BIT | node)
 
-    // Certified page pruning buffers: [max_m, max_local_pages]
-    float*    d_page_ub;         // Certified FP32 upper bound U(P) per local page
-    uint32_t* d_page_order;      // Active page indices
-    uint32_t* d_page_flags;      // 1 = scored/active, 0 = certified pruned
-    uint32_t* d_pruned_count;    // [max_m] device counter of certified-pruned pages
-    uint32_t* d_active_count;    // [max_m] device counter of scored pages
+    // Certified sub-page pruning buffers: [max_m, max_local_pages * 4] (64-token sub-pages)
+    float*    d_page_ub;         // Certified FP32 upper bound U(S) per local sub-page
+    uint32_t* d_page_order;      // [max_m, max_local_pages * 4 + 1] compact scoring work list
+    uint32_t* d_page_flags;      // 1 = seed, 2 = must score, 0 = certified pruned / empty
+    uint32_t* d_pruned_count;    // [max_m] wave-2 (survivor) work-list length
+    uint32_t* d_active_count;    // [max_m] wave-1 (seed + staged) work-list length
     float*    d_seed_tau;        // [max_m] threshold tau_2048 from seed wave
 
     // 3-pass Exact 32-bit FP32 Radix-Bucket Top-2048 scratch (ZERO bit truncation!)
@@ -109,10 +132,10 @@ typedef struct CtxV6DsaScratch {
     uint32_t* d_pivot_u;         // [max_m] exact 32-bit ordered threshold u_thresh
     uint32_t* d_cnt_gt;          // [max_m] count strictly > u_thresh
     uint32_t* d_gt_write;        // [max_m] atomic write cursor for > u_thresh
-    uint32_t* d_eq_per_blk;      // [max_m, max_local_pages + 1] exact tie counts per page
-    uint32_t* d_eq_prefix;       // [max_m, max_local_pages + 1] exclusive scan of tie counts
+    uint32_t* d_eq_per_blk;      // [max_m, max_local_pages * 4 + 1] exact tie counts per sub-page
+    uint32_t* d_eq_prefix;       // [max_m, max_local_pages * 4 + 1] exclusive scan of tie counts
 
-    // Per-row query norms ||q[h]||_2 for certified ball bound: [max_m, 32]
+    // [max_m, 32] (unused: query norms are computed inside the sub-page bound kernel)
     float*    d_q_norms;
 
     // 6-rank global Top-2048 merge staging: [max_m, 6, 2048]
@@ -130,10 +153,12 @@ typedef struct CtxV6MlaScratch {
 
 // Diagnostic statistics from a certified DSA pruning run
 typedef struct CtxV6DsaStats {
-    uint32_t total_pages;
-    uint32_t scored_pages;
-    uint32_t pruned_pages;
-    float    prune_ratio;        // pruned_pages / total_pages
+    uint32_t total_pages;        // Committed local pages
+    uint32_t scored_pages;       // Mean per row: pages with >= 1 scored sub-page
+    uint32_t pruned_pages;       // Mean per row: pages whose sub-pages were all pruned
+    float    prune_ratio;        // pruned_subpages / total_subpages (fraction of key blocks skipped)
+    uint32_t total_subpages;     // Non-empty committed local 64-token sub-pages
+    uint32_t pruned_subpages;    // Mean per row: certified-pruned non-empty sub-pages
 } CtxV6DsaStats;
 
 // ============================================================================
@@ -177,7 +202,7 @@ KimiFastStatus ctx_v6_dsa_stage_keys(
 
 // Bulk-ingests committed DSA index keys [num_tokens, 128] BF16 starting at logical pos
 // `start_pos` (already normalized) into this rank's owned pages and computes certified
-// per-page bounds (k_min, k_max, center, radius). Rejects out-of-bounds cleanly!
+// per-page bounds (k_min, k_max, center, radius) + sub-page bounds. Rejects out-of-bounds cleanly!
 KimiFastStatus ctx_v6_dsa_ingest_committed(
     CtxV6LayerPool* pool,
     const __nv_bfloat16* d_k_idx,     // [num_tokens, 128] BF16
@@ -185,7 +210,7 @@ KimiFastStatus ctx_v6_dsa_ingest_committed(
     uint32_t num_tokens,
     cudaStream_t stream);
 
-// Recomputes exact certified per-page bounds for all committed owned pages.
+// Recomputes exact certified per-page and per-sub-page bounds for all committed owned pages.
 KimiFastStatus ctx_v6_dsa_rebuild_bounds(
     CtxV6LayerPool* pool,
     uint32_t committed_kv_len,
@@ -201,8 +226,9 @@ KimiFastStatus ctx_v6_dsa_rebuild_bounds(
 //       out_topk_pos[M, keep_k]    : exact logical pos (committed pos OR committed_kv_len + depth[node])
 //       out_topk_scores[M, keep_k] : exact FP32 DSA score
 //       out_topk_counts[M]         : number of valid entries written (<= keep_k)
-//   - If `enable_certified_pruning != 0` and `pool->d_page_bounds != nullptr`:
-//     skips pages whose conservative FP32 upper bound U(P) < tau_2048 (100% lossless, 0-diff!).
+//   - If `enable_certified_pruning != 0` and the pool has valid page + sub-page bounds:
+//     scores the top sub-pages by certified upper bound U(S) first (seed wave), derives the exact
+//     seed threshold tau, then skips every 64-token sub-page with U(S) < tau (lossless, 0-diff).
 KimiFastStatus ctx_v6_dsa_select_topk(
     const CtxV6LayerPool* pool,
     CtxV6DsaScratch* scratch,

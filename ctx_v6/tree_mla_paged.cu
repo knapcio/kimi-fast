@@ -3,6 +3,7 @@
 //
 // Target: NVIDIA GB10 (sm_121a), 0 register spills / 0 stack frame.
 #include "kimi_ctx_v6.h"
+#include "ctx_v6_bounds.cuh"
 
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
@@ -560,7 +561,8 @@ void mla_update_touched_bounds_kernel(
     uint32_t max_logical_pages,
     uint32_t lp_first,
     uint32_t new_committed_kv_len,
-    CtxV6PageBounds* __restrict__ bounds)
+    CtxV6PageBounds* __restrict__ bounds,
+    CtxV6SubBounds* __restrict__ sub_bounds)
 {
     uint32_t lp  = lp_first + blockIdx.x;
     uint32_t tid = threadIdx.x;  // 0..127
@@ -577,42 +579,8 @@ void mla_update_touched_bounds_kernel(
     if (valid == 0u) return;
 
     const __nv_bfloat16* page_base = dsa_pages + uint64_t(phys) * CTX_V6_PAGE_TOKENS * CTX_V6_DSA_DIM;
-    float mn = FLT_MAX, mx = -FLT_MAX, sum = 0.0f;
-    for (uint32_t t = 0u; t < valid; t++) {
-        float v = __bfloat162float(page_base[uint64_t(t) * CTX_V6_DSA_DIM + tid]);
-        mn = fminf(mn, v);
-        mx = fmaxf(mx, v);
-        sum += v;
-    }
-    float mu = sum / float(valid);
-    CtxV6PageBounds* dst = bounds + phys;
-    dst->k_min[tid]  = mn;
-    dst->k_max[tid]  = mx;
-    dst->center[tid] = mu;
-
-    uint32_t warp = tid >> 5u;
-    uint32_t lane = tid & 31u;
-    __shared__ float sm_red[4];
-    __shared__ float sm_r2_max;
-    if (tid == 0u) sm_r2_max = 0.0f;
-    __syncthreads();
-
-    for (uint32_t t = 0u; t < valid; t++) {
-        float diff = __bfloat162float(page_base[uint64_t(t) * CTX_V6_DSA_DIM + tid]) - mu;
-        float wsq = warp_sum_f32(diff * diff);
-        if (lane == 0u) sm_red[warp] = wsq;
-        __syncthreads();
-        if (warp == 0u) {
-            float s = (lane < 4u) ? sm_red[lane] : 0.0f;
-            s = warp_sum_f32(s);
-            if (lane == 0u) sm_r2_max = fmaxf(sm_r2_max, s);
-        }
-        __syncthreads();
-    }
-    if (tid == 0u) {
-        dst->radius = sqrtf(sm_r2_max) * 1.0002f + 1e-5f;
-        dst->valid_count = valid;
-    }
+    ctx_v6_bnd::build_bounds(page_base, valid, tid, bounds + phys,
+                             sub_bounds ? sub_bounds + uint64_t(phys) * CTX_V6_SUBS_PER_PAGE : nullptr);
 }
 
 struct MultiLayerCommitPack {
@@ -622,6 +590,7 @@ struct MultiLayerCommitPack {
     __nv_bfloat16*       mla_pages[32];
     __nv_bfloat16*       dsa_pages[32];
     CtxV6PageBounds*     bounds[32];
+    CtxV6SubBounds*      sub_bounds[32];
 };
 
 __global__ __launch_bounds__(256, 4)
@@ -706,42 +675,9 @@ void mla_update_touched_bounds_multi_kernel(
     if (valid == 0u) return;
 
     const __nv_bfloat16* page_base = pack.dsa_pages[layer] + uint64_t(phys) * CTX_V6_PAGE_TOKENS * CTX_V6_DSA_DIM;
-    float mn = FLT_MAX, mx = -FLT_MAX, sum = 0.0f;
-    for (uint32_t t = 0u; t < valid; t++) {
-        float v = __bfloat162float(page_base[uint64_t(t) * CTX_V6_DSA_DIM + tid]);
-        mn = fminf(mn, v);
-        mx = fmaxf(mx, v);
-        sum += v;
-    }
-    float mu = sum / float(valid);
-    CtxV6PageBounds* dst = bounds + phys;
-    dst->k_min[tid]  = mn;
-    dst->k_max[tid]  = mx;
-    dst->center[tid] = mu;
-
-    uint32_t warp = tid >> 5u;
-    uint32_t lane = tid & 31u;
-    __shared__ float sm_red[4];
-    __shared__ float sm_r2_max;
-    if (tid == 0u) sm_r2_max = 0.0f;
-    __syncthreads();
-
-    for (uint32_t t = 0u; t < valid; t++) {
-        float diff = __bfloat162float(page_base[uint64_t(t) * CTX_V6_DSA_DIM + tid]) - mu;
-        float wsq = warp_sum_f32(diff * diff);
-        if (lane == 0u) sm_red[warp] = wsq;
-        __syncthreads();
-        if (warp == 0u) {
-            float s = (lane < 4u) ? sm_red[lane] : 0.0f;
-            s = warp_sum_f32(s);
-            if (lane == 0u) sm_r2_max = fmaxf(sm_r2_max, s);
-        }
-        __syncthreads();
-    }
-    if (tid == 0u) {
-        dst->radius = sqrtf(sm_r2_max) * 1.0002f + 1e-5f;
-        dst->valid_count = valid;
-    }
+    CtxV6SubBounds* sub = pack.sub_bounds[layer];
+    ctx_v6_bnd::build_bounds(page_base, valid, tid, bounds + phys,
+                             sub ? sub + uint64_t(phys) * CTX_V6_SUBS_PER_PAGE : nullptr);
 }
 
 // ============================================================================
@@ -1774,7 +1710,7 @@ static KimiFastStatus commit_tree_path_single_impl(
             uint32_t n_touched = lp_last - lp_first + 1u;
             mla_update_touched_bounds_kernel<<<n_touched, 128, 0, stream>>>(
                 pool->d_dsa_pages, pool->d_page_table, pool->max_logical_pages,
-                lp_first, new_kv, pool->d_page_bounds);
+                lp_first, new_kv, pool->d_page_bounds, pool->d_sub_bounds);
             if (cudaGetLastError() != cudaSuccess) {
                 return KIMI_FAST_ERR_CUDA;
             }
@@ -1861,6 +1797,7 @@ KimiFastStatus ctx_v6_commit_tree_path_multi(
         pack.mla_pages[l]  = pools[l].d_mla_pages;
         pack.dsa_pages[l]  = pools[l].d_dsa_pages;
         pack.bounds[l]     = pools[l].d_page_bounds;
+        pack.sub_bounds[l] = pools[l].d_sub_bounds;
         if (pools[l].d_page_bounds) any_bounds = true;
     }
 
