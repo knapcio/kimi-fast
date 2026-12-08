@@ -22,6 +22,7 @@
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
 #include <stdint.h>
+#include <atomic>
 #include "kimi_fast.h"
 
 // Unroll hint for the shared host/device helpers (host compilers would warn on a bare #pragma unroll).
@@ -44,6 +45,19 @@ __host__ __device__ __forceinline__ int32_t turbo_e4m3_to_q9(uint8_t b) {
     const int32_t m = int32_t(b & 7u);
     const int32_t mag = (e == 0) ? m : ((8 + m) << (e - 1));
     return (b & 0x80u) ? -mag : mag;
+}
+
+// False when the 32-element block holds an E4M3 NaN byte (0x7f / 0xff, which turbo_e4m3_to_q9 would read as
+// +-480 and which would then set the scale of the other 31 values) or the reserved UE8M0 scale 0xff (NaN).
+// The boot converter rejects such tensors instead of turning NaNs into finite weights.
+__host__ __device__ __forceinline__ bool turbo_block32_valid(const uint32_t* q8, uint8_t s8) {
+    bool ok = (s8 != 0xFFu);
+    KIMI_TURBO_UNROLL
+    for (int i = 0; i < 8; i++) {
+        const uint32_t y = (q8[i] & 0x7F7F7F7Fu) ^ 0x7F7F7F7Fu;  // zero byte <=> |byte| == 0x7f
+        ok = ok && (((y - 0x01010101u) & ~y & 0x80808080u) == 0u);
+    }
+    return ok;
 }
 
 // Twice the E2M1 magnitude for codes 0..7: {0, 0.5, 1, 1.5, 2, 3, 4, 6} * 2.
@@ -124,30 +138,46 @@ __host__ __device__ __forceinline__ uint32_t turbo_w4_tile_byte(uint32_t g, uint
 }
 
 // ---------------------------------------------------------------------------------------------
-// Hook table. Every entry is nullptr unless turbo weights are registered in this process, so non-turbo runs and
-// the standalone sub-library tests (which compile kernels_dense_fp8.cu / prefill_v7 without the turbo sources)
-// see a no-op and need no extra link dependency. Filled by turbo_register(), cleared by turbo_clear_registry().
+// Hook table. Every entry is nullptr unless a --turbo engine owns the registry in this process, so non-turbo runs
+// and the standalone sub-library tests (which compile kernels_dense_fp8.cu / prefill_v7 without the turbo
+// sources) see a no-op and need no extra link dependency. The entries are atomics: they are installed by
+// turbo_claim() and cleared by turbo_unregister_all() while other engines in the process may be launching.
 // ---------------------------------------------------------------------------------------------
 struct Fp8Seg;
 struct RdmaQuarterHook;
 
 // prefill_v7 L1 consumers: rewrites turbo keys w[i], s[i] (rows[i] rows, shared K) to a temporary exact MXFP8
-// L1 copy in a per-stream scratch. Returns false only on a hard error (bad key, scratch allocation failure).
+// L1 copy in the per-stream expansion scratch. Returns false on any error (misaligned key, scratch allocation
+// failure, or expansion requested while `stream` is capturing); the CUDA error, if any, is left set for the caller.
+//
+// Scratch contract: one scratch per stream, reused by every expansion on that stream. Expansion and the
+// consuming kernel must be enqueued back to back on `stream` by one host thread (the engine API is not
+// re-entrant), and expansion is never recorded into a CUDA graph, so no graph can keep a scratch pointer.
 using TurboMaterializeFn = bool (*)(const uint8_t** w, const uint8_t** s, const uint32_t* rows,
                                     uint32_t count, uint32_t K, cudaStream_t stream);
 // Returns 1 and the W4 pointers for a turbo key, 0 for a regular MXFP8 pointer, -1 for a misaligned key.
 using TurboResolveFn = int (*)(const uint8_t* w, const uint8_t* s, uint32_t rows, uint32_t K,
                                const uint8_t** w4, const uint8_t** s4);
-// Decode GEMV split: launches W4 segments on the W4A8 kernel and the rest on the MXFP8 kernel.
-// Returns false (nothing launched) when no segment is a turbo key.
-using TurboSplitGemvFn = bool (*)(const uint8_t* xq, const uint8_t* xs, const Fp8Seg* segs, uint32_t num_segs,
-                                  uint32_t K, const KimiStepState* d_state, uint32_t explicit_m,
-                                  const RdmaQuarterHook* rdma, cudaStream_t stream);
+
+// Result of the decode GEMV split hook.
+enum class TurboSplit : int {
+    kNotTurbo = 0,   // no segment is a turbo key: the caller launches its MXFP8 path unchanged
+    kLaunched = 1,   // every segment (W4 and MXFP8) was launched
+    kFailed   = -1,  // a turbo segment could not be launched; the error is latched (latch_launch_error)
+};
+// Decode GEMV split: launches W4 segments on the W4A8 kernel (17..64 explicit rows as 16-row tiles) and the
+// rest on the MXFP8 kernel.
+using TurboSplitGemvFn = TurboSplit (*)(const uint8_t* xq, const uint8_t* xs, const Fp8Seg* segs,
+                                        uint32_t num_segs, uint32_t K, const KimiStepState* d_state,
+                                        uint32_t explicit_m, const RdmaQuarterHook* rdma, cudaStream_t stream);
+// L2 prefetch target: rewrites (*p, *bytes) to the W4 tiles of a converted tensor when *p is a turbo key.
+using TurboPrefetchFn = void (*)(const void** p, uint32_t* bytes);
 
 struct TurboHooks {
-    TurboMaterializeFn materialize = nullptr;
-    TurboResolveFn     resolve     = nullptr;
-    TurboSplitGemvFn   split_gemv  = nullptr;
+    std::atomic<TurboMaterializeFn> materialize{nullptr};
+    std::atomic<TurboResolveFn>     resolve{nullptr};
+    std::atomic<TurboSplitGemvFn>   split_gemv{nullptr};
+    std::atomic<TurboPrefetchFn>    prefetch{nullptr};
 };
 
 inline TurboHooks& turbo_hooks() {
@@ -157,8 +187,15 @@ inline TurboHooks& turbo_hooks() {
 
 inline bool turbo_materialize_l1(const uint8_t** w, const uint8_t** s, const uint32_t* rows,
                                  uint32_t count, uint32_t K, cudaStream_t stream) {
-    TurboMaterializeFn fn = turbo_hooks().materialize;
+    TurboMaterializeFn fn = turbo_hooks().materialize.load(std::memory_order_acquire);
     return fn ? fn(w, s, rows, count, K, stream) : true;
+}
+
+// Decode L2 weight prefetch: with --turbo the MXFP8 key range of a converted tensor is a read-only zero page,
+// so the prefetch is pointed at the W4 tiles (half the bytes) instead. No-op otherwise.
+inline void turbo_l2_prefetch_target(const void*& p, uint32_t& bytes) {
+    TurboPrefetchFn fn = turbo_hooks().prefetch.load(std::memory_order_acquire);
+    if (fn && p && bytes) fn(&p, &bytes);
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -171,7 +208,7 @@ struct W4Seg {
     uint32_t N;
 };
 
-// True once at least one tensor is registered (turbo active in this process).
+// True while a --turbo engine owns the registry in this process.
 bool turbo_active();
 
 // Resolves an MXFP8 L1 (w, s) pair that may point anywhere inside a registered tensor (row offsets that are
@@ -181,9 +218,10 @@ int turbo_resolve(const uint8_t* w, const uint8_t* s, uint32_t rows, uint32_t K,
                   const uint8_t** w4, const uint8_t** s4);
 
 // Boot quantizer: MXFP8 L1 tiles + UE8M0 scales -> W4 tiles + UE8M0 scales (bit-exact with
-// turbo_quant_block32). N % 8 == 0, K % 64 == 0.
+// turbo_quant_block32). N % 8 == 0, K % 64 == 0. When d_bad is non-null, any 32-element block with an E4M3 NaN
+// byte (0x7f / 0xff) or the reserved UE8M0 scale 0xff sets *d_bad to 1 (callers reject the tensor).
 bool launch_turbo_quant_l1_to_w4(const uint8_t* w8, const uint8_t* s8, uint8_t* w4, uint8_t* s4,
-                                 uint32_t N, uint32_t K, cudaStream_t stream);
+                                 uint32_t N, uint32_t K, cudaStream_t stream, uint32_t* d_bad = nullptr);
 
 // Exact expansion: W4 tiles -> MXFP8 L1 tiles (the scales are reused unchanged).
 bool launch_turbo_expand_w4_to_l1(const uint8_t* w4, uint8_t* w8, uint32_t N, uint32_t K, cudaStream_t stream);
@@ -201,9 +239,17 @@ const char* turbo_w4a8_gemv_cfg_name(int cfg);
 bool launch_w4a8_prefill_gemm(const uint8_t* xq, const uint8_t* xs, const uint8_t* w4, const uint8_t* s4,
                               __nv_bfloat16* out, uint32_t M, uint32_t N, uint32_t K, cudaStream_t stream);
 
-// Registry management (boot / teardown and the standalone test).
-bool turbo_register(const uint8_t* key_w, const uint8_t* key_s, const uint8_t* w4, const uint8_t* s4,
-                    uint32_t N, uint32_t K);
-void turbo_clear_registry();
+// Registry ownership. The registry, hooks and expansion scratch are process-wide, so exactly one --turbo engine
+// (the owner token, e.g. its TurboBootState) may hold them at a time:
+//   turbo_claim(owner)          installs the hooks; false if a different owner already holds the registry.
+//   turbo_register(owner, ...)  adds one converted tensor; false unless `owner` holds the registry.
+//   turbo_reserve_scratch(owner, stream, bytes)  pre-allocates the expansion scratch of `stream`.
+//   turbo_unregister_all(owner) clears the hooks, entries and scratch; a no-op for any other token, so a
+//                               rejected or failed second engine never tears down the live one.
+bool turbo_claim(const void* owner);
+bool turbo_register(const void* owner, const uint8_t* key_w, const uint8_t* key_s, const uint8_t* w4,
+                    const uint8_t* s4, uint32_t N, uint32_t K);
+bool turbo_reserve_scratch(const void* owner, cudaStream_t stream, size_t bytes);
+void turbo_unregister_all(const void* owner);
 
 }  // namespace kimi

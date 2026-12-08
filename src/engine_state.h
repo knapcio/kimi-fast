@@ -8,6 +8,7 @@
 #include "kimi_comm_v5_ext.h"
 #include "kimi_pack_bridge.h"
 #include "turbo_boot.h"
+#include "kimi_turbo.cuh"
 #include "kimi_dspark_tree.h"
 #include "kimi_spec_boost_v7.h"
 #include "../spec_boost_v7/copy_index.hpp"
@@ -1039,6 +1040,11 @@ struct KimiEngine {
     bool alloc_activations_and_state(uint32_t max_ctx_tokens);
 
     // Decode, CUDA graphs, logprobs & dynamic ctx_v6 pass (src/engine_decode.cu)
+    // Decode L2 weight prefetch targets: the next layer's attention input weights (lm_head after the last
+    // layer), and the dense FFN / MoE down_proj weights after o_proj. --turbo retargets converted tensors to
+    // their W4 tiles (turbo_l2_prefetch_target); bytes == 0 means no prefetch.
+    void next_attn_prefetch(uint32_t l, bool with_head, uint32_t pf_cap, const void*& p, uint32_t& bytes) const;
+    void post_attn_prefetch(const LoadedLayer& L, uint32_t pf_cap, const void*& p, uint32_t& bytes) const;
     void record_moe_ffn_tail(const LoadedLayer& L, uint32_t l, cudaStream_t st, uint32_t rows, uint32_t max_groups,
                              __nv_bfloat16* prefix_ptr, const void* pf_next_attn, uint32_t pf_next_attn_b,
                              ProfileAcc* prof, cudaEvent_t& e_cur);

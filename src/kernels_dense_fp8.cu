@@ -398,7 +398,7 @@ static inline void launch_mxfp8_gemv_chunk(
     }
 }
 
-void launch_mxfp8_gemv_multi(
+bool launch_mxfp8_gemv_multi(
     const uint8_t* xq,
     const uint8_t* xs,
     const Fp8Seg* segs,
@@ -414,7 +414,7 @@ void launch_mxfp8_gemv_multi(
         std::fprintf(stderr,
                      "[kimi_dense_fp8] launch_mxfp8_gemv_multi invalid args (num_segs=%u K=%u is_v7=%d)\n",
                      num_segs, K, int(is_v7));
-        return;
+        return false;
     }
     const uint32_t max_m = d_state || rdma ? KIMI_MAX_DECODE_M : KIMI_MAX_VERIFY_ROWS;
     if ((!d_state && (explicit_m == 0u || explicit_m > max_m)) ||
@@ -422,7 +422,7 @@ void launch_mxfp8_gemv_multi(
         std::fprintf(stderr,
                      "[kimi_dense_fp8] launch_mxfp8_gemv_multi invalid M=%u (max=%u, d_state=%d)\n",
                      explicit_m, max_m, int(d_state != nullptr));
-        return;
+        return false;
     }
     const uintptr_t w_align_mask = is_v7 ? 7u : 15u;
     for (uint32_t i = 0u; i < num_segs; i++) {
@@ -437,13 +437,14 @@ void launch_mxfp8_gemv_multi(
                          static_cast<const void*>(sg.w),
                          static_cast<const void*>(sg.s),
                          static_cast<const void*>(sg.out));
-            return;
+            return false;
         }
     }
     // Opt-in --turbo: segments registered as W4 weights run on the W4A8 kernel (no-op when turbo is off).
-    if (TurboSplitGemvFn split = turbo_hooks().split_gemv;
-        !is_v7 && split && split(xq, xs, segs, num_segs, K, d_state, explicit_m, rdma, stream)) {
-        return;
+    // A failed W4 dispatch is never reported as handled: the hook latches it and this call returns false.
+    if (TurboSplitGemvFn split = turbo_hooks().split_gemv.load(std::memory_order_acquire); !is_v7 && split) {
+        const TurboSplit r = split(xq, xs, segs, num_segs, K, d_state, explicit_m, rdma, stream);
+        if (r != TurboSplit::kNotTurbo) return r == TurboSplit::kLaunched;
     }
     RdmaQuarterHook rh{};
     if (rdma) rh = *rdma;
@@ -469,6 +470,7 @@ void launch_mxfp8_gemv_multi(
             else       launch_mxfp8_gemv_chunk<1, 2, 4, 4, 2, false>(xq, xs, segs + off, n, K, d_state, explicit_m, rh, stream);
         }
     }
+    return true;
 }
 
 // ============================================================================
@@ -1216,7 +1218,7 @@ bool launch_mxfp8_prefill_gemm(
         return false;
     }
     // Opt-in --turbo: registered W4 weights run on the W4A8 variant of this GEMM (no-op when turbo is off).
-    if (TurboResolveFn resolve = turbo_hooks().resolve; !is_v7 && resolve) {
+    if (TurboResolveFn resolve = turbo_hooks().resolve.load(std::memory_order_acquire); !is_v7 && resolve) {
         const uint8_t* w4 = nullptr;
         const uint8_t* s4 = nullptr;
         const int kind = resolve(w_tiled, ws, N, K, &w4, &s4);

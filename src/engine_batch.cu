@@ -2711,22 +2711,7 @@ struct C1ShardedPass {
             const bool writes = ((l % KIMI_ATTN_RES_BLOCK) == 0u);
             const void* pf_next_attn   = nullptr;
             uint32_t    pf_next_attn_b = 0u;
-            if (pf_cap > 0u) {
-                if (l + 1u < e.num_layers) {
-                    const LoadedLayer& NL = e.layers[l + 1u];
-                    if (NL.is_mla && NL.w_qa) {
-                        pf_next_attn   = static_cast<const void*>(NL.w_qa);
-                        pf_next_attn_b = std::min<uint32_t>(pf_cap, 1536u * KIMI_HIDDEN);
-                    } else if (!NL.is_mla && NL.w_qkvg) {
-                        pf_next_attn   = static_cast<const void*>(NL.w_qkvg);
-                        pf_next_attn_b = std::min<uint32_t>(pf_cap, 8192u * KIMI_HIDDEN);
-                    }
-                } else if (with_head && e.w_lm_head && e.vocab_count > 0u) {
-                    pf_next_attn   = static_cast<const void*>(e.w_lm_head);
-                    pf_next_attn_b = static_cast<uint32_t>(
-                        std::min<uint64_t>(pf_cap, uint64_t(e.vocab_count) * KIMI_HIDDEN));
-                }
-            }
+            e.next_attn_prefetch(l, with_head, pf_cap, pf_next_attn, pf_next_attn_b);
 
             AttnResPtrs ap_attn{};
             ap_attn.num_cands = bank_cnt + 1u;
@@ -2747,13 +2732,9 @@ struct C1ShardedPass {
             Fp8Seg oseg = {L.w_o, L.s_o, e.proj_out, KIMI_HIDDEN};
             launch_mxfp8_gemv_multi(e.attn_fp8, e.attn_sc, &oseg, 1u, 2048u, e.d_state, M, nullptr, st, e.weights_v7_repacked);
             {
-                const void* pf_next = L.is_dense_ffn
-                    ? static_cast<const void*>(L.w_dense_gate)
-                    : static_cast<const void*>(L.w_down_proj);
-                const uint32_t pf_raw_b = L.is_dense_ffn
-                    ? (5632u * KIMI_HIDDEN)
-                    : ((L.down_count ? L.down_count : KIMI_ROUTED_HIDDEN) * KIMI_HIDDEN);
-                const uint32_t pf_b = (pf_next && pf_cap > 0u) ? std::min<uint32_t>(pf_cap, pf_raw_b) : 0u;
+                const void* pf_next = nullptr;
+                uint32_t    pf_b    = 0u;
+                e.post_attn_prefetch(L, pf_cap, pf_next, pf_b);
                 kimi_comm_v5_ar_bf16_fused(&e.comm_mem, e.proj_out, e.ar_out, M * KIMI_HIDDEN,
                                            COMM_V5_SLOT_ATTN_AR, pf_b ? pf_next : nullptr, pf_b, st);
             }
@@ -2840,7 +2821,8 @@ struct C1ShardedPass {
 
                 const void* pf_up = static_cast<const void*>(L.w_up_proj);
                 const uint32_t pf_up_raw_b = (L.up_count ? L.up_count : KIMI_HIDDEN) * KIMI_ROUTED_HIDDEN;
-                const uint32_t pf_up_b     = (pf_up && pf_cap > 0u) ? std::min<uint32_t>(pf_cap, pf_up_raw_b) : 0u;
+                uint32_t       pf_up_b     = (pf_up && pf_cap > 0u) ? std::min<uint32_t>(pf_cap, pf_up_raw_b) : 0u;
+                turbo_l2_prefetch_target(pf_up, pf_up_b);
 
                 if (use_sh_ov) {
                     kimi_comm_v5_ar_f32_plain_fused(
@@ -3012,6 +2994,8 @@ struct C1ShardedPass {
                 cap_rc = KIMI_BATCH_ERR_CUDA;
             } else {
                 KimiFastStatus body_rc = record(true, dsa_blks_graph, max_own_bkt);
+                // A launch failure the recorder could not see (latched, e.g. a --turbo W4 GEMV) must not be cached.
+                if (body_rc == KIMI_FAST_OK && attn_res_take_launch_error() != cudaSuccess) body_rc = KIMI_FAST_ERR_CUDA;
                 if (cudaStreamEndCapture(st, &cold.graph) != cudaSuccess ||
                     body_rc != KIMI_FAST_OK ||
                     cudaGraphInstantiate(&cold.exec, cold.graph, 0) != cudaSuccess) {
@@ -4810,9 +4794,11 @@ struct BatchStep::Recorder {
 
     void reduce_residual(__nv_bfloat16* prefix_ptr, const void* prefetch, uint32_t bytes, uint32_t slot) {
         if (step.use_decode_gemv && engine.rdma_enabled) {
+            uint32_t pf_bytes = prefetch ? std::min(bytes, DECODE_L2_PREFETCH_BYTES) : 0u;
+            turbo_l2_prefetch_target(prefetch, pf_bytes);
             kimi_comm_v5_ar_bf16_fused_add_residual(&engine.comm_mem, ba.proj_out, prefix_ptr,
                 B_grid * KIMI_HIDDEN, KIMI_HIDDEN, d_bs ? &d_bs->active_rows : nullptr,
-                slot, prefetch, prefetch ? std::min(bytes, DECODE_L2_PREFETCH_BYTES) : 0u, st);
+                slot, prefetch, pf_bytes, st);
             return;
         }
         if (step.batch.tree_log_decode && engine.rdma_enabled) {
@@ -5000,19 +4986,22 @@ struct BatchStep::Recorder {
         }
         const LoadedLayer* next = step.use_decode_gemv && l + 1u < engine.num_layers ? &engine.layers[l + 1u] : nullptr;
         const void* pf_next = next ? (next->is_mla ? next->w_qa : next->w_qkvg) : nullptr;
-        const uint32_t pf_next_bytes = pf_next ? DECODE_L2_PREFETCH_BYTES : 0u;
+        uint32_t pf_next_bytes = pf_next ? DECODE_L2_PREFETCH_BYTES : 0u;
+        turbo_l2_prefetch_target(pf_next, pf_next_bytes);
         if (shared_overlap) {
-            const uint32_t pf_bytes = std::min(DECODE_L2_PREFETCH_BYTES, L.up_count * KIMI_ROUTED_HIDDEN);
+            const void* pf_upw = L.w_up_proj;
+            uint32_t pf_bytes = std::min(DECODE_L2_PREFETCH_BYTES, L.up_count * KIMI_ROUTED_HIDDEN);
+            turbo_l2_prefetch_target(pf_upw, pf_bytes);
             if (fuse_routed && step.use_decode_gemv) {
                 kimi_comm_v5_ar_f32_routed_norm_quant_fused_postwht(&engine.comm_mem, engine.moe_partials,
                     ba.readback->router_ids, moe_dec_postwht_mask(moe_wht),
                     L.routed_norm, ba.routed_fp8, ba.routed_sc, B_grid, d_bs ? &d_bs->active_rows : nullptr,
-                    COMM_V5_SLOT_MOE_SHARED_AR, L.w_up_proj, pf_bytes, st);
+                    COMM_V5_SLOT_MOE_SHARED_AR, pf_upw, pf_bytes, st);
             } else if (!fuse_routed) {
                 for (uint32_t off = 0; off < B_grid; off += KIMI_MAX_DECODE_M)
                     kimi_comm_v5_ar_f32_plain_fused(&engine.comm_mem, ba.moe_f32 + off * KIMI_ROUTED_HIDDEN,
                         ba.ms_ar_f32 + off * KIMI_ROUTED_HIDDEN, std::min(B_grid - off, KIMI_MAX_DECODE_M) *
-                        KIMI_ROUTED_HIDDEN, COMM_V5_SLOT_MOE_SHARED_AR, L.w_up_proj, pf_bytes, st);
+                        KIMI_ROUTED_HIDDEN, COMM_V5_SLOT_MOE_SHARED_AR, pf_upw, pf_bytes, st);
                 launch_routed_norm_quant(ba.ms_ar_f32, L.routed_norm, ba.routed_fp8, ba.routed_sc, d_bs, B_grid, st);
             }
             if (!run_fp8(ba.routed_fp8, ba.routed_sc, L.w_up_proj, L.s_up_proj, ba.up_loc, L.up_count, KIMI_ROUTED_HIDDEN))
@@ -5031,7 +5020,8 @@ struct BatchStep::Recorder {
         const float* ms_full = ba.ms_in_f32;
         if (engine.rdma_enabled) {
             const void* pf_up = step.use_decode_gemv ? static_cast<const void*>(L.w_up_proj) : nullptr;
-            const uint32_t pf_up_b = pf_up ? 262144u : 0u;
+            uint32_t pf_up_b = pf_up ? 262144u : 0u;
+            turbo_l2_prefetch_target(pf_up, pf_up_b);
             for (uint32_t r0 = 0u; r0 < B_grid; r0 += 16u) {
                 uint32_t rm = std::min<uint32_t>(16u, B_grid - r0);
                 bool last_sl = (r0 + rm >= B_grid);
@@ -5280,8 +5270,18 @@ struct BatchStep::Recorder {
 
 bool BatchStep::record_batched_step_body(bool in_graph, uint32_t eff_keys_arg, uint32_t blks_arg,
                                          uint32_t max_own_bkt_arg, bool do_greedy_tail) {
+    (void)attn_res_take_launch_error();  // drop errors latched before this body
     Recorder recorder{*this, in_graph, eff_keys_arg, blks_arg, max_own_bkt_arg, do_greedy_tail};
-    return recorder.record();
+    const bool ok = recorder.record();
+    // Launchers that cannot return a result to the recorder (e.g. a failed --turbo W4 GEMV inside
+    // launch_mxfp8_gemv_multi) latch it; neither a captured graph nor an eager step may ignore it.
+    const cudaError_t latched = attn_res_take_launch_error();
+    if (ok && latched != cudaSuccess) {
+        std::fprintf(stderr, "[kimi_fast r%u] batched step body: latched launch error (%s)\n",
+                     engine.cfg.rank, cudaGetErrorString(latched));
+        return false;
+    }
+    return ok;
 }
 
 }  // namespace

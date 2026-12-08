@@ -44,13 +44,15 @@ struct PackDenseSpan {
     uint32_t  layer;
 };
 
-// Lists every SEC_DENSE tensor, sorted by address. Returns false when the pack has no SEC_DENSE section.
+// Lists every non-empty SEC_DENSE tensor, sorted by address. Returns false when the pack has no SEC_DENSE section.
 bool pack_v6_dense_spans(PackV6OwnedHandle* handle, std::vector<PackDenseSpan>& out);
 
-// Releases the physical memory of every SEC_DENSE VMM slab that overlaps no span with live[i] != 0.
-// The released VA stays reserved (old pointers remain unique registry keys) and is re-backed by a shared
-// read-only zero page. Returns the number of bytes released.
-uint64_t pack_v6_release_dense_slabs(PackV6OwnedHandle* handle, const std::vector<PackDenseSpan>& spans,
-                                     const std::vector<uint8_t>& live);
+// Releases the physical memory of every SEC_DENSE VMM slab that overlaps no span with live[i] != 0. The spans
+// must be sorted, non-empty and non-overlapping. The released VA stays reserved (old pointers remain unique
+// registry keys) and is re-backed by a shared read-only zero page that is zero-filled before the first slab is
+// unmapped. Stores the released bytes in *released_bytes (also on failure). Returns false if any unmap, release, map or access call
+// fails; the caller must then abort boot (part of the VA may be unmapped).
+bool pack_v6_release_dense_slabs(PackV6OwnedHandle* handle, const std::vector<PackDenseSpan>& spans,
+                                 const std::vector<uint8_t>& live, uint64_t* released_bytes);
 
 }  // namespace kimi

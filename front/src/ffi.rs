@@ -54,11 +54,17 @@ pub struct KimiFastConfig {
     pub enable_ec_mxfp8: u32,
     pub enable_dspark: u32,
     pub enable_l2_prefetch: u32,
-    /// 1 = opt-in lossy W4A8 dense decode weights (`--turbo`); occupies the former padding slot.
-    pub enable_turbo: u32,
     pub pack_path: *const c_char,
     pub rdma_devs: *const c_char,
     pub peers: *const c_char,
+}
+
+/// Versioned options for `kimi_fast_init_v2` (`include/kimi_fast.h::KimiFastInitOptions`).
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct KimiFastInitOptions {
+    pub struct_size: u32,
+    pub enable_turbo: u32,
 }
 
 #[repr(C, align(64))]
@@ -226,6 +232,13 @@ pub struct EngineCaps {
 }
 
 type FnInit = unsafe extern "C" fn(*const KimiFastConfig, *mut *mut KimiFastHandle) -> c_int;
+type FnInitV2 = unsafe extern "C" fn(
+    *const KimiFastConfig,
+    *const KimiFastInitOptions,
+    *mut *mut KimiFastHandle,
+) -> c_int;
+/// Looks up `kimi_fast_init_v2` in a loaded library handle (only called for `--turbo`).
+type InitV2Resolver = fn(*mut c_void) -> Option<FnInitV2>;
 type FnVerify =
     unsafe extern "C" fn(*mut KimiFastHandle, *const KimiStepState, *mut u32, *mut u32) -> c_int;
 type FnPrefill =
@@ -319,6 +332,7 @@ impl Drop for DlHandle {
 pub struct KimiFastLib {
     _dl: DlHandle,
     init: FnInit,
+    resolve_init_v2: InitV2Resolver,
     step_verify: FnVerify,
     prefill_chunk: FnPrefill,
     commit: FnCommit,
@@ -485,6 +499,7 @@ impl KimiFastLib {
                     return Ok(Self {
                         _dl: dl,
                         init,
+                        resolve_init_v2: dl_resolve_init_v2,
                         step_verify,
                         prefill_chunk,
                         commit,
@@ -514,6 +529,54 @@ impl KimiFastLib {
     pub fn load(_explicit: Option<&Path>) -> Result<Self, String> {
         Err("kimi-serve requires Unix dlopen".into())
     }
+
+    /// Creates the engine handle. Without `--turbo` this is the legacy `kimi_fast_init` call and
+    /// `kimi_fast_init_v2` is never looked up, so older libraries behave exactly as before. With
+    /// `--turbo` the library must export `kimi_fast_init_v2`; an older library is rejected here
+    /// instead of silently booting the lossless MXFP8 weights.
+    fn init_handle(
+        &self,
+        cfg: &KimiFastConfig,
+        enable_turbo: bool,
+    ) -> Result<*mut KimiFastHandle, String> {
+        let mut handle: *mut KimiFastHandle = std::ptr::null_mut();
+        let (name, rc) = if enable_turbo {
+            let init_v2 = (self.resolve_init_v2)(self._dl.0).ok_or_else(|| {
+                "--turbo requires a libkimi_fast that exports kimi_fast_init_v2; the loaded \
+                 library is older (rebuild it or run without --turbo)"
+                    .to_string()
+            })?;
+            let opts = KimiFastInitOptions {
+                struct_size: size_of::<KimiFastInitOptions>() as u32,
+                enable_turbo: 1,
+            };
+            // Safety: `cfg`, `opts` and their string pointers stay valid for the call.
+            ("kimi_fast_init_v2", unsafe { init_v2(cfg, &opts, &mut handle) })
+        } else {
+            // Safety: config pointers remain valid for the duration of `kimi_fast_init`.
+            ("kimi_fast_init", unsafe { (self.init)(cfg, &mut handle) })
+        };
+        if rc != 0 || handle.is_null() {
+            return Err(format!("{name} failed with status {rc}"));
+        }
+        Ok(handle)
+    }
+}
+
+#[cfg(unix)]
+fn dl_resolve_init_v2(dl: *mut c_void) -> Option<FnInitV2> {
+    if dl.is_null() {
+        return None;
+    }
+    // Safety: valid dl handle and NUL-terminated symbol name.
+    let ptr = unsafe { dlsym(dl, c"kimi_fast_init_v2".as_ptr()) };
+    // Safety: the symbol signature matches `include/kimi_fast.h`.
+    (!ptr.is_null()).then(|| unsafe { std::mem::transmute::<*mut c_void, FnInitV2>(ptr) })
+}
+
+#[cfg(not(unix))]
+fn dl_resolve_init_v2(_dl: *mut c_void) -> Option<FnInitV2> {
+    None
 }
 
 #[derive(Clone, Debug, Default, Serialize)]
@@ -1218,18 +1281,12 @@ impl FastEngine {
             enable_ec_mxfp8: u32::from(p.enable_ec_mxfp8),
             enable_dspark: u32::from(p.enable_dspark),
             enable_l2_prefetch: u32::from(p.enable_l2_prefetch),
-            enable_turbo: u32::from(enable_turbo),
             pack_path: pack_c.as_ptr(),
             rdma_devs: rdma_c.as_ptr(),
             peers: peers_c.as_ptr(),
         };
 
-        let mut handle: *mut KimiFastHandle = std::ptr::null_mut();
-        // Safety: config pointers remain valid for the duration of `kimi_fast_init`.
-        let rc = unsafe { (lib.init)(&cfg, &mut handle) };
-        if rc != 0 || handle.is_null() {
-            return Err(format!("kimi_fast_init failed with status {rc}"));
-        }
+        let handle = lib.init_handle(&cfg, enable_turbo)?;
 
         // Fail-closed capability negotiation via `kimi_fast_query_caps`.
         // Batched mode & stochastic sampling require a valid `abi_version == 1` caps response.
@@ -1873,10 +1930,14 @@ mod tests {
         assert_eq!(offset_of!(KimiFastConfig, enable_ec_mxfp8), 16);
         assert_eq!(offset_of!(KimiFastConfig, enable_dspark), 20);
         assert_eq!(offset_of!(KimiFastConfig, enable_l2_prefetch), 24);
-        assert_eq!(offset_of!(KimiFastConfig, enable_turbo), 28);
         assert_eq!(offset_of!(KimiFastConfig, pack_path), 32);
         assert_eq!(offset_of!(KimiFastConfig, rdma_devs), 40);
         assert_eq!(offset_of!(KimiFastConfig, peers), 48);
+
+        assert_eq!(align_of::<KimiFastInitOptions>(), 4);
+        assert_eq!(size_of::<KimiFastInitOptions>(), 8);
+        assert_eq!(offset_of!(KimiFastInitOptions, struct_size), 0);
+        assert_eq!(offset_of!(KimiFastInitOptions, enable_turbo), 4);
 
         assert_eq!(align_of::<KimiStepState>(), 64);
         assert_eq!(size_of::<KimiStepState>(), 384);
@@ -1977,5 +2038,172 @@ mod tests {
             }
         }
         assert_eq!(admitted, [p, p, r]);
+    }
+
+    mod mock_init {
+        use super::*;
+        use std::cell::Cell;
+
+        thread_local! {
+            static LEGACY_CALLS: Cell<u32> = const { Cell::new(0) };
+            static V2_CALLS: Cell<u32> = const { Cell::new(0) };
+            static V2_LOOKUPS: Cell<u32> = const { Cell::new(0) };
+            static V2_OPTS: Cell<(u32, u32)> = const { Cell::new((0, 0)) };
+            static FREES: Cell<u32> = const { Cell::new(0) };
+        }
+
+        fn fake_handle() -> *mut KimiFastHandle {
+            std::ptr::NonNull::<KimiFastHandle>::dangling().as_ptr()
+        }
+
+        unsafe extern "C" fn legacy_init(
+            _cfg: *const KimiFastConfig,
+            out: *mut *mut KimiFastHandle,
+        ) -> c_int {
+            LEGACY_CALLS.with(|c| c.set(c.get() + 1));
+            // Safety: `out` points at the caller's handle slot.
+            unsafe { *out = fake_handle() };
+            0
+        }
+
+        unsafe extern "C" fn init_v2(
+            _cfg: *const KimiFastConfig,
+            opts: *const KimiFastInitOptions,
+            out: *mut *mut KimiFastHandle,
+        ) -> c_int {
+            V2_CALLS.with(|c| c.set(c.get() + 1));
+            // Safety: the frontend passes a valid options struct and handle slot.
+            let o = unsafe { *opts };
+            V2_OPTS.with(|c| c.set((o.struct_size, o.enable_turbo)));
+            unsafe { *out = fake_handle() };
+            0
+        }
+
+        unsafe extern "C" fn verify(
+            _: *mut KimiFastHandle,
+            _: *const KimiStepState,
+            _: *mut u32,
+            _: *mut u32,
+        ) -> c_int {
+            -1
+        }
+        unsafe extern "C" fn prefill(
+            _: *mut KimiFastHandle,
+            _: u32,
+            _: *const u32,
+            _: u32,
+            _: u32,
+            _: *mut u32,
+        ) -> c_int {
+            -1
+        }
+        unsafe extern "C" fn commit(
+            _: *mut KimiFastHandle,
+            _: u32,
+            _: *const u32,
+            _: u32,
+        ) -> c_int {
+            -1
+        }
+        unsafe extern "C" fn follower(_: *mut KimiFastHandle) -> c_int {
+            -1
+        }
+        unsafe extern "C" fn free(_: *mut KimiFastHandle) {
+            FREES.with(|c| c.set(c.get() + 1));
+        }
+
+        fn resolve_present(_: *mut c_void) -> Option<FnInitV2> {
+            V2_LOOKUPS.with(|c| c.set(c.get() + 1));
+            Some(init_v2)
+        }
+        fn resolve_absent(_: *mut c_void) -> Option<FnInitV2> {
+            V2_LOOKUPS.with(|c| c.set(c.get() + 1));
+            None
+        }
+
+        fn mock_lib(resolve_init_v2: InitV2Resolver) -> KimiFastLib {
+            KimiFastLib {
+                _dl: DlHandle(std::ptr::null_mut()),
+                init: legacy_init,
+                resolve_init_v2,
+                step_verify: verify,
+                prefill_chunk: prefill,
+                commit,
+                run_follower: follower,
+                free,
+                single_logprobs: None,
+                query_caps: None,
+                batch: None,
+            }
+        }
+
+        fn counters() -> (u32, u32, u32, u32) {
+            (
+                LEGACY_CALLS.with(Cell::get),
+                V2_CALLS.with(Cell::get),
+                V2_LOOKUPS.with(Cell::get),
+                FREES.with(Cell::get),
+            )
+        }
+
+        fn reset() {
+            for c in [&LEGACY_CALLS, &V2_CALLS, &V2_LOOKUPS, &FREES] {
+                c.with(|v| v.set(0));
+            }
+            V2_OPTS.with(|c| c.set((0, 0)));
+        }
+
+        fn open(lib: KimiFastLib, turbo: bool) -> Result<FastEngine, String> {
+            let pack = Path::new("/nonexistent/model");
+            let params = InitParams {
+                rank: 1,
+                world_size: 6,
+                max_context: 4096,
+                max_batch_rows: 1536,
+                enable_ec_mxfp8: false,
+                enable_dspark: false,
+                enable_l2_prefetch: true,
+                pack_path: pack,
+                rdma_devs: "",
+                peers: "",
+                spec_len: 4,
+                tree_budget: None,
+            };
+            FastEngine::open_with_turbo(lib, &params, turbo)
+        }
+
+        #[test]
+        fn turbo_fails_cleanly_without_init_v2_symbol() {
+            reset();
+            let err = open(mock_lib(resolve_absent), true)
+                .err()
+                .expect("--turbo against a library without kimi_fast_init_v2 must fail");
+            assert!(err.contains("kimi_fast_init_v2"), "{err}");
+            assert!(err.contains("--turbo"), "{err}");
+            // Neither init entry point ran, so no engine handle exists and none is freed.
+            assert_eq!(counters(), (0, 0, 1, 0));
+        }
+
+        #[test]
+        fn turbo_uses_init_v2_when_present() {
+            reset();
+            let engine = open(mock_lib(resolve_present), true).expect("--turbo with init_v2");
+            assert_eq!(counters(), (0, 1, 1, 0));
+            assert_eq!(V2_OPTS.with(Cell::get), (8, 1));
+            assert!(!engine.supports_batching());
+            drop(engine);
+            assert_eq!(FREES.with(Cell::get), 1);
+        }
+
+        #[test]
+        fn default_off_uses_legacy_init_and_never_resolves_init_v2() {
+            for resolver in [resolve_absent as InitV2Resolver, resolve_present] {
+                reset();
+                let engine = open(mock_lib(resolver), false).expect("legacy init");
+                assert_eq!(counters(), (1, 0, 0, 0));
+                drop(engine);
+                assert_eq!(FREES.with(Cell::get), 1);
+            }
+        }
     }
 }

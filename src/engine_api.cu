@@ -62,13 +62,13 @@ KimiEngine::~KimiEngine() {
     if (ev_t0) cudaEventDestroy(ev_t0);
     if (ev_join) cudaEventDestroy(ev_join);
     if (ev_split) cudaEventDestroy(ev_split);
-    if (stream_side) cudaStreamDestroy(stream_side);
-    if (stream_main) cudaStreamDestroy(stream_main);
-    if (turbo) {
+    if (turbo) {  // before the streams go away: the expansion scratch is keyed by them
         turbo_release(*turbo);
         delete turbo;
         turbo = nullptr;
     }
+    if (stream_side) cudaStreamDestroy(stream_side);
+    if (stream_main) cudaStreamDestroy(stream_main);
     if (pack_v6_handle) {
         // Clear non-owning pointer aliases before freeing pack_v6 VMM slabs!
         for (auto& L : layers) L.moe_tp6_buf.ptr = nullptr;
@@ -366,6 +366,7 @@ cudaError_t host_mem_available_bytes(uint64_t& available) {
 struct EngineInit {
     kimi::KimiEngine* eng;
     const KimiFastConfig* cfg;
+    uint32_t enable_turbo = 0u;  // KimiFastInitOptions.enable_turbo (kimi_fast_init_v2 only; legacy init = 0)
 
     uint32_t load_threads = 8u;
     bool is_loopback{};
@@ -564,7 +565,7 @@ struct EngineInit {
         }
 
         // Opt-in --turbo: requantize dense decode weights to W4 on GPU and release the MXFP8 copies.
-        if (cfg->enable_turbo != 0u) {
+        if (enable_turbo != 0u) {
             auto rc = enable_turbo_weights();
             if (rc != KIMI_FAST_OK) return rc;
         }
@@ -592,22 +593,23 @@ struct EngineInit {
     }
 
     KimiFastStatus enable_turbo_weights() {
-        if (cfg->enable_turbo != 1u) {
-            std::fprintf(stderr, "[kimi_fast r%u] enable_turbo=%u is not a valid value (expected 0 or 1); refusing to boot\n",
-                         cfg->rank, cfg->enable_turbo);
-            delete eng;
-            return KIMI_FAST_ERR_INVALID_ARG;
-        }
         if (eng->weights_v7_repacked) {
             std::fprintf(stderr, "[kimi_fast r%u] --turbo requires L1-tiled dense weights (v7 repack active)\n", cfg->rank);
             delete eng;
             return KIMI_FAST_ERR_INVALID_ARG;
         }
         eng->turbo = new (std::nothrow) kimi::TurboBootState();
-        if (!eng->turbo ||
-            !kimi::turbo_convert_layers(eng->layers, eng->num_layers,
+        if (!eng->turbo) {
+            delete eng;
+            return KIMI_FAST_ERR_OOM;
+        }
+        // Converts and registers the W4 weights, then reserves the prefill expansion scratch of both engine
+        // streams up front so an allocation failure stops boot instead of the first prefill.
+        const cudaStream_t streams[2] = {eng->stream_main, eng->stream_side};
+        if (!kimi::turbo_convert_layers(eng->layers, eng->num_layers,
                                         eng->used_pack_v6 ? eng->pack_v6_handle : nullptr,
-                                        cfg->rank, *eng->turbo, eng->stream_main)) {
+                                        cfg->rank, *eng->turbo, eng->stream_main) ||
+            !kimi::turbo_reserve_expansion_scratch(*eng->turbo, streams, eng->stream_side ? 2u : 1u)) {
             std::fprintf(stderr, "[kimi_fast r%u] --turbo dense weight conversion failed\n", cfg->rank);
             delete eng;
             return KIMI_FAST_ERR_OOM;
@@ -1205,12 +1207,10 @@ struct EngineInit {
 
 }  // namespace
 
-// ============================================================================
-// Public C ABI Entry Points
-// ============================================================================
-extern "C" {
-
-KimiFastStatus kimi_fast_init(const KimiFastConfig* cfg, KimiFastHandle** out_handle) {
+// Shared body of kimi_fast_init and kimi_fast_init_v2. The engine never interprets KimiFastConfig padding;
+// every option outside its named fields arrives explicitly through `enable_turbo`.
+static KimiFastStatus kimi_fast_init_impl(const KimiFastConfig* cfg, uint32_t enable_turbo,
+                                          KimiFastHandle** out_handle) {
     kimi::KimiEngine* eng = nullptr;
     try {
         if (!cfg || !out_handle || cfg->world_size == 0 || cfg->world_size > KIMI_TP_RANKS ||
@@ -1220,7 +1220,7 @@ KimiFastStatus kimi_fast_init(const KimiFastConfig* cfg, KimiFastHandle** out_ha
         eng = new (std::nothrow) kimi::KimiEngine();
         if (!eng) return KIMI_FAST_ERR_OOM;
         eng->cfg = *cfg;
-        EngineInit init{eng, cfg};
+        EngineInit init{eng, cfg, enable_turbo};
         auto rc = init.init_streams_and_buffers();
         if (rc != KIMI_FAST_OK) return rc;
 
@@ -1260,6 +1260,26 @@ KimiFastStatus kimi_fast_init(const KimiFastConfig* cfg, KimiFastHandle** out_ha
         delete eng;
         return KIMI_FAST_ERR_CUDA;
     }
+}
+
+// ============================================================================
+// Public C ABI Entry Points
+// ============================================================================
+extern "C" {
+
+KimiFastStatus kimi_fast_init(const KimiFastConfig* cfg, KimiFastHandle** out_handle) {
+    return kimi_fast_init_impl(cfg, 0u, out_handle);
+}
+
+KimiFastStatus kimi_fast_init_v2(const KimiFastConfig* cfg, const KimiFastInitOptions* opts,
+                                 KimiFastHandle** out_handle) {
+    if (!opts || opts->struct_size != sizeof(KimiFastInitOptions) || opts->enable_turbo > 1u) {
+        std::fprintf(stderr, "[kimi_fast] kimi_fast_init_v2: invalid options (struct_size=%u, expected %zu; "
+                     "enable_turbo=%u, expected 0 or 1)\n",
+                     opts ? opts->struct_size : 0u, sizeof(KimiFastInitOptions), opts ? opts->enable_turbo : 0u);
+        return KIMI_FAST_ERR_INVALID_ARG;
+    }
+    return kimi_fast_init_impl(cfg, opts->enable_turbo, out_handle);
 }
 
 namespace {

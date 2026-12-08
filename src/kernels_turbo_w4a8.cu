@@ -12,6 +12,7 @@
 #include <algorithm>
 #include <cstdio>
 #include <mutex>
+#include <shared_mutex>
 #include <vector>
 
 namespace kimi {
@@ -41,7 +42,7 @@ __device__ __forceinline__ uint32_t e2m1x4_to_e4m3x4(uint32_t nib) {
 __global__ __launch_bounds__(128)
 void turbo_quant_l1_to_w4_kernel(const uint8_t* __restrict__ w8, const uint8_t* __restrict__ s8,
                                  uint8_t* __restrict__ w4, uint8_t* __restrict__ s4,
-                                 uint32_t N, uint32_t K)
+                                 uint32_t N, uint32_t K, uint32_t* __restrict__ bad)
 {
     const uint32_t KB = K >> 5u;
     const uint32_t P  = K >> 6u;
@@ -56,7 +57,9 @@ void turbo_quant_l1_to_w4_kernel(const uint8_t* __restrict__ w8, const uint8_t* 
     const uint4 v0 = sp[0], v1 = sp[1];
     const uint32_t q8[8] = {v0.x, v0.y, v0.z, v0.w, v1.x, v1.y, v1.z, v1.w};
     uint32_t words[4];
-    s4[idx] = turbo_quant_block32(q8, s8[idx], words);
+    const uint8_t sc = s8[idx];
+    if (bad && !turbo_block32_valid(q8, sc)) atomicOr(bad, 1u);
+    s4[idx] = turbo_quant_block32(q8, sc, words);
     // Lane t owns bytes [t*8, t*8 + 8) of row g; this block is word `half` of that pair.
     uint32_t* dst = reinterpret_cast<uint32_t*>(w4 + tile * 256ull + g * 32u + half * 4u);
 #pragma unroll
@@ -275,9 +278,10 @@ const W4Cfg kW4Cfgs[] = {
     {"MT2_WN2_WK4_KU4_OCC2",  &launch_w4a8_chunk<2, 2, 4, 4, 2>},
 };
 constexpr int kNumW4Cfgs = int(sizeof(kW4Cfgs) / sizeof(kW4Cfgs[0]));
+constexpr uint32_t kMaxSplitSegs = 64u;  // segments one launch_mxfp8_gemv_multi call may split
 
 // ============================================================================
-// 4. Registry and per-stream expansion scratch
+// 4. Registry (one owner per process) and per-stream expansion scratch
 // ============================================================================
 struct TurboEntry {
     uintptr_t      kw;
@@ -288,8 +292,16 @@ struct TurboEntry {
     uint32_t       K;
 };
 
-std::vector<TurboEntry>& registry() {
-    static std::vector<TurboEntry> r;
+// Readers (launch hooks, possibly from other engines' threads) take the shared lock; claim, register and
+// unregister take it exclusively. The W4 data an entry points to belongs to the owner and outlives its entries.
+struct Registry {
+    std::shared_mutex       mu;
+    const void*             owner = nullptr;
+    std::vector<TurboEntry> entries;  // sorted by kw, non-overlapping
+};
+
+Registry& registry() {
+    static Registry r;
     return r;
 }
 
@@ -299,6 +311,7 @@ struct StreamScratch {
     size_t       cap;
 };
 
+// Guards the scratch list. Never held while acquiring the registry lock (lock order: registry, then scratch).
 std::mutex& scratch_mutex() {
     static std::mutex m;
     return m;
@@ -313,39 +326,70 @@ constexpr size_t kMinScratchBytes = 96ull << 20;
 
 inline size_t align256(size_t v) { return (v + 255ull) & ~size_t(255); }
 
+// Owns one device allocation until release(); keeps a fresh buffer safe if bookkeeping throws.
+struct DeviceBuf {
+    uint8_t* p = nullptr;
+    DeviceBuf() = default;
+    DeviceBuf(const DeviceBuf&) = delete;
+    DeviceBuf& operator=(const DeviceBuf&) = delete;
+    ~DeviceBuf() { if (p) cudaFree(p); }
+    uint8_t* release() { uint8_t* r = p; p = nullptr; return r; }
+};
+
+// Returns the expansion scratch of `st` with at least `need` bytes, allocating or growing it outside capture.
+// On allocation failure the CUDA error stays set so the caller's failure path reports "out of memory".
 uint8_t* scratch_for_stream(cudaStream_t st, size_t need) {
     std::lock_guard<std::mutex> lk(scratch_mutex());
+    auto& list = scratches();
     StreamScratch* sc = nullptr;
-    for (auto& s : scratches()) {
-        if (s.st == st) { sc = &s; break; }
+    for (auto& e : list) {
+        if (e.st == st) { sc = &e; break; }
     }
     if (sc && sc->cap >= need) return sc->ptr;
-    cudaStreamCaptureStatus cs = cudaStreamCaptureStatusNone;
-    if (cudaStreamIsCapturing(st, &cs) != cudaSuccess || cs != cudaStreamCaptureStatusNone) {
-        std::fprintf(stderr, "[turbo] cannot grow expansion scratch to %zu B while stream %p is capturing\n",
-                     need, static_cast<void*>(st));
-        return nullptr;
-    }
+    if (!sc) list.reserve(list.size() + 1u);  // the push_back below cannot throw after the allocation
     if (sc && sc->ptr) {
-        cudaStreamSynchronize(st);  // the previous scratch may still be read by queued kernels
+        if (cudaStreamSynchronize(st) != cudaSuccess) return nullptr;  // queued kernels may still read it
         cudaFree(sc->ptr);
         sc->ptr = nullptr;
         sc->cap = 0u;
     }
     const size_t cap = std::max(need, kMinScratchBytes);
-    uint8_t* p = nullptr;
-    if (cudaMalloc(&p, cap) != cudaSuccess) {
-        cudaGetLastError();
-        std::fprintf(stderr, "[turbo] expansion scratch cudaMalloc(%zu) failed\n", cap);
+    DeviceBuf buf;
+    if (cudaMalloc(&buf.p, cap) != cudaSuccess) {
+        buf.p = nullptr;
+        std::fprintf(stderr, "[turbo] expansion scratch cudaMalloc(%zu B) on stream %p failed: %s\n",
+                     cap, static_cast<void*>(st), cudaGetErrorString(cudaPeekAtLastError()));
         return nullptr;
     }
     if (sc) {
-        sc->ptr = p;
+        sc->ptr = buf.release();
         sc->cap = cap;
-    } else {
-        scratches().push_back({st, p, cap});
+        return sc->ptr;
     }
-    return p;
+    list.push_back({st, buf.p, cap});
+    return buf.release();
+}
+
+// Caller holds registry().mu (shared or exclusive).
+int resolve_locked(const Registry& reg, const uint8_t* w, const uint8_t* s, uint32_t rows, uint32_t K,
+                   const uint8_t** w4, const uint8_t** s4)
+{
+    const auto& r = reg.entries;
+    if (r.empty() || !w) return 0;
+    const uintptr_t p = reinterpret_cast<uintptr_t>(w);
+    auto it = std::upper_bound(r.begin(), r.end(), p,
+                               [](uintptr_t v, const TurboEntry& e) { return v < e.kw; });
+    if (it == r.begin()) return 0;
+    --it;
+    if (p >= it->kw + uint64_t(it->N) * it->K) return 0;
+    const uint64_t off = p - it->kw;
+    if (K != it->K || (off % (8ull * K)) != 0ull) return -1;
+    const uint64_t r0 = off / K;
+    if (r0 + rows > it->N) return -1;
+    if (reinterpret_cast<uintptr_t>(s) != it->ks + r0 * (K >> 5u)) return -1;
+    *w4 = it->w4 + r0 * (K >> 1u);
+    *s4 = it->s4 + r0 * (K >> 5u);
+    return 1;
 }
 
 bool turbo_materialize_impl(const uint8_t** w, const uint8_t** s, const uint32_t* rows,
@@ -371,6 +415,13 @@ bool turbo_materialize_impl(const uint8_t** w, const uint8_t** s, const uint32_t
         if (kind[i] > 0) need += align256(size_t(rows[i]) * K);
     }
     if (need == 0u) return true;
+    // A graph must never record a scratch pointer: a later growth (or teardown) would free it under the graph.
+    cudaStreamCaptureStatus cs = cudaStreamCaptureStatusNone;
+    if (cudaStreamIsCapturing(stream, &cs) != cudaSuccess || cs != cudaStreamCaptureStatusNone) {
+        std::fprintf(stderr, "[turbo] materialize: W4 -> MXFP8 expansion cannot be recorded into a CUDA graph "
+                     "(stream %p is capturing)\n", static_cast<void*>(stream));
+        return false;
+    }
     uint8_t* base = scratch_for_stream(stream, need);
     if (!base) return false;
     size_t off = 0u;
@@ -384,72 +435,216 @@ bool turbo_materialize_impl(const uint8_t** w, const uint8_t** s, const uint32_t
     return true;
 }
 
-}  // namespace
+void turbo_prefetch_impl(const void** p, uint32_t* bytes) {
+    Registry& reg = registry();
+    std::shared_lock<std::shared_mutex> lk(reg.mu);
+    const auto& r = reg.entries;
+    const uintptr_t v = reinterpret_cast<uintptr_t>(*p);
+    auto it = std::upper_bound(r.begin(), r.end(), v,
+                               [](uintptr_t x, const TurboEntry& e) { return x < e.kw; });
+    if (it == r.begin()) return;
+    --it;
+    const uint64_t span = uint64_t(it->N) * it->K;
+    if (v >= it->kw + span) return;
+    // W4 tiles keep the MXFP8 L1 row-group order at half the bytes, so byte offsets simply halve.
+    const uint64_t off = (v - it->kw) >> 1u;
+    *p = it->w4 + off;
+    *bytes = uint32_t(std::min<uint64_t>(*bytes >> 1u, (span >> 1u) - off));
+}
 
-bool turbo_split_gemv_multi(const uint8_t* xq, const uint8_t* xs, const Fp8Seg* segs, uint32_t num_segs,
-                            uint32_t K, const KimiStepState* d_state, uint32_t explicit_m,
-                            const RdmaQuarterHook* rdma, cudaStream_t stream);
+cudaError_t w4a8_gemv_launch(const uint8_t* xq, const uint8_t* xs, const W4Seg* segs, uint32_t num_segs,
+                             uint32_t K, const KimiStepState* d_state, uint32_t explicit_m,
+                             cudaStream_t stream, int cfg)
+{
+    if (!xq || !xs || !segs || num_segs == 0u || K < 64u || (K & 63u) != 0u ||
+        (!d_state && (explicit_m == 0u || explicit_m > KIMI_MAX_DECODE_M)) || explicit_m > KIMI_MAX_DECODE_M ||
+        cfg >= kNumW4Cfgs) {
+        std::fprintf(stderr, "[turbo] launch_w4a8_gemv_multi invalid args (num_segs=%u K=%u M=%u cfg=%d)\n",
+                     num_segs, K, explicit_m, cfg);
+        return cudaErrorInvalidValue;
+    }
+    for (uint32_t i = 0u; i < num_segs; i++) {
+        const W4Seg& sg = segs[i];
+        if (!sg.w4 || !sg.s4 || !sg.out || sg.N == 0u || (sg.N & 7u) != 0u ||
+            (reinterpret_cast<uintptr_t>(sg.w4) & 7u) != 0u || (reinterpret_cast<uintptr_t>(sg.s4) & 1u) != 0u) {
+            std::fprintf(stderr, "[turbo] launch_w4a8_gemv_multi invalid seg[%u] (N=%u K=%u)\n", i, sg.N, K);
+            return cudaErrorInvalidValue;
+        }
+    }
+    for (uint32_t off = 0u; off < num_segs; off += 8u) {
+        const uint32_t n = std::min(num_segs - off, 8u);
+        kW4Cfgs[cfg >= 0 ? cfg : 0].fn(xq, xs, segs + off, n, K, d_state, explicit_m, stream);
+    }
+    return cudaGetLastError();
+}
+
+// Latches and reports a failed W4 dispatch; the caller returns TurboSplit::kFailed.
+TurboSplit split_fail(cudaError_t err, const char* what, uint32_t seg, uint32_t N, uint32_t K, uint32_t m) {
+    latch_launch_error(err != cudaSuccess ? err : cudaErrorInvalidValue);
+    std::fprintf(stderr, "[turbo] decode GEMV not launched: %s (seg=%u N=%u K=%u M=%u, %s)\n",
+                 what, seg, N, K, m, cudaGetErrorString(err));
+    return TurboSplit::kFailed;
+}
+
+// Launches the W4 segments. Up to 16 rows (or d_state-driven rows) run as one W4A8 GEMV launch; explicit 17..64
+// rows (Wave L-1 wide verification) run as consecutive 16-row tiles, so every row gets exactly the result of the
+// narrow path. Each tile offsets the activations, scales and outputs by its first row.
+cudaError_t launch_w4_rows(const uint8_t* xq, const uint8_t* xs, const W4Seg* w4s, uint32_t n4, uint32_t K,
+                           const KimiStepState* d_state, uint32_t explicit_m, cudaStream_t stream)
+{
+    if (d_state || explicit_m <= KIMI_MAX_DECODE_M) {
+        return w4a8_gemv_launch(xq, xs, w4s, n4, K, d_state, explicit_m, stream, -1);
+    }
+    if (explicit_m > KIMI_MAX_VERIFY_ROWS) return cudaErrorInvalidValue;
+    W4Seg tile[kMaxSplitSegs];
+    for (uint32_t r0 = 0u; r0 < explicit_m; r0 += KIMI_MAX_DECODE_M) {
+        const uint32_t m = std::min<uint32_t>(KIMI_MAX_DECODE_M, explicit_m - r0);
+        for (uint32_t i = 0u; i < n4; i++) {
+            tile[i] = w4s[i];
+            tile[i].out = w4s[i].out + uint64_t(r0) * w4s[i].N;
+        }
+        const cudaError_t err = w4a8_gemv_launch(xq + uint64_t(r0) * K, xs + uint64_t(r0) * (K >> 5u),
+                                                 tile, n4, K, nullptr, m, stream, -1);
+        if (err != cudaSuccess) return err;
+    }
+    return cudaSuccess;
+}
+
+TurboSplit turbo_split_gemv_multi(const uint8_t* xq, const uint8_t* xs, const Fp8Seg* segs, uint32_t num_segs,
+                                  uint32_t K, const KimiStepState* d_state, uint32_t explicit_m,
+                                  const RdmaQuarterHook* rdma, cudaStream_t stream)
+{
+    W4Seg  w4s[kMaxSplitSegs];
+    Fp8Seg f8s[kMaxSplitSegs];
+    uint32_t n4 = 0u, n8 = 0u;
+    {
+        Registry& reg = registry();
+        std::shared_lock<std::shared_mutex> lk(reg.mu);
+        if (reg.entries.empty()) return TurboSplit::kNotTurbo;
+        for (uint32_t i = 0u; i < num_segs; i++) {
+            const uint8_t* w4 = nullptr;
+            const uint8_t* s4 = nullptr;
+            const int kind = resolve_locked(reg, segs[i].w, segs[i].s, segs[i].N, K, &w4, &s4);
+            if (kind < 0) return split_fail(cudaErrorInvalidValue, "misaligned turbo key", i, segs[i].N, K, explicit_m);
+            if (kind > 0 && num_segs > kMaxSplitSegs) {
+                return split_fail(cudaErrorInvalidValue, "too many segments", i, segs[i].N, K, explicit_m);
+            }
+            if (num_segs > kMaxSplitSegs) continue;
+            if (kind > 0) w4s[n4++] = {w4, s4, segs[i].out, segs[i].N};
+            else          f8s[n8++] = segs[i];
+        }
+    }
+    if (n4 == 0u) return TurboSplit::kNotTurbo;
+    if (rdma && rdma->stage_buf) {
+        return split_fail(cudaErrorNotSupported, "RDMA quarter staging is not supported on W4 weights", 0u,
+                          w4s[0].N, K, explicit_m);
+    }
+    const cudaError_t err = launch_w4_rows(xq, xs, w4s, n4, K, d_state, explicit_m, stream);
+    if (err != cudaSuccess) return split_fail(err, "W4A8 GEMV launch failed", 0u, w4s[0].N, K, explicit_m);
+    if (n8 > 0u && !launch_mxfp8_gemv_multi(xq, xs, f8s, n8, K, d_state, explicit_m, rdma, stream, false)) {
+        return split_fail(cudaErrorInvalidValue, "MXFP8 remainder launch failed", 0u, f8s[0].N, K, explicit_m);
+    }
+    return TurboSplit::kLaunched;
+}
+
+void install_hooks() {
+    TurboHooks& h = turbo_hooks();
+    h.materialize.store(&turbo_materialize_impl, std::memory_order_release);
+    h.resolve.store(&turbo_resolve, std::memory_order_release);
+    h.split_gemv.store(&turbo_split_gemv_multi, std::memory_order_release);
+    h.prefetch.store(&turbo_prefetch_impl, std::memory_order_release);
+}
+
+void clear_hooks() {
+    TurboHooks& h = turbo_hooks();
+    h.prefetch.store(nullptr, std::memory_order_release);
+    h.split_gemv.store(nullptr, std::memory_order_release);
+    h.resolve.store(nullptr, std::memory_order_release);
+    h.materialize.store(nullptr, std::memory_order_release);
+}
+
+}  // namespace
 
 // ============================================================================
 // Public API
 // ============================================================================
-bool turbo_active() { return !registry().empty(); }
+bool turbo_active() {
+    Registry& reg = registry();
+    std::shared_lock<std::shared_mutex> lk(reg.mu);
+    return reg.owner != nullptr;
+}
 
 int turbo_resolve(const uint8_t* w, const uint8_t* s, uint32_t rows, uint32_t K,
                   const uint8_t** w4, const uint8_t** s4)
 {
-    const auto& r = registry();
-    if (r.empty() || !w) return 0;
-    const uintptr_t p = reinterpret_cast<uintptr_t>(w);
-    auto it = std::upper_bound(r.begin(), r.end(), p,
-                               [](uintptr_t v, const TurboEntry& e) { return v < e.kw; });
-    if (it == r.begin()) return 0;
-    --it;
-    if (p >= it->kw + uint64_t(it->N) * it->K) return 0;
-    const uint64_t off = p - it->kw;
-    if (K != it->K || (off % (8ull * K)) != 0ull) return -1;
-    const uint64_t r0 = off / K;
-    if (r0 + rows > it->N) return -1;
-    if (reinterpret_cast<uintptr_t>(s) != it->ks + r0 * (K >> 5u)) return -1;
-    *w4 = it->w4 + r0 * (K >> 1u);
-    *s4 = it->s4 + r0 * (K >> 5u);
-    return 1;
+    Registry& reg = registry();
+    std::shared_lock<std::shared_mutex> lk(reg.mu);
+    return resolve_locked(reg, w, s, rows, K, w4, s4);
 }
 
-bool turbo_register(const uint8_t* key_w, const uint8_t* key_s, const uint8_t* w4, const uint8_t* s4,
-                    uint32_t N, uint32_t K)
+bool turbo_claim(const void* owner) {
+    if (!owner) return false;
+    Registry& reg = registry();
+    std::unique_lock<std::shared_mutex> lk(reg.mu);
+    if (reg.owner && reg.owner != owner) {
+        std::fprintf(stderr, "[turbo] another --turbo engine is live in this process; only one is supported\n");
+        return false;
+    }
+    reg.owner = owner;
+    install_hooks();
+    return true;
+}
+
+bool turbo_register(const void* owner, const uint8_t* key_w, const uint8_t* key_s, const uint8_t* w4,
+                    const uint8_t* s4, uint32_t N, uint32_t K)
 {
-    if (!key_w || !key_s || !w4 || !s4 || N == 0u || (N & 7u) != 0u || K < 64u || (K & 63u) != 0u ||
+    if (!owner || !key_w || !key_s || !w4 || !s4 || N == 0u || (N & 7u) != 0u || K < 64u || (K & 63u) != 0u ||
         (reinterpret_cast<uintptr_t>(w4) & 15u) != 0u || (reinterpret_cast<uintptr_t>(s4) & 1u) != 0u) {
         return false;
     }
-    auto& r = registry();
+    Registry& reg = registry();
+    std::unique_lock<std::shared_mutex> lk(reg.mu);
+    if (reg.owner != owner) return false;
+    auto& r = reg.entries;
     const uintptr_t kw = reinterpret_cast<uintptr_t>(key_w);
     const uint64_t span = uint64_t(N) * K;
     for (const auto& e : r) {
         if (kw < e.kw + uint64_t(e.N) * e.K && e.kw < kw + span) return false;  // overlapping keys
     }
-    r.push_back({kw, reinterpret_cast<uintptr_t>(key_s), w4, s4, N, K});
-    std::sort(r.begin(), r.end(), [](const TurboEntry& a, const TurboEntry& b) { return a.kw < b.kw; });
-    TurboHooks& h = turbo_hooks();
-    h.materialize = &turbo_materialize_impl;
-    h.resolve     = &turbo_resolve;
-    h.split_gemv  = &turbo_split_gemv_multi;
+    const TurboEntry entry{kw, reinterpret_cast<uintptr_t>(key_s), w4, s4, N, K};
+    r.insert(std::upper_bound(r.begin(), r.end(), kw,
+                              [](uintptr_t v, const TurboEntry& e) { return v < e.kw; }),
+             entry);  // may throw bad_alloc before anything changed; callers treat that as a failed boot
     return true;
 }
 
-void turbo_clear_registry() {
-    turbo_hooks() = TurboHooks{};
-    registry().clear();
-    std::lock_guard<std::mutex> lk(scratch_mutex());
-    for (auto& s : scratches()) {
-        if (s.ptr) cudaFree(s.ptr);
+bool turbo_reserve_scratch(const void* owner, cudaStream_t stream, size_t bytes) {
+    {
+        Registry& reg = registry();
+        std::shared_lock<std::shared_mutex> lk(reg.mu);
+        if (!owner || reg.owner != owner) return false;
+    }
+    return scratch_for_stream(stream, bytes) != nullptr;
+}
+
+void turbo_unregister_all(const void* owner) {
+    Registry& reg = registry();
+    std::unique_lock<std::shared_mutex> lk(reg.mu);
+    if (!owner || reg.owner != owner) return;  // never tear down another engine's registry
+    clear_hooks();
+    reg.entries.clear();
+    reg.entries.shrink_to_fit();
+    reg.owner = nullptr;
+    std::lock_guard<std::mutex> slk(scratch_mutex());
+    if (!scratches().empty()) cudaDeviceSynchronize();  // queued expansions/consumers may still use the scratch
+    for (auto& sc : scratches()) {
+        if (sc.ptr) cudaFree(sc.ptr);
     }
     scratches().clear();
 }
 
 bool launch_turbo_quant_l1_to_w4(const uint8_t* w8, const uint8_t* s8, uint8_t* w4, uint8_t* s4,
-                                 uint32_t N, uint32_t K, cudaStream_t stream)
+                                 uint32_t N, uint32_t K, cudaStream_t stream, uint32_t* d_bad)
 {
     if (!w8 || !s8 || !w4 || !s4 || N == 0u || (N & 7u) != 0u || K < 64u || (K & 63u) != 0u ||
         (reinterpret_cast<uintptr_t>(w8) & 15u) != 0u || (reinterpret_cast<uintptr_t>(w4) & 3u) != 0u) {
@@ -458,7 +653,7 @@ bool launch_turbo_quant_l1_to_w4(const uint8_t* w8, const uint8_t* s8, uint8_t* 
     const uint64_t threads = uint64_t(N) * (K >> 5u);
     const uint64_t blocks = (threads + 127ull) / 128ull;
     if (blocks > 0x7FFFFFFFull) return false;
-    turbo_quant_l1_to_w4_kernel<<<uint32_t(blocks), 128, 0, stream>>>(w8, s8, w4, s4, N, K);
+    turbo_quant_l1_to_w4_kernel<<<uint32_t(blocks), 128, 0, stream>>>(w8, s8, w4, s4, N, K, d_bad);
     return cudaGetLastError() == cudaSuccess;
 }
 
@@ -485,56 +680,7 @@ bool launch_w4a8_gemv_multi(const uint8_t* xq, const uint8_t* xs, const W4Seg* s
                             uint32_t K, const KimiStepState* d_state, uint32_t explicit_m,
                             cudaStream_t stream, int cfg)
 {
-    if (!xq || !xs || !segs || num_segs == 0u || K < 64u || (K & 63u) != 0u ||
-        (!d_state && (explicit_m == 0u || explicit_m > KIMI_MAX_DECODE_M)) || explicit_m > KIMI_MAX_DECODE_M ||
-        cfg >= kNumW4Cfgs) {
-        std::fprintf(stderr, "[turbo] launch_w4a8_gemv_multi invalid args (num_segs=%u K=%u M=%u cfg=%d)\n",
-                     num_segs, K, explicit_m, cfg);
-        return false;
-    }
-    for (uint32_t i = 0u; i < num_segs; i++) {
-        const W4Seg& sg = segs[i];
-        if (!sg.w4 || !sg.s4 || !sg.out || sg.N == 0u || (sg.N & 7u) != 0u ||
-            (reinterpret_cast<uintptr_t>(sg.w4) & 7u) != 0u || (reinterpret_cast<uintptr_t>(sg.s4) & 1u) != 0u) {
-            std::fprintf(stderr, "[turbo] launch_w4a8_gemv_multi invalid seg[%u] (N=%u K=%u)\n", i, sg.N, K);
-            return false;
-        }
-    }
-    for (uint32_t off = 0u; off < num_segs; off += 8u) {
-        const uint32_t n = std::min(num_segs - off, 8u);
-        kW4Cfgs[cfg >= 0 ? cfg : 0].fn(xq, xs, segs + off, n, K, d_state, explicit_m, stream);
-    }
-    return cudaGetLastError() == cudaSuccess;
-}
-
-bool turbo_split_gemv_multi(const uint8_t* xq, const uint8_t* xs, const Fp8Seg* segs, uint32_t num_segs,
-                            uint32_t K, const KimiStepState* d_state, uint32_t explicit_m,
-                            const RdmaQuarterHook* rdma, cudaStream_t stream)
-{
-    W4Seg  w4s[64];
-    Fp8Seg f8s[64];
-    uint32_t n4 = 0u, n8 = 0u;
-    if (num_segs > 64u) return false;
-    for (uint32_t i = 0u; i < num_segs; i++) {
-        const uint8_t* w4 = nullptr;
-        const uint8_t* s4 = nullptr;
-        const int kind = turbo_resolve(segs[i].w, segs[i].s, segs[i].N, K, &w4, &s4);
-        if (kind < 0) {
-            std::fprintf(stderr, "[turbo] GEMV seg[%u] w=%p N=%u K=%u is a misaligned turbo key; skipping launch\n",
-                         i, static_cast<const void*>(segs[i].w), segs[i].N, K);
-            return true;
-        }
-        if (kind > 0) w4s[n4++] = {w4, s4, segs[i].out, segs[i].N};
-        else          f8s[n8++] = segs[i];
-    }
-    if (n4 == 0u) return false;
-    if (rdma && rdma->stage_buf) {
-        std::fprintf(stderr, "[turbo] GEMV with RDMA quarter staging is not supported on W4 weights; skipping launch\n");
-        return true;
-    }
-    launch_w4a8_gemv_multi(xq, xs, w4s, n4, K, d_state, explicit_m, stream);
-    if (n8 > 0u) launch_mxfp8_gemv_multi(xq, xs, f8s, n8, K, d_state, explicit_m, rdma, stream, false);
-    return true;
+    return w4a8_gemv_launch(xq, xs, segs, num_segs, K, d_state, explicit_m, stream, cfg) == cudaSuccess;
 }
 
 }  // namespace kimi

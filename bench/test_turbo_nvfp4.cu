@@ -19,6 +19,9 @@
 //   4. W4A8 prefill GEMM (M = 64) 0-ULP identical to the MXFP8 prefill GEMM on the expanded weights.
 //   5. Registry dispatch: launch_mxfp8_gemv_multi / launch_mxfp8_prefill_gemm / the prefill_v7 materialize hook
 //      route a registered MXFP8 key to the W4 data with identical results.
+//   6. Registry contract: wide (17..64-row) GEMV on keys == 16-row W4 tiles, failed W4 dispatches return false and
+//      latch an error, a second owner is rejected and cannot tear down the live registry, L2 prefetch targets the
+//      W4 tiles, expansion refuses graph capture, and NaN weights / reserved scales are flagged by the quantizer.
 // Reports: cold-L2 time / GB/s / speedup vs MXFP8 for M = 1, 6, 16, and rel_L2 / cosine vs the BF16 product.
 //
 // --pack-rank R (needs <model-dir>/../kimi-pack-v6/rankR.kimi, ~100 GB RAM, one idle GPU): runs the engine boot
@@ -529,6 +532,89 @@ void perf_and_exactness(const Mat& m, const DevMat& d, const Acts& a, int iters,
     cudaFree(ye);
 }
 
+// Quantizer flag for E4M3 NaN bytes / reserved UE8M0 scales (one 8 x 64 tile, byte `nan_at` patched).
+bool quant_flags(int nan_at, uint8_t scale, cudaStream_t st) {
+    std::vector<uint8_t> w8(8u * 64u, 0x38u), s8(8u * 2u, scale);  // 1.0 everywhere
+    if (nan_at >= 0) w8[size_t(nan_at)] = 0x7Fu;
+    uint8_t* dw8 = dev_upload(w8);
+    uint8_t* ds8 = dev_upload(s8);
+    uint8_t *dw4 = nullptr, *ds4 = nullptr;
+    uint32_t* bad = nullptr;
+    CK(cudaMalloc(&dw4, 8u * 64u / 2u));
+    CK(cudaMalloc(&ds4, 8u * 2u));
+    CK(cudaMalloc(&bad, sizeof(uint32_t)));
+    CK(cudaMemsetAsync(bad, 0, sizeof(uint32_t), st));
+    const bool ok = launch_turbo_quant_l1_to_w4(dw8, ds8, dw4, ds4, 8u, 64u, st, bad);
+    CK(cudaStreamSynchronize(st));
+    uint32_t h = 0u;
+    CK(cudaMemcpy(&h, bad, sizeof(h), cudaMemcpyDeviceToHost));
+    cudaFree(dw8); cudaFree(ds8); cudaFree(dw4); cudaFree(ds4); cudaFree(bad);
+    return ok && h != 0u;
+}
+
+// Registry ownership, wide/failed GEMV dispatch, prefetch retargeting, capture refusal and NaN rejection.
+void registry_contract(const DevMat& d, const Acts& a64, __nv_bfloat16* ya, __nv_bfloat16* yb, const void* owner,
+                       cudaStream_t st) {
+    const uint32_t N = d.N, K = d.K;
+    for (uint32_t M : {40u, a64.M}) {
+        const Fp8Seg key = {d.w8, d.s8, ya, N};
+        const bool wide_ok = launch_mxfp8_gemv_multi(a64.xq, a64.xs, &key, 1u, K, nullptr, M, nullptr, st);
+        bool tiles_ok = true;
+        for (uint32_t r0 = 0u; r0 < M; r0 += 16u) {
+            const W4Seg t = {d.w4, d.s4, yb + size_t(r0) * N, N};
+            tiles_ok = tiles_ok && launch_w4a8_gemv_multi(a64.xq + size_t(r0) * K, a64.xs + size_t(r0) * K / 32u,
+                                                          &t, 1u, K, nullptr, std::min(16u, M - r0), st);
+        }
+        CK(cudaStreamSynchronize(st));
+        check(wide_ok && tiles_ok && dev_download(reinterpret_cast<uint16_t*>(ya), size_t(M) * N) ==
+                                         dev_download(reinterpret_cast<uint16_t*>(yb), size_t(M) * N),
+              "wide decode GEMV on a registered key == 16-row W4 tiles", "M=" + std::to_string(M) + " (0-ULP)");
+    }
+    (void)attn_res_take_launch_error();
+    const Fp8Seg misaligned = {d.w8 + size_t(4) * K, d.s8 + size_t(4) * K / 32u, ya, 8u};
+    const bool mis = launch_mxfp8_gemv_multi(a64.xq, a64.xs, &misaligned, 1u, K, nullptr, 1u, nullptr, st);
+    check(!mis && attn_res_take_launch_error() != cudaSuccess, "misaligned turbo key fails and latches", "");
+    RdmaQuarterHook rh{};
+    rh.stage_buf = yb;
+    const Fp8Seg key = {d.w8, d.s8, ya, N};
+    const bool staged = launch_mxfp8_gemv_multi(a64.xq, a64.xs, &key, 1u, K, nullptr, 1u, &rh, st);
+    check(!staged && attn_res_take_launch_error() != cudaSuccess, "RDMA staging on W4 fails and latches", "");
+
+    static int other = 0;
+    check(!turbo_claim(&other), "a second --turbo owner is rejected", "");
+    turbo_unregister_all(&other);
+    const uint8_t* w4 = nullptr;
+    const uint8_t* s4 = nullptr;
+    check(turbo_active() && turbo_resolve(d.w8, d.s8, N, K, &w4, &s4) == 1 && turbo_claim(owner),
+          "unregister by a non-owner leaves the live registry intact", "");
+
+    const void* pf = d.w8 + size_t(8) * K;
+    uint32_t pf_b = 4096u;
+    turbo_l2_prefetch_target(pf, pf_b);
+    check(pf == d.w4 + size_t(8) * K / 2u && pf_b == 2048u, "L2 prefetch of a key targets its W4 tiles", "");
+
+    const uint8_t* w = d.w8;
+    const uint8_t* s = d.s8;
+    bool refused = false;
+    if (cudaStreamBeginCapture(st, cudaStreamCaptureModeRelaxed) == cudaSuccess) {
+        refused = !turbo_materialize_l1(&w, &s, &N, 1u, K, st) && w == d.w8;
+        cudaGraph_t g = nullptr;
+        if (cudaStreamEndCapture(st, &g) == cudaSuccess && g) cudaGraphDestroy(g);
+    }
+    check(refused, "W4 -> MXFP8 expansion refuses graph capture", "");
+
+    check(!quant_flags(-1, 127u, st) && quant_flags(5, 127u, st) && quant_flags(64u * 3u + 40, 127u, st) &&
+              quant_flags(-1, 0xFFu, st),
+          "quantizer flags E4M3 NaN bytes and UE8M0 0xff scales", "");
+    const uint32_t q_ok[8] = {0x38383838u, 0x38383838u, 0x38383838u, 0x38383838u,
+                              0x38383838u, 0x38383838u, 0x38383838u, 0xB8B8B8B8u};
+    uint32_t q_nan[8];
+    std::memcpy(q_nan, q_ok, sizeof(q_ok));
+    q_nan[3] = 0x38FF3838u;
+    check(turbo_block32_valid(q_ok, 127u) && !turbo_block32_valid(q_nan, 127u) && !turbo_block32_valid(q_ok, 0xFFu),
+          "host turbo_block32_valid", "");
+}
+
 // Prefill GEMM (M = 64) and registry dispatch.
 void prefill_and_dispatch(const Mat& m, const DevMat& d, const Acts& a64, cudaStream_t st) {
     const uint32_t N = m.N, K = m.K, M = a64.M;
@@ -543,7 +629,8 @@ void prefill_and_dispatch(const Mat& m, const DevMat& d, const Acts& a64, cudaSt
     check(h_a == h_b, "W4A8 prefill GEMM M=64 == MXFP8 prefill GEMM on expanded weights", "(0-ULP)");
 
     // Registry: the MXFP8 buffers act as keys exactly as LoadedLayer pointers do in the engine.
-    check(turbo_register(d.w8, d.s8, d.w4, d.s4, N, K), "turbo_register", "");
+    static int owner = 0;
+    check(turbo_claim(&owner) && turbo_register(&owner, d.w8, d.s8, d.w4, d.s4, N, K), "turbo_register", "");
     CK(cudaMemsetAsync(yb, 0, size_t(M) * N * 2, st));
     check(launch_mxfp8_prefill_gemm(a64.xq, a64.xs, d.w8, d.s8, yb, M, N, K, st),
           "launch_mxfp8_prefill_gemm(key)", "");
@@ -571,8 +658,9 @@ void prefill_and_dispatch(const Mat& m, const DevMat& d, const Acts& a64, cudaSt
     check(ok && w != d.w8 + size_t(half) * K && s == d.s4 + size_t(half) * K / 32u &&
               dev_download(w, size_t(rows) * K) == dev_download(d.w8e + size_t(half) * K, size_t(rows) * K),
           "prefill_v7 materialize hook expands a registered key exactly", "");
-    turbo_clear_registry();
-    check(!turbo_active() && turbo_hooks().materialize == nullptr, "turbo_clear_registry resets hooks", "");
+    registry_contract(d, a64, ya, yb, &owner, st);
+    turbo_unregister_all(&owner);
+    check(!turbo_active() && turbo_hooks().materialize.load() == nullptr, "turbo_unregister_all resets hooks", "");
     cudaFree(ya);
     cudaFree(yb);
 }
