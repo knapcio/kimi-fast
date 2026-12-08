@@ -34,6 +34,20 @@ All notable milestones for `kimi-fast` are recorded here. Component measurements
 
 ---
 
+## Unreleased — Wave K-6 (decode MoE sign factoring)
+
+Decode-path port of the prefill v7 Pre-WHT FC1 / Post-WHT Down factoring. No new `KIMI_*` variables; `rank*.kimi` and the `StartupDigest` format are untouched. Live 6× Spark (branch build, before the merge with Wave L-1): `C=1` `92.24 ms`/step (p10 `87.23 ms`), `C=2` `44.93 tok/s`, `C=8` `81.76 tok/s`. After the merge, Pre-/Post-WHT runs on the `C=1` decode passes and on batch steps of at most 16 rows (decode-GEMV path). Wide `17..64`-row verify steps and the batch prefill MoE keep the baseline kernels, so their outputs are unchanged.
+
+- **Pre-WHT FC1:** extra CTAs of the existing group-dispatch launch write `x_wht = WHT128(x * signs.in) / sqrt(128)` once per row in FP32 (`224 KiB`). Both decode FC1 kernels then scale it by the expert's per-block `gate_su` / `up_su` magnitude, with no per-expert `wht128` and no `gate_su` / `up_su` reads.
+- **Post-WHT Down:** the Down epilogue writes `gate * m_e[ob] * y` (no `wht128`, no `down_sv` read). The top-16 reduce, or `kimi_comm_v5_ar_f32_routed_norm_quant_fused_postwht` on the fused AllReduce path, applies `signs.out * WHT128` once per row and block.
+- **Compact magnitudes, not a 4 KiB copy:** only the `3584`-wide `gate_su` / `up_su` / `down_sv` vectors are sign-invariant. The `512`-wide vectors are already contiguous `1 KiB` runs in the blob. The side table keeps the `84` block magnitudes per expert (`192 B`, `168 KiB`/layer). Total device memory is `15.39 MiB` per rank for 92 layers.
+- **Fail-closed:** at init every layer goes through the v7 bitwise `MoeV7SignMeta` verifier (`launch_moe_v7_verify_signs`). Each side of each layer falls back to the baseline kernels on any sign mismatch or non-finite scale. On `rank3.kimi`, Pre-WHT verified `92/92` layers and Post-WHT `92/92`.
+- **Parity:** new test `bench/test_decode_moe_wht` (in `make test-unit`). Synthetic layer, `M = 1/6/16`, both FC1 kernels, explicit and `d_state` dispatch: max error `≤ 4.9e-5` of max output. Real `rank3.kimi` layers 1/23/46/69/92: `≤ 7.6e-5`. Single sign flips, `Inf` and `NaN` each disable exactly the affected side. New comm Test 15: `0`-byte diff.
+- **Kernel time (GB10, one layer, median of 200, routing over all 896 experts):** `-0.9%` (`M=1`), `+0.2..0.5%` (`M=2`, noise), `-1.6%` (`M=4`), `-0.9..1.2%` (`M=6`), `-1.0..1.2%` (`M=8`), `-1.7%` (`M=16`) for dispatch + FC1 + Down + reduce. That projects to about `-0.1`, `0`, `-0.45`, `-0.4`, `-0.6` and `-1.7 ms` per 92-layer decode step.
+- **Refactor:** the shared-expert fork, routed MoE and MoE AllReduce tail of `record_pass` and `run_dynamic_ctx_v6_pass` move into `KimiEngine::record_moe_ffn_tail` (`404 → 293` and `366 → 280` lines).
+
+---
+
 ## Unreleased — Wave L-2 (lossless draft boosters)
 
 Draft-side only. Target verification and the emitted token stream are unchanged (`KL = 0.0`), there are no new `KIMI_*` variables, and the `StartupDigest` and `KIMIV807` formats are untouched. Live 6× Spark throughput has not been measured yet.

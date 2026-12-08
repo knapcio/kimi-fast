@@ -23,6 +23,7 @@ CU_SRCS := \
 	src/kernels_dense_fp8.cu \
 	src/kernels_kda_mla.cu \
 	src/kernels_moe_trellis.cu \
+	src/moe_decode_wht.cu \
 	src/kernels_extra_dspark.cu \
 	src/kimi_comm_v5_ext.cu \
 	src/engine_decode.cu \
@@ -103,7 +104,7 @@ endif
 
 src/kernels_kda_mla.o: include/kimi_kda_tree.cuh include/kimi_kda_tree_dfs.cuh
 
-src/%.o: src/%.cu sched_v7/sched_page.h src/engine_state.h src/kimi_prefill_v7_bridge.h include/kimi_fast.h include/kimi_fast_batch.h include/kimi_ptx.cuh include/kimi_kernels.cuh include/kimi_loader.h include/kimi_comm_v5_ext.h include/kimi_pack_bridge.h dspark_tree/kimi_dspark_tree.h spec_boost_v7/kimi_spec_boost_v7.h comm_v5/kimi_comm_v5.h comm_v5/comm_ptx_v5.cuh comm_v5/comm_decode_v5.cuh comm_v5/comm_prefill_v5.cuh sched_v7/sched_v7.h nvme_cache_v8/kimi_nvme_cache.h $(wildcard prefill_v7/*.cuh)
+src/%.o: src/%.cu sched_v7/sched_page.h src/engine_state.h src/kimi_prefill_v7_bridge.h include/kimi_fast.h include/kimi_fast_batch.h include/kimi_ptx.cuh include/kimi_kernels.cuh include/kimi_moe_decode_wht.h include/kimi_loader.h include/kimi_comm_v5_ext.h include/kimi_pack_bridge.h dspark_tree/kimi_dspark_tree.h spec_boost_v7/kimi_spec_boost_v7.h comm_v5/kimi_comm_v5.h comm_v5/comm_ptx_v5.cuh comm_v5/comm_decode_v5.cuh comm_v5/comm_prefill_v5.cuh sched_v7/sched_v7.h nvme_cache_v8/kimi_nvme_cache.h $(wildcard prefill_v7/*.cuh)
 	$(NVCC) $(NVCCFLAGS) -c $< -o $@
 
 src/%.o: src/%.cpp include/kimi_fast.h include/kimi_loader.h include/kimi_pack_bridge.h
@@ -120,6 +121,9 @@ build/test_parity: bench/test_parity_real_layers.cu $(LIB_OBJS) $(ALL_LIBS) | bu
 
 build/test_v5_prefill: bench/test_v5_prefill.cu $(LIB_OBJS) $(ALL_LIBS) | build
 	$(NVCC) $(NVCCFLAGS) bench/test_v5_prefill.cu $(LIB_OBJS) $(ALL_LIBS) $(LDFLAGS) -o $@
+
+build/test_decode_moe_wht: bench/test_decode_moe_wht.cu src/kernels_moe_trellis.o src/moe_decode_wht.o $(PREFILL_V7_LIB) | build
+	$(NVCC) $(NVCCFLAGS) bench/test_decode_moe_wht.cu src/kernels_moe_trellis.o src/moe_decode_wht.o $(PREFILL_V7_LIB) $(LDFLAGS) -o $@
 
 build/test_v8_batch: bench/test_v8_batch.cu $(LIB_OBJS) $(ALL_LIBS) | build
 	$(NVCC) $(NVCCFLAGS) bench/test_v8_batch.cu $(LIB_OBJS) $(ALL_LIBS) $(LDFLAGS) -o $@
@@ -156,6 +160,7 @@ test-unit-build: build/test_gumbel_golden build/test_kda_ares_parity build/test_
 	$(MAKE) -C dspark_tree CUDA_HOME="$(CUDA_HOME)" NVCC="$(NVCC)" test_dspark_tree
 ifneq ($(KIMI_PREFILL_V7),0)
 	$(MAKE) -C prefill_v7 CUDA_HOME="$(CUDA_HOME)" NVCC="$(NVCC)" build/test_prefill_v7
+	$(MAKE) build/test_decode_moe_wht
 endif
 
 test-unit: test-unit-build
@@ -198,6 +203,7 @@ test-unit: test-unit-build
 		add_row "  [SKIP] dspark_tree/test_dspark_tree (DRAFT_DIR/MODEL_DIR weights unavailable)"; \
 	fi; \
 	if [ "$(KIMI_PREFILL_V7)" != "0" ]; then \
+		run_step "build/test_decode_moe_wht" ./build/test_decode_moe_wht; \
 		if [ -f "$(MODEL_DIR)/dense/exlr8-dense-001.safetensors" ]; then \
 			run_step "prefill_v7/build/test_prefill_v7" ./prefill_v7/build/test_prefill_v7 "$(MODEL_DIR)"; \
 		else \

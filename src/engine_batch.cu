@@ -2825,13 +2825,15 @@ struct C1ShardedPass {
                 }
                 cudaEventRecord(e.ev_join, e.stream_side);
 
-                launch_moe_group_dispatch(e.topk_ids, e.topk_gates, e.moe_groups, e.d_num_groups, e.d_state, M, st);
+                const MoeDecodeWht* moe_wht = e.moe_dec_wht.get(l);
+                launch_moe_group_dispatch(e.topk_ids, e.topk_gates, e.moe_groups, e.d_num_groups, e.d_state, M, st,
+                                          moe_wht, e.down_lat);
                 if (L.moe_tp6_buf.ptr) {
                     launch_moe_tp6_k1p5_fc1_fused(e.down_lat, static_cast<const uint8_t*>(L.moe_tp6_buf.ptr),
-                                                  e.moe_groups, e.d_num_groups, max_groups, e.down_btab, st);
+                                                  e.moe_groups, e.d_num_groups, max_groups, e.down_btab, st, moe_wht);
                     launch_moe_tp6_k1p5_down_quadob(e.down_btab, static_cast<const uint8_t*>(L.moe_tp6_buf.ptr),
                                                     e.moe_groups, e.d_num_groups, max_groups, e.moe_accum, st,
-                                                    e.moe_partials, e.d_state, M, e.topk_ids);
+                                                    e.moe_partials, e.d_state, M, e.topk_ids, false, moe_wht);
                 } else {
                     cudaMemsetAsync(e.moe_accum, 0, uint64_t(M) * KIMI_ROUTED_HIDDEN * 4ull, st);
                 }
@@ -4895,6 +4897,9 @@ struct BatchStep::Recorder {
             L.shared_gate_k2;
         const bool fuse_routed = shared_overlap && L.moe_tp6_buf.ptr && engine.moe_partials;
         const bool wide = step.batch.tree_log_decode && B_grid > KIMI_MAX_DECODE_M;
+        // Decode-GEMV only (B <= 16, one 16-row piece): the bm=64 prefill MoE and the wide
+        // 17..64 single-read path have no Post-WHT form and stay on the baseline kernels.
+        const MoeDecodeWht* moe_wht = (step.use_decode_gemv && !wide) ? engine.moe_dec_wht.get(l) : nullptr;
         if (cudaEventRecord(engine.ev_split, st) != cudaSuccess ||
             cudaStreamWaitEvent(engine.stream_side, engine.ev_split, 0) != cudaSuccess) {
             return fail_body("sh_ev_split", l, int32_t(KIMI_BATCH_ERR_CUDA));
@@ -4938,13 +4943,14 @@ struct BatchStep::Recorder {
                     const uint32_t* ids = ba.readback->router_ids + off * KIMI_TOP_K;
                     uint32_t max_g = m * KIMI_TOP_K;
                     launch_moe_group_dispatch(ids, ba.topk_gates + off * KIMI_TOP_K,
-                        engine.moe_groups, engine.d_num_groups, d_bs, m, st);
+                        engine.moe_groups, engine.d_num_groups, d_bs, m, st,
+                        moe_wht, ba.down_lat + off * KIMI_ROUTED_HIDDEN);
                     launch_moe_tp6_k1p5_fc1_fused(ba.down_lat + off * KIMI_ROUTED_HIDDEN,
                         static_cast<const uint8_t*>(L.moe_tp6_buf.ptr), engine.moe_groups,
-                        engine.d_num_groups, max_g, engine.down_btab, st);
+                        engine.d_num_groups, max_g, engine.down_btab, st, moe_wht);
                     launch_moe_tp6_k1p5_down_quadob(engine.down_btab, static_cast<const uint8_t*>(L.moe_tp6_buf.ptr),
                         engine.moe_groups, engine.d_num_groups, max_g, ba.moe_f32 + off * KIMI_ROUTED_HIDDEN,
-                        st, engine.moe_partials, d_bs, m, ids, fuse_routed);
+                        st, engine.moe_partials, d_bs, m, ids, fuse_routed, moe_wht);
                     if (fuse_routed && !step.use_decode_gemv)
                         kimi_comm_v5_ar_f32_routed_norm_quant_fused(&engine.comm_mem, engine.moe_partials, ids,
                             L.routed_norm, ba.routed_fp8 + off * KIMI_ROUTED_HIDDEN,
@@ -4973,7 +4979,8 @@ struct BatchStep::Recorder {
         if (shared_overlap) {
             const uint32_t pf_bytes = std::min(DECODE_L2_PREFETCH_BYTES, L.up_count * KIMI_ROUTED_HIDDEN);
             if (fuse_routed && step.use_decode_gemv) {
-                kimi_comm_v5_ar_f32_routed_norm_quant_fused(&engine.comm_mem, engine.moe_partials, ba.readback->router_ids,
+                kimi_comm_v5_ar_f32_routed_norm_quant_fused_postwht(&engine.comm_mem, engine.moe_partials,
+                    ba.readback->router_ids, moe_dec_postwht_mask(moe_wht),
                     L.routed_norm, ba.routed_fp8, ba.routed_sc, B_grid, d_bs ? &d_bs->active_rows : nullptr,
                     COMM_V5_SLOT_MOE_SHARED_AR, L.w_up_proj, pf_bytes, st);
             } else if (!fuse_routed) {
