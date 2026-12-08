@@ -794,11 +794,12 @@ struct EngineInit {
                 (15u << 25) | (1u << 30);        // sort, concurrent prefill, HGRP16, absorbed MLA, S1 overlap
             // Bits 17..18 record the compiled prefill wire schedule (shared direct-row owner, DSA owner merge;
             // PrefillV7RunArgs defaults); bits 19..20 record the compiled prefill replica schedule (row-owner
-            // shared K2 and row-owner router, agreed per boot by init_prefill_replicas). They are bit-identical
-            // (KL = 0.0), so the NVMe fingerprint masks them, but every rank must run the same collectives.
+            // shared K2 and row-owner router, agreed per boot by init_prefill_replicas); bit 21 records the
+            // {8, 8, 8, 4} MoE Down ReduceScatter pass plan (slice widths are part of the RS wire layout). They are
+            // bit-identical (KL = 0.0), so the NVMe fingerprint masks them, but every rank must run the same collectives.
             constexpr uint32_t pf_wire_cut_bits =
 #ifdef KIMI_HAS_PREFILL_V7
-                (1u << 17) | (1u << 18) | (1u << 19) | (1u << 20);
+                (1u << 17) | (1u << 18) | (1u << 19) | (1u << 20) | (1u << 21);
 #else
                 0u;
 #endif
@@ -949,8 +950,8 @@ struct EngineInit {
             // Mask off 0-ULP scheduling-only knobs (concurrent-prefill + Wave D HGRP16 / WAIT_1CTA /
             // S1_OVERLAP / 2STAGE_MIN_KV + Wave E1-A/B MOE_RS_OVERLAP / MOE_DOWN_OB_STEP / SH_W_BATCH4 +
             // Wave F bit 11 BOOT_REPACK_V7 + sched_ready bits 17..18 shared direct-row owner / DSA owner merge
-            // + bits 19..20 replicated shared K2 / router schedule) and keep persistent cache magic at KIMIV807 so upgrades &
-            // 0-ULP toggles preserve on-disk L2 NVMe cache. Retain bit 28 (absorbed sparse MLA),
+            // + bits 19..20 replicated shared K2 / router schedule + bit 21 MoE Down RS pass plan) and keep persistent
+            // cache magic at KIMIV807 so upgrades & 0-ULP toggles preserve on-disk L2 NVMe cache. Retain bit 28 (absorbed sparse MLA),
             // sharded_kv bits 18..28 (SH_TMP_MLA_CAP), and sched_ready bits 12..14 (KDA inter48,
             // MoE pre-WHT FC1 and post-WHT Down) because they can alter arithmetic/state.
             // Full unmasked local_d is checked across ranks in KIMIV810.

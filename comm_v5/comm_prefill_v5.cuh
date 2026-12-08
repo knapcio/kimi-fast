@@ -2,7 +2,8 @@
 //   1. Up-only A2A wait with a row-local FP32 shared residual (shared FFN reduced on the row owner).
 //   2. DSA query-owner Top-K merge: (score, pos) scatter to row owners, then position-only gather.
 //   3. Row-owner router merge for the replicated router (local kernel feeding the down/router gather).
-// Both preserve the exact rank 0..ranks-1 FP32 fold / merge order of the baseline collectives.
+//   4. Fused MoE Down finalize + row/column-sliced scatter send (no FP32 intermediate store and re-read).
+// All preserve the exact rank 0..ranks-1 FP32 fold / merge order of the baseline collectives.
 #ifndef KIMI_COMM_PREFILL_V5_CUH
 #define KIMI_COMM_PREFILL_V5_CUH
 
@@ -68,6 +69,27 @@ void kimi_comm_v5_prefill_dsa_pos_gather_wait(
     uint32_t* out_global_pos,
     uint32_t chunk_rows,
     uint32_t keep_k,
+    uint32_t prefill_slot,
+    cudaStream_t stream);
+
+// Fused MoE Down finalize + row/column-sliced FP32 scatter send (pairs with the unchanged
+// kimi_comm_v5_prefill_row_col_owner_reduce_f32). `accum_q14` is the [total_rows, total_cols] Down accumulator
+// still holding Q14.17 int32 (128 B aligned). Each 128-column block of [col_off, col_off + slice_cols) is
+// finalized with WHT128 + output signs when *sign_ok != 0, else as plain Q14.17 -> FP32, and written straight
+// into the row-owner staging, byte-identical to finalizing in place and calling
+// kimi_comm_v5_prefill_row_col_scatter_send_f32. total_cols, col_off and slice_cols must be multiples of 128.
+// discard_accum != 0 drops the consumed accumulator lines from L2 without writeback; the caller guarantees
+// nothing reads that slice before it is fully rewritten.
+void kimi_comm_v5_prefill_postwht_scatter_send(
+    const CommV5DevMem* mem,
+    const float* accum_q14,
+    const uint32_t* sign_ok,
+    const uint32_t* sign_mask,
+    uint32_t total_rows,
+    uint32_t total_cols,
+    uint32_t col_off,
+    uint32_t slice_cols,
+    uint32_t discard_accum,
     uint32_t prefill_slot,
     cudaStream_t stream);
 

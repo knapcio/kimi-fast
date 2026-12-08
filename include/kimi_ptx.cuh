@@ -257,6 +257,35 @@ __device__ __forceinline__ void wht128(float v[4], float scale) {
     for (uint32_t i = 0u; i < 4u; i++) v[i] *= scale;
 }
 
+// Q14.17 MoE Down accumulator -> FP32 for one 128-column output block `ob` (one warp, lane l = columns 4l..4l+3).
+// sign_mask == nullptr: plain int -> float * 2^-17 (baseline Down fallback). Otherwise WHT128 * 1/sqrt(128) and the
+// per-column output sign flip; an all-zero block stays +0.0f. Every MoE Down finalizer calls this one function, so
+// in-place, staging and test paths are bit-identical. The whole warp must be converged.
+__device__ __forceinline__ float4 finalize_down_q14(int4 q, const uint32_t* __restrict__ sign_mask, uint32_t ob) {
+    constexpr float kInvQ14_17 = 1.0f / 131072.0f;  // 2^-17, exact
+    float v[4] = {__int2float_rn(q.x) * kInvQ14_17, __int2float_rn(q.y) * kInvQ14_17,
+                  __int2float_rn(q.z) * kInvQ14_17, __int2float_rn(q.w) * kInvQ14_17};
+    if (sign_mask != nullptr) {
+        if (__all_sync(0xFFFFFFFFu, (q.x | q.y | q.z | q.w) == 0)) return make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+        wht128(v, INV_SQRT128);
+        const uint32_t lane = threadIdx.x & 31u;
+        const uint32_t sb   = (sign_mask[(ob << 2u) + (lane >> 3u)] >> ((lane & 7u) << 2u)) & 0xFu;
+#pragma unroll
+        for (uint32_t j = 0u; j < 4u; j++) v[j] = __uint_as_float(__float_as_uint(v[j]) ^ (((sb >> j) & 1u) << 31u));
+    }
+    return make_float4(v[0], v[1], v[2], v[3]);
+}
+
+// Drop one 128 B global line from L2 without writeback (PTX discard.global.L2, sm_80+). The line's contents
+// become indeterminate, so call it only on dead scratch whose next access is a full overwrite.
+__device__ __forceinline__ void discard_l2_line(const void* line_128b_aligned) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    asm volatile("discard.global.L2 [%0], 128;" :: "l"(line_128b_aligned) : "memory");
+#else
+    (void)line_128b_aligned;
+#endif
+}
+
 // Exact Kimi-K3.1-Pro SiTU join (beta=4.0, lin_beta=25.0)
 __device__ __forceinline__ float situ_join_f32(float gate, float up, float beta, float lin_beta) {
     float half = (beta * tanhf(gate * (1.0f / beta))) * 0.5f;

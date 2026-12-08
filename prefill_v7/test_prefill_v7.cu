@@ -14,6 +14,7 @@
 #include "flash_mla_unabsorbed_v7.cuh"
 #include "shared_k2_prefill_v7.cuh"
 #include "moe_prefill_v7.cuh"
+#include "../include/kimi_postwht_pack.cuh"
 
 #include "../include/kimi_kernels.cuh"
 #include "../include/kimi_loader.h"
@@ -2623,6 +2624,314 @@ static bool test_shared_k2_router_v7(const kimi::LoadedLayer& l1, cudaStream_t s
 // ============================================================================
 // TEST 6: moe_prefill_v7 (Zero-Host-Sync 4xC BM=32 + L2 7x5k Down & Scatter)
 // ============================================================================
+// Shared device buffers of the MoE prefill tests (real Layer 1 expert blobs).
+struct MoeTestBufs {
+    const uint8_t* blobs = nullptr;
+    __nv_bfloat16* d_lat = nullptr;
+    uint32_t* d_tids = nullptr;
+    float* d_tg = nullptr;
+    float* d_out1 = nullptr;
+    float* d_out2 = nullptr;
+    float* d_ext = nullptr;
+    kimi_v7::MoeV7Scratch* sc_ext = nullptr;
+    cudaStream_t stream = nullptr;
+};
+
+// Wave F2: pre-/post-WHT parity arms vs the baseline Down, and the post-WHT pass callbacks (default plan).
+static bool moe_f2_parity_arms(const MoeTestBufs& b, const kimi_v7::MoeV7SignMeta* d_sign_meta) {
+    const uint8_t* blobs = b.blobs;
+    __nv_bfloat16* d_lat = b.d_lat;
+    uint32_t* d_tids = b.d_tids;
+    float* d_tg = b.d_tg;
+    float* d_out1 = b.d_out1;
+    float* d_out2 = b.d_out2;
+    float* d_ext = b.d_ext;
+    kimi_v7::MoeV7Scratch& sc_ext = *b.sc_ext;
+    cudaStream_t stream = b.stream;
+    bool ok = true;
+
+    const uint32_t f2_ms[4] = {1u, 64u, 2048u, 4096u};
+    for (uint32_t M_f2 : f2_ms) {
+        std::vector<uint32_t> ht(size_t(M_f2) * KIMI_TOP_K);
+        std::vector<float> hg(size_t(M_f2) * KIMI_TOP_K);
+        for (uint32_t r = 0; r < M_f2; r++) {
+            for (uint32_t k = 0; k < KIMI_TOP_K; k++) {
+                ht[r * 16 + k] = (k < 11u) ? ((r * 13u + k * 17u) % 200u) : ((r * 37u + k * 53u) % 896u);
+                hg[r * 16 + k] = 0.03f + 0.005f * float(k);
+            }
+        }
+        CHECK_CUDA(cudaMemcpy(d_tids, ht.data(), ht.size() * 4, cudaMemcpyHostToDevice));
+        CHECK_CUDA(cudaMemcpy(d_tg,   hg.data(), hg.size() * 4, cudaMemcpyHostToDevice));
+
+        const size_t n = size_t(M_f2) * KIMI_ROUTED_HIDDEN;
+        std::vector<float> h_base(n), h_arm(n);
+
+
+        CHECK_CUDA(cudaMemsetAsync(d_out1, 0x7F, n * 4, stream));
+        bool ok_b = kimi_v7::launch_moe_prefill_v7(d_lat, d_tids, d_tg, blobs, d_out1, M_f2, sc_ext, stream, d_ext, 6500u, nullptr, 0, 0);
+        CHECK_CUDA(cudaStreamSynchronize(stream));
+        CHECK_CUDA(cudaMemcpy(h_base.data(), d_out1, n * 4, cudaMemcpyDeviceToHost));
+
+        const struct { const char* tag; int pre; int post; const kimi_v7::MoeV7SignMeta* meta; } arms[4] = {
+            {"PREWHT_FC1=1",           1, 0, nullptr},
+            {"POSTWHT_4PASS=1",        0, 1, nullptr},
+            {"PRE+POST_4PASS=1",       1, 1, nullptr},
+            {"PRE+POST_CACHED_META=1", 1, 1, d_sign_meta},
+        };
+        for (const auto& a : arms) {
+
+
+            CHECK_CUDA(cudaMemsetAsync(d_out2, 0xA5, n * 4, stream));
+            bool ok_a = kimi_v7::launch_moe_prefill_v7(
+                d_lat, d_tids, d_tg, blobs, d_out2, M_f2, sc_ext, stream, d_ext, 6500u,
+                nullptr, a.pre, a.post, a.meta);
+            CHECK_CUDA(cudaStreamSynchronize(stream));
+            CHECK_CUDA(cudaMemcpy(h_arm.data(), d_out2, n * 4, cudaMemcpyDeviceToHost));
+            ErrStats es = compare_f32(h_base.data(), h_arm.data(), n);
+            printf("  [WaveF2 M=%4u %-22s] ok=(%d,%d) rel_L2=%.3e max_abs=%.3e nonfin=%llu\n",
+                   M_f2, a.tag, ok_b ? 1 : 0, ok_a ? 1 : 0,
+                   es.rel_l2, es.max_abs, (unsigned long long)es.nonfin);
+            // Note: On synthetic h_lat (sigma=0.25) + hg~0.06, output RMS is ~1.13e-2, so Q14.17 (LSB=7.63e-6)
+            // alone has 7.78e-4 rel_L2 vs FP32 (matching the 2e-3 Q14.17 gate above) and sqrt(2)*7.78e-4=1.10e-3
+            // between independent Q14.17 quantizations (POSTWHT vs base), plus ~5.0e-4 (0.5 FP16 ULP) from
+            // PREWHT x_wht_f16 + mul_f16x2 -> ~1.21e-3 combined, max_abs < 8e-5.
+            if (!ok_b || !ok_a || es.nonfin != 0ull || es.rel_l2 > 2e-3 || es.max_abs > 2e-4) {
+                fprintf(stderr, "  [FAIL] WaveF2 %s parity failed at M=%u!\n", a.tag, M_f2);
+                ok = false;
+            }
+        }
+    }
+
+    // POSTWHT_4PASS=1 + MoeDownPassCallbacks (ob_step=8 -> default plan {(0,8),(8,8),(16,8),(24,4)}) bit-exact parity!
+    {
+
+
+        int q_mode = -1;
+        uint32_t q_step = kimi_v7::moe_prefill_v7_query_down_ob_step(4096u, &q_mode);
+        struct F2CbState {
+            uint32_t pass_calls = 0u, ob_mask = 0u;
+            bool ok = true;
+            static void on_pass(void* u, uint32_t pass, uint32_t n_passes, uint32_t ob0, uint32_t ob_cnt, cudaStream_t) {
+                static constexpr uint32_t kExpOb0[4] = {0u, 8u, 16u, 24u};
+                static constexpr uint32_t kExpCnt[4] = {8u, 8u,  8u,  4u};
+                auto* s = static_cast<F2CbState*>(u);
+                if (pass != s->pass_calls || n_passes != 4u || pass >= 4u ||
+                    ob0 != kExpOb0[pass] || ob_cnt != kExpCnt[pass] || ob0 + ob_cnt > 28u) {
+                    s->ok = false;
+                } else {
+                    for (uint32_t b = ob0; b < ob0 + ob_cnt; b++) {
+                        if (b < 32u) {
+                            if (s->ob_mask & (1u << b)) s->ok = false;
+                            s->ob_mask |= (1u << b);
+                        }
+                    }
+                }
+                s->pass_calls++;
+            }
+        } st{};
+        kimi_v7::MoeDownPassCallbacks cb{};
+        cb.on_pass_done     = &F2CbState::on_pass;
+        cb.user             = &st;
+        cb.ob_step_override = q_step;
+        const size_t n = size_t(4096u) * KIMI_ROUTED_HIDDEN;
+        CHECK_CUDA(cudaMemsetAsync(d_out1, 0x7F, n * 4, stream));
+        CHECK_CUDA(cudaMemsetAsync(d_out2, 0xA5, n * 4, stream));
+        bool ok_nc = kimi_v7::launch_moe_prefill_v7(d_lat, d_tids, d_tg, blobs, d_out1, 4096u, sc_ext, stream, d_ext, 6500u, nullptr);
+        bool ok_cb = kimi_v7::launch_moe_prefill_v7(d_lat, d_tids, d_tg, blobs, d_out2, 4096u, sc_ext, stream, d_ext, 6500u, &cb);
+        CHECK_CUDA(cudaStreamSynchronize(stream));
+        std::vector<float> h1(n), h2(n);
+        CHECK_CUDA(cudaMemcpy(h1.data(), d_out1, n * 4, cudaMemcpyDeviceToHost));
+        CHECK_CUDA(cudaMemcpy(h2.data(), d_out2, n * 4, cudaMemcpyDeviceToHost));
+        const int cmp = std::memcmp(h1.data(), h2.data(), n * 4);
+        const bool full_cov = (st.ob_mask == ((1u << 28u) - 1u));
+        printf("  [WaveF2 4PassCallbacks M=4096] mode=%d ob_step=%u passes=%u full_cov=%d bitdiff=%s\n",
+               q_mode, q_step, st.pass_calls, full_cov ? 1 : 0, cmp == 0 ? "0" : "NONZERO");
+        if (q_mode != 3 || q_step != 8u || !ok_nc || !ok_cb || !st.ok ||
+            st.pass_calls != 4u || !full_cov || cmp != 0) {
+            fprintf(stderr, "  [FAIL] WaveF2 4-pass callback parity failed!\n");
+            ok = false;
+        }
+    }
+    return ok;
+}
+
+// Wave F2: fail-closed sign mismatch, pre-WHT FP16 overflow and post-WHT impulse > 1023 fallbacks.
+static bool moe_f2_fail_closed(const MoeTestBufs& b, kimi_v7::MoeV7SignMeta* d_sign_meta,
+                               const kimi_v7::MoeV7SignMeta& h_sign_meta) {
+    const uint8_t* blobs = b.blobs;
+    __nv_bfloat16* d_lat = b.d_lat;
+    uint32_t* d_tids = b.d_tids;
+    float* d_tg = b.d_tg;
+    float* d_out1 = b.d_out1;
+    float* d_out2 = b.d_out2;
+    float* d_ext = b.d_ext;
+    kimi_v7::MoeV7Scratch& sc_ext = *b.sc_ext;
+    cudaStream_t stream = b.stream;
+    bool ok = true;
+
+    // Fail-closed sign-mismatch tests: 3 independent perturbations on finite nonzero scale halfwords
+    // (gate_su, up_su, down_sv) — each must reject ONLY its corresponding arm and fall back bit-identically!
+    {
+        const uint32_t M_fc = 256u;
+        const size_t total_blob_bytes = size_t(KIMI_EXPERTS) * size_t(KIMI_EXPERT_STRIDE_BYTES);
+        uint8_t* d_bad_blobs = nullptr;
+        kimi_v7::MoeV7SignMeta* d_bad_meta = nullptr;
+        CHECK_CUDA(cudaMalloc(&d_bad_blobs, total_blob_bytes));
+        CHECK_CUDA(cudaMalloc(&d_bad_meta, sizeof(kimi_v7::MoeV7SignMeta)));
+
+        const size_t sc_off_tbl[3] = {
+            0u,                                                    // SC_GATE_SU
+            3584u + 512u,                                          // SC_UP_SU
+            3584u + 512u + 3584u + 512u + 512u                     // SC_DOWN_SV
+        };
+        const char* sc_names[3]    = {"gate_su", "up_su", "down_sv"};
+        const bool  is_out_tbl[3]  = {false, false, true};
+
+        const size_t n = size_t(M_fc) * KIMI_ROUTED_HIDDEN;
+        std::vector<float> h1(n), h2(n);
+        std::vector<uint16_t> h_sc_row(3584u);
+
+        for (int ti = 0; ti < 3; ti++) {
+            CHECK_CUDA(cudaMemcpy(d_bad_blobs, blobs, total_blob_bytes, cudaMemcpyDefault));
+            // Locate first finite non-zero halfword at channel c in [1..127] (block 0) of expert 7 (or any expert)
+            size_t flip_byte_off = 0u;
+            uint16_t orig_val = 0u;
+            bool found_nz = false;
+            for (uint32_t e = 7u; e < KIMI_EXPERTS && !found_nz; e++) {
+                const size_t sc_base = size_t(e) * size_t(KIMI_EXPERT_STRIDE_BYTES)
+                                     + size_t(3u * KIMI_EXPERT_CODES_BYTES)
+                                     + sc_off_tbl[ti] * sizeof(uint16_t);
+                CHECK_CUDA(cudaMemcpy(h_sc_row.data(), d_bad_blobs + sc_base, 3584u * sizeof(uint16_t), cudaMemcpyDeviceToHost));
+                for (uint32_t c = 1u; c < 3584u; c++) {
+                    if ((c & 127u) == 0u) continue;
+                    const uint16_t mag = h_sc_row[c] & 0x7FFFu;
+                    if (mag > 0u && mag < 0x7C00u) {
+                        flip_byte_off = sc_base + size_t(c) * sizeof(uint16_t);
+                        orig_val      = h_sc_row[c];
+                        found_nz      = true;
+                        break;
+                    }
+                }
+            }
+            const uint16_t flipped = static_cast<uint16_t>(orig_val ^ 0x8000u);
+            if (found_nz) {
+                CHECK_CUDA(cudaMemcpy(d_bad_blobs + flip_byte_off, &flipped, 2, cudaMemcpyHostToDevice));
+            }
+
+            bool ok_vbad = kimi_v7::launch_moe_v7_verify_signs(d_bad_blobs, d_bad_meta, true, true, stream);
+            CHECK_CUDA(cudaStreamSynchronize(stream));
+            kimi_v7::MoeV7SignMeta h_bad{};
+            CHECK_CUDA(cudaMemcpy(&h_bad, d_bad_meta, sizeof(kimi_v7::MoeV7SignMeta), cudaMemcpyDeviceToHost));
+
+            const uint32_t exp_in  = is_out_tbl[ti] ? 1u : 0u;
+            const uint32_t exp_out = is_out_tbl[ti] ? 0u : 1u;
+
+            CHECK_CUDA(cudaMemsetAsync(d_out1, 0x7F, n * 4, stream));
+            bool ok_fb0 = kimi_v7::launch_moe_prefill_v7(
+                d_lat, d_tids, d_tg, d_bad_blobs, d_out1, M_fc, sc_ext, stream, d_ext, 6500u, nullptr, 0, 0);
+            CHECK_CUDA(cudaMemsetAsync(d_out2, 0xA5, n * 4, stream));
+            bool ok_fb1 = kimi_v7::launch_moe_prefill_v7(
+                d_lat, d_tids, d_tg, d_bad_blobs, d_out2, M_fc, sc_ext, stream, d_ext, 6500u, nullptr,
+                is_out_tbl[ti] ? 0 : 1, is_out_tbl[ti] ? 1 : 0);
+            CHECK_CUDA(cudaStreamSynchronize(stream));
+            CHECK_CUDA(cudaMemcpy(h1.data(), d_out1, n * 4, cudaMemcpyDeviceToHost));
+            CHECK_CUDA(cudaMemcpy(h2.data(), d_out2, n * 4, cudaMemcpyDeviceToHost));
+            const int cmp = std::memcmp(h1.data(), h2.data(), n * 4);
+            printf("  [WaveF2 Fail-Closed %-7s M=%u] found_nz=%d ok=(%d,%d,%d) sign=(%u,%u) bitdiff=%s\n",
+                   sc_names[ti], M_fc, found_nz ? 1 : 0, ok_vbad ? 1 : 0, ok_fb0 ? 1 : 0, ok_fb1 ? 1 : 0,
+                   h_bad.sign_in_ok, h_bad.sign_out_ok, cmp == 0 ? "0" : "NONZERO");
+            if (!found_nz || !ok_vbad || !ok_fb0 || !ok_fb1 ||
+                h_bad.sign_in_ok != exp_in || h_bad.sign_out_ok != exp_out || cmp != 0) {
+                fprintf(stderr, "  [FAIL] WaveF2 independent %s fail-closed fallback mismatch!\n", sc_names[ti]);
+                ok = false;
+            }
+        }
+        cudaFree(d_bad_meta);
+        cudaFree(d_bad_blobs);
+    }
+
+    // P0-1 Runtime Overflow Fail-Closed Test: feed h_lat with 8192.0f BF16 aligned to sign_in_mask
+    // (WHT128 DC = 8192*sqrt(128) = 92,681.9 > 65504 FP16 max) -> PREWHT_FC1=1 must fall back bit-identically with 0 nonfin!
+    {
+        const uint32_t M_ovf = 16u;
+        const size_t n_ovf = size_t(M_ovf) * KIMI_ROUTED_HIDDEN;
+        std::vector<__nv_bfloat16> h_lat_ovf(n_ovf, __float2bfloat16_rn(0.0f));
+        for (uint32_t r = 0; r < M_ovf; r++) {
+            for (uint32_t c = 0; c < 128u; c++) {
+                const bool neg = ((h_sign_meta.sign_in_mask[c >> 5u] >> (c & 31u)) & 1u) != 0u;
+                h_lat_ovf[size_t(r) * KIMI_ROUTED_HIDDEN + c] = __float2bfloat16_rn(neg ? -8192.0f : 8192.0f);
+            }
+        }
+        __nv_bfloat16* d_lat_ovf = nullptr;
+        CHECK_CUDA(cudaMalloc(&d_lat_ovf, n_ovf * sizeof(__nv_bfloat16)));
+        CHECK_CUDA(cudaMemcpy(d_lat_ovf, h_lat_ovf.data(), n_ovf * sizeof(__nv_bfloat16), cudaMemcpyHostToDevice));
+
+        CHECK_CUDA(cudaMemsetAsync(d_out1, 0x7F, n_ovf * sizeof(float), stream));
+        bool ok_o0 = kimi_v7::launch_moe_prefill_v7(
+            d_lat_ovf, d_tids, d_tg, blobs, d_out1, M_ovf, sc_ext, stream, d_ext, 6500u, nullptr, 0, 0, nullptr);
+        CHECK_CUDA(cudaMemsetAsync(d_out2, 0xA5, n_ovf * sizeof(float), stream));
+        bool ok_o1 = kimi_v7::launch_moe_prefill_v7(
+            d_lat_ovf, d_tids, d_tg, blobs, d_out2, M_ovf, sc_ext, stream, d_ext, 6500u, nullptr, 1, 0, d_sign_meta);
+        CHECK_CUDA(cudaStreamSynchronize(stream));
+
+        std::vector<float> h1(n_ovf), h2(n_ovf);
+        CHECK_CUDA(cudaMemcpy(h1.data(), d_out1, n_ovf * sizeof(float), cudaMemcpyDeviceToHost));
+        CHECK_CUDA(cudaMemcpy(h2.data(), d_out2, n_ovf * sizeof(float), cudaMemcpyDeviceToHost));
+        kimi_v7::MoeV7SignMeta h_meta_after{};
+        CHECK_CUDA(cudaMemcpy(&h_meta_after, d_sign_meta, sizeof(kimi_v7::MoeV7SignMeta), cudaMemcpyDeviceToHost));
+
+        ErrStats es = compare_f32(h1.data(), h2.data(), n_ovf);
+        const int cmp = std::memcmp(h1.data(), h2.data(), n_ovf * sizeof(float));
+        printf("  [WaveF2 P0-1 PreWHT Overflow M=%u] ok=(%d,%d) nonfin=%llu bitdiff=%s cached_ok=%u\n",
+               M_ovf, ok_o0 ? 1 : 0, ok_o1 ? 1 : 0, (unsigned long long)es.nonfin,
+               cmp == 0 ? "0" : "NONZERO", h_meta_after.sign_in_ok);
+        if (!ok_o0 || !ok_o1 || es.nonfin != 0ull || cmp != 0 || h_meta_after.sign_in_ok != 1u) {
+            fprintf(stderr, "  [FAIL] WaveF2 P0-1 PreWHT overflow fail-closed test failed!\n");
+            ok = false;
+        }
+        cudaFree(d_lat_ovf);
+    }
+
+    // P0-2 Pre-WHT Impulse > 1023 Fail-Closed Test: feed large tg = 5000.0f across 4 passes ->
+    // POSTWHT_4PASS=1 must detect pre-WHT > Q14_17_MAX_PER_EXPERT, wipe & fall back cleanly (NOT clip by ~50%)!
+    {
+        const uint32_t M_imp = 64u;
+        const size_t n_imp = size_t(M_imp) * KIMI_ROUTED_HIDDEN;
+        std::vector<float> h_tg_imp(size_t(M_imp) * KIMI_TOP_K, 5000.0f);
+        float* d_tg_imp = nullptr;
+        CHECK_CUDA(cudaMalloc(&d_tg_imp, h_tg_imp.size() * sizeof(float)));
+        CHECK_CUDA(cudaMemcpy(d_tg_imp, h_tg_imp.data(), h_tg_imp.size() * sizeof(float), cudaMemcpyHostToDevice));
+
+        kimi_v7::MoeDownPassCallbacks cb_imp{};
+        cb_imp.ob_step_override = 8u;  // force the 4-pass {8,8,8,4} plan to exercise the multi-pass fail-closed wipe
+
+        CHECK_CUDA(cudaMemsetAsync(d_out1, 0x7F, n_imp * sizeof(float), stream));
+        bool ok_p0 = kimi_v7::launch_moe_prefill_v7(
+            d_lat, d_tids, d_tg_imp, blobs, d_out1, M_imp, sc_ext, stream, d_ext, 6500u, nullptr, 0, 0, nullptr);
+        CHECK_CUDA(cudaMemsetAsync(d_out2, 0xA5, n_imp * sizeof(float), stream));
+        bool ok_p1 = kimi_v7::launch_moe_prefill_v7(
+            d_lat, d_tids, d_tg_imp, blobs, d_out2, M_imp, sc_ext, stream, d_ext, 6500u, &cb_imp, 0, 1, d_sign_meta);
+        CHECK_CUDA(cudaStreamSynchronize(stream));
+
+        std::vector<float> h1(n_imp), h2(n_imp);
+        CHECK_CUDA(cudaMemcpy(h1.data(), d_out1, n_imp * sizeof(float), cudaMemcpyDeviceToHost));
+        CHECK_CUDA(cudaMemcpy(h2.data(), d_out2, n_imp * sizeof(float), cudaMemcpyDeviceToHost));
+        kimi_v7::MoeV7SignMeta h_meta_after{};
+        CHECK_CUDA(cudaMemcpy(&h_meta_after, d_sign_meta, sizeof(kimi_v7::MoeV7SignMeta), cudaMemcpyDeviceToHost));
+
+        ErrStats es = compare_f32(h1.data(), h2.data(), n_imp);
+        printf("  [WaveF2 P0-2 PostWHT Impulse>1023 M=%u] ok=(%d,%d) rel_L2=%.3e max_abs=%.3e nonfin=%llu cached_ok=%u\n",
+               M_imp, ok_p0 ? 1 : 0, ok_p1 ? 1 : 0, es.rel_l2, es.max_abs,
+               (unsigned long long)es.nonfin, h_meta_after.sign_out_ok);
+        if (!ok_p0 || !ok_p1 || es.nonfin != 0ull || es.rel_l2 > 1e-4 || h_meta_after.sign_out_ok != 1u) {
+            fprintf(stderr, "  [FAIL] WaveF2 P0-2 PostWHT pre-WHT impulse fail-closed test failed!\n");
+            ok = false;
+        }
+        cudaFree(d_tg_imp);
+    }
+    return ok;
+}
+
 static bool test_moe_prefill_v7(const kimi::LoadedLayer& l1, cudaStream_t stream) {
     printf("\n===========================================================================\n");
     printf("[6/6] moe_prefill_v7 — Zero-Host-Sync 4xC BM=32 + L2 7x5k Down & Scatter\n");
@@ -2842,270 +3151,9 @@ static bool test_moe_prefill_v7(const kimi::LoadedLayer& l1, cudaStream_t stream
             ok = false;
         }
 
-        const uint32_t f2_ms[4] = {1u, 64u, 2048u, 4096u};
-        for (uint32_t M_f2 : f2_ms) {
-            std::vector<uint32_t> ht(size_t(M_f2) * KIMI_TOP_K);
-            std::vector<float> hg(size_t(M_f2) * KIMI_TOP_K);
-            for (uint32_t r = 0; r < M_f2; r++) {
-                for (uint32_t k = 0; k < KIMI_TOP_K; k++) {
-                    ht[r * 16 + k] = (k < 11u) ? ((r * 13u + k * 17u) % 200u) : ((r * 37u + k * 53u) % 896u);
-                    hg[r * 16 + k] = 0.03f + 0.005f * float(k);
-                }
-            }
-            CHECK_CUDA(cudaMemcpy(d_tids, ht.data(), ht.size() * 4, cudaMemcpyHostToDevice));
-            CHECK_CUDA(cudaMemcpy(d_tg,   hg.data(), hg.size() * 4, cudaMemcpyHostToDevice));
-
-            const size_t n = size_t(M_f2) * KIMI_ROUTED_HIDDEN;
-            std::vector<float> h_base(n), h_arm(n);
-
-
-            CHECK_CUDA(cudaMemsetAsync(d_out1, 0x7F, n * 4, stream));
-            bool ok_b = kimi_v7::launch_moe_prefill_v7(d_lat, d_tids, d_tg, blobs, d_out1, M_f2, sc_ext, stream, d_ext, 6500u, nullptr, 0, 0);
-            CHECK_CUDA(cudaStreamSynchronize(stream));
-            CHECK_CUDA(cudaMemcpy(h_base.data(), d_out1, n * 4, cudaMemcpyDeviceToHost));
-
-            const struct { const char* tag; int pre; int post; const kimi_v7::MoeV7SignMeta* meta; } arms[4] = {
-                {"PREWHT_FC1=1",           1, 0, nullptr},
-                {"POSTWHT_4PASS=1",        0, 1, nullptr},
-                {"PRE+POST_4PASS=1",       1, 1, nullptr},
-                {"PRE+POST_CACHED_META=1", 1, 1, d_sign_meta},
-            };
-            for (const auto& a : arms) {
-
-
-                CHECK_CUDA(cudaMemsetAsync(d_out2, 0xA5, n * 4, stream));
-                bool ok_a = kimi_v7::launch_moe_prefill_v7(
-                    d_lat, d_tids, d_tg, blobs, d_out2, M_f2, sc_ext, stream, d_ext, 6500u,
-                    nullptr, a.pre, a.post, a.meta);
-                CHECK_CUDA(cudaStreamSynchronize(stream));
-                CHECK_CUDA(cudaMemcpy(h_arm.data(), d_out2, n * 4, cudaMemcpyDeviceToHost));
-                ErrStats es = compare_f32(h_base.data(), h_arm.data(), n);
-                printf("  [WaveF2 M=%4u %-22s] ok=(%d,%d) rel_L2=%.3e max_abs=%.3e nonfin=%llu\n",
-                       M_f2, a.tag, ok_b ? 1 : 0, ok_a ? 1 : 0,
-                       es.rel_l2, es.max_abs, (unsigned long long)es.nonfin);
-                // Note: On synthetic h_lat (sigma=0.25) + hg~0.06, output RMS is ~1.13e-2, so Q14.17 (LSB=7.63e-6)
-                // alone has 7.78e-4 rel_L2 vs FP32 (matching the 2e-3 Q14.17 gate above) and sqrt(2)*7.78e-4=1.10e-3
-                // between independent Q14.17 quantizations (POSTWHT vs base), plus ~5.0e-4 (0.5 FP16 ULP) from
-                // PREWHT x_wht_f16 + mul_f16x2 -> ~1.21e-3 combined, max_abs < 8e-5.
-                if (!ok_b || !ok_a || es.nonfin != 0ull || es.rel_l2 > 2e-3 || es.max_abs > 2e-4) {
-                    fprintf(stderr, "  [FAIL] WaveF2 %s parity failed at M=%u!\n", a.tag, M_f2);
-                    ok = false;
-                }
-            }
-        }
-
-        // POSTWHT_4PASS=1 + MoeDownPassCallbacks (ob_step=8 -> exact 4 passes {(0,8),(8,8),(16,6),(22,6)}) bit-exact parity!
-        {
-
-
-            int q_mode = -1;
-            uint32_t q_step = kimi_v7::moe_prefill_v7_query_down_ob_step(4096u, &q_mode);
-            struct F2CbState {
-                uint32_t pass_calls = 0u, ob_mask = 0u;
-                bool ok = true;
-                static void on_pass(void* u, uint32_t pass, uint32_t n_passes, uint32_t ob0, uint32_t ob_cnt, cudaStream_t) {
-                    static constexpr uint32_t kExpOb0[4] = {0u, 8u, 16u, 22u};
-                    static constexpr uint32_t kExpCnt[4] = {8u, 8u,  6u,  6u};
-                    auto* s = static_cast<F2CbState*>(u);
-                    if (pass != s->pass_calls || n_passes != 4u || pass >= 4u ||
-                        ob0 != kExpOb0[pass] || ob_cnt != kExpCnt[pass] || ob0 + ob_cnt > 28u) {
-                        s->ok = false;
-                    } else {
-                        for (uint32_t b = ob0; b < ob0 + ob_cnt; b++) {
-                            if (b < 32u) {
-                                if (s->ob_mask & (1u << b)) s->ok = false;
-                                s->ob_mask |= (1u << b);
-                            }
-                        }
-                    }
-                    s->pass_calls++;
-                }
-            } st{};
-            kimi_v7::MoeDownPassCallbacks cb{};
-            cb.on_pass_done     = &F2CbState::on_pass;
-            cb.user             = &st;
-            cb.ob_step_override = q_step;
-            const size_t n = size_t(4096u) * KIMI_ROUTED_HIDDEN;
-            CHECK_CUDA(cudaMemsetAsync(d_out1, 0x7F, n * 4, stream));
-            CHECK_CUDA(cudaMemsetAsync(d_out2, 0xA5, n * 4, stream));
-            bool ok_nc = kimi_v7::launch_moe_prefill_v7(d_lat, d_tids, d_tg, blobs, d_out1, 4096u, sc_ext, stream, d_ext, 6500u, nullptr);
-            bool ok_cb = kimi_v7::launch_moe_prefill_v7(d_lat, d_tids, d_tg, blobs, d_out2, 4096u, sc_ext, stream, d_ext, 6500u, &cb);
-            CHECK_CUDA(cudaStreamSynchronize(stream));
-            std::vector<float> h1(n), h2(n);
-            CHECK_CUDA(cudaMemcpy(h1.data(), d_out1, n * 4, cudaMemcpyDeviceToHost));
-            CHECK_CUDA(cudaMemcpy(h2.data(), d_out2, n * 4, cudaMemcpyDeviceToHost));
-            const int cmp = std::memcmp(h1.data(), h2.data(), n * 4);
-            const bool full_cov = (st.ob_mask == ((1u << 28u) - 1u));
-            printf("  [WaveF2 4PassCallbacks M=4096] mode=%d ob_step=%u passes=%u full_cov=%d bitdiff=%s\n",
-                   q_mode, q_step, st.pass_calls, full_cov ? 1 : 0, cmp == 0 ? "0" : "NONZERO");
-            if (q_mode != 3 || q_step != 8u || !ok_nc || !ok_cb || !st.ok ||
-                st.pass_calls != 4u || !full_cov || cmp != 0) {
-                fprintf(stderr, "  [FAIL] WaveF2 4-pass callback parity failed!\n");
-                ok = false;
-            }
-        }
-
-        // Fail-closed sign-mismatch tests: 3 independent perturbations on finite nonzero scale halfwords
-        // (gate_su, up_su, down_sv) — each must reject ONLY its corresponding arm and fall back bit-identically!
-        {
-            const uint32_t M_fc = 256u;
-            const size_t total_blob_bytes = size_t(KIMI_EXPERTS) * size_t(KIMI_EXPERT_STRIDE_BYTES);
-            uint8_t* d_bad_blobs = nullptr;
-            kimi_v7::MoeV7SignMeta* d_bad_meta = nullptr;
-            CHECK_CUDA(cudaMalloc(&d_bad_blobs, total_blob_bytes));
-            CHECK_CUDA(cudaMalloc(&d_bad_meta, sizeof(kimi_v7::MoeV7SignMeta)));
-
-            const size_t sc_off_tbl[3] = {
-                0u,                                                    // SC_GATE_SU
-                3584u + 512u,                                          // SC_UP_SU
-                3584u + 512u + 3584u + 512u + 512u                     // SC_DOWN_SV
-            };
-            const char* sc_names[3]    = {"gate_su", "up_su", "down_sv"};
-            const bool  is_out_tbl[3]  = {false, false, true};
-
-            const size_t n = size_t(M_fc) * KIMI_ROUTED_HIDDEN;
-            std::vector<float> h1(n), h2(n);
-            std::vector<uint16_t> h_sc_row(3584u);
-
-            for (int ti = 0; ti < 3; ti++) {
-                CHECK_CUDA(cudaMemcpy(d_bad_blobs, blobs, total_blob_bytes, cudaMemcpyDefault));
-                // Locate first finite non-zero halfword at channel c in [1..127] (block 0) of expert 7 (or any expert)
-                size_t flip_byte_off = 0u;
-                uint16_t orig_val = 0u;
-                bool found_nz = false;
-                for (uint32_t e = 7u; e < KIMI_EXPERTS && !found_nz; e++) {
-                    const size_t sc_base = size_t(e) * size_t(KIMI_EXPERT_STRIDE_BYTES)
-                                         + size_t(3u * KIMI_EXPERT_CODES_BYTES)
-                                         + sc_off_tbl[ti] * sizeof(uint16_t);
-                    CHECK_CUDA(cudaMemcpy(h_sc_row.data(), d_bad_blobs + sc_base, 3584u * sizeof(uint16_t), cudaMemcpyDeviceToHost));
-                    for (uint32_t c = 1u; c < 3584u; c++) {
-                        if ((c & 127u) == 0u) continue;
-                        const uint16_t mag = h_sc_row[c] & 0x7FFFu;
-                        if (mag > 0u && mag < 0x7C00u) {
-                            flip_byte_off = sc_base + size_t(c) * sizeof(uint16_t);
-                            orig_val      = h_sc_row[c];
-                            found_nz      = true;
-                            break;
-                        }
-                    }
-                }
-                const uint16_t flipped = static_cast<uint16_t>(orig_val ^ 0x8000u);
-                if (found_nz) {
-                    CHECK_CUDA(cudaMemcpy(d_bad_blobs + flip_byte_off, &flipped, 2, cudaMemcpyHostToDevice));
-                }
-
-                bool ok_vbad = kimi_v7::launch_moe_v7_verify_signs(d_bad_blobs, d_bad_meta, true, true, stream);
-                CHECK_CUDA(cudaStreamSynchronize(stream));
-                kimi_v7::MoeV7SignMeta h_bad{};
-                CHECK_CUDA(cudaMemcpy(&h_bad, d_bad_meta, sizeof(kimi_v7::MoeV7SignMeta), cudaMemcpyDeviceToHost));
-
-                const uint32_t exp_in  = is_out_tbl[ti] ? 1u : 0u;
-                const uint32_t exp_out = is_out_tbl[ti] ? 0u : 1u;
-
-                CHECK_CUDA(cudaMemsetAsync(d_out1, 0x7F, n * 4, stream));
-                bool ok_fb0 = kimi_v7::launch_moe_prefill_v7(
-                    d_lat, d_tids, d_tg, d_bad_blobs, d_out1, M_fc, sc_ext, stream, d_ext, 6500u, nullptr, 0, 0);
-                CHECK_CUDA(cudaMemsetAsync(d_out2, 0xA5, n * 4, stream));
-                bool ok_fb1 = kimi_v7::launch_moe_prefill_v7(
-                    d_lat, d_tids, d_tg, d_bad_blobs, d_out2, M_fc, sc_ext, stream, d_ext, 6500u, nullptr,
-                    is_out_tbl[ti] ? 0 : 1, is_out_tbl[ti] ? 1 : 0);
-                CHECK_CUDA(cudaStreamSynchronize(stream));
-                CHECK_CUDA(cudaMemcpy(h1.data(), d_out1, n * 4, cudaMemcpyDeviceToHost));
-                CHECK_CUDA(cudaMemcpy(h2.data(), d_out2, n * 4, cudaMemcpyDeviceToHost));
-                const int cmp = std::memcmp(h1.data(), h2.data(), n * 4);
-                printf("  [WaveF2 Fail-Closed %-7s M=%u] found_nz=%d ok=(%d,%d,%d) sign=(%u,%u) bitdiff=%s\n",
-                       sc_names[ti], M_fc, found_nz ? 1 : 0, ok_vbad ? 1 : 0, ok_fb0 ? 1 : 0, ok_fb1 ? 1 : 0,
-                       h_bad.sign_in_ok, h_bad.sign_out_ok, cmp == 0 ? "0" : "NONZERO");
-                if (!found_nz || !ok_vbad || !ok_fb0 || !ok_fb1 ||
-                    h_bad.sign_in_ok != exp_in || h_bad.sign_out_ok != exp_out || cmp != 0) {
-                    fprintf(stderr, "  [FAIL] WaveF2 independent %s fail-closed fallback mismatch!\n", sc_names[ti]);
-                    ok = false;
-                }
-            }
-            cudaFree(d_bad_meta);
-            cudaFree(d_bad_blobs);
-        }
-
-        // P0-1 Runtime Overflow Fail-Closed Test: feed h_lat with 8192.0f BF16 aligned to sign_in_mask
-        // (WHT128 DC = 8192*sqrt(128) = 92,681.9 > 65504 FP16 max) -> PREWHT_FC1=1 must fall back bit-identically with 0 nonfin!
-        {
-            const uint32_t M_ovf = 16u;
-            const size_t n_ovf = size_t(M_ovf) * KIMI_ROUTED_HIDDEN;
-            std::vector<__nv_bfloat16> h_lat_ovf(n_ovf, __float2bfloat16_rn(0.0f));
-            for (uint32_t r = 0; r < M_ovf; r++) {
-                for (uint32_t c = 0; c < 128u; c++) {
-                    const bool neg = ((h_sign_meta.sign_in_mask[c >> 5u] >> (c & 31u)) & 1u) != 0u;
-                    h_lat_ovf[size_t(r) * KIMI_ROUTED_HIDDEN + c] = __float2bfloat16_rn(neg ? -8192.0f : 8192.0f);
-                }
-            }
-            __nv_bfloat16* d_lat_ovf = nullptr;
-            CHECK_CUDA(cudaMalloc(&d_lat_ovf, n_ovf * sizeof(__nv_bfloat16)));
-            CHECK_CUDA(cudaMemcpy(d_lat_ovf, h_lat_ovf.data(), n_ovf * sizeof(__nv_bfloat16), cudaMemcpyHostToDevice));
-
-            CHECK_CUDA(cudaMemsetAsync(d_out1, 0x7F, n_ovf * sizeof(float), stream));
-            bool ok_o0 = kimi_v7::launch_moe_prefill_v7(
-                d_lat_ovf, d_tids, d_tg, blobs, d_out1, M_ovf, sc_ext, stream, d_ext, 6500u, nullptr, 0, 0, nullptr);
-            CHECK_CUDA(cudaMemsetAsync(d_out2, 0xA5, n_ovf * sizeof(float), stream));
-            bool ok_o1 = kimi_v7::launch_moe_prefill_v7(
-                d_lat_ovf, d_tids, d_tg, blobs, d_out2, M_ovf, sc_ext, stream, d_ext, 6500u, nullptr, 1, 0, d_sign_meta);
-            CHECK_CUDA(cudaStreamSynchronize(stream));
-
-            std::vector<float> h1(n_ovf), h2(n_ovf);
-            CHECK_CUDA(cudaMemcpy(h1.data(), d_out1, n_ovf * sizeof(float), cudaMemcpyDeviceToHost));
-            CHECK_CUDA(cudaMemcpy(h2.data(), d_out2, n_ovf * sizeof(float), cudaMemcpyDeviceToHost));
-            kimi_v7::MoeV7SignMeta h_meta_after{};
-            CHECK_CUDA(cudaMemcpy(&h_meta_after, d_sign_meta, sizeof(kimi_v7::MoeV7SignMeta), cudaMemcpyDeviceToHost));
-
-            ErrStats es = compare_f32(h1.data(), h2.data(), n_ovf);
-            const int cmp = std::memcmp(h1.data(), h2.data(), n_ovf * sizeof(float));
-            printf("  [WaveF2 P0-1 PreWHT Overflow M=%u] ok=(%d,%d) nonfin=%llu bitdiff=%s cached_ok=%u\n",
-                   M_ovf, ok_o0 ? 1 : 0, ok_o1 ? 1 : 0, (unsigned long long)es.nonfin,
-                   cmp == 0 ? "0" : "NONZERO", h_meta_after.sign_in_ok);
-            if (!ok_o0 || !ok_o1 || es.nonfin != 0ull || cmp != 0 || h_meta_after.sign_in_ok != 1u) {
-                fprintf(stderr, "  [FAIL] WaveF2 P0-1 PreWHT overflow fail-closed test failed!\n");
-                ok = false;
-            }
-            cudaFree(d_lat_ovf);
-        }
-
-        // P0-2 Pre-WHT Impulse > 1023 Fail-Closed Test: feed large tg = 5000.0f across 4 passes ->
-        // POSTWHT_4PASS=1 must detect pre-WHT > Q14_17_MAX_PER_EXPERT, wipe & fall back cleanly (NOT clip by ~50%)!
-        {
-            const uint32_t M_imp = 64u;
-            const size_t n_imp = size_t(M_imp) * KIMI_ROUTED_HIDDEN;
-            std::vector<float> h_tg_imp(size_t(M_imp) * KIMI_TOP_K, 5000.0f);
-            float* d_tg_imp = nullptr;
-            CHECK_CUDA(cudaMalloc(&d_tg_imp, h_tg_imp.size() * sizeof(float)));
-            CHECK_CUDA(cudaMemcpy(d_tg_imp, h_tg_imp.data(), h_tg_imp.size() * sizeof(float), cudaMemcpyHostToDevice));
-
-            kimi_v7::MoeDownPassCallbacks cb_imp{};
-            cb_imp.ob_step_override = 8u;  // force 4-pass {8,8,6,6} schedule to exercise multi-pass fail-closed wipe
-
-            CHECK_CUDA(cudaMemsetAsync(d_out1, 0x7F, n_imp * sizeof(float), stream));
-            bool ok_p0 = kimi_v7::launch_moe_prefill_v7(
-                d_lat, d_tids, d_tg_imp, blobs, d_out1, M_imp, sc_ext, stream, d_ext, 6500u, nullptr, 0, 0, nullptr);
-            CHECK_CUDA(cudaMemsetAsync(d_out2, 0xA5, n_imp * sizeof(float), stream));
-            bool ok_p1 = kimi_v7::launch_moe_prefill_v7(
-                d_lat, d_tids, d_tg_imp, blobs, d_out2, M_imp, sc_ext, stream, d_ext, 6500u, &cb_imp, 0, 1, d_sign_meta);
-            CHECK_CUDA(cudaStreamSynchronize(stream));
-
-            std::vector<float> h1(n_imp), h2(n_imp);
-            CHECK_CUDA(cudaMemcpy(h1.data(), d_out1, n_imp * sizeof(float), cudaMemcpyDeviceToHost));
-            CHECK_CUDA(cudaMemcpy(h2.data(), d_out2, n_imp * sizeof(float), cudaMemcpyDeviceToHost));
-            kimi_v7::MoeV7SignMeta h_meta_after{};
-            CHECK_CUDA(cudaMemcpy(&h_meta_after, d_sign_meta, sizeof(kimi_v7::MoeV7SignMeta), cudaMemcpyDeviceToHost));
-
-            ErrStats es = compare_f32(h1.data(), h2.data(), n_imp);
-            printf("  [WaveF2 P0-2 PostWHT Impulse>1023 M=%u] ok=(%d,%d) rel_L2=%.3e max_abs=%.3e nonfin=%llu cached_ok=%u\n",
-                   M_imp, ok_p0 ? 1 : 0, ok_p1 ? 1 : 0, es.rel_l2, es.max_abs,
-                   (unsigned long long)es.nonfin, h_meta_after.sign_out_ok);
-            if (!ok_p0 || !ok_p1 || es.nonfin != 0ull || es.rel_l2 > 1e-4 || h_meta_after.sign_out_ok != 1u) {
-                fprintf(stderr, "  [FAIL] WaveF2 P0-2 PostWHT pre-WHT impulse fail-closed test failed!\n");
-                ok = false;
-            }
-            cudaFree(d_tg_imp);
-        }
-
+        MoeTestBufs bufs{blobs, d_lat, d_tids, d_tg, d_out1, d_out2, d_ext, &sc_ext, stream};
+        if (!moe_f2_parity_arms(bufs, d_sign_meta)) ok = false;
+        if (!moe_f2_fail_closed(bufs, d_sign_meta, h_sign_meta)) ok = false;
         cudaFree(d_sign_meta);
     }
 
@@ -3415,6 +3463,260 @@ static bool test_replicated_shared_router_v7(const std::string& model_dir, const
     return ok;
 }
 
+
+// ============================================================================
+// TEST 9: Fused MoE Down finalize + ReduceScatter staging (no FP32 round trip)
+//   Six simulated TP ranks (distinct routing and gates) each run the post-WHT MoE. Every pass is packed into a
+//   ping-pong staging slot (pass % 2) in the comm_v5 row-owner layout and folded into the owner rows in rank
+//   order 0..5 on the same stream, exactly like owner_reduce_f32, before the slot is reused. The fused path
+//   (Q14.17 -> staging, L2 discard) must match the previous path (in-place FP32 finalize + FP32 row/column copy,
+//   {8,8,6,6}, one memset) and a CPU rank-ordered fold of the standalone FP32 outputs bit for bit.
+//   Then times the previous vs new MoE Down + RS staging at M=4096 on this GPU.
+// ============================================================================
+constexpr uint32_t T9_RANKS = 6u;
+constexpr uint64_t T9_PEER  = 4ull << 20;  // comm_v5 prefill_peer_bytes
+constexpr uint32_t T9_GRID  = 16u;         // comm_v5 prefill_grid cap
+
+__host__ __device__ inline void t9_owner_span(uint32_t owner, uint32_t rows, uint32_t& r0, uint32_t& rc) {
+    const uint32_t base = rows / T9_RANKS, rem = rows % T9_RANKS;
+    r0 = owner * base + (owner < rem ? owner : rem);
+    rc = base + (owner < rem ? 1u : 0u);
+}
+
+__global__ __launch_bounds__(256)
+void t9_pack_kernel(kimi::PostWhtPackArgs a, const uint32_t* sign_ok, const uint32_t* sign_mask) {
+    a.sign_mask = (*sign_ok != 0u) ? sign_mask : nullptr;
+    kimi::postwht_pack_rows<4u>(a, blockIdx.x * 8u + (threadIdx.x >> 5u), gridDim.x * 8u);
+}
+
+// Previous staging: the float4 loop of comm_v5 prefill_row_col_scatter_send_f32_kernel.
+__global__ __launch_bounds__(256)
+void t9_copy_kernel(const float* __restrict__ in, uint8_t* dst, uint32_t rows, uint32_t col_off, uint32_t slice_cols) {
+    const uint32_t gid = blockIdx.x * 256u + threadIdx.x, stride = gridDim.x * 256u;
+    const uint32_t slice_v4 = slice_cols >> 2u, total_v4 = KIMI_ROUTED_HIDDEN >> 2u, off_v4 = col_off >> 2u;
+    for (uint32_t owner = 0u; owner < T9_RANKS; owner++) {
+        uint32_t r0 = 0u, rc = 0u;
+        t9_owner_span(owner, rows, r0, rc);
+        float4* dst4 = reinterpret_cast<float4*>(dst + owner * T9_PEER);
+        for (uint32_t i4 = gid; i4 < rc * slice_v4; i4 += stride) {
+            const uint32_t lr = i4 / slice_v4, c4 = i4 - lr * slice_v4;
+            dst4[i4] = reinterpret_cast<const float4*>(in)[uint64_t(r0 + lr) * total_v4 + off_v4 + c4];
+        }
+    }
+}
+
+// owner_reduce_f32 order: fold = fold + rank contribution, starting from +0.0f, ranks in order 0..5.
+__global__ __launch_bounds__(256)
+void t9_fold_kernel(const uint8_t* slot, float* fold, uint32_t rows, uint32_t col_off, uint32_t slice_cols) {
+    const uint32_t i = blockIdx.x * 256u + threadIdx.x;
+    if (i >= rows * slice_cols) return;
+    const uint32_t row = i / slice_cols, c = i - row * slice_cols;
+    uint32_t owner = 0u, r0 = 0u, rc = 0u;
+    for (; owner < T9_RANKS; owner++) {
+        t9_owner_span(owner, rows, r0, rc);
+        if (row < r0 + rc) break;
+    }
+    const float v = reinterpret_cast<const float*>(slot + owner * T9_PEER)[uint64_t(row - r0) * slice_cols + c];
+    float* f = fold + uint64_t(row) * KIMI_ROUTED_HIDDEN + col_off + c;
+    *f = *f + v;
+}
+
+struct T9Ctx {
+    uint8_t* stage   = nullptr;  // 2 ping-pong slots x 6 owners x T9_PEER
+    float*   fold    = nullptr;  // nullptr: timing only
+    float*   accum   = nullptr;
+    uint32_t M       = 0u;
+    uint32_t discard = 1u;
+
+    uint8_t* slot(uint32_t pass) const { return stage + uint64_t(pass & 1u) * T9_RANKS * T9_PEER; }
+    void fold_slot(const uint8_t* sl, uint32_t ob0, uint32_t ob_cnt, cudaStream_t st) const {
+        if (!fold) return;
+        const uint32_t n = M * ob_cnt * 128u;
+        t9_fold_kernel<<<(n + 255u) / 256u, 256, 0, st>>>(sl, fold, M, ob0 * 128u, ob_cnt * 128u);
+    }
+    static void on_pass(void* u, uint32_t pass, uint32_t, uint32_t ob0, uint32_t ob_cnt, cudaStream_t st) {
+        auto* c = static_cast<T9Ctx*>(u);
+        t9_copy_kernel<<<T9_GRID, 256, 0, st>>>(c->accum, c->slot(pass), c->M, ob0 * 128u, ob_cnt * 128u);
+        c->fold_slot(c->slot(pass), ob0, ob_cnt, st);
+    }
+    static void on_pack(void* u, uint32_t pass, uint32_t, uint32_t ob0, uint32_t ob_cnt,
+                        const kimi_v7::MoeV7SignMeta* meta, cudaStream_t st) {
+        auto* c = static_cast<T9Ctx*>(u);
+        kimi::PostWhtPackArgs a{};
+        a.accum = reinterpret_cast<const int32_t*>(c->accum);
+        a.dst = c->slot(pass);
+        a.peer_stride = T9_PEER;
+        a.rows = c->M;
+        a.total_cols = KIMI_ROUTED_HIDDEN;
+        a.col_off = ob0 * 128u;
+        a.slice_cols = ob_cnt * 128u;
+        a.ranks = T9_RANKS;
+        a.discard = c->discard;
+        t9_pack_kernel<<<T9_GRID, 256, 0, st>>>(a, &meta->sign_out_ok, meta->sign_out_mask);
+        c->fold_slot(c->slot(pass), ob0, ob_cnt, st);
+    }
+};
+
+static void t9_set_routing(const MoeTestBufs& b, uint32_t M, uint32_t r, bool impulse) {
+    std::vector<uint32_t> ht(size_t(M) * KIMI_TOP_K);
+    std::vector<float> hg(size_t(M) * KIMI_TOP_K);
+    for (uint32_t row = 0; row < M; row++) {
+        for (uint32_t k = 0; k < KIMI_TOP_K; k++) {
+            ht[row * 16 + k] = (k < 11u) ? ((row * 13u + k * 17u + r * 29u) % 200u)
+                                         : ((row * 37u + k * 53u + r * 101u) % 896u);
+            hg[row * 16 + k] = impulse ? 5000.0f : (0.03f + 0.005f * float(k)) * (1.0f + 0.25f * float(r));
+        }
+    }
+    CHECK_CUDA(cudaMemcpy(b.d_tids, ht.data(), ht.size() * 4, cudaMemcpyHostToDevice));
+    CHECK_CUDA(cudaMemcpy(b.d_tg, hg.data(), hg.size() * 4, cudaMemcpyHostToDevice));
+}
+
+// One case: fused (plan, L2 discard) vs previous ({8,8,6,6}, one memset, FP32 copy) vs CPU fold, all bitwise.
+static bool t9_case(const MoeTestBufs& b, uint8_t* d_stage, float* d_fold_new, float* d_fold_old,
+                    uint32_t M, uint32_t ob_override, uint32_t plan, bool impulse) {
+    const size_t n = size_t(M) * KIMI_ROUTED_HIDDEN;
+    CHECK_CUDA(cudaMemset(d_fold_new, 0, n * 4));
+    CHECK_CUDA(cudaMemset(d_fold_old, 0, n * 4));
+    std::vector<float> h_ref(n, 0.0f), h_out(n);
+    bool launch_ok = true;
+    for (uint32_t r = 0; r < T9_RANKS; r++) {
+        t9_set_routing(b, M, r, impulse);
+        kimi_v7::MoeDownPassCallbacks cb_ref{};
+        cb_ref.ob_step_override = ob_override;
+        cb_ref.down_plan = plan;
+        launch_ok &= kimi_v7::launch_moe_prefill_v7(b.d_lat, b.d_tids, b.d_tg, b.blobs, b.d_out1, M, *b.sc_ext,
+                                                    b.stream, b.d_ext, 6500u, &cb_ref, 1, 1, nullptr);
+        CHECK_CUDA(cudaStreamSynchronize(b.stream));
+        CHECK_CUDA(cudaMemcpy(h_out.data(), b.d_out1, n * 4, cudaMemcpyDeviceToHost));
+        for (size_t i = 0; i < n; i++) h_ref[i] = h_ref[i] + h_out[i];
+
+        T9Ctx old_ctx{d_stage, d_fold_old, b.d_out2, M, 0u};
+        kimi_v7::MoeDownPassCallbacks cb_old{};
+        cb_old.on_pass_done = &T9Ctx::on_pass;
+        cb_old.user = &old_ctx;
+        cb_old.ob_step_override = ob_override;
+        // Previous schedule; the sign-fallback case keeps the case plan so both paths flip to the fallback
+        // in the same pass (blocks finalized before the flip keep the WHT result by design).
+        cb_old.down_plan = impulse ? plan : uint32_t(kimi_v7::MOE_DOWN_PLAN_8866);
+        cb_old.zero_whole_accum = true;
+        launch_ok &= kimi_v7::launch_moe_prefill_v7(b.d_lat, b.d_tids, b.d_tg, b.blobs, b.d_out2, M, *b.sc_ext,
+                                                    b.stream, b.d_ext, 6500u, &cb_old, 1, 1, nullptr);
+        T9Ctx new_ctx{d_stage, d_fold_new, b.d_out2, M, 1u};
+        kimi_v7::MoeDownPassCallbacks cb_new{};
+        cb_new.pack_postwht = &T9Ctx::on_pack;
+        cb_new.user = &new_ctx;
+        cb_new.ob_step_override = ob_override;
+        cb_new.down_plan = plan;
+        launch_ok &= kimi_v7::launch_moe_prefill_v7(b.d_lat, b.d_tids, b.d_tg, b.blobs, b.d_out2, M, *b.sc_ext,
+                                                    b.stream, b.d_ext, 6500u, &cb_new, 1, 1, nullptr);
+        CHECK_CUDA(cudaStreamSynchronize(b.stream));
+    }
+    std::vector<float> h_new(n), h_old(n);
+    CHECK_CUDA(cudaMemcpy(h_new.data(), d_fold_new, n * 4, cudaMemcpyDeviceToHost));
+    CHECK_CUDA(cudaMemcpy(h_old.data(), d_fold_old, n * 4, cudaMemcpyDeviceToHost));
+    uint64_t d_new_old = 0ull, d_new_ref = 0ull, nonfin = 0ull;
+    for (size_t i = 0; i < n; i++) {
+        d_new_old += (std::memcmp(&h_new[i], &h_old[i], 4) != 0) ? 1u : 0u;
+        d_new_ref += (std::memcmp(&h_new[i], &h_ref[i], 4) != 0) ? 1u : 0u;
+        nonfin += std::isfinite(h_new[i]) ? 0u : 1u;
+    }
+    static const char* kPlan[3] = {"8,8,8,4", "8,8,6,6", "10,10,8"};
+    printf("  [J3 Fused RS M=%4u ob_step=%2u plan={%s}%s] 6-rank ping-pong fold bit_diff new-vs-prev=%llu "
+           "new-vs-CPU=%llu nonfin=%llu\n", M, ob_override, kPlan[plan], impulse ? " sign-fallback" : "",
+           (unsigned long long)d_new_old, (unsigned long long)d_new_ref, (unsigned long long)nonfin);
+    return launch_ok && d_new_old == 0ull && d_new_ref == 0ull && nonfin == 0ull;
+}
+
+// GB10 timing at M=4096: previous MoE Down + RS staging vs the new path, one lever at a time.
+static void t9_bench(const MoeTestBufs& b, uint8_t* d_stage) {
+    const uint32_t M = 4096u;
+    std::vector<uint32_t> ht(size_t(M) * KIMI_TOP_K);
+    std::vector<float> hg(size_t(M) * KIMI_TOP_K);
+    for (uint32_t r = 0; r < M; r++) {
+        for (uint32_t k = 0; k < KIMI_TOP_K; k++) {
+            ht[r * 16 + k] = (r * 37u + k * 53u) % 896u;
+            hg[r * 16 + k] = 0.03f + 0.005f * float(k);
+        }
+    }
+    CHECK_CUDA(cudaMemcpy(b.d_tids, ht.data(), ht.size() * 4, cudaMemcpyHostToDevice));
+    CHECK_CUDA(cudaMemcpy(b.d_tg, hg.data(), hg.size() * 4, cudaMemcpyHostToDevice));
+    struct Arm { const char* tag; bool fused; uint32_t plan; uint32_t discard; bool whole; };
+    const Arm arms[6] = {
+        {"prev: {8,8,6,6} memset+WHT+FP32 copy", false, kimi_v7::MOE_DOWN_PLAN_8866,   0u, true},
+        {"new:  {8,8,8,4} slice0+fused+discard", true,  kimi_v7::MOE_DOWN_PLAN_AUTO,   1u, false},
+        {"      fused only (8866, memset, keep)", true,  kimi_v7::MOE_DOWN_PLAN_8866,   0u, true},
+        {"      + per-pass L2 slice zeroing   ", true,  kimi_v7::MOE_DOWN_PLAN_8866,   0u, false},
+        {"      + discard.global.L2           ", true,  kimi_v7::MOE_DOWN_PLAN_8866,   1u, false},
+        {"      3-pass {10,10,8} (probe)      ", true,  kimi_v7::MOE_DOWN_PLAN_10_10_8, 1u, false},
+    };
+    float prev_ms = 0.0f;
+    for (const Arm& a : arms) {
+        T9Ctx ctx{d_stage, nullptr, b.d_out2, M, a.discard};
+        kimi_v7::MoeDownPassCallbacks cb{};
+        cb.user = &ctx;
+        cb.ob_step_override = 8u;
+        cb.down_plan = a.plan;
+        cb.zero_whole_accum = a.whole;
+        if (a.fused) cb.pack_postwht = &T9Ctx::on_pack; else cb.on_pass_done = &T9Ctx::on_pass;
+        const float ms = bench_ms(b.stream, 2, 8, [&]() {
+            kimi_v7::launch_moe_prefill_v7(b.d_lat, b.d_tids, b.d_tg, b.blobs, b.d_out2, M, *b.sc_ext,
+                                           b.stream, b.d_ext, 6500u, &cb, 1, 1, nullptr);
+        });
+        if (!a.fused) prev_ms = ms;
+        printf("  [J3 Bench M=4096 %s] MoE+RS staging=%.3f ms/L  delta=%+.3f ms/L  (92L: %+.1f ms/chunk)\n",
+               a.tag, ms, ms - prev_ms, (ms - prev_ms) * 92.0f);
+    }
+}
+
+static bool test_moe_rs_fused_v7(const kimi::LoadedLayer& l1, cudaStream_t stream) {
+    printf("\n===========================================================================\n");
+    printf("[9] Fused MoE Down finalize + ReduceScatter staging — 6-rank fold parity & GB10 A/B\n");
+    printf("===========================================================================\n");
+    const uint32_t MAX_M = 4096u;
+    std::vector<__nv_bfloat16> h_lat(size_t(MAX_M) * KIMI_ROUTED_HIDDEN);
+    fill_rand_bf16(h_lat, 6001u, 0.25f);
+    MoeTestBufs b{};
+    kimi_v7::MoeV7Scratch sc{};
+    b.blobs = static_cast<const uint8_t*>(l1.moe_tp6_buf.ptr);
+    b.sc_ext = &sc;
+    b.stream = stream;
+    uint8_t* d_stage = nullptr;
+    float *d_fold_new = nullptr, *d_fold_old = nullptr;
+    const size_t n_max = size_t(MAX_M) * KIMI_ROUTED_HIDDEN;
+    CHECK_CUDA(cudaMalloc(&b.d_lat, n_max * 2));
+    CHECK_CUDA(cudaMalloc(&b.d_tids, size_t(MAX_M) * KIMI_TOP_K * 4));
+    CHECK_CUDA(cudaMalloc(&b.d_tg, size_t(MAX_M) * KIMI_TOP_K * 4));
+    CHECK_CUDA(cudaMalloc(&b.d_out1, n_max * 4));
+    CHECK_CUDA(cudaMalloc(&b.d_out2, n_max * 4));
+    CHECK_CUDA(cudaMalloc(&b.d_ext, 6500ull * KIMI_ROUTED_HIDDEN * 4));
+    CHECK_CUDA(cudaMalloc(&d_stage, 2ull * T9_RANKS * T9_PEER));
+    CHECK_CUDA(cudaMalloc(&d_fold_new, n_max * 4));
+    CHECK_CUDA(cudaMalloc(&d_fold_old, n_max * 4));
+    CHECK_CUDA(cudaMemcpy(b.d_lat, h_lat.data(), n_max * 2, cudaMemcpyHostToDevice));
+    CHECK_CUDA(sc.alloc(false) ? cudaSuccess : cudaErrorUnknown);
+
+    bool ok = true;
+    ok &= t9_case(b, d_stage, d_fold_new, d_fold_old, 1u,    0u, kimi_v7::MOE_DOWN_PLAN_AUTO, false);
+    ok &= t9_case(b, d_stage, d_fold_new, d_fold_old, 64u,   8u, kimi_v7::MOE_DOWN_PLAN_AUTO, false);
+    ok &= t9_case(b, d_stage, d_fold_new, d_fold_old, 1000u, 0u, kimi_v7::MOE_DOWN_PLAN_AUTO, false);
+    ok &= t9_case(b, d_stage, d_fold_new, d_fold_old, 1000u, 8u, kimi_v7::MOE_DOWN_PLAN_AUTO, false);
+    ok &= t9_case(b, d_stage, d_fold_new, d_fold_old, 4096u, 8u, kimi_v7::MOE_DOWN_PLAN_AUTO, false);
+    ok &= t9_case(b, d_stage, d_fold_new, d_fold_old, 4096u, 8u, kimi_v7::MOE_DOWN_PLAN_8866, false);
+    ok &= t9_case(b, d_stage, d_fold_new, d_fold_old, 4096u, 8u, kimi_v7::MOE_DOWN_PLAN_10_10_8, false);
+    ok &= t9_case(b, d_stage, d_fold_new, d_fold_old, 64u,   8u, kimi_v7::MOE_DOWN_PLAN_AUTO, true);
+    int q_mode = -1;
+    const uint32_t q_step = kimi_v7::moe_prefill_v7_query_down_ob_step(4096u, &q_mode, 1);
+    printf("  [J3 RS overlap eligibility M=4096] mode=%d ob_step=%u (expects 3 / 8 -> 4 passes {8,8,8,4})\n",
+           q_mode, q_step);
+    ok &= (q_mode == 3 && q_step == 8u);
+    if (ok) t9_bench(b, d_stage);
+
+    sc.free();
+    cudaFree(b.d_lat); cudaFree(b.d_tids); cudaFree(b.d_tg); cudaFree(b.d_out1); cudaFree(b.d_out2);
+    cudaFree(b.d_ext); cudaFree(d_stage); cudaFree(d_fold_new); cudaFree(d_fold_old);
+    return ok;
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -3452,15 +3754,16 @@ int main(int argc, char** argv) {
     bool ok6 = test_moe_prefill_v7(l1, stream);
     bool ok7 = test_dsa_owner_merge_v7(stream);
     bool ok8 = test_replicated_shared_router_v7(model_dir, l1, stream);
+    bool ok9 = test_moe_rs_fused_v7(l1, stream);
 
     CHECK_CUDA(cudaStreamDestroy(stream));
 
     printf("\n===========================================================================\n");
     printf("SUMMARY: [1] dense_mxfp8=%s  [2] kda_wy=%s  [3] dsa_tc=%s  [4] flash_mla=%s  [5] shared_k2=%s  [6] moe=%s"
-           "  [7] dsa_owner_merge=%s  [8] replicated_shared_router=%s\n",
+           "  [7] dsa_owner_merge=%s  [8] replicated_shared_router=%s  [9] moe_rs_fused=%s\n",
            ok1 ? "PASS" : "FAIL", ok2 ? "PASS" : "FAIL", ok3 ? "PASS" : "FAIL",
            ok4 ? "PASS" : "FAIL", ok5 ? "PASS" : "FAIL", ok6 ? "PASS" : "FAIL", ok7 ? "PASS" : "FAIL",
-           ok8 ? "PASS" : "FAIL");
+           ok8 ? "PASS" : "FAIL", ok9 ? "PASS" : "FAIL");
     printf("===========================================================================\n");
-    return (ok1 && ok2 && ok3 && ok4 && ok5 && ok6 && ok7 && ok8) ? 0 : 1;
+    return (ok1 && ok2 && ok3 && ok4 && ok5 && ok6 && ok7 && ok8 && ok9) ? 0 : 1;
 }

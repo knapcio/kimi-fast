@@ -78,12 +78,27 @@ struct alignas(16) MoeV7SignMeta {
 };
 static_assert(sizeof(MoeV7SignMeta) <= 2048u, "MoeV7SignMeta fits 1 reserved subtile");
 
+// Post-WHT Down output-block pass plans (ob_step 8, i.e. M > 2340). All plans are bit-identical: Down accumulates
+// integer Q14.17 with red.add and finalizes per 128-column block, so only the pass boundaries move.
+enum MoeDownPlan : uint32_t {
+    MOE_DOWN_PLAN_AUTO    = 0u,  // {8, 8, 8, 4}: smallest last pass, so the exposed ReduceScatter tail is 4 blocks
+    MOE_DOWN_PLAN_8866    = 1u,  // {8, 8, 6, 6}: previous schedule (A/B reference)
+    MOE_DOWN_PLAN_10_10_8 = 2u,  // {10, 10, 8}: 3 passes, one fewer btab re-read, 20 MiB slices (A/B probe)
+};
+
 struct MoeDownPassCallbacks {
     void (*on_fc1_done)(void* user, cudaStream_t stream) = nullptr;
     void (*on_pass_done)(void* user, uint32_t pass, uint32_t n_passes,
                          uint32_t ob0, uint32_t ob_cnt, cudaStream_t stream) = nullptr;
     void*    user             = nullptr;
-    uint32_t ob_step_override = 0u;  // 0 = auto/env; non-zero divisor of 28 (or 8 for 4-pass 8+8+6+6 when POSTWHT_4PASS=1) pins pass width
+    uint32_t ob_step_override = 0u;  // 0 = auto; non-zero divisor of 28, or 8 for the post-WHT plan below
+    uint32_t down_plan        = MOE_DOWN_PLAN_AUTO;  // post-WHT ob_step 8 plan (MoeDownPlan)
+    // Post-WHT only: consumes the pass's Q14.17 slice on `stream` in place of the FP32 finalize and
+    // on_pass_done (fused finalize + ReduceScatter pack). The consumer must honour meta->sign_out_ok
+    // (WHT finalize when 1, plain Q14.17 -> FP32 when 0) and must not expect FP32 in out_accum.
+    void (*pack_postwht)(void* user, uint32_t pass, uint32_t n_passes, uint32_t ob0, uint32_t ob_cnt,
+                         const MoeV7SignMeta* meta, cudaStream_t stream) = nullptr;
+    bool     zero_whole_accum = false;  // A/B reference only: one full memset instead of per-pass L2-resident slices
 };
 
 bool     launch_moe_v7_verify_signs(const uint8_t* moe_blobs, MoeV7SignMeta* d_out_meta,
