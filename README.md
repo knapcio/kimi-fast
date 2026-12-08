@@ -25,19 +25,22 @@ tok/s per category, [`results/kimi_fast_v120_quick.json`](results/kimi_fast_v120
 | **v1.2.0 (default MXFP8)** | **27.85** | 28.79 | 32.55 | **33.17** | 26.29 | **24.76** | **28.12** |
 | **v1.2.0 `--turbo`** *(opt-in, lossy W4A8)* | **31.33** | **34.69** | **34.48** | **34.89** | **32.32** | **27.63** | **32.74** |
 
-Default (exact BF16 KV / MXFP8 dense) overall geomean: **28.53 tok/s**, median step time **95.69 ms** (`-1.71 ms`
-vs `v1.1.0`; prose **93.69 ms**, `-3.42 ms`; `agentic` **+10.8%**), median TTFT **510 ms**.
+Default (exact BF16 KV / MXFP8 dense) overall geomean: **28.53 tok/s** (median **28.12** vs `v1.1.0` `28.28`, flat
+overall; per-step latency dropped **-1.71 ms** to **95.69 ms**, while the 4–6 prompt category splits are inconclusive
+and this run showed **3.15%** sentinel drift), median TTFT **510 ms**.
 Opt-in **`--turbo`** (default OFF; lossy Blackwell TC `W4A8` `e4m3 × e2m1` dense projections requantized on-GPU at boot,
 `lm_head` & routed/shared MoE experts untouched, `+3.3 GiB` free RAM/node, [`results/kimi_fast_v120_turbo_quick.json`](results/kimi_fast_v120_turbo_quick.json)):
 **32.74** median / **32.84** geomean tok/s (**+16.4%**, **81.70 ms**/step, `30/30` quality guard PASS, `2/2` identical
-sentinels, `0/6` rank errors; steady-state `C=4` **60.6**, `C=8` **84.2 tok/s**).
+sentinels at `0.253%` drift, `0/6` rank errors; steady-state `C=4` **60.6**, `C=8` **84.2 tok/s**,
+[`results/kimi_fast_v120_turbo_steady_state.json`](results/kimi_fast_v120_turbo_steady_state.json)).
 Live default-mode feature probes (`T=0` / `T=0.7`, no-think):
 coupled Gumbel-Max `T=0.7` **22.4–25.3 tok/s** (`EXACT_MATCH` on identical seed), Skeleton SAM rename **36.1 tok/s**,
 `c1` wide copy (`B=17..64`, 1024 tok) **81.3 tok/s**.
 
 **Decode by concurrency** (`c1` is one stream, above `c1` the aggregate; `1M` context / `2M` exact BF16 KV, `0`
 failed requests across `62/62` `speedbench load` requests at `60 s`/level, `max_tokens=256`;
-[`results/kimi_fast_v120_load.json`](results/kimi_fast_v120_load.json)):
+[`results/kimi_fast_v120_load.json`](results/kimi_fast_v120_load.json),
+[`results/kimi_fast_v120_steady_state.json`](results/kimi_fast_v120_steady_state.json)):
 
 | | c1 | c2 | c4 | c8 | c16 |
 |---|---:|---:|---:|---:|---:|
