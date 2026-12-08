@@ -704,7 +704,7 @@ static void test_6rank_down_router_allgather() {
                     if (k == 0 && (r == 0 || r == 3 || r == 5)) {
                         // Exact 1-ULP + equal-score tie test across ranks 0, 3, 5!
                         float base = 2.5f + 0.01f * float(m);
-                        if (r == 3) biased = std::nextafterf(base, 3.0f);  // +1 ULP beats base!
+                        if (r == 3) biased = std::nextafterf(base, base + 1.0f);  // +1 ULP beats base!
                         else if (r == 0) biased = base;                     // id=0 beats id=300 on tie!
                         else { biased = base; gid = 300u; }
                     }
@@ -769,6 +769,9 @@ static void test_6rank_down_router_allgather() {
         for (int mode = 0; mode < 2; mode++) {
             for (int r = 0; r < 6; r++) {
                 CHECK_CUDA(cudaMemset(d_out_down[r], 0xFF, rows * 3584 * 2));
+                CHECK_CUDA(cudaMemset(d_out_b[r], 0xFF, rows * K * 4));
+                CHECK_CUDA(cudaMemset(d_out_s[r], 0xFF, rows * K * 4));
+                CHECK_CUDA(cudaMemset(d_out_g[r], 0xFF, rows * K * 4));
                 CHECK_CUDA(cudaMemset(d_out_id[r], 0xFF, rows * K * 4));
             }
             for (int r = 0; r < 6; r++) {
