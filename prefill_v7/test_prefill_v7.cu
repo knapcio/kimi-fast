@@ -15,6 +15,7 @@
 
 #include "../include/kimi_kernels.cuh"
 #include "../include/kimi_loader.h"
+#include "../comm_v5/kimi_comm_v5.h"
 #include "../kernels_v5/kda_mla_v5.cuh"
 
 #include <cuda_bf16.h>
@@ -464,6 +465,176 @@ static bool test_dense_mxfp8_v7(const kimi::LoadedLayer& l1, const kimi::LoadedL
             for (uint32_t si = 0u; si < g.num_segs; si++) { w_ref[si].free(); w_mul[si].free(); }
         }
     }
+
+    // 1d. Decode GEMV V7_LAYOUT=true 0-ULP Bit-Exact Parity + Latency (includes N%128!=0 tails, full QKV-G slice & direct_stage)
+    {
+        struct DecShape {
+            const char* name;
+            const uint8_t* w_l1;
+            const uint8_t* ws_rm;
+            uint32_t N;
+            uint32_t K;
+            bool test_bf16_k128;
+            bool test_direct_stage;
+            bool slice_from_qkvg;
+        };
+        const size_t qkv_ws = 2048ull * 7168ull;
+        const size_t qkv_ss = (2048ull * 7168ull) >> 5u;
+        DecShape dshapes[7] = {
+            {"L1 QKV-G  [8192x7168]", l1.w_qkvg,              l1.s_qkvg,              8192u, 7168u, false, false, false},
+            {"L1 QKV-G2 [2048x7168]", l1.w_qkvg + 2u*qkv_ws,  l1.s_qkvg + 2u*qkv_ss,  2048u, 7168u, false, false, true},
+            {"L1 o_proj [7168x2048]", l1.w_o,                 l1.s_o,                 7168u, 2048u, false, true,  false},
+            {"L3 kva    [ 576x7168]", l3.w_kva,               l3.s_kva,                576u, 7168u, false, true,  false},
+            {"L1 w_b    [  16x7168]", l1.w_b,                 l1.s_b,                   16u, 7168u, false, false, false},
+            {"L1 w_fb   [2048x 128]", l1.w_fb,                l1.s_fb,                2048u,  128u, true,  false, false},
+            {"L1 w_fb_t [ 200x 128]", l1.w_fb,                l1.s_fb,                 200u,  128u, true,  false, false},
+        };
+        const uint32_t dec_ms[7] = {1u, 2u, 4u, 6u, 8u, 12u, 16u};
+
+        // Repack full [8192, 7168] QKV-G once so L1 QKV-G2 truly tests slicing the fully repacked matrix!
+        kimi_v7::Mxfp8WeightV7 wv7_qkvg_full{};
+        CHECK_CUDA(wv7_qkvg_full.alloc(8192u, 7168u) ? cudaSuccess : cudaErrorUnknown);
+        CHECK_CUDA(kimi_v7::launch_repack_mxfp8_v7(l1.w_qkvg, l1.s_qkvg, wv7_qkvg_full, stream) ? cudaSuccess : cudaErrorUnknown);
+
+        // Lightweight device staging descriptor for launch_mxfp8_gemv_direct_stage parity verification
+        CommV5CtlBlock* d_ds_ctl = nullptr;
+        uint8_t*        d_ds_send = nullptr;
+        const size_t    ds_send_bytes = size_t(COMM_V5_DECODE_SLOTS + 2u) * size_t(COMM_V5_DECODE_SLOT_BYTES);
+        CHECK_CUDA(cudaMallocManaged(&d_ds_ctl, sizeof(CommV5CtlBlock)));
+        CHECK_CUDA(cudaMemset(d_ds_ctl, 0, sizeof(CommV5CtlBlock)));
+        CHECK_CUDA(cudaMalloc(&d_ds_send, ds_send_bytes));
+        CommV5DevMem comm_mem{};
+        comm_mem.decode_send  = d_ds_send;
+        comm_mem.ctl          = d_ds_ctl;
+        comm_mem.gpu_ctl      = nullptr;
+        comm_mem.active_rails = 1u;
+        comm_mem.timeout_ns   = 0ull;
+        const size_t ds_slot_off = size_t(COMM_V5_DECODE_SLOTS + 1u) * size_t(COMM_V5_DECODE_SLOT_BYTES);
+
+        for (const auto& ds : dshapes) {
+            kimi_v7::Mxfp8WeightV7 wv7{};
+            const uint8_t* w_v7_bytes = nullptr;
+            const uint8_t* s_v7_bytes = nullptr;
+            if (ds.slice_from_qkvg) {
+                w_v7_bytes = reinterpret_cast<const uint8_t*>(wv7_qkvg_full.d_w) + 2u * qkv_ws;
+                s_v7_bytes = reinterpret_cast<const uint8_t*>(wv7_qkvg_full.d_s) + 2u * qkv_ss;
+            } else {
+                CHECK_CUDA(wv7.alloc(ds.N, ds.K) ? cudaSuccess : cudaErrorUnknown);
+                CHECK_CUDA(kimi_v7::launch_repack_mxfp8_v7(ds.w_l1, ds.ws_rm, wv7, stream) ? cudaSuccess : cudaErrorUnknown);
+                w_v7_bytes = reinterpret_cast<const uint8_t*>(wv7.d_w);
+                s_v7_bytes = reinterpret_cast<const uint8_t*>(wv7.d_s);
+            }
+            uint8_t *d_w_base = nullptr, *d_s_base = nullptr;
+            const size_t sz_w = size_t(ds.N) * ds.K;
+            const size_t sz_s = size_t(ds.N) * (ds.K / 32u);
+            CHECK_CUDA(cudaMalloc(&d_w_base, sz_w));
+            CHECK_CUDA(cudaMalloc(&d_s_base, sz_s));
+            CHECK_CUDA(cudaMemcpy(d_w_base, ds.w_l1, sz_w, cudaMemcpyDefault));
+            CHECK_CUDA(cudaMemcpy(d_s_base, ds.ws_rm, sz_s, cudaMemcpyDefault));
+
+            uint64_t total_bd = 0ull, total_bd_bf16 = 0ull, total_bd_ds = 0ull;
+            float us_base_m1 = 0.0f, us_v7_m1 = 0.0f, us_base_m6 = 0.0f, us_v7_m6 = 0.0f;
+            for (uint32_t M : dec_ms) {
+                std::vector<__nv_bfloat16> h_x(size_t(M) * ds.K);
+                fill_rand_bf16(h_x, 1401u + M * 17u + ds.N, 0.5f);
+                __nv_bfloat16 *d_x = nullptr, *d_out_ref = nullptr, *d_out_v7 = nullptr;
+                uint8_t *d_xq = nullptr, *d_xs = nullptr;
+                CHECK_CUDA(cudaMalloc(&d_x, size_t(M) * ds.K * 2u));
+                CHECK_CUDA(cudaMalloc(&d_xq, size_t(M) * ds.K));
+                CHECK_CUDA(cudaMalloc(&d_xs, size_t(M) * (ds.K / 32u)));
+                CHECK_CUDA(cudaMalloc(&d_out_ref, size_t(M) * ds.N * 2u));
+                CHECK_CUDA(cudaMalloc(&d_out_v7,  size_t(M) * ds.N * 2u));
+                CHECK_CUDA(cudaMemcpy(d_x, h_x.data(), size_t(M) * ds.K * 2u, cudaMemcpyHostToDevice));
+
+                kimi::Fp8Seg seg_ref{d_w_base,   d_s_base,   d_out_ref, ds.N};
+                kimi::Fp8Seg seg_v7 {w_v7_bytes, s_v7_bytes, d_out_v7,  ds.N};
+                kimi::launch_act_quant_bf16_to_mxfp8(d_x, d_xq, d_xs, M, ds.K, nullptr, stream);
+                kimi::launch_mxfp8_gemv_multi(d_xq, d_xs, &seg_ref, 1u, ds.K, nullptr, M, nullptr, stream, false);
+                kimi::launch_mxfp8_gemv_multi(d_xq, d_xs, &seg_v7,  1u, ds.K, nullptr, M, nullptr, stream, true);
+                CHECK_CUDA(cudaStreamSynchronize(stream));
+
+                std::vector<__nv_bfloat16> h_ref(size_t(M) * ds.N), h_v7(size_t(M) * ds.N);
+                CHECK_CUDA(cudaMemcpy(h_ref.data(), d_out_ref, h_ref.size() * 2u, cudaMemcpyDeviceToHost));
+                CHECK_CUDA(cudaMemcpy(h_v7.data(),  d_out_v7,  h_v7.size()  * 2u, cudaMemcpyDeviceToHost));
+                for (size_t i = 0; i < h_ref.size(); i++) {
+                    if (memcmp(&h_ref[i], &h_v7[i], 2) != 0) total_bd++;
+                }
+
+                if (ds.test_bf16_k128 && ds.K == 128u && (M == 1u || M == 6u || M == 16u)) {
+                    kimi::launch_mxfp8_gemv_bf16_in_k128(d_x, d_w_base,   d_s_base,   d_out_ref, ds.N, nullptr, M, stream, false);
+                    kimi::launch_mxfp8_gemv_bf16_in_k128(d_x, w_v7_bytes, s_v7_bytes, d_out_v7,  ds.N, nullptr, M, stream, true);
+                    CHECK_CUDA(cudaStreamSynchronize(stream));
+                    CHECK_CUDA(cudaMemcpy(h_ref.data(), d_out_ref, h_ref.size() * 2u, cudaMemcpyDeviceToHost));
+                    CHECK_CUDA(cudaMemcpy(h_v7.data(),  d_out_v7,  h_v7.size()  * 2u, cudaMemcpyDeviceToHost));
+                    for (size_t i = 0; i < h_ref.size(); i++) {
+                        if (memcmp(&h_ref[i], &h_v7[i], 2) != 0) total_bd_bf16++;
+                    }
+                }
+
+                if (ds.test_direct_stage && (M == 1u || M == 4u || M == 6u)) {
+                    const uint32_t row_stride = ds.N + 16u;
+                    const size_t stage_elems  = size_t(M) * size_t(row_stride);
+                    const size_t stage_bytes  = stage_elems * sizeof(__nv_bfloat16);
+                    std::vector<__nv_bfloat16> h_ds_ref(stage_elems), h_ds_v7(stage_elems);
+                    CHECK_CUDA(cudaMemsetAsync(d_ds_send + ds_slot_off, 0x5A, stage_bytes, stream));
+                    kimi::launch_mxfp8_gemv_direct_stage(
+                        d_xq, d_xs, d_w_base, d_s_base, ds.N, ds.K, row_stride,
+                        &comm_mem, COMM_V5_SLOT_ATTN_AR, nullptr, M, stream, false);
+                    CHECK_CUDA(cudaStreamSynchronize(stream));
+                    CHECK_CUDA(cudaMemcpy(h_ds_ref.data(), d_ds_send + ds_slot_off, stage_bytes, cudaMemcpyDeviceToHost));
+
+                    CHECK_CUDA(cudaMemsetAsync(d_ds_send + ds_slot_off, 0x5A, stage_bytes, stream));
+                    kimi::launch_mxfp8_gemv_direct_stage(
+                        d_xq, d_xs, w_v7_bytes, s_v7_bytes, ds.N, ds.K, row_stride,
+                        &comm_mem, COMM_V5_SLOT_ATTN_AR, nullptr, M, stream, true);
+                    CHECK_CUDA(cudaStreamSynchronize(stream));
+                    CHECK_CUDA(cudaMemcpy(h_ds_v7.data(), d_ds_send + ds_slot_off, stage_bytes, cudaMemcpyDeviceToHost));
+
+                    if (d_ds_ctl->fault_flag != 0ull) total_bd_ds++;
+                    for (size_t i = 0; i < stage_elems; i++) {
+                        if (memcmp(&h_ds_ref[i], &h_ds_v7[i], 2) != 0) total_bd_ds++;
+                    }
+                    for (uint32_t r = 0; r < M; r++) {
+                        for (uint32_t c = 0; c < ds.N; c++) {
+                            if (memcmp(&h_ds_v7[size_t(r) * row_stride + c], &h_ref[size_t(r) * ds.N + c], 2) != 0) {
+                                total_bd_ds++;
+                            }
+                        }
+                    }
+                }
+
+                if (M == 1u) {
+                    us_base_m1 = bench_ms(stream, 5, 30, [&]() {
+                        kimi::launch_mxfp8_gemv_multi(d_xq, d_xs, &seg_ref, 1u, ds.K, nullptr, M, nullptr, stream, false);
+                    }) * 1000.0f;
+                    us_v7_m1 = bench_ms(stream, 5, 30, [&]() {
+                        kimi::launch_mxfp8_gemv_multi(d_xq, d_xs, &seg_v7,  1u, ds.K, nullptr, M, nullptr, stream, true);
+                    }) * 1000.0f;
+                } else if (M == 6u) {
+                    us_base_m6 = bench_ms(stream, 5, 30, [&]() {
+                        kimi::launch_mxfp8_gemv_multi(d_xq, d_xs, &seg_ref, 1u, ds.K, nullptr, M, nullptr, stream, false);
+                    }) * 1000.0f;
+                    us_v7_m6 = bench_ms(stream, 5, 30, [&]() {
+                        kimi::launch_mxfp8_gemv_multi(d_xq, d_xs, &seg_v7,  1u, ds.K, nullptr, M, nullptr, stream, true);
+                    }) * 1000.0f;
+                }
+                cudaFree(d_x); cudaFree(d_xq); cudaFree(d_xs); cudaFree(d_out_ref); cudaFree(d_out_v7);
+            }
+            printf("  [Decode V7_LAYOUT %s] bitdiff(multi=%llu, bf16_k128=%llu, direct_stage=%llu) | M=1: %.1f vs %.1f us | M=6: %.1f vs %.1f us\n",
+                   ds.name, (unsigned long long)total_bd, (unsigned long long)total_bd_bf16,
+                   (unsigned long long)total_bd_ds,
+                   us_base_m1, us_v7_m1, us_base_m6, us_v7_m6);
+            if (total_bd != 0ull || total_bd_bf16 != 0ull || total_bd_ds != 0ull) {
+                fprintf(stderr, "  [FAIL] Decode V7_LAYOUT 0-ULP parity failed on %s!\n", ds.name);
+                ok = false;
+            }
+            cudaFree(d_w_base); cudaFree(d_s_base);
+            wv7.free();
+        }
+        cudaFree(d_ds_send);
+        cudaFree(d_ds_ctl);
+        wv7_qkvg_full.free();
+    }
     return ok;
 }
 
@@ -692,6 +863,228 @@ static bool test_kda_wy_v7(const kimi::LoadedLayer& l1, cudaStream_t stream) {
         cudaFree(d_out1); cudaFree(d_out2);
         cudaFree(d_fq1); cudaFree(d_fs1); cudaFree(d_fq2); cudaFree(d_fs2);
         cudaFree(d_s1); cudaFree(d_s2);
+    }
+
+    // 2c. Lever F-1 (KIMI_PF_KDA_INTER48=1): 48-CTA 1-Wave Pure-FP32-State Parity & GB10 Speedup
+    {
+        struct Inter48EnvGuard {
+            bool had = false;
+            std::string val;
+            Inter48EnvGuard() {
+                const char* p = std::getenv("KIMI_PF_KDA_INTER48");
+                if (p) { had = true; val = p; }
+            }
+            ~Inter48EnvGuard() {
+                if (had) setenv("KIMI_PF_KDA_INTER48", val.c_str(), 1);
+                else     unsetenv("KIMI_PF_KDA_INTER48");
+            }
+        } env_guard;
+
+        unsetenv("KIMI_PF_KDA_INTER48");
+        if (!kimi_v7::kda_wy_v7_inter48_env()) {
+            fprintf(stderr, "  [FAIL] KIMI_PF_KDA_INTER48 default must be true!\n");
+            ok = false;
+        }
+
+        const uint32_t H = 16u, D = 128u;
+        const uint32_t inter48_ms[6] = {64u, 192u, 195u, 384u, 1024u, 4096u};
+        for (uint32_t M : inter48_ms) {
+            std::mt19937 rng(4800u + M);
+            std::normal_distribution<float> nd(0.0f, 0.1f);
+            std::uniform_real_distribution<float> gd(-5.0f, 0.0f);
+            std::uniform_real_distribution<float> bd(0.05f, 0.95f);
+
+            std::vector<float> h_q(size_t(M) * H * D), h_k(size_t(M) * H * D), h_v(size_t(M) * H * D), h_g(size_t(M) * H * D);
+            std::vector<float> h_b(size_t(M) * H), h_s0(size_t(H) * D * D);
+            for (size_t i = 0; i < h_q.size(); i++) {
+                h_q[i] = nd(rng); h_k[i] = nd(rng); h_v[i] = nd(rng); h_g[i] = gd(rng);
+            }
+            for (uint32_t t = 0; t < M; t++) {
+                for (uint32_t h = 0; h < H; h++) {
+                    float sq = 0.0f;
+                    for (uint32_t d = 0; d < D; d++) { float x = h_k[(size_t(t) * H + h) * D + d]; sq += x * x; }
+                    float inv = 1.0f / std::sqrt(sq + 1e-6f);
+                    for (uint32_t d = 0; d < D; d++) h_k[(size_t(t) * H + h) * D + d] *= inv;
+                    h_b[size_t(t) * H + h] = bd(rng);
+                }
+            }
+            for (auto& x : h_s0) x = nd(rng);
+
+            std::vector<float> h_s_cpu = h_s0, h_y_cpu(size_t(M) * H * D, 0.0f);
+            cpu_kda_recurrence_ref(h_q.data(), h_k.data(), h_v.data(), h_g.data(), h_b.data(),
+                                   h_s_cpu.data(), h_y_cpu.data(), M, H);
+
+            float *dq, *dk, *dv, *dg, *db, *ds0, *ds1, *dy0, *dy1;
+            CHECK_CUDA(cudaMalloc(&dq,  h_q.size() * 4));
+            CHECK_CUDA(cudaMalloc(&dk,  h_k.size() * 4));
+            CHECK_CUDA(cudaMalloc(&dv,  h_v.size() * 4));
+            CHECK_CUDA(cudaMalloc(&dg,  h_g.size() * 4));
+            CHECK_CUDA(cudaMalloc(&db,  h_b.size() * 4));
+            CHECK_CUDA(cudaMalloc(&ds0, h_s0.size() * 4));
+            CHECK_CUDA(cudaMalloc(&ds1, h_s0.size() * 4));
+            CHECK_CUDA(cudaMalloc(&dy0, h_y_cpu.size() * 4));
+            CHECK_CUDA(cudaMalloc(&dy1, h_y_cpu.size() * 4));
+            CHECK_CUDA(cudaMemcpy(dq,  h_q.data(),  h_q.size() * 4,  cudaMemcpyHostToDevice));
+            CHECK_CUDA(cudaMemcpy(dk,  h_k.data(),  h_k.size() * 4,  cudaMemcpyHostToDevice));
+            CHECK_CUDA(cudaMemcpy(dv,  h_v.data(),  h_v.size() * 4,  cudaMemcpyHostToDevice));
+            CHECK_CUDA(cudaMemcpy(dg,  h_g.data(),  h_g.size() * 4,  cudaMemcpyHostToDevice));
+            CHECK_CUDA(cudaMemcpy(db,  h_b.data(),  h_b.size() * 4,  cudaMemcpyHostToDevice));
+            CHECK_CUDA(cudaMemcpy(ds0, h_s0.data(), h_s0.size() * 4, cudaMemcpyHostToDevice));
+            CHECK_CUDA(cudaMemcpy(ds1, h_s0.data(), h_s0.size() * 4, cudaMemcpyHostToDevice));
+
+            setenv("KIMI_PF_KDA_INTER48", "0", 1);
+            bool ok0 = !kimi_v7::kda_wy_v7_inter48_env() &&
+                       kimi_v7::launch_kda_wy_recurrence_only_v7(dq, dk, dv, dg, db, ds0, dy0, M, wy_sc, stream);
+            setenv("KIMI_PF_KDA_INTER48", "1", 1);
+            bool ok1 = kimi_v7::kda_wy_v7_inter48_env() &&
+                       kimi_v7::launch_kda_wy_recurrence_only_v7(dq, dk, dv, dg, db, ds1, dy1, M, wy_sc, stream);
+            CHECK_CUDA(cudaStreamSynchronize(stream));
+
+            std::vector<float> h_y0(h_y_cpu.size()), h_y1(h_y_cpu.size()), h_s_64(h_s0.size()), h_s_48(h_s0.size());
+            CHECK_CUDA(cudaMemcpy(h_y0.data(),   dy0, h_y0.size() * 4,   cudaMemcpyDeviceToHost));
+            CHECK_CUDA(cudaMemcpy(h_y1.data(),   dy1, h_y1.size() * 4,   cudaMemcpyDeviceToHost));
+            CHECK_CUDA(cudaMemcpy(h_s_64.data(), ds0, h_s_64.size() * 4, cudaMemcpyDeviceToHost));
+            CHECK_CUDA(cudaMemcpy(h_s_48.data(), ds1, h_s_48.size() * 4, cudaMemcpyDeviceToHost));
+
+            ErrStats ey_cpu  = compare_f32(h_y_cpu.data(), h_y1.data(),   h_y_cpu.size());
+            ErrStats es_cpu  = compare_f32(h_s_cpu.data(), h_s_48.data(), h_s_cpu.size());
+            ErrStats es0_cpu = compare_f32(h_s_cpu.data(), h_s_64.data(), h_s_cpu.size());
+            ErrStats ey_64   = compare_f32(h_y0.data(),    h_y1.data(),   h_y0.size());
+            ErrStats es_64   = compare_f32(h_s_64.data(),  h_s_48.data(), h_s_64.size());
+
+            bool bench_ok0 = true, bench_ok1 = true;
+            setenv("KIMI_PF_KDA_INTER48", "0", 1);
+            float ms_64 = bench_ms(stream, 2, 10, [&]() {
+                bench_ok0 = bench_ok0 && kimi_v7::launch_kda_wy_recurrence_only_v7(dq, dk, dv, dg, db, ds0, dy0, M, wy_sc, stream);
+            });
+            setenv("KIMI_PF_KDA_INTER48", "1", 1);
+            float ms_48 = bench_ms(stream, 2, 10, [&]() {
+                bench_ok1 = bench_ok1 && kimi_v7::launch_kda_wy_recurrence_only_v7(dq, dk, dv, dg, db, ds1, dy1, M, wy_sc, stream);
+            });
+
+            printf("  [INTER48 g in [-5,0], M=%4u] 64cta=%6.3f ms vs 48cta=%6.3f ms (%.2fx, 69L save=%+.1f ms) "
+                   "| vs_CPU(Y=%.2e, S48=%.2e vs S64=%.2e) | vs_64cta(Y=%.2e, S=%.2e)\n",
+                   M, ms_64, ms_48, ms_64 / ms_48, (ms_64 - ms_48) * 69.0f,
+                   ey_cpu.rel_l2, es_cpu.rel_l2, es0_cpu.rel_l2, ey_64.rel_l2, es_64.rel_l2);
+
+            if (!ok0 || !ok1 || !bench_ok0 || !bench_ok1 ||
+                ey_cpu.nonfin || es_cpu.nonfin || ey_64.nonfin || es_64.nonfin ||
+                ey_cpu.rel_l2 > 1e-5 || es_cpu.rel_l2 > 1e-5 ||
+                ey_64.rel_l2  > 1e-5 || es_64.rel_l2  > 1e-5) {
+                fprintf(stderr, "  [FAIL] KIMI_PF_KDA_INTER48=1 parity failed at M=%u!\n", M);
+                ok = false;
+            }
+
+            cudaFree(dq); cudaFree(dk); cudaFree(dv); cudaFree(dg); cudaFree(db);
+            cudaFree(ds0); cudaFree(ds1); cudaFree(dy0); cudaFree(dy1);
+        }
+
+        // End-to-end Real Layer 1 KDA A/B timing & parity (INTER48=0 vs 1) at M=1024, 4096
+        const uint32_t e2e_ms[2] = {1024u, 4096u};
+        for (uint32_t M : e2e_ms) {
+            std::vector<__nv_bfloat16> h_q(size_t(M) * 2048u), h_k(size_t(M) * 2048u), h_v(size_t(M) * 2048u);
+            std::vector<__nv_bfloat16> h_g(size_t(M) * 2048u), h_fb(size_t(M) * 2048u), h_b(size_t(M) * 16u);
+            std::vector<__nv_bfloat16> h_chq(3 * 2048u), h_chk(3 * 2048u), h_chv(3 * 2048u);
+            std::vector<float> h_s0(16u * 128u * 128u);
+            fill_rand_bf16(h_q,  4901u + M, 0.3f);
+            fill_rand_bf16(h_k,  4902u + M, 0.3f);
+            fill_rand_bf16(h_v,  4903u + M, 0.3f);
+            fill_rand_bf16(h_g,  4904u + M, 0.5f);
+            fill_rand_bf16(h_fb, 4905u + M, 1.0f);
+            fill_rand_bf16(h_b,  4906u + M, 0.5f);
+            fill_rand_bf16(h_chq, 4907u, 0.2f);
+            fill_rand_bf16(h_chk, 4908u, 0.2f);
+            fill_rand_bf16(h_chv, 4909u, 0.2f);
+            {
+                std::mt19937 rng(4910u + M);
+                std::normal_distribution<float> nd(0.0f, 0.05f);
+                for (auto& x : h_s0) x = nd(rng);
+            }
+
+            __nv_bfloat16 *dq, *dk, *dv, *dg, *dfb, *db;
+            __nv_bfloat16 *d_chq0, *d_chk0, *d_chv0, *d_chq1, *d_chk1, *d_chv1;
+            __nv_bfloat16 *d_out0, *d_out1;
+            uint8_t *d_fq0, *d_fs0, *d_fq1, *d_fs1;
+            float *d_s0, *d_s1;
+            CHECK_CUDA(cudaMalloc(&dq,  h_q.size() * 2));
+            CHECK_CUDA(cudaMalloc(&dk,  h_k.size() * 2));
+            CHECK_CUDA(cudaMalloc(&dv,  h_v.size() * 2));
+            CHECK_CUDA(cudaMalloc(&dg,  h_g.size() * 2));
+            CHECK_CUDA(cudaMalloc(&dfb, h_fb.size() * 2));
+            CHECK_CUDA(cudaMalloc(&db,  h_b.size() * 2));
+            CHECK_CUDA(cudaMalloc(&d_chq0, h_chq.size() * 2)); CHECK_CUDA(cudaMalloc(&d_chk0, h_chk.size() * 2)); CHECK_CUDA(cudaMalloc(&d_chv0, h_chv.size() * 2));
+            CHECK_CUDA(cudaMalloc(&d_chq1, h_chq.size() * 2)); CHECK_CUDA(cudaMalloc(&d_chk1, h_chk.size() * 2)); CHECK_CUDA(cudaMalloc(&d_chv1, h_chv.size() * 2));
+            CHECK_CUDA(cudaMalloc(&d_out0, size_t(M) * 2048u * 2)); CHECK_CUDA(cudaMalloc(&d_out1, size_t(M) * 2048u * 2));
+            CHECK_CUDA(cudaMalloc(&d_fq0,  size_t(M) * 2048u));     CHECK_CUDA(cudaMalloc(&d_fs0,  size_t(M) * 64u));
+            CHECK_CUDA(cudaMalloc(&d_fq1,  size_t(M) * 2048u));     CHECK_CUDA(cudaMalloc(&d_fs1,  size_t(M) * 64u));
+            CHECK_CUDA(cudaMalloc(&d_s0,   h_s0.size() * 4));       CHECK_CUDA(cudaMalloc(&d_s1,   h_s0.size() * 4));
+
+            CHECK_CUDA(cudaMemcpy(dq, h_q.data(), h_q.size() * 2, cudaMemcpyHostToDevice));
+            CHECK_CUDA(cudaMemcpy(dk, h_k.data(), h_k.size() * 2, cudaMemcpyHostToDevice));
+            CHECK_CUDA(cudaMemcpy(dv, h_v.data(), h_v.size() * 2, cudaMemcpyHostToDevice));
+            CHECK_CUDA(cudaMemcpy(dg, h_g.data(), h_g.size() * 2, cudaMemcpyHostToDevice));
+            CHECK_CUDA(cudaMemcpy(dfb, h_fb.data(), h_fb.size() * 2, cudaMemcpyHostToDevice));
+            CHECK_CUDA(cudaMemcpy(db, h_b.data(), h_b.size() * 2, cudaMemcpyHostToDevice));
+            CHECK_CUDA(cudaMemcpy(d_chq0, h_chq.data(), h_chq.size() * 2, cudaMemcpyHostToDevice));
+            CHECK_CUDA(cudaMemcpy(d_chk0, h_chk.data(), h_chk.size() * 2, cudaMemcpyHostToDevice));
+            CHECK_CUDA(cudaMemcpy(d_chv0, h_chv.data(), h_chv.size() * 2, cudaMemcpyHostToDevice));
+            CHECK_CUDA(cudaMemcpy(d_chq1, h_chq.data(), h_chq.size() * 2, cudaMemcpyHostToDevice));
+            CHECK_CUDA(cudaMemcpy(d_chk1, h_chk.data(), h_chk.size() * 2, cudaMemcpyHostToDevice));
+            CHECK_CUDA(cudaMemcpy(d_chv1, h_chv.data(), h_chv.size() * 2, cudaMemcpyHostToDevice));
+            CHECK_CUDA(cudaMemcpy(d_s0, h_s0.data(), h_s0.size() * 4, cudaMemcpyHostToDevice));
+            CHECK_CUDA(cudaMemcpy(d_s1, h_s0.data(), h_s0.size() * 4, cudaMemcpyHostToDevice));
+
+            setenv("KIMI_PF_KDA_INTER48", "0", 1);
+            bool ok0 = kimi_v7::launch_kda_wy_prefill_v7(
+                dq, dk, dv, dg, dfb, db, l1.conv_q, l1.conv_k, l1.conv_v, l1.dt_bias, l1.a_log, l1.o_norm,
+                d_chq0, d_chk0, d_chv0, d_s0, d_out0, d_fq0, d_fs0, M, wy_sc, stream);
+            setenv("KIMI_PF_KDA_INTER48", "1", 1);
+            bool ok1 = kimi_v7::launch_kda_wy_prefill_v7(
+                dq, dk, dv, dg, dfb, db, l1.conv_q, l1.conv_k, l1.conv_v, l1.dt_bias, l1.a_log, l1.o_norm,
+                d_chq1, d_chk1, d_chv1, d_s1, d_out1, d_fq1, d_fs1, M, wy_sc, stream);
+            CHECK_CUDA(cudaStreamSynchronize(stream));
+
+            std::vector<__nv_bfloat16> h_o0(size_t(M) * 2048u), h_o1(size_t(M) * 2048u);
+            std::vector<float> h_sf0(h_s0.size()), h_sf1(h_s0.size());
+            CHECK_CUDA(cudaMemcpy(h_o0.data(), d_out0, h_o0.size() * 2, cudaMemcpyDeviceToHost));
+            CHECK_CUDA(cudaMemcpy(h_o1.data(), d_out1, h_o1.size() * 2, cudaMemcpyDeviceToHost));
+            CHECK_CUDA(cudaMemcpy(h_sf0.data(), d_s0, h_sf0.size() * 4, cudaMemcpyDeviceToHost));
+            CHECK_CUDA(cudaMemcpy(h_sf1.data(), d_s1, h_sf1.size() * 4, cudaMemcpyDeviceToHost));
+
+            ErrStats eo = compare_bf16(h_o0.data(), h_o1.data(), h_o0.size());
+            ErrStats es = compare_f32(h_sf0.data(), h_sf1.data(), h_sf0.size());
+
+            bool bench_e2e0 = true, bench_e2e1 = true;
+            setenv("KIMI_PF_KDA_INTER48", "0", 1);
+            float ms_0 = bench_ms(stream, 2, 10, [&]() {
+                bench_e2e0 = bench_e2e0 && kimi_v7::launch_kda_wy_prefill_v7(
+                    dq, dk, dv, dg, dfb, db, l1.conv_q, l1.conv_k, l1.conv_v, l1.dt_bias, l1.a_log, l1.o_norm,
+                    d_chq0, d_chk0, d_chv0, d_s0, d_out0, d_fq0, d_fs0, M, wy_sc, stream);
+            });
+            setenv("KIMI_PF_KDA_INTER48", "1", 1);
+            float ms_1 = bench_ms(stream, 2, 10, [&]() {
+                bench_e2e1 = bench_e2e1 && kimi_v7::launch_kda_wy_prefill_v7(
+                    dq, dk, dv, dg, dfb, db, l1.conv_q, l1.conv_k, l1.conv_v, l1.dt_bias, l1.a_log, l1.o_norm,
+                    d_chq1, d_chk1, d_chv1, d_s1, d_out1, d_fq1, d_fs1, M, wy_sc, stream);
+            });
+
+            printf("  [L1 Real KDA E2E INTER48 M=%4u] INTER48=0: %6.3f ms/L (69L=%5.1f ms) | INTER48=1: %6.3f ms/L (69L=%5.1f ms, %.2fx, save=%+.1f ms) "
+                   "| out_relL2=%.2e | state_relL2=%.2e\n",
+                   M, ms_0, ms_0 * 69.0f, ms_1, ms_1 * 69.0f, ms_0 / ms_1, (ms_0 - ms_1) * 69.0f,
+                   eo.rel_l2, es.rel_l2);
+
+            if (!ok0 || !ok1 || !bench_e2e0 || !bench_e2e1 || eo.nonfin || es.nonfin || es.rel_l2 > 1e-5 || eo.rel_l2 > 1e-3) {
+                fprintf(stderr, "  [FAIL] L1 Real KDA E2E INTER48=1 parity failed at M=%u!\n", M);
+                ok = false;
+            }
+
+            cudaFree(dq); cudaFree(dk); cudaFree(dv); cudaFree(dg); cudaFree(dfb); cudaFree(db);
+            cudaFree(d_chq0); cudaFree(d_chk0); cudaFree(d_chv0);
+            cudaFree(d_chq1); cudaFree(d_chk1); cudaFree(d_chv1);
+            cudaFree(d_out0); cudaFree(d_out1);
+            cudaFree(d_fq0); cudaFree(d_fs0); cudaFree(d_fq1); cudaFree(d_fs1);
+            cudaFree(d_s0); cudaFree(d_s1);
+        }
     }
 
     v5_sc.free();
@@ -2415,6 +2808,10 @@ static bool test_moe_prefill_v7(const kimi::LoadedLayer& l1, cudaStream_t stream
         EnvGuard g_2x("KIMI_PF_MOE_DOWN_2XOB");
         EnvGuard g_sb("KIMI_PF_MOE_DOWN_SMEM_BTAB");
         EnvGuard g_os("KIMI_PF_MOE_DOWN_OB_STEP");
+        EnvGuard g_pre0("KIMI_PF_MOE_PREWHT_FC1");
+        EnvGuard g_post0("KIMI_PF_MOE_POSTWHT_4PASS");
+        setenv("KIMI_PF_MOE_PREWHT_FC1", "0", 1);
+        setenv("KIMI_PF_MOE_POSTWHT_4PASS", "0", 1);
 
         const uint32_t M_chk = 2048u;
         std::vector<uint32_t> ht(size_t(M_chk) * KIMI_TOP_K);
@@ -2515,6 +2912,8 @@ static bool test_moe_prefill_v7(const kimi::LoadedLayer& l1, cudaStream_t stream
         };
         CbEnvGuard g_sm("KIMI_PF_MOE_SCATTER_MODE");
         CbEnvGuard g_os("KIMI_PF_MOE_DOWN_OB_STEP");
+        CbEnvGuard g_pre("KIMI_PF_MOE_PREWHT_FC1");
+        CbEnvGuard g_post("KIMI_PF_MOE_POSTWHT_4PASS");
 
         struct CbState {
             cudaStream_t expected_stream = nullptr;
@@ -2548,6 +2947,8 @@ static bool test_moe_prefill_v7(const kimi::LoadedLayer& l1, cudaStream_t stream
 
         setenv("KIMI_PF_MOE_SCATTER_MODE", "3", 1);
         unsetenv("KIMI_PF_MOE_DOWN_OB_STEP");
+        setenv("KIMI_PF_MOE_PREWHT_FC1", "0", 1);
+        setenv("KIMI_PF_MOE_POSTWHT_4PASS", "0", 1);
 
         const uint32_t cb_ms[2] = {2048u, 4096u};
         for (uint32_t M_cb : cb_ms) {
@@ -2637,6 +3038,352 @@ static bool test_moe_prefill_v7(const kimi::LoadedLayer& l1, cudaStream_t stream
         });
         printf("  [M=4096 Mode=%-7s] moe_v7=%.3f ms/L (92L=%.1f ms)\n",
                mode == 0 ? "Uniform" : "Skewed", ms, ms * 92.0);
+    }
+
+    // 6b. Wave F2: KIMI_PF_MOE_PREWHT_FC1 & KIMI_PF_MOE_POSTWHT_4PASS Parity, Fail-Closed & GB10 A/B
+    {
+        struct F2EnvGuard {
+            const char* name;
+            std::string old_val;
+            bool had_old = false;
+            explicit F2EnvGuard(const char* n) : name(n) {
+                if (const char* v = std::getenv(n)) { had_old = true; old_val = v; }
+            }
+            ~F2EnvGuard() {
+                if (had_old) setenv(name, old_val.c_str(), 1);
+                else         unsetenv(name);
+            }
+        };
+        F2EnvGuard g_sm("KIMI_PF_MOE_SCATTER_MODE");
+        F2EnvGuard g_pre("KIMI_PF_MOE_PREWHT_FC1");
+        F2EnvGuard g_post("KIMI_PF_MOE_POSTWHT_4PASS");
+        F2EnvGuard g_os("KIMI_PF_MOE_DOWN_OB_STEP");
+
+        // Verify defaults are ON (1)
+        unsetenv("KIMI_PF_MOE_PREWHT_FC1");
+        unsetenv("KIMI_PF_MOE_POSTWHT_4PASS");
+        if (!kimi_v7::moe_prefill_v7_prewht_fc1_env() || !kimi_v7::moe_prefill_v7_postwht_4pass_env()) {
+            fprintf(stderr, "  [FAIL] Wave F2 MoE env defaults must be true!\n");
+            ok = false;
+        }
+
+        unsetenv("KIMI_PF_MOE_SCATTER_MODE");
+        unsetenv("KIMI_PF_MOE_DOWN_OB_STEP");
+
+        // Direct sign-verifier eligibility assertion on real Layer 1 blobs (proves zero false-green fallback!)
+        kimi_v7::MoeV7SignMeta* d_sign_meta = nullptr;
+        CHECK_CUDA(cudaMalloc(&d_sign_meta, sizeof(kimi_v7::MoeV7SignMeta)));
+        kimi_v7::MoeV7SignMeta h_sign_meta{};
+        bool ok_vs = kimi_v7::launch_moe_v7_verify_signs(blobs, d_sign_meta, true, true, stream);
+        CHECK_CUDA(cudaStreamSynchronize(stream));
+        CHECK_CUDA(cudaMemcpy(&h_sign_meta, d_sign_meta, sizeof(kimi_v7::MoeV7SignMeta), cudaMemcpyDeviceToHost));
+        printf("  [WaveF2 VerifySigns L1] ok=%d sign_in_ok=%u sign_out_ok=%u max_abs_in_scale=%.4e\n",
+               ok_vs ? 1 : 0, h_sign_meta.sign_in_ok, h_sign_meta.sign_out_ok, h_sign_meta.max_abs_in_scale);
+        if (!ok_vs || h_sign_meta.sign_in_ok != 1u || h_sign_meta.sign_out_ok != 1u ||
+            !(h_sign_meta.max_abs_in_scale > 0.0f) || !std::isfinite(h_sign_meta.max_abs_in_scale)) {
+            fprintf(stderr, "  [FAIL] WaveF2 verify_signs did not certify real Layer 1 blobs!\n");
+            ok = false;
+        }
+
+        const uint32_t f2_ms[4] = {1u, 64u, 2048u, 4096u};
+        for (uint32_t M_f2 : f2_ms) {
+            std::vector<uint32_t> ht(size_t(M_f2) * KIMI_TOP_K);
+            std::vector<float> hg(size_t(M_f2) * KIMI_TOP_K);
+            for (uint32_t r = 0; r < M_f2; r++) {
+                for (uint32_t k = 0; k < KIMI_TOP_K; k++) {
+                    ht[r * 16 + k] = (k < 11u) ? ((r * 13u + k * 17u) % 200u) : ((r * 37u + k * 53u) % 896u);
+                    hg[r * 16 + k] = 0.03f + 0.005f * float(k);
+                }
+            }
+            CHECK_CUDA(cudaMemcpy(d_tids, ht.data(), ht.size() * 4, cudaMemcpyHostToDevice));
+            CHECK_CUDA(cudaMemcpy(d_tg,   hg.data(), hg.size() * 4, cudaMemcpyHostToDevice));
+
+            const size_t n = size_t(M_f2) * KIMI_ROUTED_HIDDEN;
+            std::vector<float> h_base(n), h_arm(n);
+
+            setenv("KIMI_PF_MOE_PREWHT_FC1", "0", 1);
+            setenv("KIMI_PF_MOE_POSTWHT_4PASS", "0", 1);
+            CHECK_CUDA(cudaMemsetAsync(d_out1, 0x7F, n * 4, stream));
+            bool ok_b = kimi_v7::launch_moe_prefill_v7(d_lat, d_tids, d_tg, blobs, d_out1, M_f2, sc_ext, stream, d_ext, 6500u);
+            CHECK_CUDA(cudaStreamSynchronize(stream));
+            CHECK_CUDA(cudaMemcpy(h_base.data(), d_out1, n * 4, cudaMemcpyDeviceToHost));
+
+            const struct { const char* tag; const char* pre; const char* post; const kimi_v7::MoeV7SignMeta* meta; } arms[4] = {
+                {"PREWHT_FC1=1",           "1", "0", nullptr},
+                {"POSTWHT_4PASS=1",        "0", "1", nullptr},
+                {"PRE+POST_4PASS=1",       "1", "1", nullptr},
+                {"PRE+POST_CACHED_META=1", "1", "1", d_sign_meta},
+            };
+            for (const auto& a : arms) {
+                setenv("KIMI_PF_MOE_PREWHT_FC1", a.pre, 1);
+                setenv("KIMI_PF_MOE_POSTWHT_4PASS", a.post, 1);
+                CHECK_CUDA(cudaMemsetAsync(d_out2, 0xA5, n * 4, stream));
+                bool ok_a = kimi_v7::launch_moe_prefill_v7(
+                    d_lat, d_tids, d_tg, blobs, d_out2, M_f2, sc_ext, stream, d_ext, 6500u,
+                    nullptr, -1, -1, a.meta);
+                CHECK_CUDA(cudaStreamSynchronize(stream));
+                CHECK_CUDA(cudaMemcpy(h_arm.data(), d_out2, n * 4, cudaMemcpyDeviceToHost));
+                ErrStats es = compare_f32(h_base.data(), h_arm.data(), n);
+                printf("  [WaveF2 M=%4u %-22s] ok=(%d,%d) rel_L2=%.3e max_abs=%.3e nonfin=%llu\n",
+                       M_f2, a.tag, ok_b ? 1 : 0, ok_a ? 1 : 0,
+                       es.rel_l2, es.max_abs, (unsigned long long)es.nonfin);
+                // Note: On synthetic h_lat (sigma=0.25) + hg~0.06, output RMS is ~1.13e-2, so Q14.17 (LSB=7.63e-6)
+                // alone has 7.78e-4 rel_L2 vs FP32 (matching the 2e-3 Q14.17 gate above) and sqrt(2)*7.78e-4=1.10e-3
+                // between independent Q14.17 quantizations (POSTWHT vs base), plus ~5.0e-4 (0.5 FP16 ULP) from
+                // PREWHT x_wht_f16 + mul_f16x2 -> ~1.21e-3 combined, max_abs < 8e-5.
+                if (!ok_b || !ok_a || es.nonfin != 0ull || es.rel_l2 > 2e-3 || es.max_abs > 2e-4) {
+                    fprintf(stderr, "  [FAIL] WaveF2 %s parity failed at M=%u!\n", a.tag, M_f2);
+                    ok = false;
+                }
+            }
+        }
+
+        // POSTWHT_4PASS=1 + MoeDownPassCallbacks (ob_step=8 -> exact 4 passes {(0,8),(8,8),(16,6),(22,6)}) bit-exact parity!
+        {
+            setenv("KIMI_PF_MOE_PREWHT_FC1", "1", 1);
+            setenv("KIMI_PF_MOE_POSTWHT_4PASS", "1", 1);
+            int q_mode = -1;
+            uint32_t q_step = kimi_v7::moe_prefill_v7_query_down_ob_step(4096u, &q_mode);
+            struct F2CbState {
+                uint32_t pass_calls = 0u, ob_mask = 0u;
+                bool ok = true;
+                static void on_pass(void* u, uint32_t pass, uint32_t n_passes, uint32_t ob0, uint32_t ob_cnt, cudaStream_t) {
+                    static constexpr uint32_t kExpOb0[4] = {0u, 8u, 16u, 22u};
+                    static constexpr uint32_t kExpCnt[4] = {8u, 8u,  6u,  6u};
+                    auto* s = static_cast<F2CbState*>(u);
+                    if (pass != s->pass_calls || n_passes != 4u || pass >= 4u ||
+                        ob0 != kExpOb0[pass] || ob_cnt != kExpCnt[pass] || ob0 + ob_cnt > 28u) {
+                        s->ok = false;
+                    } else {
+                        for (uint32_t b = ob0; b < ob0 + ob_cnt; b++) {
+                            if (b < 32u) {
+                                if (s->ob_mask & (1u << b)) s->ok = false;
+                                s->ob_mask |= (1u << b);
+                            }
+                        }
+                    }
+                    s->pass_calls++;
+                }
+            } st{};
+            kimi_v7::MoeDownPassCallbacks cb{};
+            cb.on_pass_done     = &F2CbState::on_pass;
+            cb.user             = &st;
+            cb.ob_step_override = q_step;
+            const size_t n = size_t(4096u) * KIMI_ROUTED_HIDDEN;
+            CHECK_CUDA(cudaMemsetAsync(d_out1, 0x7F, n * 4, stream));
+            CHECK_CUDA(cudaMemsetAsync(d_out2, 0xA5, n * 4, stream));
+            bool ok_nc = kimi_v7::launch_moe_prefill_v7(d_lat, d_tids, d_tg, blobs, d_out1, 4096u, sc_ext, stream, d_ext, 6500u, nullptr);
+            bool ok_cb = kimi_v7::launch_moe_prefill_v7(d_lat, d_tids, d_tg, blobs, d_out2, 4096u, sc_ext, stream, d_ext, 6500u, &cb);
+            CHECK_CUDA(cudaStreamSynchronize(stream));
+            std::vector<float> h1(n), h2(n);
+            CHECK_CUDA(cudaMemcpy(h1.data(), d_out1, n * 4, cudaMemcpyDeviceToHost));
+            CHECK_CUDA(cudaMemcpy(h2.data(), d_out2, n * 4, cudaMemcpyDeviceToHost));
+            const int cmp = std::memcmp(h1.data(), h2.data(), n * 4);
+            const bool full_cov = (st.ob_mask == ((1u << 28u) - 1u));
+            printf("  [WaveF2 4PassCallbacks M=4096] mode=%d ob_step=%u passes=%u full_cov=%d bitdiff=%s\n",
+                   q_mode, q_step, st.pass_calls, full_cov ? 1 : 0, cmp == 0 ? "0" : "NONZERO");
+            if (q_mode != 3 || q_step != 8u || !ok_nc || !ok_cb || !st.ok ||
+                st.pass_calls != 4u || !full_cov || cmp != 0) {
+                fprintf(stderr, "  [FAIL] WaveF2 4-pass callback parity failed!\n");
+                ok = false;
+            }
+        }
+
+        // Fail-closed sign-mismatch tests: 3 independent perturbations on finite nonzero scale halfwords
+        // (gate_su, up_su, down_sv) — each must reject ONLY its corresponding arm and fall back bit-identically!
+        {
+            const uint32_t M_fc = 256u;
+            const size_t total_blob_bytes = size_t(KIMI_EXPERTS) * size_t(KIMI_EXPERT_STRIDE_BYTES);
+            uint8_t* d_bad_blobs = nullptr;
+            kimi_v7::MoeV7SignMeta* d_bad_meta = nullptr;
+            CHECK_CUDA(cudaMalloc(&d_bad_blobs, total_blob_bytes));
+            CHECK_CUDA(cudaMalloc(&d_bad_meta, sizeof(kimi_v7::MoeV7SignMeta)));
+
+            const size_t sc_off_tbl[3] = {
+                0u,                                                    // SC_GATE_SU
+                3584u + 512u,                                          // SC_UP_SU
+                3584u + 512u + 3584u + 512u + 512u                     // SC_DOWN_SV
+            };
+            const char* sc_names[3]    = {"gate_su", "up_su", "down_sv"};
+            const bool  is_out_tbl[3]  = {false, false, true};
+
+            const size_t n = size_t(M_fc) * KIMI_ROUTED_HIDDEN;
+            std::vector<float> h1(n), h2(n);
+            std::vector<uint16_t> h_sc_row(3584u);
+
+            for (int ti = 0; ti < 3; ti++) {
+                CHECK_CUDA(cudaMemcpy(d_bad_blobs, blobs, total_blob_bytes, cudaMemcpyDefault));
+                // Locate first finite non-zero halfword at channel c in [1..127] (block 0) of expert 7 (or any expert)
+                size_t flip_byte_off = 0u;
+                uint16_t orig_val = 0u;
+                bool found_nz = false;
+                for (uint32_t e = 7u; e < KIMI_EXPERTS && !found_nz; e++) {
+                    const size_t sc_base = size_t(e) * size_t(KIMI_EXPERT_STRIDE_BYTES)
+                                         + size_t(3u * KIMI_EXPERT_CODES_BYTES)
+                                         + sc_off_tbl[ti] * sizeof(uint16_t);
+                    CHECK_CUDA(cudaMemcpy(h_sc_row.data(), d_bad_blobs + sc_base, 3584u * sizeof(uint16_t), cudaMemcpyDeviceToHost));
+                    for (uint32_t c = 1u; c < 3584u; c++) {
+                        if ((c & 127u) == 0u) continue;
+                        const uint16_t mag = h_sc_row[c] & 0x7FFFu;
+                        if (mag > 0u && mag < 0x7C00u) {
+                            flip_byte_off = sc_base + size_t(c) * sizeof(uint16_t);
+                            orig_val      = h_sc_row[c];
+                            found_nz      = true;
+                            break;
+                        }
+                    }
+                }
+                const uint16_t flipped = static_cast<uint16_t>(orig_val ^ 0x8000u);
+                if (found_nz) {
+                    CHECK_CUDA(cudaMemcpy(d_bad_blobs + flip_byte_off, &flipped, 2, cudaMemcpyHostToDevice));
+                }
+
+                bool ok_vbad = kimi_v7::launch_moe_v7_verify_signs(d_bad_blobs, d_bad_meta, true, true, stream);
+                CHECK_CUDA(cudaStreamSynchronize(stream));
+                kimi_v7::MoeV7SignMeta h_bad{};
+                CHECK_CUDA(cudaMemcpy(&h_bad, d_bad_meta, sizeof(kimi_v7::MoeV7SignMeta), cudaMemcpyDeviceToHost));
+
+                const uint32_t exp_in  = is_out_tbl[ti] ? 1u : 0u;
+                const uint32_t exp_out = is_out_tbl[ti] ? 0u : 1u;
+
+                CHECK_CUDA(cudaMemsetAsync(d_out1, 0x7F, n * 4, stream));
+                bool ok_fb0 = kimi_v7::launch_moe_prefill_v7(
+                    d_lat, d_tids, d_tg, d_bad_blobs, d_out1, M_fc, sc_ext, stream, d_ext, 6500u, nullptr, 0, 0);
+                CHECK_CUDA(cudaMemsetAsync(d_out2, 0xA5, n * 4, stream));
+                bool ok_fb1 = kimi_v7::launch_moe_prefill_v7(
+                    d_lat, d_tids, d_tg, d_bad_blobs, d_out2, M_fc, sc_ext, stream, d_ext, 6500u, nullptr,
+                    is_out_tbl[ti] ? 0 : 1, is_out_tbl[ti] ? 1 : 0);
+                CHECK_CUDA(cudaStreamSynchronize(stream));
+                CHECK_CUDA(cudaMemcpy(h1.data(), d_out1, n * 4, cudaMemcpyDeviceToHost));
+                CHECK_CUDA(cudaMemcpy(h2.data(), d_out2, n * 4, cudaMemcpyDeviceToHost));
+                const int cmp = std::memcmp(h1.data(), h2.data(), n * 4);
+                printf("  [WaveF2 Fail-Closed %-7s M=%u] found_nz=%d ok=(%d,%d,%d) sign=(%u,%u) bitdiff=%s\n",
+                       sc_names[ti], M_fc, found_nz ? 1 : 0, ok_vbad ? 1 : 0, ok_fb0 ? 1 : 0, ok_fb1 ? 1 : 0,
+                       h_bad.sign_in_ok, h_bad.sign_out_ok, cmp == 0 ? "0" : "NONZERO");
+                if (!found_nz || !ok_vbad || !ok_fb0 || !ok_fb1 ||
+                    h_bad.sign_in_ok != exp_in || h_bad.sign_out_ok != exp_out || cmp != 0) {
+                    fprintf(stderr, "  [FAIL] WaveF2 independent %s fail-closed fallback mismatch!\n", sc_names[ti]);
+                    ok = false;
+                }
+            }
+            cudaFree(d_bad_meta);
+            cudaFree(d_bad_blobs);
+        }
+
+        // P0-1 Runtime Overflow Fail-Closed Test: feed h_lat with 8192.0f BF16 aligned to sign_in_mask
+        // (WHT128 DC = 8192*sqrt(128) = 92,681.9 > 65504 FP16 max) -> PREWHT_FC1=1 must fall back bit-identically with 0 nonfin!
+        {
+            const uint32_t M_ovf = 16u;
+            const size_t n_ovf = size_t(M_ovf) * KIMI_ROUTED_HIDDEN;
+            std::vector<__nv_bfloat16> h_lat_ovf(n_ovf, __float2bfloat16_rn(0.0f));
+            for (uint32_t r = 0; r < M_ovf; r++) {
+                for (uint32_t c = 0; c < 128u; c++) {
+                    const bool neg = ((h_sign_meta.sign_in_mask[c >> 5u] >> (c & 31u)) & 1u) != 0u;
+                    h_lat_ovf[size_t(r) * KIMI_ROUTED_HIDDEN + c] = __float2bfloat16_rn(neg ? -8192.0f : 8192.0f);
+                }
+            }
+            __nv_bfloat16* d_lat_ovf = nullptr;
+            CHECK_CUDA(cudaMalloc(&d_lat_ovf, n_ovf * sizeof(__nv_bfloat16)));
+            CHECK_CUDA(cudaMemcpy(d_lat_ovf, h_lat_ovf.data(), n_ovf * sizeof(__nv_bfloat16), cudaMemcpyHostToDevice));
+
+            CHECK_CUDA(cudaMemsetAsync(d_out1, 0x7F, n_ovf * sizeof(float), stream));
+            bool ok_o0 = kimi_v7::launch_moe_prefill_v7(
+                d_lat_ovf, d_tids, d_tg, blobs, d_out1, M_ovf, sc_ext, stream, d_ext, 6500u, nullptr, 0, 0, nullptr);
+            CHECK_CUDA(cudaMemsetAsync(d_out2, 0xA5, n_ovf * sizeof(float), stream));
+            bool ok_o1 = kimi_v7::launch_moe_prefill_v7(
+                d_lat_ovf, d_tids, d_tg, blobs, d_out2, M_ovf, sc_ext, stream, d_ext, 6500u, nullptr, 1, 0, d_sign_meta);
+            CHECK_CUDA(cudaStreamSynchronize(stream));
+
+            std::vector<float> h1(n_ovf), h2(n_ovf);
+            CHECK_CUDA(cudaMemcpy(h1.data(), d_out1, n_ovf * sizeof(float), cudaMemcpyDeviceToHost));
+            CHECK_CUDA(cudaMemcpy(h2.data(), d_out2, n_ovf * sizeof(float), cudaMemcpyDeviceToHost));
+            kimi_v7::MoeV7SignMeta h_meta_after{};
+            CHECK_CUDA(cudaMemcpy(&h_meta_after, d_sign_meta, sizeof(kimi_v7::MoeV7SignMeta), cudaMemcpyDeviceToHost));
+
+            ErrStats es = compare_f32(h1.data(), h2.data(), n_ovf);
+            const int cmp = std::memcmp(h1.data(), h2.data(), n_ovf * sizeof(float));
+            printf("  [WaveF2 P0-1 PreWHT Overflow M=%u] ok=(%d,%d) nonfin=%llu bitdiff=%s cached_ok=%u\n",
+                   M_ovf, ok_o0 ? 1 : 0, ok_o1 ? 1 : 0, (unsigned long long)es.nonfin,
+                   cmp == 0 ? "0" : "NONZERO", h_meta_after.sign_in_ok);
+            if (!ok_o0 || !ok_o1 || es.nonfin != 0ull || cmp != 0 || h_meta_after.sign_in_ok != 1u) {
+                fprintf(stderr, "  [FAIL] WaveF2 P0-1 PreWHT overflow fail-closed test failed!\n");
+                ok = false;
+            }
+            cudaFree(d_lat_ovf);
+        }
+
+        // P0-2 Pre-WHT Impulse > 1023 Fail-Closed Test: feed large tg = 5000.0f across 4 passes ->
+        // POSTWHT_4PASS=1 must detect pre-WHT > Q14_17_MAX_PER_EXPERT, wipe & fall back cleanly (NOT clip by ~50%)!
+        {
+            const uint32_t M_imp = 64u;
+            const size_t n_imp = size_t(M_imp) * KIMI_ROUTED_HIDDEN;
+            std::vector<float> h_tg_imp(size_t(M_imp) * KIMI_TOP_K, 5000.0f);
+            float* d_tg_imp = nullptr;
+            CHECK_CUDA(cudaMalloc(&d_tg_imp, h_tg_imp.size() * sizeof(float)));
+            CHECK_CUDA(cudaMemcpy(d_tg_imp, h_tg_imp.data(), h_tg_imp.size() * sizeof(float), cudaMemcpyHostToDevice));
+
+            kimi_v7::MoeDownPassCallbacks cb_imp{};
+            cb_imp.ob_step_override = 8u;  // force 4-pass {8,8,6,6} schedule to exercise multi-pass fail-closed wipe
+
+            CHECK_CUDA(cudaMemsetAsync(d_out1, 0x7F, n_imp * sizeof(float), stream));
+            bool ok_p0 = kimi_v7::launch_moe_prefill_v7(
+                d_lat, d_tids, d_tg_imp, blobs, d_out1, M_imp, sc_ext, stream, d_ext, 6500u, nullptr, 0, 0, nullptr);
+            CHECK_CUDA(cudaMemsetAsync(d_out2, 0xA5, n_imp * sizeof(float), stream));
+            bool ok_p1 = kimi_v7::launch_moe_prefill_v7(
+                d_lat, d_tids, d_tg_imp, blobs, d_out2, M_imp, sc_ext, stream, d_ext, 6500u, &cb_imp, 0, 1, d_sign_meta);
+            CHECK_CUDA(cudaStreamSynchronize(stream));
+
+            std::vector<float> h1(n_imp), h2(n_imp);
+            CHECK_CUDA(cudaMemcpy(h1.data(), d_out1, n_imp * sizeof(float), cudaMemcpyDeviceToHost));
+            CHECK_CUDA(cudaMemcpy(h2.data(), d_out2, n_imp * sizeof(float), cudaMemcpyDeviceToHost));
+            kimi_v7::MoeV7SignMeta h_meta_after{};
+            CHECK_CUDA(cudaMemcpy(&h_meta_after, d_sign_meta, sizeof(kimi_v7::MoeV7SignMeta), cudaMemcpyDeviceToHost));
+
+            ErrStats es = compare_f32(h1.data(), h2.data(), n_imp);
+            printf("  [WaveF2 P0-2 PostWHT Impulse>1023 M=%u] ok=(%d,%d) rel_L2=%.3e max_abs=%.3e nonfin=%llu cached_ok=%u\n",
+                   M_imp, ok_p0 ? 1 : 0, ok_p1 ? 1 : 0, es.rel_l2, es.max_abs,
+                   (unsigned long long)es.nonfin, h_meta_after.sign_out_ok);
+            if (!ok_p0 || !ok_p1 || es.nonfin != 0ull || es.rel_l2 > 1e-4 || h_meta_after.sign_out_ok != 1u) {
+                fprintf(stderr, "  [FAIL] WaveF2 P0-2 PostWHT pre-WHT impulse fail-closed test failed!\n");
+                ok = false;
+            }
+            cudaFree(d_tg_imp);
+        }
+
+        // Live GB10 M=4096 Uniform & Skewed A/B timing
+        for (int mode = 0; mode < 2; mode++) {
+            std::vector<uint32_t> ht(size_t(MAX_M) * KIMI_TOP_K);
+            std::vector<float> hg(size_t(MAX_M) * KIMI_TOP_K);
+            for (uint32_t r = 0; r < MAX_M; r++) {
+                for (uint32_t k = 0; k < KIMI_TOP_K; k++) {
+                    ht[r * 16 + k] = (mode == 0) ? ((r * 37u + k * 53u) % 896u)
+                                                 : ((k < 11u) ? ((r * 13u + k * 17u) % 200u) : ((r * 37u + k * 53u) % 896u));
+                    hg[r * 16 + k] = 0.03f + 0.005f * float(k);
+                }
+            }
+            CHECK_CUDA(cudaMemcpy(d_tids, ht.data(), ht.size() * 4, cudaMemcpyHostToDevice));
+            CHECK_CUDA(cudaMemcpy(d_tg,   hg.data(), hg.size() * 4, cudaMemcpyHostToDevice));
+            auto run_arm = [&](const char* pre, const char* post) -> float {
+                setenv("KIMI_PF_MOE_PREWHT_FC1", pre, 1);
+                setenv("KIMI_PF_MOE_POSTWHT_4PASS", post, 1);
+                return bench_ms(stream, 2, 6, [&]() {
+                    kimi_v7::launch_moe_prefill_v7(
+                        d_lat, d_tids, d_tg, blobs, d_out1, MAX_M, sc_ext, stream, d_ext, 6500u,
+                        nullptr, -1, -1, d_sign_meta);
+                });
+            };
+            const float ms_00 = run_arm("0", "0");
+            const float ms_10 = run_arm("1", "0");
+            const float ms_01 = run_arm("0", "1");
+            const float ms_11 = run_arm("1", "1");
+            printf("  [WaveF2 Bench M=4096 %-7s] base=%.3f | PREWHT=%.3f (-%.0fms/92L) | POST4P=%.3f (-%.0fms/92L) | BOTH=%.3f (-%.0fms/92L, %.2fx)\n",
+                   mode == 0 ? "Uniform" : "Skewed",
+                   ms_00, ms_10, (ms_00 - ms_10) * 92.0f,
+                   ms_01, (ms_00 - ms_01) * 92.0f,
+                   ms_11, (ms_00 - ms_11) * 92.0f,
+                   ms_00 / ms_11);
+        }
+        cudaFree(d_sign_meta);
     }
 
     sc_ext.free(); sc_std.free();

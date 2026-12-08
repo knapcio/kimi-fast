@@ -118,7 +118,7 @@ struct StartupDigest {
     uint32_t batch_spec_cfg;
 };
 static_assert(sizeof(StartupDigest) == 136u, "StartupDigest wire size must remain 136 bytes");
-static constexpr uint64_t KIMI_V8_DIGEST_MAGIC  = 0x4B494D4956383039ull;  // "KIMIV809" (wire handshake)
+static constexpr uint64_t KIMI_V8_DIGEST_MAGIC  = 0x4B494D4956383130ull;  // "KIMIV810" (wire handshake)
 static constexpr uint64_t KIMI_V8_NVME_FP_MAGIC = 0x4B494D4956383037ull;  // "KIMIV807" (persistent L2 cache compat)
 
 // Lazily allocated chunked-prefill workspace (supports req_m=256 ~85 MiB or 1024 ~330 MiB, reused across prompts!)
@@ -562,6 +562,11 @@ struct KimiEngine {
     bool has_pending_tree_commit = false;
     bool used_pack_v6 = false;
     bool use_prefill_v7 = false;
+    bool opt_boot_repack_v7 = false;
+    bool opt_kda_inter48 = false;
+    bool opt_moe_prewht_fc1 = false;
+    bool opt_moe_postwht_4pass = false;
+    bool weights_v7_repacked = false;
     bool debug_bcast_tree = false;
 
     // Modular Optimization Toggles (all env-overridable for strict 1-lever A/B gating!)

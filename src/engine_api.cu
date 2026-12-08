@@ -435,6 +435,10 @@ KimiFastStatus kimi_fast_init(const KimiFastConfig* cfg, KimiFastHandle** out_ha
         if (const char* ep7 = std::getenv("KIMI_FAST_PREFILL_V7"); ep7 && ep7[0] == '0') {
             eng->use_prefill_v7 = false;
         }
+        eng->opt_boot_repack_v7    = kimi::engine_env_flag("KIMI_FAST_BOOT_REPACK_V7", false);
+        eng->opt_kda_inter48       = kimi_v7::kda_wy_v7_inter48_env();
+        eng->opt_moe_prewht_fc1    = kimi_v7::moe_prefill_v7_prewht_fc1_env();
+        eng->opt_moe_postwht_4pass = kimi_v7::moe_prefill_v7_postwht_4pass_env();
 #endif
         eng->opt_spec_dyn_m   = kimi::engine_env_flag("KIMI_FAST_SPEC_DYN_M", true);
         eng->opt_spec_adaptive = kimi::engine_env_flag("KIMI_FAST_SPEC_ADAPTIVE", true);
@@ -554,6 +558,304 @@ KimiFastStatus kimi_fast_init(const KimiFastConfig* cfg, KimiFastHandle** out_ha
                 return KIMI_FAST_ERR_IO;
             }
         }
+
+#ifdef KIMI_HAS_PREFILL_V7
+        // 2b. Optional zero-RAM boot-time in-place repack of LoadedLayer dense MXFP8 weights to v7 layout
+        //     (excludes w_lm_head and dspark.* — prefill never GEMMs them).
+        if (eng->opt_boot_repack_v7 && eng->use_prefill_v7 && !eng->layers.empty()) {
+            struct RepackItem {
+                uint8_t* w;
+                uint8_t* s;
+                uint32_t N;
+                uint32_t K;
+                uint32_t layer_idx;
+            };
+            struct ByteInterval {
+                uintptr_t start;
+                uintptr_t end;
+            };
+            std::vector<RepackItem> items;
+            items.reserve(eng->layers.size() * 10u);
+            auto add_item = [&](uint32_t lidx, uint8_t* w, uint8_t* s, uint32_t N, uint32_t K) {
+                if (w || s) items.push_back({w, s, N, K, lidx});
+            };
+            for (uint32_t l = 0u; l < eng->num_layers && l < eng->layers.size(); l++) {
+                auto& L = eng->layers[l];
+                add_item(l, L.w_o, L.s_o, KIMI_HIDDEN, 2048u);
+                if (!L.is_mla) {
+                    add_item(l, L.w_qkvg, L.s_qkvg, 8192u, KIMI_HIDDEN);
+                    add_item(l, L.w_fa,   L.s_fa,   128u,  KIMI_HIDDEN);
+                    add_item(l, L.w_fb,   L.s_fb,   2048u, 128u);
+                    add_item(l, L.w_b,    L.s_b,    16u,   KIMI_HIDDEN);
+                } else {
+                    add_item(l, L.w_qa,  L.s_qa,  1536u, KIMI_HIDDEN);
+                    add_item(l, L.w_qb,  L.s_qb,  3072u, 1536u);
+                    add_item(l, L.w_kva, L.s_kva, 576u,  KIMI_HIDDEN);
+                    add_item(l, L.w_g,   L.s_g,   2048u, KIMI_HIDDEN);
+                    if (L.w_idx_wq || L.s_idx_wq) add_item(l, L.w_idx_wq, L.s_idx_wq, 4096u, 1536u);
+                    if (L.w_idx_wk || L.s_idx_wk) add_item(l, L.w_idx_wk, L.s_idx_wk, 128u,  KIMI_HIDDEN);
+                    if (L.w_idx_w  || L.s_idx_w)  add_item(l, L.w_idx_w,  L.s_idx_w,  32u,   KIMI_HIDDEN);
+                }
+                if (L.is_dense_ffn) {
+                    add_item(l, L.w_dense_gate, L.s_dense_gate, 5632u,       KIMI_HIDDEN);
+                    add_item(l, L.w_dense_up,   L.s_dense_up,   5632u,       KIMI_HIDDEN);
+                    add_item(l, L.w_dense_down, L.s_dense_down, KIMI_HIDDEN, 5632u);
+                } else {
+                    add_item(l, L.w_down_proj, L.s_down_proj, L.down_count, KIMI_HIDDEN);
+                    add_item(l, L.w_up_proj,   L.s_up_proj,   L.up_count,   KIMI_ROUTED_HIDDEN);
+                }
+            }
+
+            constexpr size_t REPACK_TMP_BYTES = 64ull << 20;
+            constexpr uintptr_t kMaxAddr = ~uintptr_t(0);
+            bool preflight_ok = !items.empty();
+            std::vector<ByteInterval> intervals;
+            intervals.reserve(eng->layers.size() * 36u + 64u);
+            auto add_interval = [&](const void* ptr, size_t nbytes) -> bool {
+                if (!ptr) return true;
+                if (nbytes == 0u) return false;
+                const uintptr_t s = reinterpret_cast<uintptr_t>(ptr);
+                if (s > kMaxAddr - nbytes) return false;
+                intervals.push_back({s, s + nbytes});
+                return true;
+            };
+            auto check_buf_containment = [&](const kimi::HostNumaBuf& buf, const void* ptr, size_t nbytes) -> bool {
+                if (!buf.ptr || buf.bytes == 0u || !ptr) return true;
+                const uintptr_t bs = reinterpret_cast<uintptr_t>(buf.ptr);
+                if (bs > kMaxAddr - buf.bytes) return false;
+                const uintptr_t be = bs + buf.bytes;
+                const uintptr_t ps = reinterpret_cast<uintptr_t>(ptr);
+                if (ps > kMaxAddr - nbytes) return false;
+                const uintptr_t pe = ps + nbytes;
+                if (ps >= bs && ps < be && pe > be) return false;
+                return true;
+            };
+
+            // 1. Validate every candidate repacked dense MXFP8 tensor and record its [start, end) byte intervals.
+            for (const auto& it : items) {
+                if (!it.w || !it.s || it.N == 0u || it.K == 0u ||
+                    (it.N & 7u) != 0u || (it.K & 63u) != 0u ||
+                    ((reinterpret_cast<uintptr_t>(it.w) & 15u) != 0u) ||
+                    ((reinterpret_cast<uintptr_t>(it.s) & 15u) != 0u)) {
+                    preflight_ok = false;
+                    break;
+                }
+                const uint64_t w_bytes64 = uint64_t(it.N) * uint64_t(it.K);
+                if (w_bytes64 == 0ull || w_bytes64 > uint64_t(REPACK_TMP_BYTES)) {
+                    preflight_ok = false;
+                    break;
+                }
+                const size_t w_bytes = static_cast<size_t>(w_bytes64);
+                const size_t w_al    = (w_bytes + 255ull) & ~255ull;
+                const size_t s_bytes = w_bytes >> 5u;
+                if (w_al > REPACK_TMP_BYTES || s_bytes > (REPACK_TMP_BYTES - w_al) ||
+                    (w_bytes + s_bytes) > REPACK_TMP_BYTES) {
+                    preflight_ok = false;
+                    break;
+                }
+                const auto& L = eng->layers[it.layer_idx];
+                if (!check_buf_containment(L.dense_buf, it.w, w_bytes) ||
+                    !check_buf_containment(L.dense_buf, it.s, s_bytes) ||
+                    !add_interval(it.w, w_bytes) ||
+                    !add_interval(it.s, s_bytes)) {
+                    preflight_ok = false;
+                    break;
+                }
+            }
+
+            // 2. Record EVERY excluded / non-repacked live tensor across all layers and global weights.
+            if (preflight_ok) {
+                constexpr size_t SH_CODES_B  = 8ull * 56ull * 4096ull;
+                constexpr size_t SH_SCALES_B = (7168ull + 1024ull + 7168ull + 1024ull + 1024ull + 7168ull) * sizeof(__half);
+                for (size_t l = 0u; l < eng->layers.size() && preflight_ok; l++) {
+                    const auto& L = eng->layers[l];
+                    preflight_ok = preflight_ok
+                        && add_interval(L.attn_res_norm, size_t(KIMI_HIDDEN) * sizeof(__nv_bfloat16))
+                        && add_interval(L.attn_res_proj, size_t(KIMI_HIDDEN) * sizeof(__nv_bfloat16))
+                        && add_interval(L.input_ln,      size_t(KIMI_HIDDEN) * sizeof(__nv_bfloat16))
+                        && add_interval(L.mlp_res_norm,  size_t(KIMI_HIDDEN) * sizeof(__nv_bfloat16))
+                        && add_interval(L.mlp_res_proj,  size_t(KIMI_HIDDEN) * sizeof(__nv_bfloat16))
+                        && add_interval(L.post_attn_ln,  size_t(KIMI_HIDDEN) * sizeof(__nv_bfloat16));
+                    if (!L.is_mla) {
+                        preflight_ok = preflight_ok
+                            && add_interval(L.conv_q,  2048ull * 4ull * sizeof(__nv_bfloat16))
+                            && add_interval(L.conv_k,  2048ull * 4ull * sizeof(__nv_bfloat16))
+                            && add_interval(L.conv_v,  2048ull * 4ull * sizeof(__nv_bfloat16))
+                            && add_interval(L.dt_bias, 2048ull * sizeof(float))
+                            && add_interval(L.a_log,   16ull * sizeof(float))
+                            && add_interval(L.o_norm,  128ull * sizeof(__nv_bfloat16));
+                    } else {
+                        const size_t wuk_rows = size_t(L.wuk_stride_rows ? L.wuk_stride_rows : 256u);
+                        preflight_ok = preflight_ok
+                            && add_interval(L.q_norm,      1536ull * sizeof(__nv_bfloat16))
+                            && add_interval(L.kv_norm,     512ull * sizeof(__nv_bfloat16))
+                            && add_interval(L.w_kvb,       4096ull * 512ull)
+                            && add_interval(L.s_kvb,       4096ull * (512ull / 32ull))
+                            && add_interval(L.kv_b_bf16,   16ull * wuk_rows * 512ull * sizeof(__nv_bfloat16))
+                            && add_interval(L.wuv_packed,  16ull * 256ull * 128ull * sizeof(__nv_bfloat162))
+                            && add_interval(L.idx_knorm_w, 128ull * sizeof(__nv_bfloat16))
+                            && add_interval(L.idx_knorm_b, 128ull * sizeof(__nv_bfloat16));
+                    }
+                    if (!L.is_dense_ffn) {
+                        const size_t moe_bytes = L.moe_tp6_buf.bytes
+                            ? L.moe_tp6_buf.bytes
+                            : (size_t(KIMI_EXPERTS) * KIMI_EXPERT_STRIDE_BYTES);
+                        preflight_ok = preflight_ok
+                            && add_interval(L.w_router,       size_t(L.router_count) * KIMI_HIDDEN * sizeof(__nv_bfloat16))
+                            && add_interval(L.router_bias,    size_t(L.router_count) * sizeof(float))
+                            && add_interval(L.routed_norm,    size_t(KIMI_ROUTED_HIDDEN) * sizeof(__nv_bfloat16))
+                            && add_interval(L.moe_tp6_buf.ptr, moe_bytes)
+                            && add_interval(L.shared_gate_k2, SH_CODES_B)
+                            && add_interval(L.shared_up_k2,   SH_CODES_B)
+                            && add_interval(L.shared_down_k2, SH_CODES_B)
+                            && add_interval(L.shared_scales,  SH_SCALES_B);
+                    }
+                }
+
+                // Global vocab / final-norm weights (never repacked)
+                const size_t emb_bytes = eng->embed_buf.bytes
+                    ? eng->embed_buf.bytes
+                    : (size_t(KIMI_VOCAB) * KIMI_HIDDEN * sizeof(__nv_bfloat16));
+                preflight_ok = preflight_ok
+                    && add_interval(eng->embed_buf.ptr, emb_bytes)
+                    && add_interval(eng->w_lm_head,    size_t(eng->vocab_count) * KIMI_HIDDEN)
+                    && add_interval(eng->s_lm_head,    size_t(eng->vocab_count) * (KIMI_HIDDEN / 32u))
+                    && add_interval(eng->final_norm,   size_t(KIMI_HIDDEN) * sizeof(__nv_bfloat16))
+                    && add_interval(eng->out_res_norm, size_t(KIMI_HIDDEN) * sizeof(__nv_bfloat16))
+                    && add_interval(eng->out_res_proj, size_t(KIMI_HIDDEN) * sizeof(__nv_bfloat16));
+
+                // DSpark weights (if already loaded, e.g. via pack_v6; never repacked)
+                if (preflight_ok && (eng->dspark.loaded || eng->dspark.buf.ptr != nullptr || eng->dspark.w_fc != nullptr)) {
+                    if (eng->dspark.buf.ptr != nullptr && eng->dspark.buf.bytes > 0u) {
+                        preflight_ok = preflight_ok && add_interval(eng->dspark.buf.ptr, eng->dspark.buf.bytes);
+                    } else {
+                        const auto& ds = eng->dspark;
+                        const size_t q_dim  = size_t(ds.local_q_heads) * 64ull;
+                        const size_t kv_dim = size_t(ds.local_kv_heads) * 64ull;
+                        const size_t inter  = size_t(ds.local_inter);
+                        preflight_ok = preflight_ok
+                            && add_interval(ds.w_fc,        7168ull * 35840ull)
+                            && add_interval(ds.s_fc,        7168ull * (35840ull / 32ull))
+                            && add_interval(ds.hidden_norm, 7168ull * sizeof(__nv_bfloat16))
+                            && add_interval(ds.final_norm,  7168ull * sizeof(__nv_bfloat16))
+                            && add_interval(ds.conf_w,      7680ull * sizeof(__nv_bfloat16))
+                            && add_interval(ds.conf_b,      1ull * sizeof(__nv_bfloat16))
+                            && add_interval(ds.markov_w1,   size_t(KIMI_VOCAB) * 512ull * sizeof(__nv_bfloat16))
+                            && add_interval(ds.markov_w2,   size_t(KIMI_VOCAB) * 512ull * sizeof(__nv_bfloat16));
+                        for (uint32_t di = 0u; di < 5u && preflight_ok; di++) {
+                            const auto& dl = ds.layers[di];
+                            preflight_ok = preflight_ok
+                                && add_interval(dl.input_ln, 7168ull * sizeof(__nv_bfloat16))
+                                && add_interval(dl.post_ln,  7168ull * sizeof(__nv_bfloat16))
+                                && add_interval(dl.q_norm,   64ull * sizeof(__nv_bfloat16))
+                                && add_interval(dl.k_norm,   64ull * sizeof(__nv_bfloat16))
+                                && add_interval(dl.w_q,      q_dim * 7168ull)
+                                && add_interval(dl.s_q,      q_dim * (7168ull / 32ull))
+                                && add_interval(dl.w_k,      kv_dim * 7168ull)
+                                && add_interval(dl.s_k,      kv_dim * (7168ull / 32ull))
+                                && add_interval(dl.w_v,      kv_dim * 7168ull)
+                                && add_interval(dl.s_v,      kv_dim * (7168ull / 32ull))
+                                && add_interval(dl.w_o,      7168ull * q_dim)
+                                && add_interval(dl.s_o,      7168ull * (q_dim / 32ull))
+                                && add_interval(dl.w_gate,   inter * 7168ull)
+                                && add_interval(dl.s_gate,   inter * (7168ull / 32ull))
+                                && add_interval(dl.w_up,     inter * 7168ull)
+                                && add_interval(dl.s_up,     inter * (7168ull / 32ull))
+                                && add_interval(dl.w_down,   7168ull * inter)
+                                && add_interval(dl.s_down,   7168ull * (inter / 32ull));
+                        }
+                    }
+                }
+            }
+
+            // 3. Sort all live byte intervals and verify strict non-overlap before mutating ANY tensor.
+            if (preflight_ok) {
+                std::sort(intervals.begin(), intervals.end(),
+                          [](const ByteInterval& a, const ByteInterval& b) {
+                              return (a.start != b.start) ? (a.start < b.start) : (a.end < b.end);
+                          });
+                for (size_t i = 0u; i + 1u < intervals.size(); i++) {
+                    if (intervals[i].end > intervals[i + 1u].start) {
+                        std::fprintf(stderr,
+                                     "[kimi_fast r%u] WARNING: KIMI_FAST_BOOT_REPACK_V7 interval overlap detected "
+                                     "[0x%llx, 0x%llx) vs [0x%llx, 0x%llx); keeping L1-tiled weights\n",
+                                     cfg->rank,
+                                     (unsigned long long)intervals[i].start,
+                                     (unsigned long long)intervals[i].end,
+                                     (unsigned long long)intervals[i + 1u].start,
+                                     (unsigned long long)intervals[i + 1u].end);
+                        preflight_ok = false;
+                        break;
+                    }
+                }
+            }
+
+            void* tmp_buf = nullptr;
+            if (preflight_ok) {
+                cudaError_t ce = cudaMalloc(&tmp_buf, REPACK_TMP_BYTES);
+                if (ce != cudaSuccess) {
+                    (void)cudaGetLastError();  // clear sticky CUDA runtime error state
+                    tmp_buf = nullptr;
+                    if (ce == cudaErrorMemoryAllocation) {
+                        std::fprintf(stderr,
+                                     "[kimi_fast r%u] WARNING: KIMI_FAST_BOOT_REPACK_V7 staging alloc (64 MiB) OOM; keeping L1-tiled weights\n",
+                                     cfg->rank);
+                        preflight_ok = false;
+                    } else {
+                        std::fprintf(stderr,
+                                     "[kimi_fast r%u] ERROR: KIMI_FAST_BOOT_REPACK_V7 staging cudaMalloc fatal error: %s\n",
+                                     cfg->rank, cudaGetErrorString(ce));
+                        delete eng;
+                        return KIMI_FAST_ERR_CUDA;
+                    }
+                }
+            }
+            if (!preflight_ok) {
+                std::fprintf(stderr,
+                             "[kimi_fast r%u] WARNING: KIMI_FAST_BOOT_REPACK_V7 preflight failed; keeping L1-tiled weights\n",
+                             cfg->rank);
+                eng->weights_v7_repacked = false;
+            } else {
+                auto t_rp0 = std::chrono::steady_clock::now();
+                uint8_t* tmp_u8 = static_cast<uint8_t*>(tmp_buf);
+                size_t total_bytes = 0u;
+                bool repack_ok = true;
+                for (const auto& it : items) {
+                    const size_t w_bytes = size_t(it.N) * size_t(it.K);
+                    const size_t w_al    = (w_bytes + 255ull) & ~255ull;
+                    const size_t s_bytes = w_bytes >> 5u;
+                    kimi_v7::Mxfp8WeightV7 tmp_wv7{};
+                    tmp_wv7.N   = it.N;
+                    tmp_wv7.K   = it.K;
+                    tmp_wv7.d_w = reinterpret_cast<uint2*>(tmp_u8);
+                    tmp_wv7.d_s = reinterpret_cast<uint16_t*>(tmp_u8 + w_al);
+                    if (!kimi_v7::launch_repack_mxfp8_v7(it.w, it.s, tmp_wv7, eng->stream_main) ||
+                        cudaMemcpyAsync(it.w, tmp_wv7.d_w, w_bytes, cudaMemcpyDefault, eng->stream_main) != cudaSuccess ||
+                        cudaMemcpyAsync(it.s, tmp_wv7.d_s, s_bytes, cudaMemcpyDefault, eng->stream_main) != cudaSuccess) {
+                        repack_ok = false;
+                        break;
+                    }
+                    total_bytes += w_bytes + s_bytes;
+                }
+                if (repack_ok && cudaStreamSynchronize(eng->stream_main) != cudaSuccess) {
+                    repack_ok = false;
+                }
+                cudaFree(tmp_buf);
+                if (!repack_ok) {
+                    std::fprintf(stderr, "[kimi_fast r%u] ERROR: KIMI_FAST_BOOT_REPACK_V7 failed during repack\n",
+                                 cfg->rank);
+                    delete eng;
+                    return KIMI_FAST_ERR_CUDA;
+                }
+                eng->weights_v7_repacked = true;
+                double rp_ms = std::chrono::duration<double, std::milli>(
+                    std::chrono::steady_clock::now() - t_rp0).count();
+                std::fprintf(stderr,
+                             "[kimi_fast r%u] Boot in-place v7 MXFP8 repack OK: %zu matrices (%.2f GiB) in %.1f ms (0 B steady-state RAM)\n",
+                             cfg->rank, items.size(), double(total_bytes) / double(1ull << 30), rp_ms);
+            }
+        }
+#endif
 
         // Load MXFP8 DSpark from KIMI_FAST_DSPARK
         if (cfg->enable_dspark && !eng->has_dspark_loaded()) {
@@ -690,6 +992,11 @@ KimiFastStatus kimi_fast_init(const KimiFastConfig* cfg, KimiFastHandle** out_ha
                     if (kimi_prefill_v7::pf_sh_w_batch4_env()) {
                         est_pf_v7_extra += 4ull << 20;
                     }
+                    const bool opt_sharded_pf_2stage_est = kimi::engine_env_flag("KIMI_FAST_SHARDED_PF_2STAGE", true);
+                    if (eng->rdma_enabled && opt_sharded_pf_2stage_est && kimi_prefill_v7::pf_2stage_s1_overlap_env()) {
+                        const uint32_t est_dsa_slab = ((std::min<uint32_t>(1024u, eng->pf_v7_chunk_m) + 63u) / 64u) * 64u;
+                        est_pf_v7_extra += uint64_t(est_dsa_slab) * KIMI_IDX_KEEP * sizeof(float);
+                    }
                 }
 #endif
                 const uint64_t est_pf_v7   = eng->use_prefill_v7
@@ -788,7 +1095,7 @@ KimiFastStatus kimi_fast_init(const KimiFastConfig* cfg, KimiFastHandle** out_ha
                 0.0f, kimi::engine_env_f32("KIMI_FAST_DSPARK_2PASS_C0", 0.45f)));
             uint32_t dspark_2pass_c0_bits = 0u;
             std::memcpy(&dspark_2pass_c0_bits, &dspark_2pass_c0, sizeof(uint32_t));
-            local_d.magic                 = kimi::KIMI_V8_DIGEST_MAGIC;  // "KIMIV809"
+            local_d.magic                 = kimi::KIMI_V8_DIGEST_MAGIC;  // "KIMIV810"
             local_d.world_size            = cfg->world_size;
             local_d.num_layers            = eng->num_layers;
             local_d.tp6_sharded_moe_dense = eng->tp6_sharded_moe_dense ? 1u : 0u;
@@ -842,9 +1149,9 @@ KimiFastStatus kimi_fast_init(const KimiFastConfig* cfg, KimiFastHandle** out_ha
             const bool     opt_pf_mla_hgrp16          = kimi::engine_env_flag("KIMI_PF_MLA_HGRP16", true);
             const bool     opt_pf_mla_absorbed_sparse = kimi::engine_env_flag("KIMI_PF_MLA_ABSORBED_SPARSE", true);
             const bool     opt_comm_v5_pf_wait_1cta   = kimi::engine_env_flag("KIMI_COMM_V5_PF_WAIT_1CTA", false);
-            const bool     opt_pf_2stage_s1_overlap   = kimi::engine_env_flag("KIMI_PF_2STAGE_S1_OVERLAP", false);
+            const bool     opt_pf_2stage_s1_overlap   = kimi::engine_env_flag("KIMI_PF_2STAGE_S1_OVERLAP", true);
 #ifdef KIMI_HAS_PREFILL_V7
-            const bool     opt_pf_moe_rs_overlap      = kimi_prefill_v7::pf_moe_rs_overlap_env();
+            const bool     opt_pf_moe_rs_overlap      = kimi_prefill_v7::pf_moe_rs_overlap_env(eng->opt_moe_postwht_4pass);
 #else
             const bool     opt_pf_moe_rs_overlap      = false;
 #endif
@@ -880,15 +1187,20 @@ KimiFastStatus kimi_fast_init(const KimiFastConfig* cfg, KimiFastHandle** out_ha
                 (opt_comm_v5_pf_wait_1cta   ? (1u << 29) : 0u) |
                 (opt_pf_2stage_s1_overlap   ? (1u << 30) : 0u) |
                 (opt_pf_moe_rs_overlap      ? (1u << 31u) : 0u);
-            // Pack Wave H continuous-batching levers into unused bits 1..10 of sched_ready (masked out of fp_d).
-            const bool opt_batch_dspark_graph = kimi::engine_env_flag("KIMI_FAST_BATCH_DSPARK_GRAPH", false);
-            local_d.sched_ready           = ((eng->sched != nullptr)      ? (1u << 0) : 0u) |
-                                            (eng->opt_batch_fast30        ? (1u << 1) : 0u) |
-                                            (eng->opt_batch_opt_budget    ? (1u << 2) : 0u) |
-                                            (eng->opt_batch_shkv_seqdedup ? (1u << 3) : 0u) |
-                                            (opt_batch_dspark_graph       ? (1u << 4) : 0u) |
+            // Pack Wave H (bits 1..10) + Wave F (bits 11..14) levers into sched_ready.
+            // Bits 1..11 are 0-ULP and masked out of fp_d; bits 12..14 alter arithmetic and are retained in fp_d!
+            const bool opt_batch_dspark_graph    = kimi::engine_env_flag("KIMI_FAST_BATCH_DSPARK_GRAPH", false);
+            local_d.sched_ready           = ((eng->sched != nullptr)      ? (1u << 0)  : 0u) |
+                                            (eng->opt_batch_fast30        ? (1u << 1)  : 0u) |
+                                            (eng->opt_batch_opt_budget    ? (1u << 2)  : 0u) |
+                                            (eng->opt_batch_shkv_seqdedup ? (1u << 3)  : 0u) |
+                                            (opt_batch_dspark_graph       ? (1u << 4)  : 0u) |
                                             ((eng->batch_c2_k & 0x7u) << 5u) |
-                                            ((eng->batch_c4_k & 0x7u) << 8u);
+                                            ((eng->batch_c4_k & 0x7u) << 8u) |
+                                            (eng->weights_v7_repacked     ? (1u << 11) : 0u) |
+                                            (eng->opt_kda_inter48         ? (1u << 12) : 0u) |
+                                            (eng->opt_moe_prewht_fc1      ? (1u << 13) : 0u) |
+                                            (eng->opt_moe_postwht_4pass   ? (1u << 14) : 0u);
             local_d.max_concurrency       = eng->max_concurrency;
 #ifdef KIMI_HAS_PREFILL_V7
             const uint32_t opt_pf_sh_tmp_mla_cap   = kimi_prefill_v7::pf_sh_tmp_mla_cap_env();
@@ -1053,18 +1365,18 @@ KimiFastStatus kimi_fast_init(const KimiFastConfig* cfg, KimiFastHandle** out_ha
         // 4b. Opt-in L2 NVMe Prefix-Tree Block Cache (zero dirs created and zero overhead unless env var is set)
         if (nvme_dir_set && eng->sched != nullptr) {
             // Mask off 0-ULP scheduling-only knobs (concurrent-prefill + Wave D HGRP16 / WAIT_1CTA /
-            // S1_OVERLAP / 2STAGE_MIN_KV + Wave E1-A/B MOE_RS_OVERLAP / MOE_DOWN_OB_STEP / SH_W_BATCH4)
-            // and keep persistent cache magic at KIMIV807 so upgrades & 0-ULP toggles preserve on-disk
-            // L2 NVMe cache. Retain bit 28 (KIMI_PF_MLA_ABSORBED_SPARSE) and sharded_kv bits 18..28
-            // (SH_TMP_MLA_CAP, encoded as (cap - 81920) >> 8 so default 262144 stays distinct from
-            // legacy 81920) because they can alter attention kernel dispatch / BF16 associativity.
-            // Full unmasked local_d is checked across ranks in KIMIV809.
+            // S1_OVERLAP / 2STAGE_MIN_KV + Wave E1-A/B MOE_RS_OVERLAP / MOE_DOWN_OB_STEP / SH_W_BATCH4 +
+            // Wave F bit 11 BOOT_REPACK_V7) and keep persistent cache magic at KIMIV807 so upgrades &
+            // 0-ULP toggles preserve on-disk L2 NVMe cache. Retain bit 28 (KIMI_PF_MLA_ABSORBED_SPARSE),
+            // sharded_kv bits 18..28 (SH_TMP_MLA_CAP), and sched_ready bits 12..14 (KIMI_PF_KDA_INTER48,
+            // KIMI_PF_MOE_PREWHT_FC1, KIMI_PF_MOE_POSTWHT_4PASS) because they can alter arithmetic/state.
+            // Full unmasked local_d is checked across ranks in KIMIV810.
             kimi::StartupDigest fp_d = local_d;
             fp_d.magic          = kimi::KIMI_V8_NVME_FP_MAGIC;
             fp_d.use_prefill_v7 &= ~((1u << 26u) | (1u << 27u) | (1u << 29u) | (1u << 30u) | (1u << 31u));
             fp_d.spec_dyn_m     &= 1u;
             fp_d.sharded_kv     &= (1u | (0x7FFu << 18u));
-            fp_d.sched_ready    &= 1u;
+            fp_d.sched_ready    &= (1u | (1u << 12u) | (1u << 13u) | (1u << 14u));
             if (eng->opt_batch_opt_budget && eng->opt_kda_slots == 0u &&
                 eng->num_layers >= 64u && eng->opt_inplace_kda_batch && eng->sched != nullptr) {
                 fp_d.kda_slab_slots = std::max<uint32_t>(eng->max_concurrency + 6u, 22u);

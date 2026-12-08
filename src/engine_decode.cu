@@ -160,13 +160,13 @@ void KimiEngine::record_pass(cudaStream_t st, uint32_t max_m, uint32_t max_group
                 {L.w_fa,                           L.s_fa,                           fa_out,                  128u},
                 {L.w_b,                            L.s_b,                            b_out,                   16u},
             };
-            launch_mxfp8_gemv_multi(norm_fp8, norm_sc, segs, 6u, KIMI_HIDDEN, d_state, max_m, nullptr, st);
+            launch_mxfp8_gemv_multi(norm_fp8, norm_sc, segs, 6u, KIMI_HIDDEN, d_state, max_m, nullptr, st, weights_v7_repacked);
             if (opt_kda_fb_bf16_fuse) {
-                launch_mxfp8_gemv_bf16_in_k128(fa_out, L.w_fb, L.s_fb, fb_out, 2048u, d_state, max_m, st);
+                launch_mxfp8_gemv_bf16_in_k128(fa_out, L.w_fb, L.s_fb, fb_out, 2048u, d_state, max_m, st, weights_v7_repacked);
             } else {
                 launch_act_quant_bf16_to_mxfp8(fa_out, fa_fp8, fa_sc, max_m, 128u, d_state, st);
                 Fp8Seg fb_seg = {L.w_fb, L.s_fb, fb_out, 2048u};
-                launch_mxfp8_gemv_multi(fa_fp8, fa_sc, &fb_seg, 1u, 128u, d_state, max_m, nullptr, st);
+                launch_mxfp8_gemv_multi(fa_fp8, fa_sc, &fb_seg, 1u, 128u, d_state, max_m, nullptr, st, weights_v7_repacked);
             }
             { cudaEvent_t e_nxt = mk(st); ad(e_cur, e_nxt, ProfileAcc::B_KDA_DENSE); e_cur = e_nxt; }
 
@@ -199,10 +199,10 @@ void KimiEngine::record_pass(cudaStream_t st, uint32_t max_m, uint32_t max_group
                 {L.w_idx_wk, L.s_idx_wk, dsa_k_out,   128u},
             };
             uint32_t n_in = (L.w_idx_wk != nullptr) ? 4u : 3u;
-            launch_mxfp8_gemv_multi(norm_fp8, norm_sc, mla_in_segs, n_in, KIMI_HIDDEN, d_state, max_m, nullptr, st);
+            launch_mxfp8_gemv_multi(norm_fp8, norm_sc, mla_in_segs, n_in, KIMI_HIDDEN, d_state, max_m, nullptr, st, weights_v7_repacked);
             launch_rms_norm_quant(mla_qa_out, L.q_norm, nullptr, mla_qr_fp8, mla_qr_sc, 1536u, d_state, max_m, st);
             Fp8Seg qb_seg = {L.w_qb, L.s_qb, mla_qb_out, 3072u};
-            launch_mxfp8_gemv_multi(mla_qr_fp8, mla_qr_sc, &qb_seg, 1u, 1536u, d_state, max_m, nullptr, st);
+            launch_mxfp8_gemv_multi(mla_qr_fp8, mla_qr_sc, &qb_seg, 1u, 1536u, d_state, max_m, nullptr, st, weights_v7_repacked);
             { cudaEvent_t e_nxt = mk(st); ad(e_cur, e_nxt, ProfileAcc::B_MLA_DENSE); e_cur = e_nxt; }
 
             launch_mla_absorb_q(mla_qb_out, L.kv_b_bf16, mla_q_nope, mla_q_rope, d_state, max_m, st, L.wuk_stride_rows);
@@ -234,10 +234,10 @@ void KimiEngine::record_pass(cudaStream_t st, uint32_t max_m, uint32_t max_group
         const bool use_direct_o = (opt_dec_direct_stage && rdma_enabled);
         if (use_direct_o) {
             launch_mxfp8_gemv_direct_stage(attn_fp8, attn_sc, L.w_o, L.s_o, KIMI_HIDDEN, 2048u,
-                                           KIMI_HIDDEN, &comm_mem, COMM_V5_SLOT_ATTN_AR, d_state, max_m, st);
+                                           KIMI_HIDDEN, &comm_mem, COMM_V5_SLOT_ATTN_AR, d_state, max_m, st, weights_v7_repacked);
         } else {
             Fp8Seg oseg = {L.w_o, L.s_o, proj_out, KIMI_HIDDEN};
-            launch_mxfp8_gemv_multi(attn_fp8, attn_sc, &oseg, 1u, 2048u, d_state, max_m, nullptr, st);
+            launch_mxfp8_gemv_multi(attn_fp8, attn_sc, &oseg, 1u, 2048u, d_state, max_m, nullptr, st, weights_v7_repacked);
         }
         { cudaEvent_t e_nxt = mk(st); ad(e_cur, e_nxt, ProfileAcc::B_O_PROJ); e_cur = e_nxt; }
         if (rdma_enabled) {
@@ -278,10 +278,10 @@ void KimiEngine::record_pass(cudaStream_t st, uint32_t max_m, uint32_t max_group
                 {L.w_dense_gate, L.s_dense_gate, dense_gate, 5632u},
                 {L.w_dense_up,   L.s_dense_up,   dense_up,   5632u},
             };
-            launch_mxfp8_gemv_multi(norm_fp8, norm_sc, ffn_segs, 2u, KIMI_HIDDEN, d_state, max_m, nullptr, st);
+            launch_mxfp8_gemv_multi(norm_fp8, norm_sc, ffn_segs, 2u, KIMI_HIDDEN, d_state, max_m, nullptr, st, weights_v7_repacked);
             launch_situ_quant(dense_gate, dense_up, dense_fp8, dense_sc, 5632u, d_state, max_m, st);
             Fp8Seg dn_seg = {L.w_dense_down, L.s_dense_down, proj_out, KIMI_HIDDEN};
-            launch_mxfp8_gemv_multi(dense_fp8, dense_sc, &dn_seg, 1u, 5632u, d_state, max_m, nullptr, st);
+            launch_mxfp8_gemv_multi(dense_fp8, dense_sc, &dn_seg, 1u, 5632u, d_state, max_m, nullptr, st, weights_v7_repacked);
             { cudaEvent_t e_nxt = mk(st); ad(e_cur, e_nxt, ProfileAcc::B_DENSE_FFN); e_cur = e_nxt; }
             if (rdma_enabled) {
                 if (opt_ar_res) {
@@ -319,10 +319,10 @@ void KimiEngine::record_pass(cudaStream_t st, uint32_t max_m, uint32_t max_group
                     if (use_direct_dp) {
                         launch_mxfp8_gemv_direct_stage(norm_fp8, norm_sc, L.w_down_proj, L.s_down_proj,
                                                        L.down_count, KIMI_HIDDEN, dp_row_b >> 1u,
-                                                       &comm_mem, COMM_V5_SLOT_DOWN_ROUTER_AG, d_state, max_m, st);
+                                                       &comm_mem, COMM_V5_SLOT_DOWN_ROUTER_AG, d_state, max_m, st, weights_v7_repacked);
                     } else {
                         Fp8Seg dp_seg = {L.w_down_proj, L.s_down_proj, down_lat_local, L.down_count};
-                        launch_mxfp8_gemv_multi(norm_fp8, norm_sc, &dp_seg, 1u, KIMI_HIDDEN, d_state, max_m, nullptr, st);
+                        launch_mxfp8_gemv_multi(norm_fp8, norm_sc, &dp_seg, 1u, KIMI_HIDDEN, d_state, max_m, nullptr, st, weights_v7_repacked);
                     }
                     cudaStreamWaitEvent(st, ev_join, 0);
                 } else {
@@ -332,10 +332,10 @@ void KimiEngine::record_pass(cudaStream_t st, uint32_t max_m, uint32_t max_group
                     if (use_direct_dp) {
                         launch_mxfp8_gemv_direct_stage(norm_fp8, norm_sc, L.w_down_proj, L.s_down_proj,
                                                        L.down_count, KIMI_HIDDEN, dp_row_b >> 1u,
-                                                       &comm_mem, COMM_V5_SLOT_DOWN_ROUTER_AG, d_state, max_m, st);
+                                                       &comm_mem, COMM_V5_SLOT_DOWN_ROUTER_AG, d_state, max_m, st, weights_v7_repacked);
                     } else {
                         Fp8Seg dp_seg = {L.w_down_proj, L.s_down_proj, down_lat_local, L.down_count};
-                        launch_mxfp8_gemv_multi(norm_fp8, norm_sc, &dp_seg, 1u, KIMI_HIDDEN, d_state, max_m, nullptr, st);
+                        launch_mxfp8_gemv_multi(norm_fp8, norm_sc, &dp_seg, 1u, KIMI_HIDDEN, d_state, max_m, nullptr, st, weights_v7_repacked);
                     }
                 }
                 { cudaEvent_t e_nxt = mk(st); ad(e_cur, e_nxt, ProfileAcc::B_RTR_DOWN); e_cur = e_nxt; }
@@ -352,7 +352,7 @@ void KimiEngine::record_pass(cudaStream_t st, uint32_t max_m, uint32_t max_group
                 launch_router_bf16_topk16(norm_bf16, L.w_router, L.router_bias,
                                           topk_ids, topk_gates, router_scr, d_state, max_m, st);
                 Fp8Seg dp_seg = {L.w_down_proj, L.s_down_proj, down_lat, KIMI_ROUTED_HIDDEN};
-                launch_mxfp8_gemv_multi(norm_fp8, norm_sc, &dp_seg, 1u, KIMI_HIDDEN, d_state, max_m, nullptr, st);
+                launch_mxfp8_gemv_multi(norm_fp8, norm_sc, &dp_seg, 1u, KIMI_HIDDEN, d_state, max_m, nullptr, st, weights_v7_repacked);
                 { cudaEvent_t e_nxt = mk(st); ad(e_cur, e_nxt, ProfileAcc::B_RTR_DOWN); e_cur = e_nxt; }
             }
 
@@ -418,7 +418,7 @@ void KimiEngine::record_pass(cudaStream_t st, uint32_t max_m, uint32_t max_group
                     launch_routed_norm_quant(ms_pack_ar_f32, L.routed_norm, routed_fp8, routed_sc, d_state, max_m, st);
                 }
                 Fp8Seg up_seg = {L.w_up_proj, L.s_up_proj, up_local, L.up_count};
-                launch_mxfp8_gemv_multi(routed_fp8, routed_sc, &up_seg, 1u, KIMI_ROUTED_HIDDEN, d_state, max_m, nullptr, st);
+                launch_mxfp8_gemv_multi(routed_fp8, routed_sc, &up_seg, 1u, KIMI_ROUTED_HIDDEN, d_state, max_m, nullptr, st, weights_v7_repacked);
                 { cudaEvent_t e_nxt = mk(st); ad(e_cur, e_nxt, ProfileAcc::B_UP_PROJ); e_cur = e_nxt; }
                 // Join shared_col_reduce_f32 right before c_up (owner_fuse_mode=2 via split_shared=4)
                 cudaStreamWaitEvent(st, ev_join, 0);
@@ -450,7 +450,7 @@ void KimiEngine::record_pass(cudaStream_t st, uint32_t max_m, uint32_t max_group
 
                 if (tp6_sharded_moe_dense) {
                     Fp8Seg up_seg = {L.w_up_proj, L.s_up_proj, up_local, L.up_count};
-                    launch_mxfp8_gemv_multi(routed_fp8, routed_sc, &up_seg, 1u, KIMI_ROUTED_HIDDEN, d_state, max_m, nullptr, st);
+                    launch_mxfp8_gemv_multi(routed_fp8, routed_sc, &up_seg, 1u, KIMI_ROUTED_HIDDEN, d_state, max_m, nullptr, st, weights_v7_repacked);
                     { cudaEvent_t e_nxt = mk(st); ad(e_cur, e_nxt, ProfileAcc::B_UP_PROJ); e_cur = e_nxt; }
                     launch_comm_v5_up_allgather_add_residual_f32_pf(
                         comm_mem, up_local, L.up_count, ms_full, prefix_ptr, d_state, max_m,
@@ -459,7 +459,7 @@ void KimiEngine::record_pass(cudaStream_t st, uint32_t max_m, uint32_t max_group
                     { cudaEvent_t e_nxt = mk(st); ad(e_cur, e_nxt, ProfileAcc::B_COMM_UP); e_cur = e_nxt; }
                 } else {
                     Fp8Seg up_seg = {L.w_up_proj, L.s_up_proj, proj_out, KIMI_HIDDEN};
-                    launch_mxfp8_gemv_multi(routed_fp8, routed_sc, &up_seg, 1u, KIMI_ROUTED_HIDDEN, d_state, max_m, nullptr, st);
+                    launch_mxfp8_gemv_multi(routed_fp8, routed_sc, &up_seg, 1u, KIMI_ROUTED_HIDDEN, d_state, max_m, nullptr, st, weights_v7_repacked);
                     { cudaEvent_t e_nxt = mk(st); ad(e_cur, e_nxt, ProfileAcc::B_UP_PROJ); e_cur = e_nxt; }
                     launch_add_routed_shared_residual_f32(prefix_ptr, proj_out, ms_full, d_state, max_m, st);
                     { cudaEvent_t e_nxt = mk(st); ad(e_cur, e_nxt, ProfileAcc::B_OTHER); e_cur = e_nxt; }
@@ -999,13 +999,13 @@ KimiFastStatus KimiEngine::run_dynamic_ctx_v6_pass(const KimiStepState& eff_stat
                 {L.w_fa,                           L.s_fa,                           fa_out,                  128u},
                 {L.w_b,                            L.s_b,                            b_out,                   16u},
             };
-            launch_mxfp8_gemv_multi(norm_fp8, norm_sc, segs, 6u, KIMI_HIDDEN, d_state, M, nullptr, st);
+            launch_mxfp8_gemv_multi(norm_fp8, norm_sc, segs, 6u, KIMI_HIDDEN, d_state, M, nullptr, st, weights_v7_repacked);
             if (opt_kda_fb_bf16_fuse) {
-                launch_mxfp8_gemv_bf16_in_k128(fa_out, L.w_fb, L.s_fb, fb_out, 2048u, d_state, M, st);
+                launch_mxfp8_gemv_bf16_in_k128(fa_out, L.w_fb, L.s_fb, fb_out, 2048u, d_state, M, st, weights_v7_repacked);
             } else {
                 launch_act_quant_bf16_to_mxfp8(fa_out, fa_fp8, fa_sc, M, 128u, d_state, st);
                 Fp8Seg fb_seg = {L.w_fb, L.s_fb, fb_out, 2048u};
-                launch_mxfp8_gemv_multi(fa_fp8, fa_sc, &fb_seg, 1u, 128u, d_state, M, nullptr, st);
+                launch_mxfp8_gemv_multi(fa_fp8, fa_sc, &fb_seg, 1u, 128u, d_state, M, nullptr, st, weights_v7_repacked);
             }
 
             __nv_bfloat16* ch = conv_hist[kda_idx];
@@ -1025,16 +1025,16 @@ KimiFastStatus KimiEngine::run_dynamic_ctx_v6_pass(const KimiStepState& eff_stat
                 {L.w_idx_wk, L.s_idx_wk, dsa_k_out,   128u},
                 {L.w_idx_w,  L.s_idx_w,  dsa_w_out,   32u},
             };
-            launch_mxfp8_gemv_multi(norm_fp8, norm_sc, mla_in, 4u, KIMI_HIDDEN, d_state, M, nullptr, st);
+            launch_mxfp8_gemv_multi(norm_fp8, norm_sc, mla_in, 4u, KIMI_HIDDEN, d_state, M, nullptr, st, weights_v7_repacked);
             if (L.w_idx_w) {
-                launch_mxfp8_gemv_multi(norm_fp8, norm_sc, &mla_in[4], 1u, KIMI_HIDDEN, d_state, M, nullptr, st);
+                launch_mxfp8_gemv_multi(norm_fp8, norm_sc, &mla_in[4], 1u, KIMI_HIDDEN, d_state, M, nullptr, st, weights_v7_repacked);
             }
             launch_rms_norm_quant(mla_qa_out, L.q_norm, nullptr, mla_qr_fp8, mla_qr_sc, 1536u, d_state, M, st);
             Fp8Seg q_segs[2] = {
                 {L.w_qb,     L.s_qb,     mla_qb_out, 3072u},
                 {L.w_idx_wq, L.s_idx_wq, dsa_q_out,  4096u},
             };
-            launch_mxfp8_gemv_multi(mla_qr_fp8, mla_qr_sc, q_segs, L.w_idx_wq ? 2u : 1u, 1536u, d_state, M, nullptr, st);
+            launch_mxfp8_gemv_multi(mla_qr_fp8, mla_qr_sc, q_segs, L.w_idx_wq ? 2u : 1u, 1536u, d_state, M, nullptr, st, weights_v7_repacked);
             launch_mla_absorb_q(mla_qb_out, L.kv_b_bf16, mla_q_nope, mla_q_rope, d_state, M, st, L.wuk_stride_rows);
 
             // Stage speculative MLA KV + DSA keys into ctx_v6 pool!
@@ -1069,10 +1069,10 @@ KimiFastStatus KimiEngine::run_dynamic_ctx_v6_pass(const KimiStepState& eff_stat
         const bool use_direct_o = (opt_dec_direct_stage && rdma_enabled);
         if (use_direct_o) {
             launch_mxfp8_gemv_direct_stage(attn_fp8, attn_sc, L.w_o, L.s_o, KIMI_HIDDEN, 2048u,
-                                           KIMI_HIDDEN, &comm_mem, COMM_V5_SLOT_ATTN_AR, d_state, M, st);
+                                           KIMI_HIDDEN, &comm_mem, COMM_V5_SLOT_ATTN_AR, d_state, M, st, weights_v7_repacked);
         } else {
             Fp8Seg oseg = {L.w_o, L.s_o, proj_out, KIMI_HIDDEN};
-            launch_mxfp8_gemv_multi(attn_fp8, attn_sc, &oseg, 1u, 2048u, d_state, M, nullptr, st);
+            launch_mxfp8_gemv_multi(attn_fp8, attn_sc, &oseg, 1u, 2048u, d_state, M, nullptr, st, weights_v7_repacked);
         }
         if (rdma_enabled) {
             const void* pf_next = L.is_dense_ffn
@@ -1108,10 +1108,10 @@ KimiFastStatus KimiEngine::run_dynamic_ctx_v6_pass(const KimiStepState& eff_stat
                 {L.w_dense_gate, L.s_dense_gate, dense_gate, 5632u},
                 {L.w_dense_up,   L.s_dense_up,   dense_up,   5632u},
             };
-            launch_mxfp8_gemv_multi(norm_fp8, norm_sc, ffn_segs, 2u, KIMI_HIDDEN, d_state, M, nullptr, st);
+            launch_mxfp8_gemv_multi(norm_fp8, norm_sc, ffn_segs, 2u, KIMI_HIDDEN, d_state, M, nullptr, st, weights_v7_repacked);
             launch_situ_quant(dense_gate, dense_up, dense_fp8, dense_sc, 5632u, d_state, M, st);
             Fp8Seg dn_seg = {L.w_dense_down, L.s_dense_down, proj_out, KIMI_HIDDEN};
-            launch_mxfp8_gemv_multi(dense_fp8, dense_sc, &dn_seg, 1u, 5632u, d_state, M, nullptr, st);
+            launch_mxfp8_gemv_multi(dense_fp8, dense_sc, &dn_seg, 1u, 5632u, d_state, M, nullptr, st, weights_v7_repacked);
             if (rdma_enabled) {
                 if (opt_ar_res) {
                     kimi_comm_v5_ar_bf16_fused_add_residual(&comm_mem, proj_out, prefix_ptr, M * KIMI_HIDDEN,
@@ -1141,10 +1141,10 @@ KimiFastStatus KimiEngine::run_dynamic_ctx_v6_pass(const KimiStepState& eff_stat
                 if (use_direct_dp) {
                     launch_mxfp8_gemv_direct_stage(norm_fp8, norm_sc, L.w_down_proj, L.s_down_proj,
                                                    L.down_count, KIMI_HIDDEN, dp_row_b >> 1u,
-                                                   &comm_mem, COMM_V5_SLOT_DOWN_ROUTER_AG, d_state, M, st);
+                                                   &comm_mem, COMM_V5_SLOT_DOWN_ROUTER_AG, d_state, M, st, weights_v7_repacked);
                 } else {
                     Fp8Seg dp_seg = {L.w_down_proj, L.s_down_proj, down_lat_local, L.down_count};
-                    launch_mxfp8_gemv_multi(norm_fp8, norm_sc, &dp_seg, 1u, KIMI_HIDDEN, d_state, M, nullptr, st);
+                    launch_mxfp8_gemv_multi(norm_fp8, norm_sc, &dp_seg, 1u, KIMI_HIDDEN, d_state, M, nullptr, st, weights_v7_repacked);
                 }
                 const uint32_t pf_sh_b = (L.shared_gate_k2 && pf_cap > 0u)
                     ? std::min<uint32_t>(pf_cap, KIMI_SH_K2_PREFETCH_BYTES) : 0u;
@@ -1158,7 +1158,7 @@ KimiFastStatus KimiEngine::run_dynamic_ctx_v6_pass(const KimiStepState& eff_stat
                 launch_router_bf16_topk16(norm_bf16, L.w_router, L.router_bias,
                                           topk_ids, topk_gates, router_scr, d_state, M, st);
                 Fp8Seg dp_seg = {L.w_down_proj, L.s_down_proj, down_lat, KIMI_ROUTED_HIDDEN};
-                launch_mxfp8_gemv_multi(norm_fp8, norm_sc, &dp_seg, 1u, KIMI_HIDDEN, d_state, M, nullptr, st);
+                launch_mxfp8_gemv_multi(norm_fp8, norm_sc, &dp_seg, 1u, KIMI_HIDDEN, d_state, M, nullptr, st, weights_v7_repacked);
             }
 
             const bool use_sh_ov = (opt_sh_ov && tp6_sharded_moe_dense && rdma_enabled &&
@@ -1209,7 +1209,7 @@ KimiFastStatus KimiEngine::run_dynamic_ctx_v6_pass(const KimiStepState& eff_stat
                     launch_routed_norm_quant(ms_pack_ar_f32, L.routed_norm, routed_fp8, routed_sc, d_state, M, st);
                 }
                 Fp8Seg up_seg = {L.w_up_proj, L.s_up_proj, up_local, L.up_count};
-                launch_mxfp8_gemv_multi(routed_fp8, routed_sc, &up_seg, 1u, KIMI_ROUTED_HIDDEN, d_state, M, nullptr, st);
+                launch_mxfp8_gemv_multi(routed_fp8, routed_sc, &up_seg, 1u, KIMI_ROUTED_HIDDEN, d_state, M, nullptr, st, weights_v7_repacked);
                 cudaStreamWaitEvent(st, ev_join, 0);
                 launch_comm_v5_up_allgather_add_residual_f32_pf(
                     comm_mem, up_local, L.up_count, ms_pack_in_f32, prefix_ptr, d_state, M,
@@ -1235,14 +1235,14 @@ KimiFastStatus KimiEngine::run_dynamic_ctx_v6_pass(const KimiStepState& eff_stat
 
                 if (tp6_sharded_moe_dense) {
                     Fp8Seg up_seg = {L.w_up_proj, L.s_up_proj, up_local, L.up_count};
-                    launch_mxfp8_gemv_multi(routed_fp8, routed_sc, &up_seg, 1u, KIMI_ROUTED_HIDDEN, d_state, M, nullptr, st);
+                    launch_mxfp8_gemv_multi(routed_fp8, routed_sc, &up_seg, 1u, KIMI_ROUTED_HIDDEN, d_state, M, nullptr, st, weights_v7_repacked);
                     launch_comm_v5_up_allgather_add_residual_f32_pf(
                         comm_mem, up_local, L.up_count, ms_full, prefix_ptr, d_state, M,
                         COMM_V5_SLOT_UP_AG, st, opt_decode_split_shared,
                         pf_next_attn_b ? pf_next_attn : nullptr, pf_next_attn_b);
                 } else {
                     Fp8Seg up_seg = {L.w_up_proj, L.s_up_proj, proj_out, KIMI_HIDDEN};
-                    launch_mxfp8_gemv_multi(routed_fp8, routed_sc, &up_seg, 1u, KIMI_ROUTED_HIDDEN, d_state, M, nullptr, st);
+                    launch_mxfp8_gemv_multi(routed_fp8, routed_sc, &up_seg, 1u, KIMI_ROUTED_HIDDEN, d_state, M, nullptr, st, weights_v7_repacked);
                     launch_add_routed_shared_residual_f32(prefix_ptr, proj_out, ms_full, d_state, M, st);
                 }
             }

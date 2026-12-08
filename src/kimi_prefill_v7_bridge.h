@@ -55,9 +55,15 @@ inline bool pf_sh_w_batch4_env() {
     return std::atoi(v) != 0;
 }
 
-inline bool pf_moe_rs_overlap_env() {
+inline bool pf_moe_rs_overlap_env(bool default_val = false) {
     const char* v = std::getenv("KIMI_PF_MOE_RS_OVERLAP");
-    if (!v || !v[0]) return false;
+    if (!v || !v[0]) return default_val;
+    return std::atoi(v) != 0;
+}
+
+inline bool pf_2stage_s1_overlap_env() {
+    const char* v = std::getenv("KIMI_PF_2STAGE_S1_OVERLAP");
+    if (!v || !v[0]) return true;
     return std::atoi(v) != 0;
 }
 
@@ -154,6 +160,8 @@ struct PrefillV7Workspace {
     float*         idx_w_f32  = nullptr;           // [M_max, 32]
     uint32_t*      dsa_topk_pos    = nullptr;      // [M_max, 2048]
     float*         dsa_topk_scores = nullptr;      // [dsa_slab_m, 2048]
+    float*         dsa_topk_scores_alt       = nullptr; // optional [dsa_slab_m, 2048] (8 MiB when KIMI_PF_2STAGE_S1_OVERLAP=1)
+    size_t         dsa_topk_scores_alt_bytes = 0u;
 
     // FFN Dense (Layer 0 — aliases over union slab)
     __nv_bfloat16* dense_gate = nullptr;           // [M_max, 5632]
@@ -182,6 +190,10 @@ struct PrefillV7Workspace {
 
     // Kernel-specific scratches
     kimi_v7::MoeV7Scratch           moe_sc{};
+    kimi_v7::MoeV7SignMeta*         moe_sign_cache                       = nullptr; // [KIMI_NUM_LAYERS] cached device sign-factorization metadata (~84 KiB)
+    size_t                          moe_sign_cache_bytes                 = 0u;
+    const uint8_t*                  moe_sign_cache_blobs[KIMI_NUM_LAYERS] = {};     // host pointer tag per layer
+    uint8_t                         moe_sign_cache_mask[KIMI_NUM_LAYERS]  = {};     // bit0=in verified, bit1=out verified
     kimi_v7::SharedK2PrefillScratch shk2_sc{};
     kimi_v7::KdaWyScratch           kda_sc{};
     kimi_v7::FlashMlaV7Scratch      mla_sc{};
@@ -319,6 +331,15 @@ struct PrefillV7RunArgs {
 
     // Optional per-stage CUDA-event profiler
     PrefillV7Profile*            prof             = nullptr;
+
+    // True when dense MXFP8 weights on args.layers were repacked in-place to v7 layout at boot
+    bool                         weights_v7_repacked = false;
+
+    // Snapshotted Wave F runtime overrides (-1 = read env, 0 = force off, 1 = force on).
+    // KimiEngine sets 0/1 from startup snapshot so mid-process setenv() cannot diverge ranks.
+    int                          opt_kda_inter48       = -1;
+    int                          opt_moe_prewht_fc1    = -1;
+    int                          opt_moe_postwht_4pass = -1;
 };
 
 // Executes one full prefill chunk of M tokens (1 <= M <= ws.cfg.max_chunk_m) across all args.num_layers!

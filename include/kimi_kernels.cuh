@@ -90,15 +90,16 @@ void launch_mxfp8_gemv_multi(
     const KimiStepState* d_state,    // reads active_rows on device (1..16)
     uint32_t explicit_m,
     const RdmaQuarterHook* rdma,     // optional quarter-tile RDMA staging
-    cudaStream_t stream);
+    cudaStream_t stream,
+    bool is_v7 = false);
 
 // Direct-to-decode_send GEMV epilogue (16B aligned uint4 stores over NVLink-C2C) with
 // race-free dynamic bank resolution and prior NIC DMA send-credit wait (CUDA Graph safe).
 void launch_mxfp8_gemv_direct_stage(
     const uint8_t* xq,               // [M, K] E4M3
     const uint8_t* xs,               // [M, K/32] UE8M0
-    const uint8_t* w_tiled,          // L1 tiled [N/8][K/64][8][64] E4M3
-    const uint8_t* ws,               // [N][K/32] UE8M0
+    const uint8_t* w_tiled,          // L1 tiled [N/8][K/64][8][64] or v7 repacked E4M3
+    const uint8_t* ws,               // [N][K/32] or v7 repacked UE8M0
     uint32_t N,
     uint32_t K,
     uint32_t out_row_stride_bf16,    // row stride in BF16 elements inside decode_send
@@ -106,28 +107,31 @@ void launch_mxfp8_gemv_direct_stage(
     uint32_t comm_slot,              // logical decode slot (e.g. ATTN_AR or DOWN_ROUTER_AG)
     const KimiStepState* d_state,
     uint32_t explicit_m,
-    cudaStream_t stream);
+    cudaStream_t stream,
+    bool is_v7 = false);
 
 // Fused BF16->MXFP8 prologue + K=128 MXFP8 GEMV (for KDA w_fb [N=2048, K=128], M=1..16).
 // 0-ULP bit-exact with launch_act_quant_bf16_to_mxfp8 + launch_mxfp8_gemv_multi!
 void launch_mxfp8_gemv_bf16_in_k128(
     const __nv_bfloat16* x_bf16,     // [M, 128] BF16
-    const uint8_t* w_tiled,          // L1 tiled [N/8][2][8][64] E4M3
-    const uint8_t* ws,               // [N][4] UE8M0
+    const uint8_t* w_tiled,          // L1 tiled [N/8][2][8][64] or v7 repacked E4M3
+    const uint8_t* ws,               // [N][4] or v7 repacked UE8M0
     __nv_bfloat16* out,              // [M, N] BF16
     uint32_t N,
     const KimiStepState* d_state,
     uint32_t explicit_m,
-    cudaStream_t stream);
+    cudaStream_t stream,
+    bool is_v7 = false);
 
-void launch_mxfp8_prefill_gemm(
+bool launch_mxfp8_prefill_gemm(
     const uint8_t* xq,               // [M, K] E4M3
     const uint8_t* xs,               // [M, K/32] UE8M0
-    const uint8_t* w_tiled,          // L1 tiled [N/8][K/64][8][64] E4M3
-    const uint8_t* ws,               // [N/32][K/32] UE8M0
+    const uint8_t* w_tiled,          // L1 tiled [N/8][K/64][8][64] or v7 repacked E4M3
+    const uint8_t* ws,               // [N][K/32] or v7 repacked UE8M0
     __nv_bfloat16* out,              // [M, N]
     uint32_t M, uint32_t N, uint32_t K,
-    cudaStream_t stream);
+    cudaStream_t stream,
+    bool is_v7 = false);
 
 void launch_act_quant_bf16_to_mxfp8(
     const __nv_bfloat16* x,

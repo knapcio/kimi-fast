@@ -5,12 +5,17 @@
 //   1. Device-side hybrid grouping (1 kernel, ZERO cudaStreamSynchronize, ZERO D2H copies!):
 //      Emits subtile-aligned FC1 tiles (tagging bit 31 of expert_id for non-final multi-tile experts),
 //      BM=128 Down tiles, and L2-sized super-batches.
-//   2. Single-pass 512-thread `fc1_2xc_shx_bm80_kernel` (opt-in `KIMI_PF_MOE_FC1_BM80=1` for M >= 1024) /
+//   2. Single-pass 512-thread `fc1_2xc_prewht_bm80_kernel` (`KIMI_PF_MOE_PREWHT_FC1=1`, default 1:
+//      pre-WHT128 aliased into dead `out_accum` + XOR-swizzled `ldmatrix.x4/x2.b16` shared by Gate & Up),
+//      `fc1_2xc_shx_bm80_kernel` (opt-in `KIMI_PF_MOE_FC1_BM80=1` for M >= 1024) /
 //      `fc1_4xc_shx_bm40_kernel` (default for M >= 512) / `fc1_4xc_bm32_kernel` (M < 512):
 //      Warps 0..7 compute Gate[c=0..3], Warps 8..15 compute Up[c=0..3], reusing L2-cached weights
 //      (`ld_stream_v4`) across sibling tiles of multi-tile experts (`KIMI_PF_MOE_FC1_L2_SHARE=1`),
 //      then fusing SiTU + down_su + WHT128 into subtile-packed `down_pre_btab` (`0` spills).
-//   3. BM=128 Down & Scatter:
+//   3. BM=128 / BM=80 Down & Scatter:
+//      - Default (`KIMI_PF_MOE_POSTWHT_4PASS=1`, default 1, MODE=3): BM=80 512-thread dual-OB SMEM-resident
+//        `btab` Down with direct register Q14.17 scatter + post-Down in-place WHT128 & `norm_sign_out`
+//        across 4 even passes (`8+8+6+6` at M=4096, `14+14` at M=2048, `28` at M<=1170).
 //      - Default (`KIMI_PF_MOE_SCATTER_MODE=3`): deterministic in-place Q14.17 `red.global.add.s32`
 //        with L2-hot `<= 8 MiB` ob_step slices + vectorized `int4->float4` convert (`det == 0`),
 //        defaulting to 1-CTA/SM SMEM-resident `btab` (`KIMI_PF_MOE_DOWN_SMEM_BTAB=1`,
@@ -76,16 +81,31 @@ struct MoeV7Scratch {
     void free();
 };
 
+struct alignas(16) MoeV7SignMeta {
+    uint32_t sign_in_mask[112];   // 448 B
+    uint32_t sign_out_mask[112];  // 448 B
+    uint32_t sign_in_ok;          //   4 B
+    uint32_t sign_out_ok;         //   4 B
+    float    max_abs_in_scale;    //   4 B (max finite |gate_su| / |up_su| across all 896 experts)
+    uint32_t _pad;                //   4 B
+};
+static_assert(sizeof(MoeV7SignMeta) <= 2048u, "MoeV7SignMeta fits 1 reserved subtile");
+
 struct MoeDownPassCallbacks {
     void (*on_fc1_done)(void* user, cudaStream_t stream) = nullptr;
     void (*on_pass_done)(void* user, uint32_t pass, uint32_t n_passes,
                          uint32_t ob0, uint32_t ob_cnt, cudaStream_t stream) = nullptr;
     void*    user             = nullptr;
-    uint32_t ob_step_override = 0u;  // 0 = auto/env; non-zero valid divisor of 28 pins pass width
+    uint32_t ob_step_override = 0u;  // 0 = auto/env; non-zero divisor of 28 (or 8 for 4-pass 8+8+6+6 when POSTWHT_4PASS=1) pins pass width
 };
 
+bool     launch_moe_v7_verify_signs(const uint8_t* moe_blobs, MoeV7SignMeta* d_out_meta,
+                                    bool check_in, bool check_out, cudaStream_t stream);
+bool     moe_prefill_v7_prewht_fc1_env();
+bool     moe_prefill_v7_postwht_4pass_env();
 uint32_t moe_prefill_v7_down_ob_step_override();
-uint32_t moe_prefill_v7_query_down_ob_step(uint32_t M, int* out_scatter_mode = nullptr);
+uint32_t moe_prefill_v7_query_down_ob_step(uint32_t M, int* out_scatter_mode = nullptr,
+                                           int postwht_override = -1);
 
 bool launch_moe_prefill_v7(
     const __nv_bfloat16* x_latent,   // [M, 3584] BF16
@@ -98,6 +118,9 @@ bool launch_moe_prefill_v7(
     cudaStream_t stream,
     float* ext_tile_out = nullptr,          // optional external FP32 buffer (e.g. dead ws.ms_in_f32!)
     uint32_t ext_tile_out_cap_rows = 0u,    // capacity in 3584-float rows (>= 128)
-    const MoeDownPassCallbacks* pass_cb = nullptr);
+    const MoeDownPassCallbacks* pass_cb = nullptr,
+    int prewht_override = -1,
+    int postwht_override = -1,
+    const MoeV7SignMeta* cached_sign_meta = nullptr);
 
 }  // namespace kimi_v7
