@@ -4140,7 +4140,7 @@ static void test_6rank_moe_decode_postwht_fused() {
     __nv_bfloat16* d_nw = nullptr;
     CHECK_CUDA(cudaMalloc(&d_nw, 3584u * 2u));
     CHECK_CUDA(cudaMemcpy(d_nw, h_nw.data(), 3584u * 2u, cudaMemcpyHostToDevice));
-    const uint32_t cases[][2] = {{1u, 1u}, {6u, 6u}, {6u, 4u}, {16u, 16u}, {16u, 11u}};
+    const uint32_t cases[][2] = {{1u, 1u}, {6u, 6u}, {6u, 4u}, {10u, 10u}, {12u, 12u}, {16u, 16u}, {16u, 11u}};
     uint32_t iter = 0u;
     for (const auto& c : cases) t15_case(mesh, streams, d_nw, c[0], c[1], iter++);
     CHECK_CUDA(cudaFree(d_nw));

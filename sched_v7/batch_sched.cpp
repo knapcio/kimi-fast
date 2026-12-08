@@ -434,6 +434,28 @@ static SchedStatus reserve_single_decode_page(SchedEngine* eng, kimi::sched::Seq
     return SCHED_OK;
 }
 
+static SchedStatus reserve_decode_tokens(
+    SchedEngine* eng,
+    const std::vector<uint32_t>& active_decode,
+    const uint32_t* seq_tree_nodes,
+    const int32_t* const* seq_parents,
+    uint32_t default_budget,
+    bool tree_log_decode)
+{
+    for (uint32_t sid : active_decode) {
+        auto& seq = eng->seqs[sid];
+        if (!seq.pending_spec_kda_slots.empty()) return SCHED_ERR_STATE;
+        uint32_t want = (seq_tree_nodes && seq_tree_nodes[sid] > 0u)
+                            ? seq_tree_nodes[sid]
+                            : default_budget;
+        const bool linear = !seq_parents || !seq_parents[sid];
+        const uint32_t limit = tree_log_decode && linear ? SCHED_MAX_BATCH_ROWS : SCHED_MAX_TREE_PER_SEQ;
+        want = std::min(want, std::min(limit, eng->cfg.max_batch_rows));
+        if (want > 0u && !reserve_tokens(seq, size_t(seq.committed_pos) + want)) return SCHED_ERR_OOM;
+    }
+    return SCHED_OK;
+}
+
 SchedStatus build_batch_impl(
     SchedEngine* eng,
     const uint8_t* allowed_mask,
@@ -476,6 +498,12 @@ SchedStatus build_batch_impl(
         for (auto sid : active_decode) rows += std::min(SCHED_MAX_BATCH_ROWS,
             seq_tree_nodes[sid] ? seq_tree_nodes[sid] : plan.budget_per_seq);
         out_batch->tree_log_decode = rows > C && C <= KIMI_MAX_DECODE_M && rows <= eng->cfg.max_batch_rows;
+    }
+    // Reserve decode host token storage upfront so commit cannot fail with OOM after TP6 forward.
+    if (SchedStatus rst = reserve_decode_tokens(eng, active_decode, seq_tree_nodes, seq_parents,
+                                                plan.budget_per_seq, out_batch->tree_log_decode != 0u);
+        rst != SCHED_OK) {
+        return rst;
     }
     uint32_t row_cursor = 0u;
     uint32_t seq_cursor = 0u;

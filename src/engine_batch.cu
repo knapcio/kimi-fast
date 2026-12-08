@@ -3628,6 +3628,10 @@ struct BatchStep {
             inputs.seq_tree_nodes, inputs.seq_parents_ptrs, inputs.seq_tokens_ptrs,
             inputs.pf_cap, 0.7f, &batch, st);
         if (bst != SCHED_OK) {
+            if (bst == SCHED_ERR_OOM) {
+                if (det_plan_sync) (void)run_plan_digest(KIMI_BATCH_ERR_OOM);
+                return fail_fast_closed(KIMI_BATCH_ERR_OOM, "sched_build_batch_oom");
+            }
             if (det_plan_sync || bst == SCHED_ERR_ADMISSION) {
                 int32_t drc = run_plan_digest(KIMI_BATCH_OK);
                 if (drc != KIMI_BATCH_OK) return drc;
@@ -4291,9 +4295,10 @@ struct BatchStep {
                                                        &kv, logs, histories, stride, commit_stream);
         // This step is dropped after an admission or host-allocation rejection, so retire its
         // pending slots before the sequences are replanned. In-place roots cannot be retired.
-        if (cst == SCHED_ERR_ADMISSION || cst == SCHED_ERR_OOM) {
+        const bool commit_oom = (cst == SCHED_ERR_OOM);
+        if (cst == SCHED_ERR_ADMISSION || commit_oom) {
             const SchedStatus ast = sched_v7_abandon_batch(engine.sched, &batch, commit_stream);
-            if (ast != SCHED_OK) cst = ast;
+            if (ast != SCHED_OK && !commit_oom) cst = ast;
         }
         if (batch.tree_log_decode && !engine.finish_side_commit())
             return fail_fast_closed(KIMI_BATCH_ERR_CUDA);
@@ -4301,7 +4306,7 @@ struct BatchStep {
         if (cst == SCHED_ERR_ADMISSION) return KIMI_BATCH_ERR_ADMISSION;
         // Host OOM is rank-local: another rank may have committed this step. Abort comm so
         // every rank fails closed together instead of splitting TP6 commit state.
-        if (cst == SCHED_ERR_OOM) return fail_fast_closed(KIMI_BATCH_ERR_OOM, "sched_commit_oom");
+        if (commit_oom) return fail_fast_closed(KIMI_BATCH_ERR_OOM, "sched_commit_oom");
         if (cst != SCHED_OK) return KIMI_BATCH_ERR_STATE;
         return KIMI_BATCH_OK;
     }
