@@ -49,7 +49,12 @@ __device__ __forceinline__ float halfwarp_sum_f32(float v) {
 }
 
 __device__ __forceinline__ bool score_pos_better(float sa, uint32_t pa, float sb, uint32_t pb) {
-    return (sa > sb) || (sa == sb && pa < pb);
+    if (pa == CTX_V6_INVALID_SLOT || pb == CTX_V6_INVALID_SLOT) {
+        return pb == CTX_V6_INVALID_SLOT && pa != CTX_V6_INVALID_SLOT;
+    }
+    const uint32_t ua = float_to_ordered_u32(sa);
+    const uint32_t ub = float_to_ordered_u32(sb);
+    return (ua > ub) || (ua == ub && pa < pb);
 }
 
 // ============================================================================
@@ -1257,7 +1262,7 @@ void dsa_bitonic_sort_2048_kernel(
             sm_p[i]  = pos[base + i];
             sm_sl[i] = slots[base + i];
         } else {
-            sm_s[i]  = -FLT_MAX;
+            sm_s[i]  = -INFINITY;
             sm_p[i]  = CTX_V6_INVALID_SLOT;
             sm_sl[i] = CTX_V6_INVALID_SLOT;
         }
