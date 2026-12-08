@@ -76,6 +76,17 @@ struct MoeV7Scratch {
     void free();
 };
 
+struct MoeDownPassCallbacks {
+    void (*on_fc1_done)(void* user, cudaStream_t stream) = nullptr;
+    void (*on_pass_done)(void* user, uint32_t pass, uint32_t n_passes,
+                         uint32_t ob0, uint32_t ob_cnt, cudaStream_t stream) = nullptr;
+    void*    user             = nullptr;
+    uint32_t ob_step_override = 0u;  // 0 = auto/env; non-zero valid divisor of 28 pins pass width
+};
+
+uint32_t moe_prefill_v7_down_ob_step_override();
+uint32_t moe_prefill_v7_query_down_ob_step(uint32_t M, int* out_scatter_mode = nullptr);
+
 bool launch_moe_prefill_v7(
     const __nv_bfloat16* x_latent,   // [M, 3584] BF16
     const uint32_t* topk_ids,        // [M, 16]
@@ -86,6 +97,7 @@ bool launch_moe_prefill_v7(
     MoeV7Scratch& sc,
     cudaStream_t stream,
     float* ext_tile_out = nullptr,          // optional external FP32 buffer (e.g. dead ws.ms_in_f32!)
-    uint32_t ext_tile_out_cap_rows = 0u);   // capacity in 3584-float rows (>= 128)
+    uint32_t ext_tile_out_cap_rows = 0u,    // capacity in 3584-float rows (>= 128)
+    const MoeDownPassCallbacks* pass_cb = nullptr);
 
 }  // namespace kimi_v7

@@ -2498,6 +2498,128 @@ static bool test_moe_prefill_v7(const kimi::LoadedLayer& l1, cudaStream_t stream
         }
     }
 
+    // MoeDownPassCallbacks & moe_prefill_v7_query_down_ob_step verification (0-ULP vs pass_cb == nullptr + fail-closed MODE=0)
+    {
+        struct CbEnvGuard {
+            const char* name;
+            bool had;
+            std::string val;
+            explicit CbEnvGuard(const char* n) : name(n), had(false) {
+                const char* p = std::getenv(n);
+                if (p) { had = true; val = p; }
+            }
+            ~CbEnvGuard() {
+                if (had) setenv(name, val.c_str(), 1);
+                else     unsetenv(name);
+            }
+        };
+        CbEnvGuard g_sm("KIMI_PF_MOE_SCATTER_MODE");
+        CbEnvGuard g_os("KIMI_PF_MOE_DOWN_OB_STEP");
+
+        struct CbState {
+            cudaStream_t expected_stream = nullptr;
+            uint32_t expected_ob_step    = 0u;
+            uint32_t expected_n_passes   = 0u;
+            uint32_t fc1_calls           = 0u;
+            uint32_t pass_calls          = 0u;
+            uint32_t ob_mask             = 0u;
+            bool     contract_ok         = true;
+
+            static void on_fc1(void* user, cudaStream_t st) {
+                auto* s = static_cast<CbState*>(user);
+                if (st != s->expected_stream || s->pass_calls != 0u) s->contract_ok = false;
+                s->fc1_calls++;
+            }
+            static void on_pass(void* user, uint32_t pass, uint32_t n_passes,
+                                uint32_t ob0, uint32_t ob_cnt, cudaStream_t st) {
+                auto* s = static_cast<CbState*>(user);
+                if (st != s->expected_stream || s->fc1_calls != 1u ||
+                    pass != s->pass_calls || n_passes != s->expected_n_passes ||
+                    ob_cnt != s->expected_ob_step || ob0 + ob_cnt > 28u) {
+                    s->contract_ok = false;
+                } else {
+                    uint32_t slice_mask = ((1u << ob_cnt) - 1u) << ob0;
+                    if ((s->ob_mask & slice_mask) != 0u) s->contract_ok = false;
+                    s->ob_mask |= slice_mask;
+                }
+                s->pass_calls++;
+            }
+        };
+
+        setenv("KIMI_PF_MOE_SCATTER_MODE", "3", 1);
+        unsetenv("KIMI_PF_MOE_DOWN_OB_STEP");
+
+        const uint32_t cb_ms[2] = {2048u, 4096u};
+        for (uint32_t M_cb : cb_ms) {
+            std::vector<uint32_t> ht(size_t(M_cb) * KIMI_TOP_K);
+            std::vector<float> hg(size_t(M_cb) * KIMI_TOP_K);
+            for (uint32_t r = 0; r < M_cb; r++) {
+                for (uint32_t k = 0; k < KIMI_TOP_K; k++) {
+                    ht[r * 16 + k] = (k < 11u) ? ((r * 13u + k * 17u) % 200u) : ((r * 37u + k * 53u) % 896u);
+                    hg[r * 16 + k] = 0.03f + 0.005f * float(k);
+                }
+            }
+            CHECK_CUDA(cudaMemcpy(d_tids, ht.data(), ht.size() * 4u, cudaMemcpyHostToDevice));
+            CHECK_CUDA(cudaMemcpy(d_tg,   hg.data(), hg.size() * 4u, cudaMemcpyHostToDevice));
+
+            int q_mode = -1;
+            const uint32_t q_step = kimi_v7::moe_prefill_v7_query_down_ob_step(M_cb, &q_mode);
+            const uint32_t exp_passes = (q_step > 0u) ? (28u / q_step) : 0u;
+
+            CbState st{};
+            st.expected_stream   = stream;
+            st.expected_ob_step  = q_step;
+            st.expected_n_passes = exp_passes;
+            kimi_v7::MoeDownPassCallbacks cb{};
+            cb.on_fc1_done  = &CbState::on_fc1;
+            cb.on_pass_done = &CbState::on_pass;
+            cb.user         = &st;
+
+            const size_t n = size_t(M_cb) * KIMI_ROUTED_HIDDEN;
+            CHECK_CUDA(cudaMemsetAsync(d_out1, 0x7F, n * sizeof(float), stream));
+            CHECK_CUDA(cudaMemsetAsync(d_out2, 0xA5, n * sizeof(float), stream));
+            bool ok_base = kimi_v7::launch_moe_prefill_v7(
+                d_lat, d_tids, d_tg, blobs, d_out1, M_cb, sc_ext, stream, d_ext, 6500u, nullptr);
+            bool ok_cb = kimi_v7::launch_moe_prefill_v7(
+                d_lat, d_tids, d_tg, blobs, d_out2, M_cb, sc_ext, stream, d_ext, 6500u, &cb);
+            CHECK_CUDA(cudaStreamSynchronize(stream));
+
+            std::vector<float> h1(n), h2(n);
+            CHECK_CUDA(cudaMemcpy(h1.data(), d_out1, n * sizeof(float), cudaMemcpyDeviceToHost));
+            CHECK_CUDA(cudaMemcpy(h2.data(), d_out2, n * sizeof(float), cudaMemcpyDeviceToHost));
+            const int cmp = std::memcmp(h1.data(), h2.data(), n * sizeof(float));
+            const bool full_cov = (st.ob_mask == ((1u << 28u) - 1u));
+            printf("  [DownPassCallbacks M=%4u] mode=%d ob_step=%u n_passes=%u fc1=%u pass=%u full_cov=%d bitdiff=%s\n",
+                   M_cb, q_mode, q_step, exp_passes, st.fc1_calls, st.pass_calls, full_cov ? 1 : 0,
+                   cmp == 0 ? "0" : "NONZERO");
+            if (q_mode != 3 || q_step == 0u || (28u % q_step) != 0u ||
+                !ok_base || !ok_cb || !st.contract_ok ||
+                st.fc1_calls != 1u || st.pass_calls != exp_passes || !full_cov || cmp != 0) {
+                fprintf(stderr, "  [FAIL] moe_prefill_v7 MoeDownPassCallbacks parity/coverage failed at M=%u!\n", M_cb);
+                ok = false;
+            }
+        }
+
+        // Fail-closed check when scatter_mode == 0 (pass_cb must be rejected cleanly with zero callbacks fired)
+        setenv("KIMI_PF_MOE_SCATTER_MODE", "0", 1);
+        int sm0 = -1;
+        uint32_t os0 = kimi_v7::moe_prefill_v7_query_down_ob_step(4096u, &sm0);
+        CbState st0{};
+        st0.expected_stream = stream;
+        kimi_v7::MoeDownPassCallbacks cb0{};
+        cb0.on_fc1_done  = &CbState::on_fc1;
+        cb0.on_pass_done = &CbState::on_pass;
+        cb0.user         = &st0;
+        bool rej_m0 = !kimi_v7::launch_moe_prefill_v7(
+            d_lat, d_tids, d_tg, blobs, d_out2, 4096u, sc_ext, stream, d_ext, 6500u, &cb0);
+        printf("  [DownPassCallbacks MODE=0 fail-closed] query=(mode=%d, ob_step=%u) rej=%d fc1=%u pass=%u\n",
+               sm0, os0, rej_m0 ? 1 : 0, st0.fc1_calls, st0.pass_calls);
+        if (sm0 != 0 || os0 != 4u || !rej_m0 || st0.fc1_calls != 0u || st0.pass_calls != 0u) {
+            fprintf(stderr, "  [FAIL] moe_prefill_v7 MODE=0 pass_cb fail-closed guard failed!\n");
+            ok = false;
+        }
+    }
+
     // Bench M=4096 Uniform & Skewed
     for (int mode = 0; mode < 2; mode++) {
         std::vector<uint32_t> ht(size_t(MAX_M) * KIMI_TOP_K);

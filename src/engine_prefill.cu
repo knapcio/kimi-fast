@@ -1128,14 +1128,16 @@ KimiFastStatus KimiEngine::exec_prefill_sharded_v8(uint32_t sid, const uint32_t*
                 kv_world >= 1u && kv_world <= COMM_V5_MAX_RANKS &&
                 comm_mem.prefill_peer_bytes >= 256u * 1408u) {
                 const bool opt_sharded_pf_2stage = engine_env_flag("KIMI_FAST_SHARDED_PF_2STAGE", true);
-                const uint32_t eff_2stage_min_kv = std::min(engine_sharded_pf_2stage_min_kv(), pf_v7_ws.sh_tmp_cap);
+                const uint32_t sh_1stage_cap     = std::min(pf_v7_ws.sh_tmp_cap, pf_v7_ws.sh_tmp_dsa_cap);
+                const uint32_t eff_2stage_min_kv = std::min(engine_sharded_pf_2stage_min_kv(), sh_1stage_cap);
                 const bool use_2stage = opt_sharded_pf_2stage && (end_pos > eff_2stage_min_kv);
-                if (!use_2stage && end_pos <= pf_v7_ws.sh_tmp_cap) {
+                if (!use_2stage && end_pos <= sh_1stage_cap) {
                     expect_bulk_pf = true;
                 } else if (use_2stage &&
                            end_pos <= 1048576u &&
                            start_pos >= KIMI_IDX_KEEP &&
                            pf_v7_ws.sh_tmp_cap >= 4096u &&
+                           pf_v7_ws.sh_tmp_dsa_cap >= 4096u &&
                            kv_world >= 2u &&
                            end_pos <= pf_v7_ws.su_sc.max_kv_len &&
                            comm_mem.prefill_peer_bytes >= KIMI_IDX_KEEP * 8u &&
@@ -1211,7 +1213,8 @@ KimiFastStatus KimiEngine::exec_prefill_sharded_v8(uint32_t sid, const uint32_t*
                 } else {
                     const bool env_bulk_kv           = engine_env_flag("KIMI_FAST_SHARDED_PF_BULK_KV", true);
                     const bool opt_sharded_pf_2stage = env_bulk_kv && engine_env_flag("KIMI_FAST_SHARDED_PF_2STAGE", true);
-                    const uint32_t eff_2stage_min_kv = std::min(engine_sharded_pf_2stage_min_kv(), pf_v7_ws.sh_tmp_cap);
+                    const uint32_t sh_1stage_cap     = std::min(pf_v7_ws.sh_tmp_cap, pf_v7_ws.sh_tmp_dsa_cap);
+                    const uint32_t eff_2stage_min_kv = std::min(engine_sharded_pf_2stage_min_kv(), sh_1stage_cap);
                     const bool bulk_hw_ok  =
                         (pf_v7_ws.sh_tmp_mla != nullptr) &&
                         (pf_v7_ws.sh_tmp_dsa != nullptr) &&
@@ -1222,12 +1225,13 @@ KimiFastStatus KimiEngine::exec_prefill_sharded_v8(uint32_t sid, const uint32_t*
                         (comm_mem.prefill_peer_bytes >= 256u * 1408u);
                     const bool use_2stage = opt_sharded_pf_2stage && (end_pos > eff_2stage_min_kv);
                     const bool use_bulk_kv_1stage =
-                        env_bulk_kv && bulk_hw_ok && !use_2stage && (end_pos <= pf_v7_ws.sh_tmp_cap);
+                        env_bulk_kv && bulk_hw_ok && !use_2stage && (end_pos <= sh_1stage_cap);
                     const bool want_bulk_kv_2stage =
                         use_2stage && bulk_hw_ok &&
                         (end_pos <= 1048576u) &&
                         (start_pos >= KIMI_IDX_KEEP) &&
                         (pf_v7_ws.sh_tmp_cap >= 4096u) &&
+                        (pf_v7_ws.sh_tmp_dsa_cap >= 4096u) &&
                         (kv_world >= 2u) &&
                         (end_pos <= pf_v7_ws.su_sc.max_kv_len) &&
                         (comm_mem.prefill_peer_bytes >= KIMI_IDX_KEEP * 8u) &&

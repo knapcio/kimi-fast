@@ -654,6 +654,28 @@ void kimi_comm_v5_prefill_owner_reduce_only_f32(
     uint32_t prefill_slot,
     cudaStream_t stream);
 
+// Column-sliced row-owner FP32 scatter & exact rank 0..ranks-1 owner reduce for
+// contiguous column slice [col_off .. col_off + slice_cols) of [total_rows, total_cols].
+void kimi_comm_v5_prefill_row_col_scatter_send_f32(
+    const CommV5DevMem* mem,
+    const float* local_in,                // [total_rows, total_cols] FP32
+    uint32_t total_rows,
+    uint32_t total_cols,
+    uint32_t col_off,
+    uint32_t slice_cols,
+    uint32_t prefill_slot,
+    cudaStream_t stream);
+
+void kimi_comm_v5_prefill_row_col_owner_reduce_f32(
+    const CommV5DevMem* mem,
+    float* owner_out_f32,                 // [owner_rows(rank, total_rows), total_cols] FP32 (nullable iff my_rows==0)
+    uint32_t total_rows,
+    uint32_t total_cols,
+    uint32_t col_off,
+    uint32_t slice_cols,
+    uint32_t prefill_slot,
+    cudaStream_t stream);
+
 void kimi_comm_v5_prefill_routed_mxfp8_gather_send(
     const CommV5DevMem* mem,
     const uint8_t* owner_fp8,             // [owner_rows, 3584]

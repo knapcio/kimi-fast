@@ -2206,7 +2206,7 @@ static bool select_moe_down_prefetch() {
     return true;  // default enabled: prefetch next ob w[kb=0] across emit_all + 4-subtile sm.u.out
 }
 
-static uint32_t select_moe_down_ob_step(uint32_t M) {
+static uint32_t parse_moe_down_ob_step_override() {
     static constexpr uint32_t kDivs[6] = {28u, 14u, 7u, 4u, 2u, 1u};
     const char* s = std::getenv("KIMI_PF_MOE_DOWN_OB_STEP");
     if (s && s[0]) {
@@ -2214,6 +2214,14 @@ static uint32_t select_moe_down_ob_step(uint32_t M) {
         for (uint32_t d : kDivs) {
             if (long(d) == v) return d;
         }
+    }
+    return 0u;
+}
+
+static uint32_t select_moe_down_ob_step(uint32_t M) {
+    static constexpr uint32_t kDivs[6] = {28u, 14u, 7u, 4u, 2u, 1u};
+    if (const uint32_t ovr = parse_moe_down_ob_step_override(); ovr != 0u) {
+        return ovr;
     }
     for (uint32_t d : kDivs) {
         if (uint64_t(M) * uint64_t(d) * 128ull * sizeof(float) <= L2_ACC_F32_BUDGET) {
@@ -2225,6 +2233,20 @@ static uint32_t select_moe_down_ob_step(uint32_t M) {
 
 }  // namespace
 
+uint32_t moe_prefill_v7_down_ob_step_override() {
+    return parse_moe_down_ob_step_override();
+}
+
+uint32_t moe_prefill_v7_query_down_ob_step(uint32_t M, int* out_scatter_mode) {
+    const int scatter_mode = select_moe_scatter_mode();
+    if (out_scatter_mode) *out_scatter_mode = scatter_mode;
+    if (M == 0u || M > MOE_V7_MAX_M) return 0u;
+    if (scatter_mode == 2 || scatter_mode == 3) {
+        return select_moe_down_ob_step(M);
+    }
+    return L2_OB_STEP;
+}
+
 bool launch_moe_prefill_v7(
     const __nv_bfloat16* x_latent,
     const uint32_t* topk_ids,
@@ -2235,7 +2257,8 @@ bool launch_moe_prefill_v7(
     MoeV7Scratch& sc,
     cudaStream_t stream,
     float* ext_tile_out,
-    uint32_t ext_tile_out_cap_rows)
+    uint32_t ext_tile_out_cap_rows,
+    const MoeDownPassCallbacks* pass_cb)
 {
     if (M == 0u || M > MOE_V7_MAX_M || !x_latent || !topk_ids || !topk_gates || !moe_blobs || !out_accum ||
         !sc.tiles || !sc.tiles_fc1 || !sc.sbs || !sc.d_num_tiles || !sc.d_work_ctrs || !sc.down_pre_btab) {
@@ -2254,10 +2277,17 @@ bool launch_moe_prefill_v7(
     if (!sb_buf || cap_rows_512 < uint64_t(MOE_V7_BM)) {
         return false;
     }
-    int scatter_mode = select_moe_scatter_mode();
-    uint32_t fused_ob_step = 0u;
-    if (scatter_mode == 2 || scatter_mode == 3) {
-        fused_ob_step = select_moe_down_ob_step(M);
+    int scatter_mode = 0;
+    const uint32_t queried_ob_step = moe_prefill_v7_query_down_ob_step(M, &scatter_mode);
+    if (pass_cb != nullptr && scatter_mode != 2 && scatter_mode != 3) {
+        return false;
+    }
+    uint32_t fused_ob_step = (scatter_mode == 2 || scatter_mode == 3) ? queried_ob_step : 0u;
+    if (pass_cb != nullptr && pass_cb->ob_step_override != 0u) {
+        if ((28u % pass_cb->ob_step_override) != 0u) {
+            return false;
+        }
+        fused_ob_step = pass_cb->ob_step_override;
     }
 
     const uint32_t sb_max_cap   = select_moe_sb_cap();
@@ -2332,6 +2362,10 @@ bool launch_moe_prefill_v7(
 
         const size_t out_bytes = size_t(M) * size_t(KIMI_ROUTED_HIDDEN) * sizeof(float);
         if (cudaMemsetAsync(out_accum, 0, out_bytes, stream) != cudaSuccess) return false;
+
+        if (pass_cb && pass_cb->on_fc1_done) {
+            pass_cb->on_fc1_done(pass_cb->user, stream);
+        }
 
         const uint32_t dn_blocks_2cta = (M < 64u) ? 48u : 96u;
         const uint32_t dn_blocks_1cta = (M < 64u) ? 24u : 48u;
@@ -2439,6 +2473,9 @@ bool launch_moe_prefill_v7(
             if (scatter_mode == 3) {
                 moe_v7_i32_to_f32_inplace_kernel<<<cvt_blocks, 256, 0, stream>>>(
                     out_accum, M, ob0, fused_ob_step);
+            }
+            if (pass_cb && pass_cb->on_pass_done) {
+                pass_cb->on_pass_done(pass_cb->user, pass, n_passes, ob0, fused_ob_step, stream);
             }
         }
     }

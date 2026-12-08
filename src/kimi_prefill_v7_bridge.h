@@ -29,8 +29,37 @@
 #include <cuda_runtime.h>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 
 namespace kimi_prefill_v7 {
+
+// Shared env helpers for sharded prefill temp-buffer & multi-wave slot controls
+inline uint32_t pf_sh_tmp_mla_cap_env() {
+    const char* v = std::getenv("KIMI_PF_SH_TMP_MLA_CAP");
+    if (!v || !v[0]) return 262144u;
+    char* endp = nullptr;
+    long raw = std::strtol(v, &endp, 10);
+    if (endp == v) return 262144u;
+    if (raw < 81920L) raw = 81920L;
+    if (raw > 524288L) raw = 524288L;
+    uint32_t val = static_cast<uint32_t>(raw);
+    val = (val + 128u) & ~255u;
+    if (val < 81920u) val = 81920u;
+    if (val > 524288u) val = 524288u;
+    return val;
+}
+
+inline bool pf_sh_w_batch4_env() {
+    const char* v = std::getenv("KIMI_PF_SH_W_BATCH4");
+    if (!v || !v[0]) return false;
+    return std::atoi(v) != 0;
+}
+
+inline bool pf_moe_rs_overlap_env() {
+    const char* v = std::getenv("KIMI_PF_MOE_RS_OVERLAP");
+    if (!v || !v[0]) return false;
+    return std::atoi(v) != 0;
+}
 
 struct PrefillV7Config {
     uint32_t max_chunk_m           = 4096u;   // Up to 4096 tokens per chunk (MOE_V7_MAX_M)
@@ -176,11 +205,12 @@ struct PrefillV7Workspace {
     uint32_t* d_sh_pf_off    = nullptr;  // [max_chunk_m] in-page offsets for sharded KV prefill
 
     // Reusable 1-layer contiguous prefix-KV+DSA temp buffers (allocated ONLY when cfg.sharded_kv_bulk_tmp)
-    __nv_bfloat16* sh_tmp_mla           = nullptr;  // [sh_tmp_cap, 576] BF16 (72 MiB @ 64K)
-    __nv_bfloat16* sh_tmp_dsa           = nullptr;  // [sh_tmp_cap, 128] BF16 (16 MiB @ 64K)
-    uint32_t*      d_sh_bulk_rank_lps   = nullptr;  // [COMM_V5_MAX_RANKS * 256] owned logical pages per rank
+    __nv_bfloat16* sh_tmp_mla           = nullptr;  // [sh_tmp_cap, 576] BF16 (90 MiB @ 80K; 288 MiB @ 256K)
+    __nv_bfloat16* sh_tmp_dsa           = nullptr;  // [sh_tmp_dsa_cap, 128] BF16 (20 MiB @ 80K; 24 MiB @ 96K)
+    uint32_t*      d_sh_bulk_rank_lps   = nullptr;  // [COMM_V5_MAX_RANKS * 4096] owned logical pages per rank
     uint32_t*      d_sh_bulk_rank_cnts  = nullptr;  // [COMM_V5_MAX_RANKS] owned logical page count per rank
-    uint32_t       sh_tmp_cap           = 0u;
+    uint32_t       sh_tmp_cap           = 0u;       // MLA KV temp buffer capacity (tokens)
+    uint32_t       sh_tmp_dsa_cap       = 0u;       // DSA K temp buffer capacity (tokens, decoupled from MLA)
 
     bool   alloc(const PrefillV7Config& c);
     void   free();

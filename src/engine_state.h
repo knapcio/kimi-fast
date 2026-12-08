@@ -71,10 +71,10 @@ static inline float engine_env_f32(const char* name, float def_val) {
 }
 
 static inline uint32_t engine_sharded_pf_2stage_min_kv() {
-    uint32_t min_kv = 24576u;
+    uint32_t min_kv = 16384u;
     if (const char* e = std::getenv("KIMI_FAST_SHARDED_PF_2STAGE_MIN_KV"); e && e[0]) {
         long v = std::atol(e);
-        if (v < 16384L) v = 16384L;
+        if (v < 8192L) v = 8192L;
         if (v > 81920L) v = 81920L;
         min_kv = static_cast<uint32_t>(v);
     }
@@ -118,7 +118,8 @@ struct StartupDigest {
     uint32_t batch_spec_cfg;
 };
 static_assert(sizeof(StartupDigest) == 136u, "StartupDigest wire size must remain 136 bytes");
-static constexpr uint64_t KIMI_V8_DIGEST_MAGIC = 0x4B494D4956383037ull;  // "KIMIV807"
+static constexpr uint64_t KIMI_V8_DIGEST_MAGIC  = 0x4B494D4956383038ull;  // "KIMIV808" (wire handshake)
+static constexpr uint64_t KIMI_V8_NVME_FP_MAGIC = 0x4B494D4956383037ull;  // "KIMIV807" (persistent L2 cache compat)
 
 // Lazily allocated chunked-prefill workspace (supports req_m=256 ~85 MiB or 1024 ~330 MiB, reused across prompts!)
 struct PrefillWorkspace {
