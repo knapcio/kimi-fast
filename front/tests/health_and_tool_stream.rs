@@ -1,0 +1,1018 @@
+//! Mock-FFI integration tests for `GET /health_generate` and incremental SSE streaming of
+//! `tool_calls[i].function.arguments`.
+
+use http::{Method, StatusCode};
+use http_body_util::BodyExt;
+use kimi_serve::ffi::{FastEngine, InitParams, KimiFastLib};
+use kimi_serve::http::{AppState, HEALTH_GENERATE_MAX_CONCURRENT, dispatch};
+use kimi_serve::tokenizer::KimiTokenizer;
+use serde_json::{Value, json};
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+const OPEN: &[u8] = b"<|open|>";
+const CLOSE: &[u8] = b"<|close|>";
+const SEP: &[u8] = b"<|sep|>";
+const EOM: &[u8] = b"<|end_of_msg|>";
+const SPECIALS: [&[u8]; 4] = [OPEN, CLOSE, SEP, EOM];
+
+/// Seed that selects the tool-call script in the batched mock.
+const TOOL_SEED: u64 = 7;
+
+/// Token stream (one entry per token) for a thinking turn with content and two tool calls.
+/// The city value splits multi-byte UTF-8 characters across tokens.
+#[rustfmt::skip]
+fn tool_script_pieces() -> Vec<&'static [u8]> {
+    vec![
+        b"Need", b" weather", CLOSE, b"think", SEP,
+        OPEN, b"response", SEP, b"Checking", b" now.", CLOSE, b"response", SEP,
+        OPEN, b"tools", SEP,
+        OPEN, b"call", b" tool=\"get_weather\"", b" index=\"1\"", SEP,
+        OPEN, b"argument", b" key=\"city\"", b" type=\"string\"", SEP,
+        b"\xC5", b"\x81\xC3\xB3d", b"\xC5\xBA", b" \"Old", b" Town\"", CLOSE, b"argument", SEP,
+        OPEN, b"argument", b" key=\"days\"", b" type=\"number\"", SEP, b"3", CLOSE, b"argument", SEP,
+        OPEN, b"argument", b" key=\"opts\"", b" type=\"object\"", SEP,
+        b"{\"unit\":", b" \"C\"}", CLOSE, b"argument", SEP,
+        CLOSE, b"call", SEP,
+        OPEN, b"call", b" tool=\"lookup\"", b" index=\"2\"", SEP,
+        OPEN, b"json", b" type=\"object\"", SEP,
+        b" {\"q\":", b" \"a", CLOSE, b"json", SEP, b"b\",", b" \"n\":", b" [1,", b" 2]}", b" ",
+        CLOSE, b"json", SEP,
+        CLOSE, b"call", SEP,
+        CLOSE, b"tools", SEP, CLOSE, b"message", SEP, EOM,
+    ]
+}
+
+/// Default script: reasoning "plan", content "Hello!".
+#[rustfmt::skip]
+fn default_script_pieces() -> Vec<&'static [u8]> {
+    vec![
+        b"plan", CLOSE, b"think", SEP, OPEN, b"response", SEP, b"Hello", b"!", CLOSE,
+        b"response", SEP, EOM,
+    ]
+}
+
+const CALL0_ARGS: &str = r#"{"city":"Łódź \"Old Town\"","days":3,"opts":{"unit":"C"}}"#;
+const CALL1_ARGS: &str = r#"{"q": "a<|close|>json<|sep|>b", "n": [1, 2]}"#;
+
+/// GPT-2 byte-to-unicode table used by the ByteLevel decoder.
+fn byte_to_unicode() -> [char; 256] {
+    let mut table = ['\0'; 256];
+    let mut n = 0u32;
+    for b in 0..=255u32 {
+        let printable = (0x21..=0x7E).contains(&b)
+            || (0xA1..=0xAC).contains(&b)
+            || (0xAE..=0xFF).contains(&b);
+        table[b as usize] = if printable {
+            char::from_u32(b).unwrap()
+        } else {
+            n += 1;
+            char::from_u32(255 + n).unwrap()
+        };
+    }
+    table
+}
+
+struct Vocab {
+    tokenizer: KimiTokenizer,
+    ids: Vec<(Vec<u8>, u32)>,
+}
+
+impl Vocab {
+    fn id(&self, piece: &[u8]) -> u32 {
+        self.ids.iter().find(|(p, _)| p == piece).unwrap().1
+    }
+
+    fn script(&self, pieces: &[&[u8]]) -> Vec<u32> {
+        pieces.iter().map(|p| self.id(p)).collect()
+    }
+}
+
+fn build_vocab() -> Vocab {
+    let table = byte_to_unicode();
+    let mut ids: Vec<(Vec<u8>, u32)> = SPECIALS
+        .iter()
+        .enumerate()
+        .map(|(i, s)| (s.to_vec(), i as u32))
+        .collect();
+    let mut vocab = serde_json::Map::new();
+    for (p, id) in &ids {
+        vocab.insert(String::from_utf8(p.clone()).unwrap(), json!(id));
+    }
+    vocab.insert("<unk>".into(), json!(4));
+    let mut next = 10u32;
+    for piece in tool_script_pieces().into_iter().chain(default_script_pieces()) {
+        if ids.iter().any(|(p, _)| p == piece) {
+            continue;
+        }
+        let key: String = piece.iter().map(|&b| table[b as usize]).collect();
+        vocab.insert(key, json!(next));
+        ids.push((piece.to_vec(), next));
+        next += 1;
+    }
+    let added: Vec<Value> = SPECIALS
+        .iter()
+        .enumerate()
+        .map(|(i, s)| {
+            json!({"id": i, "content": String::from_utf8(s.to_vec()).unwrap(), "single_word": false,
+                   "lstrip": false, "rstrip": false, "normalized": false, "special": i == 3})
+        })
+        .collect();
+    let tok_json = json!({
+        "version": "1.0",
+        "truncation": null,
+        "padding": null,
+        "added_tokens": added,
+        "normalizer": null,
+        "pre_tokenizer": {"type": "ByteLevel", "add_prefix_space": false, "trim_offsets": true, "use_regex": true},
+        "post_processor": null,
+        "decoder": {"type": "ByteLevel", "add_prefix_space": false, "trim_offsets": true, "use_regex": false},
+        "model": {"type": "WordLevel", "unk_token": "<unk>", "vocab": vocab}
+    });
+    Vocab {
+        tokenizer: KimiTokenizer::from_bytes(&serde_json::to_vec(&tok_json).unwrap()).unwrap(),
+        ids,
+    }
+}
+
+fn c_array(ids: &[u32]) -> String {
+    ids.iter().map(u32::to_string).collect::<Vec<_>>().join(", ")
+}
+
+/// Batched mock. Behaviour is controlled by `<pack_path>/mock_mode`, read on every acquire:
+/// `ok` (default), `hang` (sequence never produces tokens), `error` (non-fatal acquire
+/// failure), `fatal` (fatal device error that latches the engine unhealthy). In `block` mode
+/// `kimi_fast_batch_step` itself does not return until the mode changes (a stalled native
+/// call). `<pack_path>/max_conc` (optional) sets the advertised slot count, and every
+/// successful acquire appends its `max_tokens` to `<pack_path>/acquire_log`.
+const MOCK_BATCH_SRC: &str = r#"
+#define _POSIX_C_SOURCE 200809L
+#include "kimi_fast_batch.h"
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <time.h>
+
+typedef struct {
+    uint32_t rank; uint32_t world_size; uint32_t max_context; uint32_t max_batch_rows;
+    uint32_t enable_ec_mxfp8; uint32_t enable_dspark; uint32_t enable_l2_prefetch;
+    const char* pack_path; const char* rdma_devs; const char* peers;
+} KimiFastConfig;
+
+typedef struct {
+    int active; int hang; uint32_t cursor; uint32_t prefill_rem;
+    const uint32_t* script; uint32_t script_len;
+} Slot;
+
+typedef struct {
+    uint32_t rank;
+    char dir[512];
+    Slot slots[KIMI_BATCH_MAX_CONCURRENCY];
+    uint32_t acquires, releases;
+} MockHandle;
+
+static const uint32_t SCRIPT_DEFAULT[] = { @DEFAULT_SCRIPT@ };
+static const uint32_t SCRIPT_TOOLS[] = { @TOOL_SCRIPT@ };
+
+static void write_stats(const MockHandle* h) {
+    char path[600];
+    uint32_t live = 0;
+    for (uint32_t i = 0; i < KIMI_BATCH_MAX_CONCURRENCY; i++) live += h->slots[i].active ? 1u : 0u;
+    snprintf(path, sizeof(path), "%s/stats.txt", h->dir);
+    FILE* f = fopen(path, "w");
+    if (!f) return;
+    fprintf(f, "live=%u\nacquires=%u\nreleases=%u\n", live, h->acquires, h->releases);
+    fclose(f);
+}
+
+static void read_mode(const MockHandle* h, char* out, size_t cap) {
+    char path[600];
+    snprintf(path, sizeof(path), "%s/mock_mode", h->dir);
+    strncpy(out, "ok", cap);
+    FILE* f = fopen(path, "r");
+    if (!f) return;
+    if (!fgets(out, (int)cap, f)) strncpy(out, "ok", cap);
+    fclose(f);
+}
+
+int kimi_fast_init(const KimiFastConfig* cfg, void** out_handle) {
+    MockHandle* h = (MockHandle*)calloc(1, sizeof(MockHandle));
+    if (!h) return -2;
+    h->rank = cfg->rank;
+    snprintf(h->dir, sizeof(h->dir), "%s", cfg->pack_path ? cfg->pack_path : ".");
+    write_stats(h);
+    *out_handle = h;
+    return 0;
+}
+
+int kimi_fast_prefill_chunk(void* h, uint32_t s, const uint32_t* t, uint32_t n, uint32_t p, uint32_t* o) {
+    (void)h; (void)s; (void)t; (void)n; (void)p; (void)o; return -1;
+}
+int kimi_fast_step_verify(void* h, const void* st, uint32_t* o, uint32_t* n) {
+    (void)h; (void)st; (void)o; (void)n; return -1;
+}
+int kimi_fast_commit(void* h, uint32_t s, const uint32_t* p, uint32_t c) {
+    (void)h; (void)s; (void)p; (void)c; return -1;
+}
+int kimi_fast_run_follower(void* h) { (void)h; return -1; }
+void kimi_fast_free(void* h) { free(h); }
+
+int32_t kimi_fast_query_caps(KimiFastHandle* handle, KimiFastCaps* caps) {
+    if (!handle || !caps) return KIMI_BATCH_ERR_INVALID_ARG;
+    memset(caps, 0, sizeof(*caps));
+    caps->abi_version = KIMI_BATCH_ABI_VERSION;
+    caps->max_context_tokens = 65536u;
+    caps->max_concurrency = 16u;
+    {
+        const MockHandle* h = (const MockHandle*)handle;
+        char path[600];
+        unsigned conc = 0u;
+        snprintf(path, sizeof(path), "%s/max_conc", h->dir);
+        FILE* f = fopen(path, "r");
+        if (f) {
+            if (fscanf(f, "%u", &conc) == 1 && conc >= 1u && conc <= 16u) caps->max_concurrency = conc;
+            fclose(f);
+        }
+    }
+    caps->supports_t_gt_0 = 1u;
+    caps->supports_batching = 1u;
+    caps->kv_pool_tokens = 1048576ull;
+    return KIMI_BATCH_OK;
+}
+
+int32_t kimi_fast_seq_acquire(KimiFastHandle* handle, const uint32_t* prompt, uint32_t n_prompt,
+                              uint64_t seed, float temp, float top_p, uint32_t max_tokens,
+                              uint32_t* out_seq_id, uint32_t* out_prefix_hit) {
+    (void)temp; (void)top_p;
+    MockHandle* h = (MockHandle*)handle;
+    if (!h || !prompt || n_prompt == 0u || !out_seq_id || !out_prefix_hit) return KIMI_BATCH_ERR_INVALID_ARG;
+    char mode[32];
+    read_mode(h, mode, sizeof(mode));
+    if (strncmp(mode, "error", 5) == 0) return KIMI_BATCH_ERR_STATE;
+    if (strncmp(mode, "fatal", 5) == 0) return KIMI_BATCH_ERR_CUDA;
+    uint32_t slot = KIMI_BATCH_MAX_CONCURRENCY;
+    for (uint32_t i = 0; i < KIMI_BATCH_MAX_CONCURRENCY; i++) {
+        if (!h->slots[i].active) { slot = i; break; }
+    }
+    if (slot == KIMI_BATCH_MAX_CONCURRENCY) return KIMI_BATCH_ERR_ADMISSION;
+    Slot* s = &h->slots[slot];
+    memset(s, 0, sizeof(*s));
+    s->active = 1;
+    s->hang = strncmp(mode, "hang", 4) == 0;
+    s->prefill_rem = 1u;
+    if (seed == @TOOL_SEED@ull) {
+        s->script = SCRIPT_TOOLS;
+        s->script_len = (uint32_t)(sizeof(SCRIPT_TOOLS) / sizeof(SCRIPT_TOOLS[0]));
+    } else {
+        s->script = SCRIPT_DEFAULT;
+        s->script_len = (uint32_t)(sizeof(SCRIPT_DEFAULT) / sizeof(SCRIPT_DEFAULT[0]));
+    }
+    h->acquires++;
+    write_stats(h);
+    {
+        char path[600];
+        snprintf(path, sizeof(path), "%s/acquire_log", h->dir);
+        FILE* f = fopen(path, "a");
+        if (f) { fprintf(f, "%u\n", max_tokens); fclose(f); }
+    }
+    *out_seq_id = slot;
+    *out_prefix_hit = 0u;
+    return KIMI_BATCH_OK;
+}
+
+int32_t kimi_fast_batch_step(KimiFastHandle* handle, const uint32_t* seqs, uint32_t n_active,
+                             KimiBatchSeqResult* out) {
+    MockHandle* h = (MockHandle*)handle;
+    if (!h || !seqs || !out || n_active == 0u || n_active > KIMI_BATCH_MAX_CONCURRENCY) return KIMI_BATCH_ERR_INVALID_ARG;
+    struct timespec ts = { 0, 2000000L };
+    nanosleep(&ts, NULL);
+    for (;;) {
+        char mode[32];
+        read_mode(h, mode, sizeof(mode));
+        if (strncmp(mode, "block", 5) != 0) break;
+        nanosleep(&ts, NULL);
+    }
+    for (uint32_t i = 0; i < n_active; i++) {
+        KimiBatchSeqResult* r = &out[i];
+        memset(r, 0, sizeof(*r));
+        r->seq_id = seqs[i];
+        if (seqs[i] >= KIMI_BATCH_MAX_CONCURRENCY || !h->slots[seqs[i]].active) {
+            r->status = KIMI_BATCH_ERR_NOT_FOUND;
+            continue;
+        }
+        Slot* s = &h->slots[seqs[i]];
+        if (s->hang || s->prefill_rem > 0u) {
+            if (s->prefill_rem > 0u) s->prefill_rem--;
+            r->flags |= KIMI_BATCH_RES_PREFILLING;
+            continue;
+        }
+        uint32_t n = 0u;
+        while (n < 2u && s->cursor < s->script_len) r->tokens[n++] = s->script[s->cursor++];
+        r->num_tokens = n;
+        r->kv_pos = s->cursor;
+        if (s->cursor >= s->script_len) r->flags |= KIMI_BATCH_RES_FINISHED;
+    }
+    return KIMI_BATCH_OK;
+}
+
+int32_t kimi_fast_seq_release(KimiFastHandle* handle, uint32_t seq_id) {
+    MockHandle* h = (MockHandle*)handle;
+    if (!h || seq_id >= KIMI_BATCH_MAX_CONCURRENCY) return KIMI_BATCH_ERR_INVALID_ARG;
+    if (!h->slots[seq_id].active) return KIMI_BATCH_ERR_NOT_FOUND;
+    h->slots[seq_id].active = 0;
+    h->releases++;
+    write_stats(h);
+    return KIMI_BATCH_OK;
+}
+"#;
+
+/// Single-stream mock. `<pack_path>/mock_mode`: `ok`, `slow` (prefill sleeps 600 ms),
+/// or `fatal` (prefill fails with a sticky device error).
+const MOCK_SINGLE_SRC: &str = r#"
+#define _POSIX_C_SOURCE 200809L
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <time.h>
+
+typedef struct {
+    uint32_t rank; uint32_t world_size; uint32_t max_context; uint32_t max_batch_rows;
+    uint32_t enable_ec_mxfp8; uint32_t enable_dspark; uint32_t enable_l2_prefetch;
+    const char* pack_path; const char* rdma_devs; const char* peers;
+} KimiFastConfig;
+
+typedef struct { uint32_t rank; char dir[512]; } MockHandle;
+
+int kimi_fast_init(const KimiFastConfig* cfg, void** out_handle) {
+    MockHandle* h = (MockHandle*)calloc(1, sizeof(MockHandle));
+    if (!h) return -2;
+    h->rank = cfg->rank;
+    snprintf(h->dir, sizeof(h->dir), "%s", cfg->pack_path ? cfg->pack_path : ".");
+    *out_handle = h;
+    return 0;
+}
+
+int kimi_fast_prefill_chunk(void* handle, uint32_t seq_id, const uint32_t* tokens,
+                            uint32_t num_tokens, uint32_t start_pos, uint32_t* out_next_token) {
+    (void)seq_id; (void)tokens; (void)num_tokens; (void)start_pos;
+    MockHandle* h = (MockHandle*)handle;
+    char path[600], mode[32] = "ok";
+    snprintf(path, sizeof(path), "%s/mock_mode", h->dir);
+    FILE* f = fopen(path, "r");
+    if (f) { if (!fgets(mode, sizeof(mode), f)) strcpy(mode, "ok"); fclose(f); }
+    if (strncmp(mode, "fatal", 5) == 0) return -3;
+    if (strncmp(mode, "slow", 4) == 0) {
+        struct timespec ts = { 0, 600000000L };
+        nanosleep(&ts, NULL);
+    }
+    *out_next_token = @FIRST_TOKEN@u;
+    return 0;
+}
+
+int kimi_fast_step_verify(void* handle, const void* st, uint32_t* out, uint32_t* n) {
+    (void)handle; (void)st;
+    out[0] = 3u;
+    *n = 1u;
+    return 0;
+}
+
+int kimi_fast_commit(void* h, uint32_t s, const uint32_t* p, uint32_t c) {
+    (void)h; (void)s; (void)p; return c == 0u ? -1 : 0;
+}
+int kimi_fast_run_follower(void* h) { (void)h; return -1; }
+void kimi_fast_free(void* h) { free(h); }
+"#;
+
+fn compile(dir: &Path, name: &str, src: &str) -> PathBuf {
+    let c_path = dir.join(format!("{name}.c"));
+    std::fs::write(&c_path, src).unwrap();
+    #[cfg(target_os = "macos")]
+    let (lib_name, shared) = (format!("lib{name}.dylib"), "-dynamiclib");
+    #[cfg(not(target_os = "macos"))]
+    let (lib_name, shared) = (format!("lib{name}.so"), "-shared");
+    let include_dir = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap().join("include");
+    let lib_path = dir.join(lib_name);
+    let status = Command::new("cc")
+        .args(["-std=c17", "-Wall", "-Wextra", "-Werror", shared, "-fPIC", "-O2", "-I"])
+        .arg(&include_dir)
+        .arg("-o")
+        .arg(&lib_path)
+        .arg(&c_path)
+        .status()
+        .expect("invoke C compiler");
+    assert!(status.success(), "failed to compile {name}");
+    lib_path
+}
+
+fn temp_dir(tag: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!("kimi_serve_{tag}_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+fn open_state(dir: &Path, lib_path: &Path, vocab: Vocab) -> Arc<AppState> {
+    let lib = KimiFastLib::load(Some(lib_path)).unwrap();
+    let engine = FastEngine::open(
+        lib,
+        &InitParams {
+            rank: 0,
+            world_size: 1,
+            max_context: 65_536,
+            max_batch_rows: 1536,
+            enable_ec_mxfp8: false,
+            enable_dspark: false,
+            enable_l2_prefetch: false,
+            pack_path: dir,
+            rdma_devs: "",
+            peers: "",
+            spec_len: 1,
+            tree_budget: None,
+        },
+    )
+    .unwrap();
+    Arc::new(AppState::new(
+        "kimi-k3.1-pro".into(),
+        65_536,
+        65_536,
+        engine,
+        vocab.tokenizer,
+    ))
+}
+
+fn batched_state(tag: &str) -> (PathBuf, Arc<AppState>) {
+    batched_state_with_slots(tag, None)
+}
+
+fn batched_state_with_slots(tag: &str, max_conc: Option<u32>) -> (PathBuf, Arc<AppState>) {
+    let dir = temp_dir(tag);
+    if let Some(n) = max_conc {
+        std::fs::write(dir.join("max_conc"), n.to_string()).unwrap();
+    }
+    let vocab = build_vocab();
+    let src = MOCK_BATCH_SRC
+        .replace("@DEFAULT_SCRIPT@", &c_array(&vocab.script(&default_script_pieces())))
+        .replace("@TOOL_SCRIPT@", &c_array(&vocab.script(&tool_script_pieces())))
+        .replace("@TOOL_SEED@", &TOOL_SEED.to_string());
+    let lib = compile(&dir, &format!("mock_{tag}"), &src);
+    let state = open_state(&dir, &lib, vocab);
+    assert!(state.engine.supports_batching());
+    (dir, state)
+}
+
+fn set_mode(dir: &Path, mode: &str) {
+    std::fs::write(dir.join("mock_mode"), mode).unwrap();
+}
+
+/// Switches the mock out of `block` mode when dropped, so a failing assertion unwinds instead
+/// of hanging forever while the engine joins a scheduler stuck in the native step.
+struct UnblockOnDrop(PathBuf);
+
+impl Drop for UnblockOnDrop {
+    fn drop(&mut self) {
+        // Best effort: the test may already have removed its temp dir.
+        let _ = std::fs::write(self.0.join("mock_mode"), "ok");
+    }
+}
+
+fn stat(dir: &Path, key: &str) -> u32 {
+    std::fs::read_to_string(dir.join("stats.txt"))
+        .unwrap_or_default()
+        .lines()
+        .find_map(|l| l.strip_prefix(&format!("{key}=")))
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(u32::MAX)
+}
+
+async fn wait_for_no_live_slots(dir: &Path) {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while stat(dir, "live") != 0 {
+        assert!(Instant::now() < deadline, "sequence slot leaked");
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    assert_eq!(stat(dir, "acquires"), stat(dir, "releases"));
+}
+
+/// Waits until every probe slot is free again, i.e. the engine dropped all probes.
+async fn wait_for_probes_drained(state: &Arc<AppState>) {
+    wait_for_probes_in_flight(state, 0).await;
+}
+
+async fn wait_for_probes_in_flight(state: &Arc<AppState>, n: usize) {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while state.health_probes_in_flight() != n {
+        assert!(
+            Instant::now() < deadline,
+            "expected {n} probes in flight, have {}",
+            state.health_probes_in_flight()
+        );
+        tokio::time::sleep(Duration::from_millis(2)).await;
+    }
+}
+
+async fn get(state: &Arc<AppState>, target: &str) -> (StatusCode, Value) {
+    let resp = dispatch(Method::GET, target, b"", state.clone()).await;
+    let status = resp.status();
+    let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+    (status, serde_json::from_slice(&bytes).unwrap())
+}
+
+async fn post_chat(state: &Arc<AppState>, body: &Value) -> (StatusCode, String) {
+    let raw = serde_json::to_vec(body).unwrap();
+    let resp = dispatch(Method::POST, "/v1/chat/completions", &raw, state.clone()).await;
+    let status = resp.status();
+    let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+    (status, String::from_utf8(bytes.to_vec()).unwrap())
+}
+
+fn tool_request(stream: bool, max_tokens: usize) -> Value {
+    json!({
+        "messages": [{"role": "user", "content": "Weather in the city?"}],
+        "tools": [{"type": "function", "function": {"name": "get_weather", "parameters": {"type": "object"}}}],
+        "max_tokens": max_tokens,
+        "seed": TOOL_SEED,
+        "stream": stream,
+    })
+}
+
+#[derive(Debug, Default, PartialEq)]
+struct StreamedCall {
+    id: String,
+    kind: String,
+    name: String,
+    arguments: String,
+    arg_chunks: usize,
+}
+
+#[derive(Debug, Default)]
+struct StreamSummary {
+    reasoning: String,
+    content: String,
+    calls: Vec<StreamedCall>,
+    finish_reason: Option<String>,
+    /// Order of delta kinds as they arrived ("r", "c", "t<index>").
+    order: Vec<String>,
+}
+
+fn summarize_sse(body: &str) -> StreamSummary {
+    assert!(body.ends_with("data: [DONE]\n\n"), "missing [DONE]: {body}");
+    let mut out = StreamSummary::default();
+    for line in body.lines() {
+        let Some(data) = line.strip_prefix("data: ") else {
+            continue;
+        };
+        if data == "[DONE]" {
+            continue;
+        }
+        let v: Value = serde_json::from_str(data).unwrap();
+        assert!(v.get("error").is_none(), "stream error: {v}");
+        let Some(choice) = v["choices"].get(0) else {
+            continue;
+        };
+        if let Some(fr) = choice["finish_reason"].as_str() {
+            out.finish_reason = Some(fr.to_string());
+        }
+        let delta = &choice["delta"];
+        if let Some(r) = delta["reasoning_content"].as_str() {
+            out.reasoning.push_str(r);
+            out.order.push("r".into());
+        }
+        if let Some(c) = delta["content"].as_str() {
+            out.content.push_str(c);
+            out.order.push("c".into());
+        }
+        if let Some(tcs) = delta["tool_calls"].as_array() {
+            assert_eq!(tcs.len(), 1, "one tool call per chunk");
+            let tc = &tcs[0];
+            let idx = tc["index"].as_u64().unwrap() as usize;
+            out.order.push(format!("t{idx}"));
+            if let Some(id) = tc["id"].as_str() {
+                assert_eq!(out.calls.len(), idx, "header must arrive once, in index order");
+                assert!(tc["function"]["name"].is_string());
+                out.calls.push(StreamedCall {
+                    id: id.to_string(),
+                    kind: tc["type"].as_str().unwrap().to_string(),
+                    name: tc["function"]["name"].as_str().unwrap().to_string(),
+                    ..Default::default()
+                });
+            } else {
+                assert!(tc.get("type").is_none() && tc["function"].get("name").is_none());
+            }
+            let call = &mut out.calls[idx];
+            let args = tc["function"]["arguments"].as_str().unwrap();
+            if !args.is_empty() {
+                call.arguments.push_str(args);
+                call.arg_chunks += 1;
+            }
+        }
+    }
+    out
+}
+
+fn assert_parity(stream: &StreamSummary, sync_body: &str) {
+    let v: Value = serde_json::from_str(sync_body).unwrap();
+    let choice = &v["choices"][0];
+    let msg = &choice["message"];
+    assert_eq!(msg["reasoning_content"].as_str().unwrap_or(""), stream.reasoning);
+    assert_eq!(msg["content"].as_str().unwrap_or(""), stream.content);
+    assert_eq!(choice["finish_reason"].as_str(), stream.finish_reason.as_deref());
+    let sync_calls = msg["tool_calls"].as_array().cloned().unwrap_or_default();
+    assert_eq!(sync_calls.len(), stream.calls.len());
+    for (s, c) in sync_calls.iter().zip(&stream.calls) {
+        assert_eq!(s["id"], c.id.as_str());
+        assert_eq!(s["type"], c.kind.as_str());
+        assert_eq!(s["function"]["name"], c.name.as_str());
+        assert_eq!(
+            s["function"]["arguments"].as_str().unwrap(),
+            c.arguments,
+            "exact byte parity of arguments"
+        );
+    }
+}
+
+#[tokio::test]
+async fn sse_streams_tool_call_arguments_incrementally_with_exact_parity() {
+    let (dir, state) = batched_state("tool_stream");
+
+    let (st, sse) = post_chat(&state, &tool_request(true, 512)).await;
+    assert_eq!(st, StatusCode::OK);
+    let stream = summarize_sse(&sse);
+    assert_eq!(stream.reasoning, "Need weather");
+    assert_eq!(stream.content, "Checking now.");
+    assert_eq!(stream.finish_reason.as_deref(), Some("tool_calls"));
+    assert_eq!(stream.calls.len(), 2);
+    assert_eq!(
+        (stream.calls[0].id.as_str(), stream.calls[0].kind.as_str(), stream.calls[0].name.as_str()),
+        ("call_1", "function", "get_weather")
+    );
+    assert_eq!(stream.calls[0].arguments, CALL0_ARGS);
+    assert_eq!((stream.calls[1].id.as_str(), stream.calls[1].name.as_str()), ("call_2", "lookup"));
+    assert_eq!(stream.calls[1].arguments, CALL1_ARGS);
+    for call in &stream.calls {
+        serde_json::from_str::<Value>(&call.arguments)
+            .expect("concatenated arguments are valid JSON");
+        assert!(call.arg_chunks >= 3, "arguments must stream in several deltas: {call:?}");
+    }
+    // Reasoning, then content, then call 0 entirely, then call 1 entirely.
+    let mut kinds = stream.order.clone();
+    kinds.dedup();
+    assert_eq!(kinds, ["r", "c", "t0", "t1"]);
+
+    let (st, sync) = post_chat(&state, &tool_request(false, 512)).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_parity(&stream, &sync);
+    let v: Value = serde_json::from_str(&sync).unwrap();
+    assert_eq!(v["choices"][0]["message"]["content"], "Checking now.");
+
+    // Truncation inside call 0's arguments: partial call in both modes, finish_reason=length.
+    for max_tokens in [24usize, 30, 33, 47, 70] {
+        let (_, sse) = post_chat(&state, &tool_request(true, max_tokens)).await;
+        let stream = summarize_sse(&sse);
+        let (_, sync) = post_chat(&state, &tool_request(false, max_tokens)).await;
+        assert_parity(&stream, &sync);
+        assert_eq!(stream.finish_reason.as_deref(), Some("length"), "max_tokens={max_tokens}");
+        assert!(!stream.calls.is_empty(), "max_tokens={max_tokens} must cut inside a call");
+        let full = [CALL0_ARGS, CALL1_ARGS];
+        for (i, call) in stream.calls.iter().enumerate() {
+            assert!(full[i].starts_with(&call.arguments), "max_tokens={max_tokens}: {call:?}");
+        }
+    }
+
+    wait_for_no_live_slots(&dir).await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn health_generate_batched_ok_timeout_and_error_paths() {
+    let (dir, state) = batched_state("health_batched");
+
+    // 200 OK: a real 1-token generation completes through the scheduler.
+    let (st, v) = get(&state, "/health_generate").await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+    assert_eq!(v["status"], "ok");
+    assert_eq!(v["generated_tokens"], 1);
+    assert_eq!(v["timeout_ms"], 10_000);
+    assert!(v["elapsed_ms"].as_u64().is_some());
+
+    // Query validation and clamping.
+    let (st, _) = get(&state, "/health_generate?timeout_ms=abc").await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+    let (st, v) = get(&state, "/health_generate?timeout_ms=1").await;
+    assert_eq!((st, v["timeout_ms"].as_u64()), (StatusCode::OK, Some(100)));
+    let (_, v) = get(&state, "/health_generate?foo=1&timeout_ms=99999999").await;
+    assert_eq!(v["timeout_ms"], 120_000);
+
+    // 503 timeout: the engine accepts the sequence but never produces a token.
+    set_mode(&dir, "hang");
+    let probe = tokio::spawn({
+        let state = state.clone();
+        async move { get(&state, "/health_generate?timeout_ms=300").await }
+    });
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    // `/health` stays responsive while the probe is stuck.
+    let t0 = Instant::now();
+    let (st, v) = get(&state, "/health").await;
+    assert_eq!((st, v["status"].as_str()), (StatusCode::OK, Some("ok")));
+    assert!(t0.elapsed() < Duration::from_millis(100));
+    assert!(!probe.is_finished());
+    let (st, v) = probe.await.unwrap();
+    assert_eq!(st, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(v["status"], "unhealthy");
+    assert!(v["error"].as_str().unwrap().contains("did not complete within 300 ms"), "{v}");
+    let elapsed = v["elapsed_ms"].as_u64().unwrap();
+    assert!((300..2_000).contains(&elapsed), "elapsed_ms={elapsed}");
+    // Cancellation on timeout releases the sequence slot and, after the scheduler dropped the
+    // probe, its probe slot.
+    wait_for_no_live_slots(&dir).await;
+    wait_for_probes_drained(&state).await;
+
+    // Recovery once the engine produces tokens again.
+    set_mode(&dir, "ok");
+    let (st, _) = get(&state, "/health_generate").await;
+    assert_eq!(st, StatusCode::OK);
+
+    // 503 backend error (non-fatal): reported by the probe, `/health` stays 200.
+    set_mode(&dir, "error");
+    let (st, v) = get(&state, "/health_generate").await;
+    assert_eq!(st, StatusCode::SERVICE_UNAVAILABLE);
+    assert!(v["error"].as_str().unwrap().contains("kimi_fast_seq_acquire failed"), "{v}");
+    assert_eq!(get(&state, "/health").await.0, StatusCode::OK);
+
+    // 503 fatal device error: latches the engine unhealthy for every later probe.
+    set_mode(&dir, "fatal");
+    let (st, v) = get(&state, "/health_generate").await;
+    assert_eq!(st, StatusCode::SERVICE_UNAVAILABLE);
+    assert!(v["error"].as_str().unwrap().contains("failed: -3"), "{v}");
+    assert_eq!(get(&state, "/health").await.0, StatusCode::SERVICE_UNAVAILABLE);
+    set_mode(&dir, "ok");
+    let t0 = Instant::now();
+    let (st, v) = get(&state, "/health_generate").await;
+    assert_eq!(st, StatusCode::SERVICE_UNAVAILABLE);
+    assert!(v["error"].as_str().unwrap().contains("engine unhealthy"), "{v}");
+    assert!(t0.elapsed() < Duration::from_secs(1));
+
+    wait_for_no_live_slots(&dir).await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn health_generate_and_tool_streams_under_concurrent_load() {
+    let (dir, state) = batched_state("health_load");
+
+    let mut tasks = Vec::new();
+    for i in 0..24usize {
+        let state = state.clone();
+        tasks.push(tokio::spawn(async move {
+            // Probes: i = 0, 6, 12, 18 -> exactly the probe cap, so none is rejected as busy.
+            match i % 6 {
+                0 => {
+                    let (st, v) = get(&state, "/health_generate?timeout_ms=5000").await;
+                    assert_eq!(st, StatusCode::OK, "{v}");
+                }
+                1 | 3 | 5 => {
+                    let (st, sse) = post_chat(&state, &tool_request(true, 512)).await;
+                    assert_eq!(st, StatusCode::OK);
+                    let s = summarize_sse(&sse);
+                    assert_eq!(s.calls.len(), 2);
+                    assert_eq!(s.calls[0].arguments, CALL0_ARGS);
+                    assert_eq!(s.calls[1].arguments, CALL1_ARGS);
+                    assert_eq!(s.finish_reason.as_deref(), Some("tool_calls"));
+                }
+                _ => {
+                    let (st, body) = post_chat(&state, &tool_request(false, 512)).await;
+                    assert_eq!(st, StatusCode::OK);
+                    let v: Value = serde_json::from_str(&body).unwrap();
+                    let calls = v["choices"][0]["message"]["tool_calls"].as_array().unwrap();
+                    assert_eq!(calls[0]["function"]["arguments"], CALL0_ARGS);
+                    assert_eq!(calls[1]["function"]["arguments"], CALL1_ARGS);
+                }
+            }
+        }));
+    }
+    for t in tasks {
+        t.await.unwrap();
+    }
+    wait_for_no_live_slots(&dir).await;
+
+    // Probes that time out while competing with live traffic must not leak slots either.
+    set_mode(&dir, "hang");
+    let mut probes = Vec::new();
+    for _ in 0..8 {
+        let state = state.clone();
+        probes.push(tokio::spawn(async move {
+            get(&state, "/health_generate?timeout_ms=150").await.0
+        }));
+    }
+    for p in probes {
+        assert_eq!(p.await.unwrap(), StatusCode::SERVICE_UNAVAILABLE);
+    }
+    wait_for_no_live_slots(&dir).await;
+    wait_for_probes_drained(&state).await;
+    set_mode(&dir, "ok");
+    assert_eq!(get(&state, "/health_generate").await.0, StatusCode::OK);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn health_generate_single_stream_ok_timeout_and_fatal() {
+    let dir = temp_dir("health_single");
+    let vocab = build_vocab();
+    let first = vocab.id(b"Hello");
+    let lib = compile(
+        &dir,
+        "mock_health_single",
+        &MOCK_SINGLE_SRC.replace("@FIRST_TOKEN@", &first.to_string()),
+    );
+    let state = open_state(&dir, &lib, vocab);
+    assert!(!state.engine.supports_batching());
+
+    let (st, v) = get(&state, "/health_generate").await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+    assert_eq!(v["generated_tokens"], 1);
+
+    // Slow engine: probe times out with 503 while `/health` stays responsive.
+    set_mode(&dir, "slow");
+    let probe = tokio::spawn({
+        let state = state.clone();
+        async move { get(&state, "/health_generate?timeout_ms=150").await }
+    });
+    tokio::time::sleep(Duration::from_millis(40)).await;
+    let t0 = Instant::now();
+    assert_eq!(get(&state, "/health").await.0, StatusCode::OK);
+    assert!(t0.elapsed() < Duration::from_millis(100));
+    let (st, v) = probe.await.unwrap();
+    assert_eq!(st, StatusCode::SERVICE_UNAVAILABLE);
+    assert!(v["error"].as_str().unwrap().contains("did not complete"), "{v}");
+    // The timed-out probe is still inside the native call, so it keeps its probe slot.
+    assert_eq!(state.health_probes_in_flight(), 1);
+
+    // The stuck generation still holds the engine; the next probe waits for it and succeeds.
+    set_mode(&dir, "ok");
+    let (st, v) = get(&state, "/health_generate?timeout_ms=5000").await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+    wait_for_probes_drained(&state).await;
+
+    // Fatal device error -> 503 from the probe and from `/health`.
+    set_mode(&dir, "fatal");
+    let (st, v) = get(&state, "/health_generate").await;
+    assert_eq!(st, StatusCode::SERVICE_UNAVAILABLE);
+    assert!(v["error"].as_str().unwrap().contains("kimi_fast_prefill_chunk failed: -3"), "{v}");
+    assert_eq!(get(&state, "/health").await.0, StatusCode::SERVICE_UNAVAILABLE);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn health_generate_rejects_excess_probes_and_holds_slots_until_engine_drains() {
+    let (dir, state) = batched_state("health_saturate");
+
+    // Stall the native batch step: probes get admitted or queued but never finish.
+    let _unblock = UnblockOnDrop(dir.clone());
+    set_mode(&dir, "block");
+    let mut probes = Vec::new();
+    for _ in 0..HEALTH_GENERATE_MAX_CONCURRENT {
+        let state = state.clone();
+        probes.push(tokio::spawn(async move {
+            get(&state, "/health_generate?timeout_ms=200").await
+        }));
+    }
+    wait_for_probes_in_flight(&state, HEALTH_GENERATE_MAX_CONCURRENT).await;
+
+    // Cap saturated: an excess probe is rejected at once instead of waiting on a semaphore.
+    let t0 = Instant::now();
+    let (st, v) = get(&state, "/health_generate?timeout_ms=120000").await;
+    assert_eq!(st, StatusCode::SERVICE_UNAVAILABLE, "{v}");
+    assert_eq!(v["status"], "unhealthy");
+    assert!(v["error"].as_str().unwrap().contains("too many health probes"), "{v}");
+    assert!(t0.elapsed() < Duration::from_millis(100), "{:?}", t0.elapsed());
+    let t0 = Instant::now();
+    assert_eq!(get(&state, "/health").await.0, StatusCode::OK);
+    assert!(t0.elapsed() < Duration::from_millis(100));
+
+    for p in probes {
+        let (st, v) = p.await.unwrap();
+        assert_eq!(st, StatusCode::SERVICE_UNAVAILABLE);
+        assert!(v["error"].as_str().unwrap().contains("did not complete within 200 ms"), "{v}");
+    }
+    // The HTTP side gave up, but the scheduler is still stuck inside the native call and has
+    // not dropped the probes: their slots stay held, so new probes cannot pile up behind it.
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(state.health_probes_in_flight(), HEALTH_GENERATE_MAX_CONCURRENT);
+    let t0 = Instant::now();
+    let (st, v) = get(&state, "/health_generate").await;
+    assert_eq!(st, StatusCode::SERVICE_UNAVAILABLE);
+    assert!(v["error"].as_str().unwrap().contains("too many health probes"), "{v}");
+    assert!(t0.elapsed() < Duration::from_millis(100));
+
+    // Once the native call returns, the scheduler sweeps the cancelled probes and frees slots.
+    set_mode(&dir, "ok");
+    wait_for_probes_drained(&state).await;
+    wait_for_no_live_slots(&dir).await;
+    let (st, v) = get(&state, "/health_generate").await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+    wait_for_probes_drained(&state).await;
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn priority_probes_cannot_starve_queued_regular_requests() {
+    // One sequence slot: every admission decision is observable in the acquire log.
+    let (dir, state) = batched_state_with_slots("health_fair", Some(1));
+    let regular = |max_tokens: usize| {
+        json!({
+            "messages": [{"role": "user", "content": "Hi"}],
+            "max_tokens": max_tokens,
+            "stream": false,
+        })
+    };
+
+    // R1 occupies the only slot while the native step is stalled.
+    let _unblock = UnblockOnDrop(dir.clone());
+    set_mode(&dir, "block");
+    let r1 = tokio::spawn({
+        let state = state.clone();
+        async move { post_chat(&state, &regular(64)).await }
+    });
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while stat(&dir, "live") != 1 {
+        assert!(Instant::now() < deadline, "R1 was not admitted");
+        tokio::time::sleep(Duration::from_millis(2)).await;
+    }
+
+    // Queue R2 first, then a full backlog of probes that jump ahead of it.
+    let r2 = tokio::spawn({
+        let state = state.clone();
+        async move { post_chat(&state, &regular(65)).await }
+    });
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let mut probes = Vec::new();
+    for _ in 0..HEALTH_GENERATE_MAX_CONCURRENT {
+        let state = state.clone();
+        probes.push(tokio::spawn(async move {
+            get(&state, "/health_generate?timeout_ms=10000").await
+        }));
+    }
+    wait_for_probes_in_flight(&state, HEALTH_GENERATE_MAX_CONCURRENT).await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+
+    set_mode(&dir, "ok");
+    for r in [r1, r2] {
+        let (st, body) = r.await.unwrap();
+        assert_eq!(st, StatusCode::OK, "{body}");
+    }
+    for p in probes {
+        let (st, v) = p.await.unwrap();
+        assert_eq!(st, StatusCode::OK, "{v}");
+    }
+
+    // Admission order on the single slot: R1, then at most two probes, then the waiting R2,
+    // then the remaining probes (without the cap R2 would only run after all four probes).
+    let log: Vec<u32> = std::fs::read_to_string(dir.join("acquire_log"))
+        .unwrap()
+        .lines()
+        .map(|l| l.parse().unwrap())
+        .collect();
+    assert_eq!(log, [64, 1, 1, 65, 1, 1], "acquire order (max_tokens)");
+
+    wait_for_no_live_slots(&dir).await;
+    wait_for_probes_drained(&state).await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn second_tool_call_truncated_in_header_reports_length_in_both_modes() {
+    let (dir, state) = batched_state("tool_header_cut");
+
+    // The tool script's second call starts at token 56 (`<|open|>`) and its header `<|sep|>`
+    // is token 60: cuts at 57..=60 end inside the second call's open tag or header.
+    for max_tokens in 57usize..=60 {
+        let (st, sse) = post_chat(&state, &tool_request(true, max_tokens)).await;
+        assert_eq!(st, StatusCode::OK);
+        let stream = summarize_sse(&sse);
+        let (st, sync) = post_chat(&state, &tool_request(false, max_tokens)).await;
+        assert_eq!(st, StatusCode::OK);
+        assert_parity(&stream, &sync);
+        assert_eq!(
+            stream.finish_reason.as_deref(),
+            Some("length"),
+            "max_tokens={max_tokens}: a truncated second call must not report tool_calls"
+        );
+        assert_eq!(stream.calls.len(), 1, "max_tokens={max_tokens}: partial header not reported");
+        assert_eq!(stream.calls[0].arguments, CALL0_ARGS);
+    }
+
+    // Control: the first call is complete and the second call's header was parsed (61 tokens);
+    // the second call is unclosed, so the result is still `length`.
+    let (_, sse) = post_chat(&state, &tool_request(true, 61)).await;
+    let stream = summarize_sse(&sse);
+    assert_eq!(stream.finish_reason.as_deref(), Some("length"));
+    assert_eq!(stream.calls.len(), 2);
+
+    wait_for_no_live_slots(&dir).await;
+    let _ = std::fs::remove_dir_all(&dir);
+}

@@ -63,7 +63,7 @@ make -j$(nproc)
 # Standalone Rust OpenAI frontend (front/target/release/kimi-serve; requires Rust >= 1.88)
 (cd front && cargo build --release --locked)
 
-# Optional: run frontend unit & mock-FFI integration tests (28/28 tests)
+# Optional: run frontend unit & mock-FFI integration tests (45/45 tests)
 (cd front && cargo test --locked)
 ```
 
@@ -118,6 +118,8 @@ The per-node L2 NVMe prefix cache is **disabled by default** (zero directories o
 - `temperature` defaults to `0.0` (deterministic greedy); `seed` defaults to `0` with counter-based `Philox4x32` sampling.
 - Unknown `model` IDs return HTTP `404`; invalid sampling parameters or prompts exceeding `--max-model-len` return HTTP `400`; queue overload (`max_in_flight=64`) is rejected with HTTP `503` before prompt tokenization.
 - `response_format` and `tool_choice` constraints are not enforced; multimodal image parts are not supported by this text-only engine.
+- Streaming `tool_calls` are emitted incrementally: the first delta for each call carries `index`, `id`, `type`, and `function.name` as soon as the call header is parsed; later deltas carry only `index` and `function.arguments` fragments as tokens arrive. Concatenating the fragments of one `index` reproduces the non-streaming `function.arguments` byte-for-byte. Typed `<|open|>argument>` payloads render as a compact JSON object in model order (string values stream character by character; number/boolean/null/object/array values are emitted once complete; a repeated key keeps its first value); raw `<|open|>json>` payloads stream verbatim with surrounding whitespace trimmed.
+- `finish_reason` is `tool_calls` only when every started tool call was explicitly closed with `<|close|>call<|sep|>`. Otherwise the response still includes every parsed call (an unclosed call keeps its truncated `arguments` prefix, with no synthesized `}` or `{}`) and `finish_reason` falls back to the normal value: `"length"` when generation hit `max_tokens`, or `"stop"` when it ended at EOS or a stop sequence. Both streaming and non-streaming responses behave the same way. A call counts as unclosed when generation is cut off inside it, when the tools block or message ends before it is closed, or when the next `<|open|>call` tag starts before it is closed (the next call is then parsed separately and never merged into the unclosed one). If generation is cut inside a later call's opening tag or header, that call is omitted (its name is unknown) but the set is still treated as incomplete, so clients never see `tool_calls` for an incomplete set of calls.
 
 ---
 
@@ -172,6 +174,7 @@ Run the `python3 -m speedbench` commands below from a checkout of [`knapcio/spee
 
 ```bash
 curl -s http://127.0.0.1:8199/health
+curl -s "http://127.0.0.1:8199/health_generate?timeout_ms=10000"
 curl -s http://127.0.0.1:8199/v1/models
 curl -s http://127.0.0.1:8199/metrics
 
@@ -188,3 +191,10 @@ python3 -m speedbench load --url http://127.0.0.1:8199 --conc 1,2,4,8 --metrics
 # Long-context cold & prefix-cached evaluation (4K -> 128K):
 python3 -m speedbench longctx --url http://127.0.0.1:8199 --contexts 4k,8k,16k,32k,64k,128k --metrics
 ```
+
+`/health` only reports whether the engine handle is initialized and not latched unhealthy. `/health_generate` is an end-to-end liveness probe: it submits a real 1-token greedy generation (`max_tokens=1`, `temperature=0`) through the same scheduler/engine path as normal requests and returns `200 {"status":"ok","elapsed_ms":...,"timeout_ms":...,"generated_tokens":...}` when it completes within `timeout_ms` (default `10000`, clamped to `100..=120000`; a non-integer value returns `400`). It returns `503 {"status":"unhealthy","error":...,"elapsed_ms":...,"timeout_ms":...}` when the engine is latched unhealthy, the generation reports an error, or it does not finish in time (for example a hung rank or stalled collective).
+
+- Probes bypass the HTTP in-flight cap, are not counted in `/metrics` request/token counters, and never block `/health`.
+- At most `4` probes exist at once. A probe beyond that limit is rejected immediately with `503` (`"too many health probes in flight"`) instead of waiting, so probes cannot tie up HTTP connections.
+- In continuous-batching mode a probe is admitted ahead of queued regular requests, but at most `2` probes are admitted in a row while a regular request is waiting; the next free slot then goes to that request, so probes cannot starve real traffic. A probe still needs a free sequence slot: if all slots stay busy with long generations for longer than `timeout_ms`, it reports `503`. In single-stream mode the probe waits for the engine like any other request. Size `timeout_ms` for the expected worst-case wait under load.
+- On timeout the probe is cancelled and the HTTP request returns `503` right away, but the probe keeps its slot in the `4`-probe limit until the engine actually drops it. In batched mode, the scheduler releases the slot after its next cancellation sweep has released the probe's sequence. In single-stream mode, the slot is released when the native generation call returns. If the engine is stuck inside a native call (for example a hung collective), timed-out probes stay counted, so later probes get an immediate `503` and probes cannot pile up behind the stall. Sequence slots are never leaked: they are released as soon as the scheduler regains control.
