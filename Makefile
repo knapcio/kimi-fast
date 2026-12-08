@@ -45,7 +45,7 @@ NVME_CACHE_LIB   := nvme_cache_v8/libkimi_nvme_cache_v8.a
 ALL_LIBS         := $(DSPARK_LIB) $(SPEC_BOOST_LIB) $(V5K_LIB) $(CTX_LIB) $(COMM_LIB) $(PACK_LIB) $(SCHED_LIB) $(NVME_CACHE_LIB)
 
 ifneq ($(KIMI_PREFILL_V7),0)
-CU_SRCS        += src/kimi_prefill_v7_bridge.cu
+CU_SRCS        += src/kimi_prefill_v7_bridge.cu src/kimi_prefill_v7_replica.cu
 PREFILL_V7_LIB := prefill_v7/build/libkimi_prefill_v7.a
 ALL_LIBS       += $(PREFILL_V7_LIB)
 endif

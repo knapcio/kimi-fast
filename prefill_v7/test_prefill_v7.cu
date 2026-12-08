@@ -7,6 +7,7 @@
 //   5. shared_k2_prefill_v7: DEV-staged 2-CTA/SM bm=64 Shared MLP + Fused 64x160 BF16 TC Router
 //   6. moe_prefill_v7: Zero-Host-Sync 4xC BM=32 Fused FC1 + L2 7x5k BM=128 Down & 1-Warp Scatter
 //   7. DSA query-owner merge: per-owner rank-major Top-K merge == full all-gather merge (0-byte diff)
+//   8. Replicated shared K2 + router: row-owner fold of all six TP shards == TP6 partials folded in rank order
 #include "dense_mxfp8_v7.cuh"
 #include "kda_wy_v7.cuh"
 #include "dsa_tc_prefill_v7.cuh"
@@ -3207,6 +3208,213 @@ static bool test_dsa_owner_merge_v7(cudaStream_t stream) {
     return ok;
 }
 
+
+// ============================================================================
+// TEST 8: Prefill-only replicated shared K2 + router (the row owner holds all six TP shards)
+//   Shared: the owner folds the six shard partials in rank order on its own rows only
+//   (launch_shared_k2_prefill_v7_fold). The result must be byte-identical to running every TP shard on all
+//   rows (launch_shared_k2_prefill_v7, the sharded path) and folding (((((0 + p0) + p1) + p2) + p3) + p4) + p5,
+//   the comm_v5 owner-reduce order, on those rows.
+//   Router: the multi-shard router on the owner rows must equal each shard's router on all rows, row for row.
+//   Layouts: full-M owners, ping-pong halves packed [H0 owner rows | H1 owner rows], uneven and zero-row owners.
+// ============================================================================
+struct RepSeg {
+    uint32_t row0;  // first global row
+    uint32_t rows;
+};
+
+struct RepCtx {
+    const std::vector<kimi::LoadedLayer>* shards = nullptr;  // TP ranks 0..5 of layer 1
+    __nv_bfloat16*    d_x     = nullptr;  // [M_max, 7168]
+    __nv_bfloat16*    d_xpack = nullptr;  // [M_max, 7168] packed owner rows
+    float*            d_ref   = nullptr;  // [M_max, 7168] one shard partial
+    float*            d_own   = nullptr;  // [M_max, 7168] owner fold
+    float*            d_rscr  = nullptr;  // [M_max, 896]
+    kimi::RouterCand* d_rc    = nullptr;  // [M_max, 16] single-shard reference
+    kimi::RouterCand* d_rcm   = nullptr;  // [6, M_max, 16] multi-shard owner candidates
+    kimi_v7::SharedK2PrefillScratch* sc = nullptr;
+    cudaStream_t      stream  = nullptr;
+};
+
+static void rep_shard_ptrs(const kimi::LoadedLayer& L, const uint8_t*& g, const uint8_t*& u, const uint8_t*& d,
+                           const __half*& sc) {
+    g = L.shared_gate_k2; u = L.shared_up_k2; d = L.shared_down_k2; sc = L.shared_scales;
+}
+
+// Reference: TP6 shared partials on all M rows folded on the host in rank order, plus per-shard router lists.
+static bool rep_reference(RepCtx& c, uint32_t M, std::vector<float>& acc,
+                          std::vector<std::vector<kimi::RouterCand>>& rc) {
+    const size_t n = size_t(M) * KIMI_HIDDEN;
+    std::vector<float> part(n);
+    acc.assign(n, 0.0f);
+    rc.assign(6, std::vector<kimi::RouterCand>(size_t(M) * KIMI_TOP_K));
+    bool ok = true;
+    for (uint32_t s = 0u; s < 6u; s++) {
+        const kimi::LoadedLayer& L = (*c.shards)[s];
+        const uint8_t *g, *u, *d; const __half* sc;
+        rep_shard_ptrs(L, g, u, d, sc);
+        ok = kimi_v7::launch_shared_k2_prefill_v7(c.d_x, g, u, d, sc, c.d_ref, M, *c.sc, c.stream) && ok;
+        ok = kimi_v7::launch_router_bf16_tc_local_prefill_v7(c.d_x, L.w_router, L.router_bias, L.router_offset,
+                                                             L.router_count, c.d_rc, c.d_rscr, M, c.stream) && ok;
+        CHECK_CUDA(cudaStreamSynchronize(c.stream));
+        CHECK_CUDA(cudaMemcpy(part.data(), c.d_ref, n * sizeof(float), cudaMemcpyDeviceToHost));
+        CHECK_CUDA(cudaMemcpy(rc[s].data(), c.d_rc, rc[s].size() * sizeof(kimi::RouterCand), cudaMemcpyDeviceToHost));
+        for (size_t i = 0; i < n; i++) acc[i] = ((s == 0u) ? 0.0f : acc[i]) + part[i];
+    }
+    return ok;
+}
+
+// One owner: pack its segments, fold the six shards, run the multi-shard router per segment, compare bitwise.
+static bool rep_owner(RepCtx& c, const std::vector<RepSeg>& segs, const std::vector<float>& acc,
+                      const std::vector<std::vector<kimi::RouterCand>>& rc, uint64_t& sh_diff, uint64_t& rt_diff) {
+    uint32_t rows = 0u;
+    for (const RepSeg& sg : segs) {
+        CHECK_CUDA(cudaMemcpyAsync(c.d_xpack + uint64_t(rows) * KIMI_HIDDEN, c.d_x + uint64_t(sg.row0) * KIMI_HIDDEN,
+                                   size_t(sg.rows) * KIMI_HIDDEN * sizeof(__nv_bfloat16), cudaMemcpyDeviceToDevice,
+                                   c.stream));
+        rows += sg.rows;
+    }
+    if (rows == 0u) return true;
+    CHECK_CUDA(cudaMemsetAsync(c.d_own, 0xA5, size_t(rows) * KIMI_HIDDEN * sizeof(float), c.stream));
+    bool ok = true;
+    kimi_v7::RouterShardsV7 tab{};
+    for (uint32_t s = 0u; s < 6u; s++) {
+        const kimi::LoadedLayer& L = (*c.shards)[s];
+        const uint8_t *g, *u, *d; const __half* sc;
+        rep_shard_ptrs(L, g, u, d, sc);
+        ok = kimi_v7::launch_shared_k2_prefill_v7_fold(c.d_xpack, g, u, d, sc, c.d_own, rows, s == 0u,
+                                                       *c.sc, c.stream) && ok;
+        tab.w[s] = L.w_router; tab.bias[s] = L.router_bias;
+        tab.offset[s] = L.router_offset; tab.count[s] = L.router_count;
+    }
+    std::vector<float> own(size_t(rows) * KIMI_HIDDEN);
+    CHECK_CUDA(cudaStreamSynchronize(c.stream));
+    CHECK_CUDA(cudaMemcpy(own.data(), c.d_own, own.size() * sizeof(float), cudaMemcpyDeviceToHost));
+    uint32_t r_off = 0u;
+    for (const RepSeg& sg : segs) {
+        for (size_t i = 0; i < size_t(sg.rows) * KIMI_HIDDEN; i++) {
+            const float ref = acc[size_t(sg.row0) * KIMI_HIDDEN + i];
+            const float got = own[size_t(r_off) * KIMI_HIDDEN + i];
+            if (std::memcmp(&ref, &got, sizeof(float)) != 0 || !std::isfinite(got)) sh_diff++;
+        }
+        // The bridge runs the router per SP partition straight from the owner rows of that partition.
+        if (sg.rows > 0u) {
+            ok = kimi_v7::launch_router_bf16_tc_local_multi_prefill_v7(
+                     c.d_xpack + uint64_t(r_off) * KIMI_HIDDEN, tab, 6u, c.d_rcm, c.d_rscr, sg.rows, c.stream) && ok;
+            CHECK_CUDA(cudaStreamSynchronize(c.stream));
+            std::vector<kimi::RouterCand> got(size_t(6) * sg.rows * KIMI_TOP_K);
+            CHECK_CUDA(cudaMemcpy(got.data(), c.d_rcm, got.size() * sizeof(kimi::RouterCand), cudaMemcpyDeviceToHost));
+            for (uint32_t s = 0u; s < 6u; s++) {
+                const kimi::RouterCand* ref = rc[s].data() + size_t(sg.row0) * KIMI_TOP_K;
+                const kimi::RouterCand* gr  = got.data() + size_t(s) * sg.rows * KIMI_TOP_K;
+                for (size_t k = 0; k < size_t(sg.rows) * KIMI_TOP_K; k++) {
+                    if (std::memcmp(&ref[k], &gr[k], sizeof(kimi::RouterCand)) != 0) rt_diff++;
+                }
+            }
+        }
+        r_off += sg.rows;
+    }
+    return ok;
+}
+
+// pp_M0 == 0: full-M owners; otherwise ping-pong halves packed [H0 owner rows | H1 owner rows].
+static bool rep_case(RepCtx& c, uint32_t M, uint32_t pp_M0, const std::vector<float>& acc,
+                     const std::vector<std::vector<kimi::RouterCand>>& rc) {
+    uint64_t sh_diff = 0ull, rt_diff = 0ull;
+    uint32_t zero_owners = 0u;
+    bool ok = true;
+    for (uint32_t o = 0u; o < 6u; o++) {
+        std::vector<RepSeg> segs;
+        if (pp_M0 == 0u) {
+            segs.push_back({kimi_comm_v5_owner_row_begin(o, M, 6u), kimi_comm_v5_owner_row_count(o, M, 6u)});
+        } else {
+            const uint32_t pp_M1 = M - pp_M0;
+            segs.push_back({kimi_comm_v5_owner_row_begin(o, pp_M0, 6u), kimi_comm_v5_owner_row_count(o, pp_M0, 6u)});
+            segs.push_back({pp_M0 + kimi_comm_v5_owner_row_begin(o, pp_M1, 6u),
+                            kimi_comm_v5_owner_row_count(o, pp_M1, 6u)});
+        }
+        uint32_t rows = 0u;
+        for (const RepSeg& sg : segs) rows += sg.rows;
+        if (rows == 0u) zero_owners++;
+        ok = rep_owner(c, segs, acc, rc, sh_diff, rt_diff) && ok;
+    }
+    printf("  M=%4u %-9s zero_row_owners=%u : shared fold bit_diff=%llu | router cand bit_diff=%llu -> %s\n",
+           M, pp_M0 ? "ping-pong" : "full-M", zero_owners, (unsigned long long)sh_diff,
+           (unsigned long long)rt_diff, (ok && sh_diff == 0ull && rt_diff == 0ull) ? "PASS" : "FAIL");
+    return ok && sh_diff == 0ull && rt_diff == 0ull;
+}
+
+static bool test_replicated_shared_router_v7(const std::string& model_dir, const kimi::LoadedLayer& l1,
+                                             cudaStream_t stream) {
+    printf("\n===========================================================================\n");
+    printf("[8] Replicated shared K2 + router — row-owner fold of 6 TP shards == TP6 partials folded 0..5\n");
+    printf("===========================================================================\n");
+    std::vector<kimi::LoadedLayer> shards(6);
+    shards[0] = l1;  // shallow view of the caller's rank-0 layer (never freed here)
+    bool ok = true;
+    for (uint32_t r = 1u; r < 6u && ok; r++) {
+        kimi::Exlr8Loader ld(model_dir, r, 6u);
+        ok = ld.load_layer(1u, shards[r], /*load_moe=*/true) && shards[r].shared_gate_k2 != nullptr;
+    }
+    if (!ok) {
+        fprintf(stderr, "  ERROR: failed to load the TP6 shards of layer 1\n");
+    }
+    const uint32_t MAX_M = 4096u;
+    RepCtx c{};
+    c.shards = &shards;
+    c.stream = stream;
+    kimi_v7::SharedK2PrefillScratch sc{};
+    c.sc = &sc;
+    if (ok) {
+        std::vector<__nv_bfloat16> h_x(size_t(MAX_M) * KIMI_HIDDEN);
+        fill_rand_bf16(h_x, 8008u, 0.25f);
+        CHECK_CUDA(sc.alloc() ? cudaSuccess : cudaErrorUnknown);
+        CHECK_CUDA(cudaMalloc(&c.d_x,     h_x.size() * sizeof(__nv_bfloat16)));
+        CHECK_CUDA(cudaMalloc(&c.d_xpack, h_x.size() * sizeof(__nv_bfloat16)));
+        CHECK_CUDA(cudaMalloc(&c.d_ref,   size_t(MAX_M) * KIMI_HIDDEN * sizeof(float)));
+        CHECK_CUDA(cudaMalloc(&c.d_own,   size_t(MAX_M) * KIMI_HIDDEN * sizeof(float)));
+        CHECK_CUDA(cudaMalloc(&c.d_rscr,  size_t(MAX_M) * KIMI_EXPERTS * sizeof(float)));
+        CHECK_CUDA(cudaMalloc(&c.d_rc,    size_t(MAX_M) * KIMI_TOP_K * sizeof(kimi::RouterCand)));
+        CHECK_CUDA(cudaMalloc(&c.d_rcm,   size_t(6) * MAX_M * KIMI_TOP_K * sizeof(kimi::RouterCand)));
+        CHECK_CUDA(cudaMemcpy(c.d_x, h_x.data(), h_x.size() * sizeof(__nv_bfloat16), cudaMemcpyHostToDevice));
+
+        std::vector<float> acc;
+        std::vector<std::vector<kimi::RouterCand>> rc;
+        const uint32_t ms[3] = {4096u, 1000u, 5u};  // full chunk, uneven owners, zero-row owner
+        for (uint32_t M : ms) {
+            ok = rep_reference(c, M, acc, rc) && ok;
+            ok = rep_case(c, M, 0u, acc, rc) && ok;
+            if (M == 4096u) ok = rep_case(c, M, 2048u, acc, rc) && ok;  // bridge ping-pong split
+        }
+
+        // Timing: one TP6 shard on all M rows vs the owner's six shards on its packed 683 rows.
+        const uint32_t own = kimi_comm_v5_owner_row_count(0u, MAX_M, 6u);
+        const uint8_t *g, *u, *d; const __half* scl;
+        rep_shard_ptrs(l1, g, u, d, scl);
+        float ms_tp6 = bench_ms(stream, 2, 6, [&]() {
+            kimi_v7::launch_shared_k2_prefill_v7(c.d_x, g, u, d, scl, c.d_ref, MAX_M, sc, stream);
+        });
+        float ms_rep = bench_ms(stream, 2, 6, [&]() {
+            for (uint32_t s = 0u; s < 6u; s++) {
+                const uint8_t *g2, *u2, *d2; const __half* s2;
+                rep_shard_ptrs(shards[s], g2, u2, d2, s2);
+                kimi_v7::launch_shared_k2_prefill_v7_fold(c.d_x, g2, u2, d2, s2, c.d_own, own, s == 0u, sc, stream);
+            }
+        });
+        printf("  [Timing] shared TP6 shard M=%u: %.3f ms/L | replicated 6 shards x %u owner rows: %.3f ms/L\n",
+               MAX_M, ms_tp6, own, ms_rep);
+    }
+    sc.free();
+    cudaFree(c.d_x); cudaFree(c.d_xpack); cudaFree(c.d_ref); cudaFree(c.d_own);
+    cudaFree(c.d_rscr); cudaFree(c.d_rc); cudaFree(c.d_rcm);
+    for (uint32_t r = 1u; r < 6u; r++) {
+        shards[r].dense_buf.free();
+        shards[r].moe_tp6_buf.free();
+        shards[r].shared_k2_buf.free();
+    }
+    return ok;
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -3243,14 +3451,16 @@ int main(int argc, char** argv) {
     bool ok5 = test_shared_k2_router_v7(l1, stream);
     bool ok6 = test_moe_prefill_v7(l1, stream);
     bool ok7 = test_dsa_owner_merge_v7(stream);
+    bool ok8 = test_replicated_shared_router_v7(model_dir, l1, stream);
 
     CHECK_CUDA(cudaStreamDestroy(stream));
 
     printf("\n===========================================================================\n");
     printf("SUMMARY: [1] dense_mxfp8=%s  [2] kda_wy=%s  [3] dsa_tc=%s  [4] flash_mla=%s  [5] shared_k2=%s  [6] moe=%s"
-           "  [7] dsa_owner_merge=%s\n",
+           "  [7] dsa_owner_merge=%s  [8] replicated_shared_router=%s\n",
            ok1 ? "PASS" : "FAIL", ok2 ? "PASS" : "FAIL", ok3 ? "PASS" : "FAIL",
-           ok4 ? "PASS" : "FAIL", ok5 ? "PASS" : "FAIL", ok6 ? "PASS" : "FAIL", ok7 ? "PASS" : "FAIL");
+           ok4 ? "PASS" : "FAIL", ok5 ? "PASS" : "FAIL", ok6 ? "PASS" : "FAIL", ok7 ? "PASS" : "FAIL",
+           ok8 ? "PASS" : "FAIL");
     printf("===========================================================================\n");
-    return (ok1 && ok2 && ok3 && ok4 && ok5 && ok6 && ok7) ? 0 : 1;
+    return (ok1 && ok2 && ok3 && ok4 && ok5 && ok6 && ok7 && ok8) ? 0 : 1;
 }

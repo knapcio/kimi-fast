@@ -3528,6 +3528,139 @@ static void test_6rank_prefill_wire_cuts() {
     kimi_comm_v5_sim_destroy(mesh);
 }
 
+
+// ============================================================================
+// Test 12: Replicated-router row-owner merge through the unchanged down/router all-gather.
+//   Reference: every rank sends its own [rows, 16] candidate list (the TP6 router path).
+//   Replica: each row owner merges all six ranks' candidates for its own rows
+//   (kimi_comm_v5_router_owner_merge) and sends winners for owned rows, sentinels elsewhere.
+//   Router ids, gates and the down columns must be byte-identical on every rank, including cross-rank
+//   biased ties, NaN / -inf / invalid-id candidates, uneven owners and zero-row owners.
+// ============================================================================
+static CommV5RouterCand router_case_cand(uint32_t r, uint32_t row, uint32_t k) {
+    const uint32_t h = (row * 131u + k * 17u + r * 7u) % 97u;
+    CommV5RouterCand c{};
+    c.biased = 2.0f - 0.03125f * float(h % 41u);         // coarse grid -> many cross-rank ties
+    c.sig    = 0.25f + 0.001f * float((row + k * 3u + r) % 113u);
+    c.id     = r * 150u + ((k * 37u + row) % 150u);        // disjoint per-rank id ranges, unique within a rank
+    if (h == 3u)  c.id = 0xFFFFFFFFu;                       // invalid slot
+    if (h == 5u)  c.biased = std::numeric_limits<float>::quiet_NaN();
+    if (h == 11u) c.biased = -std::numeric_limits<float>::infinity();
+    if (h == 13u) c.biased = -1e38f;                        // router NaN replacement stays a valid candidate
+    return c;
+}
+
+static void wire_cut_router_owner_case(CommV5SimMesh* mesh, cudaStream_t* streams, uint32_t rows) {
+    constexpr uint32_t K = 16u, R = 3584u;
+    CommV5DownRouterDesc dr{};
+    const uint32_t dcols[6] = {608u, 608u, 608u, 608u, 576u, 576u};
+    uint32_t doff = 0u;
+    for (int r = 0; r < 6; r++) { dr.down_cols[r] = dcols[r]; dr.down_offs[r] = doff; doff += dcols[r]; }
+    dr.total_down_cols = doff;
+    dr.top_k = K;
+    dr.route_scale = 1.0f;
+
+    std::vector<std::vector<CommV5RouterCand>> hc(6, std::vector<CommV5RouterCand>(size_t(rows) * K));
+    std::vector<std::vector<uint16_t>> hd(6);
+    for (uint32_t r = 0; r < 6; r++) {
+        for (uint32_t row = 0; row < rows; row++) {
+            for (uint32_t k = 0; k < K; k++) hc[r][size_t(row) * K + k] = router_case_cand(r, row, k);
+        }
+        hd[r].resize(size_t(rows) * dcols[r]);
+        for (size_t i = 0; i < hd[r].size(); i++) hd[r][i] = host_f32_to_bf16(0.01f * float((i * 7u + r) % 211u));
+    }
+    __nv_bfloat16 *dd[6], *dod[2][6];
+    CommV5RouterCand *dc[6], *dsh[6], *dow[6];
+    float* dog[2][6];
+    uint32_t* doi[2][6];
+    for (uint32_t r = 0; r < 6; r++) {
+        const uint32_t my_r = kimi_comm_v5_owner_row_count(r, rows, 6);
+        // What the owner's replicated router produces: rank-major [6, my_r, K] for its own rows.
+        std::vector<CommV5RouterCand> sh(size_t(6) * std::max<uint32_t>(1u, my_r) * K);
+        const uint32_t r0 = kimi_comm_v5_owner_row_begin(r, rows, 6);
+        for (uint32_t s = 0; s < 6; s++) {
+            for (size_t i = 0; i < size_t(my_r) * K; i++) sh[size_t(s) * my_r * K + i] = hc[s][size_t(r0) * K + i];
+        }
+        CHECK_CUDA(cudaMalloc(&dd[r], hd[r].size() * 2));
+        CHECK_CUDA(cudaMalloc(&dc[r], hc[r].size() * sizeof(CommV5RouterCand)));
+        CHECK_CUDA(cudaMalloc(&dsh[r], sh.size() * sizeof(CommV5RouterCand)));
+        CHECK_CUDA(cudaMalloc(&dow[r], hc[r].size() * sizeof(CommV5RouterCand)));
+        for (int p = 0; p < 2; p++) {
+            CHECK_CUDA(cudaMalloc(&dod[p][r], size_t(rows) * R * 2));
+            CHECK_CUDA(cudaMalloc(&dog[p][r], size_t(rows) * K * 4));
+            CHECK_CUDA(cudaMalloc(&doi[p][r], size_t(rows) * K * 4));
+        }
+        CHECK_CUDA(cudaMemcpy(dd[r], hd[r].data(), hd[r].size() * 2, cudaMemcpyHostToDevice));
+        CHECK_CUDA(cudaMemcpy(dc[r], hc[r].data(), hc[r].size() * sizeof(CommV5RouterCand), cudaMemcpyHostToDevice));
+        CHECK_CUDA(cudaMemcpy(dsh[r], sh.data(), sh.size() * sizeof(CommV5RouterCand), cudaMemcpyHostToDevice));
+    }
+    CHECK_CUDA(cudaDeviceSynchronize());
+    for (uint32_t r = 0; r < 6; r++) {
+        CommV5DevMem m = kimi_comm_v5_sim_dev_mem(mesh, r);
+        const uint32_t my_r = kimi_comm_v5_owner_row_count(r, rows, 6);
+        const uint32_t r0   = kimi_comm_v5_owner_row_begin(r, rows, 6);
+        CHECK_TRUE(kimi_comm_v5_router_owner_merge(&dr, 6u, my_r ? dsh[r] : nullptr, my_r, r0, dow[r], rows,
+                                                   streams[r]) == 1, "12 owner merge launch rejected");
+        kimi_comm_v5_prefill_bulk_ag_down_router_send(&m, &dr, dd[r], dc[r], rows, 0u, streams[r]);
+        kimi_comm_v5_prefill_bulk_ag_down_router_wait(&m, &dr, dod[0][r], nullptr, nullptr, dog[0][r], doi[0][r],
+                                                      rows, 0u, streams[r]);
+        kimi_comm_v5_prefill_bulk_ag_down_router_send(&m, &dr, dd[r], dow[r], rows, 1u, streams[r]);
+        kimi_comm_v5_prefill_bulk_ag_down_router_wait(&m, &dr, dod[1][r], nullptr, nullptr, dog[1][r], doi[1][r],
+                                                      rows, 1u, streams[r]);
+    }
+    for (int r = 0; r < 6; r++) CHECK_CUDA(cudaStreamSynchronize(streams[r]));
+    uint32_t valid_ids = 0u;
+    for (uint32_t r = 0; r < 6; r++) {
+        CHECK_TRUE(kimi_comm_v5_sim_get_error(mesh, r) == COMM_V5_OK, "12 comm error");
+        std::vector<uint8_t> a(size_t(rows) * R * 2), b(a.size());
+        CHECK_CUDA(cudaMemcpy(a.data(), dod[0][r], a.size(), cudaMemcpyDeviceToHost));
+        CHECK_CUDA(cudaMemcpy(b.data(), dod[1][r], b.size(), cudaMemcpyDeviceToHost));
+        CHECK_TRUE(a == b, "12 down columns differ");
+        std::vector<uint32_t> i0(size_t(rows) * K), i1(i0.size());
+        std::vector<float> g0(i0.size()), g1(i0.size());
+        CHECK_CUDA(cudaMemcpy(i0.data(), doi[0][r], i0.size() * 4, cudaMemcpyDeviceToHost));
+        CHECK_CUDA(cudaMemcpy(i1.data(), doi[1][r], i1.size() * 4, cudaMemcpyDeviceToHost));
+        CHECK_CUDA(cudaMemcpy(g0.data(), dog[0][r], g0.size() * 4, cudaMemcpyDeviceToHost));
+        CHECK_CUDA(cudaMemcpy(g1.data(), dog[1][r], g1.size() * 4, cudaMemcpyDeviceToHost));
+        CHECK_TRUE(std::memcmp(i0.data(), i1.data(), i0.size() * 4) == 0, "12 router ids differ");
+        CHECK_TRUE(std::memcmp(g0.data(), g1.data(), g0.size() * 4) == 0, "12 router gates differ");
+        for (uint32_t id : i0) valid_ids += (id != 0xFFFFFFFFu) ? 1u : 0u;
+    }
+    for (uint32_t r = 0; r < 6; r++) {
+        CHECK_CUDA(cudaFree(dd[r])); CHECK_CUDA(cudaFree(dc[r])); CHECK_CUDA(cudaFree(dsh[r])); CHECK_CUDA(cudaFree(dow[r]));
+        for (int p = 0; p < 2; p++) {
+            CHECK_CUDA(cudaFree(dod[p][r])); CHECK_CUDA(cudaFree(dog[p][r])); CHECK_CUDA(cudaFree(doi[p][r]));
+        }
+    }
+    CHECK_TRUE(valid_ids > 0u, "12 case selected no experts");
+    std::printf("  PASS: 12 rows=%u owner-merged winners == full candidate lists (ids, gates, down; %u valid ids)\n",
+                rows, valid_ids);
+}
+
+static void test_6rank_router_owner_merge() {
+    std::printf("\n[Test 12] 6-Rank Replicated-Router Row-Owner Merge (down/router all-gather parity)...\n");
+    const int orig_1cta = kimi_comm_v5_get_pf_wait_1cta();
+    CommV5SimMesh* mesh = nullptr;
+    CHECK_TRUE(kimi_comm_v5_sim_create(6, 4u * 1024u * 1024u, 0, COMM_V5_DEFAULT_SINGLE_RAIL, &mesh) == COMM_V5_OK,
+               "Test 12 sim_create failed");
+    kimi_comm_v5_sim_set_delay_us(mesh, 50);
+    cudaStream_t streams[6];
+    check_nonblocking_streams(streams, 6);
+    for (int mode = 0; mode < 2; mode++) {
+        kimi_comm_v5_set_pf_wait_1cta(mode);
+        wire_cut_router_owner_case(mesh, streams, 37u);  // uneven owners (7,6,6,6,6,6)
+        wire_cut_router_owner_case(mesh, streams, 5u);   // zero-row owner
+    }
+    CommV5DownRouterDesc bad{};
+    CHECK_TRUE(kimi_comm_v5_router_owner_merge(&bad, 6u, nullptr, 0u, 0u, nullptr, 4u, streams[0]) == 0,
+               "12 NULL output accepted");
+    std::printf("  PASS: 12 invalid owner-merge arguments rejected without a launch\n");
+    kimi_comm_v5_set_pf_wait_1cta(orig_1cta);
+    kimi_comm_v5_sim_set_delay_us(mesh, 0);
+    for (int r = 0; r < 6; r++) CHECK_CUDA(cudaStreamDestroy(streams[r]));
+    kimi_comm_v5_sim_destroy(mesh);
+}
+
 int main() {
     std::printf("==========================================================================\n");
     std::printf(" kimi-fast/comm_v5 — 6x DGX Spark Dual-Rail CX-7 IB-Verbs Verification\n");
@@ -3543,8 +3676,9 @@ int main() {
     test_6rank_pf_wait_1cta_parity();
     test_6rank_row_col_scatter_reduce();
     test_6rank_prefill_wire_cuts();
+    test_6rank_router_owner_merge();
     std::printf("\n==========================================================================\n");
-    std::printf(" ALL 11 COMM_V5 HARDWARE & PARITY TESTS PASSED (0 ERRORS, 0-BYTE DIFF!)\n");
+    std::printf(" ALL 12 COMM_V5 HARDWARE & PARITY TESTS PASSED (0 ERRORS, 0-BYTE DIFF!)\n");
     std::printf("==========================================================================\n");
     return 0;
 }

@@ -1464,6 +1464,12 @@ static_assert(offsetof(kimi_v7::DsaScorePosV7, score) == 0u &&
               sizeof(kimi_v7::DsaScorePosV7) == 8u,
               "DsaScorePosV7 must match the 8-byte {float score, uint32_t pos} DSA owner-scatter wire ABI");
 
+static_assert(COMM_V5_MAX_RANKS == KIMI_TP_RANKS, "replica shard tables are indexed by TP rank");
+static_assert(sizeof(kimi::RouterCand) == sizeof(CommV5RouterCand) &&
+              offsetof(kimi::RouterCand, sig) == offsetof(CommV5RouterCand, sig) &&
+              offsetof(kimi::RouterCand, id) == offsetof(CommV5RouterCand, id),
+              "router candidates are reinterpreted as the comm_v5 wire record");
+
 struct PrefillCollectives {
     PrefillV7Workspace& ws;
     const PrefillV7RunArgs& args;
@@ -2392,6 +2398,9 @@ struct PrefillChunk {
     bool opt_sh_comm_ov{};
     bool opt_shared_direct_row{};   // requested: shared FFN reduced onto SP row owners (seq_sp + split shared)
     bool use_shared_direct_row{};   // effective for this chunk (also needs the split ms_in_f32 slab)
+    const PrefillReplicaSet* rep{};  // prefill-only replicated TP shards (nullptr when unused this chunk)
+    bool use_shared_replica{};      // shared FFN computed on the row owner with every TP shard (no shared wire)
+    bool use_router_replica{};      // router on the row owner too, so the MLP all-gather carries MXFP8 only
     uint32_t stage1_kv_cap{};
     bool opt_moe_prewht_fc1{};
     bool opt_moe_postwht_4pass{};
@@ -2742,6 +2751,100 @@ struct PrefillChunk {
         dummy_ms = 0.0;
     }
 
+    // Router replica scratch inside one r_scr region: [own_rows, 896] FP32 logits (fallback kernel) followed by
+    // rank-major [ranks, own_rows, 16] candidates.
+    size_t router_replica_scr_bytes(uint32_t own_rows) const {
+        return align256(size_t(own_rows) * KIMI_EXPERTS * sizeof(float)) +
+               size_t(collectives.sp_ranks) * own_rows * KIMI_TOP_K * sizeof(kimi::RouterCand);
+    }
+
+    // Rank-uniform: the replica set is built in lockstep at boot and every other input is derived from M.
+    void select_replicas() {
+        rep = nullptr;
+        use_shared_replica = false;
+        use_router_replica = false;
+        const PrefillReplicaSet* r = ws.replicas;
+        if (!r || !r->shared || !use_shared_direct_row || !tp6_sharded || !rdma ||
+            r->ranks != args.comm_mem->ranks || collectives.sp_ranks != r->ranks) {
+            return;
+        }
+        auto region_fits = [&](uint32_t region_rows) -> bool {
+            const uint32_t max_o = kimi_comm_v5_owner_row_count(0u, region_rows, collectives.sp_ranks);
+            return router_replica_scr_bytes(max_o) <= size_t(region_rows) * KIMI_EXPERTS * sizeof(float);
+        };
+        rep = r;
+        use_shared_replica = true;
+        use_router_replica = r->router && args.dr_desc != nullptr &&
+                             (pingpong_active ? (region_fits(pp_M0) && region_fits(pp_M1)) : region_fits(M));
+    }
+
+    const PrefillReplicaLayer* sh_rep(const kimi::LoadedLayer& L, uint32_t l) const {
+        if (!use_shared_replica || L.is_dense_ffn || !L.shared_gate_k2 || l >= KIMI_NUM_LAYERS) return nullptr;
+        const PrefillReplicaLayer& R = rep->layers[l];
+        for (uint32_t r = 0u; r < rep->ranks; r++) {
+            if (!R.shared_k2[r]) return nullptr;
+        }
+        return &R;
+    }
+
+    const PrefillReplicaLayer* rt_rep(const kimi::LoadedLayer& L, uint32_t l) const {
+        const PrefillReplicaLayer* R = use_router_replica ? sh_rep(L, l) : nullptr;
+        if (!R) return nullptr;
+        for (uint32_t r = 0u; r < rep->ranks; r++) {
+            if (!R->router_w[r] || !R->router_bias[r] || R->router_cnt[r] == 0u) return nullptr;
+        }
+        return R;
+    }
+
+    // Full shared FFN on `rows` owner rows: TP shards 0..ranks-1 folded in rank order into the row-owned FP32
+    // output, bit-identical to the row-owner reduce of the six TP partials.
+    bool run_shared_replica(const PrefillReplicaLayer& R, const __nv_bfloat16* x_own, uint32_t rows,
+                            float* out_own, cudaStream_t cst) {
+        for (uint32_t r = 0u; r < rep->ranks && rows > 0u; r++) {
+            const uint8_t* b = R.shared_k2[r];
+            if (!kimi_v7::launch_shared_k2_prefill_v7_fold(
+                    x_own, b, b + REP_SH_CODES_BYTES, b + 2u * REP_SH_CODES_BYTES,
+                    reinterpret_cast<const __half*>(b + 3u * REP_SH_CODES_BYTES),
+                    out_own, rows, r == 0u, ws.shk2_sc, cst)) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    // Router for one row region (full M or one ping-pong half): every TP shard's candidates on the owner rows,
+    // then the owner merge writes the region's [region_rows, 16] candidate rows (sentinels outside the owner
+    // rows) that the unchanged down/router all-gather distributes and merges.
+    bool run_router_replica(const PrefillReplicaLayer& R, const __nv_bfloat16* x_own, uint32_t own_rows,
+                            uint32_t own_off, uint32_t region_rows, kimi::RouterCand* out_cands,
+                            float* scr, cudaStream_t cst) {
+        auto* cands = reinterpret_cast<kimi::RouterCand*>(
+            reinterpret_cast<uint8_t*>(scr) + align256(size_t(own_rows) * KIMI_EXPERTS * sizeof(float)));
+        kimi_v7::RouterShardsV7 tab{};
+        for (uint32_t r = 0u; r < rep->ranks; r++) {
+            tab.w[r]      = R.router_w[r];
+            tab.bias[r]   = R.router_bias[r];
+            tab.offset[r] = R.router_off[r];
+            tab.count[r]  = R.router_cnt[r];
+        }
+        if (own_rows > 0u &&
+            !kimi_v7::launch_router_bf16_tc_local_multi_prefill_v7(x_own, tab, rep->ranks, cands, scr, own_rows, cst)) {
+            return false;
+        }
+        return kimi_comm_v5_router_owner_merge(
+                   args.dr_desc, rep->ranks, reinterpret_cast<const CommV5RouterCand*>(cands), own_rows, own_off,
+                   reinterpret_cast<CommV5RouterCand*>(out_cands), region_rows, cst) != 0;
+    }
+
+    // Row-owner BF16 MLP input of one SP partition (half 0 = H0 or full M, half 1 = H1). Router-replica layers
+    // keep only the owner rows, packed [H0 owner rows | H1 owner rows] at the start of ws.norm_bf16, so the
+    // replicated shared FFN covers both halves in one launch sequence; otherwise rows sit at gathered positions.
+    __nv_bfloat16* own_x(bool rt_local, uint32_t half) const {
+        if (!pingpong_active) return ws.norm_bf16 + uint64_t(my_r0) * KIMI_HIDDEN;
+        if (rt_local) return ws.norm_bf16 + uint64_t((half == 0u) ? 0u : my_h0) * KIMI_HIDDEN;
+        return ws.norm_bf16 + uint64_t((half == 0u) ? h0_r0 : (pp_M0 + h1_r0)) * KIMI_HIDDEN;
+    }
+
     void prepare_ffn_workspace() {
         collectives.col_desc = make_tp6_col_slice_desc(rdma ? args.comm_mem->ranks : 1u);
         collectives.my_up_cols = rdma ? collectives.col_desc.col_cnts[args.comm_mem->rank] : KIMI_HIDDEN;
@@ -2780,6 +2883,7 @@ struct PrefillChunk {
         has_split_slab = rdma && (opt_split_sh || opt_routed_norm) &&
                                     (ms_slab_bytes >= stage_bytes + seq_upper_cap + align256(128ull * KIMI_ROUTED_HIDDEN * 4ull));
         use_shared_direct_row = opt_shared_direct_row && has_split_slab;
+        select_replicas();
         start_profiling();
 
         ffn_stage_ptr = has_split_slab ? ms_base : reinterpret_cast<uint8_t*>(ws.ms_in_f32);
@@ -4121,12 +4225,15 @@ struct PrefillChunk {
         return KIMI_FAST_OK;
     }
 
+    // bf16_out (MLP norm only): row-local BF16 destination when the router and shared FFN run on the row
+    // owner; nullptr keeps the BF16 rows in sp_bf16_tmp for the BF16+MXFP8 all-gather.
     void launch_pp_attn_res_norm_half(const kimi::LoadedLayer& layer_ref,
                                       uint32_t cand_cnt,
                                       uint32_t bank_row_off,
                                       uint32_t rows_half,
                                       bool is_mlp,
-                                      cudaStream_t cst) {
+                                      cudaStream_t cst,
+                                      __nv_bfloat16* bf16_out = nullptr) {
         if (rows_half == 0u) return;
         kimi::AttnResPtrs ap{};
         ap.num_cands = cand_cnt;
@@ -4136,7 +4243,7 @@ struct PrefillChunk {
         if (is_mlp) {
             kimi::launch_attn_res_norm(
                 ap, layer_ref.mlp_res_norm, layer_ref.mlp_res_proj, layer_ref.post_attn_ln,
-                sp_bf16_tmp,
+                bf16_out ? bf16_out : sp_bf16_tmp,
                 sp_fp8_tmp,
                 sp_sc_tmp,
                 nullptr, rows_half, cst);
@@ -4154,12 +4261,16 @@ struct PrefillChunk {
             return fail_cuda("pp_w1_wait_b", l);
         }
         bool ok_h0 = true;
+        const PrefillReplicaLayer* rsh = sh_rep(L, l);
+        const PrefillReplicaLayer* rrt = rt_rep(L, l);
         if (tp6_sharded) {
             tmr->record(prof ? prof->ms_router : dummy_ms, [&]() {
-                ok_h0 = kimi_v7::launch_router_bf16_tc_local_prefill_v7(
-                    ws.norm_bf16, L.w_router, L.router_bias,
-                    L.router_offset, L.router_count,
-                    ws.r_cands, ws.r_scr, pp_M0, st);
+                ok_h0 = rrt
+                    ? run_router_replica(*rrt, own_x(true, 0u), my_h0, h0_r0, pp_M0, ws.r_cands, ws.r_scr, st)
+                    : kimi_v7::launch_router_bf16_tc_local_prefill_v7(
+                          ws.norm_bf16, L.w_router, L.router_bias,
+                          L.router_offset, L.router_count,
+                          ws.r_cands, ws.r_scr, pp_M0, st);
             });
             if (!ok_h0) return fail_cuda("router_tp6_h0", l);
 
@@ -4196,11 +4307,14 @@ struct PrefillChunk {
             });
             if (!ok_h0) return fail_cuda("down_proj_h0", l);
         }
-        if (L.shared_gate_k2) {
+        // Router-replica layers run the replicated shared FFN of both halves together with H1 (packed rows).
+        if (L.shared_gate_k2 && !(rsh && rrt)) {
             tmr->record(prof ? prof->ms_shared_k2 : dummy_ms, [&]() {
-                ok_h0 = kimi_v7::launch_shared_k2_prefill_v7(
-                    ws.norm_bf16, L.shared_gate_k2, L.shared_up_k2, L.shared_down_k2,
-                    L.shared_scales, ws.shared_f32, pp_M0, ws.shk2_sc, st);
+                ok_h0 = rsh
+                    ? run_shared_replica(*rsh, own_x(false, 0u), my_h0, owner_sh, st)
+                    : kimi_v7::launch_shared_k2_prefill_v7(
+                          ws.norm_bf16, L.shared_gate_k2, L.shared_up_k2, L.shared_down_k2,
+                          L.shared_scales, ws.shared_f32, pp_M0, ws.shk2_sc, st);
             });
             if (!ok_h0) return fail_cuda("shared_k2_h0", l);
         }
@@ -4287,7 +4401,9 @@ struct PrefillChunk {
             if (!L.is_mla) kda_idx++; else mla_idx++;
 
             // Window 1 (all 93 layers): overlap o_proj(H0/H1) on st with rs_add + attn_res_norm_mlp + ag on st_side!
-            const bool need_bf16 = !L.is_dense_ffn;
+            // Router and shared FFN on the row owner: the BF16 MLP input stays local, only MXFP8 is gathered.
+            const bool rt_local  = (rt_rep(L, l) != nullptr);
+            const bool need_bf16 = !L.is_dense_ffn && !rt_local;
             kimi_v7::Mxfp8WeightV7 wv7_o{};
             const bool o_cached = (pp_M0 >= 256u && pp_M1 >= 256u) &&
                                   try_repack_single(L.w_o, L.s_o, KIMI_HIDDEN, 2048u,
@@ -4315,7 +4431,8 @@ struct PrefillChunk {
                 collectives.comm_sp_rs_add_bf16(ws.proj_out, layer.prefix_ptr, pp_M0, KIMI_HIDDEN, st_side);
             });
             tmr->stream_record(st_side, prof ? prof->ms_attn_res : dummy_ms, [&]() {
-                launch_pp_attn_res_norm_half(L, bank_cnt + 1u, 0u, my_h0, true, st_side);
+                launch_pp_attn_res_norm_half(L, bank_cnt + 1u, 0u, my_h0, true, st_side,
+                                             rt_local ? own_x(true, 0u) : nullptr);
             });
             tmr->stream_record(st_side, prof ? prof->ms_comm : dummy_ms, [&]() {
                 if (need_bf16) {
@@ -4356,7 +4473,8 @@ struct PrefillChunk {
                                     pp_M1, KIMI_HIDDEN, st_side);
             });
             tmr->stream_record(st_side, prof ? prof->ms_attn_res : dummy_ms, [&]() {
-                launch_pp_attn_res_norm_half(L, bank_cnt + 1u, my_h0, my_h1, true, st_side);
+                launch_pp_attn_res_norm_half(L, bank_cnt + 1u, my_h0, my_h1, true, st_side,
+                                             rt_local ? own_x(true, 1u) : nullptr);
             });
             tmr->stream_record(st_side, prof ? prof->ms_comm : dummy_ms, [&]() {
                 if (need_bf16) {
@@ -4416,6 +4534,10 @@ struct PrefillChunk {
         const auto& L = layer.L;
         if (layer.pp_mlp_norm_ready) return;
         if (seq_sp) {
+            // Router and shared FFN on the row owner: keep the BF16 rows local and gather MXFP8 only.
+            const bool rt_local = need_bf16 && (rt_rep(L, layer.l) != nullptr);
+            __nv_bfloat16* bf16_out = rt_local ? own_x(true, 0u) : sp_bf16_tmp;
+            if (rt_local) need_bf16 = false;
             tmr->record(prof ? prof->ms_attn_res : dummy_ms, [&]() {
                 if (my_rows > 0u) {
                     kimi::AttnResPtrs ap_mlp{};
@@ -4425,7 +4547,7 @@ struct PrefillChunk {
                     }
                     kimi::launch_attn_res_norm(
                         ap_mlp, L.mlp_res_norm, L.mlp_res_proj, L.post_attn_ln,
-                        sp_bf16_tmp,
+                        bf16_out,
                         sp_fp8_tmp,
                         sp_sc_tmp,
                         nullptr, my_rows, st);
@@ -4636,6 +4758,8 @@ struct PrefillChunk {
         if (prof) prof->moe_layers++;
         run_mlp_res_norm(layer, M, true);
         bool ok = true;
+        const PrefillReplicaLayer* rsh = sh_rep(L, l);
+        const PrefillReplicaLayer* rrt = rt_rep(L, l);
 
         if (layer.pp_moe_h0_done) {
             // Step 6 of Window 1: H0 router + down_proj + shared_k2 already done!
@@ -4647,16 +4771,23 @@ struct PrefillChunk {
                 }
                 side_pending = true;
                 tmr->side_begin(st_side);
-                if (!kimi_v7::launch_shared_k2_prefill_v7(
-                        ws.norm_bf16 + uint64_t(pp_M0) * KIMI_HIDDEN,
-                        L.shared_gate_k2, L.shared_up_k2, L.shared_down_k2,
-                        L.shared_scales,
-                        ws.shared_f32 + uint64_t(pp_M0) * KIMI_HIDDEN,
-                        pp_M1, ws.shk2_sc, st_side)) {
+                // Router replica: packed [H0 | H1] owner rows -> owner_sh in one pass; else H1 owner rows only.
+                const bool sh_ok = rsh
+                    ? (rrt ? run_shared_replica(*rsh, own_x(true, 0u), my_pp_rows, owner_sh, st_side)
+                           : run_shared_replica(*rsh, own_x(false, 1u), my_h1,
+                                                owner_sh ? (owner_sh + uint64_t(my_h0) * KIMI_HIDDEN) : nullptr,
+                                                st_side))
+                    : kimi_v7::launch_shared_k2_prefill_v7(
+                          ws.norm_bf16 + uint64_t(pp_M0) * KIMI_HIDDEN,
+                          L.shared_gate_k2, L.shared_up_k2, L.shared_down_k2,
+                          L.shared_scales,
+                          ws.shared_f32 + uint64_t(pp_M0) * KIMI_HIDDEN,
+                          pp_M1, ws.shk2_sc, st_side);
+                if (!sh_ok) {
                     return fail_cuda("shared_k2_h1_side", l);
                 }
                 tmr->side_end(st_side, prof ? prof->ms_shared_k2 : dummy_ms);
-                if (!(opt_sh_comm_ov && has_split_slab)) {
+                if (rsh || !(opt_sh_comm_ov && has_split_slab)) {
                     if (cudaEventRecord(args.ev_join, st_side) != cudaSuccess) {
                         return fail_cuda("shared_k2_h1_ev_join", l);
                     }
@@ -4665,13 +4796,17 @@ struct PrefillChunk {
 
             if (tp6_sharded) {
                 tmr->record(prof ? prof->ms_router : dummy_ms, [&]() {
-                    ok = kimi_v7::launch_router_bf16_tc_local_prefill_v7(
-                        ws.norm_bf16 + uint64_t(pp_M0) * KIMI_HIDDEN,
-                        L.w_router, L.router_bias,
-                        L.router_offset, L.router_count,
-                        ws.r_cands + uint64_t(pp_M0) * KIMI_TOP_K,
-                        ws.r_scr   + uint64_t(pp_M0) * KIMI_EXPERTS,
-                        pp_M1, st);
+                    ok = rrt
+                        ? run_router_replica(*rrt, own_x(true, 1u), my_h1,
+                                             h1_r0, pp_M1, ws.r_cands + uint64_t(pp_M0) * KIMI_TOP_K,
+                                             ws.r_scr + uint64_t(pp_M0) * KIMI_EXPERTS, st)
+                        : kimi_v7::launch_router_bf16_tc_local_prefill_v7(
+                              ws.norm_bf16 + uint64_t(pp_M0) * KIMI_HIDDEN,
+                              L.w_router, L.router_bias,
+                              L.router_offset, L.router_count,
+                              ws.r_cands + uint64_t(pp_M0) * KIMI_TOP_K,
+                              ws.r_scr   + uint64_t(pp_M0) * KIMI_EXPERTS,
+                              pp_M1, st);
                 });
                 if (!ok) return fail_cuda("router_tp6_h1", l);
 
@@ -4720,11 +4855,14 @@ struct PrefillChunk {
             }
         } else {
             if (L.shared_gate_k2) {
+                const __nv_bfloat16* x_own = own_x(rrt != nullptr, 0u);
                 if (!use_side) {
                     tmr->record(prof ? prof->ms_shared_k2 : dummy_ms, [&]() {
-                        ok = kimi_v7::launch_shared_k2_prefill_v7(
-                            ws.norm_bf16, L.shared_gate_k2, L.shared_up_k2, L.shared_down_k2,
-                            L.shared_scales, ws.shared_f32, M, ws.shk2_sc, st);
+                        ok = rsh
+                            ? run_shared_replica(*rsh, x_own, my_rows, owner_sh, st)
+                            : kimi_v7::launch_shared_k2_prefill_v7(
+                                  ws.norm_bf16, L.shared_gate_k2, L.shared_up_k2, L.shared_down_k2,
+                                  L.shared_scales, ws.shared_f32, M, ws.shk2_sc, st);
                     });
                     if (!ok) return fail_cuda("shared_k2_sync", l);
                 } else {
@@ -4734,13 +4872,16 @@ struct PrefillChunk {
                     }
                     side_pending = true;
                     tmr->side_begin(st_side);
-                    if (!kimi_v7::launch_shared_k2_prefill_v7(
-                            ws.norm_bf16, L.shared_gate_k2, L.shared_up_k2, L.shared_down_k2,
-                            L.shared_scales, ws.shared_f32, M, ws.shk2_sc, st_side)) {
+                    const bool sh_ok = rsh
+                        ? run_shared_replica(*rsh, x_own, my_rows, owner_sh, st_side)
+                        : kimi_v7::launch_shared_k2_prefill_v7(
+                              ws.norm_bf16, L.shared_gate_k2, L.shared_up_k2, L.shared_down_k2,
+                              L.shared_scales, ws.shared_f32, M, ws.shk2_sc, st_side);
+                    if (!sh_ok) {
                         return fail_cuda("shared_k2_side", l);
                     }
                     tmr->side_end(st_side, prof ? prof->ms_shared_k2 : dummy_ms);
-                    if (!(opt_sh_comm_ov && has_split_slab)) {
+                    if (rsh || !(opt_sh_comm_ov && has_split_slab)) {
                         if (cudaEventRecord(args.ev_join, st_side) != cudaSuccess) {
                             return fail_cuda("shared_k2_ev_join", l);
                         }
@@ -4750,10 +4891,13 @@ struct PrefillChunk {
 
             if (tp6_sharded) {
                 tmr->record(prof ? prof->ms_router : dummy_ms, [&]() {
-                    ok = kimi_v7::launch_router_bf16_tc_local_prefill_v7(
-                        ws.norm_bf16, L.w_router, L.router_bias,
-                        L.router_offset, L.router_count,
-                        ws.r_cands, ws.r_scr, M, st);
+                    ok = rrt
+                        ? run_router_replica(*rrt, own_x(true, 0u), my_rows, my_r0, M,
+                                             ws.r_cands, ws.r_scr, st)
+                        : kimi_v7::launch_router_bf16_tc_local_prefill_v7(
+                              ws.norm_bf16, L.w_router, L.router_bias,
+                              L.router_offset, L.router_count,
+                              ws.r_cands, ws.r_scr, M, st);
                 });
                 if (!ok) return fail_cuda("router_tp6", l);
 
@@ -5038,7 +5182,8 @@ struct PrefillChunk {
         const uint32_t l = layer.l;
         bool ok = true;
         bool sh_comm_overlapped = false;
-        if (L.shared_gate_k2 && side_pending && opt_sh_comm_ov && has_split_slab) {
+        const bool sh_replica = (sh_rep(L, l) != nullptr);  // shared already final on the row owner, no reduce
+        if (L.shared_gate_k2 && !sh_replica && side_pending && opt_sh_comm_ov && has_split_slab) {
             if (cudaEventRecord(ws.ev_dr_done, st) != cudaSuccess ||
                 cudaStreamWaitEvent(st_side, ws.ev_dr_done, 0) != cudaSuccess) {
                 return fail_cuda("sh_comm_ov_sync", l);
@@ -5177,7 +5322,7 @@ struct PrefillChunk {
                     kimi::launch_routed_norm_quant(ws.moe_f32, L.routed_norm, ws.routed_fp8, ws.routed_sc, nullptr, M, st);
                 }
                 if (L.shared_gate_k2) {
-                    if (sh_comm_overlapped) {
+                    if (sh_replica || sh_comm_overlapped) {
                         owner_sh_ptr = owner_sh;
                     } else if (opt_split_sh) {
                         reduce_shared_to_owner(st);

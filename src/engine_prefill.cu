@@ -205,6 +205,7 @@ void PrefillWorkspace::free() {
 
 #ifdef KIMI_HAS_PREFILL_V7
 bool KimiEngine::ensure_pf_v7_ws() {
+    pf_v7_ws.replicas = pf_replicas.shared ? &pf_replicas : nullptr;
     if (pf_v7_ws.initialized) return true;
     kimi_prefill_v7::PrefillV7Config pcfg{};
     uint32_t pf_kv_len         = kv_cap;

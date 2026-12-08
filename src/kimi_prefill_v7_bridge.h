@@ -75,6 +75,55 @@ struct PrefillV7Profile {
     uint64_t dsa_pruned_bp = 0u;
 };
 
+// ============================================================================
+// Prefill-only replicated shared K2 + router shards. build_prefill_replicas() gathers the five peer TP6
+// shards of every MoE layer once at boot (comm_v5 all-gather); the row owner then computes the full shared
+// FFN and the full router for its own sequence-parallel rows. Decode keeps reading only its own shard.
+// ============================================================================
+inline constexpr size_t   REP_SH_CODES_BYTES = 8ull * 56ull * 4096ull;                       // one K2 projection
+inline constexpr size_t   REP_SH_BLOB_BYTES  = 3ull * REP_SH_CODES_BYTES + 24576ull * 2ull;  // gate|up|down|F16 scales
+inline constexpr uint32_t REP_RT_MAX_ROWS    = (KIMI_EXPERTS + KIMI_TP_RANKS - 1u) / KIMI_TP_RANKS;  // 150
+inline constexpr size_t   REP_RT_HDR_BYTES   = 256u;
+inline constexpr size_t   REP_ROW_BYTES      = 8192u;                                        // all-gather row
+inline constexpr size_t   REP_RT_BLOB_BYTES  =
+    ((REP_RT_HDR_BYTES + size_t(REP_RT_MAX_ROWS) * (KIMI_HIDDEN * 2u + 4u) + REP_ROW_BYTES - 1u) / REP_ROW_BYTES) *
+    REP_ROW_BYTES;                                                                            // hdr|w|bias|pad
+static_assert(REP_SH_BLOB_BYTES % REP_ROW_BYTES == 0u, "shared K2 blob must be a whole number of gather rows");
+
+struct PrefillReplicaLayer {
+    const uint8_t*       shared_k2[COMM_V5_MAX_RANKS]   = {};  // per TP rank [gate|up|down|scales]
+    const __nv_bfloat16* router_w[COMM_V5_MAX_RANKS]    = {};  // per TP rank [router_cnt, 7168]
+    const float*         router_bias[COMM_V5_MAX_RANKS] = {};  // per TP rank [router_cnt]
+    uint32_t             router_off[COMM_V5_MAX_RANKS]  = {};
+    uint32_t             router_cnt[COMM_V5_MAX_RANKS]  = {};
+};
+
+struct PrefillReplicaSet {
+    bool                shared = false;  // every MoE layer has all TP shards of shared_k2 (rank-uniform)
+    bool                router = false;  // ... and of the router (implies shared)
+    uint32_t            ranks  = 0u;
+    kimi::HostNumaBuf   buf{};           // peer shards only; the own shard is the live LoadedLayer data
+    PrefillReplicaLayer layers[KIMI_NUM_LAYERS] = {};
+
+    bool free();
+};
+
+// The layout is agreed before choosing a tier because the fallback also issues per-layer collectives.
+struct PrefillReplicaLayout {
+    uint32_t indices[KIMI_NUM_LAYERS]{};
+    uint32_t count = 0;
+
+    uint64_t peer_bytes(uint32_t ranks, bool with_router) const;
+};
+
+KimiFastStatus agree_prefill_replica_layout(CommV5Handle* comm, const kimi::LoadedLayer* layers,
+                                           uint32_t num_layers, PrefillReplicaLayout& layout);
+
+// An allocation OOM allows all ranks to retry a smaller tier. Other failures abort startup.
+KimiFastStatus build_prefill_replicas(CommV5Handle* comm, const CommV5DevMem* mem,
+                                      const kimi::LoadedLayer* layers, const PrefillReplicaLayout& layout,
+                                      bool with_router, cudaStream_t st, PrefillReplicaSet& out);
+
 // Reusable GPU-local prefill workspace (pure cudaMalloc, lifetime-aliased, <= 1.50 GiB @ M=4096!)
 struct PrefillV7Workspace {
     bool            initialized = false;
@@ -191,6 +240,9 @@ struct PrefillV7Workspace {
     uint32_t*      d_sh_bulk_rank_cnts  = nullptr;  // [COMM_V5_MAX_RANKS] owned logical page count per rank
     uint32_t       sh_tmp_cap           = 0u;       // MLA KV temp buffer capacity (tokens)
     uint32_t       sh_tmp_dsa_cap       = 0u;       // DSA K temp buffer capacity (tokens, decoupled from MLA)
+
+    // Non-owning, set by the engine (survives alloc/free): prefill-only replicated shared K2 / router shards.
+    const PrefillReplicaSet* replicas = nullptr;
 
     bool   alloc(const PrefillV7Config& c);
     void   free();

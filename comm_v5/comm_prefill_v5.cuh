@@ -1,6 +1,7 @@
 // comm_prefill_v5.cuh - Lossless prefill wire-cut collectives for comm_v5
 //   1. Up-only A2A wait with a row-local FP32 shared residual (shared FFN reduced on the row owner).
 //   2. DSA query-owner Top-K merge: (score, pos) scatter to row owners, then position-only gather.
+//   3. Row-owner router merge for the replicated router (local kernel feeding the down/router gather).
 // Both preserve the exact rank 0..ranks-1 FP32 fold / merge order of the baseline collectives.
 #ifndef KIMI_COMM_PREFILL_V5_CUH
 #define KIMI_COMM_PREFILL_V5_CUH
@@ -68,6 +69,23 @@ void kimi_comm_v5_prefill_dsa_pos_gather_wait(
     uint32_t chunk_rows,
     uint32_t keep_k,
     uint32_t prefill_slot,
+    cudaStream_t stream);
+
+// Row-owner router merge (local, no wire) for the prefill-only replicated router. `shard_cands` is rank-major
+// [ranks, own_rows, top_k]: the candidates every TP rank's router shard produces for this owner's rows.
+// Writes `out_cands` [half_rows, top_k]: rows [own_off, own_off + own_rows) receive the merged winners
+// (biased, sig, id) in merge order, every other row receives invalid sentinels {-inf, 0, 0xFFFFFFFF}.
+// Sending out_cands through kimi_comm_v5_prefill_bulk_ag_down_router_send/_wait (each row owned by
+// exactly one rank) reproduces the ids and gates of the full per-rank candidate lists bit for bit.
+// Returns 1 on launch, 0 on invalid arguments.
+int kimi_comm_v5_router_owner_merge(
+    const CommV5DownRouterDesc* desc,
+    uint32_t ranks,
+    const CommV5RouterCand* shard_cands,
+    uint32_t own_rows,
+    uint32_t own_off,
+    CommV5RouterCand* out_cands,
+    uint32_t half_rows,
     cudaStream_t stream);
 
 #ifdef __cplusplus
