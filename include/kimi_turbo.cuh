@@ -1,0 +1,209 @@
+// kimi_turbo.cuh — Opt-in `--turbo` W4A8 dense decode weights (MXFP4 E2M1 x MXFP8 E4M3 activations).
+//
+// Lossy and OFF by default. With turbo off nothing in this header is reached at run time.
+//
+// Hardware path: Blackwell sm_121a
+//   mma.sync.aligned.kind::mxf8f6f4.block_scale.scale_vec::1X.m16n8k32.row.col.f32.e4m3.e2m1.f32.ue8m0
+// A = the existing MXFP8 activations (E4M3 + UE8M0 / 32), unchanged.
+// B = E2M1 weights + UE8M0 / 32. In registers each E2M1 value sits in bits [5:2] of an 8-bit container
+//     (verified on GB10 silicon), so packed nibbles are expanded with 3 ALU ops per register.
+//
+// W4 tile layout (replaces the MXFP8 L1 tile W[N/8][K/64][8][64]):
+//   W4[N/8][K/64][8 rows g][4 lanes t][8 bytes] = 256 B per 8x64 tile.
+//   Lane (g, t) owns 8 bytes. Word b (b = 0, 1) holds 32-K block b of the tile. Byte i of a word holds
+//     low nibble  = K index  b*32 + off(t) + i
+//     high nibble = K index  b*32 + off(t) + 4 + i,       off(t) = 16*(t & 1) + 8*(t >> 1)
+//   off(t) is the K permutation the MXFP8 L1 kernels already apply to activations, so one 8-byte load per
+//   lane and tile gives both m16n8k32 B fragments of a K=64 step with no warp shuffle.
+// Scales: UE8M0 S4[N][K/32] row-major, the same shape and layout as the MXFP8 scale tensor.
+// Footprint: N*K/2 + N*K/32 bytes = 4.25 bits/weight (MXFP8: 8.25).
+#pragma once
+
+#include <cuda_bf16.h>
+#include <cuda_runtime.h>
+#include <stdint.h>
+#include "kimi_fast.h"
+
+// Unroll hint for the shared host/device helpers (host compilers would warn on a bare #pragma unroll).
+#if defined(__CUDA_ARCH__)
+#define KIMI_TURBO_UNROLL _Pragma("unroll")
+#else
+#define KIMI_TURBO_UNROLL
+#endif
+
+namespace kimi {
+
+// ---------------------------------------------------------------------------------------------
+// Bit-exact host/device helpers (shared by the boot quantizer kernel and the host test reference).
+// All arithmetic is integer so host and device choose identical scales and codes.
+// ---------------------------------------------------------------------------------------------
+
+// E4M3 byte -> signed integer in units of 2^-9 (exact for every finite E4M3 value).
+__host__ __device__ __forceinline__ int32_t turbo_e4m3_to_q9(uint8_t b) {
+    const int32_t e = int32_t((b >> 3) & 15u);
+    const int32_t m = int32_t(b & 7u);
+    const int32_t mag = (e == 0) ? m : ((8 + m) << (e - 1));
+    return (b & 0x80u) ? -mag : mag;
+}
+
+// Twice the E2M1 magnitude for codes 0..7: {0, 0.5, 1, 1.5, 2, 3, 4, 6} * 2.
+__host__ __device__ __forceinline__ int32_t turbo_e2m1_mag2(uint32_t code) {
+    return (code < 4u) ? int32_t(code) : int32_t(4u + 2u * (code - 4u));
+}
+
+// Round-to-nearest-even E2M1 magnitude code of x * 2^-d, saturating at 6.0.
+// x is in units of 2^-14 and -12 <= d <= 7 (callers guarantee it), so every threshold is an exact integer.
+__host__ __device__ __forceinline__ uint32_t turbo_e2m1_code(int32_t x, int32_t d) {
+    // Midpoints {0.25, 0.75, 1.25, 1.75, 2.5, 3.5, 5} * 4 = {1, 3, 5, 7, 10, 14, 20}; ties go to the even code.
+    const int32_t u = int32_t(1) << (d + 12);   // 0.25 * 2^d in units of 2^-14
+    return uint32_t(x > 1 * u) + uint32_t(x >= 3 * u) + uint32_t(x > 5 * u) + uint32_t(x >= 7 * u) +
+           uint32_t(x > 10 * u) + uint32_t(x >= 14 * u) + uint32_t(x > 20 * u);
+}
+
+// Re-quantizes one 32-element MXFP8 block (E4M3 bytes + UE8M0 scale) to MXFP4 (E2M1 codes + UE8M0 scale).
+// The new exponent is chosen by exact minimum squared error among {e0 - 1, e0}, where e0 is the smallest
+// exponent that needs no clipping. q8 = the 32 E4M3 bytes as 8 little-endian words; w4[t] receives the W4 tile
+// word of lane t (t = 0..3) for this block (see the layout above). Returns the new UE8M0 scale.
+__host__ __device__ inline uint8_t turbo_quant_block32(const uint32_t* q8, uint8_t s8, uint32_t* w4) {
+    int32_t x[32];  // |value| in units of 2^-14 (max 448 * 2^14 < 2^23)
+    int32_t amax = 0;
+    KIMI_TURBO_UNROLL
+    for (int i = 0; i < 32; i++) {
+        const int32_t q = turbo_e4m3_to_q9(uint8_t(q8[i >> 2] >> (8 * (i & 3))));
+        x[i] = (q < 0 ? -q : q) << 5;
+        amax = (x[i] > amax) ? x[i] : amax;
+    }
+    w4[0] = w4[1] = w4[2] = w4[3] = 0u;
+    if (amax == 0) return s8;
+    // e0 = smallest d with amax <= 6 * 2^d; amax >= 2^-9 implies e0 >= -11, and amax <= 448 implies e0 <= 7.
+    int32_t e0 = -11;
+    while ((int64_t(24) << (e0 + 12)) < int64_t(amax)) e0++;
+    int32_t best_d = e0;
+    int64_t best_err = -1;
+    for (int32_t d = e0 - 1; d <= e0; d++) {
+        if (int32_t(s8) + d < 0 || int32_t(s8) + d > 254) continue;
+        int64_t err = 0;
+        KIMI_TURBO_UNROLL
+        for (int i = 0; i < 32; i++) {
+            const int64_t deq = int64_t(turbo_e2m1_mag2(turbo_e2m1_code(x[i], d))) << (d + 13);
+            const int64_t diff = int64_t(x[i]) - deq;
+            err += diff * diff;
+        }
+        if (best_err < 0 || err < best_err) { best_err = err; best_d = d; }
+    }
+    if (best_err < 0) {  // scale range clamp (never hit by real weights)
+        best_d = (int32_t(s8) + e0 < 0) ? -int32_t(s8) : 254 - int32_t(s8);
+        if (best_d < -12) best_d = -12;
+    }
+    KIMI_TURBO_UNROLL
+    for (int i = 0; i < 32; i++) {
+        const uint32_t neg  = (q8[i >> 2] >> (8 * (i & 3) + 7)) & 1u;
+        const uint32_t code = turbo_e2m1_code(x[i], best_d) | ((neg && x[i] != 0) ? 8u : 0u);
+        // K index i of the block -> lane t = bit4 | bit3 << 1, byte i & 3, high nibble for bit 2.
+        const int t = ((i >> 4) & 1) | (((i >> 3) & 1) << 1);
+        w4[t] |= code << (8 * (i & 3) + 4 * ((i >> 2) & 1));
+    }
+    return uint8_t(int32_t(s8) + best_d);
+}
+
+// E2M1 code (sign << 3 | magnitude) -> E4M3 byte with the same value (exact: every E2M1 value is an E4M3 value).
+__host__ __device__ __forceinline__ uint8_t turbo_e2m1_to_e4m3(uint32_t code) {
+    const uint32_t mag = code & 7u;
+    const uint32_t e4 = (mag == 0u) ? 0x00u : (mag == 1u) ? 0x30u : (0x38u + ((mag - 2u) << 2));
+    return uint8_t(e4 | ((code & 8u) ? 0x80u : 0u));
+}
+
+// Position of K index kk (0..63) of row g inside a 256-byte W4 tile.
+__host__ __device__ __forceinline__ uint32_t turbo_w4_tile_byte(uint32_t g, uint32_t kk, uint32_t* hi_nibble) {
+    const uint32_t blk = kk >> 5u;
+    const uint32_t k32 = kk & 31u;
+    const uint32_t t = ((k32 >> 4u) & 1u) | (((k32 >> 3u) & 1u) << 1u);
+    const uint32_t j = k32 & 7u;
+    *hi_nibble = j >> 2u;
+    return g * 32u + t * 8u + blk * 4u + (j & 3u);
+}
+
+// ---------------------------------------------------------------------------------------------
+// Hook table. Every entry is nullptr unless turbo weights are registered in this process, so non-turbo runs and
+// the standalone sub-library tests (which compile kernels_dense_fp8.cu / prefill_v7 without the turbo sources)
+// see a no-op and need no extra link dependency. Filled by turbo_register(), cleared by turbo_clear_registry().
+// ---------------------------------------------------------------------------------------------
+struct Fp8Seg;
+struct RdmaQuarterHook;
+
+// prefill_v7 L1 consumers: rewrites turbo keys w[i], s[i] (rows[i] rows, shared K) to a temporary exact MXFP8
+// L1 copy in a per-stream scratch. Returns false only on a hard error (bad key, scratch allocation failure).
+using TurboMaterializeFn = bool (*)(const uint8_t** w, const uint8_t** s, const uint32_t* rows,
+                                    uint32_t count, uint32_t K, cudaStream_t stream);
+// Returns 1 and the W4 pointers for a turbo key, 0 for a regular MXFP8 pointer, -1 for a misaligned key.
+using TurboResolveFn = int (*)(const uint8_t* w, const uint8_t* s, uint32_t rows, uint32_t K,
+                               const uint8_t** w4, const uint8_t** s4);
+// Decode GEMV split: launches W4 segments on the W4A8 kernel and the rest on the MXFP8 kernel.
+// Returns false (nothing launched) when no segment is a turbo key.
+using TurboSplitGemvFn = bool (*)(const uint8_t* xq, const uint8_t* xs, const Fp8Seg* segs, uint32_t num_segs,
+                                  uint32_t K, const KimiStepState* d_state, uint32_t explicit_m,
+                                  const RdmaQuarterHook* rdma, cudaStream_t stream);
+
+struct TurboHooks {
+    TurboMaterializeFn materialize = nullptr;
+    TurboResolveFn     resolve     = nullptr;
+    TurboSplitGemvFn   split_gemv  = nullptr;
+};
+
+inline TurboHooks& turbo_hooks() {
+    static TurboHooks h;
+    return h;
+}
+
+inline bool turbo_materialize_l1(const uint8_t** w, const uint8_t** s, const uint32_t* rows,
+                                 uint32_t count, uint32_t K, cudaStream_t stream) {
+    TurboMaterializeFn fn = turbo_hooks().materialize;
+    return fn ? fn(w, s, rows, count, K, stream) : true;
+}
+
+// ---------------------------------------------------------------------------------------------
+// libkimi_fast entry points (defined in src/kernels_turbo_w4a8.cu).
+// ---------------------------------------------------------------------------------------------
+struct W4Seg {
+    const uint8_t* w4;     // W4 tiles [N/8][K/64][256 B]
+    const uint8_t* s4;     // UE8M0 [N][K/32]
+    __nv_bfloat16* out;    // [M, N]
+    uint32_t N;
+};
+
+// True once at least one tensor is registered (turbo active in this process).
+bool turbo_active();
+
+// Resolves an MXFP8 L1 (w, s) pair that may point anywhere inside a registered tensor (row offsets that are
+// multiples of 8). Returns 1 and fills w4/s4 for a turbo key, 0 for a regular MXFP8 pointer, -1 on a key
+// that does not line up (wrong row offset, scale mismatch, or rows overflow).
+int turbo_resolve(const uint8_t* w, const uint8_t* s, uint32_t rows, uint32_t K,
+                  const uint8_t** w4, const uint8_t** s4);
+
+// Boot quantizer: MXFP8 L1 tiles + UE8M0 scales -> W4 tiles + UE8M0 scales (bit-exact with
+// turbo_quant_block32). N % 8 == 0, K % 64 == 0.
+bool launch_turbo_quant_l1_to_w4(const uint8_t* w8, const uint8_t* s8, uint8_t* w4, uint8_t* s4,
+                                 uint32_t N, uint32_t K, cudaStream_t stream);
+
+// Exact expansion: W4 tiles -> MXFP8 L1 tiles (the scales are reused unchanged).
+bool launch_turbo_expand_w4_to_l1(const uint8_t* w4, uint8_t* w8, uint32_t N, uint32_t K, cudaStream_t stream);
+
+// W4A8 decode GEMV, M = 1..16 (reads active_rows from d_state when non-null), up to 8 segments per launch.
+// cfg < 0 selects the tuned configuration; cfg >= 0 forces one entry of the internal table (test/bench only).
+bool launch_w4a8_gemv_multi(const uint8_t* xq, const uint8_t* xs, const W4Seg* segs, uint32_t num_segs,
+                            uint32_t K, const KimiStepState* d_state, uint32_t explicit_m,
+                            cudaStream_t stream, int cfg = -1);
+int  turbo_w4a8_gemv_num_cfgs();
+const char* turbo_w4a8_gemv_cfg_name(int cfg);
+
+// W4A8 prefill/wide GEMM (any M) on W4 tiles; defined in src/kernels_dense_fp8.cu next to the MXFP8 GEMM.
+// launch_mxfp8_prefill_gemm forwards registered turbo keys here.
+bool launch_w4a8_prefill_gemm(const uint8_t* xq, const uint8_t* xs, const uint8_t* w4, const uint8_t* s4,
+                              __nv_bfloat16* out, uint32_t M, uint32_t N, uint32_t K, cudaStream_t stream);
+
+// Registry management (boot / teardown and the standalone test).
+bool turbo_register(const uint8_t* key_w, const uint8_t* key_s, const uint8_t* w4, const uint8_t* s4,
+                    uint32_t N, uint32_t K);
+void turbo_clear_registry();
+
+}  // namespace kimi

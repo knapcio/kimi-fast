@@ -1,6 +1,9 @@
 // kimi_pack_bridge.cpp — Strictly Isolated Translation Unit Bridging pack_v6::LoadedPackV6 -> kimi::LoadedLayer
 #include "../pack_v6/kimi_pack_v6.h"
 // Carefully isolate kimi_v6 helpers before including kimi_fast.h macros!
+#include <cuda.h>
+#include <cuda_runtime.h>
+#include <algorithm>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -12,7 +15,61 @@ namespace {
 
 struct PackV6Box {
     kimi_v6::LoadedPackV6 pack;
+    // --turbo: released SEC_DENSE slabs are re-backed by one shared read-only zero page so stray L2
+    // prefetches of the old MXFP8 addresses stay harmless. Unmapped before the section VA is freed.
+    std::vector<std::pair<uint64_t, size_t>> zero_maps;
+    uint64_t zero_handle = 0;
+    size_t   zero_len    = 0;
+
+    ~PackV6Box() {
+        for (const auto& m : zero_maps) cuMemUnmap(static_cast<CUdeviceptr>(m.first), m.second);
+        zero_maps.clear();
+        if (zero_handle) cuMemRelease(static_cast<CUmemGenericAllocationHandle>(zero_handle));
+        zero_handle = 0;
+    }
 };
+
+uint32_t dense_section_idx(const PackV6Box* box) {
+    const auto& secs = box->pack.sections;
+    for (uint32_t i = 0; i < secs.size(); i++) {
+        if (secs[i].kind == kimi_v6::SEC_DENSE && i < box->pack.section_bufs.size()) return i;
+    }
+    return 0xFFFFFFFFu;
+}
+
+// Maps the shared zero page at [va, va + len) (len = page size), zero-filling it on first use.
+bool map_zero_page(PackV6Box* box, uint64_t va, size_t len) {
+    CUmemAccessDesc acc{};
+    acc.location.type = CU_MEM_LOCATION_TYPE_DEVICE;
+    acc.location.id   = 0;
+    const bool first = (box->zero_handle == 0);
+    if (first) {
+        CUmemAllocationProp prop{};
+        prop.type          = CU_MEM_ALLOCATION_TYPE_PINNED;
+        prop.location.type = CU_MEM_LOCATION_TYPE_HOST_NUMA;
+        prop.location.id   = 0;
+        CUmemGenericAllocationHandle h = 0;
+        if (cuMemCreate(&h, len, &prop, 0) != CUDA_SUCCESS) return false;
+        box->zero_handle = static_cast<uint64_t>(h);
+        box->zero_len    = len;
+    }
+    const auto h = static_cast<CUmemGenericAllocationHandle>(box->zero_handle);
+    if (len != box->zero_len || cuMemMap(static_cast<CUdeviceptr>(va), len, 0, h, 0) != CUDA_SUCCESS) return false;
+    acc.flags = first ? CU_MEM_ACCESS_FLAGS_PROT_READWRITE : CU_MEM_ACCESS_FLAGS_PROT_READ;
+    bool ok = (cuMemSetAccess(static_cast<CUdeviceptr>(va), len, &acc, 1) == CUDA_SUCCESS);
+    if (ok && first) {
+        ok = (cudaMemset(reinterpret_cast<void*>(va), 0, len) == cudaSuccess) &&
+             (cudaDeviceSynchronize() == cudaSuccess);
+        acc.flags = CU_MEM_ACCESS_FLAGS_PROT_READ;
+        ok = ok && (cuMemSetAccess(static_cast<CUdeviceptr>(va), len, &acc, 1) == CUDA_SUCCESS);
+    }
+    if (!ok) {
+        cuMemUnmap(static_cast<CUdeviceptr>(va), len);
+        return false;
+    }
+    box->zero_maps.emplace_back(va, len);
+    return true;
+}
 
 bool file_exists(const std::string& p) {
     struct stat st{};
@@ -146,6 +203,60 @@ void free_pack_v6_bridge(PackV6OwnedHandle* handle) {
     if (!handle) return;
     delete handle->box;
     delete handle;
+}
+
+bool pack_v6_dense_spans(PackV6OwnedHandle* handle, std::vector<PackDenseSpan>& out) {
+    out.clear();
+    if (!handle || !handle->box) return false;
+    const uint32_t sec = dense_section_idx(handle->box);
+    if (sec == 0xFFFFFFFFu) return false;
+    const auto& pk = handle->box->pack;
+    for (const auto& td : pk.tensors) {
+        if (td.section_idx != sec) continue;
+        const void* p = pk.tensor_ptr(td);
+        if (!p) return false;
+        out.push_back({reinterpret_cast<uintptr_t>(p), td.byte_len, td.layer_idx});
+    }
+    std::sort(out.begin(), out.end(),
+              [](const PackDenseSpan& a, const PackDenseSpan& b) { return a.ptr < b.ptr; });
+    return true;
+}
+
+uint64_t pack_v6_release_dense_slabs(PackV6OwnedHandle* handle, const std::vector<PackDenseSpan>& spans,
+                                     const std::vector<uint8_t>& live) {
+    if (!handle || !handle->box || live.size() != spans.size()) return 0;
+    PackV6Box* box = handle->box;
+    const uint32_t sec = dense_section_idx(box);
+    if (sec == 0xFFFFFFFFu) return 0;
+    auto& vb = box->pack.section_bufs[sec];
+    if (!vb.is_vmm || !vb.ptr || vb.gran == 0) return 0;
+    const uint64_t base = reinterpret_cast<uint64_t>(vb.ptr);
+    uint64_t released = 0;
+    for (auto& sl : vb.slabs) {
+        if (sl.len == 0 || sl.handle == 0 || (sl.len % vb.gran) != 0) continue;
+        const uint64_t lo = base + sl.off, hi = lo + sl.len;
+        // First span that could overlap [lo, hi): spans are sorted by address and never overlap each other.
+        auto it = std::lower_bound(spans.begin(), spans.end(), lo,
+                                   [](const PackDenseSpan& s, uint64_t v) { return s.ptr + s.bytes <= v; });
+        bool busy = false;
+        for (; it != spans.end() && it->ptr < hi; ++it) {
+            if (live[size_t(it - spans.begin())] && it->bytes > 0) { busy = true; break; }
+        }
+        if (busy) continue;
+        if (cuMemUnmap(static_cast<CUdeviceptr>(lo), sl.len) != CUDA_SUCCESS) continue;
+        cuMemRelease(static_cast<CUmemGenericAllocationHandle>(sl.handle));
+        released += sl.len;
+        for (uint64_t va = lo; va < hi; va += vb.gran) {
+            if (!map_zero_page(box, va, vb.gran)) {
+                std::fprintf(stderr, "[pack_v6 bridge] turbo: zero-page re-backing failed at %p (VA left unmapped)\n",
+                             reinterpret_cast<void*>(va));
+                break;
+            }
+        }
+        sl.len = 0;
+        sl.handle = 0;
+    }
+    return released;
 }
 
 bool try_load_pack_v6_bridge(

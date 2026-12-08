@@ -136,6 +136,8 @@ typedef struct KimiFastConfig {
     uint32_t    enable_ec_mxfp8;     // 1 = lossless Huffman MXFP8
     uint32_t    enable_dspark;       // 1 = GPU-resident Beam-Tree DSpark
     uint32_t    enable_l2_prefetch;  // 1 = RDMA-wait paced L2 prefetch
+    uint32_t    enable_turbo;        // 1 = opt-in LOSSY W4A8 dense decode weights (--turbo); 0 = lossless default.
+                                     //     Occupies the former padding slot: struct size/offsets are unchanged.
     const char* pack_path;           // Path to rank{r}.kimi (2 MiB aligned)
     const char* rdma_devs;           // e.g. "rocep1s0f0:3,roceP2p1s0f0:3"
     const char* peers;               // Comma-separated peer endpoints

@@ -63,6 +63,11 @@ KimiEngine::~KimiEngine() {
     if (ev_split) cudaEventDestroy(ev_split);
     if (stream_side) cudaStreamDestroy(stream_side);
     if (stream_main) cudaStreamDestroy(stream_main);
+    if (turbo) {
+        turbo_release(*turbo);
+        delete turbo;
+        turbo = nullptr;
+    }
     if (pack_v6_handle) {
         // Clear non-owning pointer aliases before freeing pack_v6 VMM slabs!
         for (auto& L : layers) L.moe_tp6_buf.ptr = nullptr;
@@ -550,6 +555,12 @@ struct EngineInit {
             }
         }
 
+        // Opt-in --turbo: requantize dense decode weights to W4 on GPU and release the MXFP8 copies.
+        if (cfg->enable_turbo != 0u) {
+            auto rc = enable_turbo_weights();
+            if (rc != KIMI_FAST_OK) return rc;
+        }
+
         // Load MXFP8 DSpark from KIMI_FAST_DSPARK
         if (cfg->enable_dspark && !eng->has_dspark_loaded()) {
             if (const char* dspark_dir = std::getenv("KIMI_FAST_DSPARK")) {
@@ -565,6 +576,30 @@ struct EngineInit {
             legacy_ctx_cap = 4096u;
         }
         if (!eng->alloc_activations_and_state(legacy_ctx_cap)) {
+            delete eng;
+            return KIMI_FAST_ERR_OOM;
+        }
+        return KIMI_FAST_OK;
+    }
+
+    KimiFastStatus enable_turbo_weights() {
+        if (cfg->enable_turbo != 1u) {
+            std::fprintf(stderr, "[kimi_fast r%u] enable_turbo=%u is not a valid value (expected 0 or 1); refusing to boot\n",
+                         cfg->rank, cfg->enable_turbo);
+            delete eng;
+            return KIMI_FAST_ERR_INVALID_ARG;
+        }
+        if (eng->weights_v7_repacked) {
+            std::fprintf(stderr, "[kimi_fast r%u] --turbo requires L1-tiled dense weights (v7 repack active)\n", cfg->rank);
+            delete eng;
+            return KIMI_FAST_ERR_INVALID_ARG;
+        }
+        eng->turbo = new (std::nothrow) kimi::TurboBootState();
+        if (!eng->turbo ||
+            !kimi::turbo_convert_layers(eng->layers, eng->num_layers,
+                                        eng->used_pack_v6 ? eng->pack_v6_handle : nullptr,
+                                        cfg->rank, *eng->turbo, eng->stream_main)) {
+            std::fprintf(stderr, "[kimi_fast r%u] --turbo dense weight conversion failed\n", cfg->rank);
             delete eng;
             return KIMI_FAST_ERR_OOM;
         }
@@ -849,6 +884,7 @@ struct EngineInit {
                                   (eng->opt_kda_inter48       ? (1u << 12) : 0u) |
                                   (eng->opt_moe_prewht_fc1    ? (1u << 13) : 0u) |
                                   (eng->opt_moe_postwht_4pass ? (1u << 14) : 0u) |
+                                  (eng->turbo                 ? (1u << 15) : 0u) |  // lossy --turbo W4A8
                                   pf_wire_cut_bits;
             local_d.max_concurrency       = eng->max_concurrency;
             constexpr uint32_t tmp_mla_code = (262144u - 81920u) >> 8u;
@@ -1008,7 +1044,7 @@ struct EngineInit {
             fp_d.batch_spec_cfg = (fp_d.batch_spec_cfg & ~0xffu) | 6u;
             fp_d.spec_dyn_m     &= 1u;
             fp_d.sharded_kv     &= (1u | (0x7FFu << 18u));
-            fp_d.sched_ready    &= (1u | (1u << 12u) | (1u << 13u) | (1u << 14u));
+            fp_d.sched_ready    &= (1u | (1u << 12u) | (1u << 13u) | (1u << 14u) | (1u << 15u));
             if (eng->opt_kda_slots == 0u &&
                 eng->num_layers >= 64u && eng->sched != nullptr) {
                 fp_d.kda_slab_slots = std::max<uint32_t>(eng->max_concurrency + 6u, 22u);

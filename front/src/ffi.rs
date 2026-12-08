@@ -54,6 +54,8 @@ pub struct KimiFastConfig {
     pub enable_ec_mxfp8: u32,
     pub enable_dspark: u32,
     pub enable_l2_prefetch: u32,
+    /// 1 = opt-in lossy W4A8 dense decode weights (`--turbo`); occupies the former padding slot.
+    pub enable_turbo: u32,
     pub pack_path: *const c_char,
     pub rdma_devs: *const c_char,
     pub peers: *const c_char,
@@ -1122,6 +1124,16 @@ pub struct FastEngine {
 
 impl FastEngine {
     pub fn open(lib: KimiFastLib, p: &InitParams<'_>) -> Result<Self, String> {
+        Self::open_with_turbo(lib, p, false)
+    }
+
+    /// Like [`FastEngine::open`]; `enable_turbo` selects the opt-in lossy W4A8 dense decode weights
+    /// (`--turbo`). Every rank of a cluster must pass the same value (checked by the startup digest).
+    pub fn open_with_turbo(
+        lib: KimiFastLib,
+        p: &InitParams<'_>,
+        enable_turbo: bool,
+    ) -> Result<Self, String> {
         let pack_c =
             CString::new(p.pack_path.to_string_lossy().as_ref()).map_err(|e| e.to_string())?;
         let rdma_c = CString::new(p.rdma_devs).map_err(|e| e.to_string())?;
@@ -1135,6 +1147,7 @@ impl FastEngine {
             enable_ec_mxfp8: u32::from(p.enable_ec_mxfp8),
             enable_dspark: u32::from(p.enable_dspark),
             enable_l2_prefetch: u32::from(p.enable_l2_prefetch),
+            enable_turbo: u32::from(enable_turbo),
             pack_path: pack_c.as_ptr(),
             rdma_devs: rdma_c.as_ptr(),
             peers: peers_c.as_ptr(),
@@ -1775,6 +1788,7 @@ mod tests {
         assert_eq!(offset_of!(KimiFastConfig, enable_ec_mxfp8), 16);
         assert_eq!(offset_of!(KimiFastConfig, enable_dspark), 20);
         assert_eq!(offset_of!(KimiFastConfig, enable_l2_prefetch), 24);
+        assert_eq!(offset_of!(KimiFastConfig, enable_turbo), 28);
         assert_eq!(offset_of!(KimiFastConfig, pack_path), 32);
         assert_eq!(offset_of!(KimiFastConfig, rdma_devs), 40);
         assert_eq!(offset_of!(KimiFastConfig, peers), 48);

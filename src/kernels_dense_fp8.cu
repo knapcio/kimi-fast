@@ -6,6 +6,7 @@
 //   S[N/32][K/32]                               (UE8M0 scale per 32-element block)
 #include "kimi_kernels.cuh"
 #include "kimi_ptx.cuh"
+#include "kimi_turbo.cuh"
 #include "../comm_v5/comm_ptx_v5.cuh"
 #include <cstdio>
 #ifdef KIMI_HAS_PREFILL_V7
@@ -381,6 +382,11 @@ void launch_mxfp8_gemv_multi(
                          static_cast<const void*>(sg.out));
             return;
         }
+    }
+    // Opt-in --turbo: segments registered as W4 weights run on the W4A8 kernel (no-op when turbo is off).
+    if (TurboSplitGemvFn split = turbo_hooks().split_gemv;
+        !is_v7 && split && split(xq, xs, segs, num_segs, K, d_state, explicit_m, rdma, stream)) {
+        return;
     }
     RdmaQuarterHook rh{};
     if (rdma) rh = *rdma;
@@ -954,12 +960,15 @@ void launch_mxfp8_gemv_bf16_in_k128(
 //    OR 4(M) x 2(N) -> each warp computes 32(2x16) x 64(8x8):
 //    4x2 with 32x64 per warp: A reused 8x in registers, B reused 2x -> 2x arithmetic intensity!
 //    Double-buffered A [2][128][64] (16 KB) + B [2][16][512] (16 KB) + scales (1 KB) = 33 KB!
+//    W4 = true (opt-in --turbo): B is W4 tiles [N/8][K/64][256 B] of E2M1 (include/kimi_turbo.cuh), staged in
+//    the first 256 B of each B row; fragments come straight from SMEM without shuffles.
 // ============================================================================
+template <bool W4 = false>
 __global__ __launch_bounds__(256, 2)
 void kimi_mxfp8_prefill_gemm_kernel(
     const uint8_t* __restrict__ xq,      // [M, K]
     const uint8_t* __restrict__ xs,      // [M, K/32]
-    const uint8_t* __restrict__ w_tiled, // L1 tiled [N/8][K/64][8][64]
+    const uint8_t* __restrict__ w_tiled, // L1 tiled [N/8][K/64][8][64] (W4: [N/8][K/64][256 B])
     const uint8_t* __restrict__ ws,      // [N][K/32]
     __nv_bfloat16* __restrict__ out,     // [M, N]
     uint32_t M, uint32_t N, uint32_t K)
@@ -1011,15 +1020,24 @@ void kimi_mxfp8_prefill_gemm_kernel(
                 *reinterpret_cast<uint4*>(&sm_a[st][r][seg * 16u]) = make_uint4(0u, 0u, 0u, 0u);
             }
         }
-        // B: 16 L1-tiles x 512B = 512 x 16B -> 2 loads/thread!
-#pragma unroll
-        for (int c = 0; c < 2; c++) {
-            uint32_t idx = threadIdx.x + c * 256u;
-            uint32_t tile8 = idx >> 5u;       // 0..15
-            uint32_t off16 = (idx & 31u) * 16u;
+        if constexpr (W4) {
+            // B: 16 W4 tiles x 256B = 256 x 16B -> 1 load/thread
+            uint32_t tile8 = threadIdx.x >> 4u;
+            uint32_t off16 = (threadIdx.x & 15u) * 16u;
             uint32_t gn = min(n_cta + tile8 * 8u, N - 8u);
             cp_async16(&sm_b[st][tile8][off16],
-                       w_tiled + uint64_t(gn >> 3u) * (uint64_t(K) * 8u) + uint64_t(p) * 512u + off16);
+                       w_tiled + uint64_t(gn >> 3u) * (uint64_t(K) * 4u) + uint64_t(p) * 256u + off16);
+        } else {
+            // B: 16 L1-tiles x 512B = 512 x 16B -> 2 loads/thread!
+#pragma unroll
+            for (int c = 0; c < 2; c++) {
+                uint32_t idx = threadIdx.x + c * 256u;
+                uint32_t tile8 = idx >> 5u;       // 0..15
+                uint32_t off16 = (idx & 31u) * 16u;
+                uint32_t gn = min(n_cta + tile8 * 8u, N - 8u);
+                cp_async16(&sm_b[st][tile8][off16],
+                           w_tiled + uint64_t(gn >> 3u) * (uint64_t(K) * 8u) + uint64_t(p) * 512u + off16);
+            }
         }
         // Scales: threads 0..127 load A scales, threads 128..255 load B scales
         if (threadIdx.x < 128u) {
@@ -1067,9 +1085,23 @@ void kimi_mxfp8_prefill_gemm_kernel(
 #pragma unroll
         for (int ni = 0; ni < 8; ni++) {
             uint32_t t8 = wx * 8u + ni;
-            uint4 w = *reinterpret_cast<const uint4*>(&sm_b[cur][t8][g * 64u + t * 16u]);
             uint32_t sfb0 = uint32_t(sm_sb[cur][t8 * 8u + g][0]);
             uint32_t sfb1 = uint32_t(sm_sb[cur][t8 * 8u + g][1]);
+            if constexpr (W4) {
+                const uint2 q = *reinterpret_cast<const uint2*>(&sm_b[cur][t8][g * 32u + t * 8u]);
+                uint32_t b0_0, b1_0, b0_1, b1_1;
+                w4_word_to_b(q.x, b0_0, b1_0);
+                w4_word_to_b(q.y, b0_1, b1_1);
+#pragma unroll
+                for (int mi = 0; mi < 2; mi++) {
+                    mma_a8w4_m16n8k32(acc[mi][ni], a0_0[mi].x, a1_0[mi].x, a0_0[mi].y, a1_0[mi].y,
+                                      b0_0, b1_0, sfa0[mi], sfb0);
+                    mma_a8w4_m16n8k32(acc[mi][ni], a0_1[mi].x, a1_1[mi].x, a0_1[mi].y, a1_1[mi].y,
+                                      b0_1, b1_1, sfa1[mi], sfb1);
+                }
+                continue;
+            }
+            uint4 w = *reinterpret_cast<const uint4*>(&sm_b[cur][t8][g * 64u + t * 16u]);
             uint32_t s0 = lo ? w.z : w.x;
             uint32_t s1 = lo ? w.w : w.y;
             uint32_t x0 = __shfl_xor_sync(0xFFFFFFFFu, s0, 2);
@@ -1126,6 +1158,17 @@ bool launch_mxfp8_prefill_gemm(
                      M, N, K, int(is_v7));
         return false;
     }
+    // Opt-in --turbo: registered W4 weights run on the W4A8 variant of this GEMM (no-op when turbo is off).
+    if (TurboResolveFn resolve = turbo_hooks().resolve; !is_v7 && resolve) {
+        const uint8_t* w4 = nullptr;
+        const uint8_t* s4 = nullptr;
+        const int kind = resolve(w_tiled, ws, N, K, &w4, &s4);
+        if (kind < 0) {
+            std::fprintf(stderr, "[kimi_dense_fp8] launch_mxfp8_prefill_gemm misaligned turbo key (N=%u K=%u)\n", N, K);
+            return false;
+        }
+        if (kind > 0) return launch_w4a8_prefill_gemm(xq, xs, w4, s4, out, M, N, K, stream);
+    }
     if (is_v7) {
 #ifdef KIMI_HAS_PREFILL_V7
         if (((reinterpret_cast<uintptr_t>(w_tiled) & 15u) != 0u) ||
@@ -1147,7 +1190,21 @@ bool launch_mxfp8_prefill_gemm(
 #endif
     }
     dim3 grid((N + 127u) / 128u, (M + 127u) / 128u);
-    kimi_mxfp8_prefill_gemm_kernel<<<grid, 256, 0, stream>>>(xq, xs, w_tiled, ws, out, M, N, K);
+    kimi_mxfp8_prefill_gemm_kernel<false><<<grid, 256, 0, stream>>>(xq, xs, w_tiled, ws, out, M, N, K);
+    return cudaGetLastError() == cudaSuccess;
+}
+
+bool launch_w4a8_prefill_gemm(
+    const uint8_t* xq, const uint8_t* xs, const uint8_t* w4, const uint8_t* s4,
+    __nv_bfloat16* out, uint32_t M, uint32_t N, uint32_t K, cudaStream_t stream)
+{
+    if (!xq || !xs || !w4 || !s4 || !out || M == 0u || N == 0u || K == 0u ||
+        (N & 7u) != 0u || (K & 63u) != 0u || (reinterpret_cast<uintptr_t>(w4) & 15u) != 0u) {
+        std::fprintf(stderr, "[kimi_dense_fp8] launch_w4a8_prefill_gemm invalid args (M=%u N=%u K=%u)\n", M, N, K);
+        return false;
+    }
+    dim3 grid((N + 127u) / 128u, (M + 127u) / 128u);
+    kimi_mxfp8_prefill_gemm_kernel<true><<<grid, 256, 0, stream>>>(xq, xs, w4, s4, out, M, N, K);
     return cudaGetLastError() == cudaSuccess;
 }
 

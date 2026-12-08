@@ -21,6 +21,8 @@ endif
 CU_SRCS := \
 	src/kernels_attnres_router.cu \
 	src/kernels_dense_fp8.cu \
+	src/kernels_turbo_w4a8.cu \
+	src/turbo_boot.cu \
 	src/kernels_kda_mla.cu \
 	src/kernels_moe_trellis.cu \
 	src/kernels_extra_dspark.cu \
@@ -65,7 +67,7 @@ REQUIRE_TAIL_PAGES ?= 0
 CHECK_FLAGS        ?=
 SPEEDBENCH_DIR     ?= ../speedbench
 
-all: build/libkimi_fast.so build/bench_layer1 build/test_gumbel_golden build/test_kda_ares_parity
+all: build/libkimi_fast.so build/bench_layer1 build/test_gumbel_golden build/test_kda_ares_parity build/test_turbo_nvfp4
 
 build:
 	mkdir -p build
@@ -95,13 +97,13 @@ $(NVME_CACHE_LIB): nvme_cache_v8/kimi_nvme_cache.h nvme_cache_v8/nvme_cache.cpp
 	$(MAKE) -C nvme_cache_v8 libkimi_nvme_cache_v8.a
 
 ifneq ($(KIMI_PREFILL_V7),0)
-$(PREFILL_V7_LIB): $(wildcard prefill_v7/*.cu prefill_v7/*.h prefill_v7/*.cuh) include/kimi_fast.h include/kimi_ptx.cuh
+$(PREFILL_V7_LIB): $(wildcard prefill_v7/*.cu prefill_v7/*.h prefill_v7/*.cuh) include/kimi_fast.h include/kimi_ptx.cuh include/kimi_turbo.cuh
 	$(MAKE) -C prefill_v7 CUDA_HOME="$(CUDA_HOME)" NVCC="$(NVCC)" build/libkimi_prefill_v7.a
 endif
 
 src/kernels_kda_mla.o: include/kimi_kda_tree.cuh include/kimi_kda_tree_dfs.cuh
 
-src/%.o: src/%.cu sched_v7/sched_page.h src/engine_state.h src/kimi_prefill_v7_bridge.h include/kimi_fast.h include/kimi_fast_batch.h include/kimi_ptx.cuh include/kimi_kernels.cuh include/kimi_loader.h include/kimi_comm_v5_ext.h include/kimi_pack_bridge.h dspark_tree/kimi_dspark_tree.h spec_boost_v7/kimi_spec_boost_v7.h comm_v5/kimi_comm_v5.h comm_v5/comm_ptx_v5.cuh comm_v5/comm_decode_v5.cuh comm_v5/comm_prefill_v5.cuh sched_v7/sched_v7.h nvme_cache_v8/kimi_nvme_cache.h $(wildcard prefill_v7/*.cuh)
+src/%.o: src/%.cu sched_v7/sched_page.h src/engine_state.h src/turbo_boot.h include/kimi_turbo.cuh src/kimi_prefill_v7_bridge.h include/kimi_fast.h include/kimi_fast_batch.h include/kimi_ptx.cuh include/kimi_kernels.cuh include/kimi_loader.h include/kimi_comm_v5_ext.h include/kimi_pack_bridge.h dspark_tree/kimi_dspark_tree.h spec_boost_v7/kimi_spec_boost_v7.h comm_v5/kimi_comm_v5.h comm_v5/comm_ptx_v5.cuh comm_v5/comm_decode_v5.cuh comm_v5/comm_prefill_v5.cuh sched_v7/sched_v7.h nvme_cache_v8/kimi_nvme_cache.h $(wildcard prefill_v7/*.cuh)
 	$(NVCC) $(NVCCFLAGS) -c $< -o $@
 
 src/%.o: src/%.cpp include/kimi_fast.h include/kimi_loader.h include/kimi_pack_bridge.h
@@ -122,6 +124,10 @@ build/test_v5_prefill: bench/test_v5_prefill.cu $(LIB_OBJS) $(ALL_LIBS) | build
 build/test_v8_batch: bench/test_v8_batch.cu $(LIB_OBJS) $(ALL_LIBS) | build
 	$(NVCC) $(NVCCFLAGS) bench/test_v8_batch.cu $(LIB_OBJS) $(ALL_LIBS) $(LDFLAGS) -o $@
 
+# Opt-in --turbo W4A8: quantizer/expansion/GEMV/GEMM exactness, accuracy vs BF16 and cold-L2 speed vs MXFP8.
+build/test_turbo_nvfp4: bench/test_turbo_nvfp4.cu include/kimi_turbo.cuh $(LIB_OBJS) $(ALL_LIBS) | build
+	$(NVCC) $(NVCCFLAGS) -Xcompiler -fopenmp bench/test_turbo_nvfp4.cu $(LIB_OBJS) $(ALL_LIBS) $(LDFLAGS) -o $@
+
 build/test_gumbel_golden: bench/test_gumbel_golden.cu src/kernels_extra_dspark.o | build
 	$(NVCC) $(NVCCFLAGS) bench/test_gumbel_golden.cu src/kernels_extra_dspark.o $(LDFLAGS) -o $@
 
@@ -141,7 +147,7 @@ CHECK_CMD = python3 scripts/check_invariants.py \
 	$(if $(KIMI_NO_DRAFT_URL),--no-draft-url "$(KIMI_NO_DRAFT_URL)",) \
 	$(CHECK_FLAGS)
 
-test-unit-build: build/test_gumbel_golden build/test_kda_ares_parity
+test-unit-build: build/test_gumbel_golden build/test_kda_ares_parity build/test_turbo_nvfp4
 	$(MAKE) -C comm_v5 CUDA_HOME="$(CUDA_HOME)" check-c17
 	$(MAKE) -C spec_boost_v7 CUDA_HOME="$(CUDA_HOME)" NVCC="$(NVCC)" test_spec_boost_v7 test_wave_l2_host
 	$(MAKE) -C dspark_tree CUDA_HOME="$(CUDA_HOME)" NVCC="$(NVCC)" test_coupled_gumbel_gpu
@@ -173,6 +179,7 @@ test-unit: test-unit-build
 	}; \
 	run_step "build/test_gumbel_golden" ./build/test_gumbel_golden; \
 	run_step "build/test_kda_ares_parity" ./build/test_kda_ares_parity; \
+	run_step "build/test_turbo_nvfp4" ./build/test_turbo_nvfp4 --model-dir "$(MODEL_DIR)" --iters 5; \
 	run_step "spec_boost_v7/test_spec_boost_v7" env KIMI_DSPARK_DIR="$(DRAFT_DIR)" ./spec_boost_v7/test_spec_boost_v7; \
 	run_step "spec_boost_v7/test_wave_l2_host" ./spec_boost_v7/test_wave_l2_host; \
 	run_step "dspark_tree/test_coupled_gumbel_gpu" ./dspark_tree/test_coupled_gumbel_gpu; \

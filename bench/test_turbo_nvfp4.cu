@@ -1,0 +1,799 @@
+// bench/test_turbo_nvfp4.cu — Opt-in `--turbo` W4A8 dense decode weights: correctness, accuracy and cold-L2 speed.
+//
+// Hardware path under test (Blackwell sm_121a, CUDA 13):
+//   mma.sync.aligned.kind::mxf8f6f4.block_scale.scale_vec::1X.m16n8k32.row.col.f32.e4m3.e2m1.f32.ue8m0
+//   = the existing MXFP8 activations (E4M3 + UE8M0/32) x MXFP4 weights (E2M1 + UE8M0/32), 4.25 bits/weight.
+// The NVFP4 W4A4 alternative (kind::mxf4nvf4 m16n8k64, E2M1 x E2M1, UE4M3/16) is evaluated in exact host
+// emulation for quality only; it needs FP4 activations and 4.5 bits/weight, see the summary printed at the end.
+//
+// Matrices (rank-0 TP6 slices of decoder layer --layer, default 1 = KDA + MoE):
+//   kda_qkvg [8192 x 7168], o_proj [7168 x 2048], moe down_proj [608 x 7168], moe up_proj [1216 x 3584]
+// Weights come from <model-dir>/dense/exlr8-dense-NNN.safetensors (BF16 -> the engine's MXFP8 L1 quantizer);
+// without them a synthetic heavy-tailed matrix is used and reported as such.
+//
+// Checks (exit code 1 on any FAIL):
+//   1. GPU boot quantizer == host reference (turbo_quant_block32), byte-exact.
+//   2. W4 -> MXFP8 L1 expansion == host reference, byte-exact.
+//   3. W4A8 GEMV (every config, M = 1/6/16) == fp64 reference of the same quantized operands (rel_L2 < 4e-3),
+//      and the WK=4 configs are 0-ULP identical to the MXFP8 GEMV run on the expanded weights.
+//   4. W4A8 prefill GEMM (M = 64) 0-ULP identical to the MXFP8 prefill GEMM on the expanded weights.
+//   5. Registry dispatch: launch_mxfp8_gemv_multi / launch_mxfp8_prefill_gemm / the prefill_v7 materialize hook
+//      route a registered MXFP8 key to the W4 data with identical results.
+// Reports: cold-L2 time / GB/s / speedup vs MXFP8 for M = 1, 6, 16, and rel_L2 / cosine vs the BF16 product.
+//
+// --pack-rank R (needs <model-dir>/../kimi-pack-v6/rankR.kimi, ~100 GB RAM, one idle GPU): runs the engine boot
+// path turbo_convert_layers() on the real pack and checks per sampled layer that every converted key now routes
+// to W4 (outputs close to the MXFP8 snapshot, bit-identical to a direct W4 launch), that relocated tensors kept
+// their bytes, that released old addresses read as the zero page, the MemAvailable gain, and a clean teardown.
+#include <algorithm>
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <string>
+#include <vector>
+#include <cuda_fp8.h>
+#include <cuda_runtime.h>
+#include "kimi_kernels.cuh"
+#include "kimi_loader.h"
+#include "kimi_pack_bridge.h"
+#include "kimi_turbo.cuh"
+#include "../src/turbo_boot.h"
+
+using namespace kimi;
+
+#define CK(x)                                                                                    \
+    do {                                                                                         \
+        cudaError_t e_ = (x);                                                                    \
+        if (e_ != cudaSuccess) {                                                                 \
+            std::fprintf(stderr, "%s:%d %s\n", __FILE__, __LINE__, cudaGetErrorString(e_));      \
+            std::exit(2);                                                                        \
+        }                                                                                        \
+    } while (0)
+
+namespace {
+
+int g_fail = 0;
+
+void check(bool ok, const char* what, const std::string& detail) {
+    std::printf("  [%s] %s%s%s\n", ok ? "PASS" : "FAIL", what, detail.empty() ? "" : " ", detail.c_str());
+    if (!ok) g_fail++;
+}
+
+struct Rng {
+    uint64_t s;
+    uint64_t next() {
+        s += 0x9E3779B97F4A7C15ull;
+        uint64_t z = s;
+        z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ull;
+        z = (z ^ (z >> 27)) * 0x94D049BB133111EBull;
+        return z ^ (z >> 31);
+    }
+    double uni() { return double(next() >> 11) * (1.0 / 9007199254740992.0); }
+    double gauss() {
+        const double u1 = std::max(uni(), 1e-300), u2 = uni();
+        return std::sqrt(-2.0 * std::log(u1)) * std::cos(6.283185307179586 * u2);
+    }
+};
+
+uint16_t f2bf(float f) {
+    uint32_t u;
+    std::memcpy(&u, &f, 4);
+    u += 0x7FFFu + ((u >> 16u) & 1u);
+    return uint16_t(u >> 16u);
+}
+
+float bf2f(uint16_t b) {
+    const uint32_t u = uint32_t(b) << 16u;
+    float f;
+    std::memcpy(&f, &u, 4);
+    return f;
+}
+
+float e4m3_to_f(uint8_t b) { return float(turbo_e4m3_to_q9(b)) * (1.0f / 512.0f); }
+float ue8m0_to_f(uint8_t s) { return std::ldexp(1.0f, int(s) - 127); }
+
+struct Mat {
+    std::string name;
+    uint32_t N = 0, K = 0;
+    bool real = false;
+    std::vector<uint16_t> bf16;  // [N][K]
+};
+
+// ---------------------------------------------------------------------------------------------
+// Weight sources
+// ---------------------------------------------------------------------------------------------
+bool read_rows(const StFile& f, const char* t, uint32_t row0, uint32_t rows, uint32_t K, uint16_t* dst) {
+    auto it = f.tensors.find(t);
+    if (it == f.tensors.end() || it->second.dtype != "BF16") return false;
+    return f.read_range(it->second, uint64_t(row0) * K * 2ull, dst, size_t(rows) * K * 2ull);
+}
+
+bool read_cols(const StFile& f, const char* t, uint32_t rows, uint32_t full_k, uint32_t col0, uint32_t K,
+               uint16_t* dst) {
+    auto it = f.tensors.find(t);
+    if (it == f.tensors.end() || it->second.dtype != "BF16") return false;
+    for (uint32_t r = 0; r < rows; r++) {
+        if (!f.read_range(it->second, (uint64_t(r) * full_k + col0) * 2ull, dst + size_t(r) * K, size_t(K) * 2ull))
+            return false;
+    }
+    return true;
+}
+
+void synth(Mat& m, uint64_t seed) {
+    Rng rng{seed};
+    m.bf16.resize(size_t(m.N) * m.K);
+    for (uint32_t n = 0; n < m.N; n++) {
+        const double row_scale = 0.02 * std::exp(0.5 * rng.gauss());
+        for (uint32_t k = 0; k < m.K; k++) {
+            double v = rng.gauss() * row_scale;
+            if (rng.uni() < 0.002) v *= 8.0;  // sparse outliers
+            m.bf16[size_t(n) * m.K + k] = f2bf(float(v));
+        }
+    }
+}
+
+std::vector<Mat> load_mats(const std::string& model_dir, uint32_t layer) {
+    std::vector<Mat> mats(4);
+    mats[0] = {"kda_qkvg", 8192u, 7168u, false, {}};
+    mats[1] = {"o_proj", 7168u, 2048u, false, {}};
+    mats[2] = {"moe_down_proj", 608u, 7168u, false, {}};
+    mats[3] = {"moe_up_proj", 1216u, 3584u, false, {}};
+    char path[1024];
+    std::snprintf(path, sizeof(path), "%s/dense/exlr8-dense-%03u.safetensors", model_dir.c_str(), layer);
+    StFile f;
+    const bool have = !model_dir.empty() && f.open(path);
+    if (!have) std::printf("[weights] %s not readable -> synthetic heavy-tailed weights\n", path);
+    for (size_t i = 0; i < mats.size(); i++) {
+        Mat& m = mats[i];
+        m.bf16.resize(size_t(m.N) * m.K);
+        bool ok = have;
+        if (ok && i == 0) {
+            const char* names[4] = {"self_attn.q_proj.bf16", "self_attn.k_proj.bf16",
+                                    "self_attn.v_proj.bf16", "self_attn.g_proj.bf16"};
+            for (int s = 0; s < 4 && ok; s++) ok = read_rows(f, names[s], 0u, 2048u, 7168u, &m.bf16[size_t(s) * 2048u * 7168u]);
+        } else if (ok && i == 1) {
+            ok = read_cols(f, "self_attn.o_proj.bf16", 7168u, 12288u, 0u, 2048u, m.bf16.data());
+        } else if (ok && i == 2) {
+            ok = read_rows(f, "block_sparse_moe.routed_expert_down_proj.bf16", 0u, 608u, 7168u, m.bf16.data());
+        } else if (ok && i == 3) {
+            ok = read_rows(f, "block_sparse_moe.routed_expert_up_proj.bf16", 0u, 1216u, 3584u, m.bf16.data());
+        }
+        m.real = ok;
+        if (!ok) synth(m, 0x1234u + i);
+        std::printf("[weights] %-14s [%5u x %5u] %s\n", m.name.c_str(), m.N, m.K,
+                    ok ? "real BF16 (layer slice, rank 0)" : "synthetic");
+    }
+    return mats;
+}
+
+// ---------------------------------------------------------------------------------------------
+// Host references
+// ---------------------------------------------------------------------------------------------
+void host_quant_w4(const std::vector<uint8_t>& w8, const std::vector<uint8_t>& s8, uint32_t N, uint32_t K,
+                   std::vector<uint8_t>& w4, std::vector<uint8_t>& s4) {
+    const uint32_t KB = K / 32u, P = K / 64u;
+    w4.assign(size_t(N) * K / 2u, 0u);
+    s4.assign(size_t(N) * KB, 0u);
+#pragma omp parallel for schedule(static)
+    for (long n = 0; n < long(N); n++) {
+        for (uint32_t kb = 0; kb < KB; kb++) {
+            const size_t tile = size_t(n >> 3) * P + kb / 2u;
+            uint32_t q8[8], words[4];
+            std::memcpy(q8, &w8[tile * 512u + (n & 7) * 64u + (kb & 1u) * 32u], 32);
+            s4[size_t(n) * KB + kb] = turbo_quant_block32(q8, s8[size_t(n) * KB + kb], words);
+            for (uint32_t t = 0; t < 4u; t++) {
+                std::memcpy(&w4[tile * 256u + (n & 7) * 32u + t * 8u + (kb & 1u) * 4u], &words[t], 4);
+            }
+        }
+    }
+}
+
+void host_expand(const std::vector<uint8_t>& w4, uint32_t N, uint32_t K, std::vector<uint8_t>& w8) {
+    const uint32_t P = K / 64u;
+    w8.assign(size_t(N) * K, 0u);
+    for (uint32_t n = 0; n < N; n++) {
+        for (uint32_t k = 0; k < K; k++) {
+            const size_t tile = size_t(n >> 3) * P + k / 64u;
+            uint32_t hi = 0;
+            const uint8_t b = w4[tile * 256u + turbo_w4_tile_byte(n & 7u, k % 64u, &hi)];
+            w8[tile * 512u + (n & 7u) * 64u + k % 64u] = turbo_e2m1_to_e4m3(hi ? (b >> 4) : (b & 15u));
+        }
+    }
+}
+
+std::vector<float> deq_l1(const std::vector<uint8_t>& w8, const std::vector<uint8_t>& s, uint32_t N, uint32_t K) {
+    const uint32_t KB = K / 32u, P = K / 64u;
+    std::vector<float> out(size_t(N) * K);
+#pragma omp parallel for schedule(static)
+    for (long n = 0; n < long(N); n++) {
+        for (uint32_t k = 0; k < K; k++) {
+            const size_t tile = size_t(n >> 3) * P + k / 64u;
+            out[size_t(n) * K + k] = e4m3_to_f(w8[tile * 512u + (n & 7) * 64u + k % 64u]) *
+                                     ue8m0_to_f(s[size_t(n) * KB + k / 32u]);
+        }
+    }
+    return out;
+}
+
+std::vector<float> deq_w4(const std::vector<uint8_t>& w4, const std::vector<uint8_t>& s4, uint32_t N, uint32_t K) {
+    std::vector<uint8_t> w8;
+    host_expand(w4, N, K, w8);
+    return deq_l1(w8, s4, N, K);
+}
+
+float e2m1_rne(float a) {  // magnitude, saturating at 6
+    const float th[7] = {0.25f, 0.75f, 1.25f, 1.75f, 2.5f, 3.5f, 5.0f};
+    const float val[8] = {0.f, 0.5f, 1.f, 1.5f, 2.f, 3.f, 4.f, 6.f};
+    uint32_t c = 0;
+    for (int i = 0; i < 7; i++) c += (i & 1) ? uint32_t(a >= th[i]) : uint32_t(a > th[i]);
+    return val[c];
+}
+
+float e4m3_rne(float v) {
+    const __nv_fp8_storage_t q = __nv_cvt_float_to_fp8(v, __NV_SATFINITE, __NV_E4M3);
+    return e4m3_to_f(uint8_t(q));
+}
+
+// NVFP4 (OCP-style two-level): FP32 per-tensor (or per-row) scale, UE4M3 per 16 elements, E2M1 values.
+std::vector<float> nvfp4_rows(const float* x, uint32_t rows, uint32_t K, bool per_row_global) {
+    std::vector<float> out(size_t(rows) * K);
+    float tensor_amax = 0.f;
+    for (size_t i = 0; i < size_t(rows) * K; i++) tensor_amax = std::max(tensor_amax, std::fabs(x[i]));
+    for (uint32_t r = 0; r < rows; r++) {
+        const float* xr = x + size_t(r) * K;
+        float amax = tensor_amax;
+        if (per_row_global) {
+            amax = 0.f;
+            for (uint32_t k = 0; k < K; k++) amax = std::max(amax, std::fabs(xr[k]));
+        }
+        const float gs = (amax > 0.f) ? amax / (448.f * 6.f) : 1.f;
+        for (uint32_t b = 0; b < K; b += 16u) {
+            float bmax = 0.f;
+            for (uint32_t j = 0; j < 16u; j++) bmax = std::max(bmax, std::fabs(xr[b + j]));
+            const float sc = e4m3_rne(bmax / 6.f / gs) * gs;
+            for (uint32_t j = 0; j < 16u; j++) {
+                const float v = xr[b + j];
+                out[size_t(r) * K + b + j] = (sc > 0.f) ? std::copysign(e2m1_rne(std::fabs(v) / sc), v) * sc : 0.f;
+            }
+        }
+    }
+    return out;
+}
+
+// y[m][n] = sum_k W[n][k] * X[m][k] in fp64
+std::vector<double> gemv_ref(const std::vector<float>& W, const std::vector<float>& X, uint32_t M, uint32_t N,
+                             uint32_t K) {
+    std::vector<double> y(size_t(M) * N);
+#pragma omp parallel for schedule(static)
+    for (long n = 0; n < long(N); n++) {
+        const float* wr = &W[size_t(n) * K];
+        for (uint32_t m = 0; m < M; m++) {
+            const float* xr = &X[size_t(m) * K];
+            double acc = 0.0;
+            for (uint32_t k = 0; k < K; k++) acc += double(wr[k]) * double(xr[k]);
+            y[size_t(m) * N + n] = acc;
+        }
+    }
+    return y;
+}
+
+struct Err {
+    double rel_l2, cosine;
+};
+
+template <typename A, typename B>
+Err compare(const A& a, const B& b, size_t n) {
+    double num = 0, den = 0, ab = 0, aa = 0, bb = 0;
+    for (size_t i = 0; i < n; i++) {
+        const double x = double(a[i]), y = double(b[i]);
+        num += (x - y) * (x - y);
+        den += y * y;
+        ab += x * y;
+        aa += x * x;
+        bb += y * y;
+    }
+    return {std::sqrt(num / std::max(den, 1e-300)), ab / std::sqrt(std::max(aa * bb, 1e-300))};
+}
+
+std::vector<float> bf16_out_to_f(const std::vector<uint16_t>& h) {
+    std::vector<float> o(h.size());
+    for (size_t i = 0; i < h.size(); i++) o[i] = bf2f(h[i]);
+    return o;
+}
+
+// ---------------------------------------------------------------------------------------------
+// Device state per matrix
+// ---------------------------------------------------------------------------------------------
+struct DevMat {
+    uint32_t N = 0, K = 0;
+    uint8_t *w8 = nullptr, *s8 = nullptr, *w4 = nullptr, *s4 = nullptr, *w8e = nullptr;
+    std::vector<uint8_t> h_w8, h_s8, h_w4, h_s4;
+};
+
+struct Acts {
+    uint32_t M = 0, K = 0;
+    uint8_t *xq = nullptr, *xs = nullptr;
+    std::vector<float> x_bf16;   // BF16 values as float [M][K]
+    std::vector<float> x_mxfp8;  // dequantized MXFP8 activations [M][K]
+};
+
+Acts make_acts(uint32_t M, uint32_t K, uint64_t seed, cudaStream_t st) {
+    Acts a;
+    a.M = M;
+    a.K = K;
+    Rng rng{seed};
+    std::vector<uint16_t> hb(size_t(M) * K);
+    std::vector<float> chan(K);
+    for (uint32_t k = 0; k < K; k++) chan[k] = (rng.uni() < 0.01) ? 12.f : 1.f;  // outlier channels
+    for (size_t i = 0; i < hb.size(); i++) hb[i] = f2bf(float(rng.gauss()) * chan[i % K]);
+    a.x_bf16.resize(hb.size());
+    for (size_t i = 0; i < hb.size(); i++) a.x_bf16[i] = bf2f(hb[i]);
+    __nv_bfloat16* d_x = nullptr;
+    CK(cudaMalloc(&d_x, hb.size() * 2));
+    CK(cudaMalloc(&a.xq, size_t(M) * K));
+    CK(cudaMalloc(&a.xs, size_t(M) * K / 32u));
+    CK(cudaMemcpy(d_x, hb.data(), hb.size() * 2, cudaMemcpyHostToDevice));
+    launch_act_quant_bf16_to_mxfp8(d_x, a.xq, a.xs, M, K, nullptr, st);
+    CK(cudaStreamSynchronize(st));
+    std::vector<uint8_t> hq(size_t(M) * K), hs(size_t(M) * K / 32u);
+    CK(cudaMemcpy(hq.data(), a.xq, hq.size(), cudaMemcpyDeviceToHost));
+    CK(cudaMemcpy(hs.data(), a.xs, hs.size(), cudaMemcpyDeviceToHost));
+    a.x_mxfp8.resize(hq.size());
+    for (size_t i = 0; i < hq.size(); i++) a.x_mxfp8[i] = e4m3_to_f(hq[i]) * ue8m0_to_f(hs[i / 32u]);
+    CK(cudaFree(d_x));
+    return a;
+}
+
+void free_acts(Acts& a) {
+    cudaFree(a.xq);
+    cudaFree(a.xs);
+}
+
+template <typename T>
+T* dev_upload(const std::vector<T>& h) {
+    T* p = nullptr;
+    CK(cudaMalloc(&p, h.size() * sizeof(T)));
+    CK(cudaMemcpy(p, h.data(), h.size() * sizeof(T), cudaMemcpyHostToDevice));
+    return p;
+}
+
+template <typename T>
+std::vector<T> dev_download(const T* p, size_t n) {
+    std::vector<T> h(n);
+    CK(cudaMemcpy(h.data(), p, n * sizeof(T), cudaMemcpyDeviceToHost));
+    return h;
+}
+
+void setup_matrix(const Mat& m, DevMat& d, cudaStream_t st) {
+    d.N = m.N;
+    d.K = m.K;
+    d.h_w8.resize(size_t(m.N) * m.K);
+    d.h_s8.resize(size_t(m.N) * m.K / 32u);
+    Exlr8Loader::quantize_bf16_to_l1_mxfp8(m.bf16.data(), m.N, m.K, d.h_w8.data(), d.h_s8.data());
+    d.w8 = dev_upload(d.h_w8);
+    d.s8 = dev_upload(d.h_s8);
+    CK(cudaMalloc(&d.w4, size_t(m.N) * m.K / 2u));
+    CK(cudaMalloc(&d.s4, size_t(m.N) * m.K / 32u));
+    CK(cudaMalloc(&d.w8e, size_t(m.N) * m.K));
+    check(launch_turbo_quant_l1_to_w4(d.w8, d.s8, d.w4, d.s4, m.N, m.K, st), "launch_turbo_quant_l1_to_w4", "");
+    check(launch_turbo_expand_w4_to_l1(d.w4, d.w8e, m.N, m.K, st), "launch_turbo_expand_w4_to_l1", "");
+    CK(cudaStreamSynchronize(st));
+    d.h_w4 = dev_download(d.w4, size_t(m.N) * m.K / 2u);
+    d.h_s4 = dev_download(d.s4, size_t(m.N) * m.K / 32u);
+
+    std::vector<uint8_t> rw4, rs4, rw8e;
+    host_quant_w4(d.h_w8, d.h_s8, m.N, m.K, rw4, rs4);
+    check(rw4 == d.h_w4 && rs4 == d.h_s4, "boot quantizer GPU == host reference", "(byte-exact)");
+    host_expand(d.h_w4, m.N, m.K, rw8e);
+    check(rw8e == dev_download(d.w8e, size_t(m.N) * m.K), "W4 -> MXFP8 L1 expansion GPU == host", "(byte-exact)");
+}
+
+void free_matrix(DevMat& d) {
+    cudaFree(d.w8);
+    cudaFree(d.s8);
+    cudaFree(d.w4);
+    cudaFree(d.s4);
+    cudaFree(d.w8e);
+}
+
+// ---------------------------------------------------------------------------------------------
+// Accuracy: rel_L2 / cosine vs the BF16 product
+// ---------------------------------------------------------------------------------------------
+void accuracy_report(const Mat& m, const DevMat& d, const Acts& a, const std::vector<float>& y8_gpu,
+                     const std::vector<float>& y4_gpu) {
+    const uint32_t M = a.M, N = m.N, K = m.K;
+    std::vector<float> wb(size_t(N) * K);
+    for (size_t i = 0; i < wb.size(); i++) wb[i] = bf2f(m.bf16[i]);
+    const std::vector<double> truth = gemv_ref(wb, a.x_bf16, M, N, K);
+
+    std::vector<float> w4n = nvfp4_rows(wb.data(), N, K, false);
+    const std::vector<float> x4n = nvfp4_rows(a.x_bf16.data(), M, K, true);
+    const std::vector<double> y_w4a4 = gemv_ref(w4n, x4n, M, N, K);
+    const std::vector<double> y_nvw_a8 = gemv_ref(w4n, a.x_mxfp8, M, N, K);
+    w4n.clear();
+    w4n.shrink_to_fit();
+    wb.clear();
+    wb.shrink_to_fit();
+
+    const Err e8 = compare(y8_gpu, truth, truth.size());
+    const Err e4 = compare(y4_gpu, truth, truth.size());
+    const Err e44 = compare(y_w4a4, truth, truth.size());
+    const Err enw = compare(y_nvw_a8, truth, truth.size());
+    const Err e48 = compare(y4_gpu, y8_gpu, truth.size());
+    std::printf("  accuracy vs BF16 x BF16 product (M=%u rows, %s weights):\n", M, m.real ? "real" : "synthetic");
+    std::printf("    %-44s rel_L2 %.5f  cos %.6f\n", "MXFP8 W8A8 (lossless default, GPU)", e8.rel_l2, e8.cosine);
+    std::printf("    %-44s rel_L2 %.5f  cos %.6f\n", "W4A8 MXFP4 x E4M3 (--turbo, GPU)", e4.rel_l2, e4.cosine);
+    std::printf("    %-44s rel_L2 %.5f  cos %.6f\n", "W4A4 NVFP4 x NVFP4 (mxf4nvf4, host emul)", e44.rel_l2, e44.cosine);
+    std::printf("    %-44s rel_L2 %.5f  cos %.6f\n", "NVFP4 W x E4M3 A (no mma.sync path, emul)", enw.rel_l2, enw.cosine);
+    std::printf("    %-44s rel_L2 %.5f  cos %.6f\n", "--turbo output vs MXFP8 output", e48.rel_l2, e48.cosine);
+    (void)d;
+}
+
+// ---------------------------------------------------------------------------------------------
+// Cold-L2 timing
+// ---------------------------------------------------------------------------------------------
+// Reads (never writes) the flush buffer so L2 holds only clean lines when the timed kernel starts.
+__global__ void l2_flush_read_kernel(const uint4* __restrict__ p, size_t n, uint32_t* sink) {
+    uint32_t acc = 0u;
+    for (size_t i = size_t(blockIdx.x) * blockDim.x + threadIdx.x; i < n; i += size_t(gridDim.x) * blockDim.x) {
+        const uint4 v = p[i];
+        acc ^= v.x ^ v.y ^ v.z ^ v.w;
+    }
+    if (acc == 0x9E3779B9u) *sink = acc;  // practically never true; keeps the loads alive
+}
+
+struct Timer {
+    cudaEvent_t e0{}, e1{};
+    uint32_t* sink = nullptr;
+    uint8_t* flush = nullptr;
+    size_t flush_bytes = 256ull << 20;
+    Timer() {
+        CK(cudaEventCreate(&e0));
+        CK(cudaEventCreate(&e1));
+        CK(cudaMalloc(&flush, flush_bytes));
+        CK(cudaMemset(flush, 0x5A, flush_bytes));
+        CK(cudaMalloc(&sink, sizeof(uint32_t)));
+    }
+    ~Timer() {
+        cudaEventDestroy(e0);
+        cudaEventDestroy(e1);
+        cudaFree(flush);
+        cudaFree(sink);
+    }
+    template <typename F>
+    double median_us(cudaStream_t st, int iters, F&& launch) {
+        std::vector<double> t;
+        for (int i = 0; i < iters + 2; i++) {
+            l2_flush_read_kernel<<<192, 512, 0, st>>>(reinterpret_cast<const uint4*>(flush), flush_bytes / 16u, sink);
+            CK(cudaEventRecord(e0, st));
+            launch();
+            CK(cudaEventRecord(e1, st));
+            CK(cudaEventSynchronize(e1));
+            float ms = 0.f;
+            CK(cudaEventElapsedTime(&ms, e0, e1));
+            if (i >= 2) t.push_back(double(ms) * 1000.0);
+        }
+        std::sort(t.begin(), t.end());
+        return t[t.size() / 2];
+    }
+};
+
+void perf_and_exactness(const Mat& m, const DevMat& d, const Acts& a, int iters, cudaStream_t st, Timer& tm) {
+    const uint32_t N = m.N, K = m.K;
+    __nv_bfloat16 *y8 = nullptr, *y4 = nullptr, *ye = nullptr;
+    CK(cudaMalloc(&y8, size_t(16) * N * 2));
+    CK(cudaMalloc(&y4, size_t(16) * N * 2));
+    CK(cudaMalloc(&ye, size_t(16) * N * 2));
+    const std::vector<float> w4_deq = deq_w4(d.h_w4, d.h_s4, N, K);
+    const double bytes8 = double(N) * K * (1.0 + 1.0 / 32.0);
+    const double bytes4 = double(N) * K * (0.5 + 1.0 / 32.0);
+    const int ncfg = turbo_w4a8_gemv_num_cfgs();
+    for (uint32_t M : {1u, 6u, 16u}) {
+        const Fp8Seg s8{d.w8, d.s8, y8, N};
+        const Fp8Seg se{d.w8e, d.s4, ye, N};
+        const double t8 = tm.median_us(st, iters, [&] {
+            launch_mxfp8_gemv_multi(a.xq, a.xs, &s8, 1u, K, nullptr, M, nullptr, st);
+        });
+        launch_mxfp8_gemv_multi(a.xq, a.xs, &se, 1u, K, nullptr, M, nullptr, st);
+        CK(cudaStreamSynchronize(st));
+        const std::vector<uint16_t> h_ye = dev_download(reinterpret_cast<uint16_t*>(ye), size_t(M) * N);
+        std::vector<float> xm(a.x_mxfp8.begin(), a.x_mxfp8.begin() + size_t(M) * K);
+        const std::vector<double> ref = gemv_ref(w4_deq, xm, M, N, K);
+        double best = 1e30;
+        int best_cfg = -1;
+        for (int c = -1; c < ncfg; c++) {
+            const W4Seg s4{d.w4, d.s4, y4, N};
+            const double t4 = tm.median_us(st, iters, [&] {
+                launch_w4a8_gemv_multi(a.xq, a.xs, &s4, 1u, K, nullptr, M, st, c);
+            });
+            const std::vector<uint16_t> h_y4 = dev_download(reinterpret_cast<uint16_t*>(y4), size_t(M) * N);
+            const Err e = compare(bf16_out_to_f(h_y4), ref, ref.size());
+            const bool same_split = std::string(turbo_w4a8_gemv_cfg_name(c)).find("WK4") != std::string::npos;
+            char det[256];
+            std::snprintf(det, sizeof(det), "%-22s M=%2u %8.2f us %6.1f GB/s  rel_L2 vs fp64 %.2e%s",
+                          turbo_w4a8_gemv_cfg_name(c), M, t4, bytes4 / t4 * 1e-3, e.rel_l2,
+                          same_split ? (h_y4 == h_ye ? "  0-ULP == MXFP8(expanded)" : "  != MXFP8(expanded)") : "");
+            check(e.rel_l2 < 4e-3 && (!same_split || h_y4 == h_ye), "W4A8 GEMV", det);
+            if (c >= 0 && t4 < best) { best = t4; best_cfg = c; }
+            if (c < 0) best = std::min(best, t4);
+        }
+        std::printf("  [perf] %-14s M=%2u  MXFP8 %8.2f us (%6.1f GB/s) | W4A8 auto/best %8.2f us (%6.1f GB/s, %s) "
+                    "| speedup %.2fx | bytes %.1f -> %.1f MB\n",
+                    m.name.c_str(), M, t8, bytes8 / t8 * 1e-3, best, bytes4 / best * 1e-3,
+                    turbo_w4a8_gemv_cfg_name(best_cfg), t8 / best, bytes8 * 1e-6, bytes4 * 1e-6);
+    }
+    cudaFree(y8);
+    cudaFree(y4);
+    cudaFree(ye);
+}
+
+// Prefill GEMM (M = 64) and registry dispatch.
+void prefill_and_dispatch(const Mat& m, const DevMat& d, const Acts& a64, cudaStream_t st) {
+    const uint32_t N = m.N, K = m.K, M = a64.M;
+    __nv_bfloat16 *ya = nullptr, *yb = nullptr;
+    CK(cudaMalloc(&ya, size_t(M) * N * 2));
+    CK(cudaMalloc(&yb, size_t(M) * N * 2));
+    check(launch_w4a8_prefill_gemm(a64.xq, a64.xs, d.w4, d.s4, ya, M, N, K, st), "launch_w4a8_prefill_gemm", "");
+    check(launch_mxfp8_prefill_gemm(a64.xq, a64.xs, d.w8e, d.s4, yb, M, N, K, st), "launch_mxfp8_prefill_gemm", "");
+    CK(cudaStreamSynchronize(st));
+    const auto h_a = dev_download(reinterpret_cast<uint16_t*>(ya), size_t(M) * N);
+    const auto h_b = dev_download(reinterpret_cast<uint16_t*>(yb), size_t(M) * N);
+    check(h_a == h_b, "W4A8 prefill GEMM M=64 == MXFP8 prefill GEMM on expanded weights", "(0-ULP)");
+
+    // Registry: the MXFP8 buffers act as keys exactly as LoadedLayer pointers do in the engine.
+    check(turbo_register(d.w8, d.s8, d.w4, d.s4, N, K), "turbo_register", "");
+    CK(cudaMemsetAsync(yb, 0, size_t(M) * N * 2, st));
+    check(launch_mxfp8_prefill_gemm(a64.xq, a64.xs, d.w8, d.s8, yb, M, N, K, st),
+          "launch_mxfp8_prefill_gemm(key)", "");
+    CK(cudaStreamSynchronize(st));
+    check(dev_download(reinterpret_cast<uint16_t*>(yb), size_t(M) * N) == h_a,
+          "prefill GEMM on a registered key routes to W4", "(0-ULP)");
+
+    const uint32_t half = (N / 16u) * 8u;  // sub-segment at a row offset, like the qkvg split
+    const Fp8Seg segs[2] = {{d.w8, d.s8, ya, half},
+                            {d.w8 + size_t(half) * K, d.s8 + size_t(half) * K / 32u, ya + size_t(16) * half, N - half}};
+    const W4Seg ws[2] = {{d.w4, d.s4, yb, half},
+                         {d.w4 + size_t(half) * K / 2u, d.s4 + size_t(half) * K / 32u, yb + size_t(16) * half, N - half}};
+    launch_mxfp8_gemv_multi(a64.xq, a64.xs, segs, 2u, K, nullptr, 16u, nullptr, st);
+    launch_w4a8_gemv_multi(a64.xq, a64.xs, ws, 2u, K, nullptr, 16u, st);
+    CK(cudaStreamSynchronize(st));
+    check(dev_download(reinterpret_cast<uint16_t*>(ya), size_t(16) * N) ==
+          dev_download(reinterpret_cast<uint16_t*>(yb), size_t(16) * N),
+          "decode GEMV on registered keys (2 row-offset segments) routes to W4", "(0-ULP)");
+
+    const uint8_t* w = d.w8 + size_t(half) * K;
+    const uint8_t* s = d.s8 + size_t(half) * K / 32u;
+    const uint32_t rows = N - half;
+    const bool ok = turbo_materialize_l1(&w, &s, &rows, 1u, K, st);
+    CK(cudaStreamSynchronize(st));
+    check(ok && w != d.w8 + size_t(half) * K && s == d.s4 + size_t(half) * K / 32u &&
+              dev_download(w, size_t(rows) * K) == dev_download(d.w8e + size_t(half) * K, size_t(rows) * K),
+          "prefill_v7 materialize hook expands a registered key exactly", "");
+    turbo_clear_registry();
+    check(!turbo_active() && turbo_hooks().materialize == nullptr, "turbo_clear_registry resets hooks", "");
+    cudaFree(ya);
+    cudaFree(yb);
+}
+
+// ---------------------------------------------------------------------------------------------
+// --pack-rank: real boot path on a pack_v6 shard
+// ---------------------------------------------------------------------------------------------
+long mem_available_kb() {
+    FILE* f = std::fopen("/proc/meminfo", "r");
+    if (!f) return -1;
+    char line[256];
+    long v = -1;
+    while (std::fgets(line, sizeof(line), f)) {
+        if (std::sscanf(line, "MemAvailable: %ld kB", &v) == 1) break;
+    }
+    std::fclose(f);
+    return v;
+}
+
+struct KeyProbe {
+    const char* name;
+    const uint8_t* w;
+    const uint8_t* s;
+    uint32_t N, K;
+    std::vector<uint16_t> y_mxfp8;  // GEMV output before conversion (M = 4)
+};
+
+std::vector<KeyProbe> layer_probes(const LoadedLayer& L) {
+    std::vector<KeyProbe> p;
+    auto add = [&](const char* n, const uint8_t* w, const uint8_t* s, uint32_t N, uint32_t K) {
+        if (w && s && N) p.push_back({n, w, s, N, K, {}});
+    };
+    if (!L.is_mla) {
+        add("qkvg[k-split]", L.w_qkvg + 2048ull * KIMI_HIDDEN, L.s_qkvg + 2048ull * (KIMI_HIDDEN / 32u), 2048u, KIMI_HIDDEN);
+    } else {
+        add("q_a", L.w_qa, L.s_qa, 1536u, KIMI_HIDDEN);
+        add("q_b", L.w_qb, L.s_qb, 3072u, 1536u);
+        add("kv_a", L.w_kva, L.s_kva, 576u, KIMI_HIDDEN);
+        add("g_proj", L.w_g, L.s_g, 2048u, KIMI_HIDDEN);
+        add("idx_wq", L.w_idx_wq, L.s_idx_wq, 4096u, 1536u);
+    }
+    add("o_proj", L.w_o, L.s_o, KIMI_HIDDEN, 2048u);
+    if (L.is_dense_ffn) {
+        add("dense_gate", L.w_dense_gate, L.s_dense_gate, 5632u, KIMI_HIDDEN);
+        add("dense_down", L.w_dense_down, L.s_dense_down, KIMI_HIDDEN, 5632u);
+    } else {
+        add("moe_down_proj", L.w_down_proj, L.s_down_proj, L.down_count, KIMI_HIDDEN);
+        add("moe_up_proj", L.w_up_proj, L.s_up_proj, L.up_count, KIMI_ROUTED_HIDDEN);
+    }
+    return p;
+}
+
+std::vector<uint16_t> run_key_gemv(const KeyProbe& k, const Acts& a, cudaStream_t st) {
+    __nv_bfloat16* y = nullptr;
+    CK(cudaMalloc(&y, size_t(a.M) * k.N * 2));
+    const Fp8Seg seg{k.w, k.s, y, k.N};
+    launch_mxfp8_gemv_multi(a.xq, a.xs, &seg, 1u, k.K, nullptr, a.M, nullptr, st);
+    CK(cudaStreamSynchronize(st));
+    std::vector<uint16_t> h = dev_download(reinterpret_cast<uint16_t*>(y), size_t(a.M) * k.N);
+    cudaFree(y);
+    return h;
+}
+
+void check_layer_after(const LoadedLayer& L, std::vector<KeyProbe>& probes, Acts* acts, cudaStream_t st) {
+    for (KeyProbe& k : probes) {
+        const Acts& a = acts[k.K == KIMI_HIDDEN ? 0 : k.K == 2048u ? 1 : k.K == 1536u ? 2 : k.K == 3584u ? 3 : 4];
+        const std::vector<uint16_t> y = run_key_gemv(k, a, st);
+        const uint8_t* w4 = nullptr;
+        const uint8_t* s4 = nullptr;
+        const int kind = turbo_resolve(k.w, k.s, k.N, k.K, &w4, &s4);
+        __nv_bfloat16* yd = nullptr;
+        CK(cudaMalloc(&yd, size_t(a.M) * k.N * 2));
+        const W4Seg seg{w4, s4, yd, k.N};
+        if (kind == 1) launch_w4a8_gemv_multi(a.xq, a.xs, &seg, 1u, k.K, nullptr, a.M, st);
+        CK(cudaStreamSynchronize(st));
+        const bool same = kind == 1 && dev_download(reinterpret_cast<uint16_t*>(yd), size_t(a.M) * k.N) == y;
+        cudaFree(yd);
+        const Err e = compare(bf16_out_to_f(y), bf16_out_to_f(k.y_mxfp8), y.size());
+        char det[192];
+        std::snprintf(det, sizeof(det), "L%02u %-14s [%5u x %5u] vs MXFP8 snapshot cos %.5f rel_L2 %.4f%s",
+                      L.layer_idx, k.name, k.N, k.K, e.cosine, e.rel_l2, same ? ", == direct W4 launch" : "");
+        check(kind == 1 && same && e.cosine > 0.97, "key routes to W4 after boot conversion", det);
+    }
+}
+
+int run_pack_mode(const std::string& model_dir, uint32_t rank, cudaStream_t st) {
+    std::printf("=== --pack-rank %u: real boot path (pack_v6 -> turbo_convert_layers) ===\n", rank);
+    const long kb0 = mem_available_kb();
+    std::vector<LoadedLayer> layers;
+    HostNumaBuf embed{};
+    uint8_t *lm_w = nullptr, *lm_s = nullptr;
+    __nv_bfloat16 *fnorm = nullptr, *rnorm = nullptr, *rproj = nullptr;
+    LoadedDSpark ds{};
+    PackV6OwnedHandle* pack = nullptr;
+    if (!try_load_pack_v6_bridge(model_dir, rank, 6u, KIMI_NUM_LAYERS, false, &pack, layers, embed,
+                                 &lm_w, &lm_s, &fnorm, &rnorm, &rproj, ds)) {
+        check(false, "try_load_pack_v6_bridge", model_dir);
+        return 1;
+    }
+    const long kb1 = mem_available_kb();
+    Acts acts[5] = {make_acts(4u, KIMI_HIDDEN, 1u, st), make_acts(4u, 2048u, 2u, st), make_acts(4u, 1536u, 3u, st),
+                    make_acts(4u, KIMI_ROUTED_HIDDEN, 4u, st), make_acts(4u, 5632u, 5u, st)};
+    const uint32_t sample[4] = {0u, 1u, 3u, KIMI_NUM_LAYERS - 1u};
+    std::vector<std::vector<KeyProbe>> probes;
+    std::vector<std::vector<uint8_t>> norm_snap;
+    for (uint32_t l : sample) {
+        probes.push_back(layer_probes(layers[l]));
+        for (KeyProbe& k : probes.back()) {
+            const Acts& a = acts[k.K == KIMI_HIDDEN ? 0 : k.K == 2048u ? 1 : k.K == 1536u ? 2 : k.K == 3584u ? 3 : 4];
+            k.y_mxfp8 = run_key_gemv(k, a, st);
+        }
+        norm_snap.push_back(dev_download(reinterpret_cast<const uint8_t*>(layers[l].input_ln), KIMI_HIDDEN * 2u));
+    }
+    const uint8_t* old_key = layers[1].w_qkvg;
+    TurboBootState state;
+    const bool conv = turbo_convert_layers(layers, KIMI_NUM_LAYERS, pack, rank, state, st);
+    check(conv, "turbo_convert_layers (all layers)", "");
+    const long kb2 = mem_available_kb();
+    if (conv) {
+        for (size_t i = 0; i < 4; i++) {
+            check_layer_after(layers[sample[i]], probes[i], acts, st);
+            check(dev_download(reinterpret_cast<const uint8_t*>(layers[sample[i]].input_ln), KIMI_HIDDEN * 2u) ==
+                      norm_snap[i], "relocated input_ln keeps its bytes", "L" + std::to_string(sample[i]));
+        }
+        std::vector<uint8_t> z(4096, 0xFFu);
+        const bool rd = cudaMemcpy(z.data(), old_key, z.size(), cudaMemcpyDefault) == cudaSuccess;
+        check(rd && std::all_of(z.begin(), z.end(), [](uint8_t b) { return b == 0u; }),
+              "released MXFP8 address reads the zero page", "");
+        const uint8_t* w4 = nullptr;
+        const uint8_t* s4 = nullptr;
+        turbo_resolve(layers[1].w_o, layers[1].s_o, KIMI_HIDDEN, 2048u, &w4, &s4);
+        Acts a32 = make_acts(32u, 2048u, 6u, st);
+        __nv_bfloat16 *ya = nullptr, *yb = nullptr;
+        CK(cudaMalloc(&ya, size_t(32) * KIMI_HIDDEN * 2));
+        CK(cudaMalloc(&yb, size_t(32) * KIMI_HIDDEN * 2));
+        const bool g1 = launch_mxfp8_prefill_gemm(a32.xq, a32.xs, layers[1].w_o, layers[1].s_o, ya, 32u, KIMI_HIDDEN, 2048u, st);
+        const bool g2 = launch_w4a8_prefill_gemm(a32.xq, a32.xs, w4, s4, yb, 32u, KIMI_HIDDEN, 2048u, st);
+        CK(cudaStreamSynchronize(st));
+        check(g1 && g2 && dev_download(reinterpret_cast<uint16_t*>(ya), size_t(32) * KIMI_HIDDEN) ==
+                              dev_download(reinterpret_cast<uint16_t*>(yb), size_t(32) * KIMI_HIDDEN),
+              "wide/prefill GEMM on a converted key == direct W4 GEMM", "(0-ULP)");
+        cudaFree(ya);
+        cudaFree(yb);
+        free_acts(a32);
+    }
+    std::printf("  MemAvailable: before load %.2f GiB, after load %.2f GiB, after --turbo %.2f GiB (%+.2f GiB)\n",
+                kb0 / 1048576.0, kb1 / 1048576.0, kb2 / 1048576.0, (kb2 - kb1) / 1048576.0);
+    check(kb2 - kb1 > 2l * 1048576l, "--turbo frees >2 GiB of SEC_DENSE per rank", "");
+    for (Acts& a : acts) free_acts(a);
+    turbo_release(state);
+    for (auto& L : layers) L.moe_tp6_buf.ptr = nullptr;
+    embed.free();
+    free_pack_v6_bridge(pack);
+    check(cudaDeviceSynchronize() == cudaSuccess && cudaGetLastError() == cudaSuccess, "clean teardown", "");
+    std::printf("\n=== test_turbo_nvfp4 --pack-rank: %s (%d failure%s) ===\n", g_fail ? "FAIL" : "PASS", g_fail,
+                g_fail == 1 ? "" : "s");
+    return g_fail ? 1 : 0;
+}
+
+}  // namespace
+
+int main(int argc, char** argv) {
+    std::string model_dir;
+    if (const char* home = std::getenv("HOME")) model_dir = std::string(home) + "/models/Kimi-K3.1-Pro-exlr8-k1p5";
+    uint32_t layer = 1u;
+    int iters = 20;
+    int pack_rank = -1;
+    for (int i = 1; i < argc; i++) {
+        const std::string a = argv[i];
+        if (a == "--model-dir" && i + 1 < argc) model_dir = argv[++i];
+        else if (a == "--layer" && i + 1 < argc) layer = uint32_t(std::atoi(argv[++i]));
+        else if (a == "--iters" && i + 1 < argc) iters = std::max(3, std::atoi(argv[++i]));
+        else if (a == "--synthetic") model_dir.clear();
+        else if (a == "--pack-rank" && i + 1 < argc) pack_rank = std::atoi(argv[++i]);
+        else {
+            std::printf("usage: %s [--model-dir DIR] [--layer L] [--iters N] [--synthetic] [--pack-rank R]\n", argv[0]);
+            return 2;
+        }
+    }
+    cudaDeviceProp prop{};
+    CK(cudaGetDeviceProperties(&prop, 0));
+    std::printf("=== test_turbo_nvfp4: --turbo W4A8 (E4M3 x E2M1, kind::mxf8f6f4 m16n8k32) on %s (sm_%d%d, %d SMs) ===\n",
+                prop.name, prop.major, prop.minor, prop.multiProcessorCount);
+    cudaStream_t st;
+    CK(cudaStreamCreateWithFlags(&st, cudaStreamNonBlocking));
+    if (pack_rank >= 0) {
+        const int rc = run_pack_mode(model_dir, uint32_t(pack_rank), st);
+        CK(cudaStreamDestroy(st));
+        return rc;
+    }
+    Timer tm;
+    std::vector<Mat> mats = load_mats(model_dir, layer);
+    for (Mat& m : mats) {
+        std::printf("\n--- %s [%u x %u] ---\n", m.name.c_str(), m.N, m.K);
+        DevMat d;
+        setup_matrix(m, d, st);
+        Acts a16 = make_acts(16u, m.K, 0xA11CEu + m.K, st);
+        perf_and_exactness(m, d, a16, iters, st, tm);
+        {
+            __nv_bfloat16* y = nullptr;
+            CK(cudaMalloc(&y, size_t(16) * m.N * 2));
+            const Fp8Seg s8{d.w8, d.s8, y, m.N};
+            launch_mxfp8_gemv_multi(a16.xq, a16.xs, &s8, 1u, m.K, nullptr, 16u, nullptr, st);
+            CK(cudaStreamSynchronize(st));
+            const auto y8 = bf16_out_to_f(dev_download(reinterpret_cast<uint16_t*>(y), size_t(16) * m.N));
+            const W4Seg s4{d.w4, d.s4, y, m.N};
+            launch_w4a8_gemv_multi(a16.xq, a16.xs, &s4, 1u, m.K, nullptr, 16u, st);
+            CK(cudaStreamSynchronize(st));
+            const auto y4 = bf16_out_to_f(dev_download(reinterpret_cast<uint16_t*>(y), size_t(16) * m.N));
+            accuracy_report(m, d, a16, y8, y4);
+            cudaFree(y);
+        }
+        Acts a64 = make_acts(64u, m.K, 0xB0B0u + m.K, st);
+        prefill_and_dispatch(m, d, a64, st);
+        free_acts(a16);
+        free_acts(a64);
+        free_matrix(d);
+        m.bf16.clear();
+        m.bf16.shrink_to_fit();
+    }
+    std::printf("\n=== test_turbo_nvfp4: %s (%d failure%s) ===\n", g_fail ? "FAIL" : "PASS", g_fail, g_fail == 1 ? "" : "s");
+    CK(cudaStreamDestroy(st));
+    return g_fail ? 1 : 0;
+}

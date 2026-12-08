@@ -40,7 +40,7 @@ build/%.o: %.cu %.cuh ../include/kimi_fast.h ../include/kimi_ptx.cuh | build
 build/libkimi_v5_kernels.a: $(V5_OBJS) | build
 	$(AR) rcs $@ $(V5_OBJS)
 
-REF_HDRS := ../include/kimi_fast.h ../include/kimi_ptx.cuh ../include/kimi_kernels.cuh ../include/kimi_loader.h
+REF_HDRS := ../include/kimi_fast.h ../include/kimi_ptx.cuh ../include/kimi_kernels.cuh ../include/kimi_loader.h ../include/kimi_turbo.cuh
 
 build/ref_dense_fp8.o: ../src/kernels_dense_fp8.cu $(REF_HDRS) | build
 	$(NVCC) -O3 -std=c++17 -gencode arch=$(ARCH),code=$(CODE) -I../include --expt-relaxed-constexpr -Xcompiler -fPIC -c $< -o $@

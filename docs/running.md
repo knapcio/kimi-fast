@@ -115,6 +115,15 @@ The per-node L2 NVMe prefix cache is **disabled by default** (zero directories o
 - **Retention & Eviction:** Defaults to `200 GiB` disk budget (`--nvme-cache-max-gib` / `KIMI_FAST_NVME_CACHE_MAX_GIB`), `150 GiB` minimum free disk floor (`KIMI_FAST_NVME_MIN_FREE_GIB`), `72 h` idle TTL (`KIMI_FAST_NVME_TTL_HOURS`), and `30 d` hard maximum age (`KIMI_FAST_NVME_MAX_AGE_DAYS`).
 - **Purging / Weight Replacement:** Cache entries are fingerprinted by runtime configuration, rank, and model path. **Always purge the cache directory (`rm -rf /var/cache/kimi-nvme/*`)** whenever you replace checkpoint weights in place at the same filesystem path or want to wipe retained prompt history.
 
+### Optional: `--turbo` (opt-in, LOSSY W4A8 dense decode weights)
+`--turbo` trades accuracy for decode speed. It is **off by default**; without it the engine stays lossless MXFP8.
+
+- **What changes:** at boot every rank requantizes its dense decode weights on the GPU from the loaded MXFP8 to MXFP4 (E2M1 + UE8M0 per 32, `4.25` bits/weight). Decode then runs them with the Blackwell `mma.sync ... kind::mxf8f6f4 ... e4m3.e2m1` tensor-core instruction against the unchanged MXFP8 activations. Converted: KDA `qkvg`, `o_proj`, MLA `q_a`/`q_b`/`kv_a`/`g_proj`/indexer `wq_b`, the layer-0 dense FFN and the TP6 MoE `down_proj`/`up_proj`. `lm_head`, routed and shared experts and the small KDA/DSA projections stay at full precision. No repack is needed and `rank{r}.kimi` files are unchanged.
+- **Memory:** with `pack_v6` the MXFP8 copies are released layer by layer, freeing about `3.2 GiB` per rank. During conversion RAM exceeds the non-turbo boot by at most one layer arena plus one unreleased 128 MiB slab. With the safetensors loader the MXFP8 arenas are kept, so there is no RAM saving.
+- **Prefill:** prefill GEMMs read an exact on-the-fly MXFP8 expansion of the W4 weights (about `96 MiB` of scratch per prefill stream), so prefill sees the same quantized weights as decode.
+- **Cluster rule:** pass `--turbo` on **all 6 ranks** or on none. Ranks with mismatched settings fail the startup digest.
+- **Quality:** expect per-projection output error of roughly `12–13%` rel_L2 versus the BF16 weights (MXFP8: about `4%`). Run your own quality gate (KLD / `speedbench --quality-guard`) before you rely on it. `build/test_turbo_nvfp4` reports the component speed, accuracy and exactness checks.
+
 ### OpenAI API Behavior Notes
 - `temperature` defaults to `0.0` (deterministic greedy); `seed` defaults to `0` with counter-based `Philox4x32` sampling.
 - Unknown `model` IDs return HTTP `404`; invalid sampling parameters or prompts exceeding `--max-model-len` return HTTP `400`; queue overload (`max_in_flight=64`) is rejected with HTTP `503` before prompt tokenization.

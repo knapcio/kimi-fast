@@ -189,6 +189,25 @@ __device__ __forceinline__ void mma_mxfp8_m16n8k32(float d[4], uint32_t a0, uint
           "r"(sfb), "h"(uint16_t(0)), "h"(uint16_t(0)));
 }
 
+// E4M3 activations (A) x E2M1 weights (B) with UE8M0 block-32 scales (opt-in --turbo W4A8 path).
+// B registers hold one E2M1 value per byte in bits [5:2] (verified on GB10 silicon).
+__device__ __forceinline__ void mma_a8w4_m16n8k32(float d[4], uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3,
+                                                  uint32_t b0, uint32_t b1, uint32_t sfa, uint32_t sfb) {
+    asm volatile(
+        "mma.sync.aligned.kind::mxf8f6f4.block_scale.scale_vec::1X.m16n8k32.row.col.f32.e4m3.e2m1.f32.ue8m0 "
+        "{%0,%1,%2,%3},{%4,%5,%6,%7},{%8,%9},{%0,%1,%2,%3},{%10},{%11,%12},{%13},{%14,%15};"
+        : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
+        : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1),
+          "r"(sfa), "h"(uint16_t(0)), "h"(uint16_t(0)),
+          "r"(sfb), "h"(uint16_t(0)), "h"(uint16_t(0)));
+}
+
+// Expands one packed W4 word (8 E2M1 nibbles, see include/kimi_turbo.cuh) into the two m16n8k32 B registers.
+__device__ __forceinline__ void w4_word_to_b(uint32_t q, uint32_t& b0, uint32_t& b1) {
+    b0 = (q & 0x0F0F0F0Fu) << 2u;
+    b1 = (q >> 2u) & 0x3C3C3C3Cu;
+}
+
 // ============================================================================
 // Exact BOOK_PMUL1X_F16 Trellis Decode & Register-Only WHT128 (exlr8-trellis-v4)
 // ============================================================================

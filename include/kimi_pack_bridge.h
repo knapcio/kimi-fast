@@ -37,4 +37,20 @@ bool try_load_pack_v6_bridge(
 
 void free_pack_v6_bridge(PackV6OwnedHandle* handle);
 
+// --turbo boot support. One tensor of the pack's SEC_DENSE section (all layers' dense weights live there).
+struct PackDenseSpan {
+    uintptr_t ptr;
+    uint64_t  bytes;
+    uint32_t  layer;
+};
+
+// Lists every SEC_DENSE tensor, sorted by address. Returns false when the pack has no SEC_DENSE section.
+bool pack_v6_dense_spans(PackV6OwnedHandle* handle, std::vector<PackDenseSpan>& out);
+
+// Releases the physical memory of every SEC_DENSE VMM slab that overlaps no span with live[i] != 0.
+// The released VA stays reserved (old pointers remain unique registry keys) and is re-backed by a shared
+// read-only zero page. Returns the number of bytes released.
+uint64_t pack_v6_release_dense_slabs(PackV6OwnedHandle* handle, const std::vector<PackDenseSpan>& spans,
+                                     const std::vector<uint8_t>& live);
+
 }  // namespace kimi

@@ -26,6 +26,17 @@ All notable milestones for `kimi-fast` are recorded here. Component measurements
 
 ---
 
+## Unreleased — opt-in `--turbo` W4A8 dense decode weights (LOSSY, default OFF)
+
+Opt-in only. Without `--turbo` no code path changes: the lossless MXFP8 default, the rank files and the `KIMIV807` NVMe fingerprint stay as they are, and there are no new `KIMI_*` variables (`39 → 39`). Live 6× Spark throughput and end-to-end quality (KLD, `speedbench`) have not been measured yet.
+
+- **Format and kernel:** the dense decode weights are requantized at boot to MXFP4 (E2M1 + UE8M0 per 32, `4.25` bits/weight) and multiplied against the unchanged MXFP8 activations with `mma.sync.aligned.kind::mxf8f6f4.block_scale.scale_vec::1X.m16n8k32...e4m3.e2m1...ue8m0` on `sm_121a`. Each E2M1 value occupies bits `[5:2]` of its 8-bit register container (verified on GB10). A new 256-byte W4 tile layout gives every lane both B fragments of a K=64 step from one 8-byte load, with no warp shuffles. Converted: KDA `qkvg`, `o_proj`, MLA `q_a`/`q_b`/`kv_a`/`g_proj`/indexer `wq_b`, the layer-0 dense FFN and the TP6 MoE `down_proj`/`up_proj`. Unchanged: `lm_head`, routed and shared experts, and the small KDA/DSA projections.
+- **No repack, bounded peak RAM:** the boot converter processes SEC_DENSE layer by layer, relocates the small live tensors, and releases each 128 MiB VMM slab once nothing live remains in it, so the transient peak is one layer arena plus one slab above the non-turbo boot. Converted tensors keep their old pointers as registry keys, so `launch_mxfp8_gemv_multi`, `launch_mxfp8_prefill_gemm` and the prefill_v7 L1 launchers route them to W4 without call-site changes. Released addresses are re-backed by one read-only zero page. Real `rank2.kimi` on GB10: `469` tensors, MXFP8 `7.02 GiB` → W4 `3.62 GiB` in `0.91 s`, `+3.22 GiB` `MemAvailable` per rank.
+- **Component speed (GB10, cold L2, `build/test_turbo_nvfp4`):** `kda_qkvg` `276 → 142 µs` (`1.94×`, M=1), `o_proj` `73.6 → 40.8 µs` (`1.80×`), MoE `down_proj` `28.5 → 16.4 µs`, `up_proj` `25.4 → 16.2 µs` (`1.5–1.7×` at M=1..16). `0` warnings, `0 B` spills.
+- **Component quality (real layer-1 weights, rank-0 slices, M=16):** rel_L2 vs the BF16 product is `0.127–0.130` (cos `0.9916–0.9919`) for `--turbo`, `0.038–0.040` for MXFP8. Exact host emulation of W4A4 NVFP4 (`kind::mxf4nvf4`, UE4M3/16) gives `0.132–0.134`, so W4A8 is both more accurate and smaller (`4.25` vs `4.5` bits/weight).
+- **Exactness checks:** the boot quantizer matches the host reference byte for byte. W4 → MXFP8 expansion is exact. The W4A8 GEMV and prefill GEMM produce 0-ULP the same output as the MXFP8 kernels on the expanded weights.
+- **Wiring:** `kimi-serve --turbo` → `KimiFastConfig.enable_turbo` (the former padding slot at offset 28, so the struct size is unchanged). `StartupDigest` `sched_ready` bit 15 makes ranks with different settings refuse to start together, and the NVMe prefix-cache fingerprint keeps that bit.
+
 ## Unreleased — Wave L-2 (lossless draft boosters)
 
 Draft-side only. Target verification and the emitted token stream are unchanged (`KL = 0.0`), there are no new `KIMI_*` variables, and the `StartupDigest` and `KIMIV807` formats are untouched. Live 6× Spark throughput has not been measured yet.
