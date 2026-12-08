@@ -45,9 +45,11 @@ void KimiEngine::record_moe_ffn_tail(const LoadedLayer& L, uint32_t l, cudaStrea
     const bool use_sh_ov = (tp6_sharded_moe_dense && rdma_enabled &&
                             opt_decode_split_shared >= 0 && L.shared_gate_k2 != nullptr &&
                             uint64_t(rows) * KIMI_HIDDEN * 4ull <= COMM_V5_DECODE_SLOT_BYTES);
+    // Fused top-16 reduce + routed AR + norm + quant up to 12 rows (static M=10/12 tree steps
+    // included): bit-identical to reduce -> plain AR -> norm/quant, two launches fewer per layer.
     const bool use_ar_routed_fuse = (use_sh_ov &&
                                      L.moe_tp6_buf.ptr != nullptr && moe_partials != nullptr &&
-                                     rows >= 1u && rows <= 8u);
+                                     rows >= 1u && rows <= 12u);
 
     // Fork Shared k2 AFTER c_dr so it overlaps 100% inside MoE (33.3 ms >> 7.2 ms) with ZERO c_dr preemption!
     cudaEventRecord(ev_split, st);

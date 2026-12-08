@@ -4299,7 +4299,9 @@ struct BatchStep {
             return fail_fast_closed(KIMI_BATCH_ERR_CUDA);
         if (cst == SCHED_ERR_CUDA) return fail_fast_closed(KIMI_BATCH_ERR_CUDA);
         if (cst == SCHED_ERR_ADMISSION) return KIMI_BATCH_ERR_ADMISSION;
-        if (cst == SCHED_ERR_OOM) return KIMI_BATCH_ERR_OOM;
+        // Host OOM is rank-local: another rank may have committed this step. Abort comm so
+        // every rank fails closed together instead of splitting TP6 commit state.
+        if (cst == SCHED_ERR_OOM) return fail_fast_closed(KIMI_BATCH_ERR_OOM, "sched_commit_oom");
         if (cst != SCHED_OK) return KIMI_BATCH_ERR_STATE;
         return KIMI_BATCH_OK;
     }
