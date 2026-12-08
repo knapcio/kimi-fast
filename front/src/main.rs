@@ -83,7 +83,7 @@ fn run() -> Result<(), String> {
 
     let lib = KimiFastLib::load(args.lib.as_deref())?;
     let world_size = args.world_size();
-    let engine = FastEngine::open(
+    let engine = FastEngine::open_with_turbo(
         lib,
         &InitParams {
             rank: args.rank,
@@ -99,6 +99,7 @@ fn run() -> Result<(), String> {
             spec_len: args.spec_len,
             tree_budget: args.tree_budget,
         },
+        args.enable_turbo,
     )?;
 
     if args.rank > 0 {

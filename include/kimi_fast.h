@@ -154,6 +154,19 @@ typedef enum KimiFastStatus {
 
 KimiFastStatus kimi_fast_init(const KimiFastConfig* cfg, KimiFastHandle** out_handle);
 
+// Versioned init options for kimi_fast_init_v2. Fields are only ever appended; set struct_size to
+// sizeof(KimiFastInitOptions) as compiled by the caller (the library rejects sizes it does not know).
+typedef struct KimiFastInitOptions {
+    uint32_t struct_size;   // sizeof(KimiFastInitOptions)
+    uint32_t enable_turbo;  // 1 = opt-in LOSSY W4A8 dense decode weights (--turbo); 0 = lossless MXFP8 default
+} KimiFastInitOptions;
+
+// kimi_fast_init plus explicit options. kimi_fast_init(cfg, out) behaves exactly like
+// kimi_fast_init_v2(cfg, &{sizeof, 0}, out); it never reads anything beyond the KimiFastConfig fields.
+// Callers that need --turbo must resolve this symbol and fail when it is missing (older library).
+KimiFastStatus kimi_fast_init_v2(const KimiFastConfig* cfg, const KimiFastInitOptions* opts,
+                                 KimiFastHandle** out_handle);
+
 // Launches the single static CUDA graph for M in 1..16 verify (+ optional DSpark).
 // Supports host-one-step-ahead: returns immediately after updating StepState & launching graph.
 KimiFastStatus kimi_fast_step_verify(KimiFastHandle* h, const KimiStepState* host_state,

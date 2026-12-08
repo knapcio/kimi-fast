@@ -46,6 +46,10 @@ bool attn_res_cluster_active();
 // step boundaries call it to fail closed when a recorder could not propagate the error.
 cudaError_t attn_res_take_launch_error();
 
+// Latches `err` (if it is the first error on this host thread) for attn_res_take_launch_error(). Used by
+// launchers that cannot return a result to their recorder, e.g. a failed --turbo W4 GEMV dispatch.
+void latch_launch_error(cudaError_t err);
+
 // ============================================================================
 // 2. Fused BF16 Router GEMV + Sigmoid + Bias + Top-16 + Unit-Sum
 // ============================================================================
@@ -96,7 +100,10 @@ struct RdmaQuarterHook {
     uint32_t seq;
 };
 
-void launch_mxfp8_gemv_multi(
+// Returns false when nothing (or not everything) was launched: invalid arguments, or a failed opt-in --turbo W4
+// dispatch (which is also latched for attn_res_take_launch_error(), so recorders that ignore the result still
+// fail closed at their capture or step boundary).
+bool launch_mxfp8_gemv_multi(
     const uint8_t* xq,               // [M, K] E4M3
     const uint8_t* xs,               // [M, K/32] UE8M0
     const Fp8Seg* segs,

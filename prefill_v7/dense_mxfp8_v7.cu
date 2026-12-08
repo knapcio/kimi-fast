@@ -1,6 +1,7 @@
 // dense_mxfp8_v7.cu — Blackwell sm_121a Swizzled 3-Stage cp.async MXFP8 GEMM (Repacked + L1-Direct)
 #include "dense_mxfp8_v7.cuh"
 #include "../include/kimi_ptx.cuh"
+#include "../include/kimi_turbo.cuh"
 
 namespace kimi_v7 {
 
@@ -1108,6 +1109,8 @@ bool launch_repack_mxfp8_v7(
 {
     if (!w_l1 || !ws_rm || !dst.d_w || !dst.d_s || (dst.N & 7u) != 0u || (dst.K & 63u) != 0u)
         return false;
+    // Opt-in --turbo: W4 weight keys are expanded to an exact MXFP8 L1 copy first (no-op otherwise).
+    if (!kimi::turbo_materialize_l1(&w_l1, &ws_rm, &dst.N, 1u, dst.K, stream)) return false;
     uint32_t P = dst.K >> 6u;
     dim3 grid((P + 7u) >> 3u, (dst.N + 127u) >> 7u);
     repack_mxfp8_v7_kernel<<<grid, 256, 0, stream>>>(w_l1, ws_rm, dst.d_w, dst.d_s, dst.N, dst.K);
@@ -1190,6 +1193,9 @@ bool launch_dense_mxfp8_l1_direct_v7(
         return false;
     }
 
+    // Opt-in --turbo: W4 weight keys are expanded to an exact MXFP8 L1 copy first (no-op otherwise).
+    if (!kimi::turbo_materialize_l1(&w_l1, &ws_rm, &N, 1u, K, stream)) return false;
+
     QkvgSplitPtrs dummy{};
     if (M >= 192u) {
         if (!ensure_smem_optin(reinterpret_cast<const void*>(dense_mxfp8_l1_256x128_3stage_kernel<false>),
@@ -1232,6 +1238,10 @@ bool launch_dense_mxfp8_l1_direct_qkvg_v7(
         ((reinterpret_cast<uintptr_t>(g_out) & 3u) != 0u)) {
         return false;
     }
+    // Opt-in --turbo: W4 weight keys are expanded to an exact MXFP8 L1 copy first (no-op otherwise).
+    const uint32_t qkvg_rows = 8192u;
+    if (!kimi::turbo_materialize_l1(&w_qkvg, &s_qkvg, &qkvg_rows, 1u, K, stream)) return false;
+
     QkvgSplitPtrs qkvg{q_out, k_out, v_out, g_out};
     uint32_t grid_n = 8192u >> 7u;  // 64
 
@@ -1900,6 +1910,8 @@ bool launch_repack_mxfp8_multi_v7(
         params.n128_end[s] = static_cast<uint32_t>(total_n128);
     }
     if (total_n128 == 0ull) return false;
+    // Opt-in --turbo: W4 weight keys are expanded to exact MXFP8 L1 copies first (no-op otherwise).
+    if (!kimi::turbo_materialize_l1(params.w_l1, params.ws_rm, params.N, num_segs, K, stream)) return false;
     uint64_t P      = uint64_t(K) >> 6u;
     uint64_t grid_x = (P + 7ull) >> 3u;
     if (grid_x == 0ull || grid_x > 0x7FFFFFFFull) return false;

@@ -22,10 +22,16 @@ tok/s per category, [`results/kimi_fast_v120_quick.json`](results/kimi_fast_v120
 
 | | prose | code | structured | agentic | multilingual | long context | **all 30** |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| **v1.2.0** | **27.85** | 28.79 | 32.55 | **33.17** | 26.29 | **24.76** | **28.12** |
+| **v1.2.0 (default MXFP8)** | **27.85** | 28.79 | 32.55 | **33.17** | 26.29 | **24.76** | **28.12** |
+| **v1.2.0 `--turbo`** *(opt-in, lossy W4A8)* | **31.33** | **34.69** | **34.48** | **34.89** | **32.32** | **27.63** | **32.74** |
 
-Overall geomean: **28.53 tok/s**, median step time **95.69 ms** (`-1.71 ms` vs `v1.1.0`; prose **93.69 ms**,
-`-3.42 ms`; `agentic` **+10.8%**), median TTFT **510 ms**. Live feature probes (`T=0` / `T=0.7`, no-think):
+Default (exact BF16 KV / MXFP8 dense) overall geomean: **28.53 tok/s**, median step time **95.69 ms** (`-1.71 ms`
+vs `v1.1.0`; prose **93.69 ms**, `-3.42 ms`; `agentic` **+10.8%**), median TTFT **510 ms**.
+Opt-in **`--turbo`** (default OFF; lossy Blackwell TC `W4A8` `e4m3 × e2m1` dense weights requantized on-GPU at boot,
+`lm_head` & MoE exact, `+3.3 GiB` free RAM/node, [`results/kimi_fast_v120_turbo_quick.json`](results/kimi_fast_v120_turbo_quick.json)):
+**32.74** median / **32.84** geomean tok/s (**+16.4%**, **81.70 ms**/step, `30/30` quality guard PASS, `2/2` identical
+sentinels, `0/6` rank errors; steady-state `C=4` **60.6**, `C=8` **84.2 tok/s**).
+Live default-mode feature probes (`T=0` / `T=0.7`, no-think):
 coupled Gumbel-Max `T=0.7` **22.4–25.3 tok/s** (`EXACT_MATCH` on identical seed), Skeleton SAM rename **36.1 tok/s**,
 `c1` wide copy (`B=17..64`, 1024 tok) **81.3 tok/s**.
 
@@ -63,9 +69,9 @@ plus `256K..512K` exact BF16 NIAH `4/4` PASS verified on `v1.1.0`):
 - **Context:** `1,048,576` tokens per request from a shared `2,097,152`-token exact 6-way sharded BF16 KV pool
   (`--max-model-len 1048576 --kv-cache-tokens 2097152`; CLI default `--max-model-len 262144`; up to `2.5M` KV opt-in;
   64-bit tail-page GPU test verified at `2M` and `2.5M` with `0` stray writes).
-- **Quality & serving:** `30/30` guard pass, `2/2` identical sentinels, `0/6` rank errors across all suites;
+- **Quality & serving:** `30/30` guard pass (both default and `--turbo`), `2/2` identical sentinels, `0/6` rank errors across all suites;
   `GET /health_generate` liveness probe and incremental SSE `tool_calls.arguments` streaming;
-  `0` compiler warnings and `0 B` spills across all `sm_121a` kernels; `47/47` Rust server tests and `15/15` `comm_v5` tests pass.
+  `0` compiler warnings and `0 B` spills across all `sm_121a` kernels; `51/51` Rust server tests and `15/15` `comm_v5` tests pass.
 
 ## Quick start
 

@@ -24,6 +24,22 @@ Measured with `speedbench run --mode quick --metrics --quality-guard` (`30` prom
 - **Live feature probes (`C=1`, no-think, 6× Spark):** `GET /health_generate` `200` (`477 ms`, `1` tok); coupled Gumbel-Max `T=0.7` **`22.37–25.30 tok/s`** (`EXACT_MATCH=True` on identical seed, distinct on different seed); Skeleton SAM code rename **`36.12 tok/s`**; `C=1` wide copy (`B=17..64`, `1024` tok) **`81.31 tok/s`**.
 - **Quality & determinism:** **`30/30` PASS** on `speedbench-guard-v1`, **`2/2` identical-text sentinels**, `0` failed requests, `0/6` rank errors.
 
+### Opt-In `--turbo` (`W4A8` Blackwell TC `e4m3 × e2m1`, Default OFF, Lossy)
+
+Measured on the same 6× DGX Spark cluster with `--turbo` enabled on all 6 ranks (`20.6 s` cluster boot including `0.93 s` on-GPU conversion of `469` dense tensors `7.03 → 3.62 GiB`, `8.30–9.06 GiB` free unified RAM/node, `0/6` rank errors; raw JSON: [`results/kimi_fast_v120_turbo_quick.json`](../results/kimi_fast_v120_turbo_quick.json)):
+
+| Category | Prompts | Default (`tok/s`) | **`--turbo` (`tok/s`)** | Gain | `--turbo` Step / `tok/step` |
+|---|---:|---:|---:|---:|---:|
+| Prose | 8 | 27.85 | **31.33** | **`+12.5%`** | **79.68 ms** · 2.50 |
+| Code | 6 | 28.79 | **34.69** | **`+20.5%`** | **81.74 ms** · 2.98 |
+| Structured | 4 | 32.55 | **34.48** *(geo 37.27)* | **`+5.9%`** | **83.72 ms** · 2.89 |
+| Agentic | 4 | 33.17 | **34.89** *(geo 35.55)* | **`+5.2%`** | **83.21 ms** · 3.04 |
+| Multilingual | 4 | 26.29 | **32.32** | **`+22.9%`** | **80.06 ms** · 2.59 |
+| Long context | 4 | 24.76 | **27.63** | **`+11.6%`** | **100.27 ms** · 2.54 |
+| **Overall** | **30** | **28.12** *(geo 28.53)* | **32.74** *(geo **32.84**)* | **`+16.4%`** | **81.70 ms · 2.695** |
+
+- **Quality & steady-state (`--turbo`):** **`30/30` PASS** on `speedbench-guard-v1`, **`2/2` identical-text sentinels (`0.253%` drift)**, `0` failed requests. Steady-state `probe_steady_state` (`256` tok, no-think): `C=1` `78.0 ms`/step (`p10 73.8 ms`, `32.9 tok/s`), `C=4` **`60.6 tok/s`** (`123.3 ms`/step), `C=8` **`84.2 tok/s`** (`159.4 ms`/step). Per-projection `rel_L2` vs BF16 is `0.127–0.130` (vs `0.038–0.040` for default MXFP8); use `--turbo` only when the lossy trade-off is acceptable.
+
 ---
 
 ## 2. Concurrency (`v1.2.0`, `C=1..16`)
@@ -153,6 +169,7 @@ Complete raw `speedbench` JSON outputs from `v1.2.0`, `v1.1.0`, `v1.0.0`, and ea
 | File | Suite | Build | Summary |
 |---|---|---|---|
 | [`kimi_fast_v120_quick.json`](../results/kimi_fast_v120_quick.json) | `quick` (`C=1`) | **`v1.2.0`** | `28.12` med / `28.53` geo tok/s, `95.69 ms`/step (`-1.71 ms`, prose `93.69 ms`), `agentic` `33.17` (`+10.8%`), `30/30` guard |
+| [`kimi_fast_v120_turbo_quick.json`](../results/kimi_fast_v120_turbo_quick.json) | `quick` (`C=1`, `--turbo`) | **`v1.2.0 --turbo`** | `32.74` med / `32.84` geo tok/s (`+16.4%`), `81.70 ms`/step, `30/30` guard, `2/2` sentinels, `+3.3 GiB` RAM |
 | [`kimi_fast_v120_load.json`](../results/kimi_fast_v120_load.json) | `load` (`C=1..16`) | **`v1.2.0`** | `62/62` ok, `27.07 / 32.78 / 43.58 / 59.37 / 59.94` tok/s block agg (`+24.4%` at `C=8`) |
 | [`kimi_fast_v120_longctx.json`](../results/kimi_fast_v120_longctx.json) | `longctx` (`4K..128K`) | **`v1.2.0`** | `877 / 879 / 852 / 869 / 861 / 812` tok/s cold (`+16.9–22.8%`, `3.56×` @ `128K` vs `v1.0.0`, `1.02 s` cached) |
 | [`kimi_fast_v110_quick.json`](../results/kimi_fast_v110_quick.json) | `quick` (`C=1`) | `v1.1.0` | `28.28` med / `28.81` geo tok/s, `501 ms` TTFT, `longctx` `24.68` (`+12.2%`), `30/30` guard |

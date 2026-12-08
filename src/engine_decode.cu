@@ -29,6 +29,35 @@ void launch_extract_gumbel_f64_ids(
 }
 
 
+void KimiEngine::next_attn_prefetch(uint32_t l, bool with_head, uint32_t pf_cap,
+                                    const void*& p, uint32_t& bytes) const {
+    p = nullptr;
+    bytes = 0u;
+    if (pf_cap == 0u) return;
+    if (l + 1u < num_layers) {
+        const LoadedLayer& NL = layers[l + 1u];
+        if (NL.is_mla && NL.w_qa) {
+            p     = static_cast<const void*>(NL.w_qa);
+            bytes = std::min<uint32_t>(pf_cap, 1536u * KIMI_HIDDEN);
+        } else if (!NL.is_mla && NL.w_qkvg) {
+            p     = static_cast<const void*>(NL.w_qkvg);
+            bytes = std::min<uint32_t>(pf_cap, 8192u * KIMI_HIDDEN);
+        }
+    } else if (with_head && w_lm_head && vocab_count > 0u) {
+        p     = static_cast<const void*>(w_lm_head);
+        bytes = static_cast<uint32_t>(std::min<uint64_t>(pf_cap, uint64_t(vocab_count) * KIMI_HIDDEN));
+    }
+    turbo_l2_prefetch_target(p, bytes);
+}
+
+void KimiEngine::post_attn_prefetch(const LoadedLayer& L, uint32_t pf_cap, const void*& p, uint32_t& bytes) const {
+    p = L.is_dense_ffn ? static_cast<const void*>(L.w_dense_gate) : static_cast<const void*>(L.w_down_proj);
+    const uint32_t raw = L.is_dense_ffn ? (5632u * KIMI_HIDDEN)
+                                        : ((L.down_count ? L.down_count : KIMI_ROUTED_HIDDEN) * KIMI_HIDDEN);
+    bytes = (p && pf_cap > 0u) ? std::min<uint32_t>(pf_cap, raw) : 0u;
+    turbo_l2_prefetch_target(p, bytes);
+}
+
 // Shared-expert fork + routed MoE (dispatch, FC1, Down) + MoE/shared AllReduce + up_proj + residual for one
 // MoE layer of a decode pass. Called by record_pass (graph capture, optional profiling) and
 // run_dynamic_ctx_v6_pass (prof == nullptr); `rows` is the launch row bound, active rows come from d_state.
@@ -87,7 +116,8 @@ void KimiEngine::record_moe_ffn_tail(const LoadedLayer& L, uint32_t l, cudaStrea
 
     const void* pf_up    = static_cast<const void*>(L.w_up_proj);
     const uint32_t pf_up_raw_b = (L.up_count ? L.up_count : KIMI_HIDDEN) * KIMI_ROUTED_HIDDEN;
-    const uint32_t pf_up_b     = (pf_up && pf_cap > 0u) ? std::min<uint32_t>(pf_cap, pf_up_raw_b) : 0u;
+    uint32_t       pf_up_b     = (pf_up && pf_cap > 0u) ? std::min<uint32_t>(pf_cap, pf_up_raw_b) : 0u;
+    turbo_l2_prefetch_target(pf_up, pf_up_b);
 
     if (use_sh_ov) {
         if (use_ar_routed_fuse) {
@@ -190,22 +220,7 @@ void KimiEngine::record_pass(cudaStream_t st, uint32_t max_m, uint32_t max_group
         const bool writes = ((l % KIMI_ATTN_RES_BLOCK) == 0u);
         const void* pf_next_attn   = nullptr;
         uint32_t    pf_next_attn_b = 0u;
-        if (pf_cap > 0u) {
-            if (l + 1u < num_layers) {
-                const LoadedLayer& NL = layers[l + 1u];
-                if (NL.is_mla && NL.w_qa) {
-                    pf_next_attn   = static_cast<const void*>(NL.w_qa);
-                    pf_next_attn_b = std::min<uint32_t>(pf_cap, 1536u * KIMI_HIDDEN);
-                } else if (!NL.is_mla && NL.w_qkvg) {
-                    pf_next_attn   = static_cast<const void*>(NL.w_qkvg);
-                    pf_next_attn_b = std::min<uint32_t>(pf_cap, 8192u * KIMI_HIDDEN);
-                }
-            } else if (with_head && w_lm_head && vocab_count > 0u) {
-                pf_next_attn   = static_cast<const void*>(w_lm_head);
-                pf_next_attn_b = static_cast<uint32_t>(
-                    std::min<uint64_t>(pf_cap, uint64_t(vocab_count) * KIMI_HIDDEN));
-            }
-        }
+        next_attn_prefetch(l, with_head, pf_cap, pf_next_attn, pf_next_attn_b);
 
         // --- Sub-layer A: Block AttnRes + input_layernorm + MXFP8 quant ---
         AttnResPtrs ap_attn{};
@@ -302,13 +317,9 @@ void KimiEngine::record_pass(cudaStream_t st, uint32_t max_m, uint32_t max_group
         launch_mxfp8_gemv_multi(attn_fp8, attn_sc, &oseg, 1u, 2048u, d_state, max_m, nullptr, st, weights_v7_repacked);
         { cudaEvent_t e_nxt = mk(st); ad(e_cur, e_nxt, ProfileAcc::B_O_PROJ); e_cur = e_nxt; }
         if (rdma_enabled) {
-            const void* pf_next = L.is_dense_ffn
-                ? static_cast<const void*>(L.w_dense_gate)
-                : static_cast<const void*>(L.w_down_proj);
-            const uint32_t pf_raw_b = L.is_dense_ffn
-                ? (5632u * KIMI_HIDDEN)
-                : ((L.down_count ? L.down_count : KIMI_ROUTED_HIDDEN) * KIMI_HIDDEN);
-            const uint32_t pf_b = (pf_next && pf_cap > 0u) ? std::min<uint32_t>(pf_cap, pf_raw_b) : 0u;
+            const void* pf_next = nullptr;
+            uint32_t    pf_b    = 0u;
+            post_attn_prefetch(L, pf_cap, pf_next, pf_b);
             kimi_comm_v5_ar_bf16_fused_add_residual(&comm_mem, proj_out, prefix_ptr, max_m * KIMI_HIDDEN,
                                                     KIMI_HIDDEN, d_state ? &d_state->active_rows : nullptr,
                                                     COMM_V5_SLOT_ATTN_AR, pf_b ? pf_next : nullptr, pf_b, st);
@@ -779,22 +790,7 @@ KimiFastStatus KimiEngine::run_dynamic_ctx_v6_pass(const KimiStepState& eff_stat
         const bool writes = ((l % KIMI_ATTN_RES_BLOCK) == 0u);
         const void* pf_next_attn   = nullptr;
         uint32_t    pf_next_attn_b = 0u;
-        if (pf_cap > 0u) {
-            if (l + 1u < num_layers) {
-                const LoadedLayer& NL = layers[l + 1u];
-                if (NL.is_mla && NL.w_qa) {
-                    pf_next_attn   = static_cast<const void*>(NL.w_qa);
-                    pf_next_attn_b = std::min<uint32_t>(pf_cap, 1536u * KIMI_HIDDEN);
-                } else if (!NL.is_mla && NL.w_qkvg) {
-                    pf_next_attn   = static_cast<const void*>(NL.w_qkvg);
-                    pf_next_attn_b = std::min<uint32_t>(pf_cap, 8192u * KIMI_HIDDEN);
-                }
-            } else if (with_head && w_lm_head && vocab_count > 0u) {
-                pf_next_attn   = static_cast<const void*>(w_lm_head);
-                pf_next_attn_b = static_cast<uint32_t>(
-                    std::min<uint64_t>(pf_cap, uint64_t(vocab_count) * KIMI_HIDDEN));
-            }
-        }
+        next_attn_prefetch(l, with_head, pf_cap, pf_next_attn, pf_next_attn_b);
 
         AttnResPtrs ap_attn{};
         ap_attn.num_cands = bank_cnt + 1u;
@@ -882,13 +878,9 @@ KimiFastStatus KimiEngine::run_dynamic_ctx_v6_pass(const KimiStepState& eff_stat
         Fp8Seg oseg = {L.w_o, L.s_o, proj_out, KIMI_HIDDEN};
         launch_mxfp8_gemv_multi(attn_fp8, attn_sc, &oseg, 1u, 2048u, d_state, M, nullptr, st, weights_v7_repacked);
         if (rdma_enabled) {
-            const void* pf_next = L.is_dense_ffn
-                ? static_cast<const void*>(L.w_dense_gate)
-                : static_cast<const void*>(L.w_down_proj);
-            const uint32_t pf_raw_b = L.is_dense_ffn
-                ? (5632u * KIMI_HIDDEN)
-                : ((L.down_count ? L.down_count : KIMI_ROUTED_HIDDEN) * KIMI_HIDDEN);
-            const uint32_t pf_b = (pf_next && pf_cap > 0u) ? std::min<uint32_t>(pf_cap, pf_raw_b) : 0u;
+            const void* pf_next = nullptr;
+            uint32_t    pf_b    = 0u;
+            post_attn_prefetch(L, pf_cap, pf_next, pf_b);
             kimi_comm_v5_ar_bf16_fused_add_residual(&comm_mem, proj_out, prefix_ptr, M * KIMI_HIDDEN,
                                                     KIMI_HIDDEN, d_state ? &d_state->active_rows : nullptr,
                                                     COMM_V5_SLOT_ATTN_AR, pf_b ? pf_next : nullptr, pf_b, st);

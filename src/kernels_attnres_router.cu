@@ -623,6 +623,10 @@ cudaError_t attn_res_take_launch_error() {
     return err;
 }
 
+void latch_launch_error(cudaError_t err) {
+    (void)ar_latch(err);
+}
+
 bool attn_res_cluster_active() {
     cudaLaunchAttribute attr = ar_cluster_attr();
     bool supported = false;
