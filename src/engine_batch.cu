@@ -4504,8 +4504,7 @@ struct BatchStep::Recorder {
                  __nv_bfloat16* out, uint32_t N, uint32_t K) {
         if (step.use_decode_gemv || step.batch.tree_log_decode) {
             Fp8Seg seg = {w, s, out, N};
-            launch_mxfp8_gemv_multi(aq, as, &seg, 1u, K, d_bs, B_grid, nullptr, st, engine.weights_v7_repacked);
-            return true;
+            return launch_mxfp8_gemv_multi(aq, as, &seg, 1u, K, d_bs, B_grid, nullptr, st, engine.weights_v7_repacked);
         }
         return launch_mxfp8_prefill_gemm(aq, as, w, s, out, B_grid, N, K, st, engine.weights_v7_repacked);
     }
@@ -4520,7 +4519,9 @@ struct BatchStep::Recorder {
                 {L.w_fa,                       L.s_fa,                       ba.fa_out, 128u},
                 {L.w_b,                        L.s_b,                        ba.b_out,  16u},
             };
-            launch_mxfp8_gemv_multi(ba.norm_fp8, ba.norm_sc, segs, 6u, KIMI_HIDDEN, d_bs, B_grid, nullptr, st, engine.weights_v7_repacked);
+            if (!launch_mxfp8_gemv_multi(ba.norm_fp8, ba.norm_sc, segs, 6u, KIMI_HIDDEN, d_bs, B_grid, nullptr, st, engine.weights_v7_repacked)) {
+                return fail_body("kda_in_gemv", l, int32_t(KIMI_BATCH_ERR_CUDA));
+            }
         } else {
             if (!run_fp8(ba.norm_fp8, ba.norm_sc, L.w_qkvg,                     L.s_qkvg,                     ba.q_raw, 2048u, KIMI_HIDDEN) ||
                 !run_fp8(ba.norm_fp8, ba.norm_sc, L.w_qkvg + 2048ull * 7168ull, L.s_qkvg + 2048ull * 224ull,  ba.k_raw, 2048u, KIMI_HIDDEN) ||

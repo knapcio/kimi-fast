@@ -172,12 +172,14 @@ using TurboSplitGemvFn = TurboSplit (*)(const uint8_t* xq, const uint8_t* xs, co
                                         uint32_t explicit_m, const RdmaQuarterHook* rdma, cudaStream_t stream);
 // L2 prefetch target: rewrites (*p, *bytes) to the W4 tiles of a converted tensor when *p is a turbo key.
 using TurboPrefetchFn = void (*)(const void** p, uint32_t* bytes);
+using TurboLatchErrFn = void (*)(cudaError_t err);
 
 struct TurboHooks {
     std::atomic<TurboMaterializeFn> materialize{nullptr};
     std::atomic<TurboResolveFn>     resolve{nullptr};
     std::atomic<TurboSplitGemvFn>   split_gemv{nullptr};
     std::atomic<TurboPrefetchFn>    prefetch{nullptr};
+    std::atomic<TurboLatchErrFn>    latch_error{nullptr};
 };
 
 inline TurboHooks& turbo_hooks() {

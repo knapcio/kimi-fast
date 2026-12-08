@@ -549,6 +549,7 @@ TurboSplit turbo_split_gemv_multi(const uint8_t* xq, const uint8_t* xs, const Fp
 
 void install_hooks() {
     TurboHooks& h = turbo_hooks();
+    h.latch_error.store(&latch_launch_error, std::memory_order_release);
     h.materialize.store(&turbo_materialize_impl, std::memory_order_release);
     h.resolve.store(&turbo_resolve, std::memory_order_release);
     h.split_gemv.store(&turbo_split_gemv_multi, std::memory_order_release);
@@ -561,6 +562,7 @@ void clear_hooks() {
     h.split_gemv.store(nullptr, std::memory_order_release);
     h.resolve.store(nullptr, std::memory_order_release);
     h.materialize.store(nullptr, std::memory_order_release);
+    h.latch_error.store(nullptr, std::memory_order_release);
 }
 
 }  // namespace

@@ -539,6 +539,25 @@ struct EngineInit {
     }
 
     KimiFastStatus load_weights_and_state() {
+        // Claim singleton --turbo ownership before loading ~92 GiB of weights so a duplicate
+        // turbo init fails fast without consuming the live engine's unified RAM headroom.
+        if (enable_turbo != 0u) {
+            if (eng->weights_v7_repacked) {
+                std::fprintf(stderr, "[kimi_fast r%u] --turbo requires L1-tiled dense weights (v7 repack active)\n", cfg->rank);
+                delete eng;
+                return KIMI_FAST_ERR_INVALID_ARG;
+            }
+            eng->turbo = new (std::nothrow) kimi::TurboBootState();
+            if (!eng->turbo) {
+                delete eng;
+                return KIMI_FAST_ERR_OOM;
+            }
+            if (!kimi::turbo_claim(eng->turbo)) {
+                delete eng;
+                return KIMI_FAST_ERR_INVALID_ARG;
+            }
+        }
+
         // 1. Optional pack_v6 O_DIRECT-to-VMM ~12s fast boot (auto-detects rank{r}.kimi, fail-closed fallback!)
         if (!is_loopback && loader_world == 6u) {
             eng->used_pack_v6 = kimi::try_load_pack_v6_bridge(
@@ -593,16 +612,6 @@ struct EngineInit {
     }
 
     KimiFastStatus enable_turbo_weights() {
-        if (eng->weights_v7_repacked) {
-            std::fprintf(stderr, "[kimi_fast r%u] --turbo requires L1-tiled dense weights (v7 repack active)\n", cfg->rank);
-            delete eng;
-            return KIMI_FAST_ERR_INVALID_ARG;
-        }
-        eng->turbo = new (std::nothrow) kimi::TurboBootState();
-        if (!eng->turbo) {
-            delete eng;
-            return KIMI_FAST_ERR_OOM;
-        }
         // Converts and registers the W4 weights, then reserves the prefill expansion scratch of both engine
         // streams up front so an allocation failure stops boot instead of the first prefill.
         const cudaStream_t streams[2] = {eng->stream_main, eng->stream_side};

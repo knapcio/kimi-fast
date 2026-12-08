@@ -410,11 +410,15 @@ bool launch_mxfp8_gemv_multi(
     cudaStream_t stream,
     bool is_v7)
 {
+    auto fail_gemv = [](cudaError_t err) {
+        if (auto fn = turbo_hooks().latch_error.load(std::memory_order_acquire)) fn(err);
+        return false;
+    };
     if (!xq || !xs || !segs || num_segs == 0u || K < 64u || (K & 63u) != 0u) {
         std::fprintf(stderr,
                      "[kimi_dense_fp8] launch_mxfp8_gemv_multi invalid args (num_segs=%u K=%u is_v7=%d)\n",
                      num_segs, K, int(is_v7));
-        return false;
+        return fail_gemv(cudaErrorInvalidValue);
     }
     const uint32_t max_m = d_state || rdma ? KIMI_MAX_DECODE_M : KIMI_MAX_VERIFY_ROWS;
     if ((!d_state && (explicit_m == 0u || explicit_m > max_m)) ||
@@ -422,7 +426,7 @@ bool launch_mxfp8_gemv_multi(
         std::fprintf(stderr,
                      "[kimi_dense_fp8] launch_mxfp8_gemv_multi invalid M=%u (max=%u, d_state=%d)\n",
                      explicit_m, max_m, int(d_state != nullptr));
-        return false;
+        return fail_gemv(cudaErrorInvalidValue);
     }
     const uintptr_t w_align_mask = is_v7 ? 7u : 15u;
     for (uint32_t i = 0u; i < num_segs; i++) {
@@ -437,7 +441,7 @@ bool launch_mxfp8_gemv_multi(
                          static_cast<const void*>(sg.w),
                          static_cast<const void*>(sg.s),
                          static_cast<const void*>(sg.out));
-            return false;
+            return fail_gemv(cudaErrorInvalidValue);
         }
     }
     // Opt-in --turbo: segments registered as W4 weights run on the W4A8 kernel (no-op when turbo is off).
@@ -468,6 +472,12 @@ bool launch_mxfp8_gemv_multi(
         } else {
             if (is_v7) launch_mxfp8_gemv_chunk<1, 2, 4, 4, 2, true>(xq, xs, segs + off, n, K, d_state, explicit_m, rh, stream);
             else       launch_mxfp8_gemv_chunk<1, 2, 4, 4, 2, false>(xq, xs, segs + off, n, K, d_state, explicit_m, rh, stream);
+        }
+        const cudaError_t err = cudaGetLastError();
+        if (err != cudaSuccess) {
+            std::fprintf(stderr, "[kimi_dense_fp8] launch_mxfp8_gemv_multi CUDA launch failed: %s\n",
+                         cudaGetErrorString(err));
+            return fail_gemv(err);
         }
     }
     return true;
