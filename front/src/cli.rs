@@ -19,7 +19,8 @@ pub struct Args {
     pub tree_budget: Option<u32>,
     pub enable_ec_mxfp8: bool,
     pub enable_l2_prefetch: bool,
-    /// Opt-in LOSSY W4A8 dense decode weights (`--turbo`); every rank must use the same value.
+    /// Opt-in LOSSY W4A8 / W6A8 dense decode weights (`--turbo`; the mix is the library's compile-time
+    /// KIMI_TURBO_PROFILE); every rank must use the same value.
     pub enable_turbo: bool,
     pub nvme_cache_dir: Option<PathBuf>,
     pub nvme_cache_max_gib: u64,
@@ -219,7 +220,8 @@ fn usage() -> String {
         "  --tree-budget <n>         Optional DSpark tree budget\n",
         "  --ec-mxfp8                [DEPRECATED, no-op] Ignored; engine uses raw L1 MXFP8\n",
         "  --no-l2-prefetch          Disable RDMA-wait L2 prefetch\n",
-        "  --turbo                   Opt-in LOSSY W4A8 dense decode weights (MXFP4 E2M1 x MXFP8; pass on every rank)\n",
+        "  --turbo                   Opt-in LOSSY W4A8/W6A8 dense decode weights (library build profile;\n",
+        "                            MXFP4/MXFP6 x MXFP8; pass on every rank)\n",
         "  --nvme-cache-dir <path>   Opt-in L2 NVMe prefix cache directory (0700; default: disabled)\n",
         "  --nvme-cache-max-gib <n>  Per-node L2 NVMe prefix cache budget in GiB (default: 200)\n",
     )

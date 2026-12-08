@@ -5536,8 +5536,8 @@ struct PrefillChunk {
                                                ws.norm_bf16, ws.norm_fp8, ws.norm_sc, nullptr, 1u, st);
                 }
                 kimi::Fp8Seg lm_seg = {args.w_lm_head, args.s_lm_head, args.logits_local, args.vocab_count};
-                kimi::launch_mxfp8_gemv_multi(ws.norm_fp8, ws.norm_sc, &lm_seg, 1u, KIMI_HIDDEN, nullptr, 1u, nullptr, st);
-                if (cudaGetLastError() != cudaSuccess) { head_ok = false; return; }
+                if (!kimi::launch_mxfp8_gemv_multi(ws.norm_fp8, ws.norm_sc, &lm_seg, 1u, KIMI_HIDDEN, nullptr, 1u, nullptr, st) ||
+                    cudaGetLastError() != cudaSuccess) { head_ok = false; return; }
                 if (!args.emit_logits_only) {
                     kimi::launch_vocab_local_argmax(args.logits_local, args.vocab_offset, args.vocab_count,
                                                     amax_v, amax_i, nullptr, 1u, st);

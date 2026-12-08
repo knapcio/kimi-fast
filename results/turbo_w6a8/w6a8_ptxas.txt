@@ -1,0 +1,111 @@
+ptxas info    : 0 bytes gmem
+ptxas info    : Compiling entry function '_ZN4kimi54_GLOBAL__N__7b7f85ad_21_kernels_turbo_w6a8_cu_adffc9f021kimi_w6a8_gemv_kernelILi1ELi1ELi4ELi4ELi4ELi1EEEvPKhS3_NS0_9W6SegPackEjPK13KimiStepStatej' for 'sm_121a'
+ptxas info    : Function properties for _ZN4kimi54_GLOBAL__N__7b7f85ad_21_kernels_turbo_w6a8_cu_adffc9f021kimi_w6a8_gemv_kernelILi1ELi1ELi4ELi4ELi4ELi1EEEvPKhS3_NS0_9W6SegPackEjPK13KimiStepStatej
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Used 94 registers, used 1 barriers, 3072 bytes smem
+ptxas info    : Compile time = 22.807 ms
+ptxas info    : Compiling entry function '_ZN4kimi54_GLOBAL__N__7b7f85ad_21_kernels_turbo_w6a8_cu_adffc9f021kimi_w6a8_gemv_kernelILi1ELi1ELi4ELi4ELi4ELi2EEEvPKhS3_NS0_9W6SegPackEjPK13KimiStepStatej' for 'sm_121a'
+ptxas info    : Function properties for _ZN4kimi54_GLOBAL__N__7b7f85ad_21_kernels_turbo_w6a8_cu_adffc9f021kimi_w6a8_gemv_kernelILi1ELi1ELi4ELi4ELi4ELi2EEEvPKhS3_NS0_9W6SegPackEjPK13KimiStepStatej
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Used 116 registers, used 1 barriers, 6144 bytes smem
+ptxas info    : Compile time = 32.730 ms
+ptxas info    : Compiling entry function '_ZN4kimi54_GLOBAL__N__7b7f85ad_21_kernels_turbo_w6a8_cu_adffc9f021kimi_w6a8_gemv_kernelILi1ELi1ELi4ELi2ELi4ELi1EEEvPKhS3_NS0_9W6SegPackEjPK13KimiStepStatej' for 'sm_121a'
+ptxas info    : Function properties for _ZN4kimi54_GLOBAL__N__7b7f85ad_21_kernels_turbo_w6a8_cu_adffc9f021kimi_w6a8_gemv_kernelILi1ELi1ELi4ELi2ELi4ELi1EEEvPKhS3_NS0_9W6SegPackEjPK13KimiStepStatej
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Used 92 registers, used 1 barriers, 3072 bytes smem
+ptxas info    : Compile time = 14.360 ms
+ptxas info    : Compiling entry function '_ZN4kimi54_GLOBAL__N__7b7f85ad_21_kernels_turbo_w6a8_cu_adffc9f021kimi_w6a8_gemv_kernelILi1ELi1ELi4ELi1ELi4ELi4EEEvPKhS3_NS0_9W6SegPackEjPK13KimiStepStatej' for 'sm_121a'
+ptxas info    : Function properties for _ZN4kimi54_GLOBAL__N__7b7f85ad_21_kernels_turbo_w6a8_cu_adffc9f021kimi_w6a8_gemv_kernelILi1ELi1ELi4ELi1ELi4ELi4EEEvPKhS3_NS0_9W6SegPackEjPK13KimiStepStatej
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Used 164 registers, used 1 barriers, 12288 bytes smem
+ptxas info    : Compile time = 19.310 ms
+ptxas info    : Compiling entry function '_ZN4kimi54_GLOBAL__N__7b7f85ad_21_kernels_turbo_w6a8_cu_adffc9f021kimi_w6a8_gemv_kernelILi1ELi1ELi4ELi2ELi4ELi3EEEvPKhS3_NS0_9W6SegPackEjPK13KimiStepStatej' for 'sm_121a'
+ptxas info    : Function properties for _ZN4kimi54_GLOBAL__N__7b7f85ad_21_kernels_turbo_w6a8_cu_adffc9f021kimi_w6a8_gemv_kernelILi1ELi1ELi4ELi2ELi4ELi3EEEvPKhS3_NS0_9W6SegPackEjPK13KimiStepStatej
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Used 158 registers, used 1 barriers, 9216 bytes smem
+ptxas info    : Compile time = 25.604 ms
+ptxas info    : Compiling entry function '_ZN4kimi54_GLOBAL__N__7b7f85ad_21_kernels_turbo_w6a8_cu_adffc9f021kimi_w6a8_gemv_kernelILi1ELi1ELi4ELi2ELi4ELi2EEEvPKhS3_NS0_9W6SegPackEjPK13KimiStepStatej' for 'sm_121a'
+ptxas info    : Function properties for _ZN4kimi54_GLOBAL__N__7b7f85ad_21_kernels_turbo_w6a8_cu_adffc9f021kimi_w6a8_gemv_kernelILi1ELi1ELi4ELi2ELi4ELi2EEEvPKhS3_NS0_9W6SegPackEjPK13KimiStepStatej
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Used 122 registers, used 1 barriers, 6144 bytes smem
+ptxas info    : Compile time = 19.795 ms
+ptxas info    : Compiling entry function '_ZN4kimi54_GLOBAL__N__7b7f85ad_21_kernels_turbo_w6a8_cu_adffc9f021kimi_w6a8_gemv_kernelILi1ELi2ELi4ELi4ELi2ELi1EEEvPKhS3_NS0_9W6SegPackEjPK13KimiStepStatej' for 'sm_121a'
+ptxas info    : Function properties for _ZN4kimi54_GLOBAL__N__7b7f85ad_21_kernels_turbo_w6a8_cu_adffc9f021kimi_w6a8_gemv_kernelILi1ELi2ELi4ELi4ELi2ELi1EEEvPKhS3_NS0_9W6SegPackEjPK13KimiStepStatej
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Used 96 registers, used 1 barriers, 5120 bytes smem
+ptxas info    : Compile time = 21.194 ms
+ptxas info    : Compiling entry function '_ZN4kimi54_GLOBAL__N__7b7f85ad_21_kernels_turbo_w6a8_cu_adffc9f021kimi_w6a8_gemv_kernelILi1ELi2ELi4ELi1ELi2ELi4EEEvPKhS3_NS0_9W6SegPackEjPK13KimiStepStatej' for 'sm_121a'
+ptxas info    : Function properties for _ZN4kimi54_GLOBAL__N__7b7f85ad_21_kernels_turbo_w6a8_cu_adffc9f021kimi_w6a8_gemv_kernelILi1ELi2ELi4ELi1ELi2ELi4EEEvPKhS3_NS0_9W6SegPackEjPK13KimiStepStatej
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Used 128 registers, used 1 barriers, 20480 bytes smem
+ptxas info    : Compile time = 19.907 ms
+ptxas info    : Compiling entry function '_ZN4kimi54_GLOBAL__N__7b7f85ad_21_kernels_turbo_w6a8_cu_adffc9f021kimi_w6a8_gemv_kernelILi1ELi2ELi4ELi2ELi2ELi3EEEvPKhS3_NS0_9W6SegPackEjPK13KimiStepStatej' for 'sm_121a'
+ptxas info    : Function properties for _ZN4kimi54_GLOBAL__N__7b7f85ad_21_kernels_turbo_w6a8_cu_adffc9f021kimi_w6a8_gemv_kernelILi1ELi2ELi4ELi2ELi2ELi3EEEvPKhS3_NS0_9W6SegPackEjPK13KimiStepStatej
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Used 128 registers, used 1 barriers, 15360 bytes smem
+ptxas info    : Compile time = 25.323 ms
+ptxas info    : Compiling entry function '_ZN4kimi54_GLOBAL__N__7b7f85ad_21_kernels_turbo_w6a8_cu_adffc9f021kimi_w6a8_gemv_kernelILi1ELi2ELi4ELi4ELi2ELi2EEEvPKhS3_NS0_9W6SegPackEjPK13KimiStepStatej' for 'sm_121a'
+ptxas info    : Function properties for _ZN4kimi54_GLOBAL__N__7b7f85ad_21_kernels_turbo_w6a8_cu_adffc9f021kimi_w6a8_gemv_kernelILi1ELi2ELi4ELi4ELi2ELi2EEEvPKhS3_NS0_9W6SegPackEjPK13KimiStepStatej
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Used 117 registers, used 1 barriers, 10240 bytes smem
+ptxas info    : Compile time = 32.942 ms
+ptxas info    : Compiling entry function '_ZN4kimi54_GLOBAL__N__7b7f85ad_21_kernels_turbo_w6a8_cu_adffc9f021kimi_w6a8_gemv_kernelILi1ELi1ELi16ELi2ELi1ELi1EEEvPKhS3_NS0_9W6SegPackEjPK13KimiStepStatej' for 'sm_121a'
+ptxas info    : Function properties for _ZN4kimi54_GLOBAL__N__7b7f85ad_21_kernels_turbo_w6a8_cu_adffc9f021kimi_w6a8_gemv_kernelILi1ELi1ELi16ELi2ELi1ELi1EEEvPKhS3_NS0_9W6SegPackEjPK13KimiStepStatej
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Used 92 registers, used 1 barriers, 12288 bytes smem
+ptxas info    : Compile time = 14.495 ms
+ptxas info    : Compiling entry function '_ZN4kimi54_GLOBAL__N__7b7f85ad_21_kernels_turbo_w6a8_cu_adffc9f021kimi_w6a8_gemv_kernelILi1ELi1ELi16ELi1ELi1ELi4EEEvPKhS3_NS0_9W6SegPackEjPK13KimiStepStatej' for 'sm_121a'
+ptxas info    : Function properties for _ZN4kimi54_GLOBAL__N__7b7f85ad_21_kernels_turbo_w6a8_cu_adffc9f021kimi_w6a8_gemv_kernelILi1ELi1ELi16ELi1ELi1ELi4EEEvPKhS3_NS0_9W6SegPackEjPK13KimiStepStatej
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Used 128 registers, used 1 barriers, 49152 bytes smem
+ptxas info    : Compile time = 19.134 ms
+ptxas info    : Compiling entry function '_ZN4kimi54_GLOBAL__N__7b7f85ad_21_kernels_turbo_w6a8_cu_adffc9f021kimi_w6a8_gemv_kernelILi1ELi1ELi16ELi2ELi1ELi3EEEvPKhS3_NS0_9W6SegPackEjPK13KimiStepStatej' for 'sm_121a'
+ptxas info    : Function properties for _ZN4kimi54_GLOBAL__N__7b7f85ad_21_kernels_turbo_w6a8_cu_adffc9f021kimi_w6a8_gemv_kernelILi1ELi1ELi16ELi2ELi1ELi3EEEvPKhS3_NS0_9W6SegPackEjPK13KimiStepStatej
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Used 128 registers, used 1 barriers, 36864 bytes smem
+ptxas info    : Compile time = 24.975 ms
+ptxas info    : Compiling entry function '_ZN4kimi54_GLOBAL__N__7b7f85ad_21_kernels_turbo_w6a8_cu_adffc9f021kimi_w6a8_gemv_kernelILi1ELi1ELi16ELi2ELi1ELi2EEEvPKhS3_NS0_9W6SegPackEjPK13KimiStepStatej' for 'sm_121a'
+ptxas info    : Function properties for _ZN4kimi54_GLOBAL__N__7b7f85ad_21_kernels_turbo_w6a8_cu_adffc9f021kimi_w6a8_gemv_kernelILi1ELi1ELi16ELi2ELi1ELi2EEEvPKhS3_NS0_9W6SegPackEjPK13KimiStepStatej
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Used 122 registers, used 1 barriers, 24576 bytes smem
+ptxas info    : Compile time = 19.695 ms
+ptxas info    : Compiling entry function '_ZN4kimi54_GLOBAL__N__7b7f85ad_21_kernels_turbo_w6a8_cu_adffc9f021kimi_w6a8_gemv_kernelILi1ELi1ELi8ELi4ELi2ELi1EEEvPKhS3_NS0_9W6SegPackEjPK13KimiStepStatej' for 'sm_121a'
+ptxas info    : Function properties for _ZN4kimi54_GLOBAL__N__7b7f85ad_21_kernels_turbo_w6a8_cu_adffc9f021kimi_w6a8_gemv_kernelILi1ELi1ELi8ELi4ELi2ELi1EEEvPKhS3_NS0_9W6SegPackEjPK13KimiStepStatej
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Used 94 registers, used 1 barriers, 6144 bytes smem
+ptxas info    : Compile time = 22.369 ms
+ptxas info    : Compiling entry function '_ZN4kimi54_GLOBAL__N__7b7f85ad_21_kernels_turbo_w6a8_cu_adffc9f021kimi_w6a8_gemv_kernelILi1ELi1ELi8ELi4ELi2ELi2EEEvPKhS3_NS0_9W6SegPackEjPK13KimiStepStatej' for 'sm_121a'
+ptxas info    : Function properties for _ZN4kimi54_GLOBAL__N__7b7f85ad_21_kernels_turbo_w6a8_cu_adffc9f021kimi_w6a8_gemv_kernelILi1ELi1ELi8ELi4ELi2ELi2EEEvPKhS3_NS0_9W6SegPackEjPK13KimiStepStatej
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Used 116 registers, used 1 barriers, 12288 bytes smem
+ptxas info    : Compile time = 33.069 ms
+ptxas info    : Compiling entry function '_ZN4kimi54_GLOBAL__N__7b7f85ad_21_kernels_turbo_w6a8_cu_adffc9f021kimi_w6a8_gemv_kernelILi1ELi1ELi8ELi2ELi2ELi1EEEvPKhS3_NS0_9W6SegPackEjPK13KimiStepStatej' for 'sm_121a'
+ptxas info    : Function properties for _ZN4kimi54_GLOBAL__N__7b7f85ad_21_kernels_turbo_w6a8_cu_adffc9f021kimi_w6a8_gemv_kernelILi1ELi1ELi8ELi2ELi2ELi1EEEvPKhS3_NS0_9W6SegPackEjPK13KimiStepStatej
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Used 92 registers, used 1 barriers, 6144 bytes smem
+ptxas info    : Compile time = 14.685 ms
+ptxas info    : Compiling entry function '_ZN4kimi54_GLOBAL__N__7b7f85ad_21_kernels_turbo_w6a8_cu_adffc9f021kimi_w6a8_gemv_kernelILi1ELi1ELi8ELi1ELi2ELi4EEEvPKhS3_NS0_9W6SegPackEjPK13KimiStepStatej' for 'sm_121a'
+ptxas info    : Function properties for _ZN4kimi54_GLOBAL__N__7b7f85ad_21_kernels_turbo_w6a8_cu_adffc9f021kimi_w6a8_gemv_kernelILi1ELi1ELi8ELi1ELi2ELi4EEEvPKhS3_NS0_9W6SegPackEjPK13KimiStepStatej
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Used 128 registers, used 1 barriers, 24576 bytes smem
+ptxas info    : Compile time = 19.688 ms
+ptxas info    : Compiling entry function '_ZN4kimi54_GLOBAL__N__7b7f85ad_21_kernels_turbo_w6a8_cu_adffc9f021kimi_w6a8_gemv_kernelILi1ELi1ELi8ELi2ELi2ELi3EEEvPKhS3_NS0_9W6SegPackEjPK13KimiStepStatej' for 'sm_121a'
+ptxas info    : Function properties for _ZN4kimi54_GLOBAL__N__7b7f85ad_21_kernels_turbo_w6a8_cu_adffc9f021kimi_w6a8_gemv_kernelILi1ELi1ELi8ELi2ELi2ELi3EEEvPKhS3_NS0_9W6SegPackEjPK13KimiStepStatej
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Used 128 registers, used 1 barriers, 18432 bytes smem
+ptxas info    : Compile time = 26.432 ms
+ptxas info    : Compiling entry function '_ZN4kimi54_GLOBAL__N__7b7f85ad_21_kernels_turbo_w6a8_cu_adffc9f021kimi_w6a8_gemv_kernelILi1ELi1ELi8ELi2ELi2ELi2EEEvPKhS3_NS0_9W6SegPackEjPK13KimiStepStatej' for 'sm_121a'
+ptxas info    : Function properties for _ZN4kimi54_GLOBAL__N__7b7f85ad_21_kernels_turbo_w6a8_cu_adffc9f021kimi_w6a8_gemv_kernelILi1ELi1ELi8ELi2ELi2ELi2EEEvPKhS3_NS0_9W6SegPackEjPK13KimiStepStatej
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Used 122 registers, used 1 barriers, 12288 bytes smem
+ptxas info    : Compile time = 20.220 ms
+ptxas info    : Compiling entry function '_ZN4kimi54_GLOBAL__N__7b7f85ad_21_kernels_turbo_w6a8_cu_adffc9f028turbo_expand_w6_to_l1_kernelEPKhPhm' for 'sm_121a'
+ptxas info    : Function properties for _ZN4kimi54_GLOBAL__N__7b7f85ad_21_kernels_turbo_w6a8_cu_adffc9f028turbo_expand_w6_to_l1_kernelEPKhPhm
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Used 48 registers, used 0 barriers
+ptxas info    : Compile time = 17.437 ms
+ptxas info    : Compiling entry function '_ZN4kimi54_GLOBAL__N__7b7f85ad_21_kernels_turbo_w6a8_cu_adffc9f027turbo_quant_l1_to_w6_kernelEPKhS2_PhS3_jjPj' for 'sm_121a'
+ptxas info    : Function properties for _ZN4kimi54_GLOBAL__N__7b7f85ad_21_kernels_turbo_w6a8_cu_adffc9f027turbo_quant_l1_to_w6_kernelEPKhS2_PhS3_jjPj
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Used 72 registers, used 0 barriers
+ptxas info    : Compile time = 183.659 ms

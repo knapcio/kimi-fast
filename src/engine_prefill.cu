@@ -730,7 +730,11 @@ KimiFastStatus KimiEngine::finish_prefill_chunk_v5(uint32_t M, uint32_t start_po
         launch_attn_res_norm(ap_out, out_res_norm, out_res_proj, final_norm,
                              norm_bf16, norm_fp8, norm_sc, nullptr, 1u, st);
         Fp8Seg lm_seg = {w_lm_head, s_lm_head, logits_local, vocab_count};
-        launch_mxfp8_gemv_multi(norm_fp8, norm_sc, &lm_seg, 1u, KIMI_HIDDEN, nullptr, 1u, nullptr, st);
+        if (!launch_mxfp8_gemv_multi(norm_fp8, norm_sc, &lm_seg, 1u, KIMI_HIDDEN, nullptr, 1u, nullptr, st)) {
+            if (comm) kimi_comm_v5_inject_error(comm, COMM_V5_ERR_CUDA);
+            (void)cudaStreamSynchronize(st);
+            return KIMI_FAST_ERR_CUDA;
+        }
         if (sampling_temp > 0.0f) {
             uint64_t last_pos = uint64_t(start_pos) + uint64_t(M - 1u);
             KimiFastStatus grc = apply_gumbel_sampling_if_needed(&last_pos, 1u, st);
@@ -1941,7 +1945,11 @@ struct ShardedPrefillStep {
                 return KIMI_FAST_ERR_CUDA;
             }
             Fp8Seg lm_seg = {engine.w_lm_head, engine.s_lm_head, engine.logits_local, engine.vocab_count};
-            launch_mxfp8_gemv_multi(engine.norm_fp8, engine.norm_sc, &lm_seg, 1u, KIMI_HIDDEN, nullptr, 1u, nullptr, st);
+            if (!launch_mxfp8_gemv_multi(engine.norm_fp8, engine.norm_sc, &lm_seg, 1u, KIMI_HIDDEN, nullptr, 1u, nullptr, st)) {
+                if (engine.comm) kimi_comm_v5_inject_error(engine.comm, COMM_V5_ERR_CUDA);
+                (void)cudaStreamSynchronize(st);
+                return KIMI_FAST_ERR_CUDA;
+            }
             if (engine.sampling_temp > 0.0f) {
                 uint64_t last_pos = uint64_t(start_pos) + uint64_t(M - 1u);
                 KimiFastStatus grc = engine.apply_gumbel_sampling_if_needed(&last_pos, 1u, st);

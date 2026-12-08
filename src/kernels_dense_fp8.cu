@@ -444,8 +444,8 @@ bool launch_mxfp8_gemv_multi(
             return fail_gemv(cudaErrorInvalidValue);
         }
     }
-    // Opt-in --turbo: segments registered as W4 weights run on the W4A8 kernel (no-op when turbo is off).
-    // A failed W4 dispatch is never reported as handled: the hook latches it and this call returns false.
+    // Opt-in --turbo: segments registered as W4 / W6 weights run on the W4A8 / W6A8 kernels (no-op when turbo is
+    // off). A failed W4/W6 dispatch is never reported as handled: the hook latches it and this call returns false.
     if (TurboSplitGemvFn split = turbo_hooks().split_gemv.load(std::memory_order_acquire); !is_v7 && split) {
         const TurboSplit r = split(xq, xs, segs, num_segs, K, d_state, explicit_m, rdma, stream);
         if (r != TurboSplit::kNotTurbo) return r == TurboSplit::kLaunched;
@@ -1227,16 +1227,29 @@ bool launch_mxfp8_prefill_gemm(
                      M, N, K, int(is_v7));
         return false;
     }
-    // Opt-in --turbo: registered W4 weights run on the W4A8 variant of this GEMM (no-op when turbo is off).
+    // Opt-in --turbo (no-op when turbo is off): registered W4 weights run on the W4A8 variant of this GEMM;
+    // registered W6 weights are expanded exactly to an MXFP8 L1 copy in the stream's turbo scratch (the same
+    // materialize hook prefill_v7 uses) and then run on the MXFP8 GEMM below.
     if (TurboResolveFn resolve = turbo_hooks().resolve.load(std::memory_order_acquire); !is_v7 && resolve) {
-        const uint8_t* w4 = nullptr;
-        const uint8_t* s4 = nullptr;
-        const int kind = resolve(w_tiled, ws, N, K, &w4, &s4);
+        const uint8_t* tw = nullptr;
+        const uint8_t* ts = nullptr;
+        const int kind = resolve(w_tiled, ws, N, K, &tw, &ts);
         if (kind < 0) {
             std::fprintf(stderr, "[kimi_dense_fp8] launch_mxfp8_prefill_gemm misaligned turbo key (N=%u K=%u)\n", N, K);
             return false;
         }
-        if (kind > 0) return launch_w4a8_prefill_gemm(xq, xs, w4, s4, out, M, N, K, stream);
+        if (kind == kTurboKeyW4) return launch_w4a8_prefill_gemm(xq, xs, tw, ts, out, M, N, K, stream);
+        if (kind == kTurboKeyW6) {
+            uint32_t rows = N;
+            if (!turbo_materialize_l1(&w_tiled, &ws, &rows, 1u, K, stream)) {
+                std::fprintf(stderr, "[kimi_dense_fp8] launch_mxfp8_prefill_gemm W6 -> MXFP8 expansion failed "
+                             "(N=%u K=%u)\n", N, K);
+                return false;
+            }
+        } else if (kind != 0) {
+            std::fprintf(stderr, "[kimi_dense_fp8] launch_mxfp8_prefill_gemm unknown turbo key kind %d\n", kind);
+            return false;
+        }
     }
     if (is_v7) {
 #ifdef KIMI_HAS_PREFILL_V7

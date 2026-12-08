@@ -12,6 +12,14 @@ LINKARCH  := -gencode arch=$(ARCH),code=$(CODE)
 CXXFLAGS  := -O3 -std=c++17 -Iinclude -Idspark_tree -Ispec_boost_v7 -Ikernels_v5 -Ictx_v6 -Icomm_v5 -Isched_v7 -Invme_cache_v8 -Ipack_v6 -I$(CUDA_INC) -fPIC -Wall -Wextra
 LDFLAGS   := -L$(CUDA_LIB) -lcuda -libverbs -lpthread -lgomp
 
+# Extra compiler flags for every libkimi_fast object and test binary, e.g. the --turbo weight profile A/B:
+#   make EXTRA_CXXFLAGS=-DKIMI_TURBO_PROFILE=1     (0 = W4, 1 = W6, 2 = HYBRID W4 qkvg + W6 rest; default 2)
+# A change of EXTRA_CXXFLAGS rebuilds the objects (build/extra_cxxflags.stamp).
+EXTRA_CXXFLAGS ?=
+NVCCFLAGS += $(EXTRA_CXXFLAGS)
+CXXFLAGS  += $(EXTRA_CXXFLAGS)
+FLAGS_STAMP := build/extra_cxxflags.stamp
+
 KIMI_PREFILL_V7 ?= 1
 ifneq ($(KIMI_PREFILL_V7),0)
 NVCCFLAGS += -DKIMI_HAS_PREFILL_V7 -Iprefill_v7
@@ -22,6 +30,7 @@ CU_SRCS := \
 	src/kernels_attnres_router.cu \
 	src/kernels_dense_fp8.cu \
 	src/kernels_turbo_w4a8.cu \
+	src/kernels_turbo_w6a8.cu \
 	src/turbo_boot.cu \
 	src/kernels_kda_mla.cu \
 	src/kernels_moe_trellis.cu \
@@ -55,7 +64,7 @@ endif
 
 LIB_OBJS   := $(CU_SRCS:.cu=.o) $(CPP_SRCS:.cpp=.o)
 
-.PHONY: all clean bench dspark_lib test test-unit test-unit-build check gate
+.PHONY: all clean bench dspark_lib test test-unit test-unit-build check gate FORCE
 
 MODEL_DIR          ?= $(HOME)/models/Kimi-K3.1-Pro-exlr8-k1p5
 DRAFT_DIR          ?= $(HOME)/models/Kimi-K3.1-Pro-DSpark
@@ -72,6 +81,11 @@ all: build/libkimi_fast.so build/bench_layer1 build/test_gumbel_golden build/tes
 
 build:
 	mkdir -p build
+
+# Rewritten only when EXTRA_CXXFLAGS differs from the last build, so objects rebuild exactly on a flag change.
+$(FLAGS_STAMP): FORCE | build
+	@printf '%s\n' '$(EXTRA_CXXFLAGS)' | cmp -s - $@ || printf '%s\n' '$(EXTRA_CXXFLAGS)' > $@
+FORCE:
 
 src/engine_api.o src/engine_batch.o src/engine_decode.o src/engine_prefill.o: spec_boost_v7/copy_index.hpp src/engine_state.h
 src/engine_api.o: spec_boost_v7/spec_horizon.hpp
@@ -107,10 +121,10 @@ endif
 
 src/kernels_kda_mla.o: include/kimi_kda_tree.cuh include/kimi_kda_tree_dfs.cuh
 
-src/%.o: src/%.cu sched_v7/sched_page.h src/engine_state.h src/turbo_boot.h include/kimi_turbo.cuh src/kimi_prefill_v7_bridge.h include/kimi_fast.h include/kimi_fast_batch.h include/kimi_ptx.cuh include/kimi_kernels.cuh include/kimi_moe_decode_wht.h include/kimi_loader.h include/kimi_comm_v5_ext.h include/kimi_pack_bridge.h dspark_tree/kimi_dspark_tree.h spec_boost_v7/kimi_spec_boost_v7.h comm_v5/kimi_comm_v5.h comm_v5/comm_ptx_v5.cuh comm_v5/comm_decode_v5.cuh comm_v5/comm_prefill_v5.cuh sched_v7/sched_v7.h nvme_cache_v8/kimi_nvme_cache.h $(wildcard prefill_v7/*.cuh)
+src/%.o: src/%.cu sched_v7/sched_page.h src/engine_state.h src/turbo_boot.h include/kimi_turbo.cuh include/kimi_turbo_w6a8.cuh src/kimi_prefill_v7_bridge.h include/kimi_fast.h include/kimi_fast_batch.h include/kimi_ptx.cuh include/kimi_kernels.cuh include/kimi_moe_decode_wht.h include/kimi_loader.h include/kimi_comm_v5_ext.h include/kimi_pack_bridge.h dspark_tree/kimi_dspark_tree.h spec_boost_v7/kimi_spec_boost_v7.h comm_v5/kimi_comm_v5.h comm_v5/comm_ptx_v5.cuh comm_v5/comm_decode_v5.cuh comm_v5/comm_prefill_v5.cuh sched_v7/sched_v7.h nvme_cache_v8/kimi_nvme_cache.h $(wildcard prefill_v7/*.cuh) $(FLAGS_STAMP)
 	$(NVCC) $(NVCCFLAGS) -c $< -o $@
 
-src/%.o: src/%.cpp include/kimi_fast.h include/kimi_loader.h include/kimi_pack_bridge.h
+src/%.o: src/%.cpp include/kimi_fast.h include/kimi_loader.h include/kimi_pack_bridge.h $(FLAGS_STAMP)
 	$(CXX) $(CXXFLAGS) -c $< -o $@
 
 build/libkimi_fast.so: $(LIB_OBJS) $(ALL_LIBS) | build
@@ -135,6 +149,14 @@ build/test_v8_batch: bench/test_v8_batch.cu $(LIB_OBJS) $(ALL_LIBS) | build
 build/test_turbo_nvfp4: bench/test_turbo_nvfp4.cu include/kimi_turbo.cuh $(LIB_OBJS) $(ALL_LIBS) | build
 	$(NVCC) $(NVCCFLAGS) -Xcompiler -fopenmp bench/test_turbo_nvfp4.cu $(LIB_OBJS) $(ALL_LIBS) $(LDFLAGS) -o $@
 
+# W6A8 prototype (MXFP6 E2M3 x E4M3): silicon B-layout probe, and quantizer/expansion/GEMV exactness, accuracy
+# vs MXFP8 / W4A8 and cold-L2 speed (pass --pack <rankR.kimi> [--full] for real weights and the whole-pack pass).
+build/probe_turbo_w6a8_layout: bench/probe_turbo_w6a8_layout.cu include/kimi_turbo_w6a8.cuh | build
+	$(NVCC) $(NVCCFLAGS) bench/probe_turbo_w6a8_layout.cu -o $@
+
+build/test_turbo_w6a8: bench/test_turbo_w6a8.cu include/kimi_turbo_w6a8.cuh include/kimi_turbo.cuh $(LIB_OBJS) $(ALL_LIBS) | build
+	$(NVCC) $(NVCCFLAGS) -Xcompiler -fopenmp bench/test_turbo_w6a8.cu $(LIB_OBJS) $(ALL_LIBS) $(LDFLAGS) -o $@
+
 build/test_wide_single_read: bench/test_wide_single_read.cu $(LIB_OBJS) $(ALL_LIBS) | build
 	$(NVCC) $(NVCCFLAGS) bench/test_wide_single_read.cu $(LIB_OBJS) $(ALL_LIBS) $(LDFLAGS) -o $@
 
@@ -157,7 +179,8 @@ CHECK_CMD = python3 scripts/check_invariants.py \
 	$(if $(KIMI_NO_DRAFT_URL),--no-draft-url "$(KIMI_NO_DRAFT_URL)",) \
 	$(CHECK_FLAGS)
 
-test-unit-build: build/test_gumbel_golden build/test_kda_ares_parity build/test_wide_single_read build/test_turbo_nvfp4
+test-unit-build: build/test_gumbel_golden build/test_kda_ares_parity build/test_wide_single_read build/test_turbo_nvfp4 \
+		build/probe_turbo_w6a8_layout build/test_turbo_w6a8
 	$(MAKE) -C comm_v5 CUDA_HOME="$(CUDA_HOME)" check-c17
 	$(MAKE) -C spec_boost_v7 CUDA_HOME="$(CUDA_HOME)" NVCC="$(NVCC)" test_spec_boost_v7 test_wave_l2_host test_wide_copy test_spec_horizon_host
 	$(MAKE) -C dspark_tree CUDA_HOME="$(CUDA_HOME)" NVCC="$(NVCC)" test_coupled_gumbel_gpu
@@ -193,6 +216,8 @@ test-unit: test-unit-build
 	run_step "build/test_wide_single_read" ./build/test_wide_single_read; \
 	run_step "spec_boost_v7/test_wide_copy" ./spec_boost_v7/test_wide_copy; \
 	run_step "build/test_turbo_nvfp4" ./build/test_turbo_nvfp4 --model-dir "$(MODEL_DIR)" --iters 5; \
+	run_step "build/probe_turbo_w6a8_layout" ./build/probe_turbo_w6a8_layout; \
+	run_step "build/test_turbo_w6a8" ./build/test_turbo_w6a8 --iters 5; \
 	run_step "spec_boost_v7/test_spec_boost_v7" env KIMI_DSPARK_DIR="$(DRAFT_DIR)" ./spec_boost_v7/test_spec_boost_v7; \
 	run_step "spec_boost_v7/test_wave_l2_host" ./spec_boost_v7/test_wave_l2_host; \
 	run_step "spec_boost_v7/test_spec_horizon_host" ./spec_boost_v7/test_spec_horizon_host; \
