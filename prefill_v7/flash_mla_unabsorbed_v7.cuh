@@ -56,6 +56,8 @@ void free_flash_mla_v7_scratch(FlashMlaV7Scratch& sc);
 //                    Bit (k & 63) of word (k >> 6) = 1 iff query q selected active_keys[k] in its Top-K.
 //                    If nullptr when active_keys != nullptr, every active_key with pos <= q_pos is eligible.
 //                    Queries with 0 eligible causal/member keys always emit canonical zero outputs!
+//                    Env toggle KIMI_PF_MLA_MASK_SKIP (opt-in, default 0) enables 100% bit-exact 256-key CTA-skip
+//                    and 64-key sub-step skip whenever all queries in a 64-query block have zero mask bits.
 //   kv_is_compact_active: if true (requires active_keys != nullptr), kv_cache is stored compactly
 //                    as [num_active_keys, 576] BF16 in exact active_keys[0..num_active_keys-1] order
 //                    (tile expander reads kv_cache[k] directly while causal mask compares active_keys[k] <= q_pos).

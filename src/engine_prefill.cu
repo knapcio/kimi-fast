@@ -219,10 +219,10 @@ bool KimiEngine::ensure_pf_v7_ws() {
     const bool sh_2stage       = sh_bulk && engine_env_flag("KIMI_FAST_SHARDED_PF_2STAGE", true);
     uint32_t pf_kv_len         = kv_cap;
     if (sh_bulk) {
-        pf_kv_len = std::max<uint32_t>(pf_kv_len, 65536u);
+        pf_kv_len = std::max<uint32_t>(pf_kv_len, 81920u);
         if (sh_2stage) {
             const uint32_t target_2stage =
-                std::min<uint32_t>(std::max<uint32_t>(max_context_tokens, 65536u), 1048576u);
+                std::min<uint32_t>(std::max<uint32_t>(max_context_tokens, 81920u), 1048576u);
             pf_kv_len = std::max<uint32_t>(pf_kv_len, target_2stage);
         }
     }
@@ -1257,23 +1257,32 @@ KimiFastStatus KimiEngine::exec_prefill_sharded_v8(uint32_t sid, const uint32_t*
         uint32_t h_rank_cnts[COMM_V5_MAX_RANKS] = {};
         std::vector<uint32_t> h_rank_lps_vec;
         if (use_bulk_kv_1stage) {
-            constexpr uint32_t BULK_LP_STRIDE = 256u;
             uint32_t max_own_pages = 0u;
+            uint32_t lp_stride     = 1u;
             if (start_pos > 0u) {
-                h_rank_lps_vec.assign(size_t(kv_world) * BULK_LP_STRIDE, 0u);
                 const uint32_t prefix_lp = (start_pos + SCHED_PAGE_TOKENS - 1u) >> SCHED_PAGE_SHIFT;
                 for (uint32_t lp = 0u; lp < prefix_lp; lp++) {
                     const uint32_t gp = seq_pages[lp];
                     if (gp != SCHED_INVALID_SLOT) {
-                        const uint32_t r = gp % kv_world;
-                        h_rank_lps_vec[size_t(r) * BULK_LP_STRIDE + h_rank_cnts[r]++] = lp;
+                        h_rank_cnts[gp % kv_world]++;
                     }
                 }
                 for (uint32_t r = 0u; r < kv_world; r++) {
                     if (h_rank_cnts[r] > max_own_pages) max_own_pages = h_rank_cnts[r];
                 }
+                lp_stride = std::max<uint32_t>(max_own_pages, 1u);
+                if (lp_stride > 4096u) return KIMI_FAST_ERR_INVALID_ARG;
+                h_rank_lps_vec.assign(size_t(kv_world) * lp_stride, 0u);
+                uint32_t cur_cnts[COMM_V5_MAX_RANKS] = {};
+                for (uint32_t lp = 0u; lp < prefix_lp; lp++) {
+                    const uint32_t gp = seq_pages[lp];
+                    if (gp != SCHED_INVALID_SLOT) {
+                        const uint32_t r = gp % kv_world;
+                        h_rank_lps_vec[size_t(r) * lp_stride + cur_cnts[r]++] = lp;
+                    }
+                }
                 if (cudaMemcpyAsync(pf_v7_ws.d_sh_bulk_rank_lps, h_rank_lps_vec.data(),
-                                    uint64_t(kv_world) * BULK_LP_STRIDE * sizeof(uint32_t),
+                                    uint64_t(kv_world) * lp_stride * sizeof(uint32_t),
                                     cudaMemcpyHostToDevice, st) != cudaSuccess ||
                     cudaMemcpyAsync(pf_v7_ws.d_sh_bulk_rank_cnts, h_rank_cnts,
                                     uint64_t(kv_world) * sizeof(uint32_t),
@@ -1287,7 +1296,7 @@ KimiFastStatus KimiEngine::exec_prefill_sharded_v8(uint32_t sid, const uint32_t*
             bulk_kv.seq_gpages_dev    = ba.d_gpages;
             bulk_kv.rank_lps_dev      = pf_v7_ws.d_sh_bulk_rank_lps;
             bulk_kv.rank_own_cnts_dev = pf_v7_ws.d_sh_bulk_rank_cnts;
-            bulk_kv.max_own_stride    = BULK_LP_STRIDE;
+            bulk_kv.max_own_stride    = lp_stride;
             bulk_kv.max_own_pages     = max_own_pages;
             bulk_kv.max_local_pages   = max_local_kv_pages;
             use_bulk_kv               = true;

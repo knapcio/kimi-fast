@@ -10,6 +10,7 @@
 #include "flash_mla_unabsorbed_v7.cuh"
 #include "../include/kimi_ptx.cuh"
 
+#include <cstdlib>
 #include <float.h>
 
 namespace kimi_v7 {
@@ -302,6 +303,7 @@ void mla_flash_tile256_tc_kernel(
     const uint32_t* __restrict__ active_keys,       // nullable (sorted ascending)
     const uint64_t* __restrict__ active_key_mask,   // nullable [M, mask_words]
     uint32_t mask_words,
+    uint32_t mask_skip,                             // 1 => 256-key CTA-skip + 64-key step-skip
     uint32_t q_start_pos,
     uint32_t M,
     uint32_t qb_start,
@@ -347,45 +349,92 @@ void mla_flash_tile256_tc_kernel(
     extern __shared__ uint8_t smem_raw[];
     FlashMlaSmem& sm = *reinterpret_cast<FlashMlaSmem*>(smem_raw);
 
+    const uint32_t num_steps = (t_count + MLA_V7_BK - 1u) / MLA_V7_BK;
+    const bool is_first = (t_base == 0u);
+    const uint32_t next_t_base = t_base + MLA_V7_TILE_KEYS;
+    bool is_last = (next_t_base >= total_keys);
+    if (!is_last) {
+        uint32_t next_kpos = active_keys ? active_keys[next_t_base] : next_t_base;
+        if (next_kpos > q_last_pos) is_last = true;
+    }
+
+    // 0. Lossless active_key_mask 256-key CTA-skip & 64-key sub-step skip (bit-exact: all-zero mask = -inf!)
+    uint32_t step_active_mask = (num_steps > 0u) ? ((1u << num_steps) - 1u) : 0u;
+    const bool use_mask_skip = (mask_skip != 0u && active_keys != nullptr &&
+                                active_key_mask != nullptr && num_steps > 0u);
+    if (use_mask_skip) {
+        const uint32_t s = tid & 3u;
+        const uint32_t ql0 = tid >> 2u;   // 0..31
+        const uint32_t ql1 = ql0 + 32u;   // 32..63
+        const uint32_t w_idx = (t_base >> 6u) + s;
+        uint64_t v = 0ull;
+        if (s < num_steps && w_idx < mask_words) {
+            const uint32_t k_loc0 = s * MLA_V7_BK;
+            if (active_keys[t_base + k_loc0] <= q_last_pos) {
+                const uint32_t nk = min(MLA_V7_BK, t_count - k_loc0);
+                const uint64_t valid_bits = (nk >= 64u) ? ~0ull : ((1ull << nk) - 1ull);
+                if (ql0 < nq) v |= __ldg(active_key_mask + uint64_t(q0 + ql0) * mask_words + w_idx);
+                if (ql1 < nq) v |= __ldg(active_key_mask + uint64_t(q0 + ql1) * mask_words + w_idx);
+                v &= valid_bits;
+            }
+        }
+        uint32_t nz = (v != 0ull) ? (1u << s) : 0u;
+        nz |= __shfl_xor_sync(0xFFFFFFFFu, nz, 16);
+        nz |= __shfl_xor_sync(0xFFFFFFFFu, nz, 8);
+        nz |= __shfl_xor_sync(0xFFFFFFFFu, nz, 4);
+        nz |= __shfl_xor_sync(0xFFFFFFFFu, nz, 2);
+        nz |= __shfl_xor_sync(0xFFFFFFFFu, nz, 1);
+        uint32_t* sm_mask = reinterpret_cast<uint32_t*>(smem_raw);
+        if (lane == 0u) sm_mask[warp] = nz;
+        __syncthreads();
+        step_active_mask = sm_mask[0] | sm_mask[1] | sm_mask[2] | sm_mask[3];
+        // Middle tile with zero active keys across all queries in this block: scratch state is already exact!
+        if (step_active_mask == 0u && !is_first && !is_last) return;
+        // Guard smem_raw[0..3] before cp.async loads Q into sm.q_nope when any step is active.
+        if (step_active_mask != 0u) __syncthreads();
+    }
+
     // 1. Load Q_nope[64, 128] and Q_rope[64, 64] into XOR-swizzled SMEM via cp.async16
-    // q_nope: 64 * 16 = 1024 uint4 -> 8 per thread
+    //    (Skipped completely if step_active_mask == 0 on first/last tile!)
+    if (step_active_mask != 0u) {
+        // q_nope: 64 * 16 = 1024 uint4 -> 8 per thread
 #pragma unroll
-    for (uint32_t i = 0u; i < 8u; i++) {
-        uint32_t idx = tid + i * 128u;
-        uint32_t r   = idx >> 4u;
-        uint32_t seg = idx & 15u;
-        uint32_t dst_seg = seg ^ (r & 7u);
-        uint32_t gr  = q0 + r;
-        if (gr < M) {
-            kimi::cp_async16(&sm.q_nope[r][dst_seg * 8u],
-                             q_b_out + (uint64_t(gr) * MLA_V7_HEADS + h) * MLA_V7_Q_DIM + seg * 8u);
-        } else {
-            *reinterpret_cast<uint4*>(&sm.q_nope[r][dst_seg * 8u]) = make_uint4(0u, 0u, 0u, 0u);
+        for (uint32_t i = 0u; i < 8u; i++) {
+            uint32_t idx = tid + i * 128u;
+            uint32_t r   = idx >> 4u;
+            uint32_t seg = idx & 15u;
+            uint32_t dst_seg = seg ^ (r & 7u);
+            uint32_t gr  = q0 + r;
+            if (gr < M) {
+                kimi::cp_async16(&sm.q_nope[r][dst_seg * 8u],
+                                 q_b_out + (uint64_t(gr) * MLA_V7_HEADS + h) * MLA_V7_Q_DIM + seg * 8u);
+            } else {
+                *reinterpret_cast<uint4*>(&sm.q_nope[r][dst_seg * 8u]) = make_uint4(0u, 0u, 0u, 0u);
+            }
         }
-    }
-    // q_rope: 64 * 8 = 512 uint4 -> 4 per thread
+        // q_rope: 64 * 8 = 512 uint4 -> 4 per thread
 #pragma unroll
-    for (uint32_t i = 0u; i < 4u; i++) {
-        uint32_t idx = tid + i * 128u;
-        uint32_t r   = idx >> 3u;
-        uint32_t seg = idx & 7u;
-        uint32_t dst_seg = seg ^ (r & 3u);
-        uint32_t gr  = q0 + r;
-        if (gr < M) {
-            kimi::cp_async16(&sm.q_rope[r][dst_seg * 8u],
-                             q_b_out + (uint64_t(gr) * MLA_V7_HEADS + h) * MLA_V7_Q_DIM + MLA_V7_NOPE_DIM + seg * 8u);
-        } else {
-            *reinterpret_cast<uint4*>(&sm.q_rope[r][dst_seg * 8u]) = make_uint4(0u, 0u, 0u, 0u);
+        for (uint32_t i = 0u; i < 4u; i++) {
+            uint32_t idx = tid + i * 128u;
+            uint32_t r   = idx >> 3u;
+            uint32_t seg = idx & 7u;
+            uint32_t dst_seg = seg ^ (r & 3u);
+            uint32_t gr  = q0 + r;
+            if (gr < M) {
+                kimi::cp_async16(&sm.q_rope[r][dst_seg * 8u],
+                                 q_b_out + (uint64_t(gr) * MLA_V7_HEADS + h) * MLA_V7_Q_DIM + MLA_V7_NOPE_DIM + seg * 8u);
+            } else {
+                *reinterpret_cast<uint4*>(&sm.q_rope[r][dst_seg * 8u]) = make_uint4(0u, 0u, 0u, 0u);
+            }
         }
+        kimi::cp_async_commit();
     }
-    kimi::cp_async_commit();
 
     // 2. Initialize or load running (o_acc[16][4], m_row[2], l_row[2])
     float o_acc[16][4];
     float m_row[2];
     float l_row[2];
 
-    bool is_first = (t_base == 0u);
     float* o_base = o_acc_buf + uint64_t(h_loc) * M * MLA_V7_V_DIM;
     float* m_base = m_row_buf + uint64_t(h_loc) * M;
     float* l_base = l_row_buf + uint64_t(h_loc) * M;
@@ -421,18 +470,19 @@ void mla_flash_tile256_tc_kernel(
         }
     }
 
-    kimi::cp_async_wait<0>();
-    __syncthreads();
+    // 3. Process active inner 64-key blocks of this 256-key L2 tile!
+    if (step_active_mask != 0u) {
+        kimi::cp_async_wait<0>();
+        __syncthreads();
 
-    const __nv_bfloat16* ek_h = exp_k + uint64_t(h_loc) * MLA_V7_TILE_KEYS * MLA_V7_NOPE_DIM;
-    const __nv_bfloat16* ev_h = exp_v + uint64_t(h_loc) * MLA_V7_TILE_KEYS * MLA_V7_V_DIM;
+        const __nv_bfloat16* ek_h = exp_k + uint64_t(h_loc) * MLA_V7_TILE_KEYS * MLA_V7_NOPE_DIM;
+        const __nv_bfloat16* ev_h = exp_v + uint64_t(h_loc) * MLA_V7_TILE_KEYS * MLA_V7_V_DIM;
 
-    // 3. Process up to 4 inner 64-key blocks of this 256-key L2 tile!
-    uint32_t num_steps = (t_count + MLA_V7_BK - 1u) / MLA_V7_BK;
-    for (uint32_t step = 0u; step < num_steps; step++) {
-        uint32_t k_loc0 = step * MLA_V7_BK;
-        uint32_t step_first_kpos = active_keys ? active_keys[t_base + k_loc0] : (t_base + k_loc0);
-        if (step_first_kpos > q_last_pos) break;
+        for (uint32_t step = 0u; step < num_steps; step++) {
+            if (((step_active_mask >> step) & 1u) == 0u) continue;
+            uint32_t k_loc0 = step * MLA_V7_BK;
+            uint32_t step_first_kpos = active_keys ? active_keys[t_base + k_loc0] : (t_base + k_loc0);
+            if (step_first_kpos > q_last_pos) break;
 
         uint32_t nk = min(MLA_V7_BK, t_count - k_loc0);
 
@@ -646,17 +696,11 @@ void mla_flash_tile256_tc_kernel(
             }
         }
 
-        if (step + 1u < num_steps) __syncthreads();
+        if ((step_active_mask >> (step + 1u)) != 0u) __syncthreads();
+        }
     }
 
     // 4. Either finalize directly into out_bf16 (+ optional MXFP8 quant) OR persist L2 scratch
-    uint32_t next_t_base = t_base + MLA_V7_TILE_KEYS;
-    bool is_last = (next_t_base >= total_keys);
-    if (!is_last) {
-        uint32_t next_kpos = active_keys ? active_keys[next_t_base] : next_t_base;
-        if (next_kpos > q_last_pos) is_last = true;
-    }
-
     if (!is_last) {
         if (t == 0u) {
             if (gq0 < M) { m_base[gq0] = m_row[0]; l_base[gq0] = l_row[0]; }
@@ -767,6 +811,12 @@ static bool ensure_flash_mla_smem() {
     return true;
 }
 
+static inline uint32_t mla_mask_skip_flag() {
+    const char* s = std::getenv("KIMI_PF_MLA_MASK_SKIP");
+    if (!s || !s[0]) return 0u;  // opt-in (default 0)
+    return (std::atoi(s) != 0) ? 1u : 0u;
+}
+
 }  // namespace
 
 bool launch_flash_mla_unabsorbed_v7(
@@ -798,6 +848,7 @@ bool launch_flash_mla_unabsorbed_v7(
 
     uint32_t total_keys = active_keys ? num_active_keys : kv_len;
     uint32_t mask_words = (total_keys + 63u) >> 6u;
+    uint32_t mask_skip  = mla_mask_skip_flag();
 
     // Choose L2-optimal head group size so (O_acc + Q + exp_KV) stays <= 16 MiB inside GB10's 24 MiB L2!
     uint32_t target_hgrp = (M <= 1536u) ? 16u : ((M <= 2560u) ? 8u : 4u);
@@ -812,7 +863,7 @@ bool launch_flash_mla_unabsorbed_v7(
         if (total_keys == 0u) {
             mla_flash_tile256_tc_kernel<<<dim3(num_qb, cur_h), 128, sizeof(FlashMlaSmem), stream>>>(
                 q_b_out, sc.d_exp_k, sc.d_exp_v, sc.d_exp_kr, g_raw, active_keys,
-                active_key_mask, mask_words,
+                active_key_mask, mask_words, mask_skip,
                 q_start_pos, M, 0u, 0u, 0u, 0u,
                 h_base, cur_h, sc.d_o_acc, sc.d_m_row, sc.d_l_row,
                 out_bf16, out_q, out_s);
@@ -845,7 +896,7 @@ bool launch_flash_mla_unabsorbed_v7(
             // 2. 64x64 BF16 TC FlashMLA across all causal query blocks reading L2-hot exp_KV
             mla_flash_tile256_tc_kernel<<<dim3(active_qb, cur_h), 128, sizeof(FlashMlaSmem), stream>>>(
                 q_b_out, sc.d_exp_k, sc.d_exp_v, sc.d_exp_kr, g_raw, active_keys,
-                active_key_mask, mask_words,
+                active_key_mask, mask_words, mask_skip,
                 q_start_pos, M, qb_start, t_base, t_count, total_keys,
                 h_base, cur_h, sc.d_o_acc, sc.d_m_row, sc.d_l_row,
                 out_bf16, out_q, out_s);

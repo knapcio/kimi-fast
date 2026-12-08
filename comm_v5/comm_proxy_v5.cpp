@@ -291,6 +291,23 @@ uint64_t make_session_epoch() {
 
 inline uint32_t env_u32_or(const char* name, uint32_t def_val);
 
+inline uint32_t resolve_prefill_peer_bytes(uint32_t req_bytes) {
+    if (req_bytes == 0u || req_bytes == COMM_V5_DEFAULT_PREFILL_PEER) {
+        const char* v = std::getenv("KIMI_COMM_V5_PREFILL_PEER_MB");
+        if (v && v[0]) {
+            char* endp = nullptr;
+            long mb = std::strtol(v, &endp, 10);
+            if (endp != v) {
+                if (mb < 4L)  mb = 4L;
+                if (mb > 16L) mb = 16L;
+                return static_cast<uint32_t>(mb) * 1024u * 1024u;
+            }
+        }
+        return COMM_V5_DEFAULT_PREFILL_PEER;
+    }
+    return req_bytes;
+}
+
 // ============================================================================
 // 3. Layout Calculator (64-bit aligned; double-buffered decode recv parity)
 // ============================================================================
@@ -309,12 +326,9 @@ struct RegionLayout {
 
     static RegionLayout compute(uint32_t pf_peer_bytes, bool enable_trace = false) {
         RegionLayout l{};
-        if (pf_peer_bytes == 0u) {
-            l.prefill_peer_bytes = COMM_V5_DEFAULT_PREFILL_PEER;
-        } else {
-            if (pf_peer_bytes > (0xFFFFFFFFu - 4095u)) return l;  // overflow guard
-            l.prefill_peer_bytes = (pf_peer_bytes + 4095u) & ~4095u;
-        }
+        const uint32_t resolved = resolve_prefill_peer_bytes(pf_peer_bytes);
+        if (resolved > (0xFFFFFFFFu - 4095u)) return l;  // overflow guard
+        l.prefill_peer_bytes = (resolved + 4095u) & ~4095u;
 
         auto align4k = [](size_t v) -> size_t {
             return (v + size_t(4095u)) & ~size_t(4095u);
@@ -556,7 +570,7 @@ struct QpExchangeMsgV5 {
     uint32_t active_rails;
     uint32_t prefill_peer_bytes;
     uint32_t single_rail_thresh;
-    uint32_t pad_;
+    uint32_t prefill_slots;
     uint32_t rkey[COMM_V5_RAILS];
     uint64_t addr[COMM_V5_RAILS];
     uint8_t  gid[COMM_V5_RAILS][16];
@@ -1553,6 +1567,7 @@ CommV5Status kimi_comm_v5_init(const CommV5Config* cfg, CommV5Handle** out_handl
         my_msg.active_rails       = active_rails;
         my_msg.prefill_peer_bytes = h->layout.prefill_peer_bytes;
         my_msg.single_rail_thresh = single_thresh;
+        my_msg.prefill_slots      = COMM_V5_PREFILL_SLOTS;
 
         const uint64_t cq_calc = uint64_t(h->max_send_wr) * uint64_t(COMM_V5_MAX_RANKS) * 2ull;
         const int cq_depth = static_cast<int>(std::min<uint64_t>(std::max<uint64_t>(256ull, cq_calc), 65536ull));
@@ -1716,13 +1731,24 @@ CommV5Status kimi_comm_v5_init(const CommV5Config* cfg, CommV5Handle** out_handl
             const auto boot_dl = std::chrono::steady_clock::now() + std::chrono::seconds(30);
 
             auto msg_matches_local = [&](const QpExchangeMsgV5& m, uint32_t expected_rank) -> bool {
-                return m.magic == COMM_V5_MAGIC &&
-                       m.rank == expected_rank &&
-                       m.world == world &&
-                       m.active_rails == active_rails &&
-                       m.prefill_peer_bytes == h->layout.prefill_peer_bytes &&
-                       m.single_rail_thresh == single_thresh &&
-                       m.initial_seq == cfg->initial_seq;
+                const bool ok = (m.magic == COMM_V5_MAGIC &&
+                                 m.rank == expected_rank &&
+                                 m.world == world &&
+                                 m.active_rails == active_rails &&
+                                 m.prefill_peer_bytes == h->layout.prefill_peer_bytes &&
+                                 m.prefill_slots == COMM_V5_PREFILL_SLOTS &&
+                                 m.single_rail_thresh == single_thresh &&
+                                 m.initial_seq == cfg->initial_seq);
+                if (!ok) {
+                    std::fprintf(stderr,
+                        "[comm_v5 r%u] Bootstrap geometry mismatch vs peer rank=%u: "
+                        "prefill_peer_bytes=%u(local=%u) prefill_slots=%u(local=%u) rails=%u(local=%u)\n",
+                        rank, expected_rank,
+                        m.prefill_peer_bytes, h->layout.prefill_peer_bytes,
+                        m.prefill_slots, COMM_V5_PREFILL_SLOTS,
+                        m.active_rails, active_rails);
+                }
+                return ok;
             };
 
             if (rank == 0) {

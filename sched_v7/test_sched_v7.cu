@@ -7,6 +7,7 @@
 //      vs Cold Full Prefill -> 0 BIT DIFFS + zero-copy refcount sharing + LRU leaf eviction!
 //   3. Adaptive SpecTree(C) + 4M BF16 / 7M FP8 Admission Guard + 100-Cycle Stress Soak -> 0 LEAKS!
 #include "sched_v7.h"
+#include "sched_internal.h"
 
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
@@ -1175,6 +1176,8 @@ static bool test_prefix_tree_cache_exactness() {
             sched_v7_reclaim_retired_slots(eng_long, b.step_epoch);
         }
         uint32_t cached_long = sched_v7_prefix_cache_num_blocks(eng_long);
+        SchedMemUsage ul_active{};
+        sched_v7_get_mem_usage(eng_long, &ul_active);
         sched_v7_seq_release(eng_long, lsid, 0);
         sched_v7_reclaim_retired_slots(eng_long, sched_v7_current_epoch(eng_long) + 100ull);
         sched_v7_prefix_cache_evict_lru(eng_long, ~0ull);
@@ -1182,13 +1185,14 @@ static bool test_prefix_tree_cache_exactness() {
         SchedMemUsage ul{};
         sched_v7_get_mem_usage(eng_long, &ul);
         sched_v7_free(eng_long);
-        if (cached_long == 0u || cached_long >= 16u || ul.kv_pages_used != 0u || ul.kda_slots_used != 0u) {
-            std::fprintf(stderr, "FAIL: 2c P0 #1 cap/leak check failed! cached=%u kv=%u kda=%u\n",
-                         cached_long, ul.kv_pages_used, ul.kda_slots_used);
+        if (cached_long != 128u || ul_active.kda_slots_used >= 16u ||
+            ul.kv_pages_used != 0u || ul.kda_slots_used != 0u) {
+            std::fprintf(stderr, "FAIL: 2c P0 #1 cap/leak check failed! cached=%u active_kda=%u kv=%u kda=%u\n",
+                         cached_long, ul_active.kda_slots_used, ul.kv_pages_used, ul.kda_slots_used);
             return false;
         }
-        std::printf("  [PASS] 2c. P0 #1 32,768-Token (128-Block) Single Request w/ 16 KDA Slots: %u chunks + 4 decode, capped at %u prefix blocks, 0 stalls & 0 leaks!\n",
-                    steps, cached_long);
+        std::printf("  [PASS] 2c. P0 #1 32,768-Token (128-Block) Single Request w/ 16 KDA Slots: %u chunks + 4 decode, all %u prefix blocks registered (kda_used=%u/16), 0 stalls & 0 leaks!\n",
+                    steps, cached_long, ul_active.kda_slots_used);
     }
 
     std::printf("  [PASS] Test 2: Exact Prefix-Tree Cache 100%% BIT-EXACT (KL = 0.0) + 0 leaks!\n");
@@ -1968,6 +1972,325 @@ static bool test_inplace_kda_splitv_and_fast_c1_commit() {
     return true;
 }
 
+// ============================================================================
+// TEST 5: Interior KDA Checkpoint Thinning + Near-Tail Split + 6-Rank Lockstep
+//         (36-Chunk 147,456-Tok / 576-Block Prompt w/ kda_slab_slots = 22!)
+// ============================================================================
+bool test_interior_kda_thinning_lockstep_128k() {
+    std::printf("[Test 5] Interior KDA Checkpoint Thinning (576 blocks, 22 KDA slots, 6 ranks, lockstep_reclaim=1)...\n");
+
+    constexpr uint32_t NRANKS = 6u;
+    SchedEngine* engs[NRANKS] = {};
+    auto cleanup = [&]() {
+        for (uint32_t r = 0u; r < NRANKS; r++) {
+            if (engs[r]) { sched_v7_free(engs[r]); engs[r] = nullptr; }
+        }
+    };
+
+    for (uint32_t r = 0u; r < NRANKS; r++) {
+        SchedConfig cfg = sched_v7_default_config(SCHED_KV_BF16_EXACT);
+        cfg.max_seqs           = 16u;
+        cfg.world_size         = NRANKS;
+        cfg.rank               = r;    // Distinct TP6 rank config 0..5!
+        cfg.allocate_gpu_slabs = 0u;   // Metadata + deterministic lockstep verification (0 GPU slab alloc)
+        cfg.kv_phys_pages      = 2048u;
+        cfg.kda_slab_slots     = 22u;  // working_reserve=4 -> max_prefix_kda = 18!
+        cfg.max_seq_pages      = 1024u;
+        if (sched_v7_init(&cfg, &engs[r]) != SCHED_OK) {
+            std::fprintf(stderr, "FAIL: Test 5 init failed for rank %u!\n", r);
+            cleanup();
+            return false;
+        }
+        sched_v7_set_inplace_non_speculative(engs[r], 1u);
+        sched_v7_set_lockstep_reclaim(engs[r], 1u);
+    }
+
+    constexpr uint32_t TOTAL_BLOCKS = 576u;                              // 36 * 16 blocks
+    constexpr uint32_t PROMPT_LEN   = TOTAL_BLOCKS * SCHED_PAGE_TOKENS;  // 147,456 tokens
+    std::vector<uint32_t> prompt(PROMPT_LEN);
+    for (uint32_t t = 0u; t < PROMPT_LEN; t++) {
+        prompt[t] = 1000u + static_cast<uint32_t>(splitmix64(t + 17ull) % 150000ull);
+    }
+
+    uint32_t sids[NRANKS];
+    for (uint32_t r = 0u; r < NRANKS; r++) {
+        sids[r] = SCHED_INVALID_SEQ;
+        if (sched_v7_seq_create(engs[r], prompt.data(), PROMPT_LEN, 16u, 1234ull, 1u, &sids[r], nullptr) != SCHED_OK) {
+            std::fprintf(stderr, "FAIL: Test 5 seq_create failed on rank %u!\n", r);
+            cleanup();
+            return false;
+        }
+    }
+
+    // Simulate 36 chunks of 4,096 tokens with Fix 2.2 near-tail 256-token split on final chunk
+    // ([0..143360) in 35 x 4096 chunks, then [143360..147200) = 3840 tok -> blk 575,
+    //  then [147200..147456) = 256 tok -> blk 576).
+    std::vector<uint32_t> chunk_sizes(35u, 4096u);
+    chunk_sizes.push_back(3840u);  // ends at block 575
+    chunk_sizes.push_back(256u);   // ends at block 576
+
+    std::vector<uint64_t> victims[NRANKS];
+    uint32_t cur_pos = 0u;
+    for (size_t ci = 0u; ci < chunk_sizes.size(); ci++) {
+        const uint32_t ch = chunk_sizes[ci];
+        const uint32_t end_pos = cur_pos + ch;
+
+        for (uint32_t r = 0u; r < NRANKS; r++) {
+            uint32_t ks = SCHED_INVALID_SLOT, ns = 0u;
+            if (sched_v7_c1_prepare_step(engs[r], sids[r], end_pos, 1u, 1u, &ks, &ns, 0) != SCHED_OK) {
+                std::fprintf(stderr, "FAIL: Test 5 prepare_step failed rank=%u chunk=%zu (end_pos=%u)!\n", r, ci, end_pos);
+                cleanup();
+                return false;
+            }
+            // Mirror exec_batch_c1_fast_prefill lockstep epoch advance after cudaStreamSynchronize
+            sched_v7_reclaim_retired_slots(engs[r], sched_v7_current_epoch(engs[r]));
+
+            const uint64_t prev_thin = engs[r]->prefix_cache.total_thinned_kda_ckpts;
+            if (sched_v7_c1_finalize_step(engs[r], sids[r], nullptr, ch, 1u, 1u, ks, 0) != SCHED_OK) {
+                std::fprintf(stderr, "FAIL: Test 5 finalize_step failed rank=%u chunk=%zu!\n", r, ci);
+                cleanup();
+                return false;
+            }
+            if (engs[r]->prefix_cache.total_thinned_kda_ckpts > prev_thin) {
+                victims[r].push_back(engs[r]->prefix_cache.last_thinned_node_id);
+            }
+        }
+        // Verify all 6 ranks stay 100% lockstep identical after every chunk!
+        for (uint32_t r = 1u; r < NRANKS; r++) {
+            if (engs[r]->prefix_cache.total_thinned_kda_ckpts != engs[0]->prefix_cache.total_thinned_kda_ckpts ||
+                engs[r]->prefix_cache.last_thinned_node_id != engs[0]->prefix_cache.last_thinned_node_id ||
+                engs[r]->kda_pool.free_list != engs[0]->kda_pool.free_list) {
+                std::fprintf(stderr, "FAIL: Test 5 TP6 lockstep divergence rank=%u vs r0 at chunk %zu!\n", r, ci);
+                cleanup();
+                return false;
+            }
+        }
+        cur_pos = end_pos;
+    }
+
+    // Verify all 576 blocks are registered on all 6 ranks (ZERO silent drops past 73,728!)
+    for (uint32_t r = 0u; r < NRANKS; r++) {
+        const uint32_t reg_blks = sched_v7_prefix_cache_num_blocks(engs[r]);
+        if (reg_blks != TOTAL_BLOCKS || victims[r] != victims[0] || victims[0].empty()) {
+            std::fprintf(stderr, "FAIL: Test 5 block registration/victim check failed rank=%u (blks=%u victims=%zu)!\n",
+                         r, reg_blks, victims[r].size());
+            cleanup();
+            return false;
+        }
+    }
+
+    // Collect surviving KDA checkpoint block depths (1-based) along rank 0's chain
+    std::vector<uint32_t> ckpt_depths;
+    const auto& pinned0 = engs[0]->seqs[sids[0]].pinned_prefix_nodes;
+    for (uint32_t b = 0u; b < pinned0.size(); b++) {
+        auto it = engs[0]->prefix_cache.nodes.find(pinned0[b]);
+        if (it != engs[0]->prefix_cache.nodes.end() && it->second->kda_ckpt_slot != SCHED_INVALID_SLOT) {
+            ckpt_depths.push_back(b + 1u);
+        }
+    }
+    const bool has_575 = std::find(ckpt_depths.begin(), ckpt_depths.end(), 575u) != ckpt_depths.end();
+    const bool has_576 = std::find(ckpt_depths.begin(), ckpt_depths.end(), 576u) != ckpt_depths.end();
+    uint32_t count_8k_stride = 0u;
+    for (size_t i = 1u; i < ckpt_depths.size(); i++) {
+        if (ckpt_depths[i] - ckpt_depths[i - 1u] == 32u) count_8k_stride++;
+    }
+    if (ckpt_depths.size() > 18u || !has_575 || !has_576 || count_8k_stride < 12u) {
+        std::fprintf(stderr, "FAIL: Test 5 checkpoint layout invalid (n=%zu has_575=%d has_576=%d stride8k=%u)!\n",
+                     ckpt_depths.size(), int(has_575), int(has_576), count_8k_stride);
+        cleanup();
+        return false;
+    }
+
+    // Release Turn-1 sequence and verify Turn-2 diverging in last 100 tokens hits >= 574 blocks (>= 99.6%!)
+    std::vector<uint32_t> turn2 = prompt;
+    for (uint32_t t = PROMPT_LEN - 100u; t < PROMPT_LEN; t++) {
+        turn2[t] ^= 0x55AAu;
+    }
+    SchedPrefixMatch pms[NRANKS] = {};
+    uint32_t t2_sids[NRANKS];
+    for (uint32_t r = 0u; r < NRANKS; r++) {
+        sched_v7_seq_release(engs[r], sids[r], 0);
+        sched_v7_reclaim_retired_slots(engs[r], sched_v7_current_epoch(engs[r]));
+        t2_sids[r] = SCHED_INVALID_SEQ;
+        if (sched_v7_seq_create(engs[r], turn2.data(), PROMPT_LEN, 16u, 5678ull, 1u, &t2_sids[r], &pms[r]) != SCHED_OK) {
+            std::fprintf(stderr, "FAIL: Test 5 Turn-2 seq_create failed on rank %u!\n", r);
+            cleanup();
+            return false;
+        }
+    }
+    for (uint32_t r = 0u; r < NRANKS; r++) {
+        if (pms[r].matched_blocks < 574u || pms[r].matched_blocks != pms[0].matched_blocks ||
+            pms[r].kda_ckpt_slot != pms[0].kda_ckpt_slot ||
+            engs[r]->kda_pool.free_list != engs[0]->kda_pool.free_list) {
+            std::fprintf(stderr, "FAIL: Test 5 Turn-2 prefix hit mismatch rank=%u (blks=%u/%u slot=%u/%u)!\n",
+                         r, pms[r].matched_blocks, pms[0].matched_blocks,
+                         pms[r].kda_ckpt_slot, pms[0].kda_ckpt_slot);
+            cleanup();
+            return false;
+        }
+    }
+
+    for (uint32_t r = 0u; r < NRANKS; r++) {
+        sched_v7_seq_release(engs[r], t2_sids[r], 0);
+        sched_v7_reclaim_retired_slots(engs[r], sched_v7_current_epoch(engs[r]));
+        sched_v7_prefix_cache_evict_lru(engs[r], ~0ull);
+        sched_v7_reclaim_retired_slots(engs[r], sched_v7_current_epoch(engs[r]));
+        SchedMemUsage u{};
+        sched_v7_get_mem_usage(engs[r], &u);
+        if (u.kv_pages_used != 0u || u.kda_slots_used != 0u) {
+            std::fprintf(stderr, "FAIL: Test 5 leak check failed rank=%u (kv=%u kda=%u)!\n",
+                         r, u.kv_pages_used, u.kda_slots_used);
+            cleanup();
+            return false;
+        }
+    }
+
+    // Sub-test 5b: Verify C=16 KV-only fallback actually registers nodes with kda_ckpt_slot == SCHED_INVALID_SLOT!
+    {
+        SchedEngine* e0 = engs[0];
+        std::vector<uint32_t> csids(16u, SCHED_INVALID_SEQ);
+        for (uint32_t s = 0u; s < 16u; s++) {
+            std::vector<uint32_t> cp(512u);
+            for (uint32_t t = 0u; t < 512u; t++) cp[t] = 500000u + s * 1000u + t;
+            if (sched_v7_seq_create(e0, cp.data(), 512u, 4u, 9000ull + s, 1u, &csids[s], nullptr) != SCHED_OK) {
+                std::fprintf(stderr, "FAIL: Test 5b C=16 seq_create[%u] failed!\n", s);
+                cleanup();
+                return false;
+            }
+            uint32_t ks = SCHED_INVALID_SLOT, ns = 0u;
+            if (sched_v7_c1_prepare_step(e0, csids[s], 256u, 1u, 1u, &ks, &ns, 0) != SCHED_OK) {
+                std::fprintf(stderr, "FAIL: Test 5b C=16 prepare[%u] failed!\n", s);
+                cleanup();
+                return false;
+            }
+            sched_v7_reclaim_retired_slots(e0, sched_v7_current_epoch(e0));
+            if (sched_v7_c1_finalize_step(e0, csids[s], nullptr, 256u, 1u, 1u, ks, 0) != SCHED_OK) {
+                std::fprintf(stderr, "FAIL: Test 5b C=16 finalize[%u] failed!\n", s);
+                cleanup();
+                return false;
+            }
+        }
+        uint32_t kv_only_cnt = 0u, valid_kv_cnt = 0u;
+        for (const auto& kv : e0->prefix_cache.nodes) {
+            if (kv.second->kv_phys_page != SCHED_INVALID_SLOT) valid_kv_cnt++;
+            if (kv.second->kda_ckpt_slot == SCHED_INVALID_SLOT) kv_only_cnt++;
+        }
+        // With kda_slab_slots=22 and up to 16 live seqs, later registrations exceed max_prefix_kda
+        // and MUST register KV-only nodes (kda_ckpt_slot == SCHED_INVALID_SLOT) without dropping blocks!
+        if (sched_v7_prefix_cache_num_blocks(e0) != 16u || valid_kv_cnt != 16u || kv_only_cnt == 0u) {
+            std::fprintf(stderr, "FAIL: Test 5b C=16 KV-only fallback check failed (blks=%u valid_kv=%u kv_only=%u)!\n",
+                         sched_v7_prefix_cache_num_blocks(e0), valid_kv_cnt, kv_only_cnt);
+            cleanup();
+            return false;
+        }
+        for (uint32_t s = 0u; s < 16u; s++) sched_v7_seq_release(e0, csids[s], 0);
+        sched_v7_reclaim_retired_slots(e0, sched_v7_current_epoch(e0));
+        sched_v7_prefix_cache_evict_lru(e0, ~0ull);
+        sched_v7_reclaim_retired_slots(e0, sched_v7_current_epoch(e0));
+        SchedMemUsage u0{};
+        sched_v7_get_mem_usage(e0, &u0);
+        if (u0.kv_pages_used != 0u || u0.kda_slots_used != 0u) {
+            std::fprintf(stderr, "FAIL: Test 5b C=16 leak check failed (kv=%u kda=%u)!\n",
+                         u0.kv_pages_used, u0.kda_slots_used);
+            cleanup();
+            return false;
+        }
+    }
+
+    // Sub-test 5c: COW in-flight GPU-use epoch guard — release_safe records retire_epoch = completed_epoch + 5
+    // on a cache-owned KDA slot (refcount stays 1); prefix_cache_reclaim_interior_kda MUST refuse to thin it
+    // until completed_epoch advances past retire_epoch!
+    {
+        SchedEngine* e0 = engs[0];
+        std::vector<uint32_t> cp(1024u);
+        for (uint32_t t = 0u; t < 1024u; t++) cp[t] = 800000u + t;
+        uint32_t csid = SCHED_INVALID_SEQ;
+        if (sched_v7_seq_create(e0, cp.data(), 1024u, 4u, 4321ull, 1u, &csid, nullptr) != SCHED_OK) {
+            std::fprintf(stderr, "FAIL: Test 5c COW seq_create failed!\n");
+            cleanup();
+            return false;
+        }
+        // Register 3 consecutive 256-token checkpoints: block 1 (sole interior candidate), blocks 2 & 3 (tail-protected)
+        for (uint32_t blk = 1u; blk <= 3u; blk++) {
+            uint32_t ks = SCHED_INVALID_SLOT, ns = 0u;
+            if (sched_v7_c1_prepare_step(e0, csid, blk * 256u, 1u, 1u, &ks, &ns, 0) != SCHED_OK) {
+                std::fprintf(stderr, "FAIL: Test 5c prepare blk=%u failed!\n", blk);
+                cleanup();
+                return false;
+            }
+            sched_v7_reclaim_retired_slots(e0, sched_v7_current_epoch(e0));
+            if (sched_v7_c1_finalize_step(e0, csid, nullptr, 256u, 1u, 1u, ks, 0) != SCHED_OK) {
+                std::fprintf(stderr, "FAIL: Test 5c finalize blk=%u failed!\n", blk);
+                cleanup();
+                return false;
+            }
+        }
+        // Block 1 (pinned_prefix_nodes[0]) is the ONLY eligible interior checkpoint (blocks 2 & 3 are tail-protected).
+        const uint64_t nid1 = e0->seqs[csid].pinned_prefix_nodes[0];
+        auto it1 = e0->prefix_cache.nodes.find(nid1);
+        if (it1 == e0->prefix_cache.nodes.end() || it1->second->kda_ckpt_slot == SCHED_INVALID_SLOT ||
+            e0->kda_pool.refcount[it1->second->kda_ckpt_slot] != 1u) {
+            std::fprintf(stderr, "FAIL: Test 5c expected block 1 cache-owned KDA slot!\n");
+            cleanup();
+            return false;
+        }
+        const uint32_t slot1 = it1->second->kda_ckpt_slot;
+        // Simulate an in-flight COW copy reading `slot1` at future epoch `cow_retire_ep = completed_epoch + 5`
+        e0->current_epoch = e0->completed_epoch + 5ull;
+        const uint64_t cow_retire_ep = e0->current_epoch;
+        e0->kda_pool.retain(slot1, false);                           // refcount 1 -> 2
+        e0->kda_pool.release_safe(slot1, cow_retire_ep, false);      // refcount 2 -> 1, records last_gpu_use_epoch!
+
+        uint64_t vic_early = 0ull;
+        if (kimi::sched::prefix_cache_reclaim_interior_kda(e0, &e0->seqs[csid], SCHED_INVALID_SLOT, &vic_early) ||
+            it1->second->kda_ckpt_slot != slot1) {
+            std::fprintf(stderr, "FAIL: Test 5c thinned in-flight COW KDA slot before retire_epoch (vic=%llu)!\n",
+                         (unsigned long long)vic_early);
+            cleanup();
+            return false;
+        }
+        // Still blocked at cow_retire_ep - 1
+        sched_v7_reclaim_retired_slots(e0, cow_retire_ep - 1ull);
+        if (kimi::sched::prefix_cache_reclaim_interior_kda(e0, &e0->seqs[csid], SCHED_INVALID_SLOT, &vic_early) ||
+            it1->second->kda_ckpt_slot != slot1) {
+            std::fprintf(stderr, "FAIL: Test 5c thinned COW KDA slot at retire_epoch-1!\n");
+            cleanup();
+            return false;
+        }
+        // Now advance completed_epoch to cow_retire_ep -> MUST succeed and reclaim slot1 immediately!
+        sched_v7_reclaim_retired_slots(e0, cow_retire_ep);
+        uint64_t vic_ok = 0ull;
+        const size_t free_before = e0->kda_pool.free_list.size();
+        if (!kimi::sched::prefix_cache_reclaim_interior_kda(e0, &e0->seqs[csid], SCHED_INVALID_SLOT, &vic_ok) ||
+            vic_ok != nid1 || it1->second->kda_ckpt_slot != SCHED_INVALID_SLOT ||
+            e0->kda_pool.free_list.size() != free_before + 1u) {
+            std::fprintf(stderr, "FAIL: Test 5c failed to thin block 1 once completed_epoch >= cow_retire_ep (vic=%llu/%llu)!\n",
+                         (unsigned long long)vic_ok, (unsigned long long)nid1);
+            cleanup();
+            return false;
+        }
+        sched_v7_seq_release(e0, csid, 0);
+        sched_v7_reclaim_retired_slots(e0, sched_v7_current_epoch(e0));
+        sched_v7_prefix_cache_evict_lru(e0, ~0ull);
+        sched_v7_reclaim_retired_slots(e0, sched_v7_current_epoch(e0));
+        SchedMemUsage u0{};
+        sched_v7_get_mem_usage(e0, &u0);
+        if (u0.kv_pages_used != 0u || u0.kda_slots_used != 0u) {
+            std::fprintf(stderr, "FAIL: Test 5c leak check failed (kv=%u kda=%u)!\n",
+                         u0.kv_pages_used, u0.kda_slots_used);
+            cleanup();
+            return false;
+        }
+    }
+
+    const uint32_t t2_hit = pms[0].matched_blocks;
+    const size_t n_victims = victims[0].size();
+    cleanup();
+    std::printf("  [PASS] Test 5: 576/576 blocks registered across 6 ranks, %zu thinnings (100%% lockstep), tail ckpts {575,576} retained, Turn-2 hit=%u/576 (%.2f%%), KV-only fallback + COW epoch guard PASS, 0 leaks!\n",
+                n_victims, t2_hit, 100.0 * double(t2_hit) / double(TOTAL_BLOCKS));
+    return true;
+}
+
 }  // namespace
 
 int main() {
@@ -1982,6 +2305,7 @@ int main() {
     if (!test_prefix_tree_cache_exactness()) return 1;
     if (!test_admission_and_stress_soak()) return 1;
     if (!test_inplace_kda_splitv_and_fast_c1_commit()) return 1;
+    if (!test_interior_kda_thinning_lockstep_128k()) return 1;
 
     std::printf("\nALL SCHED_V7 TESTS PASSED!\n");
     return 0;

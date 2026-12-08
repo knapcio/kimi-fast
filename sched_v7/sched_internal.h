@@ -53,6 +53,8 @@ struct PrefixNode {
 struct PrefixTreeCache {
     uint64_t next_node_id = 1;
     uint64_t tick = 0;
+    uint64_t last_thinned_node_id = 0;
+    uint64_t total_thinned_kda_ckpts = 0;
     std::unordered_map<uint64_t, std::unique_ptr<PrefixNode>> nodes;
     // Bucket map handles theoretical 128-bit hash collisions via exact 256-token memcmp!
     std::unordered_map<PrefixBlockKey, std::vector<uint64_t>, PrefixBlockKeyHash> index;
@@ -218,6 +220,7 @@ struct KdaSlabPool {
     uint32_t used_slots = 0;
     std::vector<uint32_t> refcount;
     std::vector<uint64_t> generation;
+    std::vector<uint64_t> last_gpu_use_epoch;
     std::vector<uint8_t>  in_prefix_cache;
     std::vector<uint32_t> free_list;
     std::deque<RetiredKdaSlot> retired;
@@ -227,6 +230,7 @@ struct KdaSlabPool {
         used_slots = 0;
         refcount.assign(n, 0u);
         generation.assign(n, 1ull);
+        last_gpu_use_epoch.assign(n, 0ull);
         in_prefix_cache.assign(n, 0u);
         free_list.resize(n);
         for (uint32_t i = 0; i < n; i++) free_list[i] = n - 1u - i;
@@ -238,6 +242,7 @@ struct KdaSlabPool {
         uint32_t s = free_list.back();
         free_list.pop_back();
         refcount[s] = 1u;
+        last_gpu_use_epoch[s] = 0ull;
         used_slots++;
         if (out_gen) *out_gen = generation[s];
         return s;
@@ -261,15 +266,19 @@ struct KdaSlabPool {
         }
     }
 
-    // Generation-safe release: if refcount hits 0, queues into retired with `retire_epoch`
-    // so in-flight GPU kernels reading `s` NEVER get overwritten until completed_epoch >= retire_epoch!
+    // Generation-safe release: ALWAYS records latest GPU-use epoch (even when refcount stays > 0,
+    // e.g. COW dropping a seq ref while prefix cache still owns the slot!), and queues into retired
+    // when refcount hits 0 so in-flight GPU kernels NEVER get overwritten before completed_epoch!
     void release_safe(uint32_t s, uint64_t retire_epoch, bool from_prefix = false) {
         if (s >= total_slots || refcount[s] == 0u) return;
+        if (retire_epoch > last_gpu_use_epoch[s]) {
+            last_gpu_use_epoch[s] = retire_epoch;
+        }
         if (from_prefix) in_prefix_cache[s] = 0u;
         refcount[s]--;
         if (refcount[s] == 0u) {
             generation[s]++;
-            retired.push_back(RetiredKdaSlot{s, retire_epoch});
+            retired.push_back(RetiredKdaSlot{s, last_gpu_use_epoch[s]});
         }
     }
 
@@ -358,6 +367,11 @@ void prefix_hash_block(const uint32_t* tokens_256, uint64_t* out_lo, uint64_t* o
 SchedPrefixMatch prefix_cache_lookup_and_pin(
     SchedEngine* eng, SequenceState& seq, const uint32_t* prompt_tokens, uint32_t prompt_len);
 void prefix_cache_unpin_seq(SchedEngine* eng, SequenceState& seq, uint64_t retire_epoch);
+bool prefix_cache_reclaim_interior_kda(
+    SchedEngine* eng,
+    const SequenceState* cur_seq,
+    uint32_t exclude_slot = SCHED_INVALID_SLOT,
+    uint64_t* out_victim_node_id = nullptr);
 void prefix_cache_register_completed_blocks(
     SchedEngine* eng, SequenceState& seq, uint32_t kda_slot_at_block_end);
 

@@ -198,10 +198,10 @@ __device__ __forceinline__ void pf_mma_k1p5_dispatch(
     }
 }
 
-template <uint32_t NT_HI>
+template <uint32_t NT_HI, uint32_t HI_CAP = 8u>
 __device__ __forceinline__ void pf_mma_k1p5_hi(
     const uint32_t* wtiles, const uint32_t* btab, uint32_t j, uint32_t lane,
-    const kimi::WordMap& wm, float acc_lo[8][4], float acc_hi[8][4])
+    const kimi::WordMap& wm, float acc_lo[8][4], float (*acc_hi)[4])
 {
     const uint32_t* xb = btab + (lane << 1u);
     uint32_t fa_cur[4];
@@ -226,6 +226,32 @@ __device__ __forceinline__ void pf_mma_k1p5_hi(
             fa_cur[0] = fa_nxt[0]; fa_cur[1] = fa_nxt[1];
             fa_cur[2] = fa_nxt[2]; fa_cur[3] = fa_nxt[3];
         }
+    }
+}
+
+__device__ __forceinline__ void pf_mma_k1p5_le10_dispatch(
+    uint32_t ati, const uint32_t* wtiles, const uint32_t* btab, uint32_t j, uint32_t lane,
+    const kimi::WordMap& wm, float acc_lo[8][4], float acc_hi[2][4])
+{
+    if (ati <= 8u) {
+        pf_mma_k1p5_dispatch<8u>(ati, wtiles, btab, j, lane, wm, acc_lo);
+        return;
+    }
+    if (ati == 9u) pf_mma_k1p5_hi<1u, 2u>(wtiles, btab, j, lane, wm, acc_lo, acc_hi);
+    else           pf_mma_k1p5_hi<2u, 2u>(wtiles, btab, j, lane, wm, acc_lo, acc_hi);
+}
+
+__device__ __forceinline__ void pf_mma_k1p5_gt10_dispatch(
+    uint32_t ati, const uint32_t* wtiles, const uint32_t* btab, uint32_t j, uint32_t lane,
+    const kimi::WordMap& wm, float acc_lo[8][4], float acc_hi[8][4])
+{
+    switch (ati) {
+        case 11u: pf_mma_k1p5_hi<3u>(wtiles, btab, j, lane, wm, acc_lo, acc_hi); break;
+        case 12u: pf_mma_k1p5_hi<4u>(wtiles, btab, j, lane, wm, acc_lo, acc_hi); break;
+        case 13u: pf_mma_k1p5_hi<5u>(wtiles, btab, j, lane, wm, acc_lo, acc_hi); break;
+        case 14u: pf_mma_k1p5_hi<6u>(wtiles, btab, j, lane, wm, acc_lo, acc_hi); break;
+        case 15u: pf_mma_k1p5_hi<7u>(wtiles, btab, j, lane, wm, acc_lo, acc_hi); break;
+        default:  pf_mma_k1p5_hi<8u>(wtiles, btab, j, lane, wm, acc_lo, acc_hi); break;
     }
 }
 
@@ -657,6 +683,9 @@ struct alignas(16) MoeFc1Bm80Smem {
     uint32_t toks[80u];
     uint32_t work;
 };
+static_assert(sizeof(MoeFc1Bm40Smem) <= 101376u, "MoeFc1Bm40Smem must fit <= 101,376 B SM121a opt-in SMEM");
+static_assert(sizeof(MoeFc1Bm80Smem) == 94544u,  "MoeFc1Bm80Smem must be 94,544 B");
+static_assert(sizeof(MoeFc1Bm80Smem) <= 101376u, "MoeFc1Bm80Smem must fit <= 101,376 B SM121a opt-in SMEM");
 
 // Stage 2B: Wave-3 512-Thread 4xC BM=40 Shared-X Fused FC1 (0 B spills, 128 regs)
 // Double-buffers shared x_latent across Gate & Up via cp.async16 (1x x_latent + 1x wht128 per expert tile)
@@ -834,7 +863,7 @@ void moe_v7_fc1_4xc_shx_bm40_kernel(
     }
 }
 
-// Stage 2C: Wave-3 512-Thread 2xC BM=80 Shared-X Fused FC1 (0 B spills, 127 regs; env opt-in)
+// Stage 2C: Wave-3 512-Thread 2xC BM=80 Shared-X Fused FC1 (0 B spills, 127 regs; opt-in default 0 for M >= 1024 via KIMI_PF_MOE_FC1_BM80=1)
 __global__ __launch_bounds__(512, 1)
 void moe_v7_fc1_2xc_shx_bm80_kernel(
     const __nv_bfloat16* __restrict__ x_latent,
@@ -1581,12 +1610,15 @@ void moe_v7_down_bm128_fused_scatter_kernel(
     }
 }
 
-// Stage 3C (Opt-in A/B KIMI_PF_MOE_DOWN_SMEM_BTAB=1): 1-CTA/SM Opt-In SMEM-Resident btab Down
+// Stage 3C (Default for scatter_mode=3, KIMI_PF_MOE_DOWN_SMEM_BTAB=1): 1-CTA/SM Opt-In SMEM-Resident btab Down
 // Loads ALL 4 kb of down_pre_btab ONCE per tile for ati <= 10 (eliminating all L2/DRAM btab re-reads across ob_r!),
 // and full 2x8192 double-buffered btab for ati > 10.
 // PREFETCH_OPT=true (KIMI_PF_MOE_DOWN_PREFETCH=1, default): prefetches next ob's w[kb=0] (and btab[kb=0] for ati>10)
 // before emit_all(ob_r) and expands sm.u.out to 4 subtiles (99,856 B <= 101,376 B).
-template <int SCATTER_MODE, bool PREFETCH_OPT = false>
+// ENABLE_2XOB=true (KIMI_PF_MOE_DOWN_2XOB=1, default): fuses 2 output blocks (ob, ob+1) per kb step inside
+// the same SMEM budget (<= 99,856 B) and <= 255 regs/thread (0 B spills), halving ati > 10 down_pre_btab loads while
+// keeping ob_step=4 L2 atomic footprint tiny!
+template <int SCATTER_MODE, bool PREFETCH_OPT = false, bool ENABLE_2XOB = false>
 __global__ __launch_bounds__(256, 1)
 void moe_v7_down_bm128_fused_smem_btab_kernel(
     const uint32_t* __restrict__ down_pre_btab,
@@ -1675,6 +1707,44 @@ void moe_v7_down_bm128_fused_smem_btab_kernel(
             __syncthreads();
         };
 
+        auto emit_all_le10 = [&](uint32_t ob, const float acc_lo[8][4], const float acc_hi[2][4]) {
+            const uint32_t gbase    = (ob << 7u) + (lane << 2u);
+            const uint32_t col_base = gbase;
+            uint2 dsv2 = *reinterpret_cast<const uint2*>(
+                reinterpret_cast<const __half*>(blob + OFF_SCALES_F16) + SC_DOWN_SV + gbase);
+            const __half2* dsv = reinterpret_cast<const __half2*>(&dsv2);
+            float sc[4] = {__half2float(dsv[0].x), __half2float(dsv[0].y),
+                           __half2float(dsv[1].x), __half2float(dsv[1].y)};
+
+            if constexpr (OUT_SUBS == 4u) {
+                const float* f0[4] = {acc_lo[0], acc_lo[1], acc_lo[2], acc_lo[3]};
+                emit_chunk(0u, min(4u, ati), f0, col_base, sc);
+                if (ati > 4u) {
+                    const float* f1[4] = {acc_lo[4], acc_lo[5], acc_lo[6], acc_lo[7]};
+                    emit_chunk(4u, min(4u, ati - 4u), f1, col_base, sc);
+                }
+                if (ati > 8u) {
+                    const float* f2[4] = {acc_hi[0], acc_hi[1], acc_hi[1], acc_hi[1]};
+                    emit_chunk(8u, min(2u, ati - 8u), f2, col_base, sc);
+                }
+            } else {
+                const float* f0[3] = {acc_lo[0], acc_lo[1], acc_lo[2]};
+                emit_chunk(0u, min(3u, ati), f0, col_base, sc);
+                if (ati > 3u) {
+                    const float* f1[3] = {acc_lo[3], acc_lo[4], acc_lo[5]};
+                    emit_chunk(3u, min(3u, ati - 3u), f1, col_base, sc);
+                }
+                if (ati > 6u) {
+                    const float* f2[3] = {acc_lo[6], acc_lo[7], acc_lo[7]};
+                    emit_chunk(6u, min(2u, ati - 6u), f2, col_base, sc);
+                }
+                if (ati > 8u) {
+                    const float* f3[3] = {acc_hi[0], acc_hi[1], acc_hi[1]};
+                    emit_chunk(8u, min(2u, ati - 8u), f3, col_base, sc);
+                }
+            }
+        };
+
         auto emit_all = [&](uint32_t ob, const float acc_lo[8][4], const float acc_hi[8][4]) {
             const uint32_t gbase    = (ob << 7u) + (lane << 2u);
             const uint32_t col_base = gbase;
@@ -1744,7 +1814,71 @@ void moe_v7_down_bm128_fused_smem_btab_kernel(
             if (tid < 192u) reinterpret_cast<uint4*>(sm.u.wt[0])[tid] = rw0;
             __syncthreads();
 
-            for (uint32_t ob_r = 0u; ob_r < ob_cnt; ob_r++) {
+            uint32_t ob_r = 0u;
+            if constexpr (ENABLE_2XOB) {
+                for (; ob_r + 1u < ob_cnt; ob_r += 2u) {
+                    const uint32_t ob    = ob0 + ob_r;
+                    const uint8_t* wbase = blob + OFF_DOWN_CODES + uint64_t(ob) * 4u * 3072u;
+                    if constexpr (!PREFETCH_OPT) {
+                        if (ob_r > 0u) {
+                            if (tid < 192u) {
+                                reinterpret_cast<uint4*>(sm.u.wt[0])[tid] =
+                                    kimi::ld_evict_v4(wbase + uint64_t(tid) * 16u, pol);
+                            }
+                            __syncthreads();
+                        }
+                    }
+
+                    float acc0_lo[8][4], acc0_hi[2][4];
+                    float acc1_lo[8][4], acc1_hi[2][4];
+#pragma unroll
+                    for (uint32_t ti = 0u; ti < 8u; ti++) {
+                        acc0_lo[ti][0] = acc0_lo[ti][1] = acc0_lo[ti][2] = acc0_lo[ti][3] = 0.0f;
+                        acc1_lo[ti][0] = acc1_lo[ti][1] = acc1_lo[ti][2] = acc1_lo[ti][3] = 0.0f;
+                    }
+#pragma unroll
+                    for (uint32_t ti = 0u; ti < 2u; ti++) {
+                        acc0_hi[ti][0] = acc0_hi[ti][1] = acc0_hi[ti][2] = acc0_hi[ti][3] = 0.0f;
+                        acc1_hi[ti][0] = acc1_hi[ti][1] = acc1_hi[ti][2] = acc1_hi[ti][3] = 0.0f;
+                    }
+
+                    uint4 rw{};
+                    for (uint32_t kb = 0u; kb < 4u; kb++) {
+                        if (tid < 192u) {
+                            rw = kimi::ld_evict_v4(wbase + uint64_t(4u + kb) * 3072u + uint64_t(tid) * 16u, pol);
+                        }
+                        pf_mma_k1p5_le10_dispatch(ati, sm.u.wt[0], sm.btab + kb * 5120u, j, lane, wm, acc0_lo, acc0_hi);
+                        if (tid < 192u) reinterpret_cast<uint4*>(sm.u.wt[1])[tid] = rw;
+                        __syncthreads();
+
+                        if (kb + 1u < 4u) {
+                            if (tid < 192u) {
+                                rw = kimi::ld_evict_v4(wbase + uint64_t(kb + 1u) * 3072u + uint64_t(tid) * 16u, pol);
+                            }
+                        } else if constexpr (PREFETCH_OPT) {
+                            if (ob_r + 2u < ob_cnt && tid < 192u) {
+                                rw = kimi::ld_evict_v4(wbase + 8u * 3072u + uint64_t(tid) * 16u, pol);
+                            }
+                        }
+                        pf_mma_k1p5_le10_dispatch(ati, sm.u.wt[1], sm.btab + kb * 5120u, j, lane, wm, acc1_lo, acc1_hi);
+                        if (kb + 1u < 4u) {
+                            if (tid < 192u) reinterpret_cast<uint4*>(sm.u.wt[0])[tid] = rw;
+                            __syncthreads();
+                        }
+                    }
+                    __syncthreads();
+                    emit_all_le10(ob, acc0_lo, acc0_hi);
+                    emit_all_le10(ob + 1u, acc1_lo, acc1_hi);
+                    if constexpr (PREFETCH_OPT) {
+                        if (ob_r + 2u < ob_cnt) {
+                            if (tid < 192u) reinterpret_cast<uint4*>(sm.u.wt[0])[tid] = rw;
+                            __syncthreads();
+                        }
+                    }
+                }
+            }
+
+            for (; ob_r < ob_cnt; ob_r++) {
                 const uint32_t ob    = ob0 + ob_r;
                 const uint8_t* wbase = blob + OFF_DOWN_CODES + uint64_t(ob) * 4u * 3072u;
                 if constexpr (!PREFETCH_OPT) {
@@ -1756,10 +1890,13 @@ void moe_v7_down_bm128_fused_smem_btab_kernel(
                     }
                 }
 
-                float acc_lo[8][4], acc_hi[8][4];
+                float acc_lo[8][4], acc_hi[2][4];
 #pragma unroll
                 for (uint32_t ti = 0u; ti < 8u; ti++) {
                     acc_lo[ti][0] = acc_lo[ti][1] = acc_lo[ti][2] = acc_lo[ti][3] = 0.0f;
+                }
+#pragma unroll
+                for (uint32_t ti = 0u; ti < 2u; ti++) {
                     acc_hi[ti][0] = acc_hi[ti][1] = acc_hi[ti][2] = acc_hi[ti][3] = 0.0f;
                 }
 
@@ -1770,14 +1907,14 @@ void moe_v7_down_bm128_fused_smem_btab_kernel(
                         if ((kb + 1u < 4u || ob_r + 1u < ob_cnt) && tid < 192u) {
                             rw = kimi::ld_evict_v4(wbase + uint64_t(kb + 1u) * 3072u + uint64_t(tid) * 16u, pol);
                         }
-                        pf_mma_k1p5_bm128_dispatch(ati, sm.u.wt[cur], sm.btab + kb * 5120u, j, lane, wm, acc_lo, acc_hi);
+                        pf_mma_k1p5_le10_dispatch(ati, sm.u.wt[cur], sm.btab + kb * 5120u, j, lane, wm, acc_lo, acc_hi);
                         if (kb + 1u < 4u) {
                             if (tid < 192u) reinterpret_cast<uint4*>(sm.u.wt[nxt])[tid] = rw;
                             __syncthreads();
                         }
                     }
                     __syncthreads();
-                    emit_all(ob, acc_lo, acc_hi);
+                    emit_all_le10(ob, acc_lo, acc_hi);
                     if (ob_r + 1u < ob_cnt) {
                         if (tid < 192u) reinterpret_cast<uint4*>(sm.u.wt[0])[tid] = rw;
                         __syncthreads();
@@ -1789,14 +1926,14 @@ void moe_v7_down_bm128_fused_smem_btab_kernel(
                         if (kb + 1u < 4u && tid < 192u) {
                             rw = kimi::ld_evict_v4(wbase + uint64_t(kb + 1u) * 3072u + uint64_t(tid) * 16u, pol);
                         }
-                        pf_mma_k1p5_bm128_dispatch(ati, sm.u.wt[cur], sm.btab + kb * 5120u, j, lane, wm, acc_lo, acc_hi);
+                        pf_mma_k1p5_le10_dispatch(ati, sm.u.wt[cur], sm.btab + kb * 5120u, j, lane, wm, acc_lo, acc_hi);
                         if (kb + 1u < 4u) {
                             if (tid < 192u) reinterpret_cast<uint4*>(sm.u.wt[nxt])[tid] = rw;
                             __syncthreads();
                         }
                     }
                     __syncthreads();
-                    emit_all(ob, acc_lo, acc_hi);
+                    emit_all_le10(ob, acc_lo, acc_hi);
                 }
             }
         } else {
@@ -1822,7 +1959,78 @@ void moe_v7_down_bm128_fused_smem_btab_kernel(
                 __syncthreads();
             }
 
-            for (uint32_t ob_r = 0u; ob_r < ob_cnt; ob_r++) {
+            uint32_t ob_r = 0u;
+            if constexpr (ENABLE_2XOB) {
+                // Fuse 2 output blocks (ob, ob+1) per kb step: halves down_pre_btab cp.async loads for ati > 10!
+                for (; ob_r + 1u < ob_cnt; ob_r += 2u) {
+                    const uint32_t ob    = ob0 + ob_r;
+                    const uint8_t* wbase = blob + OFF_DOWN_CODES + uint64_t(ob) * 4u * 3072u;
+                    if constexpr (!PREFETCH_OPT) {
+                        cp_st(0u, 0u);
+                        if (tid < 192u) {
+                            reinterpret_cast<uint4*>(sm.u.wt[0])[tid] =
+                                kimi::ld_evict_v4(wbase + uint64_t(tid) * 16u, pol);
+                        }
+                        kimi::cp_async_wait<0>();
+                        __syncthreads();
+                    }
+
+                    float acc0_lo[8][4], acc0_hi[8][4];
+                    float acc1_lo[8][4], acc1_hi[8][4];
+#pragma unroll
+                    for (uint32_t ti = 0u; ti < 8u; ti++) {
+                        acc0_lo[ti][0] = acc0_lo[ti][1] = acc0_lo[ti][2] = acc0_lo[ti][3] = 0.0f;
+                        acc0_hi[ti][0] = acc0_hi[ti][1] = acc0_hi[ti][2] = acc0_hi[ti][3] = 0.0f;
+                        acc1_lo[ti][0] = acc1_lo[ti][1] = acc1_lo[ti][2] = acc1_lo[ti][3] = 0.0f;
+                        acc1_hi[ti][0] = acc1_hi[ti][1] = acc1_hi[ti][2] = acc1_hi[ti][3] = 0.0f;
+                    }
+
+                    uint4 rw{};
+                    for (uint32_t kb = 0u; kb < 4u; kb++) {
+                        const uint32_t cur = kb & 1u, nxt = cur ^ 1u;
+                        if (kb + 1u < 4u) {
+                            cp_st(nxt, kb + 1u);
+                        }
+                        if (tid < 192u) {
+                            rw = kimi::ld_evict_v4(wbase + uint64_t(4u + kb) * 3072u + uint64_t(tid) * 16u, pol);
+                        }
+                        pf_mma_k1p5_gt10_dispatch(ati, sm.u.wt[0], sm.btab + cur * 8192u, j, lane, wm, acc0_lo, acc0_hi);
+                        if (tid < 192u) reinterpret_cast<uint4*>(sm.u.wt[1])[tid] = rw;
+                        __syncthreads();
+
+                        if (kb + 1u < 4u) {
+                            if (tid < 192u) {
+                                rw = kimi::ld_evict_v4(wbase + uint64_t(kb + 1u) * 3072u + uint64_t(tid) * 16u, pol);
+                            }
+                        } else if constexpr (PREFETCH_OPT) {
+                            if (ob_r + 2u < ob_cnt) {
+                                cp_st(0u, 0u);
+                                if (tid < 192u) {
+                                    rw = kimi::ld_evict_v4(wbase + 8u * 3072u + uint64_t(tid) * 16u, pol);
+                                }
+                            }
+                        }
+                        pf_mma_k1p5_gt10_dispatch(ati, sm.u.wt[1], sm.btab + cur * 8192u, j, lane, wm, acc1_lo, acc1_hi);
+                        if (kb + 1u < 4u) {
+                            if (tid < 192u) reinterpret_cast<uint4*>(sm.u.wt[0])[tid] = rw;
+                            kimi::cp_async_wait<0>();
+                            __syncthreads();
+                        }
+                    }
+                    __syncthreads();
+                    emit_all(ob, acc0_lo, acc0_hi);
+                    emit_all(ob + 1u, acc1_lo, acc1_hi);
+                    if constexpr (PREFETCH_OPT) {
+                        if (ob_r + 2u < ob_cnt) {
+                            if (tid < 192u) reinterpret_cast<uint4*>(sm.u.wt[0])[tid] = rw;
+                            kimi::cp_async_wait<0>();
+                            __syncthreads();
+                        }
+                    }
+                }
+            }
+
+            for (; ob_r < ob_cnt; ob_r++) {
                 const uint32_t ob    = ob0 + ob_r;
                 const uint8_t* wbase = blob + OFF_DOWN_CODES + uint64_t(ob) * 4u * 3072u;
 
@@ -1848,7 +2056,7 @@ void moe_v7_down_bm128_fused_smem_btab_kernel(
                                 rw = kimi::ld_evict_v4(wbase + 4u * 3072u + uint64_t(tid) * 16u, pol);
                             }
                         }
-                        pf_mma_k1p5_bm128_dispatch(ati, sm.u.wt[cur], sm.btab + cur * 8192u, j, lane, wm, acc_lo, acc_hi);
+                        pf_mma_k1p5_gt10_dispatch(ati, sm.u.wt[cur], sm.btab + cur * 8192u, j, lane, wm, acc_lo, acc_hi);
                         if (kb + 1u < 4u) {
                             if (tid < 192u) reinterpret_cast<uint4*>(sm.u.wt[nxt])[tid] = rw;
                             kimi::cp_async_wait<0>();
@@ -1879,7 +2087,7 @@ void moe_v7_down_bm128_fused_smem_btab_kernel(
                                 rw = kimi::ld_evict_v4(wbase + uint64_t(kb + 1u) * 3072u + uint64_t(tid) * 16u, pol);
                             }
                         }
-                        pf_mma_k1p5_bm128_dispatch(ati, sm.u.wt[cur], sm.btab + cur * 8192u, j, lane, wm, acc_lo, acc_hi);
+                        pf_mma_k1p5_gt10_dispatch(ati, sm.u.wt[cur], sm.btab + cur * 8192u, j, lane, wm, acc_lo, acc_hi);
                         if (kb + 1u < 4u) {
                             if (tid < 192u) reinterpret_cast<uint4*>(sm.u.wt[nxt])[tid] = rw;
                             kimi::cp_async_wait<0>();
@@ -1931,14 +2139,18 @@ static bool ensure_moe_smem_optin(const void* kernel, size_t bytes) {
 }
 
 static uint32_t select_moe_fc1_bm(uint32_t M) {
-    static const int env_bm = []() -> int {
-        const char* s = std::getenv("KIMI_PF_MOE_FC1_BM");
-        return (s && s[0]) ? int(std::atol(s)) : 0;
-    }();
-    if (env_bm == 32 || env_bm == 40 || env_bm == 80) {
-        return static_cast<uint32_t>(env_bm);
+    if (const char* s = std::getenv("KIMI_PF_MOE_FC1_BM"); s && s[0]) {
+        const long env_bm = std::atol(s);
+        if (env_bm == 32 || env_bm == 40 || env_bm == 80) {
+            return static_cast<uint32_t>(env_bm);
+        }
     }
-    return (M < 512u) ? MOE_V7_FC1_BM : 40u;
+    if (M < 512u) return MOE_V7_FC1_BM;
+    bool use_bm80 = false;  // opt-in (default 0); set KIMI_PF_MOE_FC1_BM80=1 for BM=80 on M >= 1024
+    if (const char* s80 = std::getenv("KIMI_PF_MOE_FC1_BM80"); s80 && s80[0]) {
+        use_bm80 = (std::atol(s80) != 0);
+    }
+    return (M >= 1024u && use_bm80) ? 80u : 40u;
 }
 
 static uint32_t select_moe_sb_cap() {
@@ -1975,7 +2187,7 @@ static bool select_moe_down_2xob() {
     if (s && s[0]) {
         return (std::atol(s) != 0);
     }
-    return true;  // default enabled for ati <= 8 in 2-CTA/SM fused down
+    return true;  // default enabled: fuses 2 output blocks (ob, ob+1) per kb step for both 1-CTA SMEM-btab and 2-CTA fallback
 }
 
 static bool select_moe_down_smem_btab(int scatter_mode) {
@@ -2125,19 +2337,30 @@ bool launch_moe_prefill_v7(
         const uint32_t dn_blocks_1cta = (M < 64u) ? 24u : 48u;
         const uint32_t cvt_blocks     = (M * (fused_ob_step << 5u) + 255u) / 256u;
 
+        auto smem_btab_kptr = [&]() -> const void* {
+            if (scatter_mode == 3) {
+                if (use_prefetch) {
+                    return use_2xob
+                        ? reinterpret_cast<const void*>(moe_v7_down_bm128_fused_smem_btab_kernel<3, true, true>)
+                        : reinterpret_cast<const void*>(moe_v7_down_bm128_fused_smem_btab_kernel<3, true, false>);
+                }
+                return use_2xob
+                    ? reinterpret_cast<const void*>(moe_v7_down_bm128_fused_smem_btab_kernel<3, false, true>)
+                    : reinterpret_cast<const void*>(moe_v7_down_bm128_fused_smem_btab_kernel<3, false, false>);
+            }
+            if (use_prefetch) {
+                return use_2xob
+                    ? reinterpret_cast<const void*>(moe_v7_down_bm128_fused_smem_btab_kernel<2, true, true>)
+                    : reinterpret_cast<const void*>(moe_v7_down_bm128_fused_smem_btab_kernel<2, true, false>);
+            }
+            return use_2xob
+                ? reinterpret_cast<const void*>(moe_v7_down_bm128_fused_smem_btab_kernel<2, false, true>)
+                : reinterpret_cast<const void*>(moe_v7_down_bm128_fused_smem_btab_kernel<2, false, false>);
+        };
+
         if (use_smem_btab) {
             const size_t smem_b = use_prefetch ? sizeof(MoeDownSmemBtab4) : sizeof(MoeDownSmemBtab);
-            const void* kptr = nullptr;
-            if (scatter_mode == 3) {
-                kptr = use_prefetch
-                    ? reinterpret_cast<const void*>(moe_v7_down_bm128_fused_smem_btab_kernel<3, true>)
-                    : reinterpret_cast<const void*>(moe_v7_down_bm128_fused_smem_btab_kernel<3, false>);
-            } else {
-                kptr = use_prefetch
-                    ? reinterpret_cast<const void*>(moe_v7_down_bm128_fused_smem_btab_kernel<2, true>)
-                    : reinterpret_cast<const void*>(moe_v7_down_bm128_fused_smem_btab_kernel<2, false>);
-            }
-            if (!ensure_moe_smem_optin(kptr, smem_b)) return false;
+            if (!ensure_moe_smem_optin(smem_btab_kptr(), smem_b)) return false;
         }
 
         for (uint32_t pass = 0u; pass < n_passes; pass++) {
@@ -2148,23 +2371,47 @@ bool launch_moe_prefill_v7(
                 const size_t smem_b = use_prefetch ? sizeof(MoeDownSmemBtab4) : sizeof(MoeDownSmemBtab);
                 if (scatter_mode == 3) {
                     if (use_prefetch) {
-                        moe_v7_down_bm128_fused_smem_btab_kernel<3, true><<<dn_blocks_1cta, 256, smem_b, stream>>>(
-                            sc.down_pre_btab, MOE_V7_SUB_STRIDE_U32, moe_blobs, sc.sorted_tok, sc.sorted_gate,
-                            sc.tiles, sc.d_num_tiles, ob0, fused_ob_step, out_accum, wctr);
+                        if (use_2xob) {
+                            moe_v7_down_bm128_fused_smem_btab_kernel<3, true, true><<<dn_blocks_1cta, 256, smem_b, stream>>>(
+                                sc.down_pre_btab, MOE_V7_SUB_STRIDE_U32, moe_blobs, sc.sorted_tok, sc.sorted_gate,
+                                sc.tiles, sc.d_num_tiles, ob0, fused_ob_step, out_accum, wctr);
+                        } else {
+                            moe_v7_down_bm128_fused_smem_btab_kernel<3, true, false><<<dn_blocks_1cta, 256, smem_b, stream>>>(
+                                sc.down_pre_btab, MOE_V7_SUB_STRIDE_U32, moe_blobs, sc.sorted_tok, sc.sorted_gate,
+                                sc.tiles, sc.d_num_tiles, ob0, fused_ob_step, out_accum, wctr);
+                        }
                     } else {
-                        moe_v7_down_bm128_fused_smem_btab_kernel<3, false><<<dn_blocks_1cta, 256, smem_b, stream>>>(
-                            sc.down_pre_btab, MOE_V7_SUB_STRIDE_U32, moe_blobs, sc.sorted_tok, sc.sorted_gate,
-                            sc.tiles, sc.d_num_tiles, ob0, fused_ob_step, out_accum, wctr);
+                        if (use_2xob) {
+                            moe_v7_down_bm128_fused_smem_btab_kernel<3, false, true><<<dn_blocks_1cta, 256, smem_b, stream>>>(
+                                sc.down_pre_btab, MOE_V7_SUB_STRIDE_U32, moe_blobs, sc.sorted_tok, sc.sorted_gate,
+                                sc.tiles, sc.d_num_tiles, ob0, fused_ob_step, out_accum, wctr);
+                        } else {
+                            moe_v7_down_bm128_fused_smem_btab_kernel<3, false, false><<<dn_blocks_1cta, 256, smem_b, stream>>>(
+                                sc.down_pre_btab, MOE_V7_SUB_STRIDE_U32, moe_blobs, sc.sorted_tok, sc.sorted_gate,
+                                sc.tiles, sc.d_num_tiles, ob0, fused_ob_step, out_accum, wctr);
+                        }
                     }
                 } else {
                     if (use_prefetch) {
-                        moe_v7_down_bm128_fused_smem_btab_kernel<2, true><<<dn_blocks_1cta, 256, smem_b, stream>>>(
-                            sc.down_pre_btab, MOE_V7_SUB_STRIDE_U32, moe_blobs, sc.sorted_tok, sc.sorted_gate,
-                            sc.tiles, sc.d_num_tiles, ob0, fused_ob_step, out_accum, wctr);
+                        if (use_2xob) {
+                            moe_v7_down_bm128_fused_smem_btab_kernel<2, true, true><<<dn_blocks_1cta, 256, smem_b, stream>>>(
+                                sc.down_pre_btab, MOE_V7_SUB_STRIDE_U32, moe_blobs, sc.sorted_tok, sc.sorted_gate,
+                                sc.tiles, sc.d_num_tiles, ob0, fused_ob_step, out_accum, wctr);
+                        } else {
+                            moe_v7_down_bm128_fused_smem_btab_kernel<2, true, false><<<dn_blocks_1cta, 256, smem_b, stream>>>(
+                                sc.down_pre_btab, MOE_V7_SUB_STRIDE_U32, moe_blobs, sc.sorted_tok, sc.sorted_gate,
+                                sc.tiles, sc.d_num_tiles, ob0, fused_ob_step, out_accum, wctr);
+                        }
                     } else {
-                        moe_v7_down_bm128_fused_smem_btab_kernel<2, false><<<dn_blocks_1cta, 256, smem_b, stream>>>(
-                            sc.down_pre_btab, MOE_V7_SUB_STRIDE_U32, moe_blobs, sc.sorted_tok, sc.sorted_gate,
-                            sc.tiles, sc.d_num_tiles, ob0, fused_ob_step, out_accum, wctr);
+                        if (use_2xob) {
+                            moe_v7_down_bm128_fused_smem_btab_kernel<2, false, true><<<dn_blocks_1cta, 256, smem_b, stream>>>(
+                                sc.down_pre_btab, MOE_V7_SUB_STRIDE_U32, moe_blobs, sc.sorted_tok, sc.sorted_gate,
+                                sc.tiles, sc.d_num_tiles, ob0, fused_ob_step, out_accum, wctr);
+                        } else {
+                            moe_v7_down_bm128_fused_smem_btab_kernel<2, false, false><<<dn_blocks_1cta, 256, smem_b, stream>>>(
+                                sc.down_pre_btab, MOE_V7_SUB_STRIDE_U32, moe_blobs, sc.sorted_tok, sc.sorted_gate,
+                                sc.tiles, sc.d_num_tiles, ob0, fused_ob_step, out_accum, wctr);
+                        }
                     }
                 }
             } else if (scatter_mode == 3) {

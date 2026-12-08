@@ -1,6 +1,7 @@
 // comm_decode_v5.cu — Split-Phase Zero-SM-Hold Decode Collectives + Fused FP32 Wait+RMSNorm
 // + Single-Shot Ragged down_proj + Exact 3-Field (biased, sig, id) Top-16 Router AllGather
 #include "kimi_comm_v5.h"
+#include "comm_decode_v5.cuh"
 #include "comm_ptx_v5.cuh"
 #include <math.h>
 
@@ -94,12 +95,37 @@ __device__ __forceinline__ const uint8_t* decode_recv_ptr(
     return mem.decode_recv + (bank * COMM_V5_MAX_RANKS + peer) * COMM_V5_DECODE_SLOT_BYTES;
 }
 
+// 0-ULP bit-exact fused residual add: rounds reduced FP32 pair to BF16 (RN) first, then adds
+// to BF16 residual in FP32 and rounds to BF16 (RN) — identical to unfused ar_bf16 + add_residual_bf16!
+__device__ __forceinline__ uint32_t bf16x2_add_f32x2_rn_bits(uint32_t res_bits, float a0, float a1) {
+    __nv_bfloat162 r_h;
+    memcpy(&r_h, &res_bits, sizeof(r_h));
+    __nv_bfloat162 d_h = __floats2bfloat162_rn(a0, a1);
+    float s0 = __bfloat162float(r_h.x) + __bfloat162float(d_h.x);
+    float s1 = __bfloat162float(r_h.y) + __bfloat162float(d_h.y);
+    __nv_bfloat162 out_h = __floats2bfloat162_rn(s0, s1);
+    uint32_t out_bits = 0u;
+    memcpy(&out_bits, &out_h, sizeof(out_bits));
+    return out_bits;
+}
+
+template <bool AddResidual = false>
 __device__ __forceinline__ void reduce_ar_bf16_grid(
     const CommV5DevMem& mem, uint32_t slot, uint32_t parity, const uint8_t* self_p,
-    __nv_bfloat16* out_bf16, uint32_t num_elems, uint32_t gid, uint32_t stride)
+    __nv_bfloat16* out_bf16, uint32_t num_elems, uint32_t gid, uint32_t stride,
+    uint32_t row_stride = 0u, const uint32_t* d_active_rows = nullptr)
 {
+    uint32_t write_elems = num_elems;
+    if constexpr (AddResidual) {
+        if (d_active_rows != nullptr && row_stride > 0u) {
+            const uint64_t active_lim = uint64_t(*d_active_rows) * uint64_t(row_stride);
+            if (active_lim < uint64_t(write_elems)) {
+                write_elems = static_cast<uint32_t>(active_lim);
+            }
+        }
+    }
     const bool out_aligned16 = ((reinterpret_cast<uintptr_t>(out_bf16) & 15u) == 0u);
-    const uint32_t n_v4      = out_aligned16 ? (num_elems >> 3u) : 0u;
+    const uint32_t n_v4      = out_aligned16 ? (write_elems >> 3u) : 0u;
     uint4* out_v4            = reinterpret_cast<uint4*>(out_bf16);
 
     if (mem.ranks == 6u && n_v4 > 0u) {
@@ -120,10 +146,18 @@ __device__ __forceinline__ void reduce_ar_bf16_grid(
             };
             accum_u4(v0); accum_u4(v1); accum_u4(v2); accum_u4(v3); accum_u4(v4); accum_u4(v5);
             uint4 res;
-            res.x = f32x2_to_bf16x2_bits(acc[0], acc[1]);
-            res.y = f32x2_to_bf16x2_bits(acc[2], acc[3]);
-            res.z = f32x2_to_bf16x2_bits(acc[4], acc[5]);
-            res.w = f32x2_to_bf16x2_bits(acc[6], acc[7]);
+            if constexpr (AddResidual) {
+                uint4 cur = out_v4[i];
+                res.x = bf16x2_add_f32x2_rn_bits(cur.x, acc[0], acc[1]);
+                res.y = bf16x2_add_f32x2_rn_bits(cur.y, acc[2], acc[3]);
+                res.z = bf16x2_add_f32x2_rn_bits(cur.z, acc[4], acc[5]);
+                res.w = bf16x2_add_f32x2_rn_bits(cur.w, acc[6], acc[7]);
+            } else {
+                res.x = f32x2_to_bf16x2_bits(acc[0], acc[1]);
+                res.y = f32x2_to_bf16x2_bits(acc[2], acc[3]);
+                res.z = f32x2_to_bf16x2_bits(acc[4], acc[5]);
+                res.w = f32x2_to_bf16x2_bits(acc[6], acc[7]);
+            }
             out_v4[i] = res;
         }
     } else {
@@ -138,20 +172,34 @@ __device__ __forceinline__ void reduce_ar_bf16_grid(
                 bf16x2_bits_accum(v.w, acc[6], acc[7]);
             }
             uint4 res;
-            res.x = f32x2_to_bf16x2_bits(acc[0], acc[1]);
-            res.y = f32x2_to_bf16x2_bits(acc[2], acc[3]);
-            res.z = f32x2_to_bf16x2_bits(acc[4], acc[5]);
-            res.w = f32x2_to_bf16x2_bits(acc[6], acc[7]);
+            if constexpr (AddResidual) {
+                uint4 cur = out_v4[i];
+                res.x = bf16x2_add_f32x2_rn_bits(cur.x, acc[0], acc[1]);
+                res.y = bf16x2_add_f32x2_rn_bits(cur.y, acc[2], acc[3]);
+                res.z = bf16x2_add_f32x2_rn_bits(cur.z, acc[4], acc[5]);
+                res.w = bf16x2_add_f32x2_rn_bits(cur.w, acc[6], acc[7]);
+            } else {
+                res.x = f32x2_to_bf16x2_bits(acc[0], acc[1]);
+                res.y = f32x2_to_bf16x2_bits(acc[2], acc[3]);
+                res.z = f32x2_to_bf16x2_bits(acc[4], acc[5]);
+                res.w = f32x2_to_bf16x2_bits(acc[6], acc[7]);
+            }
             out_v4[i] = res;
         }
     }
-    for (uint32_t i = n_v4 * 8u + gid; i < num_elems; i += stride) {
+    for (uint32_t i = n_v4 * 8u + gid; i < write_elems; i += stride) {
         float acc = 0.0f;
         for (uint32_t r = 0u; r < mem.ranks; r++) {
             const uint8_t* rp = (r == mem.rank) ? self_p : decode_recv_ptr(mem, slot, parity, r);
             acc += __bfloat162float(reinterpret_cast<const __nv_bfloat16*>(rp)[i]);
         }
-        out_bf16[i] = __float2bfloat16_rn(acc);
+        if constexpr (AddResidual) {
+            float r_val = __bfloat162float(out_bf16[i]);
+            float d_val = __bfloat162float(__float2bfloat16_rn(acc));
+            out_bf16[i] = __float2bfloat16_rn(r_val + d_val);
+        } else {
+            out_bf16[i] = __float2bfloat16_rn(acc);
+        }
     }
 }
 
@@ -1155,6 +1203,7 @@ __device__ __forceinline__ bool fused_follower_wait_seq(
     return sm_fok != 0u;
 }
 
+template <bool AddResidual = false>
 __global__ __launch_bounds__(256, 2)
 void ar_bf16_fused_kernel(
     CommV5DevMem mem,
@@ -1163,7 +1212,9 @@ void ar_bf16_fused_kernel(
     uint32_t num_elems,
     uint32_t slot,
     const uint8_t* __restrict__ prefetch_ptr,
-    uint32_t prefetch_bytes)
+    uint32_t prefetch_bytes,
+    uint32_t row_stride = 0u,
+    const uint32_t* d_active_rows = nullptr)
 {
     const uint32_t tid = threadIdx.x;
     if (num_elems == 0u || slot >= COMM_V5_DECODE_SLOTS) {
@@ -1325,7 +1376,8 @@ void ar_bf16_fused_kernel(
     }
 
     const uint8_t* self_p = dst;
-    reduce_ar_bf16_grid(mem, slot, parity, self_p, out_bf16, num_elems, gid, stride);
+    reduce_ar_bf16_grid<AddResidual>(mem, slot, parity, self_p, out_bf16, num_elems, gid, stride,
+                                     row_stride, d_active_rows);
 
     __syncthreads();
     if (__builtin_expect(mem.trace_enabled != 0u && blockIdx.x == 0u && tid == 0u, 0)) {
@@ -2475,9 +2527,37 @@ void kimi_comm_v5_ar_bf16_fused(
     uint32_t cap   = decode_cta_cap(mem);
     uint32_t grid  = (tiles < 1ull) ? 1u : ((tiles > uint64_t(cap)) ? cap : static_cast<uint32_t>(tiles));
     cudaError_t pre = cudaPeekAtLastError();
-    kimi_comm_v5::ar_bf16_fused_kernel<<<grid, 256, 0, stream>>>(
+    kimi_comm_v5::ar_bf16_fused_kernel<false><<<grid, 256, 0, stream>>>(
         *mem, local_in, out_bf16, num_elems, slot,
         static_cast<const uint8_t*>(l2_prefetch_ptr), l2_prefetch_bytes);
+    check_launch_cuda_err(mem, pre);
+}
+
+void kimi_comm_v5_ar_bf16_fused_add_residual(
+    const CommV5DevMem* mem,
+    const comm_v5_bf16_t* local_in,
+    comm_v5_bf16_t* residual_inout,
+    uint32_t num_elems,
+    uint32_t row_stride,
+    const uint32_t* d_active_rows,
+    uint32_t slot,
+    const void* l2_prefetch_ptr,
+    uint32_t l2_prefetch_bytes,
+    cudaStream_t stream)
+{
+    if (!mem || !mem->ctl) return;
+    if (!local_in || !residual_inout || num_elems == 0u || slot >= COMM_V5_DECODE_SLOTS) {
+        kimi_comm_v5::host_record_err(mem, COMM_V5_ERR_INVALID_ARG);
+        return;
+    }
+    uint64_t tiles = (uint64_t(num_elems) + 1023ull) / 1024ull;
+    uint32_t cap   = decode_cta_cap(mem);
+    uint32_t grid  = (tiles < 1ull) ? 1u : ((tiles > uint64_t(cap)) ? cap : static_cast<uint32_t>(tiles));
+    cudaError_t pre = cudaPeekAtLastError();
+    kimi_comm_v5::ar_bf16_fused_kernel<true><<<grid, 256, 0, stream>>>(
+        *mem, local_in, residual_inout, num_elems, slot,
+        static_cast<const uint8_t*>(l2_prefetch_ptr), l2_prefetch_bytes,
+        row_stride, d_active_rows);
     check_launch_cuda_err(mem, pre);
 }
 

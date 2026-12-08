@@ -79,8 +79,9 @@ bool launch_dense_mxfp8_prefill_v7(
 
 // Zero-Duplicate L1-Direct 3-stage cp.async XOR-swizzled MXFP8 Prefill GEMM!
 // Reads EXISTING L1-tiled w_l1[N/8][K/64][8][64] & row-major ws_rm[N][K/32] directly
-// (ZERO extra weight RAM — 0 B duplication!). Uses 256x128 16-step coalesced-scale kernel for M >= 192.
-// Supports any N % 8 == 0, K % 64 == 0!
+// (ZERO extra weight RAM — 0 B duplication, 0-bitdiff parity vs repacked & baseline!).
+// Uses 256x128 16-step coalesced-scale kernel for M >= 192 and 128x128 2-CTA/SM for M < 192.
+// Constraints: N % 8 == 0, K % 64 == 0, xq/w_l1 16-byte aligned, out 4-byte aligned.
 bool launch_dense_mxfp8_l1_direct_v7(
     const uint8_t* xq,       // [M, K] E4M3
     const uint8_t* xs,       // [M, K/32] UE8M0

@@ -1,6 +1,6 @@
 // comm_prefill_v5.cu — High-Throughput Prefill Collectives, Bulk AllGather & Breakthroughs A/B
-// Preserves deterministic rank 0..ranks-1 FP32 reduction order across 4 in-flight prefill slots
-// across 4 in-flight prefill slots (0..3) with atomic per-slot phase claims and independent 64-bit seqs.
+// Preserves deterministic rank 0..ranks-1 FP32 reduction order across 8 in-flight prefill slots (0..7)
+// with atomic per-slot phase claims and independent 64-bit seqs.
 #include "kimi_comm_v5.h"
 #include "comm_ptx_v5.cuh"
 #include <cuda_fp8.h>

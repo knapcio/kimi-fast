@@ -747,7 +747,7 @@ KimiFastStatus kimi_fast_init(const KimiFastConfig* cfg, KimiFastHandle** out_ha
                 0.0f, kimi::engine_env_f32("KIMI_FAST_DSPARK_2PASS_C0", 0.45f)));
             uint32_t dspark_2pass_c0_bits = 0u;
             std::memcpy(&dspark_2pass_c0_bits, &dspark_2pass_c0, sizeof(uint32_t));
-            local_d.magic                 = 0x4B494D4956383034ull;  // "KIMIV804"
+            local_d.magic                 = 0x4B494D4956383035ull;  // "KIMIV805"
             local_d.world_size            = cfg->world_size;
             local_d.num_layers            = eng->num_layers;
             local_d.tp6_sharded_moe_dense = eng->tp6_sharded_moe_dense ? 1u : 0u;
@@ -765,11 +765,48 @@ KimiFastStatus kimi_fast_init(const KimiFastConfig* cfg, KimiFastHandle** out_ha
             local_d.temp_bits             = temp_bits;
             local_d.seed_lo               = uint32_t(eng->sampling_seed & 0xFFFFFFFFull);
             local_d.seed_hi               = uint32_t(eng->sampling_seed >> 32);
+            const bool opt_pf_mla_mask_skip = kimi::engine_env_flag("KIMI_PF_MLA_MASK_SKIP", false);
+            const bool opt_pf_v7_l1_direct  = kimi::engine_env_flag("KIMI_PF_V7_L1_DIRECT", false);
+            const bool opt_pf_moe_fc1_bm80  = kimi::engine_env_flag("KIMI_PF_MOE_FC1_BM80", false);
+            // Match prefill_v7/moe_prefill_v7.cu exact resolution (unset vs explicit 0 cannot collide!)
+            const int moe_scatter_mode = []() -> int {
+                const char* s = std::getenv("KIMI_PF_MOE_SCATTER_MODE");
+                if (s && s[0]) {
+                    long v = std::atol(s);
+                    if (v == 0 || v == 2 || v == 3) return int(v);
+                }
+                return 3;
+            }();
+            const bool opt_pf_moe_down_smem_btab = [&]() -> bool {
+                const char* s = std::getenv("KIMI_PF_MOE_DOWN_SMEM_BTAB");
+                if (s && s[0]) return std::atol(s) != 0;
+                return (moe_scatter_mode == 3);
+            }();
+            const bool opt_pf_moe_down_2xob = []() -> bool {
+                const char* s = std::getenv("KIMI_PF_MOE_DOWN_2XOB");
+                if (s && s[0]) return std::atol(s) != 0;
+                return true;
+            }();
+            const bool opt_ar_bf16_residual = kimi::engine_env_flag("KIMI_COMM_V5_AR_BF16_RESIDUAL", true);
+            const bool opt_near_tail_ckpt   = kimi::engine_env_flag("KIMI_FAST_NEAR_TAIL_CKPT", true);
+            // Pack actual allocated prefill_peer_bytes MiB (matches comm_proxy_v5.cpp even on bad env strings!)
+            const uint32_t pf_peer_mb       = eng->rdma_enabled
+                ? (eng->comm_mem.prefill_peer_bytes >> 20u)
+                : (COMM_V5_DEFAULT_PREFILL_PEER >> 20u);
+            local_d.use_prefill_v7 =
 #ifdef KIMI_HAS_PREFILL_V7
-            local_d.use_prefill_v7        = (eng->use_prefill_v7 ? 1u : 0u) | (eng->opt_prefill_micro ? 2u : 0u);
-#else
-            local_d.use_prefill_v7        = eng->opt_prefill_micro ? 2u : 0u;
+                (eng->use_prefill_v7 ? (1u << 0) : 0u) |
 #endif
+                (eng->opt_prefill_micro     ? (1u << 1)  : 0u) |
+                (opt_pf_mla_mask_skip       ? (1u << 2)  : 0u) |
+                (opt_pf_v7_l1_direct        ? (1u << 3)  : 0u) |
+                (opt_pf_moe_fc1_bm80        ? (1u << 4)  : 0u) |
+                (opt_pf_moe_down_2xob       ? (1u << 5)  : 0u) |
+                (opt_ar_bf16_residual       ? (1u << 6)  : 0u) |
+                (opt_near_tail_ckpt         ? (1u << 7)  : 0u) |
+                ((pf_peer_mb & 0xFFu) << 8u) |
+                (opt_pf_moe_down_smem_btab  ? (1u << 16) : 0u) |
+                ((static_cast<uint32_t>(moe_scatter_mode) & 3u) << 17u);
             local_d.sched_ready           = (eng->sched != nullptr) ? 1u : 0u;
             local_d.max_concurrency       = eng->max_concurrency;
             local_d.sharded_kv            = eng->sharded_kv ? 1u : 0u;
@@ -891,8 +928,8 @@ KimiFastStatus kimi_fast_init(const KimiFastConfig* cfg, KimiFastHandle** out_ha
                 kimi_comm_v5_ctrl_ack(eng->comm, ok ? 0u : 1u);
                 if (!ok) {
                     std::fprintf(stderr, "[kimi_fast r%u] Startup config digest MISMATCH vs rank 0! "
-                                 "(local dspark=%u c0=0x%x sam=%u/%u/%u temp=0x%x seed=%llu pv7=%u B=%u W=%u D=%u p=%u dynm=%u layers=%u ctx=%u opt=0x%x dbg=0x%x pfm=%u kda=%u dss=%d "
-                                 "vs r0 dspark=%u c0=0x%x sam=%u/%u/%u temp=0x%x seed=%llu pv7=%u B=%u W=%u D=%u p=%u dynm=%u layers=%u ctx=%u opt=0x%x dbg=0x%x pfm=%u kda=%u dss=%d)\n",
+                                 "(local dspark=%u c0=0x%x sam=%u/%u/%u temp=0x%x seed=%llu pv7=0x%x B=%u W=%u D=%u p=%u dynm=%u layers=%u ctx=%u opt=0x%x dbg=0x%x pfm=%u kda=%u dss=%d "
+                                 "vs r0 dspark=%u c0=0x%x sam=%u/%u/%u temp=0x%x seed=%llu pv7=0x%x B=%u W=%u D=%u p=%u dynm=%u layers=%u ctx=%u opt=0x%x dbg=0x%x pfm=%u kda=%u dss=%d)\n",
                                  cfg->rank, local_d.dspark_loaded, local_d.dspark_nvfp4,
                                  local_d.sam_enabled, local_d.sam_bypass, local_d.sam_ready,
                                  local_d.temp_bits, (unsigned long long)eng->sampling_seed, local_d.use_prefill_v7,
@@ -2362,6 +2399,16 @@ int32_t exec_batch_c1_fast_prefill(kimi::KimiEngine* eng, uint32_t sid, KimiBatc
         return true;
     };
 
+    const bool near_tail_ckpt  = kimi::engine_env_flag("KIMI_FAST_NEAR_TAIL_CKPT", true);
+    const uint32_t end_aligned = n_prompt & ~(SCHED_PAGE_TOKENS - 1u);
+    auto apply_near_tail_cap = [&](uint32_t& chunk) {
+        if (near_tail_ckpt && n_prompt >= 32768u && end_aligned >= 32768u &&
+            m.prefill_pos < (end_aligned - SCHED_PAGE_TOKENS) &&
+            (m.prefill_pos + chunk) >= end_aligned) {
+            chunk = (end_aligned - SCHED_PAGE_TOKENS) - m.prefill_pos;
+        }
+    };
+
     while (m.prefill_pos < n_prompt) {
         const bool can_ctx_pf = !eng->sharded_kv ||
             (init_prefill_pos == 0u && m.prefill_pos < ctx_pf_limit) ||
@@ -2379,6 +2426,7 @@ int32_t exec_batch_c1_fast_prefill(kimi::KimiEngine* eng, uint32_t sid, KimiBatc
                     chunk = std::min<uint32_t>(rem, to_blk);
                 }
             }
+            apply_near_tail_cap(chunk);
             bool is_final = (m.prefill_pos + chunk >= n_prompt);
 
             // P0 #4: Pre-ensure lazy prefill workspace + cross-rank agreement BEFORE scheduler reserve/forward!
@@ -2448,6 +2496,7 @@ int32_t exec_batch_c1_fast_prefill(kimi::KimiEngine* eng, uint32_t sid, KimiBatc
                 if (reg_prefix != 0u) {
                     if (cudaStreamSynchronize(eng->stream_main) != cudaSuccess) return KIMI_BATCH_ERR_CUDA;
                     if (eng->comm && kimi_comm_v5_get_error(eng->comm) != COMM_V5_OK) return KIMI_BATCH_ERR_RDMA;
+                    sched_v7_reclaim_retired_slots(eng->sched, sched_v7_current_epoch(eng->sched));
                 }
                 SchedStatus fst = sched_v7_c1_finalize_step(
                     eng->sched, sid, nullptr, chunk, 1u, reg_prefix, kda_sync_slot, eng->stream_main);
@@ -2525,6 +2574,7 @@ int32_t exec_batch_c1_fast_prefill(kimi::KimiEngine* eng, uint32_t sid, KimiBatc
                     if (chunk == 0u) chunk = std::min<uint32_t>(rem, SCHED_PAGE_TOKENS);
                 }
             }
+            apply_near_tail_cap(chunk);
             bool is_final = (m.prefill_pos + chunk >= n_prompt);
             const uint32_t end_pos = m.prefill_pos + chunk;
             const uint32_t reg_prefix = ((end_pos & (SCHED_PAGE_TOKENS - 1u)) == 0u) ? 1u : 0u;
@@ -2600,6 +2650,7 @@ int32_t exec_batch_c1_fast_prefill(kimi::KimiEngine* eng, uint32_t sid, KimiBatc
             if (reg_prefix != 0u) {
                 if (cudaStreamSynchronize(eng->stream_main) != cudaSuccess) return KIMI_BATCH_ERR_CUDA;
                 if (eng->comm && kimi_comm_v5_get_error(eng->comm) != COMM_V5_OK) return KIMI_BATCH_ERR_RDMA;
+                sched_v7_reclaim_retired_slots(eng->sched, sched_v7_current_epoch(eng->sched));
             }
             SchedStatus fst = sched_v7_c1_finalize_step(
                 eng->sched, sid, nullptr, chunk, 1u, reg_prefix, kda_sync_slot, eng->stream_main);

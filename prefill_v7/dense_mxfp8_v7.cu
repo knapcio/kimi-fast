@@ -1184,6 +1184,11 @@ bool launch_dense_mxfp8_l1_direct_v7(
 {
     if (M == 0u || N == 0u || K == 0u || !xq || !xs || !w_l1 || !ws_rm || !out) return false;
     if ((N & 7u) != 0u || (K & 63u) != 0u) return false;
+    if (((reinterpret_cast<uintptr_t>(xq) & 15u) != 0u) ||
+        ((reinterpret_cast<uintptr_t>(w_l1) & 15u) != 0u) ||
+        ((reinterpret_cast<uintptr_t>(out) & 3u) != 0u)) {
+        return false;
+    }
 
     QkvgSplitPtrs dummy{};
     if (M >= 192u) {
@@ -1219,6 +1224,14 @@ bool launch_dense_mxfp8_l1_direct_qkvg_v7(
         return false;
     }
     if ((K & 63u) != 0u) return false;
+    if (((reinterpret_cast<uintptr_t>(xq) & 15u) != 0u) ||
+        ((reinterpret_cast<uintptr_t>(w_qkvg) & 15u) != 0u) ||
+        ((reinterpret_cast<uintptr_t>(q_out) & 3u) != 0u) ||
+        ((reinterpret_cast<uintptr_t>(k_out) & 3u) != 0u) ||
+        ((reinterpret_cast<uintptr_t>(v_out) & 3u) != 0u) ||
+        ((reinterpret_cast<uintptr_t>(g_out) & 3u) != 0u)) {
+        return false;
+    }
     QkvgSplitPtrs qkvg{q_out, k_out, v_out, g_out};
     uint32_t grid_n = 8192u >> 7u;  // 64
 

@@ -124,6 +124,150 @@ void prefix_cache_unpin_seq(SchedEngine* eng, SequenceState& seq, uint64_t retir
     seq.prefix_cached_blocks = 0u;
 }
 
+bool prefix_cache_reclaim_interior_kda(
+    SchedEngine* eng,
+    const SequenceState* cur_seq,
+    uint32_t exclude_slot,
+    uint64_t* out_victim_node_id)
+{
+    if (out_victim_node_id) *out_victim_node_id = 0ull;
+    if (!eng || eng->prefix_cache.nodes.empty()) return false;
+
+    // Advance/reclaim deterministically (in lockstep_reclaim mode, safe_ep == completed_epoch
+    // with zero async cudaEventQuery polling so every TP rank sees the exact same epoch!).
+    eng->reclaim_all(eng->completed_epoch);
+    const uint64_t safe_ep = eng->safe_reclaim_epoch(eng->completed_epoch);
+
+    // Tail protection: exclude the 2 most recent KDA checkpoints of `cur_seq` and its current tip.
+    uint64_t protected_tail[2] = {0ull, 0ull};
+    uint32_t n_prot = 0u;
+    uint64_t cur_tip_id = 0ull;
+    if (cur_seq) {
+        cur_tip_id = cur_seq->prefix_tip_node;
+        for (auto rit = cur_seq->pinned_prefix_nodes.rbegin();
+             rit != cur_seq->pinned_prefix_nodes.rend() && n_prot < 2u; ++rit) {
+            auto it = eng->prefix_cache.nodes.find(*rit);
+            if (it != eng->prefix_cache.nodes.end() &&
+                it->second->kda_ckpt_slot != SCHED_INVALID_SLOT) {
+                protected_tail[n_prot++] = it->second->node_id;
+            }
+        }
+    }
+
+    // Collect roots (parent_id == 0) in deterministic ascending node_id order and walk top-down.
+    // Using dense index arrays indexed by topological order avoids any unordered_map order bias.
+    const size_t total_nodes = eng->prefix_cache.nodes.size();
+    std::vector<uint64_t> roots;
+    roots.reserve(16u);
+    for (const auto& kv : eng->prefix_cache.nodes) {
+        if (kv.second->parent_id == 0ull) {
+            roots.push_back(kv.first);
+        }
+    }
+    std::sort(roots.begin(), roots.end());
+
+    std::vector<PrefixNode*> order;
+    std::vector<uint32_t> depth;
+    std::vector<uint32_t> prev_ckpt_depth;
+    std::vector<uint32_t> parent_idx;
+    order.reserve(total_nodes);
+    depth.reserve(total_nodes);
+    prev_ckpt_depth.reserve(total_nodes);
+    parent_idx.reserve(total_nodes);
+
+    for (uint64_t rid : roots) {
+        auto it = eng->prefix_cache.nodes.find(rid);
+        if (it == eng->prefix_cache.nodes.end()) continue;
+        order.push_back(it->second.get());
+        depth.push_back(1u);
+        prev_ckpt_depth.push_back(0u);
+        parent_idx.push_back(SCHED_INVALID_SLOT);
+    }
+
+    for (size_t i = 0u; i < order.size(); i++) {
+        PrefixNode* u = order[i];
+        const uint32_t pass_ckpt = (u->kda_ckpt_slot != SCHED_INVALID_SLOT)
+                                       ? depth[i]
+                                       : prev_ckpt_depth[i];
+        for (uint64_t cid : u->children) {
+            auto cit = eng->prefix_cache.nodes.find(cid);
+            if (cit == eng->prefix_cache.nodes.end()) continue;
+            order.push_back(cit->second.get());
+            depth.push_back(depth[i] + 1u);
+            prev_ckpt_depth.push_back(pass_ckpt);
+            parent_idx.push_back(static_cast<uint32_t>(i));
+        }
+    }
+
+    // Bottom-up pass: compute nearest descendant KDA checkpoint depth for every node.
+    // On a linear chain, max_child_next_ckpt[i] is the exact depth of the next checkpoint below u;
+    // on a branch point, it is the farthest first-checkpoint across child branches (worst-case gap).
+    const size_t n_ord = order.size();
+    std::vector<uint32_t> first_ckpt_sub(n_ord, 0u);
+    std::vector<uint32_t> max_child_next_ckpt(n_ord, 0u);
+
+    for (size_t rev = n_ord; rev > 0u; rev--) {
+        const size_t i = rev - 1u;
+        PrefixNode* u = order[i];
+        const uint32_t f_sub = (u->kda_ckpt_slot != SCHED_INVALID_SLOT)
+                                   ? depth[i]
+                                   : max_child_next_ckpt[i];
+        first_ckpt_sub[i] = f_sub;
+        const uint32_t pi = parent_idx[i];
+        if (pi != SCHED_INVALID_SLOT && f_sub > max_child_next_ckpt[pi]) {
+            max_child_next_ckpt[pi] = f_sub;
+        }
+    }
+
+    // Hierarchical victim selection: pick eligible interior KDA checkpoint whose removal produces
+    // the smallest gap (next_ckpt_depth - prev_ckpt_depth), tie-breaking by smallest node_id!
+    PrefixNode* victim = nullptr;
+    uint32_t best_gap = std::numeric_limits<uint32_t>::max();
+    uint64_t best_nid = std::numeric_limits<uint64_t>::max();
+
+    for (size_t i = 0u; i < n_ord; i++) {
+        PrefixNode* u = order[i];
+        const uint32_t slot = u->kda_ckpt_slot;
+        if (slot == SCHED_INVALID_SLOT || slot >= eng->kda_pool.total_slots) continue;
+        if (slot == exclude_slot) continue;
+        if (eng->kda_pool.in_prefix_cache[slot] == 0u) continue;
+        // CRITICAL: Must be owned SOLELY by the prefix cache (NOT any active seq's kda_root_slot!)
+        if (eng->kda_pool.refcount[slot] != 1u) continue;
+        // Preserve latest GPU-use epoch across both node and KDA slot (protects in-flight COW reads!)
+        const uint64_t eff_use_ep = std::max(u->last_use_epoch, eng->kda_pool.last_gpu_use_epoch[slot]);
+        if (eff_use_ep > safe_ep) continue;
+        if (u->node_id == cur_tip_id) continue;
+        if ((n_prot >= 1u && u->node_id == protected_tail[0]) ||
+            (n_prot >= 2u && u->node_id == protected_tail[1])) {
+            continue;
+        }
+        // Strictly interior: must have at least one descendant KDA checkpoint below u.
+        const uint32_t next_d = max_child_next_ckpt[i];
+        if (next_d <= depth[i]) continue;
+
+        const uint32_t gap = next_d - prev_ckpt_depth[i];
+        if (gap < best_gap || (gap == best_gap && u->node_id < best_nid)) {
+            best_gap = gap;
+            best_nid = u->node_id;
+            victim   = u;
+        }
+    }
+
+    if (!victim) return false;
+
+    // Detach ONLY victim->kda_ckpt_slot — leave kv_phys_page, pin_count, and radix tree intact!
+    const uint32_t old_slot   = victim->kda_ckpt_slot;
+    const uint64_t eff_use_ep = std::max(victim->last_use_epoch, eng->kda_pool.last_gpu_use_epoch[old_slot]);
+    victim->kda_ckpt_slot = SCHED_INVALID_SLOT;
+    eng->kda_pool.release_safe(old_slot, eff_use_ep, true);
+    eng->reclaim_all(safe_ep);
+
+    eng->prefix_cache.last_thinned_node_id = victim->node_id;
+    eng->prefix_cache.total_thinned_kda_ckpts++;
+    if (out_victim_node_id) *out_victim_node_id = victim->node_id;
+    return true;
+}
+
 void prefix_cache_register_completed_blocks(
     SchedEngine* eng, SequenceState& seq, uint32_t kda_slot_at_block_end)
 {
@@ -142,8 +286,13 @@ void prefix_cache_register_completed_blocks(
     bool exact_boundary = ((seq.committed_pos & (SCHED_PAGE_TOKENS - 1u)) == 0u);
     if (!exact_boundary) return;
 
-    // Pre-check KDA checkpoint cap before inserting a multi-block chain so we don't leave
-    // dangling KV-only intermediate blocks without a terminating exact KDA checkpoint.
+    // Enforce KDA checkpoint cap before inserting a multi-block chain:
+    //   1) Evict unreferenced LRU leaves first.
+    //   2) If all cached blocks are pinned (e.g. single 64K/128K..1M prompt exceeding max_prefix_kda),
+    //      hierarchically thin older interior KDA checkpoints (preserving KV pages & tail checkpoints!).
+    //   3) Even if no KDA slot can be freed (e.g. 16 concurrent sequences each holding only 1 tip),
+    //      still register KV-only radix nodes (kda_ckpt_slot = SCHED_INVALID_SLOT) so the radix
+    //      chain never silently stalls or drops blocks!
     uint32_t live_seqs = 0u;
     for (const auto& s : eng->seqs) {
         if (s.state == SCHED_SEQ_PREFILL || s.state == SCHED_SEQ_DECODE) live_seqs++;
@@ -165,13 +314,19 @@ void prefix_cache_register_completed_blocks(
         }
         return cnt;
     };
-    if (max_prefix_kda == 0u) return;
-    if (!eng->kda_pool.in_prefix_cache[kda_slot_at_block_end]) {
+
+    bool allow_kda_ckpt = (max_prefix_kda > 0u);
+    if (allow_kda_ckpt && !eng->kda_pool.in_prefix_cache[kda_slot_at_block_end]) {
         while (count_prefix_kda() >= max_prefix_kda) {
             uint64_t freed = sched_v7_prefix_cache_evict_lru(eng, 1ull);
-            if (freed == 0ull) break;
+            if (freed != 0ull) continue;
+            if (!prefix_cache_reclaim_interior_kda(eng, &seq, kda_slot_at_block_end, nullptr)) {
+                break;
+            }
         }
-        if (count_prefix_kda() >= max_prefix_kda) return;
+        if (count_prefix_kda() >= max_prefix_kda) {
+            allow_kda_ckpt = false;
+        }
     }
 
     for (uint32_t b = seq.prefix_cached_blocks; b < completed_blocks; b++) {
@@ -179,9 +334,9 @@ void prefix_cache_register_completed_blocks(
 
         // Intermediate blocks in a multi-block chunk (e.g. M=4096 -> 16 blocks) store exact KV pages
         // with kda_ckpt_slot = SCHED_INVALID_SLOT (0 KDA slots used!), while the final block attaches
-        // the exact KDA checkpoint (1 KDA slot per full prefill chunk!).
+        // the exact KDA checkpoint when a prefix KDA slot is available (1 KDA slot per full chunk!).
         const bool is_tip = (b + 1u == completed_blocks);
-        const uint32_t ckpt_slot = is_tip ? kda_slot_at_block_end : SCHED_INVALID_SLOT;
+        const uint32_t ckpt_slot = (is_tip && allow_kda_ckpt) ? kda_slot_at_block_end : SCHED_INVALID_SLOT;
 
         const uint32_t* blk_tokens = seq.tokens.data() + size_t(b) * SCHED_PAGE_TOKENS;
         uint64_t tick = ++eng->prefix_cache.tick;
@@ -189,7 +344,8 @@ void prefix_cache_register_completed_blocks(
         PrefixNode* existing = find_exact_child(
             eng->prefix_cache, seq.prefix_tip_node, blk_tokens, eng->cfg.model_precision_id);
         if (existing) {
-            if (is_tip && existing->kda_ckpt_slot == SCHED_INVALID_SLOT) {
+            if (is_tip && ckpt_slot != SCHED_INVALID_SLOT &&
+                existing->kda_ckpt_slot == SCHED_INVALID_SLOT) {
                 existing->kda_ckpt_slot = ckpt_slot;
                 eng->kda_pool.retain(ckpt_slot, true);
             }

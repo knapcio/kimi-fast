@@ -959,7 +959,7 @@ static void test_6rank_prefill_owner_reduce() {
     cudaStream_t streams[6];
     check_nonblocking_streams(streams, 6);
 
-    // 5a. BF16 M=3072, H=7168 chunked into 12 x 256-row chunks across 4 rotating slots!
+    // 5a. BF16 M=3072, H=7168 chunked into 12 x 256-row chunks across 8 rotating slots!
     {
         const uint32_t M = 3072u, H = 7168u, C = 256u;
         const size_t chunk_elems = size_t(C) * H;
@@ -1012,8 +1012,8 @@ static void test_6rank_prefill_owner_reduce() {
         for (int r = 0; r < 6; r++) { CHECK_CUDA(cudaFree(d_in[r])); CHECK_CUDA(cudaFree(d_out[r])); }
         double full_mesh_gb = 5.0 * (3072.0 * 2.0 * (93.0 * 7168.0 + 92.0 * 10752.0 + 7168.0)) / 1e9;
         double owner_gb     = (2.0 * 5.0 / 6.0) * (3072.0 * 2.0 * (93.0 * 7168.0 + 92.0 * 10752.0 + 7168.0)) / 1e9;
-        std::printf("  PASS: BF16 M=3072 H=7168 (12x256 chunks, 4 slots) — 0-byte diff vs full-mesh! Traffic: %.1f GB -> %.1f GB/rank (3.0x cut)\n",
-                    full_mesh_gb, owner_gb);
+        std::printf("  PASS: BF16 M=3072 H=7168 (12x256 chunks, %u slots) — 0-byte diff vs full-mesh! Traffic: %.1f GB -> %.1f GB/rank (3.0x cut)\n",
+                    COMM_V5_PREFILL_SLOTS, full_mesh_gb, owner_gb);
     }
 
     // 5b. FP32 uneven remainder chunk C=500 ([84,84,83,83,83,83] rows), H=3584!
@@ -1370,7 +1370,7 @@ static void test_6rank_prefill_owner_reduce() {
                 CommV5DevMem m = kimi_comm_v5_sim_dev_mem(m1, r);
                 kimi_comm_v5_prefill_owner_reduce_only_f32(&m, (r == 0) ? d_bar[r] : nullptr, 1u, 1u, 1u, st1[r]);
                 for (uint32_t j = 0u; j < 3u; j++) {
-                    uint32_t sl = (2u + j) & 3u;
+                    uint32_t sl = (2u + j) & (COMM_V5_PREFILL_SLOTS - 1u);
                     kimi_comm_v5_prefill_bulk_ag_down_router_send(
                         &m, &dr16, dd[r] + size_t(j * CS_dr) * dcols[r], dc[r] + size_t(j * CS_dr) * 16u, dr_rc(j), sl, st1[r]);
                 }
@@ -1378,7 +1378,7 @@ static void test_6rank_prefill_owner_reduce() {
             for (int r = 0; r < 6; r++) {
                 CommV5DevMem m = kimi_comm_v5_sim_dev_mem(m1, r);
                 for (uint32_t j = 0u; j < 3u; j++) {
-                    uint32_t sl = (2u + j) & 3u;
+                    uint32_t sl = (2u + j) & (COMM_V5_PREFILL_SLOTS - 1u);
                     kimi_comm_v5_prefill_bulk_ag_down_router_wait(
                         &m, &dr16, dod[r] + size_t(j * CS_dr) * 3584u, nullptr, nullptr, nullptr, doi[r] + size_t(j * CS_dr) * 16u,
                         dr_rc(j), sl, st1[r]);
@@ -1487,10 +1487,124 @@ static void test_6rank_prefill_owner_reduce() {
                 CHECK_CUDA(cudaFree(d_gfp8[r])); CHECK_CUDA(cudaFree(d_gsc[r]));
             }
         }
+        // 5d-v: 8-Slot Concurrent Prefill Pipeline with rotating barrier slot
+        //       (Wave 0: slots 0..6 + bar 7 -> bar 0; Wave 1: slots 1..7 + bar 0; Wave 2: slots 1..7 reuse)
+        //       under 150us wire delay, validating ALL global slots 12..27 (incl. slot 7 gather = gslot 27 reuse)!
+        {
+            const uint32_t W7 = COMM_V5_PREFILL_SLOTS - 1u;  // 7 concurrent slots
+            const uint32_t CS = 64u, H = 512u;
+            const uint32_t M_tot = 3u * W7 * CS;             // 21 chunks = 1344 rows
+            std::vector<std::vector<uint16_t>> h_in(6, std::vector<uint16_t>(size_t(M_tot) * H));
+            std::vector<uint16_t> ref_out(size_t(M_tot) * H);
+            for (uint32_t r = 0; r < 6; r++) {
+                for (size_t i = 0; i < size_t(M_tot) * H; i++) {
+                    float sign = ((r + i) & 1u) ? 1.0f : -1.0f;
+                    h_in[r][i] = host_f32_to_bf16(sign * (0.04f * float(r + 1) + 0.001f * float(i % 53)));
+                }
+            }
+            for (size_t i = 0; i < size_t(M_tot) * H; i++) {
+                float acc = 0.0f;
+                for (uint32_t r = 0; r < 6; r++) acc += host_bf16_to_f32(h_in[r][i]);
+                ref_out[i] = host_f32_to_bf16(acc);
+            }
+            __nv_bfloat16 *d_in[6], *d_out[6];
+            float* d_bar[6];
+            for (int r = 0; r < 6; r++) {
+                CHECK_CUDA(cudaMalloc(&d_in[r], size_t(M_tot) * H * 2));
+                CHECK_CUDA(cudaMalloc(&d_out[r], size_t(M_tot) * H * 2));
+                CHECK_CUDA(cudaMalloc(&d_bar[r], 4));
+                CHECK_CUDA(cudaMemcpy(d_in[r], h_in[r].data(), size_t(M_tot) * H * 2, cudaMemcpyHostToDevice));
+                CHECK_CUDA(cudaMemset(d_out[r], 0, size_t(M_tot) * H * 2));
+                CHECK_CUDA(cudaMemset(d_bar[r], 0, 4));
+            }
+            auto run_wave = [&](uint32_t wave_idx, uint32_t slot_base) {
+                for (int r = 0; r < 6; r++) {
+                    CommV5DevMem m = kimi_comm_v5_sim_dev_mem(m1, r);
+                    for (uint32_t j = 0u; j < W7; j++) {
+                        uint32_t sl = (slot_base + j) & (COMM_V5_PREFILL_SLOTS - 1u);
+                        kimi_comm_v5_prefill_scatter_send_bf16(&m, d_in[r] + size_t((wave_idx * W7 + j) * CS) * H, CS, H, sl, st1[r]);
+                    }
+                }
+                for (int r = 0; r < 6; r++) {
+                    CommV5DevMem m = kimi_comm_v5_sim_dev_mem(m1, r);
+                    for (uint32_t j = 0u; j < W7; j++) {
+                        uint32_t sl = (slot_base + j) & (COMM_V5_PREFILL_SLOTS - 1u);
+                        kimi_comm_v5_prefill_owner_reduce_send_bf16(&m, nullptr, CS, H, sl, st1[r]);
+                    }
+                }
+                for (int r = 0; r < 6; r++) {
+                    CommV5DevMem m = kimi_comm_v5_sim_dev_mem(m1, r);
+                    for (uint32_t j = 0u; j < W7; j++) {
+                        uint32_t sl = (slot_base + j) & (COMM_V5_PREFILL_SLOTS - 1u);
+                        kimi_comm_v5_prefill_gather_wait_bf16(&m, d_out[r] + size_t((wave_idx * W7 + j) * CS) * H, CS, H, sl, st1[r]);
+                    }
+                }
+            };
+            auto run_bar = [&](uint32_t bar_slot) {
+                for (int r = 0; r < 6; r++) {
+                    CommV5DevMem m = kimi_comm_v5_sim_dev_mem(m1, r);
+                    kimi_comm_v5_prefill_scatter_send_f32(&m, d_bar[r], 1u, 1u, bar_slot, st1[r]);
+                }
+                for (int r = 0; r < 6; r++) {
+                    CommV5DevMem m = kimi_comm_v5_sim_dev_mem(m1, r);
+                    kimi_comm_v5_prefill_owner_reduce_only_f32(&m, (r == 0) ? d_bar[r] : nullptr, 1u, 1u, bar_slot, st1[r]);
+                }
+            };
+            // Wave 0 on slots 0..6 -> barrier on slot 7 (retires 0..6) -> barrier on slot 0 (retires slot 7)
+            run_wave(0u, 0u);
+            run_bar(W7);
+            run_bar(0u);
+            // Wave 1 on slots 1..7 (exercises slot 7 gather = gslot 27!) -> barrier on slot 0 (retires 1..7)
+            run_wave(1u, 1u);
+            run_bar(0u);
+            // Wave 2 on slots 1..7 (reuses slot 7 gather = gslot 27 under 150us wire delay!)
+            run_wave(2u, 1u);
+            for (int r = 0; r < 6; r++) CHECK_CUDA(cudaStreamSynchronize(st1[r]));
+            std::vector<uint16_t> got(size_t(M_tot) * H);
+            for (int r = 0; r < 6; r++) {
+                CHECK_TRUE(kimi_comm_v5_sim_get_error(m1, r) == COMM_V5_OK, "5d-v 8-slot pipeline error");
+                CHECK_CUDA(cudaMemcpy(got.data(), d_out[r], size_t(M_tot) * H * 2, cudaMemcpyDeviceToHost));
+                CHECK_TRUE(std::memcmp(got.data(), ref_out.data(), size_t(M_tot) * H * 2) == 0,
+                           "5d-v 8-slot concurrent pipeline mismatch!");
+                CHECK_CUDA(cudaFree(d_in[r])); CHECK_CUDA(cudaFree(d_out[r])); CHECK_CUDA(cudaFree(d_bar[r]));
+            }
+        }
         kimi_comm_v5_sim_set_delay_us(m1, 0);
         for (int r = 0; r < 6; r++) CHECK_CUDA(cudaStreamDestroy(st1[r]));
         kimi_comm_v5_sim_destroy(m1);
-        std::printf("  PASS: P1 #1/#2/#5 1MiB Prefill top_k=4 + 6-chunk COL_SCAT + 5-chunk AR->Bulk AG wrap + up_res/mxfp8 — 0-byte diff!\n");
+        std::printf("  PASS: P1 #1/#2/#5 1MiB Prefill top_k=4 + 6-chunk COL_SCAT + 5-chunk AR->Bulk AG wrap + up_res/mxfp8 + 8-slot pipeline — 0-byte diff!\n");
+    }
+
+    // 5e. Runtime KIMI_COMM_V5_PREFILL_PEER_MB sizing & clamping on real CX-7 MR (default 4 MiB, 4..16 MiB)
+    {
+        const char* orig = std::getenv("KIMI_COMM_V5_PREFILL_PEER_MB");
+        bool had_orig = (orig != nullptr);
+        char saved[64] = {};
+        if (had_orig) std::snprintf(saved, sizeof(saved), "%s", orig);
+
+        auto check_peer_mb = [](const char* env_val, uint32_t cfg_bytes, uint32_t expect_bytes, const char* label) {
+            if (env_val) setenv("KIMI_COMM_V5_PREFILL_PEER_MB", env_val, 1);
+            else         unsetenv("KIMI_COMM_V5_PREFILL_PEER_MB");
+            CommV5Config cfg{};
+            cfg.rank = 0; cfg.world_size = 2; cfg.dev0 = "rocep1s0f0"; cfg.dev1 = "roceP2p1s0f0";
+            cfg.gid_idx = 3; cfg.peers_csv = "loopback"; cfg.max_send_wr = 16; cfg.signal_interval = 1;
+            cfg.prefill_peer_bytes = cfg_bytes; cfg.timeout_ms = 2000;
+            cfg.proxy_cores[0] = -1; cfg.proxy_cores[1] = -1;
+            CommV5Handle* h = nullptr;
+            CHECK_TRUE(kimi_comm_v5_init(&cfg, &h) == COMM_V5_OK && h != nullptr, label);
+            CommV5DevMem dm = kimi_comm_v5_dev_mem(h);
+            CHECK_TRUE(dm.prefill_peer_bytes == expect_bytes, label);
+            kimi_comm_v5_shutdown(h);
+        };
+
+        check_peer_mb(nullptr, 0u,                           4u * 1024u * 1024u, "default 4 MiB (cfg=0)");
+        check_peer_mb("8",     COMM_V5_DEFAULT_PREFILL_PEER, 8u * 1024u * 1024u, "env=8 override default");
+        check_peer_mb("2",     0u,                           4u * 1024u * 1024u, "env=2 clamp to 4 MiB");
+        check_peer_mb("32",    0u,                          16u * 1024u * 1024u, "env=32 clamp to 16 MiB");
+
+        if (had_orig) setenv("KIMI_COMM_V5_PREFILL_PEER_MB", saved, 1);
+        else          unsetenv("KIMI_COMM_V5_PREFILL_PEER_MB");
+        std::printf("  PASS: 5e KIMI_COMM_V5_PREFILL_PEER_MB runtime MR sizing (default 4 MiB, override 8 MiB, clamp [4..16] MiB)!\n");
     }
 }
 

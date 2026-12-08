@@ -675,6 +675,179 @@ void pf2_selected_mla_kv_bulk_wait_kernel(
     pf2_finish_phase_idle(mem, pslot, gslot_ga, tid);
 }
 
+// 1-Stage Bulk Sharded Prefix KV+DSA AllGather for >64K..80K (65537 <= prefix_len <= 81920,
+// op_tag = 0x5Eu with_dsa / 0x5Fu mla_only; strictly CPU-proxy COMM_V5_OP_ALLGATHER_BULK!).
+__global__ __launch_bounds__(256, 2)
+void pf2_sharded_prefix_kv_dsa_bulk_send_kernel(
+    CommV5DevMem mem,
+    const __nv_bfloat16* __restrict__ mla_layer_base,
+    uint64_t mla_page_stride_elems,
+    const __nv_bfloat16* __restrict__ dsa_layer_base_opt,
+    uint64_t dsa_page_stride_elems,
+    uint32_t max_local_pages,
+    const uint32_t* __restrict__ seq_gpages_dev,
+    const uint32_t* __restrict__ rank_lps_dev,
+    const uint32_t* __restrict__ rank_own_cnts_dev,
+    uint32_t max_own_stride,
+    uint32_t prefix_len,
+    uint32_t page_off,
+    uint32_t page_cap,
+    uint32_t pslot)
+{
+    if (mem.loopback_mode != 0u || prefix_len == 0u || prefix_len > (SH_BULK_LP_STRIDE_CAP << 8u) ||
+        page_off > 0xFFFFu || page_cap == 0u || page_cap > 0xFFFFu ||
+        max_own_stride == 0u || pslot >= COMM_V5_PREFILL_SLOTS ||
+        !mla_layer_base || !seq_gpages_dev || !rank_lps_dev || !rank_own_cnts_dev ||
+        ((reinterpret_cast<uintptr_t>(mla_layer_base) & 15u) != 0u) ||
+        ((mla_page_stride_elems & 7ull) != 0ull) ||
+        (dsa_layer_base_opt != nullptr &&
+         (((reinterpret_cast<uintptr_t>(dsa_layer_base_opt) & 15u) != 0u) ||
+          ((dsa_page_stride_elems & 7ull) != 0ull)))) {
+        if (blockIdx.x == 0u && threadIdx.x == 0u) kimi_comm_v5::set_gpu_err(mem, COMM_V5_ERR_INVALID_ARG);
+        return;
+    }
+    const bool     with_dsa   = (dsa_layer_base_opt != nullptr);
+    const uint32_t tok_bytes  = with_dsa ? 1408u : 1152u;
+    const uint64_t page_bytes = 256ull * uint64_t(tok_bytes);
+    if (uint64_t(page_cap) * page_bytes > uint64_t(mem.prefill_peer_bytes)) {
+        if (blockIdx.x == 0u && threadIdx.x == 0u) kimi_comm_v5::set_gpu_err(mem, COMM_V5_ERR_GPU_OVERFLOW);
+        return;
+    }
+
+    uint64_t target_gen = 0ull;
+    if (!pf2_claim_and_gate_send(mem, pslot, target_gen)) return;
+
+    const uint32_t tid      = threadIdx.x;
+    const uint32_t sub      = tid >> 7u;
+    const uint32_t ltid     = tid & 127u;
+    const uint32_t my_tot   = rank_own_cnts_dev[mem.rank];
+    const uint32_t my_cnt   = (my_tot > page_off) ? min(page_cap, my_tot - page_off) : 0u;
+    const uint32_t* my_lps  = rank_lps_dev + uint64_t(mem.rank) * max_own_stride;
+    uint8_t* my_buf         = mem.prefill_send +
+        (uint64_t(pslot) * COMM_V5_MAX_RANKS + mem.rank) * mem.prefill_peer_bytes;
+
+    uint32_t my_toks = 0u;
+    if (my_cnt > 0u) {
+        const uint32_t last_lp  = my_lps[page_off + my_cnt - 1u];
+        const uint32_t base_pos = last_lp << 8u;
+        const uint32_t last_rem = (prefix_len > base_pos) ? min(256u, prefix_len - base_pos) : 0u;
+        my_toks = (my_cnt - 1u) * 256u + last_rem;
+    }
+
+    for (uint32_t t = (blockIdx.x << 1u) + sub; t < my_toks; t += (gridDim.x << 1u)) {
+        const uint32_t j       = t >> 8u;
+        const uint32_t off     = t & 255u;
+        const uint32_t lp      = my_lps[page_off + j];
+        const uint32_t gp      = seq_gpages_dev[lp];
+        const uint32_t local_p = gp / mem.ranks;
+        if (gp != 0xFFFFFFFFu && local_p < max_local_pages) {
+            uint8_t* dst = my_buf + uint64_t(t) * tok_bytes;
+            if (ltid < 72u) {
+                const uint4* src = reinterpret_cast<const uint4*>(
+                    mla_layer_base + uint64_t(local_p) * mla_page_stride_elems + uint64_t(off) * 576ull);
+                reinterpret_cast<uint4*>(dst)[ltid] = src[ltid];
+            } else if (with_dsa && ltid < 88u) {
+                const uint32_t di = ltid - 72u;
+                const uint4* src = reinterpret_cast<const uint4*>(
+                    dsa_layer_base_opt + uint64_t(local_p) * dsa_page_stride_elems + uint64_t(off) * 128ull);
+                reinterpret_cast<uint4*>(dst + 1152u)[di] = src[di];
+            }
+        }
+    }
+    __syncthreads();
+
+    const uint32_t gslot_ga  = COMM_V5_DECODE_GSLOTS + pslot * 2u + 1u;
+    const uint32_t num_lp    = (prefix_len + 255u) >> 8u;
+    const uint32_t slice_key = (page_off << 16u) | (page_cap & 0xFFFFu);
+    const uint32_t op_tag    = with_dsa ? 0x5Eu : 0x5Fu;
+    const uint64_t ga_tag    = pf2_make_layout_tag(op_tag, prefix_len, slice_key, tok_bytes);
+    pf2_publish_ag_bulk_last_cta(
+        mem, pslot, gslot_ga, num_lp, prefix_len, slice_key,
+        my_toks * tok_bytes, prefix_len, slice_key, ga_tag, target_gen);
+}
+
+__global__ __launch_bounds__(256, 2)
+void pf2_sharded_prefix_kv_dsa_bulk_wait_kernel(
+    CommV5DevMem mem,
+    const uint32_t* __restrict__ rank_lps_dev,
+    const uint32_t* __restrict__ rank_own_cnts_dev,
+    uint32_t max_own_stride,
+    uint32_t prefix_len,
+    uint32_t page_off,
+    uint32_t page_cap,
+    __nv_bfloat16* __restrict__ out_mla_contig,
+    __nv_bfloat16* __restrict__ out_dsa_contig_opt,
+    uint32_t pslot)
+{
+    if (mem.loopback_mode != 0u || prefix_len == 0u || prefix_len > (SH_BULK_LP_STRIDE_CAP << 8u) ||
+        page_off > 0xFFFFu || page_cap == 0u || page_cap > 0xFFFFu ||
+        max_own_stride == 0u || pslot >= COMM_V5_PREFILL_SLOTS ||
+        !rank_lps_dev || !rank_own_cnts_dev || !out_mla_contig ||
+        ((reinterpret_cast<uintptr_t>(out_mla_contig) & 15u) != 0u) ||
+        (out_dsa_contig_opt != nullptr && ((reinterpret_cast<uintptr_t>(out_dsa_contig_opt) & 15u) != 0u))) {
+        if (blockIdx.x == 0u && threadIdx.x == 0u) kimi_comm_v5::set_gpu_err(mem, COMM_V5_ERR_INVALID_ARG);
+        return;
+    }
+    const bool     with_dsa  = (out_dsa_contig_opt != nullptr);
+    const uint32_t tok_bytes = with_dsa ? 1408u : 1152u;
+    if (uint64_t(page_cap) * 256ull * uint64_t(tok_bytes) > uint64_t(mem.prefill_peer_bytes)) {
+        if (blockIdx.x == 0u && threadIdx.x == 0u) kimi_comm_v5::set_gpu_err(mem, COMM_V5_ERR_GPU_OVERFLOW);
+        return;
+    }
+    const uint32_t num_lp    = (prefix_len + 255u) >> 8u;
+    const uint32_t slice_key = (page_off << 16u) | (page_cap & 0xFFFFu);
+    if (!pf2_claim_phase(mem, pslot, PF2_PHASE_GATHER_SENT, PF2_PHASE_GA_CLAIM, num_lp, prefix_len, slice_key)) {
+        return;
+    }
+
+    const uint32_t gslot_ga   = COMM_V5_DECODE_GSLOTS + pslot * 2u + 1u;
+    const uint64_t gather_seq = mem.ctl->prefill_pending_seq[pslot];
+    const uint32_t op_tag     = with_dsa ? 0x5Eu : 0x5Fu;
+    const uint64_t ga_tag     = pf2_make_layout_tag(op_tag, prefix_len, slice_key, tok_bytes);
+    if (!kimi_comm_v5::multi_cta_wait_peers(mem, gslot_ga, gather_seq, ga_tag, mem.active_rails, nullptr, 0u)) {
+        return;
+    }
+
+    const uint32_t tid    = threadIdx.x;
+    const uint32_t sub    = tid >> 7u;
+    const uint32_t ltid   = tid & 127u;
+    const uint8_t* self_p = mem.prefill_send +
+        (uint64_t(pslot) * COMM_V5_MAX_RANKS + mem.rank) * mem.prefill_peer_bytes;
+
+    for (uint32_t owner = 0u; owner < mem.ranks; owner++) {
+        const uint32_t own_tot = rank_own_cnts_dev[owner];
+        const uint32_t cnt     = (own_tot > page_off) ? min(page_cap, own_tot - page_off) : 0u;
+        if (cnt == 0u) continue;
+        const uint32_t* own_lps = rank_lps_dev + uint64_t(owner) * max_own_stride;
+        const uint32_t last_lp  = own_lps[page_off + cnt - 1u];
+        const uint32_t base_pos = last_lp << 8u;
+        const uint32_t last_rem = (prefix_len > base_pos) ? min(256u, prefix_len - base_pos) : 0u;
+        const uint32_t own_toks = (cnt - 1u) * 256u + last_rem;
+        const uint8_t* src_slice = (owner == mem.rank)
+            ? self_p
+            : (mem.prefill_recv + (uint64_t(pslot * 2u + 1u) * COMM_V5_MAX_RANKS + owner) * mem.prefill_peer_bytes);
+
+        for (uint32_t t = (blockIdx.x << 1u) + sub; t < own_toks; t += (gridDim.x << 1u)) {
+            const uint32_t j   = t >> 8u;
+            const uint32_t off = t & 255u;
+            const uint32_t lp  = own_lps[page_off + j];
+            const uint32_t pos = (lp << 8u) + off;
+            if (pos < prefix_len) {
+                const uint8_t* src = src_slice + uint64_t(t) * tok_bytes;
+                if (ltid < 72u) {
+                    reinterpret_cast<uint4*>(out_mla_contig + uint64_t(pos) * 576ull)[ltid] =
+                        reinterpret_cast<const uint4*>(src)[ltid];
+                } else if (with_dsa && ltid < 88u) {
+                    const uint32_t di = ltid - 72u;
+                    reinterpret_cast<uint4*>(out_dsa_contig_opt + uint64_t(pos) * 128ull)[di] =
+                        reinterpret_cast<const uint4*>(src + 1152u)[di];
+                }
+            }
+        }
+    }
+    pf2_finish_phase_idle(mem, pslot, gslot_ga, tid);
+}
+
 static inline CommV5ColSliceDesc make_tp6_col_slice_desc(uint32_t world_size) {
     CommV5ColSliceDesc d{};
     uint32_t off = 0u;
@@ -826,7 +999,7 @@ bool PrefillV7Workspace::alloc(const PrefillV7Config& c) {
                               + size_t(kimi_v7::SHK2_BATCH_TILES) * kimi_v7::SHK2_BM * KIMI_SHARED_FFN_TP6 * 4ull
                               + size_t(kimi_v7::SHK2_BATCH_TILES) * (KIMI_SHARED_FFN_TP6 / 128u) * 4096ull * 4ull
                               + shk2_w_stg;
-    uint32_t req_sh_tmp = cfg.sharded_kv_bulk_tmp ? std::min<uint32_t>(cfg.max_kv_len, 65536u) : 0u;
+    uint32_t req_sh_tmp = cfg.sharded_kv_bulk_tmp ? std::min<uint32_t>(cfg.max_kv_len, 81920u) : 0u;
     auto calc_sh_tmp_bytes = [](uint32_t cap) -> size_t {
         if (cap == 0u) return 0ull;
         return size_t(cap) * (576ull + KIMI_IDX_DIM) * sizeof(__nv_bfloat16)
@@ -898,6 +1071,8 @@ bool PrefillV7Workspace::alloc(const PrefillV7Config& c) {
             cfg.dsa_wave_pages = std::max<uint32_t>(20u, cfg.dsa_wave_pages / 2u);
         } else if (cfg.dsa_slab_m > 64u) {
             cfg.dsa_slab_m = std::max<uint32_t>(64u, ((cfg.dsa_slab_m / 2u) / 64u) * 64u);
+        } else if (req_sh_tmp > 65536u) {
+            req_sh_tmp = 65536u;
         } else if (req_sh_tmp > 0u) {
             req_sh_tmp = (req_sh_tmp > 4096u) ? ((req_sh_tmp / 2u) & ~255u) : 0u;
         } else {
@@ -1361,6 +1536,7 @@ KimiFastStatus exec_prefill_chunk_v7(
     const bool opt_sp_bf16_only    = seq_sp && pf_env_flag("KIMI_PF_V7_SP_BF16_ONLY", false);
     const bool opt_up_a2a_f32_fuse = seq_sp && pf_env_flag("KIMI_PF_V7_UP_A2A_F32_FUSE", false);
     const bool opt_sharded_2stage  = pf_env_flag("KIMI_FAST_SHARDED_PF_2STAGE", true);
+    const bool opt_l1_direct       = pf_env_flag("KIMI_PF_V7_L1_DIRECT", false);
 
     // Pre-fetch this rank's owned page count & last logical page ONCE per chunk for >64K 2-stage path!
     uint32_t h_2stage_my_pages   = 0u;
@@ -1516,9 +1692,14 @@ KimiFastStatus exec_prefill_chunk_v7(
         return std::max<uint32_t>(1u, std::min<uint32_t>(soft_cap, peer_b / std::max<uint32_t>(1u, max_peer_row_bytes)));
     };
 
+    static_assert(COMM_V5_PREFILL_SLOTS >= 2u && COMM_V5_PREFILL_SLOTS <= 31u &&
+                  ((COMM_V5_PREFILL_SLOTS & (COMM_V5_PREFILL_SLOTS - 1u)) == 0u),
+                  "COMM_V5_PREFILL_SLOTS must be a power of 2 in [2, 31]");
+    constexpr uint32_t PF_SLOT_MASK = COMM_V5_PREFILL_SLOTS - 1u;
+    constexpr uint32_t PF_W_MAX     = COMM_V5_PREFILL_SLOTS - 1u;  // always keeps >= 1 clean slot!
     uint32_t pf_slot_cur  = 0u;
-    uint32_t sc_live_mask = 0u;  // 4-bit mask of phase-0 slots possibly still read by lagging peers (invariant: popcount <= 3)
-    uint32_t ga_live_mask = 0u;  // 4-bit mask of phase-1 (gather/AG) slots possibly still read by lagging peers (invariant: popcount <= 3)
+    uint32_t sc_live_mask = 0u;  // COMM_V5_PREFILL_SLOTS-bit mask of phase-0 slots possibly still read by lagging peers (popcount <= PF_W_MAX)
+    uint32_t ga_live_mask = 0u;  // COMM_V5_PREFILL_SLOTS-bit mask of phase-1 slots possibly still read by lagging peers (popcount <= PF_W_MAX)
 
     auto mask_of_slots = [&](const uint32_t* arr, uint32_t cnt) -> uint32_t {
         uint32_t m = 0u;
@@ -1529,7 +1710,7 @@ KimiFastStatus exec_prefill_chunk_v7(
     auto collect_clean_slots = [&](uint32_t forbid_mask, uint32_t want, uint32_t* out_slots) -> uint32_t {
         uint32_t got = 0u;
         for (uint32_t off = 0u; off < COMM_V5_PREFILL_SLOTS && got < want; off++) {
-            uint32_t cand = (pf_slot_cur + off) & 3u;
+            uint32_t cand = (pf_slot_cur + off) & PF_SLOT_MASK;
             if ((forbid_mask & (1u << cand)) == 0u) {
                 out_slots[got++] = cand;
             }
@@ -1537,7 +1718,7 @@ KimiFastStatus exec_prefill_chunk_v7(
         return got;
     };
 
-    // Full 6-rank scatter barrier using a guaranteed-clean phase-0 slot (popcount(sc_live_mask) <= 3).
+    // Full 6-rank scatter barrier using a guaranteed-clean phase-0 slot (popcount(sc_live_mask) <= PF_W_MAX).
     // Once all 6 peers complete owner_reduce_only(sb), all prior phase-0 and phase-1 reads are retired.
     auto fire_pf_barrier = [&](cudaStream_t cst) {
         uint32_t sb = 0u;
@@ -1547,14 +1728,14 @@ KimiFastStatus exec_prefill_chunk_v7(
             args.comm_mem, (args.comm_mem->rank == 0u) ? ws.d_fb_amax_val : nullptr, 1u, 1u, sb, cst);
         sc_live_mask = (1u << sb);
         ga_live_mask = 0u;
-        pf_slot_cur  = (sb + 1u) & 3u;
+        pf_slot_cur  = (sb + 1u) & PF_SLOT_MASK;
     };
 
-    // Sliding-window pipelined prefill AllReduce (BF16), W_win <= 3 guarantees >= 1 clean slot always
+    // Sliding-window pipelined prefill AllReduce (BF16), W_win <= PF_W_MAX guarantees >= 1 clean slot always
     auto comm_pf_ar_bf16 = [&](const __nv_bfloat16* in_p, __nv_bfloat16* out_p,
                                uint32_t rows, uint32_t cols, cudaStream_t cst) {
         const uint32_t cs       = max_owner_chunk_rows(cols * 2u, 2304u);
-        constexpr uint32_t W_MAX = 3u;
+        constexpr uint32_t W_MAX = PF_W_MAX;
         const uint32_t n_chunks = (rows + cs - 1u) / cs;
         const uint32_t w0       = std::min<uint32_t>(W_MAX, n_chunks);
         uint32_t sl_arr[W_MAX]  = {};
@@ -1588,14 +1769,14 @@ KimiFastStatus exec_prefill_chunk_v7(
         }
         sc_live_mask = 0u;
         ga_live_mask = mask_of_slots(sl_arr, w0);
-        pf_slot_cur  = (sl_arr[(n_chunks <= w0) ? (n_chunks - 1u) : ((n_chunks - 1u) % w0)] + 1u) & 3u;
+        pf_slot_cur  = (sl_arr[(n_chunks <= w0) ? (n_chunks - 1u) : ((n_chunks - 1u) % w0)] + 1u) & PF_SLOT_MASK;
     };
 
     // Sliding-window pipelined prefill AllReduce (FP32)
     auto comm_pf_ar_f32 = [&](const float* in_p, float* out_p,
                               uint32_t rows, uint32_t cols, cudaStream_t cst) {
         const uint32_t cs        = max_owner_chunk_rows(cols * 4u, 768u);
-        constexpr uint32_t W_MAX = 3u;
+        constexpr uint32_t W_MAX = PF_W_MAX;
         const uint32_t n_chunks  = (rows + cs - 1u) / cs;
         const uint32_t w0        = std::min<uint32_t>(W_MAX, n_chunks);
         uint32_t sl_arr[W_MAX]   = {};
@@ -1629,11 +1810,11 @@ KimiFastStatus exec_prefill_chunk_v7(
         }
         sc_live_mask = 0u;
         ga_live_mask = mask_of_slots(sl_arr, w0);
-        pf_slot_cur  = (sl_arr[(n_chunks <= w0) ? (n_chunks - 1u) : ((n_chunks - 1u) % w0)] + 1u) & 3u;
+        pf_slot_cur  = (sl_arr[(n_chunks <= w0) ? (n_chunks - 1u) : ((n_chunks - 1u) % w0)] + 1u) & PF_SLOT_MASK;
     };
 
     // High-throughput Bulk down_proj + Router AG: starts immediately on available clean phase-1 slots
-    // (>= 1 guaranteed by popcount(ga_live_mask) <= 3); completion of wait proves all prior slots dead!
+    // (>= 1 guaranteed by popcount(ga_live_mask) <= PF_W_MAX); completion of wait proves all prior slots dead!
     auto comm_dr_ag_rows = [&](uint32_t rows, uint32_t down_cols_me, cudaStream_t cst) {
         if (opt_bulk_ag) {
             uint32_t max_d_rb = 0u;
@@ -1643,7 +1824,7 @@ KimiFastStatus exec_prefill_chunk_v7(
                 if (db > max_d_rb) max_d_rb = db;
             }
             const uint32_t cs       = max_full_chunk_rows(max_d_rb, 2048u);
-            constexpr uint32_t W_MAX = 3u;
+            constexpr uint32_t W_MAX = PF_W_MAX;
             const uint32_t n_chunks = (rows + cs - 1u) / cs;
             uint32_t c_idx = 0u;
             while (c_idx < n_chunks) {
@@ -1676,7 +1857,7 @@ KimiFastStatus exec_prefill_chunk_v7(
                 }
                 sc_live_mask = 0u;
                 ga_live_mask = mask_of_slots(sl_arr, w);
-                pf_slot_cur  = (sl_arr[w - 1u] + 1u) & 3u;
+                pf_slot_cur  = (sl_arr[w - 1u] + 1u) & PF_SLOT_MASK;
                 c_idx += w;
             }
         } else {
@@ -1705,11 +1886,11 @@ KimiFastStatus exec_prefill_chunk_v7(
         }
     };
 
-    auto popcount4 = [](uint32_t m) -> uint32_t {
-        return (m & 1u) + ((m >> 1u) & 1u) + ((m >> 2u) & 1u) + ((m >> 3u) & 1u);
+    auto popcount_slots = [](uint32_t m) -> uint32_t {
+        return static_cast<uint32_t>(__builtin_popcount(m & ((1u << COMM_V5_PREFILL_SLOTS) - 1u)));
     };
 
-    // Breakthrough A (Shared 7168 cols): always keep popcount(sc_live_mask) <= 3 so >= 1 clean slot remains!
+    // Breakthrough A (Shared 7168 cols): always keep popcount(sc_live_mask) <= PF_W_MAX so >= 1 clean slot remains!
     auto comm_shared_col_reduce = [&](const float* in_sh_f32, float* out_owner_sh,
                                       uint32_t rows, cudaStream_t cst) {
         uint32_t max_c = 0u;
@@ -1717,16 +1898,16 @@ KimiFastStatus exec_prefill_chunk_v7(
             if (col_desc.col_cnts[r] > max_c) max_c = col_desc.col_cnts[r];
         }
         const uint32_t cs       = max_full_chunk_rows(max_c * 4u, 832u);
-        constexpr uint32_t W_SC = 3u;
+        constexpr uint32_t W_SC = PF_W_MAX;
         const uint32_t n_chunks = (rows + cs - 1u) / cs;
         uint32_t c_idx = 0u;
         while (c_idx < n_chunks) {
-            uint32_t live_cnt = popcount4(sc_live_mask);
+            uint32_t live_cnt = popcount_slots(sc_live_mask);
             uint32_t w = std::min<uint32_t>(W_SC, n_chunks - c_idx);
-            if (live_cnt + w > 3u) {
+            if (live_cnt + w > PF_W_MAX) {
                 fire_pf_barrier(cst);
-                live_cnt = popcount4(sc_live_mask);  // == 1u
-                w = std::min<uint32_t>(3u - live_cnt, n_chunks - c_idx);
+                live_cnt = popcount_slots(sc_live_mask);  // == 1u
+                w = std::min<uint32_t>(PF_W_MAX - live_cnt, n_chunks - c_idx);
             }
             uint32_t sl_arr[W_SC] = {};
             (void)collect_clean_slots(sc_live_mask, w, sl_arr);
@@ -1747,19 +1928,19 @@ KimiFastStatus exec_prefill_chunk_v7(
             sc_live_mask |= mask_of_slots(sl_arr, w);
             // All 6 ranks executed col_scatter after any prior phase-1 waits, so col_owner_reduce proves phase-1 dead.
             ga_live_mask  = 0u;
-            pf_slot_cur   = (sl_arr[w - 1u] + 1u) & 3u;
+            pf_slot_cur   = (sl_arr[w - 1u] + 1u) & PF_SLOT_MASK;
             c_idx += w;
         }
     };
 
-    // Breakthrough B (Routed 3584 cols): 1536-row chunks -> 3 chunks in ONE single batch & 1 routed_norm_quant!
+    // Breakthrough B (Routed 3584 cols): 1536-row chunks pipelined across PF_W_MAX slots!
     auto comm_routed_norm_mxfp8 = [&](const float* in_f32, uint8_t* out_fp8, uint8_t* out_sc,
                                       uint32_t rows, float* rt_buf, uint8_t* fp8_buf, uint8_t* sc_buf,
                                       uint32_t rt_max_orows, const __nv_bfloat16* norm_w, cudaStream_t cst) {
         const uint32_t rk       = args.comm_mem->ranks;
         const uint32_t me       = args.comm_mem->rank;
         const uint32_t cs       = max_owner_chunk_rows(KIMI_ROUTED_HIDDEN * 4u, 1536u);
-        constexpr uint32_t W_MAX = 3u;
+        constexpr uint32_t W_MAX = PF_W_MAX;
         const uint32_t n_chunks = (rows + cs - 1u) / cs;
 
         uint32_t c_idx = 0u;
@@ -1817,7 +1998,7 @@ KimiFastStatus exec_prefill_chunk_v7(
             }
             sc_live_mask = 0u;
             ga_live_mask = mask_of_slots(sl_arr, w_cnt);
-            pf_slot_cur  = (sl_arr[w_cnt - 1u] + 1u) & 3u;
+            pf_slot_cur  = (sl_arr[w_cnt - 1u] + 1u) & PF_SLOT_MASK;
         }
     };
 
@@ -1831,7 +2012,7 @@ KimiFastStatus exec_prefill_chunk_v7(
                 if (col_desc.col_cnts[r] > max_c) max_c = col_desc.col_cnts[r];
             }
             const uint32_t cs       = max_full_chunk_rows(max_c * 2u, 2304u);
-            constexpr uint32_t W_MAX = 3u;
+            constexpr uint32_t W_MAX = PF_W_MAX;
             const uint32_t n_chunks = (rows + cs - 1u) / cs;
             uint32_t c_idx = 0u;
             while (c_idx < n_chunks) {
@@ -1862,7 +2043,7 @@ KimiFastStatus exec_prefill_chunk_v7(
                 }
                 sc_live_mask = 0u;
                 ga_live_mask = mask_of_slots(sl_arr, w);
-                pf_slot_cur  = (sl_arr[w - 1u] + 1u) & 3u;
+                pf_slot_cur  = (sl_arr[w - 1u] + 1u) & PF_SLOT_MASK;
                 c_idx += w;
             }
         } else {
@@ -1882,16 +2063,16 @@ KimiFastStatus exec_prefill_chunk_v7(
     auto comm_sp_rs_add_bf16 = [&](const __nv_bfloat16* in_p, __nv_bfloat16* dst_prefix_sp,
                                    uint32_t rows, uint32_t cols, cudaStream_t cst) {
         const uint32_t sc_cap   = max_full_chunk_rows(cols * 2u, max_orows);
-        constexpr uint32_t W_SC = 3u;
+        constexpr uint32_t W_SC = PF_W_MAX;
         const uint32_t n_waves  = (max_orows + sc_cap - 1u) / sc_cap;
         uint32_t w_idx = 0u;
         while (w_idx < n_waves) {
-            uint32_t live_cnt = popcount4(sc_live_mask);
+            uint32_t live_cnt = popcount_slots(sc_live_mask);
             uint32_t w = std::min<uint32_t>(W_SC, n_waves - w_idx);
-            if (live_cnt + w > 3u) {
+            if (live_cnt + w > PF_W_MAX) {
                 fire_pf_barrier(cst);
-                live_cnt = popcount4(sc_live_mask);
-                w = std::min<uint32_t>(3u - live_cnt, n_waves - w_idx);
+                live_cnt = popcount_slots(sc_live_mask);
+                w = std::min<uint32_t>(PF_W_MAX - live_cnt, n_waves - w_idx);
             }
             uint32_t sl_arr[W_SC] = {};
             (void)collect_clean_slots(sc_live_mask, w, sl_arr);
@@ -1905,7 +2086,7 @@ KimiFastStatus exec_prefill_chunk_v7(
             }
             sc_live_mask |= mask_of_slots(sl_arr, w);
             ga_live_mask  = 0u;
-            pf_slot_cur   = (sl_arr[w - 1u] + 1u) & 3u;
+            pf_slot_cur   = (sl_arr[w - 1u] + 1u) & PF_SLOT_MASK;
             w_idx += w;
         }
     };
@@ -1914,7 +2095,7 @@ KimiFastStatus exec_prefill_chunk_v7(
                                 uint8_t* out_fp8, uint8_t* out_sc,
                                 uint32_t rows, uint32_t cols, cudaStream_t cst) {
         const uint32_t sc_cap    = max_full_chunk_rows(cols + (cols >> 5u), max_orows);
-        constexpr uint32_t W_MAX = 3u;
+        constexpr uint32_t W_MAX = PF_W_MAX;
         const uint32_t n_waves   = (max_orows + sc_cap - 1u) / sc_cap;
         uint32_t w_idx = 0u;
         while (w_idx < n_waves) {
@@ -1935,7 +2116,7 @@ KimiFastStatus exec_prefill_chunk_v7(
             }
             sc_live_mask = 0u;
             ga_live_mask = mask_of_slots(sl_arr, w);
-            pf_slot_cur  = (sl_arr[w - 1u] + 1u) & 3u;
+            pf_slot_cur  = (sl_arr[w - 1u] + 1u) & PF_SLOT_MASK;
             w_idx += w;
         }
     };
@@ -1949,7 +2130,7 @@ KimiFastStatus exec_prefill_chunk_v7(
         const bool rx_quant      = (!wire_mxfp8 && out_fp8_opt != nullptr && out_sc_opt != nullptr);
         const uint32_t row_b     = cols * 2u + (wire_mxfp8 ? (cols + (cols >> 5u)) : 0u);
         const uint32_t sc_cap    = max_full_chunk_rows(row_b, max_orows);
-        constexpr uint32_t W_MAX = 3u;
+        constexpr uint32_t W_MAX = PF_W_MAX;
         const uint32_t n_waves   = (max_orows + sc_cap - 1u) / sc_cap;
         uint32_t w_idx = 0u;
         while (w_idx < n_waves) {
@@ -1980,7 +2161,7 @@ KimiFastStatus exec_prefill_chunk_v7(
             }
             sc_live_mask = 0u;
             ga_live_mask = mask_of_slots(sl_arr, w);
-            pf_slot_cur  = (sl_arr[w - 1u] + 1u) & 3u;
+            pf_slot_cur  = (sl_arr[w - 1u] + 1u) & PF_SLOT_MASK;
             w_idx += w;
         }
     };
@@ -1997,7 +2178,7 @@ KimiFastStatus exec_prefill_chunk_v7(
         kimi_comm_v5_prefill_sp_bcast_mxfp8_row_wait(args.comm_mem, out_fp8, out_sc, cols, src_rank, sl, cst);
         sc_live_mask = 0u;
         ga_live_mask = (1u << sl);
-        pf_slot_cur  = (sl + 1u) & 3u;
+        pf_slot_cur  = (sl + 1u) & PF_SLOT_MASK;
     };
 
     auto comm_sp_up_a2a_residual = [&](uint32_t rows, __nv_bfloat16* dst_prefix_sp,
@@ -2009,16 +2190,16 @@ KimiFastStatus exec_prefill_chunk_v7(
         const bool use_f32_fuse = (owner_sh_f32_opt != nullptr) && opt_up_a2a_f32_fuse;
         const uint32_t bpc      = owner_sh_f32_opt ? (use_f32_fuse ? 4u : 6u) : 2u;
         const uint32_t sc_cap   = max_full_chunk_rows(max_c * bpc, max_orows);
-        constexpr uint32_t W_SC = 3u;
+        constexpr uint32_t W_SC = PF_W_MAX;
         const uint32_t n_waves  = (max_orows + sc_cap - 1u) / sc_cap;
         uint32_t w_idx = 0u;
         while (w_idx < n_waves) {
-            uint32_t live_cnt = popcount4(sc_live_mask);
+            uint32_t live_cnt = popcount_slots(sc_live_mask);
             uint32_t w = std::min<uint32_t>(W_SC, n_waves - w_idx);
-            if (live_cnt + w > 3u) {
+            if (live_cnt + w > PF_W_MAX) {
                 fire_pf_barrier(cst);
-                live_cnt = popcount4(sc_live_mask);
-                w = std::min<uint32_t>(3u - live_cnt, n_waves - w_idx);
+                live_cnt = popcount_slots(sc_live_mask);
+                w = std::min<uint32_t>(PF_W_MAX - live_cnt, n_waves - w_idx);
             }
             uint32_t sl_arr[W_SC] = {};
             (void)collect_clean_slots(sc_live_mask, w, sl_arr);
@@ -2046,7 +2227,7 @@ KimiFastStatus exec_prefill_chunk_v7(
             }
             sc_live_mask |= mask_of_slots(sl_arr, w);
             ga_live_mask  = 0u;
-            pf_slot_cur   = (sl_arr[w - 1u] + 1u) & 3u;
+            pf_slot_cur   = (sl_arr[w - 1u] + 1u) & PF_SLOT_MASK;
             w_idx += w;
         }
     };
@@ -2060,7 +2241,7 @@ KimiFastStatus exec_prefill_chunk_v7(
         const bool with_dsa      = (dsa_base_opt != nullptr && out_dsa_opt != nullptr);
         const uint32_t tok_bytes = with_dsa ? 1408u : 1152u;
         const uint32_t page_cap  = std::max<uint32_t>(1u, args.comm_mem->prefill_peer_bytes / (256u * tok_bytes));
-        constexpr uint32_t W_MAX = 3u;
+        constexpr uint32_t W_MAX = PF_W_MAX;
         const uint32_t n_waves   = (sb.max_own_pages + page_cap - 1u) / page_cap;
         uint32_t w_idx = 0u;
         while (w_idx < n_waves) {
@@ -2072,22 +2253,40 @@ KimiFastStatus exec_prefill_chunk_v7(
                 w = collect_clean_slots(ga_live_mask, want, sl_arr);
             }
             for (uint32_t j = 0u; j < w; j++) {
-                kimi_comm_v5_sharded_prefix_kv_dsa_bulk_send(
-                    args.comm_mem, mla_base, mla_stride,
-                    with_dsa ? dsa_base_opt : nullptr, dsa_stride,
-                    sb.max_local_pages, sb.seq_gpages_dev,
-                    sb.rank_lps_dev, sb.rank_own_cnts_dev, sb.max_own_stride,
-                    prefix_len, (w_idx + j) * page_cap, page_cap, sl_arr[j], cst);
+                if (prefix_len <= 65536u) {
+                    kimi_comm_v5_sharded_prefix_kv_dsa_bulk_send(
+                        args.comm_mem, mla_base, mla_stride,
+                        with_dsa ? dsa_base_opt : nullptr, dsa_stride,
+                        sb.max_local_pages, sb.seq_gpages_dev,
+                        sb.rank_lps_dev, sb.rank_own_cnts_dev, sb.max_own_stride,
+                        prefix_len, (w_idx + j) * page_cap, page_cap, sl_arr[j], cst);
+                } else {
+                    const uint32_t g = pf2_grid(args.comm_mem, uint64_t(page_cap) * 128ull);
+                    pf2_sharded_prefix_kv_dsa_bulk_send_kernel<<<g, 256, 0, cst>>>(
+                        *args.comm_mem, mla_base, mla_stride,
+                        with_dsa ? dsa_base_opt : nullptr, dsa_stride,
+                        sb.max_local_pages, sb.seq_gpages_dev,
+                        sb.rank_lps_dev, sb.rank_own_cnts_dev, sb.max_own_stride,
+                        prefix_len, (w_idx + j) * page_cap, page_cap, sl_arr[j]);
+                }
             }
             for (uint32_t j = 0u; j < w; j++) {
-                kimi_comm_v5_sharded_prefix_kv_dsa_bulk_wait(
-                    args.comm_mem, sb.rank_lps_dev, sb.rank_own_cnts_dev, sb.max_own_stride,
-                    prefix_len, (w_idx + j) * page_cap, page_cap,
-                    out_mla, with_dsa ? out_dsa_opt : nullptr, sl_arr[j], cst);
+                if (prefix_len <= 65536u) {
+                    kimi_comm_v5_sharded_prefix_kv_dsa_bulk_wait(
+                        args.comm_mem, sb.rank_lps_dev, sb.rank_own_cnts_dev, sb.max_own_stride,
+                        prefix_len, (w_idx + j) * page_cap, page_cap,
+                        out_mla, with_dsa ? out_dsa_opt : nullptr, sl_arr[j], cst);
+                } else {
+                    const uint32_t g = pf2_grid(args.comm_mem, uint64_t(page_cap) * 128ull);
+                    pf2_sharded_prefix_kv_dsa_bulk_wait_kernel<<<g, 256, 0, cst>>>(
+                        *args.comm_mem, sb.rank_lps_dev, sb.rank_own_cnts_dev, sb.max_own_stride,
+                        prefix_len, (w_idx + j) * page_cap, page_cap,
+                        out_mla, with_dsa ? out_dsa_opt : nullptr, sl_arr[j]);
+                }
             }
             sc_live_mask = 0u;
             ga_live_mask = mask_of_slots(sl_arr, w);
-            pf_slot_cur  = (sl_arr[w - 1u] + 1u) & 3u;
+            pf_slot_cur  = (sl_arr[w - 1u] + 1u) & PF_SLOT_MASK;
             w_idx += w;
         }
     };
@@ -2105,8 +2304,8 @@ KimiFastStatus exec_prefill_chunk_v7(
         const uint32_t cap_tmp    = static_cast<uint32_t>(sh_dsa_bytes / (size_t(rk) * size_t(row_bytes)));
         uint32_t ag_m             = std::min<uint32_t>(cap_peer, cap_tmp);
         if (ag_m == 0u) return false;
-        if (ag_m > 128u) ag_m = 128u;  // 2.00 MiB/rank/slot -> optimal dual-rail W_MAX=3 pipelining!
-        constexpr uint32_t W_MAX = 3u;
+        if (ag_m > 128u) ag_m = 128u;  // 2.00 MiB/rank/slot -> optimal dual-rail PF_W_MAX pipelining!
+        constexpr uint32_t W_MAX = PF_W_MAX;
         const uint32_t n_chunks  = (qm + ag_m - 1u) / ag_m;
         auto* rank_pairs_buf     = reinterpret_cast<kimi_v7::DsaScorePosV7*>(ws.sh_tmp_dsa);
 
@@ -2143,7 +2342,7 @@ KimiFastStatus exec_prefill_chunk_v7(
             }
             sc_live_mask = 0u;
             ga_live_mask = mask_of_slots(sl_arr, w);
-            pf_slot_cur  = (sl_arr[w - 1u] + 1u) & 3u;
+            pf_slot_cur  = (sl_arr[w - 1u] + 1u) & PF_SLOT_MASK;
             c_idx += w;
         }
         return cudaGetLastError() == cudaSuccess;
@@ -2159,7 +2358,7 @@ KimiFastStatus exec_prefill_chunk_v7(
         const auto& sb           = *args.sharded_bulk_kv;
         const uint32_t key_cap   = std::min<uint32_t>(
             0xFFFFu, std::max<uint32_t>(1u, args.comm_mem->prefill_peer_bytes / 1152u));
-        constexpr uint32_t W_MAX = 3u;
+        constexpr uint32_t W_MAX = PF_W_MAX;
         const uint32_t n_waves   = (max_own_active + key_cap - 1u) / key_cap;
         uint32_t w_idx = 0u;
         while (w_idx < n_waves) {
@@ -2187,7 +2386,7 @@ KimiFastStatus exec_prefill_chunk_v7(
             }
             sc_live_mask = 0u;
             ga_live_mask = mask_of_slots(sl_arr, w);
-            pf_slot_cur  = (sl_arr[w - 1u] + 1u) & 3u;
+            pf_slot_cur  = (sl_arr[w - 1u] + 1u) & PF_SLOT_MASK;
             w_idx += w;
         }
         return cudaGetLastError() == cudaSuccess;
@@ -2197,6 +2396,12 @@ KimiFastStatus exec_prefill_chunk_v7(
                               const uint8_t* w, const uint8_t* s,
                               __nv_bfloat16* out, uint32_t m_rows, uint32_t N, uint32_t K,
                               uint8_t* stage_ptr, size_t stage_cap) -> bool {
+        if (opt_l1_direct && (N & 7u) == 0u && (K & 63u) == 0u &&
+            ((reinterpret_cast<uintptr_t>(xq) & 15u) == 0u) &&
+            ((reinterpret_cast<uintptr_t>(w) & 15u) == 0u) &&
+            ((reinterpret_cast<uintptr_t>(out) & 3u) == 0u)) {
+            return kimi_v7::launch_dense_mxfp8_l1_direct_v7(xq, xs, w, s, out, m_rows, N, K, st);
+        }
         if (m_rows >= 256u && (N & 7u) == 0u && (K & 63u) == 0u && stage_ptr != nullptr) {
             size_t w_bytes = align256(size_t(N) * size_t(K));
             size_t s_bytes = (size_t(N) * size_t(K)) >> 5u;
@@ -2267,7 +2472,7 @@ KimiFastStatus exec_prefill_chunk_v7(
             tmr.record(prof ? prof->ms_kda_gemms : dummy_ms, [&]() {
                 size_t qkvg_w = align256(8192ull * KIMI_HIDDEN);
                 size_t qkvg_s = (8192ull * KIMI_HIDDEN) >> 5u;
-                if (sub_m >= 256u && ws.w_stage_attn && ws.w_stage_attn_bytes >= qkvg_w + qkvg_s) {
+                if (!opt_l1_direct && sub_m >= 256u && ws.w_stage_attn && ws.w_stage_attn_bytes >= qkvg_w + qkvg_s) {
                     kimi_v7::Mxfp8WeightV7 wv7{};
                     wv7.N   = 8192u;
                     wv7.K   = KIMI_HIDDEN;
@@ -2461,10 +2666,12 @@ KimiFastStatus exec_prefill_chunk_v7(
                 }
 
                 // 2. Stage 2 — Sparse-Union Selected-KV Bulk Gather + Tensor-Core flash_mla_unabsorbed_v7!
-                //    Carve active-key owner partition tables inside ws.sh_tmp_dsa (<= 1.50 MiB of 16 MiB)
+                //    pf2_selected_mla_kv_bulk supports up to 65,536 active keys (key_off <= 65535, key_cap <= 0xFFFFu),
+                //    so clamp Stage 2 active cap to min(ws.sh_tmp_cap, 65536u) while Stage 1 & 1-stage bulk use 81,920!
+                const uint32_t stage2_active_cap = std::min<uint32_t>(ws.sh_tmp_cap, 65536u);
                 uint32_t* d_act_rank_idx = reinterpret_cast<uint32_t*>(ws.sh_tmp_dsa);
-                uint32_t* d_act_rank_cnt = d_act_rank_idx + size_t(world) * size_t(ws.sh_tmp_cap);
-                const uint32_t max_mask_words_cap = (ws.sh_tmp_cap + 63u) >> 6u;
+                uint32_t* d_act_rank_cnt = d_act_rank_idx + size_t(world) * size_t(stage2_active_cap);
+                const uint32_t max_mask_words_cap = (stage2_active_cap + 63u) >> 6u;
                 uint32_t init_mla_slab = static_cast<uint32_t>(
                     ws.su_sc.max_mask_u64 / std::max<size_t>(1u, size_t(max_mask_words_cap)));
                 if (init_mla_slab > 1024u) init_mla_slab = 1024u;
@@ -2482,11 +2689,11 @@ KimiFastStatus exec_prefill_chunk_v7(
                             ok = kimi_v7::launch_build_mla_sparse_union_v7(
                                 ws.dsa_topk_pos + uint64_t(q0) * KIMI_IDX_KEEP,
                                 cur_m, KIMI_IDX_KEEP, slab_kv_len,
-                                ws.su_sc, &num_active, st, ws.sh_tmp_cap);
+                                ws.su_sc, &num_active, st, stage2_active_cap);
                         });
                         if (!ok) return fail_cuda("mla_sparse_union_2stage", l);
                         const uint32_t mw = (num_active + 63u) >> 6u;
-                        if (num_active <= ws.sh_tmp_cap &&
+                        if (num_active <= stage2_active_cap &&
                             size_t(cur_m) * size_t(mw) <= ws.su_sc.max_mask_u64) {
                             union_fits = true;
                             break;
@@ -2506,7 +2713,7 @@ KimiFastStatus exec_prefill_chunk_v7(
                         tmr.record(prof ? prof->ms_dsa_tc : dummy_ms, [&]() {
                             pf2_partition_active_keys_kernel<<<1, 256, 0, st>>>(
                                 ws.su_sc.d_active_keys, num_active,
-                                sb.seq_gpages_dev, world, ws.sh_tmp_cap,
+                                sb.seq_gpages_dev, world, stage2_active_cap,
                                 d_act_rank_idx, d_act_rank_cnt);
                         });
                         if (cudaMemcpyAsync(h_act_cnts, d_act_rank_cnt,
@@ -2524,7 +2731,7 @@ KimiFastStatus exec_prefill_chunk_v7(
                                 mla_base, mla_stride,
                                 ws.su_sc.d_active_keys, num_active,
                                 d_act_rank_idx, d_act_rank_cnt,
-                                ws.sh_tmp_cap, max_own_active,
+                                stage2_active_cap, max_own_active,
                                 ws.sh_tmp_mla, st);
                         });
                         if (!ok) return fail_cuda("mla_2stage_kv_ag", l);
@@ -3153,6 +3360,24 @@ KimiFastStatus exec_prefill_chunk_v7(
             copied_next_tok = true;
             h_otok_used = h_otok;
         }
+    }
+
+    // Cross-chunk RDMA slot retirement: exec_prefill_chunk_v7 resets (pf_slot_cur, sc_live_mask, ga_live_mask)
+    // to 0 on entry, so retire all live phase-0/phase-1 slots on slot PF_W_MAX (7) before local sync.
+    // Because the next chunk's first wave only allocates slots in [0..PF_W_MAX-1], slot PF_W_MAX cannot
+    // collide with the next chunk before all peers pass through that first wave!
+    if (rdma && (sc_live_mask != 0u || ga_live_mask != 0u)) {
+        tmr.record(prof ? prof->ms_comm : dummy_ms, [&]() {
+            if ((sc_live_mask & (1u << PF_W_MAX)) != 0u) {
+                fire_pf_barrier(st);
+            }
+            kimi_comm_v5_prefill_scatter_send_f32(args.comm_mem, ws.d_fb_amax_val, 1u, 1u, PF_W_MAX, st);
+            kimi_comm_v5_prefill_owner_reduce_only_f32(
+                args.comm_mem, (args.comm_mem->rank == 0u) ? ws.d_fb_amax_val : nullptr, 1u, 1u, PF_W_MAX, st);
+            sc_live_mask = (1u << PF_W_MAX);
+            ga_live_mask = 0u;
+            pf_slot_cur  = 0u;
+        });
     }
 
     tmr.mark_end();

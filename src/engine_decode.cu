@@ -1,5 +1,6 @@
 // engine_decode.cu — Decode forward pass, CUDA graph capture, Gumbel/logprobs & dynamic ctx_v6 pass
 #include "engine_state.h"
+#include "../comm_v5/comm_decode_v5.cuh"
 
 namespace kimi {
 
@@ -30,6 +31,13 @@ static bool decode_sh_overlap_enabled() {
             return std::atoi(s) != 0;
         }
         return engine_env_flag("KIMI_COMM_V5_DECODE_SH_OVERLAP", true);
+    }();
+    return cached;
+}
+
+static bool decode_ar_bf16_residual_enabled() {
+    static const bool cached = []() -> bool {
+        return engine_env_flag("KIMI_COMM_V5_AR_BF16_RESIDUAL", true);
     }();
     return cached;
 }
@@ -70,6 +78,7 @@ void KimiEngine::record_pass(cudaStream_t st, uint32_t max_m, uint32_t max_group
 
     const uint32_t pf_cap  = decode_l2_prefetch_cap_bytes();
     const bool opt_sh_ov   = decode_sh_overlap_enabled();
+    const bool opt_ar_res  = decode_ar_bf16_residual_enabled();
     const bool opt_tap_ov  = dspark_tap_overlap_active_for_pass(with_head);
     const bool fc_sharded  = (opt_tap_ov && opt_dspark_shard_fc && rdma_enabled &&
                               cfg.world_size == 6u && comm_mem.loopback_mode == 0u);
@@ -205,12 +214,20 @@ void KimiEngine::record_pass(cudaStream_t st, uint32_t max_m, uint32_t max_group
                 ? (5632u * KIMI_HIDDEN)
                 : ((L.down_count ? L.down_count : KIMI_ROUTED_HIDDEN) * KIMI_HIDDEN);
             const uint32_t pf_b = (pf_next && pf_cap > 0u) ? std::min<uint32_t>(pf_cap, pf_raw_b) : 0u;
-            kimi_comm_v5_ar_bf16_fused(&comm_mem, proj_out, ar_out, max_m * KIMI_HIDDEN,
-                                       COMM_V5_SLOT_ATTN_AR, pf_b ? pf_next : nullptr, pf_b, st);
+            if (opt_ar_res) {
+                kimi_comm_v5_ar_bf16_fused_add_residual(&comm_mem, proj_out, prefix_ptr, max_m * KIMI_HIDDEN,
+                                                        KIMI_HIDDEN, d_state ? &d_state->active_rows : nullptr,
+                                                        COMM_V5_SLOT_ATTN_AR, pf_b ? pf_next : nullptr, pf_b, st);
+            } else {
+                kimi_comm_v5_ar_bf16_fused(&comm_mem, proj_out, ar_out, max_m * KIMI_HIDDEN,
+                                           COMM_V5_SLOT_ATTN_AR, pf_b ? pf_next : nullptr, pf_b, st);
+            }
         }
         { cudaEvent_t e_nxt = mk(st); ad(e_cur, e_nxt, ProfileAcc::B_COMM_ATTN); e_cur = e_nxt; }
-        launch_add_residual_bf16(prefix_ptr, rdma_enabled ? ar_out : proj_out, nullptr,
-                                 KIMI_HIDDEN, d_state, max_m, st);
+        if (!rdma_enabled || !opt_ar_res) {
+            launch_add_residual_bf16(prefix_ptr, rdma_enabled ? ar_out : proj_out, nullptr,
+                                     KIMI_HIDDEN, d_state, max_m, st);
+        }
         { cudaEvent_t e_nxt = mk(st); ad(e_cur, e_nxt, ProfileAcc::B_OTHER); e_cur = e_nxt; }
 
         // --- Sub-layer B: Block AttnRes + post_attention_layernorm ---
@@ -232,13 +249,22 @@ void KimiEngine::record_pass(cudaStream_t st, uint32_t max_m, uint32_t max_group
             launch_mxfp8_gemv_multi(dense_fp8, dense_sc, &dn_seg, 1u, 5632u, d_state, max_m, nullptr, st);
             { cudaEvent_t e_nxt = mk(st); ad(e_cur, e_nxt, ProfileAcc::B_DENSE_FFN); e_cur = e_nxt; }
             if (rdma_enabled) {
-                kimi_comm_v5_ar_bf16_fused(&comm_mem, proj_out, ar_out, max_m * KIMI_HIDDEN,
-                                           COMM_V5_SLOT_MOE_SHARED_AR,
-                                           pf_next_attn_b ? pf_next_attn : nullptr, pf_next_attn_b, st);
+                if (opt_ar_res) {
+                    kimi_comm_v5_ar_bf16_fused_add_residual(&comm_mem, proj_out, prefix_ptr, max_m * KIMI_HIDDEN,
+                                                            KIMI_HIDDEN, d_state ? &d_state->active_rows : nullptr,
+                                                            COMM_V5_SLOT_MOE_SHARED_AR,
+                                                            pf_next_attn_b ? pf_next_attn : nullptr, pf_next_attn_b, st);
+                } else {
+                    kimi_comm_v5_ar_bf16_fused(&comm_mem, proj_out, ar_out, max_m * KIMI_HIDDEN,
+                                               COMM_V5_SLOT_MOE_SHARED_AR,
+                                               pf_next_attn_b ? pf_next_attn : nullptr, pf_next_attn_b, st);
+                }
             }
             { cudaEvent_t e_nxt = mk(st); ad(e_cur, e_nxt, ProfileAcc::B_COMM_MS); e_cur = e_nxt; }
-            launch_add_residual_bf16(prefix_ptr, rdma_enabled ? ar_out : proj_out, nullptr,
-                                     KIMI_HIDDEN, d_state, max_m, st);
+            if (!rdma_enabled || !opt_ar_res) {
+                launch_add_residual_bf16(prefix_ptr, rdma_enabled ? ar_out : proj_out, nullptr,
+                                         KIMI_HIDDEN, d_state, max_m, st);
+            }
             { cudaEvent_t e_nxt = mk(st); ad(e_cur, e_nxt, ProfileAcc::B_OTHER); e_cur = e_nxt; }
         } else {
             // v8: Run router + down_proj + c_dr BEFORE forking shared_k2 so c_dr runs with ZERO SM contention!
@@ -855,6 +881,7 @@ KimiFastStatus KimiEngine::run_dynamic_ctx_v6_pass(const KimiStepState& eff_stat
 
     const uint32_t pf_cap  = decode_l2_prefetch_cap_bytes();
     const bool opt_sh_ov   = decode_sh_overlap_enabled();
+    const bool opt_ar_res  = decode_ar_bf16_residual_enabled();
     const bool opt_tap_ov  = dspark_tap_overlap_active_for_pass(with_head);
     const bool fc_sharded  = (opt_tap_ov && opt_dspark_shard_fc && rdma_enabled &&
                               cfg.world_size == 6u && comm_mem.loopback_mode == 0u);
@@ -979,11 +1006,19 @@ KimiFastStatus KimiEngine::run_dynamic_ctx_v6_pass(const KimiStepState& eff_stat
                 ? (5632u * KIMI_HIDDEN)
                 : ((L.down_count ? L.down_count : KIMI_ROUTED_HIDDEN) * KIMI_HIDDEN);
             const uint32_t pf_b = (pf_next && pf_cap > 0u) ? std::min<uint32_t>(pf_cap, pf_raw_b) : 0u;
-            kimi_comm_v5_ar_bf16_fused(&comm_mem, proj_out, ar_out, M * KIMI_HIDDEN,
-                                       COMM_V5_SLOT_ATTN_AR, pf_b ? pf_next : nullptr, pf_b, st);
+            if (opt_ar_res) {
+                kimi_comm_v5_ar_bf16_fused_add_residual(&comm_mem, proj_out, prefix_ptr, M * KIMI_HIDDEN,
+                                                        KIMI_HIDDEN, d_state ? &d_state->active_rows : nullptr,
+                                                        COMM_V5_SLOT_ATTN_AR, pf_b ? pf_next : nullptr, pf_b, st);
+            } else {
+                kimi_comm_v5_ar_bf16_fused(&comm_mem, proj_out, ar_out, M * KIMI_HIDDEN,
+                                           COMM_V5_SLOT_ATTN_AR, pf_b ? pf_next : nullptr, pf_b, st);
+            }
         }
-        launch_add_residual_bf16(prefix_ptr, rdma_enabled ? ar_out : proj_out, nullptr,
-                                 KIMI_HIDDEN, d_state, M, st);
+        if (!rdma_enabled || !opt_ar_res) {
+            launch_add_residual_bf16(prefix_ptr, rdma_enabled ? ar_out : proj_out, nullptr,
+                                     KIMI_HIDDEN, d_state, M, st);
+        }
 
         AttnResPtrs ap_mlp{};
         ap_mlp.num_cands = bank_cnt + 1u;
@@ -1001,12 +1036,21 @@ KimiFastStatus KimiEngine::run_dynamic_ctx_v6_pass(const KimiStepState& eff_stat
             Fp8Seg dn_seg = {L.w_dense_down, L.s_dense_down, proj_out, KIMI_HIDDEN};
             launch_mxfp8_gemv_multi(dense_fp8, dense_sc, &dn_seg, 1u, 5632u, d_state, M, nullptr, st);
             if (rdma_enabled) {
-                kimi_comm_v5_ar_bf16_fused(&comm_mem, proj_out, ar_out, M * KIMI_HIDDEN,
-                                           COMM_V5_SLOT_MOE_SHARED_AR,
-                                           pf_next_attn_b ? pf_next_attn : nullptr, pf_next_attn_b, st);
+                if (opt_ar_res) {
+                    kimi_comm_v5_ar_bf16_fused_add_residual(&comm_mem, proj_out, prefix_ptr, M * KIMI_HIDDEN,
+                                                            KIMI_HIDDEN, d_state ? &d_state->active_rows : nullptr,
+                                                            COMM_V5_SLOT_MOE_SHARED_AR,
+                                                            pf_next_attn_b ? pf_next_attn : nullptr, pf_next_attn_b, st);
+                } else {
+                    kimi_comm_v5_ar_bf16_fused(&comm_mem, proj_out, ar_out, M * KIMI_HIDDEN,
+                                               COMM_V5_SLOT_MOE_SHARED_AR,
+                                               pf_next_attn_b ? pf_next_attn : nullptr, pf_next_attn_b, st);
+                }
             }
-            launch_add_residual_bf16(prefix_ptr, rdma_enabled ? ar_out : proj_out, nullptr,
-                                     KIMI_HIDDEN, d_state, M, st);
+            if (!rdma_enabled || !opt_ar_res) {
+                launch_add_residual_bf16(prefix_ptr, rdma_enabled ? ar_out : proj_out, nullptr,
+                                         KIMI_HIDDEN, d_state, M, st);
+            }
         } else {
             // v8: Run router + down_proj + c_dr BEFORE forking shared_k2 (zero SM preemption on c_dr!)
             if (tp6_sharded_moe_dense) {

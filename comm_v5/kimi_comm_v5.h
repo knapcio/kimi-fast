@@ -12,7 +12,7 @@
 //   - Device buffer addresses in CommV5DevMem stay fixed until kimi_comm_v5_shutdown().
 //   - Callers must quiesce active collectives & stop replaying CUDA Graphs BEFORE calling
 //     kimi_comm_v5_shutdown() (or call kimi_comm_v5_inject_error() first for immediate abort).
-//   - Each logical slot (decode 0..5, prefill 0..3) must be owned by at most one stream at
+//   - Each logical slot (decode 0..5, prefill 0..7) must be owned by at most one stream at
 //     a time; when using multiple concurrent streams on distinct slots, submit sends before
 //     blocking waits so waiting CTAs cannot starve unstarted sends on the same GPU.
 //   - On any transport/protocol fault, kernels fail-stop and record the initiating error
@@ -47,13 +47,14 @@ extern "C" {
 #define COMM_V5_RAILS                2u
 #define COMM_V5_DECODE_SLOTS         6u
 #define COMM_V5_DECODE_PARITIES      2u
-#define COMM_V5_PREFILL_SLOTS        4u
-// 6 decode slots x 2 parities (0..11) + 4 prefill slots x 2 phases (12..19) = 20 disjoint slots
+#define COMM_V5_PREFILL_SLOTS        8u
+// 6 decode slots x 2 parities (0..11) + 8 prefill slots x 2 phases (12..27) = 28 disjoint slots
 #define COMM_V5_DECODE_GSLOTS        (COMM_V5_DECODE_SLOTS * COMM_V5_DECODE_PARITIES)
 #define COMM_V5_TOTAL_SLOTS          (COMM_V5_DECODE_GSLOTS + COMM_V5_PREFILL_SLOTS * 2u)
+#define COMM_V5_SLOT_DONE_STRIDE     32u                  // 4 disjoint 64B cachelines per rail (28 slots <= 32)
 #define COMM_V5_RING_CAP             64u
 #define COMM_V5_DECODE_SLOT_BYTES    (704u * 1024u)       // Covers M=16 x 10752 FP32 (688,128 B)
-#define COMM_V5_DEFAULT_PREFILL_PEER (4u * 1024u * 1024u) // 4 MiB per (slot, peer) owner slice
+#define COMM_V5_DEFAULT_PREFILL_PEER (4u << 20u)          // 4 MiB default per (slot, peer) slice (KIMI_COMM_V5_PREFILL_PEER_MB=4..16)
 #define COMM_V5_DEFAULT_SINGLE_RAIL  12288u               // <= 12 KiB uses 1 rail (c_dr 8.4 KB on 1 rail; c_up 14.6 KB on 2 rails)
 #define COMM_V5_ROUTER_TOP_K         16u
 #define COMM_V5_HUGEPAGE_ALIGN       (2ull * 1024ull * 1024ull)
@@ -134,7 +135,7 @@ typedef struct CommV5WorkItem {
     uint64_t                 seq;         // Full 64-bit per-slot monotonic collective seq
     uint64_t                 layout_tag;  // Cross-rank layout digest carried in 24-byte flag write
     uint32_t                 op;          // CommV5Op
-    uint32_t                 slot;        // Logical slot 0..5 within decode or 0..3 within prefill pool
+    uint32_t                 slot;        // Logical slot 0..5 within decode or 0..7 within prefill pool
     uint32_t                 bytes;       // Payload bytes (decode) or bytes_per_row (prefill)
     uint32_t                 flags;       // bit0: prefill pool; bits 16..31: chunk_rows (prefill)
     uint32_t                 aux0;        // Extra op metadata (e.g. max_rank_bytes or cols)
@@ -154,7 +155,7 @@ typedef struct CommV5CtlBlock {
     COMM_V5_ALIGN64 uint64_t work_tail;                          // Dedicated 64B cacheline: GPU CTA0 ring write counter
     uint64_t pad_work_[7];
     COMM_V5_ALIGN64 uint64_t rail_consumed[COMM_V5_RAILS][8];    // Dedicated 64B cacheline per rail (0 & 1 disjoint)
-    COMM_V5_ALIGN64 uint64_t slot_send_done[COMM_V5_RAILS][24];  // 3 disjoint 64B cachelines per rail (20 slots <= 24)
+    COMM_V5_ALIGN64 uint64_t slot_send_done[COMM_V5_RAILS][COMM_V5_SLOT_DONE_STRIDE]; // 4 disjoint 64B cachelines per rail (28 slots <= 32)
     COMM_V5_ALIGN64 uint64_t slot_last_seq[COMM_V5_TOTAL_SLOTS]; // Last sent seq per global slot (GPU CTA0 owned)
     uint32_t slot_has_sent[COMM_V5_TOTAL_SLOTS];                 // 1 once slot_last_seq[gslot] is populated
     uint64_t decode_slot_seq[COMM_V5_DECODE_SLOTS];              // Per-slot monotonic 64-bit seq (parity = seq & 1)
@@ -221,13 +222,15 @@ typedef struct CommV5GpuCtl {
     uint32_t                 fused_grid[COMM_V5_DECODE_SLOTS];
     uint32_t                 scatter_gate_ok[COMM_V5_PREFILL_SLOTS];
     uint32_t                 slot_has_sent[COMM_V5_DECODE_GSLOTS];
-    uint32_t                 gpu_pad_[8];
-    // Appended after original 896-byte ABI layout so all pre-existing offsets stay invariant:
+    uint32_t                 gpu_pad_[12];
+    // Appended after 1152-byte aligned prefix (64B aligned):
     uint64_t                 decode_slot_seq[COMM_V5_DECODE_SLOTS];
     uint64_t                 gpu_pad_ext_[2];
 } CommV5GpuCtl;
 
 #ifdef __cplusplus
+static_assert(COMM_V5_TOTAL_SLOTS <= COMM_V5_SLOT_DONE_STRIDE, "slot_send_done stride must cover COMM_V5_TOTAL_SLOTS");
+static_assert((COMM_V5_SLOT_DONE_STRIDE % 8u) == 0u, "slot_send_done per-rail stride must be 64B cacheline aligned");
 static_assert(sizeof(CommV5Flag) == 64, "CommV5Flag must be 64B cacheline aligned");
 static_assert(sizeof(CommV5WorkItem) == 64, "CommV5WorkItem must be 64B cacheline aligned");
 static_assert(sizeof(CommV5TraceRec) == 64, "CommV5TraceRec must be 64B cacheline aligned");
@@ -237,12 +240,14 @@ static_assert((offsetof(CommV5CtlBlock, slot_send_done) % 64) == 0, "slot_send_d
 static_assert((offsetof(CommV5CtlBlock, slot_last_seq) % 64) == 0, "slot_last_seq must be 64B aligned");
 static_assert((offsetof(CommV5CtlBlock, ring) % 64) == 0, "ring must be 64B aligned");
 static_assert((sizeof(CommV5CtlBlock) % 64) == 0, "CommV5CtlBlock must be 64B aligned");
-static_assert(offsetof(CommV5GpuCtl, wait_done_ok) == 384, "CommV5GpuCtl::wait_done_ok ABI offset");
-static_assert(offsetof(CommV5GpuCtl, fused_valid) == 704, "CommV5GpuCtl::fused_valid ABI offset");
-static_assert(offsetof(CommV5GpuCtl, decode_slot_seq) == 896, "CommV5GpuCtl::decode_slot_seq appended after 896B ABI");
-static_assert(sizeof(CommV5GpuCtl) == 960, "CommV5GpuCtl size check");
+static_assert(offsetof(CommV5GpuCtl, wait_done_ok) == 480, "CommV5GpuCtl::wait_done_ok ABI offset");
+static_assert(offsetof(CommV5GpuCtl, fused_valid) == 928, "CommV5GpuCtl::fused_valid ABI offset");
+static_assert(offsetof(CommV5GpuCtl, decode_slot_seq) == 1152, "CommV5GpuCtl::decode_slot_seq 64B aligned offset");
+static_assert(sizeof(CommV5GpuCtl) == 1216, "CommV5GpuCtl size check");
 static_assert((sizeof(CommV5GpuCtl) % 64) == 0, "CommV5GpuCtl must be 64B aligned");
 #elif defined(__STDC_VERSION__) && __STDC_VERSION__ >= 201112L
+_Static_assert(COMM_V5_TOTAL_SLOTS <= COMM_V5_SLOT_DONE_STRIDE, "slot_send_done stride must cover COMM_V5_TOTAL_SLOTS");
+_Static_assert((COMM_V5_SLOT_DONE_STRIDE % 8u) == 0u, "slot_send_done per-rail stride must be 64B cacheline aligned");
 _Static_assert(sizeof(CommV5Flag) == 64, "CommV5Flag must be 64B cacheline aligned");
 _Static_assert(sizeof(CommV5WorkItem) == 64, "CommV5WorkItem must be 64B cacheline aligned");
 _Static_assert(sizeof(CommV5TraceRec) == 64, "CommV5TraceRec must be 64B cacheline aligned");
@@ -252,10 +257,10 @@ _Static_assert((offsetof(CommV5CtlBlock, slot_send_done) % 64) == 0, "slot_send_
 _Static_assert((offsetof(CommV5CtlBlock, slot_last_seq) % 64) == 0, "slot_last_seq must be 64B aligned");
 _Static_assert((offsetof(CommV5CtlBlock, ring) % 64) == 0, "ring must be 64B aligned");
 _Static_assert((sizeof(CommV5CtlBlock) % 64) == 0, "CommV5CtlBlock must be 64B aligned");
-_Static_assert(offsetof(CommV5GpuCtl, wait_done_ok) == 384, "CommV5GpuCtl::wait_done_ok ABI offset");
-_Static_assert(offsetof(CommV5GpuCtl, fused_valid) == 704, "CommV5GpuCtl::fused_valid ABI offset");
-_Static_assert(offsetof(CommV5GpuCtl, decode_slot_seq) == 896, "CommV5GpuCtl::decode_slot_seq appended after 896B ABI");
-_Static_assert(sizeof(CommV5GpuCtl) == 960, "CommV5GpuCtl size check");
+_Static_assert(offsetof(CommV5GpuCtl, wait_done_ok) == 480, "CommV5GpuCtl::wait_done_ok ABI offset");
+_Static_assert(offsetof(CommV5GpuCtl, fused_valid) == 928, "CommV5GpuCtl::fused_valid ABI offset");
+_Static_assert(offsetof(CommV5GpuCtl, decode_slot_seq) == 1152, "CommV5GpuCtl::decode_slot_seq 64B aligned offset");
+_Static_assert(sizeof(CommV5GpuCtl) == 1216, "CommV5GpuCtl size check");
 _Static_assert((sizeof(CommV5GpuCtl) % 64) == 0, "CommV5GpuCtl must be 64B aligned");
 #endif
 
@@ -263,9 +268,9 @@ _Static_assert((sizeof(CommV5GpuCtl) % 64) == 0, "CommV5GpuCtl must be 64B align
 typedef struct CommV5DevMem {
     uint8_t*        decode_send;        // [COMM_V5_DECODE_SLOTS(6) * 3 * 704 KiB] (0..5 legacy + 6..17 parity-buffered)
     uint8_t*        decode_recv;        // [COMM_V5_DECODE_SLOTS(6) * 2(parity) * 6 * 704 KiB]
-    uint8_t*        prefill_send;       // [COMM_V5_PREFILL_SLOTS(4) * 6 * prefill_peer_bytes]
-    uint8_t*        prefill_recv;       // [COMM_V5_PREFILL_SLOTS(4) * 2(phase) * 6 * prefill_peer_bytes]
-    CommV5Flag*     flags;              // [COMM_V5_TOTAL_SLOTS(20) * MAX_RANKS(6) * RAILS(2)]
+    uint8_t*        prefill_send;       // [COMM_V5_PREFILL_SLOTS(8) * 6 * prefill_peer_bytes]
+    uint8_t*        prefill_recv;       // [COMM_V5_PREFILL_SLOTS(8) * 2(phase) * 6 * prefill_peer_bytes]
+    CommV5Flag*     flags;              // [COMM_V5_TOTAL_SLOTS(28) * MAX_RANKS(6) * RAILS(2)]
     CommV5CtlBlock* ctl;                // Control block (in same HOST_NUMA VMM region)
     uint64_t        epoch;              // Cached 64-bit session epoch (non-zero)
     uint32_t        rank;               // This rank (0..ranks-1)
@@ -295,7 +300,7 @@ typedef struct CommV5Config {
     uint32_t    max_send_wr;         // Per-QP SQ depth (default 64; testable down to 16)
     uint32_t    signal_interval;     // 0 or 1 = signal every collective flag WR; >1 = batch with idle tail flush
     uint32_t    single_rail_thresh;  // 0 = default 12288 B (12 KiB)
-    uint32_t    prefill_peer_bytes;  // 0 = default 4 MiB
+    uint32_t    prefill_peer_bytes;  // 0 or default = 4 MiB (overridable via KIMI_COMM_V5_PREFILL_PEER_MB=4..16)
     uint64_t    timeout_ms;          // 0 = default 15000 ms
     uint64_t    initial_seq;         // Starting seq offset (first collective gets initial_seq + 1)
     int         proxy_cores[2];      // {-1, -1} = auto-detect top Cortex-X925 cores

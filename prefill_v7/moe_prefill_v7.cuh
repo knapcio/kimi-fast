@@ -1,18 +1,20 @@
-// moe_prefill_v7.cuh — Zero-Host-Sync 4xC BM=40/32 Fused FC1 (Multi-Tile L2 Weight Sharing) +
+// moe_prefill_v7.cuh — Zero-Host-Sync BM=80/40/32 Fused FC1 (Multi-Tile L2 Weight Sharing) +
 // BM=128 Down & Deterministic Scatter (sm_121a, 0 B spills, M = 1..4096!)
 //
 // Architecture:
 //   1. Device-side hybrid grouping (1 kernel, ZERO cudaStreamSynchronize, ZERO D2H copies!):
 //      Emits subtile-aligned FC1 tiles (tagging bit 31 of expert_id for non-final multi-tile experts),
 //      BM=128 Down tiles, and L2-sized super-batches.
-//   2. Single-pass 512-thread `fc1_4xc_shx_bm40_kernel` / `fc1_4xc_bm32_kernel` (`0` spills):
+//   2. Single-pass 512-thread `fc1_2xc_shx_bm80_kernel` (opt-in `KIMI_PF_MOE_FC1_BM80=1` for M >= 1024) /
+//      `fc1_4xc_shx_bm40_kernel` (default for M >= 512) / `fc1_4xc_bm32_kernel` (M < 512):
 //      Warps 0..7 compute Gate[c=0..3], Warps 8..15 compute Up[c=0..3], reusing L2-cached weights
 //      (`ld_stream_v4`) across sibling tiles of multi-tile experts (`KIMI_PF_MOE_FC1_L2_SHARE=1`),
-//      then fusing SiTU + down_su + WHT128 into subtile-packed `down_pre_btab`.
+//      then fusing SiTU + down_su + WHT128 into subtile-packed `down_pre_btab` (`0` spills).
 //   3. BM=128 Down & Scatter:
 //      - Default (`KIMI_PF_MOE_SCATTER_MODE=3`): deterministic in-place Q14.17 `red.global.add.s32`
 //        with L2-hot `<= 8 MiB` ob_step slices + vectorized `int4->float4` convert (`det == 0`),
-//        defaulting to 1-CTA/SM SMEM-resident `btab` (`KIMI_PF_MOE_DOWN_SMEM_BTAB=1`) with 2-CTA/SM `2xOB` fallback.
+//        defaulting to 1-CTA/SM SMEM-resident `btab` (`KIMI_PF_MOE_DOWN_SMEM_BTAB=1`,
+//        `KIMI_PF_MOE_DOWN_2XOB=1` default) with 2-CTA/SM `2xOB` fallback.
 //      - Opt-in (`KIMI_PF_MOE_SCATTER_MODE=0`): exact FP32 bit-exact deterministic `tile_out` +
 //        `scatter_1warp` (`det_bit_diffs == 0`, exact FP32 accumulation).
 //      - Opt-in (`KIMI_PF_MOE_SCATTER_MODE=2`): non-deterministic FP32 `red.global.add.f32` ceiling.
