@@ -225,12 +225,10 @@ void free_pack_v6_bridge(PackV6OwnedHandle* handle) {
 
 namespace {
 
-bool section_spans(PackV6OwnedHandle* handle, uint32_t kind, std::vector<PackDenseSpan>& out) {
+// Every non-empty tensor of section `sec`, sorted by address.
+bool section_spans(const PackV6Box* box, uint32_t sec, std::vector<PackDenseSpan>& out) {
     out.clear();
-    if (!handle || !handle->box) return false;
-    const uint32_t sec = section_idx(handle->box, kind);
-    if (sec == 0xFFFFFFFFu) return false;
-    const auto& pk = handle->box->pack;
+    const auto& pk = box->pack;
     for (const auto& td : pk.tensors) {
         if (td.section_idx != sec || td.byte_len == 0) continue;
         const void* p = pk.tensor_ptr(td);
@@ -242,13 +240,10 @@ bool section_spans(PackV6OwnedHandle* handle, uint32_t kind, std::vector<PackDen
     return true;
 }
 
-bool release_section_slabs(PackV6OwnedHandle* handle, uint32_t kind, const std::vector<PackDenseSpan>& spans,
+// Releases every VMM slab of section `sec` that overlaps no span with live[i] != 0 (see
+// pack_v6_release_dense_slabs). `what` names the section in error messages.
+bool release_section_slabs(PackV6Box* box, uint32_t sec, const char* what, const std::vector<PackDenseSpan>& spans,
                            const std::vector<uint8_t>& live, uint64_t* released_bytes) {
-    if (released_bytes) *released_bytes = 0;
-    if (!handle || !handle->box || live.size() != spans.size()) return false;
-    PackV6Box* box = handle->box;
-    const uint32_t sec = section_idx(box, kind);
-    if (sec == 0xFFFFFFFFu) return false;
     auto& vb = box->pack.section_bufs[sec];
     if (!vb.is_vmm || !vb.ptr || vb.gran == 0) return true;  // managed fallback: nothing can be released
     const uint64_t base = reinterpret_cast<uint64_t>(vb.ptr);
@@ -265,28 +260,29 @@ bool release_section_slabs(PackV6OwnedHandle* handle, uint32_t kind, const std::
         if (busy) continue;
         // Everything that can fail without side effects comes first: the zero page and the bookkeeping capacity.
         if (!ensure_zero_page(box, vb.gran)) {
-            std::fprintf(stderr, "[pack_v6 bridge] creating the shared zero page failed\n");
+            std::fprintf(stderr, "[pack_v6 bridge] %s: creating the shared zero page failed\n", what);
             return false;
         }
         box->zero_maps.reserve(box->zero_maps.size() + sl.len / vb.gran);
         if (cuMemUnmap(static_cast<CUdeviceptr>(lo), sl.len) != CUDA_SUCCESS) {
-            std::fprintf(stderr, "[pack_v6 bridge] unmapping section %u slab at %p failed\n", kind,
+            std::fprintf(stderr, "[pack_v6 bridge] unmapping %s slab at %p failed\n", what,
                          reinterpret_cast<void*>(lo));
             return false;
         }
-        const auto slab_handle = static_cast<CUmemGenericAllocationHandle>(sl.handle);
-        sl.len = 0;  // the slab is unmapped: VmmBuf::free must neither unmap nor release it again
+        // Unmapped: len = 0 keeps VmmBuf::free from unmapping it again. The handle is cleared only once the
+        // physical memory is released, so a failed cuMemRelease is retried by VmmBuf::free at teardown.
+        sl.len = 0;
+        if (cuMemRelease(static_cast<CUmemGenericAllocationHandle>(sl.handle)) != CUDA_SUCCESS) {
+            std::fprintf(stderr, "[pack_v6 bridge] releasing %s slab at %p failed\n", what,
+                         reinterpret_cast<void*>(lo));
+            return false;
+        }
         sl.handle = 0;
-        if (cuMemRelease(slab_handle) != CUDA_SUCCESS) {
-            std::fprintf(stderr, "[pack_v6 bridge] releasing section %u slab at %p failed\n", kind,
-                         reinterpret_cast<void*>(lo));
-            return false;
-        }
         if (released_bytes) *released_bytes += hi - lo;
         // Decode kernels may still touch the old VAs (registry keys); every page must be readable again.
         for (uint64_t va = lo; va < hi; va += vb.gran) {
             if (!map_zero_page(box, va, vb.gran)) {
-                std::fprintf(stderr, "[pack_v6 bridge] zero-page re-backing failed at %p\n",
+                std::fprintf(stderr, "[pack_v6 bridge] %s: zero-page re-backing failed at %p\n", what,
                              reinterpret_cast<void*>(va));
                 return false;
             }
@@ -298,21 +294,70 @@ bool release_section_slabs(PackV6OwnedHandle* handle, uint32_t kind, const std::
 }  // namespace
 
 bool pack_v6_dense_spans(PackV6OwnedHandle* handle, std::vector<PackDenseSpan>& out) {
-    return section_spans(handle, kimi_v6::SEC_DENSE, out);
+    out.clear();
+    if (!handle || !handle->box) return false;
+    const uint32_t sec = section_idx(handle->box, kimi_v6::SEC_DENSE);
+    return sec != 0xFFFFFFFFu && section_spans(handle->box, sec, out);
 }
 
 bool pack_v6_release_dense_slabs(PackV6OwnedHandle* handle, const std::vector<PackDenseSpan>& spans,
                                  const std::vector<uint8_t>& live, uint64_t* released_bytes) {
-    return release_section_slabs(handle, kimi_v6::SEC_DENSE, spans, live, released_bytes);
+    if (released_bytes) *released_bytes = 0;
+    if (!handle || !handle->box || live.size() != spans.size()) return false;
+    const uint32_t sec = section_idx(handle->box, kimi_v6::SEC_DENSE);
+    if (sec == 0xFFFFFFFFu) return false;
+    return release_section_slabs(handle->box, sec, "SEC_DENSE", spans, live, released_bytes);
 }
 
 bool pack_v6_vocab_spans(PackV6OwnedHandle* handle, std::vector<PackDenseSpan>& out) {
-    return section_spans(handle, kimi_v6::SEC_VOCAB, out);
+    out.clear();
+    if (!handle || !handle->box) return false;
+    const uint32_t sec = section_idx(handle->box, kimi_v6::SEC_VOCAB);
+    return sec != 0xFFFFFFFFu && section_spans(handle->box, sec, out);
 }
 
 bool pack_v6_release_vocab_slabs(PackV6OwnedHandle* handle, const std::vector<PackDenseSpan>& spans,
                                  const std::vector<uint8_t>& live, uint64_t* released_bytes) {
-    return release_section_slabs(handle, kimi_v6::SEC_VOCAB, spans, live, released_bytes);
+    if (released_bytes) *released_bytes = 0;
+    if (!handle || !handle->box || live.size() != spans.size()) return false;
+    const uint32_t sec = section_idx(handle->box, kimi_v6::SEC_VOCAB);
+    if (sec == 0xFFFFFFFFu) return false;
+    return release_section_slabs(handle->box, sec, "SEC_VOCAB", spans, live, released_bytes);
+}
+
+bool pack_v6_release_dspark_layer_slabs(PackV6OwnedHandle* handle, const LoadedDSpark& dspark,
+                                        uint64_t* released_bytes) {
+    if (released_bytes) *released_bytes = 0;
+    if (!handle || !handle->box) return false;
+    const uint32_t sec = section_idx(handle->box, kimi_v6::SEC_DSPARK);
+    if (sec == 0xFFFFFFFFu) return true;  // DSpark came from safetensors: nothing in the pack to release
+    std::vector<PackDenseSpan> spans;
+    if (!section_spans(handle->box, sec, spans)) return false;
+    for (size_t i = 1; i < spans.size(); i++) {
+        if (spans[i - 1].ptr + spans[i - 1].bytes > spans[i].ptr) return false;  // overlapping descriptors
+    }
+    std::vector<uintptr_t> dead;
+    for (const auto& L : dspark.layers) {
+        for (const void* p : {static_cast<const void*>(L.input_ln), static_cast<const void*>(L.post_ln),
+                              static_cast<const void*>(L.q_norm), static_cast<const void*>(L.k_norm),
+                              static_cast<const void*>(L.w_q), static_cast<const void*>(L.s_q),
+                              static_cast<const void*>(L.w_k), static_cast<const void*>(L.s_k),
+                              static_cast<const void*>(L.w_v), static_cast<const void*>(L.s_v),
+                              static_cast<const void*>(L.w_o), static_cast<const void*>(L.s_o),
+                              static_cast<const void*>(L.w_gate), static_cast<const void*>(L.s_gate),
+                              static_cast<const void*>(L.w_up), static_cast<const void*>(L.s_up),
+                              static_cast<const void*>(L.w_down), static_cast<const void*>(L.s_down)}) {
+            if (p) dead.push_back(reinterpret_cast<uintptr_t>(p));
+        }
+    }
+    std::sort(dead.begin(), dead.end());
+    // Only spans that are exactly a converted layer tensor are dead; anything else (w_fc, markov, norms of the
+    // head, unknown tensors) keeps its slab mapped.
+    std::vector<uint8_t> live(spans.size(), 1u);
+    for (size_t i = 0; i < spans.size(); i++) {
+        live[i] = std::binary_search(dead.begin(), dead.end(), spans[i].ptr) ? 0u : 1u;
+    }
+    return release_section_slabs(handle->box, sec, "SEC_DSPARK", spans, live, released_bytes);
 }
 
 bool try_load_pack_v6_bridge(

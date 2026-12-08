@@ -65,6 +65,11 @@ static inline uint64_t engine_env_u64(const char* name, uint64_t def_val) {
 
 static constexpr uint32_t SHARDED_PF_2STAGE_MIN_KV = 16384u;
 
+// The 5 DSpark draft layers run as draft-only W6A8 (DSparkWeightsRef::draft_w6a8_layers). Draft-side only, so the
+// served distribution and the KV cache are unchanged, but every rank must run the same draft format (the draft
+// tree and its collectives are rank-replicated): StartupDigest sched_ready bit 24, masked from the NVMe fingerprint.
+static constexpr bool KIMI_DSPARK_DRAFT_W6A8 = true;
+
 // Startup cross-rank handshake digest (prevents silent collective desync across 6 Sparks!)
 struct StartupDigest {
     uint64_t magic;

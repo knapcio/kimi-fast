@@ -141,6 +141,21 @@ Measured on a single GB10 node (`B = 12`, `kv = 128`, 14 `sm_121a` kernels):
 | **TP6 slice (2-pass Beam-Tree)** | `211 µs` + `2,236 µs` + `3,353 µs` | `840 µs` | `56 µs` + `142 µs` | **6.947 ms** |
 | TP1 unsharded (1-pass, `3.6 GB`) | `1,188 µs` + `10,172 µs` | `5,180 µs` | `63 µs` + `144 µs` | 16.75 ms |
 
+#### Draft-only `W6A8` DSpark layers (default, lossless `KL = 0`)
+
+`dspark_tree_init` (always requested by the engine) requantizes the 5 layers' `q/k/v/o/gate/up/down` MXFP8 weights on-GPU to MXFP6 `E2M3` tiles (`6.25` bits/weight, layout of `include/kimi_turbo_w6a8.cuh`) and runs them on `mma.sync ... kind::mxf8f6f4 .e4m3.e2m3`; `w_fc`, the draft `lm_head` and every target weight are unchanged. The target verifies every draft token, so served outputs are identical; only draft speed and draft agreement change. Measured 2026-12-08 on one GB10 (`Spark_03`) with real `Kimi-K3.1-Pro-DSpark` weights:
+
+| DSpark layer weights | Bits/weight | TP6-slice 5 layers (`B=12`, `kv=128`) | Depth-1 draft top-1 = MXFP8 | `p(top-1)`-weighted agreement | Final hidden cos vs MXFP8 |
+|---|---:|---:|---:|---:|---:|
+| MXFP8 (previous default) | 8.25 | `2,311 µs` | — | — | — |
+| MXFP8, stochastic rounding (noise-floor control) | 8.25 | — | `53.6–61.4%` | `75.2–78.4%` | `0.944–0.954` |
+| **W6A8 `e4m3 × e2m3` (default)** | **6.25** | **`1,857 µs`** (`−454 µs`; draft step `3.023 → 2.578 ms`) | **`67.6–74.4%`** | **`84.1–87.0%`** | **`0.979–0.982`** |
+| W4A8 `e4m3 × e2m1` (rejected) | 4.25 | — | `27.1–38.6%` | `41.8–54.5%` | `0.718–0.812` |
+
+- **Agreement method:** 3 input regimes (embedding contexts, 5× embedding taps through `fc`, random taps) over 4 tokenized texts, `207` drafts each, every variant on the same inputs. A single node has no real target taps, so these inputs are off-distribution: the MXFP8 drafter predicts the real next token only `2.4–5.8%` of the time and is mostly low-confidence. In this regime even an equally valid MXFP8 encoding of the same BF16 weights (stochastic instead of nearest rounding) keeps only `53.6–61.4%` top-1 agreement. W6A8 stays inside that MXFP8 noise floor (the drafter's own `E[accepted]` moves `1.089 → 1.091`, `0.994 → 1.005`, `0.990 → 0.981`); W4A8 is far outside it, also with `o_proj`/`down_proj` kept MXFP8 (`38.6–51.2%`) or only `q/k/v` in W4 (`33.8–45.9%`).
+- **Exactness (`test_dspark_tree` TEST 6):** the GPU quantizer equals `turbo_w6_quant_block32` bit for bit, and the W6A8 GEMV equals the MXFP8 GEMV on the exactly expanded weights (`0` BF16 diffs, `M = 1/7/16/23`, fine and wide launch paths, residual epilogue). The 20 TP6-slice layer GEMVs are bandwidth bound: `1,584 → 1,202 µs` (`0.759×`, byte ratio `0.758`, `233 GB/s` for both formats).
+- **Memory:** production layer weights (ranks `0..3`) `351.9 → 266.6 MiB`. After a successful init the engine releases the MXFP8 layer storage: the whole layer arena on the safetensors path, or the `pack_v6` `SEC_DSPARK` slabs that hold only layer tensors. On the real `rank2.kimi` pack that is `286.0 MiB` (`MemAvailable +283 MiB`); `65.9 MiB` of layer tensors share a `128 MiB` slab with `markov_w2` and stay mapped, so the net saving there is `~19 MiB`/rank. Draft trees are identical before and after the release (eager and graph replay).
+
 ### B. `ctx_v6/` (`libkimi_ctx_v6.a`) — Exact `1M` Sharded Context & Certified Sub-Page DSA Pruning
 
 Measured on a single GB10 node (CUDA events; exact BF16 KV = **`5.53 GiB/rank`** per `1M` tokens across 6 Sparks vs `33.00 GiB/rank` replicated). `ctx_v6/test_ctx_v6` TEST 5 (warm, back-to-back, page-topic keys; Exhaustive and Pruned are both exact):

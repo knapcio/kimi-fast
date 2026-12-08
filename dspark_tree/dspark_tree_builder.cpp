@@ -164,6 +164,9 @@ struct DSparkTreeCtx {
     uint32_t*      d_blk_toks = nullptr;    // [MAX_BLK_ROWS]
     uint32_t*      d_blk_pos = nullptr;     // [MAX_BLK_ROWS]
 
+    uint8_t*       d_layer_arena = nullptr; // Draft-only W6 layer weights + per-layer norm copies
+    bool           layers_w6 = false;       // Layer GEMMs read d_layer_arena (draft_w6a8_layers)
+
     uint4*         draft_weights = nullptr;
     uint16_t*      draft_params = nullptr;
     int8_t*        draft_act = nullptr;
@@ -243,6 +246,8 @@ struct DSparkTreeCtx {
         dfree(d_q); dfree(d_k_blk); dfree(d_v_blk); dfree(d_attn_q); dfree(d_attn_s);
         dfree(d_gate); dfree(d_up); dfree(d_mlp_q); dfree(d_mlp_s); dfree(d_tp_tmp);
         dfree(d_blk_toks); dfree(d_blk_pos);
+        dfree(d_layer_arena);
+        layers_w6 = false;
         dfree(draft_weights); dfree(draft_params); dfree(draft_act); dfree(draft_factors);
         dfree(d_logits); dfree(d_st1_ids); dfree(d_st1_vals); dfree(d_st1_max); dfree(d_st1_sum);
         dfree(d_short_ids); dfree(d_short_vals); dfree(d_short_lse); dfree(d_base_conf);
@@ -266,6 +271,14 @@ struct DSparkTreeCtx {
 // Rank-local health check: free on the happy path, fail-closed (peers wake) on any local error.
 static KimiFastStatus check_draft(const DSparkTreeCtx* ctx, KimiFastStatus status) {
     return ctx->w.check_draft_status ? ctx->w.check_draft_status(ctx->w.agree_batch_launch_user, status) : status;
+}
+
+// Layer GEMMs (q/k/v/o/gate/up/down) read the context's W6 tiles once draft_w6a8_layers converted them.
+static void layer_gemv(const DSparkTreeCtx* ctx, const uint8_t* xq, const uint8_t* xs,
+                       const kimi::dspark::Mxfp8Seg* segs, uint32_t num_segs, uint32_t M, uint32_t K,
+                       cudaStream_t stream) {
+    if (ctx->layers_w6) kimi::dspark::launch_dspark_w6a8_gemv(xq, xs, segs, num_segs, M, K, stream);
+    else                kimi::dspark::launch_dspark_mxfp8_gemv(xq, xs, segs, num_segs, M, K, stream);
 }
 
 static cudaGraphExec_t find_draft_graph(const DSparkTreeCtx::GraphCache& cache,
@@ -388,7 +401,7 @@ static KimiFastStatus run_dspark_backbone(
                 {L.w_k, L.s_k, ctx->d_k_ctx_tmp, ctx->kv_dim, 0u},
                 {L.w_v, L.s_v, ctx->d_v_ctx_tmp, ctx->kv_dim, 0u}
             };
-            launch_dspark_mxfp8_gemv(ctx->d_ctx_q, ctx->d_ctx_s, kv_segs, 2u, num_ctx, DSPARK_HIDDEN, stream);
+            layer_gemv(ctx, ctx->d_ctx_q, ctx->d_ctx_s, kv_segs, 2u, num_ctx, DSPARK_HIDDEN, stream);
             launch_dspark_qk_norm_rope(
                 ctx->d_k_ctx_tmp, L.k_norm, nullptr,
                 num_ctx, ctx->w.local_kv_heads,
@@ -404,7 +417,7 @@ static KimiFastStatus run_dspark_backbone(
             {L.w_k, L.s_k, ctx->d_k_blk, ctx->kv_dim, 0u},
             {L.w_v, L.s_v, ctx->d_v_blk, ctx->kv_dim, 0u}
         };
-        launch_dspark_mxfp8_gemv(ctx->d_x_q, ctx->d_x_s, qkv_segs, 3u, M_blk, DSPARK_HIDDEN, stream);
+        layer_gemv(ctx, ctx->d_x_q, ctx->d_x_s, qkv_segs, 3u, M_blk, DSPARK_HIDDEN, stream);
 
         // 3) Per-head QK-RMSNorm + RoPE on Q and ephemeral K_blk
         launch_dspark_qk_norm_rope(
@@ -427,10 +440,10 @@ static KimiFastStatus run_dspark_backbone(
         // 5) o_proj + residual add (with optional TP AllReduce hook)
         if (!use_tp) {
             Mxfp8Seg o_seg = {L.w_o, L.s_o, ctx->d_x, DSPARK_HIDDEN, 1u};
-            launch_dspark_mxfp8_gemv(ctx->d_attn_q, ctx->d_attn_s, &o_seg, 1u, M_blk, ctx->q_dim, stream);
+            layer_gemv(ctx, ctx->d_attn_q, ctx->d_attn_s, &o_seg, 1u, M_blk, ctx->q_dim, stream);
         } else {
             Mxfp8Seg o_seg = {L.w_o, L.s_o, ctx->d_tp_tmp, DSPARK_HIDDEN, 0u};
-            launch_dspark_mxfp8_gemv(ctx->d_attn_q, ctx->d_attn_s, &o_seg, 1u, M_blk, ctx->q_dim, stream);
+            layer_gemv(ctx, ctx->d_attn_q, ctx->d_attn_s, &o_seg, 1u, M_blk, ctx->q_dim, stream);
             int rc = ctx->w.allreduce_fn(ctx->w.allreduce_user, ctx->d_tp_tmp, M_blk, DSPARK_HIDDEN, stream);
             if (rc != 0) return KIMI_FAST_ERR_RDMA;
             launch_dspark_add_residual(ctx->d_x, ctx->d_tp_tmp, M_blk, DSPARK_HIDDEN, stream);
@@ -443,15 +456,15 @@ static KimiFastStatus run_dspark_backbone(
             {L.w_gate, L.s_gate, ctx->d_gate, ctx->inter_dim, 0u},
             {L.w_up,   L.s_up,   ctx->d_up,   ctx->inter_dim, 0u}
         };
-        launch_dspark_mxfp8_gemv(ctx->d_x_q, ctx->d_x_s, mlp1, 2u, M_blk, DSPARK_HIDDEN, stream);
+        layer_gemv(ctx, ctx->d_x_q, ctx->d_x_s, mlp1, 2u, M_blk, DSPARK_HIDDEN, stream);
         launch_dspark_swiglu_quant(ctx->d_gate, ctx->d_up, ctx->d_mlp_q, ctx->d_mlp_s,
                                    M_blk, ctx->inter_dim, stream);
         if (!use_tp) {
             Mxfp8Seg d_seg = {L.w_down, L.s_down, ctx->d_x, DSPARK_HIDDEN, 1u};
-            launch_dspark_mxfp8_gemv(ctx->d_mlp_q, ctx->d_mlp_s, &d_seg, 1u, M_blk, ctx->inter_dim, stream);
+            layer_gemv(ctx, ctx->d_mlp_q, ctx->d_mlp_s, &d_seg, 1u, M_blk, ctx->inter_dim, stream);
         } else {
             Mxfp8Seg d_seg = {L.w_down, L.s_down, ctx->d_tp_tmp, DSPARK_HIDDEN, 0u};
-            launch_dspark_mxfp8_gemv(ctx->d_mlp_q, ctx->d_mlp_s, &d_seg, 1u, M_blk, ctx->inter_dim, stream);
+            layer_gemv(ctx, ctx->d_mlp_q, ctx->d_mlp_s, &d_seg, 1u, M_blk, ctx->inter_dim, stream);
             int rc = ctx->w.allreduce_fn(ctx->w.allreduce_user, ctx->d_tp_tmp, M_blk, DSPARK_HIDDEN, stream);
             if (rc != 0) return KIMI_FAST_ERR_RDMA;
             launch_dspark_add_residual(ctx->d_x, ctx->d_tp_tmp, M_blk, DSPARK_HIDDEN, stream);
@@ -581,7 +594,7 @@ KimiFastStatus dspark_tree_ingest_taps_5ptrs(
                 {L.w_k, L.s_k, ctx->d_k_ctx_tmp, ctx->kv_dim, 0u},
                 {L.w_v, L.s_v, ctx->d_v_ctx_tmp, ctx->kv_dim, 0u}
             };
-            launch_dspark_mxfp8_gemv(ctx->d_ctx_q, ctx->d_ctx_s, kv_segs, 2u, chunk, DSPARK_HIDDEN, stream);
+            layer_gemv(ctx, ctx->d_ctx_q, ctx->d_ctx_s, kv_segs, 2u, chunk, DSPARK_HIDDEN, stream);
             launch_dspark_qk_norm_rope(
                 ctx->d_k_ctx_tmp, L.k_norm, nullptr, chunk, ctx->w.local_kv_heads,
                 ctx->d_k_cache[l], ctx->d_v_ctx_tmp, ctx->d_v_cache[l],
@@ -692,7 +705,7 @@ static KimiFastStatus draft_step_impl(
                     {L.w_k, L.s_k, ctx->d_k_ctx_tmp, ctx->kv_dim, 0u},
                     {L.w_v, L.s_v, ctx->d_v_ctx_tmp, ctx->kv_dim, 0u}
                 };
-                launch_dspark_mxfp8_gemv(ctx->d_ctx_q, ctx->d_ctx_s, kv_segs, 2u, chunk, DSPARK_HIDDEN, stream);
+                layer_gemv(ctx, ctx->d_ctx_q, ctx->d_ctx_s, kv_segs, 2u, chunk, DSPARK_HIDDEN, stream);
                 launch_dspark_qk_norm_rope(
                     ctx->d_k_ctx_tmp, L.k_norm, nullptr, chunk, ctx->w.local_kv_heads,
                     ctx->d_k_cache[l], ctx->d_v_ctx_tmp, ctx->d_v_cache[l],
@@ -911,6 +924,76 @@ DSparkDraftConfig dspark_tree_default_config(void) {
     return c;
 }
 
+// Requantizes the five layers' MXFP8 GEMM weights to draft-only W6 tiles in one context-owned arena and copies the
+// per-layer norms beside them, so the context never reads the caller's layer storage again (the caller may release
+// it). Lossless: the target verifies every draft token. Rejects NaN weights or reserved scales.
+static KimiFastStatus convert_layers_w6(DSparkTreeCtx* ctx) {
+    using namespace kimi::dspark;
+    struct Conv { const uint8_t** w; const uint8_t** s; uint32_t N, K; uint64_t w6_off, s6_off; };
+    struct Norm { const __nv_bfloat16** p; uint32_t n; uint64_t off; };
+    constexpr uint32_t kPerLayer = 7u;
+    Conv cv[DSPARK_NUM_LAYERS * kPerLayer];
+    Norm nm[DSPARK_NUM_LAYERS * 4u];
+    const uint32_t q = ctx->q_dim, kv = ctx->kv_dim, ff = ctx->inter_dim, H = DSPARK_HIDDEN;
+    if ((ff & 63u) != 0u) return KIMI_FAST_ERR_INVALID_ARG;  // down_proj K and the 8-row W6 groups
+    uint64_t total = 0u;
+    auto take = [&](uint64_t bytes) { const uint64_t off = total; total += (bytes + 255u) & ~uint64_t(255); return off; };
+    for (uint32_t l = 0; l < DSPARK_NUM_LAYERS; l++) {
+        auto& L = ctx->w.layers[l];
+        const Conv lc[kPerLayer] = {{&L.w_q, &L.s_q, q, H, 0, 0},       {&L.w_k, &L.s_k, kv, H, 0, 0},
+                                    {&L.w_v, &L.s_v, kv, H, 0, 0},      {&L.w_o, &L.s_o, H, q, 0, 0},
+                                    {&L.w_gate, &L.s_gate, ff, H, 0, 0}, {&L.w_up, &L.s_up, ff, H, 0, 0},
+                                    {&L.w_down, &L.s_down, H, ff, 0, 0}};
+        for (uint32_t i = 0; i < kPerLayer; i++) {
+            Conv c = lc[i];
+            if (!*c.w || !*c.s) return KIMI_FAST_ERR_INVALID_ARG;
+            c.w6_off = take(uint64_t(c.N) * c.K / 4u * 3u);
+            c.s6_off = take(uint64_t(c.N) * (c.K >> 5u));
+            cv[l * kPerLayer + i] = c;
+        }
+        const Norm ln[4] = {{&L.input_ln, H, 0}, {&L.post_ln, H, 0}, {&L.q_norm, DSPARK_HEAD_DIM, 0},
+                            {&L.k_norm, DSPARK_HEAD_DIM, 0}};
+        for (uint32_t i = 0; i < 4u; i++) {
+            Norm n = ln[i];
+            if (!*n.p) return KIMI_FAST_ERR_INVALID_ARG;
+            n.off = take(uint64_t(n.n) * sizeof(__nv_bfloat16));
+            nm[l * 4u + i] = n;
+        }
+    }
+    uint32_t* d_bad = nullptr;
+    if (cudaMalloc(reinterpret_cast<void**>(&ctx->d_layer_arena), total) != cudaSuccess) {
+        ctx->d_layer_arena = nullptr;
+        return KIMI_FAST_ERR_OOM;
+    }
+    if (cudaMalloc(reinterpret_cast<void**>(&d_bad), sizeof(uint32_t)) != cudaSuccess) return KIMI_FAST_ERR_OOM;
+    uint8_t* base = ctx->d_layer_arena;
+    bool ok = cudaMemset(d_bad, 0, sizeof(uint32_t)) == cudaSuccess;
+    for (const Conv& c : cv) {
+        ok = ok && launch_dspark_quant_w6(*c.w, *c.s, base + c.w6_off, base + c.s6_off, c.N, c.K, d_bad, nullptr);
+    }
+    for (const Norm& n : nm) {
+        ok = ok && cudaMemcpyAsync(base + n.off, *n.p, uint64_t(n.n) * sizeof(__nv_bfloat16), cudaMemcpyDefault,
+                                   nullptr) == cudaSuccess;
+    }
+    uint32_t bad = 1u;
+    ok = (cudaStreamSynchronize(nullptr) == cudaSuccess) && ok &&
+         cudaMemcpy(&bad, d_bad, sizeof(bad), cudaMemcpyDeviceToHost) == cudaSuccess;
+    cudaFree(d_bad);
+    if (!ok) return KIMI_FAST_ERR_CUDA;
+    if (bad != 0u) {
+        std::fprintf(stderr, "[dspark_tree] layer weights hold E4M3 NaN bytes or reserved UE8M0 scales; "
+                     "refusing the W6A8 draft layers\n");
+        return KIMI_FAST_ERR_FORMAT;
+    }
+    for (const Conv& c : cv) {
+        *c.w = base + c.w6_off;
+        *c.s = base + c.s6_off;
+    }
+    for (const Norm& n : nm) *n.p = reinterpret_cast<const __nv_bfloat16*>(base + n.off);
+    ctx->layers_w6 = true;
+    return KIMI_FAST_OK;
+}
+
 KimiFastStatus dspark_tree_init(
     const DSparkWeightsRef* weights, uint32_t max_kv_len, DSparkTreeCtx** out_ctx)
 {
@@ -1038,10 +1121,13 @@ KimiFastStatus dspark_tree_init(
     }
     launch_pack_draft_head(ctx->w.lm_head_w, ctx->w.lm_head_s, ctx->draft_weights,
                            ctx->draft_params, ctx->local_vocab, nullptr);
-    if (cudaGetLastError() != cudaSuccess || cudaStreamSynchronize(nullptr) != cudaSuccess) {
+    KimiFastStatus st = (cudaGetLastError() == cudaSuccess && cudaStreamSynchronize(nullptr) == cudaSuccess)
+                            ? KIMI_FAST_OK : KIMI_FAST_ERR_CUDA;
+    if (st == KIMI_FAST_OK && ctx->w.draft_w6a8_layers) st = convert_layers_w6(ctx);
+    if (st != KIMI_FAST_OK) {
         ctx->release();
         delete ctx;
-        return KIMI_FAST_ERR_CUDA;
+        return st;
     }
     *out_ctx = ctx;
     return KIMI_FAST_OK;
@@ -1159,7 +1245,7 @@ KimiFastStatus dspark_tree_ingest_ctx_bf16(
                 {L.w_k, L.s_k, ctx->d_k_ctx_tmp, ctx->kv_dim, 0u},
                 {L.w_v, L.s_v, ctx->d_v_ctx_tmp, ctx->kv_dim, 0u}
             };
-            launch_dspark_mxfp8_gemv(ctx->d_ctx_q, ctx->d_ctx_s, kv_segs, 2u, chunk, DSPARK_HIDDEN, stream);
+            layer_gemv(ctx, ctx->d_ctx_q, ctx->d_ctx_s, kv_segs, 2u, chunk, DSPARK_HIDDEN, stream);
             launch_dspark_qk_norm_rope(
                 ctx->d_k_ctx_tmp, L.k_norm, nullptr, chunk, ctx->w.local_kv_heads,
                 ctx->d_k_cache[l], ctx->d_v_ctx_tmp, ctx->d_v_cache[l],
@@ -1289,7 +1375,7 @@ static KimiFastStatus record_batch_drafts(DSparkTreeCtx* ctx, uint32_t total_blk
                     {L.w_k, L.s_k, ctx->d_k_ctx_tmp, ctx->kv_dim, 0u},
                     {L.w_v, L.s_v, ctx->d_v_ctx_tmp, ctx->kv_dim, 0u}
                 };
-                launch_dspark_mxfp8_gemv(ctx->d_ctx_q, ctx->d_ctx_s, kv_segs, 2u, chunk, DSPARK_HIDDEN, stream);
+                layer_gemv(ctx, ctx->d_ctx_q, ctx->d_ctx_s, kv_segs, 2u, chunk, DSPARK_HIDDEN, stream);
                 launch_dspark_qk_norm_rope_scatter(
                     ctx->d_k_ctx_tmp, L.k_norm, ctx->d_batch_meta->tap_rows + done,
                     chunk, ctx->w.local_kv_heads, l, ctx->multi_kv_window,
@@ -1315,7 +1401,7 @@ static KimiFastStatus record_batch_drafts(DSparkTreeCtx* ctx, uint32_t total_blk
                 {L.w_k, L.s_k, ctx->d_k_ctx_tmp, ctx->kv_dim, 0u},
                 {L.w_v, L.s_v, ctx->d_v_ctx_tmp, ctx->kv_dim, 0u}
             };
-            launch_dspark_mxfp8_gemv(ctx->d_ctx_q, ctx->d_ctx_s, kv_segs, 2u, inline_ctx_rows, DSPARK_HIDDEN, stream);
+            layer_gemv(ctx, ctx->d_ctx_q, ctx->d_ctx_s, kv_segs, 2u, inline_ctx_rows, DSPARK_HIDDEN, stream);
             launch_dspark_qk_norm_rope_scatter(
                 ctx->d_k_ctx_tmp, L.k_norm, ctx->d_batch_meta->tap_rows,
                 inline_ctx_rows, ctx->w.local_kv_heads, l, ctx->multi_kv_window,
@@ -1329,7 +1415,7 @@ static KimiFastStatus record_batch_drafts(DSparkTreeCtx* ctx, uint32_t total_blk
             {L.w_k, L.s_k, ctx->d_k_blk, ctx->kv_dim, 0u},
             {L.w_v, L.s_v, ctx->d_v_blk, ctx->kv_dim, 0u}
         };
-        launch_dspark_mxfp8_gemv(ctx->d_x_q, ctx->d_x_s, qkv_segs, 3u, total_blk_rows, DSPARK_HIDDEN, stream);
+        layer_gemv(ctx, ctx->d_x_q, ctx->d_x_s, qkv_segs, 3u, total_blk_rows, DSPARK_HIDDEN, stream);
 
         launch_dspark_qk_norm_rope(
             ctx->d_q, L.q_norm, ctx->d_batch_meta->blk_pos, total_blk_rows, ctx->w.local_q_heads,
@@ -1349,10 +1435,10 @@ static KimiFastStatus record_batch_drafts(DSparkTreeCtx* ctx, uint32_t total_blk
 
         if (!use_tp) {
             Mxfp8Seg o_seg = {L.w_o, L.s_o, ctx->d_x, DSPARK_HIDDEN, 1u};
-            launch_dspark_mxfp8_gemv(ctx->d_attn_q, ctx->d_attn_s, &o_seg, 1u, total_blk_rows, ctx->q_dim, stream);
+            layer_gemv(ctx, ctx->d_attn_q, ctx->d_attn_s, &o_seg, 1u, total_blk_rows, ctx->q_dim, stream);
         } else {
             Mxfp8Seg o_seg = {L.w_o, L.s_o, ctx->d_tp_tmp, DSPARK_HIDDEN, 0u};
-            launch_dspark_mxfp8_gemv(ctx->d_attn_q, ctx->d_attn_s, &o_seg, 1u, total_blk_rows, ctx->q_dim, stream);
+            layer_gemv(ctx, ctx->d_attn_q, ctx->d_attn_s, &o_seg, 1u, total_blk_rows, ctx->q_dim, stream);
             if (ctx->w.allreduce_fn(ctx->w.allreduce_user, ctx->d_tp_tmp, total_blk_rows, DSPARK_HIDDEN, stream) != 0) {
                 return KIMI_FAST_ERR_RDMA;
             }
@@ -1365,15 +1451,15 @@ static KimiFastStatus record_batch_drafts(DSparkTreeCtx* ctx, uint32_t total_blk
             {L.w_gate, L.s_gate, ctx->d_gate, ctx->inter_dim, 0u},
             {L.w_up,   L.s_up,   ctx->d_up,   ctx->inter_dim, 0u}
         };
-        launch_dspark_mxfp8_gemv(ctx->d_x_q, ctx->d_x_s, mlp1, 2u, total_blk_rows, DSPARK_HIDDEN, stream);
+        layer_gemv(ctx, ctx->d_x_q, ctx->d_x_s, mlp1, 2u, total_blk_rows, DSPARK_HIDDEN, stream);
         launch_dspark_swiglu_quant(ctx->d_gate, ctx->d_up, ctx->d_mlp_q, ctx->d_mlp_s,
                                    total_blk_rows, ctx->inter_dim, stream);
         if (!use_tp) {
             Mxfp8Seg d_seg = {L.w_down, L.s_down, ctx->d_x, DSPARK_HIDDEN, 1u};
-            launch_dspark_mxfp8_gemv(ctx->d_mlp_q, ctx->d_mlp_s, &d_seg, 1u, total_blk_rows, ctx->inter_dim, stream);
+            layer_gemv(ctx, ctx->d_mlp_q, ctx->d_mlp_s, &d_seg, 1u, total_blk_rows, ctx->inter_dim, stream);
         } else {
             Mxfp8Seg d_seg = {L.w_down, L.s_down, ctx->d_tp_tmp, DSPARK_HIDDEN, 0u};
-            launch_dspark_mxfp8_gemv(ctx->d_mlp_q, ctx->d_mlp_s, &d_seg, 1u, total_blk_rows, ctx->inter_dim, stream);
+            layer_gemv(ctx, ctx->d_mlp_q, ctx->d_mlp_s, &d_seg, 1u, total_blk_rows, ctx->inter_dim, stream);
             if (ctx->w.allreduce_fn(ctx->w.allreduce_user, ctx->d_tp_tmp, total_blk_rows, DSPARK_HIDDEN, stream) != 0) {
                 return KIMI_FAST_ERR_RDMA;
             }

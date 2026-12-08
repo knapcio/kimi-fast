@@ -9,7 +9,7 @@ NVCCFLAGS := -O3 -std=c++17 -gencode arch=$(ARCH),code=$(CODE) -I. -I../include 
 CXXFLAGS  := -O3 -std=c++17 -I. -I../include -I../spec_boost_v7 -I$(CUDA_HOME)/include -fPIC -Wall -Wextra -fopenmp
 LDFLAGS   := -L$(CUDA_HOME)/lib64 -lcudart -lpthread -lgomp
 
-OBJS            := dspark_kernels.o dspark_tree_builder.o dspark_verify_host.o
+OBJS            := dspark_kernels.o dspark_w6_quant.o dspark_tree_builder.o dspark_verify_host.o
 SPEC_BOOST_LIB  := ../spec_boost_v7/libkimi_spec_boost_v7.a
 SPEC_BOOST_DEPS := kimi_dspark_tree.h ../include/kimi_fast.h \
                    ../spec_boost_v7/kimi_spec_boost_v7.h \
@@ -23,7 +23,12 @@ SPEC_BOOST_DEPS := kimi_dspark_tree.h ../include/kimi_fast.h \
 
 all: libdspark_tree.a test_dspark_tree test_coupled_gumbel_gpu
 
-dspark_kernels.o: dspark_kernels.cu dspark_kernels.cuh kimi_dspark_tree.h ../include/kimi_fast.h ../include/kimi_ptx.cuh
+dspark_kernels.o: dspark_kernels.cu dspark_kernels.cuh kimi_dspark_tree.h ../include/kimi_fast.h ../include/kimi_ptx.cuh \
+                 ../include/kimi_turbo.cuh ../include/kimi_turbo_w6a8.cuh
+	$(NVCC) $(NVCCFLAGS) -c $< -o $@
+
+dspark_w6_quant.o: dspark_w6_quant.cu dspark_kernels.cuh kimi_dspark_tree.h ../include/kimi_fast.h \
+                  ../include/kimi_turbo.cuh ../include/kimi_turbo_w6a8.cuh
 	$(NVCC) $(NVCCFLAGS) -c $< -o $@
 
 dspark_tree_builder.o: dspark_tree_builder.cpp kimi_dspark_tree.h dspark_kernels.cuh ../include/kimi_fast.h ../include/kimi_loader.h ../spec_boost_v7/kimi_spec_boost_v7.h

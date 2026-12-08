@@ -94,7 +94,7 @@ FORCE:
 src/engine_api.o src/engine_batch.o src/engine_decode.o src/engine_prefill.o: spec_boost_v7/copy_index.hpp src/engine_state.h
 src/engine_api.o: spec_boost_v7/spec_horizon.hpp
 
-$(DSPARK_LIB): dspark_tree/kimi_dspark_tree.h dspark_tree/dspark_kernels.cuh dspark_tree/dspark_kernels.cu dspark_tree/dspark_tree_builder.cpp dspark_tree/dspark_verify_host.cpp include/kimi_fast.h include/kimi_loader.h
+$(DSPARK_LIB): dspark_tree/kimi_dspark_tree.h dspark_tree/dspark_kernels.cuh dspark_tree/dspark_kernels.cu dspark_tree/dspark_w6_quant.cu dspark_tree/dspark_tree_builder.cpp dspark_tree/dspark_verify_host.cpp include/kimi_fast.h include/kimi_loader.h include/kimi_ptx.cuh include/kimi_turbo.cuh include/kimi_turbo_w6a8.cuh
 	$(MAKE) -C dspark_tree CUDA_HOME="$(CUDA_HOME)" NVCC="$(NVCC)" libdspark_tree.a
 
 $(SPEC_BOOST_LIB): spec_boost_v7/kimi_spec_boost_v7.h spec_boost_v7/sam_grace.hpp spec_boost_v7/sam_grace.cpp spec_boost_v7/skeleton_sam.hpp spec_boost_v7/skeleton_sam.cpp spec_boost_v7/draft_rls.cpp spec_boost_v7/spec_coupled.cpp spec_boost_v7/dspark_online_ttt.cuh spec_boost_v7/dspark_online_ttt.cu include/kimi_fast.h dspark_tree/kimi_dspark_tree.h

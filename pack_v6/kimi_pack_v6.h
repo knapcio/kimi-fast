@@ -342,6 +342,8 @@ bool pack_shard_v6(const PackV6Options& opts, PackV6Summary* out_summary = nullp
 
 // 2 MiB HOST_NUMA VMM allocation handle (self-contained in pack_v6, RAII-safe).
 // Supports both monolithic alloc() and pipelined chunked physical backing inside ONE contiguous VA!
+// len == 0 with handle != 0: a slab its owner already unmapped but whose cuMemRelease failed (kimi_pack_bridge
+// slab retirement); VmmBuf::free then only retries the release.
 struct VmmSlab {
     size_t   off    = 0;
     size_t   len    = 0;

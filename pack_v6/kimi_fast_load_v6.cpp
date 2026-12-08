@@ -161,10 +161,9 @@ void VmmBuf::free() {
     if (is_vmm) {
         CUdeviceptr base = reinterpret_cast<CUdeviceptr>(ptr);
         for (const auto& s : slabs) {
-            if (s.len > 0 && s.handle != 0) {
-                cuMemUnmap(base + s.off, s.len);
-                cuMemRelease(static_cast<CUmemGenericAllocationHandle>(s.handle));
-            }
+            if (s.handle == 0) continue;
+            if (s.len > 0) cuMemUnmap(base + s.off, s.len);  // len == 0: already unmapped (see VmmSlab)
+            cuMemRelease(static_cast<CUmemGenericAllocationHandle>(s.handle));
         }
         cuMemAddressFree(base, alloc_bytes);
     } else {

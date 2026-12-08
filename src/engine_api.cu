@@ -75,6 +75,7 @@ KimiEngine::~KimiEngine() {
     }
     if (stream_side) cudaStreamDestroy(stream_side);
     if (stream_main) cudaStreamDestroy(stream_main);
+    dspark.free();
     if (pack_v6_handle) {
         // Clear non-owning pointer aliases before freeing pack_v6 VMM slabs!
         for (auto& L : layers) L.moe_tp6_buf.ptr = nullptr;
@@ -82,7 +83,6 @@ KimiEngine::~KimiEngine() {
         free_pack_v6_bridge(pack_v6_handle);
         pack_v6_handle = nullptr;
     } else {
-        dspark.free();
         lm_head_buf.free();
         embed_buf.free();
         for (auto& L : layers) {
@@ -969,6 +969,8 @@ struct EngineInit {
                                   (eng->turbo                 ? (1u << 15) : 0u) |  // lossy --turbo
                                   // --turbo weight profile (0 W4, 1 W6, 2 HYBRID); 0 without --turbo
                                   (eng->turbo ? ((kimi::turbo_profile() & 3u) << 22) : 0u) |
+                                  // startup-only: draft-only W6A8 DSpark layers (no KV / output change)
+                                  (kimi::KIMI_DSPARK_DRAFT_W6A8 ? (1u << 24) : 0u) |
                                   pf_wire_cut_bits;
             local_d.max_concurrency       = eng->max_concurrency;
             constexpr uint32_t tmp_mla_code = (262144u - 81920u) >> 8u;
@@ -1114,7 +1116,8 @@ struct EngineInit {
             // + bits 19..20 replicated shared K2 / router schedule + bit 21 MoE Down RS pass plan) and keep persistent
             // cache magic at KIMIV807 so upgrades & 0-ULP toggles preserve on-disk L2 NVMe cache. Retain bit 28 (absorbed sparse MLA),
             // sharded_kv bits 18..28 (SH_TMP_MLA_CAP), and sched_ready bits 12..14 (KDA inter48,
-            // MoE pre-WHT FC1 and post-WHT Down) because they can alter arithmetic/state.
+            // MoE pre-WHT FC1 and post-WHT Down) because they can alter arithmetic/state. sched_ready bit 24
+            // (draft-only W6A8 DSpark layers) is masked: the draft format never changes the KV cache.
             // Full unmasked local_d is checked across ranks in KIMIV815.
             kimi::StartupDigest fp_d = local_d;
             fp_d.magic          = kimi::KIMI_V8_NVME_FP_MAGIC;
@@ -1167,8 +1170,30 @@ struct EngineInit {
         return KIMI_FAST_OK;
     }
 
+    // The DSpark context holds W6 copies of its layer weights and norms (draft_w6a8_layers): return the MXFP8 layer
+    // storage (the safetensors layer arena, or the pack's SEC_DSPARK slabs that hold only layer tensors) and clear
+    // the now dangling layer pointers.
+    KimiFastStatus release_dspark_mxfp8_layers() {
+        uint64_t released = 0ull;
+        if (eng->dspark.layer_buf.ptr) {
+            released = eng->dspark.layer_buf.alloc_bytes;
+            if (!eng->dspark.layer_buf.free()) {
+                std::fprintf(stderr, "[kimi_fast r%u] freeing the MXFP8 DSpark layer arena failed\n", cfg->rank);
+                return KIMI_FAST_ERR_CUDA;
+            }
+        } else if (eng->pack_v6_handle &&
+                   !kimi::pack_v6_release_dspark_layer_slabs(eng->pack_v6_handle, eng->dspark, &released)) {
+            std::fprintf(stderr, "[kimi_fast r%u] releasing the MXFP8 DSpark layer slabs failed\n", cfg->rank);
+            return KIMI_FAST_ERR_CUDA;
+        }
+        for (auto& L : eng->dspark.layers) L = kimi::LoadedDSparkLayer{};
+        std::fprintf(stderr, "[kimi_fast r%u] DSpark W6A8 draft layers (draft-only, lossless): %.1f MiB of MXFP8 "
+                     "layer weights released\n", cfg->rank, double(released) / 1048576.0);
+        return KIMI_FAST_OK;
+    }
+
     KimiFastStatus init_draft_and_capture_graphs() {
-        // 5. Initialize TP6 MXFP8 DSpark SpecTree runtime
+        // 5. Initialize the TP6 DSpark SpecTree runtime (draft-only W6A8 layers)
         if (eng->dspark.loaded) {
             DSparkWeightsRef dref{};
             kimi::dspark::fill_weights_from_loaded(
@@ -1211,7 +1236,11 @@ struct EngineInit {
                     return agreed[0] ? KIMI_FAST_OK : KIMI_FAST_ERR_CUDA;
                 };
             }
+            // Draft-only W6A8 layers: lossless (the target verifies every draft token) and the context keeps its
+            // own copies, so the MXFP8 layer storage is released before the ranks agree on the init status.
+            dref.draft_w6a8_layers = kimi::KIMI_DSPARK_DRAFT_W6A8 ? 1u : 0u;
             auto init_status = dspark_tree_init(&dref, DSPARK_SLIDING_WINDOW, &eng->dspark_ctx);
+            if (init_status == KIMI_FAST_OK && dref.draft_w6a8_layers) init_status = release_dspark_mxfp8_layers();
             if (dref.agree_batch_launch) {
                 uint8_t ready = 1;
                 init_status = dref.agree_batch_launch(eng, init_status, &ready);

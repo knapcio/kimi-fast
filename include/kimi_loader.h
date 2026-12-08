@@ -152,7 +152,8 @@ struct LoadedDSpark {
     uint32_t local_q_heads  = 96;
     uint32_t local_kv_heads = 16;
     uint32_t local_inter    = 14336;
-    HostNumaBuf buf;
+    HostNumaBuf buf;        // safetensors path: w_fc, norms, confidence + Markov heads
+    HostNumaBuf layer_buf;  // safetensors path: the 5 layers (freed once the draft context holds W6 copies)
     uint8_t*       w_fc = nullptr; uint8_t* s_fc = nullptr;  // [7168, 35840]
     __nv_bfloat16* hidden_norm = nullptr;                    // [7168]
     __nv_bfloat16* final_norm  = nullptr;                    // [7168]
@@ -162,7 +163,7 @@ struct LoadedDSpark {
     __nv_bfloat16* markov_w2   = nullptr;                    // [163840, 512]
     LoadedDSparkLayer layers[5];
 
-    void free() { buf.free(); loaded = false; }
+    void free() { buf.free(); layer_buf.free(); loaded = false; }
 };
 
 // Direct exlr8-v4 loader (zero extra disk usage; streams into 2 MiB HOST_NUMA VMM)
