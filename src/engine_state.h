@@ -118,7 +118,7 @@ struct StartupDigest {
     uint32_t batch_spec_cfg;
 };
 static_assert(sizeof(StartupDigest) == 136u, "StartupDigest wire size must remain 136 bytes");
-static constexpr uint64_t KIMI_V8_DIGEST_MAGIC  = 0x4B494D4956383038ull;  // "KIMIV808" (wire handshake)
+static constexpr uint64_t KIMI_V8_DIGEST_MAGIC  = 0x4B494D4956383039ull;  // "KIMIV809" (wire handshake)
 static constexpr uint64_t KIMI_V8_NVME_FP_MAGIC = 0x4B494D4956383037ull;  // "KIMIV807" (persistent L2 cache compat)
 
 // Lazily allocated chunked-prefill workspace (supports req_m=256 ~85 MiB or 1024 ~330 MiB, reused across prompts!)
@@ -590,6 +590,11 @@ struct KimiEngine {
     uint32_t batch_spec_max_bseq      = 6u;     // KIMI_FAST_BATCH_SPEC_MAX_BSEQ (2..6)
     uint32_t batch_spec_max_rows      = 16u;    // KIMI_FAST_BATCH_SPEC_MAX_ROWS (4..16)
     uint32_t batch_spec_window        = 2048u;  // KIMI_FAST_BATCH_SPEC_WINDOW (1024 in 2M mode, else 2048)
+    bool     opt_batch_fast30         = false;  // KIMI_FAST_BATCH_FAST30 (Fast-30 comm & shared overlap for B<=16)
+    bool     opt_batch_opt_budget     = true;   // KIMI_FAST_BATCH_OPT_BUDGET (KDA pool+reclaim, b_cap=8, max_cached=4, optimal c_cap)
+    bool     opt_batch_shkv_seqdedup  = false;  // KIMI_FAST_BATCH_SHKV_SEQDEDUP (seq-level UU dedup + credit_fast in shkv_begin_slot)
+    uint32_t batch_c2_k               = 0u;     // KIMI_FAST_BATCH_C2_K ([2..6], 0 = auto)
+    uint32_t batch_c4_k               = 0u;     // KIMI_FAST_BATCH_C4_K ([2..4], 0 = auto)
     bool     batch_dspark_slots_ready = false;
     uint8_t  dspark_slot_used[DSPARK_MULTI_MAX_SLOTS] = {};
     bool opt_v8_profile           = false;
@@ -648,7 +653,7 @@ struct KimiEngine {
         uint32_t max_own_bkt  = 0u;
         uint32_t dsa_scr_cap  = 0u;
         uint32_t dsa_scr_rows = 0u;
-        uint32_t flags_bits   = 0u;  // bit0=kda_splitv, bit1=rtr_overlap, bit2=bucket_b, bit3..4=decode_split_shared
+        uint32_t flags_bits   = 0u;  // bit0=kda_splitv, bit1=rtr_overlap, bit2=bucket_b, bit3..4=decode_split_shared, bit5=tree_spec, bit6=capture_taps, bit7=batch_fast30, bit8=shkv_seqdedup
         bool operator==(const BatchGraphKey& o) const {
             return s_cap == o.s_cap && b_cap == o.b_cap && any_dsa == o.any_dsa &&
                    sharded_mode == o.sharded_mode && max_blks_bkt == o.max_blks_bkt &&

@@ -126,6 +126,7 @@ typedef struct DSparkWeightsRef {
     uint32_t               fc_out_count;       // 0/7168 (replicated) or TP6 row count (1216 / 1184)
     DSparkAllGatherColsFn  fc_allgather_fn;
     void*                  fc_allgather_user;
+    uint32_t               callbacks_graph_safe; // 1 = installed callbacks only enqueue stream work (CUDA Graph replay-safe)
 } DSparkWeightsRef;
 
 // ============================================================================
@@ -327,8 +328,9 @@ void dspark_tree_reset_slot(
     uint32_t slot_id,
     uint32_t kv_min_pos);
 
-// Batched 1-Pass Eager DSpark Forward + Multi-CTA GPU SpecTree Build across num_reqs streams (1..8)
+// Batched 1-Pass DSpark Forward + Multi-CTA GPU SpecTree Build across num_reqs streams (1..8)
 // in ONE M_blk = sum(reqs[q].draft_len) <= 16 pass! Writes out_trees[0..num_reqs-1].
+// Supports optional CUDA Graph capture/replay via KIMI_FAST_BATCH_DSPARK_GRAPH=1 (default 0: eager).
 KimiFastStatus dspark_tree_build_batched_1pass(
     DSparkTreeCtx* ctx,
     const DSparkBatchSeqReq* reqs,
@@ -337,6 +339,13 @@ KimiFastStatus dspark_tree_build_batched_1pass(
     uint32_t adaptive,
     DSparkDraftTree* out_trees,
     cudaStream_t stream);
+
+// Read-only batched CUDA Graph telemetry (capture count, replay count, cached entry count).
+void dspark_tree_get_batch_graph_stats(
+    const DSparkTreeCtx* ctx,
+    uint64_t* out_captures,
+    uint64_t* out_replays,
+    uint32_t* out_cached);
 
 // 100% Lossless (KL = 0.0) Tree Verifier:
 // - GREEDY: uses target_tokens[num_nodes] (fast path) OR argmax of target_logits[num_nodes, vocab].

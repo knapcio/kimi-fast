@@ -1648,14 +1648,17 @@ void dspark_taps5_quant_batched_kernel(
     uint8_t* __restrict__ out_q,
     uint8_t* __restrict__ out_s,
     uint32_t num_rows,
+    const uint32_t* __restrict__ num_rows_dev,
     uint32_t tap_col_offset,
     uint32_t total_k)
 {
+    uint32_t eff_rows = num_rows_dev ? (*num_rows_dev) : num_rows;
+    if (eff_rows > num_rows) eff_rows = num_rows;
     uint32_t row = blockIdx.y;
     uint32_t blk = blockIdx.x * 8u + (threadIdx.x >> 5u);
     uint32_t lane = threadIdx.x & 31u;
     uint32_t kb_total = total_k >> 5u;
-    if (row >= num_rows || blk >= kb_total) return;
+    if (row >= eff_rows || blk >= kb_total) return;
 
     uint32_t global_col = tap_col_offset + blk * 32u + lane;
     uint32_t tap_idx = global_col / DSPARK_HIDDEN;
@@ -1676,6 +1679,7 @@ void dspark_qk_norm_rope_scatter_kernel(
     const __nv_bfloat16* __restrict__ norm_w,
     const DSparkBatchTapRow* __restrict__ tap_rows,
     uint32_t M,
+    const uint32_t* __restrict__ M_dev,
     uint32_t num_heads,
     uint32_t layer,
     uint32_t slot_kv_window,
@@ -1683,10 +1687,12 @@ void dspark_qk_norm_rope_scatter_kernel(
     const __nv_bfloat16* __restrict__ v_in,
     __nv_bfloat16* __restrict__ slot_v_slab)
 {
+    uint32_t M_eff = M_dev ? (*M_dev) : M;
+    if (M_eff > M) M_eff = M;
     uint32_t row  = blockIdx.y;
     uint32_t head = blockIdx.x * 8u + (threadIdx.x >> 5u);
     uint32_t lane = threadIdx.x & 31u;
-    if (row >= M || head >= num_heads || slot_kv_window == 0u) return;
+    if (row >= M_eff || head >= num_heads || slot_kv_window == 0u) return;
 
     uint64_t h_off = (uint64_t(row) * num_heads + head) * DSPARK_HEAD_DIM;
     float v0 = __bfloat162float(k_in[h_off + lane]);
@@ -2099,12 +2105,12 @@ void launch_dspark_taps5_quant_batched(
     const DSparkBatchTapRow* tap_rows_dev,
     uint8_t* out_q, uint8_t* out_s,
     uint32_t num_rows, uint32_t tap_col_offset, uint32_t total_k,
-    cudaStream_t stream)
+    cudaStream_t stream, const uint32_t* num_rows_dev)
 {
     if (num_rows == 0u || total_k == 0u) return;
     dim3 g(((total_k >> 5u) + 7u) / 8u, num_rows);
     dspark_taps5_quant_batched_kernel<<<g, 256, 0, stream>>>(
-        tap_rows_dev, out_q, out_s, num_rows, tap_col_offset, total_k);
+        tap_rows_dev, out_q, out_s, num_rows, num_rows_dev, tap_col_offset, total_k);
 }
 
 void launch_dspark_qk_norm_rope_scatter(
@@ -2112,12 +2118,12 @@ void launch_dspark_qk_norm_rope_scatter(
     const DSparkBatchTapRow* tap_rows_dev,
     uint32_t M, uint32_t num_heads, uint32_t layer, uint32_t slot_kv_window,
     __nv_bfloat16* slot_k_slab, const __nv_bfloat16* v_in, __nv_bfloat16* slot_v_slab,
-    cudaStream_t stream)
+    cudaStream_t stream, const uint32_t* M_dev)
 {
     if (M == 0u || num_heads == 0u || slot_kv_window == 0u) return;
     dim3 g((num_heads + 7u) / 8u, M);
     dspark_qk_norm_rope_scatter_kernel<<<g, 256, 0, stream>>>(
-        k_in, norm_w, tap_rows_dev, M, num_heads, layer, slot_kv_window,
+        k_in, norm_w, tap_rows_dev, M, M_dev, num_heads, layer, slot_kv_window,
         slot_k_slab, v_in, slot_v_slab);
 }
 

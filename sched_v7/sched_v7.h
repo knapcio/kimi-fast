@@ -321,6 +321,14 @@ SchedStatus sched_v7_commit_batch(
 // Returns total bytes reclaimed.
 uint64_t    sched_v7_prefix_cache_evict_lru(SchedEngine* eng, uint64_t target_free_bytes);
 
+// Deterministically reclaims up to `target_slots` exclusively-owned KDA checkpoints from the prefix
+// cache (unpinned nodes first, then interior hierarchical thinning) while keeping KV pages intact.
+// Returns the number of KDA checkpoint slots released/retired.
+uint32_t    sched_v7_prefix_cache_reclaim_kda_slots(SchedEngine* eng, uint32_t target_slots);
+
+// Returns 1 if `seq_id` is eligible for zero-slot in-place non-speculative KDA on the next decode step.
+uint32_t    sched_v7_seq_can_inplace_kda(const SchedEngine* eng, uint32_t seq_id);
+
 // Returns count of currently cached 256-token prefix blocks.
 uint32_t    sched_v7_prefix_cache_num_blocks(const SchedEngine* eng);
 

@@ -475,6 +475,79 @@ uint64_t sched_v7_prefix_cache_evict_lru(SchedEngine* eng, uint64_t target_free_
     return freed_total;
 }
 
+uint32_t sched_v7_prefix_cache_reclaim_kda_slots(SchedEngine* eng, uint32_t target_slots) {
+    if (!eng || target_slots == 0u) return 0u;
+    eng->reclaim_all(eng->completed_epoch);
+    const uint64_t safe_ep = eng->safe_reclaim_epoch(eng->completed_epoch);
+    uint32_t reclaimed = 0u;
+
+    while (reclaimed < target_slots) {
+        // 1) Deterministically detach an exclusively-owned KDA checkpoint from an unpinned
+        //    prefix-cache node (oldest lru_tick, tie-broken by node_id; ready-epoch preferred)
+        //    without evicting KV-only leaves or discarding cached KV pages.
+        uint64_t victim_ready = 0ull;
+        uint64_t tick_ready   = std::numeric_limits<uint64_t>::max();
+        uint64_t victim_any   = 0ull;
+        uint64_t tick_any     = std::numeric_limits<uint64_t>::max();
+        for (const auto& kv : eng->prefix_cache.nodes) {
+            const auto& nd = kv.second;
+            const uint32_t slot = nd->kda_ckpt_slot;
+            if (nd->pin_count != 0u || slot == SCHED_INVALID_SLOT ||
+                slot >= eng->kda_pool.total_slots) {
+                continue;
+            }
+            if (eng->kda_pool.in_prefix_cache[slot] == 0u ||
+                eng->kda_pool.refcount[slot] != 1u) {
+                continue;
+            }
+            const uint64_t eff_use_ep = std::max(nd->last_use_epoch, eng->kda_pool.last_gpu_use_epoch[slot]);
+            if (eff_use_ep <= safe_ep &&
+                (nd->lru_tick < tick_ready ||
+                 (nd->lru_tick == tick_ready && (victim_ready == 0ull || nd->node_id < victim_ready)))) {
+                tick_ready   = nd->lru_tick;
+                victim_ready = nd->node_id;
+            }
+            if (nd->lru_tick < tick_any ||
+                (nd->lru_tick == tick_any && (victim_any == 0ull || nd->node_id < victim_any))) {
+                tick_any   = nd->lru_tick;
+                victim_any = nd->node_id;
+            }
+        }
+        uint64_t victim_id = (victim_ready != 0ull) ? victim_ready : victim_any;
+        if (victim_id != 0ull) {
+            auto it = eng->prefix_cache.nodes.find(victim_id);
+            if (it == eng->prefix_cache.nodes.end()) break;
+            kimi::sched::PrefixNode* nd = it->second.get();
+            const uint32_t old_slot   = nd->kda_ckpt_slot;
+            const uint64_t eff_use_ep = std::max(nd->last_use_epoch, eng->kda_pool.last_gpu_use_epoch[old_slot]);
+            nd->kda_ckpt_slot = SCHED_INVALID_SLOT;
+            eng->kda_pool.release_safe(old_slot, eff_use_ep, true);
+            eng->reclaim_all(eng->completed_epoch);
+            reclaimed++;
+            continue;
+        }
+        // 2) If all remaining KDA checkpoints are pinned, deterministically thin an interior one.
+        if (kimi::sched::prefix_cache_reclaim_interior_kda(eng, nullptr, SCHED_INVALID_SLOT, nullptr)) {
+            reclaimed++;
+            continue;
+        }
+        break;
+    }
+    return reclaimed;
+}
+
+uint32_t sched_v7_seq_can_inplace_kda(const SchedEngine* eng, uint32_t seq_id) {
+    if (!eng || seq_id >= eng->seqs.size() || eng->inplace_non_speculative == 0u) return 0u;
+    const auto& seq = eng->seqs[seq_id];
+    if (seq.state != SCHED_SEQ_DECODE) return 0u;
+    if (seq.kda_root_slot == SCHED_INVALID_SLOT ||
+        seq.kda_root_slot >= eng->kda_pool.total_slots) {
+        return 0u;
+    }
+    return (eng->kda_pool.refcount[seq.kda_root_slot] == 1u &&
+            eng->kda_pool.in_prefix_cache[seq.kda_root_slot] == 0u) ? 1u : 0u;
+}
+
 uint32_t sched_v7_prefix_cache_num_blocks(const SchedEngine* eng) {
     return eng ? static_cast<uint32_t>(eng->prefix_cache.nodes.size()) : 0u;
 }

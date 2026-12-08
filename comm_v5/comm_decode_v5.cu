@@ -2374,7 +2374,10 @@ void ar_f32_routed_norm_quant_fused_kernel(
     const uint32_t warp = tid >> 5u;
     const uint32_t lane = tid & 31u;
 
-    if (rows == 0u || rows > 8u || slot >= COMM_V5_DECODE_SLOTS) {
+    static_assert(16u * ROUTED_W * 4u <= COMM_V5_DECODE_SLOT_BYTES,
+                  "ar_f32_routed_norm_quant_fused rows=16 exceeds COMM_V5_DECODE_SLOT_BYTES");
+
+    if (rows == 0u || rows > 16u || slot >= COMM_V5_DECODE_SLOTS) {
         if (blockIdx.x == 0u && tid == 0u) set_gpu_err(mem, COMM_V5_ERR_INVALID_ARG);
         return;
     }
@@ -2889,12 +2892,12 @@ void kimi_comm_v5_ar_f32_routed_norm_quant_fused(
 {
     if (!mem || !mem->ctl) return;
     if (!moe_partials || !norm_w || !out_q || !out_s ||
-        rows == 0u || rows > 8u || slot >= COMM_V5_DECODE_SLOTS) {
+        rows == 0u || rows > 16u || slot >= COMM_V5_DECODE_SLOTS) {
         kimi_comm_v5::host_record_err(mem, COMM_V5_ERR_INVALID_ARG);
         return;
     }
-    uint32_t grid = rows;
-    if (mem->max_wait_ctas > 0u && grid > mem->max_wait_ctas) grid = mem->max_wait_ctas;
+    uint32_t cap  = decode_cta_cap(mem);
+    uint32_t grid = (rows > cap) ? cap : rows;
     cudaError_t pre = cudaPeekAtLastError();
     kimi_comm_v5::ar_f32_routed_norm_quant_fused_kernel<<<grid, 256, 0, stream>>>(
         *mem, moe_partials, topk_ids, norm_w, out_q, out_s,

@@ -29,7 +29,7 @@ void kimi_comm_v5_ar_bf16_fused_add_residual(
 // Fused MoE top-k=16 FP32 partial reduce + 3584-col FP32 AllReduce + Routed RMSNorm + MXFP8 quant
 // (0-ULP bit-exact with kimi_moe_reduce_topk16_f32 + kimi_comm_v5_ar_f32_plain_fused +
 // launch_routed_norm_quant). Keeps RDMA payload fixed at `rows * 3584` FP32 elements (CUDA Graph
-// safe) while guarding active rows via optional `d_active_rows` (rows in 1..8).
+// safe) while guarding active rows via optional `d_active_rows` (rows in 1..16).
 void kimi_comm_v5_ar_f32_routed_norm_quant_fused(
     const CommV5DevMem* mem,
     const float* moe_partials,

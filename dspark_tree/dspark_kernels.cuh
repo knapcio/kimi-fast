@@ -290,7 +290,12 @@ struct DSparkBatchMeta {
     uint32_t           blk_toks[DSPARK_MAX_TREE_NODES];
     uint32_t           blk_pos[DSPARK_MAX_TREE_NODES];
     GpuTreeBuildParams tree_params[DSPARK_MULTI_MAX_SLOTS];
+    uint32_t           total_tap_rows;  // Dynamic active tap count for CUDA Graph replay (0..16)
+    uint32_t           total_blk_rows;  // Active block rows (1..16)
+    uint32_t           num_reqs;        // Active requests (1..8)
+    uint32_t           _pad;
 };
+using BatchDSparkGraphState = DSparkBatchMeta;
 
 // 13. Batched 5-tap gather + MXFP8 act_quant across packed tap_rows[0..num_rows-1]
 void launch_dspark_taps5_quant_batched(
@@ -300,7 +305,8 @@ void launch_dspark_taps5_quant_batched(
     uint32_t num_rows,
     uint32_t tap_col_offset,
     uint32_t total_k,
-    cudaStream_t stream);
+    cudaStream_t stream,
+    const uint32_t* num_rows_dev = nullptr);
 
 // 14. Batched QK-RMSNorm + RoPE + multi-slot ring scatter into contiguous [slots, 5, W, kv_heads, 64]
 void launch_dspark_qk_norm_rope_scatter(
@@ -314,7 +320,8 @@ void launch_dspark_qk_norm_rope_scatter(
     __nv_bfloat16* slot_k_slab,
     const __nv_bfloat16* v_in,
     __nv_bfloat16* slot_v_slab,
-    cudaStream_t stream);
+    cudaStream_t stream,
+    const uint32_t* M_dev = nullptr);
 
 // 15. Batched Causal Sliding-Window GQA across isolated multi-seq KV slots + fused MXFP8 act_quant
 void launch_dspark_gqa_causal_quant_batched(
