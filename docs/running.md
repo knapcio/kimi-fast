@@ -12,7 +12,7 @@
 On NVIDIA GB10, Linux page cache and GPU memory share the same 128 GB LPDDR5x pool.
 - **Never** launch the cluster while a large checkpoint download, `rsync`, or `tar` is running.
 - Keep a per-node `MemAvailable` watchdog floor (`>= 1.5–3.5 GiB`) so no Spark hits the kernel OOM killer.
-- The recommended `v1.0.0` launch profile (`--max-model-len 1048576 --kv-cache-tokens 2097152`) leaves **`~9.5–10.6 GiB`** free unified RAM per node across all 6 Sparks. An expanded **`2.5M`** (`2,621,440`) exact sharded BF16 KV pool is available opt-in via `--kv-cache-tokens 2621440`; larger pool settings are clamped by the engine's unified-RAM guard.
+- The recommended `v1.2.0` launch profile (`--max-model-len 1048576 --kv-cache-tokens 2097152 --max-batch-rows 4096 --spec-len 8`) leaves **`~5.5–6.2 GiB`** free unified RAM per node with boot-gathered prefill replicas (`+3.30 GiB`/rank) and `92/92` decode MoE sign factoring (`15.39 MiB`/rank) active (estimated **`~8.9–9.5 GiB`** when prefill replicas are skipped). An expanded **`2.5M`** (`2,621,440`) exact sharded BF16 KV pool is available opt-in via `--kv-cache-tokens 2621440`; larger pool settings are clamped by the engine's unified-RAM guard.
 - TP6 prefill replicates the peer `shared_k2` and router shards when every rank has room for them: up to **`3.30 GiB`** per node (`2.38 GiB` with shared K2 only), so free RAM after boot drops by that amount. Ranks agree in lockstep and skip the replicas when the RAM plan or live `MemAvailable` leaves less than a `2 GiB` margin over the lazily allocated workspaces. Rank 0 logs the outcome as `prefill replicas: shared_k2=… router=…` at startup.
 
 ### Security & Trust Boundaries
@@ -89,7 +89,7 @@ The single-rank model test seeds the SAM corpus from one-row greedy predictions.
 
 `test_wide_single_read` needs no model files. It compares the wide kernels bit for bit with the 16-row tiles they replace: dense MXFP8 projections (all three dispatch shapes, both weight layouts), routed MoE grouping, partials and folded sums, and the shared expert MLP, at 17 to 64 rows. The routed MoE cases include one expert picked by 9, 16, 24, 32 or 64 rows of a step. It also prints the expert group count with and without wide grouping, and the number of distinct experts.
 
-A wide step (17 to 64 rows) reads each weight once per layer. Dense projections and the LM head apply each weight tile to every 16-row activation tile in the same CTA. Routed MoE groups all rows' top-16 picks in one table, and the shared expert MLP applies each weight tile to every 8-row group. The down_proj/router and up_proj all-gathers run once per layer for all rows. The attention and dense-FFN BF16 all-reduce runs once up to 50 rows and as two balanced pieces above that. The routed FP32 all-reduce and the shared-expert column reduce still run in 16-row pieces, because their fused kernels take at most 16 rows.
+A wide step (17 to 64 rows) reads each dense, shared-expert, and LM-head weight once per layer, and streams each routed expert once per group of up to 8 picking rows. Dense projections and the LM head apply each weight tile to every 16-row activation tile in the same CTA. Routed MoE groups all rows' top-16 picks in one table, and the shared expert MLP applies each weight tile to every 8-row group. The down_proj/router and up_proj all-gathers run once per layer for all rows. The attention and dense-FFN BF16 all-reduce runs once up to 50 rows and as two balanced pieces above that. The routed FP32 all-reduce and the shared-expert column reduce still run in 16-row pieces, because their fused kernels take at most 16 rows.
 
 The C batch API supports up to 64 target rows per step. At C=2..8, batched DSpark waterfills draft rows over a 16-row budget (up to eight rows per stream), so these steps stay at B <= 16 on the graphed decode path (at C=8, four rows per stream measured 71.03 against 80.54 tok/s at B=16). C=9..16 verify three rows per stream (B <= 48) on the wide single-read path. Only a single stream (C=1) uses an observed copy continuation (wide copy, B=17..64), through the page, context, and generation limits. Each logprob-enabled stream contributes a single target row to a mixed batch. The frontend loads `kimi_fast_batch_step_wide` when available. C callers using it supply a 48-token tail per result in addition to the 16 inline tokens.
 
@@ -106,9 +106,9 @@ Start followers (`--rank 1..5`, which bind **no HTTP port**) and rank `0` (HTTP/
 PEERS="192.0.2.11:29500,192.0.2.12:29500,192.0.2.13:29500,192.0.2.14:29500,192.0.2.15:29500,192.0.2.16:29500"
 VERBS="rocep1s0f0:3,roceP2p1s0f0:3"
 
-# Recommended v1.0.0 launch profile (CLI default --max-model-len is 262144):
+# Recommended v1.2.0 launch profile (CLI default --max-model-len is 262144):
 # 1M native per-request context + 2M exact 6-way sharded BF16 KV pool
-# (C=1..16 continuous batching, 256-token Radix Prefix Cache, ~9.5-10.6 GiB free RAM/node)
+# (C=1..16 continuous batching, 256-token Radix Prefix Cache, ~5.5-6.2 GiB free RAM/node with prefill replicas)
 RANK=0
 ./front/target/release/kimi-serve \
   --model ~/models/Kimi-K3.1-Pro-exlr8-k1p5 \
@@ -209,11 +209,11 @@ python3 -m speedbench run --url http://127.0.0.1:8199 --mode quick --metrics --q
 # (for publishable interleaved A/B verdicts, pass two --arm A=URL --arm B=URL flags and run `compare`):
 python3 -m speedbench run --url http://127.0.0.1:8199 --mode full --metrics
 
-# Multi-concurrency continuous batching load test (c=1,2,4,8):
-python3 -m speedbench load --url http://127.0.0.1:8199 --conc 1,2,4,8 --metrics
+# Multi-concurrency continuous batching load test (c=1,2,4,8,16):
+python3 -m speedbench load --url http://127.0.0.1:8199 --conc 1,2,4,8,16 --metrics
 
 # Long-context cold & prefix-cached evaluation (4K -> 128K):
-python3 -m speedbench longctx --url http://127.0.0.1:8199 --contexts 4k,8k,16k,32k,64k,128k --metrics
+python3 -m speedbench longctx --url http://127.0.0.1:8199 --contexts 4k,8k,16k,32k,64k,128k --reps 1 --metrics
 ```
 
 `/health` only reports whether the engine handle is initialized and not latched unhealthy. `/health_generate` is an end-to-end liveness probe: it submits a real 1-token greedy generation (`max_tokens=1`, `temperature=0`) through the same scheduler/engine path as normal requests and returns `200 {"status":"ok","elapsed_ms":...,"timeout_ms":...,"generated_tokens":...}` when it completes within `timeout_ms` (default `10000`, clamped to `100..=120000`; a non-integer value returns `400`). It returns `503 {"status":"unhealthy","error":...,"elapsed_ms":...,"timeout_ms":...}` when the engine is latched unhealthy, the generation reports an error, or it does not finish in time (for example a hung rank or stalled collective).

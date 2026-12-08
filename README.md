@@ -7,7 +7,7 @@ A standalone C++17 + CUDA (`sm_121a`) + `libibverbs` + Rust inference engine for
 6-way sharded BF16, and greedy / coupled FP64 Gumbel-Max verification leaves the target model's outputs unchanged
 ([precision contract](docs/quality.md)).
 
-**Current release: v1.1.0 (2026-12-08).**
+**Current release: v1.2.0 (2026-12-08).**
 [Changelog](CHANGELOG.md) · [Benchmarks](docs/benchmarks.md) · [Architecture](docs/architecture.md) ·
 [Quality](docs/quality.md) · [Running it](docs/running.md) · [Credits](CREDITS.md)
 
@@ -18,47 +18,54 @@ A standalone C++17 + CUDA (`sm_121a`) + `libibverbs` + Rust inference engine for
 full tables and methodology are in [docs/benchmarks.md](docs/benchmarks.md).
 
 **`speedbench quick`** (30 prompts + 2 sentinels, `c1`, `T=0`, 160 tokens, thinking on, `effort=low`; median decode
-tok/s per category, [`results/kimi_fast_v110_quick.json`](results/kimi_fast_v110_quick.json)):
+tok/s per category, [`results/kimi_fast_v120_quick.json`](results/kimi_fast_v120_quick.json)):
 
 | | prose | code | structured | agentic | multilingual | long context | **all 30** |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| **v1.1.0** | 27.63 | 29.98 | 34.84 | 29.93 | 27.46 | 24.68 | **28.28** |
+| **v1.2.0** | **27.85** | 28.79 | 32.55 | **33.17** | 26.29 | **24.76** | **28.12** |
 
-Overall geomean: **28.81 tok/s**, median TTFT **501 ms**. With thinking off (`c1`, `max_tokens=1024`): prose
-**27.8**, code **28.2**, structured **45.3 tok/s**.
+Overall geomean: **28.53 tok/s**, median step time **95.69 ms** (`-1.71 ms` vs `v1.1.0`; prose **93.69 ms**,
+`-3.42 ms`; `agentic` **+10.8%**), median TTFT **510 ms**. Live feature probes (`T=0` / `T=0.7`, no-think):
+coupled Gumbel-Max `T=0.7` **22.4–25.3 tok/s** (`EXACT_MATCH` on identical seed), Skeleton SAM rename **36.1 tok/s**,
+`c1` wide copy (`B=17..64`, 1024 tok) **81.3 tok/s**.
 
 **Decode by concurrency** (`c1` is one stream, above `c1` the aggregate; `1M` context / `2M` exact BF16 KV, `0`
-failed requests; [`results/kimi_fast_v110_load.json`](results/kimi_fast_v110_load.json)):
+failed requests across `62/62` `speedbench load` requests at `60 s`/level, `max_tokens=256`;
+[`results/kimi_fast_v120_load.json`](results/kimi_fast_v120_load.json)):
 
-| | c1 | c2 | c4 | c8 |
-|---|---:|---:|---:|---:|
-| steady-state decode (`BatchDSpark`, thinking off, tok/s) | **33.7** | **34.5** | **47.7** | **62.0** |
-| mixed-prefill load (`speedbench load`, tok/s) | **27.6** | **30.1** | **37.7** | **47.7** |
-| load per-stream median (tok/s) | 30.0 | 19.0 | 11.2 | 7.2 |
-| load TTFT median | 0.50 s | 2.01 s | 2.10 s | 3.81 s |
+| | c1 | c2 | c4 | c8 | c16 |
+|---|---:|---:|---:|---:|---:|
+| steady-state decode (`BatchDSpark`, thinking off, tok/s) | **32.8** *(full 33.3)* | **45.0** | **57.2** | **81.9** | **85.4** |
+| mixed-prefill load (`speedbench load` `block_tok_s`) | **27.1** | **32.8** | **43.6** | **59.4** | **59.9** |
+| load per-stream geomean (tok/s) | 28.6 | 18.7 | 12.6 | 8.6 | 5.6 |
+| load TTFT median | 0.51 s | 1.80 s | 1.99 s | 4.29 s | 12.98 s |
 
-**Prefill & prefix cache** (`4K..128K` via [`results/kimi_fast_v110_longctx.json`](results/kimi_fast_v110_longctx.json),
-plus `256K..512K` exact BF16 NIAH `4/4` PASS):
+**Prefill & prefix cache** (`4K..128K` via [`results/kimi_fast_v120_longctx.json`](results/kimi_fast_v120_longctx.json),
+plus `256K..512K` exact BF16 NIAH `4/4` PASS verified on `v1.1.0`):
 
 | context | prompt tok | cold prefill (tok/s) | cold TTFT | cached TTFT | decode (tok/s) |
 |---|---:|---:|---:|---:|---:|
-| 4K | 3,871 | **750.3** | 5.16 s | — | — |
-| 8K | 8,182 | **748.6** | 10.93 s | 0.85 s | 25.6 / 22.1 |
-| 16K | 18,032 | **725.7** | 24.85 s | 0.65 s | 25.0 / 21.1 |
-| 32K | 35,902 | **716.1** | 50.14 s | 0.70 s | 26.6 / 27.2 |
-| 64K | 71,686 | **701.0** | 102.26 s | 1.41 s | 25.1 / 25.9 |
-| 128K | 143,459 | **662.0** | 216.70 s | 1.02 s | 26.0 / 19.6 |
-| 256K *(NIAH)* | 256,058 | **563.0** | 454.8 s | 1.37 s | 32.6 |
-| 512K *(NIAH)* | 512,018 | **467.1** | 1,096.2 s | 1.77 s | 29.8 |
+| 4K | 3,872 | **877.2** | 4.41 s | — | — |
+| 8K | 8,183 | **879.4** | 9.31 s | 0.81 s | — |
+| 16K | 18,033 | **851.7** | 21.17 s | 0.64 s | — |
+| 32K | 35,903 | **869.3** | 41.30 s | 0.59 s | 23.6 / 22.2 |
+| 64K | 71,687 | **861.0** | 83.26 s | 1.36 s | 19.7 / 21.7 |
+| 128K | 143,460 | **812.0** | 176.68 s | 1.02 s | 23.6 / 24.7 |
+| 256K *(v1.1.0 NIAH)* | 256,058 | 563.0 | 454.8 s | 1.37 s | 32.6 |
+| 512K *(v1.1.0 NIAH)* | 512,018 | 467.1 | 1,096.2 s | 1.77 s | 29.8 |
 
 **Boot, memory, context and quality:**
 
-- **Cold boot:** `11.1–14.0 s` per-node `O_DIRECT` VMM load (`17.4 s` full 6-node cluster ready; `92.4 GiB`/rank).
-- **Memory:** `8.9–9.5 GiB` free unified RAM per node post-boot at `2M` KV; `7.8–9.0 GiB` free during `256K–512K` NIAH.
+- **Cold boot:** `11.0–14.7 s` per-node `O_DIRECT` VMM load (`19.3 s` full 6-node cluster ready including boot-gathered
+  prefill replicas and `92/92` decode MoE sign factoring).
+- **Memory:** `5.53–6.18 GiB` free unified RAM per node post-boot at `2M` KV with prefill `shared_k2` + `w_router`
+  replicas enabled (`+3.30 GiB`/rank; falls back automatically in lockstep when RAM is tight).
 - **Context:** `1,048,576` tokens per request from a shared `2,097,152`-token exact 6-way sharded BF16 KV pool
-  (`--max-model-len 1048576 --kv-cache-tokens 2097152`; CLI default `--max-model-len 262144`; up to `2.5M` KV opt-in).
-- **Quality:** `30/30` guard pass, `2/2` identical sentinels (`0.056%` drift), `4/4` `256K–512K` BF16 NIAH pass;
-  `0` compiler warnings and `0 B` spills across all `349/349` `sm_121a` kernels; `28/28` Rust server tests pass.
+  (`--max-model-len 1048576 --kv-cache-tokens 2097152`; CLI default `--max-model-len 262144`; up to `2.5M` KV opt-in;
+  64-bit tail-page GPU test verified at `2M` and `2.5M` with `0` stray writes).
+- **Quality & serving:** `30/30` guard pass, `2/2` identical sentinels, `0/6` rank errors across all suites;
+  `GET /health_generate` liveness probe and incremental SSE `tool_calls.arguments` streaming;
+  `0` compiler warnings and `0 B` spills across all `sm_121a` kernels; `47/47` Rust server tests and `15/15` `comm_v5` tests pass.
 
 ## Quick start
 
