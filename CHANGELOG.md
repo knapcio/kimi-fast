@@ -4,6 +4,7 @@ All notable milestones for `kimi-fast` are recorded here. Component measurements
 
 | Release | Date | Cold Boot (6× Spark) | 6× Spark `speedbench` (`ALL` med / geo) | Highlights |
 |---|---|---:|---:|---|
+| [v1.1.0](#v110-2026-12-08) | 2026-12-08 | **`11.1–14.0 s` VMM / `17.4 s` cluster** | **`28.28` / `28.81`** (`+1.04%` / `+1.34%` vs `v1.0.0`; `longctx` **`+12.2%`**) | **2.91× faster `128K` prefill** (`662.0 tok/s`, `216.70 s`, `1.02 s` cached), **`64K` prefill `+64.5%`** (`701.0 tok/s`, `1.41 s` cached), **`256K` (`563 tok/s`) & `512K` (`467 tok/s`) exact BF16 NIAH `4/4` PASS**, **`+22.0%`–`+29.1%` multi-stream load** (`C=2: 30.09`, `C=4: 37.72`, `C=8: 47.74`, steady `BatchDSpark` `C=8: 62.0 tok/s`), **`2.30×` faster concurrent `16K` TTFT**, `0` warnings / `0 B` spills across `349/349` kernels |
 | [v1.0.0](#v100-2026-12-07) | 2026-12-07 | **`~13 s` VMM / `~17 s` cluster** | **`27.99` / `28.43`** (`+51.5%` vs Wave 7a, `+33.6%` vs `v0.8.2`) | **Fast-30 decode** (`97.56 ms/step`, `31.3` prose / `42.4` code pure `C=1`), **1-shot bulk sharded prefill** (`712/706/660/589/426 tok/s` @ `4K..64K`, `21.9 tok/s` decode @ `143K`), **`sched_v7` TP6 lockstep reclaim**, **`O_DIRECT` VMM boot**, default **`1M` ctx / `2M` exact sharded BF16 KV** (`2.5M` opt-in), CUDA 13.0.88 `ULEA.HI` workaround, full security/validation/build hardening (`28/28` frontend tests, `30/30` guard) |
 | [v0.8.2](#v082-2026-12-07) | 2026-12-07 | **`16.1–17.9 s`** | **`20.95` / `20.96`** (`+12.66%` vs Wave 7a, `p=0.000166`) | Full Wave 2 live on 6× Spark: **`30/30` guard**, **`2/2` identical sentinels (`-0.17%` drift)**, `v0.8.1` `C=1..16` (`52/52` OK, `33.56` block / `49.3` steady-state), `32K` cached TTFT `1.13 s` (`98.6×` faster), live `2M` 6-way sharded exact BF16 KV |
 | [v0.7.0](#v070-2026-12-07) | 2026-12-07 | **`15.68 s`** | `18.65` / `19.30` (`agentic` **`24.65`**) | `pack_v6` **`15.68 s`** 6× Spark cold boot (`4.25×` faster than Wave 7a), `prefill_v7` (`5.0×` faster longctx TTFT), **`30/30`** `speedbench-guard-v1` PASS |
@@ -20,7 +21,32 @@ All notable milestones for `kimi-fast` are recorded here. Component measurements
 | `kimi-fast` `v0.4.0` (`B=6` DSpark) | `~82 s` | `20.99` / `22.28` | `20.74` | `25.01` | `24.24` | `27.14` | `2,166 ms` / `51,377 ms` | — | [`kimi_fast_v4_b6_quick.json`](results/kimi_fast_v4_b6_quick.json) |
 | `kimi-fast` `v0.7.0` (`pack_v6` + `prefill_v7`) | `15.68 s` | `18.65` / `19.30` | `16.44` | `18.65` | `24.65` | `22.54` | `848 ms` / `10,283 ms` | `30/30` | [`kimi_fast_v7_quick.json`](results/kimi_fast_v7_quick.json) |
 | `kimi-fast` `v0.8.2` | `16.1–17.9 s` | `20.95` / `20.96` | `18.60` | `22.56` | `23.87` | `25.21` | `827 ms` / `1,214.1 ms` | `30/30` (`2/2` sent.) | [`kimi_fast_v82_quick.json`](results/kimi_fast_v82_quick.json) |
-| **`kimi-fast` `v1.0.0`** | **`~13 s` VMM / `~17 s`** | **`27.99` / `28.43`** | **`27.65`** | **`30.09`** | **`30.15`** | **`34.87`** | **`502 ms` / `755 ms`** | **`30/30`** (`2/2` sent.) | [`kimi_fast_v100_quick.json`](results/kimi_fast_v100_quick.json) |
+| `kimi-fast` `v1.0.0` | `~13 s` VMM / `~17 s` | `27.99` / `28.43` | `27.65` | `30.09` | `30.15` | `34.87` | `502 ms` / `755 ms` | `30/30` (`2/2` sent.) | [`kimi_fast_v100_quick.json`](results/kimi_fast_v100_quick.json) |
+| **`kimi-fast` `v1.1.0`** | **`11.1–14.0 s` / `17.4 s`** | **`28.28` / `28.81`** | **`27.63`** | **`29.98`** | **`29.93`** | **`34.84`** | **`501 ms` / `695 ms`** | **`30/30`** (`2/2` sent.) | [`kimi_fast_v110_quick.json`](results/kimi_fast_v110_quick.json) |
+
+---
+
+## v1.1.0 (2026-12-08)
+
+Major long-context prefill, prefix-cache, sharded decode, and continuous-batching release (`124fe2c`, 100% compiled defaults, 100% lossless exact BF16 KV, `0` build warnings, `0 B` register spills across `349/349` `sm_121a` kernels):
+
+- **Absorbed Direct Top-2048 Sparse MLA & Early 2-Stage TC-DSA Prefill (`prefill_v7/`, `src/kimi_prefill_v7_bridge.cu`, `src/engine_state.h`):**
+  - Promoted `KIMI_PF_MLA_ABSORBED_SPARSE=1` (`O(M × 2048)` constant work up to `1M` context, `13.5×` faster sparse MLA kernel), `KIMI_PF_MLA_HGRP16=1` (0-ULP dynamic `h_grp` promotion up to `16`), early 2-stage TC-DSA (`KIMI_FAST_SHARDED_PF_2STAGE_MIN_KV=16384`), and decoupled `256K` MLA temp workspace (`KIMI_PF_SH_TMP_MLA_CAP=262144`) within the existing `1.50 GiB` workspace budget.
+  - Lifts `speedbench longctx` (`results/kimi_fast_v110_longctx.json`) cold prefill to **`750.3 tok/s`** (`4K`, `+5.4%`), **`748.6 tok/s`** (`8K`, `+6.1%`), **`725.7 tok/s`** (`16K`, `+10.0%`), **`716.1 tok/s`** (`32K`, **`+21.6%`**), **`701.0 tok/s`** (`64K`, **`+64.5%`**), and **`662.0 tok/s`** at **`128K`** (`143,459` tok, **`216.70 s`** vs `v1.0.0` `629.54 s` = **`2.91×` faster**, `-412.8 s`).
+  - Verified live on extended-context exact BF16 NIAH (`4/4` PASS, `7.8–9.0 GiB` free RAM/node): **`256K`** (`256,058` tok) cold **`563.0 tok/s`** (`454.8 s`), decode **`32.6 tok/s`**, cached TTFT **`1.37 s`** (`99.90%`, `332.7×`); **`512K`** (`512,018` tok) cold **`467.1 tok/s`** (`1,096.2 s`), decode **`29.8 tok/s`**, cached TTFT **`1.77 s`** (`99.96%`, `620.8×`).
+- **Hierarchical & Near-Tail KDA Checkpointing (`sched_v7/`):**
+  - Added `0 B`-overhead hierarchical interior KDA checkpoint thinning and default near-tail checkpointing (`KIMI_FAST_NEAR_TAIL_CKPT=1` at `>= 32,768` tokens), eliminating `64K–512K` cached turn-2 cliffs (`64K` cached TTFT `12.88 s` → **`1.41 s`**, **`9.1×` faster**; `128K` cached **`1.02 s`**, **`211.6×`** vs cold).
+- **Sharded `>2K` Decode Cliff Fix & Decode Collectives (`src/`, `comm_v5/`):**
+  - Enabled `KIMI_FAST_SHARDED_DSA_FAST` and sharded `C=1` CUDA graph capture, plus fused BF16 AR residual (`KIMI_COMM_V5_AR_BF16_RESIDUAL=1`) and fused routed F32 AR & MoE expert sort (`KIMI_COMM_V5_AR_F32_ROUTED_FUSE=1`, `KIMI_FAST_MOE_SORT_EXPERTS=1`).
+  - Lifts `speedbench quick` (`results/kimi_fast_v110_quick.json`, `30/30` guard PASS, `2/2` identical sentinels) to **`28.28 tok/s`** median (`+1.04%`), **`28.81 tok/s`** geomean (`+1.34%`), **`28.21 tok/s`** aggregate (`+1.80%`), and `longctx` decode from `21.99` → **`24.68 tok/s`** (**`+12.2%`**, `133.9` → `117.7 ms/step`). Clean `thinking=off` (`max_tokens=1024`) decode reaches `27.8` prose / `28.2` code / `45.3 tok/s` structured.
+- **Pipelined Prefill Compute, RoCE Transport & Time-Sliced Concurrent `prefill_v7` (`prefill_v7/`, `comm_v5/`, `src/`):**
+  - Promoted 2-half SP row ping-pong (`KIMI_PF_V7_PINGPONG=1`), multi-segment MXFP8 GEMM (`KIMI_PF_V7_MULTI_GEMM=1`), `8×4 MiB` RoCE prefill slots (`COMM_V5_PREFILL_SLOTS=8`, saving `~600 MiB/node` vs `8×8 MiB`), `2xOB` MoE Down (`KIMI_PF_MOE_DOWN_2XOB=1`), and time-sliced concurrent `prefill_v7` (`KIMI_FAST_CONC_PF_V7=1`, `CHUNK=2048`, `MIN_REM=128`, `DEC_BURST=4`).
+  - On concurrent `C=2` (`title + 16K build`), cuts `build` TTFT **`2.30×`** (`68.8 s` → **`29.9 s`**), reduces `title` latency **`-24.7%`** (`0/932` char diffs), and speeds total wall time **`1.82×`**.
+- **Continuous Batching Speculation Budget & KDA Slab Pool (`sched_v7/`, `src/engine_batch.cu`):**
+  - Enabled `KIMI_FAST_BATCH_OPT_BUDGET=1` (`C2_K=4`, `C4_K=3`), expanded the in-place KDA slab pool to `max(max_concurrency+18, 34)` with deterministic lockstep non-KV-evicting KDA checkpoint reclaim (`sched_v7_prefix_cache_reclaim_kda_slots`), added `b_cap=8` sharded bucket, and expanded batch graph cache to 4 entries.
+  - Lifts `speedbench load` (`results/kimi_fast_v110_load.json`, `46/46` OK, `0` failed): `C=1`: `27.59` block (`30.03` med, `500 ms` TTFT); **`C=2`: `30.09 tok/s` block (`+22.0%`), `18.95` med (`+35.0%`)**; **`C=4`: `37.72 tok/s` block (`+29.1%`), `11.21` med (`+20.7%`), TTFT `-34.5%` (`3,199` → `2,095 ms`)**; **`C=8`: `47.74 tok/s` block (`+11.2%`), TTFT `-40.0%` (`6,357` → `3,813 ms`)**. Steady-state `BatchDSpark` (`max_tokens=256`, `T=0`, no-think, `0` diffs): `C=1: 33.7`, `C=2: 34.5` (`19.7`/stream), `C=4: 47.7`, **`C=8: 62.0 tok/s`**.
+- **Wire Handshake & Persistent NVMe L2 Prefix Cache Compatibility (`comm_v5/`, `nvme_cache_v8/`):**
+  - Bumped cross-rank startup wire handshake to **`KIMIV809`** while preserving persistent NVMe L2 prefix cache fingerprint compatibility at **`KIMIV807`**.
 
 ---
 

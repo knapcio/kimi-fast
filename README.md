@@ -8,56 +8,59 @@ A bespoke, standalone C++17 + CUDA (`sm_121a`) + raw `libibverbs` + Rust inferen
 
 ## Results
 
-6× NVIDIA DGX Spark cluster (`v1.0.0`, `pack_v6` `O_DIRECT` VMM boot, `DSpark`, **`1M` native context / `2M` exact 6-way sharded BF16 KV**), measured with [`knapcio/speedbench`](https://github.com/knapcio/speedbench) (`THINKING ON`, `effort=low`, `T=0`, `max_tokens=160`). Raw JSON outputs live in [`results/`](results/); detailed notes are in [docs/benchmarks.md](docs/benchmarks.md).
+6× NVIDIA DGX Spark cluster (`v1.1.0`, commit `124fe2c`, 100% compiled defaults, `pack_v6` `O_DIRECT` VMM boot, `DSpark`, **`1M` native context / `2M` exact 6-way sharded BF16 KV**), measured with [`knapcio/speedbench`](https://github.com/knapcio/speedbench) (`THINKING ON`, `effort=low`, `T=0`, `max_tokens=160`). Raw JSON outputs live in [`results/`](results/); detailed notes are in [docs/benchmarks.md](docs/benchmarks.md).
 
-**Highlights:**
+**Highlights (`v1.1.0` vs `v1.0.0`):**
 
-- **`speedbench quick` (`C=1`, THINKING ON):** **`27.99 tok/s`** median (`28.43 tok/s` geomean, **`502 ms`** median TTFT, `97.56 ms/step`, `2.789 tok/step`, `30/30` quality guard PASS, `2/2` identical sentinels with `0.056%` drift)
-- **Single-stream decode (`C=1`):** **`31.3 tok/s`** prose (no-think), **`42.4 tok/s`** code
-- **Aggregate decode:** **`35.7 tok/s`** at `C=2`, **`41.2 tok/s`** at `C=4`, **`51.0 tok/s`** at `C=8` (`42.9 tok/s` mixed-prefill load at `C=8`)
-- **Prefill (`2M` sharded BF16 KV):** **`712 tok/s`** (`4K`), **`706 tok/s`** (`8K`), **`660 tok/s`** (`16K`), **`589 tok/s`** (`32K`), **`426 tok/s`** (`64K`)
-- **Cold boot:** **`~13 s`** per-node `O_DIRECT` VMM load (`~17 s` full 6-node cluster ready)
-- **Long context:** **`1M`** context, **`2M`**-token exact BF16 sharded KV pool (`2.5M` opt-in), **`21.9 tok/s`** decode at `143K`
+- **Long-context prefill (`2M` sharded exact BF16 KV):** **`750.3 tok/s`** (`4K`, `+5.4%`), **`748.6 tok/s`** (`8K`, `+6.1%`), **`725.7 tok/s`** (`16K`, `+10.0%`), **`716.1 tok/s`** (`32K`, **`+21.6%`**), **`701.0 tok/s`** (`64K`, **`+64.5%`**), **`662.0 tok/s`** at **`128K`** (`216.70 s` vs `629.54 s` = **`2.91×` faster**, `-412.8 s`; cached TTFT **`1.02 s`**, **`211.6×`**)
+- **Extended-context Exact BF16 NIAH (`4/4` PASS, `7.8–9.0 GiB` free RAM/node):** **`256K`** cold **`563.0 tok/s`** (`454.8 s`, `32.6 tok/s` decode, **`1.37 s`** cached / `332.7×`) and **`512K`** cold **`467.1 tok/s`** (`1,096.2 s`, `29.8 tok/s` decode, **`1.77 s`** cached / `620.8×`)
+- **Multi-stream concurrency (`speedbench load`, `46/46` OK):** **`30.09 tok/s`** at `C=2` (**`+22.0%`**), **`37.72 tok/s`** at `C=4` (**`+29.1%`**, TTFT `-34.5%`), **`47.74 tok/s`** at `C=8` (**`+11.2%`**, TTFT `-40.0%`); steady-state `BatchDSpark` decode reaches **`62.0 tok/s`** at `C=8` (`0` diffs)
+- **`speedbench quick` (`C=1`, THINKING ON):** **`28.28 tok/s`** median (`+1.04%`), **`28.81 tok/s`** geomean (`+1.34%`), **`28.21 tok/s`** aggregate (`+1.80%`), **`501 ms`** median TTFT, `longctx` decode **`24.68 tok/s`** (**`+12.2%`**, `133.9` → `117.7 ms/step`), **`30/30`** quality guard PASS, **`2/2`** identical sentinels
+- **Single-stream clean decode (`C=1`, `thinking=off`, `max_tokens=1024`):** **`27.8 tok/s`** prose, **`28.2 tok/s`** code, **`45.3 tok/s`** structured
+- **Time-sliced concurrent `C=2` (`title + 16K build`):** `build` TTFT **`2.30×` faster** (`68.8` → `29.9 s`), `title` `-24.7%` (`0/932` char diffs), total wall **`1.82×` faster**
+- **Cold boot:** **`11.1–14.0 s`** per-node `O_DIRECT` VMM load (**`17.4 s`** full 6-node cluster ready)
 
-**`speedbench quick` by category** (`C=1`, `T=0`, `160` tokens, `effort=low`, 30 prompts + 2 sentinels):
+**`speedbench quick` by category** (`C=1`, `T=0`, `160` tokens, `effort=low`, 30 prompts + 2 sentinels, [`results/kimi_fast_v110_quick.json`](results/kimi_fast_v110_quick.json)):
 
 | Category | Prompts | Median (`tok/s`) | Geomean (`tok/s`) | Median TTFT |
 |---|---:|---:|---:|---:|
-| Prose | 8 | 27.65 | 27.57 | 487 ms |
-| Code | 6 | 30.09 | 29.39 | 502 ms |
-| Structured | 4 | 34.87 | 34.80 | 510 ms |
-| Agentic | 4 | 30.15 | 32.14 | 616 ms |
-| Multilingual | 4 | 27.58 | 27.25 | 491 ms |
-| Long context | 4 | 21.99 | 21.71 | 755 ms |
-| **Overall** | **30** | **27.99** | **28.43** | **502 ms** |
+| Prose | 8 | 27.63 | 27.51 | 489 ms |
+| Code | 6 | 29.98 | 29.31 | 501 ms |
+| Structured | 4 | 34.84 | 34.68 | 507 ms |
+| Agentic | 4 | 29.93 | 31.96 | 609 ms |
+| Multilingual | 4 | 27.46 | 27.18 | 499 ms |
+| Long context | 4 | **24.68** | **24.42** | **695 ms** |
+| **Overall** | **30** | **28.28** | **28.81** | **501 ms** |
 
 **Concurrency** (`C=1..8`, `1M` context / `2M` exact sharded BF16 KV, `0` failed requests):
 
-| Concurrency | Steady-State Decode Agg (`tok/s`) | Mixed-Prefill Load Agg (`tok/s`) | Load Per-Stream Med (`tok/s`) |
-|---|---:|---:|---:|
-| `C=1` | — | **27.73** | 30.28 |
-| `C=2` | **35.69** | **24.67** | 14.04 |
-| `C=4` | **41.22** | **29.22** | 9.29 |
-| `C=8` | **51.00** | **42.92** | 7.02 |
+| Concurrency | Steady-State Decode Agg (`tok/s`) | Mixed-Prefill Load Agg (`tok/s`) | Load Per-Stream Med (`tok/s`) | Load TTFT Med |
+|---|---:|---:|---:|---:|
+| `C=1` | **33.7** | **27.59** | 30.03 | 500 ms |
+| `C=2` | **34.5** | **30.09** (`+22.0%`) | **18.95** (`+35.0%`) | 2,010 ms |
+| `C=4` | **47.7** | **37.72** (`+29.1%`) | **11.21** (`+20.7%`) | **2,095 ms** (`-34.5%`) |
+| `C=8` | **62.0** | **47.74** (`+11.2%`) | 7.19 | **3,813 ms** (`-40.0%`) |
 
-*(Steady-state decode: `BatchDSpark`, `max_tokens=128`, `enable_thinking=False`. Mixed-prefill load: [`results/kimi_fast_v100_load.json`](results/kimi_fast_v100_load.json), `speedbench load`, `45 s`/level, `effort=low`, `42/42` ok.)*
+*(Steady-state decode: `BatchDSpark`, `max_tokens=256`, `T=0`, `enable_thinking=False`, `0` diffs; `C=2` `19.7 tok/s`/stream. Mixed-prefill load: [`results/kimi_fast_v110_load.json`](results/kimi_fast_v110_load.json), `speedbench load`, `45 s`/level, `effort=low`, `46/46` ok; deltas vs `v1.0.0`.)*
 
-**Prefill & prefix cache** (`speedbench longctx`, `T=0`, cold vs cached second-turn TTFT):
+**Prefill & prefix cache** (`4K..128K` via [`results/kimi_fast_v110_longctx.json`](results/kimi_fast_v110_longctx.json), plus `256K..512K` exact BF16 NIAH `4/4` PASS):
 
 | Context | Prompt tok | Cold prefill (`tok/s`) | Cold TTFT | Cached TTFT | Decode (`tok/s`) |
 |---|---:|---:|---:|---:|---:|
-| 4K | 3,873 | **711.9** | 5.44 s | **0.46 s** (11.8×) | — |
-| 8K | 8,184 | **705.5** | 11.60 s | **1.00 s** (11.6×) | 20.6 / 23.2 |
-| 16K | 18,034 | **659.9** | 27.33 s | **0.94 s** (29.1×) | 25.6 / 18.9 |
-| 32K | 35,904 | **588.7** | 60.99 s | **1.00 s** (61.0×) | 19.4 / 21.6 |
-| 64K | 71,688 | **426.2** | 168.22 s | **12.88 s** (13.1×) | 24.1 / 22.3 |
-| 128K | 143,461 | **227.9** | 629.54 s | — | **21.9** |
+| `4K` | 3,871 | **750.3** (`+5.4%`) | 5.16 s | — | — |
+| `8K` | 8,182 | **748.6** (`+6.1%`) | 10.93 s | **0.85 s** (12.9×) | 25.6 / 22.1 |
+| `16K` | 18,032 | **725.7** (`+10.0%`) | 24.85 s | **0.65 s** (38.2×) | 25.0 / 21.1 |
+| `32K` | 35,902 | **716.1** (`+21.6%`) | 50.14 s | **0.70 s** (71.4×) | 26.6 / 27.2 |
+| `64K` | 71,686 | **701.0** (`+64.5%`) | 102.26 s | **1.41 s** (72.5×) | 25.1 / 25.9 |
+| `128K` | 143,459 | **662.0** (`2.91×`) | 216.70 s | **1.02 s** (211.6×) | 26.0 / 19.6 |
+| `256K` *(NIAH)* | 256,058 | **563.0** | 454.8 s | **1.37 s** (332.7×) | **32.6** |
+| `512K` *(NIAH)* | 512,018 | **467.1** | 1,096.2 s | **1.77 s** (620.8×) | **29.8** |
 
 **Boot, memory and quality:**
 
-- **Cold boot (`pack_v6`, `O_DIRECT` VMM):** **`11.7–13.2 s`** per-rank VMM load (`~13 s` rank 0, **`~17 s`** full 6-node cluster ready; `92.36 GiB` loaded at `7.5–8.5 GB/s`/Spark).
-- **Context & KV:** Recommended `v1.0.0` launch profile uses **`1M` (`1,048,576`) native per-request context / `2M` (`2,097,152`) exact 6-way sharded BF16 KV** (`--max-model-len 1048576 --kv-cache-tokens 2097152`, leaving `9.5–10.6 GiB` free unified RAM/node post-boot; `kimi-serve` CLI defaults are `--max-model-len 262144` with `--kv-cache-tokens` matching `--max-model-len`), with up to **`2.5M`** (`2,621,440`) exact sharded BF16 KV opt-in via `--kv-cache-tokens`.
-- **Quality & Precision:** `30/30` guard pass, `2/2` identical sentinels (`0.056%` drift), `28/28` Rust frontend tests passing. Dense weights are converted BF16 → MXFP8 at load with FP8 (E4M3) dense activations, BF16-wire / FP32-summed attention & dense-FFN collectives, and FP32 MoE+shared collectives; greedy and coupled FP64 Gumbel-Max speculative decoding are token-identical to no-draft decode (while SpecInfer residual rejection preserves the target distribution). See [docs/quality.md](docs/quality.md) for the full precision contract and reference KL measurements.
+- **Cold boot (`pack_v6`, `O_DIRECT` VMM):** **`11.08–13.99 s`** per-rank VMM load (`12.03 s` rank 0, **`17.36 s`** full 6-node cluster ready; `92.36 GiB` loaded at `7.1–8.9 GB/s`/Spark).
+- **Context & KV:** Recommended `v1.1.0` launch profile uses **`1M` (`1,048,576`) native per-request context / `2M` (`2,097,152`) exact 6-way sharded BF16 KV** (`--max-model-len 1048576 --kv-cache-tokens 2097152`, leaving `8.9–9.5 GiB` free unified RAM/node post-boot and `7.8–9.0 GiB` free during `256K–512K` NIAH; `kimi-serve` CLI defaults are `--max-model-len 262144` with `--kv-cache-tokens` matching `--max-model-len`), with up to **`2.5M`** (`2,621,440`) exact sharded BF16 KV opt-in via `--kv-cache-tokens`.
+- **Quality & Precision:** `30/30` guard pass, `2/2` identical sentinels (`0.056%` drift), `4/4` exact BF16 `256K–512K` NIAH pass, `0` warnings and `0 B` register spills across all `349/349` `sm_121a` kernels, `28/28` Rust frontend tests passing. Dense weights are converted BF16 → MXFP8 at load with FP8 (E4M3) dense activations, BF16-wire / FP32-summed attention & dense-FFN collectives, and FP32 MoE+shared collectives; greedy and coupled FP64 Gumbel-Max speculative decoding are token-identical to no-draft decode (while SpecInfer residual rejection preserves the target distribution). See [docs/quality.md](docs/quality.md) for the full precision contract and reference KL measurements.
 
 ---
 
@@ -79,13 +82,13 @@ See [docs/architecture.md](docs/architecture.md) for the full system diagram and
 |---|---|---|
 | `front/` | Rust | Standalone `kimi-serve` `v1.0.0` OpenAI HTTP/SSE server (`C=1..16` async scheduler, XTML parser, independent `--max-model-len` cap, `vllm:*` + `tessera:*` Prometheus `/metrics`, `28/28` tests) |
 | `include/` | C17 / C++17 | Public C ABIs (`kimi_fast.h` + `kimi_fast_batch.h`), `sm_121a` PTX helpers, RDMA & loader headers |
-| `src/` | C++17 / CUDA | Core 93-layer `libkimi_fast.so` engine (`0 B` spills across all `sm_121a` kernels) |
-| `pack_v6/` | C++17 | Pre-packed per-rank `rank{r}.kimi` shards with `O_DIRECT` VMM streaming (`~13 s` rank-0 load, `~17 s` 6-node cluster boot) |
-| `prefill_v7/` | C++17 / CUDA | Batched chunked KDA + MLA + MoE prefill with 1-shot sharded bulk KV+DSA gather (`<=64K`) and `MOE_DOWN_PREFETCH` (`712 tok/s` @ `4K`, `426 tok/s` @ `64K`, `228 tok/s` @ `128K`) |
-| `comm_v5/` | C++17 / `ibverbs` | Dual-rail 200G ConnectX-7 RoCE mesh, Fast-30 decode collectives (`DR_FAST`, `CREDIT_FAST`, `DECODE_SPLIT_SHARED`), and deterministic rank-ordered owner-reduce |
+| `src/` | C++17 / CUDA | Core 93-layer `libkimi_fast.so` engine (`0 B` spills across `349/349` `sm_121a` kernels, sharded C=1 CUDA graph, `KIMIV809` wire handshake) |
+| `pack_v6/` | C++17 | Pre-packed per-rank `rank{r}.kimi` shards with `O_DIRECT` VMM streaming (`~12 s` rank-0 load, `17.4 s` 6-node cluster boot) |
+| `prefill_v7/` | C++17 / CUDA | Absorbed direct top-2048 TC sparse MLA (`O(M × 2048)` to `1M`), early 2-stage TC-DSA (`>=16K`), 2-half SP ping-pong, multi-segment MXFP8 GEMM, `2xOB` MoE Down, and time-sliced concurrent `prefill_v7` (`750 tok/s` @ `4K`, `701 tok/s` @ `64K`, `662 tok/s` @ `128K`, `467 tok/s` @ `512K`) |
+| `comm_v5/` | C++17 / `ibverbs` | Dual-rail 200G ConnectX-7 RoCE mesh, Fast-30 decode collectives, fused BF16 AR residual & routed F32 AR, and `8×4 MiB` RoCE prefill slots |
 | `kernels_v5/` | CUDA (`sm_121a`) | Sharded projection kernels, register-resident KDA, and Trellis `k1p5` / MXFP8 GEMV/GEMM |
 | `ctx_v6/` | C++17 / CUDA | 6-way sharded exact BF16 KV (`1M` context / `2M` KV pool recommended profile, `2.5M` opt-in) + certified lossless DSA pruning (`0/2048` diffs, `90.5%` pruned) |
-| `sched_v7/` | C++17 / CUDA | Heterogeneous `C=1..16` continuous batching, deterministic TP6 lockstep reclaim, `4.2 µs` 0-byte KDA pointer-swap commit, and 256-token Radix Prefix-Tree Cache |
+| `sched_v7/` | C++17 / CUDA | Heterogeneous `C=1..16` continuous batching (`C2_K=4, C4_K=3`, `34`-slot KDA slab pool, `b_cap=8`, 4-entry batch graph cache), hierarchical + near-tail KDA checkpointing, and 256-token Radix Prefix-Tree Cache |
 | `nvme_cache_v8/` | C++17 | Opt-in per-node L2 NVMe prefix-tree block cache (`0700`/`0600`, disabled unless `--nvme-cache-dir` or `KIMI_FAST_NVME_CACHE_DIR` is set) |
 | `dspark_tree/` | C++17 / CUDA | Standalone 5-layer GPU `DSpark` (`3.484 ms` TP6 1-pass), Top-256 Markov shortlist, single-CTA GPU `SpecTree` |
 | `spec_boost_v7/` | C++17 / CUDA | Suffix-Automaton (SAM) prompt/context n-gram draft augmentation (output-identical target verification) |
@@ -128,7 +131,7 @@ make -j$(nproc)
 PEERS="192.0.2.11:29500,192.0.2.12:29500,192.0.2.13:29500,192.0.2.14:29500,192.0.2.15:29500,192.0.2.16:29500"
 VERBS="rocep1s0f0:3,roceP2p1s0f0:3"
 
-# Recommended v1.0.0 launch profile (CLI default --max-model-len is 262144):
+# Recommended v1.1.0 launch profile (CLI default --max-model-len is 262144):
 # 1M native per-request context + 2M exact 6-way sharded BF16 KV pool
 ./front/target/release/kimi-serve \
   --model ~/models/Kimi-K3.1-Pro-exlr8-k1p5 \
