@@ -1110,7 +1110,10 @@ void full_pack(const PackFile& pf, cudaStream_t st) {
         const std::string name = t->name;
         const auto* ts = pf.find(name.substr(0, name.size() - 1u) + "s");
         const uint32_t N = t->dims[0], K = t->dims[1];
-        if (!ts || N == 0u || K == 0u || uint64_t(N) * K != t->byte_len || (N & 7u) || (K & 63u) || !pf.read(*t, hw) || !pf.read(*ts, hs)) {
+        const uint64_t expected_sc = (uint64_t(N) * K) / 32u;
+        if (!ts || N == 0u || K == 0u || uint64_t(N) * K != t->byte_len || ts->byte_len != expected_sc ||
+            (N & 7u) || (K & 63u) || !pf.read(*t, hw) || !pf.read(*ts, hs) ||
+            hw.size() != t->byte_len || hs.size() != expected_sc) {
             check(false, "full-pack tensor read", name);
             continue;
         }
