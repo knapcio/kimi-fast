@@ -382,6 +382,19 @@ static KimiFastStatus check_draft(const DSparkTreeCtx* ctx, KimiFastStatus statu
     return ctx->w.check_draft_status ? ctx->w.check_draft_status(ctx->w.agree_batch_launch_user, status) : status;
 }
 
+static cudaGraphExec_t find_draft_graph(const DSparkTreeCtx::GraphCache& cache,
+                                        const DSparkTreeCtx::GraphEntry& key) {
+    for (const auto& entry : cache.entries) {
+        if (entry.rows == key.rows && entry.requests == key.requests && entry.taps == key.taps &&
+            entry.projected == key.projected) return entry.exec;
+    }
+    return nullptr;
+}
+
+// Only a cache miss votes. Entries are inserted only after a unanimous vote and evicted FIFO,
+// and the key and graph eligibility come from rank-uniform inputs, so every rank holds the same
+// cache and all ranks hit together. A hit replays without the host vote; a rank that cannot
+// replay a hit must fail closed because its peers are already running the graph, not voting.
 // Rank-local capture only records work. No rank submits a collective until the vote completes.
 template<class Record>
 static KimiFastStatus launch_draft_graph(DSparkTreeCtx* ctx, DSparkTreeCtx::GraphCache& cache,
@@ -390,33 +403,34 @@ static KimiFastStatus launch_draft_graph(DSparkTreeCtx* ctx, DSparkTreeCtx::Grap
     const bool callbacks = ctx->w.fc_allgather_fn || ctx->w.allreduce_fn || ctx->w.shortlist_merge_fn;
     uint8_t use_graph = allow_graph && stream && stream != cudaStreamLegacy && stream != cudaStreamPerThread &&
                         (!callbacks || (ctx->w.callbacks_graph_safe && ctx->w.agree_batch_launch && ctx->w.check_draft_status));
-    cudaGraphExec_t exec = nullptr;
+    cudaGraphExec_t exec = use_graph ? find_draft_graph(cache, key) : nullptr;
+    if (exec) {
+        if (status != KIMI_FAST_OK) {
+            status = check_draft(ctx, status);
+            cudaStreamSynchronize(stream);  // Pinned staging may be reused on retry.
+            return status;
+        }
+        status = check_draft(ctx, cudaGraphLaunch(exec, stream) == cudaSuccess ? KIMI_FAST_OK : KIMI_FAST_ERR_CUDA);
+        if (status == KIMI_FAST_OK) ++cache.replays;
+        return status;
+    }
     cudaGraphExec_t cold = nullptr;
     if (status == KIMI_FAST_OK && use_graph) {
-        for (const auto& entry : cache.entries) {
-            if (entry.rows == key.rows && entry.requests == key.requests && entry.taps == key.taps &&
-                entry.projected == key.projected) {
-                exec = entry.exec;
-                break;
-            }
+        try {
+            cache.entries.reserve(16);
+        } catch (const std::bad_alloc&) {
+            status = KIMI_FAST_ERR_OOM;
         }
-        if (!exec) {
-            try {
-                cache.entries.reserve(16);
-            } catch (const std::bad_alloc&) {
-                status = KIMI_FAST_ERR_OOM;
-            }
-            if (status == KIMI_FAST_OK) {
-                cudaGraph_t graph = nullptr;
-                if (cudaStreamBeginCapture(stream, cudaStreamCaptureModeRelaxed) != cudaSuccess) {
-                    status = KIMI_FAST_ERR_CUDA;
-                } else {
-                    status = record();
-                    const auto end = cudaStreamEndCapture(stream, &graph);
-                    if (status == KIMI_FAST_OK && (end != cudaSuccess || !graph ||
-                        cudaGraphInstantiate(&cold, graph, 0) != cudaSuccess)) status = KIMI_FAST_ERR_CUDA;
-                    if (graph) cudaGraphDestroy(graph);
-                }
+        if (status == KIMI_FAST_OK) {
+            cudaGraph_t graph = nullptr;
+            if (cudaStreamBeginCapture(stream, cudaStreamCaptureModeRelaxed) != cudaSuccess) {
+                status = KIMI_FAST_ERR_CUDA;
+            } else {
+                status = record();
+                const auto end = cudaStreamEndCapture(stream, &graph);
+                if (status == KIMI_FAST_OK && (end != cudaSuccess || !graph ||
+                    cudaGraphInstantiate(&cold, graph, 0) != cudaSuccess)) status = KIMI_FAST_ERR_CUDA;
+                if (graph) cudaGraphDestroy(graph);
             }
         }
     }
@@ -432,19 +446,18 @@ static KimiFastStatus launch_draft_graph(DSparkTreeCtx* ctx, DSparkTreeCtx::Grap
         cudaStreamSynchronize(stream);  // Pinned staging may be reused on retry.
         return status;
     }
-    if (cold) {
-        if (cache.entries.size() == 16) {
-            cudaGraphExecDestroy(cache.entries.front().exec);
-            cache.entries.erase(cache.entries.begin());
-        }
-        key.exec = exec = cold;
-        cache.entries.push_back(key);
-        ++cache.captures;
+    if (!cold) {
+        // Unanimous graph vote without a local capture cannot happen; fail closed if it does.
+        return check_draft(ctx, KIMI_FAST_ERR_CUDA);
     }
-    status = check_draft(ctx, cudaGraphLaunch(exec, stream) == cudaSuccess ? KIMI_FAST_OK : KIMI_FAST_ERR_CUDA);
-    if (status != KIMI_FAST_OK) return status;
-    if (!cold) ++cache.replays;
-    return KIMI_FAST_OK;
+    if (cache.entries.size() == 16) {
+        cudaGraphExecDestroy(cache.entries.front().exec);
+        cache.entries.erase(cache.entries.begin());
+    }
+    key.exec = cold;
+    cache.entries.push_back(key);
+    ++cache.captures;
+    return check_draft(ctx, cudaGraphLaunch(cold, stream) == cudaSuccess ? KIMI_FAST_OK : KIMI_FAST_ERR_CUDA);
 }
 
 // Runs the draft backbone and computes the shortlist for each block row.
@@ -1608,6 +1621,9 @@ static KimiFastStatus build_batch_drafts(
     uint32_t new_valid_end[DSPARK_MULTI_MAX_SLOTS] = {};
     auto status = out_trees ? prepare_batch_drafts(ctx, reqs, num_reqs, use_confidence, adaptive,
                                                   new_valid_end, projected, stream) : KIMI_FAST_ERR_INVALID_ARG;
+    // Request validation is replicated, so invalid requests miss the cache on every rank and vote.
+    // A staging upload failure is rank-local and peers may already be replaying: fail closed.
+    if (status == KIMI_FAST_ERR_CUDA) return check_draft(ctx, status);
     const auto* meta = ctx->h_batch_meta;
     const auto rows = status == KIMI_FAST_OK ? meta->total_blk_rows : 0u;
     const auto taps = status == KIMI_FAST_OK ? meta->total_tap_rows : 0u;

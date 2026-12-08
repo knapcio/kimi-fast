@@ -595,8 +595,8 @@ static bool test_draft_head(const DSparkWeightsRef& w, cudaStream_t stream) {
     return read(after, after.size()) && after == before && ok;
 }
 
-// Instrument the host callbacks: cold capture records them, replay submits the
-// existing graph, and a veto on any rank selects eager on the whole group.
+// Instrument the host callbacks: cold capture records them and votes, replay submits the
+// existing graph without a vote, and a veto on a cold capture selects eager on the whole group.
 // check_draft_status is rank-local; `aborts` counts the engine's fail-closed path.
 struct DraftVote {
     uint32_t votes = 0, records = 0, checks = 0, fault_check = 0, aborts = 0;
@@ -650,10 +650,12 @@ static bool test_single_graph(DSparkWeightsRef weights, cudaStream_t stream) {
     vote.fail = false;
     dspark_tree_reset(ctx);
     for (uint32_t i = 0; i < 4; ++i) {
+        // Only the cold capture votes. Cached replays never reach the vote, so a veto
+        // offered on a cached signature is not consulted and records nothing.
         vote.veto = i == 2;
-        const auto old_records = vote.records;
+        const auto old_records = vote.records, old_votes = vote.votes;
         ok &= run(i, stream, tree, state) == KIMI_FAST_OK && vote.offered;
-        ok &= vote.records - old_records == uint32_t(i == 0 || vote.veto);
+        ok &= vote.records - old_records == uint32_t(i == 0) && vote.votes - old_votes == uint32_t(i == 0);
         ok &= !std::memcmp(&tree, &reference[i], sizeof(tree)) &&
               state.active_rows == states[i].active_rows && state.kv_len == states[i].kv_len &&
               state.dspark_branches == states[i].dspark_branches && state.flags == states[i].flags &&
@@ -678,15 +680,39 @@ static bool test_single_graph(DSparkWeightsRef weights, cudaStream_t stream) {
             };
             DSparkDraftTree expected{};
             ok &= call(nullptr, expected) == KIMI_FAST_OK;
-            const auto records = vote.records;
+            const auto records = vote.records, votes = vote.votes;
             ok &= call(stream, tree) == KIMI_FAST_OK && vote.records - records == (i == 0);
+            ok &= vote.votes - votes == (i == 0);
             ok &= !std::memcmp(&tree, &expected, sizeof(tree));
         }
+    }
+    // A veto on a cold capture runs eager and caches nothing, so the next call with that
+    // signature captures and votes again. Its graph is then replayed without a vote.
+    {
+        const uint32_t taps = 3, pos = 80;
+        dspark_tree_set_kv_min_pos(ctx, pos - taps);
+        const __nv_bfloat16* ptrs[DSPARK_NUM_TAPS];
+        for (uint32_t t = 0; t < DSPARK_NUM_TAPS; ++t)
+            ptrs[t] = weights.embed_tokens + (240 + 3 * t) * DSPARK_HIDDEN;
+        auto cfg = dspark_tree_default_config();
+        auto call = [&](cudaStream_t st, DSparkDraftTree& output) {
+            return dspark_tree_draft_step_5ptrs(ctx, ptrs, taps, pos, 300, &cfg, nullptr, &output, nullptr, st);
+        };
+        DSparkDraftTree expected{};
+        ok &= call(nullptr, expected) == KIMI_FAST_OK;
+        for (uint32_t k = 0; k < 3; ++k) {
+            vote.veto = k == 0;
+            const auto records = vote.records, votes = vote.votes;
+            ok &= call(stream, tree) == KIMI_FAST_OK && !std::memcmp(&tree, &expected, sizeof(tree));
+            ok &= vote.votes - votes == uint32_t(k < 2) && vote.records - records == (k == 0 ? 2u : k == 1 ? 1u : 0u);
+        }
+        vote.veto = false;
     }
     // The happy path never fails closed.
     ok &= vote.aborts == 0;
     // A communicator fault is seen first at graph submission, then at readback
     // after a successful submission. Each fails closed once and publishes no tree.
+    const auto votes_before_faults = vote.votes;
     vote.fault_check = vote.checks + 1;
     dspark_tree_reset(ctx);
     ok &= run(0, stream, tree, state) == KIMI_FAST_ERR_RDMA && vote.aborts == 1;
@@ -697,17 +723,19 @@ static bool test_single_graph(DSparkWeightsRef weights, cudaStream_t stream) {
     ok &= run(0, stream, tree, state) == KIMI_FAST_ERR_RDMA && vote.aborts == 2;
     ok &= tree.num_nodes == 0 && state.active_rows == 0;
     ok &= cudaStreamSynchronize(stream) == cudaSuccess;
-    // A veto forces eager execution of a cached signature. A callback failing on
-    // this rank alone must reach the fail-closed check instead of returning silently.
-    vote.veto = vote.merge_fail = true;
+    // Both faults hit a cached signature, so neither reached the vote.
+    ok &= vote.votes == votes_before_faults;
+    // An eager draft votes first. A callback failing on this rank alone must then
+    // reach the fail-closed check instead of returning silently.
+    vote.merge_fail = true;
     dspark_tree_reset(ctx);
     const auto checks = vote.checks;
-    ok &= run(0, stream, tree, state) == KIMI_FAST_ERR_RDMA;
+    ok &= run(0, nullptr, tree, state) == KIMI_FAST_ERR_RDMA;
     ok &= vote.checks == checks + 1 && vote.aborts == 3 && tree.num_nodes == 0 && state.active_rows == 0;
     ok &= cudaStreamSynchronize(stream) == cudaSuccess;
-    vote.veto = vote.merge_fail = false;
+    vote.merge_fail = false;
     dspark_tree_free(ctx);
-    return ok && vote.votes == 20 && vote.checks == 27;
+    return ok && vote.votes == 16 && vote.checks == 34;
 }
 
 // Batched draft slots, KV history updates, sharded FC, and invalid requests.

@@ -3326,6 +3326,27 @@ static bool test_waterfill() {
         sched_v7_waterfill(c, 2, 2, 14, alloc);
         if (alloc[0] != 6 || alloc[1] != 6) return false;
     }
+    // Similar C=2 acceptance (180 vs 150, under 1.5x) with a cheaper first stream used to
+    // split 6+4 or 7+3. The ten-row fill is now round-robin on every enumeration order:
+    // sid 0 leads by at most one row and both reach 5+5. C=4 keeps its 3+2 and 4+2 awards.
+    for (uint32_t experts : {256u, 128u}) {
+        for (uint32_t order = 0; order < 2; ++order) {
+            SchedDraftCandidate c[] = {{0, 8, {180, experts}}, {1, 8, {150, 256}}};
+            if (order) std::swap(c[0], c[1]);
+            uint32_t alloc[2];
+            for (uint32_t extra = 0; extra <= 14; ++extra) {
+                sched_v7_waterfill(c, 2, 2, extra, alloc);
+                const uint32_t a = alloc[order], b = alloc[1 - order];
+                if (a + b != std::min(extra, 8u) + 2 || a < b || a > b + 1) return false;
+            }
+            sched_v7_waterfill(c, 2, 4, 14, alloc);
+            if (alloc[order] != (experts == 256 ? 3u : 4u) || alloc[1 - order] != 2) return false;
+            // A lead above 1.5x (240 vs 150) still earns the deep asymmetric split.
+            c[order].history.acceptance_q8 = 240;
+            sched_v7_waterfill(c, 2, 2, 14, alloc);
+            if (alloc[order] != 8 || alloc[1 - order] != 4) return false;
+        }
+    }
     // Equal acceptance isolates the affinity term. With equal costs the lowest SID wins.
     SchedDraftCandidate c[] = {{7, 8, {192, 16}}, {2, 8, {192, 32}}};
     uint32_t alloc[2];

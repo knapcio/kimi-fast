@@ -36,6 +36,16 @@ uint32_t marginal_cost_q4(const SchedDraftHistory& history, uint32_t allocated, 
         unseen += __builtin_popcount(mask[w] & ~batch_union[w]);
     return 32 + 16 * unseen;
 }
+
+// C=2 fills its measured 5+5 budget round-robin. A stream may lead a peer that can still grow
+// by at most one row, unless its acceptance exceeds 1.5x the peer's.
+bool c2_fill_blocked(const SchedDraftCandidate* candidates, uint32_t count, const uint32_t* rows, uint32_t i) {
+    for (uint32_t j = 0; j < count; ++j) {
+        if (j == i || rows[j] >= candidates[j].max_rows || rows[i] <= rows[j]) continue;
+        if (2ull * candidates[i].history.acceptance_q8 <= 3ull * candidates[j].history.acceptance_q8) return true;
+    }
+    return false;
+}
 }
 
 extern "C" {
@@ -92,16 +102,17 @@ void sched_v7_waterfill(const SchedDraftCandidate* candidates, uint32_t count,
     const uint32_t rate = concurrency <= 1 ? 32 : concurrency == 2 ? 41 : concurrency <= 4 ? 58 : 79;
     for (uint32_t total = concurrency; extra_rows; --extra_rows, ++total) {
         uint32_t best = count, best_cost = 0;
+        // The Q8 mean per-row acceptance understates deep-row survival. At C=2 the hurdle
+        // only prunes beyond the measured ten-row budget (5+5 measured 41.2 tok/s).
+        const bool c2_fill = concurrency == 2 && total < 10;
         for (uint32_t i = 0; i < count; ++i) {
             const auto& c = candidates[i];
             if (rows[i] >= c.max_rows || (floor_remaining && rows[i] != 1)) continue;
+            if (c2_fill && c2_fill_blocked(candidates, count, rows, i)) continue;
             const uint32_t cost = marginal_cost_q4(c.history, rows[i], batch_union);
             // Use the measured C=2 slope below twelve total rows.
             uint32_t time_q4_us = cost * 440;
             if (concurrency == 2 && total < 12) time_q4_us = std::min(time_q4_us, 16u * 4800);
-            // The Q8 mean per-row acceptance understates deep-row survival. At C=2 the hurdle
-            // only prunes beyond the measured ten-row budget (5+5 measured 41.2 tok/s).
-            const bool c2_fill = concurrency == 2 && total < 10;
             if (!floor_remaining && !c2_fill &&
                 uint64_t(survival[i]) * 16000000 <= (1ull << 24) * rate * time_q4_us) continue;
             if (best != count) {

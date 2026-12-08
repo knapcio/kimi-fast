@@ -127,13 +127,16 @@ typedef struct DSparkWeightsRef {
     DSparkAllGatherColsFn  fc_allgather_fn;
     void*                  fc_allgather_user;
     uint32_t               callbacks_graph_safe; // Callbacks can be recorded in a CUDA graph
-    // Host collective called before a draft graph launch. Return a common error if any rank failed
-    // preparation, and clear use_graph on all ranks if any rank requires eager execution.
+    // Host collective called before a new draft graph capture or an eager draft. Replays of a cached
+    // graph skip it, so graph eligibility and graph keys must be identical on all ranks. Return a
+    // common error if any rank failed preparation, and clear use_graph on all ranks if any rank
+    // requires eager execution.
     KimiFastStatus (*agree_batch_launch)(void* user, KimiFastStatus local_status, uint8_t* use_graph);
     void*                  agree_batch_launch_user;
     // Rank-local check (no collective) after graph submission, after a failed eager draft, and
-    // after C=1 tree readback. Returns OK only if local_status and the communicator are healthy;
-    // otherwise fails closed so blocked peers wake up. Uses agree_batch_launch_user.
+    // after C=1 tree readback, and instead of the vote when a cached graph cannot be replayed.
+    // Returns OK only if local_status and the communicator are healthy; otherwise fails closed so
+    // blocked peers wake up. Uses agree_batch_launch_user.
     KimiFastStatus (*check_draft_status)(void* user, KimiFastStatus local_status);
 } DSparkWeightsRef;
 
