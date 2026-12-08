@@ -687,6 +687,15 @@ KimiFastStatus KimiEngine::exec_prefill_chunk_v5(const uint32_t* tokens, uint32_
                                    top_logprobs);
 }
 
+// A failed prefill lm_head GEMV launch leaves logits_local stale: fault comm_v5 so no rank samples or gathers
+// from it (peers blocked in the argmax / logprob collectives abort), drain the stream and fail the request.
+static KimiFastStatus fail_prefill_lm_head(KimiEngine& e, const char* where, cudaStream_t st) {
+    std::fprintf(stderr, "[kimi_fast r%u] %s lm_head GEMV launch failed\n", e.cfg.rank, where);
+    if (e.rdma_enabled && e.comm) kimi_comm_v5_inject_error(e.comm, COMM_V5_ERR_CUDA);
+    (void)cudaStreamSynchronize(st);
+    return KIMI_FAST_ERR_CUDA;
+}
+
 // exec_prefill_chunk_v5 tail: DSpark tap ingest, single-row lm_head on the final prompt token,
 // stream sync and comm_v5 error check.
 KimiFastStatus KimiEngine::finish_prefill_chunk_v5(uint32_t M, uint32_t start_pos, uint32_t bank_cnt,
@@ -731,9 +740,7 @@ KimiFastStatus KimiEngine::finish_prefill_chunk_v5(uint32_t M, uint32_t start_po
                              norm_bf16, norm_fp8, norm_sc, nullptr, 1u, st);
         Fp8Seg lm_seg = {w_lm_head, s_lm_head, logits_local, vocab_count};
         if (!launch_mxfp8_gemv_multi(norm_fp8, norm_sc, &lm_seg, 1u, KIMI_HIDDEN, nullptr, 1u, nullptr, st)) {
-            if (comm) kimi_comm_v5_inject_error(comm, COMM_V5_ERR_CUDA);
-            (void)cudaStreamSynchronize(st);
-            return KIMI_FAST_ERR_CUDA;
+            return fail_prefill_lm_head(*this, "exec_prefill_chunk_v5", st);
         }
         if (sampling_temp > 0.0f) {
             uint64_t last_pos = uint64_t(start_pos) + uint64_t(M - 1u);
@@ -1946,9 +1953,7 @@ struct ShardedPrefillStep {
             }
             Fp8Seg lm_seg = {engine.w_lm_head, engine.s_lm_head, engine.logits_local, engine.vocab_count};
             if (!launch_mxfp8_gemv_multi(engine.norm_fp8, engine.norm_sc, &lm_seg, 1u, KIMI_HIDDEN, nullptr, 1u, nullptr, st)) {
-                if (engine.comm) kimi_comm_v5_inject_error(engine.comm, COMM_V5_ERR_CUDA);
-                (void)cudaStreamSynchronize(st);
-                return KIMI_FAST_ERR_CUDA;
+                return fail_prefill_lm_head(engine, "exec_prefill_sharded_v8", st);
             }
             if (engine.sampling_temp > 0.0f) {
                 uint64_t last_pos = uint64_t(start_pos) + uint64_t(M - 1u);

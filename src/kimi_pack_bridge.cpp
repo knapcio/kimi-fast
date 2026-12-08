@@ -15,8 +15,8 @@ namespace {
 
 struct PackV6Box {
     kimi_v6::LoadedPackV6 pack;
-    // --turbo: released SEC_DENSE slabs are re-backed by one shared read-only zero page so stray L2
-    // prefetches of the old MXFP8 addresses stay harmless. Unmapped before the section VA is freed.
+    // --turbo / Z2B: released SEC_DENSE / SEC_VOCAB slabs are re-backed by one shared read-only zero page so
+    // stray L2 prefetches of the old MXFP8 addresses stay harmless. Unmapped before the section VA is freed.
     std::vector<std::pair<uint64_t, size_t>> zero_maps;
     uint64_t zero_handle = 0;
     size_t   zero_len    = 0;
@@ -29,10 +29,10 @@ struct PackV6Box {
     }
 };
 
-uint32_t dense_section_idx(const PackV6Box* box) {
+uint32_t section_idx(const PackV6Box* box, uint32_t kind) {
     const auto& secs = box->pack.sections;
     for (uint32_t i = 0; i < secs.size(); i++) {
-        if (secs[i].kind == kimi_v6::SEC_DENSE && i < box->pack.section_bufs.size()) return i;
+        if (secs[i].kind == kind && i < box->pack.section_bufs.size()) return i;
     }
     return 0xFFFFFFFFu;
 }
@@ -223,10 +223,12 @@ void free_pack_v6_bridge(PackV6OwnedHandle* handle) {
     delete handle;
 }
 
-bool pack_v6_dense_spans(PackV6OwnedHandle* handle, std::vector<PackDenseSpan>& out) {
+namespace {
+
+bool section_spans(PackV6OwnedHandle* handle, uint32_t kind, std::vector<PackDenseSpan>& out) {
     out.clear();
     if (!handle || !handle->box) return false;
-    const uint32_t sec = dense_section_idx(handle->box);
+    const uint32_t sec = section_idx(handle->box, kind);
     if (sec == 0xFFFFFFFFu) return false;
     const auto& pk = handle->box->pack;
     for (const auto& td : pk.tensors) {
@@ -240,12 +242,12 @@ bool pack_v6_dense_spans(PackV6OwnedHandle* handle, std::vector<PackDenseSpan>& 
     return true;
 }
 
-bool pack_v6_release_dense_slabs(PackV6OwnedHandle* handle, const std::vector<PackDenseSpan>& spans,
-                                 const std::vector<uint8_t>& live, uint64_t* released_bytes) {
+bool release_section_slabs(PackV6OwnedHandle* handle, uint32_t kind, const std::vector<PackDenseSpan>& spans,
+                           const std::vector<uint8_t>& live, uint64_t* released_bytes) {
     if (released_bytes) *released_bytes = 0;
     if (!handle || !handle->box || live.size() != spans.size()) return false;
     PackV6Box* box = handle->box;
-    const uint32_t sec = dense_section_idx(box);
+    const uint32_t sec = section_idx(box, kind);
     if (sec == 0xFFFFFFFFu) return false;
     auto& vb = box->pack.section_bufs[sec];
     if (!vb.is_vmm || !vb.ptr || vb.gran == 0) return true;  // managed fallback: nothing can be released
@@ -263,12 +265,12 @@ bool pack_v6_release_dense_slabs(PackV6OwnedHandle* handle, const std::vector<Pa
         if (busy) continue;
         // Everything that can fail without side effects comes first: the zero page and the bookkeeping capacity.
         if (!ensure_zero_page(box, vb.gran)) {
-            std::fprintf(stderr, "[pack_v6 bridge] turbo: creating the shared zero page failed\n");
+            std::fprintf(stderr, "[pack_v6 bridge] creating the shared zero page failed\n");
             return false;
         }
         box->zero_maps.reserve(box->zero_maps.size() + sl.len / vb.gran);
         if (cuMemUnmap(static_cast<CUdeviceptr>(lo), sl.len) != CUDA_SUCCESS) {
-            std::fprintf(stderr, "[pack_v6 bridge] turbo: unmapping SEC_DENSE slab at %p failed\n",
+            std::fprintf(stderr, "[pack_v6 bridge] unmapping section %u slab at %p failed\n", kind,
                          reinterpret_cast<void*>(lo));
             return false;
         }
@@ -276,7 +278,7 @@ bool pack_v6_release_dense_slabs(PackV6OwnedHandle* handle, const std::vector<Pa
         sl.len = 0;  // the slab is unmapped: VmmBuf::free must neither unmap nor release it again
         sl.handle = 0;
         if (cuMemRelease(slab_handle) != CUDA_SUCCESS) {
-            std::fprintf(stderr, "[pack_v6 bridge] turbo: releasing SEC_DENSE slab at %p failed\n",
+            std::fprintf(stderr, "[pack_v6 bridge] releasing section %u slab at %p failed\n", kind,
                          reinterpret_cast<void*>(lo));
             return false;
         }
@@ -284,13 +286,33 @@ bool pack_v6_release_dense_slabs(PackV6OwnedHandle* handle, const std::vector<Pa
         // Decode kernels may still touch the old VAs (registry keys); every page must be readable again.
         for (uint64_t va = lo; va < hi; va += vb.gran) {
             if (!map_zero_page(box, va, vb.gran)) {
-                std::fprintf(stderr, "[pack_v6 bridge] turbo: zero-page re-backing failed at %p\n",
+                std::fprintf(stderr, "[pack_v6 bridge] zero-page re-backing failed at %p\n",
                              reinterpret_cast<void*>(va));
                 return false;
             }
         }
     }
     return true;
+}
+
+}  // namespace
+
+bool pack_v6_dense_spans(PackV6OwnedHandle* handle, std::vector<PackDenseSpan>& out) {
+    return section_spans(handle, kimi_v6::SEC_DENSE, out);
+}
+
+bool pack_v6_release_dense_slabs(PackV6OwnedHandle* handle, const std::vector<PackDenseSpan>& spans,
+                                 const std::vector<uint8_t>& live, uint64_t* released_bytes) {
+    return release_section_slabs(handle, kimi_v6::SEC_DENSE, spans, live, released_bytes);
+}
+
+bool pack_v6_vocab_spans(PackV6OwnedHandle* handle, std::vector<PackDenseSpan>& out) {
+    return section_spans(handle, kimi_v6::SEC_VOCAB, out);
+}
+
+bool pack_v6_release_vocab_slabs(PackV6OwnedHandle* handle, const std::vector<PackDenseSpan>& spans,
+                                 const std::vector<uint8_t>& live, uint64_t* released_bytes) {
+    return release_section_slabs(handle, kimi_v6::SEC_VOCAB, spans, live, released_bytes);
 }
 
 bool try_load_pack_v6_bridge(
