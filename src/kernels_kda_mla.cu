@@ -651,6 +651,38 @@ void kimi_kda_commit_log_kernel(
     }
 }
 
+// Wave K-2a: 48-CTA depth-first Tree-KDA with the o_norm epilogue fused into the last-arriving
+// value slice of each head (one launch instead of two). Per-head arrival counters self-reset;
+// callers already serialize launches that share kda_y_scratch, which covers these counters too.
+__device__ uint32_t g_kda_tree_arrivals[KIMI_HEADS_TP6];
+
+__global__ __launch_bounds__(128, 2)
+void kimi_kda_tree_dfs_decode_kernel(kda_detail::KdaTreeIo io, kda_detail::KdaTreeOut out,
+                                     const KimiStepState* __restrict__ d_state,
+                                     uint32_t explicit_m, uint32_t ck_slots)
+{
+    extern __shared__ float4 kda_dfs_ckpt[];
+    __shared__ kda_detail::DfsShared sm;
+    uint32_t M = d_state ? d_state->active_rows : explicit_m;
+    if (M > KIMI_MAX_DECODE_M) M = KIMI_MAX_DECODE_M;
+    if (M == 0u) return;
+    if (d_state) io.parents = d_state->tree_parent;
+    kda_detail::tree_dfs_forward(sm, reinterpret_cast<float*>(kda_dfs_ckpt), ck_slots, io, M,
+                                 blockIdx.x, blockIdx.y);
+    kda_detail::tree_dfs_finish(sm, &g_kda_tree_arrivals[blockIdx.y], io.y_f32, out, M, blockIdx.y);
+}
+
+static uint32_t kda_tree_dfs_ckpt_slots() {
+    static const bool ok = [] {
+        const int bytes = int(kda_detail::dfs_smem_bytes(kda_detail::DFS_MAX_SLOTS));
+        if (cudaFuncSetAttribute(kimi_kda_tree_dfs_decode_kernel,
+                                 cudaFuncAttributeMaxDynamicSharedMemorySize, bytes) == cudaSuccess) return true;
+        (void)cudaGetLastError();
+        return false;
+    }();
+    return ok ? kda_detail::DFS_MAX_SLOTS : 0u;
+}
+
 void launch_kda_tree_log_decode(
     const __nv_bfloat16* q_raw, const __nv_bfloat16* k_raw,
     const __nv_bfloat16* v_raw, const __nv_bfloat16* g_raw,
@@ -660,21 +692,33 @@ void launch_kda_tree_log_decode(
     __nv_bfloat16* conv_hist_q, __nv_bfloat16* conv_hist_k, __nv_bfloat16* conv_hist_v,
     const float* kda_state, float* kda_tree_log, __nv_bfloat16* conv_tree_hist,
     float* kda_y_scratch, __nv_bfloat16* out_bf16, uint8_t* out_fp8, uint8_t* out_fp8_scales,
-    const KimiStepState* d_state, uint32_t explicit_m, cudaStream_t stream)
+    const KimiStepState* d_state, uint32_t explicit_m, cudaStream_t stream, KdaTreeImpl impl)
 {
-    dim3 g1(4u, KIMI_HEADS_TP6);
-    kimi_kda_tree_log_decode_kernel<false><<<g1, 128, 0, stream>>>(
-        q_raw, k_raw, v_raw, fb_raw, b_raw,
-        conv_q, conv_k, conv_v, dt_bias, a_log,
-        conv_hist_q, conv_hist_k, conv_hist_v,
-        kda_state, kda_tree_log, conv_tree_hist, kda_y_scratch,
-        d_state, explicit_m);
-    uint32_t grid_m = (explicit_m > 0u) ? explicit_m : KIMI_MAX_DECODE_M;
-    dim3 g2(KIMI_HEADS_TP6, grid_m);
-    kimi_kda_onorm_gate_quant_kernel<<<g2, 128, 0, stream>>>(
-        kda_y_scratch, g_raw, o_norm, out_bf16, out_fp8, out_fp8_scales,
-        q_raw, k_raw, v_raw, conv_hist_q, conv_hist_k, conv_hist_v,
-        0u, d_state, explicit_m);
+    if (impl == KdaTreeImpl::Paths64) {
+        dim3 g1(4u, KIMI_HEADS_TP6);
+        kimi_kda_tree_log_decode_kernel<false><<<g1, 128, 0, stream>>>(
+            q_raw, k_raw, v_raw, fb_raw, b_raw,
+            conv_q, conv_k, conv_v, dt_bias, a_log,
+            conv_hist_q, conv_hist_k, conv_hist_v,
+            kda_state, kda_tree_log, conv_tree_hist, kda_y_scratch,
+            d_state, explicit_m);
+        uint32_t grid_m = (explicit_m > 0u) ? explicit_m : KIMI_MAX_DECODE_M;
+        dim3 g2(KIMI_HEADS_TP6, grid_m);
+        kimi_kda_onorm_gate_quant_kernel<<<g2, 128, 0, stream>>>(
+            kda_y_scratch, g_raw, o_norm, out_bf16, out_fp8, out_fp8_scales,
+            q_raw, k_raw, v_raw, conv_hist_q, conv_hist_k, conv_hist_v,
+            0u, d_state, explicit_m);
+        return;
+    }
+    const kda_detail::KdaTreeIo io{
+        q_raw, k_raw, v_raw, fb_raw, b_raw, conv_q, conv_k, conv_v, dt_bias, a_log,
+        conv_hist_q, conv_hist_k, conv_hist_v, kda_state, kda_tree_log, conv_tree_hist,
+        kda_y_scratch, nullptr};
+    const kda_detail::KdaTreeOut out{g_raw, o_norm, out_bf16, out_fp8, out_fp8_scales};
+    const uint32_t slots = (impl == KdaTreeImpl::Dfs48) ? kda_tree_dfs_ckpt_slots() : 0u;
+    dim3 g(kda_detail::DFS_VSLICES, KIMI_HEADS_TP6);
+    kimi_kda_tree_dfs_decode_kernel<<<g, 128, kda_detail::dfs_smem_bytes(slots), stream>>>(
+        io, out, d_state, explicit_m, slots);
 }
 
 __global__ __launch_bounds__(128, 2)

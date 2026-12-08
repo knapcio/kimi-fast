@@ -19,6 +19,11 @@ struct AttnResPtrs {
     uint32_t num_cands;                             // 1..9
 };
 
+// Auto: rows <= 64 use the 7-CTA thread-block-cluster kernel (one row spread over 7 SMs),
+// larger M the persistent 448-thread kernel. Legacy forces the latter (parity tests).
+// Both produce bit-identical outputs.
+enum class AttnResImpl : uint32_t { Auto = 0u, Legacy = 1u };
+
 void launch_attn_res_norm(
     const AttnResPtrs& ptrs,
     const __nv_bfloat16* res_norm,   // [7168]
@@ -29,7 +34,11 @@ void launch_attn_res_norm(
     uint8_t* out_fp8_scales,         // optional [M, 224] UE8M0
     const KimiStepState* d_state,    // nullptr for explicit M (prefill)
     uint32_t explicit_m,
-    cudaStream_t stream);
+    cudaStream_t stream,
+    AttnResImpl impl = AttnResImpl::Auto);
+
+// True when this device accepts the 7-CTA cluster launch used by AttnResImpl::Auto.
+bool attn_res_cluster_active();
 
 // ============================================================================
 // 2. Fused BF16 Router GEMV + Sigmoid + Bias + Top-16 + Unit-Sum
@@ -215,6 +224,11 @@ static constexpr uint32_t KIMI_KDA_LOG_STRIDE = 388u;  // k[128], v[128], dec[12
 static constexpr size_t   KIMI_KDA_LOG_LAYER_BYTES =
     size_t(KIMI_MAX_DECODE_M) * size_t(KIMI_HEADS_TP6) * size_t(KIMI_KDA_LOG_STRIDE) * sizeof(float);
 
+// Tree-KDA implementation selector. Dfs48 is production; the others exist for parity tests:
+// Dfs48Replay disables SMEM checkpoints (exact path replay), Paths64 is the pre-K-2a
+// 64-CTA per-path kernel followed by a separate o_norm launch.
+enum class KdaTreeImpl : uint32_t { Dfs48 = 0u, Dfs48Replay = 1u, Paths64 = 2u };
+
 void launch_kda_tree_log_decode(
     const __nv_bfloat16* q_raw, const __nv_bfloat16* k_raw,
     const __nv_bfloat16* v_raw, const __nv_bfloat16* g_raw,
@@ -227,7 +241,8 @@ void launch_kda_tree_log_decode(
     __nv_bfloat16* conv_tree_hist,   // [16, 9 * 2048] post-node conv history
     float* kda_y_scratch,            // [16, 2048] FP32 scratch
     __nv_bfloat16* out_bf16, uint8_t* out_fp8, uint8_t* out_fp8_scales,
-    const KimiStepState* d_state, uint32_t explicit_m, cudaStream_t stream);
+    const KimiStepState* d_state, uint32_t explicit_m, cudaStream_t stream,
+    KdaTreeImpl impl = KdaTreeImpl::Dfs48);
 
 cudaError_t launch_kda_commit_log(
     const float* kda_tree_log,       // [16, 16, 388]

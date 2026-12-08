@@ -51,6 +51,7 @@
 - All `sm_121a` CUDA kernels compiled with `0 B` stack frame and `0 B` register spills.
 - Shards `down_proj`, `up_proj`, and router projections across TP6 to minimize per-step LPDDR5x traffic on GB10 (`273 GB/s` unified memory), with high-priority side-stream router overlap (`RTR_OVERLAP`) and multi-row MLA decode (`MLA_MULTIROW`).
 - Enforces exact embedding and tensor dtype/shape/byte-size checks on both safetensors and `pack_v6` load paths.
+- Decode Tree-KDA runs as one wave of 48 CTAs with a depth-first tree walk (each node state computed once) and a fused o_norm/MXFP8 epilogue. Decode AttnRes spreads each row over a 7-CTA thread-block cluster. Both are bit-identical to the kernels they replace; see [wave-k2a-decode-kernels.md](wave-k2a-decode-kernels.md).
 
 ### 3. Fast `O_DIRECT` VMM Boot (`pack_v6/`)
 - Pre-packs each rank's exact TP6/EP6 weight shard into `rank{r}.kimi` aligned for `O_DIRECT` direct-to-VMM streaming, avoiding Linux page-cache pressure on unified-memory GB10 nodes.
