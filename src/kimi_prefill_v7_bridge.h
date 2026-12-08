@@ -307,6 +307,13 @@ struct PrefillV7RunArgs {
     int                          opt_kda_inter48       = -1;
     int                          opt_moe_prewht_fc1    = -1;
     int                          opt_moe_postwht_4pass = -1;
+
+    // Lossless (bit-identical) prefill wire cuts; the default (-1) and 1 enable them, 0 selects the
+    // reference collectives. The value must be identical on every rank because it changes the wire schedule.
+    //   opt_shared_direct_row: reduce the shared FFN onto the SP row owners and send Up alone (2 B/col).
+    //   opt_dsa_owner_merge  : Stage-1 DSA Top-K merge on the query-row owner + position-only gather.
+    int                          opt_shared_direct_row = -1;
+    int                          opt_dsa_owner_merge   = -1;
 };
 
 // Executes one full prefill chunk of M tokens (1 <= M <= ws.cfg.max_chunk_m) across all args.num_layers!

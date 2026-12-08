@@ -6,6 +6,7 @@
 //   4. flash_mla_unabsorbed_v7: 256-Key L2-Tiled Unabsorbed FlashMLA vs Layer 3 CPU FP32 & Absorbed MLA
 //   5. shared_k2_prefill_v7: DEV-staged 2-CTA/SM bm=64 Shared MLP + Fused 64x160 BF16 TC Router
 //   6. moe_prefill_v7: Zero-Host-Sync 4xC BM=32 Fused FC1 + L2 7x5k BM=128 Down & 1-Warp Scatter
+//   7. DSA query-owner merge: per-owner rank-major Top-K merge == full all-gather merge (0-byte diff)
 #include "dense_mxfp8_v7.cuh"
 #include "kda_wy_v7.cuh"
 #include "dsa_tc_prefill_v7.cuh"
@@ -21,6 +22,7 @@
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
 #include <algorithm>
+#include <cfloat>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -3111,6 +3113,100 @@ static bool test_moe_prefill_v7(const kimi::LoadedLayer& l1, cudaStream_t stream
     return ok;
 }
 
+// ============================================================================
+// TEST 7: DSA query-owner merge (phase B of the lossless DSA owner-merge wire cut)
+//   Each SP row owner merges only its own query rows from rank-major [ranks, my_rows, K] pairs.
+//   The result must be byte-identical to merging all M rows at once (the all-gather path) and to a
+//   CPU (score DESC, pos ASC) reference, including cross-rank ties, sentinel tails, uneven owners
+//   and zero-row owners.
+// ============================================================================
+static bool host_dsa_pair_better(const kimi_v7::DsaScorePosV7& a, const kimi_v7::DsaScorePosV7& b) {
+    const bool va = (a.pos != 0xFFFFFFFFu) && (a.score > -1e37f);
+    const bool vb = (b.pos != 0xFFFFFFFFu) && (b.score > -1e37f);
+    if (va != vb) return va;
+    if (!va) return false;
+    return (a.score > b.score) || (a.score == b.score && a.pos < b.pos);
+}
+
+static bool dsa_owner_merge_case(uint32_t ranks, uint32_t M, uint32_t K, cudaStream_t stream) {
+    using kimi_v7::DsaScorePosV7;
+    // Rank-major [ranks, M, K]: each rank's row is sorted (score DESC, pos ASC) with sentinel tails;
+    // positions are disjoint across ranks (pos % ranks == rank) and scores tie heavily across ranks.
+    std::vector<DsaScorePosV7> pairs(size_t(ranks) * M * K, DsaScorePosV7{-FLT_MAX, 0xFFFFFFFFu});
+    for (uint32_t r = 0; r < ranks; r++) {
+        for (uint32_t i = 0; i < M; i++) {
+            const uint32_t valid = K - ((i * 11u + r * 29u) % (K / 2u + 1u));
+            std::vector<DsaScorePosV7> lst(valid);
+            for (uint32_t k = 0; k < valid; k++) {
+                lst[k].score = float((i * 37u + k * 13u + r * 3u) % 89u) * 0.5f - 7.0f;
+                lst[k].pos   = (k * ranks + r) * 5u + (i % 5u);
+            }
+            std::stable_sort(lst.begin(), lst.end(), host_dsa_pair_better);
+            std::copy(lst.begin(), lst.end(), pairs.begin() + (size_t(r) * M + i) * K);
+        }
+    }
+    std::vector<uint32_t> cpu(size_t(M) * K);
+    for (uint32_t i = 0; i < M; i++) {
+        std::vector<DsaScorePosV7> all;
+        for (uint32_t r = 0; r < ranks; r++) {
+            all.insert(all.end(), pairs.begin() + (size_t(r) * M + i) * K, pairs.begin() + (size_t(r) * M + i + 1u) * K);
+        }
+        std::stable_sort(all.begin(), all.end(), host_dsa_pair_better);
+        for (uint32_t k = 0; k < K; k++) cpu[size_t(i) * K + k] = all[k].pos;
+    }
+
+    DsaScorePosV7* d_pairs = nullptr;
+    uint32_t* d_full = nullptr;
+    uint32_t* d_own  = nullptr;
+    CHECK_CUDA(cudaMalloc(&d_pairs, pairs.size() * sizeof(DsaScorePosV7)));
+    CHECK_CUDA(cudaMalloc(&d_full,  size_t(M) * K * sizeof(uint32_t)));
+    CHECK_CUDA(cudaMalloc(&d_own,   size_t(M) * K * sizeof(uint32_t)));
+    CHECK_CUDA(cudaMemcpy(d_pairs, pairs.data(), pairs.size() * sizeof(DsaScorePosV7), cudaMemcpyHostToDevice));
+    bool ok = kimi_v7::launch_dsa_merge_ranks_topk_v7(d_pairs, ranks, M, K, d_full, nullptr, stream);
+    CHECK_CUDA(cudaStreamSynchronize(stream));
+    std::vector<uint32_t> full(size_t(M) * K);
+    CHECK_CUDA(cudaMemcpy(full.data(), d_full, full.size() * sizeof(uint32_t), cudaMemcpyDeviceToHost));
+    ok = ok && std::memcmp(full.data(), cpu.data(), full.size() * sizeof(uint32_t)) == 0;
+
+    uint32_t owners_with_rows = 0u;
+    for (uint32_t o = 0; o < ranks && ok; o++) {
+        const uint32_t r0 = kimi_comm_v5_owner_row_begin(o, M, ranks);
+        const uint32_t rc = kimi_comm_v5_owner_row_count(o, M, ranks);
+        if (rc == 0u) continue;  // zero-row owners skip phase B entirely
+        owners_with_rows++;
+        // What the owner-scatter wait delivers: rank-major [ranks, rc, K] for rows [r0, r0 + rc).
+        std::vector<DsaScorePosV7> sub(size_t(ranks) * rc * K);
+        for (uint32_t r = 0; r < ranks; r++) {
+            std::copy(pairs.begin() + (size_t(r) * M + r0) * K, pairs.begin() + (size_t(r) * M + r0 + rc) * K,
+                      sub.begin() + size_t(r) * rc * K);
+        }
+        CHECK_CUDA(cudaMemcpy(d_pairs, sub.data(), sub.size() * sizeof(DsaScorePosV7), cudaMemcpyHostToDevice));
+        ok = kimi_v7::launch_dsa_merge_ranks_topk_v7(d_pairs, ranks, rc, K, d_own, nullptr, stream);
+        CHECK_CUDA(cudaStreamSynchronize(stream));
+        std::vector<uint32_t> own(size_t(rc) * K);
+        CHECK_CUDA(cudaMemcpy(own.data(), d_own, own.size() * sizeof(uint32_t), cudaMemcpyDeviceToHost));
+        ok = ok && std::memcmp(own.data(), full.data() + size_t(r0) * K, own.size() * sizeof(uint32_t)) == 0;
+    }
+    CHECK_CUDA(cudaFree(d_pairs));
+    CHECK_CUDA(cudaFree(d_full));
+    CHECK_CUDA(cudaFree(d_own));
+    printf("  ranks=%u M=%4u K=%4u owners_with_rows=%u : owner merge vs full merge vs CPU -> %s\n",
+           ranks, M, K, owners_with_rows, ok ? "0-byte diff (PASS)" : "MISMATCH (FAIL)");
+    return ok;
+}
+
+static bool test_dsa_owner_merge_v7(cudaStream_t stream) {
+    printf("\n===========================================================================\n");
+    printf("[7] DSA query-owner merge — per-owner rank-major merge == full all-gather merge\n");
+    printf("===========================================================================\n");
+    bool ok = true;
+    ok = dsa_owner_merge_case(6u, 37u, 2048u, stream) && ok;   // uneven owners (7,6,6,6,6,6)
+    ok = dsa_owner_merge_case(6u, 683u, 2048u, stream) && ok;  // full-chunk owner geometry
+    ok = dsa_owner_merge_case(6u, 5u, 1000u, stream) && ok;    // zero-row owner, non-power-of-2 K
+    ok = dsa_owner_merge_case(2u, 9u, 96u, stream) && ok;      // minimum multi-rank world
+    return ok;
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -3146,13 +3242,15 @@ int main(int argc, char** argv) {
     bool ok4 = test_flash_mla_unabsorbed_v7(l3, stream);
     bool ok5 = test_shared_k2_router_v7(l1, stream);
     bool ok6 = test_moe_prefill_v7(l1, stream);
+    bool ok7 = test_dsa_owner_merge_v7(stream);
 
     CHECK_CUDA(cudaStreamDestroy(stream));
 
     printf("\n===========================================================================\n");
-    printf("SUMMARY: [1] dense_mxfp8=%s  [2] kda_wy=%s  [3] dsa_tc=%s  [4] flash_mla=%s  [5] shared_k2=%s  [6] moe=%s\n",
+    printf("SUMMARY: [1] dense_mxfp8=%s  [2] kda_wy=%s  [3] dsa_tc=%s  [4] flash_mla=%s  [5] shared_k2=%s  [6] moe=%s"
+           "  [7] dsa_owner_merge=%s\n",
            ok1 ? "PASS" : "FAIL", ok2 ? "PASS" : "FAIL", ok3 ? "PASS" : "FAIL",
-           ok4 ? "PASS" : "FAIL", ok5 ? "PASS" : "FAIL", ok6 ? "PASS" : "FAIL");
+           ok4 ? "PASS" : "FAIL", ok5 ? "PASS" : "FAIL", ok6 ? "PASS" : "FAIL", ok7 ? "PASS" : "FAIL");
     printf("===========================================================================\n");
-    return (ok1 && ok2 && ok3 && ok4 && ok5 && ok6) ? 0 : 1;
+    return (ok1 && ok2 && ok3 && ok4 && ok5 && ok6 && ok7) ? 0 : 1;
 }
