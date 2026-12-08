@@ -202,10 +202,14 @@ bool verify_cands(std::vector<Cand>& cands, size_t c0, size_t c1, const uint8_t*
         ok = launch_z2b_verify_l1(view_of(c), c.t.w, c.t.s, scratch, kScratchBytes, d_flags + i, stream);
     }
     const cudaError_t sync_err = cudaStreamSynchronize(stream);  // always: queued copies / kernels use the buffers
+    if (!ok || sync_err != cudaSuccess) {
+        std::fprintf(stderr, "[z2b] GPU verification failed to run (%s)\n",
+                     cudaGetErrorString(sync_err != cudaSuccess ? sync_err : cudaGetLastError()));
+        return false;
+    }
     std::vector<uint32_t> flags(n, 1u);
-    if (!ok || sync_err != cudaSuccess ||
-        cudaMemcpy(flags.data(), d_flags, n * sizeof(uint32_t), cudaMemcpyDeviceToHost) != cudaSuccess) {
-        std::fprintf(stderr, "[z2b] GPU verification failed to run (%s)\n", cudaGetErrorString(cudaGetLastError()));
+    if (cudaMemcpy(flags.data(), d_flags, n * sizeof(uint32_t), cudaMemcpyDeviceToHost) != cudaSuccess) {
+        std::fprintf(stderr, "[z2b] GPU verification failed to read flags (%s)\n", cudaGetErrorString(cudaGetLastError()));
         return false;
     }
     for (size_t i = 0; i < n; i++) {
@@ -561,7 +565,10 @@ bool compress_lm_head(PackV6OwnedHandle* pack, const uint8_t* w_lm, const uint8_
     }
     st.encode_sec += since(t0);
     t0 = Clock::now();
-    if (!verify_cands(one, 0u, 1u, host, dev.p, blob_bytes, scratch, flags.d, stream) || !one[0].verified) {
+    if (!verify_cands(one, 0u, 1u, host, dev.p, blob_bytes, scratch, flags.d, stream)) {
+        return false;  // fatal CUDA launch/sync/copy error: fail the cluster readiness vote
+    }
+    if (!one[0].verified) {
         st.kept_raw++;
         return true;
     }
@@ -573,8 +580,7 @@ bool compress_lm_head(PackV6OwnedHandle* pack, const uint8_t* w_lm, const uint8_
                                    stream) == cudaSuccess;
     }
     if (cudaStreamSynchronize(stream) != cudaSuccess || !ok) {
-        st.kept_raw++;
-        return true;
+        return false;  // fatal CUDA sync/copy error: fail the cluster readiness vote
     }
     const std::vector<uint8_t> dead(spans.size(), 0u);  // allocated before the commit window opens
     const Cand& lm = one[0];

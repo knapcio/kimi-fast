@@ -102,7 +102,7 @@ struct StartupDigest {
     uint32_t batch_spec_cfg;
 };
 static_assert(sizeof(StartupDigest) == 136u, "StartupDigest wire size must remain 136 bytes");
-static constexpr uint64_t KIMI_V8_DIGEST_MAGIC  = 0x4B494D4956383135ull;  // "KIMIV815" (wire handshake)
+static constexpr uint64_t KIMI_V8_DIGEST_MAGIC  = 0x4B494D4956383136ull;  // "KIMIV816" (wire handshake)
 static constexpr uint64_t KIMI_V8_NVME_FP_MAGIC = 0x4B494D4956383037ull;  // "KIMIV807" (persistent L2 cache compat)
 
 // Lazily allocated chunked-prefill workspace (supports req_m=256 ~85 MiB or 1024 ~330 MiB, reused across prompts!)
