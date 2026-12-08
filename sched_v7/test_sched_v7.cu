@@ -6,6 +6,8 @@
 //   2. Exact Prefix-Tree Cache Hit (4 concurrent agents sharing 4K prefix + diverging suffixes)
 //      vs Cold Full Prefill -> 0 BIT DIFFS + zero-copy refcount sharing + LRU leaf eviction!
 //   3. Adaptive SpecTree(C) + 4M BF16 / 7M FP8 Admission Guard + 100-Cycle Stress Soak -> 0 LEAKS!
+//   6. 64-bit KV tail pages: last rank-local MLA + DSA page of the 2M / 2.5M six-rank pools,
+//      written by the real sched_v7 writers and read back through the ctx_v6 strided readers.
 #include "sched_v7.h"
 #include "kimi_kernels.cuh"
 #include "sched_internal.h"
@@ -2548,6 +2550,524 @@ static bool test_logged_branching_commit() {
            read_device_bytes(conv(roots[0]), conv_elems * 2) == pinned_conv;
 }
 
+// ============================================================================
+// TEST 6: 64-bit KV tail pages for the 2M / 2.5M six-rank pools.
+//
+// Fills a real 24-layer BF16 KV pool with 1M-token sequences so the scheduler
+// itself hands out the LAST rank-local page, writes distinct MLA + DSA sentinels
+// into that page through both production KV writers, and reads them back through
+// (a) a host oracle at host-computed 64-bit offsets, (b) the ctx_v6 strided MLA
+// attention reader, and (c) the ctx_v6 strided DSA top-k reader. A full-slab
+// nonzero count proves that no write wrapped into a lower page.
+// ============================================================================
+static constexpr uint32_t KV64_WORLD          = 6u;
+static constexpr uint32_t KV64_RANK           = 0u;  // Rank 0 owns the largest local page index in both pools
+static constexpr uint32_t KV64_MLA_LAYERS     = 24u;
+static constexpr uint32_t KV64_SEQ_PAGES      = 4096u;  // 1M tokens per sequence
+static constexpr uint32_t KV64_NUM_FUSED      = 4u;
+static constexpr uint32_t KV64_FUSED_OFFS[KV64_NUM_FUSED] = {0u, 1u, 254u, 255u};  // MLA + DSA (fused writer)
+static constexpr uint32_t KV64_LAYER_OFF      = 128u;  // MLA only (per-layer writer)
+static constexpr uint32_t KV64_NUM_MLA_OFFS   = 5u;
+static constexpr uint32_t KV64_MLA_OFFS[KV64_NUM_MLA_OFFS] = {0u, 1u, 128u, 254u, 255u};
+static constexpr uint64_t KV64_MIN_FREE_BYTES = 20ull << 30;
+static constexpr float    KV64_MLA_SCALE      = 0.07216878364870323f;  // Matches ctx_v6 MLA kernel
+static constexpr uint32_t KV64_NUM_CASES      = 2u;
+
+struct Kv64Case {
+    const char* name;
+    uint32_t    pool_pages;          // Global 256-token pages across all ranks
+    uint32_t    expect_local_pages;  // ceil(pool_pages / 6)
+};
+
+struct Kv64DevBuf {
+    void* p = nullptr;
+    Kv64DevBuf() = default;
+    Kv64DevBuf(const Kv64DevBuf&) = delete;
+    Kv64DevBuf& operator=(const Kv64DevBuf&) = delete;
+    ~Kv64DevBuf() { if (p) cudaFree(p); }
+    bool alloc(size_t bytes) { return cudaMalloc(&p, bytes) == cudaSuccess; }
+    template <typename T> T* as() const { return static_cast<T*>(p); }
+};
+
+struct Kv64Ctx {
+    SchedEngine* eng = nullptr;
+    uint32_t local_pages = 0u;  // gpu_kv_pages_allocated on this rank
+    uint32_t tail_gpage  = 0u;  // Global page id that maps to the last local page
+    uint32_t tail_local  = 0u;  // local_pages - 1
+    uint32_t seq_id      = SCHED_INVALID_SEQ;  // Sequence owning tail_gpage
+    uint32_t tail_lp     = 0u;  // Logical page index of tail_gpage inside seq_id
+    std::vector<uint32_t> local_pt;  // Rank-local page table for seq_id [KV64_SEQ_PAGES]
+    Kv64Ctx() = default;
+    Kv64Ctx(const Kv64Ctx&) = delete;
+    Kv64Ctx& operator=(const Kv64Ctx&) = delete;
+    ~Kv64Ctx() { if (eng) sched_v7_free(eng); }
+};
+
+static inline float kv64_bf16_to_f32(uint16_t b) {
+    uint32_t u = uint32_t(b) << 16u;
+    float f;
+    std::memcpy(&f, &u, 4);
+    return f;
+}
+
+// All sentinel / query values are k/64 or k/32 with |k| < 128, so they are exact in BF16 and every
+// dot product below is exact in FP32 (no rounding ambiguity between host and device).
+static inline uint16_t kv64_mla_val(uint32_t layer, uint32_t off, uint32_t d) {
+    float mag = float(1u + (layer * 131u + off * 17u + d * 7u) % 97u) / 64.0f;
+    return f32_to_bf16((d & 1u) ? -mag : mag);
+}
+
+static inline uint16_t kv64_dsa_val(uint32_t layer, uint32_t off, uint32_t d) {
+    return f32_to_bf16(float(1u + (layer * 29u + off * 11u + d * 5u) % 31u) / 32.0f);
+}
+
+static inline uint16_t kv64_q_lat(uint32_t h, uint32_t d) { return f32_to_bf16(float(int((h * 3u + d) % 7u) - 3) / 64.0f); }
+static inline uint16_t kv64_q_pe(uint32_t h, uint32_t d)  { return f32_to_bf16(float(int((h + d) % 5u) - 2) / 64.0f); }
+static inline uint16_t kv64_q_idx(uint32_t h, uint32_t d) { return f32_to_bf16(float((h + d) % 5u + 1u) / 64.0f); }
+
+static inline uint64_t kv64_mla_elem_off(uint32_t local_page, uint32_t layer, uint32_t off) {
+    return ((uint64_t(local_page) * KV64_MLA_LAYERS + layer) * SCHED_PAGE_TOKENS + off) * CTX_V6_MLA_DIM;
+}
+
+static inline uint64_t kv64_dsa_elem_off(uint32_t local_page, uint32_t layer, uint32_t off) {
+    return ((uint64_t(local_page) * KV64_MLA_LAYERS + layer) * SCHED_PAGE_TOKENS + off) * CTX_V6_DSA_DIM;
+}
+
+__global__ void kv64_count_nonzero_bf16_kernel(const uint16_t* __restrict__ p, uint64_t n,
+                                               unsigned long long* __restrict__ out) {
+    const uint64_t idx    = uint64_t(blockIdx.x) * blockDim.x + threadIdx.x;
+    const uint64_t stride = uint64_t(gridDim.x) * blockDim.x;
+    unsigned long long cnt = 0ull;
+    for (uint64_t i = idx; i < n; i += stride) {
+        if ((p[i] & 0x7FFFu) != 0u) cnt++;
+    }
+    if (cnt) atomicAdd(out, cnt);
+}
+
+static bool kv64_count_nonzero(const __nv_bfloat16* base, uint64_t n, uint64_t* out_count) {
+    Kv64DevBuf d_cnt;
+    if (!d_cnt.alloc(sizeof(unsigned long long)) ||
+        cudaMemset(d_cnt.p, 0, sizeof(unsigned long long)) != cudaSuccess) {
+        return false;
+    }
+    kv64_count_nonzero_bf16_kernel<<<1024, 256>>>(reinterpret_cast<const uint16_t*>(base), n,
+                                                  d_cnt.as<unsigned long long>());
+    unsigned long long h = 0ull;
+    if (cudaGetLastError() != cudaSuccess ||
+        cudaMemcpy(&h, d_cnt.p, sizeof(h), cudaMemcpyDeviceToHost) != cudaSuccess) {
+        return false;
+    }
+    *out_count = h;
+    return true;
+}
+
+// Fills the whole pool with 1M-token prefill sequences (last one shorter) through the real
+// seq_create + c1_prepare_step allocation path, then locates the sequence owning the tail page.
+static bool kv64_fill_pool_and_locate_tail(const Kv64Case& tc, Kv64Ctx* ctx) {
+    std::vector<uint32_t> seq_ids;
+    uint32_t remaining = tc.pool_pages;
+    while (remaining > 0u) {
+        uint32_t pages = std::min(remaining, KV64_SEQ_PAGES);
+        uint32_t toks  = pages * SCHED_PAGE_TOKENS;
+        std::vector<uint32_t> prompt(toks);
+        for (uint32_t i = 0u; i < toks; i++) prompt[i] = (i * 2654435761u + uint32_t(seq_ids.size())) % 160000u;
+        uint32_t sid = SCHED_INVALID_SEQ;
+        if (sched_v7_seq_create(ctx->eng, prompt.data(), toks, 0u, 700u + seq_ids.size(), 0u, &sid, nullptr) != SCHED_OK ||
+            sched_v7_c1_prepare_step(ctx->eng, sid, toks, 1u, 0u, nullptr, nullptr, 0) != SCHED_OK) {
+            std::fprintf(stderr, "FAIL: 6 [%s] could not reserve %u pages for sequence %zu\n",
+                         tc.name, pages, seq_ids.size());
+            return false;
+        }
+        seq_ids.push_back(sid);
+        remaining -= pages;
+    }
+    if (cudaDeviceSynchronize() != cudaSuccess) return false;
+
+    SchedMemUsage u{};
+    sched_v7_get_mem_usage(ctx->eng, &u);
+    if (u.kv_pages_used != tc.pool_pages) {
+        std::fprintf(stderr, "FAIL: 6 [%s] pool not full: used=%u expected=%u\n",
+                     tc.name, u.kv_pages_used, tc.pool_pages);
+        return false;
+    }
+
+    std::vector<uint32_t> pages(KV64_SEQ_PAGES);
+    for (uint32_t sid : seq_ids) {
+        uint32_t n = 0u;
+        if (sched_v7_get_seq_pages_host(ctx->eng, sid, pages.data(), KV64_SEQ_PAGES, &n) != SCHED_OK) return false;
+        for (uint32_t lp = 0u; lp < n; lp++) {
+            if (pages[lp] == ctx->tail_gpage) { ctx->seq_id = sid; ctx->tail_lp = lp; }
+        }
+    }
+    if (ctx->seq_id == SCHED_INVALID_SEQ) {
+        std::fprintf(stderr, "FAIL: 6 [%s] tail page %u not owned by any sequence\n", tc.name, ctx->tail_gpage);
+        return false;
+    }
+
+    ctx->local_pt.assign(KV64_SEQ_PAGES, CTX_V6_INVALID_SLOT);
+    uint32_t n_logical = 0u, n_owned = 0u;
+    if (sched_v7_build_rank_local_page_table(ctx->eng, ctx->seq_id, ctx->local_pt.data(), KV64_SEQ_PAGES,
+                                             &n_logical, nullptr, &n_owned) != SCHED_OK ||
+        ctx->local_pt[ctx->tail_lp] != ctx->tail_local) {
+        std::fprintf(stderr, "FAIL: 6 [%s] rank-local page table maps lp=%u to %u (expected %u)\n",
+                     tc.name, ctx->tail_lp, ctx->local_pt[ctx->tail_lp], ctx->tail_local);
+        return false;
+    }
+    return true;
+}
+
+// Builds the engine for one pool size. Sets *skipped when the GPU lacks free memory.
+static bool kv64_setup(const Kv64Case& tc, Kv64Ctx* ctx, bool* skipped) {
+    *skipped = false;
+    SchedConfig cfg = sched_v7_default_config(SCHED_KV_BF16_EXACT);
+    cfg.max_seqs               = 4u;
+    cfg.world_size             = KV64_WORLD;
+    cfg.rank                   = KV64_RANK;
+    cfg.num_kda_layers         = 1u;  // KDA is not under test; keep its slab tiny
+    cfg.num_mla_layers         = KV64_MLA_LAYERS;
+    cfg.kv_phys_pages          = tc.pool_pages;
+    cfg.kda_slab_slots         = 8u;
+    cfg.max_seq_pages          = KV64_SEQ_PAGES;
+    cfg.allocate_gpu_slabs     = 1u;
+    cfg.gpu_kv_pages_cap       = 0u;
+    cfg.usable_mem_bytes       = 120ull << 30;
+    cfg.resident_weights_bytes = 0ull;
+    cfg.arena_bytes            = 0ull;
+    cfg.reserve_bytes          = 0ull;
+
+    SchedPhysicalPlan plan{};
+    if (sched_v7_compute_physical_plan(&cfg, &plan) != SCHED_OK) return false;
+    if (plan.gpu_kv_pages_allocated != tc.expect_local_pages) {
+        std::fprintf(stderr, "FAIL: 6 [%s] local pages %u != expected %u\n",
+                     tc.name, plan.gpu_kv_pages_allocated, tc.expect_local_pages);
+        return false;
+    }
+    size_t free_b = 0, total_b = 0;
+    if (cudaMemGetInfo(&free_b, &total_b) != cudaSuccess) return false;
+    const uint64_t need = std::max<uint64_t>(KV64_MIN_FREE_BYTES, plan.total_allocated_gpu_bytes + (2ull << 30));
+    if (uint64_t(free_b) < need) {
+        std::printf("  [SKIP] 6 [%s] needs %.2f GiB free GPU memory (slabs %.2f GiB), only %.2f GiB free\n",
+                    tc.name, double(need) / double(1ull << 30),
+                    double(plan.total_allocated_gpu_bytes) / double(1ull << 30),
+                    double(free_b) / double(1ull << 30));
+        *skipped = true;
+        return true;
+    }
+    if (sched_v7_init(&cfg, &ctx->eng) != SCHED_OK) {
+        std::fprintf(stderr, "FAIL: 6 [%s] sched_v7_init failed\n", tc.name);
+        return false;
+    }
+    ctx->local_pages = sched_v7_get_gpu_kv_pages_allocated(ctx->eng);
+    ctx->tail_local  = ctx->local_pages - 1u;
+    ctx->tail_gpage  = ((tc.pool_pages - 1u - KV64_RANK) / KV64_WORLD) * KV64_WORLD + KV64_RANK;
+    if (ctx->tail_gpage / KV64_WORLD != ctx->tail_local) {
+        std::fprintf(stderr, "FAIL: 6 [%s] tail gpage %u maps to local %u, expected %u\n",
+                     tc.name, ctx->tail_gpage, ctx->tail_gpage / KV64_WORLD, ctx->tail_local);
+        return false;
+    }
+
+    // Zero both slabs so any stray (wrapped) write shows up in the nonzero count.
+    const uint64_t mla_elems = uint64_t(ctx->local_pages) * KV64_MLA_LAYERS * SCHED_PAGE_TOKENS * CTX_V6_MLA_DIM;
+    const uint64_t dsa_elems = uint64_t(ctx->local_pages) * KV64_MLA_LAYERS * SCHED_PAGE_TOKENS * CTX_V6_DSA_DIM;
+    if (cudaMemset(sched_v7_get_mla_kv_slab(ctx->eng), 0, mla_elems * sizeof(__nv_bfloat16)) != cudaSuccess ||
+        cudaMemset(sched_v7_get_dsa_kv_slab(ctx->eng), 0, dsa_elems * sizeof(__nv_bfloat16)) != cudaSuccess) {
+        return false;
+    }
+    return kv64_fill_pool_and_locate_tail(tc, ctx);
+}
+
+// Writes sentinels through the fused all-layer MLA+DSA writer (offsets 0,1,254,255) and the
+// per-layer MLA writer (offset 128), all targeting the tail global page.
+static bool kv64_write_sentinels(const Kv64Ctx& ctx) {
+    const uint32_t S = KV64_NUM_FUSED;
+    std::vector<uint16_t> h_mla(size_t(KV64_MLA_LAYERS) * S * CTX_V6_MLA_DIM);
+    std::vector<uint16_t> h_dsa(size_t(KV64_MLA_LAYERS) * S * CTX_V6_DSA_DIM);
+    for (uint32_t l = 0u; l < KV64_MLA_LAYERS; l++) {
+        for (uint32_t s = 0u; s < S; s++) {
+            for (uint32_t d = 0u; d < CTX_V6_MLA_DIM; d++)
+                h_mla[(size_t(l) * S + s) * CTX_V6_MLA_DIM + d] = kv64_mla_val(l, KV64_FUSED_OFFS[s], d);
+            for (uint32_t d = 0u; d < CTX_V6_DSA_DIM; d++)
+                h_dsa[(size_t(l) * S + s) * CTX_V6_DSA_DIM + d] = kv64_dsa_val(l, KV64_FUSED_OFFS[s], d);
+        }
+    }
+    Kv64DevBuf d_mla, d_dsa;
+    if (!d_mla.alloc(h_mla.size() * 2u) || !d_dsa.alloc(h_dsa.size() * 2u) ||
+        cudaMemcpy(d_mla.p, h_mla.data(), h_mla.size() * 2u, cudaMemcpyHostToDevice) != cudaSuccess ||
+        cudaMemcpy(d_dsa.p, h_dsa.data(), h_dsa.size() * 2u, cudaMemcpyHostToDevice) != cudaSuccess) {
+        return false;
+    }
+    uint32_t rows[KV64_NUM_FUSED], gpages[KV64_NUM_FUSED], offs[KV64_NUM_FUSED];
+    for (uint32_t s = 0u; s < S; s++) { rows[s] = s; gpages[s] = ctx.tail_gpage; offs[s] = KV64_FUSED_OFFS[s]; }
+    if (sched_v7_launch_batched_all_mla_dsa_kv_write(ctx.eng, d_mla.as<__nv_bfloat16>(), d_dsa.as<__nv_bfloat16>(),
+                                                     S, rows, gpages, offs, S, 0u, 0) != SCHED_OK) {
+        std::fprintf(stderr, "FAIL: 6 fused MLA+DSA KV write launch failed\n");
+        return false;
+    }
+    if (cudaDeviceSynchronize() != cudaSuccess) return false;
+
+    std::vector<uint16_t> h_row(size_t(KV64_MLA_LAYERS) * CTX_V6_MLA_DIM);
+    for (uint32_t l = 0u; l < KV64_MLA_LAYERS; l++)
+        for (uint32_t d = 0u; d < CTX_V6_MLA_DIM; d++)
+            h_row[size_t(l) * CTX_V6_MLA_DIM + d] = kv64_mla_val(l, KV64_LAYER_OFF, d);
+    Kv64DevBuf d_row;
+    if (!d_row.alloc(h_row.size() * 2u) ||
+        cudaMemcpy(d_row.p, h_row.data(), h_row.size() * 2u, cudaMemcpyHostToDevice) != cudaSuccess) {
+        return false;
+    }
+    const uint32_t row0 = 0u, gp = ctx.tail_gpage, off = KV64_LAYER_OFF;
+    for (uint32_t l = 0u; l < KV64_MLA_LAYERS; l++) {
+        if (sched_v7_launch_batched_mla_kv_write(ctx.eng, l, d_row.as<__nv_bfloat16>() + size_t(l) * CTX_V6_MLA_DIM,
+                                                 &row0, &gp, &off, 1u, 0) != SCHED_OK ||
+            cudaDeviceSynchronize() != cudaSuccess) {
+            std::fprintf(stderr, "FAIL: 6 per-layer MLA KV write failed at layer %u\n", l);
+            return false;
+        }
+    }
+    return true;
+}
+
+// Host oracle: read back every sentinel at its host-computed 64-bit offset, then prove the
+// slabs contain no other nonzero element anywhere (no wrapped / aliased writes).
+static bool kv64_verify_host_oracle(const Kv64Case& tc, const Kv64Ctx& ctx) {
+    const __nv_bfloat16* mla = sched_v7_get_mla_kv_slab(ctx.eng);
+    const __nv_bfloat16* dsa = sched_v7_get_dsa_kv_slab(ctx.eng);
+    std::vector<uint16_t> got(CTX_V6_MLA_DIM);
+    for (uint32_t l = 0u; l < KV64_MLA_LAYERS; l++) {
+        for (uint32_t s = 0u; s < KV64_NUM_MLA_OFFS; s++) {
+            const uint32_t off = KV64_MLA_OFFS[s];
+            if (cudaMemcpy(got.data(), mla + kv64_mla_elem_off(ctx.tail_local, l, off),
+                           CTX_V6_MLA_DIM * 2u, cudaMemcpyDeviceToHost) != cudaSuccess) return false;
+            for (uint32_t d = 0u; d < CTX_V6_MLA_DIM; d++) {
+                if (got[d] != kv64_mla_val(l, off, d)) {
+                    std::fprintf(stderr, "FAIL: 6 [%s] MLA oracle mismatch L=%u off=%u d=%u got=0x%04x\n",
+                                 tc.name, l, off, d, got[d]);
+                    return false;
+                }
+            }
+        }
+        for (uint32_t s = 0u; s < KV64_NUM_FUSED; s++) {
+            const uint32_t off = KV64_FUSED_OFFS[s];
+            if (cudaMemcpy(got.data(), dsa + kv64_dsa_elem_off(ctx.tail_local, l, off),
+                           CTX_V6_DSA_DIM * 2u, cudaMemcpyDeviceToHost) != cudaSuccess) return false;
+            for (uint32_t d = 0u; d < CTX_V6_DSA_DIM; d++) {
+                if (got[d] != kv64_dsa_val(l, off, d)) {
+                    std::fprintf(stderr, "FAIL: 6 [%s] DSA oracle mismatch L=%u off=%u d=%u got=0x%04x\n",
+                                 tc.name, l, off, d, got[d]);
+                    return false;
+                }
+            }
+        }
+    }
+    const uint64_t mla_elems = uint64_t(ctx.local_pages) * KV64_MLA_LAYERS * SCHED_PAGE_TOKENS * CTX_V6_MLA_DIM;
+    const uint64_t dsa_elems = uint64_t(ctx.local_pages) * KV64_MLA_LAYERS * SCHED_PAGE_TOKENS * CTX_V6_DSA_DIM;
+    uint64_t nz_mla = 0ull, nz_dsa = 0ull;
+    if (!kv64_count_nonzero(mla, mla_elems, &nz_mla) || !kv64_count_nonzero(dsa, dsa_elems, &nz_dsa)) return false;
+    const uint64_t want_mla = uint64_t(KV64_MLA_LAYERS) * KV64_NUM_MLA_OFFS * CTX_V6_MLA_DIM;
+    const uint64_t want_dsa = uint64_t(KV64_MLA_LAYERS) * KV64_NUM_FUSED * CTX_V6_DSA_DIM;
+    if (nz_mla != want_mla || nz_dsa != want_dsa) {
+        std::fprintf(stderr, "FAIL: 6 [%s] stray writes: MLA nonzero=%llu (want %llu), DSA nonzero=%llu (want %llu)\n",
+                     tc.name, (unsigned long long)nz_mla, (unsigned long long)want_mla,
+                     (unsigned long long)nz_dsa, (unsigned long long)want_dsa);
+        return false;
+    }
+    return true;
+}
+
+// ctx_v6 strided MLA reader: one row per sentinel, keep_k = 1 sparse slot at the tail token.
+// With a single key the softmax weight is exactly 1, so acc must equal the stored latent bit-exactly.
+static bool kv64_verify_mla_reader(const Kv64Case& tc, const Kv64Ctx& ctx, uint32_t layer) {
+    const uint32_t M = KV64_NUM_MLA_OFFS, H = KIMI_HEADS_TP6, LAT = KIMI_KV_LATENT, PE = KIMI_ROPE_DIM;
+    const __nv_bfloat16* base = nullptr;
+    uint64_t stride = 0ull;
+    if (sched_v7_get_mla_layer_view(ctx.eng, layer, &base, &stride) != SCHED_OK) return false;
+
+    std::vector<uint16_t> h_qa(size_t(M) * H * LAT), h_qp(size_t(M) * H * PE);
+    std::vector<uint32_t> h_slots(M);
+    for (uint32_t r = 0u; r < M; r++) {
+        h_slots[r] = (ctx.tail_lp << SCHED_PAGE_SHIFT) | KV64_MLA_OFFS[r];
+        for (uint32_t h = 0u; h < H; h++) {
+            for (uint32_t d = 0u; d < LAT; d++) h_qa[(size_t(r) * H + h) * LAT + d] = kv64_q_lat(h, d);
+            for (uint32_t d = 0u; d < PE; d++)  h_qp[(size_t(r) * H + h) * PE + d]  = kv64_q_pe(h, d);
+        }
+    }
+    Kv64DevBuf d_pt, d_qa, d_qp, d_slots, d_acc, d_ml;
+    if (!d_pt.alloc(KV64_SEQ_PAGES * 4u) || !d_qa.alloc(h_qa.size() * 2u) || !d_qp.alloc(h_qp.size() * 2u) ||
+        !d_slots.alloc(M * 4u) || !d_acc.alloc(size_t(M) * H * LAT * 4u) || !d_ml.alloc(size_t(M) * H * 2u * 4u) ||
+        cudaMemcpy(d_pt.p, ctx.local_pt.data(), KV64_SEQ_PAGES * 4u, cudaMemcpyHostToDevice) != cudaSuccess ||
+        cudaMemcpy(d_qa.p, h_qa.data(), h_qa.size() * 2u, cudaMemcpyHostToDevice) != cudaSuccess ||
+        cudaMemcpy(d_qp.p, h_qp.data(), h_qp.size() * 2u, cudaMemcpyHostToDevice) != cudaSuccess ||
+        cudaMemcpy(d_slots.p, h_slots.data(), M * 4u, cudaMemcpyHostToDevice) != cudaSuccess) {
+        return false;
+    }
+    const uint32_t committed = (ctx.tail_lp + 1u) << SCHED_PAGE_SHIFT;
+    if (ctx_v6_tree_mla_attend_partial_strided(
+            base, stride, d_pt.as<uint32_t>(), KV64_SEQ_PAGES, nullptr, 0u, committed,
+            nullptr, 0u, nullptr, d_qa.as<__nv_bfloat16>(), d_qp.as<__nv_bfloat16>(), nullptr,
+            d_slots.as<uint32_t>(), nullptr, 1u, M, 0u, d_acc.as<float>(), d_ml.as<float>(), 0) != KIMI_FAST_OK ||
+        cudaDeviceSynchronize() != cudaSuccess) {
+        std::fprintf(stderr, "FAIL: 6 [%s] ctx_v6 strided MLA reader failed (layer %u)\n", tc.name, layer);
+        return false;
+    }
+    std::vector<float> acc(size_t(M) * H * LAT), ml(size_t(M) * H * 2u);
+    if (cudaMemcpy(acc.data(), d_acc.p, acc.size() * 4u, cudaMemcpyDeviceToHost) != cudaSuccess ||
+        cudaMemcpy(ml.data(), d_ml.p, ml.size() * 4u, cudaMemcpyDeviceToHost) != cudaSuccess) {
+        return false;
+    }
+    for (uint32_t r = 0u; r < M; r++) {
+        const uint32_t off = KV64_MLA_OFFS[r];
+        for (uint32_t h = 0u; h < H; h++) {
+            double dot = 0.0;
+            for (uint32_t d = 0u; d < LAT; d++)
+                dot += double(kv64_bf16_to_f32(kv64_q_lat(h, d))) * kv64_bf16_to_f32(kv64_mla_val(layer, off, d));
+            for (uint32_t d = 0u; d < PE; d++)
+                dot += double(kv64_bf16_to_f32(kv64_q_pe(h, d))) * kv64_bf16_to_f32(kv64_mla_val(layer, off, LAT + d));
+            const float want_m = float(dot) * KV64_MLA_SCALE;
+            const float m = ml[(size_t(r) * H + h) * 2u], l = ml[(size_t(r) * H + h) * 2u + 1u];
+            // NaN compares false against any tolerance, so finiteness is checked explicitly first.
+            if (!std::isfinite(m) || !std::isfinite(l) || l != 1.0f ||
+                std::fabs(m - want_m) > 1e-4f * std::max(1.0f, std::fabs(want_m))) {
+                std::fprintf(stderr, "FAIL: 6 [%s] MLA reader L=%u off=%u h=%u m=%.6f (want %.6f) l=%.6f\n",
+                             tc.name, layer, off, h, m, want_m, l);
+                return false;
+            }
+            for (uint32_t d = 0u; d < LAT; d++) {
+                const float want = kv64_bf16_to_f32(kv64_mla_val(layer, off, d));
+                const float got = acc[(size_t(r) * H + h) * LAT + d];
+                if (!std::isfinite(got) || got != want) {
+                    std::fprintf(stderr, "FAIL: 6 [%s] MLA reader L=%u off=%u h=%u d=%u acc=%.6f (want %.6f)\n",
+                                 tc.name, layer, off, h, d, got, want);
+                    return false;
+                }
+            }
+        }
+    }
+    return true;
+}
+
+// ctx_v6 strided DSA reader over the tail page only (all-fit path, keep_k = 256): exactly the
+// sentinel offsets must score > 0 with the host-computed score; every other token scores 0.
+// Every returned slot must be the committed logical slot (tail_lp << 8 | off), which the
+// rank-local page table resolves to the tail local page.
+static bool kv64_verify_dsa_reader(const Kv64Case& tc, const Kv64Ctx& ctx, uint32_t layer) {
+    const uint32_t HEADS = CTX_V6_DSA_HEADS, DIM = CTX_V6_DSA_DIM, KEEP = SCHED_PAGE_TOKENS, CAP = SCHED_PAGE_TOKENS;
+    const __nv_bfloat16* base = sched_v7_get_dsa_kv_slab(ctx.eng) + uint64_t(layer) * SCHED_PAGE_TOKENS * DIM;
+    const uint64_t stride = uint64_t(KV64_MLA_LAYERS) * SCHED_PAGE_TOKENS * DIM;
+
+    std::vector<uint16_t> h_q(size_t(HEADS) * DIM);
+    for (uint32_t h = 0u; h < HEADS; h++)
+        for (uint32_t d = 0u; d < DIM; d++) h_q[size_t(h) * DIM + d] = kv64_q_idx(h, d);
+    std::vector<float> h_w(HEADS, 1.0f);
+    const uint32_t owned = ctx.tail_lp;
+    Kv64DevBuf d_pt, d_owned, d_q, d_w, s_sc, s_pos, s_sl, s_hist, s_meta, o_sl, o_pos, o_sc, o_cnt;
+    if (!d_pt.alloc(KV64_SEQ_PAGES * 4u) || !d_owned.alloc(4u) || !d_q.alloc(h_q.size() * 2u) ||
+        !d_w.alloc(HEADS * 4u) || !s_sc.alloc(CAP * 4u) || !s_pos.alloc(CAP * 4u) || !s_sl.alloc(CAP * 4u) ||
+        !s_hist.alloc(2048u * 4u) || !s_meta.alloc(4u * 4u) || !o_sl.alloc(KEEP * 4u) ||
+        !o_pos.alloc(KEEP * 4u) || !o_sc.alloc(KEEP * 4u) || !o_cnt.alloc(4u) ||
+        cudaMemcpy(d_pt.p, ctx.local_pt.data(), KV64_SEQ_PAGES * 4u, cudaMemcpyHostToDevice) != cudaSuccess ||
+        cudaMemcpy(d_owned.p, &owned, 4u, cudaMemcpyHostToDevice) != cudaSuccess ||
+        cudaMemcpy(d_q.p, h_q.data(), h_q.size() * 2u, cudaMemcpyHostToDevice) != cudaSuccess ||
+        cudaMemcpy(d_w.p, h_w.data(), HEADS * 4u, cudaMemcpyHostToDevice) != cudaSuccess) {
+        return false;
+    }
+    const uint32_t page_start = ctx.tail_lp << SCHED_PAGE_SHIFT;
+    if (ctx_v6_dsa_select_topk_strided(
+            base, stride, ctx.local_pages, d_pt.as<uint32_t>(), KV64_SEQ_PAGES, d_owned.as<uint32_t>(), 1u,
+            page_start + SCHED_PAGE_TOKENS, nullptr, 0u, 0u, d_q.as<__nv_bfloat16>(), nullptr, d_w.as<float>(),
+            nullptr, nullptr, 1u, KEEP, s_sc.as<float>(), s_pos.as<uint32_t>(), s_sl.as<uint32_t>(), CAP,
+            s_hist.as<uint32_t>(), s_meta.as<uint32_t>(), o_sl.as<uint32_t>(), o_pos.as<uint32_t>(),
+            o_sc.as<float>(), o_cnt.as<uint32_t>(), 0) != KIMI_FAST_OK ||
+        cudaDeviceSynchronize() != cudaSuccess) {
+        std::fprintf(stderr, "FAIL: 6 [%s] ctx_v6 strided DSA reader failed (layer %u)\n", tc.name, layer);
+        return false;
+    }
+    uint32_t count = 0u;
+    std::vector<uint32_t> pos(KEEP), slots(KEEP);
+    std::vector<float> sc(KEEP);
+    if (cudaMemcpy(&count, o_cnt.p, 4u, cudaMemcpyDeviceToHost) != cudaSuccess ||
+        cudaMemcpy(pos.data(), o_pos.p, KEEP * 4u, cudaMemcpyDeviceToHost) != cudaSuccess ||
+        cudaMemcpy(slots.data(), o_sl.p, KEEP * 4u, cudaMemcpyDeviceToHost) != cudaSuccess ||
+        cudaMemcpy(sc.data(), o_sc.p, KEEP * 4u, cudaMemcpyDeviceToHost) != cudaSuccess) {
+        return false;
+    }
+    if (count != KEEP) {
+        std::fprintf(stderr, "FAIL: 6 [%s] DSA reader count=%u (want %u)\n", tc.name, count, KEEP);
+        return false;
+    }
+    std::vector<uint8_t> seen(SCHED_PAGE_TOKENS, 0u);
+    for (uint32_t i = 0u; i < KEEP; i++) {
+        if (pos[i] < page_start || pos[i] >= page_start + SCHED_PAGE_TOKENS || seen[pos[i] - page_start]) {
+            std::fprintf(stderr, "FAIL: 6 [%s] DSA reader bad/duplicate pos %u at %u\n", tc.name, pos[i], i);
+            return false;
+        }
+        const uint32_t off = pos[i] - page_start;
+        seen[off] = 1u;
+        const uint32_t slot = slots[i];
+        const uint32_t slot_lp = slot >> SCHED_PAGE_SHIFT;
+        if ((slot & CTX_V6_STAGED_BIT) != 0u || slot != (page_start | off) || slot_lp != ctx.tail_lp ||
+            ctx.local_pt[slot_lp] != ctx.tail_local || (slot & (SCHED_PAGE_TOKENS - 1u)) != off) {
+            std::fprintf(stderr, "FAIL: 6 [%s] DSA reader L=%u off=%u slot=0x%08x (want 0x%08x -> local page %u)\n",
+                         tc.name, layer, off, slot, page_start | off, ctx.tail_local);
+            return false;
+        }
+        double want = 0.0;
+        for (uint32_t s = 0u; s < KV64_NUM_FUSED; s++) {
+            if (KV64_FUSED_OFFS[s] != off) continue;
+            for (uint32_t h = 0u; h < HEADS; h++) {
+                double dot = 0.0;
+                for (uint32_t d = 0u; d < DIM; d++)
+                    dot += double(kv64_bf16_to_f32(kv64_q_idx(h, d))) * kv64_bf16_to_f32(kv64_dsa_val(layer, off, d));
+                want += std::max(dot, 0.0);
+            }
+        }
+        if (!std::isfinite(sc[i]) || std::fabs(double(sc[i]) - want) > 1e-4 * std::max(1.0, want)) {
+            std::fprintf(stderr, "FAIL: 6 [%s] DSA reader L=%u off=%u score=%.6f (want %.6f)\n",
+                         tc.name, layer, off, sc[i], want);
+            return false;
+        }
+    }
+    return true;
+}
+
+static bool kv64_run_case(const Kv64Case& tc, bool* skipped) {
+    Kv64Ctx ctx;
+    if (!kv64_setup(tc, &ctx, skipped)) return false;
+    if (*skipped) return true;
+    if (!kv64_write_sentinels(ctx) || !kv64_verify_host_oracle(tc, ctx)) return false;
+    const uint32_t layers[2] = {0u, KV64_MLA_LAYERS - 1u};
+    for (uint32_t layer : layers) {
+        if (!kv64_verify_mla_reader(tc, ctx, layer) || !kv64_verify_dsa_reader(tc, ctx, layer)) return false;
+    }
+    const uint64_t mla_max_elem = kv64_mla_elem_off(ctx.tail_local, KV64_MLA_LAYERS - 1u, 255u) + CTX_V6_MLA_DIM - 1u;
+    const uint64_t dsa_max_byte = (kv64_dsa_elem_off(ctx.tail_local, KV64_MLA_LAYERS - 1u, 255u) + CTX_V6_DSA_DIM - 1u) * 2u;
+    if (mla_max_elem < (1ull << 32) || mla_max_elem * 2u < (1ull << 32) || dsa_max_byte < (1ull << 31)) {
+        std::fprintf(stderr, "FAIL: 6 [%s] tail offsets do not cross the intended 32-bit limits\n", tc.name);
+        return false;
+    }
+    std::printf("  [PASS] 6 [%s] %u global pages, rank %u tail gpage %u -> local %u/%u (seq %u, lp %u): "
+                "MLA max elem off %llu (>= 2^32), DSA max byte off %llu (>= 2^31); host oracle, fused + per-layer "
+                "writers, ctx_v6 MLA/DSA readers (L0, L23) exact; 0 stray writes\n",
+                tc.name, tc.pool_pages, KV64_RANK, ctx.tail_gpage, ctx.tail_local, ctx.local_pages,
+                ctx.seq_id, ctx.tail_lp, (unsigned long long)mla_max_elem, (unsigned long long)dsa_max_byte);
+    return true;
+}
+
+// Returns false on failure. *skipped_cases counts cases skipped for lack of free GPU memory;
+// the caller must not report a skipped case as passed.
+static bool test_kv64_tail_pages(uint32_t* skipped_cases) {
+    std::printf("\n=== [TEST 6] 64-bit KV Tail Pages: 2M / 2.5M Six-Rank Pools (MLA + DSA, 24 layers) ===\n");
+    const Kv64Case cases[KV64_NUM_CASES] = {
+        {"2M",   8192u,  1366u},
+        {"2.5M", 10240u, 1707u},
+    };
+    *skipped_cases = 0u;
+    for (const Kv64Case& tc : cases) {
+        bool skipped = false;
+        if (!kv64_run_case(tc, &skipped)) return false;
+        if (skipped) (*skipped_cases)++;
+    }
+    return true;
+}
+
 }  // namespace
 
 // Two prior batches of four. Swap the two root-only peers in each batch, then
@@ -2815,9 +3335,21 @@ static bool test_waterfill() {
     return alloc[0] == 1 && alloc[1] == 2;
 }
 
-int main() {
+int main(int argc, char** argv) {
+    // --require-tail-pages: Test 6 must execute both pool sizes; a skip for lack of GPU memory fails.
+    bool require_tail_pages = false;
+    for (int i = 1; i < argc; i++) {
+        if (std::strcmp(argv[i], "--require-tail-pages") == 0) {
+            require_tail_pages = true;
+        } else {
+            std::fprintf(stderr, "usage: %s [--require-tail-pages]\n", argv[0]);
+            return 2;
+        }
+    }
+
     if (!test_waterfill_regrouping()) { std::fprintf(stderr, "Waterfill regrouping failed\n"); return 1; }
     if (!test_waterfill()) { std::fprintf(stderr, "Waterfill allocation failed\n"); return 1; }
+
     cudaDeviceProp prop{};
     cudaGetDeviceProperties(&prop, 0);
     std::printf("Device 0: %s (sm_%d%d, %d SMs, %.1f GB)\n",
@@ -2833,7 +3365,20 @@ int main() {
     if (!test_admission_and_stress_soak()) return 1;
     if (!test_inplace_kda_splitv_and_fast_c1_commit()) return 1;
     if (!test_interior_kda_thinning_lockstep_128k()) return 1;
+    uint32_t kv64_skipped = 0u;
+    if (!test_kv64_tail_pages(&kv64_skipped)) return 1;
 
+    if (kv64_skipped != 0u) {
+        if (require_tail_pages) {
+            std::fprintf(stderr, "\nFAIL: 6 skipped %u of %u cases, but --require-tail-pages was given\n",
+                         kv64_skipped, KV64_NUM_CASES);
+            return 1;
+        }
+        std::printf("\n  [SKIP] 6: %u of %u cases skipped (insufficient free GPU memory)\n",
+                    kv64_skipped, KV64_NUM_CASES);
+        std::printf("ALL EXECUTED SCHED_V7 TESTS PASSED (Test 6 SKIPPED)\n");
+        return 0;
+    }
     std::printf("\nALL SCHED_V7 TESTS PASSED!\n");
     return 0;
 }
