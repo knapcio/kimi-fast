@@ -245,6 +245,8 @@ struct PrefillV7Workspace {
     const PrefillReplicaSet* replicas = nullptr;
 
     bool   alloc(const PrefillV7Config& c);
+    bool   alloc_scratches(uint32_t mla_hgrp, size_t est_moe_sign_bytes, bool want_s1_ov,
+                           uint32_t req_sh_mla, uint32_t req_sh_dsa);
     void   free();
     size_t total_bytes() const;
 };

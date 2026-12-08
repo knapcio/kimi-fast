@@ -1080,6 +1080,9 @@ struct KimiEngine {
     KimiFastStatus exec_prefill_chunk_v5(const uint32_t* tokens, uint32_t M, uint32_t start_pos,
                                          bool is_last_chunk, bool need_head, uint32_t* out_next_token,
                                          uint32_t top_logprobs = 0u);
+    KimiFastStatus finish_prefill_chunk_v5(uint32_t M, uint32_t start_pos, uint32_t bank_cnt,
+                                           bool is_last_chunk, bool need_head, uint32_t* out_next_token,
+                                           uint32_t top_logprobs);
     KimiFastStatus exec_prefill_sharded_v8(uint32_t sid, const uint32_t* tokens, uint32_t M,
                                            uint32_t start_pos, bool is_last_chunk,
                                            bool need_head, uint32_t* out_next_token,

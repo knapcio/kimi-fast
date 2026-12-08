@@ -976,23 +976,9 @@ static inline size_t calc_fb_head_scalar_bytes() {
     return sizeof(float) + 2ull * sizeof(uint32_t);
 }
 
-bool PrefillV7Workspace::alloc(const PrefillV7Config& c) {
-    free();
-    if (c.max_chunk_m == 0u || c.max_chunk_m > kimi_v7::MOE_V7_MAX_M) return false;
-    if (c.max_kv_len == 0u) return false;
-
-    cfg = c;
-    if (cfg.dsa_slab_m == 0u) cfg.dsa_slab_m = 1024u;
-    if (cfg.dsa_slab_m > cfg.max_chunk_m) cfg.dsa_slab_m = cfg.max_chunk_m;
-    cfg.dsa_slab_m = ((cfg.dsa_slab_m + 63u) / 64u) * 64u;
-    if (cfg.dsa_wave_pages == 0u) cfg.dsa_wave_pages = 32u;
-    if (cfg.dsa_wave_pages < 20u) cfg.dsa_wave_pages = 20u;
-
-    // Auto-cap dsa_wave_pages / dsa_slab_m so total workspace stays strictly <= 1.50 GiB
-    // even at M=4096, kv_len=65536+, need_dspark_taps=true!
-    const uint32_t mla_hgrp = (cfg.max_chunk_m <= 1536u) ? 8u : 4u;
-    const uint32_t max_pages = (cfg.max_kv_len + kimi_v7::DSA_V7_PAGE_TOKENS - 1u) / kimi_v7::DSA_V7_PAGE_TOKENS;
-    const size_t   est_bounds_bytes = size_t(max_pages) * sizeof(kimi_v7::DsaPageBoundsV7);
+// Fixed (non-arena) prefill_v7 scratch bytes used by the 1.50 GiB workspace budget
+static size_t calc_v7_fixed_scratch_bytes(const PrefillV7Config& cfg, uint32_t mla_hgrp,
+                                          size_t est_bounds_bytes, size_t est_moe_sign_bytes) {
     const size_t   est_mla_bytes =
         size_t(16u) * kimi_v7::MLA_V7_TILE_KEYS * kimi_v7::MLA_V7_NOPE_DIM * sizeof(__nv_bfloat16)
       + size_t(16u) * kimi_v7::MLA_V7_TILE_KEYS * kimi_v7::MLA_V7_V_DIM    * sizeof(__nv_bfloat16)
@@ -1010,6 +996,103 @@ bool PrefillV7Workspace::alloc(const PrefillV7Config& c) {
                               + size_t(kimi_v7::SHK2_BATCH_TILES) * kimi_v7::SHK2_BM * KIMI_SHARED_FFN_TP6 * 4ull
                               + size_t(kimi_v7::SHK2_BATCH_TILES) * (KIMI_SHARED_FFN_TP6 / 128u) * 4096ull * 4ull
                               + shk2_w_stg;
+    return kimi_v7::MoeV7Scratch::calc_total_bytes(false)
+         + est_moe_sign_bytes
+         + shk2_bytes
+         + kimi_v7::KdaWyScratch::total_bytes()
+         + est_mla_bytes
+         + est_bounds_bytes
+         + est_su_bytes
+         + calc_fb_head_scalar_bytes()
+         + 3ull * size_t(cfg.max_chunk_m) * sizeof(uint32_t);
+}
+
+// Upper-bound arena bytes for a given DSA slab height (mirrors the lifetime-aliased layout in alloc)
+static size_t est_v7_arena_for_slab(const PrefillV7Config& cfg, bool seq_parallel_bank,
+                                    size_t M, size_t B_ROWS, uint32_t slab_m) {
+    size_t o = 0u;
+    auto res = [&](size_t b) { o = align256(o) + b; };
+    for (uint32_t b = 0u; b <= KIMI_MAX_BANK; b++) res(B_ROWS * KIMI_HIDDEN * 2ull);
+    if (cfg.need_dspark_taps) for (int ti = 0; ti < 5; ti++) res(M * KIMI_HIDDEN * 2ull);
+    res(M * 4ull);
+    res(M * KIMI_HIDDEN * 2ull);
+    res(M * KIMI_HIDDEN);
+    res(M * (KIMI_HIDDEN / 32u));
+    res(M * KIMI_HIDDEN * 2ull);
+    if (seq_parallel_bank) {
+        res(B_ROWS * KIMI_HIDDEN * 2ull);
+        res(B_ROWS * KIMI_HIDDEN);
+        res(B_ROWS * (KIMI_HIDDEN / 32u));
+    }
+    size_t ub = align256(o), ue = ub;
+    auto mku = [&](size_t& cur, size_t b) { cur = align256(cur) + b; if (cur > ue) ue = cur; };
+    size_t uh = ub;
+    mku(uh, M * 2048ull * 2ull); mku(uh, M * 2048ull * 2ull); mku(uh, M * 2048ull); mku(uh, M * 64ull);
+    size_t um = align256(uh);
+    mku(um, M * 1536ull * 2ull); mku(um, M * 1536ull); mku(um, M * 48ull);
+    mku(um, M * 3072ull * 2ull); mku(um, M * 576ull * 2ull); mku(um, M * 4096ull * 2ull);
+    mku(um, M * 128ull * 2ull); mku(um, M * 32ull * 2ull); mku(um, M * 32ull * 4ull);
+    mku(um, M * KIMI_IDX_KEEP * 4ull); mku(um, size_t(slab_m) * KIMI_IDX_KEEP * 4ull);
+    size_t umo = ub;
+    mku(umo, M * 608ull * 2ull); mku(umo, M * KIMI_ROUTED_HIDDEN * 2ull); mku(umo, M * 1216ull * 2ull);
+    mku(umo, M * KIMI_TOP_K * sizeof(kimi::RouterCand)); mku(umo, M * KIMI_EXPERTS * 4ull);
+    mku(umo, M * KIMI_TOP_K * 4ull); mku(umo, M * KIMI_TOP_K * 4ull);
+    mku(umo, M * KIMI_ROUTED_HIDDEN); mku(umo, M * (KIMI_ROUTED_HIDDEN / 32u));
+    mku(umo, M * kimi::KIMI_MOE_SHARED_COLS * 4ull);
+    size_t up = align256(umo);
+    mku(up, M * KIMI_ROUTED_HIDDEN * 4ull); mku(up, M * KIMI_HIDDEN * 4ull);
+    return align256(ue) + 4096ull;
+}
+
+// One budget-shrink step for alloc(): returns false when nothing is left to shrink
+static bool shrink_v7_budget_step(PrefillV7Config& cfg, uint32_t& req_sh_mla, uint32_t& req_sh_dsa) {
+    if (req_sh_mla > 262144u) {
+        req_sh_mla = 262144u;
+    } else if (req_sh_mla > 163840u) {
+        req_sh_mla = 163840u;
+    } else if (req_sh_mla > 131072u) {
+        req_sh_mla = 131072u;
+    } else if (req_sh_mla > 81920u) {
+        req_sh_mla = 81920u;
+    } else if (req_sh_mla > 65536u) {
+        req_sh_mla = 65536u;
+    } else if (cfg.dsa_wave_pages > 20u) {
+        cfg.dsa_wave_pages = std::max<uint32_t>(20u, cfg.dsa_wave_pages / 2u);
+    } else if (cfg.dsa_slab_m > 64u) {
+        cfg.dsa_slab_m = std::max<uint32_t>(64u, ((cfg.dsa_slab_m / 2u) / 64u) * 64u);
+    } else if (req_sh_dsa > 65536u) {
+        req_sh_dsa = 65536u;
+    } else if (req_sh_mla > 0u || req_sh_dsa > 0u) {
+        if (req_sh_mla > 4096u || req_sh_dsa > 4096u) {
+            if (req_sh_mla > 4096u) req_sh_mla = std::max<uint32_t>(4096u, (req_sh_mla / 2u) & ~255u);
+            if (req_sh_dsa > 4096u) req_sh_dsa = std::max<uint32_t>(4096u, (req_sh_dsa / 2u) & ~255u);
+        } else {
+            req_sh_mla = 0u;
+            req_sh_dsa = 0u;
+        }
+    } else {
+        return false;
+    }
+    return true;
+}
+
+bool PrefillV7Workspace::alloc(const PrefillV7Config& c) {
+    free();
+    if (c.max_chunk_m == 0u || c.max_chunk_m > kimi_v7::MOE_V7_MAX_M) return false;
+    if (c.max_kv_len == 0u) return false;
+
+    cfg = c;
+    if (cfg.dsa_slab_m == 0u) cfg.dsa_slab_m = 1024u;
+    if (cfg.dsa_slab_m > cfg.max_chunk_m) cfg.dsa_slab_m = cfg.max_chunk_m;
+    cfg.dsa_slab_m = ((cfg.dsa_slab_m + 63u) / 64u) * 64u;
+    if (cfg.dsa_wave_pages == 0u) cfg.dsa_wave_pages = 32u;
+    if (cfg.dsa_wave_pages < 20u) cfg.dsa_wave_pages = 20u;
+
+    // Auto-cap dsa_wave_pages / dsa_slab_m so total workspace stays strictly <= 1.50 GiB
+    // even at M=4096, kv_len=65536+, need_dspark_taps=true!
+    const uint32_t mla_hgrp = (cfg.max_chunk_m <= 1536u) ? 8u : 4u;
+    const uint32_t max_pages = (cfg.max_kv_len + kimi_v7::DSA_V7_PAGE_TOKENS - 1u) / kimi_v7::DSA_V7_PAGE_TOKENS;
+    const size_t   est_bounds_bytes = size_t(max_pages) * sizeof(kimi_v7::DsaPageBoundsV7);
     const bool want_s1_ov = cfg.sharded_kv_bulk_tmp && cfg.rdma_enabled;
     uint32_t req_sh_mla = cfg.sharded_kv_bulk_tmp ? std::min(cfg.max_kv_len, SH_TMP_MLA_CAP) : 0u;
     uint32_t req_sh_dsa = cfg.sharded_kv_bulk_tmp
@@ -1022,15 +1105,8 @@ bool PrefillV7Workspace::alloc(const PrefillV7Config& c) {
              + (size_t(COMM_V5_MAX_RANKS) * SH_BULK_LP_STRIDE_CAP + COMM_V5_MAX_RANKS) * sizeof(uint32_t);
     };
     const size_t   est_moe_sign_bytes = size_t(KIMI_NUM_LAYERS) * sizeof(kimi_v7::MoeV7SignMeta);
-    const size_t   base_fixed_scratch = kimi_v7::MoeV7Scratch::calc_total_bytes(false)
-                                      + est_moe_sign_bytes
-                                      + shk2_bytes
-                                      + kimi_v7::KdaWyScratch::total_bytes()
-                                      + est_mla_bytes
-                                      + est_bounds_bytes
-                                      + est_su_bytes
-                                      + calc_fb_head_scalar_bytes()
-                                      + 3ull * size_t(cfg.max_chunk_m) * sizeof(uint32_t);
+    const size_t   base_fixed_scratch = calc_v7_fixed_scratch_bytes(cfg, mla_hgrp, est_bounds_bytes,
+                                                                    est_moe_sign_bytes);
     constexpr size_t BUDGET_CAP_BYTES = 1536ull * 1024ull * 1024ull;  // 1.50 GiB default ceiling
     const size_t init_s1_alt_bytes = want_s1_ov ? (size_t(cfg.dsa_slab_m) * KIMI_IDX_KEEP * sizeof(float)) : 0ull;
     const size_t budget_cap = BUDGET_CAP_BYTES
@@ -1049,38 +1125,7 @@ bool PrefillV7Workspace::alloc(const PrefillV7Config& c) {
     const size_t M = size_t(cfg.max_chunk_m);
     const size_t B_ROWS = size_t(bank_rows_cap);
     auto est_arena_for_slab = [&](uint32_t slab_m) -> size_t {
-        size_t o = 0u;
-        auto res = [&](size_t b) { o = align256(o) + b; };
-        for (uint32_t b = 0u; b <= KIMI_MAX_BANK; b++) res(B_ROWS * KIMI_HIDDEN * 2ull);
-        if (cfg.need_dspark_taps) for (int ti = 0; ti < 5; ti++) res(M * KIMI_HIDDEN * 2ull);
-        res(M * 4ull);
-        res(M * KIMI_HIDDEN * 2ull);
-        res(M * KIMI_HIDDEN);
-        res(M * (KIMI_HIDDEN / 32u));
-        res(M * KIMI_HIDDEN * 2ull);
-        if (seq_parallel_bank) {
-            res(B_ROWS * KIMI_HIDDEN * 2ull);
-            res(B_ROWS * KIMI_HIDDEN);
-            res(B_ROWS * (KIMI_HIDDEN / 32u));
-        }
-        size_t ub = align256(o), ue = ub;
-        auto mku = [&](size_t& cur, size_t b) { cur = align256(cur) + b; if (cur > ue) ue = cur; };
-        size_t uh = ub;
-        mku(uh, M * 2048ull * 2ull); mku(uh, M * 2048ull * 2ull); mku(uh, M * 2048ull); mku(uh, M * 64ull);
-        size_t um = align256(uh);
-        mku(um, M * 1536ull * 2ull); mku(um, M * 1536ull); mku(um, M * 48ull);
-        mku(um, M * 3072ull * 2ull); mku(um, M * 576ull * 2ull); mku(um, M * 4096ull * 2ull);
-        mku(um, M * 128ull * 2ull); mku(um, M * 32ull * 2ull); mku(um, M * 32ull * 4ull);
-        mku(um, M * KIMI_IDX_KEEP * 4ull); mku(um, size_t(slab_m) * KIMI_IDX_KEEP * 4ull);
-        size_t umo = ub;
-        mku(umo, M * 608ull * 2ull); mku(umo, M * KIMI_ROUTED_HIDDEN * 2ull); mku(umo, M * 1216ull * 2ull);
-        mku(umo, M * KIMI_TOP_K * sizeof(kimi::RouterCand)); mku(umo, M * KIMI_EXPERTS * 4ull);
-        mku(umo, M * KIMI_TOP_K * 4ull); mku(umo, M * KIMI_TOP_K * 4ull);
-        mku(umo, M * KIMI_ROUTED_HIDDEN); mku(umo, M * (KIMI_ROUTED_HIDDEN / 32u));
-        mku(umo, M * kimi::KIMI_MOE_SHARED_COLS * 4ull);
-        size_t up = align256(umo);
-        mku(up, M * KIMI_ROUTED_HIDDEN * 4ull); mku(up, M * KIMI_HIDDEN * 4ull);
-        return align256(ue) + 4096ull;
+        return est_v7_arena_for_slab(cfg, seq_parallel_bank, M, B_ROWS, slab_m);
     };
 
     auto est_total_bytes = [&]() -> size_t {
@@ -1094,33 +1139,7 @@ bool PrefillV7Workspace::alloc(const PrefillV7Config& c) {
     };
 
     while (est_total_bytes() > budget_cap) {
-        if (req_sh_mla > 262144u) {
-            req_sh_mla = 262144u;
-        } else if (req_sh_mla > 163840u) {
-            req_sh_mla = 163840u;
-        } else if (req_sh_mla > 131072u) {
-            req_sh_mla = 131072u;
-        } else if (req_sh_mla > 81920u) {
-            req_sh_mla = 81920u;
-        } else if (req_sh_mla > 65536u) {
-            req_sh_mla = 65536u;
-        } else if (cfg.dsa_wave_pages > 20u) {
-            cfg.dsa_wave_pages = std::max<uint32_t>(20u, cfg.dsa_wave_pages / 2u);
-        } else if (cfg.dsa_slab_m > 64u) {
-            cfg.dsa_slab_m = std::max<uint32_t>(64u, ((cfg.dsa_slab_m / 2u) / 64u) * 64u);
-        } else if (req_sh_dsa > 65536u) {
-            req_sh_dsa = 65536u;
-        } else if (req_sh_mla > 0u || req_sh_dsa > 0u) {
-            if (req_sh_mla > 4096u || req_sh_dsa > 4096u) {
-                if (req_sh_mla > 4096u) req_sh_mla = std::max<uint32_t>(4096u, (req_sh_mla / 2u) & ~255u);
-                if (req_sh_dsa > 4096u) req_sh_dsa = std::max<uint32_t>(4096u, (req_sh_dsa / 2u) & ~255u);
-            } else {
-                req_sh_mla = 0u;
-                req_sh_dsa = 0u;
-            }
-        } else {
-            break;
-        }
+        if (!shrink_v7_budget_step(cfg, req_sh_mla, req_sh_dsa)) break;
     }
     if (est_total_bytes() > budget_cap) {
         std::fprintf(stderr, "[prefill_v7] Workspace estimate %.1f MiB exceeds strict %.1f MiB ceiling "
@@ -1332,6 +1351,15 @@ bool PrefillV7Workspace::alloc(const PrefillV7Config& c) {
     // 2. Allocate kernel scratches (bounded & L2-friendly!)
     dsa_bounds_bytes = est_bounds_bytes;
 
+    if (!alloc_scratches(mla_hgrp, est_moe_sign_bytes, want_s1_ov, req_sh_mla, req_sh_dsa)) return false;
+
+    initialized = true;
+    return true;
+}
+
+// Kernel scratches, pinned/event handles, optional caches and sharded-KV temp buffers for alloc()
+bool PrefillV7Workspace::alloc_scratches(uint32_t mla_hgrp, size_t est_moe_sign_bytes, bool want_s1_ov,
+                                         uint32_t req_sh_mla, uint32_t req_sh_dsa) {
     if (!moe_sc.alloc(false) ||
         !shk2_sc.alloc() ||
         !kda_sc.alloc() ||
@@ -1389,8 +1417,6 @@ bool PrefillV7Workspace::alloc(const PrefillV7Config& c) {
         sh_tmp_cap     = req_sh_mla;
         sh_tmp_dsa_cap = req_sh_dsa;
     }
-
-    initialized = true;
     return true;
 }
 

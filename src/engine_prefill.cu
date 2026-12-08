@@ -683,6 +683,18 @@ KimiFastStatus KimiEngine::exec_prefill_chunk_v5(const uint32_t* tokens, uint32_
         }
     }
 
+    return finish_prefill_chunk_v5(M, start_pos, bank_cnt, is_last_chunk, need_head, out_next_token,
+                                   top_logprobs);
+}
+
+// exec_prefill_chunk_v5 tail: DSpark tap ingest, single-row lm_head on the final prompt token,
+// stream sync and comm_v5 error check.
+KimiFastStatus KimiEngine::finish_prefill_chunk_v5(uint32_t M, uint32_t start_pos, uint32_t bank_cnt,
+                                                   bool is_last_chunk, bool need_head, uint32_t* out_next_token,
+                                                   uint32_t top_logprobs) {
+    cudaStream_t st = stream_main;
+    auto& pf = pf_ws;
+
     // Ingest target taps into DSpark sliding-window KV cache (supports both NVFP4 & MXFP8 DSpark)!
     if (has_dspark_ctx()) {
         const __nv_bfloat16* t5[5] = {pf.taps[0], pf.taps[1], pf.taps[2], pf.taps[3], pf.taps[4]};

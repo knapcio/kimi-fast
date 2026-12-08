@@ -1091,6 +1091,40 @@ struct alignas(128) WyInterSmem48 {
 static_assert(sizeof(WyInterSmem48) == 76288u, "WyInterSmem48 must be exact 76,288 B (74.5 KiB)");
 static_assert(sizeof(WyInterSmem48) <= 98304u, "WyInterSmem48 must fit inside 99 KB opt-in SMEM");
 
+// Step 2A/2B split-FP16 64x48 tile GEMM: acc_hi/acc_lo = X_{hi,lo}[64x128] @ S_{hi,lo}[128x48] (3 n=8 tiles/warp)
+__device__ __forceinline__ void wy48_x_times_s_split_mma(
+    WyInterSmem48& sm, uint32_t lm_id, uint32_t a_lm_r, uint32_t b_lm_r,
+    uint32_t pair_col, uint32_t single_col, float (&acc_hi)[3][4], float (&acc_lo)[3][4])
+{
+#pragma unroll
+    for (int ti = 0; ti < 3; ti++) {
+        acc_hi[ti][0] = acc_hi[ti][1] = acc_hi[ti][2] = acc_hi[ti][3] = 0.0f;
+        acc_lo[ti][0] = acc_lo[ti][1] = acc_lo[ti][2] = acc_lo[ti][3] = 0.0f;
+    }
+#pragma unroll
+    for (uint32_t kk = 0u; kk < 8u; kk++) {
+        uint32_t a_seg = kk * 2u + (lm_id >> 1u);
+        uint32_t ahi[4], alo[4];
+        kda_ldmatrix_x4(ahi[0], ahi[1], ahi[2], ahi[3], &sm.u.x.X_hi[a_lm_r][(a_seg ^ (a_lm_r & 7u)) << 3u]);
+        kda_ldmatrix_x4(alo[0], alo[1], alo[2], alo[3], &sm.u.x.X_lo[a_lm_r][(a_seg ^ (a_lm_r & 7u)) << 3u]);
+        uint32_t sr = kk * 16u + b_lm_r;
+        uint32_t bhi0[2], bhi1[2], bhi2[2], blo0[2], blo1[2], blo2[2];
+        kda_ldmatrix_x4_trans(bhi0[0], bhi0[1], bhi1[0], bhi1[1], &sm.S_hi[sr][pair_col]);
+        kda_ldmatrix_x4_trans(blo0[0], blo0[1], blo1[0], blo1[1], &sm.S_lo[sr][pair_col]);
+        kda_ldmatrix_x2_trans(bhi2[0], bhi2[1], &sm.S_hi[sr][single_col]);
+        kda_ldmatrix_x2_trans(blo2[0], blo2[1], &sm.S_lo[sr][single_col]);
+        kimi::mma_m16n8k16_f16(acc_hi[0], ahi, bhi0);
+        kimi::mma_m16n8k16_f16(acc_hi[1], ahi, bhi1);
+        kimi::mma_m16n8k16_f16(acc_hi[2], ahi, bhi2);
+        kimi::mma_m16n8k16_f16(acc_lo[0], ahi, blo0);
+        kimi::mma_m16n8k16_f16(acc_lo[1], ahi, blo1);
+        kimi::mma_m16n8k16_f16(acc_lo[2], ahi, blo2);
+        kimi::mma_m16n8k16_f16(acc_lo[0], alo, bhi0);
+        kimi::mma_m16n8k16_f16(acc_lo[1], alo, bhi1);
+        kimi::mma_m16n8k16_f16(acc_lo[2], alo, bhi2);
+    }
+}
+
 __global__ __launch_bounds__(256, 1)
 void kda_wy_inter_chunk_state_48cta_kernel(
     const float* __restrict__ w_buf,
@@ -1206,33 +1240,7 @@ void kda_wy_inter_chunk_state_48cta_kernel(
 
         {
             float acc_hi[3][4], acc_lo[3][4];
-#pragma unroll
-            for (int ti = 0; ti < 3; ti++) {
-                acc_hi[ti][0] = acc_hi[ti][1] = acc_hi[ti][2] = acc_hi[ti][3] = 0.0f;
-                acc_lo[ti][0] = acc_lo[ti][1] = acc_lo[ti][2] = acc_lo[ti][3] = 0.0f;
-            }
-#pragma unroll
-            for (uint32_t kk = 0u; kk < 8u; kk++) {
-                uint32_t a_seg = kk * 2u + (lm_id >> 1u);
-                uint32_t ahi[4], alo[4];
-                kda_ldmatrix_x4(ahi[0], ahi[1], ahi[2], ahi[3], &sm.u.x.X_hi[a_lm_r][(a_seg ^ (a_lm_r & 7u)) << 3u]);
-                kda_ldmatrix_x4(alo[0], alo[1], alo[2], alo[3], &sm.u.x.X_lo[a_lm_r][(a_seg ^ (a_lm_r & 7u)) << 3u]);
-                uint32_t sr = kk * 16u + b_lm_r;
-                uint32_t bhi0[2], bhi1[2], bhi2[2], blo0[2], blo1[2], blo2[2];
-                kda_ldmatrix_x4_trans(bhi0[0], bhi0[1], bhi1[0], bhi1[1], &sm.S_hi[sr][pair_col]);
-                kda_ldmatrix_x4_trans(blo0[0], blo0[1], blo1[0], blo1[1], &sm.S_lo[sr][pair_col]);
-                kda_ldmatrix_x2_trans(bhi2[0], bhi2[1], &sm.S_hi[sr][single_col]);
-                kda_ldmatrix_x2_trans(blo2[0], blo2[1], &sm.S_lo[sr][single_col]);
-                kimi::mma_m16n8k16_f16(acc_hi[0], ahi, bhi0);
-                kimi::mma_m16n8k16_f16(acc_hi[1], ahi, bhi1);
-                kimi::mma_m16n8k16_f16(acc_hi[2], ahi, bhi2);
-                kimi::mma_m16n8k16_f16(acc_lo[0], ahi, blo0);
-                kimi::mma_m16n8k16_f16(acc_lo[1], ahi, blo1);
-                kimi::mma_m16n8k16_f16(acc_lo[2], ahi, blo2);
-                kimi::mma_m16n8k16_f16(acc_lo[0], alo, bhi0);
-                kimi::mma_m16n8k16_f16(acc_lo[1], alo, bhi1);
-                kimi::mma_m16n8k16_f16(acc_lo[2], alo, bhi2);
-            }
+            wy48_x_times_s_split_mma(sm, lm_id, a_lm_r, b_lm_r, pair_col, single_col, acc_hi, acc_lo);
 #pragma unroll
             for (uint32_t ti = 0u; ti < 3u; ti++) {
                 uint32_t col_local = tile_ni[ti] * 8u + 2u * t;
@@ -1255,33 +1263,7 @@ void kda_wy_inter_chunk_state_48cta_kernel(
 
         {
             float acc_hi[3][4], acc_lo[3][4];
-#pragma unroll
-            for (int ti = 0; ti < 3; ti++) {
-                acc_hi[ti][0] = acc_hi[ti][1] = acc_hi[ti][2] = acc_hi[ti][3] = 0.0f;
-                acc_lo[ti][0] = acc_lo[ti][1] = acc_lo[ti][2] = acc_lo[ti][3] = 0.0f;
-            }
-#pragma unroll
-            for (uint32_t kk = 0u; kk < 8u; kk++) {
-                uint32_t a_seg = kk * 2u + (lm_id >> 1u);
-                uint32_t ahi[4], alo[4];
-                kda_ldmatrix_x4(ahi[0], ahi[1], ahi[2], ahi[3], &sm.u.x.X_hi[a_lm_r][(a_seg ^ (a_lm_r & 7u)) << 3u]);
-                kda_ldmatrix_x4(alo[0], alo[1], alo[2], alo[3], &sm.u.x.X_lo[a_lm_r][(a_seg ^ (a_lm_r & 7u)) << 3u]);
-                uint32_t sr = kk * 16u + b_lm_r;
-                uint32_t bhi0[2], bhi1[2], bhi2[2], blo0[2], blo1[2], blo2[2];
-                kda_ldmatrix_x4_trans(bhi0[0], bhi0[1], bhi1[0], bhi1[1], &sm.S_hi[sr][pair_col]);
-                kda_ldmatrix_x4_trans(blo0[0], blo0[1], blo1[0], blo1[1], &sm.S_lo[sr][pair_col]);
-                kda_ldmatrix_x2_trans(bhi2[0], bhi2[1], &sm.S_hi[sr][single_col]);
-                kda_ldmatrix_x2_trans(blo2[0], blo2[1], &sm.S_lo[sr][single_col]);
-                kimi::mma_m16n8k16_f16(acc_hi[0], ahi, bhi0);
-                kimi::mma_m16n8k16_f16(acc_hi[1], ahi, bhi1);
-                kimi::mma_m16n8k16_f16(acc_hi[2], ahi, bhi2);
-                kimi::mma_m16n8k16_f16(acc_lo[0], ahi, blo0);
-                kimi::mma_m16n8k16_f16(acc_lo[1], ahi, blo1);
-                kimi::mma_m16n8k16_f16(acc_lo[2], ahi, blo2);
-                kimi::mma_m16n8k16_f16(acc_lo[0], alo, bhi0);
-                kimi::mma_m16n8k16_f16(acc_lo[1], alo, bhi1);
-                kimi::mma_m16n8k16_f16(acc_lo[2], alo, bhi2);
-            }
+            wy48_x_times_s_split_mma(sm, lm_id, a_lm_r, b_lm_r, pair_col, single_col, acc_hi, acc_lo);
             uint32_t r_a = m0 + g;
             uint32_t r_b = r_a + 8u;
 #pragma unroll
