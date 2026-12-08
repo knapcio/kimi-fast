@@ -2726,6 +2726,7 @@ static bool kv64_setup(const Kv64Case& tc, Kv64Ctx* ctx, bool* skipped) {
     cfg.num_kda_layers         = 1u;  // KDA is not under test; keep its slab tiny
     cfg.num_mla_layers         = KV64_MLA_LAYERS;
     cfg.kv_phys_pages          = tc.pool_pages;
+    cfg.repl_kv_pages          = 0u;  // Test the sharded 2M/2.5M tail page directly
     cfg.kda_slab_slots         = 8u;
     cfg.max_seq_pages          = KV64_SEQ_PAGES;
     cfg.allocate_gpu_slabs     = 1u;
