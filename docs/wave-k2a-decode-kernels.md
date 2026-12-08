@@ -1,6 +1,6 @@
 # Wave K-2a: Lossless Decode Kernel Changes
 
-Three decode-path items were examined. Two are implemented, and both are bit-identical to the kernels they replace. The third is left as is, with the measurements behind that decision. No `KIMI_*` switches were added. The new kernels are the defaults. Each one falls back to the previous kernel only when a device capability is missing.
+Three decode-path items were examined. Two are implemented with byte-for-byte parity as the acceptance criterion. The third is left as is, with the measurements behind that decision. No `KIMI_*` switches were added. The new kernels are the defaults. Each one falls back to the previous kernel only when a device capability is missing.
 
 | Item | Before | After | Exactness | Status |
 |---|---|---|---|---|
@@ -30,9 +30,9 @@ Three decode-path items were examined. Two are implemented, and both are bit-ide
   - *Result:* every node state is computed exactly once. With fewer slots (the batched multi-sequence path), the walk replays from the root instead. That is slower but still exact.
 - **Phase 1 batches the block reductions.** Each per-node norm keeps its original lane and warp butterfly order, but all `M` nodes share one barrier pair. This replaces 5 barriers per node. Conv weights, `dt_bias` and `exp(a_log)` are loaded once.
 - **o_norm is fused** into the last of the three value-slice CTAs of each head to arrive, signalled by an `atomicInc` counter that resets itself. The tail uses the same expressions as `kimi_kda_onorm_gate_quant_kernel`, and it reads `y` with `ld.global.cg` after a `__threadfence()` pair.
-  - The `C = 1` path uses `g_kda_tree_arrivals[16]`. Its concurrency contract is the same as for `kda_y_scratch`: launches that share it must be ordered on one stream.
+  - Each unbatched workspace owns 16 counters initialized to zero with its activation arena. Independent workspaces can overlap, including during graph replay. Launches sharing one workspace must be ordered.
   - The batched path keeps its per-`(layer, seq, head)` arrival array.
-- **Resources:** 255 registers, 31,984 B static SMEM plus 48 KiB of dynamic checkpoint SMEM, 0 B stack, 0 B spills. Tighter launch bounds spill: `(128,3)` spills 184 B. The batched path uses two slots only when a single sequence owns the grid. Otherwise it runs without checkpoint SMEM.
+- **Resources:** 255 registers, 31,984 B static SMEM plus 48 KiB of dynamic checkpoint SMEM, 0 B stack, 0 B spills. Tighter launch bounds spill: `(128,3)` spills 184 B. The batched path uses two slots only when a single sequence owns the grid. Both launchers check the loaded function’s dynamic SMEM limit in the current CUDA context and request the opt-in there if needed. If unavailable, the walk uses zero-slot replay.
 - **Parent rule:** a parent is valid when `0 ≤ p < r`; any other value attaches the node to the committed root. This matches `tree_forward` for topologically ordered trees, which are the only trees the builders emit.
 
 ## 2. AttnRes: 7-CTA cluster per row
@@ -42,7 +42,7 @@ Three decode-path items were examined. Two are implemented, and both are bit-ide
 - **Why `ares` cost 2.19 ms at `C = 1`, `M = 6`.** It runs 186 launches per step (two per layer plus the final norm). Each launch puts one 448-thread CTA on each row, so only 6 of 48 SMs work. Each of those SMs streams up to 9 × 14 KiB of candidates twice, plus 43 KiB of weights.
 - **New layout.** The reference CTA's 14 warps are spread over a 7-CTA cluster with 64 threads per CTA. CTA rank `c` runs reference threads `64c..64c+63`, with the same element mapping and FMA chains. The 14 per-warp partial sums (score `sq`/`dot`, then `out_sq`) are exchanged through distributed shared memory. They are combined with the reference's `lane < 14` warp butterfly. Every CTA computes the same softmax. Candidates are loaded once into registers instead of being re-read for the mix pass.
 - **Resources:** 208 registers × 64 threads, 192 B SMEM, 0 B spills. There are 3 cluster barriers per row (2 when `n = 1`).
-- **Selection.** Calls with `rows ≤ 64` use the cluster kernel when `cudaDevAttrClusterLaunch` is set. Prefill-sized `M` keeps the persistent 448-thread kernel. `AttnResImpl::Legacy` forces the old kernel for parity tests.
+- **Selection.** Calls with `rows ≤ 64` use the cluster kernel when `cudaOccupancyMaxActiveClusters` reports positive occupancy for the seven-CTA launch. A cluster configuration or resource rejection retries the legacy kernel on the same stream. Other CUDA errors are returned. Prefill-sized `M` keeps the persistent 448-thread kernel. `AttnResImpl::Legacy` forces the old kernel for parity tests.
 - **Not done:**
   - *Folding the bank `cudaMemsetAsync` into the kernel.* That is 8 memsets per step, which is small.
   - *Moving AttnRes into the comm_v5 collective epilogues.* That would require the collective kernels to carry the 14-warp reductions.
@@ -110,7 +110,7 @@ make test-unit                                                    # full Tier-1 
 ```
 
 - **What `test_kda_ares_parity` checks.**
-  - It compares outputs byte for byte against `KdaTreeImpl::Paths64` (the pre-K-2a kernel pair). It covers chains and stars for `M = 1..16`, DSpark-shaped trees, trees with several roots, binary trees, nested checkpoint cases and 240 random trees. It runs both `Dfs48` and the replay-only `Dfs48Replay`, and runs each one twice to show that the counters reset.
+  - It compares outputs byte for byte against `KdaTreeImpl::Paths64` (the pre-K-2a kernel pair). It covers chains and stars for `M = 1..16`, DSpark-shaped trees, trees with several roots, binary trees, nested checkpoint cases and 240 random trees. It runs both `Dfs48` and the replay-only `Dfs48Replay`, and runs each one twice to check that the counters reset. Two independent graphs also replay concurrently against a Paths64 reference. A mismatch reports the buffer, byte offset, and expected and actual bytes.
   - It compares `AttnResImpl::Auto` against `Legacy` for `n = 1..9` and `M ∈ {1, 2, 6, 16, 33, 64}`, with and without `d_state` and MXFP8.
   - It then times both pairs in CUDA graphs, using the production launch shape: `explicit_m = 16` with `d_state`. It prints the projected change in ms per step, using 69 KDA layers and 186 AttnRes launches.
 - **End to end:** run with `KIMI_FAST_PROFILE=1` and compare the `kda=` and `ares=` buckets against the Wave H-2 build at `C = 1`, `M = 6`. Then confirm `KL = 0` and identical greedy outputs with `make check`.

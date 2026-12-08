@@ -24,7 +24,7 @@ struct AttnResPtrs {
 // Both produce bit-identical outputs.
 enum class AttnResImpl : uint32_t { Auto = 0u, Legacy = 1u };
 
-void launch_attn_res_norm(
+cudaError_t launch_attn_res_norm(
     const AttnResPtrs& ptrs,
     const __nv_bfloat16* res_norm,   // [7168]
     const __nv_bfloat16* res_proj,   // [7168]
@@ -229,6 +229,15 @@ static constexpr size_t   KIMI_KDA_LOG_LAYER_BYTES =
 // 64-CTA per-path kernel followed by a separate o_norm launch.
 enum class KdaTreeImpl : uint32_t { Dfs48 = 0u, Dfs48Replay = 1u, Paths64 = 2u };
 
+// Host-side view of one unbatched workspace. Each concurrently used y buffer owns
+// 16 counters, initially zero. A caller supplying only y can still run Paths64.
+struct KdaTreeScratch {
+    float* y;
+    uint32_t* arrivals;
+    KdaTreeScratch(float* y = nullptr, uint32_t* arrivals = nullptr) : y(y), arrivals(arrivals) {}
+    operator float*() const { return y; }  // split-V decode only consumes y
+};
+
 void launch_kda_tree_log_decode(
     const __nv_bfloat16* q_raw, const __nv_bfloat16* k_raw,
     const __nv_bfloat16* v_raw, const __nv_bfloat16* g_raw,
@@ -239,7 +248,7 @@ void launch_kda_tree_log_decode(
     const float* kda_state,          // [16, 128, 128] read-only committed root!
     float* kda_tree_log,             // [16, 16, 388] compact per-node log!
     __nv_bfloat16* conv_tree_hist,   // [16, 9 * 2048] post-node conv history
-    float* kda_y_scratch,            // [16, 2048] FP32 scratch
+    KdaTreeScratch scratch,          // [16, 2048] FP32 y, optional [16] arrival counters
     __nv_bfloat16* out_bf16, uint8_t* out_fp8, uint8_t* out_fp8_scales,
     const KimiStepState* d_state, uint32_t explicit_m, cudaStream_t stream,
     KdaTreeImpl impl = KdaTreeImpl::Dfs48);

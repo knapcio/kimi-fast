@@ -1131,14 +1131,8 @@ void batch_tree_forward(const uint32_t* roots, const uint32_t* ids, const int32_
 // SMEM checkpoints only pay off when a single sequence owns the whole grid; with several
 // sequences the 31 KiB no-checkpoint footprint keeps up to three CTAs per SM (exact replay).
 static uint32_t batch_tree_ckpt_slots(uint32_t num_seqs) {
-    static const bool ok = [] {
-        const int bytes = int(kimi::kda_detail::dfs_smem_bytes(kimi::kda_detail::DFS_MAX_SLOTS));
-        if (cudaFuncSetAttribute(batch_tree_forward, cudaFuncAttributeMaxDynamicSharedMemorySize, bytes) ==
-            cudaSuccess) return true;
-        (void)cudaGetLastError();
-        return false;
-    }();
-    return (ok && num_seqs == 1u) ? kimi::kda_detail::DFS_MAX_SLOTS : 0u;
+    if (num_seqs != 1u) return 0u;
+    return kimi::kda_detail::dfs_checkpoint_slots(batch_tree_forward);
 }
 
 __global__ __launch_bounds__(128, 2)

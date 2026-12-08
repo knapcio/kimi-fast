@@ -52,8 +52,11 @@ struct Dev {
     T* p = nullptr;
     size_t n = 0;
     void alloc(size_t count) { n = count; CK(cudaMalloc(&p, n * sizeof(T))); }
-    void up(const std::vector<T>& h) { CK(cudaMemcpy(p, h.data(), n * sizeof(T), cudaMemcpyHostToDevice)); }
-    void poison() { CK(cudaMemset(p, 0xFF, n * sizeof(T))); }
+    void up(const std::vector<T>& h, cudaStream_t st) {
+        CK(cudaMemcpyAsync(p, h.data(), n * sizeof(T), cudaMemcpyHostToDevice, st));
+        CK(cudaStreamSynchronize(st));  // caller releases the host vector after upload
+    }
+    void poison(cudaStream_t st) { CK(cudaMemsetAsync(p, 0xFF, n * sizeof(T), st)); }
     std::vector<T> down(size_t count) const {
         std::vector<T> h(count);
         CK(cudaMemcpy(h.data(), p, count * sizeof(T), cudaMemcpyDeviceToHost));
@@ -63,18 +66,18 @@ struct Dev {
 };
 
 template <typename T>
-void fill_bf16(Dev<T>& d, size_t n, Rng& rng, float lo, float hi) {
+void fill_bf16(Dev<T>& d, size_t n, Rng& rng, float lo, float hi, cudaStream_t st) {
     std::vector<uint16_t> h(n);
     for (auto& x : h) x = f2bf(rng.uni(lo, hi));
     d.alloc(n);
-    d.up(h);
+    d.up(h, st);
 }
 
-void fill_f32(Dev<float>& d, size_t n, Rng& rng, float lo, float hi) {
+void fill_f32(Dev<float>& d, size_t n, Rng& rng, float lo, float hi, cudaStream_t st) {
     std::vector<float> h(n);
     for (auto& x : h) x = rng.uni(lo, hi);
     d.alloc(n);
-    d.up(h);
+    d.up(h, st);
 }
 
 const __nv_bfloat16* bf(const uint16_t* p) { return reinterpret_cast<const __nv_bfloat16*>(p); }
@@ -86,27 +89,30 @@ __nv_bfloat16* bf(uint16_t* p) { return reinterpret_cast<__nv_bfloat16*>(p); }
 struct KdaInputs {
     Dev<uint16_t> qkvg, fb, b, conv_q, conv_k, conv_v, o_norm, hist;
     Dev<float> dt_bias, a_log, state;
-    void init(uint64_t seed) {
+    void init(uint64_t seed, cudaStream_t st) {
         Rng rng{seed};
-        fill_bf16(qkvg, 4ull * R * W, rng, -2.0f, 2.0f);
-        fill_bf16(fb, size_t(R) * W, rng, -3.0f, 3.0f);
-        fill_bf16(b, size_t(R) * KIMI_HEADS_TP6, rng, -3.0f, 3.0f);
-        fill_bf16(conv_q, size_t(W) * 4u, rng, -0.6f, 0.6f);
-        fill_bf16(conv_k, size_t(W) * 4u, rng, -0.6f, 0.6f);
-        fill_bf16(conv_v, size_t(W) * 4u, rng, -0.6f, 0.6f);
-        fill_bf16(o_norm, KIMI_HEAD_DIM, rng, 0.5f, 1.5f);
-        fill_bf16(hist, 9ull * W, rng, -2.0f, 2.0f);
-        fill_f32(dt_bias, W, rng, -0.5f, 0.5f);
-        fill_f32(a_log, KIMI_HEADS_TP6, rng, -1.0f, 1.0f);
-        fill_f32(state, size_t(KIMI_HEADS_TP6) * 16384u, rng, -0.2f, 0.2f);
+        fill_bf16(qkvg, 4ull * R * W, rng, -2.0f, 2.0f, st);
+        fill_bf16(fb, size_t(R) * W, rng, -3.0f, 3.0f, st);
+        fill_bf16(b, size_t(R) * KIMI_HEADS_TP6, rng, -3.0f, 3.0f, st);
+        fill_bf16(conv_q, size_t(W) * 4u, rng, -0.6f, 0.6f, st);
+        fill_bf16(conv_k, size_t(W) * 4u, rng, -0.6f, 0.6f, st);
+        fill_bf16(conv_v, size_t(W) * 4u, rng, -0.6f, 0.6f, st);
+        fill_bf16(o_norm, KIMI_HEAD_DIM, rng, 0.5f, 1.5f, st);
+        fill_bf16(hist, 9ull * W, rng, -2.0f, 2.0f, st);
+        fill_f32(dt_bias, W, rng, -0.5f, 0.5f, st);
+        fill_f32(a_log, KIMI_HEADS_TP6, rng, -1.0f, 1.0f, st);
+        fill_f32(state, size_t(KIMI_HEADS_TP6) * 16384u, rng, -0.2f, 0.2f, st);
     }
 };
 
 struct KdaOutputs {
     Dev<float> y, log;
+    Dev<uint32_t> arrivals;
     Dev<uint16_t> out, conv_tree;
     Dev<uint8_t> fp8, sc;
-    void alloc() {
+    void alloc(cudaStream_t st) {
+        arrivals.alloc(KIMI_HEADS_TP6);
+        CK(cudaMemsetAsync(arrivals.p, 0, arrivals.n * sizeof(uint32_t), st));
         y.alloc(size_t(R) * W);
         log.alloc(size_t(R) * KIMI_HEADS_TP6 * KIMI_KDA_LOG_STRIDE);
         out.alloc(size_t(R) * W);
@@ -114,7 +120,7 @@ struct KdaOutputs {
         fp8.alloc(size_t(R) * W);
         sc.alloc(size_t(R) * (W / 32u));
     }
-    void poison() { y.poison(); log.poison(); out.poison(); conv_tree.poison(); fp8.poison(); sc.poison(); }
+    void poison(cudaStream_t st) { y.poison(st); log.poison(st); out.poison(st); conv_tree.poison(st); fp8.poison(st); sc.poison(st); }
 };
 
 void launch_kda(const KdaInputs& in, KdaOutputs& o, const KimiStepState* d_state, uint32_t explicit_m,
@@ -124,26 +130,41 @@ void launch_kda(const KdaInputs& in, KdaOutputs& o, const KimiStepState* d_state
     launch_kda_tree_log_decode(bf(q), bf(q + R * W), bf(q + 2u * R * W), bf(q + 3u * R * W),
                                bf(in.fb.p), bf(in.b.p), bf(in.conv_q.p), bf(in.conv_k.p), bf(in.conv_v.p),
                                in.dt_bias.p, in.a_log.p, bf(in.o_norm.p), h, h + 3u * W, h + 6u * W,
-                               in.state.p, o.log.p, bf(o.conv_tree.p), o.y.p, bf(o.out.p), o.fp8.p, o.sc.p,
+                               in.state.p, o.log.p, bf(o.conv_tree.p), {o.y.p, o.arrivals.p}, bf(o.out.p), o.fp8.p, o.sc.p,
                                d_state, explicit_m, st, impl);
+    CK(cudaPeekAtLastError());
 }
 
+// Compare only written words in padded records and report the first differing byte.
 template <typename T>
-bool same_bytes(const std::vector<T>& a, const std::vector<T>& b) {
-    return a.size() == b.size() && std::memcmp(a.data(), b.data(), a.size() * sizeof(T)) == 0;
+bool same_buffer(const char* name, const Dev<T>& ref, const Dev<T>& got, size_t count,
+                 size_t stride = 0, size_t used = 0) {
+    const auto a = ref.down(count);
+    const auto b = got.down(count);
+    if (!stride) stride = used = count;
+    for (size_t base = 0; base < count; base += stride) {
+        const auto* expected = reinterpret_cast<const unsigned char*>(&a[base]);
+        const auto* actual = reinterpret_cast<const unsigned char*>(&b[base]);
+        const size_t bytes = used * sizeof(T);
+        if (std::memcmp(expected, actual, bytes) == 0) continue;
+        size_t i = 0;
+        while (expected[i] == actual[i]) ++i;
+        std::fprintf(stderr, "  %s byte %zu: expected 0x%02x, got 0x%02x\n",
+                     name, base * sizeof(T) + i, unsigned(expected[i]), unsigned(actual[i]));
+        return false;
+    }
+    return true;
 }
 
 bool same_kda(const KdaOutputs& a, const KdaOutputs& b, uint32_t M, const char* what) {
-    bool ok = same_bytes(a.y.down(size_t(M) * W), b.y.down(size_t(M) * W)) &&
-              same_bytes(a.out.down(size_t(M) * W), b.out.down(size_t(M) * W)) &&
-              same_bytes(a.fp8.down(size_t(M) * W), b.fp8.down(size_t(M) * W)) &&
-              same_bytes(a.sc.down(size_t(M) * W / 32u), b.sc.down(size_t(M) * W / 32u)) &&
-              same_bytes(a.conv_tree.down(size_t(M) * 9u * W), b.conv_tree.down(size_t(M) * 9u * W));
-    const auto la = a.log.down(size_t(M) * KIMI_HEADS_TP6 * KIMI_KDA_LOG_STRIDE);
-    const auto lb = b.log.down(size_t(M) * KIMI_HEADS_TP6 * KIMI_KDA_LOG_STRIDE);
-    for (size_t e = 0; ok && e < size_t(M) * KIMI_HEADS_TP6; e++) {
-        ok = std::memcmp(&la[e * KIMI_KDA_LOG_STRIDE], &lb[e * KIMI_KDA_LOG_STRIDE], LOG_CMP * sizeof(float)) == 0;
-    }
+    const size_t n = size_t(M) * W;
+    bool ok = same_buffer("FP32 y", a.y, b.y, n);
+    ok &= same_buffer("BF16 output", a.out, b.out, n);
+    ok &= same_buffer("MXFP8 output", a.fp8, b.fp8, n);
+    ok &= same_buffer("MXFP8 scales", a.sc, b.sc, n / 32u);
+    ok &= same_buffer("conv history", a.conv_tree, b.conv_tree, 9u * n);
+    ok &= same_buffer("tree log", a.log, b.log, size_t(M) * KIMI_HEADS_TP6 * KIMI_KDA_LOG_STRIDE,
+                      KIMI_KDA_LOG_STRIDE, LOG_CMP);
     if (!ok) std::fprintf(stderr, "  [FAIL] KDA mismatch: %s (M=%u)\n", what, M);
     return ok;
 }
@@ -179,12 +200,42 @@ std::vector<std::vector<int32_t>> kda_topologies() {
     return t;
 }
 
+// Two graph executions may overlap even when each individual graph's replays are ordered.
+bool test_kda_concurrent(const KdaInputs& in, KdaOutputs& ref, cudaStream_t st) {
+    cudaStream_t streams[2] = {st, nullptr};
+    CK(cudaStreamCreateWithFlags(&streams[1], cudaStreamNonBlocking));
+    const uint32_t rows[] = {1u, R};
+    const KdaTreeImpl impls[] = {KdaTreeImpl::Dfs48, KdaTreeImpl::Dfs48Replay};
+    KdaOutputs out[2];
+    cudaGraphExec_t exec[2];
+    launch_kda(in, ref, nullptr, R, KdaTreeImpl::Paths64, st);
+    for (unsigned i = 0; i < 2; ++i) {
+        out[i].alloc(streams[i]);
+        CK(cudaStreamBeginCapture(streams[i], cudaStreamCaptureModeGlobal));
+        out[i].poison(streams[i]);
+        launch_kda(in, out[i], nullptr, rows[i], impls[i], streams[i]);
+        cudaGraph_t graph;
+        CK(cudaStreamEndCapture(streams[i], &graph));
+        CK(cudaGraphInstantiate(&exec[i], graph, 0));
+        CK(cudaGraphDestroy(graph));
+    }
+    bool ok = true;
+    for (unsigned rep = 0; rep < 8 && ok; ++rep) {
+        for (unsigned i = 0; i < 2; ++i) CK(cudaGraphLaunch(exec[i], streams[i]));
+        for (unsigned i = 0; i < 2; ++i) CK(cudaStreamSynchronize(streams[i]));
+        for (unsigned i = 0; i < 2; ++i) ok &= same_kda(ref, out[i], rows[i], "concurrent graph replay");
+    }
+    for (auto graph : exec) CK(cudaGraphExecDestroy(graph));
+    CK(cudaStreamDestroy(streams[1]));
+    return ok;
+}
+
 bool test_kda_parity(cudaStream_t st) {
     KdaInputs in;
-    in.init(0xC0FFEEull);
+    in.init(0xC0FFEEull, st);
     KdaOutputs ref, got;
-    ref.alloc();
-    got.alloc();
+    ref.alloc(st);
+    got.alloc(st);
     KimiStepState* d_state = nullptr;
     CK(cudaMalloc(&d_state, sizeof(KimiStepState)));
     const KdaTreeImpl impls[2] = {KdaTreeImpl::Dfs48, KdaTreeImpl::Dfs48Replay};
@@ -194,13 +245,13 @@ bool test_kda_parity(cudaStream_t st) {
         KimiStepState hs{};
         hs.active_rows = uint32_t(par.size());
         for (size_t r = 0; r < par.size(); r++) hs.tree_parent[r] = par[r];
-        CK(cudaMemcpy(d_state, &hs, sizeof(hs), cudaMemcpyHostToDevice));
-        ref.poison();
+        CK(cudaMemcpyAsync(d_state, &hs, sizeof(hs), cudaMemcpyHostToDevice, st));
+        ref.poison(st);
         launch_kda(in, ref, d_state, R, KdaTreeImpl::Paths64, st);
         CK(cudaStreamSynchronize(st));
         for (int v = 0; v < 2; v++) {
             for (int rep = 0; rep < 2; rep++) {  // second run proves the arrival counters reset
-                got.poison();
+                got.poison(st);
                 launch_kda(in, got, d_state, R, impls[v], st);
                 CK(cudaStreamSynchronize(st));
                 if (!same_kda(ref, got, hs.active_rows, names[v])) { cudaFree(d_state); return false; }
@@ -209,15 +260,16 @@ bool test_kda_parity(cudaStream_t st) {
         }
     }
     for (uint32_t m = 1; m <= R; m++) {  // explicit-M chain mode (d_state == nullptr)
-        ref.poison();
+        ref.poison(st);
         launch_kda(in, ref, nullptr, m, KdaTreeImpl::Paths64, st);
-        got.poison();
+        got.poison(st);
         launch_kda(in, got, nullptr, m, KdaTreeImpl::Dfs48, st);
         CK(cudaStreamSynchronize(st));
         if (!same_kda(ref, got, m, "explicit-M chain")) { cudaFree(d_state); return false; }
         cases++;
     }
     cudaFree(d_state);
+    if (!test_kda_concurrent(in, ref, st)) return false;
     std::printf("  [PASS] Tree-DFS KDA 0-ULP vs Paths64: %u launches (y, BF16, MXFP8, scales, log, conv)\n", cases);
     return true;
 }
@@ -229,7 +281,7 @@ constexpr uint32_t AR_ROWS = 64u;
 
 struct AresInputs {
     Dev<uint16_t> bank, res_norm, res_proj, out_norm;
-    void init(uint64_t seed) {
+    void init(uint64_t seed, cudaStream_t st) {
         Rng rng{seed};
         std::vector<uint16_t> h(size_t(KIMI_MAX_BANK + 1u) * AR_ROWS * KIMI_HIDDEN);
         for (size_t i = 0; i < h.size(); i++) {
@@ -237,10 +289,10 @@ struct AresInputs {
             h[i] = f2bf(rng.uni(-scale, scale));
         }
         bank.alloc(h.size());
-        bank.up(h);
-        fill_bf16(res_norm, KIMI_HIDDEN, rng, 0.2f, 1.8f);
-        fill_bf16(res_proj, KIMI_HIDDEN, rng, -0.05f, 0.05f);
-        fill_bf16(out_norm, KIMI_HIDDEN, rng, 0.5f, 1.5f);
+        bank.up(h, st);
+        fill_bf16(res_norm, KIMI_HIDDEN, rng, 0.2f, 1.8f, st);
+        fill_bf16(res_proj, KIMI_HIDDEN, rng, -0.05f, 0.05f, st);
+        fill_bf16(out_norm, KIMI_HIDDEN, rng, 0.5f, 1.5f, st);
     }
     AttnResPtrs ptrs(uint32_t n) const {
         AttnResPtrs p{};
@@ -254,18 +306,18 @@ struct AresOutputs {
     Dev<uint16_t> out;
     Dev<uint8_t> fp8, sc;
     void alloc() { out.alloc(size_t(AR_ROWS) * KIMI_HIDDEN); fp8.alloc(size_t(AR_ROWS) * KIMI_HIDDEN); sc.alloc(size_t(AR_ROWS) * 224u); }
-    void poison() { out.poison(); fp8.poison(); sc.poison(); }
+    void poison(cudaStream_t st) { out.poison(st); fp8.poison(st); sc.poison(st); }
 };
 
 void launch_ares(const AresInputs& in, AresOutputs& o, uint32_t n, bool fp8, const KimiStepState* d_state,
                  uint32_t explicit_m, AttnResImpl impl, cudaStream_t st) {
-    launch_attn_res_norm(in.ptrs(n), bf(in.res_norm.p), bf(in.res_proj.p), bf(in.out_norm.p), bf(o.out.p),
-                         fp8 ? o.fp8.p : nullptr, fp8 ? o.sc.p : nullptr, d_state, explicit_m, st, impl);
+    CK(launch_attn_res_norm(in.ptrs(n), bf(in.res_norm.p), bf(in.res_proj.p), bf(in.out_norm.p), bf(o.out.p),
+                         fp8 ? o.fp8.p : nullptr, fp8 ? o.sc.p : nullptr, d_state, explicit_m, st, impl));
 }
 
 bool test_ares_parity(cudaStream_t st) {
     AresInputs in;
-    in.init(0xA77E5ull);
+    in.init(0xA77E5ull, st);
     AresOutputs ref, got;
     ref.alloc();
     got.alloc();
@@ -278,22 +330,24 @@ bool test_ares_parity(cudaStream_t st) {
             for (int mode = 0; mode < 4; mode++) {
                 const bool use_state = (mode & 1) != 0, fp8 = (mode & 2) != 0;
                 if (use_state && m > R) continue;
+                KimiStepState hs{};
                 if (use_state) {
-                    KimiStepState hs{};
                     hs.active_rows = m;
-                    CK(cudaMemcpy(d_state, &hs, sizeof(hs), cudaMemcpyHostToDevice));
+                    CK(cudaMemcpyAsync(d_state, &hs, sizeof(hs), cudaMemcpyHostToDevice, st));
                 }
                 const KimiStepState* ds = use_state ? d_state : nullptr;
                 const uint32_t em = use_state ? R : m;
-                ref.poison();
-                got.poison();
+                ref.poison(st);
+                got.poison(st);
                 launch_ares(in, ref, n, fp8, ds, em, AttnResImpl::Legacy, st);
                 launch_ares(in, got, n, fp8, ds, em, AttnResImpl::Auto, st);
                 CK(cudaGetLastError());
                 CK(cudaStreamSynchronize(st));
                 const size_t e = size_t(m) * KIMI_HIDDEN;
-                if (!same_bytes(ref.out.down(e), got.out.down(e)) || !same_bytes(ref.fp8.down(e), got.fp8.down(e)) ||
-                    !same_bytes(ref.sc.down(size_t(m) * 224u), got.sc.down(size_t(m) * 224u))) {
+                bool ok = same_buffer("BF16 output", ref.out, got.out, e);
+                ok &= same_buffer("MXFP8 output", ref.fp8, got.fp8, e);
+                ok &= same_buffer("MXFP8 scales", ref.sc, got.sc, size_t(m) * 224u);
+                if (!ok) {
                     std::fprintf(stderr, "  [FAIL] AttnRes mismatch n=%u M=%u state=%d fp8=%d\n", n, m, int(use_state), int(fp8));
                     cudaFree(d_state);
                     return false;
@@ -303,7 +357,7 @@ bool test_ares_parity(cudaStream_t st) {
         }
     }
     cudaFree(d_state);
-    std::printf("  [PASS] Cluster AttnRes 0-ULP vs 448-thread kernel: %u cases (n=1..9, M=1..64)\n", cases);
+    std::printf("  [PASS] Auto AttnRes 0-ULP vs 448-thread kernel: %u cases (n=1..9, M=1..64)\n", cases);
     return true;
 }
 
@@ -338,9 +392,9 @@ float graph_us(cudaStream_t st, F&& body) {
 
 void time_kernels(cudaStream_t st) {
     KdaInputs in;
-    in.init(0xBEEFull);
+    in.init(0xBEEFull, st);
     KdaOutputs o;
-    o.alloc();
+    o.alloc(st);
     KimiStepState* d_state = nullptr;
     CK(cudaMalloc(&d_state, sizeof(KimiStepState)));
     const std::vector<int32_t> trees[3] = {{-1, 0, 1, 2, 3, 0}, {-1, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14},
@@ -349,27 +403,27 @@ void time_kernels(cudaStream_t st) {
         KimiStepState hs{};
         hs.active_rows = uint32_t(par.size());
         for (size_t r = 0; r < par.size(); r++) hs.tree_parent[r] = par[r];
-        CK(cudaMemcpy(d_state, &hs, sizeof(hs), cudaMemcpyHostToDevice));
+        CK(cudaMemcpyAsync(d_state, &hs, sizeof(hs), cudaMemcpyHostToDevice, st));
         const float old_us = graph_us(st, [&] { launch_kda(in, o, d_state, R, KdaTreeImpl::Paths64, st); });
         const float new_us = graph_us(st, [&] { launch_kda(in, o, d_state, R, KdaTreeImpl::Dfs48, st); });
         std::printf("  [TIME] KDA tree M=%2u: Paths64+onorm %7.2f us | Dfs48 fused %7.2f us | x%u KDA layers = %+.3f ms/step\n",
                     hs.active_rows, old_us, new_us, KIMI_NUM_KDA_LAYERS, (new_us - old_us) * KIMI_NUM_KDA_LAYERS / 1000.0f);
     }
     AresInputs ain;
-    ain.init(0x1234ull);
+    ain.init(0x1234ull, st);
     AresOutputs ao;
     ao.alloc();
     for (uint32_t m : {6u, 16u}) {
         KimiStepState hs{};
         hs.active_rows = m;
-        CK(cudaMemcpy(d_state, &hs, sizeof(hs), cudaMemcpyHostToDevice));
+        CK(cudaMemcpyAsync(d_state, &hs, sizeof(hs), cudaMemcpyHostToDevice, st));
         float old_sum = 0.0f, new_sum = 0.0f;
         for (uint32_t n = 1; n <= KIMI_MAX_BANK + 1u; n++) {
             old_sum += graph_us(st, [&] { launch_ares(ain, ao, n, true, d_state, R, AttnResImpl::Legacy, st); });
             new_sum += graph_us(st, [&] { launch_ares(ain, ao, n, true, d_state, R, AttnResImpl::Auto, st); });
         }
         const float per_old = old_sum / 9.0f, per_new = new_sum / 9.0f;
-        std::printf("  [TIME] AttnRes M=%2u (mean n=1..9): legacy %6.2f us | cluster %6.2f us | x186 launches = %+.3f ms/step\n",
+        std::printf("  [TIME] AttnRes M=%2u (mean n=1..9): legacy %6.2f us | auto %6.2f us | x186 launches = %+.3f ms/step\n",
                     m, per_old, per_new, (per_new - per_old) * 186.0f / 1000.0f);
     }
     cudaFree(d_state);
@@ -382,11 +436,8 @@ int main() {
     CK(cudaGetDeviceProperties(&prop, 0));
     std::printf("Device 0: %s (sm_%d%d, %d SMs)\n", prop.name, prop.major, prop.minor, prop.multiProcessorCount);
     const bool cluster = attn_res_cluster_active();
-    std::printf("  AttnRes cluster path: %s\n", cluster ? "active" : "UNAVAILABLE (legacy fallback)");
-    if (!cluster && prop.major >= 9) {
-        std::fprintf(stderr, "  [FAIL] cluster launch rejected on sm_%d%d\n", prop.major, prop.minor);
-        return 1;
-    }
+    std::printf("  Seven-CTA occupancy for one row: %s\n", cluster ? "available" : "UNAVAILABLE (legacy fallback)");
+    CK(cudaPeekAtLastError());
     cudaStream_t st;
     CK(cudaStreamCreateWithFlags(&st, cudaStreamNonBlocking));
     if (!test_kda_parity(st) || !test_ares_parity(st)) return 1;

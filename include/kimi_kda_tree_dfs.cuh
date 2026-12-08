@@ -51,6 +51,20 @@ __host__ __device__ constexpr size_t dfs_smem_bytes(uint32_t slots) {
     return size_t(slots) * DFS_SLOT_FLOATS * sizeof(float);
 }
 
+// The loaded function holds the opt-in for its own CUDA context.
+template <typename Kernel>
+inline uint32_t dfs_checkpoint_slots(Kernel kernel) {
+    constexpr int bytes = int(dfs_smem_bytes(DFS_MAX_SLOTS));
+    cudaFuncAttributes attr{};
+    if (cudaFuncGetAttributes(&attr, kernel) != cudaSuccess) return 0u;
+    if (attr.maxDynamicSharedSizeBytes >= bytes) return DFS_MAX_SLOTS;
+    if (cudaPeekAtLastError() != cudaSuccess) return 0u;  // preserve a prior launch error
+    const cudaError_t err = cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, bytes);
+    if (err == cudaSuccess) return DFS_MAX_SLOTS;
+    if (err == cudaErrorInvalidValue || err == cudaErrorNotSupported) (void)cudaGetLastError();
+    return 0u;
+}
+
 struct KdaTreeIo {
     const __nv_bfloat16* q_raw;
     const __nv_bfloat16* k_raw;

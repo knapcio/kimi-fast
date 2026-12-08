@@ -128,7 +128,8 @@ bool KimiEngine::alloc_activations_and_state(uint32_t max_ctx_tokens) {
     // GPU-local activation arena (88 MiB pure device memory, includes 3.67 MiB deterministic MoE partials!)
     const size_t act_bytes = 88ull << 20;
     if (cudaMalloc(&act_dev_ptr, act_bytes) != cudaSuccess) return false;
-    cudaMemset(act_dev_ptr, 0, act_bytes);
+    if (cudaMemsetAsync(act_dev_ptr, 0, act_bytes, stream_main) != cudaSuccess ||
+        cudaStreamSynchronize(stream_main) != cudaSuccess) return false;
     uint8_t* p = static_cast<uint8_t*>(act_dev_ptr);
     size_t off = 0;
     auto bump = [&](size_t n) -> void* {
@@ -151,7 +152,9 @@ bool KimiEngine::alloc_activations_and_state(uint32_t max_ctx_tokens) {
     fa_sc      = static_cast<uint8_t*>(bump(16ull * 4ull));
     fb_out     = static_cast<__nv_bfloat16*>(bump(16ull * 2048ull * 2ull));
     b_out      = static_cast<__nv_bfloat16*>(bump(16ull * 16ull * 2ull));
-    kda_y_f32  = static_cast<float*>(bump(16ull * 2048ull * 4ull));
+    kda_y_f32.y = static_cast<float*>(bump(size_t(KIMI_MAX_DECODE_M) * KIMI_KDA_OUT_TP6 * sizeof(float)));
+    kda_y_f32.arrivals = static_cast<uint32_t*>(bump(KIMI_HEADS_TP6 * sizeof(uint32_t)));
+    if (!kda_y_f32.y || !kda_y_f32.arrivals) return false;
     attn_out   = static_cast<__nv_bfloat16*>(bump(16ull * 2048ull * 2ull));
     attn_fp8   = static_cast<uint8_t*>(bump(16ull * 2048ull));
     attn_sc    = static_cast<uint8_t*>(bump(16ull * 64ull));

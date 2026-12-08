@@ -3,6 +3,7 @@
 #include "kimi_kernels.cuh"
 #include "kimi_ptx.cuh"
 #include <cooperative_groups.h>
+#include <cuda.h>
 #include <math.h>
 
 namespace kimi {
@@ -560,21 +561,57 @@ static cudaLaunchAttribute ar_cluster_attr() {
     return attr;
 }
 
-// Pure attribute query (safe during stream capture); sm_90+ devices accept cluster launches.
-static bool ar_cluster_supported() {
-    static const bool ok = [] {
-        int dev = 0, cluster = 0;
-        if (cudaGetDevice(&dev) == cudaSuccess &&
-            cudaDeviceGetAttribute(&cluster, cudaDevAttrClusterLaunch, dev) == cudaSuccess) return cluster != 0;
-        (void)cudaGetLastError();
-        return false;
-    }();
-    return ok;
+static cudaLaunchConfig_t ar_cluster_config(uint32_t rows, cudaStream_t stream, cudaLaunchAttribute& attr) {
+    cudaLaunchConfig_t cfg{};
+    cfg.gridDim = dim3(AR_CL_CTAS, rows, 1u);
+    cfg.blockDim = dim3(AR_CL_THREADS, 1u, 1u);
+    cfg.stream = stream;
+    cfg.attrs = &attr;
+    cfg.numAttrs = 1u;
+    return cfg;
 }
 
-bool attn_res_cluster_active() { return ar_cluster_supported(); }
+static bool ar_cluster_rejected(cudaError_t err) {
+    return err == cudaErrorInvalidClusterSize || err == cudaErrorNotSupported ||
+           err == cudaErrorInvalidConfiguration || err == cudaErrorLaunchOutOfResources;
+}
 
-void launch_attn_res_norm(
+static cudaError_t ar_cluster_supported(const cudaLaunchConfig_t& cfg, bool& supported) {
+    const cudaError_t pending = cudaPeekAtLastError();
+    if (pending != cudaSuccess) return pending;
+    // CUDA assigns a new ID even when a destroyed context's handle is reused.
+    struct Cache {
+        unsigned long long context;
+        cudaStream_t stream;
+        unsigned rows;
+        bool supported;
+    };
+    static thread_local Cache last{};
+    unsigned long long context = 0;
+    const bool have_context = cuCtxGetId(nullptr, &context) == CUDA_SUCCESS;
+    if (have_context && last.rows == cfg.gridDim.y && last.context == context && last.stream == cfg.stream) {
+        supported = last.supported;
+        return cudaSuccess;
+    }
+    int active = 0;
+    cudaError_t err = cudaOccupancyMaxActiveClusters(&active, kimi_attn_res_norm_cluster_kernel, &cfg);
+    if (err != cudaSuccess) {
+        if (!ar_cluster_rejected(err) && err != cudaErrorInvalidValue) return err;
+        (void)cudaGetLastError();
+        active = 0;
+    }
+    supported = active > 0;
+    if (have_context) last = {context, cfg.stream, cfg.gridDim.y, supported};
+    return cudaSuccess;
+}
+
+bool attn_res_cluster_active() {
+    cudaLaunchAttribute attr = ar_cluster_attr();
+    bool supported = false;
+    return ar_cluster_supported(ar_cluster_config(1u, nullptr, attr), supported) == cudaSuccess && supported;
+}
+
+cudaError_t launch_attn_res_norm(
     const AttnResPtrs& ptrs,
     const __nv_bfloat16* res_norm,
     const __nv_bfloat16* res_proj,
@@ -588,18 +625,18 @@ void launch_attn_res_norm(
     AttnResImpl impl)
 {
     const uint32_t rows = (explicit_m > 0u) ? explicit_m : KIMI_MAX_DECODE_M;
-    if (impl == AttnResImpl::Auto && rows <= AR_CL_MAX_ROWS && ar_cluster_supported()) {
+    if (impl == AttnResImpl::Auto && rows <= AR_CL_MAX_ROWS) {
         cudaLaunchAttribute attr = ar_cluster_attr();
-        cudaLaunchConfig_t cfg{};
-        cfg.gridDim = dim3(AR_CL_CTAS, rows, 1u);
-        cfg.blockDim = dim3(AR_CL_THREADS, 1u, 1u);
-        cfg.dynamicSmemBytes = 0u;
-        cfg.stream = stream;
-        cfg.attrs = &attr;
-        cfg.numAttrs = 1u;
-        (void)cudaLaunchKernelEx(&cfg, kimi_attn_res_norm_cluster_kernel, ptrs, res_norm, res_proj, out_norm,
-                                 out_bf16, out_fp8, out_fp8_scales, d_state, explicit_m);
-        return;
+        const cudaLaunchConfig_t cfg = ar_cluster_config(rows, stream, attr);
+        bool supported = false;
+        cudaError_t err = ar_cluster_supported(cfg, supported);
+        if (err != cudaSuccess) return err;
+        if (supported) {
+            err = cudaLaunchKernelEx(&cfg, kimi_attn_res_norm_cluster_kernel, ptrs, res_norm, res_proj, out_norm,
+                                     out_bf16, out_fp8, out_fp8_scales, d_state, explicit_m);
+            if (!ar_cluster_rejected(err)) return err;
+            (void)cudaGetLastError();  // cluster could not be scheduled, retry the row on this stream
+        }
     }
     uint32_t grid_m = (explicit_m > 0u)
         ? ((explicit_m > AR_PREFILL_CTAS) ? AR_PREFILL_CTAS : explicit_m)
@@ -610,6 +647,7 @@ void launch_attn_res_norm(
         ptrs.cands[6], ptrs.cands[7], ptrs.cands[8],
         ptrs.num_cands, res_norm, res_proj, out_norm,
         out_bf16, out_fp8, out_fp8_scales, d_state, explicit_m);
+    return cudaPeekAtLastError();
 }
 
 // ============================================================================

@@ -848,7 +848,7 @@ struct KimiEngine {
     uint8_t*       fa_sc      = nullptr;               // [16 * 4]
     __nv_bfloat16* fb_out     = nullptr;               // [16 * 2048]
     __nv_bfloat16* b_out      = nullptr;               // [16 * 16]
-    float*         kda_y_f32  = nullptr;               // [16 * 2048] FP32 scratch for split-V / Tree-DFS KDA
+    KdaTreeScratch kda_y_f32;                          // split-V / Tree-DFS workspace
     __nv_bfloat16* attn_out   = nullptr;               // [16 * 2048]
     uint8_t*       attn_fp8   = nullptr;               // [16 * 2048]
     uint8_t*       attn_sc    = nullptr;               // [16 * 64]
