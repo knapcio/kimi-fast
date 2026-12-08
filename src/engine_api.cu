@@ -567,7 +567,8 @@ struct EngineInit {
         }
 
         // Opt-in --turbo: requantize dense decode weights to W4/W6 on GPU (compile-time profile, turbo_boot.h)
-        // and release the MXFP8 copies. Default mode: compress KDA qkvg / f_a / b and o_proj to lossless Z2B-MXFP8
+        // and release the MXFP8 copies. Default mode: compress KDA qkvg / f_a / b, o_proj, the TP6 MoE up_proj and
+        // the layer-0 dense gate / up to lossless Z2B-MXFP8
         // (lm_head follows after DSpark init). The two are mutually exclusive.
         if (enable_turbo != 0u) {
             auto rc = enable_turbo_weights();

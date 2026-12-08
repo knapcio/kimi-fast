@@ -2,6 +2,7 @@
 #include "../sched_v7/sched_page.h"
 #include "kimi_prefill_v7_bridge.h"
 #include "../include/kimi_comm_v5_ext.h"
+#include "../include/kimi_z2b_mxfp8_cuda.h"
 #include "../comm_v5/comm_prefill_v5.cuh"
 #include "../comm_v5/comm_ptx_v5.cuh"
 
@@ -3162,6 +3163,17 @@ struct PrefillChunk {
             need += align256((size_t(rsegs[s].N) * size_t(K)) >> 5u);
         }
         if (stage_cap < need) return false;
+        // Default-mode Z2B: the repack decodes every Z2B segment at once into the stream's decode scratch. A set
+        // that would not fit it (layer-0 dense {gate, up}: 83.1 MB) runs one tensor at a time instead.
+        const uint8_t* zw[kimi_v7::MXFP8_MULTI_MAX_SEGS];
+        const uint8_t* zs[kimi_v7::MXFP8_MULTI_MAX_SEGS];
+        uint32_t zr[kimi_v7::MXFP8_MULTI_MAX_SEGS];
+        for (uint32_t s = 0u; s < num_segs; s++) {
+            zw[s] = rsegs[s].w_l1;
+            zs[s] = rsegs[s].ws_rm;
+            zr[s] = rsegs[s].N;
+        }
+        if (kimi::z2b_l1_decode_bytes(zw, zs, zr, num_segs, K) > kimi::kZ2bDecodeScratchBytes) return false;
 
         kimi_v7::Mxfp8RepackSeg rep[kimi_v7::MXFP8_MULTI_MAX_SEGS];
         kimi_v7::Mxfp8MultiSeg  gem[kimi_v7::MXFP8_MULTI_MAX_SEGS];

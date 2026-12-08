@@ -31,7 +31,8 @@ struct Z2bBootState {
     double   total_sec        = 0.0;
 };
 
-// Compresses lm_head-free dense decode tensors of every layer: KDA w_qkvg (+ w_fa, w_b) and every w_o. Requires
+// Compresses lm_head-free dense decode tensors of every layer: KDA w_qkvg (+ w_fa, w_b), every w_o, the TP6 MoE
+// w_up_proj and the layer-0 w_dense_gate / w_dense_up (w_down_proj and w_dense_down stay MXFP8). Requires
 // pack_v6 (pack != nullptr). The CPU encoder runs on all host cores into a reused VMM staging buffer, the blobs are
 // copied into cudaMalloc arenas, and each one is decoded on the GPU and compared byte for byte with its MXFP8
 // source before it is registered. Any tensor that

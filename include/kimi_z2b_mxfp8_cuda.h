@@ -91,6 +91,13 @@ bool z2b_active();
 int z2b_resolve(const uint8_t* w, const uint8_t* s, uint32_t rows, uint32_t K, kimi_z2b::Z2bView* out);
 // Scratch of `stream` with at least `bytes` (allocated or grown outside capture); nullptr on failure.
 uint8_t* z2b_scratch(const void* owner, cudaStream_t stream, size_t bytes);
+// Size of every stream's MXFP8 decode scratch (reserved at boot on the boot stream, allocated on first use
+// elsewhere). A consumer that would decode more at once (z2b_l1_decode_bytes) must split its launch instead.
+constexpr size_t kZ2bDecodeScratchBytes = 64ull << 20;
+// Scratch bytes the materialize hook needs to decode the Z2B keys among w[i], s[i] (rows[i] rows, shared K) at
+// once; 0 when none is a Z2B key.
+size_t z2b_l1_decode_bytes(const uint8_t* const* w, const uint8_t* const* s, const uint32_t* rows, uint32_t count,
+                           uint32_t K);
 
 // Boot verification: decodes every row of `v` (in chunks that fit `scratch_bytes`) and compares the E4M3 tiles
 // and UE8M0 scales with the MXFP8 source (raw_w L1 tiles, raw_s [N][K/32]). Any mismatch sets *d_bad to 1.

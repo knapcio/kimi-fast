@@ -1,7 +1,7 @@
 // kimi_z2b_hooks.cuh — Launch hooks for default-mode lossless Z2B-MXFP8 dense weights.
 //
-// At boot (pack_v6, no --turbo) the engine replaces selected MXFP8 dense tensors (lm_head, KDA qkvg, o_proj)
-// with Z2B-MXFP8 blobs and releases the MXFP8 slabs. Those tensors keep their original MXFP8 pointers as
+// At boot (pack_v6, no --turbo) the engine replaces selected MXFP8 dense tensors (lm_head, KDA qkvg, o_proj,
+// TP6 MoE up projection, layer-0 dense gate / up) with Z2B-MXFP8 blobs and releases the MXFP8 slabs. Those tensors keep their original MXFP8 pointers as
 // registry keys, so every call site keeps passing LoadedLayer pointers and the launchers pick the Z2B data:
 //   * decode GEMV (launch_mxfp8_gemv_multi): Z2B segments run on the bit-exact Z2B GEMV, the rest on MXFP8,
 //   * prefill / wide consumers of L1 tiles: an exact MXFP8 copy is decoded into a per-stream scratch first,
