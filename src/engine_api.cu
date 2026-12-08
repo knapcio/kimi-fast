@@ -1204,6 +1204,8 @@ KimiFastStatus exec_commit_local(kimi::KimiEngine* eng, const uint32_t* accepted
     if (!validate_commit_args(eng, accepted_node_indices, count, commit_mla_kv, is_continuation)) {
         return KIMI_FAST_ERR_INVALID_ARG;
     }
+    // Never commit KDA/KV state from a pass whose AttnRes launch failed (e.g. dynamic M=1 verify).
+    if (kimi::attn_res_take_launch_error() != cudaSuccess) return KIMI_FAST_ERR_CUDA;
     if (!eng->graphs_captured) return KIMI_FAST_OK;
     cudaStream_t st = commit_st ? commit_st : eng->stream_main;
     if (st == eng->stream_main && !eng->wait_pending_side_commit(eng->stream_main)) {
@@ -1338,6 +1340,7 @@ static inline bool trim_draft_tree(DSparkDraftTree& t, uint32_t max_nodes) {
 
 // The decode/prefill recorders cannot return per-launch AttnRes errors, so the launcher latches
 // the first one. Fail the step closed if any launch_attn_res_norm call inside `pass` failed.
+extern "C++" {
 template <class Pass>
 static KimiFastStatus run_ares_checked(Pass&& pass) {
     (void)kimi::attn_res_take_launch_error();  // drop errors latched before this step
@@ -1345,6 +1348,25 @@ static KimiFastStatus run_ares_checked(Pass&& pass) {
     const cudaError_t ares_err = kimi::attn_res_take_launch_error();
     return (rc == KIMI_FAST_OK && ares_err != cudaSuccess) ? KIMI_FAST_ERR_CUDA : rc;
 }
+
+// A failed verify (including a latched AttnRes launch error) must not leave a commit pending:
+// drop the pending tree commit, staged rows and in-place marker so a later commit fails closed.
+template <class Pass>
+static KimiFastStatus run_verify_ares_checked(kimi::KimiEngine* eng, Pass&& pass) {
+    const KimiFastStatus rc = run_ares_checked(pass);
+    if (rc != KIMI_FAST_OK) {
+        eng->has_pending_tree_commit = false;
+        eng->last_verify_inplace = false;
+        eng->last_verify_tap_preproj = false;
+        for (auto& pool : eng->ctx_pools) {
+            pool.staged_mla_count = 0u;
+            pool.staged_dsa_count = 0u;
+            pool.staged_count     = 0u;
+        }
+    }
+    return rc;
+}
+}  // extern "C++"
 
 KimiFastStatus exec_verify_local(kimi::KimiEngine* eng, const KimiStepState* host_state,
                                  uint32_t* out_accepted_tokens, uint32_t* out_num_accepted,
@@ -2986,7 +3008,7 @@ struct C1DecodeStep {
         uint32_t acc_path[KIMI_MAX_DECODE_M] = {};
         uint32_t n_acc = 0u, drafted = 0u, acc_draft = 0u;
         bool used_sharded_dyn = false;
-        KimiFastStatus vrc = run_ares_checked([&] { return exec_verify_local(
+        KimiFastStatus vrc = run_verify_ares_checked(eng, [&] { return exec_verify_local(
             eng, &s, acc_toks, &n_acc, nullptr, &drafted, &acc_draft,
             allow_dspark_step, (may_straddle || try_commit_overlap), acc_path, eff_cap, &used_sharded_dyn,
             m.top_logprobs, true, sharded_dyn_step); });
@@ -3710,7 +3732,7 @@ KimiFastStatus kimi_fast_step_verify(KimiFastHandle* h, const KimiStepState* hos
     }
     auto t1 = eng->timing_on ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
     double draft_ms = 0.0;
-    KimiFastStatus rc = run_ares_checked([&] { return exec_verify_local(
+    KimiFastStatus rc = run_verify_ares_checked(eng, [&] { return exec_verify_local(
         eng, host_state, out_accepted_tokens, out_num_accepted, &draft_ms,
         nullptr, nullptr, true, false, nullptr, 0u, nullptr, eng->single_top_logprobs); });
     if (eng->timing_on && eng->cfg.rank == 0 && rc == KIMI_FAST_OK) {
@@ -3842,7 +3864,7 @@ KimiFastStatus kimi_fast_run_follower(KimiFastHandle* h) {
             KimiStepState s{};
             if (kimi_comm_v5_recv_ctrl(eng->comm, &s, sizeof(s)) == 0) return KIMI_FAST_ERR_RDMA;
             if (s.active_rows == 0u || s.active_rows > KIMI_MAX_DECODE_M) return KIMI_FAST_ERR_INVALID_ARG;
-            KimiFastStatus vrc = run_ares_checked([&] {
+            KimiFastStatus vrc = run_verify_ares_checked(eng, [&] {
                 return exec_verify_local(eng, &s, nullptr, nullptr, nullptr, nullptr, nullptr,
                                          true, false, nullptr, 0u, nullptr, eng->single_top_logprobs);
             });
