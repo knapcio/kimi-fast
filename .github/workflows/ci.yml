@@ -1,0 +1,78 @@
+name: CI (Tier 1 - No GPU)
+
+on:
+  pull_request:
+    branches: [main, develop]
+  push:
+    branches: [main, develop]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  front-tests:
+    name: Rust Frontend Unit & Mock-FFI Tests
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: front
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain (>= 1.88)
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo registry & build
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: front
+
+      - name: Run cargo test --locked
+        run: |
+          rustc --version
+          cargo test --locked
+
+  code-guards:
+    name: Static Code-Health & Env-Var Guards
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository (full history for base diff)
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Set up Python 3
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Verify test & gate script syntax
+        run: |
+          python3 -m py_compile scripts/ci_guard.py scripts/check_invariants.py
+          bash -n scripts/run_gate.sh
+
+      - name: Run ci_guard self-test
+        run: python3 scripts/ci_guard.py --self-test
+
+      - name: Run ci_guard against base ref
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          PR_BASE_REF: ${{ github.base_ref }}
+          PUSH_BEFORE: ${{ github.event.before }}
+        run: |
+          set -euo pipefail
+          BASE_REF="origin/main"
+          if [ "$EVENT_NAME" = "pull_request" ] && [ -n "$PR_BASE_REF" ]; then
+            BASE_REF="origin/${PR_BASE_REF}"
+          elif [ "$EVENT_NAME" = "push" ] && [ -n "$PUSH_BEFORE" ] && [ "$PUSH_BEFORE" != "0000000000000000000000000000000000000000" ]; then
+            if git rev-parse --verify --quiet "${PUSH_BEFORE}^{commit}" >/dev/null; then
+              BASE_REF="$PUSH_BEFORE"
+            fi
+          fi
+          echo "Using base ref: ${BASE_REF}"
+          python3 scripts/ci_guard.py --base "$BASE_REF"

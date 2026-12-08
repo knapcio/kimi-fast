@@ -22,3 +22,6 @@ front/target/
 *.kimi
 *.safetensors
 .DS_Store
+
+__pycache__/
+*.pyc

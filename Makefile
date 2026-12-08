@@ -52,7 +52,16 @@ endif
 
 LIB_OBJS   := $(CU_SRCS:.cu=.o) $(CPP_SRCS:.cpp=.o)
 
-.PHONY: all clean bench dspark_lib
+.PHONY: all clean bench dspark_lib test test-unit test-unit-build check gate
+
+MODEL_DIR          ?= $(HOME)/models/Kimi-K3.1-Pro-exlr8-k1p5
+DRAFT_DIR          ?= $(HOME)/models/Kimi-K3.1-Pro-DSpark
+KIMI_TEST_URL      ?= http://127.0.0.1:8199
+KIMI_NO_DRAFT_URL  ?=
+GOLDEN_FILE        ?= tests/golden_20.json
+REQUIRE_REGRESSION ?= 0
+CHECK_FLAGS        ?=
+SPEEDBENCH_DIR     ?= ../speedbench
 
 all: build/libkimi_fast.so build/bench_layer1 build/test_gumbel_golden
 
@@ -114,6 +123,92 @@ build/test_gumbel_golden: bench/test_gumbel_golden.cu src/kernels_extra_dspark.o
 
 bench: build/bench_layer1
 	./build/bench_layer1
+
+# ============================================================================
+# 3-Tier Verification Targets (test-unit / test / check / gate)
+# ============================================================================
+
+CHECK_CMD = python3 scripts/check_invariants.py \
+	--url "$(KIMI_TEST_URL)" \
+	--golden "$(GOLDEN_FILE)" \
+	$(if $(KIMI_NO_DRAFT_URL),--no-draft-url "$(KIMI_NO_DRAFT_URL)",) \
+	$(CHECK_FLAGS)
+
+test-unit-build: build/test_gumbel_golden
+	$(MAKE) -C comm_v5 CUDA_HOME="$(CUDA_HOME)" check-c17
+	$(MAKE) -C spec_boost_v7 CUDA_HOME="$(CUDA_HOME)" NVCC="$(NVCC)" test_spec_boost_v7
+	$(MAKE) -C sched_v7 CUDA_HOME="$(CUDA_HOME)" NVCC="$(NVCC)" CUDA_INC="$(CUDA_INC)" CUDA_LIB="$(CUDA_LIB)" test_sched_v7
+	$(MAKE) -C nvme_cache_v8 test_nvme_cache
+	$(MAKE) -C ctx_v6 CUDA_HOME="$(CUDA_HOME)" NVCC="$(NVCC)" CUDA_LIB="$(CUDA_LIB)" test_ctx_v6
+	$(MAKE) -C dspark_tree CUDA_HOME="$(CUDA_HOME)" NVCC="$(NVCC)" test_dspark_tree
+ifneq ($(KIMI_PREFILL_V7),0)
+	$(MAKE) -C prefill_v7 CUDA_HOME="$(CUDA_HOME)" NVCC="$(NVCC)" build/test_prefill_v7
+endif
+
+test-unit: test-unit-build
+	@set -e; \
+	SUMMARY="  [PASS] comm_v5 (check-c17)\n"; \
+	add_row() { SUMMARY="$${SUMMARY}$$1\n"; }; \
+	run_step() { \
+		name="$$1"; shift; \
+		echo ""; echo "=== [UNIT] $${name} ==="; \
+		if "$$@"; then \
+			echo "[PASS] $${name}"; \
+			add_row "  [PASS] $${name}"; \
+		else \
+			rc=$$?; \
+			echo "[FAIL] $${name} (exit $${rc})"; \
+			add_row "  [FAIL] $${name} (exit $${rc})"; \
+			echo ""; echo "=== Unit Test Summary ==="; printf "%b" "$${SUMMARY}"; \
+			exit $${rc}; \
+		fi; \
+	}; \
+	run_step "build/test_gumbel_golden" ./build/test_gumbel_golden; \
+	run_step "spec_boost_v7/test_spec_boost_v7" env KIMI_DSPARK_DIR="$(DRAFT_DIR)" ./spec_boost_v7/test_spec_boost_v7; \
+	run_step "sched_v7/test_sched_v7" ./sched_v7/test_sched_v7; \
+	run_step "nvme_cache_v8/test_nvme_cache" ./nvme_cache_v8/test_nvme_cache; \
+	if [ -f "$(MODEL_DIR)/dense/exlr8-dense-003.safetensors" ]; then \
+		run_step "ctx_v6/test_ctx_v6" ./ctx_v6/test_ctx_v6 "$(MODEL_DIR)/dense/exlr8-dense-003.safetensors"; \
+	else \
+		echo ""; echo "[SKIP] ctx_v6/test_ctx_v6 (MODEL_DIR weights not found at $(MODEL_DIR)/dense/exlr8-dense-003.safetensors)"; \
+		add_row "  [SKIP] ctx_v6/test_ctx_v6 (MODEL_DIR weights unavailable)"; \
+	fi; \
+	if [ -f "$(DRAFT_DIR)/model.safetensors" ] && [ -f "$(MODEL_DIR)/dense/exlr8-vocab.safetensors" ]; then \
+		run_step "dspark_tree/test_dspark_tree" ./dspark_tree/test_dspark_tree "$(DRAFT_DIR)/model.safetensors" "$(MODEL_DIR)/dense/exlr8-vocab.safetensors"; \
+	else \
+		echo ""; echo "[SKIP] dspark_tree/test_dspark_tree (DRAFT_DIR or MODEL_DIR vocab weights not found)"; \
+		add_row "  [SKIP] dspark_tree/test_dspark_tree (DRAFT_DIR/MODEL_DIR weights unavailable)"; \
+	fi; \
+	if [ "$(KIMI_PREFILL_V7)" != "0" ]; then \
+		if [ -f "$(MODEL_DIR)/dense/exlr8-dense-001.safetensors" ]; then \
+			run_step "prefill_v7/build/test_prefill_v7" ./prefill_v7/build/test_prefill_v7 "$(MODEL_DIR)"; \
+		else \
+			echo ""; echo "[SKIP] prefill_v7/build/test_prefill_v7 (MODEL_DIR weights not found at $(MODEL_DIR))"; \
+			add_row "  [SKIP] prefill_v7/build/test_prefill_v7 (MODEL_DIR weights unavailable)"; \
+		fi; \
+	else \
+		echo ""; echo "[SKIP] prefill_v7/build/test_prefill_v7 (KIMI_PREFILL_V7=0)"; \
+		add_row "  [SKIP] prefill_v7/build/test_prefill_v7 (KIMI_PREFILL_V7=0)"; \
+	fi; \
+	run_step "front (cargo test --locked)" bash -c 'cd front && cargo test --locked'; \
+	echo ""; echo "=== Unit Test Summary ==="; printf "%b" "$${SUMMARY}"
+
+check:
+	$(CHECK_CMD)
+
+test: test-unit
+	@if curl -fsS --max-time 3 "$(KIMI_TEST_URL)/health" >/dev/null 2>&1; then \
+		echo ""; echo "=== Live cluster detected at $(KIMI_TEST_URL) — running Tier-2 invariants (make check) ==="; \
+		$(CHECK_CMD); \
+	elif [ "$(REQUIRE_REGRESSION)" = "1" ]; then \
+		echo "[FAIL] REQUIRE_REGRESSION=1 set, but $(KIMI_TEST_URL)/health is unreachable." >&2; \
+		exit 1; \
+	else \
+		echo ""; echo "[INFO] No live cluster reachable at $(KIMI_TEST_URL)/health — skipping Tier-2 check (set REQUIRE_REGRESSION=1 to fail closed)."; \
+	fi
+
+gate:
+	KIMI_TEST_URL="$(KIMI_TEST_URL)" SPEEDBENCH_DIR="$(SPEEDBENCH_DIR)" bash scripts/run_gate.sh
 
 clean:
 	rm -rf build src/*.o
