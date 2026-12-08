@@ -1,5 +1,6 @@
 // sam_grace.cpp — Grace L3 Suffix-Automaton (SAM), Bypass, Tail-Stitching & Hybrid Copy-Tree Fusion
 #include "sam_grace.hpp"
+#include "skeleton_sam.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -322,6 +323,7 @@ struct SamGraceCtx {
     SamGraceConfig cfg{};
     kimi::spec_boost::CompactSam session;
     kimi::spec_boost::CompactSam corpus;
+    kimi::spec_boost::SkeletonSam skeleton;  // Identifier-agnostic session copy index
     float ema_sam_acc = 0.75f;  // Online empirical acceptance EMA of SAM proposals
     uint64_t total_sam_proposed = 0ull;
     uint64_t total_sam_accepted = 0ull;
@@ -329,7 +331,8 @@ struct SamGraceCtx {
     explicit SamGraceCtx(const SamGraceConfig& c)
         : cfg(c),
           session(c.max_tokens),
-          corpus(c.max_tokens) {}
+          corpus(c.max_tokens),
+          skeleton(std::min<uint32_t>(c.max_tokens, 8192u)) {}
 };
 
 namespace {
@@ -509,6 +512,7 @@ KimiFastStatus sam_grace_init(const SamGraceConfig* cfg, SamGraceCtx** out_ctx) 
 void sam_grace_reset_session(SamGraceCtx* ctx) {
     if (!ctx) return;
     ctx->session.reset();
+    ctx->skeleton.reset();
     ctx->ema_sam_acc = 0.75f;
     ctx->total_sam_proposed = 0ull;
     ctx->total_sam_accepted = 0ull;
@@ -521,6 +525,7 @@ void sam_grace_free(SamGraceCtx* ctx) {
 KimiFastStatus sam_grace_ingest_session(SamGraceCtx* ctx, const uint32_t* tokens, uint32_t count) {
     if (!ctx || (!tokens && count > 0u)) return KIMI_FAST_ERR_INVALID_ARG;
     ctx->session.append_batch(tokens, count);
+    ctx->skeleton.append_batch(tokens, count);
     return KIMI_FAST_OK;
 }
 
@@ -754,6 +759,19 @@ KimiFastStatus sam_grace_fuse_tree(const SamGraceCtx* ctx,
                                  : std::max(0.30f, br.prob * std::pow(0.94f, float(k)));
                     parent = find_or_add_pool(pool, parent, br.tokens[k], step_p, 1u);
                 }
+            }
+        }
+        // 2b) Skeleton branch: structural match under identifier renaming that is longer than the
+        //     exact suffix match (e.g. a repeated function/JSON shape with new local names).
+        kimi::spec_boost::SkeletonHit sk{};
+        if (ctx->skeleton.query(root_buf, root_qlen, sk) && sk.window > qr.best_match_len) {
+            best_match_len = std::max(best_match_len, sk.window);
+            const float base_p = std::min(ctx->cfg.sam_prior_scale, sk.prob);
+            int32_t parent = 0;
+            const uint32_t max_d = std::min(sk.chain_len, B - 1u);
+            for (uint32_t k = 0u; k < max_d; ++k) {
+                const float step_p = (k == 0u) ? base_p : std::max(0.30f, base_p * std::pow(0.94f, float(k)));
+                parent = find_or_add_pool(pool, parent, sk.tokens[k], step_p, 1u);
             }
         }
     }

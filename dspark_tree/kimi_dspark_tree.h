@@ -186,6 +186,9 @@ typedef struct DSparkBatchSeqReq {
     uint32_t tap_start_pos;                      // Absolute pos of first pending tap
     uint32_t kv_min_pos;                         // Sliding-window lower bound (prefix-cache/reset safe)
     const __nv_bfloat16* d_taps[DSPARK_NUM_TAPS];// 5 device pointers, each [n_pending_taps, 7168] BF16
+    float    temperature;                        // Sequence sampling temperature (0 = greedy drafting)
+    uint32_t reserved0;
+    uint64_t seed;                               // Sequence Philox seed (coupled Gumbel-Max drafting)
 } DSparkBatchSeqReq;
 
 typedef struct DSparkStepTiming {

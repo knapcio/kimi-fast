@@ -775,6 +775,7 @@ struct KimiEngine {
         return upload_step_state_on(s, stream_main);
     }
 
+    // Called on every C=1 session start / prefix switch.
     void reset_dspark_ctx() {
         if (dspark_ctx) dspark_tree_reset(dspark_ctx);
         pending_dspark_taps = 0u;

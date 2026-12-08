@@ -3052,6 +3052,21 @@ KimiFastStatus KimiEngine::run_dynamic_ctx_v6_sharded_pass(uint32_t sid, const K
 
 namespace {
 
+// Hard row cap on a drafted tree: the tree reaching the scheduler is the longest topologically
+// valid prefix of at most `rows` nodes (parents precede children, so a prefix stays ancestor-closed).
+void clamp_tree_rows(DSparkDraftTree& t, uint32_t rows) {
+    uint32_t n = std::min<uint32_t>(std::min<uint32_t>(t.num_nodes, rows), DSPARK_MAX_TREE_NODES);
+    if (n > 0u && t.parents[0] != -1) n = 0u;
+    for (uint32_t k = 1u; k < n; k++) {
+        if (t.parents[k] < 0 || uint32_t(t.parents[k]) >= k) { n = k; break; }
+    }
+    if (n == t.num_nodes) return;
+    t.num_nodes = n;
+    float expected = 0.0f;
+    for (uint32_t k = 1u; k < n; k++) expected += t.path_prob[k];
+    t.expected_accepted = expected;
+}
+
 struct BatchDraftInputs {
     uint32_t seq_tree_nodes[SCHED_MAX_SEQS] = {};
     const int32_t*  seq_parents_ptrs[SCHED_MAX_SEQS] = {};
@@ -3289,6 +3304,7 @@ struct BatchStep {
 
                 DSparkBatchSeqReq dreqs[DSPARK_MULTI_MAX_SLOTS] = {};
                 uint32_t req_sids[DSPARK_MULTI_MAX_SLOTS] = {};
+                uint32_t req_rows[DSPARK_MULTI_MAX_SLOTS] = {};
                 for (uint32_t e = 0u; e < n_dec; e++) {
                     if (k_alloc[e] < 2u) continue;
                     uint32_t sid = candidates[e].seq_id;
@@ -3304,11 +3320,14 @@ struct BatchStep {
                     rq.n_pending_taps = m.dspark_pending_n;
                     rq.tap_start_pos  = m.dspark_pending_pos;
                     rq.kv_min_pos     = m.dspark_kv_min_pos;
+                    rq.temperature    = m.temp;  // T > 0: coupled Gumbel-Max drafting
+                    rq.seed           = m.seed;
                     for (uint32_t ti = 0u; ti < DSPARK_NUM_TAPS; ti++) {
                         rq.d_taps[ti] = engine.batch_arena.dspark_acc_taps +
                             ((uint64_t(m.dspark_slot) * DSPARK_NUM_TAPS + ti) * DSPARK_MULTI_MAX_TAPS_PER_SLOT) * KIMI_HIDDEN;
                     }
                     req_sids[num_spec_reqs] = sid;
+                    req_rows[num_spec_reqs] = k_alloc[e];
                     num_spec_reqs++;
                 }
 
@@ -3331,6 +3350,7 @@ struct BatchStep {
                         uint32_t sid = req_sids[q];
                         auto& m = engine.batch_seqs[sid];
                         m.dspark_pending_n = 0u;
+                        clamp_tree_rows(batch_trees[q], req_rows[q]);
                         if (batch_trees[q].num_nodes >= 2u) {
                             seq_tree_idx[sid]     = int32_t(q);
                             inputs.seq_tree_nodes[sid]   = batch_trees[q].num_nodes;

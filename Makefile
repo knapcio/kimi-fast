@@ -70,10 +70,10 @@ all: build/libkimi_fast.so build/bench_layer1 build/test_gumbel_golden build/tes
 build:
 	mkdir -p build
 
-$(DSPARK_LIB): dspark_tree/kimi_dspark_tree.h dspark_tree/dspark_kernels.cuh dspark_tree/dspark_kernels.cu dspark_tree/dspark_tree_builder.cpp include/kimi_fast.h include/kimi_loader.h
+$(DSPARK_LIB): dspark_tree/kimi_dspark_tree.h dspark_tree/dspark_kernels.cuh dspark_tree/dspark_kernels.cu dspark_tree/dspark_tree_builder.cpp dspark_tree/dspark_verify_host.cpp include/kimi_fast.h include/kimi_loader.h
 	$(MAKE) -C dspark_tree CUDA_HOME="$(CUDA_HOME)" NVCC="$(NVCC)" libdspark_tree.a
 
-$(SPEC_BOOST_LIB): spec_boost_v7/kimi_spec_boost_v7.h spec_boost_v7/sam_grace.hpp spec_boost_v7/sam_grace.cpp spec_boost_v7/dspark_online_ttt.cuh spec_boost_v7/dspark_online_ttt.cu include/kimi_fast.h dspark_tree/kimi_dspark_tree.h
+$(SPEC_BOOST_LIB): spec_boost_v7/kimi_spec_boost_v7.h spec_boost_v7/sam_grace.hpp spec_boost_v7/sam_grace.cpp spec_boost_v7/skeleton_sam.hpp spec_boost_v7/skeleton_sam.cpp spec_boost_v7/draft_rls.cpp spec_boost_v7/spec_coupled.cpp spec_boost_v7/dspark_online_ttt.cuh spec_boost_v7/dspark_online_ttt.cu include/kimi_fast.h dspark_tree/kimi_dspark_tree.h
 	$(MAKE) -C spec_boost_v7 CUDA_HOME="$(CUDA_HOME)" NVCC="$(NVCC)" libkimi_spec_boost_v7.a
 
 $(V5K_LIB): kernels_v5/kda_mla_v5.cu kernels_v5/moe_prefill_full.cu
@@ -143,7 +143,8 @@ CHECK_CMD = python3 scripts/check_invariants.py \
 
 test-unit-build: build/test_gumbel_golden build/test_kda_ares_parity
 	$(MAKE) -C comm_v5 CUDA_HOME="$(CUDA_HOME)" check-c17
-	$(MAKE) -C spec_boost_v7 CUDA_HOME="$(CUDA_HOME)" NVCC="$(NVCC)" test_spec_boost_v7
+	$(MAKE) -C spec_boost_v7 CUDA_HOME="$(CUDA_HOME)" NVCC="$(NVCC)" test_spec_boost_v7 test_wave_l2_host
+	$(MAKE) -C dspark_tree CUDA_HOME="$(CUDA_HOME)" NVCC="$(NVCC)" test_coupled_gumbel_gpu
 	$(MAKE) -C sched_v7 CUDA_HOME="$(CUDA_HOME)" NVCC="$(NVCC)" CUDA_INC="$(CUDA_INC)" CUDA_LIB="$(CUDA_LIB)" test_sched_v7
 	$(MAKE) -C nvme_cache_v8 test_nvme_cache
 	$(MAKE) -C ctx_v6 CUDA_HOME="$(CUDA_HOME)" NVCC="$(NVCC)" CUDA_LIB="$(CUDA_LIB)" test_ctx_v6
@@ -173,6 +174,8 @@ test-unit: test-unit-build
 	run_step "build/test_gumbel_golden" ./build/test_gumbel_golden; \
 	run_step "build/test_kda_ares_parity" ./build/test_kda_ares_parity; \
 	run_step "spec_boost_v7/test_spec_boost_v7" env KIMI_DSPARK_DIR="$(DRAFT_DIR)" ./spec_boost_v7/test_spec_boost_v7; \
+	run_step "spec_boost_v7/test_wave_l2_host" ./spec_boost_v7/test_wave_l2_host; \
+	run_step "dspark_tree/test_coupled_gumbel_gpu" ./dspark_tree/test_coupled_gumbel_gpu; \
 	run_step "sched_v7/test_sched_v7" ./sched_v7/test_sched_v7 $(if $(filter 1,$(REQUIRE_TAIL_PAGES)),--require-tail-pages,); \
 	run_step "nvme_cache_v8/test_nvme_cache" ./nvme_cache_v8/test_nvme_cache; \
 	if [ -f "$(MODEL_DIR)/dense/exlr8-dense-003.safetensors" ]; then \

@@ -37,6 +37,16 @@ jobs:
           rustc --version
           cargo test --locked
 
+  host-spec-tests:
+    name: Host-only Lossless Draft Booster Tests (no CUDA)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Build and run spec_boost_v7 host tests (CUDA header stand-ins)
+        run: make -C spec_boost_v7 test_host HOST_STUBS=1
+
   code-guards:
     name: Static Code-Health & Env-Var Guards
     runs-on: ubuntu-latest

@@ -1980,6 +1980,84 @@ void dspark_build_spectree_gpu_batched_kernel(
         out_trees + q);
 }
 
+// ============================================================================
+// 17. Coupled Gumbel-Max Shortlist Perturbation (T > 0 drafting, draft-only => lossless)
+//     Philox4x32-10 counter layout is identical to the target sampler
+//     (ctr = {id, pos_lo, pos_hi, 0}, key = {seed_lo, seed_hi}, 52-bit uniform).
+// ============================================================================
+__device__ __forceinline__ double coupled_philox_gumbel(uint32_t seed_lo, uint32_t seed_hi,
+                                                        uint64_t pos, uint32_t id)
+{
+    uint32_t c0 = id, c1 = uint32_t(pos), c2 = uint32_t(pos >> 32u), c3 = 0u;
+    uint32_t k0 = seed_lo, k1 = seed_hi;
+#pragma unroll
+    for (int r = 0; r < 10; r++) {
+        const uint64_t p0 = uint64_t(0xD2511F53u) * uint64_t(c0);
+        const uint64_t p1 = uint64_t(0xCD9E8D57u) * uint64_t(c2);
+        const uint32_t n0 = uint32_t(p1 >> 32u) ^ c1 ^ k0;
+        const uint32_t n1 = uint32_t(p1);
+        const uint32_t n2 = uint32_t(p0 >> 32u) ^ c3 ^ k1;
+        const uint32_t n3 = uint32_t(p0);
+        c0 = n0; c1 = n1; c2 = n2; c3 = n3;
+        k0 += 0x9E3779B9u;
+        k1 += 0xBB67AE85u;
+    }
+    const uint64_t bits = (uint64_t(c0) << 20u) ^ (uint64_t(c1) >> 12u);
+    const double u = (double(bits & ((1ull << 52u) - 1ull)) + 0.5) * (1.0 / double(1ull << 52u));
+    return -log(-log(u));
+}
+
+__device__ __forceinline__ void coupled_gumbel_perturb_row(
+    float temp, uint32_t seed_lo, uint32_t seed_hi, uint64_t pos,
+    const uint32_t* __restrict__ ids, float* __restrict__ vals)
+{
+    for (uint32_t k = threadIdx.x; k < DSPARK_SHORTLIST_K; k += blockDim.x) {
+        const uint32_t id = ids[k];
+        const float v = vals[k];
+        if (id >= DSPARK_VOCAB || !(v > -1e30f)) continue;
+        const double g = coupled_philox_gumbel(seed_lo, seed_hi, pos, id);
+        vals[k] = v + float(double(temp) * g);
+    }
+}
+
+__global__ __launch_bounds__(256, 4)
+void dspark_coupled_gumbel_shortlist_kernel(
+    GpuTreeBuildParams params,
+    const uint32_t* __restrict__ shortlist_ids,
+    float* __restrict__ shortlist_vals)
+{
+    const float temp = params.gumbel_temp;
+    if (!(temp > 0.0f) || !isfinite(temp)) return;
+    const uint32_t blk = (params.block_size > 0u) ? params.block_size : 1u;
+    const uint32_t r   = blockIdx.x;
+    const uint64_t row = uint64_t(params.shortlist_row_offset) + r;
+    const uint64_t pos = uint64_t(params.root_kv_len) + uint64_t(r % blk);
+    coupled_gumbel_perturb_row(temp, params.gumbel_seed_lo, params.gumbel_seed_hi, pos,
+                               shortlist_ids + row * DSPARK_SHORTLIST_K,
+                               shortlist_vals + row * DSPARK_SHORTLIST_K);
+}
+
+__global__ __launch_bounds__(256, 4)
+void dspark_coupled_gumbel_shortlist_batched_kernel(
+    const GpuTreeBuildParams* __restrict__ params_arr,
+    uint32_t num_reqs,
+    const uint32_t* __restrict__ shortlist_ids,
+    float* __restrict__ shortlist_vals)
+{
+    const uint32_t q = blockIdx.x;
+    const uint32_t r = blockIdx.y;
+    if (q >= num_reqs) return;
+    const GpuTreeBuildParams* gp = params_arr + q;
+    const float temp = gp->gumbel_temp;
+    if (!(temp > 0.0f) || !isfinite(temp) || r >= gp->block_size) return;
+    const uint64_t row = uint64_t(gp->shortlist_row_offset) + r;
+    if (row >= DSPARK_MAX_TREE_NODES) return;
+    const uint64_t pos = uint64_t(gp->root_kv_len) + uint64_t(r);
+    coupled_gumbel_perturb_row(temp, gp->gumbel_seed_lo, gp->gumbel_seed_hi, pos,
+                               shortlist_ids + row * DSPARK_SHORTLIST_K,
+                               shortlist_vals + row * DSPARK_SHORTLIST_K);
+}
+
 }  // namespace
 
 // ============================================================================
@@ -2234,6 +2312,25 @@ void launch_dspark_build_spectree_gpu(
 {
     dspark_build_spectree_gpu_kernel<<<1, 1024, 0, stream>>>(
         params, shortlist_ids, shortlist_base, markov_w1, markov_w2, conf_w, base_conf, out_tree_dev);
+}
+
+void launch_dspark_coupled_gumbel_shortlist(
+    const GpuTreeBuildParams& params, uint32_t num_rows,
+    const uint32_t* shortlist_ids, float* shortlist_vals, cudaStream_t stream)
+{
+    if (num_rows == 0u || !(params.gumbel_temp > 0.0f) || !shortlist_ids || !shortlist_vals) return;
+    dspark_coupled_gumbel_shortlist_kernel<<<num_rows, 256, 0, stream>>>(
+        params, shortlist_ids, shortlist_vals);
+}
+
+void launch_dspark_coupled_gumbel_shortlist_batched(
+    const GpuTreeBuildParams* params_arr_dev, uint32_t num_reqs,
+    const uint32_t* shortlist_ids, float* shortlist_vals, cudaStream_t stream)
+{
+    if (num_reqs == 0u || !params_arr_dev || !shortlist_ids || !shortlist_vals) return;
+    dim3 g(num_reqs, DSPARK_BLOCK_SIZE);
+    dspark_coupled_gumbel_shortlist_batched_kernel<<<g, 256, 0, stream>>>(
+        params_arr_dev, num_reqs, shortlist_ids, shortlist_vals);
 }
 
 void launch_dspark_build_spectree_gpu_dev(
