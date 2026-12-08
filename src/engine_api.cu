@@ -367,7 +367,7 @@ struct EngineInit {
     // Node RAM plan from init_scheduler (rank-uniform inputs), consumed by the prefill replica headroom check.
     bool     ram_plan_ok{};
     uint64_t ram_plan_total{};    // planned resident bytes (== ceiling once the KV pool was trimmed to fit)
-    uint64_t ram_plan_lazy{};     // planned bytes still allocated after boot (prefill/batch workspaces, graphs)
+    uint64_t ram_plan_lazy{};     // planned bytes allocated after the replica vote (workspaces, graphs, draft head)
     uint64_t ram_plan_ceiling{};
 
     KimiFastStatus init_streams_and_buffers() {
@@ -736,7 +736,7 @@ struct EngineInit {
                 const uint64_t NODE_RAM_CEILING = ceiling_gib << 30;
                 ram_plan_ok      = true;
                 ram_plan_total   = std::min<uint64_t>(est_total, NODE_RAM_CEILING);
-                ram_plan_lazy    = est_graphs + est_pf_v7 + est_pf_ws + est_batch;
+                ram_plan_lazy    = est_graphs + est_pf_v7 + est_pf_ws + est_batch + draft_growth;
                 ram_plan_ceiling = NODE_RAM_CEILING;
                 if (est_total > NODE_RAM_CEILING) {
                     const uint64_t base_fixed = est_weights + draft_growth + est_graphs + est_pf_v7 + est_pf_ws +
