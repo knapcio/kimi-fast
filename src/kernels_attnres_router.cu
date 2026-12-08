@@ -335,11 +335,14 @@ void kimi_attn_res_norm_kernel(
 // through distributed shared memory and combined in the reference lane order, so outputs are
 // bit-identical while M = 6 decode occupies 42 SMs instead of 6. Candidates are loaded once
 // into registers (the reference kernel re-reads them for the mix pass).
+// Auto selection is capped at 6 launched rows: 6 x 7 = 42 CTAs is one wave on the 48-SM GB10.
+// At M = 16 the 112-CTA grid needs 3 waves and measured 11.20 us vs 6.59 us for the legacy
+// kernel, so M >= 7 keeps the 448-thread kernel.
 // ============================================================================
 static constexpr uint32_t AR_CL_CTAS     = 7u;
 static constexpr uint32_t AR_CL_THREADS  = AR_THREADS / AR_CL_CTAS;  // 64
 static constexpr uint32_t AR_CL_WARPS    = AR_CL_THREADS / 32u;      // 2
-static constexpr uint32_t AR_CL_MAX_ROWS = 64u;
+static constexpr uint32_t AR_CL_MAX_ROWS = 6u;                       // 42 CTAs, one wave on 48 SMs
 static_assert(AR_CL_CTAS * AR_CL_THREADS == AR_THREADS && AR_CL_CTAS * AR_CL_WARPS == AR_WARPS,
               "cluster must cover exactly the 14 reference warps");
 
@@ -605,13 +608,28 @@ static cudaError_t ar_cluster_supported(const cudaLaunchConfig_t& cfg, bool& sup
     return cudaSuccess;
 }
 
+// First launch error on this host thread since the last attn_res_take_launch_error(). Callers
+// that cannot propagate the per-launch result check it at their capture or step boundary.
+static thread_local cudaError_t ar_first_error = cudaSuccess;
+
+static cudaError_t ar_latch(cudaError_t err) {
+    if (err != cudaSuccess && ar_first_error == cudaSuccess) ar_first_error = err;
+    return err;
+}
+
+cudaError_t attn_res_take_launch_error() {
+    const cudaError_t err = ar_first_error;
+    ar_first_error = cudaSuccess;
+    return err;
+}
+
 bool attn_res_cluster_active() {
     cudaLaunchAttribute attr = ar_cluster_attr();
     bool supported = false;
     return ar_cluster_supported(ar_cluster_config(1u, nullptr, attr), supported) == cudaSuccess && supported;
 }
 
-cudaError_t launch_attn_res_norm(
+static cudaError_t ar_launch(
     const AttnResPtrs& ptrs,
     const __nv_bfloat16* res_norm,
     const __nv_bfloat16* res_proj,
@@ -648,6 +666,23 @@ cudaError_t launch_attn_res_norm(
         ptrs.num_cands, res_norm, res_proj, out_norm,
         out_bf16, out_fp8, out_fp8_scales, d_state, explicit_m);
     return cudaPeekAtLastError();
+}
+
+cudaError_t launch_attn_res_norm(
+    const AttnResPtrs& ptrs,
+    const __nv_bfloat16* res_norm,
+    const __nv_bfloat16* res_proj,
+    const __nv_bfloat16* out_norm,
+    __nv_bfloat16* out_bf16,
+    uint8_t* out_fp8,
+    uint8_t* out_fp8_scales,
+    const KimiStepState* d_state,
+    uint32_t explicit_m,
+    cudaStream_t stream,
+    AttnResImpl impl)
+{
+    return ar_latch(ar_launch(ptrs, res_norm, res_proj, out_norm, out_bf16, out_fp8, out_fp8_scales,
+                              d_state, explicit_m, stream, impl));
 }
 
 // ============================================================================

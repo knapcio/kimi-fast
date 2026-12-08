@@ -1759,8 +1759,10 @@ struct ShardedPrefillStep {
             AttnResPtrs ap_attn{};
             ap_attn.num_cands = bank_cnt + 1u;
             for (uint32_t b = 0u; b < ap_attn.num_cands; b++) ap_attn.cands[b] = pf.bank[b];
-            launch_attn_res_norm(ap_attn, L.attn_res_norm, L.attn_res_proj, L.input_ln,
-                                 pf.norm_bf16, pf.norm_fp8, pf.norm_sc, nullptr, M, st);
+            if (launch_attn_res_norm(ap_attn, L.attn_res_norm, L.attn_res_proj, L.input_ln,
+                                     pf.norm_bf16, pf.norm_fp8, pf.norm_sc, nullptr, M, st) != cudaSuccess) {
+                return KIMI_FAST_ERR_CUDA;
+            }
             if (writes && bank_cnt < KIMI_MAX_BANK) {
                 bank_cnt++;
                 cudaMemsetAsync(pf.bank[bank_cnt], 0, uint64_t(M) * KIMI_HIDDEN * 2ull, st);
@@ -1778,8 +1780,10 @@ struct ShardedPrefillStep {
             AttnResPtrs ap_mlp{};
             ap_mlp.num_cands = bank_cnt + 1u;
             for (uint32_t b = 0u; b < ap_mlp.num_cands; b++) ap_mlp.cands[b] = pf.bank[b];
-            launch_attn_res_norm(ap_mlp, L.mlp_res_norm, L.mlp_res_proj, L.post_attn_ln,
-                                 pf.norm_bf16, pf.norm_fp8, pf.norm_sc, nullptr, M, st);
+            if (launch_attn_res_norm(ap_mlp, L.mlp_res_norm, L.mlp_res_proj, L.post_attn_ln,
+                                     pf.norm_bf16, pf.norm_fp8, pf.norm_sc, nullptr, M, st) != cudaSuccess) {
+                return KIMI_FAST_ERR_CUDA;
+            }
 
             if (L.is_dense_ffn) {
                 if (!launch_mxfp8_prefill_gemm(pf.norm_fp8, pf.norm_sc, L.w_dense_gate, L.s_dense_gate, pf.dense_gate, M, 5632u, KIMI_HIDDEN, st, engine.weights_v7_repacked) ||
@@ -1917,8 +1921,10 @@ struct ShardedPrefillStep {
             AttnResPtrs ap_out{};
             ap_out.num_cands = bank_cnt + 1u;
             for (uint32_t b = 0u; b < ap_out.num_cands; b++) ap_out.cands[b] = engine.attn_bank[b];
-            launch_attn_res_norm(ap_out, engine.out_res_norm, engine.out_res_proj, engine.final_norm,
-                                 engine.norm_bf16, engine.norm_fp8, engine.norm_sc, nullptr, 1u, st);
+            if (launch_attn_res_norm(ap_out, engine.out_res_norm, engine.out_res_proj, engine.final_norm,
+                                     engine.norm_bf16, engine.norm_fp8, engine.norm_sc, nullptr, 1u, st) != cudaSuccess) {
+                return KIMI_FAST_ERR_CUDA;
+            }
             Fp8Seg lm_seg = {engine.w_lm_head, engine.s_lm_head, engine.logits_local, engine.vocab_count};
             launch_mxfp8_gemv_multi(engine.norm_fp8, engine.norm_sc, &lm_seg, 1u, KIMI_HIDDEN, nullptr, 1u, nullptr, st);
             if (engine.sampling_temp > 0.0f) {

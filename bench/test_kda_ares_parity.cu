@@ -1,7 +1,8 @@
 // bench/test_kda_ares_parity.cu — Wave K-2a bit-exact parity + graph timing.
 //   1. 48-CTA Tree-DFS KDA with fused o_norm (KdaTreeImpl::Dfs48 / Dfs48Replay) against the
 //      pre-K-2a 64-CTA per-path kernel + separate o_norm launch (KdaTreeImpl::Paths64).
-//   2. 7-CTA cluster AttnRes (AttnResImpl::Auto) against the 448-thread kernel (Legacy).
+//   2. 7-CTA cluster AttnRes (AttnResImpl::Auto) against the 448-thread kernel (Legacy). Auto
+//      selects the cluster only for <= 6 launched rows (42 CTAs, one wave on 48 SMs).
 // Every comparison is byte-for-byte (0 ULP). Needs one GPU; no model weights.
 #include <cstdint>
 #include <cstdio>
@@ -279,6 +280,9 @@ bool test_kda_parity(cudaStream_t st) {
 // ------------------------------------------------------------------------------------------
 constexpr uint32_t AR_ROWS = 64u;
 
+// Launched rows (explicit_m) for d_state decode graphs, matching the engine's max_m buckets.
+uint32_t decode_bucket(uint32_t m) { return (m <= 4u) ? 4u : (m <= 6u) ? 6u : (m <= 8u) ? 8u : R; }
+
 struct AresInputs {
     Dev<uint16_t> bank, res_norm, res_proj, out_norm;
     void init(uint64_t seed, cudaStream_t st) {
@@ -323,7 +327,7 @@ bool test_ares_parity(cudaStream_t st) {
     got.alloc();
     KimiStepState* d_state = nullptr;
     CK(cudaMalloc(&d_state, sizeof(KimiStepState)));
-    const uint32_t rows[] = {1u, 2u, 6u, 16u, 33u, 64u};
+    const uint32_t rows[] = {1u, 2u, 6u, 7u, 16u, 33u, 64u};  // 6 | 7 is the cluster cap boundary
     uint32_t cases = 0;
     for (uint32_t n = 1; n <= KIMI_MAX_BANK + 1u; n++) {
         for (uint32_t m : rows) {
@@ -336,7 +340,7 @@ bool test_ares_parity(cudaStream_t st) {
                     CK(cudaMemcpyAsync(d_state, &hs, sizeof(hs), cudaMemcpyHostToDevice, st));
                 }
                 const KimiStepState* ds = use_state ? d_state : nullptr;
-                const uint32_t em = use_state ? R : m;
+                const uint32_t em = use_state ? decode_bucket(m) : m;
                 ref.poison(st);
                 got.poison(st);
                 launch_ares(in, ref, n, fp8, ds, em, AttnResImpl::Legacy, st);
@@ -357,7 +361,7 @@ bool test_ares_parity(cudaStream_t st) {
         }
     }
     cudaFree(d_state);
-    std::printf("  [PASS] Auto AttnRes 0-ULP vs 448-thread kernel: %u cases (n=1..9, M=1..64)\n", cases);
+    std::printf("  [PASS] Auto AttnRes 0-ULP vs 448-thread kernel: %u cases (n=1..9, M=1..64, cluster M<=6)\n", cases);
     return true;
 }
 
@@ -419,8 +423,9 @@ void time_kernels(cudaStream_t st) {
         CK(cudaMemcpyAsync(d_state, &hs, sizeof(hs), cudaMemcpyHostToDevice, st));
         float old_sum = 0.0f, new_sum = 0.0f;
         for (uint32_t n = 1; n <= KIMI_MAX_BANK + 1u; n++) {
-            old_sum += graph_us(st, [&] { launch_ares(ain, ao, n, true, d_state, R, AttnResImpl::Legacy, st); });
-            new_sum += graph_us(st, [&] { launch_ares(ain, ao, n, true, d_state, R, AttnResImpl::Auto, st); });
+            const uint32_t em = decode_bucket(m);
+            old_sum += graph_us(st, [&] { launch_ares(ain, ao, n, true, d_state, em, AttnResImpl::Legacy, st); });
+            new_sum += graph_us(st, [&] { launch_ares(ain, ao, n, true, d_state, em, AttnResImpl::Auto, st); });
         }
         const float per_old = old_sum / 9.0f, per_new = new_sum / 9.0f;
         std::printf("  [TIME] AttnRes M=%2u (mean n=1..9): legacy %6.2f us | auto %6.2f us | x186 launches = %+.3f ms/step\n",

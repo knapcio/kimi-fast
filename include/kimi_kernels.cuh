@@ -19,8 +19,9 @@ struct AttnResPtrs {
     uint32_t num_cands;                             // 1..9
 };
 
-// Auto: rows <= 64 use the 7-CTA thread-block-cluster kernel (one row spread over 7 SMs),
-// larger M the persistent 448-thread kernel. Legacy forces the latter (parity tests).
+// Auto: launched rows <= 6 (explicit_m, or KIMI_MAX_DECODE_M when explicit_m == 0) use the
+// 7-CTA thread-block-cluster kernel (one row spread over 7 SMs, 42 CTAs = one wave on 48 SMs);
+// larger M uses the 448-thread kernel. Legacy forces the latter (parity tests).
 // Both produce bit-identical outputs.
 enum class AttnResImpl : uint32_t { Auto = 0u, Legacy = 1u };
 
@@ -37,8 +38,13 @@ cudaError_t launch_attn_res_norm(
     cudaStream_t stream,
     AttnResImpl impl = AttnResImpl::Auto);
 
-// True when this device accepts the 7-CTA cluster launch used by AttnResImpl::Auto.
+// True when this device accepts the 7-CTA cluster launch used by AttnResImpl::Auto
+// (selected only when the launched row count is <= 6: one 42-CTA wave on 48 SMs).
 bool attn_res_cluster_active();
+
+// Returns and clears the first launch_attn_res_norm error on this host thread. Capture and
+// step boundaries call it to fail closed when a recorder could not propagate the error.
+cudaError_t attn_res_take_launch_error();
 
 // ============================================================================
 // 2. Fused BF16 Router GEMV + Sigmoid + Bias + Top-16 + Unit-Sum
