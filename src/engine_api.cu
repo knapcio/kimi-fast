@@ -69,6 +69,7 @@ KimiEngine::~KimiEngine() {
     }
     if (stream_side) cudaStreamDestroy(stream_side);
     if (stream_main) cudaStreamDestroy(stream_main);
+    dspark.free();
     if (pack_v6_handle) {
         // Clear non-owning pointer aliases before freeing pack_v6 VMM slabs!
         for (auto& L : layers) L.moe_tp6_buf.ptr = nullptr;
@@ -76,7 +77,6 @@ KimiEngine::~KimiEngine() {
         free_pack_v6_bridge(pack_v6_handle);
         pack_v6_handle = nullptr;
     } else {
-        dspark.free();
         lm_head_buf.free();
         embed_buf.free();
         for (auto& L : layers) {
