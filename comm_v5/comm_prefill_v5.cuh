@@ -1,0 +1,77 @@
+// comm_prefill_v5.cuh - Lossless prefill wire-cut collectives for comm_v5
+//   1. Up-only A2A wait with a row-local FP32 shared residual (shared FFN reduced on the row owner).
+//   2. DSA query-owner Top-K merge: (score, pos) scatter to row owners, then position-only gather.
+// Both preserve the exact rank 0..ranks-1 FP32 fold / merge order of the baseline collectives.
+#ifndef KIMI_COMM_PREFILL_V5_CUH
+#define KIMI_COMM_PREFILL_V5_CUH
+
+#include "kimi_comm_v5.h"
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+// Sequence-parallel up-only BF16 A2A wait + row-local FP32 shared residual add.
+// Pairs with kimi_comm_v5_prefill_sp_up_a2a_send(..., owner_shared_f32_opt = NULL, ...), so the wire
+// carries 2 B/col instead of 6 B/col. Each element is bf16_rn((f32(prefix) + f32(up)) + shared), the
+// same FP32 order as the 6 B/col path. `row_shared_f32_opt` is [owner_rows(rank, total_rows),
+// col_desc->total_cols] FP32 (the full-width row-owner reduce output). It may be NULL when the layer
+// has no shared contribution or this rank owns no rows.
+void kimi_comm_v5_prefill_sp_up_a2a_add_local_shared_wait(
+    const CommV5DevMem* mem,
+    const CommV5ColSliceDesc* col_desc,
+    comm_v5_bf16_t* dst_prefix_sp,
+    const float* row_shared_f32_opt,
+    uint32_t total_rows,
+    uint32_t slice_off,
+    uint32_t slice_cap,
+    uint32_t prefill_slot,
+    cudaStream_t stream);
+
+// DSA owner merge phase A (send): packs local (score_f32, pos_u32) pairs [chunk_rows, keep_k]
+// (8 B/entry) into per-row-owner slices (kimi_comm_v5_owner_row_begin/count) and publishes a scatter.
+void kimi_comm_v5_prefill_dsa_owner_scatter_send(
+    const CommV5DevMem* mem,
+    const float* local_scores,
+    const uint32_t* local_pos,
+    uint32_t chunk_rows,
+    uint32_t keep_k,
+    uint32_t prefill_slot,
+    cudaStream_t stream);
+
+// DSA owner merge phase A (wait): waits for every peer slice and writes rank-major
+// [ranks, my_rows, keep_k] packed {float score, uint32_t pos} pairs into `out_rank_pairs`
+// (nullable iff this rank owns no rows of the chunk).
+void kimi_comm_v5_prefill_dsa_owner_scatter_wait(
+    const CommV5DevMem* mem,
+    void* out_rank_pairs,
+    uint32_t chunk_rows,
+    uint32_t keep_k,
+    uint32_t prefill_slot,
+    cudaStream_t stream);
+
+// DSA owner merge phase C (send): broadcasts only the merged uint32_t positions
+// [owner_rows(rank, chunk_rows), keep_k] (4 B/entry). `owner_pos` is nullable iff my_rows == 0.
+void kimi_comm_v5_prefill_dsa_pos_gather_send(
+    const CommV5DevMem* mem,
+    const uint32_t* owner_pos,
+    uint32_t chunk_rows,
+    uint32_t keep_k,
+    uint32_t prefill_slot,
+    cudaStream_t stream);
+
+// DSA owner merge phase C (wait): assembles the identical [chunk_rows, keep_k] uint32_t positions
+// on every rank.
+void kimi_comm_v5_prefill_dsa_pos_gather_wait(
+    const CommV5DevMem* mem,
+    uint32_t* out_global_pos,
+    uint32_t chunk_rows,
+    uint32_t keep_k,
+    uint32_t prefill_slot,
+    cudaStream_t stream);
+
+#ifdef __cplusplus
+}  // extern "C"
+#endif
+
+#endif  // KIMI_COMM_PREFILL_V5_CUH

@@ -1,6 +1,7 @@
 // kimi_prefill_v7_bridge.cu — Complete High-Throughput M <= 4096 Prefill Engine Bridge
 #include "kimi_prefill_v7_bridge.h"
 #include "../include/kimi_comm_v5_ext.h"
+#include "../comm_v5/comm_prefill_v5.cuh"
 #include "../comm_v5/comm_ptx_v5.cuh"
 
 #include <algorithm>
@@ -1457,11 +1458,16 @@ static_assert(COMM_V5_PREFILL_SLOTS >= 2u && COMM_V5_PREFILL_SLOTS <= 31u &&
 constexpr uint32_t PF_SLOT_MASK = COMM_V5_PREFILL_SLOTS - 1u;
 constexpr uint32_t PF_W_MAX     = COMM_V5_PREFILL_SLOTS - 1u;  // always keeps >= 1 clean slot!
 constexpr size_t ABS_ROW_BYTES = 16ull * 512ull * sizeof(__nv_bfloat16);
+static_assert(offsetof(kimi_v7::DsaScorePosV7, score) == 0u &&
+              offsetof(kimi_v7::DsaScorePosV7, pos) == 4u &&
+              sizeof(kimi_v7::DsaScorePosV7) == 8u,
+              "DsaScorePosV7 must match the 8-byte {float score, uint32_t pos} DSA owner-scatter wire ABI");
 
 struct PrefillCollectives {
     PrefillV7Workspace& ws;
     const PrefillV7RunArgs& args;
     uint32_t sp_ranks{};
+    bool dsa_owner_merge = false;  // rank-uniform: Stage-1 DSA merge on query-row owners
     CommV5ColSliceDesc col_desc{};
     uint32_t my_up_cols{};
     uint32_t pf_slot_cur  = 0u;
@@ -1687,6 +1693,79 @@ struct PrefillCollectives {
             ga_live_mask  = 0u;
             pf_slot_cur   = (sl_arr[w - 1u] + 1u) & PF_SLOT_MASK;
             c_idx += w;
+        }
+    }
+
+    // One independent SP row partition of the shared FFN output (full M, or one ping-pong half),
+    // column-sliced so max_owner_rows * slice_cols * 4 B fits a single prefill peer slot.
+    struct SharedRowHalf {
+        const float* src    = nullptr;  // [rows, KIMI_HIDDEN] local FP32 shared partial
+        float*       dst    = nullptr;  // [owner_rows(rank, rows), KIMI_HIDDEN] FP32 (nullptr iff 0 owned rows)
+        uint32_t     rows   = 0u;
+        uint32_t     step_c = 0u;
+        uint32_t     n_sl   = 0u;
+    };
+
+    SharedRowHalf make_shared_row_half(const float* src, float* dst, uint32_t rows, uint32_t my_half_rows) {
+        SharedRowHalf h{};
+        h.src  = src;
+        h.dst  = (my_half_rows > 0u) ? dst : nullptr;
+        h.rows = rows;
+        if (rows == 0u) return h;
+        const uint32_t max_o = kimi_comm_v5_owner_row_count(0u, rows, sp_ranks);
+        uint32_t max_c = args.comm_mem->prefill_peer_bytes / std::max<uint32_t>(1u, max_o * 4u);
+        if (max_c >= 4u) max_c &= ~3u;  // float4-aligned slices whenever the slot allows it
+        if (max_c == 0u) max_c = 1u;
+        const uint32_t n_bal = (KIMI_HIDDEN + max_c - 1u) / max_c;
+        uint32_t step_c = (KIMI_HIDDEN + n_bal - 1u) / n_bal;  // balanced slices
+        if (max_c >= 4u) {
+            step_c = (step_c + 3u) & ~3u;
+            if (step_c > max_c) step_c = max_c;
+        }
+        h.step_c = step_c;
+        h.n_sl   = (KIMI_HIDDEN + step_c - 1u) / step_c;
+        return h;
+    }
+
+    // Shared FFN F32 reduce-scatter straight onto the SP row owners (exact rank 0..ranks-1 FP32 fold, the
+    // same order as comm_shared_col_reduce). All slices of both halves share one PF_W_MAX slot window.
+    void comm_shared_row_rs(const SharedRowHalf* halves, uint32_t n_halves, cudaStream_t cst) {
+        const uint32_t n0     = halves[0].n_sl;
+        const uint32_t n_segs = n0 + ((n_halves > 1u) ? halves[1].n_sl : 0u);
+        auto seg = [&](uint32_t i, uint32_t& c0, uint32_t& sc) -> const SharedRowHalf& {
+            const SharedRowHalf& h = (i < n0) ? halves[0] : halves[1];
+            c0 = ((i < n0) ? i : (i - n0)) * h.step_c;
+            sc = std::min<uint32_t>(h.step_c, KIMI_HIDDEN - c0);
+            return h;
+        };
+        constexpr uint32_t W_SC = PF_W_MAX;
+        uint32_t s_idx = 0u;
+        while (s_idx < n_segs) {
+            uint32_t live_cnt = popcount_slots(sc_live_mask);
+            uint32_t w = std::min<uint32_t>(W_SC, n_segs - s_idx);
+            if (live_cnt + w > PF_W_MAX) {
+                fire_pf_barrier(cst);
+                live_cnt = popcount_slots(sc_live_mask);  // == 1u
+                w = std::min<uint32_t>(PF_W_MAX - live_cnt, n_segs - s_idx);
+            }
+            uint32_t sl_arr[W_SC] = {};
+            (void)collect_clean_slots(sc_live_mask, w, sl_arr);
+            for (uint32_t j = 0u; j < w; j++) {
+                uint32_t c0 = 0u, sc = 0u;
+                const SharedRowHalf& h = seg(s_idx + j, c0, sc);
+                kimi_comm_v5_prefill_row_col_scatter_send_f32(
+                    args.comm_mem, h.src, h.rows, KIMI_HIDDEN, c0, sc, sl_arr[j], cst);
+            }
+            for (uint32_t j = 0u; j < w; j++) {
+                uint32_t c0 = 0u, sc = 0u;
+                const SharedRowHalf& h = seg(s_idx + j, c0, sc);
+                kimi_comm_v5_prefill_row_col_owner_reduce_f32(
+                    args.comm_mem, h.dst, h.rows, KIMI_HIDDEN, c0, sc, sl_arr[j], cst);
+            }
+            sc_live_mask |= mask_of_slots(sl_arr, w);
+            ga_live_mask  = 0u;  // every rank scattered after its prior phase-1 waits
+            pf_slot_cur   = (sl_arr[w - 1u] + 1u) & PF_SLOT_MASK;
+            s_idx += w;
         }
     }
 
@@ -1929,14 +2008,19 @@ struct PrefillCollectives {
         pf_slot_cur  = (sl + 1u) & PF_SLOT_MASK;
     }
 
+    // row_local_shared: owner_sh_f32_opt is this rank's row-owned [rows_owned, KIMI_HIDDEN] FP32 shared
+    // (comm_shared_row_rs) and is added on receive, so only Up crosses the wire (rank-uniform 2 B/col).
+    // Otherwise owner_sh_f32_opt is column-owned and travels with Up (6 B/col).
     void comm_sp_up_a2a_residual(uint32_t rows, const __nv_bfloat16* local_up_bf16,
                                  __nv_bfloat16* dst_prefix_sp,
-                                 const float* owner_sh_f32_opt, cudaStream_t cst) {
+                                 const float* owner_sh_f32_opt, cudaStream_t cst,
+                                 bool row_local_shared = false) {
         uint32_t max_c = 0u;
         for (uint32_t r = 0u; r < args.comm_mem->ranks; r++) {
             if (col_desc.col_cnts[r] > max_c) max_c = col_desc.col_cnts[r];
         }
-        const uint32_t bpc = owner_sh_f32_opt ? 6u : 2u;
+        const bool wire_shared = !row_local_shared && (owner_sh_f32_opt != nullptr);
+        const uint32_t bpc = wire_shared ? 6u : 2u;
         const uint32_t rows_max_o = kimi_comm_v5_owner_row_count(0u, rows, sp_ranks);
         const uint32_t sc_cap     = max_full_chunk_rows(max_c * bpc, rows_max_o);
         constexpr uint32_t W_SC   = PF_W_MAX;
@@ -1954,13 +2038,19 @@ struct PrefillCollectives {
             (void)collect_clean_slots(sc_live_mask, w, sl_arr);
             for (uint32_t j = 0u; j < w; j++) {
                 kimi_comm_v5_prefill_sp_up_a2a_send(
-                    args.comm_mem, &col_desc, local_up_bf16, owner_sh_f32_opt,
+                    args.comm_mem, &col_desc, local_up_bf16, wire_shared ? owner_sh_f32_opt : nullptr,
                     rows, (w_idx + j) * sc_cap, sc_cap, sl_arr[j], cst);
             }
             for (uint32_t j = 0u; j < w; j++) {
-                kimi_comm_v5_prefill_sp_up_a2a_add_wait(
-                    args.comm_mem, &col_desc, dst_prefix_sp, owner_sh_f32_opt ? 1u : 0u,
-                    rows, (w_idx + j) * sc_cap, sc_cap, sl_arr[j], cst);
+                if (row_local_shared) {
+                    kimi_comm_v5_prefill_sp_up_a2a_add_local_shared_wait(
+                        args.comm_mem, &col_desc, dst_prefix_sp, owner_sh_f32_opt,
+                        rows, (w_idx + j) * sc_cap, sc_cap, sl_arr[j], cst);
+                } else {
+                    kimi_comm_v5_prefill_sp_up_a2a_add_wait(
+                        args.comm_mem, &col_desc, dst_prefix_sp, wire_shared ? 1u : 0u,
+                        rows, (w_idx + j) * sc_cap, sc_cap, sl_arr[j], cst);
+                }
             }
             sc_live_mask |= mask_of_slots(sl_arr, w);
             ga_live_mask  = 0u;
@@ -2029,12 +2119,92 @@ struct PrefillCollectives {
         }
     }
 
-    // Stage 1 (>64K..1M): Pipelined ALLGATHER_BULK of local Top-2048 (score_f32, global_pos_u32) + exact 6-rank merge!
+    // Query rows per DSA owner-merge collective (0 = owner merge unusable, fall back to the all-gather).
+    // sh_tmp_dsa holds [ranks, my_r, keep_k] pairs + align256 + [my_r, keep_k] merged positions.
+    uint32_t dsa_owner_chunk_rows(uint32_t qm, uint32_t keep_k) const {
+        const uint32_t rk = args.comm_mem->ranks;
+        if (!dsa_owner_merge || rk < 2u || keep_k == 0u) return 0u;
+        const size_t   sh_dsa_bytes    = size_t(ws.sh_tmp_dsa_cap) * KIMI_IDX_DIM * sizeof(__nv_bfloat16);
+        const uint32_t max_o_by_peer   = args.comm_mem->prefill_peer_bytes / (keep_k * 8u);
+        const size_t   per_o_tmp_bytes = (size_t(rk) * 8ull + 4ull) * size_t(keep_k);
+        const uint32_t max_o_by_tmp    = (sh_dsa_bytes > 256ull)
+            ? static_cast<uint32_t>(std::min<size_t>((sh_dsa_bytes - 256ull) / per_o_tmp_bytes, 0xFFFFu)) : 0u;
+        const uint32_t max_o_cap       = std::min<uint32_t>(max_o_by_peer, max_o_by_tmp);
+        if (max_o_cap == 0u) return 0u;
+        return std::min<uint32_t>(qm, std::min<uint32_t>(0xFFFFu, max_o_cap * rk));
+    }
+
+    // Stage 1 DSA owner merge: A) scatter local (score, pos) rows to their query-row owner (8 B/entry),
+    // B) the owner runs the unchanged rank-ordered merge once, C) gather winning positions (4 B/entry).
+    // Bit-identical to the all-gather + per-rank merge; local_pos may alias out_global_pos.
+    bool comm_dsa_owner_merge(const float* local_scores, const uint32_t* local_pos,
+                              uint32_t qm, uint32_t keep_k, uint32_t chunk_m,
+                              uint32_t* out_global_pos, cudaStream_t cst) {
+        const uint32_t rk        = args.comm_mem->ranks;
+        const uint32_t me        = args.comm_mem->rank;
+        constexpr uint32_t W_MAX = PF_W_MAX;
+        const uint32_t n_chunks  = (qm + chunk_m - 1u) / chunk_m;
+        uint8_t*       tmp_base  = reinterpret_cast<uint8_t*>(ws.sh_tmp_dsa);
+        auto*          pairs_buf = reinterpret_cast<kimi_v7::DsaScorePosV7*>(tmp_base);
+        uint32_t c_idx = 0u;
+        while (c_idx < n_chunks) {
+            const uint32_t want = std::min<uint32_t>(W_MAX, n_chunks - c_idx);
+            uint32_t sl_arr[W_MAX] = {};
+            uint32_t w = collect_clean_slots(sc_live_mask, want, sl_arr);
+            if (w == 0u) {
+                fire_pf_barrier(cst);
+                w = collect_clean_slots(sc_live_mask, want, sl_arr);
+            }
+            // A (send): every send in the window packs its rows before any C wait rewrites out_global_pos.
+            for (uint32_t j = 0u; j < w; j++) {
+                const uint32_t cr0 = (c_idx + j) * chunk_m;
+                const uint32_t crm = std::min<uint32_t>(chunk_m, qm - cr0);
+                kimi_comm_v5_prefill_dsa_owner_scatter_send(
+                    args.comm_mem, local_scores + uint64_t(cr0) * keep_k, local_pos + uint64_t(cr0) * keep_k,
+                    crm, keep_k, sl_arr[j], cst);
+            }
+            // A (wait) -> B (owner merge) -> C (send); zero-row owners still join A and C.
+            for (uint32_t j = 0u; j < w; j++) {
+                const uint32_t cr0  = (c_idx + j) * chunk_m;
+                const uint32_t crm  = std::min<uint32_t>(chunk_m, qm - cr0);
+                const uint32_t my_r = kimi_comm_v5_owner_row_count(me, crm, rk);
+                const size_t pairs_bytes = align256(
+                    size_t(rk) * size_t(my_r) * size_t(keep_k) * sizeof(kimi_v7::DsaScorePosV7));
+                uint32_t* owner_pos = (my_r > 0u) ? reinterpret_cast<uint32_t*>(tmp_base + pairs_bytes) : nullptr;
+                kimi_comm_v5_prefill_dsa_owner_scatter_wait(
+                    args.comm_mem, (my_r > 0u) ? static_cast<void*>(pairs_buf) : nullptr, crm, keep_k, sl_arr[j], cst);
+                if (my_r > 0u &&
+                    !kimi_v7::launch_dsa_merge_ranks_topk_v7(pairs_buf, rk, my_r, keep_k, owner_pos, nullptr, cst)) {
+                    return false;
+                }
+                kimi_comm_v5_prefill_dsa_pos_gather_send(args.comm_mem, owner_pos, crm, keep_k, sl_arr[j], cst);
+            }
+            // C (wait): identical [crm, keep_k] positions on every rank.
+            for (uint32_t j = 0u; j < w; j++) {
+                const uint32_t cr0 = (c_idx + j) * chunk_m;
+                const uint32_t crm = std::min<uint32_t>(chunk_m, qm - cr0);
+                kimi_comm_v5_prefill_dsa_pos_gather_wait(
+                    args.comm_mem, out_global_pos + uint64_t(cr0) * keep_k, crm, keep_k, sl_arr[j], cst);
+            }
+            // C completion proves every peer finished its A reads; the C banks stay live for the next gather.
+            sc_live_mask = 0u;
+            ga_live_mask = mask_of_slots(sl_arr, w);
+            pf_slot_cur  = (sl_arr[w - 1u] + 1u) & PF_SLOT_MASK;
+            c_idx += w;
+        }
+        return cudaGetLastError() == cudaSuccess;
+    }
+
+    // Stage 1 (>64K..1M): local Top-2048 (score_f32, global_pos_u32) -> exact rank-ordered merge, either on
+    // the query-row owner (dsa_owner_merge) or via the pipelined ALLGATHER_BULK + merge on every rank.
     bool comm_sharded_dsa_topk_bulk_merge(const float* local_scores,
                                           const uint32_t* local_pos,
                                           uint32_t qm, uint32_t keep_k,
                                           uint32_t* out_global_pos,
                                           cudaStream_t cst) {
+        if (const uint32_t owner_m = dsa_owner_chunk_rows(qm, keep_k); owner_m > 0u) {
+            return comm_dsa_owner_merge(local_scores, local_pos, qm, keep_k, owner_m, out_global_pos, cst);
+        }
         const uint32_t rk         = args.comm_mem->ranks;
         const size_t sh_dsa_bytes = size_t(ws.sh_tmp_dsa_cap) * KIMI_IDX_DIM * sizeof(__nv_bfloat16);
         const uint32_t row_bytes  = keep_k * 8u;
@@ -2219,6 +2389,8 @@ struct PrefillChunk {
     bool opt_split_sh{};
     bool opt_routed_norm{};
     bool opt_sh_comm_ov{};
+    bool opt_shared_direct_row{};   // requested: shared FFN reduced onto SP row owners (seq_sp + split shared)
+    bool use_shared_direct_row{};   // effective for this chunk (also needs the split ms_in_f32 slab)
     uint32_t stage1_kv_cap{};
     bool opt_moe_prewht_fc1{};
     bool opt_moe_postwht_4pass{};
@@ -2450,6 +2622,8 @@ struct PrefillChunk {
         opt_split_sh = rdma && tp6_sharded && args.comm_mem->ranks == 6u;
         opt_routed_norm = rdma;
         opt_sh_comm_ov = opt_split_sh && use_side && ws.ev_dr_done != nullptr;
+        opt_shared_direct_row = seq_sp && opt_split_sh && (args.opt_shared_direct_row != 0);
+        collectives.dsa_owner_merge = rdma && args.comm_mem->ranks >= 2u && (args.opt_dsa_owner_merge != 0);
         const uint32_t opt_sharded_2stage_min_kv = 16384u;
         const uint32_t sh_1stage_cap       = std::min<uint32_t>(ws.sh_tmp_cap, ws.sh_tmp_dsa_cap);
         stage1_kv_cap = std::min(sh_1stage_cap, opt_sharded_2stage_min_kv);
@@ -2574,11 +2748,20 @@ struct PrefillChunk {
         ms_slab_bytes = size_t(ws.cfg.max_chunk_m) * kimi::KIMI_MOE_SHARED_COLS * 4ull;
         const size_t stage_bytes   = tp6_sharded ? align256(6ull * 1024ull * 1024ull) : align256(27ull * 1024ull * 1024ull);
 
-        auto calc_upper_need = [&](uint32_t rows, uint32_t cols_u) -> size_t {
+        // Direct-row shared owner rows: max over ranks (admission, rank-uniform) and this rank (carving).
+        const uint32_t sp = collectives.sp_ranks;
+        const uint32_t sh_direct_max_rows = !opt_shared_direct_row ? 0u : (pingpong_active
+            ? (kimi_comm_v5_owner_row_count(0u, pp_M0, sp) + kimi_comm_v5_owner_row_count(0u, pp_M1, sp))
+            : kimi_comm_v5_owner_row_count(0u, M, sp));
+        const uint32_t sh_direct_my_rows = !opt_shared_direct_row ? 0u : (pingpong_active ? my_pp_rows : my_rows);
+
+        auto calc_upper_need = [&](uint32_t rows, uint32_t cols_u, uint32_t sh_rows_direct) -> size_t {
             if (!rdma) return 0ull;
             uint32_t rk = args.comm_mem->ranks;
             size_t s = 0ull;
-            if (opt_split_sh || opt_routed_norm) {
+            if (opt_shared_direct_row) {
+                s += align256(size_t(sh_rows_direct) * KIMI_HIDDEN * 4ull);
+            } else if (opt_split_sh || opt_routed_norm) {
                 s += align256(size_t(rows) * cols_u * 4ull);
             }
             if (opt_routed_norm) {
@@ -2592,15 +2775,16 @@ struct PrefillChunk {
 
         // Carve disjoint staging / tile_out / owner buffers inside ws.ms_in_f32
         uint8_t* ms_base = reinterpret_cast<uint8_t*>(ws.ms_in_f32);
-        size_t seq_upper_cap = calc_upper_need(M, max_up_cols);
+        size_t seq_upper_cap = calc_upper_need(M, max_up_cols, sh_direct_max_rows);
         has_split_slab = rdma && (opt_split_sh || opt_routed_norm) &&
                                     (ms_slab_bytes >= stage_bytes + seq_upper_cap + align256(128ull * KIMI_ROUTED_HIDDEN * 4ull));
+        use_shared_direct_row = opt_shared_direct_row && has_split_slab;
         start_profiling();
 
         ffn_stage_ptr = has_split_slab ? ms_base : reinterpret_cast<uint8_t*>(ws.ms_in_f32);
         ffn_stage_cap = has_split_slab ? stage_bytes : ms_slab_bytes;
 
-        size_t upper_used = has_split_slab ? calc_upper_need(M, collectives.my_up_cols) : 0ull;
+        size_t upper_used = has_split_slab ? calc_upper_need(M, collectives.my_up_cols, sh_direct_my_rows) : 0ull;
         size_t tile_bytes = (has_split_slab && (ms_slab_bytes > stage_bytes + upper_used))
             ? (ms_slab_bytes - stage_bytes - upper_used) : 0ull;
         moe_tile_ptr = (tile_bytes >= 128ull * KIMI_ROUTED_HIDDEN * 4ull)
@@ -2623,7 +2807,12 @@ struct PrefillChunk {
                 return p;
             };
             uint32_t rk = args.comm_mem->ranks;
-            if (opt_split_sh || opt_routed_norm) {
+            if (use_shared_direct_row) {
+                // Row-owned [sh_direct_my_rows, KIMI_HIDDEN] FP32 (ping-pong: H0 owner rows, then H1).
+                if (sh_direct_my_rows > 0u) {
+                    owner_sh = reinterpret_cast<float*>(take_up(size_t(sh_direct_my_rows) * KIMI_HIDDEN * 4ull));
+                }
+            } else if (opt_split_sh || opt_routed_norm) {
                 owner_sh = reinterpret_cast<float*>(take_up(size_t(M) * collectives.my_up_cols * 4ull));
             }
             if (opt_routed_norm) {
@@ -4596,6 +4785,36 @@ struct PrefillChunk {
         return KIMI_FAST_OK;
     }
 
+    // Shared FFN reduction into owner_sh: row-owned (direct-row) or column-owned layout.
+    void reduce_shared_to_owner(cudaStream_t cst) {
+        if (!use_shared_direct_row) {
+            collectives.comm_shared_col_reduce(ws.shared_f32, owner_sh, M, cst);
+            return;
+        }
+        PrefillCollectives::SharedRowHalf halves[2];
+        uint32_t n_halves = 1u;
+        if (pingpong_active) {
+            halves[0] = collectives.make_shared_row_half(ws.shared_f32, owner_sh, pp_M0, my_h0);
+            halves[1] = collectives.make_shared_row_half(
+                ws.shared_f32 + uint64_t(pp_M0) * KIMI_HIDDEN,
+                owner_sh ? (owner_sh + uint64_t(my_h0) * KIMI_HIDDEN) : nullptr, pp_M1, my_h1);
+            n_halves = 2u;
+        } else {
+            halves[0] = collectives.make_shared_row_half(ws.shared_f32, owner_sh, M, my_rows);
+        }
+        collectives.comm_shared_row_rs(halves, n_halves, cst);
+    }
+
+    // Shared residual operand for one sequence-parallel up_a2a call (half 0 = H0 or full M, half 1 = H1).
+    const float* up_shared_slice(const float* owner_sh_ptr, uint32_t half) const {
+        if (!owner_sh_ptr) return nullptr;
+        if (use_shared_direct_row) {
+            if (half == 0u) return ((pingpong_active ? my_h0 : my_rows) > 0u) ? owner_sh_ptr : nullptr;
+            return (my_h1 > 0u) ? (owner_sh_ptr + uint64_t(my_h0) * KIMI_HIDDEN) : nullptr;
+        }
+        return (half == 0u) ? owner_sh_ptr : (owner_sh_ptr + uint64_t(pp_M0) * collectives.my_up_cols);
+    }
+
     KimiFastStatus project_moe_output(const PrefillLayer& layer, const float* owner_sh_ptr, const float* ms_full) {
         const auto& L = layer.L;
         const uint32_t l = layer.l;
@@ -4652,7 +4871,9 @@ struct PrefillChunk {
 
                 // Step 2 (st_side): up_a2a(H0) -> zero next_prefix[H0] -> attn_res_norm_attn(next_L, H0) -> ag_mxfp8(H0) -> ev_pp_b
                 tmr->stream_record(st_side, prof ? prof->ms_comm : dummy_ms, [&]() {
-                    collectives.comm_sp_up_a2a_residual(pp_M0, pp_up_loc, layer.prefix_ptr, owner_sh_ptr, st_side);
+                    collectives.comm_sp_up_a2a_residual(pp_M0, pp_up_loc, layer.prefix_ptr,
+                                                        up_shared_slice(owner_sh_ptr, 0u), st_side,
+                                                        use_shared_direct_row);
                 });
                 if (layer.next_writes && layer.next_bank_cnt > bank_cnt && my_h0 > 0u) {
                     if (cudaMemsetAsync(layer.next_prefix_ptr, 0, uint64_t(my_h0) * KIMI_HIDDEN * 2ull, st_side) != cudaSuccess) {
@@ -4693,8 +4914,8 @@ struct PrefillChunk {
                         pp_M1,
                         pp_up_loc  + uint64_t(pp_M0) * L.up_count,
                         layer.prefix_ptr + uint64_t(my_h0) * KIMI_HIDDEN,
-                        owner_sh_ptr ? (owner_sh_ptr + uint64_t(pp_M0) * collectives.my_up_cols) : nullptr,
-                        st_side);
+                        up_shared_slice(owner_sh_ptr, 1u),
+                        st_side, use_shared_direct_row);
                 });
                 if (layer.next_writes && layer.next_bank_cnt > bank_cnt && my_h1 > 0u) {
                     if (cudaMemsetAsync(layer.next_prefix_ptr + uint64_t(my_h0) * KIMI_HIDDEN, 0,
@@ -4751,15 +4972,19 @@ struct PrefillChunk {
 
                 tmr->record(prof ? prof->ms_comm : dummy_ms, [&]() {
                     if (pingpong_active) {
-                        collectives.comm_sp_up_a2a_residual(pp_M0, ws.up_loc, layer.prefix_ptr, owner_sh_ptr, st);
+                        collectives.comm_sp_up_a2a_residual(pp_M0, ws.up_loc, layer.prefix_ptr,
+                                                            up_shared_slice(owner_sh_ptr, 0u), st,
+                                                            use_shared_direct_row);
                         collectives.comm_sp_up_a2a_residual(
                             pp_M1,
                             ws.up_loc  + uint64_t(pp_M0) * L.up_count,
                             layer.prefix_ptr + uint64_t(my_h0) * KIMI_HIDDEN,
-                            owner_sh_ptr ? (owner_sh_ptr + uint64_t(pp_M0) * collectives.my_up_cols) : nullptr,
-                            st);
+                            up_shared_slice(owner_sh_ptr, 1u),
+                            st, use_shared_direct_row);
                     } else if (seq_sp) {
-                        collectives.comm_sp_up_a2a_residual(M, ws.up_loc, layer.prefix_ptr, owner_sh_ptr, st);
+                        collectives.comm_sp_up_a2a_residual(M, ws.up_loc, layer.prefix_ptr,
+                                                            up_shared_slice(owner_sh_ptr, 0u), st,
+                                                            use_shared_direct_row);
                     } else {
                         collectives.comm_up_ag_residual(M, L.up_count, layer.prefix_ptr, owner_sh_ptr, ms_full, st);
                     }
@@ -4817,7 +5042,7 @@ struct PrefillChunk {
                 cudaStreamWaitEvent(st_side, ws.ev_dr_done, 0) != cudaSuccess) {
                 return fail_cuda("sh_comm_ov_sync", l);
             }
-            collectives.comm_shared_col_reduce(ws.shared_f32, owner_sh, M, st_side);
+            reduce_shared_to_owner(st_side);
             if (cudaEventRecord(args.ev_join, st_side) != cudaSuccess) {
                 return fail_cuda("sh_comm_ov_join", l);
             }
@@ -4954,7 +5179,7 @@ struct PrefillChunk {
                     if (sh_comm_overlapped) {
                         owner_sh_ptr = owner_sh;
                     } else if (opt_split_sh) {
-                        collectives.comm_shared_col_reduce(ws.shared_f32, owner_sh, M, st);
+                        reduce_shared_to_owner(st);
                         owner_sh_ptr = owner_sh;
                     } else {
                         collectives.comm_pf_ar_f32(ws.shared_f32, ws.shared_f32, M, KIMI_HIDDEN, st);

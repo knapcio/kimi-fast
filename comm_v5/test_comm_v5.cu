@@ -2,6 +2,7 @@
 // Runs directly on DGX Spark GB10 (sm_121a) with real ConnectX-7 RoCEv2 HCAs + 6-rank SimMesh!
 #include "kimi_comm_v5.h"
 #include "comm_decode_v5.cuh"
+#include "comm_prefill_v5.cuh"
 #include "comm_ptx_v5.cuh"
 
 #include <cuda_bf16.h>
@@ -3216,6 +3217,317 @@ static void test_6rank_row_col_scatter_reduce() {
     kimi_comm_v5_sim_destroy(mesh);
 }
 
+// ============================================================================
+// Test 11: 6-Rank Lossless Prefill Wire Cuts
+//   11a Shared direct-row owner: row-owner F32 RS + up-only (2 B/col) A2A + row-local shared add is
+//       byte-identical to col_scatter/col_owner_reduce + 6 B/col up A2A and to a CPU rank 0..5 reference
+//       (M=383 uneven owners, M=5 zero-row owner; 1CTA=0 & 1).
+//   11b DSA owner merge transport: (score, pos) owner scatter -> owner merge -> position-only gather
+//       equals an exhaustive merge of all six ranks' lists (K=2048 with ties/sentinels, K=96 with
+//       zero-row owners; 1CTA=0 & 1).
+//   11c Fail-closed argument validation of the new launchers (COMM_V5_ERR_INVALID_ARG).
+// ============================================================================
+struct HostDsaPair {
+    float    score;
+    uint32_t pos;
+};
+static_assert(sizeof(HostDsaPair) == 8u, "HostDsaPair must mirror the 8-byte DSA wire pair");
+
+// Same comparator as dsa_pair_better_v7: valid first, then score DESC, then position ASC.
+static bool host_dsa_better(const HostDsaPair& a, const HostDsaPair& b) {
+    const bool va = (a.pos != 0xFFFFFFFFu) && (a.score > -1e37f);
+    const bool vb = (b.pos != 0xFFFFFFFFu) && (b.score > -1e37f);
+    if (va != vb) return va;
+    if (!va) return false;
+    return (a.score > b.score) || (a.score == b.score && a.pos < b.pos);
+}
+
+static void host_dsa_merge(std::vector<HostDsaPair> all, uint32_t K, uint32_t* out_pos) {
+    std::stable_sort(all.begin(), all.end(), host_dsa_better);
+    for (uint32_t k = 0u; k < K; k++) out_pos[k] = all[k].pos;
+}
+
+static void wire_cut_shared_direct_row_case(CommV5SimMesh* mesh, cudaStream_t* streams, uint32_t M) {
+    constexpr uint32_t H = 7168u;
+    CommV5ColSliceDesc cd{};
+    const uint32_t ucols[6] = {1216u, 1216u, 1184u, 1184u, 1184u, 1184u};
+    uint32_t uoff = 0u;
+    for (int r = 0; r < 6; r++) { cd.col_cnts[r] = ucols[r]; cd.col_offs[r] = uoff; uoff += ucols[r]; }
+    cd.total_cols = uoff;
+    const uint32_t CAP = kimi_comm_v5_owner_row_count(0u, M, 6);  // one up_a2a slice covers every owner
+    const uint32_t sl_off[3] = {0u, 2392u, 4784u};                 // float4-aligned 2392 + 2392 + 2384
+    const uint32_t sl_cnt[3] = {2392u, 2392u, 2384u};
+
+    std::vector<std::vector<float>>    h_sh(6);
+    std::vector<std::vector<uint16_t>> h_up(6), h_pref(6);
+    float *d_sh[6], *d_col_sh[6], *d_row_sh[6];
+    __nv_bfloat16 *d_up[6], *d_pref_ref[6], *d_pref_dir[6];
+    for (uint32_t r = 0; r < 6; r++) {
+        const uint32_t my_r = std::max<uint32_t>(1u, kimi_comm_v5_owner_row_count(r, M, 6));
+        h_sh[r].resize(size_t(M) * H);
+        for (uint32_t row = 0; row < M; row++) {
+            for (uint32_t c = 0; c < H; c++) {
+                const float s   = ((r + row + c) & 1u) ? -1.0f : 1.0f;
+                const float mag = (c % 3u == 0u) ? 48.0f : 1.0f;  // mixed exponents stress the fold order
+                h_sh[r][size_t(row) * H + c] = s * mag * (0.11f * float(r + 1) + 0.0007f * float((row * 13u + c) % 311u));
+            }
+        }
+        h_up[r].resize(size_t(M) * ucols[r]);
+        for (size_t i = 0; i < h_up[r].size(); i++) {
+            h_up[r][i] = host_f32_to_bf16(0.07f * float(r + 1) - 0.0013f * float(i % 89));
+        }
+        h_pref[r].resize(size_t(my_r) * H);
+        for (size_t i = 0; i < h_pref[r].size(); i++) {
+            h_pref[r][i] = host_f32_to_bf16(0.5f - 0.001f * float((i + r * 7u) % 101));
+        }
+        CHECK_CUDA(cudaMalloc(&d_sh[r],       h_sh[r].size() * sizeof(float)));
+        CHECK_CUDA(cudaMalloc(&d_col_sh[r],   size_t(M) * ucols[r] * sizeof(float)));
+        CHECK_CUDA(cudaMalloc(&d_row_sh[r],   size_t(my_r) * H * sizeof(float)));
+        CHECK_CUDA(cudaMalloc(&d_up[r],       h_up[r].size() * 2));
+        CHECK_CUDA(cudaMalloc(&d_pref_ref[r], h_pref[r].size() * 2));
+        CHECK_CUDA(cudaMalloc(&d_pref_dir[r], h_pref[r].size() * 2));
+        CHECK_CUDA(cudaMemcpy(d_sh[r], h_sh[r].data(), h_sh[r].size() * sizeof(float), cudaMemcpyHostToDevice));
+        CHECK_CUDA(cudaMemcpy(d_up[r], h_up[r].data(), h_up[r].size() * 2, cudaMemcpyHostToDevice));
+    }
+
+    for (int mode = 0; mode < 2; mode++) {
+        kimi_comm_v5_set_pf_wait_1cta(mode);
+        for (uint32_t r = 0; r < 6; r++) {
+            CHECK_CUDA(cudaMemcpy(d_pref_ref[r], h_pref[r].data(), h_pref[r].size() * 2, cudaMemcpyHostToDevice));
+            CHECK_CUDA(cudaMemcpy(d_pref_dir[r], h_pref[r].data(), h_pref[r].size() * 2, cudaMemcpyHostToDevice));
+        }
+        CHECK_CUDA(cudaDeviceSynchronize());  // legacy-stream uploads complete before non-blocking launches
+        for (uint32_t r = 0; r < 6; r++) {  // reference: column-owner shared reduce (slot 0)
+            CommV5DevMem m = kimi_comm_v5_sim_dev_mem(mesh, r);
+            kimi_comm_v5_prefill_col_scatter_send_f32(&m, &cd, d_sh[r], M, 0u, streams[r]);
+        }
+        for (uint32_t r = 0; r < 6; r++) {
+            CommV5DevMem m = kimi_comm_v5_sim_dev_mem(mesh, r);
+            kimi_comm_v5_prefill_col_owner_reduce_f32(&m, &cd, d_col_sh[r], M, 0u, streams[r]);
+        }
+        for (uint32_t r = 0; r < 6; r++) {  // direct: row-owner shared reduce over 3 column slices (slots 1..3)
+            CommV5DevMem m = kimi_comm_v5_sim_dev_mem(mesh, r);
+            for (uint32_t p = 0; p < 3u; p++) {
+                kimi_comm_v5_prefill_row_col_scatter_send_f32(&m, d_sh[r], M, H, sl_off[p], sl_cnt[p], 1u + p, streams[r]);
+            }
+        }
+        for (uint32_t r = 0; r < 6; r++) {
+            CommV5DevMem m = kimi_comm_v5_sim_dev_mem(mesh, r);
+            const bool owns = kimi_comm_v5_owner_row_count(r, M, 6) > 0u;
+            for (uint32_t p = 0; p < 3u; p++) {
+                kimi_comm_v5_prefill_row_col_owner_reduce_f32(
+                    &m, owns ? d_row_sh[r] : nullptr, M, H, sl_off[p], sl_cnt[p], 1u + p, streams[r]);
+            }
+        }
+        for (uint32_t r = 0; r < 6; r++) {  // reference 6 B/col up A2A (slot 4) and direct 2 B/col (slot 5)
+            CommV5DevMem m = kimi_comm_v5_sim_dev_mem(mesh, r);
+            kimi_comm_v5_prefill_sp_up_a2a_send(&m, &cd, d_up[r], d_col_sh[r], M, 0u, CAP, 4u, streams[r]);
+            kimi_comm_v5_prefill_sp_up_a2a_send(&m, &cd, d_up[r], nullptr,     M, 0u, CAP, 5u, streams[r]);
+        }
+        for (uint32_t r = 0; r < 6; r++) {
+            CommV5DevMem m = kimi_comm_v5_sim_dev_mem(mesh, r);
+            const bool owns = kimi_comm_v5_owner_row_count(r, M, 6) > 0u;
+            kimi_comm_v5_prefill_sp_up_a2a_add_wait(&m, &cd, d_pref_ref[r], 1u, M, 0u, CAP, 4u, streams[r]);
+            kimi_comm_v5_prefill_sp_up_a2a_add_local_shared_wait(
+                &m, &cd, d_pref_dir[r], owns ? d_row_sh[r] : nullptr, M, 0u, CAP, 5u, streams[r]);
+        }
+        for (uint32_t r = 0; r < 6; r++) CHECK_CUDA(cudaStreamSynchronize(streams[r]));
+
+        for (uint32_t r = 0; r < 6; r++) {
+            CHECK_TRUE(kimi_comm_v5_sim_get_error(mesh, r) == COMM_V5_OK, "11a shared direct-row error");
+            const uint32_t r0   = kimi_comm_v5_owner_row_begin(r, M, 6);
+            const uint32_t my_r = kimi_comm_v5_owner_row_count(r, M, 6);
+            if (my_r == 0u) continue;
+            std::vector<float> got_sh(size_t(my_r) * H), ref_sh(size_t(my_r) * H);
+            std::vector<uint16_t> got_ref(size_t(my_r) * H), got_dir(size_t(my_r) * H), cpu(size_t(my_r) * H);
+            CHECK_CUDA(cudaMemcpy(got_sh.data(), d_row_sh[r], got_sh.size() * sizeof(float), cudaMemcpyDeviceToHost));
+            CHECK_CUDA(cudaMemcpy(got_ref.data(), d_pref_ref[r], got_ref.size() * 2, cudaMemcpyDeviceToHost));
+            CHECK_CUDA(cudaMemcpy(got_dir.data(), d_pref_dir[r], got_dir.size() * 2, cudaMemcpyDeviceToHost));
+            for (uint32_t lr = 0; lr < my_r; lr++) {
+                for (uint32_t c = 0; c < H; c++) {
+                    float acc = 0.0f;
+                    for (uint32_t src = 0; src < 6; src++) acc += h_sh[src][size_t(r0 + lr) * H + c];
+                    ref_sh[size_t(lr) * H + c] = acc;
+                    uint32_t owner_c = 0u;
+                    while (c >= cd.col_offs[owner_c] + cd.col_cnts[owner_c]) owner_c++;
+                    const float up = host_bf16_to_f32(
+                        h_up[owner_c][size_t(r0 + lr) * ucols[owner_c] + (c - cd.col_offs[owner_c])]);
+                    const float y  = (host_bf16_to_f32(h_pref[r][size_t(lr) * H + c]) + up) + acc;
+                    cpu[size_t(lr) * H + c] = host_f32_to_bf16(y);
+                }
+            }
+            CHECK_TRUE(std::memcmp(got_sh.data(), ref_sh.data(), got_sh.size() * sizeof(float)) == 0,
+                       "11a row-owner shared RS 0-ULP mismatch vs CPU rank 0..5 fold!");
+            CHECK_TRUE(std::memcmp(got_dir.data(), got_ref.data(), got_dir.size() * 2) == 0,
+                       "11a direct-row prefix differs from the 6 B/col reference path!");
+            CHECK_TRUE(std::memcmp(got_dir.data(), cpu.data(), cpu.size() * 2) == 0,
+                       "11a direct-row prefix differs from CPU bf16((prefix + up) + shared)!");
+        }
+    }
+    for (uint32_t r = 0; r < 6; r++) {
+        CHECK_CUDA(cudaFree(d_sh[r]));  CHECK_CUDA(cudaFree(d_col_sh[r])); CHECK_CUDA(cudaFree(d_row_sh[r]));
+        CHECK_CUDA(cudaFree(d_up[r]));  CHECK_CUDA(cudaFree(d_pref_ref[r])); CHECK_CUDA(cudaFree(d_pref_dir[r]));
+    }
+    std::printf("  PASS: 11a shared direct-row owner M=%u (1CTA=0 & 1) — 0-byte diff vs 6 B/col path & CPU!\n", M);
+}
+
+// Builds rank r's locally sorted Top-K lists [rows, K] (ties across ranks, disjoint positions, sentinel tails).
+static void wire_cut_dsa_local_lists(uint32_t r, uint32_t rows, uint32_t K,
+                                     std::vector<float>& sc, std::vector<uint32_t>& pos) {
+    sc.assign(size_t(rows) * K, -std::numeric_limits<float>::max());
+    pos.assign(size_t(rows) * K, 0xFFFFFFFFu);
+    for (uint32_t i = 0; i < rows; i++) {
+        const uint32_t valid = K - ((i * 7u + r * 13u) % (K / 2u + 1u));
+        std::vector<HostDsaPair> lst(valid);
+        for (uint32_t k = 0; k < valid; k++) {
+            lst[k].score = float((i * 31u + k * 17u + r * 5u) % 97u) * 0.25f - 10.0f;
+            lst[k].pos   = (k * 6u + r) * 3u + (i & 1u);  // pos % 6 identifies the owning shard
+        }
+        std::stable_sort(lst.begin(), lst.end(), host_dsa_better);
+        for (uint32_t k = 0; k < valid; k++) {
+            sc[size_t(i) * K + k]  = lst[k].score;
+            pos[size_t(i) * K + k] = lst[k].pos;
+        }
+    }
+}
+
+static void wire_cut_dsa_owner_case(CommV5SimMesh* mesh, cudaStream_t* streams, uint32_t rows, uint32_t K) {
+    std::vector<std::vector<float>>    h_sc(6);
+    std::vector<std::vector<uint32_t>> h_pos(6);
+    float* d_sc[6];
+    uint32_t *d_pos[6], *d_opos[6], *d_gpos[6];
+    HostDsaPair* d_pairs[6];
+    for (uint32_t r = 0; r < 6; r++) {
+        const uint32_t my_r = std::max<uint32_t>(1u, kimi_comm_v5_owner_row_count(r, rows, 6));
+        wire_cut_dsa_local_lists(r, rows, K, h_sc[r], h_pos[r]);
+        CHECK_CUDA(cudaMalloc(&d_sc[r],    size_t(rows) * K * sizeof(float)));
+        CHECK_CUDA(cudaMalloc(&d_pos[r],   size_t(rows) * K * sizeof(uint32_t)));
+        CHECK_CUDA(cudaMalloc(&d_gpos[r],  size_t(rows) * K * sizeof(uint32_t)));
+        CHECK_CUDA(cudaMalloc(&d_opos[r],  size_t(my_r) * K * sizeof(uint32_t)));
+        CHECK_CUDA(cudaMalloc(&d_pairs[r], size_t(6) * my_r * K * sizeof(HostDsaPair)));
+        CHECK_CUDA(cudaMemcpy(d_sc[r],  h_sc[r].data(),  h_sc[r].size() * sizeof(float),     cudaMemcpyHostToDevice));
+        CHECK_CUDA(cudaMemcpy(d_pos[r], h_pos[r].data(), h_pos[r].size() * sizeof(uint32_t), cudaMemcpyHostToDevice));
+    }
+    // Exhaustive reference: merge all six ranks' lists for every row (what the all-gather path computes).
+    std::vector<uint32_t> ref(size_t(rows) * K);
+    for (uint32_t i = 0; i < rows; i++) {
+        std::vector<HostDsaPair> all;
+        for (uint32_t src = 0; src < 6; src++) {
+            for (uint32_t k = 0; k < K; k++) all.push_back({h_sc[src][size_t(i) * K + k], h_pos[src][size_t(i) * K + k]});
+        }
+        host_dsa_merge(all, K, ref.data() + size_t(i) * K);
+    }
+
+    for (int mode = 0; mode < 2; mode++) {
+        kimi_comm_v5_set_pf_wait_1cta(mode);
+        const uint32_t sl = 6u + uint32_t(mode);
+        for (uint32_t r = 0; r < 6; r++) {
+            CHECK_CUDA(cudaMemset(d_gpos[r], 0xA5, size_t(rows) * K * sizeof(uint32_t)));
+        }
+        CHECK_CUDA(cudaDeviceSynchronize());  // legacy-stream uploads/memsets complete before non-blocking launches
+        for (uint32_t r = 0; r < 6; r++) {
+            CommV5DevMem m = kimi_comm_v5_sim_dev_mem(mesh, r);
+            kimi_comm_v5_prefill_dsa_owner_scatter_send(&m, d_sc[r], d_pos[r], rows, K, sl, streams[r]);
+        }
+        for (uint32_t r = 0; r < 6; r++) {
+            CommV5DevMem m = kimi_comm_v5_sim_dev_mem(mesh, r);
+            const bool owns = kimi_comm_v5_owner_row_count(r, rows, 6) > 0u;
+            kimi_comm_v5_prefill_dsa_owner_scatter_wait(&m, owns ? d_pairs[r] : nullptr, rows, K, sl, streams[r]);
+        }
+        for (uint32_t r = 0; r < 6; r++) CHECK_CUDA(cudaStreamSynchronize(streams[r]));
+        // Phase B on the host: verify the received rank-major pairs, merge each owned row once.
+        for (uint32_t r = 0; r < 6; r++) {
+            CHECK_TRUE(kimi_comm_v5_sim_get_error(mesh, r) == COMM_V5_OK, "11b owner scatter error");
+            const uint32_t r0   = kimi_comm_v5_owner_row_begin(r, rows, 6);
+            const uint32_t my_r = kimi_comm_v5_owner_row_count(r, rows, 6);
+            if (my_r == 0u) continue;
+            std::vector<HostDsaPair> pairs(size_t(6) * my_r * K);
+            CHECK_CUDA(cudaMemcpy(pairs.data(), d_pairs[r], pairs.size() * sizeof(HostDsaPair), cudaMemcpyDeviceToHost));
+            std::vector<uint32_t> opos(size_t(my_r) * K);
+            for (uint32_t lr = 0; lr < my_r; lr++) {
+                std::vector<HostDsaPair> all;
+                for (uint32_t src = 0; src < 6; src++) {
+                    for (uint32_t k = 0; k < K; k++) {
+                        const HostDsaPair& got = pairs[(size_t(src) * my_r + lr) * K + k];
+                        const size_t idx = size_t(r0 + lr) * K + k;
+                        CHECK_TRUE(std::memcmp(&got.score, &h_sc[src][idx], 4) == 0 && got.pos == h_pos[src][idx],
+                                   "11b owner scatter delivered a wrong (score, pos) pair!");
+                        all.push_back(got);
+                    }
+                }
+                host_dsa_merge(all, K, opos.data() + size_t(lr) * K);
+            }
+            CHECK_CUDA(cudaMemcpy(d_opos[r], opos.data(), opos.size() * sizeof(uint32_t), cudaMemcpyHostToDevice));
+        }
+        CHECK_CUDA(cudaDeviceSynchronize());
+        for (uint32_t r = 0; r < 6; r++) {
+            CommV5DevMem m = kimi_comm_v5_sim_dev_mem(mesh, r);
+            const bool owns = kimi_comm_v5_owner_row_count(r, rows, 6) > 0u;
+            kimi_comm_v5_prefill_dsa_pos_gather_send(&m, owns ? d_opos[r] : nullptr, rows, K, sl, streams[r]);
+        }
+        for (uint32_t r = 0; r < 6; r++) {
+            CommV5DevMem m = kimi_comm_v5_sim_dev_mem(mesh, r);
+            kimi_comm_v5_prefill_dsa_pos_gather_wait(&m, d_gpos[r], rows, K, sl, streams[r]);
+        }
+        for (uint32_t r = 0; r < 6; r++) CHECK_CUDA(cudaStreamSynchronize(streams[r]));
+        for (uint32_t r = 0; r < 6; r++) {
+            CHECK_TRUE(kimi_comm_v5_sim_get_error(mesh, r) == COMM_V5_OK, "11b position gather error");
+            std::vector<uint32_t> got(size_t(rows) * K);
+            CHECK_CUDA(cudaMemcpy(got.data(), d_gpos[r], got.size() * sizeof(uint32_t), cudaMemcpyDeviceToHost));
+            CHECK_TRUE(std::memcmp(got.data(), ref.data(), got.size() * sizeof(uint32_t)) == 0,
+                       "11b owner-merged positions differ from the exhaustive 6-rank merge!");
+        }
+    }
+    for (uint32_t r = 0; r < 6; r++) {
+        CHECK_CUDA(cudaFree(d_sc[r]));   CHECK_CUDA(cudaFree(d_pos[r])); CHECK_CUDA(cudaFree(d_gpos[r]));
+        CHECK_CUDA(cudaFree(d_opos[r])); CHECK_CUDA(cudaFree(d_pairs[r]));
+    }
+    std::printf("  PASS: 11b DSA owner merge rows=%u K=%u (1CTA=0 & 1) — identical positions on all 6 ranks!\n", rows, K);
+}
+
+static void wire_cut_invalid_args() {
+    CommV5SimMesh* fm = nullptr;
+    CHECK_TRUE(kimi_comm_v5_sim_create(6, 512u * 1024u, 0, COMM_V5_DEFAULT_SINGLE_RAIL, &fm) == COMM_V5_OK,
+               "11c sim_create failed");
+    CommV5ColSliceDesc cd{};
+    for (int r = 0; r < 6; r++) { cd.col_cnts[r] = 32u; cd.col_offs[r] = uint32_t(r) * 32u; }
+    cd.total_cols = 192u;
+    CommV5DevMem m0 = kimi_comm_v5_sim_dev_mem(fm, 0);
+    CommV5DevMem m1 = kimi_comm_v5_sim_dev_mem(fm, 1);
+    CommV5DevMem m2 = kimi_comm_v5_sim_dev_mem(fm, 2);
+    kimi_comm_v5_prefill_dsa_pos_gather_wait(&m0, nullptr, 12u, 64u, 0u, nullptr);
+    kimi_comm_v5_prefill_sp_up_a2a_add_local_shared_wait(&m1, &cd, nullptr, nullptr, 12u, 0u, 2u, 0u, nullptr);
+    kimi_comm_v5_prefill_dsa_owner_scatter_wait(&m2, nullptr, 12u, 64u, 0u, nullptr);
+    CHECK_TRUE(kimi_comm_v5_sim_get_error(fm, 0) == COMM_V5_ERR_INVALID_ARG, "11c NULL gather output accepted!");
+    CHECK_TRUE(kimi_comm_v5_sim_get_error(fm, 1) == COMM_V5_ERR_INVALID_ARG, "11c NULL prefix with owned rows accepted!");
+    CHECK_TRUE(kimi_comm_v5_sim_get_error(fm, 2) == COMM_V5_ERR_INVALID_ARG, "11c NULL pair buffer with owned rows accepted!");
+    CHECK_TRUE(kimi_comm_v5_sim_get_error(fm, 3) == COMM_V5_OK, "11c untouched rank reports an error!");
+    kimi_comm_v5_sim_destroy(fm);
+    std::printf("  PASS: 11c NULL owner buffers fail closed with COMM_V5_ERR_INVALID_ARG (no launch)!\n");
+}
+
+static void test_6rank_prefill_wire_cuts() {
+    std::printf("\n[Test 11] 6-Rank Lossless Prefill Wire Cuts (shared direct-row owner + DSA owner merge)...\n");
+    const int orig_1cta = kimi_comm_v5_get_pf_wait_1cta();
+    CommV5SimMesh* mesh = nullptr;
+    CHECK_TRUE(kimi_comm_v5_sim_create(6, 4u * 1024u * 1024u, 0, COMM_V5_DEFAULT_SINGLE_RAIL, &mesh) == COMM_V5_OK,
+               "Test 11 sim_create failed");
+    kimi_comm_v5_sim_set_delay_us(mesh, 50);
+    cudaStream_t streams[6];
+    check_nonblocking_streams(streams, 6);
+
+    wire_cut_shared_direct_row_case(mesh, streams, 383u);
+    wire_cut_shared_direct_row_case(mesh, streams, 5u);
+    wire_cut_dsa_owner_case(mesh, streams, 37u, 2048u);
+    wire_cut_dsa_owner_case(mesh, streams, 4u, 96u);
+    wire_cut_invalid_args();
+
+    kimi_comm_v5_set_pf_wait_1cta(orig_1cta);
+    kimi_comm_v5_sim_set_delay_us(mesh, 0);
+    for (int r = 0; r < 6; r++) CHECK_CUDA(cudaStreamDestroy(streams[r]));
+    kimi_comm_v5_sim_destroy(mesh);
+}
+
 int main() {
     std::printf("==========================================================================\n");
     std::printf(" kimi-fast/comm_v5 — 6x DGX Spark Dual-Rail CX-7 IB-Verbs Verification\n");
@@ -3230,8 +3542,9 @@ int main() {
     test_6rank_wave_c2_parity();
     test_6rank_pf_wait_1cta_parity();
     test_6rank_row_col_scatter_reduce();
+    test_6rank_prefill_wire_cuts();
     std::printf("\n==========================================================================\n");
-    std::printf(" ALL 10 COMM_V5 HARDWARE & PARITY TESTS PASSED (0 ERRORS, 0-BYTE DIFF!)\n");
+    std::printf(" ALL 11 COMM_V5 HARDWARE & PARITY TESTS PASSED (0 ERRORS, 0-BYTE DIFF!)\n");
     std::printf("==========================================================================\n");
     return 0;
 }

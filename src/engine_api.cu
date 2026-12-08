@@ -759,11 +759,21 @@ struct EngineInit {
                 (1u << 16) | (3u << 17) |        // SMEM btab and Q14.17 scatter mode
                 (7u << 19) |                     // ping-pong, grouped GEMM, fused routed AR
                 (15u << 25) | (1u << 30);        // sort, concurrent prefill, HGRP16, absorbed MLA, S1 overlap
+            // Bits 17..18 record the compiled prefill wire schedule (shared direct-row owner, DSA owner merge;
+            // PrefillV7RunArgs defaults). They are bit-identical (KL = 0.0), so the NVMe fingerprint masks
+            // them, but every rank must run the same collectives.
+            constexpr uint32_t pf_wire_cut_bits =
+#ifdef KIMI_HAS_PREFILL_V7
+                (1u << 17) | (1u << 18);
+#else
+                0u;
+#endif
             local_d.sched_ready = (eng->sched ? 1u : 0u) | (1u << 2) |  // optimized batch budget
                                   (eng->weights_v7_repacked   ? (1u << 11) : 0u) |
                                   (eng->opt_kda_inter48       ? (1u << 12) : 0u) |
                                   (eng->opt_moe_prewht_fc1    ? (1u << 13) : 0u) |
-                                  (eng->opt_moe_postwht_4pass ? (1u << 14) : 0u);
+                                  (eng->opt_moe_postwht_4pass ? (1u << 14) : 0u) |
+                                  pf_wire_cut_bits;
             local_d.max_concurrency       = eng->max_concurrency;
             constexpr uint32_t tmp_mla_code = (262144u - 81920u) >> 8u;
             local_d.sharded_kv = (eng->sharded_kv ? 1u : 0u) |
@@ -844,7 +854,8 @@ struct EngineInit {
         if (nvme_dir_set && eng->sched != nullptr) {
             // Mask off 0-ULP scheduling-only knobs (concurrent-prefill + Wave D HGRP16 / WAIT_1CTA /
             // S1_OVERLAP / 2STAGE_MIN_KV + Wave E1-A/B MOE_RS_OVERLAP / MOE_DOWN_OB_STEP / SH_W_BATCH4 +
-            // Wave F bit 11 BOOT_REPACK_V7) and keep persistent cache magic at KIMIV807 so upgrades &
+            // Wave F bit 11 BOOT_REPACK_V7 + sched_ready bits 17..18 shared direct-row owner / DSA owner merge)
+            // and keep persistent cache magic at KIMIV807 so upgrades &
             // 0-ULP toggles preserve on-disk L2 NVMe cache. Retain bit 28 (absorbed sparse MLA),
             // sharded_kv bits 18..28 (SH_TMP_MLA_CAP), and sched_ready bits 12..14 (KDA inter48,
             // MoE pre-WHT FC1 and post-WHT Down) because they can alter arithmetic/state.
