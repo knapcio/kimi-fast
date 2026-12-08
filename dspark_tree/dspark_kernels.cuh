@@ -303,7 +303,7 @@ void launch_dspark_build_spectree_gpu_dev(
 // ============================================================================
 struct DSparkBatchTapRow {
     const __nv_bfloat16* p[DSPARK_NUM_TAPS]; // Exact row pointers [7168] BF16 for taps 0..4
-    uint32_t slot_id;                        // Destination KV slot (0..DSPARK_MULTI_MAX_SLOTS-1)
+    uint32_t slot_id;                        // Destination KV slot (0..DSPARK_MULTI_KV_SLOTS-1)
     uint32_t abs_pos;                        // Absolute token pos for RoPE & ring slot (pos % W)
 };
 

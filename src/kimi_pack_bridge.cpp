@@ -467,7 +467,9 @@ bool try_load_pack_v6_bridge(
             if (!has_moe) return fail_close("PACK_V6_FLAG_HAS_MOE not set", l);
             constexpr size_t sh_bytes = 3ull * kimi_v6::KIMI_SHARED_CODES_BYTES + kimi_v6::KIMI_SHARED_SCALES_BYTES;
             auto* sh = static_cast<uint8_t*>(gather_source(box, sp + "shared_k2", sh_bytes, L.shared_k2_bytes));
-            uint8_t* moe_p = get_u8(sp + "moe_k1p5");
+            constexpr size_t moe_min_bytes = size_t(KIMI_EXPERTS) * KIMI_EXPERT_STRIDE_BYTES;
+            size_t moe_bytes = 0u;
+            auto* moe_p = static_cast<uint8_t*>(gather_source(box, sp + "moe_k1p5", moe_min_bytes, moe_bytes));
             if (!L.w_router || !L.router_bias || !L.routed_norm ||
                 !L.w_down_proj || !L.s_down_proj || !L.w_up_proj || !L.s_up_proj ||
                 !sh || !moe_p) {
@@ -479,7 +481,8 @@ bool try_load_pack_v6_bridge(
             L.shared_down_k2 = sh + 2ull * SH_CODES;
             L.shared_scales  = reinterpret_cast<__half*>(sh + 3ull * SH_CODES);
             // Non-owning pointer alias (is_vmm=false, ptr owned by PackV6OwnedHandle -> cleared before free!)
-            L.moe_tp6_buf.ptr = moe_p;
+            L.moe_tp6_buf.ptr   = moe_p;
+            L.moe_tp6_buf.bytes = moe_bytes;
         }
     }
 

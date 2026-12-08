@@ -3,6 +3,7 @@
 #include "kimi_comm_v5.h"
 #include "comm_decode_v5.cuh"
 #include "comm_ptx_v5.cuh"
+#include "../include/kimi_ptx.cuh"
 #include <cuda_fp8.h>
 #include <math.h>
 
@@ -2343,6 +2344,7 @@ void ar_f32_routed_norm_quant_fused_kernel(
     CommV5DevMem mem,
     const float* __restrict__ moe_partials,   // [rows, 16, 3584] FP32
     const uint32_t* __restrict__ topk_ids,    // optional [rows, 16] validity guard (< 896)
+    const uint32_t* __restrict__ postwht_sign_mask, // optional [112] signs.out: partials are pre-WHT
     const __nv_bfloat16* __restrict__ norm_w, // [3584] BF16
     uint8_t* __restrict__ out_q,              // [rows, 3584] E4M3
     uint8_t* __restrict__ out_s,              // [rows, 112] UE8M0
@@ -2448,7 +2450,8 @@ void ar_f32_routed_norm_quant_fused_kernel(
     uint8_t* dst            = decode_send_ptr(mem, slot, wait_seq);
     float4* dst4_base       = reinterpret_cast<float4*>(dst);
 
-    // Stage phase: reduce moe_partials[row, k=0..15, col] in strict k=0..15 FP32 order directly into decode_send
+    // Stage phase: reduce moe_partials[row, k=0..15, col] in strict k=0..15 FP32 order directly into decode_send.
+    // Post-WHT partials: each warp owns one whole 128-column block per c4 iteration (warp-uniform trip count).
     for (uint32_t row = blockIdx.x; row < rows; row += gridDim.x) {
         float4* dst_row4 = dst4_base + uint64_t(row) * ROUTED_W4;
         if (row < act_rows) {
@@ -2466,6 +2469,11 @@ void ar_f32_routed_norm_quant_fused_kernel(
                         float4 v = part_row4[uint64_t(k) * ROUTED_W4 + c4];
                         acc.x += v.x; acc.y += v.y; acc.z += v.z; acc.w += v.w;
                     }
+                }
+                if (postwht_sign_mask != nullptr) {
+                    float pv[4] = {acc.x, acc.y, acc.z, acc.w};
+                    kimi::postwht_signs128(pv, postwht_sign_mask, c4 >> 5u);
+                    acc = make_float4(pv[0], pv[1], pv[2], pv[3]);
                 }
                 dst_row4[c4] = acc;
             }
@@ -2865,6 +2873,26 @@ void kimi_comm_v5_ar_f32_routed_norm_quant_fused(
     uint32_t l2_prefetch_bytes,
     cudaStream_t stream)
 {
+    kimi_comm_v5_ar_f32_routed_norm_quant_fused_postwht(
+        mem, moe_partials, topk_ids, nullptr, norm_w, out_q, out_s, rows, d_active_rows, slot,
+        l2_prefetch_ptr, l2_prefetch_bytes, stream);
+}
+
+void kimi_comm_v5_ar_f32_routed_norm_quant_fused_postwht(
+    const CommV5DevMem* mem,
+    const float* moe_partials,
+    const uint32_t* topk_ids,
+    const uint32_t* postwht_sign_mask,
+    const comm_v5_bf16_t* norm_w,
+    uint8_t* out_q,
+    uint8_t* out_s,
+    uint32_t rows,
+    const uint32_t* d_active_rows,
+    uint32_t slot,
+    const void* l2_prefetch_ptr,
+    uint32_t l2_prefetch_bytes,
+    cudaStream_t stream)
+{
     if (!mem || !mem->ctl) return;
     if (!moe_partials || !norm_w || !out_q || !out_s ||
         rows == 0u || rows > 16u || slot >= COMM_V5_DECODE_SLOTS) {
@@ -2875,7 +2903,7 @@ void kimi_comm_v5_ar_f32_routed_norm_quant_fused(
     uint32_t grid = (rows > cap) ? cap : rows;
     cudaError_t pre = cudaPeekAtLastError();
     kimi_comm_v5::ar_f32_routed_norm_quant_fused_kernel<<<grid, 256, 0, stream>>>(
-        *mem, moe_partials, topk_ids, norm_w, out_q, out_s,
+        *mem, moe_partials, topk_ids, postwht_sign_mask, norm_w, out_q, out_s,
         rows, d_active_rows, slot,
         static_cast<const uint8_t*>(l2_prefetch_ptr), l2_prefetch_bytes);
     check_launch_cuda_err(mem, pre);

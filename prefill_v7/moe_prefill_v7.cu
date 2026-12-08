@@ -278,26 +278,6 @@ __device__ __forceinline__ void pf_mma_k1p5_gt10_dispatch(
     }
 }
 
-__device__ __forceinline__ void pf_mma_k1p5_bm128_dispatch(
-    uint32_t ati, const uint32_t* wtiles, const uint32_t* btab, uint32_t j, uint32_t lane,
-    const kimi::WordMap& wm, float acc_lo[8][4], float acc_hi[8][4])
-{
-    if (ati <= 8u) {
-        pf_mma_k1p5_dispatch<8u>(ati, wtiles, btab, j, lane, wm, acc_lo);
-        return;
-    }
-    switch (ati) {
-        case 9u:  pf_mma_k1p5_hi<1u>(wtiles, btab, j, lane, wm, acc_lo, acc_hi); break;
-        case 10u: pf_mma_k1p5_hi<2u>(wtiles, btab, j, lane, wm, acc_lo, acc_hi); break;
-        case 11u: pf_mma_k1p5_hi<3u>(wtiles, btab, j, lane, wm, acc_lo, acc_hi); break;
-        case 12u: pf_mma_k1p5_hi<4u>(wtiles, btab, j, lane, wm, acc_lo, acc_hi); break;
-        case 13u: pf_mma_k1p5_hi<5u>(wtiles, btab, j, lane, wm, acc_lo, acc_hi); break;
-        case 14u: pf_mma_k1p5_hi<6u>(wtiles, btab, j, lane, wm, acc_lo, acc_hi); break;
-        case 15u: pf_mma_k1p5_hi<7u>(wtiles, btab, j, lane, wm, acc_lo, acc_hi); break;
-        default:  pf_mma_k1p5_hi<8u>(wtiles, btab, j, lane, wm, acc_lo, acc_hi); break;
-    }
-}
-
 template <uint32_t NT, uint32_t CAP>
 __device__ __forceinline__ void pf_mma_k1p5_prewht_sub(
     const uint32_t* wtiles, const uint4* sm_b_u4, uint32_t alpha_h2, uint32_t j, uint32_t lane,
@@ -1920,7 +1900,13 @@ void moe_v7_down_bm80_2ob_512_kernel(
     float* __restrict__ out_f32,
     uint32_t* __restrict__ d_work_ctr)
 {
-    if (meta->sign_out_ok == 0u) return;
+    // Another CTA of this kernel may clear sign_out_ok on clip/NaN at any time: sample it ONCE per CTA (coherent
+    // L2 atomic read) and broadcast via SMEM so the whole CTA exits or proceeds uniformly. A per-thread read could
+    // split the CTA and hang the 512-thread __syncthreads / 256-thread half_cta_sync named barriers below.
+    __shared__ uint32_t s_sign_ok;
+    if (threadIdx.x == 0u) s_sign_ok = atomicAdd(&meta->sign_out_ok, 0u);
+    __syncthreads();
+    if (s_sign_ok == 0u) return;
 
     extern __shared__ __align__(128) unsigned char smem_raw[];
     MoeDownPostWht512Smem& sm = *reinterpret_cast<MoeDownPostWht512Smem*>(smem_raw);

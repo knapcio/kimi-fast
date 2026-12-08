@@ -3,12 +3,14 @@
 #include "kimi_fast.h"
 #include "kimi_fast_batch.h"
 #include "kimi_kernels.cuh"
+#include "kimi_moe_decode_wht.h"
 #include "kimi_loader.h"
 #include "kimi_comm_v5_ext.h"
 #include "kimi_pack_bridge.h"
 #include "turbo_boot.h"
 #include "kimi_dspark_tree.h"
 #include "kimi_spec_boost_v7.h"
+#include "../spec_boost_v7/copy_index.hpp"
 #include "../kernels_v5/kda_mla_v5.cuh"
 #include "../kernels_v5/moe_prefill_full.cuh"
 #include "../ctx_v6/kimi_ctx_v6.h"
@@ -98,7 +100,7 @@ struct StartupDigest {
     uint32_t batch_spec_cfg;
 };
 static_assert(sizeof(StartupDigest) == 136u, "StartupDigest wire size must remain 136 bytes");
-static constexpr uint64_t KIMI_V8_DIGEST_MAGIC  = 0x4B494D4956383134ull;  // "KIMIV814" (wire handshake)
+static constexpr uint64_t KIMI_V8_DIGEST_MAGIC  = 0x4B494D4956383135ull;  // "KIMIV815" (wire handshake)
 static constexpr uint64_t KIMI_V8_NVME_FP_MAGIC = 0x4B494D4956383037ull;  // "KIMIV807" (persistent L2 cache compat)
 
 // Lazily allocated chunked-prefill workspace (supports req_m=256 ~85 MiB or 1024 ~330 MiB, reused across prompts!)
@@ -107,6 +109,7 @@ struct PrefillWorkspace {
     bool has_taps    = false;
     uint32_t max_m_cap = 0u;
     void* dev_ptr = nullptr;
+    size_t arena_bytes = 0;
     kimi_v5::KdaPrefillScratch kda_sc;
     kimi_v5::MoePrefillScratch moe_sc;
 
@@ -173,6 +176,7 @@ struct PrefillWorkspace {
 // v8.3 Shared Infrastructure: Host Staging, 1-Kernel C1 Sync, Batch Page Builder,
 // Unique-Union Key Deduplication, and Compact Selected-KV RDMA (SLOT_AUX + BULK)
 // ============================================================================
+static_assert(KIMI_BATCH_MAX_STEP_TOKENS + KIMI_BATCH_TAIL_TOKENS == SCHED_MAX_BATCH_ROWS);
 struct BatchStepGpuMeta {
     int32_t tree_parent[SCHED_MAX_BATCH_ROWS];
     uint32_t num_seqs;
@@ -194,7 +198,7 @@ struct BatchStepGpuMeta {
     uint32_t n_lp[SCHED_MAX_SEQS];
     uint32_t need_dsa_seq[SCHED_MAX_SEQS];
     uint32_t is_prefill[SCHED_MAX_SEQS];
-    uint32_t sample_rows[SCHED_MAX_SEQS];
+    uint32_t sample_rows[SCHED_MAX_BATCH_ROWS];
     uint32_t b_cap;
     uint32_t s_cap;
     uint32_t has_tree_spec;
@@ -221,7 +225,12 @@ struct BatchSeqMeta {
     std::vector<uint32_t> all_tokens;
     std::vector<KimiTokenLogprob> last_logprobs;
     SchedDraftHistory draft_history{176u, 12u * 16u};
-    int32_t  dspark_slot        = -1;   // -1 = unallocated; 0..DSPARK_MULTI_MAX_SLOTS-1
+    spec_boost::CopyIndex copy_index;
+    uint32_t copy_tokens[KIMI_MAX_VERIFY_ROWS - 1u]{};
+    uint32_t copy_history_len = 0, copy_count = 0;
+    bool resume_c1 = false;
+    bool     projected_taps = false;
+    int32_t  dspark_slot        = -1;   // -1 = unallocated; 0..DSPARK_MULTI_KV_SLOTS-1
     uint32_t dspark_kv_min_pos  = 0u;   // Earliest valid KV pos in DSpark multi-slot ring
     uint32_t dspark_kv_len      = 0u;   // Next expected tap pos in DSpark multi-slot
     uint32_t dspark_pending_n   = 0u;   // Pending accepted taps in ba.dspark_acc_taps[dspark_slot] (0..8)
@@ -238,6 +247,8 @@ struct BatchReadback {
 // Pinned host staging block (eliminates unpinned pageable copies & per-array DMA overhead)
 struct BatchHostStaging {
     BatchStepGpuMeta meta;
+    uint32_t sampled[SCHED_MAX_BATCH_ROWS];
+    uint32_t lp_rows[KIMI_BATCH_MAX_CONCURRENCY];
     KimiStepState    step_state;
     uint32_t toks[SCHED_MAX_BATCH_ROWS];
     uint32_t kda_in[SCHED_MAX_BATCH_ROWS];
@@ -252,9 +263,9 @@ struct BatchHostStaging {
     __nv_bfloat16*  sample_dst_banks[KIMI_MAX_BANK + 2];
     uint32_t ancestor_mask[SCHED_MAX_BATCH_ROWS];
     uint32_t node_depths[SCHED_MAX_BATCH_ROWS];
-    uint32_t tap_src_row[KIMI_MAX_DECODE_M];
-    uint32_t tap_dst_slot[KIMI_MAX_DECODE_M];
-    uint32_t tap_dst_pos[KIMI_MAX_DECODE_M];
+    uint32_t tap_src_row[SCHED_MAX_BATCH_ROWS];
+    uint32_t tap_dst_slot[SCHED_MAX_BATCH_ROWS];
+    uint32_t tap_dst_pos[SCHED_MAX_BATCH_ROWS];
     BatchReadback readback;
 };
 
@@ -270,7 +281,9 @@ static inline uint32_t dsa_blks_bucket(uint32_t blks) {
 // Lazily allocated continuous-batching GPU scratch (B <= 64 rows, lazy moe_sc saves 124.8 MiB!)
 struct BatchExecArena {
     static constexpr uint32_t MAX_B = SCHED_MAX_BATCH_ROWS;  // 64
+    static constexpr uint32_t MAX_LOCAL_VOCAB = 27312u;      // largest per-rank LM-head shard
     bool     initialized = false;
+    bool     borrowed = false;
     bool     moe_sc_ready = false;
     bool     h2d_dma_pending = false;
     void*    dev_ptr     = nullptr;
@@ -361,6 +374,14 @@ struct BatchExecArena {
     float*         ms_ar_f32  = nullptr;          // [64, 10752]
     uint8_t*       routed_fp8 = nullptr;          // [64, 3584]
     uint8_t*       routed_sc  = nullptr;          // [64, 112]
+    // Wide verification (17..64 rows): one expert grouping and one shared MLP pass per layer.
+    ActiveExpertGroup* wide_groups   = nullptr;   // [KIMI_MOE_WIDE_MAX_GROUPS]
+    uint32_t*      wide_num_groups   = nullptr;   // [1]
+    uint32_t*      wide_btab         = nullptr;   // [KIMI_MOE_WIDE_MAX_GROUPS, 4, 512]
+    float*         wide_partials     = nullptr;   // [64, 16, 3584] FP32
+    float*         wide_sh_part      = nullptr;   // [KIMI_SHARED_WIDE_PART_FLOATS]
+    uint32_t*      wide_sh_btab      = nullptr;   // [KIMI_SHARED_WIDE_BTAB_WORDS]
+    __nv_bfloat16* wide_logits       = nullptr;   // [64, MAX_LOCAL_VOCAB] one LM-head pass for all rows
     uint32_t*      d_toks     = nullptr;          // [64]
     uint32_t*      d_lpt      = nullptr;          // [max_lpt_pages] (C=1 scratch)
     uint32_t*      d_owned    = nullptr;          // [max_lpt_pages]
@@ -399,7 +420,7 @@ struct BatchExecArena {
     uint32_t* d_row_seq_map       = nullptr;      // [64]
     BatchStepGpuMeta* d_step_meta = nullptr;
     KimiStepState* d_batch_state  = nullptr;      // Dynamic active_rows / tokens for bucketed CUDA Graphs!
-    uint32_t* d_sample_rows       = nullptr;      // [16]
+    uint32_t* d_sample_rows       = nullptr;      // [MAX_B]
     __nv_bfloat16** d_sample_src_banks = nullptr; // [10]
     __nv_bfloat16** d_sample_dst_banks = nullptr; // [10]
     uint32_t* d_c1_owned_cnt      = nullptr;      // [1]
@@ -436,7 +457,8 @@ struct BatchExecArena {
 
 
     bool alloc(uint32_t ws_ranks, uint32_t n_mla, uint32_t max_seq_pages,
-               bool alloc_moe_sc_eager = false);
+               bool alloc_moe_sc_eager = false, void* storage = nullptr, size_t capacity = 0,
+               cudaStream_t stream = nullptr);
     bool needs_dsa_score_scratch_realloc(uint32_t need_keys, uint32_t need_rows = CTX_V6_MAX_TREE_M) const {
         uint32_t rows = std::max<uint32_t>(need_rows, CTX_V6_MAX_TREE_M);
         if (rows > MAX_B) rows = MAX_B;
@@ -552,12 +574,13 @@ struct KimiEngine {
     TurboBootState* turbo = nullptr;  // non-null only with the opt-in --turbo W4A8 dense decode weights
 
     uint32_t batch_digest_interval = 64u;
-    bool     opt_batch_spec           = true;   // KIMI_FAST_BATCH_SPEC (batched 1-pass DSpark for C=2..8)
+    bool     opt_batch_spec           = true;   // KIMI_FAST_BATCH_SPEC (batched DSpark for C=2..16)
     static constexpr uint32_t batch_spec_max_bseq = 8u;
-    static constexpr uint32_t batch_spec_max_rows = 16u;
+    // C=2..8 verify at most KIMI_MAX_DECODE_M rows (graphed); C=9..16 use the wide path.
+    static constexpr uint32_t batch_spec_max_rows = SCHED_MAX_BATCH_ROWS;
     uint32_t batch_spec_window        = 2048u;  // 1024 for sharded pools of at least 2M tokens, otherwise 2048
-    bool     batch_dspark_slots_ready = false;
-    uint8_t  dspark_slot_used[DSPARK_MULTI_MAX_SLOTS] = {};
+    uint32_t batch_dspark_slots = 0u;
+    uint8_t  dspark_slot_used[DSPARK_MULTI_KV_SLOTS] = {};
     bool opt_v8_profile           = false;
     bool opt_v8_profile_done      = false;
     uint32_t pf_v7_chunk_m        = 4096u;
@@ -637,8 +660,39 @@ struct KimiEngine {
         dspark_primed_kv_len = 0u;
     }
 
+    size_t wide_kda_extra_per_layer = 0u;
+    bool wide_results = false;
+    uint32_t result_tail[SCHED_MAX_SEQS][KIMI_BATCH_TAIL_TOKENS]{};
+
+    uint32_t copy_rows(uint32_t sid, uint32_t limit) {
+        auto& m = batch_seqs[sid];
+        if (!wide_results || !sam_enabled || !sam_bypass_enabled || !cfg.enable_dspark || !m.in_decode ||
+            m.top_logprobs || m.all_tokens.empty()) return 0u;
+        const uint32_t pos = uint32_t(m.all_tokens.size() - 1u);
+        // kv_cap is the physical page-rounded floor (>= 2048). Never copy past the
+        // logical context length advertised through kimi_fast_query_caps.
+        const uint32_t cap = std::min(sharded_kv ? max_context_tokens : kv_cap, max_context_tokens);
+        const uint32_t remaining = !m.max_tokens ? UINT32_MAX :
+            (m.generated < m.max_tokens ? m.max_tokens - m.generated : 0u);
+        limit = spec_boost::copy_row_limit(pos, cap, limit, SCHED_PAGE_TOKENS, KIMI_IDX_KEEP, remaining);
+        if (limit <= KIMI_MAX_DECODE_M) return 0;
+        if (m.copy_history_len != m.all_tokens.size()) {
+            uint32_t src = 0;
+            m.copy_history_len = uint32_t(m.all_tokens.size());
+            m.copy_count = m.copy_index.propose(m.all_tokens, SCHED_MAX_BATCH_ROWS, src);
+            if (m.copy_count) {
+                std::copy_n(m.all_tokens.data() + src, m.copy_count - 1, m.copy_tokens);
+            } else {
+                const uint32_t n = sam_grace_wide_copy(sam_ctx, m.all_tokens.data(), m.copy_history_len,
+                                                      m.copy_tokens, SCHED_MAX_BATCH_ROWS - 1u, c1_mirror_seq_id == sid);
+                if (n) m.copy_count = n + 1u;
+            }
+        }
+        return std::min(limit, m.copy_count);
+    }
+
     int32_t alloc_dspark_slot(uint32_t kv_min_pos) {
-        for (uint32_t s = 0u; s < DSPARK_MULTI_MAX_SLOTS; s++) {
+        for (uint32_t s = 0u; s < batch_dspark_slots; s++) {
             if (dspark_slot_used[s] == 0u) {
                 dspark_slot_used[s] = 1u;
                 if (dspark_ctx) dspark_tree_reset_slot(dspark_ctx, s, kv_min_pos);
@@ -649,7 +703,7 @@ struct KimiEngine {
     }
 
     void free_dspark_slot(int32_t& slot) {
-        if (slot >= 0 && uint32_t(slot) < DSPARK_MULTI_MAX_SLOTS) {
+        if (slot >= 0 && uint32_t(slot) < DSPARK_MULTI_KV_SLOTS) {
             dspark_slot_used[slot] = 0u;
         }
         slot = -1;
@@ -876,6 +930,7 @@ struct KimiEngine {
     RouterCand*    router_local_cands = nullptr;       // [16 * 16]
     float*         moe_accum    = nullptr;             // [16 * 3584]
     float*         moe_partials = nullptr;             // [16 * 16 * 3584] 3.67 MiB deterministic L2-resident partials!
+    MoeDecodeWhtTable moe_dec_wht;                     // per-layer decode Pre-/Post-WHT state (15.4 MiB when all 92 layers verify)
     uint8_t*       routed_fp8   = nullptr;             // [16 * 3584]
     uint8_t*       routed_sc  = nullptr;               // [16 * 112]
     float*         shared_out = nullptr;               // [16 * 7168]
@@ -984,6 +1039,9 @@ struct KimiEngine {
     bool alloc_activations_and_state(uint32_t max_ctx_tokens);
 
     // Decode, CUDA graphs, logprobs & dynamic ctx_v6 pass (src/engine_decode.cu)
+    void record_moe_ffn_tail(const LoadedLayer& L, uint32_t l, cudaStream_t st, uint32_t rows, uint32_t max_groups,
+                             __nv_bfloat16* prefix_ptr, const void* pf_next_attn, uint32_t pf_next_attn_b,
+                             ProfileAcc* prof, cudaEvent_t& e_cur);
     void record_pass(cudaStream_t st, uint32_t max_m, uint32_t max_groups,
                      bool inplace_kda, bool tree_mla, bool with_head,
                      ProfileAcc* prof = nullptr, bool with_greedy_argmax = true);

@@ -88,6 +88,14 @@ KimiFastStatus sam_grace_ingest_session(SamGraceCtx* ctx, const uint32_t* tokens
 // Appends shared cross-turn corpus tokens (e.g. repo files / system prompt).
 KimiFastStatus sam_grace_ingest_corpus(SamGraceCtx* ctx, const uint32_t* tokens, uint32_t count);
 
+// Restricts sam_grace_query, bypass and fuse to the session SAM. Ranks that
+// decide locally must not consult a corpus that only some ranks ingested.
+void sam_grace_set_session_only(SamGraceCtx* ctx, uint32_t session_only);
+
+// Copy up to 63 observed successors of a high-confidence suffix into caller storage.
+uint32_t sam_grace_wide_copy(const SamGraceCtx* ctx, const uint32_t* tail, uint32_t length,
+                             uint32_t* tokens, uint32_t capacity, uint32_t use_session);
+
 // Queries session SAM (and optional corpus SAM) for top-2 suffix continuation branches.
 KimiFastStatus sam_grace_query(const SamGraceCtx* ctx,
                                const uint32_t* suffix_tail,

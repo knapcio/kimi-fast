@@ -37,6 +37,30 @@ Opt-in only. Without `--turbo` no code path changes: the lossless MXFP8 default,
 - **Exactness checks:** the boot quantizer matches the host reference byte for byte. W4 → MXFP8 expansion is exact. The W4A8 GEMV and prefill GEMM produce 0-ULP the same output as the MXFP8 kernels on the expanded weights.
 - **Wiring:** `kimi-serve --turbo` → `KimiFastConfig.enable_turbo` (the former padding slot at offset 28, so the struct size is unchanged). `StartupDigest` `sched_ready` bit 15 makes ranks with different settings refuse to start together, and the NVMe prefix-cache fingerprint keeps that bit.
 
+---
+
+## Unreleased — Wave L-1 (wide verification)
+
+- **Fewer collectives per wide step, and C=8 back on B=16 (`src/engine_batch.cu`):** batch steps above 16 rows run the down_proj/router all-gather once per layer instead of once per 16 rows. Wide verify steps (17 to 64 rows) also run the up_proj all-gather once per layer, and the attention/dense BF16 all-reduce once up to 50 rows (two balanced pieces above). That removes 278 collectives per step at B=32, 556 at B=48 and 740 at B=64. Every element is reduced or gathered exactly as before, so outputs are unchanged. The routed FP32 all-reduce and the shared column reduce keep 16-row pieces because their fused kernels take at most 16 rows. C=5..8 verify two rows per stream again (B <= 16, graphed decode path): on 6× Spark, C=8 measured 80.54 tok/s at B=16 against 71.03 tok/s with four rows per stream at B=32. `test_comm_v5` now checks the fused down_proj/router all-gather at 32/48/64 rows and the BF16 add-residual all-reduce at 32/48/50 rows. `test_wide_single_read` adds routed MoE cases where one expert is picked by 9 to 64 rows of a step.
+- **Wide verification reads each weight once per layer (`src/kernels_dense_fp8.cu`, `src/kernels_moe_trellis.cu`, `src/engine_batch.cu`):** at 17 to 64 rows the dense MXFP8 GEMV, routed MoE, shared expert MLP and LM head no longer run once per 16-row tile. Dense and LM-head weight streams per layer drop from 2/3/4 at B=32/48/64 to 1, and shared expert streams from 4/6/8 to 1. A routed expert streams once per 8 picking rows of the whole step instead of once per tile it appears in. Outputs are bit-identical to the tiled path (`build/test_wide_single_read`). The B <= 16 kernels compile to the same SASS as before. Wide steps add about 27 MiB of batch-arena scratch.
+- **Row budgets after merging with Waves I-1/K-3 (`src/engine_batch.cu`, `src/engine_api.cu`):** C=2..8 keep the expert-affinity waterfill over a 16-row budget, so every C=2..8 step stays at B <= 16 on the graphed decode path. Wide copies (B=17..64) run only at C=1: on live 6× Spark, C=4 copy steps averaged 16.53 rows/step and fell back to the ungraphed path (55.84 against 59.07 tok/s). C=9..16 verify three rows per stream (B <= 48) on the wide single-read path. Batch tree KDA keeps the one-wave DFS kernel for B <= 16 and uses the tiled 4-slice kernel only above 16 rows. The startup digest magic moves to `KIMIV815`.
+
+---
+
+## Unreleased — Wave K-6 (decode MoE sign factoring)
+
+Decode-path port of the prefill v7 Pre-WHT FC1 / Post-WHT Down factoring. No new `KIMI_*` variables; `rank*.kimi` and the `StartupDigest` format are untouched. Live 6× Spark (branch build, before the merge with Wave L-1): `C=1` `92.24 ms`/step (p10 `87.23 ms`), `C=2` `44.93 tok/s`, `C=8` `81.76 tok/s`. After the merge, Pre-/Post-WHT runs on the `C=1` decode passes and on batch steps of at most 16 rows (decode-GEMV path). Wide `17..64`-row verify steps and the batch prefill MoE keep the baseline kernels, so their outputs are unchanged.
+
+- **Pre-WHT FC1:** extra CTAs of the existing group-dispatch launch write `x_wht = WHT128(x * signs.in) / sqrt(128)` once per row in FP32 (`224 KiB`). Both decode FC1 kernels then scale it by the expert's per-block `gate_su` / `up_su` magnitude, with no per-expert `wht128` and no `gate_su` / `up_su` reads.
+- **Post-WHT Down:** the Down epilogue writes `gate * m_e[ob] * y` (no `wht128`, no `down_sv` read). The top-16 reduce, or `kimi_comm_v5_ar_f32_routed_norm_quant_fused_postwht` on the fused AllReduce path, applies `signs.out * WHT128` once per row and block.
+- **Compact magnitudes, not a 4 KiB copy:** only the `3584`-wide `gate_su` / `up_su` / `down_sv` vectors are sign-invariant. The `512`-wide vectors are already contiguous `1 KiB` runs in the blob. The side table keeps the `84` block magnitudes per expert (`192 B`, `168 KiB`/layer). Total device memory is `15.39 MiB` per rank for 92 layers.
+- **Fail-closed:** at init every layer goes through the v7 bitwise `MoeV7SignMeta` verifier (`launch_moe_v7_verify_signs`). Each side of each layer falls back to the baseline kernels on any sign mismatch or non-finite scale. On `rank3.kimi`, Pre-WHT verified `92/92` layers and Post-WHT `92/92`.
+- **Parity:** new test `bench/test_decode_moe_wht` (in `make test-unit`). Synthetic layer, `M = 1/6/16`, both FC1 kernels, explicit and `d_state` dispatch: max error `≤ 4.9e-5` of max output. Real `rank3.kimi` layers 1/23/46/69/92: `≤ 7.6e-5`. Single sign flips, `Inf` and `NaN` each disable exactly the affected side. New comm Test 15: `0`-byte diff.
+- **Kernel time (GB10, one layer, median of 200, routing over all 896 experts):** `-0.9%` (`M=1`), `+0.2..0.5%` (`M=2`, noise), `-1.6%` (`M=4`), `-0.9..1.2%` (`M=6`), `-1.0..1.2%` (`M=8`), `-1.7%` (`M=16`) for dispatch + FC1 + Down + reduce. That projects to about `-0.1`, `0`, `-0.45`, `-0.4`, `-0.6` and `-1.7 ms` per 92-layer decode step.
+- **Refactor:** the shared-expert fork, routed MoE and MoE AllReduce tail of `record_pass` and `run_dynamic_ctx_v6_pass` move into `KimiEngine::record_moe_ffn_tail` (`404 → 293` and `366 → 280` lines).
+
+---
+
 ## Unreleased — Wave L-2 (lossless draft boosters)
 
 Draft-side only. Target verification and the emitted token stream are unchanged (`KL = 0.0`), there are no new `KIMI_*` variables, and the `StartupDigest` and `KIMIV807` formats are untouched. Live 6× Spark throughput has not been measured yet.

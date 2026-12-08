@@ -515,7 +515,35 @@ struct ActiveExpertGroup {
     uint8_t  k_slots[8];             // top-k rank index in 0..15 for deterministic partial reduction!
 };
 
-// Build grouped expert dispatch table on GPU from router outputs (M <= 16)
+// Lossless sign-factored decode MoE for one layer (Pre-WHT FC1 / Post-WHT Down, same algebra as the
+// prefill v7 path). gate_su/up_su (signs.in) and down_sv (signs.out) are, for every expert e and 128-block b,
+// m_e[b] * s[k] with one layer-wide sign vector s, so WHT128(x * su) = m[b] * WHT128(x * s) and
+// sum_e g_e * down_sv_e * WHT128(y_e) = s_out * WHT128(sum_e g_e * m_e[b] * y_e). The rank*.kimi layout is
+// untouched; the blobs keep their 24,576 B scales (gate_sv/up_sv/down_su are still read from there).
+// A null mask selects the baseline per-expert WHT path for that side (fail-closed sign verification).
+struct MoeDecodeWht {
+    const uint32_t* sign_in_mask  = nullptr;  // [112] signs.in bitmask, or nullptr (FC1 baseline)
+    const uint32_t* sign_out_mask = nullptr;  // [112] signs.out bitmask, or nullptr (Down baseline)
+    const __half*   mags          = nullptr;  // [896, MOE_DEC_MAG_STRIDE] signed per-block magnitudes
+    float*          x_wht         = nullptr;  // [16, 3584] FP32 scratch: WHT128(x * signs.in) / sqrt(128)
+};
+// Per-expert magnitude record (halves): [0, 56) = half2 {gate_su, up_su} block b0 for kb = 0..27,
+// [64, 92) = down_sv block b0 for ob = 0..27. 192 B/expert, 168 KiB/layer.
+static constexpr uint32_t MOE_DEC_MAG_STRIDE = 96u;
+static constexpr uint32_t MOE_DEC_MAG_DOWN   = 64u;
+
+// Post-WHT is active only when both the mask and the magnitude table exist; every producer and
+// consumer of pre-WHT Down partials must use this predicate so they always agree.
+inline const uint32_t* moe_dec_postwht_mask(const MoeDecodeWht* w) {
+    return (w != nullptr && w->mags != nullptr) ? w->sign_out_mask : nullptr;
+}
+inline bool moe_dec_prewht_on(const MoeDecodeWht* w) {
+    return w != nullptr && w->mags != nullptr && w->x_wht != nullptr && w->sign_in_mask != nullptr;
+}
+
+// Build grouped expert dispatch table on GPU from router outputs (M <= 16).
+// When moe_dec_prewht_on(wht), extra CTAs also write wht->x_wht = WHT128(x_latent * signs.in) for the
+// launched rows (same kernel launch, no extra graph node).
 void launch_moe_group_dispatch(
     const uint32_t* topk_ids,        // [M, 16]
     const float* topk_gates,         // [M, 16]
@@ -523,6 +551,27 @@ void launch_moe_group_dispatch(
     uint32_t* d_num_groups,          // [1]
     const KimiStepState* d_state,
     uint32_t explicit_m,
+    cudaStream_t stream,
+    const MoeDecodeWht* wht = nullptr,
+    const __nv_bfloat16* x_latent = nullptr);  // [M, 3584], required when moe_dec_prewht_on(wht)
+
+// Extract the MoeDecodeWht magnitude record of all 896 experts of one layer (block b0 of gate_su,
+// up_su and down_sv). Meaningful only for the sides whose sign verification passed.
+void launch_moe_decode_extract_mags(const uint8_t* moe_blobs, __half* mags, cudaStream_t stream);
+
+// Wide verification (17..64 rows): one expert grouping for all rows, so an expert's
+// weights stream once per 8 picking rows, not once per 16-row tile. Partials use global
+// rows: [M, 16, 3584].
+constexpr uint32_t KIMI_MOE_WIDE_ROWS       = KIMI_MAX_VERIFY_ROWS;
+constexpr uint32_t KIMI_MOE_WIDE_MAX_GROUPS = KIMI_MOE_WIDE_ROWS * KIMI_TOP_K;  // one per pick at most
+constexpr uint64_t KIMI_SHARED_WIDE_PART_FLOATS = (KIMI_MOE_WIDE_ROWS / 8u) * 7ull * 16384ull;
+constexpr uint64_t KIMI_SHARED_WIDE_BTAB_WORDS  = (KIMI_MOE_WIDE_ROWS / 8u) * 8ull * 512ull;
+void launch_moe_group_dispatch_wide(
+    const uint32_t* topk_ids,        // [M, 16]
+    const float* topk_gates,         // [M, 16]
+    ActiveExpertGroup* groups,       // [KIMI_MOE_WIDE_MAX_GROUPS]
+    uint32_t* d_num_groups,          // [1]
+    uint32_t m,                      // 1..KIMI_MOE_WIDE_ROWS
     cudaStream_t stream);
 
 // Single-CTA Fused TP6 k1p5 FC1 (gate + up + situ_join + wht128 -> compact down_btab)
@@ -534,11 +583,15 @@ void launch_moe_tp6_k1p5_fc1_fused(
     const uint32_t* d_num_groups,
     uint32_t max_groups,
     uint32_t* down_btab,             // [max_groups, 4, 512] compact f16 B-fragments
-    cudaStream_t stream);
+    cudaStream_t stream,
+    const MoeDecodeWht* wht = nullptr);  // Pre-WHT when moe_dec_prewht_on(wht) (x_wht from dispatch)
 
 // QUAD-ob (4 output blocks = 512 cols/CTA) TP6 k1p5 Down with L2::evict_first
 // When moe_partials != nullptr ([M, 16, 3584] L2-resident), writes non-atomic float4 partials
 // and reduces k=0..15 in exact fixed order (100% deterministic, zero atomicAdd, zero memset!).
+// With moe_partials and moe_dec_postwht_mask(wht) != nullptr the partials are PRE-WHT
+// (g * m_e[ob] * y); the reduce (or, with skip_reduce, the consumer of moe_partials) must apply
+// signs.out * WHT128 per 128-column block after the k-sum.
 void launch_moe_tp6_k1p5_down_quadob(
     const uint32_t* down_btab,       // [max_groups, 4, 512]
     const uint8_t* moe_blobs,        // [896 * KIMI_EXPERT_STRIDE_BYTES] contiguous
@@ -551,7 +604,8 @@ void launch_moe_tp6_k1p5_down_quadob(
     const KimiStepState* d_state = nullptr,
     uint32_t explicit_m = 0u,
     const uint32_t* topk_ids = nullptr,
-    bool skip_reduce = false);
+    bool skip_reduce = false,
+    const MoeDecodeWht* wht = nullptr);
 
 // Fast trellis_k2 (K2=4) Shared MLP (FFN_TP6 = 1024, HIDDEN = 7168, supports M=1..16!)
 void launch_shared_k2_mlp(
@@ -566,6 +620,19 @@ void launch_shared_k2_mlp(
     uint32_t explicit_m,
     cudaStream_t stream,
     float* partial_scratch = nullptr);  // optional dedicated 64 KiB [16384] FP32 scratch (required for M>8!)
+
+// Shared MLP for 1..KIMI_MOE_WIDE_ROWS explicit rows that streams each shared weight once
+// for all rows. Bit-identical per row to launch_shared_k2_mlp. Returns false on bad args
+// or a launch error.
+bool launch_shared_k2_mlp_wide(
+    const __nv_bfloat16* x_ffn,      // [rows, 7168]
+    const uint8_t* gate_k2, const uint8_t* up_k2, const uint8_t* down_k2,
+    const __half* scales_f16,
+    uint32_t* btab_scratch,          // [KIMI_SHARED_WIDE_BTAB_WORDS]
+    float* partial_scratch,          // [KIMI_SHARED_WIDE_PART_FLOATS]
+    float* out_hidden,               // [rows, 7168] FP32
+    uint32_t rows,
+    cudaStream_t stream);
 
 // Prefill TP6 k1p5 MoE (bm = 64 WITH PF_WT_DB = true!)
 void launch_moe_tp6_k1p5_prefill(

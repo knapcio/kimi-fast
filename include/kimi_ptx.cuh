@@ -276,6 +276,21 @@ __device__ __forceinline__ void wht128(float v[4], float scale) {
     for (uint32_t i = 0u; i < 4u; i++) v[i] *= scale;
 }
 
+// Flip v[j] by the per-column sign bit of a 112-word MoeV7SignMeta mask for 128-column block `blk`
+// (lane l = columns 4l..4l+3). Exact (sign-bit XOR only).
+__device__ __forceinline__ void apply_sign_mask128(float v[4], const uint32_t* __restrict__ sign_mask, uint32_t blk) {
+    const uint32_t lane = threadIdx.x & 31u;
+    const uint32_t sb   = (sign_mask[(blk << 2u) + (lane >> 3u)] >> ((lane & 7u) << 2u)) & 0xFu;
+#pragma unroll
+    for (uint32_t j = 0u; j < 4u; j++) v[j] = __uint_as_float(__float_as_uint(v[j]) ^ (((sb >> j) & 1u) << 31u));
+}
+
+// Post-WHT finalize of one 128-column block: v <- signs.out * WHT128(v) / sqrt(128). Whole warp converged.
+__device__ __forceinline__ void postwht_signs128(float v[4], const uint32_t* __restrict__ sign_mask, uint32_t blk) {
+    wht128(v, INV_SQRT128);
+    apply_sign_mask128(v, sign_mask, blk);
+}
+
 // Q14.17 MoE Down accumulator -> FP32 for one 128-column output block `ob` (one warp, lane l = columns 4l..4l+3).
 // sign_mask == nullptr: plain int -> float * 2^-17 (baseline Down fallback). Otherwise WHT128 * 1/sqrt(128) and the
 // per-column output sign flip; an all-zero block stays +0.0f. Every MoE Down finalizer calls this one function, so
@@ -286,11 +301,7 @@ __device__ __forceinline__ float4 finalize_down_q14(int4 q, const uint32_t* __re
                   __int2float_rn(q.z) * kInvQ14_17, __int2float_rn(q.w) * kInvQ14_17};
     if (sign_mask != nullptr) {
         if (__all_sync(0xFFFFFFFFu, (q.x | q.y | q.z | q.w) == 0)) return make_float4(0.0f, 0.0f, 0.0f, 0.0f);
-        wht128(v, INV_SQRT128);
-        const uint32_t lane = threadIdx.x & 31u;
-        const uint32_t sb   = (sign_mask[(ob << 2u) + (lane >> 3u)] >> ((lane & 7u) << 2u)) & 0xFu;
-#pragma unroll
-        for (uint32_t j = 0u; j < 4u; j++) v[j] = __uint_as_float(__float_as_uint(v[j]) ^ (((sb >> j) & 1u) << 31u));
+        postwht_signs128(v, sign_mask, ob);
     }
     return make_float4(v[0], v[1], v[2], v[3]);
 }

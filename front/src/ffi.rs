@@ -185,6 +185,16 @@ pub struct KimiBatchSeqResult {
     pub reserved: [u64; 4],
 }
 
+impl KimiBatchSeqResult {
+    fn step_tokens<'a>(&'a self, tail: &'a [u32]) -> impl Iterator<Item = u32> + 'a {
+        self.tokens
+            .iter()
+            .chain(tail)
+            .take(self.num_tokens as usize)
+            .copied()
+    }
+}
+
 impl Default for KimiBatchSeqResult {
     fn default() -> Self {
         Self {
@@ -242,15 +252,19 @@ type FnSeqAcquire = unsafe extern "C" fn(
 ) -> i32;
 type FnBatchStep =
     unsafe extern "C" fn(*mut KimiFastHandle, *const u32, u32, *mut KimiBatchSeqResult) -> i32;
+const BATCH_TAIL_TOKENS: usize = 48;
+type BatchTail = [u32; BATCH_TAIL_TOKENS];
+type FnBatchStepWide = unsafe extern "C" fn(
+    *mut KimiFastHandle,
+    *const u32,
+    u32,
+    *mut KimiBatchSeqResult,
+    *mut BatchTail,
+) -> i32;
 type FnSeqRelease = unsafe extern "C" fn(*mut KimiFastHandle, u32) -> i32;
 type FnSeqSetLogprobs = unsafe extern "C" fn(*mut KimiFastHandle, u32, u32) -> i32;
-type FnSeqStepLogprobs = unsafe extern "C" fn(
-    *mut KimiFastHandle,
-    u32,
-    *mut KimiTokenLogprob,
-    u32,
-    *mut u32,
-) -> i32;
+type FnSeqStepLogprobs =
+    unsafe extern "C" fn(*mut KimiFastHandle, u32, *mut KimiTokenLogprob, u32, *mut u32) -> i32;
 
 #[derive(Clone, Copy)]
 struct SingleLogprobsVtable {
@@ -262,6 +276,7 @@ struct SingleLogprobsVtable {
 struct BatchVtable {
     seq_acquire: FnSeqAcquire,
     batch_step: FnBatchStep,
+    batch_step_wide: Option<FnBatchStepWide>,
     seq_release: FnSeqRelease,
     seq_set_logprobs: Option<FnSeqSetLogprobs>,
     seq_step_logprobs: Option<FnSeqStepLogprobs>,
@@ -453,6 +468,11 @@ impl KimiFastLib {
                             batch_step: unsafe {
                                 std::mem::transmute::<*mut c_void, FnBatchStep>(step)
                             },
+                            batch_step_wide: opt_sym("kimi_fast_batch_step_wide").map(
+                                |ptr| unsafe {
+                                    std::mem::transmute::<*mut c_void, FnBatchStepWide>(ptr)
+                                },
+                            ),
                             seq_release: unsafe {
                                 std::mem::transmute::<*mut c_void, FnSeqRelease>(rel)
                             },
@@ -727,6 +747,7 @@ fn route_step_result(
     vtable: &BatchVtable,
     handle: *mut KimiFastHandle,
     raw_lps: &mut Vec<KimiTokenLogprob>,
+    tail: &[u32],
 ) -> bool {
     if res.status != 0 {
         let _ = seq.tx.try_send(BatchEvent::Error(format!(
@@ -742,7 +763,14 @@ fn route_step_result(
         seq.stats.record(drafted, accepted_draft);
     }
 
-    let count = (res.num_tokens as usize).min(KIMI_BATCH_MAX_STEP_TOKENS);
+    // Wide steps return tokens beyond KIMI_BATCH_MAX_STEP_TOKENS in `tail`.
+    let count = res.num_tokens as usize;
+    if count > res.tokens.len() + tail.len() {
+        let _ = seq
+            .tx
+            .try_send(BatchEvent::Error(format!("Invalid result length {count}")));
+        return true;
+    }
     let mut lp_ready = false;
     if count > 0
         && let Some(req_k) = seq.top_logprobs
@@ -785,7 +813,7 @@ fn route_step_result(
     };
     let mut hit_stop = false;
     let mut hit_len = false;
-    for (tok_idx, &tok) in res.tokens.iter().take(count).enumerate() {
+    for (tok_idx, tok) in res.step_tokens(tail).enumerate() {
         if seq.stop_ids.contains(&tok) {
             hit_stop = true;
             break;
@@ -831,6 +859,130 @@ fn route_step_result(
         true
     } else {
         false
+    }
+}
+
+
+fn admit_pending(
+    guard: &HandleGuard,
+    vtable: BatchVtable,
+    max_concurrency: usize,
+    active: &mut Vec<ActiveBatchSeq>,
+    pending: &mut VecDeque<PendingBatchReq>,
+    zombie_releases: &mut Vec<u32>,
+    healthy: &AtomicBool,
+    prefix_counters: &PrefixCacheCounters,
+    release_seq: &impl Fn(u32, &mut Vec<u32>),
+    consecutive_priority: &mut usize,
+) {
+    // 3. Admit pending requests up to `max_concurrency` (counting unreleased zombie slots!).
+    while active.len() + zombie_releases.len() < max_concurrency {
+        let Some(req) = pick_admission(pending.iter().map(|r| r.priority), *consecutive_priority)
+            .and_then(|idx| pending.remove(idx))
+        else {
+            break;
+        };
+        if req.cancel.load(Ordering::Acquire) || req.tx.is_closed() {
+            continue;
+        }
+        if req.params.prompt.is_empty() {
+            let _ = req.tx.try_send(BatchEvent::Error("empty prompt".into()));
+            continue;
+        }
+        if !healthy.load(Ordering::Acquire) {
+            let _ = req.tx.try_send(BatchEvent::Error(
+                "engine unhealthy after prior fatal device/RDMA error".into(),
+            ));
+            continue;
+        }
+
+        let mut seq_id: u32 = 0;
+        let mut prefix_hit: u32 = 0;
+        // Safety: handle owned exclusively by worker; prompt buffer lives across the FFI call.
+        let rc = unsafe {
+            (vtable.seq_acquire)(
+                guard.handle,
+                req.params.prompt.as_ptr(),
+                req.params.prompt.len() as u32,
+                req.params.seed,
+                req.params.temperature,
+                req.params.top_p,
+                req.params.max_tokens.max(1) as u32,
+                &mut seq_id,
+                &mut prefix_hit,
+            )
+        };
+
+        if rc == 0 {
+            let prompt_len_u32 = req.params.prompt.len() as u32;
+            if prefix_hit > prompt_len_u32
+                || !prefix_hit.is_multiple_of(KIMI_BATCH_PREFIX_BLOCK_TOKENS)
+            {
+                release_seq(seq_id, zombie_releases);
+                let _ = req.tx.try_send(BatchEvent::Error(format!(
+                    "kimi_fast_seq_acquire returned invalid prefix_hit_tokens={prefix_hit} for prompt_len={prompt_len_u32}"
+                )));
+                continue;
+            }
+            prefix_counters.record_acquire(u64::from(prefix_hit));
+            if let Some(req_k) = req.params.top_logprobs {
+                let Some(set_lp) = vtable.seq_set_logprobs else {
+                    release_seq(seq_id, zombie_releases);
+                    let _ = req.tx.try_send(BatchEvent::Error(
+                        "logprobs symbols unavailable in loaded libkimi_fast.so".into(),
+                    ));
+                    continue;
+                };
+                let extract_k = (req_k as u32).clamp(1, KIMI_MAX_TOP_LOGPROBS as u32);
+                // Safety: seq_id was just acquired and guard.handle is exclusively owned here.
+                let lprc = unsafe { set_lp(guard.handle, seq_id, extract_k) };
+                if lprc != 0 {
+                    release_seq(seq_id, zombie_releases);
+                    let _ = req.tx.try_send(BatchEvent::Error(format!(
+                        "kimi_fast_seq_set_logprobs failed: {lprc}"
+                    )));
+                    continue;
+                }
+            }
+            if req
+                .tx
+                .try_send(BatchEvent::Admitted {
+                    prefix_hit_tokens: prefix_hit,
+                })
+                .is_err()
+            {
+                release_seq(seq_id, zombie_releases);
+                continue;
+            }
+            *consecutive_priority = if req.priority {
+                *consecutive_priority + 1
+            } else {
+                0
+            };
+            active.push(ActiveBatchSeq {
+                seq_id,
+                max_tokens: req.params.max_tokens.max(1),
+                stop_ids: req.params.stop_ids,
+                top_logprobs: req.params.top_logprobs,
+                generated: 0,
+                prefix_hit_tokens: prefix_hit,
+                stats: SpecStats::default(),
+                cancel: req.cancel,
+                tx: req.tx,
+                _hold: req.hold,
+            });
+        } else if rc == KIMI_BATCH_ERR_ADMISSION || (rc == -2 && !active.is_empty()) {
+            // Transient admission backpressure: requeue at front and step active sequences first.
+            pending.push_front(req);
+            break;
+        } else {
+            if rc <= -2 && rc != KIMI_BATCH_ERR_ADMISSION && rc != -11 && rc != -12 {
+                healthy.store(false, Ordering::Release);
+            }
+            let _ = req.tx.try_send(BatchEvent::Error(format!(
+                "kimi_fast_seq_acquire failed: {rc}"
+            )));
+        }
     }
 }
 
@@ -920,116 +1072,18 @@ fn run_batch_worker(
             }
         }
 
-        // 3. Admit pending requests up to `max_concurrency` (counting unreleased zombie slots!).
-        while active.len() + zombie_releases.len() < max_concurrency {
-            let Some(req) =
-                pick_admission(pending.iter().map(|r| r.priority), consecutive_priority)
-                    .and_then(|idx| pending.remove(idx))
-            else {
-                break;
-            };
-            if req.cancel.load(Ordering::Acquire) || req.tx.is_closed() {
-                continue;
-            }
-            if req.params.prompt.is_empty() {
-                let _ = req.tx.try_send(BatchEvent::Error("empty prompt".into()));
-                continue;
-            }
-            if !healthy.load(Ordering::Acquire) {
-                let _ = req.tx.try_send(BatchEvent::Error(
-                    "engine unhealthy after prior fatal device/RDMA error".into(),
-                ));
-                continue;
-            }
-
-            let mut seq_id: u32 = 0;
-            let mut prefix_hit: u32 = 0;
-            // Safety: handle owned exclusively by worker; prompt buffer lives across the FFI call.
-            let rc = unsafe {
-                (vtable.seq_acquire)(
-                    guard.handle,
-                    req.params.prompt.as_ptr(),
-                    req.params.prompt.len() as u32,
-                    req.params.seed,
-                    req.params.temperature,
-                    req.params.top_p,
-                    req.params.max_tokens.max(1) as u32,
-                    &mut seq_id,
-                    &mut prefix_hit,
-                )
-            };
-
-            if rc == 0 {
-                let prompt_len_u32 = req.params.prompt.len() as u32;
-                if prefix_hit > prompt_len_u32
-                    || !prefix_hit.is_multiple_of(KIMI_BATCH_PREFIX_BLOCK_TOKENS)
-                {
-                    release_seq(seq_id, &mut zombie_releases);
-                    let _ = req.tx.try_send(BatchEvent::Error(format!(
-                        "kimi_fast_seq_acquire returned invalid prefix_hit_tokens={prefix_hit} for prompt_len={prompt_len_u32}"
-                    )));
-                    continue;
-                }
-                prefix_counters.record_acquire(u64::from(prefix_hit));
-                if let Some(req_k) = req.params.top_logprobs {
-                    let Some(set_lp) = vtable.seq_set_logprobs else {
-                        release_seq(seq_id, &mut zombie_releases);
-                        let _ = req.tx.try_send(BatchEvent::Error(
-                            "logprobs symbols unavailable in loaded libkimi_fast.so".into(),
-                        ));
-                        continue;
-                    };
-                    let extract_k = (req_k as u32).clamp(1, KIMI_MAX_TOP_LOGPROBS as u32);
-                    // Safety: seq_id was just acquired and guard.handle is exclusively owned here.
-                    let lprc = unsafe { set_lp(guard.handle, seq_id, extract_k) };
-                    if lprc != 0 {
-                        release_seq(seq_id, &mut zombie_releases);
-                        let _ = req.tx.try_send(BatchEvent::Error(format!(
-                            "kimi_fast_seq_set_logprobs failed: {lprc}"
-                        )));
-                        continue;
-                    }
-                }
-                if req
-                    .tx
-                    .try_send(BatchEvent::Admitted {
-                        prefix_hit_tokens: prefix_hit,
-                    })
-                    .is_err()
-                {
-                    release_seq(seq_id, &mut zombie_releases);
-                    continue;
-                }
-                consecutive_priority = if req.priority {
-                    consecutive_priority + 1
-                } else {
-                    0
-                };
-                active.push(ActiveBatchSeq {
-                    seq_id,
-                    max_tokens: req.params.max_tokens.max(1),
-                    stop_ids: req.params.stop_ids,
-                    top_logprobs: req.params.top_logprobs,
-                    generated: 0,
-                    prefix_hit_tokens: prefix_hit,
-                    stats: SpecStats::default(),
-                    cancel: req.cancel,
-                    tx: req.tx,
-                    _hold: req.hold,
-                });
-            } else if rc == KIMI_BATCH_ERR_ADMISSION || (rc == -2 && !active.is_empty()) {
-                // Transient admission backpressure: requeue at front and step active sequences first.
-                pending.push_front(req);
-                break;
-            } else {
-                if rc <= -2 && rc != KIMI_BATCH_ERR_ADMISSION && rc != -11 && rc != -12 {
-                    healthy.store(false, Ordering::Release);
-                }
-                let _ = req.tx.try_send(BatchEvent::Error(format!(
-                    "kimi_fast_seq_acquire failed: {rc}"
-                )));
-            }
-        }
+        admit_pending(
+            &guard,
+            vtable,
+            max_concurrency,
+            &mut active,
+            &mut pending,
+            &mut zombie_releases,
+            &healthy,
+            &prefix_counters,
+            &release_seq,
+            &mut consecutive_priority,
+        );
 
         if active.is_empty() {
             // If no sequences are active and pending requests cannot be admitted, fail cleanly
@@ -1053,14 +1107,25 @@ fn run_batch_worker(
             seq_ids[idx] = seq.seq_id;
         }
 
-        // Safety: handle owned exclusively by worker; arrays sized to n_active <= 16.
+        let mut tails = [[0; BATCH_TAIL_TOKENS]; KIMI_BATCH_MAX_CONCURRENCY];
+        // Safety: the worker owns the handle and both output arrays cover every active sequence.
         let rc = unsafe {
-            (vtable.batch_step)(
-                guard.handle,
-                seq_ids.as_ptr(),
-                n_active as u32,
-                results.as_mut_ptr(),
-            )
+            if let Some(step) = vtable.batch_step_wide {
+                step(
+                    guard.handle,
+                    seq_ids.as_ptr(),
+                    n_active as u32,
+                    results.as_mut_ptr(),
+                    tails.as_mut_ptr(),
+                )
+            } else {
+                (vtable.batch_step)(
+                    guard.handle,
+                    seq_ids.as_ptr(),
+                    n_active as u32,
+                    results.as_mut_ptr(),
+                )
+            }
         };
 
         if rc != 0 {
@@ -1085,12 +1150,18 @@ fn run_batch_worker(
             else {
                 continue;
             };
+            let tail: &[u32] = if vtable.batch_step_wide.is_some() {
+                &tails[res_idx]
+            } else {
+                &[]
+            };
             if route_step_result(
                 &mut active[active_idx],
                 res,
                 &vtable,
                 guard.handle,
                 &mut raw_lps,
+                tail,
             ) {
                 finished_indices.push(active_idx);
             }
@@ -1776,6 +1847,20 @@ impl FastEngine {
 mod tests {
     use super::*;
     use std::mem::{align_of, offset_of, size_of};
+
+    #[test]
+    fn wide_step_tokens_preserve_order_and_length() {
+        let mut result = KimiBatchSeqResult::default();
+        for (i, token) in result.tokens.iter_mut().enumerate() {
+            *token = i as u32;
+        }
+        let tail: BatchTail = std::array::from_fn(|i| (i + KIMI_BATCH_MAX_STEP_TOKENS) as u32);
+        for count in [0, 1, 16, 17, 24, 32, 48, 64] {
+            result.num_tokens = count;
+            assert!(result.step_tokens(&tail).eq(0..count));
+        }
+        assert!(result.step_tokens(&[]).eq(0..16));
+    }
 
     #[test]
     fn abi_layout_matches_c_header() {

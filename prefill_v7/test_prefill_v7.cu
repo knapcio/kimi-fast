@@ -25,12 +25,14 @@
 #include <cuda_runtime.h>
 #include <algorithm>
 #include <cfloat>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <random>
 #include <string>
+#include <thread>
 #include <vector>
 
 #define CHECK_CUDA(expr) do {                                                                 \
@@ -2932,6 +2934,123 @@ static bool moe_f2_fail_closed(const MoeTestBufs& b, kimi_v7::MoeV7SignMeta* d_s
     return ok;
 }
 
+// Post-WHT clip forced ONLY in output blocks 22..23 (last two blocks of the third pass of the {8,8,8,4} plan):
+// down_sv magnitudes of blocks 22..23 are raised to FP16 max in every expert (signs kept, so verify_signs still
+// certifies sign_out_ok = 1). Pass 2's BM=80 Down must clip and clear sign_out_ok mid-run; pass 3's Down must
+// exit CTA-uniformly (no barrier deadlock). Blocks 0..15 keep the post-WHT result bit-for-bit; blocks 16..27
+// must equal the baseline Down bit-for-bit.
+static bool moe_f2_clip_blocks_22_23(const MoeTestBufs& b) {
+    constexpr uint32_t M        = 512u;
+    constexpr uint32_t W        = KIMI_ROUTED_HIDDEN;
+    constexpr uint32_t COL_FB   = 16u * 128u;                        // first block of the third pass
+    constexpr size_t   SC_DN_SV = 3584u + 512u + 3584u + 512u + 512u;  // SC_DOWN_SV (halfwords)
+    constexpr size_t   CLIP_B0  = 22u, CLIP_NB = 2u;
+    constexpr uint64_t META_SUB = 9215u;                             // MOE_V7_SIGN_META_SUB in moe_prefill_v7.cu
+    const size_t n = size_t(M) * W;
+    const size_t total_blob_bytes = size_t(KIMI_EXPERTS) * size_t(KIMI_EXPERT_STRIDE_BYTES);
+    bool ok = true;
+
+    uint8_t* d_clip_blobs = nullptr;
+    float* d_out3 = nullptr;
+    CHECK_CUDA(cudaMalloc(&d_clip_blobs, total_blob_bytes));
+    CHECK_CUDA(cudaMalloc(&d_out3, n * sizeof(float)));
+    CHECK_CUDA(cudaMemcpy(d_clip_blobs, b.blobs, total_blob_bytes, cudaMemcpyDefault));
+    {
+        const size_t off   = size_t(3u * KIMI_EXPERT_CODES_BYTES) + (SC_DN_SV + CLIP_B0 * 128u) * sizeof(uint16_t);
+        const size_t width = CLIP_NB * 128u * sizeof(uint16_t);
+        std::vector<uint16_t> h_sv(size_t(KIMI_EXPERTS) * CLIP_NB * 128u);
+        CHECK_CUDA(cudaMemcpy2D(h_sv.data(), width, d_clip_blobs + off, KIMI_EXPERT_STRIDE_BYTES,
+                                width, KIMI_EXPERTS, cudaMemcpyDeviceToHost));
+        for (uint16_t& h : h_sv) h = static_cast<uint16_t>((h & 0x8000u) | 0x7BFFu);  // +/-65504, sign kept
+        CHECK_CUDA(cudaMemcpy2D(d_clip_blobs + off, KIMI_EXPERT_STRIDE_BYTES, h_sv.data(), width,
+                                width, KIMI_EXPERTS, cudaMemcpyHostToDevice));
+    }
+
+    struct PassLog {
+        uint32_t calls = 0u;
+        bool ok = true;
+        static void on_pass(void* u, uint32_t pass, uint32_t n_passes, uint32_t ob0, uint32_t ob_cnt, cudaStream_t) {
+            static constexpr uint32_t kOb0[4] = {0u, 8u, 16u, 24u};
+            static constexpr uint32_t kCnt[4] = {8u, 8u, 8u, 4u};
+            auto* s = static_cast<PassLog*>(u);
+            if (pass != s->calls || n_passes != 4u || pass >= 4u || ob0 != kOb0[pass] || ob_cnt != kCnt[pass]) s->ok = false;
+            s->calls++;
+        }
+    } log_clip{}, log_ref{};
+    kimi_v7::MoeDownPassCallbacks cb_clip{}, cb_ref{};
+    cb_clip.on_pass_done = cb_ref.on_pass_done = &PassLog::on_pass;
+    cb_clip.ob_step_override = cb_ref.ob_step_override = 8u;
+    cb_clip.user = &log_clip;
+    cb_ref.user  = &log_ref;
+
+    const auto* d_scr_meta = reinterpret_cast<const kimi_v7::MoeV7SignMeta*>(b.sc_ext->down_pre_btab + META_SUB * 512u);
+    auto sync_or_die = [&](const char* what) {
+        cudaEvent_t ev;
+        CHECK_CUDA(cudaEventCreateWithFlags(&ev, cudaEventDisableTiming));
+        CHECK_CUDA(cudaEventRecord(ev, b.stream));
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(30);
+        cudaError_t q;
+        while ((q = cudaEventQuery(ev)) == cudaErrorNotReady) {
+            if (std::chrono::steady_clock::now() > deadline) {
+                fprintf(stderr, "  [FAIL] WaveF2 clip blocks 22-23: %s did not finish in 30 s (deadlock)!\n", what);
+                std::_Exit(3);
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        CHECK_CUDA(q);
+        CHECK_CUDA(cudaEventDestroy(ev));
+    };
+
+    // 1) Clip run: post-WHT {8,8,8,4} on the clip-forcing blobs (fresh verify_signs, no cached meta).
+    CHECK_CUDA(cudaMemsetAsync(d_out3, 0x5A, n * sizeof(float), b.stream));
+    const bool ok_clip = kimi_v7::launch_moe_prefill_v7(
+        b.d_lat, b.d_tids, b.d_tg, d_clip_blobs, d_out3, M, *b.sc_ext, b.stream, b.d_ext, 6500u, &cb_clip, 0, 1, nullptr);
+    sync_or_die("post-WHT clip run");
+    kimi_v7::MoeV7SignMeta h_clip_meta{};
+    CHECK_CUDA(cudaMemcpy(&h_clip_meta, d_scr_meta, sizeof(h_clip_meta), cudaMemcpyDeviceToHost));
+
+    // 2) Post-WHT reference on the untouched blobs (blocks 0..15 must match bit-for-bit).
+    CHECK_CUDA(cudaMemsetAsync(b.d_out1, 0x7F, n * sizeof(float), b.stream));
+    const bool ok_ref = kimi_v7::launch_moe_prefill_v7(
+        b.d_lat, b.d_tids, b.d_tg, b.blobs, b.d_out1, M, *b.sc_ext, b.stream, b.d_ext, 6500u, &cb_ref, 0, 1, nullptr);
+    sync_or_die("post-WHT reference run");
+    kimi_v7::MoeV7SignMeta h_ref_meta{};
+    CHECK_CUDA(cudaMemcpy(&h_ref_meta, d_scr_meta, sizeof(h_ref_meta), cudaMemcpyDeviceToHost));
+
+    // 3) Baseline Down on the clip-forcing blobs (blocks 16..27 must match bit-for-bit).
+    CHECK_CUDA(cudaMemsetAsync(b.d_out2, 0xA5, n * sizeof(float), b.stream));
+    const bool ok_base = kimi_v7::launch_moe_prefill_v7(
+        b.d_lat, b.d_tids, b.d_tg, d_clip_blobs, b.d_out2, M, *b.sc_ext, b.stream, b.d_ext, 6500u, nullptr, 0, 0, nullptr);
+    sync_or_die("baseline run");
+
+    std::vector<float> h_clip(n), h_ref(n), h_base(n);
+    CHECK_CUDA(cudaMemcpy(h_clip.data(), d_out3, n * sizeof(float), cudaMemcpyDeviceToHost));
+    CHECK_CUDA(cudaMemcpy(h_ref.data(), b.d_out1, n * sizeof(float), cudaMemcpyDeviceToHost));
+    CHECK_CUDA(cudaMemcpy(h_base.data(), b.d_out2, n * sizeof(float), cudaMemcpyDeviceToHost));
+    uint64_t diff_pw = 0ull, diff_fb = 0ull, nonfin = 0ull;
+    for (size_t r = 0; r < M; r++) {
+        for (uint32_t c = 0; c < W; c++) {
+            const size_t i = r * W + c;
+            if (!std::isfinite(h_clip[i])) nonfin++;
+            const float want = (c < COL_FB) ? h_ref[i] : h_base[i];
+            if (std::memcmp(&h_clip[i], &want, sizeof(float)) != 0) (c < COL_FB ? diff_pw : diff_fb)++;
+        }
+    }
+    printf("  [WaveF2 Clip blocks 22-23 M=%u] ok=(%d,%d,%d) passes=(%u,%u) sign_out_ok clip/ref=%u/%u "
+           "bitdiff pw[0..15]=%llu fb[16..27]=%llu nonfin=%llu\n",
+           M, ok_clip ? 1 : 0, ok_ref ? 1 : 0, ok_base ? 1 : 0, log_clip.calls, log_ref.calls,
+           h_clip_meta.sign_out_ok, h_ref_meta.sign_out_ok,
+           (unsigned long long)diff_pw, (unsigned long long)diff_fb, (unsigned long long)nonfin);
+    if (!ok_clip || !ok_ref || !ok_base || !log_clip.ok || !log_ref.ok || log_clip.calls != 4u || log_ref.calls != 4u ||
+        h_clip_meta.sign_out_ok != 0u || h_ref_meta.sign_out_ok != 1u || diff_pw != 0ull || diff_fb != 0ull || nonfin != 0ull) {
+        fprintf(stderr, "  [FAIL] WaveF2 clip in blocks 22-23 did not fall back bit-exactly!\n");
+        ok = false;
+    }
+    cudaFree(d_out3);
+    cudaFree(d_clip_blobs);
+    return ok;
+}
+
 static bool test_moe_prefill_v7(const kimi::LoadedLayer& l1, cudaStream_t stream) {
     printf("\n===========================================================================\n");
     printf("[6/6] moe_prefill_v7 — Zero-Host-Sync 4xC BM=32 + L2 7x5k Down & Scatter\n");
@@ -3154,6 +3273,7 @@ static bool test_moe_prefill_v7(const kimi::LoadedLayer& l1, cudaStream_t stream
         MoeTestBufs bufs{blobs, d_lat, d_tids, d_tg, d_out1, d_out2, d_ext, &sc_ext, stream};
         if (!moe_f2_parity_arms(bufs, d_sign_meta)) ok = false;
         if (!moe_f2_fail_closed(bufs, d_sign_meta, h_sign_meta)) ok = false;
+        if (!moe_f2_clip_blocks_22_23(bufs)) ok = false;
         cudaFree(d_sign_meta);
     }
 
