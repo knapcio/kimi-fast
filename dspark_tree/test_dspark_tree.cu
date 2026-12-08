@@ -942,6 +942,92 @@ static bool test_w6a8_layers(const DSparkWeightsRef& w, cudaStream_t stream) {
     return ok;
 }
 
+// 5g. Row-sliced w_fc (the engine's TP6 head compaction): a context holding only rank 2's fc rows [2432, 3616)
+// must draft bit-identical trees to one reading those rows out of the full tensor (C=1 chunked ingest, single
+// pass, graph replay, batched slots), and a slice without a sharded allgather is refused.
+template<class MakeReq>
+static bool test_sliced_fc(const DSparkWeightsRef& w, cudaStream_t st, MakeReq make_req) {
+    constexpr uint32_t off = 2432u, cnt = 1184u, K = DSPARK_TAP_CONCAT;
+    DSparkWeightsRef w_full = w;
+    w_full.fc_out_offset     = off;
+    w_full.fc_out_count      = cnt;
+    w_full.fc_allgather_fn   = &mock_sharded_fc_allgather;
+    w_full.fc_allgather_user = nullptr;
+    DeviceArray<uint8_t> ws(size_t(cnt) * K), ss(size_t(cnt) * (K / 32u));
+    bool ok = ws.p && ss.p &&
+              cudaMemcpy(ws.p, w.w_fc + size_t(off) * K, size_t(cnt) * K, cudaMemcpyDeviceToDevice) == cudaSuccess &&
+              cudaMemcpy(ss.p, w.s_fc + size_t(off) * (K / 32u), size_t(cnt) * (K / 32u),
+                         cudaMemcpyDeviceToDevice) == cudaSuccess;
+    DSparkWeightsRef w_sl = w_full;
+    w_sl.w_fc = ws.p;
+    w_sl.s_fc = ss.p;
+    w_sl.fc_rows_sliced = 1u;
+    DSparkWeightsRef w_bad = w_sl;
+    w_bad.fc_allgather_fn = nullptr;
+    DSparkTreeCtx *c_full = nullptr, *c_sl = nullptr, *c_bad = nullptr;
+    const KimiFastStatus bad_rc = dspark_tree_init(&w_bad, 2048u, &c_bad);
+    ok = ok && bad_rc == KIMI_FAST_ERR_INVALID_ARG && !c_bad &&
+         dspark_tree_init(&w_full, 2048u, &c_full) == KIMI_FAST_OK &&
+         dspark_tree_init(&w_sl, 2048u, &c_sl) == KIMI_FAST_OK &&
+         dspark_tree_init_multi_slots(c_full, 4u, 2048u) == KIMI_FAST_OK &&
+         dspark_tree_init_multi_slots(c_sl, 4u, 2048u) == KIMI_FAST_OK;
+    // C=1: 70 taps (chunked ingest), then 3 and 9 taps (single pass), eager and graph replay; taps are real
+    // embedding rows.
+    uint32_t same = 0u, steps = 0u, pos = 0u;
+    const uint32_t tap_counts[] = {70u, 3u, 9u, 1u, 5u, 2u};
+    for (uint32_t i = 0; ok && i < 6u; i++) {
+        const uint32_t n = tap_counts[i];
+        const __nv_bfloat16* ptrs[DSPARK_NUM_TAPS];
+        for (uint32_t t = 0; t < DSPARK_NUM_TAPS; t++) {
+            ptrs[t] = w.embed_tokens + (uint64_t(1000u + 977u * t) + pos) * DSPARK_HIDDEN;
+        }
+        pos += n;
+        auto cfg = dspark_tree_default_config();
+        DSparkDraftTree ta{}, tb{};
+        cudaStream_t s = (i & 1u) ? st : nullptr;
+        ok = dspark_tree_draft_step_5ptrs(c_full, ptrs, n, pos, 700u + i, &cfg, nullptr, &ta, nullptr, s) == KIMI_FAST_OK &&
+             dspark_tree_draft_step_5ptrs(c_sl, ptrs, n, pos, 700u + i, &cfg, nullptr, &tb, nullptr, s) == KIMI_FAST_OK &&
+             cudaStreamSynchronize(st) == cudaSuccess && cudaDeviceSynchronize() == cudaSuccess;
+        same += ok && !std::memcmp(&ta, &tb, sizeof(ta));
+        steps++;
+    }
+    // Batched slots with 5 / 8 / 9 / 16 pending taps in total (the 5e sequence).
+    uint32_t bsame = 0u, bsteps = 0u;
+    for (uint32_t s = 0u; ok && s < 4u; s++) {
+        dspark_tree_reset_slot(c_full, s, 0u);
+        dspark_tree_reset_slot(c_sl, s, 0u);
+    }
+    const DSparkBatchSeqReq rounds[4][4] = {
+        {make_req(0u, 111u, 2u, 3u, 4u, 2u, 3u, 2u, 0u, 0u), make_req(1u, 222u, 1u, 3u, 4u, 2u, 3u, 1u, 0u, 0u),
+         make_req(2u, 333u, 1u, 3u, 4u, 2u, 3u, 1u, 0u, 0u), make_req(3u, 444u, 1u, 3u, 4u, 2u, 3u, 1u, 0u, 0u)},
+        {make_req(0u, 511u, 4u, 3u, 4u, 2u, 3u, 2u, 2u, 0u), make_req(1u, 622u, 3u, 3u, 4u, 2u, 3u, 2u, 1u, 0u),
+         make_req(2u, 733u, 3u, 3u, 4u, 2u, 3u, 2u, 1u, 0u), make_req(3u, 844u, 3u, 3u, 4u, 2u, 3u, 2u, 1u, 0u)},
+        {make_req(0u, 911u, 7u, 3u, 4u, 2u, 3u, 3u, 4u, 0u), make_req(1u, 1022u, 5u, 3u, 4u, 2u, 3u, 2u, 3u, 0u),
+         make_req(2u, 1133u, 5u, 3u, 4u, 2u, 3u, 2u, 3u, 0u), make_req(3u, 1244u, 5u, 3u, 4u, 2u, 3u, 2u, 3u, 0u)},
+        {make_req(0u, 1311u, 11u, 3u, 4u, 2u, 3u, 4u, 7u, 0u), make_req(1u, 1422u, 9u, 3u, 4u, 2u, 3u, 4u, 5u, 0u),
+         make_req(2u, 1533u, 9u, 3u, 4u, 2u, 3u, 4u, 5u, 0u), make_req(3u, 1644u, 9u, 3u, 4u, 2u, 3u, 4u, 5u, 0u)},
+    };
+    for (uint32_t r = 0u; ok && r < 4u; r++) {
+        DSparkDraftTree ta[4] = {}, tb[4] = {};
+        ok = verify_slots(st, "SlicedFC_full", c_full, rounds[r], 4u, 1u, 1u, ta) &&
+             verify_slots(st, "SlicedFC_slice", c_sl, rounds[r], 4u, 1u, 1u, tb);
+        for (uint32_t q = 0u; ok && q < 4u; q++) {
+            bsame += !std::memcmp(&ta[q], &tb[q], sizeof(ta[q]));
+            bsteps++;
+        }
+    }
+    std::printf("  [5g] row-sliced w_fc (rank 2 rows [%u, %u), %.1f MiB vs %.1f MiB full) vs full-tensor sharded fc: "
+                "C=1 %u/%u, batched %u/%u identical trees | slice without allgather -> %d (expect %d)\n",
+                off, off + cnt, double(size_t(cnt) * (K + K / 32u)) / 1048576.0,
+                double(size_t(DSPARK_HIDDEN) * (K + K / 32u)) / 1048576.0, same, steps, bsame, bsteps, int(bad_rc),
+                int(KIMI_FAST_ERR_INVALID_ARG));
+    dspark_tree_free(c_full);
+    dspark_tree_free(c_sl);
+    ok = ok && same == steps && bsame == bsteps && bsteps == 16u;
+    if (!ok) std::fprintf(stderr, "FAIL: row-sliced w_fc parity\n");
+    return ok;
+}
+
 // Batched draft slots, KV history updates, sharded FC, and invalid requests.
 // ============================================================================
 static bool test_batched_dspark_slots(const DSparkWeightsRef& w) {
@@ -1210,6 +1296,9 @@ static bool test_batched_dspark_slots(const DSparkWeightsRef& w) {
             return false;
         }
     }
+
+    // 5g. Row-sliced w_fc (the engine's TP6 head compaction) vs the full tensor, see test_sliced_fc.
+    if (!test_sliced_fc(w, st, make_req)) { cleanup(); return false; }
 
     // 5f. API validation guards: duplicate slot_id, uninitialized slot history, invalid head ratio
     {

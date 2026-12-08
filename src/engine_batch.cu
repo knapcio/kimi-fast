@@ -2400,12 +2400,11 @@ struct C1ShardedPass {
     const bool     is_gumbel   = (e.sampling_temp > 0.0f);
     const uint32_t pf_cap      = DECODE_L2_PREFETCH_BYTES;
     const bool     opt_tap_ov  = e.dspark_tap_overlap_active_for_pass(with_head);
-    const bool     fc_sharded  = (opt_tap_ov && e.rdma_enabled &&
-                                  e.cfg.world_size == 6u && e.comm_mem.loopback_mode == 0u);
-    const uint32_t fc_off  = fc_sharded ? ((e.cfg.rank < 2u) ? (e.cfg.rank * 1216u) : (2432u + (e.cfg.rank - 2u) * 1184u)) : 0u;
-    const uint32_t fc_cnt  = fc_sharded ? ((e.cfg.rank < 2u) ? 1216u : 1184u) : KIMI_HIDDEN;
-    const uint8_t* w_fc_sl = opt_tap_ov ? (e.dspark.w_fc + uint64_t(fc_off) * DSPARK_TAP_CONCAT) : nullptr;
-    const uint8_t* s_fc_sl = opt_tap_ov ? (e.dspark.s_fc + uint64_t(fc_off) * (DSPARK_TAP_CONCAT >> 5u)) : nullptr;
+    const bool     fc_sharded  = opt_tap_ov && e.dspark_fc_tp6_sharded();
+    const uint32_t fc_off  = fc_sharded ? dspark_fc_tp6_offset(e.cfg.rank) : 0u;
+    const uint32_t fc_cnt  = fc_sharded ? dspark_fc_tp6_count(e.cfg.rank) : KIMI_HIDDEN;
+    const uint8_t* w_fc_sl = opt_tap_ov ? e.dspark.fc_w_rows(fc_off) : nullptr;
+    const uint8_t* s_fc_sl = opt_tap_ov ? e.dspark.fc_s_rows(fc_off) : nullptr;
     uint32_t dsa_send_k{};
 
     KimiFastStatus prepare() {
@@ -5070,12 +5069,10 @@ struct BatchStep::Recorder {
         return step.capture_taps && step.use_decode_gemv && engine.dspark_tap_overlap_active_for_pass(true);
     }
 
-    bool sharded_fc() const {
-        return engine.rdma_enabled && engine.cfg.world_size == 6u && !engine.comm_mem.loopback_mode;
-    }
+    bool sharded_fc() const { return engine.dspark_fc_tp6_sharded(); }
 
     uint32_t fc_count() const {
-        return sharded_fc() ? (engine.cfg.rank < 2u ? 1216u : 1184u) : KIMI_HIDDEN;
+        return sharded_fc() ? dspark_fc_tp6_count(engine.cfg.rank) : KIMI_HIDDEN;
     }
 
     bool record_tap(const __nv_bfloat16* prefix, uint32_t ti) {
@@ -5083,15 +5080,13 @@ struct BatchStep::Recorder {
             return cudaMemcpyAsync(ba.dspark_taps + uint64_t(ti) * SCHED_MAX_BATCH_ROWS * KIMI_HIDDEN,
                                    prefix, uint64_t(B_grid) * KIMI_HIDDEN * 2u,
                                    cudaMemcpyDeviceToDevice, st) == cudaSuccess;
-        const uint32_t rank = engine.cfg.rank;
-        uint32_t off = sharded_fc() ? (rank < 2u ? rank * 1216u : 2432u + (rank - 2u) * 1184u) : 0u;
+        const uint32_t off = sharded_fc() ? dspark_fc_tp6_offset(engine.cfg.rank) : 0u;
         if (ti && cudaStreamWaitEvent(st, engine.ev_tap_join, 0) != cudaSuccess) return false;
         dspark_tree_quant_single_tap_state(prefix, engine.dspark_fc_tap_q, engine.dspark_fc_tap_s, d_bs, B_grid, st);
         if (cudaEventRecord(engine.ev_tap_split, st) != cudaSuccess ||
             cudaStreamWaitEvent(engine.stream_side, engine.ev_tap_split, 0) != cudaSuccess) return false;
         dspark_tree_fc_kslice_state(engine.dspark_fc_tap_q, engine.dspark_fc_tap_s,
-            engine.dspark.w_fc + uint64_t(off) * DSPARK_TAP_CONCAT,
-            engine.dspark.s_fc + uint64_t(off) * (DSPARK_TAP_CONCAT / 32u), engine.dspark_fc_acc_f32,
+            engine.dspark.fc_w_rows(off), engine.dspark.fc_s_rows(off), engine.dspark_fc_acc_f32,
             sharded_fc() ? engine.dspark_fc_local_bf16 : engine.dspark_ctx_all_bf16,
             d_bs, B_grid, fc_count(), ti, engine.stream_side);
         return cudaEventRecord(engine.ev_tap_join, engine.stream_side) == cudaSuccess;

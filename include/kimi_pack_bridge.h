@@ -60,11 +60,13 @@ bool pack_v6_release_dense_slabs(PackV6OwnedHandle* handle, const std::vector<Pa
 bool pack_v6_vocab_spans(PackV6OwnedHandle* handle, std::vector<PackDenseSpan>& out);
 bool pack_v6_release_vocab_slabs(PackV6OwnedHandle* handle, const std::vector<PackDenseSpan>& spans,
                                  const std::vector<uint8_t>& live, uint64_t* released_bytes);
-// Draft-only W6A8 DSpark layers: after dspark_tree_init copied the layer weights and norms into its own arena,
-// releases every SEC_DSPARK VMM slab that holds nothing but tensors referenced by dspark.layers[] (the slabs shared
-// with w_fc, the Markov / confidence heads or any other tensor stay mapped). Same zero-page re-backing and
-// failure contract as pack_v6_release_dense_slabs. Returns true with 0 bytes when the pack has no SEC_DSPARK.
-bool pack_v6_release_dspark_layer_slabs(PackV6OwnedHandle* handle, const LoadedDSpark& dspark,
-                                        uint64_t* released_bytes);
+// Releases every SEC_DSPARK VMM slab whose tensors all start at a pointer in `dropped` (tensors the engine no
+// longer reads: the MXFP8 layers once dspark_tree_init holds draft-only W6A8 copies, and the head tensors once
+// LoadedDSpark::compact_head moved them). Slabs holding any other tensor stay mapped; slabs released by an
+// earlier call are skipped, so the call can be repeated with a growing list. Same zero-page re-backing and
+// failure contract as pack_v6_release_dense_slabs; released_bytes counts this call's slabs only. Returns true
+// with 0 bytes when the pack has no SEC_DSPARK.
+bool pack_v6_release_dspark_slabs(PackV6OwnedHandle* handle, const std::vector<const void*>& dropped,
+                                  uint64_t* released_bytes);
 
 }  // namespace kimi

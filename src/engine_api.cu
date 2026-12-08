@@ -1170,8 +1170,45 @@ struct EngineInit {
         return KIMI_FAST_OK;
     }
 
+    // pack_v6 DSpark tensors the engine no longer reads (pack_v6_release_dspark_slabs releases their slabs).
+    std::vector<const void*> dspark_dropped;
+
+    // TP6-sharded fc: each rank reads only its fc rows, so the head (this rank's w_fc / s_fc rows, both norms, the
+    // confidence and Markov heads) moves into one compact cudaMalloc arena and the original head storage is
+    // returned: the safetensors head arena, or every pack_v6 SEC_DSPARK slab holding only head tensors (the slab
+    // shared with the layers follows in release_dspark_mxfp8_layers). Byte-identical copies, so drafts are
+    // unchanged. Best effort: if the arena cannot be allocated the full head stays in place.
+    KimiFastStatus compact_dspark_head() {
+        auto& d = eng->dspark;
+        const void* old[] = {d.w_fc, d.s_fc, d.hidden_norm, d.final_norm, d.conf_w, d.conf_b, d.markov_w1, d.markov_w2};
+        const uint32_t row0 = kimi::dspark_fc_tp6_offset(cfg->rank), rows = kimi::dspark_fc_tp6_count(cfg->rank);
+        if (!d.compact_head(row0, rows)) {
+            std::fprintf(stderr, "[kimi_fast r%u] DSpark head compaction skipped (allocation or copy failed); the "
+                         "full w_fc stays in place\n", cfg->rank);
+            return KIMI_FAST_OK;
+        }
+        uint64_t released = 0ull;
+        if (d.buf.ptr) {
+            released = d.buf.alloc_bytes;
+            if (!d.buf.free()) {
+                std::fprintf(stderr, "[kimi_fast r%u] freeing the DSpark head arena failed\n", cfg->rank);
+                return KIMI_FAST_ERR_CUDA;
+            }
+        } else if (eng->pack_v6_handle) {
+            dspark_dropped.insert(dspark_dropped.end(), std::begin(old), std::end(old));
+            if (!kimi::pack_v6_release_dspark_slabs(eng->pack_v6_handle, dspark_dropped, &released)) {
+                std::fprintf(stderr, "[kimi_fast r%u] releasing the DSpark head slabs failed\n", cfg->rank);
+                return KIMI_FAST_ERR_CUDA;
+            }
+        }
+        std::fprintf(stderr, "[kimi_fast r%u] DSpark head compacted (w_fc TP6 rows [%u, %u), 0-ULP): %.1f MiB arena, "
+                     "%.1f MiB released\n", cfg->rank, row0, row0 + rows, double(d.head_dev_bytes) / 1048576.0,
+                     double(released) / 1048576.0);
+        return KIMI_FAST_OK;
+    }
+
     // The DSpark context holds W6 copies of its layer weights and norms (draft_w6a8_layers): return the MXFP8 layer
-    // storage (the safetensors layer arena, or the pack's SEC_DSPARK slabs that hold only layer tensors) and clear
+    // storage (the safetensors layer arena, or the pack's SEC_DSPARK slabs that hold only dropped tensors) and clear
     // the now dangling layer pointers.
     KimiFastStatus release_dspark_mxfp8_layers() {
         uint64_t released = 0ull;
@@ -1181,10 +1218,16 @@ struct EngineInit {
                 std::fprintf(stderr, "[kimi_fast r%u] freeing the MXFP8 DSpark layer arena failed\n", cfg->rank);
                 return KIMI_FAST_ERR_CUDA;
             }
-        } else if (eng->pack_v6_handle &&
-                   !kimi::pack_v6_release_dspark_layer_slabs(eng->pack_v6_handle, eng->dspark, &released)) {
-            std::fprintf(stderr, "[kimi_fast r%u] releasing the MXFP8 DSpark layer slabs failed\n", cfg->rank);
-            return KIMI_FAST_ERR_CUDA;
+        } else if (eng->pack_v6_handle) {
+            for (const auto& L : eng->dspark.layers) {
+                dspark_dropped.insert(dspark_dropped.end(),
+                                      {L.input_ln, L.post_ln, L.q_norm, L.k_norm, L.w_q, L.s_q, L.w_k, L.s_k, L.w_v,
+                                       L.s_v, L.w_o, L.s_o, L.w_gate, L.s_gate, L.w_up, L.s_up, L.w_down, L.s_down});
+            }
+            if (!kimi::pack_v6_release_dspark_slabs(eng->pack_v6_handle, dspark_dropped, &released)) {
+                std::fprintf(stderr, "[kimi_fast r%u] releasing the MXFP8 DSpark layer slabs failed\n", cfg->rank);
+                return KIMI_FAST_ERR_CUDA;
+            }
         }
         for (auto& L : eng->dspark.layers) L = kimi::LoadedDSparkLayer{};
         std::fprintf(stderr, "[kimi_fast r%u] DSpark W6A8 draft layers (draft-only, lossless): %.1f MiB of MXFP8 "
@@ -1195,20 +1238,20 @@ struct EngineInit {
     KimiFastStatus init_draft_and_capture_graphs() {
         // 5. Initialize the TP6 DSpark SpecTree runtime (draft-only W6A8 layers)
         if (eng->dspark.loaded) {
+            const KimiFastStatus head_status = eng->dspark_fc_tp6_sharded() ? compact_dspark_head() : KIMI_FAST_OK;
             DSparkWeightsRef dref{};
             kimi::dspark::fill_weights_from_loaded(
                 eng->dspark,
                 static_cast<const __nv_bfloat16*>(eng->embed_buf.ptr),
                 eng->w_lm_head, eng->s_lm_head,
                 eng->vocab_offset, eng->vocab_count, dref);
-            if (eng->rdma_enabled && cfg->world_size == 6u && eng->comm_mem.loopback_mode == 0u) {
+            if (eng->dspark_fc_tp6_sharded()) {
                 dref.allreduce_fn         = &kimi::KimiEngine::dspark_allreduce_cb;
                 dref.allreduce_user       = eng;
                 dref.shortlist_merge_fn   = &kimi::KimiEngine::dspark_shortlist_merge_cb;
                 dref.shortlist_merge_user = eng;
-                const uint32_t r = cfg->rank;
-                dref.fc_out_offset     = (r < 2u) ? (r * 1216u) : (2432u + (r - 2u) * 1184u);
-                dref.fc_out_count      = (r < 2u) ? 1216u : 1184u;
+                dref.fc_out_offset     = kimi::dspark_fc_tp6_offset(cfg->rank);
+                dref.fc_out_count      = kimi::dspark_fc_tp6_count(cfg->rank);
                 dref.fc_allgather_fn   = &kimi::KimiEngine::dspark_fc_allgather_cb;
                 dref.fc_allgather_user = eng;
                 dref.callbacks_graph_safe = 1u;
@@ -1239,7 +1282,9 @@ struct EngineInit {
             // Draft-only W6A8 layers: lossless (the target verifies every draft token) and the context keeps its
             // own copies, so the MXFP8 layer storage is released before the ranks agree on the init status.
             dref.draft_w6a8_layers = kimi::KIMI_DSPARK_DRAFT_W6A8 ? 1u : 0u;
-            auto init_status = dspark_tree_init(&dref, DSPARK_SLIDING_WINDOW, &eng->dspark_ctx);
+            auto init_status = (head_status == KIMI_FAST_OK)
+                                   ? dspark_tree_init(&dref, DSPARK_SLIDING_WINDOW, &eng->dspark_ctx)
+                                   : head_status;
             if (init_status == KIMI_FAST_OK && dref.draft_w6a8_layers) init_status = release_dspark_mxfp8_layers();
             if (dref.agree_batch_launch) {
                 uint8_t ready = 1;

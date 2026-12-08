@@ -205,12 +205,11 @@ void KimiEngine::record_pass(cudaStream_t st, uint32_t max_m, uint32_t max_group
 
     const uint32_t pf_cap          = DECODE_L2_PREFETCH_BYTES;
     const bool opt_tap_ov          = dspark_tap_overlap_active_for_pass(with_head);
-    const bool fc_sharded  = (opt_tap_ov && rdma_enabled &&
-                              cfg.world_size == 6u && comm_mem.loopback_mode == 0u);
-    const uint32_t fc_off  = fc_sharded ? ((cfg.rank < 2u) ? (cfg.rank * 1216u) : (2432u + (cfg.rank - 2u) * 1184u)) : 0u;
-    const uint32_t fc_cnt  = fc_sharded ? ((cfg.rank < 2u) ? 1216u : 1184u) : KIMI_HIDDEN;
-    const uint8_t* w_fc_sl = opt_tap_ov ? (dspark.w_fc + uint64_t(fc_off) * DSPARK_TAP_CONCAT) : nullptr;
-    const uint8_t* s_fc_sl = opt_tap_ov ? (dspark.s_fc + uint64_t(fc_off) * (DSPARK_TAP_CONCAT >> 5u)) : nullptr;
+    const bool fc_sharded  = opt_tap_ov && dspark_fc_tp6_sharded();
+    const uint32_t fc_off  = fc_sharded ? dspark_fc_tp6_offset(cfg.rank) : 0u;
+    const uint32_t fc_cnt  = fc_sharded ? dspark_fc_tp6_count(cfg.rank) : KIMI_HIDDEN;
+    const uint8_t* w_fc_sl = opt_tap_ov ? dspark.fc_w_rows(fc_off) : nullptr;
+    const uint8_t* s_fc_sl = opt_tap_ov ? dspark.fc_s_rows(fc_off) : nullptr;
 
     uint32_t kda_idx = 0, mla_idx = 0;
     uint32_t bank_cnt = 0;
@@ -777,12 +776,11 @@ KimiFastStatus KimiEngine::run_dynamic_ctx_v6_pass(const KimiStepState& eff_stat
 
     const uint32_t pf_cap          = DECODE_L2_PREFETCH_BYTES;
     const bool opt_tap_ov          = dspark_tap_overlap_active_for_pass(with_head);
-    const bool fc_sharded  = (opt_tap_ov && rdma_enabled &&
-                              cfg.world_size == 6u && comm_mem.loopback_mode == 0u);
-    const uint32_t fc_off  = fc_sharded ? ((cfg.rank < 2u) ? (cfg.rank * 1216u) : (2432u + (cfg.rank - 2u) * 1184u)) : 0u;
-    const uint32_t fc_cnt  = fc_sharded ? ((cfg.rank < 2u) ? 1216u : 1184u) : KIMI_HIDDEN;
-    const uint8_t* w_fc_sl = opt_tap_ov ? (dspark.w_fc + uint64_t(fc_off) * DSPARK_TAP_CONCAT) : nullptr;
-    const uint8_t* s_fc_sl = opt_tap_ov ? (dspark.s_fc + uint64_t(fc_off) * (DSPARK_TAP_CONCAT >> 5u)) : nullptr;
+    const bool fc_sharded  = opt_tap_ov && dspark_fc_tp6_sharded();
+    const uint32_t fc_off  = fc_sharded ? dspark_fc_tp6_offset(cfg.rank) : 0u;
+    const uint32_t fc_cnt  = fc_sharded ? dspark_fc_tp6_count(cfg.rank) : KIMI_HIDDEN;
+    const uint8_t* w_fc_sl = opt_tap_ov ? dspark.fc_w_rows(fc_off) : nullptr;
+    const uint8_t* s_fc_sl = opt_tap_ov ? dspark.fc_s_rows(fc_off) : nullptr;
 
     uint32_t kda_idx = 0, mla_idx = 0, bank_cnt = 0;
     for (uint32_t l = 0; l < num_layers; l++) {

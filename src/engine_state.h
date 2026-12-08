@@ -70,6 +70,10 @@ static constexpr uint32_t SHARDED_PF_2STAGE_MIN_KV = 16384u;
 // tree and its collectives are rank-replicated): StartupDigest sched_ready bit 24, masked from the NVMe fingerprint.
 static constexpr bool KIMI_DSPARK_DRAFT_W6A8 = true;
 
+// TP6 DSpark fc row split of the sharded projection + fc_allgather: ranks 0..1 own 1216 rows, ranks 2..5 own 1184.
+inline uint32_t dspark_fc_tp6_offset(uint32_t rank) { return (rank < 2u) ? rank * 1216u : 2432u + (rank - 2u) * 1184u; }
+inline uint32_t dspark_fc_tp6_count(uint32_t rank) { return (rank < 2u) ? 1216u : 1184u; }
+
 // Startup cross-rank handshake digest (prevents silent collective desync across 6 Sparks!)
 struct StartupDigest {
     uint64_t magic;
@@ -786,6 +790,10 @@ struct KimiEngine {
 
     bool has_dspark_loaded() const { return dspark.loaded; }
     bool has_dspark_ctx() const { return dspark_ctx != nullptr; }
+    // The DSpark fc projection runs TP6 row-sharded (each rank its fc rows + fc_allgather).
+    bool dspark_fc_tp6_sharded() const {
+        return rdma_enabled && cfg.world_size == 6u && comm_mem.loopback_mode == 0u;
+    }
     uint32_t dspark_tap_layer(uint32_t ti) const { return dspark.tap_layers[ti]; }
     uint32_t dspark_budget_B() const { return dspark_cfg.budget_B; }
 
@@ -856,6 +864,7 @@ struct KimiEngine {
     bool dspark_tap_overlap_active_for_pass(bool with_head) const {
         if (!with_head || !w_lm_head || !final_norm ||
             !has_dspark_ctx() || !dspark.w_fc || !dspark.s_fc ||
+            (dspark.fc_sliced() && !dspark_fc_tp6_sharded()) ||  // a compacted head holds only the TP6 rows
             !dspark_fc_tap_q || !dspark_ctx_all_bf16 ||
             !ev_tap_split || !ev_tap_join || !stream_side) {
             return false;

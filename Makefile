@@ -174,6 +174,10 @@ build/test_z2b_mxfp8_parity: bench/test_z2b_mxfp8_parity.cu bench/z2b_mxfp8_synt
 build/test_z2b_engine_wire: bench/test_z2b_engine_wire.cu $(Z2B_HDRS) $(LIB_OBJS) $(ALL_LIBS) | build
 	$(NVCC) $(NVCCFLAGS) -Ipack_v6 bench/test_z2b_engine_wire.cu $(LIB_OBJS) $(ALL_LIBS) $(LDFLAGS) -o $@
 
+# TP6 DSpark head compaction on a real rank pack (w_fc row slice + head arena, SEC_DSPARK release, draft parity).
+build/test_dspark_head_compact: bench/test_dspark_head_compact.cu include/kimi_pack_bridge.h include/kimi_loader.h $(LIB_OBJS) $(ALL_LIBS) | build
+	$(NVCC) $(NVCCFLAGS) bench/test_dspark_head_compact.cu $(LIB_OBJS) $(ALL_LIBS) $(LDFLAGS) -o $@
+
 build/z2b_ptxas.log: src/kernels_z2b_mxfp8.cu src/z2b_dense.cu $(Z2B_HDRS) include/kimi_ptx.cuh include/kimi_kernels.cuh $(FLAGS_STAMP) | build
 	( $(NVCC) $(NVCCFLAGS) -c src/kernels_z2b_mxfp8.cu -o build/z2b_ptxas_check.o && \
 	  $(NVCC) $(NVCCFLAGS) -c src/z2b_dense.cu -o build/z2b_dense_ptxas_check.o ) > $@ 2>&1 || (cat $@; exit 1)

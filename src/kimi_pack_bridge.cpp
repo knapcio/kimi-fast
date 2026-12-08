@@ -325,8 +325,8 @@ bool pack_v6_release_vocab_slabs(PackV6OwnedHandle* handle, const std::vector<Pa
     return release_section_slabs(handle->box, sec, "SEC_VOCAB", spans, live, released_bytes);
 }
 
-bool pack_v6_release_dspark_layer_slabs(PackV6OwnedHandle* handle, const LoadedDSpark& dspark,
-                                        uint64_t* released_bytes) {
+bool pack_v6_release_dspark_slabs(PackV6OwnedHandle* handle, const std::vector<const void*>& dropped,
+                                  uint64_t* released_bytes) {
     if (released_bytes) *released_bytes = 0;
     if (!handle || !handle->box) return false;
     const uint32_t sec = section_idx(handle->box, kimi_v6::SEC_DSPARK);
@@ -337,22 +337,13 @@ bool pack_v6_release_dspark_layer_slabs(PackV6OwnedHandle* handle, const LoadedD
         if (spans[i - 1].ptr + spans[i - 1].bytes > spans[i].ptr) return false;  // overlapping descriptors
     }
     std::vector<uintptr_t> dead;
-    for (const auto& L : dspark.layers) {
-        for (const void* p : {static_cast<const void*>(L.input_ln), static_cast<const void*>(L.post_ln),
-                              static_cast<const void*>(L.q_norm), static_cast<const void*>(L.k_norm),
-                              static_cast<const void*>(L.w_q), static_cast<const void*>(L.s_q),
-                              static_cast<const void*>(L.w_k), static_cast<const void*>(L.s_k),
-                              static_cast<const void*>(L.w_v), static_cast<const void*>(L.s_v),
-                              static_cast<const void*>(L.w_o), static_cast<const void*>(L.s_o),
-                              static_cast<const void*>(L.w_gate), static_cast<const void*>(L.s_gate),
-                              static_cast<const void*>(L.w_up), static_cast<const void*>(L.s_up),
-                              static_cast<const void*>(L.w_down), static_cast<const void*>(L.s_down)}) {
-            if (p) dead.push_back(reinterpret_cast<uintptr_t>(p));
-        }
+    dead.reserve(dropped.size());
+    for (const void* p : dropped) {
+        if (p) dead.push_back(reinterpret_cast<uintptr_t>(p));
     }
     std::sort(dead.begin(), dead.end());
-    // Only spans that are exactly a converted layer tensor are dead; anything else (w_fc, markov, norms of the
-    // head, unknown tensors) keeps its slab mapped.
+    // Only spans that are exactly a dropped tensor are dead; anything else (a tensor still in use, an interior
+    // pointer, unknown tensors) keeps its slab mapped.
     std::vector<uint8_t> live(spans.size(), 1u);
     for (size_t i = 0; i < spans.size(); i++) {
         live[i] = std::binary_search(dead.begin(), dead.end(), spans[i].ptr) ? 0u : 1u;

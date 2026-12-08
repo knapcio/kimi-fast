@@ -106,6 +106,65 @@ bool HostNumaBuf::free() {
     return ok;
 }
 
+bool LoadedDSpark::compact_head(uint32_t row0, uint32_t rows) {
+    constexpr uint64_t kFcIn = 35840u, kHidden = 7168u, kMarkovBytes = 163840ull * 512u * 2u;
+    if (!loaded || head_dev || fc_sliced() || rows == 0u || uint64_t(row0) + rows > kHidden || !w_fc || !s_fc ||
+        !hidden_norm || !final_norm || !markov_w1 || !markov_w2) {
+        return false;
+    }
+    const void* src[8] = {w_fc + uint64_t(row0) * kFcIn, s_fc + uint64_t(row0) * (kFcIn / 32u), hidden_norm,
+                          final_norm, conf_w, conf_b, markov_w1, markov_w2};
+    const uint64_t len[8] = {uint64_t(rows) * kFcIn, uint64_t(rows) * (kFcIn / 32u), kHidden * 2u, kHidden * 2u,
+                             conf_w ? 7680u * 2u : 0u, conf_b ? 2u : 0u, kMarkovBytes, kMarkovBytes};
+    uint64_t off[8], total = 0ull;
+    for (int i = 0; i < 8; i++) {
+        off[i] = total;
+        total += (len[i] + 255ull) & ~255ull;
+    }
+    void* arena = nullptr;
+    if (cudaMalloc(&arena, total) != cudaSuccess) {
+        (void)cudaGetLastError();
+        return false;
+    }
+    auto* base = static_cast<uint8_t*>(arena);
+    bool ok = true;
+    for (int i = 0; i < 8 && ok; i++) {
+        if (len[i]) ok = cudaMemcpy(base + off[i], src[i], len[i], cudaMemcpyDefault) == cudaSuccess;
+    }
+    // Device-to-device cudaMemcpy may return before the copy finished: drain it before the sources are released.
+    ok = (cudaDeviceSynchronize() == cudaSuccess) && ok;
+    if (!ok) {
+        (void)cudaGetLastError();
+        cudaFree(arena);
+        return false;
+    }
+    auto bf = [&](int i) { return reinterpret_cast<__nv_bfloat16*>(base + off[i]); };
+    w_fc        = base + off[0];
+    s_fc        = base + off[1];
+    hidden_norm = bf(2);
+    final_norm  = bf(3);
+    conf_w      = conf_w ? bf(4) : nullptr;
+    conf_b      = conf_b ? bf(5) : nullptr;
+    markov_w1   = bf(6);
+    markov_w2   = bf(7);
+    fc_row0 = row0;
+    fc_rows = rows;
+    head_dev = arena;
+    head_dev_bytes = total;
+    return true;
+}
+
+void LoadedDSpark::free() {
+    buf.free();
+    layer_buf.free();
+    if (head_dev) cudaFree(head_dev);
+    head_dev = nullptr;
+    head_dev_bytes = 0ull;
+    fc_row0 = 0u;
+    fc_rows = 7168u;
+    loaded = false;
+}
+
 // ============================================================================
 // 2. Minimal Zero-Dependency Safetensors Header Parser + DONTNEED Streaming Reader
 // ============================================================================

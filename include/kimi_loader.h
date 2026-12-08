@@ -162,8 +162,24 @@ struct LoadedDSpark {
     __nv_bfloat16* markov_w1   = nullptr;                    // [163840, 512]
     __nv_bfloat16* markov_w2   = nullptr;                    // [163840, 512]
     LoadedDSparkLayer layers[5];
+    // TP6-sharded fc (compact_head): w_fc / s_fc hold only global rows [fc_row0, fc_row0 + fc_rows).
+    uint32_t fc_row0 = 0u;
+    uint32_t fc_rows = 7168u;
+    void*    head_dev = nullptr;        // compact_head: cudaMalloc arena holding every live head tensor
+    uint64_t head_dev_bytes = 0ull;
 
-    void free() { buf.free(); layer_buf.free(); loaded = false; }
+    bool fc_sliced() const { return fc_rows != 7168u; }
+    // w_fc / s_fc rows starting at global row `row` (fc_row0 <= row < fc_row0 + fc_rows).
+    const uint8_t* fc_w_rows(uint32_t row) const { return w_fc + uint64_t(row - fc_row0) * 35840u; }
+    const uint8_t* fc_s_rows(uint32_t row) const { return s_fc + uint64_t(row - fc_row0) * (35840u / 32u); }
+    // Copies global rows [row0, row0 + rows) of w_fc / s_fc, both norms, the confidence head and both Markov
+    // matrices byte for byte into one cudaMalloc arena and repoints them there, so the original head storage (the
+    // safetensors head arena `buf` or the pack's SEC_DSPARK slabs) can be released. The TP6-sharded projection
+    // reads only those rows, so drafts stay bit-identical. Returns false with nothing changed on invalid rows, an
+    // already compacted head or an allocation / copy failure.
+    bool compact_head(uint32_t row0, uint32_t rows);
+
+    void free();
 };
 
 // Direct exlr8-v4 loader (zero extra disk usage; streams into 2 MiB HOST_NUMA VMM)

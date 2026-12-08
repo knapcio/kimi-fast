@@ -38,6 +38,9 @@ void fill_weights_from_loaded(
     out.mask_token_id  = loaded.mask_token_id ? loaded.mask_token_id : DSPARK_MASK_TOKEN;
     out.w_fc           = loaded.w_fc;
     out.s_fc           = loaded.s_fc;
+    // A compacted head holds only the TP6 rows [fc_row0, fc_row0 + fc_rows); the caller sets the matching
+    // fc_out_offset / fc_out_count and the sharded fc_allgather_fn (dspark_tree_init validates them).
+    out.fc_rows_sliced = loaded.fc_sliced() ? 1u : 0u;
     out.hidden_norm    = loaded.hidden_norm;
     out.final_norm     = loaded.final_norm;
     out.conf_w         = loaded.conf_w;
@@ -550,8 +553,9 @@ static KimiFastStatus run_dspark_fc_project(
 {
     using namespace kimi::dspark;
     if (is_sharded_fc_active(ctx, rows)) {
-        const uint8_t* w_slice = ctx->w.w_fc + uint64_t(ctx->w.fc_out_offset) * ctx->fc_in;
-        const uint8_t* s_slice = ctx->w.s_fc + uint64_t(ctx->w.fc_out_offset) * (ctx->fc_in >> 5u);
+        const uint64_t row0 = ctx->w.fc_rows_sliced ? 0ull : uint64_t(ctx->w.fc_out_offset);
+        const uint8_t* w_slice = ctx->w.w_fc + row0 * ctx->fc_in;
+        const uint8_t* s_slice = ctx->w.s_fc + row0 * (ctx->fc_in >> 5u);
         Mxfp8Seg fc_seg = {w_slice, s_slice, ctx->d_tp_tmp, ctx->w.fc_out_count, 0u};
         launch_dspark_mxfp8_gemv(ctx->d_tap_q, ctx->d_tap_s, &fc_seg, 1u, rows, ctx->fc_in, stream, M_dev);
         int rc = ctx->w.fc_allgather_fn(ctx->w.fc_allgather_user, ctx->d_tp_tmp,
@@ -559,6 +563,7 @@ static KimiFastStatus run_dspark_fc_project(
         if (rc != 0) return KIMI_FAST_ERR_RDMA;
         return KIMI_FAST_OK;
     }
+    if (ctx->w.fc_rows_sliced) return KIMI_FAST_ERR_INVALID_ARG;  // the other ranks' rows are not held here
     Mxfp8Seg fc_seg = {ctx->w.w_fc, ctx->w.s_fc, ctx->d_ctx_bf16, DSPARK_HIDDEN, 0u};
     launch_dspark_mxfp8_gemv(ctx->d_tap_q, ctx->d_tap_s, &fc_seg, 1u, rows, ctx->fc_in, stream, M_dev);
     return KIMI_FAST_OK;
@@ -1023,6 +1028,16 @@ KimiFastStatus dspark_tree_init(
         return KIMI_FAST_ERR_INVALID_ARG;
     }
     if (ctx->w.mask_token_id == 0u)  ctx->w.mask_token_id  = DSPARK_MASK_TOKEN;
+    // A row-sliced w_fc is only usable through the sharded projection (every chunk of <= MAX_TAP_CHUNK rows
+    // fits is_sharded_fc_active's scratch bound for a TP6 slice).
+    if (ctx->w.fc_rows_sliced &&
+        (!ctx->w.fc_allgather_fn || ctx->w.fc_out_count == 0u || ctx->w.fc_out_count >= DSPARK_HIDDEN ||
+         (ctx->w.fc_out_offset & 7u) != 0u || (ctx->w.fc_out_count & 7u) != 0u ||
+         uint64_t(ctx->w.fc_out_offset) + ctx->w.fc_out_count > DSPARK_HIDDEN ||
+         uint64_t(MAX_TAP_CHUNK) * ctx->w.fc_out_count > uint64_t(MAX_BLK_ROWS) * DSPARK_HIDDEN)) {
+        delete ctx;
+        return KIMI_FAST_ERR_INVALID_ARG;
+    }
 
     ctx->max_kv_len  = max_kv_len ? max_kv_len : DSPARK_SLIDING_WINDOW;
     ctx->q_dim       = ctx->w.local_q_heads * DSPARK_HEAD_DIM;

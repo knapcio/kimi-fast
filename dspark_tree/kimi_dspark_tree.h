@@ -144,6 +144,11 @@ typedef struct DSparkWeightsRef {
     // beside them. Lossless (KL = 0): the target verifies every draft token. After a successful init the context
     // no longer reads layers[], so the caller may release that storage. w_fc stays MXFP8. 0 = MXFP8 layers.
     uint32_t               draft_w6a8_layers;
+    // 1 = w_fc / s_fc hold only this rank's TP6 rows [fc_out_offset, fc_out_offset + fc_out_count): row 0 of the
+    // pointers is global row fc_out_offset. Requires fc_allgather_fn and a valid TP6 slice (init returns
+    // KIMI_FAST_ERR_INVALID_ARG otherwise); a projection that cannot run sharded then fails instead of reading the
+    // missing rows. Bit-identical to the full tensor (the sharded path reads only these rows). 0 = all 7168 rows.
+    uint32_t               fc_rows_sliced;
 } DSparkWeightsRef;
 
 // ============================================================================
