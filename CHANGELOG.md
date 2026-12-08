@@ -31,6 +31,12 @@ All notable milestones for `kimi-fast` are recorded here. Component measurements
 
 ## Unreleased
 
+### Opt-In `--turbo` Foveated-EDV MoE (`C=1` speculative verify, compile-time cap)
+
+- **What:** inside `--turbo` only, `C=1` tree verify (`2..16` rows) caps each MoE layer at `KIMI_TURBO_EDV_MAX_U` unique routed experts (compile time, default `32`, `0` = off). Row 0 keeps its full top-16 (bit-identical), every draft row keeps its top-1, and the rest are ranked by expected draft value `sum_r path_prob[r] * gate` (ties by expert id). Kept draft-row gates are renormalized; dropped picks become invalid ids that the Down reducers already skip. The filter is fused into the MoE dispatch kernel (no extra launch, no collective, CUDA-graph safe). The tree's `path_prob` goes to a 64 B device array next to `KimiStepState`, which is unchanged (no ABI change). No new `KIMI_*` env vars (still `39`).
+- **Default mode unchanged:** without `--turbo` the dispatch launches the same kernel as before (SASS identical to `f8a7019`), and the startup digest and NVMe fingerprint are unchanged. With `--turbo` the cap is recorded in digest `sched_ready` bits `3..10` and in the NVMe fingerprint.
+- **Component results (`build/test_edv_moe`, Spark_03, `rank2.kimi`, `M=6`, synthetic routing with `U ≈ 55.5`):** row 0 bit-identical in `480/480` real-layer runs. The kernel's rewritten ids and gates match a host reference bit for bit (`360` cases). Cold-L2 MoE per layer: full `277.3 µs`, cap `36` `195.3`, cap `32` `185.4` (`-33%`), cap `28` `178.0`, cap `24` `144.2`. The dispatch kernel goes from `5.1` to `10.8 µs` when armed. Draft-row MoE rel_L2 vs full top-16 at cap `32` is `0.16` (row 1) and `0.50–0.71` (rows 2..5). The end-to-end effect on acceptance, tok/s and quality is **not measured yet**.
+
 ### Certified 64-Token Sub-Page DSA Pruning (`ctx_v6/`, exact `0/2048`)
 
 - **Sub-page certificates:** each 64-token sub-page stores an 8-bit box + ball certificate inside its page box (`400 B`). Every code is checked against the exact device decode, and pruning uses `min(box, ball)` per head with FP32 rounding slack. Metadata is `49.3 MiB/rank` at `1M` sharded and `98.5 MiB/rank` at `2M` (`+25.0` / `+50.0 MiB` over page bounds). No new `KIMI_*` env vars.

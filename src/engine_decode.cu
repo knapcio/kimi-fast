@@ -99,7 +99,7 @@ void KimiEngine::record_moe_ffn_tail(const LoadedLayer& L, uint32_t l, cudaStrea
 
     const MoeDecodeWht* moe_wht = moe_dec_wht.get(l);
     launch_moe_group_dispatch(topk_ids, topk_gates, moe_groups, d_num_groups, d_state, rows, st,
-                              moe_wht, down_lat);
+                              moe_wht, down_lat, d_edv_path_prob, edv_max_u);
 
     if (L.moe_tp6_buf.ptr) {
         launch_moe_tp6_k1p5_fc1_fused(

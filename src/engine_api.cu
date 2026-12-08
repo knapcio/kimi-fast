@@ -51,6 +51,8 @@ KimiEngine::~KimiEngine() {
     if (h_pinned_depths) cudaFreeHost(h_pinned_depths);
     if (h_pinned_tokens) cudaFreeHost(h_pinned_tokens);
     if (d_out_tokens) cudaFree(d_out_tokens);
+    if (h_pinned_edv_path_prob) cudaFreeHost(h_pinned_edv_path_prob);
+    if (d_edv_path_prob) cudaFree(d_edv_path_prob);
     if (h_pinned_state) cudaFreeHost(h_pinned_state);
     if (d_state) cudaFree(d_state);
     if (act_dev_ptr) cudaFree(act_dev_ptr);
@@ -614,6 +616,23 @@ struct EngineInit {
             delete eng;
             return KIMI_FAST_ERR_OOM;
         }
+        // Foveated-EDV MoE path_prob staging (64 B device + 64 B pinned); disarmed until a speculative verify.
+        const uint32_t edv_max_u = kimi::turbo_edv_max_u();
+        if (edv_max_u > 0u) {
+            if (cudaMalloc(&eng->d_edv_path_prob, KIMI_MAX_DECODE_M * sizeof(float)) != cudaSuccess ||
+                cudaMemset(eng->d_edv_path_prob, 0, KIMI_MAX_DECODE_M * sizeof(float)) != cudaSuccess ||
+                cudaHostAlloc(&eng->h_pinned_edv_path_prob, KIMI_MAX_DECODE_M * sizeof(float),
+                              cudaHostAllocDefault) != cudaSuccess) {
+                std::fprintf(stderr, "[kimi_fast r%u] --turbo Foveated-EDV staging allocation failed\n", cfg->rank);
+                delete eng;
+                return KIMI_FAST_ERR_OOM;
+            }
+            eng->edv_max_u = edv_max_u;
+            if (cfg->rank == 0u) {
+                std::fprintf(stderr, "[turbo r0] Foveated-EDV MoE ON (lossy draft rows, opt-in): <= %u unique "
+                             "experts/layer in C=1 tree verify; row 0 exact\n", edv_max_u);
+            }
+        }
         return KIMI_FAST_OK;
     }
 
@@ -969,6 +988,8 @@ struct EngineInit {
                                   (eng->turbo                 ? (1u << 15) : 0u) |  // lossy --turbo
                                   // --turbo weight profile (0 W4, 1 W6, 2 HYBRID); 0 without --turbo
                                   (eng->turbo ? ((kimi::turbo_profile() & 3u) << 22) : 0u) |
+                                  // --turbo Foveated-EDV MoE unique-expert cap (0 = off); 0 without --turbo
+                                  (eng->turbo ? ((kimi::turbo_edv_max_u() & 0xFFu) << 3) : 0u) |
                                   // startup-only: draft-only W6A8 DSpark layers (no KV / output change)
                                   (kimi::KIMI_DSPARK_DRAFT_W6A8 ? (1u << 24) : 0u) |
                                   pf_wire_cut_bits;
@@ -1131,7 +1152,8 @@ struct EngineInit {
             fp_d.batch_spec_cfg = (fp_d.batch_spec_cfg & ~0xFFFFu) | (KIMI_MAX_DECODE_M << 8u) | 6u;
             fp_d.spec_dyn_m     &= 1u;
             fp_d.sharded_kv     &= (1u | (0x7FFu << 18u));
-            fp_d.sched_ready    &= (1u | (1u << 12u) | (1u << 13u) | (1u << 14u) | (1u << 15u) | (3u << 22u));
+            fp_d.sched_ready    &= (1u | (0xFFu << 3u) | (1u << 12u) | (1u << 13u) | (1u << 14u) | (1u << 15u) |
+                                    (3u << 22u));
             if (eng->opt_kda_slots == 0u &&
                 eng->num_layers >= 64u && eng->sched != nullptr) {
                 fp_d.kda_slab_slots = std::max<uint32_t>(eng->max_concurrency + 6u, 22u);
@@ -1658,7 +1680,7 @@ KimiFastStatus exec_commit_local(kimi::KimiEngine* eng, const uint32_t* accepted
             if (cap_st != KIMI_FAST_OK) return cap_st;
         }
     }
-    if (!eng->upload_step_state_on(cs, st)) return KIMI_FAST_ERR_CUDA;
+    if (!eng->upload_step_state_on(cs, st, nullptr, true)) return KIMI_FAST_ERR_CUDA;
     const size_t n_kda = eng->kda_states.size();
     bool kda_strided = (n_kda >= 2u);
     uint64_t kda_stride = 0ull;
@@ -2073,7 +2095,8 @@ KimiFastStatus exec_verify_local(kimi::KimiEngine* eng, const KimiStepState* hos
     if (!eng->wait_pending_side_commit(eng->stream_main)) {
         return KIMI_FAST_ERR_CUDA;
     }
-    if (!eng->upload_step_state(eff_state)) {
+    // --turbo Foveated-EDV: arm the MoE filter with the tree's path_prob for a speculative verify, else disarm.
+    if (!eng->upload_step_state(eff_state, run_dspark_spec ? draft_tree.path_prob : nullptr)) {
         return KIMI_FAST_ERR_CUDA;
     }
 
