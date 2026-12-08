@@ -4348,12 +4348,18 @@ KimiFastStatus kimi_fast_run_follower(KimiFastHandle* h) {
     cudaStreamSynchronize(eng->stream_main);
     return KIMI_FAST_OK;
     } catch (const std::bad_alloc&) {
+        if (h && h->eng && h->eng->has_ctrl && h->eng->comm)
+            kimi_comm_v5_inject_error(h->eng->comm, COMM_V5_ERR_STOPPED);
         std::fprintf(stderr, "[kimi_fast] C++ std::bad_alloc in kimi_fast_run_follower\n");
         return KIMI_FAST_ERR_OOM;
     } catch (const std::exception& e) {
+        if (h && h->eng && h->eng->has_ctrl && h->eng->comm)
+            kimi_comm_v5_inject_error(h->eng->comm, COMM_V5_ERR_STOPPED);
         std::fprintf(stderr, "[kimi_fast] C++ exception in kimi_fast_run_follower: %s\n", e.what());
         return KIMI_FAST_ERR_CUDA;
     } catch (...) {
+        if (h && h->eng && h->eng->has_ctrl && h->eng->comm)
+            kimi_comm_v5_inject_error(h->eng->comm, COMM_V5_ERR_STOPPED);
         std::fprintf(stderr, "[kimi_fast] Unknown C++ exception in kimi_fast_run_follower\n");
         return KIMI_FAST_ERR_CUDA;
     }
@@ -4472,12 +4478,18 @@ int32_t kimi_fast_batch_step_wide(
     }
     return rc;
     } catch (const std::bad_alloc&) {
+        if (h && h->eng && h->eng->has_ctrl && h->eng->comm)
+            kimi_comm_v5_inject_error(h->eng->comm, COMM_V5_ERR_STOPPED);
         std::fprintf(stderr, "[kimi_fast] C++ std::bad_alloc in kimi_fast_batch_step\n");
         return KIMI_BATCH_ERR_OOM;
     } catch (const std::exception& e) {
+        if (h && h->eng && h->eng->has_ctrl && h->eng->comm)
+            kimi_comm_v5_inject_error(h->eng->comm, COMM_V5_ERR_STOPPED);
         std::fprintf(stderr, "[kimi_fast] C++ exception in kimi_fast_batch_step: %s\n", e.what());
         return KIMI_BATCH_ERR_CUDA;
     } catch (...) {
+        if (h && h->eng && h->eng->has_ctrl && h->eng->comm)
+            kimi_comm_v5_inject_error(h->eng->comm, COMM_V5_ERR_STOPPED);
         std::fprintf(stderr, "[kimi_fast] Unknown C++ exception in kimi_fast_batch_step\n");
         return KIMI_BATCH_ERR_CUDA;
     }

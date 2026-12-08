@@ -3623,6 +3623,24 @@ struct BatchStep {
         }
         det_plan_sync = det_pre_sync || (n_pf > 0u) || reclaimed_retired;
 
+        try {
+            for (uint32_t i = 0u; i < n_active; i++) {
+                auto& m = engine.batch_seqs[active_seqs[i]];
+                const size_t need = m.all_tokens.size() + SCHED_MAX_BATCH_ROWS + 1u;
+                if (need > m.all_tokens.capacity()) {
+                    try {
+                        m.all_tokens.reserve(std::max(need, m.all_tokens.capacity() * 2u));
+                    } catch (const std::bad_alloc&) {
+                        m.all_tokens.reserve(need);
+                    }
+                }
+            }
+        } catch (const std::bad_alloc&) {
+            bst = SCHED_ERR_OOM;
+            if (det_plan_sync) (void)run_plan_digest(KIMI_BATCH_ERR_OOM);
+            return fail_fast_closed(KIMI_BATCH_ERR_OOM, "all_tokens_reserve_oom");
+        }
+
         bst = sched_v7_build_batch_active(
             engine.sched, active_seqs, n_active,
             inputs.seq_tree_nodes, inputs.seq_parents_ptrs, inputs.seq_tokens_ptrs,
