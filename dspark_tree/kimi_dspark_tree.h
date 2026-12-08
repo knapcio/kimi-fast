@@ -40,8 +40,9 @@ extern "C" {
 #define DSPARK_TOPK_PER_PARENT  8u
 #define DSPARK_RMS_EPS          1e-5f
 #define DSPARK_ROPE_THETA       10000.0f
-#define DSPARK_MULTI_MAX_SLOTS         8u   // Concurrent DSpark KV slots for C=2..8
-#define DSPARK_MULTI_MAX_TAPS_PER_SLOT 6u   // Max pending accepted taps per slot (B_seq <= 6)
+#define DSPARK_MULTI_MAX_SLOTS         8u   // Maximum requests in one draft launch
+#define DSPARK_MULTI_KV_SLOTS          16u  // Two groups of eight requests share the same KV budget
+#define DSPARK_MULTI_MAX_TAPS_PER_SLOT 8u   // Max pending accepted taps per slot (B_seq <= 8)
 
 // ============================================================================
 // Lossless Verification Modes (all mathematically KL = 0.0)
@@ -126,7 +127,18 @@ typedef struct DSparkWeightsRef {
     uint32_t               fc_out_count;       // 0/7168 (replicated) or TP6 row count (1216 / 1184)
     DSparkAllGatherColsFn  fc_allgather_fn;
     void*                  fc_allgather_user;
-    uint32_t               callbacks_graph_safe; // 1 = installed callbacks only enqueue stream work (CUDA Graph replay-safe)
+    uint32_t               callbacks_graph_safe; // Callbacks can be recorded in a CUDA graph
+    // Host collective called before a new draft graph capture or an eager draft. Replays of a cached
+    // graph skip it, so graph eligibility and graph keys must be identical on all ranks. Return a
+    // common error if any rank failed preparation, and clear use_graph on all ranks if any rank
+    // requires eager execution.
+    KimiFastStatus (*agree_batch_launch)(void* user, KimiFastStatus local_status, uint8_t* use_graph);
+    void*                  agree_batch_launch_user;
+    // Rank-local check (no collective) after graph submission, after a failed eager draft, and
+    // after C=1 tree readback, and instead of the vote when a cached graph cannot be replayed.
+    // Returns OK only if local_status and the communicator are healthy; otherwise fails closed so
+    // blocked peers wake up. Uses agree_batch_launch_user.
+    KimiFastStatus (*check_draft_status)(void* user, KimiFastStatus local_status);
 } DSparkWeightsRef;
 
 // ============================================================================
@@ -164,17 +176,20 @@ typedef struct DSparkDraftTree {
 } DSparkDraftTree;
 
 typedef struct DSparkBatchSeqReq {
-    uint32_t slot_id;                            // 0 .. DSPARK_MULTI_MAX_SLOTS - 1
+    uint32_t slot_id;                            // 0 .. DSPARK_MULTI_KV_SLOTS - 1
     uint32_t anchor_token;                       // Last accepted/committed token for this seq
     uint32_t anchor_pos;                         // Absolute logical position of anchor_token
-    uint32_t draft_len;                          // Branch length L (2..6), sum(L) <= 16
-    uint32_t tree_budget;                        // Target SpecTree node budget B_seq (2..draft_len)
+    uint32_t draft_len;                          // Branch length L (1..7), sum(L) <= 16
+    uint32_t tree_budget;                        // Target SpecTree node budget B_seq (2..8)
     uint32_t width_W;                            // Max children per parent (1..4)
-    uint32_t max_depth;                          // Max SpecTree depth (1..draft_len - 1)
-    uint32_t n_pending_taps;                     // Pending accepted taps to ingest (0..6)
+    uint32_t max_depth;                          // Max SpecTree depth (1..draft_len)
+    uint32_t n_pending_taps;                     // Pending accepted taps to ingest (0..8)
     uint32_t tap_start_pos;                      // Absolute pos of first pending tap
     uint32_t kv_min_pos;                         // Sliding-window lower bound (prefix-cache/reset safe)
     const __nv_bfloat16* d_taps[DSPARK_NUM_TAPS];// 5 device pointers, each [n_pending_taps, 7168] BF16
+    float    temperature;                        // Sequence sampling temperature (0 = greedy drafting)
+    uint32_t reserved0;
+    uint64_t seed;                               // Sequence Philox seed (coupled Gumbel-Max drafting)
 } DSparkBatchSeqReq;
 
 typedef struct DSparkStepTiming {
@@ -305,10 +320,7 @@ KimiFastStatus dspark_tree_draft_step_ctx_bf16(
     DSparkStepTiming* out_timing,
     cudaStream_t stream);
 
-// Asynchronously updates optional online TTT adapters (KIMI_FAST_DSPARK_TTT=1) on side_stream
-// using deterministically stashed pre-TTT hidden states & shortlists from the last draft step
-// and newly verified ground-truth tokens accepted_tokens[0..n_accepted-1] (TP6 bit-identical!).
-// Safe no-op when KIMI_FAST_DSPARK_TTT=0 or no stashed draft step is available.
+// Compatibility entry point. Returns immediately without updating draft state.
 void dspark_tree_ttt_update_async(
     DSparkTreeCtx* ctx,
     const uint32_t* accepted_tokens,
@@ -330,7 +342,6 @@ void dspark_tree_reset_slot(
 
 // Batched 1-Pass DSpark Forward + Multi-CTA GPU SpecTree Build across num_reqs streams (1..8)
 // in ONE M_blk = sum(reqs[q].draft_len) <= 16 pass! Writes out_trees[0..num_reqs-1].
-// Supports optional CUDA Graph capture/replay via KIMI_FAST_BATCH_DSPARK_GRAPH=1 (default 0: eager).
 KimiFastStatus dspark_tree_build_batched_1pass(
     DSparkTreeCtx* ctx,
     const DSparkBatchSeqReq* reqs,
@@ -340,7 +351,17 @@ KimiFastStatus dspark_tree_build_batched_1pass(
     DSparkDraftTree* out_trees,
     cudaStream_t stream);
 
-// Read-only batched CUDA Graph telemetry (capture count, replay count, cached entry count).
+// Returns zero for each requested counter. Batched drafts run eagerly.
+// Projected mode reads each request's precomputed BF16 context from d_taps[0].
+KimiFastStatus dspark_tree_build_batched_projected_1pass(
+    DSparkTreeCtx* ctx,
+    const DSparkBatchSeqReq* reqs,
+    uint32_t num_reqs,
+    uint32_t use_confidence,
+    uint32_t adaptive,
+    DSparkDraftTree* out_trees,
+    cudaStream_t stream);
+
 void dspark_tree_get_batch_graph_stats(
     const DSparkTreeCtx* ctx,
     uint64_t* out_captures,

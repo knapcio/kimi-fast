@@ -6,6 +6,7 @@
 // Zero-conflict standalone library: sched_v7/libkimi_sched_v7.a
 #pragma once
 
+#include "sched_page.h"
 #include "../include/kimi_fast.h"
 #include "../ctx_v6/kimi_ctx_v6.h"
 #include <cuda_bf16.h>
@@ -21,7 +22,7 @@ extern "C" {
 // Constants & Error Codes
 // ============================================================================
 #define SCHED_MAX_SEQS            64u
-#define SCHED_MAX_BATCH_ROWS      64u     // B_MAX = 64 heterogeneous rows per step!
+#define SCHED_MAX_BATCH_ROWS      KIMI_MAX_VERIFY_ROWS     // B_MAX = 64 heterogeneous rows per step!
 #define SCHED_MAX_TREE_PER_SEQ    16u
 #define SCHED_PAGE_TOKENS         CTX_V6_PAGE_TOKENS  // 256 tokens/page
 #define SCHED_PAGE_SHIFT          CTX_V6_PAGE_SHIFT   // 8
@@ -80,7 +81,7 @@ typedef struct SchedConfig {
     // Virtual accounting mode: if 1, allocates small GPU slab for active test pages while enforcing
     // full production byte accounting (4M BF16 / 7M FP8) in the Admission Controller!
     uint32_t allocate_gpu_slabs;   // 1 = allocate real GPU memory for slabs, 0 = metadata-only soak
-    uint32_t gpu_kv_pages_cap;     // Optional cap on real GPU KV page bytes when testing 4M-7M accounting
+    uint32_t gpu_kv_pages_cap;     // Max local GPU KV pages, sharded first then replicated (0 = uncapped)
 
     // Explicit Admission Controller budget (bytes per rank):
     //   W_resident + S_arena + sum(S_seq) + S_prefix + S_reserve <= M_usable
@@ -89,6 +90,8 @@ typedef struct SchedConfig {
     uint64_t arena_bytes;          // S_arena (1 shared ExecutionArena!)
     uint64_t reserve_bytes;        // S_reserve (headroom for OS/RDMA/workspace)
     uint64_t model_precision_id;   // Exact model+precision fingerprint for prefix cache isolation
+    uint32_t tree_log_decode;      // Caller consumes row logs and commits the accepted path
+    uint32_t repl_kv_pages;        // Additional replicated physical pages per sharded rank
 } SchedConfig;
 
 typedef struct SchedMemUsage {
@@ -167,6 +170,7 @@ typedef struct BatchedStepDescriptor {
     uint32_t           num_rows;                            // Total heterogeneous rows in batch (0..64)
     uint32_t           num_seqs;                            // Number of distinct sequences in batch (0..16+)
     uint32_t           concurrency_C;                       // Live active decode+prefill concurrency C
+    uint32_t           tree_log_decode;                     // Each decode slice shares one accepted output slot
     SchedRowDesc       rows[SCHED_MAX_BATCH_ROWS];          // Per-row execution metadata
     SchedSeqBatchSlice seqs[SCHED_MAX_SEQS];                // Per-sequence slices in this batch
 } BatchedStepDescriptor;
@@ -212,6 +216,7 @@ typedef struct SchedSeqInfo {
     uint64_t          rng_seed;
     uint64_t          rng_step;
     uint32_t          prefix_cached_tokens;
+    uint32_t          all_pages_replicated;
 } SchedSeqInfo;
 
 typedef struct SchedEngine SchedEngine;
@@ -268,6 +273,30 @@ uint32_t    sched_v7_seq_sample_gumbel(SchedEngine* eng, uint32_t seq_id,
 // ============================================================================
 
 // Computes optimal per-sequence SpecTree budget B(C, alpha) for live concurrency C on GB10.
+// Host-side fixed point estimates. Acceptance is Q8, marginal experts are Q4.
+typedef struct SchedDraftHistory {
+    uint32_t acceptance_q8;
+    uint32_t experts_q4;
+    uint32_t extension_rows;
+    // Raw router IDs as bitsets from the most recent verified step.
+    uint32_t root_mask[(KIMI_EXPERTS + 31) / 32];
+    // Only the first extension_rows masks are current, in batch row order.
+    uint32_t extension_masks[SCHED_MAX_TREE_PER_SEQ - 1][(KIMI_EXPERTS + 31) / 32];
+} SchedDraftHistory;
+typedef struct SchedDraftCandidate {
+    uint32_t seq_id;
+    uint32_t max_rows;  // Includes the mandatory root.
+    SchedDraftHistory history;
+} SchedDraftCandidate;
+
+// Global router IDs from one routed layer, in the committed decode batch's row order.
+void sched_v7_update_draft_history(const BatchedStepDescriptor* batch, const SchedSeqCommitReq* commits,
+                                   const uint32_t* topk_ids, SchedDraftHistory* histories, uint32_t max_seqs);
+// Pass all active decode streams, with max_rows = 1 for root-only peers.
+// extra_rows is the budget remaining after reserving their roots.
+void sched_v7_waterfill(const SchedDraftCandidate* candidates, uint32_t count,
+                        uint32_t concurrency, uint32_t extra_rows, uint32_t* rows);
+
 SchedAdaptivePlan sched_v7_adaptive_tree_budget(uint32_t concurrency_C, float ema_accept_rate,
                                                 uint32_t max_batch_rows);
 
@@ -300,11 +329,40 @@ SchedStatus sched_v7_build_batch_active(
     BatchedStepDescriptor* out_batch,
     cudaStream_t stream);
 
+typedef struct SchedStagedKv {
+    const __nv_bfloat16* mla;
+    const __nv_bfloat16* dsa;
+    uint32_t row_stride;
+} SchedStagedKv;
+
 // Commits winning paths for all sequences in the batch:
 //   - Performs 0-BYTE POINTER-SWAP KDA commit (promoting winning_kda_slot -> seq's new root,
 //     retiring old root with generation safety, returning rejected speculative slots to free pool!),
 //   - Commits newly completed 256-token prefix blocks (refcounted KV page + exact KDA checkpoint!)
 //     into the Exact Prefix-Tree Cache when `insert_prefix_cache != 0`!
+// Write accepted decode rows to their reserved pages on the commit stream.
+SchedStatus sched_v7_commit_staged_batch(
+    SchedEngine* eng, const BatchedStepDescriptor* batch, const SchedSeqCommitReq* commits,
+    uint32_t num_commits, uint32_t insert_prefix_cache, const SchedStagedKv* kv,
+    const float* logs, const __nv_bfloat16* histories, uint64_t stride, cudaStream_t stream);
+
+// Commit is atomic: every rejection, including SCHED_ERR_ADMISSION and
+// SCHED_ERR_OOM, leaves the batch's pending KDA slots intact so the caller can
+// retry with fewer accepted rows. A caller that drops the step instead must
+// call sched_v7_abandon_batch, which retires those slots behind the step epoch
+// on `stream` so the sequences can be planned again. It returns SCHED_ERR_STATE
+// without changes when an unlogged slice ran in place, because that root has
+// already advanced; release such sequences instead.
+SchedStatus sched_v7_abandon_batch(SchedEngine* eng, const BatchedStepDescriptor* batch, cudaStream_t stream);
+
+SchedStatus sched_v7_commit_batch_with_logs(
+    SchedEngine* eng,
+    const BatchedStepDescriptor* batch,
+    const SchedSeqCommitReq* commits,
+    uint32_t num_commits,
+    uint32_t insert_prefix_cache,
+    const float* logs, const __nv_bfloat16* histories, uint64_t stride, cudaStream_t stream);
+
 SchedStatus sched_v7_commit_batch(
     SchedEngine* eng,
     const BatchedStepDescriptor* batch,
@@ -401,7 +459,7 @@ SchedStatus    sched_v7_get_mla_layer_view(const SchedEngine* eng, uint32_t mla_
                                            const __nv_bfloat16** out_base,
                                            uint64_t* out_page_stride_elems);
 // Translates a sequence's global physical KV page table into a rank-local page table
-// (`out_local_pt[lp] = (gpage % world == rank) ? (gpage / world) : CTX_V6_INVALID_SLOT`)
+// Replicas are included only on the canonical owner of the logical page.
 // and compact list of logical page indices owned by this rank (`out_owned_logical[0..*out_num_owned-1]`).
 SchedStatus    sched_v7_build_rank_local_page_table(const SchedEngine* eng, uint32_t seq_id,
                                                     uint32_t* out_local_pt, uint32_t max_logical_pages,
@@ -534,6 +592,67 @@ SchedStatus sched_v7_c1_finalize_step(
     uint32_t kda_sync_slot,
     cudaStream_t stream);
 
+// Narrow commit descriptor for steps of at most 16 rows. Its 256-byte layout is
+// part of the existing scheduler ABI and must not change.
+typedef struct SchedKdaLogSeq {
+    uint32_t sid, in_slot, out_slot, row_mask;
+} SchedKdaLogSeq;
+typedef struct SchedKdaLogBatch {
+    SchedKdaLogSeq seqs[KIMI_MAX_DECODE_M];
+} SchedKdaLogBatch;
+
+// Wide commit descriptor for steps of 17..64 rows. Row bits index global batch rows.
+typedef struct SchedKdaLogSeqWide {
+    uint32_t sid, in_slot, out_slot, reserved;
+    uint64_t row_mask;
+} SchedKdaLogSeqWide;
+typedef struct SchedKdaLogBatchWide {
+    SchedKdaLogSeqWide seqs[KIMI_MAX_DECODE_M];
+} SchedKdaLogBatchWide;
+#ifdef __cplusplus
+static_assert(sizeof(SchedKdaLogBatch) == 256u, "SchedKdaLogBatch ABI must remain 256 bytes");
+static_assert(sizeof(SchedKdaLogBatchWide) == 384u, "SchedKdaLogBatchWide ABI is 384 bytes");
+#endif
+
+// Above 16 rows histories holds three [64, 2048] planes of raw Q/K/V.
+// A sequence with more than 16 rows must be linear. Logs are indexed by global row.
+SchedStatus sched_v7_launch_batched_kda_tree_log(
+    SchedEngine* eng,
+    const uint32_t* ids,
+    const int32_t* parents,
+    const uint32_t* d_seq_starts,
+    const uint32_t* d_seq_counts,
+    uint32_t num_seqs,
+    uint32_t total_rows,
+    uint32_t layer,
+    const __nv_bfloat16* q_raw,
+    const __nv_bfloat16* k_raw,
+    const __nv_bfloat16* v_raw,
+    const __nv_bfloat16* g_raw,
+    const __nv_bfloat16* fb_raw,
+    const __nv_bfloat16* b_raw,
+    const __nv_bfloat16* conv_q,
+    const __nv_bfloat16* conv_k,
+    const __nv_bfloat16* conv_v,
+    const float*         dt_bias,
+    const float*         a_log,
+    const __nv_bfloat16* o_norm,
+    float*               d_kda_y_scratch,
+    __nv_bfloat16*       out_bf16,
+    uint8_t*             out_fp8,
+    uint8_t*             out_fp8_scales,
+    float* logs, __nv_bfloat16* histories, cudaStream_t stream);
+
+SchedStatus sched_v7_launch_batched_kda_commit_log(
+    SchedEngine* eng, const SchedKdaLogBatch* batch, uint32_t n,
+    const float* logs, const __nv_bfloat16* histories, uint64_t layer_stride, cudaStream_t stream);
+
+// Commits logs written by a step of more than 16 rows. The histories use the
+// compact three-plane layout and each layer stride covers all 64 rows.
+SchedStatus sched_v7_launch_kda_commit_tree_logs_wide(
+    SchedEngine* eng, const SchedKdaLogBatchWide* batch, uint32_t n,
+    const float* logs, const __nv_bfloat16* histories, uint64_t layer_stride, cudaStream_t stream);
+
 // Single-kernel Split-V=4 single-read Batched KDA + fused O-norm * sigmoid(g) + MXFP8 quant!
 SchedStatus sched_v7_launch_batched_kda_step_quant_splitv(
     SchedEngine* eng,
@@ -563,7 +682,7 @@ SchedStatus sched_v7_launch_batched_kda_step_quant_splitv(
     cudaStream_t         stream);
 
 // Single-CTA-per-(head, seq) Batched KDA + fused O-norm * sigmoid(g) + MXFP8 quant
-// using exact C=1 4x32 reduction order (`KIMI_FAST_KDA_SPLITV=0` bit-exact decode fallback).
+// using exact C=1 4x32 reduction order.
 SchedStatus sched_v7_launch_batched_kda_step_quant_exact(
     SchedEngine* eng,
     const uint32_t* d_row_in_slots,

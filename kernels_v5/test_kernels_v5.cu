@@ -495,7 +495,60 @@ static void test_moe_prefill_full(const LoadedLayer& l1) {
 }
 
 // ============================================================================
+// Every padded slot contains a distinct *valid* expert. A missing active-row
+// guard therefore creates an observable dispatch group even with stale router data.
+static bool test_graph_moe_padding() {
+    constexpr uint32_t picks = KIMI_MAX_DECODE_M * KIMI_TOP_K;
+    std::vector<uint32_t> ids(picks);
+    std::iota(ids.begin(), ids.end(), 0u);
+    std::vector<float> gates(picks, 1.0f);
+    uint32_t *device_ids, *count;
+    float* device_gates;
+    ActiveExpertGroup* groups;
+    KimiStepState *device_state, state{};
+    cudaStream_t stream;
+    CK(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking));
+    CK(cudaMalloc(&device_ids, picks * sizeof(uint32_t)));
+    CK(cudaMalloc(&device_gates, picks * sizeof(float)));
+    CK(cudaMalloc(&count, sizeof(uint32_t)));
+    CK(cudaMalloc(&groups, picks * sizeof(ActiveExpertGroup)));
+    CK(cudaMalloc(&device_state, sizeof(state)));
+    CK(cudaMemcpyAsync(device_ids, ids.data(), picks * sizeof(uint32_t), cudaMemcpyHostToDevice, stream));
+    CK(cudaMemcpyAsync(device_gates, gates.data(), picks * sizeof(float), cudaMemcpyHostToDevice, stream));
+    std::vector<ActiveExpertGroup> observed(picks);
+    bool ok = true;
+    for (uint32_t cap : {6u, 8u, 10u, 12u, 16u}) {
+        cudaGraph_t graph;
+        cudaGraphExec_t exec;
+        CK(cudaStreamBeginCapture(stream, cudaStreamCaptureModeRelaxed));
+        launch_moe_group_dispatch(device_ids, device_gates, groups, count, device_state, cap, stream);
+        CK(cudaStreamEndCapture(stream, &graph));
+        CK(cudaGraphInstantiate(&exec, graph, 0));
+        for (auto rows : {cap, cap - 1, 1u, 0u}) {
+            state.active_rows = rows;
+            uint32_t n = 0;
+            CK(cudaMemcpyAsync(device_state, &state, sizeof(state), cudaMemcpyHostToDevice, stream));
+            CK(cudaGraphLaunch(exec, stream));
+            CK(cudaMemcpyAsync(&n, count, sizeof(n), cudaMemcpyDeviceToHost, stream));
+            CK(cudaMemcpyAsync(observed.data(), groups, picks * sizeof(*groups), cudaMemcpyDeviceToHost, stream));
+            CK(cudaStreamSynchronize(stream));
+            ok &= n == rows * KIMI_TOP_K;
+            for (uint32_t g = 0; g < std::min(n, picks); ++g) {
+                const auto& group = observed[g];
+                ok &= group.nr == 1 && group.row_ids[0] < rows &&
+                      group.expert_id == group.row_ids[0] * KIMI_TOP_K + group.k_slots[0];
+            }
+        }
+        CK(cudaGraphExecDestroy(exec));
+        CK(cudaGraphDestroy(graph));
+    }
+    CK(cudaFree(device_ids)); CK(cudaFree(device_gates)); CK(cudaFree(count));
+    CK(cudaFree(groups)); CK(cudaFree(device_state)); CK(cudaStreamDestroy(stream));
+    return ok;
+}
+
 int main() {
+    if (!test_graph_moe_padding()) { std::fprintf(stderr, "Padded MoE dispatch failed\n"); return 1; }
     cudaDeviceProp prop{};
     CK(cudaGetDeviceProperties(&prop, 0));
     printf("===================================================================================\n");

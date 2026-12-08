@@ -1,6 +1,9 @@
 // kimi_pack_bridge.cpp — Strictly Isolated Translation Unit Bridging pack_v6::LoadedPackV6 -> kimi::LoadedLayer
 #include "../pack_v6/kimi_pack_v6.h"
 // Carefully isolate kimi_v6 helpers before including kimi_fast.h macros!
+#include <cuda.h>
+#include <cuda_runtime.h>
+#include <algorithm>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -12,7 +15,79 @@ namespace {
 
 struct PackV6Box {
     kimi_v6::LoadedPackV6 pack;
+    // --turbo: released SEC_DENSE slabs are re-backed by one shared read-only zero page so stray L2
+    // prefetches of the old MXFP8 addresses stay harmless. Unmapped before the section VA is freed.
+    std::vector<std::pair<uint64_t, size_t>> zero_maps;
+    uint64_t zero_handle = 0;
+    size_t   zero_len    = 0;
+
+    ~PackV6Box() {
+        for (const auto& m : zero_maps) cuMemUnmap(static_cast<CUdeviceptr>(m.first), m.second);
+        zero_maps.clear();
+        if (zero_handle) cuMemRelease(static_cast<CUmemGenericAllocationHandle>(zero_handle));
+        zero_handle = 0;
+    }
 };
+
+uint32_t dense_section_idx(const PackV6Box* box) {
+    const auto& secs = box->pack.sections;
+    for (uint32_t i = 0; i < secs.size(); i++) {
+        if (secs[i].kind == kimi_v6::SEC_DENSE && i < box->pack.section_bufs.size()) return i;
+    }
+    return 0xFFFFFFFFu;
+}
+
+CUmemAccessDesc device_access(CUmemAccess_flags flags) {
+    CUmemAccessDesc acc{};
+    acc.location.type = CU_MEM_LOCATION_TYPE_DEVICE;
+    acc.location.id   = 0;
+    acc.flags         = flags;
+    return acc;
+}
+
+// Creates the shared zero page (len = slab granularity) and zero-fills it through a private scratch VA, before
+// any slab is unmapped. All-or-nothing: on failure nothing is kept, so a later attempt starts from scratch.
+bool ensure_zero_page(PackV6Box* box, size_t len) {
+    if (box->zero_handle) return box->zero_len == len;
+    CUmemAllocationProp prop{};
+    prop.type          = CU_MEM_ALLOCATION_TYPE_PINNED;
+    prop.location.type = CU_MEM_LOCATION_TYPE_HOST_NUMA;
+    prop.location.id   = 0;
+    CUmemGenericAllocationHandle h = 0;
+    if (cuMemCreate(&h, len, &prop, 0) != CUDA_SUCCESS) return false;
+    CUdeviceptr va = 0;
+    const bool reserved = cuMemAddressReserve(&va, len, len, 0, 0) == CUDA_SUCCESS;
+    const bool mapped   = reserved && cuMemMap(va, len, 0, h, 0) == CUDA_SUCCESS;
+    const CUmemAccessDesc rw = device_access(CU_MEM_ACCESS_FLAGS_PROT_READWRITE);
+    const bool ok = mapped && cuMemSetAccess(va, len, &rw, 1) == CUDA_SUCCESS &&
+                    cudaMemset(reinterpret_cast<void*>(va), 0, len) == cudaSuccess &&
+                    cudaDeviceSynchronize() == cudaSuccess;
+    if (mapped) cuMemUnmap(va, len);  // the physical page keeps its zeros
+    if (reserved) cuMemAddressFree(va, len);
+    if (!ok) {
+        cuMemRelease(h);
+        return false;
+    }
+    box->zero_handle = static_cast<uint64_t>(h);
+    box->zero_len    = len;
+    return true;
+}
+
+// Maps the zero-filled page read-only at [va, va + len). The caller reserved zero_maps capacity beforehand,
+// so recording the mapping cannot throw after it succeeded.
+bool map_zero_page(PackV6Box* box, uint64_t va, size_t len) {
+    const auto h = static_cast<CUmemGenericAllocationHandle>(box->zero_handle);
+    if (!h || len != box->zero_len || cuMemMap(static_cast<CUdeviceptr>(va), len, 0, h, 0) != CUDA_SUCCESS) {
+        return false;
+    }
+    const CUmemAccessDesc ro = device_access(CU_MEM_ACCESS_FLAGS_PROT_READ);
+    if (cuMemSetAccess(static_cast<CUdeviceptr>(va), len, &ro, 1) != CUDA_SUCCESS) {
+        cuMemUnmap(static_cast<CUdeviceptr>(va), len);
+        return false;
+    }
+    box->zero_maps.emplace_back(va, len);
+    return true;
+}
 
 bool file_exists(const std::string& p) {
     struct stat st{};
@@ -68,6 +143,15 @@ const void* find_ptr(const PackV6Box* box, const std::string& name) {
 
 const kimi_v6::PackV6TensorDesc* find_desc(const PackV6Box* box, const std::string& name) {
     return box->pack.find_tensor(name.c_str());
+}
+
+// Only expose bytes covered by both the named descriptor and its backing mapping.
+void* gather_source(const PackV6Box* box, const std::string& name, size_t required, size_t& bytes) {
+    const auto* td = find_desc(box, name);
+    if (!td || td->byte_len < required) return nullptr;
+    const void* ptr = box->pack.tensor_ptr(*td);
+    if (ptr) bytes = td->byte_len;
+    return const_cast<void*>(ptr);
 }
 
 bool is_valid_full_embed_desc(const kimi_v6::PackV6TensorDesc* td) {
@@ -137,6 +221,76 @@ void free_pack_v6_bridge(PackV6OwnedHandle* handle) {
     if (!handle) return;
     delete handle->box;
     delete handle;
+}
+
+bool pack_v6_dense_spans(PackV6OwnedHandle* handle, std::vector<PackDenseSpan>& out) {
+    out.clear();
+    if (!handle || !handle->box) return false;
+    const uint32_t sec = dense_section_idx(handle->box);
+    if (sec == 0xFFFFFFFFu) return false;
+    const auto& pk = handle->box->pack;
+    for (const auto& td : pk.tensors) {
+        if (td.section_idx != sec || td.byte_len == 0) continue;
+        const void* p = pk.tensor_ptr(td);
+        if (!p) return false;
+        out.push_back({reinterpret_cast<uintptr_t>(p), td.byte_len, td.layer_idx});
+    }
+    std::sort(out.begin(), out.end(),
+              [](const PackDenseSpan& a, const PackDenseSpan& b) { return a.ptr < b.ptr; });
+    return true;
+}
+
+bool pack_v6_release_dense_slabs(PackV6OwnedHandle* handle, const std::vector<PackDenseSpan>& spans,
+                                 const std::vector<uint8_t>& live, uint64_t* released_bytes) {
+    if (released_bytes) *released_bytes = 0;
+    if (!handle || !handle->box || live.size() != spans.size()) return false;
+    PackV6Box* box = handle->box;
+    const uint32_t sec = dense_section_idx(box);
+    if (sec == 0xFFFFFFFFu) return false;
+    auto& vb = box->pack.section_bufs[sec];
+    if (!vb.is_vmm || !vb.ptr || vb.gran == 0) return true;  // managed fallback: nothing can be released
+    const uint64_t base = reinterpret_cast<uint64_t>(vb.ptr);
+    for (auto& sl : vb.slabs) {
+        if (sl.len == 0 || sl.handle == 0 || (sl.len % vb.gran) != 0) continue;
+        const uint64_t lo = base + sl.off, hi = lo + sl.len;
+        // First span that could overlap [lo, hi): spans are sorted, non-empty and non-overlapping (validated).
+        auto it = std::lower_bound(spans.begin(), spans.end(), lo,
+                                   [](const PackDenseSpan& s, uint64_t v) { return s.ptr + s.bytes <= v; });
+        bool busy = false;
+        for (; it != spans.end() && it->ptr < hi; ++it) {
+            if (live[size_t(it - spans.begin())]) { busy = true; break; }
+        }
+        if (busy) continue;
+        // Everything that can fail without side effects comes first: the zero page and the bookkeeping capacity.
+        if (!ensure_zero_page(box, vb.gran)) {
+            std::fprintf(stderr, "[pack_v6 bridge] turbo: creating the shared zero page failed\n");
+            return false;
+        }
+        box->zero_maps.reserve(box->zero_maps.size() + sl.len / vb.gran);
+        if (cuMemUnmap(static_cast<CUdeviceptr>(lo), sl.len) != CUDA_SUCCESS) {
+            std::fprintf(stderr, "[pack_v6 bridge] turbo: unmapping SEC_DENSE slab at %p failed\n",
+                         reinterpret_cast<void*>(lo));
+            return false;
+        }
+        const auto slab_handle = static_cast<CUmemGenericAllocationHandle>(sl.handle);
+        sl.len = 0;  // the slab is unmapped: VmmBuf::free must neither unmap nor release it again
+        sl.handle = 0;
+        if (cuMemRelease(slab_handle) != CUDA_SUCCESS) {
+            std::fprintf(stderr, "[pack_v6 bridge] turbo: releasing SEC_DENSE slab at %p failed\n",
+                         reinterpret_cast<void*>(lo));
+            return false;
+        }
+        if (released_bytes) *released_bytes += hi - lo;
+        // Decode kernels may still touch the old VAs (registry keys); every page must be readable again.
+        for (uint64_t va = lo; va < hi; va += vb.gran) {
+            if (!map_zero_page(box, va, vb.gran)) {
+                std::fprintf(stderr, "[pack_v6 bridge] turbo: zero-page re-backing failed at %p\n",
+                             reinterpret_cast<void*>(va));
+                return false;
+            }
+        }
+    }
+    return true;
 }
 
 bool try_load_pack_v6_bridge(
@@ -337,26 +491,32 @@ bool try_load_pack_v6_bridge(
             L.router_offset = lm->router_row0; L.router_count = lm->router_rows;
             L.down_offset   = lm->down_row0;   L.down_count   = lm->down_rows;
             L.up_offset     = lm->up_row0;     L.up_count     = lm->up_rows;
-            L.w_router      = get_bf(sp + "router_w");
-            L.router_bias   = get_f32(sp + "router_bias");
+            const size_t w_bytes = size_t(L.router_count) * KIMI_HIDDEN * sizeof(__nv_bfloat16);
+            const size_t bias_bytes = size_t(L.router_count) * sizeof(float);
+            L.w_router = static_cast<__nv_bfloat16*>(gather_source(box, sp + "router_w", w_bytes, L.router_w_bytes));
+            L.router_bias = static_cast<float*>(gather_source(box, sp + "router_bias", bias_bytes, L.router_bias_bytes));
             L.routed_norm   = get_bf(sp + "routed_norm");
             L.w_down_proj   = get_u8(sp + "down_proj.w"); L.s_down_proj = get_u8(sp + "down_proj.s");
             L.w_up_proj     = get_u8(sp + "up_proj.w");   L.s_up_proj   = get_u8(sp + "up_proj.s");
             if (!has_moe) return fail_close("PACK_V6_FLAG_HAS_MOE not set", l);
-            uint8_t* sh = get_u8(sp + "shared_k2");
-            uint8_t* moe_p = get_u8(sp + "moe_k1p5");
+            constexpr size_t sh_bytes = 3ull * kimi_v6::KIMI_SHARED_CODES_BYTES + kimi_v6::KIMI_SHARED_SCALES_BYTES;
+            auto* sh = static_cast<uint8_t*>(gather_source(box, sp + "shared_k2", sh_bytes, L.shared_k2_bytes));
+            constexpr size_t moe_min_bytes = size_t(KIMI_EXPERTS) * KIMI_EXPERT_STRIDE_BYTES;
+            size_t moe_bytes = 0u;
+            auto* moe_p = static_cast<uint8_t*>(gather_source(box, sp + "moe_k1p5", moe_min_bytes, moe_bytes));
             if (!L.w_router || !L.router_bias || !L.routed_norm ||
                 !L.w_down_proj || !L.s_down_proj || !L.w_up_proj || !L.s_up_proj ||
                 !sh || !moe_p) {
                 return fail_close("missing MoE/shared/router tensor", l);
             }
-            constexpr size_t SH_CODES = 8ull * 56ull * 4096ull;
+            constexpr size_t SH_CODES = kimi_v6::KIMI_SHARED_CODES_BYTES;
             L.shared_gate_k2 = sh;
             L.shared_up_k2   = sh + SH_CODES;
             L.shared_down_k2 = sh + 2ull * SH_CODES;
             L.shared_scales  = reinterpret_cast<__half*>(sh + 3ull * SH_CODES);
             // Non-owning pointer alias (is_vmm=false, ptr owned by PackV6OwnedHandle -> cleared before free!)
-            L.moe_tp6_buf.ptr = moe_p;
+            L.moe_tp6_buf.ptr   = moe_p;
+            L.moe_tp6_buf.bytes = moe_bytes;
         }
     }
 

@@ -71,7 +71,7 @@ __device__ __forceinline__ void kda_ldmatrix_x4(
 {
     uint32_t addr = static_cast<uint32_t>(__cvta_generic_to_shared(ptr));
     asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];"
-                 : "=r"(r0), "=r"(r1), "=r"(r2), "=r"(r3) : "r"(addr));
+                 : "=r"(r0), "=r"(r1), "=r"(r2), "=r"(r3) : "r"(addr) : "memory");
 }
 
 __device__ __forceinline__ void kda_ldmatrix_x4_trans(
@@ -79,7 +79,15 @@ __device__ __forceinline__ void kda_ldmatrix_x4_trans(
 {
     uint32_t addr = static_cast<uint32_t>(__cvta_generic_to_shared(ptr));
     asm volatile("ldmatrix.sync.aligned.m8n8.x4.trans.shared.b16 {%0,%1,%2,%3}, [%4];"
-                 : "=r"(r0), "=r"(r1), "=r"(r2), "=r"(r3) : "r"(addr));
+                 : "=r"(r0), "=r"(r1), "=r"(r2), "=r"(r3) : "r"(addr) : "memory");
+}
+
+__device__ __forceinline__ void kda_ldmatrix_x2_trans(
+    uint32_t& r0, uint32_t& r1, const void* ptr)
+{
+    uint32_t addr = static_cast<uint32_t>(__cvta_generic_to_shared(ptr));
+    asm volatile("ldmatrix.sync.aligned.m8n8.x2.trans.shared.b16 {%0,%1}, [%2];"
+                 : "=r"(r0), "=r"(r1) : "r"(addr) : "memory");
 }
 
 // ============================================================================
@@ -301,7 +309,7 @@ void kda_wy_intra_chunk_kernel(
     uint32_t h = blockIdx.y;
     if (c >= num_chunks || h >= KIMI_HEADS_TP6) return;
 
-    extern __shared__ uint8_t smem_raw[];
+    extern __shared__ __align__(128) unsigned char smem_raw[];
     WyIntraSmem& sm = *reinterpret_cast<WyIntraSmem*>(smem_raw);
 
     uint32_t tid   = threadIdx.x;
@@ -797,7 +805,7 @@ void kda_wy_inter_chunk_state_kernel(
     uint32_t h  = blockIdx.y;  // 0..15
     if (vs >= 4u || h >= KIMI_HEADS_TP6) return;
 
-    extern __shared__ uint8_t smem_raw[];
+    extern __shared__ __align__(128) unsigned char smem_raw[];
     WyInterSmem& sm = *reinterpret_cast<WyInterSmem*>(smem_raw);
 
     uint32_t tid   = threadIdx.x;
@@ -1056,6 +1064,368 @@ void kda_wy_inter_chunk_state_kernel(
 }
 
 // ============================================================================
+// Step 2 (Lever F-1): 48-CTA 1-Wave Value-Column Sliced Inter-Chunk State!
+//   Grid: (3 v_slices, 16 heads) = 48 CTAs (1-wave on 48 SMs), Block: 256 threads (8 warps)
+//   Slices: vs=0 -> [0..47] (48 cols), vs=1 -> [48..87] (40 cols), vs=2 -> [88..127] (40 cols)
+//   SMEM: stride-56 S_hi/lo[128][56] (28 KB) + union(X_hi/lo[64][128], K_hi/lo[64][128]+D_hi/lo[64][56]) (46 KB)
+//         + eg[128] (0.5 KB) = 76,288 B (74.5 KiB <= 98,304 B opt-in, zero bank conflicts on ldmatrix!)
+//   State s_reg[6][4] stays in pure FP32 registers across all chunks; Step 2C runs full K=64 in 1 pass.
+// ============================================================================
+struct alignas(128) WyInterSmem48 {
+    __half S_hi[128][56];          // 14,336 B (stride 56 halves = 112 B = 28 banks -> 0 bank conflicts!)
+    __half S_lo[128][56];          // 14,336 B
+    union {
+        struct {
+            __half X_hi[64][128];  // 16,384 B (XOR-swizzled seg ^ (r & 7))
+            __half X_lo[64][128];  // 16,384 B
+        } x;
+        struct {
+            __half K_hi[64][128];  // 16,384 B (full K=64 K_dec, XOR-swizzled seg ^ (r & 7))
+            __half K_lo[64][128];  // 16,384 B
+            __half D_hi[64][56];   //  7,168 B (full K=64 Delta slice, stride 56 halves)
+            __half D_lo[64][56];   //  7,168 B
+        } kd;
+    } u;
+    float eg[128];                 //    512 B
+};
+static_assert(sizeof(WyInterSmem48) == 76288u, "WyInterSmem48 must be exact 76,288 B (74.5 KiB)");
+static_assert(sizeof(WyInterSmem48) <= 98304u, "WyInterSmem48 must fit inside 99 KB opt-in SMEM");
+
+__global__ __launch_bounds__(256, 1)
+void kda_wy_inter_chunk_state_48cta_kernel(
+    const float* __restrict__ w_buf,
+    float* __restrict__ u_buf,
+    const float* __restrict__ k_dec,
+    const float* __restrict__ q_dec,
+    const float* __restrict__ exp_g63,
+    float* __restrict__ kda_state,
+    float* __restrict__ y_tmp,
+    uint32_t M_sub,
+    uint32_t num_chunks)
+{
+    uint32_t vs = blockIdx.x;  // 0..2 -> [0..47], [48..87], [88..127]
+    uint32_t h  = blockIdx.y;  // 0..15
+    if (vs >= 3u || h >= KIMI_HEADS_TP6) return;
+
+    extern __shared__ __align__(128) unsigned char smem_raw[];
+    WyInterSmem48& sm = *reinterpret_cast<WyInterSmem48*>(smem_raw);
+
+    uint32_t tid   = threadIdx.x;
+    uint32_t warp  = tid >> 5u;   // 0..7
+    uint32_t lane  = tid & 31u;
+    uint32_t g     = lane >> 2u;  // 0..7
+    uint32_t t     = lane & 3u;   // 0..3
+    uint32_t lm_id = lane >> 3u;  // 0..3
+    uint32_t lm_r  = lane & 7u;   // 0..7
+
+    uint32_t v0     = (vs == 0u) ? 0u : ((vs == 1u) ? 48u : 88u);
+    uint32_t v_cols = (vs == 0u) ? 48u : 40u;
+    uint32_t h_off  = h * KIMI_HEAD_DIM;
+    float* st_gmem  = kda_state + uint64_t(h) * 16384u;
+
+    // Warp w owns 16 state rows [w*16 .. w*16+15] in pure FP32 registers across all chunks
+    uint32_t s_m0 = warp * 16u;
+    uint32_t s_r0 = s_m0 + g;
+    uint32_t s_r1 = s_r0 + 8u;
+
+    // 1. Load initial FP32 state slice into registers s_reg[6][4] and split ONCE into S_hi/S_lo
+    float s_reg[6][4];
+#pragma unroll
+    for (uint32_t ni = 0u; ni < 6u; ni++) {
+        uint32_t col_local = ni * 8u + 2u * t;
+        if (col_local < v_cols) {
+            float2 f0 = *reinterpret_cast<const float2*>(st_gmem + uint64_t(s_r0) * 128u + v0 + col_local);
+            float2 f1 = *reinterpret_cast<const float2*>(st_gmem + uint64_t(s_r1) * 128u + v0 + col_local);
+            s_reg[ni][0] = f0.x;
+            s_reg[ni][1] = f0.y;
+            s_reg[ni][2] = f1.x;
+            s_reg[ni][3] = f1.y;
+        } else {
+            s_reg[ni][0] = 0.0f;
+            s_reg[ni][1] = 0.0f;
+            s_reg[ni][2] = 0.0f;
+            s_reg[ni][3] = 0.0f;
+        }
+        split_f16x2(s_reg[ni][0], s_reg[ni][1], &sm.S_hi[s_r0][col_local], &sm.S_lo[s_r0][col_local]);
+        split_f16x2(s_reg[ni][2], s_reg[ni][3], &sm.S_hi[s_r1][col_local], &sm.S_lo[s_r1][col_local]);
+    }
+    // Zero-pad trailing stride columns [48..55] of S_hi/S_lo (columns [40..47] for vs=1,2 are already zeroed above)
+    {
+        uint32_t pr = tid >> 1u;
+        uint32_t pc = 48u + (tid & 1u) * 4u;
+        *reinterpret_cast<uint2*>(&sm.S_hi[pr][pc]) = make_uint2(0u, 0u);
+        *reinterpret_cast<uint2*>(&sm.S_lo[pr][pc]) = make_uint2(0u, 0u);
+    }
+    __syncthreads();
+
+    // 8-warp partition for 64x48 Step 2A & 2B: wy in [0..3] -> 16 rows, wx in [0..1] -> 3 n=8 tiles (24 cols).
+    // wx=0 computes ni=0,1 (x4.trans) + ni=2 (x2.trans); wx=1 computes ni=4,5 (x4.trans) + ni=3 (x2.trans).
+    uint32_t wy         = warp >> 1u;
+    uint32_t wx         = warp & 1u;
+    uint32_t m0         = wy * 16u;
+    uint32_t a_lm_r     = m0 + (lm_id & 1u) * 8u + lm_r;
+    uint32_t b_lm_r     = (lm_id & 1u) * 8u + lm_r;
+    uint32_t b_lm_s     = (lm_id >> 1u);
+    uint32_t pair_ni    = wx * 4u;
+    uint32_t single_ni  = 2u + wx;
+    uint32_t tile_ni[3] = {pair_ni, pair_ni + 1u, single_ni};
+    uint32_t pair_col   = (pair_ni + b_lm_s) * 8u;
+    uint32_t single_col = single_ni * 8u;
+
+    auto load_x_split = [&](const float* src) {
+        // 64 * 128 = 8192 floats = 2048 float4 -> 8 float4/thread across 256 threads
+#pragma unroll
+        for (uint32_t k = 0u; k < 8u; k++) {
+            uint32_t i   = tid + k * 256u;
+            uint32_t r   = i >> 5u;      // 0..63
+            uint32_t f4  = i & 31u;      // 0..31
+            uint32_t seg = f4 >> 1u;     // 0..15
+            uint32_t sub = (f4 & 1u) * 4u;
+            uint32_t swz = ((seg ^ (r & 7u)) << 3u) + sub;
+            float4 v = reinterpret_cast<const float4*>(src)[i];
+            split_f16x2(v.x, v.y, &sm.u.x.X_hi[r][swz + 0u], &sm.u.x.X_lo[r][swz + 0u]);
+            split_f16x2(v.z, v.w, &sm.u.x.X_hi[r][swz + 2u], &sm.u.x.X_lo[r][swz + 2u]);
+        }
+    };
+
+    // 2. Walk chunks c = 0 .. num_chunks - 1
+    for (uint32_t c = 0u; c < num_chunks; c++) {
+        uint64_t ch_idx = uint64_t(c) * KIMI_HEADS_TP6 + h;
+        const float* w_src  = w_buf   + ch_idx * 8192ull;
+        float*       u_io   = u_buf   + ch_idx * 8192ull;
+        const float* kd_src = k_dec   + ch_idx * 8192ull;
+        const float* qd_src = q_dec   + ch_idx * 8192ull;
+        const float* eg_src = exp_g63 + ch_idx * 128ull;
+        uint32_t r0 = c * KDA_WY_CHUNK;
+        uint32_t Lc = (r0 + KDA_WY_CHUNK <= M_sub) ? KDA_WY_CHUNK : (M_sub - r0);
+
+        // 2A. Delta[:, v0..v0+v_cols-1] = U[:, v0..v0+v_cols-1] - W @ S[:, v0..v0+v_cols-1]
+        load_x_split(w_src);
+        if (tid < 128u) sm.eg[tid] = eg_src[tid];
+        __syncthreads();
+
+        {
+            float acc_hi[3][4], acc_lo[3][4];
+#pragma unroll
+            for (int ti = 0; ti < 3; ti++) {
+                acc_hi[ti][0] = acc_hi[ti][1] = acc_hi[ti][2] = acc_hi[ti][3] = 0.0f;
+                acc_lo[ti][0] = acc_lo[ti][1] = acc_lo[ti][2] = acc_lo[ti][3] = 0.0f;
+            }
+#pragma unroll
+            for (uint32_t kk = 0u; kk < 8u; kk++) {
+                uint32_t a_seg = kk * 2u + (lm_id >> 1u);
+                uint32_t ahi[4], alo[4];
+                kda_ldmatrix_x4(ahi[0], ahi[1], ahi[2], ahi[3], &sm.u.x.X_hi[a_lm_r][(a_seg ^ (a_lm_r & 7u)) << 3u]);
+                kda_ldmatrix_x4(alo[0], alo[1], alo[2], alo[3], &sm.u.x.X_lo[a_lm_r][(a_seg ^ (a_lm_r & 7u)) << 3u]);
+                uint32_t sr = kk * 16u + b_lm_r;
+                uint32_t bhi0[2], bhi1[2], bhi2[2], blo0[2], blo1[2], blo2[2];
+                kda_ldmatrix_x4_trans(bhi0[0], bhi0[1], bhi1[0], bhi1[1], &sm.S_hi[sr][pair_col]);
+                kda_ldmatrix_x4_trans(blo0[0], blo0[1], blo1[0], blo1[1], &sm.S_lo[sr][pair_col]);
+                kda_ldmatrix_x2_trans(bhi2[0], bhi2[1], &sm.S_hi[sr][single_col]);
+                kda_ldmatrix_x2_trans(blo2[0], blo2[1], &sm.S_lo[sr][single_col]);
+                kimi::mma_m16n8k16_f16(acc_hi[0], ahi, bhi0);
+                kimi::mma_m16n8k16_f16(acc_hi[1], ahi, bhi1);
+                kimi::mma_m16n8k16_f16(acc_hi[2], ahi, bhi2);
+                kimi::mma_m16n8k16_f16(acc_lo[0], ahi, blo0);
+                kimi::mma_m16n8k16_f16(acc_lo[1], ahi, blo1);
+                kimi::mma_m16n8k16_f16(acc_lo[2], ahi, blo2);
+                kimi::mma_m16n8k16_f16(acc_lo[0], alo, bhi0);
+                kimi::mma_m16n8k16_f16(acc_lo[1], alo, bhi1);
+                kimi::mma_m16n8k16_f16(acc_lo[2], alo, bhi2);
+            }
+#pragma unroll
+            for (uint32_t ti = 0u; ti < 3u; ti++) {
+                uint32_t col_local = tile_ni[ti] * 8u + 2u * t;
+                if (col_local < v_cols) {
+                    uint32_t col = v0 + col_local;
+                    uint32_t o0  = (m0 + g) * 128u + col;
+                    uint32_t o1  = (m0 + g + 8u) * 128u + col;
+                    u_io[o0]      -= fmaf(acc_lo[ti][0], SPLIT_F16_INV_SCALE, acc_hi[ti][0]);
+                    u_io[o0 + 1u] -= fmaf(acc_lo[ti][1], SPLIT_F16_INV_SCALE, acc_hi[ti][1]);
+                    u_io[o1]      -= fmaf(acc_lo[ti][2], SPLIT_F16_INV_SCALE, acc_hi[ti][2]);
+                    u_io[o1 + 1u] -= fmaf(acc_lo[ti][3], SPLIT_F16_INV_SCALE, acc_hi[ti][3]);
+                }
+            }
+        }
+        __syncthreads();
+
+        // 2B. Y_inter[:, v0..v0+v_cols-1] = Q_dec @ S[:, v0..v0+v_cols-1]
+        load_x_split(qd_src);
+        __syncthreads();
+
+        {
+            float acc_hi[3][4], acc_lo[3][4];
+#pragma unroll
+            for (int ti = 0; ti < 3; ti++) {
+                acc_hi[ti][0] = acc_hi[ti][1] = acc_hi[ti][2] = acc_hi[ti][3] = 0.0f;
+                acc_lo[ti][0] = acc_lo[ti][1] = acc_lo[ti][2] = acc_lo[ti][3] = 0.0f;
+            }
+#pragma unroll
+            for (uint32_t kk = 0u; kk < 8u; kk++) {
+                uint32_t a_seg = kk * 2u + (lm_id >> 1u);
+                uint32_t ahi[4], alo[4];
+                kda_ldmatrix_x4(ahi[0], ahi[1], ahi[2], ahi[3], &sm.u.x.X_hi[a_lm_r][(a_seg ^ (a_lm_r & 7u)) << 3u]);
+                kda_ldmatrix_x4(alo[0], alo[1], alo[2], alo[3], &sm.u.x.X_lo[a_lm_r][(a_seg ^ (a_lm_r & 7u)) << 3u]);
+                uint32_t sr = kk * 16u + b_lm_r;
+                uint32_t bhi0[2], bhi1[2], bhi2[2], blo0[2], blo1[2], blo2[2];
+                kda_ldmatrix_x4_trans(bhi0[0], bhi0[1], bhi1[0], bhi1[1], &sm.S_hi[sr][pair_col]);
+                kda_ldmatrix_x4_trans(blo0[0], blo0[1], blo1[0], blo1[1], &sm.S_lo[sr][pair_col]);
+                kda_ldmatrix_x2_trans(bhi2[0], bhi2[1], &sm.S_hi[sr][single_col]);
+                kda_ldmatrix_x2_trans(blo2[0], blo2[1], &sm.S_lo[sr][single_col]);
+                kimi::mma_m16n8k16_f16(acc_hi[0], ahi, bhi0);
+                kimi::mma_m16n8k16_f16(acc_hi[1], ahi, bhi1);
+                kimi::mma_m16n8k16_f16(acc_hi[2], ahi, bhi2);
+                kimi::mma_m16n8k16_f16(acc_lo[0], ahi, blo0);
+                kimi::mma_m16n8k16_f16(acc_lo[1], ahi, blo1);
+                kimi::mma_m16n8k16_f16(acc_lo[2], ahi, blo2);
+                kimi::mma_m16n8k16_f16(acc_lo[0], alo, bhi0);
+                kimi::mma_m16n8k16_f16(acc_lo[1], alo, bhi1);
+                kimi::mma_m16n8k16_f16(acc_lo[2], alo, bhi2);
+            }
+            uint32_t r_a = m0 + g;
+            uint32_t r_b = r_a + 8u;
+#pragma unroll
+            for (uint32_t ti = 0u; ti < 3u; ti++) {
+                uint32_t col_local = tile_ni[ti] * 8u + 2u * t;
+                if (col_local < v_cols) {
+                    uint32_t col = v0 + col_local;
+                    if (r_a < Lc) {
+                        y_tmp[uint64_t(r0 + r_a) * KIMI_KDA_OUT_TP6 + h_off + col]      = fmaf(acc_lo[ti][0], SPLIT_F16_INV_SCALE, acc_hi[ti][0]);
+                        y_tmp[uint64_t(r0 + r_a) * KIMI_KDA_OUT_TP6 + h_off + col + 1u] = fmaf(acc_lo[ti][1], SPLIT_F16_INV_SCALE, acc_hi[ti][1]);
+                    }
+                    if (r_b < Lc) {
+                        y_tmp[uint64_t(r0 + r_b) * KIMI_KDA_OUT_TP6 + h_off + col]      = fmaf(acc_lo[ti][2], SPLIT_F16_INV_SCALE, acc_hi[ti][2]);
+                        y_tmp[uint64_t(r0 + r_b) * KIMI_KDA_OUT_TP6 + h_off + col + 1u] = fmaf(acc_lo[ti][3], SPLIT_F16_INV_SCALE, acc_hi[ti][3]);
+                    }
+                }
+            }
+        }
+        __syncthreads();
+
+        // 2C. Full-K=64 Single-Pass S = diag(exp_G63) * S + K_dec^T @ Delta in pure FP32 registers!
+        //     Load full K_dec[64][128] (XOR-swizzled) and full Delta[64][v_cols] (stride 56, zero-padded [v_cols..55])
+#pragma unroll
+        for (uint32_t k = 0u; k < 8u; k++) {
+            uint32_t i   = tid + k * 256u;
+            uint32_t r   = i >> 5u;
+            uint32_t f4  = i & 31u;
+            uint32_t seg = f4 >> 1u;
+            uint32_t sub = (f4 & 1u) * 4u;
+            uint32_t swz = ((seg ^ (r & 7u)) << 3u) + sub;
+            float4 v = reinterpret_cast<const float4*>(kd_src)[i];
+            split_f16x2(v.x, v.y, &sm.u.kd.K_hi[r][swz + 0u], &sm.u.kd.K_lo[r][swz + 0u]);
+            split_f16x2(v.z, v.w, &sm.u.kd.K_hi[r][swz + 2u], &sm.u.kd.K_lo[r][swz + 2u]);
+        }
+        {
+            uint32_t r_sub = tid >> 4u;  // 0..15
+            uint32_t f4    = tid & 15u;  // 0..15 (0..13 -> cols 0..55)
+#pragma unroll
+            for (uint32_t pass = 0u; pass < 4u; pass++) {
+                uint32_t r = pass * 16u + r_sub;
+                if (f4 * 4u < v_cols) {
+                    float4 dv = *reinterpret_cast<const float4*>(u_io + r * 128u + v0 + f4 * 4u);
+                    split_f16x2(dv.x, dv.y, &sm.u.kd.D_hi[r][f4 * 4u + 0u], &sm.u.kd.D_lo[r][f4 * 4u + 0u]);
+                    split_f16x2(dv.z, dv.w, &sm.u.kd.D_hi[r][f4 * 4u + 2u], &sm.u.kd.D_lo[r][f4 * 4u + 2u]);
+                } else if (f4 < 14u) {
+                    *reinterpret_cast<uint2*>(&sm.u.kd.D_hi[r][f4 * 4u]) = make_uint2(0u, 0u);
+                    *reinterpret_cast<uint2*>(&sm.u.kd.D_lo[r][f4 * 4u]) = make_uint2(0u, 0u);
+                }
+            }
+        }
+        __syncthreads();
+
+        // 8 warps cover all 128 state rows (s_m0 = warp * 16) across full K=64 (kk = 0..3) in 1 pass,
+        // using 2-pass cross-then-main float acc[6][4] (3 ldmatrix.x4.trans per kk -> 0 B spills!).
+        float acc[6][4];
+#pragma unroll
+        for (int ni = 0; ni < 6; ni++) acc[ni][0] = acc[ni][1] = acc[ni][2] = acc[ni][3] = 0.0f;
+
+        // Cross pass: K_hi^T @ D_lo + K_lo^T @ D_hi
+#pragma unroll
+        for (uint32_t kk = 0u; kk < 4u; kk++) {
+            uint32_t kr    = kk * 16u + (lm_id >> 1u) * 8u + lm_r;
+            uint32_t k_seg = (s_m0 >> 3u) + (lm_id & 1u);
+            uint32_t ahi[4], alo[4];
+            kda_ldmatrix_x4_trans(ahi[0], ahi[1], ahi[2], ahi[3], &sm.u.kd.K_hi[kr][(k_seg ^ (kr & 7u)) << 3u]);
+            kda_ldmatrix_x4_trans(alo[0], alo[1], alo[2], alo[3], &sm.u.kd.K_lo[kr][(k_seg ^ (kr & 7u)) << 3u]);
+            uint32_t dr = kk * 16u + b_lm_r;
+#pragma unroll
+            for (uint32_t dp = 0u; dp < 3u; dp++) {
+                uint32_t d_col = (dp * 2u + b_lm_s) * 8u;
+                uint32_t bhi0[2], bhi1[2], blo0[2], blo1[2];
+                kda_ldmatrix_x4_trans(bhi0[0], bhi0[1], bhi1[0], bhi1[1], &sm.u.kd.D_hi[dr][d_col]);
+                kda_ldmatrix_x4_trans(blo0[0], blo0[1], blo1[0], blo1[1], &sm.u.kd.D_lo[dr][d_col]);
+                kimi::mma_m16n8k16_f16(acc[2u * dp],      ahi, blo0);
+                kimi::mma_m16n8k16_f16(acc[2u * dp + 1u], ahi, blo1);
+                kimi::mma_m16n8k16_f16(acc[2u * dp],      alo, bhi0);
+                kimi::mma_m16n8k16_f16(acc[2u * dp + 1u], alo, bhi1);
+            }
+        }
+#pragma unroll
+        for (int ni = 0; ni < 6; ni++) {
+            acc[ni][0] *= SPLIT_F16_INV_SCALE;
+            acc[ni][1] *= SPLIT_F16_INV_SCALE;
+            acc[ni][2] *= SPLIT_F16_INV_SCALE;
+            acc[ni][3] *= SPLIT_F16_INV_SCALE;
+        }
+        // Main pass: K_hi^T @ D_hi
+#pragma unroll
+        for (uint32_t kk = 0u; kk < 4u; kk++) {
+            uint32_t kr    = kk * 16u + (lm_id >> 1u) * 8u + lm_r;
+            uint32_t k_seg = (s_m0 >> 3u) + (lm_id & 1u);
+            uint32_t ahi[4];
+            kda_ldmatrix_x4_trans(ahi[0], ahi[1], ahi[2], ahi[3], &sm.u.kd.K_hi[kr][(k_seg ^ (kr & 7u)) << 3u]);
+            uint32_t dr = kk * 16u + b_lm_r;
+#pragma unroll
+            for (uint32_t dp = 0u; dp < 3u; dp++) {
+                uint32_t d_col = (dp * 2u + b_lm_s) * 8u;
+                uint32_t bhi0[2], bhi1[2];
+                kda_ldmatrix_x4_trans(bhi0[0], bhi0[1], bhi1[0], bhi1[1], &sm.u.kd.D_hi[dr][d_col]);
+                kimi::mma_m16n8k16_f16(acc[2u * dp],      ahi, bhi0);
+                kimi::mma_m16n8k16_f16(acc[2u * dp + 1u], ahi, bhi1);
+            }
+        }
+
+        // Pure FP32 register state update: S = diag(eg) * S + K_dec^T @ Delta
+        float eg0 = sm.eg[s_r0];
+        float eg1 = sm.eg[s_r1];
+#pragma unroll
+        for (uint32_t ni = 0u; ni < 6u; ni++) {
+            uint32_t col_local = ni * 8u + 2u * t;
+            if (col_local < v_cols) {
+                s_reg[ni][0] = fmaf(s_reg[ni][0], eg0, acc[ni][0]);
+                s_reg[ni][1] = fmaf(s_reg[ni][1], eg0, acc[ni][1]);
+                s_reg[ni][2] = fmaf(s_reg[ni][2], eg1, acc[ni][2]);
+                s_reg[ni][3] = fmaf(s_reg[ni][3], eg1, acc[ni][3]);
+            }
+        }
+
+        // Split updated S once into S_hi/S_lo for the next chunk (skipped on final chunk!)
+        if (c + 1u < num_chunks) {
+#pragma unroll
+            for (uint32_t ni = 0u; ni < 6u; ni++) {
+                uint32_t col_local = ni * 8u + 2u * t;
+                if (col_local < v_cols) {
+                    split_f16x2(s_reg[ni][0], s_reg[ni][1], &sm.S_hi[s_r0][col_local], &sm.S_lo[s_r0][col_local]);
+                    split_f16x2(s_reg[ni][2], s_reg[ni][3], &sm.S_hi[s_r1][col_local], &sm.S_lo[s_r1][col_local]);
+                }
+            }
+            __syncthreads();
+        }
+    }
+
+    // 3. Store final pure-FP32 register-resident state slice directly back to global memory
+#pragma unroll
+    for (uint32_t ni = 0u; ni < 6u; ni++) {
+        uint32_t col_local = ni * 8u + 2u * t;
+        if (col_local < v_cols) {
+            *reinterpret_cast<float2*>(st_gmem + uint64_t(s_r0) * 128u + v0 + col_local) = make_float2(s_reg[ni][0], s_reg[ni][1]);
+            *reinterpret_cast<float2*>(st_gmem + uint64_t(s_r1) * 128u + v0 + col_local) = make_float2(s_reg[ni][2], s_reg[ni][3]);
+        }
+    }
+}
+
+// ============================================================================
 // Step 3: 100% Parallel Final Intra-Chunk Output Y += P @ Delta (Pre-Split FP16 TC!)
 //   Template FUSE_OUT=true fuses O-Norm * Sigmoid(G) + BF16 + MXFP8 quant in 1 pass,
 //   eliminating y_tmp read/write & the standalone onorm_gate_quant kernel launch!
@@ -1289,9 +1659,14 @@ static bool ensure_smem_optin(const void* kernel, size_t bytes) {
     return true;
 }
 
-static bool ensure_kda_wy_smem_attrs() {
-    return ensure_smem_optin(reinterpret_cast<const void*>(kda_wy_intra_chunk_kernel), sizeof(WyIntraSmem)) &&
-           ensure_smem_optin(reinterpret_cast<const void*>(kda_wy_inter_chunk_state_kernel), sizeof(WyInterSmem));
+static bool ensure_kda_wy_smem_attrs(bool use_inter48) {
+    if (!ensure_smem_optin(reinterpret_cast<const void*>(kda_wy_intra_chunk_kernel), sizeof(WyIntraSmem))) {
+        return false;
+    }
+    if (use_inter48) {
+        return ensure_smem_optin(reinterpret_cast<const void*>(kda_wy_inter_chunk_state_48cta_kernel), sizeof(WyInterSmem48));
+    }
+    return ensure_smem_optin(reinterpret_cast<const void*>(kda_wy_inter_chunk_state_kernel), sizeof(WyInterSmem));
 }
 
 }  // namespace
@@ -1300,11 +1675,14 @@ bool launch_kda_wy_recurrence_only_v7(
     const float* q_prep, const float* k_prep, const float* v_prep,
     const float* g_log, const float* rate_prep,
     float* kda_state, float* y_out,
-    uint32_t M, KdaWyScratch& sc, cudaStream_t stream)
+    uint32_t M, KdaWyScratch& sc, cudaStream_t stream,
+    int inter48_override)
 {
     if (M == 0u || !q_prep || !k_prep || !v_prep || !g_log || !rate_prep || !kda_state || !y_out || !sc.w_buf)
         return false;
-    if (!ensure_kda_wy_smem_attrs()) return false;
+    const bool want_inter48 = inter48_override != 0;
+    const bool use_inter48  = want_inter48 && (KIMI_HEADS_TP6 == 16u) && (KIMI_HEAD_DIM == 128u);
+    if (!ensure_kda_wy_smem_attrs(use_inter48)) return false;
 
     for (uint32_t off = 0u; off < M; off += KDA_WY_MAX_SUB) {
         uint32_t M_sub = (off + KDA_WY_MAX_SUB <= M) ? KDA_WY_MAX_SUB : (M - off);
@@ -1317,9 +1695,15 @@ bool launch_kda_wy_recurrence_only_v7(
             sc.w_buf, sc.u_buf, sc.p_buf, sc.k_dec, sc.q_dec, sc.exp_g63, M_sub, n_chk);
         if (cudaGetLastError() != cudaSuccess) return false;
 
-        kda_wy_inter_chunk_state_kernel<<<dim3(4u, KIMI_HEADS_TP6), 128, sizeof(WyInterSmem), stream>>>(
-            sc.w_buf, sc.u_buf, sc.k_dec, sc.q_dec, sc.exp_g63,
-            kda_state, y_out + row_off, M_sub, n_chk);
+        if (use_inter48) {
+            kda_wy_inter_chunk_state_48cta_kernel<<<dim3(3u, KIMI_HEADS_TP6), 256, sizeof(WyInterSmem48), stream>>>(
+                sc.w_buf, sc.u_buf, sc.k_dec, sc.q_dec, sc.exp_g63,
+                kda_state, y_out + row_off, M_sub, n_chk);
+        } else {
+            kda_wy_inter_chunk_state_kernel<<<dim3(4u, KIMI_HEADS_TP6), 128, sizeof(WyInterSmem), stream>>>(
+                sc.w_buf, sc.u_buf, sc.k_dec, sc.q_dec, sc.exp_g63,
+                kda_state, y_out + row_off, M_sub, n_chk);
+        }
         if (cudaGetLastError() != cudaSuccess) return false;
 
         kda_wy_final_y_kernel<false><<<dim3(n_chk, KIMI_HEADS_TP6), 256, 0, stream>>>(
@@ -1339,10 +1723,13 @@ bool launch_kda_wy_prefill_v7(
     __nv_bfloat16* conv_hist_q, __nv_bfloat16* conv_hist_k, __nv_bfloat16* conv_hist_v,
     float* kda_state,
     __nv_bfloat16* out_bf16, uint8_t* out_fp8, uint8_t* out_fp8_scales,
-    uint32_t M, KdaWyScratch& sc, cudaStream_t stream)
+    uint32_t M, KdaWyScratch& sc, cudaStream_t stream,
+    int inter48_override)
 {
     if (M == 0u || !sc.q_prep || !sc.w_buf) return false;
-    if (!ensure_kda_wy_smem_attrs()) return false;
+    const bool want_inter48 = inter48_override != 0;
+    const bool use_inter48  = want_inter48 && (KIMI_HEADS_TP6 == 16u) && (KIMI_HEAD_DIM == 128u);
+    if (!ensure_kda_wy_smem_attrs(use_inter48)) return false;
 
     for (uint32_t off = 0u; off < M; off += KDA_WY_MAX_SUB) {
         uint32_t M_sub = (off + KDA_WY_MAX_SUB <= M) ? KDA_WY_MAX_SUB : (M - off);
@@ -1363,9 +1750,15 @@ bool launch_kda_wy_prefill_v7(
             sc.w_buf, sc.u_buf, sc.p_buf, sc.k_dec, sc.q_dec, sc.exp_g63, M_sub, n_chk);
         if (cudaGetLastError() != cudaSuccess) return false;
 
-        kda_wy_inter_chunk_state_kernel<<<dim3(4u, KIMI_HEADS_TP6), 128, sizeof(WyInterSmem), stream>>>(
-            sc.w_buf, sc.u_buf, sc.k_dec, sc.q_dec, sc.exp_g63,
-            kda_state, sc.y_tmp, M_sub, n_chk);
+        if (use_inter48) {
+            kda_wy_inter_chunk_state_48cta_kernel<<<dim3(3u, KIMI_HEADS_TP6), 256, sizeof(WyInterSmem48), stream>>>(
+                sc.w_buf, sc.u_buf, sc.k_dec, sc.q_dec, sc.exp_g63,
+                kda_state, sc.y_tmp, M_sub, n_chk);
+        } else {
+            kda_wy_inter_chunk_state_kernel<<<dim3(4u, KIMI_HEADS_TP6), 128, sizeof(WyInterSmem), stream>>>(
+                sc.w_buf, sc.u_buf, sc.k_dec, sc.q_dec, sc.exp_g63,
+                kda_state, sc.y_tmp, M_sub, n_chk);
+        }
         if (cudaGetLastError() != cudaSuccess) return false;
 
         kda_wy_final_y_kernel<true><<<dim3(n_chk, KIMI_HEADS_TP6), 256, 0, stream>>>(

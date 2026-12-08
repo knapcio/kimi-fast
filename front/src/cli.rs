@@ -19,6 +19,8 @@ pub struct Args {
     pub tree_budget: Option<u32>,
     pub enable_ec_mxfp8: bool,
     pub enable_l2_prefetch: bool,
+    /// Opt-in LOSSY W4A8 dense decode weights (`--turbo`); every rank must use the same value.
+    pub enable_turbo: bool,
     pub nvme_cache_dir: Option<PathBuf>,
     pub nvme_cache_max_gib: u64,
 }
@@ -65,6 +67,7 @@ impl Args {
         let mut tree_budget: Option<u32> = None;
         let mut enable_ec_mxfp8 = false;
         let mut enable_l2_prefetch = true;
+        let mut enable_turbo = false;
         let mut nvme_cache_dir: Option<PathBuf> = None;
         let mut nvme_cache_max_gib: u64 = 200;
 
@@ -126,6 +129,7 @@ impl Args {
                 }
                 "--ec-mxfp8" => enable_ec_mxfp8 = true,
                 "--no-l2-prefetch" => enable_l2_prefetch = false,
+                "--turbo" => enable_turbo = true,
                 "--nvme-cache-dir" => nvme_cache_dir = Some(PathBuf::from(next(&mut i, arg)?)),
                 "--nvme-cache-max-gib" => {
                     let v = next(&mut i, arg)?;
@@ -177,6 +181,7 @@ impl Args {
             tree_budget,
             enable_ec_mxfp8,
             enable_l2_prefetch,
+            enable_turbo,
             nvme_cache_dir,
             nvme_cache_max_gib,
         })))
@@ -214,6 +219,7 @@ fn usage() -> String {
         "  --tree-budget <n>         Optional DSpark tree budget\n",
         "  --ec-mxfp8                [DEPRECATED, no-op] Ignored; engine uses raw L1 MXFP8\n",
         "  --no-l2-prefetch          Disable RDMA-wait L2 prefetch\n",
+        "  --turbo                   Opt-in LOSSY W4A8 dense decode weights (MXFP4 E2M1 x MXFP8; pass on every rank)\n",
         "  --nvme-cache-dir <path>   Opt-in L2 NVMe prefix cache directory (0700; default: disabled)\n",
         "  --nvme-cache-max-gib <n>  Per-node L2 NVMe prefix cache budget in GiB (default: 200)\n",
     )
@@ -284,6 +290,23 @@ mod tests {
             "not-a-number".into(),
         ]);
         assert!(err.is_err());
+    }
+
+    #[test]
+    fn turbo_is_off_by_default_and_opt_in() {
+        let args = Args::parse_from(&["--model".into(), "/tmp/model".into()]).unwrap();
+        assert!(!args.enable_turbo);
+        let args = Args::parse_from(&[
+            "--model".into(),
+            "/tmp/model".into(),
+            "--turbo".into(),
+        ])
+        .unwrap();
+        assert!(args.enable_turbo);
+        match Args::parse_from_outcome(&["--help".into()]) {
+            Ok(ParseOutcome::Help(text)) => assert!(text.contains("--turbo")),
+            other => panic!("expected Help outcome, got {other:?}"),
+        }
     }
 
     #[test]

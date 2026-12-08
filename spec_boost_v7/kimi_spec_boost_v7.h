@@ -2,7 +2,13 @@
 //
 // Zero-conflict standalone module under kimi-fast/spec_boost_v7/:
 //   Booster 1: Grace L3 Suffix-Automaton (SAM) + Copy-Tree Fusion & Tail-Stitching
+//              (+ identifier-agnostic Skeleton SAM branch, see skeleton_sam.hpp)
 //   Booster 2: Online Lossless DSpark Calibration (Bigram/Conf) + Rank-16 LoRA Hidden/Shortlist TTT
+//   Booster 3: Online teacher-label RLS draft calibration + best-first subtree re-selection
+//   Helpers  : Coupled Gumbel-Max (T > 0) Philox draws and tree RNG positions
+//
+// Every booster changes ONLY which draft tokens are proposed. Target verification is untouched,
+// so the emitted token stream is identical to non-speculative decoding (KL = 0.0).
 //
 // Reads ../include/kimi_fast.h and ../dspark_tree/kimi_dspark_tree.h without modifying any external file.
 #pragma once
@@ -81,6 +87,14 @@ KimiFastStatus sam_grace_ingest_session(SamGraceCtx* ctx, const uint32_t* tokens
 
 // Appends shared cross-turn corpus tokens (e.g. repo files / system prompt).
 KimiFastStatus sam_grace_ingest_corpus(SamGraceCtx* ctx, const uint32_t* tokens, uint32_t count);
+
+// Restricts sam_grace_query, bypass and fuse to the session SAM. Ranks that
+// decide locally must not consult a corpus that only some ranks ingested.
+void sam_grace_set_session_only(SamGraceCtx* ctx, uint32_t session_only);
+
+// Copy up to 63 observed successors of a high-confidence suffix into caller storage.
+uint32_t sam_grace_wide_copy(const SamGraceCtx* ctx, const uint32_t* tail, uint32_t length,
+                             uint32_t* tokens, uint32_t capacity, uint32_t use_session);
 
 // Queries session SAM (and optional corpus SAM) for top-2 suffix continuation branches.
 KimiFastStatus sam_grace_query(const SamGraceCtx* ctx,
@@ -226,6 +240,74 @@ KimiFastStatus dspark_online_ttt_sync(DSparkOnlineTttCtx* ctx);
 
 // Reads current calibration advice & loss telemetry without launching kernels.
 void dspark_online_ttt_get_advice(const DSparkOnlineTttCtx* ctx, DSparkTttCalibAdvice* out_advice);
+
+// ============================================================================
+// Booster 3: Online Teacher-Label RLS Draft Calibration (host, per sequence)
+// ============================================================================
+// Every verified step yields a target ("teacher") token for EVERY tree row, including rows on
+// rejected branches. For each non-root node c with parent p, the label is
+//     y_c = 1  iff  target_token[p] == token[c]
+// i.e. the target's own decision at p. A 65-dim feature vector phi_c (draft prob, depth, conf,
+// recency/bigram history hits, coupled-Gumbel score at T > 0, 42 hashed token buckets) is
+// regressed onto y_c by exponentially-weighted Recursive Least Squares (Sherman-Morrison rank-1
+// updates of P = (sum lambda^k phi phi^T + delta I)^-1). The calibrated acceptance estimate
+// p_hat = clamp(w . phi) re-ranks a larger draft candidate tree into the best-first subtree that is
+// actually verified. Only draft proposals change; verification is untouched (KL = 0.0).
+//
+// Determinism: the update is single-threaded IEEE-754 double arithmetic over inputs that are
+// identical on every TP rank (tree, target tokens, history), so all ranks hold bit-identical state.
+#define SPEC_RLS_DIM        65u
+#define SPEC_RLS_HIST_SCAN  256u    // History tokens scanned for recency/bigram features
+
+typedef struct SpecRlsState {
+    double   P[SPEC_RLS_DIM * SPEC_RLS_DIM];  // Symmetric PSD inverse-covariance
+    double   w[SPEC_RLS_DIM];                 // Regression weights (init: p_hat = draft prob)
+    uint64_t updates;                         // Rank-1 updates applied
+    uint64_t observed_steps;                  // Verified steps observed
+    double   ema_top1_draft;                  // EMA: draft-ranked best child == teacher token
+    double   ema_top1_rls;                    // EMA: RLS-ranked best child == teacher token
+    uint32_t initialized;                     // 0 = fresh (zero-initialized state is valid)
+    uint32_t reserved;
+} SpecRlsState;                               // 34,360 B per sequence
+
+typedef struct SpecRlsContext {
+    const uint32_t* history;          // Committed tokens, oldest -> newest (may be NULL)
+    uint32_t        history_len;
+    uint32_t        history_has_root; // 1 if history already ends with tree.tokens[0]
+    float           temperature;      // > 0 enables coupled-Gumbel features
+    uint32_t        reserved;
+    uint64_t        seed;             // Sampling seed (coupled-Gumbel features)
+} SpecRlsContext;
+
+// Resets to the prior (p_hat == draft prob, P = delta^-1 I). Call on sequence start / prefix switch.
+void spec_rls_reset(SpecRlsState* st);
+
+// Calibrated acceptance probability of node `node` (>= 1) of `tree` (for tests / telemetry).
+double spec_rls_predict(const SpecRlsState* st, const SpecRlsContext* cx,
+                        const DSparkDraftTree* tree, uint32_t node);
+
+// Re-ranks `tree` with calibrated path probabilities and keeps the best-first, ancestor-closed
+// subtree of at most `budget` nodes (strict topological order, depths/masks recomputed, raw
+// draft_prob preserved, path_prob := calibrated path). Returns 1 if the tree changed.
+uint32_t spec_rls_select(const SpecRlsState* st, const SpecRlsContext* cx,
+                         DSparkDraftTree* tree, uint32_t budget);
+
+// Applies one RLS update per non-root node whose parent row was verified (parents < n_rows).
+// target_tokens[i] is the target's token following node i. Returns the number of updates.
+uint32_t spec_rls_observe(SpecRlsState* st, const SpecRlsContext* cx,
+                          const DSparkDraftTree* tree, const uint32_t* target_tokens,
+                          uint32_t n_rows);
+
+// ============================================================================
+// Coupled Gumbel-Max helpers (T > 0)
+// ============================================================================
+// Bit-identical to the target sampler's Philox4x32-10 draw (dspark_philox_gumbel).
+double spec_coupled_gumbel(uint64_t seed, uint64_t pos, uint32_t id);
+
+// RNG position of every tree row: out_pos[i] = kv_len + depth(i). Sibling rows share their draw,
+// which makes tree verification output-identical to sequential sampling. Returns 0 on bad topology.
+uint32_t spec_tree_rng_positions(const int32_t* parents, uint32_t n, uint64_t kv_len,
+                                 uint64_t* out_pos);
 
 #ifdef __cplusplus
 }  // extern "C"

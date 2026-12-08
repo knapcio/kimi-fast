@@ -1,5 +1,5 @@
 use serde::Serialize;
-use serde_json::{Map, Value};
+use serde_json::Value;
 use std::collections::VecDeque;
 
 const CLOSE_THINK_XTML: &str = "<|close|>think<|sep|>";
@@ -35,11 +35,101 @@ pub struct ParsedFunctionCall {
     pub arguments: String,
 }
 
+/// Incremental parser output.
+///
+/// Tool calls are streamed as `ToolCallStart` (as soon as the call header and function
+/// name are parsed), zero or more `ToolCallArgs` fragments, and a terminal `ToolCallEnd`.
+/// Concatenating every `ToolCallArgs::delta` of one `index` yields the exact canonical
+/// `function.arguments` string; the result does not depend on how the raw model output
+/// is chunked.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ParseEvent {
     Reasoning(String),
     Content(String),
-    ToolCall(ParsedToolCall),
+    ToolCallStart {
+        index: usize,
+        id: String,
+        name: String,
+    },
+    ToolCallArgs {
+        index: usize,
+        delta: String,
+    },
+    /// `complete == false` means the call was never explicitly closed with
+    /// `<|close|>call<|sep|>`: the output ended (EOF/truncation) inside the call, the
+    /// enclosing tools block/message ended first, or the next call opened first. The streamed arguments are then a strict
+    /// prefix of a well-formed value. If the output was cut inside a call *header*, an
+    /// incomplete `ToolCallEnd` is emitted without a preceding `ToolCallStart` (the header is
+    /// never reported), so the response is still flagged as truncated.
+    ToolCallEnd {
+        index: usize,
+        complete: bool,
+    },
+}
+
+/// Reassembles incremental tool-call events into complete `ParsedToolCall` values.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ToolCallAccumulator {
+    calls: Vec<(usize, ParsedToolCall)>,
+    completed: usize,
+    truncated: bool,
+}
+
+impl ToolCallAccumulator {
+    pub fn start(&mut self, index: usize, id: String, name: String) {
+        self.calls.push((
+            index,
+            ParsedToolCall {
+                id,
+                kind: String::from("function"),
+                function: ParsedFunctionCall {
+                    name,
+                    arguments: String::new(),
+                },
+            },
+        ));
+    }
+
+    pub fn append(&mut self, index: usize, delta: &str) {
+        if let Some((_, call)) = self.calls.iter_mut().rev().find(|(i, _)| *i == index) {
+            call.function.arguments.push_str(delta);
+        }
+    }
+
+    pub fn end(&mut self, complete: bool) {
+        if complete {
+            self.completed += 1;
+        } else {
+            self.truncated = true;
+        }
+    }
+
+    /// Feeds one parser event; returns `false` for non-tool events.
+    pub fn absorb(&mut self, ev: &ParseEvent) -> bool {
+        match ev {
+            ParseEvent::ToolCallStart { index, id, name } => {
+                self.start(*index, id.clone(), name.clone());
+            }
+            ParseEvent::ToolCallArgs { index, delta } => self.append(*index, delta),
+            ParseEvent::ToolCallEnd { complete, .. } => self.end(*complete),
+            _ => return false,
+        }
+        true
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.calls.is_empty()
+    }
+
+    /// True when at least one call was not explicitly closed, including a call whose header
+    /// was cut off before it could be reported (truncated output).
+    pub fn has_incomplete(&self) -> bool {
+        self.truncated || self.completed < self.calls.len()
+    }
+
+    pub fn into_calls(self) -> Vec<ParsedToolCall> {
+        self.calls.into_iter().map(|(_, c)| c).collect()
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -144,6 +234,7 @@ pub struct ResponseParser {
     buf: String,
     spans: ByteSpanQueue,
     next_call_id: usize,
+    tools: ToolsState,
 }
 
 impl ResponseParser {
@@ -157,6 +248,7 @@ impl ResponseParser {
             buf: String::new(),
             spans: ByteSpanQueue::new(false),
             next_call_id: 1,
+            tools: ToolsState::Idle,
         }
     }
 
@@ -326,44 +418,535 @@ impl ResponseParser {
                     return;
                 }
                 State::Tools => {
-                    if let Some((pos, len)) = scan_tools_close(&self.buf) {
-                        let block = self.buf[..pos].to_string();
-                        let ended_msg = &self.buf[pos..pos + len] == END_OF_MSG;
-                        self.buf.drain(..pos + len);
-                        self.spans.discard_front(pos + len);
-                        let calls = parse_tools_block(&block, &mut self.next_call_id);
-                        for c in calls {
-                            emit(TrackedParseEvent {
-                                event: ParseEvent::ToolCall(c),
-                                content_tokens: Vec::new(),
-                            });
-                        }
-                        self.state = if ended_msg {
-                            State::Done
-                        } else {
-                            State::Between
-                        };
-                        continue;
+                    let mut evs = Vec::new();
+                    let next = self.drain_tools(eof, &mut evs);
+                    for event in evs {
+                        emit(TrackedParseEvent {
+                            event,
+                            content_tokens: Vec::new(),
+                        });
                     }
-                    if eof {
-                        let block = std::mem::take(&mut self.buf);
-                        self.spans.clear();
-                        let calls = parse_tools_block(&block, &mut self.next_call_id);
-                        for c in calls {
-                            emit(TrackedParseEvent {
-                                event: ParseEvent::ToolCall(c),
-                                content_tokens: Vec::new(),
-                            });
+                    match next {
+                        Some(st) => {
+                            self.state = st;
+                            continue;
                         }
-                        self.state = State::Done;
-                        return;
+                        None => return,
                     }
-                    // Wait for JSON-aware closing tools marker; buffer safely.
-                    return;
                 }
             }
         }
     }
+
+    /// Drops `n` leading bytes of non-content markup from the buffer and provenance queue.
+    fn consume(&mut self, n: usize) {
+        self.buf.drain(..n);
+        self.spans.discard_front(n);
+    }
+
+    /// Advances the incremental `<|open|>tools<|sep|>` sub-parser.
+    ///
+    /// Returns `Some(next_state)` once the tools block ends (or at EOF), or `None` when more
+    /// input is needed. Tool-call events are appended to `out` as soon as they are known.
+    fn drain_tools(&mut self, eof: bool, out: &mut Vec<ParseEvent>) -> Option<State> {
+        loop {
+            let tools = std::mem::take(&mut self.tools);
+            let step = match tools {
+                ToolsState::Idle => self.tools_idle(eof, out),
+                ToolsState::Header => self.tools_header(eof, out),
+                ToolsState::Call(call) => self.tools_call(call, eof, out),
+            };
+            match step {
+                ToolsStep::Continue(next) => self.tools = next,
+                ToolsStep::Wait(next) => {
+                    self.tools = next;
+                    return None;
+                }
+                ToolsStep::Exit(state) => {
+                    self.tools = ToolsState::Idle;
+                    if state == State::Done {
+                        self.buf.clear();
+                        self.spans.clear();
+                    }
+                    return Some(state);
+                }
+            }
+        }
+    }
+
+    fn tools_idle(&mut self, eof: bool, out: &mut Vec<ParseEvent>) -> ToolsStep {
+        let markers = [OPEN_CALL_PREFIX, CLOSE_TOOLS_XTML, END_OF_MSG];
+        if let Some((pos, len)) = find_earliest(&self.buf, &markers) {
+            let matched = &self.buf[pos..pos + len];
+            let next = match matched {
+                OPEN_CALL_PREFIX => ToolsStep::Continue(ToolsState::Header),
+                CLOSE_TOOLS_XTML => ToolsStep::Exit(State::Between),
+                _ => ToolsStep::Exit(State::Done),
+            };
+            self.consume(pos + len);
+            return next;
+        }
+        if eof {
+            // Output cut inside what may be the next `<|open|>call ` tag: another call was
+            // starting, so the set of calls is incomplete.
+            if safe_prefix_len(&self.buf, &[OPEN_CALL_PREFIX]) < self.buf.len() {
+                self.push_truncated_header(out);
+            }
+            return ToolsStep::Exit(State::Done);
+        }
+        let junk = safe_prefix_len(&self.buf, &markers);
+        self.consume(junk);
+        ToolsStep::Wait(ToolsState::Idle)
+    }
+
+    /// Output ended inside a call header (before its `<|sep|>`): the call is not reported, but
+    /// an incomplete end marker flags the tool-call set as truncated.
+    fn push_truncated_header(&mut self, out: &mut Vec<ParseEvent>) {
+        out.push(ParseEvent::ToolCallEnd {
+            index: self.next_call_id - 1,
+            complete: false,
+        });
+    }
+
+    fn tools_header(&mut self, eof: bool, out: &mut Vec<ParseEvent>) -> ToolsStep {
+        let Some(sep) = self.buf.find(SEP) else {
+            if eof {
+                self.push_truncated_header(out);
+                return ToolsStep::Exit(State::Done);
+            }
+            return ToolsStep::Wait(ToolsState::Header);
+        };
+        let name = parse_attr(&self.buf[..sep], "tool").unwrap_or_default();
+        self.consume(sep + SEP.len());
+        let index = self.next_call_id - 1;
+        let id = format!("call_{}", self.next_call_id);
+        self.next_call_id += 1;
+        out.push(ParseEvent::ToolCallStart { index, id, name });
+        ToolsStep::Continue(ToolsState::Call(ActiveCall::new(index)))
+    }
+
+    fn tools_call(
+        &mut self,
+        mut call: ActiveCall,
+        eof: bool,
+        out: &mut Vec<ParseEvent>,
+    ) -> ToolsStep {
+        loop {
+            let scan = std::mem::replace(&mut call.scan, BodyScan::Between);
+            match scan {
+                BodyScan::Between => {
+                    let markers = [
+                        OPEN_JSON_PREFIX,
+                        OPEN_ARG_PREFIX,
+                        CLOSE_CALL_XTML,
+                        OPEN_CALL_PREFIX,
+                        CLOSE_TOOLS_XTML,
+                        END_OF_MSG,
+                    ];
+                    let Some((pos, len)) = find_earliest(&self.buf, &markers) else {
+                        if eof {
+                            self.buf.clear();
+                            self.spans.clear();
+                            out.push(ParseEvent::ToolCallEnd {
+                                index: call.index,
+                                complete: false,
+                            });
+                            return ToolsStep::Exit(State::Done);
+                        }
+                        let junk = safe_prefix_len(&self.buf, &markers);
+                        self.consume(junk);
+                        return ToolsStep::Wait(ToolsState::Call(call));
+                    };
+                    let matched = self.buf[pos..pos + len].to_string();
+                    self.consume(pos + len);
+                    match matched.as_str() {
+                        OPEN_JSON_PREFIX => {
+                            let emit = call.shape == ArgsShape::Undecided;
+                            if emit {
+                                call.shape = ArgsShape::Json;
+                            }
+                            call.scan = BodyScan::JsonHeader { emit };
+                        }
+                        OPEN_ARG_PREFIX => call.scan = BodyScan::ArgHeader,
+                        CLOSE_CALL_XTML => {
+                            let tail = match call.shape {
+                                ArgsShape::Undecided => "{}",
+                                ArgsShape::Object { .. } => "}",
+                                ArgsShape::Json => "",
+                            };
+                            push_args(out, call.index, tail);
+                            out.push(ParseEvent::ToolCallEnd {
+                                index: call.index,
+                                complete: true,
+                            });
+                            return ToolsStep::Continue(ToolsState::Idle);
+                        }
+                        OPEN_CALL_PREFIX => {
+                            // A new call opened before this one was closed: end this call as
+                            // incomplete (arguments stay a truncated prefix) and parse the new
+                            // call's header normally, so its arguments are never merged here.
+                            out.push(ParseEvent::ToolCallEnd {
+                                index: call.index,
+                                complete: false,
+                            });
+                            return ToolsStep::Continue(ToolsState::Header);
+                        }
+                        other => {
+                            // The tools block or message ended without `<|close|>call<|sep|>`:
+                            // the call is unclosed, so keep its arguments as a truncated prefix
+                            // instead of synthesizing a closing brace.
+                            out.push(ParseEvent::ToolCallEnd {
+                                index: call.index,
+                                complete: false,
+                            });
+                            return if other == CLOSE_TOOLS_XTML {
+                                ToolsStep::Exit(State::Between)
+                            } else {
+                                ToolsStep::Exit(State::Done)
+                            };
+                        }
+                    }
+                }
+                BodyScan::JsonHeader { emit } => {
+                    let Some(sep) = self.buf.find(SEP) else {
+                        call.scan = BodyScan::JsonHeader { emit };
+                        if eof {
+                            return self.tools_call_eof(call, out);
+                        }
+                        return ToolsStep::Wait(ToolsState::Call(call));
+                    };
+                    self.consume(sep + SEP.len());
+                    call.scan = BodyScan::JsonBody {
+                        emit,
+                        scan: JsonScan::default(),
+                        started: false,
+                        pending_ws: String::new(),
+                    };
+                }
+                BodyScan::JsonBody {
+                    emit,
+                    mut scan,
+                    mut started,
+                    mut pending_ws,
+                } => {
+                    let (used, closed) = scan.advance(&self.buf, CLOSE_JSON_XTML);
+                    if emit {
+                        // Canonical value is the trimmed body: drop leading whitespace and hold
+                        // trailing whitespace until a non-whitespace character follows it.
+                        let mut delta = String::new();
+                        for ch in self.buf[..used].chars() {
+                            if ch.is_whitespace() {
+                                if started {
+                                    pending_ws.push(ch);
+                                }
+                            } else {
+                                delta.push_str(&pending_ws);
+                                pending_ws.clear();
+                                delta.push(ch);
+                                started = true;
+                            }
+                        }
+                        push_args(out, call.index, &delta);
+                    }
+                    self.consume(used);
+                    if closed {
+                        self.consume(CLOSE_JSON_XTML.len());
+                        continue;
+                    }
+                    call.scan = BodyScan::JsonBody {
+                        emit,
+                        scan,
+                        started,
+                        pending_ws,
+                    };
+                    if eof {
+                        return self.tools_call_eof(call, out);
+                    }
+                    return ToolsStep::Wait(ToolsState::Call(call));
+                }
+                BodyScan::ArgHeader => {
+                    let Some(sep) = self.buf.find(SEP) else {
+                        call.scan = BodyScan::ArgHeader;
+                        if eof {
+                            return self.tools_call_eof(call, out);
+                        }
+                        return ToolsStep::Wait(ToolsState::Call(call));
+                    };
+                    let attrs = &self.buf[..sep];
+                    let key = parse_attr(attrs, "key").unwrap_or_default();
+                    let ty = parse_attr(attrs, "type").unwrap_or_else(|| "string".into());
+                    self.consume(sep + SEP.len());
+                    let emit = call.accepts_key(&key);
+                    if emit && call.shape == ArgsShape::Undecided {
+                        call.shape = ArgsShape::Object { entries: 0 };
+                        push_args(out, call.index, "{");
+                    }
+                    match ty.as_str() {
+                        "number" | "boolean" | "null" | "object" | "array" => {
+                            call.scan = BodyScan::ArgRaw {
+                                emit,
+                                key,
+                                json_aware: matches!(ty.as_str(), "object" | "array"),
+                                scan: JsonScan::default(),
+                                raw: String::new(),
+                            };
+                        }
+                        _ => {
+                            if emit {
+                                let sep = call.next_entry_separator();
+                                let mut head = String::from(sep);
+                                head.push_str(&json_string(&key));
+                                head.push_str(":\"");
+                                push_args(out, call.index, &head);
+                            }
+                            call.scan = BodyScan::ArgString { emit };
+                        }
+                    }
+                }
+                BodyScan::ArgString { emit } => {
+                    if let Some(end) = self.buf.find(CLOSE_ARG_XTML) {
+                        if emit {
+                            let mut delta = json_string_fragment(&self.buf[..end]);
+                            delta.push('"');
+                            push_args(out, call.index, &delta);
+                        }
+                        self.consume(end + CLOSE_ARG_XTML.len());
+                        continue;
+                    }
+                    // A trailing partial close tag is never flushed (not even at EOF), so the
+                    // streamed text is always a prefix of the final canonical arguments.
+                    let ready = safe_prefix_len(&self.buf, &[CLOSE_ARG_XTML]);
+                    if emit {
+                        push_args(out, call.index, &json_string_fragment(&self.buf[..ready]));
+                    }
+                    self.consume(ready);
+                    call.scan = BodyScan::ArgString { emit };
+                    if eof {
+                        return self.tools_call_eof(call, out);
+                    }
+                    return ToolsStep::Wait(ToolsState::Call(call));
+                }
+                BodyScan::ArgRaw {
+                    emit,
+                    key,
+                    json_aware,
+                    mut scan,
+                    mut raw,
+                } => {
+                    let (used, closed) = if json_aware {
+                        scan.advance(&self.buf, CLOSE_ARG_XTML)
+                    } else if let Some(end) = self.buf.find(CLOSE_ARG_XTML) {
+                        (end, true)
+                    } else {
+                        (safe_prefix_len(&self.buf, &[CLOSE_ARG_XTML]), false)
+                    };
+                    raw.push_str(&self.buf[..used]);
+                    self.consume(used);
+                    if closed {
+                        self.consume(CLOSE_ARG_XTML.len());
+                        if emit {
+                            let value = serde_json::from_str::<Value>(raw.trim())
+                                .unwrap_or_else(|_| Value::String(raw.clone()));
+                            let mut entry = String::from(call.next_entry_separator());
+                            entry.push_str(&json_string(&key));
+                            entry.push(':');
+                            entry.push_str(
+                                &serde_json::to_string(&value).unwrap_or_else(|_| "null".into()),
+                            );
+                            push_args(out, call.index, &entry);
+                        }
+                        continue;
+                    }
+                    call.scan = BodyScan::ArgRaw {
+                        emit,
+                        key,
+                        json_aware,
+                        scan,
+                        raw,
+                    };
+                    if eof {
+                        return self.tools_call_eof(call, out);
+                    }
+                    return ToolsStep::Wait(ToolsState::Call(call));
+                }
+            }
+        }
+    }
+
+    /// Output ended inside a call body: whatever was streamed so far stays as a truncated prefix.
+    fn tools_call_eof(&mut self, call: ActiveCall, out: &mut Vec<ParseEvent>) -> ToolsStep {
+        self.buf.clear();
+        self.spans.clear();
+        out.push(ParseEvent::ToolCallEnd {
+            index: call.index,
+            complete: false,
+        });
+        ToolsStep::Exit(State::Done)
+    }
+}
+
+#[derive(Default)]
+enum ToolsState {
+    /// Between calls inside a tools block.
+    #[default]
+    Idle,
+    /// After `<|open|>call `, waiting for the header `<|sep|>`.
+    Header,
+    Call(ActiveCall),
+}
+
+enum ToolsStep {
+    Continue(ToolsState),
+    Wait(ToolsState),
+    Exit(State),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ArgsShape {
+    /// No argument payload seen yet (an empty call yields `{}`).
+    Undecided,
+    /// Raw `<|open|>json ...>` payload streamed verbatim (trimmed).
+    Json,
+    /// Typed `<|open|>argument ...>` entries rendered as a compact JSON object.
+    Object { entries: usize },
+}
+
+enum BodyScan {
+    Between,
+    JsonHeader {
+        emit: bool,
+    },
+    JsonBody {
+        emit: bool,
+        scan: JsonScan,
+        started: bool,
+        pending_ws: String,
+    },
+    ArgHeader,
+    ArgString {
+        emit: bool,
+    },
+    ArgRaw {
+        emit: bool,
+        key: String,
+        json_aware: bool,
+        scan: JsonScan,
+        raw: String,
+    },
+}
+
+struct ActiveCall {
+    index: usize,
+    shape: ArgsShape,
+    keys: Vec<String>,
+    scan: BodyScan,
+}
+
+impl ActiveCall {
+    fn new(index: usize) -> Self {
+        Self {
+            index,
+            shape: ArgsShape::Undecided,
+            keys: Vec::new(),
+            scan: BodyScan::Between,
+        }
+    }
+
+    /// Typed arguments are accepted while the call is (or may become) an object payload and the
+    /// key is new. Duplicate keys keep their first value so streamed output never needs retraction.
+    fn accepts_key(&mut self, key: &str) -> bool {
+        if !matches!(self.shape, ArgsShape::Undecided | ArgsShape::Object { .. })
+            || self.keys.iter().any(|k| k == key)
+        {
+            return false;
+        }
+        self.keys.push(key.to_string());
+        true
+    }
+
+    fn next_entry_separator(&mut self) -> &'static str {
+        match &mut self.shape {
+            ArgsShape::Object { entries } => {
+                *entries += 1;
+                if *entries > 1 { "," } else { "" }
+            }
+            _ => "",
+        }
+    }
+}
+
+/// Incremental scanner locating `needle` outside JSON string literals at nesting depth 0.
+#[derive(Default)]
+struct JsonScan {
+    in_str: bool,
+    escaped: bool,
+    depth: usize,
+}
+
+impl JsonScan {
+    /// Scans `buf` and returns `(bytes_consumed, closed)`. When `closed`, `needle` starts at
+    /// `bytes_consumed`; otherwise a trailing partial `needle` is left unconsumed.
+    fn advance(&mut self, buf: &str, needle: &str) -> (usize, bool) {
+        let mut i = 0usize;
+        while i < buf.len() {
+            let rest = &buf[i..];
+            if !self.in_str && self.depth == 0 {
+                if rest.starts_with(needle) {
+                    return (i, true);
+                }
+                if needle.starts_with(rest) {
+                    return (i, false);
+                }
+            }
+            let ch = rest.chars().next().unwrap_or('\0');
+            if self.in_str {
+                if self.escaped {
+                    self.escaped = false;
+                } else if ch == '\\' {
+                    self.escaped = true;
+                } else if ch == '"' {
+                    self.in_str = false;
+                }
+            } else {
+                match ch {
+                    '"' => self.in_str = true,
+                    '{' | '[' => self.depth += 1,
+                    '}' | ']' => self.depth = self.depth.saturating_sub(1),
+                    _ => {}
+                }
+            }
+            i += ch.len_utf8();
+        }
+        (i, false)
+    }
+}
+
+/// Appends an argument fragment, merging with an immediately preceding fragment of the same call.
+fn push_args(out: &mut Vec<ParseEvent>, index: usize, delta: &str) {
+    if delta.is_empty() {
+        return;
+    }
+    if let Some(ParseEvent::ToolCallArgs { index: last, delta: prev }) = out.last_mut()
+        && *last == index
+    {
+        prev.push_str(delta);
+        return;
+    }
+    out.push(ParseEvent::ToolCallArgs {
+        index,
+        delta: delta.to_string(),
+    });
+}
+
+fn json_string(s: &str) -> String {
+    serde_json::to_string(s).unwrap_or_else(|_| "\"\"".into())
+}
+
+/// JSON-escapes a string fragment without surrounding quotes. JSON escaping is per character,
+/// so escaping fragments independently and concatenating equals escaping the whole string.
+fn json_string_fragment(s: &str) -> String {
+    let quoted = json_string(s);
+    quoted[1..quoted.len() - 1].to_string()
 }
 
 /// Parses a complete raw model response in one shot.
@@ -374,15 +957,17 @@ pub fn parse_full(raw: &str, starts_thinking: bool) -> (String, String, Vec<Pars
     parser.finish(&mut events);
     let mut reasoning = String::new();
     let mut content = String::new();
-    let mut calls = Vec::new();
+    let mut calls = ToolCallAccumulator::default();
     for ev in events {
         match ev {
             ParseEvent::Reasoning(s) => reasoning.push_str(&s),
             ParseEvent::Content(s) => content.push_str(&s),
-            ParseEvent::ToolCall(c) => calls.push(c),
+            other => {
+                calls.absorb(&other);
+            }
         }
     }
-    (reasoning, content, calls)
+    (reasoning, content, calls.into_calls())
 }
 
 fn find_earliest(haystack: &str, needles: &[&str]) -> Option<(usize, usize)> {
@@ -437,200 +1022,39 @@ fn parse_attr(attrs: &str, key: &str) -> Option<String> {
     Some(unescape_attr(&rest[..end]))
 }
 
-/// Finds `needle` outside JSON string literals and at nesting depth 0 (no raw fallback).
-fn find_json_close(src: &str, needle: &str) -> Option<usize> {
-    let bytes = src.as_bytes();
-    let needle_bytes = needle.as_bytes();
-    let mut i = 0usize;
-    let mut in_str = false;
-    let mut escaped = false;
-    let mut depth = 0usize;
-    while i < bytes.len() {
-        if !in_str && depth == 0 && src.is_char_boundary(i) && bytes[i..].starts_with(needle_bytes)
-        {
-            return Some(i);
-        }
-        let b = bytes[i];
-        if in_str {
-            if escaped {
-                escaped = false;
-            } else if b == b'\\' {
-                escaped = true;
-            } else if b == b'"' {
-                in_str = false;
-            }
-        } else {
-            match b {
-                b'"' => in_str = true,
-                b'{' | b'[' => depth += 1,
-                b'}' | b']' => depth = depth.saturating_sub(1),
-                _ => {}
-            }
-        }
-        i += 1;
-    }
-    None
-}
-
-/// If `src[i..]` opens a `<|open|>json ...>` or `<|open|>argument ...>` block,
-/// returns the byte offset immediately after its matching closing tag (or `None` if incomplete).
-fn skip_nested_xtml(src: &str, i: usize) -> Option<Option<usize>> {
-    let rest = &src[i..];
-    if let Some(after) = rest.strip_prefix(OPEN_JSON_PREFIX) {
-        let sep = match after.find(SEP) {
-            Some(s) => s,
-            None => return Some(None),
-        };
-        let body_off = i + OPEN_JSON_PREFIX.len() + sep + SEP.len();
-        let end = match find_json_close(&src[body_off..], CLOSE_JSON_XTML) {
-            Some(e) => e,
-            None => return Some(None),
-        };
-        return Some(Some(body_off + end + CLOSE_JSON_XTML.len()));
-    }
-    if let Some(after) = rest.strip_prefix(OPEN_ARG_PREFIX) {
-        let sep = match after.find(SEP) {
-            Some(s) => s,
-            None => return Some(None),
-        };
-        let attrs = &after[..sep];
-        let ty = parse_attr(attrs, "type").unwrap_or_else(|| "string".into());
-        let body_off = i + OPEN_ARG_PREFIX.len() + sep + SEP.len();
-        let end = if matches!(ty.as_str(), "object" | "array") {
-            find_json_close(&src[body_off..], CLOSE_ARG_XTML)
-        } else {
-            src[body_off..].find(CLOSE_ARG_XTML)
-        };
-        return Some(end.map(|e| body_off + e + CLOSE_ARG_XTML.len()));
-    }
-    None
-}
-
-/// Scans an `<|open|>tools<|sep|>` body for its closing `<|close|>tools<|sep|>` or `<|end_of_msg|>`,
-/// skipping JSON string/nested bodies inside `<|open|>json ...>` and object/array `<|open|>argument ...>`.
-fn scan_tools_close(src: &str) -> Option<(usize, usize)> {
-    let bytes = src.as_bytes();
-    let mut i = 0usize;
-    while i < bytes.len() {
-        if !src.is_char_boundary(i) {
-            i += 1;
-            continue;
-        }
-        let rest = &src[i..];
-        if rest.starts_with(CLOSE_TOOLS_XTML) {
-            return Some((i, CLOSE_TOOLS_XTML.len()));
-        }
-        if rest.starts_with(END_OF_MSG) {
-            return Some((i, END_OF_MSG.len()));
-        }
-        if let Some(next_i) = skip_nested_xtml(src, i) {
-            i = next_i?;
-            continue;
-        }
-        i += rest.chars().next().map_or(1, char::len_utf8);
-    }
-    None
-}
-
-/// Scans a `<|open|>call ...<|sep|>` body for its closing `<|close|>call<|sep|>`,
-/// respecting JSON-aware `<|open|>json>` and object/array `<|open|>argument>` regions.
-fn scan_call_close(src: &str) -> Option<usize> {
-    let bytes = src.as_bytes();
-    let mut i = 0usize;
-    while i < bytes.len() {
-        if !src.is_char_boundary(i) {
-            i += 1;
-            continue;
-        }
-        let rest = &src[i..];
-        if rest.starts_with(CLOSE_CALL_XTML) {
-            return Some(i);
-        }
-        if let Some(next_i) = skip_nested_xtml(src, i) {
-            i = next_i?;
-            continue;
-        }
-        i += rest.chars().next().map_or(1, char::len_utf8);
-    }
-    None
-}
-
-fn parse_tools_block(block: &str, next_id: &mut usize) -> Vec<ParsedToolCall> {
-    let mut calls = Vec::new();
-    let mut rest = block;
-    while let Some(call_start) = rest.find(OPEN_CALL_PREFIX) {
-        let after_open = &rest[call_start + OPEN_CALL_PREFIX.len()..];
-        let Some(sep_pos) = after_open.find(SEP) else {
-            break;
-        };
-        let attrs = &after_open[..sep_pos];
-        let name = parse_attr(attrs, "tool").unwrap_or_default();
-        let body_start = &after_open[sep_pos + SEP.len()..];
-        let Some(call_end) = scan_call_close(body_start) else {
-            break;
-        };
-        let body = &body_start[..call_end];
-        let arguments = parse_call_body(body);
-        let id = format!("call_{}", *next_id);
-        *next_id += 1;
-        calls.push(ParsedToolCall {
-            id,
-            kind: String::from("function"),
-            function: ParsedFunctionCall { name, arguments },
-        });
-        rest = &body_start[call_end + CLOSE_CALL_XTML.len()..];
-    }
-    calls
-}
-
-fn parse_call_body(body: &str) -> String {
-    if let Some(jpos) = body.find(OPEN_JSON_PREFIX) {
-        let after = &body[jpos + OPEN_JSON_PREFIX.len()..];
-        if let Some(sep) = after.find(SEP) {
-            let val_start = &after[sep + SEP.len()..];
-            if let Some(end) = find_json_close(val_start, CLOSE_JSON_XTML) {
-                return val_start[..end].trim().to_string();
-            }
-        }
-    }
-
-    let mut map = Map::new();
-    let mut rest = body;
-    while let Some(apos) = rest.find(OPEN_ARG_PREFIX) {
-        let after = &rest[apos + OPEN_ARG_PREFIX.len()..];
-        let Some(sep) = after.find(SEP) else {
-            break;
-        };
-        let attrs = &after[..sep];
-        let key = parse_attr(attrs, "key").unwrap_or_default();
-        let ty = parse_attr(attrs, "type").unwrap_or_else(|| "string".into());
-        let val_start = &after[sep + SEP.len()..];
-        let end = if matches!(ty.as_str(), "object" | "array") {
-            find_json_close(val_start, CLOSE_ARG_XTML)
-        } else {
-            val_start.find(CLOSE_ARG_XTML)
-        };
-        let Some(end) = end else {
-            break;
-        };
-        let raw_val = &val_start[..end];
-        let value = match ty.as_str() {
-            "string" => Value::String(raw_val.to_string()),
-            "number" | "boolean" | "null" | "object" | "array" => {
-                serde_json::from_str::<Value>(raw_val.trim())
-                    .unwrap_or_else(|_| Value::String(raw_val.to_string()))
-            }
-            _ => Value::String(raw_val.to_string()),
-        };
-        map.insert(key, value);
-        rest = &val_start[end + CLOSE_ARG_XTML.len()..];
-    }
-    serde_json::to_string(&Value::Object(map)).unwrap_or_else(|_| "{}".into())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn collect_events(evs: Vec<ParseEvent>) -> (String, String, Vec<ParsedToolCall>) {
+        let (mut r, mut c) = (String::new(), String::new());
+        let mut acc = ToolCallAccumulator::default();
+        for ev in evs {
+            match ev {
+                ParseEvent::Reasoning(s) => r.push_str(&s),
+                ParseEvent::Content(s) => c.push_str(&s),
+                other => assert!(acc.absorb(&other)),
+            }
+        }
+        (r, c, acc.into_calls())
+    }
+
+    /// Feeds `raw` in `step`-byte chunks (rounded up to char boundaries).
+    fn feed_chunked(raw: &str, step: usize, starts_thinking: bool) -> Vec<ParseEvent> {
+        let mut p = ResponseParser::new(starts_thinking);
+        let mut evs = Vec::new();
+        let mut i = 0;
+        while i < raw.len() {
+            let mut end = (i + step).min(raw.len());
+            while !raw.is_char_boundary(end) {
+                end += 1;
+            }
+            p.push(&raw[i..end], &mut evs);
+            i = end;
+        }
+        p.finish(&mut evs);
+        evs
+    }
 
     #[test]
     fn parses_xtml_stream_at_every_chunk_size() {
@@ -661,14 +1085,7 @@ mod tests {
                 i = end;
             }
             p.finish(&mut evs);
-            let (mut r, mut c, mut calls) = (String::new(), String::new(), Vec::new());
-            for ev in evs {
-                match ev {
-                    ParseEvent::Reasoning(s) => r.push_str(&s),
-                    ParseEvent::Content(s) => c.push_str(&s),
-                    ParseEvent::ToolCall(tc) => calls.push(tc),
-                }
-            }
+            let (r, c, calls) = collect_events(evs);
             assert_eq!(r, "step 1", "step={step}");
             assert_eq!(c, "Checking.", "step={step}");
             assert_eq!(calls.len(), 2, "step={step}");
@@ -732,13 +1149,7 @@ mod tests {
                 i = end;
             }
             p.finish(&mut evs);
-            let calls: Vec<_> = evs
-                .into_iter()
-                .filter_map(|e| match e {
-                    ParseEvent::ToolCall(c) => Some(c),
-                    _ => None,
-                })
-                .collect();
+            let (_, _, calls) = collect_events(evs);
             assert_eq!(calls.len(), 1, "step={step}");
             let v: Value = serde_json::from_str(&calls[0].function.arguments).unwrap();
             assert_eq!(
@@ -784,5 +1195,319 @@ mod tests {
         assert_eq!(visible_text, "Hello<| world!");
         // Tokens 4 ("<|sep|>Hello"), 5 ("<|"), 6 (" world"), 11 ("<|open|>response<|sep|>!")
         assert_eq!(visible_toks, vec![4, 5, 6, 11]);
+    }
+
+    const MIXED_TOOLS_RAW: &str = concat!(
+        "Need weather<|close|>think<|sep|>",
+        "<|open|>response<|sep|>Checking now.<|close|>response<|sep|>",
+        "<|open|>tools<|sep|>",
+        "<|open|>call tool=\"get_weather\" index=\"1\"<|sep|>",
+        "<|open|>argument key=\"city\" type=\"string\"<|sep|>Łódź \"Old\\Town\"\n<|close|>argument<|sep|>",
+        "<|open|>argument key=\"days\" type=\"number\"<|sep|> 3 <|close|>argument<|sep|>",
+        "<|open|>argument key=\"opts\" type=\"object\"<|sep|>{\"unit\": \"C\", \"s\": \"<|close|>argument<|sep|>\"}<|close|>argument<|sep|>",
+        "<|open|>argument key=\"city\" type=\"string\"<|sep|>ignored duplicate<|close|>argument<|sep|>",
+        "<|close|>call<|sep|>",
+        "<|open|>call tool=\"lookup\" index=\"2\"<|sep|>",
+        "<|open|>json type=\"object\"<|sep|>\n  {\"q\": \"a<|close|>json<|sep|>b\",\n   \"n\": [1, 2]}  \n<|close|>json<|sep|>",
+        "<|close|>call<|sep|>",
+        "<|open|>call tool=\"noop\" index=\"3\"<|sep|><|close|>call<|sep|>",
+        "<|close|>tools<|sep|><|close|>message<|sep|><|end_of_msg|>",
+    );
+
+    const CALL0_ARGS: &str =
+        r#"{"city":"Łódź \"Old\\Town\"\n","days":3,"opts":{"s":"<|close|>argument<|sep|>","unit":"C"}}"#;
+    const CALL1_ARGS: &str = "{\"q\": \"a<|close|>json<|sep|>b\",\n   \"n\": [1, 2]}";
+
+    #[test]
+    fn streams_tool_call_arguments_incrementally_and_chunking_invariant() {
+        let (r, c, calls) = parse_full(MIXED_TOOLS_RAW, true);
+        assert_eq!(r, "Need weather");
+        assert_eq!(c, "Checking now.");
+        assert_eq!(calls.len(), 3);
+        assert_eq!(
+            (calls[0].id.as_str(), calls[0].kind.as_str(), calls[0].function.name.as_str()),
+            ("call_1", "function", "get_weather")
+        );
+        assert_eq!(calls[0].function.arguments, CALL0_ARGS);
+        let v0: Value = serde_json::from_str(&calls[0].function.arguments).unwrap();
+        assert_eq!(v0["city"], "Łódź \"Old\\Town\"\n", "first duplicate key wins");
+        assert_eq!(calls[1].function.name, "lookup");
+        assert_eq!(calls[1].function.arguments, CALL1_ARGS, "raw JSON payload is trimmed");
+        let v1: Value = serde_json::from_str(&calls[1].function.arguments).unwrap();
+        assert_eq!(v1["q"], "a<|close|>json<|sep|>b");
+        assert_eq!(calls[2].function.name, "noop");
+        assert_eq!(calls[2].function.arguments, "{}");
+
+        for step in 1..=MIXED_TOOLS_RAW.len() {
+            let evs = feed_chunked(MIXED_TOOLS_RAW, step, true);
+            // Ordering: each Start precedes its arguments, which precede its End.
+            let mut phase = [0u8; 3];
+            for ev in &evs {
+                match ev {
+                    ParseEvent::ToolCallStart { index, .. } => {
+                        assert_eq!(phase[*index], 0, "step={step}");
+                        phase[*index] = 1;
+                    }
+                    ParseEvent::ToolCallArgs { index, delta } => {
+                        assert_eq!(phase[*index], 1, "step={step}");
+                        assert!(!delta.is_empty());
+                    }
+                    ParseEvent::ToolCallEnd { index, complete } => {
+                        assert!(*complete, "step={step}");
+                        assert_eq!(phase[*index], 1, "step={step}");
+                        phase[*index] = 2;
+                    }
+                    _ => {}
+                }
+            }
+            assert_eq!(phase, [2, 2, 2], "step={step}");
+            let (r2, c2, calls2) = collect_events(evs.clone());
+            assert_eq!((r2.as_str(), c2.as_str()), (r.as_str(), c.as_str()), "step={step}");
+            assert_eq!(calls2, calls, "step={step}");
+
+            if step == 1 {
+                let deltas = |want: usize| {
+                    evs.iter()
+                        .filter(|e| {
+                            matches!(e, ParseEvent::ToolCallArgs { index, .. } if *index == want)
+                        })
+                        .count()
+                };
+                assert!(deltas(0) > 10, "string argument must stream per chunk: {}", deltas(0));
+                assert!(deltas(1) > 10, "raw JSON payload must stream per chunk: {}", deltas(1));
+            }
+        }
+    }
+
+    #[test]
+    fn streamed_arguments_are_always_a_prefix_of_final_arguments() {
+        let (_, _, full) = parse_full(MIXED_TOOLS_RAW, true);
+        let mut cut = 0;
+        while cut <= MIXED_TOOLS_RAW.len() {
+            let mut p = ResponseParser::new(true);
+            let mut evs = Vec::new();
+            p.push(&MIXED_TOOLS_RAW[..cut], &mut evs);
+            p.finish(&mut evs);
+            let truncated = evs
+                .iter()
+                .any(|e| matches!(e, ParseEvent::ToolCallEnd { complete: false, .. }));
+            let (_, _, calls) = collect_events(evs);
+            for (i, call) in calls.iter().enumerate() {
+                assert_eq!(call.id, full[i].id, "cut={cut}");
+                assert_eq!(call.function.name, full[i].function.name, "cut={cut}");
+                assert!(
+                    full[i].function.arguments.starts_with(&call.function.arguments),
+                    "cut={cut}: {:?} is not a prefix of {:?}",
+                    call.function.arguments,
+                    full[i].function.arguments
+                );
+                if !truncated {
+                    assert_eq!(call.function.arguments, full[i].function.arguments, "cut={cut}");
+                }
+            }
+            cut += MIXED_TOOLS_RAW[cut..].chars().next().map_or(1, char::len_utf8);
+        }
+    }
+
+    #[test]
+    fn tool_call_start_is_emitted_before_arguments_arrive() {
+        let mut p = ResponseParser::new(false);
+        let mut evs = Vec::new();
+        p.push("<|open|>tools<|sep|><|open|>call tool=\"f&quot;x\" index=\"1\"<|sep|>", &mut evs);
+        assert_eq!(
+            evs,
+            vec![ParseEvent::ToolCallStart {
+                index: 0,
+                id: "call_1".into(),
+                name: "f\"x".into()
+            }]
+        );
+        evs.clear();
+        p.push("<|open|>argument key=\"a\" type=\"string\"<|sep|>he", &mut evs);
+        assert_eq!(
+            evs,
+            vec![ParseEvent::ToolCallArgs {
+                index: 0,
+                delta: "{\"a\":\"he".into()
+            }]
+        );
+        evs.clear();
+        // A partial close tag is held back, then released once it proves to be plain text.
+        p.push("llo<|close|>arg", &mut evs);
+        assert_eq!(
+            evs,
+            vec![ParseEvent::ToolCallArgs {
+                index: 0,
+                delta: "llo".into()
+            }]
+        );
+        evs.clear();
+        p.push("ument<|sep|><|close|>call<|sep|><|close|>tools<|sep|>", &mut evs);
+        assert_eq!(
+            evs,
+            vec![
+                ParseEvent::ToolCallArgs {
+                    index: 0,
+                    delta: "\"}".into()
+                },
+                ParseEvent::ToolCallEnd {
+                    index: 0,
+                    complete: true
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn truncated_tool_call_reports_incomplete_prefix() {
+        let raw = "<|open|>tools<|sep|><|open|>call tool=\"f\" index=\"1\"<|sep|><|open|>json type=\"object\"<|sep|>{\"a\": [1, 2<|clo";
+        let evs = feed_chunked(raw, 3, false);
+        assert!(evs.contains(&ParseEvent::ToolCallEnd {
+            index: 0,
+            complete: false
+        }));
+        let mut acc = ToolCallAccumulator::default();
+        for ev in &evs {
+            acc.absorb(ev);
+        }
+        assert!(acc.has_incomplete());
+        let calls = acc.into_calls();
+        assert_eq!(calls[0].function.arguments, "{\"a\": [1, 2<|clo");
+
+        // Header cut before `<|sep|>`: no call is reported, but the output is flagged truncated.
+        let (_, _, none) = parse_full("<|open|>tools<|sep|><|open|>call tool=\"f\" ind", false);
+        assert!(none.is_empty());
+        let mut acc = ToolCallAccumulator::default();
+        for ev in feed_chunked("<|open|>tools<|sep|><|open|>call tool=\"f\" ind", 4, false) {
+            acc.absorb(&ev);
+        }
+        assert!(acc.is_empty() && acc.has_incomplete());
+    }
+
+    fn accumulate(evs: &[ParseEvent]) -> ToolCallAccumulator {
+        let mut acc = ToolCallAccumulator::default();
+        for ev in evs {
+            acc.absorb(ev);
+        }
+        acc
+    }
+
+    #[test]
+    fn second_call_truncated_inside_header_marks_tool_calls_incomplete() {
+        let first = concat!(
+            "<|open|>tools<|sep|>",
+            "<|open|>call tool=\"a\" index=\"1\"<|sep|>",
+            "<|open|>argument key=\"x\" type=\"number\"<|sep|>1<|close|>argument<|sep|>",
+            "<|close|>call<|sep|>",
+        );
+        let header = "<|open|>call tool=\"b\" index=\"2\"<|sep|>";
+        // Every cut strictly inside the second call's open tag or header (before `<|sep|>`
+        // completes) leaves call 1 intact but must flag the response as truncated.
+        let header_end = header.len() - SEP.len() + 1;
+        for cut in 1..header_end {
+            let raw = format!("{first}{}", &header[..cut]);
+            for step in [1, 5, raw.len()] {
+                let evs = feed_chunked(&raw, step, false);
+                let acc = accumulate(&evs);
+                assert!(acc.has_incomplete(), "cut={cut} step={step}: {evs:?}");
+                let calls = acc.into_calls();
+                assert_eq!(calls.len(), 1, "cut={cut}: header must not be reported");
+                assert_eq!(calls[0].function.arguments, "{\"x\":1}");
+            }
+        }
+        // Once the header is complete the second call is reported (and still incomplete).
+        let evs = feed_chunked(&format!("{first}{header}"), 3, false);
+        let acc = accumulate(&evs);
+        assert!(acc.has_incomplete());
+        assert_eq!(acc.into_calls().len(), 2);
+        // A cleanly closed tools block is complete.
+        let evs = feed_chunked(&format!("{first}<|close|>tools<|sep|>"), 3, false);
+        assert!(!accumulate(&evs).has_incomplete());
+    }
+
+    #[test]
+    fn unclosed_call_inside_outer_tools_close_is_incomplete() {
+        for (raw, args) in [
+            (
+                concat!(
+                    "<|open|>tools<|sep|><|open|>call tool=\"f\" index=\"1\"<|sep|>",
+                    "<|open|>argument key=\"a\" type=\"number\"<|sep|>1<|close|>argument<|sep|>",
+                    "<|close|>tools<|sep|>after",
+                ),
+                "{\"a\":1",
+            ),
+            (
+                "<|open|>tools<|sep|><|open|>call tool=\"f\" index=\"1\"<|sep|><|close|>tools<|sep|>",
+                "",
+            ),
+            (
+                "<|open|>tools<|sep|><|open|>call tool=\"f\" index=\"1\"<|sep|><|end_of_msg|>",
+                "",
+            ),
+        ] {
+            for step in [1, 7, raw.len()] {
+                let evs = feed_chunked(raw, step, false);
+                assert!(
+                    evs.contains(&ParseEvent::ToolCallEnd {
+                        index: 0,
+                        complete: false
+                    }),
+                    "{raw:?}: {evs:?}"
+                );
+                let acc = accumulate(&evs);
+                assert!(acc.has_incomplete(), "{raw:?}");
+                let calls = acc.into_calls();
+                // No synthesized `{}` / `}`: arguments stay a truncated prefix.
+                assert_eq!(calls[0].function.arguments, args, "{raw:?}");
+            }
+        }
+        // Text after the outer close is still parsed as content.
+        let (_, content, _) = parse_full(
+            "<|open|>tools<|sep|><|open|>call tool=\"f\" index=\"1\"<|sep|><|close|>tools<|sep|>after",
+            false,
+        );
+        assert_eq!(content, "after");
+    }
+
+    #[test]
+    fn unclosed_call_followed_by_new_call_is_incomplete_and_not_merged() {
+        let raw = concat!(
+            "<|open|>tools<|sep|>",
+            "<|open|>call tool=\"a\" index=\"1\"<|sep|>",
+            "<|open|>argument key=\"x\" type=\"number\"<|sep|>1<|close|>argument<|sep|>",
+            // Call A is never closed; call B opens and closes normally.
+            "<|open|>call tool=\"b\" index=\"2\"<|sep|>",
+            "<|open|>argument key=\"y\" type=\"string\"<|sep|>hi<|close|>argument<|sep|>",
+            "<|close|>call<|sep|>",
+            "<|close|>tools<|sep|>",
+        );
+        for step in 1..=raw.len() {
+            let evs = feed_chunked(raw, step, false);
+            assert!(
+                evs.contains(&ParseEvent::ToolCallEnd {
+                    index: 0,
+                    complete: false
+                }),
+                "step={step}: {evs:?}"
+            );
+            assert!(
+                evs.contains(&ParseEvent::ToolCallEnd {
+                    index: 1,
+                    complete: true
+                }),
+                "step={step}: {evs:?}"
+            );
+            let acc = accumulate(&evs);
+            assert!(acc.has_incomplete(), "step={step}");
+            let calls = acc.into_calls();
+            assert_eq!(calls.len(), 2, "step={step}");
+            // A keeps only its own truncated arguments; B's header/arguments are not merged in.
+            assert_eq!(calls[0].id, "call_1");
+            assert_eq!(calls[0].function.name, "a");
+            assert_eq!(calls[0].function.arguments, "{\"x\":1");
+            assert_eq!(calls[1].id, "call_2");
+            assert_eq!(calls[1].function.name, "b");
+            assert_eq!(calls[1].function.arguments, "{\"y\":\"hi\"}");
+        }
     }
 }

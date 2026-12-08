@@ -90,7 +90,7 @@ SchedPrefixMatch prefix_cache_lookup_and_pin(
             node->lru_tick = tick;
             if (eng->current_epoch > node->last_use_epoch) node->last_use_epoch = eng->current_epoch;
             eng->kv_pool.retain(node->kv_phys_page, false);
-            seq.kv_pages.push_back(node->kv_phys_page);
+            seq.append_page(node->kv_phys_page);
             seq.pinned_prefix_nodes.push_back(node->node_id);
             cur_parent = node->node_id;
         }
@@ -456,7 +456,7 @@ uint64_t sched_v7_prefix_cache_evict_lru(SchedEngine* eng, uint64_t target_free_
         // P0 #13: Retire BOTH KV page and KDA checkpoint slot behind victim->last_use_epoch!
         // If victim->last_use_epoch <= safe_ep, reclaim_all immediately returns them to free_list;
         // if GPU stream work from last_use_epoch is still active, they remain safely protected!
-        uint32_t kv_before  = eng->kv_pool.used_pages;
+        uint64_t kv_before = eng->used_kv_bytes();
         uint32_t kda_before = eng->kda_pool.used_slots;
         if (victim->kv_phys_page != SCHED_INVALID_SLOT) {
             eng->kv_pool.release_safe(victim->kv_phys_page, victim->last_use_epoch, true);
@@ -466,7 +466,7 @@ uint64_t sched_v7_prefix_cache_evict_lru(SchedEngine* eng, uint64_t target_free_
         }
         eng->reclaim_all(eng->completed_epoch);
 
-        uint64_t freed_this = uint64_t(kv_before - eng->kv_pool.used_pages) * eng->kv_page_bytes +
+        uint64_t freed_this = (kv_before - eng->used_kv_bytes()) +
                               uint64_t(kda_before - eng->kda_pool.used_slots) * eng->kda_slot_bytes;
         // Count at least 1 byte progress if node was evicted (even if still retired-pending or shared)
         freed_total += (freed_this > 0ull) ? freed_this : 1ull;
@@ -658,7 +658,7 @@ SchedStatus sched_v7_prefix_cache_commit_restore(
     const uint32_t num_blocks = end_block - start_block;
     for (uint32_t i = 0u; i < num_blocks; i++) {
         uint32_t p = kv_pages[i];
-        if (p >= eng->kv_pool.total_pages ||
+        if (p >= eng->kv_pool.sharded_pages ||
             eng->kv_pool.refcount[p] == 0u ||
             eng->kv_pool.in_prefix_cache[p] != 0u) {
             return SCHED_ERR_INVALID_ARG;
@@ -748,7 +748,7 @@ void sched_v7_prefix_cache_abort_restore(
     if (kv_pages) {
         for (uint32_t i = 0u; i < num_blocks; i++) {
             uint32_t p = kv_pages[i];
-            if (p < eng->kv_pool.total_pages && eng->kv_pool.in_prefix_cache[p] == 0u) {
+            if (p < eng->kv_pool.sharded_pages && eng->kv_pool.in_prefix_cache[p] == 0u) {
                 eng->kv_pool.release_immediate(p, false);
             }
         }

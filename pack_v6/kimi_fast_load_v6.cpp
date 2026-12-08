@@ -211,9 +211,12 @@ const PackV6TensorDesc* LoadedPackV6::find_tensor(const char* name) const {
 }
 
 const void* LoadedPackV6::tensor_ptr(const PackV6TensorDesc& t) const {
-    if (t.section_idx >= section_bufs.size() || !section_bufs[t.section_idx].ptr) return nullptr;
-    if (t.offset_in_section + t.byte_len > section_bufs[t.section_idx].bytes) return nullptr;
-    return static_cast<const uint8_t*>(section_bufs[t.section_idx].ptr) + t.offset_in_section;
+    if (t.section_idx >= sections.size() || t.section_idx >= section_bufs.size()) return nullptr;
+    const auto& buf = section_bufs[t.section_idx];
+    const uint64_t limit = std::min<uint64_t>(sections[t.section_idx].logical_bytes,
+                                               std::min(buf.bytes, buf.alloc_bytes));
+    if (!buf.ptr || t.offset_in_section > limit || t.byte_len > limit - t.offset_in_section) return nullptr;
+    return static_cast<const uint8_t*>(buf.ptr) + t.offset_in_section;
 }
 
 const void* LoadedPackV6::tensor_ptr(const char* name) const {

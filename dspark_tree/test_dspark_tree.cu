@@ -8,6 +8,7 @@
 //   4. Live GB10 Hardware Latency Benchmark (TP1 single-GPU AND TP6 per-rank production slice!)
 #include "kimi_dspark_tree.h"
 #include "dspark_kernels.cuh"
+#include "kimi_kernels.cuh"
 
 #include <cuda_bf16.h>
 #include <cuda_fp8.h>
@@ -482,14 +483,265 @@ static int mock_sharded_fc_allgather(
     return 0;
 }
 
+static bool verify_slots(cudaStream_t st, const char* label, DSparkTreeCtx* ctx,
+                       const DSparkBatchSeqReq* reqs, uint32_t num_reqs,
+                       uint32_t use_conf, uint32_t adaptive, DSparkDraftTree* out_trees) {
+    DSparkDraftTree trees[8] = {};
+    if (dspark_tree_build_batched_1pass(ctx, reqs, num_reqs, use_conf, adaptive, trees, st) != KIMI_FAST_OK) {
+        std::fprintf(stderr, "FAIL: [%s] dspark_tree_build_batched_1pass failed\n", label);
+        return false;
+    }
+    for (uint32_t q = 0u; q < num_reqs; q++) {
+        if (trees[q].num_nodes < 2u ||
+            trees[q].tokens[0] != reqs[q].anchor_token ||
+            trees[q].root_kv_len != reqs[q].anchor_pos) {
+            std::fprintf(stderr, "FAIL: [%s] req=%u invalid output (nodes=%u tok0=%u kv=%u)\n",
+                         label, q, trees[q].num_nodes, trees[q].tokens[0], trees[q].root_kv_len);
+            return false;
+        }
+    }
+    if (out_trees) {
+        std::memcpy(out_trees, trees, size_t(num_reqs) * sizeof(DSparkDraftTree));
+    }
+    return true;
+}
+
 // ============================================================================
-// TEST 5: Batched 1-Pass DSpark CUDA Graph (KIMI_FAST_BATCH_DSPARK_GRAPH=1 vs 0)
-//         0-byte parity across C=2 (2x4=8, 2x5=10), C=4 (4x3=12), C=8 (8x2=16),
-//         sharded fc_allgather_fn (5/8/9/16 taps), fixed-root KV metadata replay,
-//         real capture/replay telemetry assertions, and API validation guards.
+template<class T>
+struct DeviceArray {
+    T* p{};
+    explicit DeviceArray(size_t n) { cudaMalloc(&p, sizeof(T) * n); }
+    ~DeviceArray() { cudaFree(p); }
+    DeviceArray(const DeviceArray&) = delete;
+};
+
+template<class Launch>
+static float median_head_ms(Launch launch, cudaStream_t stream) {
+    cudaEvent_t start{}, end{};
+    if (cudaEventCreate(&start) != cudaSuccess) return -1;
+    if (cudaEventCreate(&end) != cudaSuccess) { cudaEventDestroy(start); return -1; }
+    for (int i = 0; i < 5; ++i) launch();
+    float samples[7]{};
+    bool ok = true;
+    for (float& sample : samples) {
+        ok &= cudaEventRecord(start, stream) == cudaSuccess;
+        for (int i = 0; i < 10; ++i) launch();
+        ok &= cudaEventRecord(end, stream) == cudaSuccess && cudaEventSynchronize(end) == cudaSuccess;
+        ok &= cudaEventElapsedTime(&sample, start, end) == cudaSuccess;
+    }
+    cudaEventDestroy(start);
+    cudaEventDestroy(end);
+    std::sort(samples, samples + 7);
+    return ok ? samples[3] / 10.f : -1.f;
+}
+
+static bool test_draft_head(const DSparkWeightsRef& w, cudaStream_t stream) {
+    using namespace kimi::dspark;
+    constexpr uint32_t N = 27312, K = DSPARK_HIDDEN, KB = K / 32, max_m = 4;
+    DeviceArray<uint4> packed(size_t(N) * KB);
+    DeviceArray<uint16_t> params(size_t(N) * KB);
+    DeviceArray<uint8_t> x(max_m * K), scales(max_m * KB);
+    DeviceArray<int8_t> act(max_m * K);
+    DeviceArray<float2> factors(max_m * KB);
+    DeviceArray<__nv_bfloat16> logits(max_m * N);
+    if (!packed.p || !params.p || !x.p || !scales.p || !act.p || !factors.p || !logits.p) return false;
+    std::vector<uint16_t> before(max_m * N), after(max_m * N), draft(max_m * N);
+    // Four different real activation rows, one full TP6 vocabulary shard.
+    launch_dspark_act_quant(w.embed_tokens + 1024 * K, x.p, scales.p, max_m, K, stream);
+    const kimi::Fp8Seg target{w.lm_head_w, w.lm_head_s, logits.p, N};
+    auto verify = [&]() {
+        kimi::launch_mxfp8_gemv_multi(x.p, scales.p, &target, 1, K, nullptr, max_m, nullptr, stream);
+    };
+    auto read = [&](std::vector<uint16_t>& dst, size_t count) {
+        return cudaMemcpyAsync(dst.data(), logits.p, count * sizeof(uint16_t),
+                               cudaMemcpyDeviceToHost, stream) == cudaSuccess &&
+               cudaStreamSynchronize(stream) == cudaSuccess;
+    };
+    verify();
+    if (!read(before, before.size())) return false;
+    launch_pack_draft_head(w.lm_head_w, w.lm_head_s, packed.p, params.p, N, stream);
+    size_t local = 0;
+    if (draft_int4_head_local_bytes(&local) != cudaSuccess || local != 0) {
+        std::fprintf(stderr, "Draft GEMV local memory: %zu bytes/thread\n", local);
+        return false;
+    }
+    bool ok = true;
+    for (uint32_t m = 1; m <= max_m; ++m) {
+        const Mxfp8Seg ref{w.lm_head_w, w.lm_head_s, logits.p, N, 0};
+        auto mx = [&]() { launch_dspark_mxfp8_gemv(x.p, scales.p, &ref, 1, m, K, stream); };
+        auto q4 = [&]() {
+            launch_draft_int4_head(packed.p, params.p, x.p, scales.p, act.p, factors.p, logits.p, m, N, stream);
+        };
+        const float ref_ms = median_head_ms(mx, stream);
+        if (!read(after, size_t(m) * N)) return false;
+        const float draft_ms = median_head_ms(q4, stream);
+        if (!read(draft, size_t(m) * N)) return false;
+        double min_cos = 1;
+        for (uint32_t r = 0; r < m; ++r) {
+            double xy = 0, xx = 0, yy = 0;
+            for (uint32_t j = r*N; j < (r+1)*N; ++j) {
+                double a = bf16_to_f32_cpu(after[j]), b = bf16_to_f32_cpu(draft[j]);
+                xx += a*a; yy += b*b; xy += a*b;
+            }
+            const double cos = xy / std::sqrt(xx * yy);
+            if (!std::isfinite(cos)) return false;
+            min_cos = std::min(min_cos, cos);
+        }
+        std::printf("draft head M=%u MXFP8=%.3f ms INT4=%.3f ms speedup=%.2fx min_cos=%.6f local=%zu\n",
+                    m, ref_ms, draft_ms, ref_ms / draft_ms, min_cos, local);
+        ok &= draft_ms > 0 && ref_ms >= 1.8f * draft_ms && min_cos >= 0.997;
+    }
+    verify();
+    return read(after, after.size()) && after == before && ok;
+}
+
+// Instrument the host callbacks: cold capture records them and votes, replay submits the
+// existing graph without a vote, and a veto on a cold capture selects eager on the whole group.
+// check_draft_status is rank-local; `aborts` counts the engine's fail-closed path.
+struct DraftVote {
+    uint32_t votes = 0, records = 0, checks = 0, fault_check = 0, aborts = 0;
+    bool veto = false, fail = false, offered = false, merge_fail = false;
+};
+
+static bool test_single_graph(DSparkWeightsRef weights, cudaStream_t stream) {
+    DraftVote vote{};
+    weights.local_vocab = 27312;
+    weights.callbacks_graph_safe = 1;
+    weights.shortlist_merge_user = weights.agree_batch_launch_user = &vote;
+    weights.shortlist_merge_fn = [](void* p, uint32_t*, float*, float*, uint32_t, cudaStream_t) {
+        auto& v = *static_cast<DraftVote*>(p);
+        ++v.records;
+        return v.merge_fail ? 1 : 0;
+    };
+    weights.agree_batch_launch = [](void* p, KimiFastStatus status, uint8_t* use) {
+        auto& v = *static_cast<DraftVote*>(p);
+        ++v.votes;
+        v.offered = *use;
+        if (v.veto) *use = 0;
+        return v.fail ? KIMI_FAST_ERR_CUDA : status;
+    };
+    weights.check_draft_status = [](void* p, KimiFastStatus status) {
+        auto& v = *static_cast<DraftVote*>(p);
+        if (++v.checks == v.fault_check) status = KIMI_FAST_ERR_RDMA;  // Peer fault seen locally.
+        v.aborts += status != KIMI_FAST_OK;
+        return status;
+    };
+    DSparkTreeCtx* ctx = nullptr;
+    if (dspark_tree_init(&weights, 64, &ctx) != KIMI_FAST_OK) return false;
+    auto run = [&](uint32_t i, cudaStream_t st, DSparkDraftTree& tree, KimiStepState& state) {
+        auto cfg = dspark_tree_default_config();
+        cfg.budget_B = 6 + 2 * i;
+        // Move both ends of a wrapped KV window and change the tree budget,
+        // root, and input pointer while keeping the capture signature constant.
+        const uint32_t pos = 63 + i;
+        dspark_tree_set_kv_min_pos(ctx, 62 + i / 2);
+        return dspark_tree_draft_step_ctx_bf16(ctx, weights.embed_tokens + (200 + i) * DSPARK_HIDDEN,
+            1, pos, 100 + i, &cfg, &state, &tree, nullptr, st);
+    };
+    DSparkDraftTree reference[4]{}, tree{};
+    KimiStepState states[4]{}, state{};
+    bool ok = true;
+    for (uint32_t i = 0; i < 4; ++i) {
+        cudaStream_t eager[] = {nullptr, cudaStreamLegacy, cudaStreamPerThread, nullptr};
+        ok &= run(i, eager[i], reference[i], states[i]) == KIMI_FAST_OK && !vote.offered;
+    }
+    vote.fail = true;
+    ok &= run(0, stream, tree, state) == KIMI_FAST_ERR_CUDA;
+    vote.fail = false;
+    dspark_tree_reset(ctx);
+    for (uint32_t i = 0; i < 4; ++i) {
+        // Only the cold capture votes. Cached replays never reach the vote, so a veto
+        // offered on a cached signature is not consulted and records nothing.
+        vote.veto = i == 2;
+        const auto old_records = vote.records, old_votes = vote.votes;
+        ok &= run(i, stream, tree, state) == KIMI_FAST_OK && vote.offered;
+        ok &= vote.records - old_records == uint32_t(i == 0) && vote.votes - old_votes == uint32_t(i == 0);
+        ok &= !std::memcmp(&tree, &reference[i], sizeof(tree)) &&
+              state.active_rows == states[i].active_rows && state.kv_len == states[i].kv_len &&
+              state.dspark_branches == states[i].dspark_branches && state.flags == states[i].flags &&
+              !std::memcmp(state.tokens, states[i].tokens, sizeof(state.tokens)) &&
+              !std::memcmp(state.positions, states[i].positions, sizeof(state.positions)) &&
+              !std::memcmp(state.tree_parent, states[i].tree_parent, sizeof(state.tree_parent)) &&
+              !std::memcmp(state.ancestor_mask, states[i].ancestor_mask, sizeof(state.ancestor_mask));
+    }
+    // Change the tap source as well as the graph signature. Non-projected taps
+    // run FC inside the graph, and zero pending taps must skip all KV appends.
+    for (uint32_t taps : {2u, 0u}) {
+        for (uint32_t i = 0; i < 2; ++i) {
+            const uint32_t pos = 72 + 2 * i;
+            dspark_tree_set_kv_min_pos(ctx, pos - taps);
+            const __nv_bfloat16* ptrs[DSPARK_NUM_TAPS];
+            for (uint32_t t = 0; t < DSPARK_NUM_TAPS; ++t)
+                ptrs[t] = weights.embed_tokens + (200 + 2 * t + i) * DSPARK_HIDDEN;
+            auto cfg = dspark_tree_default_config();
+            auto call = [&](cudaStream_t st, DSparkDraftTree& output) {
+                return dspark_tree_draft_step_5ptrs(ctx, ptrs, taps, pos, 200 + i, &cfg,
+                                                    nullptr, &output, nullptr, st);
+            };
+            DSparkDraftTree expected{};
+            ok &= call(nullptr, expected) == KIMI_FAST_OK;
+            const auto records = vote.records, votes = vote.votes;
+            ok &= call(stream, tree) == KIMI_FAST_OK && vote.records - records == (i == 0);
+            ok &= vote.votes - votes == (i == 0);
+            ok &= !std::memcmp(&tree, &expected, sizeof(tree));
+        }
+    }
+    // A veto on a cold capture runs eager and caches nothing, so the next call with that
+    // signature captures and votes again. Its graph is then replayed without a vote.
+    {
+        const uint32_t taps = 3, pos = 80;
+        dspark_tree_set_kv_min_pos(ctx, pos - taps);
+        const __nv_bfloat16* ptrs[DSPARK_NUM_TAPS];
+        for (uint32_t t = 0; t < DSPARK_NUM_TAPS; ++t)
+            ptrs[t] = weights.embed_tokens + (240 + 3 * t) * DSPARK_HIDDEN;
+        auto cfg = dspark_tree_default_config();
+        auto call = [&](cudaStream_t st, DSparkDraftTree& output) {
+            return dspark_tree_draft_step_5ptrs(ctx, ptrs, taps, pos, 300, &cfg, nullptr, &output, nullptr, st);
+        };
+        DSparkDraftTree expected{};
+        ok &= call(nullptr, expected) == KIMI_FAST_OK;
+        for (uint32_t k = 0; k < 3; ++k) {
+            vote.veto = k == 0;
+            const auto records = vote.records, votes = vote.votes;
+            ok &= call(stream, tree) == KIMI_FAST_OK && !std::memcmp(&tree, &expected, sizeof(tree));
+            ok &= vote.votes - votes == uint32_t(k < 2) && vote.records - records == (k == 0 ? 2u : k == 1 ? 1u : 0u);
+        }
+        vote.veto = false;
+    }
+    // The happy path never fails closed.
+    ok &= vote.aborts == 0;
+    // A communicator fault is seen first at graph submission, then at readback
+    // after a successful submission. Each fails closed once and publishes no tree.
+    const auto votes_before_faults = vote.votes;
+    vote.fault_check = vote.checks + 1;
+    dspark_tree_reset(ctx);
+    ok &= run(0, stream, tree, state) == KIMI_FAST_ERR_RDMA && vote.aborts == 1;
+    ok &= cudaStreamSynchronize(stream) == cudaSuccess;
+    vote.fault_check = vote.checks + 2;
+    tree.num_nodes = 0;
+    state.active_rows = 0;
+    ok &= run(0, stream, tree, state) == KIMI_FAST_ERR_RDMA && vote.aborts == 2;
+    ok &= tree.num_nodes == 0 && state.active_rows == 0;
+    ok &= cudaStreamSynchronize(stream) == cudaSuccess;
+    // Both faults hit a cached signature, so neither reached the vote.
+    ok &= vote.votes == votes_before_faults;
+    // An eager draft votes first. A callback failing on this rank alone must then
+    // reach the fail-closed check instead of returning silently.
+    vote.merge_fail = true;
+    dspark_tree_reset(ctx);
+    const auto checks = vote.checks;
+    ok &= run(0, nullptr, tree, state) == KIMI_FAST_ERR_RDMA;
+    ok &= vote.checks == checks + 1 && vote.aborts == 3 && tree.num_nodes == 0 && state.active_rows == 0;
+    ok &= cudaStreamSynchronize(stream) == cudaSuccess;
+    vote.merge_fail = false;
+    dspark_tree_free(ctx);
+    return ok && vote.votes == 16 && vote.checks == 34;
+}
+
+// Batched draft slots, KV history updates, sharded FC, and invalid requests.
 // ============================================================================
-static bool test_batched_dspark_graph_parity(const DSparkWeightsRef& w) {
-    std::printf("\n=== [TEST 5] Batched DSpark CUDA Graph 0-Byte Parity (C=2, C=4, C=8 & Sharded FC) ===\n");
+static bool test_batched_dspark_slots(const DSparkWeightsRef& w) {
+    std::printf("\n=== [TEST 5] Batched draft slots ===\n");
 
     cudaStream_t st = nullptr;
     if (cudaStreamCreateWithFlags(&st, cudaStreamNonBlocking) != cudaSuccess) {
@@ -497,30 +749,17 @@ static bool test_batched_dspark_graph_parity(const DSparkWeightsRef& w) {
         return false;
     }
 
-    const char* prev_env = std::getenv("KIMI_FAST_BATCH_DSPARK_GRAPH");
-    std::string saved_env = prev_env ? std::string(prev_env) : std::string();
-    const bool had_prev = (prev_env != nullptr);
-
-    DSparkTreeCtx* ctx_eager = nullptr;
-    DSparkTreeCtx* ctx_graph = nullptr;
-
-    setenv("KIMI_FAST_BATCH_DSPARK_GRAPH", "0", 1);
-    KimiFastStatus rc_e = dspark_tree_init(&w, 2048u, &ctx_eager);
-    setenv("KIMI_FAST_BATCH_DSPARK_GRAPH", "1", 1);
-    KimiFastStatus rc_g = dspark_tree_init(&w, 2048u, &ctx_graph);
-
-    if (had_prev) {
-        setenv("KIMI_FAST_BATCH_DSPARK_GRAPH", saved_env.c_str(), 1);
-    } else {
-        unsetenv("KIMI_FAST_BATCH_DSPARK_GRAPH");
+    if (!test_single_graph(w, st) || !test_draft_head(w, st)) {
+        cudaStreamDestroy(st);
+        std::fprintf(stderr, "C=1 graph parity or draft head benchmark failed\n");
+        return false;
     }
 
-    if (rc_e != KIMI_FAST_OK || rc_g != KIMI_FAST_OK ||
-        dspark_tree_init_multi_slots(ctx_eager, 8u, 2048u) != KIMI_FAST_OK ||
-        dspark_tree_init_multi_slots(ctx_graph, 8u, 2048u) != KIMI_FAST_OK) {
+    DSparkTreeCtx* ctx = nullptr;
+    KimiFastStatus rc_e = dspark_tree_init(&w, 2048u, &ctx);
+    if (rc_e != KIMI_FAST_OK || dspark_tree_init_multi_slots(ctx, 8u, 2048u) != KIMI_FAST_OK) {
         std::fprintf(stderr, "FAIL: batched DSpark init_multi_slots failed\n");
-        if (ctx_eager) dspark_tree_free(ctx_eager);
-        if (ctx_graph) dspark_tree_free(ctx_graph);
+        if (ctx) dspark_tree_free(ctx);
         cudaStreamDestroy(st);
         return false;
     }
@@ -552,8 +791,7 @@ static bool test_batched_dspark_graph_parity(const DSparkWeightsRef& w) {
                 if (d_slot_taps[s][ti]) cudaFree(d_slot_taps[s][ti]);
             }
         }
-        dspark_tree_free(ctx_eager);
-        dspark_tree_free(ctx_graph);
+        dspark_tree_free(ctx);
         cudaStreamDestroy(st);
     };
 
@@ -583,52 +821,15 @@ static bool test_batched_dspark_graph_parity(const DSparkWeightsRef& w) {
         return r;
     };
 
-    auto verify_pair = [&](const char* label, DSparkTreeCtx* ce, DSparkTreeCtx* cg,
-                           const DSparkBatchSeqReq* reqs, uint32_t num_reqs,
-                           uint32_t use_conf, uint32_t adaptive, DSparkDraftTree* out_graph) -> bool {
-        DSparkDraftTree t_eager[8] = {};
-        DSparkDraftTree t_graph[8] = {};
-        if (dspark_tree_build_batched_1pass(ce, reqs, num_reqs, use_conf, adaptive, t_eager, st) != KIMI_FAST_OK) {
-            std::fprintf(stderr, "FAIL: [%s] eager dspark_tree_build_batched_1pass failed\n", label);
-            return false;
-        }
-        if (dspark_tree_build_batched_1pass(cg, reqs, num_reqs, use_conf, adaptive, t_graph, st) != KIMI_FAST_OK) {
-            std::fprintf(stderr, "FAIL: [%s] graph dspark_tree_build_batched_1pass failed\n", label);
-            return false;
-        }
-        for (uint32_t q = 0u; q < num_reqs; q++) {
-            if (t_graph[q].num_nodes < 2u ||
-                t_graph[q].tokens[0] != reqs[q].anchor_token ||
-                t_graph[q].root_kv_len != reqs[q].anchor_pos) {
-                std::fprintf(stderr, "FAIL: [%s] req=%u invalid output (nodes=%u tok0=%u kv=%u)\n",
-                             label, q, t_graph[q].num_nodes, t_graph[q].tokens[0], t_graph[q].root_kv_len);
-                return false;
-            }
-            if (std::memcmp(&t_eager[q], &t_graph[q], sizeof(DSparkDraftTree)) != 0) {
-                std::fprintf(stderr, "FAIL: [%s] req=%u non-zero byte diff between eager and graph "
-                             "(nodes %u vs %u, tok1 %u vs %u, conf0 %.6f vs %.6f)\n",
-                             label, q, t_eager[q].num_nodes, t_graph[q].num_nodes,
-                             t_eager[q].tokens[1], t_graph[q].tokens[1],
-                             t_eager[q].step_conf[0], t_graph[q].step_conf[0]);
-                return false;
-            }
-        }
-        if (out_graph) {
-            std::memcpy(out_graph, t_graph, size_t(num_reqs) * sizeof(DSparkDraftTree));
-        }
-        return true;
-    };
-
     auto verify_step = [&](const char* label, const DSparkBatchSeqReq* reqs, uint32_t num_reqs,
-                           uint32_t use_conf, uint32_t adaptive, DSparkDraftTree* out_graph) -> bool {
-        return verify_pair(label, ctx_eager, ctx_graph, reqs, num_reqs, use_conf, adaptive, out_graph);
+                           uint32_t use_conf, uint32_t adaptive, DSparkDraftTree* out_trees) -> bool {
+        return verify_slots(st, label, ctx, reqs, num_reqs, use_conf, adaptive, out_trees);
     };
 
-    // 5a. C=2, 2x4 = 8 rows across 5 steps (capture + replays with varying kv_lens, fixed-root KV shift, & 0-tap)
+    // 5a. C=2, 2x4 = 8 rows across 5 steps with varying KV lengths and zero-tap updates
     {
         for (uint32_t s = 0u; s < 2u; s++) {
-            dspark_tree_reset_slot(ctx_eager, s, 0u);
-            dspark_tree_reset_slot(ctx_graph, s, 0u);
+            dspark_tree_reset_slot(ctx, s, 0u);
         }
         DSparkDraftTree tr_s3[2] = {}, tr_s4[2] = {};
         DSparkBatchSeqReq s0[2] = {
@@ -644,7 +845,7 @@ static bool test_batched_dspark_graph_parity(const DSparkWeightsRef& w) {
             make_req(1u, 512u,  6u, 4u, 5u, 2u, 4u, 3u, 3u, 0u),
         };
         // Steps 3 and 4 hold anchor_token IDENTICAL while changing kv_min_pos on slot 0 (0 -> 6)
-        // so GQA attention MUST pick up the dynamic metadata update during CUDA Graph replay!
+        // so GQA attention MUST pick up the dynamic metadata update!
         DSparkBatchSeqReq s3[2] = {
             make_req(0u, 777u,  8u, 4u, 5u, 2u, 4u, 0u, 8u, 0u),
             make_req(1u, 888u,  6u, 4u, 5u, 2u, 4u, 0u, 6u, 0u),
@@ -662,28 +863,16 @@ static bool test_batched_dspark_graph_parity(const DSparkWeightsRef& w) {
             return false;
         }
         if (std::memcmp(&tr_s3[0], &tr_s4[0], sizeof(DSparkDraftTree)) == 0) {
-            std::fprintf(stderr, "FAIL: C2_2x4 fixed-root replay ignored dynamic kv_min_pos update\n");
+            std::fprintf(stderr, "FAIL: C2_2x4 fixed-root batch ignored dynamic kv_min_pos update\n");
             cleanup();
             return false;
         }
-        uint64_t caps = 0ull, reps = 0ull;
-        uint32_t cached = 0u;
-        dspark_tree_get_batch_graph_stats(ctx_graph, &caps, &reps, &cached);
-        if (caps < 2ull || reps < 3ull || cached < 2u) {
-            std::fprintf(stderr, "FAIL: C2_2x4 expected real graph capture & replay (caps=%llu reps=%llu cached=%u)\n",
-                         (unsigned long long)caps, (unsigned long long)reps, cached);
-            cleanup();
-            return false;
-        }
-        std::printf("  [PASS] 5a. C=2 (2x4 = 8 rows): 5/5 steps 0-byte diff (caps=%llu reps=%llu, fixed-root KV update)!\n",
-                    (unsigned long long)caps, (unsigned long long)reps);
     }
 
     // 5b. C=2, 2x5 = 10 rows across 3 steps (varying tap counts, swapped slots, toggled use_conf/adaptive)
     {
         for (uint32_t s = 2u; s < 4u; s++) {
-            dspark_tree_reset_slot(ctx_eager, s, 0u);
-            dspark_tree_reset_slot(ctx_graph, s, 0u);
+            dspark_tree_reset_slot(ctx, s, 0u);
         }
         DSparkBatchSeqReq s0[2] = {
             make_req(2u, 333u,  2u, 5u, 6u, 2u, 5u, 2u, 0u, 0u),
@@ -703,14 +892,13 @@ static bool test_batched_dspark_graph_parity(const DSparkWeightsRef& w) {
             cleanup();
             return false;
         }
-        std::printf("  [PASS] 5b. C=2 (2x5 = 10 rows): 3/3 steps 0-byte diff (varying taps, swapped slots, conf toggle)!\n");
     }
 
     // 5c. C=4, 4x3 = 12 rows across 4 steps (non-zero kv_min_pos, varying taps up to 16, and 0-tap replay)
     {
         for (uint32_t s = 0u; s < 4u; s++) {
-            dspark_tree_reset_slot(ctx_eager, s, 16u);
-            dspark_tree_reset_slot(ctx_graph, s, 16u);
+            dspark_tree_reset_slot(ctx, s, 16u);
+            dspark_tree_reset_slot(ctx, s, 16u);
         }
         DSparkBatchSeqReq s0[4] = {
             make_req(0u, 100u, 18u, 3u, 4u, 2u, 3u, 2u, 16u, 16u),
@@ -743,14 +931,12 @@ static bool test_batched_dspark_graph_parity(const DSparkWeightsRef& w) {
             cleanup();
             return false;
         }
-        std::printf("  [PASS] 5c. C=4 (4x3 = 12 rows): 4/4 steps 0-byte diff (incl. 16-tap full bucket & 0-tap)!\n");
     }
 
-    // 5d. C=8, 8x2 = 16 rows across 2 steps (capture + dynamic replay across all 8 slots)
+    // 5d. C=8, 8x2 = 16 rows across 2 steps across all eight slots
     {
         for (uint32_t s = 0u; s < 8u; s++) {
-            dspark_tree_reset_slot(ctx_eager, s, 0u);
-            dspark_tree_reset_slot(ctx_graph, s, 0u);
+            dspark_tree_reset_slot(ctx, s, 0u);
         }
         DSparkBatchSeqReq s0[8];
         DSparkBatchSeqReq s1[8];
@@ -758,57 +944,32 @@ static bool test_batched_dspark_graph_parity(const DSparkWeightsRef& w) {
             s0[s] = make_req(s, 1000u + s * 37u, 2u, 2u, 3u, 2u, 2u, 2u, 0u, 0u);
             s1[s] = make_req(s, 2000u + s * 53u, 3u, 2u, 3u, 2u, 2u, 1u, 2u, 0u);
         }
-        uint64_t reps_before = 0ull, reps_after = 0ull;
-        dspark_tree_get_batch_graph_stats(ctx_graph, nullptr, &reps_before, nullptr);
         if (!verify_step("C8_8x2_step0", s0, 8u, 1u, 1u, nullptr) ||
             !verify_step("C8_8x2_step1_replay", s1, 8u, 1u, 1u, nullptr)) {
             cleanup();
             return false;
         }
-        dspark_tree_get_batch_graph_stats(ctx_graph, nullptr, &reps_after, nullptr);
-        if (reps_after <= reps_before) {
-            std::fprintf(stderr, "FAIL: C8_8x2 did not record a graph cache-hit replay!\n");
-            cleanup();
-            return false;
-        }
-        std::printf("  [PASS] 5d. C=8 (8x2 = 16 rows): 2/2 steps 0-byte diff (capture + replay across 8 slots)!\n");
     }
 
-    // 5e. Sharded fc_allgather_fn (callbacks_graph_safe=1) exercising both tap buckets (5, 8, 9, 16 taps)
+    // 5e. Sharded fc_allgather_fn with varying tap counts (5, 8, 9, 16 taps)
     {
         DSparkWeightsRef w_sh = w;
         w_sh.fc_out_offset        = 0u;
         w_sh.fc_out_count         = 1216u;
         w_sh.fc_allgather_fn      = &mock_sharded_fc_allgather;
         w_sh.fc_allgather_user    = nullptr;
-        w_sh.callbacks_graph_safe = 1u;
 
-        DSparkTreeCtx* sh_eager = nullptr;
-        DSparkTreeCtx* sh_graph = nullptr;
-        setenv("KIMI_FAST_BATCH_DSPARK_GRAPH", "0", 1);
-        KimiFastStatus se = dspark_tree_init(&w_sh, 2048u, &sh_eager);
-        setenv("KIMI_FAST_BATCH_DSPARK_GRAPH", "1", 1);
-        KimiFastStatus sg = dspark_tree_init(&w_sh, 2048u, &sh_graph);
-        if (had_prev) {
-            setenv("KIMI_FAST_BATCH_DSPARK_GRAPH", saved_env.c_str(), 1);
-        } else {
-            unsetenv("KIMI_FAST_BATCH_DSPARK_GRAPH");
-        }
-        if (se != KIMI_FAST_OK || sg != KIMI_FAST_OK ||
-            dspark_tree_init_multi_slots(sh_eager, 4u, 2048u) != KIMI_FAST_OK ||
-            dspark_tree_init_multi_slots(sh_graph, 4u, 2048u) != KIMI_FAST_OK) {
+        DSparkTreeCtx* sh_ctx = nullptr;
+        KimiFastStatus se = dspark_tree_init(&w_sh, 2048u, &sh_ctx);
+        if (se != KIMI_FAST_OK || dspark_tree_init_multi_slots(sh_ctx, 4u, 2048u) != KIMI_FAST_OK) {
             std::fprintf(stderr, "FAIL: sharded FC init failed\n");
-            if (sh_eager) dspark_tree_free(sh_eager);
-            if (sh_graph) dspark_tree_free(sh_graph);
+            if (sh_ctx) dspark_tree_free(sh_ctx);
             cleanup();
             return false;
         }
         for (uint32_t s = 0u; s < 4u; s++) {
-            dspark_tree_reset_slot(sh_eager, s, 0u);
-            dspark_tree_reset_slot(sh_graph, s, 0u);
+            dspark_tree_reset_slot(sh_ctx, s, 0u);
         }
-        // Step 0: 5 taps (bucket 8 capture); Step 1: 8 taps (bucket 8 replay);
-        // Step 2: 9 taps (bucket 16 capture); Step 3: 16 taps (bucket 16 replay).
         DSparkBatchSeqReq t5[4] = {
             make_req(0u, 111u, 2u, 3u, 4u, 2u, 3u, 2u, 0u, 0u),
             make_req(1u, 222u, 1u, 3u, 4u, 2u, 3u, 1u, 0u, 0u),
@@ -834,27 +995,22 @@ static bool test_batched_dspark_graph_parity(const DSparkWeightsRef& w) {
             make_req(3u, 1644u, 9u,  3u, 4u, 2u, 3u, 4u, 5u, 0u),
         };
         bool sh_ok =
-            verify_pair("ShardedFC_5taps",  sh_eager, sh_graph, t5,  4u, 1u, 1u, nullptr) &&
-            verify_pair("ShardedFC_8taps",  sh_eager, sh_graph, t8,  4u, 1u, 1u, nullptr) &&
-            verify_pair("ShardedFC_9taps",  sh_eager, sh_graph, t9,  4u, 1u, 1u, nullptr) &&
-            verify_pair("ShardedFC_16taps", sh_eager, sh_graph, t16, 4u, 1u, 1u, nullptr);
-        uint64_t scaps = 0ull, sreps = 0ull;
-        dspark_tree_get_batch_graph_stats(sh_graph, &scaps, &sreps, nullptr);
-        dspark_tree_free(sh_eager);
-        dspark_tree_free(sh_graph);
-        if (!sh_ok || scaps != 2ull || sreps != 2ull) {
-            std::fprintf(stderr, "FAIL: 5e ShardedFC failed (ok=%d caps=%llu reps=%llu)\n",
-                         int(sh_ok), (unsigned long long)scaps, (unsigned long long)sreps);
+            verify_slots(st, "ShardedFC_5taps",  sh_ctx, t5,  4u, 1u, 1u, nullptr) &&
+            verify_slots(st, "ShardedFC_8taps",  sh_ctx, t8,  4u, 1u, 1u, nullptr) &&
+            verify_slots(st, "ShardedFC_9taps",  sh_ctx, t9,  4u, 1u, 1u, nullptr) &&
+            verify_slots(st, "ShardedFC_16taps", sh_ctx, t16, 4u, 1u, 1u, nullptr);
+        dspark_tree_free(sh_ctx);
+        if (!sh_ok) {
+            std::fprintf(stderr, "FAIL: sharded FC draft failed\n");
             cleanup();
             return false;
         }
-        std::printf("  [PASS] 5e. Sharded FC (5/8/9/16 taps): 4/4 steps 0-byte diff (caps=2 reps=2)!\n");
     }
 
     // 5f. API validation guards: duplicate slot_id, uninitialized slot history, invalid head ratio
     {
         DSparkDraftTree dummy[2] = {};
-        dspark_tree_reset_slot(ctx_graph, 0u, 0u);
+        dspark_tree_reset_slot(ctx, 0u, 0u);
         DSparkBatchSeqReq dup_req[2] = {
             make_req(0u, 100u, 1u, 2u, 3u, 2u, 2u, 1u, 0u, 0u),
             make_req(0u, 200u, 1u, 2u, 3u, 2u, 2u, 1u, 0u, 0u),
@@ -866,8 +1022,8 @@ static bool test_batched_dspark_graph_parity(const DSparkWeightsRef& w) {
         bad_w.local_q_heads  = 16u;
         bad_w.local_kv_heads = 3u;
         DSparkTreeCtx* bad_ctx = nullptr;
-        if (dspark_tree_build_batched_1pass(ctx_graph, dup_req, 2u, 1u, 1u, dummy, st) != KIMI_FAST_ERR_INVALID_ARG ||
-            dspark_tree_build_batched_1pass(ctx_graph, uninit_req, 1u, 1u, 1u, dummy, st) != KIMI_FAST_ERR_INVALID_ARG ||
+        if (dspark_tree_build_batched_1pass(ctx, dup_req, 2u, 1u, 1u, dummy, st) != KIMI_FAST_ERR_INVALID_ARG ||
+            dspark_tree_build_batched_1pass(ctx, uninit_req, 1u, 1u, 1u, dummy, st) != KIMI_FAST_ERR_INVALID_ARG ||
             dspark_tree_init(&bad_w, 2048u, &bad_ctx) != KIMI_FAST_ERR_INVALID_ARG) {
             std::fprintf(stderr, "FAIL: 5f API validation guards did not reject invalid inputs!\n");
             if (bad_ctx) dspark_tree_free(bad_ctx);
@@ -1456,8 +1612,8 @@ int main(int argc, char** argv) {
         cudaFree(d_z1); cudaFree(d_z2); cudaFree(d_zc); cudaFree(d_tr);
     }
 
-    // 5. Batched 1-Pass DSpark CUDA Graph 0-Byte Parity (KIMI_FAST_BATCH_DSPARK_GRAPH=1 vs 0)
-    if (!test_batched_dspark_graph_parity(w)) return 1;
+    // 5. Batched one-pass DSpark slots and sharded FC
+    if (!test_batched_dspark_slots(w)) return 1;
 
     // Cleanup
     cudaFree(d_taps);

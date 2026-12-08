@@ -189,6 +189,7 @@ void dspark_embed_gather_kernel(
 // ============================================================================
 // 4. Fused RMSNorm (eps=1e-5) + Optional BF16 Store + Optional MXFP8 Quant
 // ============================================================================
+template<bool Projected = false>
 __global__ __launch_bounds__(256, 4)
 void dspark_rmsnorm_quant_kernel(
     const __nv_bfloat16* __restrict__ x_in,
@@ -198,9 +199,10 @@ void dspark_rmsnorm_quant_kernel(
     uint8_t* __restrict__ out_s,
     uint32_t M,
     uint32_t D,
-    const uint32_t* __restrict__ M_dev)
+    const uint32_t* __restrict__ M_dev,
+    const DSparkBatchTapRow* projected = nullptr)
 {
-    uint32_t M_eff = M_dev ? (*M_dev) : M;
+    uint32_t M_eff = M_dev ? *M_dev : M;
     if (M_eff > M) M_eff = M;
     uint32_t row = blockIdx.x;
     if (row >= M_eff) return;
@@ -209,7 +211,7 @@ void dspark_rmsnorm_quant_kernel(
     uint32_t lane = tid & 31u;
     __shared__ float sm_red[8];
 
-    const __nv_bfloat16* xp = x_in + uint64_t(row) * D;
+    const __nv_bfloat16* xp = Projected ? projected[row].p[0] : x_in + uint64_t(row) * D;
     float sq = 0.0f;
     for (uint32_t c = tid * 2u; c < D; c += 512u) {
         __nv_bfloat162 h2 = *reinterpret_cast<const __nv_bfloat162*>(xp + c);
@@ -232,6 +234,120 @@ void dspark_rmsnorm_quant_kernel(
             out_q[uint64_t(row) * D + col] = quant_e4m3_byte(y, sb);
             if (lane == 0u) out_s[uint64_t(row) * kb_total + blk] = static_cast<uint8_t>(sb);
         }
+    }
+}
+
+// Each warp fits 32 real MXFP8 weights. Store 16 bytes of nibbles and a
+// 16-bit affine descriptor (positive FP16 step with five fraction bits,
+// six-bit quarter-integer zero point). No target weights are modified.
+__device__ __forceinline__ float draft_e4m3(uint8_t v) {
+    return __half2float(__ushort_as_half(__nv_cvt_fp8_to_halfraw(v, __NV_E4M3).x));
+}
+
+__device__ __forceinline__ float draft_step_size(uint16_t code) {
+    return __half2float(__ushort_as_half((code >> 6) << 5));
+}
+
+__global__ void pack_draft_int4(const uint8_t* weights, const uint8_t* scales,
+                                uint4* packed, uint16_t* params, uint32_t groups) {
+    constexpr uint32_t K = DSPARK_HIDDEN;
+    constexpr uint32_t KB = K / 32;
+    const uint32_t lane = threadIdx.x % 32;
+    const uint32_t group = blockIdx.x * (blockDim.x / 32) + threadIdx.x / 32;
+    if (group >= groups) return;
+    const uint32_t row = group / KB, kb = group % KB;
+    const size_t tile = size_t(row / 8) * (8 * K) + (kb / 2) * 512 + (row % 8) * 64;
+    const float w = draft_e4m3(weights[tile + (kb % 2) * 32 + lane]) *
+                    __uint_as_float(uint32_t(scales[group]) << 23);
+    const float hi = fmaxf(0.f, warp_max_f32(w));
+    const float lo = fminf(0.f, -warp_max_f32(-w));
+    float best_error = INFINITY;
+    uint16_t best = 0;
+    int best_q = 0;
+    // Search nearby clipping ranges and origins at pack time. Evaluate the
+    // representable descriptor itself so runtime decoding matches the fit.
+    for (int clip = -2; clip <= 3; ++clip) {
+        const float ideal = fmaxf(0x1p-19f, (hi - lo) * (1.f + clip / 32.f) / 15.f);
+        const uint16_t step_bits = (__half_as_ushort(__float2half_rn(ideal)) + 16u) >> 5;
+        const float step = draft_step_size(step_bits << 6);
+        for (int shift = -1; shift <= 1; ++shift) {
+            const int z = max(0, min(60, __float2int_rn(-4.f * lo / step) + shift));
+            const int q = max(0, min(15, __float2int_rn(w / step + 0.25f * z)));
+            const float diff = w - (q - 0.25f * z) * step;
+            // Use one reduction order to break near ties for the whole group.
+            const float error = __shfl_sync(0xffffffff, warp_sum_f32(diff * diff), 0);
+            if (error < best_error) {
+                best_error = error;
+                best_q = q;
+                best = (step_bits << 6) | z;
+            }
+        }
+    }
+    const auto odd = __shfl_down_sync(0xffffffff, best_q, 4);
+    if (!(lane & 4)) {
+        const auto byte = (lane / 8) * 4 + lane % 4;
+        reinterpret_cast<uint8_t*>(packed + group)[byte] = best_q | (odd << 4);
+    }
+    if (!lane) params[group] = best;
+}
+
+// Convert the same quantized activations used by the MXFP8 reference into
+// four-byte dot-product operands once per row (shared by all vocabulary rows).
+__global__ void draft_int8_activations(const uint8_t* x, const uint8_t* scales,
+                                       int8_t* a, float2* factors, uint32_t rows) {
+    constexpr auto KB = DSPARK_HIDDEN / 32;
+    const uint32_t group = blockIdx.x * 8 + threadIdx.x / 32;
+    if (group >= rows * KB) return;
+    const uint32_t lane = threadIdx.x % 32;
+    const float v = draft_e4m3(x[group * 32 + lane]);
+    const float step = fmaxf(warp_max_f32(fabsf(v)) / 127.f, 1.e-10f);
+    const int q = __float2int_rn(v / step);
+    a[group * 32 + lane] = static_cast<int8_t>(q);
+    const float sum = warp_sum_f32(float(q));
+    if (!lane) {
+        const float scale = step * __uint_as_float(uint32_t(scales[group]) << 23);
+        factors[group] = make_float2(scale, 0.25f * sum * scale);
+    }
+}
+
+template<int M>
+__global__ __launch_bounds__(128)
+void draft_int4_gemv(const uint4* weights, const uint16_t* params,
+                     const int* act, const float2* factors, __nv_bfloat16* out,
+                     uint32_t vocab, uint32_t rows) {
+    constexpr uint32_t KB = DSPARK_HIDDEN / 32;
+    const uint32_t lane = threadIdx.x % 32;
+    const uint32_t col = blockIdx.y * 4 + threadIdx.x / 32;
+    const uint32_t first = blockIdx.x * M;
+    if (col >= vocab) return;
+    float acc[M] = {};
+    for (uint32_t kb = lane; kb < KB; kb += 32) {
+        const uint32_t index = col * KB + kb;
+        const uint4 w = weights[index];
+        const uint32_t words[4] = {w.x, w.y, w.z, w.w};
+        const uint16_t code = params[index];
+        const float step = draft_step_size(code);
+#pragma unroll
+        for (int m = 0; m < M; ++m) {
+            if (first + m >= rows) continue;
+            const uint32_t group = (first + m) * KB + kb;
+            const int4 a0 = reinterpret_cast<const int4*>(act)[group * 2];
+            const int4 a1 = reinterpret_cast<const int4*>(act)[group * 2 + 1];
+            const int a[8] = {a0.x,a0.y,a0.z,a0.w,a1.x,a1.y,a1.z,a1.w};
+            int dot = 0;
+#pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                dot = __dp4a(int(words[i] & 0x0f0f0f0f), a[2*i], dot);
+                dot = __dp4a(int((words[i] >> 4) & 0x0f0f0f0f), a[2*i+1], dot);
+            }
+            const float2 f = factors[group];
+            acc[m] = fmaf(step, fmaf(float(dot), f.x, -float(code & 63) * f.y), acc[m]);
+        }
+    }
+#pragma unroll
+    for (int m = 0; m < M; ++m) {
+        const float sum = warp_sum_f32(acc[m]);
+        if (!lane && first + m < rows) out[(first + m) * vocab + col] = __float2bfloat16_rn(sum);
     }
 }
 
@@ -1864,6 +1980,84 @@ void dspark_build_spectree_gpu_batched_kernel(
         out_trees + q);
 }
 
+// ============================================================================
+// 17. Coupled Gumbel-Max Shortlist Perturbation (T > 0 drafting, draft-only => lossless)
+//     Philox4x32-10 counter layout is identical to the target sampler
+//     (ctr = {id, pos_lo, pos_hi, 0}, key = {seed_lo, seed_hi}, 52-bit uniform).
+// ============================================================================
+__device__ __forceinline__ double coupled_philox_gumbel(uint32_t seed_lo, uint32_t seed_hi,
+                                                        uint64_t pos, uint32_t id)
+{
+    uint32_t c0 = id, c1 = uint32_t(pos), c2 = uint32_t(pos >> 32u), c3 = 0u;
+    uint32_t k0 = seed_lo, k1 = seed_hi;
+#pragma unroll
+    for (int r = 0; r < 10; r++) {
+        const uint64_t p0 = uint64_t(0xD2511F53u) * uint64_t(c0);
+        const uint64_t p1 = uint64_t(0xCD9E8D57u) * uint64_t(c2);
+        const uint32_t n0 = uint32_t(p1 >> 32u) ^ c1 ^ k0;
+        const uint32_t n1 = uint32_t(p1);
+        const uint32_t n2 = uint32_t(p0 >> 32u) ^ c3 ^ k1;
+        const uint32_t n3 = uint32_t(p0);
+        c0 = n0; c1 = n1; c2 = n2; c3 = n3;
+        k0 += 0x9E3779B9u;
+        k1 += 0xBB67AE85u;
+    }
+    const uint64_t bits = (uint64_t(c0) << 20u) ^ (uint64_t(c1) >> 12u);
+    const double u = (double(bits & ((1ull << 52u) - 1ull)) + 0.5) * (1.0 / double(1ull << 52u));
+    return -log(-log(u));
+}
+
+__device__ __forceinline__ void coupled_gumbel_perturb_row(
+    float temp, uint32_t seed_lo, uint32_t seed_hi, uint64_t pos,
+    const uint32_t* __restrict__ ids, float* __restrict__ vals)
+{
+    for (uint32_t k = threadIdx.x; k < DSPARK_SHORTLIST_K; k += blockDim.x) {
+        const uint32_t id = ids[k];
+        const float v = vals[k];
+        if (id >= DSPARK_VOCAB || !(v > -1e30f)) continue;
+        const double g = coupled_philox_gumbel(seed_lo, seed_hi, pos, id);
+        vals[k] = v + float(double(temp) * g);
+    }
+}
+
+__global__ __launch_bounds__(256, 4)
+void dspark_coupled_gumbel_shortlist_kernel(
+    GpuTreeBuildParams params,
+    const uint32_t* __restrict__ shortlist_ids,
+    float* __restrict__ shortlist_vals)
+{
+    const float temp = params.gumbel_temp;
+    if (!(temp > 0.0f) || !isfinite(temp)) return;
+    const uint32_t blk = (params.block_size > 0u) ? params.block_size : 1u;
+    const uint32_t r   = blockIdx.x;
+    const uint64_t row = uint64_t(params.shortlist_row_offset) + r;
+    const uint64_t pos = uint64_t(params.root_kv_len) + uint64_t(r % blk);
+    coupled_gumbel_perturb_row(temp, params.gumbel_seed_lo, params.gumbel_seed_hi, pos,
+                               shortlist_ids + row * DSPARK_SHORTLIST_K,
+                               shortlist_vals + row * DSPARK_SHORTLIST_K);
+}
+
+__global__ __launch_bounds__(256, 4)
+void dspark_coupled_gumbel_shortlist_batched_kernel(
+    const GpuTreeBuildParams* __restrict__ params_arr,
+    uint32_t num_reqs,
+    const uint32_t* __restrict__ shortlist_ids,
+    float* __restrict__ shortlist_vals)
+{
+    const uint32_t q = blockIdx.x;
+    const uint32_t r = blockIdx.y;
+    if (q >= num_reqs) return;
+    const GpuTreeBuildParams* gp = params_arr + q;
+    const float temp = gp->gumbel_temp;
+    if (!(temp > 0.0f) || !isfinite(temp) || r >= gp->block_size) return;
+    const uint64_t row = uint64_t(gp->shortlist_row_offset) + r;
+    if (row >= DSPARK_MAX_TREE_NODES) return;
+    const uint64_t pos = uint64_t(gp->root_kv_len) + uint64_t(r);
+    coupled_gumbel_perturb_row(temp, gp->gumbel_seed_lo, gp->gumbel_seed_hi, pos,
+                               shortlist_ids + row * DSPARK_SHORTLIST_K,
+                               shortlist_vals + row * DSPARK_SHORTLIST_K);
+}
+
 }  // namespace
 
 // ============================================================================
@@ -1918,7 +2112,38 @@ void launch_dspark_rmsnorm_quant(
     uint32_t M, uint32_t D, cudaStream_t stream, const uint32_t* M_dev)
 {
     if (M == 0u) return;
-    dspark_rmsnorm_quant_kernel<<<M, 256, 0, stream>>>(x_in, norm_w, out_bf16, out_q, out_s, M, D, M_dev);
+    dspark_rmsnorm_quant_kernel<false><<<M, 256, 0, stream>>>(x_in, norm_w, out_bf16, out_q, out_s, M, D, M_dev);
+}
+
+void launch_pack_draft_head(const uint8_t* weights, const uint8_t* scales, uint4* packed,
+                            uint16_t* params, uint32_t vocab, cudaStream_t stream) {
+    const auto groups = vocab * (DSPARK_HIDDEN / 32);
+    pack_draft_int4<<<(groups + 7) / 8, 256, 0, stream>>>(weights, scales, packed, params, groups);
+}
+
+void launch_draft_int4_head(const uint4* weights, const uint16_t* params, const uint8_t* x,
+                            const uint8_t* scales, int8_t* act, float2* factors, __nv_bfloat16* out,
+                            uint32_t rows, uint32_t vocab, cudaStream_t stream) {
+    draft_int8_activations<<<rows * (DSPARK_HIDDEN / 256), 256, 0, stream>>>(x, scales, act, factors, rows);
+    // Adjacent CTAs share the same packed weights in L2 for wider batches.
+    const dim3 grid((rows + 3) / 4, (vocab + 3) / 4);
+    const auto* a = reinterpret_cast<const int*>(act);
+    if (rows == 1) draft_int4_gemv<1><<<grid, 128, 0, stream>>>(weights, params, a, factors, out, vocab, rows);
+    else if (rows == 2) draft_int4_gemv<2><<<grid, 128, 0, stream>>>(weights, params, a, factors, out, vocab, rows);
+    else draft_int4_gemv<4><<<grid, 128, 0, stream>>>(weights, params, a, factors, out, vocab, rows);
+}
+
+cudaError_t draft_int4_head_local_bytes(size_t* bytes) {
+    cudaFuncAttributes attr{};
+    auto activation_err = cudaFuncGetAttributes(&attr, draft_int8_activations);
+    if (activation_err != cudaSuccess) return activation_err;
+    *bytes = attr.localSizeBytes;
+    for (auto kernel : {draft_int4_gemv<1>, draft_int4_gemv<2>, draft_int4_gemv<4>}) {
+        auto err = cudaFuncGetAttributes(&attr, kernel);
+        if (err != cudaSuccess) return err;
+        if (attr.localSizeBytes > *bytes) *bytes = attr.localSizeBytes;
+    }
+    return cudaSuccess;
 }
 
 void launch_dspark_mxfp8_gemv(
@@ -2089,6 +2314,25 @@ void launch_dspark_build_spectree_gpu(
         params, shortlist_ids, shortlist_base, markov_w1, markov_w2, conf_w, base_conf, out_tree_dev);
 }
 
+void launch_dspark_coupled_gumbel_shortlist(
+    const GpuTreeBuildParams& params, uint32_t num_rows,
+    const uint32_t* shortlist_ids, float* shortlist_vals, cudaStream_t stream)
+{
+    if (num_rows == 0u || !(params.gumbel_temp > 0.0f) || !shortlist_ids || !shortlist_vals) return;
+    dspark_coupled_gumbel_shortlist_kernel<<<num_rows, 256, 0, stream>>>(
+        params, shortlist_ids, shortlist_vals);
+}
+
+void launch_dspark_coupled_gumbel_shortlist_batched(
+    const GpuTreeBuildParams* params_arr_dev, uint32_t num_reqs,
+    const uint32_t* shortlist_ids, float* shortlist_vals, cudaStream_t stream)
+{
+    if (num_reqs == 0u || !params_arr_dev || !shortlist_ids || !shortlist_vals) return;
+    dim3 g(num_reqs, DSPARK_BLOCK_SIZE);
+    dspark_coupled_gumbel_shortlist_batched_kernel<<<g, 256, 0, stream>>>(
+        params_arr_dev, num_reqs, shortlist_ids, shortlist_vals);
+}
+
 void launch_dspark_build_spectree_gpu_dev(
     const GpuTreeBuildParams* params_dev,
     const uint32_t* shortlist_ids, const float* shortlist_base,
@@ -2099,6 +2343,13 @@ void launch_dspark_build_spectree_gpu_dev(
 {
     dspark_build_spectree_gpu_dev_kernel<<<1, 1024, 0, stream>>>(
         params_dev, shortlist_ids, shortlist_base, markov_w1, markov_w2, conf_w, base_conf, out_tree_dev);
+}
+
+void launch_dspark_projected_taps(const DSparkBatchTapRow* rows, const __nv_bfloat16* norm,
+                                  uint8_t* q, uint8_t* scales, uint32_t count, cudaStream_t stream)
+{
+    dspark_rmsnorm_quant_kernel<true><<<count, 256, 0, stream>>>(
+        nullptr, norm, nullptr, q, scales, count, DSPARK_HIDDEN, nullptr, rows);
 }
 
 void launch_dspark_taps5_quant_batched(

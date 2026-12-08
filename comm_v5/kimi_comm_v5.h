@@ -284,7 +284,7 @@ typedef struct CommV5DevMem {
     CommV5GpuCtl*   gpu_ctl;            // GPU HBM barrier/state block (cudaMalloc)
     CommV5TraceRec* trace_buf;          // Optional 2048-entry HOST_NUMA hop trace ring (NULL when off)
     uint32_t        trace_enabled;      // 1 when KIMI_COMM_V5_TRACE=1
-    uint32_t        credit_fast;        // 1 when KIMI_COMM_V5_CREDIT_FAST=1 (default ON)
+    uint32_t        credit_fast;        // 1 selects parallel credit acquisition
 } CommV5DevMem;
 
 // ============================================================================
@@ -443,7 +443,7 @@ void kimi_comm_v5_ar_bf16_fused(
     uint32_t l2_prefetch_bytes,
     cudaStream_t stream);
 
-// Generic full FP32 AllReduce (writes full out_f32[0..num_elems-1] unless KIMI_COMM_V5_DECODE_SPLIT_SHARED=1/2 opt-in)
+// Generic full FP32 AllReduce (writes all num_elems values to out_f32)
 void kimi_comm_v5_ar_f32_fused(
     const CommV5DevMem* mem,
     const float* local_in,
@@ -870,7 +870,7 @@ void kimi_comm_v5_prefill_sp_up_a2a_f32_add_wait(
     uint32_t prefill_slot,
     cudaStream_t stream);
 
-// Runtime control for KIMI_COMM_V5_PF_WAIT_1CTA (0 = default fused multi-CTA wait,
+// Select the prefill wait kernel (0 = default fused multi-CTA wait,
 // 1 = split 1-CTA 1-warp wait kernel + full-grid copy/reduce kernel to avoid SM starvation).
 void kimi_comm_v5_set_pf_wait_1cta(int enable);
 int  kimi_comm_v5_get_pf_wait_1cta(void);

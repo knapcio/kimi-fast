@@ -12,7 +12,8 @@
 On NVIDIA GB10, Linux page cache and GPU memory share the same 128 GB LPDDR5x pool.
 - **Never** launch the cluster while a large checkpoint download, `rsync`, or `tar` is running.
 - Keep a per-node `MemAvailable` watchdog floor (`>= 1.5–3.5 GiB`) so no Spark hits the kernel OOM killer.
-- The recommended `v1.0.0` launch profile (`--max-model-len 1048576 --kv-cache-tokens 2097152`) leaves **`~9.5–10.6 GiB`** free unified RAM per node across all 6 Sparks. An expanded **`2.5M`** (`2,621,440`) exact sharded BF16 KV pool is available opt-in via `--kv-cache-tokens 2621440`; larger pool settings are clamped by the engine's unified-RAM guard.
+- The recommended `v1.2.0` launch profile (`--max-model-len 1048576 --kv-cache-tokens 2097152 --max-batch-rows 4096 --spec-len 8`) leaves **`~5.5–6.2 GiB`** free unified RAM per node with boot-gathered prefill replicas (`+3.30 GiB`/rank) and `92/92` decode MoE sign factoring (`15.39 MiB`/rank) active (estimated **`~8.9–9.5 GiB`** when prefill replicas are skipped). An expanded **`2.5M`** (`2,621,440`) exact sharded BF16 KV pool is available opt-in via `--kv-cache-tokens 2621440`; larger pool settings are clamped by the engine's unified-RAM guard.
+- TP6 prefill replicates the peer `shared_k2` and router shards when every rank has room for them: up to **`3.30 GiB`** per node (`2.38 GiB` with shared K2 only), so free RAM after boot drops by that amount. Ranks agree in lockstep and skip the replicas when the RAM plan or live `MemAvailable` leaves less than a `2 GiB` margin over the lazily allocated workspaces. Rank 0 logs the outcome as `prefill replicas: shared_k2=… router=…` at startup.
 
 ### Security & Trust Boundaries
 - **HTTP API (`kimi-serve`):** Binds to loopback (`127.0.0.1:8199`) by default and implements **no built-in API-key authentication**. Access remotely via an SSH tunnel, Tailscale, or an authenticating reverse proxy — never expose `--host 0.0.0.0` directly on an untrusted network.
@@ -63,11 +64,34 @@ make -j$(nproc)
 # Standalone Rust OpenAI frontend (front/target/release/kimi-serve; requires Rust >= 1.88)
 (cd front && cargo build --release --locked)
 
-# Optional: run frontend unit & mock-FFI integration tests (28/28 tests)
+# Optional: run frontend unit & mock-FFI integration tests
 (cd front && cargo test --locked)
 ```
 
 ---
+
+### Wide verification on GB10
+
+With the model and draft paths configured, build the test binaries on the target architecture. The compiler prints per-kernel spill counts with the existing build flags.
+
+```bash
+set -o pipefail
+make -B -j4 all build/test_v8_batch 2>&1 | tee /tmp/wide-verify-build.log
+make -j4 test-unit-build 2>&1 | tee -a /tmp/wide-verify-build.log
+./spec_boost_v7/test_wide_copy
+./sched_v7/test_sched_v7
+./build/test_wide_single_read
+KIMI_FAST_LAYERS=4 ./build/test_v8_batch --wide
+KIMI_FAST_LAYERS=4 compute-sanitizer --tool memcheck --error-exitcode 1 ./build/test_v8_batch --wide
+```
+
+The single-rank model test seeds the SAM corpus from one-row greedy predictions. It checks full acceptance, early rejection, and next-step state at B=24/32/48/64. It compares all local BF16 vocabulary logits on the matching chains and checks peak verify rows and output tokens at C=4/6/8/16. Use the same model, prompts, and serving settings for a separate six-rank comparison against the base revision.
+
+`test_wide_single_read` needs no model files. It compares the wide kernels bit for bit with the 16-row tiles they replace: dense MXFP8 projections (all three dispatch shapes, both weight layouts), routed MoE grouping, partials and folded sums, and the shared expert MLP, at 17 to 64 rows. The routed MoE cases include one expert picked by 9, 16, 24, 32 or 64 rows of a step. It also prints the expert group count with and without wide grouping, and the number of distinct experts.
+
+A wide step (17 to 64 rows) reads each dense, shared-expert, and LM-head weight once per layer, and streams each routed expert once per group of up to 8 picking rows. Dense projections and the LM head apply each weight tile to every 16-row activation tile in the same CTA. Routed MoE groups all rows' top-16 picks in one table, and the shared expert MLP applies each weight tile to every 8-row group. The down_proj/router and up_proj all-gathers run once per layer for all rows. The attention and dense-FFN BF16 all-reduce runs once up to 50 rows and as two balanced pieces above that. The routed FP32 all-reduce and the shared-expert column reduce still run in 16-row pieces, because their fused kernels take at most 16 rows.
+
+The C batch API supports up to 64 target rows per step. At C=2..8, batched DSpark waterfills draft rows over a 16-row budget (up to eight rows per stream), so these steps stay at B <= 16 on the graphed decode path (at C=8, four rows per stream measured 71.03 against 80.54 tok/s at B=16). C=9..16 verify three rows per stream (B <= 48) on the wide single-read path. Only a single stream (C=1) uses an observed copy continuation (wide copy, B=17..64), through the page, context, and generation limits. Each logprob-enabled stream contributes a single target row to a mixed batch. The frontend loads `kimi_fast_batch_step_wide` when available. C callers using it supply a 48-token tail per result in addition to the 16 inline tokens.
 
 ## 4. Launch Across 6 Ranks
 
@@ -82,9 +106,9 @@ Start followers (`--rank 1..5`, which bind **no HTTP port**) and rank `0` (HTTP/
 PEERS="192.0.2.11:29500,192.0.2.12:29500,192.0.2.13:29500,192.0.2.14:29500,192.0.2.15:29500,192.0.2.16:29500"
 VERBS="rocep1s0f0:3,roceP2p1s0f0:3"
 
-# Recommended v1.0.0 launch profile (CLI default --max-model-len is 262144):
+# Recommended v1.2.0 launch profile (CLI default --max-model-len is 262144):
 # 1M native per-request context + 2M exact 6-way sharded BF16 KV pool
-# (C=1..16 continuous batching, 256-token Radix Prefix Cache, ~9.5-10.6 GiB free RAM/node)
+# (C=1..16 continuous batching, 256-token Radix Prefix Cache, ~5.5-6.2 GiB free RAM/node with prefill replicas)
 RANK=0
 ./front/target/release/kimi-serve \
   --model ~/models/Kimi-K3.1-Pro-exlr8-k1p5 \
@@ -92,7 +116,8 @@ RANK=0
   --lib ./build/libkimi_fast.so \
   --host 127.0.0.1 --port 8199 \
   --rank "${RANK}" --peers "$PEERS" --verbs "$VERBS" \
-  --max-model-len 1048576 --kv-cache-tokens 2097152
+  --max-model-len 1048576 --kv-cache-tokens 2097152 \
+  --max-batch-rows 4096 --spec-len 8
 
 # Opt-in expanded 2.5M exact sharded BF16 KV pool (still capped at 1M per request):
 # Replace --kv-cache-tokens 2097152 with --kv-cache-tokens 2621440 on all 6 ranks.
@@ -114,12 +139,71 @@ The per-node L2 NVMe prefix cache is **disabled by default** (zero directories o
 - **Retention & Eviction:** Defaults to `200 GiB` disk budget (`--nvme-cache-max-gib` / `KIMI_FAST_NVME_CACHE_MAX_GIB`), `150 GiB` minimum free disk floor (`KIMI_FAST_NVME_MIN_FREE_GIB`), `72 h` idle TTL (`KIMI_FAST_NVME_TTL_HOURS`), and `30 d` hard maximum age (`KIMI_FAST_NVME_MAX_AGE_DAYS`).
 - **Purging / Weight Replacement:** Cache entries are fingerprinted by runtime configuration, rank, and model path. **Always purge the cache directory (`rm -rf /var/cache/kimi-nvme/*`)** whenever you replace checkpoint weights in place at the same filesystem path or want to wipe retained prompt history.
 
+### Optional: `--turbo` (opt-in, LOSSY W4A8 dense decode weights)
+`--turbo` trades accuracy for decode speed. It is **off by default**; without it the engine stays lossless MXFP8.
+
+- **What changes:** at boot every rank requantizes its dense decode weights on the GPU from the loaded MXFP8 to MXFP4 (E2M1 + UE8M0 per 32, `4.25` bits/weight). Decode then runs them with the Blackwell `mma.sync ... kind::mxf8f6f4 ... e4m3.e2m1` tensor-core instruction against the unchanged MXFP8 activations. Converted: KDA `qkvg`, `o_proj`, MLA `q_a`/`q_b`/`kv_a`/`g_proj`/indexer `wq_b`, the layer-0 dense FFN and the TP6 MoE `down_proj`/`up_proj`. `lm_head`, routed and shared experts and the small KDA/DSA projections stay at full precision. No repack is needed and `rank{r}.kimi` files are unchanged.
+- **Memory:** with `pack_v6` the MXFP8 copies are released layer by layer, freeing about `3.2 GiB` per rank. During conversion RAM exceeds the non-turbo boot by at most one layer arena plus one unreleased 128 MiB slab. With the safetensors loader the MXFP8 arenas are kept, so there is no RAM saving.
+- **Prefill:** prefill GEMMs read an exact on-the-fly MXFP8 expansion of the W4 weights, so prefill sees the same quantized weights as decode. The expansion scratch (`96 MiB` for each of the two engine streams) is allocated at boot, so a shortage fails startup instead of the first prefill.
+- **Wide verification:** 17..64-row verify steps run the W4 projections as 16-row W4A8 tiles, so they read the W4 weights once per 16 rows and each row gets the same result as on the narrow decode path.
+- **Library and process rules:** `--turbo` needs a `libkimi_fast.so` that exports `kimi_fast_init_v2`. `kimi-serve` refuses to start with `--turbo` against an older library instead of silently booting MXFP8. Without `--turbo` it calls the unchanged `kimi_fast_init`. One `--turbo` engine per process; a second one fails its boot without touching the first.
+- **Fail-closed boot:** conversion stops startup on NaN weights or reserved scales, malformed `SEC_DENSE` metadata, or any VMM unmap/map/access failure while it releases the MXFP8 slabs.
+- **Cluster rule:** pass `--turbo` on **all 6 ranks** or on none. Ranks with mismatched settings fail the startup digest.
+- **Quality:** expect per-projection output error of roughly `12–13%` rel_L2 versus the BF16 weights (MXFP8: about `4%`). Run your own quality gate (KLD / `speedbench --quality-guard`) before you rely on it. `build/test_turbo_nvfp4` reports the component speed, accuracy and exactness checks.
+
 ### OpenAI API Behavior Notes
 - `temperature` defaults to `0.0` (deterministic greedy); `seed` defaults to `0` with counter-based `Philox4x32` sampling.
 - Unknown `model` IDs return HTTP `404`; invalid sampling parameters or prompts exceeding `--max-model-len` return HTTP `400`; queue overload (`max_in_flight=64`) is rejected with HTTP `503` before prompt tokenization.
 - `response_format` and `tool_choice` constraints are not enforced; multimodal image parts are not supported by this text-only engine.
+- Streaming `tool_calls` are emitted incrementally: the first delta for each call carries `index`, `id`, `type`, and `function.name` as soon as the call header is parsed; later deltas carry only `index` and `function.arguments` fragments as tokens arrive. Concatenating the fragments of one `index` reproduces the non-streaming `function.arguments` byte-for-byte. Typed `<|open|>argument>` payloads render as a compact JSON object in model order (string values stream character by character; number/boolean/null/object/array values are emitted once complete; a repeated key keeps its first value); raw `<|open|>json>` payloads stream verbatim with surrounding whitespace trimmed.
+- `finish_reason` is `tool_calls` only when every started tool call was explicitly closed with `<|close|>call<|sep|>`. Otherwise the response still includes every parsed call (an unclosed call keeps its truncated `arguments` prefix, with no synthesized `}` or `{}`) and `finish_reason` falls back to the normal value: `"length"` when generation hit `max_tokens`, or `"stop"` when it ended at EOS or a stop sequence. Both streaming and non-streaming responses behave the same way. A call counts as unclosed when generation is cut off inside it, when the tools block or message ends before it is closed, or when the next `<|open|>call` tag starts before it is closed (the next call is then parsed separately and never merged into the unclosed one). If generation is cut inside a later call's opening tag or header, that call is omitted (its name is unknown) but the set is still treated as incomplete, so clients never see `tool_calls` for an incomplete set of calls.
 
 ---
+
+## Runtime environment variables
+
+The defaults below apply when the variable is unset. Set engine configuration consistently across ranks.
+
+| Variable | Default | Effect |
+|---|---|---|
+| `KIMI_FAST_LIB` | Library search path | Selects the engine shared library when `--lib` is omitted. |
+| `KIMI_FAST_PEERS` | Empty | Supplies the rank-ordered peer list for `kimi-serve` when `--peers` is omitted. |
+| `KIMI_FAST_PACK_DIR` | Auto-discover | Searches for rank shards in the model directory and its sibling `kimi-pack-v6`. Set to `off`, `none`, or `0` to disable packed loading. |
+| `KIMI_FAST_DSPARK` | Unset | Supplies the drafter weights path. The frontend also sets it from `--draft`. |
+| `KIMI_FAST_LOAD_THREADS` | 8 | Sets the number of parallel safetensors loader threads (1–16). |
+| `KIMI_FAST_LAYERS` | 93 | Limits the number of target layers for partial-model runs. |
+| `KIMI_SERVE_SINGLE_STREAM` | Off | Set to `1` to force the frontend to use single-stream execution. |
+| `KIMI_FAST_NVME_CACHE_DIR` | Unset (disabled) | Sets the per-node directory for persistent prefix blocks. |
+| `KIMI_FAST_NVME_CACHE_MAX_GIB` | 200 GiB | Sets the per-node disk budget for prefix blocks. |
+| `KIMI_FAST_NVME_MIN_FREE_GIB` | 150 GiB | Sets the minimum free disk space the cache should leave on each node. |
+| `KIMI_FAST_NVME_TTL_HOURS` | 72 hours | Sets the idle lifetime of cached blocks. |
+| `KIMI_FAST_NVME_MAX_AGE_DAYS` | 30 days | Sets the maximum retention age of cached blocks. |
+| `KIMI_FAST_NODE_RAM_CEILING_GIB` | 116 GiB | Sets the engine's per-node memory planning ceiling, with a 16 GiB minimum. |
+| `KIMI_FAST_MAX_CONCURRENCY` | 16 | Limits the number of concurrent sequences (1–16). |
+| `KIMI_FAST_KV_POOL_TOKENS` | Auto | Sets KV pool capacity in tokens (2,048–4,194,304). Sharded sizing takes the larger of the requested context and 2,097,152. Replicated sizing uses 131,072 for models with at least 64 layers and a requested context of at least 262,144, otherwise the larger of the context and 4,096. |
+| `KIMI_FAST_SHARDED_KV` | Auto | Enables sharding on six non-loopback ranks when the requested context or explicit pool reaches 65,536 tokens. Use `0` for replication or `1` to request sharding on a non-loopback multi-rank mesh. |
+| `KIMI_FAST_KDA_SLOTS` | 0 (auto) | Overrides the scheduler's KDA state slot count. Automatic sizing uses layer count and concurrency. |
+| `KIMI_FAST_PF_V7_CHUNK_M` | 4,096 rows, or 1,536 when a sharded pool exceeds 2,097,152 tokens | Sets the prefill chunk size and workspace capacity (256–4,096 rows). |
+| `KIMI_FAST_TEMPERATURE` | 0 | Sets the engine sampling temperature. Zero selects greedy decoding. |
+| `KIMI_FAST_SEED` | 42 | Sets the engine's default Philox sampling seed. |
+| `KIMI_FAST_SPEC_BUDGET` | 12 | Sets the speculative tree node ceiling (1–16). C=1 chooses among 4, 6, 8, 10 and 12 rows using draft confidence. Above six rows, each additional two-row bucket must improve estimated accepted tokens per millisecond. The frontend also sets it from `--tree-budget`. |
+| `KIMI_FAST_SPEC_WIDTH` | 4 | Sets the maximum draft tree branching width (1–8). |
+| `KIMI_FAST_SPEC_DEPTH` | 7 | Sets the maximum draft tree depth (1–7). |
+| `KIMI_FAST_SAM` | On | Enables the suffix automaton for prompt n-gram speculation. Set to `0` to disable it. |
+| `KIMI_FAST_SAM_BYPASS` | On | Allows an exact suffix-automaton copy match to bypass the drafter. |
+| `KIMI_FAST_BATCH_SPEC` | On | Enables DSpark speculation for eligible concurrent sequences. Each eligible stream gets one draft row when the budget permits. Surplus rows must beat the estimated step rate, accounting for experts shared with the current batch’s roots and awarded rows. Exception: at C=2, surplus rows fill to ten total rows without the rate check when the row budget and per-stream row caps permit. |
+| `KIMI_FAST_PREFILL_V7` | On in v7 builds | Set to `0` to use the earlier prefill path. |
+| `KIMI_COMM_V5_PREFILL_PEER_MB` | 4 MiB | Sets the default per-peer prefill transport buffer size (4–16 MiB). |
+| `KIMI_COMM_V5_PROXY_RT` | On | Allows the communication proxy to request elevated scheduling priority. |
+| `KIMI_FAST_BATCH_DIGEST_INTERVAL` | 64 steps | Sets the interval between cross-rank batch plan checks. Zero disables them. |
+| `KIMI_FAST_PROFILE` | Off | Enables GPU event timing for decode stages. |
+| `KIMI_FAST_TIMING` | Off | Prints engine configuration and step timing information. |
+| `KIMI_FAST_V8_PROFILE` | Off | Enables profiling for the batched forward pass. |
+| `KIMI_FAST_PREFILL_PROFILE` | Off | Prints rank-zero v7 prefill stage timings. Use `1` for the first chunk or `2` or `all` for every chunk. |
+| `KIMI_COMM_V5_TRACE` | Off | Records per-collective transport latency for trace summaries. |
+| `KIMI_FAST_DEBUG_BCAST_TREE` | Off | Broadcasts rank zero's draft tree to diagnose cross-rank divergence. |
+
+The test harnesses also accept three optional paths. `KIMI_FAST_MODEL` selects benchmark model weights, `KIMI_DSPARK_DIR` selects drafter weights for the speculation test, and `KIMI_MODEL_DIR` selects weights for the kernel test.
 
 ## 5. Health Check & Benchmarking (`knapcio/speedbench`)
 
@@ -127,6 +211,7 @@ Run the `python3 -m speedbench` commands below from a checkout of [`knapcio/spee
 
 ```bash
 curl -s http://127.0.0.1:8199/health
+curl -s "http://127.0.0.1:8199/health_generate?timeout_ms=10000"
 curl -s http://127.0.0.1:8199/v1/models
 curl -s http://127.0.0.1:8199/metrics
 
@@ -137,9 +222,16 @@ python3 -m speedbench run --url http://127.0.0.1:8199 --mode quick --metrics --q
 # (for publishable interleaved A/B verdicts, pass two --arm A=URL --arm B=URL flags and run `compare`):
 python3 -m speedbench run --url http://127.0.0.1:8199 --mode full --metrics
 
-# Multi-concurrency continuous batching load test (c=1,2,4,8):
-python3 -m speedbench load --url http://127.0.0.1:8199 --conc 1,2,4,8 --metrics
+# Multi-concurrency continuous batching load test (c=1,2,4,8,16):
+python3 -m speedbench load --url http://127.0.0.1:8199 --conc 1,2,4,8,16 --metrics
 
 # Long-context cold & prefix-cached evaluation (4K -> 128K):
-python3 -m speedbench longctx --url http://127.0.0.1:8199 --contexts 4k,8k,16k,32k,64k,128k --metrics
+python3 -m speedbench longctx --url http://127.0.0.1:8199 --contexts 4k,8k,16k,32k,64k,128k --reps 1 --metrics
 ```
+
+`/health` only reports whether the engine handle is initialized and not latched unhealthy. `/health_generate` is an end-to-end liveness probe: it submits a real 1-token greedy generation (`max_tokens=1`, `temperature=0`) through the same scheduler/engine path as normal requests and returns `200 {"status":"ok","elapsed_ms":...,"timeout_ms":...,"generated_tokens":...}` when it completes within `timeout_ms` (default `10000`, clamped to `100..=120000`; a non-integer value returns `400`). It returns `503 {"status":"unhealthy","error":...,"elapsed_ms":...,"timeout_ms":...}` when the engine is latched unhealthy, the generation reports an error, or it does not finish in time (for example a hung rank or stalled collective).
+
+- Probes bypass the HTTP in-flight cap, are not counted in `/metrics` request/token counters, and never block `/health`.
+- At most `4` probes exist at once. A probe beyond that limit is rejected immediately with `503` (`"too many health probes in flight"`) instead of waiting, so probes cannot tie up HTTP connections.
+- In continuous-batching mode a probe is admitted ahead of queued regular requests, but at most `2` probes are admitted in a row while a regular request is waiting; the next free slot then goes to that request, so probes cannot starve real traffic. A probe still needs a free sequence slot: if all slots stay busy with long generations for longer than `timeout_ms`, it reports `503`. In single-stream mode the probe waits for the engine like any other request. Size `timeout_ms` for the expected worst-case wait under load.
+- On timeout the probe is cancelled and the HTTP request returns `503` right away, but the probe keeps its slot in the `4`-probe limit until the engine actually drops it. In batched mode, the scheduler releases the slot after its next cancellation sweep has released the probe's sequence. In single-stream mode, the slot is released when the native generation call returns. If the engine is stuck inside a native call (for example a hung collective), timed-out probes stay counted, so later probes get an immediate `503` and probes cannot pile up behind the stall. Sequence slots are never leaked: they are released as soon as the scheduler regains control.

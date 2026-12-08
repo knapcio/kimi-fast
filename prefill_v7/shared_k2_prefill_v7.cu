@@ -405,6 +405,12 @@ void shared_k2_fc1_up_situ_kernel(
 
 // Stage 3: bm=64 Double-Buffered K2=4 Down GEMM -> WHT128 * down_sv -> out_f32[M, 7168]
 // Grid: (56, batch_tiles), Block: 256 threads (40 KB static SMEM -> 2 CTAs/SM!)
+// kFold selects the epilogue: SHK2_STORE writes p = y * down_sv (unchanged TP6 path); SHK2_FOLD_FIRST writes
+// 0.f + p and SHK2_FOLD_ACC writes out + p, so calling shards 0..5 in order reproduces the comm_v5 owner
+// reduce (((((0 + p0) + p1) + p2) + p3) + p4) + p5 bit for bit (_rn intrinsics forbid FMA contraction).
+enum : uint32_t { SHK2_STORE = 0u, SHK2_FOLD_FIRST = 1u, SHK2_FOLD_ACC = 2u };
+
+template <uint32_t kFold>
 __global__ __launch_bounds__(256, 2)
 void shared_k2_down_kernel(
     const uint32_t* __restrict__ down_btab,
@@ -494,7 +500,16 @@ void shared_k2_down_kernel(
             float yv[4] = { yf.x, yf.y, yf.z, yf.w };
             kimi::wht128(yv, kimi::INV_SQRT128);
             float* dst = out_f32 + uint64_t(t_row0 + r) * KIMI_HIDDEN + base;
-            *reinterpret_cast<float4*>(dst) = make_float4(yv[0] * s0, yv[1] * s1, yv[2] * s2, yv[3] * s3);
+            if constexpr (kFold == SHK2_STORE) {
+                *reinterpret_cast<float4*>(dst) = make_float4(yv[0] * s0, yv[1] * s1, yv[2] * s2, yv[3] * s3);
+            } else {
+                const float4 acc = (kFold == SHK2_FOLD_FIRST) ? make_float4(0.0f, 0.0f, 0.0f, 0.0f)
+                                                              : *reinterpret_cast<const float4*>(dst);
+                *reinterpret_cast<float4*>(dst) = make_float4(__fadd_rn(acc.x, __fmul_rn(yv[0], s0)),
+                                                              __fadd_rn(acc.y, __fmul_rn(yv[1], s1)),
+                                                              __fadd_rn(acc.z, __fmul_rn(yv[2], s2)),
+                                                              __fadd_rn(acc.w, __fmul_rn(yv[3], s3)));
+            }
         }
     }
 }
@@ -510,8 +525,9 @@ struct alignas(128) RouterFused160Smem {
     __nv_bfloat16 b[3][160][64];  // 61,440 B
 };  // Total = 86,016 B (epilogue uses 40,960 B <= 86,016 B!)
 
-__global__ __launch_bounds__(256, 1)
-void router_fused_64x160_kernel(
+// One 64-row tile of one router shard; shared by the single-shard and the multi-shard (replicated) kernels
+// so every shard's candidates are computed by the identical instruction sequence.
+__device__ __forceinline__ void router_fused_64x160_body(
     const __nv_bfloat16* __restrict__ x,        // [M, 7168]
     const __nv_bfloat16* __restrict__ w_router, // [E, 7168]
     const float* __restrict__ bias,             // [E]
@@ -657,6 +673,32 @@ void router_fused_64x160_kernel(
             }
         }
     }
+}
+
+__global__ __launch_bounds__(256, 1)
+void router_fused_64x160_kernel(
+    const __nv_bfloat16* __restrict__ x,
+    const __nv_bfloat16* __restrict__ w_router,
+    const float* __restrict__ bias,
+    uint32_t router_offset,
+    uint32_t E,
+    kimi::RouterCand* __restrict__ out_cands,
+    uint32_t M)
+{
+    router_fused_64x160_body(x, w_router, bias, router_offset, E, out_cands, M);
+}
+
+// Replicated router: blockIdx.y selects the TP shard; shard s writes out_cands[s, M, 16].
+__global__ __launch_bounds__(256, 1)
+void router_fused_64x160_multi_kernel(
+    const __nv_bfloat16* __restrict__ x,
+    const RouterShardsV7 shards,
+    kimi::RouterCand* __restrict__ out_cands,
+    uint32_t M)
+{
+    const uint32_t s = blockIdx.y;
+    router_fused_64x160_body(x, shards.w[s], shards.bias[s], shards.offset[s], shards.count[s],
+                             out_cands + uint64_t(s) * M * KIMI_TOP_K, M);
 }
 
 struct alignas(128) RouterTcSmem {
@@ -978,13 +1020,15 @@ static constexpr uint32_t SU_WORDS_PER_BLK = 1024u;
 __global__ __launch_bounds__(256, 4)
 void su_mark_bitmap_kernel(
     const uint32_t* __restrict__ topk_pos,
-    uint32_t total_entries,
+    uint64_t total_entries,
     uint32_t kv_len,
     uint32_t* __restrict__ word_bitmap)
 {
-    uint32_t idx = blockIdx.x * 256u + threadIdx.x;
-    uint32_t stride = gridDim.x * 256u;
-    for (uint32_t i = idx; i < total_entries; i += stride) {
+    // 64-bit index/stride: M_slab * keep_k can reach or exceed 2^32 entries,
+    // and a 32-bit `i += stride` would wrap and revisit entries.
+    const uint64_t idx = uint64_t(blockIdx.x) * blockDim.x + threadIdx.x;
+    const uint64_t stride = uint64_t(gridDim.x) * blockDim.x;
+    for (uint64_t i = idx; i < total_entries; i += stride) {
         uint32_t pos = topk_pos[i];
         if (pos < kv_len) {
             atomicOr(&word_bitmap[pos >> 5u], 1u << (pos & 31u));
@@ -1132,7 +1176,9 @@ void su_build_query_mask_kernel(
 
 }  // namespace
 
-bool launch_shared_k2_prefill_v7(
+namespace {
+
+bool launch_shared_k2_impl(
     const __nv_bfloat16* x_ffn,
     const uint8_t* gate_k2,
     const uint8_t* up_k2,
@@ -1140,6 +1186,7 @@ bool launch_shared_k2_prefill_v7(
     const __half* scales_f16,
     float* out_f32,
     uint32_t M,
+    uint32_t fold_mode,
     SharedK2PrefillScratch& sc,
     cudaStream_t stream)
 {
@@ -1168,14 +1215,7 @@ bool launch_shared_k2_prefill_v7(
 
     // Keep per-slab working set inside GB10 24 MiB L2 so xpre_gate, xpre_up, gate_raw, and down_btab stay L2-resident
     // (12 tiles = 768 rows = 96 CTAs = 1 exact 2-CTA/SM wave on 48 SMs; 8 tiles = 512 rows -> 14 MiB total xpre).
-    static const uint32_t slab_tiles = []() -> uint32_t {
-        const char* s = std::getenv("KIMI_PF_SHK2_SLAB_TILES");
-        if (s && s[0]) {
-            long v = std::atol(s);
-            if (v >= 1 && v <= long(SHK2_BATCH_TILES)) return static_cast<uint32_t>(v);
-        }
-        return 12u;
-    }();
+    constexpr uint32_t slab_tiles = 12u;
     const uint32_t slab_rows = slab_tiles * SHK2_BM;
     for (uint32_t r0 = 0u; r0 < M; r0 += slab_rows) {
         uint32_t rem = M - r0;
@@ -1188,10 +1228,51 @@ bool launch_shared_k2_prefill_v7(
             sc.xpre_gate, g_ptr, s_ptr, r0, M, b_tiles, sc.gate_raw);
         shared_k2_fc1_up_situ_kernel<<<dim3(SHK2_OUT_BLKS, b_tiles), 256, 0, stream>>>(
             sc.xpre_up, sc.gate_raw, u_ptr, s_ptr, r0, M, b_tiles, sc.down_btab);
-        shared_k2_down_kernel<<<dim3(SHK2_IN_BLKS, b_tiles), 256, 0, stream>>>(
-            sc.down_btab, d_ptr, s_ptr, r0, M, b_tiles, out_f32);
+        const dim3 dn_grid(SHK2_IN_BLKS, b_tiles);
+        if (fold_mode == SHK2_FOLD_FIRST) {
+            shared_k2_down_kernel<SHK2_FOLD_FIRST><<<dn_grid, 256, 0, stream>>>(
+                sc.down_btab, d_ptr, s_ptr, r0, M, b_tiles, out_f32);
+        } else if (fold_mode == SHK2_FOLD_ACC) {
+            shared_k2_down_kernel<SHK2_FOLD_ACC><<<dn_grid, 256, 0, stream>>>(
+                sc.down_btab, d_ptr, s_ptr, r0, M, b_tiles, out_f32);
+        } else {
+            shared_k2_down_kernel<SHK2_STORE><<<dn_grid, 256, 0, stream>>>(
+                sc.down_btab, d_ptr, s_ptr, r0, M, b_tiles, out_f32);
+        }
     }
     return cudaGetLastError() == cudaSuccess;
+}
+
+}  // namespace
+
+bool launch_shared_k2_prefill_v7(
+    const __nv_bfloat16* x_ffn,
+    const uint8_t* gate_k2,
+    const uint8_t* up_k2,
+    const uint8_t* down_k2,
+    const __half* scales_f16,
+    float* out_f32,
+    uint32_t M,
+    SharedK2PrefillScratch& sc,
+    cudaStream_t stream)
+{
+    return launch_shared_k2_impl(x_ffn, gate_k2, up_k2, down_k2, scales_f16, out_f32, M, SHK2_STORE, sc, stream);
+}
+
+bool launch_shared_k2_prefill_v7_fold(
+    const __nv_bfloat16* x_ffn,
+    const uint8_t* gate_k2,
+    const uint8_t* up_k2,
+    const uint8_t* down_k2,
+    const __half* scales_f16,
+    float* acc_f32,
+    uint32_t M,
+    bool first_shard,
+    SharedK2PrefillScratch& sc,
+    cudaStream_t stream)
+{
+    return launch_shared_k2_impl(x_ffn, gate_k2, up_k2, down_k2, scales_f16, acc_f32, M,
+                                 first_shard ? SHK2_FOLD_FIRST : SHK2_FOLD_ACC, sc, stream);
 }
 
 bool launch_router_bf16_tc_prefill_v7(
@@ -1251,6 +1332,45 @@ bool launch_router_bf16_tc_local_prefill_v7(
     router_bf16_tc_gemm_kernel<<<grid_g, 128, 0, stream>>>(x, w_router, d_logits_scratch, M, router_count);
     router_topk16_local_v7_kernel<<<M, 256, 0, stream>>>(
         d_logits_scratch, bias, router_offset, router_count, out_cands, M);
+    return cudaGetLastError() == cudaSuccess;
+}
+
+bool launch_router_bf16_tc_local_multi_prefill_v7(
+    const __nv_bfloat16* x,
+    const RouterShardsV7& shards,
+    uint32_t n_shards,
+    kimi::RouterCand* out_cands,
+    float* d_logits_scratch,
+    uint32_t M,
+    cudaStream_t stream)
+{
+    if (M == 0u || n_shards == 0u || n_shards > KIMI_TP_RANKS || !x || !out_cands || !d_logits_scratch) {
+        return false;
+    }
+    bool fused = true;
+    for (uint32_t s = 0u; s < n_shards; s++) {
+        if (!shards.w[s] || !shards.bias[s] || shards.count[s] == 0u || shards.count[s] > 256u) return false;
+        fused = fused && shards.count[s] <= 160u;
+    }
+    // Same kernel family as launch_router_bf16_tc_local_prefill_v7 picks for every shard (fused iff E <= 160
+    // and the opt-in succeeds), so the candidates match the per-rank TP6 router bit for bit.
+    fused = fused &&
+            ensure_router_smem_optin(reinterpret_cast<const void*>(router_fused_64x160_kernel),
+                                     sizeof(RouterFused160Smem)) &&
+            ensure_router_smem_optin(reinterpret_cast<const void*>(router_fused_64x160_multi_kernel),
+                                     sizeof(RouterFused160Smem));
+    if (!fused) {
+        for (uint32_t s = 0u; s < n_shards; s++) {
+            if (!launch_router_bf16_tc_local_prefill_v7(x, shards.w[s], shards.bias[s], shards.offset[s],
+                                                        shards.count[s], out_cands + uint64_t(s) * M * KIMI_TOP_K,
+                                                        d_logits_scratch, M, stream)) {
+                return false;
+            }
+        }
+        return true;
+    }
+    router_fused_64x160_multi_kernel<<<dim3((M + 63u) / 64u, n_shards), 256, sizeof(RouterFused160Smem), stream>>>(
+        x, shards, out_cands, M);
     return cudaGetLastError() == cudaSuccess;
 }
 
@@ -1322,8 +1442,8 @@ bool launch_build_mla_sparse_union_v7(
         return false;
     }
 
-    uint32_t total_entries = M_slab * keep_k;
-    uint32_t grid_mark = std::min<uint32_t>(512u, (total_entries + 255u) / 256u);
+    const uint64_t total_entries = uint64_t(M_slab) * keep_k;
+    const uint32_t grid_mark = uint32_t(std::min<uint64_t>(512u, (total_entries + 255u) / 256u));
     su_mark_bitmap_kernel<<<grid_mark, 256, 0, stream>>>(d_topk_pos, total_entries, kv_len, sc.d_word_bitmap);
     su_block_popcnt_kernel<<<num_blocks, 256, 0, stream>>>(sc.d_word_bitmap, num_words, sc.d_block_counts);
     su_scan_blocks_kernel<<<1, 256, 0, stream>>>(sc.d_block_counts, num_blocks, sc.d_block_offsets, sc.d_num_active);

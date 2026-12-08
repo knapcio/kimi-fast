@@ -189,6 +189,25 @@ __device__ __forceinline__ void mma_mxfp8_m16n8k32(float d[4], uint32_t a0, uint
           "r"(sfb), "h"(uint16_t(0)), "h"(uint16_t(0)));
 }
 
+// E4M3 activations (A) x E2M1 weights (B) with UE8M0 block-32 scales (opt-in --turbo W4A8 path).
+// B registers hold one E2M1 value per byte in bits [5:2] (verified on GB10 silicon).
+__device__ __forceinline__ void mma_a8w4_m16n8k32(float d[4], uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3,
+                                                  uint32_t b0, uint32_t b1, uint32_t sfa, uint32_t sfb) {
+    asm volatile(
+        "mma.sync.aligned.kind::mxf8f6f4.block_scale.scale_vec::1X.m16n8k32.row.col.f32.e4m3.e2m1.f32.ue8m0 "
+        "{%0,%1,%2,%3},{%4,%5,%6,%7},{%8,%9},{%0,%1,%2,%3},{%10},{%11,%12},{%13},{%14,%15};"
+        : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
+        : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1),
+          "r"(sfa), "h"(uint16_t(0)), "h"(uint16_t(0)),
+          "r"(sfb), "h"(uint16_t(0)), "h"(uint16_t(0)));
+}
+
+// Expands one packed W4 word (8 E2M1 nibbles, see include/kimi_turbo.cuh) into the two m16n8k32 B registers.
+__device__ __forceinline__ void w4_word_to_b(uint32_t q, uint32_t& b0, uint32_t& b1) {
+    b0 = (q & 0x0F0F0F0Fu) << 2u;
+    b1 = (q >> 2u) & 0x3C3C3C3Cu;
+}
+
 // ============================================================================
 // Exact BOOK_PMUL1X_F16 Trellis Decode & Register-Only WHT128 (exlr8-trellis-v4)
 // ============================================================================
@@ -255,6 +274,46 @@ __device__ __forceinline__ void wht128(float v[4], float scale) {
     }
 #pragma unroll
     for (uint32_t i = 0u; i < 4u; i++) v[i] *= scale;
+}
+
+// Flip v[j] by the per-column sign bit of a 112-word MoeV7SignMeta mask for 128-column block `blk`
+// (lane l = columns 4l..4l+3). Exact (sign-bit XOR only).
+__device__ __forceinline__ void apply_sign_mask128(float v[4], const uint32_t* __restrict__ sign_mask, uint32_t blk) {
+    const uint32_t lane = threadIdx.x & 31u;
+    const uint32_t sb   = (sign_mask[(blk << 2u) + (lane >> 3u)] >> ((lane & 7u) << 2u)) & 0xFu;
+#pragma unroll
+    for (uint32_t j = 0u; j < 4u; j++) v[j] = __uint_as_float(__float_as_uint(v[j]) ^ (((sb >> j) & 1u) << 31u));
+}
+
+// Post-WHT finalize of one 128-column block: v <- signs.out * WHT128(v) / sqrt(128). Whole warp converged.
+__device__ __forceinline__ void postwht_signs128(float v[4], const uint32_t* __restrict__ sign_mask, uint32_t blk) {
+    wht128(v, INV_SQRT128);
+    apply_sign_mask128(v, sign_mask, blk);
+}
+
+// Q14.17 MoE Down accumulator -> FP32 for one 128-column output block `ob` (one warp, lane l = columns 4l..4l+3).
+// sign_mask == nullptr: plain int -> float * 2^-17 (baseline Down fallback). Otherwise WHT128 * 1/sqrt(128) and the
+// per-column output sign flip; an all-zero block stays +0.0f. Every MoE Down finalizer calls this one function, so
+// in-place, staging and test paths are bit-identical. The whole warp must be converged.
+__device__ __forceinline__ float4 finalize_down_q14(int4 q, const uint32_t* __restrict__ sign_mask, uint32_t ob) {
+    constexpr float kInvQ14_17 = 1.0f / 131072.0f;  // 2^-17, exact
+    float v[4] = {__int2float_rn(q.x) * kInvQ14_17, __int2float_rn(q.y) * kInvQ14_17,
+                  __int2float_rn(q.z) * kInvQ14_17, __int2float_rn(q.w) * kInvQ14_17};
+    if (sign_mask != nullptr) {
+        if (__all_sync(0xFFFFFFFFu, (q.x | q.y | q.z | q.w) == 0)) return make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+        postwht_signs128(v, sign_mask, ob);
+    }
+    return make_float4(v[0], v[1], v[2], v[3]);
+}
+
+// Drop one 128 B global line from L2 without writeback (PTX discard.global.L2, sm_80+). The line's contents
+// become indeterminate, so call it only on dead scratch whose next access is a full overwrite.
+__device__ __forceinline__ void discard_l2_line(const void* line_128b_aligned) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    asm volatile("discard.global.L2 [%0], 128;" :: "l"(line_128b_aligned) : "memory");
+#else
+    (void)line_128b_aligned;
+#endif
 }
 
 // Exact Kimi-K3.1-Pro SiTU join (beta=4.0, lin_beta=25.0)

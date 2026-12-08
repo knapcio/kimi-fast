@@ -3,6 +3,7 @@
 #include "kimi_comm_v5.h"
 #include "comm_decode_v5.cuh"
 #include "comm_ptx_v5.cuh"
+#include "../include/kimi_ptx.cuh"
 #include <cuda_fp8.h>
 #include <math.h>
 
@@ -15,18 +16,6 @@ static constexpr uint32_t DEC_SLOT_WAITING = 3u;
 static constexpr uint32_t DEC_SLOT_STAGING = 4u;
 
 static constexpr uint32_t DEC_MODE_BITONIC_ROUTER = 1u << 0u;
-
-static inline bool dec_env_flag(const char* name, bool def_val) {
-    const char* v = std::getenv(name);
-    if (!v || !v[0]) return def_val;
-    return std::atoi(v) != 0;
-}
-
-static inline int dec_env_int(const char* name, int def_val) {
-    const char* v = std::getenv(name);
-    if (!v || !v[0]) return def_val;
-    return std::atoi(v);
-}
 
 __device__ __forceinline__ uint32_t* ptr_fused_valid(const CommV5DevMem& m, uint32_t slot) {
     return m.gpu_ctl ? &m.gpu_ctl->fused_valid[slot] : &m.ctl->split_pending_valid[slot];
@@ -2355,6 +2344,7 @@ void ar_f32_routed_norm_quant_fused_kernel(
     CommV5DevMem mem,
     const float* __restrict__ moe_partials,   // [rows, 16, 3584] FP32
     const uint32_t* __restrict__ topk_ids,    // optional [rows, 16] validity guard (< 896)
+    const uint32_t* __restrict__ postwht_sign_mask, // optional [112] signs.out: partials are pre-WHT
     const __nv_bfloat16* __restrict__ norm_w, // [3584] BF16
     uint8_t* __restrict__ out_q,              // [rows, 3584] E4M3
     uint8_t* __restrict__ out_s,              // [rows, 112] UE8M0
@@ -2460,7 +2450,8 @@ void ar_f32_routed_norm_quant_fused_kernel(
     uint8_t* dst            = decode_send_ptr(mem, slot, wait_seq);
     float4* dst4_base       = reinterpret_cast<float4*>(dst);
 
-    // Stage phase: reduce moe_partials[row, k=0..15, col] in strict k=0..15 FP32 order directly into decode_send
+    // Stage phase: reduce moe_partials[row, k=0..15, col] in strict k=0..15 FP32 order directly into decode_send.
+    // Post-WHT partials: each warp owns one whole 128-column block per c4 iteration (warp-uniform trip count).
     for (uint32_t row = blockIdx.x; row < rows; row += gridDim.x) {
         float4* dst_row4 = dst4_base + uint64_t(row) * ROUTED_W4;
         if (row < act_rows) {
@@ -2478,6 +2469,11 @@ void ar_f32_routed_norm_quant_fused_kernel(
                         float4 v = part_row4[uint64_t(k) * ROUTED_W4 + c4];
                         acc.x += v.x; acc.y += v.y; acc.z += v.z; acc.w += v.w;
                     }
+                }
+                if (postwht_sign_mask != nullptr) {
+                    float pv[4] = {acc.x, acc.y, acc.z, acc.w};
+                    kimi::postwht_signs128(pv, postwht_sign_mask, c4 >> 5u);
+                    acc = make_float4(pv[0], pv[1], pv[2], pv[3]);
                 }
                 dst_row4[c4] = acc;
             }
@@ -2649,14 +2645,9 @@ static inline void check_launch_cuda_err(const CommV5DevMem* mem, cudaError_t pr
     }
 }
 
-// Cap spin-waiting decode CTAs across ALL valid decode sizes (<= 704 KiB), eliminating the
-// >256 KiB M=8/M=16 48-CTA cliff while letting live A/B test 1..8 CTAs via KIMI_COMM_V5_DECODE_CTAS.
+// Cap spin-waiting CTAs across all valid decode sizes.
 static inline uint32_t decode_cta_cap(const CommV5DevMem* mem) {
-    int env_ctas     = kimi_comm_v5::dec_env_int("KIMI_COMM_V5_DECODE_CTAS", 0);
-    uint32_t def_cap = (mem->gpu_ctl != nullptr) ? 4u : 8u;
-    uint32_t cap     = (env_ctas > 0)
-        ? static_cast<uint32_t>((env_ctas < 1) ? 1 : ((env_ctas > 8) ? 8 : env_ctas))
-        : def_cap;
+    uint32_t cap = mem->gpu_ctl ? 4u : 8u;
     if (mem->max_wait_ctas > 0u && cap > mem->max_wait_ctas) cap = mem->max_wait_ctas;
     return cap;
 }
@@ -2806,20 +2797,12 @@ void kimi_comm_v5_allgather_down_router_wait(
         return;
     }
     uint32_t cap  = decode_cta_cap(mem);
-    const bool dr_fast = kimi_comm_v5::dec_env_flag("KIMI_COMM_V5_DR_FAST", true);
     uint32_t grid = (rows > cap) ? cap : rows;
-    uint32_t mode_flags = kimi_comm_v5::dec_env_flag("KIMI_COMM_V5_BITONIC_ROUTER", true)
-        ? kimi_comm_v5::DEC_MODE_BITONIC_ROUTER : 0u;
+    constexpr uint32_t mode_flags = kimi_comm_v5::DEC_MODE_BITONIC_ROUTER;
     cudaError_t pre = cudaPeekAtLastError();
-    if (dr_fast) {
-        kimi_comm_v5::allgather_down_router_wait_kernel<true><<<grid, 256, 0, stream>>>(
-            *mem, *desc, out_down_bf16, out_router_biased_opt, out_router_sig_opt, out_router_gates_opt,
-            out_router_ids, rows, slot, mode_flags);
-    } else {
-        kimi_comm_v5::allgather_down_router_wait_kernel<false><<<grid, 256, 0, stream>>>(
-            *mem, *desc, out_down_bf16, out_router_biased_opt, out_router_sig_opt, out_router_gates_opt,
-            out_router_ids, rows, slot, mode_flags);
-    }
+    kimi_comm_v5::allgather_down_router_wait_kernel<true><<<grid, 256, 0, stream>>>(
+        *mem, *desc, out_down_bf16, out_router_biased_opt, out_router_sig_opt, out_router_gates_opt,
+        out_router_ids, rows, slot, mode_flags);
     check_launch_cuda_err(mem, pre);
 }
 
@@ -2890,6 +2873,26 @@ void kimi_comm_v5_ar_f32_routed_norm_quant_fused(
     uint32_t l2_prefetch_bytes,
     cudaStream_t stream)
 {
+    kimi_comm_v5_ar_f32_routed_norm_quant_fused_postwht(
+        mem, moe_partials, topk_ids, nullptr, norm_w, out_q, out_s, rows, d_active_rows, slot,
+        l2_prefetch_ptr, l2_prefetch_bytes, stream);
+}
+
+void kimi_comm_v5_ar_f32_routed_norm_quant_fused_postwht(
+    const CommV5DevMem* mem,
+    const float* moe_partials,
+    const uint32_t* topk_ids,
+    const uint32_t* postwht_sign_mask,
+    const comm_v5_bf16_t* norm_w,
+    uint8_t* out_q,
+    uint8_t* out_s,
+    uint32_t rows,
+    const uint32_t* d_active_rows,
+    uint32_t slot,
+    const void* l2_prefetch_ptr,
+    uint32_t l2_prefetch_bytes,
+    cudaStream_t stream)
+{
     if (!mem || !mem->ctl) return;
     if (!moe_partials || !norm_w || !out_q || !out_s ||
         rows == 0u || rows > 16u || slot >= COMM_V5_DECODE_SLOTS) {
@@ -2900,7 +2903,7 @@ void kimi_comm_v5_ar_f32_routed_norm_quant_fused(
     uint32_t grid = (rows > cap) ? cap : rows;
     cudaError_t pre = cudaPeekAtLastError();
     kimi_comm_v5::ar_f32_routed_norm_quant_fused_kernel<<<grid, 256, 0, stream>>>(
-        *mem, moe_partials, topk_ids, norm_w, out_q, out_s,
+        *mem, moe_partials, topk_ids, postwht_sign_mask, norm_w, out_q, out_s,
         rows, d_active_rows, slot,
         static_cast<const uint8_t*>(l2_prefetch_ptr), l2_prefetch_bytes);
     check_launch_cuda_err(mem, pre);
@@ -2922,10 +2925,9 @@ static void launch_ar_f32_fused_impl(
         kimi_comm_v5::host_record_err(mem, COMM_V5_ERR_INVALID_ARG);
         return;
     }
-    int split_sh = kimi_comm_v5::dec_env_int("KIMI_COMM_V5_DECODE_SPLIT_SHARED", default_split_sh);
     bool ms_owner = (slot == COMM_V5_SLOT_MOE_SHARED_AR) && (mem->ranks == 6u) &&
                     ((num_elems % 10752u) == 0u) && ((num_elems / 10752u) <= 16u) &&
-                    ((mem->loopback_mode == 0u && split_sh != 0) || split_sh == 2);
+                    (mem->loopback_mode == 0u && default_split_sh != 0);
     uint64_t tiles = (uint64_t(num_elems) + 1023ull) / 1024ull;
     uint32_t cap   = decode_cta_cap(mem);
     uint32_t grid  = (tiles < 1ull) ? 1u : ((tiles > uint64_t(cap)) ? cap : static_cast<uint32_t>(tiles));
@@ -3058,36 +3060,18 @@ void kimi_comm_v5_down_router_ag_fused_pf(
     meta.my_row_b   = my_row_b;
     meta.max_row_b  = max_row_b;
 
-    const bool dr_fast = kimi_comm_v5::dec_env_flag("KIMI_COMM_V5_DR_FAST", true);
     uint32_t cap = decode_cta_cap(mem);
     // Match rows up to 6 CTAs for balanced 1-wave M=6 bitonic unpack (0 pre-doorbell barrier via CTA-0 staging!)
-    uint32_t dr_cap;
-    if (dr_fast) {
-        // Protect c_dr from KIMI_COMM_V5_DECODE_CTAS=4 throttling M=5..6 into 2-row waves!
-        dr_cap = (cap < 6u) ? 6u : cap;
-        if (mem->max_wait_ctas > 0u && dr_cap > mem->max_wait_ctas) dr_cap = mem->max_wait_ctas;
-    } else {
-        int env_ctas = kimi_comm_v5::dec_env_int("KIMI_COMM_V5_DECODE_CTAS", 0);
-        dr_cap = (env_ctas == 0 && cap < 6u && (mem->max_wait_ctas == 0u || mem->max_wait_ctas >= 6u))
-            ? 6u : cap;
-    }
+    uint32_t dr_cap = (cap < 6u) ? 6u : cap;
+    if (mem->max_wait_ctas > 0u && dr_cap > mem->max_wait_ctas) dr_cap = mem->max_wait_ctas;
     uint32_t grid = (rows > dr_cap) ? dr_cap : rows;
-    uint32_t mode_flags = kimi_comm_v5::dec_env_flag("KIMI_COMM_V5_BITONIC_ROUTER", true)
-        ? kimi_comm_v5::DEC_MODE_BITONIC_ROUTER : 0u;
+    constexpr uint32_t mode_flags = kimi_comm_v5::DEC_MODE_BITONIC_ROUTER;
     cudaError_t pre = cudaPeekAtLastError();
-    if (dr_fast) {
-        kimi_comm_v5::down_router_ag_fused_kernel<true><<<grid, 256, 0, stream>>>(
-            *mem, *desc, meta, local_down_bf16, local_cands, out_down_bf16,
-            out_router_biased_opt, out_router_sig_opt, out_router_gates_opt,
-            out_router_ids, rows, slot, mode_flags,
-            static_cast<const uint8_t*>(l2_prefetch_ptr), l2_prefetch_bytes);
-    } else {
-        kimi_comm_v5::down_router_ag_fused_kernel<false><<<grid, 256, 0, stream>>>(
-            *mem, *desc, meta, local_down_bf16, local_cands, out_down_bf16,
-            out_router_biased_opt, out_router_sig_opt, out_router_gates_opt,
-            out_router_ids, rows, slot, mode_flags,
-            static_cast<const uint8_t*>(l2_prefetch_ptr), l2_prefetch_bytes);
-    }
+    kimi_comm_v5::down_router_ag_fused_kernel<true><<<grid, 256, 0, stream>>>(
+        *mem, *desc, meta, local_down_bf16, local_cands, out_down_bf16,
+        out_router_biased_opt, out_router_sig_opt, out_router_gates_opt,
+        out_router_ids, rows, slot, mode_flags,
+        static_cast<const uint8_t*>(l2_prefetch_ptr), l2_prefetch_bytes);
     check_launch_cuda_err(mem, pre);
 }
 

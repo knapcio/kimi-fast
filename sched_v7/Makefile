@@ -25,22 +25,28 @@ lib: libkimi_sched_v7.a
 libkimi_sched_v7.a: $(OBJS)
 	$(AR) rcs $@ $(OBJS)
 
-seq_pool.o: seq_pool.cpp sched_internal.h sched_v7.h
+seq_pool.o: seq_pool.cpp sched_internal.h sched_v7.h sched_page.h
 	$(CXX) $(CXXFLAGS) -c $< -o $@
 
-prefix_cache.o: prefix_cache.cpp sched_internal.h sched_v7.h
+prefix_cache.o: prefix_cache.cpp sched_internal.h sched_v7.h sched_page.h
 	$(CXX) $(CXXFLAGS) -c $< -o $@
 
-batch_sched.o: batch_sched.cpp sched_internal.h sched_v7.h
+batch_sched.o: batch_sched.cpp sched_internal.h sched_v7.h sched_page.h
 	$(CXX) $(CXXFLAGS) -c $< -o $@
 
-batched_kda_swap.o: batched_kda_swap.cu sched_internal.h sched_v7.h ../include/kimi_ptx.cuh
+batched_kda_swap.o: batched_kda_swap.cu sched_internal.h sched_v7.h sched_page.h ../include/kimi_ptx.cuh ../include/kimi_kda_tree.cuh ../include/kimi_kda_tree_dfs.cuh ../include/kimi_kernels.cuh ../include/kimi_fast.h
 	$(NVCC) $(NVCCFLAGS) -c $< -o $@
 
 test: test_sched_v7
 
-test_sched_v7: test_sched_v7.cu libkimi_sched_v7.a
-	$(NVCC) $(NVCCFLAGS) test_sched_v7.cu libkimi_sched_v7.a $(LDFLAGS) -o $@
+# The unit test reads sched_v7 KV slabs back through the ctx_v6 strided readers.
+CTX_LIB   := ../ctx_v6/libkimi_ctx_v6.a
+
+$(CTX_LIB): ../ctx_v6/kimi_ctx_v6.h ../ctx_v6/dsa_indexer.cu ../ctx_v6/tree_mla_paged.cu
+	$(MAKE) -C ../ctx_v6 CUDA_HOME="$(CUDA_HOME)" NVCC="$(NVCC)" CUDA_LIB="$(CUDA_LIB)" libkimi_ctx_v6.a
+
+test_sched_v7: test_sched_v7.cu libkimi_sched_v7.a $(CTX_LIB)
+	$(NVCC) $(NVCCFLAGS) test_sched_v7.cu libkimi_sched_v7.a $(CTX_LIB) $(LDFLAGS) -o $@
 
 clean:
 	rm -f $(OBJS) libkimi_sched_v7.a test_sched_v7

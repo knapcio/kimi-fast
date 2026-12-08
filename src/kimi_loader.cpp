@@ -25,8 +25,12 @@ namespace kimi {
 // 1. 2 MiB HOST_NUMA VMM Allocator (exact Pico pattern: 236 GB/s GPU read + ibv_reg_mr!)
 // ============================================================================
 bool HostNumaBuf::alloc(size_t nbytes) {
+    return alloc_cuda(nbytes) == cudaSuccess;
+}
+
+cudaError_t HostNumaBuf::alloc_cuda(size_t nbytes) {
     free();
-    if (nbytes == 0) return true;
+    if (nbytes == 0) return cudaSuccess;
     bytes = nbytes;
 
     // Ensure CUDA primary context is initialized once (thread-safe!) before VMM cuMemSetAccess!
@@ -61,7 +65,7 @@ bool HostNumaBuf::alloc(size_t nbytes) {
                         ptr = reinterpret_cast<void*>(dptr);
                         vmm_handle = static_cast<uint64_t>(handle);
                         is_vmm = true;
-                        return true;
+                        return cudaSuccess;
                     }
                     cuMemUnmap(dptr, alloc_bytes);
                 }
@@ -74,28 +78,32 @@ bool HostNumaBuf::alloc(size_t nbytes) {
     // Fallback to cudaMallocManaged (CPU + GPU coherent on unified-memory GB10!)
     alloc_bytes = nbytes;
     is_vmm = false;
-    if (cudaMallocManaged(&ptr, nbytes) != cudaSuccess) {
+    const cudaError_t rc = cudaMallocManaged(&ptr, nbytes);
+    if (rc != cudaSuccess) {
         ptr = nullptr;
-        return false;
+        bytes = alloc_bytes = 0;
     }
-    return true;
+    return rc;
 }
 
-void HostNumaBuf::free() {
-    if (!ptr) return;
+bool HostNumaBuf::free() {
+    if (!ptr) return true;
+    bool ok;
     if (is_vmm) {
         CUdeviceptr dptr = reinterpret_cast<CUdeviceptr>(ptr);
-        cuMemUnmap(dptr, alloc_bytes);
-        cuMemAddressFree(dptr, alloc_bytes);
-        cuMemRelease(static_cast<CUmemGenericAllocationHandle>(vmm_handle));
+        const CUresult unmap = cuMemUnmap(dptr, alloc_bytes);
+        const CUresult address = cuMemAddressFree(dptr, alloc_bytes);
+        const CUresult release = cuMemRelease(static_cast<CUmemGenericAllocationHandle>(vmm_handle));
+        ok = unmap == CUDA_SUCCESS && address == CUDA_SUCCESS && release == CUDA_SUCCESS;
     } else {
-        cudaFree(ptr);
+        ok = cudaFree(ptr) == cudaSuccess;
     }
     ptr = nullptr;
     bytes = 0;
     alloc_bytes = 0;
     is_vmm = false;
     vmm_handle = 0;
+    return ok;
 }
 
 // ============================================================================
@@ -357,7 +365,7 @@ Exlr8Loader::Exlr8Loader(const std::string& model_dir, uint32_t rank, uint32_t w
     mallopt(M_MMAP_THRESHOLD, 8 * 1024 * 1024);
 }
 
-bool Exlr8Loader::load_layer(uint32_t layer_idx, LoadedLayer& out, bool load_moe) {
+bool Exlr8Loader::load_dense_weights(uint32_t layer_idx, LoadedLayer& out) {
     out.layer_idx = layer_idx;
     out.is_mla = ((layer_idx + 1u) % 4u == 0u) || (layer_idx + 1u == KIMI_NUM_LAYERS);
     out.is_dense_ffn = (layer_idx == 0u);
@@ -392,12 +400,14 @@ bool Exlr8Loader::load_layer(uint32_t layer_idx, LoadedLayer& out, bool load_moe
         return p;
     };
 
-    auto load_raw_copy = [&](const char* tname, size_t expected_bytes) -> uint8_t* {
+    auto load_raw_copy = [&](const char* tname, size_t expected_bytes, size_t& bytes_read) -> uint8_t* {
         auto it = df.tensors.find(tname);
         if (it == df.tensors.end()) return nullptr;
         size_t len = size_t(it->second.off_end - it->second.off_begin);
-        uint8_t* p = bump(std::max(len, expected_bytes));
+        if (len != expected_bytes) return nullptr;
+        uint8_t* p = bump(len);
         if (!p || !df.read_range(it->second, 0, p, len)) return nullptr;
+        bytes_read = len;
         return p;
     };
 
@@ -565,14 +575,16 @@ bool Exlr8Loader::load_layer(uint32_t layer_idx, LoadedLayer& out, bool load_moe
             auto it_rb = df.tensors.find("block_sparse_moe.gate.e_score_correction_bias");
             auto it_wr = df.tensors.find("block_sparse_moe.gate.bf16");
             if (it_rb == df.tensors.end() || it_wr == df.tensors.end()) return false;
-            out.router_bias = reinterpret_cast<float*>(bump(uint64_t(out.router_count) * 4ull));
-            out.w_router    = reinterpret_cast<__nv_bfloat16*>(bump(uint64_t(out.router_count) * 7168ull * 2ull));
+            out.router_bias_bytes = size_t(out.router_count) * sizeof(float);
+            out.router_w_bytes = size_t(out.router_count) * KIMI_HIDDEN * sizeof(__nv_bfloat16);
+            out.router_bias = reinterpret_cast<float*>(bump(out.router_bias_bytes));
+            out.w_router    = reinterpret_cast<__nv_bfloat16*>(bump(out.router_w_bytes));
             out.routed_norm = load_bf16_vec("block_sparse_moe.routed_expert_norm.weight", 3584u);
             if (!out.router_bias || !out.w_router || !out.routed_norm) return false;
             if (!df.read_range(it_rb->second, uint64_t(out.router_offset) * 4ull,
-                               out.router_bias, uint64_t(out.router_count) * 4ull)) return false;
+                               out.router_bias, out.router_bias_bytes)) return false;
             if (!df.read_range(it_wr->second, uint64_t(out.router_offset) * 7168ull * 2ull,
-                               out.w_router, uint64_t(out.router_count) * 7168ull * 2ull)) return false;
+                               out.w_router, out.router_w_bytes)) return false;
             if (!load_bf16_quant_rows("block_sparse_moe.routed_expert_down_proj.bf16",
                                       out.down_offset, out.down_count, 7168u, out.w_down_proj, out.s_down_proj)) return false;
             if (!load_bf16_quant_rows("block_sparse_moe.routed_expert_up_proj.bf16",
@@ -581,15 +593,21 @@ bool Exlr8Loader::load_layer(uint32_t layer_idx, LoadedLayer& out, bool load_moe
             out.router_offset = 0u; out.router_count = KIMI_EXPERTS;
             out.down_offset   = 0u; out.down_count   = KIMI_ROUTED_HIDDEN;
             out.up_offset     = 0u; out.up_count     = KIMI_HIDDEN;
-            out.router_bias = reinterpret_cast<float*>(load_raw_copy("block_sparse_moe.gate.e_score_correction_bias", 896 * 4));
-            out.w_router    = reinterpret_cast<__nv_bfloat16*>(load_raw_copy("block_sparse_moe.gate.bf16", 896 * 7168 * 2));
+            out.router_bias = reinterpret_cast<float*>(load_raw_copy(
+                "block_sparse_moe.gate.e_score_correction_bias", KIMI_EXPERTS * sizeof(float), out.router_bias_bytes));
+            out.w_router    = reinterpret_cast<__nv_bfloat16*>(load_raw_copy(
+                "block_sparse_moe.gate.bf16", KIMI_EXPERTS * KIMI_HIDDEN * sizeof(__nv_bfloat16), out.router_w_bytes));
             out.routed_norm = load_bf16_vec("block_sparse_moe.routed_expert_norm.weight", 3584u);
             if (!out.router_bias || !out.w_router || !out.routed_norm) return false;
             if (!load_bf16_quant_rows("block_sparse_moe.routed_expert_down_proj.bf16", 0u, 3584u, 7168u, out.w_down_proj, out.s_down_proj)) return false;
             if (!load_bf16_quant_rows("block_sparse_moe.routed_expert_up_proj.bf16",   0u, 7168u, 3584u, out.w_up_proj,   out.s_up_proj)) return false;
         }
     }
-    df.close();
+    return true;
+}
+
+bool Exlr8Loader::load_layer(uint32_t layer_idx, LoadedLayer& out, bool load_moe) {
+    if (!load_dense_weights(layer_idx, out)) return false;
 
     // Load Routed TP6 k1p5 MoE + Shared k2 MLP directly from experts/exlr8-layer-{L:03d}.*
     if (!out.is_dense_ffn && load_moe) {
@@ -710,7 +728,8 @@ bool Exlr8Loader::load_layer(uint32_t layer_idx, LoadedLayer& out, bool load_moe
         // Load Shared trellis_k2 (TP6 rank r: 8 units of 56 * 4096 B = 1,835,008 B each)
         constexpr size_t SH_CODES = 8ull * 56ull * 4096ull;
         constexpr size_t SH_SCALES = (7168u + 1024u + 7168u + 1024u + 1024u + 7168u) * 2u;
-        if (!out.shared_k2_buf.alloc(3ull * SH_CODES + SH_SCALES + 4096u)) return false;
+        out.shared_k2_bytes = 3ull * SH_CODES + SH_SCALES;
+        if (!out.shared_k2_buf.alloc(out.shared_k2_bytes + 4096u)) return false;
         uint8_t* sh_base = static_cast<uint8_t*>(out.shared_k2_buf.ptr);
         out.shared_gate_k2 = sh_base;
         out.shared_up_k2   = sh_base + SH_CODES;

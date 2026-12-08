@@ -33,33 +33,7 @@
 
 namespace kimi_prefill_v7 {
 
-// Shared env helpers for sharded prefill temp-buffer & multi-wave slot controls
-inline uint32_t pf_sh_tmp_mla_cap_env() {
-    const char* v = std::getenv("KIMI_PF_SH_TMP_MLA_CAP");
-    if (!v || !v[0]) return 262144u;
-    char* endp = nullptr;
-    long raw = std::strtol(v, &endp, 10);
-    if (endp == v) return 262144u;
-    if (raw < 81920L) raw = 81920L;
-    if (raw > 524288L) raw = 524288L;
-    uint32_t val = static_cast<uint32_t>(raw);
-    val = (val + 128u) & ~255u;
-    if (val < 81920u) val = 81920u;
-    if (val > 524288u) val = 524288u;
-    return val;
-}
-
-inline bool pf_sh_w_batch4_env() {
-    const char* v = std::getenv("KIMI_PF_SH_W_BATCH4");
-    if (!v || !v[0]) return false;
-    return std::atoi(v) != 0;
-}
-
-inline bool pf_moe_rs_overlap_env() {
-    const char* v = std::getenv("KIMI_PF_MOE_RS_OVERLAP");
-    if (!v || !v[0]) return false;
-    return std::atoi(v) != 0;
-}
+inline constexpr uint32_t SH_TMP_MLA_CAP = 262144u;
 
 struct PrefillV7Config {
     uint32_t max_chunk_m           = 4096u;   // Up to 4096 tokens per chunk (MOE_V7_MAX_M)
@@ -70,7 +44,7 @@ struct PrefillV7Config {
     bool     tp6_sharded_moe_dense = false;
     bool     need_dspark_taps      = false;
     bool     enable_dsa_pruning    = true;
-    uint32_t world_size            = 1u;      // Cluster world size (e.g. 6 for TP6; >=2 enables KIMI_PF_V7_SEQ_PARALLEL)
+    uint32_t world_size            = 1u;      // Cluster world size (e.g. 6 for TP6; >=2 enables sequence parallelism)
     bool     sharded_kv_bulk_tmp   = false;   // Alloc reusable 1-layer 64K contiguous MLA+DSA temp buffer (88 MiB, sharded_kv only)
 };
 
@@ -100,6 +74,55 @@ struct PrefillV7Profile {
     uint64_t dsa_total_bp = 0u;
     uint64_t dsa_pruned_bp = 0u;
 };
+
+// ============================================================================
+// Prefill-only replicated shared K2 + router shards. build_prefill_replicas() gathers the five peer TP6
+// shards of every MoE layer once at boot (comm_v5 all-gather); the row owner then computes the full shared
+// FFN and the full router for its own sequence-parallel rows. Decode keeps reading only its own shard.
+// ============================================================================
+inline constexpr size_t   REP_SH_CODES_BYTES = 8ull * 56ull * 4096ull;                       // one K2 projection
+inline constexpr size_t   REP_SH_BLOB_BYTES  = 3ull * REP_SH_CODES_BYTES + 24576ull * 2ull;  // gate|up|down|F16 scales
+inline constexpr uint32_t REP_RT_MAX_ROWS    = (KIMI_EXPERTS + KIMI_TP_RANKS - 1u) / KIMI_TP_RANKS;  // 150
+inline constexpr size_t   REP_RT_HDR_BYTES   = 256u;
+inline constexpr size_t   REP_ROW_BYTES      = 8192u;                                        // all-gather row
+inline constexpr size_t   REP_RT_BLOB_BYTES  =
+    ((REP_RT_HDR_BYTES + size_t(REP_RT_MAX_ROWS) * (KIMI_HIDDEN * 2u + 4u) + REP_ROW_BYTES - 1u) / REP_ROW_BYTES) *
+    REP_ROW_BYTES;                                                                            // hdr|w|bias|pad
+static_assert(REP_SH_BLOB_BYTES % REP_ROW_BYTES == 0u, "shared K2 blob must be a whole number of gather rows");
+
+struct PrefillReplicaLayer {
+    const uint8_t*       shared_k2[COMM_V5_MAX_RANKS]   = {};  // per TP rank [gate|up|down|scales]
+    const __nv_bfloat16* router_w[COMM_V5_MAX_RANKS]    = {};  // per TP rank [router_cnt, 7168]
+    const float*         router_bias[COMM_V5_MAX_RANKS] = {};  // per TP rank [router_cnt]
+    uint32_t             router_off[COMM_V5_MAX_RANKS]  = {};
+    uint32_t             router_cnt[COMM_V5_MAX_RANKS]  = {};
+};
+
+struct PrefillReplicaSet {
+    bool                shared = false;  // every MoE layer has all TP shards of shared_k2 (rank-uniform)
+    bool                router = false;  // ... and of the router (implies shared)
+    uint32_t            ranks  = 0u;
+    kimi::HostNumaBuf   buf{};           // peer shards only; the own shard is the live LoadedLayer data
+    PrefillReplicaLayer layers[KIMI_NUM_LAYERS] = {};
+
+    bool free();
+};
+
+// The layout is agreed before choosing a tier because the fallback also issues per-layer collectives.
+struct PrefillReplicaLayout {
+    uint32_t indices[KIMI_NUM_LAYERS]{};
+    uint32_t count = 0;
+
+    uint64_t peer_bytes(uint32_t ranks, bool with_router) const;
+};
+
+KimiFastStatus agree_prefill_replica_layout(CommV5Handle* comm, const kimi::LoadedLayer* layers,
+                                           uint32_t num_layers, PrefillReplicaLayout& layout);
+
+// An allocation OOM allows all ranks to retry a smaller tier. Other failures abort startup.
+KimiFastStatus build_prefill_replicas(CommV5Handle* comm, const CommV5DevMem* mem,
+                                      const kimi::LoadedLayer* layers, const PrefillReplicaLayout& layout,
+                                      bool with_router, cudaStream_t st, PrefillReplicaSet& out);
 
 // Reusable GPU-local prefill workspace (pure cudaMalloc, lifetime-aliased, <= 1.50 GiB @ M=4096!)
 struct PrefillV7Workspace {
@@ -154,6 +177,8 @@ struct PrefillV7Workspace {
     float*         idx_w_f32  = nullptr;           // [M_max, 32]
     uint32_t*      dsa_topk_pos    = nullptr;      // [M_max, 2048]
     float*         dsa_topk_scores = nullptr;      // [dsa_slab_m, 2048]
+    float*         dsa_topk_scores_alt       = nullptr; // optional [dsa_slab_m, 2048] (8 MiB for stage-one overlap)
+    size_t         dsa_topk_scores_alt_bytes = 0u;
 
     // FFN Dense (Layer 0 — aliases over union slab)
     __nv_bfloat16* dense_gate = nullptr;           // [M_max, 5632]
@@ -182,6 +207,10 @@ struct PrefillV7Workspace {
 
     // Kernel-specific scratches
     kimi_v7::MoeV7Scratch           moe_sc{};
+    kimi_v7::MoeV7SignMeta*         moe_sign_cache                       = nullptr; // [KIMI_NUM_LAYERS] cached device sign-factorization metadata (~84 KiB)
+    size_t                          moe_sign_cache_bytes                 = 0u;
+    const uint8_t*                  moe_sign_cache_blobs[KIMI_NUM_LAYERS] = {};     // host pointer tag per layer
+    uint8_t                         moe_sign_cache_mask[KIMI_NUM_LAYERS]  = {};     // bit0=in verified, bit1=out verified
     kimi_v7::SharedK2PrefillScratch shk2_sc{};
     kimi_v7::KdaWyScratch           kda_sc{};
     kimi_v7::FlashMlaV7Scratch      mla_sc{};
@@ -211,6 +240,9 @@ struct PrefillV7Workspace {
     uint32_t*      d_sh_bulk_rank_cnts  = nullptr;  // [COMM_V5_MAX_RANKS] owned logical page count per rank
     uint32_t       sh_tmp_cap           = 0u;       // MLA KV temp buffer capacity (tokens)
     uint32_t       sh_tmp_dsa_cap       = 0u;       // DSA K temp buffer capacity (tokens, decoupled from MLA)
+
+    // Non-owning, set by the engine (survives alloc/free): prefill-only replicated shared K2 / router shards.
+    const PrefillReplicaSet* replicas = nullptr;
 
     bool   alloc(const PrefillV7Config& c);
     void   free();
@@ -294,7 +326,7 @@ struct PrefillV7RunArgs {
     // CUDA streams & events
     // Contract when ws.cfg.rdma_enabled == true: (stream_side, ev_split, ev_join) MUST be
     // rank-uniform across all ranks (either all three non-null on every rank, or all three null
-    // on every rank), because side-stream overlap & KIMI_PF_V7_PINGPONG alter collective ordering.
+    // on every rank), because side-stream overlap and ping-pong prefill alter collective ordering.
     cudaStream_t                 stream_main      = nullptr;
     cudaStream_t                 stream_side      = nullptr;   // nullable -> runs on stream_main (rank-uniform!)
     cudaEvent_t                  ev_split         = nullptr;   // nullable (rank-uniform with stream_side!)
@@ -319,6 +351,21 @@ struct PrefillV7RunArgs {
 
     // Optional per-stage CUDA-event profiler
     PrefillV7Profile*            prof             = nullptr;
+
+    // True when dense MXFP8 weights on args.layers were repacked in-place to v7 layout at boot
+    bool                         weights_v7_repacked = false;
+
+    // The default (-1) and 1 enable these kernels. Direct callers can pass 0 for the reference path.
+    int                          opt_kda_inter48       = -1;
+    int                          opt_moe_prewht_fc1    = -1;
+    int                          opt_moe_postwht_4pass = -1;
+
+    // Lossless (bit-identical) prefill wire cuts; the default (-1) and 1 enable them, 0 selects the
+    // reference collectives. The value must be identical on every rank because it changes the wire schedule.
+    //   opt_shared_direct_row: reduce the shared FFN onto the SP row owners and send Up alone (2 B/col).
+    //   opt_dsa_owner_merge  : Stage-1 DSA Top-K merge on the query-row owner + position-only gather.
+    int                          opt_shared_direct_row = -1;
+    int                          opt_dsa_owner_merge   = -1;
 };
 
 // Executes one full prefill chunk of M tokens (1 <= M <= ws.cfg.max_chunk_m) across all args.num_layers!

@@ -45,9 +45,6 @@ struct FlashMlaV7Scratch {
 bool alloc_flash_mla_v7_scratch(FlashMlaV7Scratch& sc, uint32_t max_m, uint32_t max_hgrp = 16u);
 void free_flash_mla_v7_scratch(FlashMlaV7Scratch& sc);
 
-// Env toggle KIMI_PF_MLA_ABSORBED_SPARSE (default 1) for absorbed direct Top-K TC sparse MLA.
-bool mla_absorbed_sparse_flag();
-
 // Full unabsorbed 256-key L2-tiled FlashMLA prefill + fused sigmoid(g_raw) + optional MXFP8 quant.
 // Inputs:
 //   q_b_out:         [M, 16, 192] BF16 (128 q_nope || 64 q_rope per head)
@@ -62,10 +59,6 @@ bool mla_absorbed_sparse_flag();
 //                    Bit (k & 63) of word (k >> 6) = 1 iff query q selected active_keys[k] in its Top-K.
 //                    If nullptr when active_keys != nullptr, every active_key with pos <= q_pos is eligible.
 //                    Queries with 0 eligible causal/member keys always emit canonical zero outputs!
-//                    Env toggle KIMI_PF_MLA_MASK_SKIP (opt-in, default 0) enables 100% bit-exact 256-key CTA-skip
-//                    and 64-key sub-step skip whenever all queries in a 64-query block have zero mask bits.
-//                    Env toggle KIMI_PF_MLA_HGRP16 (default 1) dynamically promotes h_grp up to 16
-//                    when M * h_grp fits inside scratch (0-ULP bit-exact!).
 //   kv_is_compact_active: if true (requires active_keys != nullptr), kv_cache is stored compactly
 //                    as [num_active_keys, 576] BF16 in exact active_keys[0..num_active_keys-1] order
 //                    (tile expander reads kv_cache[k] directly while causal mask compares active_keys[k] <= q_pos).

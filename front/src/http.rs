@@ -1,7 +1,9 @@
 use crate::chat::{ChatMessage, RenderOptions, render_kimi_k3};
 use crate::ffi::{BatchEvent, BatchGenParams, FastEngine, SpecStats, TokenLogprob};
 use crate::metrics::Metrics;
-use crate::parser::{ByteSpanQueue, ParseEvent, ParsedToolCall, ResponseParser, TrackedParseEvent};
+use crate::parser::{
+    ByteSpanQueue, ParseEvent, ResponseParser, ToolCallAccumulator, TrackedParseEvent,
+};
 use crate::tokenizer::{KimiTokenizer, StreamDecoder};
 use bytes::Bytes;
 use futures_util::Stream;
@@ -26,6 +28,15 @@ pub const MAX_REQUEST_BODY_BYTES: usize = 32 * 1024 * 1024;
 const SSE_CHANNEL_CAPACITY: usize = 64;
 const SSE_STALL_TIMEOUT: Duration = Duration::from_secs(5);
 
+/// `GET /health_generate?timeout_ms=N` bounds: default, and the clamp range applied to `N`.
+pub const HEALTH_GENERATE_DEFAULT_TIMEOUT_MS: u64 = 10_000;
+pub const HEALTH_GENERATE_MIN_TIMEOUT_MS: u64 = 100;
+pub const HEALTH_GENERATE_MAX_TIMEOUT_MS: u64 = 120_000;
+/// End-to-end probes allowed in flight at once. A probe holds its slot until the engine has
+/// actually dropped it (not merely until its HTTP deadline); excess probes get `503` at once.
+pub const HEALTH_GENERATE_MAX_CONCURRENT: usize = 4;
+const HEALTH_GENERATE_PROMPT: &str = "ping";
+
 pub struct AppState {
     pub model_id: String,
     pub max_model_len: u32,
@@ -36,6 +47,7 @@ pub struct AppState {
     max_in_flight: usize,
     in_flight_permits: Arc<Semaphore>,
     infer_permits: Arc<Semaphore>,
+    health_probe_permits: Arc<Semaphore>,
     next_req_id: AtomicU64,
 }
 
@@ -87,12 +99,19 @@ impl AppState {
             max_in_flight,
             in_flight_permits: Arc::new(Semaphore::new(max_in_flight)),
             infer_permits: Arc::new(Semaphore::new(permits)),
+            health_probe_permits: Arc::new(Semaphore::new(HEALTH_GENERATE_MAX_CONCURRENT)),
             next_req_id: AtomicU64::new(1),
         }
     }
 
     pub fn max_in_flight(&self) -> usize {
         self.max_in_flight
+    }
+
+    /// `/health_generate` probes still owned by the server or engine, including probes whose
+    /// HTTP request already timed out but whose generation has not been drained yet.
+    pub fn health_probes_in_flight(&self) -> usize {
+        HEALTH_GENERATE_MAX_CONCURRENT - self.health_probe_permits.available_permits()
     }
 
     fn next_id(&self, prefix: &str) -> String {
@@ -675,8 +694,14 @@ fn safe_stop_prefix_len(buf: &str, stops: &[String]) -> usize {
     buf.len()
 }
 
+/// Probe routes bypass the in-flight admission cap so they stay responsive under load.
 fn is_probe_route(method: &Method, path: &str) -> bool {
-    *method == Method::GET && (path == "/health" || path == "/metrics")
+    *method == Method::GET && matches!(path, "/health" | "/health_generate" | "/metrics")
+}
+
+/// Splits a request target into `(path, query)`.
+fn split_target(target: &str) -> (&str, &str) {
+    target.split_once('?').unwrap_or((target, ""))
 }
 
 /// Acquires an inference permit for a streaming SSE worker, aborting immediately if
@@ -701,9 +726,12 @@ pub async fn handle_request(
     state: Arc<AppState>,
 ) -> Result<Response<RespBody>, Infallible> {
     let method = req.method().clone();
-    let path = req.uri().path().to_string();
-    if is_probe_route(&method, &path) {
-        return Ok(dispatch_inner(method, &path, b"", state, None).await);
+    let target = req
+        .uri()
+        .path_and_query()
+        .map_or_else(|| req.uri().path().to_string(), |pq| pq.as_str().to_string());
+    if is_probe_route(&method, split_target(&target).0) {
+        return Ok(dispatch_inner(method, &target, b"", state, None).await);
     }
     let Ok(in_flight_permit) = state.in_flight_permits.clone().try_acquire_owned() else {
         return Ok(err_resp(
@@ -727,17 +755,17 @@ pub async fn handle_request(
             return Ok(err_resp(StatusCode::BAD_REQUEST, format!("read body: {e}")));
         }
     };
-    Ok(dispatch_inner(method, &path, &body_bytes, state, Some(in_flight_permit)).await)
+    Ok(dispatch_inner(method, &target, &body_bytes, state, Some(in_flight_permit)).await)
 }
 
-/// Testable protocol dispatcher (accepts raw method, path, and body bytes).
+/// Testable protocol dispatcher (accepts raw method, request target incl. query, and body bytes).
 pub async fn dispatch(
     method: Method,
     path: &str,
     body: &[u8],
     state: Arc<AppState>,
 ) -> Response<RespBody> {
-    if is_probe_route(&method, path) {
+    if is_probe_route(&method, split_target(path).0) {
         return dispatch_inner(method, path, body, state, None).await;
     }
     let Ok(in_flight_permit) = state.in_flight_permits.clone().try_acquire_owned() else {
@@ -751,11 +779,12 @@ pub async fn dispatch(
 
 async fn dispatch_inner(
     method: Method,
-    path: &str,
+    target: &str,
     body: &[u8],
     state: Arc<AppState>,
     in_flight_permit: Option<OwnedSemaphorePermit>,
 ) -> Response<RespBody> {
+    let (path, query) = split_target(target);
     if body.len() > MAX_REQUEST_BODY_BYTES {
         return err_resp(
             StatusCode::PAYLOAD_TOO_LARGE,
@@ -776,6 +805,7 @@ async fn dispatch_inner(
                 )
             }
         }
+        (Method::GET, "/health_generate") => handle_health_generate(query, state).await,
         (Method::GET, "/metrics") => text_resp(
             StatusCode::OK,
             "text/plain; version=0.0.4; charset=utf-8",
@@ -815,6 +845,153 @@ async fn dispatch_inner(
         (Method::POST, "/v1/completions") => handle_completion(body, state, in_flight_permit).await,
         _ => err_resp(StatusCode::NOT_FOUND, format!("unknown route: {path}")),
     }
+}
+
+/// Parses `timeout_ms` from a query string and clamps it to the supported range.
+fn parse_health_timeout(query: &str) -> Result<Duration, String> {
+    let mut ms = HEALTH_GENERATE_DEFAULT_TIMEOUT_MS;
+    for pair in query.split('&').filter(|p| !p.is_empty()) {
+        let (key, val) = pair.split_once('=').unwrap_or((pair, ""));
+        if key == "timeout_ms" {
+            ms = val
+                .parse::<u64>()
+                .map_err(|_| format!("timeout_ms must be a non-negative integer, got {val:?}"))?;
+        }
+    }
+    Ok(Duration::from_millis(ms.clamp(
+        HEALTH_GENERATE_MIN_TIMEOUT_MS,
+        HEALTH_GENERATE_MAX_TIMEOUT_MS,
+    )))
+}
+
+fn health_probe_prompt(tok: &KimiTokenizer) -> Result<Vec<u32>, String> {
+    let rendered = render_kimi_k3(
+        &[ChatMessage::text("user", HEALTH_GENERATE_PROMPT)],
+        &RenderOptions {
+            think: Some(false),
+            ..Default::default()
+        },
+    )?;
+    let ids = tok.encode(&rendered.text)?;
+    if ids.is_empty() {
+        return Err("health probe prompt tokenized to zero tokens".into());
+    }
+    Ok(ids)
+}
+
+/// `GET /health_generate`: runs a real 1-token greedy generation through the serving
+/// scheduler/engine and reports `200` only if it completes within `timeout_ms`.
+///
+/// At most `HEALTH_GENERATE_MAX_CONCURRENT` probes exist at once; an excess probe is rejected
+/// with `503` immediately instead of waiting, so probes never pile up on HTTP connections.
+/// On timeout the probe future is dropped, which sets its cancel flag and wakes the scheduler.
+/// The probe's concurrency slot is held by the scheduler (batched) or the blocking native
+/// call (single-stream) until the engine actually drops the probe, so timed-out probes
+/// cannot accumulate behind a stalled native call. The probe never blocks `/health`.
+async fn handle_health_generate(query: &str, state: Arc<AppState>) -> Response<RespBody> {
+    let timeout = match parse_health_timeout(query) {
+        Ok(t) => t,
+        Err(e) => return err_resp(StatusCode::BAD_REQUEST, e),
+    };
+    let timeout_ms = timeout.as_millis() as u64;
+    let started = Instant::now();
+    let outcome = if !state.engine.is_healthy() {
+        Err("engine unhealthy after prior fatal device/RDMA error".to_string())
+    } else if let Ok(permit) = state.health_probe_permits.clone().try_acquire_owned() {
+        match tokio::time::timeout(timeout, run_health_probe(state, permit)).await {
+            Ok(res) => res,
+            Err(_) => Err(format!("generation did not complete within {timeout_ms} ms")),
+        }
+    } else {
+        Err(format!(
+            "too many health probes in flight (limit {HEALTH_GENERATE_MAX_CONCURRENT})"
+        ))
+    };
+    let elapsed_ms = started.elapsed().as_millis() as u64;
+    match outcome {
+        Ok(generated) => json_resp(
+            StatusCode::OK,
+            json!({
+                "status": "ok",
+                "elapsed_ms": elapsed_ms,
+                "timeout_ms": timeout_ms,
+                "generated_tokens": generated,
+            }),
+        ),
+        Err(error) => json_resp(
+            StatusCode::SERVICE_UNAVAILABLE,
+            json!({
+                "status": "unhealthy",
+                "error": error,
+                "elapsed_ms": elapsed_ms,
+                "timeout_ms": timeout_ms,
+            }),
+        ),
+    }
+}
+
+async fn run_health_probe(
+    state: Arc<AppState>,
+    probe_permit: OwnedSemaphorePermit,
+) -> Result<usize, String> {
+    let prompt = health_probe_prompt(&state.tokenizer)?;
+    let cancel = Arc::new(AtomicBool::new(false));
+    // Dropped on success, error, or timeout (future cancellation): always releases the sequence.
+    let _cancel_guard = CancelGuard::new(cancel.clone(), state.clone());
+
+    if state.engine.supports_batching() {
+        // Priority admission: the probe does not queue behind the regular request backlog.
+        // The scheduler owns the probe permit and drops it only after it has discarded the
+        // request (completion, error, or cancellation sweep), not when this future times out.
+        let mut rx = state.engine.submit_batch_priority(
+            BatchGenParams {
+                prompt,
+                max_tokens: 1,
+                stop_ids: state.tokenizer.stop_ids().to_vec(),
+                seed: 0,
+                temperature: 0.0,
+                top_p: 1.0,
+                top_logprobs: None,
+            },
+            cancel,
+            Box::new(probe_permit),
+        )?;
+        while let Some(ev) = rx.recv().await {
+            match ev {
+                BatchEvent::Admitted { .. } | BatchEvent::Tokens { .. } => {}
+                BatchEvent::Done { generated, .. } => return Ok(generated),
+                BatchEvent::Error(e) => return Err(e),
+            }
+        }
+        return Err("batch scheduler closed the probe channel before completion".into());
+    }
+
+    // Single-stream engines serialize on the inference permit. Both permits move into the
+    // blocking task, so a probe stuck in the native call keeps its probe slot until the call
+    // returns; timed-out probes cannot pile up worker threads or bypass the probe cap. A probe
+    // that times out while still waiting here never reached the engine and frees its slot.
+    let permit = state
+        .infer_permits
+        .clone()
+        .acquire_owned()
+        .await
+        .map_err(|_| "server shutting down".to_string())?;
+    let st = state.clone();
+    tokio::task::spawn_blocking(move || {
+        let _permits = (permit, probe_permit);
+        st.engine
+            .generate_steps(
+                &prompt,
+                1,
+                st.tokenizer.stop_ids(),
+                || cancel.load(Ordering::Acquire),
+                |_, _| {},
+                |_| true,
+            )
+            .map(|(generated, _, _)| generated)
+    })
+    .await
+    .map_err(|e| format!("probe worker failed: {e}"))?
 }
 
 async fn handle_chat(
@@ -1018,13 +1195,8 @@ async fn handle_chat(
             hit_stop,
             stats,
         })) => {
-            let finish_reason = if !calls.is_empty() {
-                "tool_calls"
-            } else if hit_stop {
-                "stop"
-            } else {
-                "length"
-            };
+            let has_calls = !calls.is_empty();
+            let finish_reason = chat_finish_reason(has_calls, calls.has_incomplete(), hit_stop);
             let include_spec = stats.steps > 0;
             let usage = make_usage(
                 prompt_len,
@@ -1035,13 +1207,13 @@ async fn handle_chat(
             );
             let mut msg = json!({
                 "role": "assistant",
-                "content": if content.is_empty() && !calls.is_empty() { Value::Null } else { Value::String(content) },
+                "content": if content.is_empty() && has_calls { Value::Null } else { Value::String(content) },
             });
             if !reasoning.is_empty() {
                 msg["reasoning_content"] = Value::String(reasoning);
             }
-            if !calls.is_empty() {
-                msg["tool_calls"] = serde_json::to_value(&calls).unwrap_or(Value::Null);
+            if has_calls {
+                msg["tool_calls"] = serde_json::to_value(calls.into_calls()).unwrap_or(Value::Null);
             }
             let mut choice = json!({
                 "index": 0,
@@ -1074,7 +1246,69 @@ enum TrackedChatEvent {
         text: String,
         logprobs: Vec<ChatLogprobEntry>,
     },
-    ToolCall(ParsedToolCall),
+    /// Emitted as soon as a call header and function name are parsed.
+    ToolCallStart {
+        index: usize,
+        id: String,
+        name: String,
+        arguments: String,
+    },
+    /// Incremental `function.arguments` fragment for call `index`.
+    ToolCallArgs {
+        index: usize,
+        delta: String,
+    },
+    /// Call closed (`complete`) or cut off by EOF/truncation.
+    ToolCallEnd { complete: bool },
+}
+
+impl TrackedChatEvent {
+    fn from_tool_event(ev: ParseEvent) -> Option<Self> {
+        match ev {
+            ParseEvent::ToolCallStart { index, id, name } => Some(Self::ToolCallStart {
+                index,
+                id,
+                name,
+                arguments: String::new(),
+            }),
+            ParseEvent::ToolCallArgs { index, delta } => Some(Self::ToolCallArgs { index, delta }),
+            ParseEvent::ToolCallEnd { complete, .. } => Some(Self::ToolCallEnd { complete }),
+            ParseEvent::Reasoning(_) | ParseEvent::Content(_) => None,
+        }
+    }
+}
+
+/// Resolves the OpenAI `finish_reason`: `tool_calls` only when every started call was closed.
+fn chat_finish_reason(has_calls: bool, incomplete_calls: bool, hit_stop: bool) -> &'static str {
+    if has_calls && !incomplete_calls {
+        "tool_calls"
+    } else if hit_stop {
+        "stop"
+    } else {
+        "length"
+    }
+}
+
+/// Tool-call bookkeeping for SSE streams (mirrors `ToolCallAccumulator` without buffering).
+#[derive(Default)]
+struct StreamToolCalls {
+    started: usize,
+    completed: usize,
+    truncated: bool,
+}
+
+impl StreamToolCalls {
+    fn any(&self) -> bool {
+        self.started > 0
+    }
+
+    fn incomplete(&self) -> bool {
+        self.truncated || self.completed < self.started
+    }
+
+    fn finish_reason(&self, hit_stop: bool) -> &'static str {
+        chat_finish_reason(self.any(), self.incomplete(), hit_stop)
+    }
 }
 
 /// Coalesces consecutive reasoning/content fragments emitted within one verified step.
@@ -1095,6 +1329,20 @@ fn coalesce_tracked_events(events: Vec<TrackedChatEvent>) -> Vec<TrackedChatEven
                 prev.push_str(&text);
                 prev_lps.extend(logprobs);
             }
+            (
+                Some(
+                    TrackedChatEvent::ToolCallStart {
+                        index: prev_idx,
+                        arguments: prev,
+                        ..
+                    }
+                    | TrackedChatEvent::ToolCallArgs {
+                        index: prev_idx,
+                        delta: prev,
+                    },
+                ),
+                TrackedChatEvent::ToolCallArgs { index, delta },
+            ) if *prev_idx == index => prev.push_str(&delta),
             (_, other) => out.push(other),
         }
     }
@@ -1223,8 +1471,8 @@ impl<'a> ChatOutputPipeline<'a> {
                         break;
                     }
                 }
-                ParseEvent::ToolCall(tc) => out.push(TrackedChatEvent::ToolCall(tc)),
-                _ => {}
+                ParseEvent::Reasoning(_) | ParseEvent::Content(_) => {}
+                tool => out.extend(TrackedChatEvent::from_tool_event(tool)),
             }
         }
         if self.stop_filter.matched() {
@@ -1258,8 +1506,8 @@ impl<'a> ChatOutputPipeline<'a> {
                         break;
                     }
                 }
-                ParseEvent::ToolCall(tc) => out.push(TrackedChatEvent::ToolCall(tc)),
-                _ => {}
+                ParseEvent::Reasoning(_) | ParseEvent::Content(_) => {}
+                tool => out.extend(TrackedChatEvent::from_tool_event(tool)),
             }
         }
         self.events.clear();
@@ -1294,58 +1542,57 @@ fn tracked_event_to_sse_chunk(
     req_id: &str,
     created: u64,
     model_name: &str,
-    seen_calls: &mut usize,
+    tools: &mut StreamToolCalls,
 ) -> Option<Value> {
-    match ev {
-        TrackedChatEvent::Reasoning(r) if !r.is_empty() => Some(make_chat_sse_chunk(
-            req_id,
-            created,
-            model_name,
-            json!({ "reasoning_content": r }),
-            None,
-            None,
-        )),
+    let delta = match ev {
+        TrackedChatEvent::Reasoning(r) if !r.is_empty() => json!({ "reasoning_content": r }),
         TrackedChatEvent::Content { text, logprobs } if !text.is_empty() => {
-            Some(make_chat_sse_chunk(
+            return Some(make_chat_sse_chunk(
                 req_id,
                 created,
                 model_name,
                 json!({ "content": text }),
                 (!logprobs.is_empty()).then_some(logprobs),
                 None,
-            ))
+            ));
         }
-        TrackedChatEvent::ToolCall(tc) => {
-            let idx = *seen_calls;
-            *seen_calls += 1;
-            Some(make_chat_sse_chunk(
-                req_id,
-                created,
-                model_name,
-                json!({
-                    "tool_calls": [{
-                        "index": idx,
-                        "id": tc.id,
-                        "type": tc.kind,
-                        "function": {
-                            "name": tc.function.name,
-                            "arguments": tc.function.arguments,
-                        }
-                    }]
-                }),
-                None,
-                None,
-            ))
+        TrackedChatEvent::ToolCallStart {
+            index,
+            id,
+            name,
+            arguments,
+        } => {
+            tools.started += 1;
+            json!({
+                "tool_calls": [{
+                    "index": index,
+                    "id": id,
+                    "type": "function",
+                    "function": { "name": name, "arguments": arguments },
+                }]
+            })
         }
-        _ => None,
-    }
+        TrackedChatEvent::ToolCallArgs { index, delta } if !delta.is_empty() => json!({
+            "tool_calls": [{ "index": index, "function": { "arguments": delta } }]
+        }),
+        TrackedChatEvent::ToolCallEnd { complete } => {
+            if complete {
+                tools.completed += 1;
+            } else {
+                tools.truncated = true;
+            }
+            return None;
+        }
+        _ => return None,
+    };
+    Some(make_chat_sse_chunk(req_id, created, model_name, delta, None, None))
 }
 
 fn absorb_tracked_events(
     events: &mut Vec<TrackedChatEvent>,
     reasoning: &mut String,
     content: &mut String,
-    calls: &mut Vec<ParsedToolCall>,
+    calls: &mut ToolCallAccumulator,
     all_logprobs: &mut Option<Vec<ChatLogprobEntry>>,
 ) {
     for ev in events.drain(..) {
@@ -1357,7 +1604,17 @@ fn absorb_tracked_events(
                     out.extend(logprobs);
                 }
             }
-            TrackedChatEvent::ToolCall(tc) => calls.push(tc),
+            TrackedChatEvent::ToolCallStart {
+                index,
+                id,
+                name,
+                arguments,
+            } => {
+                calls.start(index, id, name);
+                calls.append(index, &arguments);
+            }
+            TrackedChatEvent::ToolCallArgs { index, delta } => calls.append(index, &delta),
+            TrackedChatEvent::ToolCallEnd { complete } => calls.end(complete),
         }
     }
 }
@@ -1394,7 +1651,7 @@ fn run_chat_stream(
 
     let mut pipeline =
         ChatOutputPipeline::new(&state.tokenizer, starts_thinking, stops, top_logprobs.is_some());
-    let mut seen_calls = 0usize;
+    let mut tool_calls = StreamToolCalls::default();
     let mut generated_local = 0usize;
     let mut sse_aborted = false;
 
@@ -1416,7 +1673,7 @@ fn run_chat_stream(
             }
             for ev in coalesce_tracked_events(ready) {
                 if let Some(chunk) =
-                    tracked_event_to_sse_chunk(ev, &req_id, created, &model_name, &mut seen_calls)
+                    tracked_event_to_sse_chunk(ev, &req_id, created, &model_name, &mut tool_calls)
                     && !send_sse(&tx, sse_frame(&chunk))
                 {
                     sse_aborted = true;
@@ -1440,7 +1697,7 @@ fn run_chat_stream(
     pipeline.finish(&mut tail_events);
     for ev in coalesce_tracked_events(tail_events) {
         if let Some(chunk) =
-            tracked_event_to_sse_chunk(ev, &req_id, created, &model_name, &mut seen_calls)
+            tracked_event_to_sse_chunk(ev, &req_id, created, &model_name, &mut tool_calls)
             && !send_sse(&tx, sse_frame(&chunk))
         {
             return;
@@ -1449,13 +1706,7 @@ fn run_chat_stream(
 
     match result {
         Ok((_engine_tokens, hit_stop, stats)) => {
-            let finish_reason = if seen_calls > 0 {
-                "tool_calls"
-            } else if hit_stop || pipeline.stop_matched() {
-                "stop"
-            } else {
-                "length"
-            };
+            let finish_reason = tool_calls.finish_reason(hit_stop || pipeline.stop_matched());
             let done_chunk = json!({
                 "id": req_id,
                 "object": "chat.completion.chunk",
@@ -1498,7 +1749,7 @@ fn run_chat_stream(
 struct ChatResult {
     reasoning: String,
     content: String,
-    calls: Vec<ParsedToolCall>,
+    calls: ToolCallAccumulator,
     logprobs: Option<Vec<ChatLogprobEntry>>,
     completion_tokens: usize,
     cached_tokens: usize,
@@ -1565,7 +1816,7 @@ async fn run_chat_stream_batched(
 
     let mut pipeline =
         ChatOutputPipeline::new(&state.tokenizer, starts_thinking, stops, top_logprobs.is_some());
-    let mut seen_calls = 0usize;
+    let mut tool_calls = StreamToolCalls::default();
     let mut cached_tokens = 0usize;
     let mut final_res: Result<(usize, bool, SpecStats), String> = Err(
         "batch scheduler channel closed unexpectedly before terminal Done event".into(),
@@ -1616,7 +1867,7 @@ async fn run_chat_stream_batched(
                 }
                 for ev in coalesce_tracked_events(ready) {
                     if let Some(chunk) =
-                        tracked_event_to_sse_chunk(ev, &req_id, created, &model_name, &mut seen_calls)
+                        tracked_event_to_sse_chunk(ev, &req_id, created, &model_name, &mut tool_calls)
                         && !send_sse_async(&tx, sse_frame(&chunk)).await
                     {
                         cancel.store(true, Ordering::Release);
@@ -1660,7 +1911,7 @@ async fn run_chat_stream_batched(
     pipeline.finish(&mut tail_events);
     for ev in coalesce_tracked_events(tail_events) {
         if let Some(chunk) =
-            tracked_event_to_sse_chunk(ev, &req_id, created, &model_name, &mut seen_calls)
+            tracked_event_to_sse_chunk(ev, &req_id, created, &model_name, &mut tool_calls)
             && !send_sse_async(&tx, sse_frame(&chunk)).await
         {
             return;
@@ -1669,13 +1920,7 @@ async fn run_chat_stream_batched(
 
     match final_res {
         Ok((completion_tokens, hit_stop, stats)) => {
-            let finish_reason = if seen_calls > 0 {
-                "tool_calls"
-            } else if hit_stop || pipeline.stop_matched() {
-                "stop"
-            } else {
-                "length"
-            };
+            let finish_reason = tool_calls.finish_reason(hit_stop || pipeline.stop_matched());
             let done_chunk = json!({
                 "id": req_id,
                 "object": "chat.completion.chunk",
@@ -1781,7 +2026,7 @@ async fn collect_batch_chat_events(
     let mut events = Vec::new();
     let mut reasoning = String::new();
     let mut content = String::new();
-    let mut calls = Vec::new();
+    let mut calls = ToolCallAccumulator::default();
     let mut all_logprobs = collect_logprobs.then(Vec::new);
     let mut generated = 0usize;
     let mut hit_stop = false;
@@ -1889,7 +2134,7 @@ fn run_chat_sync(
     let mut events = Vec::new();
     let mut reasoning = String::new();
     let mut content = String::new();
-    let mut calls = Vec::new();
+    let mut calls = ToolCallAccumulator::default();
     let mut all_logprobs = top_logprobs.map(|_| Vec::new());
     let mut generated_local = 0usize;
 
@@ -2649,7 +2894,7 @@ mod tests {
         pipe.finish(&mut evs);
         let mut r = String::new();
         let mut c = String::new();
-        let mut calls = Vec::new();
+        let mut calls = ToolCallAccumulator::default();
         let mut out_lps = Some(Vec::new());
         absorb_tracked_events(&mut evs, &mut r, &mut c, &mut calls, &mut out_lps);
         let lps = out_lps.unwrap();
@@ -2789,5 +3034,135 @@ mod tests {
         .await
         .expect("should wake immediately when SSE receiver is dropped");
         assert!(acquired.is_none());
+    }
+
+    #[test]
+    fn health_generate_timeout_parsing_defaults_and_clamps() {
+        let ms = |q: &str| parse_health_timeout(q).map(|d| d.as_millis() as u64);
+        assert_eq!(ms(""), Ok(HEALTH_GENERATE_DEFAULT_TIMEOUT_MS));
+        assert_eq!(ms("other=1"), Ok(HEALTH_GENERATE_DEFAULT_TIMEOUT_MS));
+        assert_eq!(ms("timeout_ms=2500"), Ok(2500));
+        assert_eq!(ms("a=b&timeout_ms=0"), Ok(HEALTH_GENERATE_MIN_TIMEOUT_MS));
+        assert_eq!(ms("timeout_ms=999999999"), Ok(HEALTH_GENERATE_MAX_TIMEOUT_MS));
+        assert!(ms("timeout_ms=-5").is_err());
+        assert!(ms("timeout_ms=").is_err());
+        assert!(ms("timeout_ms=1.5").is_err());
+        assert_eq!(
+            split_target("/health_generate?timeout_ms=5"),
+            ("/health_generate", "timeout_ms=5")
+        );
+        assert!(is_probe_route(&Method::GET, "/health_generate"));
+        assert!(!is_probe_route(&Method::POST, "/health_generate"));
+    }
+
+    #[test]
+    fn tool_call_events_coalesce_and_map_to_openai_sse_deltas() {
+        let evs = coalesce_tracked_events(vec![
+            TrackedChatEvent::Content {
+                text: "Hi".into(),
+                logprobs: Vec::new(),
+            },
+            TrackedChatEvent::ToolCallStart {
+                index: 0,
+                id: "call_1".into(),
+                name: "f".into(),
+                arguments: String::new(),
+            },
+            TrackedChatEvent::ToolCallArgs {
+                index: 0,
+                delta: "{\"a\":".into(),
+            },
+            TrackedChatEvent::ToolCallArgs {
+                index: 0,
+                delta: "1}".into(),
+            },
+            TrackedChatEvent::ToolCallEnd { complete: true },
+            TrackedChatEvent::ToolCallStart {
+                index: 1,
+                id: "call_2".into(),
+                name: "g".into(),
+                arguments: String::new(),
+            },
+            TrackedChatEvent::ToolCallArgs {
+                index: 1,
+                delta: "{\"b\"".into(),
+            },
+        ]);
+        assert_eq!(evs.len(), 4, "args merge into the preceding header of the same call");
+
+        let mut tools = StreamToolCalls::default();
+        let chunks: Vec<Value> = evs
+            .into_iter()
+            .filter_map(|ev| tracked_event_to_sse_chunk(ev, "id", 0, "m", &mut tools))
+            .collect();
+        assert_eq!(chunks.len(), 3);
+        assert_eq!(chunks[0]["choices"][0]["delta"]["content"], "Hi");
+        assert_eq!(
+            chunks[1]["choices"][0]["delta"]["tool_calls"],
+            json!([{"index": 0, "id": "call_1", "type": "function",
+                    "function": {"name": "f", "arguments": "{\"a\":1}"}}])
+        );
+        assert_eq!(
+            chunks[2]["choices"][0]["delta"]["tool_calls"][0]["function"]["arguments"],
+            "{\"b\""
+        );
+        assert!(tools.incomplete(), "call 2 never closed");
+        assert_eq!(tools.finish_reason(true), "stop");
+        assert_eq!(tools.finish_reason(false), "length");
+
+        // A call cut inside its header emits only an incomplete end marker: no SSE delta, but
+        // the stream is flagged truncated so `finish_reason` is not `tool_calls`.
+        let mut tools = StreamToolCalls::default();
+        for ev in [
+            TrackedChatEvent::ToolCallStart {
+                index: 0,
+                id: "call_1".into(),
+                name: "f".into(),
+                arguments: "{}".into(),
+            },
+            TrackedChatEvent::ToolCallEnd { complete: true },
+        ] {
+            let _ = tracked_event_to_sse_chunk(ev, "id", 0, "m", &mut tools);
+        }
+        assert_eq!(tools.finish_reason(false), "tool_calls");
+        assert!(
+            tracked_event_to_sse_chunk(
+                TrackedChatEvent::ToolCallEnd { complete: false },
+                "id",
+                0,
+                "m",
+                &mut tools
+            )
+            .is_none()
+        );
+        assert!(tools.incomplete());
+        assert_eq!(tools.finish_reason(false), "length");
+
+        // A bare argument delta carries only `index` + `function.arguments`.
+        let mut tools = StreamToolCalls::default();
+        let chunk = tracked_event_to_sse_chunk(
+            TrackedChatEvent::ToolCallArgs {
+                index: 3,
+                delta: "x".into(),
+            },
+            "id",
+            0,
+            "m",
+            &mut tools,
+        )
+        .unwrap();
+        assert_eq!(
+            chunk["choices"][0]["delta"],
+            json!({"tool_calls": [{"index": 3, "function": {"arguments": "x"}}]})
+        );
+    }
+
+    #[test]
+    fn chat_finish_reason_requires_every_tool_call_to_complete() {
+        assert_eq!(chat_finish_reason(true, false, false), "tool_calls");
+        assert_eq!(chat_finish_reason(true, false, true), "tool_calls");
+        assert_eq!(chat_finish_reason(true, true, false), "length");
+        assert_eq!(chat_finish_reason(false, false, true), "stop");
+        assert_eq!(chat_finish_reason(false, false, false), "length");
     }
 }

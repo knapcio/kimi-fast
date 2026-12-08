@@ -65,7 +65,8 @@ bool launch_kda_wy_prefill_v7(
     uint8_t* out_fp8_scales,          // [M, 64] or nullptr
     uint32_t M,
     KdaWyScratch& sc,
-    cudaStream_t stream = nullptr);
+    cudaStream_t stream = nullptr,
+    int inter48_override = -1);
 
 // Direct recurrence-only entrypoint on pre-prepared (q, k, v, g_log, rate) for adversarial g in [-5, 0] testing!
 bool launch_kda_wy_recurrence_only_v7(
@@ -78,6 +79,7 @@ bool launch_kda_wy_recurrence_only_v7(
     float* y_out,             // [M, 2048]
     uint32_t M,
     KdaWyScratch& sc,
-    cudaStream_t stream = nullptr);
+    cudaStream_t stream = nullptr,
+    int inter48_override = -1);
 
 }  // namespace kimi_v7

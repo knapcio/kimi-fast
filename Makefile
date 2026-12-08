@@ -21,8 +21,11 @@ endif
 CU_SRCS := \
 	src/kernels_attnres_router.cu \
 	src/kernels_dense_fp8.cu \
+	src/kernels_turbo_w4a8.cu \
+	src/turbo_boot.cu \
 	src/kernels_kda_mla.cu \
 	src/kernels_moe_trellis.cu \
+	src/moe_decode_wht.cu \
 	src/kernels_extra_dspark.cu \
 	src/kimi_comm_v5_ext.cu \
 	src/engine_decode.cu \
@@ -45,24 +48,37 @@ NVME_CACHE_LIB   := nvme_cache_v8/libkimi_nvme_cache_v8.a
 ALL_LIBS         := $(DSPARK_LIB) $(SPEC_BOOST_LIB) $(V5K_LIB) $(CTX_LIB) $(COMM_LIB) $(PACK_LIB) $(SCHED_LIB) $(NVME_CACHE_LIB)
 
 ifneq ($(KIMI_PREFILL_V7),0)
-CU_SRCS        += src/kimi_prefill_v7_bridge.cu
+CU_SRCS        += src/kimi_prefill_v7_bridge.cu src/kimi_prefill_v7_replica.cu
 PREFILL_V7_LIB := prefill_v7/build/libkimi_prefill_v7.a
 ALL_LIBS       += $(PREFILL_V7_LIB)
 endif
 
 LIB_OBJS   := $(CU_SRCS:.cu=.o) $(CPP_SRCS:.cpp=.o)
 
-.PHONY: all clean bench dspark_lib
+.PHONY: all clean bench dspark_lib test test-unit test-unit-build check gate
 
-all: build/libkimi_fast.so build/bench_layer1 build/test_gumbel_golden
+MODEL_DIR          ?= $(HOME)/models/Kimi-K3.1-Pro-exlr8-k1p5
+DRAFT_DIR          ?= $(HOME)/models/Kimi-K3.1-Pro-DSpark
+KIMI_TEST_URL      ?= http://127.0.0.1:8199
+KIMI_NO_DRAFT_URL  ?=
+GOLDEN_FILE        ?= tests/golden_20.json
+REQUIRE_REGRESSION ?= 0
+# 1 => sched_v7 Test 6 (2M/2.5M tail pages) must run; a low-memory skip fails test-unit.
+REQUIRE_TAIL_PAGES ?= 0
+CHECK_FLAGS        ?=
+SPEEDBENCH_DIR     ?= ../speedbench
+
+all: build/libkimi_fast.so build/bench_layer1 build/test_gumbel_golden build/test_kda_ares_parity build/test_turbo_nvfp4
 
 build:
 	mkdir -p build
 
-$(DSPARK_LIB): dspark_tree/kimi_dspark_tree.h dspark_tree/dspark_kernels.cuh dspark_tree/dspark_kernels.cu dspark_tree/dspark_tree_builder.cpp include/kimi_fast.h include/kimi_loader.h
+src/engine_api.o src/engine_batch.o src/engine_decode.o src/engine_prefill.o: spec_boost_v7/copy_index.hpp src/engine_state.h
+
+$(DSPARK_LIB): dspark_tree/kimi_dspark_tree.h dspark_tree/dspark_kernels.cuh dspark_tree/dspark_kernels.cu dspark_tree/dspark_tree_builder.cpp dspark_tree/dspark_verify_host.cpp include/kimi_fast.h include/kimi_loader.h
 	$(MAKE) -C dspark_tree CUDA_HOME="$(CUDA_HOME)" NVCC="$(NVCC)" libdspark_tree.a
 
-$(SPEC_BOOST_LIB): spec_boost_v7/kimi_spec_boost_v7.h spec_boost_v7/sam_grace.hpp spec_boost_v7/sam_grace.cpp spec_boost_v7/dspark_online_ttt.cuh spec_boost_v7/dspark_online_ttt.cu include/kimi_fast.h dspark_tree/kimi_dspark_tree.h
+$(SPEC_BOOST_LIB): spec_boost_v7/kimi_spec_boost_v7.h spec_boost_v7/sam_grace.hpp spec_boost_v7/sam_grace.cpp spec_boost_v7/skeleton_sam.hpp spec_boost_v7/skeleton_sam.cpp spec_boost_v7/draft_rls.cpp spec_boost_v7/spec_coupled.cpp spec_boost_v7/dspark_online_ttt.cuh spec_boost_v7/dspark_online_ttt.cu include/kimi_fast.h dspark_tree/kimi_dspark_tree.h
 	$(MAKE) -C spec_boost_v7 CUDA_HOME="$(CUDA_HOME)" NVCC="$(NVCC)" libkimi_spec_boost_v7.a
 
 $(V5K_LIB): kernels_v5/kda_mla_v5.cu kernels_v5/moe_prefill_full.cu
@@ -71,24 +87,26 @@ $(V5K_LIB): kernels_v5/kda_mla_v5.cu kernels_v5/moe_prefill_full.cu
 $(CTX_LIB): ctx_v6/kimi_ctx_v6.h ctx_v6/dsa_indexer.cu ctx_v6/tree_mla_paged.cu
 	$(MAKE) -C ctx_v6 CUDA_HOME="$(CUDA_HOME)" NVCC="$(NVCC)" CUDA_LIB="$(CUDA_LIB)" libkimi_ctx_v6.a
 
-$(COMM_LIB): comm_v5/kimi_comm_v5.h comm_v5/comm_ptx_v5.cuh comm_v5/comm_proxy_v5.cpp comm_v5/comm_decode_v5.cu comm_v5/comm_prefill_v5.cu
+$(COMM_LIB): sched_v7/sched_page.h comm_v5/kimi_comm_v5.h comm_v5/comm_ptx_v5.cuh comm_v5/comm_prefill_v5.cuh comm_v5/comm_proxy_v5.cpp comm_v5/comm_decode_v5.cu comm_v5/comm_prefill_v5.cu include/kimi_ptx.cuh include/kimi_postwht_pack.cuh
 	$(MAKE) -C comm_v5 build/libkimi_comm_v5.a
 
 $(PACK_LIB): pack_v6/kimi_pack_v6.h pack_v6/kimi_packer_v6.cpp pack_v6/kimi_fast_load_v6.cpp
 	$(MAKE) -C pack_v6 CUDA_HOME="$(CUDA_HOME)" NVCC="$(NVCC)" CUDA_INC="$(CUDA_INC)" CUDA_LIB="$(CUDA_LIB)" libkimi_pack_v6.a
 
-$(SCHED_LIB): sched_v7/sched_v7.h sched_v7/sched_internal.h sched_v7/seq_pool.cpp sched_v7/prefix_cache.cpp sched_v7/batch_sched.cpp sched_v7/batched_kda_swap.cu
+$(SCHED_LIB): include/kimi_ptx.cuh include/kimi_fast.h include/kimi_kda_tree.cuh include/kimi_kda_tree_dfs.cuh include/kimi_kernels.cuh sched_v7/sched_page.h sched_v7/sched_v7.h sched_v7/sched_internal.h sched_v7/seq_pool.cpp sched_v7/prefix_cache.cpp sched_v7/batch_sched.cpp sched_v7/batched_kda_swap.cu
 	$(MAKE) -C sched_v7 CUDA_HOME="$(CUDA_HOME)" NVCC="$(NVCC)" CUDA_INC="$(CUDA_INC)" CUDA_LIB="$(CUDA_LIB)" libkimi_sched_v7.a
 
 $(NVME_CACHE_LIB): nvme_cache_v8/kimi_nvme_cache.h nvme_cache_v8/nvme_cache.cpp
 	$(MAKE) -C nvme_cache_v8 libkimi_nvme_cache_v8.a
 
 ifneq ($(KIMI_PREFILL_V7),0)
-$(PREFILL_V7_LIB): $(wildcard prefill_v7/*.cu prefill_v7/*.h prefill_v7/*.cuh) include/kimi_fast.h include/kimi_ptx.cuh
+$(PREFILL_V7_LIB): $(wildcard prefill_v7/*.cu prefill_v7/*.h prefill_v7/*.cuh) include/kimi_fast.h include/kimi_ptx.cuh include/kimi_turbo.cuh
 	$(MAKE) -C prefill_v7 CUDA_HOME="$(CUDA_HOME)" NVCC="$(NVCC)" build/libkimi_prefill_v7.a
 endif
 
-src/%.o: src/%.cu src/engine_state.h src/kimi_prefill_v7_bridge.h include/kimi_fast.h include/kimi_fast_batch.h include/kimi_ptx.cuh include/kimi_kernels.cuh include/kimi_loader.h include/kimi_comm_v5_ext.h include/kimi_pack_bridge.h dspark_tree/kimi_dspark_tree.h spec_boost_v7/kimi_spec_boost_v7.h comm_v5/kimi_comm_v5.h comm_v5/comm_ptx_v5.cuh comm_v5/comm_decode_v5.cuh sched_v7/sched_v7.h nvme_cache_v8/kimi_nvme_cache.h $(wildcard prefill_v7/*.cuh)
+src/kernels_kda_mla.o: include/kimi_kda_tree.cuh include/kimi_kda_tree_dfs.cuh
+
+src/%.o: src/%.cu sched_v7/sched_page.h src/engine_state.h src/turbo_boot.h include/kimi_turbo.cuh src/kimi_prefill_v7_bridge.h include/kimi_fast.h include/kimi_fast_batch.h include/kimi_ptx.cuh include/kimi_kernels.cuh include/kimi_moe_decode_wht.h include/kimi_loader.h include/kimi_comm_v5_ext.h include/kimi_pack_bridge.h dspark_tree/kimi_dspark_tree.h spec_boost_v7/kimi_spec_boost_v7.h comm_v5/kimi_comm_v5.h comm_v5/comm_ptx_v5.cuh comm_v5/comm_decode_v5.cuh comm_v5/comm_prefill_v5.cuh sched_v7/sched_v7.h nvme_cache_v8/kimi_nvme_cache.h $(wildcard prefill_v7/*.cuh)
 	$(NVCC) $(NVCCFLAGS) -c $< -o $@
 
 src/%.o: src/%.cpp include/kimi_fast.h include/kimi_loader.h include/kimi_pack_bridge.h
@@ -106,14 +124,129 @@ build/test_parity: bench/test_parity_real_layers.cu $(LIB_OBJS) $(ALL_LIBS) | bu
 build/test_v5_prefill: bench/test_v5_prefill.cu $(LIB_OBJS) $(ALL_LIBS) | build
 	$(NVCC) $(NVCCFLAGS) bench/test_v5_prefill.cu $(LIB_OBJS) $(ALL_LIBS) $(LDFLAGS) -o $@
 
+build/test_decode_moe_wht: bench/test_decode_moe_wht.cu src/kernels_moe_trellis.o src/moe_decode_wht.o $(PREFILL_V7_LIB) | build
+	$(NVCC) $(NVCCFLAGS) bench/test_decode_moe_wht.cu src/kernels_moe_trellis.o src/moe_decode_wht.o $(PREFILL_V7_LIB) $(LDFLAGS) -o $@
+
 build/test_v8_batch: bench/test_v8_batch.cu $(LIB_OBJS) $(ALL_LIBS) | build
 	$(NVCC) $(NVCCFLAGS) bench/test_v8_batch.cu $(LIB_OBJS) $(ALL_LIBS) $(LDFLAGS) -o $@
+
+# Opt-in --turbo W4A8: quantizer/expansion/GEMV/GEMM exactness, accuracy vs BF16 and cold-L2 speed vs MXFP8.
+build/test_turbo_nvfp4: bench/test_turbo_nvfp4.cu include/kimi_turbo.cuh $(LIB_OBJS) $(ALL_LIBS) | build
+	$(NVCC) $(NVCCFLAGS) -Xcompiler -fopenmp bench/test_turbo_nvfp4.cu $(LIB_OBJS) $(ALL_LIBS) $(LDFLAGS) -o $@
+
+build/test_wide_single_read: bench/test_wide_single_read.cu $(LIB_OBJS) $(ALL_LIBS) | build
+	$(NVCC) $(NVCCFLAGS) bench/test_wide_single_read.cu $(LIB_OBJS) $(ALL_LIBS) $(LDFLAGS) -o $@
 
 build/test_gumbel_golden: bench/test_gumbel_golden.cu src/kernels_extra_dspark.o | build
 	$(NVCC) $(NVCCFLAGS) bench/test_gumbel_golden.cu src/kernels_extra_dspark.o $(LDFLAGS) -o $@
 
+build/test_kda_ares_parity: bench/test_kda_ares_parity.cu src/kernels_kda_mla.o src/kernels_attnres_router.o | build
+	$(NVCC) $(NVCCFLAGS) bench/test_kda_ares_parity.cu src/kernels_kda_mla.o src/kernels_attnres_router.o $(LDFLAGS) -o $@
+
 bench: build/bench_layer1
 	./build/bench_layer1
+
+# ============================================================================
+# 3-Tier Verification Targets (test-unit / test / check / gate)
+# ============================================================================
+
+CHECK_CMD = python3 scripts/check_invariants.py \
+	--url "$(KIMI_TEST_URL)" \
+	--golden "$(GOLDEN_FILE)" \
+	$(if $(KIMI_NO_DRAFT_URL),--no-draft-url "$(KIMI_NO_DRAFT_URL)",) \
+	$(CHECK_FLAGS)
+
+test-unit-build: build/test_gumbel_golden build/test_kda_ares_parity build/test_wide_single_read build/test_turbo_nvfp4
+	$(MAKE) -C comm_v5 CUDA_HOME="$(CUDA_HOME)" check-c17
+	$(MAKE) -C spec_boost_v7 CUDA_HOME="$(CUDA_HOME)" NVCC="$(NVCC)" test_spec_boost_v7 test_wave_l2_host test_wide_copy
+	$(MAKE) -C dspark_tree CUDA_HOME="$(CUDA_HOME)" NVCC="$(NVCC)" test_coupled_gumbel_gpu
+	$(MAKE) -C sched_v7 CUDA_HOME="$(CUDA_HOME)" NVCC="$(NVCC)" CUDA_INC="$(CUDA_INC)" CUDA_LIB="$(CUDA_LIB)" test_sched_v7
+	$(MAKE) -C nvme_cache_v8 test_nvme_cache
+	$(MAKE) -C ctx_v6 CUDA_HOME="$(CUDA_HOME)" NVCC="$(NVCC)" CUDA_LIB="$(CUDA_LIB)" test_ctx_v6
+	$(MAKE) -C dspark_tree CUDA_HOME="$(CUDA_HOME)" NVCC="$(NVCC)" test_dspark_tree
+ifneq ($(KIMI_PREFILL_V7),0)
+	$(MAKE) -C prefill_v7 CUDA_HOME="$(CUDA_HOME)" NVCC="$(NVCC)" build/test_prefill_v7
+	$(MAKE) build/test_decode_moe_wht
+endif
+
+test-unit: test-unit-build
+	@set -e; \
+	SUMMARY="  [PASS] comm_v5 (check-c17)\n"; \
+	add_row() { SUMMARY="$${SUMMARY}$$1\n"; }; \
+	run_step() { \
+		name="$$1"; shift; \
+		echo ""; echo "=== [UNIT] $${name} ==="; \
+		if "$$@"; then \
+			echo "[PASS] $${name}"; \
+			add_row "  [PASS] $${name}"; \
+		else \
+			rc=$$?; \
+			echo "[FAIL] $${name} (exit $${rc})"; \
+			add_row "  [FAIL] $${name} (exit $${rc})"; \
+			echo ""; echo "=== Unit Test Summary ==="; printf "%b" "$${SUMMARY}"; \
+			exit $${rc}; \
+		fi; \
+	}; \
+	run_step "build/test_gumbel_golden" ./build/test_gumbel_golden; \
+	run_step "build/test_kda_ares_parity" ./build/test_kda_ares_parity; \
+	run_step "build/test_wide_single_read" ./build/test_wide_single_read; \
+	run_step "spec_boost_v7/test_wide_copy" ./spec_boost_v7/test_wide_copy; \
+	run_step "build/test_turbo_nvfp4" ./build/test_turbo_nvfp4 --model-dir "$(MODEL_DIR)" --iters 5; \
+	run_step "spec_boost_v7/test_spec_boost_v7" env KIMI_DSPARK_DIR="$(DRAFT_DIR)" ./spec_boost_v7/test_spec_boost_v7; \
+	run_step "spec_boost_v7/test_wave_l2_host" ./spec_boost_v7/test_wave_l2_host; \
+	run_step "dspark_tree/test_coupled_gumbel_gpu" ./dspark_tree/test_coupled_gumbel_gpu; \
+	run_step "sched_v7/test_sched_v7" ./sched_v7/test_sched_v7 $(if $(filter 1,$(REQUIRE_TAIL_PAGES)),--require-tail-pages,); \
+	run_step "nvme_cache_v8/test_nvme_cache" ./nvme_cache_v8/test_nvme_cache; \
+	if [ -f "$(MODEL_DIR)/dense/exlr8-dense-003.safetensors" ]; then \
+		run_step "ctx_v6/test_ctx_v6" ./ctx_v6/test_ctx_v6 "$(MODEL_DIR)/dense/exlr8-dense-003.safetensors"; \
+	else \
+		echo ""; echo "[SKIP] ctx_v6/test_ctx_v6 (MODEL_DIR weights not found at $(MODEL_DIR)/dense/exlr8-dense-003.safetensors)"; \
+		add_row "  [SKIP] ctx_v6/test_ctx_v6 (MODEL_DIR weights unavailable)"; \
+	fi; \
+	if [ -f "$(DRAFT_DIR)/model.safetensors" ] && [ -f "$(MODEL_DIR)/dense/exlr8-vocab.safetensors" ]; then \
+		run_step "dspark_tree/test_dspark_tree" ./dspark_tree/test_dspark_tree "$(DRAFT_DIR)/model.safetensors" "$(MODEL_DIR)/dense/exlr8-vocab.safetensors"; \
+	else \
+		echo ""; echo "[SKIP] dspark_tree/test_dspark_tree (DRAFT_DIR or MODEL_DIR vocab weights not found)"; \
+		add_row "  [SKIP] dspark_tree/test_dspark_tree (DRAFT_DIR/MODEL_DIR weights unavailable)"; \
+	fi; \
+	if [ "$(KIMI_PREFILL_V7)" != "0" ]; then \
+		run_step "build/test_decode_moe_wht" ./build/test_decode_moe_wht; \
+		if [ -f "$(MODEL_DIR)/dense/exlr8-dense-001.safetensors" ]; then \
+			run_step "prefill_v7/build/test_prefill_v7" ./prefill_v7/build/test_prefill_v7 "$(MODEL_DIR)"; \
+		else \
+			echo ""; echo "[SKIP] prefill_v7/build/test_prefill_v7 (MODEL_DIR weights not found at $(MODEL_DIR))"; \
+			add_row "  [SKIP] prefill_v7/build/test_prefill_v7 (MODEL_DIR weights unavailable)"; \
+		fi; \
+	else \
+		echo ""; echo "[SKIP] prefill_v7/build/test_prefill_v7 (KIMI_PREFILL_V7=0)"; \
+		add_row "  [SKIP] prefill_v7/build/test_prefill_v7 (KIMI_PREFILL_V7=0)"; \
+	fi; \
+	if PATH="$$HOME/.cargo/bin:$$PATH" command -v cargo >/dev/null 2>&1; then \
+		run_step "front (cargo test --locked)" bash -c 'export PATH="$$HOME/.cargo/bin:$$PATH"; cd front && cargo test --locked'; \
+	elif [ "$(REQUIRE_CARGO)" = "1" ]; then \
+		echo "[FAIL] cargo not found and REQUIRE_CARGO=1"; exit 1; \
+	else \
+		echo ""; echo "[SKIP] front (cargo not installed on this host)"; \
+		add_row "  [SKIP] front (cargo not installed)"; \
+	fi; \
+	echo ""; echo "=== Unit Test Summary ==="; printf "%b" "$${SUMMARY}"
+
+check:
+	$(CHECK_CMD)
+
+test: test-unit
+	@if curl -fsS --max-time 3 "$(KIMI_TEST_URL)/health" >/dev/null 2>&1; then \
+		echo ""; echo "=== Live cluster detected at $(KIMI_TEST_URL) — running Tier-2 invariants (make check) ==="; \
+		$(CHECK_CMD); \
+	elif [ "$(REQUIRE_REGRESSION)" = "1" ]; then \
+		echo "[FAIL] REQUIRE_REGRESSION=1 set, but $(KIMI_TEST_URL)/health is unreachable." >&2; \
+		exit 1; \
+	else \
+		echo ""; echo "[INFO] No live cluster reachable at $(KIMI_TEST_URL)/health — skipping Tier-2 check (set REQUIRE_REGRESSION=1 to fail closed)."; \
+	fi
+
+gate:
+	KIMI_TEST_URL="$(KIMI_TEST_URL)" SPEEDBENCH_DIR="$(SPEEDBENCH_DIR)" bash scripts/run_gate.sh
 
 clean:
 	rm -rf build src/*.o

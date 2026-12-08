@@ -7,6 +7,7 @@
 //   [V8-6] Batched kv_len > 2048 (2560-tok) Exact Causal DSA Top-2048 Parity (C=2 vs C=1, 0 diffs!)
 //   [V8-8] C=1 Speculative Step Straddling 256-Tok Boundary + Prefix-Hit Exact Parity (0 diffs!)
 //   [V8-9] Skewed Immediate Release/Reacquire Churn + Fail-Closed top_p < 1.0 at T > 0 Rejection
+#include "../src/engine_state.h"
 #include "kimi_fast.h"
 #include "kimi_fast_batch.h"
 #include "kimi_comm_v5_ext.h"
@@ -14,6 +15,8 @@
 #include "kimi_ctx_v6.h"
 #include "kimi_kernels.cuh"
 #include "sched_v7.h"
+#include "../src/engine_state.h"
+#include <memory>
 
 #include <algorithm>
 #include <cmath>
@@ -531,25 +534,76 @@ static int test_v8_1_to_4_real_engine() {
     return ok8 ? 0 : 1;
 }
 
+// Request logprobs only on the second sample row. Poison the single-stream
+// winners so using that buffer for either sampler deterministically fails.
+static bool check_batch_winner_logprobs(KimiFastHandle* h, float temperature) {
+    auto& engine = *h->eng;
+    uint32_t sids[2]{}, hit = 0;
+    for (uint32_t i = 0; i < 2; ++i) {
+        const uint32_t prompt[] = {791, 1000 + i};
+        if (kimi_fast_seq_acquire(h, prompt, 2, 42 + i, temperature, 1.0f, 3,
+                                  &sids[i], &hit) != KIMI_BATCH_OK) return false;
+    }
+    std::sort(sids, sids + 2);  // Scheduler rows follow sequence ID order.
+    if (kimi_fast_seq_set_logprobs(h, sids[1], 1) != KIMI_BATCH_OK) return false;
+    for (uint32_t step = 0; step < 3; ++step) {
+        KimiBatchSeqResult result[2]{};
+        if (cudaMemsetAsync(engine.d_out_tokens, 0xff, 2 * sizeof(uint32_t), engine.stream_main) != cudaSuccess ||
+            kimi_fast_batch_step(h, sids, 2, result) != KIMI_BATCH_OK) return false;
+        KimiTokenLogprob lp{};
+        uint32_t count = 0;
+        if (kimi_fast_seq_step_logprobs(h, sids[1], &lp, 1, &count) != KIMI_BATCH_OK ||
+            result[1].num_tokens != 1 || count != 1 || lp.top_k != 1 || lp.token_id != result[1].tokens[0]) return false;
+        const auto top = lp.top_token_ids[0];
+        if (temperature == 0 && top != lp.token_id) return false;
+        // The common normalization cancels, including when Gumbel picks a
+        // token outside the requested top-K.
+        __nv_bfloat16 chosen_logit, top_logit;
+        const auto* logits = engine.logits_local + engine.vocab_count;
+        const uint32_t chosen_idx = lp.token_id - engine.vocab_offset;
+        const uint32_t top_idx = top - engine.vocab_offset;
+        if (chosen_idx >= engine.vocab_count || top_idx >= engine.vocab_count ||
+            cudaMemcpy(&chosen_logit, logits + chosen_idx, sizeof(chosen_logit), cudaMemcpyDeviceToHost) != cudaSuccess ||
+            cudaMemcpy(&top_logit, logits + top_idx, sizeof(top_logit), cudaMemcpyDeviceToHost) != cudaSuccess) return false;
+        const float delta = __bfloat162float(chosen_logit) - __bfloat162float(top_logit);
+        if (!(std::fabs(lp.logprob - lp.top_logprobs[0] - delta) <= 1e-5f)) return false;
+    }
+    return kimi_fast_seq_release(h, sids[0]) == KIMI_BATCH_OK && kimi_fast_seq_release(h, sids[1]) == KIMI_BATCH_OK;
+}
+
+static int test_batch_winner_logprobs() {
+    KimiFastConfig cfg{};
+    cfg.pack_path = get_model_dir();
+    cfg.world_size = 1;
+    cfg.max_context = 512;
+    KimiFastHandle* h = nullptr;
+    if (kimi_fast_init(&cfg, &h) != KIMI_FAST_OK) return 1;
+    const bool ok = check_batch_winner_logprobs(h, 0.0f) && check_batch_winner_logprobs(h, 0.85f);
+    kimi_fast_free(h);
+    std::printf("Batched greedy and Gumbel winner logprobs: %s\n", ok ? "PASS" : "FAIL");
+    return ok ? 0 : 1;
+}
+
+static bool check_sharded_allocation(uint32_t tokens, double& gib) {
+    auto cfg = sched_v7_default_config(SCHED_KV_BF16_EXACT);
+    cfg.world_size = 6u;
+    cfg.num_mla_layers = 24u;
+    cfg.num_kda_layers = 69u;
+    cfg.kv_phys_pages = tokens / SCHED_PAGE_TOKENS;
+    SchedPhysicalPlan plan{};
+    if (sched_v7_compute_physical_plan(&cfg, &plan) != SCHED_OK) return false;
+    const uint32_t sharded = (cfg.kv_phys_pages + 5u) / 6u;
+    const uint64_t expected_pages = sharded + 64u;
+    const uint64_t expected_bytes = expected_pages * 24u * SCHED_PAGE_TOKENS * (576u + 128u) * 2u;
+    const uint64_t bytes = plan.mla_kv_slab_bytes + plan.dsa_kv_slab_bytes;
+    gib = double(bytes) / double(1ull << 30);
+    return plan.local_phys_pages == sharded && plan.gpu_kv_pages_allocated == expected_pages &&
+           bytes == expected_bytes;
+}
+
 static int test_v8_5_sharded_kv_and_rdma_partial_merge() {
-    // 1. Verify exact 1M & 2M 6-way sharded BF16 KV allocation math via sched_v7_compute_physical_plan!
-    SchedConfig c1m = sched_v7_default_config(SCHED_KV_BF16_EXACT);
-    c1m.world_size = 6u; c1m.rank = 0u;
-    c1m.num_mla_layers = 24u; c1m.num_kda_layers = 69u;
-    c1m.kv_phys_pages = 1048576u / SCHED_PAGE_TOKENS;
-    SchedPhysicalPlan p1m{};
-    sched_v7_compute_physical_plan(&c1m, &p1m);
-
-    SchedConfig c2m = c1m;
-    c2m.kv_phys_pages = 2097152u / SCHED_PAGE_TOKENS;
-    SchedPhysicalPlan p2m{};
-    sched_v7_compute_physical_plan(&c2m, &p2m);
-
-    double gib_1m = double(p1m.mla_kv_slab_bytes + p1m.dsa_kv_slab_bytes) / double(1024ull * 1024ull * 1024ull);
-    double gib_2m = double(p2m.mla_kv_slab_bytes + p2m.dsa_kv_slab_bytes) / double(1024ull * 1024ull * 1024ull);
-    bool ok_plan = (p1m.gpu_kv_pages_allocated == 683u) && (gib_1m > 5.0 && gib_1m < 6.0) &&
-                   (p2m.gpu_kv_pages_allocated == 1366u) && (gib_2m > 10.5 && gib_2m < 11.8);
-
+    double gib_1m = 0, gib_2m = 0;
+    bool ok_plan = check_sharded_allocation(1u << 20, gib_1m) && check_sharded_allocation(2u << 20, gib_2m);
     // 2. Live 2-process RDMA verification of launch_comm_v5_mla_partial_allgather + ctx_v6_sharded_mla_merge_f32!
     const char* peers = "127.0.0.1:29781,127.0.0.1:29782";
     pid_t pid = fork();
@@ -650,7 +704,7 @@ static int test_v8_5_sharded_kv_and_rdma_partial_merge() {
         constexpr uint32_t N_MLA = 2u;
         constexpr uint32_t MLA_IDX = 1u;
         constexpr uint64_t STRIDE = uint64_t(N_MLA) * 256ull * 576ull;
-        const uint32_t h_gpages[N_LP] = {3u, 0u, 5u, 2u};  // odd -> rank 1 (local 1,2), even -> rank 0 (local 0,1)
+        const uint32_t h_gpages[N_LP] = {SCHED_PAGE_REPL_BIT | 6u, 0u, 5u, SCHED_PAGE_REPL_BIT | 7u};
 
         // 1. Verify launch_comm_v5_dsa_topk_allgather + ctx_v6_dsa_merge_ranks_topk (M=4, world=2, K=2048)
         float *d_ls = nullptr, *d_rs = nullptr, *d_gs = nullptr;
@@ -730,8 +784,8 @@ static int test_v8_5_sharded_kv_and_rdma_partial_merge() {
         std::vector<__nv_bfloat16> h_slab(MAX_LOCAL_P * STRIDE, __float2bfloat16_rn(0.0f));
         for (uint32_t lp = 0u; lp < N_LP; lp++) {
             uint32_t gp = h_gpages[lp];
-            if ((gp % 2u) == rank) {
-                uint32_t local_p = gp / 2u;
+            uint32_t local_p;
+            if (sched_page_decode_local(gp, lp, rank, 2u, true, &local_p)) {
                 __nv_bfloat16* dst = h_slab.data() + uint64_t(local_p) * STRIDE + uint64_t(MLA_IDX) * 256ull * 576ull;
                 std::memcpy(dst, h_full_kv.data() + uint64_t(lp) * 256ull * 576ull, 256ull * 576ull * 2ull);
             }
@@ -845,13 +899,190 @@ static int test_v8_5_sharded_kv_and_rdma_partial_merge() {
     return ok5 ? 0 : 1;
 }
 
-int main() {
+static bool test_c1_verify_budget() {
+    DSparkDraftTree tree{};
+    tree.num_nodes = 12;
+    std::fill_n(tree.step_conf, 3, 0.97f);
+    for (uint32_t i = 1; i < 6; ++i) tree.path_prob[i] = 1.0f - 0.02f * i;
+    // At 2.4 ms per extra row this tail increased the predicted rate.
+    // Charge for both rows of each wider verify bucket.
+    std::fill_n(tree.path_prob + 6, 6, 0.18f);
+    for (uint32_t cap : {6u, 8u, 10u, 12u}) {
+        std::fill(tree.path_prob + 6, tree.path_prob + cap, 0.60f);
+        if (kimi::KimiEngine::choose_verify_budget(tree, true) != cap) return false;
+    }
+    tree.num_nodes = 7;
+    if (kimi::KimiEngine::choose_verify_budget(tree, true) != 6) return false;
+    tree.num_nodes = 12;
+    if (kimi::KimiEngine::choose_verify_budget(tree, false) != 6) return false;
+    std::fill_n(tree.step_conf, 3, 0.90f);
+    if (kimi::KimiEngine::choose_verify_budget(tree, true) != 6) return false;
+    tree.step_conf[0] = 0.30f;
+    return kimi::KimiEngine::choose_verify_budget(tree, true) == 4;
+}
+
+// Replay the production head on the retained target banks and compare every
+// BF16 vocabulary logit against the corresponding scalar decode distribution.
+static bool check_wide_logits(kimi::KimiEngine& e, const std::vector<uint16_t>& reference, uint32_t rows) {
+    for (uint32_t off = 0; off < rows; off += KIMI_MAX_DECODE_M) {
+        const uint32_t n = std::min(rows - off, KIMI_MAX_DECODE_M);
+        kimi::AttnResPtrs ptrs{};
+        ptrs.num_cands = 1u + std::min(KIMI_MAX_BANK, (e.num_layers + KIMI_ATTN_RES_BLOCK - 1) / KIMI_ATTN_RES_BLOCK);
+        for (uint32_t b = 0; b < ptrs.num_cands; ++b) ptrs.cands[b] = e.batch_arena.bank[b] + off * KIMI_HIDDEN;
+        kimi::launch_attn_res_norm(ptrs, e.out_res_norm, e.out_res_proj, e.final_norm,
+                                  e.norm_bf16, e.norm_fp8, e.norm_sc, nullptr, n, e.stream_main);
+        kimi::Fp8Seg seg{e.w_lm_head, e.s_lm_head, e.logits_local, e.vocab_count};
+        kimi::launch_mxfp8_gemv_multi(e.norm_fp8, e.norm_sc, &seg, 1, KIMI_HIDDEN, nullptr, n,
+                                     nullptr, e.stream_main);
+        std::vector<uint16_t> logits(size_t(n) * e.vocab_count);
+        if (cudaMemcpyAsync(logits.data(), e.logits_local, logits.size() * sizeof(uint16_t),
+                            cudaMemcpyDeviceToHost, e.stream_main) != cudaSuccess ||
+            cudaStreamSynchronize(e.stream_main) != cudaSuccess ||
+            !std::equal(logits.begin(), logits.end(), reference.begin() + size_t(off) * e.vocab_count)) {
+            std::fprintf(stderr, "Target logits differ in rows %u..%u\n", off, off + n - 1);
+            return false;
+        }
+    }
+    return true;
+}
+
+// Seed the copy corpus with real one-row target predictions. Acceptance of
+// the entire chain checks every row, including the bonus beyond the last draft.
+// The oracle runs past the wide step, so scalar decode then reads the committed
+// KDA and KV state after full acceptance as well as after a rejection.
+static bool check_wide_copy(KimiFastHandle* h, uint32_t rows, uint32_t mismatch) {
+    constexpr uint32_t after = 4;
+    const uint32_t want = rows + 1 + after;
+    const bool compare_logits = mismatch == 0;
+    if (compare_logits && !h->eng->ensure_batch_arena_ready()) return false;
+    std::vector<uint32_t> prompt(rows == 64 && mismatch == 1 ? 2561 : 513);
+    std::vector<uint16_t> reference(compare_logits ? size_t(rows) * h->eng->vocab_count : 0);
+    for (uint32_t i = 0; i < prompt.size(); ++i) prompt[i] = 1000 + i + rows * 513 + mismatch;
+    std::vector<uint32_t> oracle;
+    uint32_t sid, hit;
+    auto acquire = [&]() {
+        return kimi_fast_seq_acquire(h, prompt.data(), prompt.size(), 42, 0, 1, want,
+                                     &sid, &hit) == KIMI_BATCH_OK;
+    };
+    if (!acquire()) return false;
+    KimiBatchSeqResult r{};
+    for (uint32_t step = 0; oracle.size() < want && step < want + 10; ++step) {
+        h->eng->invalidate_dspark_prime();
+        if (kimi_fast_batch_step(h, &sid, 1, &r) || r.status || r.num_tokens > 1) return false;
+        if (r.num_tokens) {
+            if (compare_logits && !oracle.empty() && oracle.size() <= rows &&
+                cudaMemcpy(reference.data() + (oracle.size() - 1) * h->eng->vocab_count, h->eng->logits_local,
+                           h->eng->vocab_count * sizeof(uint16_t), cudaMemcpyDeviceToHost) != cudaSuccess) return false;
+            oracle.push_back(r.tokens[0]);
+        }
+    }
+    if (oracle.size() != want || kimi_fast_seq_release(h, sid) || !acquire()) return false;
+    do {
+        if (kimi_fast_batch_step(h, &sid, 1, &r) || r.status) return false;
+    } while (r.flags & KIMI_BATCH_RES_PREFILLING);
+    if (r.num_tokens != 1 || r.tokens[0] != oracle[0]) return false;
+    // The corpus ends at the last draft, so the copy proposes exactly `rows` rows.
+    std::vector<uint32_t> corpus(prompt.end() - 8, prompt.end());
+    corpus.insert(corpus.end(), oracle.begin(), oracle.begin() + rows);
+    if (mismatch) corpus[8 + mismatch] = (oracle[mismatch] + 1) % KIMI_VOCAB;
+    if (sam_grace_ingest_corpus(h->eng->sam_ctx, corpus.data(), corpus.size()) != KIMI_FAST_OK)
+        return false;
+    uint32_t tail[1][KIMI_BATCH_TAIL_TOKENS]{};
+    if (kimi_fast_batch_step_wide(h, &sid, 1, &r, tail) || r.status ||
+        r.drafted_tokens != rows - 1 || r.num_tokens != (mismatch ? mismatch : rows)) return false;
+    if (compare_logits && !check_wide_logits(*h->eng, reference, rows)) return false;
+    uint32_t pos = 1;
+    for (uint32_t i = 0; i < r.num_tokens; ++i, ++pos) {
+        uint32_t token = i < KIMI_BATCH_MAX_STEP_TOKENS ? r.tokens[i] : tail[0][i - KIMI_BATCH_MAX_STEP_TOKENS];
+        if (token != oracle[pos]) return false;
+    }
+    // Later scalar steps read only accepted KDA and KV state, after any rejection or full acceptance.
+    while (pos < oracle.size()) {
+        if (kimi_fast_batch_step(h, &sid, 1, &r) || r.status || !r.num_tokens) return false;
+        for (uint32_t i = 0; i < r.num_tokens; ++i)
+            if (pos >= oracle.size() || r.tokens[i] != oracle[pos++]) return false;
+    }
+    return kimi_fast_seq_release(h, sid) == KIMI_BATCH_OK;
+}
+
+static bool check_wide_concurrency(KimiFastHandle* h, uint32_t concurrency) {
+    constexpr uint32_t length = 12;
+    std::vector<uint32_t> ids(concurrency), positions(concurrency, 0);
+    uint32_t oracle[KIMI_BATCH_MAX_CONCURRENCY][length]{};
+    auto acquire = [&](uint32_t index, uint32_t& sid) {
+        const uint32_t prompt[] = {101, 202 + index, 303, 404 + 3u * index};
+        uint32_t hit;
+        return !kimi_fast_seq_acquire(h, prompt, 4, 42, 0, 1, length, &sid, &hit);
+    };
+    for (uint32_t i = 0; i < concurrency; ++i) {
+        uint32_t sid;
+        if (!acquire(i, sid)) return false;
+        for (auto& expected : oracle[i]) {
+            h->eng->invalidate_dspark_prime();
+            KimiBatchSeqResult one{};
+            if (kimi_fast_batch_step(h, &sid, 1, &one) || one.status || one.num_tokens != 1) return false;
+            expected = one.tokens[0];
+        }
+        if (kimi_fast_seq_release(h, sid)) return false;
+    }
+    for (uint32_t i = 0; i < concurrency; ++i) if (!acquire(i, ids[i])) return false;
+    uint32_t peak_rows = 0, completed = 0;
+    for (uint32_t step = 0; step < 32 && !completed; ++step) {
+        std::vector<uint32_t> active, indices;
+        for (uint32_t i = 0; i < concurrency; ++i)
+            if (positions[i] < length) { active.push_back(ids[i]); indices.push_back(i); }
+        if (active.empty()) { completed = 1; break; }
+        KimiBatchSeqResult results[KIMI_BATCH_MAX_CONCURRENCY]{};
+        if (kimi_fast_batch_step(h, active.data(), active.size(), results)) return false;
+        uint32_t rows = 0;
+        for (uint32_t i = 0; i < active.size(); ++i) {
+            const auto& r = results[i];
+            if (r.status) return false;
+            if (r.num_tokens) rows += 1 + r.drafted_tokens;
+            auto& at = positions[indices[i]];
+            for (uint32_t j = 0; j < r.num_tokens; ++j)
+                if (at >= length || r.tokens[j] != oracle[indices[i]][at++]) return false;
+        }
+        peak_rows = std::max(rows, peak_rows);
+    }
+    for (auto id : ids) if (kimi_fast_seq_release(h, id)) return false;
+    std::printf("C=%u peak verify rows=%u\n", concurrency, peak_rows);
+    // C<=8 stays on the graphed B<=16 path; C=9..16 verify three rows per stream.
+    return completed && (concurrency <= 8 ? peak_rows <= KIMI_MAX_DECODE_M : peak_rows == concurrency * 3u);
+}
+
+static int test_wide_verify() {
+    KimiFastConfig cfg{};
+    cfg.pack_path = get_model_dir();
+    cfg.world_size = 1;
+    cfg.max_context = 4096;
+    cfg.enable_dspark = 1;
+    KimiFastHandle* raw = nullptr;
+    if (kimi_fast_init(&cfg, &raw) != KIMI_FAST_OK) return 1;
+    std::unique_ptr<KimiFastHandle, decltype(&kimi_fast_free)> h(raw, kimi_fast_free);
+    for (uint32_t rows : {24u, 32u, 48u, 64u}) {
+        for (uint32_t mismatch : {1u, 0u, rows / 2u}) {
+            if (!check_wide_copy(raw, rows, mismatch)) {
+                std::fprintf(stderr, "Wide copy parity failed at B=%u mismatch=%u\n", rows, mismatch);
+                return 1;
+            }
+        }
+    }
+    for (uint32_t c : {4u, 6u, 8u, 16u}) if (!check_wide_concurrency(raw, c)) return 1;
+    std::puts("Wide greedy verification passed");
+    return 0;
+}
+
+int main(int argc, char** argv) {
+    if (argc == 2 && std::strcmp(argv[1], "--wide") == 0) return test_wide_verify();
     setvbuf(stdout, nullptr, _IONBF, 0);
     printf("=== libkimi_fast.so v8 Continuous Batching + Prefix Cache + 1M-3M Sharded KV Gate ===\n");
+    if (!test_c1_verify_budget()) { std::fprintf(stderr, "Single-stream verify budget failed\n"); return 1; }
     int rc = 0;
     // Run fork()-based live 2-process RDMA test BEFORE parent initializes CUDA!
     rc |= test_v8_5_sharded_kv_and_rdma_partial_merge();
     rc |= test_v8_1_to_4_real_engine();
+    rc |= test_batch_winner_logprobs();
     printf("=== v8 Silicon Gate Summary: %s ===\n", rc == 0 ? "ALL PASS" : "FAIL");
     return rc;
 }

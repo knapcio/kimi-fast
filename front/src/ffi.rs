@@ -59,6 +59,14 @@ pub struct KimiFastConfig {
     pub peers: *const c_char,
 }
 
+/// Versioned options for `kimi_fast_init_v2` (`include/kimi_fast.h::KimiFastInitOptions`).
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct KimiFastInitOptions {
+    pub struct_size: u32,
+    pub enable_turbo: u32,
+}
+
 #[repr(C, align(64))]
 #[derive(Clone, Copy, Debug)]
 pub struct KimiStepState {
@@ -183,6 +191,16 @@ pub struct KimiBatchSeqResult {
     pub reserved: [u64; 4],
 }
 
+impl KimiBatchSeqResult {
+    fn step_tokens<'a>(&'a self, tail: &'a [u32]) -> impl Iterator<Item = u32> + 'a {
+        self.tokens
+            .iter()
+            .chain(tail)
+            .take(self.num_tokens as usize)
+            .copied()
+    }
+}
+
 impl Default for KimiBatchSeqResult {
     fn default() -> Self {
         Self {
@@ -214,6 +232,13 @@ pub struct EngineCaps {
 }
 
 type FnInit = unsafe extern "C" fn(*const KimiFastConfig, *mut *mut KimiFastHandle) -> c_int;
+type FnInitV2 = unsafe extern "C" fn(
+    *const KimiFastConfig,
+    *const KimiFastInitOptions,
+    *mut *mut KimiFastHandle,
+) -> c_int;
+/// Looks up `kimi_fast_init_v2` in a loaded library handle (only called for `--turbo`).
+type InitV2Resolver = fn(*mut c_void) -> Option<FnInitV2>;
 type FnVerify =
     unsafe extern "C" fn(*mut KimiFastHandle, *const KimiStepState, *mut u32, *mut u32) -> c_int;
 type FnPrefill =
@@ -240,15 +265,19 @@ type FnSeqAcquire = unsafe extern "C" fn(
 ) -> i32;
 type FnBatchStep =
     unsafe extern "C" fn(*mut KimiFastHandle, *const u32, u32, *mut KimiBatchSeqResult) -> i32;
+const BATCH_TAIL_TOKENS: usize = 48;
+type BatchTail = [u32; BATCH_TAIL_TOKENS];
+type FnBatchStepWide = unsafe extern "C" fn(
+    *mut KimiFastHandle,
+    *const u32,
+    u32,
+    *mut KimiBatchSeqResult,
+    *mut BatchTail,
+) -> i32;
 type FnSeqRelease = unsafe extern "C" fn(*mut KimiFastHandle, u32) -> i32;
 type FnSeqSetLogprobs = unsafe extern "C" fn(*mut KimiFastHandle, u32, u32) -> i32;
-type FnSeqStepLogprobs = unsafe extern "C" fn(
-    *mut KimiFastHandle,
-    u32,
-    *mut KimiTokenLogprob,
-    u32,
-    *mut u32,
-) -> i32;
+type FnSeqStepLogprobs =
+    unsafe extern "C" fn(*mut KimiFastHandle, u32, *mut KimiTokenLogprob, u32, *mut u32) -> i32;
 
 #[derive(Clone, Copy)]
 struct SingleLogprobsVtable {
@@ -260,6 +289,7 @@ struct SingleLogprobsVtable {
 struct BatchVtable {
     seq_acquire: FnSeqAcquire,
     batch_step: FnBatchStep,
+    batch_step_wide: Option<FnBatchStepWide>,
     seq_release: FnSeqRelease,
     seq_set_logprobs: Option<FnSeqSetLogprobs>,
     seq_step_logprobs: Option<FnSeqStepLogprobs>,
@@ -302,6 +332,7 @@ impl Drop for DlHandle {
 pub struct KimiFastLib {
     _dl: DlHandle,
     init: FnInit,
+    resolve_init_v2: InitV2Resolver,
     step_verify: FnVerify,
     prefill_chunk: FnPrefill,
     commit: FnCommit,
@@ -451,6 +482,11 @@ impl KimiFastLib {
                             batch_step: unsafe {
                                 std::mem::transmute::<*mut c_void, FnBatchStep>(step)
                             },
+                            batch_step_wide: opt_sym("kimi_fast_batch_step_wide").map(
+                                |ptr| unsafe {
+                                    std::mem::transmute::<*mut c_void, FnBatchStepWide>(ptr)
+                                },
+                            ),
                             seq_release: unsafe {
                                 std::mem::transmute::<*mut c_void, FnSeqRelease>(rel)
                             },
@@ -463,6 +499,7 @@ impl KimiFastLib {
                     return Ok(Self {
                         _dl: dl,
                         init,
+                        resolve_init_v2: dl_resolve_init_v2,
                         step_verify,
                         prefill_chunk,
                         commit,
@@ -492,6 +529,54 @@ impl KimiFastLib {
     pub fn load(_explicit: Option<&Path>) -> Result<Self, String> {
         Err("kimi-serve requires Unix dlopen".into())
     }
+
+    /// Creates the engine handle. Without `--turbo` this is the legacy `kimi_fast_init` call and
+    /// `kimi_fast_init_v2` is never looked up, so older libraries behave exactly as before. With
+    /// `--turbo` the library must export `kimi_fast_init_v2`; an older library is rejected here
+    /// instead of silently booting the lossless MXFP8 weights.
+    fn init_handle(
+        &self,
+        cfg: &KimiFastConfig,
+        enable_turbo: bool,
+    ) -> Result<*mut KimiFastHandle, String> {
+        let mut handle: *mut KimiFastHandle = std::ptr::null_mut();
+        let (name, rc) = if enable_turbo {
+            let init_v2 = (self.resolve_init_v2)(self._dl.0).ok_or_else(|| {
+                "--turbo requires a libkimi_fast that exports kimi_fast_init_v2; the loaded \
+                 library is older (rebuild it or run without --turbo)"
+                    .to_string()
+            })?;
+            let opts = KimiFastInitOptions {
+                struct_size: size_of::<KimiFastInitOptions>() as u32,
+                enable_turbo: 1,
+            };
+            // Safety: `cfg`, `opts` and their string pointers stay valid for the call.
+            ("kimi_fast_init_v2", unsafe { init_v2(cfg, &opts, &mut handle) })
+        } else {
+            // Safety: config pointers remain valid for the duration of `kimi_fast_init`.
+            ("kimi_fast_init", unsafe { (self.init)(cfg, &mut handle) })
+        };
+        if rc != 0 || handle.is_null() {
+            return Err(format!("{name} failed with status {rc}"));
+        }
+        Ok(handle)
+    }
+}
+
+#[cfg(unix)]
+fn dl_resolve_init_v2(dl: *mut c_void) -> Option<FnInitV2> {
+    if dl.is_null() {
+        return None;
+    }
+    // Safety: valid dl handle and NUL-terminated symbol name.
+    let ptr = unsafe { dlsym(dl, c"kimi_fast_init_v2".as_ptr()) };
+    // Safety: the symbol signature matches `include/kimi_fast.h`.
+    (!ptr.is_null()).then(|| unsafe { std::mem::transmute::<*mut c_void, FnInitV2>(ptr) })
+}
+
+#[cfg(not(unix))]
+fn dl_resolve_init_v2(_dl: *mut c_void) -> Option<FnInitV2> {
+    None
 }
 
 #[derive(Clone, Debug, Default, Serialize)]
@@ -588,6 +673,12 @@ struct PendingBatchReq {
     params: BatchGenParams,
     cancel: Arc<AtomicBool>,
     tx: tokio_mpsc::Sender<BatchEvent>,
+    /// Jumps the admission queue (used by tiny health probes so a deep backlog of
+    /// regular requests cannot starve them). Bounded by `MAX_CONSECUTIVE_PRIORITY_ADMISSIONS`.
+    priority: bool,
+    /// Opaque caller resource (e.g. a concurrency permit) released only when the scheduler
+    /// drops this request: on completion, error, cancellation sweep, or shutdown.
+    hold: Option<SubmitHold>,
 }
 
 struct ActiveBatchSeq {
@@ -600,6 +691,30 @@ struct ActiveBatchSeq {
     stats: SpecStats,
     cancel: Arc<AtomicBool>,
     tx: tokio_mpsc::Sender<BatchEvent>,
+    /// Released after `seq_release` when the sequence leaves the active set.
+    _hold: Option<SubmitHold>,
+}
+
+/// Opaque resource tied to the scheduler-side lifetime of a submitted request.
+pub type SubmitHold = Box<dyn std::any::Any + Send>;
+
+/// Maximum priority (probe) admissions in a row while a regular request is waiting; the next
+/// free slot then goes to the oldest waiting regular request so probes cannot starve it.
+pub const MAX_CONSECUTIVE_PRIORITY_ADMISSIONS: usize = 2;
+
+/// Chooses which pending request to admit next, given each entry's priority flag in queue
+/// order. The queue head goes first, except after `MAX_CONSECUTIVE_PRIORITY_ADMISSIONS`
+/// consecutive priority admissions, when the oldest regular entry (if any) is chosen instead.
+fn pick_admission(
+    priorities: impl IntoIterator<Item = bool>,
+    consecutive_priority: usize,
+) -> Option<usize> {
+    let mut iter = priorities.into_iter().enumerate();
+    let (_, head_priority) = iter.next()?;
+    if !head_priority || consecutive_priority < MAX_CONSECUTIVE_PRIORITY_ADMISSIONS {
+        return Some(0);
+    }
+    Some(iter.find(|&(_, priority)| !priority).map_or(0, |(idx, _)| idx))
 }
 
 struct SchedInbox {
@@ -645,6 +760,8 @@ impl BatchScheduler {
         &self,
         params: BatchGenParams,
         cancel: Arc<AtomicBool>,
+        priority: bool,
+        hold: Option<SubmitHold>,
     ) -> Result<tokio_mpsc::Receiver<BatchEvent>, String> {
         let (tx, rx) = tokio_mpsc::channel(BATCH_EVENT_CHANNEL_CAPACITY);
         let (lock, cvar) = &*self.inbox;
@@ -652,7 +769,14 @@ impl BatchScheduler {
         if g.shutdown {
             return Err("batch scheduler shutting down".into());
         }
-        g.queue.push_back(PendingBatchReq { params, cancel, tx });
+        let req = PendingBatchReq {
+            params,
+            cancel,
+            tx,
+            priority,
+            hold,
+        };
+        g.queue.push_back(req);
         cvar.notify_one();
         Ok(rx)
     }
@@ -678,6 +802,253 @@ impl Drop for BatchScheduler {
     }
 }
 
+/// Routes one sequence's batch-step result to its HTTP handler. Returns true when the
+/// sequence finished, failed, or lost its client and must be released.
+fn route_step_result(
+    seq: &mut ActiveBatchSeq,
+    res: &KimiBatchSeqResult,
+    vtable: &BatchVtable,
+    handle: *mut KimiFastHandle,
+    raw_lps: &mut Vec<KimiTokenLogprob>,
+    tail: &[u32],
+) -> bool {
+    if res.status != 0 {
+        let _ = seq.tx.try_send(BatchEvent::Error(format!(
+            "kimi_fast_batch_step seq {} failed: {}",
+            seq.seq_id, res.status
+        )));
+        return true;
+    }
+
+    let drafted = u64::from(res.drafted_tokens);
+    let accepted_draft = u64::from(res.accepted_draft_tokens);
+    if drafted > 0 {
+        seq.stats.record(drafted, accepted_draft);
+    }
+
+    // Wide steps return tokens beyond KIMI_BATCH_MAX_STEP_TOKENS in `tail`.
+    let count = res.num_tokens as usize;
+    if count > res.tokens.len() + tail.len() {
+        let _ = seq
+            .tx
+            .try_send(BatchEvent::Error(format!("Invalid result length {count}")));
+        return true;
+    }
+    let mut lp_ready = false;
+    if count > 0
+        && let Some(req_k) = seq.top_logprobs
+    {
+        let Some(step_lp) = vtable.seq_step_logprobs else {
+            let _ = seq.tx.try_send(BatchEvent::Error(
+                "kimi_fast_seq_step_logprobs unavailable".into(),
+            ));
+            return true;
+        };
+        if raw_lps.len() < KIMI_BATCH_MAX_STEP_TOKENS {
+            raw_lps.resize(KIMI_BATCH_MAX_STEP_TOKENS, KimiTokenLogprob::default());
+        }
+        let mut lp_cnt: u32 = 0;
+        // Safety: handle owned exclusively by worker; raw_lps sized to KIMI_BATCH_MAX_STEP_TOKENS.
+        let lprc = unsafe {
+            step_lp(
+                handle,
+                seq.seq_id,
+                raw_lps.as_mut_ptr(),
+                KIMI_BATCH_MAX_STEP_TOKENS as u32,
+                &mut lp_cnt,
+            )
+        };
+        if lprc != 0 || (lp_cnt as usize) < count {
+            let _ = seq.tx.try_send(BatchEvent::Error(format!(
+                "kimi_fast_seq_step_logprobs failed for seq {}: rc={lprc}, count={lp_cnt}/{count}",
+                seq.seq_id
+            )));
+            return true;
+        }
+        lp_ready = req_k <= KIMI_MAX_TOP_LOGPROBS;
+    }
+
+    let mut emit_toks: Vec<u32> = Vec::with_capacity(count);
+    let mut emit_logprobs: Vec<TokenLogprob> = if lp_ready {
+        Vec::with_capacity(count)
+    } else {
+        Vec::new()
+    };
+    let mut hit_stop = false;
+    let mut hit_len = false;
+    for (tok_idx, tok) in res.step_tokens(tail).enumerate() {
+        if seq.stop_ids.contains(&tok) {
+            hit_stop = true;
+            break;
+        }
+        emit_toks.push(tok);
+        if lp_ready && let Some(req_k) = seq.top_logprobs {
+            emit_logprobs.push(raw_lps[tok_idx].into_token_logprob(req_k));
+        }
+        seq.generated += 1;
+        if seq.generated >= seq.max_tokens {
+            hit_len = true;
+            break;
+        }
+    }
+
+    let mut client_gone = seq.cancel.load(Ordering::Acquire) || seq.tx.is_closed();
+    if !client_gone
+        && (!emit_toks.is_empty() || drafted > 0)
+        && seq
+            .tx
+            .try_send(BatchEvent::Tokens {
+                tokens: emit_toks,
+                logprobs: emit_logprobs,
+                drafted,
+                accepted: accepted_draft,
+            })
+            .is_err()
+    {
+        // Bounded channel full or closed: abort sequence immediately to protect worker memory.
+        client_gone = true;
+    }
+
+    let engine_finished = (res.flags & KIMI_BATCH_RES_FINISHED) != 0;
+    if hit_stop || hit_len || engine_finished || client_gone {
+        if !client_gone {
+            let _ = seq.tx.try_send(BatchEvent::Done {
+                generated: seq.generated,
+                hit_stop: hit_stop || (engine_finished && !hit_len),
+                prefix_hit_tokens: seq.prefix_hit_tokens,
+                stats: seq.stats.clone(),
+            });
+        }
+        true
+    } else {
+        false
+    }
+}
+
+
+fn admit_pending(
+    guard: &HandleGuard,
+    vtable: BatchVtable,
+    max_concurrency: usize,
+    active: &mut Vec<ActiveBatchSeq>,
+    pending: &mut VecDeque<PendingBatchReq>,
+    zombie_releases: &mut Vec<u32>,
+    healthy: &AtomicBool,
+    prefix_counters: &PrefixCacheCounters,
+    release_seq: &impl Fn(u32, &mut Vec<u32>),
+    consecutive_priority: &mut usize,
+) {
+    // 3. Admit pending requests up to `max_concurrency` (counting unreleased zombie slots!).
+    while active.len() + zombie_releases.len() < max_concurrency {
+        let Some(req) = pick_admission(pending.iter().map(|r| r.priority), *consecutive_priority)
+            .and_then(|idx| pending.remove(idx))
+        else {
+            break;
+        };
+        if req.cancel.load(Ordering::Acquire) || req.tx.is_closed() {
+            continue;
+        }
+        if req.params.prompt.is_empty() {
+            let _ = req.tx.try_send(BatchEvent::Error("empty prompt".into()));
+            continue;
+        }
+        if !healthy.load(Ordering::Acquire) {
+            let _ = req.tx.try_send(BatchEvent::Error(
+                "engine unhealthy after prior fatal device/RDMA error".into(),
+            ));
+            continue;
+        }
+
+        let mut seq_id: u32 = 0;
+        let mut prefix_hit: u32 = 0;
+        // Safety: handle owned exclusively by worker; prompt buffer lives across the FFI call.
+        let rc = unsafe {
+            (vtable.seq_acquire)(
+                guard.handle,
+                req.params.prompt.as_ptr(),
+                req.params.prompt.len() as u32,
+                req.params.seed,
+                req.params.temperature,
+                req.params.top_p,
+                req.params.max_tokens.max(1) as u32,
+                &mut seq_id,
+                &mut prefix_hit,
+            )
+        };
+
+        if rc == 0 {
+            let prompt_len_u32 = req.params.prompt.len() as u32;
+            if prefix_hit > prompt_len_u32
+                || !prefix_hit.is_multiple_of(KIMI_BATCH_PREFIX_BLOCK_TOKENS)
+            {
+                release_seq(seq_id, zombie_releases);
+                let _ = req.tx.try_send(BatchEvent::Error(format!(
+                    "kimi_fast_seq_acquire returned invalid prefix_hit_tokens={prefix_hit} for prompt_len={prompt_len_u32}"
+                )));
+                continue;
+            }
+            prefix_counters.record_acquire(u64::from(prefix_hit));
+            if let Some(req_k) = req.params.top_logprobs {
+                let Some(set_lp) = vtable.seq_set_logprobs else {
+                    release_seq(seq_id, zombie_releases);
+                    let _ = req.tx.try_send(BatchEvent::Error(
+                        "logprobs symbols unavailable in loaded libkimi_fast.so".into(),
+                    ));
+                    continue;
+                };
+                let extract_k = (req_k as u32).clamp(1, KIMI_MAX_TOP_LOGPROBS as u32);
+                // Safety: seq_id was just acquired and guard.handle is exclusively owned here.
+                let lprc = unsafe { set_lp(guard.handle, seq_id, extract_k) };
+                if lprc != 0 {
+                    release_seq(seq_id, zombie_releases);
+                    let _ = req.tx.try_send(BatchEvent::Error(format!(
+                        "kimi_fast_seq_set_logprobs failed: {lprc}"
+                    )));
+                    continue;
+                }
+            }
+            if req
+                .tx
+                .try_send(BatchEvent::Admitted {
+                    prefix_hit_tokens: prefix_hit,
+                })
+                .is_err()
+            {
+                release_seq(seq_id, zombie_releases);
+                continue;
+            }
+            *consecutive_priority = if req.priority {
+                *consecutive_priority + 1
+            } else {
+                0
+            };
+            active.push(ActiveBatchSeq {
+                seq_id,
+                max_tokens: req.params.max_tokens.max(1),
+                stop_ids: req.params.stop_ids,
+                top_logprobs: req.params.top_logprobs,
+                generated: 0,
+                prefix_hit_tokens: prefix_hit,
+                stats: SpecStats::default(),
+                cancel: req.cancel,
+                tx: req.tx,
+                _hold: req.hold,
+            });
+        } else if rc == KIMI_BATCH_ERR_ADMISSION || (rc == -2 && !active.is_empty()) {
+            // Transient admission backpressure: requeue at front and step active sequences first.
+            pending.push_front(req);
+            break;
+        } else {
+            if rc <= -2 && rc != KIMI_BATCH_ERR_ADMISSION && rc != -11 && rc != -12 {
+                healthy.store(false, Ordering::Release);
+            }
+            let _ = req.tx.try_send(BatchEvent::Error(format!(
+                "kimi_fast_seq_acquire failed: {rc}"
+            )));
+        }
+    }
+}
+
 fn run_batch_worker(
     guard: HandleGuard,
     vtable: BatchVtable,
@@ -690,6 +1061,7 @@ fn run_batch_worker(
     let mut active: Vec<ActiveBatchSeq> = Vec::with_capacity(max_concurrency);
     let mut zombie_releases: Vec<u32> = Vec::new();
     let mut raw_lps: Vec<KimiTokenLogprob> = Vec::new();
+    let mut consecutive_priority: usize = 0;
 
     let release_seq = |seq_id: u32, zombies: &mut Vec<u32>| {
         // Safety: handle owned exclusively by this worker thread; seq_id came from seq_acquire.
@@ -719,7 +1091,13 @@ fn run_batch_worker(
                 };
             }
             while let Some(req) = g.queue.pop_front() {
-                pending.push_back(req);
+                if req.priority {
+                    // FIFO among priority requests, ahead of every regular request.
+                    let pos = pending.iter().take_while(|r| r.priority).count();
+                    pending.insert(pos, req);
+                } else {
+                    pending.push_back(req);
+                }
             }
             g.shutdown
         };
@@ -757,107 +1135,18 @@ fn run_batch_worker(
             }
         }
 
-        // 3. Admit pending requests up to `max_concurrency` (counting unreleased zombie slots!).
-        while active.len() + zombie_releases.len() < max_concurrency {
-            let Some(req) = pending.pop_front() else {
-                break;
-            };
-            if req.cancel.load(Ordering::Acquire) || req.tx.is_closed() {
-                continue;
-            }
-            if req.params.prompt.is_empty() {
-                let _ = req.tx.try_send(BatchEvent::Error("empty prompt".into()));
-                continue;
-            }
-            if !healthy.load(Ordering::Acquire) {
-                let _ = req.tx.try_send(BatchEvent::Error(
-                    "engine unhealthy after prior fatal device/RDMA error".into(),
-                ));
-                continue;
-            }
-
-            let mut seq_id: u32 = 0;
-            let mut prefix_hit: u32 = 0;
-            // Safety: handle owned exclusively by worker; prompt buffer lives across the FFI call.
-            let rc = unsafe {
-                (vtable.seq_acquire)(
-                    guard.handle,
-                    req.params.prompt.as_ptr(),
-                    req.params.prompt.len() as u32,
-                    req.params.seed,
-                    req.params.temperature,
-                    req.params.top_p,
-                    req.params.max_tokens.max(1) as u32,
-                    &mut seq_id,
-                    &mut prefix_hit,
-                )
-            };
-
-            if rc == 0 {
-                let prompt_len_u32 = req.params.prompt.len() as u32;
-                if prefix_hit > prompt_len_u32
-                    || !prefix_hit.is_multiple_of(KIMI_BATCH_PREFIX_BLOCK_TOKENS)
-                {
-                    release_seq(seq_id, &mut zombie_releases);
-                    let _ = req.tx.try_send(BatchEvent::Error(format!(
-                        "kimi_fast_seq_acquire returned invalid prefix_hit_tokens={prefix_hit} for prompt_len={prompt_len_u32}"
-                    )));
-                    continue;
-                }
-                prefix_counters.record_acquire(u64::from(prefix_hit));
-                if let Some(req_k) = req.params.top_logprobs {
-                    let Some(set_lp) = vtable.seq_set_logprobs else {
-                        release_seq(seq_id, &mut zombie_releases);
-                        let _ = req.tx.try_send(BatchEvent::Error(
-                            "logprobs symbols unavailable in loaded libkimi_fast.so".into(),
-                        ));
-                        continue;
-                    };
-                    let extract_k = (req_k as u32).clamp(1, KIMI_MAX_TOP_LOGPROBS as u32);
-                    // Safety: seq_id was just acquired and guard.handle is exclusively owned here.
-                    let lprc = unsafe { set_lp(guard.handle, seq_id, extract_k) };
-                    if lprc != 0 {
-                        release_seq(seq_id, &mut zombie_releases);
-                        let _ = req.tx.try_send(BatchEvent::Error(format!(
-                            "kimi_fast_seq_set_logprobs failed: {lprc}"
-                        )));
-                        continue;
-                    }
-                }
-                if req
-                    .tx
-                    .try_send(BatchEvent::Admitted {
-                        prefix_hit_tokens: prefix_hit,
-                    })
-                    .is_err()
-                {
-                    release_seq(seq_id, &mut zombie_releases);
-                    continue;
-                }
-                active.push(ActiveBatchSeq {
-                    seq_id,
-                    max_tokens: req.params.max_tokens.max(1),
-                    stop_ids: req.params.stop_ids,
-                    top_logprobs: req.params.top_logprobs,
-                    generated: 0,
-                    prefix_hit_tokens: prefix_hit,
-                    stats: SpecStats::default(),
-                    cancel: req.cancel,
-                    tx: req.tx,
-                });
-            } else if rc == KIMI_BATCH_ERR_ADMISSION || (rc == -2 && !active.is_empty()) {
-                // Transient admission backpressure: requeue at front and step active sequences first.
-                pending.push_front(req);
-                break;
-            } else {
-                if rc <= -2 && rc != KIMI_BATCH_ERR_ADMISSION && rc != -11 && rc != -12 {
-                    healthy.store(false, Ordering::Release);
-                }
-                let _ = req.tx.try_send(BatchEvent::Error(format!(
-                    "kimi_fast_seq_acquire failed: {rc}"
-                )));
-            }
-        }
+        admit_pending(
+            &guard,
+            vtable,
+            max_concurrency,
+            &mut active,
+            &mut pending,
+            &mut zombie_releases,
+            &healthy,
+            &prefix_counters,
+            &release_seq,
+            &mut consecutive_priority,
+        );
 
         if active.is_empty() {
             // If no sequences are active and pending requests cannot be admitted, fail cleanly
@@ -881,14 +1170,25 @@ fn run_batch_worker(
             seq_ids[idx] = seq.seq_id;
         }
 
-        // Safety: handle owned exclusively by worker; arrays sized to n_active <= 16.
+        let mut tails = [[0; BATCH_TAIL_TOKENS]; KIMI_BATCH_MAX_CONCURRENCY];
+        // Safety: the worker owns the handle and both output arrays cover every active sequence.
         let rc = unsafe {
-            (vtable.batch_step)(
-                guard.handle,
-                seq_ids.as_ptr(),
-                n_active as u32,
-                results.as_mut_ptr(),
-            )
+            if let Some(step) = vtable.batch_step_wide {
+                step(
+                    guard.handle,
+                    seq_ids.as_ptr(),
+                    n_active as u32,
+                    results.as_mut_ptr(),
+                    tails.as_mut_ptr(),
+                )
+            } else {
+                (vtable.batch_step)(
+                    guard.handle,
+                    seq_ids.as_ptr(),
+                    n_active as u32,
+                    results.as_mut_ptr(),
+                )
+            }
         };
 
         if rc != 0 {
@@ -913,110 +1213,19 @@ fn run_batch_worker(
             else {
                 continue;
             };
-            let seq = &mut active[active_idx];
-            if res.status != 0 {
-                let _ = seq.tx.try_send(BatchEvent::Error(format!(
-                    "kimi_fast_batch_step seq {} failed: {}",
-                    seq.seq_id, res.status
-                )));
-                finished_indices.push(active_idx);
-                continue;
-            }
-
-            let drafted = u64::from(res.drafted_tokens);
-            let accepted_draft = u64::from(res.accepted_draft_tokens);
-            if drafted > 0 {
-                seq.stats.record(drafted, accepted_draft);
-            }
-
-            let count = (res.num_tokens as usize).min(KIMI_BATCH_MAX_STEP_TOKENS);
-            let mut lp_ready = false;
-            if count > 0
-                && let Some(req_k) = seq.top_logprobs
-            {
-                let Some(step_lp) = vtable.seq_step_logprobs else {
-                    let _ = seq.tx.try_send(BatchEvent::Error(
-                        "kimi_fast_seq_step_logprobs unavailable".into(),
-                    ));
-                    finished_indices.push(active_idx);
-                    continue;
-                };
-                if raw_lps.len() < KIMI_BATCH_MAX_STEP_TOKENS {
-                    raw_lps.resize(KIMI_BATCH_MAX_STEP_TOKENS, KimiTokenLogprob::default());
-                }
-                let mut lp_cnt: u32 = 0;
-                // Safety: guard.handle owned exclusively by worker; raw_lps sized to KIMI_BATCH_MAX_STEP_TOKENS.
-                let lprc = unsafe {
-                    step_lp(
-                        guard.handle,
-                        seq.seq_id,
-                        raw_lps.as_mut_ptr(),
-                        KIMI_BATCH_MAX_STEP_TOKENS as u32,
-                        &mut lp_cnt,
-                    )
-                };
-                if lprc != 0 || (lp_cnt as usize) < count {
-                    let _ = seq.tx.try_send(BatchEvent::Error(format!(
-                        "kimi_fast_seq_step_logprobs failed for seq {}: rc={lprc}, count={lp_cnt}/{count}",
-                        seq.seq_id
-                    )));
-                    finished_indices.push(active_idx);
-                    continue;
-                }
-                lp_ready = req_k <= KIMI_MAX_TOP_LOGPROBS;
-            }
-
-            let mut emit_toks: Vec<u32> = Vec::with_capacity(count);
-            let mut emit_logprobs: Vec<TokenLogprob> = if lp_ready {
-                Vec::with_capacity(count)
+            let tail: &[u32] = if vtable.batch_step_wide.is_some() {
+                &tails[res_idx]
             } else {
-                Vec::new()
+                &[]
             };
-            let mut hit_stop = false;
-            let mut hit_len = false;
-            for (tok_idx, &tok) in res.tokens.iter().take(count).enumerate() {
-                if seq.stop_ids.contains(&tok) {
-                    hit_stop = true;
-                    break;
-                }
-                emit_toks.push(tok);
-                if lp_ready && let Some(req_k) = seq.top_logprobs {
-                    emit_logprobs.push(raw_lps[tok_idx].into_token_logprob(req_k));
-                }
-                seq.generated += 1;
-                if seq.generated >= seq.max_tokens {
-                    hit_len = true;
-                    break;
-                }
-            }
-
-            let mut client_gone = seq.cancel.load(Ordering::Acquire) || seq.tx.is_closed();
-            if !client_gone
-                && (!emit_toks.is_empty() || drafted > 0)
-                && seq
-                    .tx
-                    .try_send(BatchEvent::Tokens {
-                        tokens: emit_toks,
-                        logprobs: emit_logprobs,
-                        drafted,
-                        accepted: accepted_draft,
-                    })
-                    .is_err()
-            {
-                // Bounded channel full or closed: abort sequence immediately to protect worker memory.
-                client_gone = true;
-            }
-
-            let engine_finished = (res.flags & KIMI_BATCH_RES_FINISHED) != 0;
-            if hit_stop || hit_len || engine_finished || client_gone {
-                if !client_gone {
-                    let _ = seq.tx.try_send(BatchEvent::Done {
-                        generated: seq.generated,
-                        hit_stop: hit_stop || (engine_finished && !hit_len),
-                        prefix_hit_tokens: seq.prefix_hit_tokens,
-                        stats: seq.stats.clone(),
-                    });
-                }
+            if route_step_result(
+                &mut active[active_idx],
+                res,
+                &vtable,
+                guard.handle,
+                &mut raw_lps,
+                tail,
+            ) {
                 finished_indices.push(active_idx);
             }
         }
@@ -1049,6 +1258,16 @@ pub struct FastEngine {
 
 impl FastEngine {
     pub fn open(lib: KimiFastLib, p: &InitParams<'_>) -> Result<Self, String> {
+        Self::open_with_turbo(lib, p, false)
+    }
+
+    /// Like [`FastEngine::open`]; `enable_turbo` selects the opt-in lossy W4A8 dense decode weights
+    /// (`--turbo`). Every rank of a cluster must pass the same value (checked by the startup digest).
+    pub fn open_with_turbo(
+        lib: KimiFastLib,
+        p: &InitParams<'_>,
+        enable_turbo: bool,
+    ) -> Result<Self, String> {
         let pack_c =
             CString::new(p.pack_path.to_string_lossy().as_ref()).map_err(|e| e.to_string())?;
         let rdma_c = CString::new(p.rdma_devs).map_err(|e| e.to_string())?;
@@ -1067,12 +1286,7 @@ impl FastEngine {
             peers: peers_c.as_ptr(),
         };
 
-        let mut handle: *mut KimiFastHandle = std::ptr::null_mut();
-        // Safety: config pointers remain valid for the duration of `kimi_fast_init`.
-        let rc = unsafe { (lib.init)(&cfg, &mut handle) };
-        if rc != 0 || handle.is_null() {
-            return Err(format!("kimi_fast_init failed with status {rc}"));
-        }
+        let handle = lib.init_handle(&cfg, enable_turbo)?;
 
         // Fail-closed capability negotiation via `kimi_fast_query_caps`.
         // Batched mode & stochastic sampling require a valid `abi_version == 1` caps response.
@@ -1195,11 +1409,38 @@ impl FastEngine {
         params: BatchGenParams,
         cancel: Arc<AtomicBool>,
     ) -> Result<tokio_mpsc::Receiver<BatchEvent>, String> {
+        self.submit_batch_inner(params, cancel, false, None)
+    }
+
+    /// Like `submit_batch`, but admitted ahead of queued regular requests (at most
+    /// `MAX_CONSECUTIVE_PRIORITY_ADMISSIONS` in a row while a regular request waits). Intended
+    /// only for minimal health probes (`max_tokens = 1`).
+    ///
+    /// `hold` is dropped only when the scheduler worker discards the request (completion,
+    /// error, cancellation sweep, or shutdown), never merely because the caller stopped
+    /// waiting. Passing a concurrency permit therefore bounds requests that are still owned
+    /// by a stalled native call.
+    pub fn submit_batch_priority(
+        &self,
+        params: BatchGenParams,
+        cancel: Arc<AtomicBool>,
+        hold: SubmitHold,
+    ) -> Result<tokio_mpsc::Receiver<BatchEvent>, String> {
+        self.submit_batch_inner(params, cancel, true, Some(hold))
+    }
+
+    fn submit_batch_inner(
+        &self,
+        params: BatchGenParams,
+        cancel: Arc<AtomicBool>,
+        priority: bool,
+        hold: Option<SubmitHold>,
+    ) -> Result<tokio_mpsc::Receiver<BatchEvent>, String> {
         if !self.healthy.load(Ordering::Acquire) {
             return Err("engine unhealthy after prior fatal device/RDMA error".into());
         }
         match &self.mode {
-            EngineMode::Batched(sched) => sched.submit(params, cancel),
+            EngineMode::Batched(sched) => sched.submit(params, cancel, priority, hold),
             EngineMode::SingleStream(_) => {
                 Err("batched API unavailable on single-stream libkimi_fast.so".into())
             }
@@ -1665,6 +1906,20 @@ mod tests {
     use std::mem::{align_of, offset_of, size_of};
 
     #[test]
+    fn wide_step_tokens_preserve_order_and_length() {
+        let mut result = KimiBatchSeqResult::default();
+        for (i, token) in result.tokens.iter_mut().enumerate() {
+            *token = i as u32;
+        }
+        let tail: BatchTail = std::array::from_fn(|i| (i + KIMI_BATCH_MAX_STEP_TOKENS) as u32);
+        for count in [0, 1, 16, 17, 24, 32, 48, 64] {
+            result.num_tokens = count;
+            assert!(result.step_tokens(&tail).eq(0..count));
+        }
+        assert!(result.step_tokens(&[]).eq(0..16));
+    }
+
+    #[test]
     fn abi_layout_matches_c_header() {
         assert_eq!(align_of::<KimiFastConfig>(), 8);
         assert_eq!(size_of::<KimiFastConfig>(), 56);
@@ -1678,6 +1933,11 @@ mod tests {
         assert_eq!(offset_of!(KimiFastConfig, pack_path), 32);
         assert_eq!(offset_of!(KimiFastConfig, rdma_devs), 40);
         assert_eq!(offset_of!(KimiFastConfig, peers), 48);
+
+        assert_eq!(align_of::<KimiFastInitOptions>(), 4);
+        assert_eq!(size_of::<KimiFastInitOptions>(), 8);
+        assert_eq!(offset_of!(KimiFastInitOptions, struct_size), 0);
+        assert_eq!(offset_of!(KimiFastInitOptions, enable_turbo), 4);
 
         assert_eq!(align_of::<KimiStepState>(), 64);
         assert_eq!(size_of::<KimiStepState>(), 384);
@@ -1744,5 +2004,206 @@ mod tests {
             err.contains("kimi_explicit_missing_lib.so"),
             "error should reference explicit --lib path: {err}"
         );
+    }
+
+    #[test]
+    fn priority_admission_is_bounded_while_regular_requests_wait() {
+        let (p, r) = (true, false);
+        // Below the cap the queue head (a priority probe) is admitted first.
+        assert_eq!(pick_admission([p, p, r], 0), Some(0));
+        assert_eq!(pick_admission([p, p, r], 1), Some(0));
+        // After the cap, the oldest waiting regular request jumps ahead of further probes.
+        assert_eq!(pick_admission([p, p, r, r], MAX_CONSECUTIVE_PRIORITY_ADMISSIONS), Some(2));
+        // With no regular request waiting, probes keep going.
+        assert_eq!(pick_admission([p, p], MAX_CONSECUTIVE_PRIORITY_ADMISSIONS + 5), Some(0));
+        // A regular head is always admitted in order.
+        assert_eq!(pick_admission([r, p], MAX_CONSECUTIVE_PRIORITY_ADMISSIONS), Some(0));
+        assert_eq!(pick_admission(std::iter::empty(), 0), None);
+
+        // Simulate a 1-slot engine with a probe backlog that is refilled after every probe
+        // admission: the queued regular request is admitted within the bound.
+        let mut queue: Vec<bool> = vec![p, p, p, p, r];
+        let mut consecutive = 0usize;
+        let mut admitted = Vec::new();
+        while let Some(idx) = pick_admission(queue.iter().copied(), consecutive) {
+            let prio = queue.remove(idx);
+            consecutive = if prio { consecutive + 1 } else { 0 };
+            admitted.push(prio);
+            if prio && admitted.len() < 20 {
+                let pos = queue.iter().take_while(|q| **q).count();
+                queue.insert(pos, p);
+            }
+            if !prio {
+                break;
+            }
+        }
+        assert_eq!(admitted, [p, p, r]);
+    }
+
+    mod mock_init {
+        use super::*;
+        use std::cell::Cell;
+
+        thread_local! {
+            static LEGACY_CALLS: Cell<u32> = const { Cell::new(0) };
+            static V2_CALLS: Cell<u32> = const { Cell::new(0) };
+            static V2_LOOKUPS: Cell<u32> = const { Cell::new(0) };
+            static V2_OPTS: Cell<(u32, u32)> = const { Cell::new((0, 0)) };
+            static FREES: Cell<u32> = const { Cell::new(0) };
+        }
+
+        fn fake_handle() -> *mut KimiFastHandle {
+            std::ptr::NonNull::<KimiFastHandle>::dangling().as_ptr()
+        }
+
+        unsafe extern "C" fn legacy_init(
+            _cfg: *const KimiFastConfig,
+            out: *mut *mut KimiFastHandle,
+        ) -> c_int {
+            LEGACY_CALLS.with(|c| c.set(c.get() + 1));
+            // Safety: `out` points at the caller's handle slot.
+            unsafe { *out = fake_handle() };
+            0
+        }
+
+        unsafe extern "C" fn init_v2(
+            _cfg: *const KimiFastConfig,
+            opts: *const KimiFastInitOptions,
+            out: *mut *mut KimiFastHandle,
+        ) -> c_int {
+            V2_CALLS.with(|c| c.set(c.get() + 1));
+            // Safety: the frontend passes a valid options struct and handle slot.
+            let o = unsafe { *opts };
+            V2_OPTS.with(|c| c.set((o.struct_size, o.enable_turbo)));
+            unsafe { *out = fake_handle() };
+            0
+        }
+
+        unsafe extern "C" fn verify(
+            _: *mut KimiFastHandle,
+            _: *const KimiStepState,
+            _: *mut u32,
+            _: *mut u32,
+        ) -> c_int {
+            -1
+        }
+        unsafe extern "C" fn prefill(
+            _: *mut KimiFastHandle,
+            _: u32,
+            _: *const u32,
+            _: u32,
+            _: u32,
+            _: *mut u32,
+        ) -> c_int {
+            -1
+        }
+        unsafe extern "C" fn commit(
+            _: *mut KimiFastHandle,
+            _: u32,
+            _: *const u32,
+            _: u32,
+        ) -> c_int {
+            -1
+        }
+        unsafe extern "C" fn follower(_: *mut KimiFastHandle) -> c_int {
+            -1
+        }
+        unsafe extern "C" fn free(_: *mut KimiFastHandle) {
+            FREES.with(|c| c.set(c.get() + 1));
+        }
+
+        fn resolve_present(_: *mut c_void) -> Option<FnInitV2> {
+            V2_LOOKUPS.with(|c| c.set(c.get() + 1));
+            Some(init_v2)
+        }
+        fn resolve_absent(_: *mut c_void) -> Option<FnInitV2> {
+            V2_LOOKUPS.with(|c| c.set(c.get() + 1));
+            None
+        }
+
+        fn mock_lib(resolve_init_v2: InitV2Resolver) -> KimiFastLib {
+            KimiFastLib {
+                _dl: DlHandle(std::ptr::null_mut()),
+                init: legacy_init,
+                resolve_init_v2,
+                step_verify: verify,
+                prefill_chunk: prefill,
+                commit,
+                run_follower: follower,
+                free,
+                single_logprobs: None,
+                query_caps: None,
+                batch: None,
+            }
+        }
+
+        fn counters() -> (u32, u32, u32, u32) {
+            (
+                LEGACY_CALLS.with(Cell::get),
+                V2_CALLS.with(Cell::get),
+                V2_LOOKUPS.with(Cell::get),
+                FREES.with(Cell::get),
+            )
+        }
+
+        fn reset() {
+            for c in [&LEGACY_CALLS, &V2_CALLS, &V2_LOOKUPS, &FREES] {
+                c.with(|v| v.set(0));
+            }
+            V2_OPTS.with(|c| c.set((0, 0)));
+        }
+
+        fn open(lib: KimiFastLib, turbo: bool) -> Result<FastEngine, String> {
+            let pack = Path::new("/nonexistent/model");
+            let params = InitParams {
+                rank: 1,
+                world_size: 6,
+                max_context: 4096,
+                max_batch_rows: 1536,
+                enable_ec_mxfp8: false,
+                enable_dspark: false,
+                enable_l2_prefetch: true,
+                pack_path: pack,
+                rdma_devs: "",
+                peers: "",
+                spec_len: 4,
+                tree_budget: None,
+            };
+            FastEngine::open_with_turbo(lib, &params, turbo)
+        }
+
+        #[test]
+        fn turbo_fails_cleanly_without_init_v2_symbol() {
+            reset();
+            let err = open(mock_lib(resolve_absent), true)
+                .err()
+                .expect("--turbo against a library without kimi_fast_init_v2 must fail");
+            assert!(err.contains("kimi_fast_init_v2"), "{err}");
+            assert!(err.contains("--turbo"), "{err}");
+            // Neither init entry point ran, so no engine handle exists and none is freed.
+            assert_eq!(counters(), (0, 0, 1, 0));
+        }
+
+        #[test]
+        fn turbo_uses_init_v2_when_present() {
+            reset();
+            let engine = open(mock_lib(resolve_present), true).expect("--turbo with init_v2");
+            assert_eq!(counters(), (0, 1, 1, 0));
+            assert_eq!(V2_OPTS.with(Cell::get), (8, 1));
+            assert!(!engine.supports_batching());
+            drop(engine);
+            assert_eq!(FREES.with(Cell::get), 1);
+        }
+
+        #[test]
+        fn default_off_uses_legacy_init_and_never_resolves_init_v2() {
+            for resolver in [resolve_absent as InitV2Resolver, resolve_present] {
+                reset();
+                let engine = open(mock_lib(resolver), false).expect("legacy init");
+                assert_eq!(counters(), (1, 0, 0, 0));
+                drop(engine);
+                assert_eq!(FREES.with(Cell::get), 1);
+            }
+        }
     }
 }

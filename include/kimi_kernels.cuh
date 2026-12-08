@@ -19,7 +19,13 @@ struct AttnResPtrs {
     uint32_t num_cands;                             // 1..9
 };
 
-void launch_attn_res_norm(
+// Auto: launched rows <= 6 (explicit_m, or KIMI_MAX_DECODE_M when explicit_m == 0) use the
+// 7-CTA thread-block-cluster kernel (one row spread over 7 SMs, 42 CTAs = one wave on 48 SMs);
+// larger M uses the 448-thread kernel. Legacy forces the latter (parity tests).
+// Both produce bit-identical outputs.
+enum class AttnResImpl : uint32_t { Auto = 0u, Legacy = 1u };
+
+cudaError_t launch_attn_res_norm(
     const AttnResPtrs& ptrs,
     const __nv_bfloat16* res_norm,   // [7168]
     const __nv_bfloat16* res_proj,   // [7168]
@@ -29,7 +35,20 @@ void launch_attn_res_norm(
     uint8_t* out_fp8_scales,         // optional [M, 224] UE8M0
     const KimiStepState* d_state,    // nullptr for explicit M (prefill)
     uint32_t explicit_m,
-    cudaStream_t stream);
+    cudaStream_t stream,
+    AttnResImpl impl = AttnResImpl::Auto);
+
+// True when this device accepts the 7-CTA cluster launch used by AttnResImpl::Auto
+// (selected only when the launched row count is <= 6: one 42-CTA wave on 48 SMs).
+bool attn_res_cluster_active();
+
+// Returns and clears the first launch_attn_res_norm error on this host thread. Capture and
+// step boundaries call it to fail closed when a recorder could not propagate the error.
+cudaError_t attn_res_take_launch_error();
+
+// Latches `err` (if it is the first error on this host thread) for attn_res_take_launch_error(). Used by
+// launchers that cannot return a result to their recorder, e.g. a failed --turbo W4 GEMV dispatch.
+void latch_launch_error(cudaError_t err);
 
 // ============================================================================
 // 2. Fused BF16 Router GEMV + Sigmoid + Bias + Top-16 + Unit-Sum
@@ -81,7 +100,10 @@ struct RdmaQuarterHook {
     uint32_t seq;
 };
 
-void launch_mxfp8_gemv_multi(
+// Returns false when nothing (or not everything) was launched: invalid arguments, or a failed opt-in --turbo W4
+// dispatch (which is also latched for attn_res_take_launch_error(), so recorders that ignore the result still
+// fail closed at their capture or step boundary).
+bool launch_mxfp8_gemv_multi(
     const uint8_t* xq,               // [M, K] E4M3
     const uint8_t* xs,               // [M, K/32] UE8M0
     const Fp8Seg* segs,
@@ -90,15 +112,16 @@ void launch_mxfp8_gemv_multi(
     const KimiStepState* d_state,    // reads active_rows on device (1..16)
     uint32_t explicit_m,
     const RdmaQuarterHook* rdma,     // optional quarter-tile RDMA staging
-    cudaStream_t stream);
+    cudaStream_t stream,
+    bool is_v7 = false);
 
 // Direct-to-decode_send GEMV epilogue (16B aligned uint4 stores over NVLink-C2C) with
 // race-free dynamic bank resolution and prior NIC DMA send-credit wait (CUDA Graph safe).
 void launch_mxfp8_gemv_direct_stage(
     const uint8_t* xq,               // [M, K] E4M3
     const uint8_t* xs,               // [M, K/32] UE8M0
-    const uint8_t* w_tiled,          // L1 tiled [N/8][K/64][8][64] E4M3
-    const uint8_t* ws,               // [N][K/32] UE8M0
+    const uint8_t* w_tiled,          // L1 tiled [N/8][K/64][8][64] or v7 repacked E4M3
+    const uint8_t* ws,               // [N][K/32] or v7 repacked UE8M0
     uint32_t N,
     uint32_t K,
     uint32_t out_row_stride_bf16,    // row stride in BF16 elements inside decode_send
@@ -106,28 +129,31 @@ void launch_mxfp8_gemv_direct_stage(
     uint32_t comm_slot,              // logical decode slot (e.g. ATTN_AR or DOWN_ROUTER_AG)
     const KimiStepState* d_state,
     uint32_t explicit_m,
-    cudaStream_t stream);
+    cudaStream_t stream,
+    bool is_v7 = false);
 
 // Fused BF16->MXFP8 prologue + K=128 MXFP8 GEMV (for KDA w_fb [N=2048, K=128], M=1..16).
 // 0-ULP bit-exact with launch_act_quant_bf16_to_mxfp8 + launch_mxfp8_gemv_multi!
 void launch_mxfp8_gemv_bf16_in_k128(
     const __nv_bfloat16* x_bf16,     // [M, 128] BF16
-    const uint8_t* w_tiled,          // L1 tiled [N/8][2][8][64] E4M3
-    const uint8_t* ws,               // [N][4] UE8M0
+    const uint8_t* w_tiled,          // L1 tiled [N/8][2][8][64] or v7 repacked E4M3
+    const uint8_t* ws,               // [N][4] or v7 repacked UE8M0
     __nv_bfloat16* out,              // [M, N] BF16
     uint32_t N,
     const KimiStepState* d_state,
     uint32_t explicit_m,
-    cudaStream_t stream);
+    cudaStream_t stream,
+    bool is_v7 = false);
 
-void launch_mxfp8_prefill_gemm(
+bool launch_mxfp8_prefill_gemm(
     const uint8_t* xq,               // [M, K] E4M3
     const uint8_t* xs,               // [M, K/32] UE8M0
-    const uint8_t* w_tiled,          // L1 tiled [N/8][K/64][8][64] E4M3
-    const uint8_t* ws,               // [N/32][K/32] UE8M0
+    const uint8_t* w_tiled,          // L1 tiled [N/8][K/64][8][64] or v7 repacked E4M3
+    const uint8_t* ws,               // [N][K/32] or v7 repacked UE8M0
     __nv_bfloat16* out,              // [M, N]
     uint32_t M, uint32_t N, uint32_t K,
-    cudaStream_t stream);
+    cudaStream_t stream,
+    bool is_v7 = false);
 
 void launch_act_quant_bf16_to_mxfp8(
     const __nv_bfloat16* x,
@@ -211,6 +237,20 @@ static constexpr uint32_t KIMI_KDA_LOG_STRIDE = 388u;  // k[128], v[128], dec[12
 static constexpr size_t   KIMI_KDA_LOG_LAYER_BYTES =
     size_t(KIMI_MAX_DECODE_M) * size_t(KIMI_HEADS_TP6) * size_t(KIMI_KDA_LOG_STRIDE) * sizeof(float);
 
+// Tree-KDA implementation selector. Dfs48 is production; the others exist for parity tests:
+// Dfs48Replay disables SMEM checkpoints (exact path replay), Paths64 is the pre-K-2a
+// 64-CTA per-path kernel followed by a separate o_norm launch.
+enum class KdaTreeImpl : uint32_t { Dfs48 = 0u, Dfs48Replay = 1u, Paths64 = 2u };
+
+// Host-side view of one unbatched workspace. Each concurrently used y buffer owns
+// 16 counters, initially zero. A caller supplying only y can still run Paths64.
+struct KdaTreeScratch {
+    float* y;
+    uint32_t* arrivals;
+    KdaTreeScratch(float* y = nullptr, uint32_t* arrivals = nullptr) : y(y), arrivals(arrivals) {}
+    operator float*() const { return y; }  // split-V decode only consumes y
+};
+
 void launch_kda_tree_log_decode(
     const __nv_bfloat16* q_raw, const __nv_bfloat16* k_raw,
     const __nv_bfloat16* v_raw, const __nv_bfloat16* g_raw,
@@ -221,9 +261,10 @@ void launch_kda_tree_log_decode(
     const float* kda_state,          // [16, 128, 128] read-only committed root!
     float* kda_tree_log,             // [16, 16, 388] compact per-node log!
     __nv_bfloat16* conv_tree_hist,   // [16, 9 * 2048] post-node conv history
-    float* kda_y_scratch,            // [16, 2048] FP32 scratch
+    KdaTreeScratch scratch,          // [16, 2048] FP32 y, optional [16] arrival counters
     __nv_bfloat16* out_bf16, uint8_t* out_fp8, uint8_t* out_fp8_scales,
-    const KimiStepState* d_state, uint32_t explicit_m, cudaStream_t stream);
+    const KimiStepState* d_state, uint32_t explicit_m, cudaStream_t stream,
+    KdaTreeImpl impl = KdaTreeImpl::Dfs48);
 
 cudaError_t launch_kda_commit_log(
     const float* kda_tree_log,       // [16, 16, 388]
@@ -481,7 +522,35 @@ struct ActiveExpertGroup {
     uint8_t  k_slots[8];             // top-k rank index in 0..15 for deterministic partial reduction!
 };
 
-// Build grouped expert dispatch table on GPU from router outputs (M <= 16)
+// Lossless sign-factored decode MoE for one layer (Pre-WHT FC1 / Post-WHT Down, same algebra as the
+// prefill v7 path). gate_su/up_su (signs.in) and down_sv (signs.out) are, for every expert e and 128-block b,
+// m_e[b] * s[k] with one layer-wide sign vector s, so WHT128(x * su) = m[b] * WHT128(x * s) and
+// sum_e g_e * down_sv_e * WHT128(y_e) = s_out * WHT128(sum_e g_e * m_e[b] * y_e). The rank*.kimi layout is
+// untouched; the blobs keep their 24,576 B scales (gate_sv/up_sv/down_su are still read from there).
+// A null mask selects the baseline per-expert WHT path for that side (fail-closed sign verification).
+struct MoeDecodeWht {
+    const uint32_t* sign_in_mask  = nullptr;  // [112] signs.in bitmask, or nullptr (FC1 baseline)
+    const uint32_t* sign_out_mask = nullptr;  // [112] signs.out bitmask, or nullptr (Down baseline)
+    const __half*   mags          = nullptr;  // [896, MOE_DEC_MAG_STRIDE] signed per-block magnitudes
+    float*          x_wht         = nullptr;  // [16, 3584] FP32 scratch: WHT128(x * signs.in) / sqrt(128)
+};
+// Per-expert magnitude record (halves): [0, 56) = half2 {gate_su, up_su} block b0 for kb = 0..27,
+// [64, 92) = down_sv block b0 for ob = 0..27. 192 B/expert, 168 KiB/layer.
+static constexpr uint32_t MOE_DEC_MAG_STRIDE = 96u;
+static constexpr uint32_t MOE_DEC_MAG_DOWN   = 64u;
+
+// Post-WHT is active only when both the mask and the magnitude table exist; every producer and
+// consumer of pre-WHT Down partials must use this predicate so they always agree.
+inline const uint32_t* moe_dec_postwht_mask(const MoeDecodeWht* w) {
+    return (w != nullptr && w->mags != nullptr) ? w->sign_out_mask : nullptr;
+}
+inline bool moe_dec_prewht_on(const MoeDecodeWht* w) {
+    return w != nullptr && w->mags != nullptr && w->x_wht != nullptr && w->sign_in_mask != nullptr;
+}
+
+// Build grouped expert dispatch table on GPU from router outputs (M <= 16).
+// When moe_dec_prewht_on(wht), extra CTAs also write wht->x_wht = WHT128(x_latent * signs.in) for the
+// launched rows (same kernel launch, no extra graph node).
 void launch_moe_group_dispatch(
     const uint32_t* topk_ids,        // [M, 16]
     const float* topk_gates,         // [M, 16]
@@ -489,6 +558,27 @@ void launch_moe_group_dispatch(
     uint32_t* d_num_groups,          // [1]
     const KimiStepState* d_state,
     uint32_t explicit_m,
+    cudaStream_t stream,
+    const MoeDecodeWht* wht = nullptr,
+    const __nv_bfloat16* x_latent = nullptr);  // [M, 3584], required when moe_dec_prewht_on(wht)
+
+// Extract the MoeDecodeWht magnitude record of all 896 experts of one layer (block b0 of gate_su,
+// up_su and down_sv). Meaningful only for the sides whose sign verification passed.
+void launch_moe_decode_extract_mags(const uint8_t* moe_blobs, __half* mags, cudaStream_t stream);
+
+// Wide verification (17..64 rows): one expert grouping for all rows, so an expert's
+// weights stream once per 8 picking rows, not once per 16-row tile. Partials use global
+// rows: [M, 16, 3584].
+constexpr uint32_t KIMI_MOE_WIDE_ROWS       = KIMI_MAX_VERIFY_ROWS;
+constexpr uint32_t KIMI_MOE_WIDE_MAX_GROUPS = KIMI_MOE_WIDE_ROWS * KIMI_TOP_K;  // one per pick at most
+constexpr uint64_t KIMI_SHARED_WIDE_PART_FLOATS = (KIMI_MOE_WIDE_ROWS / 8u) * 7ull * 16384ull;
+constexpr uint64_t KIMI_SHARED_WIDE_BTAB_WORDS  = (KIMI_MOE_WIDE_ROWS / 8u) * 8ull * 512ull;
+void launch_moe_group_dispatch_wide(
+    const uint32_t* topk_ids,        // [M, 16]
+    const float* topk_gates,         // [M, 16]
+    ActiveExpertGroup* groups,       // [KIMI_MOE_WIDE_MAX_GROUPS]
+    uint32_t* d_num_groups,          // [1]
+    uint32_t m,                      // 1..KIMI_MOE_WIDE_ROWS
     cudaStream_t stream);
 
 // Single-CTA Fused TP6 k1p5 FC1 (gate + up + situ_join + wht128 -> compact down_btab)
@@ -500,11 +590,15 @@ void launch_moe_tp6_k1p5_fc1_fused(
     const uint32_t* d_num_groups,
     uint32_t max_groups,
     uint32_t* down_btab,             // [max_groups, 4, 512] compact f16 B-fragments
-    cudaStream_t stream);
+    cudaStream_t stream,
+    const MoeDecodeWht* wht = nullptr);  // Pre-WHT when moe_dec_prewht_on(wht) (x_wht from dispatch)
 
 // QUAD-ob (4 output blocks = 512 cols/CTA) TP6 k1p5 Down with L2::evict_first
 // When moe_partials != nullptr ([M, 16, 3584] L2-resident), writes non-atomic float4 partials
 // and reduces k=0..15 in exact fixed order (100% deterministic, zero atomicAdd, zero memset!).
+// With moe_partials and moe_dec_postwht_mask(wht) != nullptr the partials are PRE-WHT
+// (g * m_e[ob] * y); the reduce (or, with skip_reduce, the consumer of moe_partials) must apply
+// signs.out * WHT128 per 128-column block after the k-sum.
 void launch_moe_tp6_k1p5_down_quadob(
     const uint32_t* down_btab,       // [max_groups, 4, 512]
     const uint8_t* moe_blobs,        // [896 * KIMI_EXPERT_STRIDE_BYTES] contiguous
@@ -517,7 +611,8 @@ void launch_moe_tp6_k1p5_down_quadob(
     const KimiStepState* d_state = nullptr,
     uint32_t explicit_m = 0u,
     const uint32_t* topk_ids = nullptr,
-    bool skip_reduce = false);
+    bool skip_reduce = false,
+    const MoeDecodeWht* wht = nullptr);
 
 // Fast trellis_k2 (K2=4) Shared MLP (FFN_TP6 = 1024, HIDDEN = 7168, supports M=1..16!)
 void launch_shared_k2_mlp(
@@ -532,6 +627,19 @@ void launch_shared_k2_mlp(
     uint32_t explicit_m,
     cudaStream_t stream,
     float* partial_scratch = nullptr);  // optional dedicated 64 KiB [16384] FP32 scratch (required for M>8!)
+
+// Shared MLP for 1..KIMI_MOE_WIDE_ROWS explicit rows that streams each shared weight once
+// for all rows. Bit-identical per row to launch_shared_k2_mlp. Returns false on bad args
+// or a launch error.
+bool launch_shared_k2_mlp_wide(
+    const __nv_bfloat16* x_ffn,      // [rows, 7168]
+    const uint8_t* gate_k2, const uint8_t* up_k2, const uint8_t* down_k2,
+    const __half* scales_f16,
+    uint32_t* btab_scratch,          // [KIMI_SHARED_WIDE_BTAB_WORDS]
+    float* partial_scratch,          // [KIMI_SHARED_WIDE_PART_FLOATS]
+    float* out_hidden,               // [rows, 7168] FP32
+    uint32_t rows,
+    cudaStream_t stream);
 
 // Prefill TP6 k1p5 MoE (bm = 64 WITH PF_WT_DB = true!)
 void launch_moe_tp6_k1p5_prefill(
