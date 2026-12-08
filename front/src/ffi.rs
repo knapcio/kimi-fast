@@ -588,6 +588,12 @@ struct PendingBatchReq {
     params: BatchGenParams,
     cancel: Arc<AtomicBool>,
     tx: tokio_mpsc::Sender<BatchEvent>,
+    /// Jumps the admission queue (used by tiny health probes so a deep backlog of
+    /// regular requests cannot starve them). Bounded by `MAX_CONSECUTIVE_PRIORITY_ADMISSIONS`.
+    priority: bool,
+    /// Opaque caller resource (e.g. a concurrency permit) released only when the scheduler
+    /// drops this request: on completion, error, cancellation sweep, or shutdown.
+    hold: Option<SubmitHold>,
 }
 
 struct ActiveBatchSeq {
@@ -600,6 +606,30 @@ struct ActiveBatchSeq {
     stats: SpecStats,
     cancel: Arc<AtomicBool>,
     tx: tokio_mpsc::Sender<BatchEvent>,
+    /// Released after `seq_release` when the sequence leaves the active set.
+    _hold: Option<SubmitHold>,
+}
+
+/// Opaque resource tied to the scheduler-side lifetime of a submitted request.
+pub type SubmitHold = Box<dyn std::any::Any + Send>;
+
+/// Maximum priority (probe) admissions in a row while a regular request is waiting; the next
+/// free slot then goes to the oldest waiting regular request so probes cannot starve it.
+pub const MAX_CONSECUTIVE_PRIORITY_ADMISSIONS: usize = 2;
+
+/// Chooses which pending request to admit next, given each entry's priority flag in queue
+/// order. The queue head goes first, except after `MAX_CONSECUTIVE_PRIORITY_ADMISSIONS`
+/// consecutive priority admissions, when the oldest regular entry (if any) is chosen instead.
+fn pick_admission(
+    priorities: impl IntoIterator<Item = bool>,
+    consecutive_priority: usize,
+) -> Option<usize> {
+    let mut iter = priorities.into_iter().enumerate();
+    let (_, head_priority) = iter.next()?;
+    if !head_priority || consecutive_priority < MAX_CONSECUTIVE_PRIORITY_ADMISSIONS {
+        return Some(0);
+    }
+    Some(iter.find(|&(_, priority)| !priority).map_or(0, |(idx, _)| idx))
 }
 
 struct SchedInbox {
@@ -645,6 +675,8 @@ impl BatchScheduler {
         &self,
         params: BatchGenParams,
         cancel: Arc<AtomicBool>,
+        priority: bool,
+        hold: Option<SubmitHold>,
     ) -> Result<tokio_mpsc::Receiver<BatchEvent>, String> {
         let (tx, rx) = tokio_mpsc::channel(BATCH_EVENT_CHANNEL_CAPACITY);
         let (lock, cvar) = &*self.inbox;
@@ -652,7 +684,14 @@ impl BatchScheduler {
         if g.shutdown {
             return Err("batch scheduler shutting down".into());
         }
-        g.queue.push_back(PendingBatchReq { params, cancel, tx });
+        let req = PendingBatchReq {
+            params,
+            cancel,
+            tx,
+            priority,
+            hold,
+        };
+        g.queue.push_back(req);
         cvar.notify_one();
         Ok(rx)
     }
@@ -690,6 +729,7 @@ fn run_batch_worker(
     let mut active: Vec<ActiveBatchSeq> = Vec::with_capacity(max_concurrency);
     let mut zombie_releases: Vec<u32> = Vec::new();
     let mut raw_lps: Vec<KimiTokenLogprob> = Vec::new();
+    let mut consecutive_priority: usize = 0;
 
     let release_seq = |seq_id: u32, zombies: &mut Vec<u32>| {
         // Safety: handle owned exclusively by this worker thread; seq_id came from seq_acquire.
@@ -719,7 +759,13 @@ fn run_batch_worker(
                 };
             }
             while let Some(req) = g.queue.pop_front() {
-                pending.push_back(req);
+                if req.priority {
+                    // FIFO among priority requests, ahead of every regular request.
+                    let pos = pending.iter().take_while(|r| r.priority).count();
+                    pending.insert(pos, req);
+                } else {
+                    pending.push_back(req);
+                }
             }
             g.shutdown
         };
@@ -759,7 +805,10 @@ fn run_batch_worker(
 
         // 3. Admit pending requests up to `max_concurrency` (counting unreleased zombie slots!).
         while active.len() + zombie_releases.len() < max_concurrency {
-            let Some(req) = pending.pop_front() else {
+            let Some(req) =
+                pick_admission(pending.iter().map(|r| r.priority), consecutive_priority)
+                    .and_then(|idx| pending.remove(idx))
+            else {
                 break;
             };
             if req.cancel.load(Ordering::Acquire) || req.tx.is_closed() {
@@ -834,6 +883,11 @@ fn run_batch_worker(
                     release_seq(seq_id, &mut zombie_releases);
                     continue;
                 }
+                consecutive_priority = if req.priority {
+                    consecutive_priority + 1
+                } else {
+                    0
+                };
                 active.push(ActiveBatchSeq {
                     seq_id,
                     max_tokens: req.params.max_tokens.max(1),
@@ -844,6 +898,7 @@ fn run_batch_worker(
                     stats: SpecStats::default(),
                     cancel: req.cancel,
                     tx: req.tx,
+                    _hold: req.hold,
                 });
             } else if rc == KIMI_BATCH_ERR_ADMISSION || (rc == -2 && !active.is_empty()) {
                 // Transient admission backpressure: requeue at front and step active sequences first.
@@ -1195,11 +1250,38 @@ impl FastEngine {
         params: BatchGenParams,
         cancel: Arc<AtomicBool>,
     ) -> Result<tokio_mpsc::Receiver<BatchEvent>, String> {
+        self.submit_batch_inner(params, cancel, false, None)
+    }
+
+    /// Like `submit_batch`, but admitted ahead of queued regular requests (at most
+    /// `MAX_CONSECUTIVE_PRIORITY_ADMISSIONS` in a row while a regular request waits). Intended
+    /// only for minimal health probes (`max_tokens = 1`).
+    ///
+    /// `hold` is dropped only when the scheduler worker discards the request (completion,
+    /// error, cancellation sweep, or shutdown), never merely because the caller stopped
+    /// waiting. Passing a concurrency permit therefore bounds requests that are still owned
+    /// by a stalled native call.
+    pub fn submit_batch_priority(
+        &self,
+        params: BatchGenParams,
+        cancel: Arc<AtomicBool>,
+        hold: SubmitHold,
+    ) -> Result<tokio_mpsc::Receiver<BatchEvent>, String> {
+        self.submit_batch_inner(params, cancel, true, Some(hold))
+    }
+
+    fn submit_batch_inner(
+        &self,
+        params: BatchGenParams,
+        cancel: Arc<AtomicBool>,
+        priority: bool,
+        hold: Option<SubmitHold>,
+    ) -> Result<tokio_mpsc::Receiver<BatchEvent>, String> {
         if !self.healthy.load(Ordering::Acquire) {
             return Err("engine unhealthy after prior fatal device/RDMA error".into());
         }
         match &self.mode {
-            EngineMode::Batched(sched) => sched.submit(params, cancel),
+            EngineMode::Batched(sched) => sched.submit(params, cancel, priority, hold),
             EngineMode::SingleStream(_) => {
                 Err("batched API unavailable on single-stream libkimi_fast.so".into())
             }
@@ -1744,5 +1826,39 @@ mod tests {
             err.contains("kimi_explicit_missing_lib.so"),
             "error should reference explicit --lib path: {err}"
         );
+    }
+
+    #[test]
+    fn priority_admission_is_bounded_while_regular_requests_wait() {
+        let (p, r) = (true, false);
+        // Below the cap the queue head (a priority probe) is admitted first.
+        assert_eq!(pick_admission([p, p, r], 0), Some(0));
+        assert_eq!(pick_admission([p, p, r], 1), Some(0));
+        // After the cap, the oldest waiting regular request jumps ahead of further probes.
+        assert_eq!(pick_admission([p, p, r, r], MAX_CONSECUTIVE_PRIORITY_ADMISSIONS), Some(2));
+        // With no regular request waiting, probes keep going.
+        assert_eq!(pick_admission([p, p], MAX_CONSECUTIVE_PRIORITY_ADMISSIONS + 5), Some(0));
+        // A regular head is always admitted in order.
+        assert_eq!(pick_admission([r, p], MAX_CONSECUTIVE_PRIORITY_ADMISSIONS), Some(0));
+        assert_eq!(pick_admission(std::iter::empty(), 0), None);
+
+        // Simulate a 1-slot engine with a probe backlog that is refilled after every probe
+        // admission: the queued regular request is admitted within the bound.
+        let mut queue: Vec<bool> = vec![p, p, p, p, r];
+        let mut consecutive = 0usize;
+        let mut admitted = Vec::new();
+        while let Some(idx) = pick_admission(queue.iter().copied(), consecutive) {
+            let prio = queue.remove(idx);
+            consecutive = if prio { consecutive + 1 } else { 0 };
+            admitted.push(prio);
+            if prio && admitted.len() < 20 {
+                let pos = queue.iter().take_while(|q| **q).count();
+                queue.insert(pos, p);
+            }
+            if !prio {
+                break;
+            }
+        }
+        assert_eq!(admitted, [p, p, r]);
     }
 }
