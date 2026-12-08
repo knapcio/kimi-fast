@@ -88,7 +88,7 @@ $(PREFILL_V7_LIB): $(wildcard prefill_v7/*.cu prefill_v7/*.h prefill_v7/*.cuh) i
 	$(MAKE) -C prefill_v7 CUDA_HOME="$(CUDA_HOME)" NVCC="$(NVCC)" build/libkimi_prefill_v7.a
 endif
 
-src/%.o: src/%.cu src/engine_state.h include/kimi_fast.h include/kimi_fast_batch.h include/kimi_ptx.cuh include/kimi_kernels.cuh include/kimi_loader.h include/kimi_comm_v5_ext.h include/kimi_pack_bridge.h dspark_tree/kimi_dspark_tree.h spec_boost_v7/kimi_spec_boost_v7.h comm_v5/kimi_comm_v5.h comm_v5/comm_ptx_v5.cuh sched_v7/sched_v7.h nvme_cache_v8/kimi_nvme_cache.h
+src/%.o: src/%.cu src/engine_state.h src/kimi_prefill_v7_bridge.h include/kimi_fast.h include/kimi_fast_batch.h include/kimi_ptx.cuh include/kimi_kernels.cuh include/kimi_loader.h include/kimi_comm_v5_ext.h include/kimi_pack_bridge.h dspark_tree/kimi_dspark_tree.h spec_boost_v7/kimi_spec_boost_v7.h comm_v5/kimi_comm_v5.h comm_v5/comm_ptx_v5.cuh comm_v5/comm_decode_v5.cuh sched_v7/sched_v7.h nvme_cache_v8/kimi_nvme_cache.h $(wildcard prefill_v7/*.cuh)
 	$(NVCC) $(NVCCFLAGS) -c $< -o $@
 
 src/%.o: src/%.cpp include/kimi_fast.h include/kimi_loader.h include/kimi_pack_bridge.h

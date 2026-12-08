@@ -1453,6 +1453,702 @@ static bool test_flash_mla_unabsorbed_v7(const kimi::LoadedLayer& l3, cudaStream
         cudaFree(dq_abs); cudaFree(dq_pe); cudaFree(d_lat);
     }
 
+    // 4c. Wave D Track D-1 Verification:
+    //     (1) D1-A: KIMI_PF_MLA_HGRP16 (0 vs 1) 0-ULP bit-exact parity at M=512, 1024, kv=4096
+    //     (2) D1-B: Absorbed Direct Top-2048 TC Sparse MLA (launch_mla_absorbed_topk_tc_v7)
+    //               1-stage & 2-stage compact CPU FP32 parity + causal boundary + 0-eligible + wuv_packed/fallback
+    //     (3) Benchmark: M=1024, kv=65536, U=55000, keep_k=2048 (unabsorbed h_grp=4 vs 16 vs absorbed TC Top-2048)
+    {
+        struct EnvGuardD1 {
+            const char* name;
+            bool had;
+            std::string val;
+            explicit EnvGuardD1(const char* n) : name(n), had(false) {
+                const char* p = std::getenv(n);
+                if (p) { had = true; val = p; }
+            }
+            ~EnvGuardD1() {
+                if (had) setenv(name, val.c_str(), 1);
+                else     unsetenv(name);
+            }
+        };
+
+        // 4c-1. D1-A: Dynamic h_grp=16 (KIMI_PF_MLA_HGRP16 0 vs 1) 0-ULP bit-exact parity
+        {
+            EnvGuardD1 g_hg("KIMI_PF_MLA_HGRP16");
+            const uint32_t kv_len = 4096u;
+            const uint32_t ms_hg[2] = {512u, 1024u};
+
+            // Allocate scratch sized like production bridge (max_m=4096, max_hgrp=4 -> acc_cap fits h_grp=16 for M<=1024!)
+            kimi_v7::FlashMlaV7Scratch sc_hg{};
+            CHECK_CUDA(kimi_v7::alloc_flash_mla_v7_scratch(sc_hg, 4096u, 4u) ? cudaSuccess : cudaErrorUnknown);
+
+            std::vector<__nv_bfloat16> h_kv(size_t(kv_len) * 576u);
+            fill_rand_bf16(h_kv, 4301u, 0.35f);
+            __nv_bfloat16* dkv = nullptr;
+            CHECK_CUDA(cudaMalloc(&dkv, h_kv.size() * 2u));
+            CHECK_CUDA(cudaMemcpy(dkv, h_kv.data(), h_kv.size() * 2u, cudaMemcpyHostToDevice));
+
+            for (uint32_t M : ms_hg) {
+                const uint32_t q_start = kv_len - M;
+                std::vector<__nv_bfloat16> h_qb(size_t(M) * 16u * 192u), h_g(size_t(M) * 2048u);
+                fill_rand_bf16(h_qb, 4310u + M, 0.35f);
+                fill_rand_bf16(h_g,  4320u + M, 0.8f);
+
+                __nv_bfloat16 *dqb, *dg, *dout0, *dout1;
+                uint8_t *dq0, *ds0, *dq1, *ds1;
+                CHECK_CUDA(cudaMalloc(&dqb,   h_qb.size() * 2u));
+                CHECK_CUDA(cudaMalloc(&dg,    h_g.size() * 2u));
+                CHECK_CUDA(cudaMalloc(&dout0, size_t(M) * 2048u * 2u));
+                CHECK_CUDA(cudaMalloc(&dout1, size_t(M) * 2048u * 2u));
+                CHECK_CUDA(cudaMalloc(&dq0,   size_t(M) * 2048u));
+                CHECK_CUDA(cudaMalloc(&ds0,   size_t(M) * 64u));
+                CHECK_CUDA(cudaMalloc(&dq1,   size_t(M) * 2048u));
+                CHECK_CUDA(cudaMalloc(&ds1,   size_t(M) * 64u));
+                CHECK_CUDA(cudaMemcpy(dqb, h_qb.data(), h_qb.size() * 2u, cudaMemcpyHostToDevice));
+                CHECK_CUDA(cudaMemcpy(dg,  h_g.data(),  h_g.size() * 2u,  cudaMemcpyHostToDevice));
+
+                setenv("KIMI_PF_MLA_HGRP16", "0", 1);
+                CHECK_CUDA(cudaMemset(sc_hg.d_o_acc, 0x7F, size_t(sc_hg.acc_cap_elems) * 4u));
+                CHECK_CUDA(cudaMemset(sc_hg.d_m_row, 0x7F, size_t(sc_hg.ml_cap_elems) * 4u));
+                CHECK_CUDA(cudaMemset(sc_hg.d_l_row, 0x7F, size_t(sc_hg.ml_cap_elems) * 4u));
+                CHECK_CUDA(cudaMemset(dout0, 0x7F, size_t(M) * 2048u * 2u));
+                CHECK_CUDA(cudaMemset(dq0,   0x7F, size_t(M) * 2048u));
+                CHECK_CUDA(cudaMemset(ds0,   0x7F, size_t(M) * 64u));
+                bool ok0 = kimi_v7::launch_flash_mla_unabsorbed_v7(
+                    dqb, dkv, d_kvb, dg, nullptr, 0u, q_start, M, kv_len, dout0, dq0, ds0, sc_hg, stream);
+                CHECK_CUDA(cudaStreamSynchronize(stream));
+
+                setenv("KIMI_PF_MLA_HGRP16", "1", 1);
+                CHECK_CUDA(cudaMemset(sc_hg.d_o_acc, 0xA5, size_t(sc_hg.acc_cap_elems) * 4u));
+                CHECK_CUDA(cudaMemset(sc_hg.d_m_row, 0xA5, size_t(sc_hg.ml_cap_elems) * 4u));
+                CHECK_CUDA(cudaMemset(sc_hg.d_l_row, 0xA5, size_t(sc_hg.ml_cap_elems) * 4u));
+                CHECK_CUDA(cudaMemset(dout1, 0xA5, size_t(M) * 2048u * 2u));
+                CHECK_CUDA(cudaMemset(dq1,   0xA5, size_t(M) * 2048u));
+                CHECK_CUDA(cudaMemset(ds1,   0xA5, size_t(M) * 64u));
+                bool ok1 = kimi_v7::launch_flash_mla_unabsorbed_v7(
+                    dqb, dkv, d_kvb, dg, nullptr, 0u, q_start, M, kv_len, dout1, dq1, ds1, sc_hg, stream);
+                CHECK_CUDA(cudaStreamSynchronize(stream));
+
+                std::vector<__nv_bfloat16> ho0(size_t(M) * 2048u), ho1(size_t(M) * 2048u);
+                std::vector<uint8_t> hq0(size_t(M) * 2048u), hq1(size_t(M) * 2048u);
+                std::vector<uint8_t> hs0(size_t(M) * 64u),   hs1(size_t(M) * 64u);
+                CHECK_CUDA(cudaMemcpy(ho0.data(), dout0, ho0.size() * 2u, cudaMemcpyDeviceToHost));
+                CHECK_CUDA(cudaMemcpy(ho1.data(), dout1, ho1.size() * 2u, cudaMemcpyDeviceToHost));
+                CHECK_CUDA(cudaMemcpy(hq0.data(), dq0,   hq0.size(),      cudaMemcpyDeviceToHost));
+                CHECK_CUDA(cudaMemcpy(hq1.data(), dq1,   hq1.size(),      cudaMemcpyDeviceToHost));
+                CHECK_CUDA(cudaMemcpy(hs0.data(), ds0,   hs0.size(),      cudaMemcpyDeviceToHost));
+                CHECK_CUDA(cudaMemcpy(hs1.data(), ds1,   hs1.size(),      cudaMemcpyDeviceToHost));
+
+                uint64_t bd_bf = 0ull, bd_q8 = 0ull, bd_s8 = 0ull;
+                for (size_t i = 0; i < ho0.size(); i++) {
+                    if (memcmp(&ho0[i], &ho1[i], 2) != 0) bd_bf++;
+                    if (hq0[i] != hq1[i]) bd_q8++;
+                }
+                for (size_t i = 0; i < hs0.size(); i++) {
+                    if (hs0[i] != hs1[i]) bd_s8++;
+                }
+                printf("  [4c-1 D1-A HGRP16 0 vs 1 (M=%4u, kv=%u)] ok=(%d,%d) bitdiff(bf16=%llu, q8=%llu, s8=%llu) (EXACT 0!)\n",
+                       M, kv_len, ok0 ? 1 : 0, ok1 ? 1 : 0,
+                       (unsigned long long)bd_bf, (unsigned long long)bd_q8, (unsigned long long)bd_s8);
+                if (!ok0 || !ok1 || bd_bf != 0ull || bd_q8 != 0ull || bd_s8 != 0ull) {
+                    fprintf(stderr, "  [FAIL] D1-A KIMI_PF_MLA_HGRP16 bit-exact parity failed at M=%u!\n", M);
+                    ok = false;
+                }
+
+                cudaFree(dqb); cudaFree(dg); cudaFree(dout0); cudaFree(dout1);
+                cudaFree(dq0); cudaFree(ds0); cudaFree(dq1); cudaFree(ds1);
+            }
+            cudaFree(dkv);
+            kimi_v7::free_flash_mla_v7_scratch(sc_hg);
+        }
+
+        // 4c-2. D1-B: Absorbed Direct Top-2048 TC Sparse MLA (1-stage & 2-stage compact CPU FP32 parity)
+        {
+            EnvGuardD1 g_abs("KIMI_PF_MLA_ABSORBED_SPARSE");
+            unsetenv("KIMI_PF_MLA_ABSORBED_SPARSE");
+            const bool flag_def = kimi_v7::mla_absorbed_sparse_flag();
+            setenv("KIMI_PF_MLA_ABSORBED_SPARSE", "1", 1);
+            const bool flag_on = kimi_v7::mla_absorbed_sparse_flag();
+            setenv("KIMI_PF_MLA_ABSORBED_SPARSE", "0", 1);
+            const bool flag_off = kimi_v7::mla_absorbed_sparse_flag();
+            if (!flag_def || !flag_on || flag_off) {
+                fprintf(stderr, "  [FAIL] mla_absorbed_sparse_flag() default/toggle check failed!\n");
+                ok = false;
+            }
+
+            std::vector<__nv_bfloat16> h_kvb(16u * 256u * 512u);
+            CHECK_CUDA(cudaMemcpy(h_kvb.data(), d_kvb, sz_kvb, cudaMemcpyDeviceToHost));
+
+            // Pack stride-128 W_uk buffer to verify wuk_stride_rows == 128 with wuv_packed != nullptr
+            std::vector<__nv_bfloat16> h_wuk128(16u * 128u * 512u);
+            for (uint32_t h = 0u; h < 16u; h++) {
+                memcpy(h_wuk128.data() + size_t(h) * 128u * 512u,
+                       h_kvb.data()    + size_t(h) * 256u * 512u,
+                       size_t(128u) * 512u * sizeof(__nv_bfloat16));
+            }
+            __nv_bfloat16* d_wuk128 = nullptr;
+            CHECK_CUDA(cudaMalloc(&d_wuk128, h_wuk128.size() * 2u));
+            CHECK_CUDA(cudaMemcpy(d_wuk128, h_wuk128.data(), h_wuk128.size() * 2u, cudaMemcpyHostToDevice));
+
+            // Independent unabsorbed CPU FP32 reference for sparse Top-K attention
+            auto run_cpu_sparse_ref = [&](
+                const std::vector<__nv_bfloat16>& h_qb,
+                const std::vector<__nv_bfloat16>& h_kv,
+                const std::vector<__nv_bfloat16>& h_g,
+                const std::vector<uint32_t>&      h_topk,
+                const uint32_t*                   h_p2u,
+                uint32_t M, uint32_t kv_len, uint32_t kv_rows, uint32_t keep_k, uint32_t q_start,
+                std::vector<float>& out_f32)
+            {
+                out_f32.assign(size_t(M) * 2048u, 0.0f);
+                std::vector<float> kn(size_t(kv_rows) * 128u), vv(size_t(kv_rows) * 128u);
+                std::vector<float> sc(keep_k);
+                std::vector<uint32_t> uidx_buf(keep_k);
+                for (uint32_t h = 0u; h < 16u; h++) {
+                    for (uint32_t u = 0u; u < kv_rows; u++) {
+                        const __nv_bfloat16* c = h_kv.data() + size_t(u) * 576u;
+                        for (uint32_t d = 0u; d < 128u; d++) {
+                            const __nv_bfloat16* wk = h_kvb.data() + (size_t(h) * 256u + d) * 512u;
+                            const __nv_bfloat16* wv = h_kvb.data() + (size_t(h) * 256u + 128u + d) * 512u;
+                            float sk = 0.0f, sv = 0.0f;
+                            for (uint32_t l = 0u; l < 512u; l++) {
+                                float cv = __bfloat162float(c[l]);
+                                sk = fmaf(cv, __bfloat162float(wk[l]), sk);
+                                sv = fmaf(cv, __bfloat162float(wv[l]), sv);
+                            }
+                            kn[size_t(u) * 128u + d] = sk;
+                            vv[size_t(u) * 128u + d] = sv;
+                        }
+                    }
+                    for (uint32_t q = 0u; q < M; q++) {
+                        const uint32_t q_pos = q_start + q;
+                        const __nv_bfloat16* qb = h_qb.data() + (size_t(q) * 16u + h) * 192u;
+                        float mmax = -INFINITY;
+                        uint32_t nvalid = 0u;
+                        for (uint32_t k = 0u; k < keep_k; k++) {
+                            uint32_t kp = h_topk[size_t(q) * keep_k + k];
+                            if (kp == 0xFFFFFFFFu || kp >= kv_len || kp > q_pos) {
+                                sc[k] = -INFINITY;
+                                uidx_buf[k] = 0xFFFFFFFFu;
+                                continue;
+                            }
+                            uint32_t u = h_p2u ? h_p2u[kp] : kp;
+                            if (u == 0xFFFFFFFFu || u >= kv_rows) {
+                                sc[k] = -INFINITY;
+                                uidx_buf[k] = 0xFFFFFFFFu;
+                                continue;
+                            }
+                            uidx_buf[k] = u;
+                            float dot = 0.0f;
+                            const float* kn_u = kn.data() + size_t(u) * 128u;
+                            for (uint32_t d = 0u; d < 128u; d++) {
+                                dot = fmaf(__bfloat162float(qb[d]), kn_u[d], dot);
+                            }
+                            const __nv_bfloat16* kr = h_kv.data() + size_t(u) * 576u + 512u;
+                            for (uint32_t d = 0u; d < 64u; d++) {
+                                dot = fmaf(__bfloat162float(qb[128u + d]), __bfloat162float(kr[d]), dot);
+                            }
+                            float s = dot * kimi_v7::MLA_V7_SCALE;
+                            sc[k] = s;
+                            if (nvalid == 0u || s > mmax) mmax = s;
+                            nvalid++;
+                        }
+                        if (nvalid == 0u) continue;
+                        float lsum = 0.0f;
+                        for (uint32_t k = 0u; k < keep_k; k++) {
+                            if (uidx_buf[k] != 0xFFFFFFFFu) {
+                                sc[k] = (sc[k] == mmax) ? 1.0f : expf(sc[k] - mmax);
+                                lsum += sc[k];
+                            } else {
+                                sc[k] = 0.0f;
+                            }
+                        }
+                        float inv = 1.0f / lsum;
+                        for (uint32_t d = 0u; d < 128u; d++) {
+                            float acc = 0.0f;
+                            for (uint32_t k = 0u; k < keep_k; k++) {
+                                if (uidx_buf[k] != 0xFFFFFFFFu) {
+                                    acc = fmaf(sc[k], vv[size_t(uidx_buf[k]) * 128u + d], acc);
+                                }
+                            }
+                            uint32_t ch = h * 128u + d;
+                            float gv = 1.0f / (1.0f + expf(-__bfloat162float(h_g[size_t(q) * 2048u + ch])));
+                            out_f32[size_t(q) * 2048u + ch] = (acc * inv) * gv;
+                        }
+                    }
+                }
+            };
+
+            struct StageCfg {
+                const char* name;
+                bool     two_stage;
+                uint32_t M;
+                uint32_t kv_len;
+                uint32_t kv_rows;
+                uint32_t keep_k;
+                uint32_t seed;
+            };
+            StageCfg scfgs[2] = {
+                {"1-stage direct",  false, 131u,  4096u, 4096u, 2048u, 4401u},
+                {"2-stage compact", true,  131u, 16384u, 3000u, 2048u, 4501u},
+            };
+
+            for (const auto& scfg : scfgs) {
+                const uint32_t M       = scfg.M;
+                const uint32_t kv_len  = scfg.kv_len;
+                const uint32_t kv_rows = scfg.kv_rows;
+                const uint32_t keep_k  = scfg.keep_k;
+                const uint32_t q_start = kv_len - M - 4u;  // leaves kv_len - 4..kv_len - 1 strictly > all q_pos!
+                const uint32_t n_valid_q = 120u;           // rows 120..130 are 0-eligible (canonical zero)!
+
+                std::vector<__nv_bfloat16> h_qb(size_t(M) * 16u * 192u);
+                std::vector<__nv_bfloat16> h_kv(size_t(kv_rows) * 576u);
+                std::vector<__nv_bfloat16> h_g(size_t(M) * 2048u);
+                fill_rand_bf16(h_qb, scfg.seed,      0.35f);
+                fill_rand_bf16(h_kv, scfg.seed + 1u, 0.35f);
+                fill_rand_bf16(h_g,  scfg.seed + 2u, 0.8f);
+
+                std::vector<uint32_t> h_p2u;
+                std::vector<uint32_t> h_pool;
+                if (scfg.two_stage) {
+                    h_p2u.assign(kv_len, 0xFFFFFFFFu);
+                    // Put all causal boundary positions [q_start .. q_start + M] + non-causal sentinel (kv_len - 1)
+                    // plus evenly spaced historical positions into compact kv_rows = 3000!
+                    std::vector<uint32_t> active;
+                    active.reserve(kv_rows);
+                    for (uint32_t p = q_start; p <= q_start + M; p++) active.push_back(p);
+                    active.push_back(kv_len - 1u);
+                    uint32_t rem = kv_rows - uint32_t(active.size());
+                    for (uint32_t i = 0u; i < rem; i++) {
+                        uint32_t p = (i * (q_start - 1u)) / rem;
+                        active.push_back(p);
+                    }
+                    std::sort(active.begin(), active.end());
+                    active.erase(std::unique(active.begin(), active.end()), active.end());
+                    for (uint32_t p = 0u; active.size() < kv_rows && p < q_start; p++) {
+                        if (!std::binary_search(active.begin(), active.end(), p)) active.push_back(p);
+                    }
+                    std::sort(active.begin(), active.end());
+                    for (uint32_t u = 0u; u < uint32_t(active.size()); u++) {
+                        h_p2u[active[u]] = u;
+                        if (active[u] < q_start) h_pool.push_back(active[u]);
+                    }
+                } else {
+                    h_pool.reserve(q_start);
+                    for (uint32_t p = 0u; p < q_start; p++) h_pool.push_back(p);
+                }
+
+                // Place a large sentinel on non-causal key (kv_len - 1) so any causal masking leak immediately fails!
+                const uint32_t noncausal_pos  = kv_len - 1u;
+                const uint32_t noncausal_uidx = scfg.two_stage ? h_p2u[noncausal_pos] : noncausal_pos;
+                for (uint32_t d = 0u; d < 576u; d++) {
+                    h_kv[size_t(noncausal_uidx) * 576u + d] = __float2bfloat16_rn(3.5f);
+                }
+
+                std::vector<uint32_t> h_topk(size_t(M) * keep_k, 0xFFFFFFFFu);
+                std::mt19937 rng(scfg.seed + 10u);
+                for (uint32_t q = 0u; q < M; q++) {
+                    const uint32_t q_pos = q_start + q;
+                    if (q >= n_valid_q) {
+                        // 0-eligible query rows: half all-0xFFFFFFFFu, half strictly non-causal (> q_pos)!
+                        if ((q & 1u) != 0u) {
+                            for (uint32_t k = 0u; k < keep_k; k++) {
+                                h_topk[size_t(q) * keep_k + k] = (k & 1u) ? (q_pos + 1u) : noncausal_pos;
+                            }
+                        }
+                        continue;
+                    }
+                    // Slot 0: exact causal boundary key_pos == q_pos (MUST be included!)
+                    h_topk[size_t(q) * keep_k + 0u] = q_pos;
+                    // Slot 1: exact non-causal boundary key_pos == q_pos + 1 (MUST be excluded!)
+                    h_topk[size_t(q) * keep_k + 1u] = q_pos + 1u;
+                    // Slot 2: large-sentinel non-causal key (MUST be excluded!)
+                    h_topk[size_t(q) * keep_k + 2u] = noncausal_pos;
+                    // Slot 3: invalid sentinel 0xFFFFFFFFu
+                    h_topk[size_t(q) * keep_k + 3u] = 0xFFFFFFFFu;
+                    // Slots 32..47: entire 16-key tile of 0xFFFFFFFFu (exercises fast-skip!)
+                    // Remaining slots: deterministic historical positions + scattered 0xFFFFFFFFu
+                    const uint32_t pool_sz = uint32_t(h_pool.size());
+                    for (uint32_t k = 4u; k < keep_k; k++) {
+                        if (k >= 32u && k < 48u) {
+                            h_topk[size_t(q) * keep_k + k] = 0xFFFFFFFFu;
+                        } else if ((k % 37u) == 0u) {
+                            h_topk[size_t(q) * keep_k + k] = 0xFFFFFFFFu;
+                        } else {
+                            h_topk[size_t(q) * keep_k + k] = h_pool[(q * 97u + k * 13u + (rng() & 7u)) % pool_sz];
+                        }
+                    }
+                }
+
+                std::vector<float> h_ref_f32;
+                run_cpu_sparse_ref(h_qb, h_kv, h_g, h_topk,
+                                   scfg.two_stage ? h_p2u.data() : nullptr,
+                                   M, kv_len, kv_rows, keep_k, q_start, h_ref_f32);
+
+                __nv_bfloat16 *dqb, *dkv, *dg, *dq_abs, *do_abs, *dout_p, *dout_fb, *dout_s128;
+                uint32_t *dtopk, *dp2u = nullptr;
+                uint8_t *dq8_p, *ds8_p, *dq8_fb, *ds8_fb;
+                CHECK_CUDA(cudaMalloc(&dqb,       h_qb.size() * 2u));
+                CHECK_CUDA(cudaMalloc(&dkv,       h_kv.size() * 2u));
+                CHECK_CUDA(cudaMalloc(&dg,        h_g.size() * 2u));
+                CHECK_CUDA(cudaMalloc(&dtopk,     h_topk.size() * 4u));
+                CHECK_CUDA(cudaMalloc(&dq_abs,    size_t(M) * 16u * 512u * 2u));
+                CHECK_CUDA(cudaMalloc(&do_abs,    size_t(M) * 16u * 512u * 2u));
+                CHECK_CUDA(cudaMalloc(&dout_p,    size_t(M) * 2048u * 2u));
+                CHECK_CUDA(cudaMalloc(&dout_fb,   size_t(M) * 2048u * 2u));
+                CHECK_CUDA(cudaMalloc(&dout_s128, size_t(M) * 2048u * 2u));
+                CHECK_CUDA(cudaMalloc(&dq8_p,     size_t(M) * 2048u));
+                CHECK_CUDA(cudaMalloc(&ds8_p,     size_t(M) * 64u));
+                CHECK_CUDA(cudaMalloc(&dq8_fb,    size_t(M) * 2048u));
+                CHECK_CUDA(cudaMalloc(&ds8_fb,    size_t(M) * 64u));
+                if (scfg.two_stage) {
+                    CHECK_CUDA(cudaMalloc(&dp2u, h_p2u.size() * 4u));
+                    CHECK_CUDA(cudaMemcpy(dp2u, h_p2u.data(), h_p2u.size() * 4u, cudaMemcpyHostToDevice));
+                }
+                CHECK_CUDA(cudaMemcpy(dqb,   h_qb.data(),   h_qb.size() * 2u,   cudaMemcpyHostToDevice));
+                CHECK_CUDA(cudaMemcpy(dkv,   h_kv.data(),   h_kv.size() * 2u,   cudaMemcpyHostToDevice));
+                CHECK_CUDA(cudaMemcpy(dg,    h_g.data(),    h_g.size() * 2u,    cudaMemcpyHostToDevice));
+                CHECK_CUDA(cudaMemcpy(dtopk, h_topk.data(), h_topk.size() * 4u, cudaMemcpyHostToDevice));
+
+                // Poison outputs before launch to prove 0-eligible rows overwrite with canonical zeros!
+                CHECK_CUDA(cudaMemset(dout_p,    0x7F, size_t(M) * 2048u * 2u));
+                CHECK_CUDA(cudaMemset(dq8_p,     0x7F, size_t(M) * 2048u));
+                CHECK_CUDA(cudaMemset(ds8_p,     0x7F, size_t(M) * 64u));
+                CHECK_CUDA(cudaMemset(dout_fb,   0xA5, size_t(M) * 2048u * 2u));
+                CHECK_CUDA(cudaMemset(dq8_fb,    0xA5, size_t(M) * 2048u));
+                CHECK_CUDA(cudaMemset(ds8_fb,    0xA5, size_t(M) * 64u));
+                CHECK_CUDA(cudaMemset(dout_s128, 0x5A, size_t(M) * 2048u * 2u));
+
+                // Path A: wuv_packed != nullptr (wuk_stride_rows = 256)
+                bool ok_p = kimi_v7::launch_mla_absorbed_topk_tc_v7(
+                    dqb, dkv, d_kvb, d_wuv, dg, dtopk, dp2u,
+                    M, kv_len, kv_rows, keep_k, q_start,
+                    dq_abs, do_abs, dout_p, dq8_p, ds8_p, 256u, stream);
+                // Path B: wuv_packed == nullptr fallback (wuk_stride_rows = 256)
+                bool ok_fb = kimi_v7::launch_mla_absorbed_topk_tc_v7(
+                    dqb, dkv, d_kvb, nullptr, dg, dtopk, dp2u,
+                    M, kv_len, kv_rows, keep_k, q_start,
+                    dq_abs, do_abs, dout_fb, dq8_fb, ds8_fb, 256u, stream);
+                // Path C: wuv_packed != nullptr with wuk_stride_rows = 128
+                bool ok_s128 = kimi_v7::launch_mla_absorbed_topk_tc_v7(
+                    dqb, dkv, d_wuk128, d_wuv, dg, dtopk, dp2u,
+                    M, kv_len, kv_rows, keep_k, q_start,
+                    dq_abs, do_abs, dout_s128, nullptr, nullptr, 128u, stream);
+                CHECK_CUDA(cudaStreamSynchronize(stream));
+
+                std::vector<__nv_bfloat16> h_out_p(size_t(M) * 2048u), h_out_fb(size_t(M) * 2048u), h_out_s128(size_t(M) * 2048u);
+                std::vector<uint8_t> h_q8_p(size_t(M) * 2048u), h_q8_fb(size_t(M) * 2048u);
+                std::vector<uint8_t> h_s8_p(size_t(M) * 64u),   h_s8_fb(size_t(M) * 64u);
+                CHECK_CUDA(cudaMemcpy(h_out_p.data(),    dout_p,    h_out_p.size() * 2u,    cudaMemcpyDeviceToHost));
+                CHECK_CUDA(cudaMemcpy(h_out_fb.data(),   dout_fb,   h_out_fb.size() * 2u,   cudaMemcpyDeviceToHost));
+                CHECK_CUDA(cudaMemcpy(h_out_s128.data(), dout_s128, h_out_s128.size() * 2u, cudaMemcpyDeviceToHost));
+                CHECK_CUDA(cudaMemcpy(h_q8_p.data(),     dq8_p,     h_q8_p.size(),          cudaMemcpyDeviceToHost));
+                CHECK_CUDA(cudaMemcpy(h_q8_fb.data(),    dq8_fb,    h_q8_fb.size(),         cudaMemcpyDeviceToHost));
+                CHECK_CUDA(cudaMemcpy(h_s8_p.data(),     ds8_p,     h_s8_p.size(),          cudaMemcpyDeviceToHost));
+                CHECK_CUDA(cudaMemcpy(h_s8_fb.data(),    ds8_fb,    h_s8_fb.size(),         cudaMemcpyDeviceToHost));
+
+                std::vector<float> h_got_f32(size_t(M) * 2048u);
+                for (size_t i = 0; i < h_out_p.size(); i++) h_got_f32[i] = __bfloat162float(h_out_p[i]);
+
+                // Independent per-32 MXFP8 quantization oracle (UE8M0 scale + OCP E4M3FN dequant)
+                auto host_act_scale_ue8m0 = [](float amax) -> uint8_t {
+                    float v = std::fmax(amax, 1e-4f) * (1.0f / 448.0f);
+                    uint32_t b = 0u;
+                    memcpy(&b, &v, 4);
+                    uint32_t sb = ((b >> 23u) & 0xFFu) + (((b & 0x7FFFFFu) != 0u) ? 1u : 0u);
+                    return static_cast<uint8_t>(sb);
+                };
+                auto host_dequant_e4m3_ue8m0 = [](uint8_t q_byte, uint8_t s_byte) -> float {
+                    const uint32_t exp  = (q_byte >> 3u) & 0xFu;
+                    const uint32_t mant = q_byte & 0x7u;
+                    if (exp == 15u && mant == 7u) return NAN;
+                    const float sign = (q_byte & 0x80u) ? -1.0f : 1.0f;
+                    const float val  = (exp == 0u)
+                        ? (sign * std::ldexp(float(mant), -9))
+                        : (sign * std::ldexp(1.0f + float(mant) * 0.125f, int(exp) - 7));
+                    return val * std::ldexp(1.0f, int(s_byte) - 127);
+                };
+
+                const uint8_t zero_sb = host_act_scale_ue8m0(0.0f);
+                std::vector<float> h_deq_f32(size_t(n_valid_q) * 2048u);
+                uint64_t mxfp8_scale_bad = 0ull, empty_scale_bad = 0ull;
+                for (uint32_t q = 0u; q < n_valid_q; q++) {
+                    for (uint32_t blk = 0u; blk < 64u; blk++) {
+                        float amax_ref = 0.0f;
+                        const uint8_t sb_got = h_s8_p[size_t(q) * 64u + blk];
+                        if (sb_got > 254u) mxfp8_scale_bad++;
+                        for (uint32_t j = 0u; j < 32u; j++) {
+                            size_t idx = size_t(q) * 2048u + blk * 32u + j;
+                            amax_ref = std::fmax(amax_ref, std::fabs(h_got_f32[idx]));
+                            h_deq_f32[idx] = host_dequant_e4m3_ue8m0(h_q8_p[idx], sb_got);
+                        }
+                        const uint8_t sb_exp = host_act_scale_ue8m0(amax_ref);
+                        int diff_sb = int(sb_got) - int(sb_exp);
+                        if (diff_sb < -1 || diff_sb > 1) mxfp8_scale_bad++;
+                    }
+                }
+                ErrStats st_mxfp8 = compare_f32(h_ref_f32.data(), h_deq_f32.data(), size_t(n_valid_q) * 2048u);
+
+                ErrStats st_abs = compare_f32(h_ref_f32.data(), h_got_f32.data(), size_t(n_valid_q) * 2048u);
+                uint64_t empty_nz = 0ull, bd_fb = 0ull, bd_s128 = 0ull;
+                for (uint32_t q = n_valid_q; q < M; q++) {
+                    for (uint32_t blk = 0u; blk < 64u; blk++) {
+                        if (h_s8_p[size_t(q) * 64u + blk] != zero_sb ||
+                            h_s8_fb[size_t(q) * 64u + blk] != zero_sb) {
+                            empty_scale_bad++;
+                        }
+                    }
+                    for (uint32_t c = 0u; c < 2048u; c++) {
+                        uint16_t b0 = 0u, b1 = 0u;
+                        memcpy(&b0, &h_out_p[size_t(q) * 2048u + c], 2);
+                        memcpy(&b1, &h_out_fb[size_t(q) * 2048u + c], 2);
+                        if (b0 != 0u || b1 != 0u ||
+                            h_q8_p[size_t(q) * 2048u + c] != 0u ||
+                            h_q8_fb[size_t(q) * 2048u + c] != 0u) {
+                            empty_nz++;
+                        }
+                    }
+                }
+                for (size_t i = 0; i < h_out_p.size(); i++) {
+                    if (memcmp(&h_out_p[i], &h_out_fb[i], 2) != 0 || h_q8_p[i] != h_q8_fb[i]) bd_fb++;
+                    if (memcmp(&h_out_p[i], &h_out_s128[i], 2) != 0) bd_s128++;
+                }
+                for (size_t i = 0; i < h_s8_p.size(); i++) {
+                    if (h_s8_p[i] != h_s8_fb[i]) bd_fb++;
+                }
+
+                printf("  [4c-2 D1-B Absorbed TC Top-2048 (%-15s) M=%u, kv=%5u, rows=%4u] ok=(%d,%d,%d) "
+                       "rel_L2=%.3e max_abs=%.3e nonfin=%llu | mxfp8(rel_L2=%.3e, nf=%llu, sbad=%llu, esbad=%llu) "
+                       "| empty_nz=%llu | wuv_fb_bd=%llu s128_bd=%llu\n",
+                       scfg.name, M, kv_len, kv_rows,
+                       ok_p ? 1 : 0, ok_fb ? 1 : 0, ok_s128 ? 1 : 0,
+                       st_abs.rel_l2, st_abs.max_abs, (unsigned long long)st_abs.nonfin,
+                       st_mxfp8.rel_l2, (unsigned long long)st_mxfp8.nonfin,
+                       (unsigned long long)mxfp8_scale_bad, (unsigned long long)empty_scale_bad,
+                       (unsigned long long)empty_nz, (unsigned long long)bd_fb, (unsigned long long)bd_s128);
+                if (!ok_p || !ok_fb || !ok_s128 || st_abs.nonfin != 0ull ||
+                    st_abs.rel_l2 > 4e-3 || st_mxfp8.nonfin != 0ull || st_mxfp8.rel_l2 > 4e-2 ||
+                    mxfp8_scale_bad != 0ull || empty_scale_bad != 0ull ||
+                    empty_nz != 0ull || bd_fb != 0ull || bd_s128 != 0ull) {
+                    fprintf(stderr, "  [FAIL] D1-B Absorbed TC Top-2048 parity failed for %s!\n", scfg.name);
+                    ok = false;
+                }
+
+                if (dp2u) cudaFree(dp2u);
+                cudaFree(dqb); cudaFree(dkv); cudaFree(dg); cudaFree(dtopk);
+                cudaFree(dq_abs); cudaFree(do_abs); cudaFree(dout_p); cudaFree(dout_fb); cudaFree(dout_s128);
+                cudaFree(dq8_p); cudaFree(ds8_p); cudaFree(dq8_fb); cudaFree(ds8_fb);
+            }
+
+            // 4c-2b. Compact tail & OOB/validation edge test:
+            //        keep_k = 17 (partial BN=16 tail), unmapped key (0xFFFFFFFFu), OOB uidx == kv_rows,
+            //        tail-only single valid key, 0-eligible row, + launch guard rejections!
+            {
+                const uint32_t M       = 19u;
+                const uint32_t kv_len  = 256u;
+                const uint32_t kv_rows = 32u;
+                const uint32_t keep_k  = 17u;
+                const uint32_t q_start = 200u;
+
+                std::vector<__nv_bfloat16> h_qb(size_t(M) * 16u * 192u);
+                std::vector<__nv_bfloat16> h_kv(size_t(kv_rows) * 576u);
+                std::vector<__nv_bfloat16> h_g(size_t(M) * 2048u);
+                fill_rand_bf16(h_qb, 4601u, 0.35f);
+                fill_rand_bf16(h_kv, 4602u, 0.35f);
+                fill_rand_bf16(h_g,  4603u, 0.8f);
+
+                std::vector<uint32_t> h_p2u(kv_len, 0xFFFFFFFFu);
+                for (uint32_t u = 0u; u < kv_rows; u++) {
+                    h_p2u[u * 4u] = u;  // 0, 4, 8, ..., 124 -> valid compact rows 0..31
+                }
+                const uint32_t unmapped_pos = 1u;     // h_p2u[1] == 0xFFFFFFFFu
+                const uint32_t oob_uidx_pos = 2u;     // h_p2u[2] == kv_rows (OOB compact uidx guard!)
+                h_p2u[oob_uidx_pos] = kv_rows;
+
+                std::vector<uint32_t> h_topk(size_t(M) * keep_k, 0xFFFFFFFFu);
+                for (uint32_t q = 0u; q < M; q++) {
+                    if (q == M - 1u) {
+                        // Row 18: 0-eligible via unmapped + OOB uidx + non-causal!
+                        h_topk[size_t(q) * keep_k + 0u]  = unmapped_pos;
+                        h_topk[size_t(q) * keep_k + 1u]  = oob_uidx_pos;
+                        h_topk[size_t(q) * keep_k + 16u] = q_start + q + 1u;
+                    } else if (q == M - 2u) {
+                        // Row 17: ONLY slot 16 (the partial BN=16 tail slot!) is valid!
+                        h_topk[size_t(q) * keep_k + 0u]  = unmapped_pos;
+                        h_topk[size_t(q) * keep_k + 1u]  = oob_uidx_pos;
+                        h_topk[size_t(q) * keep_k + 16u] = 12u;  // mapped to uidx=3
+                    } else {
+                        h_topk[size_t(q) * keep_k + 0u]  = unmapped_pos;
+                        h_topk[size_t(q) * keep_k + 1u]  = oob_uidx_pos;
+                        h_topk[size_t(q) * keep_k + 2u]  = q_start + q + 1u;  // non-causal
+                        for (uint32_t k = 3u; k < keep_k; k++) {
+                            h_topk[size_t(q) * keep_k + k] = ((q + k) % kv_rows) * 4u;
+                        }
+                    }
+                }
+
+                std::vector<float> h_ref_edge;
+                run_cpu_sparse_ref(h_qb, h_kv, h_g, h_topk, h_p2u.data(),
+                                   M, kv_len, kv_rows, keep_k, q_start, h_ref_edge);
+
+                __nv_bfloat16 *dqb, *dkv, *dg, *dq_abs, *do_abs, *dout;
+                uint32_t *dtopk, *dp2u;
+                uint8_t *dq8, *ds8;
+                CHECK_CUDA(cudaMalloc(&dqb,    h_qb.size() * 2u));
+                CHECK_CUDA(cudaMalloc(&dkv,    h_kv.size() * 2u));
+                CHECK_CUDA(cudaMalloc(&dg,     h_g.size() * 2u));
+                CHECK_CUDA(cudaMalloc(&dtopk,  h_topk.size() * 4u));
+                CHECK_CUDA(cudaMalloc(&dp2u,   h_p2u.size() * 4u));
+                CHECK_CUDA(cudaMalloc(&dq_abs, size_t(M) * 16u * 512u * 2u));
+                CHECK_CUDA(cudaMalloc(&do_abs, size_t(M) * 16u * 512u * 2u));
+                CHECK_CUDA(cudaMalloc(&dout,   size_t(M) * 2048u * 2u));
+                CHECK_CUDA(cudaMalloc(&dq8,    size_t(M) * 2048u));
+                CHECK_CUDA(cudaMalloc(&ds8,    size_t(M) * 64u));
+                CHECK_CUDA(cudaMemcpy(dqb,   h_qb.data(),   h_qb.size() * 2u,   cudaMemcpyHostToDevice));
+                CHECK_CUDA(cudaMemcpy(dkv,   h_kv.data(),   h_kv.size() * 2u,   cudaMemcpyHostToDevice));
+                CHECK_CUDA(cudaMemcpy(dg,    h_g.data(),    h_g.size() * 2u,    cudaMemcpyHostToDevice));
+                CHECK_CUDA(cudaMemcpy(dtopk, h_topk.data(), h_topk.size() * 4u, cudaMemcpyHostToDevice));
+                CHECK_CUDA(cudaMemcpy(dp2u,  h_p2u.data(),  h_p2u.size() * 4u,  cudaMemcpyHostToDevice));
+                CHECK_CUDA(cudaMemset(dout, 0x7F, size_t(M) * 2048u * 2u));
+                CHECK_CUDA(cudaMemset(dq8,  0x7F, size_t(M) * 2048u));
+                CHECK_CUDA(cudaMemset(ds8,  0x7F, size_t(M) * 64u));
+
+                // Parameter & alignment rejection checks
+                bool rej_keepk = !kimi_v7::launch_mla_absorbed_topk_tc_v7(
+                    dqb, dkv, d_kvb, d_wuv, dg, dtopk, dp2u, M, kv_len, kv_rows, 2049u, q_start,
+                    dq_abs, do_abs, dout, dq8, ds8, 256u, stream);
+                bool rej_halfq = !kimi_v7::launch_mla_absorbed_topk_tc_v7(
+                    dqb, dkv, d_kvb, d_wuv, dg, dtopk, dp2u, M, kv_len, kv_rows, keep_k, q_start,
+                    dq_abs, do_abs, dout, dq8, nullptr, 256u, stream);
+                bool rej_align = !kimi_v7::launch_mla_absorbed_topk_tc_v7(
+                    dqb + 1, dkv, d_kvb, d_wuv, dg, dtopk, dp2u, M, kv_len, kv_rows, keep_k, q_start,
+                    dq_abs, do_abs, dout, dq8, ds8, 256u, stream);
+
+                bool ok_edge = kimi_v7::launch_mla_absorbed_topk_tc_v7(
+                    dqb, dkv, d_wuk128, d_wuv, dg, dtopk, dp2u,
+                    M, kv_len, kv_rows, keep_k, q_start,
+                    dq_abs, do_abs, dout, dq8, ds8, 128u, stream);
+                CHECK_CUDA(cudaStreamSynchronize(stream));
+
+                std::vector<__nv_bfloat16> h_out_e(size_t(M) * 2048u);
+                std::vector<uint8_t> h_q8_e(size_t(M) * 2048u);
+                CHECK_CUDA(cudaMemcpy(h_out_e.data(), dout, h_out_e.size() * 2u, cudaMemcpyDeviceToHost));
+                CHECK_CUDA(cudaMemcpy(h_q8_e.data(),  dq8,  h_q8_e.size(),       cudaMemcpyDeviceToHost));
+                std::vector<float> h_got_e(h_out_e.size());
+                for (size_t i = 0; i < h_out_e.size(); i++) h_got_e[i] = __bfloat162float(h_out_e[i]);
+
+                ErrStats st_e = compare_f32(h_ref_edge.data(), h_got_e.data(), size_t(M - 1u) * 2048u);
+                uint64_t emp_e = 0ull;
+                for (uint32_t c = 0u; c < 2048u; c++) {
+                    uint16_t bits = 0u;
+                    memcpy(&bits, &h_out_e[size_t(M - 1u) * 2048u + c], 2);
+                    if (bits != 0u || h_q8_e[size_t(M - 1u) * 2048u + c] != 0u) emp_e++;
+                }
+                printf("  [4c-2b D1-B Edge keep_k=17 + unmapped + uidx==kv_rows + guards] ok=%d rej=(%d,%d,%d) "
+                       "rel_L2=%.3e nonfin=%llu empty_nz=%llu\n",
+                       ok_edge ? 1 : 0, rej_keepk ? 1 : 0, rej_halfq ? 1 : 0, rej_align ? 1 : 0,
+                       st_e.rel_l2, (unsigned long long)st_e.nonfin, (unsigned long long)emp_e);
+                if (!ok_edge || !rej_keepk || !rej_halfq || !rej_align ||
+                    st_e.nonfin != 0ull || st_e.rel_l2 > 4e-3 || emp_e != 0ull) {
+                    fprintf(stderr, "  [FAIL] D1-B compact tail/OOB/guard edge test failed!\n");
+                    ok = false;
+                }
+
+                cudaFree(dqb); cudaFree(dkv); cudaFree(dg); cudaFree(dtopk); cudaFree(dp2u);
+                cudaFree(dq_abs); cudaFree(do_abs); cudaFree(dout); cudaFree(dq8); cudaFree(ds8);
+            }
+            cudaFree(d_wuk128);
+        }
+
+        // 4c-3. Benchmark: M=1024, kv=65536, U=55000, keep_k=2048
+        //       Unabsorbed sparse-union (h_grp=4 vs h_grp=16) vs Absorbed TC Direct Top-2048 (1-stage & 2-stage)
+        {
+            EnvGuardD1 g_hg("KIMI_PF_MLA_HGRP16");
+            const uint32_t M      = 1024u;
+            const uint32_t kv_len = 65536u;
+            const uint32_t U      = 55000u;
+            const uint32_t keep_k = 2048u;
+            const uint32_t q_start = kv_len - M;
+            const uint32_t mask_words = (U + 63u) >> 6u;
+
+            std::vector<uint32_t> h_ak(U);
+            std::vector<uint32_t> h_p2u(kv_len, 0xFFFFFFFFu);
+            for (uint32_t i = 0u; i < U; i++) {
+                uint32_t pos = uint32_t((uint64_t(i) * uint64_t(kv_len - 1u)) / uint64_t(U - 1u));
+                h_ak[i] = pos;
+                h_p2u[pos] = i;
+            }
+            std::vector<uint32_t> h_topk(size_t(M) * keep_k);
+            std::vector<uint64_t> h_mask(size_t(M) * mask_words, 0ull);
+            for (uint32_t q = 0u; q < M; q++) {
+                const uint32_t base_u = (q * 53u) % (U - keep_k);
+                for (uint32_t k = 0u; k < keep_k; k++) {
+                    uint32_t u = (base_u + k * 19u) % U;
+                    h_topk[size_t(q) * keep_k + k] = h_ak[u];
+                    h_mask[size_t(q) * mask_words + (u >> 6u)] |= (1ull << (u & 63u));
+                }
+            }
+
+            __nv_bfloat16 *dqb, *dkv, *dg, *dout, *dq_abs, *do_abs;
+            uint32_t *dak, *dtopk, *dp2u;
+            uint64_t *dmask;
+            CHECK_CUDA(cudaMalloc(&dqb,    size_t(M) * 16u * 192u * 2u));
+            CHECK_CUDA(cudaMalloc(&dkv,    size_t(kv_len) * 576u * 2u));
+            CHECK_CUDA(cudaMalloc(&dg,     size_t(M) * 2048u * 2u));
+            CHECK_CUDA(cudaMalloc(&dout,   size_t(M) * 2048u * 2u));
+            CHECK_CUDA(cudaMalloc(&dq_abs, size_t(M) * 16u * 512u * 2u));
+            CHECK_CUDA(cudaMalloc(&do_abs, size_t(M) * 16u * 512u * 2u));
+            CHECK_CUDA(cudaMalloc(&dak,    size_t(U) * 4u));
+            CHECK_CUDA(cudaMalloc(&dtopk,  h_topk.size() * 4u));
+            CHECK_CUDA(cudaMalloc(&dp2u,   h_p2u.size() * 4u));
+            CHECK_CUDA(cudaMalloc(&dmask,  h_mask.size() * 8u));
+
+            CHECK_CUDA(cudaMemset(dqb, 0x3c, size_t(M) * 16u * 192u * 2u));
+            CHECK_CUDA(cudaMemset(dkv, 0x3c, size_t(kv_len) * 576u * 2u));
+            CHECK_CUDA(cudaMemset(dg,  0x3c, size_t(M) * 2048u * 2u));
+            CHECK_CUDA(cudaMemcpy(dak,   h_ak.data(),   size_t(U) * 4u,     cudaMemcpyHostToDevice));
+            CHECK_CUDA(cudaMemcpy(dtopk, h_topk.data(), h_topk.size() * 4u, cudaMemcpyHostToDevice));
+            CHECK_CUDA(cudaMemcpy(dp2u,  h_p2u.data(),  h_p2u.size() * 4u,  cudaMemcpyHostToDevice));
+            CHECK_CUDA(cudaMemcpy(dmask, h_mask.data(), h_mask.size() * 8u, cudaMemcpyHostToDevice));
+
+            kimi_v7::FlashMlaV7Scratch sc_b{};
+            CHECK_CUDA(kimi_v7::alloc_flash_mla_v7_scratch(sc_b, 4096u, 4u) ? cudaSuccess : cudaErrorUnknown);
+
+            setenv("KIMI_PF_MLA_HGRP16", "0", 1);
+            float ms_unab_h4 = bench_ms(stream, 1, 3, [&]() {
+                kimi_v7::launch_flash_mla_unabsorbed_v7(
+                    dqb, dkv, d_kvb, dg, dak, U, q_start, M, kv_len, dout, nullptr, nullptr, sc_b, stream, dmask);
+            });
+            setenv("KIMI_PF_MLA_HGRP16", "1", 1);
+            float ms_unab_h16 = bench_ms(stream, 1, 3, [&]() {
+                kimi_v7::launch_flash_mla_unabsorbed_v7(
+                    dqb, dkv, d_kvb, dg, dak, U, q_start, M, kv_len, dout, nullptr, nullptr, sc_b, stream, dmask);
+            });
+            float ms_abs_1s = bench_ms(stream, 2, 6, [&]() {
+                kimi_v7::launch_mla_absorbed_topk_tc_v7(
+                    dqb, dkv, d_kvb, d_wuv, dg, dtopk, nullptr,
+                    M, kv_len, kv_len, keep_k, q_start,
+                    dq_abs, do_abs, dout, nullptr, nullptr, 256u, stream);
+            });
+            float ms_abs_2s = bench_ms(stream, 2, 6, [&]() {
+                kimi_v7::launch_mla_absorbed_topk_tc_v7(
+                    dqb, dkv, d_kvb, d_wuv, dg, dtopk, dp2u,
+                    M, kv_len, U, keep_k, q_start,
+                    dq_abs, do_abs, dout, nullptr, nullptr, 256u, stream);
+            });
+
+            printf("  [4c-3 Bench M=%u, kv=%u, U=%u, K=%u] unabsorbed(h4): %6.2f ms | unabsorbed(h16): %6.2f ms (%.2fx) "
+                   "| absorbed_tc(1-stage): %6.2f ms (%.2fx vs h4) | absorbed_tc(2-stage): %6.2f ms (%.2fx vs h4)\n",
+                   M, kv_len, U, keep_k, ms_unab_h4, ms_unab_h16, ms_unab_h4 / ms_unab_h16,
+                   ms_abs_1s, ms_unab_h4 / ms_abs_1s, ms_abs_2s, ms_unab_h4 / ms_abs_2s);
+
+            kimi_v7::free_flash_mla_v7_scratch(sc_b);
+            cudaFree(dqb); cudaFree(dkv); cudaFree(dg); cudaFree(dout);
+            cudaFree(dq_abs); cudaFree(do_abs); cudaFree(dak); cudaFree(dtopk); cudaFree(dp2u); cudaFree(dmask);
+        }
+    }
+
     cudaFree(d_kvb);
     cudaFree(d_wuv);
     return ok;

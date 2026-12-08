@@ -1127,15 +1127,19 @@ KimiFastStatus KimiEngine::exec_prefill_sharded_v8(uint32_t sid, const uint32_t*
                 end_pos <= pf_v7_ws.cfg.max_kv_len &&
                 kv_world >= 1u && kv_world <= COMM_V5_MAX_RANKS &&
                 comm_mem.prefill_peer_bytes >= 256u * 1408u) {
-                if (end_pos <= pf_v7_ws.sh_tmp_cap) {
+                const bool opt_sharded_pf_2stage = engine_env_flag("KIMI_FAST_SHARDED_PF_2STAGE", true);
+                const uint32_t eff_2stage_min_kv = std::min(engine_sharded_pf_2stage_min_kv(), pf_v7_ws.sh_tmp_cap);
+                const bool use_2stage = opt_sharded_pf_2stage && (end_pos > eff_2stage_min_kv);
+                if (!use_2stage && end_pos <= pf_v7_ws.sh_tmp_cap) {
                     expect_bulk_pf = true;
-                } else if (engine_env_flag("KIMI_FAST_SHARDED_PF_2STAGE", true) &&
+                } else if (use_2stage &&
                            end_pos <= 1048576u &&
                            start_pos >= KIMI_IDX_KEEP &&
                            pf_v7_ws.sh_tmp_cap >= 4096u &&
                            kv_world >= 2u &&
                            end_pos <= pf_v7_ws.su_sc.max_kv_len &&
-                           comm_mem.prefill_peer_bytes >= KIMI_IDX_KEEP * 8u) {
+                           comm_mem.prefill_peer_bytes >= KIMI_IDX_KEEP * 8u &&
+                           n_lp <= 4096u) {
                     const uint32_t max_loc_dsa_pg = static_cast<uint32_t>(
                         (size_t(pf_v7_ws.sh_tmp_cap) * 576ull) / (size_t(KIMI_IDX_DIM) * 256ull));
                     if (max_own_all <= max_loc_dsa_pg &&
@@ -1205,8 +1209,9 @@ KimiFastStatus KimiEngine::exec_prefill_sharded_v8(uint32_t sid, const uint32_t*
                     cudaMemcpyAsync(pf_v7_ws.d_sh_pf_off, v_off.data(), uint64_t(M) * 4ull, cudaMemcpyHostToDevice, st) != cudaSuccess) {
                     prep_rc = KIMI_BATCH_ERR_CUDA;
                 } else {
-                    const bool env_bulk_kv = engine_env_flag("KIMI_FAST_SHARDED_PF_BULK_KV", true);
-                    const bool env_2stage  = env_bulk_kv && engine_env_flag("KIMI_FAST_SHARDED_PF_2STAGE", true);
+                    const bool env_bulk_kv           = engine_env_flag("KIMI_FAST_SHARDED_PF_BULK_KV", true);
+                    const bool opt_sharded_pf_2stage = env_bulk_kv && engine_env_flag("KIMI_FAST_SHARDED_PF_2STAGE", true);
+                    const uint32_t eff_2stage_min_kv = std::min(engine_sharded_pf_2stage_min_kv(), pf_v7_ws.sh_tmp_cap);
                     const bool bulk_hw_ok  =
                         (pf_v7_ws.sh_tmp_mla != nullptr) &&
                         (pf_v7_ws.sh_tmp_dsa != nullptr) &&
@@ -1215,10 +1220,11 @@ KimiFastStatus KimiEngine::exec_prefill_sharded_v8(uint32_t sid, const uint32_t*
                         (end_pos <= pf_v7_ws.cfg.max_kv_len) &&
                         (kv_world >= 1u && kv_world <= COMM_V5_MAX_RANKS) &&
                         (comm_mem.prefill_peer_bytes >= 256u * 1408u);
-                    const bool use_bulk_kv_1stage = env_bulk_kv && bulk_hw_ok && (end_pos <= pf_v7_ws.sh_tmp_cap);
+                    const bool use_2stage = opt_sharded_pf_2stage && (end_pos > eff_2stage_min_kv);
+                    const bool use_bulk_kv_1stage =
+                        env_bulk_kv && bulk_hw_ok && !use_2stage && (end_pos <= pf_v7_ws.sh_tmp_cap);
                     const bool want_bulk_kv_2stage =
-                        env_2stage && bulk_hw_ok &&
-                        (end_pos > pf_v7_ws.sh_tmp_cap) &&
+                        use_2stage && bulk_hw_ok &&
                         (end_pos <= 1048576u) &&
                         (start_pos >= KIMI_IDX_KEEP) &&
                         (pf_v7_ws.sh_tmp_cap >= 4096u) &&
@@ -1275,7 +1281,7 @@ KimiFastStatus KimiEngine::exec_prefill_sharded_v8(uint32_t sid, const uint32_t*
                             use_bulk_kv               = true;
                         }
                     } else if (want_bulk_kv_2stage) {
-                        // 2-Stage Tiled Sharded Bulk Path (>64K..1M): partition ALL pages [0..n_lp-1] (prefix + chunk)
+                        // 2-Stage Tiled Sharded Bulk Path (>eff_2stage_min_kv..1M): partition ALL pages [0..n_lp-1] (prefix + chunk)
                         // in strictly ascending logical-page order by owner (gp % kv_world)!
                         uint32_t max_own_pages = 0u;
                         for (uint32_t lp = 0u; lp < n_lp; lp++) {

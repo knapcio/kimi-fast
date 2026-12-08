@@ -2377,6 +2377,371 @@ static void test_6rank_wave_c2_parity() {
     kimi_comm_v5_sim_destroy(mesh);
 }
 
+// ============================================================================
+// Test 9: 6-Rank SimMesh KIMI_COMM_V5_PF_WAIT_1CTA=1 vs 0 Parity & Fail-Stop
+//   Verifies 0-byte diff and 0 errors across col_owner_reduce_f32, sp_rs_add_bf16,
+//   sp_ag_bf16 (+ quant_wait), sp_ag_mxfp8, and sp_up_a2a_residual (+ f32_add_wait),
+//   plus mid-flight fault injection canary preservation under 1-CTA wait split.
+// ============================================================================
+static void test_6rank_pf_wait_1cta_parity() {
+    std::printf("\n[Test 9] 6-Rank SimMesh KIMI_COMM_V5_PF_WAIT_1CTA=1 vs 0 Parity (all 5 overlapped st_side ops + fault)...\n");
+
+    const int orig_1cta = kimi_comm_v5_get_pf_wait_1cta();
+
+    CommV5SimMesh* mesh = nullptr;
+    CHECK_TRUE(kimi_comm_v5_sim_create(6, 4u * 1024u * 1024u, 0, COMM_V5_DEFAULT_SINGLE_RAIL, &mesh) == COMM_V5_OK,
+               "sim_create(6) failed for Test 9");
+    kimi_comm_v5_sim_set_delay_us(mesh, 100);
+
+    cudaStream_t streams[6];
+    check_nonblocking_streams(streams, 6);
+
+    CommV5ColSliceDesc cd{};
+    const uint32_t ucols[6] = {1216u, 1216u, 1184u, 1184u, 1184u, 1184u};
+    uint32_t uoff = 0u;
+    for (int r = 0; r < 6; r++) { cd.col_cnts[r] = ucols[r]; cd.col_offs[r] = uoff; uoff += ucols[r]; }
+    cd.total_cols = uoff;  // 7168
+
+    constexpr uint32_t M   = 384u;
+    constexpr uint32_t H   = 7168u;
+    constexpr uint32_t HS  = H / 32u;  // 224
+    constexpr uint32_t CAP = 64u;      // 384/6 = 64 rows/rank -> exact single slice
+
+    // 9a. col_owner_reduce_f32
+    {
+        float *d_in[6], *d_out0[6], *d_out1[6];
+        for (int r = 0; r < 6; r++) {
+            std::vector<float> hin(size_t(M) * H);
+            for (size_t i = 0; i < hin.size(); i++) {
+                hin[i] = (((r + i) & 1u) ? 1.0f : -1.0f) * (0.04f * float(r + 1) + 0.0007f * float(i % 97));
+            }
+            CHECK_CUDA(cudaMalloc(&d_in[r],   size_t(M) * H * 4));
+            CHECK_CUDA(cudaMalloc(&d_out0[r], size_t(M) * ucols[r] * 4));
+            CHECK_CUDA(cudaMalloc(&d_out1[r], size_t(M) * ucols[r] * 4));
+            CHECK_CUDA(cudaMemcpy(d_in[r], hin.data(), size_t(M) * H * 4, cudaMemcpyHostToDevice));
+            CHECK_CUDA(cudaMemset(d_out0[r], 0, size_t(M) * ucols[r] * 4));
+            CHECK_CUDA(cudaMemset(d_out1[r], 0, size_t(M) * ucols[r] * 4));
+        }
+        for (int mode = 0; mode < 2; mode++) {
+            kimi_comm_v5_set_pf_wait_1cta(mode);
+            float** dout = (mode == 0) ? d_out0 : d_out1;
+            const uint32_t sl = uint32_t(mode);
+            for (int r = 0; r < 6; r++) {
+                CommV5DevMem m = kimi_comm_v5_sim_dev_mem(mesh, r);
+                kimi_comm_v5_prefill_col_scatter_send_f32(&m, &cd, d_in[r], M, sl, streams[r]);
+            }
+            for (int r = 0; r < 6; r++) {
+                CommV5DevMem m = kimi_comm_v5_sim_dev_mem(mesh, r);
+                kimi_comm_v5_prefill_col_owner_reduce_f32(&m, &cd, dout[r], M, sl, streams[r]);
+            }
+            for (int r = 0; r < 6; r++) CHECK_CUDA(cudaStreamSynchronize(streams[r]));
+        }
+        for (int r = 0; r < 6; r++) {
+            CHECK_TRUE(kimi_comm_v5_sim_get_error(mesh, r) == COMM_V5_OK, "9a col_owner_reduce_f32 error");
+            std::vector<float> g0(size_t(M) * ucols[r]), g1(size_t(M) * ucols[r]);
+            CHECK_CUDA(cudaMemcpy(g0.data(), d_out0[r], g0.size() * 4, cudaMemcpyDeviceToHost));
+            CHECK_CUDA(cudaMemcpy(g1.data(), d_out1[r], g1.size() * 4, cudaMemcpyDeviceToHost));
+            CHECK_TRUE(std::memcmp(g0.data(), g1.data(), g0.size() * 4) == 0,
+                       "9a col_owner_reduce_f32 1CTA=1 vs 0 mismatch!");
+            CHECK_CUDA(cudaFree(d_in[r])); CHECK_CUDA(cudaFree(d_out0[r])); CHECK_CUDA(cudaFree(d_out1[r]));
+        }
+        std::printf("  PASS: 9a col_owner_reduce_f32 (1CTA=1 vs 0) — 0-byte diff!\n");
+    }
+
+    // 9b. sp_rs_add_bf16
+    {
+        __nv_bfloat16 *d_in[6], *d_dst0[6], *d_dst1[6];
+        for (int r = 0; r < 6; r++) {
+            const uint32_t my_r = kimi_comm_v5_owner_row_count(r, M, 6);
+            std::vector<uint16_t> hin(size_t(M) * H), hdst(size_t(my_r) * H);
+            for (size_t i = 0; i < hin.size(); i++) {
+                hin[i] = host_f32_to_bf16((((r + i) & 1u) ? -1.0f : 1.0f) * (0.05f * float(r + 1) + 0.001f * float(i % 67)));
+            }
+            for (size_t i = 0; i < hdst.size(); i++) {
+                hdst[i] = host_f32_to_bf16(0.25f + 0.002f * float((i + r * 13u) % 83));
+            }
+            CHECK_CUDA(cudaMalloc(&d_in[r],   hin.size() * 2));
+            CHECK_CUDA(cudaMalloc(&d_dst0[r], hdst.size() * 2));
+            CHECK_CUDA(cudaMalloc(&d_dst1[r], hdst.size() * 2));
+            CHECK_CUDA(cudaMemcpy(d_in[r],   hin.data(),  hin.size() * 2,  cudaMemcpyHostToDevice));
+            CHECK_CUDA(cudaMemcpy(d_dst0[r], hdst.data(), hdst.size() * 2, cudaMemcpyHostToDevice));
+            CHECK_CUDA(cudaMemcpy(d_dst1[r], hdst.data(), hdst.size() * 2, cudaMemcpyHostToDevice));
+        }
+        for (int mode = 0; mode < 2; mode++) {
+            kimi_comm_v5_set_pf_wait_1cta(mode);
+            __nv_bfloat16** ddst = (mode == 0) ? d_dst0 : d_dst1;
+            const uint32_t sl = uint32_t(2 + mode);
+            for (int r = 0; r < 6; r++) {
+                CommV5DevMem m = kimi_comm_v5_sim_dev_mem(mesh, r);
+                kimi_comm_v5_prefill_sp_rs_send_bf16(&m, d_in[r], M, H, 0u, CAP, sl, streams[r]);
+            }
+            for (int r = 0; r < 6; r++) {
+                CommV5DevMem m = kimi_comm_v5_sim_dev_mem(mesh, r);
+                kimi_comm_v5_prefill_sp_rs_reduce_add_bf16(&m, ddst[r], M, H, 0u, CAP, sl, streams[r]);
+            }
+            for (int r = 0; r < 6; r++) CHECK_CUDA(cudaStreamSynchronize(streams[r]));
+        }
+        for (int r = 0; r < 6; r++) {
+            const uint32_t my_r = kimi_comm_v5_owner_row_count(r, M, 6);
+            CHECK_TRUE(kimi_comm_v5_sim_get_error(mesh, r) == COMM_V5_OK, "9b sp_rs_add_bf16 error");
+            std::vector<uint16_t> g0(size_t(my_r) * H), g1(size_t(my_r) * H);
+            CHECK_CUDA(cudaMemcpy(g0.data(), d_dst0[r], g0.size() * 2, cudaMemcpyDeviceToHost));
+            CHECK_CUDA(cudaMemcpy(g1.data(), d_dst1[r], g1.size() * 2, cudaMemcpyDeviceToHost));
+            CHECK_TRUE(std::memcmp(g0.data(), g1.data(), g0.size() * 2) == 0,
+                       "9b sp_rs_add_bf16 1CTA=1 vs 0 mismatch!");
+            CHECK_CUDA(cudaFree(d_in[r])); CHECK_CUDA(cudaFree(d_dst0[r])); CHECK_CUDA(cudaFree(d_dst1[r]));
+        }
+        std::printf("  PASS: 9b sp_rs_add_bf16 (1CTA=1 vs 0) — 0-byte diff!\n");
+    }
+
+    // 9c. sp_ag_bf16 (with MXFP8 payload + BF16-only fused quant_wait)
+    {
+        __nv_bfloat16 *d_ob[6], *d_b0[6], *d_b1[6], *d_bq0[6], *d_bq1[6];
+        uint8_t *d_of[6], *d_os[6], *d_f0[6], *d_f1[6], *d_s0[6], *d_s1[6];
+        uint8_t *d_fq0[6], *d_fq1[6], *d_sq0[6], *d_sq1[6];
+        for (int r = 0; r < 6; r++) {
+            const uint32_t my_r = kimi_comm_v5_owner_row_count(r, M, 6);
+            std::vector<uint16_t> hb(size_t(my_r) * H);
+            std::vector<uint8_t>  hf(size_t(my_r) * H), hs(size_t(my_r) * HS);
+            for (size_t i = 0; i < hb.size(); i++) {
+                hb[i] = host_f32_to_bf16(((i & 1u) ? -1.0f : 1.0f) * (0.1f * float(r + 1) + 0.002f * float(i % 131)));
+                hf[i] = static_cast<uint8_t>((i * 7u + uint32_t(r) * 19u) & 0xFFu);
+            }
+            for (size_t i = 0; i < hs.size(); i++) hs[i] = static_cast<uint8_t>((i * 3u + uint32_t(r) + 120u) & 0xFFu);
+            CHECK_CUDA(cudaMalloc(&d_ob[r],  hb.size() * 2));
+            CHECK_CUDA(cudaMalloc(&d_of[r],  hf.size()));
+            CHECK_CUDA(cudaMalloc(&d_os[r],  hs.size()));
+            CHECK_CUDA(cudaMalloc(&d_b0[r],  size_t(M) * H * 2));
+            CHECK_CUDA(cudaMalloc(&d_b1[r],  size_t(M) * H * 2));
+            CHECK_CUDA(cudaMalloc(&d_f0[r],  size_t(M) * H));
+            CHECK_CUDA(cudaMalloc(&d_f1[r],  size_t(M) * H));
+            CHECK_CUDA(cudaMalloc(&d_s0[r],  size_t(M) * HS));
+            CHECK_CUDA(cudaMalloc(&d_s1[r],  size_t(M) * HS));
+            CHECK_CUDA(cudaMalloc(&d_bq0[r], size_t(M) * H * 2));
+            CHECK_CUDA(cudaMalloc(&d_bq1[r], size_t(M) * H * 2));
+            CHECK_CUDA(cudaMalloc(&d_fq0[r], size_t(M) * H));
+            CHECK_CUDA(cudaMalloc(&d_fq1[r], size_t(M) * H));
+            CHECK_CUDA(cudaMalloc(&d_sq0[r], size_t(M) * HS));
+            CHECK_CUDA(cudaMalloc(&d_sq1[r], size_t(M) * HS));
+            CHECK_CUDA(cudaMemcpy(d_ob[r], hb.data(), hb.size() * 2, cudaMemcpyHostToDevice));
+            CHECK_CUDA(cudaMemcpy(d_of[r], hf.data(), hf.size(),     cudaMemcpyHostToDevice));
+            CHECK_CUDA(cudaMemcpy(d_os[r], hs.data(), hs.size(),     cudaMemcpyHostToDevice));
+        }
+        for (int mode = 0; mode < 2; mode++) {
+            kimi_comm_v5_set_pf_wait_1cta(mode);
+            const uint32_t sl_a = uint32_t(4 + mode);
+            const uint32_t sl_q = uint32_t(6 + mode);
+            for (int r = 0; r < 6; r++) {
+                CommV5DevMem m = kimi_comm_v5_sim_dev_mem(mesh, r);
+                kimi_comm_v5_prefill_sp_ag_bf16_send(&m, d_ob[r], d_of[r], d_os[r], M, H, 0u, CAP, sl_a, streams[r]);
+                kimi_comm_v5_prefill_sp_ag_bf16_send(&m, d_ob[r], nullptr, nullptr, M, H, 0u, CAP, sl_q, streams[r]);
+            }
+            for (int r = 0; r < 6; r++) {
+                CommV5DevMem m = kimi_comm_v5_sim_dev_mem(mesh, r);
+                kimi_comm_v5_prefill_sp_ag_bf16_wait(
+                    &m, (mode == 0) ? d_b0[r] : d_b1[r],
+                    (mode == 0) ? d_f0[r] : d_f1[r],
+                    (mode == 0) ? d_s0[r] : d_s1[r],
+                    M, H, 0u, CAP, sl_a, streams[r]);
+                kimi_comm_v5_prefill_sp_ag_bf16_quant_wait(
+                    &m, (mode == 0) ? d_bq0[r] : d_bq1[r],
+                    (mode == 0) ? d_fq0[r] : d_fq1[r],
+                    (mode == 0) ? d_sq0[r] : d_sq1[r],
+                    M, H, 0u, CAP, sl_q, streams[r]);
+            }
+            for (int r = 0; r < 6; r++) CHECK_CUDA(cudaStreamSynchronize(streams[r]));
+        }
+        for (int r = 0; r < 6; r++) {
+            CHECK_TRUE(kimi_comm_v5_sim_get_error(mesh, r) == COMM_V5_OK, "9c sp_ag_bf16 error");
+            std::vector<uint16_t> b0(size_t(M) * H), b1(size_t(M) * H);
+            std::vector<uint8_t>  f0(size_t(M) * H), f1(size_t(M) * H), s0(size_t(M) * HS), s1(size_t(M) * HS);
+            CHECK_CUDA(cudaMemcpy(b0.data(), d_b0[r], b0.size() * 2, cudaMemcpyDeviceToHost));
+            CHECK_CUDA(cudaMemcpy(b1.data(), d_b1[r], b1.size() * 2, cudaMemcpyDeviceToHost));
+            CHECK_CUDA(cudaMemcpy(f0.data(), d_f0[r], f0.size(),     cudaMemcpyDeviceToHost));
+            CHECK_CUDA(cudaMemcpy(f1.data(), d_f1[r], f1.size(),     cudaMemcpyDeviceToHost));
+            CHECK_CUDA(cudaMemcpy(s0.data(), d_s0[r], s0.size(),     cudaMemcpyDeviceToHost));
+            CHECK_CUDA(cudaMemcpy(s1.data(), d_s1[r], s1.size(),     cudaMemcpyDeviceToHost));
+            CHECK_TRUE(std::memcmp(b0.data(), b1.data(), b0.size() * 2) == 0, "9c sp_ag_bf16 bf16 mismatch!");
+            CHECK_TRUE(std::memcmp(f0.data(), f1.data(), f0.size())     == 0, "9c sp_ag_bf16 fp8 mismatch!");
+            CHECK_TRUE(std::memcmp(s0.data(), s1.data(), s0.size())     == 0, "9c sp_ag_bf16 sc mismatch!");
+            CHECK_CUDA(cudaMemcpy(b0.data(), d_bq0[r], b0.size() * 2, cudaMemcpyDeviceToHost));
+            CHECK_CUDA(cudaMemcpy(b1.data(), d_bq1[r], b1.size() * 2, cudaMemcpyDeviceToHost));
+            CHECK_CUDA(cudaMemcpy(f0.data(), d_fq0[r], f0.size(),     cudaMemcpyDeviceToHost));
+            CHECK_CUDA(cudaMemcpy(f1.data(), d_fq1[r], f1.size(),     cudaMemcpyDeviceToHost));
+            CHECK_CUDA(cudaMemcpy(s0.data(), d_sq0[r], s0.size(),     cudaMemcpyDeviceToHost));
+            CHECK_CUDA(cudaMemcpy(s1.data(), d_sq1[r], s1.size(),     cudaMemcpyDeviceToHost));
+            CHECK_TRUE(std::memcmp(b0.data(), b1.data(), b0.size() * 2) == 0, "9c sp_ag_bf16_quant bf16 mismatch!");
+            CHECK_TRUE(std::memcmp(f0.data(), f1.data(), f0.size())     == 0, "9c sp_ag_bf16_quant fp8 mismatch!");
+            CHECK_TRUE(std::memcmp(s0.data(), s1.data(), s0.size())     == 0, "9c sp_ag_bf16_quant sc mismatch!");
+            CHECK_CUDA(cudaFree(d_ob[r])); CHECK_CUDA(cudaFree(d_of[r])); CHECK_CUDA(cudaFree(d_os[r]));
+            CHECK_CUDA(cudaFree(d_b0[r])); CHECK_CUDA(cudaFree(d_b1[r]));
+            CHECK_CUDA(cudaFree(d_f0[r])); CHECK_CUDA(cudaFree(d_f1[r]));
+            CHECK_CUDA(cudaFree(d_s0[r])); CHECK_CUDA(cudaFree(d_s1[r]));
+            CHECK_CUDA(cudaFree(d_bq0[r])); CHECK_CUDA(cudaFree(d_bq1[r]));
+            CHECK_CUDA(cudaFree(d_fq0[r])); CHECK_CUDA(cudaFree(d_fq1[r]));
+            CHECK_CUDA(cudaFree(d_sq0[r])); CHECK_CUDA(cudaFree(d_sq1[r]));
+        }
+        std::printf("  PASS: 9c sp_ag_bf16 + sp_ag_bf16_quant (1CTA=1 vs 0) — 0-byte diff!\n");
+    }
+
+    // 9d. sp_ag_mxfp8
+    {
+        uint8_t *d_of[6], *d_os[6], *d_f0[6], *d_f1[6], *d_s0[6], *d_s1[6];
+        for (int r = 0; r < 6; r++) {
+            const uint32_t my_r = kimi_comm_v5_owner_row_count(r, M, 6);
+            std::vector<uint8_t> hf(size_t(my_r) * H), hs(size_t(my_r) * HS);
+            for (size_t i = 0; i < hf.size(); i++) hf[i] = static_cast<uint8_t>((i * 11u + uint32_t(r) * 23u) & 0xFFu);
+            for (size_t i = 0; i < hs.size(); i++) hs[i] = static_cast<uint8_t>((i * 5u + uint32_t(r) + 115u) & 0xFFu);
+            CHECK_CUDA(cudaMalloc(&d_of[r], hf.size()));
+            CHECK_CUDA(cudaMalloc(&d_os[r], hs.size()));
+            CHECK_CUDA(cudaMalloc(&d_f0[r], size_t(M) * H));
+            CHECK_CUDA(cudaMalloc(&d_f1[r], size_t(M) * H));
+            CHECK_CUDA(cudaMalloc(&d_s0[r], size_t(M) * HS));
+            CHECK_CUDA(cudaMalloc(&d_s1[r], size_t(M) * HS));
+            CHECK_CUDA(cudaMemcpy(d_of[r], hf.data(), hf.size(), cudaMemcpyHostToDevice));
+            CHECK_CUDA(cudaMemcpy(d_os[r], hs.data(), hs.size(), cudaMemcpyHostToDevice));
+        }
+        for (int mode = 0; mode < 2; mode++) {
+            kimi_comm_v5_set_pf_wait_1cta(mode);
+            const uint32_t sl = uint32_t(mode);
+            for (int r = 0; r < 6; r++) {
+                CommV5DevMem m = kimi_comm_v5_sim_dev_mem(mesh, r);
+                kimi_comm_v5_prefill_sp_ag_mxfp8_send(&m, d_of[r], d_os[r], M, H, 0u, CAP, sl, streams[r]);
+            }
+            for (int r = 0; r < 6; r++) {
+                CommV5DevMem m = kimi_comm_v5_sim_dev_mem(mesh, r);
+                kimi_comm_v5_prefill_sp_ag_mxfp8_wait(
+                    &m, (mode == 0) ? d_f0[r] : d_f1[r],
+                    (mode == 0) ? d_s0[r] : d_s1[r],
+                    M, H, 0u, CAP, sl, streams[r]);
+            }
+            for (int r = 0; r < 6; r++) CHECK_CUDA(cudaStreamSynchronize(streams[r]));
+        }
+        for (int r = 0; r < 6; r++) {
+            CHECK_TRUE(kimi_comm_v5_sim_get_error(mesh, r) == COMM_V5_OK, "9d sp_ag_mxfp8 error");
+            std::vector<uint8_t> f0(size_t(M) * H), f1(size_t(M) * H), s0(size_t(M) * HS), s1(size_t(M) * HS);
+            CHECK_CUDA(cudaMemcpy(f0.data(), d_f0[r], f0.size(), cudaMemcpyDeviceToHost));
+            CHECK_CUDA(cudaMemcpy(f1.data(), d_f1[r], f1.size(), cudaMemcpyDeviceToHost));
+            CHECK_CUDA(cudaMemcpy(s0.data(), d_s0[r], s0.size(), cudaMemcpyDeviceToHost));
+            CHECK_CUDA(cudaMemcpy(s1.data(), d_s1[r], s1.size(), cudaMemcpyDeviceToHost));
+            CHECK_TRUE(std::memcmp(f0.data(), f1.data(), f0.size()) == 0, "9d sp_ag_mxfp8 fp8 mismatch!");
+            CHECK_TRUE(std::memcmp(s0.data(), s1.data(), s0.size()) == 0, "9d sp_ag_mxfp8 sc mismatch!");
+            CHECK_CUDA(cudaFree(d_of[r])); CHECK_CUDA(cudaFree(d_os[r]));
+            CHECK_CUDA(cudaFree(d_f0[r])); CHECK_CUDA(cudaFree(d_f1[r]));
+            CHECK_CUDA(cudaFree(d_s0[r])); CHECK_CUDA(cudaFree(d_s1[r]));
+        }
+        std::printf("  PASS: 9d sp_ag_mxfp8 (1CTA=1 vs 0) — 0-byte diff!\n");
+    }
+
+    // 9e. sp_up_a2a_residual (both 6B/col add_wait and 4B/col f32_add_wait)
+    {
+        __nv_bfloat16 *d_up[6], *d_p0[6], *d_p1[6], *d_pf0[6], *d_pf1[6];
+        float* d_sh[6];
+        for (int r = 0; r < 6; r++) {
+            const uint32_t my_r = kimi_comm_v5_owner_row_count(r, M, 6);
+            std::vector<uint16_t> hup(size_t(M) * ucols[r]), hpref(size_t(my_r) * H);
+            std::vector<float>    hsh(size_t(M) * ucols[r]);
+            for (size_t i = 0; i < hup.size(); i++) {
+                hup[i] = host_f32_to_bf16(0.08f * float(r + 1) + 0.001f * float(i % 71));
+                hsh[i] = -0.04f * float(r + 1) + 0.002f * float(i % 53);
+            }
+            for (size_t i = 0; i < hpref.size(); i++) {
+                hpref[i] = host_f32_to_bf16(0.5f - 0.001f * float((i + r * 7u) % 101));
+            }
+            CHECK_CUDA(cudaMalloc(&d_up[r],  hup.size() * 2));
+            CHECK_CUDA(cudaMalloc(&d_sh[r],  hsh.size() * 4));
+            CHECK_CUDA(cudaMalloc(&d_p0[r],  hpref.size() * 2));
+            CHECK_CUDA(cudaMalloc(&d_p1[r],  hpref.size() * 2));
+            CHECK_CUDA(cudaMalloc(&d_pf0[r], hpref.size() * 2));
+            CHECK_CUDA(cudaMalloc(&d_pf1[r], hpref.size() * 2));
+            CHECK_CUDA(cudaMemcpy(d_up[r],  hup.data(),   hup.size() * 2,   cudaMemcpyHostToDevice));
+            CHECK_CUDA(cudaMemcpy(d_sh[r],  hsh.data(),   hsh.size() * 4,   cudaMemcpyHostToDevice));
+            CHECK_CUDA(cudaMemcpy(d_p0[r],  hpref.data(), hpref.size() * 2, cudaMemcpyHostToDevice));
+            CHECK_CUDA(cudaMemcpy(d_p1[r],  hpref.data(), hpref.size() * 2, cudaMemcpyHostToDevice));
+            CHECK_CUDA(cudaMemcpy(d_pf0[r], hpref.data(), hpref.size() * 2, cudaMemcpyHostToDevice));
+            CHECK_CUDA(cudaMemcpy(d_pf1[r], hpref.data(), hpref.size() * 2, cudaMemcpyHostToDevice));
+        }
+        for (int mode = 0; mode < 2; mode++) {
+            kimi_comm_v5_set_pf_wait_1cta(mode);
+            const uint32_t sl_a = uint32_t(2 + mode);
+            const uint32_t sl_f = uint32_t(4 + mode);
+            for (int r = 0; r < 6; r++) {
+                CommV5DevMem m = kimi_comm_v5_sim_dev_mem(mesh, r);
+                kimi_comm_v5_prefill_sp_up_a2a_send(&m, &cd, d_up[r], d_sh[r], M, 0u, CAP, sl_a, streams[r]);
+                kimi_comm_v5_prefill_sp_up_a2a_f32_send(&m, &cd, d_up[r], d_sh[r], M, 0u, CAP, sl_f, streams[r]);
+            }
+            for (int r = 0; r < 6; r++) {
+                CommV5DevMem m = kimi_comm_v5_sim_dev_mem(mesh, r);
+                kimi_comm_v5_prefill_sp_up_a2a_add_wait(
+                    &m, &cd, (mode == 0) ? d_p0[r] : d_p1[r], 1u, M, 0u, CAP, sl_a, streams[r]);
+                kimi_comm_v5_prefill_sp_up_a2a_f32_add_wait(
+                    &m, &cd, (mode == 0) ? d_pf0[r] : d_pf1[r], M, 0u, CAP, sl_f, streams[r]);
+            }
+            for (int r = 0; r < 6; r++) CHECK_CUDA(cudaStreamSynchronize(streams[r]));
+        }
+        for (int r = 0; r < 6; r++) {
+            const uint32_t my_r = kimi_comm_v5_owner_row_count(r, M, 6);
+            CHECK_TRUE(kimi_comm_v5_sim_get_error(mesh, r) == COMM_V5_OK, "9e sp_up_a2a_residual error");
+            std::vector<uint16_t> g0(size_t(my_r) * H), g1(size_t(my_r) * H);
+            CHECK_CUDA(cudaMemcpy(g0.data(), d_p0[r], g0.size() * 2, cudaMemcpyDeviceToHost));
+            CHECK_CUDA(cudaMemcpy(g1.data(), d_p1[r], g1.size() * 2, cudaMemcpyDeviceToHost));
+            CHECK_TRUE(std::memcmp(g0.data(), g1.data(), g0.size() * 2) == 0,
+                       "9e sp_up_a2a_add_wait 1CTA=1 vs 0 mismatch!");
+            CHECK_CUDA(cudaMemcpy(g0.data(), d_pf0[r], g0.size() * 2, cudaMemcpyDeviceToHost));
+            CHECK_CUDA(cudaMemcpy(g1.data(), d_pf1[r], g1.size() * 2, cudaMemcpyDeviceToHost));
+            CHECK_TRUE(std::memcmp(g0.data(), g1.data(), g0.size() * 2) == 0,
+                       "9e sp_up_a2a_f32_add_wait 1CTA=1 vs 0 mismatch!");
+            CHECK_CUDA(cudaFree(d_up[r])); CHECK_CUDA(cudaFree(d_sh[r]));
+            CHECK_CUDA(cudaFree(d_p0[r])); CHECK_CUDA(cudaFree(d_p1[r]));
+            CHECK_CUDA(cudaFree(d_pf0[r])); CHECK_CUDA(cudaFree(d_pf1[r]));
+        }
+        std::printf("  PASS: 9e sp_up_a2a_residual + f32_add_wait (1CTA=1 vs 0) — 0-byte diff!\n");
+    }
+
+    // 9f. Mid-flight fault injection with KIMI_COMM_V5_PF_WAIT_1CTA=1 (canary untouched, initiating err preserved)
+    {
+        CommV5SimMesh* fm = nullptr;
+        CHECK_TRUE(kimi_comm_v5_sim_create(6, 1024u * 1024u, 0, COMM_V5_DEFAULT_SINGLE_RAIL, &fm) == COMM_V5_OK,
+                   "9f sim_create failed");
+        kimi_comm_v5_sim_set_delay_us(fm, 20000);
+        kimi_comm_v5_set_pf_wait_1cta(1);
+        const uint32_t sentinel = 0xDEADBEEFu;
+        const uint32_t fm_rows  = 64u;
+        float *d_in[6], *d_out[6];
+        for (int r = 0; r < 6; r++) {
+            CHECK_CUDA(cudaMalloc(&d_in[r],  size_t(fm_rows) * H * 4));
+            CHECK_CUDA(cudaMalloc(&d_out[r], size_t(fm_rows) * ucols[r] * 4));
+            CHECK_CUDA(cudaMemset(d_in[r], 0, size_t(fm_rows) * H * 4));
+            std::vector<uint32_t> h_sent(size_t(fm_rows) * ucols[r], sentinel);
+            CHECK_CUDA(cudaMemcpy(d_out[r], h_sent.data(), h_sent.size() * 4, cudaMemcpyHostToDevice));
+        }
+        for (int r = 0; r < 6; r++) {
+            CommV5DevMem m = kimi_comm_v5_sim_dev_mem(fm, r);
+            kimi_comm_v5_prefill_col_scatter_send_f32(&m, &cd, d_in[r], fm_rows, 0u, streams[r]);
+            kimi_comm_v5_prefill_col_owner_reduce_f32(&m, &cd, d_out[r], fm_rows, 0u, streams[r]);
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(2));
+        for (int r = 0; r < 6; r++) kimi_comm_v5_sim_inject_error(fm, r, COMM_V5_ERR_IBV_WC);
+        for (int r = 0; r < 6; r++) CHECK_CUDA(cudaStreamSynchronize(streams[r]));
+        for (int r = 0; r < 6; r++) {
+            CHECK_TRUE(kimi_comm_v5_sim_get_error(fm, r) == COMM_V5_ERR_IBV_WC, "9f initiating err overwritten!");
+            std::vector<uint32_t> got(size_t(fm_rows) * ucols[r], 0u);
+            CHECK_CUDA(cudaMemcpy(got.data(), d_out[r], got.size() * 4, cudaMemcpyDeviceToHost));
+            for (size_t i = 0; i < got.size(); i++) {
+                CHECK_TRUE(got[i] == sentinel, "9f output written after 1CTA wait fault!");
+            }
+            CHECK_CUDA(cudaFree(d_in[r])); CHECK_CUDA(cudaFree(d_out[r]));
+        }
+        kimi_comm_v5_sim_destroy(fm);
+        std::printf("  PASS: 9f 1CTA wait mid-flight fault injection — 0xDEADBEEF intact, initiating err preserved!\n");
+    }
+
+    kimi_comm_v5_set_pf_wait_1cta(orig_1cta);
+    kimi_comm_v5_sim_set_delay_us(mesh, 0);
+    for (int r = 0; r < 6; r++) CHECK_CUDA(cudaStreamDestroy(streams[r]));
+    kimi_comm_v5_sim_destroy(mesh);
+}
+
 int main() {
     std::printf("==========================================================================\n");
     std::printf(" kimi-fast/comm_v5 — 6x DGX Spark Dual-Rail CX-7 IB-Verbs Verification\n");
@@ -2389,8 +2754,9 @@ int main() {
     test_fail_stop_error_injection();
     test_cuda_graph_overlap_benchmark();
     test_6rank_wave_c2_parity();
+    test_6rank_pf_wait_1cta_parity();
     std::printf("\n==========================================================================\n");
-    std::printf(" ALL 8 COMM_V5 HARDWARE & PARITY TESTS PASSED (0 ERRORS, 0-BYTE DIFF!)\n");
+    std::printf(" ALL 9 COMM_V5 HARDWARE & PARITY TESTS PASSED (0 ERRORS, 0-BYTE DIFF!)\n");
     std::printf("==========================================================================\n");
     return 0;
 }

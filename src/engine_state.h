@@ -70,6 +70,17 @@ static inline float engine_env_f32(const char* name, float def_val) {
     return (endp == v || !std::isfinite(val)) ? def_val : val;
 }
 
+static inline uint32_t engine_sharded_pf_2stage_min_kv() {
+    uint32_t min_kv = 24576u;
+    if (const char* e = std::getenv("KIMI_FAST_SHARDED_PF_2STAGE_MIN_KV"); e && e[0]) {
+        long v = std::atol(e);
+        if (v < 16384L) v = 16384L;
+        if (v > 81920L) v = 81920L;
+        min_kv = static_cast<uint32_t>(v);
+    }
+    return min_kv;
+}
+
 // Startup cross-rank handshake digest (prevents silent collective desync across 6 Sparks!)
 struct StartupDigest {
     uint64_t magic;
@@ -107,7 +118,7 @@ struct StartupDigest {
     uint32_t batch_spec_cfg;
 };
 static_assert(sizeof(StartupDigest) == 136u, "StartupDigest wire size must remain 136 bytes");
-static constexpr uint64_t KIMI_V8_DIGEST_MAGIC = 0x4B494D4956383036ull;  // "KIMIV806"
+static constexpr uint64_t KIMI_V8_DIGEST_MAGIC = 0x4B494D4956383037ull;  // "KIMIV807"
 
 // Lazily allocated chunked-prefill workspace (supports req_m=256 ~85 MiB or 1024 ~330 MiB, reused across prompts!)
 struct PrefillWorkspace {

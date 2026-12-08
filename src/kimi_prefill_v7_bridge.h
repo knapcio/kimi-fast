@@ -164,8 +164,9 @@ struct PrefillV7Workspace {
     // Fallback single-row lm_head scratch (used only if caller passes nullptr for argmax buffers)
     float*    d_fb_amax_val  = nullptr;
     uint32_t* d_fb_amax_id   = nullptr;
-    uint32_t* d_fb_out_tok   = nullptr;
-    uint32_t* h_fb_out_tok   = nullptr;
+    uint32_t* d_fb_out_tok      = nullptr;
+    uint32_t* h_fb_out_tok      = nullptr;
+    uint32_t* h_act_cnts_pinned = nullptr;  // [COMM_V5_MAX_RANKS] pinned host counts for 2-stage active-key partition
     cudaEvent_t ev_dr_done   = nullptr;
     cudaEvent_t ev_pp_a      = nullptr;  // Ping-pong: H0 GEMM done (st -> st_side)
     cudaEvent_t ev_pp_b      = nullptr;  // Ping-pong: H0 SP comm+norm+AG done (st_side -> st)

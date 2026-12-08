@@ -704,6 +704,113 @@ void kimi_comm_v5_sharded_prefix_kv_dsa_bulk_wait(
     uint32_t prefill_slot,
     cudaStream_t stream);
 
+// Sequence-Parallel Prefill Collectives (1/world sharded bank)
+void kimi_comm_v5_prefill_sp_rs_send_bf16(
+    const CommV5DevMem* mem,
+    const comm_v5_bf16_t* local_in,
+    uint32_t total_rows,
+    uint32_t cols,
+    uint32_t slice_off,
+    uint32_t slice_cap,
+    uint32_t prefill_slot,
+    cudaStream_t stream);
+
+void kimi_comm_v5_prefill_sp_rs_reduce_add_bf16(
+    const CommV5DevMem* mem,
+    comm_v5_bf16_t* dst_prefix_sp,
+    uint32_t total_rows,
+    uint32_t cols,
+    uint32_t slice_off,
+    uint32_t slice_cap,
+    uint32_t prefill_slot,
+    cudaStream_t stream);
+
+void kimi_comm_v5_prefill_sp_ag_mxfp8_send(
+    const CommV5DevMem* mem,
+    const uint8_t* owner_fp8,
+    const uint8_t* owner_sc,
+    uint32_t total_rows,
+    uint32_t cols,
+    uint32_t slice_off,
+    uint32_t slice_cap,
+    uint32_t prefill_slot,
+    cudaStream_t stream);
+
+void kimi_comm_v5_prefill_sp_ag_mxfp8_wait(
+    const CommV5DevMem* mem,
+    uint8_t* out_fp8,
+    uint8_t* out_sc,
+    uint32_t total_rows,
+    uint32_t cols,
+    uint32_t slice_off,
+    uint32_t slice_cap,
+    uint32_t prefill_slot,
+    cudaStream_t stream);
+
+void kimi_comm_v5_prefill_sp_ag_bf16_send(
+    const CommV5DevMem* mem,
+    const comm_v5_bf16_t* owner_bf16,
+    const uint8_t* owner_fp8_opt,
+    const uint8_t* owner_sc_opt,
+    uint32_t total_rows,
+    uint32_t cols,
+    uint32_t slice_off,
+    uint32_t slice_cap,
+    uint32_t prefill_slot,
+    cudaStream_t stream);
+
+void kimi_comm_v5_prefill_sp_ag_bf16_wait(
+    const CommV5DevMem* mem,
+    comm_v5_bf16_t* out_bf16,
+    uint8_t* out_fp8_opt,
+    uint8_t* out_sc_opt,
+    uint32_t total_rows,
+    uint32_t cols,
+    uint32_t slice_off,
+    uint32_t slice_cap,
+    uint32_t prefill_slot,
+    cudaStream_t stream);
+
+void kimi_comm_v5_prefill_sp_bcast_mxfp8_row_send(
+    const CommV5DevMem* mem,
+    const uint8_t* src_fp8,
+    const uint8_t* src_sc,
+    uint32_t cols,
+    uint32_t src_rank,
+    uint32_t prefill_slot,
+    cudaStream_t stream);
+
+void kimi_comm_v5_prefill_sp_bcast_mxfp8_row_wait(
+    const CommV5DevMem* mem,
+    uint8_t* out_fp8,
+    uint8_t* out_sc,
+    uint32_t cols,
+    uint32_t src_rank,
+    uint32_t prefill_slot,
+    cudaStream_t stream);
+
+void kimi_comm_v5_prefill_sp_up_a2a_send(
+    const CommV5DevMem* mem,
+    const CommV5ColSliceDesc* col_desc,
+    const comm_v5_bf16_t* local_up_bf16,
+    const float* owner_shared_f32_opt,
+    uint32_t total_rows,
+    uint32_t slice_off,
+    uint32_t slice_cap,
+    uint32_t prefill_slot,
+    cudaStream_t stream);
+
+void kimi_comm_v5_prefill_sp_up_a2a_add_wait(
+    const CommV5DevMem* mem,
+    const CommV5ColSliceDesc* col_desc,
+    comm_v5_bf16_t* dst_prefix_sp,
+    uint32_t has_shared_u32,
+    uint32_t total_rows,
+    uint32_t slice_off,
+    uint32_t slice_cap,
+    uint32_t prefill_slot,
+    cudaStream_t stream);
+
 // Sequence-Parallel BF16-only AllGather Wait + Fused Block-32 MXFP8 E4M3+UE8M0 Quant:
 // Pairs with kimi_comm_v5_prefill_sp_ag_bf16_send(owner_bf16, NULL, NULL, ...).
 void kimi_comm_v5_prefill_sp_ag_bf16_quant_wait(
@@ -740,6 +847,11 @@ void kimi_comm_v5_prefill_sp_up_a2a_f32_add_wait(
     uint32_t slice_cap,
     uint32_t prefill_slot,
     cudaStream_t stream);
+
+// Runtime control for KIMI_COMM_V5_PF_WAIT_1CTA (0 = default fused multi-CTA wait,
+// 1 = split 1-CTA 1-warp wait kernel + full-grid copy/reduce kernel to avoid SM starvation).
+void kimi_comm_v5_set_pf_wait_1cta(int enable);
+int  kimi_comm_v5_get_pf_wait_1cta(void);
 
 #ifdef __cplusplus
 }  // extern "C"

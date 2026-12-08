@@ -4,6 +4,7 @@
 #include "kimi_comm_v5.h"
 #include "comm_ptx_v5.cuh"
 #include <cuda_fp8.h>
+#include <atomic>
 #include <cstdlib>
 
 namespace kimi_comm_v5 {
@@ -29,7 +30,7 @@ static inline uint32_t pf_env_u32(const char* name, uint32_t def_val) {
     return (endp == v) ? def_val : static_cast<uint32_t>(val);
 }
 
-__device__ __forceinline__ uint64_t make_prefill_layout_tag(
+__host__ __device__ __forceinline__ uint64_t make_prefill_layout_tag(
     uint32_t op, uint32_t chunk_rows, uint32_t cols, uint32_t elem_size)
 {
     uint64_t h = 14695981039346656037ull;
@@ -155,6 +156,160 @@ __device__ __forceinline__ bool claim_prefill_phase(
     }
     __syncthreads();
     return sm_claim_ok != 0u;
+}
+
+// Split-phase 1-CTA (1 warp, 0 B SMEM) peer arrival wait for overlapped st_side collectives
+// (KIMI_COMM_V5_PF_WAIT_1CTA=1): holds only 1 warp on 1 SM instead of 16 CTAs (33.3% of SMs).
+__global__ __launch_bounds__(32, 1)
+void prefill_wait_peers_1cta_kernel(
+    CommV5DevMem mem,
+    uint32_t pslot,
+    uint32_t is_gather_phase,
+    uint32_t expect_rows,
+    uint32_t expect_cols,
+    uint32_t expect_ebytes,
+    uint64_t expected_layout_tag)
+{
+    const uint32_t lane         = threadIdx.x;
+    uint32_t       claim_ok     = 0u;
+    uint64_t       wait_seq     = 0ull;
+    const uint32_t gslot        = COMM_V5_DECODE_GSLOTS + pslot * 2u + (is_gather_phase ? 1u : 0u);
+    const uint32_t expect_phase = is_gather_phase ? PF_PHASE_GATHER_SENT : PF_PHASE_SCATTER_SENT;
+    const uint32_t claim_phase  = is_gather_phase ? PF_PHASE_GA_CLAIM    : PF_PHASE_RD_CLAIM;
+
+    if (lane == 0u) {
+        bool ok = (mem.loopback_mode == 0u) &&
+                  (pslot < COMM_V5_PREFILL_SLOTS) &&
+                  !check_fault(mem) &&
+                  (mem.ctl->prefill_pending_rows[pslot] == expect_rows) &&
+                  (mem.ctl->prefill_pending_cols[pslot] == expect_cols) &&
+                  (mem.ctl->prefill_pending_ebytes[pslot] == expect_ebytes);
+        if (ok) {
+            if (atomic_cas_gpu_u32(&mem.ctl->prefill_phase[pslot], expect_phase, claim_phase) != expect_phase) {
+                ok = false;
+            }
+        }
+        if (ok) {
+            uint32_t ent = atomic_add_gpu_u32(ptr_cta_enter_cnt(mem, gslot), 1u);
+            if (ent >= 1u) {
+                ok = false;
+            }
+        }
+        if (!ok && !check_fault(mem)) {
+            set_gpu_err(mem, COMM_V5_ERR_INVALID_ARG);
+        }
+        if (ok) {
+            wait_seq = mem.ctl->prefill_pending_seq[pslot];
+            claim_ok = 1u;
+        }
+    }
+
+    claim_ok = __shfl_sync(0xFFFFFFFFu, claim_ok, 0);
+    if (claim_ok == 0u) return;
+    wait_seq = static_cast<uint64_t>(__shfl_sync(0xFFFFFFFFu, static_cast<unsigned long long>(wait_seq), 0));
+
+    const uint32_t active_rails = mem.active_rails;
+    const uint32_t total_flags  = mem.ranks * active_rails;
+    const bool init_fault = (__shfl_sync(0xFFFFFFFFu, (lane == 0u) ? (check_fault_fast(mem) ? 1u : 0u) : 0u, 0) != 0u);
+    uint32_t lane_ok = init_fault ? 0u : 1u;
+
+    if (!init_fault && lane < total_flags) {
+        const uint32_t peer = lane / active_rails;
+        const uint32_t rail = lane % active_rails;
+        if (peer != mem.rank) {
+            const CommV5Flag* fptr =
+                mem.flags + (uint64_t(gslot) * COMM_V5_MAX_RANKS + peer) * COMM_V5_RAILS + rail;
+            const uint64_t t0 = (mem.timeout_ns != 0ull) ? globaltimer_ns() : 0ull;
+            uint32_t spin = 0u;
+            for (;;) {
+                if (spin != 0u && (spin & 63u) == 0u && check_fault_fast(mem)) {
+                    lane_ok = 0u;
+                    break;
+                }
+                uint64_t got_seq = ld_vol_global_u64(&fptr->seq);
+                if (got_seq == wait_seq) {
+                    got_seq = ld_acq_sys_u64(&fptr->seq);
+                    if (got_seq != wait_seq) continue;
+                    uint64_t got_ep  = ld_vol_global_u64(&fptr->epoch);
+                    uint64_t got_tag = ld_vol_global_u64(&fptr->layout_tag);
+                    if (got_ep == mem.epoch) {
+                        if (got_tag != expected_layout_tag) {
+                            fence_sys();
+                            got_tag = ld_acq_sys_u64(&fptr->layout_tag);
+                        }
+                        if (got_tag != expected_layout_tag) {
+                            set_gpu_err(mem, COMM_V5_ERR_INVALID_ARG);
+                            lane_ok = 0u;
+                        }
+                        break;
+                    }
+                    if (got_ep != 0ull) {
+                        fence_sys();
+                        got_ep = ld_acq_sys_u64(&fptr->epoch);
+                        if (got_ep == mem.epoch) {
+                            got_tag = ld_acq_sys_u64(&fptr->layout_tag);
+                            if (got_tag != expected_layout_tag) {
+                                set_gpu_err(mem, COMM_V5_ERR_INVALID_ARG);
+                                lane_ok = 0u;
+                            }
+                            break;
+                        }
+                        set_gpu_err(mem, COMM_V5_ERR_EPOCH_MISMATCH);
+                        lane_ok = 0u;
+                        break;
+                    }
+                }
+                if (++spin >= 128u) {
+                    if (mem.timeout_ns != 0ull && (globaltimer_ns() - t0) > mem.timeout_ns) {
+                        set_gpu_err(mem, COMM_V5_ERR_GPU_TIMEOUT);
+                        lane_ok = 0u;
+                        break;
+                    }
+                    sleep_adaptive(spin, 64u);
+                }
+            }
+        }
+    }
+
+    const uint32_t all_ok = __all_sync(0xFFFFFFFFu, lane_ok != 0u);
+    __syncwarp(0xFFFFFFFFu);
+    if (lane == 0u) {
+        const uint32_t ok = (all_ok && !check_fault_fast(mem)) ? 1u : 0u;
+        fence_sys();
+        *ptr_wait_done_ok(mem, gslot) = ok;
+        st_rel_gpu_u64(ptr_wait_done_seq(mem, gslot), wait_seq);
+    }
+}
+
+// CTA-uniform verification for the 16-CTA copy/reduce kernel following prefill_wait_peers_1cta_kernel:
+// issues system-scope acquire via check_fault(mem) and skips output writes cleanly on any fault/abort.
+__device__ __forceinline__ bool prefill_verify_1cta_wait_ready(
+    const CommV5DevMem& mem,
+    uint32_t pslot,
+    uint32_t gslot,
+    uint32_t expect_claim_phase,
+    uint32_t chunk_rows,
+    uint32_t cols,
+    uint32_t ebytes)
+{
+    __shared__ uint32_t sm_ok;
+    if (threadIdx.x == 0u) {
+        bool ok = !check_fault(mem) &&
+                  (ld_acq_gpu_u32(&mem.ctl->prefill_phase[pslot]) == expect_claim_phase) &&
+                  (mem.ctl->prefill_pending_rows[pslot] == chunk_rows) &&
+                  (mem.ctl->prefill_pending_cols[pslot] == cols) &&
+                  (mem.ctl->prefill_pending_ebytes[pslot] == ebytes);
+        if (ok) {
+            const uint64_t wait_seq = mem.ctl->prefill_pending_seq[pslot];
+            const bool     use_gpu  = (mem.gpu_ctl != nullptr);
+            uint64_t*      wseq_p   = ptr_wait_done_seq(mem, gslot);
+            uint64_t       done_seq = use_gpu ? ld_acq_gpu_u64(wseq_p) : ld_acq_sys_u64(wseq_p);
+            ok = (done_seq == wait_seq) && (*ptr_wait_done_ok(mem, gslot) != 0u);
+        }
+        sm_ok = ok ? 1u : 0u;
+    }
+    __syncthreads();
+    return sm_ok != 0u;
 }
 
 __device__ __forceinline__ void prefill_finish_phase_idle(
@@ -896,23 +1051,29 @@ void prefill_col_owner_reduce_f32_kernel(
     CommV5ColSliceDesc col_desc,
     float* __restrict__ owner_out_f32,
     uint32_t chunk_rows,
-    uint32_t pslot)
+    uint32_t pslot,
+    uint32_t skip_wait = 0u)
 {
     if (mem.loopback_mode != 0u || chunk_rows == 0u || pslot >= COMM_V5_PREFILL_SLOTS ||
         !col_validate_desc(col_desc, mem.ranks)) {
         if (blockIdx.x == 0u && threadIdx.x == 0u) set_gpu_err(mem, COMM_V5_ERR_INVALID_ARG);
         return;
     }
-    if (!claim_prefill_phase(mem, pslot, PF_PHASE_SCATTER_SENT, PF_PHASE_RD_CLAIM, chunk_rows, col_desc.total_cols, 4u)) {
-        return;
-    }
-
-    const uint32_t gslot_sc    = COMM_V5_DECODE_GSLOTS + pslot * 2u;
-    const uint64_t scatter_seq = mem.ctl->prefill_pending_seq[pslot];
-    const uint64_t sc_tag      = make_prefill_layout_tag(COMM_V5_OP_PREFILL_COL_SCAT, chunk_rows, col_desc.total_cols, 4u);
-
-    if (!multi_cta_wait_peers(mem, gslot_sc, scatter_seq, sc_tag, mem.active_rails, nullptr, 0u)) {
-        return;
+    const uint32_t gslot_sc = COMM_V5_DECODE_GSLOTS + pslot * 2u;
+    if (skip_wait != 0u) {
+        if (!prefill_verify_1cta_wait_ready(mem, pslot, gslot_sc, PF_PHASE_RD_CLAIM,
+                                            chunk_rows, col_desc.total_cols, 4u)) {
+            return;
+        }
+    } else {
+        if (!claim_prefill_phase(mem, pslot, PF_PHASE_SCATTER_SENT, PF_PHASE_RD_CLAIM, chunk_rows, col_desc.total_cols, 4u)) {
+            return;
+        }
+        const uint64_t scatter_seq = mem.ctl->prefill_pending_seq[pslot];
+        const uint64_t sc_tag      = make_prefill_layout_tag(COMM_V5_OP_PREFILL_COL_SCAT, chunk_rows, col_desc.total_cols, 4u);
+        if (!multi_cta_wait_peers(mem, gslot_sc, scatter_seq, sc_tag, mem.active_rails, nullptr, 0u)) {
+            return;
+        }
     }
 
     const uint32_t my_cols = col_desc.col_cnts[mem.rank];
@@ -1332,7 +1493,8 @@ void prefill_sp_rs_reduce_add_bf16_kernel(
     uint32_t cols,
     uint32_t slice_off,
     uint32_t slice_cap,
-    uint32_t pslot)
+    uint32_t pslot,
+    uint32_t skip_wait = 0u)
 {
     if (mem.loopback_mode != 0u || total_rows == 0u || cols == 0u || slice_cap == 0u ||
         pslot >= COMM_V5_PREFILL_SLOTS) {
@@ -1340,16 +1502,21 @@ void prefill_sp_rs_reduce_add_bf16_kernel(
         return;
     }
     const uint32_t slice_key = (slice_off << 16u) | (slice_cap & 0xFFFFu);
-    if (!claim_prefill_phase(mem, pslot, PF_PHASE_SCATTER_SENT, PF_PHASE_RD_CLAIM, total_rows, cols, slice_key)) {
-        return;
-    }
-
-    const uint32_t gslot_sc    = COMM_V5_DECODE_GSLOTS + pslot * 2u;
-    const uint64_t scatter_seq = mem.ctl->prefill_pending_seq[pslot];
-    const uint64_t sc_tag      = make_prefill_layout_tag(0x51u, total_rows, slice_key, cols);
-
-    if (!multi_cta_wait_peers(mem, gslot_sc, scatter_seq, sc_tag, mem.active_rails, nullptr, 0u)) {
-        return;
+    const uint32_t gslot_sc  = COMM_V5_DECODE_GSLOTS + pslot * 2u;
+    if (skip_wait != 0u) {
+        if (!prefill_verify_1cta_wait_ready(mem, pslot, gslot_sc, PF_PHASE_RD_CLAIM,
+                                            total_rows, cols, slice_key)) {
+            return;
+        }
+    } else {
+        if (!claim_prefill_phase(mem, pslot, PF_PHASE_SCATTER_SENT, PF_PHASE_RD_CLAIM, total_rows, cols, slice_key)) {
+            return;
+        }
+        const uint64_t scatter_seq = mem.ctl->prefill_pending_seq[pslot];
+        const uint64_t sc_tag      = make_prefill_layout_tag(0x51u, total_rows, slice_key, cols);
+        if (!multi_cta_wait_peers(mem, gslot_sc, scatter_seq, sc_tag, mem.active_rails, nullptr, 0u)) {
+            return;
+        }
     }
 
     const uint32_t my_tot = dev_owner_rows(mem.rank, total_rows, mem.ranks);
@@ -1493,7 +1660,8 @@ void prefill_sp_ag_mxfp8_wait_kernel(
     uint32_t cols,
     uint32_t slice_off,
     uint32_t slice_cap,
-    uint32_t pslot)
+    uint32_t pslot,
+    uint32_t skip_wait = 0u)
 {
     if (mem.loopback_mode != 0u || total_rows == 0u || cols == 0u || (cols & 31u) != 0u ||
         slice_cap == 0u || pslot >= COMM_V5_PREFILL_SLOTS) {
@@ -1503,16 +1671,21 @@ void prefill_sp_ag_mxfp8_wait_kernel(
     const uint32_t sc_cols   = cols >> 5u;
     const uint32_t row_bytes = cols + sc_cols;
     const uint32_t slice_key = (slice_off << 16u) | (slice_cap & 0xFFFFu);
-    if (!claim_prefill_phase(mem, pslot, PF_PHASE_GATHER_SENT, PF_PHASE_GA_CLAIM, total_rows, cols, slice_key)) {
-        return;
-    }
-
-    const uint32_t gslot_ga   = COMM_V5_DECODE_GSLOTS + pslot * 2u + 1u;
-    const uint64_t gather_seq = mem.ctl->prefill_pending_seq[pslot];
-    const uint64_t ga_tag     = make_prefill_layout_tag(0x52u, total_rows, slice_key, cols);
-
-    if (!multi_cta_wait_peers(mem, gslot_ga, gather_seq, ga_tag, mem.active_rails, nullptr, 0u)) {
-        return;
+    const uint32_t gslot_ga  = COMM_V5_DECODE_GSLOTS + pslot * 2u + 1u;
+    if (skip_wait != 0u) {
+        if (!prefill_verify_1cta_wait_ready(mem, pslot, gslot_ga, PF_PHASE_GA_CLAIM,
+                                            total_rows, cols, slice_key)) {
+            return;
+        }
+    } else {
+        if (!claim_prefill_phase(mem, pslot, PF_PHASE_GATHER_SENT, PF_PHASE_GA_CLAIM, total_rows, cols, slice_key)) {
+            return;
+        }
+        const uint64_t gather_seq = mem.ctl->prefill_pending_seq[pslot];
+        const uint64_t ga_tag     = make_prefill_layout_tag(0x52u, total_rows, slice_key, cols);
+        if (!multi_cta_wait_peers(mem, gslot_ga, gather_seq, ga_tag, mem.active_rails, nullptr, 0u)) {
+            return;
+        }
     }
 
     const uint32_t tid = threadIdx.x;
@@ -1606,7 +1779,8 @@ void prefill_sp_ag_bf16_wait_kernel(
     uint32_t cols,
     uint32_t slice_off,
     uint32_t slice_cap,
-    uint32_t pslot)
+    uint32_t pslot,
+    uint32_t skip_wait = 0u)
 {
     const bool with_mxfp8 = (out_fp8_opt != nullptr && out_sc_opt != nullptr);
     if (mem.loopback_mode != 0u || total_rows == 0u || cols == 0u ||
@@ -1618,17 +1792,22 @@ void prefill_sp_ag_bf16_wait_kernel(
     const uint32_t sc_cols    = with_mxfp8 ? (cols >> 5u) : 0u;
     const uint32_t row_bytes  = bf16_bytes + (with_mxfp8 ? (cols + sc_cols) : 0u);
     const uint32_t slice_key  = (slice_off << 16u) | (slice_cap & 0xFFFFu);
-    if (!claim_prefill_phase(mem, pslot, PF_PHASE_GATHER_SENT, PF_PHASE_GA_CLAIM, total_rows, cols, slice_key)) {
-        return;
-    }
-
     const uint32_t gslot_ga   = COMM_V5_DECODE_GSLOTS + pslot * 2u + 1u;
-    const uint64_t gather_seq = mem.ctl->prefill_pending_seq[pslot];
-    const uint32_t op_tag     = with_mxfp8 ? 0x54u : 0x53u;
-    const uint64_t ga_tag     = make_prefill_layout_tag(op_tag, total_rows, slice_key, cols);
-
-    if (!multi_cta_wait_peers(mem, gslot_ga, gather_seq, ga_tag, mem.active_rails, nullptr, 0u)) {
-        return;
+    if (skip_wait != 0u) {
+        if (!prefill_verify_1cta_wait_ready(mem, pslot, gslot_ga, PF_PHASE_GA_CLAIM,
+                                            total_rows, cols, slice_key)) {
+            return;
+        }
+    } else {
+        if (!claim_prefill_phase(mem, pslot, PF_PHASE_GATHER_SENT, PF_PHASE_GA_CLAIM, total_rows, cols, slice_key)) {
+            return;
+        }
+        const uint64_t gather_seq = mem.ctl->prefill_pending_seq[pslot];
+        const uint32_t op_tag     = with_mxfp8 ? 0x54u : 0x53u;
+        const uint64_t ga_tag     = make_prefill_layout_tag(op_tag, total_rows, slice_key, cols);
+        if (!multi_cta_wait_peers(mem, gslot_ga, gather_seq, ga_tag, mem.active_rails, nullptr, 0u)) {
+            return;
+        }
     }
 
     const uint32_t tid = threadIdx.x;
@@ -1847,7 +2026,8 @@ void prefill_sp_up_a2a_add_wait_kernel(
     uint32_t total_rows,
     uint32_t slice_off,
     uint32_t slice_cap,
-    uint32_t pslot)
+    uint32_t pslot,
+    uint32_t skip_wait = 0u)
 {
     if (mem.loopback_mode != 0u || total_rows == 0u || total_rows > 0xFFFFu ||
         slice_off > 0xFFFFu || slice_cap == 0u || slice_cap > 0xFFFFu ||
@@ -1866,18 +2046,23 @@ void prefill_sp_up_a2a_add_wait_kernel(
         return;
     }
     const uint32_t slice_key = (slice_off << 16u) | (slice_cap & 0xFFFFu);
-    if (!claim_prefill_phase(mem, pslot, PF_PHASE_SCATTER_SENT, PF_PHASE_RD_CLAIM,
-                             total_rows, col_desc.total_cols, slice_key)) {
-        return;
-    }
-
-    const uint32_t gslot_sc    = COMM_V5_DECODE_GSLOTS + pslot * 2u;
-    const uint64_t scatter_seq = mem.ctl->prefill_pending_seq[pslot];
-    const uint32_t op_tag      = has_shared ? 0x56u : 0x57u;
-    const uint64_t sc_tag      = make_prefill_layout_tag(op_tag, total_rows, slice_key, col_desc.total_cols);
-
-    if (!multi_cta_wait_peers(mem, gslot_sc, scatter_seq, sc_tag, mem.active_rails, nullptr, 0u)) {
-        return;
+    const uint32_t gslot_sc  = COMM_V5_DECODE_GSLOTS + pslot * 2u;
+    if (skip_wait != 0u) {
+        if (!prefill_verify_1cta_wait_ready(mem, pslot, gslot_sc, PF_PHASE_RD_CLAIM,
+                                            total_rows, col_desc.total_cols, slice_key)) {
+            return;
+        }
+    } else {
+        if (!claim_prefill_phase(mem, pslot, PF_PHASE_SCATTER_SENT, PF_PHASE_RD_CLAIM,
+                                 total_rows, col_desc.total_cols, slice_key)) {
+            return;
+        }
+        const uint64_t scatter_seq = mem.ctl->prefill_pending_seq[pslot];
+        const uint32_t op_tag      = has_shared ? 0x56u : 0x57u;
+        const uint64_t sc_tag      = make_prefill_layout_tag(op_tag, total_rows, slice_key, col_desc.total_cols);
+        if (!multi_cta_wait_peers(mem, gslot_sc, scatter_seq, sc_tag, mem.active_rails, nullptr, 0u)) {
+            return;
+        }
     }
 
     const uint32_t tid     = threadIdx.x;
@@ -1970,7 +2155,8 @@ void prefill_sp_ag_bf16_quant_wait_kernel(
     uint32_t cols,
     uint32_t slice_off,
     uint32_t slice_cap,
-    uint32_t pslot)
+    uint32_t pslot,
+    uint32_t skip_wait = 0u)
 {
     if (mem.loopback_mode != 0u || total_rows == 0u || total_rows > 0xFFFFu ||
         cols == 0u || (cols & 31u) != 0u ||
@@ -1986,16 +2172,21 @@ void prefill_sp_ag_bf16_quant_wait_kernel(
     const uint32_t bf16_bytes = cols * 2u;
     const uint32_t sc_cols    = cols >> 5u;
     const uint32_t slice_key  = (slice_off << 16u) | (slice_cap & 0xFFFFu);
-    if (!claim_prefill_phase(mem, pslot, PF_PHASE_GATHER_SENT, PF_PHASE_GA_CLAIM, total_rows, cols, slice_key)) {
-        return;
-    }
-
     const uint32_t gslot_ga   = COMM_V5_DECODE_GSLOTS + pslot * 2u + 1u;
-    const uint64_t gather_seq = mem.ctl->prefill_pending_seq[pslot];
-    const uint64_t ga_tag     = make_prefill_layout_tag(0x53u, total_rows, slice_key, cols);
-
-    if (!multi_cta_wait_peers(mem, gslot_ga, gather_seq, ga_tag, mem.active_rails, nullptr, 0u)) {
-        return;
+    if (skip_wait != 0u) {
+        if (!prefill_verify_1cta_wait_ready(mem, pslot, gslot_ga, PF_PHASE_GA_CLAIM,
+                                            total_rows, cols, slice_key)) {
+            return;
+        }
+    } else {
+        if (!claim_prefill_phase(mem, pslot, PF_PHASE_GATHER_SENT, PF_PHASE_GA_CLAIM, total_rows, cols, slice_key)) {
+            return;
+        }
+        const uint64_t gather_seq = mem.ctl->prefill_pending_seq[pslot];
+        const uint64_t ga_tag     = make_prefill_layout_tag(0x53u, total_rows, slice_key, cols);
+        if (!multi_cta_wait_peers(mem, gslot_ga, gather_seq, ga_tag, mem.active_rails, nullptr, 0u)) {
+            return;
+        }
     }
 
     const uint32_t tid   = threadIdx.x;
@@ -2208,7 +2399,8 @@ void prefill_sp_up_a2a_f32_add_wait_kernel(
     uint32_t total_rows,
     uint32_t slice_off,
     uint32_t slice_cap,
-    uint32_t pslot)
+    uint32_t pslot,
+    uint32_t skip_wait = 0u)
 {
     if (mem.loopback_mode != 0u || total_rows == 0u || total_rows > 0xFFFFu ||
         slice_off > 0xFFFFu || slice_cap == 0u || slice_cap > 0xFFFFu ||
@@ -2225,17 +2417,22 @@ void prefill_sp_up_a2a_f32_add_wait_kernel(
         return;
     }
     const uint32_t slice_key = (slice_off << 16u) | (slice_cap & 0xFFFFu);
-    if (!claim_prefill_phase(mem, pslot, PF_PHASE_SCATTER_SENT, PF_PHASE_RD_CLAIM,
-                             total_rows, col_desc.total_cols, slice_key)) {
-        return;
-    }
-
-    const uint32_t gslot_sc    = COMM_V5_DECODE_GSLOTS + pslot * 2u;
-    const uint64_t scatter_seq = mem.ctl->prefill_pending_seq[pslot];
-    const uint64_t sc_tag      = make_prefill_layout_tag(0x58u, total_rows, slice_key, col_desc.total_cols);
-
-    if (!multi_cta_wait_peers(mem, gslot_sc, scatter_seq, sc_tag, mem.active_rails, nullptr, 0u)) {
-        return;
+    const uint32_t gslot_sc  = COMM_V5_DECODE_GSLOTS + pslot * 2u;
+    if (skip_wait != 0u) {
+        if (!prefill_verify_1cta_wait_ready(mem, pslot, gslot_sc, PF_PHASE_RD_CLAIM,
+                                            total_rows, col_desc.total_cols, slice_key)) {
+            return;
+        }
+    } else {
+        if (!claim_prefill_phase(mem, pslot, PF_PHASE_SCATTER_SENT, PF_PHASE_RD_CLAIM,
+                                 total_rows, col_desc.total_cols, slice_key)) {
+            return;
+        }
+        const uint64_t scatter_seq = mem.ctl->prefill_pending_seq[pslot];
+        const uint64_t sc_tag      = make_prefill_layout_tag(0x58u, total_rows, slice_key, col_desc.total_cols);
+        if (!multi_cta_wait_peers(mem, gslot_sc, scatter_seq, sc_tag, mem.active_rails, nullptr, 0u)) {
+            return;
+        }
     }
 
     const uint32_t tid     = threadIdx.x;
@@ -2480,6 +2677,30 @@ static inline void prefill_check_cuda_err(const CommV5DevMem* mem, cudaError_t p
     }
 }
 
+static std::atomic<int> g_pf_wait_1cta{-1};
+
+static inline bool pf_wait_1cta_enabled() {
+    int v = g_pf_wait_1cta.load(std::memory_order_acquire);
+    if (v < 0) {
+        int init = kimi_comm_v5::pf_env_flag("KIMI_COMM_V5_PF_WAIT_1CTA", false) ? 1 : 0;
+        int exp = -1;
+        if (g_pf_wait_1cta.compare_exchange_strong(exp, init, std::memory_order_acq_rel)) {
+            v = init;
+        } else {
+            v = exp;
+        }
+    }
+    return v != 0;
+}
+
+void kimi_comm_v5_set_pf_wait_1cta(int enable) {
+    g_pf_wait_1cta.store(enable ? 1 : 0, std::memory_order_release);
+}
+
+int kimi_comm_v5_get_pf_wait_1cta(void) {
+    return pf_wait_1cta_enabled() ? 1 : 0;
+}
+
 static inline uint32_t prefill_grid(const CommV5DevMem* mem, uint64_t work_units) {
     uint32_t hw_cap = (mem->max_wait_ctas > 0u) ? mem->max_wait_ctas : 48u;
     uint32_t pf_cap = kimi_comm_v5::pf_env_u32("KIMI_COMM_V5_PF_WAIT_CTAS", 16u);
@@ -2674,9 +2895,16 @@ void kimi_comm_v5_prefill_col_owner_reduce_f32(
         return;
     }
     uint64_t tiles = (uint64_t(chunk_rows) * uint64_t(col_desc->col_cnts[mem->rank]) + 1023ull) / 1024ull;
+    const uint32_t skip_wait = pf_wait_1cta_enabled() ? 1u : 0u;
     cudaError_t pre = cudaPeekAtLastError();
+    if (skip_wait != 0u) {
+        const uint64_t sc_tag = kimi_comm_v5::make_prefill_layout_tag(
+            COMM_V5_OP_PREFILL_COL_SCAT, chunk_rows, col_desc->total_cols, 4u);
+        kimi_comm_v5::prefill_wait_peers_1cta_kernel<<<1, 32, 0, stream>>>(
+            *mem, prefill_slot, 0u, chunk_rows, col_desc->total_cols, 4u, sc_tag);
+    }
     kimi_comm_v5::prefill_col_owner_reduce_f32_kernel<<<prefill_grid(mem, tiles), 256, 0, stream>>>(
-        *mem, *col_desc, owner_out_f32, chunk_rows, prefill_slot);
+        *mem, *col_desc, owner_out_f32, chunk_rows, prefill_slot, skip_wait);
     prefill_check_cuda_err(mem, pre);
 }
 
@@ -2833,9 +3061,16 @@ void kimi_comm_v5_prefill_sp_rs_reduce_add_bf16(
         return;
     }
     uint64_t tiles = (uint64_t(my_cnt) * uint64_t(cols) + 2047ull) / 2048ull;
+    const uint32_t skip_wait = pf_wait_1cta_enabled() ? 1u : 0u;
     cudaError_t pre = cudaPeekAtLastError();
+    if (skip_wait != 0u) {
+        const uint32_t slice_key = (slice_off << 16u) | (slice_cap & 0xFFFFu);
+        const uint64_t sc_tag    = kimi_comm_v5::make_prefill_layout_tag(0x51u, total_rows, slice_key, cols);
+        kimi_comm_v5::prefill_wait_peers_1cta_kernel<<<1, 32, 0, stream>>>(
+            *mem, prefill_slot, 0u, total_rows, cols, slice_key, sc_tag);
+    }
     kimi_comm_v5::prefill_sp_rs_reduce_add_bf16_kernel<<<prefill_grid(mem, tiles), 256, 0, stream>>>(
-        *mem, dst_prefix_sp, total_rows, cols, slice_off, slice_cap, prefill_slot);
+        *mem, dst_prefix_sp, total_rows, cols, slice_off, slice_cap, prefill_slot, skip_wait);
     prefill_check_cuda_err(mem, pre);
 }
 
@@ -2884,9 +3119,16 @@ void kimi_comm_v5_prefill_sp_ag_mxfp8_wait(
     }
     uint32_t max_tot = kimi_comm_v5_owner_row_count(0u, total_rows, mem->ranks);
     uint32_t max_cnt = (max_tot > slice_off) ? ((max_tot - slice_off < slice_cap) ? (max_tot - slice_off) : slice_cap) : 1u;
+    const uint32_t skip_wait = pf_wait_1cta_enabled() ? 1u : 0u;
     cudaError_t pre = cudaPeekAtLastError();
+    if (skip_wait != 0u) {
+        const uint32_t slice_key = (slice_off << 16u) | (slice_cap & 0xFFFFu);
+        const uint64_t ga_tag    = kimi_comm_v5::make_prefill_layout_tag(0x52u, total_rows, slice_key, cols);
+        kimi_comm_v5::prefill_wait_peers_1cta_kernel<<<1, 32, 0, stream>>>(
+            *mem, prefill_slot, 1u, total_rows, cols, slice_key, ga_tag);
+    }
     kimi_comm_v5::prefill_sp_ag_mxfp8_wait_kernel<<<prefill_grid(mem, max_cnt), 256, 0, stream>>>(
-        *mem, out_fp8, out_sc, total_rows, cols, slice_off, slice_cap, prefill_slot);
+        *mem, out_fp8, out_sc, total_rows, cols, slice_off, slice_cap, prefill_slot, skip_wait);
     prefill_check_cuda_err(mem, pre);
 }
 
@@ -2941,9 +3183,17 @@ void kimi_comm_v5_prefill_sp_ag_bf16_wait(
     }
     uint32_t max_tot = kimi_comm_v5_owner_row_count(0u, total_rows, mem->ranks);
     uint32_t max_cnt = (max_tot > slice_off) ? ((max_tot - slice_off < slice_cap) ? (max_tot - slice_off) : slice_cap) : 1u;
+    const uint32_t skip_wait = pf_wait_1cta_enabled() ? 1u : 0u;
     cudaError_t pre = cudaPeekAtLastError();
+    if (skip_wait != 0u) {
+        const uint32_t slice_key = (slice_off << 16u) | (slice_cap & 0xFFFFu);
+        const uint32_t op_tag    = with_mxfp8 ? 0x54u : 0x53u;
+        const uint64_t ga_tag    = kimi_comm_v5::make_prefill_layout_tag(op_tag, total_rows, slice_key, cols);
+        kimi_comm_v5::prefill_wait_peers_1cta_kernel<<<1, 32, 0, stream>>>(
+            *mem, prefill_slot, 1u, total_rows, cols, slice_key, ga_tag);
+    }
     kimi_comm_v5::prefill_sp_ag_bf16_wait_kernel<<<prefill_grid(mem, max_cnt), 256, 0, stream>>>(
-        *mem, out_bf16, out_fp8_opt, out_sc_opt, total_rows, cols, slice_off, slice_cap, prefill_slot);
+        *mem, out_bf16, out_fp8_opt, out_sc_opt, total_rows, cols, slice_off, slice_cap, prefill_slot, skip_wait);
     prefill_check_cuda_err(mem, pre);
 }
 
@@ -3030,16 +3280,34 @@ void kimi_comm_v5_prefill_sp_up_a2a_add_wait(
     if (!mem || !mem->ctl) return;
     uint32_t my_tot = kimi_comm_v5_owner_row_count(mem->rank, total_rows, mem->ranks);
     uint32_t my_cnt = (my_tot > slice_off) ? ((my_tot - slice_off < slice_cap) ? (my_tot - slice_off) : slice_cap) : 0u;
-    if (!col_desc || total_rows == 0u || slice_cap == 0u ||
+    if (!col_desc || total_rows == 0u || total_rows > 0xFFFFu ||
+        slice_off > 0xFFFFu || slice_cap == 0u || slice_cap > 0xFFFFu ||
         prefill_slot >= COMM_V5_PREFILL_SLOTS || mem->loopback_mode ||
         !kimi_comm_v5::col_validate_desc(*col_desc, mem->ranks) ||
         (my_cnt > 0u && !dst_prefix_sp)) {
         kimi_comm_v5::host_record_err(mem, COMM_V5_ERR_INVALID_ARG);
         return;
     }
+    const uint32_t bpc = (has_shared_u32 != 0u) ? 6u : 2u;
+    uint32_t max_cols = 0u;
+    for (uint32_t r = 0u; r < mem->ranks; r++) {
+        if (col_desc->col_cnts[r] > max_cols) max_cols = col_desc->col_cnts[r];
+    }
+    if (uint64_t(slice_cap) * uint64_t(max_cols) * uint64_t(bpc) > uint64_t(mem->prefill_peer_bytes)) {
+        kimi_comm_v5::host_record_err(mem, COMM_V5_ERR_GPU_OVERFLOW);
+        return;
+    }
+    const uint32_t skip_wait = pf_wait_1cta_enabled() ? 1u : 0u;
     cudaError_t pre = cudaPeekAtLastError();
+    if (skip_wait != 0u) {
+        const uint32_t slice_key = (slice_off << 16u) | (slice_cap & 0xFFFFu);
+        const uint32_t op_tag    = (has_shared_u32 != 0u) ? 0x56u : 0x57u;
+        const uint64_t sc_tag    = kimi_comm_v5::make_prefill_layout_tag(op_tag, total_rows, slice_key, col_desc->total_cols);
+        kimi_comm_v5::prefill_wait_peers_1cta_kernel<<<1, 32, 0, stream>>>(
+            *mem, prefill_slot, 0u, total_rows, col_desc->total_cols, slice_key, sc_tag);
+    }
     kimi_comm_v5::prefill_sp_up_a2a_add_wait_kernel<<<prefill_grid(mem, my_cnt), 256, 0, stream>>>(
-        *mem, *col_desc, dst_prefix_sp, has_shared_u32, total_rows, slice_off, slice_cap, prefill_slot);
+        *mem, *col_desc, dst_prefix_sp, has_shared_u32, total_rows, slice_off, slice_cap, prefill_slot, skip_wait);
     prefill_check_cuda_err(mem, pre);
 }
 
@@ -3067,9 +3335,16 @@ void kimi_comm_v5_prefill_sp_ag_bf16_quant_wait(
     }
     uint32_t max_tot = kimi_comm_v5_owner_row_count(0u, total_rows, mem->ranks);
     uint32_t max_cnt = (max_tot > slice_off) ? ((max_tot - slice_off < slice_cap) ? (max_tot - slice_off) : slice_cap) : 1u;
+    const uint32_t skip_wait = pf_wait_1cta_enabled() ? 1u : 0u;
     cudaError_t pre = cudaPeekAtLastError();
+    if (skip_wait != 0u) {
+        const uint32_t slice_key = (slice_off << 16u) | (slice_cap & 0xFFFFu);
+        const uint64_t ga_tag    = kimi_comm_v5::make_prefill_layout_tag(0x53u, total_rows, slice_key, cols);
+        kimi_comm_v5::prefill_wait_peers_1cta_kernel<<<1, 32, 0, stream>>>(
+            *mem, prefill_slot, 1u, total_rows, cols, slice_key, ga_tag);
+    }
     kimi_comm_v5::prefill_sp_ag_bf16_quant_wait_kernel<<<prefill_grid(mem, max_cnt), 256, 0, stream>>>(
-        *mem, out_bf16, out_fp8, out_sc, total_rows, cols, slice_off, slice_cap, prefill_slot);
+        *mem, out_bf16, out_fp8, out_sc, total_rows, cols, slice_off, slice_cap, prefill_slot, skip_wait);
     prefill_check_cuda_err(mem, pre);
 }
 
@@ -3139,9 +3414,16 @@ void kimi_comm_v5_prefill_sp_up_a2a_f32_add_wait(
         kimi_comm_v5::host_record_err(mem, COMM_V5_ERR_INVALID_ARG);
         return;
     }
+    const uint32_t skip_wait = pf_wait_1cta_enabled() ? 1u : 0u;
     cudaError_t pre = cudaPeekAtLastError();
+    if (skip_wait != 0u) {
+        const uint32_t slice_key = (slice_off << 16u) | (slice_cap & 0xFFFFu);
+        const uint64_t sc_tag    = kimi_comm_v5::make_prefill_layout_tag(0x58u, total_rows, slice_key, col_desc->total_cols);
+        kimi_comm_v5::prefill_wait_peers_1cta_kernel<<<1, 32, 0, stream>>>(
+            *mem, prefill_slot, 0u, total_rows, col_desc->total_cols, slice_key, sc_tag);
+    }
     kimi_comm_v5::prefill_sp_up_a2a_f32_add_wait_kernel<<<prefill_grid(mem, my_cnt), 256, 0, stream>>>(
-        *mem, *col_desc, dst_prefix_sp, total_rows, slice_off, slice_cap, prefill_slot);
+        *mem, *col_desc, dst_prefix_sp, total_rows, slice_off, slice_cap, prefill_slot, skip_wait);
     prefill_check_cuda_err(mem, pre);
 }
 

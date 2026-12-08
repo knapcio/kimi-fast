@@ -25,22 +25,28 @@ static constexpr float    MLA_V7_SCALE      = 0.07216878364870323f;  // 1 / sqrt
 struct FlashMlaV7Scratch {
     uint32_t max_m          = 0u;
     uint32_t max_hgrp       = 0u;    // <= 16 (typically 16 for M<=1536, 4 for M<=4224)
+    uint32_t exp_hgrp_cap   = 0u;    // expanded KV head capacity (allocated for 16 heads)
+    uint32_t acc_cap_elems  = 0u;    // max_hgrp * max_m * 128u (allows dynamic h_grp up to 16 at small M)
+    uint32_t ml_cap_elems   = 0u;    // exp_hgrp_cap * max_m (running softmax m/l capacity)
     size_t   total_bytes    = 0u;
 
     // 256-key L2-resident expanded KV buffers (<= 2.03 MiB total!)
-    __nv_bfloat16* d_exp_k  = nullptr;  // [max_hgrp, 256, 128] BF16
-    __nv_bfloat16* d_exp_v  = nullptr;  // [max_hgrp, 256, 128] BF16
+    __nv_bfloat16* d_exp_k  = nullptr;  // [exp_hgrp_cap, 256, 128] BF16
+    __nv_bfloat16* d_exp_v  = nullptr;  // [exp_hgrp_cap, 256, 128] BF16
     __nv_bfloat16* d_exp_kr = nullptr;  // [256, 64] BF16
 
-    // L2-resident running FlashAttention state for active head group (<= 8.7 MiB!)
-    float* d_o_acc          = nullptr;  // [max_hgrp, max_m, 128] FP32
-    float* d_m_row          = nullptr;  // [max_hgrp, max_m] FP32
-    float* d_l_row          = nullptr;  // [max_hgrp, max_m] FP32
+    // L2-resident running FlashAttention state for active head group
+    float* d_o_acc          = nullptr;  // [acc_cap_elems] FP32
+    float* d_m_row          = nullptr;  // [ml_cap_elems] FP32
+    float* d_l_row          = nullptr;  // [ml_cap_elems] FP32
 };
 
 // Allocate / free reusable scratch (choose max_hgrp=16 for M<=1536 or 8/4 for large M)
 bool alloc_flash_mla_v7_scratch(FlashMlaV7Scratch& sc, uint32_t max_m, uint32_t max_hgrp = 16u);
 void free_flash_mla_v7_scratch(FlashMlaV7Scratch& sc);
+
+// Env toggle KIMI_PF_MLA_ABSORBED_SPARSE (default 1) for absorbed direct Top-K TC sparse MLA.
+bool mla_absorbed_sparse_flag();
 
 // Full unabsorbed 256-key L2-tiled FlashMLA prefill + fused sigmoid(g_raw) + optional MXFP8 quant.
 // Inputs:
@@ -58,6 +64,8 @@ void free_flash_mla_v7_scratch(FlashMlaV7Scratch& sc);
 //                    Queries with 0 eligible causal/member keys always emit canonical zero outputs!
 //                    Env toggle KIMI_PF_MLA_MASK_SKIP (opt-in, default 0) enables 100% bit-exact 256-key CTA-skip
 //                    and 64-key sub-step skip whenever all queries in a 64-query block have zero mask bits.
+//                    Env toggle KIMI_PF_MLA_HGRP16 (default 1) dynamically promotes h_grp up to 16
+//                    when M * h_grp fits inside scratch (0-ULP bit-exact!).
 //   kv_is_compact_active: if true (requires active_keys != nullptr), kv_cache is stored compactly
 //                    as [num_active_keys, 576] BF16 in exact active_keys[0..num_active_keys-1] order
 //                    (tile expander reads kv_cache[k] directly while causal mask compares active_keys[k] <= q_pos).
@@ -83,5 +91,31 @@ bool launch_flash_mla_unabsorbed_v7(
     uint32_t wuk_stride_rows = 256u,
     const __nv_bfloat162* wuv_packed = nullptr,
     bool kv_is_compact_active = false);
+
+// Absorbed Direct Top-K BF16 Tensor-Core Sparse MLA Prefill (O(M * keep_k), constant FLOPs 32K..1M!):
+//   1. Batched TC Q_abs = Q_nope @ W_uk  ([M, 16, 128] x [16, 128, 512] -> [M, 16, 512] BF16)
+//   2. 1-CTA/query 16-head double-buffered TC Sparse Attention over topk_idx[q, 0..keep_k-1]
+//      (supports 1-stage direct pos_to_uidx == nullptr and 2-stage compact pos_to_uidx != nullptr)
+//   3. Batched TC O = O_abs @ W_uv + fused sigmoid(g_raw) + optional MXFP8 act_quant
+bool launch_mla_absorbed_topk_tc_v7(
+    const __nv_bfloat16*  q_b_out,        // [M, 3072] BF16 ([M, 16, 192] = 128 nope + 64 rope)
+    const __nv_bfloat16*  kv_cache,       // [kv_rows, 576] BF16 (512 C_kv + 64 k_pe)
+    const __nv_bfloat16*  kv_b_bf16,      // [16, wuk_stride_rows, 512] BF16 (W_uk)
+    const __nv_bfloat162* wuv_packed,     // [16, 256, 128] bf16x2 (coalesced W_uv; nullable -> fallback via kv_b_bf16+128*512 when wuk_stride_rows==256)
+    const __nv_bfloat16*  g_raw,          // [M, 2048] BF16 (sigmoid gate, nullable)
+    const uint32_t*       topk_idx,       // [M, keep_k] global key positions (0xFFFFFFFFu = invalid)
+    const uint32_t*       pos_to_uidx,    // nullptr (1-stage direct) OR [kv_len] global_pos -> compact uidx
+    uint32_t              M,
+    uint32_t              kv_len,         // global kv_len (valid key_pos < kv_len)
+    uint32_t              kv_rows,        // allocated rows in kv_cache (kv_len for 1-stage, num_active for 2-stage)
+    uint32_t              keep_k,         // <= 2048
+    uint32_t              q_start_pos,    // causal limit for row r is q_start_pos + r
+    __nv_bfloat16*        q_abs_buf,      // scratch [M, 16, 512] BF16
+    __nv_bfloat16*        o_abs_buf,      // scratch [M, 16, 512] BF16
+    __nv_bfloat16*        out_bf16,       // [M, 2048] BF16 (nullable)
+    uint8_t*              out_q,          // [M, 2048] E4M3 (nullable)
+    uint8_t*              out_s,          // [M, 64]   UE8M0 (nullable)
+    uint32_t              wuk_stride_rows,
+    cudaStream_t          stream);
 
 }  // namespace kimi_v7

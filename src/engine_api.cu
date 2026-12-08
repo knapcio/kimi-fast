@@ -758,7 +758,7 @@ KimiFastStatus kimi_fast_init(const KimiFastConfig* cfg, KimiFastHandle** out_ha
                 0.0f, kimi::engine_env_f32("KIMI_FAST_DSPARK_2PASS_C0", 0.45f)));
             uint32_t dspark_2pass_c0_bits = 0u;
             std::memcpy(&dspark_2pass_c0_bits, &dspark_2pass_c0, sizeof(uint32_t));
-            local_d.magic                 = kimi::KIMI_V8_DIGEST_MAGIC;  // "KIMIV806"
+            local_d.magic                 = kimi::KIMI_V8_DIGEST_MAGIC;  // "KIMIV807"
             local_d.world_size            = cfg->world_size;
             local_d.num_layers            = eng->num_layers;
             local_d.tp6_sharded_moe_dense = eng->tp6_sharded_moe_dense ? 1u : 0u;
@@ -808,6 +808,12 @@ KimiFastStatus kimi_fast_init(const KimiFastConfig* cfg, KimiFastHandle** out_ha
             const bool opt_kda_fb_bf16_fuse   = kimi::engine_env_flag("KIMI_FAST_KDA_FB_BF16_FUSE", false);
             const bool opt_kda_onorm_fuse     = kimi::engine_env_flag("KIMI_FAST_KDA_ONORM_FUSE", false);
             const bool opt_moe_sort_experts   = kimi::engine_env_flag("KIMI_FAST_MOE_SORT_EXPERTS", true);
+            // Wave D runtime knobs (3 verified hardware winners default on; 2 non-winners opt-in default 0)
+            const bool     opt_pf_mla_hgrp16          = kimi::engine_env_flag("KIMI_PF_MLA_HGRP16", true);
+            const bool     opt_pf_mla_absorbed_sparse = kimi::engine_env_flag("KIMI_PF_MLA_ABSORBED_SPARSE", true);
+            const bool     opt_comm_v5_pf_wait_1cta   = kimi::engine_env_flag("KIMI_COMM_V5_PF_WAIT_1CTA", false);
+            const bool     opt_pf_2stage_s1_overlap   = kimi::engine_env_flag("KIMI_PF_2STAGE_S1_OVERLAP", false);
+            const uint32_t opt_sh_pf_2stage_min_kv    = kimi::engine_sharded_pf_2stage_min_kv();
             // Pack actual allocated prefill_peer_bytes MiB (matches comm_proxy_v5.cpp even on bad env strings!)
             const uint32_t pf_peer_mb       = eng->rdma_enabled
                 ? (eng->comm_mem.prefill_peer_bytes >> 20u)
@@ -833,10 +839,15 @@ KimiFastStatus kimi_fast_init(const KimiFastConfig* cfg, KimiFastHandle** out_ha
                 (opt_kda_fb_bf16_fuse       ? (1u << 23) : 0u) |
                 (opt_kda_onorm_fuse         ? (1u << 24) : 0u) |
                 (opt_moe_sort_experts       ? (1u << 25) : 0u) |
-                (eng->opt_conc_pf_v7        ? (1u << 26) : 0u);
+                (eng->opt_conc_pf_v7        ? (1u << 26) : 0u) |
+                (opt_pf_mla_hgrp16          ? (1u << 27) : 0u) |
+                (opt_pf_mla_absorbed_sparse ? (1u << 28) : 0u) |
+                (opt_comm_v5_pf_wait_1cta   ? (1u << 29) : 0u) |
+                (opt_pf_2stage_s1_overlap   ? (1u << 30) : 0u);
             local_d.sched_ready           = (eng->sched != nullptr) ? 1u : 0u;
             local_d.max_concurrency       = eng->max_concurrency;
-            local_d.sharded_kv            = eng->sharded_kv ? 1u : 0u;
+            local_d.sharded_kv            = (eng->sharded_kv ? 1u : 0u) |
+                                            ((opt_sh_pf_2stage_min_kv & 0x1FFFFu) << 1u);
             local_d.kv_pool_tokens        = eng->kv_pool_tokens;
             const bool opt_pf_v7_seq_parallel = []() {
                 const char* v = std::getenv("KIMI_PF_V7_SEQ_PARALLEL");
@@ -958,11 +969,11 @@ KimiFastStatus kimi_fast_init(const KimiFastConfig* cfg, KimiFastHandle** out_ha
                 kimi_comm_v5_ctrl_ack(eng->comm, ok ? 0u : 1u);
                 if (!ok) {
                     std::fprintf(stderr, "[kimi_fast r%u] Startup config digest MISMATCH vs rank 0! "
-                                 "(local dspark=%u c0=0x%x sam=%u/%u/%u temp=0x%x seed=%llu pv7=0x%x B=%u W=%u D=%u p=%u dynm=0x%x layers=%u ctx=%u opt=0x%x dbg=0x%x pfm=%u kda=%u dss=%d "
-                                 "vs r0 dspark=%u c0=0x%x sam=%u/%u/%u temp=0x%x seed=%llu pv7=0x%x B=%u W=%u D=%u p=%u dynm=0x%x layers=%u ctx=%u opt=0x%x dbg=0x%x pfm=%u kda=%u dss=%d)\n",
+                                 "(local dspark=%u c0=0x%x sam=%u/%u/%u temp=0x%x seed=%llu pv7=0x%x shkv=0x%x B=%u W=%u D=%u p=%u dynm=0x%x layers=%u ctx=%u opt=0x%x dbg=0x%x pfm=%u kda=%u dss=%d "
+                                 "vs r0 dspark=%u c0=0x%x sam=%u/%u/%u temp=0x%x seed=%llu pv7=0x%x shkv=0x%x B=%u W=%u D=%u p=%u dynm=0x%x layers=%u ctx=%u opt=0x%x dbg=0x%x pfm=%u kda=%u dss=%d)\n",
                                  cfg->rank, local_d.dspark_loaded, local_d.dspark_nvfp4,
                                  local_d.sam_enabled, local_d.sam_bypass, local_d.sam_ready,
-                                 local_d.temp_bits, (unsigned long long)eng->sampling_seed, local_d.use_prefill_v7,
+                                 local_d.temp_bits, (unsigned long long)eng->sampling_seed, local_d.use_prefill_v7, local_d.sharded_kv,
                                  local_d.spec_budget_B, local_d.spec_width_W, local_d.spec_depth_D,
                                  local_d.spec_beam_passes, local_d.spec_dyn_m, local_d.num_layers, local_d.max_context,
                                  local_d.opt_flags, local_d.debug_bcast_tree, local_d.pf_v7_chunk_m, local_d.kda_slab_slots, local_d.decode_split_shared,
@@ -970,7 +981,7 @@ KimiFastStatus kimi_fast_init(const KimiFastConfig* cfg, KimiFastHandle** out_ha
                                  r0_d.sam_enabled, r0_d.sam_bypass, r0_d.sam_ready,
                                  r0_d.temp_bits,
                                  (unsigned long long)((uint64_t(r0_d.seed_hi) << 32) | uint64_t(r0_d.seed_lo)),
-                                 r0_d.use_prefill_v7,
+                                 r0_d.use_prefill_v7, r0_d.sharded_kv,
                                  r0_d.spec_budget_B, r0_d.spec_width_W, r0_d.spec_depth_D,
                                  r0_d.spec_beam_passes, r0_d.spec_dyn_m, r0_d.num_layers, r0_d.max_context,
                                  r0_d.opt_flags, r0_d.debug_bcast_tree, r0_d.pf_v7_chunk_m, r0_d.kda_slab_slots, r0_d.decode_split_shared);
@@ -982,11 +993,14 @@ KimiFastStatus kimi_fast_init(const KimiFastConfig* cfg, KimiFastHandle** out_ha
 
         // 4b. Opt-in L2 NVMe Prefix-Tree Block Cache (zero dirs created and zero overhead unless env var is set)
         if (nvme_dir_set && eng->sched != nullptr) {
-            // Mask off scheduling-only concurrent-prefill knobs so toggling KIMI_FAST_CONC_PF_*
-            // never invalidates on-disk L2 NVMe cache (full local_d is still checked in KIMIV806).
+            // Mask off 0-ULP scheduling-only knobs (concurrent-prefill + Wave D HGRP16 / WAIT_1CTA /
+            // S1_OVERLAP / 2STAGE_MIN_KV) so toggling them never invalidates on-disk L2 NVMe cache;
+            // keep bit 28 (KIMI_PF_MLA_ABSORBED_SPARSE) in fp_d because it alters BF16 associativity.
+            // Full unmasked local_d is still checked across all ranks in KIMIV807.
             kimi::StartupDigest fp_d = local_d;
-            fp_d.use_prefill_v7 &= ~(1u << 26u);
+            fp_d.use_prefill_v7 &= ~((1u << 26u) | (1u << 27u) | (1u << 29u) | (1u << 30u));
             fp_d.spec_dyn_m     &= 1u;
+            fp_d.sharded_kv     &= 1u;
             uint64_t fp = uint64_t(nvme_cache_crc32c(&fp_d, sizeof(fp_d), 0x517CC1B7u)) << 32;
             fp ^= uint64_t(nvme_cache_crc32c(
                 cfg->pack_path, std::strlen(cfg->pack_path),
