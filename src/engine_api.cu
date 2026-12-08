@@ -652,12 +652,26 @@ struct EngineInit {
     }
 
     // lm_head runs after DSpark init (its draft head is packed from the raw lm_head bytes) and before graph capture.
+    // A compression problem before the SEC_VOCAB release keeps lm_head MXFP8 (z2b_compress_lm_head returns true);
+    // only a failure after it is fatal. Every rank votes (ranks without Z2B vote ready), so such a failure aborts
+    // startup on all ranks in lockstep instead of leaving the peers ready while this rank tears down.
     KimiFastStatus enable_z2b_lm_head() {
-        if (!eng->z2b || !eng->w_lm_head || eng->vocab_count == 0u) return KIMI_FAST_OK;
-        __nv_bfloat16** const reloc[3] = {&eng->final_norm, &eng->out_res_norm, &eng->out_res_proj};
-        if (!kimi::z2b_compress_lm_head(eng->pack_v6_handle, eng->w_lm_head, eng->s_lm_head, eng->vocab_count,
-                                        reloc, 3u, cfg->rank, *eng->z2b, eng->stream_main)) {
-            std::fprintf(stderr, "[kimi_fast r%u] Z2B lm_head compression failed\n", cfg->rank);
+        bool ok = true;
+        if (eng->z2b && eng->w_lm_head && eng->vocab_count != 0u) {
+            __nv_bfloat16** const reloc[3] = {&eng->final_norm, &eng->out_res_norm, &eng->out_res_proj};
+            ok = kimi::z2b_compress_lm_head(eng->pack_v6_handle, eng->w_lm_head, eng->s_lm_head, eng->vocab_count,
+                                            reloc, 3u, cfg->rank, *eng->z2b, eng->stream_main);
+            if (!ok) std::fprintf(stderr, "[kimi_fast r%u] Z2B lm_head compression failed\n", cfg->rank);
+        }
+        uint8_t local_ok = ok ? 1u : 0u;
+        uint8_t all_ok   = local_ok;
+        if (eng->has_ctrl && kimi_comm_v5_ctrl_allreduce_and_bytes(eng->comm, &local_ok, &all_ok, 1u) == 0) {
+            delete eng;
+            return KIMI_FAST_ERR_RDMA;
+        }
+        if (all_ok == 0u) {
+            if (ok) std::fprintf(stderr, "[kimi_fast r%u] peer rank failed Z2B lm_head compression; aborting\n", cfg->rank);
+            if (eng->comm) kimi_comm_v5_inject_error(eng->comm, COMM_V5_ERR_CUDA);
             delete eng;
             return KIMI_FAST_ERR_CUDA;
         }

@@ -683,6 +683,26 @@ KimiFastStatus KimiEngine::exec_prefill_chunk_v5(const uint32_t* tokens, uint32_
         }
     }
 
+    return finish_prefill_chunk_v5(M, start_pos, bank_cnt, is_last_chunk, need_head, out_next_token, top_logprobs);
+}
+
+// A failed prefill lm_head GEMV launch leaves logits_local stale: fault comm_v5 so no rank samples or gathers
+// from it (peers blocked in the argmax / logprob collectives abort), drain the stream and fail the request.
+static KimiFastStatus fail_prefill_lm_head(KimiEngine& e, const char* where, cudaStream_t st) {
+    std::fprintf(stderr, "[kimi_fast r%u] %s lm_head GEMV launch failed\n", e.cfg.rank, where);
+    if (e.rdma_enabled && e.comm) kimi_comm_v5_inject_error(e.comm, COMM_V5_ERR_CUDA);
+    (void)cudaStreamSynchronize(st);
+    return KIMI_FAST_ERR_CUDA;
+}
+
+// Tail of exec_prefill_chunk_v5 after the layer loop: DSpark tap ingest, the single-row lm_head (+ sampling,
+// logprobs) on the last chunk, the final stream sync and the comm_v5 error check.
+KimiFastStatus KimiEngine::finish_prefill_chunk_v5(uint32_t M, uint32_t start_pos, uint32_t bank_cnt,
+                                                   bool is_last_chunk, bool need_head, uint32_t* out_next_token,
+                                                   uint32_t top_logprobs) {
+    cudaStream_t st = stream_main;
+    auto& pf = pf_ws;
+
     // Ingest target taps into DSpark sliding-window KV cache (supports both NVFP4 & MXFP8 DSpark)!
     if (has_dspark_ctx()) {
         const __nv_bfloat16* t5[5] = {pf.taps[0], pf.taps[1], pf.taps[2], pf.taps[3], pf.taps[4]};
@@ -718,7 +738,9 @@ KimiFastStatus KimiEngine::exec_prefill_chunk_v5(const uint32_t* tokens, uint32_
         launch_attn_res_norm(ap_out, out_res_norm, out_res_proj, final_norm,
                              norm_bf16, norm_fp8, norm_sc, nullptr, 1u, st);
         Fp8Seg lm_seg = {w_lm_head, s_lm_head, logits_local, vocab_count};
-        launch_mxfp8_gemv_multi(norm_fp8, norm_sc, &lm_seg, 1u, KIMI_HIDDEN, nullptr, 1u, nullptr, st);
+        if (!launch_mxfp8_gemv_multi(norm_fp8, norm_sc, &lm_seg, 1u, KIMI_HIDDEN, nullptr, 1u, nullptr, st)) {
+            return fail_prefill_lm_head(*this, "exec_prefill_chunk_v5", st);
+        }
         if (sampling_temp > 0.0f) {
             uint64_t last_pos = uint64_t(start_pos) + uint64_t(M - 1u);
             KimiFastStatus grc = apply_gumbel_sampling_if_needed(&last_pos, 1u, st);
@@ -1929,7 +1951,9 @@ struct ShardedPrefillStep {
                 return KIMI_FAST_ERR_CUDA;
             }
             Fp8Seg lm_seg = {engine.w_lm_head, engine.s_lm_head, engine.logits_local, engine.vocab_count};
-            launch_mxfp8_gemv_multi(engine.norm_fp8, engine.norm_sc, &lm_seg, 1u, KIMI_HIDDEN, nullptr, 1u, nullptr, st);
+            if (!launch_mxfp8_gemv_multi(engine.norm_fp8, engine.norm_sc, &lm_seg, 1u, KIMI_HIDDEN, nullptr, 1u, nullptr, st)) {
+                return fail_prefill_lm_head(engine, "exec_prefill_sharded_v8", st);
+            }
             if (engine.sampling_temp > 0.0f) {
                 uint64_t last_pos = uint64_t(start_pos) + uint64_t(M - 1u);
                 KimiFastStatus grc = engine.apply_gumbel_sampling_if_needed(&last_pos, 1u, st);

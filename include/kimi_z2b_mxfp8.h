@@ -332,6 +332,9 @@ struct Z2bStats {
 bool z2b_encode(const uint8_t* w_l1, const uint8_t* scales, uint32_t N, uint32_t K, unsigned threads,
                 std::vector<uint8_t>& blob, Z2bStats* stats);
 
+// Threaded entry points (threads > 1) may throw std::system_error / std::bad_alloc when a worker thread cannot
+// be created; every started worker is joined first.
+
 // Two-phase encoder for callers that place blobs in their own memory (engine boot). z2b_encode is
 // z2b_measure + z2b_encode_meta + z2b_encode_groups over [0, layout.ngroups) and yields the same bytes.
 struct Z2bEncodePlan {

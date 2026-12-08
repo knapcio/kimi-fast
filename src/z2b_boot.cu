@@ -21,6 +21,7 @@
 #include <atomic>
 #include <chrono>
 #include <cstdio>
+#include <exception>
 #include <thread>
 
 namespace kimi {
@@ -238,6 +239,7 @@ struct GroupCtx {
     uint32_t*                         d_flags;
     unsigned                          nt;
     cudaStream_t                      stream;
+    bool*                             unsafe;  // set while an exception would leave half-registered blobs
 };
 
 // Keys of layer l that stay registry keys: its measured (planning) or verified (commit) candidates.
@@ -327,7 +329,8 @@ int run_group(const GroupCtx& g, uint32_t l0, uint32_t l1, size_t c0, size_t c1,
         std::fprintf(stderr, "[z2b] relocation copies failed (%s); keeping MXFP8\n", cudaGetErrorString(sync_err));
         return 0;
     }
-    // Commit: register, then rewrite pointers. From here on a failure aborts boot.
+    // Commit: register, then rewrite pointers. From here on a failure (or an exception) aborts boot.
+    *g.unsafe = true;
     for (size_t i = c0; i < c1; i++) {
         const Cand& c = cands[i];
         if (c.verified && !z2b_register(&st, c.t.w, c.t.s, view_of(c))) {
@@ -359,6 +362,7 @@ int run_group(const GroupCtx& g, uint32_t l0, uint32_t l1, size_t c0, size_t c1,
     st.arena_bytes += rel_arena.buf.alloc_bytes + dev_bytes(dev.bytes);
     if (rel_arena.buf.ptr) st.arenas.push_back(rel_arena.release());
     if (dev.p) st.dev_arenas.push_back(dev.release());
+    *g.unsafe = false;  // the state owns every registered blob again
     return 1;
 }
 
@@ -374,6 +378,15 @@ void report(const char* what, uint32_t rank, const Z2bBootState& st) {
                  st.measure_sec, st.encode_sec, st.verify_sec, st.total_sec);
 }
 
+// An exception (bad_alloc, thread creation) outside a commit / slab-release window leaves only fully committed
+// tensors behind, so boot continues and everything not yet committed stays MXFP8. Inside such a window the
+// registry or the pack mappings may be half-updated, so boot must abort.
+bool on_boot_exception(const char* where, const char* what, uint32_t rank, bool unsafe) {
+    std::fprintf(stderr, "[z2b r%u] %s: exception (%s)%s\n", rank, where, what,
+                 unsafe ? " during commit; aborting" : "; keeping MXFP8 for every tensor not yet committed");
+    return !unsafe;
+}
+
 struct DevFlags {
     uint32_t* d = nullptr;
     DevFlags() = default;
@@ -382,10 +395,8 @@ struct DevFlags {
     ~DevFlags() { if (d) cudaFree(d); }
 };
 
-}  // namespace
-
-bool z2b_compress_layers(std::vector<LoadedLayer>& layers, uint32_t num_layers, PackV6OwnedHandle* pack,
-                         uint32_t rank, Z2bBootState& st, cudaStream_t stream) {
+bool compress_layers(std::vector<LoadedLayer>& layers, uint32_t num_layers, PackV6OwnedHandle* pack, uint32_t rank,
+                     Z2bBootState& st, cudaStream_t stream, bool& unsafe) {
     const auto t_all = Clock::now();
     std::vector<PackDenseSpan> spans;
     if (!pack || !pack_v6_dense_spans(pack, spans) || spans.empty()) return true;  // nothing to release: keep MXFP8
@@ -428,7 +439,7 @@ bool z2b_compress_layers(std::vector<LoadedLayer>& layers, uint32_t num_layers, 
 
     std::vector<uint8_t> live(spans.size(), 1u), pinned(spans.size(), 0u);
     Staging staging;
-    const GroupCtx g{&layers, &spans, &cands, &staging, scratch, flags.d, nt, stream};
+    const GroupCtx g{&layers, &spans, &cands, &staging, scratch, flags.d, nt, stream, &unsafe};
     size_t c0 = 0u;
     for (uint32_t l0 = 0u; l0 < nl;) {
         uint32_t l1 = l0;
@@ -452,7 +463,9 @@ bool z2b_compress_layers(std::vector<LoadedLayer>& layers, uint32_t num_layers, 
             if (last_use[i] < l1 && !pinned[i]) live[i] = 0u;
         }
         uint64_t released = 0ull;
+        unsafe = true;
         const bool ok = pack_v6_release_dense_slabs(pack, spans, live, &released);
+        unsafe = false;
         st.released_bytes += released;
         if (!ok) {
             std::fprintf(stderr, "[z2b r%u] releasing SEC_DENSE slabs after L%02u failed\n", rank, layers[l1 - 1u].layer_idx);
@@ -467,9 +480,9 @@ bool z2b_compress_layers(std::vector<LoadedLayer>& layers, uint32_t num_layers, 
     return true;
 }
 
-bool z2b_compress_lm_head(PackV6OwnedHandle* pack, const uint8_t* w_lm, const uint8_t* s_lm, uint32_t rows,
-                          __nv_bfloat16** const* reloc, uint32_t n_reloc, uint32_t rank, Z2bBootState& st,
-                          cudaStream_t stream) {
+bool compress_lm_head(PackV6OwnedHandle* pack, const uint8_t* w_lm, const uint8_t* s_lm, uint32_t rows,
+                      __nv_bfloat16** const* reloc, uint32_t n_reloc, uint32_t rank, Z2bBootState& st,
+                      cudaStream_t stream, bool& unsafe) {
     const auto t_all = Clock::now();
     std::vector<PackDenseSpan> spans;
     if (!pack || !w_lm || !s_lm || !pack_v6_vocab_spans(pack, spans) || spans.empty() ||
@@ -563,11 +576,15 @@ bool z2b_compress_lm_head(PackV6OwnedHandle* pack, const uint8_t* w_lm, const ui
         st.kept_raw++;
         return true;
     }
+    const std::vector<uint8_t> dead(spans.size(), 0u);  // allocated before the commit window opens
     const Cand& lm = one[0];
+    // z2b_register changes nothing when it fails (or throws), and no pointer was rewritten yet: keep MXFP8.
     if (!z2b_register(&st, lm.t.w, lm.t.s, view_of(lm))) {
-        std::fprintf(stderr, "[z2b r%u] registering lm_head failed\n", rank);
-        return false;
+        std::fprintf(stderr, "[z2b r%u] registering lm_head failed; keeping MXFP8\n", rank);
+        st.kept_raw++;
+        return true;
     }
+    unsafe = true;  // the registry now points at `dev`; from here on a failure aborts boot
     for (uint32_t i = 0u; i < n_reloc; i++) {
         if (rel_of[i] == ~0u) continue;
         const Reloc& r = rel[rel_of[i]];
@@ -580,7 +597,6 @@ bool z2b_compress_lm_head(PackV6OwnedHandle* pack, const uint8_t* w_lm, const ui
     for (const Reloc& r : rel) st.relocated_bytes += r.bytes;
     if (rel_arena.buf.ptr) st.arenas.push_back(rel_arena.release());
     st.dev_arenas.push_back(dev.release());
-    const std::vector<uint8_t> dead(spans.size(), 0u);
     uint64_t released = 0ull;
     const bool rel_ok = pack_v6_release_vocab_slabs(pack, spans, dead, &released);
     st.released_bytes += released;
@@ -591,6 +607,33 @@ bool z2b_compress_lm_head(PackV6OwnedHandle* pack, const uint8_t* w_lm, const ui
     }
     report("dense + lm_head decode weights", rank, st);
     return true;
+}
+
+}  // namespace
+
+bool z2b_compress_layers(std::vector<LoadedLayer>& layers, uint32_t num_layers, PackV6OwnedHandle* pack,
+                         uint32_t rank, Z2bBootState& st, cudaStream_t stream) {
+    bool unsafe = false;
+    try {
+        return compress_layers(layers, num_layers, pack, rank, st, stream, unsafe);
+    } catch (const std::exception& e) {
+        return on_boot_exception("dense decode weights", e.what(), rank, unsafe);
+    } catch (...) {
+        return on_boot_exception("dense decode weights", "unknown", rank, unsafe);
+    }
+}
+
+bool z2b_compress_lm_head(PackV6OwnedHandle* pack, const uint8_t* w_lm, const uint8_t* s_lm, uint32_t rows,
+                          __nv_bfloat16** const* reloc, uint32_t n_reloc, uint32_t rank, Z2bBootState& st,
+                          cudaStream_t stream) {
+    bool unsafe = false;
+    try {
+        return compress_lm_head(pack, w_lm, s_lm, rows, reloc, n_reloc, rank, st, stream, unsafe);
+    } catch (const std::exception& e) {
+        return on_boot_exception("lm_head", e.what(), rank, unsafe);
+    } catch (...) {
+        return on_boot_exception("lm_head", "unknown", rank, unsafe);
+    }
 }
 
 void z2b_release(Z2bBootState& state) {

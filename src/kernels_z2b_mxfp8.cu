@@ -281,9 +281,12 @@ struct Z2bMma {
         for (int i = 0; i < T; i++) {
             const uint32_t r0 = 16u * uint32_t(i) + g, r1 = r0 + 8u;
             const bool l0 = r0 < M, l1 = r1 < M, ls = odd ? l1 : l0;
-            const uint8_t* a0 = xq0 + uint64_t(r0) * K;
-            const uint8_t* a1 = xq0 + uint64_t(r1) * K;
-            const uint8_t* sa = xs0 + uint64_t(odd ? r1 : r0) * KB;
+            // A row past M points at row 0 (never past the activation buffer) and its products are discarded,
+            // as in the dense MXFP8 GEMV.
+            const uint32_t safe_r0 = l0 ? r0 : 0u, safe_r1 = l1 ? r1 : 0u;
+            const uint8_t* a0 = xq0 + uint64_t(safe_r0) * K;
+            const uint8_t* a1 = xq0 + uint64_t(safe_r1) * K;
+            const uint8_t* sa = xs0 + uint64_t(odd ? safe_r1 : safe_r0) * KB;
             const uint2 a0_0 = l0 ? __ldg(reinterpret_cast<const uint2*>(a0 + kb0 * 32u)) : make_uint2(0u, 0u);
             const uint2 a0_1 = l0 ? __ldg(reinterpret_cast<const uint2*>(a0 + kb1 * 32u)) : make_uint2(0u, 0u);
             const uint2 a1_0 = l1 ? __ldg(reinterpret_cast<const uint2*>(a1 + kb0 * 32u)) : make_uint2(0u, 0u);

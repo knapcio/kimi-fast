@@ -12,6 +12,19 @@ namespace kimi_z2b {
 
 namespace {
 
+// Joins every started worker on scope exit, so a failed thread creation (std::system_error / bad_alloc from
+// emplace_back) propagates to the caller instead of destroying joinable threads (std::terminate).
+struct JoinAll {
+    std::vector<std::thread>& v;
+    ~JoinAll() {
+        for (auto& t : v) {
+            if (t.joinable()) t.join();
+        }
+    }
+};
+
+// Workers must not throw (fn runs outside any try block); a thread-creation failure is rethrown after the
+// workers already started have finished.
 template <class F>
 void parallel_for(size_t n, unsigned threads, F&& fn) {
     const unsigned nt = std::max(1u, std::min<unsigned>(threads ? threads : 1u, unsigned(std::max<size_t>(n, 1u))));
@@ -20,11 +33,12 @@ void parallel_for(size_t n, unsigned threads, F&& fn) {
         return;
     }
     std::vector<std::thread> pool;
+    JoinAll join{pool};
+    pool.reserve(nt);
     for (unsigned t = 0; t < nt; t++) {
         const size_t b = n * t / nt, e = n * (t + 1u) / nt;
         pool.emplace_back([&fn, b, e]() { fn(b, e); });
     }
-    for (auto& th : pool) th.join();
 }
 
 struct BitWriter {

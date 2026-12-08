@@ -37,14 +37,16 @@ struct Z2bBootState {
 // source before it is registered. Any tensor that
 // fails (or does not shrink) stays MXFP8 and is relocated like the other live tensors, so every MXFP8 slab can
 // still be released. Returns false only when the engine must abort (a VMM release / re-mapping failure, or a
-// registry insertion failure after pointers were rewritten); every other problem keeps the MXFP8 weights.
+// registry insertion failure after pointers were rewritten); every other problem keeps the MXFP8 weights. Never
+// throws: an exception (bad_alloc, thread creation) outside a commit keeps every uncommitted tensor MXFP8.
 bool z2b_compress_layers(std::vector<LoadedLayer>& layers, uint32_t num_layers, PackV6OwnedHandle* pack,
                          uint32_t rank, Z2bBootState& state, cudaStream_t stream);
 
 // Compresses lm_head (rows = local vocab shard, K = 7168) and releases its SEC_VOCAB slabs after relocating the
 // other SEC_VOCAB tensors, which must be exactly the ones *reloc[i] points into (final norms). Run after every
 // consumer of the raw lm_head bytes (DSpark draft-head packing) and before CUDA graph capture. Same return
-// contract as z2b_compress_layers.
+// contract as z2b_compress_layers: every failure up to and including the registry insertion keeps lm_head MXFP8,
+// so false means the SEC_VOCAB release left this rank unusable (the engine votes on it across ranks).
 bool z2b_compress_lm_head(PackV6OwnedHandle* pack, const uint8_t* w_lm, const uint8_t* s_lm, uint32_t rows,
                           __nv_bfloat16** const* reloc, uint32_t n_reloc, uint32_t rank, Z2bBootState& state,
                           cudaStream_t stream);
