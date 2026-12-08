@@ -945,7 +945,7 @@ void dsa_radix_find_pivot_kernel(
         pivot_u[row] |= (chosen << shift_bits);
         cnt_gt[row] = acc;  // Exact count strictly ABOVE chosen bucket!
     } else if (tid == 0u && acc + sum < target) {
-        cnt_gt[row] = acc + sum;  // No bucket reaches target: chosen = 0, all counted
+        cnt_gt[row] = acc + sum - c[0];  // No bucket reaches target: chosen = 0, strictly above bin 0
     }
 }
 

@@ -28,8 +28,9 @@ __device__ __forceinline__ float code_decode(uint32_t code, float step, float pa
 
 // Largest code with dec(code) <= v (dec(0) == page_min <= v always holds).
 __device__ __forceinline__ uint32_t encode_floor(float v, float step, float page_min) {
-    if (!(step > 0.0f)) return 0u;
+    if (!(step > 0.0f) || !isfinite(step) || !isfinite(v) || !isfinite(page_min)) return 0u;
     float g = floorf((v - page_min) / step);
+    if (!isfinite(g)) return 0u;
     uint32_t c = (g <= 0.0f) ? 0u : (g >= 255.0f ? 255u : uint32_t(g));
     while (c > 0u && code_decode(c, step, page_min) > v) c--;
     while (c < 255u && code_decode(c + 1u, step, page_min) <= v) c++;
@@ -38,8 +39,9 @@ __device__ __forceinline__ uint32_t encode_floor(float v, float step, float page
 
 // Smallest code with dec(code) >= v (dec(255) >= page_max >= v always holds).
 __device__ __forceinline__ uint32_t encode_ceil(float v, float step, float page_min) {
-    if (!(step > 0.0f)) return 0u;
+    if (!(step > 0.0f) || !isfinite(step) || !isfinite(v) || !isfinite(page_min)) return 255u;
     float g = ceilf((v - page_min) / step);
+    if (!isfinite(g)) return 255u;
     uint32_t c = (g <= 0.0f) ? 0u : (g >= 255.0f ? 255u : uint32_t(g));
     while (c < 255u && code_decode(c, step, page_min) < v) c++;
     while (c > 0u && code_decode(c - 1u, step, page_min) >= v) c--;
@@ -47,8 +49,9 @@ __device__ __forceinline__ uint32_t encode_ceil(float v, float step, float page_
 }
 
 __device__ __forceinline__ uint32_t encode_nearest(float v, float step, float page_min) {
-    if (!(step > 0.0f)) return 0u;
+    if (!(step > 0.0f) || !isfinite(step) || !isfinite(v) || !isfinite(page_min)) return 0u;
     float g = rintf((v - page_min) / step);
+    if (!isfinite(g)) return 0u;
     return (g <= 0.0f) ? 0u : (g >= 255.0f ? 255u : uint32_t(g));
 }
 
