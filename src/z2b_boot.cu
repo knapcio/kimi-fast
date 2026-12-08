@@ -44,6 +44,12 @@ constexpr size_t kScratchBytes = 64ull << 20;
 // KDA f_a [128, 7168] and b [16, 7168] ride in the fused qkvg decode GEMV: compressing them keeps that launch a
 // single Z2B kernel instead of a Z2B launch plus a small MXFP8 launch.
 constexpr bool kCompressKdaFaB = true;
+// MLA fused decode input launch {q_a [1536], kv_a [576], g_proj [2048], indexer wk [128]} x 7168: compressed as one
+// launch (bench/test_z2b_engine_wire, rank 3, all 24 MLA layers: 141 -> 126 us at M = 1 / 6 / 16; any Z2B + MXFP8
+// split of it measured slower). q_b [3072, 1536] is no faster from Z2B in the engine (+0.1 / +0.2 us at M = 1 / 6),
+// and compressing the indexer wq_b without it slows their fused launch, so both stay MXFP8, as does the indexer
+// weights_proj [32, 7168] (launched alone, no faster from Z2B).
+constexpr bool kCompressMla = true;
 
 using Clock = std::chrono::steady_clock;
 double since(Clock::time_point t0) { return std::chrono::duration<double>(Clock::now() - t0).count(); }
@@ -157,6 +163,11 @@ void collect_cands(const std::vector<LoadedLayer>& layers, uint32_t nl, const st
                 add(L.w_fa, L.s_fa, 128u, KIMI_HIDDEN);
                 add(L.w_b, L.s_b, 16u, KIMI_HIDDEN);
             }
+        } else if (kCompressMla) {
+            add(L.w_qa, L.s_qa, 1536u, KIMI_HIDDEN);
+            add(L.w_kva, L.s_kva, 576u, KIMI_HIDDEN);
+            add(L.w_g, L.s_g, 2048u, KIMI_HIDDEN);
+            add(L.w_idx_wk, L.s_idx_wk, 128u, KIMI_HIDDEN);
         }
         add(L.w_o, L.s_o, KIMI_HIDDEN, 2048u);
     }
