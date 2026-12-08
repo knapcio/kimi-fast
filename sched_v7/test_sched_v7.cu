@@ -2437,8 +2437,12 @@ static bool test_wide_admission_rollback() {
             commit.accepted_tokens[r] = batch.rows[r].token_id;
         }
         commit.winning_kda_slot = batch.rows[rows - 1].kda_out_slot;
-        return sched_v7_commit_staged_batch(raw, &batch, &commit, 1, 0, nullptr, &log_stub, &history_stub,
-                                            0, 0) == expected;
+        const SchedStatus status = sched_v7_commit_staged_batch(raw, &batch, &commit, 1, 0, nullptr, &log_stub,
+                                                                &history_stub, 0, 0);
+        // A rejected commit keeps its pending slot until the caller drops the step.
+        if (status == SCHED_ERR_ADMISSION && (raw->seqs[sid].pending_spec_kda_slots.empty() ||
+                                              sched_v7_abandon_batch(raw, &batch, 0) != SCHED_OK)) return false;
+        return status == expected;
     };
     if (!step(SCHED_ERR_ADMISSION) || !raw->seqs[sid].pending_spec_kda_slots.empty() ||
         raw->seqs[sid].committed_pos != SCHED_PAGE_TOKENS) return false;

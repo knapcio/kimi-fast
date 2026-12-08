@@ -83,10 +83,18 @@ static bool reserve_tokens(kimi::sched::SequenceState& seq, size_t need) {
 }
 
 // Planning installs pending KDA slots that the forward pass may already have
-// written. When a commit fails before any device root changes, retire them
-// behind this step so the same sequences can be planned again.
-static SchedStatus abandon_pending_slots(SchedEngine* eng, const BatchedStepDescriptor* batch,
-                                         SchedStatus error, cudaStream_t stream) {
+// written. A caller that gives up on a step after a rejected commit retires them
+// behind the step so the same sequences can be planned again.
+SchedStatus sched_v7_abandon_batch(SchedEngine* eng, const BatchedStepDescriptor* batch, cudaStream_t stream) {
+    if (!eng || !batch) return SCHED_ERR_INVALID_ARG;
+    // An unlogged in-place slice has already advanced its root, so it cannot be replanned.
+    for (uint32_t si = 0u; !batch->tree_log_decode && si < batch->num_seqs && si < SCHED_MAX_SEQS; ++si) {
+        const uint32_t sid = batch->seqs[si].seq_id;
+        if (sid >= eng->cfg.max_seqs) continue;
+        const auto& pending = eng->seqs[sid].pending_spec_kda_slots;
+        if (std::find(pending.begin(), pending.end(), eng->seqs[sid].kda_root_slot) != pending.end())
+            return SCHED_ERR_STATE;
+    }
     const bool fenced = eng->record_epoch_event(batch->step_epoch, stream) == SCHED_OK;
     if (!fenced && cudaStreamSynchronize(stream) != cudaSuccess) return SCHED_ERR_CUDA;
     for (uint32_t si = 0u; si < batch->num_seqs && si < SCHED_MAX_SEQS; ++si) {
@@ -104,7 +112,7 @@ static SchedStatus abandon_pending_slots(SchedEngine* eng, const BatchedStepDesc
         seq.pending_spec_kda_slots.clear();
         seq.pending_spec_kda_gens.clear();
     }
-    return error;
+    return SCHED_OK;
 }
 
 extern "C++" {
@@ -375,6 +383,9 @@ SchedStatus build_batch_impl(
             (seq.kda_root_slot < eng->kda_pool.total_slots) &&
             (eng->kda_pool.refcount[seq.kda_root_slot] == 1u) &&
             (eng->kda_pool.in_prefix_cache[seq.kda_root_slot] == 0u);
+        // The forward pass advances an in-place root, so reserve host token storage
+        // now; a later commit failure could not restore the root.
+        if (can_inplace_kda && !reserve_tokens(seq, size_t(seq.committed_pos) + 1u)) can_inplace_kda = false;
 
         if (can_inplace_kda) {
             SchedStatus st = reserve_single_decode_page(eng, seq, stream);
@@ -653,7 +664,7 @@ SchedStatus sched_v7_commit_batch_with_logs(
                                         nullptr, logs, histories, stride, stream);
 }
 
-static SchedStatus commit_staged_batch_impl(
+SchedStatus sched_v7_commit_staged_batch(
     SchedEngine* eng, const BatchedStepDescriptor* batch, const SchedSeqCommitReq* commits,
     uint32_t num_commits, uint32_t insert_prefix_cache, const SchedStagedKv* kv,
     const float* logs, const __nv_bfloat16* histories, uint64_t stride, cudaStream_t stream)
@@ -904,19 +915,6 @@ static SchedStatus commit_staged_batch_impl(
 
     apply_batch_commits(eng, batch, commits, plans, reserved_pages, insert_prefix_cache);
     return SCHED_OK;
-}
-
-SchedStatus sched_v7_commit_staged_batch(
-    SchedEngine* eng, const BatchedStepDescriptor* batch, const SchedSeqCommitReq* commits,
-    uint32_t num_commits, uint32_t insert_prefix_cache, const SchedStagedKv* kv,
-    const float* logs, const __nv_bfloat16* histories, uint64_t stride, cudaStream_t stream)
-{
-    SchedStatus status = commit_staged_batch_impl(eng, batch, commits, num_commits, insert_prefix_cache,
-                                                  kv, logs, histories, stride, stream);
-    // Admission and host-allocation failures return before any device root changes.
-    if (status == SCHED_ERR_ADMISSION || status == SCHED_ERR_OOM)
-        return abandon_pending_slots(eng, batch, status, stream);
-    return status;
 }
 
 SchedStatus sched_v7_prepare_writable_kda_root(

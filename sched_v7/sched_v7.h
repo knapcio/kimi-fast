@@ -322,6 +322,15 @@ SchedStatus sched_v7_commit_staged_batch(
     uint32_t num_commits, uint32_t insert_prefix_cache, const SchedStagedKv* kv,
     const float* logs, const __nv_bfloat16* histories, uint64_t stride, cudaStream_t stream);
 
+// Commit is atomic: every rejection, including SCHED_ERR_ADMISSION and
+// SCHED_ERR_OOM, leaves the batch's pending KDA slots intact so the caller can
+// retry with fewer accepted rows. A caller that drops the step instead must
+// call sched_v7_abandon_batch, which retires those slots behind the step epoch
+// on `stream` so the sequences can be planned again. It returns SCHED_ERR_STATE
+// without changes when an unlogged slice ran in place, because that root has
+// already advanced; release such sequences instead.
+SchedStatus sched_v7_abandon_batch(SchedEngine* eng, const BatchedStepDescriptor* batch, cudaStream_t stream);
+
 SchedStatus sched_v7_commit_batch_with_logs(
     SchedEngine* eng,
     const BatchedStepDescriptor* batch,

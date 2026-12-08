@@ -4228,6 +4228,12 @@ struct BatchStep {
         const SchedStagedKv kv{ba.stage_mla, dsa_slab ? ba.stage_dsa : nullptr, BatchExecArena::MAX_B};
         SchedStatus cst = sched_v7_commit_staged_batch(engine.sched, &batch, result.commits, S, 1u,
                                                        &kv, logs, histories, stride, commit_stream);
+        // This step is dropped after an admission or host-allocation rejection, so retire its
+        // pending slots before the sequences are replanned. In-place roots cannot be retired.
+        if (cst == SCHED_ERR_ADMISSION || cst == SCHED_ERR_OOM) {
+            const SchedStatus ast = sched_v7_abandon_batch(engine.sched, &batch, commit_stream);
+            if (ast != SCHED_OK) cst = ast;
+        }
         if (batch.tree_log_decode && !engine.finish_side_commit())
             return fail_fast_closed(KIMI_BATCH_ERR_CUDA);
         if (cst == SCHED_ERR_CUDA) return fail_fast_closed(KIMI_BATCH_ERR_CUDA);
