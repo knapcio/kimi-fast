@@ -578,7 +578,11 @@ struct EngineInit {
     void init_moe_decode_wht() {
         const uint8_t* blobs[KIMI_NUM_LAYERS] = {};
         const uint32_t nl = std::min<uint32_t>(eng->num_layers, KIMI_NUM_LAYERS);
-        for (uint32_t l = 0u; l < nl; l++) blobs[l] = static_cast<const uint8_t*>(eng->layers[l].moe_tp6_buf.ptr);
+        constexpr size_t kMinMoeBytes = size_t(KIMI_EXPERTS) * KIMI_EXPERT_STRIDE_BYTES;
+        for (uint32_t l = 0u; l < nl; l++) {
+            const auto& buf = eng->layers[l].moe_tp6_buf;
+            if (buf.ptr && buf.bytes >= kMinMoeBytes) blobs[l] = static_cast<const uint8_t*>(buf.ptr);
+        }
         kimi::MoeDecodeWhtTable& t = eng->moe_dec_wht;
         if (!t.build(blobs, nl, eng->opt_moe_prewht_fc1, eng->opt_moe_postwht_4pass, eng->stream_main)) {
             cudaGetLastError();
