@@ -178,6 +178,16 @@ void SkeletonSam::append(uint32_t token) {
 
 void SkeletonSam::append_batch(const uint32_t* tokens, uint32_t count) {
     if (!tokens || count == 0u) return;
+    // Only the last max_tokens_ survive the window anyway: ingest just that slice so a long prefill
+    // (128K-1M tokens) costs one rebuild instead of one O(vocab) rebase per max_tokens_/2 tokens.
+    if (count >= max_tokens_) {
+        hist_.clear();
+        prev_.clear();
+        std::fill(last_pos_.begin(), last_pos_.end(), NONE);
+        std::fill(count_.begin(), count_.end(), 0u);
+        tokens += count - max_tokens_;
+        count = max_tokens_;
+    }
     if (count <= 32u) {
         for (uint32_t i = 0u; i < count; i++) append(tokens[i]);
         return;

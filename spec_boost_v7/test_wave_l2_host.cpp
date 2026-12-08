@@ -546,6 +546,31 @@ void test_skeleton_code_and_json() {
     sam_grace_free(sam);
 }
 
+// Long prefills ingest only the last max_tokens slice: one rebuild, same index as the slice alone.
+void test_skeleton_long_prefill_slice() {
+    std::printf("[TEST] Skeleton SAM: long prefill ingests only the last max_tokens slice\n");
+    using kimi::spec_boost::SkeletonHit;
+    using kimi::spec_boost::SkeletonSam;
+    std::vector<uint32_t> hist;
+    for (uint32_t k = 0u; hist.size() < 200000u; k++) code_func(hist, 2000u + (k % 997u), 3000u + (k % 991u));
+    SkeletonSam big(8192u, KIMI_VOCAB);
+    big.append_batch(hist.data(), uint32_t(hist.size()));
+    SkeletonSam ref(8192u, KIMI_VOCAB);
+    ref.append_batch(hist.data() + hist.size() - 8192u, 8192u);
+    CHECK(big.size() == 8192u && big.rebuilds() == 1u, "long prefill: size=%u rebuilds=%llu",
+          big.size(), (unsigned long long)big.rebuilds());
+    std::vector<uint32_t> full;
+    code_func(full, 2999u, 3999u);
+    std::vector<uint32_t> tail(hist.end() - 20, hist.end());
+    tail.insert(tail.end(), full.begin(), full.begin() + 21u);
+    SkeletonHit h1{}, h2{};
+    const bool ok1 = big.query(tail.data(), uint32_t(tail.size()), h1);
+    const bool ok2 = ref.query(tail.data(), uint32_t(tail.size()), h2);
+    CHECK(ok1 && ok1 == ok2 && std::memcmp(&h1, &h2, sizeof(h1)) == 0, "long prefill differs from tail-slice ingest");
+    std::printf("  history=%zu -> kept=%u, rebuilds=%llu, hit=%d chain=%u\n", hist.size(), big.size(),
+                (unsigned long long)big.rebuilds(), int(ok1), h1.chain_len);
+}
+
 }  // namespace
 
 int main() {
@@ -555,6 +580,7 @@ int main() {
     test_rls_gain_and_reset();
     test_rls_tp6_determinism();
     test_skeleton_code_and_json();
+    test_skeleton_long_prefill_slice();
     if (g_fail == 0) {
         std::printf("\nALL WAVE L-2 HOST TESTS PASSED\n");
         return 0;

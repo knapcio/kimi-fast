@@ -1333,6 +1333,29 @@ static inline bool trim_draft_tree(DSparkDraftTree& t, uint32_t max_nodes) {
     return false;
 }
 
+// Restricts SAM stats to SAM nodes that survived RLS pruning and trimming, i.e. the ones that are
+// actually verified. A final node is DSpark-origin if its root path exists in the pre-fuse tree.
+static void clamp_sam_stats_to_tree(const DSparkDraftTree& pre_fuse, const DSparkDraftTree& t,
+                                    SamFuseStats& stats) {
+    if (stats.sam_nodes_added == 0u && stats.stitched_nodes == 0u) return;
+    int32_t to_pre[DSPARK_MAX_TREE_NODES];
+    const uint32_t n = std::min<uint32_t>(t.num_nodes, DSPARK_MAX_TREE_NODES);
+    const uint32_t pn = std::min<uint32_t>(pre_fuse.num_nodes, DSPARK_MAX_TREE_NODES);
+    uint32_t kept = 0u;
+    if (n > 0u) to_pre[0] = 0;
+    for (uint32_t k = 1u; k < n; k++) {
+        const int32_t p = t.parents[k];
+        const int32_t pp = (p >= 0 && uint32_t(p) < k) ? to_pre[p] : -1;
+        to_pre[k] = -1;
+        for (uint32_t c = 1u; pp >= 0 && c < pn; c++) {
+            if (pre_fuse.parents[c] == pp && pre_fuse.tokens[c] == t.tokens[k]) { to_pre[k] = int32_t(c); break; }
+        }
+        kept += (to_pre[k] < 0) ? 1u : 0u;
+    }
+    stats.sam_nodes_added = std::min(stats.sam_nodes_added, kept);
+    stats.stitched_nodes  = std::min(stats.stitched_nodes, kept - stats.sam_nodes_added);
+}
+
 // RLS context for the C=1 session: committed history (excluding the current root token).
 static SpecRlsContext c1_rls_context(const kimi::KimiEngine* eng) {
     SpecRlsContext cx{};
@@ -1463,6 +1486,7 @@ static KimiFastStatus c1_refine_draft_tree(kimi::KimiEngine* eng, const uint32_t
     if (eng->has_prev_draft_tree && draft_tree.num_nodes < cand_budget) {
         recycled = recycle_prev_draft_tree(eng->prev_draft_tree, draft_tree, cand_budget);
     }
+    const DSparkDraftTree pre_fuse = draft_tree;
     if (eng->sam_ctx && h_len > 0u) {
         sam_grace_fuse_tree(eng->sam_ctx, h_tail, h_len, cand_budget, greedy_flag,
                             &draft_tree, nullptr, &sam_stats);
@@ -1472,6 +1496,7 @@ static KimiFastStatus c1_refine_draft_tree(kimi::KimiEngine* eng, const uint32_t
     const bool trimmed = trim_draft_tree(draft_tree, spec_cap);
     out_changed = trimmed || rls_changed || recycled > 0u || sam_stats.sam_nodes_added > 0u ||
                   sam_stats.stitched_nodes > 0u || draft_tree.num_nodes != orig_nodes;
+    clamp_sam_stats_to_tree(pre_fuse, draft_tree, sam_stats);
     if (!out_changed) return KIMI_FAST_OK;
     recompute_expected_accepted(draft_tree);
     return spec_boost_sync_step_state(&draft_tree, greedy_flag, &eff_state);

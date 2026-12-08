@@ -3058,6 +3058,22 @@ SpecRlsContext batch_rls_context(const BatchSeqMeta& m) {
     return cx;
 }
 
+// Hard row cap after RLS selection: whatever spec_rls_select returned, the tree reaching the
+// scheduler is the longest topologically valid prefix of at most `rows` nodes (parents precede
+// children, so a prefix stays ancestor-closed).
+void clamp_tree_rows(DSparkDraftTree& t, uint32_t rows) {
+    uint32_t n = std::min<uint32_t>(std::min<uint32_t>(t.num_nodes, rows), DSPARK_MAX_TREE_NODES);
+    if (n > 0u && t.parents[0] != -1) n = 0u;
+    for (uint32_t k = 1u; k < n; k++) {
+        if (t.parents[k] < 0 || uint32_t(t.parents[k]) >= k) { n = k; break; }
+    }
+    if (n == t.num_nodes) return;
+    t.num_nodes = n;
+    float expected = 0.0f;
+    for (uint32_t k = 1u; k < n; k++) expected += t.path_prob[k];
+    t.expected_accepted = expected;
+}
+
 struct BatchDraftInputs {
     uint32_t seq_tree_nodes[SCHED_MAX_SEQS] = {};
     const int32_t*  seq_parents_ptrs[SCHED_MAX_SEQS] = {};
@@ -3363,6 +3379,7 @@ struct BatchStep {
                         // Rank-identical RLS-calibrated best-first subtree of the allocated rows.
                         const SpecRlsContext rcx = batch_rls_context(m);
                         spec_rls_select(&m.spec_rls, &rcx, &batch_trees[q], req_rows[q]);
+                        clamp_tree_rows(batch_trees[q], req_rows[q]);
                         if (batch_trees[q].num_nodes >= 2u) {
                             seq_tree_idx[sid]     = int32_t(q);
                             inputs.seq_tree_nodes[sid]   = batch_trees[q].num_nodes;
