@@ -227,6 +227,12 @@ struct GpuTreeBuildParams {
     float    root_conf;
     uint32_t adaptive;
     uint32_t shortlist_row_offset;  // Starting row in d_short_ids/vals/base_conf (0 for C=1)
+    // Coupled Gumbel-Max drafting (T > 0). gumbel_temp == 0 disables it (greedy drafting).
+    // Row r of this request is perturbed with the target's own Philox draw at
+    // root_kv_len + (r % block_size), i.e. the RNG position of the node's parent depth.
+    float    gumbel_temp;
+    uint32_t gumbel_seed_lo;
+    uint32_t gumbel_seed_hi;
 };
 static_assert((sizeof(GpuTreeBuildParams) & 3u) == 0u, "GpuTreeBuildParams must be 4-byte multiple");
 
@@ -250,6 +256,27 @@ void launch_dspark_build_spectree_gpu(
     const __nv_bfloat16* conf_w,       // [7680] (nullable)
     const float*    base_conf,         // [num_steps] (nullable)
     DSparkDraftTree* out_tree_dev,     // [1] device output
+    cudaStream_t stream);
+
+// Coupled Gumbel-Max shortlist perturbation (draft-only, lossless): for every active shortlist
+// row r, vals[r, k] += T * Gumbel(seed, root_kv_len + r % block_size, ids[r, k]) using the exact
+// Philox4x32-10 counter layout of the target sampler. The SpecTree builder then ranks children by
+// logit / T + g, which is the draft's estimate of the target's own Gumbel-Max argmax.
+// No-op when params.gumbel_temp <= 0.
+void launch_dspark_coupled_gumbel_shortlist(
+    const GpuTreeBuildParams& params,
+    uint32_t num_rows,                 // rows starting at params.shortlist_row_offset
+    const uint32_t* shortlist_ids,     // [rows, 256]
+    float* shortlist_vals,             // [rows, 256] (updated in-place)
+    cudaStream_t stream);
+
+// CUDA-Graph-safe batched variant: reads params_arr_dev[q] at run time (q < num_reqs) and perturbs
+// rows [shortlist_row_offset, shortlist_row_offset + block_size) of every request with T > 0.
+void launch_dspark_coupled_gumbel_shortlist_batched(
+    const GpuTreeBuildParams* params_arr_dev,
+    uint32_t num_reqs,
+    const uint32_t* shortlist_ids,
+    float* shortlist_vals,
     cudaStream_t stream);
 
 void launch_dspark_build_spectree_gpu_dev(

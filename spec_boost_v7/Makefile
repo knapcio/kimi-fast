@@ -10,16 +10,36 @@ CXXFLAGS  := -O3 -std=c++17 -I. -I../include -I../dspark_tree -I$(CUDA_HOME)/inc
              -fPIC -Wall -Wextra
 LDFLAGS   := -L$(CUDA_HOME)/lib64 -lcudart -lpthread
 
-OBJS := sam_grace.o dspark_online_ttt.o
+# Host-only unit tests: HOST_STUBS=1 builds without a CUDA toolkit (header stand-ins only).
+HOST_STUBS ?= 0
+ifeq ($(HOST_STUBS),1)
+HOST_CXXFLAGS := -O2 -std=c++17 -Ihost_stubs -I. -I../include -I../dspark_tree -Wall -Wextra
+else
+HOST_CXXFLAGS := -O2 -std=c++17 -I. -I../include -I../dspark_tree -I$(CUDA_HOME)/include -Wall -Wextra
+endif
 
-.PHONY: all clean test
+HDRS := kimi_spec_boost_v7.h ../include/kimi_fast.h ../dspark_tree/kimi_dspark_tree.h
+OBJS := sam_grace.o skeleton_sam.o draft_rls.o spec_coupled.o dspark_online_ttt.o
+WAVE_L2_HOST_SRCS := test_wave_l2_host.cpp sam_grace.cpp skeleton_sam.cpp draft_rls.cpp spec_coupled.cpp \
+                     ../dspark_tree/dspark_verify_host.cpp
 
-all: libkimi_spec_boost_v7.a test_spec_boost_v7
+.PHONY: all clean test test_host
 
-sam_grace.o: sam_grace.cpp sam_grace.hpp kimi_spec_boost_v7.h ../include/kimi_fast.h ../dspark_tree/kimi_dspark_tree.h
+all: libkimi_spec_boost_v7.a test_spec_boost_v7 test_wave_l2_host
+
+sam_grace.o: sam_grace.cpp sam_grace.hpp skeleton_sam.hpp $(HDRS)
 	$(CXX) $(CXXFLAGS) -c $< -o $@
 
-dspark_online_ttt.o: dspark_online_ttt.cu dspark_online_ttt.cuh kimi_spec_boost_v7.h ../include/kimi_fast.h ../dspark_tree/kimi_dspark_tree.h
+skeleton_sam.o: skeleton_sam.cpp skeleton_sam.hpp $(HDRS)
+	$(CXX) $(CXXFLAGS) -c $< -o $@
+
+draft_rls.o: draft_rls.cpp $(HDRS)
+	$(CXX) $(CXXFLAGS) -c $< -o $@
+
+spec_coupled.o: spec_coupled.cpp $(HDRS)
+	$(CXX) $(CXXFLAGS) -c $< -o $@
+
+dspark_online_ttt.o: dspark_online_ttt.cu dspark_online_ttt.cuh $(HDRS)
 	$(NVCC) $(NVCCFLAGS) -c $< -o $@
 
 libkimi_spec_boost_v7.a: $(OBJS)
@@ -28,8 +48,15 @@ libkimi_spec_boost_v7.a: $(OBJS)
 test_spec_boost_v7: test_spec_boost_v7.cu libkimi_spec_boost_v7.a kimi_spec_boost_v7.h sam_grace.hpp dspark_online_ttt.cuh
 	$(NVCC) $(NVCCFLAGS) test_spec_boost_v7.cu libkimi_spec_boost_v7.a $(LDFLAGS) -o $@
 
-test: test_spec_boost_v7
+test_wave_l2_host: $(WAVE_L2_HOST_SRCS) skeleton_sam.hpp $(HDRS)
+	$(CXX) $(HOST_CXXFLAGS) $(WAVE_L2_HOST_SRCS) -lpthread -o $@
+
+test: test_spec_boost_v7 test_wave_l2_host
+	./test_wave_l2_host
 	./test_spec_boost_v7
 
+test_host: test_wave_l2_host
+	./test_wave_l2_host
+
 clean:
-	rm -f $(OBJS) libkimi_spec_boost_v7.a test_spec_boost_v7
+	rm -f $(OBJS) libkimi_spec_boost_v7.a test_spec_boost_v7 test_wave_l2_host

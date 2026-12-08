@@ -26,6 +26,17 @@ All notable milestones for `kimi-fast` are recorded here. Component measurements
 
 ---
 
+## Unreleased — Wave L-2 (lossless draft boosters)
+
+Draft-side only. Target verification and the emitted token stream are unchanged (`KL = 0.0`), there are no new `KIMI_*` variables, and the `StartupDigest` and `KIMIV807` formats are untouched. Live 6× Spark throughput has not been measured yet.
+
+- **Coupled Gumbel-Max drafting at `T > 0` (`C=1` and batched):** New `dspark_tree` kernels perturb the draft shortlist with the target's own Philox draw at `root_pos + depth` before the unchanged SpecTree builder. `GpuTreeBuildParams` and `DSparkBatchSeqReq` carry the temperature and seed. Host test, synthetic order-2 LM: speculative output equals sequential sampling at every token (`0` mismatches over `6` temperature/top-k/top-p configurations × `150` seeds), with `4.0–16.8×` more accepted draft tokens per step than uncoupled drafting.
+- **Online teacher-label RLS draft calibration:** Per-sequence `65`-dimensional RLS (`34,360 B`), updated on every verified tree row, with best-first re-selection of a larger candidate tree. Host test, shifted-target synthetic: `+5–38%` accepted tokens/step (mean `+18%`) and higher top-1 hit rate on all `4` documents. Also verified: bit-identical state across `6` concurrent ranks, exact reset to the prior, and select + observe takes `~9 µs` per step natively on an aarch64 laptop core (`~16 µs` inside a GCC 13 aarch64 container). Results are bit-identical between clang and GCC builds.
+- **Identifier-agnostic Skeleton SAM:** Parameterized-match copy index fused into `sam_grace_fuse_tree`. Host test: a `14`-token exact continuation on renamed code, a `7`-token continuation on renamed JSON, and the renamed chain fused `6` deep into the draft tree. The index is `2.6 MiB` at `8192` tokens.
+- **Refactors:** `dspark_tree_verify_lossless` and its Philox helpers moved to the CUDA-free `dspark_tree/dspark_verify_host.cpp`. `exec_verify_local` is split into `c1_*` helpers (`423 → 249` lines). New tests: `spec_boost_v7/test_wave_l2_host` (also runs in Tier-1 CI with `HOST_STUBS=1`) and `dspark_tree/test_coupled_gumbel_gpu` (GPU, needs no weights).
+
+---
+
 ## v1.1.0 (2026-12-08)
 
 Major long-context prefill, prefix-cache, sharded decode, and continuous-batching release (`124fe2c`, 100% compiled defaults, 100% lossless exact BF16 KV, `0` build warnings, `0 B` register spills across `349/349` `sm_121a` kernels):
