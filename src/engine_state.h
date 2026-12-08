@@ -269,6 +269,7 @@ static inline uint32_t dsa_blks_bucket(uint32_t blks) {
 // Lazily allocated continuous-batching GPU scratch (B <= 64 rows, lazy moe_sc saves 124.8 MiB!)
 struct BatchExecArena {
     static constexpr uint32_t MAX_B = SCHED_MAX_BATCH_ROWS;  // 64
+    static constexpr uint32_t MAX_LOCAL_VOCAB = 27312u;      // largest per-rank LM-head shard
     bool     initialized = false;
     bool     borrowed = false;
     bool     moe_sc_ready = false;
@@ -361,6 +362,14 @@ struct BatchExecArena {
     float*         ms_ar_f32  = nullptr;          // [64, 10752]
     uint8_t*       routed_fp8 = nullptr;          // [64, 3584]
     uint8_t*       routed_sc  = nullptr;          // [64, 112]
+    // Wide verification (17..64 rows): one expert grouping and one shared MLP pass per layer.
+    ActiveExpertGroup* wide_groups   = nullptr;   // [KIMI_MOE_WIDE_MAX_GROUPS]
+    uint32_t*      wide_num_groups   = nullptr;   // [1]
+    uint32_t*      wide_btab         = nullptr;   // [KIMI_MOE_WIDE_MAX_GROUPS, 4, 512]
+    float*         wide_partials     = nullptr;   // [64, 16, 3584] FP32
+    float*         wide_sh_part      = nullptr;   // [KIMI_SHARED_WIDE_PART_FLOATS]
+    uint32_t*      wide_sh_btab      = nullptr;   // [KIMI_SHARED_WIDE_BTAB_WORDS]
+    __nv_bfloat16* wide_logits       = nullptr;   // [64, MAX_LOCAL_VOCAB] one LM-head pass for all rows
     uint32_t*      d_toks     = nullptr;          // [64]
     uint32_t*      d_lpt      = nullptr;          // [max_lpt_pages] (C=1 scratch)
     uint32_t*      d_owned    = nullptr;          // [max_lpt_pages]

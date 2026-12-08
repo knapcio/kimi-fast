@@ -84,8 +84,12 @@ struct SegPack {
     uint32_t num;
 };
 
-template <int MT, int WN, int WK, int KU, int OCC, bool V7_LAYOUT = false, bool Wide = false>
-__global__ __launch_bounds__(WN * WK * 32, OCC)
+// TILES > 1 serves 17..64 explicit rows. Every CTA streams its weight tiles once and
+// applies each one to all TILES 16-row activation tiles, so B=64 reads the weights once
+// instead of four times. Per row the MMA sequence, K order and split-K reduction are the
+// same as at TILES = 1, so every output is bit-identical to the 16-row path.
+template <int MT, int WN, int WK, int KU, int OCC, bool V7_LAYOUT = false, int TILES = 1>
+__global__ __launch_bounds__(WN * WK * 32, (TILES > 1 && OCC > 2) ? 2 : OCC)
 void kimi_mxfp8_gemv_q4_kernel(
     const uint8_t* __restrict__ xq,
     const uint8_t* __restrict__ xs,
@@ -97,18 +101,14 @@ void kimi_mxfp8_gemv_q4_kernel(
 {
     constexpr int ROWS_CTA = WN * 8 * MT;
 
+    constexpr uint32_t MAX_ROWS = 16u * TILES;
+
     uint32_t M = d_state ? d_state->active_rows : explicit_m;
-    const uint32_t first = Wide ? blockIdx.y * KIMI_MAX_DECODE_M : 0u;
-    if constexpr (Wide) {
-        M -= first;
-        xq += first * K;
-        xs += first * (K >> 5u);
-    }
     if (M == 0u) return;
-    if (M > KIMI_MAX_DECODE_M) M = KIMI_MAX_DECODE_M;
+    if (M > MAX_ROWS) M = MAX_ROWS;
 
     // Pad last dimension by +4 floats to eliminate 8-way SMEM bank conflicts.
-    __shared__ float sm_red[WK][16][ROWS_CTA + 4];
+    __shared__ float sm_red[WK][MAX_ROWS][ROWS_CTA + 4];
 
     uint32_t warp = threadIdx.x >> 5u;
     uint32_t lane = threadIdx.x & 31u;
@@ -136,7 +136,7 @@ void kimi_mxfp8_gemv_q4_kernel(
 
     uint64_t pol = l2_evict_first_policy();
 
-    float c[MT][4];
+    float c[TILES][MT][4];
     const uint8_t*  wrow[MT];
     const uint8_t*  srow[MT];
     const uint2*    wrow_v7[MT];
@@ -145,7 +145,8 @@ void kimi_mxfp8_gemv_q4_kernel(
     size_t          sstride_v7[MT];
 #pragma unroll
     for (int i = 0; i < MT; i++) {
-        c[i][0] = c[i][1] = c[i][2] = c[i][3] = 0.0f;
+#pragma unroll
+        for (int tt = 0; tt < TILES; tt++) c[tt][i][0] = c[tt][i][1] = c[tt][i][2] = c[tt][i][3] = 0.0f;
         uint32_t nr = n0 + 8u * i;
         nr = (nr < N) ? nr : 0u;
         if constexpr (V7_LAYOUT) {
@@ -182,14 +183,25 @@ void kimi_mxfp8_gemv_q4_kernel(
     (void)sstride_v7;
 
     uint32_t off = 16u * (t & 1u) + 8u * (t >> 1u);
-    bool live0 = (g < M);
-    bool live1 = (g + 8u < M);
     bool odd   = (lane & 1u) != 0u;
 
-    const uint8_t* arow0 = xq + uint64_t(live0 ? g : 0u) * K + off;
-    const uint8_t* arow1 = xq + uint64_t(live1 ? (g + 8u) : 0u) * K + off;
-    const uint8_t* srowa = xs + uint64_t(odd ? (live1 ? g + 8u : 0u) : (live0 ? g : 0u)) * KB;
-    bool slive = odd ? live1 : live0;
+    // Activation tile tt covers rows 16*tt .. 16*tt+15. A row past M reads row 0
+    // and its products are discarded, exactly as in the 16-row kernel.
+    bool live0[TILES], live1[TILES], slive[TILES];
+    const uint8_t* arow0[TILES];
+    const uint8_t* arow1[TILES];
+    const uint8_t* srowa[TILES];
+#pragma unroll
+    for (int tt = 0; tt < TILES; tt++) {
+        const uint32_t r0 = 16u * tt + g;
+        const uint32_t r1 = r0 + 8u;
+        live0[tt] = (r0 < M);
+        live1[tt] = (r1 < M);
+        arow0[tt] = xq + uint64_t(live0[tt] ? r0 : 0u) * K + off;
+        arow1[tt] = xq + uint64_t(live1[tt] ? r1 : 0u) * K + off;
+        srowa[tt] = xs + uint64_t(odd ? (live1[tt] ? r1 : 0u) : (live0[tt] ? r0 : 0u)) * KB;
+        slive[tt] = odd ? live1[tt] : live0[tt];
+    }
 
     uint4 ba[KU][MT], bb[KU][MT];
     auto load_w = [&](uint4 (&b)[KU][MT], uint32_t p) {
@@ -218,14 +230,21 @@ void kimi_mxfp8_gemv_q4_kernel(
             uint32_t kb0 = 2u * (p + u);
             uint32_t kb1 = kb0 + 1u;
 
-            uint2 a0_0 = live0 ? __ldg(reinterpret_cast<const uint2*>(arow0 + kb0 * 32u)) : make_uint2(0u, 0u);
-            uint2 a0_1 = live0 ? __ldg(reinterpret_cast<const uint2*>(arow0 + kb1 * 32u)) : make_uint2(0u, 0u);
-            uint2 a1_0 = live1 ? __ldg(reinterpret_cast<const uint2*>(arow1 + kb0 * 32u)) : make_uint2(0u, 0u);
-            uint2 a1_1 = live1 ? __ldg(reinterpret_cast<const uint2*>(arow1 + kb1 * 32u)) : make_uint2(0u, 0u);
-            // kb0 is always even and KB = K/32 is always even for K >= 64, so uint16_t loads are aligned.
-            uint32_t sfap = slive ? uint32_t(__ldg(reinterpret_cast<const uint16_t*>(srowa + kb0))) : 0x7F7Fu;
-            uint32_t sfa0 = sfap & 0xFFu;
-            uint32_t sfa1 = sfap >> 8u;
+            uint2 a0_0[TILES], a0_1[TILES], a1_0[TILES], a1_1[TILES];
+            uint32_t sfa0[TILES], sfa1[TILES];
+            auto load_a = [&](int tt) {
+                a0_0[tt] = live0[tt] ? __ldg(reinterpret_cast<const uint2*>(arow0[tt] + kb0 * 32u)) : make_uint2(0u, 0u);
+                a0_1[tt] = live0[tt] ? __ldg(reinterpret_cast<const uint2*>(arow0[tt] + kb1 * 32u)) : make_uint2(0u, 0u);
+                a1_0[tt] = live1[tt] ? __ldg(reinterpret_cast<const uint2*>(arow1[tt] + kb0 * 32u)) : make_uint2(0u, 0u);
+                a1_1[tt] = live1[tt] ? __ldg(reinterpret_cast<const uint2*>(arow1[tt] + kb1 * 32u)) : make_uint2(0u, 0u);
+                // kb0 is always even and KB = K/32 is always even for K >= 64, so uint16_t loads are aligned.
+                uint32_t sfap = slive[tt] ? uint32_t(__ldg(reinterpret_cast<const uint16_t*>(srowa[tt] + kb0))) : 0x7F7Fu;
+                sfa0[tt] = sfap & 0xFFu;
+                sfa1[tt] = sfap >> 8u;
+            };
+            // 16 rows keep the original order (activations, then weights). Wide tiles load
+            // each tile's activations next to its MMAs to bound register pressure.
+            if constexpr (TILES == 1) load_a(0);
 
 #pragma unroll
             for (int i = 0; i < MT; i++) {
@@ -235,21 +254,26 @@ void kimi_mxfp8_gemv_q4_kernel(
                 uint32_t sfb0 = sfbp & 0xFFu;
                 uint32_t sfb1 = sfbp >> 8u;
                 const uint4 w = b[u][i];
-                if constexpr (V7_LAYOUT) {
-                    mma_mxfp8_m16n8k32(c[i], a0_0.x, a1_0.x, a0_0.y, a1_0.y,
-                                       w.x, w.y, sfa0, sfb0);
-                    mma_mxfp8_m16n8k32(c[i], a0_1.x, a1_1.x, a0_1.y, a1_1.y,
-                                       w.z, w.w, sfa1, sfb1);
-                } else {
+                // Weight operands for the two k32 halves, shared by every activation tile.
+                uint32_t b00 = w.x, b01 = w.y, b10 = w.z, b11 = w.w;
+                if constexpr (!V7_LAYOUT) {
                     const bool lo = (t < 2u);
                     uint32_t s0 = lo ? w.z : w.x;
                     uint32_t s1 = lo ? w.w : w.y;
                     uint32_t r0 = __shfl_xor_sync(0xFFFFFFFFu, s0, 2);
                     uint32_t r1 = __shfl_xor_sync(0xFFFFFFFFu, s1, 2);
-                    mma_mxfp8_m16n8k32(c[i], a0_0.x, a1_0.x, a0_0.y, a1_0.y,
-                                       lo ? w.x : r0, lo ? w.y : r1, sfa0, sfb0);
-                    mma_mxfp8_m16n8k32(c[i], a0_1.x, a1_1.x, a0_1.y, a1_1.y,
-                                       lo ? r0 : w.z, lo ? r1 : w.w, sfa1, sfb1);
+                    b00 = lo ? w.x : r0;
+                    b01 = lo ? w.y : r1;
+                    b10 = lo ? r0 : w.z;
+                    b11 = lo ? r1 : w.w;
+                }
+#pragma unroll
+                for (int tt = 0; tt < TILES; tt++) {
+                    if constexpr (TILES > 1) load_a(tt);
+                    mma_mxfp8_m16n8k32(c[tt][i], a0_0[tt].x, a1_0[tt].x, a0_0[tt].y, a1_0[tt].y,
+                                       b00, b01, sfa0[tt], sfb0);
+                    mma_mxfp8_m16n8k32(c[tt][i], a0_1[tt].x, a1_1[tt].x, a0_1[tt].y, a1_1[tt].y,
+                                       b10, b11, sfa1[tt], sfb1);
                 }
             }
         }
@@ -271,15 +295,19 @@ void kimi_mxfp8_gemv_q4_kernel(
     // Store warp split-K partials to SMEM
     // m16n8k32 output C: d[0]=C[g][2t], d[1]=C[g][2t+1], d[2]=C[g+8][2t], d[3]=C[g+8][2t+1]
 #pragma unroll
-    for (int i = 0; i < MT; i++) {
-        uint32_t col_base = wi_n * 8u * MT + i * 8u + 2u * t;
-        if (live0) {
-            sm_red[wi_k][g][col_base]           = c[i][0];
-            sm_red[wi_k][g][col_base + 1u]      = c[i][1];
-        }
-        if (live1) {
-            sm_red[wi_k][g + 8u][col_base]      = c[i][2];
-            sm_red[wi_k][g + 8u][col_base + 1u] = c[i][3];
+    for (int tt = 0; tt < TILES; tt++) {
+#pragma unroll
+        for (int i = 0; i < MT; i++) {
+            uint32_t col_base = wi_n * 8u * MT + i * 8u + 2u * t;
+            uint32_t r0 = 16u * tt + g;
+            if (live0[tt]) {
+                sm_red[wi_k][r0][col_base]           = c[tt][i][0];
+                sm_red[wi_k][r0][col_base + 1u]      = c[tt][i][1];
+            }
+            if (live1[tt]) {
+                sm_red[wi_k][r0 + 8u][col_base]      = c[tt][i][2];
+                sm_red[wi_k][r0 + 8u][col_base + 1u] = c[tt][i][3];
+            }
         }
     }
     __syncthreads();
@@ -295,7 +323,7 @@ void kimi_mxfp8_gemv_q4_kernel(
             float sum = sm_red[0][r][lc];
 #pragma unroll
             for (int k = 1; k < WK; k++) sum += sm_red[k][r][lc];
-            dst[uint64_t(first + r) * N + col] = __float2bfloat16_rn(sum);
+            dst[uint64_t(r) * N + col] = __float2bfloat16_rn(sum);
         }
     }
 
@@ -344,14 +372,29 @@ static inline void launch_mxfp8_gemv_chunk(
     uint32_t total_n = sp.row0[num_segs];
     if (total_n == 0u) return;
     uint32_t grid = (total_n + ROWS_CTA - 1u) / ROWS_CTA;
-    if (!d_state && explicit_m > KIMI_MAX_DECODE_M) {
-        const dim3 tiles(grid, (explicit_m + KIMI_MAX_DECODE_M - 1u) / KIMI_MAX_DECODE_M);
-        kimi_mxfp8_gemv_q4_kernel<MT, WN, WK, KU, OCC, V7_LAYOUT, true><<<tiles, WN * WK * 32, 0, stream>>>(
+    // 17..64 rows: one CTA per weight tile carries all rows, so weights are read once.
+    // KU only sets the weight prefetch depth (K order is unchanged); 3-4 tiles use
+    // KU <= 2 so the extra accumulators fit without spills.
+    constexpr int KU_W = KU > 2 ? 2 : KU;
+    const uint32_t tiles = d_state ? 1u : (explicit_m + KIMI_MAX_DECODE_M - 1u) / KIMI_MAX_DECODE_M;
+    switch (tiles) {
+    case 2u:
+        kimi_mxfp8_gemv_q4_kernel<MT, WN, WK, KU, OCC, V7_LAYOUT, 2><<<grid, WN * WK * 32, 0, stream>>>(
             xq, xs, sp, K, nullptr, explicit_m, {});
         return;
+    case 3u:
+        kimi_mxfp8_gemv_q4_kernel<MT, WN, WK, KU_W, OCC, V7_LAYOUT, 3><<<grid, WN * WK * 32, 0, stream>>>(
+            xq, xs, sp, K, nullptr, explicit_m, {});
+        return;
+    case 4u:
+        kimi_mxfp8_gemv_q4_kernel<MT, WN, WK, KU_W, OCC, V7_LAYOUT, 4><<<grid, WN * WK * 32, 0, stream>>>(
+            xq, xs, sp, K, nullptr, explicit_m, {});
+        return;
+    default:
+        kimi_mxfp8_gemv_q4_kernel<MT, WN, WK, KU, OCC, V7_LAYOUT><<<grid, WN * WK * 32, 0, stream>>>(
+            xq, xs, sp, K, d_state, explicit_m, rh);
+        return;
     }
-    kimi_mxfp8_gemv_q4_kernel<MT, WN, WK, KU, OCC, V7_LAYOUT><<<grid, WN * WK * 32, 0, stream>>>(
-        xq, xs, sp, K, d_state, explicit_m, rh);
 }
 
 void launch_mxfp8_gemv_multi(

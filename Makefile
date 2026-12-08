@@ -122,6 +122,9 @@ build/test_v5_prefill: bench/test_v5_prefill.cu $(LIB_OBJS) $(ALL_LIBS) | build
 build/test_v8_batch: bench/test_v8_batch.cu $(LIB_OBJS) $(ALL_LIBS) | build
 	$(NVCC) $(NVCCFLAGS) bench/test_v8_batch.cu $(LIB_OBJS) $(ALL_LIBS) $(LDFLAGS) -o $@
 
+build/test_wide_single_read: bench/test_wide_single_read.cu $(LIB_OBJS) $(ALL_LIBS) | build
+	$(NVCC) $(NVCCFLAGS) bench/test_wide_single_read.cu $(LIB_OBJS) $(ALL_LIBS) $(LDFLAGS) -o $@
+
 build/test_gumbel_golden: bench/test_gumbel_golden.cu src/kernels_extra_dspark.o | build
 	$(NVCC) $(NVCCFLAGS) bench/test_gumbel_golden.cu src/kernels_extra_dspark.o $(LDFLAGS) -o $@
 
@@ -138,7 +141,7 @@ CHECK_CMD = python3 scripts/check_invariants.py \
 	$(if $(KIMI_NO_DRAFT_URL),--no-draft-url "$(KIMI_NO_DRAFT_URL)",) \
 	$(CHECK_FLAGS)
 
-test-unit-build: build/test_gumbel_golden
+test-unit-build: build/test_gumbel_golden build/test_wide_single_read
 	$(MAKE) -C comm_v5 CUDA_HOME="$(CUDA_HOME)" check-c17
 	$(MAKE) -C spec_boost_v7 CUDA_HOME="$(CUDA_HOME)" NVCC="$(NVCC)" test_spec_boost_v7 test_wide_copy
 	$(MAKE) -C sched_v7 CUDA_HOME="$(CUDA_HOME)" NVCC="$(NVCC)" CUDA_INC="$(CUDA_INC)" CUDA_LIB="$(CUDA_LIB)" test_sched_v7
@@ -168,6 +171,7 @@ test-unit: test-unit-build
 		fi; \
 	}; \
 	run_step "build/test_gumbel_golden" ./build/test_gumbel_golden; \
+	run_step "build/test_wide_single_read" ./build/test_wide_single_read; \
 	run_step "spec_boost_v7/test_wide_copy" ./spec_boost_v7/test_wide_copy; \
 	run_step "spec_boost_v7/test_spec_boost_v7" env KIMI_DSPARK_DIR="$(DRAFT_DIR)" ./spec_boost_v7/test_spec_boost_v7; \
 	run_step "sched_v7/test_sched_v7" ./sched_v7/test_sched_v7; \

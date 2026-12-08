@@ -26,6 +26,10 @@ All notable milestones for `kimi-fast` are recorded here. Component measurements
 
 ---
 
+## Unreleased
+
+- **Wide verification reads each weight once per layer (`src/kernels_dense_fp8.cu`, `src/kernels_moe_trellis.cu`, `src/engine_batch.cu`):** at 17 to 64 rows the dense MXFP8 GEMV, routed MoE, shared expert MLP and LM head no longer run once per 16-row tile. Dense and LM-head weight streams per layer drop from 2/3/4 at B=32/48/64 to 1, and shared expert streams from 4/6/8 to 1. A routed expert streams once per 8 picking rows of the whole step instead of once per tile it appears in. Outputs are bit-identical to the tiled path (`build/test_wide_single_read`). The B <= 16 kernels compile to the same SASS as before. Wide steps add about 27 MiB of batch-arena scratch.
+
 ## v1.1.0 (2026-12-08)
 
 Major long-context prefill, prefix-cache, sharded decode, and continuous-batching release (`124fe2c`, 100% compiled defaults, 100% lossless exact BF16 KV, `0` build warnings, `0 B` register spills across `349/349` `sm_121a` kernels):

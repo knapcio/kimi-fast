@@ -1697,6 +1697,8 @@ void launch_c1_commit_staged_kv_to_sched(
         start_pos, count, num_mla_layers, world_size, rank, max_local_pages, mla_slab, dsa_slab);
 }
 
+static_assert(BatchExecArena::MAX_B <= KIMI_MOE_WIDE_ROWS, "wide MoE scratch must cover every batch row");
+
 bool BatchExecArena::alloc(uint32_t ws_ranks, uint32_t n_mla, uint32_t max_seq_pages,
                            bool alloc_moe_sc_eager, void* storage, size_t capacity, cudaStream_t stream) {
     if (initialized) return true;
@@ -1756,6 +1758,11 @@ bool BatchExecArena::alloc(uint32_t ws_ranks, uint32_t n_mla, uint32_t max_seq_p
     add(M * KIMI_ROUTED_HIDDEN * 4ull); add(M * KIMI_HIDDEN * 4ull);
     add(M * KIMI_MOE_SHARED_COLS * 4ull); add(M * KIMI_MOE_SHARED_COLS * 4ull);
     add(M * KIMI_ROUTED_HIDDEN); add(M * (KIMI_ROUTED_HIDDEN / 32u));
+    add(KIMI_MOE_WIDE_MAX_GROUPS * sizeof(ActiveExpertGroup)); add(16ull);
+    add(KIMI_MOE_WIDE_MAX_GROUPS * 4ull * 512ull * 4ull);
+    add(M * KIMI_TOP_K * KIMI_ROUTED_HIDDEN * 4ull);
+    add(KIMI_SHARED_WIDE_PART_FLOATS * 4ull); add(KIMI_SHARED_WIDE_BTAB_WORDS * 4ull);
+    add(M * MAX_LOCAL_VOCAB * 2ull);
     add(M * 4ull);
     add(uint64_t(max_lpt_pages) * 4ull);
     add(uint64_t(max_lpt_pages) * 4ull);
@@ -1868,6 +1875,13 @@ bool BatchExecArena::alloc(uint32_t ws_ranks, uint32_t n_mla, uint32_t max_seq_p
     ms_ar_f32  = static_cast<float*>(bump(M * KIMI_MOE_SHARED_COLS * 4ull));
     routed_fp8 = static_cast<uint8_t*>(bump(M * KIMI_ROUTED_HIDDEN));
     routed_sc  = static_cast<uint8_t*>(bump(M * (KIMI_ROUTED_HIDDEN / 32u)));
+    wide_groups     = static_cast<ActiveExpertGroup*>(bump(KIMI_MOE_WIDE_MAX_GROUPS * sizeof(ActiveExpertGroup)));
+    wide_num_groups = static_cast<uint32_t*>(bump(16ull));
+    wide_btab       = static_cast<uint32_t*>(bump(KIMI_MOE_WIDE_MAX_GROUPS * 4ull * 512ull * 4ull));
+    wide_partials   = static_cast<float*>(bump(M * KIMI_TOP_K * KIMI_ROUTED_HIDDEN * 4ull));
+    wide_sh_part    = static_cast<float*>(bump(KIMI_SHARED_WIDE_PART_FLOATS * 4ull));
+    wide_sh_btab    = static_cast<uint32_t*>(bump(KIMI_SHARED_WIDE_BTAB_WORDS * 4ull));
+    wide_logits     = static_cast<__nv_bfloat16*>(bump(M * MAX_LOCAL_VOCAB * 2ull));
     d_toks     = static_cast<uint32_t*>(bump(M * 4ull));
     d_lpt      = static_cast<uint32_t*>(bump(uint64_t(max_lpt_pages) * 4ull));
     d_owned    = static_cast<uint32_t*>(bump(uint64_t(max_lpt_pages) * 4ull));
@@ -3936,7 +3950,7 @@ struct BatchStep {
     bool record_batched_step_body(bool in_graph, uint32_t eff_keys_arg, uint32_t blks_arg,
                                   uint32_t max_own_bkt_arg, bool do_greedy_tail);
 
-    bool sample_stochastic(uint32_t off, uint32_t count, uint32_t* dst) const {
+    bool sample_stochastic(uint32_t off, uint32_t count, uint32_t* dst, const __nv_bfloat16* logits) const {
         if (!engine.wait_h2d_pinned()) return false;
         for (uint32_t i = 0u; i < count; i++) engine.h_pinned_abs_pos[i] = sample_abs_pos[off + i];
         if (cudaMemcpyAsync(engine.d_abs_pos, engine.h_pinned_abs_pos, uint64_t(count) * sizeof(uint64_t),
@@ -3947,7 +3961,7 @@ struct BatchStep {
         for (uint32_t i = 0u; i < count; i++) {
             const auto& m = engine.batch_seqs[batch.seqs[sample_seq_idx[off + i]].seq_id];
             KimiLmHeadCertStatus gst = kimi_lmhead_sharded_gumbel_argmax_f64(
-                reinterpret_cast<const uint16_t*>(engine.logits_local + uint64_t(i) * engine.vocab_count),
+                reinterpret_cast<const uint16_t*>(logits + uint64_t(i) * engine.vocab_count),
                 1u, engine.vocab_count, engine.vocab_offset, m.temp, m.seed,
                 engine.d_abs_pos + i, engine.d_gumbel_pairs_f64 + i, st);
             if (gst != KIMI_LMHEAD_CERT_OK) return false;
@@ -4064,7 +4078,7 @@ struct BatchStep {
                 return fail_fast_closed(KIMI_BATCH_ERR_CUDA, "record_batched_step_body");
             }
             if (n_sample > 0u && engine.w_lm_head && engine.final_norm && !all_sample_greedy && n_sample <= KIMI_MAX_DECODE_M) {
-                if (!sample_stochastic(0, n_sample, engine.h_pinned_tokens)) return fail_fast_closed(KIMI_BATCH_ERR_CUDA);
+                if (!sample_stochastic(0, n_sample, engine.h_pinned_tokens, engine.logits_local)) return fail_fast_closed(KIMI_BATCH_ERR_CUDA);
             }
         }
 
@@ -4798,16 +4812,45 @@ struct BatchStep::Recorder {
         return true;
     }
 
+    // 17..64 verify rows. Every row's top-16 picks are grouped once, so an active expert
+    // streams its weights once per 8 picking rows of the whole step instead of once per
+    // 16-row tile. Groups of one expert are adjacent and run side by side.
+    // Partials are [row, slot, 3584] over global rows and are folded in the same order
+    // as the 16-row path. The routed all-reduce still runs per 16 rows because one
+    // decode comm slot holds 16 rows; it moves activations only.
+    void record_routed_wide(const LoadedLayer& L, bool fuse_routed) {
+        const uint32_t max_g = B_grid * KIMI_TOP_K;
+        const uint8_t* blobs = static_cast<const uint8_t*>(L.moe_tp6_buf.ptr);
+        launch_moe_group_dispatch_wide(ba.topk_ids, ba.topk_gates, ba.wide_groups, ba.wide_num_groups, B_grid, st);
+        launch_moe_tp6_k1p5_fc1_fused(ba.down_lat, blobs, ba.wide_groups, ba.wide_num_groups, max_g, ba.wide_btab, st);
+        launch_moe_tp6_k1p5_down_quadob(ba.wide_btab, blobs, ba.wide_groups, ba.wide_num_groups, max_g,
+            ba.moe_f32, st, ba.wide_partials, nullptr, B_grid, ba.topk_ids, fuse_routed);
+        if (!fuse_routed) return;
+        for (uint32_t off = 0; off < B_grid; off += KIMI_MAX_DECODE_M) {
+            kimi_comm_v5_ar_f32_routed_norm_quant_fused(&engine.comm_mem,
+                ba.wide_partials + uint64_t(off) * KIMI_TOP_K * KIMI_ROUTED_HIDDEN, ba.topk_ids + off * KIMI_TOP_K,
+                L.routed_norm, ba.routed_fp8 + off * KIMI_ROUTED_HIDDEN, ba.routed_sc + off * (KIMI_ROUTED_HIDDEN / 32u),
+                std::min(KIMI_MAX_DECODE_M, B_grid - off), nullptr, COMM_V5_SLOT_MOE_SHARED_AR, nullptr, 0u, st);
+        }
+    }
+
     bool record_moe_experts(const LoadedLayer& L, uint32_t l, __nv_bfloat16* prefix_ptr) {
         const bool shared_overlap = (step.use_decode_gemv || step.batch.tree_log_decode) && engine.rdma_enabled && engine.tp6_sharded_moe_dense &&
             engine.cfg.world_size == 6u && engine.comm_mem.loopback_mode == 0u &&
             L.shared_gate_k2;
         const bool fuse_routed = shared_overlap && L.moe_tp6_buf.ptr && engine.moe_partials;
+        const bool wide = step.batch.tree_log_decode && B_grid > KIMI_MAX_DECODE_M;
         if (cudaEventRecord(engine.ev_split, st) != cudaSuccess ||
             cudaStreamWaitEvent(engine.stream_side, engine.ev_split, 0) != cudaSuccess) {
             return fail_body("sh_ev_split", l, int32_t(KIMI_BATCH_ERR_CUDA));
         }
-        if (L.shared_gate_k2) {
+        if (L.shared_gate_k2 && wide) {
+            if (!launch_shared_k2_mlp_wide(ba.norm_bf16, L.shared_gate_k2, L.shared_up_k2, L.shared_down_k2,
+                                           L.shared_scales, ba.wide_sh_btab, ba.wide_sh_part, ba.shared_f32,
+                                           B_grid, engine.stream_side)) {
+                return fail_body("shared_k2_wide", l, int32_t(KIMI_BATCH_ERR_CUDA));
+            }
+        } else if (L.shared_gate_k2) {
             for (uint32_t r0 = 0u; r0 < B_grid; r0 += 16u) {
                 uint32_t rm = std::min<uint32_t>(16u, B_grid - r0);
                 launch_shared_k2_mlp(ba.norm_bf16 + uint64_t(r0) * KIMI_HIDDEN,
@@ -4830,7 +4873,9 @@ struct BatchStep::Recorder {
 
         bool moe_pf_ok = true;
         if (L.moe_tp6_buf.ptr) {
-            if (step.use_decode_gemv || step.batch.tree_log_decode) {
+            if (wide) {
+                record_routed_wide(L, fuse_routed);
+            } else if (step.use_decode_gemv || step.batch.tree_log_decode) {
                 // The prefill scatter accumulates fixed point. Verification uses
                 // the decode FP32 top-k fold, reusing the 16-row partials slab.
                 for (uint32_t off = 0; off < B_grid; off += KIMI_MAX_DECODE_M) {
@@ -5017,20 +5062,37 @@ struct BatchStep::Recorder {
         return true;
     }
 
-    void logits(const uint32_t* rows, uint32_t count) {
+    // Final residual norm of up to 16 sample rows (the gather banks hold 16 rows).
+    void final_norm(const uint32_t* rows, uint32_t count, __nv_bfloat16* nb, uint8_t* nq, uint8_t* ns) {
         batch_gather_sample_banks_kernel<<<dim3(count, bank_cnt + 1u), 256, 0, st>>>(
             ba.d_sample_src_banks, ba.d_sample_dst_banks, rows, bank_cnt + 1u, count, d_bs);
         AttnResPtrs ap_out{};
         ap_out.num_cands = bank_cnt + 1u;
         for (uint32_t b = 0u; b < ap_out.num_cands; b++) ap_out.cands[b] = engine.attn_bank[b];
         launch_attn_res_norm(ap_out, engine.out_res_norm, engine.out_res_proj, engine.final_norm,
-                             engine.norm_bf16, engine.norm_fp8, engine.norm_sc, d_bs, count, st);
+                             nb, nq, ns, d_bs, count, st);
+    }
+
+    void logits(const uint32_t* rows, uint32_t count) {
+        final_norm(rows, count, engine.norm_bf16, engine.norm_fp8, engine.norm_sc);
         Fp8Seg lm_seg = {engine.w_lm_head, engine.s_lm_head, engine.logits_local, engine.vocab_count};
         launch_mxfp8_gemv_multi(engine.norm_fp8, engine.norm_sc, &lm_seg, 1u, KIMI_HIDDEN, d_bs, count, nullptr, st);
     }
 
-    bool greedy(uint32_t count, uint32_t* dst) {
-        launch_vocab_local_argmax(engine.logits_local, engine.vocab_offset, engine.vocab_count,
+    // More than 16 sample rows: normalize them per 16-row tile into the (now idle)
+    // per-layer norm scratch, then run one LM-head GEMV so the head is read once.
+    void wide_logits() {
+        for (uint32_t off = 0; off < n_sample_grid; off += KIMI_MAX_DECODE_M) {
+            final_norm(ba.d_sample_rows + off, std::min(n_sample_grid - off, KIMI_MAX_DECODE_M),
+                       ba.norm_bf16 + uint64_t(off) * KIMI_HIDDEN, ba.norm_fp8 + uint64_t(off) * KIMI_HIDDEN,
+                       ba.norm_sc + uint64_t(off) * (KIMI_HIDDEN / 32u));
+        }
+        Fp8Seg lm_seg = {engine.w_lm_head, engine.s_lm_head, ba.wide_logits, engine.vocab_count};
+        launch_mxfp8_gemv_multi(ba.norm_fp8, ba.norm_sc, &lm_seg, 1u, KIMI_HIDDEN, nullptr, n_sample_grid, nullptr, st);
+    }
+
+    bool greedy(uint32_t count, uint32_t* dst, const __nv_bfloat16* lg) {
+        launch_vocab_local_argmax(lg, engine.vocab_offset, engine.vocab_count,
                                   engine.argmax_val, engine.argmax_id, d_bs, count, st);
         if (engine.rdma_enabled) {
             launch_comm_v5_argmax_allgather(engine.comm_mem, engine.argmax_val, engine.argmax_id, d_bs, count,
@@ -5045,13 +5107,15 @@ struct BatchStep::Recorder {
 
     bool record_samples() {
         bool wide = n_sample_grid > KIMI_MAX_DECODE_M;
+        if (wide) wide_logits();
         for (uint32_t off = 0; off < n_sample_grid; off += KIMI_MAX_DECODE_M) {
             uint32_t count = std::min(n_sample_grid - off, KIMI_MAX_DECODE_M);
-            logits(ba.d_sample_rows + off, count);
+            if (!wide) logits(ba.d_sample_rows + off, count);
+            const __nv_bfloat16* lg = wide ? ba.wide_logits + uint64_t(off) * engine.vocab_count : engine.logits_local;
             uint32_t* dst = wide ? step.staging->sampled + off : engine.h_pinned_tokens;
             if (do_greedy_tail) {
-                if (!greedy(count, dst)) return false;
-            } else if (wide && !step.sample_stochastic(off, count, dst)) return false;
+                if (!greedy(count, dst, lg)) return false;
+            } else if (wide && !step.sample_stochastic(off, count, dst, lg)) return false;
         }
         // Logprob streams each have one row. Re-gather just those target rows
         // after the tiled LM head so extraction sees one contiguous logits bank.
