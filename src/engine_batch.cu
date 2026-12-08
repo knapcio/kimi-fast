@@ -3352,7 +3352,9 @@ struct BatchStep {
         if (try_batch_spec && !copy_step) {
             const uint32_t pos_cap = engine.sharded_kv ? engine.max_context_tokens : engine.kv_cap;
 
-            const uint32_t c_cap = n_dec <= 1u ? 6u : n_dec == 2u ? 5u : n_dec <= 8u ? 4u : 3u;
+            // C=5..8 keeps two rows per stream (B <= 16, graphed decode path). On 6x Spark,
+            // C=8 measured 80.54 tok/s at B=16 against 71.03 tok/s at four rows per stream (B=32).
+            const uint32_t c_cap = n_dec <= 1u ? 6u : n_dec == 2u ? 5u : n_dec <= 4u ? 4u : n_dec <= 8u ? 2u : 3u;
             const uint32_t bseq_lim = std::min<uint32_t>(KimiEngine::batch_spec_max_bseq, c_cap);
             const uint32_t btot_lim = KimiEngine::batch_spec_max_rows;
 
@@ -4735,8 +4737,14 @@ struct BatchStep::Recorder {
             return;
         }
         if (step.batch.tree_log_decode && engine.rdma_enabled) {
-            for (uint32_t r = 0; r < B_grid; r += KIMI_MAX_DECODE_M) {
-                const uint32_t rows = std::min(KIMI_MAX_DECODE_M, B_grid - r);
+            // A decode slot holds 50 BF16 rows of 7168: one all-reduce up to B=50, two
+            // balanced ones above. Each element is still summed in rank order.
+            constexpr uint32_t slot_rows = COMM_V5_DECODE_SLOT_BYTES / (KIMI_HIDDEN * 2u);
+            static_assert(slot_rows >= KIMI_MAX_DECODE_M, "a BF16 decode slot must hold 16 hidden rows");
+            const uint32_t pieces    = (B_grid + slot_rows - 1u) / slot_rows;
+            const uint32_t step_rows = (B_grid + pieces - 1u) / pieces;
+            for (uint32_t r = 0; r < B_grid; r += step_rows) {
+                const uint32_t rows = std::min(step_rows, B_grid - r);
                 kimi_comm_v5_ar_bf16_fused_add_residual(&engine.comm_mem, ba.proj_out + r * KIMI_HIDDEN,
                     prefix_ptr + r * KIMI_HIDDEN, rows * KIMI_HIDDEN, KIMI_HIDDEN, nullptr,
                     slot, nullptr, 0u, st);
@@ -4788,20 +4796,15 @@ struct BatchStep::Recorder {
             if (cudaStreamWaitEvent(st, engine.ev_join, 0) != cudaSuccess) {
                 return fail_body("rtr_ev_join_wait", l, int32_t(KIMI_BATCH_ERR_CUDA));
             }
-            for (uint32_t r0 = 0u; r0 < B_grid; r0 += KIMI_MAX_DECODE_M) {
-                uint32_t rm = std::min<uint32_t>(KIMI_MAX_DECODE_M, B_grid - r0);
-                const void* pf = step.use_decode_gemv && r0 + rm == B_grid ? L.shared_gate_k2 : nullptr;
-                kimi_comm_v5_down_router_ag_fused_pf(
-                    &engine.comm_mem, &engine.dr_desc,
-                    ba.down_loc + uint64_t(r0) * L.down_count,
-                    reinterpret_cast<const CommV5RouterCand*>(ba.r_cands + uint64_t(r0) * KIMI_TOP_K),
-                    ba.down_lat + uint64_t(r0) * KIMI_ROUTED_HIDDEN,
-                    nullptr, nullptr,
-                    ba.topk_gates + uint64_t(r0) * KIMI_TOP_K,
-                    ba.topk_ids   + uint64_t(r0) * KIMI_TOP_K,
-                    rm, COMM_V5_SLOT_DOWN_ROUTER_AG, pf,
-                    pf ? std::min<uint32_t>(DECODE_L2_PREFETCH_BYTES, KIMI_BATCH_SH_K2_PREFETCH_BYTES) : 0u, st);
-            }
+            // One all-gather for every row: a row is ~1.4 KB, so 64 rows use ~90 KB of the
+            // 704 KiB slot. Rows are unpacked and merged independently, as in 16-row pieces.
+            const void* pf = step.use_decode_gemv ? L.shared_gate_k2 : nullptr;
+            kimi_comm_v5_down_router_ag_fused_pf(
+                &engine.comm_mem, &engine.dr_desc, ba.down_loc,
+                reinterpret_cast<const CommV5RouterCand*>(ba.r_cands), ba.down_lat,
+                nullptr, nullptr, ba.topk_gates, ba.topk_ids,
+                B_grid, COMM_V5_SLOT_DOWN_ROUTER_AG, pf,
+                pf ? std::min<uint32_t>(DECODE_L2_PREFETCH_BYTES, KIMI_BATCH_SH_K2_PREFETCH_BYTES) : 0u, st);
         } else {
             launch_router_bf16_topk16(ba.norm_bf16, L.w_router, L.router_bias,
                                       ba.topk_ids, ba.topk_gates, ba.r_scr, d_bs, B_grid, st);
@@ -4933,10 +4936,10 @@ struct BatchStep::Recorder {
             // The side stream produces ms_in_f32. The routed reduction and up projection use separate buffers.
             if (cudaStreamWaitEvent(st, engine.ev_join, 0) != cudaSuccess)
                 return fail_body("sh_ev_join_wait", l, KIMI_BATCH_ERR_CUDA);
-            for (uint32_t off = 0; off < B_grid; off += KIMI_MAX_DECODE_M)
-                launch_comm_v5_up_allgather_add_residual_f32_pf(engine.comm_mem, ba.up_loc + off * L.up_count,
-                    L.up_count, ba.ms_in_f32 + off * L.up_count, prefix_ptr + off * KIMI_HIDDEN, d_bs,
-                    std::min(B_grid - off, KIMI_MAX_DECODE_M), COMM_V5_SLOT_UP_AG, st, 4, pf_next, pf_next_bytes);
+            // One all-gather for every row (2,432 B per row, up to 256 rows per slot). Each
+            // output element is the same owner-side sum as in 16-row pieces.
+            launch_comm_v5_up_allgather_add_residual_f32_pf(engine.comm_mem, ba.up_loc, L.up_count, ba.ms_in_f32,
+                prefix_ptr, d_bs, B_grid, COMM_V5_SLOT_UP_AG, st, 4, pf_next, pf_next_bytes);
             return true;
         }
         launch_pack_moe_shared_f32(ba.moe_f32, L.shared_gate_k2 ? ba.shared_f32 : nullptr,

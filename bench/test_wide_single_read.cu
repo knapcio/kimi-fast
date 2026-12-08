@@ -4,7 +4,9 @@
 //   1. Dense MXFP8 GEMV (all three dispatch shapes, both weight layouts):
 //      launch_mxfp8_gemv_multi(explicit_m = M) vs one launch per 16-row tile.
 //   2. Routed MoE: launch_moe_group_dispatch_wide + FC1 + down over all M rows vs the
-//      16-row group dispatch per tile. Compares per-(row, slot) partials and the folded sum.
+//      16-row group dispatch per tile. Compares per-(row, slot) partials and the folded sum,
+//      for random picks from a 48-expert pool and for one expert forced onto 9..64 rows
+//      (several 8-row groups of the same expert in one step).
 //   3. Shared trellis_k2 MLP: launch_shared_k2_mlp_wide vs launch_shared_k2_mlp per tile.
 //
 // Every comparison is bitwise (memcmp). Also prints how many expert weight streams the
@@ -19,6 +21,7 @@
 #include <initializer_list>
 #include <numeric>
 #include <random>
+#include <string>
 #include <vector>
 
 using namespace kimi;
@@ -132,54 +135,65 @@ void test_dense(uint32_t K, std::vector<uint32_t> seg_n, bool v7, const char* la
 // ---------------------------------------------------------------------------
 // Expert blobs: random trellis codes and positive F16 scales. Picks come from a small
 // expert pool so many experts are shared across rows (and across 16-row tiles).
-void test_moe() {
-    constexpr uint32_t POOL = 48u;
-    const uint32_t M = KIMI_MOE_WIDE_ROWS;
-    const size_t blob_bytes = size_t(POOL) * KIMI_EXPERT_STRIDE_BYTES;
-    std::vector<uint8_t> blob(blob_bytes);
-    for (auto& b : blob) b = static_cast<uint8_t>(rng());
-    for (uint32_t e = 0; e < POOL; e++) {
-        auto sc = rand_half((KIMI_EXPERT_STRIDE_BYTES - 3u * KIMI_EXPERT_CODES_BYTES) / 2u, 0.25f, 1.0f);
-        std::memcpy(blob.data() + size_t(e) * KIMI_EXPERT_STRIDE_BYTES + 3u * KIMI_EXPERT_CODES_BYTES,
-                    sc.data(), sc.size() * sizeof(__half));
-    }
-    uint8_t* blobs = dalloc<uint8_t>(blob_bytes);
-    upload(blobs, blob);
+constexpr uint32_t kPool = 48u;
 
-    __nv_bfloat16* x = dalloc<__nv_bfloat16>(size_t(M) * KIMI_ROUTED_HIDDEN);
-    upload(x, rand_bf16(size_t(M) * KIMI_ROUTED_HIDDEN));
-    std::vector<uint32_t> ids(size_t(M) * KIMI_TOP_K);
-    std::vector<float> gates(size_t(M) * KIMI_TOP_K);
-    std::uniform_real_distribution<float> ug(0.01f, 0.2f);
-    for (uint32_t r = 0; r < M; r++) {
-        std::vector<uint32_t> pool(POOL);
-        std::iota(pool.begin(), pool.end(), 0u);
-        std::shuffle(pool.begin(), pool.end(), rng);
-        for (uint32_t k = 0; k < KIMI_TOP_K; k++) {
-            ids[size_t(r) * KIMI_TOP_K + k]   = pool[k];
-            gates[size_t(r) * KIMI_TOP_K + k] = ug(rng);
+struct MoeRig {
+    uint8_t* blobs = nullptr;
+    __nv_bfloat16* x = nullptr;
+    uint32_t* d_ids = nullptr;
+    float* d_gates = nullptr;
+    ActiveExpertGroup* groups16 = nullptr;
+    uint32_t* ng16 = nullptr;
+    uint32_t* btab16 = nullptr;
+    float* part16 = nullptr;
+    ActiveExpertGroup* groupsw = nullptr;
+    uint32_t* ngw = nullptr;
+    uint32_t* btabw = nullptr;
+    float* part_ref = nullptr;
+    float* partw = nullptr;
+    float* out_ref = nullptr;
+    float* outw = nullptr;
+
+    MoeRig() {
+        const uint32_t M = KIMI_MOE_WIDE_ROWS;
+        const size_t blob_bytes = size_t(kPool) * KIMI_EXPERT_STRIDE_BYTES;
+        std::vector<uint8_t> blob(blob_bytes);
+        for (auto& b : blob) b = static_cast<uint8_t>(rng());
+        for (uint32_t e = 0; e < kPool; e++) {
+            auto sc = rand_half((KIMI_EXPERT_STRIDE_BYTES - 3u * KIMI_EXPERT_CODES_BYTES) / 2u, 0.25f, 1.0f);
+            std::memcpy(blob.data() + size_t(e) * KIMI_EXPERT_STRIDE_BYTES + 3u * KIMI_EXPERT_CODES_BYTES,
+                        sc.data(), sc.size() * sizeof(__half));
         }
+        blobs = dalloc<uint8_t>(blob_bytes);
+        upload(blobs, blob);
+        x = dalloc<__nv_bfloat16>(size_t(M) * KIMI_ROUTED_HIDDEN);
+        upload(x, rand_bf16(size_t(M) * KIMI_ROUTED_HIDDEN));
+        d_ids    = dalloc<uint32_t>(size_t(M) * KIMI_TOP_K);
+        d_gates  = dalloc<float>(size_t(M) * KIMI_TOP_K);
+        groups16 = dalloc<ActiveExpertGroup>(256);
+        ng16     = dalloc<uint32_t>(1);
+        btab16   = dalloc<uint32_t>(256ull * 2048ull);
+        part16   = dalloc<float>(16ull * KIMI_TOP_K * KIMI_ROUTED_HIDDEN);
+        groupsw  = dalloc<ActiveExpertGroup>(KIMI_MOE_WIDE_MAX_GROUPS);
+        ngw      = dalloc<uint32_t>(1);
+        btabw    = dalloc<uint32_t>(size_t(KIMI_MOE_WIDE_MAX_GROUPS) * 2048ull);
+        const size_t part_n = size_t(M) * KIMI_TOP_K * KIMI_ROUTED_HIDDEN;
+        part_ref = dalloc<float>(part_n);
+        partw    = dalloc<float>(part_n);
+        out_ref  = dalloc<float>(size_t(M) * KIMI_ROUTED_HIDDEN);
+        outw     = dalloc<float>(size_t(M) * KIMI_ROUTED_HIDDEN);
     }
-    uint32_t* d_ids = dalloc<uint32_t>(ids.size());
-    float* d_gates  = dalloc<float>(gates.size());
-    upload(d_ids, ids);
-    upload(d_gates, gates);
+    ~MoeRig() {
+        for (void* p : std::initializer_list<void*>{blobs, x, d_ids, d_gates, groups16, ng16, btab16, part16,
+                                                    groupsw, ngw, btabw, part_ref, partw, out_ref, outw})
+            cudaFree(p);
+    }
 
-    ActiveExpertGroup* groups16 = dalloc<ActiveExpertGroup>(256);
-    uint32_t* ng16  = dalloc<uint32_t>(1);
-    uint32_t* btab16 = dalloc<uint32_t>(256ull * 2048ull);
-    float* part16   = dalloc<float>(16ull * KIMI_TOP_K * KIMI_ROUTED_HIDDEN);
-    ActiveExpertGroup* groupsw = dalloc<ActiveExpertGroup>(KIMI_MOE_WIDE_MAX_GROUPS);
-    uint32_t* ngw  = dalloc<uint32_t>(1);
-    uint32_t* btabw = dalloc<uint32_t>(size_t(KIMI_MOE_WIDE_MAX_GROUPS) * 2048ull);
-    const size_t part_n = size_t(M) * KIMI_TOP_K * KIMI_ROUTED_HIDDEN;
-    float* part_ref = dalloc<float>(part_n);
-    float* partw    = dalloc<float>(part_n);
-    float* out_ref  = dalloc<float>(size_t(M) * KIMI_ROUTED_HIDDEN);
-    float* outw     = dalloc<float>(size_t(M) * KIMI_ROUTED_HIDDEN);
-
-    bool ok = true;
-    for (uint32_t m : kRows) {
+    // Uploads the picks, runs the 16-row tiles and the wide grouping over the first m rows,
+    // and compares partials and folded sums bit for bit.
+    bool run(const std::vector<uint32_t>& ids, const std::vector<float>& gates, uint32_t m, const char* label) {
+        upload(d_ids, ids);
+        upload(d_gates, gates);
         uint32_t tile_groups = 0u;
         for (uint32_t off = 0; off < m; off += KIMI_MAX_DECODE_M) {
             const uint32_t mt = std::min(KIMI_MAX_DECODE_M, m - off);
@@ -203,14 +217,75 @@ void test_moe() {
         CK(cudaDeviceSynchronize());
         uint32_t ng_wide = 0u;
         CK(cudaMemcpy(&ng_wide, ngw, 4u, cudaMemcpyDeviceToHost));
-        ok = same(part_ref, partw, size_t(m) * KIMI_TOP_K * KIMI_ROUTED_HIDDEN * 4u, "moe partials", m) && ok;
-        ok = same(out_ref, outw, size_t(m) * KIMI_ROUTED_HIDDEN * 4u, "moe folded sum", m) && ok;
-        std::printf("    M=%2u expert groups: per-tile %u -> wide %u\n", m, tile_groups, ng_wide);
+        const std::string what(label);
+        bool ok = same(part_ref, partw, size_t(m) * KIMI_TOP_K * KIMI_ROUTED_HIDDEN * 4u,
+                       (what + " partials").c_str(), m);
+        ok = same(out_ref, outw, size_t(m) * KIMI_ROUTED_HIDDEN * 4u, (what + " folded sum").c_str(), m) && ok;
+        std::vector<uint8_t> seen(kPool, 0u);
+        for (size_t i = 0; i < size_t(m) * KIMI_TOP_K; i++) seen[ids[i]] = 1u;
+        const uint32_t distinct = uint32_t(std::count(seen.begin(), seen.end(), uint8_t(1u)));
+        std::printf("    %s M=%2u expert groups: per-tile %u -> wide %u (%u distinct experts)\n",
+                    label, m, tile_groups, ng_wide, distinct);
+        return ok;
+    }
+};
+
+// Each row picks KIMI_TOP_K distinct pool experts in random slots with random gates.
+// Rows listed in hot_rows always include expert `hot`; the others never do.
+void make_picks(uint32_t m, uint32_t hot, const std::vector<uint32_t>& hot_rows,
+                std::vector<uint32_t>& ids, std::vector<float>& gates) {
+    std::uniform_real_distribution<float> ug(0.01f, 0.2f);
+    ids.assign(size_t(KIMI_MOE_WIDE_ROWS) * KIMI_TOP_K, 0u);
+    gates.assign(ids.size(), 0.0f);
+    std::vector<uint8_t> is_hot(m, 0u);
+    for (uint32_t r : hot_rows) is_hot[r] = 1u;
+    for (uint32_t r = 0; r < m; r++) {
+        std::vector<uint32_t> pool;
+        for (uint32_t e = 0; e < kPool; e++)
+            if (e != hot || hot >= kPool) pool.push_back(e);
+        std::shuffle(pool.begin(), pool.end(), rng);
+        if (is_hot[r]) pool[rng() % KIMI_TOP_K] = hot;
+        for (uint32_t k = 0; k < KIMI_TOP_K; k++) {
+            ids[size_t(r) * KIMI_TOP_K + k]   = pool[k];
+            gates[size_t(r) * KIMI_TOP_K + k] = ug(rng);
+        }
+    }
+}
+
+void test_moe() {
+    MoeRig rig;
+    std::vector<uint32_t> ids;
+    std::vector<float> gates;
+    bool ok = true;
+    for (uint32_t m : kRows) {
+        make_picks(m, kPool, {}, ids, gates);
+        ok = rig.run(ids, gates, m, "moe pool") && ok;
     }
     std::printf("  [%s] routed MoE wide grouping\n", ok ? "PASS" : "FAIL");
-    for (void* p : std::initializer_list<void*>{blobs, x, d_ids, d_gates, groups16, ng16, btab16, part16, groupsw,
-                                                ngw, btabw, part_ref, partw, out_ref, outw})
-        cudaFree(p);
+}
+
+// One expert picked by exactly `hot_n` rows (9..64), spread at random over the step, so it
+// needs ceil(hot_n / 8) groups in the wide table and appears in several 16-row tiles.
+void test_moe_hot() {
+    struct Case { uint32_t m, hot_n; };
+    const Case cases[] = {{17u, 9u},  {24u, 16u}, {24u, 24u}, {32u, 32u}, {48u, 24u},
+                          {64u, 9u},  {64u, 16u}, {64u, 24u}, {64u, 32u}, {64u, 64u}};
+    MoeRig rig;
+    std::vector<uint32_t> ids;
+    std::vector<float> gates;
+    bool ok = true;
+    for (const Case& c : cases) {
+        std::vector<uint32_t> rows(c.m);
+        std::iota(rows.begin(), rows.end(), 0u);
+        std::shuffle(rows.begin(), rows.end(), rng);
+        rows.resize(c.hot_n);
+        const uint32_t hot = rng() % kPool;
+        make_picks(c.m, hot, rows, ids, gates);
+        char label[48];
+        std::snprintf(label, sizeof(label), "moe hot%2u", c.hot_n);
+        ok = rig.run(ids, gates, c.m, label) && ok;
+    }
+    std::printf("  [%s] routed MoE, one expert on 9..64 rows\n", ok ? "PASS" : "FAIL");
 }
 
 // ---------------------------------------------------------------------------
@@ -268,6 +343,7 @@ int main() {
         test_dense(5632u, {KIMI_HIDDEN}, v7, "dense down");
     }
     test_moe();
+    test_moe_hot();
     test_shared();
     CK(cudaGetLastError());
     std::printf("=== %s (%d failure%s) ===\n", g_fail ? "FAIL" : "PASS", g_fail, g_fail == 1 ? "" : "s");
