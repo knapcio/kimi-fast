@@ -39,7 +39,8 @@ public:
 
     // Finds longest suffix of tail[0..tail_len) present in SAM and extracts up to 2 branches.
     void query(const uint32_t* tail, uint32_t tail_len, float prior_scale,
-               SamQueryResult& out) const;
+               SamQueryResult& out, uint32_t* copy = nullptr, uint32_t capacity = 0,
+               uint32_t* copied = nullptr) const;
 
     uint32_t size() const { return static_cast<uint32_t>(history_.size()); }
     size_t   memory_bytes() const;

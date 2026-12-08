@@ -311,8 +311,8 @@ struct DSparkTreeCtx {
     // Lazy multi-sequence KV pool + batched 1-pass staging (0 B when unused)
     uint32_t       multi_num_slots = 0u;
     uint32_t       multi_kv_window = 0u;
-    uint32_t       multi_slot_kv_min[DSPARK_MULTI_MAX_SLOTS]    = {};
-    uint32_t       multi_slot_valid_end[DSPARK_MULTI_MAX_SLOTS] = {};
+    uint32_t       multi_slot_kv_min[DSPARK_MULTI_KV_SLOTS]    = {};
+    uint32_t       multi_slot_valid_end[DSPARK_MULTI_KV_SLOTS] = {};
     __nv_bfloat16* d_slot_k_slab   = nullptr;  // [multi_num_slots, 5, multi_kv_window, local_kv_heads, 64]
     __nv_bfloat16* d_slot_v_slab   = nullptr;
     kimi::dspark::DSparkBatchMeta* d_batch_meta      = nullptr;
@@ -1147,7 +1147,7 @@ KimiFastStatus dspark_tree_init_multi_slots(
     DSparkTreeCtx* ctx, uint32_t num_slots, uint32_t slot_kv_window)
 {
     using namespace kimi::dspark;
-    if (!ctx || num_slots == 0u || num_slots > DSPARK_MULTI_MAX_SLOTS ||
+    if (!ctx || num_slots == 0u || num_slots > DSPARK_MULTI_KV_SLOTS ||
         slot_kv_window < 64u || slot_kv_window > DSPARK_SLIDING_WINDOW) {
         return KIMI_FAST_ERR_INVALID_ARG;
     }
@@ -1172,9 +1172,9 @@ KimiFastStatus dspark_tree_init_multi_slots(
         (cudaMalloc(reinterpret_cast<void**>(&ctx->d_slot_k_slab), slab_elems * sizeof(__nv_bfloat16)) == cudaSuccess) &&
         (cudaMalloc(reinterpret_cast<void**>(&ctx->d_slot_v_slab), slab_elems * sizeof(__nv_bfloat16)) == cudaSuccess) &&
         (cudaMalloc(reinterpret_cast<void**>(&ctx->d_batch_meta), sizeof(DSparkBatchMeta)) == cudaSuccess) &&
-        (cudaMalloc(reinterpret_cast<void**>(&ctx->d_batch_out_trees), size_t(num_slots) * sizeof(DSparkDraftTree)) == cudaSuccess) &&
+        (cudaMalloc(reinterpret_cast<void**>(&ctx->d_batch_out_trees), size_t(std::min(num_slots, DSPARK_MULTI_MAX_SLOTS)) * sizeof(DSparkDraftTree)) == cudaSuccess) &&
         (cudaMallocHost(reinterpret_cast<void**>(&ctx->h_batch_meta), sizeof(DSparkBatchMeta)) == cudaSuccess) &&
-        (cudaMallocHost(reinterpret_cast<void**>(&ctx->h_batch_out_trees), size_t(num_slots) * sizeof(DSparkDraftTree)) == cudaSuccess);
+        (cudaMallocHost(reinterpret_cast<void**>(&ctx->h_batch_out_trees), size_t(std::min(num_slots, DSPARK_MULTI_MAX_SLOTS)) * sizeof(DSparkDraftTree)) == cudaSuccess);
     if (!ok) {
         if (ctx->d_slot_k_slab)     { cudaFree(ctx->d_slot_k_slab);         ctx->d_slot_k_slab     = nullptr; }
         if (ctx->d_slot_v_slab)     { cudaFree(ctx->d_slot_v_slab);         ctx->d_slot_v_slab     = nullptr; }
@@ -1186,7 +1186,7 @@ KimiFastStatus dspark_tree_init_multi_slots(
     }
     ctx->multi_num_slots = num_slots;
     ctx->multi_kv_window = slot_kv_window;
-    for (uint32_t s = 0u; s < DSPARK_MULTI_MAX_SLOTS; s++) {
+    for (uint32_t s = 0u; s < DSPARK_MULTI_KV_SLOTS; s++) {
         ctx->multi_slot_kv_min[s]    = 0u;
         ctx->multi_slot_valid_end[s] = 0u;
     }
@@ -1194,7 +1194,7 @@ KimiFastStatus dspark_tree_init_multi_slots(
 }
 
 void dspark_tree_reset_slot(DSparkTreeCtx* ctx, uint32_t slot_id, uint32_t kv_min_pos) {
-    if (!ctx || slot_id >= DSPARK_MULTI_MAX_SLOTS) return;
+    if (!ctx || slot_id >= DSPARK_MULTI_KV_SLOTS) return;
     ctx->multi_slot_kv_min[slot_id]    = kv_min_pos;
     ctx->multi_slot_valid_end[slot_id] = kv_min_pos;
 }
@@ -1440,7 +1440,7 @@ static KimiFastStatus prepare_batch_drafts(
     bool projected, cudaStream_t stream)
 {
     using namespace kimi::dspark;
-    if (!reqs || num_reqs == 0u || num_reqs > ctx->multi_num_slots ||
+    if (!reqs || num_reqs == 0u || num_reqs > DSPARK_MULTI_MAX_SLOTS || num_reqs > ctx->multi_num_slots ||
         !ctx->d_slot_k_slab || !ctx->d_slot_v_slab || !ctx->d_batch_meta || !ctx->h_batch_meta) {
         return KIMI_FAST_ERR_INVALID_ARG;
     }

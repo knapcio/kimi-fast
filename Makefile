@@ -68,6 +68,8 @@ all: build/libkimi_fast.so build/bench_layer1 build/test_gumbel_golden
 build:
 	mkdir -p build
 
+src/engine_api.o src/engine_batch.o src/engine_decode.o src/engine_prefill.o: spec_boost_v7/copy_index.hpp src/engine_state.h
+
 $(DSPARK_LIB): dspark_tree/kimi_dspark_tree.h dspark_tree/dspark_kernels.cuh dspark_tree/dspark_kernels.cu dspark_tree/dspark_tree_builder.cpp include/kimi_fast.h include/kimi_loader.h
 	$(MAKE) -C dspark_tree CUDA_HOME="$(CUDA_HOME)" NVCC="$(NVCC)" libdspark_tree.a
 
@@ -138,7 +140,7 @@ CHECK_CMD = python3 scripts/check_invariants.py \
 
 test-unit-build: build/test_gumbel_golden
 	$(MAKE) -C comm_v5 CUDA_HOME="$(CUDA_HOME)" check-c17
-	$(MAKE) -C spec_boost_v7 CUDA_HOME="$(CUDA_HOME)" NVCC="$(NVCC)" test_spec_boost_v7
+	$(MAKE) -C spec_boost_v7 CUDA_HOME="$(CUDA_HOME)" NVCC="$(NVCC)" test_spec_boost_v7 test_wide_copy
 	$(MAKE) -C sched_v7 CUDA_HOME="$(CUDA_HOME)" NVCC="$(NVCC)" CUDA_INC="$(CUDA_INC)" CUDA_LIB="$(CUDA_LIB)" test_sched_v7
 	$(MAKE) -C nvme_cache_v8 test_nvme_cache
 	$(MAKE) -C ctx_v6 CUDA_HOME="$(CUDA_HOME)" NVCC="$(NVCC)" CUDA_LIB="$(CUDA_LIB)" test_ctx_v6
@@ -166,6 +168,7 @@ test-unit: test-unit-build
 		fi; \
 	}; \
 	run_step "build/test_gumbel_golden" ./build/test_gumbel_golden; \
+	run_step "spec_boost_v7/test_wide_copy" ./spec_boost_v7/test_wide_copy; \
 	run_step "spec_boost_v7/test_spec_boost_v7" env KIMI_DSPARK_DIR="$(DRAFT_DIR)" ./spec_boost_v7/test_spec_boost_v7; \
 	run_step "sched_v7/test_sched_v7" ./sched_v7/test_sched_v7; \
 	run_step "nvme_cache_v8/test_nvme_cache" ./nvme_cache_v8/test_nvme_cache; \

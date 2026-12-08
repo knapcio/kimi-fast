@@ -51,6 +51,7 @@ extern "C" {
 #define KIMI_MAX_BANK        8u
 #define KIMI_VOCAB           163840u
 #define KIMI_MAX_DECODE_M    16u
+#define KIMI_MAX_VERIFY_ROWS 64u  // Batched target rows, including anchors
 #define KIMI_RDMA_QUARTERS   4u     // 7168 / 4 = 1792 cols per quarter
 
 // Numeric hyperparameters (Kimi-K3.1-Pro exlr8-k1p5 specification)

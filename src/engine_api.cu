@@ -226,7 +226,13 @@ bool KimiEngine::alloc_activations_and_state(uint32_t max_ctx_tokens) {
     size_t log_one       = KIMI_KDA_LOG_LAYER_BYTES;         // 397 KiB compact tree log (vs 16 MiB!)
     size_t conv_one      = 3ull * 3ull * 2048ull * 2ull;     // 36 KiB
     size_t conv_tree_one = 16ull * conv_one;                 // 576 KiB
-    size_t total_st = uint64_t(n_kda) * (kda_one + log_one + conv_one + conv_tree_one + 4096ull) + (4ull << 20);
+    // The scheduler owns the committed roots after the C=1 mirror is flushed.
+    // Wide verify overlays that idle per-layer slab with update logs and raw Q/K/V.
+    const size_t legacy_stride = kda_one + log_one + conv_one + conv_tree_one;
+    const size_t wide_stride = SCHED_MAX_BATCH_ROWS * (log_one / KIMI_MAX_DECODE_M + conv_one / 3u);
+    const size_t layer_stride = std::max(legacy_stride, wide_stride);
+    wide_kda_extra_per_layer = layer_stride - legacy_stride;
+    size_t total_st = uint64_t(n_kda) * (layer_stride + 4096ull) + (4ull << 20);
     if (cudaMalloc(&state_dev_ptr, total_st) != cudaSuccess) return false;
     cudaMemset(state_dev_ptr, 0, total_st);
 
@@ -247,6 +253,7 @@ bool KimiEngine::alloc_activations_and_state(uint32_t max_ctx_tokens) {
         kda_tree_logs[i]  = static_cast<float*>(sbump(log_one));
         conv_hist[i]      = static_cast<__nv_bfloat16*>(sbump(conv_one));
         conv_tree_hist[i] = static_cast<__nv_bfloat16*>(sbump(conv_tree_one));
+        soff += layer_stride - legacy_stride;
     }
 
     // Allocate replicated ctx_v6 pools (world_size=1 -> flat contiguous d_mla_pages == mla_kv_cache!)
@@ -579,6 +586,11 @@ struct EngineInit {
             scfg.enable_bypass = eng->sam_bypass_enabled ? 1u : 0u;
             if (sam_grace_init(&scfg, &eng->sam_ctx) != KIMI_FAST_OK) {
                 eng->sam_ctx = nullptr;
+            } else if (cfg->world_size > 1u && !eng->debug_bcast_tree) {
+                // Every rank recomputes C=1 SAM bypass and fuse from its own context.
+                // Restrict them to the session SAM, which all ranks build from the
+                // same committed tokens, so they always pick the same path.
+                sam_grace_set_session_only(eng->sam_ctx, 1u);
             }
         }
         {
@@ -650,7 +662,7 @@ struct EngineInit {
                                              (576ull + KIMI_IDX_DIM) * 2ull;
                 uint64_t est_dsa_scr = 0ull;
                 if ((eng->sharded_kv || eng->max_concurrency > 1u) && eng->max_context_tokens > KIMI_IDX_KEEP) {
-                    uint32_t peak_rows = (eng->max_concurrency > 1u) ? kimi::BatchExecArena::MAX_B : CTX_V6_MAX_TREE_M;
+                    uint32_t peak_rows = CTX_V6_MAX_TREE_M;
                     uint32_t own_p = (eng->max_seq_pages + sc.world_size - 1u) / sc.world_size + 3u;
                     uint32_t peak_bkt = kimi::dsa_blks_bucket(own_p + 1u);
                     uint32_t peak_cap = std::max<uint32_t>(4096u, ((peak_bkt * SCHED_PAGE_TOKENS) + 1023u) & ~1023u);
@@ -663,11 +675,12 @@ struct EngineInit {
                     const uint32_t kvh = (cfg->world_size == 6u) ? 3u : DSPARK_KV_HEADS;
                     est_batch_spec = 2ull * DSPARK_MULTI_MAX_SLOTS * DSPARK_NUM_LAYERS *
                                      uint64_t(eng->batch_spec_window) * uint64_t(kvh) * DSPARK_HEAD_DIM * 2ull +
-                                     (5ull << 20);
+                                     uint64_t(DSPARK_NUM_TAPS) * KIMI_HIDDEN * sizeof(__nv_bfloat16) *
+                                     (SCHED_MAX_BATCH_ROWS + DSPARK_MULTI_KV_SLOTS * DSPARK_MULTI_MAX_TAPS_PER_SLOT);
                 }
                 const uint64_t est_batch   = ((eng->sharded_kv || eng->max_concurrency > 1u) ? (280ull << 20) : (150ull << 20)) +
                                              (128ull << 20) +
-                                             est_dsa_scr + est_batch_spec;
+                                             est_dsa_scr + est_batch_spec + sc.num_kda_layers * eng->wide_kda_extra_per_layer;
                 const uint64_t est_sched   = plan.mla_kv_slab_bytes + plan.dsa_kv_slab_bytes +
                                              plan.kda_slab_bytes + plan.arena_and_tables_bytes +
                                              uint64_t(plan.gpu_kv_pages_allocated) * plan.local_bounds_page_bytes;
@@ -729,7 +742,7 @@ struct EngineInit {
             const float dspark_2pass_c0 = 0.45f;
             uint32_t dspark_2pass_c0_bits = 0u;
             std::memcpy(&dspark_2pass_c0_bits, &dspark_2pass_c0, sizeof(uint32_t));
-            local_d.magic                 = kimi::KIMI_V8_DIGEST_MAGIC;  // "KIMIV812"
+            local_d.magic                 = kimi::KIMI_V8_DIGEST_MAGIC;  // "KIMIV813"
             local_d.world_size            = cfg->world_size;
             local_d.num_layers            = eng->num_layers;
             local_d.tp6_sharded_moe_dense = eng->tp6_sharded_moe_dense ? 1u : 0u;
@@ -851,10 +864,11 @@ struct EngineInit {
             // 0-ULP toggles preserve on-disk L2 NVMe cache. Retain bit 28 (absorbed sparse MLA),
             // sharded_kv bits 18..28 (SH_TMP_MLA_CAP), and sched_ready bits 12..14 (KDA inter48,
             // MoE pre-WHT FC1 and post-WHT Down) because they can alter arithmetic/state.
-            // Full unmasked local_d is checked across ranks in KIMIV812.
+            // Full unmasked local_d is checked across ranks in KIMIV813.
             kimi::StartupDigest fp_d = local_d;
             fp_d.magic          = kimi::KIMI_V8_NVME_FP_MAGIC;
             fp_d.use_prefill_v7 &= ~((1u << 26u) | (1u << 27u) | (1u << 29u) | (1u << 30u) | (1u << 31u));
+            fp_d.batch_spec_cfg = (fp_d.batch_spec_cfg & ~0xFF00u) | (KIMI_MAX_DECODE_M << 8u);
             fp_d.spec_dyn_m     &= 1u;
             fp_d.sharded_kv     &= (1u | (0x7FFu << 18u));
             fp_d.sched_ready    &= (1u | (1u << 12u) | (1u << 13u) | (1u << 14u));
@@ -1039,6 +1053,49 @@ struct CtrlCmd {
     uint32_t count;
     uint32_t start_pos;
 };
+
+// Rank zero owns the copy proposal. All ranks enter the same target path even
+// when only rank zero has a corpus match. The small no-copy packet stays fixed.
+bool broadcast_batch_step(kimi::KimiEngine& e, const uint32_t* ids, uint32_t count) {
+    struct {
+        CtrlCmd cmd;
+        uint32_t words[KIMI_BATCH_MAX_CONCURRENCY + 4u * KIMI_MAX_VERIFY_ROWS];
+    } packet;
+    packet.cmd = {CTRL_BATCH_STEP, 0, count, uint32_t(e.wide_results)};
+    std::copy_n(ids, count, packet.words);
+    size_t words = count;
+    if (e.wide_results) {
+        for (uint32_t i = 0; i < count; ++i) {
+            uint32_t rows = e.copy_rows(ids[i], KIMI_MAX_VERIFY_ROWS);
+            if (!rows) continue;
+            packet.cmd.seq_id |= 1u << i;
+            packet.words[words++] = rows;
+            std::copy_n(e.batch_seqs[ids[i]].copy_tokens, rows - 1, packet.words + words);
+            words += rows - 1;
+        }
+    }
+    return kimi_comm_v5_bcast_ctrl(e.comm, &packet, sizeof(CtrlCmd) + words * sizeof(uint32_t)) != 0;
+}
+
+bool receive_batch_step(kimi::KimiEngine& e, const CtrlCmd& cmd, uint32_t* ids) {
+    if (cmd.start_pos > 1 || (cmd.seq_id >> cmd.count) ||
+        ((cmd.start_pos || cmd.seq_id) && cmd.count > 4) || (cmd.seq_id && !cmd.start_pos)) return false;
+    if (!kimi_comm_v5_recv_ctrl(e.comm, ids, cmd.count * sizeof(uint32_t))) return false;
+    e.wide_results = cmd.start_pos != 0;
+    for (uint32_t i = 0; i < cmd.count && e.wide_results; ++i) {
+        if (ids[i] >= SCHED_MAX_SEQS) return false;
+        auto& m = e.batch_seqs[ids[i]];
+        m.copy_history_len = uint32_t(m.all_tokens.size());
+        m.copy_count = 0;
+        if (!(cmd.seq_id & (1u << i))) continue;
+        uint32_t rows;
+        if (!kimi_comm_v5_recv_ctrl(e.comm, &rows, sizeof(rows)) ||
+            rows <= KIMI_MAX_DECODE_M || rows > KIMI_MAX_VERIFY_ROWS ||
+            !kimi_comm_v5_recv_ctrl(e.comm, m.copy_tokens, (rows - 1u) * sizeof(uint32_t))) return false;
+        m.copy_count = rows;
+    }
+    return true;
+}
 
 struct CtrlBatchAcquireHdr {
     uint64_t seed;
@@ -2641,7 +2698,13 @@ struct C1DecodeStep {
             }
             if (eng->has_dspark_ctx()) {
                 eng->reset_dspark_ctx();
-                if (eng->dspark_ctx) dspark_tree_set_kv_min_pos(eng->dspark_ctx, m.prefill_pos);
+                if (eng->dspark_ctx) dspark_tree_set_kv_min_pos(eng->dspark_ctx,
+                    m.resume_c1 ? info.committed_pos : m.prefill_pos);
+                if (m.resume_c1) {
+                    eng->dspark_primed_seq_id = sid;
+                    eng->dspark_primed_kv_len = info.committed_pos;
+                    m.resume_c1 = false;
+                }
             }
             eng->session_tokens = m.all_tokens;
             eng->has_prev_draft_tree = false;
@@ -3502,6 +3565,85 @@ int32_t exec_batch_conc_pf_v7_chunk(
     return KIMI_BATCH_OK;
 }
 
+// Returns borrowed prefill activations once all work queued on them has
+// completed. Reports false if any completion status failed.
+bool release_borrowed_arena(kimi::KimiEngine* eng) {
+    if (!eng->batch_arena.borrowed) return true;
+    bool ok = eng->wait_pending_side_commit(eng->stream_main, true);
+    ok = cudaStreamSynchronize(eng->stream_main) == cudaSuccess && ok;
+    ok = cudaStreamSynchronize(eng->stream_side) == cudaSuccess && ok;
+    eng->invalidate_batch_decode_graphs();
+    eng->batch_arena.free();
+    eng->batch_arena_ptrs_bound = false;
+    return ok;
+}
+
+// Borrows idle prefill activations for one forward + commit. The tail of the
+// storage holds the DSA score scratch for a single tree.
+bool borrow_prefill_arena(kimi::KimiEngine* eng, uint32_t pos) {
+    auto& ba = eng->batch_arena;
+    void* storage = eng->pf_ws.dev_ptr;
+    size_t bytes = eng->pf_ws.arena_bytes;
+#ifdef KIMI_HAS_PREFILL_V7
+    if (eng->pf_v7_ws.arena_bytes > bytes) {
+        bytes = eng->pf_v7_ws.arena_bytes;
+        storage = eng->pf_v7_ws.dev_arena;
+    }
+#endif
+    const uint32_t pages = (pos + SCHED_PAGE_TOKENS - 1u) >> SCHED_PAGE_SHIFT;
+    const uint32_t cap = pos < KIMI_IDX_KEEP ? 0u :
+        std::max(4096u, kimi::dsa_blks_bucket(pages + 3u) * SCHED_PAGE_TOKENS);
+    const size_t plane = size_t(cap) * CTX_V6_MAX_TREE_M;
+    bytes &= ~size_t(255);
+    const size_t scratch = 3u * plane * sizeof(uint32_t);
+    const uint32_t max_pages = std::max(eng->max_seq_pages,
+        (eng->max_context_tokens + SCHED_PAGE_TOKENS - 1u) >> SCHED_PAGE_SHIFT);
+    if (!storage || bytes <= scratch || !ba.alloc(eng->cfg.world_size, uint32_t(eng->ctx_pools.size()),
+                                                  max_pages, false, storage, bytes - scratch, eng->stream_main))
+        return false;
+    if (cap) {
+        auto* p = reinterpret_cast<uint32_t*>(static_cast<uint8_t*>(storage) + bytes - scratch);
+        ba.dsa_scr_ptr = ba.dsa_scr_scores = reinterpret_cast<float*>(p);
+        ba.dsa_scr_pos = p + plane;
+        ba.dsa_scr_slots = p + 2 * plane;
+        ba.dsa_scr_rows = CTX_V6_MAX_TREE_M;
+        ba.dsa_scr_cap = cap;
+    }
+    return true;
+}
+
+// A single stream can reach its first wide copy without ever allocating a
+// batch arena. Every rank votes, warm or cold, so all ranks enter the same
+// collectives whether the copy runs or falls back to narrow decode.
+int32_t exec_isolated_copy(kimi::KimiEngine* eng, uint32_t sid, uint32_t pos, KimiBatchSeqResult* out) {
+    KimiBatchSeqResult local{};
+    KimiBatchSeqResult* res = out ? out : &local;
+    struct Unwind {
+        kimi::KimiEngine* eng;
+        bool armed = true;
+        ~Unwind() { if (armed) release_borrowed_arena(eng); }
+    } unwind{eng};
+    bool ready = eng->batch_arena.initialized || borrow_prefill_arena(eng, pos);
+    if (eng->has_ctrl) {
+        uint8_t mine = ready, all = 0;
+        if (!kimi_comm_v5_ctrl_allreduce_and_bytes(eng->comm, &mine, &all, 1)) return KIMI_BATCH_ERR_RDMA;
+        ready = all != 0;
+    }
+    if (!ready) {
+        // Fence the stream-ordered zeroing before prefill reclaims the storage.
+        int32_t rc = release_borrowed_arena(eng) ? KIMI_BATCH_OK : KIMI_BATCH_ERR_CUDA;
+        unwind.armed = false;
+        if (eng->has_ctrl) rc = eng->sync_ctrl_status(rc);
+        return rc == KIMI_BATCH_OK ? exec_batch_c1_fast_decode(eng, sid, out) : rc;
+    }
+    int32_t rc = eng->exec_batched_forward_v8(&sid, 1, res);
+    unwind.armed = false;
+    // An asynchronous commit failure must never surface as accepted tokens.
+    if (!release_borrowed_arena(eng) && rc == KIMI_BATCH_OK) rc = KIMI_BATCH_ERR_CUDA;
+    if (rc != KIMI_BATCH_OK) res->num_tokens = 0;
+    return rc;
+}
+
 int32_t exec_batch_step_local(
     kimi::KimiEngine* eng,
     const uint32_t* active_seqs, uint32_t n_active,
@@ -3530,7 +3672,9 @@ int32_t exec_batch_step_local(
         SchedSeqInfo info{};
         if (m.in_decode && sched_v7_seq_info(eng->sched, sid, &info) == SCHED_OK &&
             info.committed_pos + KIMI_MAX_DECODE_M < c1_cap) {
-            return exec_batch_c1_fast_decode(eng, sid, out_results ? &out_results[0] : nullptr);
+            if (eng->copy_rows(sid, SCHED_MAX_BATCH_ROWS))
+                return exec_isolated_copy(eng, sid, info.committed_pos, out_results);
+            return exec_batch_c1_fast_decode(eng, sid, out_results);
         }
     }
     // Time-sliced single-slot prefill_v7 chunking for concurrent C >= 2
@@ -3886,7 +4030,7 @@ KimiFastStatus kimi_fast_run_follower(KimiFastHandle* h) {
             uint32_t n_act = cmd.count;
             if (n_act == 0u || n_act > KIMI_BATCH_MAX_CONCURRENCY) return KIMI_FAST_ERR_INVALID_ARG;
             uint32_t sids[KIMI_BATCH_MAX_CONCURRENCY] = {};
-            if (kimi_comm_v5_recv_ctrl(eng->comm, sids, uint64_t(n_act) * sizeof(uint32_t)) == 0) {
+            if (!receive_batch_step(*eng, cmd, sids)) {
                 return KIMI_FAST_ERR_RDMA;
             }
             int32_t brc = exec_batch_step_local(eng, sids, n_act, nullptr);
@@ -4005,11 +4149,11 @@ int32_t kimi_fast_seq_acquire(
     }
 }
 
-int32_t kimi_fast_batch_step(
+int32_t kimi_fast_batch_step_wide(
     KimiFastHandle* h,
     const uint32_t* active_seqs,
     uint32_t n_active,
-    KimiBatchSeqResult* out_results)
+    KimiBatchSeqResult* out_results, uint32_t (*tail)[KIMI_BATCH_TAIL_TOKENS])
 {
     try {
     if (!h || !h->eng || !active_seqs || n_active == 0u || n_active > KIMI_BATCH_MAX_CONCURRENCY || !out_results) {
@@ -4028,19 +4172,19 @@ int32_t kimi_fast_batch_step(
         }
         seen_seq[sid] = 1u;
     }
-    if (eng->cfg.rank == 0u && eng->has_ctrl) {
-        struct {
-            CtrlCmd  cmd;
-            uint32_t sids[KIMI_BATCH_MAX_CONCURRENCY];
-        } pkt{};
-        pkt.cmd = CtrlCmd{CTRL_BATCH_STEP, 0u, n_active, 0u};
-        std::memcpy(pkt.sids, active_seqs, size_t(n_active) * sizeof(uint32_t));
-        const size_t pkt_bytes = sizeof(CtrlCmd) + size_t(n_active) * sizeof(uint32_t);
-        if (kimi_comm_v5_bcast_ctrl(eng->comm, &pkt, pkt_bytes) == 0) {
-            return KIMI_BATCH_ERR_RDMA;
+    eng->wide_results = tail && n_active <= 4u &&
+        std::all_of(active_seqs, active_seqs + n_active, [&](uint32_t sid) { return eng->batch_seqs[sid].in_decode; });
+    if (eng->cfg.rank == 0u && eng->has_ctrl && !broadcast_batch_step(*eng, active_seqs, n_active))
+        return KIMI_BATCH_ERR_RDMA;
+    int32_t rc = exec_batch_step_local(eng, active_seqs, n_active, out_results);
+    if (rc == KIMI_BATCH_OK && tail) {
+        for (uint32_t i = 0; i < n_active; ++i) {
+            uint32_t count = out_results[i].num_tokens;
+            if (count > KIMI_BATCH_MAX_STEP_TOKENS)
+                std::copy_n(eng->result_tail[active_seqs[i]], count - KIMI_BATCH_MAX_STEP_TOKENS, tail[i]);
         }
     }
-    return exec_batch_step_local(eng, active_seqs, n_active, out_results);
+    return rc;
     } catch (const std::bad_alloc&) {
         std::fprintf(stderr, "[kimi_fast] C++ std::bad_alloc in kimi_fast_batch_step\n");
         return KIMI_BATCH_ERR_OOM;
@@ -4051,6 +4195,10 @@ int32_t kimi_fast_batch_step(
         std::fprintf(stderr, "[kimi_fast] Unknown C++ exception in kimi_fast_batch_step\n");
         return KIMI_BATCH_ERR_CUDA;
     }
+}
+
+int32_t kimi_fast_batch_step(KimiFastHandle* h, const uint32_t* seqs, uint32_t count, KimiBatchSeqResult* results) {
+    return kimi_fast_batch_step_wide(h, seqs, count, results, nullptr);
 }
 
 int32_t kimi_fast_seq_release(KimiFastHandle* h, uint32_t seq_id) {

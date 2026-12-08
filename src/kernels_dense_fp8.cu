@@ -7,6 +7,7 @@
 #include "kimi_kernels.cuh"
 #include "kimi_ptx.cuh"
 #include "../comm_v5/comm_ptx_v5.cuh"
+#include <algorithm>
 #include <cstdio>
 #ifdef KIMI_HAS_PREFILL_V7
 #include "../prefill_v7/dense_mxfp8_v7.cuh"
@@ -83,7 +84,7 @@ struct SegPack {
     uint32_t num;
 };
 
-template <int MT, int WN, int WK, int KU, int OCC, bool V7_LAYOUT = false>
+template <int MT, int WN, int WK, int KU, int OCC, bool V7_LAYOUT = false, bool Wide = false>
 __global__ __launch_bounds__(WN * WK * 32, OCC)
 void kimi_mxfp8_gemv_q4_kernel(
     const uint8_t* __restrict__ xq,
@@ -97,6 +98,12 @@ void kimi_mxfp8_gemv_q4_kernel(
     constexpr int ROWS_CTA = WN * 8 * MT;
 
     uint32_t M = d_state ? d_state->active_rows : explicit_m;
+    const uint32_t first = Wide ? blockIdx.y * KIMI_MAX_DECODE_M : 0u;
+    if constexpr (Wide) {
+        M -= first;
+        xq += first * K;
+        xs += first * (K >> 5u);
+    }
     if (M == 0u) return;
     if (M > KIMI_MAX_DECODE_M) M = KIMI_MAX_DECODE_M;
 
@@ -288,7 +295,7 @@ void kimi_mxfp8_gemv_q4_kernel(
             float sum = sm_red[0][r][lc];
 #pragma unroll
             for (int k = 1; k < WK; k++) sum += sm_red[k][r][lc];
-            dst[uint64_t(r) * N + col] = __float2bfloat16_rn(sum);
+            dst[uint64_t(first + r) * N + col] = __float2bfloat16_rn(sum);
         }
     }
 
@@ -337,6 +344,12 @@ static inline void launch_mxfp8_gemv_chunk(
     uint32_t total_n = sp.row0[num_segs];
     if (total_n == 0u) return;
     uint32_t grid = (total_n + ROWS_CTA - 1u) / ROWS_CTA;
+    if (!d_state && explicit_m > KIMI_MAX_DECODE_M) {
+        const dim3 tiles(grid, (explicit_m + KIMI_MAX_DECODE_M - 1u) / KIMI_MAX_DECODE_M);
+        kimi_mxfp8_gemv_q4_kernel<MT, WN, WK, KU, OCC, V7_LAYOUT, true><<<tiles, WN * WK * 32, 0, stream>>>(
+            xq, xs, sp, K, nullptr, explicit_m, {});
+        return;
+    }
     kimi_mxfp8_gemv_q4_kernel<MT, WN, WK, KU, OCC, V7_LAYOUT><<<grid, WN * WK * 32, 0, stream>>>(
         xq, xs, sp, K, d_state, explicit_m, rh);
 }
@@ -359,11 +372,12 @@ void launch_mxfp8_gemv_multi(
                      num_segs, K, int(is_v7));
         return;
     }
-    if ((!d_state && (explicit_m == 0u || explicit_m > KIMI_MAX_DECODE_M)) ||
+    const uint32_t max_m = d_state || rdma ? KIMI_MAX_DECODE_M : KIMI_MAX_VERIFY_ROWS;
+    if ((!d_state && (explicit_m == 0u || explicit_m > max_m)) ||
         (d_state && explicit_m > KIMI_MAX_DECODE_M)) {
         std::fprintf(stderr,
                      "[kimi_dense_fp8] launch_mxfp8_gemv_multi invalid M=%u (max=%u, d_state=%d)\n",
-                     explicit_m, KIMI_MAX_DECODE_M, int(d_state != nullptr));
+                     explicit_m, max_m, int(d_state != nullptr));
         return;
     }
     const uintptr_t w_align_mask = is_v7 ? 7u : 15u;
@@ -386,7 +400,7 @@ void launch_mxfp8_gemv_multi(
     if (rdma) rh = *rdma;
 
     for (uint32_t off = 0u; off < num_segs; off += 8u) {
-        uint32_t n = min(num_segs - off, 8u);
+        uint32_t n = std::min(num_segs - off, 8u);
         uint32_t sum_n = 0u;
         for (uint32_t i = 0u; i < n; i++) sum_n += segs[off + i].N;
         if (sum_n == 0u) continue;

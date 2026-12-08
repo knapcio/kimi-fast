@@ -28,8 +28,12 @@ libkimi_spec_boost_v7.a: $(OBJS)
 test_spec_boost_v7: test_spec_boost_v7.cu libkimi_spec_boost_v7.a kimi_spec_boost_v7.h sam_grace.hpp dspark_online_ttt.cuh
 	$(NVCC) $(NVCCFLAGS) test_spec_boost_v7.cu libkimi_spec_boost_v7.a $(LDFLAGS) -o $@
 
-test: test_spec_boost_v7
+test_wide_copy: test_wide_copy.cpp copy_index.hpp sam_grace.o
+	$(CXX) $(CXXFLAGS) test_wide_copy.cpp sam_grace.o -o $@
+
+test: test_wide_copy test_spec_boost_v7
+	./test_wide_copy
 	./test_spec_boost_v7
 
 clean:
-	rm -f $(OBJS) libkimi_spec_boost_v7.a test_spec_boost_v7
+	rm -f $(OBJS) libkimi_spec_boost_v7.a test_spec_boost_v7 test_wide_copy

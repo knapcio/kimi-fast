@@ -125,6 +125,7 @@ bool PrefillWorkspace::alloc(bool need_taps, uint32_t req_m) {
     total += 4096ull;
 
     if (cudaMalloc(&dev_ptr, total) != cudaSuccess) { free(); return false; }
+    arena_bytes = total;
     uint8_t* p = static_cast<uint8_t*>(dev_ptr);
     size_t off = 0;
     auto bump = [&](size_t n) -> void* {
@@ -195,6 +196,7 @@ bool PrefillWorkspace::alloc(bool need_taps, uint32_t req_m) {
 }
 
 void PrefillWorkspace::free() {
+    arena_bytes = 0;
     if (dev_ptr) { cudaFree(dev_ptr); dev_ptr = nullptr; }
     moe_sc.free();
     kda_sc.free();

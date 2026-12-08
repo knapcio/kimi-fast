@@ -536,12 +536,12 @@ KimiFastStatus ctx_v6_dsa_select_topk_strided_batched(
     const __nv_bfloat16* d_head_w_bf16,          // [total_rows, 32] BF16 or nullptr
     const float*         d_head_w_f32,           // [total_rows, 32] FP32 or nullptr
     uint32_t keep_k,                             // <= CTX_V6_DSA_KEEP (2048)
-    float*    d_scr_scores,                      // [total_rows, max_keys_cap]
-    uint32_t* d_scr_pos,                         // [total_rows, max_keys_cap]
-    uint32_t* d_scr_slots,                       // [total_rows, max_keys_cap]
+    float*    d_scr_scores,                      // [min(total_rows, 16), max_keys_cap]
+    uint32_t* d_scr_pos,                         // [min(total_rows, 16), max_keys_cap]
+    uint32_t* d_scr_slots,                       // [min(total_rows, 16), max_keys_cap]
     uint32_t  max_keys_cap,
-    uint32_t* d_scr_hist,                        // [total_rows, 2048]
-    uint32_t* d_scr_meta,                        // [total_rows, 4]
+    uint32_t* d_scr_hist,                        // [min(total_rows, 16), 2048]
+    uint32_t* d_scr_meta,                        // [min(total_rows, 16), 4]
     uint32_t* d_out_slots,                       // [total_rows, keep_k]
     uint32_t* d_out_pos,                         // [total_rows, keep_k]
     float*    d_out_scores,                      // [total_rows, keep_k]

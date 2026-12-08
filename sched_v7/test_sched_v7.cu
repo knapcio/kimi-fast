@@ -1424,8 +1424,14 @@ static bool test_admission_and_stress_soak() {
                     p.concurrency_C, p.budget_per_seq, p.total_batch_rows, p.est_expert_union);
         if (c == 1u && (p.budget_per_seq < 6u || p.budget_per_seq > 12u)) return false;
         if (c >= 2u && c <= 4u && (p.budget_per_seq < 2u || p.budget_per_seq > 4u)) return false;
-        if (c >= 5u && c <= 8u && (p.budget_per_seq < 1u || p.budget_per_seq > 2u)) return false;
-        if (c > 8u && p.budget_per_seq != 1u) return false;
+        if (c >= 5u && c <= 8u && p.total_batch_rows != 4u * c) return false;
+        if (c > 8u && p.total_batch_rows != 3u * c) return false;
+    }
+
+    for (uint32_t c : {6u, 8u, 16u}) {
+        auto narrow = sched_v7_adaptive_tree_budget(c, 0.75f, 16);
+        auto cold = sched_v7_adaptive_tree_budget(c, 0.2f, 64);
+        if (narrow.total_batch_rows > 16 || cold.total_batch_rows != c) return false;
     }
 
     // 3b. Verify 4.0M Exact BF16 & 7.0M FP8-MLA+BF16-DSA 6-Way Sharded Accounting + Admission Guard!
@@ -2381,6 +2387,72 @@ static bool test_replicated_pages() {
     return true;
 }
 
+// A wide logged step plans its pending KDA slot before the commit reserves the
+// next KV page. A transient admission failure must release that slot so the
+// same sequence can be planned and committed once a page is free again.
+static bool test_wide_admission_rollback() {
+    constexpr uint32_t rows = 24;
+    SchedConfig cfg = sched_v7_default_config(SCHED_KV_BF16_EXACT);
+    cfg.world_size = 1;
+    cfg.allocate_gpu_slabs = 0;
+    cfg.tree_log_decode = 1;
+    cfg.kv_phys_pages = 4;
+    cfg.repl_kv_pages = 0;
+    cfg.max_seq_pages = 4;
+    cfg.num_kda_layers = 1;
+    cfg.num_mla_layers = 1;
+    cfg.kda_slab_slots = 16;
+    SchedEngine* raw = nullptr;
+    if (sched_v7_init(&cfg, &raw) != SCHED_OK) return false;
+    std::unique_ptr<SchedEngine, decltype(&sched_v7_free)> engine(raw, sched_v7_free);
+    auto prefill = [&](uint32_t length, uint32_t* sid) {
+        std::vector<uint32_t> prompt(length, 40u + length / SCHED_PAGE_TOKENS);
+        uint32_t slot, needed;
+        return sched_v7_seq_create(raw, prompt.data(), length, 32u, 0, 0, sid, nullptr) == SCHED_OK &&
+               sched_v7_c1_prepare_step(raw, *sid, length, 1, 0, &slot, &needed, 0) == SCHED_OK &&
+               sched_v7_c1_finalize_step(raw, *sid, nullptr, length, 1, 0, slot, 0) == SCHED_OK;
+    };
+    // The page-aligned sequence opens its second page at commit; the other holds the rest.
+    uint32_t sid, hog;
+    if (!prefill(SCHED_PAGE_TOKENS, &sid) || !prefill(3u * SCHED_PAGE_TOKENS, &hog) ||
+        raw->kv_pool.used_pages != cfg.kv_phys_pages) return false;
+    const uint32_t slots_before = raw->kda_pool.used_slots;
+    uint32_t tokens[rows], counts[SCHED_MAX_SEQS] = {};
+    for (uint32_t r = 0; r < rows; ++r) tokens[r] = 900u + r;
+    counts[sid] = rows;
+    const int32_t* trees[SCHED_MAX_SEQS] = {};
+    const uint32_t* candidates[SCHED_MAX_SEQS] = {};
+    candidates[sid] = tokens;
+    const float log_stub = 0.0f;
+    const __nv_bfloat16 history_stub{};
+    auto step = [&](SchedStatus expected) {
+        BatchedStepDescriptor batch{};
+        if (sched_v7_build_batch_active(raw, &sid, 1, counts, trees, candidates, 1, 0.7f, &batch, 0) != SCHED_OK ||
+            !batch.tree_log_decode || batch.num_rows != rows) return false;
+        SchedSeqCommitReq commit{};
+        commit.seq_id = sid;
+        commit.accepted_count = rows;
+        for (uint32_t r = 0; r < rows; ++r) {
+            commit.accepted_rows[r] = r;
+            commit.accepted_tokens[r] = batch.rows[r].token_id;
+        }
+        commit.winning_kda_slot = batch.rows[rows - 1].kda_out_slot;
+        return sched_v7_commit_staged_batch(raw, &batch, &commit, 1, 0, nullptr, &log_stub, &history_stub,
+                                            0, 0) == expected;
+    };
+    if (!step(SCHED_ERR_ADMISSION) || !raw->seqs[sid].pending_spec_kda_slots.empty() ||
+        raw->seqs[sid].committed_pos != SCHED_PAGE_TOKENS) return false;
+    sched_v7_reclaim_retired_slots(raw, sched_v7_current_epoch(raw));
+    if (raw->kda_pool.used_slots != slots_before) return false;
+    if (sched_v7_seq_release(raw, hog, 0) != SCHED_OK) return false;
+    sched_v7_reclaim_retired_slots(raw, sched_v7_current_epoch(raw));
+    if (!step(SCHED_OK)) return false;
+    const auto& seq = raw->seqs[sid];
+    return seq.committed_pos == SCHED_PAGE_TOKENS + rows && seq.kv_pages.size() == 2 &&
+           seq.tokens.size() == SCHED_PAGE_TOKENS + rows &&
+           std::equal(tokens, tokens + rows, seq.tokens.begin() + SCHED_PAGE_TOKENS);
+}
+
 template <class T>
 struct TestDeviceBuffer {
     T* data = nullptr;
@@ -2399,15 +2471,26 @@ static std::vector<uint8_t> read_device_bytes(const void* ptr, size_t bytes) {
     return result;
 }
 
+template<uint32_t rows>
 static bool test_logged_branching_commit() {
-    constexpr uint32_t rows = 7, layers = 2, width = SCHED_KDA_HEADS_TP6 * 128;
-    constexpr uint32_t accepted[2][3] = {{0, 1, 3}, {4, 6, 0}};
+    constexpr uint32_t first = rows - 3, layers = 2, width = SCHED_KDA_HEADS_TP6 * 128;
+    auto accepted = [](uint32_t seq, uint32_t k) {
+        if (seq) return k ? first + 2u : first;
+        return rows == 7u && k == 2u ? 3u : k;
+    };
     constexpr size_t state_elems = layers * SCHED_KDA_STATE_FLOATS;
     constexpr size_t conv_elems = layers * SCHED_KDA_CONV_ELEMS;
-    constexpr size_t stride = rows * SCHED_KDA_CONV_ELEMS * sizeof(__nv_bfloat16);
+    constexpr size_t stride = rows > KIMI_MAX_DECODE_M ?
+        SCHED_MAX_BATCH_ROWS * (width * 3 * sizeof(__nv_bfloat16) +
+            SCHED_KDA_HEADS_TP6 * kimi::KIMI_KDA_LOG_STRIDE * sizeof(float)) : rows * SCHED_KDA_CONV_ELEMS * sizeof(__nv_bfloat16);
     static_assert(stride >= rows * SCHED_KDA_HEADS_TP6 * kimi::KIMI_KDA_LOG_STRIDE * sizeof(float));
-    const int32_t parents[rows] = {-1, 0, 0, 1, -1, 0, 0};
-    const uint32_t tokens[rows] = {23, 3, 19, 51, 17, 7, 33};
+    int32_t parents[rows];
+    uint32_t tokens[rows];
+    for (uint32_t r = 0; r < rows; ++r) {
+        parents[r] = r < first ? int32_t(r) - 1 : r == first ? -1 : 0;
+        tokens[r] = 23 + r * 7;
+    }
+    if constexpr (rows == 7) { parents[2] = 0; parents[3] = 1; }
     SchedConfig cfg = sched_v7_default_config(SCHED_KV_BF16_EXACT);
     cfg.tree_log_decode = 1;
     cfg.world_size = 1;
@@ -2415,7 +2498,7 @@ static bool test_logged_branching_commit() {
     cfg.max_seq_pages = 8;
     cfg.num_kda_layers = layers;
     cfg.num_mla_layers = 1;
-    cfg.kda_slab_slots = 16;
+    cfg.kda_slab_slots = rows + 8;
     SchedEngine* raw = nullptr;
     if (sched_v7_init(&cfg, &raw) != SCHED_OK) return false;
     std::unique_ptr<SchedEngine, decltype(&sched_v7_free)> engine(raw, sched_v7_free);
@@ -2427,7 +2510,7 @@ static bool test_logged_branching_commit() {
     for (uint32_t i = 0; i < 2; ++i) {
         std::vector<uint32_t> prompt(i ? 1 : SCHED_PAGE_TOKENS, i + 41);
         uint32_t slot, needed;
-        if (sched_v7_seq_create(raw, prompt.data(), prompt.size(), 16, i, 1, &ids[i], nullptr) != SCHED_OK ||
+        if (sched_v7_seq_create(raw, prompt.data(), prompt.size(), 128, i, 1, &ids[i], nullptr) != SCHED_OK ||
             sched_v7_c1_prepare_step(raw, ids[i], prompt.size(), 1, 1, &slot, &needed, 0) != SCHED_OK ||
             sched_v7_c1_finalize_step(raw, ids[i], nullptr, prompt.size(), 1, 1, slot, 0) != SCHED_OK) return false;
         roots[i] = slot;
@@ -2444,14 +2527,14 @@ static bool test_logged_branching_commit() {
     const uint32_t slots_before = raw->kda_pool.used_slots;
     BatchedStepDescriptor batch{};
     uint32_t counts[SCHED_MAX_SEQS] = {};
-    counts[ids[0]] = 4;
+    counts[ids[0]] = first;
     counts[ids[1]] = 3;
     const int32_t* trees[SCHED_MAX_SEQS] = {};
-    trees[ids[0]] = parents;
-    trees[ids[1]] = parents + 4;
+    trees[ids[0]] = rows == 7 ? parents : nullptr;
+    trees[ids[1]] = parents + first;
     const uint32_t* candidates[SCHED_MAX_SEQS] = {};
     candidates[ids[0]] = tokens;
-    candidates[ids[1]] = tokens + 4;
+    candidates[ids[1]] = tokens + first;
     if (sched_v7_build_batch_active(raw, ids, 2, counts, trees, candidates, 1, 0.7f, &batch, 0) != SCHED_OK ||
         !batch.tree_log_decode || batch.num_rows != rows || raw->kda_pool.used_slots != slots_before + 1)
         return false;
@@ -2463,7 +2546,7 @@ static bool test_logged_branching_commit() {
     TestDeviceBuffer<uint32_t> meta(12);
     TestDeviceBuffer<int32_t> d_parents(rows);
     d_parents.upload(parents, rows);
-    uint32_t params[12] = {ids[0], ids[1], 0, 4, 4, 3, 0, 1};
+    uint32_t params[12] = {ids[0], ids[1], 0, first, first, 3, 0, 1};
     meta.upload(params, 12);
     TestDeviceBuffer<float> logs(layers * stride / 4), y(rows * width), ref_y(rows * width);
     TestDeviceBuffer<__nv_bfloat16> history(layers * stride / 2), ref_out(rows * width);
@@ -2479,7 +2562,7 @@ static bool test_logged_branching_commit() {
                 history.data + l * stride / 2, 0) != SCHED_OK) return false;
         // Walk each branch one token at a time with the scalar split-V recurrence.
         for (uint32_t r = 0; r < rows; ++r) {
-            uint32_t seq = r >= 4, base = seq ? 4 : 0;
+            uint32_t seq = r >= first, base = seq ? first : 0;
             uint32_t slots[] = {parents[r] < 0 ? roots[seq] : reference[base + parents[r]], reference[r]};
             if (cudaMemcpy(meta.data + 8, slots, sizeof(slots), cudaMemcpyHostToDevice) != cudaSuccess) return false;
             uint32_t off = r * width;
@@ -2505,9 +2588,9 @@ static bool test_logged_branching_commit() {
     for (uint32_t i = 0; i < 2; ++i) {
         auto& c = commits[i];
         c.seq_id = ids[i];
-        c.accepted_count = i ? 2 : 3;
+        c.accepted_count = i ? 2u : first - 1u;
         for (uint32_t k = 0; k < c.accepted_count; ++k) {
-            uint32_t r = accepted[i][k];
+            uint32_t r = accepted(i, k);
             c.accepted_rows[k] = r;
             c.accepted_tokens[k] = batch.rows[r].token_id;
             c.winning_kda_slot = batch.rows[r].kda_out_slot;
@@ -2527,7 +2610,7 @@ static bool test_logged_branching_commit() {
         // The first sequence opens a page at commit. The second appends to its existing page.
         const auto& seq = raw->seqs[ids[i]];
         for (uint32_t k = 0; k < commits[i].accepted_count; ++k) {
-            uint32_t r = accepted[i][k], pos = batch.rows[r].abs_pos;
+            uint32_t r = accepted(i, k), pos = batch.rows[r].abs_pos;
             auto pg = sched_page_local_index(seq.kv_pages[pos / SCHED_PAGE_TOKENS], cfg.world_size);
             size_t dst = size_t(pg) * SCHED_PAGE_TOKENS + pos % SCHED_PAGE_TOKENS;
             if (read_device_bytes(raw->d_mla_kv_slab + dst * CTX_V6_MLA_DIM, CTX_V6_MLA_DIM * 2) !=
@@ -2536,7 +2619,7 @@ static bool test_logged_branching_commit() {
                     read_device_bytes(dsa.data + r * CTX_V6_DSA_DIM, CTX_V6_DSA_DIM * 2)) return false;
         }
         uint32_t slot = commits[i].winning_kda_slot;
-        uint32_t ref = reference[accepted[i][commits[i].accepted_count - 1]];
+        uint32_t ref = reference[accepted(i, commits[i].accepted_count - 1)];
         uint32_t device_slot;
         if (cudaMemcpy(&device_slot, raw->arena.d_seq_kda_roots + ids[i], sizeof(slot), cudaMemcpyDeviceToHost) != cudaSuccess ||
             device_slot != slot || raw->seqs[ids[i]].kda_root_slot != slot ||
@@ -2557,7 +2640,10 @@ int main() {
                 double(prop.totalGlobalMem) / double(1ull << 30));
 
     if (!test_replicated_pages()) { std::fprintf(stderr, "Replicated page lifecycle failed\n"); return 1; }
-    if (!test_logged_branching_commit()) { std::fprintf(stderr, "Batched KDA log parity failed\n"); return 1; }
+    if (!test_wide_admission_rollback()) { std::fprintf(stderr, "Wide admission rollback failed\n"); return 1; }
+    if (!test_logged_branching_commit<7>() || !test_logged_branching_commit<24>() ||
+        !test_logged_branching_commit<32>() || !test_logged_branching_commit<48>() ||
+        !test_logged_branching_commit<64>()) { std::fprintf(stderr, "Batched KDA log parity failed\n"); return 1; }
     if (!test_8_session_interleaved_equivalence()) return 1;
     if (!test_atomic_batch_commit_validation()) return 1;
     if (!test_prefix_tree_cache_exactness()) return 1;

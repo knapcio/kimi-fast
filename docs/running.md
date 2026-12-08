@@ -63,11 +63,29 @@ make -j$(nproc)
 # Standalone Rust OpenAI frontend (front/target/release/kimi-serve; requires Rust >= 1.88)
 (cd front && cargo build --release --locked)
 
-# Optional: run frontend unit & mock-FFI integration tests (28/28 tests)
+# Optional: run frontend unit & mock-FFI integration tests
 (cd front && cargo test --locked)
 ```
 
 ---
+
+### Wide verification on GB10
+
+With the model and draft paths configured, build the test binaries on the target architecture. The compiler prints per-kernel spill counts with the existing build flags.
+
+```bash
+set -o pipefail
+make -B -j4 all build/test_v8_batch 2>&1 | tee /tmp/wide-verify-build.log
+make -j4 test-unit-build 2>&1 | tee -a /tmp/wide-verify-build.log
+./spec_boost_v7/test_wide_copy
+./sched_v7/test_sched_v7
+KIMI_FAST_LAYERS=4 ./build/test_v8_batch --wide
+KIMI_FAST_LAYERS=4 compute-sanitizer --tool memcheck --error-exitcode 1 ./build/test_v8_batch --wide
+```
+
+The single-rank model test seeds the SAM corpus from one-row greedy predictions. It checks full acceptance, early rejection, and next-step state at B=24/32/48/64. It compares all local BF16 vocabulary logits on the matching chains and checks peak verify rows and output tokens at C=4/6/8/16. Use the same model, prompts, and serving settings for a separate six-rank comparison against the base revision.
+
+The C batch API supports up to 64 target rows per step. DSpark can verify four rows per stream at C=8 or three at C=16. With up to four streams, an observed copy continuation can use the remaining rows through the page, context, and generation limits. Each logprob-enabled stream contributes a single target row to a mixed batch. The frontend loads `kimi_fast_batch_step_wide` when available. C callers using it supply a 48-token tail per result in addition to the 16 inline tokens.
 
 ## 4. Launch Across 6 Ranks
 
