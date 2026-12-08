@@ -273,6 +273,30 @@ uint32_t    sched_v7_seq_sample_gumbel(SchedEngine* eng, uint32_t seq_id,
 // ============================================================================
 
 // Computes optimal per-sequence SpecTree budget B(C, alpha) for live concurrency C on GB10.
+// Host-side fixed point estimates. Acceptance is Q8, marginal experts are Q4.
+typedef struct SchedDraftHistory {
+    uint32_t acceptance_q8;
+    uint32_t experts_q4;
+    uint32_t extension_rows;
+    // Raw router IDs as bitsets from the most recent verified step.
+    uint32_t root_mask[(KIMI_EXPERTS + 31) / 32];
+    // Only the first extension_rows masks are current, in batch row order.
+    uint32_t extension_masks[SCHED_MAX_TREE_PER_SEQ - 1][(KIMI_EXPERTS + 31) / 32];
+} SchedDraftHistory;
+typedef struct SchedDraftCandidate {
+    uint32_t seq_id;
+    uint32_t max_rows;  // Includes the mandatory root.
+    SchedDraftHistory history;
+} SchedDraftCandidate;
+
+// Global router IDs from one routed layer, in the committed decode batch's row order.
+void sched_v7_update_draft_history(const BatchedStepDescriptor* batch, const SchedSeqCommitReq* commits,
+                                   const uint32_t* topk_ids, SchedDraftHistory* histories, uint32_t max_seqs);
+// Pass all active decode streams, with max_rows = 1 for root-only peers.
+// extra_rows is the budget remaining after reserving their roots.
+void sched_v7_waterfill(const SchedDraftCandidate* candidates, uint32_t count,
+                        uint32_t concurrency, uint32_t extra_rows, uint32_t* rows);
+
 SchedAdaptivePlan sched_v7_adaptive_tree_budget(uint32_t concurrency_C, float ema_accept_rate,
                                                 uint32_t max_batch_rows);
 

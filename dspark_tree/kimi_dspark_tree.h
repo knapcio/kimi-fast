@@ -41,7 +41,7 @@ extern "C" {
 #define DSPARK_RMS_EPS          1e-5f
 #define DSPARK_ROPE_THETA       10000.0f
 #define DSPARK_MULTI_MAX_SLOTS         8u   // Concurrent DSpark KV slots for C=2..8
-#define DSPARK_MULTI_MAX_TAPS_PER_SLOT 6u   // Max pending accepted taps per slot (B_seq <= 6)
+#define DSPARK_MULTI_MAX_TAPS_PER_SLOT 8u   // Max pending accepted taps per slot (B_seq <= 8)
 
 // ============================================================================
 // Lossless Verification Modes (all mathematically KL = 0.0)
@@ -127,10 +127,14 @@ typedef struct DSparkWeightsRef {
     DSparkAllGatherColsFn  fc_allgather_fn;
     void*                  fc_allgather_user;
     uint32_t               callbacks_graph_safe; // Callbacks can be recorded in a CUDA graph
-    // Host collective called before batched launch. Return a common error if any rank failed
+    // Host collective called before a draft graph launch. Return a common error if any rank failed
     // preparation, and clear use_graph on all ranks if any rank requires eager execution.
     KimiFastStatus (*agree_batch_launch)(void* user, KimiFastStatus local_status, uint8_t* use_graph);
     void*                  agree_batch_launch_user;
+    // Rank-local check (no collective) after graph submission, after a failed eager draft, and
+    // after C=1 tree readback. Returns OK only if local_status and the communicator are healthy;
+    // otherwise fails closed so blocked peers wake up. Uses agree_batch_launch_user.
+    KimiFastStatus (*check_draft_status)(void* user, KimiFastStatus local_status);
 } DSparkWeightsRef;
 
 // ============================================================================
@@ -171,11 +175,11 @@ typedef struct DSparkBatchSeqReq {
     uint32_t slot_id;                            // 0 .. DSPARK_MULTI_MAX_SLOTS - 1
     uint32_t anchor_token;                       // Last accepted/committed token for this seq
     uint32_t anchor_pos;                         // Absolute logical position of anchor_token
-    uint32_t draft_len;                          // Branch length L (2..6), sum(L) <= 16
-    uint32_t tree_budget;                        // Target SpecTree node budget B_seq (2..draft_len)
+    uint32_t draft_len;                          // Branch length L (1..7), sum(L) <= 16
+    uint32_t tree_budget;                        // Target SpecTree node budget B_seq (2..8)
     uint32_t width_W;                            // Max children per parent (1..4)
-    uint32_t max_depth;                          // Max SpecTree depth (1..draft_len - 1)
-    uint32_t n_pending_taps;                     // Pending accepted taps to ingest (0..6)
+    uint32_t max_depth;                          // Max SpecTree depth (1..draft_len)
+    uint32_t n_pending_taps;                     // Pending accepted taps to ingest (0..8)
     uint32_t tap_start_pos;                      // Absolute pos of first pending tap
     uint32_t kv_min_pos;                         // Sliding-window lower bound (prefix-cache/reset safe)
     const __nv_bfloat16* d_taps[DSPARK_NUM_TAPS];// 5 device pointers, each [n_pending_taps, 7168] BF16

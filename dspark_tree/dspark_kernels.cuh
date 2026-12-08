@@ -76,6 +76,14 @@ void launch_dspark_rmsnorm_quant(
     const uint32_t* M_dev = nullptr);
 
 // 5. Blackwell sm_121a L1-tiled MXFP8 m16n8k32 GEMV (M = 1..16, up to 3 fused segments!)
+// Private draft-head representation. Each group of 32 uses 18 bytes.
+void launch_pack_draft_head(const uint8_t* weights, const uint8_t* scales, uint4* packed,
+                            uint16_t* params, uint32_t vocab, cudaStream_t stream);
+void launch_draft_int4_head(const uint4* weights, const uint16_t* params, const uint8_t* x,
+                            const uint8_t* scales, int8_t* act, float2* factors, __nv_bfloat16* out,
+                            uint32_t rows, uint32_t vocab, cudaStream_t stream);
+cudaError_t draft_int4_head_local_bytes(size_t* bytes);
+
 void launch_dspark_mxfp8_gemv(
     const uint8_t* xq,
     const uint8_t* xs,

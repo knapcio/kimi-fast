@@ -14,6 +14,7 @@
 #include <cuda_runtime.h>
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -2549,7 +2550,274 @@ static bool test_logged_branching_commit() {
 
 }  // namespace
 
+// Two prior batches of four. Swap the two root-only peers in each batch, then
+// compare with histories observed directly in the new grouping at every budget.
+static bool test_waterfill_regrouping() {
+    using Group = std::array<uint32_t, 4>;
+    const Group old_groups[] = {{0, 1, 2, 3}, {4, 5, 6, 7}};
+    const Group current_groups[] = {{7, 0, 6, 1}, {3, 4, 2, 5}};
+    auto observe = [](const Group& group, SchedDraftHistory* by_sid) {
+        const uint32_t third_row_root[] = {2, 6, 0, 0, 6, 2, 0, 0};
+        BatchedStepDescriptor batch{};
+        batch.num_seqs = 4;
+        SchedSeqCommitReq commits[4]{};
+        SchedDraftHistory histories[4]{};
+        uint32_t ids[12 * KIMI_TOP_K]{};
+        for (uint32_t i = 0; i < 4; ++i) {
+            uint32_t sid = group[i];
+            auto& slice = batch.seqs[i];
+            slice.seq_id = commits[i].seq_id = sid;
+            slice.row_start = batch.num_rows;
+            slice.row_count = commits[i].accepted_count = sid % 4 < 2 ? 3 : 1;
+            batch.num_rows += slice.row_count;
+            histories[i] = by_sid[sid];
+            for (uint32_t r = 0; r < slice.row_count; ++r) {
+                // Both bidders reuse their own roots on row two. On row three
+                // the even bidder shares a departing root, the odd an arriving root.
+                const uint32_t expert_group = r < 2 ? sid : third_row_root[sid];
+                for (uint32_t k = 0; k < KIMI_TOP_K; ++k)
+                    ids[(slice.row_start + r) * KIMI_TOP_K + k] = expert_group * KIMI_TOP_K + k;
+            }
+        }
+        sched_v7_update_draft_history(&batch, commits, ids, histories, 4);
+        for (uint32_t i = 0; i < 4; ++i) by_sid[group[i]] = histories[i];
+    };
+    SchedDraftHistory previous[8]{}, direct[8]{};
+    for (uint32_t sid = 0; sid < 8; ++sid) {
+        // Root-only observations replace stale extensions without an acceptance sample.
+        previous[sid] = direct[sid] = {220, 192, 1};
+    }
+    for (const auto& group : old_groups) observe(group, previous);
+    for (const auto& group : current_groups) observe(group, direct);
+    for (const auto& group : current_groups) {
+        for (uint32_t extra = 0; extra <= 5; ++extra) {
+            // Order is root-only, even bidder, root-only, odd bidder.
+            const uint32_t expected[] = {1, 1u + (extra >= 1) + (extra >= 4),
+                                         1, 1u + (extra >= 2) + (extra >= 3)};
+            for (const auto* history : {previous, direct}) {
+                SchedDraftCandidate c[4];
+                for (uint32_t i = 0; i < 4; ++i) {
+                    const auto sid = group[i];
+                    c[i] = {sid, sid % 4 < 2 ? 3u : 1u, history[sid]};
+                    if (c[i].max_rows == 1 &&
+                        (history[sid].extension_rows || history[sid].acceptance_q8 != 220)) return false;
+                }
+                uint32_t rows[4];
+                sched_v7_waterfill(c, 4, 4, extra, rows);
+                if (!std::equal(rows, rows + 4, expected)) return false;
+            }
+        }
+    }
+    // Merge both groups at C=8. All four bidders now share their third row
+    // with an active root. Check every award through the sixteen-row limit.
+    const uint32_t bidders[] = {0, 1, 4, 5};
+    for (uint32_t extra = 0; extra <= 8; ++extra) {
+        for (const auto* history : {previous, direct}) {
+            SchedDraftCandidate c[8];
+            uint32_t rows[8], expected[8];
+            std::fill_n(expected, 8, 1u);
+            for (uint32_t k = 0; k < extra; ++k) ++expected[bidders[k % 4]];
+            for (uint32_t i = 0; i < 8; ++i) {
+                uint32_t sid = 7 - i;
+                c[i] = {sid, sid % 4 < 2 ? 3u : 1u, history[sid]};
+            }
+            sched_v7_waterfill(c, 8, 8, extra, rows);
+            for (uint32_t i = 0; i < 8; ++i)
+                if (rows[i] != expected[c[i].seq_id]) return false;
+        }
+    }
+    return true;
+}
+
+static bool test_waterfill() {
+    // All six ranks observe the same global IDs and accepted path lengths.
+    // The warm stream reuses the other stream's root experts even on rejected rows.
+    BatchedStepDescriptor batch{};
+    batch.num_rows = 6;
+    batch.num_seqs = 2;
+    SchedSeqCommitReq commits[2]{};
+    uint32_t ids[SCHED_MAX_BATCH_ROWS * KIMI_TOP_K]{};
+    for (uint32_t i = 0; i < 2; ++i) {
+        batch.seqs[i].seq_id = i;
+        batch.seqs[i].row_start = 3 * i;
+        batch.seqs[i].row_count = 3;
+        commits[i].accepted_count = i ? 1 : 3;
+    }
+    const uint32_t bases[] = {0, 16, 0, 16, 32, KIMI_EXPERTS - KIMI_TOP_K};
+    for (uint32_t r = 0; r < 6; ++r)
+        for (uint32_t k = 0; k < KIMI_TOP_K; ++k) ids[r * KIMI_TOP_K + k] = bases[r] + k;
+
+    // A bad final slice or count must leave even the first history untouched.
+    auto rejects = [&](const BatchedStepDescriptor& bad, uint32_t capacity) {
+        SchedDraftHistory h[2]{};
+        sched_v7_update_draft_history(&bad, commits, ids, h, capacity);
+        return !h[0].acceptance_q8 && !h[1].acceptance_q8;
+    };
+    if (!rejects(batch, 1)) return false;
+    auto bad = batch;
+    bad.num_seqs = SCHED_MAX_SEQS + 1;
+    if (!rejects(bad, bad.num_seqs)) return false;
+    bad = batch;
+    bad.num_rows = SCHED_MAX_BATCH_ROWS + 1;
+    if (!rejects(bad, 2)) return false;
+    bad = batch;
+    for (uint32_t start : {batch.num_rows, batch.num_rows - 1, UINT32_MAX}) {
+        bad.seqs[1].row_start = start;
+        if (!rejects(bad, 2)) return false;
+    }
+    bad = batch;
+    bad.seqs[1].row_count = 0;
+    if (!rejects(bad, 2)) return false;
+    bad.seqs[1].row_count = UINT32_MAX;
+    if (!rejects(bad, 2)) return false;
+    bad.seqs[1].row_count = SCHED_MAX_TREE_PER_SEQ + 1;
+    bad.num_rows = bad.seqs[1].row_start + bad.seqs[1].row_count;
+    if (!rejects(bad, 2)) return false;
+
+    uint32_t reference[17][2]{};
+    for (uint32_t rank = 0; rank < 6; ++rank) {
+        SchedDraftHistory history[] = {{128, 128}, {128, 128}};
+        for (int step = 0; step < 6; ++step) {
+            sched_v7_update_draft_history(&batch, commits, ids, history, 2);
+            if (!step && (history[0].acceptance_q8 != 158 || history[1].acceptance_q8 != 100 ||
+                          history[0].experts_q4 != 128 || history[1].experts_q4 != 160 ||
+                          history[0].root_mask[0] != 0xffffu || history[1].root_mask[0] != 0xffff0000u ||
+                          history[0].extension_masks[0][0] != 0xffff0000u || history[1].extension_masks[0][1] != 0xffffu ||
+                          history[1].extension_masks[1][27] != 0xffff0000u)) return false;
+        }
+        // Reverse enumeration on alternate ranks. Capacities include all page/end clamps.
+        SchedDraftCandidate c[] = {{0, 8, history[0]}, {1, 5, history[1]}};
+        if (rank % 2) std::swap(c[0], c[1]);
+        for (uint32_t budget = 2; budget <= 16; ++budget) {
+            uint32_t alloc[2];
+            sched_v7_waterfill(c, 2, 2, budget - 2, alloc);
+            uint32_t a = alloc[rank % 2], b = alloc[1 - rank % 2];
+            if (a + b != std::min(budget, 10u) || a > 8 || b > 2 || !a || !b) return false;
+            if (rank && (a != reference[budget][0] || b != reference[budget][1])) return false;
+            reference[budget][0] = a;
+            reference[budget][1] = b;
+            if (budget >= 4 && (a < 2 || b < 2)) return false;
+        }
+    }
+    for (uint32_t concurrency : {4u, 8u}) {
+        uint32_t canonical[8]{};
+        for (uint32_t rank = 0; rank < 6; ++rank) {
+            SchedDraftCandidate c[8]{};
+            for (uint32_t i = 0; i < concurrency; ++i) {
+                const auto sid = (i + rank) % concurrency;
+                c[i] = {sid, sid == 1 ? 1u : 8u, sid ? SchedDraftHistory{40, 256}
+                                                        : SchedDraftHistory{248, 0}};
+            }
+            uint32_t alloc[8], total = 0;
+            sched_v7_waterfill(c, concurrency, concurrency, 16 - concurrency, alloc);
+            for (uint32_t i = 0; i < concurrency; ++i) {
+                const auto sid = c[i].seq_id;
+                if (!rank) canonical[sid] = alloc[i];
+                if (alloc[i] != canonical[sid] || !alloc[i] || alloc[i] > c[i].max_rows) return false;
+                total += alloc[i];
+            }
+            if (total > 16 || canonical[0] != (concurrency == 8 ? 3u : 8u) || canonical[1] != 1) return false;
+            for (uint32_t sid = 2; sid < concurrency; ++sid)
+                if (canonical[sid] != 2) return false;
+            // All eight eligible, eight spare rows: even the hottest stream gets exactly K=1.
+            for (uint32_t i = 0; i < concurrency; ++i) c[i].max_rows = 8;
+            sched_v7_waterfill(c, concurrency, concurrency, concurrency, alloc);
+            for (uint32_t i = 0; i < concurrency; ++i)
+                if (alloc[i] != 2) return false;
+        }
+    }
+    // A routes to 16..31, then 0..15. After A wins the first bid,
+    // B beats disjoint C only when B shares A's first extension.
+    static_assert(sizeof(SchedDraftHistory::extension_masks[0]) == 112);
+    for (bool overlap : {false, true}) {
+        BatchedStepDescriptor observed{};
+        observed.num_seqs = 3;
+        observed.num_rows = 7;
+        SchedSeqCommitReq cm[3]{};
+        uint32_t router_ids[7 * KIMI_TOP_K];
+        const uint32_t first_ids[] = {64, 16, 0, 64, overlap ? 16u : 48u, 64, 32};
+        for (uint32_t r = 0; r < observed.num_rows; ++r)
+            for (uint32_t k = 0; k < KIMI_TOP_K; ++k)
+                router_ids[r * KIMI_TOP_K + k] = first_ids[r] + k;
+        SchedDraftHistory histories[] = {{192, 256}, {96, 256}, {160, 256}};
+        for (uint32_t i = 0; i < 3; ++i) {
+            observed.seqs[i].seq_id = i;
+            cm[i].seq_id = i;
+            observed.seqs[i].row_start = i == 0 ? 0 : 2 * i + 1;
+            observed.seqs[i].row_count = i == 0 ? 3 : 2;
+            cm[i].accepted_count = observed.seqs[i].row_count;
+        }
+        sched_v7_update_draft_history(&observed, cm, router_ids, histories, 3);
+        for (uint32_t perm = 0; perm < 3; ++perm) {
+            SchedDraftCandidate c[3];
+            for (uint32_t i = 0; i < 3; ++i) {
+                const uint32_t sid = (i + perm) % 3;
+                c[i] = {sid, observed.seqs[sid].row_count, histories[sid]};
+            }
+            uint32_t alloc[3];
+            for (uint32_t budget : {1u, 2u}) {
+                sched_v7_waterfill(c, 3, 3, budget, alloc);
+                for (uint32_t i = 0; i < 3; ++i) {
+                    const bool awarded = c[i].seq_id == 0 || (budget == 2 && c[i].seq_id == (overlap ? 1u : 2u));
+                    if (alloc[i] != 1u + awarded) return false;
+                }
+            }
+        }
+    }
+    // Cold streams get their first proposal but no unprofitable surplus at C>=4.
+    // C=2 fills the measured ten-row budget, capped per stream, and stops there.
+    for (uint32_t concurrency : {2u, 4u, 8u}) {
+        SchedDraftCandidate c[] = {{0, 7, {64, 256}}, {1, 7, {64, 256}}};
+        uint32_t alloc[2];
+        const uint32_t rows = concurrency == 2 ? 5u : 2u;
+        sched_v7_waterfill(c, 2, concurrency, 14, alloc);
+        if (alloc[0] != rows || alloc[1] != rows) return false;
+        c[0].max_rows = 2;
+        c[1].max_rows = 4;
+        sched_v7_waterfill(c, 2, 2, 14, alloc);
+        if (alloc[0] != 2 || alloc[1] != 4) return false;
+    }
+    // Probe-like C=2 acceptance (~0.4 per row) previously stopped at 2+2.
+    // C=2 now restores 5+5, while C=4 still prunes the same streams to 2+2.
+    for (uint32_t concurrency : {2u, 4u}) {
+        SchedDraftCandidate c[] = {{0, 8, {101, 256}}, {1, 8, {101, 256}}};
+        uint32_t alloc[2];
+        const uint32_t rows = concurrency == 2 ? 5u : 2u;
+        sched_v7_waterfill(c, 2, concurrency, 14, alloc);
+        if (alloc[0] != rows || alloc[1] != rows) return false;
+    }
+    // A deep bid can initially fail the C=4 stop threshold and then qualify
+    // when a peer brings its remaining 16 experts into the batch.
+    for (bool overlap : {false, true}) {
+        SchedDraftCandidate c[] = {{0, 3, {150, 256, 2}}, {1, 2, {60, 256, 1}}};
+        c[0].history.extension_masks[0][0] = 0xffffu;
+        c[0].history.extension_masks[1][0] = 0xffff0000u;
+        c[1].history.extension_masks[0][overlap ? 0 : 1] = 0xffff0000u;
+        uint32_t alloc[2];
+        sched_v7_waterfill(c, 2, 4, 3, alloc);
+        if (alloc[0] != (overlap ? 3u : 2u) || alloc[1] != 2u) return false;
+    }
+    // At 196/256 acceptance the fifth extension clears the 4.8 ms C=2
+    // threshold. The sixth falls short, so both streams receive six rows.
+    {
+        SchedDraftCandidate c[] = {{0, 8, {196, 256}}, {1, 8, {196, 256}}};
+        uint32_t alloc[2];
+        sched_v7_waterfill(c, 2, 2, 14, alloc);
+        if (alloc[0] != 6 || alloc[1] != 6) return false;
+    }
+    // Equal acceptance isolates the affinity term. With equal costs the lowest SID wins.
+    SchedDraftCandidate c[] = {{7, 8, {192, 16}}, {2, 8, {192, 32}}};
+    uint32_t alloc[2];
+    sched_v7_waterfill(c, 2, 2, 1, alloc);
+    if (alloc[0] != 2 || alloc[1] != 1) return false;
+    c[1].history = c[0].history;
+    sched_v7_waterfill(c, 2, 2, 1, alloc);
+    return alloc[0] == 1 && alloc[1] == 2;
+}
+
 int main() {
+    if (!test_waterfill_regrouping()) { std::fprintf(stderr, "Waterfill regrouping failed\n"); return 1; }
+    if (!test_waterfill()) { std::fprintf(stderr, "Waterfill allocation failed\n"); return 1; }
     cudaDeviceProp prop{};
     cudaGetDeviceProperties(&prop, 0);
     std::printf("Device 0: %s (sm_%d%d, %d SMs, %.1f GB)\n",

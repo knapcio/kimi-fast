@@ -8,6 +8,7 @@
 //   4. Live GB10 Hardware Latency Benchmark (TP1 single-GPU AND TP6 per-rank production slice!)
 #include "kimi_dspark_tree.h"
 #include "dspark_kernels.cuh"
+#include "kimi_kernels.cuh"
 
 #include <cuda_bf16.h>
 #include <cuda_fp8.h>
@@ -506,6 +507,209 @@ static bool verify_slots(cudaStream_t st, const char* label, DSparkTreeCtx* ctx,
 }
 
 // ============================================================================
+template<class T>
+struct DeviceArray {
+    T* p{};
+    explicit DeviceArray(size_t n) { cudaMalloc(&p, sizeof(T) * n); }
+    ~DeviceArray() { cudaFree(p); }
+    DeviceArray(const DeviceArray&) = delete;
+};
+
+template<class Launch>
+static float median_head_ms(Launch launch, cudaStream_t stream) {
+    cudaEvent_t start{}, end{};
+    if (cudaEventCreate(&start) != cudaSuccess) return -1;
+    if (cudaEventCreate(&end) != cudaSuccess) { cudaEventDestroy(start); return -1; }
+    for (int i = 0; i < 5; ++i) launch();
+    float samples[7]{};
+    bool ok = true;
+    for (float& sample : samples) {
+        ok &= cudaEventRecord(start, stream) == cudaSuccess;
+        for (int i = 0; i < 10; ++i) launch();
+        ok &= cudaEventRecord(end, stream) == cudaSuccess && cudaEventSynchronize(end) == cudaSuccess;
+        ok &= cudaEventElapsedTime(&sample, start, end) == cudaSuccess;
+    }
+    cudaEventDestroy(start);
+    cudaEventDestroy(end);
+    std::sort(samples, samples + 7);
+    return ok ? samples[3] / 10.f : -1.f;
+}
+
+static bool test_draft_head(const DSparkWeightsRef& w, cudaStream_t stream) {
+    using namespace kimi::dspark;
+    constexpr uint32_t N = 27312, K = DSPARK_HIDDEN, KB = K / 32, max_m = 4;
+    DeviceArray<uint4> packed(size_t(N) * KB);
+    DeviceArray<uint16_t> params(size_t(N) * KB);
+    DeviceArray<uint8_t> x(max_m * K), scales(max_m * KB);
+    DeviceArray<int8_t> act(max_m * K);
+    DeviceArray<float2> factors(max_m * KB);
+    DeviceArray<__nv_bfloat16> logits(max_m * N);
+    if (!packed.p || !params.p || !x.p || !scales.p || !act.p || !factors.p || !logits.p) return false;
+    std::vector<uint16_t> before(max_m * N), after(max_m * N), draft(max_m * N);
+    // Four different real activation rows, one full TP6 vocabulary shard.
+    launch_dspark_act_quant(w.embed_tokens + 1024 * K, x.p, scales.p, max_m, K, stream);
+    const kimi::Fp8Seg target{w.lm_head_w, w.lm_head_s, logits.p, N};
+    auto verify = [&]() {
+        kimi::launch_mxfp8_gemv_multi(x.p, scales.p, &target, 1, K, nullptr, max_m, nullptr, stream);
+    };
+    auto read = [&](std::vector<uint16_t>& dst, size_t count) {
+        return cudaMemcpyAsync(dst.data(), logits.p, count * sizeof(uint16_t),
+                               cudaMemcpyDeviceToHost, stream) == cudaSuccess &&
+               cudaStreamSynchronize(stream) == cudaSuccess;
+    };
+    verify();
+    if (!read(before, before.size())) return false;
+    launch_pack_draft_head(w.lm_head_w, w.lm_head_s, packed.p, params.p, N, stream);
+    size_t local = 0;
+    if (draft_int4_head_local_bytes(&local) != cudaSuccess || local != 0) {
+        std::fprintf(stderr, "Draft GEMV local memory: %zu bytes/thread\n", local);
+        return false;
+    }
+    bool ok = true;
+    for (uint32_t m = 1; m <= max_m; ++m) {
+        const Mxfp8Seg ref{w.lm_head_w, w.lm_head_s, logits.p, N, 0};
+        auto mx = [&]() { launch_dspark_mxfp8_gemv(x.p, scales.p, &ref, 1, m, K, stream); };
+        auto q4 = [&]() {
+            launch_draft_int4_head(packed.p, params.p, x.p, scales.p, act.p, factors.p, logits.p, m, N, stream);
+        };
+        const float ref_ms = median_head_ms(mx, stream);
+        if (!read(after, size_t(m) * N)) return false;
+        const float draft_ms = median_head_ms(q4, stream);
+        if (!read(draft, size_t(m) * N)) return false;
+        double min_cos = 1;
+        for (uint32_t r = 0; r < m; ++r) {
+            double xy = 0, xx = 0, yy = 0;
+            for (uint32_t j = r*N; j < (r+1)*N; ++j) {
+                double a = bf16_to_f32_cpu(after[j]), b = bf16_to_f32_cpu(draft[j]);
+                xx += a*a; yy += b*b; xy += a*b;
+            }
+            const double cos = xy / std::sqrt(xx * yy);
+            if (!std::isfinite(cos)) return false;
+            min_cos = std::min(min_cos, cos);
+        }
+        std::printf("draft head M=%u MXFP8=%.3f ms INT4=%.3f ms speedup=%.2fx min_cos=%.6f local=%zu\n",
+                    m, ref_ms, draft_ms, ref_ms / draft_ms, min_cos, local);
+        ok &= draft_ms > 0 && ref_ms >= 1.8f * draft_ms && min_cos >= 0.997;
+    }
+    verify();
+    return read(after, after.size()) && after == before && ok;
+}
+
+// Instrument the host callbacks: cold capture records them, replay submits the
+// existing graph, and a veto on any rank selects eager on the whole group.
+// check_draft_status is rank-local; `aborts` counts the engine's fail-closed path.
+struct DraftVote {
+    uint32_t votes = 0, records = 0, checks = 0, fault_check = 0, aborts = 0;
+    bool veto = false, fail = false, offered = false, merge_fail = false;
+};
+
+static bool test_single_graph(DSparkWeightsRef weights, cudaStream_t stream) {
+    DraftVote vote{};
+    weights.local_vocab = 27312;
+    weights.callbacks_graph_safe = 1;
+    weights.shortlist_merge_user = weights.agree_batch_launch_user = &vote;
+    weights.shortlist_merge_fn = [](void* p, uint32_t*, float*, float*, uint32_t, cudaStream_t) {
+        auto& v = *static_cast<DraftVote*>(p);
+        ++v.records;
+        return v.merge_fail ? 1 : 0;
+    };
+    weights.agree_batch_launch = [](void* p, KimiFastStatus status, uint8_t* use) {
+        auto& v = *static_cast<DraftVote*>(p);
+        ++v.votes;
+        v.offered = *use;
+        if (v.veto) *use = 0;
+        return v.fail ? KIMI_FAST_ERR_CUDA : status;
+    };
+    weights.check_draft_status = [](void* p, KimiFastStatus status) {
+        auto& v = *static_cast<DraftVote*>(p);
+        if (++v.checks == v.fault_check) status = KIMI_FAST_ERR_RDMA;  // Peer fault seen locally.
+        v.aborts += status != KIMI_FAST_OK;
+        return status;
+    };
+    DSparkTreeCtx* ctx = nullptr;
+    if (dspark_tree_init(&weights, 64, &ctx) != KIMI_FAST_OK) return false;
+    auto run = [&](uint32_t i, cudaStream_t st, DSparkDraftTree& tree, KimiStepState& state) {
+        auto cfg = dspark_tree_default_config();
+        cfg.budget_B = 6 + 2 * i;
+        // Move both ends of a wrapped KV window and change the tree budget,
+        // root, and input pointer while keeping the capture signature constant.
+        const uint32_t pos = 63 + i;
+        dspark_tree_set_kv_min_pos(ctx, 62 + i / 2);
+        return dspark_tree_draft_step_ctx_bf16(ctx, weights.embed_tokens + (200 + i) * DSPARK_HIDDEN,
+            1, pos, 100 + i, &cfg, &state, &tree, nullptr, st);
+    };
+    DSparkDraftTree reference[4]{}, tree{};
+    KimiStepState states[4]{}, state{};
+    bool ok = true;
+    for (uint32_t i = 0; i < 4; ++i) {
+        cudaStream_t eager[] = {nullptr, cudaStreamLegacy, cudaStreamPerThread, nullptr};
+        ok &= run(i, eager[i], reference[i], states[i]) == KIMI_FAST_OK && !vote.offered;
+    }
+    vote.fail = true;
+    ok &= run(0, stream, tree, state) == KIMI_FAST_ERR_CUDA;
+    vote.fail = false;
+    dspark_tree_reset(ctx);
+    for (uint32_t i = 0; i < 4; ++i) {
+        vote.veto = i == 2;
+        const auto old_records = vote.records;
+        ok &= run(i, stream, tree, state) == KIMI_FAST_OK && vote.offered;
+        ok &= vote.records - old_records == uint32_t(i == 0 || vote.veto);
+        ok &= !std::memcmp(&tree, &reference[i], sizeof(tree)) &&
+              state.active_rows == states[i].active_rows && state.kv_len == states[i].kv_len &&
+              state.dspark_branches == states[i].dspark_branches && state.flags == states[i].flags &&
+              !std::memcmp(state.tokens, states[i].tokens, sizeof(state.tokens)) &&
+              !std::memcmp(state.positions, states[i].positions, sizeof(state.positions)) &&
+              !std::memcmp(state.tree_parent, states[i].tree_parent, sizeof(state.tree_parent)) &&
+              !std::memcmp(state.ancestor_mask, states[i].ancestor_mask, sizeof(state.ancestor_mask));
+    }
+    // Change the tap source as well as the graph signature. Non-projected taps
+    // run FC inside the graph, and zero pending taps must skip all KV appends.
+    for (uint32_t taps : {2u, 0u}) {
+        for (uint32_t i = 0; i < 2; ++i) {
+            const uint32_t pos = 72 + 2 * i;
+            dspark_tree_set_kv_min_pos(ctx, pos - taps);
+            const __nv_bfloat16* ptrs[DSPARK_NUM_TAPS];
+            for (uint32_t t = 0; t < DSPARK_NUM_TAPS; ++t)
+                ptrs[t] = weights.embed_tokens + (200 + 2 * t + i) * DSPARK_HIDDEN;
+            auto cfg = dspark_tree_default_config();
+            auto call = [&](cudaStream_t st, DSparkDraftTree& output) {
+                return dspark_tree_draft_step_5ptrs(ctx, ptrs, taps, pos, 200 + i, &cfg,
+                                                    nullptr, &output, nullptr, st);
+            };
+            DSparkDraftTree expected{};
+            ok &= call(nullptr, expected) == KIMI_FAST_OK;
+            const auto records = vote.records;
+            ok &= call(stream, tree) == KIMI_FAST_OK && vote.records - records == (i == 0);
+            ok &= !std::memcmp(&tree, &expected, sizeof(tree));
+        }
+    }
+    // The happy path never fails closed.
+    ok &= vote.aborts == 0;
+    // A communicator fault is seen first at graph submission, then at readback
+    // after a successful submission. Each fails closed once and publishes no tree.
+    vote.fault_check = vote.checks + 1;
+    dspark_tree_reset(ctx);
+    ok &= run(0, stream, tree, state) == KIMI_FAST_ERR_RDMA && vote.aborts == 1;
+    ok &= cudaStreamSynchronize(stream) == cudaSuccess;
+    vote.fault_check = vote.checks + 2;
+    tree.num_nodes = 0;
+    state.active_rows = 0;
+    ok &= run(0, stream, tree, state) == KIMI_FAST_ERR_RDMA && vote.aborts == 2;
+    ok &= tree.num_nodes == 0 && state.active_rows == 0;
+    ok &= cudaStreamSynchronize(stream) == cudaSuccess;
+    // A veto forces eager execution of a cached signature. A callback failing on
+    // this rank alone must reach the fail-closed check instead of returning silently.
+    vote.veto = vote.merge_fail = true;
+    dspark_tree_reset(ctx);
+    const auto checks = vote.checks;
+    ok &= run(0, stream, tree, state) == KIMI_FAST_ERR_RDMA;
+    ok &= vote.checks == checks + 1 && vote.aborts == 3 && tree.num_nodes == 0 && state.active_rows == 0;
+    ok &= cudaStreamSynchronize(stream) == cudaSuccess;
+    vote.veto = vote.merge_fail = false;
+    dspark_tree_free(ctx);
+    return ok && vote.votes == 20 && vote.checks == 27;
+}
+
 // Batched draft slots, KV history updates, sharded FC, and invalid requests.
 // ============================================================================
 static bool test_batched_dspark_slots(const DSparkWeightsRef& w) {
@@ -514,6 +718,12 @@ static bool test_batched_dspark_slots(const DSparkWeightsRef& w) {
     cudaStream_t st = nullptr;
     if (cudaStreamCreateWithFlags(&st, cudaStreamNonBlocking) != cudaSuccess) {
         std::fprintf(stderr, "FAIL: cudaStreamCreateWithFlags failed\n");
+        return false;
+    }
+
+    if (!test_single_graph(w, st) || !test_draft_head(w, st)) {
+        cudaStreamDestroy(st);
+        std::fprintf(stderr, "C=1 graph parity or draft head benchmark failed\n");
         return false;
     }
 

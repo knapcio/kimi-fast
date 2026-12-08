@@ -457,7 +457,7 @@ KimiFastStatus KimiEngine::apply_gumbel_sampling_if_needed(const uint64_t* abs_p
 }
 
 KimiFastStatus KimiEngine::enqueue_extract_logprobs(
-    const uint32_t* row_indices, uint32_t count, uint32_t top_k, cudaStream_t st)
+    const uint32_t* row_indices, const uint32_t* d_winners, uint32_t count, uint32_t top_k, cudaStream_t st)
 {
     if (count == 0u || top_k == 0u || !w_lm_head || !final_norm) return KIMI_FAST_OK;
     if (count > KIMI_MAX_DECODE_M) return KIMI_FAST_ERR_INVALID_ARG;
@@ -477,7 +477,7 @@ KimiFastStatus KimiEngine::enqueue_extract_logprobs(
 
     launch_vocab_local_logprobs(
         logits_local, vocab_offset, vocab_count,
-        d_rows_ptr, d_out_tokens, count, k_eff, d_lp_local_shards, st);
+        d_rows_ptr, d_winners, count, k_eff, d_lp_local_shards, st);
 
     const uint32_t merge_ranks = rdma_enabled ? comm_mem.ranks : 1u;
     if (rdma_enabled) {
@@ -627,7 +627,7 @@ KimiFastStatus KimiEngine::finalize_logprobs_synced(
 }
 
 KimiFastStatus KimiEngine::run_profiled_pass(uint32_t active_m, bool inplace_kda, bool tree_mla, bool with_greedy_argmax) {
-    uint32_t max_m = inplace_kda ? 1u : ((active_m <= 4u) ? 4u : ((active_m <= 6u) ? 6u : ((active_m <= 8u) ? 8u : 16u)));
+    const uint32_t max_m = verify_caps[verify_bucket(active_m, inplace_kda)];
     uint32_t max_groups = max_m * KIMI_TOP_K;
     ProfileAcc prof{};
     prof.pool.reserve(2048);
@@ -660,7 +660,7 @@ bool KimiEngine::capture_one(cudaGraph_t& g, cudaGraphExec_t& ge, uint32_t max_m
 
 bool KimiEngine::capture_graphs() {
     if (graphs_captured) return true;
-    if (!capture_one(graph_m1, graph_m1_exec, 1u, 16u, true, false, true, true)) return false;
+    if (!capture_one(verify_graphs[0][0].graph, verify_graphs[0][0].exec, 1u, 16u, true, false, true, true)) return false;
     graphs_captured = true;
     return true;
 }
@@ -687,67 +687,23 @@ bool KimiEngine::ensure_prefill_graph_synced() {
 bool KimiEngine::ensure_static_graph_synced(uint32_t active_rows, bool inplace_m1, bool is_gumbel, cudaGraphExec_t* out_ge) {
     if (!out_ge) return false;
     *out_ge = nullptr;
-    cudaGraph_t* g_ptr = nullptr;
-    cudaGraphExec_t* ge_ptr = nullptr;
-    uint32_t max_m = 1u, max_groups = 16u;
-    bool inplace = false, tree_mla = false, with_greedy = !is_gumbel;
-    if (is_gumbel) {
-        if (inplace_m1) {
-            g_ptr = &graph_m1_noarg; ge_ptr = &graph_m1_noarg_exec;
-            max_m = 1u; max_groups = 16u; inplace = true; tree_mla = false;
-        } else if (active_rows <= 4u) {
-            g_ptr = &graph_m4_noarg; ge_ptr = &graph_m4_noarg_exec;
-            max_m = 4u; max_groups = 64u; inplace = false; tree_mla = true;
-        } else if (active_rows <= 6u) {
-            g_ptr = &graph_m6_noarg; ge_ptr = &graph_m6_noarg_exec;
-            max_m = 6u; max_groups = 96u; inplace = false; tree_mla = true;
-        } else if (active_rows <= 8u) {
-            g_ptr = &graph_m8_noarg; ge_ptr = &graph_m8_noarg_exec;
-            max_m = 8u; max_groups = 128u; inplace = false; tree_mla = true;
-        } else {
-            g_ptr = &graph_m12_noarg; ge_ptr = &graph_m12_noarg_exec;
-            max_m = 16u; max_groups = 256u; inplace = false; tree_mla = true;
-        }
-    } else {
-        if (inplace_m1) {
-            g_ptr = &graph_m1; ge_ptr = &graph_m1_exec;
-            max_m = 1u; max_groups = 16u; inplace = true; tree_mla = false;
-        } else if (active_rows <= 4u) {
-            g_ptr = &graph_m4; ge_ptr = &graph_m4_exec;
-            max_m = 4u; max_groups = 64u; inplace = false; tree_mla = true;
-        } else if (active_rows <= 6u) {
-            g_ptr = &graph_m6; ge_ptr = &graph_m6_exec;
-            max_m = 6u; max_groups = 96u; inplace = false; tree_mla = true;
-        } else if (active_rows <= 8u) {
-            g_ptr = &graph_m8; ge_ptr = &graph_m8_exec;
-            max_m = 8u; max_groups = 128u; inplace = false; tree_mla = true;
-        } else {
-            g_ptr = &graph_m12; ge_ptr = &graph_m12_exec;
-            max_m = 16u; max_groups = 256u; inplace = false; tree_mla = true;
-        }
-    }
-    if (*ge_ptr != nullptr) {
-        *out_ge = *ge_ptr;
-        return true;
-    }
-    bool ok = capture_one(*g_ptr, *ge_ptr, max_m, max_groups, inplace, tree_mla, true, with_greedy);
-    if (has_ctrl) {
-        int32_t rc = sync_ctrl_status(ok ? KIMI_BATCH_OK : KIMI_BATCH_ERR_CUDA);
-        if (rc != KIMI_BATCH_OK) {
-            if (*ge_ptr) { cudaGraphExecDestroy(*ge_ptr); *ge_ptr = nullptr; }
-            if (*g_ptr)  { cudaGraphDestroy(*g_ptr); *g_ptr = nullptr; }
+    // Slot zero uses in-place KDA. A single speculative root still uses tree KDA.
+    const size_t index = verify_bucket(active_rows, inplace_m1);
+    auto& slot = verify_graphs[is_gumbel][index];
+    if (!slot.exec) {
+        const auto cap = verify_caps[index];
+        bool ok = capture_one(slot.graph, slot.exec, cap, cap * KIMI_TOP_K, inplace_m1,
+                              !inplace_m1, true, !is_gumbel);
+        if (has_ctrl) ok = sync_ctrl_status(ok ? KIMI_BATCH_OK : KIMI_BATCH_ERR_CUDA) == KIMI_BATCH_OK;
+        if (!ok) {
+            if (slot.exec) cudaGraphExecDestroy(slot.exec);
+            if (slot.graph) cudaGraphDestroy(slot.graph);
+            slot = {};
             return false;
         }
-        *out_ge = *ge_ptr;
-        return (*out_ge != nullptr);
     }
-    if (!ok) {
-        if (*ge_ptr) { cudaGraphExecDestroy(*ge_ptr); *ge_ptr = nullptr; }
-        if (*g_ptr)  { cudaGraphDestroy(*g_ptr); *g_ptr = nullptr; }
-        return false;
-    }
-    *out_ge = *ge_ptr;
-    return (*out_ge != nullptr);
+    *out_ge = slot.exec;
+    return slot.exec != nullptr;
 }
 
 // Dynamic eager forward pass for kv_len + M > 2048 using exact ctx_v6 causal Top-2048 DSA

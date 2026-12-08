@@ -7,6 +7,7 @@
 //   [V8-6] Batched kv_len > 2048 (2560-tok) Exact Causal DSA Top-2048 Parity (C=2 vs C=1, 0 diffs!)
 //   [V8-8] C=1 Speculative Step Straddling 256-Tok Boundary + Prefix-Hit Exact Parity (0 diffs!)
 //   [V8-9] Skewed Immediate Release/Reacquire Churn + Fail-Closed top_p < 1.0 at T > 0 Rejection
+#include "../src/engine_state.h"
 #include "kimi_fast.h"
 #include "kimi_fast_batch.h"
 #include "kimi_comm_v5_ext.h"
@@ -531,6 +532,56 @@ static int test_v8_1_to_4_real_engine() {
     return ok8 ? 0 : 1;
 }
 
+// Request logprobs only on the second sample row. Poison the single-stream
+// winners so using that buffer for either sampler deterministically fails.
+static bool check_batch_winner_logprobs(KimiFastHandle* h, float temperature) {
+    auto& engine = *h->eng;
+    uint32_t sids[2]{}, hit = 0;
+    for (uint32_t i = 0; i < 2; ++i) {
+        const uint32_t prompt[] = {791, 1000 + i};
+        if (kimi_fast_seq_acquire(h, prompt, 2, 42 + i, temperature, 1.0f, 3,
+                                  &sids[i], &hit) != KIMI_BATCH_OK) return false;
+    }
+    std::sort(sids, sids + 2);  // Scheduler rows follow sequence ID order.
+    if (kimi_fast_seq_set_logprobs(h, sids[1], 1) != KIMI_BATCH_OK) return false;
+    for (uint32_t step = 0; step < 3; ++step) {
+        KimiBatchSeqResult result[2]{};
+        if (cudaMemsetAsync(engine.d_out_tokens, 0xff, 2 * sizeof(uint32_t), engine.stream_main) != cudaSuccess ||
+            kimi_fast_batch_step(h, sids, 2, result) != KIMI_BATCH_OK) return false;
+        KimiTokenLogprob lp{};
+        uint32_t count = 0;
+        if (kimi_fast_seq_step_logprobs(h, sids[1], &lp, 1, &count) != KIMI_BATCH_OK ||
+            result[1].num_tokens != 1 || count != 1 || lp.top_k != 1 || lp.token_id != result[1].tokens[0]) return false;
+        const auto top = lp.top_token_ids[0];
+        if (temperature == 0 && top != lp.token_id) return false;
+        // The common normalization cancels, including when Gumbel picks a
+        // token outside the requested top-K.
+        __nv_bfloat16 chosen_logit, top_logit;
+        const auto* logits = engine.logits_local + engine.vocab_count;
+        const uint32_t chosen_idx = lp.token_id - engine.vocab_offset;
+        const uint32_t top_idx = top - engine.vocab_offset;
+        if (chosen_idx >= engine.vocab_count || top_idx >= engine.vocab_count ||
+            cudaMemcpy(&chosen_logit, logits + chosen_idx, sizeof(chosen_logit), cudaMemcpyDeviceToHost) != cudaSuccess ||
+            cudaMemcpy(&top_logit, logits + top_idx, sizeof(top_logit), cudaMemcpyDeviceToHost) != cudaSuccess) return false;
+        const float delta = __bfloat162float(chosen_logit) - __bfloat162float(top_logit);
+        if (!(std::fabs(lp.logprob - lp.top_logprobs[0] - delta) <= 1e-5f)) return false;
+    }
+    return kimi_fast_seq_release(h, sids[0]) == KIMI_BATCH_OK && kimi_fast_seq_release(h, sids[1]) == KIMI_BATCH_OK;
+}
+
+static int test_batch_winner_logprobs() {
+    KimiFastConfig cfg{};
+    cfg.pack_path = get_model_dir();
+    cfg.world_size = 1;
+    cfg.max_context = 512;
+    KimiFastHandle* h = nullptr;
+    if (kimi_fast_init(&cfg, &h) != KIMI_FAST_OK) return 1;
+    const bool ok = check_batch_winner_logprobs(h, 0.0f) && check_batch_winner_logprobs(h, 0.85f);
+    kimi_fast_free(h);
+    std::printf("Batched greedy and Gumbel winner logprobs: %s\n", ok ? "PASS" : "FAIL");
+    return ok ? 0 : 1;
+}
+
 static bool check_sharded_allocation(uint32_t tokens, double& gib) {
     auto cfg = sched_v7_default_config(SCHED_KV_BF16_EXACT);
     cfg.world_size = 6u;
@@ -846,13 +897,37 @@ static int test_v8_5_sharded_kv_and_rdma_partial_merge() {
     return ok5 ? 0 : 1;
 }
 
+static bool test_c1_verify_budget() {
+    DSparkDraftTree tree{};
+    tree.num_nodes = 12;
+    std::fill_n(tree.step_conf, 3, 0.97f);
+    for (uint32_t i = 1; i < 6; ++i) tree.path_prob[i] = 1.0f - 0.02f * i;
+    // At 2.4 ms per extra row this tail increased the predicted rate.
+    // Charge for both rows of each wider verify bucket.
+    std::fill_n(tree.path_prob + 6, 6, 0.18f);
+    for (uint32_t cap : {6u, 8u, 10u, 12u}) {
+        std::fill(tree.path_prob + 6, tree.path_prob + cap, 0.60f);
+        if (kimi::KimiEngine::choose_verify_budget(tree, true) != cap) return false;
+    }
+    tree.num_nodes = 7;
+    if (kimi::KimiEngine::choose_verify_budget(tree, true) != 6) return false;
+    tree.num_nodes = 12;
+    if (kimi::KimiEngine::choose_verify_budget(tree, false) != 6) return false;
+    std::fill_n(tree.step_conf, 3, 0.90f);
+    if (kimi::KimiEngine::choose_verify_budget(tree, true) != 6) return false;
+    tree.step_conf[0] = 0.30f;
+    return kimi::KimiEngine::choose_verify_budget(tree, true) == 4;
+}
+
 int main() {
     setvbuf(stdout, nullptr, _IONBF, 0);
     printf("=== libkimi_fast.so v8 Continuous Batching + Prefix Cache + 1M-3M Sharded KV Gate ===\n");
+    if (!test_c1_verify_budget()) { std::fprintf(stderr, "Single-stream verify budget failed\n"); return 1; }
     int rc = 0;
     // Run fork()-based live 2-process RDMA test BEFORE parent initializes CUDA!
     rc |= test_v8_5_sharded_kv_and_rdma_partial_merge();
     rc |= test_v8_1_to_4_real_engine();
+    rc |= test_batch_winner_logprobs();
     printf("=== v8 Silicon Gate Summary: %s ===\n", rc == 0 ? "ALL PASS" : "FAIL");
     return rc;
 }

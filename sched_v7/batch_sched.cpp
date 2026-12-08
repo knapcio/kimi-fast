@@ -3,12 +3,125 @@
 #include "sched_internal.h"
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
 #include <vector>
 
+namespace {
+using ExpertMask = std::array<uint32_t, (KIMI_EXPERTS + 31) / 32>;
+
+ExpertMask expert_mask(const uint32_t* ids) {
+    ExpertMask mask{};
+    for (uint32_t k = 0; k < KIMI_TOP_K; ++k) {
+        const auto id = ids[k];
+        if (id < KIMI_EXPERTS) mask[id / 32] |= 1u << (id % 32);
+    }
+    return mask;
+}
+
+// The mandatory root is already allocated. Only the next extension can
+// contribute new experts, and only after it wins a row.
+const uint32_t* next_mask(const SchedDraftHistory& history, uint32_t allocated) {
+    if (allocated > history.extension_rows || allocated >= SCHED_MAX_TREE_PER_SEQ) return nullptr;
+    return history.extension_masks[allocated - 1];
+}
+
+uint32_t marginal_cost_q4(const SchedDraftHistory& history, uint32_t allocated, const ExpertMask& batch_union) {
+    const auto* mask = next_mask(history, allocated);
+    if (!mask) return 32 + history.experts_q4;
+    uint32_t unseen = 0;
+    for (size_t w = 0; w < batch_union.size(); ++w)
+        unseen += __builtin_popcount(mask[w] & ~batch_union[w]);
+    return 32 + 16 * unseen;
+}
+}
+
 extern "C" {
+
+void sched_v7_update_draft_history(const BatchedStepDescriptor* batch, const SchedSeqCommitReq* commits,
+                                   const uint32_t* ids, SchedDraftHistory* histories, uint32_t max_seqs) {
+    if (!batch || !commits || !ids || !histories || batch->num_seqs > max_seqs ||
+        batch->num_seqs > SCHED_MAX_SEQS || batch->num_rows > SCHED_MAX_BATCH_ROWS) return;
+    for (uint32_t i = 0; i < batch->num_seqs; ++i) {
+        const auto& slice = batch->seqs[i];
+        if (!slice.row_count || slice.row_count > SCHED_MAX_TREE_PER_SEQ || slice.row_start >= batch->num_rows ||
+            slice.row_count > batch->num_rows - slice.row_start || commits[i].accepted_count > slice.row_count) return;
+    }
+    for (uint32_t i = 0; i < batch->num_seqs; ++i) {
+        const auto& slice = batch->seqs[i];
+        if (!commits[i].accepted_count) continue;
+        auto& history = histories[i];
+        const auto root = expert_mask(ids + slice.row_start * KIMI_TOP_K);
+        std::copy(root.begin(), root.end(), history.root_mask);
+        const uint32_t proposed = slice.row_count - 1;
+        history.extension_rows = proposed;
+        if (!proposed) continue;
+        const auto ratio = std::clamp(256 * (commits[i].accepted_count - 1) / proposed, 16u, 248u);
+        history.acceptance_q8 = (3 * history.acceptance_q8 + ratio + 2) / 4;
+
+        ExpertMask extensions{};
+        for (uint32_t r = 1; r < slice.row_count; ++r) {
+            const auto mask = expert_mask(ids + (slice.row_start + r) * KIMI_TOP_K);
+            for (size_t w = 0; w < extensions.size(); ++w) {
+                history.extension_masks[r - 1][w] = mask[w];
+                extensions[w] |= mask[w] & ~root[w];
+            }
+        }
+        uint32_t added = 0;
+        for (auto bits : extensions) added += __builtin_popcount(bits);
+        history.experts_q4 = (3 * history.experts_q4 + (16 * added + proposed / 2) / proposed + 2) / 4;
+    }
+}
+
+void sched_v7_waterfill(const SchedDraftCandidate* candidates, uint32_t count,
+                        uint32_t concurrency, uint32_t extra_rows, uint32_t* rows) {
+    if (!count || count > SCHED_MAX_SEQS) return;
+    std::array<uint32_t, SCHED_MAX_SEQS> survival;
+    ExpertMask batch_union{};
+    uint32_t floor_remaining = 0;
+    for (uint32_t i = 0; i < count; ++i) {
+        for (size_t w = 0; w < batch_union.size(); ++w)
+            batch_union[w] |= candidates[i].history.root_mask[w];
+        rows[i] = 1;
+        if (candidates[i].max_rows >= 2) ++floor_remaining;
+        survival[i] = candidates[i].history.acceptance_q8 << 16;
+    }
+    // Reference step throughput (tokens/s) at the active concurrency.
+    const uint32_t rate = concurrency <= 1 ? 32 : concurrency == 2 ? 41 : concurrency <= 4 ? 58 : 79;
+    for (uint32_t total = concurrency; extra_rows; --extra_rows, ++total) {
+        uint32_t best = count, best_cost = 0;
+        for (uint32_t i = 0; i < count; ++i) {
+            const auto& c = candidates[i];
+            if (rows[i] >= c.max_rows || (floor_remaining && rows[i] != 1)) continue;
+            const uint32_t cost = marginal_cost_q4(c.history, rows[i], batch_union);
+            // Use the measured C=2 slope below twelve total rows.
+            uint32_t time_q4_us = cost * 440;
+            if (concurrency == 2 && total < 12) time_q4_us = std::min(time_q4_us, 16u * 4800);
+            // The Q8 mean per-row acceptance understates deep-row survival. At C=2 the hurdle
+            // only prunes beyond the measured ten-row budget (5+5 measured 41.2 tok/s).
+            const bool c2_fill = concurrency == 2 && total < 10;
+            if (!floor_remaining && !c2_fill &&
+                uint64_t(survival[i]) * 16000000 <= (1ull << 24) * rate * time_q4_us) continue;
+            if (best != count) {
+                const auto left = uint64_t(survival[i]) * best_cost;
+                const auto right = uint64_t(survival[best]) * cost;
+                if (left < right || (left == right && c.seq_id >= candidates[best].seq_id)) continue;
+            }
+            best = i;
+            best_cost = cost;
+        }
+        if (best == count) break;
+        const auto& history = candidates[best].history;
+        if (const auto* mask = next_mask(history, rows[best])) {
+            for (size_t w = 0; w < batch_union.size(); ++w) batch_union[w] |= mask[w];
+        }
+        if (floor_remaining) --floor_remaining;
+        ++rows[best];
+        survival[best] = uint32_t(uint64_t(survival[best]) * history.acceptance_q8 / 256);
+    }
+}
 
 SchedAdaptivePlan sched_v7_adaptive_tree_budget(
     uint32_t concurrency_C, float ema_accept_rate, uint32_t max_batch_rows)

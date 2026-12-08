@@ -147,12 +147,12 @@ The defaults below apply when the variable is unset. Set engine configuration co
 | `KIMI_FAST_PF_V7_CHUNK_M` | 4,096 rows, or 1,536 when a sharded pool exceeds 2,097,152 tokens | Sets the prefill chunk size and workspace capacity (256–4,096 rows). |
 | `KIMI_FAST_TEMPERATURE` | 0 | Sets the engine sampling temperature. Zero selects greedy decoding. |
 | `KIMI_FAST_SEED` | 42 | Sets the engine's default Philox sampling seed. |
-| `KIMI_FAST_SPEC_BUDGET` | 6 | Sets the speculative tree node budget (1–16). The frontend also sets it from `--tree-budget`. |
+| `KIMI_FAST_SPEC_BUDGET` | 12 | Sets the speculative tree node ceiling (1–16). C=1 chooses among 4, 6, 8, 10 and 12 rows using draft confidence. Above six rows, each additional two-row bucket must improve estimated accepted tokens per millisecond. The frontend also sets it from `--tree-budget`. |
 | `KIMI_FAST_SPEC_WIDTH` | 4 | Sets the maximum draft tree branching width (1–8). |
-| `KIMI_FAST_SPEC_DEPTH` | 5 | Sets the maximum draft tree depth (1–7). |
+| `KIMI_FAST_SPEC_DEPTH` | 7 | Sets the maximum draft tree depth (1–7). |
 | `KIMI_FAST_SAM` | On | Enables the suffix automaton for prompt n-gram speculation. Set to `0` to disable it. |
 | `KIMI_FAST_SAM_BYPASS` | On | Allows an exact suffix-automaton copy match to bypass the drafter. |
-| `KIMI_FAST_BATCH_SPEC` | On | Enables DSpark speculation for eligible concurrent sequences. |
+| `KIMI_FAST_BATCH_SPEC` | On | Enables DSpark speculation for eligible concurrent sequences. Each eligible stream gets one draft row when the budget permits. Surplus rows must beat the estimated step rate, accounting for experts shared with the current batch’s roots and awarded rows. Exception: at C=2, surplus rows fill to ten total rows without the rate check when the row budget and per-stream row caps permit. |
 | `KIMI_FAST_PREFILL_V7` | On in v7 builds | Set to `0` to use the earlier prefill path. |
 | `KIMI_COMM_V5_PREFILL_PEER_MB` | 4 MiB | Sets the default per-peer prefill transport buffer size (4–16 MiB). |
 | `KIMI_COMM_V5_PROXY_RT` | On | Allows the communication proxy to request elevated scheduling priority. |
