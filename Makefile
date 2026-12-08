@@ -85,7 +85,7 @@ $(SPEC_BOOST_LIB): spec_boost_v7/kimi_spec_boost_v7.h spec_boost_v7/sam_grace.hp
 $(V5K_LIB): kernels_v5/kda_mla_v5.cu kernels_v5/moe_prefill_full.cu
 	$(MAKE) -C kernels_v5 CUDA_HOME="$(CUDA_HOME)" NVCC="$(NVCC)" build/libkimi_v5_kernels.a
 
-$(CTX_LIB): ctx_v6/kimi_ctx_v6.h ctx_v6/dsa_indexer.cu ctx_v6/tree_mla_paged.cu
+$(CTX_LIB): ctx_v6/kimi_ctx_v6.h ctx_v6/ctx_v6_bounds.cuh ctx_v6/dsa_indexer.cu ctx_v6/tree_mla_paged.cu
 	$(MAKE) -C ctx_v6 CUDA_HOME="$(CUDA_HOME)" NVCC="$(NVCC)" CUDA_LIB="$(CUDA_LIB)" libkimi_ctx_v6.a
 
 $(COMM_LIB): sched_v7/sched_page.h comm_v5/kimi_comm_v5.h comm_v5/comm_ptx_v5.cuh comm_v5/comm_prefill_v5.cuh comm_v5/comm_proxy_v5.cpp comm_v5/comm_decode_v5.cu comm_v5/comm_prefill_v5.cu include/kimi_ptx.cuh include/kimi_postwht_pack.cuh

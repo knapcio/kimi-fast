@@ -141,17 +141,42 @@ Measured on a single GB10 node (`B = 12`, `kv = 128`, 14 `sm_121a` kernels):
 | **TP6 slice (2-pass Beam-Tree)** | `211 µs` + `2,236 µs` + `3,353 µs` | `840 µs` | `56 µs` + `142 µs` | **6.947 ms** |
 | TP1 unsharded (1-pass, `3.6 GB`) | `1,188 µs` + `10,172 µs` | `5,180 µs` | `63 µs` + `144 µs` | 16.75 ms |
 
-### B. `ctx_v6/` (`libkimi_ctx_v6.a`) — Exact `1M` Sharded Context & Certified DSA Pruning
+### B. `ctx_v6/` (`libkimi_ctx_v6.a`) — Exact `1M` Sharded Context & Certified Sub-Page DSA Pruning
 
-Measured on a single GB10 node (CUDA events; exact BF16 KV = **`5.53 GiB/rank`** per `1M` tokens across 6 Sparks vs `33.00 GiB/rank` replicated):
+Measured on a single GB10 node (CUDA events; exact BF16 KV = **`5.53 GiB/rank`** per `1M` tokens across 6 Sparks vs `33.00 GiB/rank` replicated). `ctx_v6/test_ctx_v6` TEST 5 (warm, back-to-back, page-topic keys; Exhaustive and Pruned are both exact):
 
 | Context Config | `M` | Exhaustive DSA | Pruned DSA (Pruned %) | Tree-MLA (6-Rank Merge) | Exactness |
 |---|---:|---:|---:|---:|---|
-| `8K` Replicated | 1 | `204.6 µs` | `204.3 µs` (`0.0%`) | `129.5 µs` (n/a) | `0/2048` diffs |
-| `64K` Replicated | 8 | `1,426.4 µs` | `643.4 µs` (`90.2%`) | `333.8 µs` (n/a) | `0/2048` diffs |
-| `262K` Replicated | 1 | `820.6 µs` | `471.3 µs` (`90.5%`) | `138.3 µs` (n/a) | `0/2048` diffs |
-| **`1M` Sharded (1/6/rank)** | **1** | `617.5 µs` | **`523.2 µs`** (`90.5%`) | **`110.6 µs`** (`22.5 µs` / `4.6 µs`) | **`0/2048` diffs** |
-| **`1M` Sharded (1/6/rank)** | **8** | `3,538.2 µs` | **`846.6 µs`** (`90.5%`) | **`301.1 µs`** (`22.5 µs`) | **`0/2048` diffs** |
+| `8K` Replicated | 1 | `82.0 µs` | `82.1 µs` (`0.0%`) | `237.7 µs` (n/a) | `0/2048` diffs |
+| `64K` Replicated | 8 | `533.1 µs` | `207.8 µs` (`90.2%`) | `322.6 µs` (n/a) | `0/2048` diffs |
+| `262K` Replicated | 1 | `381.6 µs` | `169.4 µs` (`90.5%`) | `241.7 µs` (n/a) | `0/2048` diffs |
+| **`1M` Sharded (1/6/rank)** | **1** | `294.0 µs` | **`155.1 µs`** (`90.5%`) | **`199.1 µs`** (`22.5 µs` / `4.3 µs`) | **`0/2048` diffs** |
+| **`1M` Sharded (1/6/rank)** | **8** | `1,302.0 µs` | **`341.4 µs`** (`90.5%`) | **`334.3 µs`** (`22.5 µs`) | **`0/2048` diffs** |
+
+Certified pruning uses 64-token sub-pages: each sub-page stores an 8-bit box + ball certificate inside the
+page box (`400 B`, `1600 B/page`). Every code is checked against the exact device decode when it is built,
+so `min(box, ball)` per head remains a strict FP32 upper bound with rounding slack. Seeds are the top sub-pages
+by bound, followed by an exact seed threshold, a sub-page filter, and a persistent scorer over a compact
+work list. Scores are bit-identical to the strided pipeline. Metadata is `49.3 MiB/rank` (page + sub-page) at
+`1M` sharded and `98.5 MiB/rank` at `2M` (`+25.0` / `+50.0 MiB` over page bounds).
+
+Cold-L2 A/B (`ctx_v6/bench_ctx_v6_prune`, 96 MiB L2 flush before every call, `v1.2.0` → this build; every case
+`0/2048` diffs on all M rows vs exhaustive):
+
+| Keys | Context | `M` | `v1.2.0` pruned (pruned %) | Now pruned (pruned %) | Now exhaustive |
+|---|---|---:|---:|---:|---:|
+| page-topic | `1M` sharded r0 | 1 / 6 / 8 | `551` / `756` / `885 µs` (`90.5%`) | **`211` / `342` / `392 µs`** (`90.6%`) | `317` / `1,038` / `1,358 µs` |
+| temporal (~85-tok topics) | `1M` sharded r0 | 1 / 6 / 8 | `825` / `3,138` / `3,956 µs` (`0.0%`) | **`199` / `369` / `415 µs`** (`87.6%`) | `315` / `1,039` / `1,364 µs` |
+| temporal | `262K` replicated | 1 / 6 / 8 | `1,017` / `4,363` / `5,636 µs` (`0.0%`) | **`252` / `481` / `579 µs`** (`87.5%`) | `449` / `1,488` / `2,034 µs` |
+| real L3 weights | `262K` replicated | 1 / 6 / 8 | `1,050` / `4,197` / `5,467 µs` (`0.0%`) | **`315` / `1,465` / `1,972 µs`** (`58.9` / `20.6` / `15.8%`) | `421` / `1,488` / `2,008 µs` |
+| real L3 weights | `1M` sharded r0 | 1 / 6 / 8 | `825` / `2,965` / `3,728 µs` (`0.0%`) | `370` / `1,157` / `1,462 µs` (`~5%`) | `302` / `1,056` / `1,353 µs` |
+| random (worst case) | `1M` sharded r0 | 1 / 6 / 8 | `801` / `2,949` / `3,687 µs` (`0.0%`) | `417` / `1,206` / `1,523 µs` (`0.0%`) | `337` / `1,046` / `1,366 µs` |
+
+Page-topic keys stay at `~90.6%`: one topic per 256-token page already makes page bounds as tight as
+per-block certificates can get. Where pruning cannot help (random, `~5%` real-weight at `1M`), the bound
+and seed pass cost up to `+270 µs` over the new exhaustive path, but every case is still `1.9–3.2×` faster
+than `v1.2.0`. "real L3 weights" projects synthetic topic hidden states through the real layer-3 indexer
+`wk` / `k_norm` / `wq_b` / `weights_proj`; it is not a long-context KV capture.
 
 ### C. `sched_v7/` (`libkimi_sched_v7.a`) — Continuous Batching (`C=1..16`) & Radix Prefix Cache
 

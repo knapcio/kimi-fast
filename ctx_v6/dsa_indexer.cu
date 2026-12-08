@@ -1,7 +1,8 @@
 // dsa_indexer.cu — Exact Kimi-K3.1-Pro Causal / Tree-Causal Top-2048 DSA Indexer
-// (Replicated + 6-Way Token-Page Sharded 1M Context + Certified Lossless Page Pruning)
+// (Replicated + 6-Way Token-Page Sharded 1M Context + Certified Lossless Sub-Page Pruning)
 // Target: NVIDIA GB10 (sm_121a), 0 register spills / 0 stack frame.
 #include "kimi_ctx_v6.h"
+#include "ctx_v6_bounds.cuh"
 
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
@@ -48,7 +49,12 @@ __device__ __forceinline__ float halfwarp_sum_f32(float v) {
 }
 
 __device__ __forceinline__ bool score_pos_better(float sa, uint32_t pa, float sb, uint32_t pb) {
-    return (sa > sb) || (sa == sb && pa < pb);
+    if (pa == CTX_V6_INVALID_SLOT || pb == CTX_V6_INVALID_SLOT) {
+        return pb == CTX_V6_INVALID_SLOT && pa != CTX_V6_INVALID_SLOT;
+    }
+    const uint32_t ua = float_to_ordered_u32(sa);
+    const uint32_t ub = float_to_ordered_u32(sb);
+    return (ua > ub) || (ua == ub && pa < pb);
 }
 
 // ============================================================================
@@ -133,8 +139,9 @@ void dsa_ingest_committed_kernel(
 }
 
 // ============================================================================
-// 3. Certified Per-Page Key Bounds Builder (Exact Box [k_min, k_max] + Ball)
-//    1 CTA (128 threads) per owned page -> 0 spills!
+// 3. Certified Page + 64-Token Sub-Page Key Bounds Builders
+//    1 CTA (128 threads, tid = dim) per owned page -> 0 spills! Shared with the
+//    commit path through ctx_v6_bounds.cuh so all writers are bit-identical.
 // ============================================================================
 __global__ __launch_bounds__(128, 4)
 void dsa_rebuild_bounds_kernel(
@@ -142,7 +149,8 @@ void dsa_rebuild_bounds_kernel(
     const uint32_t* __restrict__ owned_pages,
     uint32_t num_owned_pages,
     uint32_t committed_kv_len,
-    CtxV6PageBounds* __restrict__ out_bounds)
+    CtxV6PageBounds* __restrict__ out_bounds,
+    CtxV6SubBounds* __restrict__ out_sub_bounds)
 {
     uint32_t phys = blockIdx.x;
     uint32_t tid  = threadIdx.x;  // 0..127 (1 thread per dim d!)
@@ -155,61 +163,13 @@ void dsa_rebuild_bounds_kernel(
         uint32_t rem = committed_kv_len - page_start;
         valid = (rem < CTX_V6_PAGE_TOKENS) ? rem : CTX_V6_PAGE_TOKENS;
     }
-
-    CtxV6PageBounds* dst = out_bounds + phys;
+    CtxV6SubBounds* sub4 = out_sub_bounds ? out_sub_bounds + uint64_t(phys) * CTX_V6_SUBS_PER_PAGE : nullptr;
     if (valid == 0u) {
-        dst->k_min[tid]  = 0.0f;
-        dst->k_max[tid]  = 0.0f;
-        dst->center[tid] = 0.0f;
-        if (tid == 0u) {
-            dst->radius = 0.0f;
-            dst->valid_count = 0u;
-        }
+        ctx_v6_bnd::clear_bounds(tid, out_bounds + phys, sub4);
         return;
     }
-
     const __nv_bfloat16* page_base = dsa_pages + uint64_t(phys) * CTX_V6_PAGE_TOKENS * CTX_V6_DSA_DIM;
-
-    float mn = FLT_MAX;
-    float mx = -FLT_MAX;
-    float sum = 0.0f;
-    for (uint32_t t = 0u; t < valid; t++) {
-        float v = __bfloat162float(page_base[uint64_t(t) * CTX_V6_DSA_DIM + tid]);
-        mn = fminf(mn, v);
-        mx = fmaxf(mx, v);
-        sum += v;
-    }
-    float mu = sum / float(valid);
-    dst->k_min[tid]  = mn;
-    dst->k_max[tid]  = mx;
-    dst->center[tid] = mu;
-
-    // Pass 2: compute exact max_t ||k_t - center||_2 across all valid tokens in page
-    uint32_t warp = tid >> 5u;
-    uint32_t lane = tid & 31u;
-    __shared__ float sm_red[4];
-    __shared__ float sm_r2_max;
-    if (tid == 0u) sm_r2_max = 0.0f;
-    __syncthreads();
-
-    for (uint32_t t = 0u; t < valid; t++) {
-        float v = __bfloat162float(page_base[uint64_t(t) * CTX_V6_DSA_DIM + tid]);
-        float diff = v - mu;
-        float wsq = warp_sum_f32(diff * diff);
-        if (lane == 0u) sm_red[warp] = wsq;
-        __syncthreads();
-        if (warp == 0u) {
-            float s = (lane < 4u) ? sm_red[lane] : 0.0f;
-            s = warp_sum_f32(s);
-            if (lane == 0u) sm_r2_max = fmaxf(sm_r2_max, s);
-        }
-        __syncthreads();
-    }
-    if (tid == 0u) {
-        // Conservative inflation (1 + 2e-4) + 1e-5 covers FP32 rounding in center & norm
-        dst->radius = sqrtf(sm_r2_max) * 1.0002f + 1e-5f;
-        dst->valid_count = valid;
-    }
+    ctx_v6_bnd::build_bounds(page_base, valid, tid, out_bounds + phys, sub4);
 }
 
 // Incremental O(new_tokens) bounds rebuild for ONLY logical pages [lp_first .. lp_first + gridDim.x - 1]!
@@ -220,7 +180,8 @@ void dsa_rebuild_bounds_range_kernel(
     uint32_t max_logical_pages,
     uint32_t lp_first,
     uint32_t committed_kv_len,
-    CtxV6PageBounds* __restrict__ out_bounds)
+    CtxV6PageBounds* __restrict__ out_bounds,
+    CtxV6SubBounds* __restrict__ out_sub_bounds)
 {
     uint32_t lp  = lp_first + blockIdx.x;
     uint32_t tid = threadIdx.x;  // 0..127
@@ -234,334 +195,476 @@ void dsa_rebuild_bounds_range_kernel(
         uint32_t rem = committed_kv_len - page_start;
         valid = (rem < CTX_V6_PAGE_TOKENS) ? rem : CTX_V6_PAGE_TOKENS;
     }
-
-    CtxV6PageBounds* dst = out_bounds + phys;
+    CtxV6SubBounds* sub4 = out_sub_bounds ? out_sub_bounds + uint64_t(phys) * CTX_V6_SUBS_PER_PAGE : nullptr;
     if (valid == 0u) {
-        dst->k_min[tid]  = 0.0f;
-        dst->k_max[tid]  = 0.0f;
-        dst->center[tid] = 0.0f;
-        if (tid == 0u) {
-            dst->radius = 0.0f;
-            dst->valid_count = 0u;
-        }
+        ctx_v6_bnd::clear_bounds(tid, out_bounds + phys, sub4);
         return;
     }
-
     const __nv_bfloat16* page_base = dsa_pages + uint64_t(phys) * CTX_V6_PAGE_TOKENS * CTX_V6_DSA_DIM;
-
-    float mn = FLT_MAX;
-    float mx = -FLT_MAX;
-    float sum = 0.0f;
-    for (uint32_t t = 0u; t < valid; t++) {
-        float v = __bfloat162float(page_base[uint64_t(t) * CTX_V6_DSA_DIM + tid]);
-        mn = fminf(mn, v);
-        mx = fmaxf(mx, v);
-        sum += v;
-    }
-    float mu = sum / float(valid);
-    dst->k_min[tid]  = mn;
-    dst->k_max[tid]  = mx;
-    dst->center[tid] = mu;
-
-    uint32_t warp = tid >> 5u;
-    uint32_t lane = tid & 31u;
-    __shared__ float sm_red[4];
-    __shared__ float sm_r2_max;
-    if (tid == 0u) sm_r2_max = 0.0f;
-    __syncthreads();
-
-    for (uint32_t t = 0u; t < valid; t++) {
-        float diff = __bfloat162float(page_base[uint64_t(t) * CTX_V6_DSA_DIM + tid]) - mu;
-        float wsq = warp_sum_f32(diff * diff);
-        if (lane == 0u) sm_red[warp] = wsq;
-        __syncthreads();
-        if (warp == 0u) {
-            float s = (lane < 4u) ? sm_red[lane] : 0.0f;
-            s = warp_sum_f32(s);
-            if (lane == 0u) sm_r2_max = fmaxf(sm_r2_max, s);
-        }
-        __syncthreads();
-    }
-    if (tid == 0u) {
-        dst->radius = sqrtf(sm_r2_max) * 1.0002f + 1e-5f;
-        dst->valid_count = valid;
-    }
+    ctx_v6_bnd::build_bounds(page_base, valid, tid, out_bounds + phys, sub4);
 }
 
 // ============================================================================
-// 4. Precompute Per-Row Query Head Norms ||q[r, h]||_2 (for Certified Ball Bound)
+// 4. Certified Lossless Sub-Page Upper-Bound Kernel (Box ∩ Ball, Signed Weights!)
+//    Score s(k) = sum_h w_h * ReLU(q_h . k). Per head with q'_h = sign(w_h) * q_h:
+//      t_h = min( sum_d q'_hd * (q'_hd >= 0 ? hi_d : lo_d),  q'_h . c + ||q_h|| * r ) + eps_h
+//    bounds q'_h . k for every key k of the sub-page, so w_h * ReLU(q_h . k) <=
+//    w_h * ReLU(sign(w_h) * t_h). eps_h = 1.6e-5 * ||q_h|| * ||kabs|| + 1e-6 covers the FP32
+//    rounding of both this bound and the score kernel (gamma_128 + gamma_12 < 1.6e-5);
+//    the outer 8e-6 * sum|term| + 1e-5 covers the 32-head sums (gamma_32 + gamma_6).
+//    lane = head: no shuffles in the 128-dim loop; 1 warp per sub-page, 8 per CTA pass.
+//    Rows with any non-finite q / w get U = +INF (never pruned). Empty sub-pages get -FLT_MAX.
 // ============================================================================
-__global__ __launch_bounds__(128, 4)
-void dsa_q_norms_kernel(
-    const __nv_bfloat16* __restrict__ q_idx,
-    uint32_t M,
-    float* __restrict__ out_q_norms)
-{
-    uint32_t row = blockIdx.y;
-    uint32_t h   = blockIdx.x;  // 0..31
-    uint32_t tid = threadIdx.x; // 0..127
-    if (row >= M || h >= CTX_V6_DSA_HEADS) return;
+// Per-lane metadata of one sub-page (lane owns dims [4*lane, 4*lane+4)).
+struct SubMeta {
+    float4   mn, mx;           // page box (decode frame)
+    uint32_t lo, hi, c;        // 4 packed codes each
+    float    radius;
+    uint32_t valid;            // stored valid_count
+    uint32_t lp;               // owning logical page
+};
 
-    uint32_t warp = tid >> 5u;
-    uint32_t lane = tid & 31u;
-    __shared__ float sm_red[4];
-
-    float q = __bfloat162float(
-        q_idx[(uint64_t(row) * CTX_V6_DSA_HEADS + h) * CTX_V6_DSA_DIM + tid]);
-    float sq = warp_sum_f32(q * q);
-    if (lane == 0u) sm_red[warp] = sq;
-    __syncthreads();
-    if (warp == 0u) {
-        float t = (lane < 4u) ? sm_red[lane] : 0.0f;
-        t = warp_sum_f32(t);
-        if (lane == 0u) {
-            out_q_norms[row * CTX_V6_DSA_HEADS + h] = sqrtf(t) * 1.0002f + 1e-6f;
-        }
-    }
+__device__ __forceinline__ SubMeta load_sub_meta(const CtxV6PageBounds* __restrict__ page_bounds,
+                                                 const CtxV6SubBounds* __restrict__ sub_bounds,
+                                                 const uint32_t* __restrict__ owned_pages,
+                                                 uint32_t page, uint32_t si, uint32_t lane) {
+    SubMeta m;
+    const CtxV6SubBounds* sb = sub_bounds + si;
+    m.mn = reinterpret_cast<const float4*>(page_bounds[page].k_min)[lane];
+    m.mx = reinterpret_cast<const float4*>(page_bounds[page].k_max)[lane];
+    m.lo = reinterpret_cast<const uint32_t*>(sb->lo_code)[lane];
+    m.hi = reinterpret_cast<const uint32_t*>(sb->hi_code)[lane];
+    m.c  = reinterpret_cast<const uint32_t*>(sb->c_code)[lane];
+    m.radius = sb->radius;
+    m.valid  = sb->valid_count;
+    m.lp     = owned_pages[page];
+    return m;
 }
 
-// ============================================================================
-// 5. Certified Lossless Page Upper-Bound Kernel (Box ∩ Ball, Signed Weights!)
-//    1 CTA (256 threads) per (page_group_of_8, row): loads Q[32,128] once into SMEM,
-//    then each warp computes exact certified upper bound U(P) for 1 page!
-// ============================================================================
 __global__ __launch_bounds__(256, 2)
-void dsa_page_bounds_ub_kernel(
+void dsa_sub_bounds_ub_kernel(
     const __nv_bfloat16* __restrict__ q_idx,
     const __nv_bfloat16* __restrict__ head_w_bf16,
     const float* __restrict__ head_w_f32,
-    const float* __restrict__ q_norms,
-    const CtxV6PageBounds* __restrict__ bounds,
+    const CtxV6PageBounds* __restrict__ page_bounds,
+    const CtxV6SubBounds* __restrict__ sub_bounds,
+    const uint32_t* __restrict__ owned_pages,
     uint32_t num_owned_pages,
+    uint32_t committed_kv_len,
     uint32_t max_local_pages,
     uint32_t M,
-    float* __restrict__ out_page_ub)
+    float* __restrict__ out_sub_ub)
 {
-    uint32_t row = blockIdx.y;
+    const uint32_t row = blockIdx.y;
     if (row >= M) return;
+    const uint32_t tid  = threadIdx.x;
+    const uint32_t warp = tid >> 5u;
+    const uint32_t lane = tid & 31u;
 
-    uint32_t tid  = threadIdx.x;
-    uint32_t warp = tid >> 5u;   // 0..7 -> 8 pages per CTA!
-    uint32_t lane = tid & 31u;   // 0..31 -> 4 dims per lane (4 * 32 = 128)
-    uint32_t phys = blockIdx.x * 8u + warp;
+    __shared__ uint32_t sm_qT[64u * 33u];   // q'[h, 2j..2j+1] (BF16x2) at [j * 33 + h]
+    __shared__ float    sm_w[CTX_V6_DSA_HEADS];
+    __shared__ float    sm_qsq[8][CTX_V6_DSA_HEADS];
+    __shared__ float4   sm_box[8][3][32];   // per warp: decoded lo / hi / center (4 dims per float4)
 
-    __shared__ __nv_bfloat16 sm_q[CTX_V6_DSA_HEADS * CTX_V6_DSA_DIM];
-    __shared__ float sm_w[CTX_V6_DSA_HEADS];
-    __shared__ float sm_qn[CTX_V6_DSA_HEADS];
+    // Issue the first pass's metadata loads before the Q prologue.
+    const uint32_t s = warp & 3u;
+    uint32_t pair = blockIdx.x;
+    uint32_t page = pair * 2u + (warp >> 2u);
+    SubMeta cur{};
+    if (page < num_owned_pages) {
+        cur = load_sub_meta(page_bounds, sub_bounds, owned_pages, page, page * CTX_V6_SUBS_PER_PAGE + s, lane);
+    }
 
-    // Coalesced load of Q[row, 32, 128] (4096 BF16 = 8192 B -> 2 uint4 per thread!)
-    const uint4* qp4 = reinterpret_cast<const uint4*>(
-        q_idx + uint64_t(row) * (CTX_V6_DSA_HEADS * CTX_V6_DSA_DIM));
-    uint4* smq4 = reinterpret_cast<uint4*>(sm_q);
-    smq4[tid]        = qp4[tid];
-    smq4[tid + 256u] = qp4[tid + 256u];
     if (tid < CTX_V6_DSA_HEADS) {
-        sm_w[tid]  = head_w_bf16 ? __bfloat162float(head_w_bf16[row * CTX_V6_DSA_HEADS + tid])
-                                 : head_w_f32[row * CTX_V6_DSA_HEADS + tid];
-        sm_qn[tid] = q_norms[row * CTX_V6_DSA_HEADS + tid];
+        sm_w[tid] = head_w_bf16 ? __bfloat162float(head_w_bf16[row * CTX_V6_DSA_HEADS + tid])
+                                : head_w_f32[row * CTX_V6_DSA_HEADS + tid];
     }
     __syncthreads();
-
-    if (phys >= num_owned_pages) return;
-    const CtxV6PageBounds* b = bounds + phys;
-    if (b->valid_count == 0u) {
-        if (lane == 0u) out_page_ub[uint64_t(row) * max_local_pages + phys] = -FLT_MAX;
-        return;
+    const uint32_t* q32 = reinterpret_cast<const uint32_t*>(
+        q_idx + uint64_t(row) * (CTX_V6_DSA_HEADS * CTX_V6_DSA_DIM));
+    for (uint32_t i = tid; i < CTX_V6_DSA_HEADS * CTX_V6_DSA_DIM / 2u; i += 256u) {
+        uint32_t h = i >> 6u, j = i & 63u;
+        uint32_t v = q32[i];
+        if (sm_w[h] < 0.0f) v ^= 0x80008000u;  // exact sign flip of both BF16 halves
+        sm_qT[j * 33u + h] = v;
     }
-
-    // Load 4 dims of k_min, k_max, center into registers (12 floats -> 0 spills!)
-    float kmin[4], kmax[4], kcen[4], kabs[4];
-    uint32_t d0 = lane * 4u;
+    __syncthreads();
+    {
+        // ||q_h||^2: warp w sums dims [16w, 16w+16) of head `lane`
+        float sq = 0.0f;
 #pragma unroll
-    for (int i = 0; i < 4; i++) {
-        kmin[i] = b->k_min[d0 + i];
-        kmax[i] = b->k_max[d0 + i];
-        kcen[i] = b->center[d0 + i];
-        kabs[i] = fmaxf(fabsf(kmin[i]), fabsf(kmax[i]));
-    }
-    float radius = b->radius;
-
-    float total_ub = 0.0f;
-    float outer_abs = 0.0f;
-
-    for (uint32_t h = 0u; h < CTX_V6_DSA_HEADS; h++) {
-        const __nv_bfloat16* qh = sm_q + h * CTX_V6_DSA_DIM + d0;
-        __nv_bfloat162 q01 = *reinterpret_cast<const __nv_bfloat162*>(qh);
-        __nv_bfloat162 q23 = *reinterpret_cast<const __nv_bfloat162*>(qh + 2u);
-        float qv[4] = {
-            __bfloat162float(q01.x), __bfloat162float(q01.y),
-            __bfloat162float(q23.x), __bfloat162float(q23.y)
-        };
-
-        float d_hi_box = 0.0f;
-        float d_lo_box = 0.0f;
-        float d_cen    = 0.0f;
-        float d_abs    = 0.0f;
-#pragma unroll
-        for (int i = 0; i < 4; i++) {
-            float q = qv[i];
-            float pmin = q * kmin[i];
-            float pmax = q * kmax[i];
-            d_hi_box += fmaxf(pmin, pmax);
-            d_lo_box += fminf(pmin, pmax);
-            d_cen = fmaf(q, kcen[i], d_cen);
-            d_abs = fmaf(fabsf(q), kabs[i], d_abs);
+        for (uint32_t j = warp * 8u; j < warp * 8u + 8u; j++) {
+            uint32_t v = sm_qT[j * 33u + lane];
+            float q0 = __uint_as_float(v << 16u), q1 = __uint_as_float(v & 0xFFFF0000u);
+            sq = fmaf(q0, q0, sq);
+            sq = fmaf(q1, q1, sq);
         }
+        sm_qsq[warp][lane] = sq;
+    }
+    __syncthreads();
+    float qsq = 0.0f;
+#pragma unroll
+    for (uint32_t w8 = 0u; w8 < 8u; w8++) qsq += sm_qsq[w8][lane];
+    const float qn = sqrtf(qsq) * 1.0002f + 1e-6f;
+    const float w  = sm_w[lane];
+    const bool row_bad = __any_sync(0xFFFFFFFFu, !(qn <= FLT_MAX) || !(fabsf(w) <= FLT_MAX));
+    const uint64_t sub_stride = uint64_t(max_local_pages) * CTX_V6_SUBS_PER_PAGE;
 
-        d_hi_box = warp_sum_f32(d_hi_box);
-        d_lo_box = warp_sum_f32(d_lo_box);
-        d_cen    = warp_sum_f32(d_cen);
-        d_abs    = warp_sum_f32(d_abs);
-
-        if (lane == 0u) {
-            // Conservative FP32 rounding slack (>2x worst-case 128-FMA ulp bound)
-            float eps_dot = 1.6e-5f * d_abs + 1e-6f;
-            float ball_rad = sm_qn[h] * radius;
-            float dot_hi = fminf(d_hi_box, d_cen + ball_rad) + eps_dot;
-            float dot_lo = fmaxf(d_lo_box, d_cen - ball_rad) - eps_dot;
-
-            float w = sm_w[h];
-            float term;
-            if (w >= 0.0f) {
-                term = w * fmaxf(0.0f, dot_hi);
-            } else {
-                // Negative head weight: upper bound achieved at MINIMUM dot product!
-                term = w * fmaxf(0.0f, dot_lo);
+    while (pair * 2u < num_owned_pages) {
+        const uint32_t next_pair = pair + gridDim.x;
+        const uint32_t next_page = next_pair * 2u + (warp >> 2u);
+        SubMeta nxt{};
+        if (next_page < num_owned_pages) {
+            nxt = load_sub_meta(page_bounds, sub_bounds, owned_pages, next_page,
+                                next_page * CTX_V6_SUBS_PER_PAGE + s, lane);
+        }
+        if (page < num_owned_pages) {  // warp-uniform
+            const uint32_t si = page * CTX_V6_SUBS_PER_PAGE + s;
+            const uint32_t sub_start = (cur.lp << CTX_V6_PAGE_SHIFT) + s * CTX_V6_SUB_TOKENS;
+            uint32_t sv_exp = 0u;
+            if (committed_kv_len > sub_start) {
+                uint32_t rem = committed_kv_len - sub_start;
+                sv_exp = (rem < CTX_V6_SUB_TOKENS) ? rem : CTX_V6_SUB_TOKENS;
             }
-            total_ub += term;
-            outer_abs += fabsf(term);
+            float ub = -FLT_MAX;
+            if (sv_exp != 0u) {
+                const float mnv[4] = {cur.mn.x, cur.mn.y, cur.mn.z, cur.mn.w};
+                const float mxv[4] = {cur.mx.x, cur.mx.y, cur.mx.z, cur.mx.w};
+                float lo[4], hi[4], cc[4];
+                float ka2 = 0.0f;
+                bool frame_ok = true;
+#pragma unroll
+                for (int i = 0; i < 4; i++) {
+                    float step = ctx_v6_bnd::code_step(mnv[i], mxv[i]);
+                    frame_ok = frame_ok && isfinite(step);
+                    lo[i] = ctx_v6_bnd::code_decode((cur.lo >> (8 * i)) & 0xFFu, step, mnv[i]);
+                    hi[i] = ctx_v6_bnd::code_decode((cur.hi >> (8 * i)) & 0xFFu, step, mnv[i]);
+                    cc[i] = ctx_v6_bnd::code_decode((cur.c  >> (8 * i)) & 0xFFu, step, mnv[i]);
+                    float ka = fmaxf(fmaxf(fabsf(lo[i]), fabsf(hi[i])), fabsf(cc[i]));
+                    ka2 = fmaf(ka, ka, ka2);
+                }
+                sm_box[warp][0][lane] = make_float4(lo[0], lo[1], lo[2], lo[3]);
+                sm_box[warp][1][lane] = make_float4(hi[0], hi[1], hi[2], hi[3]);
+                sm_box[warp][2][lane] = make_float4(cc[0], cc[1], cc[2], cc[3]);
+                const float kabsn = sqrtf(ctx_v6_bnd::warp_sum(ka2)) * 1.0002f + 1e-6f;
+                const bool ok = __all_sync(0xFFFFFFFFu, frame_ok) && !row_bad &&
+                                (cur.valid == sv_exp) && (cur.radius <= FLT_MAX) && (kabsn <= FLT_MAX);
+                __syncwarp();
+                if (!ok) {
+                    ub = INFINITY;
+                } else {
+                    float box0 = 0.0f, box1 = 0.0f, cen0 = 0.0f, cen1 = 0.0f;
+                    const float4* bl = sm_box[warp][0];
+                    const float4* bh = sm_box[warp][1];
+                    const float4* bc = sm_box[warp][2];
+#pragma unroll 4
+                    for (uint32_t jj = 0u; jj < 32u; jj++) {
+                        const float4 l = bl[jj], u = bh[jj], c = bc[jj];
+                        const uint32_t qa = sm_qT[(2u * jj) * 33u + lane];
+                        const uint32_t qb = sm_qT[(2u * jj + 1u) * 33u + lane];
+                        const float q0 = __uint_as_float(qa << 16u), q1 = __uint_as_float(qa & 0xFFFF0000u);
+                        const float q2 = __uint_as_float(qb << 16u), q3 = __uint_as_float(qb & 0xFFFF0000u);
+                        box0 = fmaf(q0, (q0 >= 0.0f) ? u.x : l.x, box0);
+                        box1 = fmaf(q1, (q1 >= 0.0f) ? u.y : l.y, box1);
+                        box0 = fmaf(q2, (q2 >= 0.0f) ? u.z : l.z, box0);
+                        box1 = fmaf(q3, (q3 >= 0.0f) ? u.w : l.w, box1);
+                        cen0 = fmaf(q0, c.x, cen0);
+                        cen1 = fmaf(q1, c.y, cen1);
+                        cen0 = fmaf(q2, c.z, cen0);
+                        cen1 = fmaf(q3, c.w, cen1);
+                    }
+                    const float box = box0 + box1;
+                    const float cen = cen0 + cen1;
+                    const float eps = 1.6e-5f * qn * kabsn + 1e-6f;
+                    const float t = fminf(box, cen + qn * cur.radius) + eps;
+                    const float term = (w < 0.0f) ? w * fmaxf(0.0f, -t) : w * fmaxf(0.0f, t);
+                    const float tot = ctx_v6_bnd::warp_sum(term);
+                    const float tab = ctx_v6_bnd::warp_sum(fabsf(term));
+                    ub = tot + 8e-6f * tab + 1e-5f;
+                }
+                __syncwarp();  // sm_box[warp] is rewritten by the next pass
+            }
+            if (lane == 0u) out_sub_ub[uint64_t(row) * sub_stride + si] = ub;
         }
-    }
-
-    if (lane == 0u) {
-        // Conservative outer summation slack across 32 heads
-        float ub = total_ub + 8e-6f * outer_abs + 1e-5f;
-        out_page_ub[uint64_t(row) * max_local_pages + phys] = ub;
+        pair = next_pair;
+        page = next_page;
+        cur = nxt;
     }
 }
 
 // ============================================================================
-// 6. Seed Wave Selector: Picks top-SEED_PAGES pages by U(P) -> flag = 1
-//    1 CTA (256 threads) per row, 0 spills!
+// 5. Seed Wave Selector: exact radix-select of the n_seed largest sub-page U(S)
+//    (ties included) -> flag = 1, everything else -> 0. Emits the compact wave-1
+//    work list (+ staged item); wave 2 later appends survivors behind it, so the final
+//    radix walks one list [0, total). 1 CTA (1024 thr) per row.
 // ============================================================================
-static constexpr uint32_t DSA_SEED_PAGES = 16u;  // 16 * 256 = 4096 keys >= 2048!
-
-__global__ __launch_bounds__(256, 4)
-void dsa_select_seed_pages_kernel(
-    const float* __restrict__ page_ub,
-    uint32_t num_owned_pages,
+__global__ __launch_bounds__(1024, 1)
+void dsa_select_seed_subs_kernel(
+    const float* __restrict__ sub_ub,
+    uint32_t n_sub,
     uint32_t max_local_pages,
+    uint32_t n_seed,
+    uint32_t include_staged,
     uint32_t M,
-    uint32_t* __restrict__ page_flags,
-    uint32_t* __restrict__ pruned_count,
-    uint32_t* __restrict__ active_count)
+    uint32_t* __restrict__ sub_flags,
+    uint32_t* __restrict__ items,        // [M, max_local_pages*4 + 1]
+    uint32_t* __restrict__ wave1_count,  // [M] end of the wave-1 items
+    uint32_t* __restrict__ total_count)  // [M] end of all items (wave 2 appends here)
 {
-    uint32_t row = blockIdx.x;
-    uint32_t tid = threadIdx.x;
+    const uint32_t row = blockIdx.x;
     if (row >= M) return;
+    const uint32_t tid  = threadIdx.x;
+    const uint32_t lane = tid & 31u;
+    const uint64_t stride = uint64_t(max_local_pages) * CTX_V6_SUBS_PER_PAGE;
+    const float* ub = sub_ub + uint64_t(row) * stride;
+    uint32_t* fl = sub_flags + uint64_t(row) * stride;
 
-    __shared__ float sm_v[8];
-    __shared__ uint32_t sm_i[8];
-
-    uint32_t* flags = page_flags + uint64_t(row) * max_local_pages;
-    const float* ub = page_ub + uint64_t(row) * max_local_pages;
-
-    for (uint32_t p = tid; p < num_owned_pages; p += 256u) {
-        flags[p] = 0u;
-    }
-    if (tid == 0u) {
-        pruned_count[row] = 0u;
-        active_count[row] = 0u;
-    }
-    __syncthreads();
-
-    uint32_t n_seed = (num_owned_pages < DSA_SEED_PAGES) ? num_owned_pages : DSA_SEED_PAGES;
-    uint32_t warp = tid >> 5u;
-    uint32_t lane = tid & 31u;
-
-    for (uint32_t s = 0u; s < n_seed; s++) {
-        float best_v = -FLT_MAX;
-        uint32_t best_p = 0xFFFFFFFFu;
-        for (uint32_t p = tid; p < num_owned_pages; p += 256u) {
-            if (flags[p] == 0u) {
-                float v = ub[p];
-                if (v > best_v || (v == best_v && p < best_p)) {
-                    best_v = v;
-                    best_p = p;
+    __shared__ uint32_t sm_hist[256];
+    __shared__ uint32_t sm_prefix, sm_need;
+    uint32_t prefix = 0u;
+    if (n_sub > n_seed) {
+        uint32_t mask = 0u, need = n_seed;
+        for (int shift = 24; shift >= 0; shift -= 8) {
+            if (tid < 256u) sm_hist[tid] = 0u;
+            __syncthreads();
+            for (uint32_t i = tid; i < n_sub; i += 1024u) {
+                uint32_t u = float_to_ordered_u32(ub[i]);
+                if ((u & mask) == prefix) atomicAdd(&sm_hist[(u >> shift) & 255u], 1u);
+            }
+            __syncthreads();
+            if (tid < 32u) {
+                // lane owns bins [8*lane, 8*lane + 8); above = count in bins owned by higher lanes
+                uint32_t c[8], sum = 0u;
+#pragma unroll
+                for (int b = 0; b < 8; b++) { c[b] = sm_hist[lane * 8u + b]; sum += c[b]; }
+                uint32_t incl = sum;
+#pragma unroll
+                for (int off = 1; off < 32; off <<= 1) {
+                    uint32_t v = __shfl_down_sync(0xFFFFFFFFu, incl, off);
+                    if (lane + uint32_t(off) < 32u) incl += v;
+                }
+                uint32_t acc = incl - sum;
+                if (acc < need && acc + sum >= need) {
+#pragma unroll
+                    for (int b = 7; b >= 0; b--) {
+                        if (acc + c[b] >= need) {
+                            sm_prefix = prefix | ((lane * 8u + uint32_t(b)) << shift);
+                            sm_need = need - acc;
+                            break;
+                        }
+                        acc += c[b];
+                    }
                 }
             }
+            __syncthreads();
+            prefix = sm_prefix;
+            need = sm_need;
+            mask |= 0xFFu << shift;
         }
-#pragma unroll
-        for (int off = 16; off > 0; off >>= 1) {
-            float ov = __shfl_xor_sync(0xFFFFFFFFu, best_v, off);
-            uint32_t op = __shfl_xor_sync(0xFFFFFFFFu, best_p, off);
-            if (ov > best_v || (ov == best_v && op < best_p)) { best_v = ov; best_p = op; }
-        }
-        if (lane == 0u) { sm_v[warp] = best_v; sm_i[warp] = best_p; }
-        __syncthreads();
-        if (warp == 0u) {
-            float wv = (lane < 8u) ? sm_v[lane] : -FLT_MAX;
-            uint32_t wp = (lane < 8u) ? sm_i[lane] : 0xFFFFFFFFu;
-#pragma unroll
-            for (int off = 4; off > 0; off >>= 1) {
-                float ov = __shfl_xor_sync(0xFFFFFFFFu, wv, off);
-                uint32_t op = __shfl_xor_sync(0xFFFFFFFFu, wp, off);
-                if (ov > wv || (ov == wv && op < wp)) { wv = ov; wp = op; }
-            }
-            if (lane == 0u && wp < num_owned_pages) {
-                flags[wp] = 1u;  // Wave-1 seed page!
-                active_count[row] += 1u;
-            }
-        }
-        __syncthreads();
+    }
+    __shared__ uint32_t sm_cnt;
+    if (tid == 0u) sm_cnt = 0u;
+    __syncthreads();
+    uint32_t* list = items + uint64_t(row) * (stride + 1u);
+    for (uint32_t i = tid; i < n_sub; i += 1024u) {
+        float v = ub[i];
+        uint32_t f = (v != -FLT_MAX && float_to_ordered_u32(v) >= prefix) ? 1u : 0u;
+        fl[i] = f;
+        if (f) list[atomicAdd(&sm_cnt, 1u)] = i;
+    }
+    __syncthreads();
+    if (tid == 0u) {
+        uint32_t n = sm_cnt;
+        if (include_staged) list[n++] = n_sub;  // staged ancestors are always scored in wave 1
+        wave1_count[row] = n;
+        total_count[row] = n;
     }
 }
 
 // ============================================================================
-// 7. Wave-2 Certified Pruning Filter: marks remaining pages with U(P) >= tau
-//    as flag = 2 (MUST SCORE), leaves strictly U(P) < tau as flag = 0 (PRUNED!).
+// 6. Wave-2 Certified Pruning Filter: unseeded sub-pages with U(S) >= tau (or NaN)
+//    -> flag = 2 (MUST SCORE); strictly U(S) < tau stays 0 (PRUNED!).
 //    Strict '<' guarantees exact ties are NEVER pruned!
 // ============================================================================
 __global__ __launch_bounds__(256, 4)
-void dsa_filter_wave2_pages_kernel(
-    const float* __restrict__ page_ub,
+void dsa_filter_wave2_subs_kernel(
+    const float* __restrict__ sub_ub,
     const uint32_t* __restrict__ pivot_u,
-    uint32_t num_owned_pages,
+    uint32_t n_sub,
     uint32_t max_local_pages,
     uint32_t M,
-    uint32_t* __restrict__ page_flags,
-    uint32_t* __restrict__ pruned_count,
-    uint32_t* __restrict__ active_count)
+    uint32_t* __restrict__ sub_flags,
+    uint32_t* __restrict__ items,        // [M, max_local_pages*4 + 1]
+    uint32_t* __restrict__ total_count)  // [M] list end; starts at the wave-1 end
 {
     uint32_t row = blockIdx.y;
-    uint32_t p   = blockIdx.x * 256u + threadIdx.x;
-    if (row >= M || p >= num_owned_pages) return;
-
-    uint32_t* flags = page_flags + uint64_t(row) * max_local_pages;
-    if (flags[p] != 0u) return;  // Already scored in Wave 1
-
-    uint32_t pu = pivot_u[row];
-    float tau = ordered_u32_to_float(pu);
-    float ub  = page_ub[uint64_t(row) * max_local_pages + p];
-
-    // Strict '<' check! If ub is NaN or >= tau, conservatively score the page.
-    if (!isnan(ub) && !isnan(tau) && ub < tau) {
-        atomicAdd(pruned_count + row, 1u);
-    } else {
-        flags[p] = 2u;  // Wave-2 active page!
-        atomicAdd(active_count + row, 1u);
+    uint32_t i   = blockIdx.x * 256u + threadIdx.x;
+    if (row >= M) return;
+    const uint64_t stride = uint64_t(max_local_pages) * CTX_V6_SUBS_PER_PAGE;
+    const uint64_t idx = uint64_t(row) * stride + i;
+    bool survive = false;
+    if (i < n_sub && sub_flags[idx] == 0u) {  // flag 1 = seed: already scored in Wave 1
+        float tau = ordered_u32_to_float(pivot_u[row]);
+        float ub  = sub_ub[idx];
+        survive = !(!isnan(ub) && !isnan(tau) && ub < tau);
+        if (survive) sub_flags[idx] = 2u;
     }
+    const uint32_t lane = threadIdx.x & 31u;
+    const uint32_t bal = __ballot_sync(0xFFFFFFFFu, survive);
+    if (bal == 0u) return;
+    const uint32_t leader = __ffs(bal) - 1u;
+    uint32_t base = 0u;
+    if (lane == leader) base = atomicAdd(total_count + row, __popc(bal));
+    base = __shfl_sync(0xFFFFFFFFu, base, leader);
+    if (survive) items[uint64_t(row) * (stride + 1u) + base + __popc(bal & ((1u << lane) - 1u))] = i;
 }
 
 // ============================================================================
-// 8. High-Speed 128B-Coalesced Exact FP32 DSA Page Scoring Kernel (0 spills!)
-//    Grid: (num_owned_pages + include_staged, M), Block: 256 threads.
-//    Each CTA scores 1 page (up to 256 keys) OR the staged ancestor block (<= 16 keys).
-//    - Loads Q[row, 32, 128] (8 KB) into SMEM once.
-//    - Tiles 16 keys at a time into SMEM (4 KB) via 128B-coalesced uint4 loads.
-//    - 16 threads/key (8 dims/thread in regs across all 32 heads, 4-shuffle halfwarp dot).
-//    - When target_flag != 0, skips pages whose page_flags[p] != target_flag in ~10 ns!
+// 7. Persistent Exact FP32 DSA Scoring Kernel over 64-key sub-page work items
+//    Grid: G persistent CTAs (all rows' items balanced over the grid), Block: 256 threads.
+//    Item = sub-page index
+//    (0 .. num_owned*4-1) or num_owned*4 for the staged ancestor block (<= 16 keys).
+//    Items come from a compact per-row list (pruned waves) or are implicit 0..n-1.
+//    16 threads/key, thread j owns dims [8j, 8j+8) of 4 keys and computes the 8-term
+//    partials of all 32 heads (FP32 Q read once per head for 4 keys); a half-warp
+//    reduce-scatter (8 shuffles per key per 8 heads) applies EXACTLY the xor-8/4/2/1
+//    butterfly tree of halfwarp_sum_f32 per head, and 1 thread per key accumulates
+//    sum_h fmaf(ReLU(dot_h), w_h, .) in head order. The next item's keys are prefetched.
+//    Per-key arithmetic is therefore bit-identical to the strided pipeline scorer.
 // ============================================================================
+__device__ __forceinline__ void unpack_bf16x8(const uint4& v, float f[8]) {
+    __nv_bfloat162 b0 = *reinterpret_cast<const __nv_bfloat162*>(&v.x);
+    __nv_bfloat162 b1 = *reinterpret_cast<const __nv_bfloat162*>(&v.y);
+    __nv_bfloat162 b2 = *reinterpret_cast<const __nv_bfloat162*>(&v.z);
+    __nv_bfloat162 b3 = *reinterpret_cast<const __nv_bfloat162*>(&v.w);
+    f[0] = __bfloat162float(b0.x); f[1] = __bfloat162float(b0.y);
+    f[2] = __bfloat162float(b1.x); f[3] = __bfloat162float(b1.y);
+    f[4] = __bfloat162float(b2.x); f[5] = __bfloat162float(b2.y);
+    f[6] = __bfloat162float(b3.x); f[7] = __bfloat162float(b3.y);
+}
+
+// Same FP32 op sequence as the strided scorer: 1 multiply then 7 chained FMAs.
+__device__ __forceinline__ float dot8_partial(const float4& qa, const float4& qb, const float k[8]) {
+    float dot = qa.x * k[0];
+    dot = fmaf(qa.y, k[1], dot);
+    dot = fmaf(qa.z, k[2], dot);
+    dot = fmaf(qa.w, k[3], dot);
+    dot = fmaf(qb.x, k[4], dot);
+    dot = fmaf(qb.y, k[5], dot);
+    dot = fmaf(qb.z, k[6], dot);
+    dot = fmaf(qb.w, k[7], dot);
+    return dot;
+}
+
+// Item geometry: 64 keys (sub-page) or the staged block (16 keys). Thread (k_local = tid >> 4,
+// j = tid & 15) owns dims [8j, 8j+8) of keys k_local + 16i, i = 0..3.
+struct ScoreItem {
+    const __nv_bfloat16* key_ptr0;
+    uint32_t live_keys;    // sub-page: keys [0, live_keys) are committed
+    uint32_t staged_mask;  // staged block: bit k = key k is a live ancestor
+    bool     staged;
+};
+
+__device__ __forceinline__ bool score_key_live(const ScoreItem& it, uint32_t key) {
+    return it.staged ? (key < 16u && ((it.staged_mask >> key) & 1u) != 0u) : (key < it.live_keys);
+}
+
+__device__ __forceinline__ void load_item_keys(const ScoreItem& it, uint32_t k_local, uint32_t j,
+                                               uint4 (&kv)[4]) {
+#pragma unroll
+    for (uint32_t i = 0u; i < 4u; i++) {
+        const uint32_t key = k_local + 16u * i;
+        kv[i] = make_uint4(0u, 0u, 0u, 0u);
+        if (score_key_live(it, key)) {
+            kv[i] = __ldg(reinterpret_cast<const uint4*>(it.key_ptr0 + uint64_t(key) * CTX_V6_DSA_DIM) + j);
+        }
+    }
+}
+
+// Computes the 32 head dots of the 4 keys owned by this thread's half-warp and stores them in
+// sm_dot[key][h] (row stride 33). Per head quarter (8 heads) every lane computes 8-term
+// partials for 8 heads x 4 keys, then a select-free half-warp reduce-scatter reproduces EXACTLY
+// the xor-8/4/2/1 butterfly of halfwarp_sum_f32: lane j evaluates head slot i as head
+// 8*quarter + (i ^ m), m = 4*b8 + 2*b4 + b2 (b = lane bits 3/2/1), so at every level the kept
+// slots [0, N/2) of both partners name the same heads and each level adds own + partner.
+// After xor-8/4/2 (7 shuffles) and the final xor-1 all-reduce step, lanes j and j^1 hold head
+// 8*quarter + (j >> 1).
+__device__ __forceinline__ void score_keys_to_smem(const float4* __restrict__ sm_q4,
+                                                   const uint4 (&kv)[4], float* __restrict__ sm_dot)
+{
+    const uint32_t tid = threadIdx.x;
+    const uint32_t k_local = tid >> 4u;
+    const uint32_t j = tid & 15u;
+    const uint32_t hmask = (tid & 16u) ? 0xFFFF0000u : 0x0000FFFFu;
+    const uint32_t m = (j >> 1u) & 7u;  // 4*b8 + 2*b4 + b2
+    float kf[4][8];
+#pragma unroll
+    for (uint32_t i = 0u; i < 4u; i++) unpack_bf16x8(kv[i], kf[i]);
+#pragma unroll 1
+    for (uint32_t quarter = 0u; quarter < 4u; quarter++) {
+        float p[4][8];
+#pragma unroll
+        for (uint32_t s = 0u; s < 8u; s++) {
+            const uint32_t h = quarter * 8u + (s ^ m);
+            const float4 qa = sm_q4[h * 32u + j];
+            const float4 qb = sm_q4[h * 32u + 16u + j];
+#pragma unroll
+            for (uint32_t i = 0u; i < 4u; i++) p[i][s] = dot8_partial(qa, qb, kf[i]);
+        }
+        float r[4];
+#pragma unroll
+        for (uint32_t i = 0u; i < 4u; i++) {
+            float a[4], b[2];
+#pragma unroll
+            for (uint32_t s = 0u; s < 4u; s++) a[s] = p[i][s] + __shfl_xor_sync(hmask, p[i][s + 4u], 8);
+#pragma unroll
+            for (uint32_t s = 0u; s < 2u; s++) b[s] = a[s] + __shfl_xor_sync(hmask, a[s + 2u], 4);
+            float c = b[0] + __shfl_xor_sync(hmask, b[1], 2);
+            r[i] = c + __shfl_xor_sync(hmask, c, 1);
+        }
+        const uint32_t h = quarter * 8u + (j >> 1u);
+#pragma unroll
+        for (uint32_t i = 0u; i < 4u; i++) {
+            if ((i >> 1u) == (j & 1u)) {  // even lane stores keys 0,1; odd lane keys 2,3
+                sm_dot[(k_local + 16u * i) * (CTX_V6_DSA_HEADS + 1u) + h] = r[i];
+            }
+        }
+    }
+}
+
+static constexpr uint32_t DSA_SCORE_STAGE_SMEM = CTX_V6_SUB_TOKENS * (CTX_V6_DSA_HEADS + 1u);
+static constexpr uint32_t DSA_SCORE_LIST_STRIDE_PAD = 1u;  // + staged item per row
+
+// Loads Q[row] (BF16 -> exact FP32) and w[row] into shared memory. Layout: head h, 8-dim
+// chunk j -> sm_q4[h*32 + j] = dims [8j, 8j+4), sm_q4[h*32 + 16 + j] = dims [8j+4, 8j+8), so
+// the 16 lanes of a key read 16 consecutive float4 (conflict-free).
+__device__ __forceinline__ void load_q_row(const __nv_bfloat16* __restrict__ q_idx,
+                                           const __nv_bfloat16* __restrict__ head_w_bf16,
+                                           const float* __restrict__ head_w_f32, uint32_t row,
+                                           float4* __restrict__ sm_q4, float* __restrict__ sm_w) {
+    const uint32_t tid = threadIdx.x;
+    const uint4* qp4 = reinterpret_cast<const uint4*>(
+        q_idx + uint64_t(row) * (CTX_V6_DSA_HEADS * CTX_V6_DSA_DIM));
+    const uint32_t h  = tid >> 3u;
+    const uint32_t j0 = (tid & 7u) * 2u;
+    float f[8];
+#pragma unroll
+    for (uint32_t c = 0u; c < 2u; c++) {
+        unpack_bf16x8(qp4[2u * tid + c], f);
+        sm_q4[h * 32u + j0 + c]       = make_float4(f[0], f[1], f[2], f[3]);
+        sm_q4[h * 32u + 16u + j0 + c] = make_float4(f[4], f[5], f[6], f[7]);
+    }
+    if (tid < CTX_V6_DSA_HEADS) {
+        sm_w[tid] = head_w_bf16 ? __bfloat162float(head_w_bf16[row * CTX_V6_DSA_HEADS + tid])
+                                : head_w_f32[row * CTX_V6_DSA_HEADS + tid];
+    }
+}
+
+// Flattened (row, list index) work cursor over all rows' item ranges [lo[r], hi[r]).
+struct ScoreCursor {
+    uint32_t row, it;
+};
+
 __global__ __launch_bounds__(256, 2)
 void dsa_score_pages_kernel(
     const __nv_bfloat16* __restrict__ q_idx,
@@ -577,177 +680,135 @@ void dsa_score_pages_kernel(
     const uint32_t* __restrict__ node_depths,
     uint32_t include_staged,
     uint32_t M,
-    const uint32_t* __restrict__ page_flags,
-    uint32_t target_flag,           // 0 = score all, 1 = Wave-1 seed only, 2 = Wave-2 active only
+    const uint32_t* __restrict__ items,       // [M, max_local_pages*4 + 1] or nullptr (implicit)
+    const uint32_t* __restrict__ item_lo,     // [M] first list index (nullptr => 0)
+    const uint32_t* __restrict__ item_count,  // [M] list end (used when items != nullptr)
     uint32_t max_local_keys,
     float* __restrict__ out_scores,
     uint32_t* __restrict__ out_logical_pos,
     uint32_t* __restrict__ out_phys_slots)
 {
-    uint32_t row = blockIdx.y;
-    uint32_t blk = blockIdx.x;
-    if (row >= M) return;
+    const uint32_t n_sub = num_owned_pages * CTX_V6_SUBS_PER_PAGE;
+    const uint64_t list_stride = uint64_t(max_local_pages) * CTX_V6_SUBS_PER_PAGE + DSA_SCORE_LIST_STRIDE_PAD;
+    const uint32_t tid = threadIdx.x;
 
-    bool is_staged_blk = (blk == num_owned_pages);
-    if (is_staged_blk && !include_staged) return;
-
-    // Fast skip for pruned / other-wave pages!
-    if (!is_staged_blk && page_flags != nullptr && target_flag != 0u) {
-        if (page_flags[uint64_t(row) * max_local_pages + blk] != target_flag) return;
+    // Balance all rows' items over the whole grid: CTA c owns the contiguous flattened range
+    // [c*chunk, (c+1)*chunk) of sum_r (hi[r] - lo[r]) items.
+    uint32_t total = 0u;
+    for (uint32_t r = 0u; r < M; r++) {
+        const uint32_t lo = (items && item_lo) ? item_lo[r] : 0u;
+        const uint32_t hi = items ? item_count[r] : n_sub + (include_staged ? 1u : 0u);
+        total += (hi > lo) ? hi - lo : 0u;
     }
-    if (is_staged_blk && target_flag == 2u) return;  // Staged ancestors already scored in Wave 1!
+    const uint32_t chunk = (total + gridDim.x - 1u) / gridDim.x;
+    const uint32_t g0 = blockIdx.x * chunk;
+    const uint32_t g1 = min(total, g0 + chunk);
+    if (g0 >= g1) return;
 
-    uint32_t tid = threadIdx.x;
-
-    __shared__ __nv_bfloat16 sm_q[CTX_V6_DSA_HEADS * CTX_V6_DSA_DIM];  // 8192 B
-    __shared__ __nv_bfloat16 sm_k[16u * CTX_V6_DSA_DIM];               // 4096 B
-    __shared__ float sm_w[CTX_V6_DSA_HEADS];                           //  128 B
-
-    // 128B-coalesced load of Q[row, 32, 128]
-    const uint4* qp4 = reinterpret_cast<const uint4*>(
-        q_idx + uint64_t(row) * (CTX_V6_DSA_HEADS * CTX_V6_DSA_DIM));
-    uint4* smq4 = reinterpret_cast<uint4*>(sm_q);
-    smq4[tid]        = qp4[tid];
-    smq4[tid + 256u] = qp4[tid + 256u];
-    if (tid < CTX_V6_DSA_HEADS) {
-        sm_w[tid] = head_w_bf16 ? __bfloat162float(head_w_bf16[row * CTX_V6_DSA_HEADS + tid])
-                                : head_w_f32[row * CTX_V6_DSA_HEADS + tid];
+    auto row_lo = [&](uint32_t r) { return (items && item_lo) ? item_lo[r] : 0u; };
+    auto row_hi = [&](uint32_t r) { return items ? item_count[r] : n_sub + (include_staged ? 1u : 0u); };
+    // Locate flattened index g0.
+    ScoreCursor cur{0u, 0u};
+    {
+        uint32_t g = g0;
+        for (uint32_t r = 0u; r < M; r++) {
+            const uint32_t lo = row_lo(r), hi = row_hi(r);
+            const uint32_t len = (hi > lo) ? hi - lo : 0u;
+            if (g < len) { cur.row = r; cur.it = lo + g; break; }
+            g -= len;
+        }
     }
-    __syncthreads();
-
-    uint32_t k_local = tid >> 4u;  // 0..15 (key inside 16-key tile)
-    uint32_t sub     = tid & 15u;  // 0..15 (8 dims per thread -> 16 * 8 = 128 dims!)
-
-    uint64_t row_out_base = uint64_t(row) * max_local_keys;
-
-    if (!is_staged_blk) {
-        uint32_t lp = owned_pages[blk];
-        uint32_t page_start = lp << CTX_V6_PAGE_SHIFT;
-        uint32_t valid = 0u;
-        if (committed_kv_len > page_start) {
-            uint32_t rem = committed_kv_len - page_start;
-            valid = (rem < CTX_V6_PAGE_TOKENS) ? rem : CTX_V6_PAGE_TOKENS;
+    auto advance = [&](ScoreCursor c) {
+        c.it++;
+        while (c.row < M && c.it >= row_hi(c.row)) {
+            c.row++;
+            if (c.row < M) c.it = row_lo(c.row);
         }
-        const __nv_bfloat16* page_ptr =
-            dsa_pages + uint64_t(blk) * CTX_V6_PAGE_TOKENS * CTX_V6_DSA_DIM;
-
-        for (uint32_t t0 = 0u; t0 < CTX_V6_PAGE_TOKENS; t0 += 16u) {
-            // 128B-coalesced load of 16 keys (256 threads x 1 uint4 = 4096 B = 16 x 128 BF16!)
-            uint32_t load_k = t0 + k_local;
-            uint4* smk4 = reinterpret_cast<uint4*>(sm_k);
-            if (load_k < valid) {
-                const uint4* kp4 = reinterpret_cast<const uint4*>(
-                    page_ptr + uint64_t(t0) * CTX_V6_DSA_DIM);
-                smk4[tid] = __ldg(kp4 + tid);
-            } else {
-                smk4[tid] = make_uint4(0u, 0u, 0u, 0u);
+        return c;
+    };
+    auto make_item = [&](ScoreCursor c, uint32_t& item) {
+        item = items ? items[uint64_t(c.row) * list_stride + c.it] : c.it;
+        ScoreItem si{};
+        si.staged = (item >= n_sub);
+        if (!si.staged) {
+            const uint32_t page = item >> 2u;
+            const uint32_t s0 = (item & 3u) * CTX_V6_SUB_TOKENS;
+            const uint32_t sub_start = (owned_pages[page] << CTX_V6_PAGE_SHIFT) + s0;
+            if (committed_kv_len > sub_start) {
+                uint32_t rem = committed_kv_len - sub_start;
+                si.live_keys = (rem < CTX_V6_SUB_TOKENS) ? rem : CTX_V6_SUB_TOKENS;
             }
-            __syncthreads();
-
-            uint32_t key_in_page = t0 + k_local;
-            uint64_t out_idx = row_out_base + uint64_t(blk) * CTX_V6_PAGE_TOKENS + key_in_page;
-            if (key_in_page < valid) {
-                // Keep 8 dims of this key in registers across ALL 32 heads!
-                uint4 kv4 = smk4[tid];
-                __nv_bfloat162 kb0 = *reinterpret_cast<const __nv_bfloat162*>(&kv4.x);
-                __nv_bfloat162 kb1 = *reinterpret_cast<const __nv_bfloat162*>(&kv4.y);
-                __nv_bfloat162 kb2 = *reinterpret_cast<const __nv_bfloat162*>(&kv4.z);
-                __nv_bfloat162 kb3 = *reinterpret_cast<const __nv_bfloat162*>(&kv4.w);
-                float kf0 = __bfloat162float(kb0.x), kf1 = __bfloat162float(kb0.y);
-                float kf2 = __bfloat162float(kb1.x), kf3 = __bfloat162float(kb1.y);
-                float kf4 = __bfloat162float(kb2.x), kf5 = __bfloat162float(kb2.y);
-                float kf6 = __bfloat162float(kb3.x), kf7 = __bfloat162float(kb3.y);
-
-                float total = 0.0f;
-                for (uint32_t h = 0u; h < CTX_V6_DSA_HEADS; h++) {
-                    uint4 qv4 = smq4[h * 16u + sub];
-                    __nv_bfloat162 qb0 = *reinterpret_cast<const __nv_bfloat162*>(&qv4.x);
-                    __nv_bfloat162 qb1 = *reinterpret_cast<const __nv_bfloat162*>(&qv4.y);
-                    __nv_bfloat162 qb2 = *reinterpret_cast<const __nv_bfloat162*>(&qv4.z);
-                    __nv_bfloat162 qb3 = *reinterpret_cast<const __nv_bfloat162*>(&qv4.w);
-                    float dot = __bfloat162float(qb0.x) * kf0;
-                    dot = fmaf(__bfloat162float(qb0.y), kf1, dot);
-                    dot = fmaf(__bfloat162float(qb1.x), kf2, dot);
-                    dot = fmaf(__bfloat162float(qb1.y), kf3, dot);
-                    dot = fmaf(__bfloat162float(qb2.x), kf4, dot);
-                    dot = fmaf(__bfloat162float(qb2.y), kf5, dot);
-                    dot = fmaf(__bfloat162float(qb3.x), kf6, dot);
-                    dot = fmaf(__bfloat162float(qb3.y), kf7, dot);
-                    dot = halfwarp_sum_f32(dot);
-                    if (sub == 0u) {
-                        total = fmaf(fmaxf(dot, 0.0f), sm_w[h], total);
-                    }
-                }
-                if (sub == 0u) {
-                    uint32_t lpos = page_start + key_in_page;
-                    out_scores[out_idx]      = total;
-                    out_logical_pos[out_idx] = lpos;
-                    out_phys_slots[out_idx]  = lpos;
-                }
-            } else if (sub == 0u) {
-                out_scores[out_idx]      = -FLT_MAX;
-                out_logical_pos[out_idx] = CTX_V6_INVALID_SLOT;
-                out_phys_slots[out_idx]  = CTX_V6_INVALID_SLOT;
-            }
-            __syncthreads();
-        }
-    } else {
-        // Staged speculative ancestors block (<= 16 nodes, exact tree-causal mask!)
-        uint32_t mask = ancestor_mask ? ancestor_mask[row] : ((2u << row) - 1u);
-        uint4* smk4 = reinterpret_cast<uint4*>(sm_k);
-        if (k_local < M && ((mask >> k_local) & 1u)) {
-            const uint4* kp4 = reinterpret_cast<const uint4*>(stage_dsa);
-            smk4[tid] = __ldg(kp4 + tid);
+            si.key_ptr0 = dsa_pages + (uint64_t(page) * CTX_V6_PAGE_TOKENS + s0) * CTX_V6_DSA_DIM;
         } else {
-            smk4[tid] = make_uint4(0u, 0u, 0u, 0u);
+            uint32_t mask = ancestor_mask ? ancestor_mask[c.row] : ((2u << c.row) - 1u);
+            si.staged_mask = (M >= 32u) ? mask : (mask & ((1u << M) - 1u));
+            si.key_ptr0 = stage_dsa;
+        }
+        return si;
+    };
+
+    __shared__ float4 sm_q4[CTX_V6_DSA_HEADS * 32u];          // Q[row] FP32 (16 KB)
+    __shared__ float  sm_w[CTX_V6_DSA_HEADS];
+    __shared__ float  sm_dot[DSA_SCORE_STAGE_SMEM];           // [64 keys][33]
+
+    const uint32_t k_local = tid >> 4u, j = tid & 15u;
+    uint32_t item = 0u;
+    ScoreItem si = make_item(cur, item);
+    uint4 kv[4];
+    load_item_keys(si, k_local, j, kv);
+    uint32_t q_row = 0xFFFFFFFFu;
+    for (uint32_t g = g0; g < g1; g++) {
+        if (cur.row != q_row) {  // CTA-uniform; previous item's smem use ended at the last sync
+            load_q_row(q_idx, head_w_bf16, head_w_f32, cur.row, sm_q4, sm_w);
+            q_row = cur.row;
+            __syncthreads();
+        }
+        score_keys_to_smem(sm_q4, kv, sm_dot);
+        // Prefetch the next item's keys before the per-key head accumulation.
+        ScoreCursor nxt_c = cur;
+        ScoreItem nxt{};
+        uint32_t item_next = 0u;
+        if (g + 1u < g1) {
+            nxt_c = advance(cur);
+            nxt = make_item(nxt_c, item_next);
+            load_item_keys(nxt, k_local, j, kv);
         }
         __syncthreads();
-
-        uint64_t out_idx = row_out_base + uint64_t(num_owned_pages) * CTX_V6_PAGE_TOKENS + k_local;
-        if (k_local < M && ((mask >> k_local) & 1u)) {
-            uint4 kv4 = smk4[tid];
-            __nv_bfloat162 kb0 = *reinterpret_cast<const __nv_bfloat162*>(&kv4.x);
-            __nv_bfloat162 kb1 = *reinterpret_cast<const __nv_bfloat162*>(&kv4.y);
-            __nv_bfloat162 kb2 = *reinterpret_cast<const __nv_bfloat162*>(&kv4.z);
-            __nv_bfloat162 kb3 = *reinterpret_cast<const __nv_bfloat162*>(&kv4.w);
-            float kf0 = __bfloat162float(kb0.x), kf1 = __bfloat162float(kb0.y);
-            float kf2 = __bfloat162float(kb1.x), kf3 = __bfloat162float(kb1.y);
-            float kf4 = __bfloat162float(kb2.x), kf5 = __bfloat162float(kb2.y);
-            float kf6 = __bfloat162float(kb3.x), kf7 = __bfloat162float(kb3.y);
-
-            float total = 0.0f;
+        const uint32_t n_keys = si.staged ? 16u : CTX_V6_SUB_TOKENS;
+        if (tid < n_keys) {
+            const bool live = score_key_live(si, tid);
+            float total_s = 0.0f;
+#pragma unroll 8
             for (uint32_t h = 0u; h < CTX_V6_DSA_HEADS; h++) {
-                uint4 qv4 = smq4[h * 16u + sub];
-                __nv_bfloat162 qb0 = *reinterpret_cast<const __nv_bfloat162*>(&qv4.x);
-                __nv_bfloat162 qb1 = *reinterpret_cast<const __nv_bfloat162*>(&qv4.y);
-                __nv_bfloat162 qb2 = *reinterpret_cast<const __nv_bfloat162*>(&qv4.z);
-                __nv_bfloat162 qb3 = *reinterpret_cast<const __nv_bfloat162*>(&qv4.w);
-                float dot = __bfloat162float(qb0.x) * kf0;
-                dot = fmaf(__bfloat162float(qb0.y), kf1, dot);
-                dot = fmaf(__bfloat162float(qb1.x), kf2, dot);
-                dot = fmaf(__bfloat162float(qb1.y), kf3, dot);
-                dot = fmaf(__bfloat162float(qb2.x), kf4, dot);
-                dot = fmaf(__bfloat162float(qb2.y), kf5, dot);
-                dot = fmaf(__bfloat162float(qb3.x), kf6, dot);
-                dot = fmaf(__bfloat162float(qb3.y), kf7, dot);
-                dot = halfwarp_sum_f32(dot);
-                if (sub == 0u) {
-                    total = fmaf(fmaxf(dot, 0.0f), sm_w[h], total);
+                total_s = fmaf(fmaxf(sm_dot[tid * (CTX_V6_DSA_HEADS + 1u) + h], 0.0f), sm_w[h], total_s);
+            }
+            const uint64_t row_out_base = uint64_t(cur.row) * max_local_keys;
+            uint32_t lpos = CTX_V6_INVALID_SLOT, slot = CTX_V6_INVALID_SLOT;
+            uint64_t out0;
+            if (si.staged) {
+                out0 = row_out_base + uint64_t(num_owned_pages) * CTX_V6_PAGE_TOKENS;
+                if (live) {
+                    lpos = committed_kv_len + (node_depths ? node_depths[tid] : tid);
+                    slot = CTX_V6_STAGED_BIT | tid;
+                }
+            } else {
+                out0 = row_out_base + uint64_t(item) * CTX_V6_SUB_TOKENS;
+                if (live) {
+                    lpos = (owned_pages[item >> 2u] << CTX_V6_PAGE_SHIFT) + (item & 3u) * CTX_V6_SUB_TOKENS + tid;
+                    slot = lpos;
                 }
             }
-            if (sub == 0u) {
-                uint32_t dep = node_depths ? node_depths[k_local] : k_local;
-                out_scores[out_idx]      = total;
-                out_logical_pos[out_idx] = committed_kv_len + dep;
-                out_phys_slots[out_idx]  = CTX_V6_STAGED_BIT | k_local;
-            }
-        } else if (sub == 0u) {
-            out_scores[out_idx]      = -FLT_MAX;
-            out_logical_pos[out_idx] = CTX_V6_INVALID_SLOT;
-            out_phys_slots[out_idx]  = CTX_V6_INVALID_SLOT;
+            out_scores[out0 + tid]      = live ? total_s : -FLT_MAX;
+            out_logical_pos[out0 + tid] = lpos;
+            out_phys_slots[out0 + tid]  = slot;
         }
+        __syncthreads();  // sm_dot / sm_q4 are rewritten by the next item
+        cur = nxt_c;
+        item = item_next;
+        si = nxt;
     }
 }
+
 
 // ============================================================================
 // 9. Identity Fast Path when committed_kv_len + popcount(mask) <= keep_k
@@ -824,39 +885,10 @@ void dsa_radix_zero_hist_kernel(
     }
 }
 
-// Pass 1: 11-bit MSB histogram (bits 31..21 -> 2048 bins)
-__global__ __launch_bounds__(256, 4)
-void dsa_radix_hist1_kernel(
-    const float* __restrict__ scores,
-    const uint32_t* __restrict__ phys_slots,
-    const uint32_t* __restrict__ page_flags,
-    uint32_t num_owned_pages,
-    uint32_t max_local_pages,
-    uint32_t include_staged,
-    uint32_t max_local_keys,
-    uint32_t M,
-    uint32_t* __restrict__ hist1)
-{
-    uint32_t row = blockIdx.y;
-    uint32_t blk = blockIdx.x;
-    uint32_t tid = threadIdx.x;
-    if (row >= M) return;
-
-    bool is_staged = (blk == num_owned_pages);
-    if (is_staged && (!include_staged || tid >= CTX_V6_MAX_M)) return;
-    if (!is_staged && page_flags != nullptr &&
-        page_flags[uint64_t(row) * max_local_pages + blk] == 0u) {
-        return;
-    }
-
-    uint64_t idx = uint64_t(row) * max_local_keys + uint64_t(blk) * CTX_V6_PAGE_TOKENS + tid;
-    if (phys_slots[idx] == CTX_V6_INVALID_SLOT) return;
-
-    uint32_t u = float_to_ordered_u32(scores[idx]);
-    atomicAdd(hist1 + row * 2048u + (u >> 21u), 1u);
-}
-
-// Find pivot bucket for a 2048-bin (or 1024-bin) histogram descending from high -> low
+// Find pivot bucket for a 2048-bin (or 1024-bin) histogram descending from high -> low.
+// Block-parallel suffix scan (256 threads x 8 / 4 bins) with the exact semantics of a serial
+// high -> low scan: chosen = first bin b with acc + h[b] >= target, cnt_gt = acc above it;
+// if no bin qualifies: chosen = 0, cnt_gt = acc0 + total.
 __global__ __launch_bounds__(256, 4)
 void dsa_radix_find_pivot_kernel(
     const uint32_t* __restrict__ hist,
@@ -870,179 +902,240 @@ void dsa_radix_find_pivot_kernel(
     uint32_t row = blockIdx.x;
     uint32_t tid = threadIdx.x;
     if (row >= M) return;
+    uint32_t warp = tid >> 5u;
+    uint32_t lane = tid & 31u;
 
-    // 1 thread scans 2048/1024 bins in SMEM in ~3 us (zero race, 100% deterministic!)
-    __shared__ uint32_t sm_h[2048];
-    const uint32_t* hp = hist + uint64_t(row) * num_bins;
-    for (uint32_t i = tid; i < num_bins; i += 256u) sm_h[i] = hp[i];
+    const uint32_t per = num_bins >> 8u;  // 8 or 4 bins per thread (thread t owns [t*per, t*per+per))
+    const uint32_t* hp = hist + uint64_t(row) * num_bins + tid * per;
+    uint32_t c[8];
+    uint32_t sum = 0u;
+#pragma unroll
+    for (uint32_t b = 0u; b < 8u; b++) {
+        c[b] = (b < per) ? hp[b] : 0u;
+        sum += c[b];
+    }
+    const uint32_t acc0 = cnt_gt[row];
+    const uint32_t target = (keep_k > 0u) ? keep_k : 1u;
+
+    // above = count in bins owned by higher threads (suffix scan, exact integer math)
+    uint32_t incl = sum;
+#pragma unroll
+    for (int off = 1; off < 32; off <<= 1) {
+        uint32_t v = __shfl_down_sync(0xFFFFFFFFu, incl, off);
+        if (lane + uint32_t(off) < 32u) incl += v;
+    }
+    __shared__ uint32_t sm_wt[8];
+    if (lane == 0u) sm_wt[warp] = incl;
     __syncthreads();
+    uint32_t above = incl - sum;
+    for (uint32_t w = warp + 1u; w < 8u; w++) above += sm_wt[w];
 
-    if (tid == 0u) {
-        uint32_t acc = cnt_gt[row];
-        uint32_t target = (keep_k > 0u) ? keep_k : 1u;
+    uint32_t acc = acc0 + above;
+    if ((tid == 255u || acc < target) && acc + sum >= target) {
         uint32_t chosen = 0u;
-        for (int b = int(num_bins) - 1; b >= 0; b--) {
-            uint32_t c = sm_h[b];
-            if (acc + c >= target) {
-                chosen = uint32_t(b);
+#pragma unroll
+        for (int b = 7; b >= 0; b--) {
+            if (uint32_t(b) >= per) continue;
+            if (acc + c[b] >= target) {
+                chosen = tid * per + uint32_t(b);
                 break;
             }
-            acc += c;
+            acc += c[b];
         }
         pivot_u[row] |= (chosen << shift_bits);
         cnt_gt[row] = acc;  // Exact count strictly ABOVE chosen bucket!
+    } else if (tid == 0u && acc + sum < target) {
+        cnt_gt[row] = acc + sum - c[0];  // No bucket reaches target: chosen = 0, strictly above bin 0
     }
 }
 
-// Pass 2: 11-bit mid histogram (bits 20..10) filtered to (u >> 21) == B1
+// ============================================================================
+// 10b. Work-list driven exact radix passes. Items are 64-key sub-pages (index
+//      0 .. n_sub-1) or the staged ancestor block (index n_sub, <= 16 keys).
+//      Each CTA processes 4 items per iteration (64 threads per item); the
+//      iteration count is uniform across the CTA, so __syncthreads is legal.
+// ============================================================================
+struct RadixItems {
+    const uint32_t* items;   // [M, list_stride] compact list, or nullptr => implicit 0 .. n_implicit-1
+    const uint32_t* lo;      // [M] first list index (nullptr => 0)
+    const uint32_t* hi;      // [M] list end (used when items != nullptr)
+    uint32_t n_implicit;     // n_sub + include_staged
+    uint32_t n_sub;          // num_owned_pages * 4
+    uint32_t num_owned_pages;
+    uint32_t list_stride;    // max_local_pages * 4 + 1
+};
+
+__device__ __forceinline__ void radix_item_range(const RadixItems& ri, uint32_t row, uint32_t& b, uint32_t& e) {
+    b = (ri.items && ri.lo) ? ri.lo[row] : 0u;
+    e = ri.items ? ri.hi[row] : ri.n_implicit;
+}
+
+__device__ __forceinline__ uint32_t radix_item_at(const RadixItems& ri, uint32_t row, uint32_t it) {
+    return ri.items ? ri.items[uint64_t(row) * ri.list_stride + it] : it;
+}
+
+// Score-buffer index of key k (0..63) of `item`; false when the key does not exist.
+__device__ __forceinline__ bool radix_key_index(const RadixItems& ri, uint32_t row, uint32_t max_local_keys,
+                                                uint32_t item, uint32_t k, uint64_t& idx) {
+    const uint64_t base = uint64_t(row) * max_local_keys;
+    if (item < ri.n_sub) {
+        idx = base + uint64_t(item) * CTX_V6_SUB_TOKENS + k;
+        return true;
+    }
+    idx = base + uint64_t(ri.num_owned_pages) * CTX_V6_PAGE_TOKENS + k;
+    return k < CTX_V6_MAX_M;
+}
+
+// Warp-aggregated histogram increment: one atomic per distinct bin per warp (exact counts).
+// Must be called by all 32 lanes of the warp.
+__device__ __forceinline__ void hist_add_warp(uint32_t* __restrict__ hist, uint32_t bin, bool act) {
+    const uint32_t peers = __match_any_sync(0xFFFFFFFFu, act ? bin : 0xFFFFFFFFu);
+    if (act && (threadIdx.x & 31u) == uint32_t(__ffs(peers) - 1)) atomicAdd(hist + bin, __popc(peers));
+}
+
+// PASS 1: bits 31..21 -> 2048 bins; PASS 2: bits 20..10 of keys with (u >> 21) == B1;
+// PASS 3: bits 9..0 of keys with (u >> 10) == (B1, B2).
+template <int PASS>
 __global__ __launch_bounds__(256, 4)
-void dsa_radix_hist2_kernel(
+void dsa_radix_hist_items_kernel(
     const float* __restrict__ scores,
     const uint32_t* __restrict__ phys_slots,
-    const uint32_t* __restrict__ page_flags,
+    RadixItems ri,
     const uint32_t* __restrict__ pivot_u,
-    uint32_t num_owned_pages,
-    uint32_t max_local_pages,
-    uint32_t include_staged,
     uint32_t max_local_keys,
     uint32_t M,
-    uint32_t* __restrict__ hist2)
+    uint32_t* __restrict__ hist)
 {
-    uint32_t row = blockIdx.y;
-    uint32_t blk = blockIdx.x;
-    uint32_t tid = threadIdx.x;
+    const uint32_t row = blockIdx.y;
     if (row >= M) return;
-
-    bool is_staged = (blk == num_owned_pages);
-    if (is_staged && (!include_staged || tid >= CTX_V6_MAX_M)) return;
-    if (!is_staged && page_flags != nullptr &&
-        page_flags[uint64_t(row) * max_local_pages + blk] == 0u) {
-        return;
-    }
-
-    uint64_t idx = uint64_t(row) * max_local_keys + uint64_t(blk) * CTX_V6_PAGE_TOKENS + tid;
-    if (phys_slots[idx] == CTX_V6_INVALID_SLOT) return;
-
-    uint32_t u = float_to_ordered_u32(scores[idx]);
-    uint32_t b1_want = pivot_u[row] >> 21u;
-    if ((u >> 21u) == b1_want) {
-        atomicAdd(hist2 + row * 2048u + ((u >> 10u) & 2047u), 1u);
+    uint32_t b, e;
+    radix_item_range(ri, row, b, e);
+    const uint32_t slot = threadIdx.x >> 6u, k = threadIdx.x & 63u;
+    const uint32_t piv = (PASS == 1) ? 0u : pivot_u[row];
+    uint32_t* h = hist + uint64_t(row) * ((PASS == 3) ? 1024u : 2048u);
+    for (uint32_t base = b + blockIdx.x * 4u; base < e; base += gridDim.x * 4u) {
+        const uint32_t it = base + slot;  // warp-uniform
+        bool act = false;
+        uint32_t u = 0u;
+        if (it < e) {
+            uint64_t idx;
+            act = radix_key_index(ri, row, max_local_keys, radix_item_at(ri, row, it), k, idx) &&
+                  (phys_slots[idx] != CTX_V6_INVALID_SLOT);
+            if (act) u = float_to_ordered_u32(scores[idx]);
+        }
+        if (PASS == 1) {
+            hist_add_warp(h, u >> 21u, act);
+        } else if (PASS == 2) {
+            hist_add_warp(h, (u >> 10u) & 2047u, act && ((u >> 21u) == (piv >> 21u)));
+        } else {
+            hist_add_warp(h, u & 1023u, act && ((u >> 10u) == (piv >> 10u)));
+        }
     }
 }
 
-// Pass 3: 10-bit LSB histogram (bits 9..0) filtered to (u >> 10) == (B1, B2)
-__global__ __launch_bounds__(256, 4)
-void dsa_radix_hist3_kernel(
-    const float* __restrict__ scores,
-    const uint32_t* __restrict__ phys_slots,
-    const uint32_t* __restrict__ page_flags,
-    const uint32_t* __restrict__ pivot_u,
-    uint32_t num_owned_pages,
-    uint32_t max_local_pages,
-    uint32_t include_staged,
-    uint32_t max_local_keys,
-    uint32_t M,
-    uint32_t* __restrict__ hist3)
-{
-    uint32_t row = blockIdx.y;
-    uint32_t blk = blockIdx.x;
-    uint32_t tid = threadIdx.x;
-    if (row >= M) return;
-
-    bool is_staged = (blk == num_owned_pages);
-    if (is_staged && (!include_staged || tid >= CTX_V6_MAX_M)) return;
-    if (!is_staged && page_flags != nullptr &&
-        page_flags[uint64_t(row) * max_local_pages + blk] == 0u) {
-        return;
-    }
-
-    uint64_t idx = uint64_t(row) * max_local_keys + uint64_t(blk) * CTX_V6_PAGE_TOKENS + tid;
-    if (phys_slots[idx] == CTX_V6_INVALID_SLOT) return;
-
-    uint32_t u = float_to_ordered_u32(scores[idx]);
-    uint32_t hi_want = pivot_u[row] >> 10u;
-    if ((u >> 10u) == hi_want) {
-        atomicAdd(hist3 + row * 1024u + (u & 1023u), 1u);
-    }
-}
-
-// Pass 4a: Count exact ties (u == u_thresh) per page block -> guarantees exact pos-ASC tie break!
+// Pass 4a: exact tie count (u == u_thresh) per item -> eq_per_item[row][item index].
 __global__ __launch_bounds__(256, 4)
 void dsa_radix_count_eq_kernel(
     const float* __restrict__ scores,
     const uint32_t* __restrict__ phys_slots,
-    const uint32_t* __restrict__ page_flags,
+    RadixItems ri,
     const uint32_t* __restrict__ pivot_u,
-    uint32_t num_owned_pages,
-    uint32_t max_local_pages,
-    uint32_t include_staged,
     uint32_t max_local_keys,
     uint32_t M,
-    uint32_t* __restrict__ eq_per_blk)
+    uint32_t* __restrict__ eq_per_item)
 {
-    uint32_t row = blockIdx.y;
-    uint32_t blk = blockIdx.x;
-    uint32_t tid = threadIdx.x;
-    uint32_t num_blks = num_owned_pages + include_staged;
-    if (row >= M || blk >= num_blks) return;
-
-    uint32_t stride_b = max_local_pages + 1u;
-    bool is_staged = (blk == num_owned_pages);
-    if (!is_staged && page_flags != nullptr &&
-        page_flags[uint64_t(row) * max_local_pages + blk] == 0u) {
-        if (tid == 0u) eq_per_blk[uint64_t(row) * stride_b + blk] = 0u;
-        return;
-    }
-
-    uint32_t u_th = pivot_u[row];
-    uint32_t is_eq = 0u;
-    if (!is_staged || tid < CTX_V6_MAX_M) {
-        uint64_t idx = uint64_t(row) * max_local_keys + uint64_t(blk) * CTX_V6_PAGE_TOKENS + tid;
-        if (phys_slots[idx] != CTX_V6_INVALID_SLOT && float_to_ordered_u32(scores[idx]) == u_th) {
-            is_eq = 1u;
-        }
-    }
-
-    uint32_t warp = tid >> 5u;
-    uint32_t lane = tid & 31u;
+    const uint32_t row = blockIdx.y;
+    if (row >= M) return;
+    uint32_t b, e;
+    radix_item_range(ri, row, b, e);
+    const uint32_t tid = threadIdx.x, slot = tid >> 6u, k = tid & 63u;
+    const uint32_t warp = tid >> 5u, lane = tid & 31u;
+    const uint32_t u_th = pivot_u[row];
     __shared__ uint32_t sm_c[8];
-    uint32_t wc = __popc(__ballot_sync(0xFFFFFFFFu, is_eq != 0u));
-    if (lane == 0u) sm_c[warp] = wc;
-    __syncthreads();
-    if (tid == 0u) {
-        uint32_t tot = 0u;
-#pragma unroll
-        for (uint32_t w = 0u; w < 8u; w++) tot += sm_c[w];
-        eq_per_blk[uint64_t(row) * stride_b + blk] = tot;
+    for (uint32_t base = b + blockIdx.x * 4u; base < e; base += gridDim.x * 4u) {
+        const uint32_t it = base + slot;
+        uint32_t item = 0u;
+        bool is_eq = false;
+        if (it < e) {
+            item = radix_item_at(ri, row, it);
+            uint64_t idx;
+            is_eq = radix_key_index(ri, row, max_local_keys, item, k, idx) &&
+                    phys_slots[idx] != CTX_V6_INVALID_SLOT && float_to_ordered_u32(scores[idx]) == u_th;
+        }
+        const uint32_t wc = __popc(__ballot_sync(0xFFFFFFFFu, is_eq));
+        if (lane == 0u) sm_c[warp] = wc;
+        __syncthreads();
+        if (it < e && k == 0u) {
+            eq_per_item[uint64_t(row) * ri.list_stride + item] = sm_c[2u * slot] + sm_c[2u * slot + 1u];
+        }
+        __syncthreads();
     }
 }
 
-// Pass 4b: Exclusive prefix sum of eq_per_blk across <= 4097 blocks (1 CTA per row, ~3 us!)
-__global__ __launch_bounds__(256, 4)
+// Pass 4b: exclusive prefix sum of the per-item tie counts in item-index order (= ascending
+// logical position; the staged block is last). Items that were not scored count 0.
+__global__ __launch_bounds__(1024, 1)
 void dsa_radix_scan_eq_kernel(
-    const uint32_t* __restrict__ eq_per_blk,
+    const uint32_t* __restrict__ eq_per_item,
     const uint32_t* __restrict__ cnt_gt,
-    uint32_t num_blks,
-    uint32_t max_local_pages,
+    const uint32_t* __restrict__ sub_flags,   // [M, max_local_pages*4] or nullptr (all scored)
+    uint32_t n_sub,
+    uint32_t include_staged,
+    uint32_t list_stride,
     uint32_t keep_k,
     uint32_t M,
     uint32_t* __restrict__ eq_prefix,
     uint32_t* __restrict__ out_counts)
 {
     uint32_t row = blockIdx.x;
-    if (row >= M || threadIdx.x != 0u) return;
+    if (row >= M) return;
+    uint32_t tid  = threadIdx.x;
+    uint32_t warp = tid >> 5u;
+    uint32_t lane = tid & 31u;
+    const uint32_t n = n_sub + (include_staged ? 1u : 0u);
+    const uint32_t* src = eq_per_item + uint64_t(row) * list_stride;
+    const uint32_t* fl  = sub_flags ? sub_flags + uint64_t(row) * (list_stride - 1u) : nullptr;
+    uint32_t* dst       = eq_prefix + uint64_t(row) * list_stride;
+    auto val = [&](uint32_t i) -> uint32_t {
+        return (fl && i < n_sub && fl[i] == 0u) ? 0u : src[i];
+    };
 
-    uint32_t stride_b = max_local_pages + 1u;
-    const uint32_t* src = eq_per_blk + uint64_t(row) * stride_b;
-    uint32_t* dst       = eq_prefix  + uint64_t(row) * stride_b;
+    // Thread t owns the contiguous chunk [t*per, min((t+1)*per, n)).
+    uint32_t per = (n + 1023u) >> 10u;
+    uint32_t b0 = tid * per;
+    uint32_t b1 = min(b0 + per, n);
+    uint32_t sum = 0u;
+    for (uint32_t i = b0; i < b1; i++) sum += val(i);
 
-    uint32_t run = 0u;
-    for (uint32_t b = 0u; b < num_blks; b++) {
-        dst[b] = run;
-        run += src[b];
+    uint32_t incl = sum;
+#pragma unroll
+    for (int off = 1; off < 32; off <<= 1) {
+        uint32_t v = __shfl_up_sync(0xFFFFFFFFu, incl, off);
+        if (lane >= uint32_t(off)) incl += v;
     }
-    uint32_t total_avail = cnt_gt[row] + run;
-    out_counts[row] = (total_avail < keep_k) ? total_avail : keep_k;
+    __shared__ uint32_t sm_wt[32];
+    if (lane == 31u) sm_wt[warp] = incl;
+    __syncthreads();
+    if (warp == 0u) {
+        uint32_t v = sm_wt[lane];
+        uint32_t x = v;
+#pragma unroll
+        for (int off = 1; off < 32; off <<= 1) {
+            uint32_t y = __shfl_up_sync(0xFFFFFFFFu, x, off);
+            if (lane >= uint32_t(off)) x += y;
+        }
+        sm_wt[lane] = x - v;  // exclusive warp offsets
+    }
+    __syncthreads();
+    uint32_t run = sm_wt[warp] + incl - sum;
+    for (uint32_t i = b0; i < b1; i++) {
+        dst[i] = run;
+        run += val(i);
+    }
+    if (tid == 1023u) {
+        uint32_t total_avail = cnt_gt[row] + run;  // thread 1023 ends at the global total
+        out_counts[row] = (total_avail < keep_k) ? total_avail : keep_k;
+    }
 }
 
 // Pass 4c: Exact Extract into [M, keep_k] (zero overflow even with 1M ties!)
@@ -1051,13 +1144,10 @@ void dsa_radix_extract_kernel(
     const float* __restrict__ scores,
     const uint32_t* __restrict__ logical_pos,
     const uint32_t* __restrict__ phys_slots,
-    const uint32_t* __restrict__ page_flags,
+    RadixItems ri,
     const uint32_t* __restrict__ pivot_u,
     const uint32_t* __restrict__ cnt_gt,
     const uint32_t* __restrict__ eq_prefix,
-    uint32_t num_owned_pages,
-    uint32_t max_local_pages,
-    uint32_t include_staged,
     uint32_t max_local_keys,
     uint32_t keep_k,
     uint32_t M,
@@ -1066,81 +1156,80 @@ void dsa_radix_extract_kernel(
     uint32_t* __restrict__ out_pos,
     float* __restrict__ out_scores)
 {
-    uint32_t row = blockIdx.y;
-    uint32_t blk = blockIdx.x;
-    uint32_t tid = threadIdx.x;
-    uint32_t num_blks = num_owned_pages + include_staged;
-    if (row >= M || blk >= num_blks) return;
-
-    bool is_staged = (blk == num_owned_pages);
-    if (!is_staged && page_flags != nullptr &&
-        page_flags[uint64_t(row) * max_local_pages + blk] == 0u) {
-        return;
-    }
-
-    uint32_t u_th = pivot_u[row];
-    uint32_t base_gt = cnt_gt[row];
-    uint32_t need_eq = (keep_k > base_gt) ? (keep_k - base_gt) : 0u;
-    uint32_t stride_b = max_local_pages + 1u;
-    uint32_t eq_base = eq_prefix[uint64_t(row) * stride_b + blk];
-
-    bool valid = (!is_staged || tid < CTX_V6_MAX_M);
-    uint64_t idx = uint64_t(row) * max_local_keys + uint64_t(blk) * CTX_V6_PAGE_TOKENS + tid;
-    uint32_t slot = valid ? phys_slots[idx] : CTX_V6_INVALID_SLOT;
-    valid = valid && (slot != CTX_V6_INVALID_SLOT);
-    float sc = valid ? scores[idx] : -FLT_MAX;
-    uint32_t u = valid ? float_to_ordered_u32(sc) : 0u;
-
-    uint64_t out_row = uint64_t(row) * keep_k;
-
-    // 1) Strictly greater than u_th -> guaranteed in Top-K!
-    if (valid && u > u_th) {
-        uint32_t dst_i = atomicAdd(gt_write + row, 1u);
-        if (dst_i < base_gt) {
-            out_slots[out_row + dst_i]  = slot;
-            out_pos[out_row + dst_i]    = logical_pos[idx];
-            out_scores[out_row + dst_i] = sc;
-        }
-    }
-
-    // 2) Exact ties (u == u_th) -> preserve exact ascending logical_pos order!
-    //    For committed pages, tid = 0..255 is ALREADY strictly ascending logical_pos!
-    //    For staged block (<= 16), sort ties by ascending logical_pos if needed via prefix mask.
-    bool is_eq = valid && (u == u_th) && (eq_base < need_eq);
-    uint32_t warp = tid >> 5u;
-    uint32_t lane = tid & 31u;
+    const uint32_t row = blockIdx.y;
+    if (row >= M) return;
+    uint32_t b, e;
+    radix_item_range(ri, row, b, e);
+    const uint32_t tid = threadIdx.x, slot = tid >> 6u, k = tid & 63u;
+    const uint32_t warp = tid >> 5u, lane = tid & 31u;
+    const uint32_t u_th = pivot_u[row];
+    const uint32_t base_gt = cnt_gt[row];
+    const uint32_t need_eq = (keep_k > base_gt) ? (keep_k - base_gt) : 0u;
+    const uint64_t out_row = uint64_t(row) * keep_k;
     __shared__ uint32_t sm_wcnt[8];
-    uint32_t ballot = __ballot_sync(0xFFFFFFFFu, is_eq);
-    if (lane == 0u) sm_wcnt[warp] = __popc(ballot);
-    __syncthreads();
 
-    if (is_eq) {
-        uint32_t in_blk_rank = 0u;
-        if (!is_staged) {
-            for (uint32_t w = 0u; w < warp; w++) in_blk_rank += sm_wcnt[w];
-            uint32_t lower_mask = (1u << lane) - 1u;
-            in_blk_rank += __popc(ballot & lower_mask);
-        } else {
-            // Staged block (<= 16 items): rank by exact ascending logical_pos!
-            uint32_t my_pos = logical_pos[idx];
-            for (uint32_t j = 0u; j < CTX_V6_MAX_M; j++) {
-                if (j == tid) continue;
-                uint64_t jidx = uint64_t(row) * max_local_keys +
-                                uint64_t(blk) * CTX_V6_PAGE_TOKENS + j;
-                if (phys_slots[jidx] != CTX_V6_INVALID_SLOT &&
-                    float_to_ordered_u32(scores[jidx]) == u_th) {
-                    uint32_t jp = logical_pos[jidx];
-                    if (jp < my_pos || (jp == my_pos && j < tid)) in_blk_rank++;
-                }
+    for (uint32_t base = b + blockIdx.x * 4u; base < e; base += gridDim.x * 4u) {
+        const uint32_t it = base + slot;
+        bool valid = false;
+        uint32_t item = 0u, slot_v = CTX_V6_INVALID_SLOT, u = 0u, eq_base = 0u;
+        float sc = -FLT_MAX;
+        uint64_t idx = 0u;
+        if (it < e) {
+            item = radix_item_at(ri, row, it);
+            if (radix_key_index(ri, row, max_local_keys, item, k, idx)) {
+                slot_v = phys_slots[idx];
+                valid = (slot_v != CTX_V6_INVALID_SLOT);
+            }
+            if (valid) {
+                sc = scores[idx];
+                u = float_to_ordered_u32(sc);
+            }
+            eq_base = eq_prefix[uint64_t(row) * ri.list_stride + item];
+        }
+
+        // 1) Strictly greater than u_th -> guaranteed in Top-K!
+        if (valid && u > u_th) {
+            uint32_t dst_i = atomicAdd(gt_write + row, 1u);
+            if (dst_i < base_gt) {
+                out_slots[out_row + dst_i]  = slot_v;
+                out_pos[out_row + dst_i]    = logical_pos[idx];
+                out_scores[out_row + dst_i] = sc;
             }
         }
-        uint32_t eq_rank = eq_base + in_blk_rank;
-        if (eq_rank < need_eq) {
-            uint32_t dst_i = base_gt + eq_rank;
-            out_slots[out_row + dst_i]  = slot;
-            out_pos[out_row + dst_i]    = logical_pos[idx];
-            out_scores[out_row + dst_i] = sc;
+
+        // 2) Exact ties (u == u_th) -> preserve exact ascending logical_pos order! Keys of a
+        //    committed sub-page are ascending in k; the staged block ranks by logical_pos.
+        const bool is_eq = valid && (u == u_th) && (eq_base < need_eq);
+        const uint32_t ballot = __ballot_sync(0xFFFFFFFFu, is_eq);
+        if (lane == 0u) sm_wcnt[warp] = __popc(ballot);
+        __syncthreads();
+        if (is_eq) {
+            uint32_t in_item_rank = 0u;
+            if (item < ri.n_sub) {
+                if (warp & 1u) in_item_rank += sm_wcnt[warp - 1u];
+                in_item_rank += __popc(ballot & ((1u << lane) - 1u));
+            } else {
+                const uint32_t my_pos = logical_pos[idx];
+                const uint64_t sbase = uint64_t(row) * max_local_keys +
+                                       uint64_t(ri.num_owned_pages) * CTX_V6_PAGE_TOKENS;
+                for (uint32_t jk = 0u; jk < CTX_V6_MAX_M; jk++) {
+                    if (jk == k) continue;
+                    if (phys_slots[sbase + jk] != CTX_V6_INVALID_SLOT &&
+                        float_to_ordered_u32(scores[sbase + jk]) == u_th) {
+                        uint32_t jp = logical_pos[sbase + jk];
+                        if (jp < my_pos || (jp == my_pos && jk < k)) in_item_rank++;
+                    }
+                }
+            }
+            const uint32_t eq_rank = eq_base + in_item_rank;
+            if (eq_rank < need_eq) {
+                const uint32_t dst_i = base_gt + eq_rank;
+                out_slots[out_row + dst_i]  = slot_v;
+                out_pos[out_row + dst_i]    = logical_pos[idx];
+                out_scores[out_row + dst_i] = sc;
+            }
         }
+        __syncthreads();
     }
 }
 
@@ -1173,7 +1262,7 @@ void dsa_bitonic_sort_2048_kernel(
             sm_p[i]  = pos[base + i];
             sm_sl[i] = slots[base + i];
         } else {
-            sm_s[i]  = -FLT_MAX;
+            sm_s[i]  = -INFINITY;
             sm_p[i]  = CTX_V6_INVALID_SLOT;
             sm_sl[i] = CTX_V6_INVALID_SLOT;
         }
@@ -2199,6 +2288,193 @@ static KimiFastStatus launch_dsa_strided_pipeline(
     return (cudaGetLastError() == cudaSuccess) ? KIMI_FAST_OK : KIMI_FAST_ERR_CUDA;
 }
 
+
+// ============================================================================
+// Host orchestration helpers for ctx_v6_dsa_select_topk
+// ============================================================================
+// Seed sub-pages: 2x the minimum count that can hold keep_k keys (64 sub-pages for 2048).
+inline uint32_t dsa_seed_subpages(uint32_t keep_k) {
+    return 2u * ((keep_k + CTX_V6_SUB_TOKENS - 1u) / CTX_V6_SUB_TOKENS);
+}
+
+struct DsaSelectArgs {
+    const CtxV6LayerPool* pool;
+    CtxV6DsaScratch*      sc;
+    const __nv_bfloat16*  q;
+    const __nv_bfloat16*  w_bf16;
+    const float*          w_f32;
+    const uint32_t*       amask;
+    const uint32_t*       depths;
+    uint32_t M, keep_k, include_staged, num_owned, kv_len;
+};
+
+uint32_t device_sm_count() {
+    static const uint32_t n = [] {
+        int dev = 0, v = 0;
+        cudaGetDevice(&dev);
+        cudaDeviceGetAttribute(&v, cudaDevAttrMultiProcessorCount, dev);
+        return uint32_t(v > 0 ? v : 1);
+    }();
+    return n;
+}
+
+template <typename Kernel>
+uint32_t resident_ctas(Kernel kernel, int threads) {
+    int per_sm = 0;
+    cudaOccupancyMaxActiveBlocksPerMultiprocessor(&per_sm, kernel, threads, 0);
+    return uint32_t(per_sm > 0 ? per_sm : 1) * device_sm_count();
+}
+
+// Persistent scorer: items == nullptr scores every sub-page (+ staged block); otherwise the
+// listed items [lo[r], hi[r]) of every row r.
+void launch_score(const DsaSelectArgs& a, const uint32_t* items, const uint32_t* lo, const uint32_t* hi,
+                  uint32_t max_items, cudaStream_t stream) {
+    static const uint32_t resident = resident_ctas(dsa_score_pages_kernel, 256);
+    uint32_t g = std::max(1u, std::min(resident, max_items * a.M));
+    dsa_score_pages_kernel<<<g, 256, 0, stream>>>(
+        a.q, a.w_bf16, a.w_f32, a.pool->d_dsa_pages, a.pool->d_owned_pages,
+        a.num_owned, a.sc->max_local_pages, a.kv_len,
+        a.pool->d_stage_dsa, a.amask, a.depths,
+        a.include_staged, a.M, items, lo, hi, a.sc->max_local_keys,
+        a.sc->d_scores, a.sc->d_logical_pos, a.sc->d_phys_slots);
+}
+
+RadixItems make_radix_items(const DsaSelectArgs& a, const uint32_t* items, const uint32_t* lo,
+                            const uint32_t* hi) {
+    RadixItems ri{};
+    ri.items = items;
+    ri.lo = lo;
+    ri.hi = hi;
+    ri.n_sub = a.num_owned * CTX_V6_SUBS_PER_PAGE;
+    ri.n_implicit = ri.n_sub + (a.include_staged ? 1u : 0u);
+    ri.num_owned_pages = a.num_owned;
+    ri.list_stride = a.sc->max_local_pages * CTX_V6_SUBS_PER_PAGE + 1u;
+    return ri;
+}
+
+// Grid x for the item-walking radix kernels (4 items per CTA iteration).
+uint32_t radix_grid_x(uint32_t max_items, uint32_t M) {
+    static const uint32_t resident = resident_ctas(dsa_radix_count_eq_kernel, 256);
+    return std::max(1u, std::min((max_items + 3u) / 4u, (resident + M - 1u) / M));
+}
+
+// Zero + 3-pass exact radix pivot over the listed items.
+void launch_radix_pivot(const DsaSelectArgs& a, const RadixItems& ri, uint32_t max_items,
+                        cudaStream_t stream) {
+    const CtxV6DsaScratch* sc = a.sc;
+    const uint32_t M = a.M;
+    dim3 g(radix_grid_x(max_items, M), M);
+    dsa_radix_zero_hist_kernel<<<dim3(8u, M), 256, 0, stream>>>(
+        M, sc->d_hist1, sc->d_hist2, sc->d_hist3, sc->d_pivot_u, sc->d_cnt_gt, sc->d_gt_write);
+    dsa_radix_hist_items_kernel<1><<<g, 256, 0, stream>>>(
+        sc->d_scores, sc->d_phys_slots, ri, sc->d_pivot_u, sc->max_local_keys, M, sc->d_hist1);
+    dsa_radix_find_pivot_kernel<<<M, 256, 0, stream>>>(
+        sc->d_hist1, 2048u, 21u, a.keep_k, M, sc->d_pivot_u, sc->d_cnt_gt);
+    dsa_radix_hist_items_kernel<2><<<g, 256, 0, stream>>>(
+        sc->d_scores, sc->d_phys_slots, ri, sc->d_pivot_u, sc->max_local_keys, M, sc->d_hist2);
+    dsa_radix_find_pivot_kernel<<<M, 256, 0, stream>>>(
+        sc->d_hist2, 2048u, 10u, a.keep_k, M, sc->d_pivot_u, sc->d_cnt_gt);
+    dsa_radix_hist_items_kernel<3><<<g, 256, 0, stream>>>(
+        sc->d_scores, sc->d_phys_slots, ri, sc->d_pivot_u, sc->max_local_keys, M, sc->d_hist3);
+    dsa_radix_find_pivot_kernel<<<M, 256, 0, stream>>>(
+        sc->d_hist3, 1024u, 0u, a.keep_k, M, sc->d_pivot_u, sc->d_cnt_gt);
+}
+
+// Final exact Top-keep_k: pivot, tie count, prefix scan, extract and bitonic sort.
+void launch_final_topk(const DsaSelectArgs& a, const RadixItems& ri, const uint32_t* flags,
+                       uint32_t* out_slots, uint32_t* out_pos, float* out_scores, uint32_t* out_counts,
+                       cudaStream_t stream) {
+    const CtxV6DsaScratch* sc = a.sc;
+    const uint32_t M = a.M;
+    launch_radix_pivot(a, ri, ri.n_implicit, stream);
+    dim3 g(radix_grid_x(ri.n_implicit, M), M);
+    dsa_radix_count_eq_kernel<<<g, 256, 0, stream>>>(
+        sc->d_scores, sc->d_phys_slots, ri, sc->d_pivot_u, sc->max_local_keys, M, sc->d_eq_per_blk);
+    dsa_radix_scan_eq_kernel<<<M, 1024, 0, stream>>>(
+        sc->d_eq_per_blk, sc->d_cnt_gt, flags, ri.n_sub, a.include_staged ? 1u : 0u, ri.list_stride,
+        a.keep_k, M, sc->d_eq_prefix, out_counts);
+    dsa_radix_extract_kernel<<<g, 256, 0, stream>>>(
+        sc->d_scores, sc->d_logical_pos, sc->d_phys_slots, ri, sc->d_pivot_u, sc->d_cnt_gt,
+        sc->d_eq_prefix, sc->max_local_keys, a.keep_k, M, sc->d_gt_write, out_slots, out_pos, out_scores);
+    dsa_bitonic_sort_2048_kernel<<<M, 1024, 0, stream>>>(
+        out_slots, out_pos, out_scores, out_counts, a.keep_k, M);
+}
+
+// Certified sub-page pruning: U(S) for every sub-page -> score the top sub-pages (seed wave)
+// -> exact seed threshold tau -> skip every sub-page with U(S) < tau -> score the rest.
+void launch_certified_waves(const DsaSelectArgs& a, cudaStream_t stream) {
+    const CtxV6DsaScratch* sc = a.sc;
+    const uint32_t n_sub = a.num_owned * CTX_V6_SUBS_PER_PAGE;
+    const uint32_t pairs = (a.num_owned + 1u) / 2u;
+    const uint32_t n_items = n_sub + (a.include_staged ? 1u : 0u);
+    static const uint32_t ub_resident = resident_ctas(dsa_sub_bounds_ub_kernel, 256);
+    uint32_t ctas_x = std::max(1u, std::min(ub_resident / a.M, pairs));
+    dsa_sub_bounds_ub_kernel<<<dim3(ctas_x, a.M), 256, 0, stream>>>(
+        a.q, a.w_bf16, a.w_f32, a.pool->d_page_bounds, a.pool->d_sub_bounds, a.pool->d_owned_pages,
+        a.num_owned, a.kv_len, sc->max_local_pages, a.M, sc->d_page_ub);
+    // d_page_order holds the compact work list: wave-1 items [0, d_active_count) then wave-2
+    // survivors [d_active_count, d_pruned_count).
+    const uint32_t n_seed = dsa_seed_subpages(a.keep_k);
+    dsa_select_seed_subs_kernel<<<a.M, 1024, 0, stream>>>(
+        sc->d_page_ub, n_sub, sc->max_local_pages, n_seed, a.include_staged ? 1u : 0u, a.M,
+        sc->d_page_flags, sc->d_page_order, sc->d_active_count, sc->d_pruned_count);
+    // Wave 1: seeds (+ staged). Ties at the seed threshold can exceed n_seed, so size by n_items.
+    launch_score(a, sc->d_page_order, nullptr, sc->d_active_count, n_items, stream);
+    launch_radix_pivot(a, make_radix_items(a, sc->d_page_order, nullptr, sc->d_active_count),
+                       std::min(n_items, 4u * n_seed), stream);
+    dsa_filter_wave2_subs_kernel<<<dim3((n_sub + 255u) / 256u, a.M), 256, 0, stream>>>(
+        sc->d_page_ub, sc->d_pivot_u, n_sub, sc->max_local_pages, a.M, sc->d_page_flags,
+        sc->d_page_order, sc->d_pruned_count);
+    // Wave 2: survivors
+    launch_score(a, sc->d_page_order, sc->d_active_count, sc->d_pruned_count, n_items, stream);
+}
+
+// Host-side diagnostics from the final sub-page flags (synchronizes the stream).
+void fill_prune_stats(const DsaSelectArgs& a, bool pruned, cudaStream_t stream, CtxV6DsaStats* st) {
+    const uint32_t rank = a.pool->cfg.rank, world = a.pool->cfg.world_size;
+    std::vector<uint32_t> sub_valid(size_t(a.num_owned) * CTX_V6_SUBS_PER_PAGE, 0u);
+    uint32_t total_sub = 0u;
+    for (uint32_t p = 0u; p < a.num_owned; p++) {
+        uint32_t start = (rank + p * world) << CTX_V6_PAGE_SHIFT;
+        for (uint32_t s = 0u; s < CTX_V6_SUBS_PER_PAGE; s++) {
+            uint32_t s0 = start + s * CTX_V6_SUB_TOKENS;
+            sub_valid[p * CTX_V6_SUBS_PER_PAGE + s] = (a.kv_len > s0) ? 1u : 0u;
+            total_sub += sub_valid[p * CTX_V6_SUBS_PER_PAGE + s];
+        }
+    }
+    st->total_pages = a.num_owned;
+    st->total_subpages = total_sub;
+    if (!pruned) {
+        st->scored_pages = a.num_owned;
+        st->pruned_pages = 0u;
+        st->pruned_subpages = 0u;
+        st->prune_ratio = 0.0f;
+        return;
+    }
+    const size_t stride = size_t(a.sc->max_local_pages) * CTX_V6_SUBS_PER_PAGE;
+    std::vector<uint32_t> flags(size_t(a.M) * stride);
+    cudaMemcpyAsync(flags.data(), a.sc->d_page_flags, flags.size() * sizeof(uint32_t),
+                    cudaMemcpyDeviceToHost, stream);
+    cudaStreamSynchronize(stream);
+    uint64_t pr_sub = 0u, pr_pg = 0u, sc_pg = 0u;
+    for (uint32_t r = 0u; r < a.M; r++) {
+        for (uint32_t p = 0u; p < a.num_owned; p++) {
+            bool any = false;
+            for (uint32_t s = 0u; s < CTX_V6_SUBS_PER_PAGE; s++) {
+                size_t i = size_t(p) * CTX_V6_SUBS_PER_PAGE + s;
+                if (!sub_valid[i]) continue;
+                if (flags[size_t(r) * stride + i] != 0u) any = true;
+                else pr_sub++;
+            }
+            if (any) sc_pg++; else pr_pg++;
+        }
+    }
+    st->pruned_subpages = uint32_t(pr_sub / a.M);
+    st->pruned_pages    = uint32_t(pr_pg / a.M);
+    st->scored_pages    = uint32_t(sc_pg / a.M);
+    st->prune_ratio = total_sub ? float(double(pr_sub) / (double(total_sub) * a.M)) : 0.0f;
+}
+
 }  // namespace
 
 // ============================================================================
@@ -2239,10 +2515,13 @@ KimiFastStatus ctx_v6_pool_init(const CtxV6PoolConfig* cfg, CtxV6LayerPool* out_
     ok = ok && dalloc(out_pool->d_dsa_pages,
                       size_t(out_pool->max_local_pages) * CTX_V6_PAGE_TOKENS * CTX_V6_DSA_DIM);
     if (cfg->enable_bounds) {
+        const size_t n_sub = size_t(out_pool->max_local_pages) * CTX_V6_SUBS_PER_PAGE;
         ok = ok && dalloc(out_pool->d_page_bounds, out_pool->max_local_pages);
+        ok = ok && dalloc(out_pool->d_sub_bounds, n_sub);
         if (ok) {
             cudaMemset(out_pool->d_page_bounds, 0,
                        size_t(out_pool->max_local_pages) * sizeof(CtxV6PageBounds));
+            cudaMemset(out_pool->d_sub_bounds, 0, n_sub * sizeof(CtxV6SubBounds));
         }
     }
     ok = ok && dalloc(out_pool->d_page_table, out_pool->max_logical_pages);
@@ -2273,6 +2552,7 @@ void ctx_v6_pool_free(CtxV6LayerPool* pool) {
     dfree(pool->d_mla_pages);
     dfree(pool->d_dsa_pages);
     dfree(pool->d_page_bounds);
+    dfree(pool->d_sub_bounds);
     dfree(pool->d_page_table);
     dfree(pool->d_owned_pages);
     dfree(pool->d_stage_mla);
@@ -2292,6 +2572,10 @@ KimiFastStatus ctx_v6_pool_reset(CtxV6LayerPool* pool) {
     if (pool->d_page_bounds) {
         cudaMemset(pool->d_page_bounds, 0,
                    size_t(pool->max_local_pages) * sizeof(CtxV6PageBounds));
+        if (pool->d_sub_bounds) {
+            cudaMemset(pool->d_sub_bounds, 0, size_t(pool->max_local_pages) *
+                       CTX_V6_SUBS_PER_PAGE * sizeof(CtxV6SubBounds));
+        }
         pool->bounds_valid = 1u;
     } else {
         pool->bounds_valid = 0u;
@@ -2317,9 +2601,9 @@ KimiFastStatus ctx_v6_dsa_scratch_init(uint32_t max_local_pages, uint32_t max_m,
     ok = ok && dalloc(out_s->d_scores,       size_t(max_m) * out_s->max_local_keys);
     ok = ok && dalloc(out_s->d_logical_pos,  size_t(max_m) * out_s->max_local_keys);
     ok = ok && dalloc(out_s->d_phys_slots,   size_t(max_m) * out_s->max_local_keys);
-    ok = ok && dalloc(out_s->d_page_ub,      size_t(max_m) * max_local_pages);
-    ok = ok && dalloc(out_s->d_page_order,   size_t(max_m) * max_local_pages);
-    ok = ok && dalloc(out_s->d_page_flags,   size_t(max_m) * max_local_pages);
+    ok = ok && dalloc(out_s->d_page_ub,      size_t(max_m) * max_local_pages * CTX_V6_SUBS_PER_PAGE);
+    ok = ok && dalloc(out_s->d_page_order,   size_t(max_m) * (max_local_pages * CTX_V6_SUBS_PER_PAGE + 1u));
+    ok = ok && dalloc(out_s->d_page_flags,   size_t(max_m) * max_local_pages * CTX_V6_SUBS_PER_PAGE);
     ok = ok && dalloc(out_s->d_pruned_count, max_m);
     ok = ok && dalloc(out_s->d_active_count, max_m);
     ok = ok && dalloc(out_s->d_seed_tau,     max_m);
@@ -2329,8 +2613,8 @@ KimiFastStatus ctx_v6_dsa_scratch_init(uint32_t max_local_pages, uint32_t max_m,
     ok = ok && dalloc(out_s->d_pivot_u,      max_m);
     ok = ok && dalloc(out_s->d_cnt_gt,       max_m);
     ok = ok && dalloc(out_s->d_gt_write,     max_m);
-    ok = ok && dalloc(out_s->d_eq_per_blk,   size_t(max_m) * (max_local_pages + 1u));
-    ok = ok && dalloc(out_s->d_eq_prefix,    size_t(max_m) * (max_local_pages + 1u));
+    ok = ok && dalloc(out_s->d_eq_per_blk,   size_t(max_m) * (max_local_pages * CTX_V6_SUBS_PER_PAGE + 1u));
+    ok = ok && dalloc(out_s->d_eq_prefix,    size_t(max_m) * (max_local_pages * CTX_V6_SUBS_PER_PAGE + 1u));
     ok = ok && dalloc(out_s->d_q_norms,      size_t(max_m) * CTX_V6_DSA_HEADS);
     ok = ok && dalloc(out_s->d_merge_scores, size_t(max_m) * CTX_V6_MAX_RANKS * CTX_V6_DSA_KEEP);
     ok = ok && dalloc(out_s->d_merge_pos,    size_t(max_m) * CTX_V6_MAX_RANKS * CTX_V6_DSA_KEEP);
@@ -2404,7 +2688,7 @@ KimiFastStatus ctx_v6_dsa_ingest_committed(
         uint32_t n_touched = lp_last - lp_first + 1u;
         dsa_rebuild_bounds_range_kernel<<<n_touched, 128, 0, stream>>>(
             pool->d_dsa_pages, pool->d_page_table, pool->max_logical_pages,
-            lp_first, new_kv, pool->d_page_bounds);
+            lp_first, new_kv, pool->d_page_bounds, pool->d_sub_bounds);
         if (cudaGetLastError() != cudaSuccess) {
             return KIMI_FAST_ERR_CUDA;
         }
@@ -2432,7 +2716,8 @@ KimiFastStatus ctx_v6_dsa_rebuild_bounds(
     }
 
     dsa_rebuild_bounds_kernel<<<num_owned, 128, 0, stream>>>(
-        pool->d_dsa_pages, pool->d_owned_pages, num_owned, committed_kv_len, pool->d_page_bounds);
+        pool->d_dsa_pages, pool->d_owned_pages, num_owned, committed_kv_len, pool->d_page_bounds,
+        pool->d_sub_bounds);
     if (cudaGetLastError() != cudaSuccess) return KIMI_FAST_ERR_CUDA;
     pool->bounds_valid = 1u;
     return KIMI_FAST_OK;
@@ -2472,9 +2757,12 @@ KimiFastStatus ctx_v6_dsa_select_topk(
             kv_len, d_ancestor_mask, d_node_depths, include_staged, M, keep_k,
             out_topk_slots, out_topk_pos, out_topk_scores, out_topk_counts);
         if (out_stats_host) {
+            std::memset(out_stats_host, 0, sizeof(*out_stats_host));
             out_stats_host->total_pages  = (kv_len + CTX_V6_PAGE_TOKENS - 1u) >> CTX_V6_PAGE_SHIFT;
             out_stats_host->scored_pages = 0u;
             out_stats_host->pruned_pages = out_stats_host->total_pages;
+            out_stats_host->total_subpages  = (kv_len + CTX_V6_SUB_TOKENS - 1u) >> CTX_V6_SUB_SHIFT;
+            out_stats_host->pruned_subpages = out_stats_host->total_subpages;
             out_stats_host->prune_ratio  = 1.0f;
         }
         return (cudaGetLastError() == cudaSuccess) ? KIMI_FAST_OK : KIMI_FAST_ERR_CUDA;
@@ -2494,159 +2782,33 @@ KimiFastStatus ctx_v6_dsa_select_topk(
         return KIMI_FAST_OK;
     }
 
-    // Only activate 2-wave certified pruning when local pages > 64 (> 16K local keys)
-    // so short contexts (<= 16K) pay zero Wave-1 launch overhead!
+    // Only activate certified pruning when local pages > 64 (> 16K local keys) and the scoring
+    // work (pages x rows) is large enough to amortize the bound + seed-wave pass.
     bool use_pruning = (enable_certified_pruning != 0u) && (pool->d_page_bounds != nullptr) &&
-                       (pool->bounds_valid != 0u) && (num_owned > 64u);
+                       (pool->d_sub_bounds != nullptr) && (pool->bounds_valid != 0u) &&
+                       (num_owned > 64u) && (num_owned * M > 256u);
     const uint32_t* active_flags = use_pruning ? scratch->d_page_flags : nullptr;
 
-    // 2) Score Pages: Either Exhaustive OR 2-Wave Certified Lossless Pruning!
+    const DsaSelectArgs args{pool, scratch, d_q_idx, d_head_w_bf16, d_head_w_f32, d_ancestor_mask,
+                             d_node_depths, M, keep_k, include_staged, num_owned, kv_len};
+
+    // 2) Score: exhaustive OR seed wave + certified sub-page pruning + survivor wave
     if (!use_pruning) {
-        dim3 g_score(num_blks, M);
-        dsa_score_pages_kernel<<<g_score, 256, 0, stream>>>(
-            d_q_idx, d_head_w_bf16, d_head_w_f32,
-            pool->d_dsa_pages, pool->d_owned_pages,
-            num_owned, scratch->max_local_pages, kv_len,
-            pool->d_stage_dsa, d_ancestor_mask, d_node_depths,
-            include_staged, M, nullptr, 0u, scratch->max_local_keys,
-            scratch->d_scores, scratch->d_logical_pos, scratch->d_phys_slots);
+        launch_score(args, nullptr, nullptr, nullptr,
+                     num_owned * CTX_V6_SUBS_PER_PAGE + (include_staged ? 1u : 0u), stream);
     } else {
-        // Wave 0: Compute per-row query head norms + certified Box∩Ball upper bounds U(P)
-        dim3 g_qn(CTX_V6_DSA_HEADS, M);
-        dsa_q_norms_kernel<<<g_qn, 128, 0, stream>>>(d_q_idx, M, scratch->d_q_norms);
-
-        dim3 g_ub((num_owned + 7u) / 8u, M);
-        dsa_page_bounds_ub_kernel<<<g_ub, 256, 0, stream>>>(
-            d_q_idx, d_head_w_bf16, d_head_w_f32, scratch->d_q_norms,
-            pool->d_page_bounds, num_owned, scratch->max_local_pages, M, scratch->d_page_ub);
-
-        // Select top-16 seed pages -> flag = 1
-        dsa_select_seed_pages_kernel<<<M, 256, 0, stream>>>(
-            scratch->d_page_ub, num_owned, scratch->max_local_pages, M,
-            scratch->d_page_flags, scratch->d_pruned_count, scratch->d_active_count);
-
-        // Wave 1: Score ONLY the 16 seed pages (+ staged ancestors)
-        dim3 g_score(num_blks, M);
-        dsa_score_pages_kernel<<<g_score, 256, 0, stream>>>(
-            d_q_idx, d_head_w_bf16, d_head_w_f32,
-            pool->d_dsa_pages, pool->d_owned_pages,
-            num_owned, scratch->max_local_pages, kv_len,
-            pool->d_stage_dsa, d_ancestor_mask, d_node_depths,
-            include_staged, M, scratch->d_page_flags, 1u, scratch->max_local_keys,
-            scratch->d_scores, scratch->d_logical_pos, scratch->d_phys_slots);
-
-        // Exact 3-pass radix pivot on Wave-1 seed scores -> exact threshold tau_2048!
-        dim3 g_zero(8u, M);
-        dsa_radix_zero_hist_kernel<<<g_zero, 256, 0, stream>>>(
-            M, scratch->d_hist1, scratch->d_hist2, scratch->d_hist3,
-            scratch->d_pivot_u, scratch->d_cnt_gt, scratch->d_gt_write);
-
-        dsa_radix_hist1_kernel<<<g_score, 256, 0, stream>>>(
-            scratch->d_scores, scratch->d_phys_slots, scratch->d_page_flags,
-            num_owned, scratch->max_local_pages, include_staged, scratch->max_local_keys, M,
-            scratch->d_hist1);
-        dsa_radix_find_pivot_kernel<<<M, 256, 0, stream>>>(
-            scratch->d_hist1, 2048u, 21u, keep_k, M, scratch->d_pivot_u, scratch->d_cnt_gt);
-
-        dsa_radix_hist2_kernel<<<g_score, 256, 0, stream>>>(
-            scratch->d_scores, scratch->d_phys_slots, scratch->d_page_flags, scratch->d_pivot_u,
-            num_owned, scratch->max_local_pages, include_staged, scratch->max_local_keys, M,
-            scratch->d_hist2);
-        dsa_radix_find_pivot_kernel<<<M, 256, 0, stream>>>(
-            scratch->d_hist2, 2048u, 10u, keep_k, M, scratch->d_pivot_u, scratch->d_cnt_gt);
-
-        dsa_radix_hist3_kernel<<<g_score, 256, 0, stream>>>(
-            scratch->d_scores, scratch->d_phys_slots, scratch->d_page_flags, scratch->d_pivot_u,
-            num_owned, scratch->max_local_pages, include_staged, scratch->max_local_keys, M,
-            scratch->d_hist3);
-        dsa_radix_find_pivot_kernel<<<M, 256, 0, stream>>>(
-            scratch->d_hist3, 1024u, 0u, keep_k, M, scratch->d_pivot_u, scratch->d_cnt_gt);
-
-        // Certified Filter: skip pages with strict U(P) < tau_2048, mark surviving as flag = 2!
-        dim3 g_filt((num_owned + 255u) / 256u, M);
-        dsa_filter_wave2_pages_kernel<<<g_filt, 256, 0, stream>>>(
-            scratch->d_page_ub, scratch->d_pivot_u, num_owned, scratch->max_local_pages, M,
-            scratch->d_page_flags, scratch->d_pruned_count, scratch->d_active_count);
-
-        // Wave 2: Score ONLY surviving unpruned pages (flag == 2)!
-        dsa_score_pages_kernel<<<g_score, 256, 0, stream>>>(
-            d_q_idx, d_head_w_bf16, d_head_w_f32,
-            pool->d_dsa_pages, pool->d_owned_pages,
-            num_owned, scratch->max_local_pages, kv_len,
-            pool->d_stage_dsa, d_ancestor_mask, d_node_depths,
-            include_staged, M, scratch->d_page_flags, 2u, scratch->max_local_keys,
-            scratch->d_scores, scratch->d_logical_pos, scratch->d_phys_slots);
+        launch_certified_waves(args, stream);
     }
 
-    // 3) Final Exact 32-Bit FP32 3-Pass Radix Top-2048 Extraction + Bitonic Sort!
-    dim3 g_zero(8u, M);
-    dim3 g_blks(num_blks, M);
+    // 3) Final Exact 32-Bit FP32 3-Pass Radix Top-2048 + tie-exact extract + bitonic sort
+    //    over every scored item (all sub-pages, or the seed + survivor work list).
+    const RadixItems final_items = use_pruning
+        ? make_radix_items(args, scratch->d_page_order, nullptr, scratch->d_pruned_count)
+        : make_radix_items(args, nullptr, nullptr, nullptr);
+    launch_final_topk(args, final_items, active_flags, out_topk_slots, out_topk_pos, out_topk_scores,
+                      out_topk_counts, stream);
 
-    dsa_radix_zero_hist_kernel<<<g_zero, 256, 0, stream>>>(
-        M, scratch->d_hist1, scratch->d_hist2, scratch->d_hist3,
-        scratch->d_pivot_u, scratch->d_cnt_gt, scratch->d_gt_write);
-
-    dsa_radix_hist1_kernel<<<g_blks, 256, 0, stream>>>(
-        scratch->d_scores, scratch->d_phys_slots, active_flags,
-        num_owned, scratch->max_local_pages, include_staged, scratch->max_local_keys, M,
-        scratch->d_hist1);
-    dsa_radix_find_pivot_kernel<<<M, 256, 0, stream>>>(
-        scratch->d_hist1, 2048u, 21u, keep_k, M, scratch->d_pivot_u, scratch->d_cnt_gt);
-
-    dsa_radix_hist2_kernel<<<g_blks, 256, 0, stream>>>(
-        scratch->d_scores, scratch->d_phys_slots, active_flags, scratch->d_pivot_u,
-        num_owned, scratch->max_local_pages, include_staged, scratch->max_local_keys, M,
-        scratch->d_hist2);
-    dsa_radix_find_pivot_kernel<<<M, 256, 0, stream>>>(
-        scratch->d_hist2, 2048u, 10u, keep_k, M, scratch->d_pivot_u, scratch->d_cnt_gt);
-
-    dsa_radix_hist3_kernel<<<g_blks, 256, 0, stream>>>(
-        scratch->d_scores, scratch->d_phys_slots, active_flags, scratch->d_pivot_u,
-        num_owned, scratch->max_local_pages, include_staged, scratch->max_local_keys, M,
-        scratch->d_hist3);
-    dsa_radix_find_pivot_kernel<<<M, 256, 0, stream>>>(
-        scratch->d_hist3, 1024u, 0u, keep_k, M, scratch->d_pivot_u, scratch->d_cnt_gt);
-
-    // Exact tie count + prefix scan + zero-overflow extract
-    dsa_radix_count_eq_kernel<<<g_blks, 256, 0, stream>>>(
-        scratch->d_scores, scratch->d_phys_slots, active_flags, scratch->d_pivot_u,
-        num_owned, scratch->max_local_pages, include_staged, scratch->max_local_keys, M,
-        scratch->d_eq_per_blk);
-    dsa_radix_scan_eq_kernel<<<M, 256, 0, stream>>>(
-        scratch->d_eq_per_blk, scratch->d_cnt_gt, num_blks, scratch->max_local_pages,
-        keep_k, M, scratch->d_eq_prefix, out_topk_counts);
-    dsa_radix_extract_kernel<<<g_blks, 256, 0, stream>>>(
-        scratch->d_scores, scratch->d_logical_pos, scratch->d_phys_slots, active_flags,
-        scratch->d_pivot_u, scratch->d_cnt_gt, scratch->d_eq_prefix,
-        num_owned, scratch->max_local_pages, include_staged, scratch->max_local_keys,
-        keep_k, M, scratch->d_gt_write, out_topk_slots, out_topk_pos, out_topk_scores);
-
-    // Exact 2048-element bitonic sort -> (score DESC, logical_pos ASC)
-    dsa_bitonic_sort_2048_kernel<<<M, 1024, 0, stream>>>(
-        out_topk_slots, out_topk_pos, out_topk_scores, out_topk_counts, keep_k, M);
-
-    if (out_stats_host) {
-        out_stats_host->total_pages = num_owned;
-        if (use_pruning) {
-            uint32_t h_pruned[CTX_V6_MAX_M] = {};
-            uint32_t h_active[CTX_V6_MAX_M] = {};
-            cudaMemcpyAsync(h_pruned, scratch->d_pruned_count, M * sizeof(uint32_t),
-                            cudaMemcpyDeviceToHost, stream);
-            cudaMemcpyAsync(h_active, scratch->d_active_count, M * sizeof(uint32_t),
-                            cudaMemcpyDeviceToHost, stream);
-            cudaStreamSynchronize(stream);
-            uint64_t sum_p = 0, sum_a = 0;
-            for (uint32_t r = 0u; r < M; r++) { sum_p += h_pruned[r]; sum_a += h_active[r]; }
-            out_stats_host->pruned_pages = static_cast<uint32_t>(sum_p / M);
-            out_stats_host->scored_pages = static_cast<uint32_t>(sum_a / M);
-            out_stats_host->prune_ratio =
-                (num_owned > 0u) ? (float(sum_p) / float(uint64_t(num_owned) * M)) : 0.0f;
-        } else {
-            out_stats_host->pruned_pages = 0u;
-            out_stats_host->scored_pages = num_owned;
-            out_stats_host->prune_ratio  = 0.0f;
-        }
-    }
+    if (out_stats_host) fill_prune_stats(args, use_pruning, stream, out_stats_host);
 
     return (cudaGetLastError() == cudaSuccess) ? KIMI_FAST_OK : KIMI_FAST_ERR_CUDA;
 }
