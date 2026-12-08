@@ -1333,8 +1333,8 @@ static inline bool trim_draft_tree(DSparkDraftTree& t, uint32_t max_nodes) {
     return false;
 }
 
-// Restricts SAM stats to SAM nodes that survived RLS pruning and trimming, i.e. the ones that are
-// actually verified. A final node is DSpark-origin if its root path exists in the pre-fuse tree.
+// Restricts SAM stats to SAM nodes that survived trimming, i.e. the ones that are actually
+// verified. A final node is DSpark-origin if its root path exists in the pre-fuse tree.
 static void clamp_sam_stats_to_tree(const DSparkDraftTree& pre_fuse, const DSparkDraftTree& t,
                                     SamFuseStats& stats) {
     if (stats.sam_nodes_added == 0u && stats.stitched_nodes == 0u) return;
@@ -1354,17 +1354,6 @@ static void clamp_sam_stats_to_tree(const DSparkDraftTree& pre_fuse, const DSpar
     }
     stats.sam_nodes_added = std::min(stats.sam_nodes_added, kept);
     stats.stitched_nodes  = std::min(stats.stitched_nodes, kept - stats.sam_nodes_added);
-}
-
-// RLS context for the C=1 session: committed history (excluding the current root token).
-static SpecRlsContext c1_rls_context(const kimi::KimiEngine* eng) {
-    SpecRlsContext cx{};
-    cx.history          = eng->session_tokens.empty() ? nullptr : eng->session_tokens.data();
-    cx.history_len      = static_cast<uint32_t>(eng->session_tokens.size());
-    cx.history_has_root = 0u;
-    cx.temperature      = eng->sampling_temp;
-    cx.seed             = eng->sampling_seed;
-    return cx;
 }
 
 // Zero-GPU SAM bypass: runs locally on every rank unless rank-zero tree broadcast debugging is on.
@@ -1420,9 +1409,8 @@ static KimiFastStatus c1_try_sam_bypass(kimi::KimiEngine* eng, const KimiStepSta
     return KIMI_FAST_OK;
 }
 
-// GPU DSpark candidate tree. It is built larger than the verify cap (spec_rls_cand_B nodes) so
-// the RLS calibrator can choose the final subtree; at T > 0 the builder couples its ranking with
-// the target's Philox Gumbel draws (draft-only, verification unchanged).
+// GPU DSpark candidate tree (spec_cap nodes). At T > 0 the builder couples its ranking with the
+// target's Philox Gumbel draws (draft-only, verification unchanged).
 static KimiFastStatus c1_dspark_candidate_tree(kimi::KimiEngine* eng, const KimiStepState* host_state,
                                                uint32_t spec_cap, bool is_gumbel,
                                                KimiStepState& eff_state, DSparkDraftTree& draft_tree) {
@@ -1431,8 +1419,7 @@ static KimiFastStatus c1_dspark_candidate_tree(kimi::KimiEngine* eng, const Kimi
         tap_ptrs[ti] = eng->dspark_acc_taps + uint64_t(ti) * 16ull * KIMI_HIDDEN;
     }
     DSparkDraftConfig step_cfg = eng->dspark_cfg;
-    step_cfg.budget_B    = std::min<uint32_t>(DSPARK_MAX_TREE_NODES,
-                                              std::max<uint32_t>(spec_cap, kimi::KimiEngine::spec_rls_cand_B));
+    step_cfg.budget_B    = spec_cap;
     step_cfg.verify_mode = is_gumbel ? DSPARK_VERIFY_GUMBEL_MAX : DSPARK_VERIFY_GREEDY;
     step_cfg.temperature = eng->sampling_temp;
     step_cfg.seed        = eng->sampling_seed;
@@ -1456,8 +1443,8 @@ static KimiFastStatus c1_dspark_candidate_tree(kimi::KimiEngine* eng, const Kimi
     return KIMI_FAST_OK;
 }
 
-// Rank-identical refinement of the candidate tree: confidence-driven budget, draft recycling,
-// SAM / Skeleton fusion, then RLS-calibrated best-first selection of the verified subtree.
+// Rank-identical refinement of the candidate tree: confidence-driven budget trim, draft recycling
+// into the freed rows, SAM / Skeleton fusion, then the hard spec_cap trim.
 static KimiFastStatus c1_refine_draft_tree(kimi::KimiEngine* eng, const uint32_t* h_tail, uint32_t h_len,
                                            uint32_t spec_cap, uint32_t greedy_flag,
                                            KimiStepState& eff_state, DSparkDraftTree& draft_tree,
@@ -1479,22 +1466,19 @@ static KimiFastStatus c1_refine_draft_tree(kimi::KimiEngine* eng, const uint32_t
             dyn_m = 8u;
         }
     }
-    const uint32_t eff_budget  = std::min<uint32_t>(spec_cap, dyn_m);
-    const uint32_t cand_budget = std::min<uint32_t>(DSPARK_MAX_TREE_NODES,
-                                                    std::max<uint32_t>(eff_budget, draft_tree.num_nodes));
+    const uint32_t eff_budget = std::min<uint32_t>(spec_cap, dyn_m);
+    const bool dyn_trimmed = trim_draft_tree(draft_tree, eff_budget);
     uint32_t recycled = 0u;
-    if (eng->has_prev_draft_tree && draft_tree.num_nodes < cand_budget) {
-        recycled = recycle_prev_draft_tree(eng->prev_draft_tree, draft_tree, cand_budget);
+    if (eng->has_prev_draft_tree && draft_tree.num_nodes < eff_budget) {
+        recycled = recycle_prev_draft_tree(eng->prev_draft_tree, draft_tree, eff_budget);
     }
     const DSparkDraftTree pre_fuse = draft_tree;
     if (eng->sam_ctx && h_len > 0u) {
-        sam_grace_fuse_tree(eng->sam_ctx, h_tail, h_len, cand_budget, greedy_flag,
+        sam_grace_fuse_tree(eng->sam_ctx, h_tail, h_len, eff_budget, greedy_flag,
                             &draft_tree, nullptr, &sam_stats);
     }
-    const SpecRlsContext rcx = c1_rls_context(eng);
-    const bool rls_changed = spec_rls_select(&eng->spec_rls, &rcx, &draft_tree, eff_budget) != 0u;
     const bool trimmed = trim_draft_tree(draft_tree, spec_cap);
-    out_changed = trimmed || rls_changed || recycled > 0u || sam_stats.sam_nodes_added > 0u ||
+    out_changed = trimmed || dyn_trimmed || recycled > 0u || sam_stats.sam_nodes_added > 0u ||
                   sam_stats.stitched_nodes > 0u || draft_tree.num_nodes != orig_nodes;
     clamp_sam_stats_to_tree(pre_fuse, draft_tree, sam_stats);
     if (!out_changed) return KIMI_FAST_OK;
@@ -1563,16 +1547,12 @@ static KimiFastStatus c1_build_spec_draft(kimi::KimiEngine* eng, const KimiStepS
     return KIMI_FAST_OK;
 }
 
-// Post-verify bookkeeping kept identical on all ranks: RLS teacher update over every verified tree
-// row (before the history grows), session history, SAM ingest/feedback and the TTT hook.
+// Post-verify bookkeeping kept identical on all ranks: session history, SAM ingest/feedback and
+// the TTT hook.
 static void c1_note_spec_commit(kimi::KimiEngine* eng, const KimiStepState* host_state,
                                 const DSparkDraftTree& draft_tree, const uint32_t* acc_draft,
                                 uint32_t n_draft, uint32_t total_out, uint32_t bonus,
                                 uint32_t sam_bypassed, const SamFuseStats& sam_stats) {
-    if (!sam_bypassed) {
-        const SpecRlsContext rcx = c1_rls_context(eng);
-        spec_rls_observe(&eng->spec_rls, &rcx, &draft_tree, eng->h_pinned_tokens, draft_tree.num_nodes);
-    }
     uint32_t committed_toks[KIMI_MAX_DECODE_M];
     committed_toks[0] = host_state->tokens[0];
     for (uint32_t i = 0; i < n_draft && (i + 1u) < total_out; i++) committed_toks[i + 1u] = acc_draft[i];

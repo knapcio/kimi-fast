@@ -3046,21 +3046,8 @@ KimiFastStatus KimiEngine::run_dynamic_ctx_v6_sharded_pass(uint32_t sid, const K
 
 namespace {
 
-// RLS context for a batched sequence: all_tokens already ends with the next root token and is
-// maintained identically on every rank.
-SpecRlsContext batch_rls_context(const BatchSeqMeta& m) {
-    SpecRlsContext cx{};
-    cx.history          = m.all_tokens.empty() ? nullptr : m.all_tokens.data();
-    cx.history_len      = static_cast<uint32_t>(m.all_tokens.size());
-    cx.history_has_root = 1u;
-    cx.temperature      = m.temp;
-    cx.seed             = m.seed;
-    return cx;
-}
-
-// Hard row cap after RLS selection: whatever spec_rls_select returned, the tree reaching the
-// scheduler is the longest topologically valid prefix of at most `rows` nodes (parents precede
-// children, so a prefix stays ancestor-closed).
+// Hard row cap on a drafted tree: the tree reaching the scheduler is the longest topologically
+// valid prefix of at most `rows` nodes (parents precede children, so a prefix stays ancestor-closed).
 void clamp_tree_rows(DSparkDraftTree& t, uint32_t rows) {
     uint32_t n = std::min<uint32_t>(std::min<uint32_t>(t.num_nodes, rows), DSPARK_MAX_TREE_NODES);
     if (n > 0u && t.parents[0] != -1) n = 0u;
@@ -3339,8 +3326,7 @@ struct BatchStep {
                     rq.anchor_token   = m.next_input_token;
                     rq.anchor_pos     = elig_pos[e];
                     rq.draft_len      = k_alloc[e] - 1u;  // Causal DSpark only queries depths 0..k_i-2
-                    // Candidate pool (up to 2x rows) for RLS selection back to k_alloc rows below.
-                    rq.tree_budget    = std::min<uint32_t>(DSPARK_MAX_TREE_NODES, 2u * k_alloc[e]);
+                    rq.tree_budget    = k_alloc[e];
                     rq.width_W        = std::min<uint32_t>(engine.dspark_cfg.width_W, k_alloc[e] - 1u);
                     rq.max_depth      = k_alloc[e] - 1u;
                     rq.n_pending_taps = m.dspark_pending_n;
@@ -3376,9 +3362,6 @@ struct BatchStep {
                         uint32_t sid = req_sids[q];
                         auto& m = engine.batch_seqs[sid];
                         m.dspark_pending_n = 0u;
-                        // Rank-identical RLS-calibrated best-first subtree of the allocated rows.
-                        const SpecRlsContext rcx = batch_rls_context(m);
-                        spec_rls_select(&m.spec_rls, &rcx, &batch_trees[q], req_rows[q]);
                         clamp_tree_rows(batch_trees[q], req_rows[q]);
                         if (batch_trees[q].num_nodes >= 2u) {
                             seq_tree_idx[sid]     = int32_t(q);
@@ -4080,11 +4063,6 @@ struct BatchStep {
                         acc_draft_buf, acc_path_buf, &n_draft, &bonus) != KIMI_FAST_OK) {
                     return fail_fast_closed(KIMI_BATCH_ERR_STATE);
                 }
-                // Teacher update over every verified row (accepted and rejected branches) before
-                // this step's tokens are appended to the sequence history.
-                const SpecRlsContext rcx = batch_rls_context(m);
-                spec_rls_observe(&m.spec_rls, &rcx, &tree, sampled_toks + seq_sample_offset[si],
-                                 std::min<uint32_t>(rc, seq_sample_count[si]));
                 uint32_t total_out = n_draft + 1u;
                 if (total_out > rc) total_out = rc;
                 if (total_out > KIMI_BATCH_MAX_STEP_TOKENS) total_out = KIMI_BATCH_MAX_STEP_TOKENS;

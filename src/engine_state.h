@@ -223,7 +223,6 @@ struct BatchSeqMeta {
     uint32_t dspark_kv_len      = 0u;   // Next expected tap pos in DSpark multi-slot
     uint32_t dspark_pending_n   = 0u;   // Pending accepted taps in ba.dspark_acc_taps[dspark_slot] (0..6)
     uint32_t dspark_pending_pos = 0u;   // Absolute pos of first pending tap
-    SpecRlsState spec_rls{};             // Online teacher-label draft calibration (zero = fresh prior)
 };
 
 // Pinned host staging block (eliminates unpinned pageable copies & per-array DMA overhead)
@@ -707,10 +706,6 @@ struct KimiEngine {
     std::vector<uint32_t> session_tokens;
     DSparkDraftTree       prev_draft_tree{};
     bool                  has_prev_draft_tree = false;
-    // Online teacher-label RLS draft calibration (C=1 session; zero-initialized == fresh prior).
-    // The GPU builds a spec_rls_cand_B-node candidate tree; RLS keeps the calibrated best subtree.
-    SpecRlsState          spec_rls{};
-    static constexpr uint32_t spec_rls_cand_B = 12u;
 
     bool has_dspark_loaded() const { return dspark.loaded; }
     bool has_dspark_ctx() const { return dspark_ctx != nullptr; }
@@ -769,13 +764,12 @@ struct KimiEngine {
         return upload_step_state_on(s, stream_main);
     }
 
-    // Called on every C=1 session start / prefix switch (also restarts the draft RLS prior).
+    // Called on every C=1 session start / prefix switch.
     void reset_dspark_ctx() {
         if (dspark_ctx) dspark_tree_reset(dspark_ctx);
         pending_dspark_taps = 0u;
         pending_dspark_ctx_preproj = false;
         last_verify_tap_preproj = false;
-        spec_rls_reset(&spec_rls);
     }
 
     // Pure const predicate shared by capture_one/record_pass, dynamic passes, and replay!
