@@ -296,7 +296,7 @@ __device__ __forceinline__ bool wait_ring_and_slot_credit(
     }
 }
 
-// Warp-0 parallel decode slot claim + ring/DMA credit acquisition (KIMI_COMM_V5_CREDIT_FAST=1):
+// Warp-0 parallel decode slot claim + ring/DMA credit acquisition:
 //   - Slot CAS, per-slot seq (slots 0..4), and prev_seq/prev_flag all execute in GPU HBM (~40 ns).
 //   - Lanes 0..4 issue ONE converged ld.acquire.sys over NVLink-C2C (fault_flag, rail_consumed[0..1],
 //     slot_send_done[0..1] skipping rail 1 when prior send was 1-rail-only) IN PARALLEL with
@@ -944,7 +944,7 @@ __device__ __forceinline__ uint64_t shfl_xor_u64(uint64_t v, int mask) {
         __shfl_xor_sync(0xFFFFFFFFu, static_cast<unsigned long long>(v), mask));
 }
 
-// Fast packed-u64 3-warp bitonic sort + 2x16 sorted bitonic merges (KIMI_COMM_V5_DR_FAST=1):
+// Fast packed-u64 3-warp bitonic sort + 2x16 sorted bitonic merges:
 //   - 2 shfls/stage vs 5, 1 ISETP.GT.U64 vs 4-branch sc_better, 10 Phase-2 merge stages vs 21 (64-elem).
 //   - Caller MUST provide 256-thread CTA, `sm_cands[96]`, and `sm_top_key[48]` shared storage.
 //   - 100% bit-exact equivalent to block_bitonic_merge_topk / sc_better.

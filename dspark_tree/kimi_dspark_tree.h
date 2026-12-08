@@ -126,7 +126,7 @@ typedef struct DSparkWeightsRef {
     uint32_t               fc_out_count;       // 0/7168 (replicated) or TP6 row count (1216 / 1184)
     DSparkAllGatherColsFn  fc_allgather_fn;
     void*                  fc_allgather_user;
-    uint32_t               callbacks_graph_safe; // 1 = installed callbacks only enqueue stream work (CUDA Graph replay-safe)
+    uint32_t               callbacks_graph_safe; // Reserved callback capability flag
 } DSparkWeightsRef;
 
 // ============================================================================
@@ -305,10 +305,7 @@ KimiFastStatus dspark_tree_draft_step_ctx_bf16(
     DSparkStepTiming* out_timing,
     cudaStream_t stream);
 
-// Asynchronously updates optional online TTT adapters (KIMI_FAST_DSPARK_TTT=1) on side_stream
-// using deterministically stashed pre-TTT hidden states & shortlists from the last draft step
-// and newly verified ground-truth tokens accepted_tokens[0..n_accepted-1] (TP6 bit-identical!).
-// Safe no-op when KIMI_FAST_DSPARK_TTT=0 or no stashed draft step is available.
+// Compatibility entry point. Returns immediately without updating draft state.
 void dspark_tree_ttt_update_async(
     DSparkTreeCtx* ctx,
     const uint32_t* accepted_tokens,
@@ -330,7 +327,6 @@ void dspark_tree_reset_slot(
 
 // Batched 1-Pass DSpark Forward + Multi-CTA GPU SpecTree Build across num_reqs streams (1..8)
 // in ONE M_blk = sum(reqs[q].draft_len) <= 16 pass! Writes out_trees[0..num_reqs-1].
-// Supports optional CUDA Graph capture/replay via KIMI_FAST_BATCH_DSPARK_GRAPH=1 (default 0: eager).
 KimiFastStatus dspark_tree_build_batched_1pass(
     DSparkTreeCtx* ctx,
     const DSparkBatchSeqReq* reqs,
@@ -340,7 +336,7 @@ KimiFastStatus dspark_tree_build_batched_1pass(
     DSparkDraftTree* out_trees,
     cudaStream_t stream);
 
-// Read-only batched CUDA Graph telemetry (capture count, replay count, cached entry count).
+// Returns zero for each requested counter. Batched drafts run eagerly.
 void dspark_tree_get_batch_graph_stats(
     const DSparkTreeCtx* ctx,
     uint64_t* out_captures,

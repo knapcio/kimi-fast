@@ -3,7 +3,6 @@
 // driving Blackwell sm_121a 100 TFLOP/s mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 + ldmatrix.x4!
 #include "kda_wy_v7.cuh"
 #include "../include/kimi_ptx.cuh"
-#include <cstdlib>
 #include <math.h>
 
 namespace kimi_v7 {
@@ -1672,14 +1671,6 @@ static bool ensure_kda_wy_smem_attrs(bool use_inter48) {
 
 }  // namespace
 
-bool kda_wy_v7_inter48_env() {
-    const char* s = std::getenv("KIMI_PF_KDA_INTER48");
-    if (s && s[0]) {
-        return (std::atol(s) != 0);
-    }
-    return true;
-}
-
 bool launch_kda_wy_recurrence_only_v7(
     const float* q_prep, const float* k_prep, const float* v_prep,
     const float* g_log, const float* rate_prep,
@@ -1689,7 +1680,7 @@ bool launch_kda_wy_recurrence_only_v7(
 {
     if (M == 0u || !q_prep || !k_prep || !v_prep || !g_log || !rate_prep || !kda_state || !y_out || !sc.w_buf)
         return false;
-    const bool want_inter48 = (inter48_override >= 0) ? (inter48_override != 0) : kda_wy_v7_inter48_env();
+    const bool want_inter48 = inter48_override != 0;
     const bool use_inter48  = want_inter48 && (KIMI_HEADS_TP6 == 16u) && (KIMI_HEAD_DIM == 128u);
     if (!ensure_kda_wy_smem_attrs(use_inter48)) return false;
 
@@ -1736,7 +1727,7 @@ bool launch_kda_wy_prefill_v7(
     int inter48_override)
 {
     if (M == 0u || !sc.q_prep || !sc.w_buf) return false;
-    const bool want_inter48 = (inter48_override >= 0) ? (inter48_override != 0) : kda_wy_v7_inter48_env();
+    const bool want_inter48 = inter48_override != 0;
     const bool use_inter48  = want_inter48 && (KIMI_HEADS_TP6 == 16u) && (KIMI_HEAD_DIM == 128u);
     if (!ensure_kda_wy_smem_attrs(use_inter48)) return false;
 

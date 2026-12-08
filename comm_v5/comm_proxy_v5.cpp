@@ -379,7 +379,7 @@ struct RegionLayout {
         d.active_rails       = active_rails;
         d.trace_buf          = has_trace ? reinterpret_cast<CommV5TraceRec*>(base + trace_off) : nullptr;
         d.trace_enabled      = has_trace ? 1u : 0u;
-        d.credit_fast        = (env_u32_or("KIMI_COMM_V5_CREDIT_FAST", 1u) != 0u) ? 1u : 0u;
+        d.credit_fast        = 1u;
         return d;
     }
 };
@@ -922,7 +922,6 @@ struct CommV5Handle {
     uint32_t          max_inline_data                  = 512u;
     int               proxy_cores[2]                   = {-1, -1};
     int               cuda_dev                         = 0;
-    bool              fast_proxy                       = true;
     bool              trace_enabled                    = false;
     std::atomic<uint64_t> trace_count{0ull};
     std::atomic<bool> rail_drained_clean[COMM_V5_RAILS]{true, true};
@@ -933,7 +932,7 @@ struct CommV5Handle {
 
     void proxy_loop(uint32_t rail_id) {
         pin_thread_to_core(proxy_cores[rail_id]);
-        if (fast_proxy) boost_proxy_thread_priority();
+        boost_proxy_thread_priority();
         RailCtx* rc         = rails[rail_id];
         CommV5CtlBlock* ctl = dev.ctl;
         const uint64_t base_addr = reinterpret_cast<uint64_t>(region.ptr);
@@ -1068,50 +1067,41 @@ struct CommV5Handle {
             return true;
         };
 
-        const uint64_t idle_flush_ns = uint64_t(env_u32_or("KIMI_COMM_V5_IDLE_FLUSH_US", 250u)) * 1000ull;
-        const bool     use_fast      = fast_proxy;
+        const uint64_t idle_flush_ns = uint64_t(250u) * 1000ull;
         const bool     do_trace      = trace_enabled && (dev.trace_buf != nullptr) && (rail_id == 0u);
         uint32_t       idle_spins    = 0u;
         uint64_t       idle_t0_ns    = 0ull;
 
         bool loop_err = false;
         while (running.load(std::memory_order_relaxed) && !loop_err) {
-            if (!use_fast && ctl_has_fault(ctl)) break;
 
             const uint32_t ring_pos = static_cast<uint32_t>(next_idx % COMM_V5_RING_CAP);
             CommV5WorkItem* w       = &ctl->ring[ring_pos];
 
             uint64_t seen = __atomic_load_n(&w->tag, __ATOMIC_ACQUIRE);
             if (__builtin_expect(seen != next_idx, 1)) {
-                if (use_fast) {
-                    if (idle_spins == 0u) {
-                        idle_t0_ns = (total_unsig_pending > 0u) ? read_steady_ns_fast() : 0ull;
-                    }
-                    idle_spins++;
-                    if ((idle_spins & 31u) == 0u) {
-                        if (total_cqe_pending > 0u && !drain_cq()) { loop_err = true; break; }
-                        if (total_unsig_pending > 0u && (read_steady_ns_fast() - idle_t0_ns) >= idle_flush_ns) {
-                            if (!flush_unsignaled_tails(false)) { loop_err = true; break; }
-                            idle_t0_ns = read_steady_ns_fast();
-                        }
-                    }
-                    if ((idle_spins & 63u) == 0u && ctl_has_fault(ctl)) break;
-                    if (idle_spins >= 8u) {
-#if defined(__aarch64__)
-                        asm volatile("yield" ::: "memory");
-#endif
-                    }
-                } else {
-                    if (total_unsig_pending > 0u && !flush_unsignaled_tails(false)) { loop_err = true; break; }
+                if (idle_spins == 0u) {
+                    idle_t0_ns = (total_unsig_pending > 0u) ? read_steady_ns_fast() : 0ull;
+                }
+                idle_spins++;
+                if ((idle_spins & 31u) == 0u) {
                     if (total_cqe_pending > 0u && !drain_cq()) { loop_err = true; break; }
-                    if (ctl_has_fault(ctl)) break;
+                    if (total_unsig_pending > 0u && (read_steady_ns_fast() - idle_t0_ns) >= idle_flush_ns) {
+                        if (!flush_unsignaled_tails(false)) { loop_err = true; break; }
+                        idle_t0_ns = read_steady_ns_fast();
+                    }
+                }
+                if ((idle_spins & 63u) == 0u && ctl_has_fault(ctl)) break;
+                if (idle_spins >= 8u) {
+#if defined(__aarch64__)
+                    asm volatile("yield" ::: "memory");
+#endif
                 }
                 continue;
             }
             idle_spins = 0u;
             const uint64_t trace_c0 = __builtin_expect(do_trace, 0) ? read_steady_ns_fast() : 0ull;
-            // On fast_proxy, __ATOMIC_ACQUIRE (ldar on aarch64) already orders w->* loads after w->tag.
-            if (!use_fast) aarch64_dmb_osh();
+            // __ATOMIC_ACQUIRE (ldar on aarch64) already orders w->* loads after w->tag.
 
             const uint64_t w_epoch    = w->epoch;
             const uint64_t seq        = w->seq;
@@ -1170,7 +1160,7 @@ struct CommV5Handle {
             }
 
             // Ensure per-QP SQ headroom BEFORE posting (fast-path skips 5-peer loop when SQ has ample credit!)
-            if (!use_fast || __builtin_expect(max_in_flight + 2u > max_send_wr || total_cqe_pending >= (FIFO_CAP / 2u), 0)) {
+            if (__builtin_expect(max_in_flight + 2u > max_send_wr || total_cqe_pending >= (FIFO_CAP / 2u), 0)) {
                 bool stop_abort = false;
                 uint32_t recomputed_max = 0u;
                 for (uint32_t step = 1u; step < dev.ranks && !stop_abort; step++) {
@@ -1361,7 +1351,6 @@ struct CommV5Handle {
 
             next_idx++;
             __atomic_store_n(&ctl->rail_consumed[rail_id][0], next_idx, __ATOMIC_RELEASE);
-            if (!use_fast && total_cqe_pending > 0u && !drain_cq()) { loop_err = true; break; }
         }
 
         // Shutdown drain: flush any unsignaled tails and reap all outstanding CQEs!
@@ -1514,21 +1503,15 @@ CommV5Status kimi_comm_v5_init(const CommV5Config* cfg, CommV5Handle** out_handl
     try {
         h = new CommV5Handle();
         h->cuda_dev        = query_current_cuda_device();
-        h->fast_proxy      = (env_u32_or("KIMI_COMM_V5_FAST_PROXY", 1u) != 0u);
         h->trace_enabled   = (env_u32_or("KIMI_COMM_V5_TRACE", 0u) != 0u);
         h->max_send_wr     = (cfg->max_send_wr >= 8u) ? std::min(cfg->max_send_wr, 4096u) : 64u;
-        const uint32_t env_sig = env_u32_or("KIMI_COMM_V5_SIGNAL_INTERVAL", 0u);
-        h->signal_interval = (env_sig > 0u) ? env_sig : ((cfg->signal_interval == 0u) ? 1u : cfg->signal_interval);
-        const uint32_t def_inline = h->fast_proxy ? 912u : 512u;
-        h->max_inline_data = std::min<uint32_t>(env_u32_or("KIMI_COMM_V5_MAX_INLINE", def_inline), 956u);
+        h->signal_interval = cfg->signal_interval ? cfg->signal_interval : 1u;
+        h->max_inline_data = 912u;
         select_proxy_cores(cfg->proxy_cores, h->proxy_cores);
 
         const uint32_t active_rails  = (cfg->dev1 && cfg->dev1[0]) ? 2u : 1u;
-        const uint32_t def_thresh    = (cfg->single_rail_thresh == 0u)
+        const uint32_t single_thresh = (cfg->single_rail_thresh == 0u)
             ? COMM_V5_DEFAULT_SINGLE_RAIL : cfg->single_rail_thresh;
-        const uint32_t single_thresh = env_u32_or("KIMI_COMM_V5_SINGLE_RAIL_THRESH", def_thresh);
-        const bool     use_gpu_ctl   = (env_u32_or("KIMI_COMM_V5_GPU_CTL", 1u) != 0u);
-        const bool     use_lockless_td = h->fast_proxy && (env_u32_or("KIMI_COMM_V5_LOCKLESS_TD", 1u) != 0u);
         const uint64_t max_ms     = UINT64_MAX / 1000000ull;
         const uint64_t clamped_ms = (cfg->timeout_ms == 0u) ? 15000ull : std::min(cfg->timeout_ms, max_ms);
         const uint64_t timeout_ns = clamped_ms * 1000000ull;
@@ -1590,22 +1573,20 @@ CommV5Status kimi_comm_v5_init(const CommV5Config* cfg, CommV5Handle** out_handl
                 delete h;
                 return COMM_V5_ERR_IBV_INIT;
             }
-            if (use_lockless_td) {
-                // Standard CPU-side libibverbs thread domain eliminates single-threaded QP/CQ spinlocks
-                ibv_td_init_attr td_attr{};
-                rc->td = ibv_alloc_td(rc->ctx, &td_attr);
-                if (rc->td) {
-                    ibv_parent_domain_init_attr pd_attr{};
-                    pd_attr.pd        = rc->raw_pd;
-                    pd_attr.td        = rc->td;
-                    pd_attr.comp_mask = 0;
-                    ibv_pd* ppd = ibv_alloc_parent_domain(rc->ctx, &pd_attr);
-                    if (ppd) {
-                        rc->pd = ppd;
-                    } else {
-                        ibv_dealloc_td(rc->td);
-                        rc->td = nullptr;
-                    }
+            // Standard CPU-side libibverbs thread domain eliminates single-threaded QP/CQ spinlocks
+            ibv_td_init_attr td_attr{};
+            rc->td = ibv_alloc_td(rc->ctx, &td_attr);
+            if (rc->td) {
+                ibv_parent_domain_init_attr pd_attr{};
+                pd_attr.pd        = rc->raw_pd;
+                pd_attr.td        = rc->td;
+                pd_attr.comp_mask = 0;
+                ibv_pd* ppd = ibv_alloc_parent_domain(rc->ctx, &pd_attr);
+                if (ppd) {
+                    rc->pd = ppd;
+                } else {
+                    ibv_dealloc_td(rc->td);
+                    rc->td = nullptr;
                 }
             }
 #ifdef IBV_CQ_INIT_ATTR_MASK_PD
@@ -1673,15 +1654,13 @@ CommV5Status kimi_comm_v5_init(const CommV5Config* cfg, CommV5Handle** out_handl
         }
 
         CommV5GpuCtl* gctl = nullptr;
-        if (use_gpu_ctl) {
-            cudaSetDevice(h->cuda_dev);
-            if (cudaMalloc(&gctl, sizeof(CommV5GpuCtl)) != cudaSuccess) {
-                h->teardown();
-                delete h;
-                return COMM_V5_ERR_ALLOC;
-            }
-            h->dev.gpu_ctl = gctl;
+        cudaSetDevice(h->cuda_dev);
+        if (cudaMalloc(&gctl, sizeof(CommV5GpuCtl)) != cudaSuccess) {
+            h->teardown();
+            delete h;
+            return COMM_V5_ERR_ALLOC;
         }
+        h->dev.gpu_ctl = gctl;
 
         if (is_loopback) {
             for (uint32_t r = 0; r < active_rails; r++) {
@@ -2466,11 +2445,9 @@ CommV5Status kimi_comm_v5_sim_create(uint32_t world_size, uint32_t prefill_peer_
             return COMM_V5_ERR_INVALID_ARG;
         }
         const uint64_t epoch       = make_session_epoch();
-        const uint32_t def_thresh  = (single_rail_thresh == 0u) ? COMM_V5_DEFAULT_SINGLE_RAIL : single_rail_thresh;
-        const uint32_t thresh      = env_u32_or("KIMI_COMM_V5_SINGLE_RAIL_THRESH", def_thresh);
-        const bool     use_gpu_ctl = (env_u32_or("KIMI_COMM_V5_GPU_CTL", 1u) != 0u);
+        const uint32_t thresh      = (single_rail_thresh == 0u) ? COMM_V5_DEFAULT_SINGLE_RAIL : single_rail_thresh;
         const uint32_t sm_cnt      = query_sm_count(m->cuda_dev);
-        const uint32_t sim_ctas    = std::max(1u, std::min(env_u32_or("KIMI_COMM_V5_SIM_WAIT_CTAS", 4u), sm_cnt / world_size));
+        const uint32_t sim_ctas    = std::max(1u, std::min(4u, sm_cnt / world_size));
 
         for (uint32_t r = 0; r < world_size; r++) {
             if (!m->regions[r].alloc(m->layout.total_bytes, m->cuda_dev)) {
@@ -2484,16 +2461,14 @@ CommV5Status kimi_comm_v5_sim_create(uint32_t world_size, uint32_t prefill_peer_
             std::memset(m->regions[r].ptr, 0, m->layout.total_bytes);
             m->devs[r] = m->layout.bind(static_cast<uint8_t*>(m->regions[r].ptr), r, world_size, epoch,
                                         thresh, 15000ull * 1000000ull, COMM_V5_RAILS, false, m->cuda_dev);
-            if (use_gpu_ctl) {
-                cudaSetDevice(m->cuda_dev);
-                if (cudaMalloc(&m->devs[r].gpu_ctl, sizeof(CommV5GpuCtl)) != cudaSuccess) {
-                    for (uint32_t k = 0; k <= r; k++) {
-                        if (m->devs[k].gpu_ctl) cudaFree(m->devs[k].gpu_ctl);
-                        m->regions[k].free();
-                    }
-                    delete m;
-                    return COMM_V5_ERR_ALLOC;
+            cudaSetDevice(m->cuda_dev);
+            if (cudaMalloc(&m->devs[r].gpu_ctl, sizeof(CommV5GpuCtl)) != cudaSuccess) {
+                for (uint32_t k = 0; k <= r; k++) {
+                    if (m->devs[k].gpu_ctl) cudaFree(m->devs[k].gpu_ctl);
+                    m->regions[k].free();
                 }
+                delete m;
+                return COMM_V5_ERR_ALLOC;
             }
             m->devs[r].max_wait_ctas = sim_ctas;
             init_control_state(m->devs[r], epoch, initial_seq, m->cuda_dev);

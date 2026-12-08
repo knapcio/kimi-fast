@@ -16,20 +16,6 @@ static constexpr uint32_t PF_PHASE_RD_CLAIM     = 3u;
 static constexpr uint32_t PF_PHASE_GATHER_SENT  = 4u;
 static constexpr uint32_t PF_PHASE_GA_CLAIM     = 5u;
 
-static inline bool pf_env_flag(const char* name, bool def_val) {
-    const char* v = std::getenv(name);
-    if (!v || !v[0]) return def_val;
-    return std::atoi(v) != 0;
-}
-
-static inline uint32_t pf_env_u32(const char* name, uint32_t def_val) {
-    const char* v = std::getenv(name);
-    if (!v || !v[0]) return def_val;
-    char* endp = nullptr;
-    unsigned long val = std::strtoul(v, &endp, 10);
-    return (endp == v) ? def_val : static_cast<uint32_t>(val);
-}
-
 __host__ __device__ __forceinline__ uint64_t make_prefill_layout_tag(
     uint32_t op, uint32_t chunk_rows, uint32_t cols, uint32_t elem_size)
 {
@@ -159,7 +145,7 @@ __device__ __forceinline__ bool claim_prefill_phase(
 }
 
 // Split-phase 1-CTA (1 warp, 0 B SMEM) peer arrival wait for overlapped st_side collectives
-// (KIMI_COMM_V5_PF_WAIT_1CTA=1): holds only 1 warp on 1 SM instead of 16 CTAs (33.3% of SMs).
+// holds only 1 warp on 1 SM instead of 16 CTAs (33.3% of SMs).
 __global__ __launch_bounds__(32, 1)
 void prefill_wait_peers_1cta_kernel(
     CommV5DevMem mem,
@@ -2905,20 +2891,10 @@ static inline void prefill_check_cuda_err(const CommV5DevMem* mem, cudaError_t p
     }
 }
 
-static std::atomic<int> g_pf_wait_1cta{-1};
+static std::atomic<int> g_pf_wait_1cta{0};
 
 static inline bool pf_wait_1cta_enabled() {
-    int v = g_pf_wait_1cta.load(std::memory_order_acquire);
-    if (v < 0) {
-        int init = kimi_comm_v5::pf_env_flag("KIMI_COMM_V5_PF_WAIT_1CTA", false) ? 1 : 0;
-        int exp = -1;
-        if (g_pf_wait_1cta.compare_exchange_strong(exp, init, std::memory_order_acq_rel)) {
-            v = init;
-        } else {
-            v = exp;
-        }
-    }
-    return v != 0;
+    return g_pf_wait_1cta.load(std::memory_order_acquire) != 0;
 }
 
 void kimi_comm_v5_set_pf_wait_1cta(int enable) {
@@ -2931,10 +2907,7 @@ int kimi_comm_v5_get_pf_wait_1cta(void) {
 
 static inline uint32_t prefill_grid(const CommV5DevMem* mem, uint64_t work_units) {
     uint32_t hw_cap = (mem->max_wait_ctas > 0u) ? mem->max_wait_ctas : 48u;
-    uint32_t pf_cap = kimi_comm_v5::pf_env_u32("KIMI_COMM_V5_PF_WAIT_CTAS", 16u);
-    if (pf_cap == 0u) pf_cap = 16u;
-    if (pf_cap > 48u) pf_cap = 48u;
-    uint32_t cap = (pf_cap < hw_cap) ? pf_cap : hw_cap;
+    uint32_t cap = (hw_cap < 16u) ? hw_cap : 16u;
     if (work_units < 1ull) return 1u;
     return (work_units > uint64_t(cap)) ? cap : static_cast<uint32_t>(work_units);
 }
@@ -3080,7 +3053,7 @@ void kimi_comm_v5_prefill_bulk_ag_down_router_wait(
         kimi_comm_v5::host_record_err(mem, COMM_V5_ERR_INVALID_ARG);
         return;
     }
-    uint32_t use_bitonic = kimi_comm_v5::pf_env_flag("KIMI_COMM_V5_BITONIC_ROUTER", true) ? 1u : 0u;
+    uint32_t use_bitonic = 1u;
     cudaError_t pre = cudaPeekAtLastError();
     kimi_comm_v5::prefill_bulk_ag_down_router_wait_kernel<<<prefill_grid(mem, rows), 256, 0, stream>>>(
         *mem, *desc, out_down_bf16, out_router_biased_opt, out_router_sig_opt,

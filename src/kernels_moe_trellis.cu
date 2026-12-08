@@ -70,16 +70,7 @@ __device__ __forceinline__ void blk_mma_pmul1x(
 // 1. Parallel GPU ActiveExpertGroup Dispatch (1 CTA, 256 threads, ~1.5 us for M <= 16)
 //    All 256 threads cooperatively clear SMEM + group up to 16*16=256 picks in parallel!
 // ============================================================================
-static inline bool moe_sort_experts_enabled() {
-    static const bool cached = []() -> bool {
-        const char* v = std::getenv("KIMI_FAST_MOE_SORT_EXPERTS");
-        if (!v || !v[0]) return true;
-        return std::atoi(v) != 0;
-    }();
-    return cached;
-}
-
-template <bool SortExperts = false>
+template <bool SortExperts>
 __global__ __launch_bounds__(256, 2)
 void kimi_moe_group_dispatch_kernel(
     const uint32_t* __restrict__ topk_ids,
@@ -113,79 +104,67 @@ void kimi_moe_group_dispatch_kernel(
         g = topk_gates[tid];
         if (e < KIMI_EXPERTS) {
             pos = atomicAdd(&sm_cnt[e], 1u);
-            if constexpr (!SortExperts) {
-                if (pos == 0u || pos == 8u) {
-                    uint32_t gidx = atomicAdd(&sm_ng, 1u);
-                    uint32_t sub  = pos >> 3u;
-                    sm_grp_slot[e * 2u + sub] = static_cast<uint16_t>((gidx < 256u) ? gidx : 0xFFFFu);
-                    if (gidx < 256u) {
-                        groups[gidx].expert_id = e;
-                    }
+        }
+    }
+    __syncthreads();
+
+    // 28-warp parallel exclusive prefix sum over ng_e = (sm_cnt[e] + 7) >> 3 across e = 0..895
+    // Strictly ascending expert_id order, +32 B SMEM, 0 extra launches, 0-ULP bit-exact!
+    const uint32_t warp = tid >> 5u;
+    const uint32_t lane = tid & 31u;
+    for (uint32_t c = warp; c < 28u; c += 8u) {
+        uint32_t ee   = c * 32u + lane;
+        uint32_t cnt  = sm_cnt[ee];
+        uint32_t ng_e = (cnt + 7u) >> 3u;  // 0, 1, or 2
+        if (ng_e > 2u) ng_e = 2u;          // Clamp to max 2 groups (16 picks/expert)
+        uint32_t inc  = ng_e;
+#pragma unroll
+        for (uint32_t off = 1u; off < 32u; off <<= 1u) {
+            uint32_t v = __shfl_up_sync(0xFFFFFFFFu, inc, off);
+            if (lane >= off) inc += v;
+        }
+        sm_grp_slot[ee * 2u] = static_cast<uint16_t>(inc - ng_e);
+        if (lane == 31u) sm_chunk_sum[c] = static_cast<uint8_t>(inc);
+    }
+    __syncthreads();
+
+    if (warp == 0u) {
+        uint32_t cv  = (lane < 28u) ? uint32_t(sm_chunk_sum[lane]) : 0u;
+        uint32_t inc = cv;
+#pragma unroll
+        for (uint32_t off = 1u; off < 32u; off <<= 1u) {
+            uint32_t v = __shfl_up_sync(0xFFFFFFFFu, inc, off);
+            if (lane >= off) inc += v;
+        }
+        if (lane < 28u) sm_chunk_sum[lane] = static_cast<uint8_t>(inc - cv);
+        if (lane == 27u) sm_ng = inc;
+    }
+    __syncthreads();
+
+    for (uint32_t ee = tid; ee < KIMI_EXPERTS; ee += 256u) {
+        uint32_t cnt = sm_cnt[ee];
+        if (cnt > 0u) {
+            uint32_t base = uint32_t(sm_chunk_sum[ee >> 5u]) + uint32_t(sm_grp_slot[ee * 2u]);
+            if (base < 256u) {
+                sm_grp_slot[ee * 2u]   = static_cast<uint16_t>(base);
+                groups[base].expert_id = ee;
+                groups[base].nr        = (cnt > 8u) ? 8u : cnt;
+            } else {
+                sm_grp_slot[ee * 2u] = 0xFFFFu;
+            }
+            if (cnt > 8u) {
+                uint32_t g1 = base + 1u;
+                if (g1 < 256u) {
+                    sm_grp_slot[ee * 2u + 1u] = static_cast<uint16_t>(g1);
+                    groups[g1].expert_id      = ee;
+                    groups[g1].nr             = (cnt > 16u) ? 8u : (cnt - 8u);
+                } else {
+                    sm_grp_slot[ee * 2u + 1u] = 0xFFFFu;
                 }
             }
         }
     }
     __syncthreads();
-
-    if constexpr (SortExperts) {
-        // 28-warp parallel exclusive prefix sum over ng_e = (sm_cnt[e] + 7) >> 3 across e = 0..895
-        // Strictly ascending expert_id order, +32 B SMEM, 0 extra launches, 0-ULP bit-exact!
-        const uint32_t warp = tid >> 5u;
-        const uint32_t lane = tid & 31u;
-        for (uint32_t c = warp; c < 28u; c += 8u) {
-            uint32_t ee   = c * 32u + lane;
-            uint32_t cnt  = sm_cnt[ee];
-            uint32_t ng_e = (cnt + 7u) >> 3u;  // 0, 1, or 2
-            if (ng_e > 2u) ng_e = 2u;          // Clamp to max 2 groups (16 picks/expert)
-            uint32_t inc  = ng_e;
-#pragma unroll
-            for (uint32_t off = 1u; off < 32u; off <<= 1u) {
-                uint32_t v = __shfl_up_sync(0xFFFFFFFFu, inc, off);
-                if (lane >= off) inc += v;
-            }
-            sm_grp_slot[ee * 2u] = static_cast<uint16_t>(inc - ng_e);
-            if (lane == 31u) sm_chunk_sum[c] = static_cast<uint8_t>(inc);
-        }
-        __syncthreads();
-
-        if (warp == 0u) {
-            uint32_t cv  = (lane < 28u) ? uint32_t(sm_chunk_sum[lane]) : 0u;
-            uint32_t inc = cv;
-#pragma unroll
-            for (uint32_t off = 1u; off < 32u; off <<= 1u) {
-                uint32_t v = __shfl_up_sync(0xFFFFFFFFu, inc, off);
-                if (lane >= off) inc += v;
-            }
-            if (lane < 28u) sm_chunk_sum[lane] = static_cast<uint8_t>(inc - cv);
-            if (lane == 27u) sm_ng = inc;
-        }
-        __syncthreads();
-
-        for (uint32_t ee = tid; ee < KIMI_EXPERTS; ee += 256u) {
-            uint32_t cnt = sm_cnt[ee];
-            if (cnt > 0u) {
-                uint32_t base = uint32_t(sm_chunk_sum[ee >> 5u]) + uint32_t(sm_grp_slot[ee * 2u]);
-                if (base < 256u) {
-                    sm_grp_slot[ee * 2u]   = static_cast<uint16_t>(base);
-                    groups[base].expert_id = ee;
-                    groups[base].nr        = (cnt > 8u) ? 8u : cnt;
-                } else {
-                    sm_grp_slot[ee * 2u] = 0xFFFFu;
-                }
-                if (cnt > 8u) {
-                    uint32_t g1 = base + 1u;
-                    if (g1 < 256u) {
-                        sm_grp_slot[ee * 2u + 1u] = static_cast<uint16_t>(g1);
-                        groups[g1].expert_id      = ee;
-                        groups[g1].nr             = (cnt > 16u) ? 8u : (cnt - 8u);
-                    } else {
-                        sm_grp_slot[ee * 2u + 1u] = 0xFFFFu;
-                    }
-                }
-            }
-        }
-        __syncthreads();
-    }
 
     if (pos < 16u && e < KIMI_EXPERTS) {
         uint32_t sub       = pos >> 3u;
@@ -195,14 +174,6 @@ void kimi_moe_group_dispatch_kernel(
             groups[gidx].row_ids[local_pos] = tid >> 4u;  // r = tid / 16
             groups[gidx].gates[local_pos]   = g;
             groups[gidx].k_slots[local_pos] = static_cast<uint8_t>(tid & 15u);
-            if constexpr (!SortExperts) {
-                if (local_pos == 0u) {
-                    uint32_t tot = sm_cnt[e];
-                    uint32_t nr  = (sub == 0u) ? ((tot > 8u) ? 8u : tot)
-                                               : ((tot > 16u) ? 8u : (tot - 8u));
-                    groups[gidx].nr = nr;
-                }
-            }
         }
     }
     if (tid == 0u) {
@@ -216,13 +187,8 @@ void launch_moe_group_dispatch(
     ActiveExpertGroup* groups, uint32_t* d_num_groups,
     const KimiStepState* d_state, uint32_t explicit_m, cudaStream_t stream)
 {
-    if (moe_sort_experts_enabled()) {
-        kimi_moe_group_dispatch_kernel<true><<<1, 256, 0, stream>>>(
-            topk_ids, topk_gates, groups, d_num_groups, d_state, explicit_m);
-    } else {
-        kimi_moe_group_dispatch_kernel<false><<<1, 256, 0, stream>>>(
-            topk_ids, topk_gates, groups, d_num_groups, d_state, explicit_m);
-    }
+    kimi_moe_group_dispatch_kernel<true><<<1, 256, 0, stream>>>(
+        topk_ids, topk_gates, groups, d_num_groups, d_state, explicit_m);
 }
 
 // ============================================================================

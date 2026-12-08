@@ -32,18 +32,13 @@
 
 namespace kimi {
 
+static constexpr uint32_t DECODE_L2_PREFETCH_BYTES = 4u * 1024u * 1024u;
 static constexpr uint32_t PF_CHUNK_MAX = 1024u;
 
 static inline bool engine_env_flag(const char* name, bool def_val) {
     const char* v = std::getenv(name);
     if (!v || !v[0]) return def_val;
     return std::atoi(v) != 0;
-}
-
-static inline int32_t engine_env_i32(const char* name, int32_t def_val) {
-    const char* v = std::getenv(name);
-    if (!v || !v[0]) return def_val;
-    return static_cast<int32_t>(std::atoi(v));
 }
 
 static inline uint32_t engine_env_u32(const char* name, uint32_t def_val) {
@@ -62,24 +57,7 @@ static inline uint64_t engine_env_u64(const char* name, uint64_t def_val) {
     return (endp == v) ? def_val : static_cast<uint64_t>(val);
 }
 
-static inline float engine_env_f32(const char* name, float def_val) {
-    const char* v = std::getenv(name);
-    if (!v || !v[0]) return def_val;
-    char* endp = nullptr;
-    float val = std::strtof(v, &endp);
-    return (endp == v || !std::isfinite(val)) ? def_val : val;
-}
-
-static inline uint32_t engine_sharded_pf_2stage_min_kv() {
-    uint32_t min_kv = 16384u;
-    if (const char* e = std::getenv("KIMI_FAST_SHARDED_PF_2STAGE_MIN_KV"); e && e[0]) {
-        long v = std::atol(e);
-        if (v < 8192L) v = 8192L;
-        if (v > 81920L) v = 81920L;
-        min_kv = static_cast<uint32_t>(v);
-    }
-    return min_kv;
-}
+static constexpr uint32_t SHARDED_PF_2STAGE_MIN_KV = 16384u;
 
 // Startup cross-rank handshake digest (prevents silent collective desync across 6 Sparks!)
 struct StartupDigest {
@@ -562,67 +540,29 @@ struct KimiEngine {
     bool has_pending_tree_commit = false;
     bool used_pack_v6 = false;
     bool use_prefill_v7 = false;
-    bool opt_boot_repack_v7 = false;
     bool opt_kda_inter48 = false;
     bool opt_moe_prewht_fc1 = false;
     bool opt_moe_postwht_4pass = false;
     bool weights_v7_repacked = false;
     bool debug_bcast_tree = false;
 
-    // Modular Optimization Toggles (all env-overridable for strict 1-lever A/B gating!)
-    bool opt_inplace_kda_batch    = true;
-    bool opt_lazy_pf_v7           = true;
-    bool opt_lazy_batch_moe_sc    = true;
-    bool opt_skip_pf_graph        = true;
-    bool opt_lazy_tree_graphs     = true;
-    bool opt_c1_gpu_sync          = true;
-    bool opt_c1_sharded           = true;
-    bool opt_sharded_pf_v8        = true;
-    bool opt_sharded_pf_v7        = true;
-    bool opt_union_kv_ag          = true;
-    bool opt_compact_kv_ag        = true;
-    bool opt_kv_ag_bulk           = false;
-    bool opt_kda_splitv           = true;
-    bool opt_batch_fused_kv_write = true;
-    bool opt_batch_graph          = true;
-    bool opt_batch_sharded_graph  = true;
-    bool opt_batch_fast_ctrl      = true;
-    bool opt_batch_bucket_b       = true;
-    bool opt_batch_async_kv_write = true;
     uint32_t batch_digest_interval = 64u;
-    bool opt_batch_full_page_hash = false;
     bool     opt_batch_spec           = true;   // KIMI_FAST_BATCH_SPEC (batched 1-pass DSpark for C=2..8)
-    uint32_t batch_spec_max_bseq      = 6u;     // KIMI_FAST_BATCH_SPEC_MAX_BSEQ (2..6)
-    uint32_t batch_spec_max_rows      = 16u;    // KIMI_FAST_BATCH_SPEC_MAX_ROWS (4..16)
-    uint32_t batch_spec_window        = 2048u;  // KIMI_FAST_BATCH_SPEC_WINDOW (1024 in 2M mode, else 2048)
-    bool     opt_batch_fast30         = false;  // KIMI_FAST_BATCH_FAST30 (Fast-30 comm & shared overlap for B<=16)
-    bool     opt_batch_opt_budget     = true;   // KIMI_FAST_BATCH_OPT_BUDGET (KDA pool+reclaim, b_cap=8, max_cached=4, optimal c_cap)
-    bool     opt_batch_shkv_seqdedup  = false;  // KIMI_FAST_BATCH_SHKV_SEQDEDUP (seq-level UU dedup + credit_fast in shkv_begin_slot)
-    uint32_t batch_c2_k               = 0u;     // KIMI_FAST_BATCH_C2_K ([2..6], 0 = auto)
-    uint32_t batch_c4_k               = 0u;     // KIMI_FAST_BATCH_C4_K ([2..4], 0 = auto)
+    static constexpr uint32_t batch_spec_max_bseq = 6u;
+    static constexpr uint32_t batch_spec_max_rows = 16u;
+    uint32_t batch_spec_window        = 2048u;  // 1024 for sharded pools of at least 2M tokens, otherwise 2048
     bool     batch_dspark_slots_ready = false;
     uint8_t  dspark_slot_used[DSPARK_MULTI_MAX_SLOTS] = {};
     bool opt_v8_profile           = false;
     bool opt_v8_profile_done      = false;
     uint32_t pf_v7_chunk_m        = 4096u;
     uint32_t opt_kda_slots        = 0u;
-    bool     opt_spec_dyn_m       = true;
-    bool     opt_spec_adaptive    = true;
-    bool     opt_commit_overlap   = true;
-    bool     opt_local_sam        = true;
-    bool     opt_prefill_micro    = false;
-    bool     opt_rtr_overlap      = true;
-    bool     opt_dspark_shard_fc  = true;
-    bool     opt_dspark_tap_overlap = true;
-    bool     opt_skip_ctrl_sync   = true;
-    bool     opt_mla_multirow     = true;
-    int32_t  opt_decode_split_shared = 1;
-    float    spec_dyn_m4_conf     = 0.35f;
-    float    spec_dyn_m8_conf     = 1.0f;
-    bool     opt_conc_pf_v7       = true;   // KIMI_FAST_CONC_PF_V7 (time-sliced single-slot prefill_v7 for C>=2)
-    uint32_t conc_pf_chunk        = 2048u;  // KIMI_FAST_CONC_PF_CHUNK (page-aligned [512, 4096], <= pf_v7_chunk_m)
-    uint32_t conc_pf_min_rem      = 128u;   // KIMI_FAST_CONC_PF_MIN_REM ([16, 4096])
-    uint32_t conc_pf_dec_burst    = 4u;     // KIMI_FAST_CONC_PF_DEC_BURST ([1, 64])
+    static constexpr int32_t opt_decode_split_shared = 1;
+    static constexpr float spec_dyn_m4_conf = 0.35f;
+    static constexpr float spec_dyn_m8_conf = 1.0f;
+    uint32_t conc_pf_chunk        = 2048u;  // Page-aligned, bounded by pf_v7_chunk_m and 2048 rows
+    static constexpr uint32_t conc_pf_min_rem = 128u;
+    static constexpr uint32_t conc_pf_dec_burst = 4u;
     uint32_t conc_pf_dec_budget   = 0u;     // Lockstep decode-burst counter across all ranks
     uint32_t conc_pf_short_rr     = 0u;     // Lockstep round-robin cursor for short-tail peers
 
@@ -825,7 +765,7 @@ struct KimiEngine {
     // and fc_allgather across final_norm + lm_head + argmax
     // (design inspired by kindlingai/tessera PR #2367 by mmastrac).
     bool dspark_tap_overlap_active_for_pass(bool with_head) const {
-        if (!opt_dspark_tap_overlap || !with_head || !w_lm_head || !final_norm ||
+        if (!with_head || !w_lm_head || !final_norm ||
             !has_dspark_ctx() || !dspark.w_fc || !dspark.s_fc ||
             !dspark_fc_tap_q || !dspark_ctx_all_bf16 ||
             !ev_tap_split || !ev_tap_join || !stream_side) {
@@ -1003,7 +943,6 @@ struct KimiEngine {
     cudaGraphExec_t graph_m8_noarg_exec = nullptr;
     cudaGraph_t     graph_m12_noarg = nullptr;
     cudaGraphExec_t graph_m12_noarg_exec = nullptr;
-    bool            gumbel_graphs_captured = false;
 
     // Lightweight KIMI_FAST_TIMING=1 & KIMI_FAST_PROFILE=1 counters
     bool     timing_on = false;
@@ -1046,8 +985,6 @@ struct KimiEngine {
                      bool inplace_kda, bool tree_mla, bool with_head, bool with_greedy_argmax = true);
     bool capture_graphs();
     bool ensure_prefill_graph_synced();
-    bool ensure_gumbel_graphs();
-    bool ensure_gumbel_graphs_synced();
     bool ensure_static_graph_synced(uint32_t active_rows, bool inplace_m1, bool is_gumbel, cudaGraphExec_t* out_ge);
     KimiFastStatus run_dynamic_ctx_v6_pass(const KimiStepState& eff_state, bool with_head);
 

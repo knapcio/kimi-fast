@@ -5,24 +5,11 @@
 //   1. Device-side hybrid grouping (1 kernel, ZERO cudaStreamSynchronize, ZERO D2H copies!):
 //      Emits subtile-aligned FC1 tiles (tagging bit 31 of expert_id for non-final multi-tile experts),
 //      BM=128 Down tiles, and L2-sized super-batches.
-//   2. Single-pass 512-thread `fc1_2xc_prewht_bm80_kernel` (`KIMI_PF_MOE_PREWHT_FC1=1`, default 1:
-//      pre-WHT128 aliased into dead `out_accum` + XOR-swizzled `ldmatrix.x4/x2.b16` shared by Gate & Up),
-//      `fc1_2xc_shx_bm80_kernel` (opt-in `KIMI_PF_MOE_FC1_BM80=1` for M >= 1024) /
-//      `fc1_4xc_shx_bm40_kernel` (default for M >= 512) / `fc1_4xc_bm32_kernel` (M < 512):
-//      Warps 0..7 compute Gate[c=0..3], Warps 8..15 compute Up[c=0..3], reusing L2-cached weights
-//      (`ld_stream_v4`) across sibling tiles of multi-tile experts (`KIMI_PF_MOE_FC1_L2_SHARE=1`),
-//      then fusing SiTU + down_su + WHT128 into subtile-packed `down_pre_btab` (`0` spills).
-//   3. BM=128 / BM=80 Down & Scatter:
-//      - Default (`KIMI_PF_MOE_POSTWHT_4PASS=1`, default 1, MODE=3): BM=80 512-thread dual-OB SMEM-resident
-//        `btab` Down with direct register Q14.17 scatter + post-Down in-place WHT128 & `norm_sign_out`
-//        across 4 even passes (`8+8+6+6` at M=4096, `14+14` at M=2048, `28` at M<=1170).
-//      - Default (`KIMI_PF_MOE_SCATTER_MODE=3`): deterministic in-place Q14.17 `red.global.add.s32`
-//        with L2-hot `<= 8 MiB` ob_step slices + vectorized `int4->float4` convert (`det == 0`),
-//        defaulting to 1-CTA/SM SMEM-resident `btab` (`KIMI_PF_MOE_DOWN_SMEM_BTAB=1`,
-//        `KIMI_PF_MOE_DOWN_2XOB=1` default) with 2-CTA/SM `2xOB` fallback.
-//      - Opt-in (`KIMI_PF_MOE_SCATTER_MODE=0`): exact FP32 bit-exact deterministic `tile_out` +
-//        `scatter_1warp` (`det_bit_diffs == 0`, exact FP32 accumulation).
-//      - Opt-in (`KIMI_PF_MOE_SCATTER_MODE=2`): non-deterministic FP32 `red.global.add.f32` ceiling.
+//   2. Pre-WHT BM=80 FC1 reuses L2-cached weights across sibling expert tiles.
+//      If input sign verification fails, the shared-X BM=80 kernel computes FC1.
+//      Explicit reference dispatch uses BM=40 for M >= 512 and BM=32 otherwise.
+//   3. BM=80 Down accumulates Q14.17 and applies post-WHT across size-dependent
+//      output-block passes. BM=128 SMEM-resident Down handles the sign fallback.
 #pragma once
 
 #include "../include/kimi_fast.h"
@@ -101,9 +88,6 @@ struct MoeDownPassCallbacks {
 
 bool     launch_moe_v7_verify_signs(const uint8_t* moe_blobs, MoeV7SignMeta* d_out_meta,
                                     bool check_in, bool check_out, cudaStream_t stream);
-bool     moe_prefill_v7_prewht_fc1_env();
-bool     moe_prefill_v7_postwht_4pass_env();
-uint32_t moe_prefill_v7_down_ob_step_override();
 uint32_t moe_prefill_v7_query_down_ob_step(uint32_t M, int* out_scatter_mode = nullptr,
                                            int postwht_override = -1);
 

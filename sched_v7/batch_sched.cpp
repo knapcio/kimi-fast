@@ -399,13 +399,9 @@ SchedStatus sched_v7_build_batch_active(
         }
         mask[sid] = 1u;
     }
-    static const bool force_upload_rows = []() -> bool {
-        const char* v = std::getenv("KIMI_SCHED_UPLOAD_ARENA_ROWS");
-        return (v && v[0] == '1');
-    }();
     return build_batch_impl(
         eng, mask, seq_tree_nodes, seq_parents, seq_tokens,
-        max_prefill_chunk_per_seq, ema_accept_rate, out_batch, stream, force_upload_rows);
+        max_prefill_chunk_per_seq, ema_accept_rate, out_batch, stream, false);
 }
 
 SchedStatus sched_v7_commit_batch(

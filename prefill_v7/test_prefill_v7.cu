@@ -865,27 +865,8 @@ static bool test_kda_wy_v7(const kimi::LoadedLayer& l1, cudaStream_t stream) {
         cudaFree(d_s1); cudaFree(d_s2);
     }
 
-    // 2c. Lever F-1 (KIMI_PF_KDA_INTER48=1): 48-CTA 1-Wave Pure-FP32-State Parity & GB10 Speedup
+    // 2c. Lever F-1 (48-CTA KDA): 48-CTA 1-Wave Pure-FP32-State Parity & GB10 Speedup
     {
-        struct Inter48EnvGuard {
-            bool had = false;
-            std::string val;
-            Inter48EnvGuard() {
-                const char* p = std::getenv("KIMI_PF_KDA_INTER48");
-                if (p) { had = true; val = p; }
-            }
-            ~Inter48EnvGuard() {
-                if (had) setenv("KIMI_PF_KDA_INTER48", val.c_str(), 1);
-                else     unsetenv("KIMI_PF_KDA_INTER48");
-            }
-        } env_guard;
-
-        unsetenv("KIMI_PF_KDA_INTER48");
-        if (!kimi_v7::kda_wy_v7_inter48_env()) {
-            fprintf(stderr, "  [FAIL] KIMI_PF_KDA_INTER48 default must be true!\n");
-            ok = false;
-        }
-
         const uint32_t H = 16u, D = 128u;
         const uint32_t inter48_ms[6] = {64u, 192u, 195u, 384u, 1024u, 4096u};
         for (uint32_t M : inter48_ms) {
@@ -932,12 +913,8 @@ static bool test_kda_wy_v7(const kimi::LoadedLayer& l1, cudaStream_t stream) {
             CHECK_CUDA(cudaMemcpy(ds0, h_s0.data(), h_s0.size() * 4, cudaMemcpyHostToDevice));
             CHECK_CUDA(cudaMemcpy(ds1, h_s0.data(), h_s0.size() * 4, cudaMemcpyHostToDevice));
 
-            setenv("KIMI_PF_KDA_INTER48", "0", 1);
-            bool ok0 = !kimi_v7::kda_wy_v7_inter48_env() &&
-                       kimi_v7::launch_kda_wy_recurrence_only_v7(dq, dk, dv, dg, db, ds0, dy0, M, wy_sc, stream);
-            setenv("KIMI_PF_KDA_INTER48", "1", 1);
-            bool ok1 = kimi_v7::kda_wy_v7_inter48_env() &&
-                       kimi_v7::launch_kda_wy_recurrence_only_v7(dq, dk, dv, dg, db, ds1, dy1, M, wy_sc, stream);
+            bool ok0 = kimi_v7::launch_kda_wy_recurrence_only_v7(dq, dk, dv, dg, db, ds0, dy0, M, wy_sc, stream, 0);
+            bool ok1 = kimi_v7::launch_kda_wy_recurrence_only_v7(dq, dk, dv, dg, db, ds1, dy1, M, wy_sc, stream);
             CHECK_CUDA(cudaStreamSynchronize(stream));
 
             std::vector<float> h_y0(h_y_cpu.size()), h_y1(h_y_cpu.size()), h_s_64(h_s0.size()), h_s_48(h_s0.size());
@@ -953,11 +930,11 @@ static bool test_kda_wy_v7(const kimi::LoadedLayer& l1, cudaStream_t stream) {
             ErrStats es_64   = compare_f32(h_s_64.data(),  h_s_48.data(), h_s_64.size());
 
             bool bench_ok0 = true, bench_ok1 = true;
-            setenv("KIMI_PF_KDA_INTER48", "0", 1);
+
             float ms_64 = bench_ms(stream, 2, 10, [&]() {
-                bench_ok0 = bench_ok0 && kimi_v7::launch_kda_wy_recurrence_only_v7(dq, dk, dv, dg, db, ds0, dy0, M, wy_sc, stream);
+                bench_ok0 = bench_ok0 && kimi_v7::launch_kda_wy_recurrence_only_v7(dq, dk, dv, dg, db, ds0, dy0, M, wy_sc, stream, 0);
             });
-            setenv("KIMI_PF_KDA_INTER48", "1", 1);
+
             float ms_48 = bench_ms(stream, 2, 10, [&]() {
                 bench_ok1 = bench_ok1 && kimi_v7::launch_kda_wy_recurrence_only_v7(dq, dk, dv, dg, db, ds1, dy1, M, wy_sc, stream);
             });
@@ -971,7 +948,7 @@ static bool test_kda_wy_v7(const kimi::LoadedLayer& l1, cudaStream_t stream) {
                 ey_cpu.nonfin || es_cpu.nonfin || ey_64.nonfin || es_64.nonfin ||
                 ey_cpu.rel_l2 > 1e-5 || es_cpu.rel_l2 > 1e-5 ||
                 ey_64.rel_l2  > 1e-5 || es_64.rel_l2  > 1e-5) {
-                fprintf(stderr, "  [FAIL] KIMI_PF_KDA_INTER48=1 parity failed at M=%u!\n", M);
+                fprintf(stderr, "  [FAIL] 48-CTA KDA parity failed at M=%u!\n", M);
                 ok = false;
             }
 
@@ -1034,11 +1011,10 @@ static bool test_kda_wy_v7(const kimi::LoadedLayer& l1, cudaStream_t stream) {
             CHECK_CUDA(cudaMemcpy(d_s0, h_s0.data(), h_s0.size() * 4, cudaMemcpyHostToDevice));
             CHECK_CUDA(cudaMemcpy(d_s1, h_s0.data(), h_s0.size() * 4, cudaMemcpyHostToDevice));
 
-            setenv("KIMI_PF_KDA_INTER48", "0", 1);
             bool ok0 = kimi_v7::launch_kda_wy_prefill_v7(
                 dq, dk, dv, dg, dfb, db, l1.conv_q, l1.conv_k, l1.conv_v, l1.dt_bias, l1.a_log, l1.o_norm,
-                d_chq0, d_chk0, d_chv0, d_s0, d_out0, d_fq0, d_fs0, M, wy_sc, stream);
-            setenv("KIMI_PF_KDA_INTER48", "1", 1);
+                d_chq0, d_chk0, d_chv0, d_s0, d_out0, d_fq0, d_fs0, M, wy_sc, stream, 0);
+
             bool ok1 = kimi_v7::launch_kda_wy_prefill_v7(
                 dq, dk, dv, dg, dfb, db, l1.conv_q, l1.conv_k, l1.conv_v, l1.dt_bias, l1.a_log, l1.o_norm,
                 d_chq1, d_chk1, d_chv1, d_s1, d_out1, d_fq1, d_fs1, M, wy_sc, stream);
@@ -1055,13 +1031,13 @@ static bool test_kda_wy_v7(const kimi::LoadedLayer& l1, cudaStream_t stream) {
             ErrStats es = compare_f32(h_sf0.data(), h_sf1.data(), h_sf0.size());
 
             bool bench_e2e0 = true, bench_e2e1 = true;
-            setenv("KIMI_PF_KDA_INTER48", "0", 1);
+
             float ms_0 = bench_ms(stream, 2, 10, [&]() {
                 bench_e2e0 = bench_e2e0 && kimi_v7::launch_kda_wy_prefill_v7(
                     dq, dk, dv, dg, dfb, db, l1.conv_q, l1.conv_k, l1.conv_v, l1.dt_bias, l1.a_log, l1.o_norm,
-                    d_chq0, d_chk0, d_chv0, d_s0, d_out0, d_fq0, d_fs0, M, wy_sc, stream);
+                    d_chq0, d_chk0, d_chv0, d_s0, d_out0, d_fq0, d_fs0, M, wy_sc, stream, 0);
             });
-            setenv("KIMI_PF_KDA_INTER48", "1", 1);
+
             float ms_1 = bench_ms(stream, 2, 10, [&]() {
                 bench_e2e1 = bench_e2e1 && kimi_v7::launch_kda_wy_prefill_v7(
                     dq, dk, dv, dg, dfb, db, l1.conv_q, l1.conv_k, l1.conv_v, l1.dt_bias, l1.a_log, l1.o_norm,
@@ -1630,29 +1606,8 @@ static bool test_flash_mla_unabsorbed_v7(const kimi::LoadedLayer& l3, cudaStream
         cudaFree(dout); cudaFree(dq8); cudaFree(ds8);
     }
 
-    // 4a-ter. Lossless active_key_mask 256-Key CTA-Skip & 64-Key Sub-Step Skip (KIMI_PF_MLA_MASK_SKIP 0 vs 1):
-    //         Verifies EXACT max_abs == 0.0f & bitdiff == 0 across out_bf16, out_q, out_s on:
-    //         - all-zero first tile (is_first && !is_last scratch zero-init)
-    //         - all-zero middle tile (!is_first && !is_last CTA early-exit)
-    //         - all-zero last tile (!is_first && is_last finalization)
-    //         - all-zero entire query block (canonical zero)
-    //         - partial 64-key steps, partial tail tile (nk=3), and partial tail query block (nq=19)!
+    // Masked sparse MLA must overwrite differently poisoned scratch and zero empty rows.
     {
-        struct EnvGuardMla {
-            const char* name;
-            bool had;
-            std::string val;
-            EnvGuardMla(const char* n) : name(n), had(false) {
-                const char* p = std::getenv(n);
-                if (p) { had = true; val = p; }
-            }
-            ~EnvGuardMla() {
-                if (had) setenv(name, val.c_str(), 1);
-                else     unsetenv(name);
-            }
-        };
-        EnvGuardMla g_ms("KIMI_PF_MLA_MASK_SKIP");
-
         const uint32_t M = 211u;      // 3 full 64-query blocks + 19-query tail block
         const uint32_t U = 1091u;     // 4 full 256-key tiles + 67-key partial tile (18 steps, last nk=3)
         const uint32_t L = 4096u;
@@ -1726,8 +1681,8 @@ static bool test_flash_mla_unabsorbed_v7(const kimi::LoadedLayer& l3, cudaStream
         kimi_v7::FlashMlaV7Scratch sc{};
         CHECK_CUDA(kimi_v7::alloc_flash_mla_v7_scratch(sc, M, 8u) ? cudaSuccess : cudaErrorUnknown);
 
-        // Run mask_skip=0 with poisoned scratch & outputs
-        setenv("KIMI_PF_MLA_MASK_SKIP", "0", 1);
+        // Run with poisoned scratch & outputs
+
         CHECK_CUDA(cudaMemset(sc.d_o_acc, 0x7F, size_t(sc.max_hgrp) * M * 128u * 4u));
         CHECK_CUDA(cudaMemset(sc.d_m_row, 0x7F, size_t(sc.max_hgrp) * M * 4u));
         CHECK_CUDA(cudaMemset(sc.d_l_row, 0x7F, size_t(sc.max_hgrp) * M * 4u));
@@ -1738,8 +1693,8 @@ static bool test_flash_mla_unabsorbed_v7(const kimi::LoadedLayer& l3, cudaStream
             dqb, dkv, d_kvb, dg, dak, U, q_start, M, L, dout0, dq0, ds0, sc, stream, dmask);
         CHECK_CUDA(cudaStreamSynchronize(stream));
 
-        // Run mask_skip=1 with differently poisoned scratch & outputs
-        setenv("KIMI_PF_MLA_MASK_SKIP", "1", 1);
+        // Repeat with differently poisoned scratch & outputs
+
         CHECK_CUDA(cudaMemset(sc.d_o_acc, 0xA5, size_t(sc.max_hgrp) * M * 128u * 4u));
         CHECK_CUDA(cudaMemset(sc.d_m_row, 0xA5, size_t(sc.max_hgrp) * M * 4u));
         CHECK_CUDA(cudaMemset(sc.d_l_row, 0xA5, size_t(sc.max_hgrp) * M * 4u));
@@ -1776,13 +1731,13 @@ static bool test_flash_mla_unabsorbed_v7(const kimi::LoadedLayer& l3, cudaStream
                 if (bits != 0u || h_q1[size_t(q) * 2048u + c] != 0u) empty_nz++;
             }
         }
-        printf("  [L3 MLA MASK_SKIP 0 vs 1 (M=%u, U=%u)] ok=(%d,%d) max_abs=%.1e bitdiff(bf16=%llu, q8=%llu, s8=%llu) empty_nz=%llu (EXACT 0!)\n",
+        printf("  [L3 MLA scratch initialization (M=%u, U=%u)] ok=(%d,%d) max_abs=%.1e bitdiff(bf16=%llu, q8=%llu, s8=%llu) empty_nz=%llu (EXACT 0!)\n",
                M, U, ok_s0 ? 1 : 0, ok_s1 ? 1 : 0, es_skip.max_abs,
                (unsigned long long)bd_bf16, (unsigned long long)bd_q8, (unsigned long long)bd_s8,
                (unsigned long long)empty_nz);
         if (!ok_s0 || !ok_s1 || es_skip.nonfin != 0ull || es_skip.max_abs != 0.0 ||
             bd_bf16 != 0ull || bd_q8 != 0ull || bd_s8 != 0ull || empty_nz != 0ull) {
-            fprintf(stderr, "  [FAIL] FlashMLA KIMI_PF_MLA_MASK_SKIP bit-exact parity failed!\n");
+            fprintf(stderr, "  [FAIL] FlashMLA masked output bit-exact parity failed!\n");
             ok = false;
         }
 
@@ -1847,28 +1802,13 @@ static bool test_flash_mla_unabsorbed_v7(const kimi::LoadedLayer& l3, cudaStream
     }
 
     // 4c. Wave D Track D-1 Verification:
-    //     (1) D1-A: KIMI_PF_MLA_HGRP16 (0 vs 1) 0-ULP bit-exact parity at M=512, 1024, kv=4096
+    //     (1) D1-A: 4 vs 16 heads 0-ULP bit-exact parity at M=512, 1024, kv=4096
     //     (2) D1-B: Absorbed Direct Top-2048 TC Sparse MLA (launch_mla_absorbed_topk_tc_v7)
     //               1-stage & 2-stage compact CPU FP32 parity + causal boundary + 0-eligible + wuv_packed/fallback
     //     (3) Benchmark: M=1024, kv=65536, U=55000, keep_k=2048 (unabsorbed h_grp=4 vs 16 vs absorbed TC Top-2048)
     {
-        struct EnvGuardD1 {
-            const char* name;
-            bool had;
-            std::string val;
-            explicit EnvGuardD1(const char* n) : name(n), had(false) {
-                const char* p = std::getenv(n);
-                if (p) { had = true; val = p; }
-            }
-            ~EnvGuardD1() {
-                if (had) setenv(name, val.c_str(), 1);
-                else     unsetenv(name);
-            }
-        };
-
-        // 4c-1. D1-A: Dynamic h_grp=16 (KIMI_PF_MLA_HGRP16 0 vs 1) 0-ULP bit-exact parity
+        // Compare groups of four heads against the full scratch capacity.
         {
-            EnvGuardD1 g_hg("KIMI_PF_MLA_HGRP16");
             const uint32_t kv_len = 4096u;
             const uint32_t ms_hg[2] = {512u, 1024u};
 
@@ -1901,7 +1841,8 @@ static bool test_flash_mla_unabsorbed_v7(const kimi::LoadedLayer& l3, cudaStream
                 CHECK_CUDA(cudaMemcpy(dqb, h_qb.data(), h_qb.size() * 2u, cudaMemcpyHostToDevice));
                 CHECK_CUDA(cudaMemcpy(dg,  h_g.data(),  h_g.size() * 2u,  cudaMemcpyHostToDevice));
 
-                setenv("KIMI_PF_MLA_HGRP16", "0", 1);
+                auto sc_ref = sc_hg;
+                sc_ref.exp_hgrp_cap = 4u;
                 CHECK_CUDA(cudaMemset(sc_hg.d_o_acc, 0x7F, size_t(sc_hg.acc_cap_elems) * 4u));
                 CHECK_CUDA(cudaMemset(sc_hg.d_m_row, 0x7F, size_t(sc_hg.ml_cap_elems) * 4u));
                 CHECK_CUDA(cudaMemset(sc_hg.d_l_row, 0x7F, size_t(sc_hg.ml_cap_elems) * 4u));
@@ -1909,10 +1850,9 @@ static bool test_flash_mla_unabsorbed_v7(const kimi::LoadedLayer& l3, cudaStream
                 CHECK_CUDA(cudaMemset(dq0,   0x7F, size_t(M) * 2048u));
                 CHECK_CUDA(cudaMemset(ds0,   0x7F, size_t(M) * 64u));
                 bool ok0 = kimi_v7::launch_flash_mla_unabsorbed_v7(
-                    dqb, dkv, d_kvb, dg, nullptr, 0u, q_start, M, kv_len, dout0, dq0, ds0, sc_hg, stream);
+                    dqb, dkv, d_kvb, dg, nullptr, 0u, q_start, M, kv_len, dout0, dq0, ds0, sc_ref, stream);
                 CHECK_CUDA(cudaStreamSynchronize(stream));
 
-                setenv("KIMI_PF_MLA_HGRP16", "1", 1);
                 CHECK_CUDA(cudaMemset(sc_hg.d_o_acc, 0xA5, size_t(sc_hg.acc_cap_elems) * 4u));
                 CHECK_CUDA(cudaMemset(sc_hg.d_m_row, 0xA5, size_t(sc_hg.ml_cap_elems) * 4u));
                 CHECK_CUDA(cudaMemset(sc_hg.d_l_row, 0xA5, size_t(sc_hg.ml_cap_elems) * 4u));
@@ -1941,11 +1881,11 @@ static bool test_flash_mla_unabsorbed_v7(const kimi::LoadedLayer& l3, cudaStream
                 for (size_t i = 0; i < hs0.size(); i++) {
                     if (hs0[i] != hs1[i]) bd_s8++;
                 }
-                printf("  [4c-1 D1-A HGRP16 0 vs 1 (M=%4u, kv=%u)] ok=(%d,%d) bitdiff(bf16=%llu, q8=%llu, s8=%llu) (EXACT 0!)\n",
+                printf("  [4c-1 D1-A 4 vs 16 heads (M=%4u, kv=%u)] ok=(%d,%d) bitdiff(bf16=%llu, q8=%llu, s8=%llu) (EXACT 0!)\n",
                        M, kv_len, ok0 ? 1 : 0, ok1 ? 1 : 0,
                        (unsigned long long)bd_bf, (unsigned long long)bd_q8, (unsigned long long)bd_s8);
                 if (!ok0 || !ok1 || bd_bf != 0ull || bd_q8 != 0ull || bd_s8 != 0ull) {
-                    fprintf(stderr, "  [FAIL] D1-A KIMI_PF_MLA_HGRP16 bit-exact parity failed at M=%u!\n", M);
+                    fprintf(stderr, "  [FAIL] D1-A head grouping bit-exact parity failed at M=%u!\n", M);
                     ok = false;
                 }
 
@@ -1958,18 +1898,6 @@ static bool test_flash_mla_unabsorbed_v7(const kimi::LoadedLayer& l3, cudaStream
 
         // 4c-2. D1-B: Absorbed Direct Top-2048 TC Sparse MLA (1-stage & 2-stage compact CPU FP32 parity)
         {
-            EnvGuardD1 g_abs("KIMI_PF_MLA_ABSORBED_SPARSE");
-            unsetenv("KIMI_PF_MLA_ABSORBED_SPARSE");
-            const bool flag_def = kimi_v7::mla_absorbed_sparse_flag();
-            setenv("KIMI_PF_MLA_ABSORBED_SPARSE", "1", 1);
-            const bool flag_on = kimi_v7::mla_absorbed_sparse_flag();
-            setenv("KIMI_PF_MLA_ABSORBED_SPARSE", "0", 1);
-            const bool flag_off = kimi_v7::mla_absorbed_sparse_flag();
-            if (!flag_def || !flag_on || flag_off) {
-                fprintf(stderr, "  [FAIL] mla_absorbed_sparse_flag() default/toggle check failed!\n");
-                ok = false;
-            }
-
             std::vector<__nv_bfloat16> h_kvb(16u * 256u * 512u);
             CHECK_CUDA(cudaMemcpy(h_kvb.data(), d_kvb, sz_kvb, cudaMemcpyDeviceToHost));
 
@@ -2457,7 +2385,6 @@ static bool test_flash_mla_unabsorbed_v7(const kimi::LoadedLayer& l3, cudaStream
         // 4c-3. Benchmark: M=1024, kv=65536, U=55000, keep_k=2048
         //       Unabsorbed sparse-union (h_grp=4 vs h_grp=16) vs Absorbed TC Direct Top-2048 (1-stage & 2-stage)
         {
-            EnvGuardD1 g_hg("KIMI_PF_MLA_HGRP16");
             const uint32_t M      = 1024u;
             const uint32_t kv_len = 65536u;
             const uint32_t U      = 55000u;
@@ -2508,12 +2435,13 @@ static bool test_flash_mla_unabsorbed_v7(const kimi::LoadedLayer& l3, cudaStream
             kimi_v7::FlashMlaV7Scratch sc_b{};
             CHECK_CUDA(kimi_v7::alloc_flash_mla_v7_scratch(sc_b, 4096u, 4u) ? cudaSuccess : cudaErrorUnknown);
 
-            setenv("KIMI_PF_MLA_HGRP16", "0", 1);
+            auto sc_ref = sc_b;
+            sc_ref.exp_hgrp_cap = 4u;
             float ms_unab_h4 = bench_ms(stream, 1, 3, [&]() {
                 kimi_v7::launch_flash_mla_unabsorbed_v7(
-                    dqb, dkv, d_kvb, dg, dak, U, q_start, M, kv_len, dout, nullptr, nullptr, sc_b, stream, dmask);
+                    dqb, dkv, d_kvb, dg, dak, U, q_start, M, kv_len, dout, nullptr, nullptr, sc_ref, stream, dmask);
             });
-            setenv("KIMI_PF_MLA_HGRP16", "1", 1);
+
             float ms_unab_h16 = bench_ms(stream, 1, 3, [&]() {
                 kimi_v7::launch_flash_mla_unabsorbed_v7(
                     dqb, dkv, d_kvb, dg, dak, U, q_start, M, kv_len, dout, nullptr, nullptr, sc_b, stream, dmask);
@@ -2786,135 +2714,8 @@ static bool test_moe_prefill_v7(const kimi::LoadedLayer& l1, cudaStream_t stream
         if (!rej_tiny || !fb_ok || !ref_ok || det1 != 0) ok = false;
     }
 
-    // Cross-Variant Parity & Bit-Exact Determinism Verification (FC1_L2_SHARE + Opt-in MODE=3 Q14.17 vs Default MODE=0)
+    // MoeDownPassCallbacks & moe_prefill_v7_query_down_ob_step verification (0-ULP vs pass_cb == nullptr)
     {
-        struct EnvGuard {
-            const char* name;
-            bool had;
-            std::string val;
-            EnvGuard(const char* n) : name(n), had(false) {
-                const char* p = std::getenv(n);
-                if (p) { had = true; val = p; }
-            }
-            ~EnvGuard() {
-                if (had) setenv(name, val.c_str(), 1);
-                else     unsetenv(name);
-            }
-        };
-        EnvGuard g_sm("KIMI_PF_MOE_SCATTER_MODE");
-        EnvGuard g_l2("KIMI_PF_MOE_FC1_L2_SHARE");
-        EnvGuard g_bm("KIMI_PF_MOE_FC1_BM");
-        EnvGuard g_80("KIMI_PF_MOE_FC1_BM80");
-        EnvGuard g_2x("KIMI_PF_MOE_DOWN_2XOB");
-        EnvGuard g_sb("KIMI_PF_MOE_DOWN_SMEM_BTAB");
-        EnvGuard g_os("KIMI_PF_MOE_DOWN_OB_STEP");
-        EnvGuard g_pre0("KIMI_PF_MOE_PREWHT_FC1");
-        EnvGuard g_post0("KIMI_PF_MOE_POSTWHT_4PASS");
-        setenv("KIMI_PF_MOE_PREWHT_FC1", "0", 1);
-        setenv("KIMI_PF_MOE_POSTWHT_4PASS", "0", 1);
-
-        const uint32_t M_chk = 2048u;
-        std::vector<uint32_t> ht(size_t(M_chk) * KIMI_TOP_K);
-        std::vector<float> hg(size_t(M_chk) * KIMI_TOP_K);
-        for (uint32_t r = 0; r < M_chk; r++) {
-            for (uint32_t k = 0; k < KIMI_TOP_K; k++) {
-                ht[r * 16 + k] = (k < 11u) ? ((r * 13u + k * 17u) % 200u) : ((r * 37u + k * 53u) % 896u);
-                hg[r * 16 + k] = 0.03f + 0.005f * float(k);
-            }
-        }
-        CHECK_CUDA(cudaMemcpy(d_tids, ht.data(), ht.size() * 4, cudaMemcpyHostToDevice));
-        CHECK_CUDA(cudaMemcpy(d_tg,   hg.data(), hg.size() * 4, cudaMemcpyHostToDevice));
-
-        const size_t n = size_t(M_chk) * KIMI_ROUTED_HIDDEN;
-        std::vector<float> h_ref0(n), h_m0_l2(n), h_m3(n), h_alt(n);
-
-        // Reference: MODE=0, FC1_L2_SHARE=0
-        setenv("KIMI_PF_MOE_SCATTER_MODE", "0", 1);
-        setenv("KIMI_PF_MOE_FC1_L2_SHARE", "0", 1);
-        unsetenv("KIMI_PF_MOE_DOWN_OB_STEP");
-        CHECK_CUDA(cudaMemsetAsync(d_out1, 0x7F, n * 4, stream));
-        bool ok_m0 = kimi_v7::launch_moe_prefill_v7(d_lat, d_tids, d_tg, blobs, d_out1, M_chk, sc_ext, stream, d_ext, 6500u);
-        CHECK_CUDA(cudaStreamSynchronize(stream));
-        CHECK_CUDA(cudaMemcpy(h_ref0.data(), d_out1, n * 4, cudaMemcpyDeviceToHost));
-
-        // Default: MODE=0, FC1_L2_SHARE=1 (must be bit-exact identical to FC1_L2_SHARE=0!)
-        setenv("KIMI_PF_MOE_FC1_L2_SHARE", "1", 1);
-        CHECK_CUDA(cudaMemsetAsync(d_out2, 0xA5, n * 4, stream));
-        bool ok_l2 = kimi_v7::launch_moe_prefill_v7(d_lat, d_tids, d_tg, blobs, d_out2, M_chk, sc_ext, stream, d_ext, 6500u);
-        CHECK_CUDA(cudaStreamSynchronize(stream));
-        CHECK_CUDA(cudaMemcpy(h_m0_l2.data(), d_out2, n * 4, cudaMemcpyDeviceToHost));
-        uint64_t d_l2 = 0ull;
-        for (size_t i = 0; i < n; i++) if (memcmp(&h_ref0[i], &h_m0_l2[i], 4) != 0) d_l2++;
-
-        // Opt-in MODE=3 (Q14.17 in-place red.global.add.s32) parity & cross-variant bitdiff
-        setenv("KIMI_PF_MOE_SCATTER_MODE", "3", 1);
-        setenv("KIMI_PF_MOE_FC1_L2_SHARE", "1", 1);
-        unsetenv("KIMI_PF_MOE_FC1_BM");
-        setenv("KIMI_PF_MOE_FC1_BM80", "1", 1);
-        setenv("KIMI_PF_MOE_DOWN_2XOB", "1", 1);
-        setenv("KIMI_PF_MOE_DOWN_SMEM_BTAB", "1", 1);
-        CHECK_CUDA(cudaMemsetAsync(d_out1, 0xA5, n * 4, stream));
-        bool ok_m3 = kimi_v7::launch_moe_prefill_v7(d_lat, d_tids, d_tg, blobs, d_out1, M_chk, sc_ext, stream, d_ext, 6500u);
-        CHECK_CUDA(cudaStreamSynchronize(stream));
-        CHECK_CUDA(cudaMemcpy(h_m3.data(), d_out1, n * 4, cudaMemcpyDeviceToHost));
-        ErrStats st_q14 = compare_f32(h_ref0.data(), h_m3.data(), n);
-
-        auto diff_vs_m3 = [&](const char* env_k, const char* env_v) -> uint64_t {
-            setenv("KIMI_PF_MOE_SCATTER_MODE", "3", 1);
-            setenv("KIMI_PF_MOE_FC1_L2_SHARE", "1", 1);
-            unsetenv("KIMI_PF_MOE_FC1_BM");
-            setenv("KIMI_PF_MOE_FC1_BM80", "1", 1);
-            setenv("KIMI_PF_MOE_DOWN_2XOB", "1", 1);
-            setenv("KIMI_PF_MOE_DOWN_SMEM_BTAB", "1", 1);
-            unsetenv("KIMI_PF_MOE_DOWN_OB_STEP");
-            setenv(env_k, env_v, 1);
-            CHECK_CUDA(cudaMemsetAsync(d_out2, 0x5A, n * 4, stream));
-            bool ok_run = kimi_v7::launch_moe_prefill_v7(d_lat, d_tids, d_tg, blobs, d_out2, M_chk, sc_ext, stream, d_ext, 6500u);
-            CHECK_CUDA(cudaStreamSynchronize(stream));
-            if (!ok_run) return uint64_t(-1);
-            CHECK_CUDA(cudaMemcpy(h_alt.data(), d_out2, n * 4, cudaMemcpyDeviceToHost));
-            uint64_t d = 0ull;
-            for (size_t i = 0; i < n; i++) if (memcmp(&h_m3[i], &h_alt[i], 4) != 0) d++;
-            return d;
-        };
-        uint64_t d3_2cta = diff_vs_m3("KIMI_PF_MOE_DOWN_SMEM_BTAB", "0");
-        uint64_t d3_ob28 = diff_vs_m3("KIMI_PF_MOE_DOWN_OB_STEP", "28");
-        uint64_t d3_nol2 = diff_vs_m3("KIMI_PF_MOE_FC1_L2_SHARE", "0");
-        uint64_t d3_bm40 = diff_vs_m3("KIMI_PF_MOE_FC1_BM80", "0");
-        uint64_t d3_1xob = diff_vs_m3("KIMI_PF_MOE_DOWN_2XOB", "0");
-        printf("  [FC1_L2_SHARE M=%u] ok=%d bitdiff=%llu | [Q14.17 opt-in] ok=%d rel_L2=%.3e max_abs=%.3e nonfin=%llu "
-               "bitdiff(2cta=%llu, ob28=%llu, no_fc1_l2=%llu, bm40_vs_bm80=%llu, 1xob_vs_2xob=%llu)\n",
-               M_chk, (ok_m0 && ok_l2) ? 1 : 0, (unsigned long long)d_l2,
-               ok_m3 ? 1 : 0, st_q14.rel_l2, st_q14.max_abs, (unsigned long long)st_q14.nonfin,
-               (unsigned long long)d3_2cta, (unsigned long long)d3_ob28, (unsigned long long)d3_nol2,
-               (unsigned long long)d3_bm40, (unsigned long long)d3_1xob);
-        if (!ok_m0 || !ok_l2 || d_l2 != 0ull || !ok_m3 || st_q14.nonfin != 0ull || st_q14.rel_l2 > 2e-3 ||
-            d3_2cta != 0ull || d3_ob28 != 0ull || d3_nol2 != 0ull || d3_bm40 != 0ull || d3_1xob != 0ull) {
-            fprintf(stderr, "  [FAIL] moe_prefill_v7 cross-variant parity / bit-exact check failed!\n");
-            ok = false;
-        }
-    }
-
-    // MoeDownPassCallbacks & moe_prefill_v7_query_down_ob_step verification (0-ULP vs pass_cb == nullptr + fail-closed MODE=0)
-    {
-        struct CbEnvGuard {
-            const char* name;
-            bool had;
-            std::string val;
-            explicit CbEnvGuard(const char* n) : name(n), had(false) {
-                const char* p = std::getenv(n);
-                if (p) { had = true; val = p; }
-            }
-            ~CbEnvGuard() {
-                if (had) setenv(name, val.c_str(), 1);
-                else     unsetenv(name);
-            }
-        };
-        CbEnvGuard g_sm("KIMI_PF_MOE_SCATTER_MODE");
-        CbEnvGuard g_os("KIMI_PF_MOE_DOWN_OB_STEP");
-        CbEnvGuard g_pre("KIMI_PF_MOE_PREWHT_FC1");
-        CbEnvGuard g_post("KIMI_PF_MOE_POSTWHT_4PASS");
-
         struct CbState {
             cudaStream_t expected_stream = nullptr;
             uint32_t expected_ob_step    = 0u;
@@ -2945,10 +2746,9 @@ static bool test_moe_prefill_v7(const kimi::LoadedLayer& l1, cudaStream_t stream
             }
         };
 
-        setenv("KIMI_PF_MOE_SCATTER_MODE", "3", 1);
-        unsetenv("KIMI_PF_MOE_DOWN_OB_STEP");
-        setenv("KIMI_PF_MOE_PREWHT_FC1", "0", 1);
-        setenv("KIMI_PF_MOE_POSTWHT_4PASS", "0", 1);
+
+
+
 
         const uint32_t cb_ms[2] = {2048u, 4096u};
         for (uint32_t M_cb : cb_ms) {
@@ -2964,7 +2764,7 @@ static bool test_moe_prefill_v7(const kimi::LoadedLayer& l1, cudaStream_t stream
             CHECK_CUDA(cudaMemcpy(d_tg,   hg.data(), hg.size() * 4u, cudaMemcpyHostToDevice));
 
             int q_mode = -1;
-            const uint32_t q_step = kimi_v7::moe_prefill_v7_query_down_ob_step(M_cb, &q_mode);
+            const uint32_t q_step = kimi_v7::moe_prefill_v7_query_down_ob_step(M_cb, &q_mode, 0);
             const uint32_t exp_passes = (q_step > 0u) ? (28u / q_step) : 0u;
 
             CbState st{};
@@ -2980,9 +2780,9 @@ static bool test_moe_prefill_v7(const kimi::LoadedLayer& l1, cudaStream_t stream
             CHECK_CUDA(cudaMemsetAsync(d_out1, 0x7F, n * sizeof(float), stream));
             CHECK_CUDA(cudaMemsetAsync(d_out2, 0xA5, n * sizeof(float), stream));
             bool ok_base = kimi_v7::launch_moe_prefill_v7(
-                d_lat, d_tids, d_tg, blobs, d_out1, M_cb, sc_ext, stream, d_ext, 6500u, nullptr);
+                d_lat, d_tids, d_tg, blobs, d_out1, M_cb, sc_ext, stream, d_ext, 6500u, nullptr, 0, 0);
             bool ok_cb = kimi_v7::launch_moe_prefill_v7(
-                d_lat, d_tids, d_tg, blobs, d_out2, M_cb, sc_ext, stream, d_ext, 6500u, &cb);
+                d_lat, d_tids, d_tg, blobs, d_out2, M_cb, sc_ext, stream, d_ext, 6500u, &cb, 0, 0);
             CHECK_CUDA(cudaStreamSynchronize(stream));
 
             std::vector<float> h1(n), h2(n);
@@ -3001,24 +2801,6 @@ static bool test_moe_prefill_v7(const kimi::LoadedLayer& l1, cudaStream_t stream
             }
         }
 
-        // Fail-closed check when scatter_mode == 0 (pass_cb must be rejected cleanly with zero callbacks fired)
-        setenv("KIMI_PF_MOE_SCATTER_MODE", "0", 1);
-        int sm0 = -1;
-        uint32_t os0 = kimi_v7::moe_prefill_v7_query_down_ob_step(4096u, &sm0);
-        CbState st0{};
-        st0.expected_stream = stream;
-        kimi_v7::MoeDownPassCallbacks cb0{};
-        cb0.on_fc1_done  = &CbState::on_fc1;
-        cb0.on_pass_done = &CbState::on_pass;
-        cb0.user         = &st0;
-        bool rej_m0 = !kimi_v7::launch_moe_prefill_v7(
-            d_lat, d_tids, d_tg, blobs, d_out2, 4096u, sc_ext, stream, d_ext, 6500u, &cb0);
-        printf("  [DownPassCallbacks MODE=0 fail-closed] query=(mode=%d, ob_step=%u) rej=%d fc1=%u pass=%u\n",
-               sm0, os0, rej_m0 ? 1 : 0, st0.fc1_calls, st0.pass_calls);
-        if (sm0 != 0 || os0 != 4u || !rej_m0 || st0.fc1_calls != 0u || st0.pass_calls != 0u) {
-            fprintf(stderr, "  [FAIL] moe_prefill_v7 MODE=0 pass_cb fail-closed guard failed!\n");
-            ok = false;
-        }
     }
 
     // Bench M=4096 Uniform & Skewed
@@ -3040,36 +2822,8 @@ static bool test_moe_prefill_v7(const kimi::LoadedLayer& l1, cudaStream_t stream
                mode == 0 ? "Uniform" : "Skewed", ms, ms * 92.0);
     }
 
-    // 6b. Wave F2: KIMI_PF_MOE_PREWHT_FC1 & KIMI_PF_MOE_POSTWHT_4PASS Parity, Fail-Closed & GB10 A/B
+    // 6b. Wave F2: MoE pre- and post-WHT Parity, Fail-Closed & GB10 A/B
     {
-        struct F2EnvGuard {
-            const char* name;
-            std::string old_val;
-            bool had_old = false;
-            explicit F2EnvGuard(const char* n) : name(n) {
-                if (const char* v = std::getenv(n)) { had_old = true; old_val = v; }
-            }
-            ~F2EnvGuard() {
-                if (had_old) setenv(name, old_val.c_str(), 1);
-                else         unsetenv(name);
-            }
-        };
-        F2EnvGuard g_sm("KIMI_PF_MOE_SCATTER_MODE");
-        F2EnvGuard g_pre("KIMI_PF_MOE_PREWHT_FC1");
-        F2EnvGuard g_post("KIMI_PF_MOE_POSTWHT_4PASS");
-        F2EnvGuard g_os("KIMI_PF_MOE_DOWN_OB_STEP");
-
-        // Verify defaults are ON (1)
-        unsetenv("KIMI_PF_MOE_PREWHT_FC1");
-        unsetenv("KIMI_PF_MOE_POSTWHT_4PASS");
-        if (!kimi_v7::moe_prefill_v7_prewht_fc1_env() || !kimi_v7::moe_prefill_v7_postwht_4pass_env()) {
-            fprintf(stderr, "  [FAIL] Wave F2 MoE env defaults must be true!\n");
-            ok = false;
-        }
-
-        unsetenv("KIMI_PF_MOE_SCATTER_MODE");
-        unsetenv("KIMI_PF_MOE_DOWN_OB_STEP");
-
         // Direct sign-verifier eligibility assertion on real Layer 1 blobs (proves zero false-green fallback!)
         kimi_v7::MoeV7SignMeta* d_sign_meta = nullptr;
         CHECK_CUDA(cudaMalloc(&d_sign_meta, sizeof(kimi_v7::MoeV7SignMeta)));
@@ -3101,26 +2855,25 @@ static bool test_moe_prefill_v7(const kimi::LoadedLayer& l1, cudaStream_t stream
             const size_t n = size_t(M_f2) * KIMI_ROUTED_HIDDEN;
             std::vector<float> h_base(n), h_arm(n);
 
-            setenv("KIMI_PF_MOE_PREWHT_FC1", "0", 1);
-            setenv("KIMI_PF_MOE_POSTWHT_4PASS", "0", 1);
+
             CHECK_CUDA(cudaMemsetAsync(d_out1, 0x7F, n * 4, stream));
-            bool ok_b = kimi_v7::launch_moe_prefill_v7(d_lat, d_tids, d_tg, blobs, d_out1, M_f2, sc_ext, stream, d_ext, 6500u);
+            bool ok_b = kimi_v7::launch_moe_prefill_v7(d_lat, d_tids, d_tg, blobs, d_out1, M_f2, sc_ext, stream, d_ext, 6500u, nullptr, 0, 0);
             CHECK_CUDA(cudaStreamSynchronize(stream));
             CHECK_CUDA(cudaMemcpy(h_base.data(), d_out1, n * 4, cudaMemcpyDeviceToHost));
 
-            const struct { const char* tag; const char* pre; const char* post; const kimi_v7::MoeV7SignMeta* meta; } arms[4] = {
-                {"PREWHT_FC1=1",           "1", "0", nullptr},
-                {"POSTWHT_4PASS=1",        "0", "1", nullptr},
-                {"PRE+POST_4PASS=1",       "1", "1", nullptr},
-                {"PRE+POST_CACHED_META=1", "1", "1", d_sign_meta},
+            const struct { const char* tag; int pre; int post; const kimi_v7::MoeV7SignMeta* meta; } arms[4] = {
+                {"PREWHT_FC1=1",           1, 0, nullptr},
+                {"POSTWHT_4PASS=1",        0, 1, nullptr},
+                {"PRE+POST_4PASS=1",       1, 1, nullptr},
+                {"PRE+POST_CACHED_META=1", 1, 1, d_sign_meta},
             };
             for (const auto& a : arms) {
-                setenv("KIMI_PF_MOE_PREWHT_FC1", a.pre, 1);
-                setenv("KIMI_PF_MOE_POSTWHT_4PASS", a.post, 1);
+
+
                 CHECK_CUDA(cudaMemsetAsync(d_out2, 0xA5, n * 4, stream));
                 bool ok_a = kimi_v7::launch_moe_prefill_v7(
                     d_lat, d_tids, d_tg, blobs, d_out2, M_f2, sc_ext, stream, d_ext, 6500u,
-                    nullptr, -1, -1, a.meta);
+                    nullptr, a.pre, a.post, a.meta);
                 CHECK_CUDA(cudaStreamSynchronize(stream));
                 CHECK_CUDA(cudaMemcpy(h_arm.data(), d_out2, n * 4, cudaMemcpyDeviceToHost));
                 ErrStats es = compare_f32(h_base.data(), h_arm.data(), n);
@@ -3140,8 +2893,8 @@ static bool test_moe_prefill_v7(const kimi::LoadedLayer& l1, cudaStream_t stream
 
         // POSTWHT_4PASS=1 + MoeDownPassCallbacks (ob_step=8 -> exact 4 passes {(0,8),(8,8),(16,6),(22,6)}) bit-exact parity!
         {
-            setenv("KIMI_PF_MOE_PREWHT_FC1", "1", 1);
-            setenv("KIMI_PF_MOE_POSTWHT_4PASS", "1", 1);
+
+
             int q_mode = -1;
             uint32_t q_step = kimi_v7::moe_prefill_v7_query_down_ob_step(4096u, &q_mode);
             struct F2CbState {
@@ -3350,39 +3103,6 @@ static bool test_moe_prefill_v7(const kimi::LoadedLayer& l1, cudaStream_t stream
             cudaFree(d_tg_imp);
         }
 
-        // Live GB10 M=4096 Uniform & Skewed A/B timing
-        for (int mode = 0; mode < 2; mode++) {
-            std::vector<uint32_t> ht(size_t(MAX_M) * KIMI_TOP_K);
-            std::vector<float> hg(size_t(MAX_M) * KIMI_TOP_K);
-            for (uint32_t r = 0; r < MAX_M; r++) {
-                for (uint32_t k = 0; k < KIMI_TOP_K; k++) {
-                    ht[r * 16 + k] = (mode == 0) ? ((r * 37u + k * 53u) % 896u)
-                                                 : ((k < 11u) ? ((r * 13u + k * 17u) % 200u) : ((r * 37u + k * 53u) % 896u));
-                    hg[r * 16 + k] = 0.03f + 0.005f * float(k);
-                }
-            }
-            CHECK_CUDA(cudaMemcpy(d_tids, ht.data(), ht.size() * 4, cudaMemcpyHostToDevice));
-            CHECK_CUDA(cudaMemcpy(d_tg,   hg.data(), hg.size() * 4, cudaMemcpyHostToDevice));
-            auto run_arm = [&](const char* pre, const char* post) -> float {
-                setenv("KIMI_PF_MOE_PREWHT_FC1", pre, 1);
-                setenv("KIMI_PF_MOE_POSTWHT_4PASS", post, 1);
-                return bench_ms(stream, 2, 6, [&]() {
-                    kimi_v7::launch_moe_prefill_v7(
-                        d_lat, d_tids, d_tg, blobs, d_out1, MAX_M, sc_ext, stream, d_ext, 6500u,
-                        nullptr, -1, -1, d_sign_meta);
-                });
-            };
-            const float ms_00 = run_arm("0", "0");
-            const float ms_10 = run_arm("1", "0");
-            const float ms_01 = run_arm("0", "1");
-            const float ms_11 = run_arm("1", "1");
-            printf("  [WaveF2 Bench M=4096 %-7s] base=%.3f | PREWHT=%.3f (-%.0fms/92L) | POST4P=%.3f (-%.0fms/92L) | BOTH=%.3f (-%.0fms/92L, %.2fx)\n",
-                   mode == 0 ? "Uniform" : "Skewed",
-                   ms_00, ms_10, (ms_00 - ms_10) * 92.0f,
-                   ms_01, (ms_00 - ms_01) * 92.0f,
-                   ms_11, (ms_00 - ms_11) * 92.0f,
-                   ms_00 / ms_11);
-        }
         cudaFree(d_sign_meta);
     }
 

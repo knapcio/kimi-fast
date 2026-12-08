@@ -14,15 +14,6 @@
 
 namespace {
 
-static inline bool dsa_sharded_fast_enabled() {
-    static const bool cached = []() -> bool {
-        const char* s = std::getenv("KIMI_FAST_SHARDED_DSA_FAST");
-        if (!s || s[0] == '\0') return true;
-        return std::atoi(s) != 0;
-    }();
-    return cached;
-}
-
 // ============================================================================
 // Device Helpers (Exact Order-Preserving FP32 <-> u32 & Warp Reductions)
 // ============================================================================
@@ -2151,7 +2142,7 @@ static KimiFastStatus launch_dsa_strided_pipeline(
 
     // Direct-emit all-fit fast path when every local key fits in keep_k (<= 8 local blocks = <= 12K sharded):
     // replaces the 10-kernel radix histogram/pivot/extract pipeline + separate sort with 1 fused SMEM sort!
-    if (dsa_sharded_fast_enabled() && (max_blks * CTX_V6_PAGE_TOKENS <= keep_k)) {
+    if ((max_blks * CTX_V6_PAGE_TOKENS <= keep_k)) {
         dsa_strided_allfit_sort_kernel<Batched><<<total_rows, 1024, 0, stream>>>(
             d_scr_scores, d_scr_pos, d_scr_slots,
             d_seq_descs, d_row_seq_map, num_seqs, single_desc,

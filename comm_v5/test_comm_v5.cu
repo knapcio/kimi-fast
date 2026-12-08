@@ -594,8 +594,7 @@ static void test_6rank_ar_and_fused_rmsnorm() {
             CHECK_CUDA(cudaMemcpy(d_in[r], h_in[r].data(), N * 4, cudaMemcpyHostToDevice));
         }
 
-        const char* prev_env = std::getenv("KIMI_COMM_V5_DECODE_SPLIT_SHARED");
-        if (!prev_env || std::atoi(prev_env) == 0) {
+        {
             for (int r = 0; r < 6; r++) {
                 std::vector<uint32_t> can(N, canary_bits);
                 CHECK_CUDA(cudaMemcpy(d_out[r], can.data(), N * 4, cudaMemcpyHostToDevice));
@@ -612,7 +611,7 @@ static void test_6rank_ar_and_fused_rmsnorm() {
             }
         }
 
-        if (!prev_env || std::atoi(prev_env) != 0) {
+        {
             for (int r = 0; r < 6; r++) {
                 std::vector<uint32_t> can(N, canary_bits);
                 CHECK_CUDA(cudaMemcpy(d_out[r], can.data(), N * 4, cudaMemcpyHostToDevice));
@@ -2515,13 +2514,13 @@ static void test_6rank_wave_c2_parity() {
 }
 
 // ============================================================================
-// Test 9: 6-Rank SimMesh KIMI_COMM_V5_PF_WAIT_1CTA=1 vs 0 Parity & Fail-Stop
+// Test 9: 6-Rank SimMesh split vs fused wait Parity & Fail-Stop
 //   Verifies 0-byte diff and 0 errors across col_owner_reduce_f32, sp_rs_add_bf16,
 //   sp_ag_bf16 (+ quant_wait), sp_ag_mxfp8, and sp_up_a2a_residual (+ f32_add_wait),
 //   plus mid-flight fault injection canary preservation under 1-CTA wait split.
 // ============================================================================
 static void test_6rank_pf_wait_1cta_parity() {
-    std::printf("\n[Test 9] 6-Rank SimMesh KIMI_COMM_V5_PF_WAIT_1CTA=1 vs 0 Parity (all 5 overlapped st_side ops + fault)...\n");
+    std::printf("\n[Test 9] 6-Rank SimMesh split vs fused wait Parity (all 5 overlapped st_side ops + fault)...\n");
 
     const int orig_1cta = kimi_comm_v5_get_pf_wait_1cta();
 
@@ -2835,7 +2834,7 @@ static void test_6rank_pf_wait_1cta_parity() {
         std::printf("  PASS: 9e sp_up_a2a_residual + f32_add_wait (1CTA=1 vs 0) — 0-byte diff!\n");
     }
 
-    // 9f. Mid-flight fault injection with KIMI_COMM_V5_PF_WAIT_1CTA=1 (canary untouched, initiating err preserved)
+    // 9f. Mid-flight fault injection with split wait (canary untouched, initiating err preserved)
     {
         CommV5SimMesh* fm = nullptr;
         CHECK_TRUE(kimi_comm_v5_sim_create(6, 1024u * 1024u, 0, COMM_V5_DEFAULT_SINGLE_RAIL, &fm) == COMM_V5_OK,

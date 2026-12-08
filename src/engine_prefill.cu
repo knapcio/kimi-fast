@@ -65,14 +65,6 @@ void scatter_uu_to_shared_kv_kernel(
     }
 }
 
-static inline uint32_t sharded_pf_wave_size(bool compact_kv_ag) {
-    if (!compact_kv_ag) return CTX_V6_MAX_TREE_M;
-    uint32_t w = engine_env_u32("KIMI_FAST_SHARDED_PF_WAVE", BatchExecArena::MAX_B);
-    if (w < CTX_V6_MAX_TREE_M) w = CTX_V6_MAX_TREE_M;
-    if (w > BatchExecArena::MAX_B) w = BatchExecArena::MAX_B;
-    return w;
-}
-
 
 bool PrefillWorkspace::alloc(bool need_taps, uint32_t req_m) {
     if (initialized && max_m_cap >= req_m && (!need_taps || has_taps)) return true;
@@ -215,16 +207,10 @@ void PrefillWorkspace::free() {
 bool KimiEngine::ensure_pf_v7_ws() {
     if (pf_v7_ws.initialized) return true;
     kimi_prefill_v7::PrefillV7Config pcfg{};
-    const bool sh_bulk         = sharded_kv && engine_env_flag("KIMI_FAST_SHARDED_PF_BULK_KV", true);
-    const bool sh_2stage       = sh_bulk && engine_env_flag("KIMI_FAST_SHARDED_PF_2STAGE", true);
     uint32_t pf_kv_len         = kv_cap;
-    if (sh_bulk) {
-        pf_kv_len = std::max<uint32_t>(pf_kv_len, 81920u);
-        if (sh_2stage) {
-            const uint32_t target_2stage =
-                std::min<uint32_t>(std::max<uint32_t>(max_context_tokens, 81920u), 1048576u);
-            pf_kv_len = std::max<uint32_t>(pf_kv_len, target_2stage);
-        }
+    if (sharded_kv) {
+        const uint32_t target = std::min<uint32_t>(std::max<uint32_t>(max_context_tokens, 81920u), 1048576u);
+        pf_kv_len = std::max(pf_kv_len, target);
     }
     pcfg.max_chunk_m           = pf_v7_chunk_m;
     pcfg.max_kv_len            = pf_kv_len;
@@ -232,7 +218,7 @@ bool KimiEngine::ensure_pf_v7_ws() {
     pcfg.tp6_sharded_moe_dense = tp6_sharded_moe_dense;
     pcfg.need_dspark_taps      = has_dspark_loaded();
     pcfg.world_size            = cfg.world_size;
-    pcfg.sharded_kv_bulk_tmp   = sh_bulk;
+    pcfg.sharded_kv_bulk_tmp   = sharded_kv;
     return pf_v7_ws.alloc(pcfg);
 }
 
@@ -837,9 +823,7 @@ static KimiFastStatus sharded_mla_v7_cb(
     }
     const __nv_bfloat16* dsa_layer_base = ctx->dsa_slab + uint64_t(mla_idx) * SCHED_PAGE_TOKENS * KIMI_IDX_DIM;
     const uint64_t dsa_page_stride = uint64_t(ctx->n_mla_total) * SCHED_PAGE_TOKENS * KIMI_IDX_DIM;
-    const uint32_t wave_m = e.opt_compact_kv_ag
-        ? std::min<uint32_t>(std::max<uint32_t>(ctx->wave_m, CTX_V6_MAX_TREE_M), BatchExecArena::MAX_B)
-        : CTX_V6_MAX_TREE_M;
+    const uint32_t wave_m = std::min<uint32_t>(std::max<uint32_t>(ctx->wave_m, CTX_V6_MAX_TREE_M), BatchExecArena::MAX_B);
     // COMM_V5_DECODE_SLOT_BYTES (720,896 B) / row_bytes (24,592 B) = 29 max rows; 24 keeps clean 3-round split for W=64!
     constexpr uint32_t DSA_AG_MAX_ROWS = 24u;
 
@@ -909,51 +893,34 @@ static KimiFastStatus sharded_mla_v7_cb(
                 }
             }
 
-            if (e.opt_compact_kv_ag) {
-                // Unique-Union buffers (uu_buf_A/B, uu_unique_keys, gathered_kv) are bounded at CTX_V6_MAX_TREE_M (16)
-                // rows = 32,768 worst-case unique keys; sub-slice UU+attend by <=16 while passing full rw-row ba.kv_normed!
-                for (uint32_t s0 = 0u; s0 < rw; s0 += CTX_V6_MAX_TREE_M) {
-                    const uint32_t sm = std::min<uint32_t>(CTX_V6_MAX_TREE_M, rw - s0);
-                    fill_sh_pf_wave_kernel<<<1, 64, 0, st>>>(
-                        ba.uu_row_mode, ba.uu_row_comm,
-                        ba.d_batch_gath_descs,
-                        ba.gathered_kv, ba.kv_normed, ba.uu_remap_slots, ba.uu_row_out_cnts,
-                        sm, 0u, wave_comm_len,
-                        CTX_V6_MAX_TREE_M * KIMI_IDX_KEEP, KIMI_IDX_KEEP,
-                        rw, CTX_V6_GATH_UNIQUE_INDEXED);
-                    e.launch_uu_and_compact_kv(
-                        mla_base, page_stride, ctx->max_local_kv_pages,
-                        0u, sm, 0u,
-                        ba.dsa_glb_slots + uint64_t(s0) * KIMI_IDX_KEEP,
-                        ba.dsa_glb_counts + s0,
-                        nullptr,
-                        sm * KIMI_IDX_KEEP, false, ba.gathered_kv, st);
-                    if (ctx_v6_mla_attend_gathered_batched(
-                            ba.d_batch_gath_descs, ba.d_row_seq_map, 1u, sm, KIMI_IDX_KEEP,
-                            &e.mla_scratch,
-                            ba.mla_q_abs + uint64_t(s0) * 16ull * 512ull,
-                            ba.mla_q_pe  + uint64_t(s0) * 16ull * 64ull,
-                            ba.mla_out   + uint64_t(s0) * 16ull * 512ull, st) != KIMI_FAST_OK) {
-                        return KIMI_FAST_ERR_CUDA;
-                    }
-                }
-            } else {
-                for (uint32_t rr = 0u; rr < rw; rr++) {
-                    launch_comm_v5_kv_select_allgather_row(
-                        e.comm_mem, mla_base, page_stride, ctx->max_local_kv_pages,
-                        ba.d_gpages, wave_lp, ba.kv_normed, rw,
-                        ba.dsa_glb_slots + uint64_t(rr) * KIMI_IDX_KEEP,
-                        ba.dsa_glb_counts + rr, KIMI_IDX_KEEP,
-                        ba.gathered_kv + uint64_t(rr) * KIMI_IDX_KEEP * 576ull,
-                        COMM_V5_SLOT_AUX, st);
-                }
-                if (ctx_v6_mla_attend_gathered(
-                        &e.mla_scratch, ba.mla_q_abs, ba.mla_q_pe, ba.gathered_kv,
-                        ba.dsa_glb_counts, KIMI_IDX_KEEP, rw, ba.mla_out, st) != KIMI_FAST_OK) {
+            // Unique-Union buffers (uu_buf_A/B, uu_unique_keys, gathered_kv) are bounded at CTX_V6_MAX_TREE_M (16)
+            // rows = 32,768 worst-case unique keys; sub-slice UU+attend by <=16 while passing full rw-row ba.kv_normed!
+            for (uint32_t s0 = 0u; s0 < rw; s0 += CTX_V6_MAX_TREE_M) {
+                const uint32_t sm = std::min<uint32_t>(CTX_V6_MAX_TREE_M, rw - s0);
+                fill_sh_pf_wave_kernel<<<1, 64, 0, st>>>(
+                    ba.uu_row_mode, ba.uu_row_comm,
+                    ba.d_batch_gath_descs,
+                    ba.gathered_kv, ba.kv_normed, ba.uu_remap_slots, ba.uu_row_out_cnts,
+                    sm, 0u, wave_comm_len,
+                    CTX_V6_MAX_TREE_M * KIMI_IDX_KEEP, KIMI_IDX_KEEP,
+                    rw, CTX_V6_GATH_UNIQUE_INDEXED);
+                e.launch_uu_and_compact_kv(
+                    mla_base, page_stride, ctx->max_local_kv_pages,
+                    0u, sm, 0u,
+                    ba.dsa_glb_slots + uint64_t(s0) * KIMI_IDX_KEEP,
+                    ba.dsa_glb_counts + s0,
+                    nullptr,
+                    sm * KIMI_IDX_KEEP, false, ba.gathered_kv, st);
+                if (ctx_v6_mla_attend_gathered_batched(
+                        ba.d_batch_gath_descs, ba.d_row_seq_map, 1u, sm, KIMI_IDX_KEEP,
+                        &e.mla_scratch,
+                        ba.mla_q_abs + uint64_t(s0) * 16ull * 512ull,
+                        ba.mla_q_pe  + uint64_t(s0) * 16ull * 64ull,
+                        ba.mla_out   + uint64_t(s0) * 16ull * 512ull, st) != KIMI_FAST_OK) {
                     return KIMI_FAST_ERR_CUDA;
                 }
             }
-        } else if (e.opt_compact_kv_ag && wave_m > CTX_V6_MAX_TREE_M) {
+        } else if (wave_m > CTX_V6_MAX_TREE_M) {
             // Single-wave wide dense causal attention (<=64 rows, <=2048 committed keys) via SHARED_PLUS_STAGED!
             fill_sh_pf_wave_kernel<<<1, 64, 0, st>>>(
                 ba.uu_row_mode, ba.uu_row_comm,
@@ -977,7 +944,7 @@ static KimiFastStatus sharded_mla_v7_cb(
                     &e.mla_scratch, ba.mla_q_abs, ba.mla_q_pe, ba.mla_out, st) != KIMI_FAST_OK) {
                 return KIMI_FAST_ERR_CUDA;
             }
-        } else if (e.opt_compact_kv_ag) {
+        } else {
             fill_sh_pf_wave_kernel<<<1, 64, 0, st>>>(
                 ba.uu_row_mode, ba.uu_row_comm,
                 ba.d_batch_gath_descs,
@@ -993,24 +960,6 @@ static KimiFastStatus sharded_mla_v7_cb(
             if (ctx_v6_mla_attend_gathered_batched(
                     ba.d_batch_gath_descs, ba.d_row_seq_map, 1u, rw, KIMI_IDX_KEEP,
                     &e.mla_scratch, ba.mla_q_abs, ba.mla_q_pe, ba.mla_out, st) != KIMI_FAST_OK) {
-                return KIMI_FAST_ERR_CUDA;
-            }
-        } else {
-            if (wave_comm_len > 0u) {
-                launch_build_identity_slots(ba.id_slots, wave_comm_len, st);
-                launch_comm_v5_kv_select_allgather_row(
-                    e.comm_mem, mla_base, page_stride, ctx->max_local_kv_pages,
-                    ba.d_gpages, wave_lp, nullptr, 0u,
-                    ba.id_slots, nullptr, wave_comm_len,
-                    ba.shared_kv, COMM_V5_SLOT_AUX, st);
-            }
-            launch_broadcast_shared_kv_with_staged(
-                (wave_comm_len > 0u) ? ba.shared_kv : nullptr, wave_comm_len,
-                ba.kv_normed, rw, KIMI_IDX_KEEP,
-                ba.gathered_kv, ba.dsa_glb_counts, st);
-            if (ctx_v6_mla_attend_gathered(
-                    &e.mla_scratch, ba.mla_q_abs, ba.mla_q_pe, ba.gathered_kv,
-                    ba.dsa_glb_counts, KIMI_IDX_KEEP, rw, ba.mla_out, st) != KIMI_FAST_OK) {
                 return KIMI_FAST_ERR_CUDA;
             }
         }
@@ -1101,14 +1050,14 @@ static KimiFastStatus sharded_bulk_commit_cb(
 
 // High-Speed Chunked Sharded Prefill Directly Over 6-Way Sharded sched_v7 KV!
 // Routes through unified prefill_v7 (M <= pf_v7_chunk_m, WY KDA + TC dense + v7 MoE + sharded MLA hook)
-// when use_prefill_v7 && opt_sharded_pf_v7; falls back to legacy M <= 256 path otherwise.
+// when use_prefill_v7; falls back to legacy M <= 256 path otherwise.
 KimiFastStatus KimiEngine::exec_prefill_sharded_v8(uint32_t sid, const uint32_t* tokens, uint32_t M,
                                                    uint32_t start_pos, bool is_last_chunk,
                                                    bool need_head, uint32_t* out_next_token,
                                                    uint32_t top_logprobs,
                                                    bool capture_dspark) {
 #ifdef KIMI_HAS_PREFILL_V7
-    const bool sh_use_v7 = use_prefill_v7 && opt_sharded_pf_v7;
+    const bool sh_use_v7 = use_prefill_v7;
 #else
     const bool sh_use_v7 = false;
 #endif
@@ -1192,16 +1141,14 @@ KimiFastStatus KimiEngine::exec_prefill_sharded_v8(uint32_t sid, const uint32_t*
             bool expect_bulk_pf = false;
 #ifdef KIMI_HAS_PREFILL_V7
             if (sh_use_v7 &&
-                engine_env_flag("KIMI_FAST_SHARDED_PF_BULK_KV", true) &&
                 pf_v7_ws.sh_tmp_mla != nullptr && pf_v7_ws.sh_tmp_dsa != nullptr &&
                 pf_v7_ws.d_sh_bulk_rank_lps != nullptr && pf_v7_ws.d_sh_bulk_rank_cnts != nullptr &&
                 end_pos <= pf_v7_ws.cfg.max_kv_len &&
                 kv_world >= 1u && kv_world <= COMM_V5_MAX_RANKS &&
                 comm_mem.prefill_peer_bytes >= 256u * 1408u) {
-                const bool opt_sharded_pf_2stage = engine_env_flag("KIMI_FAST_SHARDED_PF_2STAGE", true);
                 const uint32_t sh_1stage_cap     = std::min(pf_v7_ws.sh_tmp_cap, pf_v7_ws.sh_tmp_dsa_cap);
-                const uint32_t eff_2stage_min_kv = std::min(engine_sharded_pf_2stage_min_kv(), sh_1stage_cap);
-                const bool use_2stage = opt_sharded_pf_2stage && (end_pos > eff_2stage_min_kv);
+                const uint32_t eff_2stage_min_kv = std::min(SHARDED_PF_2STAGE_MIN_KV, sh_1stage_cap);
+                const bool use_2stage = end_pos > eff_2stage_min_kv;
                 if (!use_2stage && end_pos <= sh_1stage_cap) {
                     expect_bulk_pf = true;
                 } else if (use_2stage &&
@@ -1228,7 +1175,7 @@ KimiFastStatus KimiEngine::exec_prefill_sharded_v8(uint32_t sid, const uint32_t*
             const uint32_t need_keys_cap = blks_bkt * SCHED_PAGE_TOKENS;
             // Avoid blowing +144 MiB on 64-row scalar DSA scratch at 1M when 1-stage/2-stage bulk TC path runs!
             const uint32_t pf_wave_req = (sh_use_v7 && !expect_bulk_pf)
-                ? sharded_pf_wave_size(opt_compact_kv_ag)
+                ? BatchExecArena::MAX_B
                 : CTX_V6_MAX_TREE_M;
             pf_wave_req_used = pf_wave_req;
             pf_need_keys_cap = need_keys_cap;
@@ -1282,10 +1229,8 @@ KimiFastStatus KimiEngine::exec_prefill_sharded_v8(uint32_t sid, const uint32_t*
                     cudaMemcpyAsync(pf_v7_ws.d_sh_pf_off, v_off.data(), uint64_t(M) * 4ull, cudaMemcpyHostToDevice, st) != cudaSuccess) {
                     prep_rc = KIMI_BATCH_ERR_CUDA;
                 } else {
-                    const bool env_bulk_kv           = engine_env_flag("KIMI_FAST_SHARDED_PF_BULK_KV", true);
-                    const bool opt_sharded_pf_2stage = env_bulk_kv && engine_env_flag("KIMI_FAST_SHARDED_PF_2STAGE", true);
                     const uint32_t sh_1stage_cap     = std::min(pf_v7_ws.sh_tmp_cap, pf_v7_ws.sh_tmp_dsa_cap);
-                    const uint32_t eff_2stage_min_kv = std::min(engine_sharded_pf_2stage_min_kv(), sh_1stage_cap);
+                    const uint32_t eff_2stage_min_kv = std::min(SHARDED_PF_2STAGE_MIN_KV, sh_1stage_cap);
                     const bool bulk_hw_ok  =
                         (pf_v7_ws.sh_tmp_mla != nullptr) &&
                         (pf_v7_ws.sh_tmp_dsa != nullptr) &&
@@ -1294,9 +1239,9 @@ KimiFastStatus KimiEngine::exec_prefill_sharded_v8(uint32_t sid, const uint32_t*
                         (end_pos <= pf_v7_ws.cfg.max_kv_len) &&
                         (kv_world >= 1u && kv_world <= COMM_V5_MAX_RANKS) &&
                         (comm_mem.prefill_peer_bytes >= 256u * 1408u);
-                    const bool use_2stage = opt_sharded_pf_2stage && (end_pos > eff_2stage_min_kv);
+                    const bool use_2stage = end_pos > eff_2stage_min_kv;
                     const bool use_bulk_kv_1stage =
-                        env_bulk_kv && bulk_hw_ok && !use_2stage && (end_pos <= sh_1stage_cap);
+                        bulk_hw_ok && !use_2stage && (end_pos <= sh_1stage_cap);
                     const bool want_bulk_kv_2stage =
                         use_2stage && bulk_hw_ok &&
                         (end_pos <= 1048576u) &&
@@ -1748,7 +1693,7 @@ KimiFastStatus KimiEngine::exec_prefill_sharded_v8(uint32_t sid, const uint32_t*
 
                 fill_sh_pf_wave_kernel<<<1, 64, 0, st>>>(
                     ba.uu_row_mode, ba.uu_row_comm,
-                    opt_compact_kv_ag ? ba.d_batch_gath_descs : nullptr,
+                    ba.d_batch_gath_descs,
                     ba.gathered_kv, w_stage_m, ba.uu_remap_slots, ba.uu_row_out_cnts,
                     rw, wave_dsa ? 0u : 1u, wave_comm_len,
                     CTX_V6_MAX_TREE_M * KIMI_IDX_KEEP, KIMI_IDX_KEEP,
@@ -1787,50 +1732,17 @@ KimiFastStatus KimiEngine::exec_prefill_sharded_v8(uint32_t sid, const uint32_t*
                 }
 
                 uint32_t upper_keys = wave_dsa ? (rw * KIMI_IDX_KEEP) : wave_comm_len;
-                if (opt_compact_kv_ag) {
-                    launch_uu_and_compact_kv(
-                        mla_base, page_stride, max_local_kv_pages,
-                        0u, rw, 0u,
-                        wave_dsa ? ba.dsa_glb_slots : nullptr,
-                        wave_dsa ? ba.dsa_glb_counts : nullptr,
-                        wave_dsa ? nullptr : ba.d_kda_st,
-                        upper_keys, false, ba.gathered_kv, st);
-                    if (ctx_v6_mla_attend_gathered_batched(
-                            ba.d_batch_gath_descs, ba.d_row_seq_map, 1u, rw, KIMI_IDX_KEEP,
-                            &mla_scratch, w_q_abs, w_q_pe, w_out, st) != KIMI_FAST_OK) {
-                        return KIMI_FAST_ERR_CUDA;
-                    }
-                } else {
-                    for (uint32_t rr = 0u; rr < rw; rr++) {
-                        if (wave_dsa) {
-                            launch_comm_v5_kv_select_allgather_row(
-                                comm_mem, mla_base, page_stride, max_local_kv_pages,
-                                ba.d_gpages, wave_lp, w_stage_m, rw,
-                                ba.dsa_glb_slots + uint64_t(rr) * KIMI_IDX_KEEP,
-                                ba.dsa_glb_counts + rr, KIMI_IDX_KEEP,
-                                ba.gathered_kv + uint64_t(rr) * KIMI_IDX_KEEP * 576ull,
-                                COMM_V5_SLOT_AUX, st);
-                        }
-                    }
-                    if (!wave_dsa) {
-                        if (wave_comm_len > 0u) {
-                            launch_build_identity_slots(ba.id_slots, wave_comm_len, st);
-                            launch_comm_v5_kv_select_allgather_row(
-                                comm_mem, mla_base, page_stride, max_local_kv_pages,
-                                ba.d_gpages, wave_lp, nullptr, 0u,
-                                ba.id_slots, nullptr, wave_comm_len,
-                                ba.shared_kv, COMM_V5_SLOT_AUX, st);
-                        }
-                        launch_broadcast_shared_kv_with_staged(
-                            (wave_comm_len > 0u) ? ba.shared_kv : nullptr, wave_comm_len,
-                            w_stage_m, rw, KIMI_IDX_KEEP,
-                            ba.gathered_kv, ba.dsa_glb_counts, st);
-                    }
-                    if (ctx_v6_mla_attend_gathered(
-                            &mla_scratch, w_q_abs, w_q_pe, ba.gathered_kv,
-                            ba.dsa_glb_counts, KIMI_IDX_KEEP, rw, w_out, st) != KIMI_FAST_OK) {
-                        return KIMI_FAST_ERR_CUDA;
-                    }
+                launch_uu_and_compact_kv(
+                    mla_base, page_stride, max_local_kv_pages,
+                    0u, rw, 0u,
+                    wave_dsa ? ba.dsa_glb_slots : nullptr,
+                    wave_dsa ? ba.dsa_glb_counts : nullptr,
+                    wave_dsa ? nullptr : ba.d_kda_st,
+                    upper_keys, false, ba.gathered_kv, st);
+                if (ctx_v6_mla_attend_gathered_batched(
+                        ba.d_batch_gath_descs, ba.d_row_seq_map, 1u, rw, KIMI_IDX_KEEP,
+                        &mla_scratch, w_q_abs, w_q_pe, w_out, st) != KIMI_FAST_OK) {
+                    return KIMI_FAST_ERR_CUDA;
                 }
             }
 

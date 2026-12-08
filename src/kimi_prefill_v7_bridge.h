@@ -33,39 +33,7 @@
 
 namespace kimi_prefill_v7 {
 
-// Shared env helpers for sharded prefill temp-buffer & multi-wave slot controls
-inline uint32_t pf_sh_tmp_mla_cap_env() {
-    const char* v = std::getenv("KIMI_PF_SH_TMP_MLA_CAP");
-    if (!v || !v[0]) return 262144u;
-    char* endp = nullptr;
-    long raw = std::strtol(v, &endp, 10);
-    if (endp == v) return 262144u;
-    if (raw < 81920L) raw = 81920L;
-    if (raw > 524288L) raw = 524288L;
-    uint32_t val = static_cast<uint32_t>(raw);
-    val = (val + 128u) & ~255u;
-    if (val < 81920u) val = 81920u;
-    if (val > 524288u) val = 524288u;
-    return val;
-}
-
-inline bool pf_sh_w_batch4_env() {
-    const char* v = std::getenv("KIMI_PF_SH_W_BATCH4");
-    if (!v || !v[0]) return false;
-    return std::atoi(v) != 0;
-}
-
-inline bool pf_moe_rs_overlap_env(bool default_val = false) {
-    const char* v = std::getenv("KIMI_PF_MOE_RS_OVERLAP");
-    if (!v || !v[0]) return default_val;
-    return std::atoi(v) != 0;
-}
-
-inline bool pf_2stage_s1_overlap_env() {
-    const char* v = std::getenv("KIMI_PF_2STAGE_S1_OVERLAP");
-    if (!v || !v[0]) return true;
-    return std::atoi(v) != 0;
-}
+inline constexpr uint32_t SH_TMP_MLA_CAP = 262144u;
 
 struct PrefillV7Config {
     uint32_t max_chunk_m           = 4096u;   // Up to 4096 tokens per chunk (MOE_V7_MAX_M)
@@ -76,7 +44,7 @@ struct PrefillV7Config {
     bool     tp6_sharded_moe_dense = false;
     bool     need_dspark_taps      = false;
     bool     enable_dsa_pruning    = true;
-    uint32_t world_size            = 1u;      // Cluster world size (e.g. 6 for TP6; >=2 enables KIMI_PF_V7_SEQ_PARALLEL)
+    uint32_t world_size            = 1u;      // Cluster world size (e.g. 6 for TP6; >=2 enables sequence parallelism)
     bool     sharded_kv_bulk_tmp   = false;   // Alloc reusable 1-layer 64K contiguous MLA+DSA temp buffer (88 MiB, sharded_kv only)
 };
 
@@ -160,7 +128,7 @@ struct PrefillV7Workspace {
     float*         idx_w_f32  = nullptr;           // [M_max, 32]
     uint32_t*      dsa_topk_pos    = nullptr;      // [M_max, 2048]
     float*         dsa_topk_scores = nullptr;      // [dsa_slab_m, 2048]
-    float*         dsa_topk_scores_alt       = nullptr; // optional [dsa_slab_m, 2048] (8 MiB when KIMI_PF_2STAGE_S1_OVERLAP=1)
+    float*         dsa_topk_scores_alt       = nullptr; // optional [dsa_slab_m, 2048] (8 MiB for stage-one overlap)
     size_t         dsa_topk_scores_alt_bytes = 0u;
 
     // FFN Dense (Layer 0 — aliases over union slab)
@@ -306,7 +274,7 @@ struct PrefillV7RunArgs {
     // CUDA streams & events
     // Contract when ws.cfg.rdma_enabled == true: (stream_side, ev_split, ev_join) MUST be
     // rank-uniform across all ranks (either all three non-null on every rank, or all three null
-    // on every rank), because side-stream overlap & KIMI_PF_V7_PINGPONG alter collective ordering.
+    // on every rank), because side-stream overlap and ping-pong prefill alter collective ordering.
     cudaStream_t                 stream_main      = nullptr;
     cudaStream_t                 stream_side      = nullptr;   // nullable -> runs on stream_main (rank-uniform!)
     cudaEvent_t                  ev_split         = nullptr;   // nullable (rank-uniform with stream_side!)
@@ -335,8 +303,7 @@ struct PrefillV7RunArgs {
     // True when dense MXFP8 weights on args.layers were repacked in-place to v7 layout at boot
     bool                         weights_v7_repacked = false;
 
-    // Snapshotted Wave F runtime overrides (-1 = read env, 0 = force off, 1 = force on).
-    // KimiEngine sets 0/1 from startup snapshot so mid-process setenv() cannot diverge ranks.
+    // The default (-1) and 1 enable these kernels. Direct callers can pass 0 for the reference path.
     int                          opt_kda_inter48       = -1;
     int                          opt_moe_prewht_fc1    = -1;
     int                          opt_moe_postwht_4pass = -1;

@@ -563,7 +563,7 @@ SchedStatus sched_v7_launch_batched_kda_step_quant_splitv(
     cudaStream_t         stream);
 
 // Single-CTA-per-(head, seq) Batched KDA + fused O-norm * sigmoid(g) + MXFP8 quant
-// using exact C=1 4x32 reduction order (`KIMI_FAST_KDA_SPLITV=0` bit-exact decode fallback).
+// using exact C=1 4x32 reduction order.
 SchedStatus sched_v7_launch_batched_kda_step_quant_exact(
     SchedEngine* eng,
     const uint32_t* d_row_in_slots,

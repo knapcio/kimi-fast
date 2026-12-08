@@ -1168,14 +1168,7 @@ bool launch_shared_k2_prefill_v7(
 
     // Keep per-slab working set inside GB10 24 MiB L2 so xpre_gate, xpre_up, gate_raw, and down_btab stay L2-resident
     // (12 tiles = 768 rows = 96 CTAs = 1 exact 2-CTA/SM wave on 48 SMs; 8 tiles = 512 rows -> 14 MiB total xpre).
-    static const uint32_t slab_tiles = []() -> uint32_t {
-        const char* s = std::getenv("KIMI_PF_SHK2_SLAB_TILES");
-        if (s && s[0]) {
-            long v = std::atol(s);
-            if (v >= 1 && v <= long(SHK2_BATCH_TILES)) return static_cast<uint32_t>(v);
-        }
-        return 12u;
-    }();
+    constexpr uint32_t slab_tiles = 12u;
     const uint32_t slab_rows = slab_tiles * SHK2_BM;
     for (uint32_t r0 = 0u; r0 < M; r0 += slab_rows) {
         uint32_t rem = M - r0;

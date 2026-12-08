@@ -15,12 +15,6 @@ static constexpr uint32_t EXT_SLOT_SENDING = 1u;
 static constexpr uint32_t EXT_SLOT_STAGING = 2u;
 static constexpr uint32_t EXT_SLOT_WAITING = 3u;
 
-static inline int ext_env_int(const char* name, int def_val) {
-    const char* s = std::getenv(name);
-    if (!s || !s[0]) return def_val;
-    return std::atoi(s);
-}
-
 __device__ __forceinline__ uint32_t* ext_ptr_valid(const CommV5DevMem& m, uint32_t s) {
     return m.gpu_ctl ? &m.gpu_ctl->fused_valid[s] : &m.ctl->split_pending_valid[s];
 }
@@ -1388,18 +1382,11 @@ void launch_comm_v5_up_allgather_add_residual_f32_pf(
     if (d_state == nullptr && explicit_m > 16u) {
         cap = 16u;
     } else {
-        int env_up = ext_env_int("KIMI_COMM_V5_DEC_UP_CTAS", 0);
-        int env_dc = ext_env_int("KIMI_COMM_V5_DECODE_CTAS", 0);
-        int picked = (env_up > 0) ? env_up : env_dc;
-        if (picked > 0) {
-            cap = static_cast<uint32_t>((picked < 1) ? 1 : ((picked > 8) ? 8 : picked));
-        } else {
-            cap = (mem.gpu_ctl != nullptr) ? 4u : 8u;
-        }
+        cap = mem.gpu_ctl ? 4u : 8u;
     }
     if (mem.max_wait_ctas > 0u && cap > mem.max_wait_ctas) cap = mem.max_wait_ctas;
     uint32_t grid = (explicit_m == 0u) ? 1u : ((explicit_m > cap) ? cap : explicit_m);
-    int split_sh = (split_shared >= 0) ? split_shared : ext_env_int("KIMI_COMM_V5_DECODE_SPLIT_SHARED", 1);
+    int split_sh = (split_shared >= 0) ? split_shared : 1;
     bool pure_gather = (split_shared == 3) && (mem.ranks == 6u) && (mem.loopback_mode == 0u);
     bool dense_owner = (split_shared == 4) && (slot == COMM_V5_SLOT_UP_AG) && (mem.ranks == 6u) &&
                        (mem.loopback_mode == 0u) && (ms_full_f32 != nullptr);

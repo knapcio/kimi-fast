@@ -41,10 +41,6 @@ struct KdaWyScratch {
     void free();
 };
 
-// Runtime toggle for Lever F-1: 48-CTA 1-wave inter-chunk state kernel with FP32 register-resident state.
-// Reads KIMI_PF_KDA_INTER48 (default true = 48-CTA 1-wave inter-chunk recurrence; set 0 for 64-CTA fallback).
-bool kda_wy_v7_inter48_env();
-
 // Full KDA Prefill (Conv1d + SiLU + L2-RMS + Decay + Sub-Block WY TC Recurrence + O-Norm*Gate + MXFP8 Quant)
 // Matches kernels_v5/kda_mla_v5.cu within rel_err <= 1e-5 (typically ~2e-7) even at g in [-5, 0]!
 bool launch_kda_wy_prefill_v7(

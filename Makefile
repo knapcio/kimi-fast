@@ -190,7 +190,7 @@ test-unit: test-unit-build
 		echo ""; echo "[SKIP] prefill_v7/build/test_prefill_v7 (KIMI_PREFILL_V7=0)"; \
 		add_row "  [SKIP] prefill_v7/build/test_prefill_v7 (KIMI_PREFILL_V7=0)"; \
 	fi; \
-	run_step "front (cargo test --locked)" bash -c 'cd front && cargo test --locked'; \
+	run_step "front (cargo test --locked)" bash -c 'export PATH="$$HOME/.cargo/bin:$$PATH"; cd front && cargo test --locked'; \
 	echo ""; echo "=== Unit Test Summary ==="; printf "%b" "$${SUMMARY}"
 
 check:

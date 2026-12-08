@@ -317,7 +317,7 @@ void mla_flash_tile256_tc_kernel(
     const uint32_t* __restrict__ active_keys,       // nullable (sorted ascending)
     const uint64_t* __restrict__ active_key_mask,   // nullable [M, mask_words]
     uint32_t mask_words,
-    uint32_t mask_skip,                             // 1 => 256-key CTA-skip + 64-key step-skip
+    uint32_t /* reserved */,                            // Preserve the graph kernel argument layout.
     uint32_t q_start_pos,
     uint32_t M,
     uint32_t qb_start,
@@ -372,41 +372,7 @@ void mla_flash_tile256_tc_kernel(
         if (next_kpos > q_last_pos) is_last = true;
     }
 
-    // 0. Lossless active_key_mask 256-key CTA-skip & 64-key sub-step skip (bit-exact: all-zero mask = -inf!)
-    uint32_t step_active_mask = (num_steps > 0u) ? ((1u << num_steps) - 1u) : 0u;
-    const bool use_mask_skip = (mask_skip != 0u && active_keys != nullptr &&
-                                active_key_mask != nullptr && num_steps > 0u);
-    if (use_mask_skip) {
-        const uint32_t s = tid & 3u;
-        const uint32_t ql0 = tid >> 2u;   // 0..31
-        const uint32_t ql1 = ql0 + 32u;   // 32..63
-        const uint32_t w_idx = (t_base >> 6u) + s;
-        uint64_t v = 0ull;
-        if (s < num_steps && w_idx < mask_words) {
-            const uint32_t k_loc0 = s * MLA_V7_BK;
-            if (active_keys[t_base + k_loc0] <= q_last_pos) {
-                const uint32_t nk = min(MLA_V7_BK, t_count - k_loc0);
-                const uint64_t valid_bits = (nk >= 64u) ? ~0ull : ((1ull << nk) - 1ull);
-                if (ql0 < nq) v |= __ldg(active_key_mask + uint64_t(q0 + ql0) * mask_words + w_idx);
-                if (ql1 < nq) v |= __ldg(active_key_mask + uint64_t(q0 + ql1) * mask_words + w_idx);
-                v &= valid_bits;
-            }
-        }
-        uint32_t nz = (v != 0ull) ? (1u << s) : 0u;
-        nz |= __shfl_xor_sync(0xFFFFFFFFu, nz, 16);
-        nz |= __shfl_xor_sync(0xFFFFFFFFu, nz, 8);
-        nz |= __shfl_xor_sync(0xFFFFFFFFu, nz, 4);
-        nz |= __shfl_xor_sync(0xFFFFFFFFu, nz, 2);
-        nz |= __shfl_xor_sync(0xFFFFFFFFu, nz, 1);
-        uint32_t* sm_mask = reinterpret_cast<uint32_t*>(smem_raw);
-        if (lane == 0u) sm_mask[warp] = nz;
-        __syncthreads();
-        step_active_mask = sm_mask[0] | sm_mask[1] | sm_mask[2] | sm_mask[3];
-        // Middle tile with zero active keys across all queries in this block: scratch state is already exact!
-        if (step_active_mask == 0u && !is_first && !is_last) return;
-        // Guard smem_raw[0..3] before cp.async loads Q into sm.q_nope when any step is active.
-        if (step_active_mask != 0u) __syncthreads();
-    }
+    const uint32_t step_active_mask = (num_steps > 0u) ? ((1u << num_steps) - 1u) : 0u;
 
     // 1. Load Q_nope[64, 128] and Q_rope[64, 64] into XOR-swizzled SMEM via cp.async16
     //    (Skipped completely if step_active_mask == 0 on first/last tile!)
@@ -823,18 +789,6 @@ static bool ensure_flash_mla_smem() {
         }
     }
     return true;
-}
-
-static inline uint32_t mla_mask_skip_flag() {
-    const char* s = std::getenv("KIMI_PF_MLA_MASK_SKIP");
-    if (!s || !s[0]) return 0u;  // opt-in (default 0)
-    return (std::atoi(s) != 0) ? 1u : 0u;
-}
-
-static inline uint32_t mla_hgrp16_flag() {
-    const char* s = std::getenv("KIMI_PF_MLA_HGRP16");
-    if (!s || !s[0]) return 1u;  // default 1 (enabled); set 0 to disable
-    return (std::atoi(s) != 0) ? 1u : 0u;
 }
 
 // ============================================================================
@@ -1462,12 +1416,6 @@ static bool ensure_absorbed_topk_smem() {
 
 }  // namespace
 
-bool mla_absorbed_sparse_flag() {
-    const char* s = std::getenv("KIMI_PF_MLA_ABSORBED_SPARSE");
-    if (!s || !s[0]) return true;  // default 1 (enabled); set 0 to disable
-    return std::atoi(s) != 0;
-}
-
 bool launch_flash_mla_unabsorbed_v7(
     const __nv_bfloat16* q_b_out,
     const __nv_bfloat16* kv_cache,
@@ -1497,25 +1445,17 @@ bool launch_flash_mla_unabsorbed_v7(
 
     uint32_t total_keys = active_keys ? num_active_keys : kv_len;
     uint32_t mask_words = (total_keys + 63u) >> 6u;
-    uint32_t mask_skip  = mla_mask_skip_flag();
 
     // Choose L2-optimal head group size so (O_acc + Q + exp_KV) stays <= 16 MiB inside GB10's 24 MiB L2!
-    // When KIMI_PF_MLA_HGRP16 != 0 (default 1), dynamically promote h_grp up to 16 whenever
-    // M * h_grp fits inside scratch's pre-allocated acc/ml/exp buffers (0-ULP bit-exact!).
     uint32_t h_grp = 1u;
-    if (mla_hgrp16_flag() != 0u) {
-        constexpr uint32_t kCands[5] = {16u, 8u, 4u, 2u, 1u};
-        for (uint32_t c : kCands) {
-            if (c <= sc.exp_hgrp_cap &&
-                uint64_t(c) * uint64_t(M) * uint64_t(MLA_V7_V_DIM) <= uint64_t(sc.acc_cap_elems) &&
-                uint64_t(c) * uint64_t(M) <= uint64_t(sc.ml_cap_elems)) {
-                h_grp = c;
-                break;
-            }
+    constexpr uint32_t kCands[5] = {16u, 8u, 4u, 2u, 1u};
+    for (uint32_t c : kCands) {
+        if (c <= sc.exp_hgrp_cap &&
+            uint64_t(c) * uint64_t(M) * uint64_t(MLA_V7_V_DIM) <= uint64_t(sc.acc_cap_elems) &&
+            uint64_t(c) * uint64_t(M) <= uint64_t(sc.ml_cap_elems)) {
+            h_grp = c;
+            break;
         }
-    } else {
-        uint32_t target_hgrp = (M <= 1536u) ? 16u : ((M <= 2560u) ? 8u : 4u);
-        h_grp = (target_hgrp < sc.max_hgrp) ? target_hgrp : sc.max_hgrp;
     }
     uint32_t num_qb = (M + MLA_V7_BQ - 1u) / MLA_V7_BQ;
     uint32_t max_q_pos = q_start_pos + M - 1u;
@@ -1527,7 +1467,7 @@ bool launch_flash_mla_unabsorbed_v7(
         if (total_keys == 0u) {
             mla_flash_tile256_tc_kernel<<<dim3(num_qb, cur_h), 128, sizeof(FlashMlaSmem), stream>>>(
                 q_b_out, sc.d_exp_k, sc.d_exp_v, sc.d_exp_kr, g_raw, active_keys,
-                active_key_mask, mask_words, mask_skip,
+                active_key_mask, mask_words, 0u,
                 q_start_pos, M, 0u, 0u, 0u, 0u,
                 h_base, cur_h, sc.d_o_acc, sc.d_m_row, sc.d_l_row,
                 out_bf16, out_q, out_s);
@@ -1560,7 +1500,7 @@ bool launch_flash_mla_unabsorbed_v7(
             // 2. 64x64 BF16 TC FlashMLA across all causal query blocks reading L2-hot exp_KV
             mla_flash_tile256_tc_kernel<<<dim3(active_qb, cur_h), 128, sizeof(FlashMlaSmem), stream>>>(
                 q_b_out, sc.d_exp_k, sc.d_exp_v, sc.d_exp_kr, g_raw, active_keys,
-                active_key_mask, mask_words, mask_skip,
+                active_key_mask, mask_words, 0u,
                 q_start_pos, M, qb_start, t_base, t_count, total_keys,
                 h_base, cur_h, sc.d_o_acc, sc.d_m_row, sc.d_l_row,
                 out_bf16, out_q, out_s);

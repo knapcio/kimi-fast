@@ -121,6 +121,51 @@ The per-node L2 NVMe prefix cache is **disabled by default** (zero directories o
 
 ---
 
+## Runtime environment variables
+
+The defaults below apply when the variable is unset. Set engine configuration consistently across ranks.
+
+| Variable | Default | Effect |
+|---|---|---|
+| `KIMI_FAST_LIB` | Library search path | Selects the engine shared library when `--lib` is omitted. |
+| `KIMI_FAST_PEERS` | Empty | Supplies the rank-ordered peer list for `kimi-serve` when `--peers` is omitted. |
+| `KIMI_FAST_PACK_DIR` | Auto-discover | Searches for rank shards in the model directory and its sibling `kimi-pack-v6`. Set to `off`, `none`, or `0` to disable packed loading. |
+| `KIMI_FAST_DSPARK` | Unset | Supplies the drafter weights path. The frontend also sets it from `--draft`. |
+| `KIMI_FAST_LOAD_THREADS` | 8 | Sets the number of parallel safetensors loader threads (1–16). |
+| `KIMI_FAST_LAYERS` | 93 | Limits the number of target layers for partial-model runs. |
+| `KIMI_SERVE_SINGLE_STREAM` | Off | Set to `1` to force the frontend to use single-stream execution. |
+| `KIMI_FAST_NVME_CACHE_DIR` | Unset (disabled) | Sets the per-node directory for persistent prefix blocks. |
+| `KIMI_FAST_NVME_CACHE_MAX_GIB` | 200 GiB | Sets the per-node disk budget for prefix blocks. |
+| `KIMI_FAST_NVME_MIN_FREE_GIB` | 150 GiB | Sets the minimum free disk space the cache should leave on each node. |
+| `KIMI_FAST_NVME_TTL_HOURS` | 72 hours | Sets the idle lifetime of cached blocks. |
+| `KIMI_FAST_NVME_MAX_AGE_DAYS` | 30 days | Sets the maximum retention age of cached blocks. |
+| `KIMI_FAST_NODE_RAM_CEILING_GIB` | 116 GiB | Sets the engine's per-node memory planning ceiling, with a 16 GiB minimum. |
+| `KIMI_FAST_MAX_CONCURRENCY` | 16 | Limits the number of concurrent sequences (1–16). |
+| `KIMI_FAST_KV_POOL_TOKENS` | Auto | Sets KV pool capacity in tokens (2,048–4,194,304). Sharded sizing takes the larger of the requested context and 2,097,152. Replicated sizing uses 131,072 for models with at least 64 layers and a requested context of at least 262,144, otherwise the larger of the context and 4,096. |
+| `KIMI_FAST_SHARDED_KV` | Auto | Enables sharding on six non-loopback ranks when the requested context or explicit pool reaches 65,536 tokens. Use `0` for replication or `1` to request sharding on a non-loopback multi-rank mesh. |
+| `KIMI_FAST_KDA_SLOTS` | 0 (auto) | Overrides the scheduler's KDA state slot count. Automatic sizing uses layer count and concurrency. |
+| `KIMI_FAST_PF_V7_CHUNK_M` | 4,096 rows, or 1,536 when a sharded pool exceeds 2,097,152 tokens | Sets the prefill chunk size and workspace capacity (256–4,096 rows). |
+| `KIMI_FAST_TEMPERATURE` | 0 | Sets the engine sampling temperature. Zero selects greedy decoding. |
+| `KIMI_FAST_SEED` | 42 | Sets the engine's default Philox sampling seed. |
+| `KIMI_FAST_SPEC_BUDGET` | 6 | Sets the speculative tree node budget (1–16). The frontend also sets it from `--tree-budget`. |
+| `KIMI_FAST_SPEC_WIDTH` | 4 | Sets the maximum draft tree branching width (1–8). |
+| `KIMI_FAST_SPEC_DEPTH` | 5 | Sets the maximum draft tree depth (1–7). |
+| `KIMI_FAST_SAM` | On | Enables the suffix automaton for prompt n-gram speculation. Set to `0` to disable it. |
+| `KIMI_FAST_SAM_BYPASS` | On | Allows an exact suffix-automaton copy match to bypass the drafter. |
+| `KIMI_FAST_BATCH_SPEC` | On | Enables DSpark speculation for eligible concurrent sequences. |
+| `KIMI_FAST_PREFILL_V7` | On in v7 builds | Set to `0` to use the earlier prefill path. |
+| `KIMI_COMM_V5_PREFILL_PEER_MB` | 4 MiB | Sets the default per-peer prefill transport buffer size (4–16 MiB). |
+| `KIMI_COMM_V5_PROXY_RT` | On | Allows the communication proxy to request elevated scheduling priority. |
+| `KIMI_FAST_BATCH_DIGEST_INTERVAL` | 64 steps | Sets the interval between cross-rank batch plan checks. Zero disables them. |
+| `KIMI_FAST_PROFILE` | Off | Enables GPU event timing for decode stages. |
+| `KIMI_FAST_TIMING` | Off | Prints engine configuration and step timing information. |
+| `KIMI_FAST_V8_PROFILE` | Off | Enables profiling for the batched forward pass. |
+| `KIMI_FAST_PREFILL_PROFILE` | Off | Prints rank-zero v7 prefill stage timings. Use `1` for the first chunk or `2` or `all` for every chunk. |
+| `KIMI_COMM_V5_TRACE` | Off | Records per-collective transport latency for trace summaries. |
+| `KIMI_FAST_DEBUG_BCAST_TREE` | Off | Broadcasts rank zero's draft tree to diagnose cross-rank divergence. |
+
+The test harnesses also accept three optional paths. `KIMI_FAST_MODEL` selects benchmark model weights, `KIMI_DSPARK_DIR` selects drafter weights for the speculation test, and `KIMI_MODEL_DIR` selects weights for the kernel test.
+
 ## 5. Health Check & Benchmarking (`knapcio/speedbench`)
 
 Run the `python3 -m speedbench` commands below from a checkout of [`knapcio/speedbench`](https://github.com/knapcio/speedbench) (Python 3 standard library only):
