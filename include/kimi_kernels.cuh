@@ -7,6 +7,8 @@
 #include <stdint.h>
 #include "kimi_fast.h"
 
+struct CommV5DevMem;
+
 namespace kimi {
 
 // ============================================================================
@@ -88,6 +90,34 @@ void launch_mxfp8_gemv_multi(
     const KimiStepState* d_state,    // reads active_rows on device (1..16)
     uint32_t explicit_m,
     const RdmaQuarterHook* rdma,     // optional quarter-tile RDMA staging
+    cudaStream_t stream);
+
+// Direct-to-decode_send GEMV epilogue (16B aligned uint4 stores over NVLink-C2C) with
+// race-free dynamic bank resolution and prior NIC DMA send-credit wait (CUDA Graph safe).
+void launch_mxfp8_gemv_direct_stage(
+    const uint8_t* xq,               // [M, K] E4M3
+    const uint8_t* xs,               // [M, K/32] UE8M0
+    const uint8_t* w_tiled,          // L1 tiled [N/8][K/64][8][64] E4M3
+    const uint8_t* ws,               // [N][K/32] UE8M0
+    uint32_t N,
+    uint32_t K,
+    uint32_t out_row_stride_bf16,    // row stride in BF16 elements inside decode_send
+    const ::CommV5DevMem* comm_mem,  // comm_v5 transport descriptor
+    uint32_t comm_slot,              // logical decode slot (e.g. ATTN_AR or DOWN_ROUTER_AG)
+    const KimiStepState* d_state,
+    uint32_t explicit_m,
+    cudaStream_t stream);
+
+// Fused BF16->MXFP8 prologue + K=128 MXFP8 GEMV (for KDA w_fb [N=2048, K=128], M=1..16).
+// 0-ULP bit-exact with launch_act_quant_bf16_to_mxfp8 + launch_mxfp8_gemv_multi!
+void launch_mxfp8_gemv_bf16_in_k128(
+    const __nv_bfloat16* x_bf16,     // [M, 128] BF16
+    const uint8_t* w_tiled,          // L1 tiled [N/8][2][8][64] E4M3
+    const uint8_t* ws,               // [N][4] UE8M0
+    __nv_bfloat16* out,              // [M, N] BF16
+    uint32_t N,
+    const KimiStepState* d_state,
+    uint32_t explicit_m,
     cudaStream_t stream);
 
 void launch_mxfp8_prefill_gemm(
@@ -486,7 +516,8 @@ void launch_moe_tp6_k1p5_down_quadob(
     float* moe_partials = nullptr,   // optional [16, 16, 3584] FP32 deterministic partials
     const KimiStepState* d_state = nullptr,
     uint32_t explicit_m = 0u,
-    const uint32_t* topk_ids = nullptr);
+    const uint32_t* topk_ids = nullptr,
+    bool skip_reduce = false);
 
 // Fast trellis_k2 (K2=4) Shared MLP (FFN_TP6 = 1024, HIDDEN = 7168, supports M=1..16!)
 void launch_shared_k2_mlp(

@@ -107,7 +107,7 @@ struct StartupDigest {
     uint32_t batch_spec_cfg;
 };
 static_assert(sizeof(StartupDigest) == 136u, "StartupDigest wire size must remain 136 bytes");
-static constexpr uint64_t KIMI_V8_DIGEST_MAGIC = 0x4B494D4956383033ull;  // "KIMIV803"
+static constexpr uint64_t KIMI_V8_DIGEST_MAGIC = 0x4B494D4956383036ull;  // "KIMIV806"
 
 // Lazily allocated chunked-prefill workspace (supports req_m=256 ~85 MiB or 1024 ~330 MiB, reused across prompts!)
 struct PrefillWorkspace {
@@ -597,6 +597,12 @@ struct KimiEngine {
     int32_t  opt_decode_split_shared = 1;
     float    spec_dyn_m4_conf     = 0.35f;
     float    spec_dyn_m8_conf     = 1.0f;
+    bool     opt_conc_pf_v7       = true;   // KIMI_FAST_CONC_PF_V7 (time-sliced single-slot prefill_v7 for C>=2)
+    uint32_t conc_pf_chunk        = 2048u;  // KIMI_FAST_CONC_PF_CHUNK (page-aligned [512, 4096], <= pf_v7_chunk_m)
+    uint32_t conc_pf_min_rem      = 128u;   // KIMI_FAST_CONC_PF_MIN_REM ([16, 4096])
+    uint32_t conc_pf_dec_burst    = 4u;     // KIMI_FAST_CONC_PF_DEC_BURST ([1, 64])
+    uint32_t conc_pf_dec_budget   = 0u;     // Lockstep decode-burst counter across all ranks
+    uint32_t conc_pf_short_rr     = 0u;     // Lockstep round-robin cursor for short-tail peers
 
     // v8 Continuous Batching (C=1..16) + 1M-3M 6-Way Sharded BF16 KV + 256-Tok Radix Prefix Cache!
     SchedEngine*   sched = nullptr;
@@ -1034,7 +1040,8 @@ struct KimiEngine {
     KimiFastStatus exec_prefill_sharded_v8(uint32_t sid, const uint32_t* tokens, uint32_t M,
                                            uint32_t start_pos, bool is_last_chunk,
                                            bool need_head, uint32_t* out_next_token,
-                                           uint32_t top_logprobs = 0u);
+                                           uint32_t top_logprobs = 0u,
+                                           bool capture_dspark = true);
 
     // Continuous batching, sched_v7 sync & sharded KV decode (src/engine_batch.cu)
     bool ensure_batch_arena_ready(bool need_moe_sc = false);

@@ -92,6 +92,11 @@ struct PrefillV7Workspace {
     uint8_t*       norm_sc    = nullptr;           // [M_max, 224]
     __nv_bfloat16* proj_out   = nullptr;           // [M_max, 7168]
 
+    // Dedicated non-aliasing SP scratch buffers (allocated when seq_parallel_bank, ~14.2 MiB @ M=4096)
+    __nv_bfloat16* sp_bf16_buf = nullptr;          // [bank_rows_cap, 7168] BF16
+    uint8_t*       sp_fp8_buf  = nullptr;          // [bank_rows_cap, 7168] E4M3
+    uint8_t*       sp_sc_buf   = nullptr;          // [bank_rows_cap, 224] UE8M0
+
     // Aliased Phase-A (Attention) & Phase-B (FFN) buffers sharing one union slab!
     // Attention (KDA)
     __nv_bfloat16* q_raw      = nullptr;           // [M_max, 2048]
@@ -162,6 +167,9 @@ struct PrefillV7Workspace {
     uint32_t* d_fb_out_tok   = nullptr;
     uint32_t* h_fb_out_tok   = nullptr;
     cudaEvent_t ev_dr_done   = nullptr;
+    cudaEvent_t ev_pp_a      = nullptr;  // Ping-pong: H0 GEMM done (st -> st_side)
+    cudaEvent_t ev_pp_b      = nullptr;  // Ping-pong: H0 SP comm+norm+AG done (st_side -> st)
+    cudaEvent_t ev_pp_c      = nullptr;  // Ping-pong: H1 GEMM done (st -> st_side)
     uint32_t* d_sh_pf_sr     = nullptr;  // [max_chunk_m] row indices for sharded KV prefill
     uint32_t* d_sh_pf_pg     = nullptr;  // [max_chunk_m] global page IDs for sharded KV prefill
     uint32_t* d_sh_pf_off    = nullptr;  // [max_chunk_m] in-page offsets for sharded KV prefill
@@ -253,10 +261,13 @@ struct PrefillV7RunArgs {
     uint32_t                     dspark_tap_layers[5] = {76u, 80u, 84u, 88u, 92u};
 
     // CUDA streams & events
+    // Contract when ws.cfg.rdma_enabled == true: (stream_side, ev_split, ev_join) MUST be
+    // rank-uniform across all ranks (either all three non-null on every rank, or all three null
+    // on every rank), because side-stream overlap & KIMI_PF_V7_PINGPONG alter collective ordering.
     cudaStream_t                 stream_main      = nullptr;
-    cudaStream_t                 stream_side      = nullptr;   // nullable -> runs on stream_main
-    cudaEvent_t                  ev_split         = nullptr;   // nullable
-    cudaEvent_t                  ev_join          = nullptr;   // nullable
+    cudaStream_t                 stream_side      = nullptr;   // nullable -> runs on stream_main (rank-uniform!)
+    cudaEvent_t                  ev_split         = nullptr;   // nullable (rank-uniform with stream_side!)
+    cudaEvent_t                  ev_join          = nullptr;   // nullable (rank-uniform with stream_side!)
 
     // Optional final-token lm_head buffers (owned by KimiEngine)
     __nv_bfloat16*               logits_local     = nullptr;   // [vocab_count] BF16 (required if need_head)

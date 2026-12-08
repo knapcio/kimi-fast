@@ -6,6 +6,7 @@
 //   S[N/32][K/32]                               (UE8M0 scale per 32-element block)
 #include "kimi_kernels.cuh"
 #include "kimi_ptx.cuh"
+#include "../comm_v5/comm_ptx_v5.cuh"
 
 namespace kimi {
 
@@ -305,6 +306,432 @@ void launch_mxfp8_gemv_multi(
             launch_mxfp8_gemv_chunk<1, 2, 4, 4, 2>(xq, xs, segs + off, n, K, d_state, explicit_m, rh, stream);
         }
     }
+}
+
+// ============================================================================
+// 2b. Direct-to-decode_send MXFP8 Decode GEMV (16B uint4 stores over NVLink-C2C)
+//     Race-free dynamic bank resolution + prior NIC DMA send-credit wait!
+// ============================================================================
+template <int MT, int WN, int WK, int KU, int OCC>
+__global__ __launch_bounds__(WN * WK * 32, OCC)
+void kimi_mxfp8_gemv_direct_stage_kernel(
+    const uint8_t* __restrict__ xq,
+    const uint8_t* __restrict__ xs,
+    const uint8_t* __restrict__ W,
+    const uint8_t* __restrict__ S,
+    uint32_t N,
+    uint32_t K,
+    uint32_t out_row_stride_bf16,
+    CommV5DevMem comm_mem,
+    uint32_t comm_slot,
+    const KimiStepState* __restrict__ d_state,
+    uint32_t explicit_m)
+{
+    constexpr int ROWS_CTA = WN * 8 * MT;
+
+    uint32_t M = d_state ? d_state->active_rows : explicit_m;
+    if (M == 0u) return;
+    if (M > KIMI_MAX_DECODE_M) M = KIMI_MAX_DECODE_M;
+
+    uint32_t n_cta = blockIdx.x * ROWS_CTA;
+    if (n_cta >= N) return;
+
+    __shared__ alignas(16) float sm_red[WK][16][ROWS_CTA + 4];
+    __shared__ __nv_bfloat16* sm_stage_dst;
+    __shared__ uint32_t sm_stage_ok;
+
+    uint32_t warp = threadIdx.x >> 5u;
+    uint32_t lane = threadIdx.x & 31u;
+    uint32_t g    = lane >> 2u;
+    uint32_t t    = lane & 3u;
+    uint32_t wi_n = warp % WN;
+    uint32_t wi_k = warp / WN;
+
+    uint32_t n0 = n_cta + wi_n * 8u * MT;
+    uint32_t KB = K >> 5u;
+    uint32_t P  = K >> 6u;
+    uint32_t p0 = (P * wi_k) / WK;
+    uint32_t p1 = (P * (wi_k + 1u)) / WK;
+
+    uint64_t pol = l2_evict_first_policy();
+
+    float c[MT][4];
+    const uint8_t* wrow[MT];
+    const uint8_t* srow[MT];
+#pragma unroll
+    for (int i = 0; i < MT; i++) {
+        c[i][0] = c[i][1] = c[i][2] = c[i][3] = 0.0f;
+        uint32_t nr = n0 + 8u * i;
+        nr = (nr < N) ? nr : 0u;
+        wrow[i] = W + uint64_t(nr >> 3u) * (uint64_t(K) * 8u) + g * 64u + t * 16u;
+        srow[i] = S + uint64_t(min(nr + g, N - 1u)) * KB;
+    }
+
+    uint32_t off = 16u * (t & 1u) + 8u * (t >> 1u);
+    bool live0 = (g < M);
+    bool live1 = (g + 8u < M);
+    bool odd   = (lane & 1u) != 0u;
+    bool lo    = (t < 2u);
+
+    const uint8_t* arow0 = xq + uint64_t(live0 ? g : 0u) * K + off;
+    const uint8_t* arow1 = xq + uint64_t(live1 ? (g + 8u) : 0u) * K + off;
+    const uint8_t* srowa = xs + uint64_t(odd ? (live1 ? g + 8u : 0u) : (live0 ? g : 0u)) * KB;
+    bool slive = odd ? live1 : live0;
+
+    uint4 ba[KU][MT], bb[KU][MT];
+    auto load_w = [&](uint4 (&b)[KU][MT], uint32_t p) {
+#pragma unroll
+        for (int u = 0; u < KU; u++) {
+            if (p + u < p1) {
+#pragma unroll
+                for (int i = 0; i < MT; i++) {
+                    b[u][i] = ld_evict_v4(wrow[i] + uint64_t(p + u) * 512u, pol);
+                }
+            }
+        }
+    };
+
+    auto compute = [&](const uint4 (&b)[KU][MT], uint32_t p) {
+#pragma unroll
+        for (int u = 0; u < KU; u++) {
+            if (p + u >= p1) break;
+            uint32_t kb0 = 2u * (p + u);
+            uint32_t kb1 = kb0 + 1u;
+
+            uint2 a0_0 = live0 ? __ldg(reinterpret_cast<const uint2*>(arow0 + kb0 * 32u)) : make_uint2(0u, 0u);
+            uint2 a0_1 = live0 ? __ldg(reinterpret_cast<const uint2*>(arow0 + kb1 * 32u)) : make_uint2(0u, 0u);
+            uint2 a1_0 = live1 ? __ldg(reinterpret_cast<const uint2*>(arow1 + kb0 * 32u)) : make_uint2(0u, 0u);
+            uint2 a1_1 = live1 ? __ldg(reinterpret_cast<const uint2*>(arow1 + kb1 * 32u)) : make_uint2(0u, 0u);
+            uint32_t sfap = slive ? uint32_t(__ldg(reinterpret_cast<const uint16_t*>(srowa + kb0))) : 0x7F7Fu;
+            uint32_t sfa0 = sfap & 0xFFu;
+            uint32_t sfa1 = sfap >> 8u;
+
+#pragma unroll
+            for (int i = 0; i < MT; i++) {
+                uint32_t sfbp = uint32_t(__ldg(reinterpret_cast<const uint16_t*>(srow[i] + kb0)));
+                uint32_t sfb0 = sfbp & 0xFFu;
+                uint32_t sfb1 = sfbp >> 8u;
+                const uint4 w = b[u][i];
+                uint32_t s0 = lo ? w.z : w.x;
+                uint32_t s1 = lo ? w.w : w.y;
+                uint32_t r0 = __shfl_xor_sync(0xFFFFFFFFu, s0, 2);
+                uint32_t r1 = __shfl_xor_sync(0xFFFFFFFFu, s1, 2);
+                mma_mxfp8_m16n8k32(c[i], a0_0.x, a1_0.x, a0_0.y, a1_0.y,
+                                   lo ? w.x : r0, lo ? w.y : r1, sfa0, sfb0);
+                mma_mxfp8_m16n8k32(c[i], a0_1.x, a1_1.x, a0_1.y, a1_1.y,
+                                   lo ? r0 : w.z, lo ? r1 : w.w, sfa1, sfb1);
+            }
+        }
+    };
+
+    if (p0 < p1) {
+        load_w(ba, p0);
+        uint32_t p = p0;
+        for (; p + KU < p1; p += 2u * KU) {
+            load_w(bb, p + KU);
+            compute(ba, p);
+            if (p + 2u * KU < p1) load_w(ba, p + 2u * KU);
+            compute(bb, p + KU);
+        }
+        if (p < p1) compute(ba, p);
+    }
+
+#pragma unroll
+    for (int i = 0; i < MT; i++) {
+        uint32_t col_base = wi_n * 8u * MT + i * 8u + 2u * t;
+        if (live0) {
+            sm_red[wi_k][g][col_base]           = c[i][0];
+            sm_red[wi_k][g][col_base + 1u]      = c[i][1];
+        }
+        if (live1) {
+            sm_red[wi_k][g + 8u][col_base]      = c[i][2];
+            sm_red[wi_k][g + 8u][col_base + 1u] = c[i][3];
+        }
+    }
+
+    // Dynamic bank resolution + race-free prior NIC DMA send-credit check before writing decode_send
+    if (threadIdx.x == 0u) {
+        uint32_t ok = 1u;
+        __nv_bfloat16* dst_p = nullptr;
+        const bool span_bad = (out_row_stride_bf16 < N) ||
+                              (out_row_stride_bf16 > (COMM_V5_DECODE_SLOT_BYTES / 2u)) ||
+                              (2ull * (uint64_t(M - 1u) * uint64_t(out_row_stride_bf16) + uint64_t(N)) >
+                               uint64_t(COMM_V5_DECODE_SLOT_BYTES));
+        if (span_bad) {
+            if (blockIdx.x == 0u) kimi_comm_v5::set_gpu_err(comm_mem, COMM_V5_ERR_GPU_OVERFLOW);
+            ok = 0u;
+        } else if (comm_slot >= COMM_V5_DECODE_SLOTS || kimi_comm_v5::check_fault_fast(comm_mem)) {
+            ok = 0u;
+        } else {
+            const uint64_t next_seq  = *kimi_comm_v5::ptr_decode_slot_seq(comm_mem, comm_slot) + 1ull;
+            const uint32_t gslot     = kimi_comm_v5::decode_gslot(comm_slot, next_seq);
+            const uint32_t prev_flag = *kimi_comm_v5::ptr_slot_has_sent(comm_mem, gslot);
+            if (prev_flag != 0u) {
+                const uint64_t prev_seq = *kimi_comm_v5::ptr_slot_last_seq(comm_mem, gslot);
+                const bool check_rail1  = (comm_mem.active_rails > 1u) &&
+                                          (prev_flag != kimi_comm_v5::COMM_V5_SENT_RAIL0_ONLY);
+                const uint64_t t0       = (comm_mem.timeout_ns != 0ull) ? kimi_comm_v5::globaltimer_ns() : 0ull;
+                uint32_t spin           = 0u;
+                for (;;) {
+                    if (spin != 0u && (spin & 63u) == 0u && kimi_comm_v5::check_fault_fast(comm_mem)) {
+                        ok = 0u;
+                        break;
+                    }
+                    const bool r0_ok = (kimi_comm_v5::ld_vol_global_u64(&comm_mem.ctl->slot_send_done[0][gslot]) == prev_seq);
+                    const bool r1_ok = (!check_rail1) ||
+                                       (kimi_comm_v5::ld_vol_global_u64(&comm_mem.ctl->slot_send_done[1][gslot]) == prev_seq);
+                    if (r0_ok && r1_ok) {
+                        const bool a0_ok = (kimi_comm_v5::ld_acq_sys_u64(&comm_mem.ctl->slot_send_done[0][gslot]) == prev_seq);
+                        const bool a1_ok = (!check_rail1) ||
+                                           (kimi_comm_v5::ld_acq_sys_u64(&comm_mem.ctl->slot_send_done[1][gslot]) == prev_seq);
+                        if (a0_ok && a1_ok) break;
+                    }
+                    if (++spin >= 256u) {
+                        if (comm_mem.timeout_ns != 0ull && (kimi_comm_v5::globaltimer_ns() - t0) > comm_mem.timeout_ns) {
+                            kimi_comm_v5::set_gpu_err(comm_mem, COMM_V5_ERR_GPU_TIMEOUT);
+                            ok = 0u;
+                            break;
+                        }
+                        kimi_comm_v5::sleep_adaptive(spin, 64u);
+                    }
+                }
+            }
+            if (ok != 0u) {
+                dst_p = reinterpret_cast<__nv_bfloat16*>(
+                    kimi_comm_v5::decode_send_ptr(comm_mem, comm_slot, next_seq));
+            }
+        }
+        sm_stage_dst = dst_p;
+        sm_stage_ok  = ok;
+    }
+    __syncthreads();
+    if (sm_stage_ok == 0u) return;
+
+    __nv_bfloat16* dst = sm_stage_dst;
+    constexpr uint32_t V8_PER_ROW = ROWS_CTA >> 3u;
+    const bool vec16_ok = (((reinterpret_cast<uintptr_t>(dst) & 15u) == 0u) &&
+                           ((out_row_stride_bf16 & 7u) == 0u) &&
+                           ((n_cta & 7u) == 0u) &&
+                           ((N & 7u) == 0u));
+    if (vec16_ok) {
+        const uint32_t total_v8 = M * V8_PER_ROW;
+        for (uint32_t idx = threadIdx.x; idx < total_v8; idx += blockDim.x) {
+            uint32_t r   = idx / V8_PER_ROW;
+            uint32_t g8  = idx - r * V8_PER_ROW;
+            uint32_t lc  = g8 * 8u;
+            uint32_t col = n_cta + lc;
+            if (col + 7u < N) {
+                float4 s0 = *reinterpret_cast<const float4*>(&sm_red[0][r][lc]);
+                float4 s1 = *reinterpret_cast<const float4*>(&sm_red[0][r][lc + 4u]);
+#pragma unroll
+                for (int k = 1; k < WK; k++) {
+                    float4 a0 = *reinterpret_cast<const float4*>(&sm_red[k][r][lc]);
+                    float4 a1 = *reinterpret_cast<const float4*>(&sm_red[k][r][lc + 4u]);
+                    s0.x += a0.x; s0.y += a0.y; s0.z += a0.z; s0.w += a0.w;
+                    s1.x += a1.x; s1.y += a1.y; s1.z += a1.z; s1.w += a1.w;
+                }
+                uint4 out4;
+                out4.x = f32x2_to_bf16x2(s0.x, s0.y);
+                out4.y = f32x2_to_bf16x2(s0.z, s0.w);
+                out4.z = f32x2_to_bf16x2(s1.x, s1.y);
+                out4.w = f32x2_to_bf16x2(s1.z, s1.w);
+                *reinterpret_cast<uint4*>(dst + uint64_t(r) * out_row_stride_bf16 + col) = out4;
+            }
+        }
+    } else {
+        uint32_t total_out = M * ROWS_CTA;
+        for (uint32_t idx = threadIdx.x; idx < total_out; idx += blockDim.x) {
+            uint32_t r   = idx / ROWS_CTA;
+            uint32_t lc  = idx - r * ROWS_CTA;
+            uint32_t col = n_cta + lc;
+            if (col < N) {
+                float sum = sm_red[0][r][lc];
+#pragma unroll
+                for (int k = 1; k < WK; k++) sum += sm_red[k][r][lc];
+                dst[uint64_t(r) * out_row_stride_bf16 + col] = __float2bfloat16_rn(sum);
+            }
+        }
+    }
+}
+
+void launch_mxfp8_gemv_direct_stage(
+    const uint8_t* xq,
+    const uint8_t* xs,
+    const uint8_t* w_tiled,
+    const uint8_t* ws,
+    uint32_t N,
+    uint32_t K,
+    uint32_t out_row_stride_bf16,
+    const ::CommV5DevMem* comm_mem,
+    uint32_t comm_slot,
+    const KimiStepState* d_state,
+    uint32_t explicit_m,
+    cudaStream_t stream)
+{
+    if (!comm_mem || !comm_mem->ctl || N == 0u || K < 64u) return;
+    const uint64_t check_m = (explicit_m > 0u && explicit_m < KIMI_MAX_DECODE_M)
+        ? uint64_t(explicit_m) : uint64_t(KIMI_MAX_DECODE_M);
+    if (out_row_stride_bf16 < N ||
+        out_row_stride_bf16 > (COMM_V5_DECODE_SLOT_BYTES / 2u) ||
+        2ull * ((check_m - 1ull) * uint64_t(out_row_stride_bf16) + uint64_t(N)) >
+            uint64_t(COMM_V5_DECODE_SLOT_BYTES)) {
+        kimi_comm_v5::host_record_err(comm_mem, COMM_V5_ERR_GPU_OVERFLOW);
+        return;
+    }
+    if (K <= 128u) {
+        constexpr uint32_t ROWS_CTA = 4u * 8u * 1u;
+        uint32_t grid = (N + ROWS_CTA - 1u) / ROWS_CTA;
+        kimi_mxfp8_gemv_direct_stage_kernel<1, 4, 2, 1, 2><<<grid, 256, 0, stream>>>(
+            xq, xs, w_tiled, ws, N, K, out_row_stride_bf16, *comm_mem, comm_slot, d_state, explicit_m);
+    } else if (N <= 1536u && K >= 2048u) {
+        constexpr uint32_t ROWS_CTA = 1u * 8u * 1u;
+        uint32_t grid = (N + ROWS_CTA - 1u) / ROWS_CTA;
+        kimi_mxfp8_gemv_direct_stage_kernel<1, 1, 4, 2, 4><<<grid, 128, 0, stream>>>(
+            xq, xs, w_tiled, ws, N, K, out_row_stride_bf16, *comm_mem, comm_slot, d_state, explicit_m);
+    } else {
+        constexpr uint32_t ROWS_CTA = 2u * 8u * 1u;
+        uint32_t grid = (N + ROWS_CTA - 1u) / ROWS_CTA;
+        kimi_mxfp8_gemv_direct_stage_kernel<1, 2, 4, 4, 2><<<grid, 256, 0, stream>>>(
+            xq, xs, w_tiled, ws, N, K, out_row_stride_bf16, *comm_mem, comm_slot, d_state, explicit_m);
+    }
+}
+
+// ============================================================================
+// 2c. Fused BF16->MXFP8 Prologue + K=128 MXFP8 GEMV (KDA w_fb, M=1..16, OCC=4)
+//     +2,112 B SMEM (sm_xq[16][128] + sm_xs[16][4]), 0 B spills, 0-ULP bit-exact!
+// ============================================================================
+__global__ __launch_bounds__(256, 4)
+void kimi_mxfp8_gemv_bf16_in_k128_kernel(
+    const __nv_bfloat16* __restrict__ x_bf16,
+    const uint8_t* __restrict__ W,
+    const uint8_t* __restrict__ S,
+    __nv_bfloat16* __restrict__ Y,
+    uint32_t N,
+    const KimiStepState* __restrict__ d_state,
+    uint32_t explicit_m)
+{
+    constexpr uint32_t K        = 128u;
+    constexpr uint32_t KB       = 4u;
+    constexpr uint32_t WN       = 4u;
+    constexpr uint32_t WK       = 2u;
+    constexpr uint32_t ROWS_CTA = WN * 8u;  // 32
+
+    uint32_t M = d_state ? d_state->active_rows : explicit_m;
+    if (M == 0u) return;
+    if (M > KIMI_MAX_DECODE_M) M = KIMI_MAX_DECODE_M;
+
+    uint32_t n_cta = blockIdx.x * ROWS_CTA;
+    if (n_cta >= N) return;
+
+    __shared__ alignas(16) uint8_t sm_xq[16][128];         // 2,048 B
+    __shared__ alignas(4)  uint8_t sm_xs[16][4];           // 64 B
+    __shared__ alignas(16) float   sm_red[WK][16][ROWS_CTA + 4]; // 4,608 B
+
+    const uint32_t warp = threadIdx.x >> 5u;
+    const uint32_t lane = threadIdx.x & 31u;
+
+    // Prologue: quantize L2-hot x_bf16[0..M-1, 0..127] into SMEM (0-ULP identical to kimi_act_quant_kernel)
+    const uint32_t total_blks = M * KB;
+    for (uint32_t blk_id = warp; blk_id < total_blks; blk_id += 8u) {
+        uint32_t r  = blk_id >> 2u;
+        uint32_t kb = blk_id & 3u;
+        uint32_t c  = kb * 32u + lane;
+        float v     = __bfloat162float(x_bf16[uint64_t(r) * K + c]);
+        float amax  = warp_max_f32(fabsf(v));
+        uint32_t sb = act_scale_ue8m0(amax);
+        sm_xq[r][c] = quant_e4m3_byte(v, sb);
+        if (lane == 0u) sm_xs[r][kb] = static_cast<uint8_t>(sb);
+    }
+    __syncthreads();
+
+    const uint32_t g    = lane >> 2u;
+    const uint32_t t    = lane & 3u;
+    const uint32_t wi_n = warp % WN;
+    const uint32_t wi_k = warp / WN;  // 0 or 1 -> p = wi_k (since P = K/64 = 2)
+
+    const uint32_t n0  = n_cta + wi_n * 8u;
+    const uint32_t nr  = (n0 < N) ? n0 : 0u;
+    const uint64_t pol = l2_evict_first_policy();
+
+    const uint8_t* wrow = W + uint64_t(nr >> 3u) * (uint64_t(K) * 8u) + g * 64u + t * 16u;
+    const uint8_t* srow = S + uint64_t(min(nr + g, N - 1u)) * KB;
+
+    const uint32_t off = 16u * (t & 1u) + 8u * (t >> 1u);
+    const bool live0   = (g < M);
+    const bool live1   = (g + 8u < M);
+    const bool odd     = (lane & 1u) != 0u;
+    const bool lo      = (t < 2u);
+    const bool slive   = odd ? live1 : live0;
+
+    const uint32_t kb0 = 2u * wi_k;
+    const uint32_t kb1 = kb0 + 1u;
+
+    const uint4 w      = ld_evict_v4(wrow + uint64_t(wi_k) * 512u, pol);
+    const uint32_t sfbp = uint32_t(__ldg(reinterpret_cast<const uint16_t*>(srow + kb0)));
+    const uint32_t sfb0 = sfbp & 0xFFu;
+    const uint32_t sfb1 = sfbp >> 8u;
+
+    const uint32_t r0_idx = live0 ? g : 0u;
+    const uint32_t r1_idx = live1 ? (g + 8u) : 0u;
+    const uint32_t sr_idx = odd ? r1_idx : r0_idx;
+
+    const uint2 a0_0 = live0 ? *reinterpret_cast<const uint2*>(&sm_xq[r0_idx][kb0 * 32u + off]) : make_uint2(0u, 0u);
+    const uint2 a0_1 = live0 ? *reinterpret_cast<const uint2*>(&sm_xq[r0_idx][kb1 * 32u + off]) : make_uint2(0u, 0u);
+    const uint2 a1_0 = live1 ? *reinterpret_cast<const uint2*>(&sm_xq[r1_idx][kb0 * 32u + off]) : make_uint2(0u, 0u);
+    const uint2 a1_1 = live1 ? *reinterpret_cast<const uint2*>(&sm_xq[r1_idx][kb1 * 32u + off]) : make_uint2(0u, 0u);
+    const uint32_t sfap = slive ? uint32_t(*reinterpret_cast<const uint16_t*>(&sm_xs[sr_idx][kb0])) : 0x7F7Fu;
+    const uint32_t sfa0 = sfap & 0xFFu;
+    const uint32_t sfa1 = sfap >> 8u;
+
+    const uint32_t s0 = lo ? w.z : w.x;
+    const uint32_t s1 = lo ? w.w : w.y;
+    const uint32_t r0 = __shfl_xor_sync(0xFFFFFFFFu, s0, 2);
+    const uint32_t r1 = __shfl_xor_sync(0xFFFFFFFFu, s1, 2);
+
+    float c[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    mma_mxfp8_m16n8k32(c, a0_0.x, a1_0.x, a0_0.y, a1_0.y,
+                       lo ? w.x : r0, lo ? w.y : r1, sfa0, sfb0);
+    mma_mxfp8_m16n8k32(c, a0_1.x, a1_1.x, a0_1.y, a1_1.y,
+                       lo ? r0 : w.z, lo ? r1 : w.w, sfa1, sfb1);
+
+    const uint32_t col_base = wi_n * 8u + 2u * t;
+    if (live0) {
+        sm_red[wi_k][g][col_base]           = c[0];
+        sm_red[wi_k][g][col_base + 1u]      = c[1];
+    }
+    if (live1) {
+        sm_red[wi_k][g + 8u][col_base]      = c[2];
+        sm_red[wi_k][g + 8u][col_base + 1u] = c[3];
+    }
+    __syncthreads();
+
+    const uint32_t total_out = M * ROWS_CTA;
+    for (uint32_t idx = threadIdx.x; idx < total_out; idx += blockDim.x) {
+        uint32_t r   = idx / ROWS_CTA;
+        uint32_t lc  = idx - r * ROWS_CTA;
+        uint32_t col = n_cta + lc;
+        if (col < N) {
+            float sum = sm_red[0][r][lc] + sm_red[1][r][lc];
+            Y[uint64_t(r) * N + col] = __float2bfloat16_rn(sum);
+        }
+    }
+}
+
+void launch_mxfp8_gemv_bf16_in_k128(
+    const __nv_bfloat16* x_bf16,
+    const uint8_t* w_tiled,
+    const uint8_t* ws,
+    __nv_bfloat16* out,
+    uint32_t N,
+    const KimiStepState* d_state,
+    uint32_t explicit_m,
+    cudaStream_t stream)
+{
+    if (!x_bf16 || !w_tiled || !ws || !out || N == 0u) return;
+    constexpr uint32_t ROWS_CTA = 32u;
+    uint32_t grid = (N + ROWS_CTA - 1u) / ROWS_CTA;
+    kimi_mxfp8_gemv_bf16_in_k128_kernel<<<grid, 256, 0, stream>>>(
+        x_bf16, w_tiled, ws, out, N, d_state, explicit_m);
 }
 
 // ============================================================================

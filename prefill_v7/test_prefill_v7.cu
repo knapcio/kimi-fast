@@ -342,6 +342,128 @@ static bool test_dense_mxfp8_v7(const kimi::LoadedLayer& l1, const kimi::LoadedL
             wv7_e.free();
         }
     }
+
+    // 1c. Multi-Segment Swizzled Repacked MXFP8 GEMM (0-ULP Bit-Exact vs Standalone + Timing!)
+    {
+        struct MultiGroupDesc {
+            const char* name;
+            uint32_t K;
+            uint32_t num_segs;
+            const uint8_t* w[kimi_v7::MXFP8_MULTI_MAX_SEGS];
+            const uint8_t* s[kimi_v7::MXFP8_MULTI_MAX_SEGS];
+            uint32_t N[kimi_v7::MXFP8_MULTI_MAX_SEGS];
+        };
+        const size_t qkv_ws = 2048ull * 7168ull;
+        const size_t qkv_ss = (2048ull * 7168ull) >> 5u;
+        MultiGroupDesc groups[3] = {
+            {"MLA-Grp1 (5 segs: 1536+576+2048+128+32)", 7168u, 5u,
+             {l3.w_qa, l3.w_kva, l3.w_g, l3.w_idx_wk, l3.w_idx_w, nullptr},
+             {l3.s_qa, l3.s_kva, l3.s_g, l3.s_idx_wk, l3.s_idx_w, nullptr},
+             {1536u, 576u, 2048u, 128u, 32u, 0u}},
+            {"MLA-Grp2 (2 segs: 3072+4096)", 1536u, 2u,
+             {l3.w_qb, l3.w_idx_wq, nullptr, nullptr, nullptr, nullptr},
+             {l3.s_qb, l3.s_idx_wq, nullptr, nullptr, nullptr, nullptr},
+             {3072u, 4096u, 0u, 0u, 0u, 0u}},
+            {"KDA-Grp  (6 segs: 4x2048+128+16)", 7168u, 6u,
+             {l1.w_qkvg + 0ull * qkv_ws, l1.w_qkvg + 1ull * qkv_ws, l1.w_qkvg + 2ull * qkv_ws,
+              l1.w_qkvg + 3ull * qkv_ws, l1.w_fa, l1.w_b},
+             {l1.s_qkvg + 0ull * qkv_ss, l1.s_qkvg + 1ull * qkv_ss, l1.s_qkvg + 2ull * qkv_ss,
+              l1.s_qkvg + 3ull * qkv_ss, l1.s_fa, l1.s_b},
+             {2048u, 2048u, 2048u, 2048u, 128u, 16u}},
+        };
+
+        const uint32_t multi_ms[4] = {131u, 513u, 2048u, 4096u};
+        for (const auto& g : groups) {
+            bool all_present = true;
+            for (uint32_t si = 0u; si < g.num_segs; si++) {
+                if (!g.w[si] || !g.s[si]) { all_present = false; break; }
+            }
+            if (!all_present) continue;
+
+            // Allocate standalone repacked weights & batched multi-repacked weights (verify both!)
+            kimi_v7::Mxfp8WeightV7 w_ref[kimi_v7::MXFP8_MULTI_MAX_SEGS];
+            kimi_v7::Mxfp8WeightV7 w_mul[kimi_v7::MXFP8_MULTI_MAX_SEGS];
+            kimi_v7::Mxfp8RepackSeg rep_segs[kimi_v7::MXFP8_MULTI_MAX_SEGS];
+            for (uint32_t si = 0u; si < g.num_segs; si++) {
+                CHECK_CUDA(w_ref[si].alloc(g.N[si], g.K) ? cudaSuccess : cudaErrorUnknown);
+                CHECK_CUDA(w_mul[si].alloc(g.N[si], g.K) ? cudaSuccess : cudaErrorUnknown);
+                CHECK_CUDA(kimi_v7::launch_repack_mxfp8_v7(g.w[si], g.s[si], w_ref[si], stream) ? cudaSuccess : cudaErrorUnknown);
+                rep_segs[si] = {g.w[si], g.s[si], w_mul[si].d_w, w_mul[si].d_s, g.N[si]};
+            }
+            bool ok_rep_m = kimi_v7::launch_repack_mxfp8_multi_v7(rep_segs, g.num_segs, g.K, stream);
+            CHECK_CUDA(cudaStreamSynchronize(stream));
+            if (!ok_rep_m) {
+                fprintf(stderr, "  [FAIL] launch_repack_mxfp8_multi_v7 failed for %s!\n", g.name);
+                ok = false;
+            }
+
+            for (uint32_t M : multi_ms) {
+                std::vector<__nv_bfloat16> h_x(size_t(M) * g.K);
+                fill_rand_bf16(h_x, 1601u + M + g.K + g.num_segs, 0.5f);
+                __nv_bfloat16* d_x = nullptr;
+                uint8_t *d_xq = nullptr, *d_xs = nullptr;
+                CHECK_CUDA(cudaMalloc(&d_x,  size_t(M) * g.K * 2u));
+                CHECK_CUDA(cudaMalloc(&d_xq, size_t(M) * g.K));
+                CHECK_CUDA(cudaMalloc(&d_xs, size_t(M) * (g.K / 32u)));
+                CHECK_CUDA(cudaMemcpy(d_x, h_x.data(), size_t(M) * g.K * 2u, cudaMemcpyHostToDevice));
+                kimi::launch_act_quant_bf16_to_mxfp8(d_x, d_xq, d_xs, M, g.K, nullptr, stream);
+
+                __nv_bfloat16* d_ref[kimi_v7::MXFP8_MULTI_MAX_SEGS] = {};
+                __nv_bfloat16* d_got[kimi_v7::MXFP8_MULTI_MAX_SEGS] = {};
+                kimi_v7::Mxfp8MultiSeg msegs[kimi_v7::MXFP8_MULTI_MAX_SEGS];
+                for (uint32_t si = 0u; si < g.num_segs; si++) {
+                    CHECK_CUDA(cudaMalloc(&d_ref[si], size_t(M) * g.N[si] * 2u));
+                    CHECK_CUDA(cudaMalloc(&d_got[si], size_t(M) * g.N[si] * 2u));
+                    CHECK_CUDA(cudaMemsetAsync(d_got[si], 0xA5, size_t(M) * g.N[si] * 2u, stream));
+                    msegs[si] = {w_mul[si].d_w, w_mul[si].d_s, d_got[si], g.N[si]};
+                }
+
+                bool ok_std = true;
+                for (uint32_t si = 0u; si < g.num_segs; si++) {
+                    ok_std = ok_std && kimi_v7::launch_dense_mxfp8_prefill_v7(d_xq, d_xs, w_ref[si], d_ref[si], M, stream);
+                }
+                bool ok_mul = kimi_v7::launch_dense_mxfp8_multi_v7(d_xq, d_xs, msegs, g.num_segs, M, g.K, stream);
+                CHECK_CUDA(cudaStreamSynchronize(stream));
+
+                uint64_t total_bd = 0ull;
+                for (uint32_t si = 0u; si < g.num_segs; si++) {
+                    std::vector<__nv_bfloat16> hr(size_t(M) * g.N[si]), hg(size_t(M) * g.N[si]);
+                    CHECK_CUDA(cudaMemcpy(hr.data(), d_ref[si], hr.size() * 2u, cudaMemcpyDeviceToHost));
+                    CHECK_CUDA(cudaMemcpy(hg.data(), d_got[si], hg.size() * 2u, cudaMemcpyDeviceToHost));
+                    for (size_t i = 0; i < hr.size(); i++) {
+                        if (memcmp(&hr[i], &hg[i], 2) != 0) total_bd++;
+                    }
+                }
+
+                if (M >= 2048u) {
+                    float ms_std = bench_ms(stream, 3, 10, [&]() {
+                        for (uint32_t si = 0u; si < g.num_segs; si++) {
+                            kimi_v7::launch_dense_mxfp8_prefill_v7(d_xq, d_xs, w_ref[si], d_ref[si], M, stream);
+                        }
+                    });
+                    float ms_mul = bench_ms(stream, 3, 10, [&]() {
+                        kimi_v7::launch_dense_mxfp8_multi_v7(d_xq, d_xs, msegs, g.num_segs, M, g.K, stream);
+                    });
+                    printf("  [Multi-GEMM %-38s M=%4u] ok=(%d,%d) bitdiff=%llu | std=%.3f ms vs multi=%.3f ms (%.2fx)\n",
+                           g.name, M, ok_std ? 1 : 0, ok_mul ? 1 : 0, (unsigned long long)total_bd,
+                           ms_std, ms_mul, ms_std / ms_mul);
+                } else {
+                    printf("  [Multi-GEMM %-38s M=%4u] ok=(%d,%d) bitdiff=%llu (EXACT 0!)\n",
+                           g.name, M, ok_std ? 1 : 0, ok_mul ? 1 : 0, (unsigned long long)total_bd);
+                }
+
+                if (!ok_std || !ok_mul || total_bd != 0ull) {
+                    fprintf(stderr, "  [FAIL] Multi-GEMM %s M=%u bitdiff=%llu!\n",
+                            g.name, M, (unsigned long long)total_bd);
+                    ok = false;
+                }
+                for (uint32_t si = 0u; si < g.num_segs; si++) { cudaFree(d_ref[si]); cudaFree(d_got[si]); }
+                cudaFree(d_x); cudaFree(d_xq); cudaFree(d_xs);
+            }
+
+            for (uint32_t si = 0u; si < g.num_segs; si++) { w_ref[si].free(); w_mul[si].free(); }
+        }
+    }
     return ok;
 }
 

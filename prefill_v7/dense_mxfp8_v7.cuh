@@ -77,6 +77,45 @@ bool launch_dense_mxfp8_prefill_v7(
     uint32_t M,
     cudaStream_t stream = nullptr);
 
+// ============================================================================
+// Multi-Segment Swizzled Repacked MXFP8 Prefill GEMM (up to 6 segments, 1 launch!)
+// Keeps shared A-tiles (xq/xs) L2-pinned across all segments with 0-ULP bit-exact parity!
+// ============================================================================
+static constexpr uint32_t MXFP8_MULTI_MAX_SEGS = 6u;
+
+struct Mxfp8RepackSeg {
+    const uint8_t* w_l1  = nullptr;  // L1-tiled [N/8][K/64][8][64] E4M3
+    const uint8_t* ws_rm = nullptr;  // Row-major [N][K/32] UE8M0
+    uint2*         d_w   = nullptr;  // Output repacked w_v7 (N*K bytes, 16-byte aligned)
+    uint16_t*      d_s   = nullptr;  // Output repacked ws_v7 (N*K/32 bytes, 16-byte aligned)
+    uint32_t       N     = 0u;       // Segment output cols (N > 0, N % 8 == 0)
+};
+
+struct Mxfp8MultiSeg {
+    const uint2*    d_w  = nullptr;  // Repacked w_v7
+    const uint16_t* d_s  = nullptr;  // Repacked ws_v7
+    __nv_bfloat16*  out  = nullptr;  // [M, N] BF16 output (4-byte aligned)
+    uint32_t        N    = 0u;       // Segment output cols (N > 0, N % 8 == 0)
+};
+
+// Batched exact lossless GPU repack of 1..MXFP8_MULTI_MAX_SEGS matrices (same K % 64 == 0) in 1 launch
+bool launch_repack_mxfp8_multi_v7(
+    const Mxfp8RepackSeg* segs,
+    uint32_t num_segs,
+    uint32_t K,
+    cudaStream_t stream = nullptr);
+
+// Multi-segment swizzled 3-stage cp.async repacked MXFP8 GEMM (auto-dispatches 128x256 or 128x128)
+// 0-ULP bit-exact vs standalone launch_dense_mxfp8_prefill_v7 for all M >= 1, N % 8 == 0, K % 64 == 0!
+bool launch_dense_mxfp8_multi_v7(
+    const uint8_t* xq,
+    const uint8_t* xs,
+    const Mxfp8MultiSeg* segs,
+    uint32_t num_segs,
+    uint32_t M,
+    uint32_t K,
+    cudaStream_t stream = nullptr);
+
 // Zero-Duplicate L1-Direct 3-stage cp.async XOR-swizzled MXFP8 Prefill GEMM!
 // Reads EXISTING L1-tiled w_l1[N/8][K/64][8][64] & row-major ws_rm[N][K/32] directly
 // (ZERO extra weight RAM — 0 B duplication, 0-bitdiff parity vs repacked & baseline!).

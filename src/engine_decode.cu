@@ -42,6 +42,27 @@ static bool decode_ar_bf16_residual_enabled() {
     return cached;
 }
 
+static bool decode_ar_routed_fuse_enabled() {
+    static const bool cached = []() -> bool {
+        return engine_env_flag("KIMI_COMM_V5_AR_F32_ROUTED_FUSE", true);
+    }();
+    return cached;
+}
+
+static bool decode_direct_stage_enabled() {
+    static const bool cached = []() -> bool {
+        return engine_env_flag("KIMI_FAST_DEC_DIRECT_STAGE", false);
+    }();
+    return cached;
+}
+
+static bool decode_kda_fb_bf16_fuse_enabled() {
+    static const bool cached = []() -> bool {
+        return engine_env_flag("KIMI_FAST_KDA_FB_BF16_FUSE", false);
+    }();
+    return cached;
+}
+
 static constexpr uint32_t KIMI_SH_K2_PREFETCH_BYTES = 3u * 8u * 56u * 4096u; // 5,505,024 B (gate+up+down)
 
 __global__ void extract_gumbel_f64_ids_kernel(
@@ -76,10 +97,13 @@ void KimiEngine::record_pass(cudaStream_t st, uint32_t max_m, uint32_t max_group
     }
     { cudaEvent_t e_nxt = mk(st); ad(e_cur, e_nxt, ProfileAcc::B_EMBED); e_cur = e_nxt; }
 
-    const uint32_t pf_cap  = decode_l2_prefetch_cap_bytes();
-    const bool opt_sh_ov   = decode_sh_overlap_enabled();
-    const bool opt_ar_res  = decode_ar_bf16_residual_enabled();
-    const bool opt_tap_ov  = dspark_tap_overlap_active_for_pass(with_head);
+    const uint32_t pf_cap          = decode_l2_prefetch_cap_bytes();
+    const bool opt_sh_ov           = decode_sh_overlap_enabled();
+    const bool opt_ar_res          = decode_ar_bf16_residual_enabled();
+    const bool opt_ar_routed_fuse  = decode_ar_routed_fuse_enabled();
+    const bool opt_dec_direct_stage = decode_direct_stage_enabled();
+    const bool opt_kda_fb_bf16_fuse = decode_kda_fb_bf16_fuse_enabled();
+    const bool opt_tap_ov          = dspark_tap_overlap_active_for_pass(with_head);
     const bool fc_sharded  = (opt_tap_ov && opt_dspark_shard_fc && rdma_enabled &&
                               cfg.world_size == 6u && comm_mem.loopback_mode == 0u);
     const uint32_t fc_off  = fc_sharded ? ((cfg.rank < 2u) ? (cfg.rank * 1216u) : (2432u + (cfg.rank - 2u) * 1184u)) : 0u;
@@ -137,9 +161,13 @@ void KimiEngine::record_pass(cudaStream_t st, uint32_t max_m, uint32_t max_group
                 {L.w_b,                            L.s_b,                            b_out,                   16u},
             };
             launch_mxfp8_gemv_multi(norm_fp8, norm_sc, segs, 6u, KIMI_HIDDEN, d_state, max_m, nullptr, st);
-            launch_act_quant_bf16_to_mxfp8(fa_out, fa_fp8, fa_sc, max_m, 128u, d_state, st);
-            Fp8Seg fb_seg = {L.w_fb, L.s_fb, fb_out, 2048u};
-            launch_mxfp8_gemv_multi(fa_fp8, fa_sc, &fb_seg, 1u, 128u, d_state, max_m, nullptr, st);
+            if (opt_kda_fb_bf16_fuse) {
+                launch_mxfp8_gemv_bf16_in_k128(fa_out, L.w_fb, L.s_fb, fb_out, 2048u, d_state, max_m, st);
+            } else {
+                launch_act_quant_bf16_to_mxfp8(fa_out, fa_fp8, fa_sc, max_m, 128u, d_state, st);
+                Fp8Seg fb_seg = {L.w_fb, L.s_fb, fb_out, 2048u};
+                launch_mxfp8_gemv_multi(fa_fp8, fa_sc, &fb_seg, 1u, 128u, d_state, max_m, nullptr, st);
+            }
             { cudaEvent_t e_nxt = mk(st); ad(e_cur, e_nxt, ProfileAcc::B_KDA_DENSE); e_cur = e_nxt; }
 
             __nv_bfloat16* ch = conv_hist[kda_idx];
@@ -203,8 +231,14 @@ void KimiEngine::record_pass(cudaStream_t st, uint32_t max_m, uint32_t max_group
         }
 
         // o_proj [7168, 2048] + fused 1-kernel comm_v5 AllReduce + interruptible L2 weight prefetch
-        Fp8Seg oseg = {L.w_o, L.s_o, proj_out, KIMI_HIDDEN};
-        launch_mxfp8_gemv_multi(attn_fp8, attn_sc, &oseg, 1u, 2048u, d_state, max_m, nullptr, st);
+        const bool use_direct_o = (opt_dec_direct_stage && rdma_enabled);
+        if (use_direct_o) {
+            launch_mxfp8_gemv_direct_stage(attn_fp8, attn_sc, L.w_o, L.s_o, KIMI_HIDDEN, 2048u,
+                                           KIMI_HIDDEN, &comm_mem, COMM_V5_SLOT_ATTN_AR, d_state, max_m, st);
+        } else {
+            Fp8Seg oseg = {L.w_o, L.s_o, proj_out, KIMI_HIDDEN};
+            launch_mxfp8_gemv_multi(attn_fp8, attn_sc, &oseg, 1u, 2048u, d_state, max_m, nullptr, st);
+        }
         { cudaEvent_t e_nxt = mk(st); ad(e_cur, e_nxt, ProfileAcc::B_O_PROJ); e_cur = e_nxt; }
         if (rdma_enabled) {
             const void* pf_next = L.is_dense_ffn
@@ -214,12 +248,13 @@ void KimiEngine::record_pass(cudaStream_t st, uint32_t max_m, uint32_t max_group
                 ? (5632u * KIMI_HIDDEN)
                 : ((L.down_count ? L.down_count : KIMI_ROUTED_HIDDEN) * KIMI_HIDDEN);
             const uint32_t pf_b = (pf_next && pf_cap > 0u) ? std::min<uint32_t>(pf_cap, pf_raw_b) : 0u;
+            const __nv_bfloat16* o_ar_in = use_direct_o ? nullptr : proj_out;
             if (opt_ar_res) {
-                kimi_comm_v5_ar_bf16_fused_add_residual(&comm_mem, proj_out, prefix_ptr, max_m * KIMI_HIDDEN,
+                kimi_comm_v5_ar_bf16_fused_add_residual(&comm_mem, o_ar_in, prefix_ptr, max_m * KIMI_HIDDEN,
                                                         KIMI_HIDDEN, d_state ? &d_state->active_rows : nullptr,
                                                         COMM_V5_SLOT_ATTN_AR, pf_b ? pf_next : nullptr, pf_b, st);
             } else {
-                kimi_comm_v5_ar_bf16_fused(&comm_mem, proj_out, ar_out, max_m * KIMI_HIDDEN,
+                kimi_comm_v5_ar_bf16_fused(&comm_mem, o_ar_in, ar_out, max_m * KIMI_HIDDEN,
                                            COMM_V5_SLOT_ATTN_AR, pf_b ? pf_next : nullptr, pf_b, st);
             }
         }
@@ -270,6 +305,10 @@ void KimiEngine::record_pass(cudaStream_t st, uint32_t max_m, uint32_t max_group
             // v8: Run router + down_proj + c_dr BEFORE forking shared_k2 so c_dr runs with ZERO SM contention!
             // (MoE takes 33.3 ms vs sh_side 7.2 ms -> shared_k2 stays 100% hidden inside MoE!)
             if (tp6_sharded_moe_dense) {
+                const uint32_t dp_top_k  = (dr_desc.top_k == 0u) ? COMM_V5_ROUTER_TOP_K : dr_desc.top_k;
+                const uint32_t dp_row_b  = ((L.down_count * 2u + 7u) & ~7u) + dp_top_k * uint32_t(sizeof(CommV5RouterCand));
+                const bool use_direct_dp = (opt_dec_direct_stage && rdma_enabled &&
+                                            L.down_count > 0u && ((dp_row_b & 1u) == 0u));
                 if (opt_rtr_overlap) {
                     cudaEventRecord(ev_split, st);
                     cudaStreamWaitEvent(stream_side, ev_split, 0);
@@ -277,21 +316,33 @@ void KimiEngine::record_pass(cudaStream_t st, uint32_t max_m, uint32_t max_group
                                                     L.router_offset, L.router_count,
                                                     router_local_cands, router_scr, d_state, max_m, stream_side);
                     cudaEventRecord(ev_join, stream_side);
-                    Fp8Seg dp_seg = {L.w_down_proj, L.s_down_proj, down_lat_local, L.down_count};
-                    launch_mxfp8_gemv_multi(norm_fp8, norm_sc, &dp_seg, 1u, KIMI_HIDDEN, d_state, max_m, nullptr, st);
+                    if (use_direct_dp) {
+                        launch_mxfp8_gemv_direct_stage(norm_fp8, norm_sc, L.w_down_proj, L.s_down_proj,
+                                                       L.down_count, KIMI_HIDDEN, dp_row_b >> 1u,
+                                                       &comm_mem, COMM_V5_SLOT_DOWN_ROUTER_AG, d_state, max_m, st);
+                    } else {
+                        Fp8Seg dp_seg = {L.w_down_proj, L.s_down_proj, down_lat_local, L.down_count};
+                        launch_mxfp8_gemv_multi(norm_fp8, norm_sc, &dp_seg, 1u, KIMI_HIDDEN, d_state, max_m, nullptr, st);
+                    }
                     cudaStreamWaitEvent(st, ev_join, 0);
                 } else {
                     launch_router_bf16_local_topk16(norm_bf16, L.w_router, L.router_bias,
                                                     L.router_offset, L.router_count,
                                                     router_local_cands, router_scr, d_state, max_m, st);
-                    Fp8Seg dp_seg = {L.w_down_proj, L.s_down_proj, down_lat_local, L.down_count};
-                    launch_mxfp8_gemv_multi(norm_fp8, norm_sc, &dp_seg, 1u, KIMI_HIDDEN, d_state, max_m, nullptr, st);
+                    if (use_direct_dp) {
+                        launch_mxfp8_gemv_direct_stage(norm_fp8, norm_sc, L.w_down_proj, L.s_down_proj,
+                                                       L.down_count, KIMI_HIDDEN, dp_row_b >> 1u,
+                                                       &comm_mem, COMM_V5_SLOT_DOWN_ROUTER_AG, d_state, max_m, st);
+                    } else {
+                        Fp8Seg dp_seg = {L.w_down_proj, L.s_down_proj, down_lat_local, L.down_count};
+                        launch_mxfp8_gemv_multi(norm_fp8, norm_sc, &dp_seg, 1u, KIMI_HIDDEN, d_state, max_m, nullptr, st);
+                    }
                 }
                 { cudaEvent_t e_nxt = mk(st); ad(e_cur, e_nxt, ProfileAcc::B_RTR_DOWN); e_cur = e_nxt; }
                 const uint32_t pf_sh_b = (L.shared_gate_k2 && pf_cap > 0u)
                     ? std::min<uint32_t>(pf_cap, KIMI_SH_K2_PREFETCH_BYTES) : 0u;
                 kimi_comm_v5_down_router_ag_fused_pf(
-                    &comm_mem, &dr_desc, down_lat_local,
+                    &comm_mem, &dr_desc, use_direct_dp ? nullptr : down_lat_local,
                     reinterpret_cast<const CommV5RouterCand*>(router_local_cands),
                     down_lat, nullptr, nullptr, topk_gates, topk_ids,
                     max_m, COMM_V5_SLOT_DOWN_ROUTER_AG,
@@ -310,6 +361,9 @@ void KimiEngine::record_pass(cudaStream_t st, uint32_t max_m, uint32_t max_group
             const bool use_sh_ov = (opt_sh_ov && tp6_sharded_moe_dense && rdma_enabled &&
                                     opt_decode_split_shared >= 0 && L.shared_gate_k2 != nullptr &&
                                     uint64_t(max_m) * KIMI_HIDDEN * 4ull <= COMM_V5_DECODE_SLOT_BYTES);
+            const bool use_ar_routed_fuse = (use_sh_ov && opt_ar_routed_fuse &&
+                                             L.moe_tp6_buf.ptr != nullptr && moe_partials != nullptr &&
+                                             max_m >= 1u && max_m <= 8u);
 
             // Fork Shared k2 AFTER c_dr so it overlaps 100% inside MoE (33.3 ms >> 7.2 ms) with ZERO c_dr preemption!
             cudaEventRecord(ev_split, st);
@@ -337,7 +391,7 @@ void KimiEngine::record_pass(cudaStream_t st, uint32_t max_m, uint32_t max_group
                 launch_moe_tp6_k1p5_down_quadob(
                     down_btab, static_cast<const uint8_t*>(L.moe_tp6_buf.ptr),
                     moe_groups, d_num_groups, max_groups, moe_accum, st,
-                    moe_partials, d_state, max_m, topk_ids);
+                    moe_partials, d_state, max_m, topk_ids, use_ar_routed_fuse);
             } else {
                 cudaMemsetAsync(moe_accum, 0, uint64_t(max_m) * KIMI_ROUTED_HIDDEN * 4ull, st);
             }
@@ -348,12 +402,21 @@ void KimiEngine::record_pass(cudaStream_t st, uint32_t max_m, uint32_t max_group
             const uint32_t pf_up_b     = (pf_up && pf_cap > 0u) ? std::min<uint32_t>(pf_cap, pf_up_raw_b) : 0u;
 
             if (use_sh_ov) {
-                // Routed-only 3584-col FP32 AllReduce (3x smaller payload, no pack_moe_shared_f32!)
-                kimi_comm_v5_ar_f32_plain_fused(
-                    &comm_mem, moe_accum, ms_pack_ar_f32, max_m * KIMI_ROUTED_HIDDEN,
-                    COMM_V5_SLOT_MOE_SHARED_AR, pf_up_b ? pf_up : nullptr, pf_up_b, st);
-                { cudaEvent_t e_nxt = mk(st); ad(e_cur, e_nxt, ProfileAcc::B_COMM_MS); e_cur = e_nxt; }
-                launch_routed_norm_quant(ms_pack_ar_f32, L.routed_norm, routed_fp8, routed_sc, d_state, max_m, st);
+                if (use_ar_routed_fuse) {
+                    // Fused topk16 partial reduce + 3584-col FP32 AllReduce + routed RMSNorm + MXFP8 quant!
+                    kimi_comm_v5_ar_f32_routed_norm_quant_fused(
+                        &comm_mem, moe_partials, topk_ids, L.routed_norm, routed_fp8, routed_sc,
+                        max_m, d_state ? &d_state->active_rows : nullptr,
+                        COMM_V5_SLOT_MOE_SHARED_AR, pf_up_b ? pf_up : nullptr, pf_up_b, st);
+                    { cudaEvent_t e_nxt = mk(st); ad(e_cur, e_nxt, ProfileAcc::B_COMM_MS); e_cur = e_nxt; }
+                } else {
+                    // Routed-only 3584-col FP32 AllReduce (3x smaller payload, no pack_moe_shared_f32!)
+                    kimi_comm_v5_ar_f32_plain_fused(
+                        &comm_mem, moe_accum, ms_pack_ar_f32, max_m * KIMI_ROUTED_HIDDEN,
+                        COMM_V5_SLOT_MOE_SHARED_AR, pf_up_b ? pf_up : nullptr, pf_up_b, st);
+                    { cudaEvent_t e_nxt = mk(st); ad(e_cur, e_nxt, ProfileAcc::B_COMM_MS); e_cur = e_nxt; }
+                    launch_routed_norm_quant(ms_pack_ar_f32, L.routed_norm, routed_fp8, routed_sc, d_state, max_m, st);
+                }
                 Fp8Seg up_seg = {L.w_up_proj, L.s_up_proj, up_local, L.up_count};
                 launch_mxfp8_gemv_multi(routed_fp8, routed_sc, &up_seg, 1u, KIMI_ROUTED_HIDDEN, d_state, max_m, nullptr, st);
                 { cudaEvent_t e_nxt = mk(st); ad(e_cur, e_nxt, ProfileAcc::B_UP_PROJ); e_cur = e_nxt; }
@@ -879,10 +942,13 @@ KimiFastStatus KimiEngine::run_dynamic_ctx_v6_pass(const KimiStepState& eff_stat
                             attn_bank[0], d_state, nullptr, M, st);
     }
 
-    const uint32_t pf_cap  = decode_l2_prefetch_cap_bytes();
-    const bool opt_sh_ov   = decode_sh_overlap_enabled();
-    const bool opt_ar_res  = decode_ar_bf16_residual_enabled();
-    const bool opt_tap_ov  = dspark_tap_overlap_active_for_pass(with_head);
+    const uint32_t pf_cap          = decode_l2_prefetch_cap_bytes();
+    const bool opt_sh_ov           = decode_sh_overlap_enabled();
+    const bool opt_ar_res          = decode_ar_bf16_residual_enabled();
+    const bool opt_ar_routed_fuse  = decode_ar_routed_fuse_enabled();
+    const bool opt_dec_direct_stage = decode_direct_stage_enabled();
+    const bool opt_kda_fb_bf16_fuse = decode_kda_fb_bf16_fuse_enabled();
+    const bool opt_tap_ov          = dspark_tap_overlap_active_for_pass(with_head);
     const bool fc_sharded  = (opt_tap_ov && opt_dspark_shard_fc && rdma_enabled &&
                               cfg.world_size == 6u && comm_mem.loopback_mode == 0u);
     const uint32_t fc_off  = fc_sharded ? ((cfg.rank < 2u) ? (cfg.rank * 1216u) : (2432u + (cfg.rank - 2u) * 1184u)) : 0u;
@@ -934,9 +1000,13 @@ KimiFastStatus KimiEngine::run_dynamic_ctx_v6_pass(const KimiStepState& eff_stat
                 {L.w_b,                            L.s_b,                            b_out,                   16u},
             };
             launch_mxfp8_gemv_multi(norm_fp8, norm_sc, segs, 6u, KIMI_HIDDEN, d_state, M, nullptr, st);
-            launch_act_quant_bf16_to_mxfp8(fa_out, fa_fp8, fa_sc, M, 128u, d_state, st);
-            Fp8Seg fb_seg = {L.w_fb, L.s_fb, fb_out, 2048u};
-            launch_mxfp8_gemv_multi(fa_fp8, fa_sc, &fb_seg, 1u, 128u, d_state, M, nullptr, st);
+            if (opt_kda_fb_bf16_fuse) {
+                launch_mxfp8_gemv_bf16_in_k128(fa_out, L.w_fb, L.s_fb, fb_out, 2048u, d_state, M, st);
+            } else {
+                launch_act_quant_bf16_to_mxfp8(fa_out, fa_fp8, fa_sc, M, 128u, d_state, st);
+                Fp8Seg fb_seg = {L.w_fb, L.s_fb, fb_out, 2048u};
+                launch_mxfp8_gemv_multi(fa_fp8, fa_sc, &fb_seg, 1u, 128u, d_state, M, nullptr, st);
+            }
 
             __nv_bfloat16* ch = conv_hist[kda_idx];
             launch_kda_tree_log_decode(
@@ -996,8 +1066,14 @@ KimiFastStatus KimiEngine::run_dynamic_ctx_v6_pass(const KimiStepState& eff_stat
             mla_idx++;
         }
 
-        Fp8Seg oseg = {L.w_o, L.s_o, proj_out, KIMI_HIDDEN};
-        launch_mxfp8_gemv_multi(attn_fp8, attn_sc, &oseg, 1u, 2048u, d_state, M, nullptr, st);
+        const bool use_direct_o = (opt_dec_direct_stage && rdma_enabled);
+        if (use_direct_o) {
+            launch_mxfp8_gemv_direct_stage(attn_fp8, attn_sc, L.w_o, L.s_o, KIMI_HIDDEN, 2048u,
+                                           KIMI_HIDDEN, &comm_mem, COMM_V5_SLOT_ATTN_AR, d_state, M, st);
+        } else {
+            Fp8Seg oseg = {L.w_o, L.s_o, proj_out, KIMI_HIDDEN};
+            launch_mxfp8_gemv_multi(attn_fp8, attn_sc, &oseg, 1u, 2048u, d_state, M, nullptr, st);
+        }
         if (rdma_enabled) {
             const void* pf_next = L.is_dense_ffn
                 ? static_cast<const void*>(L.w_dense_gate)
@@ -1006,12 +1082,13 @@ KimiFastStatus KimiEngine::run_dynamic_ctx_v6_pass(const KimiStepState& eff_stat
                 ? (5632u * KIMI_HIDDEN)
                 : ((L.down_count ? L.down_count : KIMI_ROUTED_HIDDEN) * KIMI_HIDDEN);
             const uint32_t pf_b = (pf_next && pf_cap > 0u) ? std::min<uint32_t>(pf_cap, pf_raw_b) : 0u;
+            const __nv_bfloat16* o_ar_in = use_direct_o ? nullptr : proj_out;
             if (opt_ar_res) {
-                kimi_comm_v5_ar_bf16_fused_add_residual(&comm_mem, proj_out, prefix_ptr, M * KIMI_HIDDEN,
+                kimi_comm_v5_ar_bf16_fused_add_residual(&comm_mem, o_ar_in, prefix_ptr, M * KIMI_HIDDEN,
                                                         KIMI_HIDDEN, d_state ? &d_state->active_rows : nullptr,
                                                         COMM_V5_SLOT_ATTN_AR, pf_b ? pf_next : nullptr, pf_b, st);
             } else {
-                kimi_comm_v5_ar_bf16_fused(&comm_mem, proj_out, ar_out, M * KIMI_HIDDEN,
+                kimi_comm_v5_ar_bf16_fused(&comm_mem, o_ar_in, ar_out, M * KIMI_HIDDEN,
                                            COMM_V5_SLOT_ATTN_AR, pf_b ? pf_next : nullptr, pf_b, st);
             }
         }
@@ -1054,15 +1131,25 @@ KimiFastStatus KimiEngine::run_dynamic_ctx_v6_pass(const KimiStepState& eff_stat
         } else {
             // v8: Run router + down_proj + c_dr BEFORE forking shared_k2 (zero SM preemption on c_dr!)
             if (tp6_sharded_moe_dense) {
+                const uint32_t dp_top_k  = (dr_desc.top_k == 0u) ? COMM_V5_ROUTER_TOP_K : dr_desc.top_k;
+                const uint32_t dp_row_b  = ((L.down_count * 2u + 7u) & ~7u) + dp_top_k * uint32_t(sizeof(CommV5RouterCand));
+                const bool use_direct_dp = (opt_dec_direct_stage && rdma_enabled &&
+                                            L.down_count > 0u && ((dp_row_b & 1u) == 0u));
                 launch_router_bf16_local_topk16(norm_bf16, L.w_router, L.router_bias,
                                                 L.router_offset, L.router_count,
                                                 router_local_cands, router_scr, d_state, M, st);
-                Fp8Seg dp_seg = {L.w_down_proj, L.s_down_proj, down_lat_local, L.down_count};
-                launch_mxfp8_gemv_multi(norm_fp8, norm_sc, &dp_seg, 1u, KIMI_HIDDEN, d_state, M, nullptr, st);
+                if (use_direct_dp) {
+                    launch_mxfp8_gemv_direct_stage(norm_fp8, norm_sc, L.w_down_proj, L.s_down_proj,
+                                                   L.down_count, KIMI_HIDDEN, dp_row_b >> 1u,
+                                                   &comm_mem, COMM_V5_SLOT_DOWN_ROUTER_AG, d_state, M, st);
+                } else {
+                    Fp8Seg dp_seg = {L.w_down_proj, L.s_down_proj, down_lat_local, L.down_count};
+                    launch_mxfp8_gemv_multi(norm_fp8, norm_sc, &dp_seg, 1u, KIMI_HIDDEN, d_state, M, nullptr, st);
+                }
                 const uint32_t pf_sh_b = (L.shared_gate_k2 && pf_cap > 0u)
                     ? std::min<uint32_t>(pf_cap, KIMI_SH_K2_PREFETCH_BYTES) : 0u;
                 kimi_comm_v5_down_router_ag_fused_pf(
-                    &comm_mem, &dr_desc, down_lat_local,
+                    &comm_mem, &dr_desc, use_direct_dp ? nullptr : down_lat_local,
                     reinterpret_cast<const CommV5RouterCand*>(router_local_cands),
                     down_lat, nullptr, nullptr, topk_gates, topk_ids,
                     M, COMM_V5_SLOT_DOWN_ROUTER_AG,
@@ -1077,6 +1164,9 @@ KimiFastStatus KimiEngine::run_dynamic_ctx_v6_pass(const KimiStepState& eff_stat
             const bool use_sh_ov = (opt_sh_ov && tp6_sharded_moe_dense && rdma_enabled &&
                                     opt_decode_split_shared >= 0 && L.shared_gate_k2 != nullptr &&
                                     uint64_t(M) * KIMI_HIDDEN * 4ull <= COMM_V5_DECODE_SLOT_BYTES);
+            const bool use_ar_routed_fuse = (use_sh_ov && opt_ar_routed_fuse &&
+                                             L.moe_tp6_buf.ptr != nullptr && moe_partials != nullptr &&
+                                             M >= 1u && M <= 8u);
 
             cudaEventRecord(ev_split, st);
             cudaStreamWaitEvent(stream_side, ev_split, 0);
@@ -1097,7 +1187,7 @@ KimiFastStatus KimiEngine::run_dynamic_ctx_v6_pass(const KimiStepState& eff_stat
                                               moe_groups, d_num_groups, max_groups, down_btab, st);
                 launch_moe_tp6_k1p5_down_quadob(down_btab, static_cast<const uint8_t*>(L.moe_tp6_buf.ptr),
                                                 moe_groups, d_num_groups, max_groups, moe_accum, st,
-                                                moe_partials, d_state, M, topk_ids);
+                                                moe_partials, d_state, M, topk_ids, use_ar_routed_fuse);
             } else {
                 cudaMemsetAsync(moe_accum, 0, uint64_t(M) * KIMI_ROUTED_HIDDEN * 4ull, st);
             }
@@ -1107,10 +1197,17 @@ KimiFastStatus KimiEngine::run_dynamic_ctx_v6_pass(const KimiStepState& eff_stat
             const uint32_t pf_up_b     = (pf_up && pf_cap > 0u) ? std::min<uint32_t>(pf_cap, pf_up_raw_b) : 0u;
 
             if (use_sh_ov) {
-                kimi_comm_v5_ar_f32_plain_fused(
-                    &comm_mem, moe_accum, ms_pack_ar_f32, M * KIMI_ROUTED_HIDDEN,
-                    COMM_V5_SLOT_MOE_SHARED_AR, pf_up_b ? pf_up : nullptr, pf_up_b, st);
-                launch_routed_norm_quant(ms_pack_ar_f32, L.routed_norm, routed_fp8, routed_sc, d_state, M, st);
+                if (use_ar_routed_fuse) {
+                    kimi_comm_v5_ar_f32_routed_norm_quant_fused(
+                        &comm_mem, moe_partials, topk_ids, L.routed_norm, routed_fp8, routed_sc,
+                        M, d_state ? &d_state->active_rows : nullptr,
+                        COMM_V5_SLOT_MOE_SHARED_AR, pf_up_b ? pf_up : nullptr, pf_up_b, st);
+                } else {
+                    kimi_comm_v5_ar_f32_plain_fused(
+                        &comm_mem, moe_accum, ms_pack_ar_f32, M * KIMI_ROUTED_HIDDEN,
+                        COMM_V5_SLOT_MOE_SHARED_AR, pf_up_b ? pf_up : nullptr, pf_up_b, st);
+                    launch_routed_norm_quant(ms_pack_ar_f32, L.routed_norm, routed_fp8, routed_sc, d_state, M, st);
+                }
                 Fp8Seg up_seg = {L.w_up_proj, L.s_up_proj, up_local, L.up_count};
                 launch_mxfp8_gemv_multi(routed_fp8, routed_sc, &up_seg, 1u, KIMI_ROUTED_HIDDEN, d_state, M, nullptr, st);
                 cudaStreamWaitEvent(st, ev_join, 0);
