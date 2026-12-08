@@ -265,19 +265,44 @@ void test_horizon_early_exit() {
     t.step_conf[0] = nan;
     CHECK(spec_horizon_rows(t, true, 16u) == 6u, "NaN step_conf -> M=6");
 
-    // Weak depth-1 confidence -> M=4 (v1.2 behavior); a weak 4th row exits to M=3.
+    // Static graph buckets ({4,6,8,10,12}) vs dynamic DSA (exact row counts):
+    SpecHorizonPolicy dyn{};
+    dyn.static_buckets = false;
+
+    // Astra regression case: single weak trailing row (0.08) with row4=0.13 >= 0.12.
+    // On static buckets M=5 shares the M=6 graph (0 ms saved) -> keep M=6!
+    // On dynamic DSA M=5 saves 1 * row_ms -> exit to M=5.
+    t = tree_from_paths({1.f, .60f, .40f, .25f, .13f, .08f}, .6f, .6f, .6f);
+    CHECK(spec_horizon_rows(t, true, 16u) == 6u, "static bucket must not drop M=6->5 for 0 ms saved, got %u",
+          spec_horizon_rows(t, true, 16u));
+    CHECK(spec_horizon_rows(t, true, 16u, dyn) == 5u, "dynamic DSA exits M=6->5, got %u",
+          spec_horizon_rows(t, true, 16u, dyn));
+
+    // Weak depth-1 confidence -> M=4 on static buckets (M=3 shares the M=4 graph); dynamic DSA exits to M=3.
     t = tree_from_paths({1.f, .3f, .2f, .15f, .1f, .08f}, .2f, .5f, .5f);
     CHECK(spec_horizon_rows(t, true, 16u) == 4u, "low conf with row3=0.15 -> M=4, got %u",
           spec_horizon_rows(t, true, 16u));
     t = tree_from_paths({1.f, .3f, .2f, .05f, .04f, .03f}, .2f, .5f, .5f);
-    CHECK(spec_horizon_rows(t, true, 16u) == 3u, "low conf with row3=0.05 -> M=3");
+    CHECK(spec_horizon_rows(t, true, 16u) == 4u, "static bucket low conf row3=0.05 stays M=4, got %u",
+          spec_horizon_rows(t, true, 16u));
+    CHECK(spec_horizon_rows(t, true, 16u, dyn) == 3u, "dynamic DSA low conf row3=0.05 -> M=3, got %u",
+          spec_horizon_rows(t, true, 16u, dyn));
 
-    // Confident head but a thin tail: rows 4 and 5 (0.10, 0.08) are dropped, row 3 (0.25) kept.
+    // Confident head but a thin tail: rows 4 and 5 (0.10, 0.08) are BOTH weak -> drops to M=4 on both modes.
     t = tree_from_paths({1.f, .6f, .4f, .25f, .10f, .08f, .05f}, .6f, .6f, .6f);
-    CHECK(spec_horizon_rows(t, true, 16u) == 4u, "thin tail -> M=4, got %u", spec_horizon_rows(t, true, 16u));
-    // Never below M=3 even when every draft row is negligible.
+    CHECK(spec_horizon_rows(t, true, 16u) == 4u, "thin tail static -> M=4, got %u", spec_horizon_rows(t, true, 16u));
+    CHECK(spec_horizon_rows(t, true, 16u, dyn) == 4u, "thin tail dyn -> M=4, got %u", spec_horizon_rows(t, true, 16u, dyn));
+    // Capped 5-row candidate at row_cap=5: dropping a weak 5th row (0.05) moves bucket 6 -> bucket 4!
+    t = tree_from_paths({1.f, .60f, .40f, .25f, .05f}, .6f, .6f, .6f);
+    CHECK(spec_horizon_rows(t, true, 5u) == 4u, "capped 5-row static tree must drop weak 5th row -> M=4, got %u",
+          spec_horizon_rows(t, true, 5u));
+    CHECK(spec_horizon_rows(t, true, 5u, dyn) == 4u, "capped 5-row dyn tree must drop weak 5th row -> M=4, got %u",
+          spec_horizon_rows(t, true, 5u, dyn));
+
+    // Floor: M=4 on static buckets, M=3 on dynamic DSA even when every draft row is negligible.
     t = tree_from_paths({1.f, .05f, .04f, .03f, .02f, .01f}, .6f, .6f, .6f);
-    CHECK(spec_horizon_rows(t, true, 16u) == 3u, "floor M=3, got %u", spec_horizon_rows(t, true, 16u));
+    CHECK(spec_horizon_rows(t, true, 16u) == 4u, "static floor M=4, got %u", spec_horizon_rows(t, true, 16u));
+    CHECK(spec_horizon_rows(t, true, 16u, dyn) == 3u, "dynamic floor M=3, got %u", spec_horizon_rows(t, true, 16u, dyn));
     // A strong later row blocks the exit (only a suffix of weak rows may be dropped).
     t = tree_from_paths({1.f, .6f, .5f, .4f, .05f, .30f}, .6f, .6f, .6f);
     CHECK(spec_horizon_rows(t, true, 16u) == 6u, "strong last row must keep M=6");
@@ -315,6 +340,20 @@ void test_horizon_deep_extend() {
     cheap.row_ms = 0.5f;
     const auto weak_pair = tree_from_paths({1.f, .9f, .85f, .8f, .7f, .6f, .21f, .2f, .5f}, .95f, .95f, .95f);
     CHECK(spec_horizon_rows(weak_pair, true, 16u, cheap) == 6u, "floor 0.22 ignored");
+    // Odd final row on dynamic DSA pays 1 * row_ms (accepted), whereas static bucket pays 2 * row_ms (rejected).
+    // tokens(6) = 3.50, step_ms = 94.6: 1*row_ms needs gain > 3.5*7/94.6 = 0.259; 2*row_ms needs gain > 0.518.
+    const auto odd7 = tree_from_paths({1.f, .6f, .55f, .5f, .45f, .4f, .40f}, .95f, .95f, .95f);
+    SpecHorizonPolicy dyn{};
+    dyn.static_buckets = false;
+    CHECK(spec_horizon_rows(odd7, true, 16u) == 6u, "static odd 7th row (0.40) rejected under 2-row bucket");
+    CHECK(spec_horizon_rows(odd7, true, 16u, dyn) == 7u, "dynamic DSA odd 7th row (0.40) accepted under 1-row cost");
+    // 8-row input capped at row_cap=7 on dynamic DSA must price only row 6 (1 * row_ms), not rows 6..7.
+    const auto cap7_from8 = tree_from_paths({1.f, .6f, .55f, .5f, .45f, .4f, .40f, .01f}, .95f, .95f, .95f);
+    CHECK(spec_horizon_rows(cap7_from8, true, 7u, dyn) == 7u,
+          "dynamic DSA 8-row tree capped at 7 must price 7th row alone -> M=7");
+    CHECK(spec_horizon_rows(cap7_from8, true, 7u) == 6u,
+          "static 8-row tree capped at 7 still pays bucket 8 -> M=6");
+
     // Ceiling: never beyond M=12, even with a 16-row, near-certain tree and free rows.
     std::vector<float> sure(16u, 0.99f);
     sure[0] = 1.0f;
@@ -331,11 +370,22 @@ void test_horizon_caps() {
     CHECK(free_m >= 8u && free_m <= 12u, "unclamped deep tree M=%u", free_m);
     for (uint32_t cap = 0u; cap <= 20u; cap++) {
         const uint32_t m = spec_horizon_rows(t, true, cap);
-        CHECK(m >= 1u && m <= std::max(cap, 1u) && m == std::max(1u, std::min(free_m, cap)),
+        CHECK(m >= 1u && m <= std::max(cap, 1u) && m <= free_m,
               "row_cap %u -> M=%u (free %u)", cap, m, free_m);
+        if (cap == 0u || (cap & 1u) == 0u || cap >= free_m) {
+            CHECK(m == std::max(1u, std::min(free_m, cap)),
+                  "even/uncapped row_cap %u -> M=%u (free %u)", cap, m, free_m);
+        }
+        SpecHorizonPolicy dyn{};
+        dyn.static_buckets = false;
+        const uint32_t md = spec_horizon_rows(t, true, cap, dyn);
+        CHECK(md == std::max(1u, std::min(free_m, cap)),
+              "dyn row_cap %u -> M=%u (free %u)", cap, md, free_m);
         const auto lowt = tree_from_paths({1.f, .3f, .2f, .05f, .04f, .03f}, .2f, .5f, .5f);
-        CHECK(spec_horizon_rows(lowt, true, cap) == std::max(1u, std::min(3u, cap)),
-              "row_cap %u on early exit", cap);
+        CHECK(spec_horizon_rows(lowt, true, cap) == std::max(1u, std::min(4u, cap)),
+              "row_cap %u on static early exit", cap);
+        CHECK(spec_horizon_rows(lowt, true, cap, dyn) == std::max(1u, std::min(3u, cap)),
+              "row_cap %u on dynamic early exit", cap);
     }
     // spec_horizon_row_cap: tree budget, remaining positions, pre-DSA window and max_tokens.
     CHECK(spec_horizon_row_cap(12u, 100u, 1u << 20, 2048u, 0u) == 12u, "budget");

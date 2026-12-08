@@ -25,20 +25,30 @@
 namespace kimi::spec_boost {
 
 struct SpecHorizonPolicy {
-    uint32_t default_rows  = 6u;     // Rows without decisive evidence either way.
-    uint32_t low_conf_rows = 4u;     // Rows when the depth-1 confidence head is weak.
-    uint32_t min_rows      = 3u;     // Early-exit floor: root + 2 draft rows.
-    uint32_t max_rows      = 12u;    // Deep-extension ceiling (largest C=1 verify bucket in use).
-    float    low_conf      = 0.35f;  // step_conf[0] below this -> low_conf_rows.
-    float    deep_conf     = 0.80f;  // step_conf[0] * [1] * [2] at/above this opens extension.
-    float    exit_path_p   = 0.12f;  // Only rows with survival prob below this may be dropped.
-    float    deep_entry_p  = 0.35f;  // path_prob[default_rows - 1] at/above this opens extension.
-    float    deep_floor_p  = 0.22f;  // An extension pair needs one row at/above this.
+    uint32_t default_rows   = 6u;     // Rows without decisive evidence either way.
+    uint32_t low_conf_rows  = 4u;     // Rows when the depth-1 confidence head is weak.
+    uint32_t min_rows       = 3u;     // Early-exit floor: root + 2 draft rows (dynamic DSA).
+    uint32_t max_rows       = 12u;    // Deep-extension ceiling (largest C=1 verify bucket in use).
+    float    low_conf       = 0.35f;  // step_conf[0] below this -> low_conf_rows.
+    float    deep_conf      = 0.80f;  // step_conf[0] * [1] * [2] at/above this opens extension.
+    float    exit_path_p    = 0.12f;  // Only rows with survival prob below this may be dropped.
+    float    deep_entry_p   = 0.35f;  // path_prob[default_rows - 1] at/above this opens extension.
+    float    deep_floor_p   = 0.22f;  // An extension step needs one row at/above this.
     // Cost model carried over from the v1.2 budget: the prose probe spent 2.5 ms on 0.366
     // additional rows per step (~7 ms per row, i.e. extra rows are not free at C=1).
-    float    step_ms       = 94.6f;  // Measured C=1 verify step at default_rows.
-    float    row_ms        = 7.0f;   // Measured marginal verify cost per row.
+    float    step_ms        = 94.6f;  // Measured C=1 verify step at default_rows.
+    float    row_ms         = 7.0f;   // Measured marginal verify cost per launched row.
+    bool     static_buckets = true;   // True on static CUDA graph buckets {1,4,6,8,10,12,16}.
 };
+
+// Actual GPU rows launched for `m` active verify rows. Static graphs round up to {1,4,6,8,10,12,16};
+// dynamic ctx_v6 DSA launches the exact row count `m`.
+inline uint32_t spec_horizon_launch_rows(uint32_t m, bool static_buckets) {
+    if (!static_buckets || m <= 1u) return m;
+    if (m <= 4u) return 4u;
+    if (m <= 12u) return (m + 1u) & ~1u;
+    return 16u;
+}
 
 inline bool spec_horizon_valid_prob(float p) { return p >= 0.0f && p <= 1.0f; }  // NaN -> false
 
@@ -71,46 +81,67 @@ inline uint32_t spec_horizon_rows(const DSparkDraftTree& t, bool has_confidence,
         ++known;
     }
     const auto step_ms = [&p](uint32_t m) {
-        return p.step_ms + (float(m) - float(p.default_rows)) * p.row_ms;
+        const uint32_t lm = spec_horizon_launch_rows(m, p.static_buckets);
+        const uint32_t ldef = spec_horizon_launch_rows(p.default_rows, p.static_buckets);
+        return p.step_ms + (float(lm) - float(ldef)) * p.row_ms;
     };
 
     const bool low_conf = t.step_conf[0] < p.low_conf;
     const uint32_t base = low_conf ? p.low_conf_rows : p.default_rows;
+    const uint32_t start_m = std::min(base, cap);
 
-    // Early exit: drop trailing rows [m - 1] while all dropped rows are below exit_path_p and
-    // tok[m - 1] / T(m - 1) >= tok[m] / T(m)  <=>  path_prob[m - 1] * T(m - 1) <= tok[m - 1] * row_ms.
-    uint32_t m = base;
-    while (m > p.min_rows && m <= known) {
-        const float pr = t.path_prob[m - 1u];
-        if (!(pr < p.exit_path_p) || pr * step_ms(m - 1u) > tok[m - 1u] * p.row_ms) break;
-        --m;
+    // Early exit: drop a weak suffix (every dropped row < exit_path_p) only when moving to a
+    // smaller launch shape improves modeled throughput tok[cand] / T(launch_rows(cand)).
+    // On static graph buckets {4,6,8,10,12}, M=5 shares the M=6 graph (0 ms saved) and M=3 shares
+    // the M=4 graph, so single-row trims inside a bucket never beat keeping the full bucket.
+    uint32_t best_m = start_m;
+    if (start_m <= known) {
+        float best_tok = tok[start_m];
+        float best_cost = step_ms(start_m);
+        for (uint32_t cand = start_m; cand > p.min_rows; --cand) {
+            if (!(t.path_prob[cand - 1u] < p.exit_path_p)) break;
+            const uint32_t next_m = cand - 1u;
+            const float next_cost = step_ms(next_m);
+            // Strictly require smaller launch cost (no dropping tokens for zero saved ms) and
+            // tok[next_m] / next_cost >= best_tok / best_cost.
+            if (next_cost < best_cost && tok[next_m] * best_cost >= best_tok * next_cost) {
+                best_m = next_m;
+                best_tok = tok[next_m];
+                best_cost = next_cost;
+            }
+        }
     }
-    if (m < base || low_conf) return clamp(m);
+    if (best_m < start_m || low_conf) return clamp(best_m);
 
-    // Deep extension, in graph-bucket pairs (an odd final row is charged as a full pair).
+    // Deep extension: priced by actual launch shape within row_cap (graph-bucket pairs on static
+    // graphs, exact row count on dynamic DSA where an odd final row pays 1 * row_ms).
+    const uint32_t ext_lim = std::min(nodes, cap);
     const float c1 = t.step_conf[1], c2 = t.step_conf[2];
     const bool conf_gate = spec_horizon_valid_prob(c1) && spec_horizon_valid_prob(c2) &&
                            t.step_conf[0] * c1 * c2 >= p.deep_conf;
     const bool path_gate = known >= p.default_rows && p.default_rows >= 2u &&
                            t.path_prob[p.default_rows - 1u] >= p.deep_entry_p;
-    if ((!conf_gate && !path_gate) || known < std::min(nodes, p.default_rows)) {
+    if ((!conf_gate && !path_gate) || known < std::min(ext_lim, p.default_rows)) {
         return clamp(p.default_rows);
     }
     uint32_t rows = p.default_rows;
     float tokens = tok[std::min(rows, known)];
-    float cost = p.step_ms;
-    while (rows < nodes) {
-        const uint32_t end = std::min(rows + 2u, nodes);
-        if (end > known) break;  // An invalid probability inside the pair: stop here.
+    float cost = step_ms(rows);
+    while (rows < ext_lim) {
+        const uint32_t end = std::min(rows + 2u, ext_lim);
+        if (end > known) break;  // An invalid probability inside the step: stop here.
         float gain = 0.0f, best = 0.0f;
         for (uint32_t i = rows; i < end; ++i) {
             gain += t.path_prob[i];
             best = std::max(best, t.path_prob[i]);
         }
-        if (best < p.deep_floor_p || gain * cost <= tokens * (2.0f * p.row_ms)) break;
-        rows += 2u;
+        const uint32_t next_rows = p.static_buckets ? std::min(rows + 2u, cap) : end;
+        const float next_cost = step_ms(next_rows);
+        const float delta_cost = next_cost - cost;
+        if (best < p.deep_floor_p || gain * cost <= tokens * delta_cost) break;
+        rows = next_rows;
         tokens += gain;
-        cost += 2.0f * p.row_ms;
+        cost = next_cost;
     }
     return clamp(rows);
 }
