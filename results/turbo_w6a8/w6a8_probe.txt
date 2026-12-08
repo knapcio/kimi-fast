@@ -1,0 +1,25 @@
+probe_turbo_w6a8_layout on NVIDIA GB10 (sm_121)
+[1] encoding discovery (E2M3 1.0 = code 0x08, A = 0/1 selector, both K halves)
+    one code per byte, bits [5:0]                256 / 256 impulses land exactly at (k, n) with value 1.0
+    one code per byte, bits [7:2]                  0 / 256 impulses land exactly at (k, n) with value 1.0
+    contiguous 6-bit codes in the low 24 bits     64 / 256 impulses land exactly at (k, n) with value 1.0
+  [PASS] E2M3 B-operand container identified -> one code per byte, bits [5:0]
+[2] exhaustive impulses: 64 codes x 32 lanes x 8 B elements, bit-exact
+  [PASS] exhaustive E2M3 impulses 16384 cases, 0 mismatching D elements, max_abs_err = 0
+[3] padding bits [7:6] = 1 on every impulse (are they ignored?)
+  [PASS] padding probe (informational) 16384 cases, 0 mismatching D elements, max_abs_err = 0
+    -> padding bits [7:6] are IGNORED by the hardware
+[4] scale plumbing: per-row UE8M0 A scales, per-column UE8M0 B scales
+  [PASS] row/column scale mapping 0 mismatches, max_abs_err = 0
+[5] dense random fragments, E4M3 x E2M3 (exact-sum regime)
+  [PASS] dense E4M3 x E2M3 == exact host sum 512 fragments x 128 outputs, 0 mismatches, max_abs_err = 0
+[6] dense random fragments, control: E4M3 x E2M1, code in bits [5:2] (exact-sum regime)
+  [PASS] control E4M3 x E2M1 == exact host sum 512 fragments x 128 outputs, 0 mismatches, max_abs_err = 0
+[7] fp32 accumulation semantics vs turbo_mma_acc_ref (random C, full-range E4M3, 5 regimes)
+    dense, C = 0       turbo_mma_acc_ref      0 / 131072 mismatches   (naive exact+RNE:   1100)
+    dense, random C    turbo_mma_acc_ref      0 / 131072 mismatches   (naive exact+RNE:  45978)
+    1 product + C      turbo_mma_acc_ref      0 / 131072 mismatches   (naive exact+RNE:  19524)
+    2 products, C = 0  turbo_mma_acc_ref      0 / 131072 mismatches   (naive exact+RNE:      0)
+    ~4 products + C    turbo_mma_acc_ref      0 / 131072 mismatches   (naive exact+RNE:  31289)
+  [PASS] fp32 accumulation == turbo_mma_acc_ref (bit-exact) 0 mismatches over 655360 outputs
+ALL PASS (0 failures)

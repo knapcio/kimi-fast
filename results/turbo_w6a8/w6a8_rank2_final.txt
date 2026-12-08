@@ -1,0 +1,336 @@
+test_turbo_w6a8 on NVIDIA GB10 (sm_121), iters 20
+[helpers]
+  [PASS] turbo_e2m3_code == brute-force round-to-nearest-even (19 x 127 cases)
+  [PASS] turbo_e2m3_to_e4m3 exact (64 codes)
+[pack] /home/knapcio/models/kimi-pack-v6/rank2.kimi: rank 2, 93 layers, 3176 tensors
+[weights] L00.qkvg.w       [ 8192 x  7168] real MXFP8 (pack)
+[weights] L00.o_proj.w     [ 7168 x  2048] real MXFP8 (pack)
+[weights] L01.down_proj.w  [  608 x  7168] real MXFP8 (pack)
+[weights] L01.up_proj.w    [ 1184 x  3584] real MXFP8 (pack)
+[weights] vocab.lm_head.w  [27312 x  7168] real MXFP8 (pack)
+[weights] L03.q_b.w        [ 3072 x  1536] real MXFP8 (pack)
+[weights] L03.kv_b.w       [ 4096 x   512] real MXFP8 (pack)
+
+=== L00.qkvg.w [8192 x 7168] (real) ===
+  [PASS] W6/W4 quantize + expand launches
+  [PASS] no NaN E4M3 bytes / reserved scales
+  [PASS] W6 quantizer GPU == host reference (byte-exact: 0 weight / 0 scale byte mismatches)
+  [PASS] W6 -> MXFP8 L1 expansion GPU == host (byte-exact)
+  [PASS] dequant(expanded W6) == dequant(E2M3 codes) (exact)
+  accuracy vs MXFP8 (weights: 58720256 values; outputs: fp64, M=16 rows):
+    W6 weights  rel_L2 0.012070  cos 0.99992719  max_abs 0.01562 (|w|max 1.75)  exact 77.55%
+    W4 weights  rel_L2 0.122458  cos 0.99248767  max_abs 0.25  exact 19.18%
+    W6 outputs  rel_L2 0.012071  cos 0.99992719  max_abs 0.2733 (|y|max 18.49)
+    W4 outputs  rel_L2 0.122041  cos 0.99254123  max_abs 2.116
+  [PASS] MXFP8 launch
+  [PASS] W6A8 GEMV == host FP32 emulation (0-ULP) M= 1: 6 configs x 8192 outputs, 0 BF16 mismatches
+  [PASS] WK=4 W6A8 GEMV == MXFP8 GEMV on expanded weights (0-ULP) M= 1: 0 mismatches
+  [PASS] MXFP8 launch
+  [PASS] W6A8 GEMV == host FP32 emulation (0-ULP) M= 6: 6 configs x 49152 outputs, 0 BF16 mismatches
+  [PASS] WK=4 W6A8 GEMV == MXFP8 GEMV on expanded weights (0-ULP) M= 6: 0 mismatches
+  [PASS] MXFP8 launch
+  [PASS] W6A8 GEMV == host FP32 emulation (0-ULP) M=16: 6 configs x 131072 outputs, 0 BF16 mismatches
+  [PASS] WK=4 W6A8 GEMV == MXFP8 GEMV on expanded weights (0-ULP) M=16: 0 mismatches
+  [PASS] MXFP8 launch
+  [PASS] W6A8 GEMV == host FP32 emulation (0-ULP) M=32: 6 configs x 262144 outputs, 0 BF16 mismatches
+  [PASS] WK=4 W6A8 GEMV == MXFP8 GEMV on expanded weights (0-ULP) M=32: 0 mismatches
+  [PASS] wide launch == 16-row launches (0-ULP) M=32: 0 mismatches
+  [PASS] MXFP8 launch
+  [PASS] W6A8 GEMV == host FP32 emulation (0-ULP) M=48: 6 configs x 393216 outputs, 0 BF16 mismatches
+  [PASS] WK=4 W6A8 GEMV == MXFP8 GEMV on expanded weights (0-ULP) M=48: 0 mismatches
+  [PASS] wide launch == 16-row launches (0-ULP) M=48: 0 mismatches
+  [PASS] MXFP8 launch
+  [PASS] W6A8 GEMV == host FP32 emulation (0-ULP) M=64: 6 configs x 524288 outputs, 0 BF16 mismatches
+  [PASS] WK=4 W6A8 GEMV == MXFP8 GEMV on expanded weights (0-ULP) M=64: 0 mismatches
+  [PASS] wide launch == 16-row launches (0-ULP) M=64: 0 mismatches
+  M= 1  MXFP8   276.32 us  219.1 GB/s | W4A8   144.19 us  216.3 GB/s | W6A8   201.57 us  227.6 GB/s (x1.37 vs MXFP8, best MT1_WN1_WK16_KU2_OCC1 201.54 us)
+        cfgs (us): MT1_WN1_WK8_KU2_OCC2=201.6 MT1_WN1_WK8_KU4_OCC2=204.6 MT1_WN1_WK16_KU2_OCC1=201.5 MT1_WN2_WK4_KU4_OCC2=212.8 MT1_WN1_WK4_KU2_OCC4=206.7 MT1_WN1_WK4_KU4_OCC4=213.9
+  M= 6  MXFP8   284.54 us  212.8 GB/s | W4A8   147.42 us  211.6 GB/s | W6A8   205.66 us  223.1 GB/s (x1.38 vs MXFP8, best MT1_WN1_WK16_KU2_OCC1 205.66 us)
+        cfgs (us): MT1_WN1_WK8_KU2_OCC2=211.8 MT1_WN1_WK8_KU4_OCC2=214.9 MT1_WN1_WK16_KU2_OCC1=205.7 MT1_WN2_WK4_KU4_OCC2=226.0 MT1_WN1_WK4_KU2_OCC4=216.9 MT1_WN1_WK4_KU4_OCC4=225.1
+  M=16  MXFP8   288.61 us  209.8 GB/s | W4A8   149.34 us  208.9 GB/s | W6A8   204.42 us  224.4 GB/s (x1.41 vs MXFP8, best MT1_WN1_WK16_KU2_OCC1 203.62 us)
+        cfgs (us): MT1_WN1_WK8_KU2_OCC2=208.6 MT1_WN1_WK8_KU4_OCC2=216.9 MT1_WN1_WK16_KU2_OCC1=203.6 MT1_WN2_WK4_KU4_OCC2=225.1 MT1_WN1_WK4_KU2_OCC4=217.9 MT1_WN1_WK4_KU4_OCC4=230.2
+  M=32  MXFP8   298.85 us  202.6 GB/s | W4A8     0.00 us    0.0 GB/s | W6A8   244.61 us  187.5 GB/s (x1.22 vs MXFP8, best MT1_WN2_WK4_KU4_OCC2 244.58 us)
+        cfgs (us): MT1_WN1_WK8_KU2_OCC2=341.8 MT1_WN1_WK8_KU4_OCC2=313.2 MT1_WN1_WK16_KU2_OCC1=288.6 MT1_WN2_WK4_KU4_OCC2=244.6 MT1_WN1_WK4_KU2_OCC4=288.6 MT1_WN1_WK4_KU4_OCC4=259.0
+  M=64  MXFP8   838.50 us   72.2 GB/s | W4A8     0.00 us    0.0 GB/s | W6A8   708.45 us   64.8 GB/s (x1.18 vs MXFP8, best MT1_WN1_WK16_KU2_OCC1 708.42 us)
+        cfgs (us): MT1_WN1_WK8_KU2_OCC2=975.8 MT1_WN1_WK8_KU4_OCC2=976.7 MT1_WN1_WK16_KU2_OCC1=708.4 MT1_WN2_WK4_KU4_OCC2=1015.1 MT1_WN1_WK4_KU2_OCC4=997.2 MT1_WN1_WK4_KU4_OCC4=997.2
+
+=== L00.o_proj.w [7168 x 2048] (real) ===
+  [PASS] W6/W4 quantize + expand launches
+  [PASS] no NaN E4M3 bytes / reserved scales
+  [PASS] W6 quantizer GPU == host reference (byte-exact: 0 weight / 0 scale byte mismatches)
+  [PASS] W6 -> MXFP8 L1 expansion GPU == host (byte-exact)
+  [PASS] dequant(expanded W6) == dequant(E2M3 codes) (exact)
+  accuracy vs MXFP8 (weights: 14680064 values; outputs: fp64, M=16 rows):
+    W6 weights  rel_L2 0.012785  cos 0.99991831  max_abs 0.003906 (|w|max 0.3125)  exact 75.41%
+    W4 weights  rel_L2 0.125156  cos 0.99214495  max_abs 0.0625  exact 18.33%
+    W6 outputs  rel_L2 0.013387  cos 0.99991044  max_abs 0.1516 (|y|max 7.627)
+    W4 outputs  rel_L2 0.126265  cos 0.99200240  max_abs 0.9655
+  [PASS] MXFP8 launch
+  [PASS] W6A8 GEMV == host FP32 emulation (0-ULP) M= 1: 6 configs x 7168 outputs, 0 BF16 mismatches
+  [PASS] WK=4 W6A8 GEMV == MXFP8 GEMV on expanded weights (0-ULP) M= 1: 0 mismatches
+  [PASS] MXFP8 launch
+  [PASS] W6A8 GEMV == host FP32 emulation (0-ULP) M= 6: 6 configs x 43008 outputs, 0 BF16 mismatches
+  [PASS] WK=4 W6A8 GEMV == MXFP8 GEMV on expanded weights (0-ULP) M= 6: 0 mismatches
+  [PASS] MXFP8 launch
+  [PASS] W6A8 GEMV == host FP32 emulation (0-ULP) M=16: 6 configs x 114688 outputs, 0 BF16 mismatches
+  [PASS] WK=4 W6A8 GEMV == MXFP8 GEMV on expanded weights (0-ULP) M=16: 0 mismatches
+  [PASS] MXFP8 launch
+  [PASS] W6A8 GEMV == host FP32 emulation (0-ULP) M=32: 6 configs x 229376 outputs, 0 BF16 mismatches
+  [PASS] WK=4 W6A8 GEMV == MXFP8 GEMV on expanded weights (0-ULP) M=32: 0 mismatches
+  [PASS] wide launch == 16-row launches (0-ULP) M=32: 0 mismatches
+  [PASS] MXFP8 launch
+  [PASS] W6A8 GEMV == host FP32 emulation (0-ULP) M=48: 6 configs x 344064 outputs, 0 BF16 mismatches
+  [PASS] WK=4 W6A8 GEMV == MXFP8 GEMV on expanded weights (0-ULP) M=48: 0 mismatches
+  [PASS] wide launch == 16-row launches (0-ULP) M=48: 0 mismatches
+  [PASS] MXFP8 launch
+  [PASS] W6A8 GEMV == host FP32 emulation (0-ULP) M=64: 6 configs x 458752 outputs, 0 BF16 mismatches
+  [PASS] WK=4 W6A8 GEMV == MXFP8 GEMV on expanded weights (0-ULP) M=64: 0 mismatches
+  [PASS] wide launch == 16-row launches (0-ULP) M=64: 0 mismatches
+  M= 1  MXFP8    73.57 us  205.8 GB/s | W4A8    40.80 us  191.1 GB/s | W6A8    55.10 us  208.1 GB/s (x1.34 vs MXFP8, best MT1_WN1_WK16_KU2_OCC1 55.10 us)
+        cfgs (us): MT1_WN1_WK8_KU2_OCC2=56.1 MT1_WN1_WK8_KU4_OCC2=56.1 MT1_WN1_WK16_KU2_OCC1=55.1 MT1_WN2_WK4_KU4_OCC2=58.3 MT1_WN1_WK4_KU2_OCC4=57.1 MT1_WN1_WK4_KU4_OCC4=57.2
+  M= 6  MXFP8    74.56 us  203.0 GB/s | W4A8    41.82 us  186.5 GB/s | W6A8    55.10 us  208.1 GB/s (x1.35 vs MXFP8, best MT1_WN1_WK16_KU2_OCC1 55.10 us)
+        cfgs (us): MT1_WN1_WK8_KU2_OCC2=56.2 MT1_WN1_WK8_KU4_OCC2=56.5 MT1_WN1_WK16_KU2_OCC1=55.1 MT1_WN2_WK4_KU4_OCC2=59.2 MT1_WN1_WK4_KU2_OCC4=57.2 MT1_WN1_WK4_KU4_OCC4=58.2
+  M=16  MXFP8    74.66 us  202.8 GB/s | W4A8    40.80 us  191.1 GB/s | W6A8    55.10 us  208.1 GB/s (x1.35 vs MXFP8, best MT1_WN1_WK16_KU2_OCC1 55.14 us)
+        cfgs (us): MT1_WN1_WK8_KU2_OCC2=57.2 MT1_WN1_WK8_KU4_OCC2=57.2 MT1_WN1_WK16_KU2_OCC1=55.1 MT1_WN2_WK4_KU4_OCC2=60.3 MT1_WN1_WK4_KU2_OCC4=57.2 MT1_WN1_WK4_KU4_OCC4=61.2
+  M=32  MXFP8    80.70 us  187.6 GB/s | W4A8     0.00 us    0.0 GB/s | W6A8    58.21 us  197.0 GB/s (x1.39 vs MXFP8, best MT1_WN1_WK8_KU2_OCC2 58.34 us)
+        cfgs (us): MT1_WN1_WK8_KU2_OCC2=58.3 MT1_WN1_WK8_KU4_OCC2=59.2 MT1_WN1_WK16_KU2_OCC1=59.2 MT1_WN2_WK4_KU4_OCC2=66.4 MT1_WN1_WK4_KU2_OCC4=59.2 MT1_WN1_WK4_KU4_OCC4=65.3
+  M=64  MXFP8   120.67 us  125.5 GB/s | W4A8     0.00 us    0.0 GB/s | W6A8   132.93 us   86.3 GB/s (x0.91 vs MXFP8, best MT1_WN2_WK4_KU4_OCC2 132.96 us)
+        cfgs (us): MT1_WN1_WK8_KU2_OCC2=190.3 MT1_WN1_WK8_KU4_OCC2=190.3 MT1_WN1_WK16_KU2_OCC1=141.2 MT1_WN2_WK4_KU4_OCC2=133.0 MT1_WN1_WK4_KU2_OCC4=200.5 MT1_WN1_WK4_KU4_OCC4=200.5
+
+=== L01.down_proj.w [608 x 7168] (real) ===
+  [PASS] W6/W4 quantize + expand launches
+  [PASS] no NaN E4M3 bytes / reserved scales
+  [PASS] W6 quantizer GPU == host reference (byte-exact: 0 weight / 0 scale byte mismatches)
+  [PASS] W6 -> MXFP8 L1 expansion GPU == host (byte-exact)
+  [PASS] dequant(expanded W6) == dequant(E2M3 codes) (exact)
+  accuracy vs MXFP8 (weights: 4358144 values; outputs: fp64, M=16 rows):
+    W6 weights  rel_L2 0.012038  cos 0.99992758  max_abs 0.001953 (|w|max 0.1406)  exact 77.54%
+    W4 weights  rel_L2 0.121712  cos 0.99257827  max_abs 0.01562  exact 19.16%
+    W6 outputs  rel_L2 0.012083  cos 0.99992700  max_abs 0.1895 (|y|max 16.21)
+    W4 outputs  rel_L2 0.121867  cos 0.99255682  max_abs 1.818
+  [PASS] MXFP8 launch
+  [PASS] W6A8 GEMV == host FP32 emulation (0-ULP) M= 1: 6 configs x 608 outputs, 0 BF16 mismatches
+  [PASS] WK=4 W6A8 GEMV == MXFP8 GEMV on expanded weights (0-ULP) M= 1: 0 mismatches
+  [PASS] MXFP8 launch
+  [PASS] W6A8 GEMV == host FP32 emulation (0-ULP) M= 6: 6 configs x 3648 outputs, 0 BF16 mismatches
+  [PASS] WK=4 W6A8 GEMV == MXFP8 GEMV on expanded weights (0-ULP) M= 6: 0 mismatches
+  [PASS] MXFP8 launch
+  [PASS] W6A8 GEMV == host FP32 emulation (0-ULP) M=16: 6 configs x 9728 outputs, 0 BF16 mismatches
+  [PASS] WK=4 W6A8 GEMV == MXFP8 GEMV on expanded weights (0-ULP) M=16: 0 mismatches
+  [PASS] MXFP8 launch
+  [PASS] W6A8 GEMV == host FP32 emulation (0-ULP) M=32: 6 configs x 19456 outputs, 0 BF16 mismatches
+  [PASS] WK=4 W6A8 GEMV == MXFP8 GEMV on expanded weights (0-ULP) M=32: 0 mismatches
+  [PASS] wide launch == 16-row launches (0-ULP) M=32: 0 mismatches
+  [PASS] MXFP8 launch
+  [PASS] W6A8 GEMV == host FP32 emulation (0-ULP) M=48: 6 configs x 29184 outputs, 0 BF16 mismatches
+  [PASS] WK=4 W6A8 GEMV == MXFP8 GEMV on expanded weights (0-ULP) M=48: 0 mismatches
+  [PASS] wide launch == 16-row launches (0-ULP) M=48: 0 mismatches
+  [PASS] MXFP8 launch
+  [PASS] W6A8 GEMV == host FP32 emulation (0-ULP) M=64: 6 configs x 38912 outputs, 0 BF16 mismatches
+  [PASS] WK=4 W6A8 GEMV == MXFP8 GEMV on expanded weights (0-ULP) M=64: 0 mismatches
+  [PASS] wide launch == 16-row launches (0-ULP) M=64: 0 mismatches
+  M= 1  MXFP8    28.51 us  157.6 GB/s | W4A8    18.24 us  126.9 GB/s | W6A8    22.34 us  152.4 GB/s (x1.28 vs MXFP8, best MT1_WN1_WK16_KU2_OCC1 21.34 us)
+        cfgs (us): MT1_WN1_WK8_KU2_OCC2=22.3 MT1_WN1_WK8_KU4_OCC2=25.4 MT1_WN1_WK16_KU2_OCC1=21.3 MT1_WN2_WK4_KU4_OCC2=28.5 MT1_WN1_WK4_KU2_OCC4=24.4 MT1_WN1_WK4_KU4_OCC4=28.5
+  M= 6  MXFP8    32.61 us  137.8 GB/s | W4A8    20.32 us  113.9 GB/s | W6A8    24.42 us  139.4 GB/s (x1.34 vs MXFP8, best MT1_WN1_WK16_KU2_OCC1 22.37 us)
+        cfgs (us): MT1_WN1_WK8_KU2_OCC2=24.4 MT1_WN1_WK8_KU4_OCC2=29.5 MT1_WN1_WK16_KU2_OCC1=22.4 MT1_WN2_WK4_KU4_OCC2=34.7 MT1_WN1_WK4_KU2_OCC4=30.5 MT1_WN1_WK4_KU4_OCC4=34.6
+  M=16  MXFP8    36.70 us  122.4 GB/s | W4A8    22.34 us  103.7 GB/s | W6A8    26.43 us  128.8 GB/s (x1.39 vs MXFP8, best MT1_WN1_WK16_KU2_OCC1 24.38 us)
+        cfgs (us): MT1_WN1_WK8_KU2_OCC2=26.4 MT1_WN1_WK8_KU4_OCC2=32.7 MT1_WN1_WK16_KU2_OCC1=24.4 MT1_WN2_WK4_KU4_OCC2=42.8 MT1_WN1_WK4_KU2_OCC4=34.6 MT1_WN1_WK4_KU4_OCC4=42.8
+  M=32  MXFP8    42.82 us  105.0 GB/s | W4A8     0.00 us    0.0 GB/s | W6A8    32.58 us  104.5 GB/s (x1.31 vs MXFP8, best MT1_WN1_WK8_KU2_OCC2 32.58 us)
+        cfgs (us): MT1_WN1_WK8_KU2_OCC2=32.6 MT1_WN1_WK8_KU4_OCC2=34.6 MT1_WN1_WK16_KU2_OCC1=34.6 MT1_WN2_WK4_KU4_OCC2=46.9 MT1_WN1_WK4_KU2_OCC4=36.7 MT1_WN1_WK4_KU4_OCC4=51.0
+  M=64  MXFP8    79.74 us   56.4 GB/s | W4A8     0.00 us    0.0 GB/s | W6A8    65.34 us   52.1 GB/s (x1.22 vs MXFP8, best MT1_WN1_WK16_KU2_OCC1 65.38 us)
+        cfgs (us): MT1_WN1_WK8_KU2_OCC2=79.7 MT1_WN1_WK8_KU4_OCC2=79.7 MT1_WN1_WK16_KU2_OCC1=65.4 MT1_WN2_WK4_KU4_OCC2=67.5 MT1_WN1_WK4_KU2_OCC4=73.5 MT1_WN1_WK4_KU4_OCC4=73.6
+
+=== L01.up_proj.w [1184 x 3584] (real) ===
+  [PASS] W6/W4 quantize + expand launches
+  [PASS] no NaN E4M3 bytes / reserved scales
+  [PASS] W6 quantizer GPU == host reference (byte-exact: 0 weight / 0 scale byte mismatches)
+  [PASS] W6 -> MXFP8 L1 expansion GPU == host (byte-exact)
+  [PASS] dequant(expanded W6) == dequant(E2M3 codes) (exact)
+  accuracy vs MXFP8 (weights: 4243456 values; outputs: fp64, M=16 rows):
+    W6 weights  rel_L2 0.011322  cos 0.99993593  max_abs 0.001953 (|w|max 0.1562)  exact 78.91%
+    W4 weights  rel_L2 0.123131  cos 0.99239964  max_abs 0.03125  exact 19.13%
+    W6 outputs  rel_L2 0.011463  cos 0.99993431  max_abs 0.09827 (|y|max 8.885)
+    W4 outputs  rel_L2 0.124184  cos 0.99226413  max_abs 1.247
+  [PASS] MXFP8 launch
+  [PASS] W6A8 GEMV == host FP32 emulation (0-ULP) M= 1: 6 configs x 1184 outputs, 0 BF16 mismatches
+  [PASS] WK=4 W6A8 GEMV == MXFP8 GEMV on expanded weights (0-ULP) M= 1: 0 mismatches
+  [PASS] MXFP8 launch
+  [PASS] W6A8 GEMV == host FP32 emulation (0-ULP) M= 6: 6 configs x 7104 outputs, 0 BF16 mismatches
+  [PASS] WK=4 W6A8 GEMV == MXFP8 GEMV on expanded weights (0-ULP) M= 6: 0 mismatches
+  [PASS] MXFP8 launch
+  [PASS] W6A8 GEMV == host FP32 emulation (0-ULP) M=16: 6 configs x 18944 outputs, 0 BF16 mismatches
+  [PASS] WK=4 W6A8 GEMV == MXFP8 GEMV on expanded weights (0-ULP) M=16: 0 mismatches
+  [PASS] MXFP8 launch
+  [PASS] W6A8 GEMV == host FP32 emulation (0-ULP) M=32: 6 configs x 37888 outputs, 0 BF16 mismatches
+  [PASS] WK=4 W6A8 GEMV == MXFP8 GEMV on expanded weights (0-ULP) M=32: 0 mismatches
+  [PASS] wide launch == 16-row launches (0-ULP) M=32: 0 mismatches
+  [PASS] MXFP8 launch
+  [PASS] W6A8 GEMV == host FP32 emulation (0-ULP) M=48: 6 configs x 56832 outputs, 0 BF16 mismatches
+  [PASS] WK=4 W6A8 GEMV == MXFP8 GEMV on expanded weights (0-ULP) M=48: 0 mismatches
+  [PASS] wide launch == 16-row launches (0-ULP) M=48: 0 mismatches
+  [PASS] MXFP8 launch
+  [PASS] W6A8 GEMV == host FP32 emulation (0-ULP) M=64: 6 configs x 75776 outputs, 0 BF16 mismatches
+  [PASS] WK=4 W6A8 GEMV == MXFP8 GEMV on expanded weights (0-ULP) M=64: 0 mismatches
+  [PASS] wide launch == 16-row launches (0-ULP) M=64: 0 mismatches
+  M= 1  MXFP8    25.50 us  171.6 GB/s | W4A8    18.24 us  123.6 GB/s | W6A8    21.31 us  155.6 GB/s (x1.20 vs MXFP8, best MT1_WN1_WK8_KU2_OCC2 21.31 us)
+        cfgs (us): MT1_WN1_WK8_KU2_OCC2=21.3 MT1_WN1_WK8_KU4_OCC2=23.4 MT1_WN1_WK16_KU2_OCC1=23.3 MT1_WN2_WK4_KU4_OCC2=23.4 MT1_WN1_WK4_KU2_OCC4=22.3 MT1_WN1_WK4_KU4_OCC4=24.4
+  M= 6  MXFP8    28.48 us  153.7 GB/s | W4A8    19.23 us  117.2 GB/s | W6A8    22.34 us  148.4 GB/s (x1.28 vs MXFP8, best MT1_WN1_WK8_KU2_OCC2 22.34 us)
+        cfgs (us): MT1_WN1_WK8_KU2_OCC2=22.3 MT1_WN1_WK8_KU4_OCC2=25.4 MT1_WN1_WK16_KU2_OCC1=23.4 MT1_WN2_WK4_KU4_OCC2=26.4 MT1_WN1_WK4_KU2_OCC4=23.4 MT1_WN1_WK4_KU4_OCC4=26.4
+  M=16  MXFP8    28.51 us  153.5 GB/s | W4A8    20.29 us  111.1 GB/s | W6A8    22.34 us  148.4 GB/s (x1.28 vs MXFP8, best MT1_WN1_WK8_KU2_OCC2 22.37 us)
+        cfgs (us): MT1_WN1_WK8_KU2_OCC2=22.4 MT1_WN1_WK8_KU4_OCC2=28.5 MT1_WN1_WK16_KU2_OCC1=23.4 MT1_WN2_WK4_KU4_OCC2=28.5 MT1_WN1_WK4_KU2_OCC4=24.4 MT1_WN1_WK4_KU4_OCC4=28.6
+  M=32  MXFP8    32.48 us  134.7 GB/s | W4A8     0.00 us    0.0 GB/s | W6A8    32.61 us  101.7 GB/s (x1.00 vs MXFP8, best MT1_WN1_WK4_KU2_OCC4 26.43 us)
+        cfgs (us): MT1_WN1_WK8_KU2_OCC2=32.6 MT1_WN1_WK8_KU4_OCC2=31.5 MT1_WN1_WK16_KU2_OCC1=30.5 MT1_WN2_WK4_KU4_OCC2=30.5 MT1_WN1_WK4_KU2_OCC4=26.4 MT1_WN1_WK4_KU4_OCC4=30.6
+  M=64  MXFP8    94.21 us   46.5 GB/s | W4A8     0.00 us    0.0 GB/s | W6A8    57.18 us   58.0 GB/s (x1.65 vs MXFP8, best MT1_WN1_WK16_KU2_OCC1 57.22 us)
+        cfgs (us): MT1_WN1_WK8_KU2_OCC2=85.8 MT1_WN1_WK8_KU4_OCC2=85.9 MT1_WN1_WK16_KU2_OCC1=57.2 MT1_WN2_WK4_KU4_OCC2=63.3 MT1_WN1_WK4_KU2_OCC4=85.8 MT1_WN1_WK4_KU4_OCC4=85.9
+
+=== vocab.lm_head.w [27312 x 7168] (real) ===
+  [PASS] W6/W4 quantize + expand launches
+  [PASS] no NaN E4M3 bytes / reserved scales
+  [PASS] W6 quantizer GPU == host reference (byte-exact: 0 weight / 0 scale byte mismatches)
+  [PASS] W6 -> MXFP8 L1 expansion GPU == host (byte-exact)
+  [PASS] dequant(expanded W6) == dequant(E2M3 codes) (exact)
+  accuracy vs MXFP8 (weights: 195772416 values; outputs: fp64, M=16 rows):
+    W6 weights  rel_L2 0.012335  cos 0.99992396  max_abs 0.003906 (|w|max 0.3125)  exact 77.47%
+    W4 weights  rel_L2 0.122857  cos 0.99243536  max_abs 0.0625  exact 19.09%
+    W6 outputs  rel_L2 0.012501  cos 0.99992190  max_abs 0.2183 (|y|max 16.65)
+    W4 outputs  rel_L2 0.122916  cos 0.99242827  max_abs 2.195
+  [PASS] MXFP8 launch
+  [PASS] W6A8 GEMV == host FP32 emulation (0-ULP) M= 1: 6 configs x 27312 outputs, 0 BF16 mismatches
+  [PASS] WK=4 W6A8 GEMV == MXFP8 GEMV on expanded weights (0-ULP) M= 1: 0 mismatches
+  [PASS] MXFP8 launch
+  [PASS] W6A8 GEMV == host FP32 emulation (0-ULP) M= 6: 6 configs x 163872 outputs, 0 BF16 mismatches
+  [PASS] WK=4 W6A8 GEMV == MXFP8 GEMV on expanded weights (0-ULP) M= 6: 0 mismatches
+  [PASS] MXFP8 launch
+  [PASS] W6A8 GEMV == host FP32 emulation (0-ULP) M=16: 6 configs x 436992 outputs, 0 BF16 mismatches
+  [PASS] WK=4 W6A8 GEMV == MXFP8 GEMV on expanded weights (0-ULP) M=16: 0 mismatches
+  [PASS] MXFP8 launch
+  [PASS] W6A8 GEMV == host FP32 emulation (0-ULP) M=32: 6 configs x 873984 outputs, 0 BF16 mismatches
+  [PASS] WK=4 W6A8 GEMV == MXFP8 GEMV on expanded weights (0-ULP) M=32: 0 mismatches
+  [PASS] wide launch == 16-row launches (0-ULP) M=32: 0 mismatches
+  [PASS] MXFP8 launch
+  [PASS] W6A8 GEMV == host FP32 emulation (0-ULP) M=48: 6 configs x 1310976 outputs, 0 BF16 mismatches
+  [PASS] WK=4 W6A8 GEMV == MXFP8 GEMV on expanded weights (0-ULP) M=48: 0 mismatches
+  [PASS] wide launch == 16-row launches (0-ULP) M=48: 0 mismatches
+  [PASS] MXFP8 launch
+  [PASS] W6A8 GEMV == host FP32 emulation (0-ULP) M=64: 6 configs x 1747968 outputs, 0 BF16 mismatches
+  [PASS] WK=4 W6A8 GEMV == MXFP8 GEMV on expanded weights (0-ULP) M=64: 0 mismatches
+  [PASS] wide launch == 16-row launches (0-ULP) M=64: 0 mismatches
+  M= 1  MXFP8   888.64 us  227.2 GB/s | W4A8   453.47 us  229.4 GB/s | W6A8   649.86 us  235.4 GB/s (x1.37 vs MXFP8, best MT1_WN1_WK16_KU2_OCC1 648.03 us)
+        cfgs (us): MT1_WN1_WK8_KU2_OCC2=660.3 MT1_WN1_WK8_KU4_OCC2=660.3 MT1_WN1_WK16_KU2_OCC1=648.0 MT1_WN2_WK4_KU4_OCC2=670.5 MT1_WN1_WK4_KU2_OCC4=669.5 MT1_WN1_WK4_KU4_OCC4=673.8
+  M= 6  MXFP8   888.67 us  227.2 GB/s | W4A8   455.52 us  228.3 GB/s | W6A8   650.08 us  235.3 GB/s (x1.37 vs MXFP8, best MT1_WN1_WK16_KU2_OCC1 650.05 us)
+        cfgs (us): MT1_WN1_WK8_KU2_OCC2=661.3 MT1_WN1_WK8_KU4_OCC2=664.4 MT1_WN1_WK16_KU2_OCC1=650.0 MT1_WN2_WK4_KU4_OCC2=676.7 MT1_WN1_WK4_KU2_OCC4=673.6 MT1_WN1_WK4_KU4_OCC4=677.7
+  M=16  MXFP8   892.77 us  226.1 GB/s | W4A8   469.86 us  221.4 GB/s | W6A8   652.16 us  234.5 GB/s (x1.37 vs MXFP8, best MT1_WN1_WK16_KU2_OCC1 653.15 us)
+        cfgs (us): MT1_WN1_WK8_KU2_OCC2=664.4 MT1_WN1_WK8_KU4_OCC2=671.6 MT1_WN1_WK16_KU2_OCC1=653.2 MT1_WN2_WK4_KU4_OCC2=682.8 MT1_WN1_WK4_KU2_OCC4=678.7 MT1_WN1_WK4_KU4_OCC4=684.9
+  M=32  MXFP8   903.01 us  223.6 GB/s | W4A8     0.00 us    0.0 GB/s | W6A8   707.55 us  216.2 GB/s (x1.28 vs MXFP8, best MT1_WN2_WK4_KU4_OCC2 712.64 us)
+        cfgs (us): MT1_WN1_WK8_KU2_OCC2=1103.7 MT1_WN1_WK8_KU4_OCC2=1060.8 MT1_WN1_WK16_KU2_OCC1=892.8 MT1_WN2_WK4_KU4_OCC2=712.6 MT1_WN1_WK4_KU2_OCC4=1073.0 MT1_WN1_WK4_KU4_OCC4=845.8
+  M=64  MXFP8  2915.17 us   69.3 GB/s | W4A8     0.00 us    0.0 GB/s | W6A8  2312.00 us   66.2 GB/s (x1.26 vs MXFP8, best MT1_WN1_WK16_KU2_OCC1 2310.98 us)
+        cfgs (us): MT1_WN1_WK8_KU2_OCC2=3200.9 MT1_WN1_WK8_KU4_OCC2=3200.8 MT1_WN1_WK16_KU2_OCC1=2311.0 MT1_WN2_WK4_KU4_OCC2=2796.4 MT1_WN1_WK4_KU2_OCC4=3300.2 MT1_WN1_WK4_KU4_OCC4=3300.3
+
+=== L03.q_b.w [3072 x 1536] (real) ===
+  [PASS] W6/W4 quantize + expand launches
+  [PASS] no NaN E4M3 bytes / reserved scales
+  [PASS] W6 quantizer GPU == host reference (byte-exact: 0 weight / 0 scale byte mismatches)
+  [PASS] W6 -> MXFP8 L1 expansion GPU == host (byte-exact)
+  [PASS] dequant(expanded W6) == dequant(E2M3 codes) (exact)
+  accuracy vs MXFP8 (weights: 4718592 values; outputs: fp64, M=16 rows):
+    W6 weights  rel_L2 0.011982  cos 0.99992825  max_abs 0.003906 (|w|max 0.375)  exact 77.33%
+    W4 weights  rel_L2 0.122909  cos 0.99243203  max_abs 0.0625  exact 19.12%
+    W6 outputs  rel_L2 0.011825  cos 0.99993009  max_abs 0.1369 (|y|max 9.848)
+    W4 outputs  rel_L2 0.121970  cos 0.99254823  max_abs 1.26
+  [PASS] MXFP8 launch
+  [PASS] W6A8 GEMV == host FP32 emulation (0-ULP) M= 1: 6 configs x 3072 outputs, 0 BF16 mismatches
+  [PASS] WK=4 W6A8 GEMV == MXFP8 GEMV on expanded weights (0-ULP) M= 1: 0 mismatches
+  [PASS] MXFP8 launch
+  [PASS] W6A8 GEMV == host FP32 emulation (0-ULP) M= 6: 6 configs x 18432 outputs, 0 BF16 mismatches
+  [PASS] WK=4 W6A8 GEMV == MXFP8 GEMV on expanded weights (0-ULP) M= 6: 0 mismatches
+  [PASS] MXFP8 launch
+  [PASS] W6A8 GEMV == host FP32 emulation (0-ULP) M=16: 6 configs x 49152 outputs, 0 BF16 mismatches
+  [PASS] WK=4 W6A8 GEMV == MXFP8 GEMV on expanded weights (0-ULP) M=16: 0 mismatches
+  [PASS] MXFP8 launch
+  [PASS] W6A8 GEMV == host FP32 emulation (0-ULP) M=32: 6 configs x 98304 outputs, 0 BF16 mismatches
+  [PASS] WK=4 W6A8 GEMV == MXFP8 GEMV on expanded weights (0-ULP) M=32: 0 mismatches
+  [PASS] wide launch == 16-row launches (0-ULP) M=32: 0 mismatches
+  [PASS] MXFP8 launch
+  [PASS] W6A8 GEMV == host FP32 emulation (0-ULP) M=48: 6 configs x 147456 outputs, 0 BF16 mismatches
+  [PASS] WK=4 W6A8 GEMV == MXFP8 GEMV on expanded weights (0-ULP) M=48: 0 mismatches
+  [PASS] wide launch == 16-row launches (0-ULP) M=48: 0 mismatches
+  [PASS] MXFP8 launch
+  [PASS] W6A8 GEMV == host FP32 emulation (0-ULP) M=64: 6 configs x 196608 outputs, 0 BF16 mismatches
+  [PASS] WK=4 W6A8 GEMV == MXFP8 GEMV on expanded weights (0-ULP) M=64: 0 mismatches
+  [PASS] wide launch == 16-row launches (0-ULP) M=64: 0 mismatches
+  M= 1  MXFP8    29.50 us  164.9 GB/s | W4A8    16.29 us  153.9 GB/s | W6A8    22.34 us  165.0 GB/s (x1.32 vs MXFP8, best MT1_WN1_WK8_KU2_OCC2 21.34 us)
+        cfgs (us): MT1_WN1_WK8_KU2_OCC2=21.3 MT1_WN1_WK8_KU4_OCC2=22.3 MT1_WN1_WK16_KU2_OCC1=22.4 MT1_WN2_WK4_KU4_OCC2=24.3 MT1_WN1_WK4_KU2_OCC4=22.4 MT1_WN1_WK4_KU4_OCC4=23.4
+  M= 6  MXFP8    29.54 us  164.7 GB/s | W4A8    17.25 us  145.3 GB/s | W6A8    22.34 us  165.0 GB/s (x1.32 vs MXFP8, best MT1_WN1_WK8_KU2_OCC2 22.34 us)
+        cfgs (us): MT1_WN1_WK8_KU2_OCC2=22.3 MT1_WN1_WK8_KU4_OCC2=22.3 MT1_WN1_WK16_KU2_OCC1=22.4 MT1_WN2_WK4_KU4_OCC2=24.4 MT1_WN1_WK4_KU2_OCC4=23.4 MT1_WN1_WK4_KU4_OCC4=24.6
+  M=16  MXFP8    30.53 us  159.4 GB/s | W4A8    17.34 us  144.5 GB/s | W6A8    22.34 us  165.0 GB/s (x1.37 vs MXFP8, best MT1_WN1_WK8_KU2_OCC2 22.37 us)
+        cfgs (us): MT1_WN1_WK8_KU2_OCC2=22.4 MT1_WN1_WK8_KU4_OCC2=23.4 MT1_WN1_WK16_KU2_OCC1=24.4 MT1_WN2_WK4_KU4_OCC2=26.4 MT1_WN1_WK4_KU2_OCC4=24.4 MT1_WN1_WK4_KU4_OCC4=25.4
+  M=32  MXFP8    31.62 us  153.9 GB/s | W4A8     0.00 us    0.0 GB/s | W6A8    24.38 us  151.2 GB/s (x1.30 vs MXFP8, best MT1_WN1_WK8_KU2_OCC2 24.38 us)
+        cfgs (us): MT1_WN1_WK8_KU2_OCC2=24.4 MT1_WN1_WK8_KU4_OCC2=24.4 MT1_WN1_WK16_KU2_OCC1=26.4 MT1_WN2_WK4_KU4_OCC2=28.5 MT1_WN1_WK4_KU2_OCC4=25.5 MT1_WN1_WK4_KU4_OCC4=28.5
+  M=64  MXFP8    52.06 us   93.5 GB/s | W4A8     0.00 us    0.0 GB/s | W6A8    44.90 us   82.1 GB/s (x1.16 vs MXFP8, best MT1_WN2_WK4_KU4_OCC2 44.90 us)
+        cfgs (us): MT1_WN1_WK8_KU2_OCC2=59.2 MT1_WN1_WK8_KU4_OCC2=59.2 MT1_WN1_WK16_KU2_OCC1=57.2 MT1_WN2_WK4_KU4_OCC2=44.9 MT1_WN1_WK4_KU2_OCC4=57.2 MT1_WN1_WK4_KU4_OCC4=57.2
+
+=== L03.kv_b.w [4096 x 512] (real) ===
+  [PASS] W6/W4 quantize + expand launches
+  [PASS] no NaN E4M3 bytes / reserved scales
+  [PASS] W6 quantizer GPU == host reference (byte-exact: 0 weight / 0 scale byte mismatches)
+  [PASS] W6 -> MXFP8 L1 expansion GPU == host (byte-exact)
+  [PASS] dequant(expanded W6) == dequant(E2M3 codes) (exact)
+  accuracy vs MXFP8 (weights: 2097152 values; outputs: fp64, M=16 rows):
+    W6 weights  rel_L2 0.011328  cos 0.99993586  max_abs 0.001953 (|w|max 0.1875)  exact 78.26%
+    W4 weights  rel_L2 0.122357  cos 0.99250313  max_abs 0.03125  exact 19.28%
+    W6 outputs  rel_L2 0.011261  cos 0.99993662  max_abs 0.08134 (|y|max 5.854)
+    W4 outputs  rel_L2 0.122084  cos 0.99253484  max_abs 0.7332
+  [PASS] MXFP8 launch
+  [PASS] W6A8 GEMV == host FP32 emulation (0-ULP) M= 1: 6 configs x 4096 outputs, 0 BF16 mismatches
+  [PASS] WK=4 W6A8 GEMV == MXFP8 GEMV on expanded weights (0-ULP) M= 1: 0 mismatches
+  [PASS] MXFP8 launch
+  [PASS] W6A8 GEMV == host FP32 emulation (0-ULP) M= 6: 6 configs x 24576 outputs, 0 BF16 mismatches
+  [PASS] WK=4 W6A8 GEMV == MXFP8 GEMV on expanded weights (0-ULP) M= 6: 0 mismatches
+  [PASS] MXFP8 launch
+  [PASS] W6A8 GEMV == host FP32 emulation (0-ULP) M=16: 6 configs x 65536 outputs, 0 BF16 mismatches
+  [PASS] WK=4 W6A8 GEMV == MXFP8 GEMV on expanded weights (0-ULP) M=16: 0 mismatches
+  [PASS] MXFP8 launch
+  [PASS] W6A8 GEMV == host FP32 emulation (0-ULP) M=32: 6 configs x 131072 outputs, 0 BF16 mismatches
+  [PASS] WK=4 W6A8 GEMV == MXFP8 GEMV on expanded weights (0-ULP) M=32: 0 mismatches
+  [PASS] wide launch == 16-row launches (0-ULP) M=32: 0 mismatches
+  [PASS] MXFP8 launch
+  [PASS] W6A8 GEMV == host FP32 emulation (0-ULP) M=48: 6 configs x 196608 outputs, 0 BF16 mismatches
+  [PASS] WK=4 W6A8 GEMV == MXFP8 GEMV on expanded weights (0-ULP) M=48: 0 mismatches
+  [PASS] wide launch == 16-row launches (0-ULP) M=48: 0 mismatches
+  [PASS] MXFP8 launch
+  [PASS] W6A8 GEMV == host FP32 emulation (0-ULP) M=64: 6 configs x 262144 outputs, 0 BF16 mismatches
+  [PASS] WK=4 W6A8 GEMV == MXFP8 GEMV on expanded weights (0-ULP) M=64: 0 mismatches
+  [PASS] wide launch == 16-row launches (0-ULP) M=64: 0 mismatches
+  M= 1  MXFP8    14.21 us  152.2 GB/s | W4A8    10.05 us  110.9 GB/s | W6A8    12.10 us  135.4 GB/s (x1.17 vs MXFP8, best MT1_WN1_WK4_KU2_OCC4 12.10 us)
+        cfgs (us): MT1_WN1_WK8_KU2_OCC2=14.1 MT1_WN1_WK8_KU4_OCC2=14.1 MT1_WN1_WK16_KU2_OCC1=18.3 MT1_WN2_WK4_KU4_OCC2=12.1 MT1_WN1_WK4_KU2_OCC4=12.1 MT1_WN1_WK4_KU4_OCC4=12.1
+  M= 6  MXFP8    16.19 us  133.6 GB/s | W4A8    10.24 us  108.8 GB/s | W6A8    12.10 us  135.4 GB/s (x1.34 vs MXFP8, best MT1_WN2_WK4_KU4_OCC2 12.10 us)
+        cfgs (us): MT1_WN1_WK8_KU2_OCC2=14.2 MT1_WN1_WK8_KU4_OCC2=14.2 MT1_WN1_WK16_KU2_OCC1=18.3 MT1_WN2_WK4_KU4_OCC2=12.1 MT1_WN1_WK4_KU2_OCC4=12.1 MT1_WN1_WK4_KU4_OCC4=12.1
+  M=16  MXFP8    16.22 us  133.3 GB/s | W4A8    12.10 us   92.1 GB/s | W6A8    12.16 us  134.7 GB/s (x1.33 vs MXFP8, best MT1_WN1_WK4_KU2_OCC4 12.10 us)
+        cfgs (us): MT1_WN1_WK8_KU2_OCC2=14.1 MT1_WN1_WK8_KU4_OCC2=14.1 MT1_WN1_WK16_KU2_OCC1=20.3 MT1_WN2_WK4_KU4_OCC2=12.2 MT1_WN1_WK4_KU2_OCC4=12.1 MT1_WN1_WK4_KU4_OCC4=12.1
+  M=32  MXFP8    16.35 us  132.3 GB/s | W4A8     0.00 us    0.0 GB/s | W6A8    14.18 us  115.6 GB/s (x1.15 vs MXFP8, best MT1_WN2_WK4_KU4_OCC2 14.14 us)
+        cfgs (us): MT1_WN1_WK8_KU2_OCC2=14.2 MT1_WN1_WK8_KU4_OCC2=14.2 MT1_WN1_WK16_KU2_OCC1=22.4 MT1_WN2_WK4_KU4_OCC2=14.1 MT1_WN1_WK4_KU2_OCC4=14.1 MT1_WN1_WK4_KU4_OCC4=14.1
+  M=64  MXFP8    24.42 us   88.6 GB/s | W4A8     0.00 us    0.0 GB/s | W6A8    20.32 us   80.6 GB/s (x1.20 vs MXFP8, best MT1_WN2_WK4_KU4_OCC2 20.32 us)
+        cfgs (us): MT1_WN1_WK8_KU2_OCC2=26.4 MT1_WN1_WK8_KU4_OCC2=26.6 MT1_WN1_WK16_KU2_OCC1=33.0 MT1_WN2_WK4_KU4_OCC2=20.3 MT1_WN1_WK4_KU2_OCC4=22.3 MT1_WN1_WK4_KU4_OCC4=22.3
+
+=== summary (cold L2, default configs; accuracy vs MXFP8) ===
+  tensor                   shape     W6 w rel_L2 / cos     W4 w rel_L2 / cos | M=1 us  8 / 4 / 6            M=6 us  8 / 4 / 6            M=16 us 8 / 4 / 6
+  L00.qkvg.w           8192x7168  0.012070/0.9999272  0.122458/0.9924877 |   276.3/ 144.2/ 201.6         284.5/ 147.4/ 205.7         288.6/ 149.3/ 204.4
+  L00.o_proj.w         7168x2048  0.012785/0.9999183  0.125156/0.9921450 |    73.6/  40.8/  55.1          74.6/  41.8/  55.1          74.7/  40.8/  55.1
+  L01.down_proj.w       608x7168  0.012038/0.9999276  0.121712/0.9925783 |    28.5/  18.2/  22.3          32.6/  20.3/  24.4          36.7/  22.3/  26.4
+  L01.up_proj.w        1184x3584  0.011322/0.9999359  0.123131/0.9923996 |    25.5/  18.2/  21.3          28.5/  19.2/  22.3          28.5/  20.3/  22.3
+  vocab.lm_head.w     27312x7168  0.012335/0.9999240  0.122857/0.9924354 |   888.6/ 453.5/ 649.9         888.7/ 455.5/ 650.1         892.8/ 469.9/ 652.2
+  L03.q_b.w            3072x1536  0.011982/0.9999282  0.122909/0.9924320 |    29.5/  16.3/  22.3          29.5/  17.2/  22.3          30.5/  17.3/  22.3
+  L03.kv_b.w            4096x512  0.011328/0.9999359  0.122357/0.9925031 |    14.2/  10.0/  12.1          16.2/  10.2/  12.1          16.2/  12.1/  12.2
+  output rel_L2 vs MXFP8 (M=16, fp64): L00.qkvg.w W6 0.01207 W4 0.12204; L00.o_proj.w W6 0.01339 W4 0.12626; L01.down_proj.w W6 0.01208 W4 0.12187; L01.up_proj.w W6 0.01146 W4 0.12418; vocab.lm_head.w W6 0.01250 W4 0.12292; L03.q_b.w W6 0.01183 W4 0.12197; L03.kv_b.w W6 0.01126 W4 0.12208;
+
+=== full pack: every MXFP8 L1 tensor -> W6 / W4 on the GPU ===
+  [PASS] full pack: no NaN E4M3 bytes / reserved scales
+  --turbo set (attn/MLA/dense FFN/MoE TP6)  469 tensors   7.31 Gweights | MXFP8  7.020 GiB  W6  5.318 GiB (saves  1.702 GiB)  W4  3.616 GiB (saves  3.404 GiB)
+                                     weight rel_L2 vs MXFP8: W6 0.011844  W4 0.122009 | max_abs W6 0.03125 W4 0.5 | GPU convert W6 98.2 ms (77 GB/s in)  W4 89.0 ms
+  other MXFP8 (lm_head, kv_b, KDA f/b, ...)  316 tensors   0.98 Gweights | MXFP8  0.939 GiB  W6  0.711 GiB (saves  0.228 GiB)  W4  0.484 GiB (saves  0.455 GiB)
+                                     weight rel_L2 vs MXFP8: W6 0.011732  W4 0.122530 | max_abs W6 0.0625 W4 1 | GPU convert W6 16.6 ms (61 GB/s in)  W4 13.2 ms
+  all MXFP8 L1 tensors                785 tensors   8.29 Gweights | MXFP8  7.959 GiB  W6  6.030 GiB (saves  1.929 GiB)  W4  4.100 GiB (saves  3.859 GiB)
+                                     weight rel_L2 vs MXFP8: W6 0.011820  W4 0.122124 | max_abs W6 0.0625 W4 1 | GPU convert W6 114.8 ms (74 GB/s in)  W4 102.2 ms
+  wall time incl. pread + H2D + both converters + error kernels: 1.7 s
+
+ALL PASS (0 failures)
