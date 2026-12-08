@@ -1,0 +1,424 @@
+// test_spec_horizon_host.cpp — Host-only unit tests for the C=1 adaptive verify horizon and the
+// SAM-Grace fusion / feedback fixes.
+//
+//   1. SAM fusion: a consensus boost of a shared parent re-scores its existing descendants before
+//      best-first selection, and the output tree reports which rows SAM introduced.
+//   2. SAM feedback: the acceptance EMA counts only committed rows that SAM introduced.
+//   3. Adaptive horizon: low-confidence early exit, path-gated deep extension, legacy equivalence
+//      of the confidence-gated path, and strict clamping to the remaining context / max_tokens.
+//
+// Build: make -C spec_boost_v7 test_spec_horizon_host                (CUDA headers from CUDA_HOME)
+//        make -C spec_boost_v7 test_spec_horizon_host HOST_STUBS=1   (no CUDA toolkit required)
+#include "kimi_spec_boost_v7.h"
+#include "spec_horizon.hpp"
+
+#include <algorithm>
+#include <cmath>
+#include <cstdio>
+#include <cstring>
+#include <limits>
+#include <vector>
+
+namespace {
+
+int g_fail = 0;
+
+#define CHECK(cond, ...)                                                   \
+    do {                                                                   \
+        if (!(cond)) {                                                     \
+            std::printf("  [FAIL] %s:%d: ", __FILE__, __LINE__);           \
+            std::printf(__VA_ARGS__);                                      \
+            std::printf("\n");                                             \
+            g_fail++;                                                      \
+        }                                                                  \
+    } while (0)
+
+using kimi::spec_boost::SpecHorizonPolicy;
+using kimi::spec_boost::spec_horizon_row_cap;
+using kimi::spec_boost::spec_horizon_rows;
+
+// Appends node (token, parent, draft_prob) to t and keeps depths / ancestor_mask / path_prob valid.
+uint32_t add_node(DSparkDraftTree& t, uint32_t token, int32_t parent, float draft_prob) {
+    const uint32_t i = t.num_nodes++;
+    t.tokens[i] = token;
+    t.parents[i] = parent;
+    t.draft_prob[i] = draft_prob;
+    if (parent < 0) {
+        t.depths[i] = 0u;
+        t.ancestor_mask[i] = 1u;
+        t.path_prob[i] = 1.0f;
+    } else {
+        t.depths[i] = t.depths[parent] + 1u;
+        t.ancestor_mask[i] = t.ancestor_mask[parent] | (1u << i);
+        t.path_prob[i] = t.path_prob[parent] * draft_prob;
+    }
+    return i;
+}
+
+int32_t find_child(const DSparkDraftTree& t, int32_t parent, uint32_t token) {
+    for (uint32_t i = 1u; i < t.num_nodes; i++) {
+        if (t.parents[i] == parent && t.tokens[i] == token) return int32_t(i);
+    }
+    return -1;
+}
+
+// ---------------------------------------------------------------------------------------------
+// 1. SAM fusion: parent boost re-scores descendants; sam_node_mask marks SAM-only rows.
+// ---------------------------------------------------------------------------------------------
+constexpr uint32_t kRoot = 7u, kA = 100u, kB = 200u, kA1 = 101u, kB1 = 201u, kSam = 150u;
+
+// DSpark tree:  root -> A (0.50) -> A1 (0.80)     path(A1) = 0.400
+//               root -> B (0.45) -> B1 (0.95)     path(B1) = 0.4275
+// SAM agrees on root -> A (consensus boost to ~0.71) and proposes A -> 150. After the boost,
+// path(A1) is ~0.57 > path(B) = 0.45 > path(B1): with a 5-row budget the fresh ranking keeps A1
+// and drops B1. A stale descendant score (0.400 < 0.4275) would keep B1 and drop A1.
+DSparkDraftTree make_shared_parent_tree() {
+    DSparkDraftTree t{};
+    add_node(t, kRoot, -1, 1.0f);
+    const uint32_t a = add_node(t, kA, 0, 0.50f);
+    const uint32_t b = add_node(t, kB, 0, 0.45f);
+    add_node(t, kA1, int32_t(a), 0.80f);
+    add_node(t, kB1, int32_t(b), 0.95f);
+    t.root_kv_len = 64u;
+    t.beam_passes_used = 1u;
+    for (uint32_t d = 0u; d < DSPARK_BLOCK_SIZE; d++) t.step_conf[d] = 0.6f;
+    return t;
+}
+
+void test_sam_parent_boost_rescores_descendants() {
+    std::printf("[TEST] SAM fusion: parent consensus boost re-scores existing descendants\n");
+    SamGraceCtx* sam = nullptr;
+    CHECK(sam_grace_init(nullptr, &sam) == KIMI_FAST_OK && sam, "sam_grace_init failed");
+    if (!sam) return;
+    // Session history: the 6-token context followed by root -> A -> 150 (match length 7 at root).
+    const std::vector<uint32_t> hist = {11u, 12u, 13u, 14u, 15u, 16u, kRoot, kA, kSam};
+    CHECK(sam_grace_ingest_session(sam, hist.data(), uint32_t(hist.size())) == KIMI_FAST_OK, "ingest failed");
+    const uint32_t tail[] = {11u, 12u, 13u, 14u, 15u, 16u};
+
+    DSparkDraftTree t = make_shared_parent_tree();
+    SamFuseStats fs{};
+    CHECK(sam_grace_fuse_tree(sam, tail, 6u, 5u, 1u, &t, nullptr, &fs) == KIMI_FAST_OK, "fuse failed");
+    CHECK(t.num_nodes == 5u, "fused tree has %u rows, want 5", t.num_nodes);
+    const int32_t a = find_child(t, 0, kA);
+    const int32_t a1 = (a >= 0) ? find_child(t, a, kA1) : -1;
+    const int32_t s = (a >= 0) ? find_child(t, a, kSam) : -1;
+    const int32_t b = find_child(t, 0, kB);
+    const int32_t b1 = (b >= 0) ? find_child(t, b, kB1) : -1;
+    CHECK(a >= 0 && s >= 0, "SAM branch root->A->150 missing (A=%d, 150=%d)", a, s);
+    CHECK(a1 >= 0, "boosted parent's descendant A1 was dropped (stale descendant score)");
+    CHECK(b >= 0 && b1 < 0, "B1 (0.4275) outranked the re-scored A1 (B=%d, B1=%d)", b, b1);
+    if (a >= 0 && a1 >= 0) {
+        CHECK(t.draft_prob[a] > 0.70f && t.draft_prob[a] < 0.75f, "A boost %.4f", t.draft_prob[a]);
+        CHECK(std::fabs(t.path_prob[a1] - t.path_prob[a] * 0.80f) < 1e-6f,
+              "A1 path %.4f != A path * 0.80", t.path_prob[a1]);
+        CHECK(t.path_prob[a1] > 0.55f, "A1 path %.4f, want > 0.55 (was 0.40 before the boost)", t.path_prob[a1]);
+    }
+    // Only the SAM-introduced row carries a mask bit; the consensus row A stays DSpark-origin.
+    CHECK(s >= 0 && fs.sam_node_mask == (1u << uint32_t(s)),
+          "sam_node_mask 0x%x, want only row %d", fs.sam_node_mask, s);
+    CHECK(fs.sam_nodes_added == 1u && fs.stitched_nodes == 0u, "stats added=%u stitched=%u",
+          fs.sam_nodes_added, fs.stitched_nodes);
+    for (uint32_t i = 1u; i < t.num_nodes; i++) {
+        CHECK(t.parents[i] >= 0 && uint32_t(t.parents[i]) < i, "row %u not topological", i);
+    }
+
+    // Deep boost: descendants two levels below the boosted node are refreshed too, so a boosted
+    // grandchild chain still outranks a competitor that only beat its stale score.
+    DSparkDraftTree d{};
+    add_node(d, kRoot, -1, 1.0f);
+    const uint32_t da = add_node(d, kA, 0, 0.50f);
+    const uint32_t da1 = add_node(d, kA1, int32_t(da), 0.90f);   // 0.450 stale
+    add_node(d, 102u, int32_t(da1), 0.90f);                      // 0.405 stale
+    const uint32_t db = add_node(d, kB, 0, 0.47f);
+    add_node(d, kB1, int32_t(db), 0.92f);                        // 0.4324
+    for (uint32_t k = 0u; k < DSPARK_BLOCK_SIZE; k++) d.step_conf[k] = 0.6f;
+    SamFuseStats dfs{};
+    CHECK(sam_grace_fuse_tree(sam, tail, 6u, 5u, 1u, &d, nullptr, &dfs) == KIMI_FAST_OK, "deep fuse failed");
+    const int32_t ga = find_child(d, 0, kA);
+    const int32_t ga1 = (ga >= 0) ? find_child(d, ga, kA1) : -1;
+    const int32_t ga2 = (ga1 >= 0) ? find_child(d, ga1, 102u) : -1;
+    CHECK(ga2 >= 0, "grandchild of the boosted node lost to a stale-score competitor");
+    sam_grace_free(sam);
+}
+
+void test_sam_bypass_mask() {
+    std::printf("[TEST] SAM bypass: every non-root row is SAM-origin\n");
+    SamGraceCtx* sam = nullptr;
+    CHECK(sam_grace_init(nullptr, &sam) == KIMI_FAST_OK && sam, "sam_grace_init failed");
+    if (!sam) return;
+    std::vector<uint32_t> hist;
+    for (uint32_t rep = 0u; rep < 3u; rep++) {
+        for (uint32_t k = 0u; k < 24u; k++) hist.push_back(300u + k);
+    }
+    sam_grace_ingest_session(sam, hist.data(), uint32_t(hist.size()));
+    DSparkDraftTree t{};
+    SamFuseStats fs{};
+    uint32_t bypassed = 0u;
+    CHECK(sam_grace_try_bypass(sam, hist.data(), 10u, 310u, 128u, 8u, 1u, &t, nullptr, &fs, &bypassed) ==
+          KIMI_FAST_OK, "bypass failed");
+    CHECK(bypassed == 1u && t.num_nodes >= 3u, "no bypass on a 3x repeated span (rows %u)", t.num_nodes);
+    const uint32_t want = ((1u << t.num_nodes) - 1u) & ~1u;
+    CHECK(fs.sam_node_mask == want, "bypass mask 0x%x, want 0x%x", fs.sam_node_mask, want);
+    sam_grace_free(sam);
+}
+
+// ---------------------------------------------------------------------------------------------
+// 2. SAM feedback attribution.
+// ---------------------------------------------------------------------------------------------
+void test_sam_path_attribution() {
+    std::printf("[TEST] SAM feedback: only committed SAM-introduced rows count as SAM hits\n");
+    uint32_t prop = 0u, acc = 0u;
+    // Rows 1..3 DSpark, rows 4..5 SAM (mask 0b110000). DSpark path 0 -> 1 -> 2 accepted.
+    const uint32_t dspark_path[] = {0u, 1u, 2u};
+    sam_grace_count_path_hits(0x30u, 6u, dspark_path, 2u, &prop, &acc);
+    CHECK(prop == 2u && acc == 0u, "DSpark-only acceptance credited to SAM (prop %u acc %u)", prop, acc);
+    // Stitched SAM rows below a DSpark parent: 0 -> 1 (DSpark) -> 4 -> 5 (SAM).
+    const uint32_t mixed_path[] = {0u, 1u, 4u, 5u};
+    sam_grace_count_path_hits(0x30u, 6u, mixed_path, 3u, &prop, &acc);
+    CHECK(prop == 2u && acc == 2u, "mixed path prop %u acc %u, want 2/2", prop, acc);
+    // A max_tokens cut commits only the first two drafted rows.
+    sam_grace_count_path_hits(0x30u, 6u, mixed_path, 2u, &prop, &acc);
+    CHECK(prop == 2u && acc == 1u, "truncated path prop %u acc %u, want 2/1", prop, acc);
+    // Root bit, bits of trimmed rows (>= num_nodes) and out-of-range path entries are ignored.
+    const uint32_t odd_path[] = {0u, 3u, 9u};
+    sam_grace_count_path_hits(0xFFFFFFFFu, 4u, odd_path, 2u, &prop, &acc);
+    CHECK(prop == 3u && acc == 1u, "masking prop %u acc %u, want 3/1", prop, acc);
+    sam_grace_count_path_hits(0u, 6u, mixed_path, 3u, &prop, &acc);
+    CHECK(prop == 0u && acc == 0u, "empty mask prop %u acc %u", prop, acc);
+    sam_grace_count_path_hits(0x30u, 6u, nullptr, 3u, &prop, &acc);
+    CHECK(prop == 2u && acc == 0u, "null path prop %u acc %u", prop, acc);
+
+    SamGraceCtx* sam = nullptr;
+    CHECK(sam_grace_init(nullptr, &sam) == KIMI_FAST_OK && sam, "sam_grace_init failed");
+    if (!sam) return;
+    const float e0 = sam_grace_ema_acceptance(sam);
+    // The pre-fix attribution credited min(n_draft, sam_prop) = 1 here and raised the EMA.
+    sam_grace_observe_path(sam, 0x20u, 6u, dspark_path, 2u);
+    const float e1 = sam_grace_ema_acceptance(sam);
+    CHECK(std::fabs(e1 - 0.85f * e0) < 1e-6f, "EMA %.5f after a SAM miss, want %.5f", e1, 0.85f * e0);
+    // No verified SAM row: EMA untouched.
+    sam_grace_observe_path(sam, 0u, 6u, dspark_path, 2u);
+    CHECK(sam_grace_ema_acceptance(sam) == e1, "EMA moved without SAM rows");
+    sam_grace_observe_path(sam, 0x30u, 6u, mixed_path, 3u);
+    const float e2 = sam_grace_ema_acceptance(sam);
+    CHECK(std::fabs(e2 - (0.85f * e1 + 0.15f)) < 1e-6f, "EMA %.5f after a full SAM hit", e2);
+    sam_grace_free(sam);
+}
+
+// ---------------------------------------------------------------------------------------------
+// 3. Adaptive horizon.
+// ---------------------------------------------------------------------------------------------
+// Verbatim v1.2.0 KimiEngine::choose_verify_budget (before the adaptive horizon).
+uint32_t legacy_budget(const DSparkDraftTree& tree, bool has_confidence) {
+    const auto valid = [](float p) { return p >= 0.0f && p <= 1.0f; };
+    if (!has_confidence || !valid(tree.step_conf[0])) return 6;
+    if (tree.step_conf[0] < 0.35f) return 4;
+    if (!valid(tree.step_conf[1]) || !valid(tree.step_conf[2]) ||
+        tree.step_conf[0] * tree.step_conf[1] * tree.step_conf[2] < 0.80f) return 6;
+    constexpr float row_ms = 7.0f;
+    float step_ms = 94.6f;
+    float tokens = 1.0f;
+    const uint32_t nodes = std::min(tree.num_nodes, 12u);
+    for (uint32_t i = 1; i < std::min(nodes, 6u); ++i) {
+        if (!valid(tree.path_prob[i])) return 6;
+        tokens += tree.path_prob[i];
+    }
+    uint32_t cap = 6;
+    while (cap < nodes) {
+        float gain = 0.0f;
+        for (uint32_t i = cap; i < std::min(cap + 2, nodes); ++i) {
+            if (!valid(tree.path_prob[i])) return cap;
+            gain += tree.path_prob[i];
+        }
+        if (gain * step_ms <= tokens * (2 * row_ms)) break;
+        cap += 2;
+        tokens += gain;
+        step_ms += 2 * row_ms;
+    }
+    return cap;
+}
+
+// Best-first-ordered tree from a list of path probabilities (row 0 = root).
+DSparkDraftTree tree_from_paths(const std::vector<float>& paths, float c0, float c1, float c2) {
+    DSparkDraftTree t{};
+    t.num_nodes = uint32_t(paths.size());
+    for (uint32_t i = 0u; i < t.num_nodes; i++) {
+        t.tokens[i] = 1000u + i;
+        t.parents[i] = (i == 0u) ? -1 : 0;
+        t.path_prob[i] = paths[i];
+        t.draft_prob[i] = paths[i];
+    }
+    t.step_conf[0] = c0;
+    t.step_conf[1] = c1;
+    t.step_conf[2] = c2;
+    for (uint32_t d = 3u; d < DSPARK_BLOCK_SIZE; d++) t.step_conf[d] = c2;
+    return t;
+}
+
+void test_horizon_early_exit() {
+    std::printf("[TEST] Horizon: low-confidence early exit (floor M=3, cost-model guarded)\n");
+    const float nan = std::numeric_limits<float>::quiet_NaN();
+    const auto healthy = tree_from_paths({1.f, .7f, .5f, .4f, .3f, .25f, .2f, .15f}, .6f, .6f, .6f);
+    CHECK(spec_horizon_rows(healthy, true, 16u) == 6u, "healthy tree should stay at M=6");
+    CHECK(spec_horizon_rows(healthy, false, 16u) == 6u, "no confidence head -> M=6");
+    auto t = healthy;
+    t.step_conf[0] = nan;
+    CHECK(spec_horizon_rows(t, true, 16u) == 6u, "NaN step_conf -> M=6");
+
+    // Weak depth-1 confidence -> M=4 (v1.2 behavior); a weak 4th row exits to M=3.
+    t = tree_from_paths({1.f, .3f, .2f, .15f, .1f, .08f}, .2f, .5f, .5f);
+    CHECK(spec_horizon_rows(t, true, 16u) == 4u, "low conf with row3=0.15 -> M=4, got %u",
+          spec_horizon_rows(t, true, 16u));
+    t = tree_from_paths({1.f, .3f, .2f, .05f, .04f, .03f}, .2f, .5f, .5f);
+    CHECK(spec_horizon_rows(t, true, 16u) == 3u, "low conf with row3=0.05 -> M=3");
+
+    // Confident head but a thin tail: rows 4 and 5 (0.10, 0.08) are dropped, row 3 (0.25) kept.
+    t = tree_from_paths({1.f, .6f, .4f, .25f, .10f, .08f, .05f}, .6f, .6f, .6f);
+    CHECK(spec_horizon_rows(t, true, 16u) == 4u, "thin tail -> M=4, got %u", spec_horizon_rows(t, true, 16u));
+    // Never below M=3 even when every draft row is negligible.
+    t = tree_from_paths({1.f, .05f, .04f, .03f, .02f, .01f}, .6f, .6f, .6f);
+    CHECK(spec_horizon_rows(t, true, 16u) == 3u, "floor M=3, got %u", spec_horizon_rows(t, true, 16u));
+    // A strong later row blocks the exit (only a suffix of weak rows may be dropped).
+    t = tree_from_paths({1.f, .6f, .5f, .4f, .05f, .30f}, .6f, .6f, .6f);
+    CHECK(spec_horizon_rows(t, true, 16u) == 6u, "strong last row must keep M=6");
+    // Cost-model guard: with nearly free rows the exit is refused even for weak rows.
+    SpecHorizonPolicy cheap{};
+    cheap.row_ms = 0.5f;
+    t = tree_from_paths({1.f, .6f, .4f, .25f, .10f, .08f}, .6f, .6f, .6f);
+    CHECK(spec_horizon_rows(t, true, 16u, cheap) == 6u, "cheap rows must not exit early");
+    // Missing rows (small tree) keep the default budget so recycling / SAM fusion can fill it.
+    t = tree_from_paths({1.f, .05f, .04f}, .6f, .6f, .6f);
+    CHECK(spec_horizon_rows(t, true, 16u) == 6u, "3-row tree keeps the 6-row budget");
+    // Invalid probabilities disable the exit.
+    t = tree_from_paths({1.f, .6f, .4f, .25f, nan, .08f}, .6f, .6f, .6f);
+    CHECK(spec_horizon_rows(t, true, 16u) == 6u, "NaN row must not trigger an exit");
+}
+
+void test_horizon_deep_extend() {
+    std::printf("[TEST] Horizon: path-gated deep extension, floor and M<=12 ceiling\n");
+    // Confidence product 0.343 < 0.80 (v1.2 stays at 6); row 5 survival 0.60 opens extension.
+    // tokens(6) = 4.85: rows 6-7 gain 1.05 (extend), 8-9 gain 0.85 (extend), 10-11 gain 0.65 (stop).
+    const auto t = tree_from_paths({1.f, .9f, .85f, .8f, .7f, .6f, .55f, .5f, .45f, .4f, .35f, .3f, .25f},
+                                   .7f, .7f, .7f);
+    CHECK(legacy_budget(t, true) == 6u, "legacy reference changed");
+    CHECK(spec_horizon_rows(t, true, 16u) == 10u, "path-gated extension -> M=10, got %u",
+          spec_horizon_rows(t, true, 16u));
+    // Below the entry threshold the path gate stays closed.
+    const auto closed = tree_from_paths({1.f, .6f, .5f, .45f, .4f, .3f, .3f, .3f}, .7f, .7f, .7f);
+    CHECK(spec_horizon_rows(closed, true, 16u) == 6u, "row5=0.30 must not open extension");
+    // Low confidence never extends.
+    auto low = t;
+    low.step_conf[0] = 0.3f;
+    CHECK(spec_horizon_rows(low, true, 16u) == 4u, "low confidence must not extend");
+    // Floor: a pair whose best row is below 0.22 stops extension even when rows are cheap.
+    SpecHorizonPolicy cheap{};
+    cheap.row_ms = 0.5f;
+    const auto weak_pair = tree_from_paths({1.f, .9f, .85f, .8f, .7f, .6f, .21f, .2f, .5f}, .95f, .95f, .95f);
+    CHECK(spec_horizon_rows(weak_pair, true, 16u, cheap) == 6u, "floor 0.22 ignored");
+    // Ceiling: never beyond M=12, even with a 16-row, near-certain tree and free rows.
+    std::vector<float> sure(16u, 0.99f);
+    sure[0] = 1.0f;
+    const auto deep = tree_from_paths(sure, .99f, .99f, .99f);
+    CHECK(spec_horizon_rows(deep, true, 16u, cheap) == 12u, "ceiling M=12, got %u",
+          spec_horizon_rows(deep, true, 16u, cheap));
+}
+
+void test_horizon_caps() {
+    std::printf("[TEST] Horizon: strict clamps to tree budget, context and max_tokens\n");
+    const auto t = tree_from_paths({1.f, .9f, .85f, .8f, .7f, .6f, .55f, .5f, .45f, .4f, .35f, .3f, .25f},
+                                   .95f, .95f, .95f);
+    const uint32_t free_m = spec_horizon_rows(t, true, 16u);
+    CHECK(free_m >= 8u && free_m <= 12u, "unclamped deep tree M=%u", free_m);
+    for (uint32_t cap = 0u; cap <= 20u; cap++) {
+        const uint32_t m = spec_horizon_rows(t, true, cap);
+        CHECK(m >= 1u && m <= std::max(cap, 1u) && m == std::max(1u, std::min(free_m, cap)),
+              "row_cap %u -> M=%u (free %u)", cap, m, free_m);
+        const auto lowt = tree_from_paths({1.f, .3f, .2f, .05f, .04f, .03f}, .2f, .5f, .5f);
+        CHECK(spec_horizon_rows(lowt, true, cap) == std::max(1u, std::min(3u, cap)),
+              "row_cap %u on early exit", cap);
+    }
+    // spec_horizon_row_cap: tree budget, remaining positions, pre-DSA window and max_tokens.
+    CHECK(spec_horizon_row_cap(12u, 100u, 1u << 20, 2048u, 0u) == 12u, "budget");
+    CHECK(spec_horizon_row_cap(12u, 2040u, 1u << 20, 2048u, 0u) == 8u, "pre-DSA window");
+    CHECK(spec_horizon_row_cap(12u, 2048u, 1u << 20, 2048u, 0u) == 12u, "past the pre-DSA window");
+    CHECK(spec_horizon_row_cap(16u, 4096u, 1u << 20, 2048u, 0u) == KIMI_MAX_DECODE_M, "dynamic DSA cap");
+    CHECK(spec_horizon_row_cap(12u, 4090u, 4096u, 2048u, 0u) == 6u, "remaining context");
+    CHECK(spec_horizon_row_cap(12u, 4096u, 4096u, 2048u, 0u) == 0u, "full context");
+    CHECK(spec_horizon_row_cap(12u, 5000u, 4096u, 2048u, 0u) == 0u, "beyond context");
+    CHECK(spec_horizon_row_cap(12u, 100u, 1u << 20, 2048u, 3u) == 3u, "remaining max_tokens");
+    CHECK(spec_horizon_row_cap(12u, 100u, 1u << 20, 2048u, 1u) == 1u, "last token: no speculation");
+    // Every (kv_len, max_tokens) pair: M never exceeds remaining positions or max_tokens.
+    for (uint32_t kv = 4070u; kv <= 4100u; kv++) {
+        for (uint32_t rem = 0u; rem <= 14u; rem++) {
+            const uint32_t cap = spec_horizon_row_cap(12u, kv, 4096u, 2048u, rem);
+            const uint32_t m = spec_horizon_rows(t, true, cap);
+            const uint32_t room = (kv < 4096u) ? 4096u - kv : 0u;
+            if (cap >= 2u) {
+                CHECK(m <= room && (rem == 0u || m <= rem) && kv + m <= 4096u,
+                      "kv %u rem %u -> M=%u", kv, rem, m);
+            }
+        }
+    }
+}
+
+uint64_t g_rng = 0x9E3779B97F4A7C15ull;
+float rnd() {
+    g_rng ^= g_rng << 13; g_rng ^= g_rng >> 7; g_rng ^= g_rng << 17;
+    return float(g_rng >> 40) * (1.0f / float(1u << 24));
+}
+
+void test_horizon_legacy_equivalence() {
+    std::printf("[TEST] Horizon: v1.2 equivalence when no new rule fires (100k random trees)\n");
+    uint32_t equal_cases = 0u, le_cases = 0u, bad_eq = 0u, bad_le = 0u, bad_range = 0u;
+    for (uint32_t it = 0u; it < 100000u; it++) {
+        const uint32_t n = 1u + uint32_t(rnd() * 15.99f);
+        std::vector<float> paths(n);
+        paths[0] = 1.0f;
+        float p = 1.0f;
+        for (uint32_t i = 1u; i < n; i++) {
+            p *= 0.55f + 0.45f * rnd();
+            paths[i] = p;
+        }
+        if (rnd() < 0.3f) std::sort(paths.begin() + 1, paths.end(), [](float a, float b) { return a > b; });
+        const float c0 = rnd(), c1 = 0.5f + 0.5f * rnd(), c2 = 0.5f + 0.5f * rnd();
+        const auto t = tree_from_paths(paths, c0, c1, c2);
+        const uint32_t cap = 1u + uint32_t(rnd() * 15.99f);
+        const uint32_t now = spec_horizon_rows(t, true, cap);
+        const uint32_t old = std::min(cap, legacy_budget(t, true));
+        if (now < 1u || now > cap || now > 12u) bad_range++;
+        const bool path_gate = n >= 6u && paths[5] >= 0.35f;
+        if (path_gate) continue;
+        // Without the path gate the new rules (early exit, 0.22 floor) can only shrink M.
+        le_cases++;
+        if (now > old) bad_le++;
+        // With every row >= 0.22 neither the exit nor the floor can fire: identical to v1.2.
+        bool all_strong = true;
+        for (uint32_t i = 1u; i < n; i++) all_strong = all_strong && paths[i] >= 0.22f;
+        if (all_strong) {
+            equal_cases++;
+            if (now != old) bad_eq++;
+        }
+    }
+    CHECK(bad_range == 0u, "%u results outside [1, min(cap, 12)]", bad_range);
+    CHECK(bad_le == 0u, "%u / %u gate-closed trees grew beyond v1.2", bad_le, le_cases);
+    CHECK(bad_eq == 0u, "%u / %u strong trees differ from v1.2", bad_eq, equal_cases);
+    CHECK(equal_cases > 1000u && le_cases > 10000u, "weak coverage (eq %u, le %u)", equal_cases, le_cases);
+}
+
+}  // namespace
+
+int main() {
+    test_sam_parent_boost_rescores_descendants();
+    test_sam_bypass_mask();
+    test_sam_path_attribution();
+    test_horizon_early_exit();
+    test_horizon_deep_extend();
+    test_horizon_caps();
+    test_horizon_legacy_equivalence();
+    if (g_fail) {
+        std::printf("test_spec_horizon_host: %d check(s) FAILED\n", g_fail);
+        return 1;
+    }
+    std::printf("test_spec_horizon_host: all checks passed\n");
+    return 0;
+}

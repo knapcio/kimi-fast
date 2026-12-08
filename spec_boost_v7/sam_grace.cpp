@@ -377,6 +377,21 @@ struct PoolNode {
     uint8_t  from_sam;   // 0 = DSpark, 1 = SAM branch, 2 = SAM tail stitch
 };
 
+// Re-derives path_prob for every descendant of pool[root] after root's draft_prob changed.
+// Pool order is topological (a node is appended only after its parent), so one forward sweep
+// that follows "parent was refreshed" reaches every descendant exactly once.
+static void refresh_descendant_path_probs(std::vector<PoolNode>& pool, size_t root) {
+    std::vector<uint8_t> dirty(pool.size(), 0u);
+    dirty[root] = 1u;
+    for (size_t j = root + 1u; j < pool.size(); ++j) {
+        const int32_t p = pool[j].parent;
+        if (p >= 0 && dirty[static_cast<size_t>(p)]) {
+            pool[j].path_prob = pool[p].path_prob * pool[j].draft_prob;
+            dirty[j] = 1u;
+        }
+    }
+}
+
 static int32_t find_or_add_pool(std::vector<PoolNode>& pool,
                                 int32_t parent,
                                 uint32_t token,
@@ -384,14 +399,18 @@ static int32_t find_or_add_pool(std::vector<PoolNode>& pool,
                                 uint8_t from_sam) {
     for (size_t i = 1; i < pool.size(); ++i) {
         if (pool[i].parent == parent && pool[i].token == token) {
+            const float old_prob = pool[i].draft_prob;
             if (from_sam != 0u && pool[i].from_sam == 0u) {
                 // Consensus boost when both DSpark and SAM agree on the exact same transition!
                 float boosted = 1.0f - (1.0f - pool[i].draft_prob) * (1.0f - 0.5f * draft_prob);
                 pool[i].draft_prob = std::min(0.995f, std::max(pool[i].draft_prob, boosted));
-                pool[i].path_prob = pool[parent].path_prob * pool[i].draft_prob;
             } else if (draft_prob > pool[i].draft_prob) {
                 pool[i].draft_prob = draft_prob;
+            }
+            if (pool[i].draft_prob != old_prob) {
+                // The best-first PQ ranks by path_prob, so descendants must see the new prefix.
                 pool[i].path_prob = pool[parent].path_prob * pool[i].draft_prob;
+                refresh_descendant_path_probs(pool, i);
             }
             return static_cast<int32_t>(i);
         }
@@ -413,7 +432,8 @@ static void select_best_first_tree(const std::vector<PoolNode>& pool,
                                    uint32_t budget_B,
                                    DSparkDraftTree& out,
                                    uint32_t& out_sam_added,
-                                   uint32_t& out_stitched) {
+                                   uint32_t& out_stitched,
+                                   uint32_t& out_sam_mask) {
     uint32_t B = std::min(std::max(budget_B, 1u), DSPARK_MAX_TREE_NODES);
     const size_t N = pool.size();
 
@@ -452,6 +472,7 @@ static void select_best_first_tree(const std::vector<PoolNode>& pool,
 
     out_sam_added = 0u;
     out_stitched = 0u;
+    out_sam_mask = 0u;
 
     while (out.num_nodes < B && !pq.empty()) {
         PqItem top = pq.top();
@@ -468,6 +489,7 @@ static void select_best_first_tree(const std::vector<PoolNode>& pool,
         pool_to_tree[pi] = static_cast<int32_t>(idx);
         if (pool[pi].from_sam == 1u) out_sam_added++;
         else if (pool[pi].from_sam == 2u) out_stitched++;
+        if (pool[pi].from_sam != 0u) out_sam_mask |= (1u << idx);
 
         for (int32_t ch : children[pi]) {
             pq.push(PqItem{pool[ch].path_prob, ch});
@@ -705,8 +727,8 @@ KimiFastStatus sam_grace_try_bypass(const SamGraceCtx* ctx,
     std::memset(out_tree, 0, sizeof(*out_tree));
     out_tree->root_kv_len = kv_len;
     out_tree->beam_passes_used = 0u;  // 0 indicates zero-GPU-cost SAM bypass!
-    uint32_t added = 0u, stitched = 0u;
-    select_best_first_tree(pool, B, *out_tree, added, stitched);
+    uint32_t added = 0u, stitched = 0u, sam_mask = 0u;
+    select_best_first_tree(pool, B, *out_tree, added, stitched, sam_mask);
     for (uint32_t d = 0u; d < DSPARK_BLOCK_SIZE; ++d) {
         out_tree->step_conf[d] = qr.branches[0].prob;
     }
@@ -721,6 +743,7 @@ KimiFastStatus sam_grace_try_bypass(const SamGraceCtx* ctx,
         out_stats->sam_nodes_added = added;
         out_stats->stitched_nodes = 0u;
         out_stats->bypassed = 1u;
+        out_stats->sam_node_mask = sam_mask;
         out_stats->match_len = qr.best_match_len;
         out_stats->lookup_us = elapsed_us(t0);
     }
@@ -858,8 +881,8 @@ KimiFastStatus sam_grace_fuse_tree(const SamGraceCtx* ctx,
     //    existing draft_tree and eff_state remain completely unmodified (critical
     //    for TP6 rank parity when rank 0 broadcasts tree_ov == 0).
     DSparkDraftTree fused_tree = *in_out_tree;
-    uint32_t sam_added = 0u, stitched = 0u;
-    select_best_first_tree(pool, B, fused_tree, sam_added, stitched);
+    uint32_t sam_added = 0u, stitched = 0u, sam_mask = 0u;
+    select_best_first_tree(pool, B, fused_tree, sam_added, stitched, sam_mask);
 
     if (sam_added == 0u && stitched == 0u) {
         if (in_out_tree->num_nodes > B) {
@@ -876,6 +899,7 @@ KimiFastStatus sam_grace_fuse_tree(const SamGraceCtx* ctx,
             out_stats->sam_nodes_added = 0u;
             out_stats->stitched_nodes = 0u;
             out_stats->bypassed = 0u;
+            out_stats->sam_node_mask = 0u;
             out_stats->match_len = best_match_len;
             out_stats->lookup_us = elapsed_us(t0);
         }
@@ -892,6 +916,7 @@ KimiFastStatus sam_grace_fuse_tree(const SamGraceCtx* ctx,
         out_stats->sam_nodes_added = sam_added;
         out_stats->stitched_nodes = stitched;
         out_stats->bypassed = 0u;
+        out_stats->sam_node_mask = sam_mask;
         out_stats->match_len = best_match_len;
         out_stats->lookup_us = elapsed_us(t0);
     }
@@ -904,6 +929,36 @@ void sam_grace_observe(SamGraceCtx* ctx, uint32_t sam_proposed, uint32_t sam_acc
     ctx->total_sam_accepted += std::min(sam_accepted, sam_proposed);
     float obs = float(std::min(sam_accepted, sam_proposed)) / float(sam_proposed);
     ctx->ema_sam_acc = 0.85f * ctx->ema_sam_acc + 0.15f * obs;
+}
+
+void sam_grace_count_path_hits(uint32_t sam_node_mask, uint32_t num_nodes,
+                               const uint32_t* acc_path, uint32_t n_committed,
+                               uint32_t* out_proposed, uint32_t* out_accepted) {
+    const uint32_t n = std::min(num_nodes, DSPARK_MAX_TREE_NODES);
+    const uint32_t rows = (n >= 32u) ? 0xFFFFFFFFu : ((1u << n) - 1u);
+    const uint32_t mask = sam_node_mask & rows & ~1u;  // The root is committed, never proposed.
+    uint32_t proposed = 0u;
+    for (uint32_t m = mask; m != 0u; m &= m - 1u) proposed++;
+    uint32_t accepted = 0u;
+    if (acc_path) {
+        for (uint32_t k = 1u; k <= n_committed && k < n; ++k) {
+            const uint32_t node = acc_path[k];
+            if (node < n && ((mask >> node) & 1u)) accepted++;
+        }
+    }
+    if (out_proposed) *out_proposed = proposed;
+    if (out_accepted) *out_accepted = std::min(accepted, proposed);
+}
+
+void sam_grace_observe_path(SamGraceCtx* ctx, uint32_t sam_node_mask, uint32_t num_nodes,
+                            const uint32_t* acc_path, uint32_t n_committed) {
+    uint32_t proposed = 0u, accepted = 0u;
+    sam_grace_count_path_hits(sam_node_mask, num_nodes, acc_path, n_committed, &proposed, &accepted);
+    sam_grace_observe(ctx, proposed, accepted);
+}
+
+float sam_grace_ema_acceptance(const SamGraceCtx* ctx) {
+    return ctx ? ctx->ema_sam_acc : 0.0f;
 }
 
 }  // extern "C"
