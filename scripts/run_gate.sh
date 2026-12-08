@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Tier-3 Pre-Release Full Gate for kimi-fast
 #
-# Runs knapcio/speedbench (quick + --quality-guard, load C=1..8, longctx 4K..128K)
+# Runs knapcio/speedbench (quick +, load C=1..8, longctx 4K..128K)
 # plus an optional forced-decode / interleaved Tessera comparison hook.
 #
 # Configuration via environment variables:
@@ -69,9 +69,21 @@ run_stage() {
 }
 
 # 2. speedbench quick + quality guard
-if run_stage "speedbench quick + quality-guard" "${GATE_OUT_DIR}/quick.log" \
-    python3 -m speedbench run --url "${KIMI_TEST_URL}" --mode quick --metrics --quality-guard; then
-    STATUS_QUICK="PASS"
+QUICK_ARGS=(--url "${KIMI_TEST_URL}" --mode quick --metrics)
+if python3 -m speedbench run --help 2>&1 | grep -q -- '--quality-guard'; then
+    QUICK_ARGS+=(--quality-guard)
+    QUICK_LABEL="speedbench quick + quality-guard"
+else
+    QUICK_LABEL="speedbench quick (built-in guard check)"
+fi
+if run_stage "${QUICK_LABEL}" "${GATE_OUT_DIR}/quick.log" \
+    python3 -m speedbench run "${QUICK_ARGS[@]}"; then
+    if grep -qiE 'quality guard [0-9]+/[0-9]+ failed|guard .* fail' "${GATE_OUT_DIR}/quick.log"; then
+        STATUS_QUICK="FAIL"
+        GATE_RC=1
+    else
+        STATUS_QUICK="PASS"
+    fi
 else
     GATE_RC=1
 fi
@@ -125,7 +137,7 @@ cat <<EOF | tee "${SUMMARY_MD}"
 
 | Stage | Status | Log |
 | --- | :---: | --- |
-| 1. \`speedbench quick --metrics --quality-guard\` | **${STATUS_QUICK}** | \`${GATE_OUT_DIR}/quick.log\` |
+| 1. \`speedbench quick --metrics\` | **${STATUS_QUICK}** | \`${GATE_OUT_DIR}/quick.log\` |
 | 2. \`speedbench load --conc ${LOAD_CONC} --metrics\` | **${STATUS_LOAD}** | \`${GATE_OUT_DIR}/load.log\` |
 | 3. \`speedbench longctx --contexts ${LONGCTX_LIST} --metrics\` | **${STATUS_LONGCTX}** | \`${GATE_OUT_DIR}/longctx.log\` |
 | 4. Forced-decode / Tessera comparison (optional) | **${STATUS_TESSERA}** | \`${GATE_OUT_DIR}/tessera_compare.log\` |

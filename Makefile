@@ -190,7 +190,14 @@ test-unit: test-unit-build
 		echo ""; echo "[SKIP] prefill_v7/build/test_prefill_v7 (KIMI_PREFILL_V7=0)"; \
 		add_row "  [SKIP] prefill_v7/build/test_prefill_v7 (KIMI_PREFILL_V7=0)"; \
 	fi; \
-	run_step "front (cargo test --locked)" bash -c 'export PATH="$$HOME/.cargo/bin:$$PATH"; cd front && cargo test --locked'; \
+	if PATH="$$HOME/.cargo/bin:$$PATH" command -v cargo >/dev/null 2>&1; then \
+		run_step "front (cargo test --locked)" bash -c 'export PATH="$$HOME/.cargo/bin:$$PATH"; cd front && cargo test --locked'; \
+	elif [ "$(REQUIRE_CARGO)" = "1" ]; then \
+		echo "[FAIL] cargo not found and REQUIRE_CARGO=1"; exit 1; \
+	else \
+		echo ""; echo "[SKIP] front (cargo not installed on this host)"; \
+		add_row "  [SKIP] front (cargo not installed)"; \
+	fi; \
 	echo ""; echo "=== Unit Test Summary ==="; printf "%b" "$${SUMMARY}"
 
 check:

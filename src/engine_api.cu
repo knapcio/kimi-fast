@@ -303,68 +303,71 @@ bool KimiEngine::alloc_activations_and_state(uint32_t max_ctx_tokens) {
 
 }  // namespace kimi
 
-// ============================================================================
-// Public C ABI Entry Points
-// ============================================================================
-extern "C" {
+namespace {
 
-KimiFastStatus kimi_fast_init(const KimiFastConfig* cfg, KimiFastHandle** out_handle) {
-    kimi::KimiEngine* eng = nullptr;
-    try {
-    if (!cfg || !out_handle || cfg->world_size == 0 || cfg->world_size > KIMI_TP_RANKS ||
-        cfg->rank >= cfg->world_size) {
-        return KIMI_FAST_ERR_INVALID_ARG;
+struct EngineInit {
+    kimi::KimiEngine* eng;
+    const KimiFastConfig* cfg;
+
+    uint32_t load_threads = 8u;
+    bool is_loopback{};
+    uint32_t loader_world{};
+    uint64_t env_pool_toks = 0ull;
+    uint32_t spec_B = 6u, spec_W = 4u, spec_D = 5u;
+    static constexpr uint32_t spec_passes = 1u;
+    const char* nvme_dir_env{};
+    bool nvme_dir_set{};
+    kimi::StartupDigest local_d{};
+
+    KimiFastStatus init_streams_and_buffers() {
+        uint32_t r = cfg->rank;
+        eng->vocab_offset = (r < 4u) ? (r * 27312u) : (4u * 27312u + (r - 4u) * 27296u);
+        eng->vocab_count  = (r < 4u) ? 27312u : 27296u;
+
+        int prio_lo = 0, prio_hi = 0;
+        (void)cudaDeviceGetStreamPriorityRange(&prio_lo, &prio_hi);
+        if (cudaStreamCreateWithFlags(&eng->stream_main, cudaStreamNonBlocking) != cudaSuccess ||
+            cudaStreamCreateWithPriority(&eng->stream_side, cudaStreamNonBlocking, prio_hi) != cudaSuccess ||
+            cudaEventCreateWithFlags(&eng->ev_split, cudaEventDisableTiming) != cudaSuccess ||
+            cudaEventCreateWithFlags(&eng->ev_join, cudaEventDisableTiming) != cudaSuccess ||
+            cudaEventCreateWithFlags(&eng->ev_state_dma, cudaEventDisableTiming) != cudaSuccess ||
+            cudaEventCreateWithFlags(&eng->ev_commit_done, cudaEventDisableTiming) != cudaSuccess ||
+            cudaEventCreateWithFlags(&eng->ev_tap_split, cudaEventDisableTiming) != cudaSuccess ||
+            cudaEventCreateWithFlags(&eng->ev_tap_join, cudaEventDisableTiming) != cudaSuccess ||
+            cudaEventCreate(&eng->ev_t0) != cudaSuccess ||
+            cudaEventCreate(&eng->ev_t1) != cudaSuccess) {
+            delete eng;
+            return KIMI_FAST_ERR_CUDA;
+        }
+        if (cudaMalloc(&eng->d_state, sizeof(KimiStepState)) != cudaSuccess ||
+            cudaHostAlloc(&eng->h_pinned_state, sizeof(KimiStepState), cudaHostAllocDefault) != cudaSuccess ||
+            cudaMalloc(&eng->d_out_tokens, KIMI_MAX_DECODE_M * sizeof(uint32_t)) != cudaSuccess ||
+            cudaHostAlloc(&eng->h_pinned_tokens, KIMI_MAX_DECODE_M * sizeof(uint32_t), cudaHostAllocDefault) != cudaSuccess ||
+            cudaHostAlloc(&eng->h_pinned_depths, KIMI_MAX_DECODE_M * sizeof(uint32_t), cudaHostAllocDefault) != cudaSuccess ||
+            cudaHostAlloc(&eng->h_pinned_abs_pos, KIMI_MAX_DECODE_M * sizeof(uint64_t), cudaHostAllocDefault) != cudaSuccess ||
+            cudaHostAlloc(&eng->h_pinned_acc_path, KIMI_MAX_DECODE_M * sizeof(uint32_t), cudaHostAllocDefault) != cudaSuccess ||
+            cudaHostAlloc(&eng->h_pinned_lp_row_idx, KIMI_MAX_DECODE_M * sizeof(uint32_t), cudaHostAllocDefault) != cudaSuccess ||
+            cudaHostAlloc(&eng->h_pinned_lp_shards, KIMI_TP_RANKS * KIMI_MAX_DECODE_M * sizeof(kimi::KimiLogprobShard), cudaHostAllocDefault) != cudaSuccess) {
+            delete eng;
+            return KIMI_FAST_ERR_OOM;
+        }
+        return KIMI_FAST_OK;
     }
-    eng = new (std::nothrow) kimi::KimiEngine();
-    if (!eng) return KIMI_FAST_ERR_OOM;
-    eng->cfg = *cfg;
 
-    uint32_t r = cfg->rank;
-    eng->vocab_offset = (r < 4u) ? (r * 27312u) : (4u * 27312u + (r - 4u) * 27296u);
-    eng->vocab_count  = (r < 4u) ? 27312u : 27296u;
-
-    int prio_lo = 0, prio_hi = 0;
-    (void)cudaDeviceGetStreamPriorityRange(&prio_lo, &prio_hi);
-    if (cudaStreamCreateWithFlags(&eng->stream_main, cudaStreamNonBlocking) != cudaSuccess ||
-        cudaStreamCreateWithPriority(&eng->stream_side, cudaStreamNonBlocking, prio_hi) != cudaSuccess ||
-        cudaEventCreateWithFlags(&eng->ev_split, cudaEventDisableTiming) != cudaSuccess ||
-        cudaEventCreateWithFlags(&eng->ev_join, cudaEventDisableTiming) != cudaSuccess ||
-        cudaEventCreateWithFlags(&eng->ev_state_dma, cudaEventDisableTiming) != cudaSuccess ||
-        cudaEventCreateWithFlags(&eng->ev_commit_done, cudaEventDisableTiming) != cudaSuccess ||
-        cudaEventCreateWithFlags(&eng->ev_tap_split, cudaEventDisableTiming) != cudaSuccess ||
-        cudaEventCreateWithFlags(&eng->ev_tap_join, cudaEventDisableTiming) != cudaSuccess ||
-        cudaEventCreate(&eng->ev_t0) != cudaSuccess ||
-        cudaEventCreate(&eng->ev_t1) != cudaSuccess) {
-        delete eng;
-        return KIMI_FAST_ERR_CUDA;
-    }
-    if (cudaMalloc(&eng->d_state, sizeof(KimiStepState)) != cudaSuccess ||
-        cudaHostAlloc(&eng->h_pinned_state, sizeof(KimiStepState), cudaHostAllocDefault) != cudaSuccess ||
-        cudaMalloc(&eng->d_out_tokens, KIMI_MAX_DECODE_M * sizeof(uint32_t)) != cudaSuccess ||
-        cudaHostAlloc(&eng->h_pinned_tokens, KIMI_MAX_DECODE_M * sizeof(uint32_t), cudaHostAllocDefault) != cudaSuccess ||
-        cudaHostAlloc(&eng->h_pinned_depths, KIMI_MAX_DECODE_M * sizeof(uint32_t), cudaHostAllocDefault) != cudaSuccess ||
-        cudaHostAlloc(&eng->h_pinned_abs_pos, KIMI_MAX_DECODE_M * sizeof(uint64_t), cudaHostAllocDefault) != cudaSuccess ||
-        cudaHostAlloc(&eng->h_pinned_acc_path, KIMI_MAX_DECODE_M * sizeof(uint32_t), cudaHostAllocDefault) != cudaSuccess ||
-        cudaHostAlloc(&eng->h_pinned_lp_row_idx, KIMI_MAX_DECODE_M * sizeof(uint32_t), cudaHostAllocDefault) != cudaSuccess ||
-        cudaHostAlloc(&eng->h_pinned_lp_shards, KIMI_TP_RANKS * KIMI_MAX_DECODE_M * sizeof(kimi::KimiLogprobShard), cudaHostAllocDefault) != cudaSuccess) {
-        delete eng;
-        return KIMI_FAST_ERR_OOM;
-    }
-
-    if (cfg->pack_path && cfg->pack_path[0] != '\0') {
+    KimiFastStatus read_options() {
         const char* env_layers = std::getenv("KIMI_FAST_LAYERS");
         if (env_layers) {
             uint32_t n = static_cast<uint32_t>(std::atoi(env_layers));
             if (n > 0 && n <= KIMI_NUM_LAYERS) eng->num_layers = n;
         }
-        uint32_t load_threads = 8u;
+
         if (const char* env_t = std::getenv("KIMI_FAST_LOAD_THREADS")) {
             uint32_t t = static_cast<uint32_t>(std::atoi(env_t));
             if (t >= 1u && t <= 16u) load_threads = t;
         }
 
-        bool is_loopback = (cfg->peers && std::strcmp(cfg->peers, "loopback") == 0);
-        uint32_t loader_world = is_loopback ? 2u : cfg->world_size;
+        is_loopback = (cfg->peers && std::strcmp(cfg->peers, "loopback") == 0);
+        loader_world = is_loopback ? 2u : cfg->world_size;
 
         // Resolve sampling and draft settings before loading DSpark and computing the startup digest.
         if (cfg->enable_ec_mxfp8 != 0u) {
@@ -400,7 +403,7 @@ KimiFastStatus kimi_fast_init(const KimiFastConfig* cfg, KimiFastHandle** out_ha
             if (c >= 1u && c <= KIMI_BATCH_MAX_CONCURRENCY) eng->max_concurrency = c;
         }
         uint32_t req_ctx = (cfg->max_context > 0u) ? cfg->max_context : 2048u;
-        uint64_t env_pool_toks = 0ull;
+
         if (const char* ekp = std::getenv("KIMI_FAST_KV_POOL_TOKENS")) {
             uint64_t kp = std::strtoull(ekp, nullptr, 10);
             if (kp >= 2048ull && kp <= 4194304ull) env_pool_toks = kp;
@@ -437,8 +440,7 @@ KimiFastStatus kimi_fast_init(const KimiFastConfig* cfg, KimiFastHandle** out_ha
         eng->opt_moe_postwht_4pass = true;
 #endif
         kimi::set_mla_multirow_enabled(true);
-        uint32_t spec_B = 6u, spec_W = 4u, spec_D = 5u;
-        constexpr uint32_t spec_passes = 1u;
+
         if (const char* sb = std::getenv("KIMI_FAST_SPEC_BUDGET")) {
             uint32_t b = static_cast<uint32_t>(std::atoi(sb));
             if (b >= 1u && b <= 16u) spec_B = b;
@@ -467,7 +469,10 @@ KimiFastStatus kimi_fast_init(const KimiFastConfig* cfg, KimiFastHandle** out_ha
             if (raw_c < SCHED_PAGE_TOKENS) raw_c = SCHED_PAGE_TOKENS;
             eng->conc_pf_chunk = raw_c;
         }
+        return KIMI_FAST_OK;
+    }
 
+    KimiFastStatus load_weights_and_state() {
         // 1. Optional pack_v6 O_DIRECT-to-VMM ~12s fast boot (auto-detects rank{r}.kimi, fail-closed fallback!)
         if (!is_loopback && loader_world == 6u) {
             eng->used_pack_v6 = kimi::try_load_pack_v6_bridge(
@@ -511,7 +516,10 @@ KimiFastStatus kimi_fast_init(const KimiFastConfig* cfg, KimiFastHandle** out_ha
             delete eng;
             return KIMI_FAST_ERR_OOM;
         }
+        return KIMI_FAST_OK;
+    }
 
+    KimiFastStatus init_communication() {
         // 3. Initialize comm_v5 Dual-Rail CX-7 Mesh!
         if (cfg->world_size > 1 && cfg->rdma_devs && cfg->rdma_devs[0] != '\0' &&
             cfg->peers && cfg->peers[0] != '\0') {
@@ -560,7 +568,10 @@ KimiFastStatus kimi_fast_init(const KimiFastConfig* cfg, KimiFastHandle** out_ha
 
         eng->tp6_sharded_moe_dense = (cfg->world_size == 6u && eng->rdma_enabled && eng->comm_mem.loopback_mode == 0u);
         eng->dr_desc = kimi::make_kimi_tp6_down_router_desc(cfg->world_size);
+        return KIMI_FAST_OK;
+    }
 
+    KimiFastStatus init_scheduler() {
         // 3b. Initialize Grace L3 SAM, sched_v7 Continuous Batching Pool, & prefill_v7 BEFORE StartupDigest
         //     so all 6 ranks agree on ACTUAL readiness before entering any collective!
         if (eng->sam_enabled && eng->has_dspark_loaded()) {
@@ -701,11 +712,14 @@ KimiFastStatus kimi_fast_init(const KimiFastConfig* cfg, KimiFastHandle** out_ha
                 sched_v7_set_lockstep_reclaim(eng->sched, eng->has_ctrl ? 1u : 0u);
             }
         }
+        return KIMI_FAST_OK;
+    }
 
+    KimiFastStatus agree_startup_digest() {
         // 4. Cross-rank Startup Config Digest Handshake + Follower Reverse ACK (prevents silent collective desync!)
-        const char* nvme_dir_env = std::getenv("KIMI_FAST_NVME_CACHE_DIR");
-        const bool nvme_dir_set  = (nvme_dir_env && nvme_dir_env[0] != '\0');
-        kimi::StartupDigest local_d{};
+        nvme_dir_env = std::getenv("KIMI_FAST_NVME_CACHE_DIR");
+        nvme_dir_set  = (nvme_dir_env && nvme_dir_env[0] != '\0');
+
         {
             uint32_t temp_bits = 0u;
             std::memcpy(&temp_bits, &eng->sampling_temp, sizeof(uint32_t));
@@ -822,7 +836,10 @@ KimiFastStatus kimi_fast_init(const KimiFastConfig* cfg, KimiFastHandle** out_ha
                 }
             }
         }
+        return KIMI_FAST_OK;
+    }
 
+    KimiFastStatus open_nvme_cache() {
         // 4b. Opt-in L2 NVMe Prefix-Tree Block Cache (zero dirs created and zero overhead unless env var is set)
         if (nvme_dir_set && eng->sched != nullptr) {
             // Mask off 0-ULP scheduling-only knobs (concurrent-prefill + Wave D HGRP16 / WAIT_1CTA /
@@ -873,7 +890,10 @@ KimiFastStatus kimi_fast_init(const KimiFastConfig* cfg, KimiFastHandle** out_ha
                 eng->nvme_cache = nullptr;
             }
         }
+        return KIMI_FAST_OK;
+    }
 
+    KimiFastStatus init_draft_and_capture_graphs() {
         // 5. Initialize TP6 MXFP8 DSpark SpecTree runtime
         if (eng->dspark.loaded) {
             DSparkWeightsRef dref{};
@@ -924,12 +944,52 @@ KimiFastStatus kimi_fast_init(const KimiFastConfig* cfg, KimiFastHandle** out_ha
                          int(eng->sam_ctx != nullptr), int(eng->sam_bypass_enabled),
                          eng->sampling_temp, (unsigned long long)eng->sampling_seed, eng->kv_cap, int(eng->rdma_enabled));
         }
+        return KIMI_FAST_OK;
     }
+};
 
-    auto* h = new (std::nothrow) KimiFastHandle{eng};
-    if (!h) { delete eng; return KIMI_FAST_ERR_OOM; }
-    *out_handle = h;
-    return KIMI_FAST_OK;
+}  // namespace
+
+// ============================================================================
+// Public C ABI Entry Points
+// ============================================================================
+extern "C" {
+
+KimiFastStatus kimi_fast_init(const KimiFastConfig* cfg, KimiFastHandle** out_handle) {
+    kimi::KimiEngine* eng = nullptr;
+    try {
+        if (!cfg || !out_handle || cfg->world_size == 0 || cfg->world_size > KIMI_TP_RANKS ||
+            cfg->rank >= cfg->world_size) {
+            return KIMI_FAST_ERR_INVALID_ARG;
+        }
+        eng = new (std::nothrow) kimi::KimiEngine();
+        if (!eng) return KIMI_FAST_ERR_OOM;
+        eng->cfg = *cfg;
+        EngineInit init{eng, cfg};
+        auto rc = init.init_streams_and_buffers();
+        if (rc != KIMI_FAST_OK) return rc;
+
+        if (cfg->pack_path && cfg->pack_path[0] != '\0') {
+            rc = init.read_options();
+            if (rc != KIMI_FAST_OK) return rc;
+            rc = init.load_weights_and_state();
+            if (rc != KIMI_FAST_OK) return rc;
+            rc = init.init_communication();
+            if (rc != KIMI_FAST_OK) return rc;
+            rc = init.init_scheduler();
+            if (rc != KIMI_FAST_OK) return rc;
+            rc = init.agree_startup_digest();
+            if (rc != KIMI_FAST_OK) return rc;
+            rc = init.open_nvme_cache();
+            if (rc != KIMI_FAST_OK) return rc;
+            rc = init.init_draft_and_capture_graphs();
+            if (rc != KIMI_FAST_OK) return rc;
+        }
+
+        auto* h = new (std::nothrow) KimiFastHandle{eng};
+        if (!h) { delete eng; return KIMI_FAST_ERR_OOM; }
+        *out_handle = h;
+        return KIMI_FAST_OK;
     } catch (const std::bad_alloc&) {
         std::fprintf(stderr, "[kimi_fast] C++ std::bad_alloc in kimi_fast_init\n");
         delete eng;
