@@ -29,13 +29,13 @@ build/comm_proxy_v5.o: comm_proxy_v5.cpp kimi_comm_v5.h | build
 build/comm_decode_v5.o: comm_decode_v5.cu kimi_comm_v5.h comm_ptx_v5.cuh | build
 	$(NVCC) $(NVCCFLAGS) -c $< -o $@
 
-build/comm_prefill_v5.o: comm_prefill_v5.cu comm_prefill_v5.cuh ../sched_v7/sched_page.h kimi_comm_v5.h comm_ptx_v5.cuh | build
+build/comm_prefill_v5.o: comm_prefill_v5.cu comm_prefill_v5.cuh ../sched_v7/sched_page.h kimi_comm_v5.h comm_ptx_v5.cuh ../include/kimi_ptx.cuh ../include/kimi_postwht_pack.cuh | build
 	$(NVCC) $(NVCCFLAGS) -c $< -o $@
 
 $(TARGET_LIB): $(LIB_OBJS) | build
 	$(AR) rcs $@ $(LIB_OBJS)
 
-$(TARGET_TST): test_comm_v5.cu $(TARGET_LIB) kimi_comm_v5.h comm_ptx_v5.cuh comm_prefill_v5.cuh | build
+$(TARGET_TST): test_comm_v5.cu $(TARGET_LIB) kimi_comm_v5.h comm_ptx_v5.cuh comm_prefill_v5.cuh ../include/kimi_ptx.cuh | build
 	$(NVCC) $(NVCCFLAGS) test_comm_v5.cu $(TARGET_LIB) $(LDFLAGS) -o $@
 
 check-c17: kimi_comm_v5.h comm_prefill_v5.cuh

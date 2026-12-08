@@ -848,6 +848,30 @@ struct MoeRsOverlapState {
     uint32_t            prev2_slot   = 0u;
     bool                has_prev2    = false;
     cudaError_t         join_err     = cudaSuccess;
+    // The side stream carries a shared reduction collective. When it only computes (row-owner shared K2
+    // replica or a non-overlapped shared K2), its join stays at the post-MoE point that first needs it.
+    bool                side_has_comm = true;
+    // Set by pack_postwht: the Down accumulator still holds Q14.17 and is finalized straight into staging.
+    const kimi_v7::MoeV7SignMeta* postwht = nullptr;
+
+    void send_slice(uint32_t col0, uint32_t cols, uint32_t slot, cudaStream_t cst) const {
+        if (postwht) {
+            // moe_f32 is dead after this pack (the owner reduce reads staging only; every later user of the
+            // region writes it first), so its consumed lines are dropped from L2 instead of written back.
+            kimi_comm_v5_prefill_postwht_scatter_send(comm_mem, moe_f32, &postwht->sign_out_ok,
+                                                      postwht->sign_out_mask, M, KIMI_ROUTED_HIDDEN,
+                                                      col0, cols, 1u, slot, cst);
+        } else {
+            kimi_comm_v5_prefill_row_col_scatter_send_f32(comm_mem, moe_f32, M, KIMI_ROUTED_HIDDEN,
+                                                          col0, cols, slot, cst);
+        }
+    }
+
+    static void pack_postwht(void* user, uint32_t pass, uint32_t n_passes, uint32_t ob0, uint32_t ob_cnt,
+                             const kimi_v7::MoeV7SignMeta* meta, cudaStream_t cst) {
+        static_cast<MoeRsOverlapState*>(user)->postwht = meta;
+        on_pass_done(user, pass, n_passes, ob0, ob_cnt, cst);
+    }
 
     static void on_pass_done(void* user, uint32_t pass, uint32_t /*n_passes*/,
                              uint32_t ob0, uint32_t ob_cnt, cudaStream_t cst) {
@@ -859,9 +883,10 @@ struct MoeRsOverlapState {
         const uint32_t slice_cols    = ob_cnt * 128u;
 
         if (pass == 0u) {
-            // Drain side stream (shared_k2 + shared_col_reduce) right before Send(0), after Down(0) completes,
-            // giving shared_col_reduce an entire extra Down pass of overlap.
-            if (*(s->side_pending)) {
+            // Drain a side stream that holds shared_col_reduce right before Send(0), after Down(0) completes,
+            // giving shared_col_reduce an entire extra Down pass of overlap. Compute-only side work keeps
+            // running under Down(1..n-1) and is joined after the MoE call.
+            if (*(s->side_pending) && s->side_has_comm) {
                 cudaError_t ce = cudaStreamWaitEvent(cst, s->ev_join, 0);
                 if (ce != cudaSuccess) {
                     s->join_err = ce;
@@ -874,9 +899,7 @@ struct MoeRsOverlapState {
                 s->barrier_fn(s->barrier_ctx, cst);
                 (void)s->collect_fn(s->collect_ctx, *(s->sc_live_mask), 1u, &cur_slot);
             }
-            kimi_comm_v5_prefill_row_col_scatter_send_f32(
-                s->comm_mem, s->moe_f32, s->M, KIMI_ROUTED_HIDDEN,
-                col0, slice_cols, cur_slot, cst);
+            s->send_slice(col0, slice_cols, cur_slot, cst);
             *(s->sc_live_mask) |= (1u << cur_slot);
             *(s->pf_slot_cur)   = (cur_slot + 1u) & kSlotMask;
 
@@ -895,9 +918,7 @@ struct MoeRsOverlapState {
         // leaving at most 3 slots potentially live: {prev2_slot, prev_slot, cur_slot}.
         uint32_t cur_slot = 0u;
         if (s->collect_fn(s->collect_ctx, *(s->sc_live_mask), 1u, &cur_slot) > 0u) {
-            kimi_comm_v5_prefill_row_col_scatter_send_f32(
-                s->comm_mem, s->moe_f32, s->M, KIMI_ROUTED_HIDDEN,
-                col0, slice_cols, cur_slot, cst);
+            s->send_slice(col0, slice_cols, cur_slot, cst);
             *(s->sc_live_mask) |= (1u << cur_slot);
             *(s->pf_slot_cur)   = (cur_slot + 1u) & kSlotMask;
 
@@ -923,9 +944,7 @@ struct MoeRsOverlapState {
                                  (s->has_prev2 ? (1u << s->prev2_slot) : 0u);
             *(s->ga_live_mask) = 0u;
             (void)s->collect_fn(s->collect_ctx, *(s->sc_live_mask), 1u, &cur_slot);
-            kimi_comm_v5_prefill_row_col_scatter_send_f32(
-                s->comm_mem, s->moe_f32, s->M, KIMI_ROUTED_HIDDEN,
-                col0, slice_cols, cur_slot, cst);
+            s->send_slice(col0, slice_cols, cur_slot, cst);
             *(s->sc_live_mask) |= (1u << cur_slot);
             *(s->pf_slot_cur)   = (cur_slot + 1u) & kSlotMask;
         }
@@ -5217,8 +5236,10 @@ struct PrefillChunk {
             ov_state.barrier_fn   = [](void* p, cudaStream_t cst) {
                 static_cast<PrefillCollectives*>(p)->fire_pf_barrier(cst);
             };
+            ov_state.side_has_comm = sh_comm_overlapped;
             ov_cb.on_fc1_done      = nullptr;
             ov_cb.on_pass_done     = &MoeRsOverlapState::on_pass_done;
+            ov_cb.pack_postwht     = &MoeRsOverlapState::pack_postwht;
             ov_cb.user             = &ov_state;
             ov_cb.ob_step_override = moe_rs_ob_step;
         }

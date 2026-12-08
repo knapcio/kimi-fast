@@ -2096,13 +2096,15 @@ void moe_v7_i32_to_f32_inplace_kernel(
 
 // Stage 4D (Lever F2-B Finalize): In-place int32 Q14.17 -> FP32 * 2^-17 -> WHT128 -> norm_sign_out on L2-hot out_f32 slice
 // 1 warp per (tok, ob): 16x fewer WHT128s than inside Down, 100% finalized before pass_cb->on_pass_done!
+// wipe_only (fused finalize + ReduceScatter pack): only the fail-closed wipe runs; the pack finalizes from Q14.17.
 __global__ __launch_bounds__(256, 4)
 void moe_v7_i32_to_f32_wht_kernel(
     float* __restrict__ out_f32,
     const MoeV7SignMeta* __restrict__ meta,
     uint32_t M,
     uint32_t ob0,
-    uint32_t ob_cnt)
+    uint32_t ob_cnt,
+    uint32_t wipe_only)
 {
     const uint32_t wid = (blockIdx.x * 256u + threadIdx.x) >> 5u;
     if (wid >= M * ob_cnt) return;
@@ -2117,29 +2119,25 @@ void moe_v7_i32_to_f32_wht_kernel(
         st_cs_f4(ptr, make_float4(0.0f, 0.0f, 0.0f, 0.0f));
         return;
     }
+    if (wipe_only != 0u) return;
 
     const int4 q = *reinterpret_cast<const int4*>(ptr);
-    if (__all_sync(0xFFFFFFFFu, (q.x | q.y | q.z | q.w) == 0)) {
-        st_cs_f4(ptr, make_float4(0.0f, 0.0f, 0.0f, 0.0f));
-        return;
-    }
+    st_cs_f4(ptr, kimi::finalize_down_q14(q, meta->sign_out_mask, ob));
+}
 
-    float v[4] = {
-        __int2float_rn(q.x) * Q14_17_INV_SCALE,
-        __int2float_rn(q.y) * Q14_17_INV_SCALE,
-        __int2float_rn(q.z) * Q14_17_INV_SCALE,
-        __int2float_rn(q.w) * Q14_17_INV_SCALE
-    };
-    kimi::wht128(v, kimi::INV_SQRT128);
-
-    const uint32_t sw = meta->sign_out_mask[(ob << 2u) + (lane >> 3u)];
-    const uint32_t sb = (sw >> ((lane & 7u) << 2u)) & 0xFu;
-    v[0] = __uint_as_float(__float_as_uint(v[0]) ^ ((sb & 1u) << 31u));
-    v[1] = __uint_as_float(__float_as_uint(v[1]) ^ (((sb >> 1u) & 1u) << 31u));
-    v[2] = __uint_as_float(__float_as_uint(v[2]) ^ (((sb >> 2u) & 1u) << 31u));
-    v[3] = __uint_as_float(__float_as_uint(v[3]) ^ (((sb >> 3u) & 1u) << 31u));
-
-    st_cs_f4(ptr, make_float4(v[0], v[1], v[2], v[3]));
+// Zero one pass's [M, ob_cnt * 128] accumulator slice right before its Down pass. Default write-back stores keep
+// the slice L2-resident (<= 16 MiB at M=4096) for the Down red.add atomics, instead of one 56 MiB memset whose
+// lines are evicted to DRAM and fetched back by the first atomic of every line.
+__global__ __launch_bounds__(256)
+void moe_v7_zero_slice_kernel(float* __restrict__ out_f32, uint32_t M, uint32_t ob0, uint32_t ob_cnt)
+{
+    const uint32_t cols4 = ob_cnt << 5u;
+    const uint32_t idx   = blockIdx.x * 256u + threadIdx.x;
+    if (idx >= M * cols4) return;
+    const uint32_t tok = idx / cols4;
+    const uint32_t c4  = idx - tok * cols4;
+    reinterpret_cast<float4*>(out_f32 + uint64_t(tok) * KIMI_ROUTED_HIDDEN + (ob0 << 7u))[c4] =
+        make_float4(0.0f, 0.0f, 0.0f, 0.0f);
 }
 
 static bool ensure_moe_smem_optin(const void* kernel, size_t bytes) {
@@ -2162,7 +2160,7 @@ static uint32_t select_moe_down_ob_step(uint32_t M, bool use_postwht_4pass) {
     if (use_postwht_4pass) {
         if (uint64_t(M) * 28ull * 128ull * sizeof(float) <= L2_POSTWHT_F32_BUDGET) return 28u;
         if (uint64_t(M) * 14ull * 128ull * sizeof(float) <= L2_POSTWHT_F32_BUDGET) return 14u;
-        return 8u;  // 4 even passes {8, 8, 6, 6} at M=4096 (16.0 MiB <= 24 MiB L2; peer RS <= 2.67 MiB <= 4.0 MiB!)
+        return 8u;  // post-WHT plan, default {8, 8, 8, 4} (16.0 MiB slices <= 24 MiB L2; peer RS <= 2.67 MiB)
     }
     for (uint32_t d : kDivs) {
         if (uint64_t(M) * uint64_t(d) * 128ull * sizeof(float) <= L2_ACC_F32_BUDGET) {
@@ -2179,18 +2177,21 @@ struct MoeDownPassSchedule {
     uint32_t ob_cnt[28] = {};
 };
 
-static bool build_down_pass_schedule(uint32_t ob_step, bool allow_8, MoeDownPassSchedule& sched) {
+static bool build_down_pass_schedule(uint32_t ob_step, bool allow_8, uint32_t plan, MoeDownPassSchedule& sched) {
     sched = {};
     if (ob_step == 8u && allow_8) {
-        static constexpr uint32_t kOb0[4] = {0u, 8u, 16u, 22u};
-        static constexpr uint32_t kCnt[4] = {8u, 8u,  6u,  6u};
-        sched.n_passes   = 4u;
-        sched.max_ob_cnt = 8u;
-        for (uint32_t i = 0u; i < 4u; i++) {
-            sched.ob0[i]    = kOb0[i];
-            sched.ob_cnt[i] = kCnt[i];
+        // Bit-identical plans (integer Q14.17 accumulation); see MoeDownPlan.
+        static constexpr uint32_t kCnt[3][4] = {{8u, 8u, 8u, 4u}, {8u, 8u, 6u, 6u}, {10u, 10u, 8u, 0u}};
+        if (plan > MOE_DOWN_PLAN_10_10_8) return false;
+        uint32_t ob0 = 0u;
+        for (uint32_t i = 0u; i < 4u && kCnt[plan][i] != 0u; i++) {
+            sched.ob0[i]    = ob0;
+            sched.ob_cnt[i] = kCnt[plan][i];
+            sched.max_ob_cnt = (kCnt[plan][i] > sched.max_ob_cnt) ? kCnt[plan][i] : sched.max_ob_cnt;
+            ob0 += kCnt[plan][i];
+            sched.n_passes++;
         }
-        return true;
+        return ob0 == 28u;
     }
     if (ob_step == 0u || (28u % ob_step) != 0u) return false;
     sched.n_passes   = 28u / ob_step;
@@ -2269,7 +2270,8 @@ bool launch_moe_prefill_v7(
     }
 
     MoeDownPassSchedule pass_sched{};
-    if (!build_down_pass_schedule(fused_ob_step, use_postwht_4pass, pass_sched)) {
+    const uint32_t down_plan = pass_cb ? pass_cb->down_plan : uint32_t(MOE_DOWN_PLAN_AUTO);
+    if (!build_down_pass_schedule(fused_ob_step, use_postwht_4pass, down_plan, pass_sched)) {
         return false;
     }
 
@@ -2357,21 +2359,31 @@ bool launch_moe_prefill_v7(
     constexpr size_t smem_b = sizeof(MoeDownSmemBtab4);
     if (!ensure_moe_smem_optin(reinterpret_cast<const void*>(moe_v7_down_bm128_fused_smem_btab_kernel<3, true, true>), smem_b)) return false;
 
-    const size_t out_bytes = size_t(M) * size_t(KIMI_ROUTED_HIDDEN) * sizeof(float);
-    if (cudaMemsetAsync(out_accum, 0, out_bytes, stream) != cudaSuccess) return false;
+    // Every pass writes only its own [ob0, ob0 + ob_cnt) blocks, so zeroing each slice right before its Down
+    // pass is exact and keeps the slice L2-resident; zero_whole_accum keeps the single memset as an A/B reference.
+    const bool whole_memset = pass_cb && pass_cb->zero_whole_accum;
+    if (whole_memset &&
+        cudaMemsetAsync(out_accum, 0, size_t(M) * size_t(KIMI_ROUTED_HIDDEN) * sizeof(float), stream) != cudaSuccess) {
+        return false;
+    }
 
     if (pass_cb && pass_cb->on_fc1_done) {
         pass_cb->on_fc1_done(pass_cb->user, stream);
     }
 
     const uint32_t* const fb_guard = use_postwht_4pass ? &sign_meta->sign_out_ok : nullptr;
+    const bool fused_pack = use_postwht_4pass && pass_cb && pass_cb->pack_postwht;
 
     for (uint32_t pass = 0u; pass < pass_sched.n_passes; pass++) {
         const uint32_t ob0    = pass_sched.ob0[pass];
         const uint32_t ob_cnt = pass_sched.ob_cnt[pass];
         uint32_t* wctr        = sc.d_work_ctrs + 1u + pass;
         uint32_t* wctr_fb     = use_postwht_4pass ? (sc.d_work_ctrs + 32u + pass) : wctr;
+        const uint32_t cvt_blocks = (M * (ob_cnt << 5u) + 255u) / 256u;
 
+        if (!whole_memset) {
+            moe_v7_zero_slice_kernel<<<cvt_blocks, 256, 0, stream>>>(out_accum, M, ob0, ob_cnt);
+        }
         if (use_postwht_4pass) {
             constexpr size_t smem_pw = sizeof(MoeDownPostWht512Smem);
             moe_v7_down_bm80_2ob_512_kernel<<<dn_blocks_1cta, 512, smem_pw, stream>>>(
@@ -2380,14 +2392,18 @@ bool launch_moe_prefill_v7(
                 ob0, ob_cnt, out_accum, wctr);
             const uint32_t wht_blocks = (M * ob_cnt + 7u) >> 3u;
             moe_v7_i32_to_f32_wht_kernel<<<wht_blocks, 256, 0, stream>>>(
-                out_accum, sign_meta, M, ob0, ob_cnt);
+                out_accum, sign_meta, M, ob0, ob_cnt, fused_pack ? 1u : 0u);
         }
 
         moe_v7_down_bm128_fused_smem_btab_kernel<3, true, true><<<dn_blocks_1cta, 256, smem_b, stream>>>(
             sc.down_pre_btab, MOE_V7_SUB_STRIDE_U32, moe_blobs, sc.sorted_tok, sc.sorted_gate,
             tiles_down, sc.d_num_tiles, ob0, ob_cnt, out_accum, wctr_fb, fb_guard);
 
-        const uint32_t cvt_blocks = (M * (ob_cnt << 5u) + 255u) / 256u;
+        if (fused_pack) {
+            // The slice still holds Q14.17 (either path); the consumer finalizes it straight into staging.
+            pass_cb->pack_postwht(pass_cb->user, pass, pass_sched.n_passes, ob0, ob_cnt, sign_meta, stream);
+            continue;
+        }
         moe_v7_i32_to_f32_inplace_kernel<<<cvt_blocks, 256, 0, stream>>>(
             out_accum, M, ob0, ob_cnt, fb_guard);
         if (pass_cb && pass_cb->on_pass_done) {

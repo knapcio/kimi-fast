@@ -5,6 +5,7 @@
 #include "kimi_comm_v5.h"
 #include "comm_prefill_v5.cuh"
 #include "comm_ptx_v5.cuh"
+#include "../include/kimi_postwht_pack.cuh"
 #include <cuda_fp8.h>
 #include <atomic>
 #include <cstdlib>
@@ -1351,6 +1352,68 @@ void prefill_row_col_scatter_send_f32_kernel(
             }
         }
     }
+    __syncthreads();
+
+    const uint32_t gslot_sc       = COMM_V5_DECODE_GSLOTS + pslot * 2u;
+    const uint32_t col_key        = (col_off << 16u) | (slice_cols & 0xFFFFu);
+    const uint32_t pending_ebytes = (col_off << 16u) | 4u;
+    const uint64_t tag            = make_prefill_layout_tag(PF_TAG_ROW_COL_SCAT_F32, total_rows, col_key, total_cols);
+    prefill_publish_work_last_cta(
+        mem, pslot, gslot_sc, gslot_sc, COMM_V5_OP_PREFILL_SCATTER,
+        total_rows, slice_cols, pending_ebytes,
+        row_bytes, col_key, total_cols, tag,
+        PF_PHASE_SCATTER_SENT, target_gen, false, 0u, 0ull);
+}
+
+// Fused MoE Down finalize + row/column-sliced scatter send. Same claim, staging layout, tag and publish as
+// prefill_row_col_scatter_send_f32_kernel, but the payload is finalized from the Q14.17 accumulator
+// (kimi::finalize_down_q14) instead of copied from an FP32 buffer, so owner_reduce_f32 is unchanged and
+// the received bytes are identical to the in-place finalize + FP32 scatter path.
+__global__ __launch_bounds__(256, 2)
+void prefill_postwht_scatter_send_kernel(
+    CommV5DevMem mem,
+    const int32_t* __restrict__ accum_q14,
+    const uint32_t* __restrict__ sign_ok,
+    const uint32_t* __restrict__ sign_mask,
+    uint32_t total_rows,
+    uint32_t total_cols,
+    uint32_t col_off,
+    uint32_t slice_cols,
+    uint32_t discard_accum,
+    uint32_t pslot)
+{
+    if (mem.loopback_mode != 0u || !accum_q14 || !sign_ok || !sign_mask ||
+        total_rows == 0u || total_rows > 0xFFFFu ||
+        total_cols == 0u || slice_cols == 0u || ((total_cols | col_off | slice_cols) & 127u) != 0u ||
+        col_off > 0xFFFFu || slice_cols > 0xFFFFu ||
+        uint64_t(col_off) + uint64_t(slice_cols) > uint64_t(total_cols) ||
+        pslot >= COMM_V5_PREFILL_SLOTS) {
+        if (blockIdx.x == 0u && threadIdx.x == 0u) set_gpu_err(mem, COMM_V5_ERR_INVALID_ARG);
+        return;
+    }
+    const uint64_t row_bytes64 = uint64_t(slice_cols) * 4ull;
+    const uint32_t max_o_rows  = dev_owner_rows(0u, total_rows, mem.ranks);
+    if (uint64_t(max_o_rows) * row_bytes64 > uint64_t(mem.prefill_peer_bytes)) {
+        if (blockIdx.x == 0u && threadIdx.x == 0u) set_gpu_err(mem, COMM_V5_ERR_GPU_OVERFLOW);
+        return;
+    }
+    const uint32_t row_bytes = static_cast<uint32_t>(row_bytes64);
+
+    uint64_t target_gen = 0ull;
+    if (!prefill_claim_and_gate_send(mem, pslot, target_gen)) return;
+
+    kimi::PostWhtPackArgs a{};
+    a.accum       = accum_q14;
+    a.dst         = mem.prefill_send + uint64_t(pslot) * COMM_V5_MAX_RANKS * mem.prefill_peer_bytes;
+    a.peer_stride = mem.prefill_peer_bytes;
+    a.sign_mask   = (*sign_ok != 0u) ? sign_mask : nullptr;  // grid-uniform: written before this launch
+    a.rows        = total_rows;
+    a.total_cols  = total_cols;
+    a.col_off     = col_off;
+    a.slice_cols  = slice_cols;
+    a.ranks       = mem.ranks;
+    a.discard     = discard_accum;
+    kimi::postwht_pack_rows<4u>(a, blockIdx.x * 8u + (threadIdx.x >> 5u), gridDim.x * 8u);
     __syncthreads();
 
     const uint32_t gslot_sc       = COMM_V5_DECODE_GSLOTS + pslot * 2u;
@@ -3507,6 +3570,42 @@ void kimi_comm_v5_prefill_row_col_scatter_send_f32(
     cudaError_t pre = cudaPeekAtLastError();
     kimi_comm_v5::prefill_row_col_scatter_send_f32_kernel<<<prefill_grid(mem, tiles), 256, 0, stream>>>(
         *mem, local_in, total_rows, total_cols, col_off, slice_cols, prefill_slot);
+    prefill_check_cuda_err(mem, pre);
+}
+
+void kimi_comm_v5_prefill_postwht_scatter_send(
+    const CommV5DevMem* mem,
+    const float* accum_q14,
+    const uint32_t* sign_ok,
+    const uint32_t* sign_mask,
+    uint32_t total_rows,
+    uint32_t total_cols,
+    uint32_t col_off,
+    uint32_t slice_cols,
+    uint32_t discard_accum,
+    uint32_t prefill_slot,
+    cudaStream_t stream)
+{
+    if (!mem || !mem->ctl) return;
+    if (!accum_q14 || !sign_ok || !sign_mask ||
+        (reinterpret_cast<uintptr_t>(accum_q14) & 127u) != 0u ||
+        total_rows == 0u || total_rows > 0xFFFFu || total_cols == 0u || slice_cols == 0u ||
+        ((total_cols | col_off | slice_cols) & 127u) != 0u ||
+        uint64_t(col_off) + uint64_t(slice_cols) > uint64_t(total_cols) ||
+        prefill_slot >= COMM_V5_PREFILL_SLOTS || mem->loopback_mode) {
+        kimi_comm_v5::host_record_err(mem, COMM_V5_ERR_INVALID_ARG);
+        return;
+    }
+    const uint32_t max_o_rows = kimi_comm_v5_owner_row_count(0u, total_rows, mem->ranks);
+    if (uint64_t(max_o_rows) * uint64_t(slice_cols) * 4ull > uint64_t(mem->prefill_peer_bytes)) {
+        kimi_comm_v5::host_record_err(mem, COMM_V5_ERR_GPU_OVERFLOW);
+        return;
+    }
+    const uint64_t tiles = (uint64_t(max_o_rows) * uint64_t(slice_cols) + 1023ull) / 1024ull;
+    cudaError_t pre = cudaPeekAtLastError();
+    kimi_comm_v5::prefill_postwht_scatter_send_kernel<<<prefill_grid(mem, tiles), 256, 0, stream>>>(
+        *mem, reinterpret_cast<const int32_t*>(accum_q14), sign_ok, sign_mask,
+        total_rows, total_cols, col_off, slice_cols, discard_accum ? 1u : 0u, prefill_slot);
     prefill_check_cuda_err(mem, pre);
 }
 
