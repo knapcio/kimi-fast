@@ -717,6 +717,121 @@ impl Drop for BatchScheduler {
     }
 }
 
+/// Routes one sequence's batch-step result to its HTTP handler. Returns true when the
+/// sequence finished, failed, or lost its client and must be released.
+fn route_step_result(
+    seq: &mut ActiveBatchSeq,
+    res: &KimiBatchSeqResult,
+    vtable: &BatchVtable,
+    handle: *mut KimiFastHandle,
+    raw_lps: &mut Vec<KimiTokenLogprob>,
+) -> bool {
+    if res.status != 0 {
+        let _ = seq.tx.try_send(BatchEvent::Error(format!(
+            "kimi_fast_batch_step seq {} failed: {}",
+            seq.seq_id, res.status
+        )));
+        return true;
+    }
+
+    let drafted = u64::from(res.drafted_tokens);
+    let accepted_draft = u64::from(res.accepted_draft_tokens);
+    if drafted > 0 {
+        seq.stats.record(drafted, accepted_draft);
+    }
+
+    let count = (res.num_tokens as usize).min(KIMI_BATCH_MAX_STEP_TOKENS);
+    let mut lp_ready = false;
+    if count > 0
+        && let Some(req_k) = seq.top_logprobs
+    {
+        let Some(step_lp) = vtable.seq_step_logprobs else {
+            let _ = seq.tx.try_send(BatchEvent::Error(
+                "kimi_fast_seq_step_logprobs unavailable".into(),
+            ));
+            return true;
+        };
+        if raw_lps.len() < KIMI_BATCH_MAX_STEP_TOKENS {
+            raw_lps.resize(KIMI_BATCH_MAX_STEP_TOKENS, KimiTokenLogprob::default());
+        }
+        let mut lp_cnt: u32 = 0;
+        // Safety: handle owned exclusively by worker; raw_lps sized to KIMI_BATCH_MAX_STEP_TOKENS.
+        let lprc = unsafe {
+            step_lp(
+                handle,
+                seq.seq_id,
+                raw_lps.as_mut_ptr(),
+                KIMI_BATCH_MAX_STEP_TOKENS as u32,
+                &mut lp_cnt,
+            )
+        };
+        if lprc != 0 || (lp_cnt as usize) < count {
+            let _ = seq.tx.try_send(BatchEvent::Error(format!(
+                "kimi_fast_seq_step_logprobs failed for seq {}: rc={lprc}, count={lp_cnt}/{count}",
+                seq.seq_id
+            )));
+            return true;
+        }
+        lp_ready = req_k <= KIMI_MAX_TOP_LOGPROBS;
+    }
+
+    let mut emit_toks: Vec<u32> = Vec::with_capacity(count);
+    let mut emit_logprobs: Vec<TokenLogprob> = if lp_ready {
+        Vec::with_capacity(count)
+    } else {
+        Vec::new()
+    };
+    let mut hit_stop = false;
+    let mut hit_len = false;
+    for (tok_idx, &tok) in res.tokens.iter().take(count).enumerate() {
+        if seq.stop_ids.contains(&tok) {
+            hit_stop = true;
+            break;
+        }
+        emit_toks.push(tok);
+        if lp_ready && let Some(req_k) = seq.top_logprobs {
+            emit_logprobs.push(raw_lps[tok_idx].into_token_logprob(req_k));
+        }
+        seq.generated += 1;
+        if seq.generated >= seq.max_tokens {
+            hit_len = true;
+            break;
+        }
+    }
+
+    let mut client_gone = seq.cancel.load(Ordering::Acquire) || seq.tx.is_closed();
+    if !client_gone
+        && (!emit_toks.is_empty() || drafted > 0)
+        && seq
+            .tx
+            .try_send(BatchEvent::Tokens {
+                tokens: emit_toks,
+                logprobs: emit_logprobs,
+                drafted,
+                accepted: accepted_draft,
+            })
+            .is_err()
+    {
+        // Bounded channel full or closed: abort sequence immediately to protect worker memory.
+        client_gone = true;
+    }
+
+    let engine_finished = (res.flags & KIMI_BATCH_RES_FINISHED) != 0;
+    if hit_stop || hit_len || engine_finished || client_gone {
+        if !client_gone {
+            let _ = seq.tx.try_send(BatchEvent::Done {
+                generated: seq.generated,
+                hit_stop: hit_stop || (engine_finished && !hit_len),
+                prefix_hit_tokens: seq.prefix_hit_tokens,
+                stats: seq.stats.clone(),
+            });
+        }
+        true
+    } else {
+        false
+    }
+}
+
 fn run_batch_worker(
     guard: HandleGuard,
     vtable: BatchVtable,
@@ -968,110 +1083,13 @@ fn run_batch_worker(
             else {
                 continue;
             };
-            let seq = &mut active[active_idx];
-            if res.status != 0 {
-                let _ = seq.tx.try_send(BatchEvent::Error(format!(
-                    "kimi_fast_batch_step seq {} failed: {}",
-                    seq.seq_id, res.status
-                )));
-                finished_indices.push(active_idx);
-                continue;
-            }
-
-            let drafted = u64::from(res.drafted_tokens);
-            let accepted_draft = u64::from(res.accepted_draft_tokens);
-            if drafted > 0 {
-                seq.stats.record(drafted, accepted_draft);
-            }
-
-            let count = (res.num_tokens as usize).min(KIMI_BATCH_MAX_STEP_TOKENS);
-            let mut lp_ready = false;
-            if count > 0
-                && let Some(req_k) = seq.top_logprobs
-            {
-                let Some(step_lp) = vtable.seq_step_logprobs else {
-                    let _ = seq.tx.try_send(BatchEvent::Error(
-                        "kimi_fast_seq_step_logprobs unavailable".into(),
-                    ));
-                    finished_indices.push(active_idx);
-                    continue;
-                };
-                if raw_lps.len() < KIMI_BATCH_MAX_STEP_TOKENS {
-                    raw_lps.resize(KIMI_BATCH_MAX_STEP_TOKENS, KimiTokenLogprob::default());
-                }
-                let mut lp_cnt: u32 = 0;
-                // Safety: guard.handle owned exclusively by worker; raw_lps sized to KIMI_BATCH_MAX_STEP_TOKENS.
-                let lprc = unsafe {
-                    step_lp(
-                        guard.handle,
-                        seq.seq_id,
-                        raw_lps.as_mut_ptr(),
-                        KIMI_BATCH_MAX_STEP_TOKENS as u32,
-                        &mut lp_cnt,
-                    )
-                };
-                if lprc != 0 || (lp_cnt as usize) < count {
-                    let _ = seq.tx.try_send(BatchEvent::Error(format!(
-                        "kimi_fast_seq_step_logprobs failed for seq {}: rc={lprc}, count={lp_cnt}/{count}",
-                        seq.seq_id
-                    )));
-                    finished_indices.push(active_idx);
-                    continue;
-                }
-                lp_ready = req_k <= KIMI_MAX_TOP_LOGPROBS;
-            }
-
-            let mut emit_toks: Vec<u32> = Vec::with_capacity(count);
-            let mut emit_logprobs: Vec<TokenLogprob> = if lp_ready {
-                Vec::with_capacity(count)
-            } else {
-                Vec::new()
-            };
-            let mut hit_stop = false;
-            let mut hit_len = false;
-            for (tok_idx, &tok) in res.tokens.iter().take(count).enumerate() {
-                if seq.stop_ids.contains(&tok) {
-                    hit_stop = true;
-                    break;
-                }
-                emit_toks.push(tok);
-                if lp_ready && let Some(req_k) = seq.top_logprobs {
-                    emit_logprobs.push(raw_lps[tok_idx].into_token_logprob(req_k));
-                }
-                seq.generated += 1;
-                if seq.generated >= seq.max_tokens {
-                    hit_len = true;
-                    break;
-                }
-            }
-
-            let mut client_gone = seq.cancel.load(Ordering::Acquire) || seq.tx.is_closed();
-            if !client_gone
-                && (!emit_toks.is_empty() || drafted > 0)
-                && seq
-                    .tx
-                    .try_send(BatchEvent::Tokens {
-                        tokens: emit_toks,
-                        logprobs: emit_logprobs,
-                        drafted,
-                        accepted: accepted_draft,
-                    })
-                    .is_err()
-            {
-                // Bounded channel full or closed: abort sequence immediately to protect worker memory.
-                client_gone = true;
-            }
-
-            let engine_finished = (res.flags & KIMI_BATCH_RES_FINISHED) != 0;
-            if hit_stop || hit_len || engine_finished || client_gone {
-                if !client_gone {
-                    let _ = seq.tx.try_send(BatchEvent::Done {
-                        generated: seq.generated,
-                        hit_stop: hit_stop || (engine_finished && !hit_len),
-                        prefix_hit_tokens: seq.prefix_hit_tokens,
-                        stats: seq.stats.clone(),
-                    });
-                }
+            if route_step_result(
+                &mut active[active_idx],
+                res,
+                &vtable,
+                guard.handle,
+                &mut raw_lps,
+            ) {
                 finished_indices.push(active_idx);
             }
         }
