@@ -146,22 +146,32 @@ SchedStatus SchedEngine::record_epoch_event(uint64_t epoch, cudaStream_t stream)
         cudaEventDestroy(ev);
         return SCHED_ERR_CUDA;
     }
-    pending_events.push_back(kimi::sched::PendingEpochEvent{epoch, ev});
+    try {
+        pending_events.push_back(kimi::sched::PendingEpochEvent{epoch, ev});
+    } catch (const std::bad_alloc&) {
+        cudaEventDestroy(ev);
+        return SCHED_ERR_OOM;
+    }
     return SCHED_OK;
 }
 
-bool SchedEngine::ensure_admission(uint32_t need_kv_pages, uint32_t need_kda_slots) {
+bool SchedEngine::ensure_admission(uint32_t need_kv_pages, uint32_t need_kda_slots, uint32_t head_pages) {
     // 1) Poll GPU completion events & reclaim any completed KV/KDA/seq retirements
     reclaim_all(completed_epoch);
 
     auto fits = [&]() -> bool {
-        if (kv_pool.free_count() < need_kv_pages) return false;
+        const uint32_t free_repl = static_cast<uint32_t>(kv_pool.repl_free.size());
+        const uint32_t use_repl = std::min(head_pages, free_repl);
+        if (need_kv_pages - use_repl > kv_pool.free_count() - free_repl) return false;
         if (kda_pool.free_list.size() < need_kda_slots) return false;
         uint64_t base = add_u64_sat(
             add_u64_sat(cfg.resident_weights_bytes, physical_plan.effective_arena_bytes),
             cfg.reserve_bytes);
         if (base > cfg.usable_mem_bytes) return false;
-        uint64_t kv_b  = mul_u64_sat(uint64_t(kv_pool.used_pages) + need_kv_pages, kv_page_bytes);
+        uint64_t kv_b  = mul_u64_sat(need_kv_pages, kv_page_bytes);
+        kv_b = add_u64_sat(kv_b, used_kv_bytes());
+        kv_b = add_u64_sat(kv_b, use_repl *
+                                  (physical_plan.local_total_page_bytes - kv_page_bytes));
         uint64_t kda_b = mul_u64_sat(uint64_t(kda_pool.used_slots) + need_kda_slots, kda_slot_bytes);
         return add_u64_sat(kv_b, kda_b) <= (cfg.usable_mem_bytes - base);
     };
@@ -210,13 +220,14 @@ SchedStatus sched_v7_compute_physical_plan(const SchedConfig* cfg, SchedPhysical
     uint32_t world = cfg->world_size ? cfg->world_size : 1u;
     if (cfg->rank >= world) return SCHED_ERR_INVALID_ARG;
 
+    if (cfg->kv_phys_pages >= SCHED_PAGE_REPL_BIT ||
+        cfg->repl_kv_pages >= SCHED_PAGE_REPL_BIT - cfg->kv_phys_pages) return SCHED_ERR_INVALID_ARG;
     std::memset(out, 0, sizeof(*out));
     out->world_size = world;
-    out->local_phys_pages = (cfg->kv_phys_pages + world - 1u) / world;
-    out->gpu_kv_pages_allocated =
-        (cfg->gpu_kv_pages_cap > 0u && cfg->gpu_kv_pages_cap < out->local_phys_pages)
-            ? cfg->gpu_kv_pages_cap
-            : out->local_phys_pages;
+    out->local_phys_pages = 1u + (cfg->kv_phys_pages - 1u) / world;
+    out->gpu_kv_pages_allocated = out->local_phys_pages + (world > 1u ? cfg->repl_kv_pages : 0u);
+    if (cfg->gpu_kv_pages_cap > 0u)
+        out->gpu_kv_pages_allocated = std::min(out->gpu_kv_pages_allocated, cfg->gpu_kv_pages_cap);
 
     uint64_t mla_tok_bytes = (cfg->kv_precision == SCHED_KV_FP8_MLA_BF16_DSA)
                                  ? uint64_t(SCHED_KV_FP8_MLA_BYTES)
@@ -243,6 +254,8 @@ SchedStatus sched_v7_compute_physical_plan(const SchedConfig* cfg, SchedPhysical
     arena_b = add_u64_sat(arena_b, mul_u64_sat(cfg->max_batch_rows, 3ull * sizeof(uint32_t)));
     arena_b = add_u64_sat(arena_b,
                           mul_u64_sat(mul_u64_sat(cfg->max_seqs, cfg->max_seq_pages), sizeof(uint32_t)));
+    if (cfg->tree_log_decode) arena_b = add_u64_sat(arena_b, mul_u64_sat(
+        uint64_t(cfg->max_seqs) * cfg->num_kda_layers, SCHED_KDA_HEADS_TP6 * sizeof(uint32_t)));
     out->arena_and_tables_bytes = arena_b;
     out->effective_arena_bytes  = std::max(cfg->arena_bytes, arena_b);
 
@@ -277,11 +290,10 @@ SchedConfig sched_v7_default_config(uint32_t kv_precision) {
     c.kv_precision           = kv_precision;
     // 4.0M exact BF16 = 16,384 logical pages (~22.09 GiB/rank);
     // 7.0M FP8-MLA+BF16-DSA = 27,344 logical pages (~22.32 GiB/rank).
-    // Combined with 90 GiB resident + 1 GiB arena + 2 GiB reserve + 4.46 GiB KDA (64 slots):
-    //   BF16 total = 119.55 GiB <= 120.0 GiB ceiling!
-    //   FP8  total = 119.78 GiB <= 120.0 GiB ceiling!
+    // Make room for one full local copy of each head page within the same ceiling.
     c.kv_phys_pages          = (kv_precision == SCHED_KV_FP8_MLA_BF16_DSA) ? 27344u : 16384u;
-    c.kda_slab_slots         = 64u;
+    c.repl_kv_pages          = 64u;
+    c.kda_slab_slots         = 56u;
     c.max_seq_pages          = 4096u;              // 1M tokens per individual sequence
     c.allocate_gpu_slabs     = 1u;
     c.gpu_kv_pages_cap       = 0u;
@@ -313,10 +325,12 @@ SchedStatus sched_v7_init(const SchedConfig* cfg, SchedEngine** out_eng) {
 
     eng->cfg = *cfg;
     eng->cfg.world_size = plan.world_size;
+    eng->cfg.repl_kv_pages = plan.gpu_kv_pages_allocated -
+                             std::min(plan.gpu_kv_pages_allocated, plan.local_phys_pages);
     eng->physical_plan  = plan;
     eng->kv_page_bytes  = plan.kv_page_bytes_per_logical;
     eng->kda_slot_bytes = plan.kda_slot_bytes;
-    eng->kv_pool.init(cfg->kv_phys_pages, plan.world_size);
+    eng->kv_pool.init(cfg->kv_phys_pages, plan.world_size, eng->cfg.repl_kv_pages);
     eng->kda_pool.init(cfg->kda_slab_slots);
     eng->seqs.resize(cfg->max_seqs);
     for (uint32_t i = 0; i < cfg->max_seqs; i++) {
@@ -341,6 +355,12 @@ SchedStatus sched_v7_init(const SchedConfig* cfg, SchedEngine** out_eng) {
         if (ok) {
             ok = (cudaMemset(eng->arena.d_seq_kda_roots, 0xFF,
                              cfg->max_seqs * sizeof(uint32_t)) == cudaSuccess);
+        }
+
+        if (ok && cfg->tree_log_decode) {
+            const size_t n = size_t(cfg->max_seqs) * cfg->num_kda_layers * SCHED_KDA_HEADS_TP6;
+            ok = dalloc(eng->arena.d_tree_head_arrivals, n) &&
+                 cudaMemset(eng->arena.d_tree_head_arrivals, 0, n * sizeof(uint32_t)) == cudaSuccess;
         }
 
         // Per-sequence stable device page tables
@@ -400,6 +420,7 @@ void sched_v7_free(SchedEngine* eng) {
     }
     dfree(eng->arena.d_rows);
     dfree(eng->arena.d_seq_kda_roots);
+    dfree(eng->arena.d_tree_head_arrivals);
     dfree(eng->arena.d_swap_seqs);
     dfree(eng->arena.d_swap_slots);
     dfree(eng->arena.d_kv_src_rows);
@@ -434,19 +455,20 @@ void sched_v7_get_mem_usage(const SchedEngine* eng, SchedMemUsage* out) {
     out->kda_slots_retired_pending = static_cast<uint32_t>(eng->kda_pool.retired.size());
     out->kv_pages_retired_pending  = static_cast<uint32_t>(eng->kv_pool.retired.size());
 
-    uint32_t prefix_only_kv = 0u;
+    uint64_t prefix_kv_bytes = 0u;
     for (uint32_t p = 0u; p < eng->kv_pool.total_pages; p++) {
-        if (eng->kv_pool.in_prefix_cache[p] && eng->kv_pool.refcount[p] == 1u) prefix_only_kv++;
+        if (eng->kv_pool.in_prefix_cache[p] && eng->kv_pool.refcount[p] == 1u)
+            prefix_kv_bytes += p < eng->kv_pool.sharded_pages ? eng->kv_page_bytes : eng->physical_plan.local_total_page_bytes;
     }
     uint32_t prefix_only_kda = 0u;
     for (uint32_t s = 0u; s < eng->kda_pool.total_slots; s++) {
         if (eng->kda_pool.in_prefix_cache[s] && eng->kda_pool.refcount[s] == 1u) prefix_only_kda++;
     }
 
-    uint64_t total_kv_b  = mul_u64_sat(eng->kv_pool.used_pages, eng->kv_page_bytes);
+    uint64_t total_kv_b  = eng->used_kv_bytes();
     uint64_t total_kda_b = mul_u64_sat(eng->kda_pool.used_slots, eng->kda_slot_bytes);
     out->prefix_cache_bytes = add_u64_sat(
-        mul_u64_sat(prefix_only_kv, eng->kv_page_bytes),
+        prefix_kv_bytes,
         mul_u64_sat(prefix_only_kda, eng->kda_slot_bytes));
     out->active_seq_bytes = add_u64_sat(total_kv_b, total_kda_b) - out->prefix_cache_bytes;
     out->total_committed_bytes = add_u64_sat(
@@ -496,6 +518,7 @@ SchedStatus sched_v7_seq_create(
     seq.prompt_len = prompt_len;
     seq.max_new_tokens = max_new_tokens;
     seq.generated_tokens = 0u;
+    seq.all_pages_replicated = true;
     seq.kv_pages.clear();
     seq.d_page_table_synced = 0u;
     seq.rng_seed = rng_seed;
@@ -523,7 +546,8 @@ SchedStatus sched_v7_seq_create(
     uint32_t uncached_prompt = prompt_len - pm.matched_tokens;
     uint32_t need_init_pages = (uncached_prompt > 0u) ? 1u : 0u;
 
-    if (!eng->ensure_admission(need_init_pages, need_fresh_kda ? 1u : 0u)) {
+    if (!eng->ensure_admission(need_init_pages, need_fresh_kda ? 1u : 0u,
+                               eng->kv_pool.head_pages(pm.matched_blocks, need_init_pages))) {
         // Roll back any pinned prefix pages cleanly (never exposed to GPU!)
         kimi::sched::prefix_cache_unpin_seq(eng, seq, eng->completed_epoch);
         for (uint32_t p : seq.kv_pages) eng->kv_pool.release_immediate(p, false);
@@ -568,7 +592,7 @@ SchedStatus sched_v7_seq_create(
 
     // Allocate initial page for uncached tokens if needed (owner-pinned to logical block index)
     if (need_init_pages > 0u) {
-        uint32_t p = eng->kv_pool.alloc_page_for_owner(static_cast<uint32_t>(seq.kv_pages.size()));
+        uint32_t p = eng->kv_pool.alloc_page_for_logical(static_cast<uint32_t>(seq.kv_pages.size()));
         if (p == SCHED_INVALID_SLOT) {
             eng->kda_pool.release_safe(seq.kda_root_slot, eng->current_epoch, false);
             kimi::sched::prefix_cache_unpin_seq(eng, seq, eng->completed_epoch);
@@ -579,7 +603,7 @@ SchedStatus sched_v7_seq_create(
             seq.state = SCHED_SEQ_FREE;
             return SCHED_ERR_ADMISSION;
         }
-        seq.kv_pages.push_back(p);
+        seq.append_page(p);
     }
 
     // Sync device root indirection & page table
@@ -587,23 +611,8 @@ SchedStatus sched_v7_seq_create(
         SchedStatus sst = sched_v7_launch_pointer_swap_commit(eng, &sid, &seq.kda_root_slot, 1u, 0);
         if (sst != SCHED_OK) {
             uint64_t r_ep = ++eng->current_epoch;
-            eng->record_epoch_event(r_ep, 0);
-            eng->kda_pool.release_safe(seq.kda_root_slot, r_ep, false);
-            kimi::sched::prefix_cache_unpin_seq(eng, seq, r_ep);
-            for (uint32_t ep : seq.kv_pages) eng->kv_pool.release_safe(ep, r_ep, false);
-            seq.kv_pages.clear();
-            seq.tokens.clear();
-            seq.kda_root_slot = SCHED_INVALID_SLOT;
-            seq.retire_epoch = r_ep;
-            seq.state = SCHED_SEQ_RETIRED;
-            return sst;
-        }
-        if (!seq.kv_pages.empty()) {
-            if (cudaMemcpy(seq.d_page_table, seq.kv_pages.data(),
-                           seq.kv_pages.size() * sizeof(uint32_t),
-                           cudaMemcpyHostToDevice) != cudaSuccess) {
-                uint64_t r_ep = ++eng->current_epoch;
-                eng->record_epoch_event(r_ep, 0);
+            if (eng->record_epoch_event(r_ep, 0) == SCHED_OK ||
+                cudaStreamSynchronize(0) == cudaSuccess) {
                 eng->kda_pool.release_safe(seq.kda_root_slot, r_ep, false);
                 kimi::sched::prefix_cache_unpin_seq(eng, seq, r_ep);
                 for (uint32_t ep : seq.kv_pages) eng->kv_pool.release_safe(ep, r_ep, false);
@@ -612,6 +621,25 @@ SchedStatus sched_v7_seq_create(
                 seq.kda_root_slot = SCHED_INVALID_SLOT;
                 seq.retire_epoch = r_ep;
                 seq.state = SCHED_SEQ_RETIRED;
+            }
+            return sst;
+        }
+        if (!seq.kv_pages.empty()) {
+            if (cudaMemcpy(seq.d_page_table, seq.kv_pages.data(),
+                           seq.kv_pages.size() * sizeof(uint32_t),
+                           cudaMemcpyHostToDevice) != cudaSuccess) {
+                uint64_t r_ep = ++eng->current_epoch;
+                if (eng->record_epoch_event(r_ep, 0) == SCHED_OK ||
+                    cudaStreamSynchronize(0) == cudaSuccess) {
+                    eng->kda_pool.release_safe(seq.kda_root_slot, r_ep, false);
+                    kimi::sched::prefix_cache_unpin_seq(eng, seq, r_ep);
+                    for (uint32_t ep : seq.kv_pages) eng->kv_pool.release_safe(ep, r_ep, false);
+                    seq.kv_pages.clear();
+                    seq.tokens.clear();
+                    seq.kda_root_slot = SCHED_INVALID_SLOT;
+                    seq.retire_epoch = r_ep;
+                    seq.state = SCHED_SEQ_RETIRED;
+                }
                 return SCHED_ERR_CUDA;
             }
             seq.d_page_table_synced = static_cast<uint32_t>(seq.kv_pages.size());
@@ -647,7 +675,7 @@ SchedStatus sched_v7_seq_release(SchedEngine* eng, uint32_t seq_id, cudaStream_t
 
     // 1) Retire any pending speculative KDA slots safely behind retire_ep
     for (uint32_t s : seq.pending_spec_kda_slots) {
-        eng->kda_pool.release_safe(s, retire_ep, false);
+        if (s != seq.kda_root_slot) eng->kda_pool.release_safe(s, retire_ep, false);
     }
     seq.pending_spec_kda_slots.clear();
     seq.pending_spec_kda_gens.clear();
@@ -672,6 +700,7 @@ SchedStatus sched_v7_seq_release(SchedEngine* eng, uint32_t seq_id, cudaStream_t
     seq.prefill_done = 0u;
     seq.prompt_len = 0u;
     seq.generated_tokens = 0u;
+    seq.all_pages_replicated = true;
     seq.prefix_cached_tokens = 0u;
     seq.retire_epoch = retire_ep;
     seq.state = SCHED_SEQ_RETIRED;
@@ -690,6 +719,7 @@ SchedStatus sched_v7_seq_info(const SchedEngine* eng, uint32_t seq_id, SchedSeqI
     out->kda_root_slot        = s.kda_root_slot;
     out->kda_root_gen         = s.kda_root_gen;
     out->num_kv_pages         = static_cast<uint32_t>(s.kv_pages.size());
+    out->all_pages_replicated = s.all_pages_replicated;
     out->rng_seed             = s.rng_seed;
     out->rng_step             = s.rng_step;
     out->prefix_cached_tokens = s.prefix_cached_tokens;
@@ -816,8 +846,8 @@ SchedStatus sched_v7_build_rank_local_page_table(const SchedEngine* eng, uint32_
     uint32_t owned = 0u;
     for (uint32_t lp = 0u; lp < n; lp++) {
         uint32_t gpage = pages[lp];
-        if (gpage != SCHED_INVALID_SLOT && (gpage % world) == rank) {
-            uint32_t local_p = gpage / world;
+        uint32_t local_p;
+        if (sched_page_decode_local(gpage, lp, rank, world, false, &local_p)) {
             if (eng->gpu_kv_pages_allocated == 0u || local_p < eng->gpu_kv_pages_allocated) {
                 out_local_pt[lp] = local_p;
                 if (out_owned_logical) out_owned_logical[owned] = lp;

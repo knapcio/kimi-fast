@@ -1,6 +1,7 @@
 // batched_kda_swap.cu — Blackwell sm_121a Zero-Spill Heterogeneous Batched Tree-KDA +
 // Conv1d, 0-Byte Pointer-Swap KDA Commit, Split-V=4 Single-Read KDA, and Paged KV Kernels.
 #include "sched_internal.h"
+#include "../include/kimi_kda_tree.cuh"
 #include "../include/kimi_ptx.cuh"
 
 #include <cuda_bf16.h>
@@ -293,8 +294,8 @@ void batched_mla_kv_write_kernel(
     if (off >= SCHED_PAGE_TOKENS) return;
 
     // 6-way sharded page ownership: only write pages owned by this rank into local slab!
-    if ((gpage % world_size) != rank) return;
-    uint32_t local_page = gpage / world_size;
+    uint32_t local_page;
+    if (!sched_page_decode_local(gpage, 0u, rank, world_size, true, &local_page)) return;
     if (local_page >= gpu_kv_pages_cap) return;
 
     const __nv_bfloat16* sp = src_kv_rows + uint64_t(srow) * CTX_V6_MLA_DIM;
@@ -364,8 +365,8 @@ void batched_mla_kv_write_fp8_kernel(
     uint32_t gpage = dst_phys_pages[wi];
     uint32_t off   = dst_page_offs[wi];
     if (off >= SCHED_PAGE_TOKENS) return;
-    if ((gpage % world_size) != rank) return;
-    uint32_t local_page = gpage / world_size;
+    uint32_t local_page;
+    if (!sched_page_decode_local(gpage, 0u, rank, world_size, true, &local_page)) return;
     if (local_page >= gpu_kv_pages_cap) return;
 
     uint32_t warp = threadIdx.x >> 5u;  // 0..5
@@ -657,37 +658,11 @@ void batched_kda_splitv_step_quant_kernel(
     }
 }
 
-__global__ __launch_bounds__(128, 4)
-void batched_kda_onorm_gate_quant_kernel(
-    const float* __restrict__ kda_y_f32,
-    const __nv_bfloat16* __restrict__ g_raw,
-    const __nv_bfloat16* __restrict__ o_norm,
-    __nv_bfloat16* __restrict__ out_bf16,
-    uint8_t* __restrict__ out_fp8,
-    uint8_t* __restrict__ out_fp8_scales,
-    const uint32_t* __restrict__ row_in_slots,
-    const uint32_t* __restrict__ row_out_slots,
-    const uint32_t* __restrict__ seq_starts,
-    const uint32_t* __restrict__ seq_counts,
-    uint32_t num_seqs,
-    uint32_t layer,
-    uint32_t num_kda_layers,
-    const __nv_bfloat16* __restrict__ q_raw,
-    const __nv_bfloat16* __restrict__ k_raw,
-    const __nv_bfloat16* __restrict__ v_raw,
-    __nv_bfloat16* __restrict__ kda_conv_slab,
-    uint32_t total_rows)
-{
-    uint32_t h = blockIdx.x;
-    uint32_t r = blockIdx.y;
-    if (h >= SCHED_KDA_HEADS_TP6 || r >= total_rows) return;
-
-    uint32_t tid  = threadIdx.x;
-    uint32_t warp = tid >> 5u;
-    uint32_t lane = tid & 31u;
-    uint32_t ch   = h * SCHED_KDA_HEAD_DIM + tid;
-    uint64_t idx  = uint64_t(r) * KIMI_KDA_OUT_TP6 + ch;
-
+__device__ __forceinline__ void kda_output(
+    const float* kda_y_f32, const __nv_bfloat16* g_raw, const __nv_bfloat16* o_norm,
+    __nv_bfloat16* out_bf16, uint8_t* out_fp8, uint8_t* out_fp8_scales, uint32_t r, uint32_t h) {
+    const uint32_t tid = threadIdx.x, lane = tid & 31u, warp = tid >> 5u;
+    const uint64_t idx = uint64_t(r) * KIMI_KDA_OUT_TP6 + h * SCHED_KDA_HEAD_DIM + tid;
     __shared__ float sm_red[4];
     __shared__ float sm_y_inv;
 
@@ -715,6 +690,38 @@ void batched_kda_onorm_gate_quant_kernel(
             out_fp8_scales[uint64_t(r) * (KIMI_KDA_OUT_TP6 / 32u) + h * 4u + warp] = static_cast<uint8_t>(sb);
         }
     }
+}
+
+__global__ __launch_bounds__(128, 4)
+void batched_kda_onorm_gate_quant_kernel(
+    const float* __restrict__ kda_y_f32,
+    const __nv_bfloat16* __restrict__ g_raw,
+    const __nv_bfloat16* __restrict__ o_norm,
+    __nv_bfloat16* __restrict__ out_bf16,
+    uint8_t* __restrict__ out_fp8,
+    uint8_t* __restrict__ out_fp8_scales,
+    const uint32_t* __restrict__ row_in_slots,
+    const uint32_t* __restrict__ row_out_slots,
+    const uint32_t* __restrict__ seq_starts,
+    const uint32_t* __restrict__ seq_counts,
+    uint32_t num_seqs,
+    uint32_t layer,
+    uint32_t num_kda_layers,
+    const __nv_bfloat16* __restrict__ q_raw,
+    const __nv_bfloat16* __restrict__ k_raw,
+    const __nv_bfloat16* __restrict__ v_raw,
+    __nv_bfloat16* __restrict__ kda_conv_slab,
+    uint32_t total_rows)
+{
+    uint32_t h = blockIdx.x;
+    uint32_t r = blockIdx.y;
+    if (h >= SCHED_KDA_HEADS_TP6 || r >= total_rows) return;
+
+    uint32_t tid  = threadIdx.x;
+    uint32_t ch   = h * SCHED_KDA_HEAD_DIM + tid;
+    uint64_t idx  = uint64_t(r) * KIMI_KDA_OUT_TP6 + ch;
+
+    kda_output(kda_y_f32, g_raw, o_norm, out_bf16, out_fp8, out_fp8_scales, r, h);
 
     // Safe WAR-race-free conv shift ONLY on the tail row of sequences running in-place!
     bool is_tail = false;
@@ -777,14 +784,13 @@ void batched_kda_onorm_gate_quant_kernel(
 // 6. Single-Launch Fused Multi-Layer MLA + DSA KV Write (0 spills!)
 //    Grid: (num_writes, num_mla_layers), Block: 256 threads
 // ============================================================================
+template<class Columns>
 __global__ __launch_bounds__(256, 4)
 void batched_all_mla_dsa_kv_write_kernel(
     const __nv_bfloat16* __restrict__ d_stage_mla_all, // [num_mla_layers, stage_row_stride, 576]
     const __nv_bfloat16* __restrict__ d_stage_dsa_all, // [num_mla_layers, stage_row_stride, 128]
     uint32_t stage_row_stride,
-    const uint32_t* __restrict__ src_row_indices,
-    const uint32_t* __restrict__ dst_phys_pages,
-    const uint32_t* __restrict__ dst_page_offs,
+    kimi::sched::KvWriteRows<Columns> rows,
     uint32_t num_writes,
     uint32_t num_mla_layers,
     uint32_t rank,
@@ -798,13 +804,13 @@ void batched_all_mla_dsa_kv_write_kernel(
     uint32_t tid = threadIdx.x;
     if (wi >= num_writes || ml >= num_mla_layers) return;
 
-    uint32_t gpage = dst_phys_pages[wi];
-    if (gpage == SCHED_INVALID_SLOT || (gpage % world_size) != rank) return;
-    uint32_t local_page = gpage / world_size;
+    uint32_t gpage = rows.page[wi];
+    uint32_t local_page;
+    if (!sched_page_decode_local(gpage, 0u, rank, world_size, true, &local_page)) return;
     if (local_page >= gpu_kv_pages_cap) return;
-    uint32_t off = dst_page_offs[wi];
+    uint32_t off = rows.offset[wi];
     if (off >= SCHED_PAGE_TOKENS) return;
-    uint32_t srow = src_row_indices[wi];
+    uint32_t srow = rows.src[wi];
 
     if (mla_kv_slab && d_stage_mla_all) {
         const __nv_bfloat16* sp = d_stage_mla_all + (uint64_t(ml) * stage_row_stride + srow) * CTX_V6_MLA_DIM;
@@ -1088,7 +1094,141 @@ static SchedStatus launch_batched_kda_step_quant_mode(
     return (cudaGetLastError() == cudaSuccess) ? SCHED_OK : SCHED_ERR_CUDA;
 }
 
+__global__ __launch_bounds__(128, 2)
+void batch_tree_forward(const uint32_t* roots, const uint32_t* ids, const int32_t* parents,
+                        const uint32_t* starts, const uint32_t* counts, uint32_t layers, uint32_t layer,
+                        const __nv_bfloat16* q, const __nv_bfloat16* k, const __nv_bfloat16* v,
+                        const __nv_bfloat16* fb, const __nv_bfloat16* b,
+                        const __nv_bfloat16* cq, const __nv_bfloat16* ck, const __nv_bfloat16* cv,
+                        const float* dt, const float* a, const float* states, const __nv_bfloat16* hist,
+                        float* logs, __nv_bfloat16* histories, float* y, uint32_t* arrivals,
+                        const __nv_bfloat16* g, const __nv_bfloat16* o_norm, __nv_bfloat16* out,
+                        uint8_t* fp8, uint8_t* scales) {
+    const uint32_t si = blockIdx.z, r = starts[si], count = counts[si];
+    if (!count) return;
+    const uint64_t root = uint64_t(roots[ids[si]]) * layers + layer;
+    const uint32_t off = r * KIMI_KDA_OUT_TP6;
+    const auto* c = hist + root * SCHED_KDA_CONV_ELEMS;
+    kimi::kda_detail::tree_forward<32>(q + off, k + off, v + off, fb + off, b + r * KIMI_HEADS_TP6,
+        cq, ck, cv, dt, a, c, c + 3u * KIMI_KDA_OUT_TP6, c + 6u * KIMI_KDA_OUT_TP6,
+        states + root * SCHED_KDA_STATE_FLOATS, logs + r * KIMI_HEADS_TP6 * kimi::KIMI_KDA_LOG_STRIDE,
+        histories + r * SCHED_KDA_CONV_ELEMS, y + off, parents + r, count);
+
+    // Publish each slice's output. The fourth CTA normalizes the entire head
+    // without spinning or requiring all four CTAs to be resident together.
+    __shared__ bool last_slice;
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        uint32_t* counter = arrivals + ids[si] * SCHED_KDA_HEADS_TP6 + blockIdx.y;
+        uint32_t previous;
+        asm volatile("atom.acq_rel.gpu.global.inc.u32 %0, [%1], 3;"
+                     : "=r"(previous) : "l"(counter) : "memory");
+        last_slice = previous == 3u;
+    }
+    __syncthreads();
+    if (last_slice) {
+        for (uint32_t j = r; j < r + count; ++j)
+            kda_output(y, g, o_norm, out, fp8, scales, j, blockIdx.y);
+    }
+}
+
+__global__ __launch_bounds__(128, 2)
+void commit_tree_logs(SchedKdaLogBatch batch, const float* logs, const __nv_bfloat16* histories,
+                      uint64_t stride, float* states, __nv_bfloat16* conv, uint32_t layers,
+                      uint32_t* roots) {
+    const uint32_t layer = blockIdx.z % layers;
+    const auto item = batch.seqs[blockIdx.z / layers];
+    if (!item.row_mask) return;
+    const uint64_t offset = uint64_t(layer) * stride;
+    const float* kda_tree_log = logs + offset / sizeof(float);
+    const auto* conv_tree = histories + offset / sizeof(__nv_bfloat16);
+    const float* in_state = states + (uint64_t(item.in_slot) * layers + layer) * SCHED_KDA_STATE_FLOATS;
+    float* out_state = states + (uint64_t(item.out_slot) * layers + layer) * SCHED_KDA_STATE_FLOATS;
+    auto* conv_committed = conv + (uint64_t(item.out_slot) * layers + layer) * SCHED_KDA_CONV_ELEMS;
+    uint32_t vs    = blockIdx.x;   // 0..3
+    uint32_t h     = blockIdx.y;   // 0..15
+    uint32_t tid   = threadIdx.x;  // 0..127
+    uint32_t warp  = tid >> 5u;    // 0..3
+    uint32_t lane  = tid & 31u;    // 0..31
+    uint32_t vcol  = vs * 32u + lane;
+    uint32_t kbase = warp * 32u;
+
+    __shared__ float sm_k[KIMI_HEAD_DIM];
+    __shared__ float sm_v[KIMI_HEAD_DIM];
+    __shared__ float sm_dec[KIMI_HEAD_DIM];
+    __shared__ float sm_part[4][33];
+
+    const float* s_ptr = in_state + uint64_t(h) * 16384u;
+    float s_cur[32];
+#pragma unroll
+    for (uint32_t i = 0u; i < 32u; i++) {
+        s_cur[i] = s_ptr[(kbase + i) * KIMI_HEAD_DIM + vcol];
+    }
+
+    uint32_t remaining = item.row_mask;
+    while (remaining) {
+        uint32_t node = __ffs(remaining) - 1u;
+        remaining &= remaining - 1u;
+        const float* lp = kda_tree_log + (uint64_t(node) * KIMI_HEADS_TP6 + h) * kimi::KIMI_KDA_LOG_STRIDE;
+        sm_k[tid]   = lp[tid];
+        sm_v[tid]   = lp[128u + tid];
+        sm_dec[tid] = lp[256u + tid];
+        float rate  = lp[384u];
+        __syncthreads();
+
+        float pred_part = 0.0f;
+#pragma unroll
+        for (uint32_t i = 0u; i < 32u; i++) {
+            uint32_t kr = kbase + i;
+            float sd = s_cur[i] * sm_dec[kr];
+            s_cur[i] = sd;
+            pred_part = fmaf(sm_k[kr], sd, pred_part);
+        }
+        sm_part[warp][lane] = pred_part;
+        __syncthreads();
+
+        float pred_v  = sm_part[0][lane] + sm_part[1][lane] + sm_part[2][lane] + sm_part[3][lane];
+        float delta_v = (sm_v[vcol] - pred_v) * rate;
+#pragma unroll
+        for (uint32_t i = 0u; i < 32u; i++) {
+            uint32_t kr = kbase + i;
+            s_cur[i] = fmaf(sm_k[kr], delta_v, s_cur[i]);
+        }
+        __syncthreads();
+    }
+
+#pragma unroll
+    for (uint32_t i = 0u; i < 32u; i++) {
+        out_state[(uint64_t(h) * 128u + kbase + i) * 128u + vcol] = s_cur[i];
+    }
+
+    if (vs == 0u && conv_tree && conv_committed) {
+        uint32_t leaf = 31u - __clz(item.row_mask);
+        if (leaf < KIMI_MAX_DECODE_M) {
+            uint32_t ch = h * KIMI_HEAD_DIM + tid;
+            const __nv_bfloat16* csrc = conv_tree + uint64_t(leaf) * (9ull * KIMI_KDA_OUT_TP6);
+#pragma unroll
+            for (uint32_t r = 0u; r < 9u; r++) {
+                conv_committed[uint64_t(r) * KIMI_KDA_OUT_TP6 + ch] = csrc[uint64_t(r) * KIMI_KDA_OUT_TP6 + ch];
+            }
+        }
+    }
+    if (layer == 0 && vs == 0 && h == 0 && tid == 0) roots[item.sid] = item.out_slot;
+}
+
 }  // namespace
+
+SchedStatus kimi::sched::launch_accepted_kv(SchedEngine* eng, const SchedStagedKv& kv,
+                                          const AcceptedKvRows& rows, uint32_t count, cudaStream_t stream) {
+    if (!kv.mla || !eng->d_mla_kv_slab || eng->cfg.kv_precision != SCHED_KV_BF16_EXACT)
+        return SCHED_ERR_INVALID_ARG;
+    dim3 grid(count, eng->cfg.num_mla_layers);
+    batched_all_mla_dsa_kv_write_kernel<<<grid, 256, 0, stream>>>(
+        kv.mla, kv.dsa, kv.row_stride, rows, count, eng->cfg.num_mla_layers,
+        eng->cfg.rank, std::max(1u, eng->cfg.world_size), eng->gpu_kv_pages_allocated,
+        eng->d_mla_kv_slab, eng->d_dsa_kv_slab);
+    return cudaGetLastError() == cudaSuccess ? SCHED_OK : SCHED_ERR_CUDA;
+}
 
 extern "C" {
 
@@ -1273,6 +1413,77 @@ SchedStatus sched_v7_launch_batched_mla_kv_write_dev(
     return (cudaGetLastError() == cudaSuccess) ? SCHED_OK : SCHED_ERR_CUDA;
 }
 
+SchedStatus sched_v7_launch_batched_kda_tree_log(
+    SchedEngine* eng,
+    const uint32_t* ids,
+    const int32_t* parents,
+    const uint32_t* d_seq_starts,
+    const uint32_t* d_seq_counts,
+    uint32_t num_seqs,
+    uint32_t total_rows,
+    uint32_t layer,
+    const __nv_bfloat16* q_raw,
+    const __nv_bfloat16* k_raw,
+    const __nv_bfloat16* v_raw,
+    const __nv_bfloat16* g_raw,
+    const __nv_bfloat16* fb_raw,
+    const __nv_bfloat16* b_raw,
+    const __nv_bfloat16* conv_q,
+    const __nv_bfloat16* conv_k,
+    const __nv_bfloat16* conv_v,
+    const float*         dt_bias,
+    const float*         a_log,
+    const __nv_bfloat16* o_norm,
+    float*               d_kda_y_scratch,
+    __nv_bfloat16*       out_bf16,
+    uint8_t*             out_fp8,
+    uint8_t*             out_fp8_scales,
+    float* logs, __nv_bfloat16* histories, cudaStream_t stream)
+{
+    if (!eng || !eng->arena.d_tree_head_arrivals || layer >= eng->cfg.num_kda_layers ||
+        num_seqs > eng->cfg.max_seqs || num_seqs > total_rows || total_rows > KIMI_MAX_DECODE_M ||
+        !ids || !parents || !d_seq_starts || !d_seq_counts || !logs || !histories ||
+        !q_raw || !k_raw || !v_raw || !g_raw || !fb_raw || !b_raw || !conv_q || !conv_k || !conv_v ||
+        !dt_bias || !a_log || !o_norm || !d_kda_y_scratch || !out_bf16) return SCHED_ERR_INVALID_ARG;
+    if (!num_seqs || !total_rows) return SCHED_OK;
+    dim3 g1(4u, SCHED_KDA_HEADS_TP6, num_seqs);
+    batch_tree_forward<<<g1, 128, 0, stream>>>(
+        eng->arena.d_seq_kda_roots, ids, parents, d_seq_starts, d_seq_counts,
+        eng->cfg.num_kda_layers, layer,
+        q_raw, k_raw, v_raw, fb_raw, b_raw,
+        conv_q, conv_k, conv_v, dt_bias, a_log,
+        eng->d_kda_state_slab, eng->d_kda_conv_slab, logs, histories, d_kda_y_scratch,
+        eng->arena.d_tree_head_arrivals + size_t(layer) * eng->cfg.max_seqs * SCHED_KDA_HEADS_TP6,
+        g_raw, o_norm, out_bf16, out_fp8, out_fp8_scales);
+    return (cudaGetLastError() == cudaSuccess) ? SCHED_OK : SCHED_ERR_CUDA;
+}
+
+SchedStatus sched_v7_launch_batched_kda_commit_log(
+    SchedEngine* eng, const SchedKdaLogBatch* batch, uint32_t n,
+    const float* logs, const __nv_bfloat16* histories, uint64_t layer_stride, cudaStream_t stream)
+{
+    if (!eng || !eng->d_kda_state_slab || !batch || !logs || !histories ||
+        !n || n > KIMI_MAX_DECODE_M) return SCHED_ERR_INVALID_ARG;
+    for (uint32_t i = 0; i < n; ++i) {
+        const auto& seq = batch->seqs[i];
+        if (seq.sid >= eng->cfg.max_seqs || seq.in_slot >= eng->cfg.kda_slab_slots ||
+            seq.out_slot >= eng->cfg.kda_slab_slots || seq.row_mask >> KIMI_MAX_DECODE_M)
+            return SCHED_ERR_INVALID_ARG;
+        if (eng->cfg.num_kda_layers > 1u && seq.row_mask) {
+            uint32_t rows = 32u - static_cast<uint32_t>(__builtin_clz(seq.row_mask));
+            constexpr size_t log_bytes = KIMI_HEADS_TP6 * kimi::KIMI_KDA_LOG_STRIDE * sizeof(float);
+            constexpr size_t conv_bytes = SCHED_KDA_CONV_ELEMS * sizeof(__nv_bfloat16);
+            if (layer_stride % sizeof(float) || layer_stride < rows * std::max(log_bytes, conv_bytes))
+                return SCHED_ERR_INVALID_ARG;
+        }
+    }
+    const uint32_t layers = eng->cfg.num_kda_layers;
+    commit_tree_logs<<<dim3(4u, KIMI_HEADS_TP6, n * layers), 128, 0, stream>>>(
+        *batch, logs, histories, layer_stride, eng->d_kda_state_slab,
+        eng->d_kda_conv_slab, layers, eng->arena.d_seq_kda_roots);
+    return cudaGetLastError() == cudaSuccess ? SCHED_OK : SCHED_ERR_CUDA;
+}
+
 SchedStatus sched_v7_launch_batched_kda_step_quant_splitv(
     SchedEngine* eng,
     const uint32_t* d_row_in_slots,
@@ -1361,7 +1572,7 @@ SchedStatus sched_v7_launch_batched_all_mla_dsa_kv_write(
     dim3 grid(num_writes, eng->cfg.num_mla_layers);
     batched_all_mla_dsa_kv_write_kernel<<<grid, 256, 0, stream>>>(
         d_stage_mla_all, d_stage_dsa_all, stage_row_stride,
-        d_sr, d_pg, d_off, num_writes, eng->cfg.num_mla_layers,
+        kimi::sched::KvWriteRows<const uint32_t*>{d_sr, d_pg, d_off}, num_writes, eng->cfg.num_mla_layers,
         eng->cfg.rank, world, eng->gpu_kv_pages_allocated,
         eng->d_mla_kv_slab, eng->d_dsa_kv_slab);
     return (cudaGetLastError() == cudaSuccess) ? SCHED_OK : SCHED_ERR_CUDA;

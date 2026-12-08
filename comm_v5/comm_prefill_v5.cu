@@ -1,6 +1,7 @@
 // comm_prefill_v5.cu — High-Throughput Prefill Collectives, Bulk AllGather & Breakthroughs A/B
 // Preserves deterministic rank 0..ranks-1 FP32 reduction order across 8 in-flight prefill slots (0..7)
 // with atomic per-slot phase claims and independent 64-bit seqs.
+#include "../sched_v7/sched_page.h"
 #include "kimi_comm_v5.h"
 #include "comm_ptx_v5.cuh"
 #include <cuda_fp8.h>
@@ -2763,7 +2764,7 @@ void prefill_sharded_prefix_kv_dsa_bulk_send_kernel(
         const uint32_t off     = t & 255u;
         const uint32_t lp      = my_lps[page_off + j];
         const uint32_t gp      = seq_gpages_dev[lp];
-        const uint32_t local_p = gp / mem.ranks;
+        const uint32_t local_p = sched_page_local_index(gp, mem.ranks);
         if (gp != 0xFFFFFFFFu && local_p < max_local_pages) {
             uint8_t* dst = my_buf + uint64_t(t) * tok_bytes;
             if (ltid < 72u) {

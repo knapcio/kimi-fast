@@ -25,16 +25,16 @@ lib: libkimi_sched_v7.a
 libkimi_sched_v7.a: $(OBJS)
 	$(AR) rcs $@ $(OBJS)
 
-seq_pool.o: seq_pool.cpp sched_internal.h sched_v7.h
+seq_pool.o: seq_pool.cpp sched_internal.h sched_v7.h sched_page.h
 	$(CXX) $(CXXFLAGS) -c $< -o $@
 
-prefix_cache.o: prefix_cache.cpp sched_internal.h sched_v7.h
+prefix_cache.o: prefix_cache.cpp sched_internal.h sched_v7.h sched_page.h
 	$(CXX) $(CXXFLAGS) -c $< -o $@
 
-batch_sched.o: batch_sched.cpp sched_internal.h sched_v7.h
+batch_sched.o: batch_sched.cpp sched_internal.h sched_v7.h sched_page.h
 	$(CXX) $(CXXFLAGS) -c $< -o $@
 
-batched_kda_swap.o: batched_kda_swap.cu sched_internal.h sched_v7.h ../include/kimi_ptx.cuh
+batched_kda_swap.o: batched_kda_swap.cu sched_internal.h sched_v7.h sched_page.h ../include/kimi_ptx.cuh ../include/kimi_kda_tree.cuh ../include/kimi_kernels.cuh ../include/kimi_fast.h
 	$(NVCC) $(NVCCFLAGS) -c $< -o $@
 
 test: test_sched_v7

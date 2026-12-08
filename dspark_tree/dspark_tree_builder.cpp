@@ -10,6 +10,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <limits>
+#include <new>
 #include <numeric>
 #include <queue>
 #include <vector>
@@ -323,7 +324,16 @@ struct DSparkTreeCtx {
     cudaEvent_t ev[7] = {};
     bool events_ok = false;
 
+    struct BatchGraph {
+        uint32_t rows, requests, taps;
+        bool projected;
+        cudaGraphExec_t exec;
+    };
+    std::vector<BatchGraph> batch_graphs;
+    uint64_t captures = 0, replays = 0;
     void release() {
+        for (auto& graph : batch_graphs) cudaGraphExecDestroy(graph.exec);
+        batch_graphs.clear();
         for (uint32_t l = 0; l < DSPARK_NUM_LAYERS; l++) {
             if (d_k_cache[l]) { cudaFree(d_k_cache[l]); d_k_cache[l] = nullptr; }
             if (d_v_cache[l]) { cudaFree(d_v_cache[l]); d_v_cache[l] = nullptr; }
@@ -1146,6 +1156,8 @@ KimiFastStatus dspark_tree_init_multi_slots(
         ctx->multi_kv_window >= slot_kv_window) {
         return KIMI_FAST_OK;
     }
+    for (auto& graph : ctx->batch_graphs) cudaGraphExecDestroy(graph.exec);
+    ctx->batch_graphs.clear();
     if (ctx->d_slot_k_slab)     { cudaFree(ctx->d_slot_k_slab);         ctx->d_slot_k_slab     = nullptr; }
     if (ctx->d_slot_v_slab)     { cudaFree(ctx->d_slot_v_slab);         ctx->d_slot_v_slab     = nullptr; }
     if (ctx->d_batch_meta)      { cudaFree(ctx->d_batch_meta);          ctx->d_batch_meta      = nullptr; }
@@ -1188,128 +1200,40 @@ void dspark_tree_reset_slot(DSparkTreeCtx* ctx, uint32_t slot_id, uint32_t kv_mi
 }
 
 void dspark_tree_get_batch_graph_stats(
-    const DSparkTreeCtx*,
+    const DSparkTreeCtx* ctx,
     uint64_t* out_captures,
     uint64_t* out_replays,
     uint32_t* out_cached)
 {
-    if (out_captures) *out_captures = 0ull;
-    if (out_replays) *out_replays = 0ull;
-    if (out_cached) *out_cached = 0u;
+    if (out_captures) *out_captures = ctx ? ctx->captures : 0ull;
+    if (out_replays) *out_replays = ctx ? ctx->replays : 0ull;
+    if (out_cached) *out_cached = ctx ? uint32_t(ctx->batch_graphs.size()) : 0u;
 }
 
-KimiFastStatus dspark_tree_build_batched_1pass(
-    DSparkTreeCtx* ctx,
-    const DSparkBatchSeqReq* reqs,
-    uint32_t num_reqs,
-    uint32_t use_confidence,
-    uint32_t adaptive,
-    DSparkDraftTree* out_trees,
-    cudaStream_t stream)
-{
+static KimiFastStatus record_batch_drafts(DSparkTreeCtx* ctx, uint32_t total_blk_rows, uint32_t num_reqs,
+                                         uint32_t total_tap_rows, bool projected, cudaStream_t stream) {
     using namespace kimi::dspark;
-    if (!ctx || !reqs || !out_trees || num_reqs == 0u || num_reqs > ctx->multi_num_slots ||
-        !ctx->d_slot_k_slab || !ctx->d_slot_v_slab || !ctx->d_batch_meta || !ctx->h_batch_meta) {
-        return KIMI_FAST_ERR_INVALID_ARG;
-    }
-
-    BatchDSparkGraphState& hm = *ctx->h_batch_meta;
-    std::memset(&hm, 0, sizeof(hm));
-
-    uint32_t total_blk_rows = 0u;
-    uint32_t total_tap_rows = 0u;
-    uint32_t used_slot_mask = 0u;
-    uint32_t new_valid_end[DSPARK_MULTI_MAX_SLOTS] = {};
-    const bool use_conf = (use_confidence != 0u) && (ctx->w.conf_w != nullptr);
-
-    for (uint32_t q = 0u; q < num_reqs; q++) {
-        const auto& r = reqs[q];
-        if (r.slot_id >= ctx->multi_num_slots || r.draft_len == 0u ||
-            r.draft_len > ctx->w.block_size || total_blk_rows + r.draft_len > MAX_BLK_ROWS ||
-            r.n_pending_taps > DSPARK_MULTI_MAX_TAPS_PER_SLOT ||
-            total_tap_rows + r.n_pending_taps > DSPARK_BATCH_MAX_TAPS ||
-            (used_slot_mask & (1u << r.slot_id)) != 0u) {
-            return KIMI_FAST_ERR_INVALID_ARG;
-        }
-        used_slot_mask |= (1u << r.slot_id);
-        const uint32_t eff_kv_min = std::max(r.kv_min_pos, ctx->multi_slot_kv_min[r.slot_id]);
-        const uint32_t cur_valid  = std::max(ctx->multi_slot_valid_end[r.slot_id], eff_kv_min);
-        if (r.n_pending_taps > 0u) {
-            if (r.tap_start_pos > cur_valid) {
-                return KIMI_FAST_ERR_INVALID_ARG;
-            }
-            new_valid_end[q] = std::max(cur_valid, r.tap_start_pos + r.n_pending_taps);
+    auto ingest = [&](uint32_t start, uint32_t count) {
+        auto rows = ctx->d_batch_meta->tap_rows + start;
+        if (projected) {
+            launch_dspark_projected_taps(rows, ctx->w.hidden_norm, ctx->d_ctx_q, ctx->d_ctx_s, count, stream);
         } else {
-            new_valid_end[q] = cur_valid;
+            launch_dspark_taps5_quant_batched(rows, ctx->d_tap_q, ctx->d_tap_s, count, 0u, ctx->fc_in, stream);
+            auto status = run_dspark_fc_project(ctx, count, stream);
+            if (status != KIMI_FAST_OK) return status;
+            launch_dspark_rmsnorm_quant(ctx->d_ctx_bf16, ctx->w.hidden_norm, nullptr, ctx->d_ctx_q,
+                                        ctx->d_ctx_s, count, DSPARK_HIDDEN, stream);
         }
-        if (r.anchor_pos > new_valid_end[q]) {
-            return KIMI_FAST_ERR_INVALID_ARG;
-        }
-        for (uint32_t k = 0u; k < r.n_pending_taps; k++) {
-            auto& tr = hm.tap_rows[total_tap_rows++];
-            for (uint32_t ti = 0u; ti < DSPARK_NUM_TAPS; ti++) {
-                tr.p[ti] = r.d_taps[ti] ? (r.d_taps[ti] + uint64_t(k) * DSPARK_HIDDEN) : nullptr;
-            }
-            tr.slot_id = r.slot_id;
-            tr.abs_pos = r.tap_start_pos + k;
-        }
-
-        const uint32_t r0 = total_blk_rows;
-        hm.gqa_descs[q].slot_id    = r.slot_id;
-        hm.gqa_descs[q].row_start  = r0;
-        hm.gqa_descs[q].row_count  = r.draft_len;
-        hm.gqa_descs[q].ctx_kv_len = r.anchor_pos;
-        hm.gqa_descs[q].ctx_kv_min = eff_kv_min;
-
-        hm.blk_toks[r0]   = r.anchor_token;
-        hm.blk_pos[r0]    = r.anchor_pos;
-        hm.row_to_req[r0] = q;
-        for (uint32_t i = 1u; i < r.draft_len; i++) {
-            hm.blk_toks[r0 + i]   = ctx->w.mask_token_id;
-            hm.blk_pos[r0 + i]    = r.anchor_pos + i;
-            hm.row_to_req[r0 + i] = q;
-        }
-        total_blk_rows += r.draft_len;
-
-        uint32_t B_q = std::min(std::max(r.tree_budget, 1u), DSPARK_MAX_TREE_NODES);
-        uint32_t W_q = std::min(std::max(r.width_W, 1u), DSPARK_TOPK_PER_PARENT);
-        uint32_t D_q = std::min(std::max(r.max_depth, 1u), r.draft_len);
-        auto& gp = hm.tree_params[q];
-        gp.root_token           = r.anchor_token;
-        gp.root_kv_len          = r.anchor_pos;
-        gp.budget_B             = B_q;
-        gp.width_W              = W_q;
-        gp.depth_D              = D_q;
-        gp.block_size           = r.draft_len;
-        gp.full_vocab           = ctx->w.full_vocab;
-        gp.use_conf             = use_conf ? 1u : 0u;
-        gp.ran_beam2            = 0u;
-        gp.num_forks            = 0u;
-        gp.adaptive             = adaptive ? 1u : 0u;
-        gp.shortlist_row_offset = r0;
-    }
-
-    hm.total_tap_rows = total_tap_rows;
-    hm.total_blk_rows = total_blk_rows;
-    hm.num_reqs       = num_reqs;
-
-    if (cudaMemcpyAsync(ctx->d_batch_meta, ctx->h_batch_meta, sizeof(DSparkBatchMeta),
-                        cudaMemcpyHostToDevice, stream) != cudaSuccess) {
-        return KIMI_FAST_ERR_CUDA;
-    }
-
+        return KIMI_FAST_OK;
+    };
     // 1) Batched tap ingestion across all streams (<=16 rows fused into layer loop; >16 chunked upfront)
     uint32_t inline_ctx_rows = 0u;
     if (total_tap_rows > MAX_BLK_ROWS) {
         uint32_t done = 0u;
         while (done < total_tap_rows) {
             uint32_t chunk = std::min<uint32_t>(total_tap_rows - done, MAX_BLK_ROWS);
-            launch_dspark_taps5_quant_batched(ctx->d_batch_meta->tap_rows + done,
-                                              ctx->d_tap_q, ctx->d_tap_s, chunk, 0u, ctx->fc_in, stream);
-            KimiFastStatus fcrc = run_dspark_fc_project(ctx, chunk, stream);
-            if (fcrc != KIMI_FAST_OK) return fcrc;
-            launch_dspark_rmsnorm_quant(ctx->d_ctx_bf16, ctx->w.hidden_norm, nullptr,
-                                        ctx->d_ctx_q, ctx->d_ctx_s, chunk, DSPARK_HIDDEN, stream);
+            auto status = ingest(done, chunk);
+            if (status != KIMI_FAST_OK) return status;
             for (uint32_t l = 0u; l < DSPARK_NUM_LAYERS; l++) {
                 const auto& L = ctx->w.layers[l];
                 Mxfp8Seg kv_segs[2] = {
@@ -1325,12 +1249,8 @@ KimiFastStatus dspark_tree_build_batched_1pass(
             done += chunk;
         }
     } else if (total_tap_rows > 0u) {
-        launch_dspark_taps5_quant_batched(ctx->d_batch_meta->tap_rows,
-                                          ctx->d_tap_q, ctx->d_tap_s, total_tap_rows, 0u, ctx->fc_in, stream);
-        KimiFastStatus fcrc = run_dspark_fc_project(ctx, total_tap_rows, stream);
-        if (fcrc != KIMI_FAST_OK) return fcrc;
-        launch_dspark_rmsnorm_quant(ctx->d_ctx_bf16, ctx->w.hidden_norm, nullptr,
-                                    ctx->d_ctx_q, ctx->d_ctx_s, total_tap_rows, DSPARK_HIDDEN, stream);
+        auto status = ingest(0u, total_tap_rows);
+        if (status != KIMI_FAST_OK) return status;
         inline_ctx_rows = total_tap_rows;
     }
 
@@ -1440,6 +1360,189 @@ KimiFastStatus dspark_tree_build_batched_1pass(
         ctx->w.conf_w, ctx->w.conf_w ? ctx->d_base_conf : nullptr,
         ctx->d_batch_out_trees, stream);
 
+    return KIMI_FAST_OK;
+}
+
+static KimiFastStatus capture_batch_drafts(DSparkTreeCtx* ctx, uint32_t rows, uint32_t requests,
+                                          uint32_t taps, bool projected, cudaStream_t stream,
+                                          cudaGraphExec_t* exec) {
+    // Publishing the executable after the rank vote must not require another allocation.
+    try {
+        ctx->batch_graphs.reserve(16u);
+    } catch (const std::bad_alloc&) {
+        return KIMI_FAST_ERR_OOM;
+    }
+    cudaGraph_t graph = nullptr;
+    if (cudaStreamBeginCapture(stream, cudaStreamCaptureModeRelaxed) != cudaSuccess) return KIMI_FAST_ERR_CUDA;
+    auto status = record_batch_drafts(ctx, rows, requests, taps, projected, stream);
+    auto end = cudaStreamEndCapture(stream, &graph);
+    if (status != KIMI_FAST_OK || end != cudaSuccess || !graph) {
+        if (graph) cudaGraphDestroy(graph);
+        return status == KIMI_FAST_OK ? KIMI_FAST_ERR_CUDA : status;
+    }
+    auto result = cudaGraphInstantiate(exec, graph, 0);
+    cudaGraphDestroy(graph);
+    return result == cudaSuccess ? KIMI_FAST_OK : KIMI_FAST_ERR_CUDA;
+}
+
+static KimiFastStatus launch_batch_drafts(DSparkTreeCtx* ctx, KimiFastStatus status, bool projected,
+                                          cudaStream_t stream) {
+    const bool callbacks = ctx->w.fc_allgather_fn || ctx->w.allreduce_fn || ctx->w.shortlist_merge_fn;
+    uint8_t use_graph = stream && stream != cudaStreamLegacy && stream != cudaStreamPerThread &&
+                        (!callbacks || (ctx->w.callbacks_graph_safe && ctx->w.agree_batch_launch));
+    cudaGraphExec_t exec = nullptr;
+    cudaGraphExec_t cold = nullptr;
+    auto* meta = ctx->h_batch_meta;
+    const bool metadata_uploaded = status == KIMI_FAST_OK;
+    if (metadata_uploaded && use_graph) {
+        for (const auto& entry : ctx->batch_graphs) {
+            if (entry.rows == meta->total_blk_rows && entry.requests == meta->num_reqs &&
+                entry.taps == meta->total_tap_rows && entry.projected == projected) {
+                exec = entry.exec;
+                break;
+            }
+        }
+        if (!exec)
+            status = capture_batch_drafts(ctx, meta->total_blk_rows, meta->num_reqs, meta->total_tap_rows,
+                                          projected, stream, &cold);
+    }
+
+    // Hits, misses, eager streams and preparation failures all take part in the same vote.
+    if (ctx->w.agree_batch_launch)
+        status = ctx->w.agree_batch_launch(ctx->w.agree_batch_launch_user, status, &use_graph);
+    if (status != KIMI_FAST_OK || !use_graph) {
+        if (cold) cudaGraphExecDestroy(cold);
+        if (status != KIMI_FAST_OK) {
+            // A retry can reuse the pinned metadata as soon as this call returns.
+            if (metadata_uploaded) cudaStreamSynchronize(stream);
+            return status;
+        }
+        return record_batch_drafts(ctx, meta->total_blk_rows, meta->num_reqs, meta->total_tap_rows,
+                                   projected, stream);
+    }
+    if (cold) {
+        if (ctx->batch_graphs.size() >= 16u) {
+            cudaGraphExecDestroy(ctx->batch_graphs.front().exec);
+            ctx->batch_graphs.erase(ctx->batch_graphs.begin());
+        }
+        ctx->batch_graphs.push_back({meta->total_blk_rows, meta->num_reqs, meta->total_tap_rows, projected, cold});
+        ++ctx->captures;
+        exec = cold;
+    }
+    if (cudaGraphLaunch(exec, stream) != cudaSuccess) return KIMI_FAST_ERR_CUDA;
+    if (!cold) ++ctx->replays;
+    return KIMI_FAST_OK;
+}
+
+static KimiFastStatus prepare_batch_drafts(
+    DSparkTreeCtx* ctx, const DSparkBatchSeqReq* reqs, uint32_t num_reqs,
+    uint32_t use_confidence, uint32_t adaptive, uint32_t* new_valid_end,
+    bool projected, cudaStream_t stream)
+{
+    using namespace kimi::dspark;
+    if (!reqs || num_reqs == 0u || num_reqs > ctx->multi_num_slots ||
+        !ctx->d_slot_k_slab || !ctx->d_slot_v_slab || !ctx->d_batch_meta || !ctx->h_batch_meta) {
+        return KIMI_FAST_ERR_INVALID_ARG;
+    }
+
+    BatchDSparkGraphState& hm = *ctx->h_batch_meta;
+    std::memset(&hm, 0, sizeof(hm));
+
+    uint32_t total_blk_rows = 0u;
+    uint32_t total_tap_rows = 0u;
+    uint32_t used_slot_mask = 0u;
+    const bool use_conf = (use_confidence != 0u) && (ctx->w.conf_w != nullptr);
+
+    for (uint32_t q = 0u; q < num_reqs; q++) {
+        const auto& r = reqs[q];
+        if (r.slot_id >= ctx->multi_num_slots || r.draft_len == 0u ||
+            r.draft_len > ctx->w.block_size || total_blk_rows + r.draft_len > MAX_BLK_ROWS ||
+            r.n_pending_taps > DSPARK_MULTI_MAX_TAPS_PER_SLOT ||
+            total_tap_rows + r.n_pending_taps > DSPARK_BATCH_MAX_TAPS ||
+            (used_slot_mask & (1u << r.slot_id)) != 0u) {
+            return KIMI_FAST_ERR_INVALID_ARG;
+        }
+        used_slot_mask |= (1u << r.slot_id);
+        const uint32_t eff_kv_min = std::max(r.kv_min_pos, ctx->multi_slot_kv_min[r.slot_id]);
+        const uint32_t cur_valid  = std::max(ctx->multi_slot_valid_end[r.slot_id], eff_kv_min);
+        if (r.n_pending_taps > 0u) {
+            if ((projected && !r.d_taps[0]) || r.tap_start_pos > cur_valid) {
+                return KIMI_FAST_ERR_INVALID_ARG;
+            }
+            new_valid_end[q] = std::max(cur_valid, r.tap_start_pos + r.n_pending_taps);
+        } else {
+            new_valid_end[q] = cur_valid;
+        }
+        if (r.anchor_pos > new_valid_end[q]) {
+            return KIMI_FAST_ERR_INVALID_ARG;
+        }
+        for (uint32_t k = 0u; k < r.n_pending_taps; k++) {
+            auto& tr = hm.tap_rows[total_tap_rows++];
+            for (uint32_t ti = 0u; ti < DSPARK_NUM_TAPS; ti++) {
+                tr.p[ti] = r.d_taps[ti] ? (r.d_taps[ti] + uint64_t(k) * DSPARK_HIDDEN) : nullptr;
+            }
+            tr.slot_id = r.slot_id;
+            tr.abs_pos = r.tap_start_pos + k;
+        }
+
+        const uint32_t r0 = total_blk_rows;
+        hm.gqa_descs[q].slot_id    = r.slot_id;
+        hm.gqa_descs[q].row_start  = r0;
+        hm.gqa_descs[q].row_count  = r.draft_len;
+        hm.gqa_descs[q].ctx_kv_len = r.anchor_pos;
+        hm.gqa_descs[q].ctx_kv_min = eff_kv_min;
+
+        hm.blk_toks[r0]   = r.anchor_token;
+        hm.blk_pos[r0]    = r.anchor_pos;
+        hm.row_to_req[r0] = q;
+        for (uint32_t i = 1u; i < r.draft_len; i++) {
+            hm.blk_toks[r0 + i]   = ctx->w.mask_token_id;
+            hm.blk_pos[r0 + i]    = r.anchor_pos + i;
+            hm.row_to_req[r0 + i] = q;
+        }
+        total_blk_rows += r.draft_len;
+
+        uint32_t B_q = std::min(std::max(r.tree_budget, 1u), DSPARK_MAX_TREE_NODES);
+        uint32_t W_q = std::min(std::max(r.width_W, 1u), DSPARK_TOPK_PER_PARENT);
+        uint32_t D_q = std::min(std::max(r.max_depth, 1u), r.draft_len);
+        auto& gp = hm.tree_params[q];
+        gp.root_token           = r.anchor_token;
+        gp.root_kv_len          = r.anchor_pos;
+        gp.budget_B             = B_q;
+        gp.width_W              = W_q;
+        gp.depth_D              = D_q;
+        gp.block_size           = r.draft_len;
+        gp.full_vocab           = ctx->w.full_vocab;
+        gp.use_conf             = use_conf ? 1u : 0u;
+        gp.ran_beam2            = 0u;
+        gp.num_forks            = 0u;
+        gp.adaptive             = adaptive ? 1u : 0u;
+        gp.shortlist_row_offset = r0;
+    }
+
+    hm.total_tap_rows = total_tap_rows;
+    hm.total_blk_rows = total_blk_rows;
+    hm.num_reqs       = num_reqs;
+
+    if (cudaMemcpyAsync(ctx->d_batch_meta, ctx->h_batch_meta, sizeof(DSparkBatchMeta),
+                        cudaMemcpyHostToDevice, stream) != cudaSuccess) {
+        return KIMI_FAST_ERR_CUDA;
+    }
+
+    return KIMI_FAST_OK;
+}
+
+static KimiFastStatus build_batch_drafts(
+    DSparkTreeCtx* ctx, const DSparkBatchSeqReq* reqs, uint32_t num_reqs,
+    uint32_t use_confidence, uint32_t adaptive, DSparkDraftTree* out_trees,
+    bool projected, cudaStream_t stream)
+{
+    if (!ctx) return KIMI_FAST_ERR_INVALID_ARG;
+    uint32_t new_valid_end[DSPARK_MULTI_MAX_SLOTS] = {};
+    auto status = out_trees ? prepare_batch_drafts(ctx, reqs, num_reqs, use_confidence, adaptive,
+                                                  new_valid_end, projected, stream) : KIMI_FAST_ERR_INVALID_ARG;
+    status = launch_batch_drafts(ctx, status, projected, stream);
+    if (status != KIMI_FAST_OK) return status;
     if (cudaMemcpyAsync(ctx->h_batch_out_trees, ctx->d_batch_out_trees,
                         size_t(num_reqs) * sizeof(DSparkDraftTree),
                         cudaMemcpyDeviceToHost, stream) != cudaSuccess ||
@@ -1451,6 +1554,30 @@ KimiFastStatus dspark_tree_build_batched_1pass(
     }
     std::memcpy(out_trees, ctx->h_batch_out_trees, size_t(num_reqs) * sizeof(DSparkDraftTree));
     return KIMI_FAST_OK;
+}
+
+KimiFastStatus dspark_tree_build_batched_1pass(
+    DSparkTreeCtx* ctx,
+    const DSparkBatchSeqReq* reqs,
+    uint32_t num_reqs,
+    uint32_t use_confidence,
+    uint32_t adaptive,
+    DSparkDraftTree* out_trees,
+    cudaStream_t stream)
+{
+    return build_batch_drafts(ctx, reqs, num_reqs, use_confidence, adaptive, out_trees, false, stream);
+}
+
+KimiFastStatus dspark_tree_build_batched_projected_1pass(
+    DSparkTreeCtx* ctx,
+    const DSparkBatchSeqReq* reqs,
+    uint32_t num_reqs,
+    uint32_t use_confidence,
+    uint32_t adaptive,
+    DSparkDraftTree* out_trees,
+    cudaStream_t stream)
+{
+    return build_batch_drafts(ctx, reqs, num_reqs, use_confidence, adaptive, out_trees, true, stream);
 }
 
 double dspark_philox_uniform(uint64_t seed, uint64_t pos, uint32_t id) {

@@ -1,4 +1,5 @@
 // kimi_comm_v5_ext.cu — 0-Spill Kimi Collectives on comm_v5's Exact Parity/Epoch/Slot Protocol
+#include "../sched_v7/sched_page.h"
 #include <cstdlib>
 #include "../include/kimi_comm_v5_ext.h"
 #include "../include/kimi_kernels.cuh"
@@ -1211,8 +1212,8 @@ void kimi_comm_v5_kv_select_ag_chunk_kernel(
         uint32_t off = sv & 255u;
         if (lp >= num_logical_pages) continue;
         uint32_t gp = global_pages[lp];
-        if ((gp % mem.ranks) != mem.rank) continue;
-        uint32_t local_p = gp / mem.ranks;
+        if (gp == 0xFFFFFFFFu || sched_page_owner(gp, lp, mem.ranks) != mem.rank) continue;
+        uint32_t local_p = sched_page_local_index(gp, mem.ranks);
         if (local_p >= max_local_pages) continue;
         if (tid < EXT_KV_UINT4S) {
             const uint4* src = reinterpret_cast<const uint4*>(
@@ -1300,7 +1301,7 @@ void kimi_comm_v5_kv_select_ag_chunk_kernel(
             } else {
                 uint32_t lp = sv >> 8u;
                 if (lp < num_logical_pages) {
-                    uint32_t owner = global_pages[lp] % mem.ranks;
+                    uint32_t owner = sched_page_owner(global_pages[lp], lp, mem.ranks);
                     const uint8_t* base = (owner == mem.rank) ? send_dst : ext_recv_ptr(mem, slot, parity, owner);
                     const uint4* src = reinterpret_cast<const uint4*>(base + uint64_t(j) * EXT_KV_BYTES);
                     dst[tid] = src[tid];

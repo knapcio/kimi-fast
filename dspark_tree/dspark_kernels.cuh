@@ -298,6 +298,9 @@ struct DSparkBatchMeta {
 using BatchDSparkGraphState = DSparkBatchMeta;
 
 // 13. Batched 5-tap gather + MXFP8 act_quant across packed tap_rows[0..num_rows-1]
+void launch_dspark_projected_taps(const DSparkBatchTapRow* rows, const __nv_bfloat16* norm,
+                                  uint8_t* q, uint8_t* scales, uint32_t count, cudaStream_t stream);
+
 void launch_dspark_taps5_quant_batched(
     const DSparkBatchTapRow* tap_rows_dev,
     uint8_t* out_q,

@@ -126,7 +126,11 @@ typedef struct DSparkWeightsRef {
     uint32_t               fc_out_count;       // 0/7168 (replicated) or TP6 row count (1216 / 1184)
     DSparkAllGatherColsFn  fc_allgather_fn;
     void*                  fc_allgather_user;
-    uint32_t               callbacks_graph_safe; // Reserved callback capability flag
+    uint32_t               callbacks_graph_safe; // Callbacks can be recorded in a CUDA graph
+    // Host collective called before batched launch. Return a common error if any rank failed
+    // preparation, and clear use_graph on all ranks if any rank requires eager execution.
+    KimiFastStatus (*agree_batch_launch)(void* user, KimiFastStatus local_status, uint8_t* use_graph);
+    void*                  agree_batch_launch_user;
 } DSparkWeightsRef;
 
 // ============================================================================
@@ -337,6 +341,16 @@ KimiFastStatus dspark_tree_build_batched_1pass(
     cudaStream_t stream);
 
 // Returns zero for each requested counter. Batched drafts run eagerly.
+// Projected mode reads each request's precomputed BF16 context from d_taps[0].
+KimiFastStatus dspark_tree_build_batched_projected_1pass(
+    DSparkTreeCtx* ctx,
+    const DSparkBatchSeqReq* reqs,
+    uint32_t num_reqs,
+    uint32_t use_confidence,
+    uint32_t adaptive,
+    DSparkDraftTree* out_trees,
+    cudaStream_t stream);
+
 void dspark_tree_get_batch_graph_stats(
     const DSparkTreeCtx* ctx,
     uint64_t* out_captures,

@@ -189,6 +189,7 @@ void dspark_embed_gather_kernel(
 // ============================================================================
 // 4. Fused RMSNorm (eps=1e-5) + Optional BF16 Store + Optional MXFP8 Quant
 // ============================================================================
+template<bool Projected = false>
 __global__ __launch_bounds__(256, 4)
 void dspark_rmsnorm_quant_kernel(
     const __nv_bfloat16* __restrict__ x_in,
@@ -198,9 +199,10 @@ void dspark_rmsnorm_quant_kernel(
     uint8_t* __restrict__ out_s,
     uint32_t M,
     uint32_t D,
-    const uint32_t* __restrict__ M_dev)
+    const uint32_t* __restrict__ M_dev,
+    const DSparkBatchTapRow* projected = nullptr)
 {
-    uint32_t M_eff = M_dev ? (*M_dev) : M;
+    uint32_t M_eff = M_dev ? *M_dev : M;
     if (M_eff > M) M_eff = M;
     uint32_t row = blockIdx.x;
     if (row >= M_eff) return;
@@ -209,7 +211,7 @@ void dspark_rmsnorm_quant_kernel(
     uint32_t lane = tid & 31u;
     __shared__ float sm_red[8];
 
-    const __nv_bfloat16* xp = x_in + uint64_t(row) * D;
+    const __nv_bfloat16* xp = Projected ? projected[row].p[0] : x_in + uint64_t(row) * D;
     float sq = 0.0f;
     for (uint32_t c = tid * 2u; c < D; c += 512u) {
         __nv_bfloat162 h2 = *reinterpret_cast<const __nv_bfloat162*>(xp + c);
@@ -1918,7 +1920,7 @@ void launch_dspark_rmsnorm_quant(
     uint32_t M, uint32_t D, cudaStream_t stream, const uint32_t* M_dev)
 {
     if (M == 0u) return;
-    dspark_rmsnorm_quant_kernel<<<M, 256, 0, stream>>>(x_in, norm_w, out_bf16, out_q, out_s, M, D, M_dev);
+    dspark_rmsnorm_quant_kernel<false><<<M, 256, 0, stream>>>(x_in, norm_w, out_bf16, out_q, out_s, M, D, M_dev);
 }
 
 void launch_dspark_mxfp8_gemv(
@@ -2099,6 +2101,13 @@ void launch_dspark_build_spectree_gpu_dev(
 {
     dspark_build_spectree_gpu_dev_kernel<<<1, 1024, 0, stream>>>(
         params_dev, shortlist_ids, shortlist_base, markov_w1, markov_w2, conf_w, base_conf, out_tree_dev);
+}
+
+void launch_dspark_projected_taps(const DSparkBatchTapRow* rows, const __nv_bfloat16* norm,
+                                  uint8_t* q, uint8_t* scales, uint32_t count, cudaStream_t stream)
+{
+    dspark_rmsnorm_quant_kernel<true><<<count, 256, 0, stream>>>(
+        nullptr, norm, nullptr, q, scales, count, DSPARK_HIDDEN, nullptr, rows);
 }
 
 void launch_dspark_taps5_quant_batched(

@@ -29,7 +29,7 @@ build/comm_proxy_v5.o: comm_proxy_v5.cpp kimi_comm_v5.h | build
 build/comm_decode_v5.o: comm_decode_v5.cu kimi_comm_v5.h comm_ptx_v5.cuh | build
 	$(NVCC) $(NVCCFLAGS) -c $< -o $@
 
-build/comm_prefill_v5.o: comm_prefill_v5.cu kimi_comm_v5.h comm_ptx_v5.cuh | build
+build/comm_prefill_v5.o: comm_prefill_v5.cu ../sched_v7/sched_page.h kimi_comm_v5.h comm_ptx_v5.cuh | build
 	$(NVCC) $(NVCCFLAGS) -c $< -o $@
 
 $(TARGET_LIB): $(LIB_OBJS) | build

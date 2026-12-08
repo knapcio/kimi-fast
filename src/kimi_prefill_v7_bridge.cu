@@ -1,4 +1,5 @@
 // kimi_prefill_v7_bridge.cu — Complete High-Throughput M <= 4096 Prefill Engine Bridge
+#include "../sched_v7/sched_page.h"
 #include "kimi_prefill_v7_bridge.h"
 #include "../include/kimi_comm_v5_ext.h"
 #include "../comm_v5/comm_ptx_v5.cuh"
@@ -254,7 +255,7 @@ void pf2_pack_local_dsa_shard_kernel(
         const uint32_t off     = t & 255u;
         const uint32_t lp      = my_lps_dev[j];
         const uint32_t gp      = seq_gpages_dev[lp];
-        const uint32_t local_p = gp / world_size;
+        const uint32_t local_p = sched_page_local_index(gp, world_size);
         uint4 v = make_uint4(0u, 0u, 0u, 0u);
         if (gp != 0xFFFFFFFFu && local_p < max_local_pages) {
             v = reinterpret_cast<const uint4*>(
@@ -386,7 +387,7 @@ void pf2_partition_active_keys_kernel(
         if (k < num_active) {
             const uint32_t pos = active_keys[k];
             const uint32_t gp  = seq_gpages_dev[pos >> 8u];
-            if (gp != 0xFFFFFFFFu) owner = gp % world_size;
+            if (gp != 0xFFFFFFFFu) owner = sched_page_owner(gp, pos >> 8u, world_size);
         }
         uint32_t my_lane_off = 0u;
         for (uint32_t r = 0u; r < world_size; r++) {
@@ -466,7 +467,7 @@ void pf2_selected_mla_kv_bulk_send_kernel(
         const uint32_t lp      = pos >> 8u;
         const uint32_t off     = pos & 255u;
         const uint32_t gp      = seq_gpages_dev[lp];
-        const uint32_t local_p = gp / mem.ranks;
+        const uint32_t local_p = sched_page_local_index(gp, mem.ranks);
         if (ltid < 72u) {
             uint4 v = make_uint4(0u, 0u, 0u, 0u);
             if (gp != 0xFFFFFFFFu && local_p < max_local_pages) {
@@ -613,7 +614,7 @@ void pf2_sharded_prefix_kv_dsa_bulk_send_kernel(
         const uint32_t off     = t & 255u;
         const uint32_t lp      = my_lps[page_off + j];
         const uint32_t gp      = seq_gpages_dev[lp];
-        const uint32_t local_p = gp / mem.ranks;
+        const uint32_t local_p = sched_page_local_index(gp, mem.ranks);
         if (gp != 0xFFFFFFFFu && local_p < max_local_pages) {
             uint8_t* dst = my_buf + uint64_t(t) * tok_bytes;
             if (ltid < 72u) {

@@ -531,25 +531,26 @@ static int test_v8_1_to_4_real_engine() {
     return ok8 ? 0 : 1;
 }
 
+static bool check_sharded_allocation(uint32_t tokens, double& gib) {
+    auto cfg = sched_v7_default_config(SCHED_KV_BF16_EXACT);
+    cfg.world_size = 6u;
+    cfg.num_mla_layers = 24u;
+    cfg.num_kda_layers = 69u;
+    cfg.kv_phys_pages = tokens / SCHED_PAGE_TOKENS;
+    SchedPhysicalPlan plan{};
+    if (sched_v7_compute_physical_plan(&cfg, &plan) != SCHED_OK) return false;
+    const uint32_t sharded = (cfg.kv_phys_pages + 5u) / 6u;
+    const uint64_t expected_pages = sharded + 64u;
+    const uint64_t expected_bytes = expected_pages * 24u * SCHED_PAGE_TOKENS * (576u + 128u) * 2u;
+    const uint64_t bytes = plan.mla_kv_slab_bytes + plan.dsa_kv_slab_bytes;
+    gib = double(bytes) / double(1ull << 30);
+    return plan.local_phys_pages == sharded && plan.gpu_kv_pages_allocated == expected_pages &&
+           bytes == expected_bytes;
+}
+
 static int test_v8_5_sharded_kv_and_rdma_partial_merge() {
-    // 1. Verify exact 1M & 2M 6-way sharded BF16 KV allocation math via sched_v7_compute_physical_plan!
-    SchedConfig c1m = sched_v7_default_config(SCHED_KV_BF16_EXACT);
-    c1m.world_size = 6u; c1m.rank = 0u;
-    c1m.num_mla_layers = 24u; c1m.num_kda_layers = 69u;
-    c1m.kv_phys_pages = 1048576u / SCHED_PAGE_TOKENS;
-    SchedPhysicalPlan p1m{};
-    sched_v7_compute_physical_plan(&c1m, &p1m);
-
-    SchedConfig c2m = c1m;
-    c2m.kv_phys_pages = 2097152u / SCHED_PAGE_TOKENS;
-    SchedPhysicalPlan p2m{};
-    sched_v7_compute_physical_plan(&c2m, &p2m);
-
-    double gib_1m = double(p1m.mla_kv_slab_bytes + p1m.dsa_kv_slab_bytes) / double(1024ull * 1024ull * 1024ull);
-    double gib_2m = double(p2m.mla_kv_slab_bytes + p2m.dsa_kv_slab_bytes) / double(1024ull * 1024ull * 1024ull);
-    bool ok_plan = (p1m.gpu_kv_pages_allocated == 683u) && (gib_1m > 5.0 && gib_1m < 6.0) &&
-                   (p2m.gpu_kv_pages_allocated == 1366u) && (gib_2m > 10.5 && gib_2m < 11.8);
-
+    double gib_1m = 0, gib_2m = 0;
+    bool ok_plan = check_sharded_allocation(1u << 20, gib_1m) && check_sharded_allocation(2u << 20, gib_2m);
     // 2. Live 2-process RDMA verification of launch_comm_v5_mla_partial_allgather + ctx_v6_sharded_mla_merge_f32!
     const char* peers = "127.0.0.1:29781,127.0.0.1:29782";
     pid_t pid = fork();
@@ -650,7 +651,7 @@ static int test_v8_5_sharded_kv_and_rdma_partial_merge() {
         constexpr uint32_t N_MLA = 2u;
         constexpr uint32_t MLA_IDX = 1u;
         constexpr uint64_t STRIDE = uint64_t(N_MLA) * 256ull * 576ull;
-        const uint32_t h_gpages[N_LP] = {3u, 0u, 5u, 2u};  // odd -> rank 1 (local 1,2), even -> rank 0 (local 0,1)
+        const uint32_t h_gpages[N_LP] = {SCHED_PAGE_REPL_BIT | 6u, 0u, 5u, SCHED_PAGE_REPL_BIT | 7u};
 
         // 1. Verify launch_comm_v5_dsa_topk_allgather + ctx_v6_dsa_merge_ranks_topk (M=4, world=2, K=2048)
         float *d_ls = nullptr, *d_rs = nullptr, *d_gs = nullptr;
@@ -730,8 +731,8 @@ static int test_v8_5_sharded_kv_and_rdma_partial_merge() {
         std::vector<__nv_bfloat16> h_slab(MAX_LOCAL_P * STRIDE, __float2bfloat16_rn(0.0f));
         for (uint32_t lp = 0u; lp < N_LP; lp++) {
             uint32_t gp = h_gpages[lp];
-            if ((gp % 2u) == rank) {
-                uint32_t local_p = gp / 2u;
+            uint32_t local_p;
+            if (sched_page_decode_local(gp, lp, rank, 2u, true, &local_p)) {
                 __nv_bfloat16* dst = h_slab.data() + uint64_t(local_p) * STRIDE + uint64_t(MLA_IDX) * 256ull * 576ull;
                 std::memcpy(dst, h_full_kv.data() + uint64_t(lp) * 256ull * 576ull, 256ull * 576ull * 2ull);
             }

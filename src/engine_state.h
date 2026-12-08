@@ -96,7 +96,7 @@ struct StartupDigest {
     uint32_t batch_spec_cfg;
 };
 static_assert(sizeof(StartupDigest) == 136u, "StartupDigest wire size must remain 136 bytes");
-static constexpr uint64_t KIMI_V8_DIGEST_MAGIC  = 0x4B494D4956383130ull;  // "KIMIV810" (wire handshake)
+static constexpr uint64_t KIMI_V8_DIGEST_MAGIC  = 0x4B494D4956383132ull;  // "KIMIV812" (wire handshake)
 static constexpr uint64_t KIMI_V8_NVME_FP_MAGIC = 0x4B494D4956383037ull;  // "KIMIV807" (persistent L2 cache compat)
 
 // Lazily allocated chunked-prefill workspace (supports req_m=256 ~85 MiB or 1024 ~330 MiB, reused across prompts!)
@@ -172,6 +172,7 @@ struct PrefillWorkspace {
 // Unique-Union Key Deduplication, and Compact Selected-KV RDMA (SLOT_AUX + BULK)
 // ============================================================================
 struct BatchStepGpuMeta {
+    int32_t tree_parent[SCHED_MAX_BATCH_ROWS];
     uint32_t num_seqs;
     uint32_t total_rows;
     uint32_t kv_world;
@@ -236,9 +237,6 @@ struct BatchHostStaging {
     uint32_t pf_sr[SCHED_MAX_BATCH_ROWS];
     uint32_t pf_pg[SCHED_MAX_BATCH_ROWS];
     uint32_t pf_off[SCHED_MAX_BATCH_ROWS];
-    uint32_t dec_seq[SCHED_MAX_SEQS];
-    uint32_t dec_sr[SCHED_MAX_SEQS];
-    uint32_t dec_pos[SCHED_MAX_SEQS];
     const uint32_t* sched_pt_ptrs[SCHED_MAX_SEQS];
     __nv_bfloat16*  sample_src_banks[KIMI_MAX_BANK + 2];
     __nv_bfloat16*  sample_dst_banks[KIMI_MAX_BANK + 2];
@@ -393,11 +391,6 @@ struct BatchExecArena {
     uint32_t* d_sample_rows       = nullptr;      // [16]
     __nv_bfloat16** d_sample_src_banks = nullptr; // [10]
     __nv_bfloat16** d_sample_dst_banks = nullptr; // [10]
-    uint32_t* d_dec_seq           = nullptr;      // [16]
-    uint32_t* d_dec_sr            = nullptr;      // [16]
-    uint32_t* d_dec_pos           = nullptr;      // [16]
-    uint32_t* d_dec_pg            = nullptr;      // [16]
-    uint32_t* d_dec_off           = nullptr;      // [16]
     uint32_t* d_c1_owned_cnt      = nullptr;      // [1]
     uint32_t* d_ancestor_mask     = nullptr;      // [64]
     uint32_t* d_node_depths       = nullptr;      // [64]
@@ -589,6 +582,7 @@ struct KimiEngine {
     std::vector<uint8_t> nvme_stage_kda;
 
     struct BatchGraphKey {
+        bool all_pages_replicated = false;
         uint32_t s_cap        = 0u;
         uint32_t b_cap        = 0u;
         uint32_t any_dsa      = 0u;
@@ -598,9 +592,10 @@ struct KimiEngine {
         uint32_t max_own_bkt  = 0u;
         uint32_t dsa_scr_cap  = 0u;
         uint32_t dsa_scr_rows = 0u;
-        uint32_t flags_bits   = 0u;  // bit0=kda_splitv, bit1=rtr_overlap, bit2=bucket_b, bit3..4=decode_split_shared, bit5=tree_spec, bit6=capture_taps, bit7=batch_fast30, bit8=shkv_seqdedup
+        uint32_t flags_bits   = 0u;  // bit0=kda_splitv, bit1=rtr_overlap, bit2=bucket_b, bit3..4=decode_split_shared, bit5=tree_spec, bit6=capture_taps, bit9=tree_log_decode
         bool operator==(const BatchGraphKey& o) const {
-            return s_cap == o.s_cap && b_cap == o.b_cap && any_dsa == o.any_dsa &&
+            return all_pages_replicated == o.all_pages_replicated &&
+                   s_cap == o.s_cap && b_cap == o.b_cap && any_dsa == o.any_dsa &&
                    sharded_mode == o.sharded_mode && max_blks_bkt == o.max_blks_bkt &&
                    max_eff_bkt == o.max_eff_bkt && max_own_bkt == o.max_own_bkt &&
                    dsa_scr_cap == o.dsa_scr_cap && dsa_scr_rows == o.dsa_scr_rows &&
@@ -658,7 +653,8 @@ struct KimiEngine {
     cudaEvent_t  ev_tap_split   = nullptr;
     cudaEvent_t  ev_tap_join    = nullptr;
     bool         state_dma_pending = false;
-    bool         commit_pending_on_side = false;
+    enum class SideCommitFence { idle, drain_stream, event };
+    SideCommitFence side_commit_fence = SideCommitFence::idle;
 
     // Device & pinned StepState + sampling & dynamic depth staging
     KimiStepState  last_host_state{};
@@ -731,10 +727,25 @@ struct KimiEngine {
         return true;
     }
 
-    bool wait_pending_side_commit(cudaStream_t st) {
-        if (!commit_pending_on_side) return true;
-        if (cudaStreamWaitEvent(st, ev_commit_done, 0) != cudaSuccess) return false;
-        commit_pending_on_side = false;
+    bool finish_side_commit() {
+        if (cudaEventRecord(ev_commit_done, stream_side) == cudaSuccess) {
+            side_commit_fence = SideCommitFence::event;
+            return true;
+        }
+        if (cudaStreamSynchronize(stream_side) != cudaSuccess) return false;
+        side_commit_fence = SideCommitFence::idle;
+        return true;
+    }
+
+    bool wait_pending_side_commit(cudaStream_t st, bool before_host_reuse = false) {
+        if (side_commit_fence == SideCommitFence::idle) return true;
+        if (side_commit_fence == SideCommitFence::drain_stream) {
+            if (cudaStreamSynchronize(stream_side) != cudaSuccess) return false;
+        } else {
+            if (cudaStreamWaitEvent(st, ev_commit_done, 0) != cudaSuccess) return false;
+            if (before_host_reuse && cudaEventSynchronize(ev_commit_done) != cudaSuccess) return false;
+        }
+        side_commit_fence = SideCommitFence::idle;
         return true;
     }
 

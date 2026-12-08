@@ -587,6 +587,8 @@ struct EngineInit {
             sc.max_batch_rows         = SCHED_MAX_BATCH_ROWS;
             sc.world_size             = (eng->sharded_kv && eng->rdma_enabled && eng->comm_mem.loopback_mode == 0u)
                                             ? cfg->world_size : 1u;
+            sc.tree_log_decode        = 1u;
+            sc.repl_kv_pages           = sc.world_size > 1u ? 64u : 0u;
             sc.rank                   = (sc.world_size > 1u) ? cfg->rank : 0u;
             sc.num_kda_layers         = uint32_t(eng->kda_states.size());
             sc.num_mla_layers         = uint32_t(eng->ctx_pools.size());
@@ -597,7 +599,7 @@ struct EngineInit {
             if (eng->opt_kda_slots > 0u) {
                 sc.kda_slab_slots = std::max<uint32_t>(eng->opt_kda_slots, 2u);
             } else if (eng->num_layers >= 64u) {
-                sc.kda_slab_slots = std::max<uint32_t>(eng->max_concurrency + 18u, 34u);
+                sc.kda_slab_slots = std::max<uint32_t>(eng->max_concurrency + 6u, 22u);
             } else {
                 sc.kda_slab_slots = std::max<uint32_t>(eng->max_concurrency * 2u + 16u, 32u);
             }
@@ -676,9 +678,10 @@ struct EngineInit {
                 if (est_total > NODE_RAM_CEILING) {
                     const uint64_t base_fixed = est_weights + est_graphs + est_pf_v7 + est_pf_ws +
                                                 est_legacy + est_batch +
-                                                plan.kda_slab_bytes + plan.arena_and_tables_bytes;
-                    const uint64_t per_logical_page = (plan.local_total_page_bytes + sc.world_size - 1u) / sc.world_size;
-                    if (env_pool_toks > 0ull || base_fixed >= NODE_RAM_CEILING || per_logical_page == 0ull) {
+                                                plan.kda_slab_bytes + plan.arena_and_tables_bytes +
+                                                sc.repl_kv_pages * plan.local_total_page_bytes;
+                    const uint64_t per_local_page = plan.local_total_page_bytes;
+                    if (env_pool_toks > 0ull || base_fixed >= NODE_RAM_CEILING || per_local_page == 0ull) {
                         std::fprintf(stderr, "[kimi_fast r%u] Pool OOM guard triggered: est_total=%.2f GiB > %llu GiB "
                                      "(kv_pool=%u, sharded=%d, world=%u, kda_slots=%u)\n",
                                      cfg->rank, double(est_total) / double(1ull << 30),
@@ -687,7 +690,7 @@ struct EngineInit {
                         delete eng;
                         return KIMI_FAST_ERR_OOM;
                     }
-                    uint32_t max_fit_pages = uint32_t((NODE_RAM_CEILING - base_fixed) / per_logical_page);
+                    uint32_t max_fit_pages = uint32_t((NODE_RAM_CEILING - base_fixed) / per_local_page) * sc.world_size;
                     if (max_fit_pages < 16u) {
                         std::fprintf(stderr, "[kimi_fast r%u] Pool OOM guard: insufficient headroom for KV pool!\n", cfg->rank);
                         delete eng;
@@ -726,7 +729,7 @@ struct EngineInit {
             const float dspark_2pass_c0 = 0.45f;
             uint32_t dspark_2pass_c0_bits = 0u;
             std::memcpy(&dspark_2pass_c0_bits, &dspark_2pass_c0, sizeof(uint32_t));
-            local_d.magic                 = kimi::KIMI_V8_DIGEST_MAGIC;  // "KIMIV810"
+            local_d.magic                 = kimi::KIMI_V8_DIGEST_MAGIC;  // "KIMIV812"
             local_d.world_size            = cfg->world_size;
             local_d.num_layers            = eng->num_layers;
             local_d.tp6_sharded_moe_dense = eng->tp6_sharded_moe_dense ? 1u : 0u;
@@ -744,7 +747,7 @@ struct EngineInit {
             local_d.temp_bits             = temp_bits;
             local_d.seed_lo               = uint32_t(eng->sampling_seed & 0xFFFFFFFFull);
             local_d.seed_hi               = uint32_t(eng->sampling_seed >> 32);
-            // These fixed fields retain the KIMIV810 wire layout and the KIMIV807 cache key.
+            // These fixed fields retain the existing wire layout and the KIMIV807 cache key.
             // Pack actual allocated prefill_peer_bytes MiB (matches comm_proxy_v5.cpp even on bad env strings!)
             const uint32_t pf_peer_mb       = eng->rdma_enabled
                 ? (eng->comm_mem.prefill_peer_bytes >> 20u)
@@ -848,7 +851,7 @@ struct EngineInit {
             // 0-ULP toggles preserve on-disk L2 NVMe cache. Retain bit 28 (absorbed sparse MLA),
             // sharded_kv bits 18..28 (SH_TMP_MLA_CAP), and sched_ready bits 12..14 (KDA inter48,
             // MoE pre-WHT FC1 and post-WHT Down) because they can alter arithmetic/state.
-            // Full unmasked local_d is checked across ranks in KIMIV810.
+            // Full unmasked local_d is checked across ranks in KIMIV812.
             kimi::StartupDigest fp_d = local_d;
             fp_d.magic          = kimi::KIMI_V8_NVME_FP_MAGIC;
             fp_d.use_prefill_v7 &= ~((1u << 26u) | (1u << 27u) | (1u << 29u) | (1u << 30u) | (1u << 31u));
@@ -913,6 +916,16 @@ struct EngineInit {
                 dref.fc_allgather_fn   = &kimi::KimiEngine::dspark_fc_allgather_cb;
                 dref.fc_allgather_user = eng;
                 dref.callbacks_graph_safe = 1u;
+                dref.agree_batch_launch_user = eng;
+                dref.agree_batch_launch = [](void* user, KimiFastStatus status, uint8_t* use_graph) {
+                    auto* engine = static_cast<kimi::KimiEngine*>(user);
+                    uint8_t local[] = {uint8_t(status == KIMI_FAST_OK), *use_graph};
+                    uint8_t agreed[2] = {};
+                    if (!kimi_comm_v5_ctrl_allreduce_and_bytes(engine->comm, local, agreed, sizeof(local)))
+                        return KIMI_FAST_ERR_RDMA;
+                    *use_graph = agreed[1];
+                    return agreed[0] ? KIMI_FAST_OK : KIMI_FAST_ERR_CUDA;
+                };
             }
             if (dspark_tree_init(&dref, DSPARK_SLIDING_WINDOW, &eng->dspark_ctx) != KIMI_FAST_OK) {
                 delete eng;
@@ -1993,12 +2006,12 @@ void spill_prefill_blocks_to_nvme(
         NvmeBlockKey key = nvme_cache_chain_key(parent, tok, eng->nvme_env_fingerprint, 0ull);
         if (b >= m.nvme_spilled_blocks) {
             const uint32_t gpage = host_pages[b];
-            if (gpage == SCHED_INVALID_SLOT || (gpage % world) != (b % world)) break;
-            const bool is_owner = ((b % world) == sched_rank);
+            if (gpage == SCHED_INVALID_SLOT || sched_page_owner(gpage, b, world) != (b % world)) break;
+            uint32_t lp = 0;
+            const bool is_owner = sched_page_decode_local(gpage, b, sched_rank, world, false, &lp);
             const bool is_tip   = (b + 1u == new_blocks);
             bool copy_ok = true;
             if (is_owner) {
-                const uint32_t lp = gpage / world;
                 if (lp >= plan.gpu_kv_pages_allocated) break;
                 uint8_t* dst = eng->nvme_stage_kv.data();
                 if (cudaMemcpyAsync(dst, mla_slab + uint64_t(lp) * plan.local_mla_page_bytes,
@@ -2041,10 +2054,13 @@ int32_t exec_batch_acquire_local(
     uint32_t* out_seq_id, uint32_t* out_prefix_hit_tokens)
 {
     if (!eng || !eng->sched) return KIMI_BATCH_ERR_STATE;
-    if (eng->has_ctrl) {
-        if (cudaStreamSynchronize(eng->stream_main) != cudaSuccess) return KIMI_BATCH_ERR_CUDA;
-        sched_v7_reclaim_retired_slots(eng->sched, sched_v7_current_epoch(eng->sched));
-    }
+    const bool reclaim = eng->has_ctrl || eng->side_commit_fence != kimi::KimiEngine::SideCommitFence::idle;
+    const bool ready = eng->wait_pending_side_commit(eng->stream_main) &&
+                       (!reclaim || cudaStreamSynchronize(eng->stream_main) == cudaSuccess);
+    // Agree before entering either prefix restore or the acquire digest.
+    int32_t fence_rc = eng->sync_ctrl_status(ready ? KIMI_BATCH_OK : KIMI_BATCH_ERR_CUDA);
+    if (fence_rc != KIMI_BATCH_OK) return fence_rc;
+    if (reclaim) sched_v7_reclaim_retired_slots(eng->sched, sched_v7_current_epoch(eng->sched));
 
     // Opt-in 6-rank lockstep L2 NVMe prefix restore into L1 RAM radix cache
     if (eng->nvme_cache && n_prompt >= eng->nvme_min_prompt_toks) {
@@ -2109,7 +2125,13 @@ int32_t exec_batch_acquire_local(
                     NvmeBlockKey key = nvme_cache_chain_key(parent, tok, eng->nvme_env_fingerprint, 0ull);
                     parent = key;
                     if (b < l1_blks) continue;
-                    const bool is_owner = ((b % world) == sched_rank);
+                    const uint32_t page = pages[b - l1_blks];
+                    if (page == SCHED_INVALID_SLOT || (page & SCHED_PAGE_REPL_BIT) || page % world != b % world) {
+                        local_ok = 0u;
+                        break;
+                    }
+                    uint32_t lp = 0u;
+                    const bool is_owner = sched_page_decode_local(page, b, sched_rank, world, false, &lp);
                     const bool is_tip   = (b + 1u == agreed_end);
                     size_t got_kv = 0u, got_kda = 0u;
                     int rc = nvme_cache_read_block(
@@ -2125,7 +2147,6 @@ int32_t exec_batch_acquire_local(
                         break;
                     }
                     if (is_owner) {
-                        const uint32_t lp = pages[b - l1_blks] / world;
                         if (lp >= plan.gpu_kv_pages_allocated) { local_ok = 0u; break; }
                         const uint8_t* src = eng->nvme_stage_kv.data();
                         if (cudaMemcpyAsync(mla_slab + uint64_t(lp) * plan.local_mla_page_bytes,
@@ -2572,155 +2593,166 @@ int32_t exec_batch_c1_fast_prefill(kimi::KimiEngine* eng, uint32_t sid, KimiBatc
 }
 
 // Fast-path C=1 Speculative Decode (full v8 DSpark + Grace L3 SAM + CUDA Graph / Sharded >2K!)
-int32_t exec_batch_c1_fast_decode(kimi::KimiEngine* eng, uint32_t sid, KimiBatchSeqResult* out_res) {
-    auto map_sched_err = [](SchedStatus st) -> int32_t {
+namespace {
+struct C1DecodeStep {
+    kimi::KimiEngine* eng;
+    uint32_t sid;
+    KimiBatchSeqResult* out_res;
+    kimi::BatchSeqMeta& m = eng->batch_seqs[sid];
+    SchedSeqInfo info{};
+    uint32_t prev_pos{}, step_accept_cap{}, k_to_blk{}, rem_gen{};
+    bool allow_dspark{}, allow_dspark_step{}, sharded_dyn_step{}, det_need_ctrl_sync{};
+
+    static int32_t map_sched_err(SchedStatus st) {
         if (st == SCHED_OK) return KIMI_BATCH_OK;
         if (st == SCHED_ERR_ADMISSION) return KIMI_BATCH_ERR_ADMISSION;
         if (st == SCHED_ERR_OOM) return KIMI_BATCH_ERR_OOM;
         if (st == SCHED_ERR_CUDA) return KIMI_BATCH_ERR_CUDA;
         return KIMI_BATCH_ERR_STATE;
-    };
-    auto& m = eng->batch_seqs[sid];
-    const bool switched_seq = (eng->c1_mirror_seq_id != sid);
-    if (switched_seq) {
-        int32_t frc = eng->flush_c1_mirror_to_sched(eng->stream_main);
-        if (eng->has_ctrl) frc = eng->sync_ctrl_status(frc);
-        if (frc != KIMI_BATCH_OK) return frc;
     }
-    SchedSeqInfo info{};
-    if (sched_v7_seq_info(eng->sched, sid, &info) != SCHED_OK) return KIMI_BATCH_ERR_STATE;
 
-    if (eng->c1_mirror_seq_id != sid) {
-        eng->invalidate_dspark_prime();
-        if (m.dspark_slot >= 0) {
-            eng->free_dspark_slot(m.dspark_slot);
-            m.dspark_pending_n = 0u;
+    int32_t prepare() {
+        const bool switched_seq = (eng->c1_mirror_seq_id != sid);
+        if (switched_seq) {
+            int32_t frc = eng->flush_c1_mirror_to_sched(eng->stream_main);
+            if (eng->has_ctrl) frc = eng->sync_ctrl_status(frc);
+            if (frc != KIMI_BATCH_OK) return frc;
         }
-        if (!eng->sync_kda_slot_to_engine(info.kda_root_slot, eng->stream_main)) {
-            return KIMI_BATCH_ERR_CUDA;
-        }
-        if (!eng->sharded_kv || info.committed_pos <= KIMI_IDX_KEEP) {
-            if (eng->sharded_kv) {
-                int32_t arc = eng->ensure_batch_arena_ready(false) ? KIMI_BATCH_OK : KIMI_BATCH_ERR_OOM;
-                if (eng->has_ctrl) arc = eng->sync_ctrl_status(arc);
-                if (arc != KIMI_BATCH_OK) return arc;
+        if (sched_v7_seq_info(eng->sched, sid, &info) != SCHED_OK) return KIMI_BATCH_ERR_STATE;
+
+        if (eng->c1_mirror_seq_id != sid) {
+            eng->invalidate_dspark_prime();
+            if (m.dspark_slot >= 0) {
+                eng->free_dspark_slot(m.dspark_slot);
+                m.dspark_pending_n = 0u;
             }
-            if (!eng->sync_sched_pages_to_ctx_pools(sid, info.committed_pos, eng->stream_main)) {
+            if (!eng->sync_kda_slot_to_engine(info.kda_root_slot, eng->stream_main)) {
                 return KIMI_BATCH_ERR_CUDA;
             }
-        }
-        if (eng->has_dspark_ctx()) {
-            eng->reset_dspark_ctx();
-            if (eng->dspark_ctx) dspark_tree_set_kv_min_pos(eng->dspark_ctx, m.prefill_pos);
-        }
-        eng->session_tokens = m.all_tokens;
-        eng->has_prev_draft_tree = false;
-        eng->has_pending_tree_commit = false;
-        if (eng->sam_ctx) {
-            sam_grace_reset_session(eng->sam_ctx);
-            if (!m.all_tokens.empty()) {
-                sam_grace_ingest_session(eng->sam_ctx, m.all_tokens.data(), uint32_t(m.all_tokens.size()));
+            if (!eng->sharded_kv || info.committed_pos <= KIMI_IDX_KEEP) {
+                if (eng->sharded_kv) {
+                    int32_t arc = eng->ensure_batch_arena_ready(false) ? KIMI_BATCH_OK : KIMI_BATCH_ERR_OOM;
+                    if (eng->has_ctrl) arc = eng->sync_ctrl_status(arc);
+                    if (arc != KIMI_BATCH_OK) return arc;
+                }
+                if (!eng->sync_sched_pages_to_ctx_pools(sid, info.committed_pos, eng->stream_main)) {
+                    return KIMI_BATCH_ERR_CUDA;
+                }
             }
+            if (eng->has_dspark_ctx()) {
+                eng->reset_dspark_ctx();
+                if (eng->dspark_ctx) dspark_tree_set_kv_min_pos(eng->dspark_ctx, m.prefill_pos);
+            }
+            eng->session_tokens = m.all_tokens;
+            eng->has_prev_draft_tree = false;
+            eng->has_pending_tree_commit = false;
+            if (eng->sam_ctx) {
+                sam_grace_reset_session(eng->sam_ctx);
+                if (!m.all_tokens.empty()) {
+                    sam_grace_ingest_session(eng->sam_ctx, m.all_tokens.data(), uint32_t(m.all_tokens.size()));
+                }
+            }
+            eng->c1_mirror_seq_id = sid;
         }
-        eng->c1_mirror_seq_id = sid;
-    }
 
-    const uint32_t prev_pos = info.committed_pos;
-    const uint32_t pos_cap  = eng->sharded_kv ? eng->max_context_tokens : eng->kv_cap;
-    if (prev_pos >= pos_cap) return KIMI_BATCH_ERR_ADMISSION;
+        prev_pos = info.committed_pos;
+        const uint32_t pos_cap  = eng->sharded_kv ? eng->max_context_tokens : eng->kv_cap;
+        if (prev_pos >= pos_cap) return KIMI_BATCH_ERR_ADMISSION;
 
-    const bool allow_dspark = (eng->dspark_primed_seq_id == sid && eng->dspark_primed_kv_len == prev_pos);
-    const uint32_t k_to_blk = SCHED_PAGE_TOKENS - (prev_pos & (SCHED_PAGE_TOKENS - 1u));
-    const uint32_t rem_gen  = (m.max_tokens > 0u && m.generated < m.max_tokens)
-                                  ? (m.max_tokens - m.generated)
-                                  : 0u;
-    const uint32_t pre_dsa_rem = (prev_pos < KIMI_IDX_KEEP) ? (KIMI_IDX_KEEP - prev_pos) : KIMI_MAX_DECODE_M;
-    const uint32_t rem_to_cap  = (pos_cap > prev_pos) ? (pos_cap - prev_pos) : 0u;
-    const bool allow_dspark_step = allow_dspark && eng->graphs_captured && eng->has_dspark_ctx() &&
-                                   eng->cfg.enable_dspark != 0u && (rem_to_cap >= 1u);
+        allow_dspark = (eng->dspark_primed_seq_id == sid && eng->dspark_primed_kv_len == prev_pos);
+        k_to_blk = SCHED_PAGE_TOKENS - (prev_pos & (SCHED_PAGE_TOKENS - 1u));
+        rem_gen  = (m.max_tokens > 0u && m.generated < m.max_tokens)
+                                      ? (m.max_tokens - m.generated)
+                                      : 0u;
+        const uint32_t pre_dsa_rem = (prev_pos < KIMI_IDX_KEEP) ? (KIMI_IDX_KEEP - prev_pos) : KIMI_MAX_DECODE_M;
+        const uint32_t rem_to_cap  = (pos_cap > prev_pos) ? (pos_cap - prev_pos) : 0u;
+        allow_dspark_step = allow_dspark && eng->graphs_captured && eng->has_dspark_ctx() &&
+                                       eng->cfg.enable_dspark != 0u && (rem_to_cap >= 1u);
 
-    // P0 #3 & #4: Reserve KV pages + writable KDA root + sharded dynamic arena BEFORE executing in-place KDA!
-    uint32_t step_accept_cap = (allow_dspark_step && pre_dsa_rem >= 2u && rem_to_cap >= 2u) ? KIMI_MAX_DECODE_M : 1u;
-    if (rem_gen > 0u && step_accept_cap > rem_gen) step_accept_cap = rem_gen;
-    if (step_accept_cap > rem_to_cap) step_accept_cap = rem_to_cap;
-    if (prev_pos < KIMI_IDX_KEEP && step_accept_cap > pre_dsa_rem) step_accept_cap = pre_dsa_rem;
-    if (step_accept_cap == 0u) return KIMI_BATCH_ERR_ADMISSION;
+        // P0 #3 & #4: Reserve KV pages + writable KDA root + sharded dynamic arena BEFORE executing in-place KDA!
+        step_accept_cap = (allow_dspark_step && pre_dsa_rem >= 2u && rem_to_cap >= 2u) ? KIMI_MAX_DECODE_M : 1u;
+        if (rem_gen > 0u && step_accept_cap > rem_gen) step_accept_cap = rem_gen;
+        if (step_accept_cap > rem_to_cap) step_accept_cap = rem_to_cap;
+        if (prev_pos < KIMI_IDX_KEEP && step_accept_cap > pre_dsa_rem) step_accept_cap = pre_dsa_rem;
+        if (step_accept_cap == 0u) return KIMI_BATCH_ERR_ADMISSION;
 
-    // Deterministic cross-rank gate for the pre-step 3-hop TCP sync_ctrl_status barrier.
-    // Every input below is proven rank-identical (StartupDigest + CTRL_BATCH_STEP + deterministic
-    // token commits). When det_need_ctrl_sync == false:
-    //   1) C1 uses GPU synchronization (no LRU eviction / no unconditional KDA CoW path),
-    //   2) page_off > 0 and page_off + init_accept_cap <= SCHED_PAGE_TOKENS -> prev_pos already
-    //      commits into page (prev_pos / SCHED_PAGE_TOKENS), so info.num_kv_pages is guaranteed
-    //      >= (prev_pos / SCHED_PAGE_TOKENS) + 1 and new_kv_pages == 0 on every rank (independent
-    //      of rank-local pre-reserved extra pages),
-    //   3) k_to_blk > init_accept_cap -> prepare_writable_kda == 0 inside sched_v7_c1_prepare_step
-    //      (zero KDA CoW allocations, zero GPU kernels/events),
-    //   4) For sharded >2K steps: batch_arena is already initialized/bound and
-    //      dsa_blks_bucket(est_own + 1) * 256 <= ba.dsa_scr_cap (deterministically rank-uniform
-    //      from prev_pos + global page table -> zero arena/scratch reallocations),
-    //   5) switched_seq == false and m.generated > 1u (past first post-prefill decode step).
-    // Hence zero allocations and zero rank-local failure points exist before DSpark/target forward.
-    const uint32_t init_accept_cap = step_accept_cap;
-    const uint32_t page_off        = prev_pos % SCHED_PAGE_TOKENS;
-    const bool sharded_dyn_step =
-        (eng->sharded_kv && eng->rdma_enabled && eng->graphs_captured &&
-         !eng->ctx_pools.empty() && ((prev_pos + KIMI_MAX_DECODE_M) > KIMI_IDX_KEEP));
-    const bool base_need_ctrl_sync =
-        switched_seq ||
-        (m.generated <= 1u) ||
-        (page_off == 0u) ||
-        ((page_off + init_accept_cap) > SCHED_PAGE_TOKENS) ||
-        (k_to_blk <= init_accept_cap);
-    bool sharded_need_scr_sync = false;
-    if (sharded_dyn_step && !base_need_ctrl_sync) {
-        const auto& ba = eng->batch_arena;
-        const uint32_t n_lp_dsa    = (prev_pos + SCHED_PAGE_TOKENS - 1u) >> SCHED_PAGE_SHIFT;
-        const uint32_t synced_cap  = kimi::get_synced_dsa_scr_cap(&ba);
-        const uint32_t synced_rows = kimi::get_synced_dsa_scr_rows(&ba);
-        if (!ba.initialized || !eng->batch_arena_ptrs_bound ||
-            n_lp_dsa > ba.max_lpt_pages || ba.dsa_scr_ptr == nullptr ||
-            synced_cap == 0u || synced_rows < CTX_V6_MAX_TREE_M) {
-            sharded_need_scr_sync = true;
-        } else if (n_lp_dsa > 0u) {
-            const uint32_t kv_w = eng->cfg.world_size;
-            if (eng->batch_arena.tmp_pages_buf.size() < n_lp_dsa + 2u) {
-                eng->batch_arena.tmp_pages_buf.resize(n_lp_dsa + 2u);
-            }
-            uint32_t np = 0u, own_cnt = 0u;
-            if (sched_v7_get_seq_pages_host(eng->sched, sid, eng->batch_arena.tmp_pages_buf.data(), n_lp_dsa + 2u, &np) != SCHED_OK ||
-                np < n_lp_dsa) {
-                // Fail closed directly instead of unilaterally entering a TCP allreduce that healthy peers skip!
-                if (eng->has_ctrl && eng->comm) kimi_comm_v5_inject_error(eng->comm, COMM_V5_ERR_STOPPED);
-                std::fprintf(stderr, "[kimi_fast r%u] C1 steady-state incomplete page map (sid=%u np=%u < n_lp=%u)\n",
-                             eng->cfg.rank, sid, np, n_lp_dsa);
-                return KIMI_BATCH_ERR_STATE;
-            }
-            uint32_t rk_pages[8] = {};
-            for (uint32_t i = 0u; i < n_lp_dsa; i++) {
-                uint32_t gp = eng->batch_arena.tmp_pages_buf[i];
-                if (gp == SCHED_INVALID_SLOT) {
+        // Deterministic cross-rank gate for the pre-step 3-hop TCP sync_ctrl_status barrier.
+        // Every input below is proven rank-identical (StartupDigest + CTRL_BATCH_STEP + deterministic
+        // token commits). When det_need_ctrl_sync == false:
+        //   1) C1 uses GPU synchronization (no LRU eviction / no unconditional KDA CoW path),
+        //   2) page_off > 0 and page_off + init_accept_cap <= SCHED_PAGE_TOKENS -> prev_pos already
+        //      commits into page (prev_pos / SCHED_PAGE_TOKENS), so info.num_kv_pages is guaranteed
+        //      >= (prev_pos / SCHED_PAGE_TOKENS) + 1 and new_kv_pages == 0 on every rank (independent
+        //      of rank-local pre-reserved extra pages),
+        //   3) k_to_blk > init_accept_cap -> prepare_writable_kda == 0 inside sched_v7_c1_prepare_step
+        //      (zero KDA CoW allocations, zero GPU kernels/events),
+        //   4) For sharded >2K steps: batch_arena is already initialized/bound and
+        //      dsa_blks_bucket(est_own + 1) * 256 <= ba.dsa_scr_cap (deterministically rank-uniform
+        //      from prev_pos + global page table -> zero arena/scratch reallocations),
+        //   5) switched_seq == false and m.generated > 1u (past first post-prefill decode step).
+        // Hence zero allocations and zero rank-local failure points exist before DSpark/target forward.
+        const uint32_t init_accept_cap = step_accept_cap;
+        const uint32_t page_off        = prev_pos % SCHED_PAGE_TOKENS;
+        sharded_dyn_step =
+            (eng->sharded_kv && eng->rdma_enabled && eng->graphs_captured &&
+             !eng->ctx_pools.empty() && ((prev_pos + KIMI_MAX_DECODE_M) > KIMI_IDX_KEEP));
+        const bool base_need_ctrl_sync =
+            switched_seq ||
+            (m.generated <= 1u) ||
+            (page_off == 0u) ||
+            ((page_off + init_accept_cap) > SCHED_PAGE_TOKENS) ||
+            (k_to_blk <= init_accept_cap);
+        bool sharded_need_scr_sync = false;
+        if (sharded_dyn_step && !base_need_ctrl_sync) {
+            const auto& ba = eng->batch_arena;
+            const uint32_t n_lp_dsa    = (prev_pos + SCHED_PAGE_TOKENS - 1u) >> SCHED_PAGE_SHIFT;
+            const uint32_t synced_cap  = kimi::get_synced_dsa_scr_cap(&ba);
+            const uint32_t synced_rows = kimi::get_synced_dsa_scr_rows(&ba);
+            if (!ba.initialized || !eng->batch_arena_ptrs_bound ||
+                n_lp_dsa > ba.max_lpt_pages || ba.dsa_scr_ptr == nullptr ||
+                synced_cap == 0u || synced_rows < CTX_V6_MAX_TREE_M) {
+                sharded_need_scr_sync = true;
+            } else if (n_lp_dsa > 0u) {
+                const uint32_t kv_w = eng->cfg.world_size;
+                if (eng->batch_arena.tmp_pages_buf.size() < n_lp_dsa + 2u) {
+                    eng->batch_arena.tmp_pages_buf.resize(n_lp_dsa + 2u);
+                }
+                uint32_t np = 0u, own_cnt = 0u;
+                if (sched_v7_get_seq_pages_host(eng->sched, sid, eng->batch_arena.tmp_pages_buf.data(), n_lp_dsa + 2u, &np) != SCHED_OK ||
+                    np < n_lp_dsa) {
+                    // Fail closed directly instead of unilaterally entering a TCP allreduce that healthy peers skip!
                     if (eng->has_ctrl && eng->comm) kimi_comm_v5_inject_error(eng->comm, COMM_V5_ERR_STOPPED);
-                    std::fprintf(stderr, "[kimi_fast r%u] C1 steady-state invalid page slot at lp=%u (sid=%u)\n",
-                                 eng->cfg.rank, i, sid);
+                    std::fprintf(stderr, "[kimi_fast r%u] C1 steady-state incomplete page map (sid=%u np=%u < n_lp=%u)\n",
+                                 eng->cfg.rank, sid, np, n_lp_dsa);
                     return KIMI_BATCH_ERR_STATE;
                 }
-                rk_pages[gp % kv_w]++;
-            }
-            for (uint32_t r = 0u; r < kv_w; r++) {
-                if (rk_pages[r] > own_cnt) own_cnt = rk_pages[r];
-            }
-            const uint32_t est_own = std::max<uint32_t>(
-                own_cnt, (kv_w > 1u) ? ((n_lp_dsa + kv_w - 1u) / kv_w + 2u) : n_lp_dsa);
-            const uint32_t need_cap = kimi::dsa_blks_bucket(est_own + 1u) * SCHED_PAGE_TOKENS;
-            if (need_cap > synced_cap) {
-                sharded_need_scr_sync = true;
+                uint32_t rk_pages[8] = {};
+                for (uint32_t i = 0u; i < n_lp_dsa; i++) {
+                    uint32_t gp = eng->batch_arena.tmp_pages_buf[i];
+                    if (gp == SCHED_INVALID_SLOT) {
+                        if (eng->has_ctrl && eng->comm) kimi_comm_v5_inject_error(eng->comm, COMM_V5_ERR_STOPPED);
+                        std::fprintf(stderr, "[kimi_fast r%u] C1 steady-state invalid page slot at lp=%u (sid=%u)\n",
+                                     eng->cfg.rank, i, sid);
+                        return KIMI_BATCH_ERR_STATE;
+                    }
+                    rk_pages[sched_page_owner(gp, i, kv_w)]++;
+                }
+                for (uint32_t r = 0u; r < kv_w; r++) {
+                    if (rk_pages[r] > own_cnt) own_cnt = rk_pages[r];
+                }
+                const uint32_t est_own = std::max<uint32_t>(
+                    own_cnt, (kv_w > 1u) ? ((n_lp_dsa + kv_w - 1u) / kv_w + 2u) : n_lp_dsa);
+                const uint32_t need_cap = kimi::dsa_blks_bucket(est_own + 1u) * SCHED_PAGE_TOKENS;
+                if (need_cap > synced_cap) {
+                    sharded_need_scr_sync = true;
+                }
             }
         }
+        det_need_ctrl_sync = base_need_ctrl_sync || sharded_need_scr_sync;
+        return KIMI_BATCH_OK;
     }
-    const bool det_need_ctrl_sync = base_need_ctrl_sync || sharded_need_scr_sync;
 
-    {
+    int32_t reserve() {
         int32_t pre_rc = KIMI_BATCH_OK;
         SchedMemUsage mu{};
         sched_v7_get_mem_usage(eng->sched, &mu);
@@ -2836,7 +2868,7 @@ int32_t exec_batch_c1_fast_decode(kimi::KimiEngine* eng, uint32_t sid, KimiBatch
                             for (uint32_t i = 0u; i < n_lp_dsa; i++) {
                                 uint32_t gp = eng->batch_arena.tmp_pages_buf[i];
                                 if (gp == SCHED_INVALID_SLOT) { bad_slot = true; break; }
-                                rk_pages[gp % kv_w]++;
+                                rk_pages[sched_page_owner(gp, i, kv_w)]++;
                             }
                             if (bad_slot) {
                                 std::fprintf(stderr,
@@ -2915,249 +2947,256 @@ int32_t exec_batch_c1_fast_decode(kimi::KimiEngine* eng, uint32_t sid, KimiBatch
         if (ran_sharded_scr_ensure) {
             kimi::note_synced_dsa_scr(&eng->batch_arena, sharded_scr_need_cap, CTX_V6_MAX_TREE_M);
         }
-    }
 
-    eng->sampling_temp = m.temp;
-    eng->sampling_seed = m.seed;
-
-    KimiStepState s{};
-    s.active_rows      = 1u;
-    s.seq_id           = sid;
-    s.kv_len           = prev_pos;
-    s.tokens[0]        = m.next_input_token;
-    s.positions[0]     = prev_pos;
-    s.tree_parent[0]   = -1;
-    s.ancestor_mask[0] = 1u;
-    s.flags            = (m.temp > 0.0f) ? 0u : 1u;
-
-    const bool may_straddle = (allow_dspark_step && step_accept_cap > 1u && k_to_blk < step_accept_cap);
-    const bool try_commit_overlap = (allow_dspark_step && step_accept_cap > 1u && !may_straddle);
-    const uint32_t eff_cap = (rem_gen > 0u) ? std::min<uint32_t>(rem_gen, step_accept_cap) : step_accept_cap;
-    uint32_t acc_toks[KIMI_MAX_DECODE_M] = {};
-    uint32_t acc_path[KIMI_MAX_DECODE_M] = {};
-    uint32_t n_acc = 0u, drafted = 0u, acc_draft = 0u;
-    bool used_sharded_dyn = false;
-    KimiFastStatus vrc = exec_verify_local(
-        eng, &s, acc_toks, &n_acc, nullptr, &drafted, &acc_draft,
-        allow_dspark_step, (may_straddle || try_commit_overlap), acc_path, eff_cap, &used_sharded_dyn,
-        m.top_logprobs, true, sharded_dyn_step);
-    if (vrc != KIMI_FAST_OK || n_acc == 0u) return int32_t(vrc != KIMI_FAST_OK ? vrc : KIMI_FAST_ERR_CUDA);
-    if (m.top_logprobs > 0u && eng->cfg.rank == 0u) {
-        m.last_logprobs = std::move(eng->last_step_logprobs);
-        eng->last_step_logprobs.clear();
-    } else {
-        m.last_logprobs.clear();
-    }
-
-    uint32_t comm_t[KIMI_MAX_DECODE_M] = {};
-    comm_t[0] = m.next_input_token;
-    for (uint32_t i = 1u; i < n_acc; i++) comm_t[i] = acc_toks[i - 1u];
-
-    auto commit_kv_from_staged_or_ctx = [&](uint32_t slice_pos, uint32_t slice_cnt,
-                                            const uint32_t* staged_acc_path,
-                                            cudaStream_t st) -> bool {
-        if (!used_sharded_dyn) {
-            return eng->sync_ctx_pools_range_to_sched(sid, slice_pos, slice_cnt, st);
-        }
-        if (!staged_acc_path || !eng->d_acc_path || !eng->h_pinned_acc_path || slice_cnt > KIMI_MAX_DECODE_M) {
-            return false;
-        }
-        __nv_bfloat16* mla_slab = sched_v7_get_mla_kv_slab(eng->sched);
-        __nv_bfloat16* dsa_slab = sched_v7_get_dsa_kv_slab(eng->sched);
-        const uint32_t* sched_pt = sched_v7_get_seq_page_table_dev(eng->sched, sid);
-        const uint32_t max_lp = sched_v7_get_gpu_kv_pages_allocated(eng->sched);
-        const uint32_t n_mla = uint32_t(eng->ctx_pools.size());
-        if (!mla_slab || !sched_pt || !eng->d_ctx_stage_mla_ptrs) return false;
-        if (!eng->wait_h2d_pinned()) return false;
-        for (uint32_t k = 0u; k < slice_cnt; k++) eng->h_pinned_acc_path[k] = staged_acc_path[k];
-        if (cudaMemcpyAsync(eng->d_acc_path, eng->h_pinned_acc_path, slice_cnt * sizeof(uint32_t),
-                            cudaMemcpyHostToDevice, st) != cudaSuccess ||
-            !eng->mark_h2d_pinned(st)) {
-            return false;
-        }
-        kimi::launch_c1_commit_staged_kv_to_sched(
-            eng->d_ctx_stage_mla_ptrs, eng->d_ctx_stage_dsa_ptrs,
-            eng->d_acc_path, sched_pt,
-            slice_pos, slice_cnt, n_mla,
-            eng->cfg.world_size, eng->cfg.rank, max_lp,
-            mla_slab, dsa_slab, st);
-        return cudaGetLastError() == cudaSuccess;
-    };
-
-    auto commit_sched_slice = [&](uint32_t slice_pos, const uint32_t* slice_toks, uint32_t slice_cnt,
-                                  uint32_t bonus_tok, bool snapshot_kda,
-                                  const uint32_t* staged_acc_path,
-                                  cudaStream_t st = nullptr) -> int32_t {
-        cudaStream_t cst = st ? st : eng->stream_main;
-        if (eng->has_ctrl) {
-            SchedMemUsage rmu{};
-            sched_v7_get_mem_usage(eng->sched, &rmu);
-            if (rmu.kv_pages_retired_pending > 0u ||
-                rmu.kda_slots_retired_pending > 0u ||
-                rmu.seqs_retired_pending > 0u) {
-                if (cudaStreamSynchronize(cst) != cudaSuccess) return KIMI_BATCH_ERR_CUDA;
-                sched_v7_reclaim_retired_slots(eng->sched, sched_v7_current_epoch(eng->sched));
-            }
-        }
-        uint32_t kda_sync_slot = SCHED_INVALID_SLOT;
-        uint32_t need_kda_sync = 0u;
-        SchedStatus pst = sched_v7_c1_prepare_step(
-            eng->sched, sid, slice_pos + slice_cnt, 0u, snapshot_kda ? 1u : 0u,
-            &kda_sync_slot, &need_kda_sync, cst);
-        if (pst != SCHED_OK) return map_sched_err(pst);
-        if (snapshot_kda && kda_sync_slot != SCHED_INVALID_SLOT) {
-            if (!eng->sync_engine_to_kda_slot(kda_sync_slot, cst)) {
-                return KIMI_BATCH_ERR_CUDA;
-            }
-        }
-        if (!commit_kv_from_staged_or_ctx(slice_pos, slice_cnt, staged_acc_path, cst)) {
-            return KIMI_BATCH_ERR_CUDA;
-        }
-        if (cudaGetLastError() != cudaSuccess) return KIMI_BATCH_ERR_CUDA;
-        if (snapshot_kda) {
-            if (cudaStreamSynchronize(cst) != cudaSuccess) return KIMI_BATCH_ERR_CUDA;
-            if (eng->comm && kimi_comm_v5_get_error(eng->comm) != COMM_V5_OK) return KIMI_BATCH_ERR_RDMA;
-        }
-        SchedStatus fst = sched_v7_c1_finalize_step(
-            eng->sched, sid, slice_toks, slice_cnt, 0u, snapshot_kda ? 1u : 0u,
-            kda_sync_slot, cst);
-        if (fst != SCHED_OK) return map_sched_err(fst);
         return KIMI_BATCH_OK;
-        uint32_t done = 0u;
-        while (done < slice_cnt) {
-            if (eng->has_ctrl) {
-                if (cudaStreamSynchronize(cst) != cudaSuccess) return KIMI_BATCH_ERR_CUDA;
-                sched_v7_reclaim_retired_slots(eng->sched, sched_v7_current_epoch(eng->sched));
-            }
-            uint32_t rem = slice_cnt - done;
-            uint32_t seq_tree_nodes[SCHED_MAX_SEQS] = {};
-            const int32_t*  seq_parents_ptrs[SCHED_MAX_SEQS] = {};
-            const uint32_t* seq_tokens_ptrs[SCHED_MAX_SEQS]  = {};
-            int32_t lin_p[KIMI_MAX_DECODE_M] = {};
-            for (uint32_t i = 0u; i < rem; i++) lin_p[i] = (i == 0u) ? -1 : int32_t(i - 1u);
-            seq_tree_nodes[sid]   = rem;
-            seq_parents_ptrs[sid] = lin_p;
-            seq_tokens_ptrs[sid]  = slice_toks + done;
+    }
 
-            BatchedStepDescriptor sb{};
-            if (sched_v7_build_batch_active(eng->sched, &sid, 1u, seq_tree_nodes, seq_parents_ptrs, seq_tokens_ptrs, 1u, 0.7f, &sb, cst) != SCHED_OK ||
-                sb.num_seqs == 0u || sb.seqs[0].row_count == 0u) {
-                return KIMI_BATCH_ERR_STATE;
+    int32_t verify_and_commit() {
+        eng->sampling_temp = m.temp;
+        eng->sampling_seed = m.seed;
+
+        KimiStepState s{};
+        s.active_rows      = 1u;
+        s.seq_id           = sid;
+        s.kv_len           = prev_pos;
+        s.tokens[0]        = m.next_input_token;
+        s.positions[0]     = prev_pos;
+        s.tree_parent[0]   = -1;
+        s.ancestor_mask[0] = 1u;
+        s.flags            = (m.temp > 0.0f) ? 0u : 1u;
+
+        const bool may_straddle = (allow_dspark_step && step_accept_cap > 1u && k_to_blk < step_accept_cap);
+        const bool try_commit_overlap = (allow_dspark_step && step_accept_cap > 1u && !may_straddle);
+        const uint32_t eff_cap = (rem_gen > 0u) ? std::min<uint32_t>(rem_gen, step_accept_cap) : step_accept_cap;
+        uint32_t acc_toks[KIMI_MAX_DECODE_M] = {};
+        uint32_t acc_path[KIMI_MAX_DECODE_M] = {};
+        uint32_t n_acc = 0u, drafted = 0u, acc_draft = 0u;
+        bool used_sharded_dyn = false;
+        KimiFastStatus vrc = exec_verify_local(
+            eng, &s, acc_toks, &n_acc, nullptr, &drafted, &acc_draft,
+            allow_dspark_step, (may_straddle || try_commit_overlap), acc_path, eff_cap, &used_sharded_dyn,
+            m.top_logprobs, true, sharded_dyn_step);
+        if (vrc != KIMI_FAST_OK || n_acc == 0u) return int32_t(vrc != KIMI_FAST_OK ? vrc : KIMI_FAST_ERR_CUDA);
+        if (m.top_logprobs > 0u && eng->cfg.rank == 0u) {
+            m.last_logprobs = std::move(eng->last_step_logprobs);
+            eng->last_step_logprobs.clear();
+        } else {
+            m.last_logprobs.clear();
+        }
+
+        uint32_t comm_t[KIMI_MAX_DECODE_M] = {};
+        comm_t[0] = m.next_input_token;
+        for (uint32_t i = 1u; i < n_acc; i++) comm_t[i] = acc_toks[i - 1u];
+
+        auto commit_kv_from_staged_or_ctx = [&](uint32_t slice_pos, uint32_t slice_cnt,
+                                                const uint32_t* staged_acc_path,
+                                                cudaStream_t st) -> bool {
+            if (!used_sharded_dyn) {
+                return eng->sync_ctx_pools_range_to_sched(sid, slice_pos, slice_cnt, st);
             }
-            uint32_t take = std::min<uint32_t>(rem, sb.seqs[0].row_count);
-            bool at_end = (done + take == slice_cnt);
-            SchedSeqCommitReq cm{};
-            cm.seq_id         = sid;
-            cm.accepted_count = take;
-            for (uint32_t i = 0u; i < take; i++) {
-                cm.accepted_rows[i]   = sb.seqs[0].row_start + i;
-                cm.accepted_tokens[i] = slice_toks[done + i];
+            if (!staged_acc_path || !eng->d_acc_path || !eng->h_pinned_acc_path || slice_cnt > KIMI_MAX_DECODE_M) {
+                return false;
             }
-            cm.winning_kda_slot = sb.rows[sb.seqs[0].row_start + take - 1u].kda_out_slot;
-            cm.bonus_token      = at_end ? bonus_tok : slice_toks[done + take];
-            if (at_end && snapshot_kda) {
-                if (!eng->sync_engine_to_kda_slot(cm.winning_kda_slot, cst)) return KIMI_BATCH_ERR_CUDA;
+            __nv_bfloat16* mla_slab = sched_v7_get_mla_kv_slab(eng->sched);
+            __nv_bfloat16* dsa_slab = sched_v7_get_dsa_kv_slab(eng->sched);
+            const uint32_t* sched_pt = sched_v7_get_seq_page_table_dev(eng->sched, sid);
+            const uint32_t max_lp = sched_v7_get_gpu_kv_pages_allocated(eng->sched);
+            const uint32_t n_mla = uint32_t(eng->ctx_pools.size());
+            if (!mla_slab || !sched_pt || !eng->d_ctx_stage_mla_ptrs) return false;
+            if (!eng->wait_h2d_pinned()) return false;
+            for (uint32_t k = 0u; k < slice_cnt; k++) eng->h_pinned_acc_path[k] = staged_acc_path[k];
+            if (cudaMemcpyAsync(eng->d_acc_path, eng->h_pinned_acc_path, slice_cnt * sizeof(uint32_t),
+                                cudaMemcpyHostToDevice, st) != cudaSuccess ||
+                !eng->mark_h2d_pinned(st)) {
+                return false;
             }
-            if (!commit_kv_from_staged_or_ctx(slice_pos + done, take, staged_acc_path ? (staged_acc_path + done) : nullptr, cst)) {
+            kimi::launch_c1_commit_staged_kv_to_sched(
+                eng->d_ctx_stage_mla_ptrs, eng->d_ctx_stage_dsa_ptrs,
+                eng->d_acc_path, sched_pt,
+                slice_pos, slice_cnt, n_mla,
+                eng->cfg.world_size, eng->cfg.rank, max_lp,
+                mla_slab, dsa_slab, st);
+            return cudaGetLastError() == cudaSuccess;
+        };
+
+        auto commit_sched_slice = [&](uint32_t slice_pos, const uint32_t* slice_toks, uint32_t slice_cnt,
+                                      uint32_t bonus_tok, bool snapshot_kda,
+                                      const uint32_t* staged_acc_path,
+                                      cudaStream_t st = nullptr) -> int32_t {
+            cudaStream_t cst = st ? st : eng->stream_main;
+            if (eng->has_ctrl) {
+                SchedMemUsage rmu{};
+                sched_v7_get_mem_usage(eng->sched, &rmu);
+                if (rmu.kv_pages_retired_pending > 0u ||
+                    rmu.kda_slots_retired_pending > 0u ||
+                    rmu.seqs_retired_pending > 0u) {
+                    if (cudaStreamSynchronize(cst) != cudaSuccess) return KIMI_BATCH_ERR_CUDA;
+                    sched_v7_reclaim_retired_slots(eng->sched, sched_v7_current_epoch(eng->sched));
+                }
+            }
+            uint32_t kda_sync_slot = SCHED_INVALID_SLOT;
+            uint32_t need_kda_sync = 0u;
+            SchedStatus pst = sched_v7_c1_prepare_step(
+                eng->sched, sid, slice_pos + slice_cnt, 0u, snapshot_kda ? 1u : 0u,
+                &kda_sync_slot, &need_kda_sync, cst);
+            if (pst != SCHED_OK) return map_sched_err(pst);
+            if (snapshot_kda && kda_sync_slot != SCHED_INVALID_SLOT) {
+                if (!eng->sync_engine_to_kda_slot(kda_sync_slot, cst)) {
+                    return KIMI_BATCH_ERR_CUDA;
+                }
+            }
+            if (!commit_kv_from_staged_or_ctx(slice_pos, slice_cnt, staged_acc_path, cst)) {
                 return KIMI_BATCH_ERR_CUDA;
             }
-            uint32_t reg_pfx = (at_end && snapshot_kda) ? 1u : 0u;
             if (cudaGetLastError() != cudaSuccess) return KIMI_BATCH_ERR_CUDA;
-            if (reg_pfx != 0u) {
+            if (snapshot_kda) {
                 if (cudaStreamSynchronize(cst) != cudaSuccess) return KIMI_BATCH_ERR_CUDA;
                 if (eng->comm && kimi_comm_v5_get_error(eng->comm) != COMM_V5_OK) return KIMI_BATCH_ERR_RDMA;
             }
-            if (sched_v7_commit_batch(eng->sched, &sb, &cm, 1u, reg_pfx, cst) != SCHED_OK) {
-                return KIMI_BATCH_ERR_STATE;
-            }
-            done += take;
-        }
-        return KIMI_BATCH_OK;
-    };
+            SchedStatus fst = sched_v7_c1_finalize_step(
+                eng->sched, sid, slice_toks, slice_cnt, 0u, snapshot_kda ? 1u : 0u,
+                kda_sync_slot, cst);
+            if (fst != SCHED_OK) return map_sched_err(fst);
+            return KIMI_BATCH_OK;
+            uint32_t done = 0u;
+            while (done < slice_cnt) {
+                if (eng->has_ctrl) {
+                    if (cudaStreamSynchronize(cst) != cudaSuccess) return KIMI_BATCH_ERR_CUDA;
+                    sched_v7_reclaim_retired_slots(eng->sched, sched_v7_current_epoch(eng->sched));
+                }
+                uint32_t rem = slice_cnt - done;
+                uint32_t seq_tree_nodes[SCHED_MAX_SEQS] = {};
+                const int32_t*  seq_parents_ptrs[SCHED_MAX_SEQS] = {};
+                const uint32_t* seq_tokens_ptrs[SCHED_MAX_SEQS]  = {};
+                int32_t lin_p[KIMI_MAX_DECODE_M] = {};
+                for (uint32_t i = 0u; i < rem; i++) lin_p[i] = (i == 0u) ? -1 : int32_t(i - 1u);
+                seq_tree_nodes[sid]   = rem;
+                seq_parents_ptrs[sid] = lin_p;
+                seq_tokens_ptrs[sid]  = slice_toks + done;
 
-    const uint32_t* sh_path = used_sharded_dyn ? acc_path : nullptr;
-    if (may_straddle && eng->has_pending_tree_commit) {
-        if (k_to_blk < n_acc) {
-            if (exec_commit_local(eng, acc_path, k_to_blk, !used_sharded_dyn, true, false, false) != KIMI_FAST_OK) {
-                return KIMI_BATCH_ERR_CUDA;
+                BatchedStepDescriptor sb{};
+                if (sched_v7_build_batch_active(eng->sched, &sid, 1u, seq_tree_nodes, seq_parents_ptrs, seq_tokens_ptrs, 1u, 0.7f, &sb, cst) != SCHED_OK ||
+                    sb.num_seqs == 0u || sb.seqs[0].row_count == 0u) {
+                    return KIMI_BATCH_ERR_STATE;
+                }
+                uint32_t take = std::min<uint32_t>(rem, sb.seqs[0].row_count);
+                bool at_end = (done + take == slice_cnt);
+                SchedSeqCommitReq cm{};
+                cm.seq_id         = sid;
+                cm.accepted_count = take;
+                for (uint32_t i = 0u; i < take; i++) {
+                    cm.accepted_rows[i]   = sb.seqs[0].row_start + i;
+                    cm.accepted_tokens[i] = slice_toks[done + i];
+                }
+                cm.winning_kda_slot = sb.rows[sb.seqs[0].row_start + take - 1u].kda_out_slot;
+                cm.bonus_token      = at_end ? bonus_tok : slice_toks[done + take];
+                if (at_end && snapshot_kda) {
+                    if (!eng->sync_engine_to_kda_slot(cm.winning_kda_slot, cst)) return KIMI_BATCH_ERR_CUDA;
+                }
+                if (!commit_kv_from_staged_or_ctx(slice_pos + done, take, staged_acc_path ? (staged_acc_path + done) : nullptr, cst)) {
+                    return KIMI_BATCH_ERR_CUDA;
+                }
+                uint32_t reg_pfx = (at_end && snapshot_kda) ? 1u : 0u;
+                if (cudaGetLastError() != cudaSuccess) return KIMI_BATCH_ERR_CUDA;
+                if (reg_pfx != 0u) {
+                    if (cudaStreamSynchronize(cst) != cudaSuccess) return KIMI_BATCH_ERR_CUDA;
+                    if (eng->comm && kimi_comm_v5_get_error(eng->comm) != COMM_V5_OK) return KIMI_BATCH_ERR_RDMA;
+                }
+                if (sched_v7_commit_batch(eng->sched, &sb, &cm, 1u, reg_pfx, cst) != SCHED_OK) {
+                    return KIMI_BATCH_ERR_STATE;
+                }
+                done += take;
             }
-            int32_t rc1 = commit_sched_slice(prev_pos, comm_t, k_to_blk, comm_t[k_to_blk], true, sh_path);
-            if (rc1 != KIMI_BATCH_OK) return rc1;
-            if (exec_commit_local(eng, acc_path + k_to_blk, n_acc - k_to_blk, !used_sharded_dyn, false, true, false) != KIMI_FAST_OK) {
-                return KIMI_BATCH_ERR_CUDA;
+            return KIMI_BATCH_OK;
+        };
+
+        const uint32_t* sh_path = used_sharded_dyn ? acc_path : nullptr;
+        if (may_straddle && eng->has_pending_tree_commit) {
+            if (k_to_blk < n_acc) {
+                if (exec_commit_local(eng, acc_path, k_to_blk, !used_sharded_dyn, true, false, false) != KIMI_FAST_OK) {
+                    return KIMI_BATCH_ERR_CUDA;
+                }
+                int32_t rc1 = commit_sched_slice(prev_pos, comm_t, k_to_blk, comm_t[k_to_blk], true, sh_path);
+                if (rc1 != KIMI_BATCH_OK) return rc1;
+                if (exec_commit_local(eng, acc_path + k_to_blk, n_acc - k_to_blk, !used_sharded_dyn, false, true, false) != KIMI_FAST_OK) {
+                    return KIMI_BATCH_ERR_CUDA;
+                }
+                copy_dspark_accepted_taps(eng, acc_path, n_acc);
+                bool hit_blk2 = (((prev_pos + n_acc) & (SCHED_PAGE_TOKENS - 1u)) == 0u);
+                int32_t rc2 = commit_sched_slice(prev_pos + k_to_blk, comm_t + k_to_blk, n_acc - k_to_blk,
+                                                 acc_toks[n_acc - 1u], hit_blk2,
+                                                 sh_path ? (sh_path + k_to_blk) : nullptr);
+                if (rc2 != KIMI_BATCH_OK) return rc2;
+            } else {
+                if (exec_commit_local(eng, acc_path, n_acc, !used_sharded_dyn, false, false, true) != KIMI_FAST_OK) {
+                    return KIMI_BATCH_ERR_CUDA;
+                }
+                bool hit_blk = (((prev_pos + n_acc) & (SCHED_PAGE_TOKENS - 1u)) == 0u);
+                int32_t rc1 = commit_sched_slice(prev_pos, comm_t, n_acc, acc_toks[n_acc - 1u], hit_blk, sh_path);
+                if (rc1 != KIMI_BATCH_OK) return rc1;
             }
-            copy_dspark_accepted_taps(eng, acc_path, n_acc);
-            bool hit_blk2 = (((prev_pos + n_acc) & (SCHED_PAGE_TOKENS - 1u)) == 0u);
-            int32_t rc2 = commit_sched_slice(prev_pos + k_to_blk, comm_t + k_to_blk, n_acc - k_to_blk,
-                                             acc_toks[n_acc - 1u], hit_blk2,
-                                             sh_path ? (sh_path + k_to_blk) : nullptr);
-            if (rc2 != KIMI_BATCH_OK) return rc2;
+        } else if (try_commit_overlap && eng->has_pending_tree_commit) {
+            bool hit_blk = (((prev_pos + n_acc) & (SCHED_PAGE_TOKENS - 1u)) == 0u);
+            if (!hit_blk) {
+                // Overlap KDA + MLA/sharded-sched_v7 commit on stream_side behind Rust SSE + next step's DSpark!
+                copy_dspark_accepted_taps(eng, acc_path, n_acc);
+                if (cudaEventRecord(eng->ev_split, eng->stream_main) != cudaSuccess ||
+                    cudaStreamWaitEvent(eng->stream_side, eng->ev_split, 0) != cudaSuccess) {
+                    return KIMI_BATCH_ERR_CUDA;
+                }
+                eng->side_commit_fence = kimi::KimiEngine::SideCommitFence::drain_stream;
+                if (exec_commit_local(eng, acc_path, n_acc, !used_sharded_dyn, false, false, false, eng->stream_side) != KIMI_FAST_OK) {
+                    eng->wait_pending_side_commit(eng->stream_main);
+                    return KIMI_BATCH_ERR_CUDA;
+                }
+                int32_t rc1 = commit_sched_slice(prev_pos, comm_t, n_acc, acc_toks[n_acc - 1u], false, sh_path, eng->stream_side);
+                if (!eng->finish_side_commit()) return KIMI_BATCH_ERR_CUDA;
+                if (rc1 != KIMI_BATCH_OK) return rc1;
+            } else {
+                if (exec_commit_local(eng, acc_path, n_acc, !used_sharded_dyn, false, false, true) != KIMI_FAST_OK) {
+                    return KIMI_BATCH_ERR_CUDA;
+                }
+                int32_t rc1 = commit_sched_slice(prev_pos, comm_t, n_acc, acc_toks[n_acc - 1u], hit_blk, sh_path);
+                if (rc1 != KIMI_BATCH_OK) return rc1;
+            }
         } else {
-            if (exec_commit_local(eng, acc_path, n_acc, !used_sharded_dyn, false, false, true) != KIMI_FAST_OK) {
-                return KIMI_BATCH_ERR_CUDA;
-            }
             bool hit_blk = (((prev_pos + n_acc) & (SCHED_PAGE_TOKENS - 1u)) == 0u);
             int32_t rc1 = commit_sched_slice(prev_pos, comm_t, n_acc, acc_toks[n_acc - 1u], hit_blk, sh_path);
             if (rc1 != KIMI_BATCH_OK) return rc1;
         }
-    } else if (try_commit_overlap && eng->has_pending_tree_commit) {
-        bool hit_blk = (((prev_pos + n_acc) & (SCHED_PAGE_TOKENS - 1u)) == 0u);
-        if (!hit_blk) {
-            // Overlap KDA + MLA/sharded-sched_v7 commit on stream_side behind Rust SSE + next step's DSpark!
-            copy_dspark_accepted_taps(eng, acc_path, n_acc);
-            if (cudaEventRecord(eng->ev_split, eng->stream_main) != cudaSuccess ||
-                cudaStreamWaitEvent(eng->stream_side, eng->ev_split, 0) != cudaSuccess) {
-                return KIMI_BATCH_ERR_CUDA;
-            }
-            if (exec_commit_local(eng, acc_path, n_acc, !used_sharded_dyn, false, false, false, eng->stream_side) != KIMI_FAST_OK) {
-                cudaStreamSynchronize(eng->stream_side);
-                return KIMI_BATCH_ERR_CUDA;
-            }
-            int32_t rc1 = commit_sched_slice(prev_pos, comm_t, n_acc, acc_toks[n_acc - 1u], false, sh_path, eng->stream_side);
-            if (rc1 != KIMI_BATCH_OK) {
-                cudaStreamSynchronize(eng->stream_side);
-                return rc1;
-            }
-            if (cudaEventRecord(eng->ev_commit_done, eng->stream_side) == cudaSuccess) {
-                eng->commit_pending_on_side = true;
-            } else {
-                // Fallback: synchronize side commit synchronously so commit & BatchSeqMeta stay consistent!
-                if (cudaStreamSynchronize(eng->stream_side) != cudaSuccess) return KIMI_BATCH_ERR_CUDA;
-                eng->commit_pending_on_side = false;
-            }
-        } else {
-            if (exec_commit_local(eng, acc_path, n_acc, !used_sharded_dyn, false, false, true) != KIMI_FAST_OK) {
-                return KIMI_BATCH_ERR_CUDA;
-            }
-            int32_t rc1 = commit_sched_slice(prev_pos, comm_t, n_acc, acc_toks[n_acc - 1u], hit_blk, sh_path);
-            if (rc1 != KIMI_BATCH_OK) return rc1;
+
+        if (allow_dspark) {
+            eng->dspark_primed_kv_len = prev_pos + n_acc;
         }
-    } else {
-        bool hit_blk = (((prev_pos + n_acc) & (SCHED_PAGE_TOKENS - 1u)) == 0u);
-        int32_t rc1 = commit_sched_slice(prev_pos, comm_t, n_acc, acc_toks[n_acc - 1u], hit_blk, sh_path);
-        if (rc1 != KIMI_BATCH_OK) return rc1;
+        for (uint32_t i = 0u; i < n_acc; i++) m.all_tokens.push_back(acc_toks[i]);
+        m.next_input_token = acc_toks[n_acc - 1u];
+        m.generated       += n_acc;
+
+        if (out_res) {
+            std::memset(out_res, 0, sizeof(*out_res));
+            out_res->seq_id                = sid;
+            out_res->num_tokens            = n_acc;
+            for (uint32_t i = 0u; i < n_acc; i++) out_res->tokens[i] = acc_toks[i];
+            out_res->drafted_tokens        = drafted;
+            out_res->accepted_draft_tokens = acc_draft;
+            out_res->kv_pos                = prev_pos + n_acc;
+            out_res->status                = KIMI_BATCH_OK;
+            if (m.prefix_hit_tokens > 0u) out_res->flags |= KIMI_BATCH_RES_PREFIX_HIT;
+            if (m.max_tokens > 0u && m.generated >= m.max_tokens) out_res->flags |= KIMI_BATCH_RES_FINISHED;
+        }
+        return KIMI_BATCH_OK;
     }
 
-    if (allow_dspark) {
-        eng->dspark_primed_kv_len = prev_pos + n_acc;
-    }
-    for (uint32_t i = 0u; i < n_acc; i++) m.all_tokens.push_back(acc_toks[i]);
-    m.next_input_token = acc_toks[n_acc - 1u];
-    m.generated       += n_acc;
+};
+}  // namespace
 
-    if (out_res) {
-        std::memset(out_res, 0, sizeof(*out_res));
-        out_res->seq_id                = sid;
-        out_res->num_tokens            = n_acc;
-        for (uint32_t i = 0u; i < n_acc; i++) out_res->tokens[i] = acc_toks[i];
-        out_res->drafted_tokens        = drafted;
-        out_res->accepted_draft_tokens = acc_draft;
-        out_res->kv_pos                = prev_pos + n_acc;
-        out_res->status                = KIMI_BATCH_OK;
-        if (m.prefix_hit_tokens > 0u) out_res->flags |= KIMI_BATCH_RES_PREFIX_HIT;
-        if (m.max_tokens > 0u && m.generated >= m.max_tokens) out_res->flags |= KIMI_BATCH_RES_FINISHED;
-    }
-    return KIMI_BATCH_OK;
+int32_t exec_batch_c1_fast_decode(kimi::KimiEngine* eng, uint32_t sid, KimiBatchSeqResult* out_res) {
+    C1DecodeStep step{eng, sid, out_res};
+    int32_t rc = step.prepare();
+    if (rc != KIMI_BATCH_OK) return rc;
+    rc = step.reserve();
+    if (rc != KIMI_BATCH_OK) return rc;
+    return step.verify_and_commit();
 }
 
 // Time-sliced single-slot prefill_v7 chunk during concurrent C >= 2 serving.
@@ -3206,7 +3245,7 @@ int32_t exec_batch_conc_pf_v7_chunk(
     //        back to sched_v7 (agreed across all 6 ranks without tearing down ctrl_fds on admission
     //        backpressure!), then clear c1_mirror_seq_id and invalidate C=1 DSpark prime.
     {
-        int32_t frc = eng->wait_pending_side_commit(eng->stream_main) ? KIMI_BATCH_OK : KIMI_BATCH_ERR_CUDA;
+        int32_t frc = eng->wait_pending_side_commit(eng->stream_main, true) ? KIMI_BATCH_OK : KIMI_BATCH_ERR_CUDA;
         if (frc == KIMI_BATCH_OK && eng->c1_mirror_seq_id != SCHED_INVALID_SEQ) {
             frc = eng->flush_c1_mirror_to_sched(eng->stream_main);
         }
@@ -3565,14 +3604,6 @@ int32_t exec_batch_step_local(
             eng->conc_pf_dec_budget = 0u;
             eng->conc_pf_short_rr   = 0u;
         } else if (n_burst > 0u && eng->conc_pf_dec_budget > 0u) {
-            if (!eng->wait_pending_side_commit(eng->stream_main)) {
-                if (eng->has_ctrl && eng->comm) {
-                    kimi_comm_v5_inject_error(eng->comm, COMM_V5_ERR_STOPPED);
-                    uint8_t abort_b = 0u;
-                    (void)kimi_comm_v5_ctrl_allreduce_and_bytes(eng->comm, &abort_b, &abort_b, 1u);
-                }
-                return KIMI_BATCH_ERR_CUDA;
-            }
             KimiBatchSeqResult burst_res[KIMI_BATCH_MAX_CONCURRENCY];
             int32_t rc = eng->exec_batched_forward_v8(burst_seqs, n_burst, burst_res);
             if (admitted_short && (rc == KIMI_BATCH_OK || rc == KIMI_BATCH_ERR_ADMISSION)) {
@@ -3611,14 +3642,6 @@ int32_t exec_batch_step_local(
         }
     }
     // True heterogeneous C=1..16 continuous batching + 1M-3M 6-way sharded BF16 KV path!
-    if (!eng->wait_pending_side_commit(eng->stream_main)) {
-        if (eng->has_ctrl && eng->comm) {
-            kimi_comm_v5_inject_error(eng->comm, COMM_V5_ERR_STOPPED);
-            uint8_t abort_b = 0u;
-            (void)kimi_comm_v5_ctrl_allreduce_and_bytes(eng->comm, &abort_b, &abort_b, 1u);
-        }
-        return KIMI_BATCH_ERR_CUDA;
-    }
     KimiBatchSeqResult local_res[KIMI_BATCH_MAX_CONCURRENCY];
     KimiBatchSeqResult* dst = out_results ? out_results : local_res;
     return eng->exec_batched_forward_v8(active_seqs, n_active, dst);
@@ -3629,9 +3652,10 @@ int32_t exec_batch_release_local(kimi::KimiEngine* eng, uint32_t seq_id) {
     if (seq_id >= SCHED_MAX_SEQS || !eng->batch_seqs[seq_id].active) return KIMI_BATCH_ERR_NOT_FOUND;
     // Wait on any pending overlapped side commit BEFORE mutating seq metadata or releasing pages!
     if (!eng->wait_pending_side_commit(eng->stream_main)) {
-        cudaStreamSynchronize(eng->stream_side);
-        eng->commit_pending_on_side = false;
+        if (cudaStreamSynchronize(eng->stream_side) != cudaSuccess) return KIMI_BATCH_ERR_CUDA;
+        eng->side_commit_fence = kimi::KimiEngine::SideCommitFence::idle;
     }
+    if (cudaStreamSynchronize(eng->stream_main) != cudaSuccess) return KIMI_BATCH_ERR_CUDA;
     if (eng->c1_mirror_seq_id == seq_id) {
         eng->c1_mirror_seq_id = SCHED_INVALID_SEQ;
     }
@@ -3645,9 +3669,6 @@ int32_t exec_batch_release_local(kimi::KimiEngine* eng, uint32_t seq_id) {
     eng->batch_seqs[seq_id].last_logprobs.clear();
     eng->batch_seqs[seq_id].prompt_tokens.clear();
     eng->batch_seqs[seq_id].all_tokens.clear();
-    // P0 #3: Synchronize stream BEFORE & AFTER sched_v7_seq_release and reclaim retired slots
-    // immediately so all 6 ranks stay 100% deterministic in lockstep!
-    if (cudaStreamSynchronize(eng->stream_main) != cudaSuccess) return KIMI_BATCH_ERR_CUDA;
     SchedStatus st = sched_v7_seq_release(eng->sched, seq_id, eng->stream_main);
     if (cudaStreamSynchronize(eng->stream_main) != cudaSuccess) return KIMI_BATCH_ERR_CUDA;
     sched_v7_reclaim_retired_slots(eng->sched, sched_v7_current_epoch(eng->sched));

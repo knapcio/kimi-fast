@@ -3,6 +3,7 @@
 
 #include "sched_v7.h"
 
+#include <algorithm>
 #include <cstdint>
 #include <deque>
 #include <memory>
@@ -82,15 +83,33 @@ struct KvPagePool {
     std::vector<std::vector<uint32_t>> owner_free;
     std::deque<RetiredKvPage> retired;
 
-    void init(uint32_t n, uint32_t ws = 1u) {
-        total_pages = n;
+    std::vector<uint32_t> repl_free;
+    uint32_t sharded_pages = 0;
+    uint32_t repl_base = 0;
+
+    uint32_t index(uint32_t page) const {
+        if (page < sharded_pages) return page;
+        const uint32_t local = page & ~SCHED_PAGE_REPL_BIT;
+        if ((page & SCHED_PAGE_REPL_BIT) && local >= repl_base &&
+            local - repl_base < total_pages - sharded_pages)
+            return sharded_pages + local - repl_base;
+        return total_pages;
+    }
+
+    void init(uint32_t n, uint32_t ws = 1u, uint32_t replicas = 0u) {
+        sharded_pages = n;
+        repl_base = 1u + (n - 1u) / (ws ? ws : 1u);
+        repl_free.clear();
+        for (uint32_t i = replicas; i > 0u; --i)
+            repl_free.push_back(SCHED_PAGE_REPL_BIT | (repl_base + i - 1u));
+        total_pages = n + replicas;
         used_pages = 0;
         prefix_only_pages = 0;
         world_size = (ws > 0u) ? ws : 1u;
-        free_pages_count = n;
+        free_pages_count = total_pages;
         next_rr_owner = 0u;
-        refcount.assign(n, 0u);
-        in_prefix_cache.assign(n, 0u);
+        refcount.assign(total_pages, 0u);
+        in_prefix_cache.assign(total_pages, 0u);
         owner_free.assign(world_size, {});
         for (uint32_t r = 0u; r < world_size; r++) {
             owner_free[r].reserve((n + world_size - 1u) / world_size);
@@ -140,13 +159,35 @@ struct KvPagePool {
         return p;
     }
 
+    static uint32_t head_pages(uint32_t first, uint32_t count) {
+        return first < 8u ? std::min(count, 8u - first) : 0u;
+    }
+
+    uint32_t alloc_page_for_logical(uint32_t lp) {
+        if (lp >= 8u || repl_free.empty()) return alloc_page_for_owner(lp);
+        uint32_t page = repl_free.back();
+        repl_free.pop_back();
+        refcount[index(page)] = 1u;
+        --free_pages_count;
+        ++used_pages;
+        return page;
+    }
+
+    void recycle(uint32_t page) {
+        if (page & SCHED_PAGE_REPL_BIT) repl_free.push_back(page);
+        else owner_free[page % world_size].push_back(page);
+        --used_pages;
+        ++free_pages_count;
+    }
+
     uint32_t alloc_page() {
         uint32_t owner = next_rr_owner;
         next_rr_owner = (world_size > 0u) ? ((next_rr_owner + 1u) % world_size) : 0u;
         return alloc_page_for_owner(owner, false);
     }
 
-    void retain(uint32_t p, bool as_prefix = false) {
+    void retain(uint32_t page, bool as_prefix = false) {
+        uint32_t p = index(page);
         if (p >= total_pages) return;
         refcount[p]++;
         if (as_prefix && !in_prefix_cache[p]) {
@@ -155,25 +196,25 @@ struct KvPagePool {
     }
 
     // Immediate release ONLY for never-launched rollback pages (never exposed to any GPU kernel!).
-    void release_immediate(uint32_t p, bool from_prefix = false) {
+    void release_immediate(uint32_t page, bool from_prefix = false) {
+        uint32_t p = index(page);
         if (p >= total_pages || refcount[p] == 0u) return;
         if (from_prefix) in_prefix_cache[p] = 0u;
         refcount[p]--;
         if (refcount[p] == 0u) {
-            used_pages--;
-            owner_free[p % world_size].push_back(p);
-            free_pages_count++;
+            recycle(page);
         }
     }
 
     // Epoch-safe release: queues into retired with `retire_epoch` when refcount hits 0
     // so in-flight GPU work reading `p` NEVER gets overwritten until GPU completion!
-    void release_safe(uint32_t p, uint64_t retire_epoch, bool from_prefix = false) {
+    void release_safe(uint32_t page, uint64_t retire_epoch, bool from_prefix = false) {
+        uint32_t p = index(page);
         if (p >= total_pages || refcount[p] == 0u) return;
         if (from_prefix) in_prefix_cache[p] = 0u;
         refcount[p]--;
         if (refcount[p] == 0u) {
-            retired.push_back(RetiredKvPage{p, retire_epoch});
+            retired.push_back(RetiredKvPage{page, retire_epoch});
         }
     }
 
@@ -185,10 +226,8 @@ struct KvPagePool {
             RetiredKvPage e = retired.front();
             retired.pop_front();
             if (e.retire_epoch <= completed_epoch) {
-                if (refcount[e.page] == 0u) {
-                    used_pages--;
-                    owner_free[e.page % world_size].push_back(e.page);
-                    free_pages_count++;
+                if (refcount[index(e.page)] == 0u) {
+                    recycle(e.page);
                     reclaimed++;
                 }
             } else {
@@ -324,6 +363,11 @@ struct SequenceState {
 
     // Sequence logical -> physical 256-token KV page table
     std::vector<uint32_t> kv_pages;
+    bool all_pages_replicated = true;
+    void append_page(uint32_t page) {
+        kv_pages.push_back(page);
+        all_pages_replicated &= (page & SCHED_PAGE_REPL_BIT) != 0u;
+    }
     uint32_t* d_page_table = nullptr;  // Stable device buffer [max_seq_pages]
     uint32_t  d_page_table_synced = 0; // How many entries uploaded to d_page_table
 
@@ -355,12 +399,25 @@ struct PendingEpochEvent {
 struct ExecutionArena {
     SchedRowDesc* d_rows = nullptr;          // [max_batch_rows]
     uint32_t*     d_seq_kda_roots = nullptr; // [max_seqs] device indirection table for 0-byte swap!
+    uint32_t*     d_tree_head_arrivals = nullptr; // [layer, seq_id, head], four value-slice CTAs per head
     uint32_t*     d_swap_seqs = nullptr;     // [max_seqs]
     uint32_t*     d_swap_slots = nullptr;    // [max_seqs]
     uint32_t*     d_kv_src_rows = nullptr;   // [max_batch_rows]
     uint32_t*     d_kv_dst_pages = nullptr;  // [max_batch_rows]
     uint32_t*     d_kv_dst_offs = nullptr;   // [max_batch_rows]
 };
+
+// Accepted decode writes fit in the CUDA kernel argument buffer.
+template<class Columns>
+struct KvWriteRows {
+    Columns src;
+    Columns page;
+    Columns offset;
+};
+using AcceptedKvRows = KvWriteRows<uint32_t[SCHED_MAX_BATCH_ROWS]>;
+
+SchedStatus launch_accepted_kv(SchedEngine* eng, const SchedStagedKv& kv,
+                               const AcceptedKvRows& rows, uint32_t count, cudaStream_t stream);
 
 // Prefix-cache internal helpers (defined in prefix_cache.cpp)
 void prefix_hash_block(const uint32_t* tokens_256, uint64_t* out_lo, uint64_t* out_hi);
@@ -414,5 +471,10 @@ struct SchedEngine {
     SchedStatus record_epoch_event(uint64_t epoch, cudaStream_t stream);
 
     // Helper: check explicit admission inequality (auto-evicts LRU prefix blocks if needed!)
-    bool ensure_admission(uint32_t need_kv_pages, uint32_t need_kda_slots);
+    uint64_t used_kv_bytes() const {
+        const uint64_t replicas = kv_pool.total_pages - kv_pool.sharded_pages - kv_pool.repl_free.size();
+        return replicas * physical_plan.local_total_page_bytes + (kv_pool.used_pages - replicas) * kv_page_bytes;
+    }
+
+    bool ensure_admission(uint32_t need_kv_pages, uint32_t need_kda_slots, uint32_t head_pages = 0u);
 };
