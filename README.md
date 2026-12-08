@@ -27,8 +27,8 @@ tok/s per category, [`results/kimi_fast_v120_quick.json`](results/kimi_fast_v120
 
 Default (exact BF16 KV / MXFP8 dense) overall geomean: **28.53 tok/s**, median step time **95.69 ms** (`-1.71 ms`
 vs `v1.1.0`; prose **93.69 ms**, `-3.42 ms`; `agentic` **+10.8%**), median TTFT **510 ms**.
-Opt-in **`--turbo`** (default OFF; lossy Blackwell TC `W4A8` `e4m3 × e2m1` dense weights requantized on-GPU at boot,
-`lm_head` & MoE exact, `+3.3 GiB` free RAM/node, [`results/kimi_fast_v120_turbo_quick.json`](results/kimi_fast_v120_turbo_quick.json)):
+Opt-in **`--turbo`** (default OFF; lossy Blackwell TC `W4A8` `e4m3 × e2m1` dense projections requantized on-GPU at boot,
+`lm_head` & routed/shared MoE experts untouched, `+3.3 GiB` free RAM/node, [`results/kimi_fast_v120_turbo_quick.json`](results/kimi_fast_v120_turbo_quick.json)):
 **32.74** median / **32.84** geomean tok/s (**+16.4%**, **81.70 ms**/step, `30/30` quality guard PASS, `2/2` identical
 sentinels, `0/6` rank errors; steady-state `C=4` **60.6**, `C=8` **84.2 tok/s**).
 Live default-mode feature probes (`T=0` / `T=0.7`, no-think):

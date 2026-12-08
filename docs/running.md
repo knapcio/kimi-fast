@@ -116,7 +116,8 @@ RANK=0
   --lib ./build/libkimi_fast.so \
   --host 127.0.0.1 --port 8199 \
   --rank "${RANK}" --peers "$PEERS" --verbs "$VERBS" \
-  --max-model-len 1048576 --kv-cache-tokens 2097152
+  --max-model-len 1048576 --kv-cache-tokens 2097152 \
+  --max-batch-rows 4096 --spec-len 8
 
 # Opt-in expanded 2.5M exact sharded BF16 KV pool (still capped at 1M per request):
 # Replace --kv-cache-tokens 2097152 with --kv-cache-tokens 2621440 on all 6 ranks.

@@ -4573,10 +4573,14 @@ struct BatchStep::Recorder {
                 {L.w_g, L.s_g, ba.g_raw, 2048u},
                 {L.w_idx_wk, L.s_idx_wk, ba.dsa_k_raw, 128u},
             };
-            launch_mxfp8_gemv_multi(ba.norm_fp8, ba.norm_sc, m_in, L.w_idx_wk ? 4u : 3u, KIMI_HIDDEN, d_bs, B_grid, nullptr, st, engine.weights_v7_repacked);
+            if (!launch_mxfp8_gemv_multi(ba.norm_fp8, ba.norm_sc, m_in, L.w_idx_wk ? 4u : 3u, KIMI_HIDDEN, d_bs, B_grid, nullptr, st, engine.weights_v7_repacked)) {
+                return fail_body("mla_in_gemv", l, int32_t(KIMI_BATCH_ERR_CUDA));
+            }
             if (layer_has_dsa) {
                 Fp8Seg wseg = {L.w_idx_w, L.s_idx_w, ba.dsa_w, 32u};
-                launch_mxfp8_gemv_multi(ba.norm_fp8, ba.norm_sc, &wseg, 1u, KIMI_HIDDEN, d_bs, B_grid, nullptr, st, engine.weights_v7_repacked);
+                if (!launch_mxfp8_gemv_multi(ba.norm_fp8, ba.norm_sc, &wseg, 1u, KIMI_HIDDEN, d_bs, B_grid, nullptr, st, engine.weights_v7_repacked)) {
+                    return fail_body("mla_dsa_w_gemv", l, int32_t(KIMI_BATCH_ERR_CUDA));
+                }
             }
         } else {
             if (!run_fp8(ba.norm_fp8, ba.norm_sc, L.w_qa,  L.s_qa,  ba.mla_qa, 1536u, KIMI_HIDDEN) ||
@@ -4593,7 +4597,9 @@ struct BatchStep::Recorder {
                 {L.w_qb,     L.s_qb,     ba.mla_qb, 3072u},
                 {L.w_idx_wq, L.s_idx_wq, ba.dsa_q,  4096u},
             };
-            launch_mxfp8_gemv_multi(ba.mla_qr_fp8, ba.mla_qr_sc, q_segs, 2u, 1536u, d_bs, B_grid, nullptr, st, engine.weights_v7_repacked);
+            if (!launch_mxfp8_gemv_multi(ba.mla_qr_fp8, ba.mla_qr_sc, q_segs, 2u, 1536u, d_bs, B_grid, nullptr, st, engine.weights_v7_repacked)) {
+                return fail_body("mla_qb_dsa_q_gemv", l, int32_t(KIMI_BATCH_ERR_CUDA));
+            }
         } else {
             if (!run_fp8(ba.mla_qr_fp8, ba.mla_qr_sc, L.w_qb, L.s_qb, ba.mla_qb, 3072u, 1536u)) {
                 return fail_body("mla_qb_gemm", l, int32_t(KIMI_BATCH_ERR_CUDA));
@@ -5156,8 +5162,7 @@ struct BatchStep::Recorder {
     bool logits(const uint32_t* rows, uint32_t count) {
         if (!final_norm(rows, count, engine.norm_bf16, engine.norm_fp8, engine.norm_sc)) return false;
         Fp8Seg lm_seg = {engine.w_lm_head, engine.s_lm_head, engine.logits_local, engine.vocab_count};
-        launch_mxfp8_gemv_multi(engine.norm_fp8, engine.norm_sc, &lm_seg, 1u, KIMI_HIDDEN, d_bs, count, nullptr, st);
-        return true;
+        return launch_mxfp8_gemv_multi(engine.norm_fp8, engine.norm_sc, &lm_seg, 1u, KIMI_HIDDEN, d_bs, count, nullptr, st);
     }
 
     // More than 16 sample rows: normalize them per 16-row tile into the (now idle)
@@ -5169,8 +5174,7 @@ struct BatchStep::Recorder {
                             ba.norm_sc + uint64_t(off) * (KIMI_HIDDEN / 32u))) return false;
         }
         Fp8Seg lm_seg = {engine.w_lm_head, engine.s_lm_head, ba.wide_logits, engine.vocab_count};
-        launch_mxfp8_gemv_multi(ba.norm_fp8, ba.norm_sc, &lm_seg, 1u, KIMI_HIDDEN, nullptr, n_sample_grid, nullptr, st);
-        return true;
+        return launch_mxfp8_gemv_multi(ba.norm_fp8, ba.norm_sc, &lm_seg, 1u, KIMI_HIDDEN, nullptr, n_sample_grid, nullptr, st);
     }
 
     // Greedy winners of `count` rows land in device memory at d_dst.
