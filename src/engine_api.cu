@@ -1,5 +1,6 @@
 // engine_api.cu — KimiEngine lifecycle/allocation, single-stream/batch dispatch & C ABI entrypoints
 #include "engine_state.h"
+#include "spec_horizon.hpp"
 
 namespace kimi {
 
@@ -304,36 +305,13 @@ bool KimiEngine::alloc_activations_and_state(uint32_t max_ctx_tokens) {
 }
 
 
-uint32_t KimiEngine::choose_verify_budget(const DSparkDraftTree& tree, bool has_confidence) {
-    const auto valid = [](float p) { return p >= 0.0f && p <= 1.0f; };
-    if (!has_confidence || !valid(tree.step_conf[0])) return 6;
-    if (tree.step_conf[0] < spec_dyn_m4_conf) return 4;
-    if (!valid(tree.step_conf[1]) || !valid(tree.step_conf[2]) ||
-        tree.step_conf[0] * tree.step_conf[1] * tree.step_conf[2] < spec_dyn_m8_conf) return 6;
-
-    // The prose probe spent 2.5 ms on 0.366 additional rows per step.
-    // Charge each complete graph bucket, including padding on an odd final row.
-    constexpr float row_ms = 7.0f;
-    float step_ms = 94.6f;
-    float tokens = 1.0f;  // Guaranteed output token.
-    const uint32_t nodes = std::min(tree.num_nodes, 12u);
-    for (uint32_t i = 1; i < std::min(nodes, 6u); ++i) {
-        if (!valid(tree.path_prob[i])) return 6;
-        tokens += tree.path_prob[i];
-    }
-    uint32_t cap = 6;
-    while (cap < nodes) {
-        float gain = 0.0f;
-        for (uint32_t i = cap; i < std::min(cap + 2, nodes); ++i) {
-            if (!valid(tree.path_prob[i])) return cap;
-            gain += tree.path_prob[i];
-        }
-        if (gain * step_ms <= tokens * (2 * row_ms)) break;
-        cap += 2;
-        tokens += gain;
-        step_ms += 2 * row_ms;
-    }
-    return cap;
+uint32_t KimiEngine::choose_verify_budget(const DSparkDraftTree& tree, bool has_confidence,
+                                          uint32_t row_cap, bool static_buckets) {
+    spec_boost::SpecHorizonPolicy policy{};
+    policy.low_conf       = spec_dyn_m4_conf;
+    policy.deep_conf      = spec_dyn_m8_conf;
+    policy.static_buckets = static_buckets;
+    return spec_boost::spec_horizon_rows(tree, has_confidence, row_cap, policy);
 }
 
 }  // namespace kimi
@@ -1672,6 +1650,7 @@ static void clamp_sam_stats_to_tree(const DSparkDraftTree& pre_fuse, const DSpar
     }
     stats.sam_nodes_added = std::min(stats.sam_nodes_added, kept);
     stats.stitched_nodes  = std::min(stats.stitched_nodes, kept - stats.sam_nodes_added);
+    stats.sam_node_mask  &= (n >= 32u) ? 0xFFFFFFFFu : ((1u << n) - 1u);  // Drop trimmed rows.
 }
 
 // Zero-GPU SAM bypass: runs locally on every rank unless rank-zero tree broadcast debugging is on.
@@ -1689,7 +1668,9 @@ static KimiFastStatus c1_try_sam_bypass(kimi::KimiEngine* eng, const KimiStepSta
         if (brc != KIMI_FAST_OK) sam_bypassed = 0u;
         if (sam_bypassed) {
             // Exact-match trees carry the suffix match confidence in step_conf.
-            const auto budget = std::min(sam_cap, eng->choose_verify_budget(draft_tree, true));
+            const bool static_buckets = !(eng->graphs_captured && !eng->ctx_pools.empty() &&
+                                          host_state->kv_len >= KIMI_IDX_KEEP);
+            const auto budget = eng->choose_verify_budget(draft_tree, true, sam_cap, static_buckets);
             if (trim_draft_tree(draft_tree, budget)) {
                 if (spec_boost_sync_step_state(&draft_tree, greedy_flag, &eff_state) != KIMI_FAST_OK) {
                     sam_bypassed = 0u;
@@ -1766,12 +1747,12 @@ static KimiFastStatus c1_dspark_candidate_tree(kimi::KimiEngine* eng, const Kimi
 // Rank-identical refinement of the candidate tree: confidence-driven budget trim, draft recycling
 // into the freed rows, SAM / Skeleton fusion, then the hard spec_cap trim.
 static KimiFastStatus c1_refine_draft_tree(kimi::KimiEngine* eng, const uint32_t* h_tail, uint32_t h_len,
-                                           uint32_t spec_cap, uint32_t greedy_flag,
+                                           uint32_t spec_cap, uint32_t greedy_flag, bool static_buckets,
                                            KimiStepState& eff_state, DSparkDraftTree& draft_tree,
                                            SamFuseStats& sam_stats, bool& out_changed) {
     const uint32_t orig_nodes = draft_tree.num_nodes;
     const bool confidence_head = eng->dspark.conf_w && eng->dspark.conf_b;
-    const auto eff_budget = std::min(spec_cap, eng->choose_verify_budget(draft_tree, confidence_head));
+    const auto eff_budget = eng->choose_verify_budget(draft_tree, confidence_head, spec_cap, static_buckets);
     const bool dyn_trimmed = trim_draft_tree(draft_tree, eff_budget);
     uint32_t recycled = 0u;
     if (eng->has_prev_draft_tree && draft_tree.num_nodes < eff_budget) {
@@ -1815,7 +1796,9 @@ static KimiFastStatus c1_build_spec_draft(kimi::KimiEngine* eng, const KimiStepS
         if (drc != KIMI_FAST_OK) return drc;
         if (use_local_sam || !eng->has_ctrl || eng->cfg.rank == 0u) {
             bool changed = false;
-            KimiFastStatus rrc = c1_refine_draft_tree(eng, h_tail, h_len, spec_cap, greedy_flag,
+            const bool static_buckets = !(eng->graphs_captured && !eng->ctx_pools.empty() &&
+                                          host_state->kv_len >= KIMI_IDX_KEEP);
+            KimiFastStatus rrc = c1_refine_draft_tree(eng, h_tail, h_len, spec_cap, greedy_flag, static_buckets,
                                                       eff_state, draft_tree, sam_stats, changed);
             if (rrc != KIMI_FAST_OK) return rrc;
             if (!use_local_sam && eng->has_ctrl) {
@@ -1823,9 +1806,11 @@ static KimiFastStatus c1_build_spec_draft(kimi::KimiEngine* eng, const KimiStepS
                 if (kimi_comm_v5_bcast_ctrl(eng->comm, &tree_ov, sizeof(tree_ov)) == 0) {
                     return KIMI_FAST_ERR_RDMA;
                 }
-                if (tree_ov != 0u &&
-                    kimi_comm_v5_bcast_ctrl(eng->comm, &draft_tree, sizeof(draft_tree)) == 0) {
-                    return KIMI_FAST_ERR_RDMA;
+                if (tree_ov != 0u) {
+                    if (kimi_comm_v5_bcast_ctrl(eng->comm, &draft_tree, sizeof(draft_tree)) == 0 ||
+                        kimi_comm_v5_bcast_ctrl(eng->comm, &sam_stats.sam_node_mask, sizeof(sam_stats.sam_node_mask)) == 0) {
+                        return KIMI_FAST_ERR_RDMA;
+                    }
                 }
             }
         } else {
@@ -1834,7 +1819,8 @@ static KimiFastStatus c1_build_spec_draft(kimi::KimiEngine* eng, const KimiStepS
                 return KIMI_FAST_ERR_RDMA;
             }
             if (tree_ov != 0u) {
-                if (kimi_comm_v5_recv_ctrl(eng->comm, &draft_tree, sizeof(draft_tree)) == 0) {
+                if (kimi_comm_v5_recv_ctrl(eng->comm, &draft_tree, sizeof(draft_tree)) == 0 ||
+                    kimi_comm_v5_recv_ctrl(eng->comm, &sam_stats.sam_node_mask, sizeof(sam_stats.sam_node_mask)) == 0) {
                     return KIMI_FAST_ERR_RDMA;
                 }
                 KimiFastStatus ssrc = spec_boost_sync_step_state(&draft_tree, greedy_flag, &eff_state);
@@ -1885,23 +1871,21 @@ static KimiFastStatus run_verify_ares_checked(kimi::KimiEngine* eng, Pass&& pass
 
 // Post-verify bookkeeping kept identical on all ranks: session history, SAM ingest/feedback and
 // the TTT hook.
+// SAM feedback counts only committed nodes that SAM itself introduced (sam_node_mask); rows
+// that DSpark proposed, including SAM-agreeing consensus rows, never feed the SAM EMA.
 static void c1_note_spec_commit(kimi::KimiEngine* eng, const KimiStepState* host_state,
                                 const DSparkDraftTree& draft_tree, const uint32_t* acc_draft,
-                                uint32_t n_draft, uint32_t total_out, uint32_t bonus,
-                                uint32_t sam_bypassed, const SamFuseStats& sam_stats) {
+                                const uint32_t* acc_path, uint32_t n_draft, uint32_t total_out,
+                                uint32_t bonus, uint32_t sam_bypassed, const SamFuseStats& sam_stats) {
     uint32_t committed_toks[KIMI_MAX_DECODE_M];
     committed_toks[0] = host_state->tokens[0];
     for (uint32_t i = 0; i < n_draft && (i + 1u) < total_out; i++) committed_toks[i + 1u] = acc_draft[i];
     eng->session_tokens.insert(eng->session_tokens.end(), committed_toks, committed_toks + total_out);
     if (eng->sam_ctx) {
         sam_grace_ingest_session(eng->sam_ctx, committed_toks, total_out);
-        uint32_t sam_prop = sam_bypassed
-            ? ((draft_tree.num_nodes > 1u) ? (draft_tree.num_nodes - 1u) : 0u)
-            : (sam_stats.sam_nodes_added + sam_stats.stitched_nodes);
-        if (sam_prop > 0u) {
-            uint32_t sam_acc = sam_bypassed ? n_draft : std::min<uint32_t>(n_draft, sam_prop);
-            sam_grace_observe(eng->sam_ctx, sam_prop, sam_acc);
-        }
+        // Bypass trees are SAM-only by construction (also on ranks that only received the tree).
+        const uint32_t sam_mask = sam_bypassed ? 0xFFFFFFFFu : sam_stats.sam_node_mask;
+        sam_grace_observe_path(eng->sam_ctx, sam_mask, draft_tree.num_nodes, acc_path, n_draft);
     }
     if (!sam_bypassed && eng->dspark_ctx && total_out > 0u && total_out <= KIMI_MAX_DECODE_M) {
         uint32_t ttt_toks[KIMI_MAX_DECODE_M];
@@ -1927,11 +1911,8 @@ KimiFastStatus exec_verify_local(kimi::KimiEngine* eng, const KimiStepState* hos
     if (eng->cfg.rank == 0u) eng->last_step_logprobs.clear();
     if (out_used_sharded_dyn) *out_used_sharded_dyn = false;
     const uint32_t pos_cap = (scheduler_backed && eng->sharded_kv) ? eng->max_context_tokens : eng->kv_cap;
-    const uint32_t rem_pos = (host_state->kv_len < pos_cap) ? (pos_cap - host_state->kv_len) : 0u;
-    const uint32_t rem_pre_dsa = (host_state->kv_len < KIMI_IDX_KEEP)
-        ? (KIMI_IDX_KEEP - host_state->kv_len) : KIMI_MAX_DECODE_M;
-    uint32_t spec_cap = std::min<uint32_t>(eng->dspark_budget_B(), std::min<uint32_t>(rem_pos, rem_pre_dsa));
-    if (max_accept_cap > 0u) spec_cap = std::min<uint32_t>(spec_cap, max_accept_cap);
+    const uint32_t spec_cap = kimi::spec_boost::spec_horizon_row_cap(
+        eng->dspark_budget_B(), host_state->kv_len, pos_cap, KIMI_IDX_KEEP, max_accept_cap);
     bool run_dspark_spec = (allow_dspark && eng->graphs_captured && eng->has_dspark_ctx() &&
                             eng->cfg.enable_dspark != 0u && host_state->active_rows == 1u &&
                             spec_cap >= 2u);
@@ -2087,8 +2068,8 @@ KimiFastStatus exec_verify_local(kimi::KimiEngine* eng, const KimiStepState* hos
             if (flp != KIMI_FAST_OK) return flp;
         }
 
-        c1_note_spec_commit(eng, host_state, draft_tree, acc_draft, n_draft, total_out, bonus,
-                            sam_bypassed, sam_stats);
+        c1_note_spec_commit(eng, host_state, draft_tree, acc_draft, acc_path, n_draft, total_out,
+                            bonus, sam_bypassed, sam_stats);
 
         if (out_acc_path) {
             for (uint32_t i = 0; i < total_out; i++) out_acc_path[i] = acc_path[i];

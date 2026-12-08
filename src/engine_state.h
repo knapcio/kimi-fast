@@ -589,7 +589,9 @@ struct KimiEngine {
     static constexpr int32_t opt_decode_split_shared = 1;
     static constexpr float spec_dyn_m4_conf = 0.35f;
     static constexpr float spec_dyn_m8_conf = 0.80f;
-    static uint32_t choose_verify_budget(const DSparkDraftTree& tree, bool has_confidence);
+    // C=1 adaptive verify horizon (spec_boost_v7/spec_horizon.hpp); never exceeds row_cap.
+    static uint32_t choose_verify_budget(const DSparkDraftTree& tree, bool has_confidence,
+                                         uint32_t row_cap, bool static_buckets = true);
     uint32_t conc_pf_chunk        = 2048u;  // Page-aligned, bounded by pf_v7_chunk_m and 2048 rows
     static constexpr uint32_t conc_pf_min_rem = 128u;
     static constexpr uint32_t conc_pf_dec_burst = 4u;

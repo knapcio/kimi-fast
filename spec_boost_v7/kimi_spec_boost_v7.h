@@ -72,6 +72,8 @@ typedef struct SamFuseStats {
     uint32_t bypassed;            // 1 if DSpark GPU forward was bypassed completely
     uint32_t match_len;           // Longest suffix match length used
     float    lookup_us;           // Grace CPU lookup + fusion latency in microseconds
+    uint32_t sam_node_mask;       // Bit i set: output tree node i was proposed by SAM only
+                                  // (fused/stitched/bypass rows absent from the DSpark tree)
 } SamFuseStats;
 
 typedef struct SamGraceCtx SamGraceCtx;
@@ -132,6 +134,21 @@ KimiFastStatus sam_grace_fuse_tree(const SamGraceCtx* ctx,
 
 // Feeds back verified acceptance of SAM-proposed tokens to adapt L_min / bypass confidence.
 void sam_grace_observe(SamGraceCtx* ctx, uint32_t sam_proposed, uint32_t sam_accepted);
+
+// Counts the SAM-originated proposals and committed hits of one verify step.
+// sam_node_mask: SamFuseStats.sam_node_mask (bits >= num_nodes and the root bit are ignored).
+// acc_path[0..n_committed]: committed tree node indices, acc_path[0] == 0 (root).
+// Only committed nodes whose own bit is set count as SAM hits; DSpark rows never do.
+void sam_grace_count_path_hits(uint32_t sam_node_mask, uint32_t num_nodes,
+                               const uint32_t* acc_path, uint32_t n_committed,
+                               uint32_t* out_proposed, uint32_t* out_accepted);
+
+// sam_grace_count_path_hits + sam_grace_observe (no-op when no SAM row was verified).
+void sam_grace_observe_path(SamGraceCtx* ctx, uint32_t sam_node_mask, uint32_t num_nodes,
+                            const uint32_t* acc_path, uint32_t n_committed);
+
+// Current online SAM acceptance EMA (diagnostics and tests).
+float sam_grace_ema_acceptance(const SamGraceCtx* ctx);
 
 // Synchronizes any valid DSparkDraftTree into a KimiStepState ready for Tree-KDA + Tree-MLA verify.
 KimiFastStatus spec_boost_sync_step_state(const DSparkDraftTree* tree,

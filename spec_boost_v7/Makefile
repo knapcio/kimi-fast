@@ -22,10 +22,11 @@ HDRS := kimi_spec_boost_v7.h ../include/kimi_fast.h ../dspark_tree/kimi_dspark_t
 OBJS := sam_grace.o skeleton_sam.o draft_rls.o spec_coupled.o dspark_online_ttt.o
 WAVE_L2_HOST_SRCS := test_wave_l2_host.cpp sam_grace.cpp skeleton_sam.cpp draft_rls.cpp spec_coupled.cpp \
                      ../dspark_tree/dspark_verify_host.cpp
+HORIZON_HOST_SRCS := test_spec_horizon_host.cpp sam_grace.cpp skeleton_sam.cpp
 
 .PHONY: all clean test test_host
 
-all: libkimi_spec_boost_v7.a test_spec_boost_v7 test_wave_l2_host
+all: libkimi_spec_boost_v7.a test_spec_boost_v7 test_wave_l2_host test_spec_horizon_host
 
 sam_grace.o: sam_grace.cpp sam_grace.hpp skeleton_sam.hpp $(HDRS)
 	$(CXX) $(CXXFLAGS) -c $< -o $@
@@ -51,16 +52,21 @@ test_spec_boost_v7: test_spec_boost_v7.cu libkimi_spec_boost_v7.a kimi_spec_boos
 test_wave_l2_host: $(WAVE_L2_HOST_SRCS) skeleton_sam.hpp $(HDRS)
 	$(CXX) $(HOST_CXXFLAGS) $(WAVE_L2_HOST_SRCS) -lpthread -o $@
 
+test_spec_horizon_host: $(HORIZON_HOST_SRCS) spec_horizon.hpp sam_grace.hpp skeleton_sam.hpp $(HDRS)
+	$(CXX) $(HOST_CXXFLAGS) $(HORIZON_HOST_SRCS) -o $@
+
 test_wide_copy: test_wide_copy.cpp copy_index.hpp sam_grace.o skeleton_sam.o
 	$(CXX) $(CXXFLAGS) test_wide_copy.cpp sam_grace.o skeleton_sam.o -o $@
 
-test: test_wide_copy test_spec_boost_v7 test_wave_l2_host
+test: test_wide_copy test_spec_boost_v7 test_wave_l2_host test_spec_horizon_host
 	./test_wide_copy
 	./test_wave_l2_host
+	./test_spec_horizon_host
 	./test_spec_boost_v7
 
-test_host: test_wave_l2_host
+test_host: test_wave_l2_host test_spec_horizon_host
 	./test_wave_l2_host
+	./test_spec_horizon_host
 
 clean:
-	rm -f $(OBJS) libkimi_spec_boost_v7.a test_spec_boost_v7 test_wave_l2_host test_wide_copy
+	rm -f $(OBJS) libkimi_spec_boost_v7.a test_spec_boost_v7 test_wave_l2_host test_spec_horizon_host test_wide_copy
