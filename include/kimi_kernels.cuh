@@ -525,6 +525,21 @@ void launch_moe_group_dispatch(
     uint32_t explicit_m,
     cudaStream_t stream);
 
+// Wide verification (17..64 rows): one expert grouping for all rows, so an expert's
+// weights stream once per 8 picking rows, not once per 16-row tile. Partials use global
+// rows: [M, 16, 3584].
+constexpr uint32_t KIMI_MOE_WIDE_ROWS       = KIMI_MAX_VERIFY_ROWS;
+constexpr uint32_t KIMI_MOE_WIDE_MAX_GROUPS = KIMI_MOE_WIDE_ROWS * KIMI_TOP_K;  // one per pick at most
+constexpr uint64_t KIMI_SHARED_WIDE_PART_FLOATS = (KIMI_MOE_WIDE_ROWS / 8u) * 7ull * 16384ull;
+constexpr uint64_t KIMI_SHARED_WIDE_BTAB_WORDS  = (KIMI_MOE_WIDE_ROWS / 8u) * 8ull * 512ull;
+void launch_moe_group_dispatch_wide(
+    const uint32_t* topk_ids,        // [M, 16]
+    const float* topk_gates,         // [M, 16]
+    ActiveExpertGroup* groups,       // [KIMI_MOE_WIDE_MAX_GROUPS]
+    uint32_t* d_num_groups,          // [1]
+    uint32_t m,                      // 1..KIMI_MOE_WIDE_ROWS
+    cudaStream_t stream);
+
 // Single-CTA Fused TP6 k1p5 FC1 (gate + up + situ_join + wht128 -> compact down_btab)
 // Weight blob per expert: [gate_k1p5(344064B) | up_k1p5(344064B) | down_k1p5(344064B) | f16_scales(24576B)]
 void launch_moe_tp6_k1p5_fc1_fused(
@@ -566,6 +581,19 @@ void launch_shared_k2_mlp(
     uint32_t explicit_m,
     cudaStream_t stream,
     float* partial_scratch = nullptr);  // optional dedicated 64 KiB [16384] FP32 scratch (required for M>8!)
+
+// Shared MLP for 1..KIMI_MOE_WIDE_ROWS explicit rows that streams each shared weight once
+// for all rows. Bit-identical per row to launch_shared_k2_mlp. Returns false on bad args
+// or a launch error.
+bool launch_shared_k2_mlp_wide(
+    const __nv_bfloat16* x_ffn,      // [rows, 7168]
+    const uint8_t* gate_k2, const uint8_t* up_k2, const uint8_t* down_k2,
+    const __half* scales_f16,
+    uint32_t* btab_scratch,          // [KIMI_SHARED_WIDE_BTAB_WORDS]
+    float* partial_scratch,          // [KIMI_SHARED_WIDE_PART_FLOATS]
+    float* out_hidden,               // [rows, 7168] FP32
+    uint32_t rows,
+    cudaStream_t stream);
 
 // Prefill TP6 k1p5 MoE (bm = 64 WITH PF_WT_DB = true!)
 void launch_moe_tp6_k1p5_prefill(

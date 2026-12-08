@@ -40,7 +40,8 @@ extern "C" {
 #define DSPARK_TOPK_PER_PARENT  8u
 #define DSPARK_RMS_EPS          1e-5f
 #define DSPARK_ROPE_THETA       10000.0f
-#define DSPARK_MULTI_MAX_SLOTS         8u   // Concurrent DSpark KV slots for C=2..8
+#define DSPARK_MULTI_MAX_SLOTS         8u   // Maximum requests in one draft launch
+#define DSPARK_MULTI_KV_SLOTS          16u  // Two groups of eight requests share the same KV budget
 #define DSPARK_MULTI_MAX_TAPS_PER_SLOT 8u   // Max pending accepted taps per slot (B_seq <= 8)
 
 // ============================================================================
@@ -175,7 +176,7 @@ typedef struct DSparkDraftTree {
 } DSparkDraftTree;
 
 typedef struct DSparkBatchSeqReq {
-    uint32_t slot_id;                            // 0 .. DSPARK_MULTI_MAX_SLOTS - 1
+    uint32_t slot_id;                            // 0 .. DSPARK_MULTI_KV_SLOTS - 1
     uint32_t anchor_token;                       // Last accepted/committed token for this seq
     uint32_t anchor_pos;                         // Absolute logical position of anchor_token
     uint32_t draft_len;                          // Branch length L (1..7), sum(L) <= 16

@@ -134,6 +134,12 @@ int32_t kimi_fast_batch_step(
     uint32_t n_active,
     KimiBatchSeqResult* out_results);
 
+// Optional wide result extension. The first 16 tokens remain inline. When
+// num_tokens exceeds 16, tail[i] contains the remaining tokens for result i.
+#define KIMI_BATCH_TAIL_TOKENS 48u
+int32_t kimi_fast_batch_step_wide(KimiFastHandle* h, const uint32_t* active_seqs, uint32_t n_active,
+                                 KimiBatchSeqResult* out_results, uint32_t (*tail)[KIMI_BATCH_TAIL_TOKENS]);
+
 // Releases a finished or cancelled sequence via deferred GPU-safe epoch retirement (sched_v7_seq_release).
 int32_t kimi_fast_seq_release(KimiFastHandle* h, uint32_t seq_id);
 

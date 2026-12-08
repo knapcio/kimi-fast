@@ -201,7 +201,8 @@ void CompactSam::append_batch(const uint32_t* tokens, uint32_t count) {
 }
 
 void CompactSam::query(const uint32_t* tail, uint32_t tail_len, float prior_scale,
-                       SamQueryResult& out) const {
+                       SamQueryResult& out, uint32_t* copy, uint32_t capacity, uint32_t* copied) const {
+    if (copied) *copied = 0;
     std::memset(&out, 0, sizeof(out));
     if (!tail || tail_len == 0u || history_.size() < 2u) return;
 
@@ -307,6 +308,10 @@ void CompactSam::query(const uint32_t* tail, uint32_t tail_len, float prior_scal
         uint32_t pos = cands[b].best_pos;
         uint32_t avail = hist_n - (pos + 1u);
         uint32_t clen = std::min(avail, SPEC_BOOST_SAM_MAX_CHAIN);
+        if (b == 0 && copy && copied && eff_len >= 8 && br.prob >= 0.78f && avail >= 16) {
+            *copied = std::min(capacity, avail);
+            std::copy_n(history_.data() + pos + 1, *copied, copy);
+        }
         br.chain_len = clen;
         for (uint32_t k = 0u; k < clen; ++k) {
             br.tokens[k] = history_[pos + 1u + k];
@@ -324,6 +329,7 @@ struct SamGraceCtx {
     kimi::spec_boost::CompactSam session;
     kimi::spec_boost::CompactSam corpus;
     kimi::spec_boost::SkeletonSam skeleton;  // Identifier-agnostic session copy index
+    bool session_only = false;  // Ignore the corpus for locally replicated decisions
     float ema_sam_acc = 0.75f;  // Online empirical acceptance EMA of SAM proposals
     uint64_t total_sam_proposed = 0ull;
     uint64_t total_sam_accepted = 0ull;
@@ -535,6 +541,26 @@ KimiFastStatus sam_grace_ingest_corpus(SamGraceCtx* ctx, const uint32_t* tokens,
     return KIMI_FAST_OK;
 }
 
+void sam_grace_set_session_only(SamGraceCtx* ctx, uint32_t session_only) {
+    if (ctx) ctx->session_only = session_only != 0u;
+}
+
+uint32_t sam_grace_wide_copy(const SamGraceCtx* ctx, const uint32_t* tail, uint32_t length,
+                             uint32_t* tokens, uint32_t capacity, uint32_t use_session) {
+    if (!ctx || !ctx->cfg.enable_bypass || !tokens || capacity < 16u) return 0u;
+    capacity = std::min(capacity, 63u);
+    SamQueryResult matched{};
+    uint32_t count = 0;
+    auto query = [&](const kimi::spec_boost::CompactSam& sam, float prior) {
+        sam.query(tail, length, prior, matched, tokens, capacity, &count);
+        if (matched.best_match_len < ctx->cfg.bypass_min_len ||
+            matched.branches[0].prob < ctx->cfg.bypass_min_conf) count = 0;
+    };
+    if (use_session) query(ctx->session, ctx->cfg.sam_prior_scale);
+    if (!count) query(ctx->corpus, ctx->cfg.sam_prior_scale * 0.95f);
+    return count;
+}
+
 KimiFastStatus sam_grace_query(const SamGraceCtx* ctx,
                                const uint32_t* suffix_tail,
                                uint32_t tail_len,
@@ -549,7 +575,7 @@ KimiFastStatus sam_grace_query(const SamGraceCtx* ctx,
     SamQueryResult sess_res{};
     ctx->session.query(suffix_tail, tail_len, prior, sess_res);
 
-    if (ctx->corpus.size() >= 2u) {
+    if (!ctx->session_only && ctx->corpus.size() >= 2u) {
         SamQueryResult corp_res{};
         ctx->corpus.query(suffix_tail, tail_len, prior * 0.95f, corp_res);
         if (corp_res.num_branches > 0u &&

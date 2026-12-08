@@ -22,7 +22,7 @@ extern "C" {
 // Constants & Error Codes
 // ============================================================================
 #define SCHED_MAX_SEQS            64u
-#define SCHED_MAX_BATCH_ROWS      64u     // B_MAX = 64 heterogeneous rows per step!
+#define SCHED_MAX_BATCH_ROWS      KIMI_MAX_VERIFY_ROWS     // B_MAX = 64 heterogeneous rows per step!
 #define SCHED_MAX_TREE_PER_SEQ    16u
 #define SCHED_PAGE_TOKENS         CTX_V6_PAGE_TOKENS  // 256 tokens/page
 #define SCHED_PAGE_SHIFT          CTX_V6_PAGE_SHIFT   // 8
@@ -346,6 +346,15 @@ SchedStatus sched_v7_commit_staged_batch(
     uint32_t num_commits, uint32_t insert_prefix_cache, const SchedStagedKv* kv,
     const float* logs, const __nv_bfloat16* histories, uint64_t stride, cudaStream_t stream);
 
+// Commit is atomic: every rejection, including SCHED_ERR_ADMISSION and
+// SCHED_ERR_OOM, leaves the batch's pending KDA slots intact so the caller can
+// retry with fewer accepted rows. A caller that drops the step instead must
+// call sched_v7_abandon_batch, which retires those slots behind the step epoch
+// on `stream` so the sequences can be planned again. It returns SCHED_ERR_STATE
+// without changes when an unlogged slice ran in place, because that root has
+// already advanced; release such sequences instead.
+SchedStatus sched_v7_abandon_batch(SchedEngine* eng, const BatchedStepDescriptor* batch, cudaStream_t stream);
+
 SchedStatus sched_v7_commit_batch_with_logs(
     SchedEngine* eng,
     const BatchedStepDescriptor* batch,
@@ -583,6 +592,8 @@ SchedStatus sched_v7_c1_finalize_step(
     uint32_t kda_sync_slot,
     cudaStream_t stream);
 
+// Narrow commit descriptor for steps of at most 16 rows. Its 256-byte layout is
+// part of the existing scheduler ABI and must not change.
 typedef struct SchedKdaLogSeq {
     uint32_t sid, in_slot, out_slot, row_mask;
 } SchedKdaLogSeq;
@@ -590,6 +601,21 @@ typedef struct SchedKdaLogBatch {
     SchedKdaLogSeq seqs[KIMI_MAX_DECODE_M];
 } SchedKdaLogBatch;
 
+// Wide commit descriptor for steps of 17..64 rows. Row bits index global batch rows.
+typedef struct SchedKdaLogSeqWide {
+    uint32_t sid, in_slot, out_slot, reserved;
+    uint64_t row_mask;
+} SchedKdaLogSeqWide;
+typedef struct SchedKdaLogBatchWide {
+    SchedKdaLogSeqWide seqs[KIMI_MAX_DECODE_M];
+} SchedKdaLogBatchWide;
+#ifdef __cplusplus
+static_assert(sizeof(SchedKdaLogBatch) == 256u, "SchedKdaLogBatch ABI must remain 256 bytes");
+static_assert(sizeof(SchedKdaLogBatchWide) == 384u, "SchedKdaLogBatchWide ABI is 384 bytes");
+#endif
+
+// Above 16 rows histories holds three [64, 2048] planes of raw Q/K/V.
+// A sequence with more than 16 rows must be linear. Logs are indexed by global row.
 SchedStatus sched_v7_launch_batched_kda_tree_log(
     SchedEngine* eng,
     const uint32_t* ids,
@@ -619,6 +645,12 @@ SchedStatus sched_v7_launch_batched_kda_tree_log(
 
 SchedStatus sched_v7_launch_batched_kda_commit_log(
     SchedEngine* eng, const SchedKdaLogBatch* batch, uint32_t n,
+    const float* logs, const __nv_bfloat16* histories, uint64_t layer_stride, cudaStream_t stream);
+
+// Commits logs written by a step of more than 16 rows. The histories use the
+// compact three-plane layout and each layer stride covers all 64 rows.
+SchedStatus sched_v7_launch_kda_commit_tree_logs_wide(
+    SchedEngine* eng, const SchedKdaLogBatchWide* batch, uint32_t n,
     const float* logs, const __nv_bfloat16* histories, uint64_t layer_stride, cudaStream_t stream);
 
 // Single-kernel Split-V=4 single-read Batched KDA + fused O-norm * sigmoid(g) + MXFP8 quant!

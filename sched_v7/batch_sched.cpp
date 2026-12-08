@@ -156,10 +156,12 @@ SchedAdaptivePlan sched_v7_adaptive_tree_budget(
         else if (alpha >= 0.50f)                   b_seq = 3u;
         else                                       b_seq = 2u;
     } else if (concurrency_C <= 8u) {
-        // C=5..8: lean speculation (B = 1..2/seq)
-        b_seq = (alpha >= 0.65f) ? 2u : 1u;
+        // At sufficient acceptance, reserve a root plus three drafts.
+        b_seq = (alpha >= 0.65f) ? 4u : 1u;
+    } else if (concurrency_C <= 16u && alpha >= 0.65f) {
+        b_seq = 3u;
     } else {
-        // C > 8: pure continuous batching (B = 1/seq -> max aggregate tok/s!)
+        // C > 16 or low acceptance: pure continuous batching (B = 1/seq -> max aggregate tok/s!)
         b_seq = 1u;
     }
 
@@ -188,6 +190,87 @@ struct CommitPlan {
     uint32_t reserved_offset;
     bool     promotes_kda;
 };
+
+// Host token storage must be reserved before a commit changes any device root.
+static bool reserve_tokens(kimi::sched::SequenceState& seq, size_t need) {
+    if (need <= seq.tokens.capacity()) return true;
+    try {
+        seq.tokens.reserve(std::max(need, 2u * seq.tokens.capacity()));
+        return true;
+    } catch (const std::bad_alloc&) {}
+    try {
+        seq.tokens.reserve(need);
+        return true;
+    } catch (const std::bad_alloc&) {
+        return false;
+    }
+}
+
+// Planning installs pending KDA slots that the forward pass may already have
+// written. A caller that gives up on a step after a rejected commit retires them
+// behind the step so the same sequences can be planned again.
+SchedStatus sched_v7_abandon_batch(SchedEngine* eng, const BatchedStepDescriptor* batch, cudaStream_t stream) {
+    if (!eng || !batch) return SCHED_ERR_INVALID_ARG;
+    // An unlogged in-place slice has already advanced its root, so it cannot be replanned.
+    for (uint32_t si = 0u; !batch->tree_log_decode && si < batch->num_seqs && si < SCHED_MAX_SEQS; ++si) {
+        const uint32_t sid = batch->seqs[si].seq_id;
+        if (sid >= eng->cfg.max_seqs) continue;
+        const auto& pending = eng->seqs[sid].pending_spec_kda_slots;
+        if (std::find(pending.begin(), pending.end(), eng->seqs[sid].kda_root_slot) != pending.end())
+            return SCHED_ERR_STATE;
+    }
+    const bool fenced = eng->record_epoch_event(batch->step_epoch, stream) == SCHED_OK;
+    if (!fenced && cudaStreamSynchronize(stream) != cudaSuccess) return SCHED_ERR_CUDA;
+    for (uint32_t si = 0u; si < batch->num_seqs && si < SCHED_MAX_SEQS; ++si) {
+        const uint32_t sid = batch->seqs[si].seq_id;
+        if (sid >= eng->cfg.max_seqs) continue;
+        auto& seq = eng->seqs[sid];
+        for (size_t i = 0; i < seq.pending_spec_kda_slots.size(); ++i) {
+            const uint32_t slot = seq.pending_spec_kda_slots[i];
+            if (slot == seq.kda_root_slot || slot >= eng->kda_pool.total_slots ||
+                i >= seq.pending_spec_kda_gens.size() ||
+                eng->kda_pool.generation[slot] != seq.pending_spec_kda_gens[i]) continue;
+            if (fenced) eng->kda_pool.release_safe(slot, batch->step_epoch, false);
+            else eng->kda_pool.release_immediate(slot, false);
+        }
+        seq.pending_spec_kda_slots.clear();
+        seq.pending_spec_kda_gens.clear();
+    }
+    return SCHED_OK;
+}
+
+extern "C++" {
+template <typename Batch>
+static void fill_log_commit(SchedEngine* eng, const SchedSeqCommitReq* commits, uint32_t num_commits,
+                            Batch& accepted) {
+    using Mask = decltype(accepted.seqs[0].row_mask);
+    for (uint32_t i = 0; i < num_commits; ++i) {
+        const auto& cm = commits[i];
+        auto& item = accepted.seqs[i];
+        item.sid = cm.seq_id;
+        item.in_slot = eng->seqs[cm.seq_id].kda_root_slot;
+        item.out_slot = cm.accepted_count ? cm.winning_kda_slot : item.in_slot;
+        for (uint32_t j = 0; j < cm.accepted_count; ++j)
+            item.row_mask |= Mask(1) << cm.accepted_rows[j];
+    }
+}
+}  // extern "C++"
+
+// Steps of at most 16 rows keep the original 256-byte descriptor and entry point.
+static SchedStatus launch_log_commit(SchedEngine* eng, const BatchedStepDescriptor* batch,
+                                     const SchedSeqCommitReq* commits, uint32_t num_commits,
+                                     const float* logs, const __nv_bfloat16* histories,
+                                     uint64_t stride, cudaStream_t stream) {
+    if (batch->num_rows > KIMI_MAX_DECODE_M) {
+        SchedKdaLogBatchWide accepted{};
+        fill_log_commit(eng, commits, num_commits, accepted);
+        return sched_v7_launch_kda_commit_tree_logs_wide(eng, &accepted, num_commits, logs, histories,
+                                                         stride, stream);
+    }
+    SchedKdaLogBatch accepted{};
+    fill_log_commit(eng, commits, num_commits, accepted);
+    return sched_v7_launch_batched_kda_commit_log(eng, &accepted, num_commits, logs, histories, stride, stream);
+}
 
 static SchedStatus write_accepted_rows(SchedEngine* eng, const BatchedStepDescriptor* batch,
                                        const SchedSeqCommitReq* commits, const std::vector<CommitPlan>& plans,
@@ -390,9 +473,9 @@ SchedStatus build_batch_impl(
 
     if (eng->cfg.tree_log_decode && active_prefill.empty() && seq_tree_nodes) {
         uint32_t rows = 0u;
-        for (auto sid : active_decode) rows += std::min(SCHED_MAX_TREE_PER_SEQ,
+        for (auto sid : active_decode) rows += std::min(SCHED_MAX_BATCH_ROWS,
             seq_tree_nodes[sid] ? seq_tree_nodes[sid] : plan.budget_per_seq);
-        out_batch->tree_log_decode = rows > C && rows <= KIMI_MAX_DECODE_M;
+        out_batch->tree_log_decode = rows > C && C <= KIMI_MAX_DECODE_M && rows <= eng->cfg.max_batch_rows;
     }
     uint32_t row_cursor = 0u;
     uint32_t seq_cursor = 0u;
@@ -406,7 +489,11 @@ SchedStatus build_batch_impl(
         uint32_t want_nodes = (seq_tree_nodes && seq_tree_nodes[sid] > 0u)
                                   ? seq_tree_nodes[sid]
                                   : plan.budget_per_seq;
-        want_nodes = std::min(want_nodes, SCHED_MAX_TREE_PER_SEQ);
+        // A null parent array explicitly describes a linear continuation. Branching
+        // trees retain the small mask and shared-memory traversal contract.
+        const bool linear = !seq_parents || !seq_parents[sid];
+        const uint32_t limit = out_batch->tree_log_decode && linear ? SCHED_MAX_BATCH_ROWS : SCHED_MAX_TREE_PER_SEQ;
+        want_nodes = std::min(want_nodes, limit);
         uint32_t rem_rows = eng->cfg.max_batch_rows - row_cursor;
         if (want_nodes > rem_rows) want_nodes = rem_rows;
         if (want_nodes == 0u) break;
@@ -420,6 +507,9 @@ SchedStatus build_batch_impl(
             (seq.kda_root_slot < eng->kda_pool.total_slots) &&
             (eng->kda_pool.refcount[seq.kda_root_slot] == 1u) &&
             (eng->kda_pool.in_prefix_cache[seq.kda_root_slot] == 0u);
+        // The forward pass advances an in-place root, so reserve host token storage
+        // now; a later commit failure could not restore the root.
+        if (can_inplace_kda && !reserve_tokens(seq, size_t(seq.committed_pos) + 1u)) can_inplace_kda = false;
 
         if (can_inplace_kda) {
             SchedStatus st = reserve_single_decode_page(eng, seq, stream);
@@ -472,8 +562,8 @@ SchedStatus build_batch_impl(
         }
 
         uint32_t r0 = row_cursor;
-        uint32_t node_depths[SCHED_MAX_TREE_PER_SEQ] = {};
-        uint32_t node_masks[SCHED_MAX_TREE_PER_SEQ]  = {};
+        uint32_t node_depths[SCHED_MAX_BATCH_ROWS] = {};
+        uint32_t node_masks[SCHED_MAX_BATCH_ROWS]  = {};
 
         for (uint32_t j = 0u; j < want_nodes; j++) {
             int32_t local_p = (seq_parents && seq_parents[sid]) ? seq_parents[sid][j] : (int32_t(j) - 1);
@@ -481,7 +571,8 @@ SchedStatus build_batch_impl(
             if (local_p >= int32_t(j)) local_p = int32_t(j) - 1;
 
             node_depths[j] = (local_p < 0) ? 0u : (node_depths[local_p] + 1u);
-            node_masks[j]  = (1u << j) | ((local_p < 0) ? 0u : node_masks[local_p]);
+            node_masks[j]  = want_nodes > SCHED_MAX_TREE_PER_SEQ ? 0u :
+                (1u << j) | ((local_p < 0) ? 0u : node_masks[local_p]);
 
             uint32_t tok = (seq_tokens && seq_tokens[sid])
                                ? seq_tokens[sid][j]
@@ -706,7 +797,7 @@ SchedStatus sched_v7_commit_staged_batch(
     if (batch->num_rows > eng->cfg.max_batch_rows || batch->num_seqs > eng->cfg.max_seqs) {
         return SCHED_ERR_INVALID_ARG;
     }
-    if (batch->tree_log_decode && (!logs || !histories || batch->num_rows > KIMI_MAX_DECODE_M ||
+    if (batch->tree_log_decode && (!logs || !histories || batch->num_rows > SCHED_MAX_BATCH_ROWS ||
                                    num_commits > KIMI_MAX_DECODE_M))
         return SCHED_ERR_INVALID_ARG;
     if (kv && (!eng->cfg.allocate_gpu_slabs || kv->row_stride < batch->num_rows)) return SCHED_ERR_INVALID_ARG;
@@ -870,6 +961,12 @@ SchedStatus sched_v7_commit_staged_batch(
         pl.promotes_kda = true;
     }
 
+    for (uint32_t ci = 0u; ci < num_commits; ci++) {
+        auto& seq = eng->seqs[commits[ci].seq_id];
+        if (!batch->seqs[plans[ci].slice_idx].is_prefill &&
+            !reserve_tokens(seq, size_t(seq.committed_pos) + commits[ci].accepted_count)) return SCHED_ERR_OOM;
+    }
+
     // Reserve ALL required new KV pages upfront across ALL sequences in this batch!
     std::vector<uint32_t> reserved_pages;
     if (total_new_kv_pages > 0u) {
@@ -917,18 +1014,7 @@ SchedStatus sched_v7_commit_staged_batch(
             if (status != SCHED_OK) return rollback_writes(status);
         }
         if (batch->tree_log_decode) {
-            SchedKdaLogBatch accepted{};
-            for (uint32_t i = 0; i < num_commits; ++i) {
-                const auto& cm = commits[i];
-                auto& item = accepted.seqs[i];
-                item.sid = cm.seq_id;
-                item.in_slot = eng->seqs[cm.seq_id].kda_root_slot;
-                item.out_slot = cm.accepted_count ? cm.winning_kda_slot : item.in_slot;
-                for (uint32_t j = 0; j < cm.accepted_count; ++j)
-                    item.row_mask |= 1u << cm.accepted_rows[j];
-            }
-            auto status = sched_v7_launch_batched_kda_commit_log(eng, &accepted, num_commits,
-                                                                  logs, histories, stride, stream);
+            auto status = launch_log_commit(eng, batch, commits, num_commits, logs, histories, stride, stream);
             if (status != SCHED_OK) return rollback_writes(status);
         } else {
             uint32_t swap_seqs[SCHED_MAX_SEQS], swap_slots[SCHED_MAX_SEQS], count = 0u;
@@ -1035,6 +1121,7 @@ SchedStatus sched_v7_fast_c1_commit(
     }
 
     uint32_t end_pos    = seq.committed_pos + count;
+    if (!is_prefill && !reserve_tokens(seq, end_pos)) return SCHED_ERR_OOM;
     uint32_t need_pages = (end_pos + SCHED_PAGE_TOKENS - 1u) >> SCHED_PAGE_SHIFT;
     if (need_pages > eng->cfg.max_seq_pages) return SCHED_ERR_ADMISSION;
     uint32_t cur_pages  = static_cast<uint32_t>(seq.kv_pages.size());
@@ -1144,6 +1231,8 @@ SchedStatus sched_v7_c1_prepare_step(
 
     uint32_t need_pages = (target_end_pos + SCHED_PAGE_TOKENS - 1u) >> SCHED_PAGE_SHIFT;
     if (need_pages > eng->cfg.max_seq_pages) return SCHED_ERR_ADMISSION;
+    // Finalize appends after the GPU step. Reserve the host tokens before it runs.
+    if (!is_prefill && !reserve_tokens(seq, target_end_pos)) return SCHED_ERR_OOM;
     uint32_t cur_pages    = static_cast<uint32_t>(seq.kv_pages.size());
     uint32_t new_kv_pages = (need_pages > cur_pages) ? (need_pages - cur_pages) : 0u;
 
@@ -1227,6 +1316,7 @@ SchedStatus sched_v7_c1_finalize_step(
     }
 
     uint32_t end_pos    = seq.committed_pos + count;
+    if (!is_prefill && !reserve_tokens(seq, end_pos)) return SCHED_ERR_OOM;
     uint32_t need_pages = (end_pos + SCHED_PAGE_TOKENS - 1u) >> SCHED_PAGE_SHIFT;
     if (need_pages > seq.kv_pages.size()) return SCHED_ERR_STATE;
 

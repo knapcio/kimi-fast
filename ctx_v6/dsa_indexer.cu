@@ -1374,7 +1374,8 @@ void dsa_strided_batched_score_kernel(
     if (tid == 0u) {
         sm_desc = load_dsa_seq_desc<Batched>(seq_descs, row_seq_map, num_seqs, row, single_desc);
         sm_st_blks = dsa_seq_staged_blks(sm_desc);
-        uint32_t r_in = (row >= sm_desc.row_start) ? (row - sm_desc.row_start) : 0u;
+        const uint32_t global_row = row + (Batched ? single_desc.row_start : 0u);
+        uint32_t r_in = global_row >= sm_desc.row_start ? global_row - sm_desc.row_start : 0u;
         sm_r_in_seq = r_in;
         sm_mask = (sm_desc.d_ancestor_mask != nullptr && r_in < sm_desc.row_count)
             ? sm_desc.d_ancestor_mask[r_in]
@@ -1996,8 +1997,9 @@ void dsa_strided_allfit_sort_kernel(
 
     if (tid == 0u) {
         sm_desc = load_dsa_seq_desc<Batched>(seq_descs, row_seq_map, num_seqs, row, single_desc);
-        bool ok = (sm_desc.need_dsa != 0u) && (row >= sm_desc.row_start) &&
-                  ((row - sm_desc.row_start) < sm_desc.row_count);
+        const uint32_t global_row = row + (Batched ? single_desc.row_start : 0u);
+        bool ok = sm_desc.need_dsa && global_row >= sm_desc.row_start &&
+                  global_row - sm_desc.row_start < sm_desc.row_count;
         sm_active = ok ? 1u : 0u;
         uint32_t blks = sm_desc.num_owned_pages + dsa_seq_staged_blks(sm_desc);
         uint32_t cap_blks = max_keys_cap >> CTX_V6_PAGE_SHIFT;
@@ -2758,14 +2760,26 @@ KimiFastStatus ctx_v6_dsa_select_topk_strided_batched(
     uint32_t* d_out_counts,
     cudaStream_t stream)
 {
-    CtxV6BatchDsaSeqDesc dummy{};
-    return launch_dsa_strided_pipeline<true>(
-        d_dsa_layer_base, dsa_page_stride_elems, max_local_pages,
-        d_seq_descs, d_row_seq_map, num_seqs, dummy, total_rows, max_blks,
-        d_q_idx, d_head_w_bf16, d_head_w_f32, keep_k,
-        d_scr_scores, d_scr_pos, d_scr_slots, max_keys_cap,
-        d_scr_hist, d_scr_meta,
-        d_out_slots, d_out_pos, d_out_scores, d_out_counts, stream);
+    if (!total_rows || !d_q_idx || !d_row_seq_map ||
+        !d_out_slots || !d_out_pos || !d_out_scores || !d_out_counts) return KIMI_FAST_ERR_INVALID_ARG;
+    // Keep absolute positions in descriptors. Each wave reuses the same score,
+    // histogram and radix buffers while writing its own compact result rows.
+    for (uint32_t off = 0; off < total_rows; off += CTX_V6_MAX_TREE_M) {
+        const uint32_t rows = std::min(total_rows - off, CTX_V6_MAX_TREE_M);
+        CtxV6BatchDsaSeqDesc wave{};
+        wave.row_start = off;
+        const size_t out = size_t(off) * keep_k;
+        auto status = launch_dsa_strided_pipeline<true>(
+            d_dsa_layer_base, dsa_page_stride_elems, max_local_pages,
+            d_seq_descs, d_row_seq_map + off, num_seqs, wave, rows, max_blks,
+            d_q_idx + size_t(off) * CTX_V6_DSA_HEADS * CTX_V6_DSA_DIM,
+            d_head_w_bf16 ? d_head_w_bf16 + off * CTX_V6_DSA_HEADS : nullptr,
+            d_head_w_f32 ? d_head_w_f32 + off * CTX_V6_DSA_HEADS : nullptr, keep_k,
+            d_scr_scores, d_scr_pos, d_scr_slots, max_keys_cap, d_scr_hist, d_scr_meta,
+            d_out_slots + out, d_out_pos + out, d_out_scores + out, d_out_counts + off, stream);
+        if (status != KIMI_FAST_OK) return status;
+    }
+    return KIMI_FAST_OK;
 }
 
 }  // extern "C"
