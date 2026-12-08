@@ -399,7 +399,7 @@ struct PendingEpochEvent {
 struct ExecutionArena {
     SchedRowDesc* d_rows = nullptr;          // [max_batch_rows]
     uint32_t*     d_seq_kda_roots = nullptr; // [max_seqs] device indirection table for 0-byte swap!
-    uint32_t*     d_tree_head_arrivals = nullptr; // [layer, seq_id, head], four value-slice CTAs per head
+    uint32_t*     d_tree_head_arrivals = nullptr; // [layer, seq_id, head], three value-slice CTAs per head
     uint32_t*     d_swap_seqs = nullptr;     // [max_seqs]
     uint32_t*     d_swap_slots = nullptr;    // [max_seqs]
     uint32_t*     d_kv_src_rows = nullptr;   // [max_batch_rows]

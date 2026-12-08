@@ -255,3 +255,5 @@ __device__ __forceinline__ void tree_forward(
 
 }
 }  // namespace kimi::kda_detail
+
+#include "kimi_kda_tree_dfs.cuh"

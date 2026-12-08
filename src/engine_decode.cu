@@ -633,9 +633,11 @@ KimiFastStatus KimiEngine::run_profiled_pass(uint32_t active_m, bool inplace_kda
     prof.pool.reserve(2048);
     prof.spans.reserve(1600);
     prof.side_spans.reserve(128);
+    (void)attn_res_take_launch_error();  // drop errors latched before this pass
     record_pass(stream_main, max_m, max_groups, inplace_kda, tree_mla, true, &prof, with_greedy_argmax);
+    const cudaError_t ares_err = attn_res_take_launch_error();
     cudaError_t serr = cudaStreamSynchronize(stream_main);
-    if (serr != cudaSuccess) {
+    if (serr != cudaSuccess || ares_err != cudaSuccess) {
         for (auto e : prof.pool) cudaEventDestroy(e);
         return KIMI_FAST_ERR_CUDA;
     }
@@ -646,8 +648,11 @@ KimiFastStatus KimiEngine::run_profiled_pass(uint32_t active_m, bool inplace_kda
 bool KimiEngine::capture_one(cudaGraph_t& g, cudaGraphExec_t& ge, uint32_t max_m, uint32_t max_groups,
                              bool inplace_kda, bool tree_mla, bool with_head, bool with_greedy_argmax) {
     if (cudaStreamBeginCapture(stream_main, cudaStreamCaptureModeRelaxed) != cudaSuccess) return false;
+    (void)attn_res_take_launch_error();  // drop errors latched before this capture
     record_pass(stream_main, max_m, max_groups, inplace_kda, tree_mla, with_head, nullptr, with_greedy_argmax);
-    if (cudaStreamEndCapture(stream_main, &g) != cudaSuccess) {
+    // record_pass cannot return launch errors; a graph missing an AttnRes norm must not be kept.
+    const bool ares_ok = attn_res_take_launch_error() == cudaSuccess;
+    if (cudaStreamEndCapture(stream_main, &g) != cudaSuccess || !ares_ok) {
         if (g) { cudaGraphDestroy(g); g = nullptr; }
         return false;
     }

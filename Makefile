@@ -65,7 +65,7 @@ REQUIRE_TAIL_PAGES ?= 0
 CHECK_FLAGS        ?=
 SPEEDBENCH_DIR     ?= ../speedbench
 
-all: build/libkimi_fast.so build/bench_layer1 build/test_gumbel_golden
+all: build/libkimi_fast.so build/bench_layer1 build/test_gumbel_golden build/test_kda_ares_parity
 
 build:
 	mkdir -p build
@@ -88,7 +88,7 @@ $(COMM_LIB): sched_v7/sched_page.h comm_v5/kimi_comm_v5.h comm_v5/comm_ptx_v5.cu
 $(PACK_LIB): pack_v6/kimi_pack_v6.h pack_v6/kimi_packer_v6.cpp pack_v6/kimi_fast_load_v6.cpp
 	$(MAKE) -C pack_v6 CUDA_HOME="$(CUDA_HOME)" NVCC="$(NVCC)" CUDA_INC="$(CUDA_INC)" CUDA_LIB="$(CUDA_LIB)" libkimi_pack_v6.a
 
-$(SCHED_LIB): include/kimi_ptx.cuh include/kimi_fast.h include/kimi_kda_tree.cuh include/kimi_kernels.cuh sched_v7/sched_page.h sched_v7/sched_v7.h sched_v7/sched_internal.h sched_v7/seq_pool.cpp sched_v7/prefix_cache.cpp sched_v7/batch_sched.cpp sched_v7/batched_kda_swap.cu
+$(SCHED_LIB): include/kimi_ptx.cuh include/kimi_fast.h include/kimi_kda_tree.cuh include/kimi_kda_tree_dfs.cuh include/kimi_kernels.cuh sched_v7/sched_page.h sched_v7/sched_v7.h sched_v7/sched_internal.h sched_v7/seq_pool.cpp sched_v7/prefix_cache.cpp sched_v7/batch_sched.cpp sched_v7/batched_kda_swap.cu
 	$(MAKE) -C sched_v7 CUDA_HOME="$(CUDA_HOME)" NVCC="$(NVCC)" CUDA_INC="$(CUDA_INC)" CUDA_LIB="$(CUDA_LIB)" libkimi_sched_v7.a
 
 $(NVME_CACHE_LIB): nvme_cache_v8/kimi_nvme_cache.h nvme_cache_v8/nvme_cache.cpp
@@ -99,7 +99,7 @@ $(PREFILL_V7_LIB): $(wildcard prefill_v7/*.cu prefill_v7/*.h prefill_v7/*.cuh) i
 	$(MAKE) -C prefill_v7 CUDA_HOME="$(CUDA_HOME)" NVCC="$(NVCC)" build/libkimi_prefill_v7.a
 endif
 
-src/kernels_kda_mla.o: include/kimi_kda_tree.cuh
+src/kernels_kda_mla.o: include/kimi_kda_tree.cuh include/kimi_kda_tree_dfs.cuh
 
 src/%.o: src/%.cu sched_v7/sched_page.h src/engine_state.h src/kimi_prefill_v7_bridge.h include/kimi_fast.h include/kimi_fast_batch.h include/kimi_ptx.cuh include/kimi_kernels.cuh include/kimi_loader.h include/kimi_comm_v5_ext.h include/kimi_pack_bridge.h dspark_tree/kimi_dspark_tree.h spec_boost_v7/kimi_spec_boost_v7.h comm_v5/kimi_comm_v5.h comm_v5/comm_ptx_v5.cuh comm_v5/comm_decode_v5.cuh comm_v5/comm_prefill_v5.cuh sched_v7/sched_v7.h nvme_cache_v8/kimi_nvme_cache.h $(wildcard prefill_v7/*.cuh)
 	$(NVCC) $(NVCCFLAGS) -c $< -o $@
@@ -125,6 +125,9 @@ build/test_v8_batch: bench/test_v8_batch.cu $(LIB_OBJS) $(ALL_LIBS) | build
 build/test_gumbel_golden: bench/test_gumbel_golden.cu src/kernels_extra_dspark.o | build
 	$(NVCC) $(NVCCFLAGS) bench/test_gumbel_golden.cu src/kernels_extra_dspark.o $(LDFLAGS) -o $@
 
+build/test_kda_ares_parity: bench/test_kda_ares_parity.cu src/kernels_kda_mla.o src/kernels_attnres_router.o | build
+	$(NVCC) $(NVCCFLAGS) bench/test_kda_ares_parity.cu src/kernels_kda_mla.o src/kernels_attnres_router.o $(LDFLAGS) -o $@
+
 bench: build/bench_layer1
 	./build/bench_layer1
 
@@ -138,7 +141,7 @@ CHECK_CMD = python3 scripts/check_invariants.py \
 	$(if $(KIMI_NO_DRAFT_URL),--no-draft-url "$(KIMI_NO_DRAFT_URL)",) \
 	$(CHECK_FLAGS)
 
-test-unit-build: build/test_gumbel_golden
+test-unit-build: build/test_gumbel_golden build/test_kda_ares_parity
 	$(MAKE) -C comm_v5 CUDA_HOME="$(CUDA_HOME)" check-c17
 	$(MAKE) -C spec_boost_v7 CUDA_HOME="$(CUDA_HOME)" NVCC="$(NVCC)" test_spec_boost_v7
 	$(MAKE) -C sched_v7 CUDA_HOME="$(CUDA_HOME)" NVCC="$(NVCC)" CUDA_INC="$(CUDA_INC)" CUDA_LIB="$(CUDA_LIB)" test_sched_v7
@@ -168,6 +171,7 @@ test-unit: test-unit-build
 		fi; \
 	}; \
 	run_step "build/test_gumbel_golden" ./build/test_gumbel_golden; \
+	run_step "build/test_kda_ares_parity" ./build/test_kda_ares_parity; \
 	run_step "spec_boost_v7/test_spec_boost_v7" env KIMI_DSPARK_DIR="$(DRAFT_DIR)" ./spec_boost_v7/test_spec_boost_v7; \
 	run_step "sched_v7/test_sched_v7" ./sched_v7/test_sched_v7 $(if $(filter 1,$(REQUIRE_TAIL_PAGES)),--require-tail-pages,); \
 	run_step "nvme_cache_v8/test_nvme_cache" ./nvme_cache_v8/test_nvme_cache; \

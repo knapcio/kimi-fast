@@ -2,6 +2,8 @@
 // and Fused BF16 Router GEMV + Sigmoid + Bias + Top-16 + Unit-Sum.
 #include "kimi_kernels.cuh"
 #include "kimi_ptx.cuh"
+#include <cooperative_groups.h>
+#include <cuda.h>
 #include <math.h>
 
 namespace kimi {
@@ -324,7 +326,310 @@ void kimi_attn_res_norm_kernel(
     }
 }
 
-void launch_attn_res_norm(
+// ============================================================================
+// 1b. Cluster AttnRes for decode / batch rows (Wave K-2a)
+//
+// The 448-thread reference CTA for one row is spread over a 7-CTA thread-block cluster
+// (7 x 64 threads = the same 14 warps). CTA rank c runs reference threads 64c..64c+63 with the
+// same element mapping, FMA chains and warp butterflies; the 14 per-warp partials are exchanged
+// through distributed shared memory and combined in the reference lane order, so outputs are
+// bit-identical while M = 6 decode occupies 42 SMs instead of 6. Candidates are loaded once
+// into registers (the reference kernel re-reads them for the mix pass).
+// Auto selection is capped at 6 launched rows: 6 x 7 = 42 CTAs is one wave on the 48-SM GB10.
+// At M = 16 the 112-CTA grid needs 3 waves and measured 11.20 us vs 6.59 us for the legacy
+// kernel, so M >= 7 keeps the 448-thread kernel.
+// ============================================================================
+static constexpr uint32_t AR_CL_CTAS     = 7u;
+static constexpr uint32_t AR_CL_THREADS  = AR_THREADS / AR_CL_CTAS;  // 64
+static constexpr uint32_t AR_CL_WARPS    = AR_CL_THREADS / 32u;      // 2
+static constexpr uint32_t AR_CL_MAX_ROWS = 6u;                       // 42 CTAs, one wave on 48 SMs
+static_assert(AR_CL_CTAS * AR_CL_THREADS == AR_THREADS && AR_CL_CTAS * AR_CL_WARPS == AR_WARPS,
+              "cluster must cover exactly the 14 reference warps");
+
+__device__ __forceinline__ void ar_unpack8(const uint4& v, float (&x)[8]) {
+    const __nv_bfloat162* b = reinterpret_cast<const __nv_bfloat162*>(&v);
+    x[0] = __bfloat162float(b[0].x); x[1] = __bfloat162float(b[0].y);
+    x[2] = __bfloat162float(b[1].x); x[3] = __bfloat162float(b[1].y);
+    x[4] = __bfloat162float(b[2].x); x[5] = __bfloat162float(b[2].y);
+    x[6] = __bfloat162float(b[3].x); x[7] = __bfloat162float(b[3].y);
+}
+
+__device__ __forceinline__ void ar_gp8(const __nv_bfloat16* res_norm, const __nv_bfloat16* res_proj,
+                                       uint32_t idx, float (&g)[8]) {
+    float a[8], b[8];
+    ar_unpack8(*reinterpret_cast<const uint4*>(res_norm + idx), a);
+    ar_unpack8(*reinterpret_cast<const uint4*>(res_proj + idx), b);
+#pragma unroll
+    for (uint32_t j = 0u; j < 8u; j++) g[j] = a[j] * b[j];
+}
+
+// Per-thread partials of one candidate: identical expression trees to kimi_attn_res_norm_kernel.
+__device__ __forceinline__ void ar_score_partials(const float (&x)[8], const float (&y)[8],
+                                                  const float (&glo)[8], const float (&ghi)[8],
+                                                  float& sq, float& dot) {
+    sq  = fmaf(x[0], x[0], fmaf(x[1], x[1], fmaf(x[2], x[2], fmaf(x[3], x[3],
+          fmaf(x[4], x[4], fmaf(x[5], x[5], fmaf(x[6], x[6], x[7] * x[7])))))));
+    dot = fmaf(x[0], glo[0], fmaf(x[1], glo[1], fmaf(x[2], glo[2], fmaf(x[3], glo[3],
+          fmaf(x[4], glo[4], fmaf(x[5], glo[5], fmaf(x[6], glo[6], x[7] * glo[7])))))));
+    sq  = fmaf(y[0], y[0], fmaf(y[1], y[1], fmaf(y[2], y[2], fmaf(y[3], y[3],
+          fmaf(y[4], y[4], fmaf(y[5], y[5], fmaf(y[6], y[6], fmaf(y[7], y[7], sq))))))));
+    dot = fmaf(y[0], ghi[0], fmaf(y[1], ghi[1], fmaf(y[2], ghi[2], fmaf(y[3], ghi[3],
+          fmaf(y[4], ghi[4], fmaf(y[5], ghi[5], fmaf(y[6], ghi[6], fmaf(y[7], ghi[7], dot))))))));
+}
+
+__device__ __forceinline__ void ar_store_quant(const float (&yl)[8], const float (&yh)[8],
+                                               __nv_bfloat16* dst, uint8_t* dst_q, uint8_t* dst_s,
+                                               uint32_t idx0, uint32_t idx1, uint32_t lane) {
+    *reinterpret_cast<uint4*>(dst + idx0) = make_uint4(
+        f32x2_to_bf16x2(yl[0], yl[1]), f32x2_to_bf16x2(yl[2], yl[3]),
+        f32x2_to_bf16x2(yl[4], yl[5]), f32x2_to_bf16x2(yl[6], yl[7]));
+    *reinterpret_cast<uint4*>(dst + idx1) = make_uint4(
+        f32x2_to_bf16x2(yh[0], yh[1]), f32x2_to_bf16x2(yh[2], yh[3]),
+        f32x2_to_bf16x2(yh[4], yh[5]), f32x2_to_bf16x2(yh[6], yh[7]));
+    if (!dst_q) return;
+    float amax0 = fmaxf(fmaxf(fmaxf(fabsf(yl[0]), fabsf(yl[1])), fmaxf(fabsf(yl[2]), fabsf(yl[3]))),
+                        fmaxf(fmaxf(fabsf(yl[4]), fabsf(yl[5])), fmaxf(fabsf(yl[6]), fabsf(yl[7]))));
+    float amax1 = fmaxf(fmaxf(fmaxf(fabsf(yh[0]), fabsf(yh[1])), fmaxf(fabsf(yh[2]), fabsf(yh[3]))),
+                        fmaxf(fmaxf(fabsf(yh[4]), fabsf(yh[5])), fmaxf(fabsf(yh[6]), fabsf(yh[7]))));
+    amax0 = fmaxf(amax0, __shfl_xor_sync(0xFFFFFFFFu, amax0, 2, 4));
+    amax0 = fmaxf(amax0, __shfl_xor_sync(0xFFFFFFFFu, amax0, 1, 4));
+    amax1 = fmaxf(amax1, __shfl_xor_sync(0xFFFFFFFFu, amax1, 2, 4));
+    amax1 = fmaxf(amax1, __shfl_xor_sync(0xFFFFFFFFu, amax1, 1, 4));
+    const uint32_t sb0 = act_scale_ue8m0(amax0);
+    const uint32_t sb1 = act_scale_ue8m0(amax1);
+    const float inv0 = __uint_as_float((254u - sb0) << 23);
+    const float inv1 = __uint_as_float((254u - sb1) << 23);
+    *reinterpret_cast<uint2*>(dst_q + idx0) = make_uint2(
+        pack_e4m3x4(yl[0], yl[1], yl[2], yl[3], inv0), pack_e4m3x4(yl[4], yl[5], yl[6], yl[7], inv0));
+    *reinterpret_cast<uint2*>(dst_q + idx1) = make_uint2(
+        pack_e4m3x4(yh[0], yh[1], yh[2], yh[3], inv1), pack_e4m3x4(yh[4], yh[5], yh[6], yh[7], inv1));
+    if ((lane & 3u) == 0u) {
+        dst_s[idx0 >> 5u] = static_cast<uint8_t>(sb0);
+        dst_s[idx1 >> 5u] = static_cast<uint8_t>(sb1);
+    }
+}
+
+__global__ __launch_bounds__(AR_CL_THREADS)
+void kimi_attn_res_norm_cluster_kernel(
+    AttnResPtrs ptrs,
+    const __nv_bfloat16* __restrict__ res_norm,
+    const __nv_bfloat16* __restrict__ res_proj,
+    const __nv_bfloat16* __restrict__ out_norm,
+    __nv_bfloat16* __restrict__ out_bf16,
+    uint8_t* __restrict__ out_fp8,
+    uint8_t* __restrict__ out_fp8_scales,
+    const KimiStepState* __restrict__ d_state,
+    uint32_t explicit_m)
+{
+    namespace cg = cooperative_groups;
+    const uint32_t m = d_state ? d_state->active_rows : explicit_m;
+    if (blockIdx.y >= m) return;  // uniform across the cluster (same blockIdx.y)
+    cg::cluster_group cluster = cg::this_cluster();
+    const uint32_t n = ptrs.num_cands;
+    const uint32_t tid = threadIdx.x, lw = tid >> 5u, lane = tid & 31u;
+    const uint32_t vt = cluster.block_rank() * AR_CL_THREADS + tid;  // reference thread id
+    const uint32_t idx0 = vt * 8u;
+    const uint32_t idx1 = (AR_THREADS + vt) * 8u;
+
+    __shared__ float sm_sq[KIMI_MAX_BANK + 1][AR_CL_WARPS];
+    __shared__ float sm_dot[KIMI_MAX_BANK + 1][AR_CL_WARPS];
+    __shared__ float sm_osq[AR_CL_WARPS];
+    __shared__ float sm_probs[KIMI_MAX_BANK + 1];
+    __shared__ float sm_inv;
+
+    float glo[8] = {}, ghi[8] = {}, onlo[8], onhi[8];
+    if (n > 1u) {
+        ar_gp8(res_norm, res_proj, idx0, glo);
+        ar_gp8(res_norm, res_proj, idx1, ghi);
+    }
+    ar_unpack8(*reinterpret_cast<const uint4*>(out_norm + idx0), onlo);
+    ar_unpack8(*reinterpret_cast<const uint4*>(out_norm + idx1), onhi);
+
+    for (uint32_t row = blockIdx.y; row < m; row += gridDim.y) {
+        uint4 va[KIMI_MAX_BANK + 1], vb[KIMI_MAX_BANK + 1];
+#pragma unroll
+        for (uint32_t d = 0u; d <= KIMI_MAX_BANK; d++) {
+            if (d < n) {
+                const __nv_bfloat16* src = ptrs.cands[d] + uint64_t(row) * KIMI_HIDDEN;
+                va[d] = *reinterpret_cast<const uint4*>(src + idx0);
+                vb[d] = *reinterpret_cast<const uint4*>(src + idx1);
+            }
+        }
+
+        float mlo[8], mhi[8];
+        if (n <= 1u) {
+            ar_unpack8(va[0], mlo);
+            ar_unpack8(vb[0], mhi);
+        } else {
+#pragma unroll
+            for (uint32_t d = 0u; d <= KIMI_MAX_BANK; d++) {
+                if (d < n) {
+                    float x[8], y[8], sq, dot;
+                    ar_unpack8(va[d], x);
+                    ar_unpack8(vb[d], y);
+                    ar_score_partials(x, y, glo, ghi, sq, dot);
+                    sq  = warp_sum_f32(sq);
+                    dot = warp_sum_f32(dot);
+                    if (lane == 0u) {
+                        sm_sq[d][lw]  = sq;
+                        sm_dot[d][lw] = dot;
+                    }
+                }
+            }
+            cluster.sync();
+
+            // Reference warp w lives in cluster rank w / 2, local warp w % 2.
+            for (uint32_t d = lw; d < n; d += AR_CL_WARPS) {
+                float wsq = 0.0f, wdot = 0.0f;
+                if (lane < AR_WARPS) {
+                    wsq  = cluster.map_shared_rank(&sm_sq[d][0], lane >> 1u)[lane & 1u];
+                    wdot = cluster.map_shared_rank(&sm_dot[d][0], lane >> 1u)[lane & 1u];
+                }
+                wsq  = warp_sum_f32(wsq);
+                wdot = warp_sum_f32(wdot);
+                if (lane == 0u) {
+                    float inv_rms = rsqrtf(wsq * (1.0f / float(KIMI_HIDDEN)) + KIMI_RMS_EPS);
+                    sm_probs[d] = wdot * inv_rms;
+                }
+            }
+            __syncthreads();
+
+            if (tid == 0u) {
+                float mx = sm_probs[0];
+                for (uint32_t d = 1u; d < n; d++) mx = fmaxf(mx, sm_probs[d]);
+                float denom = 0.0f;
+                for (uint32_t d = 0u; d < n; d++) {
+                    float e = expf(sm_probs[d] - mx);
+                    sm_probs[d] = e;
+                    denom += e;
+                }
+                float inv_d = 1.0f / denom;
+                for (uint32_t d = 0u; d < n; d++) sm_probs[d] *= inv_d;
+            }
+            __syncthreads();
+
+#pragma unroll
+            for (uint32_t j = 0u; j < 8u; j++) { mlo[j] = 0.0f; mhi[j] = 0.0f; }
+#pragma unroll
+            for (uint32_t d = 0u; d <= KIMI_MAX_BANK; d++) {
+                if (d < n) {
+                    const float p = sm_probs[d];
+                    float x[8], y[8];
+                    ar_unpack8(va[d], x);
+                    ar_unpack8(vb[d], y);
+#pragma unroll
+                    for (uint32_t j = 0u; j < 8u; j++) {
+                        mlo[j] = fmaf(p, x[j], mlo[j]);
+                        mhi[j] = fmaf(p, y[j], mhi[j]);
+                    }
+                }
+            }
+        }
+
+        // Fused out_norm: RMSNorm(mix, out_norm, eps)
+        float out_sq = fmaf(mlo[0], mlo[0], fmaf(mlo[1], mlo[1], fmaf(mlo[2], mlo[2], fmaf(mlo[3], mlo[3],
+                       fmaf(mlo[4], mlo[4], fmaf(mlo[5], mlo[5], fmaf(mlo[6], mlo[6], mlo[7] * mlo[7])))))));
+        out_sq = fmaf(mhi[0], mhi[0], fmaf(mhi[1], mhi[1], fmaf(mhi[2], mhi[2], fmaf(mhi[3], mhi[3],
+                 fmaf(mhi[4], mhi[4], fmaf(mhi[5], mhi[5], fmaf(mhi[6], mhi[6], fmaf(mhi[7], mhi[7], out_sq))))))));
+        out_sq = warp_sum_f32(out_sq);
+        if (lane == 0u) sm_osq[lw] = out_sq;
+        cluster.sync();
+        if (lw == 0u) {
+            float t = (lane < AR_WARPS) ? cluster.map_shared_rank(&sm_osq[0], lane >> 1u)[lane & 1u] : 0.0f;
+            t = warp_sum_f32(t);
+            if (lane == 0u) sm_inv = rsqrtf(t * (1.0f / float(KIMI_HIDDEN)) + KIMI_RMS_EPS);
+        }
+        cluster.sync();  // publishes sm_inv and retires every remote read of this row
+        const float inv_rms = sm_inv;
+
+        float yl[8], yh[8];
+#pragma unroll
+        for (uint32_t j = 0u; j < 8u; j++) {
+            yl[j] = mlo[j] * inv_rms * onlo[j];
+            yh[j] = mhi[j] * inv_rms * onhi[j];
+        }
+        ar_store_quant(yl, yh, out_bf16 + uint64_t(row) * KIMI_HIDDEN,
+                       out_fp8 ? (out_fp8 + uint64_t(row) * KIMI_HIDDEN) : nullptr,
+                       out_fp8_scales ? (out_fp8_scales + uint64_t(row) * (KIMI_HIDDEN / 32u)) : nullptr,
+                       idx0, idx1, lane);
+    }
+}
+
+static cudaLaunchAttribute ar_cluster_attr() {
+    cudaLaunchAttribute attr{};
+    attr.id = cudaLaunchAttributeClusterDimension;
+    attr.val.clusterDim.x = AR_CL_CTAS;
+    attr.val.clusterDim.y = 1u;
+    attr.val.clusterDim.z = 1u;
+    return attr;
+}
+
+static cudaLaunchConfig_t ar_cluster_config(uint32_t rows, cudaStream_t stream, cudaLaunchAttribute& attr) {
+    cudaLaunchConfig_t cfg{};
+    cfg.gridDim = dim3(AR_CL_CTAS, rows, 1u);
+    cfg.blockDim = dim3(AR_CL_THREADS, 1u, 1u);
+    cfg.stream = stream;
+    cfg.attrs = &attr;
+    cfg.numAttrs = 1u;
+    return cfg;
+}
+
+static bool ar_cluster_rejected(cudaError_t err) {
+    return err == cudaErrorInvalidClusterSize || err == cudaErrorNotSupported ||
+           err == cudaErrorInvalidConfiguration || err == cudaErrorLaunchOutOfResources;
+}
+
+static cudaError_t ar_cluster_supported(const cudaLaunchConfig_t& cfg, bool& supported) {
+    const cudaError_t pending = cudaPeekAtLastError();
+    if (pending != cudaSuccess) return pending;
+    // CUDA assigns a new ID even when a destroyed context's handle is reused.
+    struct Cache {
+        unsigned long long context;
+        cudaStream_t stream;
+        unsigned rows;
+        bool supported;
+    };
+    static thread_local Cache last{};
+    unsigned long long context = 0;
+    const bool have_context = cuCtxGetId(nullptr, &context) == CUDA_SUCCESS;
+    if (have_context && last.rows == cfg.gridDim.y && last.context == context && last.stream == cfg.stream) {
+        supported = last.supported;
+        return cudaSuccess;
+    }
+    int active = 0;
+    cudaError_t err = cudaOccupancyMaxActiveClusters(&active, kimi_attn_res_norm_cluster_kernel, &cfg);
+    if (err != cudaSuccess) {
+        if (!ar_cluster_rejected(err) && err != cudaErrorInvalidValue) return err;
+        (void)cudaGetLastError();
+        active = 0;
+    }
+    supported = active > 0;
+    if (have_context) last = {context, cfg.stream, cfg.gridDim.y, supported};
+    return cudaSuccess;
+}
+
+// First launch error on this host thread since the last attn_res_take_launch_error(). Callers
+// that cannot propagate the per-launch result check it at their capture or step boundary.
+static thread_local cudaError_t ar_first_error = cudaSuccess;
+
+static cudaError_t ar_latch(cudaError_t err) {
+    if (err != cudaSuccess && ar_first_error == cudaSuccess) ar_first_error = err;
+    return err;
+}
+
+cudaError_t attn_res_take_launch_error() {
+    const cudaError_t err = ar_first_error;
+    ar_first_error = cudaSuccess;
+    return err;
+}
+
+bool attn_res_cluster_active() {
+    cudaLaunchAttribute attr = ar_cluster_attr();
+    bool supported = false;
+    return ar_cluster_supported(ar_cluster_config(1u, nullptr, attr), supported) == cudaSuccess && supported;
+}
+
+static cudaError_t ar_launch(
     const AttnResPtrs& ptrs,
     const __nv_bfloat16* res_norm,
     const __nv_bfloat16* res_proj,
@@ -334,8 +639,23 @@ void launch_attn_res_norm(
     uint8_t* out_fp8_scales,
     const KimiStepState* d_state,
     uint32_t explicit_m,
-    cudaStream_t stream)
+    cudaStream_t stream,
+    AttnResImpl impl)
 {
+    const uint32_t rows = (explicit_m > 0u) ? explicit_m : KIMI_MAX_DECODE_M;
+    if (impl == AttnResImpl::Auto && rows <= AR_CL_MAX_ROWS) {
+        cudaLaunchAttribute attr = ar_cluster_attr();
+        const cudaLaunchConfig_t cfg = ar_cluster_config(rows, stream, attr);
+        bool supported = false;
+        cudaError_t err = ar_cluster_supported(cfg, supported);
+        if (err != cudaSuccess) return err;
+        if (supported) {
+            err = cudaLaunchKernelEx(&cfg, kimi_attn_res_norm_cluster_kernel, ptrs, res_norm, res_proj, out_norm,
+                                     out_bf16, out_fp8, out_fp8_scales, d_state, explicit_m);
+            if (!ar_cluster_rejected(err)) return err;
+            (void)cudaGetLastError();  // cluster could not be scheduled, retry the row on this stream
+        }
+    }
     uint32_t grid_m = (explicit_m > 0u)
         ? ((explicit_m > AR_PREFILL_CTAS) ? AR_PREFILL_CTAS : explicit_m)
         : KIMI_MAX_DECODE_M;
@@ -345,6 +665,24 @@ void launch_attn_res_norm(
         ptrs.cands[6], ptrs.cands[7], ptrs.cands[8],
         ptrs.num_cands, res_norm, res_proj, out_norm,
         out_bf16, out_fp8, out_fp8_scales, d_state, explicit_m);
+    return cudaPeekAtLastError();
+}
+
+cudaError_t launch_attn_res_norm(
+    const AttnResPtrs& ptrs,
+    const __nv_bfloat16* res_norm,
+    const __nv_bfloat16* res_proj,
+    const __nv_bfloat16* out_norm,
+    __nv_bfloat16* out_bf16,
+    uint8_t* out_fp8,
+    uint8_t* out_fp8_scales,
+    const KimiStepState* d_state,
+    uint32_t explicit_m,
+    cudaStream_t stream,
+    AttnResImpl impl)
+{
+    return ar_latch(ar_launch(ptrs, res_norm, res_proj, out_norm, out_bf16, out_fp8, out_fp8_scales,
+                              d_state, explicit_m, stream, impl));
 }
 
 // ============================================================================

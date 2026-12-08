@@ -5603,6 +5603,7 @@ KimiFastStatus exec_prefill_chunk_v7(
                                      uint32_t* out_next_token)
 {
     PrefillChunk chunk{ws, args, h_tokens, M, start_pos, is_last_chunk, need_head, out_next_token};
+    (void)kimi::attn_res_take_launch_error();  // drop errors latched before this chunk
     auto rc = chunk.validate_chunk();
     if (rc != KIMI_FAST_OK) return rc;
     rc = chunk.prepare_attention_layout();
@@ -5616,6 +5617,8 @@ KimiFastStatus exec_prefill_chunk_v7(
     uint32_t* h_otok_used = nullptr;
     rc = chunk.write_final_hidden_and_head(copied_next_tok, h_otok_used);
     if (rc != KIMI_FAST_OK) return rc;
+    // A failed AttnRes launch must never publish committed_kv_len or the next token.
+    if (kimi::attn_res_take_launch_error() != cudaSuccess) return chunk.fail_cuda("attn_res", args.num_layers);
     return chunk.retire_slots_and_commit(copied_next_tok, h_otok_used);
 }
 

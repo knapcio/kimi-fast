@@ -2706,8 +2706,10 @@ struct C1ShardedPass {
             AttnResPtrs ap_attn{};
             ap_attn.num_cands = bank_cnt + 1u;
             for (uint32_t b = 0u; b < ap_attn.num_cands; b++) ap_attn.cands[b] = e.attn_bank[b];
-            launch_attn_res_norm(ap_attn, L.attn_res_norm, L.attn_res_proj, L.input_ln,
-                                 e.norm_bf16, e.norm_fp8, e.norm_sc, e.d_state, M, st);
+            if (launch_attn_res_norm(ap_attn, L.attn_res_norm, L.attn_res_proj, L.input_ln,
+                                     e.norm_bf16, e.norm_fp8, e.norm_sc, e.d_state, M, st) != cudaSuccess) {
+                return KIMI_FAST_ERR_CUDA;
+            }
             if (writes && bank_cnt < KIMI_MAX_BANK) {
                 bank_cnt++;
                 cudaMemsetAsync(e.attn_bank[bank_cnt], 0, uint64_t(M) * KIMI_HIDDEN * 2ull, st);
@@ -2735,8 +2737,10 @@ struct C1ShardedPass {
             AttnResPtrs ap_mlp{};
             ap_mlp.num_cands = bank_cnt + 1u;
             for (uint32_t b = 0u; b < ap_mlp.num_cands; b++) ap_mlp.cands[b] = e.attn_bank[b];
-            launch_attn_res_norm(ap_mlp, L.mlp_res_norm, L.mlp_res_proj, L.post_attn_ln,
-                                 e.norm_bf16, e.norm_fp8, e.norm_sc, e.d_state, M, st);
+            if (launch_attn_res_norm(ap_mlp, L.mlp_res_norm, L.mlp_res_proj, L.post_attn_ln,
+                                     e.norm_bf16, e.norm_fp8, e.norm_sc, e.d_state, M, st) != cudaSuccess) {
+                return KIMI_FAST_ERR_CUDA;
+            }
 
             if (L.is_dense_ffn) {
                 Fp8Seg ffn_segs[2] = {
@@ -2897,8 +2901,10 @@ struct C1ShardedPass {
             AttnResPtrs ap_out{};
             ap_out.num_cands = bank_cnt + 1u;
             for (uint32_t b = 0u; b < ap_out.num_cands; b++) ap_out.cands[b] = e.attn_bank[b];
-            launch_attn_res_norm(ap_out, e.out_res_norm, e.out_res_proj, e.final_norm,
-                                 e.norm_bf16, e.norm_fp8, e.norm_sc, e.d_state, M, st);
+            if (launch_attn_res_norm(ap_out, e.out_res_norm, e.out_res_proj, e.final_norm,
+                                     e.norm_bf16, e.norm_fp8, e.norm_sc, e.d_state, M, st) != cudaSuccess) {
+                return KIMI_FAST_ERR_CUDA;
+            }
             Fp8Seg lm_seg = {e.w_lm_head, e.s_lm_head, e.logits_local, e.vocab_count};
             launch_mxfp8_gemv_multi(e.norm_fp8, e.norm_sc, &lm_seg, 1u, KIMI_HIDDEN, e.d_state, M, nullptr, st);
             if (!is_gumbel) {
@@ -4796,8 +4802,9 @@ struct BatchStep::Recorder {
         AttnResPtrs ap_attn{};
         ap_attn.num_cands = bank_cnt + 1u;
         for (uint32_t b = 0u; b < ap_attn.num_cands; b++) ap_attn.cands[b] = ba.bank[b];
-        launch_attn_res_norm(ap_attn, L.attn_res_norm, L.attn_res_proj, L.input_ln,
-                             ba.norm_bf16, ba.norm_fp8, ba.norm_sc, d_bs, B_grid, st);
+        cudaError_t ares = launch_attn_res_norm(ap_attn, L.attn_res_norm, L.attn_res_proj, L.input_ln,
+                                                ba.norm_bf16, ba.norm_fp8, ba.norm_sc, d_bs, B_grid, st);
+        if (ares != cudaSuccess) return fail_body("attn_res_norm", l, int32_t(ares));
         if (writes && bank_cnt < KIMI_MAX_BANK) {
             bank_cnt++;
             cudaMemsetAsync(ba.bank[bank_cnt], 0, uint64_t(B_grid) * KIMI_HIDDEN * 2ull, st);
@@ -4819,8 +4826,9 @@ struct BatchStep::Recorder {
         AttnResPtrs ap_mlp{};
         ap_mlp.num_cands = bank_cnt + 1u;
         for (uint32_t b = 0u; b < ap_mlp.num_cands; b++) ap_mlp.cands[b] = ba.bank[b];
-        launch_attn_res_norm(ap_mlp, L.mlp_res_norm, L.mlp_res_proj, L.post_attn_ln,
-                             ba.norm_bf16, ba.norm_fp8, ba.norm_sc, d_bs, B_grid, st);
+        ares = launch_attn_res_norm(ap_mlp, L.mlp_res_norm, L.mlp_res_proj, L.post_attn_ln,
+                                    ba.norm_bf16, ba.norm_fp8, ba.norm_sc, d_bs, B_grid, st);
+        if (ares != cudaSuccess) return fail_body("mlp_res_norm", l, int32_t(ares));
 
         if (L.is_dense_ffn) {
             if (!record_dense_ffn(L, l, prefix_ptr)) return false;
@@ -4883,8 +4891,10 @@ struct BatchStep::Recorder {
             AttnResPtrs ap_out{};
             ap_out.num_cands = bank_cnt + 1u;
             for (uint32_t b = 0u; b < ap_out.num_cands; b++) ap_out.cands[b] = engine.attn_bank[b];
-            launch_attn_res_norm(ap_out, engine.out_res_norm, engine.out_res_proj, engine.final_norm,
-                                 engine.norm_bf16, engine.norm_fp8, engine.norm_sc, d_bs, n_sample_grid, st);
+            const cudaError_t ares = launch_attn_res_norm(ap_out, engine.out_res_norm, engine.out_res_proj,
+                                                          engine.final_norm, engine.norm_bf16, engine.norm_fp8,
+                                                          engine.norm_sc, d_bs, n_sample_grid, st);
+            if (ares != cudaSuccess) return fail_body("out_res_norm", engine.num_layers, int32_t(ares));
             Fp8Seg lm_seg = {engine.w_lm_head, engine.s_lm_head, engine.logits_local, engine.vocab_count};
             launch_mxfp8_gemv_multi(engine.norm_fp8, engine.norm_sc, &lm_seg, 1u, KIMI_HIDDEN, d_bs, n_sample_grid, nullptr, st);
             if (do_greedy_tail) {

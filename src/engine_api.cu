@@ -115,7 +115,8 @@ bool KimiEngine::alloc_activations_and_state(uint32_t max_ctx_tokens) {
     // GPU-local activation arena (88 MiB pure device memory, includes 3.67 MiB deterministic MoE partials!)
     const size_t act_bytes = 88ull << 20;
     if (cudaMalloc(&act_dev_ptr, act_bytes) != cudaSuccess) return false;
-    cudaMemset(act_dev_ptr, 0, act_bytes);
+    if (cudaMemsetAsync(act_dev_ptr, 0, act_bytes, stream_main) != cudaSuccess ||
+        cudaStreamSynchronize(stream_main) != cudaSuccess) return false;
     uint8_t* p = static_cast<uint8_t*>(act_dev_ptr);
     size_t off = 0;
     auto bump = [&](size_t n) -> void* {
@@ -138,7 +139,9 @@ bool KimiEngine::alloc_activations_and_state(uint32_t max_ctx_tokens) {
     fa_sc      = static_cast<uint8_t*>(bump(16ull * 4ull));
     fb_out     = static_cast<__nv_bfloat16*>(bump(16ull * 2048ull * 2ull));
     b_out      = static_cast<__nv_bfloat16*>(bump(16ull * 16ull * 2ull));
-    kda_y_f32  = static_cast<float*>(bump(16ull * 2048ull * 4ull));
+    kda_y_f32.y = static_cast<float*>(bump(size_t(KIMI_MAX_DECODE_M) * KIMI_KDA_OUT_TP6 * sizeof(float)));
+    kda_y_f32.arrivals = static_cast<uint32_t*>(bump(KIMI_HEADS_TP6 * sizeof(uint32_t)));
+    if (!kda_y_f32.y || !kda_y_f32.arrivals) return false;
     attn_out   = static_cast<__nv_bfloat16*>(bump(16ull * 2048ull * 2ull));
     attn_fp8   = static_cast<uint8_t*>(bump(16ull * 2048ull));
     attn_sc    = static_cast<uint8_t*>(bump(16ull * 64ull));
@@ -1368,6 +1371,8 @@ KimiFastStatus exec_commit_local(kimi::KimiEngine* eng, const uint32_t* accepted
     if (!validate_commit_args(eng, accepted_node_indices, count, commit_mla_kv, is_continuation)) {
         return KIMI_FAST_ERR_INVALID_ARG;
     }
+    // Never commit KDA/KV state from a pass whose AttnRes launch failed (e.g. dynamic M=1 verify).
+    if (kimi::attn_res_take_launch_error() != cudaSuccess) return KIMI_FAST_ERR_CUDA;
     if (!eng->graphs_captured) return KIMI_FAST_OK;
     cudaStream_t st = commit_st ? commit_st : eng->stream_main;
     if (st == eng->stream_main && !eng->wait_pending_side_commit(eng->stream_main)) {
@@ -1644,6 +1649,36 @@ static KimiFastStatus propose_decode_tree(kimi::KimiEngine* eng, const KimiStepS
     }
     return KIMI_FAST_OK;
 }
+
+// The decode/prefill recorders cannot return per-launch AttnRes errors, so the launcher latches
+// the first one. Fail the step closed if any launch_attn_res_norm call inside `pass` failed.
+extern "C++" {
+template <class Pass>
+static KimiFastStatus run_ares_checked(Pass&& pass) {
+    (void)kimi::attn_res_take_launch_error();  // drop errors latched before this step
+    const KimiFastStatus rc = pass();
+    const cudaError_t ares_err = kimi::attn_res_take_launch_error();
+    return (rc == KIMI_FAST_OK && ares_err != cudaSuccess) ? KIMI_FAST_ERR_CUDA : rc;
+}
+
+// A failed verify (including a latched AttnRes launch error) must not leave a commit pending:
+// drop the pending tree commit, staged rows and in-place marker so a later commit fails closed.
+template <class Pass>
+static KimiFastStatus run_verify_ares_checked(kimi::KimiEngine* eng, Pass&& pass) {
+    const KimiFastStatus rc = run_ares_checked(pass);
+    if (rc != KIMI_FAST_OK) {
+        eng->has_pending_tree_commit = false;
+        eng->last_verify_inplace = false;
+        eng->last_verify_tap_preproj = false;
+        for (auto& pool : eng->ctx_pools) {
+            pool.staged_mla_count = 0u;
+            pool.staged_dsa_count = 0u;
+            pool.staged_count     = 0u;
+        }
+    }
+    return rc;
+}
+}  // extern "C++"
 
 KimiFastStatus exec_verify_local(kimi::KimiEngine* eng, const KimiStepState* host_state,
                                  uint32_t* out_accepted_tokens, uint32_t* out_num_accepted,
@@ -1993,9 +2028,10 @@ KimiFastStatus exec_prefill_local(kimi::KimiEngine* eng, uint32_t seq_id, const 
             uint32_t m = std::min<uint32_t>(kimi::PF_CHUNK_MAX, num_tokens - off);
             bool is_last = (off + m >= num_tokens);
             bool need_head = is_last && (out_next_token != nullptr || eng->rdma_enabled || top_logprobs > 0u);
-            KimiFastStatus rc = eng->exec_prefill_chunk_v5(tokens + off, m, pos, is_last, need_head,
-                                                           is_last ? &last_pred : nullptr,
-                                                           is_last ? top_logprobs : 0u);
+            KimiFastStatus rc = run_ares_checked([&] {
+                return eng->exec_prefill_chunk_v5(tokens + off, m, pos, is_last, need_head,
+                                                  is_last ? &last_pred : nullptr, is_last ? top_logprobs : 0u);
+            });
             if (rc != KIMI_FAST_OK) return rc;
             pos += m;
         }
@@ -2031,7 +2067,7 @@ KimiFastStatus exec_prefill_local(kimi::KimiEngine* eng, uint32_t seq_id, const 
         if (!eng->upload_step_state(s)) return KIMI_FAST_ERR_CUDA;
         bool use_dyn = (!eng->ctx_pools.empty() && (pos + m > KIMI_IDX_KEEP));
         if (use_dyn) {
-            KimiFastStatus rc = eng->run_dynamic_ctx_v6_pass(s, need_head);
+            KimiFastStatus rc = run_ares_checked([&] { return eng->run_dynamic_ctx_v6_pass(s, need_head); });
             if (rc != KIMI_FAST_OK) return rc;
             eng->last_verify_tap_preproj = eng->dspark_tap_overlap_active_for_pass(need_head);
             eng->has_pending_tree_commit = true;
@@ -3132,10 +3168,10 @@ struct C1DecodeStep {
         uint32_t acc_path[KIMI_MAX_DECODE_M] = {};
         uint32_t n_acc = 0u, drafted = 0u, acc_draft = 0u;
         bool used_sharded_dyn = false;
-        KimiFastStatus vrc = exec_verify_local(
+        KimiFastStatus vrc = run_verify_ares_checked(eng, [&] { return exec_verify_local(
             eng, &s, acc_toks, &n_acc, nullptr, &drafted, &acc_draft,
             allow_dspark_step, (may_straddle || try_commit_overlap), acc_path, eff_cap, &used_sharded_dyn,
-            m.top_logprobs, true, sharded_dyn_step);
+            m.top_logprobs, true, sharded_dyn_step); });
         if (vrc != KIMI_FAST_OK || n_acc == 0u) return int32_t(vrc != KIMI_FAST_OK ? vrc : KIMI_FAST_ERR_CUDA);
         if (m.top_logprobs > 0u && eng->cfg.rank == 0u) {
             m.last_logprobs = std::move(eng->last_step_logprobs);
@@ -3856,9 +3892,9 @@ KimiFastStatus kimi_fast_step_verify(KimiFastHandle* h, const KimiStepState* hos
     }
     auto t1 = eng->timing_on ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
     double draft_ms = 0.0;
-    KimiFastStatus rc = exec_verify_local(
+    KimiFastStatus rc = run_verify_ares_checked(eng, [&] { return exec_verify_local(
         eng, host_state, out_accepted_tokens, out_num_accepted, &draft_ms,
-        nullptr, nullptr, true, false, nullptr, 0u, nullptr, eng->single_top_logprobs);
+        nullptr, nullptr, true, false, nullptr, 0u, nullptr, eng->single_top_logprobs); });
     if (eng->timing_on && eng->cfg.rank == 0 && rc == KIMI_FAST_OK) {
         auto t2 = std::chrono::steady_clock::now();
         float gpu_ms = 0.0f;
@@ -3988,8 +4024,10 @@ KimiFastStatus kimi_fast_run_follower(KimiFastHandle* h) {
             KimiStepState s{};
             if (kimi_comm_v5_recv_ctrl(eng->comm, &s, sizeof(s)) == 0) return KIMI_FAST_ERR_RDMA;
             if (s.active_rows == 0u || s.active_rows > KIMI_MAX_DECODE_M) return KIMI_FAST_ERR_INVALID_ARG;
-            KimiFastStatus vrc = exec_verify_local(eng, &s, nullptr, nullptr, nullptr, nullptr, nullptr,
-                                                   true, false, nullptr, 0u, nullptr, eng->single_top_logprobs);
+            KimiFastStatus vrc = run_verify_ares_checked(eng, [&] {
+                return exec_verify_local(eng, &s, nullptr, nullptr, nullptr, nullptr, nullptr,
+                                         true, false, nullptr, 0u, nullptr, eng->single_top_logprobs);
+            });
             if (vrc != KIMI_FAST_OK) {
                 std::fprintf(stderr, "[kimi_fast r%u] follower CTRL_VERIFY failed: vrc=%d (rows=%u kv_len=%u)\n",
                              eng->cfg.rank, int(vrc), s.active_rows, s.kv_len);

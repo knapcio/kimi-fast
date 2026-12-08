@@ -1094,6 +1094,9 @@ static SchedStatus launch_batched_kda_step_quant_mode(
     return (cudaGetLastError() == cudaSuccess) ? SCHED_OK : SCHED_ERR_CUDA;
 }
 
+// One-wave Tree-DFS KDA per sequence: 3 value slices x 16 heads x num_seqs CTAs. The last
+// value slice of each head applies o_norm * sigmoid(g) -> BF16 + MXFP8 for the whole head
+// without spinning or requiring the slices to be co-resident.
 __global__ __launch_bounds__(128, 2)
 void batch_tree_forward(const uint32_t* roots, const uint32_t* ids, const int32_t* parents,
                         const uint32_t* starts, const uint32_t* counts, uint32_t layers, uint32_t layer,
@@ -1103,33 +1106,33 @@ void batch_tree_forward(const uint32_t* roots, const uint32_t* ids, const int32_
                         const float* dt, const float* a, const float* states, const __nv_bfloat16* hist,
                         float* logs, __nv_bfloat16* histories, float* y, uint32_t* arrivals,
                         const __nv_bfloat16* g, const __nv_bfloat16* o_norm, __nv_bfloat16* out,
-                        uint8_t* fp8, uint8_t* scales) {
-    const uint32_t si = blockIdx.z, r = starts[si], count = counts[si];
+                        uint8_t* fp8, uint8_t* scales, uint32_t ck_slots) {
+    extern __shared__ float4 tree_ckpt[];
+    __shared__ kimi::kda_detail::DfsShared sm;
+    const uint32_t si = blockIdx.z, r = starts[si];
+    const uint32_t count = counts[si] < KIMI_MAX_DECODE_M ? counts[si] : KIMI_MAX_DECODE_M;
     if (!count) return;
     const uint64_t root = uint64_t(roots[ids[si]]) * layers + layer;
     const uint32_t off = r * KIMI_KDA_OUT_TP6;
     const auto* c = hist + root * SCHED_KDA_CONV_ELEMS;
-    kimi::kda_detail::tree_forward<32>(q + off, k + off, v + off, fb + off, b + r * KIMI_HEADS_TP6,
-        cq, ck, cv, dt, a, c, c + 3u * KIMI_KDA_OUT_TP6, c + 6u * KIMI_KDA_OUT_TP6,
+    const kimi::kda_detail::KdaTreeIo io{
+        q + off, k + off, v + off, fb + off, b + r * KIMI_HEADS_TP6, cq, ck, cv, dt, a,
+        c, c + 3u * KIMI_KDA_OUT_TP6, c + 6u * KIMI_KDA_OUT_TP6,
         states + root * SCHED_KDA_STATE_FLOATS, logs + r * KIMI_HEADS_TP6 * kimi::KIMI_KDA_LOG_STRIDE,
-        histories + r * SCHED_KDA_CONV_ELEMS, y + off, parents + r, count);
+        histories + r * SCHED_KDA_CONV_ELEMS, y + off, parents + r};
+    kimi::kda_detail::tree_dfs_forward(sm, reinterpret_cast<float*>(tree_ckpt), ck_slots, io, count,
+                                       blockIdx.x, blockIdx.y);
+    const kimi::kda_detail::KdaTreeOut o{g + off, o_norm, out + off, fp8 ? fp8 + off : nullptr,
+                                         scales ? scales + r * (KIMI_KDA_OUT_TP6 / 32u) : nullptr};
+    kimi::kda_detail::tree_dfs_finish(sm, arrivals + ids[si] * SCHED_KDA_HEADS_TP6 + blockIdx.y,
+                                      y + off, o, count, blockIdx.y);
+}
 
-    // Publish each slice's output. The fourth CTA normalizes the entire head
-    // without spinning or requiring all four CTAs to be resident together.
-    __shared__ bool last_slice;
-    __syncthreads();
-    if (threadIdx.x == 0) {
-        uint32_t* counter = arrivals + ids[si] * SCHED_KDA_HEADS_TP6 + blockIdx.y;
-        uint32_t previous;
-        asm volatile("atom.acq_rel.gpu.global.inc.u32 %0, [%1], 3;"
-                     : "=r"(previous) : "l"(counter) : "memory");
-        last_slice = previous == 3u;
-    }
-    __syncthreads();
-    if (last_slice) {
-        for (uint32_t j = r; j < r + count; ++j)
-            kda_output(y, g, o_norm, out, fp8, scales, j, blockIdx.y);
-    }
+// SMEM checkpoints only pay off when a single sequence owns the whole grid; with several
+// sequences the 31 KiB no-checkpoint footprint keeps up to three CTAs per SM (exact replay).
+static uint32_t batch_tree_ckpt_slots(uint32_t num_seqs) {
+    if (num_seqs != 1u) return 0u;
+    return kimi::kda_detail::dfs_checkpoint_slots(batch_tree_forward);
 }
 
 __global__ __launch_bounds__(128, 2)
@@ -1446,15 +1449,16 @@ SchedStatus sched_v7_launch_batched_kda_tree_log(
         !q_raw || !k_raw || !v_raw || !g_raw || !fb_raw || !b_raw || !conv_q || !conv_k || !conv_v ||
         !dt_bias || !a_log || !o_norm || !d_kda_y_scratch || !out_bf16) return SCHED_ERR_INVALID_ARG;
     if (!num_seqs || !total_rows) return SCHED_OK;
-    dim3 g1(4u, SCHED_KDA_HEADS_TP6, num_seqs);
-    batch_tree_forward<<<g1, 128, 0, stream>>>(
+    const uint32_t slots = batch_tree_ckpt_slots(num_seqs);
+    dim3 g1(kimi::kda_detail::DFS_VSLICES, SCHED_KDA_HEADS_TP6, num_seqs);
+    batch_tree_forward<<<g1, 128, kimi::kda_detail::dfs_smem_bytes(slots), stream>>>(
         eng->arena.d_seq_kda_roots, ids, parents, d_seq_starts, d_seq_counts,
         eng->cfg.num_kda_layers, layer,
         q_raw, k_raw, v_raw, fb_raw, b_raw,
         conv_q, conv_k, conv_v, dt_bias, a_log,
         eng->d_kda_state_slab, eng->d_kda_conv_slab, logs, histories, d_kda_y_scratch,
         eng->arena.d_tree_head_arrivals + size_t(layer) * eng->cfg.max_seqs * SCHED_KDA_HEADS_TP6,
-        g_raw, o_norm, out_bf16, out_fp8, out_fp8_scales);
+        g_raw, o_norm, out_bf16, out_fp8, out_fp8_scales, slots);
     return (cudaGetLastError() == cudaSuccess) ? SCHED_OK : SCHED_ERR_CUDA;
 }
 
