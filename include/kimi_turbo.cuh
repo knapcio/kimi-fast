@@ -1,6 +1,7 @@
 // kimi_turbo.cuh — Opt-in `--turbo` W4A8 dense decode weights (MXFP4 E2M1 x MXFP8 E4M3 activations).
 //
-// Lossy and OFF by default. With turbo off nothing in this header is reached at run time.
+// Lossy and OFF by default. With turbo off only the turbo_materialize_l1 / turbo_l2_prefetch_target wrappers run,
+// and they forward to the default-mode Z2B hooks (kimi_z2b_hooks.cuh).
 //
 // Hardware path: Blackwell sm_121a
 //   mma.sync.aligned.kind::mxf8f6f4.block_scale.scale_vec::1X.m16n8k32.row.col.f32.e4m3.e2m1.f32.ue8m0
@@ -24,6 +25,7 @@
 #include <stdint.h>
 #include <atomic>
 #include "kimi_fast.h"
+#include "kimi_z2b_hooks.cuh"
 
 // Unroll hint for the shared host/device helpers (host compilers would warn on a bare #pragma unroll).
 #if defined(__CUDA_ARCH__)
@@ -187,17 +189,22 @@ inline TurboHooks& turbo_hooks() {
     return h;
 }
 
+// Also resolves default-mode Z2B keys (kimi_z2b_hooks.cuh). Turbo and Z2B keys are disjoint, and a pointer
+// already rewritten to a scratch copy is neither, so the order of the two hooks does not matter.
 inline bool turbo_materialize_l1(const uint8_t** w, const uint8_t** s, const uint32_t* rows,
                                  uint32_t count, uint32_t K, cudaStream_t stream) {
     TurboMaterializeFn fn = turbo_hooks().materialize.load(std::memory_order_acquire);
-    return fn ? fn(w, s, rows, count, K, stream) : true;
+    if (fn && !fn(w, s, rows, count, K, stream)) return false;
+    return z2b_materialize_l1(w, s, rows, count, K, stream);
 }
 
-// Decode L2 weight prefetch: with --turbo the MXFP8 key range of a converted tensor is a read-only zero page,
-// so the prefetch is pointed at the W4 tiles (half the bytes) instead. No-op otherwise.
+// Decode L2 weight prefetch: with --turbo (or a default-mode Z2B tensor) the MXFP8 key range of a converted
+// tensor is a read-only zero page, so the prefetch is pointed at the W4 tiles (half the bytes) or the Z2B panel
+// records instead. No-op otherwise.
 inline void turbo_l2_prefetch_target(const void*& p, uint32_t& bytes) {
     TurboPrefetchFn fn = turbo_hooks().prefetch.load(std::memory_order_acquire);
     if (fn && p && bytes) fn(&p, &bytes);
+    z2b_l2_prefetch_target(p, bytes);
 }
 
 // ---------------------------------------------------------------------------------------------

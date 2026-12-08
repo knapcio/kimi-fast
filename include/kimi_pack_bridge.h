@@ -55,4 +55,10 @@ bool pack_v6_dense_spans(PackV6OwnedHandle* handle, std::vector<PackDenseSpan>& 
 bool pack_v6_release_dense_slabs(PackV6OwnedHandle* handle, const std::vector<PackDenseSpan>& spans,
                                  const std::vector<uint8_t>& live, uint64_t* released_bytes);
 
+// Default-mode Z2B lm_head support: the same two calls for the SEC_VOCAB section (lm_head weights + scales and
+// the final norms; layer = 0xFFFFFFFE for the lm_head tensors). Same contracts as the SEC_DENSE versions.
+bool pack_v6_vocab_spans(PackV6OwnedHandle* handle, std::vector<PackDenseSpan>& out);
+bool pack_v6_release_vocab_slabs(PackV6OwnedHandle* handle, const std::vector<PackDenseSpan>& spans,
+                                 const std::vector<uint8_t>& live, uint64_t* released_bytes);
+
 }  // namespace kimi

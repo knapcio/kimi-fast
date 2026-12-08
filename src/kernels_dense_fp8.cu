@@ -450,6 +450,12 @@ bool launch_mxfp8_gemv_multi(
         const TurboSplit r = split(xq, xs, segs, num_segs, K, d_state, explicit_m, rdma, stream);
         if (r != TurboSplit::kNotTurbo) return r == TurboSplit::kLaunched;
     }
+    // Default-mode lossless Z2B: segments registered as Z2B blobs run on the bit-exact Z2B GEMV (no-op when no
+    // tensor is Z2B-backed). A failed Z2B dispatch is latched by the hook and reported here as a failure.
+    if (Z2bSplitGemvFn split = z2b_hooks().split_gemv.load(std::memory_order_acquire); !is_v7 && split) {
+        const Z2bSplit r = split(xq, xs, segs, num_segs, K, d_state, explicit_m, rdma, stream);
+        if (r != Z2bSplit::kNotZ2b) return r == Z2bSplit::kLaunched;
+    }
     RdmaQuarterHook rh{};
     if (rdma) rh = *rdma;
 
@@ -1237,6 +1243,11 @@ bool launch_mxfp8_prefill_gemm(
             return false;
         }
         if (kind > 0) return launch_w4a8_prefill_gemm(xq, xs, w4, s4, out, M, N, K, stream);
+    }
+    // Default-mode Z2B: decode an exact MXFP8 copy into the stream's scratch first (no-op for raw weights).
+    if (!is_v7 && !z2b_materialize_l1(&w_tiled, &ws, &N, 1u, K, stream)) {
+        std::fprintf(stderr, "[kimi_dense_fp8] launch_mxfp8_prefill_gemm Z2B decode failed (N=%u K=%u)\n", N, K);
+        return false;
     }
     if (is_v7) {
 #ifdef KIMI_HAS_PREFILL_V7

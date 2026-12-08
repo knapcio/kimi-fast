@@ -8,6 +8,7 @@
 #include "kimi_comm_v5_ext.h"
 #include "kimi_pack_bridge.h"
 #include "turbo_boot.h"
+#include "z2b_boot.h"
 #include "kimi_turbo.cuh"
 #include "kimi_dspark_tree.h"
 #include "kimi_spec_boost_v7.h"
@@ -573,6 +574,7 @@ struct KimiEngine {
     bool weights_v7_repacked = false;
     bool debug_bcast_tree = false;
     TurboBootState* turbo = nullptr;  // non-null only with the opt-in --turbo W4A8 dense decode weights
+    Z2bBootState*   z2b   = nullptr;  // default mode (pack_v6, no --turbo): lossless Z2B-MXFP8 dense decode weights
 
     uint32_t batch_digest_interval = 64u;
     bool     opt_batch_spec           = true;   // KIMI_FAST_BATCH_SPEC (batched DSpark for C=2..16)

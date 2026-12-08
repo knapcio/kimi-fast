@@ -30,7 +30,7 @@ REF_CU_OBJS := \
 
 REF_CPP_OBJS := build/ref_loader.o
 
-REF_HDRS := ../include/kimi_fast.h ../include/kimi_ptx.cuh ../include/kimi_kernels.cuh ../include/kimi_loader.h ../include/kimi_turbo.cuh
+REF_HDRS := ../include/kimi_fast.h ../include/kimi_ptx.cuh ../include/kimi_kernels.cuh ../include/kimi_loader.h ../include/kimi_turbo.cuh ../include/kimi_z2b_hooks.cuh
 
 .PHONY: all clean test
 
@@ -39,7 +39,7 @@ all: build/libkimi_prefill_v7.a build/test_prefill_v7
 build:
 	mkdir -p build
 
-build/%.o: %.cu %.cuh ../include/kimi_fast.h ../include/kimi_ptx.cuh ../include/kimi_kernels.cuh ../include/kimi_turbo.cuh | build
+build/%.o: %.cu %.cuh ../include/kimi_fast.h ../include/kimi_ptx.cuh ../include/kimi_kernels.cuh ../include/kimi_turbo.cuh ../include/kimi_z2b_hooks.cuh | build
 	$(NVCC) $(NVCCFLAGS) -c $< -o $@
 
 build/libkimi_prefill_v7.a: $(V7_OBJS) | build

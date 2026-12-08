@@ -1,34 +1,24 @@
 // turbo_boot.cu — Opt-in `--turbo` boot conversion: MXFP8 dense decode weights -> W4 (MXFP4) tiles on GPU.
 #include "turbo_boot.h"
+#include "dense_slab_plan.h"
 #include "kimi_pack_bridge.h"
 #include "kimi_turbo.cuh"
 
 #include <algorithm>
 #include <chrono>
 #include <cstdio>
-#include <type_traits>
 
 namespace kimi {
 
 namespace {
 
-struct ConvTensor {
-    uint8_t* w;
-    uint8_t* s;
-    uint32_t N;
-    uint32_t K;
-};
-
-struct Reloc {
-    uintptr_t src;
-    uint64_t  bytes;
-    uint64_t  dst_off;
-};
+using slab::ArenaGuard;
+using slab::ConvTensor;
+using slab::Reloc;
+using slab::align256;
 
 constexpr uint32_t kMaxConv = 8u;
-constexpr uint32_t kNeverRetire = 0xFFFFFFFFu;
-
-inline uint64_t align256(uint64_t v) { return (v + 255ull) & ~uint64_t(255); }
+constexpr const char* kTag = "turbo";
 
 uint32_t collect_conv(const LoadedLayer& L, ConvTensor* out) {
     uint32_t n = 0u;
@@ -55,144 +45,6 @@ uint32_t collect_conv(const LoadedLayer& L, ConvTensor* out) {
     }
     return n;
 }
-
-// Visits every pointer member of LoadedLayer as an lvalue of its declared type (no access through void** or
-// raw words). A new LoadedLayer member changes its size and trips the static_assert below, so the list cannot
-// silently fall behind the struct.
-template <class Layer, class F>
-void for_each_layer_ptr(Layer& L, F&& f) {
-    f(L.attn_res_norm); f(L.attn_res_proj); f(L.input_ln); f(L.mlp_res_norm); f(L.mlp_res_proj); f(L.post_attn_ln);
-    f(L.w_qkvg); f(L.s_qkvg); f(L.w_fa); f(L.s_fa); f(L.w_fb); f(L.s_fb); f(L.w_b); f(L.s_b); f(L.w_o); f(L.s_o);
-    f(L.conv_q); f(L.conv_k); f(L.conv_v); f(L.dt_bias); f(L.a_log); f(L.o_norm);
-    f(L.w_qa); f(L.s_qa); f(L.q_norm); f(L.w_qb); f(L.s_qb); f(L.w_kva); f(L.s_kva); f(L.kv_norm);
-    f(L.w_kvb); f(L.s_kvb); f(L.kv_b_bf16); f(L.wuv_packed); f(L.w_g); f(L.s_g);
-    f(L.w_idx_wq); f(L.s_idx_wq); f(L.w_idx_wk); f(L.s_idx_wk); f(L.w_idx_w); f(L.s_idx_w);
-    f(L.idx_knorm_w); f(L.idx_knorm_b);
-    f(L.w_dense_gate); f(L.s_dense_gate); f(L.w_dense_up); f(L.s_dense_up); f(L.w_dense_down); f(L.s_dense_down);
-    f(L.w_router); f(L.router_bias); f(L.w_down_proj); f(L.s_down_proj); f(L.w_up_proj); f(L.s_up_proj);
-    f(L.routed_norm); f(L.moe_tp6_buf.ptr); f(L.shared_k2_buf.ptr);
-    f(L.shared_gate_k2); f(L.shared_up_k2); f(L.shared_down_k2); f(L.shared_scales); f(L.dense_buf.ptr);
-}
-// 61 direct pointers + 3 HostNumaBuf (40 B) + 8 x u32 + 3 x size_t + the 8-byte header on LP64 targets.
-static_assert(sizeof(void*) != 8u || sizeof(LoadedLayer) == 672u,
-              "LoadedLayer changed: add any new pointer member to for_each_layer_ptr, then update the size");
-
-template <class P>
-inline uintptr_t addr_of(P p) {
-    static_assert(std::is_pointer<P>::value, "for_each_layer_ptr visits pointer members only");
-    return reinterpret_cast<uintptr_t>(p);
-}
-
-bool is_conv_key(uintptr_t v, const ConvTensor* ct, uint32_t n) {
-    for (uint32_t i = 0u; i < n; i++) {
-        if (v == reinterpret_cast<uintptr_t>(ct[i].w) || v == reinterpret_cast<uintptr_t>(ct[i].s)) return true;
-    }
-    return false;
-}
-
-// Index of the span containing address v, or -1 (spans are sorted and validated non-overlapping).
-long span_index(const std::vector<PackDenseSpan>& spans, uintptr_t v) {
-    auto it = std::upper_bound(spans.begin(), spans.end(), v,
-                               [](uintptr_t x, const PackDenseSpan& s) { return x < s.ptr; });
-    if (it == spans.begin()) return -1;
-    --it;
-    return (v < it->ptr + it->bytes) ? long(it - spans.begin()) : -1;
-}
-
-// The slab-liveness search in pack_v6_release_dense_slabs needs sorted, non-empty, non-overlapping spans.
-bool validate_spans(const std::vector<PackDenseSpan>& spans, uint32_t rank) {
-    for (size_t i = 0; i < spans.size(); i++) {
-        const PackDenseSpan& s = spans[i];
-        const bool bad = s.ptr == 0u || s.bytes == 0u || s.ptr + s.bytes < s.ptr ||
-                         (i + 1u < spans.size() && s.ptr + s.bytes > spans[i + 1u].ptr);
-        if (bad) {
-            std::fprintf(stderr, "[turbo r%u] SEC_DENSE tensor %zu [%p, +%llu) is empty or overlaps the next one; "
-                         "refusing to convert\n", rank, i, reinterpret_cast<void*>(s.ptr), (unsigned long long)s.bytes);
-            return false;
-        }
-    }
-    return true;
-}
-
-// Retirement position of every span: the last layer (loop position) that references it, or that it belongs to.
-// Spans referenced by no converted layer and labeled with no converted layer are never retired.
-bool plan_retirement(const std::vector<LoadedLayer>& layers, uint32_t nl, const std::vector<PackDenseSpan>& spans,
-                     std::vector<uint32_t>& last_use) {
-    last_use.assign(spans.size(), kNeverRetire);
-    if (spans.empty()) return true;
-    const uintptr_t lo = spans.front().ptr, hi = spans.back().ptr + spans.back().bytes;
-    for (uint32_t l = 0u; l < nl; l++) {
-        for (size_t i = 0; i < spans.size(); i++) {
-            if (spans[i].layer == layers[l].layer_idx) last_use[i] = l;  // l only grows
-        }
-        bool ok = true;
-        for_each_layer_ptr(layers[l], [&](auto& f) {
-            const uintptr_t v = addr_of(f);
-            if (v < lo || v >= hi) return;
-            const long si = span_index(spans, v);
-            if (si < 0) { ok = false; return; }
-            last_use[si] = l;
-        });
-        if (!ok) {
-            std::fprintf(stderr, "[turbo] L%02u: a pointer inside SEC_DENSE matches no pack tensor\n",
-                         layers[l].layer_idx);
-            return false;
-        }
-    }
-    return true;
-}
-
-// Checks that every converted tensor is exactly one pack tensor of the expected size and collects the other
-// SEC_DENSE tensors that layer L still references (relocated into its arena before the slab is released).
-bool plan_relocations(const LoadedLayer& L, const std::vector<PackDenseSpan>& spans, const ConvTensor* ct,
-                      uint32_t n, std::vector<long>& rel_idx) {
-    rel_idx.clear();
-    for (uint32_t i = 0u; i < n; i++) {
-        const long iw = span_index(spans, reinterpret_cast<uintptr_t>(ct[i].w));
-        const long is = span_index(spans, reinterpret_cast<uintptr_t>(ct[i].s));
-        const uint64_t wb = uint64_t(ct[i].N) * ct[i].K;
-        if (iw < 0 || is < 0 || spans[iw].ptr != reinterpret_cast<uintptr_t>(ct[i].w) || spans[iw].bytes != wb ||
-            spans[is].ptr != reinterpret_cast<uintptr_t>(ct[i].s) || spans[is].bytes != (wb >> 5u)) {
-            std::fprintf(stderr, "[turbo] L%02u: converted tensor %u (N=%u K=%u) does not match its pack tensor\n",
-                         L.layer_idx, i, ct[i].N, ct[i].K);
-            return false;
-        }
-    }
-    if (spans.empty()) return true;
-    const uintptr_t lo = spans.front().ptr, hi = spans.back().ptr + spans.back().bytes;
-    bool ok = true;
-    for_each_layer_ptr(L, [&](auto& f) {
-        const uintptr_t v = addr_of(f);
-        if (!ok || v < lo || v >= hi || is_conv_key(v, ct, n)) return;
-        const long si = span_index(spans, v);
-        if (si < 0) { ok = false; return; }
-        if (std::find(rel_idx.begin(), rel_idx.end(), si) == rel_idx.end()) rel_idx.push_back(si);
-    });
-    if (!ok) std::fprintf(stderr, "[turbo] L%02u: a pointer inside SEC_DENSE matches no pack tensor\n", L.layer_idx);
-    return ok;
-}
-
-// After relocation no pointer member may still point into SEC_DENSE, except the converted tensors' keys
-// (resolved by the registry, never dereferenced).
-bool verify_no_stale(const LoadedLayer& L, uintptr_t lo, uintptr_t hi, const ConvTensor* ct, uint32_t n) {
-    bool ok = true;
-    for_each_layer_ptr(L, [&](auto& f) {
-        const uintptr_t v = addr_of(f);
-        if (v >= lo && v < hi && !is_conv_key(v, ct, n)) ok = false;
-    });
-    if (!ok) std::fprintf(stderr, "[turbo] L%02u: a LoadedLayer pointer still points into SEC_DENSE\n", L.layer_idx);
-    return ok;
-}
-
-// Owns a layer arena until it is handed to TurboBootState.
-struct ArenaGuard {
-    HostNumaBuf buf{};
-    ArenaGuard() = default;
-    ArenaGuard(const ArenaGuard&) = delete;
-    ArenaGuard& operator=(const ArenaGuard&) = delete;
-    ~ArenaGuard() { if (buf.ptr) buf.free(); }
-    HostNumaBuf release() { HostNumaBuf b = buf; buf = HostNumaBuf{}; return b; }
-};
 
 // Device flag raised by the quantizer for NaN weights or reserved scales.
 struct BadFlag {
@@ -240,7 +92,7 @@ bool convert_one_layer(LoadedLayer& L, const std::vector<PackDenseSpan>* spans, 
     ConvTensor ct[kMaxConv];
     const uint32_t n = collect_conv(L, ct);
     std::vector<long> rel_idx;
-    if (spans && !plan_relocations(L, *spans, ct, n, rel_idx)) return false;
+    if (spans && !slab::plan_relocations(L, *spans, ct, n, rel_idx, kTag)) return false;
 
     uint64_t total = 0ull;
     uint64_t w4_off[kMaxConv], s4_off[kMaxConv];
@@ -274,18 +126,9 @@ bool convert_one_layer(LoadedLayer& L, const std::vector<PackDenseSpan>* spans, 
             return false;  // turbo_release() drops the entries registered so far
         }
     }
-    for_each_layer_ptr(L, [&](auto& f) {
-        using P = std::remove_reference_t<decltype(f)>;
-        const uintptr_t v = addr_of(f);
-        for (const Reloc& r : rel) {
-            if (v >= r.src && v < r.src + r.bytes) {
-                f = reinterpret_cast<P>(reinterpret_cast<uintptr_t>(base) + r.dst_off + (v - r.src));
-                break;
-            }
-        }
-    });
+    slab::apply_relocations(L, rel, base);
     if (spans && !spans->empty() &&
-        !verify_no_stale(L, spans->front().ptr, spans->back().ptr + spans->back().bytes, ct, n)) {
+        !slab::verify_no_stale(L, spans->front().ptr, spans->back().ptr + spans->back().bytes, ct, n, kTag)) {
         return false;
     }
     for (uint32_t i = 0u; i < n; i++) {
@@ -312,7 +155,10 @@ bool turbo_convert_layers(std::vector<LoadedLayer>& layers, uint32_t num_layers,
     }
     const uint32_t nl = std::min<uint32_t>(num_layers, uint32_t(layers.size()));
     std::vector<uint32_t> last_use;
-    if (release && (!validate_spans(spans, rank) || !plan_retirement(layers, nl, spans, last_use))) return false;
+    if (release && (!slab::validate_spans(spans, kTag, rank) ||
+                    !slab::plan_retirement(layers, nl, spans, last_use, kTag))) {
+        return false;
+    }
     std::vector<uint8_t> live(spans.size(), 1u);
     BadFlag bad;
     if (cudaMalloc(&bad.d, sizeof(uint32_t)) != cudaSuccess) {

@@ -67,6 +67,11 @@ KimiEngine::~KimiEngine() {
         delete turbo;
         turbo = nullptr;
     }
+    if (z2b) {  // before the streams go away (decode scratch) and before the pack slabs are freed
+        z2b_release(*z2b);
+        delete z2b;
+        z2b = nullptr;
+    }
     if (stream_side) cudaStreamDestroy(stream_side);
     if (stream_main) cudaStreamDestroy(stream_main);
     if (pack_v6_handle) {
@@ -584,8 +589,12 @@ struct EngineInit {
         }
 
         // Opt-in --turbo: requantize dense decode weights to W4 on GPU and release the MXFP8 copies.
+        // Default mode: compress KDA qkvg / f_a / b and o_proj to lossless Z2B-MXFP8 (lm_head follows after DSpark init).
         if (enable_turbo != 0u) {
             auto rc = enable_turbo_weights();
+            if (rc != KIMI_FAST_OK) return rc;
+        } else {
+            auto rc = enable_z2b_dense_weights();
             if (rc != KIMI_FAST_OK) return rc;
         }
 
@@ -622,6 +631,35 @@ struct EngineInit {
             std::fprintf(stderr, "[kimi_fast r%u] --turbo dense weight conversion failed\n", cfg->rank);
             delete eng;
             return KIMI_FAST_ERR_OOM;
+        }
+        return KIMI_FAST_OK;
+    }
+
+    // Lossless Z2B-MXFP8 for the large-N dense decode tensors (0 ULP vs MXFP8, fewer bytes per decode step). Only
+    // with pack_v6, where the MXFP8 slabs can be released; any tensor that cannot be compressed and verified stays
+    // MXFP8. Fails init only when a VMM release left the pack in an unknown state.
+    KimiFastStatus enable_z2b_dense_weights() {
+        if (!eng->used_pack_v6 || !eng->pack_v6_handle || eng->weights_v7_repacked) return KIMI_FAST_OK;
+        eng->z2b = new (std::nothrow) kimi::Z2bBootState();
+        if (!eng->z2b) return KIMI_FAST_OK;  // keep MXFP8
+        if (!kimi::z2b_compress_layers(eng->layers, eng->num_layers, eng->pack_v6_handle, cfg->rank, *eng->z2b,
+                                       eng->stream_main)) {
+            std::fprintf(stderr, "[kimi_fast r%u] Z2B dense weight compression failed\n", cfg->rank);
+            delete eng;
+            return KIMI_FAST_ERR_CUDA;
+        }
+        return KIMI_FAST_OK;
+    }
+
+    // lm_head runs after DSpark init (its draft head is packed from the raw lm_head bytes) and before graph capture.
+    KimiFastStatus enable_z2b_lm_head() {
+        if (!eng->z2b || !eng->w_lm_head || eng->vocab_count == 0u) return KIMI_FAST_OK;
+        __nv_bfloat16** const reloc[3] = {&eng->final_norm, &eng->out_res_norm, &eng->out_res_proj};
+        if (!kimi::z2b_compress_lm_head(eng->pack_v6_handle, eng->w_lm_head, eng->s_lm_head, eng->vocab_count,
+                                        reloc, 3u, cfg->rank, *eng->z2b, eng->stream_main)) {
+            std::fprintf(stderr, "[kimi_fast r%u] Z2B lm_head compression failed\n", cfg->rank);
+            delete eng;
+            return KIMI_FAST_ERR_CUDA;
         }
         return KIMI_FAST_OK;
     }
@@ -1195,6 +1233,7 @@ struct EngineInit {
             eng->dspark_cfg.adaptive    = 1u;
         }
 
+        if (auto zrc = enable_z2b_lm_head(); zrc != KIMI_FAST_OK) return zrc;
         if (!eng->capture_graphs()) {
             delete eng;
             return KIMI_FAST_ERR_CUDA;

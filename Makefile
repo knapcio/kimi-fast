@@ -23,6 +23,9 @@ CU_SRCS := \
 	src/kernels_dense_fp8.cu \
 	src/kernels_turbo_w4a8.cu \
 	src/turbo_boot.cu \
+	src/kernels_z2b_mxfp8.cu \
+	src/z2b_dense.cu \
+	src/z2b_boot.cu \
 	src/kernels_kda_mla.cu \
 	src/kernels_moe_trellis.cu \
 	src/moe_decode_wht.cu \
@@ -35,7 +38,8 @@ CU_SRCS := \
 
 CPP_SRCS := \
 	src/kimi_loader.cpp \
-	src/kimi_pack_bridge.cpp
+	src/kimi_pack_bridge.cpp \
+	src/z2b_mxfp8_codec.cpp
 
 DSPARK_LIB       := dspark_tree/libdspark_tree.a
 SPEC_BOOST_LIB   := spec_boost_v7/libkimi_spec_boost_v7.a
@@ -55,7 +59,7 @@ endif
 
 LIB_OBJS   := $(CU_SRCS:.cu=.o) $(CPP_SRCS:.cpp=.o)
 
-.PHONY: all clean bench dspark_lib test test-unit test-unit-build check gate
+.PHONY: all clean bench dspark_lib test test-unit test-unit-build check gate z2b-spill-check
 
 MODEL_DIR          ?= $(HOME)/models/Kimi-K3.1-Pro-exlr8-k1p5
 DRAFT_DIR          ?= $(HOME)/models/Kimi-K3.1-Pro-DSpark
@@ -100,16 +104,18 @@ $(NVME_CACHE_LIB): nvme_cache_v8/kimi_nvme_cache.h nvme_cache_v8/nvme_cache.cpp
 	$(MAKE) -C nvme_cache_v8 libkimi_nvme_cache_v8.a
 
 ifneq ($(KIMI_PREFILL_V7),0)
-$(PREFILL_V7_LIB): $(wildcard prefill_v7/*.cu prefill_v7/*.h prefill_v7/*.cuh) include/kimi_fast.h include/kimi_ptx.cuh include/kimi_turbo.cuh
+$(PREFILL_V7_LIB): $(wildcard prefill_v7/*.cu prefill_v7/*.h prefill_v7/*.cuh) include/kimi_fast.h include/kimi_ptx.cuh include/kimi_turbo.cuh include/kimi_z2b_hooks.cuh
 	$(MAKE) -C prefill_v7 CUDA_HOME="$(CUDA_HOME)" NVCC="$(NVCC)" build/libkimi_prefill_v7.a
 endif
 
 src/kernels_kda_mla.o: include/kimi_kda_tree.cuh include/kimi_kda_tree_dfs.cuh
 
-src/%.o: src/%.cu sched_v7/sched_page.h src/engine_state.h src/turbo_boot.h include/kimi_turbo.cuh src/kimi_prefill_v7_bridge.h include/kimi_fast.h include/kimi_fast_batch.h include/kimi_ptx.cuh include/kimi_kernels.cuh include/kimi_moe_decode_wht.h include/kimi_loader.h include/kimi_comm_v5_ext.h include/kimi_pack_bridge.h dspark_tree/kimi_dspark_tree.h spec_boost_v7/kimi_spec_boost_v7.h comm_v5/kimi_comm_v5.h comm_v5/comm_ptx_v5.cuh comm_v5/comm_decode_v5.cuh comm_v5/comm_prefill_v5.cuh sched_v7/sched_v7.h nvme_cache_v8/kimi_nvme_cache.h $(wildcard prefill_v7/*.cuh)
+Z2B_HDRS := include/kimi_z2b_mxfp8.h include/kimi_z2b_mxfp8_cuda.h include/kimi_z2b_hooks.cuh src/z2b_boot.h src/dense_slab_plan.h
+
+src/%.o: src/%.cu sched_v7/sched_page.h src/engine_state.h src/turbo_boot.h include/kimi_turbo.cuh $(Z2B_HDRS) src/kimi_prefill_v7_bridge.h include/kimi_fast.h include/kimi_fast_batch.h include/kimi_ptx.cuh include/kimi_kernels.cuh include/kimi_moe_decode_wht.h include/kimi_loader.h include/kimi_comm_v5_ext.h include/kimi_pack_bridge.h dspark_tree/kimi_dspark_tree.h spec_boost_v7/kimi_spec_boost_v7.h comm_v5/kimi_comm_v5.h comm_v5/comm_ptx_v5.cuh comm_v5/comm_decode_v5.cuh comm_v5/comm_prefill_v5.cuh sched_v7/sched_v7.h nvme_cache_v8/kimi_nvme_cache.h $(wildcard prefill_v7/*.cuh)
 	$(NVCC) $(NVCCFLAGS) -c $< -o $@
 
-src/%.o: src/%.cpp include/kimi_fast.h include/kimi_loader.h include/kimi_pack_bridge.h
+src/%.o: src/%.cpp include/kimi_fast.h include/kimi_loader.h include/kimi_pack_bridge.h include/kimi_z2b_mxfp8.h
 	$(CXX) $(CXXFLAGS) -c $< -o $@
 
 build/libkimi_fast.so: $(LIB_OBJS) $(ALL_LIBS) | build
@@ -134,6 +140,31 @@ build/test_v8_batch: bench/test_v8_batch.cu $(LIB_OBJS) $(ALL_LIBS) | build
 build/test_turbo_nvfp4: bench/test_turbo_nvfp4.cu include/kimi_turbo.cuh $(LIB_OBJS) $(ALL_LIBS) | build
 	$(NVCC) $(NVCCFLAGS) -Xcompiler -fopenmp bench/test_turbo_nvfp4.cu $(LIB_OBJS) $(ALL_LIBS) $(LDFLAGS) -o $@
 
+# Default-mode lossless Z2B-MXFP8: host codec (no GPU), GEMV / decode parity + cold-L2 speed (synthetic or --pack),
+# and the engine wiring test on a real rank pack (boot compression, hooks, prefill decode, RAM accounting).
+build/test_z2b_mxfp8_codec_host: bench/test_z2b_mxfp8_codec_host.cpp bench/z2b_mxfp8_synth.h src/z2b_mxfp8_codec.cpp include/kimi_z2b_mxfp8.h | build
+	$(CXX) -O2 -std=c++17 -Wall -Wextra -Iinclude -Ibench bench/test_z2b_mxfp8_codec_host.cpp src/z2b_mxfp8_codec.cpp -lpthread -o $@
+
+build/test_z2b_mxfp8_parity: bench/test_z2b_mxfp8_parity.cu bench/z2b_mxfp8_synth.h $(Z2B_HDRS) $(LIB_OBJS) $(ALL_LIBS) | build
+	$(NVCC) $(NVCCFLAGS) -Ibench bench/test_z2b_mxfp8_parity.cu $(LIB_OBJS) $(ALL_LIBS) $(LDFLAGS) -o $@
+
+build/test_z2b_engine_wire: bench/test_z2b_engine_wire.cu $(Z2B_HDRS) $(LIB_OBJS) $(ALL_LIBS) | build
+	$(NVCC) $(NVCCFLAGS) -Ipack_v6 bench/test_z2b_engine_wire.cu $(LIB_OBJS) $(ALL_LIBS) $(LDFLAGS) -o $@
+
+build/z2b_ptxas.log: src/kernels_z2b_mxfp8.cu src/z2b_dense.cu $(Z2B_HDRS) include/kimi_ptx.cuh include/kimi_kernels.cuh | build
+	( $(NVCC) $(NVCCFLAGS) -c src/kernels_z2b_mxfp8.cu -o build/z2b_ptxas_check.o && \
+	  $(NVCC) $(NVCCFLAGS) -c src/z2b_dense.cu -o build/z2b_dense_ptxas_check.o ) > $@ 2>&1 || (cat $@; exit 1)
+
+z2b-spill-check: build/z2b_ptxas.log
+	@grep -E "Compiling entry function|Used [0-9]+ registers|bytes stack frame" build/z2b_ptxas.log | sed 's/^/  /'
+	@if grep -qE "[1-9][0-9]* bytes (stack frame|spill stores|spill loads)" build/z2b_ptxas.log; then \
+		echo "[FAIL] Z2B kernels spill"; exit 1; \
+	fi; \
+	if grep -qiE "warning" build/z2b_ptxas.log; then \
+		echo "[FAIL] Z2B kernels compile with warnings"; exit 1; \
+	fi; \
+	echo "[PASS] Z2B kernels: 0 B stack frame, 0 B spills, 0 warnings"
+
 build/test_wide_single_read: bench/test_wide_single_read.cu $(LIB_OBJS) $(ALL_LIBS) | build
 	$(NVCC) $(NVCCFLAGS) bench/test_wide_single_read.cu $(LIB_OBJS) $(ALL_LIBS) $(LDFLAGS) -o $@
 
@@ -156,7 +187,8 @@ CHECK_CMD = python3 scripts/check_invariants.py \
 	$(if $(KIMI_NO_DRAFT_URL),--no-draft-url "$(KIMI_NO_DRAFT_URL)",) \
 	$(CHECK_FLAGS)
 
-test-unit-build: build/test_gumbel_golden build/test_kda_ares_parity build/test_wide_single_read build/test_turbo_nvfp4
+test-unit-build: build/test_gumbel_golden build/test_kda_ares_parity build/test_wide_single_read build/test_turbo_nvfp4 \
+                 build/test_z2b_mxfp8_codec_host build/test_z2b_mxfp8_parity
 	$(MAKE) -C comm_v5 CUDA_HOME="$(CUDA_HOME)" check-c17
 	$(MAKE) -C spec_boost_v7 CUDA_HOME="$(CUDA_HOME)" NVCC="$(NVCC)" test_spec_boost_v7 test_wave_l2_host test_wide_copy
 	$(MAKE) -C dspark_tree CUDA_HOME="$(CUDA_HOME)" NVCC="$(NVCC)" test_coupled_gumbel_gpu
@@ -192,6 +224,8 @@ test-unit: test-unit-build
 	run_step "build/test_wide_single_read" ./build/test_wide_single_read; \
 	run_step "spec_boost_v7/test_wide_copy" ./spec_boost_v7/test_wide_copy; \
 	run_step "build/test_turbo_nvfp4" ./build/test_turbo_nvfp4 --model-dir "$(MODEL_DIR)" --iters 5; \
+	run_step "build/test_z2b_mxfp8_codec_host" ./build/test_z2b_mxfp8_codec_host; \
+	run_step "build/test_z2b_mxfp8_parity --quick" ./build/test_z2b_mxfp8_parity --quick; \
 	run_step "spec_boost_v7/test_spec_boost_v7" env KIMI_DSPARK_DIR="$(DRAFT_DIR)" ./spec_boost_v7/test_spec_boost_v7; \
 	run_step "spec_boost_v7/test_wave_l2_host" ./spec_boost_v7/test_wave_l2_host; \
 	run_step "dspark_tree/test_coupled_gumbel_gpu" ./dspark_tree/test_coupled_gumbel_gpu; \

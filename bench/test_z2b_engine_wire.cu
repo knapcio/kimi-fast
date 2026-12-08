@@ -1,0 +1,723 @@
+// bench/test_z2b_engine_wire.cu — Default-mode Z2B-MXFP8 engine wiring on a real rank pack (GB10 sm_121a).
+//
+// Boots rank{R}.kimi through the engine's pack_v6 bridge, then:
+//   1. records reference outputs of every engine entry point that reads the compressed tensors (and of
+//      relocated neighbours) on the MXFP8 weights, and times the decode GEMVs over all layers,
+//   2. runs the boot compression (z2b_compress_layers + z2b_compress_lm_head) and measures its wall time and the
+//      MemAvailable delta (net RAM effect, including arenas, relocations and the decode scratch),
+//   3. replays every entry point through the original LoadedLayer pointers (now registry keys) and requires
+//      bit-identical outputs: decode GEMV (explicit M = 1/6/16, d_state M = 6, wide M = 24/48/64),
+//      launch_mxfp8_prefill_gemm and prefill_v7 L1-direct / repack paths (Z2B decoded into the scratch),
+//      plus MLA / MoE / KDA f_b tensors that were relocated out of the released slabs, and a CUDA graph of the
+//      d_state decode GEMVs (capture + replay; the prefill scratch decode must refuse capture),
+//   4. times the Z2B decode GEMVs (KDA fused 6-segment launch, 4-segment Z2B + 2-segment MXFP8 split, o_proj,
+//      lm_head, wide rows, prefill decode overhead) against step 1 and projects the per-step saving.
+// Exit code is non-zero on any parity failure or if nothing was compressed. Speed is reported, never asserted.
+//
+// Usage: test_z2b_engine_wire --pack-dir <dir with rank{R}.kimi> --rank R [--iters N] [--no-timing]
+//                             [--placement] [--verbose] [--only <case substring>]
+#include "kimi_kernels.cuh"
+#include "kimi_turbo.cuh"
+#include "kimi_pack_bridge.h"
+#include "kimi_z2b_mxfp8_cuda.h"
+#include "dense_mxfp8_v7.cuh"
+#include "../src/z2b_boot.h"
+
+#include <algorithm>
+#include <chrono>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <fstream>
+#include <functional>
+#include <string>
+#include <vector>
+
+#define CK(x) do { cudaError_t e_ = (x); if (e_ != cudaSuccess) { \
+    std::fprintf(stderr, "CUDA error %s at %s:%d\n", cudaGetErrorString(e_), __FILE__, __LINE__); std::exit(2); } } while (0)
+
+namespace {
+
+using kimi::Fp8Seg;
+using kimi::LoadedLayer;
+
+constexpr uint32_t H = KIMI_HIDDEN;
+constexpr uint32_t kMaxM = 512u;  // prefill rows exercised
+bool g_verbose = false;
+const char* g_only = nullptr;  // debug: run only cases whose name contains this substring
+bool g_timing = true;
+bool g_placement = false;
+
+double mem_available_mib() {
+    std::ifstream f("/proc/meminfo");
+    std::string k;
+    uint64_t v = 0;
+    std::string unit;
+    while (f >> k >> v >> unit) {
+        if (k == "MemAvailable:") return double(v) / 1024.0;
+    }
+    return 0.0;
+}
+
+template <class T>
+T* dalloc(size_t n) {
+    T* p = nullptr;
+    CK(cudaMalloc(&p, n * sizeof(T)));
+    CK(cudaMemset(p, 0, n * sizeof(T)));
+    return p;
+}
+
+// Quantized activations for K = 7168 and K = 2048, kMaxM rows each.
+struct Acts {
+    uint8_t *xq7 = nullptr, *xs7 = nullptr, *xq2 = nullptr, *xs2 = nullptr;
+};
+
+Acts make_acts() {
+    Acts a;
+    std::vector<uint16_t> h(size_t(kMaxM) * H);
+    uint64_t st = 0x9E3779B97F4A7C15ull;
+    for (auto& v : h) {
+        st = st * 6364136223846793005ull + 1442695040888963407ull;
+        const float f = float(int32_t(st >> 40) - (1 << 23)) / float(1 << 23);  // [-1, 1)
+        uint32_t u;
+        std::memcpy(&u, &f, 4);
+        v = uint16_t((u + 0x7FFFu + ((u >> 16) & 1u)) >> 16);
+    }
+    auto* x = dalloc<__nv_bfloat16>(h.size());
+    CK(cudaMemcpy(x, h.data(), h.size() * 2u, cudaMemcpyHostToDevice));
+    a.xq7 = dalloc<uint8_t>(size_t(kMaxM) * H);
+    a.xs7 = dalloc<uint8_t>(size_t(kMaxM) * H / 32u);
+    a.xq2 = dalloc<uint8_t>(size_t(kMaxM) * 2048u);
+    a.xs2 = dalloc<uint8_t>(size_t(kMaxM) * 64u);
+    kimi::launch_act_quant_bf16_to_mxfp8(x, a.xq7, a.xs7, kMaxM, H, nullptr, nullptr);
+    kimi::launch_act_quant_bf16_to_mxfp8(x, a.xq2, a.xs2, kMaxM, 2048u, nullptr, nullptr);
+    CK(cudaDeviceSynchronize());
+    cudaFree(x);
+    return a;
+}
+
+// One recorded entry point: run() writes `out_bytes` bytes at `out`.
+struct Case {
+    std::string name;
+    std::function<bool()> run;
+    void* out;
+    size_t out_bytes;
+    std::vector<uint8_t> ref;
+};
+
+struct Ctx {
+    std::vector<LoadedLayer>* layers = nullptr;
+    const uint8_t* w_lm = nullptr;
+    const uint8_t* s_lm = nullptr;
+    uint32_t vocab = 0u;
+    uint32_t kda = 0u, mla = 0u, moe = 0u, last = 0u;  // layer positions under test
+    Acts a;
+    KimiStepState* d_state = nullptr;
+    uint8_t* repack = nullptr;  // prefill_v7 repack staging: 8336 x 7168 + scales
+    size_t repack_bytes = 0u;
+};
+
+std::vector<Fp8Seg> kda_segs(const LoadedLayer& L, __nv_bfloat16* out, uint32_t M) {
+    const size_t ws = 2048ull * H, ss = 2048ull * (H / 32u);
+    return {{L.w_qkvg, L.s_qkvg, out, 2048u},
+            {L.w_qkvg + ws, L.s_qkvg + ss, out + size_t(M) * 2048u, 2048u},
+            {L.w_qkvg + 2u * ws, L.s_qkvg + 2u * ss, out + size_t(M) * 4096u, 2048u},
+            {L.w_qkvg + 3u * ws, L.s_qkvg + 3u * ss, out + size_t(M) * 6144u, 2048u},
+            {L.w_fa, L.s_fa, out + size_t(M) * 8192u, 128u},
+            {L.w_b, L.s_b, out + size_t(M) * 8320u, 16u}};
+}
+
+void add_gemv(std::vector<Case>& cs, const std::string& name, std::function<std::vector<Fp8Seg>(__nv_bfloat16*, uint32_t)> segs,
+              uint32_t total_n, uint32_t K, const Ctx& c, uint32_t M, bool use_state) {
+    auto* out = dalloc<__nv_bfloat16>(size_t(M) * total_n);
+    const uint8_t* xq = K == H ? c.a.xq7 : c.a.xq2;
+    const uint8_t* xs = K == H ? c.a.xs7 : c.a.xs2;
+    const KimiStepState* st = use_state ? c.d_state : nullptr;
+    cs.push_back({name + " M=" + std::to_string(M) + (use_state ? " (d_state)" : ""), [=]() {
+        const std::vector<Fp8Seg> s = segs(out, M);
+        return kimi::launch_mxfp8_gemv_multi(xq, xs, s.data(), uint32_t(s.size()), K, st, M, nullptr, nullptr);
+    }, out, size_t(M) * total_n * 2u, {}});
+}
+
+void build_gemv_cases(std::vector<Case>& cs, const Ctx& c) {
+    const auto& Ls = *c.layers;
+    const LoadedLayer* kda = &Ls[c.kda];
+    const LoadedLayer* mla = &Ls[c.mla];
+    const LoadedLayer* moe = &Ls[c.moe];
+    const LoadedLayer* last = &Ls[c.last];
+    for (uint32_t M : {1u, 6u, 16u, 24u, 48u, 64u}) {
+        add_gemv(cs, "KDA qkvg+f_a+b 6-seg", [=](__nv_bfloat16* o, uint32_t m) { return kda_segs(*kda, o, m); },
+                 8336u, H, c, M, false);
+    }
+    add_gemv(cs, "KDA qkvg+f_a+b 6-seg", [=](__nv_bfloat16* o, uint32_t m) { return kda_segs(*kda, o, m); },
+             8336u, H, c, 6u, true);
+    for (const LoadedLayer* L : {kda, mla, last}) {
+        for (uint32_t M : {1u, 6u, 16u, 48u}) {
+            add_gemv(cs, "o_proj L" + std::to_string(L->layer_idx),
+                     [=](__nv_bfloat16* o, uint32_t) { return std::vector<Fp8Seg>{{L->w_o, L->s_o, o, H}}; },
+                     H, 2048u, c, M, false);
+        }
+    }
+    const uint8_t* wl = c.w_lm;
+    const uint8_t* sl = c.s_lm;
+    const uint32_t V = c.vocab;
+    for (uint32_t M : {1u, 6u, 16u, 48u}) {
+        add_gemv(cs, "lm_head", [=](__nv_bfloat16* o, uint32_t) { return std::vector<Fp8Seg>{{wl, sl, o, V}}; },
+                 V, H, c, M, false);
+    }
+    // Relocated neighbours (still MXFP8, moved out of the released slabs).
+    add_gemv(cs, "KDA f_b (relocated)", [=](__nv_bfloat16* o, uint32_t) {
+        return std::vector<Fp8Seg>{{kda->w_fb, kda->s_fb, o, 2048u}}; }, 2048u, 128u, c, 6u, false);
+    add_gemv(cs, "MLA qa+kva+g+idx_wk (relocated)", [=](__nv_bfloat16* o, uint32_t m) {
+        std::vector<Fp8Seg> s = {{mla->w_qa, mla->s_qa, o, 1536u}, {mla->w_kva, mla->s_kva, o + m * 1536u, 576u},
+                                 {mla->w_g, mla->s_g, o + m * 2112u, 2048u}};
+        if (mla->w_idx_wk) s.push_back({mla->w_idx_wk, mla->s_idx_wk, o + m * 4160u, 128u});
+        return s; }, 4288u, H, c, 6u, false);
+    add_gemv(cs, "MoE down_proj (relocated)", [=](__nv_bfloat16* o, uint32_t) {
+        return std::vector<Fp8Seg>{{moe->w_down_proj, moe->s_down_proj, o, moe->down_count}}; },
+        moe->down_count, H, c, 6u, false);
+}
+
+void build_prefill_cases(std::vector<Case>& cs, const Ctx& c) {
+    const LoadedLayer* kda = &(*c.layers)[c.kda];
+    const LoadedLayer* mla = &(*c.layers)[c.mla];
+    const Acts a = c.a;
+    {
+        auto* out = dalloc<__nv_bfloat16>(size_t(300) * 2048u);
+        cs.push_back({"prefill_gemm qkvg k-seg M=300", [=]() {
+            return kimi::launch_mxfp8_prefill_gemm(a.xq7, a.xs7, kda->w_qkvg + 2048ull * H, kda->s_qkvg + 2048ull * (H / 32u),
+                                                   out, 300u, 2048u, H, nullptr);
+        }, out, size_t(300) * 2048u * 2u, {}});
+    }
+    {
+        auto* out = dalloc<__nv_bfloat16>(size_t(300) * H);
+        cs.push_back({"prefill_gemm o_proj (MLA layer) M=300", [=]() {
+            return kimi::launch_mxfp8_prefill_gemm(a.xq2, a.xs2, mla->w_o, mla->s_o, out, 300u, H, 2048u, nullptr);
+        }, out, size_t(300) * H * 2u, {}});
+    }
+    for (uint32_t M : {128u, 256u}) {
+        auto* out = dalloc<__nv_bfloat16>(size_t(M) * 8192u);
+        cs.push_back({"prefill_v7 l1_direct_qkvg M=" + std::to_string(M), [=]() {
+            return kimi_v7::launch_dense_mxfp8_l1_direct_qkvg_v7(a.xq7, a.xs7, kda->w_qkvg, kda->s_qkvg, out,
+                                                                 out + size_t(M) * 2048u, out + size_t(M) * 4096u,
+                                                                 out + size_t(M) * 6144u, M, H, nullptr);
+        }, out, size_t(M) * 8192u * 2u, {}});
+    }
+    {
+        auto* out = dalloc<__nv_bfloat16>(size_t(100) * H);
+        cs.push_back({"prefill_v7 l1_direct o_proj M=100", [=]() {
+            return kimi_v7::launch_dense_mxfp8_l1_direct_v7(a.xq2, a.xs2, kda->w_o, kda->s_o, out, 100u, H, 2048u, nullptr);
+        }, out, size_t(100) * H * 2u, {}});
+    }
+    {
+        // Repacked multi-segment path (q, k, v, g, f_a, b): the repack reads the decoded scratch copy.
+        constexpr uint32_t M = kMaxM;
+        auto* out = dalloc<__nv_bfloat16>(size_t(M) * 8336u);
+        uint8_t* stage = c.repack;
+        cs.push_back({"prefill_v7 repack_multi + multi GEMM M=512", [=]() {
+            const uint32_t n[6] = {2048u, 2048u, 2048u, 2048u, 128u, 16u};
+            const std::vector<Fp8Seg> src = kda_segs(*kda, out, M);
+            kimi_v7::Mxfp8RepackSeg rs[6];
+            kimi_v7::Mxfp8MultiSeg ms[6];
+            size_t off = 0u, row = 0u;
+            for (int i = 0; i < 6; i++) {
+                const size_t wb = (size_t(n[i]) * H + 255u) & ~size_t(255), sb = ((size_t(n[i]) * H / 32u) + 255u) & ~size_t(255);
+                rs[i].w_l1 = src[i].w; rs[i].ws_rm = src[i].s; rs[i].N = n[i];
+                rs[i].d_w = reinterpret_cast<uint2*>(stage + off);
+                rs[i].d_s = reinterpret_cast<uint16_t*>(stage + off + wb);
+                ms[i].d_w = rs[i].d_w; ms[i].d_s = rs[i].d_s; ms[i].N = n[i];
+                ms[i].out = out + row * M;
+                off += wb + sb;
+                row += n[i];
+            }
+            return kimi_v7::launch_repack_mxfp8_multi_v7(rs, 6u, H, nullptr) &&
+                   kimi_v7::launch_dense_mxfp8_multi_v7(a.xq7, a.xs7, ms, 6u, M, H, nullptr);
+        }, out, size_t(M) * 8336u * 2u, {}});
+    }
+}
+
+bool run_cases(std::vector<Case>& cs, bool record) {
+    bool ok = true;
+    for (Case& k : cs) {
+        if (g_only && k.name.find(g_only) == std::string::npos) continue;
+        if (g_verbose) std::printf("  .. %s\n", k.name.c_str()), std::fflush(stdout);
+        CK(cudaMemset(k.out, 0xFF, k.out_bytes));  // NaN poison
+        const bool launched = k.run();
+        const cudaError_t err = cudaDeviceSynchronize();
+        std::vector<uint8_t> h(k.out_bytes);
+        CK(cudaMemcpy(h.data(), k.out, k.out_bytes, cudaMemcpyDeviceToHost));
+        if (!launched || err != cudaSuccess) {
+            std::printf("  [FAIL] %s: launch failed (%s)\n", k.name.c_str(), cudaGetErrorString(err));
+            cudaGetLastError();
+            ok = false;
+            continue;
+        }
+        if (record) {
+            k.ref = std::move(h);
+            continue;
+        }
+        size_t bad = 0;
+        const auto* a = reinterpret_cast<const uint16_t*>(h.data());
+        const auto* b = reinterpret_cast<const uint16_t*>(k.ref.data());
+        for (size_t i = 0; i < k.out_bytes / 2u; i++) bad += (a[i] != b[i]);
+        std::printf("  [%s] %-44s %zu / %zu BF16 outputs differ\n", bad ? "FAIL" : "PASS", k.name.c_str(), bad,
+                    k.out_bytes / 2u);
+        ok &= (bad == 0u);
+    }
+    return ok;
+}
+
+// Average microseconds per call of fn(i) over i in [0, n), repeated `iters` times after one warm-up pass.
+double time_loop(uint32_t n, int iters, const std::function<void(uint32_t)>& fn) {
+    cudaEvent_t t0, t1;
+    CK(cudaEventCreate(&t0));
+    CK(cudaEventCreate(&t1));
+    for (uint32_t i = 0; i < n; i++) fn(i);
+    CK(cudaEventRecord(t0));
+    for (int it = 0; it < iters; it++) for (uint32_t i = 0; i < n; i++) fn(i);
+    CK(cudaEventRecord(t1));
+    CK(cudaEventSynchronize(t1));
+    CK(cudaGetLastError());
+    float ms = 0.0f;
+    CK(cudaEventElapsedTime(&ms, t0, t1));
+    cudaEventDestroy(t0);
+    cudaEventDestroy(t1);
+    return double(ms) * 1000.0 / double(iters) / double(n);
+}
+
+struct Timings {
+    double kda[3] = {}, o[3] = {}, lm[3] = {};     // M = 1, 6, 16
+    double kda_split[3] = {};                      // Z2B q/k/v/g + MXFP8 f_a/b (after compression only)
+    double kda_w[3] = {}, o_w[3] = {}, lm_w[3] = {};  // wide: M = 24 / 48 / 64
+    double pf_qkvg = 0.0, pf_o = 0.0;              // launch_mxfp8_prefill_gemm, M = 512
+};
+
+constexpr uint32_t kMs[3] = {1u, 6u, 16u};
+constexpr uint32_t kWide[3] = {24u, 48u, 64u};
+
+void time_all(const Ctx& c, int iters, Timings& t, const std::vector<std::pair<uint8_t*, uint8_t*>>* fab_raw) {
+    const auto& Ls = *c.layers;
+    std::vector<uint32_t> kda, all;
+    for (uint32_t l = 0; l < Ls.size(); l++) {
+        all.push_back(l);
+        if (!Ls[l].is_mla && Ls[l].w_qkvg) kda.push_back(l);
+    }
+    const size_t out_elems = std::max(size_t(64) * std::max(c.vocab, 8336u), size_t(kMaxM) * 8192u);
+    auto* out = dalloc<__nv_bfloat16>(out_elems);
+    const Acts a = c.a;
+    for (int mi = 0; mi < 3; mi++) {
+        const uint32_t M = kMs[mi];
+        t.kda[mi] = time_loop(uint32_t(kda.size()), iters, [&](uint32_t i) {
+            const auto s = kda_segs(Ls[kda[i]], out, M);
+            kimi::launch_mxfp8_gemv_multi(a.xq7, a.xs7, s.data(), 6u, H, nullptr, M, nullptr, nullptr);
+        });
+        if (fab_raw) {
+            t.kda_split[mi] = time_loop(uint32_t(kda.size()), iters, [&](uint32_t i) {
+                const auto s = kda_segs(Ls[kda[i]], out, M);
+                std::vector<Fp8Seg> raw2 = {s[4], s[5]};
+                raw2[0].w = (*fab_raw)[i].first;  raw2[0].s = (*fab_raw)[i].first + 128u * H;
+                raw2[1].w = (*fab_raw)[i].second; raw2[1].s = (*fab_raw)[i].second + 16u * H;
+                kimi::launch_mxfp8_gemv_multi(a.xq7, a.xs7, s.data(), 4u, H, nullptr, M, nullptr, nullptr);
+                kimi::launch_mxfp8_gemv_multi(a.xq7, a.xs7, raw2.data(), 2u, H, nullptr, M, nullptr, nullptr);
+            });
+        }
+        t.o[mi] = time_loop(uint32_t(all.size()), iters, [&](uint32_t i) {
+            const Fp8Seg s{Ls[all[i]].w_o, Ls[all[i]].s_o, out, H};
+            kimi::launch_mxfp8_gemv_multi(a.xq2, a.xs2, &s, 1u, 2048u, nullptr, M, nullptr, nullptr);
+        });
+        t.lm[mi] = time_loop(1u, iters * 4, [&](uint32_t) {
+            const Fp8Seg s{c.w_lm, c.s_lm, out, c.vocab};
+            kimi::launch_mxfp8_gemv_multi(a.xq7, a.xs7, &s, 1u, H, nullptr, M, nullptr, nullptr);
+        });
+        const uint32_t W = kWide[mi];
+        t.kda_w[mi] = time_loop(uint32_t(kda.size()), std::max(1, iters / 2), [&](uint32_t i) {
+            const auto s = kda_segs(Ls[kda[i]], out, W);
+            kimi::launch_mxfp8_gemv_multi(a.xq7, a.xs7, s.data(), 6u, H, nullptr, W, nullptr, nullptr);
+        });
+        t.o_w[mi] = time_loop(uint32_t(all.size()), std::max(1, iters / 2), [&](uint32_t i) {
+            const Fp8Seg s{Ls[all[i]].w_o, Ls[all[i]].s_o, out, H};
+            kimi::launch_mxfp8_gemv_multi(a.xq2, a.xs2, &s, 1u, 2048u, nullptr, W, nullptr, nullptr);
+        });
+        t.lm_w[mi] = time_loop(1u, iters * 2, [&](uint32_t) {
+            const Fp8Seg s{c.w_lm, c.s_lm, out, c.vocab};
+            kimi::launch_mxfp8_gemv_multi(a.xq7, a.xs7, &s, 1u, H, nullptr, W, nullptr, nullptr);
+        });
+    }
+    t.pf_qkvg = time_loop(uint32_t(kda.size()), 1, [&](uint32_t i) {
+        kimi::launch_mxfp8_prefill_gemm(a.xq7, a.xs7, Ls[kda[i]].w_qkvg, Ls[kda[i]].s_qkvg, out, kMaxM, 8192u, H, nullptr);
+    });
+    t.pf_o = time_loop(uint32_t(all.size()), 1, [&](uint32_t i) {
+        kimi::launch_mxfp8_prefill_gemm(a.xq2, a.xs2, Ls[all[i]].w_o, Ls[all[i]].s_o, out, kMaxM, H, 2048u, nullptr);
+    });
+    cudaFree(out);
+}
+
+void print_timings(const Timings& r, const Timings& z, uint32_t n_kda, uint32_t n_all) {
+    std::printf("\n=== Decode GEMV, all layers in sequence (cold weights), us per launch: MXFP8 -> Z2B ===\n");
+    for (int mi = 0; mi < 3; mi++) {
+        const double dk = r.kda[mi] - z.kda[mi], ds = r.kda[mi] - z.kda_split[mi];
+        const double dop = r.o[mi] - z.o[mi], dl = r.lm[mi] - z.lm[mi];
+        std::printf("  M=%-2u KDA 6-seg fused %7.1f -> %7.1f (%+6.1f us/layer, %.3fx) | split Z2B4+MXFP8-2 %7.1f "
+                    "(%+6.1f us/layer, %.3fx)\n", kMs[mi], r.kda[mi], z.kda[mi], -dk, r.kda[mi] / z.kda[mi],
+                    z.kda_split[mi], -ds, r.kda[mi] / z.kda_split[mi]);
+        std::printf("       o_proj           %7.1f -> %7.1f (%+6.1f us/layer, %.3fx) | lm_head %7.1f -> %7.1f "
+                    "(%+6.1f us, %.3fx)\n", r.o[mi], z.o[mi], -dop, r.o[mi] / z.o[mi], r.lm[mi], z.lm[mi], -dl,
+                    r.lm[mi] / z.lm[mi]);
+        const double step = (double(n_kda) * dk + double(n_all) * dop + dl) / 1000.0;
+        std::printf("       projected saving per decode step: %.3f ms (%u x KDA + %u x o_proj + lm_head)\n", step,
+                    n_kda, n_all);
+    }
+    std::printf("\n=== Wide verification (explicit 17..64 rows: multi-tile Z2B kernel) ===\n");
+    for (int mi = 0; mi < 3; mi++) {
+        const double dk = double(n_kda) * (z.kda_w[mi] - r.kda_w[mi]) / 1000.0;
+        const double dop = double(n_all) * (z.o_w[mi] - r.o_w[mi]) / 1000.0;
+        const double dl = (z.lm_w[mi] - r.lm_w[mi]) / 1000.0;
+        std::printf("  M=%-2u KDA 6-seg %7.1f -> %7.1f us/layer (%.3fx) | o_proj %6.1f -> %6.1f (%.3fx) | lm_head "
+                    "%7.1f -> %7.1f (%.3fx) | step %+.3f ms\n", kWide[mi], r.kda_w[mi], z.kda_w[mi],
+                    r.kda_w[mi] / z.kda_w[mi], r.o_w[mi], z.o_w[mi], r.o_w[mi] / z.o_w[mi], r.lm_w[mi], z.lm_w[mi],
+                    r.lm_w[mi] / z.lm_w[mi], dk + dop + dl);
+    }
+    std::printf("\n=== Prefill GEMM M=512 (Z2B decoded into the stream scratch first) ===\n");
+    std::printf("  qkvg 8192x7168 %8.1f -> %8.1f us/layer (+%.1f us decode)\n", r.pf_qkvg, z.pf_qkvg, z.pf_qkvg - r.pf_qkvg);
+    std::printf("  o_proj         %8.1f -> %8.1f us/layer (+%.1f us decode)\n", r.pf_o, z.pf_o, z.pf_o - r.pf_o);
+}
+
+// --placement: the same bytes timed from the engine's memory (pack_v6 / HOST_NUMA VMM arenas) and from cudaMalloc.
+struct Placement {
+    std::vector<std::vector<Fp8Seg>> raw_kda;  // cudaMalloc copies of every KDA 6-segment launch (before compression)
+    std::vector<void*> bufs;
+};
+
+void place_raw_kda(const Ctx& c, Placement& pl, __nv_bfloat16* out) {
+    for (const auto& L : *c.layers) {
+        if (L.is_mla || !L.w_qkvg) continue;
+        std::vector<Fp8Seg> segs = kda_segs(L, out, 16u);
+        for (auto& sg : segs) {
+            const size_t wb = size_t(sg.N) * H, sb = wb / 32u;
+            uint8_t* d = dalloc<uint8_t>(wb + sb + 256u);
+            CK(cudaMemcpy(d, sg.w, wb, cudaMemcpyDefault));
+            CK(cudaMemcpy(d + ((wb + 255u) & ~size_t(255)), sg.s, sb, cudaMemcpyDefault));
+            sg.w = d;
+            sg.s = d + ((wb + 255u) & ~size_t(255));
+            pl.bufs.push_back(d);
+        }
+        pl.raw_kda.push_back(segs);
+    }
+}
+
+// cudaMalloc copy of the Z2B tensor behind `v` (a registered view or sub-view of a blob starting 256 B before
+// the panels of its first row tile).
+kimi_z2b::Z2bView place_z2b(const kimi_z2b::Z2bView& full, Placement& pl) {
+    const uint8_t* blob = reinterpret_cast<const uint8_t*>(full.panels) - kimi_z2b::Z2B_ALIGN;
+    kimi_z2b::Z2bHeader h;
+    CK(cudaMemcpy(&h, blob, sizeof(h), cudaMemcpyDefault));
+    const size_t total = kimi_z2b::z2b_layout(h).total;
+    uint8_t* d = dalloc<uint8_t>(total);
+    CK(cudaMemcpy(d, blob, total, cudaMemcpyDefault));
+    pl.bufs.push_back(d);
+    return kimi_z2b::z2b_view_from_blob(d, h);
+}
+
+void time_placement(const Ctx& c, const Placement& pl, int iters) {
+    const auto& Ls = *c.layers;
+    std::vector<std::vector<kimi::Z2bSeg>> zk_arena, zk_dev;
+    std::vector<kimi::Z2bSeg> zo_arena, zo_dev;
+    Placement own;
+    auto* out = dalloc<__nv_bfloat16>(size_t(16) * std::max(c.vocab, 8336u));
+    for (const auto& L : Ls) {
+        kimi_z2b::Z2bView v{};
+        if (kimi::z2b_resolve(L.w_o, L.s_o, H, 2048u, &v) == 1) {
+            zo_arena.push_back({v, out});
+            zo_dev.push_back({place_z2b(v, own), out});
+        }
+        if (L.is_mla || !L.w_qkvg) continue;
+        std::vector<kimi::Z2bSeg> a, d;
+        kimi_z2b::Z2bView q{}, fa{}, b{};
+        if (kimi::z2b_resolve(L.w_qkvg, L.s_qkvg, 8192u, H, &q) != 1 || kimi::z2b_resolve(L.w_fa, L.s_fa, 128u, H, &fa) != 1 ||
+            kimi::z2b_resolve(L.w_b, L.s_b, 16u, H, &b) != 1) {
+            continue;
+        }
+        const kimi_z2b::Z2bView qd = place_z2b(q, own), fad = place_z2b(fa, own), bd = place_z2b(b, own);
+        for (uint32_t i = 0; i < 4u; i++) {
+            a.push_back({kimi_z2b::z2b_subview(q, i * 2048u, 2048u), out + size_t(16) * 2048u * i});
+            d.push_back({kimi_z2b::z2b_subview(qd, i * 2048u, 2048u), out + size_t(16) * 2048u * i});
+        }
+        a.push_back({fa, out + 16u * 8192u});
+        a.push_back({b, out + 16u * 8320u});
+        d.push_back({fad, out + 16u * 8192u});
+        d.push_back({bd, out + 16u * 8320u});
+        zk_arena.push_back(a);
+        zk_dev.push_back(d);
+    }
+    kimi_z2b::Z2bView lmv{};
+    const bool lm = kimi::z2b_resolve(c.w_lm, c.s_lm, c.vocab, H, &lmv) == 1;
+    const kimi_z2b::Z2bView lmd = lm ? place_z2b(lmv, own) : lmv;
+    std::printf("\n=== Placement (us per launch): MXFP8 pack VMM | MXFP8 cudaMalloc | Z2B HOST_NUMA arena | Z2B cudaMalloc ===\n");
+    const Acts a = c.a;
+    for (uint32_t M : kMs) {
+        const double rv = 0.0;
+        (void)rv;
+        const double rd = time_loop(uint32_t(pl.raw_kda.size()), iters, [&](uint32_t i) {
+            std::vector<Fp8Seg> s = pl.raw_kda[i];
+            for (int k = 0; k < 6; k++) s[k].out = out + size_t(16) * (k < 4 ? 2048u * k : (k == 4 ? 8192u : 8320u));
+            kimi::launch_mxfp8_gemv_multi(a.xq7, a.xs7, s.data(), 6u, H, nullptr, M, nullptr, nullptr);
+        });
+        const double za = time_loop(uint32_t(zk_arena.size()), iters, [&](uint32_t i) {
+            kimi::launch_z2b_mxfp8_gemv_multi(a.xq7, a.xs7, zk_arena[i].data(), 6u, H, nullptr, M, nullptr);
+        });
+        const double zd = time_loop(uint32_t(zk_dev.size()), iters, [&](uint32_t i) {
+            kimi::launch_z2b_mxfp8_gemv_multi(a.xq7, a.xs7, zk_dev[i].data(), 6u, H, nullptr, M, nullptr);
+        });
+        const double oa = time_loop(uint32_t(zo_arena.size()), iters, [&](uint32_t i) {
+            kimi::launch_z2b_mxfp8_gemv_multi(a.xq2, a.xs2, &zo_arena[i], 1u, 2048u, nullptr, M, nullptr);
+        });
+        const double od = time_loop(uint32_t(zo_dev.size()), iters, [&](uint32_t i) {
+            kimi::launch_z2b_mxfp8_gemv_multi(a.xq2, a.xs2, &zo_dev[i], 1u, 2048u, nullptr, M, nullptr);
+        });
+        double la = 0.0, ld = 0.0;
+        if (lm) {
+            const kimi::Z2bSeg sa{lmv, out}, sd{lmd, out};
+            la = time_loop(1u, iters * 4, [&](uint32_t) { kimi::launch_z2b_mxfp8_gemv_multi(a.xq7, a.xs7, &sa, 1u, H, nullptr, M, nullptr); });
+            ld = time_loop(1u, iters * 4, [&](uint32_t) { kimi::launch_z2b_mxfp8_gemv_multi(a.xq7, a.xs7, &sd, 1u, H, nullptr, M, nullptr); });
+        }
+        std::printf("  M=%-2u KDA 6-seg: MXFP8 cudaMalloc %7.1f | Z2B arena %7.1f | Z2B cudaMalloc %7.1f\n"
+                    "       o_proj:    Z2B arena %6.1f | Z2B cudaMalloc %6.1f;  lm_head: Z2B arena %7.1f | Z2B cudaMalloc %7.1f\n",
+                    M, rd, za, zd, oa, od, la, ld);
+    }
+    // Wide rows: 16-row Z2B tiles (the hook) vs Z2B decoded into a cudaMalloc scratch + one MXFP8 wide launch.
+    uint8_t* scr = dalloc<uint8_t>(size_t(std::max(c.vocab, 8336u)) * (H + H / 32u) + 16u * 256u);
+    auto* wout = dalloc<__nv_bfloat16>(size_t(64) * std::max(c.vocab, 8336u));
+    auto decode_to = [&](const std::vector<kimi::Z2bSeg>& zs, std::vector<Fp8Seg>& fs, uint32_t K) {
+        size_t off = 0u;
+        fs.clear();
+        for (const auto& z : zs) {
+            uint8_t* w = scr + off;
+            uint8_t* sc = w + ((size_t(z.w.N) * K + 255u) & ~size_t(255));
+            kimi::launch_z2b_mxfp8_decode_l1(z.w, w, sc, nullptr);
+            fs.push_back({w, sc, z.out, z.w.N});
+            off += ((size_t(z.w.N) * K + 255u) & ~size_t(255)) + ((size_t(z.w.N) * K / 32u + 255u) & ~size_t(255));
+        }
+    };
+    std::printf("\n=== Wide rows (us per launch): MXFP8 pack | MXFP8 cudaMalloc | Z2B 16-row tiles | Z2B decode->scratch+MXFP8 ===\n");
+    for (uint32_t W : kWide) {
+        std::vector<Fp8Seg> fs;
+        const double rd = time_loop(uint32_t(pl.raw_kda.size()), std::max(1, iters / 2), [&](uint32_t i) {
+            std::vector<Fp8Seg> s = pl.raw_kda[i];
+            for (int k = 0; k < 6; k++) s[k].out = wout + size_t(W) * (k < 4 ? 2048u * k : (k == 4 ? 8192u : 8320u));
+            kimi::launch_mxfp8_gemv_multi(a.xq7, a.xs7, s.data(), 6u, H, nullptr, W, nullptr, nullptr);
+        });
+        const double dz = time_loop(uint32_t(zk_dev.size()), std::max(1, iters / 2), [&](uint32_t i) {
+            std::vector<kimi::Z2bSeg> zs = zk_dev[i];
+            for (int k = 0; k < 6; k++) zs[k].out = wout + size_t(W) * (k < 4 ? 2048u * k : (k == 4 ? 8192u : 8320u));
+            decode_to(zs, fs, H);
+            kimi::launch_mxfp8_gemv_multi(a.xq7, a.xs7, fs.data(), 6u, H, nullptr, W, nullptr, nullptr);
+        });
+        double od = 0.0, ld = 0.0;
+        if (W == 48u) {
+            od = time_loop(uint32_t(zo_dev.size()), std::max(1, iters / 2), [&](uint32_t i) {
+                std::vector<kimi::Z2bSeg> zs{{zo_dev[i].w, wout}};
+                decode_to(zs, fs, 2048u);
+                kimi::launch_mxfp8_gemv_multi(a.xq2, a.xs2, fs.data(), 1u, 2048u, nullptr, W, nullptr, nullptr);
+            });
+            if (lm) {
+                ld = time_loop(1u, iters, [&](uint32_t) {
+                    std::vector<kimi::Z2bSeg> zs{{lmd, wout}};
+                    decode_to(zs, fs, H);
+                    kimi::launch_mxfp8_gemv_multi(a.xq7, a.xs7, fs.data(), 1u, H, nullptr, W, nullptr, nullptr);
+                });
+            }
+        }
+        std::printf("  M=%-2u KDA 6-seg: MXFP8 cudaMalloc %7.1f | Z2B decode+MXFP8 %7.1f", W, rd, dz);
+        if (W == 48u) std::printf("  | o_proj decode+MXFP8 %6.1f | lm_head decode+MXFP8 %7.1f", od, ld);
+        std::printf("\n");
+    }
+    cudaFree(scr);
+    cudaFree(wout);
+    for (void* p : own.bufs) cudaFree(p);
+    cudaFree(out);
+}
+
+// Decode graph compatibility: capture the d_state-driven KDA 6-segment, o_proj and lm_head GEMVs through the hooks
+// into a CUDA graph, replay it and compare with direct launches; the Z2B -> MXFP8 decode must refuse capture.
+bool graph_capture_ok(const Ctx& c) {
+    const LoadedLayer& L = (*c.layers)[c.kda];
+    const size_t n_out = size_t(16) * (8336u + H + c.vocab);
+    auto* ref = dalloc<__nv_bfloat16>(n_out);
+    auto* got = dalloc<__nv_bfloat16>(n_out);
+    auto enqueue = [&](__nv_bfloat16* o, cudaStream_t st) {
+        const auto s = kda_segs(L, o, 16u);
+        const Fp8Seg os{L.w_o, L.s_o, o + 16u * 8336u, H};
+        const Fp8Seg ls{c.w_lm, c.s_lm, o + 16u * (8336u + H), c.vocab};
+        return kimi::launch_mxfp8_gemv_multi(c.a.xq7, c.a.xs7, s.data(), 6u, H, c.d_state, 16u, nullptr, st) &&
+               kimi::launch_mxfp8_gemv_multi(c.a.xq2, c.a.xs2, &os, 1u, 2048u, c.d_state, 16u, nullptr, st) &&
+               kimi::launch_mxfp8_gemv_multi(c.a.xq7, c.a.xs7, &ls, 1u, H, c.d_state, 16u, nullptr, st);
+    };
+    cudaStream_t st;
+    CK(cudaStreamCreateWithFlags(&st, cudaStreamNonBlocking));
+    CK(cudaMemset(ref, 0xFF, n_out * 2u));
+    CK(cudaMemset(got, 0xFF, n_out * 2u));
+    bool ok = enqueue(ref, st);
+    CK(cudaStreamSynchronize(st));
+    cudaGraph_t g = nullptr;
+    cudaGraphExec_t ge = nullptr;
+    CK(cudaStreamBeginCapture(st, cudaStreamCaptureModeRelaxed));
+    ok = enqueue(got, st) && ok;
+    // Prefill-only decode into the scratch must refuse to be recorded (and must not break the capture).
+    const uint8_t* w = L.w_o;
+    const uint8_t* sc = L.s_o;
+    uint32_t rows = H;
+    const bool refused = !kimi::turbo_materialize_l1(&w, &sc, &rows, 1u, 2048u, st);
+    CK(cudaStreamEndCapture(st, &g));
+    CK(cudaGraphInstantiate(&ge, g, 0));
+    for (int i = 0; i < 3; i++) CK(cudaGraphLaunch(ge, st));
+    CK(cudaStreamSynchronize(st));
+    std::vector<uint16_t> a(n_out), b(n_out);
+    CK(cudaMemcpy(a.data(), ref, n_out * 2u, cudaMemcpyDeviceToHost));
+    CK(cudaMemcpy(b.data(), got, n_out * 2u, cudaMemcpyDeviceToHost));
+    size_t bad = 0;
+    for (size_t i = 0; i < n_out; i++) bad += (a[i] != b[i]);
+    cudaGraphExecDestroy(ge);
+    cudaGraphDestroy(g);
+    cudaStreamDestroy(st);
+    cudaFree(ref);
+    cudaFree(got);
+    ok = ok && bad == 0u && refused;
+    std::printf("  [%s] CUDA graph capture + 3 replays of KDA 6-seg / o_proj / lm_head (d_state M=6): %zu of %zu differ; "
+                "scratch decode %s under capture\n", ok ? "PASS" : "FAIL", bad, n_out, refused ? "refused" : "NOT refused");
+    return ok;
+}
+
+uint32_t pick_layer(const std::vector<LoadedLayer>& Ls, bool mla, bool dense_ffn_ok) {
+    for (uint32_t l = 1; l < Ls.size(); l++) {
+        if (Ls[l].is_mla == mla && (dense_ffn_ok || !Ls[l].is_dense_ffn) && (mla || Ls[l].w_qkvg)) return l;
+    }
+    return 0u;
+}
+
+}  // namespace
+
+int main(int argc, char** argv) {
+    std::string dir;
+    uint32_t rank = 0u;
+    int iters = 5;
+    for (int i = 1; i < argc; i++) {
+        if (!std::strcmp(argv[i], "--pack-dir") && i + 1 < argc) dir = argv[++i];
+        else if (!std::strcmp(argv[i], "--rank") && i + 1 < argc) rank = uint32_t(std::atoi(argv[++i]));
+        else if (!std::strcmp(argv[i], "--iters") && i + 1 < argc) iters = std::max(1, std::atoi(argv[++i]));
+        else if (!std::strcmp(argv[i], "--verbose")) g_verbose = true;
+        else if (!std::strcmp(argv[i], "--only") && i + 1 < argc) g_only = argv[++i];
+        else if (!std::strcmp(argv[i], "--no-timing")) g_timing = false;
+        else if (!std::strcmp(argv[i], "--placement")) g_placement = true;
+        else {
+            std::fprintf(stderr, "usage: %s --pack-dir DIR --rank R [--iters N]\n", argv[0]);
+            return 2;
+        }
+    }
+    if (dir.empty()) {
+        std::fprintf(stderr, "usage: %s --pack-dir DIR --rank R [--iters N]\n", argv[0]);
+        return 2;
+    }
+    CK(cudaFree(nullptr));
+    const double mem0 = mem_available_mib();
+    kimi::PackV6OwnedHandle* pack = nullptr;
+    std::vector<LoadedLayer> layers;
+    kimi::HostNumaBuf embed;
+    uint8_t *w_lm = nullptr, *s_lm = nullptr;
+    __nv_bfloat16 *fnorm = nullptr, *rnorm = nullptr, *rproj = nullptr;
+    kimi::LoadedDSpark dspark;
+    auto t0 = std::chrono::steady_clock::now();
+    if (!kimi::try_load_pack_v6_bridge(dir, rank, 6u, KIMI_NUM_LAYERS, false, &pack, layers, embed, &w_lm, &s_lm,
+                                       &fnorm, &rnorm, &rproj, dspark)) {
+        std::fprintf(stderr, "pack load failed (%s rank %u)\n", dir.c_str(), rank);
+        return 2;
+    }
+    const double load_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+    const double mem1 = mem_available_mib();
+    std::printf("pack rank%u loaded in %.1f s, MemAvailable %.0f -> %.0f MiB\n", rank, load_s, mem0, mem1);
+
+    Ctx c;
+    c.layers = &layers;
+    c.w_lm = w_lm;
+    c.s_lm = s_lm;
+    c.vocab = (rank < 4u) ? 27312u : 27296u;
+    c.kda = pick_layer(layers, false, false);
+    c.mla = pick_layer(layers, true, false);
+    c.moe = c.kda;
+    c.last = uint32_t(layers.size() - 1u);
+    c.a = make_acts();
+    c.d_state = dalloc<KimiStepState>(1);
+    const uint32_t six = 6u;
+    CK(cudaMemcpy(&c.d_state->active_rows, &six, 4u, cudaMemcpyHostToDevice));
+    c.repack_bytes = 8336ull * H + 8336ull * H / 32u + 12u * 256u;
+    c.repack = dalloc<uint8_t>(c.repack_bytes);
+    std::printf("layers under test: KDA L%u, MLA L%u, last L%u; local vocab %u\n", layers[c.kda].layer_idx,
+                layers[c.mla].layer_idx, layers[c.last].layer_idx, c.vocab);
+
+    std::vector<Case> cases;
+    build_gemv_cases(cases, c);
+    build_prefill_cases(cases, c);
+    bool ok = run_cases(cases, true);
+    Timings tr, tz;
+    if (g_timing) time_all(c, iters, tr, nullptr);
+    Placement pl;
+    if (g_placement) {
+        auto* pout = dalloc<__nv_bfloat16>(size_t(16) * 8336u);
+        place_raw_kda(c, pl, pout);
+        pl.bufs.push_back(pout);
+    }
+    // MXFP8 copies of every KDA f_a / b (for the split-launch timing after compression): weights then scales.
+    std::vector<std::pair<uint8_t*, uint8_t*>> fab;
+    uint32_t n_kda = 0u;
+    for (const auto& L : layers) {
+        if (L.is_mla || !L.w_qkvg) continue;
+        n_kda++;
+        auto* fa = dalloc<uint8_t>(128ull * H + 128ull * H / 32u);
+        auto* b = dalloc<uint8_t>(16ull * H + 16ull * H / 32u);
+        CK(cudaMemcpy(fa, L.w_fa, 128ull * H, cudaMemcpyDefault));
+        CK(cudaMemcpy(fa + 128ull * H, L.s_fa, 128ull * H / 32u, cudaMemcpyDefault));
+        CK(cudaMemcpy(b, L.w_b, 16ull * H, cudaMemcpyDefault));
+        CK(cudaMemcpy(b + 16ull * H, L.s_b, 16ull * H / 32u, cudaMemcpyDefault));
+        fab.push_back({fa, b});
+    }
+    CK(cudaDeviceSynchronize());
+
+    cudaStream_t st;
+    CK(cudaStreamCreateWithFlags(&st, cudaStreamNonBlocking));
+    kimi::Z2bBootState z;
+    __nv_bfloat16** const reloc[3] = {&fnorm, &rnorm, &rproj};
+    const double mem2 = mem_available_mib();
+    t0 = std::chrono::steady_clock::now();
+    bool boot_ok = kimi::z2b_compress_layers(layers, KIMI_NUM_LAYERS, pack, rank, z, st);
+    const double dense_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+    boot_ok = boot_ok && kimi::z2b_compress_lm_head(pack, w_lm, s_lm, c.vocab, reloc, 3u, rank, z, st);
+    const double boot_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+    CK(cudaDeviceSynchronize());
+    const double mem3 = mem_available_mib();
+    std::printf("\n=== Boot compression ===\n  dense %.2f s, total (dense + lm_head) %.2f s; %u tensors Z2B, %u kept MXFP8\n"
+                "  MemAvailable %.0f -> %.0f MiB: net %+.1f MiB (released %.1f, arenas %.1f, scratch %.1f MiB)\n",
+                dense_s, boot_s, z.tensors, z.kept_raw, mem2, mem3, mem3 - mem2, double(z.released_bytes) / 1048576.0,
+                double(z.arena_bytes) / 1048576.0, double(z.scratch_bytes) / 1048576.0);
+    if (!boot_ok || z.tensors == 0u) {
+        std::printf("[FAIL] boot compression (ok=%d, tensors=%u)\n", int(boot_ok), z.tensors);
+        return 1;
+    }
+
+    std::printf("\n=== Parity through the engine entry points (original pointers = Z2B keys) ===\n");
+    ok &= run_cases(cases, false);
+    ok &= graph_capture_ok(c);
+    if (g_timing) {
+        time_all(c, iters, tz, &fab);
+        print_timings(tr, tz, n_kda, uint32_t(layers.size()));
+    }
+    if (g_placement) time_placement(c, pl, iters);
+    for (void* p : pl.bufs) cudaFree(p);
+
+    for (auto& p : fab) { cudaFree(p.first); cudaFree(p.second); }
+    kimi::z2b_release(z);
+    for (auto& L : layers) L.moe_tp6_buf.ptr = nullptr;
+    embed.free();
+    kimi::free_pack_v6_bridge(pack);
+    std::printf("\n%s\n", ok ? "[PASS] Z2B engine wiring: every entry point bit-identical to MXFP8"
+                              : "[FAIL] Z2B engine wiring");
+    return ok ? 0 : 1;
+}
