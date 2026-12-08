@@ -1261,8 +1261,8 @@ impl FastEngine {
         Self::open_with_turbo(lib, p, false)
     }
 
-    /// Like [`FastEngine::open`]; `enable_turbo` selects the opt-in lossy W4A8 dense decode weights
-    /// (`--turbo`). Every rank of a cluster must pass the same value (checked by the startup digest).
+    /// Like [`FastEngine::open`]; `enable_turbo` selects the opt-in lossy W4A8 / W6A8 dense decode weights
+    /// (`--turbo`, mix fixed by the library's build profile). Every rank of a cluster must pass the same value (checked by the startup digest).
     pub fn open_with_turbo(
         lib: KimiFastLib,
         p: &InitParams<'_>,

@@ -1,7 +1,7 @@
-// kernels_turbo_w6a8.cu — W6A8 dense decode path for Blackwell sm_121a (prototype, not wired into the engine).
+// kernels_turbo_w6a8.cu — W6A8 dense decode path for Blackwell sm_121a (--turbo profiles 1 and 2).
 //
 //   * Boot quantizer: MXFP8 L1 tiles -> MXFP6 W6 tiles (E2M3 + UE8M0 / 32, see include/kimi_turbo_w6a8.cuh).
-//   * Exact W6 -> MXFP8 L1 expansion (parity reference and future prefill consumers).
+//   * Exact W6 -> MXFP8 L1 expansion (prefill consumers via the --turbo materialize hook, parity reference).
 //   * Decode GEMV (M = 1..16, and 17..64 explicit rows in one weight pass): mma.sync m16n8k32
 //     kind::mxf8f6f4 with E4M3 activations x E2M3 weights.
 #include "kimi_kernels.cuh"
@@ -302,22 +302,24 @@ void kimi_w6a8_gemv_kernel(
 }
 
 template <int MT, int WN, int WK, int KU, int OCC>
-void launch_w6a8_chunk(const uint8_t* xq, const uint8_t* xs, const W6Seg* segs, uint32_t num_segs,
-                       uint32_t K, const KimiStepState* d_state, uint32_t explicit_m, cudaStream_t stream)
+cudaError_t launch_w6a8_chunk(const uint8_t* xq, const uint8_t* xs, const W6Seg* segs, uint32_t num_segs,
+                              uint32_t K, const KimiStepState* d_state, uint32_t explicit_m, cudaStream_t stream)
 {
-    constexpr uint32_t ROWS_CTA = WN * 8 * MT;
+    constexpr uint64_t ROWS_CTA = WN * 8 * MT;
     W6SegPack sp{};
     sp.num = num_segs;
     sp.row0[0] = 0u;
+    uint64_t row = 0ull;  // segment starts in 64 bits: the kernel indexes rows in 32 bits, so reject overflow
     for (uint32_t i = 0u; i < num_segs; i++) {
         sp.s[i] = segs[i];
-        uint32_t next_r = sp.row0[i] + segs[i].N;
-        if (i + 1u < num_segs) next_r = ((next_r + ROWS_CTA - 1u) / ROWS_CTA) * ROWS_CTA;
-        sp.row0[i + 1u] = next_r;
+        row += segs[i].N;
+        if (i + 1u < num_segs) row = ((row + ROWS_CTA - 1ull) / ROWS_CTA) * ROWS_CTA;
+        if (row > 0xFFFFFFFFull - ROWS_CTA) return cudaErrorInvalidValue;
+        sp.row0[i + 1u] = uint32_t(row);
     }
     const uint32_t total_n = sp.row0[num_segs];
-    if (total_n == 0u) return;
-    const uint32_t grid = (total_n + ROWS_CTA - 1u) / ROWS_CTA;
+    if (total_n == 0u) return cudaErrorInvalidValue;
+    const uint32_t grid = uint32_t((uint64_t(total_n) + ROWS_CTA - 1ull) / ROWS_CTA);
     const dim3 block(WN * WK * 32);
     // 3 (4) activation tiles cap the weight prefetch depth at 2 (1) tiles so the extra accumulators and
     // activation fragments stay in registers at the 128-register OCC=2 bound (0 B spills, ptxas -v).
@@ -327,21 +329,22 @@ void launch_w6a8_chunk(const uint8_t* xq, const uint8_t* xs, const W6Seg* segs, 
     switch (tiles) {
     case 2u:
         kimi_w6a8_gemv_kernel<MT, WN, WK, KU, OCC, 2><<<grid, block, 0, stream>>>(xq, xs, sp, K, nullptr, explicit_m);
-        return;
+        break;
     case 3u:
         kimi_w6a8_gemv_kernel<MT, WN, WK, KU_W, OCC, 3><<<grid, block, 0, stream>>>(xq, xs, sp, K, nullptr, explicit_m);
-        return;
+        break;
     case 4u:
         kimi_w6a8_gemv_kernel<MT, WN, WK, KU_4, OCC, 4><<<grid, block, 0, stream>>>(xq, xs, sp, K, nullptr, explicit_m);
-        return;
+        break;
     default:
         kimi_w6a8_gemv_kernel<MT, WN, WK, KU, OCC, 1><<<grid, block, 0, stream>>>(xq, xs, sp, K, d_state, explicit_m);
-        return;
+        break;
     }
+    return cudaGetLastError();
 }
 
-using W6ChunkFn = void (*)(const uint8_t*, const uint8_t*, const W6Seg*, uint32_t, uint32_t,
-                           const KimiStepState*, uint32_t, cudaStream_t);
+using W6ChunkFn = cudaError_t (*)(const uint8_t*, const uint8_t*, const W6Seg*, uint32_t, uint32_t,
+                                  const KimiStepState*, uint32_t, cudaStream_t);
 struct W6Cfg {
     const char* name;
     W6ChunkFn   fn;
@@ -361,11 +364,16 @@ constexpr int kNumW6Cfgs = int(sizeof(kW6Cfgs) / sizeof(kW6Cfgs[0]));
 
 // Tuned on GB10 with cold L2 (bench/test_turbo_w6a8 on rank2.kimi, results/turbo_w6a8/):
 //   M <= 16: K <= 1024 (kv_b) -> WN2_WK4; large N*K (qkvg, o_proj, lm_head) -> WK16; else (TP6 MoE, q_b) -> WK8.
-//   M 17..32: N >= 8192 (qkvg, lm_head) -> WN2_WK4 (WK8/WK16 lose 20-55% there); else -> WK8.
+//   M 17..32: N >= 8192 (qkvg, lm_head) -> WN2_WK4 (WK8/WK16 lose 20-55% there); small N with 2048 < K < 7168
+//             (TP6 MoE up_proj 1184 x 3584) -> WN1_WK4_KU2 (26.43 us vs 32.61 us for WK8); else -> WK8.
 //   M 33..64: K <= 2048 (o_proj, q_b, kv_b) -> WN2_WK4; else (qkvg, MoE, lm_head) -> WK16.
-int default_cfg(uint32_t total_n, uint32_t K, uint32_t m) {
+int default_cfg(uint64_t total_n, uint32_t K, uint32_t m) {
     if (m > 2u * KIMI_MAX_DECODE_M) return (K <= 2048u) ? 3 : 2;
-    if (m > KIMI_MAX_DECODE_M) return (total_n >= 8192u) ? 3 : 0;
+    if (m > KIMI_MAX_DECODE_M) {
+        if (total_n >= 8192u) return 3;
+        if (total_n <= 2048u && K > 2048u && K < 7168u) return 4;
+        return 0;
+    }
     if (K <= 1024u) return 3;
     if (total_n >= 4096u && K >= 2048u) return 2;
     return 0;
@@ -413,32 +421,46 @@ int turbo_w6a8_gemv_cfg_wk(int cfg) { return (cfg >= 0 && cfg < kNumW6Cfgs) ? kW
 
 int turbo_w6a8_gemv_default_cfg(uint32_t total_n, uint32_t K, uint32_t m) { return default_cfg(total_n, K, m); }
 
-bool launch_w6a8_gemv_multi(const uint8_t* xq, const uint8_t* xs, const W6Seg* segs, uint32_t num_segs,
-                            uint32_t K, const KimiStepState* d_state, uint32_t explicit_m,
-                            cudaStream_t stream, int cfg)
+cudaError_t launch_w6a8_gemv_multi_err(const uint8_t* xq, const uint8_t* xs, const W6Seg* segs, uint32_t num_segs,
+                                       uint32_t K, const KimiStepState* d_state, uint32_t explicit_m,
+                                       cudaStream_t stream, int cfg)
 {
     const uint32_t max_m = d_state ? KIMI_MAX_DECODE_M : KIMI_MAX_VERIFY_ROWS;
+    // The kernel reads activations as 8-byte words (rows start at r * K, K % 64 == 0) and scale pairs as u16.
     if (!xq || !xs || !segs || num_segs == 0u || K < 64u || (K & 63u) != 0u ||
+        (reinterpret_cast<uintptr_t>(xq) & 7u) != 0u || (reinterpret_cast<uintptr_t>(xs) & 1u) != 0u ||
         (!d_state && explicit_m == 0u) || explicit_m > max_m || cfg >= kNumW6Cfgs) {
-        std::fprintf(stderr, "[w6a8] launch_w6a8_gemv_multi invalid args (num_segs=%u K=%u M=%u cfg=%d)\n",
-                     num_segs, K, explicit_m, cfg);
-        return false;
+        std::fprintf(stderr, "[w6a8] launch_w6a8_gemv_multi invalid args (num_segs=%u K=%u M=%u cfg=%d xq=%p xs=%p)\n",
+                     num_segs, K, explicit_m, cfg, static_cast<const void*>(xq), static_cast<const void*>(xs));
+        return cudaErrorInvalidValue;
     }
-    uint32_t total_n = 0u;
+    uint64_t total_n = 0ull;
     for (uint32_t i = 0u; i < num_segs; i++) {
         const W6Seg& sg = segs[i];
         if (!sg.w6 || !sg.s6 || !sg.out || sg.N == 0u || (sg.N & 7u) != 0u ||
             (reinterpret_cast<uintptr_t>(sg.w6) & 7u) != 0u || (reinterpret_cast<uintptr_t>(sg.s6) & 1u) != 0u) {
             std::fprintf(stderr, "[w6a8] launch_w6a8_gemv_multi invalid seg[%u] (N=%u K=%u)\n", i, sg.N, K);
-            return false;
+            return cudaErrorInvalidValue;
         }
         total_n += sg.N;
     }
     const W6ChunkFn fn = kW6Cfgs[cfg >= 0 ? cfg : default_cfg(total_n, K, d_state ? KIMI_MAX_DECODE_M : explicit_m)].fn;
     for (uint32_t off = 0u; off < num_segs; off += 8u) {
-        fn(xq, xs, segs + off, std::min(num_segs - off, 8u), K, d_state, explicit_m, stream);
+        const cudaError_t err = fn(xq, xs, segs + off, std::min(num_segs - off, 8u), K, d_state, explicit_m, stream);
+        if (err != cudaSuccess) {
+            std::fprintf(stderr, "[w6a8] launch_w6a8_gemv_multi chunk %u launch failed: %s\n", off / 8u,
+                         cudaGetErrorString(err));
+            return err;
+        }
     }
-    return cudaGetLastError() == cudaSuccess;
+    return cudaSuccess;
+}
+
+bool launch_w6a8_gemv_multi(const uint8_t* xq, const uint8_t* xs, const W6Seg* segs, uint32_t num_segs,
+                            uint32_t K, const KimiStepState* d_state, uint32_t explicit_m,
+                            cudaStream_t stream, int cfg)
+{
+    return launch_w6a8_gemv_multi_err(xq, xs, segs, num_segs, K, d_state, explicit_m, stream, cfg) == cudaSuccess;
 }
 
 }  // namespace kimi

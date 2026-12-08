@@ -12,10 +12,16 @@
 // Checks (exit code 1 on any FAIL):
 //   1. Host helpers: E2M3 rounding == brute-force nearest-even over the grid, E2M3 -> E4M3 exact for all 64 codes.
 //   2. GPU W6 quantizer == host reference (byte-exact); GPU W6 -> MXFP8 expansion == host reference (byte-exact).
-//   3. W6A8 GEMV, every config, M = 1/6/16/32/48/64: 0-ULP equal to a host FP32 emulation of the exact E2M3 x E4M3
-//      operands (every MMA via turbo_mma_acc_ref, the silicon-verified fp32 accumulation model, in the config's
-//      split-K order; fp32 split-K reduction; BF16 RNE); WK=4 configs also 0-ULP equal to the MXFP8 GEMV on the
-//      expanded weights; M = 32/48/64 (one wide launch, weights streamed once) 0-ULP equal to 16-row launches.
+//   3. W6A8 GEMV, every config, M = 1/6/16/17/32/33/48/49/64: 0-ULP equal to a host FP32 emulation of the exact
+//      E2M3 x E4M3 operands (every MMA via turbo_mma_acc_ref, the silicon-verified fp32 accumulation model, in the
+//      config's split-K order; fp32 split-K reduction; BF16 RNE); WK=4 configs also 0-ULP equal to the MXFP8 GEMV on
+//      the expanded weights; M > 16 (one wide launch, weights streamed once) 0-ULP equal to 16-row launches.
+//      Also on an 8 x 64 matrix (one tile), and 11 row-offset segments (two 8-segment chunks) == one segment.
+//   4. Launcher argument checks (misaligned activations / scales) and turbo_mma_acc_ref at tiny scales (UE8M0 95+95).
+//   5. --turbo registry: W6 keys and mixed W4 + W6 + MXFP8 segments through launch_mxfp8_gemv_multi (M = 6 and 40),
+//      the MXFP8 prefill GEMM and the materialize hook on W6 keys, L2 prefetch retargeting, misaligned keys and RDMA
+//      staging latch errors, graph-capture refusal.
+// Every launch is checked on its own; a failed launch skips the checks that would read its outputs.
 // Reports: weight and output error vs MXFP8 (rel_L2, cosine, max_abs) next to W4A8 (E2M1), cold-L2 time / GB/s
 // vs MXFP8 and W4A8 for M = 1, 6, 16 (32 and 64 informational), and with --full the whole-pack pass: every MXFP8 tensor
 // of the rank converted to W6 and W4 on the GPU (kernel time, bytes, RAM saved, weight error).
@@ -35,6 +41,7 @@
 #include "kimi_loader.h"
 #include "kimi_turbo.cuh"
 #include "kimi_turbo_w6a8.cuh"
+#include "../src/turbo_boot.h"
 
 using namespace kimi;
 
@@ -50,6 +57,7 @@ using namespace kimi;
 namespace {
 
 int g_fail = 0;
+cudaStream_t g_st = nullptr;  // every copy, memset and launch of this test is ordered on this stream
 
 void check(bool ok, const char* what, const std::string& detail) {
     std::printf("  [%s] %s%s%s\n", ok ? "PASS" : "FAIL", what, detail.empty() ? "" : " ", detail.c_str());
@@ -87,15 +95,25 @@ template <typename T>
 T* dev_upload(const std::vector<T>& h) {
     T* p = nullptr;
     CK(cudaMalloc(&p, std::max<size_t>(h.size(), 1u) * sizeof(T)));
-    CK(cudaMemcpy(p, h.data(), h.size() * sizeof(T), cudaMemcpyHostToDevice));
+    CK(cudaMemcpyAsync(p, h.data(), h.size() * sizeof(T), cudaMemcpyHostToDevice, g_st));
+    CK(cudaStreamSynchronize(g_st));  // the pageable source may go away right after the call
     return p;
 }
 
 template <typename T>
 std::vector<T> dev_download(const T* p, size_t n) {
     std::vector<T> h(n);
-    CK(cudaMemcpy(h.data(), p, n * sizeof(T), cudaMemcpyDeviceToHost));
+    CK(cudaMemcpyAsync(h.data(), p, n * sizeof(T), cudaMemcpyDeviceToHost, g_st));
+    CK(cudaStreamSynchronize(g_st));
     return h;
+}
+
+// Checks one launch: the launcher's result and the sticky / pending CUDA error. Returns false on any failure.
+bool launched(bool ok, const char* what, const std::string& detail = "") {
+    const cudaError_t e = cudaGetLastError();
+    if (ok && e == cudaSuccess) return true;
+    check(false, what, detail + (e != cudaSuccess ? std::string(" (") + cudaGetErrorString(e) + ")" : " (rejected)"));
+    return false;
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -136,6 +154,16 @@ struct PackFile {
         if (fd < 0) return false;
         kimi_v6::PackV6Header h{};
         if (::pread(fd, &h, sizeof(h), 0) != ssize_t(sizeof(h)) || h.magic != kimi_v6::PACK_V6_MAGIC) return false;
+        // Every descriptor array must fit in the manifest (64-bit sums of 32-bit counts cannot overflow).
+        const uint64_t need = uint64_t(h.num_sections) * sizeof(kimi_v6::PackV6SectionDesc) +
+                              uint64_t(h.num_layers) * kimi_v6::kLayerMetaBytes +
+                              uint64_t(h.num_tensors) * sizeof(kimi_v6::PackV6TensorDesc);
+        if (h.manifest_bytes > (1ull << 30) || need > h.manifest_bytes) {
+            std::printf("[pack] %s: manifest of %llu B cannot hold %u sections, %u layers, %u tensors\n",
+                        path.c_str(), (unsigned long long)h.manifest_bytes, h.num_sections, h.num_layers,
+                        h.num_tensors);
+            return false;
+        }
         std::vector<uint8_t> m(h.manifest_bytes);
         if (!read_at(m.data(), m.size(), h.manifest_off)) return false;
         const size_t lay = kimi_v6::kLayerMetaBytes;
@@ -144,6 +172,7 @@ struct PackFile {
         std::memcpy(secs.data(), m.data(), secs.size() * sizeof(secs[0]));
         std::memcpy(tens.data(), m.data() + secs.size() * sizeof(secs[0]) + size_t(h.num_layers) * lay,
                     tens.size() * sizeof(tens[0]));
+        for (auto& t : tens) t.name[sizeof(t.name) - 1u] = '\0';  // find() compares C strings
         std::printf("[pack] %s: rank %u, %u layers, %u tensors\n", path.c_str(), h.rank, h.num_layers, h.num_tensors);
         return true;
     }
@@ -164,8 +193,11 @@ struct PackFile {
         return nullptr;
     }
     bool read(const kimi_v6::PackV6TensorDesc& t, std::vector<uint8_t>& out) const {
+        if (t.section_idx >= secs.size()) return false;
+        const auto& sec = secs[t.section_idx];
+        if (t.offset_in_section > sec.file_bytes || t.byte_len > sec.file_bytes - t.offset_in_section) return false;
         out.resize(t.byte_len);
-        return read_at(out.data(), out.size(), secs[t.section_idx].file_off + t.offset_in_section);
+        return read_at(out.data(), out.size(), sec.file_off + t.offset_in_section);
     }
     ~PackFile() {
         if (fd >= 0) ::close(fd);
@@ -185,6 +217,8 @@ bool load_pack_mat(const PackFile& pf, const std::string& wname, Mat& m) {
     if (!tw || !ts || tw->dtype != kimi_v6::DTYPE_MXFP8_L1_W) return false;
     m.N = tw->dims[0];
     m.K = tw->dims[1];
+    // The host quantizer and the kernels need whole 8 x 64 tiles; reject other shapes before allocating.
+    if (m.N == 0u || m.K == 0u || (m.N % 8u) != 0u || (m.K % 64u) != 0u) return false;
     if (uint64_t(m.N) * m.K != tw->byte_len || uint64_t(m.N) * (m.K / 32u) != ts->byte_len) return false;
     return pf.read(*tw, m.w8) && pf.read(*ts, m.s8);
 }
@@ -210,7 +244,8 @@ std::vector<Mat> load_mats(const PackFile* pf) {
     const Spec specs[] = {{"L00.qkvg.w", 8192u, 7168u},   {"L00.o_proj.w", 7168u, 2048u},
                           {"L01.down_proj.w", 608u, 7168u}, {"L01.up_proj.w", 1184u, 3584u},
                           {"vocab.lm_head.w", 27312u, 7168u}, {"L03.q_b.w", 3072u, 1536u},
-                          {"L03.kv_b.w", 4096u, 512u}};
+                          {"L03.kv_b.w", 4096u, 512u},
+                          {"synthetic.8x64", 8u, 64u}};  // one tile: the smallest legal shape (never in a pack)
     std::vector<Mat> mats;
     for (size_t i = 0; i < sizeof(specs) / sizeof(specs[0]); i++) {
         Mat m;
@@ -316,6 +351,22 @@ void check_helpers() {
     for (uint32_t c = 0; c < 64u; c++) bad_conv += (e4m3_to_f(turbo_e2m3_to_e4m3(c)) != e2m3_to_f(c)) ? 1 : 0;
     check(bad_round == 0, "turbo_e2m3_code == brute-force round-to-nearest-even", "(19 x 127 cases)");
     check(bad_conv == 0, "turbo_e2m3_to_e4m3 exact", "(64 codes)");
+    // turbo_mma_acc_ref at tiny scales (UE8M0 95 + 95: products near 2^-64, alignment grid far below 2^0): the C = 0
+    // term must not be shifted (undefined before the fix). Exactly representable sums must come back exact.
+    int32_t p[32] = {}, pe[32] = {};
+    p[0] = turbo_e4m3_to_q9(0x38u) * turbo_e2m3_mag8(0x08u);   // 1.0 x 1.0
+    pe[0] = turbo_e4m3_fmt_exp(0x38u) + turbo_e2m3_fmt_exp(0x08u);
+    const float one = turbo_mma_acc_ref(0.0f, p, pe, 190);
+    p[5] = -turbo_e4m3_to_q9(0x30u) * turbo_e2m3_mag8(0x04u);  // -(0.5 x 0.5)
+    pe[5] = turbo_e4m3_fmt_exp(0x30u) + turbo_e2m3_fmt_exp(0x04u);
+    const float two = turbo_mma_acc_ref(0.0f, p, pe, 190);
+    int32_t z[32] = {};
+    const float zero = turbo_mma_acc_ref(0.0f, z, z, 190);
+    char det[160];
+    std::snprintf(det, sizeof(det), "(1.0 * 2^-64 -> %a, 0.75 * 2^-64 -> %a, all-zero products -> %a)", double(one),
+                  double(two), double(zero));
+    check(one == std::ldexp(1.0f, -64) && two == 0.75f * std::ldexp(1.0f, -64) && zero == 0.0f,
+          "turbo_mma_acc_ref at UE8M0 95 + 95, C = 0 (exact)", det);
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -328,10 +379,12 @@ struct DevMat {
     std::vector<uint8_t> h_w6, h_s6, h_w4, h_s4;
 };
 
-void setup_matrix(const Mat& m, DevMat& d, cudaStream_t st) {
+// Uploads, quantizes and expands one matrix. Returns false (after reporting) as soon as a launch fails, so no
+// check ever reads an output buffer that was not written.
+bool setup_matrix(const Mat& m, DevMat& d, cudaStream_t st) {
     d.N = m.N;
     d.K = m.K;
-    const size_t nk = size_t(m.N) * m.K, ns = nk / 32u, n6 = nk / 64u * kW6TileBytes;
+    const size_t nk = size_t(m.N) * m.K, ns = nk / 32u, n6 = (nk / 512u) * kW6TileBytes;  // 384 B per 8x64 tile
     d.w8 = dev_upload(m.w8);
     d.s8 = dev_upload(m.s8);
     CK(cudaMalloc(&d.w6, n6));
@@ -342,12 +395,17 @@ void setup_matrix(const Mat& m, DevMat& d, cudaStream_t st) {
     CK(cudaMalloc(&d.w4e, nk));
     uint32_t* d_bad = nullptr;
     CK(cudaMalloc(&d_bad, 4));
-    CK(cudaMemset(d_bad, 0, 4));
-    check(launch_turbo_quant_l1_to_w6(d.w8, d.s8, d.w6, d.s6, m.N, m.K, st, d_bad) &&
-          launch_turbo_expand_w6_to_l1(d.w6, d.w6e, m.N, m.K, st) &&
-          launch_turbo_quant_l1_to_w4(d.w8, d.s8, d.w4, d.s4, m.N, m.K, st) &&
-          launch_turbo_expand_w4_to_l1(d.w4, d.w4e, m.N, m.K, st), "W6/W4 quantize + expand launches", "");
+    CK(cudaMemsetAsync(d_bad, 0, 4, st));
+    const bool ok = launched(launch_turbo_quant_l1_to_w6(d.w8, d.s8, d.w6, d.s6, m.N, m.K, st, d_bad),
+                             "W6 quantizer launch") &&
+                    launched(launch_turbo_expand_w6_to_l1(d.w6, d.w6e, m.N, m.K, st), "W6 -> MXFP8 expansion launch") &&
+                    launched(launch_turbo_quant_l1_to_w4(d.w8, d.s8, d.w4, d.s4, m.N, m.K, st), "W4 quantizer launch") &&
+                    launched(launch_turbo_expand_w4_to_l1(d.w4, d.w4e, m.N, m.K, st), "W4 -> MXFP8 expansion launch");
     CK(cudaStreamSynchronize(st));
+    if (!ok) {
+        CK(cudaFree(d_bad));
+        return false;
+    }
     const uint32_t bad = dev_download(d_bad, 1)[0];
     CK(cudaFree(d_bad));
     check(bad == 0u, "no NaN E4M3 bytes / reserved scales", "");
@@ -357,8 +415,9 @@ void setup_matrix(const Mat& m, DevMat& d, cudaStream_t st) {
     d.h_s4 = dev_download(d.s4, ns);
     std::vector<uint8_t> rw6, rs6, rw8e;
     host_quant_w6(m.w8, m.s8, m.N, m.K, rw6, rs6);
+    check(rw6.size() == n6, "W6 tile bytes == N*K*3/4", std::to_string(rw6.size()) + " vs " + std::to_string(n6));
     size_t bw = 0, bs = 0, first = size_t(-1);
-    for (size_t i = 0; i < rw6.size(); i++)
+    for (size_t i = 0; i < std::min(rw6.size(), d.h_w6.size()); i++)
         if (rw6[i] != d.h_w6[i]) { bw++; if (first == size_t(-1)) first = i; }
     for (size_t i = 0; i < rs6.size(); i++) bs += (rs6[i] != d.h_s6[i]) ? 1u : 0u;
     char det[160];
@@ -372,6 +431,7 @@ void setup_matrix(const Mat& m, DevMat& d, cudaStream_t st) {
     check(bw == 0u && bs == 0u, "W6 quantizer GPU == host reference", dd + ")");
     host_expand_w6(d.h_w6, m.N, m.K, rw8e);
     check(rw8e == dev_download(d.w6e, nk), "W6 -> MXFP8 L1 expansion GPU == host", "(byte-exact)");
+    return true;
 }
 
 void free_matrix(DevMat& d) {
@@ -410,6 +470,7 @@ Err compare(const A& a, const B& ref, size_t n) {
 }
 
 struct Acts {
+    bool ok = false;  // false: the quantizer launch failed, nothing below is valid
     uint32_t M = 0, K = 0;
     uint8_t *xq = nullptr, *xs = nullptr;
     std::vector<uint8_t> hq, hs;  // host copies of the E4M3 bytes [M][K] and UE8M0 scales [M][K/32]
@@ -425,13 +486,16 @@ Acts make_acts(uint32_t M, uint32_t K, uint64_t seed, cudaStream_t st) {
     std::vector<float> chan(K);
     for (uint32_t k = 0; k < K; k++) chan[k] = (rng.uni() < 0.01) ? 12.f : 1.f;  // outlier channels
     for (size_t i = 0; i < hb.size(); i++) hb[i] = f2bf(float(rng.gauss()) * chan[i % K]);
-    __nv_bfloat16* d_x = nullptr;
-    CK(cudaMalloc(&d_x, hb.size() * 2));
+    __nv_bfloat16* d_x = reinterpret_cast<__nv_bfloat16*>(dev_upload(hb));
     CK(cudaMalloc(&a.xq, size_t(M) * K));
     CK(cudaMalloc(&a.xs, size_t(M) * K / 32u));
-    CK(cudaMemcpy(d_x, hb.data(), hb.size() * 2, cudaMemcpyHostToDevice));
     launch_act_quant_bf16_to_mxfp8(d_x, a.xq, a.xs, M, K, nullptr, st);
+    a.ok = launched(true, "activation MXFP8 quantizer launch");
     CK(cudaStreamSynchronize(st));
+    if (!a.ok) {
+        CK(cudaFree(d_x));
+        return a;
+    }
     a.hq = dev_download(a.xq, size_t(M) * K);
     a.hs = dev_download(a.xs, size_t(M) * K / 32u);
     a.x.resize(a.hq.size());
@@ -550,7 +614,8 @@ struct Timer {
         CK(cudaEventCreate(&e0));
         CK(cudaEventCreate(&e1));
         CK(cudaMalloc(&flush, flush_bytes));
-        CK(cudaMemset(flush, 0x5A, flush_bytes));
+        CK(cudaMemsetAsync(flush, 0x5A, flush_bytes, g_st));
+        CK(cudaStreamSynchronize(g_st));
         CK(cudaMalloc(&sink, sizeof(uint32_t)));
     }
     ~Timer() {
@@ -559,13 +624,20 @@ struct Timer {
         cudaFree(flush);
         cudaFree(sink);
     }
+    // `launch` returns false when it did not enqueue its kernel; then (or on any CUDA error) the timing is
+    // reported as a failure and -1 is returned instead of a time for work that never ran.
     template <typename F>
-    double median_us(cudaStream_t st, int iters, F&& launch) {
+    double median_us(cudaStream_t st, int iters, const std::string& what, F&& launch) {
         std::vector<double> t;
         for (int i = 0; i < iters + 2; i++) {
             l2_flush_read_kernel<<<192, 512, 0, st>>>(reinterpret_cast<const uint4*>(flush), flush_bytes / 16u, sink);
+            if (!launched(true, "L2 flush launch", what)) return -1.0;
             CK(cudaEventRecord(e0, st));
-            launch();
+            const bool ok = launch();
+            if (!launched(ok, "timed launch", what)) {
+                CK(cudaStreamSynchronize(st));
+                return -1.0;
+            }
             CK(cudaEventRecord(e1, st));
             CK(cudaEventSynchronize(e1));
             float ms = 0.f;
@@ -586,7 +658,8 @@ struct Summary {
     std::string best6[3];
 };
 
-// Correctness of every W6 config for M = 1, 6, 16, 32 + the wide-vs-tiled identity.
+// Correctness of every W6 config for M = 1..64 (incl. partial 16-row tiles) + the wide-vs-tiled identity.
+// A failed launch is reported and its outputs are never compared.
 void exactness(const Mat& m, const DevMat& d, const Acts& a, const Emu& emu, cudaStream_t st) {
     const uint32_t N = m.N, K = m.K;
     __nv_bfloat16 *ye = nullptr, *y6 = nullptr, *yt = nullptr;
@@ -594,39 +667,52 @@ void exactness(const Mat& m, const DevMat& d, const Acts& a, const Emu& emu, cud
     CK(cudaMalloc(&y6, size_t(64) * N * 2));
     CK(cudaMalloc(&yt, size_t(64) * N * 2));
     const int ncfg = turbo_w6a8_gemv_num_cfgs();
-    for (uint32_t M : {1u, 6u, 16u, 32u, 48u, 64u}) {
+    for (uint32_t M : {1u, 6u, 16u, 17u, 32u, 33u, 48u, 49u, 64u}) {
+        const std::string mtag = "M=" + std::to_string(M);
         const Fp8Seg se{d.w6e, d.s6, ye, N};
-        check(launch_mxfp8_gemv_multi(a.xq, a.xs, &se, 1u, K, nullptr, M, nullptr, st), "MXFP8 launch", "");
+        const bool mx_ok = launched(launch_mxfp8_gemv_multi(a.xq, a.xs, &se, 1u, K, nullptr, M, nullptr, st),
+                                    "MXFP8 GEMV launch", mtag);
         CK(cudaStreamSynchronize(st));
-        const std::vector<uint16_t> h_ye = dev_download(reinterpret_cast<uint16_t*>(ye), size_t(M) * N);
+        const std::vector<uint16_t> h_ye =
+            mx_ok ? dev_download(reinterpret_cast<uint16_t*>(ye), size_t(M) * N) : std::vector<uint16_t>();
         size_t emu_bad = 0, mx_bad = 0, tile_bad = 0;
+        int run = 0;
         std::string worst;
         for (int c = 0; c < ncfg; c++) {
+            const std::string ctag = mtag + " " + turbo_w6a8_gemv_cfg_name(c);
             const W6Seg s6{d.w6, d.s6, y6, N};
-            if (!launch_w6a8_gemv_multi(a.xq, a.xs, &s6, 1u, K, nullptr, M, st, c)) g_fail++;
+            const bool ok = launched(launch_w6a8_gemv_multi(a.xq, a.xs, &s6, 1u, K, nullptr, M, st, c),
+                                     "W6A8 GEMV launch", ctag);
             CK(cudaStreamSynchronize(st));
+            if (!ok) continue;
+            run++;
             const std::vector<uint16_t> h = dev_download(reinterpret_cast<uint16_t*>(y6), size_t(M) * N);
             const int wk = turbo_w6a8_gemv_cfg_wk(c);
             const size_t eb = count_diff(h, emu.y[wk_index(wk)], size_t(M) * N);
             if (eb) worst += std::string(" ") + turbo_w6a8_gemv_cfg_name(c) + ":" + std::to_string(eb);
             emu_bad += eb;
-            if (wk == 4) mx_bad += count_diff(h, h_ye, size_t(M) * N);
+            if (wk == 4 && mx_ok) mx_bad += count_diff(h, h_ye, size_t(M) * N);
             if (M > 16u) {  // one wide launch == consecutive 16-row launches
-                for (uint32_t r0 = 0; r0 < M; r0 += 16u) {
+                bool tiles_ok = true;
+                for (uint32_t r0 = 0; r0 < M && tiles_ok; r0 += 16u) {
                     const W6Seg t0{d.w6, d.s6, yt + size_t(r0) * N, N};
-                    launch_w6a8_gemv_multi(a.xq + size_t(r0) * K, a.xs + size_t(r0) * K / 32u, &t0, 1u, K, nullptr,
-                                           std::min(16u, M - r0), st, c);
+                    tiles_ok = launched(launch_w6a8_gemv_multi(a.xq + size_t(r0) * K, a.xs + size_t(r0) * K / 32u,
+                                                               &t0, 1u, K, nullptr, std::min(16u, M - r0), st, c),
+                                        "W6A8 16-row tile launch", ctag + " r0=" + std::to_string(r0));
                 }
                 CK(cudaStreamSynchronize(st));
-                tile_bad += count_diff(h, dev_download(reinterpret_cast<uint16_t*>(yt), size_t(M) * N), size_t(M) * N);
+                if (tiles_ok) {
+                    tile_bad += count_diff(h, dev_download(reinterpret_cast<uint16_t*>(yt), size_t(M) * N),
+                                           size_t(M) * N);
+                }
             }
         }
         char det[256];
-        std::snprintf(det, sizeof(det), "M=%2u: %d configs x %zu outputs, %zu BF16 mismatches%s", M, ncfg,
+        std::snprintf(det, sizeof(det), "M=%2u: %d/%d configs x %zu outputs, %zu BF16 mismatches%s", M, run, ncfg,
                       size_t(M) * N, emu_bad, worst.c_str());
-        check(emu_bad == 0, "W6A8 GEMV == host FP32 emulation (0-ULP)", det);
+        check(run == ncfg && emu_bad == 0, "W6A8 GEMV == host FP32 emulation (0-ULP)", det);
         std::snprintf(det, sizeof(det), "M=%2u: %zu mismatches", M, mx_bad);
-        check(mx_bad == 0, "WK=4 W6A8 GEMV == MXFP8 GEMV on expanded weights (0-ULP)", det);
+        check(mx_ok && mx_bad == 0, "WK=4 W6A8 GEMV == MXFP8 GEMV on expanded weights (0-ULP)", det);
         if (M > 16u) {
             std::snprintf(det, sizeof(det), "M=%2u: %zu mismatches", M, tile_bad);
             check(tile_bad == 0, "wide launch == 16-row launches (0-ULP)", det);
@@ -635,6 +721,57 @@ void exactness(const Mat& m, const DevMat& d, const Acts& a, const Emu& emu, cud
     cudaFree(ye);
     cudaFree(y6);
     cudaFree(yt);
+}
+
+// 11 row-offset segments of the same tensor (two 8-segment chunks, uneven sizes) == one segment, per config,
+// for a narrow and a wide M. Needs N >= 176 (11 segments of >= 2 row groups).
+void multi_segment(const Mat& m, const DevMat& d, const Acts& a, cudaStream_t st) {
+    const uint32_t N = m.N, K = m.K, groups = N / 8u;
+    constexpr uint32_t kSegs = 11u;
+    if (groups < 2u * kSegs) return;
+    W6Seg segs[kSegs];
+    __nv_bfloat16 *y1 = nullptr, *ys = nullptr;
+    CK(cudaMalloc(&y1, size_t(64) * N * 2));
+    CK(cudaMalloc(&ys, size_t(64) * N * 2));
+    uint32_t r0[kSegs + 1u];
+    r0[0] = 0u;
+    for (uint32_t i = 0; i < kSegs; i++) {
+        const uint32_t g = (i + 1u == kSegs) ? groups - r0[i] / 8u : groups / kSegs + (i % 3u) - 1u;
+        r0[i + 1u] = r0[i] + 8u * g;
+    }
+    size_t bad = 0;
+    int run = 0, want = 0;
+    for (uint32_t M : {1u, 33u}) {
+        for (int c = 0; c < turbo_w6a8_gemv_num_cfgs(); c++) {
+            want++;
+            for (uint32_t i = 0; i < kSegs; i++) {
+                const uint32_t n = r0[i + 1u] - r0[i];
+                segs[i] = {d.w6 + size_t(r0[i]) * K * 3u / 4u, d.s6 + size_t(r0[i]) * K / 32u,
+                           ys + size_t(M) * r0[i], n};
+            }
+            const W6Seg one{d.w6, d.s6, y1, N};
+            const std::string tag = "M=" + std::to_string(M) + " " + turbo_w6a8_gemv_cfg_name(c);
+            const bool ok = launched(launch_w6a8_gemv_multi(a.xq, a.xs, &one, 1u, K, nullptr, M, st, c),
+                                     "W6A8 single-segment launch", tag) &&
+                            launched(launch_w6a8_gemv_multi(a.xq, a.xs, segs, kSegs, K, nullptr, M, st, c),
+                                     "W6A8 11-segment launch", tag);
+            CK(cudaStreamSynchronize(st));
+            if (!ok) continue;
+            run++;
+            const auto h1 = dev_download(reinterpret_cast<uint16_t*>(y1), size_t(M) * N);
+            const auto hs = dev_download(reinterpret_cast<uint16_t*>(ys), size_t(M) * N);
+            for (uint32_t i = 0; i < kSegs; i++) {
+                const uint32_t n = r0[i + 1u] - r0[i];
+                for (uint32_t r = 0; r < M; r++)
+                    for (uint32_t j = 0; j < n; j++)
+                        bad += (hs[size_t(M) * r0[i] + size_t(r) * n + j] != h1[size_t(r) * N + r0[i] + j]) ? 1u : 0u;
+            }
+        }
+    }
+    check(run == want && bad == 0, "11 row-offset segments (2 chunks) == 1 segment (0-ULP)",
+          std::to_string(run) + "/" + std::to_string(want) + " launches, " + std::to_string(bad) + " mismatches");
+    cudaFree(y1);
+    cudaFree(ys);
 }
 
 void perf(const Mat& m, const DevMat& d, const Acts& a, int iters, cudaStream_t st, Timer& tm, Summary& s) {
@@ -651,14 +788,21 @@ void perf(const Mat& m, const DevMat& d, const Acts& a, int iters, cudaStream_t 
         const Fp8Seg s8{d.w8, d.s8, y, N};
         const W4Seg s4{d.w4, d.s4, y, N};
         const W6Seg s6{d.w6, d.s6, y, N};
-        const double t8 = tm.median_us(st, iters, [&] { launch_mxfp8_gemv_multi(a.xq, a.xs, &s8, 1u, K, nullptr, M, nullptr, st); });
-        const double t4 = (M <= 16u) ? tm.median_us(st, iters, [&] { launch_w4a8_gemv_multi(a.xq, a.xs, &s4, 1u, K, nullptr, M, st, -1); }) : 0.0;
-        const double t6 = tm.median_us(st, iters, [&] { launch_w6a8_gemv_multi(a.xq, a.xs, &s6, 1u, K, nullptr, M, st, -1); });
+        const std::string mtag = m.name + " M=" + std::to_string(M);
+        const double t8 = tm.median_us(st, iters, mtag + " MXFP8", [&] {
+            return launch_mxfp8_gemv_multi(a.xq, a.xs, &s8, 1u, K, nullptr, M, nullptr, st); });
+        const double t4 = (M <= 16u) ? tm.median_us(st, iters, mtag + " W4A8", [&] {
+            return launch_w4a8_gemv_multi(a.xq, a.xs, &s4, 1u, K, nullptr, M, st, -1); }) : 0.0;
+        const double t6 = tm.median_us(st, iters, mtag + " W6A8", [&] {
+            return launch_w6a8_gemv_multi(a.xq, a.xs, &s6, 1u, K, nullptr, M, st, -1); });
+        if (t8 < 0.0 || t4 < 0.0 || t6 < 0.0) continue;  // reported by median_us
         double best = 1e30;
         int best_c = -1;
         std::string row;
         for (int c = 0; c < ncfg; c++) {
-            const double tc = tm.median_us(st, iters, [&] { launch_w6a8_gemv_multi(a.xq, a.xs, &s6, 1u, K, nullptr, M, st, c); });
+            const double tc = tm.median_us(st, iters, mtag + " " + turbo_w6a8_gemv_cfg_name(c), [&] {
+                return launch_w6a8_gemv_multi(a.xq, a.xs, &s6, 1u, K, nullptr, M, st, c); });
+            if (tc < 0.0) continue;
             char cell[48];
             std::snprintf(cell, sizeof(cell), " %s=%.1f", turbo_w6a8_gemv_cfg_name(c), tc);
             row += cell;
@@ -680,10 +824,15 @@ void perf(const Mat& m, const DevMat& d, const Acts& a, int iters, cudaStream_t 
     cudaFree(y);
 }
 
+void registry_dispatch(const Mat& m, const DevMat& d, cudaStream_t st);
+
 void run_matrix(const Mat& m, int iters, cudaStream_t st, Timer& tm, std::vector<Summary>& out) {
     std::printf("\n=== %s [%u x %u] (%s) ===\n", m.name.c_str(), m.N, m.K, m.real ? "real" : "synthetic");
     DevMat d;
-    setup_matrix(m, d, st);
+    if (!setup_matrix(m, d, st)) {  // reported; nothing downstream may read the unwritten buffers
+        free_matrix(d);
+        return;
+    }
     const std::vector<float> W8 = deq_l1(m.w8, m.s8, m.N, m.K);
     const std::vector<float> W6 = deq_w6(d.h_w6, d.h_s6, m.N, m.K);
     std::vector<uint8_t> w4e;
@@ -699,6 +848,12 @@ void run_matrix(const Mat& m, int iters, cudaStream_t st, Timer& tm, std::vector
     s.w4 = compare(W4, W8, W8.size());
 
     Acts a = make_acts(64u, m.K, 0xACE0u + m.K, st);
+    if (!a.ok) {
+        cudaFree(a.xq);
+        cudaFree(a.xs);
+        free_matrix(d);
+        return;
+    }
     const Emu emu = emulate(w6_codes(d.h_w6, m.N, m.K), d.h_s6, W6, W8, W4, a, 64u, m.N, m.K);
     const size_t n16 = size_t(16) * m.N;
     s.y6 = compare(emu.ref6, emu.ref8, n16);
@@ -713,11 +868,141 @@ void run_matrix(const Mat& m, int iters, cudaStream_t st, Timer& tm, std::vector
     std::printf("    W4 outputs  rel_L2 %.6f  cos %.8f  max_abs %.4g\n", s.y4.rel_l2, s.y4.cosine, s.y4.max_abs);
 
     exactness(m, d, a, emu, st);
+    multi_segment(m, d, a, st);
+    if (m.name == "L03.q_b.w") registry_dispatch(m, d, st);
     perf(m, d, a, iters, st, tm, s);
     out.push_back(s);
     cudaFree(a.xq);
     cudaFree(a.xs);
     free_matrix(d);
+}
+
+std::vector<uint16_t> dl_bf16(const __nv_bfloat16* p, size_t n) {
+    return dev_download(reinterpret_cast<const uint16_t*>(p), n);
+}
+
+// Mixed W6 key + W4 key + plain MXFP8 segments in one launch_mxfp8_gemv_multi call (the hybrid profile's KDA /
+// MLA launch shapes) == the direct W6A8 / W4A8 / MXFP8 launches, 0-ULP.
+void registry_mixed(const DevMat& d, const Acts& a, __nv_bfloat16* const* y, cudaStream_t st) {
+    const uint32_t N = d.N, K = d.K;
+    for (uint32_t M : {6u, 40u}) {
+        const std::string tag = "M=" + std::to_string(M);
+        const Fp8Seg mix[3] = {{d.w8, d.s8, y[0], N}, {d.w4e, d.s4, y[1], N}, {d.w6e, d.s6, y[2], N}};
+        bool ok = launched(launch_mxfp8_gemv_multi(a.xq, a.xs, mix, 3u, K, nullptr, M, nullptr, st),
+                           "mixed W6 + W4 + MXFP8 launch_mxfp8_gemv_multi", tag);
+        const W6Seg r6{d.w6, d.s6, y[3], N};
+        ok = ok && launched(launch_w6a8_gemv_multi(a.xq, a.xs, &r6, 1u, K, nullptr, M, st), "direct W6A8", tag);
+        for (uint32_t r0 = 0u; r0 < M && ok; r0 += 16u) {
+            const W4Seg r4{d.w4, d.s4, y[4] + size_t(r0) * N, N};
+            ok = launched(launch_w4a8_gemv_multi(a.xq + size_t(r0) * K, a.xs + size_t(r0) * K / 32u, &r4, 1u, K,
+                                                 nullptr, std::min(16u, M - r0), st), "direct W4A8 tile", tag);
+        }
+        const Fp8Seg r8{d.w6e, d.s6, y[5], N};
+        ok = ok && launched(launch_mxfp8_gemv_multi(a.xq, a.xs, &r8, 1u, K, nullptr, M, nullptr, st),
+                            "direct MXFP8", tag);
+        CK(cudaStreamSynchronize(st));
+        if (!ok) continue;
+        const size_t n = size_t(M) * N;
+        const bool same6 = dl_bf16(y[0], n) == dl_bf16(y[3], n);
+        const bool same4 = dl_bf16(y[1], n) == dl_bf16(y[4], n);
+        const bool same8 = dl_bf16(y[2], n) == dl_bf16(y[5], n);
+        check(same6 && same4 && same8, "mixed W6 key + W4 key + MXFP8 segments == direct launches (0-ULP)",
+              tag + (same6 ? "" : " W6 differs") + (same4 ? "" : " W4 differs") + (same8 ? "" : " MXFP8 differs"));
+    }
+}
+
+// --turbo registry on W6 keys: decode GEMV split, prefill GEMM expansion, materialize hook, L2 prefetch, error
+// latching. The MXFP8 buffers act as keys exactly as LoadedLayer pointers do in the engine; d.w4e stands in as the
+// key of the W4 tensor.
+void registry_dispatch(const Mat& m, const DevMat& d, cudaStream_t st) {
+    std::printf("  --turbo registry (this build: KIMI_TURBO_PROFILE %u = %s)\n", turbo_profile(),
+                turbo_profile_name(turbo_profile()));
+    const uint32_t N = m.N, K = m.K;
+    Acts a = make_acts(64u, K, 0xD15Bu, st);
+    __nv_bfloat16* y[6] = {};
+    for (auto& p : y) CK(cudaMalloc(&p, size_t(64) * N * 2));
+    static int owner = 0;
+    (void)attn_res_take_launch_error();
+    const bool reg = a.ok && turbo_claim(&owner) &&
+                     turbo_register(&owner, d.w8, d.s8, d.w6, d.s6, N, K, TurboFmt::kW6) &&
+                     turbo_register(&owner, d.w4e, d.s4, d.w4, d.s4, N, K, TurboFmt::kW4);
+    check(reg, "turbo_register W6 + W4 keys", "");
+    if (reg) {
+        const uint8_t *tw = nullptr, *ts = nullptr, *uw = nullptr, *us = nullptr;
+        const int k6 = turbo_resolve(d.w8 + size_t(8) * K, d.s8 + size_t(8) * K / 32u, 8u, K, &tw, &ts);
+        const int k4 = turbo_resolve(d.w4e, d.s4, N, K, &uw, &us);
+        check(k6 == kTurboKeyW6 && tw == d.w6 + size_t(8) * K * 3u / 4u && ts == d.s6 + size_t(8) * K / 32u &&
+                  k4 == kTurboKeyW4 && uw == d.w4 && us == d.s4,
+              "turbo_resolve returns the format and row-offset tiles", "");
+        registry_mixed(d, a, y, st);
+
+        const bool g6 = launched(launch_mxfp8_prefill_gemm(a.xq, a.xs, d.w8, d.s8, y[0], 64u, N, K, st),
+                                 "prefill GEMM on a W6 key") &&
+                        launched(launch_mxfp8_prefill_gemm(a.xq, a.xs, d.w6e, d.s6, y[1], 64u, N, K, st),
+                                 "prefill GEMM on the expanded copy") &&
+                        launched(launch_mxfp8_prefill_gemm(a.xq, a.xs, d.w4e, d.s4, y[2], 64u, N, K, st),
+                                 "prefill GEMM on a W4 key") &&
+                        launched(launch_w4a8_prefill_gemm(a.xq, a.xs, d.w4, d.s4, y[3], 64u, N, K, st),
+                                 "direct W4A8 prefill GEMM");
+        CK(cudaStreamSynchronize(st));
+        check(g6 && dl_bf16(y[0], size_t(64) * N) == dl_bf16(y[1], size_t(64) * N) &&
+                  dl_bf16(y[2], size_t(64) * N) == dl_bf16(y[3], size_t(64) * N),
+              "prefill GEMM M=64: W6 key == MXFP8 on expanded W6, W4 key == W4A8 GEMM", "(0-ULP)");
+
+        const uint32_t half = (N / 16u) * 8u;
+        const uint8_t* w = d.w8 + size_t(half) * K;
+        const uint8_t* s = d.s8 + size_t(half) * K / 32u;
+        const uint32_t rows = N - half;
+        const bool mat = turbo_materialize_l1(&w, &s, &rows, 1u, K, st);
+        CK(cudaStreamSynchronize(st));
+        check(mat && w != d.w8 + size_t(half) * K && s == d.s6 + size_t(half) * K / 32u &&
+                  dev_download(w, size_t(rows) * K) == dev_download(d.w6e + size_t(half) * K, size_t(rows) * K),
+              "materialize hook expands a W6 key at a row offset exactly", "");
+
+        const void* pf = d.w8 + size_t(8) * K;
+        uint32_t pf_b = 4096u;
+        turbo_l2_prefetch_target(pf, pf_b);
+        const void* pt = d.w8 + size_t(N - 8u) * K;
+        uint32_t pt_b = 64u * K;
+        turbo_l2_prefetch_target(pt, pt_b);
+        check(pf == d.w6 + size_t(6) * K && pf_b == 3072u && pt == d.w6 + size_t(N - 8u) * K * 3u / 4u &&
+                  pt_b == 6u * K,
+              "L2 prefetch of a W6 key targets its W6 tiles (3/4 bytes, clamped at the tensor end)", "");
+
+        const Fp8Seg mis = {d.w8 + size_t(4) * K, d.s8 + size_t(4) * K / 32u, y[0], 8u};
+        const bool mis_ok = launch_mxfp8_gemv_multi(a.xq, a.xs, &mis, 1u, K, nullptr, 1u, nullptr, st);
+        check(!mis_ok && attn_res_take_launch_error() != cudaSuccess, "misaligned W6 key fails and latches", "");
+        RdmaQuarterHook rh{};
+        rh.stage_buf = y[1];
+        const Fp8Seg key = {d.w8, d.s8, y[0], N};
+        const bool staged = launch_mxfp8_gemv_multi(a.xq, a.xs, &key, 1u, K, nullptr, 1u, &rh, st);
+        check(!staged && attn_res_take_launch_error() != cudaSuccess, "RDMA staging on a W6 key fails and latches", "");
+
+        const uint8_t* cw = d.w8;
+        const uint8_t* cs = d.s8;
+        uint32_t cn = N;
+        bool refused = false;
+        if (cudaStreamBeginCapture(st, cudaStreamCaptureModeRelaxed) == cudaSuccess) {
+            refused = !turbo_materialize_l1(&cw, &cs, &cn, 1u, K, st) && cw == d.w8;
+            cudaGraph_t g = nullptr;
+            if (cudaStreamEndCapture(st, &g) == cudaSuccess && g) cudaGraphDestroy(g);
+        }
+        (void)cudaGetLastError();
+        check(refused, "W6 -> MXFP8 expansion refuses graph capture", "");
+    }
+    if (a.ok) {
+        const W6Seg sg{d.w6, d.s6, y[0], N};
+        const bool bad_xq = launch_w6a8_gemv_multi(a.xq + 4, a.xs, &sg, 1u, K, nullptr, 1u, st);
+        const bool bad_xs = launch_w6a8_gemv_multi(a.xq, a.xs + 1, &sg, 1u, K, nullptr, 1u, st);
+        check(!bad_xq && !bad_xs && cudaGetLastError() == cudaSuccess,
+              "launch_w6a8_gemv_multi rejects misaligned activations / scales", "");
+    }
+    turbo_unregister_all(&owner);
+    check(!turbo_active() && turbo_hooks().split_gemv.load() == nullptr, "turbo_unregister_all resets hooks", "");
+    CK(cudaStreamSynchronize(st));
+    for (auto* p : y) cudaFree(p);
+    cudaFree(a.xq);
+    cudaFree(a.xs);
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -804,7 +1089,7 @@ void full_pack(const PackFile& pf, cudaStream_t st) {
     uint32_t *mxb, *bad;
     CK(cudaMalloc(&w8, max_w));
     CK(cudaMalloc(&s8, max_w / 32u));
-    CK(cudaMalloc(&w6, max_w));
+    CK(cudaMalloc(&w6, max_w / 4u * 3u));  // 384 B per 512 B MXFP8 tile
     CK(cudaMalloc(&s6, max_w / 32u));
     CK(cudaMalloc(&w6e, max_w));
     CK(cudaMalloc(&w4, max_w / 2u));
@@ -813,7 +1098,7 @@ void full_pack(const PackFile& pf, cudaStream_t st) {
     CK(cudaMalloc(&acc, 4 * sizeof(double)));
     CK(cudaMalloc(&mxb, 2 * sizeof(uint32_t)));
     CK(cudaMalloc(&bad, sizeof(uint32_t)));
-    CK(cudaMemset(bad, 0, 4));
+    CK(cudaMemsetAsync(bad, 0, 4, st));
     cudaEvent_t e0, e1, e2;
     CK(cudaEventCreate(&e0));
     CK(cudaEventCreate(&e1));
@@ -825,33 +1110,36 @@ void full_pack(const PackFile& pf, cudaStream_t st) {
         const std::string name = t->name;
         const auto* ts = pf.find(name.substr(0, name.size() - 1u) + "s");
         const uint32_t N = t->dims[0], K = t->dims[1];
-        if (!ts || uint64_t(N) * K != t->byte_len || (N & 7u) || (K & 63u) || !pf.read(*t, hw) || !pf.read(*ts, hs)) {
+        if (!ts || N == 0u || K == 0u || uint64_t(N) * K != t->byte_len || (N & 7u) || (K & 63u) || !pf.read(*t, hw) || !pf.read(*ts, hs)) {
             check(false, "full-pack tensor read", name);
             continue;
         }
         CK(cudaMemcpyAsync(w8, hw.data(), hw.size(), cudaMemcpyHostToDevice, st));
         CK(cudaMemcpyAsync(s8, hs.data(), hs.size(), cudaMemcpyHostToDevice, st));
         CK(cudaEventRecord(e0, st));
-        const bool ok6 = launch_turbo_quant_l1_to_w6(w8, s8, w6, s6, N, K, st, bad);
+        bool ok = launched(launch_turbo_quant_l1_to_w6(w8, s8, w6, s6, N, K, st, bad), "full-pack W6 quantizer", name);
         CK(cudaEventRecord(e1, st));
-        const bool ok4 = launch_turbo_quant_l1_to_w4(w8, s8, w4, s4, N, K, st, bad);
+        ok = ok && launched(launch_turbo_quant_l1_to_w4(w8, s8, w4, s4, N, K, st, bad), "full-pack W4 quantizer", name);
         CK(cudaEventRecord(e2, st));
-        const bool oke = launch_turbo_expand_w6_to_l1(w6, w6e, N, K, st) && launch_turbo_expand_w4_to_l1(w4, w4e, N, K, st);
-        if (!ok6 || !ok4 || !oke) check(false, "full-pack conversion launch", name);
-        CK(cudaMemsetAsync(acc, 0, 4 * sizeof(double), st));
-        CK(cudaMemsetAsync(mxb, 0, 2 * sizeof(uint32_t), st));
-        const uint64_t segs = uint64_t(N) * K / 16u;
-        const uint32_t blocks = uint32_t((segs + 255u) / 256u);
-        l1_err_kernel<<<blocks, 256, 0, st>>>(w8, s8, w6e, s6, K, segs, acc, mxb);
-        l1_err_kernel<<<blocks, 256, 0, st>>>(w8, s8, w4e, s4, K, segs, acc + 2, mxb + 1);
-        CK(cudaStreamSynchronize(st));
+        ok = ok && launched(launch_turbo_expand_w6_to_l1(w6, w6e, N, K, st), "full-pack W6 expansion", name) &&
+             launched(launch_turbo_expand_w4_to_l1(w4, w4e, N, K, st), "full-pack W4 expansion", name);
+        if (ok) {
+            CK(cudaMemsetAsync(acc, 0, 4 * sizeof(double), st));
+            CK(cudaMemsetAsync(mxb, 0, 2 * sizeof(uint32_t), st));
+            const uint64_t segs = uint64_t(N) * K / 16u;
+            const uint32_t blocks = uint32_t((segs + 255u) / 256u);
+            l1_err_kernel<<<blocks, 256, 0, st>>>(w8, s8, w6e, s6, K, segs, acc, mxb);
+            ok = launched(true, "full-pack W6 error kernel", name);
+            if (ok) l1_err_kernel<<<blocks, 256, 0, st>>>(w8, s8, w4e, s4, K, segs, acc + 2, mxb + 1);
+            ok = ok && launched(true, "full-pack W4 error kernel", name);
+        }
+        CK(cudaStreamSynchronize(st));  // the next tensor's uploads must not overwrite buffers still in use
+        if (!ok) continue;
         float ms6 = 0, ms4 = 0;
         CK(cudaEventElapsedTime(&ms6, e0, e1));
         CK(cudaEventElapsedTime(&ms4, e1, e2));
-        double h[4];
-        uint32_t m[2];
-        CK(cudaMemcpy(h, acc, sizeof(h), cudaMemcpyDeviceToHost));
-        CK(cudaMemcpy(m, mxb, sizeof(m), cudaMemcpyDeviceToHost));
+        const std::vector<double> h = dev_download(acc, 4u);
+        const std::vector<uint32_t> m = dev_download(mxb, 2u);
         float mx6, mx4;
         std::memcpy(&mx6, &m[0], 4);
         std::memcpy(&mx4, &m[1], 4);
@@ -920,13 +1208,17 @@ int main(int argc, char** argv) {
     }
     cudaDeviceProp p{};
     CK(cudaGetDeviceProperties(&p, 0));
-    std::printf("test_turbo_w6a8 on %s (sm_%d%d), iters %d\n", p.name, p.major, p.minor, iters);
+    std::printf("test_turbo_w6a8 on %s (sm_%d%d), iters %d, --turbo profile %u (%s)\n", p.name, p.major, p.minor,
+                iters, turbo_profile(), turbo_profile_name(turbo_profile()));
     check_helpers();
     PackFile pf;
     const bool have_pack = !pack.empty() && pf.open(pack);
     if (!pack.empty() && !have_pack) std::printf("[pack] %s not readable -> synthetic weights\n", pack.c_str());
+    // Non-blocking: nothing is ordered implicitly by the legacy default stream, so every operation of this test
+    // must be (and is) enqueued on g_st explicitly.
     cudaStream_t st;
-    CK(cudaStreamCreate(&st));
+    CK(cudaStreamCreateWithFlags(&st, cudaStreamNonBlocking));
+    g_st = st;
     std::vector<Summary> sums;
     {
         Timer tm;

@@ -15,7 +15,8 @@
 //   4. Scale plumbing: per-row A scales and per-column B scales (the lane convention of the W4A8 kernels).
 //   5. Dense random fragments (E4M3 x E2M3, bounded exponents so every fp32 partial sum is exact) vs host.
 //   6. Control: the already verified E2M1 path (code in bits [5:2]) through the same harness.
-//   7. FP32 accumulation semantics: D = C + dot must equal turbo_mma_acc_ref bit for bit (5 operand regimes).
+//   7. FP32 accumulation semantics: D = C + dot must equal turbo_mma_acc_ref bit for bit (6 operand regimes,
+//      one at UE8M0 95 + 95).
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
@@ -366,16 +367,18 @@ void dense_random(int enc, int kind) {
 // Phase 7: fp32 accumulation semantics of D = C + sum_k A*B, the basis of the bit-exact host FP32 reference.
 // The hardware does not round C + exact dot once: it aligns every term to the largest format exponent bound
 // (non-zero products) or leading bit of C, truncates toward zero at 2^(E - 25) and rounds the sum toward zero
-// (turbo_mma_acc_ref). Five operand regimes; any mismatch fails.
+// (turbo_mma_acc_ref). Six operand regimes, the last at tiny scales (UE8M0 95 + 95, products near 2^-64, C = 0: the
+// reference's zero C term must not be shifted); any mismatch fails.
 // ---------------------------------------------------------------------------------------------
 void accum_semantics() {
-    std::printf("[7] fp32 accumulation semantics vs turbo_mma_acc_ref (random C, full-range E4M3, 5 regimes)\n");
+    std::printf("[7] fp32 accumulation semantics vs turbo_mma_acc_ref (random C, full-range E4M3, 6 regimes)\n");
     uint64_t s = 0xC0FFEEull;
     auto rnd = [&]() { s = s * 6364136223846793005ull + 1442695040888963407ull; return uint32_t(s >> 33); };
-    const char* regime[5] = {"dense, C = 0", "dense, random C", "1 product + C", "2 products, C = 0",
-                             "~4 products + C"};
-    size_t total_bad = 0;
-    for (int mode = 0; mode < 5; mode++) {
+    constexpr int kModes = 6;
+    const char* regime[kModes] = {"dense, C = 0", "dense, random C", "1 product + C", "2 products, C = 0",
+                                  "~4 products + C", "UE8M0 95+95, C = 0"};
+    size_t total_bad = 0, total_out = 0;
+    for (int mode = 0; mode < kModes; mode++) {
         const size_t NC = 1024;
         std::vector<Case> cs(NC);
         std::vector<uint8_t> A(NC * 512u), B(NC * 256u);
@@ -383,8 +386,8 @@ void accum_semantics() {
         for (size_t ci = 0; ci < NC; ci++) {
             Case& c = cs[ci];
             c = blank();
-            for (uint32_t m = 0; m < 16u; m++) RS[ci * 16u + m] = 120u + rnd() % 15u;
-            for (uint32_t n = 0; n < 8u; n++) CS[ci * 8u + n] = 120u + rnd() % 15u;
+            for (uint32_t m = 0; m < 16u; m++) RS[ci * 16u + m] = (mode == 5) ? 95u : 120u + rnd() % 15u;
+            for (uint32_t n = 0; n < 8u; n++) CS[ci * 8u + n] = (mode == 5) ? 95u : 120u + rnd() % 15u;
             for (uint32_t m = 0; m < 16u; m++)
                 for (uint32_t k = 0; k < 32u; k++) {
                     uint8_t b = uint8_t(rnd() & 0xFFu);
@@ -443,9 +446,10 @@ void accum_semantics() {
         std::printf("    %-18s turbo_mma_acc_ref %6zu / %zu mismatches   (naive exact+RNE: %6zu)\n", regime[mode], bad,
                     NC * 128u, bad_rne);
         total_bad += bad;
+        total_out += NC * 128u;
     }
     char det[96];
-    std::snprintf(det, sizeof(det), "%zu mismatches over 655360 outputs", total_bad);
+    std::snprintf(det, sizeof(det), "%zu mismatches over %zu outputs", total_bad, total_out);
     check(total_bad == 0, "fp32 accumulation == turbo_mma_acc_ref (bit-exact)", det);
 }
 

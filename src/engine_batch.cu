@@ -2994,7 +2994,7 @@ struct C1ShardedPass {
                 cap_rc = KIMI_BATCH_ERR_CUDA;
             } else {
                 KimiFastStatus body_rc = record(true, dsa_blks_graph, max_own_bkt);
-                // A launch failure the recorder could not see (latched, e.g. a --turbo W4 GEMV) must not be cached.
+                // A launch failure the recorder could not see (latched, e.g. a --turbo W4/W6 GEMV) must not be cached.
                 if (body_rc == KIMI_FAST_OK && attn_res_take_launch_error() != cudaSuccess) body_rc = KIMI_FAST_ERR_CUDA;
                 if (cudaStreamEndCapture(st, &cold.graph) != cudaSuccess ||
                     body_rc != KIMI_FAST_OK ||
@@ -5278,7 +5278,7 @@ bool BatchStep::record_batched_step_body(bool in_graph, uint32_t eff_keys_arg, u
     (void)attn_res_take_launch_error();  // drop errors latched before this body
     Recorder recorder{*this, in_graph, eff_keys_arg, blks_arg, max_own_bkt_arg, do_greedy_tail};
     const bool ok = recorder.record();
-    // Launchers that cannot return a result to the recorder (e.g. a failed --turbo W4 GEMV inside
+    // Launchers that cannot return a result to the recorder (e.g. a failed --turbo W4/W6 GEMV inside
     // launch_mxfp8_gemv_multi) latch it; neither a captured graph nor an eager step may ignore it.
     const cudaError_t latched = attn_res_take_launch_error();
     if (ok && latched != cudaSuccess) {

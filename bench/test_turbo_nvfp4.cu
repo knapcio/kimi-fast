@@ -42,6 +42,7 @@
 #include "kimi_loader.h"
 #include "kimi_pack_bridge.h"
 #include "kimi_turbo.cuh"
+#include "kimi_turbo_w6a8.cuh"
 #include "../src/turbo_boot.h"
 
 using namespace kimi;
@@ -724,26 +725,77 @@ std::vector<uint16_t> run_key_gemv(const KeyProbe& k, const Acts& a, cudaStream_
     return h;
 }
 
+// Registry format the build's --turbo profile assigns to a tensor (turbo_boot.h).
+int expected_kind(bool is_qkvg) {
+    const uint32_t p = turbo_profile();
+    if (p == kTurboProfileW4) return kTurboKeyW4;
+    if (p == kTurboProfileW6) return kTurboKeyW6;
+    return is_qkvg ? kTurboKeyW4 : kTurboKeyW6;
+}
+
+// Direct W4A8 / W6A8 launch on resolved tiles; false when the launch was rejected or failed.
+bool direct_gemv(int kind, const uint8_t* tw, const uint8_t* ts, __nv_bfloat16* y, uint32_t N, uint32_t K,
+                 const Acts& a, cudaStream_t st) {
+    if (kind == kTurboKeyW4) {
+        const W4Seg seg{tw, ts, y, N};
+        return launch_w4a8_gemv_multi(a.xq, a.xs, &seg, 1u, K, nullptr, a.M, st);
+    }
+    const W6Seg seg{tw, ts, y, N};
+    return kind == kTurboKeyW6 && launch_w6a8_gemv_multi(a.xq, a.xs, &seg, 1u, K, nullptr, a.M, st);
+}
+
 void check_layer_after(const LoadedLayer& L, std::vector<KeyProbe>& probes, Acts* acts, cudaStream_t st) {
     for (KeyProbe& k : probes) {
         const Acts& a = acts[k.K == KIMI_HIDDEN ? 0 : k.K == 2048u ? 1 : k.K == 1536u ? 2 : k.K == 3584u ? 3 : 4];
         const std::vector<uint16_t> y = run_key_gemv(k, a, st);
-        const uint8_t* w4 = nullptr;
-        const uint8_t* s4 = nullptr;
-        const int kind = turbo_resolve(k.w, k.s, k.N, k.K, &w4, &s4);
+        const uint8_t* tw = nullptr;
+        const uint8_t* ts = nullptr;
+        const int kind = turbo_resolve(k.w, k.s, k.N, k.K, &tw, &ts);
+        const int want = expected_kind(std::strncmp(k.name, "qkvg", 4) == 0);
         __nv_bfloat16* yd = nullptr;
         CK(cudaMalloc(&yd, size_t(a.M) * k.N * 2));
-        const W4Seg seg{w4, s4, yd, k.N};
-        if (kind == 1) launch_w4a8_gemv_multi(a.xq, a.xs, &seg, 1u, k.K, nullptr, a.M, st);
+        const bool ran = kind == want && direct_gemv(kind, tw, ts, yd, k.N, k.K, a, st);
         CK(cudaStreamSynchronize(st));
-        const bool same = kind == 1 && dev_download(reinterpret_cast<uint16_t*>(yd), size_t(a.M) * k.N) == y;
+        const bool same = ran && dev_download(reinterpret_cast<uint16_t*>(yd), size_t(a.M) * k.N) == y;
         cudaFree(yd);
         const Err e = compare(bf16_out_to_f(y), bf16_out_to_f(k.y_mxfp8), y.size());
+        const char* fmt = kind == kTurboKeyW6 ? "W6" : "W4";
         char det[192];
-        std::snprintf(det, sizeof(det), "L%02u %-14s [%5u x %5u] vs MXFP8 snapshot cos %.5f rel_L2 %.4f%s",
-                      L.layer_idx, k.name, k.N, k.K, e.cosine, e.rel_l2, same ? ", == direct W4 launch" : "");
-        check(kind == 1 && same && e.cosine > 0.97, "key routes to W4 after boot conversion", det);
+        std::snprintf(det, sizeof(det), "L%02u %-14s [%5u x %5u] %s vs MXFP8 snapshot cos %.5f rel_L2 %.4f%s",
+                      L.layer_idx, k.name, k.N, k.K, kind > 0 ? fmt : "MXFP8", e.cosine, e.rel_l2,
+                      same ? ", == direct launch" : "");
+        check(kind == want && same && e.cosine > 0.97, "key routes to the profile's format after boot conversion", det);
     }
+}
+
+// Profiles 1 / 2: the lm_head key routes to W6 tiles (== direct W6A8 launch) while its MXFP8 copy stays readable
+// (the DSpark draft head is packed from it). Profile 0: lm_head is not registered.
+void check_lm_head(const uint8_t* lm_w, const uint8_t* lm_s, uint32_t rows, const std::vector<uint16_t>& y8,
+                   const Acts& a, cudaStream_t st) {
+    const KeyProbe k{"lm_head", lm_w, lm_s, rows, KIMI_HIDDEN, {}};
+    const std::vector<uint16_t> y = run_key_gemv(k, a, st);
+    const uint8_t* tw = nullptr;
+    const uint8_t* ts = nullptr;
+    const int kind = turbo_resolve(lm_w, lm_s, rows, KIMI_HIDDEN, &tw, &ts);
+    if (turbo_profile() == kTurboProfileW4) {
+        check(kind == 0 && y == y8, "profile 0: lm_head stays MXFP8 (unchanged output)", "");
+        return;
+    }
+    __nv_bfloat16* yd = nullptr;
+    CK(cudaMalloc(&yd, size_t(a.M) * rows * 2));
+    const bool ran = kind == kTurboKeyW6 && direct_gemv(kind, tw, ts, yd, rows, KIMI_HIDDEN, a, st);
+    CK(cudaStreamSynchronize(st));
+    const bool same = ran && dev_download(reinterpret_cast<uint16_t*>(yd), size_t(a.M) * rows) == y;
+    cudaFree(yd);
+    std::vector<uint8_t> raw(4096, 0u);
+    const bool rd = cudaMemcpy(raw.data(), lm_w, raw.size(), cudaMemcpyDefault) == cudaSuccess;
+    const Err e = compare(bf16_out_to_f(y), bf16_out_to_f(y8), y.size());
+    char det[160];
+    std::snprintf(det, sizeof(det), "[%u x %u] cos %.6f rel_L2 %.5f vs MXFP8%s", rows, KIMI_HIDDEN, e.cosine,
+                  e.rel_l2, same ? ", == direct W6A8 launch" : "");
+    check(same && e.cosine > 0.999, "lm_head key routes to W6 after boot conversion", det);
+    check(rd && std::any_of(raw.begin(), raw.end(), [](uint8_t b) { return b != 0u; }),
+          "lm_head MXFP8 copy stays readable (DSpark draft head source)", "");
 }
 
 int run_pack_mode(const std::string& model_dir, uint32_t rank, cudaStream_t st) {
@@ -775,9 +827,14 @@ int run_pack_mode(const std::string& model_dir, uint32_t rank, cudaStream_t st) 
         norm_snap.push_back(dev_download(reinterpret_cast<const uint8_t*>(layers[l].input_ln), KIMI_HIDDEN * 2u));
     }
     const uint8_t* old_key = layers[1].w_qkvg;
+    const uint32_t lm_rows = (rank < 4u) ? 27312u : 27296u;
+    const KeyProbe lm_probe{"lm_head", lm_w, lm_s, lm_rows, KIMI_HIDDEN, {}};
+    const std::vector<uint16_t> lm_y8 = lm_w ? run_key_gemv(lm_probe, acts[0], st) : std::vector<uint16_t>();
     TurboBootState state;
-    const bool conv = turbo_convert_layers(layers, KIMI_NUM_LAYERS, pack, rank, state, st);
-    check(conv, "turbo_convert_layers (all layers)", "");
+    std::printf("  --turbo profile %u (%s)\n", turbo_profile(), turbo_profile_name(turbo_profile()));
+    const bool conv = turbo_convert_layers(layers, KIMI_NUM_LAYERS, pack, rank, state, st) &&
+                      turbo_convert_lm_head(lm_w, lm_s, lm_rows, rank, state, st);
+    check(conv, "turbo_convert_layers (all layers) + turbo_convert_lm_head", "");
     const long kb2 = mem_available_kb();
     if (conv) {
         for (size_t i = 0; i < 4; i++) {
@@ -789,26 +846,38 @@ int run_pack_mode(const std::string& model_dir, uint32_t rank, cudaStream_t st) 
         const bool rd = cudaMemcpy(z.data(), old_key, z.size(), cudaMemcpyDefault) == cudaSuccess;
         check(rd && std::all_of(z.begin(), z.end(), [](uint8_t b) { return b == 0u; }),
               "released MXFP8 address reads the zero page", "");
-        const uint8_t* w4 = nullptr;
-        const uint8_t* s4 = nullptr;
-        turbo_resolve(layers[1].w_o, layers[1].s_o, KIMI_HIDDEN, 2048u, &w4, &s4);
+        if (lm_w) check_lm_head(lm_w, lm_s, lm_rows, lm_y8, acts[0], st);
+        const uint8_t* tw = nullptr;
+        const uint8_t* ts = nullptr;
+        const int kind = turbo_resolve(layers[1].w_o, layers[1].s_o, KIMI_HIDDEN, 2048u, &tw, &ts);
         Acts a32 = make_acts(32u, 2048u, 6u, st);
         __nv_bfloat16 *ya = nullptr, *yb = nullptr;
+        uint8_t* w8e = nullptr;
         CK(cudaMalloc(&ya, size_t(32) * KIMI_HIDDEN * 2));
         CK(cudaMalloc(&yb, size_t(32) * KIMI_HIDDEN * 2));
+        CK(cudaMalloc(&w8e, size_t(KIMI_HIDDEN) * 2048u));
         const bool g1 = launch_mxfp8_prefill_gemm(a32.xq, a32.xs, layers[1].w_o, layers[1].s_o, ya, 32u, KIMI_HIDDEN, 2048u, st);
-        const bool g2 = launch_w4a8_prefill_gemm(a32.xq, a32.xs, w4, s4, yb, 32u, KIMI_HIDDEN, 2048u, st);
+        // W4: the W4A8 GEMM on the tiles; W6: the MXFP8 GEMM on an exact (unregistered) expansion of the tiles.
+        const bool g2 = (kind == kTurboKeyW4)
+            ? launch_w4a8_prefill_gemm(a32.xq, a32.xs, tw, ts, yb, 32u, KIMI_HIDDEN, 2048u, st)
+            : kind == kTurboKeyW6 && launch_turbo_expand_w6_to_l1(tw, w8e, KIMI_HIDDEN, 2048u, st) &&
+                  launch_mxfp8_prefill_gemm(a32.xq, a32.xs, w8e, ts, yb, 32u, KIMI_HIDDEN, 2048u, st);
         CK(cudaStreamSynchronize(st));
-        check(g1 && g2 && dev_download(reinterpret_cast<uint16_t*>(ya), size_t(32) * KIMI_HIDDEN) ==
-                              dev_download(reinterpret_cast<uint16_t*>(yb), size_t(32) * KIMI_HIDDEN),
-              "wide/prefill GEMM on a converted key == direct W4 GEMM", "(0-ULP)");
+        check(kind == expected_kind(false) && g1 && g2 &&
+                  dev_download(reinterpret_cast<uint16_t*>(ya), size_t(32) * KIMI_HIDDEN) ==
+                      dev_download(reinterpret_cast<uint16_t*>(yb), size_t(32) * KIMI_HIDDEN),
+              "wide/prefill GEMM on a converted key == direct GEMM on its format", "(0-ULP)");
         cudaFree(ya);
         cudaFree(yb);
+        cudaFree(w8e);
         free_acts(a32);
     }
     std::printf("  MemAvailable: before load %.2f GiB, after load %.2f GiB, after --turbo %.2f GiB (%+.2f GiB)\n",
                 kb0 / 1048576.0, kb1 / 1048576.0, kb2 / 1048576.0, (kb2 - kb1) / 1048576.0);
-    check(kb2 - kb1 > 2l * 1048576l, "--turbo frees >2 GiB of SEC_DENSE per rank", "");
+    // Expected net saving (rank 2): profile 0 ~3.4 GiB, profile 2 ~2.5 GiB, profile 1 ~1.55 GiB (W6 lm_head kept
+    // next to its MXFP8 copy).
+    const long min_kb = (turbo_profile() == kTurboProfileW6) ? 1258291l : 2l * 1048576l;
+    check(kb2 - kb1 > min_kb, "--turbo frees SEC_DENSE per rank (>2 GiB; profile 1: >1.2 GiB)", "");
     for (Acts& a : acts) free_acts(a);
     turbo_release(state);
     for (auto& L : layers) L.moe_tp6_buf.ptr = nullptr;

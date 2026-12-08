@@ -572,7 +572,7 @@ struct KimiEngine {
     bool opt_moe_postwht_4pass = false;
     bool weights_v7_repacked = false;
     bool debug_bcast_tree = false;
-    TurboBootState* turbo = nullptr;  // non-null only with the opt-in --turbo W4A8 dense decode weights
+    TurboBootState* turbo = nullptr;  // non-null only with the opt-in --turbo W4A8/W6A8 dense weights
 
     uint32_t batch_digest_interval = 64u;
     bool     opt_batch_spec           = true;   // KIMI_FAST_BATCH_SPEC (batched DSpark for C=2..16)
@@ -1042,7 +1042,7 @@ struct KimiEngine {
     // Decode, CUDA graphs, logprobs & dynamic ctx_v6 pass (src/engine_decode.cu)
     // Decode L2 weight prefetch targets: the next layer's attention input weights (lm_head after the last
     // layer), and the dense FFN / MoE down_proj weights after o_proj. --turbo retargets converted tensors to
-    // their W4 tiles (turbo_l2_prefetch_target); bytes == 0 means no prefetch.
+    // their W4 / W6 tiles (turbo_l2_prefetch_target); bytes == 0 means no prefetch.
     void next_attn_prefetch(uint32_t l, bool with_head, uint32_t pf_cap, const void*& p, uint32_t& bytes) const;
     void post_attn_prefetch(const LoadedLayer& L, uint32_t pf_cap, const void*& p, uint32_t& bytes) const;
     void record_moe_ffn_tail(const LoadedLayer& L, uint32_t l, cudaStream_t st, uint32_t rows, uint32_t max_groups,

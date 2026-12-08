@@ -1,8 +1,11 @@
-# W6A8 (MXFP6 E2M3 weights x MXFP8 E4M3 activations) — prototype
+# W6A8 (MXFP6 E2M3 weights x MXFP8 E4M3 activations)
 
-Status: **prototype, not wired into the engine** (`--turbo` remains W4A8). Kernels, host references and tests live in
-`include/kimi_turbo_w6a8.cuh`, `src/kernels_turbo_w6a8.cu`, `bench/probe_turbo_w6a8_layout.cu` and
-`bench/test_turbo_w6a8.cu`. Raw evidence: `results/turbo_w6a8/` (GB10 `Spark_03`, CUDA 13.0.88, 2026-12-08).
+Status: **wired into `--turbo`** through the compile-time weight profile (`KIMI_TURBO_PROFILE`, default `2` = HYBRID:
+KDA `qkvg` W4A8, every other converted tensor and `lm_head` W6A8; `1` = all W6A8; `0` = `v1.2.0` all W4A8; see
+`src/turbo_boot.h` and the `--turbo` section of `docs/running.md`). End-to-end 6x Spark tok/s and quality of profiles
+`1` / `2` are not measured yet. Kernels, host references and tests live in `include/kimi_turbo_w6a8.cuh`,
+`src/kernels_turbo_w6a8.cu`, `bench/probe_turbo_w6a8_layout.cu` and `bench/test_turbo_w6a8.cu`. Raw kernel evidence:
+`results/turbo_w6a8/` (GB10 `Spark_03`, CUDA 13.0.88, 2026-12-08).
 
 Hardware path: `mma.sync.aligned.kind::mxf8f6f4.block_scale.scale_vec::1X.m16n8k32.row.col.f32.e4m3.e2m3.f32.ue8m0`.
 
@@ -58,7 +61,8 @@ binades of their block) lose mantissa bits. Max abs weight error: W6 `0.0625`, W
 | `kv_b` | 14.2 / 10.0 / 12.1 (1.17x) | 16.2 / 10.2 / 12.1 (1.34x) | 16.2 / 12.1 / 12.2 (1.33x) | 1.15x | 1.20x |
 
 Large shapes run W6 at 223-235 GB/s effective (MXFP8: 203-227 GB/s), i.e. the byte saving (8.25 -> 6.25 bpw, 1.32x)
-fully turns into time. Known gaps: `o_proj` M=64 (0.91x) and `up_proj` M=32 (1.00x) default configs.
+fully turns into time. `up_proj` M=17..32 now dispatches `MT1_WN1_WK4_KU2_OCC4` (measured 26.43 us vs 32.61 us for the
+old default, 1.23x). Known gap: `o_proj` M=64 (0.91x).
 
 ## RAM and conversion (whole `rank2.kimi`, 785 MXFP8 L1 tensors)
 
@@ -67,9 +71,24 @@ fully turns into time. Known gaps: `o_proj` M=64 (0.91x) and `up_proj` M=32 (1.0
 | `--turbo` set (469 tensors, 7.31 Gweights) | 7.020 GiB | 5.318 GiB | **1.702 GiB** | 3.404 GiB | 98.2 / 89.0 ms |
 | all MXFP8 incl. lm_head (785, 8.29 Gweights) | 7.959 GiB | 6.030 GiB | **1.929 GiB** | 3.859 GiB | 114.8 / 102.2 ms |
 
+## Engine integration
+
+* Registry entries carry their format (`TurboFmt::kW4` / `kW6`); the decode GEMV split, the MXFP8 prefill GEMM, the
+  prefill_v7 materialize hook and the L2 prefetch retargeting dispatch per entry, so mixed W4 + W6 + MXFP8 segments in
+  one launch work (decode, batch, wide `B = 17..64` verify, prefill head). Every W4/W6 launch is checked and a failure
+  is latched (`attn_res_take_launch_error`), which fails the step or graph capture.
+* Prefill on W6 keys: exact W6 -> MXFP8 expansion into the per-stream scratch, then the MXFP8 GEMM.
+* `lm_head` (profiles 1, 2): converted to W6 and registered; its MXFP8 copy is kept (vocab section shared with the
+  embedding, DSpark draft head packed from it).
+* Startup digest `sched_ready` bits 22..23 and the NVMe fingerprint carry the profile when `--turbo` is on (0 without).
+* Real boot path on `rank2.kimi` (`test_turbo_nvfp4 --pack-rank 2`, 2026-12-08, `Spark_03`): profile 2 converts 69
+  tensors to W4 and 400 to W6 (1.14 s) plus `lm_head` (26 ms) and frees 2.26 GiB; profile 1: 469 W6 + `lm_head`,
+  1.35 GiB; profile 0: 469 W4, 3.26 GiB. Every probed key routes to its profile's format and equals the direct launch;
+  W6 outputs cos 0.99988-0.99994 vs the MXFP8 snapshot (W4: 0.992-0.993), `lm_head` cos 0.999925.
+
 ## Not done
 
-Engine integration (registry/boot/prefill expansion like W4A8), DSpark acceptance and end-to-end tok/s measurements.
+DSpark acceptance and end-to-end 6x Spark tok/s / quality measurements of profiles 1 and 2.
 
 ## Reproduce
 

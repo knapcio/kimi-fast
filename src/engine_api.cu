@@ -583,7 +583,8 @@ struct EngineInit {
             }
         }
 
-        // Opt-in --turbo: requantize dense decode weights to W4 on GPU and release the MXFP8 copies.
+        // Opt-in --turbo: requantize dense decode weights to W4/W6 on GPU (compile-time profile, turbo_boot.h)
+        // and release the MXFP8 copies.
         if (enable_turbo != 0u) {
             auto rc = enable_turbo_weights();
             if (rc != KIMI_FAST_OK) return rc;
@@ -612,12 +613,15 @@ struct EngineInit {
     }
 
     KimiFastStatus enable_turbo_weights() {
-        // Converts and registers the W4 weights, then reserves the prefill expansion scratch of both engine
-        // streams up front so an allocation failure stops boot instead of the first prefill.
+        // Converts and registers the W4/W6 weights (and the W6 lm_head in profiles 1 and 2), then reserves the
+        // prefill expansion scratch of both engine streams up front so an allocation failure stops boot instead of
+        // the first prefill.
         const cudaStream_t streams[2] = {eng->stream_main, eng->stream_side};
         if (!kimi::turbo_convert_layers(eng->layers, eng->num_layers,
                                         eng->used_pack_v6 ? eng->pack_v6_handle : nullptr,
                                         cfg->rank, *eng->turbo, eng->stream_main) ||
+            (eng->w_lm_head && !kimi::turbo_convert_lm_head(eng->w_lm_head, eng->s_lm_head, eng->vocab_count,
+                                                            cfg->rank, *eng->turbo, eng->stream_main)) ||
             !kimi::turbo_reserve_expansion_scratch(*eng->turbo, streams, eng->stream_side ? 2u : 1u)) {
             std::fprintf(stderr, "[kimi_fast r%u] --turbo dense weight conversion failed\n", cfg->rank);
             delete eng;
@@ -932,7 +936,9 @@ struct EngineInit {
                                   (eng->opt_kda_inter48       ? (1u << 12) : 0u) |
                                   (eng->opt_moe_prewht_fc1    ? (1u << 13) : 0u) |
                                   (eng->opt_moe_postwht_4pass ? (1u << 14) : 0u) |
-                                  (eng->turbo                 ? (1u << 15) : 0u) |  // lossy --turbo W4A8
+                                  (eng->turbo                 ? (1u << 15) : 0u) |  // lossy --turbo
+                                  // --turbo weight profile (0 W4, 1 W6, 2 HYBRID); 0 without --turbo
+                                  (eng->turbo ? ((kimi::turbo_profile() & 3u) << 22) : 0u) |
                                   pf_wire_cut_bits;
             local_d.max_concurrency       = eng->max_concurrency;
             constexpr uint32_t tmp_mla_code = (262144u - 81920u) >> 8u;
@@ -1092,7 +1098,7 @@ struct EngineInit {
             fp_d.batch_spec_cfg = (fp_d.batch_spec_cfg & ~0xFFFFu) | (KIMI_MAX_DECODE_M << 8u) | 6u;
             fp_d.spec_dyn_m     &= 1u;
             fp_d.sharded_kv     &= (1u | (0x7FFu << 18u));
-            fp_d.sched_ready    &= (1u | (1u << 12u) | (1u << 13u) | (1u << 14u) | (1u << 15u));
+            fp_d.sched_ready    &= (1u | (1u << 12u) | (1u << 13u) | (1u << 14u) | (1u << 15u) | (3u << 22u));
             if (eng->opt_kda_slots == 0u &&
                 eng->num_layers >= 64u && eng->sched != nullptr) {
                 fp_d.kda_slab_slots = std::max<uint32_t>(eng->max_concurrency + 6u, 22u);

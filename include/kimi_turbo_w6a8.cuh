@@ -1,7 +1,8 @@
-// kimi_turbo_w6a8.cuh — W6A8 dense decode weights (MXFP6 E2M3 x MXFP8 E4M3 activations), prototype.
+// kimi_turbo_w6a8.cuh — W6A8 dense decode weights (MXFP6 E2M3 x MXFP8 E4M3 activations).
 //
-// The near-lossless counterpart of the --turbo W4A8 path (include/kimi_turbo.cuh). Not wired into the engine
-// yet: nothing in libkimi_fast calls these entry points at run time.
+// The near-lossless counterpart of the --turbo W4A8 path (include/kimi_turbo.cuh). Used by --turbo when the
+// compile-time weight profile selects W6 tensors (KIMI_TURBO_PROFILE 1 = all W6, 2 = hybrid W4 qkvg + W6 rest;
+// see src/turbo_boot.h). With turbo off nothing in this header is reached at run time.
 //
 // Hardware path: Blackwell sm_121a
 //   mma.sync.aligned.kind::mxf8f6f4.block_scale.scale_vec::1X.m16n8k32.row.col.f32.e4m3.e2m3.f32.ue8m0
@@ -159,8 +160,11 @@ inline float turbo_mma_acc_ref(float c, const int32_t* p, const int32_t* pe, int
     if (E == INT32_MIN) return c;
     const int32_t g = E - 25;
     auto term = [g](int64_t v, int32_t e) -> int64_t {  // v * 2^e truncated toward zero, in units of 2^g
+        // A zero term (C == 0 has e == 0) must not be shifted: with small scales (e.g. UE8M0 95 + 95, products
+        // near 2^-64) g is far below 0 and 1 << -g would be undefined. Non-zero terms always have -sh <= 19.
+        if (v == 0) return 0;
         const int32_t sh = g - e;
-        if (sh <= 0) return v * (int64_t(1) << (-sh));
+        if (sh <= 0) return (sh > -40) ? v * (int64_t(1) << (-sh)) : 0;  // sh <= -40 is unreachable (see above)
         if (sh >= 63) return 0;
         return (v < 0) ? -((-v) >> sh) : (v >> sh);
     };
@@ -197,9 +201,15 @@ bool launch_turbo_expand_w6_to_l1(const uint8_t* w6, uint8_t* w8, uint32_t N, ui
 // 17..64 explicit rows run as 2..4 activation tiles of one launch that streams every weight tile once, with
 // per-row results bit-identical to the 16-row path. cfg < 0 selects the tuned configuration for the shape;
 // cfg >= 0 forces one entry of the internal table (test/bench only).
+// xq must be 8-byte aligned, xs 2-byte aligned; every seg.w6 8-byte and seg.s6 2-byte aligned.
 bool launch_w6a8_gemv_multi(const uint8_t* xq, const uint8_t* xs, const W6Seg* segs, uint32_t num_segs,
                             uint32_t K, const KimiStepState* d_state, uint32_t explicit_m,
                             cudaStream_t stream, int cfg = -1);
+// Same launch; returns the first CUDA error (cudaErrorInvalidValue for rejected arguments) so the --turbo
+// dispatcher can latch it. Every 8-segment chunk launch is checked before the next one is enqueued.
+cudaError_t launch_w6a8_gemv_multi_err(const uint8_t* xq, const uint8_t* xs, const W6Seg* segs, uint32_t num_segs,
+                                       uint32_t K, const KimiStepState* d_state, uint32_t explicit_m,
+                                       cudaStream_t stream, int cfg = -1);
 int  turbo_w6a8_gemv_num_cfgs();
 const char* turbo_w6a8_gemv_cfg_name(int cfg);
 // Split-K warp count of a config (the reduction order the host FP32 emulation in the test must follow).
