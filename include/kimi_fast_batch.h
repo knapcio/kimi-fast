@@ -76,8 +76,15 @@ typedef struct KimiBatchSeqResult {
     uint32_t flags;                               // KIMI_BATCH_RES_* bitmask
     int32_t  status;                              // 0 = OK, < 0 = per-sequence error
     uint32_t reserved0;
-    uint64_t reserved[4];                         // Explicit padding to 128 bytes
+    uint64_t graph_stats[4];                      // KIMI_BATCH_GSTAT_* (0 from older libraries)
 } KimiBatchSeqResult;
+
+// KimiBatchSeqResult::graph_stats: cumulative decode CUDA-graph cache counters of the stepping rank, the same in every
+// result of a successful step. Observability only.
+#define KIMI_BATCH_GSTAT_C1_CAPTURES    0u  // C=1 sharded (> 2048 keys) pass: graphs captured
+#define KIMI_BATCH_GSTAT_C1_REPLAYS     1u  // C=1 sharded pass: cached graphs replayed
+#define KIMI_BATCH_GSTAT_BATCH_CAPTURES 2u  // batched decode body: graphs captured
+#define KIMI_BATCH_GSTAT_BATCH_REPLAYS  3u  // batched decode body: cached graphs replayed
 
 #ifndef KIMI_TOKEN_LOGPROB_DEFINED
 #define KIMI_TOKEN_LOGPROB_DEFINED

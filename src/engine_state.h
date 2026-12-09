@@ -665,6 +665,14 @@ struct KimiEngine {
     };
     std::vector<BatchDecodeGraphEntry> batch_graphs;
     uint64_t batch_graph_tick = 0ull;
+    // Rank-local observability only: no cache, sync or launch decision reads these.
+    struct GraphCacheStats {
+        uint64_t captures   = 0ull;
+        uint64_t replays    = 0ull;
+        uint64_t capture_us = 0ull;  // host time in stream capture + instantiate
+    };
+    GraphCacheStats c1_graph_stats;     // C1ShardedPass (C=1, > 2048 keys)
+    GraphCacheStats batch_graph_stats;  // batched decode body
 
     void invalidate_batch_decode_graphs() {
         for (auto& e : batch_graphs) {

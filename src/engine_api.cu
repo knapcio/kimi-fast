@@ -17,6 +17,15 @@ KimiEngine::~KimiEngine() {
     if (stream_main) cudaStreamSynchronize(stream_main);
     if (stream_side) cudaStreamSynchronize(stream_side);
     if (sam_ctx) { sam_grace_free(sam_ctx); sam_ctx = nullptr; }
+    if (c1_graph_stats.captures + c1_graph_stats.replays + batch_graph_stats.captures + batch_graph_stats.replays > 0u) {
+        std::fprintf(stderr,
+                     "[kimi_fast r%u] graph cache totals: c1 captures=%llu replays=%llu capture_ms=%.1f, "
+                     "batch captures=%llu replays=%llu capture_ms=%.1f\n",
+                     cfg.rank, (unsigned long long)c1_graph_stats.captures,
+                     (unsigned long long)c1_graph_stats.replays, double(c1_graph_stats.capture_us) / 1000.0,
+                     (unsigned long long)batch_graph_stats.captures, (unsigned long long)batch_graph_stats.replays,
+                     double(batch_graph_stats.capture_us) / 1000.0);
+    }
     invalidate_batch_decode_graphs();
     if (nvme_cache) { nvme_cache_close(nvme_cache); nvme_cache = nullptr; }
     if (sched) { sched_v7_free(sched); sched = nullptr; }
@@ -4808,6 +4817,15 @@ int32_t kimi_fast_batch_step_wide(
             uint32_t count = out_results[i].num_tokens;
             if (count > KIMI_BATCH_MAX_STEP_TOKENS)
                 std::copy_n(eng->result_tail[active_seqs[i]], count - KIMI_BATCH_MAX_STEP_TOKENS, tail[i]);
+        }
+    }
+    if (rc == KIMI_BATCH_OK) {
+        for (uint32_t i = 0; i < n_active; ++i) {
+            uint64_t* gs = out_results[i].graph_stats;
+            gs[KIMI_BATCH_GSTAT_C1_CAPTURES]    = eng->c1_graph_stats.captures;
+            gs[KIMI_BATCH_GSTAT_C1_REPLAYS]     = eng->c1_graph_stats.replays;
+            gs[KIMI_BATCH_GSTAT_BATCH_CAPTURES] = eng->batch_graph_stats.captures;
+            gs[KIMI_BATCH_GSTAT_BATCH_REPLAYS]  = eng->batch_graph_stats.replays;
         }
     }
     return rc;

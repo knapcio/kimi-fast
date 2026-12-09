@@ -97,6 +97,7 @@ impl AppState {
             1
         };
         let prefix_counters = engine.prefix_counters();
+        let graph_counters = engine.graph_counters();
         Self {
             model_id,
             max_model_len: effective_max_model_len,
@@ -107,6 +108,7 @@ impl AppState {
                 effective_kv_pool,
                 u64::from(max_c),
                 prefix_counters,
+                graph_counters,
             ),
             max_in_flight,
             in_flight_permits: Arc::new(Semaphore::new(max_in_flight)),
