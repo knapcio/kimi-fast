@@ -298,6 +298,10 @@ void test_fingerprint_invariance() {
         {"remote KV cache check", [](StartupDigest& d) {
              d.config_flags |= kimi::kStartupConfigRemoteKvCache | kimi::kStartupConfigRemoteKvCacheCheck;
          }},
+        {"remote KV cache check, positive control", [](StartupDigest& d) {
+             d.config_flags |= kimi::kStartupConfigRemoteKvCache | kimi::kStartupConfigRemoteKvCacheCheck |
+                               kimi::kStartupConfigRemoteKvCacheCorrupt;
+         }},
         {"layer 7 unfactored", [](StartupDigest& d) {
              d.moe_wht_in_layers[0] &= ~(1u << 7u);
              d.moe_wht_out_layers[0] &= ~(1u << 7u);
@@ -327,6 +331,33 @@ std::string capture_diff(const StartupDigest& a, const StartupDigest& b, uint32_
     while (std::fgets(buf, sizeof(buf), f)) out += buf;
     std::fclose(f);
     return out;
+}
+
+// The KV pool the fingerprint records on a RAM-clipped boot ignores the C=1 KV cache arena (transport only): the same
+// boot with KIMI_REMOTE_KV_CACHE 0 and 1 keys the same NVMe entries, clipped or not.
+void test_cache_pool_tokens_transport_only() {
+    std::printf("[TEST] NVMe pool tokens ignore the remote-KV cache reservation\n");
+    const uint64_t gib = 1ull << 30, ceiling = 116ull * gib, page = 8730000ull, draft = 600ull << 20;
+    const uint64_t rkv = 174ull << 20;  // ArenaView::arena_bytes(24)
+    const uint32_t unclipped = 2097152u;
+    struct Case { uint64_t est_total, base_fixed; };
+    const Case cases[] = {
+        {ceiling - (100ull << 20), ceiling - 12ull * gib},  // fits without the cache, clipped only with it
+        {ceiling + 2ull * gib, ceiling - 9ull * gib},        // clipped with and without
+        {ceiling - 4ull * gib, ceiling - 20ull * gib},       // fits in both
+    };
+    for (const Case& c : cases) {
+        const uint32_t off = kimi::startup_digest_cache_pool_tokens(unclipped, ceiling, c.est_total, c.base_fixed,
+                                                                    draft, 0u, page, 6u, 256u);
+        const uint32_t on  = kimi::startup_digest_cache_pool_tokens(unclipped, ceiling, c.est_total + rkv,
+                                                                    c.base_fixed + rkv, draft, rkv, page, 6u, 256u);
+        CHECK(off == on, "pool tokens differ with the KV cache reservation: %u vs %u", off, on);
+    }
+    // Unchanged historical rule for the default build.
+    const uint32_t clipped = kimi::startup_digest_cache_pool_tokens(unclipped, ceiling, ceiling + 2ull * gib,
+                                                                    ceiling - 9ull * gib, draft, 0u, page, 6u, 256u);
+    CHECK(clipped == uint32_t((ceiling - (ceiling - 9ull * gib - draft)) / page) * 6u * 256u,
+          "historical clipped pool tokens changed");
 }
 
 void test_mismatch_report() {
@@ -359,6 +390,7 @@ int main() {
     test_dspark_prior();
     test_fingerprint_pinned();
     test_fingerprint_invariance();
+    test_cache_pool_tokens_transport_only();
     test_mismatch_report();
     if (g_fail) {
         std::printf("test_startup_digest_host: %d check(s) FAILED\n", g_fail);

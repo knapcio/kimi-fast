@@ -1363,10 +1363,15 @@ struct KimiEngine {
         const uint32_t* d_ancestor_mask);
 #if KIMI_REMOTE_KV_CACHE
     // C=1 sharded pass: union, cache plan, gather of the misses into the pool and remap translation (one MLA layer).
-    void launch_uu_delta_kv(
+    cudaError_t launch_uu_delta_kv(
         const __nv_bfloat16* mla_base, uint64_t page_stride, uint32_t max_local_pages,
         uint32_t n_rows, const uint32_t* d_in_slots, const uint32_t* d_in_counts,
         uint32_t upper_keys_bound, uint32_t mla_idx, cudaStream_t st);
+#endif
+#if KIMI_REMOTE_KV_CACHE_CHECK
+    // Check build: waits for the stream and prints the device check counters (src/engine_batch.cu). Fails (and
+    // stops the mesh) when the counters cannot be read.
+    KimiFastStatus rkv_check_report(const char* why, bool force);
 #endif
     bool sync_kda_slot_to_engine(uint32_t slot, cudaStream_t st);
     bool sync_engine_to_kda_slot(uint32_t slot, cudaStream_t st);

@@ -55,6 +55,8 @@ uint64_t mix64(uint64_t x) {
     return x;
 }
 
+void count_stop(void* ctx) { ++*static_cast<uint32_t*>(ctx); }
+
 uint32_t page_owner(uint32_t gp, uint32_t lp) { return ((gp & kReplBit) ? lp : gp) % kWorld; }
 
 uint64_t make_key(uint32_t gp, uint32_t lp, uint32_t off) {
@@ -255,7 +257,10 @@ Union union_of(const Seq& s, const std::vector<uint32_t>& pos) {
 }
 
 // ---- 1 + 4: random event script through the engine's ticket rules. ----
-enum class TicketMode { engine, no_release_rule, never_flush };
+// engine: the engine's rules. no_release_rule: neither the ticket release nor the header clear at release.
+// never_flush: one epoch for ever, no header clear. epoch_repeats: one epoch for ever (every epoch value repeats) and no
+// ticket release, but the headers are cleared at release, which alone must keep a reused page from serving old rows.
+enum class TicketMode { engine, no_release_rule, never_flush, epoch_repeats };
 
 struct ScriptResult {
     uint64_t entries = 0u;
@@ -294,7 +299,10 @@ ScriptResult run_script(uint64_t seed, TicketMode mode, bool expect_exact) {
             // false, nothing touches the working state before the new incarnation's first C=1 step (a fully cached
             // prompt), which only the release rule catches.
             Seq& s = seqs[cur];
-            if (mode != TicketMode::no_release_rule) ticket.release(s.sid);
+            if (mode == TicketMode::engine) ticket.release(s.sid);
+            if (mode == TicketMode::engine || mode == TicketMode::epoch_repeats) {
+                for (auto& h : dm.hdr) h = LayerHdr{0u, 0u, 0u, 0u};
+            }
             const std::vector<uint32_t> old_pos[kLayers] = {prev_pos[cur][0], prev_pos[cur][1], prev_pos[cur][2]};
             const uint32_t old_len = s.committed;
             release_seq(st, s);
@@ -306,14 +314,15 @@ ScriptResult run_script(uint64_t seed, TicketMode mode, bool expect_exact) {
             continue;
         }
         Seq& s = seqs[cur];
-        TicketStep scope(ticket, s.sid, &work_gen);
+        uint32_t stops = 0u;
+        TicketStep scope(ticket, s.sid, &work_gen, count_stop, &stops);
         work_gen++;  // exec_verify_local
         const uint32_t rows = 1u + uint32_t(rng() % 8u);
         const bool static_path = (rng() % 50u) == 0u;
         const bool fail = (rng() % 40u) == 0u;
         if (!static_path) {
             uint32_t epoch = ticket.pass_epoch(s.sid);
-            if (mode == TicketMode::never_flush) epoch = 1u;
+            if (mode == TicketMode::never_flush || mode == TicketMode::epoch_repeats) epoch = 1u;
             if (epoch != last_epoch) res.flushes++;
             last_epoch = epoch;
             for (uint32_t l = 0u; l < kLayers; l++) {
@@ -495,13 +504,111 @@ void test_bytes(uint64_t seed) {
                 double(cache_delta) / 1e6, double(probe_delta) / 1e6);
 }
 
+// ---- 5: the check build's comparison (engine_batch.cu rkv_check_*), with deliberate faults. ----
+enum class Fault { none, corrupt_hit_row, miss_to_wrong_row, identity_wrong_row, corrupt_row0 };
+
+struct CheckResult {
+    uint64_t entries = 0u, entry_bad = 0u, rows = 0u, row_bad = 0u;
+};
+
+// One layer: plan, gather (with an optional fault), translation, then the check against a reference gathered into
+// separate scratch (`separate_ref`), or into the same rows [0, U) as the check build first did.
+template <uint32_t P>
+CheckResult checked_layer(DeviceModel<Plan<1u, P>, P>& dm, const Store& st, const Union& un, uint32_t epoch,
+                          const std::vector<std::vector<uint32_t>>& remap, Fault fault, bool separate_ref) {
+    PlanArgs a = dm.args(0u, un.keys.data(), un.meta, un.offs, un.cnts, &epoch);
+    emulate_plan<Plan<1u, P>>(a);
+    const uint32_t U = un.size(), n_miss = dm.miss_meta[kMetaRows];
+    const bool identity = dm.miss_meta[kMetaIdentity] != 0u;
+    for (uint32_t i = 0u; i < n_miss; i++) {
+        uint32_t row = dm.miss_rows[i];
+        if ((fault == Fault::miss_to_wrong_row && !identity && i == n_miss / 2u) ||
+            (fault == Fault::identity_wrong_row && identity && i == U / 2u)) {
+            row += 1u;  // a destination bug: the row lands next to its planned row
+        }
+        dm.kv[row] = row_value(st, 0u, dm.miss_keys[i]);
+    }
+    std::vector<uint64_t> ref(U);
+    for (uint32_t u = 0u; u < U; u++) ref[u] = row_value(st, 0u, un.keys[u]);
+    if (!separate_ref) {
+        for (uint32_t u = 0u; u < U; u++) dm.kv[u] = ref[u];  // reference written over rows [0, U)
+    }
+    if (fault == Fault::corrupt_hit_row && !identity && n_miss < U) {
+        for (uint32_t u = 0u; u < U; u++) {
+            if (std::find(dm.miss_keys.begin(), dm.miss_keys.begin() + n_miss, un.keys[u]) ==
+                dm.miss_keys.begin() + n_miss) {
+                dm.kv[dm.row_of_u[u]] ^= 1u;  // a pool row served from an earlier step went bad
+                break;
+            }
+        }
+    }
+    if (fault == Fault::corrupt_row0 && U > 0u) dm.kv[check_union_row(0u, identity, dm.row_of_u.data())] ^= 1u;
+    CheckResult res;
+    const uint32_t pool_lo = kUniqueRows;
+    for (const auto& row_sel : remap) {
+        for (uint32_t v : row_sel) {
+            const uint32_t t = identity ? v : translate_slot(v, U, dm.row_of_u.data());
+            const uint32_t cls = check_entry(v, t, U, identity, pool_lo);
+            const bool bad = (cls == kCheckEntryBad) || (cls == kCheckEntryCompare && dm.kv[t] != ref[v]);
+            res.entries++;
+            res.entry_bad += bad ? 1u : 0u;
+        }
+    }
+    for (uint32_t u = 0u; u < U; u++) {
+        const uint32_t row = check_union_row(u, identity, dm.row_of_u.data());
+        const bool out = !identity && (row < pool_lo || row >= pool_lo + P);
+        res.rows++;
+        res.row_bad += (out || dm.kv[row] != ref[u]) ? 1u : 0u;
+    }
+    return res;
+}
+
+void test_check_model() {
+    constexpr uint32_t P = 1024u;
+    std::mt19937_64 rng(31u);
+    Store st;
+    Seq s;
+    s.incarnation = 1u;
+    commit_tokens(st, s, 6000u);
+    struct Case { const char* name; Fault fault; bool big; bool separate; bool expect_report; };
+    const Case cases[] = {
+        {"clean, cache path", Fault::none, false, true, false},
+        {"clean, identity path", Fault::none, true, true, false},
+        {"corrupted hit row", Fault::corrupt_hit_row, false, true, true},
+        {"miss gathered to a wrong row", Fault::miss_to_wrong_row, false, true, true},
+        {"identity path, wrong row", Fault::identity_wrong_row, true, true, true},
+        {"positive control (row of union key 0), cache path", Fault::corrupt_row0, false, true, true},
+        {"positive control (row of union key 0), identity path", Fault::corrupt_row0, true, true, true},
+        {"identity path, wrong row, reference over rows [0, U)", Fault::identity_wrong_row, true, false, false},
+    };
+    for (const Case& c : cases) {
+        DeviceModel<Plan<1u, P>, P> dm(1u);
+        std::vector<uint32_t> pos;
+        CheckResult last;
+        for (uint32_t step = 0u; step < 4u; step++) {  // warm the cache, the fault lands on the last step
+            const uint32_t target = (c.big && step == 3u) ? P + 200u : 700u;
+            pos = next_positions(rng, pos, s.committed, target, 0.8);
+            const Union un = union_of(s, pos);
+            last = checked_layer<P>(dm, st, un, 1u, make_remap(rng, un.size(), 4u), (step == 3u) ? c.fault : Fault::none,
+                                    c.separate);
+        }
+        const bool reported = (last.entry_bad + last.row_bad) > 0u;
+        std::printf("  %-55s rows %llu (bad %llu), entries %llu (bad %llu)\n", c.name, (unsigned long long)last.rows,
+                    (unsigned long long)last.row_bad, (unsigned long long)last.entries,
+                    (unsigned long long)last.entry_bad);
+        CHECK(reported == c.expect_report, "%s: reported %d, expected %d", c.name, int(reported), int(c.expect_report));
+        CHECK(last.rows > 0u && last.entries > 0u, "%s: nothing compared", c.name);
+    }
+}
+
 // ---- Ticket rules alone. ----
 void test_ticket() {
     Ticket t;
+    uint32_t stops = 0u;
     uint64_t gen = 10u;
     const uint32_t e0 = t.epoch;
     {
-        TicketStep s(t, 3u, &gen);
+        TicketStep s(t, 3u, &gen, count_stop, &stops);
         gen += 2u;
         CHECK(t.pass_epoch(3u) == e0 + 1u, "first step starts a new epoch");
         t.pass_launched();
@@ -510,28 +617,48 @@ void test_ticket() {
     }
     CHECK(t.valid && t.work_gen == gen, "a successful sharded step continues");
     {
-        TicketStep s(t, 3u, &gen);
+        TicketStep s(t, 3u, &gen, count_stop, &stops);
         CHECK(t.pass_epoch(3u) == e0 + 1u, "consecutive step of the same sequence keeps the epoch");
         t.pass_launched();
         s.finish(true);
     }
     gen++;  // a batched step
     {
-        TicketStep s(t, 3u, &gen);
+        TicketStep s(t, 3u, &gen, count_stop, &stops);
         CHECK(t.pass_epoch(3u) == e0 + 2u, "a touch in between flushes");
         t.pass_launched();
         s.finish(true);
     }
-    { TicketStep s(t, 3u, &gen); s.finish(true); }  // static path: no pass
-    { TicketStep s(t, 3u, &gen); CHECK(t.pass_epoch(3u) == e0 + 3u, "a step without the pass ends the cache"); t.pass_launched(); s.finish(true); }
-    { TicketStep s(t, 3u, &gen); t.pass_epoch(3u); t.pass_launched(); }  // exception / early return: not finished
-    { TicketStep s(t, 3u, &gen); CHECK(t.pass_epoch(3u) == e0 + 4u, "an unfinished step ends the cache"); t.pass_launched(); s.finish(true); }
+    { TicketStep s(t, 3u, &gen, count_stop, &stops); s.finish(true); }  // static path: no pass
+    { TicketStep s(t, 3u, &gen, count_stop, &stops); CHECK(t.pass_epoch(3u) == e0 + 3u, "a step without the pass ends the cache"); t.pass_launched(); s.finish(true); }
+    { TicketStep s(t, 3u, &gen, count_stop, &stops); t.pass_epoch(3u); t.pass_launched(); }  // exception / early return: not finished
+    { TicketStep s(t, 3u, &gen, count_stop, &stops); CHECK(t.pass_epoch(3u) == e0 + 4u, "an unfinished step ends the cache"); t.pass_launched(); s.finish(true); }
     t.release(3u);
-    { TicketStep s(t, 3u, &gen); CHECK(t.pass_epoch(3u) == e0 + 5u, "release ends the cache"); t.pass_launched(); s.finish(true); }
-    { TicketStep s(t, 4u, &gen); CHECK(t.pass_epoch(4u) == e0 + 6u, "another sequence starts a new epoch"); t.pass_launched(); s.finish(true); }
+    { TicketStep s(t, 3u, &gen, count_stop, &stops); CHECK(t.pass_epoch(3u) == e0 + 5u, "release ends the cache"); t.pass_launched(); s.finish(true); }
+    { TicketStep s(t, 4u, &gen, count_stop, &stops); CHECK(t.pass_epoch(4u) == e0 + 6u, "another sequence starts a new epoch"); t.pass_launched(); s.finish(true); }
     CHECK(t.pass_epoch(4u) == e0 + 7u, "a pass outside a C=1 decode step starts cold");
-    { TicketStep s(t, 4u, &gen); CHECK(t.pass_epoch(4u) == e0 + 8u, "and does not continue"); t.pass_launched(); s.finish(false); }
-    { TicketStep s(t, 4u, &gen); CHECK(t.pass_epoch(4u) == e0 + 9u, "a failed step ends the cache"); t.pass_launched(); s.finish(true); }
+    { TicketStep s(t, 4u, &gen, count_stop, &stops); CHECK(t.pass_epoch(4u) == e0 + 8u, "and does not continue"); t.pass_launched(); s.finish(false); }
+    { TicketStep s(t, 4u, &gen, count_stop, &stops); CHECK(t.pass_epoch(4u) == e0 + 9u, "a failed step ends the cache"); t.pass_launched(); s.finish(true); }
+    CHECK(stops == 2u, "a step that failed after its pass asks to stop the mesh (unfinished and failed steps): %u",
+          stops);
+    { TicketStep s(t, 4u, &gen, count_stop, &stops); s.finish(false); }
+    CHECK(stops == 2u, "a step that failed before any pass does not stop the mesh");
+
+    // Two ranks, one rank-local failure after the pass (e.g. a failed token readback submission on rank 0): the
+    // failing rank stops the mesh, so no later step can plan with the differing tickets.
+    Ticket r0, r1;
+    uint64_t g0 = 5u, g1 = 5u;
+    uint32_t stop0 = 0u, stop1 = 0u;
+    for (int step = 0; step < 3; step++) {
+        TicketStep a(r0, 9u, &g0, count_stop, &stop0), b(r1, 9u, &g1, count_stop, &stop1);
+        r0.pass_epoch(9u); r1.pass_epoch(9u);
+        r0.pass_launched(); r1.pass_launched();
+        a.finish(step != 2); b.finish(true);
+    }
+    CHECK(r0.valid != r1.valid && stop0 == 1u && stop1 == 0u,
+          "rank-local post-pass failure: tickets differ (%d/%d) and only a mesh stop (%u) keeps them apart",
+          int(r0.valid), int(r1.valid), stop0);
+
     Ticket w;
     w.epoch = 0xFFFFFFFFu;
     w.next_epoch();
@@ -570,6 +697,14 @@ int main() {
     test_script_family<2u, 1024u>("K=2 P=1024");
     test_script_family<4u, 1024u>("K=4 P=1024");
     test_script_family<1u, kPoolRows>("K=1 P=6144");
+    std::printf("[TEST] every epoch value repeats, headers cleared at release: still exact\n");
+    for (uint64_t seed = 1u; seed <= 6u; seed++) {
+        const ScriptResult r = run_script<1u, 1024u>(seed * 7919u, TicketMode::epoch_repeats, true);
+        CHECK(!r.stale, "epoch_repeats seed %llu: a stale row was served", (unsigned long long)seed);
+    }
+    std::printf("  no stale row over 6 scripts\n");
+    std::printf("[TEST] check-build comparison with deliberate faults (reference in separate scratch)\n");
+    test_check_model();
     std::printf("[TEST] negative controls (must serve stale rows)\n");
     bool stale_release = false, stale_never = false;
     for (uint64_t seed = 1u; seed <= 6u; seed++) {

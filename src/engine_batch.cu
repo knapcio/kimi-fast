@@ -2481,65 +2481,118 @@ void rkv_translate_kernel(
 }
 
 #if KIMI_REMOTE_KV_CACHE_CHECK
-// Check build: every committed attention input entry must read, at its translated row, the bytes the full gather put at
-// its union index; on the cache path the translated row must lie in this layer's pool.
+// Check build. The reference is a second gather of the whole union with today's kernel into separate scratch
+// (check_ref, never read by the attention), so a hit, a miss and the identity path are all compared against rows
+// that the cache path did not write.
+__device__ __forceinline__ bool rkv_rows_differ(const __nv_bfloat16* a, const void* b, uint32_t lane) {
+    const uint4* x = reinterpret_cast<const uint4*>(a);
+    const uint4* y = static_cast<const uint4*>(b);
+    bool diff = false;
+    for (uint32_t q = lane; q < 72u; q += 32u) {
+        const uint4 p = x[q], o = y[q];
+        diff = diff || p.x != o.x || p.y != o.y || p.z != o.z || p.w != o.w;
+    }
+    return __any_sync(0xFFFFFFFFu, diff);
+}
+
+// Every attention input entry: staged / invalid entries unchanged, committed entries read (at their translated row)
+// the reference row of their union index.
 __global__ __launch_bounds__(256, 4)
-void rkv_check_kernel(
+void rkv_check_entries_kernel(
     const __nv_bfloat16* __restrict__ kv,
+    const unsigned char* __restrict__ ref,
     const uint32_t* __restrict__ remap_before,
     const uint32_t* __restrict__ remap_after,
     const uint32_t* __restrict__ row_cnts,
     const uint32_t* __restrict__ miss_meta,
-    const uint64_t* __restrict__ u_keys,
-    uint32_t layer,
+    uint32_t pool_lo,
     rkv::CheckCounters* __restrict__ chk)
 {
     const uint32_t union_rows = miss_meta[rkv::kMetaUnion];
     const bool identity = miss_meta[rkv::kMetaIdentity] != 0u;
-    const uint32_t lo = identity ? 0u : rkv::kUniqueRows + layer * rkv::kPoolRows;
-    const uint32_t hi = identity ? union_rows : lo + rkv::kPoolRows;
     const uint32_t r = blockIdx.x, warp = threadIdx.x >> 5u, lane = threadIdx.x & 31u;
     const uint32_t cnt = min(row_cnts[r], KIMI_IDX_KEEP);
-    unsigned long long n_cmp = 0ull;
+    unsigned long long n = 0ull, bad = 0ull;
     for (uint32_t k = blockIdx.y * 8u + warp; k < cnt; k += gridDim.y * 8u) {
         const uint32_t v = remap_before[uint64_t(r) * KIMI_IDX_KEEP + k];
         const uint32_t t = remap_after[uint64_t(r) * KIMI_IDX_KEEP + k];
-        if ((v & CTX_V6_STAGED_BIT) != 0u || v >= union_rows) {
-            if (t != v && lane == 0u) atomicAdd(&chk->mismatches, 1ull);
-            continue;
+        const uint32_t cls = rkv::check_entry(v, t, union_rows, identity, pool_lo);
+        bool diff = (cls == rkv::kCheckEntryBad);
+        if (cls == rkv::kCheckEntryCompare) {
+            diff = rkv_rows_differ(kv + uint64_t(t) * 576ull, ref + uint64_t(v) * rkv::kRowBytes, lane);
         }
-        bool diff = (t < lo || t >= hi);
-        if (!diff) {
-            const uint4* x = reinterpret_cast<const uint4*>(kv + uint64_t(v) * 576ull);
-            const uint4* y = reinterpret_cast<const uint4*>(kv + uint64_t(t) * 576ull);
-            for (uint32_t q = lane; q < 72u; q += 32u) {
-                const uint4 p = x[q], o = y[q];
-                diff = diff || p.x != o.x || p.y != o.y || p.z != o.z || p.w != o.w;
-            }
-        }
-        diff = __any_sync(0xFFFFFFFFu, diff);
-        n_cmp++;
-        if (diff && lane == 0u && atomicAdd(&chk->mismatches, 1ull) == 0ull) {
-            chk->first_key   = u_keys[v];
+        n++;
+        bad += diff ? 1ull : 0ull;
+    }
+    if (lane == 0u && n > 0ull) atomicAdd(&chk->entries, n);
+    if (lane == 0u && bad > 0ull) atomicAdd(&chk->entry_mismatches, bad);
+}
+
+// Every union row: the row the attention reads for it equals its reference row. Also the per-plan totals.
+__global__ __launch_bounds__(256, 4)
+void rkv_check_rows_kernel(
+    const __nv_bfloat16* __restrict__ kv,
+    const unsigned char* __restrict__ ref,
+    const uint32_t* __restrict__ miss_meta,
+    const uint32_t* __restrict__ row_of_u,
+    const uint64_t* __restrict__ u_keys,
+    uint32_t layer,
+    uint32_t pool_lo,
+    rkv::CheckCounters* __restrict__ chk)
+{
+    const uint32_t union_rows = miss_meta[rkv::kMetaUnion];
+    const bool identity = miss_meta[rkv::kMetaIdentity] != 0u;
+    const uint32_t warp = threadIdx.x >> 5u, lane = threadIdx.x & 31u;
+    for (uint32_t u = blockIdx.x * 8u + warp; u < union_rows; u += gridDim.x * 8u) {
+        const uint32_t row = rkv::check_union_row(u, identity, row_of_u);
+        bool diff = !identity && (row < pool_lo || row >= pool_lo + rkv::kPoolRows);
+        if (!diff) diff = rkv_rows_differ(kv + uint64_t(row) * 576ull, ref + uint64_t(u) * rkv::kRowBytes, lane);
+        if (diff && lane == 0u && atomicAdd(&chk->row_mismatches, 1ull) == 0ull) {
+            chk->first_key   = u_keys[u];
             chk->first_layer = layer;
-            chk->first_entry = r * KIMI_IDX_KEEP + k;
-            chk->first_row   = t;
+            chk->first_row   = row;
         }
     }
-    if (lane == 0u && n_cmp > 0ull) atomicAdd(&chk->entries, n_cmp);
-    if (blockIdx.x == 0u && blockIdx.y == 0u && threadIdx.x == 0u) {
-        atomicAdd(&chk->layer_passes, 1ull);
-        atomicAdd(&chk->union_rows, (unsigned long long)union_rows);
-        atomicAdd(&chk->miss_rows, (unsigned long long)miss_meta[rkv::kMetaRows]);
+    if (blockIdx.x == 0u && threadIdx.x == 0u) {
+        const uint32_t gathered = miss_meta[rkv::kMetaRows];
+        atomicAdd(&chk->rows, (unsigned long long)union_rows);
+        atomicAdd(&chk->gathered_rows, (unsigned long long)gathered);
+        atomicAdd(&chk->hit_rows, (unsigned long long)(identity ? 0u : union_rows - gathered));
+        atomicAdd(&chk->layer_plans, 1ull);
         if (identity) atomicAdd(&chk->identity, 1ull);
     }
 }
+
+#if KIMI_REMOTE_KV_CACHE_CHECK == 2
+// Positive control: every kCheckCorruptEvery layer plans, flip one bit of the row the attention reads for union row 0
+// (a pool row on the cache path, row 0 on the identity path). Same row and plan count on every rank, so the ranks stay
+// in lockstep; the check kernels that follow must report it.
+__global__ void rkv_corrupt_kernel(
+    __nv_bfloat16* __restrict__ kv,
+    const uint32_t* __restrict__ miss_meta,
+    const uint32_t* __restrict__ row_of_u,
+    rkv::CheckCounters* __restrict__ chk)
+{
+    if (threadIdx.x != 0u || miss_meta[rkv::kMetaUnion] == 0u) return;
+    if ((chk->layer_plans % rkv::kCheckCorruptEvery) != 0ull) return;
+    const uint32_t row = rkv::check_union_row(0u, miss_meta[rkv::kMetaIdentity] != 0u, row_of_u);
+    reinterpret_cast<uint32_t*>(kv + uint64_t(row) * 576ull)[0] ^= 1u;
+    chk->injected++;
+}
+#endif
+
+// Check build: reference gather, pre-translation remap copy (before the translation), then the comparisons (after
+// it, and after the positive-control corruption, before the attention).
+static cudaError_t rkv_check_reference(KimiEngine& e, const __nv_bfloat16* mla_base, uint64_t page_stride,
+                                       uint32_t max_local_pages, uint32_t n_rows, uint32_t upper_keys_bound,
+                                       uint32_t kv_world, cudaStream_t st);
+static cudaError_t rkv_check_compare(KimiEngine& e, uint32_t n_rows, uint32_t mla_idx, cudaStream_t st);
 #endif
 
 // C=1 sharded pass, one MLA layer: the union as today, the cache plan, the gather of the misses into their pool rows
 // (same rounds, same collective slot), then the remap translation. The check build also gathers the full union into
-// rows [0, U) the old way and compares every attention input row.
-void KimiEngine::launch_uu_delta_kv(
+// separate scratch the old way and compares every union row and attention input entry with it.
+cudaError_t KimiEngine::launch_uu_delta_kv(
     const __nv_bfloat16* mla_base, uint64_t page_stride, uint32_t max_local_pages,
     uint32_t n_rows, const uint32_t* d_in_slots, const uint32_t* d_in_counts,
     uint32_t upper_keys_bound, uint32_t mla_idx, cudaStream_t st)
@@ -2557,19 +2610,47 @@ void KimiEngine::launch_uu_delta_kv(
                              c.miss_keys, c.miss_offs, c.miss_cnts, c.miss_meta, c.miss_rows,
                              upper_keys_bound, kv_world, 0u, ba.gathered_kv, st);
 #if KIMI_REMOTE_KV_CACHE_CHECK
-    launch_compact_kv_rounds(*this, mla_base, page_stride, max_local_pages,
-                             ba.uu_unique_keys, ba.uu_owner_offs, ba.uu_owner_cnts, ba.uu_meta, nullptr,
-                             upper_keys_bound, kv_world, 0u, ba.gathered_kv, st);
-    cudaMemcpyAsync(c.check_remap, ba.uu_remap_slots, uint64_t(n_rows) * KIMI_IDX_KEEP * 4ull,
-                    cudaMemcpyDeviceToDevice, st);
+    const cudaError_t ref_rc = rkv_check_reference(*this, mla_base, page_stride, max_local_pages, n_rows,
+                                                   upper_keys_bound, kv_world, st);
+    if (ref_rc != cudaSuccess) return ref_rc;
 #endif
     rkv_translate_kernel<<<n_rows, 256, 0, st>>>(ba.uu_remap_slots, ba.uu_row_out_cnts, c.miss_meta, c.row_of_u);
 #if KIMI_REMOTE_KV_CACHE_CHECK
-    rkv_check_kernel<<<dim3(n_rows, 16u), 256, 0, st>>>(
-        ba.gathered_kv, c.check_remap, ba.uu_remap_slots, ba.uu_row_out_cnts, c.miss_meta, ba.uu_unique_keys,
-        mla_idx, c.check);
+    return rkv_check_compare(*this, n_rows, mla_idx, st);
+#else
+    return cudaSuccess;
 #endif
 }
+
+#if KIMI_REMOTE_KV_CACHE_CHECK
+static cudaError_t rkv_check_reference(KimiEngine& e, const __nv_bfloat16* mla_base, uint64_t page_stride,
+                                       uint32_t max_local_pages, uint32_t n_rows, uint32_t upper_keys_bound,
+                                       uint32_t kv_world, cudaStream_t st) {
+    auto& ba = e.batch_arena;
+    const rkv::ArenaView& c = ba.rkv;
+    launch_compact_kv_rounds(e, mla_base, page_stride, max_local_pages,
+                             ba.uu_unique_keys, ba.uu_owner_offs, ba.uu_owner_cnts, ba.uu_meta, nullptr,
+                             upper_keys_bound, kv_world, 0u, static_cast<__nv_bfloat16*>(c.check_ref), st);
+    const cudaError_t rc = cudaMemcpyAsync(c.check_remap, ba.uu_remap_slots, uint64_t(n_rows) * KIMI_IDX_KEEP * 4ull,
+                                           cudaMemcpyDeviceToDevice, st);
+    return (rc != cudaSuccess) ? rc : cudaPeekAtLastError();
+}
+
+static cudaError_t rkv_check_compare(KimiEngine& e, uint32_t n_rows, uint32_t mla_idx, cudaStream_t st) {
+    auto& ba = e.batch_arena;
+    const rkv::ArenaView& c = ba.rkv;
+    const uint32_t pool_lo = rkv::kUniqueRows + mla_idx * rkv::kPoolRows;
+#if KIMI_REMOTE_KV_CACHE_CHECK == 2
+    rkv_corrupt_kernel<<<1, 32, 0, st>>>(ba.gathered_kv, c.miss_meta, c.row_of_u, c.check);
+#endif
+    const auto* ref = static_cast<const unsigned char*>(c.check_ref);
+    rkv_check_entries_kernel<<<dim3(n_rows, 16u), 256, 0, st>>>(
+        ba.gathered_kv, ref, c.check_remap, ba.uu_remap_slots, ba.uu_row_out_cnts, c.miss_meta, pool_lo, c.check);
+    rkv_check_rows_kernel<<<64, 256, 0, st>>>(
+        ba.gathered_kv, ref, c.miss_meta, c.row_of_u, ba.uu_unique_keys, mla_idx, pool_lo, c.check);
+    return cudaPeekAtLastError();
+}
+#endif
 #endif
 
 bool KimiEngine::sync_kda_slot_to_engine(uint32_t slot, cudaStream_t st) {
@@ -3263,7 +3344,8 @@ struct C1ShardedPass {
                 ba.dsa_glb_slots, ba.dsa_glb_pos, ba.dsa_glb_scores, ba.dsa_glb_counts, st);
             if (rc != KIMI_FAST_OK) return rc;
 
-            launch_union_kv(mla_base, page_stride, mla_idx, own_upper_arg, in_graph);
+            rc = launch_union_kv(mla_base, page_stride, mla_idx, own_upper_arg, in_graph);
+            if (rc != KIMI_FAST_OK) return rc;
 #if KIMI_UU_OVERLAP_PROBE
             uu_probe_copy(ba, kv_rank, mla_idx, M, st);
 #endif
@@ -3285,19 +3367,20 @@ struct C1ShardedPass {
     }
 
     // Union of the rows' selections and the gather of its KV rows; with the KV cache only the misses travel.
-    void launch_union_kv(const __nv_bfloat16* mla_base, uint64_t page_stride, uint32_t mla_idx, uint32_t own_upper,
-                         bool in_graph) {
+    KimiFastStatus launch_union_kv(const __nv_bfloat16* mla_base, uint64_t page_stride, uint32_t mla_idx,
+                                   uint32_t own_upper, bool in_graph) {
 #if KIMI_REMOTE_KV_CACHE
         if (rkv_on) {
-            e.launch_uu_delta_kv(mla_base, page_stride, max_local_kv_pages, M, ba.dsa_glb_slots, ba.dsa_glb_counts,
-                                 own_upper, mla_idx, st);
-            return;
+            return (e.launch_uu_delta_kv(mla_base, page_stride, max_local_kv_pages, M, ba.dsa_glb_slots,
+                                         ba.dsa_glb_counts, own_upper, mla_idx, st) == cudaSuccess)
+                ? KIMI_FAST_OK : KIMI_FAST_ERR_CUDA;
         }
 #endif
         e.launch_uu_and_compact_kv(
             mla_base, page_stride, max_local_kv_pages,
             0u, M, 0u, ba.dsa_glb_slots, ba.dsa_glb_counts, nullptr,
             own_upper, in_graph, ba.gathered_kv, st);
+        return KIMI_FAST_OK;
     }
 
     // BF16 all-reduce of proj_out added into the residual prefix (c_attn and the dense-FFN c_ms).
@@ -3629,29 +3712,37 @@ struct C1ShardedPass {
 }  // namespace
 
 #if KIMI_REMOTE_KV_CACHE_CHECK
-// Check build: waits for the pass and prints the device counters on the first pass, on every new mismatch and every
-// 128 passes. The six-rank test passes when every rank reports mismatches=0.
-static void rkv_check_report(KimiEngine& e) {
-    static unsigned long long passes = 0ull, last_mismatches = 0ull;
-    const rkv::ArenaView& c = e.batch_arena.rkv;
+// Check build: waits for the stream and prints the cumulative counters after the first pass, every kCheckReportEvery
+// passes, whenever a mismatch count changed, and when `force` is set (sequence release). A pass whose counters cannot
+// be read fails like a failed launch: the mesh is stopped so that no rank serves on unchecked.
+KimiFastStatus KimiEngine::rkv_check_report(const char* why, bool force) {
+    static unsigned long long passes = 0ull, last_bad = ~0ull;
+    const rkv::ArenaView& c = batch_arena.rkv;
     rkv::CheckCounters h{};
-    if (c.check == nullptr || cudaStreamSynchronize(e.stream_main) != cudaSuccess ||
+    if (c.check == nullptr || cudaStreamSynchronize(stream_main) != cudaSuccess ||
         cudaMemcpy(&h, c.check, sizeof(h), cudaMemcpyDeviceToHost) != cudaSuccess) {
-        return;
+        std::fprintf(stderr, "[rkv-check] r%u %s: counters unavailable, failing the step\n", cfg.rank, why);
+        if (has_ctrl && comm) kimi_comm_v5_inject_error(comm, COMM_V5_ERR_STOPPED);
+        return KIMI_FAST_ERR_CUDA;
     }
-    passes++;
-    if (passes != 1ull && h.mismatches == last_mismatches && (passes % 128ull) != 0ull) return;
+    if (!force) passes++;
+    const unsigned long long bad = h.row_mismatches + h.entry_mismatches;
+    if (!force && passes != 1ull && bad == last_bad && (passes % rkv::kCheckReportEvery) != 0ull) {
+        return KIMI_FAST_OK;
+    }
     std::fprintf(stderr,
-                 "[rkv-check] r%u passes=%llu layer_plans=%llu entries=%llu mismatches=%llu union_rows=%llu "
-                 "gathered_rows=%llu (%.1f%%) identity_layers=%llu",
-                 e.cfg.rank, passes, h.layer_passes, h.entries, h.mismatches, h.union_rows, h.miss_rows,
-                 h.union_rows ? 100.0 * double(h.miss_rows) / double(h.union_rows) : 0.0, h.identity);
-    if (h.mismatches != 0ull) {
-        std::fprintf(stderr, " MISMATCH first: layer=%u entry=%u row=%u key=0x%llx", h.first_layer, h.first_entry,
-                     h.first_row, h.first_key);
+                 "[rkv-check] r%u %s passes=%llu layer_plans=%llu entries=%llu entry_mismatches=%llu rows=%llu "
+                 "row_mismatches=%llu hit_rows=%llu gathered_rows=%llu (%.1f%% of union rows) identity_layers=%llu "
+                 "injected=%llu",
+                 cfg.rank, why, passes, h.layer_plans, h.entries, h.entry_mismatches, h.rows, h.row_mismatches,
+                 h.hit_rows, h.gathered_rows, h.rows ? 100.0 * double(h.gathered_rows) / double(h.rows) : 0.0,
+                 h.identity, h.injected);
+    if (h.row_mismatches != 0ull) {
+        std::fprintf(stderr, " first: layer=%u row=%u key=0x%llx", h.first_layer, h.first_row, h.first_key);
     }
     std::fprintf(stderr, "\n");
-    last_mismatches = h.mismatches;
+    last_bad = bad;
+    return KIMI_FAST_OK;
 }
 #endif
 
@@ -3665,22 +3756,18 @@ KimiFastStatus run_dynamic_ctx_v6_sharded_pass_ex(
     C1ShardedPass pass{*eng, sid, eff_state, with_head, scratch_already_synced};
 #if KIMI_UU_OVERLAP_PROBE
     uu_probe_reserve(eng->cfg.rank, uint32_t(eng->ctx_pools.size()));
+#endif
     auto rc = pass.prepare();
     if (rc != KIMI_FAST_OK) return rc;
     rc = pass.launch();
+#if KIMI_UU_OVERLAP_PROBE
     if (rc == KIMI_FAST_OK) uu_probe_observe(*eng, sid, eff_state, eng->stream_main);
-    return rc;
-#else
-    auto rc = pass.prepare();
-    if (rc != KIMI_FAST_OK) return rc;
+#endif
 #if KIMI_REMOTE_KV_CACHE_CHECK
-    rc = pass.launch();
-    if (rc == KIMI_FAST_OK) rkv_check_report(*eng);
+    // Every check build reports, whatever other measurement is compiled in.
+    if (rc == KIMI_FAST_OK) rc = eng->rkv_check_report("pass", false);
+#endif
     return rc;
-#else
-    return pass.launch();
-#endif
-#endif
 }
 
 KimiFastStatus KimiEngine::run_dynamic_ctx_v6_sharded_pass(uint32_t sid, const KimiStepState& eff_state, bool with_head) {

@@ -29,8 +29,10 @@
 #ifndef KIMI_REMOTE_KV_CACHE
 #define KIMI_REMOTE_KV_CACHE 0
 #endif
-// Debug cross-check (requires the cache): each layer also gathers the full union the old way and compares every
-// attention input row on the device; counters are printed after each pass.
+// Debug cross-check (requires the cache): each layer also gathers the full union the old way into separate scratch and
+// compares every union row and every attention input entry with it on the device; a summary is printed after the
+// first pass, every kCheckReportEvery passes and on every new mismatch. 2 = the same plus a positive control: one
+// attention input row is corrupted (one bit) every kCheckCorruptEvery layer plans, and the check must report it.
 #ifndef KIMI_REMOTE_KV_CACHE_CHECK
 #define KIMI_REMOTE_KV_CACHE_CHECK 0
 #endif
@@ -43,10 +45,10 @@ static_assert(std::is_integral<RawRemoteKvCacheType>::value && !std::is_same<Raw
 static_assert(kRawRemoteKvCache == 0 || kRawRemoteKvCache == 1, "KIMI_REMOTE_KV_CACHE must be 0 or 1");
 static_assert(std::is_integral<RawRemoteKvCacheCheckType>::value &&
                   !std::is_same<RawRemoteKvCacheCheckType, bool>::value,
-              "KIMI_REMOTE_KV_CACHE_CHECK must be the integer constant 0 or 1");
-static_assert(kRawRemoteKvCacheCheck == 0 || kRawRemoteKvCacheCheck == 1, "KIMI_REMOTE_KV_CACHE_CHECK must be 0 or 1");
+              "KIMI_REMOTE_KV_CACHE_CHECK must be the integer constant 0, 1 or 2");
+static_assert(kRawRemoteKvCacheCheck >= 0 && kRawRemoteKvCacheCheck <= 2, "KIMI_REMOTE_KV_CACHE_CHECK must be 0, 1 or 2");
 static_assert(kRawRemoteKvCacheCheck == 0 || kRawRemoteKvCache == 1,
-              "KIMI_REMOTE_KV_CACHE_CHECK=1 requires KIMI_REMOTE_KV_CACHE=1");
+              "KIMI_REMOTE_KV_CACHE_CHECK requires KIMI_REMOTE_KV_CACHE=1");
 
 #if defined(__CUDACC__)
 #define RKV_HD __host__ __device__ __forceinline__
@@ -61,6 +63,9 @@ namespace rkv {
 
 constexpr bool     kEnabled    = (kRawRemoteKvCache != 0);
 constexpr bool     kCheck      = (kRawRemoteKvCacheCheck != 0);
+constexpr bool     kCheckCorrupt = (kRawRemoteKvCacheCheck == 2);  // positive control of the check build
+constexpr uint32_t kCheckCorruptEvery = 64u;   // layer plans between two deliberate corruptions
+constexpr uint32_t kCheckReportEvery  = 64u;   // passes between two summary lines
 constexpr uint32_t kUniqueRows = 16u * 2048u;  // today's gathered_kv rows: CTX_V6_MAX_TREE_M * KIMI_IDX_KEEP
 constexpr uint32_t kRowElems   = 576u;         // BF16 per KV row
 constexpr uint32_t kRowBytes   = 1152u;
@@ -85,20 +90,37 @@ struct LayerHdr {
     uint32_t pad;
 };
 
-// Check build: device counters (unsigned long long for atomicAdd).
+// Check build: device counters (unsigned long long for atomicAdd). The reference rows come from a second, unchanged
+// gather of the whole union into separate scratch, so no mode (hit, miss, identity) can compare a row with itself.
 struct CheckCounters {
-    unsigned long long mismatches;    // attention input entries whose row differs from the full gather
-    unsigned long long entries;       // committed attention input entries compared
-    unsigned long long layer_passes;  // layer plans checked
-    unsigned long long union_rows;    // sum |U_t|
-    unsigned long long miss_rows;     // sum of gathered rows (misses, or U on the identity path)
-    unsigned long long identity;      // layer plans that took the identity path
-    unsigned long long first_key;     // first mismatch: key, layer, remap entry, row read
+    unsigned long long entries;           // attention input entries checked (committed, staged and invalid)
+    unsigned long long entry_mismatches;  // entries whose row (or untouched value) differs from the reference
+    unsigned long long rows;              // union rows compared with the reference
+    unsigned long long row_mismatches;    // union rows that differ
+    unsigned long long hit_rows;          // union rows served from the pool without a transfer
+    unsigned long long gathered_rows;     // union rows gathered (misses, or the whole union on the identity path)
+    unsigned long long layer_plans;       // layer plans checked
+    unsigned long long identity;          // layer plans that took the identity path
+    unsigned long long injected;          // deliberate corruptions (KIMI_REMOTE_KV_CACHE_CHECK=2)
+    unsigned long long first_key;         // first mismatching union row: key, layer, gathered_kv row
     uint32_t           first_layer;
-    uint32_t           first_entry;
     uint32_t           first_row;
-    uint32_t           pad;
 };
+
+// Check build: classification of one attention input entry (v before the translation, t after it).
+constexpr uint32_t kCheckEntryOk      = 0u;  // staged / invalid entry left unchanged
+constexpr uint32_t kCheckEntryBad     = 1u;  // changed staged entry, or a committed entry outside its rows
+constexpr uint32_t kCheckEntryCompare = 2u;  // committed: row t must equal reference row v
+RKV_HD uint32_t check_entry(uint32_t v, uint32_t t, uint32_t union_rows, bool identity, uint32_t pool_lo) {
+    if ((v & kStagedBit) != 0u || v >= union_rows) return (t == v) ? kCheckEntryOk : kCheckEntryBad;
+    if (identity) return (t == v) ? kCheckEntryCompare : kCheckEntryBad;
+    return (t >= pool_lo && t < pool_lo + kPoolRows) ? kCheckEntryCompare : kCheckEntryBad;
+}
+
+// Check build: gathered_kv row the attention reads for union row u (cache path: its pool row; identity: row u).
+RKV_HD uint32_t check_union_row(uint32_t u, bool identity, const uint32_t* row_of_u) {
+    return identity ? u : row_of_u[u];
+}
 
 RKV_HD uint32_t entry_slot(uint32_t e) { return e & 0xFFFFu; }
 RKV_HD uint32_t entry_age(uint32_t e) { return e >> 16u; }
@@ -530,6 +552,7 @@ struct ArenaView {
     uint32_t*      kept_prefix = nullptr;     // [kPoolRows + 1]
     CheckCounters* check       = nullptr;     // check build only
     uint32_t*      check_remap = nullptr;     // check build only: [kUniqueRows] remap before translation
+    void*          check_ref   = nullptr;     // check build only: [kUniqueRows] reference rows (kRowBytes each)
 
     static uint64_t pool_bytes(uint32_t n_layers) { return uint64_t(n_layers) * kPoolRows * kRowBytes; }
 
@@ -541,7 +564,10 @@ struct ArenaView {
         b += align256(size_t(kUniqueRows) * sizeof(uint64_t)) + align256(size_t(kUniqueRows) * sizeof(uint32_t));
         b += 3u * align256(kMetaWords * sizeof(uint32_t));
         b += align256(kPoolRows * sizeof(uint32_t)) + align256((kPoolRows + 1u) * sizeof(uint32_t));
-        if (kCheck) b += align256(sizeof(CheckCounters)) + align256(size_t(kUniqueRows) * sizeof(uint32_t));
+        if (kCheck) {
+            b += align256(sizeof(CheckCounters)) + align256(size_t(kUniqueRows) * sizeof(uint32_t)) +
+                 align256(size_t(kUniqueRows) * kRowBytes);
+        }
         return b;
     }
 
@@ -571,6 +597,7 @@ struct ArenaView {
         if (kCheck) {
             check       = static_cast<CheckCounters*>(take(sizeof(CheckCounters)));
             check_remap = static_cast<uint32_t*>(take(size_t(kUniqueRows) * sizeof(uint32_t)));
+            check_ref   = take(size_t(kUniqueRows) * kRowBytes);
         }
     }
 
@@ -615,7 +642,8 @@ struct Ticket {
     uint64_t work_gen = 0u;           // c1_work_gen at the end of the last step that continued the epoch
     bool     valid    = false;        // the epoch may be continued by the next C=1 decode step of sid
     bool     open     = false;        // inside a C=1 decode step of sid
-    bool     pass_ran = false;        // that step launched the sharded pass
+    bool     pass_ran = false;        // that step launched the sharded pass for sid
+    bool     launched = false;        // the current step launched a sharded pass (its collectives ran)
 
     void next_epoch() { epoch = (epoch == 0xFFFFFFFFu) ? 1u : epoch + 1u; }
 
@@ -628,6 +656,7 @@ struct Ticket {
         valid    = false;
         open     = true;
         pass_ran = false;
+        launched = false;
     }
 
     // Every sharded pass asks for the epoch to upload; a pass outside an open step of its sequence starts cold.
@@ -641,14 +670,23 @@ struct Ticket {
         return epoch;
     }
 
-    void pass_launched() { pass_ran = open; }
+    void pass_launched() {
+        pass_ran = open;
+        launched = true;
+    }
 
-    // End of the C=1 decode step; gen = c1_work_gen after the step's own writes.
-    void end_step(bool ok, uint64_t gen) {
+    // End of the C=1 decode step; gen = c1_work_gen after the step's own writes. Every step starts invalid on every
+    // rank (begin_step) and becomes valid only here, on success. Returns true when the step failed after its sharded
+    // pass was launched: the failure may be local to this rank while the others succeed, so the caller must stop the
+    // mesh (as fail_c1_post_verify does) and no later step can plan from tickets that differ between ranks.
+    bool end_step(bool ok, uint64_t gen) {
+        const bool stop = !ok && launched;
         valid    = ok && open && pass_ran;
         work_gen = gen;
         open     = false;
         pass_ran = false;
+        launched = false;
+        return stop;
     }
 
     void release(uint32_t s) {
@@ -656,23 +694,31 @@ struct Ticket {
     }
 };
 
-// Ends the ticket's step on every path out of a C=1 decode step (a failure or an exception leaves it invalid).
+// Ends the ticket's step on every path out of a C=1 decode step (a failure or an exception leaves it invalid) and
+// calls `stop(ctx)` when the step failed after its sharded pass was launched.
 class TicketStep {
 public:
-    TicketStep(Ticket& t, uint32_t sid, const uint64_t* gen) : t_(t), gen_(gen) { t_.begin_step(sid, *gen_); }
+    using StopFn = void (*)(void*);
+    TicketStep(Ticket& t, uint32_t sid, const uint64_t* gen, StopFn stop, void* ctx)
+        : t_(t), gen_(gen), stop_(stop), ctx_(ctx) {
+        t_.begin_step(sid, *gen_);
+    }
     TicketStep(const TicketStep&) = delete;
     TicketStep& operator=(const TicketStep&) = delete;
     ~TicketStep() {
-        if (!done_) t_.end_step(false, *gen_);
+        if (!done_) end(false);
     }
-    void finish(bool ok) {
-        t_.end_step(ok, *gen_);
-        done_ = true;
-    }
+    void finish(bool ok) { end(ok); }
 
 private:
+    void end(bool ok) {
+        done_ = true;
+        if (t_.end_step(ok, *gen_) && stop_ != nullptr) stop_(ctx_);
+    }
     Ticket&         t_;
     const uint64_t* gen_;
+    StopFn          stop_;
+    void*           ctx_;
     bool            done_ = false;
 };
 

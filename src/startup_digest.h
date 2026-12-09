@@ -79,7 +79,8 @@ constexpr uint32_t kStartupConfigEnableDspark = 1u << 0;  // KimiFastConfig.enab
 // Build switches of the C=1 sharded pass's KV cache (src/remote_kv_cache.h): they change the KV gather's payloads (the
 // check build also runs a second gather per layer), never the arithmetic, so they stay out of the NVMe fingerprint.
 constexpr uint32_t kStartupConfigRemoteKvCache      = 1u << 1;  // KIMI_REMOTE_KV_CACHE=1
-constexpr uint32_t kStartupConfigRemoteKvCacheCheck = 1u << 2;  // KIMI_REMOTE_KV_CACHE_CHECK=1
+constexpr uint32_t kStartupConfigRemoteKvCacheCheck = 1u << 2;  // KIMI_REMOTE_KV_CACHE_CHECK=1 or 2
+constexpr uint32_t kStartupConfigRemoteKvCacheCorrupt = 1u << 3;  // KIMI_REMOTE_KV_CACHE_CHECK=2 (positive control)
 
 constexpr size_t kStartupDigestFingerprintBytes = offsetof(StartupDigest, horizon_step_ms_bits);
 static_assert(kStartupDigestFingerprintBytes == 136u, "the NVMe fingerprint covers exactly the KIMIV807 layout");
@@ -152,6 +153,18 @@ inline StartupDigest startup_digest_fingerprint_input(const StartupDigest& d, co
     std::memset(reinterpret_cast<unsigned char*>(&fp) + kStartupDigestFingerprintBytes, 0,
                 sizeof(fp) - kStartupDigestFingerprintBytes);
     return fp;
+}
+
+// KV pool size (tokens) that the NVMe fingerprint records on a boot whose RAM plan clipped the pool: the pool the
+// historical (H-2) admission would have granted, i.e. without the draft growth since KIMIV807 and without
+// reservations that change transport only (the C=1 KV cache arena, KIMI_REMOTE_KV_CACHE), so those never change the
+// fingerprint. Returns `unclipped` when that historical plan fits under the ceiling.
+inline uint32_t startup_digest_cache_pool_tokens(uint32_t unclipped, uint64_t ceiling, uint64_t est_total,
+                                                 uint64_t base_fixed, uint64_t draft_growth, uint64_t transport_only,
+                                                 uint64_t per_local_page, uint32_t world, uint32_t page_tokens) {
+    if (est_total - draft_growth - transport_only <= ceiling) return unclipped;
+    const auto pages = uint32_t((ceiling - (base_fixed - draft_growth - transport_only)) / per_local_page) * world;
+    return pages * page_tokens;
 }
 
 // Field table for the mismatch report; together the entries cover every byte of the struct exactly once.

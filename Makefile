@@ -19,8 +19,10 @@ LDFLAGS   := -L$(CUDA_LIB) -lcuda -libverbs -lpthread -lgomp
 #   make EXTRA_CXXFLAGS=-DKIMI_REMOTE_KV_CACHE=1    (C=1 sharded pass: each rank keeps the KV rows gathered by earlier
 #        steps in a 6,144-row pool per MLA layer (+174 MB) and gathers only the missing rows; bit-identical outputs,
 #        other collective payloads, so StartupDigest config_flags bit 1; default 0 = today's gather; src/remote_kv_cache.h)
-#   make EXTRA_CXXFLAGS="-DKIMI_REMOTE_KV_CACHE=1 -DKIMI_REMOTE_KV_CACHE_CHECK=1" (debug: also gathers the full union and
-#        compares every attention input row on the device, "[rkv-check]" lines on stderr; slow; config_flags bit 2)
+#   make EXTRA_CXXFLAGS="-DKIMI_REMOTE_KV_CACHE=1 -DKIMI_REMOTE_KV_CACHE_CHECK=1" (debug: also gathers the full union into
+#        separate scratch and compares every union row and attention input entry on the device, "[rkv-check]" lines on
+#        stderr, a step fails if its counters cannot be read; slow; config_flags bit 2. CHECK=2 adds a positive control
+#        that flips one bit of an attention input row every 64 layer plans, which must be reported; bit 3)
 #   make EXTRA_CXXFLAGS="-DKIMI_HORIZON_STEP_MS=84.6 -DKIMI_HORIZON_ROW_MS=5.39" (C=1 horizon cost model, also
 #        KIMI_HORIZON_TURBO_STEP_MS / _ROW_MS; STEP_MS = step at 6 rows; spec_boost_v7/spec_horizon.hpp)
 #   make EXTRA_CXXFLAGS=-DKIMI_C1_FUSION_LEGACY=0   (C1 sharded pass: 0 = fused c_attn residual / routed c_ms; default 1 = unfused)
