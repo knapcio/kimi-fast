@@ -157,26 +157,28 @@ SchedStatus SchedEngine::record_epoch_event(uint64_t epoch, cudaStream_t stream)
     return SCHED_OK;
 }
 
+bool SchedEngine::admission_fits(uint32_t need_kv_pages, uint32_t need_kda_slots, uint32_t head_pages) const {
+    const uint32_t free_repl = static_cast<uint32_t>(kv_pool.repl_free.size());
+    const uint32_t use_repl = std::min(head_pages, free_repl);
+    if (need_kv_pages - use_repl > kv_pool.free_count() - free_repl) return false;
+    if (kda_pool.free_list.size() < need_kda_slots) return false;
+    uint64_t base = add_u64_sat(
+        add_u64_sat(cfg.resident_weights_bytes, physical_plan.effective_arena_bytes),
+        cfg.reserve_bytes);
+    if (base > cfg.usable_mem_bytes) return false;
+    uint64_t kv_b  = mul_u64_sat(need_kv_pages, kv_page_bytes);
+    kv_b = add_u64_sat(kv_b, used_kv_bytes());
+    kv_b = add_u64_sat(kv_b, use_repl *
+                              (physical_plan.local_total_page_bytes - kv_page_bytes));
+    uint64_t kda_b = mul_u64_sat(uint64_t(kda_pool.used_slots) + need_kda_slots, kda_slot_bytes);
+    return add_u64_sat(kv_b, kda_b) <= (cfg.usable_mem_bytes - base);
+}
+
 bool SchedEngine::ensure_admission(uint32_t need_kv_pages, uint32_t need_kda_slots, uint32_t head_pages) {
     // 1) Poll GPU completion events & reclaim any completed KV/KDA/seq retirements
     reclaim_all(completed_epoch);
 
-    auto fits = [&]() -> bool {
-        const uint32_t free_repl = static_cast<uint32_t>(kv_pool.repl_free.size());
-        const uint32_t use_repl = std::min(head_pages, free_repl);
-        if (need_kv_pages - use_repl > kv_pool.free_count() - free_repl) return false;
-        if (kda_pool.free_list.size() < need_kda_slots) return false;
-        uint64_t base = add_u64_sat(
-            add_u64_sat(cfg.resident_weights_bytes, physical_plan.effective_arena_bytes),
-            cfg.reserve_bytes);
-        if (base > cfg.usable_mem_bytes) return false;
-        uint64_t kv_b  = mul_u64_sat(need_kv_pages, kv_page_bytes);
-        kv_b = add_u64_sat(kv_b, used_kv_bytes());
-        kv_b = add_u64_sat(kv_b, use_repl *
-                                  (physical_plan.local_total_page_bytes - kv_page_bytes));
-        uint64_t kda_b = mul_u64_sat(uint64_t(kda_pool.used_slots) + need_kda_slots, kda_slot_bytes);
-        return add_u64_sat(kv_b, kda_b) <= (cfg.usable_mem_bytes - base);
-    };
+    auto fits = [&]() -> bool { return admission_fits(need_kv_pages, need_kda_slots, head_pages); };
 
     if (fits()) return true;
 

@@ -30,6 +30,8 @@ LDFLAGS   := -L$(CUDA_LIB) -lcuda -libverbs -lpthread -lgomp
 #   make EXTRA_CXXFLAGS=-DKIMI_SPEC_STEP_LOG=20000  (rank-0 P2STEP/P2TREE trace of the first N C=1 spec steps; default 0)
 #   make EXTRA_CXXFLAGS=-DKIMI_BATCH_SAM_DRAFT=0    (per-sequence SAM copy drafting in batched steps: 0 = DSpark rows
 #        only and one C=1 session rebuilt at every switch; default 1; spec_boost_v7/seq_sam.hpp)
+#   make EXTRA_CXXFLAGS=-DKIMI_PREFILL_ONE_PASS=1   (one C=1 prefill pass per follow-up turn, KDA checkpoints taken
+#        inside the pass; default 0; sched_v7/prefill_plan.h)
 # A change of EXTRA_CXXFLAGS rebuilds the objects (build/extra_cxxflags.stamp).
 EXTRA_CXXFLAGS ?=
 NVCCFLAGS += $(EXTRA_CXXFLAGS)

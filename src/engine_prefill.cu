@@ -1100,6 +1100,7 @@ struct ShardedPrefillStep {
     uint32_t* out_next_token;
     uint32_t top_logprobs;
     bool capture_dspark, sh_use_v7;
+    const PrefillKdaCkpts* kda_ckpts;  // nullable: interior KDA checkpoints of this pass (v7 path only)
     const uint32_t* seq_pages{};
     cudaStream_t st = engine.stream_main;
     PrefillWorkspace& pf = engine.pf_ws;
@@ -1439,6 +1440,36 @@ struct ShardedPrefillStep {
     }
 
 #ifdef KIMI_HAS_PREFILL_V7
+    // Each interior checkpoint's destination: its scheduler KDA slot (all KDA layers, the slab's slot layout).
+    void set_kda_ckpt_args(kimi_prefill_v7::PrefillV7RunArgs& pargs) const {
+        static_assert(PrefillKdaCkpts::kMax == kimi_prefill_v7::PrefillV7RunArgs::kKdaCkptMax &&
+                          kimi_prefill_v7::PrefillV7RunArgs::kKdaCkptStateFloats == SCHED_KDA_STATE_FLOATS &&
+                          kimi_prefill_v7::PrefillV7RunArgs::kKdaCkptConvElems == SCHED_KDA_CONV_ELEMS,
+                      "interior KDA checkpoints use the scheduler's KDA slot layout");
+        if (!kda_ckpts || kda_ckpts->n == 0u) return;
+        float* st_slab = sched_v7_get_kda_state_slab(engine.sched);
+        __nv_bfloat16* cv_slab = sched_v7_get_kda_conv_slab(engine.sched);
+        const uint64_t nk = engine.kda_states.size();
+        pargs.kda_ckpt_count = kda_ckpts->n;
+        // The pass is kept only if no row-coupled fallback ran in it: trace the MoE fallback flags and the MLA paths.
+        engine.pf_row_coupled = 0u;
+        pargs.out_row_coupled = &engine.pf_row_coupled;
+        if (engine.pf_v7_ws.moe_sign_trace &&
+            cudaMemsetAsync(engine.pf_v7_ws.moe_sign_trace, 0, size_t(KIMI_NUM_LAYERS) * 4u * sizeof(uint32_t),
+                            st) == cudaSuccess) {
+            pargs.moe_sign_trace = engine.pf_v7_ws.moe_sign_trace;
+        } else {
+            engine.pf_row_coupled = 1u;  // untraced: counts as coupled, so the pass is redone
+        }
+        for (uint32_t i = 0u; i < kda_ckpts->n; i++) {
+            pargs.kda_ckpt_rows[i]  = kda_ckpts->rows[i];
+            pargs.kda_ckpt_state[i] = st_slab ? st_slab + uint64_t(kda_ckpts->slots[i]) * nk * SCHED_KDA_STATE_FLOATS
+                                              : nullptr;
+            pargs.kda_ckpt_conv[i]  = cv_slab ? cv_slab + uint64_t(kda_ckpts->slots[i]) * nk * SCHED_KDA_CONV_ELEMS
+                                              : nullptr;
+        }
+    }
+
     KimiFastStatus run_v7() {
         ShardedMlaV7Ctx mla_ctx{};
         mla_ctx.eng                = &engine;
@@ -1505,6 +1536,7 @@ struct ShardedPrefillStep {
         pargs.opt_kda_inter48       = engine.opt_kda_inter48 ? 1 : 0;
         pargs.opt_moe_prewht_fc1    = engine.opt_moe_prewht_fc1 ? 1 : 0;
         pargs.opt_moe_postwht_4pass = engine.opt_moe_postwht_4pass ? 1 : 0;
+        set_kda_ckpt_args(pargs);
 
         const bool do_head = (is_last_chunk && need_head && engine.w_lm_head && engine.final_norm);
         KimiFastStatus rc = kimi_prefill_v7::exec_prefill_chunk_v7(
@@ -2013,7 +2045,8 @@ KimiFastStatus KimiEngine::exec_prefill_sharded_v8(uint32_t sid, const uint32_t*
                                                    uint32_t start_pos, bool is_last_chunk,
                                                    bool need_head, uint32_t* out_next_token,
                                                    uint32_t top_logprobs,
-                                                   bool capture_dspark) {
+                                                   bool capture_dspark,
+                                                   const PrefillKdaCkpts* kda_ckpts) {
     touch_c1_work();
 #ifdef KIMI_HAS_PREFILL_V7
     const bool sh_use_v7 = use_prefill_v7;
@@ -2021,11 +2054,12 @@ KimiFastStatus KimiEngine::exec_prefill_sharded_v8(uint32_t sid, const uint32_t*
     const bool sh_use_v7 = false;
 #endif
     const uint32_t max_sh_m = sh_use_v7 ? pf_v7_chunk_m : 256u;
-    if (!sched || !rdma_enabled || ctx_pools.empty() || M == 0u || M > max_sh_m) {
+    if (!sched || !rdma_enabled || ctx_pools.empty() || M == 0u || M > max_sh_m ||
+        (kda_ckpts && kda_ckpts->n > 0u && (!sh_use_v7 || kda_ckpts->n > PrefillKdaCkpts::kMax))) {
         return KIMI_FAST_ERR_INVALID_ARG;
     }
     ShardedPrefillStep step{*this, sid, tokens, M, start_pos, is_last_chunk, need_head,
-                            out_next_token, top_logprobs, capture_dspark, sh_use_v7};
+                            out_next_token, top_logprobs, capture_dspark, sh_use_v7, kda_ckpts};
     auto rc = step.prepare();
     if (rc != KIMI_FAST_OK) return rc;
 #ifdef KIMI_HAS_PREFILL_V7

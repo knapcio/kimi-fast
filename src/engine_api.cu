@@ -1097,6 +1097,10 @@ struct EngineInit {
                 (eng->opt_moe_postwht_4pass ? (1u << 31) : 0u) |  // RS overlap
 #endif
                 (7u << 5) |                      // dual-OB Down, BF16 residual, near-tail checkpoint
+                // One-pass C=1 prefill plan (KIMI_PREFILL_ONE_PASS): other forward passes and an extra vote, so
+                // ranks must agree. It publishes the chunk plan's states (a pass with a row-coupled fallback is
+                // redone), so the NVMe fingerprint masks it.
+                (KIMI_PREFILL_ONE_PASS ? (1u << 1) : 0u) |
                 ((pf_peer_mb & 0xFFu) << 8) |
                 (1u << 16) | (3u << 17) |        // SMEM btab and Q14.17 scatter mode
                 (7u << 19) |                     // ping-pong, grouped GEMM, fused routed AR
@@ -3456,6 +3460,182 @@ int32_t c1_prefill_commit_chunk(kimi::KimiEngine* eng, uint32_t sid, kimi::Batch
     return KIMI_BATCH_OK;
 }
 
+// One prefill pass per follow-up turn (sched_v7/prefill_plan.h). A merged pass runs the chunks the plan would run
+// from its start as one forward pass, takes their KDA checkpoints inside the pass, and is published only after every
+// rank agreed it ran with no row-coupled fallback; otherwise it is redone with the chunk plan. So every state it
+// publishes is the one the chunk plan publishes.
+constexpr bool kPrefillOnePass = KIMI_PREFILL_ONE_PASS != 0;
+static_assert(SCHED_V7_PLAN_MAX_CKPTS == kimi::PrefillKdaCkpts::kMax &&
+                  SCHED_V7_C1_MAX_KDA_CKPTS == kimi::PrefillKdaCkpts::kMax,
+              "one interior checkpoint bound");
+
+// Merge limits of the one-pass plan for this pass (SchedV7C1MergeLimits), or false where no pass may merge: the
+// switch is off, the sharded prefill_v7 workspace (which fixes the attention paths) is not set up yet, the MoE
+// fallback trace is missing, --turbo (whose W4 GEMMs pick their MMA by row count), the C=1 SAM session is the
+// engine's (a redone pass would append the prompt twice), or this run already redid a merged pass.
+bool c1_merge_limits(kimi::KimiEngine* eng, bool sh_use_v7, bool no_merge, SchedV7C1MergeLimits& lim) {
+#ifdef KIMI_HAS_PREFILL_V7
+    if (!kPrefillOnePass || !sh_use_v7 || no_merge || eng->turbo || !eng->pf_v7_ws.initialized ||
+        !eng->pf_v7_ws.moe_sign_trace || eng->c1_seq_sam() == nullptr) {
+        return false;
+    }
+    const uint32_t one_stage_cap = std::min(eng->pf_v7_ws.sh_tmp_cap, eng->pf_v7_ws.sh_tmp_dsa_cap);
+    lim.min_start  = KIMI_IDX_KEEP;
+    lim.path_split = std::min(kimi::SHARDED_PF_2STAGE_MIN_KV, one_stage_cap);
+    lim.max_end    = eng->pf_v7_ws.sh_tmp_cap;
+    return true;
+#else
+    (void)eng; (void)sh_use_v7; (void)no_merge; (void)lim;
+    return false;
+#endif
+}
+
+// The checkpoint slots and extra pages a merged pass holds from its prepare to its commit. Every way out of the pass
+// (returns and exceptions) releases the slots it did not finalize: after its forward the stream is synchronized
+// first, since a failed forward may still be copying into them. The reservation never outlives one native call, so
+// no sequence release can meet one.
+struct C1MergedPass {
+    kimi::KimiEngine* eng;
+    uint32_t sid;
+    kimi::PrefillKdaCkpts ck{};
+    uint32_t pages_before = 0u;
+    C1MergedPass(kimi::KimiEngine* e, uint32_t s) : eng(e), sid(s) {}
+    C1MergedPass(const C1MergedPass&) = delete;
+    C1MergedPass& operator=(const C1MergedPass&) = delete;
+    ~C1MergedPass() { release(); }
+    void release() {
+        if (ck.n == 0u) return;
+        (void)cudaStreamSynchronize(eng->stream_main);
+        sched_v7_c1_release_kda_ckpts(eng->sched, ck.slots, ck.n);
+        ck.n = 0u;
+    }
+    // A merged prepare that not every rank agreed: its slots and pages go back, the sequence is as before.
+    void unprepare() {
+        if (ck.n == 0u) return;
+        sched_v7_c1_unprepare_prefill_pass(eng->sched, sid, pages_before, ck.slots, ck.n);
+        ck.n = 0u;
+    }
+};
+
+// Prepare step of a pass the plan merged: the scheduler admits the merge only if its extra pages and slots are free
+// now; otherwise it prepares the plan's chunk and `pass` becomes that chunk.
+SchedStatus c1_prepare_merged_pass(kimi::KimiEngine* eng, SchedV7C1PrefillPass& pass, uint32_t pos,
+                                   C1MergedPass& held, uint32_t* kda_sync_slot, uint32_t* need_kda_sync) {
+    uint32_t slots[kimi::PrefillKdaCkpts::kMax] = {};
+    uint32_t merged = 0u, pages_before = 0u;
+    const SchedStatus st = sched_v7_c1_prepare_prefill_pass(
+        eng->sched, held.sid, pos + pass.chunk, pos + pass.len, pass.n_ckpt, kda_sync_slot, need_kda_sync, slots,
+        &merged, &pages_before, eng->stream_main);
+    if (st != SCHED_OK || merged == 0u) {
+        pass = SchedV7C1PrefillPass{pass.chunk, pass.chunk, 0u, {0u}};
+        return st;
+    }
+    held.pages_before = pages_before;
+    held.ck.n = pass.n_ckpt;
+    for (uint32_t i = 0u; i < held.ck.n; i++) {
+        held.ck.rows[i]  = pass.ckpt[i] - pos;
+        held.ck.slots[i] = slots[i];
+    }
+    return SCHED_OK;
+}
+
+// No row of the merged pass on this rank depends on rows after it through a pass-wide decision: no MLA layer took a
+// row-coupled path and no routed-MoE layer tripped its chunk-wide fallback (a flag set at the launch's setup and clear
+// at its end, PrefillV7RunArgs::moe_sign_trace). The stream is synchronized.
+bool c1_merged_pass_row_local(kimi::KimiEngine* eng, bool& read_ok) {
+#ifdef KIMI_HAS_PREFILL_V7
+    if (eng->pf_row_coupled != 0u || !eng->pf_v7_ws.moe_sign_trace) return false;
+    uint32_t tr[KIMI_NUM_LAYERS * 4u];
+    if (cudaMemcpy(tr, eng->pf_v7_ws.moe_sign_trace, sizeof(tr), cudaMemcpyDeviceToHost) != cudaSuccess) {
+        read_ok = false;
+        return false;
+    }
+    for (uint32_t l = 0u; l < KIMI_NUM_LAYERS; l++) {
+        const uint32_t* t = tr + 4u * l;
+        if ((t[0] != 0u && t[2] == 0u) || (t[1] != 0u && t[3] == 0u)) return false;
+    }
+    return true;
+#else
+    (void)eng; (void)read_ok;
+    return false;
+#endif
+}
+
+// One AND vote over every rank's {forward, stream and comm OK} and {pass row-local}, before anything of the merged
+// pass is published. Returns the agreed failure, or OK with `row_local_all`.
+int32_t c1_merged_pass_vote(kimi::KimiEngine* eng, KimiFastStatus frc, bool& row_local_all) {
+    int32_t local = (frc == KIMI_FAST_OK) ? KIMI_BATCH_OK : int32_t(frc);
+    if (local == KIMI_BATCH_OK &&
+        (cudaGetLastError() != cudaSuccess || cudaStreamSynchronize(eng->stream_main) != cudaSuccess)) {
+        local = KIMI_BATCH_ERR_CUDA;
+    }
+    if (local == KIMI_BATCH_OK && eng->comm && kimi_comm_v5_get_error(eng->comm) != COMM_V5_OK) {
+        local = KIMI_BATCH_ERR_RDMA;
+    }
+    bool read_ok = true;
+    const bool row_local = (local == KIMI_BATCH_OK) && c1_merged_pass_row_local(eng, read_ok);
+    if (!read_ok) local = KIMI_BATCH_ERR_CUDA;
+    uint8_t local_b = uint8_t((local == KIMI_BATCH_OK ? 1u : 0u) | (row_local ? 2u : 0u));
+    uint8_t global_b = local_b;
+    if (eng->has_ctrl && kimi_comm_v5_ctrl_allreduce_and_bytes(eng->comm, &local_b, &global_b, 1u) == 0) {
+        return (local != KIMI_BATCH_OK) ? local : KIMI_BATCH_ERR_RDMA;
+    }
+    if ((global_b & 1u) == 0u) return (local != KIMI_BATCH_OK) ? local : KIMI_BATCH_ERR_STATE;
+    row_local_all = (global_b & 2u) != 0u;
+    return KIMI_BATCH_OK;
+}
+
+// A merged pass some rank ran with a row-coupled fallback is redone with the chunk plan from its start: the root
+// slot holds the KDA state at the start (copied before the forward), the drafter context restarts there, and the
+// pages stay reserved. The local outcome is agreed on every rank (this path only).
+int32_t c1_redo_merged_pass(kimi::KimiEngine* eng, kimi::BatchSeqMeta& m, uint32_t root_slot, C1MergedPass& held) {
+    held.release();
+    int32_t rc = eng->sync_kda_slot_to_engine(root_slot, eng->stream_main) ? KIMI_BATCH_OK : KIMI_BATCH_ERR_CUDA;
+    if (eng->has_dspark_ctx()) {
+        eng->reset_dspark_ctx();
+        if (eng->dspark_ctx) dspark_tree_set_kv_min_pos(eng->dspark_ctx, m.prefill_pos);
+    }
+    if (rc == KIMI_BATCH_OK && cudaStreamSynchronize(eng->stream_main) != cudaSuccess) rc = KIMI_BATCH_ERR_CUDA;
+    if (eng->has_ctrl) rc = eng->sync_ctrl_status(rc);
+    return rc;
+}
+
+// Interior checkpoints of an agreed merged pass, in order: the prefill advances to the checkpoint's page boundary and
+// registers the blocks it completed with the checkpoint's slot, exactly as a chunk ending there does with the root
+// (c1_prefill_commit_chunk: finalize, NVMe spill, SAM sync), then the pass drops its reference to the slot.
+int32_t c1_prefill_commit_ckpts(kimi::KimiEngine* eng, uint32_t sid, kimi::BatchSeqMeta& m, kimi::PrefillKdaCkpts& ck) {
+    sched_v7_reclaim_retired_slots(eng->sched, sched_v7_current_epoch(eng->sched));
+    const uint32_t start = m.prefill_pos;
+    for (uint32_t i = 0u; i < ck.n; i++) {
+        const uint32_t count = start + ck.rows[i] - m.prefill_pos;
+        const SchedStatus fst = sched_v7_c1_finalize_prefill_ckpt(eng->sched, sid, count, ck.slots[i]);
+        if (fst != SCHED_OK) return c1_map_sched_err(fst);
+        spill_prefill_blocks_to_nvme(eng, sid, m, start + ck.rows[i], ck.slots[i]);
+        sched_v7_c1_release_kda_ckpts(eng->sched, &ck.slots[i], 1u);
+        ck.slots[i] = SCHED_INVALID_SLOT;
+        eng->prefill_chunk_committed(m, count);
+    }
+    ck.n = 0u;
+    return KIMI_BATCH_OK;
+}
+
+// Post-forward part of a merged pass: the vote, then either the redo (`redo` set) or the publication of the
+// interior checkpoints followed by the rest of the pass as a chunk (c1_prefill_commit_chunk).
+int32_t c1_commit_merged_pass(kimi::KimiEngine* eng, kimi::BatchSeqMeta& m, KimiFastStatus frc, uint32_t len,
+                              uint32_t reg_prefix, uint32_t kda_sync_slot, C1MergedPass& held, bool& redo) {
+    bool row_local_all = false;
+    const int32_t vrc = c1_merged_pass_vote(eng, frc, row_local_all);
+    if (vrc != KIMI_BATCH_OK) return vrc;
+    if (!row_local_all) {
+        redo = true;
+        return c1_redo_merged_pass(eng, m, kda_sync_slot, held);
+    }
+    const uint32_t start = m.prefill_pos;
+    const int32_t crc = c1_prefill_commit_ckpts(eng, held.sid, m, held.ck);
+    if (crc != KIMI_BATCH_OK) return crc;
+    return c1_prefill_commit_chunk(eng, held.sid, m, len - (m.prefill_pos - start), reg_prefix, kda_sync_slot, false);
+}
+
 // End of a C=1 prefill call after its last chunk. One status agreement over that chunk's forward, KV and KDA
 // writeback, synchronization and finalize on every rank (sync_ctrl_status: rank 0 broadcasts its status, every follower
 // acks, rank 0 broadcasts GO), so rank 0 never reports progress or a first token a follower does not share. On a
@@ -3518,7 +3698,8 @@ int32_t exec_batch_c1_fast_prefill(kimi::KimiEngine* eng, uint32_t sid, const ki
     const uint32_t max_pf_chunk = resume ? run.max_chunk : c1_prefill_max_chunk(eng);
     // The engine state matches m.prefill_pos here and at every chunk boundary, so the run can be continued after any
     // return that leaves the sequence consistent: a yield, or an agreed pre-forward rejection.
-    eng->c1_pf_run = kimi::KimiEngine::C1PrefillRun{sid, init_prefill_pos, max_pf_chunk, eng->c1_work_gen};
+    bool no_merge = resume && run.no_merge;
+    eng->c1_pf_run = kimi::KimiEngine::C1PrefillRun{sid, init_prefill_pos, max_pf_chunk, eng->c1_work_gen, no_merge};
     const uint32_t ctx_pf_limit = eng->sharded_kv ? std::min<uint32_t>(n_prompt, eng->kv_cap) : n_prompt;
 #ifdef KIMI_HAS_PREFILL_V7
     const bool sh_use_v7 = eng->use_prefill_v7;
@@ -3547,46 +3728,72 @@ int32_t exec_batch_c1_fast_prefill(kimi::KimiEngine* eng, uint32_t sid, const ki
         const bool can_ctx_pf = !eng->sharded_kv ||
             (init_prefill_pos == 0u && m.prefill_pos < ctx_pf_limit) ||
             (n_prompt <= KIMI_IDX_KEEP);
-        const uint32_t chunk = can_ctx_pf
-            ? sched_v7_c1_prefill_chunk(m.prefill_pos, n_prompt, ctx_pf_limit, max_pf_chunk, true)
-            : sched_v7_c1_prefill_chunk(m.prefill_pos, n_prompt, n_prompt, sh_max_chunk, false);
-        const bool is_final = (m.prefill_pos + chunk >= n_prompt);
-        const uint32_t end_pos    = m.prefill_pos + chunk;
-        const uint32_t reg_prefix = ((end_pos & (SCHED_PAGE_TOKENS - 1u)) == 0u) ? 1u : 0u;
+        SchedV7C1MergeLimits lim{};
+        const bool may_merge = !can_ctx_pf && c1_merge_limits(eng, sh_use_v7, no_merge, lim);
+        SchedV7C1PrefillPass pass = can_ctx_pf
+            ? sched_v7_c1_prefill_pass(m.prefill_pos, n_prompt, ctx_pf_limit, max_pf_chunk, true, nullptr)
+            : sched_v7_c1_prefill_pass(m.prefill_pos, n_prompt, n_prompt, sh_max_chunk, false,
+                                       may_merge ? &lim : nullptr);
 
         // P0 #4: Pre-ensure workspace (and batch_arena + DSA scratch on the sharded path) + cross-rank agreement
         // BEFORE scheduler reserve/forward!
-        const int32_t ws_rc = can_ctx_pf ? c1_ensure_replicated_ws(eng, chunk)
-                                         : c1_ensure_sharded_ws(eng, end_pos, sh_use_v7);
+        const int32_t ws_rc = can_ctx_pf ? c1_ensure_replicated_ws(eng, pass.len)
+                                         : c1_ensure_sharded_ws(eng, m.prefill_pos + pass.len, sh_use_v7);
         if (ws_rc != KIMI_BATCH_OK || !sync_retired_if_ctrl()) {
             eng->c1_pf_run = kimi::KimiEngine::C1PrefillRun{};
             return (ws_rc != KIMI_BATCH_OK) ? ws_rc : KIMI_BATCH_ERR_CUDA;
         }
         uint32_t kda_sync_slot = SCHED_INVALID_SLOT;
         uint32_t need_kda_sync = 0u;
+        C1MergedPass held{eng, sid};
         {
-            // Always reserve writable KDA root & check KDA slot admission upfront.
-            SchedStatus pst = sched_v7_c1_prepare_step(
-                eng->sched, sid, end_pos, 1u, 1u, &kda_sync_slot, &need_kda_sync, eng->stream_main);
+            // Always reserve writable KDA root & check KDA slot admission upfront. A merged pass falls back to the
+            // plan's chunk here unless its extra pages and checkpoint slots are free.
+            const SchedStatus pst = (pass.n_ckpt > 0u)
+                ? c1_prepare_merged_pass(eng, pass, m.prefill_pos, held, &kda_sync_slot, &need_kda_sync)
+                : sched_v7_c1_prepare_step(eng->sched, sid, m.prefill_pos + pass.len, 1u, 1u, &kda_sync_slot,
+                                           &need_kda_sync, eng->stream_main);
             const int32_t prep_rc = agree_recoverable_status(eng, c1_map_sched_err(pst));
             if (prep_rc != KIMI_BATCH_OK) {
+                held.unprepare();
                 if (prep_rc != KIMI_BATCH_ERR_ADMISSION) eng->c1_pf_run = kimi::KimiEngine::C1PrefillRun{};
                 return prep_rc;
             }
         }
+        const uint32_t chunk      = pass.len;
+        const bool is_final       = (m.prefill_pos + chunk >= n_prompt);
+        const uint32_t end_pos    = m.prefill_pos + chunk;
+        const uint32_t reg_prefix = ((end_pos & (SCHED_PAGE_TOKENS - 1u)) == 0u) ? 1u : 0u;
 
+        // A merged pass keeps the KDA state at its start in its writable root, in case it has to be redone.
+        const bool snap_ok = (held.ck.n == 0u) || eng->sync_engine_to_kda_slot(kda_sync_slot, eng->stream_main);
         const uint32_t* toks = m.prompt_tokens.data() + m.prefill_pos;
-        const KimiFastStatus frc = can_ctx_pf
+        KimiFastStatus frc = can_ctx_pf
             ? exec_prefill_local(eng, sid, toks, chunk, m.prefill_pos,
                                  is_final ? &tok0 : nullptr, is_final ? m.top_logprobs : 0u)
             : eng->exec_prefill_sharded_v8(sid, toks, chunk, m.prefill_pos, is_final, is_final,
-                                           is_final ? &tok0 : nullptr, is_final ? m.top_logprobs : 0u);
-        crc = (frc == KIMI_FAST_OK)
-            ? c1_prefill_commit_chunk(eng, sid, m, chunk, reg_prefix, kda_sync_slot, can_ctx_pf)
-            : int32_t(frc);
+                                           is_final ? &tok0 : nullptr, is_final ? m.top_logprobs : 0u,
+                                           true, (held.ck.n > 0u) ? &held.ck : nullptr);
+        if (!snap_ok && frc == KIMI_FAST_OK) frc = KIMI_FAST_ERR_CUDA;
+        bool redo = false;
+        if (held.ck.n > 0u) {
+            crc = c1_commit_merged_pass(eng, m, frc, chunk, reg_prefix, kda_sync_slot, held, redo);
+        } else {
+            crc = (frc == KIMI_FAST_OK)
+                ? c1_prefill_commit_chunk(eng, sid, m, chunk, reg_prefix, kda_sync_slot, can_ctx_pf)
+                : int32_t(frc);
+        }
+        if (crc == KIMI_BATCH_OK && redo) {
+            // Same position, same engine state as before the merged pass: the rest takes the chunk plan.
+            no_merge = true;
+            eng->c1_pf_run = kimi::KimiEngine::C1PrefillRun{sid, init_prefill_pos, max_pf_chunk, eng->c1_work_gen,
+                                                            no_merge};
+            continue;
+        }
         if (crc != KIMI_BATCH_OK || is_final) break;
         // The run's own writes for this chunk are done: record the working-state stamp they left.
-        eng->c1_pf_run = kimi::KimiEngine::C1PrefillRun{sid, init_prefill_pos, max_pf_chunk, eng->c1_work_gen};
+        eng->c1_pf_run = kimi::KimiEngine::C1PrefillRun{sid, init_prefill_pos, max_pf_chunk, eng->c1_work_gen,
+                                                        no_merge};
         // Page boundary with the KDA state in the scheduler root: any path can take the sequence over here.
         if (reg_prefix != 0u && kda_sync_slot != SCHED_INVALID_SLOT) break;
     }
