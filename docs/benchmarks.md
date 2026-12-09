@@ -67,7 +67,7 @@ Two modes are measured:
 | `C=8` | 81.9 | **83.6** | `+2.1%` | 71.3 *(69.9)* | `173.4 → 169.2 ms` | 14.18 |
 | `C=16` | 85.4 | **89.3** | `+4.5%` | 76.1 *(72.6)* | `396.0 → 379.5 ms` | 33.89 |
 
-*(Italic values in the full-run column are `v1.2.0`.)* Steady-state aggregate is higher than `v1.2.0` at `C=1/4/8/16` and `0.5%` lower at `C=2`; median step is lower at every level. The `C=1` full-run aggregate (which includes TTFT and ramp) is `2.5%` lower (`33.3 → 32.5`).
+*(Italic values in the full-run column are `v1.2.0`.)* Steady-state aggregate is higher than `v1.2.0` at `C=1/4/8/16` and `0.5%` lower at `C=2`; median step is lower at every level. The `C=1` full-run decode aggregate (`agg_tok_s`, which includes decode ramp but excludes TTFT) is `2.5%` lower (`33.3 → 32.5`; wall-clock `total_wall_tok_s` including TTFT is `31.46 → 30.83`).
 
 **`--turbo`:**
 
