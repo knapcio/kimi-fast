@@ -76,6 +76,14 @@ void launch_comm_v5_dsa_topk_allgather_capped(
 
 static constexpr uint32_t KIMI_BATCH_SH_K2_PREFETCH_BYTES = 3u * 8u * 56u * 4096u; // 5,505,024 B (gate+up+down)
 
+// Rows per call when `rows` are split into the fewest balanced pieces of at most `slot_rows`.
+static inline uint32_t balanced_piece_rows(uint32_t rows, uint32_t slot_rows) {
+    const uint32_t pieces = (rows + slot_rows - 1u) / slot_rows;
+    return (pieces <= 1u) ? rows : (rows + pieces - 1u) / pieces;
+}
+static_assert(COMM_V5_MS_ROUTED_SLOT_ROWS >= KIMI_MAX_DECODE_M, "a routed c_ms slot must hold 16 rows");
+static_assert(COMM_V5_AUX_SHARED_SLOT_ROWS >= KIMI_MAX_DECODE_M, "a shared c_aux slot must hold 16 rows");
+
 static inline uint32_t c1_dsa_blks_bucket(uint32_t blks) {
     if (blks == 0u) return 0u;
     if (blks <= 4u) return 4u;
@@ -4812,8 +4820,7 @@ struct BatchStep::Recorder {
             // balanced ones above. Each element is still summed in rank order.
             constexpr uint32_t slot_rows = COMM_V5_DECODE_SLOT_BYTES / (KIMI_HIDDEN * 2u);
             static_assert(slot_rows >= KIMI_MAX_DECODE_M, "a BF16 decode slot must hold 16 hidden rows");
-            const uint32_t pieces    = (B_grid + slot_rows - 1u) / slot_rows;
-            const uint32_t step_rows = (B_grid + pieces - 1u) / pieces;
+            const uint32_t step_rows = balanced_piece_rows(B_grid, slot_rows);
             for (uint32_t r = 0; r < B_grid; r += step_rows) {
                 const uint32_t rows = std::min(step_rows, B_grid - r);
                 kimi_comm_v5_ar_bf16_fused_add_residual(&engine.comm_mem, ba.proj_out + r * KIMI_HIDDEN,
@@ -4890,8 +4897,9 @@ struct BatchStep::Recorder {
     // streams its weights once per 8 picking rows of the whole step instead of once per
     // 16-row tile. Groups of one expert are adjacent and run side by side.
     // Partials are [row, slot, 3584] over global rows and are folded in the same order
-    // as the 16-row path. The routed all-reduce still runs per 16 rows because one
-    // decode comm slot holds 16 rows; it moves activations only.
+    // as the 16-row path. One decode comm slot holds 50 routed rows, so the routed
+    // all-reduce runs once up to B=50 and in balanced pieces above. Each row's bytes
+    // do not depend on the piece split.
     void record_routed_wide(const LoadedLayer& L, bool fuse_routed) {
         const uint32_t max_g = B_grid * KIMI_TOP_K;
         const uint8_t* blobs = static_cast<const uint8_t*>(L.moe_tp6_buf.ptr);
@@ -4900,11 +4908,12 @@ struct BatchStep::Recorder {
         launch_moe_tp6_k1p5_down_quadob(ba.wide_btab, blobs, ba.wide_groups, ba.wide_num_groups, max_g,
             ba.moe_f32, st, ba.wide_partials, nullptr, B_grid, ba.readback->router_ids, fuse_routed);
         if (!fuse_routed) return;
-        for (uint32_t off = 0; off < B_grid; off += KIMI_MAX_DECODE_M) {
+        const uint32_t step_rows = balanced_piece_rows(B_grid, COMM_V5_MS_ROUTED_SLOT_ROWS);
+        for (uint32_t off = 0; off < B_grid; off += step_rows) {
             kimi_comm_v5_ar_f32_routed_norm_quant_fused(&engine.comm_mem,
                 ba.wide_partials + uint64_t(off) * KIMI_TOP_K * KIMI_ROUTED_HIDDEN, ba.readback->router_ids + off * KIMI_TOP_K,
                 L.routed_norm, ba.routed_fp8 + off * KIMI_ROUTED_HIDDEN, ba.routed_sc + off * (KIMI_ROUTED_HIDDEN / 32u),
-                std::min(KIMI_MAX_DECODE_M, B_grid - off), nullptr, COMM_V5_SLOT_MOE_SHARED_AR, nullptr, 0u, st);
+                std::min(step_rows, B_grid - off), nullptr, COMM_V5_SLOT_MOE_SHARED_AR, nullptr, 0u, st);
         }
     }
 
@@ -4938,9 +4947,11 @@ struct BatchStep::Recorder {
             }
         }
         if (shared_overlap) {
-            for (uint32_t off = 0; off < B_grid; off += KIMI_MAX_DECODE_M) {
+            // One decode slot stages 25 shared rows (all six owner slices); balanced pieces above.
+            const uint32_t step_rows = balanced_piece_rows(B_grid, COMM_V5_AUX_SHARED_SLOT_ROWS);
+            for (uint32_t off = 0; off < B_grid; off += step_rows) {
                 kimi_comm_v5_shared_col_reduce_f32(&engine.comm_mem, ba.shared_f32 + off * KIMI_HIDDEN,
-                    ba.ms_in_f32 + off * L.up_count, std::min(KIMI_MAX_DECODE_M, B_grid - off),
+                    ba.ms_in_f32 + off * L.up_count, std::min(step_rows, B_grid - off),
                     COMM_V5_SLOT_AUX, engine.stream_side);
             }
         }

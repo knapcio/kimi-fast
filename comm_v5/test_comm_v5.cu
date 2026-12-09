@@ -1843,7 +1843,7 @@ static void test_cuda_graph_overlap_benchmark() {
 // ============================================================================
 // Test 8: 6-Rank SimMesh Wave C-2 Parity
 //   8a. kimi_comm_v5_ar_f32_routed_norm_quant_fused vs unfused 3-kernel path + CPU FP32 sum
-//       (M=1, 4, 8, 12, 16 including d_active_rows < M, plus rows=17 INVALID_ARG rejection) -> exact 0-bit diff!
+//       (M=1, 4, 8, 12, 16 including d_active_rows < M, plus rows=51 INVALID_ARG rejection) -> exact 0-bit diff!
 //   8b. Direct-stage (local_in == nullptr) ar_bf16_fused_add_residual (+ CPU ref) &
 //       (local_down == nullptr) down_router_ag_fused (M=1..16) -> exact 0-byte diff!
 //   8c. kimi_comm_v5_shared_col_reduce_f32 (M=1, 8, 12, 16) vs CPU exact FP32 sum -> exact 0-byte diff!
@@ -1986,6 +1986,544 @@ __global__ void sim_direct_stage_bf16_kernel(
     }
 }
 
+// 8a. kimi_comm_v5_ar_f32_routed_norm_quant_fused vs unfused 3-kernel baseline
+static void t8a_routed_norm_quant_fused(CommV5SimMesh* mesh, cudaStream_t* streams) {
+    constexpr uint32_t W = 3584u;
+    constexpr uint32_t K = 16u;
+    constexpr uint32_t S = W / 32u;  // 112
+    const uint8_t canary_u8 = 0xA5u;
+
+    struct Case { uint32_t M; uint32_t act; };
+    const Case cases[] = {
+        {1u, 1u}, {4u, 4u}, {4u, 2u}, {8u, 8u}, {8u, 5u},
+        {12u, 12u}, {12u, 9u}, {16u, 16u}, {16u, 11u}
+    };
+
+    std::vector<uint16_t> h_nw(W);
+    for (uint32_t c = 0; c < W; c++) {
+        h_nw[c] = host_f32_to_bf16(0.75f + 0.002f * float(c % 113) - 0.001f * float(c % 37));
+    }
+    __nv_bfloat16* d_nw = nullptr;
+    CHECK_CUDA(cudaMalloc(&d_nw, W * 2));
+    CHECK_CUDA(cudaMemcpy(d_nw, h_nw.data(), W * 2, cudaMemcpyHostToDevice));
+
+    for (const Case& tc : cases) {
+        const uint32_t M   = tc.M;
+        const uint32_t act = tc.act;
+        uint32_t* d_act = nullptr;
+        CHECK_CUDA(cudaMalloc(&d_act, sizeof(uint32_t)));
+        CHECK_CUDA(cudaMemcpy(d_act, &act, sizeof(uint32_t), cudaMemcpyHostToDevice));
+
+        float    *d_part[6], *d_accum[6], *d_ar[6];
+        uint32_t *d_ids[6];
+        uint8_t  *d_q_ref[6], *d_s_ref[6], *d_q_fus[6], *d_s_fus[6];
+        for (int r = 0; r < 6; r++) {
+            CHECK_CUDA(cudaMalloc(&d_part[r],  size_t(M) * K * W * 4));
+            CHECK_CUDA(cudaMalloc(&d_accum[r], size_t(M) * W * 4));
+            CHECK_CUDA(cudaMalloc(&d_ar[r],    size_t(M) * W * 4));
+            CHECK_CUDA(cudaMalloc(&d_ids[r],   size_t(M) * K * 4));
+            CHECK_CUDA(cudaMalloc(&d_q_ref[r], size_t(M) * W));
+            CHECK_CUDA(cudaMalloc(&d_s_ref[r], size_t(M) * S));
+            CHECK_CUDA(cudaMalloc(&d_q_fus[r], size_t(M) * W));
+            CHECK_CUDA(cudaMalloc(&d_s_fus[r], size_t(M) * S));
+        }
+
+        // Run 3 consecutive fused calls on COMM_V5_SLOT_MOE_SHARED_AR (parity 1 -> 0 -> 1 wraparound),
+        // comparing each against unfused baseline on disjoint COMM_V5_SLOT_AUX!
+        for (uint32_t iter = 0; iter < 3u; iter++) {
+            std::vector<float>    h_part_all[6];
+            std::vector<uint32_t> h_ids_all[6];
+            for (uint32_t r = 0; r < 6u; r++) {
+                h_part_all[r].resize(size_t(M) * K * W);
+                h_ids_all[r].resize(size_t(M) * K);
+                auto& hp = h_part_all[r];
+                auto& hi = h_ids_all[r];
+                for (uint32_t m = 0; m < M; m++) {
+                    for (uint32_t k = 0; k < K; k++) {
+                        // Make slot k==15 invalid on odd rows to test topk_ids < 896 guard with NaN poison!
+                        bool invalid = ((m & 1u) != 0u && k == 15u);
+                        hi[m * K + k] = invalid ? 0xFFFFFFFFu : ((m * 19u + k * 7u + iter) % 896u);
+                        for (uint32_t c = 0; c < W; c++) {
+                            size_t idx = (size_t(m) * K + k) * W + c;
+                            if (invalid || m >= act) {
+                                hp[idx] = std::numeric_limits<float>::quiet_NaN();
+                            } else {
+                                float sgn = (((r + k + c) & 1u) != 0u) ? -1.0f : 1.0f;
+                                hp[idx] = sgn * (0.03f * float(r + 1) + 0.01f * float(k + 1) +
+                                                 0.0005f * float((c + m * 31u + iter * 13u) % 251));
+                            }
+                        }
+                    }
+                }
+                CHECK_CUDA(cudaMemcpy(d_part[r], hp.data(), size_t(M) * K * W * 4, cudaMemcpyHostToDevice));
+                CHECK_CUDA(cudaMemcpy(d_ids[r],  hi.data(), size_t(M) * K * 4,     cudaMemcpyHostToDevice));
+                CHECK_CUDA(cudaMemset(d_accum[r], 0,         size_t(M) * W * 4));
+                CHECK_CUDA(cudaMemset(d_q_ref[r], canary_u8, size_t(M) * W));
+                CHECK_CUDA(cudaMemset(d_s_ref[r], canary_u8, size_t(M) * S));
+                CHECK_CUDA(cudaMemset(d_q_fus[r], canary_u8, size_t(M) * W));
+                CHECK_CUDA(cudaMemset(d_s_fus[r], canary_u8, size_t(M) * S));
+            }
+            CHECK_CUDA(cudaStreamSynchronize(0));
+
+            // Exact CPU FP32 reference: strict k=0..15 partial reduce per rank, then strict rank 0..5 sum
+            std::vector<float> cpu_ar(size_t(act) * W);
+            for (uint32_t m = 0; m < act; m++) {
+                for (uint32_t c = 0; c < W; c++) {
+                    float sum = 0.0f;
+                    for (uint32_t r = 0; r < 6u; r++) {
+                        float acc = 0.0f;
+                        for (uint32_t k = 0; k < K; k++) {
+                            if (h_ids_all[r][size_t(m) * K + k] < 896u) {
+                                acc += h_part_all[r][(size_t(m) * K + k) * W + c];
+                            }
+                        }
+                        sum += acc;
+                    }
+                    cpu_ar[size_t(m) * W + c] = sum;
+                }
+            }
+
+            // Unfused 3-kernel baseline on disjoint COMM_V5_SLOT_AUX.
+            // Launch each phase across all 6 ranks separately (never interleave a first-time
+            // kernel launch after r=0's spinning collective under CUDA_MODULE_LOADING=LAZY!).
+            for (int r = 0; r < 6; r++) {
+                dim3 rgrid(W / 256u, M);
+                ref_moe_reduce_topk16_f32_kernel<<<rgrid, 64, 0, streams[r]>>>(
+                    d_part[r], d_ids[r], d_accum[r], d_act, M);
+            }
+            for (int r = 0; r < 6; r++) {
+                CommV5DevMem m = kimi_comm_v5_sim_dev_mem(mesh, r);
+                kimi_comm_v5_ar_f32_plain_fused(
+                    &m, d_accum[r], d_ar[r], M * W, COMM_V5_SLOT_AUX, nullptr, 0, streams[r]);
+            }
+            for (int r = 0; r < 6; r++) CHECK_CUDA(cudaStreamSynchronize(streams[r]));
+            for (int r = 0; r < 6; r++) {
+                ref_routed_norm_quant_kernel<<<M, 256, 0, streams[r]>>>(
+                    d_ar[r], d_nw, d_q_ref[r], d_s_ref[r], d_act, M);
+            }
+            for (int r = 0; r < 6; r++) CHECK_CUDA(cudaStreamSynchronize(streams[r]));
+            {
+                bool any_err = false;
+                for (int r = 0; r < 6; r++) {
+                    CommV5Status st_base = kimi_comm_v5_sim_get_error(mesh, r);
+                    if (st_base != COMM_V5_OK) {
+                        any_err = true;
+                        CommV5DevMem m = kimi_comm_v5_sim_dev_mem(mesh, r);
+                        CommV5GpuCtl gctl{};
+                        if (m.gpu_ctl) cudaMemcpy(&gctl, m.gpu_ctl, sizeof(gctl), cudaMemcpyDeviceToHost);
+                        const uint32_t gs = COMM_V5_SLOT_AUX * 2u + static_cast<uint32_t>(m.ctl->decode_slot_seq[COMM_V5_SLOT_AUX] & 1ull);
+                        std::fprintf(stderr,
+                            "[Test 8a baseline FAIL] M=%u act=%u iter=%u rank=%d err=%d "
+                            "wt=%llu rc0=%llu rc1=%llu seq_aux=%llu fval=%u fmask=0x%llx fgrid=%u fseq=%llu "
+                            "wseq=%llu wok=%u ent=%u done=%u\n",
+                            M, act, iter, r, int(st_base),
+                            (unsigned long long)m.ctl->work_tail,
+                            (unsigned long long)m.ctl->rail_consumed[0][0],
+                            (unsigned long long)m.ctl->rail_consumed[1][0],
+                            (unsigned long long)m.ctl->decode_slot_seq[COMM_V5_SLOT_AUX],
+                            gctl.fused_valid[COMM_V5_SLOT_AUX],
+                            (unsigned long long)gctl.fused_follower_mask[COMM_V5_SLOT_AUX],
+                            gctl.fused_grid[COMM_V5_SLOT_AUX],
+                            (unsigned long long)gctl.fused_seq[COMM_V5_SLOT_AUX],
+                            (unsigned long long)gctl.wait_done_seq[gs],
+                            gctl.wait_done_ok[gs],
+                            gctl.cta_enter_cnt[gs],
+                            gctl.cta_done_cnt[gs]);
+                        std::fprintf(stderr, "  flags[gs=%u]:", gs);
+                        for (uint32_t p = 0; p < 6u; p++) {
+                            const CommV5Flag* f0 = m.flags + (uint64_t(gs) * COMM_V5_MAX_RANKS + p) * COMM_V5_RAILS + 0u;
+                            const CommV5Flag* f1 = m.flags + (uint64_t(gs) * COMM_V5_MAX_RANKS + p) * COMM_V5_RAILS + 1u;
+                            std::fprintf(stderr, " p%u=(%llu,%llu)", p,
+                                         (unsigned long long)f0->seq, (unsigned long long)f1->seq);
+                        }
+                        std::fprintf(stderr, "\n");
+                    }
+                }
+                CHECK_TRUE(!any_err, "ar_f32_plain_fused baseline sim error");
+            }
+
+            // Fused 1-kernel Wave C-2 on dedicated COMM_V5_SLOT_MOE_SHARED_AR (hits odd & even seqs + wrap!)
+            for (int r = 0; r < 6; r++) {
+                CommV5DevMem m = kimi_comm_v5_sim_dev_mem(mesh, r);
+                kimi_comm_v5_ar_f32_routed_norm_quant_fused(
+                    &m, d_part[r], d_ids[r], d_nw, d_q_fus[r], d_s_fus[r],
+                    M, d_act, COMM_V5_SLOT_MOE_SHARED_AR, d_nw, W * 2u, streams[r]);
+            }
+            for (int r = 0; r < 6; r++) CHECK_CUDA(cudaStreamSynchronize(streams[r]));
+
+            {
+                bool any_err = false;
+                for (int r = 0; r < 6; r++) {
+                    CommV5Status st_fus = kimi_comm_v5_sim_get_error(mesh, r);
+                    if (st_fus != COMM_V5_OK) {
+                        any_err = true;
+                        CommV5DevMem m = kimi_comm_v5_sim_dev_mem(mesh, r);
+                        uint32_t fval = 0u;
+                        uint64_t gseq = 0ull;
+                        if (m.gpu_ctl) {
+                            cudaMemcpy(&fval, &m.gpu_ctl->fused_valid[COMM_V5_SLOT_MOE_SHARED_AR], 4, cudaMemcpyDeviceToHost);
+                            cudaMemcpy(&gseq, &m.gpu_ctl->decode_slot_seq[COMM_V5_SLOT_MOE_SHARED_AR], 8, cudaMemcpyDeviceToHost);
+                        }
+                        std::fprintf(stderr,
+                            "[Test 8a fused FAIL] M=%u act=%u iter=%u rank=%d err=%d "
+                            "work_tail=%llu rc0=%llu rc1=%llu gseq=%llu fval=%u\n",
+                            M, act, iter, r, int(st_fus),
+                            (unsigned long long)m.ctl->work_tail,
+                            (unsigned long long)m.ctl->rail_consumed[0][0],
+                            (unsigned long long)m.ctl->rail_consumed[1][0],
+                            (unsigned long long)gseq, fval);
+                    }
+                }
+                CHECK_TRUE(!any_err, "ar_f32_routed_norm_quant_fused sim error");
+            }
+
+            std::vector<float>   ar_got(size_t(act) * W);
+            std::vector<uint8_t> q_ref(size_t(M) * W), q_fus(size_t(M) * W);
+            std::vector<uint8_t> s_ref(size_t(M) * S), s_fus(size_t(M) * S);
+            for (int r = 0; r < 6; r++) {
+                CHECK_CUDA(cudaMemcpy(ar_got.data(), d_ar[r], size_t(act) * W * 4, cudaMemcpyDeviceToHost));
+                CHECK_TRUE(std::memcmp(ar_got.data(), cpu_ar.data(), size_t(act) * W * 4) == 0,
+                           "ar_f32_routed_norm_quant_fused baseline AR mismatch vs exact CPU FP32 sum!");
+                CHECK_CUDA(cudaMemcpy(q_ref.data(), d_q_ref[r], size_t(M) * W, cudaMemcpyDeviceToHost));
+                CHECK_CUDA(cudaMemcpy(q_fus.data(), d_q_fus[r], size_t(M) * W, cudaMemcpyDeviceToHost));
+                CHECK_CUDA(cudaMemcpy(s_ref.data(), d_s_ref[r], size_t(M) * S, cudaMemcpyDeviceToHost));
+                CHECK_CUDA(cudaMemcpy(s_fus.data(), d_s_fus[r], size_t(M) * S, cudaMemcpyDeviceToHost));
+                CHECK_TRUE(std::memcmp(q_ref.data(), q_fus.data(), size_t(M) * W) == 0,
+                           "ar_f32_routed_norm_quant_fused out_q bit mismatch vs unfused!");
+                CHECK_TRUE(std::memcmp(s_ref.data(), s_fus.data(), size_t(M) * S) == 0,
+                           "ar_f32_routed_norm_quant_fused out_s bit mismatch vs unfused!");
+                for (uint32_t m = act; m < M; m++) {
+                    for (uint32_t c = 0; c < W; c++) {
+                        CHECK_TRUE(q_fus[size_t(m) * W + c] == canary_u8, "inactive out_q overwritten!");
+                    }
+                    for (uint32_t b = 0; b < S; b++) {
+                        CHECK_TRUE(s_fus[size_t(m) * S + b] == canary_u8, "inactive out_s overwritten!");
+                    }
+                }
+            }
+        }
+
+        for (int r = 0; r < 6; r++) {
+            CHECK_CUDA(cudaFree(d_part[r]));  CHECK_CUDA(cudaFree(d_accum[r])); CHECK_CUDA(cudaFree(d_ar[r]));
+            CHECK_CUDA(cudaFree(d_ids[r]));   CHECK_CUDA(cudaFree(d_q_ref[r])); CHECK_CUDA(cudaFree(d_s_ref[r]));
+            CHECK_CUDA(cudaFree(d_q_fus[r])); CHECK_CUDA(cudaFree(d_s_fus[r]));
+        }
+        CHECK_CUDA(cudaFree(d_act));
+        std::printf("  PASS: 8a ar_f32_routed_norm_quant_fused (M=%u, act=%u, 3 seqs both parities + wrap) — 0-bit diff!\n", M, act);
+    }
+    // Confirm rows=51 (one more than a decode slot holds) is rejected with COMM_V5_ERR_INVALID_ARG without launching
+    {
+        CommV5SimMesh* err_mesh = nullptr;
+        CHECK_TRUE(kimi_comm_v5_sim_create(2, 64 * 1024, 0, COMM_V5_DEFAULT_SINGLE_RAIL, &err_mesh) == COMM_V5_OK,
+                   "sim_create(2) failed for rows=51 rejection check");
+        CommV5DevMem em = kimi_comm_v5_sim_dev_mem(err_mesh, 0);
+        float* d_dummy_p = nullptr;
+        uint8_t *d_dummy_q = nullptr, *d_dummy_s = nullptr;
+        CHECK_CUDA(cudaMalloc(&d_dummy_p, 16));
+        CHECK_CUDA(cudaMalloc(&d_dummy_q, 16));
+        CHECK_CUDA(cudaMalloc(&d_dummy_s, 16));
+        static_assert(COMM_V5_MS_ROUTED_SLOT_ROWS == 50u, "routed decode slot holds 50 rows");
+        kimi_comm_v5_ar_f32_routed_norm_quant_fused(
+            &em, d_dummy_p, nullptr, d_nw, d_dummy_q, d_dummy_s,
+            COMM_V5_MS_ROUTED_SLOT_ROWS + 1u, nullptr, COMM_V5_SLOT_MOE_SHARED_AR, nullptr, 0u, streams[0]);
+        CHECK_TRUE(kimi_comm_v5_sim_get_error(err_mesh, 0) == COMM_V5_ERR_INVALID_ARG,
+                   "ar_f32_routed_norm_quant_fused rows=51 must return COMM_V5_ERR_INVALID_ARG!");
+        CHECK_CUDA(cudaFree(d_dummy_p));
+        CHECK_CUDA(cudaFree(d_dummy_q));
+        CHECK_CUDA(cudaFree(d_dummy_s));
+        kimi_comm_v5_sim_destroy(err_mesh);
+        std::printf("  PASS: 8a ar_f32_routed_norm_quant_fused rows=51 guard -> COMM_V5_ERR_INVALID_ARG\n");
+    }
+    CHECK_CUDA(cudaFree(d_nw));
+}
+
+// 8b-i. Direct-stage (local_in == nullptr) for kimi_comm_v5_ar_bf16_fused_add_residual
+static void t8b_direct_stage_attn(CommV5SimMesh* mesh, cudaStream_t* streams) {
+    constexpr uint32_t H = 7168u;
+    struct Case { uint32_t M; uint32_t act; };
+    const Case cases[] = {
+        {1u, 1u}, {4u, 3u}, {8u, 6u},
+        {12u, 12u}, {12u, 9u}, {16u, 16u}, {16u, 13u}
+    };
+    for (const Case& tc : cases) {
+        const uint32_t M   = tc.M;
+        const uint32_t act = tc.act;
+        const uint32_t N   = M * H;
+        uint32_t* d_act = nullptr;
+        CHECK_CUDA(cudaMalloc(&d_act, sizeof(uint32_t)));
+        CHECK_CUDA(cudaMemcpy(d_act, &act, sizeof(uint32_t), cudaMemcpyHostToDevice));
+
+        __nv_bfloat16 *d_in[6], *d_res_ref[6], *d_res_dir[6];
+        for (int r = 0; r < 6; r++) {
+            CHECK_CUDA(cudaMalloc(&d_in[r],      size_t(N) * 2));
+            CHECK_CUDA(cudaMalloc(&d_res_ref[r], size_t(N) * 2));
+            CHECK_CUDA(cudaMalloc(&d_res_dir[r], size_t(N) * 2));
+        }
+
+        // 3 consecutive direct-stage calls on COMM_V5_SLOT_ATTN_AR (parity 1 -> 0 -> 1 wraparound),
+        // compared against standard path on disjoint COMM_V5_SLOT_AUX!
+        for (uint32_t iter = 0; iter < 3u; iter++) {
+            std::vector<uint16_t> hin_all[6], hres_all[6];
+            for (uint32_t r = 0; r < 6u; r++) {
+                hin_all[r].resize(N);
+                hres_all[r].resize(N);
+                auto& hin  = hin_all[r];
+                auto& hres = hres_all[r];
+                for (uint32_t i = 0; i < N; i++) {
+                    hin[i]  = host_f32_to_bf16(((r & 1u) ? -0.125f : 0.125f) * float(r + 1) +
+                                               0.001f * float((i + iter * 29u) % 199));
+                    hres[i] = host_f32_to_bf16(0.5f - 0.002f * float((i + r * 17u) % 157));
+                }
+                CHECK_CUDA(cudaMemcpy(d_in[r],      hin.data(),  size_t(N) * 2, cudaMemcpyHostToDevice));
+                CHECK_CUDA(cudaMemcpy(d_res_ref[r], hres.data(), size_t(N) * 2, cudaMemcpyHostToDevice));
+                CHECK_CUDA(cudaMemcpy(d_res_dir[r], hres.data(), size_t(N) * 2, cudaMemcpyHostToDevice));
+            }
+            CHECK_CUDA(cudaStreamSynchronize(0));
+
+            // Standard path on disjoint COMM_V5_SLOT_AUX
+            for (int r = 0; r < 6; r++) {
+                CommV5DevMem m = kimi_comm_v5_sim_dev_mem(mesh, r);
+                kimi_comm_v5_ar_bf16_fused_add_residual(
+                    &m, d_in[r], d_res_ref[r], N, H, d_act, COMM_V5_SLOT_AUX, nullptr, 0, streams[r]);
+            }
+            for (int r = 0; r < 6; r++) CHECK_CUDA(cudaStreamSynchronize(streams[r]));
+
+            // Direct-stage path on dedicated COMM_V5_SLOT_ATTN_AR (odd -> even -> odd seq progression!)
+            for (int r = 0; r < 6; r++) {
+                CommV5DevMem m = kimi_comm_v5_sim_dev_mem(mesh, r);
+                sim_direct_stage_bf16_kernel<<<M, 256, 0, streams[r]>>>(
+                    m, COMM_V5_SLOT_ATTN_AR, d_in[r], act, H, H);
+            }
+            for (int r = 0; r < 6; r++) {
+                CommV5DevMem m = kimi_comm_v5_sim_dev_mem(mesh, r);
+                kimi_comm_v5_ar_bf16_fused_add_residual(
+                    &m, nullptr, d_res_dir[r], N, H, d_act, COMM_V5_SLOT_ATTN_AR, nullptr, 0, streams[r]);
+            }
+            for (int r = 0; r < 6; r++) CHECK_CUDA(cudaStreamSynchronize(streams[r]));
+
+            // Exact CPU BF16 AllReduce (rank 0..5 FP32 sum -> BF16 RN) + residual add reference
+            const uint32_t act_elems = act * H;
+            std::vector<uint16_t> ar_bf_cpu(act_elems);
+            for (uint32_t i = 0; i < act_elems; i++) {
+                float acc = 0.0f;
+                for (uint32_t src = 0; src < 6u; src++) acc += host_bf16_to_f32(hin_all[src][i]);
+                ar_bf_cpu[i] = host_f32_to_bf16(acc);
+            }
+
+            std::vector<uint16_t> got_ref(N), got_dir(N), cpu_res(N);
+            for (int r = 0; r < 6; r++) {
+                CHECK_TRUE(kimi_comm_v5_sim_get_error(mesh, r) == COMM_V5_OK,
+                           "direct-stage ar_bf16_fused_add_residual sim error");
+                CHECK_CUDA(cudaMemcpy(got_ref.data(), d_res_ref[r], size_t(N) * 2, cudaMemcpyDeviceToHost));
+                CHECK_CUDA(cudaMemcpy(got_dir.data(), d_res_dir[r], size_t(N) * 2, cudaMemcpyDeviceToHost));
+                for (uint32_t i = 0; i < act_elems; i++) {
+                    cpu_res[i] = host_f32_to_bf16(host_bf16_to_f32(hres_all[r][i]) +
+                                                  host_bf16_to_f32(ar_bf_cpu[i]));
+                }
+                for (uint32_t i = act_elems; i < N; i++) cpu_res[i] = hres_all[r][i];
+                CHECK_TRUE(std::memcmp(got_ref.data(), cpu_res.data(), size_t(N) * 2) == 0,
+                           "standard ar_bf16_fused_add_residual CPU 0-byte diff failed!");
+                CHECK_TRUE(std::memcmp(got_ref.data(), got_dir.data(), size_t(N) * 2) == 0,
+                           "direct-stage ar_bf16_fused_add_residual 0-byte diff failed!");
+            }
+        }
+
+        for (int r = 0; r < 6; r++) {
+            CHECK_CUDA(cudaFree(d_in[r])); CHECK_CUDA(cudaFree(d_res_ref[r])); CHECK_CUDA(cudaFree(d_res_dir[r]));
+        }
+        CHECK_CUDA(cudaFree(d_act));
+        std::printf("  PASS: 8b-i direct-stage ar_bf16_fused_add_residual (M=%u, act=%u, 3 seqs both parities + wrap) — 0-byte diff!\n",
+                    M, act);
+    }
+}
+
+// 8b-ii. Direct-stage (local_down == nullptr) for kimi_comm_v5_down_router_ag_fused
+static void t8b_direct_stage_down_router(CommV5SimMesh* mesh, cudaStream_t* streams) {
+    const uint32_t cols[6] = {608u, 608u, 608u, 608u, 576u, 576u};
+    CommV5DownRouterDesc desc{};
+    uint32_t off = 0u;
+    for (int r = 0; r < 6; r++) {
+        desc.down_cols[r] = cols[r];
+        desc.down_offs[r] = off;
+        off += cols[r];
+    }
+    desc.total_down_cols = off;  // 3584
+    desc.top_k           = 16u;
+    desc.route_scale     = 1.0f;
+
+    for (uint32_t M : {1u, 4u, 8u, 12u, 16u}) {
+        __nv_bfloat16 *d_ld[6], *d_od_ref[6], *d_od_dir[6];
+        CommV5RouterCand* d_lc[6];
+        float *d_ob_ref[6], *d_os_ref[6], *d_og_ref[6];
+        float *d_ob_dir[6], *d_os_dir[6], *d_og_dir[6];
+        uint32_t *d_oi_ref[6], *d_oi_dir[6];
+
+        for (int r = 0; r < 6; r++) {
+            CHECK_CUDA(cudaMalloc(&d_ld[r],     size_t(M) * cols[r] * 2));
+            CHECK_CUDA(cudaMalloc(&d_lc[r],     size_t(M) * 16u * sizeof(CommV5RouterCand)));
+            CHECK_CUDA(cudaMalloc(&d_od_ref[r], size_t(M) * 3584u * 2));
+            CHECK_CUDA(cudaMalloc(&d_od_dir[r], size_t(M) * 3584u * 2));
+            CHECK_CUDA(cudaMalloc(&d_ob_ref[r], size_t(M) * 16u * 4));
+            CHECK_CUDA(cudaMalloc(&d_os_ref[r], size_t(M) * 16u * 4));
+            CHECK_CUDA(cudaMalloc(&d_og_ref[r], size_t(M) * 16u * 4));
+            CHECK_CUDA(cudaMalloc(&d_oi_ref[r], size_t(M) * 16u * 4));
+            CHECK_CUDA(cudaMalloc(&d_ob_dir[r], size_t(M) * 16u * 4));
+            CHECK_CUDA(cudaMalloc(&d_os_dir[r], size_t(M) * 16u * 4));
+            CHECK_CUDA(cudaMalloc(&d_og_dir[r], size_t(M) * 16u * 4));
+            CHECK_CUDA(cudaMalloc(&d_oi_dir[r], size_t(M) * 16u * 4));
+        }
+
+        // 3 consecutive direct-stage calls on COMM_V5_SLOT_DOWN_ROUTER_AG (parity 1 -> 0 -> 1 wraparound),
+        // compared against standard path on disjoint COMM_V5_SLOT_AUX!
+        for (uint32_t iter = 0; iter < 3u; iter++) {
+            for (uint32_t r = 0; r < 6u; r++) {
+                std::vector<uint16_t> hdown(size_t(M) * cols[r]);
+                std::vector<CommV5RouterCand> hc(size_t(M) * 16u);
+                for (uint32_t m = 0; m < M; m++) {
+                    for (uint32_t c = 0; c < cols[r]; c++) {
+                        hdown[m * cols[r] + c] = host_f32_to_bf16(
+                            0.1f * float(r + 1) - 0.002f * float((m * 43u + c + iter * 11u) % 211));
+                    }
+                    for (uint32_t k = 0; k < 16u; k++) {
+                        hc[m * 16u + k] = {
+                            2.5f - 0.08f * float(k) + 0.02f * float((r + m + iter) % 6),
+                            0.25f + 0.03f * float(r) + 0.01f * float(k),
+                            r * 150u + k * 3u + m
+                        };
+                    }
+                }
+                CHECK_CUDA(cudaMemcpy(d_ld[r], hdown.data(), size_t(M) * cols[r] * 2, cudaMemcpyHostToDevice));
+                CHECK_CUDA(cudaMemcpy(d_lc[r], hc.data(),    size_t(M) * 16u * sizeof(CommV5RouterCand), cudaMemcpyHostToDevice));
+            }
+            CHECK_CUDA(cudaStreamSynchronize(0));
+
+            // Standard path on disjoint COMM_V5_SLOT_AUX
+            for (int r = 0; r < 6; r++) {
+                CommV5DevMem m = kimi_comm_v5_sim_dev_mem(mesh, r);
+                kimi_comm_v5_down_router_ag_fused(
+                    &m, &desc, d_ld[r], d_lc[r], d_od_ref[r],
+                    d_ob_ref[r], d_os_ref[r], d_og_ref[r], d_oi_ref[r],
+                    M, COMM_V5_SLOT_AUX, streams[r]);
+            }
+            for (int r = 0; r < 6; r++) CHECK_CUDA(cudaStreamSynchronize(streams[r]));
+
+            // Direct-stage path on dedicated COMM_V5_SLOT_DOWN_ROUTER_AG (odd -> even -> odd seq progression!)
+            for (int r = 0; r < 6; r++) {
+                CommV5DevMem m = kimi_comm_v5_sim_dev_mem(mesh, r);
+                const uint32_t my_down_b = (cols[r] * 2u + 7u) & ~7u;
+                const uint32_t my_row_b  = my_down_b + 16u * uint32_t(sizeof(CommV5RouterCand));
+                sim_direct_stage_bf16_kernel<<<M, 256, 0, streams[r]>>>(
+                    m, COMM_V5_SLOT_DOWN_ROUTER_AG, d_ld[r], M, cols[r], my_row_b >> 1u);
+            }
+            for (int r = 0; r < 6; r++) {
+                CommV5DevMem m = kimi_comm_v5_sim_dev_mem(mesh, r);
+                kimi_comm_v5_down_router_ag_fused(
+                    &m, &desc, nullptr, d_lc[r], d_od_dir[r],
+                    d_ob_dir[r], d_os_dir[r], d_og_dir[r], d_oi_dir[r],
+                    M, COMM_V5_SLOT_DOWN_ROUTER_AG, streams[r]);
+            }
+            for (int r = 0; r < 6; r++) CHECK_CUDA(cudaStreamSynchronize(streams[r]));
+
+            std::vector<uint16_t> od_r(size_t(M) * 3584u), od_d(size_t(M) * 3584u);
+            std::vector<float>    ob_r(size_t(M) * 16u),   ob_d(size_t(M) * 16u);
+            std::vector<float>    os_r(size_t(M) * 16u),   os_d(size_t(M) * 16u);
+            std::vector<float>    og_r(size_t(M) * 16u),   og_d(size_t(M) * 16u);
+            std::vector<uint32_t> oi_r(size_t(M) * 16u),   oi_d(size_t(M) * 16u);
+            for (int r = 0; r < 6; r++) {
+                CHECK_TRUE(kimi_comm_v5_sim_get_error(mesh, r) == COMM_V5_OK,
+                           "direct-stage down_router_ag_fused sim error");
+                CHECK_CUDA(cudaMemcpy(od_r.data(), d_od_ref[r], size_t(M) * 3584u * 2, cudaMemcpyDeviceToHost));
+                CHECK_CUDA(cudaMemcpy(od_d.data(), d_od_dir[r], size_t(M) * 3584u * 2, cudaMemcpyDeviceToHost));
+                CHECK_CUDA(cudaMemcpy(ob_r.data(), d_ob_ref[r], size_t(M) * 16u * 4,   cudaMemcpyDeviceToHost));
+                CHECK_CUDA(cudaMemcpy(ob_d.data(), d_ob_dir[r], size_t(M) * 16u * 4,   cudaMemcpyDeviceToHost));
+                CHECK_CUDA(cudaMemcpy(os_r.data(), d_os_ref[r], size_t(M) * 16u * 4,   cudaMemcpyDeviceToHost));
+                CHECK_CUDA(cudaMemcpy(os_d.data(), d_os_dir[r], size_t(M) * 16u * 4,   cudaMemcpyDeviceToHost));
+                CHECK_CUDA(cudaMemcpy(og_r.data(), d_og_ref[r], size_t(M) * 16u * 4,   cudaMemcpyDeviceToHost));
+                CHECK_CUDA(cudaMemcpy(og_d.data(), d_og_dir[r], size_t(M) * 16u * 4,   cudaMemcpyDeviceToHost));
+                CHECK_CUDA(cudaMemcpy(oi_r.data(), d_oi_ref[r], size_t(M) * 16u * 4,   cudaMemcpyDeviceToHost));
+                CHECK_CUDA(cudaMemcpy(oi_d.data(), d_oi_dir[r], size_t(M) * 16u * 4,   cudaMemcpyDeviceToHost));
+                CHECK_TRUE(std::memcmp(od_r.data(), od_d.data(), size_t(M) * 3584u * 2) == 0, "direct-stage out_down mismatch!");
+                CHECK_TRUE(std::memcmp(ob_r.data(), ob_d.data(), size_t(M) * 16u * 4)   == 0, "direct-stage out_biased mismatch!");
+                CHECK_TRUE(std::memcmp(os_r.data(), os_d.data(), size_t(M) * 16u * 4)   == 0, "direct-stage out_sig mismatch!");
+                CHECK_TRUE(std::memcmp(og_r.data(), og_d.data(), size_t(M) * 16u * 4)   == 0, "direct-stage out_gates mismatch!");
+                CHECK_TRUE(std::memcmp(oi_r.data(), oi_d.data(), size_t(M) * 16u * 4)   == 0, "direct-stage out_ids mismatch!");
+            }
+        }
+
+        for (int r = 0; r < 6; r++) {
+            CHECK_CUDA(cudaFree(d_ld[r]));     CHECK_CUDA(cudaFree(d_lc[r]));
+            CHECK_CUDA(cudaFree(d_od_ref[r])); CHECK_CUDA(cudaFree(d_od_dir[r]));
+            CHECK_CUDA(cudaFree(d_ob_ref[r])); CHECK_CUDA(cudaFree(d_os_ref[r]));
+            CHECK_CUDA(cudaFree(d_og_ref[r])); CHECK_CUDA(cudaFree(d_oi_ref[r]));
+            CHECK_CUDA(cudaFree(d_ob_dir[r])); CHECK_CUDA(cudaFree(d_os_dir[r]));
+            CHECK_CUDA(cudaFree(d_og_dir[r])); CHECK_CUDA(cudaFree(d_oi_dir[r]));
+        }
+        std::printf("  PASS: 8b-ii direct-stage down_router_ag_fused (M=%u, 3 seqs both parities + wrap) — 0-byte diff!\n", M);
+    }
+}
+
+// 8c. kimi_comm_v5_shared_col_reduce_f32 up to M=16 (exact rank 0..5 FP32 sum per owned column slice)
+static void t8c_shared_col_reduce(CommV5SimMesh* mesh, cudaStream_t* streams) {
+    constexpr uint32_t H = 7168u;
+    const uint32_t u_off[6] = {0u, 1216u, 2432u, 3616u, 4800u, 5984u};
+    const uint32_t u_cnt[6] = {1216u, 1216u, 1184u, 1184u, 1184u, 1184u};
+
+    for (uint32_t M : {1u, 8u, 12u, 16u}) {
+        float *d_in[6], *d_out[6];
+        for (int r = 0; r < 6; r++) {
+            CHECK_CUDA(cudaMalloc(&d_in[r],  size_t(M) * H * sizeof(float)));
+            CHECK_CUDA(cudaMalloc(&d_out[r], size_t(M) * u_cnt[r] * sizeof(float)));
+        }
+
+        for (uint32_t iter = 0; iter < 3u; iter++) {
+            std::vector<float> h_in[6];
+            for (uint32_t r = 0; r < 6u; r++) {
+                h_in[r].resize(size_t(M) * H);
+                for (uint32_t m = 0; m < M; m++) {
+                    for (uint32_t c = 0; c < H; c++) {
+                        float sgn = (((r + m + c) & 1u) != 0u) ? -1.0f : 1.0f;
+                        h_in[r][size_t(m) * H + c] =
+                            sgn * (0.04f * float(r + 1) + 0.001f * float((c + m * 23u + iter * 17u) % 241));
+                    }
+                }
+                CHECK_CUDA(cudaMemcpy(d_in[r], h_in[r].data(), size_t(M) * H * sizeof(float), cudaMemcpyHostToDevice));
+                CHECK_CUDA(cudaMemset(d_out[r], 0, size_t(M) * u_cnt[r] * sizeof(float)));
+            }
+            CHECK_CUDA(cudaStreamSynchronize(0));
+
+            for (int r = 0; r < 6; r++) {
+                CommV5DevMem m = kimi_comm_v5_sim_dev_mem(mesh, r);
+                kimi_comm_v5_shared_col_reduce_f32(&m, d_in[r], d_out[r], M, COMM_V5_SLOT_AUX, streams[r]);
+            }
+            for (int r = 0; r < 6; r++) CHECK_CUDA(cudaStreamSynchronize(streams[r]));
+
+            for (int r = 0; r < 6; r++) {
+                CHECK_TRUE(kimi_comm_v5_sim_get_error(mesh, r) == COMM_V5_OK,
+                           "shared_col_reduce_f32 sim error");
+                std::vector<float> got(size_t(M) * u_cnt[r]), ref(size_t(M) * u_cnt[r]);
+                CHECK_CUDA(cudaMemcpy(got.data(), d_out[r], got.size() * sizeof(float), cudaMemcpyDeviceToHost));
+                for (uint32_t m = 0; m < M; m++) {
+                    for (uint32_t c = 0; c < u_cnt[r]; c++) {
+                        float acc = 0.0f;
+                        for (uint32_t src = 0; src < 6u; src++) {
+                            acc += h_in[src][size_t(m) * H + u_off[r] + c];
+                        }
+                        ref[size_t(m) * u_cnt[r] + c] = acc;
+                    }
+                }
+                CHECK_TRUE(std::memcmp(got.data(), ref.data(), ref.size() * sizeof(float)) == 0,
+                           "shared_col_reduce_f32 0-byte diff failed!");
+            }
+        }
+
+        for (int r = 0; r < 6; r++) {
+            CHECK_CUDA(cudaFree(d_in[r]));
+            CHECK_CUDA(cudaFree(d_out[r]));
+        }
+        std::printf("  PASS: 8c shared_col_reduce_f32 (M=%u, 3 seqs both parities + wrap) -- 0-byte diff!\n", M);
+    }
+}
+
 static void test_6rank_wave_c2_parity() {
     std::printf("\n[Test 8] 6-Rank SimMesh Wave C-2 Parity (Fused Routed AR+Norm+Quant & Direct-Stage)...\n");
 
@@ -1996,542 +2534,10 @@ static void test_6rank_wave_c2_parity() {
     cudaStream_t streams[6];
     check_nonblocking_streams(streams, 6);
 
-    // 8a. kimi_comm_v5_ar_f32_routed_norm_quant_fused vs unfused 3-kernel baseline
-    {
-        constexpr uint32_t W = 3584u;
-        constexpr uint32_t K = 16u;
-        constexpr uint32_t S = W / 32u;  // 112
-        const uint8_t canary_u8 = 0xA5u;
-
-        struct Case { uint32_t M; uint32_t act; };
-        const Case cases[] = {
-            {1u, 1u}, {4u, 4u}, {4u, 2u}, {8u, 8u}, {8u, 5u},
-            {12u, 12u}, {12u, 9u}, {16u, 16u}, {16u, 11u}
-        };
-
-        std::vector<uint16_t> h_nw(W);
-        for (uint32_t c = 0; c < W; c++) {
-            h_nw[c] = host_f32_to_bf16(0.75f + 0.002f * float(c % 113) - 0.001f * float(c % 37));
-        }
-        __nv_bfloat16* d_nw = nullptr;
-        CHECK_CUDA(cudaMalloc(&d_nw, W * 2));
-        CHECK_CUDA(cudaMemcpy(d_nw, h_nw.data(), W * 2, cudaMemcpyHostToDevice));
-
-        for (const Case& tc : cases) {
-            const uint32_t M   = tc.M;
-            const uint32_t act = tc.act;
-            uint32_t* d_act = nullptr;
-            CHECK_CUDA(cudaMalloc(&d_act, sizeof(uint32_t)));
-            CHECK_CUDA(cudaMemcpy(d_act, &act, sizeof(uint32_t), cudaMemcpyHostToDevice));
-
-            float    *d_part[6], *d_accum[6], *d_ar[6];
-            uint32_t *d_ids[6];
-            uint8_t  *d_q_ref[6], *d_s_ref[6], *d_q_fus[6], *d_s_fus[6];
-            for (int r = 0; r < 6; r++) {
-                CHECK_CUDA(cudaMalloc(&d_part[r],  size_t(M) * K * W * 4));
-                CHECK_CUDA(cudaMalloc(&d_accum[r], size_t(M) * W * 4));
-                CHECK_CUDA(cudaMalloc(&d_ar[r],    size_t(M) * W * 4));
-                CHECK_CUDA(cudaMalloc(&d_ids[r],   size_t(M) * K * 4));
-                CHECK_CUDA(cudaMalloc(&d_q_ref[r], size_t(M) * W));
-                CHECK_CUDA(cudaMalloc(&d_s_ref[r], size_t(M) * S));
-                CHECK_CUDA(cudaMalloc(&d_q_fus[r], size_t(M) * W));
-                CHECK_CUDA(cudaMalloc(&d_s_fus[r], size_t(M) * S));
-            }
-
-            // Run 3 consecutive fused calls on COMM_V5_SLOT_MOE_SHARED_AR (parity 1 -> 0 -> 1 wraparound),
-            // comparing each against unfused baseline on disjoint COMM_V5_SLOT_AUX!
-            for (uint32_t iter = 0; iter < 3u; iter++) {
-                std::vector<float>    h_part_all[6];
-                std::vector<uint32_t> h_ids_all[6];
-                for (uint32_t r = 0; r < 6u; r++) {
-                    h_part_all[r].resize(size_t(M) * K * W);
-                    h_ids_all[r].resize(size_t(M) * K);
-                    auto& hp = h_part_all[r];
-                    auto& hi = h_ids_all[r];
-                    for (uint32_t m = 0; m < M; m++) {
-                        for (uint32_t k = 0; k < K; k++) {
-                            // Make slot k==15 invalid on odd rows to test topk_ids < 896 guard with NaN poison!
-                            bool invalid = ((m & 1u) != 0u && k == 15u);
-                            hi[m * K + k] = invalid ? 0xFFFFFFFFu : ((m * 19u + k * 7u + iter) % 896u);
-                            for (uint32_t c = 0; c < W; c++) {
-                                size_t idx = (size_t(m) * K + k) * W + c;
-                                if (invalid || m >= act) {
-                                    hp[idx] = std::numeric_limits<float>::quiet_NaN();
-                                } else {
-                                    float sgn = (((r + k + c) & 1u) != 0u) ? -1.0f : 1.0f;
-                                    hp[idx] = sgn * (0.03f * float(r + 1) + 0.01f * float(k + 1) +
-                                                     0.0005f * float((c + m * 31u + iter * 13u) % 251));
-                                }
-                            }
-                        }
-                    }
-                    CHECK_CUDA(cudaMemcpy(d_part[r], hp.data(), size_t(M) * K * W * 4, cudaMemcpyHostToDevice));
-                    CHECK_CUDA(cudaMemcpy(d_ids[r],  hi.data(), size_t(M) * K * 4,     cudaMemcpyHostToDevice));
-                    CHECK_CUDA(cudaMemset(d_accum[r], 0,         size_t(M) * W * 4));
-                    CHECK_CUDA(cudaMemset(d_q_ref[r], canary_u8, size_t(M) * W));
-                    CHECK_CUDA(cudaMemset(d_s_ref[r], canary_u8, size_t(M) * S));
-                    CHECK_CUDA(cudaMemset(d_q_fus[r], canary_u8, size_t(M) * W));
-                    CHECK_CUDA(cudaMemset(d_s_fus[r], canary_u8, size_t(M) * S));
-                }
-                CHECK_CUDA(cudaStreamSynchronize(0));
-
-                // Exact CPU FP32 reference: strict k=0..15 partial reduce per rank, then strict rank 0..5 sum
-                std::vector<float> cpu_ar(size_t(act) * W);
-                for (uint32_t m = 0; m < act; m++) {
-                    for (uint32_t c = 0; c < W; c++) {
-                        float sum = 0.0f;
-                        for (uint32_t r = 0; r < 6u; r++) {
-                            float acc = 0.0f;
-                            for (uint32_t k = 0; k < K; k++) {
-                                if (h_ids_all[r][size_t(m) * K + k] < 896u) {
-                                    acc += h_part_all[r][(size_t(m) * K + k) * W + c];
-                                }
-                            }
-                            sum += acc;
-                        }
-                        cpu_ar[size_t(m) * W + c] = sum;
-                    }
-                }
-
-                // Unfused 3-kernel baseline on disjoint COMM_V5_SLOT_AUX.
-                // Launch each phase across all 6 ranks separately (never interleave a first-time
-                // kernel launch after r=0's spinning collective under CUDA_MODULE_LOADING=LAZY!).
-                for (int r = 0; r < 6; r++) {
-                    dim3 rgrid(W / 256u, M);
-                    ref_moe_reduce_topk16_f32_kernel<<<rgrid, 64, 0, streams[r]>>>(
-                        d_part[r], d_ids[r], d_accum[r], d_act, M);
-                }
-                for (int r = 0; r < 6; r++) {
-                    CommV5DevMem m = kimi_comm_v5_sim_dev_mem(mesh, r);
-                    kimi_comm_v5_ar_f32_plain_fused(
-                        &m, d_accum[r], d_ar[r], M * W, COMM_V5_SLOT_AUX, nullptr, 0, streams[r]);
-                }
-                for (int r = 0; r < 6; r++) CHECK_CUDA(cudaStreamSynchronize(streams[r]));
-                for (int r = 0; r < 6; r++) {
-                    ref_routed_norm_quant_kernel<<<M, 256, 0, streams[r]>>>(
-                        d_ar[r], d_nw, d_q_ref[r], d_s_ref[r], d_act, M);
-                }
-                for (int r = 0; r < 6; r++) CHECK_CUDA(cudaStreamSynchronize(streams[r]));
-                {
-                    bool any_err = false;
-                    for (int r = 0; r < 6; r++) {
-                        CommV5Status st_base = kimi_comm_v5_sim_get_error(mesh, r);
-                        if (st_base != COMM_V5_OK) {
-                            any_err = true;
-                            CommV5DevMem m = kimi_comm_v5_sim_dev_mem(mesh, r);
-                            CommV5GpuCtl gctl{};
-                            if (m.gpu_ctl) cudaMemcpy(&gctl, m.gpu_ctl, sizeof(gctl), cudaMemcpyDeviceToHost);
-                            const uint32_t gs = COMM_V5_SLOT_AUX * 2u + static_cast<uint32_t>(m.ctl->decode_slot_seq[COMM_V5_SLOT_AUX] & 1ull);
-                            std::fprintf(stderr,
-                                "[Test 8a baseline FAIL] M=%u act=%u iter=%u rank=%d err=%d "
-                                "wt=%llu rc0=%llu rc1=%llu seq_aux=%llu fval=%u fmask=0x%llx fgrid=%u fseq=%llu "
-                                "wseq=%llu wok=%u ent=%u done=%u\n",
-                                M, act, iter, r, int(st_base),
-                                (unsigned long long)m.ctl->work_tail,
-                                (unsigned long long)m.ctl->rail_consumed[0][0],
-                                (unsigned long long)m.ctl->rail_consumed[1][0],
-                                (unsigned long long)m.ctl->decode_slot_seq[COMM_V5_SLOT_AUX],
-                                gctl.fused_valid[COMM_V5_SLOT_AUX],
-                                (unsigned long long)gctl.fused_follower_mask[COMM_V5_SLOT_AUX],
-                                gctl.fused_grid[COMM_V5_SLOT_AUX],
-                                (unsigned long long)gctl.fused_seq[COMM_V5_SLOT_AUX],
-                                (unsigned long long)gctl.wait_done_seq[gs],
-                                gctl.wait_done_ok[gs],
-                                gctl.cta_enter_cnt[gs],
-                                gctl.cta_done_cnt[gs]);
-                            std::fprintf(stderr, "  flags[gs=%u]:", gs);
-                            for (uint32_t p = 0; p < 6u; p++) {
-                                const CommV5Flag* f0 = m.flags + (uint64_t(gs) * COMM_V5_MAX_RANKS + p) * COMM_V5_RAILS + 0u;
-                                const CommV5Flag* f1 = m.flags + (uint64_t(gs) * COMM_V5_MAX_RANKS + p) * COMM_V5_RAILS + 1u;
-                                std::fprintf(stderr, " p%u=(%llu,%llu)", p,
-                                             (unsigned long long)f0->seq, (unsigned long long)f1->seq);
-                            }
-                            std::fprintf(stderr, "\n");
-                        }
-                    }
-                    CHECK_TRUE(!any_err, "ar_f32_plain_fused baseline sim error");
-                }
-
-                // Fused 1-kernel Wave C-2 on dedicated COMM_V5_SLOT_MOE_SHARED_AR (hits odd & even seqs + wrap!)
-                for (int r = 0; r < 6; r++) {
-                    CommV5DevMem m = kimi_comm_v5_sim_dev_mem(mesh, r);
-                    kimi_comm_v5_ar_f32_routed_norm_quant_fused(
-                        &m, d_part[r], d_ids[r], d_nw, d_q_fus[r], d_s_fus[r],
-                        M, d_act, COMM_V5_SLOT_MOE_SHARED_AR, d_nw, W * 2u, streams[r]);
-                }
-                for (int r = 0; r < 6; r++) CHECK_CUDA(cudaStreamSynchronize(streams[r]));
-
-                {
-                    bool any_err = false;
-                    for (int r = 0; r < 6; r++) {
-                        CommV5Status st_fus = kimi_comm_v5_sim_get_error(mesh, r);
-                        if (st_fus != COMM_V5_OK) {
-                            any_err = true;
-                            CommV5DevMem m = kimi_comm_v5_sim_dev_mem(mesh, r);
-                            uint32_t fval = 0u;
-                            uint64_t gseq = 0ull;
-                            if (m.gpu_ctl) {
-                                cudaMemcpy(&fval, &m.gpu_ctl->fused_valid[COMM_V5_SLOT_MOE_SHARED_AR], 4, cudaMemcpyDeviceToHost);
-                                cudaMemcpy(&gseq, &m.gpu_ctl->decode_slot_seq[COMM_V5_SLOT_MOE_SHARED_AR], 8, cudaMemcpyDeviceToHost);
-                            }
-                            std::fprintf(stderr,
-                                "[Test 8a fused FAIL] M=%u act=%u iter=%u rank=%d err=%d "
-                                "work_tail=%llu rc0=%llu rc1=%llu gseq=%llu fval=%u\n",
-                                M, act, iter, r, int(st_fus),
-                                (unsigned long long)m.ctl->work_tail,
-                                (unsigned long long)m.ctl->rail_consumed[0][0],
-                                (unsigned long long)m.ctl->rail_consumed[1][0],
-                                (unsigned long long)gseq, fval);
-                        }
-                    }
-                    CHECK_TRUE(!any_err, "ar_f32_routed_norm_quant_fused sim error");
-                }
-
-                std::vector<float>   ar_got(size_t(act) * W);
-                std::vector<uint8_t> q_ref(size_t(M) * W), q_fus(size_t(M) * W);
-                std::vector<uint8_t> s_ref(size_t(M) * S), s_fus(size_t(M) * S);
-                for (int r = 0; r < 6; r++) {
-                    CHECK_CUDA(cudaMemcpy(ar_got.data(), d_ar[r], size_t(act) * W * 4, cudaMemcpyDeviceToHost));
-                    CHECK_TRUE(std::memcmp(ar_got.data(), cpu_ar.data(), size_t(act) * W * 4) == 0,
-                               "ar_f32_routed_norm_quant_fused baseline AR mismatch vs exact CPU FP32 sum!");
-                    CHECK_CUDA(cudaMemcpy(q_ref.data(), d_q_ref[r], size_t(M) * W, cudaMemcpyDeviceToHost));
-                    CHECK_CUDA(cudaMemcpy(q_fus.data(), d_q_fus[r], size_t(M) * W, cudaMemcpyDeviceToHost));
-                    CHECK_CUDA(cudaMemcpy(s_ref.data(), d_s_ref[r], size_t(M) * S, cudaMemcpyDeviceToHost));
-                    CHECK_CUDA(cudaMemcpy(s_fus.data(), d_s_fus[r], size_t(M) * S, cudaMemcpyDeviceToHost));
-                    CHECK_TRUE(std::memcmp(q_ref.data(), q_fus.data(), size_t(M) * W) == 0,
-                               "ar_f32_routed_norm_quant_fused out_q bit mismatch vs unfused!");
-                    CHECK_TRUE(std::memcmp(s_ref.data(), s_fus.data(), size_t(M) * S) == 0,
-                               "ar_f32_routed_norm_quant_fused out_s bit mismatch vs unfused!");
-                    for (uint32_t m = act; m < M; m++) {
-                        for (uint32_t c = 0; c < W; c++) {
-                            CHECK_TRUE(q_fus[size_t(m) * W + c] == canary_u8, "inactive out_q overwritten!");
-                        }
-                        for (uint32_t b = 0; b < S; b++) {
-                            CHECK_TRUE(s_fus[size_t(m) * S + b] == canary_u8, "inactive out_s overwritten!");
-                        }
-                    }
-                }
-            }
-
-            for (int r = 0; r < 6; r++) {
-                CHECK_CUDA(cudaFree(d_part[r]));  CHECK_CUDA(cudaFree(d_accum[r])); CHECK_CUDA(cudaFree(d_ar[r]));
-                CHECK_CUDA(cudaFree(d_ids[r]));   CHECK_CUDA(cudaFree(d_q_ref[r])); CHECK_CUDA(cudaFree(d_s_ref[r]));
-                CHECK_CUDA(cudaFree(d_q_fus[r])); CHECK_CUDA(cudaFree(d_s_fus[r]));
-            }
-            CHECK_CUDA(cudaFree(d_act));
-            std::printf("  PASS: 8a ar_f32_routed_norm_quant_fused (M=%u, act=%u, 3 seqs both parities + wrap) — 0-bit diff!\n", M, act);
-        }
-        // Confirm rows=17 (> 16u cap) is rejected with COMM_V5_ERR_INVALID_ARG without launching
-        {
-            CommV5SimMesh* err_mesh = nullptr;
-            CHECK_TRUE(kimi_comm_v5_sim_create(2, 64 * 1024, 0, COMM_V5_DEFAULT_SINGLE_RAIL, &err_mesh) == COMM_V5_OK,
-                       "sim_create(2) failed for rows=17 rejection check");
-            CommV5DevMem em = kimi_comm_v5_sim_dev_mem(err_mesh, 0);
-            float* d_dummy_p = nullptr;
-            uint8_t *d_dummy_q = nullptr, *d_dummy_s = nullptr;
-            CHECK_CUDA(cudaMalloc(&d_dummy_p, 16));
-            CHECK_CUDA(cudaMalloc(&d_dummy_q, 16));
-            CHECK_CUDA(cudaMalloc(&d_dummy_s, 16));
-            kimi_comm_v5_ar_f32_routed_norm_quant_fused(
-                &em, d_dummy_p, nullptr, d_nw, d_dummy_q, d_dummy_s,
-                17u, nullptr, COMM_V5_SLOT_MOE_SHARED_AR, nullptr, 0u, streams[0]);
-            CHECK_TRUE(kimi_comm_v5_sim_get_error(err_mesh, 0) == COMM_V5_ERR_INVALID_ARG,
-                       "ar_f32_routed_norm_quant_fused rows=17 must return COMM_V5_ERR_INVALID_ARG!");
-            CHECK_CUDA(cudaFree(d_dummy_p));
-            CHECK_CUDA(cudaFree(d_dummy_q));
-            CHECK_CUDA(cudaFree(d_dummy_s));
-            kimi_comm_v5_sim_destroy(err_mesh);
-            std::printf("  PASS: 8a ar_f32_routed_norm_quant_fused rows=17 guard -> COMM_V5_ERR_INVALID_ARG\n");
-        }
-        CHECK_CUDA(cudaFree(d_nw));
-    }
-
-    // 8b-i. Direct-stage (local_in == nullptr) for kimi_comm_v5_ar_bf16_fused_add_residual
-    {
-        constexpr uint32_t H = 7168u;
-        struct Case { uint32_t M; uint32_t act; };
-        const Case cases[] = {
-            {1u, 1u}, {4u, 3u}, {8u, 6u},
-            {12u, 12u}, {12u, 9u}, {16u, 16u}, {16u, 13u}
-        };
-        for (const Case& tc : cases) {
-            const uint32_t M   = tc.M;
-            const uint32_t act = tc.act;
-            const uint32_t N   = M * H;
-            uint32_t* d_act = nullptr;
-            CHECK_CUDA(cudaMalloc(&d_act, sizeof(uint32_t)));
-            CHECK_CUDA(cudaMemcpy(d_act, &act, sizeof(uint32_t), cudaMemcpyHostToDevice));
-
-            __nv_bfloat16 *d_in[6], *d_res_ref[6], *d_res_dir[6];
-            for (int r = 0; r < 6; r++) {
-                CHECK_CUDA(cudaMalloc(&d_in[r],      size_t(N) * 2));
-                CHECK_CUDA(cudaMalloc(&d_res_ref[r], size_t(N) * 2));
-                CHECK_CUDA(cudaMalloc(&d_res_dir[r], size_t(N) * 2));
-            }
-
-            // 3 consecutive direct-stage calls on COMM_V5_SLOT_ATTN_AR (parity 1 -> 0 -> 1 wraparound),
-            // compared against standard path on disjoint COMM_V5_SLOT_AUX!
-            for (uint32_t iter = 0; iter < 3u; iter++) {
-                std::vector<uint16_t> hin_all[6], hres_all[6];
-                for (uint32_t r = 0; r < 6u; r++) {
-                    hin_all[r].resize(N);
-                    hres_all[r].resize(N);
-                    auto& hin  = hin_all[r];
-                    auto& hres = hres_all[r];
-                    for (uint32_t i = 0; i < N; i++) {
-                        hin[i]  = host_f32_to_bf16(((r & 1u) ? -0.125f : 0.125f) * float(r + 1) +
-                                                   0.001f * float((i + iter * 29u) % 199));
-                        hres[i] = host_f32_to_bf16(0.5f - 0.002f * float((i + r * 17u) % 157));
-                    }
-                    CHECK_CUDA(cudaMemcpy(d_in[r],      hin.data(),  size_t(N) * 2, cudaMemcpyHostToDevice));
-                    CHECK_CUDA(cudaMemcpy(d_res_ref[r], hres.data(), size_t(N) * 2, cudaMemcpyHostToDevice));
-                    CHECK_CUDA(cudaMemcpy(d_res_dir[r], hres.data(), size_t(N) * 2, cudaMemcpyHostToDevice));
-                }
-                CHECK_CUDA(cudaStreamSynchronize(0));
-
-                // Standard path on disjoint COMM_V5_SLOT_AUX
-                for (int r = 0; r < 6; r++) {
-                    CommV5DevMem m = kimi_comm_v5_sim_dev_mem(mesh, r);
-                    kimi_comm_v5_ar_bf16_fused_add_residual(
-                        &m, d_in[r], d_res_ref[r], N, H, d_act, COMM_V5_SLOT_AUX, nullptr, 0, streams[r]);
-                }
-                for (int r = 0; r < 6; r++) CHECK_CUDA(cudaStreamSynchronize(streams[r]));
-
-                // Direct-stage path on dedicated COMM_V5_SLOT_ATTN_AR (odd -> even -> odd seq progression!)
-                for (int r = 0; r < 6; r++) {
-                    CommV5DevMem m = kimi_comm_v5_sim_dev_mem(mesh, r);
-                    sim_direct_stage_bf16_kernel<<<M, 256, 0, streams[r]>>>(
-                        m, COMM_V5_SLOT_ATTN_AR, d_in[r], act, H, H);
-                }
-                for (int r = 0; r < 6; r++) {
-                    CommV5DevMem m = kimi_comm_v5_sim_dev_mem(mesh, r);
-                    kimi_comm_v5_ar_bf16_fused_add_residual(
-                        &m, nullptr, d_res_dir[r], N, H, d_act, COMM_V5_SLOT_ATTN_AR, nullptr, 0, streams[r]);
-                }
-                for (int r = 0; r < 6; r++) CHECK_CUDA(cudaStreamSynchronize(streams[r]));
-
-                // Exact CPU BF16 AllReduce (rank 0..5 FP32 sum -> BF16 RN) + residual add reference
-                const uint32_t act_elems = act * H;
-                std::vector<uint16_t> ar_bf_cpu(act_elems);
-                for (uint32_t i = 0; i < act_elems; i++) {
-                    float acc = 0.0f;
-                    for (uint32_t src = 0; src < 6u; src++) acc += host_bf16_to_f32(hin_all[src][i]);
-                    ar_bf_cpu[i] = host_f32_to_bf16(acc);
-                }
-
-                std::vector<uint16_t> got_ref(N), got_dir(N), cpu_res(N);
-                for (int r = 0; r < 6; r++) {
-                    CHECK_TRUE(kimi_comm_v5_sim_get_error(mesh, r) == COMM_V5_OK,
-                               "direct-stage ar_bf16_fused_add_residual sim error");
-                    CHECK_CUDA(cudaMemcpy(got_ref.data(), d_res_ref[r], size_t(N) * 2, cudaMemcpyDeviceToHost));
-                    CHECK_CUDA(cudaMemcpy(got_dir.data(), d_res_dir[r], size_t(N) * 2, cudaMemcpyDeviceToHost));
-                    for (uint32_t i = 0; i < act_elems; i++) {
-                        cpu_res[i] = host_f32_to_bf16(host_bf16_to_f32(hres_all[r][i]) +
-                                                      host_bf16_to_f32(ar_bf_cpu[i]));
-                    }
-                    for (uint32_t i = act_elems; i < N; i++) cpu_res[i] = hres_all[r][i];
-                    CHECK_TRUE(std::memcmp(got_ref.data(), cpu_res.data(), size_t(N) * 2) == 0,
-                               "standard ar_bf16_fused_add_residual CPU 0-byte diff failed!");
-                    CHECK_TRUE(std::memcmp(got_ref.data(), got_dir.data(), size_t(N) * 2) == 0,
-                               "direct-stage ar_bf16_fused_add_residual 0-byte diff failed!");
-                }
-            }
-
-            for (int r = 0; r < 6; r++) {
-                CHECK_CUDA(cudaFree(d_in[r])); CHECK_CUDA(cudaFree(d_res_ref[r])); CHECK_CUDA(cudaFree(d_res_dir[r]));
-            }
-            CHECK_CUDA(cudaFree(d_act));
-            std::printf("  PASS: 8b-i direct-stage ar_bf16_fused_add_residual (M=%u, act=%u, 3 seqs both parities + wrap) — 0-byte diff!\n",
-                        M, act);
-        }
-    }
-
-    // 8b-ii. Direct-stage (local_down == nullptr) for kimi_comm_v5_down_router_ag_fused
-    {
-        const uint32_t cols[6] = {608u, 608u, 608u, 608u, 576u, 576u};
-        CommV5DownRouterDesc desc{};
-        uint32_t off = 0u;
-        for (int r = 0; r < 6; r++) {
-            desc.down_cols[r] = cols[r];
-            desc.down_offs[r] = off;
-            off += cols[r];
-        }
-        desc.total_down_cols = off;  // 3584
-        desc.top_k           = 16u;
-        desc.route_scale     = 1.0f;
-
-        for (uint32_t M : {1u, 4u, 8u, 12u, 16u}) {
-            __nv_bfloat16 *d_ld[6], *d_od_ref[6], *d_od_dir[6];
-            CommV5RouterCand* d_lc[6];
-            float *d_ob_ref[6], *d_os_ref[6], *d_og_ref[6];
-            float *d_ob_dir[6], *d_os_dir[6], *d_og_dir[6];
-            uint32_t *d_oi_ref[6], *d_oi_dir[6];
-
-            for (int r = 0; r < 6; r++) {
-                CHECK_CUDA(cudaMalloc(&d_ld[r],     size_t(M) * cols[r] * 2));
-                CHECK_CUDA(cudaMalloc(&d_lc[r],     size_t(M) * 16u * sizeof(CommV5RouterCand)));
-                CHECK_CUDA(cudaMalloc(&d_od_ref[r], size_t(M) * 3584u * 2));
-                CHECK_CUDA(cudaMalloc(&d_od_dir[r], size_t(M) * 3584u * 2));
-                CHECK_CUDA(cudaMalloc(&d_ob_ref[r], size_t(M) * 16u * 4));
-                CHECK_CUDA(cudaMalloc(&d_os_ref[r], size_t(M) * 16u * 4));
-                CHECK_CUDA(cudaMalloc(&d_og_ref[r], size_t(M) * 16u * 4));
-                CHECK_CUDA(cudaMalloc(&d_oi_ref[r], size_t(M) * 16u * 4));
-                CHECK_CUDA(cudaMalloc(&d_ob_dir[r], size_t(M) * 16u * 4));
-                CHECK_CUDA(cudaMalloc(&d_os_dir[r], size_t(M) * 16u * 4));
-                CHECK_CUDA(cudaMalloc(&d_og_dir[r], size_t(M) * 16u * 4));
-                CHECK_CUDA(cudaMalloc(&d_oi_dir[r], size_t(M) * 16u * 4));
-            }
-
-            // 3 consecutive direct-stage calls on COMM_V5_SLOT_DOWN_ROUTER_AG (parity 1 -> 0 -> 1 wraparound),
-            // compared against standard path on disjoint COMM_V5_SLOT_AUX!
-            for (uint32_t iter = 0; iter < 3u; iter++) {
-                for (uint32_t r = 0; r < 6u; r++) {
-                    std::vector<uint16_t> hdown(size_t(M) * cols[r]);
-                    std::vector<CommV5RouterCand> hc(size_t(M) * 16u);
-                    for (uint32_t m = 0; m < M; m++) {
-                        for (uint32_t c = 0; c < cols[r]; c++) {
-                            hdown[m * cols[r] + c] = host_f32_to_bf16(
-                                0.1f * float(r + 1) - 0.002f * float((m * 43u + c + iter * 11u) % 211));
-                        }
-                        for (uint32_t k = 0; k < 16u; k++) {
-                            hc[m * 16u + k] = {
-                                2.5f - 0.08f * float(k) + 0.02f * float((r + m + iter) % 6),
-                                0.25f + 0.03f * float(r) + 0.01f * float(k),
-                                r * 150u + k * 3u + m
-                            };
-                        }
-                    }
-                    CHECK_CUDA(cudaMemcpy(d_ld[r], hdown.data(), size_t(M) * cols[r] * 2, cudaMemcpyHostToDevice));
-                    CHECK_CUDA(cudaMemcpy(d_lc[r], hc.data(),    size_t(M) * 16u * sizeof(CommV5RouterCand), cudaMemcpyHostToDevice));
-                }
-                CHECK_CUDA(cudaStreamSynchronize(0));
-
-                // Standard path on disjoint COMM_V5_SLOT_AUX
-                for (int r = 0; r < 6; r++) {
-                    CommV5DevMem m = kimi_comm_v5_sim_dev_mem(mesh, r);
-                    kimi_comm_v5_down_router_ag_fused(
-                        &m, &desc, d_ld[r], d_lc[r], d_od_ref[r],
-                        d_ob_ref[r], d_os_ref[r], d_og_ref[r], d_oi_ref[r],
-                        M, COMM_V5_SLOT_AUX, streams[r]);
-                }
-                for (int r = 0; r < 6; r++) CHECK_CUDA(cudaStreamSynchronize(streams[r]));
-
-                // Direct-stage path on dedicated COMM_V5_SLOT_DOWN_ROUTER_AG (odd -> even -> odd seq progression!)
-                for (int r = 0; r < 6; r++) {
-                    CommV5DevMem m = kimi_comm_v5_sim_dev_mem(mesh, r);
-                    const uint32_t my_down_b = (cols[r] * 2u + 7u) & ~7u;
-                    const uint32_t my_row_b  = my_down_b + 16u * uint32_t(sizeof(CommV5RouterCand));
-                    sim_direct_stage_bf16_kernel<<<M, 256, 0, streams[r]>>>(
-                        m, COMM_V5_SLOT_DOWN_ROUTER_AG, d_ld[r], M, cols[r], my_row_b >> 1u);
-                }
-                for (int r = 0; r < 6; r++) {
-                    CommV5DevMem m = kimi_comm_v5_sim_dev_mem(mesh, r);
-                    kimi_comm_v5_down_router_ag_fused(
-                        &m, &desc, nullptr, d_lc[r], d_od_dir[r],
-                        d_ob_dir[r], d_os_dir[r], d_og_dir[r], d_oi_dir[r],
-                        M, COMM_V5_SLOT_DOWN_ROUTER_AG, streams[r]);
-                }
-                for (int r = 0; r < 6; r++) CHECK_CUDA(cudaStreamSynchronize(streams[r]));
-
-                std::vector<uint16_t> od_r(size_t(M) * 3584u), od_d(size_t(M) * 3584u);
-                std::vector<float>    ob_r(size_t(M) * 16u),   ob_d(size_t(M) * 16u);
-                std::vector<float>    os_r(size_t(M) * 16u),   os_d(size_t(M) * 16u);
-                std::vector<float>    og_r(size_t(M) * 16u),   og_d(size_t(M) * 16u);
-                std::vector<uint32_t> oi_r(size_t(M) * 16u),   oi_d(size_t(M) * 16u);
-                for (int r = 0; r < 6; r++) {
-                    CHECK_TRUE(kimi_comm_v5_sim_get_error(mesh, r) == COMM_V5_OK,
-                               "direct-stage down_router_ag_fused sim error");
-                    CHECK_CUDA(cudaMemcpy(od_r.data(), d_od_ref[r], size_t(M) * 3584u * 2, cudaMemcpyDeviceToHost));
-                    CHECK_CUDA(cudaMemcpy(od_d.data(), d_od_dir[r], size_t(M) * 3584u * 2, cudaMemcpyDeviceToHost));
-                    CHECK_CUDA(cudaMemcpy(ob_r.data(), d_ob_ref[r], size_t(M) * 16u * 4,   cudaMemcpyDeviceToHost));
-                    CHECK_CUDA(cudaMemcpy(ob_d.data(), d_ob_dir[r], size_t(M) * 16u * 4,   cudaMemcpyDeviceToHost));
-                    CHECK_CUDA(cudaMemcpy(os_r.data(), d_os_ref[r], size_t(M) * 16u * 4,   cudaMemcpyDeviceToHost));
-                    CHECK_CUDA(cudaMemcpy(os_d.data(), d_os_dir[r], size_t(M) * 16u * 4,   cudaMemcpyDeviceToHost));
-                    CHECK_CUDA(cudaMemcpy(og_r.data(), d_og_ref[r], size_t(M) * 16u * 4,   cudaMemcpyDeviceToHost));
-                    CHECK_CUDA(cudaMemcpy(og_d.data(), d_og_dir[r], size_t(M) * 16u * 4,   cudaMemcpyDeviceToHost));
-                    CHECK_CUDA(cudaMemcpy(oi_r.data(), d_oi_ref[r], size_t(M) * 16u * 4,   cudaMemcpyDeviceToHost));
-                    CHECK_CUDA(cudaMemcpy(oi_d.data(), d_oi_dir[r], size_t(M) * 16u * 4,   cudaMemcpyDeviceToHost));
-                    CHECK_TRUE(std::memcmp(od_r.data(), od_d.data(), size_t(M) * 3584u * 2) == 0, "direct-stage out_down mismatch!");
-                    CHECK_TRUE(std::memcmp(ob_r.data(), ob_d.data(), size_t(M) * 16u * 4)   == 0, "direct-stage out_biased mismatch!");
-                    CHECK_TRUE(std::memcmp(os_r.data(), os_d.data(), size_t(M) * 16u * 4)   == 0, "direct-stage out_sig mismatch!");
-                    CHECK_TRUE(std::memcmp(og_r.data(), og_d.data(), size_t(M) * 16u * 4)   == 0, "direct-stage out_gates mismatch!");
-                    CHECK_TRUE(std::memcmp(oi_r.data(), oi_d.data(), size_t(M) * 16u * 4)   == 0, "direct-stage out_ids mismatch!");
-                }
-            }
-
-            for (int r = 0; r < 6; r++) {
-                CHECK_CUDA(cudaFree(d_ld[r]));     CHECK_CUDA(cudaFree(d_lc[r]));
-                CHECK_CUDA(cudaFree(d_od_ref[r])); CHECK_CUDA(cudaFree(d_od_dir[r]));
-                CHECK_CUDA(cudaFree(d_ob_ref[r])); CHECK_CUDA(cudaFree(d_os_ref[r]));
-                CHECK_CUDA(cudaFree(d_og_ref[r])); CHECK_CUDA(cudaFree(d_oi_ref[r]));
-                CHECK_CUDA(cudaFree(d_ob_dir[r])); CHECK_CUDA(cudaFree(d_os_dir[r]));
-                CHECK_CUDA(cudaFree(d_og_dir[r])); CHECK_CUDA(cudaFree(d_oi_dir[r]));
-            }
-            std::printf("  PASS: 8b-ii direct-stage down_router_ag_fused (M=%u, 3 seqs both parities + wrap) — 0-byte diff!\n", M);
-        }
-    }
-
-    // 8c. kimi_comm_v5_shared_col_reduce_f32 up to M=16 (exact rank 0..5 FP32 sum per owned column slice)
-    {
-        constexpr uint32_t H = 7168u;
-        const uint32_t u_off[6] = {0u, 1216u, 2432u, 3616u, 4800u, 5984u};
-        const uint32_t u_cnt[6] = {1216u, 1216u, 1184u, 1184u, 1184u, 1184u};
-
-        for (uint32_t M : {1u, 8u, 12u, 16u}) {
-            float *d_in[6], *d_out[6];
-            for (int r = 0; r < 6; r++) {
-                CHECK_CUDA(cudaMalloc(&d_in[r],  size_t(M) * H * sizeof(float)));
-                CHECK_CUDA(cudaMalloc(&d_out[r], size_t(M) * u_cnt[r] * sizeof(float)));
-            }
-
-            for (uint32_t iter = 0; iter < 3u; iter++) {
-                std::vector<float> h_in[6];
-                for (uint32_t r = 0; r < 6u; r++) {
-                    h_in[r].resize(size_t(M) * H);
-                    for (uint32_t m = 0; m < M; m++) {
-                        for (uint32_t c = 0; c < H; c++) {
-                            float sgn = (((r + m + c) & 1u) != 0u) ? -1.0f : 1.0f;
-                            h_in[r][size_t(m) * H + c] =
-                                sgn * (0.04f * float(r + 1) + 0.001f * float((c + m * 23u + iter * 17u) % 241));
-                        }
-                    }
-                    CHECK_CUDA(cudaMemcpy(d_in[r], h_in[r].data(), size_t(M) * H * sizeof(float), cudaMemcpyHostToDevice));
-                    CHECK_CUDA(cudaMemset(d_out[r], 0, size_t(M) * u_cnt[r] * sizeof(float)));
-                }
-                CHECK_CUDA(cudaStreamSynchronize(0));
-
-                for (int r = 0; r < 6; r++) {
-                    CommV5DevMem m = kimi_comm_v5_sim_dev_mem(mesh, r);
-                    kimi_comm_v5_shared_col_reduce_f32(&m, d_in[r], d_out[r], M, COMM_V5_SLOT_AUX, streams[r]);
-                }
-                for (int r = 0; r < 6; r++) CHECK_CUDA(cudaStreamSynchronize(streams[r]));
-
-                for (int r = 0; r < 6; r++) {
-                    CHECK_TRUE(kimi_comm_v5_sim_get_error(mesh, r) == COMM_V5_OK,
-                               "shared_col_reduce_f32 sim error");
-                    std::vector<float> got(size_t(M) * u_cnt[r]), ref(size_t(M) * u_cnt[r]);
-                    CHECK_CUDA(cudaMemcpy(got.data(), d_out[r], got.size() * sizeof(float), cudaMemcpyDeviceToHost));
-                    for (uint32_t m = 0; m < M; m++) {
-                        for (uint32_t c = 0; c < u_cnt[r]; c++) {
-                            float acc = 0.0f;
-                            for (uint32_t src = 0; src < 6u; src++) {
-                                acc += h_in[src][size_t(m) * H + u_off[r] + c];
-                            }
-                            ref[size_t(m) * u_cnt[r] + c] = acc;
-                        }
-                    }
-                    CHECK_TRUE(std::memcmp(got.data(), ref.data(), ref.size() * sizeof(float)) == 0,
-                               "shared_col_reduce_f32 0-byte diff failed!");
-                }
-            }
-
-            for (int r = 0; r < 6; r++) {
-                CHECK_CUDA(cudaFree(d_in[r]));
-                CHECK_CUDA(cudaFree(d_out[r]));
-            }
-            std::printf("  PASS: 8c shared_col_reduce_f32 (M=%u, 3 seqs both parities + wrap) -- 0-byte diff!\n", M);
-        }
-    }
+    t8a_routed_norm_quant_fused(mesh, streams);
+    t8b_direct_stage_attn(mesh, streams);
+    t8b_direct_stage_down_router(mesh, streams);
+    t8c_shared_col_reduce(mesh, streams);
 
     for (int r = 0; r < 6; r++) CHECK_CUDA(cudaStreamDestroy(streams[r]));
     kimi_comm_v5_sim_destroy(mesh);
@@ -3927,6 +3933,54 @@ static void test_6rank_postwht_scatter() {
 //          reduces up to 50 rows of 7168 (one BF16 decode slot) in a single call with
 //          d_active_rows == nullptr. Checked against the CPU rank-order FP32 sum.
 // ============================================================================
+// One 6-rank add-residual all-reduce case. max_ctas != 0 overrides the per-rank CTA cap
+// (the sim default is 4), so wider c_attn grids are checked against the same CPU sum.
+static void ar_bf16_resid_case(CommV5SimMesh* mesh, cudaStream_t* streams, uint32_t M, uint32_t max_ctas) {
+    constexpr uint32_t H = 7168u;
+    const uint32_t N = M * H;
+    std::vector<uint16_t> hin[6], hres[6];
+    __nv_bfloat16 *d_in[6], *d_res[6];
+    for (uint32_t r = 0; r < 6u; r++) {
+        hin[r].resize(N);
+        hres[r].resize(N);
+        for (uint32_t i = 0; i < N; i++) {
+            hin[r][i]  = host_f32_to_bf16(((r & 1u) ? -0.125f : 0.125f) * float(r + 1) +
+                                          0.001f * float((i + M) % 211));
+            hres[r][i] = host_f32_to_bf16(0.5f - 0.002f * float((i + r * 13u) % 163));
+        }
+        CHECK_CUDA(cudaMalloc(&d_in[r],  size_t(N) * 2));
+        CHECK_CUDA(cudaMalloc(&d_res[r], size_t(N) * 2));
+        CHECK_CUDA(cudaMemcpy(d_in[r],  hin[r].data(),  size_t(N) * 2, cudaMemcpyHostToDevice));
+        CHECK_CUDA(cudaMemcpy(d_res[r], hres[r].data(), size_t(N) * 2, cudaMemcpyHostToDevice));
+    }
+    std::vector<uint16_t> ar_cpu(N), got(N);
+    for (uint32_t i = 0; i < N; i++) {
+        float acc = 0.0f;
+        for (uint32_t src = 0; src < 6u; src++) acc += host_bf16_to_f32(hin[src][i]);
+        ar_cpu[i] = host_f32_to_bf16(acc);
+    }
+    // Two calls so both slot parities carry the payload; the residual accumulates.
+    for (uint32_t iter = 0; iter < 2u; iter++) {
+        for (int r = 0; r < 6; r++) {
+            CommV5DevMem m = kimi_comm_v5_sim_dev_mem(mesh, r);
+            if (max_ctas != 0u) m.max_wait_ctas = max_ctas;
+            kimi_comm_v5_ar_bf16_fused_add_residual(&m, d_in[r], d_res[r], N, H, nullptr,
+                                                    COMM_V5_SLOT_ATTN_AR, nullptr, 0, streams[r]);
+        }
+        for (int r = 0; r < 6; r++) CHECK_CUDA(cudaStreamSynchronize(streams[r]));
+        for (int r = 0; r < 6; r++) {
+            CHECK_TRUE(kimi_comm_v5_sim_get_error(mesh, r) == COMM_V5_OK, "ar_bf16_fused_add_residual sim error");
+            for (uint32_t i = 0; i < N; i++) {
+                hres[r][i] = host_f32_to_bf16(host_bf16_to_f32(hres[r][i]) + host_bf16_to_f32(ar_cpu[i]));
+            }
+            CHECK_CUDA(cudaMemcpy(got.data(), d_res[r], size_t(N) * 2, cudaMemcpyDeviceToHost));
+            CHECK_TRUE(std::memcmp(got.data(), hres[r].data(), size_t(N) * 2) == 0,
+                       "ar_bf16_fused_add_residual CPU 0-byte diff failed!");
+        }
+    }
+    for (int r = 0; r < 6; r++) { CHECK_CUDA(cudaFree(d_in[r])); CHECK_CUDA(cudaFree(d_res[r])); }
+}
+
 static void test_6rank_ar_bf16_wide_rows() {
     std::printf("\n[Test 14] 6-Rank BF16 add-residual AllReduce at 17..50 rows (one call)...\n");
     CommV5SimMesh* mesh = nullptr;
@@ -3934,53 +3988,10 @@ static void test_6rank_ar_bf16_wide_rows() {
                "sim_create(6) failed for Test 14");
     cudaStream_t streams[6];
     check_nonblocking_streams(streams, 6);
-    constexpr uint32_t H = 7168u;
-
     for (uint32_t M : {17u, 32u, 48u, 50u}) {
-        const uint32_t N = M * H;
-        std::vector<uint16_t> hin[6], hres[6];
-        __nv_bfloat16 *d_in[6], *d_res[6];
-        for (uint32_t r = 0; r < 6u; r++) {
-            hin[r].resize(N);
-            hres[r].resize(N);
-            for (uint32_t i = 0; i < N; i++) {
-                hin[r][i]  = host_f32_to_bf16(((r & 1u) ? -0.125f : 0.125f) * float(r + 1) +
-                                              0.001f * float((i + M) % 211));
-                hres[r][i] = host_f32_to_bf16(0.5f - 0.002f * float((i + r * 13u) % 163));
-            }
-            CHECK_CUDA(cudaMalloc(&d_in[r],  size_t(N) * 2));
-            CHECK_CUDA(cudaMalloc(&d_res[r], size_t(N) * 2));
-            CHECK_CUDA(cudaMemcpy(d_in[r],  hin[r].data(),  size_t(N) * 2, cudaMemcpyHostToDevice));
-            CHECK_CUDA(cudaMemcpy(d_res[r], hres[r].data(), size_t(N) * 2, cudaMemcpyHostToDevice));
-        }
-        std::vector<uint16_t> ar_cpu(N), got(N);
-        for (uint32_t i = 0; i < N; i++) {
-            float acc = 0.0f;
-            for (uint32_t src = 0; src < 6u; src++) acc += host_bf16_to_f32(hin[src][i]);
-            ar_cpu[i] = host_f32_to_bf16(acc);
-        }
-        // Two calls so both slot parities carry a wide payload; the residual accumulates.
-        for (uint32_t iter = 0; iter < 2u; iter++) {
-            for (int r = 0; r < 6; r++) {
-                CommV5DevMem m = kimi_comm_v5_sim_dev_mem(mesh, r);
-                kimi_comm_v5_ar_bf16_fused_add_residual(&m, d_in[r], d_res[r], N, H, nullptr,
-                                                        COMM_V5_SLOT_ATTN_AR, nullptr, 0, streams[r]);
-            }
-            for (int r = 0; r < 6; r++) CHECK_CUDA(cudaStreamSynchronize(streams[r]));
-            for (int r = 0; r < 6; r++) {
-                CHECK_TRUE(kimi_comm_v5_sim_get_error(mesh, r) == COMM_V5_OK, "wide ar_bf16_fused_add_residual sim error");
-                for (uint32_t i = 0; i < N; i++) {
-                    hres[r][i] = host_f32_to_bf16(host_bf16_to_f32(hres[r][i]) + host_bf16_to_f32(ar_cpu[i]));
-                }
-                CHECK_CUDA(cudaMemcpy(got.data(), d_res[r], size_t(N) * 2, cudaMemcpyDeviceToHost));
-                CHECK_TRUE(std::memcmp(got.data(), hres[r].data(), size_t(N) * 2) == 0,
-                           "wide ar_bf16_fused_add_residual CPU 0-byte diff failed!");
-            }
-        }
-        for (int r = 0; r < 6; r++) { CHECK_CUDA(cudaFree(d_in[r])); CHECK_CUDA(cudaFree(d_res[r])); }
-        std::printf("  PASS: M=%2u (%u B payload) — 2 parities, 0-byte diff vs CPU rank-order sum!\n", M, N * 2u);
+        ar_bf16_resid_case(mesh, streams, M, 0u);
+        std::printf("  PASS: M=%2u (%u B payload) — 2 parities, 0-byte diff vs CPU rank-order sum!\n", M, M * 7168u * 2u);
     }
-
     for (int r = 0; r < 6; r++) CHECK_CUDA(cudaStreamDestroy(streams[r]));
     kimi_comm_v5_sim_destroy(mesh);
 }
@@ -4148,7 +4159,465 @@ static void test_6rank_moe_decode_postwht_fused() {
     kimi_comm_v5_sim_destroy(mesh);
 }
 
-int main() {
+// ============================================================================
+// Test 16: wide c_ms / c_aux calls and wider c_attn / c_ms grids (6-rank SimMesh)
+//   16a. routed_norm_quant_fused at M=48 in ONE call (688,128 B, one decode slot) == 3 x 16-row
+//        pieces == reference reduce -> plain AR -> norm/quant, bit for bit (plain and Post-WHT).
+//   16b. The same at 8 CTAs per rank (sim default is 4): M=1, 6, 16, 48 including act < M.
+//   16c. c_attn add-residual at 8 CTAs per rank (M=1, 6, 16, 48) vs CPU rank-order sum.
+//   16d. shared_col_reduce_f32 at M=24/25 in one call and M=48 as 2 x 24 vs CPU; M=26 rejected.
+// ============================================================================
+static void t16_ms_case(CommV5SimMesh* mesh, cudaStream_t* streams, const __nv_bfloat16* d_nw,
+                        uint32_t M, uint32_t act, bool postwht, uint32_t max_ctas, uint32_t iter) {
+    constexpr uint32_t W = 3584u, K = 16u, S = 112u;
+    const uint8_t canary = 0xA5u;
+    const bool pieces = (act == M && M > 16u);  // the engine's old 16-row plan, active rows only
+    uint32_t* d_act = nullptr;
+    CHECK_CUDA(cudaMalloc(&d_act, 4));
+    CHECK_CUDA(cudaMemcpy(d_act, &act, 4, cudaMemcpyHostToDevice));
+    float *d_part[6], *d_accum[6], *d_ar[6];
+    uint32_t *d_ids[6], *d_mask[6];
+    uint8_t *d_q[3][6], *d_s[3][6];  // 0 = reference, 1 = one fused call, 2 = 16-row pieces
+    for (uint32_t r = 0; r < 6u; r++) {
+        std::vector<float> hp(size_t(M) * K * W);
+        std::vector<uint32_t> hi(size_t(M) * K), hm(S);
+        for (uint32_t w = 0; w < S; w++) hm[w] = 0x9E3779B9u * (w + 3u + r * 71u + iter * 11u) ^ (w * 0x85EBCA6Bu);
+        for (uint32_t m = 0; m < M; m++) {
+            for (uint32_t k = 0; k < K; k++) {
+                const bool invalid = ((m % 3u) == 1u && (k == 15u || k == 6u));
+                hi[m * K + k] = invalid ? (896u + m) : ((m * 23u + k * 5u + iter) % 896u);
+                for (uint32_t c = 0; c < W; c++) {
+                    const size_t idx = (size_t(m) * K + k) * W + c;
+                    const float sgn = (((r + k + c * 5u + m) % 7u) < 3u) ? -1.0f : 1.0f;
+                    hp[idx] = (invalid || m >= act) ? std::numeric_limits<float>::quiet_NaN()
+                            : sgn * (0.015f * float(r + 1) + 0.0007f * float((c * 11u + k * 17u + m + iter) % 211));
+                }
+            }
+        }
+        CHECK_CUDA(cudaMalloc(&d_part[r], hp.size() * 4));  CHECK_CUDA(cudaMalloc(&d_ids[r], hi.size() * 4));
+        CHECK_CUDA(cudaMalloc(&d_mask[r], S * 4));           CHECK_CUDA(cudaMalloc(&d_accum[r], size_t(M) * W * 4));
+        CHECK_CUDA(cudaMalloc(&d_ar[r], size_t(M) * W * 4));
+        CHECK_CUDA(cudaMemcpy(d_part[r], hp.data(), hp.size() * 4, cudaMemcpyHostToDevice));
+        CHECK_CUDA(cudaMemcpy(d_ids[r], hi.data(), hi.size() * 4, cudaMemcpyHostToDevice));
+        CHECK_CUDA(cudaMemcpy(d_mask[r], hm.data(), S * 4, cudaMemcpyHostToDevice));
+        CHECK_CUDA(cudaMemset(d_accum[r], 0, size_t(M) * W * 4));
+        for (int v = 0; v < 3; v++) {
+            CHECK_CUDA(cudaMalloc(&d_q[v][r], size_t(M) * W)); CHECK_CUDA(cudaMalloc(&d_s[v][r], size_t(M) * S));
+            CHECK_CUDA(cudaMemset(d_q[v][r], canary, size_t(M) * W)); CHECK_CUDA(cudaMemset(d_s[v][r], canary, size_t(M) * S));
+        }
+    }
+    // Reference: k=0..15 reduce (+ Post-WHT) -> plain AR (default caps, AUX slot) -> routed norm/quant.
+    for (int r = 0; r < 6; r++) {
+        if (postwht) {
+            ref_moe_reduce_topk16_postwht_kernel<<<dim3(W / 256u, M), 64, 0, streams[r]>>>(
+                d_part[r], d_ids[r], d_accum[r], d_act, M, d_mask[r]);
+        } else {
+            ref_moe_reduce_topk16_f32_kernel<<<dim3(W / 256u, M), 64, 0, streams[r]>>>(
+                d_part[r], d_ids[r], d_accum[r], d_act, M);
+        }
+    }
+    for (int r = 0; r < 6; r++) CHECK_CUDA(cudaStreamSynchronize(streams[r]));
+    for (int r = 0; r < 6; r++) {
+        CommV5DevMem m = kimi_comm_v5_sim_dev_mem(mesh, r);
+        kimi_comm_v5_ar_f32_plain_fused(&m, d_accum[r], d_ar[r], M * W, COMM_V5_SLOT_AUX, nullptr, 0, streams[r]);
+    }
+    for (int r = 0; r < 6; r++) CHECK_CUDA(cudaStreamSynchronize(streams[r]));
+    for (int r = 0; r < 6; r++) {
+        ref_routed_norm_quant_kernel<<<M, 256, 0, streams[r]>>>(d_ar[r], d_nw, d_q[0][r], d_s[0][r], d_act, M);
+    }
+    for (int r = 0; r < 6; r++) CHECK_CUDA(cudaStreamSynchronize(streams[r]));
+    // One fused call over all M rows.
+    for (int r = 0; r < 6; r++) {
+        CommV5DevMem m = kimi_comm_v5_sim_dev_mem(mesh, r);
+        if (max_ctas != 0u) m.max_wait_ctas = max_ctas;
+        kimi_comm_v5_ar_f32_routed_norm_quant_fused_postwht(
+            &m, d_part[r], d_ids[r], postwht ? d_mask[r] : nullptr, d_nw, d_q[1][r], d_s[1][r],
+            M, (act == M) ? nullptr : d_act, COMM_V5_SLOT_MOE_SHARED_AR, d_nw, W * 2u, streams[r]);
+    }
+    for (int r = 0; r < 6; r++) CHECK_CUDA(cudaStreamSynchronize(streams[r]));
+    // The v1.3 wide plan: 16-row pieces on the same slot.
+    for (uint32_t off = 0; pieces && off < M; off += 16u) {
+        const uint32_t rows = std::min(16u, M - off);
+        for (int r = 0; r < 6; r++) {
+            CommV5DevMem m = kimi_comm_v5_sim_dev_mem(mesh, r);
+            if (max_ctas != 0u) m.max_wait_ctas = max_ctas;
+            kimi_comm_v5_ar_f32_routed_norm_quant_fused_postwht(
+                &m, d_part[r] + size_t(off) * K * W, d_ids[r] + size_t(off) * K, postwht ? d_mask[r] : nullptr,
+                d_nw, d_q[2][r] + size_t(off) * W, d_s[2][r] + size_t(off) * S,
+                rows, nullptr, COMM_V5_SLOT_MOE_SHARED_AR, nullptr, 0u, streams[r]);
+        }
+        for (int r = 0; r < 6; r++) CHECK_CUDA(cudaStreamSynchronize(streams[r]));
+    }
+    for (int r = 0; r < 6; r++) {
+        CHECK_TRUE(kimi_comm_v5_sim_get_error(mesh, r) == COMM_V5_OK, "Test 16 c_ms sim error");
+        std::vector<uint8_t> q[3], sc[3];
+        for (int v = 0; v < 3; v++) {
+            q[v].resize(size_t(M) * W);
+            sc[v].resize(size_t(M) * S);
+            CHECK_CUDA(cudaMemcpy(q[v].data(), d_q[v][r], q[v].size(), cudaMemcpyDeviceToHost));
+            CHECK_CUDA(cudaMemcpy(sc[v].data(), d_s[v][r], sc[v].size(), cudaMemcpyDeviceToHost));
+        }
+        CHECK_TRUE(q[0] == q[1] && sc[0] == sc[1], "Test 16 one-call c_ms differs from reference");
+        if (pieces) CHECK_TRUE(q[0] == q[2] && sc[0] == sc[2], "Test 16 16-row-piece c_ms differs from reference");
+        for (size_t i = size_t(act) * W; i < q[1].size(); i++) CHECK_TRUE(q[1][i] == canary, "inactive out_q written");
+        for (size_t i = size_t(act) * S; i < sc[1].size(); i++) CHECK_TRUE(sc[1][i] == canary, "inactive out_s written");
+    }
+    for (int r = 0; r < 6; r++) {
+        CHECK_CUDA(cudaFree(d_part[r]));  CHECK_CUDA(cudaFree(d_ids[r])); CHECK_CUDA(cudaFree(d_mask[r]));
+        CHECK_CUDA(cudaFree(d_accum[r])); CHECK_CUDA(cudaFree(d_ar[r]));
+        for (int v = 0; v < 3; v++) { CHECK_CUDA(cudaFree(d_q[v][r])); CHECK_CUDA(cudaFree(d_s[v][r])); }
+    }
+    CHECK_CUDA(cudaFree(d_act));
+    std::printf("  PASS: 16 c_ms M=%2u act=%2u %s ctas<=%u: one call (%u B)%s == reference, 0-byte diff\n",
+                M, act, postwht ? "Post-WHT" : "plain   ", max_ctas ? max_ctas : 4u, M * W * 4u,
+                pieces ? " == 16-row pieces" : "");
+}
+
+static void t16_aux_case(CommV5SimMesh* mesh, cudaStream_t* streams, uint32_t M, uint32_t piece_rows) {
+    constexpr uint32_t H = 7168u;
+    const uint32_t u_off[6] = {0u, 1216u, 2432u, 3616u, 4800u, 5984u};
+    const uint32_t u_cnt[6] = {1216u, 1216u, 1184u, 1184u, 1184u, 1184u};
+    float *d_in[6], *d_out[6];
+    std::vector<float> h_in[6];
+    for (uint32_t r = 0; r < 6u; r++) {
+        h_in[r].resize(size_t(M) * H);
+        for (uint32_t m = 0; m < M; m++) {
+            for (uint32_t c = 0; c < H; c++) {
+                const float sgn = (((r * 3u + m + c) % 5u) < 2u) ? -1.0f : 1.0f;
+                h_in[r][size_t(m) * H + c] = sgn * (0.03f * float(r + 1) + 0.0009f * float((c + m * 29u) % 233));
+            }
+        }
+        CHECK_CUDA(cudaMalloc(&d_in[r],  h_in[r].size() * 4));
+        CHECK_CUDA(cudaMalloc(&d_out[r], size_t(M) * u_cnt[r] * 4));
+        CHECK_CUDA(cudaMemcpy(d_in[r], h_in[r].data(), h_in[r].size() * 4, cudaMemcpyHostToDevice));
+        CHECK_CUDA(cudaMemset(d_out[r], 0xFF, size_t(M) * u_cnt[r] * 4));
+    }
+    uint32_t calls = 0u;
+    for (uint32_t off = 0; off < M; off += piece_rows, calls++) {
+        const uint32_t rows = std::min(piece_rows, M - off);
+        for (int r = 0; r < 6; r++) {
+            CommV5DevMem m = kimi_comm_v5_sim_dev_mem(mesh, r);
+            kimi_comm_v5_shared_col_reduce_f32(&m, d_in[r] + size_t(off) * H, d_out[r] + size_t(off) * u_cnt[r],
+                                               rows, COMM_V5_SLOT_AUX, streams[r]);
+        }
+        for (int r = 0; r < 6; r++) CHECK_CUDA(cudaStreamSynchronize(streams[r]));
+    }
+    for (int r = 0; r < 6; r++) {
+        CHECK_TRUE(kimi_comm_v5_sim_get_error(mesh, r) == COMM_V5_OK, "Test 16 c_aux sim error");
+        std::vector<float> got(size_t(M) * u_cnt[r]), ref(size_t(M) * u_cnt[r]);
+        CHECK_CUDA(cudaMemcpy(got.data(), d_out[r], got.size() * 4, cudaMemcpyDeviceToHost));
+        for (uint32_t m = 0; m < M; m++) {
+            for (uint32_t c = 0; c < u_cnt[r]; c++) {
+                float acc = 0.0f;
+                for (uint32_t src = 0; src < 6u; src++) acc += h_in[src][size_t(m) * H + u_off[r] + c];
+                ref[size_t(m) * u_cnt[r] + c] = acc;
+            }
+        }
+        CHECK_TRUE(std::memcmp(got.data(), ref.data(), ref.size() * 4) == 0, "Test 16 c_aux 0-byte diff failed");
+    }
+    for (int r = 0; r < 6; r++) { CHECK_CUDA(cudaFree(d_in[r])); CHECK_CUDA(cudaFree(d_out[r])); }
+    std::printf("  PASS: 16 c_aux M=%2u in %u call(s) of <=%u rows (%u B staged per call) — 0-byte diff vs CPU\n",
+                M, calls, piece_rows, std::min(piece_rows, M) * H * 4u);
+}
+
+static void test_6rank_wide_slot_and_grid() {
+    std::printf("\n[Test 16] 6-Rank wide c_ms/c_aux slots and wider c_attn/c_ms grids...\n");
+    CommV5SimMesh* mesh = nullptr;
+    CHECK_TRUE(kimi_comm_v5_sim_create(6, 256 * 1024, 0, COMM_V5_DEFAULT_SINGLE_RAIL, &mesh) == COMM_V5_OK,
+               "Test 16 sim_create failed");
+    cudaStream_t streams[6];
+    check_nonblocking_streams(streams, 6);
+    std::vector<uint16_t> h_nw(3584u);
+    for (uint32_t c = 0; c < 3584u; c++) h_nw[c] = host_f32_to_bf16(0.7f + 0.004f * float(c % 53));
+    __nv_bfloat16* d_nw = nullptr;
+    CHECK_CUDA(cudaMalloc(&d_nw, 3584u * 2u));
+    CHECK_CUDA(cudaMemcpy(d_nw, h_nw.data(), 3584u * 2u, cudaMemcpyHostToDevice));
+
+    // 16a/16b. 6 ranks x 8 CTAs = 48 spinning CTAs stays within one wave on 48 SMs.
+    uint32_t iter = 0u;
+    for (bool pw : {false, true}) {
+        t16_ms_case(mesh, streams, d_nw, 48u, 48u, pw, 0u, iter++);
+        t16_ms_case(mesh, streams, d_nw, 50u, 50u, pw, 8u, iter++);
+    }
+    const uint32_t ms_cases[][2] = {{1u, 1u}, {6u, 6u}, {6u, 4u}, {16u, 16u}, {16u, 11u}, {48u, 48u}, {48u, 37u}};
+    for (const auto& c : ms_cases) t16_ms_case(mesh, streams, d_nw, c[0], c[1], c[0] <= 16u, 8u, iter++);
+
+    // 16c.
+    for (uint32_t M : {1u, 6u, 16u, 48u}) {
+        ar_bf16_resid_case(mesh, streams, M, 8u);
+        std::printf("  PASS: 16 c_attn M=%2u ctas<=8 — 2 parities, 0-byte diff vs CPU rank-order sum\n", M);
+    }
+
+    // 16d.
+    static_assert(COMM_V5_AUX_SHARED_SLOT_ROWS == 25u, "shared decode slot holds 25 rows");
+    t16_aux_case(mesh, streams, 24u, 24u);
+    t16_aux_case(mesh, streams, 25u, 25u);
+    t16_aux_case(mesh, streams, 48u, 24u);
+    {
+        CommV5SimMesh* err_mesh = nullptr;
+        CHECK_TRUE(kimi_comm_v5_sim_create(6, 64 * 1024, 0, COMM_V5_DEFAULT_SINGLE_RAIL, &err_mesh) == COMM_V5_OK,
+                   "Test 16 sim_create failed for rows=26 rejection");
+        CommV5DevMem em = kimi_comm_v5_sim_dev_mem(err_mesh, 0);
+        float *d_a = nullptr, *d_b = nullptr;
+        CHECK_CUDA(cudaMalloc(&d_a, 16));
+        CHECK_CUDA(cudaMalloc(&d_b, 16));
+        kimi_comm_v5_shared_col_reduce_f32(&em, d_a, d_b, COMM_V5_AUX_SHARED_SLOT_ROWS + 1u, COMM_V5_SLOT_AUX, streams[0]);
+        CHECK_TRUE(kimi_comm_v5_sim_get_error(err_mesh, 0) == COMM_V5_ERR_INVALID_ARG,
+                   "shared_col_reduce_f32 rows=26 must return COMM_V5_ERR_INVALID_ARG");
+        CHECK_CUDA(cudaFree(d_a));
+        CHECK_CUDA(cudaFree(d_b));
+        kimi_comm_v5_sim_destroy(err_mesh);
+        std::printf("  PASS: 16 c_aux rows=26 guard -> COMM_V5_ERR_INVALID_ARG\n");
+    }
+
+    CHECK_CUDA(cudaFree(d_nw));
+    for (int r = 0; r < 6; r++) CHECK_CUDA(cudaStreamDestroy(streams[r]));
+    kimi_comm_v5_sim_destroy(mesh);
+}
+
+// ============================================================================
+// --bench-grid: c_attn / c_ms / c_aux decode collectives on real CX-7 loopback (rank 0 + 5 loopback
+// peer QPs per rail). Per call sequence: CUDA-event p50, plus CTA-0 trace p50 of stage (credit ->
+// doorbell), wire (doorbell -> last peer flag) and reduce (last flag -> exit) when
+// KIMI_COMM_V5_TRACE=1. Prints an FNV-1a hash of every output so two builds can be compared byte
+// for byte. Options: --ms-piece-rows N, --aux-piece-rows N (engine piece plan for M > 16),
+// --caps a,b,.. (override max_wait_ctas; 0 = library default), --iters N.
+// ============================================================================
+static uint64_t bench_fnv1a(const std::vector<uint8_t>& v, uint64_t h = 1469598103934665603ull) {
+    for (uint8_t b : v) { h ^= b; h *= 1099511628211ull; }
+    return h;
+}
+
+struct BenchStat { double p50_us; double mean_us; double stage_us; double wire_us; double reduce_us; uint32_t n_tr; };
+
+static double bench_p50(std::vector<double> v) {
+    if (v.empty()) return 0.0;
+    std::sort(v.begin(), v.end());
+    return v[v.size() / 2u];
+}
+
+template <class Fn>
+static BenchStat bench_run(const CommV5DevMem& mem, cudaStream_t st, uint32_t slot, int iters, Fn&& launch) {
+    for (int i = 0; i < 20; i++) launch();
+    CHECK_CUDA(cudaStreamSynchronize(st));
+    if (mem.trace_buf) std::memset(mem.trace_buf, 0, size_t(COMM_V5_TRACE_CAP) * sizeof(CommV5TraceRec));
+    cudaEvent_t ev0, ev1;
+    CHECK_CUDA(cudaEventCreate(&ev0));
+    CHECK_CUDA(cudaEventCreate(&ev1));
+    std::vector<double> t;
+    for (int i = 0; i < iters; i++) {
+        CHECK_CUDA(cudaEventRecord(ev0, st));
+        launch();
+        CHECK_CUDA(cudaEventRecord(ev1, st));
+        CHECK_CUDA(cudaStreamSynchronize(st));
+        float ms = 0.0f;
+        CHECK_CUDA(cudaEventElapsedTime(&ms, ev0, ev1));
+        t.push_back(double(ms) * 1000.0);
+    }
+    CHECK_CUDA(cudaEventDestroy(ev0));
+    CHECK_CUDA(cudaEventDestroy(ev1));
+    BenchStat bs{bench_p50(t), std::accumulate(t.begin(), t.end(), 0.0) / double(t.size()), 0.0, 0.0, 0.0, 0u};
+    if (mem.trace_buf) {
+        std::vector<double> sg, wi, rd;
+        for (uint32_t i = 0; i < COMM_V5_TRACE_CAP; i++) {
+            const CommV5TraceRec& r = mem.trace_buf[i];
+            if (r.slot != slot || r.t_enter_ns == 0ull || r.t_doorbell_ns < r.t_credit_ns ||
+                r.t_last_rx_ns < r.t_doorbell_ns || r.t_exit_ns < r.t_last_rx_ns) continue;
+            sg.push_back(double(r.t_doorbell_ns - r.t_credit_ns) * 1e-3);
+            wi.push_back(double(r.t_last_rx_ns - r.t_doorbell_ns) * 1e-3);
+            rd.push_back(double(r.t_exit_ns - r.t_last_rx_ns) * 1e-3);
+        }
+        bs = BenchStat{bs.p50_us, bs.mean_us, bench_p50(sg), bench_p50(wi), bench_p50(rd), uint32_t(sg.size())};
+    }
+    return bs;
+}
+
+static void bench_print(const char* name, uint32_t M, uint32_t cap, uint32_t calls, const BenchStat& b, uint64_t hash) {
+    std::printf("[bench] %-6s M=%2u cap=%2u calls=%u  p50=%8.2f mean=%8.2f us | per-call trace p50 stage=%6.2f "
+                "wire=%7.2f reduce=%6.2f (n=%u) | out=%016llx\n",
+                name, M, cap, calls, b.p50_us, b.mean_us, b.stage_us, b.wire_us, b.reduce_us, b.n_tr,
+                (unsigned long long)hash);
+}
+
+static uint32_t bench_piece_rows(uint32_t rows, uint32_t slot_rows) {
+    const uint32_t pieces = (rows + slot_rows - 1u) / slot_rows;
+    return (pieces <= 1u) ? rows : (rows + pieces - 1u) / pieces;
+}
+
+static CommV5Handle* bench_init_loopback() {
+    CommV5Config cfg{};
+    cfg.rank = 0; cfg.world_size = 6; cfg.dev0 = "rocep1s0f0"; cfg.dev1 = "roceP2p1s0f0";
+    cfg.gid_idx = 3; cfg.peers_csv = "loopback"; cfg.max_send_wr = 64; cfg.signal_interval = 1;
+    cfg.single_rail_thresh = 22528; cfg.prefill_peer_bytes = 256 * 1024; cfg.timeout_ms = 10000;
+    cfg.proxy_cores[0] = -1; cfg.proxy_cores[1] = -1; cfg.loopback_peers = 5;
+    CommV5Handle* h = nullptr;
+    CHECK_TRUE(kimi_comm_v5_init(&cfg, &h) == COMM_V5_OK, "bench loopback init failed");
+    return h;
+}
+
+static void bench_decode_grid(int argc, char** argv) {
+    uint32_t ms_piece = COMM_V5_MS_ROUTED_SLOT_ROWS, aux_piece = COMM_V5_AUX_SHARED_SLOT_ROWS;
+    int iters = 200;
+    std::vector<uint32_t> caps{0u};
+    for (int i = 1; i + 1 < argc; i++) {
+        if (!std::strcmp(argv[i], "--ms-piece-rows"))  ms_piece  = uint32_t(std::atoi(argv[i + 1]));
+        if (!std::strcmp(argv[i], "--aux-piece-rows")) aux_piece = uint32_t(std::atoi(argv[i + 1]));
+        if (!std::strcmp(argv[i], "--iters"))          iters     = std::atoi(argv[i + 1]);
+        if (!std::strcmp(argv[i], "--caps")) {
+            caps.clear();
+            for (const char* p = argv[i + 1]; *p;) {
+                caps.push_back(uint32_t(std::strtoul(p, const_cast<char**>(&p), 10)));
+                if (*p == ',') p++;
+            }
+        }
+    }
+    CHECK_TRUE(ms_piece >= 1u && aux_piece >= 1u && iters > 0 && !caps.empty(), "bad --bench-grid options");
+    constexpr uint32_t H = 7168u, W = 3584u, K = 16u, S = 112u;
+    CommV5Handle* h = bench_init_loopback();
+    const CommV5DevMem mem = kimi_comm_v5_dev_mem(h);
+    std::printf("[bench] loopback CX-7, sm cap max_wait_ctas=%u, trace=%s, iters=%d, ms_piece_rows=%u, aux_piece_rows=%u\n",
+                mem.max_wait_ctas, mem.trace_buf ? "on" : "off (set KIMI_COMM_V5_TRACE=1 for stage/reduce)",
+                iters, ms_piece, aux_piece);
+    cudaStream_t st;
+    CHECK_CUDA(cudaStreamCreateWithFlags(&st, cudaStreamNonBlocking));
+    std::vector<uint16_t> h_nw(W);
+    for (uint32_t c = 0; c < W; c++) h_nw[c] = host_f32_to_bf16(0.9f + 0.002f * float(c % 47));
+    __nv_bfloat16* d_nw = nullptr;
+    CHECK_CUDA(cudaMalloc(&d_nw, W * 2));
+    CHECK_CUDA(cudaMemcpy(d_nw, h_nw.data(), W * 2, cudaMemcpyHostToDevice));
+
+    for (uint32_t M : {1u, 4u, 6u, 16u, 48u}) {
+        // c_attn: residual += bf16(sum of 6 identical loopback payloads), one call (<= 50 rows).
+        const uint32_t N = M * H;
+        std::vector<uint16_t> hin(N), hres(N), want(N);
+        for (uint32_t i = 0; i < N; i++) {
+            hin[i]  = host_f32_to_bf16(((i & 1u) ? -0.0625f : 0.0625f) + 0.0005f * float(i % 191));
+            hres[i] = host_f32_to_bf16(0.25f - 0.001f * float(i % 157));
+            float acc = 0.0f;
+            for (int r = 0; r < 6; r++) acc += host_bf16_to_f32(hin[i]);
+            want[i] = host_f32_to_bf16(host_bf16_to_f32(hres[i]) + host_bf16_to_f32(host_f32_to_bf16(acc)));
+        }
+        __nv_bfloat16 *d_in = nullptr, *d_res = nullptr;
+        CHECK_CUDA(cudaMalloc(&d_in, size_t(N) * 2));
+        CHECK_CUDA(cudaMalloc(&d_res, size_t(N) * 2));
+        CHECK_CUDA(cudaMemcpy(d_in, hin.data(), size_t(N) * 2, cudaMemcpyHostToDevice));
+
+        // c_ms: M <= 16 is the decode-GEMV Post-WHT call; M > 16 is the wide plain plan in pieces.
+        const bool pw = (M <= 16u);
+        const uint32_t step = pw ? M : bench_piece_rows(M, ms_piece);
+        std::vector<float> hp(size_t(M) * K * W);
+        std::vector<uint32_t> hi(size_t(M) * K), hm(S);
+        for (uint32_t w = 0; w < S; w++) hm[w] = 0x9E3779B9u * (w + 5u) ^ (w * 0x85EBCA6Bu);
+        for (uint32_t m = 0; m < M; m++) {
+            for (uint32_t k = 0; k < K; k++) {
+                hi[m * K + k] = ((m % 4u) == 3u && k == 12u) ? 0xFFFFFFFFu : ((m * 31u + k * 3u) % 896u);
+                for (uint32_t c = 0; c < W; c++) {
+                    const float sgn = (((k + c * 3u + m) % 5u) < 2u) ? -1.0f : 1.0f;
+                    hp[(size_t(m) * K + k) * W + c] = sgn * (0.01f + 0.0004f * float((c * 13u + k * 7u + m) % 223));
+                }
+            }
+        }
+        float *d_part = nullptr, *d_accum = nullptr, *d_ar = nullptr;
+        uint32_t *d_ids = nullptr, *d_mask = nullptr;
+        uint8_t *d_q = nullptr, *d_s = nullptr, *d_qr = nullptr, *d_sr = nullptr;
+        CHECK_CUDA(cudaMalloc(&d_part, hp.size() * 4)); CHECK_CUDA(cudaMalloc(&d_ids, hi.size() * 4));
+        CHECK_CUDA(cudaMalloc(&d_mask, S * 4));         CHECK_CUDA(cudaMalloc(&d_accum, size_t(M) * W * 4));
+        CHECK_CUDA(cudaMalloc(&d_ar, size_t(M) * W * 4));
+        CHECK_CUDA(cudaMalloc(&d_q, size_t(M) * W));    CHECK_CUDA(cudaMalloc(&d_s, size_t(M) * S));
+        CHECK_CUDA(cudaMalloc(&d_qr, size_t(M) * W));   CHECK_CUDA(cudaMalloc(&d_sr, size_t(M) * S));
+        CHECK_CUDA(cudaMemcpy(d_part, hp.data(), hp.size() * 4, cudaMemcpyHostToDevice));
+        CHECK_CUDA(cudaMemcpy(d_ids, hi.data(), hi.size() * 4, cudaMemcpyHostToDevice));
+        CHECK_CUDA(cudaMemcpy(d_mask, hm.data(), S * 4, cudaMemcpyHostToDevice));
+        // Reference (default caps): k-reduce -> plain AR -> routed norm/quant.
+        if (pw) {
+            ref_moe_reduce_topk16_postwht_kernel<<<dim3(W / 256u, M), 64, 0, st>>>(d_part, d_ids, d_accum, nullptr, M, d_mask);
+        } else {
+            ref_moe_reduce_topk16_f32_kernel<<<dim3(W / 256u, M), 64, 0, st>>>(d_part, d_ids, d_accum, nullptr, M);
+        }
+        kimi_comm_v5_ar_f32_plain_fused(&mem, d_accum, d_ar, M * W, COMM_V5_SLOT_AUX, nullptr, 0, st);
+        ref_routed_norm_quant_kernel<<<M, 256, 0, st>>>(d_ar, d_nw, d_qr, d_sr, nullptr, M);
+        CHECK_CUDA(cudaStreamSynchronize(st));
+        std::vector<uint8_t> qr(size_t(M) * W), sr(size_t(M) * S), q(qr.size()), s(sr.size());
+        CHECK_CUDA(cudaMemcpy(qr.data(), d_qr, qr.size(), cudaMemcpyDeviceToHost));
+        CHECK_CUDA(cudaMemcpy(sr.data(), d_sr, sr.size(), cudaMemcpyDeviceToHost));
+
+        for (uint32_t cap : caps) {
+            CommV5DevMem m = mem;
+            if (cap != 0u) m.max_wait_ctas = cap;
+            auto attn = [&]() {
+                kimi_comm_v5_ar_bf16_fused_add_residual(&m, d_in, d_res, N, H, nullptr, COMM_V5_SLOT_ATTN_AR,
+                                                        nullptr, 0u, st);
+            };
+            CHECK_CUDA(cudaMemcpy(d_res, hres.data(), size_t(N) * 2, cudaMemcpyHostToDevice));
+            attn();
+            CHECK_CUDA(cudaStreamSynchronize(st));
+            CHECK_TRUE(kimi_comm_v5_get_error(h) == COMM_V5_OK, "bench c_attn error");
+            std::vector<uint8_t> got(size_t(N) * 2);
+            CHECK_CUDA(cudaMemcpy(got.data(), d_res, got.size(), cudaMemcpyDeviceToHost));
+            CHECK_TRUE(std::memcmp(got.data(), want.data(), got.size()) == 0, "bench c_attn 0-byte diff vs CPU failed");
+            const uint64_t h_attn = bench_fnv1a(got);
+            bench_print("c_attn", M, cap, 1u, bench_run(m, st, COMM_V5_SLOT_ATTN_AR, iters, attn), h_attn);
+
+            uint32_t calls = 0u;
+            auto ms = [&]() {
+                calls = 0u;
+                for (uint32_t off = 0; off < M; off += step, calls++) {
+                    kimi_comm_v5_ar_f32_routed_norm_quant_fused_postwht(
+                        &m, d_part + size_t(off) * K * W, d_ids + size_t(off) * K, pw ? d_mask : nullptr, d_nw,
+                        d_q + size_t(off) * W, d_s + size_t(off) * S, std::min(step, M - off), nullptr,
+                        COMM_V5_SLOT_MOE_SHARED_AR, nullptr, 0u, st);
+                }
+            };
+            CHECK_CUDA(cudaMemset(d_q, 0, q.size()));
+            CHECK_CUDA(cudaMemset(d_s, 0, s.size()));
+            ms();
+            CHECK_CUDA(cudaStreamSynchronize(st));
+            CHECK_TRUE(kimi_comm_v5_get_error(h) == COMM_V5_OK, "bench c_ms error");
+            CHECK_CUDA(cudaMemcpy(q.data(), d_q, q.size(), cudaMemcpyDeviceToHost));
+            CHECK_CUDA(cudaMemcpy(s.data(), d_s, s.size(), cudaMemcpyDeviceToHost));
+            CHECK_TRUE(q == qr && s == sr, "bench c_ms 0-byte diff vs reference failed");
+            bench_print("c_ms", M, cap, calls, bench_run(m, st, COMM_V5_SLOT_MOE_SHARED_AR, iters, ms),
+                        bench_fnv1a(s, bench_fnv1a(q)));
+        }
+        CHECK_CUDA(cudaFree(d_in)); CHECK_CUDA(cudaFree(d_res));
+        CHECK_CUDA(cudaFree(d_part)); CHECK_CUDA(cudaFree(d_ids)); CHECK_CUDA(cudaFree(d_mask));
+        CHECK_CUDA(cudaFree(d_accum)); CHECK_CUDA(cudaFree(d_ar));
+        CHECK_CUDA(cudaFree(d_q)); CHECK_CUDA(cudaFree(d_s)); CHECK_CUDA(cudaFree(d_qr)); CHECK_CUDA(cudaFree(d_sr));
+    }
+    CHECK_TRUE(kimi_comm_v5_get_error(h) == COMM_V5_OK, "bench error");
+
+    // c_aux (timing only: in loopback every "peer" slice is this rank's own column range).
+    for (uint32_t M : {16u, 48u}) {
+        const uint32_t step = bench_piece_rows(M, aux_piece);
+        float *d_sh = nullptr, *d_own = nullptr;
+        CHECK_CUDA(cudaMalloc(&d_sh, size_t(M) * H * 4));
+        CHECK_CUDA(cudaMalloc(&d_own, size_t(M) * 1216u * 4));
+        CHECK_CUDA(cudaMemset(d_sh, 0, size_t(M) * H * 4));
+        uint32_t calls = 0u;
+        auto aux = [&]() {
+            calls = 0u;
+            for (uint32_t off = 0; off < M; off += step, calls++) {
+                kimi_comm_v5_shared_col_reduce_f32(&mem, d_sh + size_t(off) * H, d_own + size_t(off) * 1216u,
+                                                   std::min(step, M - off), COMM_V5_SLOT_AUX, st);
+            }
+        };
+        const BenchStat b = bench_run(mem, st, COMM_V5_SLOT_AUX, iters, aux);
+        CHECK_TRUE(kimi_comm_v5_get_error(h) == COMM_V5_OK, "bench c_aux error");
+        bench_print("c_aux", M, 0u, calls, b, 0ull);
+        CHECK_CUDA(cudaFree(d_sh)); CHECK_CUDA(cudaFree(d_own));
+    }
+    CHECK_CUDA(cudaFree(d_nw));
+    CHECK_CUDA(cudaStreamDestroy(st));
+    kimi_comm_v5_shutdown(h);
+}
+
+int main(int argc, char** argv) {
+    for (int i = 1; i < argc; i++) {
+        if (std::strcmp(argv[i], "--bench-grid") == 0) {
+            bench_decode_grid(argc, argv);
+            return 0;
+        }
+    }
     std::printf("==========================================================================\n");
     std::printf(" kimi-fast/comm_v5 — 6x DGX Spark Dual-Rail CX-7 IB-Verbs Verification\n");
     std::printf("==========================================================================\n");
@@ -4167,8 +4636,9 @@ int main() {
     test_6rank_postwht_scatter();
     test_6rank_ar_bf16_wide_rows();
     test_6rank_moe_decode_postwht_fused();
+    test_6rank_wide_slot_and_grid();
     std::printf("\n==========================================================================\n");
-    std::printf(" ALL 15 COMM_V5 HARDWARE & PARITY TESTS PASSED (0 ERRORS, 0-BYTE DIFF!)\n");
+    std::printf(" ALL 16 COMM_V5 HARDWARE & PARITY TESTS PASSED (0 ERRORS, 0-BYTE DIFF!)\n");
     std::printf("==========================================================================\n");
     return 0;
 }

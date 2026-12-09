@@ -54,6 +54,10 @@ extern "C" {
 #define COMM_V5_SLOT_DONE_STRIDE     32u                  // 4 disjoint 64B cachelines per rail (28 slots <= 32)
 #define COMM_V5_RING_CAP             64u
 #define COMM_V5_DECODE_SLOT_BYTES    (704u * 1024u)       // Covers M=16 x 10752 FP32 (688,128 B)
+// Rows one decode slot carries: routed c_ms stages [rows, 3584] FP32 (50 rows); shared-owner
+// c_aux stages all six owner slices, [rows, 7168] FP32 (25 rows).
+#define COMM_V5_MS_ROUTED_SLOT_ROWS  (COMM_V5_DECODE_SLOT_BYTES / (3584u * 4u))
+#define COMM_V5_AUX_SHARED_SLOT_ROWS (COMM_V5_DECODE_SLOT_BYTES / (7168u * 4u))
 #define COMM_V5_DEFAULT_PREFILL_PEER (4u << 20u)          // 4 MiB default per (slot, peer) slice (KIMI_COMM_V5_PREFILL_PEER_MB=4..16)
 #define COMM_V5_DEFAULT_SINGLE_RAIL  12288u               // <= 12 KiB uses 1 rail (c_dr 8.4 KB on 1 rail; c_up 14.6 KB on 2 rails)
 #define COMM_V5_ROUTER_TOP_K         16u
@@ -480,6 +484,7 @@ void kimi_comm_v5_ar_f32_plain_fused(
 // Shared-only TP6 FP32 column-slice owner reduce via COMM_V5_OP_DECODE_MS_OWNER (routed_bytes = 0):
 // Stages local_shared_f32 [rows, 7168] -> sends [rows, u_cnt[p]] to owner p -> writes exact
 // rank 0..5 FP32 sum into contiguous owner_out_f32 [rows, my_ucnt] (1216 for r<2, 1184 for r>=2).
+// rows is 1..COMM_V5_AUX_SHARED_SLOT_ROWS (25): the staged [rows, 7168] FP32 must fit one decode slot.
 void kimi_comm_v5_shared_col_reduce_f32(
     const CommV5DevMem* mem,
     const float* local_shared_f32,

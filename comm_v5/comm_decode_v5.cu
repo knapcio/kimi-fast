@@ -1761,7 +1761,7 @@ void shared_col_reduce_f32_kernel(
     uint32_t slot)
 {
     const uint32_t tid = threadIdx.x;
-    if (rows == 0u || rows > 16u || mem.ranks != 6u || slot >= COMM_V5_DECODE_SLOTS) {
+    if (rows == 0u || rows > COMM_V5_AUX_SHARED_SLOT_ROWS || mem.ranks != 6u || slot >= COMM_V5_DECODE_SLOTS) {
         if (blockIdx.x == 0u && tid == 0u) set_gpu_err(mem, COMM_V5_ERR_INVALID_ARG);
         return;
     }
@@ -2364,10 +2364,11 @@ void ar_f32_routed_norm_quant_fused_kernel(
     const uint32_t warp = tid >> 5u;
     const uint32_t lane = tid & 31u;
 
-    static_assert(16u * ROUTED_W * 4u <= COMM_V5_DECODE_SLOT_BYTES,
-                  "ar_f32_routed_norm_quant_fused rows=16 exceeds COMM_V5_DECODE_SLOT_BYTES");
+    constexpr uint32_t ROUTED_BLKS = ROUTED_W4 / 32u;  // 28 warp units (128 columns) per row
+    static_assert(48u * ROUTED_W * 4u <= COMM_V5_DECODE_SLOT_BYTES,
+                  "ar_f32_routed_norm_quant_fused rows=48 exceeds COMM_V5_DECODE_SLOT_BYTES");
 
-    if (rows == 0u || rows > 16u || slot >= COMM_V5_DECODE_SLOTS) {
+    if (rows == 0u || rows > COMM_V5_MS_ROUTED_SLOT_ROWS || slot >= COMM_V5_DECODE_SLOTS) {
         if (blockIdx.x == 0u && tid == 0u) set_gpu_err(mem, COMM_V5_ERR_INVALID_ARG);
         return;
     }
@@ -2384,7 +2385,6 @@ void ar_f32_routed_norm_quant_fused_kernel(
     __shared__ uint64_t sm_ring_idx;
     __shared__ uint64_t sm_seq;
     __shared__ uint32_t sm_ok;
-    __shared__ uint8_t  sm_kvalid[TOP_K];
     __shared__ float    sm_red[8];
 
     if (blockIdx.x == 0u) {
@@ -2451,38 +2451,31 @@ void ar_f32_routed_norm_quant_fused_kernel(
     float4* dst4_base       = reinterpret_cast<float4*>(dst);
 
     // Stage phase: reduce moe_partials[row, k=0..15, col] in strict k=0..15 FP32 order directly into decode_send.
-    // Post-WHT partials: each warp owns one whole 128-column block per c4 iteration (warp-uniform trip count).
-    for (uint32_t row = blockIdx.x; row < rows; row += gridDim.x) {
-        float4* dst_row4 = dst4_base + uint64_t(row) * ROUTED_W4;
+    // One warp per (row, 128-column block) unit over the whole grid, so every column is summed the same way
+    // for any grid size. Post-WHT needs the whole warp on one block: `blk` and `row` are warp-uniform.
+    for (uint32_t u = blockIdx.x * 8u + warp; u < rows * ROUTED_BLKS; u += gridDim.x * 8u) {
+        const uint32_t row = u / ROUTED_BLKS;
+        const uint32_t blk = u - row * ROUTED_BLKS;
+        const uint32_t c4  = blk * 32u + lane;
+        float4 acc = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
         if (row < act_rows) {
-            if (tid < TOP_K) {
-                sm_kvalid[tid] = (!topk_ids || topk_ids[uint64_t(row) * TOP_K + tid] < NUM_EXPERTS) ? 1u : 0u;
-            }
-            __syncthreads();
-            const float4* part_row4 = reinterpret_cast<const float4*>(
-                moe_partials + uint64_t(row) * (TOP_K * ROUTED_W));
-            for (uint32_t c4 = tid; c4 < ROUTED_W4; c4 += 256u) {
-                float4 acc = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+            const uint32_t id     = (topk_ids != nullptr && lane < TOP_K) ? topk_ids[uint64_t(row) * TOP_K + lane] : 0u;
+            const uint32_t kvalid = __ballot_sync(0xFFFFFFFFu, lane < TOP_K && id < NUM_EXPERTS);
+            const float4* part4   = reinterpret_cast<const float4*>(moe_partials + uint64_t(row) * (TOP_K * ROUTED_W)) + c4;
 #pragma unroll
-                for (uint32_t k = 0u; k < TOP_K; k++) {
-                    if (sm_kvalid[k] != 0u) {
-                        float4 v = part_row4[uint64_t(k) * ROUTED_W4 + c4];
-                        acc.x += v.x; acc.y += v.y; acc.z += v.z; acc.w += v.w;
-                    }
+            for (uint32_t k = 0u; k < TOP_K; k++) {
+                if (((kvalid >> k) & 1u) != 0u) {
+                    float4 v = part4[uint64_t(k) * ROUTED_W4];
+                    acc.x += v.x; acc.y += v.y; acc.z += v.z; acc.w += v.w;
                 }
-                if (postwht_sign_mask != nullptr) {
-                    float pv[4] = {acc.x, acc.y, acc.z, acc.w};
-                    kimi::postwht_signs128(pv, postwht_sign_mask, c4 >> 5u);
-                    acc = make_float4(pv[0], pv[1], pv[2], pv[3]);
-                }
-                dst_row4[c4] = acc;
             }
-        } else {
-            for (uint32_t c4 = tid; c4 < ROUTED_W4; c4 += 256u) {
-                dst_row4[c4] = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+            if (postwht_sign_mask != nullptr) {
+                float pv[4] = {acc.x, acc.y, acc.z, acc.w};
+                kimi::postwht_signs128(pv, postwht_sign_mask, blk);
+                acc = make_float4(pv[0], pv[1], pv[2], pv[3]);
             }
         }
-        if (row + gridDim.x < rows) __syncthreads();
+        dst4_base[uint64_t(row) * ROUTED_W4 + c4] = acc;
     }
 
     if (!fused_stage_barrier(mem, gslot, tid)) return;
@@ -2650,6 +2643,42 @@ static inline uint32_t decode_cta_cap(const CommV5DevMem* mem) {
     uint32_t cap = mem->gpu_ctl ? 4u : 8u;
     if (mem->max_wait_ctas > 0u && cap > mem->max_wait_ctas) cap = mem->max_wait_ctas;
     return cap;
+}
+
+// Wider grids for the c_attn BF16 and c_ms routed fused collectives. Their follower handshakes
+// (fused_valid/grid/mask, copy_done_cnt, cta_enter/done_cnt, wait_done_seq) all live in gpu_ctl
+// HBM; without gpu_ctl they would spin on HOST_NUMA words, so that fallback keeps decode_cta_cap.
+// Caps and per-CTA work come from a CX-7 loopback sweep (test_comm_v5 --bench-grid): past these
+// points the extra spinning CTAs cost more than the parallel copy/reduce saves.
+static constexpr uint32_t DECODE_ATTN_WIDE_CTAS = 12u;
+static constexpr uint32_t DECODE_MS_WIDE_CTAS   = 16u;
+static inline uint32_t decode_wide_cta_cap(const CommV5DevMem* mem, uint32_t want) {
+    if (mem->gpu_ctl == nullptr) return decode_cta_cap(mem);
+    if (mem->max_wait_ctas > 0u && want > mem->max_wait_ctas) want = mem->max_wait_ctas;
+    return want;
+}
+
+// c_attn grid: 1024-element tiles, about 12 tiles per CTA once that exceeds the base 4 CTAs
+// (M <= 6 rows of 7168 stay on 4 CTAs, M=16 uses 10, M >= 17 uses 12).
+static inline uint32_t ar_bf16_fused_grid(const CommV5DevMem* mem, uint32_t num_elems) {
+    const uint64_t tiles = (uint64_t(num_elems) + 1023ull) / 1024ull;
+    uint64_t want = tiles;
+    if (mem->gpu_ctl != nullptr) {
+        const uint64_t spread = (tiles + 11ull) / 12ull;
+        want = (spread > 4ull) ? spread : 4ull;
+        if (want > tiles) want = tiles;
+    }
+    const uint32_t cap = decode_wide_cta_cap(mem, DECODE_ATTN_WIDE_CTAS);
+    return (want < 1ull) ? 1u : ((want > uint64_t(cap)) ? cap : static_cast<uint32_t>(want));
+}
+
+// c_ms grid: at least one CTA per row for the RMSNorm epilogue, and about three 128-column stage
+// units per warp (28 units per row, 8 warps per CTA): M=1 -> 2, M=6 -> 7, M >= 13 -> 16 CTAs.
+static inline uint32_t routed_norm_quant_grid(const CommV5DevMem* mem, uint32_t rows) {
+    const uint32_t stage = (rows * 28u + 23u) / 24u;
+    const uint32_t want  = (stage > rows) ? stage : rows;
+    const uint32_t cap   = decode_wide_cta_cap(mem, DECODE_MS_WIDE_CTAS);
+    return (want > cap) ? cap : want;
 }
 
 void kimi_comm_v5_ar_send_bf16(
@@ -2821,9 +2850,7 @@ void kimi_comm_v5_ar_bf16_fused(
         kimi_comm_v5::host_record_err(mem, COMM_V5_ERR_INVALID_ARG);
         return;
     }
-    uint64_t tiles = (uint64_t(num_elems) + 1023ull) / 1024ull;
-    uint32_t cap   = decode_cta_cap(mem);
-    uint32_t grid  = (tiles < 1ull) ? 1u : ((tiles > uint64_t(cap)) ? cap : static_cast<uint32_t>(tiles));
+    uint32_t grid = ar_bf16_fused_grid(mem, num_elems);
     cudaError_t pre = cudaPeekAtLastError();
     kimi_comm_v5::ar_bf16_fused_kernel<false><<<grid, 256, 0, stream>>>(
         *mem, local_in, out_bf16, num_elems, slot,
@@ -2848,9 +2875,7 @@ void kimi_comm_v5_ar_bf16_fused_add_residual(
         kimi_comm_v5::host_record_err(mem, COMM_V5_ERR_INVALID_ARG);
         return;
     }
-    uint64_t tiles = (uint64_t(num_elems) + 1023ull) / 1024ull;
-    uint32_t cap   = decode_cta_cap(mem);
-    uint32_t grid  = (tiles < 1ull) ? 1u : ((tiles > uint64_t(cap)) ? cap : static_cast<uint32_t>(tiles));
+    uint32_t grid = ar_bf16_fused_grid(mem, num_elems);
     cudaError_t pre = cudaPeekAtLastError();
     kimi_comm_v5::ar_bf16_fused_kernel<true><<<grid, 256, 0, stream>>>(
         *mem, local_in, residual_inout, num_elems, slot,
@@ -2895,12 +2920,11 @@ void kimi_comm_v5_ar_f32_routed_norm_quant_fused_postwht(
 {
     if (!mem || !mem->ctl) return;
     if (!moe_partials || !norm_w || !out_q || !out_s ||
-        rows == 0u || rows > 16u || slot >= COMM_V5_DECODE_SLOTS) {
+        rows == 0u || rows > COMM_V5_MS_ROUTED_SLOT_ROWS || slot >= COMM_V5_DECODE_SLOTS) {
         kimi_comm_v5::host_record_err(mem, COMM_V5_ERR_INVALID_ARG);
         return;
     }
-    uint32_t cap  = decode_cta_cap(mem);
-    uint32_t grid = (rows > cap) ? cap : rows;
+    uint32_t grid = routed_norm_quant_grid(mem, rows);
     cudaError_t pre = cudaPeekAtLastError();
     kimi_comm_v5::ar_f32_routed_norm_quant_fused_kernel<<<grid, 256, 0, stream>>>(
         *mem, moe_partials, topk_ids, postwht_sign_mask, norm_w, out_q, out_s,
@@ -3001,7 +3025,7 @@ void kimi_comm_v5_shared_col_reduce_f32(
     cudaStream_t stream)
 {
     if (!mem || !mem->ctl) return;
-    if (!local_shared_f32 || !owner_out_f32 || rows == 0u || rows > 16u ||
+    if (!local_shared_f32 || !owner_out_f32 || rows == 0u || rows > COMM_V5_AUX_SHARED_SLOT_ROWS ||
         mem->ranks != 6u || slot >= COMM_V5_DECODE_SLOTS) {
         kimi_comm_v5::host_record_err(mem, COMM_V5_ERR_INVALID_ARG);
         return;
