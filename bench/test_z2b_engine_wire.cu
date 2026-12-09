@@ -291,6 +291,53 @@ void build_prefill_cases(std::vector<Case>& cs, const Ctx& c) {
             return kimi::launch_mxfp8_prefill_gemm(xq, xs, g.w, g.s, out, 300u, g.N, g.K, nullptr);
         }, out, size_t(300) * g.N * 2u, {}});
     }
+    // Below 256 rows launch_mxfp8_prefill_gemm and the prefill_v7 L1-direct GEMMs decode Z2B in their B producer
+    // (no MXFP8 copy): M = 115 is the median speedbench prompt, M = 20 a TP6 MoE owner-row share of it.
+    for (const Pg& g : {Pg{"MoE up_proj", moe->w_up_proj, moe->s_up_proj, moe->up_count, R},
+                        Pg{"L0 dense gate", dn->w_dense_gate, dn->s_dense_gate, kDenseRows, H},
+                        Pg{"o_proj (KDA layer)", kda->w_o, kda->s_o, H, 2048u},
+                        Pg{"KDA f_a", kda->w_fa, kda->s_fa, 128u, H},
+                        Pg{"KDA b", kda->w_b, kda->s_b, 16u, H},
+                        Pg{"MLA kv_a", mla->w_kva, mla->s_kva, 576u, H}}) {
+        for (uint32_t M : {20u, 115u}) {
+            auto* out = dalloc<__nv_bfloat16>(size_t(M) * g.N);
+            const uint8_t* xq = act_q(a, g.K);
+            const uint8_t* xs = act_s(a, g.K);
+            cs.push_back({std::string("prefill_gemm ") + g.name + " M=" + std::to_string(M), [=]() {
+                return kimi::launch_mxfp8_prefill_gemm(xq, xs, g.w, g.s, out, M, g.N, g.K, nullptr);
+            }, out, size_t(M) * g.N * 2u, {}});
+        }
+    }
+    for (uint32_t M : {1u, 115u, 200u}) {
+        auto* out = dalloc<__nv_bfloat16>(size_t(M) * 8192u);
+        cs.push_back({"prefill_v7 l1_direct_qkvg M=" + std::to_string(M), [=]() {
+            return kimi_v7::launch_dense_mxfp8_l1_direct_qkvg_v7(a.xq7, a.xs7, kda->w_qkvg, kda->s_qkvg, out,
+                                                                 out + size_t(M) * 2048u, out + size_t(M) * 4096u,
+                                                                 out + size_t(M) * 6144u, M, H, nullptr);
+        }, out, size_t(M) * 8192u * 2u, {}});
+    }
+    {
+        // Single-tensor repack (o_proj, up_proj): Z2B decoded straight into the repacked layout, then the v7 GEMM.
+        constexpr uint32_t M = 300u;
+        auto* out = dalloc<__nv_bfloat16>(size_t(M) * (H + moe->up_count));
+        uint8_t* stage = c.repack;
+        const uint32_t upn = moe->up_count;
+        cs.push_back({"prefill_v7 repack o_proj + up_proj M=300", [=]() {
+            kimi_v7::Mxfp8WeightV7 w{};
+            w.N = H;
+            w.K = 2048u;
+            w.d_w = reinterpret_cast<uint2*>(stage);
+            w.d_s = reinterpret_cast<uint16_t*>(stage + size_t(H) * 2048u);
+            bool ok = kimi_v7::launch_repack_mxfp8_v7(kda->w_o, kda->s_o, w, nullptr) &&
+                      kimi_v7::launch_dense_mxfp8_prefill_v7(a.xq2, a.xs2, w, out, M, nullptr);
+            w.N = upn;
+            w.K = R;
+            w.d_s = reinterpret_cast<uint16_t*>(stage + size_t(upn) * R);
+            ok = ok && kimi_v7::launch_repack_mxfp8_v7(moe->w_up_proj, moe->s_up_proj, w, nullptr) &&
+                 kimi_v7::launch_dense_mxfp8_prefill_v7(a.xq35, a.xs35, w, out + size_t(M) * H, M, nullptr);
+            return ok;
+        }, out, size_t(M) * (H + moe->up_count) * 2u, {}});
+    }
     {
         auto* out = dalloc<__nv_bfloat16>(size_t(256) * moe->up_count);
         cs.push_back({"prefill_v7 l1_direct up_proj M=256", [=]() {

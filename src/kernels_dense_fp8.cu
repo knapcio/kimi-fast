@@ -1234,8 +1234,9 @@ bool launch_mxfp8_prefill_gemm(
         return false;
     }
     // Opt-in --turbo (no-op when turbo is off): registered W4 weights run on the W4A8 variant of this GEMM;
-    // registered W6 weights are expanded exactly to an MXFP8 L1 copy in the stream's turbo scratch (the same
-    // materialize hook prefill_v7 uses) and then run on the MXFP8 GEMM below.
+    // registered W6 weights run on a GEMM that rebuilds the MXFP8 tiles in SMEM below 256 rows, otherwise they are
+    // expanded exactly to an MXFP8 L1 copy in the stream's turbo scratch (the same materialize hook prefill_v7
+    // uses) and then run on the MXFP8 GEMM below.
     if (TurboResolveFn resolve = turbo_hooks().resolve.load(std::memory_order_acquire); !is_v7 && resolve) {
         const uint8_t* tw = nullptr;
         const uint8_t* ts = nullptr;
@@ -1246,6 +1247,14 @@ bool launch_mxfp8_prefill_gemm(
         }
         if (kind == kTurboKeyW4) return launch_w4a8_prefill_gemm(xq, xs, tw, ts, out, M, N, K, stream);
         if (kind == kTurboKeyW6) {
+            // Below 256 rows a GEMM that rebuilds the MXFP8 tiles in its B producer (no expansion in DRAM).
+            const L1GemmTarget tt{w_tiled, ws, out, N, N};
+            if (const TurboSplit r = turbo_prefill_gemm(xq, xs, &tt, 1u, M, K, stream); r != TurboSplit::kNotTurbo) {
+                if (r == TurboSplit::kLaunched) return true;
+                std::fprintf(stderr, "[kimi_dense_fp8] launch_mxfp8_prefill_gemm W6 GEMM failed (M=%u N=%u K=%u)\n",
+                             M, N, K);
+                return false;
+            }
             uint32_t rows = N;
             if (!turbo_materialize_l1(&w_tiled, &ws, &rows, 1u, K, stream)) {
                 std::fprintf(stderr, "[kimi_dense_fp8] launch_mxfp8_prefill_gemm W6 -> MXFP8 expansion failed "
@@ -1257,7 +1266,17 @@ bool launch_mxfp8_prefill_gemm(
             return false;
         }
     }
-    // Default-mode Z2B: decode an exact MXFP8 copy into the stream's scratch first (no-op for raw weights).
+    // Default-mode Z2B: below 256 rows a GEMM that decodes the weights in its B producer; otherwise decode an exact
+    // MXFP8 copy into the stream's scratch first (both no-ops for raw weights).
+    if (!is_v7) {
+        const L1GemmTarget zt{w_tiled, ws, out, N, N};
+        if (const Z2bSplit z = z2b_prefill_gemm(xq, xs, &zt, 1u, M, K, stream); z != Z2bSplit::kNotZ2b) {
+            if (z == Z2bSplit::kLaunched) return true;
+            std::fprintf(stderr, "[kimi_dense_fp8] launch_mxfp8_prefill_gemm Z2B GEMM failed (M=%u N=%u K=%u)\n",
+                         M, N, K);
+            return false;
+        }
+    }
     if (!is_v7 && !z2b_materialize_l1(&w_tiled, &ws, &N, 1u, K, stream)) {
         std::fprintf(stderr, "[kimi_dense_fp8] launch_mxfp8_prefill_gemm Z2B decode failed (N=%u K=%u)\n", N, K);
         return false;

@@ -125,7 +125,7 @@ endif
 
 src/kernels_kda_mla.o: include/kimi_kda_tree.cuh include/kimi_kda_tree_dfs.cuh
 
-Z2B_HDRS := include/kimi_z2b_mxfp8.h include/kimi_z2b_mxfp8_cuda.h include/kimi_z2b_hooks.cuh src/z2b_boot.h src/dense_slab_plan.h
+Z2B_HDRS := include/kimi_z2b_mxfp8.h include/kimi_z2b_mxfp8_cuda.h include/kimi_z2b_hooks.cuh include/kimi_l1_gemm_fused.cuh src/z2b_boot.h src/dense_slab_plan.h
 
 src/%.o: src/%.cu sched_v7/sched_page.h src/engine_state.h src/turbo_boot.h include/kimi_turbo.cuh include/kimi_turbo_w6a8.cuh $(Z2B_HDRS) src/kimi_prefill_v7_bridge.h include/kimi_fast.h include/kimi_fast_batch.h include/kimi_ptx.cuh include/kimi_kernels.cuh include/kimi_moe_decode_wht.h include/kimi_loader.h include/kimi_comm_v5_ext.h include/kimi_pack_bridge.h dspark_tree/kimi_dspark_tree.h spec_boost_v7/kimi_spec_boost_v7.h comm_v5/kimi_comm_v5.h comm_v5/comm_ptx_v5.cuh comm_v5/comm_decode_v5.cuh comm_v5/comm_prefill_v5.cuh sched_v7/sched_v7.h nvme_cache_v8/kimi_nvme_cache.h $(wildcard prefill_v7/*.cuh) $(FLAGS_STAMP)
 	$(NVCC) $(NVCCFLAGS) -c $< -o $@

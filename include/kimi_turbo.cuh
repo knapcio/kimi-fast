@@ -193,12 +193,25 @@ using TurboSplitGemvFn = TurboSplit (*)(const uint8_t* xq, const uint8_t* xs, co
 using TurboPrefetchFn = void (*)(const void** p, uint32_t* bytes);
 using TurboLatchErrFn = void (*)(cudaError_t err);
 
+// Prefill GEMM of M rows straight from W4 / W6 keys (all of one format), rebuilding the exact MXFP8 L1 tiles in SMEM
+// (kimi_l1_gemm_fused.cuh): bit-identical with the MXFP8 GEMM on the expanded weights. kNotTurbo (nothing launched)
+// when M >= 256, a target is not a turbo key, or the targets mix W4 and W6; kFailed on a misaligned key or a failed
+// launch. Never uses the expansion scratch, so it may be graph-captured.
+using TurboPrefillGemmFn = TurboSplit (*)(const uint8_t* xq, const uint8_t* xs, const L1GemmTarget* t,
+                                          uint32_t count, uint32_t M, uint32_t K, cudaStream_t stream);
+// Expands the turbo key (w, s) of `rows` rows straight into the prefill_v7 repacked layout (d_w, d_s). 1 when
+// launched, 0 for a regular MXFP8 pointer, -1 on a misaligned key or a failed launch.
+using TurboRepackV7Fn = int (*)(const uint8_t* w, const uint8_t* s, uint32_t rows, uint32_t K, uint2* d_w,
+                                uint16_t* d_s, cudaStream_t stream);
+
 struct TurboHooks {
     std::atomic<TurboMaterializeFn> materialize{nullptr};
     std::atomic<TurboResolveFn>     resolve{nullptr};
     std::atomic<TurboSplitGemvFn>   split_gemv{nullptr};
     std::atomic<TurboPrefetchFn>    prefetch{nullptr};
     std::atomic<TurboLatchErrFn>    latch_error{nullptr};
+    std::atomic<TurboPrefillGemmFn> prefill_gemm{nullptr};
+    std::atomic<TurboRepackV7Fn>    repack_v7{nullptr};
 };
 
 inline TurboHooks& turbo_hooks() {
@@ -213,6 +226,34 @@ inline bool turbo_materialize_l1(const uint8_t** w, const uint8_t** s, const uin
     TurboMaterializeFn fn = turbo_hooks().materialize.load(std::memory_order_acquire);
     if (fn && !fn(w, s, rows, count, K, stream)) return false;
     return z2b_materialize_l1(w, s, rows, count, K, stream);
+}
+
+inline TurboSplit turbo_prefill_gemm(const uint8_t* xq, const uint8_t* xs, const L1GemmTarget* t, uint32_t count,
+                                     uint32_t M, uint32_t K, cudaStream_t stream) {
+    TurboPrefillGemmFn fn = turbo_hooks().prefill_gemm.load(std::memory_order_acquire);
+    return fn ? fn(xq, xs, t, count, M, K, stream) : TurboSplit::kNotTurbo;
+}
+
+// Prefill GEMM (M < 256) straight from compressed weights: --turbo W4 / W6 keys, else default-mode Z2B keys (the
+// two are disjoint). 1 = launched, 0 = not compressed weights (the caller's path runs unchanged), -1 = failed.
+inline int fused_prefill_gemm(const uint8_t* xq, const uint8_t* xs, const L1GemmTarget* t, uint32_t count,
+                              uint32_t M, uint32_t K, cudaStream_t stream) {
+    const TurboSplit r = turbo_prefill_gemm(xq, xs, t, count, M, K, stream);
+    if (r != TurboSplit::kNotTurbo) return (r == TurboSplit::kLaunched) ? 1 : -1;
+    const Z2bSplit z = z2b_prefill_gemm(xq, xs, t, count, M, K, stream);
+    return (z == Z2bSplit::kNotZ2b) ? 0 : ((z == Z2bSplit::kLaunched) ? 1 : -1);
+}
+
+// prefill_v7 repack straight from compressed weights (--turbo W4 / W6, else default-mode Z2B): 1 = launched,
+// 0 = regular MXFP8 pointer, -1 = failed.
+inline int fused_repack_v7(const uint8_t* w, const uint8_t* s, uint32_t rows, uint32_t K, uint2* d_w, uint16_t* d_s,
+                           cudaStream_t stream) {
+    TurboRepackV7Fn fn = turbo_hooks().repack_v7.load(std::memory_order_acquire);
+    if (fn) {
+        const int r = fn(w, s, rows, K, d_w, d_s, stream);
+        if (r != 0) return r;
+    }
+    return z2b_repack_v7(w, s, rows, K, d_w, d_s, stream);
 }
 
 // Decode L2 weight prefetch: with --turbo (or a default-mode Z2B tensor) the MXFP8 key range of a converted

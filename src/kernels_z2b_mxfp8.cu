@@ -16,6 +16,7 @@
 // shuffle + m16n8k32 MMA sequence, split-K slices (WK = 4) and SMEM reduction order, so outputs are
 // bit-identical (0 ULP) to the raw MXFP8 kernel. Format: include/kimi_z2b_mxfp8.h.
 #include "kimi_kernels.cuh"
+#include "kimi_l1_gemm_fused.cuh"
 #include "kimi_ptx.cuh"
 #include "kimi_z2b_mxfp8_cuda.h"
 
@@ -649,6 +650,195 @@ void kimi_z2b_mxfp8_decode_l1_kernel(Z2bView V, uint8_t* __restrict__ w_out, uin
     }
 }
 
+// ============================================================================
+// 3. Decode straight into the prefill_v7 repacked layout (one CTA per row tile, one warp per half-group): the
+//    bytes repack_mxfp8_v7_kernel writes from the MXFP8 source (l1f_v7_store), with no MXFP8 copy in DRAM.
+// ============================================================================
+__global__ __launch_bounds__(256)
+void kimi_z2b_mxfp8_decode_v7_kernel(Z2bView V, uint2* __restrict__ w_v7, uint16_t* __restrict__ ws_v7)
+{
+    __shared__ uint32_t sm_ring[kimi_z2b::Z2B_GPR][Z2B_RW];
+    const uint32_t warp = threadIdx.x >> 5u;
+    const uint32_t lane = threadIdx.x & 31u;
+    const uint32_t r8 = blockIdx.x;
+    const uint32_t P = V.K >> 6u, KB = V.K >> 5u;
+    const uint64_t pol = l2_evict_first_policy();
+
+    uint32_t pa, pb;
+    kimi_z2b::z2b_group_panels(P, warp, pa, pb);
+    if (pa < pb) {
+        const uint32_t grp = r8 * kimi_z2b::Z2B_GPR + warp;
+        const uint32_t* pan = V.panels + size_t(r8) * P * Z2B_PW;
+        Z2bEsc<false> es;
+        es.begin(sm_ring[warp], V.esc, __ldg(V.b + grp), __ldg(V.b + grp + 1u), lane, pol);
+        uint32_t cur = 0u;
+        for (uint32_t p = pa; p < pb; p += Z2B_KU) {
+            uint2 x[Z2B_KU];
+            uint32_t cc[Z2B_KU];
+            Z2bWords4 w[Z2B_KU];
+            z2b_load_planes(pan, p, pb, lane, pol, x, cc);
+            z2b_decode_batch<false>(es, cur, x, cc, p, pb, Z2B_NO_SKIP, 0u, V.t0, lane, pol, w);
+#pragma unroll
+            for (uint32_t u = 0; u < Z2B_KU; u++) {
+                if (p + u >= pb) break;  // warp-uniform
+                l1f_v7_store(w_v7, V.N, P, r8, p + u, make_uint4(w[u].x, w[u].y, w[u].z, w[u].w), lane);
+            }
+        }
+    }
+    for (uint32_t idx = threadIdx.x; idx < 8u * P; idx += blockDim.x) {
+        const uint32_t p = idx >> 3u, row = r8 * 8u + (idx & 7u);
+        uint32_t s0, s1;
+        if (V.scale4 != 0u) {
+            const uint32_t d = V.scale[size_t(row) * P + p];
+            const uint32_t b = V.rbase[row];
+            s0 = b + (d & 15u);  // validated <= 254
+            s1 = b + (d >> 4u);
+        } else {
+            s0 = V.scale[size_t(row) * KB + 2u * p];
+            s1 = V.scale[size_t(row) * KB + 2u * p + 1u];
+        }
+        l1f_v7_store_scale(ws_v7, V.N, P, row, p, s0 | (s1 << 8u));
+    }
+}
+
+// ============================================================================
+// 4. Z2B prefill GEMM (M < 256 in the engine): l1f_gemm_tile with a Z2B B producer.
+// ============================================================================
+constexpr uint32_t Z2B_PG_PF = 4u;  // panel records prefetched into L2 ahead of their register load
+
+struct Z2bGemmSegDev {
+    Z2bView        w;
+    __nv_bfloat16* out;
+    uint32_t       ld;
+};
+
+struct Z2bGemmPack {
+    Z2bGemmSegDev s[kZ2bGemmMaxSegs];
+    uint32_t      tile_end[kZ2bGemmMaxSegs];  // cumulative kL1fBN-column tiles
+    uint32_t      num;
+};
+
+__device__ __forceinline__ void z2b_prefetch_l2(const void* p) {
+    asm volatile("prefetch.global.L2 [%0];" ::"l"(p));
+}
+
+// B producer: one warp walks every panel of its row tile, half-group after half-group. Escapes of a panel are read
+// straight from the (L1-cached) escape words of the current half-group; every read stays inside [b[g], b[g + 1]).
+// Entering half-group h prefetches the escape words of half-group h + 1 into L2 (h = 0 also its own), and every panel
+// record is prefetched into L2 Z2B_PG_PF panels ahead of its register load.
+struct Z2bL1Prod {
+    struct Regs {
+        uint2    x;  // plane0
+        uint32_t c;  // plane1
+    };
+    struct Loc {
+        uint32_t e[3];
+        uint32_t sh;
+    };
+    const Z2bView&  V;
+    const uint32_t* pan;
+    const uint32_t* boff;   // row tile's half-group offsets
+    const uint32_t* esc;    // current half-group's first escape word
+    uint32_t        n;      // its word count
+    uint32_t        cur;    // bit offset of the next panel's escapes in it
+    uint32_t        gend;   // first panel past it
+    uint32_t        h;      // its index (0..7)
+    uint32_t        P, lane;
+    uint64_t        pol;
+    bool            live;
+
+    __device__ __forceinline__ Z2bL1Prod(const Z2bView& v, uint32_t r8, uint32_t ln)
+        : V(v), pan(nullptr), boff(nullptr), esc(nullptr), n(0u), cur(0u), gend(0u), h(0u), P(v.K >> 6u), lane(ln),
+          pol(l2_evict_first_policy()), live(r8 < (v.N >> 3u)) {
+        if (!live) return;
+        pan = V.panels + size_t(r8) * P * Z2B_PW;
+        boff = V.b + size_t(r8) * kimi_z2b::Z2B_GPR;
+        enter_group();
+        for (uint32_t p = lane / 3u; p < min(P, Z2B_PG_PF); p += 32u / 3u) {
+            if (lane < 30u) z2b_prefetch_l2(pan + size_t(p) * Z2B_PW + 32u * (lane % 3u));
+        }
+    }
+
+    // Lane l prefetches line l of escape words [b0, b1) (one 128 B line per 32 words, plus a misaligned tail).
+    __device__ __forceinline__ void prefetch_esc(uint32_t b0, uint32_t b1) const {
+        const uint32_t w = b0 + 32u * lane;
+        if (w < b1) z2b_prefetch_l2(V.esc + w);
+        if (lane == 0u && b1 > b0) z2b_prefetch_l2(V.esc + (b1 - 1u));
+    }
+
+    __device__ __forceinline__ void enter_group() {
+        uint32_t pa;
+        kimi_z2b::z2b_group_panels(P, h, pa, gend);
+        const uint32_t b0 = __ldg(boff + h), b1 = __ldg(boff + h + 1u);
+        esc = V.esc + b0;
+        n = b1 - b0;
+        cur = 0u;
+        if (h == 0u) prefetch_esc(b0, b1);
+        if (h + 1u < kimi_z2b::Z2B_GPR) prefetch_esc(b1, __ldg(boff + h + 2u));
+    }
+
+    __device__ __forceinline__ void load(uint32_t p, Regs& r) const {
+        const uint32_t* rec = pan + size_t(p) * Z2B_PW;
+        r.x = z2b_ld_v2(rec + 2u * lane, pol);
+        r.c = z2b_ld_u32(rec + kimi_z2b::Z2B_P1_WORD + lane, pol);
+        if (lane < 3u && p + Z2B_PG_PF < P) z2b_prefetch_l2(rec + size_t(Z2B_PG_PF) * Z2B_PW + 32u * lane);
+    }
+
+    __device__ __forceinline__ void locate(uint32_t p, const Regs& r, Loc& l) {
+        while (p >= gend) {  // warp-uniform; skips empty half-groups
+            h++;
+            enter_group();
+        }
+        uint32_t tot;
+        const uint32_t pre = z2b_warp_excl_count(kimi_z2b::z2b_esc_count(r.c), (1u << lane) - 1u, tot);
+        const uint32_t pos = cur + 4u * pre;
+        cur += 4u * tot;
+        const uint32_t q = pos >> 5u;
+        l.sh = pos & 31u;
+#pragma unroll
+        for (uint32_t j = 0; j < 3u; j++) l.e[j] = (q + j < n) ? __ldg(esc + q + j) : 0u;
+    }
+
+    __device__ __forceinline__ uint4 decode(const Regs& r, const Loc& l) const {
+        const Z2bWords4 w = kimi_z2b::z2b_lane_decode(r.x.x, r.x.y, r.c, kimi_z2b::z2b_funnel_r(l.e[0], l.e[1], l.sh),
+                                                      kimi_z2b::z2b_funnel_r(l.e[1], l.e[2], l.sh), V.t0);
+        return make_uint4(w.x, w.y, w.z, w.w);
+    }
+
+    __device__ __forceinline__ uint32_t sinit(uint32_t row) const {
+        return (V.scale4 != 0u) ? uint32_t(V.rbase[row]) : 0u;
+    }
+
+    __device__ __forceinline__ uint32_t spair(uint32_t row, uint32_t p, uint32_t base) const {
+        if (V.scale4 != 0u) {
+            const uint32_t d = __ldg(V.scale + size_t(row) * P + p);
+            return (base + (d & 15u)) | ((base + (d >> 4u)) << 8u);  // validated <= 254
+        }
+        return uint32_t(__ldg(reinterpret_cast<const uint16_t*>(V.scale + size_t(row) * (V.K >> 5u) + 2u * p)));
+    }
+};
+
+__global__ __launch_bounds__(256, 2)
+void kimi_z2b_mxfp8_prefill_gemm_kernel(const uint8_t* __restrict__ xq, const uint8_t* __restrict__ xs,
+                                        const Z2bGemmPack pk, uint32_t M, uint32_t K, uint32_t grid_m)
+{
+    const uint32_t tm = blockIdx.x % grid_m;
+    const uint32_t tg = blockIdx.x / grid_m;
+    uint32_t seg = 0u, tbase = 0u;
+#pragma unroll
+    for (uint32_t s = 0u; s < kZ2bGemmMaxSegs; s++) {
+        if (s < pk.num && tg >= pk.tile_end[s]) {
+            seg = s + 1u;
+            tbase = pk.tile_end[s];
+        }
+    }
+    if (seg >= pk.num) return;
+    const Z2bView& V = pk.s[seg].w;
+    const uint32_t n_cta = (tg - tbase) * kL1fBN;
+    Z2bL1Prod pr(V, (n_cta >> 3u) + (threadIdx.x >> 5u), threadIdx.x & 31u);
+    l1f_gemm_tile(pr, xq, xs, pk.s[seg].out, pk.s[seg].ld, V.N, M, K, tm * kL1fBM, n_cta);
+}
+
 namespace {
 
 template <int WN, int KS, bool REG, int OCC>
@@ -834,6 +1024,43 @@ bool launch_z2b_mxfp8_decode_l1(const Z2bView& w, uint8_t* w_l1_out, uint8_t* sc
         return false;
     }
     kimi_z2b_mxfp8_decode_l1_kernel<<<w.N >> 3u, 256, 0, stream>>>(w, w_l1_out, scales_out);
+    return true;
+}
+
+bool launch_z2b_mxfp8_decode_v7(const Z2bView& w, uint2* w_v7, uint16_t* ws_v7, cudaStream_t stream) {
+    if (!z2b_view_ok(w) || !w_v7 || !ws_v7 || z2b_mis(w_v7, 15u) || z2b_mis(ws_v7, 15u)) {
+        std::fprintf(stderr, "[kimi_z2b_mxfp8] invalid decode_v7 args\n");
+        return false;
+    }
+    kimi_z2b_mxfp8_decode_v7_kernel<<<w.N >> 3u, 256, 0, stream>>>(w, w_v7, ws_v7);
+    return true;
+}
+
+bool launch_z2b_mxfp8_prefill_gemm(const uint8_t* xq, const uint8_t* xs, const Z2bGemmSeg* segs, uint32_t num_segs,
+                                   uint32_t M, uint32_t K, cudaStream_t stream) {
+    if (!xq || !xs || !segs || num_segs == 0u || num_segs > kZ2bGemmMaxSegs || M == 0u || z2b_mis(xq, 15u) ||
+        z2b_mis(xs, 1u) || (K & 63u) != 0u) {
+        std::fprintf(stderr, "[kimi_z2b_mxfp8] invalid prefill GEMM args (M=%u K=%u segs=%u)\n", M, K, num_segs);
+        return false;
+    }
+    Z2bGemmPack pk{};
+    pk.num = num_segs;
+    uint64_t tiles = 0u;
+    for (uint32_t i = 0u; i < num_segs; i++) {
+        const Z2bGemmSeg& s = segs[i];
+        if (!z2b_view_ok(s.w) || s.w.K != K || !s.out || z2b_mis(s.out, 3u) || s.ld < s.w.N || (s.ld & 1u) != 0u) {
+            std::fprintf(stderr, "[kimi_z2b_mxfp8] invalid prefill GEMM segment %u (N=%u K=%u ld=%u)\n", i, s.w.N,
+                         s.w.K, s.ld);
+            return false;
+        }
+        pk.s[i] = Z2bGemmSegDev{s.w, s.out, s.ld};
+        tiles += (s.w.N + kL1fBN - 1u) / kL1fBN;
+        pk.tile_end[i] = uint32_t(tiles);
+    }
+    const uint64_t grid_m = (uint64_t(M) + kL1fBM - 1u) / kL1fBM;
+    if (tiles * grid_m > 0x7FFFFFFFull) return false;
+    kimi_z2b_mxfp8_prefill_gemm_kernel<<<uint32_t(tiles * grid_m), 256, 0, stream>>>(xq, xs, pk, M, K,
+                                                                                      uint32_t(grid_m));
     return true;
 }
 

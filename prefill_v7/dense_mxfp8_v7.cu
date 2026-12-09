@@ -1109,7 +1109,9 @@ bool launch_repack_mxfp8_v7(
 {
     if (!w_l1 || !ws_rm || !dst.d_w || !dst.d_s || (dst.N & 7u) != 0u || (dst.K & 63u) != 0u)
         return false;
-    // Opt-in --turbo: W4 weight keys are expanded to an exact MXFP8 L1 copy first (no-op otherwise).
+    // Compressed weights (--turbo W4 / W6, default-mode Z2B): rebuilt straight into the repacked layout.
+    if (const int z = kimi::fused_repack_v7(w_l1, ws_rm, dst.N, dst.K, dst.d_w, dst.d_s, stream); z != 0) return z > 0;
+    // Remaining turbo keys are expanded to an exact MXFP8 L1 copy first (no-op otherwise).
     if (!kimi::turbo_materialize_l1(&w_l1, &ws_rm, &dst.N, 1u, dst.K, stream)) return false;
     uint32_t P = dst.K >> 6u;
     dim3 grid((P + 7u) >> 3u, (dst.N + 127u) >> 7u);
@@ -1193,7 +1195,10 @@ bool launch_dense_mxfp8_l1_direct_v7(
         return false;
     }
 
-    // Opt-in --turbo: W4 weight keys are expanded to an exact MXFP8 L1 copy first (no-op otherwise).
+    // Compressed weights (--turbo W4 / W6, default-mode Z2B), M < 256: a GEMM that rebuilds them in its B producer.
+    const kimi::L1GemmTarget zt{w_l1, ws_rm, out, N, N};
+    if (const int z = kimi::fused_prefill_gemm(xq, xs, &zt, 1u, M, K, stream); z != 0) return z > 0;
+    // Remaining turbo keys are expanded to an exact MXFP8 L1 copy first (no-op otherwise).
     if (!kimi::turbo_materialize_l1(&w_l1, &ws_rm, &N, 1u, K, stream)) return false;
 
     QkvgSplitPtrs dummy{};
@@ -1238,7 +1243,16 @@ bool launch_dense_mxfp8_l1_direct_qkvg_v7(
         ((reinterpret_cast<uintptr_t>(g_out) & 3u) != 0u)) {
         return false;
     }
-    // Opt-in --turbo: W4 weight keys are expanded to an exact MXFP8 L1 copy first (no-op otherwise).
+    // Compressed weights (--turbo W4 / W6, default-mode Z2B), M < 256: one fused launch over the q, k, v, g blocks.
+    {
+        const size_t ws_blk = 2048ull * K, ss_blk = (2048ull * K) >> 5u;
+        const kimi::L1GemmTarget zt[4] = {{w_qkvg, s_qkvg, q_out, 2048u, 2048u},
+                                           {w_qkvg + ws_blk, s_qkvg + ss_blk, k_out, 2048u, 2048u},
+                                           {w_qkvg + 2u * ws_blk, s_qkvg + 2u * ss_blk, v_out, 2048u, 2048u},
+                                           {w_qkvg + 3u * ws_blk, s_qkvg + 3u * ss_blk, g_out, 2048u, 2048u}};
+        if (const int z = kimi::fused_prefill_gemm(xq, xs, zt, 4u, M, K, stream); z != 0) return z > 0;
+    }
+    // Remaining turbo keys are expanded to an exact MXFP8 L1 copy first (no-op otherwise).
     const uint32_t qkvg_rows = 8192u;
     if (!kimi::turbo_materialize_l1(&w_qkvg, &s_qkvg, &qkvg_rows, 1u, K, stream)) return false;
 
@@ -1910,8 +1924,28 @@ bool launch_repack_mxfp8_multi_v7(
         params.n128_end[s] = static_cast<uint32_t>(total_n128);
     }
     if (total_n128 == 0ull) return false;
-    // Opt-in --turbo: W4 weight keys are expanded to exact MXFP8 L1 copies first (no-op otherwise).
-    if (!kimi::turbo_materialize_l1(params.w_l1, params.ws_rm, params.N, num_segs, K, stream)) return false;
+    // Compressed segments (--turbo W4 / W6, default-mode Z2B) are rebuilt straight into their repacked layout; the
+    // rest are repacked below.
+    uint32_t keep = 0u;
+    total_n128 = 0ull;
+    for (uint32_t s = 0u; s < num_segs; s++) {
+        const int z = kimi::fused_repack_v7(segs[s].w_l1, segs[s].ws_rm, segs[s].N, K, segs[s].d_w, segs[s].d_s,
+                                            stream);
+        if (z < 0) return false;
+        if (z > 0) continue;
+        params.w_l1[keep]  = segs[s].w_l1;
+        params.ws_rm[keep] = segs[s].ws_rm;
+        params.d_w[keep]   = segs[s].d_w;
+        params.d_s[keep]   = segs[s].d_s;
+        params.N[keep]     = segs[s].N;
+        total_n128 += (uint64_t(segs[s].N) + 127ull) >> 7u;
+        params.n128_end[keep] = static_cast<uint32_t>(total_n128);
+        keep++;
+    }
+    params.num_segs = keep;
+    if (keep == 0u) return true;
+    // Remaining turbo keys are expanded to exact MXFP8 L1 copies first (no-op otherwise).
+    if (!kimi::turbo_materialize_l1(params.w_l1, params.ws_rm, params.N, keep, K, stream)) return false;
     uint64_t P      = uint64_t(K) >> 6u;
     uint64_t grid_x = (P + 7ull) >> 3u;
     if (grid_x == 0ull || grid_x > 0x7FFFFFFFull) return false;

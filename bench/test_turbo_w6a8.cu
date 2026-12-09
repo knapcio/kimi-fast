@@ -41,6 +41,7 @@
 #include "kimi_loader.h"
 #include "kimi_turbo.cuh"
 #include "kimi_turbo_w6a8.cuh"
+#include "dense_mxfp8_v7.cuh"
 #include "../src/turbo_boot.h"
 
 using namespace kimi;
@@ -911,6 +912,70 @@ void registry_mixed(const DevMat& d, const Acts& a, __nv_bfloat16* const* y, cud
     }
 }
 
+// Prefill consumers that rebuild W6 / W4 tiles on chip (no expansion in DRAM): the prefill_v7 L1-direct GEMM below
+// 256 rows (fused, graph-capturable) and the prefill_v7 repack (single and multi-segment) on W6 / W4 keys must equal
+// the same launches on unregistered MXFP8 copies of the expanded weights, byte for byte.
+void registry_fused_prefill(const DevMat& d, const Acts& a, __nv_bfloat16* const (&y)[6], cudaStream_t st) {
+    const uint32_t N = d.N, K = d.K;
+    const size_t nk = size_t(N) * K;
+    uint8_t* w4c = nullptr;  // d.w4e is the W4 key: its unregistered copy is the expanded-W4 reference
+    CK(cudaMalloc(&w4c, nk));
+    CK(cudaMemcpy(w4c, d.w4e, nk, cudaMemcpyDeviceToDevice));
+    bool l1 = true;
+    for (uint32_t M : {48u, 64u}) {
+        const size_t n = size_t(M) * N;
+        const bool ok = kimi_v7::launch_dense_mxfp8_l1_direct_v7(a.xq, a.xs, d.w8, d.s8, y[0], M, N, K, st) &&
+                        kimi_v7::launch_dense_mxfp8_l1_direct_v7(a.xq, a.xs, d.w6e, d.s6, y[1], M, N, K, st) &&
+                        kimi_v7::launch_dense_mxfp8_l1_direct_v7(a.xq, a.xs, d.w4e, d.s4, y[2], M, N, K, st) &&
+                        kimi_v7::launch_dense_mxfp8_l1_direct_v7(a.xq, a.xs, w4c, d.s4, y[3], M, N, K, st);
+        CK(cudaStreamSynchronize(st));
+        l1 = l1 && ok && dl_bf16(y[0], n) == dl_bf16(y[1], n) && dl_bf16(y[2], n) == dl_bf16(y[3], n);
+    }
+    check(l1, "prefill_v7 L1-direct M=48/64 on W6 / W4 keys == MXFP8 on the expanded copies (fused, 0-ULP)", "");
+
+    bool cap = false;
+    if (cudaStreamBeginCapture(st, cudaStreamCaptureModeRelaxed) == cudaSuccess) {
+        const bool ok = kimi_v7::launch_dense_mxfp8_l1_direct_v7(a.xq, a.xs, d.w8, d.s8, y[4], 64u, N, K, st);
+        cudaGraph_t g = nullptr;
+        cudaGraphExec_t ge = nullptr;
+        cap = cudaStreamEndCapture(st, &g) == cudaSuccess && g && ok &&
+              cudaGraphInstantiate(&ge, g, 0) == cudaSuccess && cudaGraphLaunch(ge, st) == cudaSuccess &&
+              cudaStreamSynchronize(st) == cudaSuccess;
+        if (ge) cudaGraphExecDestroy(ge);
+        if (g) cudaGraphDestroy(g);
+    }
+    (void)cudaGetLastError();
+    check(cap && dl_bf16(y[4], size_t(64) * N) == dl_bf16(y[1], size_t(64) * N),
+          "fused W6 prefill GEMM records into a CUDA graph and replays bit-identically", "");
+
+    kimi_v7::Mxfp8WeightV7 r[4];
+    for (auto& w : r) CK(w.alloc(N, K) ? cudaSuccess : cudaErrorMemoryAllocation);
+    const auto same = [&](const kimi_v7::Mxfp8WeightV7& x, const kimi_v7::Mxfp8WeightV7& z) {
+        return dev_download(reinterpret_cast<const uint8_t*>(x.d_w), nk) ==
+                   dev_download(reinterpret_cast<const uint8_t*>(z.d_w), nk) &&
+               dev_download(reinterpret_cast<const uint8_t*>(x.d_s), nk / 32u) ==
+                   dev_download(reinterpret_cast<const uint8_t*>(z.d_s), nk / 32u);
+    };
+    bool rp = kimi_v7::launch_repack_mxfp8_v7(d.w8, d.s8, r[0], st) &&
+              kimi_v7::launch_repack_mxfp8_v7(d.w6e, d.s6, r[1], st) &&
+              kimi_v7::launch_repack_mxfp8_v7(d.w4e, d.s4, r[2], st) &&
+              kimi_v7::launch_repack_mxfp8_v7(w4c, d.s4, r[3], st);
+    CK(cudaStreamSynchronize(st));
+    rp = rp && same(r[0], r[1]) && same(r[2], r[3]);
+    check(rp, "prefill_v7 repack of W6 / W4 keys == repack of the expanded copies (byte-exact)", "");
+
+    for (auto& w : r) CK(cudaMemsetAsync(w.d_w, 0xA5, nk, st));
+    kimi_v7::Mxfp8RepackSeg key[2] = {{d.w8, d.s8, r[0].d_w, r[0].d_s, N}, {d.w4e, d.s4, r[2].d_w, r[2].d_s, N}};
+    kimi_v7::Mxfp8RepackSeg ref[2] = {{d.w6e, d.s6, r[1].d_w, r[1].d_s, N}, {w4c, d.s4, r[3].d_w, r[3].d_s, N}};
+    bool mp = kimi_v7::launch_repack_mxfp8_multi_v7(key, 2u, K, st) &&
+              kimi_v7::launch_repack_mxfp8_multi_v7(ref, 2u, K, st);
+    CK(cudaStreamSynchronize(st));
+    mp = mp && same(r[0], r[1]) && same(r[2], r[3]);
+    check(mp, "prefill_v7 multi-segment repack of W6 + W4 keys == the expanded copies (byte-exact)", "");
+    for (auto& w : r) w.free();
+    cudaFree(w4c);
+}
+
 // --turbo registry on W6 keys: decode GEMV split, prefill GEMM expansion, materialize hook, L2 prefetch, error
 // latching. The MXFP8 buffers act as keys exactly as LoadedLayer pointers do in the engine; d.w4e stands in as the
 // key of the W4 tensor.
@@ -935,6 +1000,7 @@ void registry_dispatch(const Mat& m, const DevMat& d, cudaStream_t st) {
                   k4 == kTurboKeyW4 && uw == d.w4 && us == d.s4,
               "turbo_resolve returns the format and row-offset tiles", "");
         registry_mixed(d, a, y, st);
+        registry_fused_prefill(d, a, y, st);
 
         const bool g6 = launched(launch_mxfp8_prefill_gemm(a.xq, a.xs, d.w8, d.s8, y[0], 64u, N, K, st),
                                  "prefill GEMM on a W6 key") &&

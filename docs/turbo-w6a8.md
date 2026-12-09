@@ -77,7 +77,9 @@ old default, 1.23x). Known gap: `o_proj` M=64 (0.91x).
   prefill_v7 materialize hook and the L2 prefetch retargeting dispatch per entry, so mixed W4 + W6 + MXFP8 segments in
   one launch work (decode, batch, wide `B = 17..64` verify, prefill head). Every W4/W6 launch is checked and a failure
   is latched (`attn_res_take_launch_error`), which fails the step or graph capture.
-* Prefill on W6 keys: exact W6 -> MXFP8 expansion into the per-stream scratch, then the MXFP8 GEMM.
+* Prefill on W6 keys: below 256 rows a GEMM that expands the W6 tiles into its SMEM B tiles; prefill_v7 repacks
+  expand straight into the repacked layout (`include/kimi_l1_gemm_fused.cuh`, also for W4 keys there). Both are
+  bit-identical to the MXFP8 GEMM on the expanded weights. Other consumers expand into the per-stream scratch first.
 * `lm_head` (profiles 1, 2): converted to W6 and registered; its MXFP8 copy is kept (vocab section shared with the
   embedding, DSpark draft head packed from it).
 * Startup digest `sched_ready` bits 22..23 and the NVMe fingerprint carry the profile when `--turbo` is on (0 without).

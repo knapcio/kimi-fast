@@ -2,11 +2,13 @@
 //
 //   * Boot quantizer: MXFP8 L1 tiles -> MXFP4 W4 tiles (E2M1 + UE8M0 / 32, see include/kimi_turbo.cuh).
 //   * Decode GEMV (M = 1..16): mma.sync m16n8k32 kind::mxf8f6f4 with E4M3 activations x E2M1 weights.
-//   * Exact W4 -> MXFP8 L1 expansion into a per-stream scratch for prefill kernels that read L1 tiles.
+//   * Exact W4 -> MXFP8 L1 expansion into a per-stream scratch for prefill kernels that read L1 tiles; below 256
+//     rows a prefill GEMM and the prefill_v7 repack rebuild W4 / W6 tiles on chip instead (no expansion in DRAM).
 //   * Pointer registry: converted tensors keep their original MXFP8 pointers as lookup keys, so every
 //     existing call site keeps passing LoadedLayer pointers and the launchers pick the W4 or W6 data
 //     (W6 kernels: src/kernels_turbo_w6a8.cu). The hooks below dispatch on each entry's format.
 #include "kimi_kernels.cuh"
+#include "kimi_l1_gemm_fused.cuh"
 #include "kimi_ptx.cuh"
 #include "kimi_turbo.cuh"
 #include "kimi_turbo_w6a8.cuh"
@@ -90,6 +92,157 @@ void turbo_expand_w4_to_l1_kernel(const uint8_t* __restrict__ w4, uint8_t* __res
     out.z = e2m1x4_to_e4m3x4(wb);
     out.w = e2m1x4_to_e4m3x4(wb >> 4u);
     *reinterpret_cast<uint4*>(w8 + tile * 512ull + g * 64u + seg * 16u) = out;
+}
+
+// ============================================================================
+// 2b. Prefill consumers that rebuild the MXFP8 L1 tiles on chip (kimi_l1_gemm_fused.cuh): a W4 / W6 B producer for
+//     the fused prefill GEMM (M < 256) and a W4 / W6 -> prefill_v7 repacked-layout expansion. Each lane rebuilds the
+//     16 bytes turbo_expand_w{4,6}_to_l1_kernel writes for (row g, L1 bytes 16 seg .. 16 seg + 15), so both match the
+//     expand-then-MXFP8 paths byte for byte.
+// ============================================================================
+constexpr uint32_t kTurboPgPf = 4u;  // tiles prefetched into L2 ahead of their register load
+
+__device__ __forceinline__ void turbo_prefetch_l2(const void* p) {
+    asm volatile("prefetch.global.L2 [%0];" ::"l"(p));
+}
+
+template <bool W6>
+struct TurboL1Prod {
+    static constexpr uint32_t kTile = W6 ? kW6TileBytes : 256u;
+    struct Regs {
+        uint32_t a, b;    // low-plane words of t0 and t0 | 2 (W4: the E2M1 words)
+        uint32_t ha, hb;  // W6 high-plane words
+    };
+    struct Loc {};
+    const uint8_t* tiles;  // this row tile's first tile
+    const uint8_t* ts;     // scales [N][K/32]
+    uint32_t       KB, lane, blk, olo0, olo1, ohi0, ohi1;
+    uint64_t       pol;
+    bool           live;
+
+    __device__ __forceinline__ TurboL1Prod(const uint8_t* tw, const uint8_t* s, uint32_t N, uint32_t K, uint32_t r8,
+                                           uint32_t ln)
+        : tiles(tw + size_t(r8) * (K >> 6u) * kTile), ts(s), KB(K >> 5u), lane(ln), pol(l2_evict_first_policy()),
+          live(r8 < (N >> 3u)) {
+        const uint32_t g = lane >> 2u, seg = lane & 3u, t0 = seg & 1u;
+        blk = seg >> 1u;
+        olo0 = g * 32u + t0 * 8u + blk * 4u;
+        olo1 = g * 32u + (t0 | 2u) * 8u + blk * 4u;
+        ohi0 = kW6HiOffset + g * 16u + t0 * 4u;
+        ohi1 = kW6HiOffset + g * 16u + (t0 | 2u) * 4u;
+        if (live && lane < kTile / 128u * kTurboPgPf) {
+            turbo_prefetch_l2(tiles + size_t(lane / (kTile / 128u)) * kTile + 128u * (lane % (kTile / 128u)));
+        }
+    }
+
+    __device__ __forceinline__ uint32_t ld(const uint8_t* p) const {
+        uint32_t v;
+        asm volatile("ld.global.L1::no_allocate.L2::cache_hint.u32 %0, [%1], %2;" : "=r"(v) : "l"(p), "l"(pol));
+        return v;
+    }
+
+    __device__ __forceinline__ void load(uint32_t p, Regs& r) const {
+        const uint8_t* tile = tiles + size_t(p) * kTile;
+        r.a = ld(tile + olo0);
+        r.b = ld(tile + olo1);
+        if (W6) {
+            r.ha = ld(tile + ohi0);
+            r.hb = ld(tile + ohi1);
+        }
+        if (lane < kTile / 128u) turbo_prefetch_l2(tile + size_t(kTurboPgPf) * kTile + 128u * lane);
+    }
+
+    __device__ __forceinline__ void locate(uint32_t, const Regs&, Loc&) const {}
+
+    __device__ __forceinline__ uint4 decode(const Regs& r, const Loc&) const {
+        if constexpr (!W6) {
+            return make_uint4(e2m1x4_to_e4m3x4(r.a), e2m1x4_to_e4m3x4(r.a >> 4u), e2m1x4_to_e4m3x4(r.b),
+                              e2m1x4_to_e4m3x4(r.b >> 4u));
+        } else {
+            // Byte i (K index 16 seg + i) = E2M3 code of turbo_w6_tile_code: low nibble h of byte (i & 3) of the low
+            // word, high 2 bits at 2 (2 blk + h) of the same byte of the high word; i < 8 -> t0 words, else t0 | 2.
+            uint32_t w[4];
+#pragma unroll
+            for (uint32_t q = 0u; q < 4u; q++) {
+                uint32_t word = 0u;
+#pragma unroll
+                for (uint32_t b = 0u; b < 4u; b++) {
+                    const uint32_t i = 4u * q + b;
+                    const uint32_t j = i & 7u, byte = j & 3u, h = j >> 2u;
+                    const uint32_t lo = ((i < 8u ? r.a : r.b) >> (8u * byte + 4u * h)) & 15u;
+                    const uint32_t hi = ((i < 8u ? r.ha : r.hb) >> (8u * byte + 2u * (2u * blk + h))) & 3u;
+                    word |= uint32_t(turbo_e2m3_to_e4m3(lo | (hi << 4u))) << (8u * b);
+                }
+                w[q] = word;
+            }
+            return make_uint4(w[0], w[1], w[2], w[3]);
+        }
+    }
+
+    __device__ __forceinline__ uint32_t sinit(uint32_t) const { return 0u; }
+
+    __device__ __forceinline__ uint32_t spair(uint32_t row, uint32_t p, uint32_t) const {
+        const uint8_t* s = ts + size_t(row) * KB + 2u * p;
+        return uint32_t(__ldg(s)) | (uint32_t(__ldg(s + 1u)) << 8u);
+    }
+};
+
+constexpr uint32_t kTurboGemmMaxSegs = 4u;
+
+struct TurboGemmSegDev {
+    const uint8_t* tw;
+    const uint8_t* ts;
+    __nv_bfloat16* out;
+    uint32_t       N, ld;
+};
+
+struct TurboGemmPack {
+    TurboGemmSegDev s[kTurboGemmMaxSegs];
+    uint32_t        tile_end[kTurboGemmMaxSegs];  // cumulative kL1fBN-column tiles
+    uint32_t        num;
+};
+
+template <bool W6>
+__global__ __launch_bounds__(256, 2)
+void turbo_prefill_gemm_kernel(const uint8_t* __restrict__ xq, const uint8_t* __restrict__ xs,
+                               const TurboGemmPack pk, uint32_t M, uint32_t K, uint32_t grid_m)
+{
+    const uint32_t tm = blockIdx.x % grid_m;
+    const uint32_t tg = blockIdx.x / grid_m;
+    uint32_t seg = 0u, tbase = 0u;
+#pragma unroll
+    for (uint32_t s = 0u; s < kTurboGemmMaxSegs; s++) {
+        if (s < pk.num && tg >= pk.tile_end[s]) {
+            seg = s + 1u;
+            tbase = pk.tile_end[s];
+        }
+    }
+    if (seg >= pk.num) return;
+    const TurboGemmSegDev& S = pk.s[seg];
+    const uint32_t n_cta = (tg - tbase) * kL1fBN;
+    TurboL1Prod<W6> pr(S.tw, S.ts, S.N, K, (n_cta >> 3u) + (threadIdx.x >> 5u), threadIdx.x & 31u);
+    l1f_gemm_tile(pr, xq, xs, S.out, S.ld, S.N, M, K, tm * kL1fBM, n_cta);
+}
+
+// One CTA per row tile; warps take panels warp, warp + 8, ...
+template <bool W6>
+__global__ __launch_bounds__(256)
+void turbo_expand_v7_kernel(const uint8_t* __restrict__ tw, const uint8_t* __restrict__ ts, uint32_t N, uint32_t K,
+                            uint2* __restrict__ w_v7, uint16_t* __restrict__ ws_v7)
+{
+    const uint32_t r8 = blockIdx.x, warp = threadIdx.x >> 5u, lane = threadIdx.x & 31u;
+    const uint32_t P = K >> 6u, KB = K >> 5u;
+    const TurboL1Prod<W6> pr(tw, ts, N, K, r8, lane);
+    for (uint32_t p = warp; p < P; p += 8u) {
+        typename TurboL1Prod<W6>::Regs r{};
+        pr.load(p, r);
+        l1f_v7_store(w_v7, N, P, r8, p, pr.decode(r, {}), lane);
+    }
+    for (uint32_t idx = threadIdx.x; idx < 8u * P; idx += blockDim.x) {
+        const uint32_t p = idx >> 3u, row = r8 * 8u + (idx & 7u);
+        const uint8_t* s = ts + size_t(row) * KB + 2u * p;
+        l1f_v7_store_scale(ws_v7, N, P, row, p, uint32_t(s[0]) | (uint32_t(s[1]) << 8u));
+    }
 }
 
 // ============================================================================
@@ -583,6 +736,76 @@ TurboSplit turbo_split_gemv_multi(const uint8_t* xq, const uint8_t* xs, const Fp
     return TurboSplit::kLaunched;
 }
 
+// Fused prefill GEMM below kFusedGemmMaxM rows on W4 / W6 keys (all of one format): the tiles are read once and
+// rebuilt into SMEM. At 256 rows and above the prefill paths repack (turbo_repack_v7_impl) or expand into the scratch.
+constexpr uint32_t kFusedGemmMaxM = 256u;
+
+TurboSplit turbo_prefill_gemm_impl(const uint8_t* xq, const uint8_t* xs, const L1GemmTarget* t, uint32_t count,
+                                   uint32_t M, uint32_t K, cudaStream_t stream) {
+    if (M == 0u || M >= kFusedGemmMaxM || count == 0u || count > kTurboGemmMaxSegs || !t) return TurboSplit::kNotTurbo;
+    TurboGemmPack pk{};
+    int fmt = 0;
+    uint64_t tiles = 0u;
+    {
+        Registry& reg = registry();
+        std::shared_lock<std::shared_mutex> lk(reg.mu);
+        if (reg.entries.empty()) return TurboSplit::kNotTurbo;
+        for (uint32_t i = 0u; i < count; i++) {
+            const uint8_t* tw = nullptr;
+            const uint8_t* ts = nullptr;
+            const int kind = resolve_locked(reg, t[i].w, t[i].s, t[i].rows, K, &tw, &ts);
+            if (kind == 0 || (fmt != 0 && kind != fmt)) return TurboSplit::kNotTurbo;  // MXFP8 / mixed: caller's path
+            if (kind < 0) {
+                std::fprintf(stderr, "[turbo] prefill GEMM: misaligned turbo key w=%p rows=%u K=%u\n",
+                             static_cast<const void*>(t[i].w), t[i].rows, K);
+                return TurboSplit::kFailed;
+            }
+            fmt = kind;
+            pk.s[i] = TurboGemmSegDev{tw, ts, t[i].out, t[i].rows, t[i].ld};
+            tiles += (t[i].rows + kL1fBN - 1u) / kL1fBN;
+            pk.tile_end[i] = uint32_t(tiles);
+        }
+    }
+    pk.num = count;
+    const auto mis = [](const void* p, uintptr_t m) { return (reinterpret_cast<uintptr_t>(p) & m) != 0u; };
+    bool ok = xq && xs && !mis(xq, 15u) && !mis(xs, 1u) && (K & 63u) == 0u;
+    for (uint32_t i = 0u; i < count; i++) {
+        ok = ok && pk.s[i].out && !mis(pk.s[i].out, 3u) && pk.s[i].ld >= pk.s[i].N && (pk.s[i].ld & 1u) == 0u &&
+             !mis(pk.s[i].tw, 3u);
+    }
+    const uint64_t grid_m = (uint64_t(M) + kL1fBM - 1u) / kL1fBM;
+    if (!ok || tiles * grid_m > 0x7FFFFFFFull) {
+        std::fprintf(stderr, "[turbo] prefill GEMM: invalid arguments (M=%u K=%u segs=%u)\n", M, K, count);
+        return TurboSplit::kFailed;
+    }
+    const dim3 grid(uint32_t(tiles * grid_m));
+    const uint32_t gm = uint32_t(grid_m);
+    if (fmt == kTurboKeyW6) turbo_prefill_gemm_kernel<true><<<grid, 256, 0, stream>>>(xq, xs, pk, M, K, gm);
+    else                    turbo_prefill_gemm_kernel<false><<<grid, 256, 0, stream>>>(xq, xs, pk, M, K, gm);
+    return (cudaPeekAtLastError() == cudaSuccess) ? TurboSplit::kLaunched : TurboSplit::kFailed;
+}
+
+int turbo_repack_v7_impl(const uint8_t* w, const uint8_t* s, uint32_t rows, uint32_t K, uint2* d_w, uint16_t* d_s,
+                         cudaStream_t stream) {
+    const uint8_t* tw = nullptr;
+    const uint8_t* ts = nullptr;
+    int kind;
+    {
+        Registry& reg = registry();
+        std::shared_lock<std::shared_mutex> lk(reg.mu);
+        kind = resolve_locked(reg, w, s, rows, K, &tw, &ts);
+    }
+    if (kind == 0) return 0;
+    if (kind < 0 || !d_w || !d_s || (reinterpret_cast<uintptr_t>(tw) & 3u) != 0u) {
+        std::fprintf(stderr, "[turbo] repack: misaligned turbo key w=%p rows=%u K=%u\n", static_cast<const void*>(w),
+                     rows, K);
+        return -1;
+    }
+    if (kind == kTurboKeyW6) turbo_expand_v7_kernel<true><<<rows >> 3u, 256, 0, stream>>>(tw, ts, rows, K, d_w, d_s);
+    else                     turbo_expand_v7_kernel<false><<<rows >> 3u, 256, 0, stream>>>(tw, ts, rows, K, d_w, d_s);
+    return (cudaPeekAtLastError() == cudaSuccess) ? 1 : -1;
+}
+
 void install_hooks() {
     TurboHooks& h = turbo_hooks();
     h.latch_error.store(&latch_launch_error, std::memory_order_release);
@@ -590,10 +813,14 @@ void install_hooks() {
     h.resolve.store(&turbo_resolve, std::memory_order_release);
     h.split_gemv.store(&turbo_split_gemv_multi, std::memory_order_release);
     h.prefetch.store(&turbo_prefetch_impl, std::memory_order_release);
+    h.prefill_gemm.store(&turbo_prefill_gemm_impl, std::memory_order_release);
+    h.repack_v7.store(&turbo_repack_v7_impl, std::memory_order_release);
 }
 
 void clear_hooks() {
     TurboHooks& h = turbo_hooks();
+    h.repack_v7.store(nullptr, std::memory_order_release);
+    h.prefill_gemm.store(nullptr, std::memory_order_release);
     h.prefetch.store(nullptr, std::memory_order_release);
     h.split_gemv.store(nullptr, std::memory_order_release);
     h.resolve.store(nullptr, std::memory_order_release);

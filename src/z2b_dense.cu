@@ -5,8 +5,10 @@
 //   * Decode GEMV hook: Z2B segments run on launch_z2b_mxfp8_gemv_multi (0 ULP vs the MXFP8 kernel), the
 //     remaining segments on the MXFP8 kernel. Explicit 17..64 rows (wide verification) use the multi-tile Z2B
 //     kernel, which decodes every weight fragment once for all row tiles.
-//   * Materialize hook: prefill / wide-GEMM consumers of L1 tiles get an exact MXFP8 copy (tiles + UE8M0
-//     scales) decoded into a per-stream scratch.
+//   * Prefill GEMM hook (M < 256): a GEMM that decodes the Z2B panels into its SMEM B tiles (no MXFP8 copy).
+//   * Repack hook: prefill_v7 repacks decode Z2B straight into the repacked layout (no MXFP8 copy).
+//   * Materialize hook: the remaining prefill / wide-GEMM consumers of L1 tiles get an exact MXFP8 copy (tiles +
+//     UE8M0 scales) decoded into a per-stream scratch.
 //   * Prefetch hook: decode L2 prefetches of a Z2B key are pointed at its panel records.
 // Format and kernels: include/kimi_z2b_mxfp8.h, src/kernels_z2b_mxfp8.cu. Hooks: include/kimi_z2b_hooks.cuh.
 #include "kimi_kernels.cuh"
@@ -29,6 +31,7 @@ using kimi_z2b::Z2bView;
 constexpr uint32_t kMaxSplitSegs = 64u;  // segments one launch_mxfp8_gemv_multi call may split
 constexpr uint32_t kMaxMatSegs   = 8u;   // segments one materialize call may decode
 constexpr size_t   kMinScratch   = kZ2bDecodeScratchBytes;
+constexpr uint32_t kFusedGemmMaxM = 256u;  // prefill_gemm hook: rows below this run the fused Z2B GEMM
 
 inline size_t align256(size_t v) { return (v + 255ull) & ~size_t(255); }
 
@@ -253,15 +256,65 @@ Z2bSplit split_gemv_impl(const uint8_t* xq, const uint8_t* xs, const Fp8Seg* seg
     return Z2bSplit::kLaunched;
 }
 
+// Fused prefill GEMM below kFusedGemmMaxM rows: the weights are read once, compressed, and decoded into SMEM. At
+// 256 rows and above the prefill paths repack (repack_v7_impl) or fall back to the scratch decode.
+Z2bSplit prefill_gemm_impl(const uint8_t* xq, const uint8_t* xs, const L1GemmTarget* t, uint32_t count, uint32_t M,
+                           uint32_t K, cudaStream_t stream) {
+    if (M == 0u || M >= kFusedGemmMaxM || count == 0u || count > kZ2bGemmMaxSegs || !t) return Z2bSplit::kNotZ2b;
+    Z2bGemmSeg zs[kZ2bGemmMaxSegs];
+    {
+        Registry& reg = registry();
+        std::shared_lock<std::shared_mutex> lk(reg.mu);
+        if (reg.entries.empty()) return Z2bSplit::kNotZ2b;
+        for (uint32_t i = 0u; i < count; i++) {
+            const int kind = resolve_locked(reg, t[i].w, t[i].s, t[i].rows, K, &zs[i].w);
+            if (kind == 0) return Z2bSplit::kNotZ2b;  // MXFP8 (or mixed): the caller's path handles every target
+            if (kind < 0) {
+                std::fprintf(stderr, "[z2b] prefill GEMM: misaligned Z2B key w=%p rows=%u K=%u\n",
+                             static_cast<const void*>(t[i].w), t[i].rows, K);
+                return Z2bSplit::kFailed;
+            }
+            zs[i].out = t[i].out;
+            zs[i].ld = t[i].ld;
+        }
+    }
+    if (!launch_z2b_mxfp8_prefill_gemm(xq, xs, zs, count, M, K, stream) || cudaPeekAtLastError() != cudaSuccess) {
+        return Z2bSplit::kFailed;
+    }
+    return Z2bSplit::kLaunched;
+}
+
+int repack_v7_impl(const uint8_t* w, const uint8_t* s, uint32_t rows, uint32_t K, uint2* d_w, uint16_t* d_s,
+                   cudaStream_t stream) {
+    Z2bView v{};
+    int kind;
+    {
+        Registry& reg = registry();
+        std::shared_lock<std::shared_mutex> lk(reg.mu);
+        kind = resolve_locked(reg, w, s, rows, K, &v);
+    }
+    if (kind == 0) return 0;
+    if (kind < 0) {
+        std::fprintf(stderr, "[z2b] repack: misaligned Z2B key w=%p rows=%u K=%u\n", static_cast<const void*>(w), rows,
+                     K);
+        return -1;
+    }
+    return (launch_z2b_mxfp8_decode_v7(v, d_w, d_s, stream) && cudaPeekAtLastError() == cudaSuccess) ? 1 : -1;
+}
+
 void install_hooks() {
     Z2bHooks& h = z2b_hooks();
     h.materialize.store(&materialize_impl, std::memory_order_release);
     h.split_gemv.store(&split_gemv_impl, std::memory_order_release);
     h.prefetch.store(&prefetch_impl, std::memory_order_release);
+    h.prefill_gemm.store(&prefill_gemm_impl, std::memory_order_release);
+    h.repack_v7.store(&repack_v7_impl, std::memory_order_release);
 }
 
 void clear_hooks() {
     Z2bHooks& h = z2b_hooks();
+    h.repack_v7.store(nullptr, std::memory_order_release);
+    h.prefill_gemm.store(nullptr, std::memory_order_release);
     h.prefetch.store(nullptr, std::memory_order_release);
     h.split_gemv.store(nullptr, std::memory_order_release);
     h.materialize.store(nullptr, std::memory_order_release);

@@ -62,6 +62,25 @@ bool launch_z2b_mxfp8_gemv_multi(
 bool launch_z2b_mxfp8_decode_l1(const kimi_z2b::Z2bView& w, uint8_t* w_l1_out, uint8_t* scales_out,
                                 cudaStream_t stream);
 
+// Prefill GEMM straight from Z2B weights: each warp decodes one row tile's panels into the SMEM B tile of the next
+// K = 64 step (no MXFP8 copy in DRAM). For every segment s, out_s[m * ld_s + n] = BF16(sum_k x[m][k] w_s[n][k])
+// for m < M, n < w_s.N (all segments share K). Bit-identical (0 ULP) with kimi_mxfp8_prefill_gemm_kernel and the
+// prefill_v7 L1-direct GEMMs on the MXFP8 source: the same m16n8k32 pair per K = 64 step, in panel order, on the
+// same bytes. Returns false (no launch) on invalid arguments (xq 16 B, out 4 B, ld >= N and even).
+constexpr uint32_t kZ2bGemmMaxSegs = 4u;
+struct Z2bGemmSeg {
+    kimi_z2b::Z2bView w;
+    __nv_bfloat16*    out;
+    uint32_t          ld;
+};
+bool launch_z2b_mxfp8_prefill_gemm(const uint8_t* xq, const uint8_t* xs, const Z2bGemmSeg* segs, uint32_t num_segs,
+                                   uint32_t M, uint32_t K, cudaStream_t stream);
+
+// Decode a Z2B tensor straight into the prefill_v7 repacked layout (w_v7 [N/128][K/64][16][2][32] uint2 plus the
+// tail block, ws_v7 [N/128][K/64][128] uint16), byte for byte what launch_repack_mxfp8_v7 writes from the MXFP8
+// source. w_v7 and ws_v7 must be 16 B aligned. Returns false (no launch) on invalid arguments.
+bool launch_z2b_mxfp8_decode_v7(const kimi_z2b::Z2bView& w, uint2* w_v7, uint16_t* ws_v7, cudaStream_t stream);
+
 struct Z2bDeviceTensor {
     uint8_t*            blob = nullptr;
     size_t              size = 0;

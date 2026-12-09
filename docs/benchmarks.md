@@ -28,7 +28,7 @@ Two modes are measured:
 | **Overall** | **30** | **28.12** *(geo 28.53)* | **29.48** *(geo **29.87**)* | **`+4.8%`** *(geo `+4.7%`)* | **29.87** | **576 ms** | **89.23 ms · 2.695** |
 
 - **Step time:** `ALL` median step `95.69 → 89.23 ms` (`-6.46 ms`, `-6.8%`), lower on `30/30` prompts. Tokens per step moved `2.718 → 2.695`; the gain comes from step time, not from acceptance.
-- **TTFT regression:** median TTFT rose `510 → 576 ms` (`+66 ms`). The cause has not been isolated.
+- **TTFT regression:** median TTFT rose `510 → 576 ms` (`+66 ms`). Cause, isolated after this run: every prefill chunk decoded each Z2B dense tensor (`--turbo`: each W6 tensor) into an MXFP8 scratch copy before its GEMM. The decode is DRAM-bound, so it cost about `60 ms` per chunk at any prompt length. Fixed after `v1.3.0` by prefill GEMMs and repacks that rebuild the weights on chip. The weight-dependent prefill GEMMs of one `M = 115` chunk, replayed on rank 2, go `152.6 → 95.5 ms` (`v1.2.0`: `101.5 ms`). This cluster benchmark has not been re-run.
 - **Categories:** 4–8 prompts per category; per-category differences are reported but not individually significant.
 - **Quality and determinism:** `30/30` PASS on `speedbench-guard-v1`, `2/2` identical-text sentinels with `0.05%` throughput drift (`v1.2.0`: `3.15%`), `0` failed requests, `0/6` rank errors (rank errors from the live 6-node run logs, not the JSON).
 - **Output parity vs `v1.2.0`:** `29/30` output hashes (`sha256`) are bit-identical between `kimi_fast_v120_quick.json` and `kimi_fast_v130_quick.json`; `structured-05` differs in its emitted reasoning (`799` vs `793` reasoning chars, both at the `160`-token cap) because cross-release changes to the speculative verify batch sizes change the floating-point reduction order.
@@ -131,7 +131,7 @@ Decode after the long prompt (`256` tok, one request each; cold / cached turn):
 | `64K` | 19.7 / 21.7 | **21.3 / 20.7** | 133.2 / 130.7 | **129.0 / 124.2** | 2.63 / 2.83 | 2.74 / 2.58 |
 | `128K` | 23.6 / 24.7 | **19.7 / 19.7** | 140.3 / 134.2 | **137.8 / 133.4** | 3.31 / 3.31 | 2.71 / 2.63 |
 
-- Cold prefill is `1.7–2.3%` slower than `v1.2.0` at every size, and cached TTFT is `0.04–0.19 s` higher. The cause has not been isolated.
+- Cold prefill is `1.7–2.3%` slower than `v1.2.0` at every size, and cached TTFT is `0.04–0.19 s` higher. Cause: the per-chunk Z2B scratch decode described under `speedbench quick`. On a `4096`-row chunk the weight-dependent GEMMs replayed on rank 2 go `674.4 → 613.7 ms` after the fix (`v1.2.0`: `612.2 ms`). This benchmark has not been re-run.
 - Decode step time is lower in all six long-context decodes (`-0.6%` to `-5.0%`). Decode tok/s also depends on tokens per step, which depends on the prompt text: every run draws a random `salt_nonce` (`v1.2.0`: `3be407ef4133`, `v1.3.0`: `a03058361bf3`), so the prompts differ. The `128K` drop (`23.6 → 19.7 tok/s`) follows tok/step (`3.31 → 2.71`), not step time. With one rep, decode tok/s is not comparable across runs; compare `step_ms`.
 
 ### B. Extended-Context Exact BF16 NIAH (`256K` & `512K`, `v1.1.0` Baseline)
