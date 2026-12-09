@@ -101,7 +101,8 @@ KimiFastStatus sam_grace_ingest_corpus(SamGraceCtx* ctx, const uint32_t* tokens,
 void sam_grace_set_session_only(SamGraceCtx* ctx, uint32_t session_only);
 
 // Copy up to 63 observed successors of a high-confidence suffix into caller storage. When match_len is not null it
-// receives the matched suffix length of the returned copy (0 when nothing is copied).
+// receives the matched suffix length of the returned copy (0 when nothing is copied). The match_len parameter was
+// added with the wide-copy gate (decision policy 6): callers built against the six-argument version must be rebuilt.
 uint32_t sam_grace_wide_copy(const SamGraceCtx* ctx, const uint32_t* tail, uint32_t length,
                              uint32_t* tokens, uint32_t capacity, uint32_t use_session, uint32_t* match_len);
 

@@ -1523,6 +1523,19 @@ struct EngineInit {
         return KIMI_FAST_OK;
     }
 
+    // The batched drafter's buffers: the tap slab (5 taps x (64 step rows + 16 slots x 8 pending) x 7168 BF16 =
+    // 13.1 MiB) and the eight-slot drafter KV pool (2 x 8 slots x 5 layers x batch_spec_window x local KV dim BF16:
+    // 30 MiB at window 1024 with three local KV heads, 60 MiB at 2048). The first batched step that drafts
+    // (prepare_draft_slots) used to allocate them, inside a step that every rank must complete; a step with no copy
+    // proposal or with a held one could be that step. The RAM plan already counts both (est_batch_spec). A pool grown
+    // to sixteen slots at C>=9 is still resized in the step, as before.
+    bool reserve_batch_draft() {
+        if (!eng->opt_batch_spec || !eng->has_dspark_ctx() || eng->cfg.enable_dspark == 0u) return true;
+        return eng->batch_arena.ensure_batch_dspark_taps() &&
+               dspark_tree_init_multi_slots(eng->dspark_ctx, DSPARK_MULTI_MAX_SLOTS, eng->batch_spec_window) ==
+                   KIMI_FAST_OK;
+    }
+
     // A C=1 wide copy runs only on an existing batch arena and otherwise falls back to narrow decode, whose MoE
     // arithmetic differs. Allocated lazily, the arena would exist only after an earlier concurrent request (or a
     // sharded-KV C=1 one), so the same request could take either path. It also must exist on every rank or on none:
@@ -1552,7 +1565,8 @@ struct EngineInit {
         } catch (const std::bad_alloc&) {
             host_ok = false;
         }
-        uint8_t ready = (host_ok && (!reserve_arena || eng->ensure_batch_arena_ready(false))) ? 1u : 0u;
+        uint8_t ready = (host_ok && (!reserve_arena || (eng->ensure_batch_arena_ready(false) &&
+                                                        reserve_batch_draft()))) ? 1u : 0u;
         uint8_t all_ready = ready;
         if (eng->has_ctrl && !kimi_comm_v5_ctrl_allreduce_and_bytes(eng->comm, &ready, &all_ready, 1u)) {
             delete eng;
@@ -2039,15 +2053,17 @@ void trace_spec_estimator(const KimiStepState* hs, const DSparkAcceptanceEstimat
                  est->counts[1], est->counts[2], est->counts[3], est->counts[4]);
 }
 
-// P2WIDE: one line per C=1 copy proposal of more than 16 rows, from its own budget of KIMI_SPEC_STEP_LOG lines.
-// gate=open|off: a wide step ran (bet = rows proposed, rows = rows verified after the page / budget limit, out =
-// tokens it emitted, elapsed_us = host time of the batched forward); gate=hold: the gate kept the proposal narrow and
-// the ordinary step that ran instead prints its own P2STEP line. kv is the root position as in P2STEP; src and
-// match are the gate's inputs (index: tokens the tail shares with the source, sam: SAM match length).
+// P2WIDE: one line per copy proposal of more than 16 rows for a sequence stepped alone, from its own budget of
+// KIMI_SPEC_STEP_LOG lines. gate=open|off: a wide step ran (bet = rows proposed, rows = rows verified after the page /
+// budget limit, out = tokens it emitted, elapsed_us = host time of the batched forward); gate=hold: the gate kept the
+// proposal narrow and the ordinary step ran instead (route=c1 prints its own P2STEP line). kv is the root position as
+// in P2STEP; src and match are the gate's inputs (index: tokens the tail shares with the source, sam: SAM match
+// length). route=c1: the only active sequence (exec_isolated_copy / the C=1 path); route=batched: one stepped
+// sequence while others are active (exec_batched_forward_v8 with one sequence).
 uint64_t g_wide_trace_lines = 0u;
 
 void trace_wide_copy(uint32_t sid, uint32_t kv, const kimi::spec_boost::CopyBet& bet, uint32_t rows, uint32_t out,
-                     double elapsed_us) {
+                     double elapsed_us, const char* route) {
     if (g_wide_trace_lines >= uint64_t(KIMI_SPEC_STEP_LOG)) return;
     const unsigned long long n = g_wide_trace_lines++;
     const long long t_us = std::chrono::duration_cast<std::chrono::microseconds>(
@@ -2056,14 +2072,32 @@ void trace_wide_copy(uint32_t sid, uint32_t kv, const kimi::spec_boost::CopyBet&
                       bet.source == kimi::spec_boost::CopyBet::sam ? "sam" : "none";
     const char* gate = bet.held ? "hold" : (kimi::kWideCopyGate ? "open" : "off");
     std::fprintf(stderr, "P2WIDE n=%llu seq=%u kv=%u t_us=%lld src=%s match=%u bet=%u rows=%u out=%u elapsed_us=%.0f "
-                 "gate=%s\n", n, sid, kv, t_us, src, bet.match, bet.rows, rows, out, elapsed_us, gate);
+                 "gate=%s route=%s\n", n, sid, kv, t_us, src, bet.match, bet.rows, rows, out, elapsed_us, gate, route);
 }
 
-// Rank 0, before an ordinary C=1 step: a proposal the gate held at this history length gets its P2WIDE line.
-void trace_wide_hold(const kimi::KimiEngine* eng, uint32_t sid, uint32_t kv) {
+// Rank 0, before an ordinary step: a proposal the gate held at this history length gets its P2WIDE line.
+void trace_wide_hold(const kimi::KimiEngine* eng, uint32_t sid, uint32_t kv, const char* route) {
     const auto& m = eng->batch_seqs[sid];
     if (eng->cfg.rank == 0u && m.copy_bet.held && m.copy_history_len == m.all_tokens.size())
-        trace_wide_copy(sid, kv, m.copy_bet, 0u, 0u, 0.0);
+        trace_wide_copy(sid, kv, m.copy_bet, 0u, 0u, 0.0, route);
+}
+
+// Rank 0, the batched route with one stepped sequence while others are active (wide_results is set only then): the
+// wide copy it verifies, or the proposal the gate held, gets its P2WIDE line. copy_rows() caches its answer per history
+// length, so asking here first changes nothing the step decides.
+int32_t exec_batched_traced(kimi::KimiEngine* eng, uint32_t sid, KimiBatchSeqResult* dst) {
+    const auto& m = eng->batch_seqs[sid];
+    const uint32_t rows = eng->copy_rows(sid, SCHED_MAX_BATCH_ROWS);
+    if (!rows) {
+        if (!m.all_tokens.empty()) trace_wide_hold(eng, sid, uint32_t(m.all_tokens.size() - 1u), "batched");
+        return eng->exec_batched_forward_v8(&sid, 1, dst);
+    }
+    const uint32_t kv = uint32_t(m.all_tokens.size() - 1u);
+    const auto t0 = std::chrono::steady_clock::now();
+    const int32_t rc = eng->exec_batched_forward_v8(&sid, 1, dst);
+    trace_wide_copy(sid, kv, m.copy_bet, rows, rc == KIMI_BATCH_OK ? dst->num_tokens : 0u,
+                    std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count(), "batched");
+    return rc;
 }
 
 void trace_spec_step(const KimiStepState* hs, const DSparkDraftTree& t, const uint32_t* acc_draft,
@@ -4592,7 +4626,7 @@ int32_t exec_isolated_copy(kimi::KimiEngine* eng, uint32_t sid, uint32_t pos, Ki
 #if KIMI_SPEC_STEP_LOG > 0
     if (eng->cfg.rank == 0u) {
         trace_wide_copy(sid, pos, eng->batch_seqs[sid].copy_bet, rows, res->num_tokens,
-                        std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count());
+                        std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count(), "c1");
     }
 #endif
     return rc;
@@ -4661,7 +4695,7 @@ int32_t exec_batch_step_local(
             if (eng->copy_rows(sid, SCHED_MAX_BATCH_ROWS))
                 return exec_isolated_copy(eng, sid, info.committed_pos, out_results);
 #if KIMI_SPEC_STEP_LOG > 0
-            trace_wide_hold(eng, sid, info.committed_pos);
+            trace_wide_hold(eng, sid, info.committed_pos, "c1");
 #endif
             return exec_batch_c1_fast_decode(eng, sid, out_results);
         }
@@ -4784,6 +4818,9 @@ int32_t exec_batch_step_local(
     // True heterogeneous C=1..16 continuous batching + 1M-3M 6-way sharded BF16 KV path!
     KimiBatchSeqResult local_res[KIMI_BATCH_MAX_CONCURRENCY];
     KimiBatchSeqResult* dst = out_results ? out_results : local_res;
+#if KIMI_SPEC_STEP_LOG > 0
+    if (n_active == 1u && eng->wide_results && eng->cfg.rank == 0u) return exec_batched_traced(eng, active_seqs[0], dst);
+#endif
     return eng->exec_batched_forward_v8(active_seqs, n_active, dst);
 }
 
