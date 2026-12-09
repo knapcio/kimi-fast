@@ -521,7 +521,7 @@ struct BatchExecArena {
     rkv::ArenaView rkv;
     bool           rkv_wanted = false;
 #endif
-    void*          dspark_taps_ptr = nullptr;     // Lazy 5.47 MiB slab (0 B when KIMI_FAST_BATCH_SPEC=0)
+    void*          dspark_taps_ptr = nullptr;     // 13.1 MiB slab, reserved at startup (0 B when KIMI_FAST_BATCH_SPEC=0)
     __nv_bfloat16* dspark_taps     = nullptr;     // [5, 16, 7168] BF16 (1.09 MiB)
     __nv_bfloat16* dspark_acc_taps = nullptr;     // [8, 5, 8, 7168] BF16 (4.38 MiB)
 
