@@ -2471,6 +2471,7 @@ int32_t KimiEngine::flush_c1_mirror_to_sched(cudaStream_t st) {
 // The message sequence is the same in both modes.
 int32_t KimiEngine::sync_ctrl_status(int32_t local_status, bool admission_recoverable) {
     if (!has_ctrl) return local_status;
+    local_status = with_sched_fault(local_status);
     auto fatal = [admission_recoverable](int32_t rc) {
         return (admission_recoverable && (rc == KIMI_BATCH_OK || rc == KIMI_BATCH_ERR_ADMISSION))
                    ? int32_t(KIMI_BATCH_ERR_STATE) : rc;
@@ -3470,7 +3471,10 @@ struct BatchStep {
                                    ((cur_step_seq % uint64_t(engine.batch_digest_interval)) == 0ull);
         det_pre_sync = had_cold_arena_or_flush || periodic_sync;
         // Before any forward; a failed mirror flush (no copy-on-write KDA slot) has changed nothing, so a unanimous
-        // ADMISSION rejects the step with every sequence and the pending C=1 mirror as they were.
+        // ADMISSION rejects the step with every sequence and the pending C=1 mirror as they were. Prefix-cache leaves
+        // that admission evicted before failing stay evicted: acceptable only because eviction is deterministic and
+        // identical on every rank (Test 10f).
+        pre_rc = engine.with_sched_fault(pre_rc);  // before any drafter collective of this step
         if (engine.has_ctrl && det_pre_sync) pre_rc = engine.sync_ctrl_status(pre_rc, true);
         if (pre_rc != KIMI_BATCH_OK) {
             if (!det_pre_sync) return fail_fast_closed(pre_rc, "pre_sync");
@@ -3699,6 +3703,7 @@ struct BatchStep {
 
     int32_t run_plan_digest(int32_t local_err_rc) {
         if (!engine.has_ctrl) return KIMI_BATCH_OK;
+        local_err_rc = engine.with_sched_fault(local_err_rc);
         struct BatchPlanDigest {
             int32_t  bst;
             int32_t  prep_rc;
@@ -3765,7 +3770,8 @@ struct BatchStep {
             if (kimi_comm_v5_bcast_ctrl(engine.comm, &go, sizeof(go)) == 0) {
                 return KIMI_BATCH_ERR_STATE;
             }
-            return KIMI_BATCH_OK;
+            // The followers adopt a failing rank-0 status below; rank 0 reports it too.
+            return local_pd.prep_rc;
         } else {
             BatchPlanDigest r0_pd{};
             bool recv_ok = (kimi_comm_v5_recv_ctrl(engine.comm, &r0_pd, sizeof(r0_pd)) != 0);
@@ -3792,8 +3798,8 @@ struct BatchStep {
             if (kimi_comm_v5_recv_ctrl(engine.comm, &go, sizeof(go)) == 0) {
                 return KIMI_BATCH_ERR_STATE;
             }
+            if (r0_pd.prep_rc != KIMI_BATCH_OK) return r0_pd.prep_rc;  // before the plan status: a failure wins
             if (r0_pd.bst != int32_t(SCHED_OK)) return KIMI_BATCH_OK;
-            if (r0_pd.prep_rc != KIMI_BATCH_OK) return r0_pd.prep_rc;
             return (go != 0u) ? KIMI_BATCH_OK : KIMI_BATCH_ERR_STATE;
         }
     }
@@ -4378,6 +4384,8 @@ struct BatchStep {
         // (<= batch.step_epoch - 1) across all ranks before commit_batch (0 extra syncs!).
         if (engine.has_ctrl && batch.step_epoch > 0ull) {
             sched_v7_reclaim_retired_slots(engine.sched, batch.step_epoch - 1ull);
+            // No agreement follows before the next step's drafter collectives: stop here on a fault.
+            if (sched_v7_fault_status(engine.sched) != SCHED_OK) return fail_fast_closed(KIMI_BATCH_ERR_CUDA, "sched_fault");
         }
 
         tv_fwd = prof_step ? clk::now() : clk::time_point{};
@@ -5599,10 +5607,12 @@ bool BatchStep::record_batched_step_body(bool in_graph, uint32_t eff_keys_arg, u
 int32_t KimiEngine::exec_batched_forward_v8(const uint32_t* active_seqs, uint32_t n_active,
                                             KimiBatchSeqResult* out_results) {
     if (!sched || !graphs_captured) return KIMI_BATCH_ERR_STATE;
-    invalidate_dspark_prime();
     BatchStep step{*this, active_seqs, n_active, out_results};
     auto rc = step.prepare_arena_and_validate();
     if (rc != KIMI_BATCH_OK) return rc;
+    // Only once the step goes ahead (agreed when prepare voted): a rejected step leaves the C=1 sequence's draft
+    // prime as it was, so its next C=1 step drafts as it would have.
+    invalidate_dspark_prime();
 
     BatchDraftInputs inputs{};
     rc = step.prepare_draft_inputs(inputs);

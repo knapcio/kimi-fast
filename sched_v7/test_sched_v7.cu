@@ -4929,8 +4929,8 @@ static bool test_fresh_admission_kda_only_reclaim() {
 }
 
 // Test 10d: release is atomic per rank. With the k-th host allocation failing, for every k until one passes:
-// SCHED_OK means fully released; any other result either changed nothing (the sequence, its pages, root and pins are
-// as before, so a retry releases it) or set the sticky fault.
+// SCHED_OK means fully released; any other result changed nothing (the sequence, its pages, root and pins and the
+// pool counts are as before, no fault is set) and a retry then releases it.
 static bool test_release_atomic() {
     using namespace branch_kda;
     std::printf("[Test 10d] Release is atomic or faults, under host allocation failures...\n");
@@ -4978,9 +4978,13 @@ static bool test_release_atomic() {
                                    after.kda_root_slot == before.kda_root_slot &&
                                    after.pinned_prefix_nodes == before.pinned_prefix_nodes &&
                                    e->kv_pool.used_pages == kv_used && e->kda_pool.used_slots == kda_used;
-            if (!unchanged && sched_v7_fault_status(e) == SCHED_OK) {
-                std::fprintf(stderr, "FAIL: Test 10d allocation %u: partial release (st=%d) without a fault\n", k,
+            if (!unchanged || sched_v7_fault_status(e) != SCHED_OK ||
+                e->kv_pool.retired.size() != 0u || e->kda_pool.retired.size() != 0u) {
+                std::fprintf(stderr, "FAIL: Test 10d allocation %u: release failed (st=%d) but changed state\n", k,
                              int(st));
+                ok = false;
+            } else if (sched_v7_seq_release(e, sa, 0) != SCHED_OK || e->seqs[sa].state != SCHED_SEQ_RETIRED) {
+                std::fprintf(stderr, "FAIL: Test 10d allocation %u: the retry did not release\n", k);
                 ok = false;
             }
         }
@@ -4990,7 +4994,7 @@ static bool test_release_atomic() {
         std::fprintf(stderr, "FAIL: Test 10d finished=%d failed_once=%d\n", int(finished), int(failed_once));
         ok = false;
     }
-    if (ok) std::printf("  [PASS] Test 10d: every failure left the sequence intact or set the fault\n");
+    if (ok) std::printf("  [PASS] Test 10d: every failure left the sequence and pools intact; the retry released\n");
     return ok;
 }
 
@@ -5026,7 +5030,95 @@ static bool test_prompt_reservation_create_allocates_nothing() {
         }
         sched_v7_free(e);
     }
-    if (ok) std::printf("  [PASS] Test 10e: 0 allocations with the reservation, >= 1 without\n");
+    // A slot that already has room (a released 5000-token sequence) needs no staging: reserving allocates nothing.
+    {
+        SchedEngine* e = make_engine(0u, 8u);
+        if (!e) return false;
+        uint32_t sid = SCHED_INVALID_SEQ;
+        if (sched_v7_seq_create(e, prompt.data(), uint32_t(prompt.size()), 4u, 1ull, 0u, &sid, nullptr) != SCHED_OK) {
+            ok = false;
+        } else {
+            release(e, sid);
+            g_fail_alloc_in = 1u;
+            const SchedStatus rs = sched_v7_reserve_prompt_tokens(e, uint32_t(prompt.size()));
+            const bool fired = (g_fail_alloc_in == 0u);
+            g_fail_alloc_in = 0u;
+            if (rs != SCHED_OK || fired || e->prompt_stage.capacity() != 0u) {
+                std::fprintf(stderr, "FAIL: Test 10e staged although the slot had room (st=%d fired=%d)\n", int(rs),
+                             int(fired));
+                ok = false;
+            }
+        }
+        sched_v7_free(e);
+    }
+    if (ok) std::printf("  [PASS] Test 10e: 0 allocations with the reservation, >= 1 without, no staging when the "
+                        "slot has room\n");
+    return ok;
+}
+
+// Test 10f: a reservation rejected for want of a KDA slot after admission evicted cache leaves leaves the six ranks
+// identical. A live sequence whose root is also its cached block-16 checkpoint needs a copy-on-write slot for its
+// next decode row; the KDA pool is full and the only unpinned leaves are KV-only, so admission evicts them all and
+// still fails. The evictions persist (the engine accepts that because they are the same on every rank); the
+// sequence itself is unchanged.
+static bool test_rejected_reservation_lockstep() {
+    using namespace branch_kda;
+    std::printf("[Test 10f] Rejected reservation after evictions leaves 6 ranks identical...\n");
+    SchedEngine* engs[kNRanks] = {};
+    bool ok = true;
+    const std::vector<uint32_t> la = lane_tokens(0u);
+    const std::vector<uint32_t> a16(la.begin(), la.begin() + 16u * SCHED_PAGE_TOKENS);
+    uint32_t sid[kNRanks] = {};
+    for (uint32_t r = 0u; r < kNRanks && ok; r++) {
+        engs[r] = make_engine(r, 12u);
+        SchedEngine* e = engs[r];
+        if (!e) { ok = false; break; }
+        sid[r] = prefill(e, a16, {8u});
+        if (sid[r] == SCHED_INVALID_SEQ) { ok = false; break; }
+        const uint32_t root = e->seqs[sid[r]].kda_root_slot;
+        if (root == SCHED_INVALID_SLOT || !e->kda_pool.in_prefix_cache[root]) {
+            std::fprintf(stderr, "FAIL: Test 10f root is not shared with the cache (rank %u)\n", r);
+            ok = false;
+            break;
+        }
+        for (uint32_t i = 0u; i < 3u; i++) add_node(e, 0ull, false);  // unpinned KV-only leaves
+        fill_kda_pool(e);
+        const auto before = e->seqs[sid[r]];
+        const size_t nodes = e->prefix_cache.nodes.size();
+        const uint32_t kv_used = e->kv_pool.used_pages;
+        uint32_t ks = SCHED_INVALID_SLOT, need = 0u;
+        const SchedStatus st = sched_v7_c1_prepare_step(e, sid[r], before.committed_pos + 1u, 0u, 1u, &ks, &need, 0);
+        const auto& after = e->seqs[sid[r]];
+        if (st != SCHED_ERR_ADMISSION || e->prefix_cache.nodes.size() != nodes - 3u ||
+            after.committed_pos != before.committed_pos || after.kv_pages != before.kv_pages ||
+            after.kda_root_slot != root || e->kv_pool.used_pages != kv_used ||
+            sched_v7_fault_status(e) != SCHED_OK) {
+            std::fprintf(stderr, "FAIL: Test 10f rank %u: st=%d nodes %zu (was %zu) kv %u (was %u)\n", r, int(st),
+                         e->prefix_cache.nodes.size(), nodes, e->kv_pool.used_pages, kv_used);
+            ok = false;
+        }
+    }
+    for (uint32_t r = 1u; r < kNRanks && ok; r++) {
+        std::vector<uint64_t> n0, nr;
+        for (const auto& kv : engs[0]->prefix_cache.nodes) n0.push_back(kv.first);
+        for (const auto& kv : engs[r]->prefix_cache.nodes) nr.push_back(kv.first);
+        std::sort(n0.begin(), n0.end());
+        std::sort(nr.begin(), nr.end());
+        if (n0 != nr || engs[r]->kv_pool.owner_free != engs[0]->kv_pool.owner_free ||
+            engs[r]->kv_pool.repl_free != engs[0]->kv_pool.repl_free) {
+            std::fprintf(stderr, "FAIL: Test 10f rank %u differs from rank 0\n", r);
+            ok = false;
+        }
+    }
+    if (ok && !same_state(engs)) {
+        std::fprintf(stderr, "FAIL: Test 10f ranks diverged\n");
+        ok = false;
+    }
+    for (uint32_t r = 0u; r < kNRanks; r++) {
+        if (engs[r]) sched_v7_free(engs[r]);
+    }
+    if (ok) std::printf("  [PASS] Test 10f: ADMISSION on 6 ranks, 3 leaves evicted on each, pools and cache identical, "
+                        "sequence unchanged\n");
     return ok;
 }
 
@@ -5077,6 +5169,7 @@ int main(int argc, char** argv) {
     if (!test_fresh_admission_kda_only_reclaim()) return 1;
     if (!test_release_atomic()) return 1;
     if (!test_prompt_reservation_create_allocates_nothing()) return 1;
+    if (!test_rejected_reservation_lockstep()) return 1;
     uint32_t kv64_skipped = 0u;
     if (!test_kv64_tail_pages(&kv64_skipped)) return 1;
 

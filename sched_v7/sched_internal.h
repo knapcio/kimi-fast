@@ -241,12 +241,13 @@ struct KvPagePool {
 
     // Epoch-safe release: queues into retired with `retire_epoch` when refcount hits 0
     // so in-flight GPU work reading `p` NEVER gets overwritten until GPU completion!
-    void release_safe(uint32_t page, uint64_t retire_epoch, bool from_prefix = false) {
+    // queue = false: the caller has already queued that entry (sched_v7_seq_release queues before it mutates).
+    void release_safe(uint32_t page, uint64_t retire_epoch, bool from_prefix = false, bool queue = true) {
         uint32_t p = index(page);
         if (p >= total_pages || refcount[p] == 0u) return;
         if (from_prefix) in_prefix_cache[p] = 0u;
         refcount[p]--;
-        if (refcount[p] == 0u) {
+        if (refcount[p] == 0u && queue) {
             retired.push_back(RetiredKvPage{page, retire_epoch});
         }
     }
@@ -341,7 +342,8 @@ struct KdaSlabPool {
     // Generation-safe release: ALWAYS records latest GPU-use epoch (even when refcount stays > 0,
     // e.g. COW dropping a seq ref while prefix cache still owns the slot!), and queues into retired
     // when refcount hits 0 so in-flight GPU kernels NEVER get overwritten before completed_epoch!
-    void release_safe(uint32_t s, uint64_t retire_epoch, bool from_prefix = false) {
+    // queue = false: the caller has already queued that entry (sched_v7_seq_release queues before it mutates).
+    void release_safe(uint32_t s, uint64_t retire_epoch, bool from_prefix = false, bool queue = true) {
         if (s >= total_slots || refcount[s] == 0u) return;
         if (retire_epoch > last_gpu_use_epoch[s]) {
             last_gpu_use_epoch[s] = retire_epoch;
@@ -350,7 +352,7 @@ struct KdaSlabPool {
         refcount[s]--;
         if (refcount[s] == 0u) {
             generation[s]++;
-            retired.push_back(RetiredKdaSlot{s, last_gpu_use_epoch[s]});
+            if (queue) retired.push_back(RetiredKdaSlot{s, last_gpu_use_epoch[s]});
         }
     }
 
@@ -503,7 +505,7 @@ struct SchedEngine {
     std::vector<kimi::sched::SequenceState> seqs;
     std::deque<kimi::sched::PendingEpochEvent> pending_events;
     // Sticky fault: an error that may have left this rank's pools or cache different from the other ranks' (a failed
-    // epoch-event wait, a host allocation failure inside a mutation). Once set, the entry points that start a step or
+    // epoch-event wait, a host allocation failure in a reclaim scan). Once set, the entry points that start a step or
     // a sequence return SCHED_ERR_CUDA, which the engine's existing status votes turn into a fatal outcome.
     SchedStatus fault = SCHED_OK;
     void note_fault(SchedStatus st) {

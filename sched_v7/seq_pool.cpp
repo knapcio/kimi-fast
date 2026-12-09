@@ -189,18 +189,67 @@ bool SchedEngine::ensure_admission(uint32_t need_kv_pages, uint32_t need_kda_slo
     return fits();
 }
 
-// The mutation half of sched_v7_seq_release (retirement queues may grow).
-static void release_retire(SchedEngine* eng, kimi::sched::SequenceState& seq, uint64_t retire_ep) {
+// The ids of `drops` whose reference count reaches zero when each occurrence drops one reference, in the order
+// release_safe queues them (at the occurrence that drops the last one). Allocates; changes nothing.
+template <class RefOf>
+static std::vector<uint32_t> last_reference_order(const std::vector<uint32_t>& drops, RefOf ref_of) {
+    std::vector<uint32_t> ids(drops);
+    std::sort(ids.begin(), ids.end());
+    std::vector<uint32_t> seen(ids.size(), 0u);
+    std::vector<uint32_t> out;
+    out.reserve(drops.size());
+    for (uint32_t id : drops) {
+        const size_t k = size_t(std::lower_bound(ids.begin(), ids.end(), id) - ids.begin());
+        const uint32_t ref = ref_of(id);
+        if (ref != 0u && ++seen[k] == ref) out.push_back(id);
+    }
+    return out;
+}
+
+// The retirement half of sched_v7_seq_release. Every retirement-queue entry is pushed first (the only step that
+// can fail; undone on failure), then the references are dropped without queueing, so a host allocation failure
+// returns SCHED_ERR_OOM with the sequence, its root, pages and prefix pins untouched.
+static SchedStatus release_retire(SchedEngine* eng, kimi::sched::SequenceState& seq, uint64_t retire_ep) {
+    auto& kda = eng->kda_pool;
+    auto& kv  = eng->kv_pool;
+    size_t kda_queued = 0u, kv_queued = 0u;
+    try {
+        std::vector<uint32_t> kda_drops;
+        kda_drops.reserve(seq.pending_spec_kda_slots.size() + 1u);
+        for (uint32_t s : seq.pending_spec_kda_slots) {
+            if (s != seq.kda_root_slot) kda_drops.push_back(s);
+        }
+        if (seq.kda_root_slot != SCHED_INVALID_SLOT) kda_drops.push_back(seq.kda_root_slot);
+        const std::vector<uint32_t> kda_last = last_reference_order(
+            kda_drops, [&](uint32_t s) { return s < kda.total_slots ? kda.refcount[s] : 0u; });
+        const std::vector<uint32_t> kv_last = last_reference_order(seq.kv_pages, [&](uint32_t p) {
+            const uint32_t i = kv.index(p);
+            return i < kv.total_pages ? kv.refcount[i] : 0u;
+        });
+        for (uint32_t s : kda_last) {
+            kda.retired.push_back(kimi::sched::RetiredKdaSlot{s, std::max(kda.last_gpu_use_epoch[s], retire_ep)});
+            kda_queued++;
+        }
+        for (uint32_t p : kv_last) {
+            kv.retired.push_back(kimi::sched::RetiredKvPage{p, retire_ep});
+            kv_queued++;
+        }
+    } catch (const std::bad_alloc&) {
+        for (; kda_queued > 0u; kda_queued--) kda.retired.pop_back();
+        for (; kv_queued > 0u; kv_queued--) kv.retired.pop_back();
+        return SCHED_ERR_OOM;
+    }
+
     // 1) Retire any pending speculative KDA slots safely behind retire_ep
     for (uint32_t s : seq.pending_spec_kda_slots) {
-        if (s != seq.kda_root_slot) eng->kda_pool.release_safe(s, retire_ep, false);
+        if (s != seq.kda_root_slot) kda.release_safe(s, retire_ep, false, false);
     }
     seq.pending_spec_kda_slots.clear();
     seq.pending_spec_kda_gens.clear();
 
     // 2) Retire committed KDA root slot safely behind retire_ep
     if (seq.kda_root_slot != SCHED_INVALID_SLOT) {
-        eng->kda_pool.release_safe(seq.kda_root_slot, retire_ep, false);
+        kda.release_safe(seq.kda_root_slot, retire_ep, false, false);
         seq.kda_root_slot = SCHED_INVALID_SLOT;
         seq.kda_root_gen = 0ull;
     }
@@ -209,7 +258,7 @@ static void release_retire(SchedEngine* eng, kimi::sched::SequenceState& seq, ui
     //    retire ALL sequence KV pages safely behind retire_ep!
     kimi::sched::prefix_cache_unpin_seq(eng, seq, retire_ep);
     for (uint32_t p : seq.kv_pages) {
-        eng->kv_pool.release_safe(p, retire_ep, false);
+        kv.release_safe(p, retire_ep, false, false);
     }
     seq.kv_pages.clear();
     seq.tokens.clear();
@@ -223,6 +272,7 @@ static void release_retire(SchedEngine* eng, kimi::sched::SequenceState& seq, ui
     seq.no_prefix_publish = false;
     seq.retire_epoch = retire_ep;
     seq.state = SCHED_SEQ_RETIRED;
+    return SCHED_OK;
 }
 
 extern "C" {
@@ -736,14 +786,9 @@ SchedStatus sched_v7_seq_release(SchedEngine* eng, uint32_t seq_id, cudaStream_t
         // retired below and reclaim may pass retire_ep (every rank advances its fence at the same explicit calls).
         if (cudaStreamSynchronize(stream) != cudaSuccess) return SCHED_ERR_CUDA;
     }
+    const SchedStatus rst = release_retire(eng, seq, retire_ep);
+    if (rst != SCHED_OK) return rst;  // nothing retired
     eng->current_epoch = retire_ep;
-    try {
-        release_retire(eng, seq, retire_ep);
-    } catch (const std::bad_alloc&) {
-        // Partly retired: this rank's pools no longer match its peers'.
-        eng->note_fault(SCHED_ERR_OOM);
-        return SCHED_ERR_OOM;
-    }
     return SCHED_OK;
 }
 
@@ -793,6 +838,18 @@ SchedStatus sched_v7_fault_status(const SchedEngine* eng) {
 SchedStatus sched_v7_reserve_prompt_tokens(SchedEngine* eng, uint32_t prompt_len) {
     if (!eng) return SCHED_ERR_INVALID_ARG;
     if (eng->prompt_stage.capacity() >= prompt_len) return SCHED_OK;
+    // sched_v7_seq_create takes the lowest free slot after its reclaim: the lowest free slot now, or a retired one
+    // below it. Stage only when one of those lacks room for the prompt.
+    bool short_slot = false;
+    for (const auto& s : eng->seqs) {
+        if (s.state != SCHED_SEQ_FREE && s.state != SCHED_SEQ_RETIRED) continue;
+        if (s.tokens.capacity() < prompt_len) {
+            short_slot = true;
+            break;
+        }
+        if (s.state == SCHED_SEQ_FREE) break;
+    }
+    if (!short_slot) return SCHED_OK;
     try {
         eng->prompt_stage.reserve(prompt_len);
     } catch (const std::bad_alloc&) {

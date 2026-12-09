@@ -254,7 +254,7 @@ SchedStatus sched_v7_seq_create(
 // Cancels/finishes a sequence, immediately releasing its KV page refs and retiring its KDA root slot
 // safely at the current GPU epoch (zero leaks, zero in-flight reader corruption!).
 // If the retirement event cannot be created or recorded, waits for `stream` instead. Any other non-OK result
-// means nothing was released, except a host allocation failure while retiring, which sets the sticky fault.
+// (a failed wait, a host allocation failure while queueing the retirements) means nothing was released.
 SchedStatus sched_v7_seq_release(SchedEngine* eng, uint32_t seq_id, cudaStream_t stream);
 
 // Inspects a sequence's immutable metadata snapshot.
@@ -278,14 +278,14 @@ uint32_t    sched_v7_seq_prefix_publish_allowed(const SchedEngine* eng, uint32_t
 uint32_t    sched_v7_reclaim_retired_slots(SchedEngine* eng, uint64_t completed_epoch);
 
 // SCHED_OK, or the first error that may have left this rank's scheduler state different from its peers' (a failed
-// epoch-event wait in lockstep reclaim, a host allocation failure in a prefix-cache reclaim scan or in a release).
+// epoch-event wait in lockstep reclaim, a host allocation failure in a prefix-cache reclaim scan).
 // Sticky: afterwards sched_v7_seq_create, sched_v7_c1_prepare_step, sched_v7_build_batch[_active] and
 // sched_v7_prepare_writable_kda_root return SCHED_ERR_CUDA. The engine must treat it as fatal on every rank.
 SchedStatus sched_v7_fault_status(const SchedEngine* eng);
 
 // Reserves scheduler-owned storage for a prompt of `prompt_len` tokens (SCHED_ERR_OOM on host allocation failure,
-// nothing changed). The next sched_v7_seq_create of a prompt that fits then allocates nothing for the prompt, so a
-// caller can reserve before a cross-rank vote and create after it.
+// nothing changed) unless the slot the next sched_v7_seq_create will take already has room. That creation then
+// allocates nothing for the prompt, so a caller can reserve before a cross-rank vote and create after it.
 SchedStatus sched_v7_reserve_prompt_tokens(SchedEngine* eng, uint32_t prompt_len);
 uint64_t    sched_v7_current_epoch(const SchedEngine* eng);
 

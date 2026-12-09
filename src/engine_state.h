@@ -1352,6 +1352,13 @@ struct KimiEngine {
     bool sync_ctx_pools_range_to_sched(uint32_t seq_id, uint32_t start_pos, uint32_t count, cudaStream_t st);
     int32_t flush_c1_mirror_to_sched(cudaStream_t st);
     int32_t sync_ctrl_status(int32_t local_status, bool admission_recoverable = false);
+    // A sticky scheduler fault (sched_v7_fault_status) turns a local OK or ADMISSION into KIMI_BATCH_ERR_CUDA. Every
+    // runtime cross-rank agreement passes its local status through this, so none can succeed on a rank whose
+    // scheduler state may differ from its peers'.
+    int32_t with_sched_fault(int32_t rc) const {
+        const bool soft = (rc == KIMI_BATCH_OK || rc == KIMI_BATCH_ERR_ADMISSION);
+        return (soft && sched && sched_v7_fault_status(sched) != SCHED_OK) ? int32_t(KIMI_BATCH_ERR_CUDA) : rc;
+    }
     KimiFastStatus run_dynamic_ctx_v6_sharded_pass(uint32_t sid, const KimiStepState& eff_state, bool with_head);
     int32_t exec_batched_forward_v8(const uint32_t* active_seqs, uint32_t n_active,
                                     KimiBatchSeqResult* out_results);

@@ -1492,15 +1492,22 @@ struct EngineInit {
     // control channel votes (a rank with nothing to allocate votes success). StartupDigest spec_dyn_m bit 30 keeps
     // builds without this vote out of the cluster.
     // The vote is also the last one at startup, so it carries the remaining serving allocations: the public handle
-    // (`host_ok`) and a follower's command payload buffer.
+    // (`host_ok`), a follower's command payload buffer and the engine session history.
     KimiFastStatus reserve_copy_arena(bool host_ok) {
         const bool copies = eng->sched && eng->has_dspark_loaded() && eng->sam_enabled && eng->sam_bypass_enabled;
-        if (host_ok && eng->cfg.rank != 0u && eng->has_ctrl) {
-            try {
+        try {
+            if (host_ok && eng->cfg.rank != 0u && eng->has_ctrl) {
                 eng->follower_tok_buf.reserve(std::max<uint32_t>(eng->max_context_tokens, kFollowerPrefillMaxTokens));
-            } catch (const std::bad_alloc&) {
-                host_ok = false;
             }
+            // The engine session history holds the committed tokens of the single-session API (below kv_cap) and,
+            // without per-sequence indexes, of the C=1 batch sequence (up to seq_token_bound): appends never allocate.
+            size_t session_cap = size_t(eng->kv_cap) + KIMI_MAX_DECODE_M;
+            if (!eng->seq_sams.enabled()) {
+                session_cap = std::max<size_t>(session_cap, size_t(eng->seq_token_bound(0u)) + KIMI_MAX_DECODE_M);
+            }
+            if (host_ok) eng->session.reserve(session_cap);
+        } catch (const std::bad_alloc&) {
+            host_ok = false;
         }
         uint8_t ready = (host_ok && (!copies || eng->ensure_batch_arena_ready(false))) ? 1u : 0u;
         uint8_t all_ready = ready;
@@ -2341,6 +2348,14 @@ static void c1_note_spec_commit(kimi::KimiEngine* eng, const KimiStepState* host
     }
 }
 
+// exec_verify_local drafts exactly when this holds; the drafted tree's rows (kv_len + depth, below pos_cap by
+// spec_cap) then replace the caller's row positions. Shared with the pre-broadcast check of kimi_fast_step_verify.
+static bool verify_drafts(const kimi::KimiEngine* eng, const KimiStepState* host_state, bool allow_dspark,
+                          uint32_t spec_cap) {
+    return allow_dspark && eng->graphs_captured && eng->has_dspark_ctx() && eng->cfg.enable_dspark != 0u &&
+           host_state->active_rows == 1u && spec_cap >= 2u;
+}
+
 KimiFastStatus exec_verify_local(kimi::KimiEngine* eng, const KimiStepState* host_state,
                                  uint32_t* out_accepted_tokens, uint32_t* out_num_accepted,
                                  double* out_draft_ms = nullptr,
@@ -2364,9 +2379,7 @@ KimiFastStatus exec_verify_local(kimi::KimiEngine* eng, const KimiStepState* hos
     const uint32_t pos_cap = (scheduler_backed && eng->sharded_kv) ? eng->max_context_tokens : eng->kv_cap;
     const uint32_t spec_cap = kimi::spec_boost::spec_horizon_row_cap(
         eng->dspark_budget_B(), host_state->kv_len, pos_cap, KIMI_IDX_KEEP, max_accept_cap);
-    bool run_dspark_spec = (allow_dspark && eng->graphs_captured && eng->has_dspark_ctx() &&
-                            eng->cfg.enable_dspark != 0u && host_state->active_rows == 1u &&
-                            spec_cap >= 2u);
+    bool run_dspark_spec = verify_drafts(eng, host_state, allow_dspark, spec_cap);
 
     KimiStepState eff_state = *host_state;
     DSparkDraftTree draft_tree{};
@@ -2952,12 +2965,15 @@ int32_t exec_batch_acquire_local(
         host_ok = false;
     }
     const bool reclaim = eng->has_ctrl || eng->side_commit_fence != kimi::KimiEngine::SideCommitFence::idle;
-    const bool ready = eng->wait_pending_side_commit(eng->stream_main) &&
-                       (!reclaim || cudaStreamSynchronize(eng->stream_main) == cudaSuccess);
+    bool ready = eng->wait_pending_side_commit(eng->stream_main) &&
+                 (!reclaim || cudaStreamSynchronize(eng->stream_main) == cudaSuccess);
+    // Reclaim before the fence (the stream is idle once `ready`), so a scheduler fault it raises fails the fence on
+    // every rank instead of reaching the restore votes or sequence creation.
+    if (ready && reclaim) sched_v7_reclaim_retired_slots(eng->sched, sched_v7_current_epoch(eng->sched));
+    ready = ready && eng->with_sched_fault(KIMI_BATCH_OK) == KIMI_BATCH_OK;
     // Agree before entering either prefix restore or the acquire digest.
     int32_t fence_rc = agree_acquire_fence(eng, ready, host_ok);
     if (fence_rc != KIMI_BATCH_OK) return fence_rc;
-    if (reclaim) sched_v7_reclaim_retired_slots(eng->sched, sched_v7_current_epoch(eng->sched));
 
     // Opt-in 6-rank lockstep L2 NVMe prefix restore into L1 RAM radix cache
     if (nvme_probe) {
@@ -3076,6 +3092,7 @@ int32_t exec_batch_acquire_local(
                     }
                 }
                 if (local_ok && cudaStreamSynchronize(eng->stream_main) != cudaSuccess) local_ok = 0u;
+                if (eng->with_sched_fault(KIMI_BATCH_OK) != KIMI_BATCH_OK) local_ok = 0u;  // then the digest fails
                 uint8_t all_ok = local_ok;
                 if (eng->has_ctrl &&
                     !kimi_comm_v5_ctrl_allreduce_and_bytes(eng->comm, &local_ok, &all_ok, 1u)) {
@@ -3100,6 +3117,7 @@ int32_t exec_batch_acquire_local(
         eng->sched, prompt_tokens, n_prompt, max_tokens, seed, 1u, &sid, &pm);
     int32_t local_rc = (st == SCHED_OK) ? KIMI_BATCH_OK
                      : ((st == SCHED_ERR_ADMISSION) ? KIMI_BATCH_ERR_ADMISSION : int32_t(st));
+    local_rc = eng->with_sched_fault(local_rc);
     // sched_v7_seq_create zeros a fresh kda_root_slot on stream 0; sync stream 0 before the
     // non-blocking eng->stream_main reads the slot, and before the digest so a failure is agreed.
     if (local_rc == KIMI_BATCH_OK && pm.matched_tokens == 0u && cudaStreamSynchronize(0) != cudaSuccess) {
@@ -3166,28 +3184,12 @@ int32_t exec_batch_acquire_local(
     return KIMI_BATCH_OK;
 }
 
-// Grows a sequence's token history by `extra` tokens before a step's status vote, so the append after the commit
-// cannot fail on one rank only. Doubles up to the context limit; false on host allocation failure.
-static bool reserve_seq_history(kimi::KimiEngine* eng, kimi::BatchSeqMeta& m, size_t extra) noexcept {
-    const size_t need = m.all_tokens.size() + extra;
-    if (need <= m.all_tokens.capacity()) return true;
-    try {
-        m.all_tokens.reserve(std::max(need, std::min(size_t(eng->max_context_tokens) + 1u, 2u * m.all_tokens.capacity())));
-        return true;
-    } catch (const std::bad_alloc&) {}
-    try {
-        m.all_tokens.reserve(need);
-        return true;
-    } catch (const std::bad_alloc&) {
-        return false;
-    }
-}
-
 // Non-destructive cross-rank agreement for operations that may return recoverable KIMI_BATCH_ERR_ADMISSION.
 // Uses ctrl_allreduce_and_bytes (never closes ctrl_fds on unanimous OK or unanimous ADMISSION) and
 // falls through to fatal sync_ctrl_status only on hard errors or cross-rank disagreement.
 int32_t agree_recoverable_status(kimi::KimiEngine* eng, int32_t local_rc) {
     if (!eng || !eng->has_ctrl) return local_rc;
+    local_rc = eng->with_sched_fault(local_rc);
     uint8_t local_b = (local_rc == KIMI_BATCH_OK) ? 1u
                     : ((local_rc == KIMI_BATCH_ERR_ADMISSION) ? 2u : 0u);
     uint8_t global_b = 0u;
@@ -3216,7 +3218,6 @@ int32_t exec_batch_c1_fast_prefill(kimi::KimiEngine* eng, uint32_t sid, KimiBatc
     auto& m = eng->batch_seqs[sid];
     {
         int32_t frc = eng->flush_c1_mirror_to_sched(eng->stream_main);
-        if (frc == KIMI_BATCH_OK && !reserve_seq_history(eng, m, 1u)) frc = KIMI_BATCH_ERR_OOM;  // first token
         frc = agree_recoverable_status(eng, frc);
         if (frc != KIMI_BATCH_OK) return frc;
     }
@@ -3705,11 +3706,6 @@ struct C1DecodeStep {
             }
             pre_rc = map_sched_err(pst);
         }
-        // Appending the accepted tokens after the commit must not be able to fail on one rank only.
-        if (pre_rc == KIMI_BATCH_OK &&
-            (!reserve_seq_history(eng, m, step_accept_cap) || !eng->session.reserve_more(step_accept_cap))) {
-            pre_rc = KIMI_BATCH_ERR_OOM;
-        }
 
         bool     ran_sharded_scr_ensure = false;
         uint32_t sharded_scr_need_cap   = 0u;
@@ -3775,6 +3771,7 @@ struct C1DecodeStep {
                 }
             }
         }
+        pre_rc = eng->with_sched_fault(pre_rc);
         if (eng->has_ctrl && det_need_ctrl_sync) {
             // Agree on both status (OK iff global_cap > 0) AND exact min(step_accept_cap) across all
             // ranks in a single 2-byte unary-mask allreduce-AND so asymmetric admission fallback never
@@ -3785,7 +3782,8 @@ struct C1DecodeStep {
             uint8_t local_m[2]  = {uint8_t(lmask & 0xFFu), uint8_t(lmask >> 8u)};
             uint8_t global_m[2] = {};
             if (kimi_comm_v5_ctrl_allreduce_and_bytes(eng->comm, local_m, global_m, sizeof(local_m)) == 0) {
-                pre_rc = (pre_rc != KIMI_BATCH_OK) ? pre_rc : KIMI_BATCH_ERR_STATE;
+                // The control channel failed (and is closed): fatal, never a recoverable ADMISSION.
+                pre_rc = (pre_rc != KIMI_BATCH_OK && pre_rc != KIMI_BATCH_ERR_ADMISSION) ? pre_rc : KIMI_BATCH_ERR_RDMA;
             } else {
                 const uint32_t gmask = uint32_t(global_m[0]) | (uint32_t(global_m[1]) << 8u);
                 uint32_t global_cap = 0u;
@@ -3795,7 +3793,9 @@ struct C1DecodeStep {
                 if (global_cap == 0u) {
                     // Some rank failed. A unanimous ADMISSION (no rank could reserve even one row) is a clean
                     // rejection: nothing has run, failed reservations were rolled back, and the switch above (if
-                    // any) is identical everywhere. Any other outcome is fatal on every rank.
+                    // any) is identical everywhere. Leaves evicted before the reservation failed stay evicted:
+                    // acceptable only because eviction is deterministic and identical on every rank (Test 10f).
+                    // Any other outcome is fatal on every rank.
                     pre_rc = eng->sync_ctrl_status(pre_rc, true);
                     if (pre_rc == KIMI_BATCH_OK) pre_rc = KIMI_BATCH_ERR_STATE;
                 } else {
@@ -4460,7 +4460,8 @@ int32_t exec_isolated_copy(kimi::KimiEngine* eng, uint32_t sid, uint32_t pos, Ki
     } unwind{eng};
     bool ready = eng->batch_arena.initialized || borrow_prefill_arena(eng, pos);
     if (eng->has_ctrl) {
-        uint8_t mine = ready, all = 0;
+        // A scheduler fault votes "not ready"; the status vote below then fails on every rank.
+        uint8_t mine = (ready && eng->with_sched_fault(KIMI_BATCH_OK) == KIMI_BATCH_OK) ? 1u : 0u, all = 0;
         if (!kimi_comm_v5_ctrl_allreduce_and_bytes(eng->comm, &mine, &all, 1)) return KIMI_BATCH_ERR_RDMA;
         ready = all != 0;
     }
@@ -4627,10 +4628,10 @@ int32_t exec_batch_step_local(
 }
 
 // Releases a sequence on this rank. The scheduler releases first (it cannot fail for want of an epoch event: it
-// falls back to a stream synchronize, see sched_v7_seq_release); the engine forgets the sequence only after that, so
-// a failure leaves it active here and visible to a retry. Every non-OK result is fatal for the cluster: rank 0
-// closes the control channel (kimi_fast_seq_release) and a follower leaves its command loop, so no rank serves on
-// with ownership state the others do not share. No new control message on any path.
+// falls back to a stream synchronize, see sched_v7_seq_release) and either retires everything or nothing; the engine
+// forgets the sequence only after that. The caller votes the result on every rank (CTRL_BATCH_RELEASE is followed
+// by one sync_ctrl_status exchange): any non-OK result is fatal for the cluster, so no rank serves on with
+// ownership state the others do not share.
 int32_t exec_batch_release_local(kimi::KimiEngine* eng, uint32_t seq_id) {
     if (!eng || !eng->sched) return KIMI_BATCH_ERR_STATE;
     if (seq_id >= SCHED_MAX_SEQS || !eng->batch_seqs[seq_id].active) return KIMI_BATCH_ERR_NOT_FOUND;
@@ -4682,13 +4683,13 @@ KimiFastStatus kimi_fast_step_verify(KimiFastHandle* h, const KimiStepState* hos
         return KIMI_FAST_ERR_INVALID_ARG;
     }
     auto* eng = h->eng;
-    // exec_verify_local rejects a row at or past the context capacity; followers treat that as fatal, so reject
-    // before broadcasting.
-    for (uint32_t i = 0u; i < host_state->active_rows; i++) {
+    // exec_verify_local rejects a verified row at or past the context capacity; followers treat that as fatal, so
+    // reject before broadcasting. The caller's positions are verified only when the step does not draft.
+    const uint32_t ss_spec_cap = kimi::spec_boost::spec_horizon_row_cap(
+        eng->dspark_budget_B(), host_state->kv_len, eng->kv_cap, KIMI_IDX_KEEP, 0u);
+    for (uint32_t i = 0u; i < host_state->active_rows && !verify_drafts(eng, host_state, true, ss_spec_cap); i++) {
         if (eng->graphs_captured && host_state->positions[i] >= eng->kv_cap) return KIMI_FAST_ERR_INVALID_ARG;
     }
-    // The committed tokens are appended to the session history after verification; reserve before broadcasting.
-    if (!eng->session.reserve_more(KIMI_MAX_DECODE_M)) return KIMI_FAST_ERR_OOM;
     auto t0 = eng->timing_on ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
     if (eng->cfg.rank == 0 && eng->has_ctrl) {
         CtrlCmd cmd{CTRL_VERIFY, host_state->seq_id, host_state->active_rows, host_state->kv_len};
@@ -4744,7 +4745,7 @@ KimiFastStatus kimi_fast_prefill_chunk(KimiFastHandle* h, uint32_t seq_id, const
     auto* eng = h->eng;
     // Reject what a follower would reject (its CTRL_PREFILL bound, exec_prefill_local's range check) before the
     // broadcast: followers treat a failed chunk as fatal.
-    if (num_tokens > kFollowerPrefillMaxTokens ||
+    if ((eng->has_ctrl && num_tokens > kFollowerPrefillMaxTokens) ||
         (eng->graphs_captured && uint64_t(start_pos) + uint64_t(num_tokens) > uint64_t(eng->kv_cap))) {
         return KIMI_FAST_ERR_INVALID_ARG;
     }
@@ -4844,11 +4845,6 @@ KimiFastStatus kimi_fast_run_follower(KimiFastHandle* h) {
             KimiStepState s{};
             if (kimi_comm_v5_recv_ctrl(eng->comm, &s, sizeof(s)) == 0) return KIMI_FAST_ERR_RDMA;
             if (s.active_rows == 0u || s.active_rows > KIMI_MAX_DECODE_M) return KIMI_FAST_ERR_INVALID_ARG;
-            if (!eng->session.reserve_more(KIMI_MAX_DECODE_M)) {
-                std::fprintf(stderr, "[kimi_fast r%u] follower CTRL_VERIFY: session history reservation failed\n",
-                             eng->cfg.rank);
-                return KIMI_FAST_ERR_OOM;
-            }
             KimiFastStatus vrc = run_verify_ares_checked(eng, [&] {
                 return exec_verify_local(eng, &s, nullptr, nullptr, nullptr, nullptr, nullptr,
                                          true, false, nullptr, 0u, nullptr, eng->single_top_logprobs);
@@ -4925,9 +4921,10 @@ KimiFastStatus kimi_fast_run_follower(KimiFastHandle* h) {
                 return KIMI_FAST_ERR_CUDA;
             }
         } else if (cmd.op == CTRL_BATCH_RELEASE) {
-            // Rank 0 broadcasts only a sequence it holds active, so NOT_FOUND here is a divergence: any failure
-            // is fatal, as on rank 0.
+            // Rank 0 broadcasts only a sequence it holds active, so NOT_FOUND here is a divergence. Every rank's
+            // release result goes into one status vote; any failure is fatal everywhere.
             int32_t rrc = exec_batch_release_local(eng, cmd.seq_id);
+            rrc = eng->sync_ctrl_status(rrc);
             if (rrc != KIMI_BATCH_OK) {
                 std::fprintf(stderr, "[kimi_fast r%u] follower CTRL_BATCH_RELEASE failed: rrc=%d (seq_id=%u)\n",
                              eng->cfg.rank, rrc, cmd.seq_id);
@@ -5144,8 +5141,10 @@ int32_t kimi_fast_seq_release(KimiFastHandle* h, uint32_t seq_id) {
             return KIMI_BATCH_ERR_RDMA;
         }
     }
-    // The followers have been told to release: a local failure is fatal (stop the mesh, close control).
-    const int32_t rrc = exec_batch_release_local(eng, seq_id);
+    // The followers have been told to release. Every rank's result goes into one status vote, so rank 0 reports OK
+    // only for a release all six completed; any failure is fatal (stop the mesh, close control).
+    int32_t rrc = exec_batch_release_local(eng, seq_id);
+    if (eng->has_ctrl) rrc = eng->sync_ctrl_status(rrc);
     if (rrc != KIMI_BATCH_OK) {
         std::fprintf(stderr, "[kimi_fast r%u] seq_release(%u) failed: rc=%d\n", eng->cfg.rank, seq_id, rrc);
         return acquire_exception_status(h, rrc);

@@ -12,7 +12,6 @@
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
-#include <new>
 #include <vector>
 
 namespace kimi::spec_boost {
@@ -31,23 +30,6 @@ public:
         if (count == 0u) return;
         tokens_.insert(tokens_.end(), tokens, tokens + count);
         if (sam) sam_grace_ingest_session(sam, tokens, count);
-    }
-
-    // Grows the capacity for `count` more tokens (doubling), so the next append of up to `count` tokens does not
-    // allocate for the history. False on host allocation failure, with the history unchanged.
-    bool reserve_more(size_t count) noexcept {
-        const size_t need = tokens_.size() + count;
-        if (need <= tokens_.capacity()) return true;
-        try {
-            tokens_.reserve(std::max(need, 2u * tokens_.capacity()));
-            return true;
-        } catch (const std::bad_alloc&) {}
-        try {
-            tokens_.reserve(need);
-            return true;
-        } catch (const std::bad_alloc&) {
-            return false;
-        }
     }
 
     // all_tokens: the sequence's committed tokens followed by its pending root (committed_pos of them committed).
