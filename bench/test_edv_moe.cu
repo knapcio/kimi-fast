@@ -19,7 +19,8 @@
 //      b. Draft-row rel_L2 and cosine vs full top-16 for U_keep = 24, 28, 32, 36 (and pinned-only), with U_keep 32
 //         and 36 also without renormalization (KIMI_TURBO_EDV_RENORM=0).
 //      c. Cold-L2 latency of dispatch + FC1 + Down + reduce per layer and projected x92 ms/step, and its growth
-//         per extra verified row from M = 6 to 12 (full top-16 vs capped).
+//         per extra verified row from M = 6 to 12 (full top-16 vs capped). 2a-2c launch each M with its production
+//         static C=1 bucket bound (max_m = M); part 1 keeps the generic 16-row graph bound and explicit M.
 //   The outputs are this rank's TP6 slice of the routed MoE sum (the other ranks hold the other column slices).
 #include "kimi_kernels.cuh"
 #include "kimi_moe_decode_wht.h"
@@ -169,9 +170,11 @@ void upload(const Bufs& b, const Routing& R, uint32_t M, const float* pp, bool t
 
 enum class Mode { Default, Edv };
 
+// Launch bound: `bound` when nonzero (the engine's static C=1 bucket graphs record max_m = the bucket width, 6 / 8 /
+// 10 / 12), else MAXM (graph_style: the 16-row bound of the generic graphs) or M (explicit launch).
 void run_moe(const Bufs& b, const MoeDecodeWht* w, uint32_t M, bool graph_style, Mode mode, uint32_t cap,
-             bool renorm = true) {
-    const uint32_t em = graph_style ? MAXM : M;
+             bool renorm = true, uint32_t bound = 0u) {
+    const uint32_t em = bound ? bound : graph_style ? MAXM : M;
     const uint32_t mg = std::min<uint32_t>(256u, em * K);
     if (mode == Mode::Edv) {
         launch_moe_group_dispatch(b.ids, b.gates, b.groups, b.ng, b.state, em, b.st, w, b.x, b.pp, cap, renorm);
@@ -191,10 +194,10 @@ struct Result {
 };
 
 Result run_get(const Bufs& b, const MoeDecodeWht* w, const Routing& R, uint32_t M, const float* pp, bool tree_flag,
-               bool graph_style, Mode mode, uint32_t cap, bool renorm = true) {
+               bool graph_style, Mode mode, uint32_t cap, bool renorm = true, uint32_t bound = 0u) {
     upload(b, R, M, pp, tree_flag, b.st);
     CK(cudaMemsetAsync(b.out, 0xFF, size_t(MAXM) * W * 4u, b.st));  // NaN canary
-    run_moe(b, w, M, graph_style, mode, cap, renorm);
+    run_moe(b, w, M, graph_style, mode, cap, renorm, bound);
     CK(cudaStreamSynchronize(b.st));
     Result r;
     r.out.resize(size_t(M) * W);
@@ -672,7 +675,8 @@ struct Acc {
 };
 
 // Real-pack sweep: unique-expert cap (1 = pinned only: row 0 + one pick per draft row) x draft-row gate
-// renormalization (KIMI_TURBO_EDV_RENORM), at verify widths M = 6..12 (static C=1 buckets).
+// renormalization (KIMI_TURBO_EDV_RENORM), at verify widths M = 6..12, each launched with its production static C=1
+// bucket bound (verify_caps: max_m = M = 6 / 8 / 10 / 12), so dispatch grids and group bounds match the live graphs.
 struct EdvCfg { uint32_t cap; bool renorm; };
 constexpr EdvCfg kCfgs[] = {{24u, true}, {28u, true}, {32u, true}, {32u, false},
                             {36u, true}, {36u, false}, {1u, true}};
@@ -707,9 +711,9 @@ Routing routing_prefix(const Routing& R, uint32_t M) {
 // Draft-row quality of every config vs full top-16 on one layer; row 0 must stay bit-identical.
 void sweep_quality(const Bufs& b, const MoeDecodeWht* w, const float* pp, SweepM& s, uint32_t layer) {
     for (const Routing& R : s.ctx) {
-        const Result full = run_get(b, w, R, s.M, pp, true, true, Mode::Default, 0u);
+        const Result full = run_get(b, w, R, s.M, pp, true, true, Mode::Default, 0u, true, s.M);
         for (uint32_t c = 0; c < NCFG; c++) {
-            const Result got = run_get(b, w, R, s.M, pp, true, true, Mode::Edv, kCfgs[c].cap, kCfgs[c].renorm);
+            const Result got = run_get(b, w, R, s.M, pp, true, true, Mode::Edv, kCfgs[c].cap, kCfgs[c].renorm, s.M);
             s.row0_runs++;
             if (!row_bits_equal(full.out, got.out, 0u)) s.row0_bad++;
             Acc& a = s.acc[c];
@@ -729,7 +733,7 @@ void sweep_quality(const Bufs& b, const MoeDecodeWht* w, const float* pp, SweepM
 }
 
 // Cold-L2 latency (dispatch + FC1 + Down + reduce) of full top-16 and every config on one layer: interleaved,
-// order rotated every iteration, graph-style launch bound 16 as in the engine's static C=1 graphs.
+// order rotated every iteration, launch bound = the production bucket width (M = 6 -> 6, ..., 12 -> 12).
 void sweep_timing(const Bufs& b, const MoeDecodeWht* w, const float* pp, SweepM& s, cudaEvent_t e0, cudaEvent_t e1) {
     const uint64_t flush_n = FLUSH_BYTES / 16u;
     for (uint32_t it = 0; it < ITERS; it++) {
@@ -739,8 +743,8 @@ void sweep_timing(const Bufs& b, const MoeDecodeWht* w, const float* pp, SweepM&
             upload(b, R, s.M, pp, true, b.st);
             l2_flush_kernel<<<192, 256, 0, b.st>>>(b.flush, flush_n, b.sink);
             CK(cudaEventRecord(e0, b.st));
-            if (p == NCFG) run_moe(b, w, s.M, true, Mode::Default, 0u);
-            else run_moe(b, w, s.M, true, Mode::Edv, kCfgs[p].cap, kCfgs[p].renorm);
+            if (p == NCFG) run_moe(b, w, s.M, true, Mode::Default, 0u, true, s.M);
+            else run_moe(b, w, s.M, true, Mode::Edv, kCfgs[p].cap, kCfgs[p].renorm, s.M);
             CK(cudaEventRecord(e1, b.st));
             CK(cudaEventSynchronize(e1));
             float ms = 0.0f;
@@ -750,15 +754,17 @@ void sweep_timing(const Bufs& b, const MoeDecodeWht* w, const float* pp, SweepM&
     }
 }
 
-// Dispatch kernel alone (hot, M = 6): default vs armed EDV cap 36 with and without renormalization.
+// Dispatch kernel alone (hot, M = 6, production bucket bound 6): default vs armed EDV cap 36 with and without
+// renormalization.
 void dispatch_timing(const Bufs& b, const MoeDecodeWht* w, const Routing& R, const float* pp, cudaEvent_t e0,
                      cudaEvent_t e1, std::vector<float>* t) {
+    constexpr uint32_t kM = 6u;
     for (uint32_t it = 0; it < ITERS; it++) {
         for (uint32_t q = 0; q < 3u; q++) {
-            upload(b, R, 6u, pp, true, b.st);
+            upload(b, R, kM, pp, true, b.st);
             CK(cudaEventRecord(e0, b.st));
-            if (q == 0u) launch_moe_group_dispatch(b.ids, b.gates, b.groups, b.ng, b.state, MAXM, b.st, w, b.x);
-            else launch_moe_group_dispatch(b.ids, b.gates, b.groups, b.ng, b.state, MAXM, b.st, w, b.x, b.pp, 36u,
+            if (q == 0u) launch_moe_group_dispatch(b.ids, b.gates, b.groups, b.ng, b.state, kM, b.st, w, b.x);
+            else launch_moe_group_dispatch(b.ids, b.gates, b.groups, b.ng, b.state, kM, b.st, w, b.x, b.pp, 36u,
                                            q == 1u);
             CK(cudaEventRecord(e1, b.st));
             CK(cudaEventSynchronize(e1));
@@ -792,8 +798,8 @@ void rel_means(const Acc& a, uint32_t M, const float* pp, double& mean, double& 
 void report_sweep(const std::vector<SweepM>& sw, const float* pp, uint32_t n_layers) {
     for (const SweepM& s : sw) {
         const float uf = median(s.t_full);
-        std::printf("\n  [M=%u] full top-16: U = %.1f unique experts, cold-L2 %.1f us/layer (%.2f ms/step x92); "
-                    "row 0 bit-identical in %u/%u runs\n", s.M, s.u_full, uf, uf * 92.0f / 1000.0f,
+        std::printf("\n  [M=%u, launch bound %u] full top-16: U = %.1f unique experts, cold-L2 %.1f us/layer "
+                    "(%.2f ms/step x92); row 0 bit-identical in %u/%u runs\n", s.M, s.M, s.u_full, uf, uf * 92.0f / 1000.0f,
                     s.row0_runs - s.row0_bad, s.row0_runs);
         std::printf("  %-17s %6s %9s %8s %8s %8s %8s %8s %8s   relL2 per draft row r1..r%u\n", "config", "U", "us/layer",
                     "ms x92", "vs full", "relL2", "pp-wtd", "worst", "min cos", s.M - 1u);

@@ -251,9 +251,13 @@ void turbo_expand_v7_kernel(const uint8_t* __restrict__ tw, const uint8_t* __res
 }
 
 // ============================================================================
-// 3. W4A8 decode GEMV (M = 1..16), multi-segment, split-K across WK warps.
+// 3. W4A8 decode GEMV (M = 1..16, and 17..64 explicit rows), multi-segment, split-K across WK warps.
 //    Same activation fragments, scale handling and reduction order as kimi_mxfp8_gemv_q4_kernel;
 //    each lane streams one 8-byte W4 word pair per 8x64 tile instead of 16 MXFP8 bytes + 2 shuffles.
+//    TILES > 1 serves 17..64 explicit rows (wide verification, C >= 6 batches): every CTA streams its weight
+//    tiles once and applies each one to all TILES 16-row activation tiles, like the MXFP8 and W6A8 GEMVs. Each
+//    accumulator sees the same MMA sequence (same weights, scales and K order) as in a 16-row launch, so every
+//    output is bit-identical to the 16-row path; only the weight traffic drops (TILES x -> 1 x).
 // ============================================================================
 struct W4SegPack {
     W4Seg    s[8];
@@ -261,8 +265,8 @@ struct W4SegPack {
     uint32_t num;
 };
 
-template <int MT, int WN, int WK, int KU, int OCC>
-__global__ __launch_bounds__(WN * WK * 32, OCC)
+template <int MT, int WN, int WK, int KU, int OCC, int TILES = 1>
+__global__ __launch_bounds__(WN * WK * 32, (TILES > 1 && OCC > 2) ? 2 : OCC)
 void kimi_w4a8_gemv_kernel(
     const uint8_t* __restrict__ xq,
     const uint8_t* __restrict__ xs,
@@ -271,12 +275,14 @@ void kimi_w4a8_gemv_kernel(
     const KimiStepState* __restrict__ d_state,
     uint32_t explicit_m)
 {
+    static_assert(TILES >= 1 && TILES <= 4, "W4A8 GEMV covers 1..4 activation tiles (<= 64 rows)");
     constexpr int ROWS_CTA = WN * 8 * MT;
+    constexpr uint32_t MAX_ROWS = 16u * TILES;
     uint32_t M = d_state ? d_state->active_rows : explicit_m;
     if (M == 0u) return;
-    if (M > KIMI_MAX_DECODE_M) M = KIMI_MAX_DECODE_M;
+    if (M > MAX_ROWS) M = MAX_ROWS;
 
-    __shared__ float sm_red[WK][16][ROWS_CTA + 4];
+    __shared__ float sm_red[WK][MAX_ROWS][ROWS_CTA + 4];
 
     const uint32_t warp = threadIdx.x >> 5u;
     const uint32_t lane = threadIdx.x & 31u;
@@ -302,12 +308,13 @@ void kimi_w4a8_gemv_kernel(
     const uint32_t p1 = (P * (wi_k + 1u)) / WK;
     const uint64_t pol = l2_evict_first_policy();
 
-    float c[MT][4];
+    float c[TILES][MT][4];
     const uint8_t* wrow[MT];
     const uint8_t* srow[MT];
 #pragma unroll
     for (int i = 0; i < MT; i++) {
-        c[i][0] = c[i][1] = c[i][2] = c[i][3] = 0.0f;
+#pragma unroll
+        for (int tt = 0; tt < TILES; tt++) c[tt][i][0] = c[tt][i][1] = c[tt][i][2] = c[tt][i][3] = 0.0f;
         uint32_t nr = n0 + 8u * i;
         nr = (nr < N) ? nr : 0u;
         wrow[i] = W + uint64_t(nr >> 3u) * (uint64_t(K) * 4u) + lane * 8u;
@@ -315,13 +322,23 @@ void kimi_w4a8_gemv_kernel(
     }
 
     const uint32_t off = 16u * (t & 1u) + 8u * (t >> 1u);
-    const bool live0 = (g < M);
-    const bool live1 = (g + 8u < M);
-    const bool odd   = (lane & 1u) != 0u;
-    const uint8_t* arow0 = xq + uint64_t(live0 ? g : 0u) * K + off;
-    const uint8_t* arow1 = xq + uint64_t(live1 ? (g + 8u) : 0u) * K + off;
-    const uint8_t* srowa = xs + uint64_t(odd ? (live1 ? g + 8u : 0u) : (live0 ? g : 0u)) * KB;
-    const bool slive = odd ? live1 : live0;
+    const bool odd = (lane & 1u) != 0u;
+    // Activation tile tt covers rows 16*tt .. 16*tt+15; a row past M reads row 0 and its products are discarded.
+    bool live0[TILES], live1[TILES], slive[TILES];
+    const uint8_t* arow0[TILES];
+    const uint8_t* arow1[TILES];
+    const uint8_t* srowa[TILES];
+#pragma unroll
+    for (int tt = 0; tt < TILES; tt++) {
+        const uint32_t r0 = 16u * tt + g;
+        const uint32_t r1 = r0 + 8u;
+        live0[tt] = (r0 < M);
+        live1[tt] = (r1 < M);
+        arow0[tt] = xq + uint64_t(live0[tt] ? r0 : 0u) * K + off;
+        arow1[tt] = xq + uint64_t(live1[tt] ? r1 : 0u) * K + off;
+        srowa[tt] = xs + uint64_t(odd ? (live1[tt] ? r1 : 0u) : (live0[tt] ? r0 : 0u)) * KB;
+        slive[tt] = odd ? live1[tt] : live0[tt];
+    }
 
     uint2 ba[KU][MT], bb[KU][MT];
     auto load_w = [&](uint2 (&b)[KU][MT], uint32_t p) {
@@ -340,21 +357,33 @@ void kimi_w4a8_gemv_kernel(
             if (p + u >= p1) break;
             const uint32_t kb0 = 2u * (p + u);
             const uint32_t kb1 = kb0 + 1u;
-            const uint2 a0_0 = live0 ? __ldg(reinterpret_cast<const uint2*>(arow0 + kb0 * 32u)) : make_uint2(0u, 0u);
-            const uint2 a0_1 = live0 ? __ldg(reinterpret_cast<const uint2*>(arow0 + kb1 * 32u)) : make_uint2(0u, 0u);
-            const uint2 a1_0 = live1 ? __ldg(reinterpret_cast<const uint2*>(arow1 + kb0 * 32u)) : make_uint2(0u, 0u);
-            const uint2 a1_1 = live1 ? __ldg(reinterpret_cast<const uint2*>(arow1 + kb1 * 32u)) : make_uint2(0u, 0u);
-            const uint32_t sfap = slive ? uint32_t(__ldg(reinterpret_cast<const uint16_t*>(srowa + kb0))) : 0x7F7Fu;
-            const uint32_t sfa0 = sfap & 0xFFu;
-            const uint32_t sfa1 = sfap >> 8u;
+            uint2 a0_0[TILES], a0_1[TILES], a1_0[TILES], a1_1[TILES];
+            uint32_t sfa0[TILES], sfa1[TILES];
+            auto load_a = [&](int tt) {
+                a0_0[tt] = live0[tt] ? __ldg(reinterpret_cast<const uint2*>(arow0[tt] + kb0 * 32u)) : make_uint2(0u, 0u);
+                a0_1[tt] = live0[tt] ? __ldg(reinterpret_cast<const uint2*>(arow0[tt] + kb1 * 32u)) : make_uint2(0u, 0u);
+                a1_0[tt] = live1[tt] ? __ldg(reinterpret_cast<const uint2*>(arow1[tt] + kb0 * 32u)) : make_uint2(0u, 0u);
+                a1_1[tt] = live1[tt] ? __ldg(reinterpret_cast<const uint2*>(arow1[tt] + kb1 * 32u)) : make_uint2(0u, 0u);
+                const uint32_t sfap = slive[tt] ? uint32_t(__ldg(reinterpret_cast<const uint16_t*>(srowa[tt] + kb0)))
+                                                : 0x7F7Fu;
+                sfa0[tt] = sfap & 0xFFu;
+                sfa1[tt] = sfap >> 8u;
+            };
+            if constexpr (TILES == 1) load_a(0);
 #pragma unroll
             for (int i = 0; i < MT; i++) {
                 const uint32_t sfbp = uint32_t(__ldg(reinterpret_cast<const uint16_t*>(srow[i] + kb0)));
                 uint32_t b00, b01, b10, b11;
                 w4_word_to_b(b[u][i].x, b00, b01);
                 w4_word_to_b(b[u][i].y, b10, b11);
-                mma_a8w4_m16n8k32(c[i], a0_0.x, a1_0.x, a0_0.y, a1_0.y, b00, b01, sfa0, sfbp & 0xFFu);
-                mma_a8w4_m16n8k32(c[i], a0_1.x, a1_1.x, a0_1.y, a1_1.y, b10, b11, sfa1, sfbp >> 8u);
+#pragma unroll
+                for (int tt = 0; tt < TILES; tt++) {
+                    if constexpr (TILES > 1) load_a(tt);
+                    mma_a8w4_m16n8k32(c[tt][i], a0_0[tt].x, a1_0[tt].x, a0_0[tt].y, a1_0[tt].y, b00, b01,
+                                      sfa0[tt], sfbp & 0xFFu);
+                    mma_a8w4_m16n8k32(c[tt][i], a0_1[tt].x, a1_1[tt].x, a0_1[tt].y, a1_1[tt].y, b10, b11,
+                                      sfa1[tt], sfbp >> 8u);
+                }
             }
         }
     };
@@ -372,15 +401,19 @@ void kimi_w4a8_gemv_kernel(
     }
 
 #pragma unroll
-    for (int i = 0; i < MT; i++) {
-        const uint32_t col_base = wi_n * 8u * MT + i * 8u + 2u * t;
-        if (live0) {
-            sm_red[wi_k][g][col_base]      = c[i][0];
-            sm_red[wi_k][g][col_base + 1u] = c[i][1];
-        }
-        if (live1) {
-            sm_red[wi_k][g + 8u][col_base]      = c[i][2];
-            sm_red[wi_k][g + 8u][col_base + 1u] = c[i][3];
+    for (int tt = 0; tt < TILES; tt++) {
+#pragma unroll
+        for (int i = 0; i < MT; i++) {
+            const uint32_t col_base = wi_n * 8u * MT + i * 8u + 2u * t;
+            const uint32_t r0 = 16u * tt + g;
+            if (live0[tt]) {
+                sm_red[wi_k][r0][col_base]      = c[tt][i][0];
+                sm_red[wi_k][r0][col_base + 1u] = c[tt][i][1];
+            }
+            if (live1[tt]) {
+                sm_red[wi_k][r0 + 8u][col_base]      = c[tt][i][2];
+                sm_red[wi_k][r0 + 8u][col_base + 1u] = c[tt][i][3];
+            }
         }
     }
     __syncthreads();
@@ -416,8 +449,46 @@ void launch_w4a8_chunk(const uint8_t* xq, const uint8_t* xs, const W4Seg* segs, 
     const uint32_t total_n = sp.row0[num_segs];
     if (total_n == 0u) return;
     const uint32_t grid = (total_n + ROWS_CTA - 1u) / ROWS_CTA;
-    kimi_w4a8_gemv_kernel<MT, WN, WK, KU, OCC><<<grid, WN * WK * 32, 0, stream>>>(
-        xq, xs, sp, K, d_state, explicit_m);
+    // 17..64 explicit rows: one wide launch (weights streamed once). 3 (4) activation tiles cap the weight prefetch
+    // depth at 2 (1) tiles so the extra accumulators and activation fragments stay in registers (ptxas -v: 0 spills).
+    // KU only sets the prefetch depth, never the K order, so the outputs stay bit-identical to 16-row launches.
+    constexpr int KU_W = KU > 2 ? 2 : KU;
+    constexpr int KU_4 = 1;
+    const uint32_t tiles = d_state ? 1u : (explicit_m + KIMI_MAX_DECODE_M - 1u) / KIMI_MAX_DECODE_M;
+    if constexpr (MT > 1) {
+        // MT = 2 holds 2 x TILES accumulator sets and spills when wide: it keeps 16-row launches (same results).
+        if (tiles > 1u) {
+            for (uint32_t r0 = 0u; r0 < explicit_m; r0 += KIMI_MAX_DECODE_M) {
+                W4SegPack tp = sp;
+                for (uint32_t i = 0u; i < num_segs; i++) tp.s[i].out = sp.s[i].out + uint64_t(r0) * sp.s[i].N;
+                kimi_w4a8_gemv_kernel<MT, WN, WK, KU, OCC><<<grid, WN * WK * 32, 0, stream>>>(
+                    xq + uint64_t(r0) * K, xs + uint64_t(r0) * (K >> 5u), tp, K, nullptr,
+                    std::min<uint32_t>(KIMI_MAX_DECODE_M, explicit_m - r0));
+            }
+            return;
+        }
+        kimi_w4a8_gemv_kernel<MT, WN, WK, KU, OCC><<<grid, WN * WK * 32, 0, stream>>>(
+            xq, xs, sp, K, d_state, explicit_m);
+    } else {
+        switch (tiles) {
+        case 2u:
+            kimi_w4a8_gemv_kernel<MT, WN, WK, KU, OCC, 2><<<grid, WN * WK * 32, 0, stream>>>(
+                xq, xs, sp, K, nullptr, explicit_m);
+            return;
+        case 3u:
+            kimi_w4a8_gemv_kernel<MT, WN, WK, KU_W, OCC, 3><<<grid, WN * WK * 32, 0, stream>>>(
+                xq, xs, sp, K, nullptr, explicit_m);
+            return;
+        case 4u:
+            kimi_w4a8_gemv_kernel<MT, WN, WK, KU_4, OCC, 4><<<grid, WN * WK * 32, 0, stream>>>(
+                xq, xs, sp, K, nullptr, explicit_m);
+            return;
+        default:
+            kimi_w4a8_gemv_kernel<MT, WN, WK, KU, OCC><<<grid, WN * WK * 32, 0, stream>>>(
+                xq, xs, sp, K, d_state, explicit_m);
+            return;
+        }
+    }
 }
 
 using W4ChunkFn = void (*)(const uint8_t*, const uint8_t*, const W4Seg*, uint32_t, uint32_t,
@@ -438,6 +509,18 @@ const W4Cfg kW4Cfgs[] = {
     {"MT2_WN2_WK4_KU4_OCC2",  &launch_w4a8_chunk<2, 2, 4, 4, 2>},
 };
 constexpr int kNumW4Cfgs = int(sizeof(kW4Cfgs) / sizeof(kW4Cfgs[0]));
+
+// Automatic config of an explicit wide launch (17..48 rows of one 8-segment chunk; 49..64 rows run as <= 32-row
+// launches). Cold-L2 sweep on GB10 (bench/test_turbo_nvfp4, rank-0 L01 slices, one launch per config, interleaved):
+//   17..32 rows: WK8 (index 1 for total_n >= 4096 = kda_qkvg, else 0) — the 16-row split-K order, so these rows
+//                stay bit-identical to 16-row launches; qkvg M=24 ~174 us vs ~290 us as two 16-row launches.
+//   33..48 rows: WK4 (index 4 for small-N large-K = MoE down_proj, else 3) — the MXFP8 GEMV split-K order; qkvg
+//                M=48 ~260 us vs ~429 us as three 16-row launches (and ~330 us MXFP8). WK8 / WK16 4-tile launches
+//                lose (qkvg M=64: >= 567 us), hence the 32-row split above 48 rows.
+int w4_wide_cfg(uint64_t total_n, uint32_t K, uint32_t m) {
+    if (m <= 2u * KIMI_MAX_DECODE_M) return total_n >= 4096u ? 1 : 0;
+    return (total_n <= 1536u && K >= 4096u) ? 4 : 3;
+}
 constexpr uint32_t kMaxSplitSegs = 64u;  // segments one launch_mxfp8_gemv_multi call may split
 
 // ============================================================================
@@ -626,9 +709,9 @@ cudaError_t w4a8_gemv_launch(const uint8_t* xq, const uint8_t* xs, const W4Seg* 
                              uint32_t K, const KimiStepState* d_state, uint32_t explicit_m,
                              cudaStream_t stream, int cfg)
 {
+    const uint32_t max_m = d_state ? KIMI_MAX_DECODE_M : KIMI_MAX_VERIFY_ROWS;  // 17..64: one wide launch
     if (!xq || !xs || !segs || num_segs == 0u || K < 64u || (K & 63u) != 0u ||
-        (!d_state && (explicit_m == 0u || explicit_m > KIMI_MAX_DECODE_M)) || explicit_m > KIMI_MAX_DECODE_M ||
-        cfg >= kNumW4Cfgs) {
+        (!d_state && explicit_m == 0u) || explicit_m > max_m || cfg >= kNumW4Cfgs) {
         std::fprintf(stderr, "[turbo] launch_w4a8_gemv_multi invalid args (num_segs=%u K=%u M=%u cfg=%d)\n",
                      num_segs, K, explicit_m, cfg);
         return cudaErrorInvalidValue;
@@ -641,11 +724,25 @@ cudaError_t w4a8_gemv_launch(const uint8_t* xq, const uint8_t* xs, const W4Seg* 
             return cudaErrorInvalidValue;
         }
     }
+    // The automatic config splits explicit 49..64 rows into launches of <= 32 rows (rows, outputs offset).
+    const bool split = cfg < 0 && !d_state && explicit_m > 3u * KIMI_MAX_DECODE_M;
+    const uint32_t step = split ? 2u * KIMI_MAX_DECODE_M : std::max(explicit_m, 1u);
     for (uint32_t off = 0u; off < num_segs; off += 8u) {
         const uint32_t n = std::min(num_segs - off, 8u);
-        kW4Cfgs[cfg >= 0 ? cfg : 0].fn(xq, xs, segs + off, n, K, d_state, explicit_m, stream);
-        const cudaError_t err = cudaGetLastError();  // each 8-segment chunk launch is checked before the next
-        if (err != cudaSuccess) return err;
+        uint64_t total_n = 0ull;
+        for (uint32_t i = 0u; i < n; i++) total_n += segs[off + i].N;
+        for (uint32_t r0 = 0u; r0 == 0u || r0 < explicit_m; r0 += step) {
+            const uint32_t m = d_state ? explicit_m : std::min(step, explicit_m - r0);
+            W4Seg part[8];
+            for (uint32_t i = 0u; i < n; i++) {
+                part[i] = segs[off + i];
+                part[i].out = segs[off + i].out + uint64_t(r0) * segs[off + i].N;
+            }
+            const int c = cfg >= 0 ? cfg : (d_state || m <= KIMI_MAX_DECODE_M) ? 0 : w4_wide_cfg(total_n, K, m);
+            kW4Cfgs[c].fn(xq + uint64_t(r0) * K, xs + uint64_t(r0) * (K >> 5u), part, n, K, d_state, m, stream);
+            const cudaError_t err = cudaGetLastError();  // each launch is checked before the next
+            if (err != cudaSuccess) return err;
+        }
     }
     return cudaSuccess;
 }
@@ -658,28 +755,14 @@ TurboSplit split_fail(cudaError_t err, const char* what, uint32_t seg, uint32_t 
     return TurboSplit::kFailed;
 }
 
-// Launches the W4 segments. Up to 16 rows (or d_state-driven rows) run as one W4A8 GEMV launch; explicit 17..64
-// rows (Wave L-1 wide verification) run as consecutive 16-row tiles, so every row gets exactly the result of the
-// narrow path. Each tile offsets the activations, scales and outputs by its first row.
+// Launches the W4 segments with the automatic config: up to 16 rows (or d_state-driven rows) as one launch, explicit
+// 17..64 rows (wide verification) as wide launches that stream the W4 tiles once per <= 48 rows (w4_wide_cfg).
+// v1.3.0 ran 16-row launches here and re-read the weights per 16 rows (3x at C=16, B=48). 17..32 and 49..64 rows
+// stay bit-identical to that; 33..48 rows use the WK4 split-K order (= the MXFP8 GEMV on the expanded weights).
 cudaError_t launch_w4_rows(const uint8_t* xq, const uint8_t* xs, const W4Seg* w4s, uint32_t n4, uint32_t K,
                            const KimiStepState* d_state, uint32_t explicit_m, cudaStream_t stream)
 {
-    if (d_state || explicit_m <= KIMI_MAX_DECODE_M) {
-        return w4a8_gemv_launch(xq, xs, w4s, n4, K, d_state, explicit_m, stream, -1);
-    }
-    if (explicit_m > KIMI_MAX_VERIFY_ROWS) return cudaErrorInvalidValue;
-    W4Seg tile[kMaxSplitSegs];
-    for (uint32_t r0 = 0u; r0 < explicit_m; r0 += KIMI_MAX_DECODE_M) {
-        const uint32_t m = std::min<uint32_t>(KIMI_MAX_DECODE_M, explicit_m - r0);
-        for (uint32_t i = 0u; i < n4; i++) {
-            tile[i] = w4s[i];
-            tile[i].out = w4s[i].out + uint64_t(r0) * w4s[i].N;
-        }
-        const cudaError_t err = w4a8_gemv_launch(xq + uint64_t(r0) * K, xs + uint64_t(r0) * (K >> 5u),
-                                                 tile, n4, K, nullptr, m, stream, -1);
-        if (err != cudaSuccess) return err;
-    }
-    return cudaSuccess;
+    return w4a8_gemv_launch(xq, xs, w4s, n4, K, d_state, explicit_m, stream, -1);
 }
 
 // Segments of one launch_mxfp8_gemv_multi call, partitioned by registry format.

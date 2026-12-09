@@ -618,6 +618,13 @@ struct EngineInit {
             delete eng;
             return KIMI_FAST_ERR_OOM;
         }
+        // BF16-wire c_ms: each rank sends its routed MoE partial as BF16 (half the FP32 bytes) and every rank sums
+        // the six copies in FP32 in rank order 0..5 before the routed RMSNorm + MXFP8 (E4M3) quantization.
+        eng->cms_bf16 = true;
+        if (cfg->rank == 0u) {
+            std::fprintf(stderr, "[turbo r0] BF16-wire c_ms ON (lossy, opt-in): routed MoE AllReduce sends BF16, "
+                         "sums in FP32 in rank order\n");
+        }
         // Foveated-EDV MoE path_prob staging (64 B device + 64 B pinned); disarmed until a speculative verify.
         const uint32_t edv_max_u = kimi::turbo_edv_max_u();
         if (edv_max_u > 0u) {
@@ -999,6 +1006,11 @@ struct EngineInit {
                                   // 0 without --turbo, with the filter off or with renormalization (the default)
                                   ((eng->turbo && kimi::turbo_edv_max_u() > 0u && !kimi::turbo_edv_renorm())
                                        ? (1u << 25) : 0u) |
+                                  // --turbo EDV-aware C=1 verify horizon (v1.4; spec_horizon_turbo_edv_policy):
+                                  // v1.3.0 --turbo ranks pick other verify widths, so they must not mix
+                                  ((eng->turbo && eng->edv_max_u > 0u) ? (1u << 26) : 0u) |
+                                  // --turbo BF16-wire c_ms (routed MoE AllReduce, kimi_comm_v5_ar_bf16w_*)
+                                  (eng->cms_bf16 ? (1u << 27) : 0u) |
                                   // startup-only: draft-only W6A8 DSpark layers (no KV / output change)
                                   (kimi::KIMI_DSPARK_DRAFT_W6A8 ? (1u << 24) : 0u) |
                                   pf_wire_cut_bits;
@@ -1148,7 +1160,10 @@ struct EngineInit {
             // sharded_kv bits 18..28 (SH_TMP_MLA_CAP), and sched_ready bits 12..14 (KDA inter48,
             // MoE pre-WHT FC1 and post-WHT Down) because they can alter arithmetic/state. sched_ready bit 24
             // (draft-only W6A8 DSpark layers) is masked: the draft format never changes the KV cache. Bit 25
-            // (--turbo EDV without draft-row gate renormalization) is kept: it changes committed draft rows.
+            // (--turbo EDV without draft-row gate renormalization) is kept: it changes committed draft rows. Bit 26
+            // (--turbo EDV-aware verify horizon) is masked like the other horizon knobs (spec_dyn_m): it only
+            // changes how many rows are verified, and a request that commits an EDV-filtered draft row never
+            // publishes. Bit 27 (--turbo BF16-wire c_ms) is kept: it changes every MoE layer's output.
             // Full unmasked local_d is checked across ranks in KIMIV815.
             kimi::StartupDigest fp_d = local_d;
             fp_d.magic          = kimi::KIMI_V8_NVME_FP_MAGIC;
@@ -1163,7 +1178,7 @@ struct EngineInit {
             fp_d.spec_dyn_m     &= 1u;
             fp_d.sharded_kv     &= (1u | (0x7FFu << 18u));
             fp_d.sched_ready    &= (1u | (0xFFu << 3u) | (1u << 12u) | (1u << 13u) | (1u << 14u) | (1u << 15u) |
-                                    (3u << 22u) | (1u << 25u));
+                                    (3u << 22u) | (1u << 25u) | (1u << 27u));
             if (eng->opt_kda_slots == 0u &&
                 eng->num_layers >= 64u && eng->sched != nullptr) {
                 fp_d.kda_slab_slots = std::max<uint32_t>(eng->max_concurrency + 6u, 22u);

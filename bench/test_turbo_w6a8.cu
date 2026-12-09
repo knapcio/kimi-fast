@@ -794,8 +794,8 @@ void perf(const Mat& m, const DevMat& d, const Acts& a, int iters, cudaStream_t 
         const std::string mtag = m.name + " M=" + std::to_string(M);
         const double t8 = tm.median_us(st, iters, mtag + " MXFP8", [&] {
             return launch_mxfp8_gemv_multi(a.xq, a.xs, &s8, 1u, K, nullptr, M, nullptr, st); });
-        const double t4 = (M <= 16u) ? tm.median_us(st, iters, mtag + " W4A8", [&] {
-            return launch_w4a8_gemv_multi(a.xq, a.xs, &s4, 1u, K, nullptr, M, st, -1); }) : 0.0;
+        const double t4 = tm.median_us(st, iters, mtag + " W4A8", [&] {
+            return launch_w4a8_gemv_multi(a.xq, a.xs, &s4, 1u, K, nullptr, M, st, -1); });
         const double t6 = tm.median_us(st, iters, mtag + " W6A8", [&] {
             return launch_w6a8_gemv_multi(a.xq, a.xs, &s6, 1u, K, nullptr, M, st, -1); });
         if (t8 < 0.0 || t4 < 0.0 || t6 < 0.0) continue;  // reported by median_us
@@ -895,11 +895,10 @@ void registry_mixed(const DevMat& d, const Acts& a, __nv_bfloat16* const* y, cud
                            "mixed W6 + W4 + MXFP8 launch_mxfp8_gemv_multi", tag);
         const W6Seg r6{d.w6, d.s6, y[3], N};
         ok = ok && launched(launch_w6a8_gemv_multi(a.xq, a.xs, &r6, 1u, K, nullptr, M, st), "direct W6A8", tag);
-        for (uint32_t r0 = 0u; r0 < M && ok; r0 += 16u) {
-            const W4Seg r4{d.w4, d.s4, y[4] + size_t(r0) * N, N};
-            ok = launched(launch_w4a8_gemv_multi(a.xq + size_t(r0) * K, a.xs + size_t(r0) * K / 32u, &r4, 1u, K,
-                                                 nullptr, std::min(16u, M - r0), st), "direct W4A8 tile", tag);
-        }
+        // The direct W4A8 launch with the automatic config (one wide launch for 17..64 rows) is exactly what the
+        // registry dispatch runs; its relation to 16-row launches is checked in bench/test_turbo_nvfp4.
+        const W4Seg r4{d.w4, d.s4, y[4], N};
+        ok = ok && launched(launch_w4a8_gemv_multi(a.xq, a.xs, &r4, 1u, K, nullptr, M, st), "direct W4A8", tag);
         const Fp8Seg r8{d.w6e, d.s6, y[5], N};
         ok = ok && launched(launch_mxfp8_gemv_multi(a.xq, a.xs, &r8, 1u, K, nullptr, M, nullptr, st),
                             "direct MXFP8", tag);

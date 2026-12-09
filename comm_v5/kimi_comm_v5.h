@@ -473,6 +473,29 @@ void kimi_comm_v5_ar_f32_owner_fused(
     uint32_t l2_prefetch_bytes,
     cudaStream_t stream);
 
+// Opt-in --turbo BF16-wire routed c_ms (same slot protocol as the FP32 routed fused AllReduce): stages this rank's
+// routed MoE output as BF16 (RN; rows x 3584 x 2 B on the wire), sums all ranks' BF16 copies in FP32 in rank order
+// 0..ranks-1 (bit-identical on every rank), then routed RMSNorm + MXFP8 quant into out_q / out_s like
+// kimi_comm_v5_ar_f32_routed_norm_quant_fused_postwht. Exactly one source: moe_partials [rows, 16, 3584] (top-16
+// fold in k order, topk_ids guard and Post-WHT signs optional) or moe_accum [rows, 3584] (already folded).
+// out_sum_f32 (optional, [rows, 3584]) receives the reduced FP32 sum. rows 1..16; d_active_rows as in the FP32 path.
+void kimi_comm_v5_ar_bf16w_routed_norm_quant_fused(
+    const CommV5DevMem* mem,
+    const float* moe_partials,
+    const uint32_t* topk_ids,
+    const uint32_t* postwht_sign_mask,
+    const float* moe_accum,
+    const comm_v5_bf16_t* norm_w,
+    uint8_t* out_q,
+    uint8_t* out_s,
+    float* out_sum_f32,
+    uint32_t rows,
+    const uint32_t* d_active_rows,
+    uint32_t slot,
+    const void* l2_prefetch_ptr,
+    uint32_t l2_prefetch_bytes,
+    cudaStream_t stream);
+
 // Unconditional plain FP32 AllReduce (never triggers ms_owner even when num_elems % 10752 == 0, e.g. M=6 x 3584)
 void kimi_comm_v5_ar_f32_plain_fused(
     const CommV5DevMem* mem,

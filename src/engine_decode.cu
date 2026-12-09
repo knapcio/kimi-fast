@@ -120,7 +120,16 @@ void KimiEngine::record_moe_ffn_tail(const LoadedLayer& L, uint32_t l, cudaStrea
     turbo_l2_prefetch_target(pf_up, pf_up_b);
 
     if (use_sh_ov) {
-        if (use_ar_routed_fuse) {
+        if (cms_bf16) {
+            // --turbo BF16-wire c_ms: top-16 fold (partials) or folded accumulator -> BF16 AllReduce (FP32 rank-order
+            // sum) + routed RMSNorm + MXFP8 quant, one kernel for every row count.
+            kimi_comm_v5_ar_bf16w_routed_norm_quant_fused(
+                &comm_mem, use_ar_routed_fuse ? moe_partials : nullptr, use_ar_routed_fuse ? topk_ids : nullptr,
+                use_ar_routed_fuse ? moe_dec_postwht_mask(moe_wht) : nullptr, use_ar_routed_fuse ? nullptr : moe_accum,
+                L.routed_norm, routed_fp8, routed_sc, nullptr, rows, d_state ? &d_state->active_rows : nullptr,
+                COMM_V5_SLOT_MOE_SHARED_AR, pf_up_b ? pf_up : nullptr, pf_up_b, st);
+            { cudaEvent_t e_nxt = mk(st); ad(e_cur, e_nxt, ProfileAcc::B_COMM_MS); e_cur = e_nxt; }
+        } else if (use_ar_routed_fuse) {
             // Fused topk16 partial reduce + 3584-col FP32 AllReduce + routed RMSNorm + MXFP8 quant!
             kimi_comm_v5_ar_f32_routed_norm_quant_fused_postwht(
                 &comm_mem, moe_partials, topk_ids, moe_dec_postwht_mask(moe_wht),

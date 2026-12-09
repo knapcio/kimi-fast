@@ -44,7 +44,12 @@ uint32_t turbo_edv_max_u();
 bool turbo_edv_renorm();
 
 struct TurboBootState {
-    std::vector<HostNumaBuf> arenas;     // one per converted layer (+ lm_head): tiles + scales + relocated tensors
+    // One cudaMalloc arena per converted layer (+ lm_head): tiles + scales + relocated tensors. Written only by GPU
+    // copies / the boot quantizer and read only by GPU kernels (no CPU access). Against the v1.3.0 HOST_NUMA VMM
+    // arenas: more MemAvailable and a faster conversion; GEMV speed within the per-allocation spread
+    // (bench/test_turbo_nvfp4 --pack-rank placement check).
+    std::vector<void*> dev_arenas;
+    uint64_t arena_bytes     = 0ull;     // requested arena bytes (cudaMalloc rounds large blocks to 2 MiB pages)
     uint32_t tensors         = 0u;       // converted weight tensors
     uint32_t w4_tensors      = 0u;       // ... stored as W4 tiles
     uint32_t w6_tensors      = 0u;       // ... stored as W6 tiles

@@ -2832,10 +2832,18 @@ struct C1ShardedPass {
                 turbo_l2_prefetch_target(pf_up, pf_up_b);
 
                 if (use_sh_ov) {
-                    kimi_comm_v5_ar_f32_plain_fused(
-                        &e.comm_mem, e.moe_accum, e.ms_pack_ar_f32, M * KIMI_ROUTED_HIDDEN,
-                        COMM_V5_SLOT_MOE_SHARED_AR, pf_up_b ? pf_up : nullptr, pf_up_b, st);
-                    launch_routed_norm_quant(e.ms_pack_ar_f32, L.routed_norm, e.routed_fp8, e.routed_sc, e.d_state, M, st);
+                    if (e.cms_bf16) {  // --turbo BF16-wire c_ms (FP32 rank-order sum + routed norm/quant)
+                        kimi_comm_v5_ar_bf16w_routed_norm_quant_fused(
+                            &e.comm_mem, nullptr, nullptr, nullptr, e.moe_accum, L.routed_norm, e.routed_fp8,
+                            e.routed_sc, nullptr, M, e.d_state ? &e.d_state->active_rows : nullptr,
+                            COMM_V5_SLOT_MOE_SHARED_AR, pf_up_b ? pf_up : nullptr, pf_up_b, st);
+                    } else {
+                        kimi_comm_v5_ar_f32_plain_fused(
+                            &e.comm_mem, e.moe_accum, e.ms_pack_ar_f32, M * KIMI_ROUTED_HIDDEN,
+                            COMM_V5_SLOT_MOE_SHARED_AR, pf_up_b ? pf_up : nullptr, pf_up_b, st);
+                        launch_routed_norm_quant(e.ms_pack_ar_f32, L.routed_norm, e.routed_fp8, e.routed_sc, e.d_state,
+                                                 M, st);
+                    }
                     Fp8Seg up_seg = {L.w_up_proj, L.s_up_proj, e.up_local, L.up_count};
                     launch_mxfp8_gemv_multi(e.routed_fp8, e.routed_sc, &up_seg, 1u, KIMI_ROUTED_HIDDEN, e.d_state, M, nullptr, st, e.weights_v7_repacked);
                     cudaStreamWaitEvent(st, e.ev_join, 0);
@@ -4516,6 +4524,25 @@ struct BatchStep::Recorder {
         return launch_mxfp8_prefill_gemm(aq, as, w, s, out, B_grid, N, K, st, engine.weights_v7_repacked);
     }
 
+    // Routed c_ms of one piece (rows [off, off + m)) from its top-16 partials + routed RMSNorm + MXFP8 quant into
+    // ba.routed_fp8 / ba.routed_sc: the default FP32 wire (m <= COMM_V5_MS_ROUTED_SLOT_ROWS), or the --turbo
+    // BF16 wire (engine.cms_bf16, m <= 16).
+    void routed_ms_fused(const __nv_bfloat16* norm_w, const float* partials, const uint32_t* ids,
+                         const uint32_t* postwht_mask, uint32_t off, uint32_t m, const uint32_t* d_act,
+                         const void* pf, uint32_t pf_b) {
+        uint8_t* q  = ba.routed_fp8 + off * KIMI_ROUTED_HIDDEN;
+        uint8_t* sc = ba.routed_sc + off * (KIMI_ROUTED_HIDDEN / 32u);
+        if (engine.cms_bf16) {
+            kimi_comm_v5_ar_bf16w_routed_norm_quant_fused(&engine.comm_mem, partials, ids, postwht_mask, nullptr,
+                                                          norm_w, q, sc, nullptr, m, d_act,
+                                                          COMM_V5_SLOT_MOE_SHARED_AR, pf, pf_b, st);
+        } else {
+            kimi_comm_v5_ar_f32_routed_norm_quant_fused_postwht(&engine.comm_mem, partials, ids, postwht_mask, norm_w,
+                                                                q, sc, m, d_act, COMM_V5_SLOT_MOE_SHARED_AR, pf, pf_b,
+                                                                st);
+        }
+    }
+
     bool record_kda(const LoadedLayer& L, uint32_t l) {
         if (step.use_decode_gemv || step.batch.tree_log_decode) {
             Fp8Seg segs[6] = {
@@ -4897,9 +4924,10 @@ struct BatchStep::Recorder {
     // streams its weights once per 8 picking rows of the whole step instead of once per
     // 16-row tile. Groups of one expert are adjacent and run side by side.
     // Partials are [row, slot, 3584] over global rows and are folded in the same order
-    // as the 16-row path. One decode comm slot holds 50 routed rows, so the routed
-    // all-reduce runs once up to B=50 and in balanced pieces above. Each row's bytes
-    // do not depend on the piece split.
+    // as the 16-row path. One decode comm slot holds 50 routed FP32 rows, so the default
+    // routed all-reduce runs once up to B=50 and in balanced pieces above; the --turbo
+    // BF16 wire keeps balanced pieces of at most 16 rows. Each row's bytes do not depend
+    // on the piece split.
     void record_routed_wide(const LoadedLayer& L, bool fuse_routed) {
         const uint32_t max_g = B_grid * KIMI_TOP_K;
         const uint8_t* blobs = static_cast<const uint8_t*>(L.moe_tp6_buf.ptr);
@@ -4908,12 +4936,13 @@ struct BatchStep::Recorder {
         launch_moe_tp6_k1p5_down_quadob(ba.wide_btab, blobs, ba.wide_groups, ba.wide_num_groups, max_g,
             ba.moe_f32, st, ba.wide_partials, nullptr, B_grid, ba.readback->router_ids, fuse_routed);
         if (!fuse_routed) return;
-        const uint32_t step_rows = balanced_piece_rows(B_grid, COMM_V5_MS_ROUTED_SLOT_ROWS);
+        // The --turbo BF16 wire (routed_ms_fused with engine.cms_bf16) takes at most 16 rows per call.
+        const uint32_t slot_rows = engine.cms_bf16 ? KIMI_MAX_DECODE_M : COMM_V5_MS_ROUTED_SLOT_ROWS;
+        const uint32_t step_rows = balanced_piece_rows(B_grid, slot_rows);
         for (uint32_t off = 0; off < B_grid; off += step_rows) {
-            kimi_comm_v5_ar_f32_routed_norm_quant_fused(&engine.comm_mem,
-                ba.wide_partials + uint64_t(off) * KIMI_TOP_K * KIMI_ROUTED_HIDDEN, ba.readback->router_ids + off * KIMI_TOP_K,
-                L.routed_norm, ba.routed_fp8 + off * KIMI_ROUTED_HIDDEN, ba.routed_sc + off * (KIMI_ROUTED_HIDDEN / 32u),
-                std::min(step_rows, B_grid - off), nullptr, COMM_V5_SLOT_MOE_SHARED_AR, nullptr, 0u, st);
+            routed_ms_fused(L.routed_norm, ba.wide_partials + uint64_t(off) * KIMI_TOP_K * KIMI_ROUTED_HIDDEN,
+                            ba.readback->router_ids + off * KIMI_TOP_K, nullptr, off,
+                            std::min(step_rows, B_grid - off), nullptr, nullptr, 0u);
         }
     }
 
@@ -4980,10 +5009,7 @@ struct BatchStep::Recorder {
                         engine.moe_groups, engine.d_num_groups, max_g, ba.moe_f32 + off * KIMI_ROUTED_HIDDEN,
                         st, engine.moe_partials, d_bs, m, ids, fuse_routed, moe_wht);
                     if (fuse_routed && !step.use_decode_gemv)
-                        kimi_comm_v5_ar_f32_routed_norm_quant_fused(&engine.comm_mem, engine.moe_partials, ids,
-                            L.routed_norm, ba.routed_fp8 + off * KIMI_ROUTED_HIDDEN,
-                            ba.routed_sc + off * (KIMI_ROUTED_HIDDEN / 32u), m, nullptr,
-                            COMM_V5_SLOT_MOE_SHARED_AR, nullptr, 0u, st);
+                        routed_ms_fused(L.routed_norm, engine.moe_partials, ids, nullptr, off, m, nullptr, nullptr, 0u);
                 }
             } else {
                 moe_pf_ok = kimi_v5::launch_moe_prefill_full(
@@ -5010,11 +5036,11 @@ struct BatchStep::Recorder {
             uint32_t pf_bytes = std::min(DECODE_L2_PREFETCH_BYTES, L.up_count * KIMI_ROUTED_HIDDEN);
             turbo_l2_prefetch_target(pf_upw, pf_bytes);
             if (fuse_routed && step.use_decode_gemv) {
-                kimi_comm_v5_ar_f32_routed_norm_quant_fused_postwht(&engine.comm_mem, engine.moe_partials,
-                    ba.readback->router_ids, moe_dec_postwht_mask(moe_wht),
-                    L.routed_norm, ba.routed_fp8, ba.routed_sc, B_grid, d_bs ? &d_bs->active_rows : nullptr,
-                    COMM_V5_SLOT_MOE_SHARED_AR, pf_upw, pf_bytes, st);
+                routed_ms_fused(L.routed_norm, engine.moe_partials, ba.readback->router_ids,
+                                moe_dec_postwht_mask(moe_wht), 0u, B_grid, d_bs ? &d_bs->active_rows : nullptr,
+                                pf_upw, pf_bytes);
             } else if (!fuse_routed) {
+                // Only without TP6 MoE blobs (the routed output is a memset 0): stays on the FP32 wire in every mode.
                 for (uint32_t off = 0; off < B_grid; off += KIMI_MAX_DECODE_M)
                     kimi_comm_v5_ar_f32_plain_fused(&engine.comm_mem, ba.moe_f32 + off * KIMI_ROUTED_HIDDEN,
                         ba.ms_ar_f32 + off * KIMI_ROUTED_HIDDEN, std::min(B_grid - off, KIMI_MAX_DECODE_M) *

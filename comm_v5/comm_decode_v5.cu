@@ -2629,6 +2629,316 @@ void ar_f32_routed_norm_quant_fused_kernel(
     }
 }
 
+// ============================================================================
+// --turbo BF16-wire routed c_ms: MoE AllReduce + routed RMSNorm + MXFP8 quant (opt-in --turbo only)
+// ============================================================================
+// Same collective and epilogue as ar_f32_routed_norm_quant_fused_kernel, but each rank stages its routed MoE output
+// as BF16 (RN): rows x 3584 x 2 B on the wire and through the HOST_NUMA send / receive banks instead of x 4 B. The
+// FP32 source is either the top-16 partials (folded in k = 0..15 order, + optional Post-WHT signs, exactly as the
+// FP32 kernel) or a pre-folded [rows, 3584] FP32 accumulator. Every rank then sums the six BF16 copies (its own
+// staged copy included) in FP32 in rank order 0..5, so all ranks hold bit-identical sums, and runs the FP32
+// kernel's RMSNorm + E4M3 / UE8M0 epilogue. BF16 keeps 7 mantissa bits, 4 more than the E4M3 output.
+
+__device__ __forceinline__ void bf16w_fused_desc(const CommV5DevMem& mem, uint32_t slot, uint32_t bytes, uint64_t seq) {
+    *ptr_fused_mask(mem, slot)  = 0ull;
+    *ptr_fused_grid(mem, slot)  = gridDim.x;
+    *ptr_fused_op(mem, slot)    = COMM_V5_OP_ALLREDUCE;
+    *ptr_fused_bytes(mem, slot) = bytes;
+    *ptr_fused_seq(mem, slot)   = seq;
+}
+
+// Block 0 claims the decode slot (send credit) and, for multi-CTA grids, publishes the STAGING descriptor the
+// other CTAs wait for. Returns false when this CTA must exit (fault, timeout or invalid state; error recorded).
+__device__ __forceinline__ bool bf16w_claim_slot(const CommV5DevMem& mem, uint32_t slot, uint32_t bytes,
+                                                 bool single_stage, uint64_t& wait_seq, uint64_t& ring_idx,
+                                                 uint64_t& tr_enter, uint64_t& tr_credit)
+{
+    if (blockIdx.x != 0u) return fused_follower_wait_seq(mem, slot, COMM_V5_OP_ALLREDUCE, bytes, wait_seq, true);
+    __shared__ uint64_t sm_ring_idx;
+    __shared__ uint64_t sm_seq;
+    __shared__ uint32_t sm_ok;
+    const uint32_t tid = threadIdx.x;
+    if (mem.credit_fast != 0u) {
+        if (tid < 32u) {
+            if (__builtin_expect(mem.trace_enabled != 0u && tid == 0u, 0)) tr_enter = globaltimer_ns();
+            uint64_t ridx = 0ull, rseq = 0ull;
+            const bool ok = begin_decode_credit_warp0(
+                mem, slot, ptr_fused_valid(mem, slot), DEC_SLOT_IDLE, DEC_SLOT_SENDING, ridx, rseq);
+            if (tid == 0u) {
+                if (__builtin_expect(mem.trace_enabled != 0u, 0)) tr_credit = globaltimer_ns();
+                sm_ok       = ok ? 1u : 0u;
+                sm_ring_idx = ridx;
+                sm_seq      = rseq;
+                if (ok && !single_stage) {
+                    bf16w_fused_desc(mem, slot, bytes, rseq);
+                    st_rel_gpu_u32(ptr_fused_valid(mem, slot), DEC_SLOT_STAGING);
+                }
+            }
+        }
+    } else if (tid == 0u) {
+        if (__builtin_expect(mem.trace_enabled != 0u, 0)) tr_enter = globaltimer_ns();
+        if (check_fault_fast(mem)) {
+            sm_ok = 0u;
+        } else if (atomic_cas_gpu_u32(ptr_fused_valid(mem, slot), DEC_SLOT_IDLE, DEC_SLOT_SENDING) != DEC_SLOT_IDLE) {
+            set_gpu_err(mem, COMM_V5_ERR_INVALID_ARG);
+            sm_ok = 0u;
+        } else {
+            const uint64_t seq      = mem.ctl->decode_slot_seq[slot] + 1ull;
+            mem.ctl->decode_slot_seq[slot] = seq;
+            const uint32_t gslot    = decode_gslot(slot, seq);
+            const bool has_prev     = (*ptr_slot_has_sent(mem, gslot) != 0u);
+            const uint64_t prev_seq = *ptr_slot_last_seq(mem, gslot);
+            const uint64_t idx      = atomicAdd(reinterpret_cast<unsigned long long*>(&mem.ctl->work_tail), 1ull);
+            const bool ok           = wait_ring_and_slot_credit(mem, idx, has_prev, gslot, prev_seq);
+            if (__builtin_expect(mem.trace_enabled != 0u, 0)) tr_credit = globaltimer_ns();
+            sm_ok       = ok ? 1u : 0u;
+            sm_ring_idx = idx;
+            sm_seq      = seq;
+            if (ok && !single_stage) {
+                bf16w_fused_desc(mem, slot, bytes, seq);
+                st_rel_gpu_u32(ptr_fused_valid(mem, slot), DEC_SLOT_STAGING);
+            }
+        }
+    }
+    __syncthreads();
+    ring_idx = sm_ring_idx;
+    wait_seq = sm_seq;
+    return sm_ok != 0u;
+}
+
+// Block 0, thread 0: posts the staged BF16 payload to the proxy (work item + doorbell) and marks the slot WAITING.
+__device__ __forceinline__ void bf16w_doorbell(const CommV5DevMem& mem, uint32_t slot, uint32_t gslot,
+                                               uint64_t wait_seq, uint64_t ring_idx, uint32_t bytes,
+                                               uint32_t ar_rails, bool single_stage, uint64_t& tr_doorbell)
+{
+    CommV5WorkItem* wi = &mem.ctl->ring[ring_idx % COMM_V5_RING_CAP];
+    auto fill = [&]() {
+        wi->epoch      = mem.epoch;
+        wi->seq        = wait_seq;
+        wi->layout_tag = make_ar_layout_tag(COMM_V5_OP_ALLREDUCE, bytes, 2u);
+        wi->op         = COMM_V5_OP_ALLREDUCE;
+        wi->slot       = slot;
+        wi->bytes      = bytes;
+        wi->flags      = COMM_V5_WFLAG_DEC_PARITY_SEND;
+        wi->aux0       = bytes;
+        wi->aux1       = 2u;
+    };
+    if (mem.credit_fast != 0u) {
+        fill();
+        *ptr_slot_last_seq(mem, gslot) = wait_seq;
+        *ptr_slot_has_sent(mem, gslot) = slot_sent_flag_for_rails(ar_rails);
+        if (single_stage) bf16w_fused_desc(mem, slot, bytes, wait_seq);
+        fence_sys();
+        if (__builtin_expect(mem.trace_enabled != 0u, 0)) tr_doorbell = globaltimer_ns();
+        st_rel_sys_u64(&wi->tag, ring_idx);
+        st_rel_gpu_u32(ptr_fused_valid(mem, slot), DEC_SLOT_WAITING);
+    } else {
+        fence_sys();
+        fill();
+        *ptr_slot_last_seq(mem, gslot)      = wait_seq;
+        *ptr_slot_has_sent(mem, gslot)      = 1u;
+        mem.ctl->decode_last_send_seq[slot] = wait_seq;
+        mem.ctl->decode_has_sent[slot]      = 1u;
+        if (single_stage) bf16w_fused_desc(mem, slot, bytes, wait_seq);
+        if (__builtin_expect(mem.trace_enabled != 0u, 0)) tr_doorbell = globaltimer_ns();
+        st_rel_gpu_u32(ptr_fused_valid(mem, slot), DEC_SLOT_WAITING);
+        st_rel_sys_u64(&wi->tag, ring_idx);
+    }
+}
+
+// Every CTA: trace record (block 0) and slot release by the last CTA to finish.
+__device__ __forceinline__ void bf16w_finish(const CommV5DevMem& mem, uint32_t slot, uint32_t gslot, uint64_t ring_idx,
+                                             uint32_t bytes, uint64_t tr_enter, uint64_t tr_credit,
+                                             uint64_t tr_doorbell, uint64_t tr_first_rx, uint64_t tr_last_rx)
+{
+    __syncthreads();
+    if (__builtin_expect(mem.trace_enabled != 0u && blockIdx.x == 0u && threadIdx.x == 0u, 0)) {
+        if (CommV5TraceRec* tr = trace_rec_ptr(mem, ring_idx)) {
+            tr->t_enter_ns    = tr_enter;
+            tr->t_credit_ns   = tr_credit;
+            tr->t_doorbell_ns = tr_doorbell;
+            tr->t_first_rx_ns = tr_first_rx;
+            tr->t_last_rx_ns  = tr_last_rx;
+            tr->t_exit_ns     = globaltimer_ns();
+            tr->slot          = slot;
+            tr->bytes         = bytes;
+        }
+    }
+    if (threadIdx.x == 0u) {
+        const uint32_t arrived = (gridDim.x == 1u) ? 0u : atomic_add_gpu_u32(ptr_cta_done_cnt(mem, gslot), 1u);
+        if (arrived + 1u == gridDim.x) {
+            *ptr_cta_enter_cnt(mem, gslot) = 0u;
+            if (gridDim.x > 1u) *ptr_cta_done_cnt(mem, gslot) = 0u;
+            st_rel_gpu_u32(ptr_fused_valid(mem, slot), DEC_SLOT_IDLE);
+        }
+    }
+}
+
+__global__ __launch_bounds__(256, 2)
+void ar_bf16w_routed_norm_quant_fused_kernel(
+    CommV5DevMem mem,
+    const float* __restrict__ moe_partials,   // [rows, 16, 3584] FP32, or nullptr with moe_accum
+    const uint32_t* __restrict__ topk_ids,    // optional [rows, 16] validity guard (< 896), partials only
+    const uint32_t* __restrict__ postwht_sign_mask, // optional [112] signs.out: partials are pre-WHT
+    const float* __restrict__ moe_accum,      // [rows, 3584] FP32 (already folded), or nullptr with moe_partials
+    const __nv_bfloat16* __restrict__ norm_w, // [3584] BF16
+    uint8_t* __restrict__ out_q,              // [rows, 3584] E4M3
+    uint8_t* __restrict__ out_s,              // [rows, 112] UE8M0
+    float* __restrict__ out_sum_f32,          // optional [rows, 3584]: the reduced FP32 sum (tests)
+    uint32_t rows,
+    const uint32_t* __restrict__ d_active_rows,
+    uint32_t slot,
+    const uint8_t* __restrict__ prefetch_ptr,
+    uint32_t prefetch_bytes)
+{
+    constexpr uint32_t ROUTED_W    = 3584u;
+    constexpr uint32_t ROUTED_W4   = ROUTED_W >> 2u;  // 896 float4s / uint2 BF16x4 per row
+    constexpr uint32_t TOP_K       = 16u;
+    constexpr uint32_t NUM_EXPERTS = 896u;
+    constexpr float    RMS_EPS     = 1e-5f;
+
+    const uint32_t tid  = threadIdx.x;
+    const uint32_t warp = tid >> 5u;
+    const uint32_t lane = tid & 31u;
+
+    if (rows == 0u || rows > 16u || slot >= COMM_V5_DECODE_SLOTS || (moe_partials == nullptr) == (moe_accum == nullptr)) {
+        if (blockIdx.x == 0u && tid == 0u) set_gpu_err(mem, COMM_V5_ERR_INVALID_ARG);
+        return;
+    }
+    const uint32_t bytes    = rows * ROUTED_W * 2u;
+    const uint64_t tag      = make_ar_layout_tag(COMM_V5_OP_ALLREDUCE, bytes, 2u);
+    const bool single_stage = (gridDim.x == 1u);
+
+    uint64_t wait_seq = 0ull, ring_idx = 0ull;
+    uint64_t tr_enter = 0ull, tr_credit = 0ull, tr_doorbell = 0ull, tr_first_rx = 0ull, tr_last_rx = 0ull;
+    __shared__ uint8_t sm_kvalid[TOP_K];
+    __shared__ float   sm_red[8];
+    if (!bf16w_claim_slot(mem, slot, bytes, single_stage, wait_seq, ring_idx, tr_enter, tr_credit)) return;
+
+    const uint32_t gslot    = decode_gslot(slot, wait_seq);
+    const uint32_t act_rows = d_active_rows ? *d_active_rows : rows;
+    uint8_t* dst            = decode_send_ptr(mem, slot, wait_seq);
+    uint2* dst4_base        = reinterpret_cast<uint2*>(dst);
+
+    // Stage: FP32 row (top-16 fold in k = 0..15 order, or the accumulator) -> BF16 RN, 4 columns per uint2.
+    // Post-WHT partials: each warp owns one whole 128-column block per c4 iteration (warp-uniform trip count).
+    for (uint32_t row = blockIdx.x; row < rows; row += gridDim.x) {
+        uint2* dst_row4 = dst4_base + uint64_t(row) * ROUTED_W4;
+        if (row < act_rows) {
+            if (moe_partials != nullptr) {
+                if (tid < TOP_K) {
+                    sm_kvalid[tid] = (!topk_ids || topk_ids[uint64_t(row) * TOP_K + tid] < NUM_EXPERTS) ? 1u : 0u;
+                }
+                __syncthreads();
+            }
+            const float4* part_row4 = moe_partials ? reinterpret_cast<const float4*>(
+                moe_partials + uint64_t(row) * (TOP_K * ROUTED_W)) : nullptr;
+            const float4* acc_row4  = moe_accum ? reinterpret_cast<const float4*>(
+                moe_accum + uint64_t(row) * ROUTED_W) : nullptr;
+            for (uint32_t c4 = tid; c4 < ROUTED_W4; c4 += 256u) {
+                float4 acc = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+                if (part_row4 != nullptr) {
+#pragma unroll
+                    for (uint32_t k = 0u; k < TOP_K; k++) {
+                        if (sm_kvalid[k] != 0u) {
+                            float4 v = part_row4[uint64_t(k) * ROUTED_W4 + c4];
+                            acc.x += v.x; acc.y += v.y; acc.z += v.z; acc.w += v.w;
+                        }
+                    }
+                    if (postwht_sign_mask != nullptr) {
+                        float pv[4] = {acc.x, acc.y, acc.z, acc.w};
+                        kimi::postwht_signs128(pv, postwht_sign_mask, c4 >> 5u);
+                        acc = make_float4(pv[0], pv[1], pv[2], pv[3]);
+                    }
+                } else {
+                    acc = acc_row4[c4];
+                }
+                dst_row4[c4] = make_uint2(f32x2_to_bf16x2_bits(acc.x, acc.y), f32x2_to_bf16x2_bits(acc.z, acc.w));
+            }
+        } else {
+            for (uint32_t c4 = tid; c4 < ROUTED_W4; c4 += 256u) dst_row4[c4] = make_uint2(0u, 0u);
+        }
+        if (row + gridDim.x < rows) __syncthreads();
+    }
+
+    if (!fused_stage_barrier(mem, gslot, tid)) return;
+
+    const uint32_t ar_rails = active_rails_for(mem, bytes);
+    if (blockIdx.x == 0u) {
+        if (tid == 0u) {
+            bf16w_doorbell(mem, slot, gslot, wait_seq, ring_idx, bytes, ar_rails, single_stage, tr_doorbell);
+        }
+        __syncthreads();
+    }
+
+    const uint32_t parity = static_cast<uint32_t>(wait_seq & 1ull);
+    if (!multi_cta_wait_peers(mem, gslot, wait_seq, tag, ar_rails, prefetch_ptr, prefetch_bytes,
+                              &tr_first_rx, &tr_last_rx)) {
+        return;
+    }
+
+    // Epilogue: FP32 sum of the BF16 copies in rank order 0..ranks-1 + routed RMSNorm + MXFP8 quant.
+    const uint8_t* self_p = dst;
+    auto rank_src = [&](uint32_t r) {
+        return reinterpret_cast<const __nv_bfloat16*>((r == mem.rank) ? self_p : decode_recv_ptr(mem, slot, parity, r));
+    };
+    const bool six = (mem.ranks == 6u);
+    const __nv_bfloat16* p0 = six ? rank_src(0u) : nullptr;
+    const __nv_bfloat16* p1 = six ? rank_src(1u) : nullptr;
+    const __nv_bfloat16* p2 = six ? rank_src(2u) : nullptr;
+    const __nv_bfloat16* p3 = six ? rank_src(3u) : nullptr;
+    const __nv_bfloat16* p4 = six ? rank_src(4u) : nullptr;
+    const __nv_bfloat16* p5 = six ? rank_src(5u) : nullptr;
+
+    for (uint32_t row = blockIdx.x; row < rows; row += gridDim.x) {
+        if (row >= act_rows) continue;
+        const uint64_t row_off = uint64_t(row) * ROUTED_W;
+        float vals[14];
+        float sq = 0.0f;
+#pragma unroll
+        for (int i = 0; i < 14; i++) {
+            const uint32_t col = uint32_t(i) * 256u + tid;
+            const uint64_t idx = row_off + col;
+            float v;
+            if (six) {
+                v = (((((0.0f + __bfloat162float(p0[idx])) + __bfloat162float(p1[idx])) + __bfloat162float(p2[idx])) +
+                      __bfloat162float(p3[idx])) + __bfloat162float(p4[idx])) + __bfloat162float(p5[idx]);
+            } else {
+                v = 0.0f;
+                for (uint32_t r = 0u; r < mem.ranks; r++) v += __bfloat162float(rank_src(r)[idx]);
+            }
+            if (out_sum_f32 != nullptr) out_sum_f32[idx] = v;
+            vals[i] = v;
+            sq = fmaf(v, v, sq);
+        }
+        sq = warp_sum_f32(sq);
+        if (lane == 0u) sm_red[warp] = sq;
+        __syncthreads();
+        if (warp == 0u) {
+            float t = (lane < 8u) ? sm_red[lane] : 0.0f;
+            t = warp_sum_f32(t);
+            if (lane == 0u) sm_red[0] = rsqrtf(t * (1.0f / float(ROUTED_W)) + RMS_EPS);
+        }
+        __syncthreads();
+        const float inv = sm_red[0];
+
+#pragma unroll
+        for (int i = 0; i < 14; i++) {
+            const uint32_t col = uint32_t(i) * 256u + tid;
+            const float y      = vals[i] * inv * __bfloat162float(norm_w[col]);
+            const float amax   = warp_max_f32(fabsf(y));
+            const uint32_t sb  = dec_act_scale_ue8m0(amax);
+            out_q[row_off + col] = dec_quant_e4m3_byte(y, sb);
+            if (lane == 0u) {
+                out_s[uint64_t(row) * (ROUTED_W / 32u) + (col >> 5u)] = static_cast<uint8_t>(sb);
+            }
+        }
+        if (row + gridDim.x < rows) __syncthreads();
+    }
+
+    bf16w_finish(mem, slot, gslot, ring_idx, bytes, tr_enter, tr_credit, tr_doorbell, tr_first_rx, tr_last_rx);
+}
+
 }  // namespace kimi_comm_v5
 
 // ============================================================================
@@ -2936,6 +3246,39 @@ void kimi_comm_v5_ar_f32_routed_norm_quant_fused_postwht(
     cudaError_t pre = cudaPeekAtLastError();
     kimi_comm_v5::ar_f32_routed_norm_quant_fused_kernel<<<grid, 256, 0, stream>>>(
         *mem, moe_partials, topk_ids, postwht_sign_mask, norm_w, out_q, out_s,
+        rows, d_active_rows, slot,
+        static_cast<const uint8_t*>(l2_prefetch_ptr), l2_prefetch_bytes);
+    check_launch_cuda_err(mem, pre);
+}
+
+void kimi_comm_v5_ar_bf16w_routed_norm_quant_fused(
+    const CommV5DevMem* mem,
+    const float* moe_partials,
+    const uint32_t* topk_ids,
+    const uint32_t* postwht_sign_mask,
+    const float* moe_accum,
+    const comm_v5_bf16_t* norm_w,
+    uint8_t* out_q,
+    uint8_t* out_s,
+    float* out_sum_f32,
+    uint32_t rows,
+    const uint32_t* d_active_rows,
+    uint32_t slot,
+    const void* l2_prefetch_ptr,
+    uint32_t l2_prefetch_bytes,
+    cudaStream_t stream)
+{
+    if (!mem || !mem->ctl) return;
+    if ((moe_partials == nullptr) == (moe_accum == nullptr) || !norm_w || !out_q || !out_s ||
+        rows == 0u || rows > 16u || slot >= COMM_V5_DECODE_SLOTS) {
+        kimi_comm_v5::host_record_err(mem, COMM_V5_ERR_INVALID_ARG);
+        return;
+    }
+    uint32_t cap  = decode_cta_cap(mem);
+    uint32_t grid = (rows > cap) ? cap : rows;
+    cudaError_t pre = cudaPeekAtLastError();
+    kimi_comm_v5::ar_bf16w_routed_norm_quant_fused_kernel<<<grid, 256, 0, stream>>>(
+        *mem, moe_partials, topk_ids, postwht_sign_mask, moe_accum, norm_w, out_q, out_s, out_sum_f32,
         rows, d_active_rows, slot,
         static_cast<const uint8_t*>(l2_prefetch_ptr), l2_prefetch_bytes);
     check_launch_cuda_err(mem, pre);

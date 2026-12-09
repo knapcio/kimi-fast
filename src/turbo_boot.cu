@@ -40,13 +40,19 @@ static_assert(kRawTurboEdvMaxU == 0 || (kRawTurboEdvMaxU >= 31 && kRawTurboEdvMa
 #ifndef KIMI_TURBO_EDV_RENORM
 #define KIMI_TURBO_EDV_RENORM 1
 #endif
-static_assert(KIMI_TURBO_EDV_RENORM == 0 || KIMI_TURBO_EDV_RENORM == 1, "KIMI_TURBO_EDV_RENORM must be 0 or 1");
+// Bound once, parenthesized, like KIMI_TURBO_EDV_MAX_U: `2|0` is checked as a whole (2, rejected), and `true` or a
+// floating-point value (`0.0`) fails the type check instead of converting to 0 / 1.
+constexpr auto kRawTurboEdvRenorm = (KIMI_TURBO_EDV_RENORM);
+using RawTurboEdvRenormType = std::remove_cv_t<decltype(kRawTurboEdvRenorm)>;
+static_assert(std::is_integral<RawTurboEdvRenormType>::value && !std::is_same<RawTurboEdvRenormType, bool>::value,
+              "KIMI_TURBO_EDV_RENORM must be the integer constant 0 or 1");
+static_assert(kRawTurboEdvRenorm == 0 || kRawTurboEdvRenorm == 1, "KIMI_TURBO_EDV_RENORM must be 0 or 1");
 
 namespace kimi {
 
 uint32_t turbo_profile() { return uint32_t(KIMI_TURBO_PROFILE); }
 
-bool turbo_edv_renorm() { return KIMI_TURBO_EDV_RENORM != 0; }
+bool turbo_edv_renorm() { return kRawTurboEdvRenorm != 0; }
 
 uint32_t turbo_edv_max_u() { return static_cast<uint32_t>(kRawTurboEdvMaxU); }
 
@@ -66,7 +72,6 @@ struct ConvTensor {
     TurboFmt fmt;
 };
 
-using slab::ArenaGuard;
 using slab::Reloc;
 using slab::align256;
 
@@ -110,6 +115,26 @@ uint32_t collect_conv(const LoadedLayer& L, ConvTensor* out) {
     }
     return n;
 }
+
+// cudaMalloc arena owned until it is handed to the boot state (freed by turbo_release).
+struct DevArena {
+    uint8_t* p = nullptr;
+    size_t   bytes = 0u;
+    DevArena() = default;
+    DevArena(const DevArena&) = delete;
+    DevArena& operator=(const DevArena&) = delete;
+    ~DevArena() { if (p) cudaFree(p); }
+    bool alloc(size_t n) {
+        if (cudaMalloc(&p, n) != cudaSuccess) {
+            p = nullptr;
+            cudaGetLastError();  // the caller reports the failure; keep later launch checks clean
+            return false;
+        }
+        bytes = n;
+        return true;
+    }
+    void* release() { void* r = p; p = nullptr; return r; }
+};
 
 // Device flag raised by the quantizer for NaN weights or reserved scales.
 struct BadFlag {
@@ -180,13 +205,14 @@ bool convert_one_layer(LoadedLayer& L, const std::vector<PackDenseSpan>* spans, 
     }
     if (n == 0u && rel.empty()) return true;
 
-    st.arenas.reserve(st.arenas.size() + 1u);  // the hand-off below cannot throw once the arena exists
-    ArenaGuard arena;
-    if (!arena.buf.alloc(total)) {
-        std::fprintf(stderr, "[turbo] L%02u: arena alloc of %llu B failed\n", L.layer_idx, (unsigned long long)total);
+    st.dev_arenas.reserve(st.dev_arenas.size() + 1u);  // the hand-off below cannot throw once the arena exists
+    DevArena arena;
+    if (!arena.alloc(total)) {
+        std::fprintf(stderr, "[turbo] L%02u: arena cudaMalloc of %llu B failed\n", L.layer_idx,
+                     (unsigned long long)total);
         return false;
     }
-    auto* base = static_cast<uint8_t*>(arena.buf.ptr);
+    uint8_t* base = arena.p;
     if (!run_layer_kernels(L, ct, n, w_off, s_off, rel, base, d_bad, stream)) return false;
     for (uint32_t i = 0u; i < n; i++) {
         if (!turbo_register(&st, ct[i].w, ct[i].s, base + w_off[i], base + s_off[i], ct[i].N, ct[i].K, ct[i].fmt)) {
@@ -209,7 +235,8 @@ bool convert_one_layer(LoadedLayer& L, const std::vector<PackDenseSpan>* spans, 
     }
     st.relocated_bytes += rel_bytes;
     st.tensors += n;
-    st.arenas.push_back(arena.release());  // owned by the state from here on (freed by turbo_release)
+    st.arena_bytes += arena.bytes;
+    st.dev_arenas.push_back(arena.release());  // owned by the state from here on (freed by turbo_release)
     return true;
 }
 
@@ -255,11 +282,12 @@ bool turbo_convert_layers(std::vector<LoadedLayer>& layers, uint32_t num_layers,
     const double sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
     std::fprintf(stderr,
                  "[turbo r%u] profile %u (%s) dense decode weights ON (lossy, opt-in): %u tensors (W4A8 %u, W6A8 %u), "
-                 "MXFP8 %.2f GiB -> W4 %.2f GiB + W6 %.2f GiB, %.1f MiB relocated, %.2f GiB SEC_DENSE released, %.2f s\n",
+                 "MXFP8 %.2f GiB -> W4 %.2f GiB + W6 %.2f GiB, %.1f MiB relocated, %.2f GiB cudaMalloc arenas, "
+                 "%.2f GiB SEC_DENSE released, %.2f s\n",
                  rank, turbo_profile(), turbo_profile_name(turbo_profile()), state.tensors, state.w4_tensors,
                  state.w6_tensors, double(state.mxfp8_bytes) / 1073741824.0, double(state.w4_bytes) / 1073741824.0,
                  double(state.w6_bytes) / 1073741824.0, double(state.relocated_bytes) / 1048576.0,
-                 double(state.released_bytes) / 1073741824.0, sec);
+                 double(state.arena_bytes) / 1073741824.0, double(state.released_bytes) / 1073741824.0, sec);
     return true;
 }
 
@@ -274,15 +302,15 @@ bool turbo_convert_lm_head(uint8_t* w, uint8_t* s, uint32_t rows, uint32_t rank,
     const ConvTensor ct{w, s, rows, KIMI_HIDDEN, TurboFmt::kW6};
     const uint64_t wb = uint64_t(rows) * KIMI_HIDDEN;
     const uint64_t s_off = align256(tile_bytes(ct.fmt, wb));
-    state.arenas.reserve(state.arenas.size() + 1u);  // the hand-off below cannot throw once the arena exists
-    ArenaGuard arena;
+    state.dev_arenas.reserve(state.dev_arenas.size() + 1u);  // the hand-off below cannot throw once the arena exists
+    DevArena arena;
     BadFlag bad;
-    if (!arena.buf.alloc(s_off + align256(wb >> 5u)) || cudaMalloc(&bad.d, sizeof(uint32_t)) != cudaSuccess) {
+    if (!arena.alloc(s_off + align256(wb >> 5u)) || cudaMalloc(&bad.d, sizeof(uint32_t)) != cudaSuccess) {
         bad.d = nullptr;
         std::fprintf(stderr, "[turbo r%u] lm_head W6 arena / flag allocation failed\n", rank);
         return false;
     }
-    auto* base = static_cast<uint8_t*>(arena.buf.ptr);
+    uint8_t* base = arena.p;
     bool ok = cudaMemsetAsync(bad.d, 0, sizeof(uint32_t), stream) == cudaSuccess &&
               launch_quant(ct, base, base + s_off, bad.d, stream);
     const cudaError_t launch_err = ok ? cudaSuccess : cudaGetLastError();
@@ -302,7 +330,8 @@ bool turbo_convert_lm_head(uint8_t* w, uint8_t* s, uint32_t rows, uint32_t rank,
     state.w6_bytes += state.lm_head_bytes;
     state.w6_tensors++;
     state.tensors++;
-    state.arenas.push_back(arena.release());  // owned by the state from here on (freed by turbo_release)
+    state.arena_bytes += arena.bytes;
+    state.dev_arenas.push_back(arena.release());  // owned by the state from here on (freed by turbo_release)
     const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
     std::fprintf(stderr, "[turbo r%u] lm_head [%u x %u] -> W6A8 (%.1f MiB, MXFP8 copy kept for DSpark), %.1f ms\n",
                  rank, rows, KIMI_HIDDEN, double(state.lm_head_bytes) / 1048576.0, ms);
@@ -321,8 +350,10 @@ bool turbo_reserve_expansion_scratch(TurboBootState& state, const cudaStream_t* 
 
 void turbo_release(TurboBootState& state) {
     turbo_unregister_all(&state);
-    for (auto& a : state.arenas) a.free();
-    state.arenas.clear();
+    if (!state.dev_arenas.empty()) cudaDeviceSynchronize();  // queued W4/W6 GEMVs may still read the tiles
+    for (void* p : state.dev_arenas) cudaFree(p);
+    state.dev_arenas.clear();
+    state.arena_bytes = 0ull;
 }
 
 }  // namespace kimi

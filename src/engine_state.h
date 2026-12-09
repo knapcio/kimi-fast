@@ -752,6 +752,9 @@ struct KimiEngine {
     float*         h_pinned_edv_path_prob = nullptr;
     uint32_t       edv_max_u = 0u;
     bool           edv_renorm = true;  // kimi::turbo_edv_renorm() of this build (meaningful only with edv_max_u > 0)
+    // --turbo only: the routed c_ms AllReduce (COMM_V5_SLOT_MOE_SHARED_AR) sends BF16 instead of FP32
+    // (kimi_comm_v5_ar_bf16w_routed_norm_quant_fused); false keeps the default FP32 wire and kernels.
+    bool           cms_bf16 = false;
     bool           edv_armed = false;
     // Set by exec_verify_local: the last verify ran with the EDV filter armed, so its accepted draft rows (rows >= 1)
     // are lossy. The C=1 batch commit then calls sched_v7_seq_disable_prefix_publish before committing n_acc > 1.
