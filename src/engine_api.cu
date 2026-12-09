@@ -937,7 +937,7 @@ struct EngineInit {
             const float dspark_2pass_c0 = 0.45f;
             uint32_t dspark_2pass_c0_bits = 0u;
             std::memcpy(&dspark_2pass_c0_bits, &dspark_2pass_c0, sizeof(uint32_t));
-            local_d.magic                 = kimi::KIMI_V8_DIGEST_MAGIC;  // "KIMIV815"
+            local_d.magic                 = kimi::KIMI_V8_DIGEST_MAGIC;  // "KIMIV817"
             local_d.world_size            = cfg->world_size;
             local_d.num_layers            = eng->num_layers;
             local_d.tp6_sharded_moe_dense = eng->tp6_sharded_moe_dense ? 1u : 0u;

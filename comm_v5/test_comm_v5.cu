@@ -19,6 +19,7 @@
 #include <cstring>
 #include <limits>
 #include <numeric>
+#include <string>
 #include <thread>
 #include <vector>
 
@@ -3933,6 +3934,17 @@ static void test_6rank_postwht_scatter() {
 //          reduces up to 50 rows of 7168 (one BF16 decode slot) in a single call with
 //          d_active_rows == nullptr. Checked against the CPU rank-order FP32 sum.
 // ============================================================================
+// SimMesh dev-mem view: max_ctas != 0 overrides the per-rank CTA cap (sim default 4), and
+// g_sim_no_gpu_ctl drops gpu_ctl so launchers and kernels take the HOST_NUMA fallback (grids stay at
+// decode_cta_cap). Keep one mode per mesh for its whole life: slot state lives in gpu_ctl or ctl.
+static bool g_sim_no_gpu_ctl = false;
+static CommV5DevMem sim_mem(const CommV5SimMesh* mesh, int r, uint32_t max_ctas) {
+    CommV5DevMem m = kimi_comm_v5_sim_dev_mem(mesh, uint32_t(r));
+    if (max_ctas != 0u) m.max_wait_ctas = max_ctas;
+    if (g_sim_no_gpu_ctl) m.gpu_ctl = nullptr;
+    return m;
+}
+
 // One 6-rank add-residual all-reduce case. max_ctas != 0 overrides the per-rank CTA cap
 // (the sim default is 4), so wider c_attn grids are checked against the same CPU sum.
 static void ar_bf16_resid_case(CommV5SimMesh* mesh, cudaStream_t* streams, uint32_t M, uint32_t max_ctas) {
@@ -3962,8 +3974,7 @@ static void ar_bf16_resid_case(CommV5SimMesh* mesh, cudaStream_t* streams, uint3
     // Two calls so both slot parities carry the payload; the residual accumulates.
     for (uint32_t iter = 0; iter < 2u; iter++) {
         for (int r = 0; r < 6; r++) {
-            CommV5DevMem m = kimi_comm_v5_sim_dev_mem(mesh, r);
-            if (max_ctas != 0u) m.max_wait_ctas = max_ctas;
+            CommV5DevMem m = sim_mem(mesh, r, max_ctas);
             kimi_comm_v5_ar_bf16_fused_add_residual(&m, d_in[r], d_res[r], N, H, nullptr,
                                                     COMM_V5_SLOT_ATTN_AR, nullptr, 0, streams[r]);
         }
@@ -4165,7 +4176,12 @@ static void test_6rank_moe_decode_postwht_fused() {
 //        pieces == reference reduce -> plain AR -> norm/quant, bit for bit (plain and Post-WHT).
 //   16b. The same at 8 CTAs per rank (sim default is 4): M=1, 6, 16, 48 including act < M.
 //   16c. c_attn add-residual at 8 CTAs per rank (M=1, 6, 16, 48) vs CPU rank-order sum.
-//   16d. shared_col_reduce_f32 at M=24/25 in one call and M=48 as 2 x 24 vs CPU; M=26 rejected.
+//   16d. shared_col_reduce_f32 at M=24/25 in one call and M=48 as 2 x 24 vs CPU; M=26 rejected; the
+//        B=64 plan 22 + 22 + 20 queued 4 rounds deep without host sync, ragged descriptors per gslot.
+//   16e. gpu_ctl == nullptr fallback asking for 16 CTAs: c_ms, c_attn and queued c_aux still exact.
+//   16f. CUDA-graph capture at 12 / 16 CTAs replayed 3 times == eager run at 4 CTAs.
+//   16g. Mid-flight fault with c_ms (16 CTAs) / c_attn (12 CTAs) in flight: no hang, no output.
+//   16h. --bench-grid --caps parser rejects malformed lists.
 // ============================================================================
 static void t16_ms_case(CommV5SimMesh* mesh, cudaStream_t* streams, const __nv_bfloat16* d_nw,
                         uint32_t M, uint32_t act, bool postwht, uint32_t max_ctas, uint32_t iter) {
@@ -4218,7 +4234,7 @@ static void t16_ms_case(CommV5SimMesh* mesh, cudaStream_t* streams, const __nv_b
     }
     for (int r = 0; r < 6; r++) CHECK_CUDA(cudaStreamSynchronize(streams[r]));
     for (int r = 0; r < 6; r++) {
-        CommV5DevMem m = kimi_comm_v5_sim_dev_mem(mesh, r);
+        CommV5DevMem m = sim_mem(mesh, r, 0u);
         kimi_comm_v5_ar_f32_plain_fused(&m, d_accum[r], d_ar[r], M * W, COMM_V5_SLOT_AUX, nullptr, 0, streams[r]);
     }
     for (int r = 0; r < 6; r++) CHECK_CUDA(cudaStreamSynchronize(streams[r]));
@@ -4228,8 +4244,7 @@ static void t16_ms_case(CommV5SimMesh* mesh, cudaStream_t* streams, const __nv_b
     for (int r = 0; r < 6; r++) CHECK_CUDA(cudaStreamSynchronize(streams[r]));
     // One fused call over all M rows.
     for (int r = 0; r < 6; r++) {
-        CommV5DevMem m = kimi_comm_v5_sim_dev_mem(mesh, r);
-        if (max_ctas != 0u) m.max_wait_ctas = max_ctas;
+        CommV5DevMem m = sim_mem(mesh, r, max_ctas);
         kimi_comm_v5_ar_f32_routed_norm_quant_fused_postwht(
             &m, d_part[r], d_ids[r], postwht ? d_mask[r] : nullptr, d_nw, d_q[1][r], d_s[1][r],
             M, (act == M) ? nullptr : d_act, COMM_V5_SLOT_MOE_SHARED_AR, d_nw, W * 2u, streams[r]);
@@ -4239,8 +4254,7 @@ static void t16_ms_case(CommV5SimMesh* mesh, cudaStream_t* streams, const __nv_b
     for (uint32_t off = 0; pieces && off < M; off += 16u) {
         const uint32_t rows = std::min(16u, M - off);
         for (int r = 0; r < 6; r++) {
-            CommV5DevMem m = kimi_comm_v5_sim_dev_mem(mesh, r);
-            if (max_ctas != 0u) m.max_wait_ctas = max_ctas;
+            CommV5DevMem m = sim_mem(mesh, r, max_ctas);
             kimi_comm_v5_ar_f32_routed_norm_quant_fused_postwht(
                 &m, d_part[r] + size_t(off) * K * W, d_ids[r] + size_t(off) * K, postwht ? d_mask[r] : nullptr,
                 d_nw, d_q[2][r] + size_t(off) * W, d_s[2][r] + size_t(off) * S,
@@ -4268,57 +4282,262 @@ static void t16_ms_case(CommV5SimMesh* mesh, cudaStream_t* streams, const __nv_b
         for (int v = 0; v < 3; v++) { CHECK_CUDA(cudaFree(d_q[v][r])); CHECK_CUDA(cudaFree(d_s[v][r])); }
     }
     CHECK_CUDA(cudaFree(d_act));
-    std::printf("  PASS: 16 c_ms M=%2u act=%2u %s ctas<=%u: one call (%u B)%s == reference, 0-byte diff\n",
-                M, act, postwht ? "Post-WHT" : "plain   ", max_ctas ? max_ctas : 4u, M * W * 4u,
-                pieces ? " == 16-row pieces" : "");
+    std::printf("  PASS: 16 c_ms M=%2u act=%2u %s ctas<=%u%s: one call (%u B)%s == reference, 0-byte diff\n",
+                M, act, postwht ? "Post-WHT" : "plain   ", max_ctas ? max_ctas : 4u,
+                g_sim_no_gpu_ctl ? " (no gpu_ctl)" : "", M * W * 4u, pieces ? " == 16-row pieces" : "");
 }
 
-static void t16_aux_case(CommV5SimMesh* mesh, cudaStream_t* streams, uint32_t M, uint32_t piece_rows) {
+static constexpr uint32_t kT16UOff[6] = {0u, 1216u, 2432u, 3616u, 4800u, 5984u};
+static constexpr uint32_t kT16UCnt[6] = {1216u, 1216u, 1184u, 1184u, 1184u, 1184u};
+
+// c_aux over M = sum(pieces) rows, `rounds` times with fresh inputs and outputs per round. With
+// sync_each == false every piece of every round is queued back to back on each rank's stream and the
+// host syncs once at the end, as the engine does: consecutive pieces alternate the AUX slot's two
+// parities, so piece k+2 reuses piece k's send bank while piece k+1 may still be in the proxy. After
+// the run the last two pieces' ragged descriptors must sit in their own gslot banks.
+static void t16_aux_case(CommV5SimMesh* mesh, cudaStream_t* streams, const std::vector<uint32_t>& pieces,
+                         uint32_t rounds, bool sync_each) {
     constexpr uint32_t H = 7168u;
-    const uint32_t u_off[6] = {0u, 1216u, 2432u, 3616u, 4800u, 5984u};
-    const uint32_t u_cnt[6] = {1216u, 1216u, 1184u, 1184u, 1184u, 1184u};
-    float *d_in[6], *d_out[6];
-    std::vector<float> h_in[6];
-    for (uint32_t r = 0; r < 6u; r++) {
-        h_in[r].resize(size_t(M) * H);
-        for (uint32_t m = 0; m < M; m++) {
-            for (uint32_t c = 0; c < H; c++) {
-                const float sgn = (((r * 3u + m + c) % 5u) < 2u) ? -1.0f : 1.0f;
-                h_in[r][size_t(m) * H + c] = sgn * (0.03f * float(r + 1) + 0.0009f * float((c + m * 29u) % 233));
+    const uint32_t M = std::accumulate(pieces.begin(), pieces.end(), 0u);
+    std::vector<float*> d_in(size_t(rounds) * 6u), d_out(size_t(rounds) * 6u);
+    std::vector<std::vector<float>> h_in(size_t(rounds) * 6u);
+    for (uint32_t k = 0; k < rounds; k++) {
+        for (uint32_t r = 0; r < 6u; r++) {
+            const size_t b = size_t(k) * 6u + r;
+            h_in[b].resize(size_t(M) * H);
+            for (uint32_t m = 0; m < M; m++) {
+                for (uint32_t c = 0; c < H; c++) {
+                    const float sgn = (((r * 3u + m + c + k) % 5u) < 2u) ? -1.0f : 1.0f;
+                    h_in[b][size_t(m) * H + c] =
+                        sgn * (0.03f * float(r + 1) + 0.0009f * float((c + m * 29u + k * 7u) % 233));
+                }
+            }
+            CHECK_CUDA(cudaMalloc(&d_in[b], h_in[b].size() * 4));
+            CHECK_CUDA(cudaMalloc(&d_out[b], size_t(M) * kT16UCnt[r] * 4));
+            CHECK_CUDA(cudaMemcpy(d_in[b], h_in[b].data(), h_in[b].size() * 4, cudaMemcpyHostToDevice));
+            CHECK_CUDA(cudaMemset(d_out[b], 0xFF, size_t(M) * kT16UCnt[r] * 4));
+        }
+    }
+    for (uint32_t k = 0; k < rounds; k++) {
+        uint32_t off = 0u;
+        for (uint32_t rows : pieces) {
+            for (int r = 0; r < 6; r++) {
+                const size_t b = size_t(k) * 6u + r;
+                CommV5DevMem m = sim_mem(mesh, r, 0u);
+                kimi_comm_v5_shared_col_reduce_f32(&m, d_in[b] + size_t(off) * H, d_out[b] + size_t(off) * kT16UCnt[r],
+                                                   rows, COMM_V5_SLOT_AUX, streams[r]);
+            }
+            if (sync_each) {
+                for (int r = 0; r < 6; r++) CHECK_CUDA(cudaStreamSynchronize(streams[r]));
+            }
+            off += rows;
+        }
+    }
+    for (int r = 0; r < 6; r++) CHECK_CUDA(cudaStreamSynchronize(streams[r]));
+    for (uint32_t k = 0; k < rounds; k++) {
+        for (int r = 0; r < 6; r++) {
+            CHECK_TRUE(kimi_comm_v5_sim_get_error(mesh, r) == COMM_V5_OK, "Test 16 c_aux sim error");
+            std::vector<float> got(size_t(M) * kT16UCnt[r]), ref(size_t(M) * kT16UCnt[r]);
+            CHECK_CUDA(cudaMemcpy(got.data(), d_out[size_t(k) * 6u + r], got.size() * 4, cudaMemcpyDeviceToHost));
+            for (uint32_t m = 0; m < M; m++) {
+                for (uint32_t c = 0; c < kT16UCnt[r]; c++) {
+                    float acc = 0.0f;
+                    for (uint32_t src = 0; src < 6u; src++) acc += h_in[size_t(k) * 6u + src][size_t(m) * H + kT16UOff[r] + c];
+                    ref[size_t(m) * kT16UCnt[r] + c] = acc;
+                }
+            }
+            CHECK_TRUE(std::memcmp(got.data(), ref.data(), ref.size() * 4) == 0, "Test 16 c_aux 0-byte diff failed");
+        }
+    }
+    if (pieces.size() >= 2u) {
+        // decode_slot_seq[AUX] always lives in ctl; the last two calls on AUX were the last two pieces.
+        for (int r = 0; r < 6; r++) {
+            const CommV5CtlBlock* ctl = sim_mem(mesh, r, 0u).ctl;
+            const uint64_t s_last = ctl->decode_slot_seq[COMM_V5_SLOT_AUX];
+            for (uint32_t back = 0; back < 2u; back++) {
+                const uint32_t rows = pieces[pieces.size() - 1u - back];
+                const uint32_t g = COMM_V5_SLOT_AUX * COMM_V5_DECODE_PARITIES + uint32_t((s_last - back) & 1ull);
+                CHECK_TRUE(ctl->dec_ms_rows[g] == rows && ctl->dec_ms_routed_bytes[g] == 0u,
+                           "Test 16 c_aux descriptor not banked by gslot (rows)");
+                for (uint32_t p = 0; p < 6u; p++) {
+                    CHECK_TRUE(ctl->dec_ms_peer_bytes[g][p] == rows * kT16UCnt[p] * 4u &&
+                               ctl->dec_ms_peer_send_off[g][p] == rows * kT16UOff[p] * 4u,
+                               "Test 16 c_aux descriptor not banked by gslot (peer bytes/offset)");
+                }
             }
         }
-        CHECK_CUDA(cudaMalloc(&d_in[r],  h_in[r].size() * 4));
-        CHECK_CUDA(cudaMalloc(&d_out[r], size_t(M) * u_cnt[r] * 4));
-        CHECK_CUDA(cudaMemcpy(d_in[r], h_in[r].data(), h_in[r].size() * 4, cudaMemcpyHostToDevice));
-        CHECK_CUDA(cudaMemset(d_out[r], 0xFF, size_t(M) * u_cnt[r] * 4));
     }
-    uint32_t calls = 0u;
-    for (uint32_t off = 0; off < M; off += piece_rows, calls++) {
-        const uint32_t rows = std::min(piece_rows, M - off);
-        for (int r = 0; r < 6; r++) {
-            CommV5DevMem m = kimi_comm_v5_sim_dev_mem(mesh, r);
-            kimi_comm_v5_shared_col_reduce_f32(&m, d_in[r] + size_t(off) * H, d_out[r] + size_t(off) * u_cnt[r],
-                                               rows, COMM_V5_SLOT_AUX, streams[r]);
+    for (size_t b = 0; b < d_in.size(); b++) { CHECK_CUDA(cudaFree(d_in[b])); CHECK_CUDA(cudaFree(d_out[b])); }
+    std::string plan;
+    for (size_t i = 0; i < pieces.size(); i++) plan += (i ? "+" : "") + std::to_string(pieces[i]);
+    std::printf("  PASS: 16 c_aux M=%2u as %s x %u round(s), %s%s — 0-byte diff vs CPU%s\n",
+                M, plan.c_str(), rounds, sync_each ? "host sync per piece" : "queued, one host sync",
+                g_sim_no_gpu_ctl ? " (no gpu_ctl)" : "", pieces.size() >= 2u ? ", descriptors banked per gslot" : "");
+}
+
+// Per-rank buffers for one c_attn (M rows) + one-call c_ms (M rows) + c_aux (aux_rows) step.
+struct T16Step {
+    static constexpr uint32_t H = 7168u, W = 3584u, K = 16u, S = 112u;
+    uint32_t M = 0u, aux_rows = 0u;
+    __nv_bfloat16 *in[6] = {}, *res0[6] = {}, *res[6] = {};
+    float *part[6] = {}, *sh[6] = {}, *own[6] = {};
+    uint32_t* ids[6] = {};
+    uint8_t *q[6] = {}, *s[6] = {};
+
+    T16Step(uint32_t m_rows, uint32_t a_rows) : M(m_rows), aux_rows(a_rows) {
+        for (uint32_t r = 0; r < 6u; r++) {
+            std::vector<uint16_t> hin(size_t(M) * H), hres(size_t(M) * H);
+            for (uint32_t i = 0; i < M * H; i++) {
+                hin[i]  = host_f32_to_bf16(((r & 1u) ? -0.0625f : 0.0625f) * float(r + 1) + 0.0007f * float(i % 199));
+                hres[i] = host_f32_to_bf16(0.375f - 0.0015f * float((i + r * 7u) % 151));
+            }
+            std::vector<float> hp(size_t(M) * K * W), hsh(size_t(aux_rows) * H);
+            std::vector<uint32_t> hi(size_t(M) * K);
+            for (uint32_t m = 0; m < M; m++) {
+                for (uint32_t k = 0; k < K; k++) {
+                    hi[m * K + k] = ((m % 4u) == 3u && k == 12u) ? 0xFFFFFFFFu : ((m * 31u + k * 3u + r) % 896u);
+                    for (uint32_t c = 0; c < W; c++) {
+                        const float sgn = (((k + c * 3u + m + r) % 5u) < 2u) ? -1.0f : 1.0f;
+                        hp[(size_t(m) * K + k) * W + c] = sgn * (0.01f * float(r + 1) + 0.0004f * float((c * 13u + k * 7u + m) % 223));
+                    }
+                }
+            }
+            for (size_t i = 0; i < hsh.size(); i++) hsh[i] = 0.02f * float(r + 1) - 0.0003f * float(i % 241);
+            CHECK_CUDA(cudaMalloc(&in[r], size_t(M) * H * 2));   CHECK_CUDA(cudaMalloc(&res0[r], size_t(M) * H * 2));
+            CHECK_CUDA(cudaMalloc(&res[r], size_t(M) * H * 2));  CHECK_CUDA(cudaMalloc(&part[r], hp.size() * 4));
+            CHECK_CUDA(cudaMalloc(&ids[r], hi.size() * 4));      CHECK_CUDA(cudaMalloc(&q[r], size_t(M) * W));
+            CHECK_CUDA(cudaMalloc(&s[r], size_t(M) * S));        CHECK_CUDA(cudaMalloc(&sh[r], hsh.size() * 4));
+            CHECK_CUDA(cudaMalloc(&own[r], size_t(aux_rows) * kT16UCnt[r] * 4));
+            CHECK_CUDA(cudaMemcpy(in[r], hin.data(), hin.size() * 2, cudaMemcpyHostToDevice));
+            CHECK_CUDA(cudaMemcpy(res0[r], hres.data(), hres.size() * 2, cudaMemcpyHostToDevice));
+            CHECK_CUDA(cudaMemcpy(part[r], hp.data(), hp.size() * 4, cudaMemcpyHostToDevice));
+            CHECK_CUDA(cudaMemcpy(ids[r], hi.data(), hi.size() * 4, cudaMemcpyHostToDevice));
+            CHECK_CUDA(cudaMemcpy(sh[r], hsh.data(), hsh.size() * 4, cudaMemcpyHostToDevice));
         }
+        fill_outputs(0xA5u);
+    }
+    ~T16Step() {
+        for (uint32_t r = 0; r < 6u; r++) {
+            CHECK_CUDA(cudaFree(in[r]));  CHECK_CUDA(cudaFree(res0[r])); CHECK_CUDA(cudaFree(res[r]));
+            CHECK_CUDA(cudaFree(part[r])); CHECK_CUDA(cudaFree(ids[r])); CHECK_CUDA(cudaFree(q[r]));
+            CHECK_CUDA(cudaFree(s[r]));   CHECK_CUDA(cudaFree(sh[r]));   CHECK_CUDA(cudaFree(own[r]));
+        }
+    }
+    void fill_outputs(uint8_t v) {
+        for (uint32_t r = 0; r < 6u; r++) {
+            CHECK_CUDA(cudaMemset(res[r], v, size_t(M) * H * 2)); CHECK_CUDA(cudaMemset(q[r], v, size_t(M) * W));
+            CHECK_CUDA(cudaMemset(s[r], v, size_t(M) * S));
+            CHECK_CUDA(cudaMemset(own[r], v, size_t(aux_rows) * kT16UCnt[r] * 4));
+        }
+    }
+    // c_attn residual reset + add-residual, c_ms one call, c_aux as balanced <= 25-row pieces queued
+    // back to back (64 -> 22 + 22 + 20). attn / ms select the collectives that are enqueued.
+    void enqueue(CommV5SimMesh* mesh, int r, cudaStream_t st, uint32_t cap, const __nv_bfloat16* d_nw,
+                 bool attn = true, bool ms = true) {
+        CommV5DevMem m = sim_mem(mesh, r, cap);
+        if (attn) {
+            CHECK_CUDA(cudaMemcpyAsync(res[r], res0[r], size_t(M) * H * 2, cudaMemcpyDeviceToDevice, st));
+            kimi_comm_v5_ar_bf16_fused_add_residual(&m, in[r], res[r], M * H, H, nullptr, COMM_V5_SLOT_ATTN_AR,
+                                                    nullptr, 0u, st);
+        }
+        if (ms) {
+            kimi_comm_v5_ar_f32_routed_norm_quant_fused_postwht(&m, part[r], ids[r], nullptr, d_nw, q[r], s[r], M,
+                                                                nullptr, COMM_V5_SLOT_MOE_SHARED_AR, nullptr, 0u, st);
+        }
+        const uint32_t pieces = (aux_rows + COMM_V5_AUX_SHARED_SLOT_ROWS - 1u) / COMM_V5_AUX_SHARED_SLOT_ROWS;
+        const uint32_t step   = (aux_rows + pieces - 1u) / pieces;
+        for (uint32_t off = 0; off < aux_rows; off += step) {
+            kimi_comm_v5_shared_col_reduce_f32(&m, sh[r] + size_t(off) * H, own[r] + size_t(off) * kT16UCnt[r],
+                                               std::min(step, aux_rows - off), COMM_V5_SLOT_AUX, st);
+        }
+    }
+    std::vector<uint8_t> snapshot(int r) const {
+        const size_t nres = size_t(M) * H * 2, nq = size_t(M) * W, ns = size_t(M) * S;
+        const size_t nown = size_t(aux_rows) * kT16UCnt[r] * 4;
+        std::vector<uint8_t> v(nres + nq + ns + nown);
+        CHECK_CUDA(cudaMemcpy(v.data(), res[r], nres, cudaMemcpyDeviceToHost));
+        CHECK_CUDA(cudaMemcpy(v.data() + nres, q[r], nq, cudaMemcpyDeviceToHost));
+        CHECK_CUDA(cudaMemcpy(v.data() + nres + nq, s[r], ns, cudaMemcpyDeviceToHost));
+        CHECK_CUDA(cudaMemcpy(v.data() + nres + nq + ns, own[r], nown, cudaMemcpyDeviceToHost));
+        return v;
+    }
+};
+
+// 16f. One decode step per rank captured into a CUDA graph at max_wait_ctas=16 (c_attn M=48 -> 12
+// CTAs, c_ms M=48 -> 16 CTAs, c_aux 64 rows -> 22+22+20) and replayed 3 times; every replay must equal
+// the eager run at the sim default of 4 CTAs byte for byte. 6 ranks x 16 CTAs = 96 CTAs fit the
+// __launch_bounds__(256, 2) residency of 48 SMs.
+static void t16_graph_case(CommV5SimMesh* mesh, cudaStream_t* streams, const __nv_bfloat16* d_nw) {
+    T16Step step(48u, 64u);
+    for (int r = 0; r < 6; r++) step.enqueue(mesh, r, streams[r], 0u, d_nw);
+    for (int r = 0; r < 6; r++) CHECK_CUDA(cudaStreamSynchronize(streams[r]));
+    std::vector<uint8_t> ref[6];
+    for (int r = 0; r < 6; r++) {
+        CHECK_TRUE(kimi_comm_v5_sim_get_error(mesh, r) == COMM_V5_OK, "Test 16f eager sim error");
+        ref[r] = step.snapshot(r);
+    }
+    cudaGraph_t graph[6];
+    cudaGraphExec_t exec[6];
+    for (int r = 0; r < 6; r++) {
+        CHECK_CUDA(cudaStreamBeginCapture(streams[r], cudaStreamCaptureModeThreadLocal));
+        step.enqueue(mesh, r, streams[r], 16u, d_nw);
+        CHECK_CUDA(cudaStreamEndCapture(streams[r], &graph[r]));
+        CHECK_CUDA(cudaGraphInstantiate(&exec[r], graph[r], nullptr, nullptr, 0));
+    }
+    for (uint32_t rep = 0; rep < 3u; rep++) {
+        step.fill_outputs(uint8_t(0x5Au + rep));
+        CHECK_CUDA(cudaDeviceSynchronize());
+        for (int r = 0; r < 6; r++) CHECK_CUDA(cudaGraphLaunch(exec[r], streams[r]));
         for (int r = 0; r < 6; r++) CHECK_CUDA(cudaStreamSynchronize(streams[r]));
+        for (int r = 0; r < 6; r++) {
+            CHECK_TRUE(kimi_comm_v5_sim_get_error(mesh, r) == COMM_V5_OK, "Test 16f graph replay sim error");
+            CHECK_TRUE(step.snapshot(r) == ref[r], "Test 16f graph replay at 12/16 CTAs differs from eager 4 CTAs");
+        }
     }
     for (int r = 0; r < 6; r++) {
-        CHECK_TRUE(kimi_comm_v5_sim_get_error(mesh, r) == COMM_V5_OK, "Test 16 c_aux sim error");
-        std::vector<float> got(size_t(M) * u_cnt[r]), ref(size_t(M) * u_cnt[r]);
-        CHECK_CUDA(cudaMemcpy(got.data(), d_out[r], got.size() * 4, cudaMemcpyDeviceToHost));
-        for (uint32_t m = 0; m < M; m++) {
-            for (uint32_t c = 0; c < u_cnt[r]; c++) {
-                float acc = 0.0f;
-                for (uint32_t src = 0; src < 6u; src++) acc += h_in[src][size_t(m) * H + u_off[r] + c];
-                ref[size_t(m) * u_cnt[r] + c] = acc;
-            }
-        }
-        CHECK_TRUE(std::memcmp(got.data(), ref.data(), ref.size() * 4) == 0, "Test 16 c_aux 0-byte diff failed");
+        CHECK_CUDA(cudaGraphExecDestroy(exec[r]));
+        CHECK_CUDA(cudaGraphDestroy(graph[r]));
     }
-    for (int r = 0; r < 6; r++) { CHECK_CUDA(cudaFree(d_in[r])); CHECK_CUDA(cudaFree(d_out[r])); }
-    std::printf("  PASS: 16 c_aux M=%2u in %u call(s) of <=%u rows (%u B staged per call) — 0-byte diff vs CPU\n",
-                M, calls, piece_rows, std::min(piece_rows, M) * H * 4u);
+    std::printf("  PASS: 16f graph capture (c_attn 12 + c_ms 16 CTAs + c_aux 22+22+20) x 3 replays == eager 4 CTAs, 0-byte diff\n");
 }
+
+// 16g. Mid-flight fault on the widened grids: 20 ms wire delay, c_attn (M=48, 12 CTAs) or c_ms (M=48,
+// 16 CTAs) in flight on all 6 ranks with a 22-row c_aux queued behind it; IBV_WC is injected on every
+// rank after 2 ms. CTA 0 and every follower must exit (no hang), the initiating error must survive,
+// and no residual / q / s / c_aux output may be written.
+static void t16_fault_case(const __nv_bfloat16* d_nw, bool attn) {
+    CommV5SimMesh* fm = nullptr;
+    CHECK_TRUE(kimi_comm_v5_sim_create(6, 256 * 1024, 0, COMM_V5_DEFAULT_SINGLE_RAIL, &fm) == COMM_V5_OK,
+               "Test 16g sim_create failed");
+    kimi_comm_v5_sim_set_delay_us(fm, 20000);
+    cudaStream_t streams[6];
+    check_nonblocking_streams(streams, 6);
+    T16Step step(48u, 22u);
+    CHECK_CUDA(cudaDeviceSynchronize());
+    std::vector<uint8_t> canary[6];
+    for (int r = 0; r < 6; r++) canary[r] = step.snapshot(r);
+    for (int r = 0; r < 6; r++) step.enqueue(fm, r, streams[r], 16u, d_nw, attn, !attn);
+    std::this_thread::sleep_for(std::chrono::milliseconds(2));
+    for (int r = 0; r < 6; r++) kimi_comm_v5_sim_inject_error(fm, r, COMM_V5_ERR_IBV_WC);
+    for (int r = 0; r < 6; r++) CHECK_CUDA(cudaStreamSynchronize(streams[r]));
+    for (int r = 0; r < 6; r++) {
+        CHECK_TRUE(kimi_comm_v5_sim_get_error(fm, r) == COMM_V5_ERR_IBV_WC, "Test 16g initiating error overwritten");
+        std::vector<uint8_t> got = step.snapshot(r);
+        // attn restores the residual from res0 before the collective; compare the collective outputs only.
+        if (attn) {
+            std::vector<uint16_t> want(size_t(step.M) * T16Step::H);
+            CHECK_CUDA(cudaMemcpy(want.data(), step.res0[r], want.size() * 2, cudaMemcpyDeviceToHost));
+            std::memcpy(canary[r].data(), want.data(), want.size() * 2);
+        }
+        CHECK_TRUE(got == canary[r], "Test 16g output written after a mid-flight fault");
+    }
+    for (int r = 0; r < 6; r++) CHECK_CUDA(cudaStreamDestroy(streams[r]));
+    kimi_comm_v5_sim_destroy(fm);
+    std::printf("  PASS: 16g mid-flight IBV_WC fault, %s at %u CTAs + queued c_aux: all CTAs exit, error kept, outputs untouched\n",
+                attn ? "c_attn" : "c_ms  ", attn ? 12u : 16u);
+}
+
+static bool bench_parse_caps(const char* text, std::vector<uint32_t>& out);
 
 static void test_6rank_wide_slot_and_grid() {
     std::printf("\n[Test 16] 6-Rank wide c_ms/c_aux slots and wider c_attn/c_ms grids...\n");
@@ -4348,11 +4567,13 @@ static void test_6rank_wide_slot_and_grid() {
         std::printf("  PASS: 16 c_attn M=%2u ctas<=8 — 2 parities, 0-byte diff vs CPU rank-order sum\n", M);
     }
 
-    // 16d.
+    // 16d. One-call and synced pieces, then the B=64 plan (22 + 22 + 20, unequal ragged descriptors)
+    // queued back to back with no host sync between pieces or rounds.
     static_assert(COMM_V5_AUX_SHARED_SLOT_ROWS == 25u, "shared decode slot holds 25 rows");
-    t16_aux_case(mesh, streams, 24u, 24u);
-    t16_aux_case(mesh, streams, 25u, 25u);
-    t16_aux_case(mesh, streams, 48u, 24u);
+    t16_aux_case(mesh, streams, {24u}, 1u, true);
+    t16_aux_case(mesh, streams, {25u}, 1u, true);
+    t16_aux_case(mesh, streams, {24u, 24u}, 1u, true);
+    t16_aux_case(mesh, streams, {22u, 22u, 20u}, 4u, false);
     {
         CommV5SimMesh* err_mesh = nullptr;
         CHECK_TRUE(kimi_comm_v5_sim_create(6, 64 * 1024, 0, COMM_V5_DEFAULT_SINGLE_RAIL, &err_mesh) == COMM_V5_OK,
@@ -4368,6 +4589,39 @@ static void test_6rank_wide_slot_and_grid() {
         CHECK_CUDA(cudaFree(d_b));
         kimi_comm_v5_sim_destroy(err_mesh);
         std::printf("  PASS: 16 c_aux rows=26 guard -> COMM_V5_ERR_INVALID_ARG\n");
+    }
+
+    // 16e. HOST_NUMA fallback (gpu_ctl == nullptr) on a fresh mesh, asking for 16 CTAs: the launchers
+    // must fall back to decode_cta_cap and every collective must still match its reference.
+    {
+        CommV5SimMesh* nm = nullptr;
+        CHECK_TRUE(kimi_comm_v5_sim_create(6, 256 * 1024, 0, COMM_V5_DEFAULT_SINGLE_RAIL, &nm) == COMM_V5_OK,
+                   "Test 16e sim_create failed");
+        g_sim_no_gpu_ctl = true;
+        t16_ms_case(nm, streams, d_nw, 48u, 48u, false, 16u, iter++);
+        t16_ms_case(nm, streams, d_nw, 16u, 11u, true, 16u, iter++);
+        ar_bf16_resid_case(nm, streams, 48u, 16u);
+        std::printf("  PASS: 16 c_attn M=48 ctas<=16 (no gpu_ctl) — 2 parities, 0-byte diff vs CPU rank-order sum\n");
+        t16_aux_case(nm, streams, {22u, 22u, 20u}, 2u, false);
+        g_sim_no_gpu_ctl = false;
+        kimi_comm_v5_sim_destroy(nm);
+    }
+
+    // 16f / 16g.
+    t16_graph_case(mesh, streams, d_nw);
+    t16_fault_case(d_nw, false);
+    t16_fault_case(d_nw, true);
+
+    // 16h. --bench-grid --caps parser: well-formed lists parse, malformed tokens are rejected.
+    {
+        std::vector<uint32_t> caps;
+        CHECK_TRUE(bench_parse_caps("4,8,16", caps) && caps == std::vector<uint32_t>({4u, 8u, 16u}), "--caps 4,8,16");
+        CHECK_TRUE(bench_parse_caps("0", caps) && caps == std::vector<uint32_t>({0u}), "--caps 0");
+        for (const char* bad : {"", ",", "4,", ",4", "4,,8", "x", "4x", "4;8", "4 8", " 4", "-1", "+4", "1025",
+                                "99999999999999999999"}) {
+            CHECK_TRUE(!bench_parse_caps(bad, caps), "--caps accepted a malformed list");
+        }
+        std::printf("  PASS: 16h --bench-grid --caps parser rejects empty / non-digit / bad-delimiter / >1024 tokens\n");
     }
 
     CHECK_CUDA(cudaFree(d_nw));
@@ -4455,6 +4709,23 @@ static CommV5Handle* bench_init_loopback() {
     return h;
 }
 
+// Strict --caps parser: one or more decimal tokens 0..1024 separated by single commas. An empty token,
+// a sign, whitespace or any other delimiter (e.g. "4,,8", "4,", "x", "4;8", "-1") fails instead of
+// silently looping or wrapping.
+static bool bench_parse_caps(const char* text, std::vector<uint32_t>& out) {
+    out.clear();
+    for (const char* p = text;; p++) {
+        if (*p < '0' || *p > '9') return false;
+        char* end = nullptr;
+        const unsigned long v = std::strtoul(p, &end, 10);
+        if (end == p || v > 1024ul) return false;
+        out.push_back(uint32_t(v));
+        p = end;
+        if (*p == '\0') return true;
+        if (*p != ',') return false;
+    }
+}
+
 static void bench_decode_grid(int argc, char** argv) {
     uint32_t ms_piece = COMM_V5_MS_ROUTED_SLOT_ROWS, aux_piece = COMM_V5_AUX_SHARED_SLOT_ROWS;
     int iters = 200;
@@ -4464,11 +4735,8 @@ static void bench_decode_grid(int argc, char** argv) {
         if (!std::strcmp(argv[i], "--aux-piece-rows")) aux_piece = uint32_t(std::atoi(argv[i + 1]));
         if (!std::strcmp(argv[i], "--iters"))          iters     = std::atoi(argv[i + 1]);
         if (!std::strcmp(argv[i], "--caps")) {
-            caps.clear();
-            for (const char* p = argv[i + 1]; *p;) {
-                caps.push_back(uint32_t(std::strtoul(p, const_cast<char**>(&p), 10)));
-                if (*p == ',') p++;
-            }
+            CHECK_TRUE(bench_parse_caps(argv[i + 1], caps),
+                       "bad --caps: want comma-separated decimal CTA caps 0..1024 (0 = library default), e.g. 4,8,16");
         }
     }
     CHECK_TRUE(ms_piece >= 1u && aux_piece >= 1u && iters > 0 && !caps.empty(), "bad --bench-grid options");

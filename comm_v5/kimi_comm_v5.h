@@ -188,10 +188,13 @@ typedef struct CommV5CtlBlock {
     uint64_t fused_follower_mask[COMM_V5_DECODE_SLOTS];          // Per-CTA bitmask guarding fused decode launches
     uint32_t fused_active_grid[COMM_V5_DECODE_SLOTS];            // Active CTA count of current fused launch
     uint32_t pf_peer_bytes[COMM_V5_PREFILL_SLOTS][COMM_V5_MAX_RANKS];      // Exact per-peer prefill TX bytes
-    uint32_t dec_ms_rows[COMM_V5_DECODE_SLOTS];                            // Rows for DECODE_MS_OWNER
-    uint32_t dec_ms_routed_bytes[COMM_V5_DECODE_SLOTS];                    // Routed bytes (all peers) for DECODE_MS_OWNER
-    uint32_t dec_ms_peer_bytes[COMM_V5_DECODE_SLOTS][COMM_V5_MAX_RANKS];   // Owner shared bytes for peer
-    uint32_t dec_ms_peer_send_off[COMM_V5_DECODE_SLOTS][COMM_V5_MAX_RANKS];// Byte offset in decode_send for peer
+    // DECODE_MS_OWNER ragged descriptor, banked by decode gslot (slot * 2 + (seq & 1)) like the parity
+    // send buffer it describes: the GPU writes bank gslot only after wait_slot_send_credit(gslot), so a
+    // queued piece on the other parity can never overwrite a descriptor the proxy is still reading.
+    uint32_t dec_ms_rows[COMM_V5_DECODE_GSLOTS];                            // Rows for DECODE_MS_OWNER
+    uint32_t dec_ms_routed_bytes[COMM_V5_DECODE_GSLOTS];                    // Routed bytes (all peers)
+    uint32_t dec_ms_peer_bytes[COMM_V5_DECODE_GSLOTS][COMM_V5_MAX_RANKS];   // Owner shared bytes for peer
+    uint32_t dec_ms_peer_send_off[COMM_V5_DECODE_GSLOTS][COMM_V5_MAX_RANKS];// Byte offset in the parity send bank
     CommV5WorkItem ring[COMM_V5_RING_CAP];
 } CommV5CtlBlock;
 

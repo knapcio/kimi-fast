@@ -904,6 +904,290 @@ inline void rail_split_span(uint32_t total_bytes, uint32_t single_thresh,
     }
 }
 
+
+// Per-rail completion state of CommV5Handle::proxy_loop: per-QP in-flight / unsignaled WR counts,
+// the FIFO of signaled WRs matched against CQEs, and the per-gslot send credits they retire.
+struct ProxyRailState {
+    static constexpr uint32_t FIFO_CAP = 256u;
+
+    const CommV5DevMem&      dev;
+    RailCtx*                 rc;
+    CommV5CtlBlock*          ctl;
+    const std::atomic<bool>& running;
+    uint32_t                 rail_id;
+    uint32_t                 max_send_wr;
+
+    uint32_t qp_in_flight[COMM_V5_MAX_RANKS] = {};
+    uint32_t qp_unsig[COMM_V5_MAX_RANKS]     = {};
+    uint64_t qp_last_ridx[COMM_V5_MAX_RANKS] = {};
+    uint64_t qp_done_ridx[COMM_V5_MAX_RANKS] = {};
+    bool     qp_has_done[COMM_V5_MAX_RANKS]  = {};
+    uint64_t qp_wr_nonce[COMM_V5_MAX_RANKS]  = {};
+    uint32_t total_cqe_pending               = 0u;
+    uint32_t total_unsig_pending             = 0u;
+    uint32_t max_in_flight                   = 0u;
+
+    SigEntry sig_fifo[COMM_V5_MAX_RANKS][FIFO_CAP]{};
+    uint32_t fifo_head[COMM_V5_MAX_RANKS] = {};
+    uint32_t fifo_tail[COMM_V5_MAX_RANKS] = {};
+
+    uint64_t slot_pending_ridx[COMM_V5_TOTAL_SLOTS] = {};
+    uint64_t slot_pending_seq[COMM_V5_TOTAL_SLOTS]  = {};
+    bool     slot_pending[COMM_V5_TOTAL_SLOTS]      = {};
+
+    ProxyRailState(const CommV5DevMem& d, RailCtx* r, const std::atomic<bool>& run,
+                   uint32_t rail, uint32_t send_wr)
+        : dev(d), rc(r), ctl(d.ctl), running(run), rail_id(rail), max_send_wr(send_wr) {}
+
+    void record_err(CommV5Status st) { record_first_err(ctl, st); }
+
+    void update_slot_credits() {
+        bool any_peer    = false;
+        uint64_t min_rid = 0ull;
+        for (uint32_t p = 0; p < dev.ranks; p++) {
+            if (p == dev.rank || !rc->qps[p]) continue;
+            if (!qp_has_done[p]) return;
+            if (!any_peer || !ridx_ge_u64(qp_done_ridx[p], min_rid)) {
+                min_rid  = qp_done_ridx[p];
+                any_peer = true;
+            }
+        }
+        if (!any_peer) return;
+        for (uint32_t s = 0; s < COMM_V5_TOTAL_SLOTS; s++) {
+            if (slot_pending[s] && ridx_ge_u64(min_rid, slot_pending_ridx[s])) {
+                __atomic_store_n(&ctl->slot_send_done[rail_id][s], slot_pending_seq[s], __ATOMIC_RELEASE);
+                slot_pending[s] = false;
+            }
+        }
+    }
+
+    bool drain_cq() {
+        ibv_wc wc[32];
+        int got = ibv_poll_cq(rc->cq, 32, wc);
+        if (got < 0) {
+            std::fprintf(stderr, "[comm_v5 r%u rail%u] ibv_poll_cq failed (%d)\n",
+                         dev.rank, rail_id, got);
+            record_err(COMM_V5_ERR_IBV_WC);
+            return false;
+        }
+        for (int i = 0; i < got; i++) {
+            if (wc[i].status != IBV_WC_SUCCESS) {
+                std::fprintf(stderr, "[comm_v5 r%u rail%u] WC error status=%d wr_id=0x%llx\n",
+                             dev.rank, rail_id, int(wc[i].status),
+                             static_cast<unsigned long long>(wc[i].wr_id));
+                record_err(COMM_V5_ERR_IBV_WC);
+                return false;
+            }
+            const uint32_t peer = static_cast<uint32_t>((wc[i].wr_id >> 56u) & 0xFFu);
+            if (peer >= dev.ranks || !rc->qps[peer] || fifo_head[peer] == fifo_tail[peer]) {
+                std::fprintf(stderr, "[comm_v5 r%u rail%u] Unexpected CQE peer=%u wr_id=0x%llx\n",
+                             dev.rank, rail_id, peer, static_cast<unsigned long long>(wc[i].wr_id));
+                record_err(COMM_V5_ERR_IBV_WC);
+                return false;
+            }
+            SigEntry e = sig_fifo[peer][fifo_head[peer] % FIFO_CAP];
+            if (wc[i].wr_id != e.expected_wr_id) {
+                std::fprintf(stderr, "[comm_v5 r%u rail%u] CQE wr_id mismatch peer=%u got=0x%llx want=0x%llx\n",
+                             dev.rank, rail_id, peer,
+                             static_cast<unsigned long long>(wc[i].wr_id),
+                             static_cast<unsigned long long>(e.expected_wr_id));
+                record_err(COMM_V5_ERR_IBV_WC);
+                return false;
+            }
+            fifo_head[peer]++;
+            if (total_cqe_pending > 0u) total_cqe_pending--;
+            qp_in_flight[peer] = (e.wr_count >= qp_in_flight[peer])
+                ? 0u : (qp_in_flight[peer] - e.wr_count);
+            if (!qp_has_done[peer] || ridx_ge_u64(e.ring_idx, qp_done_ridx[peer])) {
+                qp_done_ridx[peer] = e.ring_idx;
+                qp_has_done[peer]  = true;
+            }
+        }
+        if (got > 0) {
+            uint32_t m_if = 0u;
+            for (uint32_t p = 0u; p < dev.ranks; p++) {
+                if (qp_in_flight[p] > m_if) m_if = qp_in_flight[p];
+            }
+            max_in_flight = m_if;
+            update_slot_credits();
+        }
+        return true;
+    }
+
+    bool flush_unsignaled_tails(bool allow_during_stop) {
+        if (total_unsig_pending == 0u) return true;
+        for (uint32_t peer = 0; peer < dev.ranks; peer++) {
+            if (peer == dev.rank || !rc->qps[peer] || qp_unsig[peer] == 0u) continue;
+            while ((qp_in_flight[peer] + 1u > max_send_wr ||
+                    (fifo_tail[peer] - fifo_head[peer]) >= (FIFO_CAP - 1u)) &&
+                   (allow_during_stop || running.load(std::memory_order_relaxed))) {
+                if (!drain_cq()) return false;
+                if (!allow_during_stop && ctl_has_fault(ctl)) return false;
+            }
+            const uint64_t nonce = ++qp_wr_nonce[peer];
+            const uint64_t wr_id = (uint64_t(peer) << 56u) | (nonce & 0x00FFFFFFFFFFFFFFull);
+            const uint32_t retire_cnt = qp_unsig[peer] + 1u;
+            total_unsig_pending -= qp_unsig[peer];
+            qp_in_flight[peer] += 1u;
+            if (qp_in_flight[peer] > max_in_flight) max_in_flight = qp_in_flight[peer];
+            qp_unsig[peer]      = 0u;
+            sig_fifo[peer][fifo_tail[peer] % FIFO_CAP] = {wr_id, retire_cnt, qp_last_ridx[peer]};
+            fifo_tail[peer]++;
+            total_cqe_pending++;
+
+            PeerWrTemplate& t = rc->tmpl[peer];
+            t.wr_flush.wr_id  = wr_id;
+            ibv_send_wr* bad  = nullptr;
+            if (ibv_post_send(rc->qps[peer], &t.wr_flush, &bad) != 0) {
+                record_err(COMM_V5_ERR_IBV_POST);
+                return false;
+            }
+        }
+        return true;
+    }
+
+    // Per-QP SQ headroom before posting one work item (callers skip this while max_in_flight leaves
+    // ample credit). Returns false when the loop must stop; loop_err is set for CQ errors only, a
+    // fault/stop observed while waiting exits cleanly as before.
+    bool make_sq_headroom(bool& loop_err) {
+        uint32_t recomputed_max = 0u;
+        for (uint32_t step = 1u; step < dev.ranks; step++) {
+            const uint32_t peer = (dev.rank + step) % dev.ranks;
+            if (!rc->qps[peer]) continue;
+            while ((qp_in_flight[peer] + 2u > max_send_wr ||
+                    (fifo_tail[peer] - fifo_head[peer]) >= (FIFO_CAP - 2u)) &&
+                   running.load(std::memory_order_relaxed)) {
+                if (!drain_cq()) { loop_err = true; return false; }
+                if (ctl_has_fault(ctl)) return false;
+            }
+            if (qp_in_flight[peer] > recomputed_max) recomputed_max = qp_in_flight[peer];
+        }
+        max_in_flight = recomputed_max;
+        return true;
+    }
+
+    // Shutdown drain: flush unsignaled tails and reap every outstanding CQE. Returns true when clean.
+    bool shutdown_drain() {
+        if (!flush_unsignaled_tails(true)) return false;
+        for (int k = 0; k < 5000; k++) {
+            uint32_t rem = 0;
+            for (uint32_t p = 0; p < dev.ranks; p++) rem += (fifo_tail[p] - fifo_head[p]);
+            if (rem == 0) break;
+            if (!drain_cq()) return false;
+            std::this_thread::sleep_for(std::chrono::microseconds(20));
+        }
+        for (uint32_t p = 0; p < dev.ranks; p++) {
+            if (fifo_tail[p] != fifo_head[p] || qp_unsig[p] != 0u) return false;
+        }
+        return true;
+    }
+};
+
+// Work-item fields the per-peer segment builder needs (read once from the ring entry).
+struct ProxyItemArgs {
+    uint32_t op;
+    uint32_t slot;
+    uint32_t bytes;
+    uint32_t wflags;
+    uint32_t chunk_rows;
+    uint32_t parity;
+    uint32_t pf_phase;
+    uint32_t global_slot;
+    uint32_t aux1;
+    uint32_t part_off;  // Decode rail split of `bytes` (non-MS_OWNER ops)
+    uint32_t part_len;
+    bool     is_prefill;
+};
+
+// RDMA source / destination offsets and source segments of one work item for one peer.
+struct PeerSegs {
+    uint32_t dest_slot_rank = 0u;
+    uint64_t src_slot_off   = 0ull;
+    uint64_t dst_remote_off = 0ull;
+    uint32_t seg_remote_off = 0u;
+    uint32_t seg_src_off[2] = {};
+    uint32_t seg_src_len[2] = {};
+    int      nseg           = 0;
+};
+
+CommV5Status proxy_peer_segments(const RegionLayout& layout, const RailCtx* rc, const CommV5DevMem& dev,
+                                 uint32_t rail_id, const ProxyItemArgs& a, uint32_t peer, PeerSegs& o) {
+    const CommV5CtlBlock* ctl = dev.ctl;
+    o.dest_slot_rank = dev.loopback_mode ? peer : dev.rank;
+    if (!a.is_prefill) {
+        const bool parity_send = (a.wflags & COMM_V5_WFLAG_DEC_PARITY_SEND) != 0u;
+        o.src_slot_off = layout.decode_send_off +
+            uint64_t(parity_send ? (COMM_V5_DECODE_SLOTS + a.global_slot) : a.slot) * COMM_V5_DECODE_SLOT_BYTES;
+        const uint64_t bank = uint64_t(a.slot) * COMM_V5_DECODE_PARITIES + a.parity;
+        o.dst_remote_off = rc->remote_decode_recv_off[peer] +
+            (bank * COMM_V5_MAX_RANKS + o.dest_slot_rank) * COMM_V5_DECODE_SLOT_BYTES;
+        if (a.op != COMM_V5_OP_DECODE_MS_OWNER) {
+            o.seg_remote_off = a.part_off;
+            if (a.part_len > 0u) {
+                o.nseg           = 1;
+                o.seg_src_off[0] = a.part_off;
+                o.seg_src_len[0] = a.part_len;
+            }
+            return COMM_V5_OK;
+        }
+        // Ragged descriptor of this item's parity send bank (gslot), never the other parity's.
+        const uint32_t routed_bytes    = ctl->dec_ms_routed_bytes[a.global_slot];
+        const uint32_t routed_send_off = a.aux1;
+        const uint32_t shared_bytes    = ctl->dec_ms_peer_bytes[a.global_slot][peer];
+        const uint32_t shared_send_off = ctl->dec_ms_peer_send_off[a.global_slot][peer];
+        const uint64_t total_b64       = uint64_t(shared_bytes) + uint64_t(routed_bytes);
+        if (total_b64 > COMM_V5_DECODE_SLOT_BYTES ||
+            uint64_t(shared_send_off) + shared_bytes > COMM_V5_DECODE_SLOT_BYTES ||
+            uint64_t(routed_send_off) + routed_bytes > COMM_V5_DECODE_SLOT_BYTES) {
+            return COMM_V5_ERR_GPU_OVERFLOW;
+        }
+        bool dummy_act = false;
+        uint32_t p_off = 0u, p_len = 0u;
+        rail_split_span(static_cast<uint32_t>(total_b64), dev.single_rail_thresh, dev.active_rails, rail_id,
+                        dummy_act, p_off, p_len);
+        o.seg_remote_off = p_off;
+        build_ms_owner_segments(shared_send_off, shared_bytes, routed_send_off, routed_bytes,
+                                p_off, p_len, o.nseg, o.seg_src_off, o.seg_src_len);
+        return COMM_V5_OK;
+    }
+
+    uint64_t slice_bytes64 = 0ull;
+    uint32_t src_owner = dev.rank;
+    if (a.op == COMM_V5_OP_PREFILL_SCATTER) {
+        uint32_t s_rows = kimi_comm_v5_owner_row_count(peer, a.chunk_rows, dev.ranks);
+        slice_bytes64 = uint64_t(s_rows) * uint64_t(a.bytes);
+        src_owner = peer;
+    } else if (a.op == COMM_V5_OP_PREFILL_GATHER) {
+        uint32_t s_rows = kimi_comm_v5_owner_row_count(dev.rank, a.chunk_rows, dev.ranks);
+        slice_bytes64 = uint64_t(s_rows) * uint64_t(a.bytes);
+        src_owner = dev.rank;
+    } else if (a.op == COMM_V5_OP_ALLGATHER_BULK) {
+        slice_bytes64 = uint64_t(a.bytes);
+        src_owner = dev.rank;
+    } else if (a.op == COMM_V5_OP_PREFILL_COL_SCAT) {
+        slice_bytes64 = uint64_t(ctl->pf_peer_bytes[a.slot][peer]);
+        src_owner = peer;
+    } else {
+        return COMM_V5_ERR_INVALID_ARG;
+    }
+    if (slice_bytes64 > uint64_t(layout.prefill_peer_bytes)) return COMM_V5_ERR_GPU_OVERFLOW;
+    bool dummy_act = false;
+    uint32_t p_off = 0u, p_len = 0u;
+    rail_split_span(static_cast<uint32_t>(slice_bytes64), dev.single_rail_thresh, dev.active_rails, rail_id,
+                    dummy_act, p_off, p_len);
+    o.src_slot_off = layout.prefill_send_off +
+        (uint64_t(a.slot) * COMM_V5_MAX_RANKS + src_owner) * layout.prefill_peer_bytes;
+    o.dst_remote_off = rc->remote_prefill_recv_off[peer] +
+        (uint64_t(a.slot * 2u + a.pf_phase) * COMM_V5_MAX_RANKS + o.dest_slot_rank) * layout.prefill_peer_bytes;
+    o.seg_remote_off = p_off;
+    if (p_len > 0u) {
+        o.nseg           = 1;
+        o.seg_src_off[0] = p_off;
+        o.seg_src_len[0] = p_len;
+    }
+    return COMM_V5_OK;
+}
+
 }  // namespace
 
 // ============================================================================
@@ -936,136 +1220,15 @@ struct CommV5Handle {
         RailCtx* rc         = rails[rail_id];
         CommV5CtlBlock* ctl = dev.ctl;
         const uint64_t base_addr = reinterpret_cast<uint64_t>(region.ptr);
+        static constexpr uint32_t FIFO_CAP = ProxyRailState::FIFO_CAP;
 
         uint64_t next_idx = 0ull;  // Exact 0-based ring tag expected
-        uint32_t qp_in_flight[COMM_V5_MAX_RANKS] = {};
-        uint32_t qp_unsig[COMM_V5_MAX_RANKS]     = {};
-        uint64_t qp_last_ridx[COMM_V5_MAX_RANKS] = {};
-        uint64_t qp_done_ridx[COMM_V5_MAX_RANKS] = {};
-        bool     qp_has_done[COMM_V5_MAX_RANKS]  = {};
-        uint64_t qp_wr_nonce[COMM_V5_MAX_RANKS]  = {};
-        uint32_t total_cqe_pending               = 0u;
-        uint32_t total_unsig_pending             = 0u;
-        uint32_t max_in_flight                   = 0u;
-
-        static constexpr uint32_t FIFO_CAP = 256u;
-        SigEntry sig_fifo[COMM_V5_MAX_RANKS][FIFO_CAP]{};
-        uint32_t fifo_head[COMM_V5_MAX_RANKS] = {};
-        uint32_t fifo_tail[COMM_V5_MAX_RANKS] = {};
-
-        uint64_t slot_pending_ridx[COMM_V5_TOTAL_SLOTS] = {};
-        uint64_t slot_pending_seq[COMM_V5_TOTAL_SLOTS]  = {};
-        bool     slot_pending[COMM_V5_TOTAL_SLOTS]      = {};
+        ProxyRailState ps(dev, rc, running, rail_id, max_send_wr);
 
         const uint32_t sig_wrs = (signal_interval <= 1u)
             ? 1u
             : static_cast<uint32_t>(std::max<uint64_t>(
                   2ull, std::min<uint64_t>(uint64_t(signal_interval) * 2ull, uint64_t(max_send_wr) / 2ull)));
-
-        auto update_slot_credits = [&]() {
-            bool any_peer    = false;
-            uint64_t min_rid = 0ull;
-            for (uint32_t p = 0; p < dev.ranks; p++) {
-                if (p == dev.rank || !rc->qps[p]) continue;
-                if (!qp_has_done[p]) return;
-                if (!any_peer || !ridx_ge_u64(qp_done_ridx[p], min_rid)) {
-                    min_rid  = qp_done_ridx[p];
-                    any_peer = true;
-                }
-            }
-            if (!any_peer) return;
-            for (uint32_t s = 0; s < COMM_V5_TOTAL_SLOTS; s++) {
-                if (slot_pending[s] && ridx_ge_u64(min_rid, slot_pending_ridx[s])) {
-                    __atomic_store_n(&ctl->slot_send_done[rail_id][s], slot_pending_seq[s], __ATOMIC_RELEASE);
-                    slot_pending[s] = false;
-                }
-            }
-        };
-
-        auto drain_cq = [&]() -> bool {
-            ibv_wc wc[32];
-            int got = ibv_poll_cq(rc->cq, 32, wc);
-            if (got < 0) {
-                std::fprintf(stderr, "[comm_v5 r%u rail%u] ibv_poll_cq failed (%d)\n",
-                             dev.rank, rail_id, got);
-                record_err(COMM_V5_ERR_IBV_WC);
-                return false;
-            }
-            for (int i = 0; i < got; i++) {
-                if (wc[i].status != IBV_WC_SUCCESS) {
-                    std::fprintf(stderr, "[comm_v5 r%u rail%u] WC error status=%d wr_id=0x%llx\n",
-                                 dev.rank, rail_id, int(wc[i].status),
-                                 static_cast<unsigned long long>(wc[i].wr_id));
-                    record_err(COMM_V5_ERR_IBV_WC);
-                    return false;
-                }
-                const uint32_t peer = static_cast<uint32_t>((wc[i].wr_id >> 56u) & 0xFFu);
-                if (peer >= dev.ranks || !rc->qps[peer] || fifo_head[peer] == fifo_tail[peer]) {
-                    std::fprintf(stderr, "[comm_v5 r%u rail%u] Unexpected CQE peer=%u wr_id=0x%llx\n",
-                                 dev.rank, rail_id, peer, static_cast<unsigned long long>(wc[i].wr_id));
-                    record_err(COMM_V5_ERR_IBV_WC);
-                    return false;
-                }
-                SigEntry e = sig_fifo[peer][fifo_head[peer] % FIFO_CAP];
-                if (wc[i].wr_id != e.expected_wr_id) {
-                    std::fprintf(stderr, "[comm_v5 r%u rail%u] CQE wr_id mismatch peer=%u got=0x%llx want=0x%llx\n",
-                                 dev.rank, rail_id, peer,
-                                 static_cast<unsigned long long>(wc[i].wr_id),
-                                 static_cast<unsigned long long>(e.expected_wr_id));
-                    record_err(COMM_V5_ERR_IBV_WC);
-                    return false;
-                }
-                fifo_head[peer]++;
-                if (total_cqe_pending > 0u) total_cqe_pending--;
-                qp_in_flight[peer] = (e.wr_count >= qp_in_flight[peer])
-                    ? 0u : (qp_in_flight[peer] - e.wr_count);
-                if (!qp_has_done[peer] || ridx_ge_u64(e.ring_idx, qp_done_ridx[peer])) {
-                    qp_done_ridx[peer] = e.ring_idx;
-                    qp_has_done[peer]  = true;
-                }
-            }
-            if (got > 0) {
-                uint32_t m_if = 0u;
-                for (uint32_t p = 0u; p < dev.ranks; p++) {
-                    if (qp_in_flight[p] > m_if) m_if = qp_in_flight[p];
-                }
-                max_in_flight = m_if;
-                update_slot_credits();
-            }
-            return true;
-        };
-
-        auto flush_unsignaled_tails = [&](bool allow_during_stop) -> bool {
-            if (total_unsig_pending == 0u) return true;
-            for (uint32_t peer = 0; peer < dev.ranks; peer++) {
-                if (peer == dev.rank || !rc->qps[peer] || qp_unsig[peer] == 0u) continue;
-                while ((qp_in_flight[peer] + 1u > max_send_wr ||
-                        (fifo_tail[peer] - fifo_head[peer]) >= (FIFO_CAP - 1u)) &&
-                       (allow_during_stop || running.load(std::memory_order_relaxed))) {
-                    if (!drain_cq()) return false;
-                    if (!allow_during_stop && ctl_has_fault(ctl)) return false;
-                }
-                const uint64_t nonce = ++qp_wr_nonce[peer];
-                const uint64_t wr_id = (uint64_t(peer) << 56u) | (nonce & 0x00FFFFFFFFFFFFFFull);
-                const uint32_t retire_cnt = qp_unsig[peer] + 1u;
-                total_unsig_pending -= qp_unsig[peer];
-                qp_in_flight[peer] += 1u;
-                if (qp_in_flight[peer] > max_in_flight) max_in_flight = qp_in_flight[peer];
-                qp_unsig[peer]      = 0u;
-                sig_fifo[peer][fifo_tail[peer] % FIFO_CAP] = {wr_id, retire_cnt, qp_last_ridx[peer]};
-                fifo_tail[peer]++;
-                total_cqe_pending++;
-
-                PeerWrTemplate& t = rc->tmpl[peer];
-                t.wr_flush.wr_id  = wr_id;
-                ibv_send_wr* bad  = nullptr;
-                if (ibv_post_send(rc->qps[peer], &t.wr_flush, &bad) != 0) {
-                    record_err(COMM_V5_ERR_IBV_POST);
-                    return false;
-                }
-            }
-            return true;
-        };
 
         const uint64_t idle_flush_ns = uint64_t(250u) * 1000ull;
         const bool     do_trace      = trace_enabled && (dev.trace_buf != nullptr) && (rail_id == 0u);
@@ -1081,13 +1244,13 @@ struct CommV5Handle {
             uint64_t seen = __atomic_load_n(&w->tag, __ATOMIC_ACQUIRE);
             if (__builtin_expect(seen != next_idx, 1)) {
                 if (idle_spins == 0u) {
-                    idle_t0_ns = (total_unsig_pending > 0u) ? read_steady_ns_fast() : 0ull;
+                    idle_t0_ns = (ps.total_unsig_pending > 0u) ? read_steady_ns_fast() : 0ull;
                 }
                 idle_spins++;
                 if ((idle_spins & 31u) == 0u) {
-                    if (total_cqe_pending > 0u && !drain_cq()) { loop_err = true; break; }
-                    if (total_unsig_pending > 0u && (read_steady_ns_fast() - idle_t0_ns) >= idle_flush_ns) {
-                        if (!flush_unsignaled_tails(false)) { loop_err = true; break; }
+                    if (ps.total_cqe_pending > 0u && !ps.drain_cq()) { loop_err = true; break; }
+                    if (ps.total_unsig_pending > 0u && (read_steady_ns_fast() - idle_t0_ns) >= idle_flush_ns) {
+                        if (!ps.flush_unsignaled_tails(false)) { loop_err = true; break; }
                         idle_t0_ns = read_steady_ns_fast();
                     }
                 }
@@ -1152,7 +1315,7 @@ struct CommV5Handle {
             }
 
             if (!rail_active) {
-                if (total_cqe_pending > 0u && !drain_cq()) { loop_err = true; break; }
+                if (ps.total_cqe_pending > 0u && !ps.drain_cq()) { loop_err = true; break; }
                 __atomic_store_n(&ctl->slot_send_done[rail_id][global_slot], seq, __ATOMIC_RELEASE);
                 next_idx++;
                 __atomic_store_n(&ctl->rail_consumed[rail_id][0], next_idx, __ATOMIC_RELEASE);
@@ -1160,149 +1323,55 @@ struct CommV5Handle {
             }
 
             // Ensure per-QP SQ headroom BEFORE posting (fast-path skips 5-peer loop when SQ has ample credit!)
-            if (__builtin_expect(max_in_flight + 2u > max_send_wr || total_cqe_pending >= (FIFO_CAP / 2u), 0)) {
-                bool stop_abort = false;
-                uint32_t recomputed_max = 0u;
-                for (uint32_t step = 1u; step < dev.ranks && !stop_abort; step++) {
-                    const uint32_t peer = (dev.rank + step) % dev.ranks;
-                    if (!rc->qps[peer]) continue;
-                    while ((qp_in_flight[peer] + 2u > max_send_wr ||
-                            (fifo_tail[peer] - fifo_head[peer]) >= (FIFO_CAP - 2u)) &&
-                           running.load(std::memory_order_relaxed)) {
-                        if (!drain_cq()) { loop_err = true; stop_abort = true; break; }
-                        if (ctl_has_fault(ctl)) { stop_abort = true; break; }
-                    }
-                    if (qp_in_flight[peer] > recomputed_max) recomputed_max = qp_in_flight[peer];
-                }
-                if (stop_abort) break;
-                max_in_flight = recomputed_max;
+            if (__builtin_expect(ps.max_in_flight + 2u > max_send_wr || ps.total_cqe_pending >= (FIFO_CAP / 2u), 0)) {
+                if (!ps.make_sq_headroom(loop_err)) break;
             }
 
-            slot_pending_ridx[global_slot] = next_idx;
-            slot_pending_seq[global_slot]  = seq;
-            slot_pending[global_slot]      = true;
+            ps.slot_pending_ridx[global_slot] = next_idx;
+            ps.slot_pending_seq[global_slot]  = seq;
+            ps.slot_pending[global_slot]      = true;
 
             const uint64_t trace_c1 = __builtin_expect(do_trace && !is_prefill, 0) ? read_steady_ns_fast() : 0ull;
+            const ProxyItemArgs item{op, slot, bytes, wflags, chunk_rows, parity, pf_phase, global_slot,
+                                     w->aux1, part_off, part_len, is_prefill};
 
             // Deterministic staggered peer posting permutation: (rank + step) % ranks!
             for (uint32_t step = 1u; step < dev.ranks; step++) {
                 const uint32_t peer = (dev.rank + step) % dev.ranks;
                 if (!rc->qps[peer]) continue;
 
-                const uint32_t dest_slot_rank = dev.loopback_mode ? peer : dev.rank;
-                uint64_t src_slot_off   = 0ull;
-                uint64_t dst_remote_off = 0ull;
-                uint32_t seg_remote_off = 0u;
-                uint32_t seg_src_off[2] = {};
-                uint32_t seg_src_len[2] = {};
-                int      nseg           = 0;
-
-                if (!is_prefill) {
-                    const bool parity_send = (wflags & COMM_V5_WFLAG_DEC_PARITY_SEND) != 0u;
-                    src_slot_off = layout.decode_send_off +
-                        uint64_t(parity_send ? (COMM_V5_DECODE_SLOTS + global_slot) : slot) * COMM_V5_DECODE_SLOT_BYTES;
-                    const uint64_t bank = uint64_t(slot) * COMM_V5_DECODE_PARITIES + parity;
-                    dst_remote_off = rc->remote_decode_recv_off[peer] +
-                        (bank * COMM_V5_MAX_RANKS + dest_slot_rank) * COMM_V5_DECODE_SLOT_BYTES;
-
-                    if (op == COMM_V5_OP_DECODE_MS_OWNER) {
-                        const uint32_t routed_bytes    = ctl->dec_ms_routed_bytes[slot];
-                        const uint32_t routed_send_off = w->aux1;
-                        const uint32_t shared_bytes    = ctl->dec_ms_peer_bytes[slot][peer];
-                        const uint32_t shared_send_off = ctl->dec_ms_peer_send_off[slot][peer];
-                        const uint64_t total_b64       = uint64_t(shared_bytes) + uint64_t(routed_bytes);
-                        if (total_b64 > COMM_V5_DECODE_SLOT_BYTES ||
-                            uint64_t(shared_send_off) + shared_bytes > COMM_V5_DECODE_SLOT_BYTES ||
-                            uint64_t(routed_send_off) + routed_bytes > COMM_V5_DECODE_SLOT_BYTES) {
-                            record_err(COMM_V5_ERR_GPU_OVERFLOW);
-                            loop_err = true;
-                            break;
-                        }
-                        const uint32_t total_b = static_cast<uint32_t>(total_b64);
-                        bool dummy_act = false;
-                        uint32_t p_off = 0u, p_len = 0u;
-                        rail_split_span(total_b, dev.single_rail_thresh, dev.active_rails, rail_id,
-                                        dummy_act, p_off, p_len);
-                        seg_remote_off = p_off;
-                        build_ms_owner_segments(shared_send_off, shared_bytes,
-                                                routed_send_off, routed_bytes,
-                                                p_off, p_len, nseg, seg_src_off, seg_src_len);
-                    } else {
-                        seg_remote_off = part_off;
-                        if (part_len > 0u) {
-                            nseg = 1;
-                            seg_src_off[0] = part_off;
-                            seg_src_len[0] = part_len;
-                        }
-                    }
-                } else {
-                    uint64_t slice_bytes64 = 0ull;
-                    uint32_t src_owner = dev.rank;
-                    if (op == COMM_V5_OP_PREFILL_SCATTER) {
-                        uint32_t s_rows = kimi_comm_v5_owner_row_count(peer, chunk_rows, dev.ranks);
-                        slice_bytes64 = uint64_t(s_rows) * uint64_t(bytes);
-                        src_owner = peer;
-                    } else if (op == COMM_V5_OP_PREFILL_GATHER) {
-                        uint32_t s_rows = kimi_comm_v5_owner_row_count(dev.rank, chunk_rows, dev.ranks);
-                        slice_bytes64 = uint64_t(s_rows) * uint64_t(bytes);
-                        src_owner = dev.rank;
-                    } else if (op == COMM_V5_OP_ALLGATHER_BULK) {
-                        slice_bytes64 = uint64_t(bytes);
-                        src_owner = dev.rank;
-                    } else if (op == COMM_V5_OP_PREFILL_COL_SCAT) {
-                        slice_bytes64 = uint64_t(ctl->pf_peer_bytes[slot][peer]);
-                        src_owner = peer;
-                    } else {
-                        record_err(COMM_V5_ERR_INVALID_ARG);
-                        loop_err = true;
-                        break;
-                    }
-                    if (slice_bytes64 > uint64_t(layout.prefill_peer_bytes)) {
-                        record_err(COMM_V5_ERR_GPU_OVERFLOW);
-                        loop_err = true;
-                        break;
-                    }
-                    const uint32_t slice_bytes = static_cast<uint32_t>(slice_bytes64);
-                    bool dummy_act = false;
-                    uint32_t p_off = 0u, p_len = 0u;
-                    rail_split_span(slice_bytes, dev.single_rail_thresh, dev.active_rails, rail_id,
-                                    dummy_act, p_off, p_len);
-                    src_slot_off = layout.prefill_send_off +
-                        (uint64_t(slot) * COMM_V5_MAX_RANKS + src_owner) * layout.prefill_peer_bytes;
-                    dst_remote_off = rc->remote_prefill_recv_off[peer] +
-                        (uint64_t(slot * 2u + pf_phase) * COMM_V5_MAX_RANKS + dest_slot_rank) * layout.prefill_peer_bytes;
-                    seg_remote_off = p_off;
-                    if (p_len > 0u) {
-                        nseg = 1;
-                        seg_src_off[0] = p_off;
-                        seg_src_len[0] = p_len;
-                    }
+                PeerSegs sg{};
+                const CommV5Status seg_st = proxy_peer_segments(layout, rc, dev, rail_id, item, peer, sg);
+                if (seg_st != COMM_V5_OK) {
+                    record_err(seg_st);
+                    loop_err = true;
+                    break;
                 }
 
                 const uint64_t peer_flag_off = rc->remote_flags_off[peer] +
-                    ((uint64_t(global_slot) * COMM_V5_MAX_RANKS + dest_slot_rank) * COMM_V5_RAILS + rail_id)
+                    ((uint64_t(global_slot) * COMM_V5_MAX_RANKS + sg.dest_slot_rank) * COMM_V5_RAILS + rail_id)
                     * sizeof(CommV5Flag);
 
-                const uint32_t wrs_now = (nseg > 0) ? 2u : 1u;
-                qp_in_flight[peer] += wrs_now;
-                if (qp_in_flight[peer] > max_in_flight) max_in_flight = qp_in_flight[peer];
-                qp_unsig[peer]     += wrs_now;
-                total_unsig_pending += wrs_now;
-                qp_last_ridx[peer]  = next_idx;
+                const uint32_t wrs_now = (sg.nseg > 0) ? 2u : 1u;
+                ps.qp_in_flight[peer] += wrs_now;
+                if (ps.qp_in_flight[peer] > ps.max_in_flight) ps.max_in_flight = ps.qp_in_flight[peer];
+                ps.qp_unsig[peer]      += wrs_now;
+                ps.total_unsig_pending += wrs_now;
+                ps.qp_last_ridx[peer]   = next_idx;
 
                 const bool must_signal = (signal_interval <= 1u) ||
-                                         (qp_unsig[peer] >= sig_wrs) ||
-                                         (qp_in_flight[peer] + 2u >= max_send_wr);
-                const uint64_t nonce = must_signal ? (++qp_wr_nonce[peer]) : qp_wr_nonce[peer];
+                                         (ps.qp_unsig[peer] >= sig_wrs) ||
+                                         (ps.qp_in_flight[peer] + 2u >= max_send_wr);
+                const uint64_t nonce = must_signal ? (++ps.qp_wr_nonce[peer]) : ps.qp_wr_nonce[peer];
                 const uint64_t wr_id = (uint64_t(peer) << 56u) | (nonce & 0x00FFFFFFFFFFFFFFull);
 
                 if (must_signal) {
-                    const uint32_t retire_cnt = qp_unsig[peer];
-                    total_unsig_pending -= retire_cnt;
-                    qp_unsig[peer] = 0u;
-                    sig_fifo[peer][fifo_tail[peer] % FIFO_CAP] = {wr_id, retire_cnt, next_idx};
-                    fifo_tail[peer]++;
-                    total_cqe_pending++;
+                    const uint32_t retire_cnt = ps.qp_unsig[peer];
+                    ps.total_unsig_pending -= retire_cnt;
+                    ps.qp_unsig[peer] = 0u;
+                    ps.sig_fifo[peer][ps.fifo_tail[peer] % FIFO_CAP] = {wr_id, retire_cnt, next_idx};
+                    ps.fifo_tail[peer]++;
+                    ps.total_cqe_pending++;
                 }
 
                 PeerWrTemplate& t = rc->tmpl[peer];
@@ -1315,25 +1384,25 @@ struct CommV5Handle {
                 t.wr_flag.wr.rdma.remote_addr = rc->remote_addr[peer] + peer_flag_off;
 
                 ibv_send_wr* head = &t.wr_flag;
-                if (nseg > 0) {
+                if (sg.nseg > 0) {
                     uint32_t total_seg_len = 0u;
-                    for (int si = 0; si < nseg; si++) {
-                        t.sge_data[si].addr   = base_addr + src_slot_off + seg_src_off[si];
-                        t.sge_data[si].length = seg_src_len[si];
-                        total_seg_len += seg_src_len[si];
+                    for (int si = 0; si < sg.nseg; si++) {
+                        t.sge_data[si].addr   = base_addr + sg.src_slot_off + sg.seg_src_off[si];
+                        t.sge_data[si].length = sg.seg_src_len[si];
+                        total_seg_len += sg.seg_src_len[si];
                     }
-                    t.wr_data.num_sge    = nseg;
+                    t.wr_data.num_sge    = sg.nseg;
                     t.wr_data.wr_id      = wr_id;
-                    t.wr_data.send_flags = (nseg == 1 && total_seg_len <= max_inline_data)
+                    t.wr_data.send_flags = (sg.nseg == 1 && total_seg_len <= max_inline_data)
                         ? static_cast<unsigned int>(IBV_SEND_INLINE) : 0u;
-                    t.wr_data.wr.rdma.remote_addr = rc->remote_addr[peer] + dst_remote_off + seg_remote_off;
+                    t.wr_data.wr.rdma.remote_addr = rc->remote_addr[peer] + sg.dst_remote_off + sg.seg_remote_off;
                     head = &t.wr_data;
                 }
 
                 ibv_send_wr* bad = nullptr;
                 if (ibv_post_send(rc->qps[peer], head, &bad) != 0) {
                     std::fprintf(stderr, "[comm_v5 r%u rail%u] ibv_post_send failed peer=%u in_flight=%u/%u\n",
-                                 dev.rank, rail_id, peer, qp_in_flight[peer], max_send_wr);
+                                 dev.rank, rail_id, peer, ps.qp_in_flight[peer], max_send_wr);
                     record_err(COMM_V5_ERR_IBV_POST);
                     loop_err = true;
                     break;
@@ -1354,22 +1423,7 @@ struct CommV5Handle {
         }
 
         // Shutdown drain: flush any unsignaled tails and reap all outstanding CQEs!
-        bool drained = true;
-        if (!loop_err) {
-            if (!flush_unsignaled_tails(true)) drained = false;
-            for (int k = 0; k < 5000 && drained; k++) {
-                uint32_t rem = 0;
-                for (uint32_t p = 0; p < dev.ranks; p++) rem += (fifo_tail[p] - fifo_head[p]);
-                if (rem == 0) break;
-                if (!drain_cq()) { drained = false; break; }
-                std::this_thread::sleep_for(std::chrono::microseconds(20));
-            }
-            for (uint32_t p = 0; p < dev.ranks; p++) {
-                if (fifo_tail[p] != fifo_head[p] || qp_unsig[p] != 0u) drained = false;
-            }
-        } else {
-            drained = false;
-        }
+        const bool drained = !loop_err && ps.shutdown_drain();
         rail_drained_clean[rail_id].store(drained, std::memory_order_release);
     }
 
@@ -2253,10 +2307,11 @@ struct CommV5SimMesh {
                             d_off = layout.decode_recv_off +
                                 (bank * COMM_V5_MAX_RANKS + r) * COMM_V5_DECODE_SLOT_BYTES;
                             if (op == COMM_V5_OP_DECODE_MS_OWNER) {
-                                uint32_t routed_bytes    = ctl->dec_ms_routed_bytes[slot];
+                                // Ragged descriptor bank of this item's parity send buffer (gslot).
+                                uint32_t routed_bytes    = ctl->dec_ms_routed_bytes[global_slot];
                                 uint32_t routed_send_off = w->aux1;
-                                uint32_t shared_bytes    = ctl->dec_ms_peer_bytes[slot][peer];
-                                uint32_t shared_send_off = ctl->dec_ms_peer_send_off[slot][peer];
+                                uint32_t shared_bytes    = ctl->dec_ms_peer_bytes[global_slot][peer];
+                                uint32_t shared_send_off = ctl->dec_ms_peer_send_off[global_slot][peer];
                                 uint32_t total_b = shared_bytes + routed_bytes;
                                 bool dummy_act = false;
                                 uint32_t p_off = 0u, p_len = 0u;

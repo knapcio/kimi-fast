@@ -1395,6 +1395,90 @@ void ar_bf16_fused_kernel(
     }
 }
 
+// MS_OWNER staging of one [rows, 10752] FP32 input (routed 3584 + shared 7168 columns) into the
+// parity send bank (grid-stride over gid / stride; ar_f32_fused_kernel ms_owner path).
+__device__ __forceinline__ void ms_owner_pack_send(uint8_t* dst, const float* local_in, uint32_t rows,
+                                                   uint32_t gid, uint32_t stride)
+{
+    // Pack into decode_send[slot]:
+    //   [0 .. rows*7168*4): rank-contiguous shared slices (rows * u_cnt[p] floats per p)
+    //   [rows*7168*4 .. rows*10752*4): contiguous routed [rows, 3584] floats
+    // Single coalesced pass over all [rows, 10752] floats keeps 100% of threads active!
+    const bool src_aligned16 = ((reinterpret_cast<uintptr_t>(local_in) & 15u) == 0u);
+    if (src_aligned16) {
+        const float4* src4   = reinterpret_cast<const float4*>(local_in);
+        float4* dst4         = reinterpret_cast<float4*>(dst);
+        const uint32_t tot4  = rows * 2688u;  // 10752 / 4 = 2688
+        const uint32_t r_off4 = rows * 1792u; // 7168 / 4 = 1792
+        for (uint32_t i4 = gid; i4 < tot4; i4 += stride) {
+            uint32_t row  = i4 / 2688u;
+            uint32_t col4 = i4 - row * 2688u;
+            float4   v    = src4[i4];
+            if (col4 < 896u) {
+                dst4[uint64_t(r_off4) + uint64_t(row) * 896u + col4] = v;
+            } else {
+                uint32_t sc4 = col4 - 896u;
+                uint32_t p_off4, p_cnt4, lc4;
+                if (sc4 < 608u) {
+                    uint32_t p = (sc4 >= 304u) ? 1u : 0u;
+                    p_off4 = p * 304u;
+                    p_cnt4 = 304u;
+                    lc4    = sc4 - p_off4;
+                } else {
+                    uint32_t shi  = sc4 - 608u;
+                    uint32_t p_hi = shi / 296u;
+                    p_off4 = 608u + p_hi * 296u;
+                    p_cnt4 = 296u;
+                    lc4    = shi - p_hi * 296u;
+                }
+                dst4[uint64_t(rows) * p_off4 + uint64_t(row) * p_cnt4 + lc4] = v;
+            }
+        }
+    } else {
+        float* dst_f = reinterpret_cast<float*>(dst);
+        const uint32_t tot = rows * 10752u;
+        for (uint32_t i = gid; i < tot; i += stride) {
+            uint32_t row = i / 10752u;
+            uint32_t col = i - row * 10752u;
+            float v      = local_in[i];
+            if (col < 3584u) {
+                dst_f[uint64_t(rows) * 7168u + uint64_t(row) * 3584u + col] = v;
+            } else {
+                uint32_t sc = col - 3584u;
+                uint32_t p_off, p_cnt, lc;
+                if (sc < 2432u) {
+                    uint32_t p = (sc >= 1216u) ? 1u : 0u;
+                    p_off = p * 1216u;
+                    p_cnt = 1216u;
+                    lc    = sc - p_off;
+                } else {
+                    uint32_t shi  = sc - 2432u;
+                    uint32_t p_hi = shi / 1184u;
+                    p_off = 2432u + p_hi * 1184u;
+                    p_cnt = 1184u;
+                    lc    = shi - p_hi * 1184u;
+                }
+                dst_f[uint64_t(rows) * p_off + uint64_t(row) * p_cnt + lc] = v;
+            }
+        }
+    }
+}
+
+// DECODE_MS_OWNER ragged descriptor for the proxy, banked by gslot like the parity send buffer.
+// Written by CTA 0 thread 0 after wait_slot_send_credit(gslot) and before the ring doorbell.
+__device__ __forceinline__ void write_ms_owner_desc(const CommV5DevMem& mem, uint32_t gslot,
+                                                    uint32_t rows, uint32_t routed_bytes)
+{
+    mem.ctl->dec_ms_rows[gslot]         = rows;
+    mem.ctl->dec_ms_routed_bytes[gslot] = routed_bytes;
+    for (uint32_t p = 0u; p < 6u; p++) {
+        uint32_t u_off = (p < 2u) ? (p * 1216u) : (2432u + (p - 2u) * 1184u);
+        uint32_t u_cnt = (p < 2u) ? 1216u : 1184u;
+        mem.ctl->dec_ms_peer_bytes[gslot][p]    = rows * u_cnt * 4u;
+        mem.ctl->dec_ms_peer_send_off[gslot][p] = rows * u_off * 4u;
+    }
+}
+
 __global__ __launch_bounds__(256, 2)
 void ar_f32_fused_kernel(
     CommV5DevMem mem,
@@ -1505,68 +1589,7 @@ void ar_f32_fused_kernel(
             copy_bytes_grid(dst, reinterpret_cast<const uint8_t*>(local_in), bytes, gid, stride);
         }
     } else {
-        // Pack into decode_send[slot]:
-        //   [0 .. rows*7168*4): rank-contiguous shared slices (rows * u_cnt[p] floats per p)
-        //   [rows*7168*4 .. rows*10752*4): contiguous routed [rows, 3584] floats
-        // Single coalesced pass over all [rows, 10752] floats keeps 100% of threads active!
-        const bool src_aligned16 = ((reinterpret_cast<uintptr_t>(local_in) & 15u) == 0u);
-        if (src_aligned16) {
-            const float4* src4   = reinterpret_cast<const float4*>(local_in);
-            float4* dst4         = reinterpret_cast<float4*>(dst);
-            const uint32_t tot4  = rows * 2688u;  // 10752 / 4 = 2688
-            const uint32_t r_off4 = rows * 1792u; // 7168 / 4 = 1792
-            for (uint32_t i4 = gid; i4 < tot4; i4 += stride) {
-                uint32_t row  = i4 / 2688u;
-                uint32_t col4 = i4 - row * 2688u;
-                float4   v    = src4[i4];
-                if (col4 < 896u) {
-                    dst4[uint64_t(r_off4) + uint64_t(row) * 896u + col4] = v;
-                } else {
-                    uint32_t sc4 = col4 - 896u;
-                    uint32_t p_off4, p_cnt4, lc4;
-                    if (sc4 < 608u) {
-                        uint32_t p = (sc4 >= 304u) ? 1u : 0u;
-                        p_off4 = p * 304u;
-                        p_cnt4 = 304u;
-                        lc4    = sc4 - p_off4;
-                    } else {
-                        uint32_t shi  = sc4 - 608u;
-                        uint32_t p_hi = shi / 296u;
-                        p_off4 = 608u + p_hi * 296u;
-                        p_cnt4 = 296u;
-                        lc4    = shi - p_hi * 296u;
-                    }
-                    dst4[uint64_t(rows) * p_off4 + uint64_t(row) * p_cnt4 + lc4] = v;
-                }
-            }
-        } else {
-            float* dst_f = reinterpret_cast<float*>(dst);
-            const uint32_t tot = rows * 10752u;
-            for (uint32_t i = gid; i < tot; i += stride) {
-                uint32_t row = i / 10752u;
-                uint32_t col = i - row * 10752u;
-                float v      = local_in[i];
-                if (col < 3584u) {
-                    dst_f[uint64_t(rows) * 7168u + uint64_t(row) * 3584u + col] = v;
-                } else {
-                    uint32_t sc = col - 3584u;
-                    uint32_t p_off, p_cnt, lc;
-                    if (sc < 2432u) {
-                        uint32_t p = (sc >= 1216u) ? 1u : 0u;
-                        p_off = p * 1216u;
-                        p_cnt = 1216u;
-                        lc    = sc - p_off;
-                    } else {
-                        uint32_t shi  = sc - 2432u;
-                        uint32_t p_hi = shi / 1184u;
-                        p_off = 2432u + p_hi * 1184u;
-                        p_cnt = 1184u;
-                        lc    = shi - p_hi * 1184u;
-                    }
-                    dst_f[uint64_t(rows) * p_off + uint64_t(row) * p_cnt + lc] = v;
-                }
-            }
-        }
+        ms_owner_pack_send(dst, local_in, rows, gid, stride);
     }
 
     if (!single_stage) {
@@ -1576,16 +1599,7 @@ void ar_f32_fused_kernel(
     const uint32_t ar_rails = active_rails_for(mem, bytes);
     if (blockIdx.x == 0u) {
         if (tid == 0u) {
-            if (ms_owner) {
-                mem.ctl->dec_ms_rows[slot]         = rows;
-                mem.ctl->dec_ms_routed_bytes[slot] = rows * 3584u * 4u;
-                for (uint32_t p = 0u; p < 6u; p++) {
-                    uint32_t u_off = (p < 2u) ? (p * 1216u) : (2432u + (p - 2u) * 1184u);
-                    uint32_t u_cnt = (p < 2u) ? 1216u : 1184u;
-                    mem.ctl->dec_ms_peer_bytes[slot][p]    = rows * u_cnt * 4u;
-                    mem.ctl->dec_ms_peer_send_off[slot][p] = rows * u_off * 4u;
-                }
-            }
+            if (ms_owner) write_ms_owner_desc(mem, gslot, rows, rows * 3584u * 4u);
             CommV5WorkItem* wi = &mem.ctl->ring[sm_ring_idx % COMM_V5_RING_CAP];
             if (mem.credit_fast != 0u) {
                 wi->epoch      = mem.epoch;
@@ -1876,14 +1890,7 @@ void shared_col_reduce_f32_kernel(
     const uint32_t ar_rails = active_rails_for(mem, ref_bytes);
     if (blockIdx.x == 0u) {
         if (tid == 0u) {
-            mem.ctl->dec_ms_rows[slot]         = rows;
-            mem.ctl->dec_ms_routed_bytes[slot] = 0u;  // Shared-only! Zero routed bytes!
-            for (uint32_t p = 0u; p < 6u; p++) {
-                uint32_t u_off = (p < 2u) ? (p * 1216u) : (2432u + (p - 2u) * 1184u);
-                uint32_t u_cnt = (p < 2u) ? 1216u : 1184u;
-                mem.ctl->dec_ms_peer_bytes[slot][p]    = rows * u_cnt * 4u;
-                mem.ctl->dec_ms_peer_send_off[slot][p] = rows * u_off * 4u;
-            }
+            write_ms_owner_desc(mem, gslot, rows, 0u);  // Shared-only! Zero routed bytes!
             CommV5WorkItem* wi = &mem.ctl->ring[sm_ring_idx % COMM_V5_RING_CAP];
             if (mem.credit_fast != 0u) {
                 wi->epoch      = mem.epoch;
@@ -2658,8 +2665,9 @@ static inline uint32_t decode_wide_cta_cap(const CommV5DevMem* mem, uint32_t wan
     return want;
 }
 
-// c_attn grid: 1024-element tiles, about 12 tiles per CTA once that exceeds the base 4 CTAs
-// (M <= 6 rows of 7168 stay on 4 CTAs, M=16 uses 10, M >= 17 uses 12).
+// c_attn grid (gpu_ctl): min(12, max(4, ceil(tiles / 12))) CTAs over 1024-element tiles, never more
+// than tiles. For M rows of 7168 (7M tiles): M <= 6 -> 4, M = 7..15 -> ceil(7M / 12) = 5..9,
+// M = 16 or 17 -> 10, M = 18 -> 11, M >= 19 -> 12. Without gpu_ctl the grid is min(tiles, decode_cta_cap).
 static inline uint32_t ar_bf16_fused_grid(const CommV5DevMem* mem, uint32_t num_elems) {
     const uint64_t tiles = (uint64_t(num_elems) + 1023ull) / 1024ull;
     uint64_t want = tiles;
