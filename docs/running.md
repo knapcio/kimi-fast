@@ -667,9 +667,9 @@ settings are clamped by the engine's unified-RAM guard.
   parsed.
 - Later deltas carry only `index` and `function.arguments` fragments as tokens arrive.
 - Concatenating the fragments of one `index` reproduces the non-streaming `function.arguments` byte-for-byte.
-- Typed `<|open|>argument>` payloads render as a compact JSON object in model order. String values stream character
-  by character; number/boolean/null/object/array values are emitted once complete; a repeated key keeps its first
-  value.
+- Typed `<|open|>argument>` payloads render as a JSON object in model order. String values stream character
+  by character; number/boolean/null/object/array values are emitted once complete, as the model wrote them; a
+  repeated key keeps its first value.
 - Raw `<|open|>json>` payloads stream verbatim with surrounding whitespace trimmed.
 
 **`finish_reason` with tool calls**

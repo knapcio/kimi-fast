@@ -703,6 +703,8 @@ pub struct BatchGenParams {
 pub enum BatchEvent {
     Admitted {
         prefix_hit_tokens: u32,
+        /// Sequences active once this one was admitted, itself included.
+        active: usize,
     },
     Tokens {
         tokens: Vec<u32>,
@@ -1346,6 +1348,7 @@ fn admit_pending(
                 .tx
                 .try_send(BatchEvent::Admitted {
                     prefix_hit_tokens: prefix_hit,
+                    active: active.len() + 1,
                 })
                 .is_err()
             {
@@ -2891,6 +2894,7 @@ mod tests {
             let (tx, mut rx) = tokio_mpsc::channel(2);
             tx.try_send(BatchEvent::Admitted {
                 prefix_hit_tokens: 0,
+                active: 1,
             })
             .unwrap();
             // The final Tokens event takes the last free slot, so Done does not fit.
@@ -3252,7 +3256,7 @@ mod tests {
             let (tx, mut rx) = tokio_mpsc::channel(1);
             let mut seq = active_seq(tx, None);
             seq.emitted_any = true;
-            seq.tx.try_send(BatchEvent::Admitted { prefix_hit_tokens: 0 }).unwrap();
+            seq.tx.try_send(BatchEvent::Admitted { prefix_hit_tokens: 0, active: 1 }).unwrap();
             assert!(route_step_result(&mut seq, &step(&[6], 1, 0, 0), &vt, fake_handle(), &mut Vec::new(), &[]));
             let mut pending: Vec<PendingDone> = PendingDone::from_finished(seq).into_iter().collect();
             assert_eq!(pending.len(), 1);
@@ -3264,7 +3268,7 @@ mod tests {
             // A per-sequence error on a full channel is kept as well.
             let (tx, mut rx) = tokio_mpsc::channel(1);
             let mut seq = active_seq(tx, None);
-            seq.tx.try_send(BatchEvent::Admitted { prefix_hit_tokens: 0 }).unwrap();
+            seq.tx.try_send(BatchEvent::Admitted { prefix_hit_tokens: 0, active: 1 }).unwrap();
             let failed = KimiBatchSeqResult {
                 status: -3,
                 ..step(&[], 0, 0, 0)

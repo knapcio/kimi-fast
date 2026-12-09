@@ -1,4 +1,5 @@
 use serde::{Deserialize, Serialize};
+use serde_json::value::RawValue;
 use serde_json::{Map, Value};
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
@@ -28,7 +29,9 @@ fn default_function_kind() -> String {
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct FunctionCall {
     pub name: String,
-    pub arguments: Value,
+    /// The JSON text the client sent (a string or an object), kept as is so that the order of
+    /// the keys and the text of the values reach the renderer unchanged.
+    pub arguments: Box<RawValue>,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -196,6 +199,9 @@ pub struct RenderOptions<'a> {
 pub struct RenderedPrompt {
     pub text: String,
     pub starts_thinking: bool,
+    /// Byte offset in `text` where the messages after the last assistant message begin (0 when
+    /// there is none): what follows is new in this turn, generation prompt included.
+    pub new_turn_offset: usize,
 }
 
 /// Escapes `&` and `"` and neutralizes XTML control tokens in attribute values.
@@ -298,39 +304,166 @@ fn render_content(out: &mut String, m: &ReservedMarkers, msg: &ChatMessage) -> R
     Ok(())
 }
 
-fn render_arg_value(out: &mut String, m: &ReservedMarkers, key: &str, val: &Value) {
-    let ty = xtml_type(val);
-    open_tag(out, m, "argument", &[("key", key), ("type", ty)]);
-    match val {
-        Value::String(s) => out.push_str(&m.sanitize(s)),
-        other => out.push_str(&m.sanitize(&serde_json::to_string(other).unwrap_or_default())),
+/// Byte offset just past the JSON string literal that starts at `i` (`s[i] == '"'`).
+fn json_string_end(s: &str, i: usize) -> Option<usize> {
+    let b = s.as_bytes();
+    let mut j = i + 1;
+    while j < b.len() {
+        match b[j] {
+            b'\\' => j += 2,
+            b'"' => return Some(j + 1),
+            _ => j += 1,
+        }
     }
+    None
+}
+
+/// Byte offset just past the JSON value that starts at `i`, found without parsing it.
+fn json_value_end(s: &str, i: usize) -> Option<usize> {
+    let b = s.as_bytes();
+    match *b.get(i)? {
+        b'"' => json_string_end(s, i),
+        b'{' | b'[' => {
+            let mut depth = 0usize;
+            let mut j = i;
+            while j < b.len() {
+                match b[j] {
+                    b'"' => {
+                        j = json_string_end(s, j)?;
+                        continue;
+                    }
+                    b'{' | b'[' => depth += 1,
+                    b'}' | b']' => {
+                        depth -= 1;
+                        if depth == 0 {
+                            return Some(j + 1);
+                        }
+                    }
+                    _ => {}
+                }
+                j += 1;
+            }
+            None
+        }
+        _ => {
+            let end = s[i..]
+                .find([',', '}', ']', ' ', '\t', '\n', '\r'])
+                .map_or(s.len(), |k| i + k);
+            (end > i).then_some(end)
+        }
+    }
+}
+
+/// One top-level tool-call argument: key, XTML type, and its JSON text (a string value still
+/// JSON-encoded).
+type ArgLiteral<'s> = (String, &'static str, &'s str);
+
+/// Parses a JSON object one level deep, the way the upstream chat template does: keys in their
+/// order (repeated keys kept), every value as its original JSON text. Text after the closing
+/// brace is ignored. `None` unless `s` starts with a well-formed object.
+fn parse_arguments_object(s: &str) -> Option<Vec<ArgLiteral<'_>>> {
+    let ws = |i: usize| i + s[i..].len() - s[i..].trim_start_matches([' ', '\t', '\n', '\r']).len();
+    let mut i = ws(0);
+    if s.as_bytes().get(i) != Some(&b'{') {
+        return None;
+    }
+    i = ws(i + 1);
+    let mut args = Vec::new();
+    if s.as_bytes().get(i) == Some(&b'}') {
+        return Some(args);
+    }
+    loop {
+        if s.as_bytes().get(i) != Some(&b'"') {
+            return None;
+        }
+        let key_end = json_string_end(s, i)?;
+        let key: String = serde_json::from_str(&s[i..key_end]).ok()?;
+        i = ws(key_end);
+        if s.as_bytes().get(i) != Some(&b':') {
+            return None;
+        }
+        i = ws(i + 1);
+        let end = json_value_end(s, i)?;
+        let literal = &s[i..end];
+        let ty = xtml_type(&serde_json::from_str::<Value>(literal).ok()?);
+        args.push((key, ty, literal));
+        i = ws(end);
+        match s.as_bytes().get(i) {
+            Some(b'}') => return Some(args),
+            Some(b',') => i = ws(i + 1),
+            _ => return None,
+        }
+    }
+}
+
+/// Re-spaces a JSON value the way Python's `json.dumps(value, ensure_ascii=False)` writes it:
+/// `", "` and `": "` separators, no other whitespace, strings re-encoded. Key order and number
+/// text are kept.
+fn python_json(literal: &str) -> String {
+    let mut out = String::with_capacity(literal.len() + 8);
+    let mut i = 0usize;
+    while i < literal.len() {
+        let ch = literal[i..].chars().next().unwrap_or(' ');
+        match ch {
+            '"' => {
+                let end = json_string_end(literal, i).unwrap_or(literal.len());
+                match serde_json::from_str::<String>(&literal[i..end]) {
+                    Ok(decoded) => out.push_str(&serde_json::to_string(&decoded).unwrap_or_default()),
+                    Err(_) => out.push_str(&literal[i..end]),
+                }
+                i = end;
+                continue;
+            }
+            ',' => out.push_str(", "),
+            ':' => out.push_str(": "),
+            ' ' | '\t' | '\n' | '\r' => {}
+            other => out.push(other),
+        }
+        i += ch.len_utf8();
+    }
+    out
+}
+
+fn render_arg(out: &mut String, m: &ReservedMarkers, key: &str, ty: &str, text: &str) {
+    open_tag(out, m, "argument", &[("key", key), ("type", ty)]);
+    out.push_str(&m.sanitize(text));
     close_tag(out, "argument");
 }
 
-fn render_call_args(out: &mut String, m: &ReservedMarkers, args: &Value) -> Result<(), String> {
-    match args {
-        Value::Object(map) => {
-            for (k, v) in map {
-                render_arg_value(out, m, k, v);
-            }
-        }
-        Value::String(s) => match serde_json::from_str::<Value>(s) {
-            Ok(Value::Object(map)) => {
-                for (k, v) in &map {
-                    render_arg_value(out, m, k, v);
-                }
-            }
-            _ => {
-                open_tag(out, m, "json", &[("type", "object")]);
-                out.push_str(&m.sanitize(s));
-                close_tag(out, "json");
-            }
-        },
+/// Renders `function.arguments` as the upstream template does. A JSON string holding an object
+/// becomes one typed argument per top-level key, in order: string values decoded, other values
+/// exactly as written, so arguments this server produced render back to the markup the model
+/// generated. A JSON object sent as such renders its non-string values as Python's `json.dumps`
+/// would. Any other string (not an object, or malformed) is rendered verbatim as a raw `json`
+/// block; an empty string renders no arguments.
+fn render_call_args(out: &mut String, m: &ReservedMarkers, args: &RawValue) -> Result<(), String> {
+    let raw = args.get();
+    let (text, sent_as_object) = match raw.as_bytes().first() {
+        Some(b'"') => (serde_json::from_str::<String>(raw).map_err(|e| e.to_string())?, false),
+        Some(b'{') => (raw.to_string(), true),
         _ => {
             return Err(
                 "Kimi K3 tool call arguments must be a JSON object or JSON object string.".into(),
             );
+        }
+    };
+    if text.is_empty() {
+        return Ok(());
+    }
+    let Some(parsed) = parse_arguments_object(&text) else {
+        open_tag(out, m, "json", &[("type", "object")]);
+        out.push_str(&m.sanitize(&text));
+        close_tag(out, "json");
+        return Ok(());
+    };
+    for (key, ty, literal) in parsed {
+        if ty == "string" {
+            let value: String = serde_json::from_str(literal).unwrap_or_default();
+            render_arg(out, m, &key, ty, &value);
+        } else if sent_as_object {
+            render_arg(out, m, &key, ty, &python_json(literal));
+        } else {
+            render_arg(out, m, &key, ty, literal);
         }
     }
     Ok(())
@@ -518,6 +651,8 @@ pub fn render_kimi_k3(
     }
 
     let ordered = ordered_messages(messages);
+    let last_assistant = ordered.iter().rposition(|(m, _)| m.role == "assistant");
+    let mut new_turn_offset = 0usize;
     let mut last_calls: Option<&[ToolCall]> = None;
     let mut tool_index = 0usize;
     for (msg_idx, (msg, matched_tool)) in ordered.into_iter().enumerate() {
@@ -574,6 +709,9 @@ pub fn render_kimi_k3(
                 render_assistant(&mut out, m, msg, thinking)?;
                 close_tag(&mut out, "message");
                 out.push_str(END_OF_MSG);
+                if Some(msg_idx) == last_assistant {
+                    new_turn_offset = out.len();
+                }
             }
             other => return Err(format!("unknown message role {other:?} at index {msg_idx}")),
         }
@@ -585,6 +723,7 @@ pub fn render_kimi_k3(
     Ok(RenderedPrompt {
         text: out,
         starts_thinking: thinking,
+        new_turn_offset,
     })
 }
 
@@ -592,6 +731,10 @@ pub fn render_kimi_k3(
 mod tests {
     use super::*;
     use serde_json::json;
+
+    fn raw(v: Value) -> Box<RawValue> {
+        RawValue::from_string(v.to_string()).unwrap()
+    }
 
     #[test]
     fn renders_thinking_on_and_off() {
@@ -652,7 +795,7 @@ mod tests {
                         kind: "function".into(),
                         function: FunctionCall {
                             name: "get_weather".into(),
-                            arguments: json!({"city": "NYC", "days": 2}),
+                            arguments: raw(json!({"city": "NYC", "days": 2})),
                         },
                     },
                     ToolCall {
@@ -660,7 +803,7 @@ mod tests {
                         kind: "function".into(),
                         function: FunctionCall {
                             name: "raw_fn".into(),
-                            arguments: Value::String("{bad".into()),
+                            arguments: raw(json!("{bad")),
                         },
                     },
                 ]),
@@ -939,7 +1082,7 @@ mod tests {
                     kind: "function".into(),
                     function: FunctionCall {
                         name: s(),
-                        arguments: Value::Object(args),
+                        arguments: raw(Value::Object(args)),
                     },
                 },
                 ToolCall {
@@ -947,7 +1090,7 @@ mod tests {
                     kind: "function".into(),
                     function: FunctionCall {
                         name: s(),
-                        arguments: Value::String(format!("{{bad{}", s())),
+                        arguments: raw(Value::String(format!("{{bad{}", s()))),
                     },
                 },
             ]),
@@ -983,7 +1126,7 @@ mod tests {
             kind: "function".into(),
             function: FunctionCall {
                 name: name.into(),
-                arguments: json!({}),
+                arguments: raw(json!({})),
             },
         }
     }
@@ -1154,5 +1297,21 @@ mod tests {
             rendered_results(&msgs),
             ["tool=\"g\" index=\"2\"<|sep|>rb", "tool=\"f\" index=\"1\"<|sep|>ra"]
         );
+    }
+
+    #[test]
+    fn new_turn_offset_marks_the_messages_after_the_last_assistant_message() {
+        let msgs = [
+            ChatMessage::text("user", "q"),
+            assistant_calls(vec![call(Some("a"), "f")]),
+            tool_result(Some("a"), None, "result"),
+            ChatMessage::text("user", "more"),
+        ];
+        let r = render_kimi_k3(&msgs, &RenderOptions::default()).unwrap();
+        assert!(r.text[..r.new_turn_offset].ends_with("<|close|>message<|sep|><|end_of_msg|>"));
+        assert!(r.text[r.new_turn_offset..].starts_with("<|open|>message role=\"tool\""));
+        assert!(r.text[r.new_turn_offset..].ends_with("<|open|>think<|sep|>"));
+        let first = render_kimi_k3(&msgs[..1], &RenderOptions::default()).unwrap();
+        assert_eq!(first.new_turn_offset, 0);
     }
 }

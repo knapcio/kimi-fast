@@ -170,6 +170,127 @@ impl Drop for RequestGuard {
     }
 }
 
+/// One `REQ` line on stderr per generation request, written when the last handle to it drops,
+/// so a request that fails or loses its client is logged too (`finish=aborted`). It carries no
+/// prompt text. `fresh` (prompt minus cached tokens) far above `expected_fresh` (the tokens
+/// after the last assistant message, generation prompt included) means the previous answer
+/// was not served from the prefix cache.
+struct ReqLog {
+    id: String,
+    started: Instant,
+    prompt: usize,
+    expected_fresh: Option<usize>,
+    render: Duration,
+    state: std::sync::Mutex<ReqLogState>,
+}
+
+struct ReqLogState {
+    cached: usize,
+    active: usize,
+    first_token: Option<Instant>,
+    completion: usize,
+    finish: &'static str,
+}
+
+impl ReqLog {
+    /// `render` is the time spent rendering and tokenizing the prompt. In single-stream mode
+    /// the request is the only active sequence.
+    fn new(
+        id: &str,
+        started: Instant,
+        prompt: usize,
+        expected_fresh: Option<usize>,
+        render: Duration,
+        single_stream: bool,
+    ) -> Arc<Self> {
+        Arc::new(Self {
+            id: id.to_string(),
+            started,
+            prompt,
+            expected_fresh,
+            render,
+            state: std::sync::Mutex::new(ReqLogState {
+                cached: 0,
+                active: usize::from(single_stream),
+                first_token: None,
+                completion: 0,
+                finish: "aborted",
+            }),
+        })
+    }
+
+    fn with_state(&self, f: impl FnOnce(&mut ReqLogState)) {
+        if let Ok(mut st) = self.state.lock() {
+            f(&mut st);
+        }
+    }
+
+    /// Records what a scheduler event tells about the request.
+    fn observe(&self, ev: &BatchEvent) {
+        match ev {
+            BatchEvent::Admitted {
+                prefix_hit_tokens,
+                active,
+            } => self.with_state(|st| {
+                st.cached = *prefix_hit_tokens as usize;
+                st.active = *active;
+            }),
+            BatchEvent::Tokens { tokens, .. } if !tokens.is_empty() => self.token(tokens.len()),
+            _ => {}
+        }
+    }
+
+    /// `n` generated tokens arrived.
+    fn token(&self, n: usize) {
+        self.with_state(|st| {
+            st.first_token.get_or_insert_with(Instant::now);
+            st.completion += n;
+        });
+    }
+
+    /// The response is complete: its completion token count and finish reason.
+    fn finish(&self, completion: usize, finish: &'static str) {
+        self.with_state(|st| {
+            st.completion = completion;
+            st.finish = finish;
+        });
+    }
+}
+
+impl ReqLog {
+    /// The log line: `REQ ` and `key=value` pairs.
+    fn line(&self) -> String {
+        let Ok(st) = self.state.lock() else {
+            return format!("REQ id={} state=unavailable", self.id);
+        };
+        let ms = |d: Duration| d.as_secs_f64() * 1000.0;
+        let ttft = st
+            .first_token
+            .map_or_else(|| "na".to_string(), |t| format!("{:.1}", ms(t - self.started)));
+        let expected = self
+            .expected_fresh
+            .map_or_else(|| "na".to_string(), |n| n.to_string());
+        format!(
+            "REQ id={} prompt={} cached={} fresh={} expected_fresh={expected} completion={} render_ms={:.1} ttft_ms={ttft} total_ms={:.1} finish={} active={}",
+            self.id,
+            self.prompt,
+            st.cached,
+            self.prompt.saturating_sub(st.cached),
+            st.completion,
+            ms(self.render),
+            ms(self.started.elapsed()),
+            st.finish,
+            st.active,
+        )
+    }
+}
+
+impl Drop for ReqLog {
+    fn drop(&mut self) {
+        eprintln!("{}", self.line());
+    }
+}
+
 struct CancelGuard {
     flag: Arc<AtomicBool>,
     state: Arc<AppState>,
@@ -1371,6 +1492,7 @@ async fn handle_chat(
     state: Arc<AppState>,
     in_flight_permit: Option<OwnedSemaphorePermit>,
 ) -> Response<RespBody> {
+    let started = Instant::now();
     let req: ChatCompletionReq = match serde_json::from_slice(body) {
         Ok(r) => r,
         Err(e) => return err_resp(StatusCode::BAD_REQUEST, format!("invalid JSON: {e}")),
@@ -1412,6 +1534,7 @@ async fn handle_chat(
         .as_deref()
         .or(req.chat_template_kwargs.reasoning_effort.as_deref())
         .or(req.chat_template_kwargs.thinking_effort.as_deref());
+    let render_started = Instant::now();
     let rendered = match render_kimi_k3(
         &req.messages,
         &RenderOptions {
@@ -1428,6 +1551,7 @@ async fn handle_chat(
         Ok(ids) => ids,
         Err(e) => return err_resp(StatusCode::INTERNAL_SERVER_ERROR, e),
     };
+    let render_time = render_started.elapsed();
     let prompt_len = prompt_ids.len();
     let max_ctx = state.max_model_len as usize;
     if prompt_len == 0 {
@@ -1439,6 +1563,12 @@ async fn handle_chat(
             format!("prompt length ({prompt_len} tokens) exceeds max_model_len ({max_ctx})"),
         );
     }
+    // The new turn starts at a message tag, where tokenization splits anyway, so its tokens are
+    // exactly the tail of the prompt's.
+    let expected_fresh = state
+        .tokenizer
+        .encode(&rendered.text[rendered.new_turn_offset..])
+        .map_or(prompt_len, |ids| ids.len());
     let max_tokens = req.max_tokens.unwrap_or(2048).min(max_ctx - prompt_len);
     let forced_tokens = req.forced_tokens;
     let stops = if forced_tokens.is_some() {
@@ -1450,6 +1580,14 @@ async fn handle_chat(
     let req_id = state.next_id("chatcmpl");
     let created = state.created;
     let (seed, temperature, top_p) = req.sampling.resolved();
+    let log = ReqLog::new(
+        &req_id,
+        started,
+        prompt_len,
+        Some(expected_fresh),
+        render_time,
+        !state.engine.supports_batching(),
+    );
 
     if req.stream {
         let include_usage = req.stream_options.include_usage;
@@ -1480,6 +1618,7 @@ async fn handle_chat(
                     top_p,
                     top_logprobs,
                     tx,
+                    log,
                 )
                 .await;
             });
@@ -1506,6 +1645,7 @@ async fn handle_chat(
                         include_usage,
                         top_logprobs,
                         tx,
+                        &log,
                     );
                 })
                 .await;
@@ -1539,10 +1679,12 @@ async fn handle_chat(
             top_p,
             top_logprobs,
             cancel,
+            &log,
         )
         .await)
     } else {
         let st = state.clone();
+        let log = log.clone();
         tokio::task::spawn_blocking(move || {
             let _permit = permit;
             let _guard = RequestGuard::start(st.clone());
@@ -1555,6 +1697,7 @@ async fn handle_chat(
                 top_logprobs,
                 forced_tokens.as_deref(),
                 &cancel,
+                &log,
             )
         })
         .await
@@ -1574,6 +1717,7 @@ async fn handle_chat(
         })) => {
             let has_calls = !calls.is_empty();
             let finish_reason = chat_finish_reason(has_calls, calls.has_incomplete(), hit_stop);
+            log.finish(completion_tokens, finish_reason);
             let include_spec = stats.steps > 0;
             let usage = make_usage(
                 prompt_len,
@@ -1612,8 +1756,14 @@ async fn handle_chat(
                 }),
             )
         }
-        Ok(Err(e)) => err_resp(engine_error_status(&e), e),
-        Err(e) => err_resp(StatusCode::INTERNAL_SERVER_ERROR, e),
+        Ok(Err(e)) => {
+            log.finish(0, "error");
+            err_resp(engine_error_status(&e), e)
+        }
+        Err(e) => {
+            log.finish(0, "error");
+            err_resp(StatusCode::INTERNAL_SERVER_ERROR, e)
+        }
     }
 }
 
@@ -2058,6 +2208,7 @@ fn run_chat_stream(
     include_usage: bool,
     top_logprobs: Option<usize>,
     tx: mpsc::Sender<Bytes>,
+    log: &ReqLog,
 ) {
     let prompt_len = prompt_ids.len();
     state.metrics.record_prompt_tokens(prompt_len as u64);
@@ -2088,6 +2239,7 @@ fn run_chat_stream(
         || tx.is_closed(),
         |d, a| state.metrics.record_spec_step(d, a),
         |step_tokens, step_lps| {
+            log.token(step_tokens.len());
             let mut ready = Vec::new();
             for (idx, &tok) in step_tokens.iter().enumerate() {
                 generated_local += 1;
@@ -2132,6 +2284,7 @@ fn run_chat_stream(
     match result {
         Ok((_engine_tokens, hit_stop, stats)) => {
             let finish_reason = tool_calls.finish_reason(hit_stop || pipeline.stop_matched());
+            log.finish(generated_local, finish_reason);
             let done_chunk = json!({
                 "id": req_id,
                 "object": "chat.completion.chunk",
@@ -2164,6 +2317,7 @@ fn run_chat_stream(
             let _ = send_sse(&tx, Bytes::from_static(b"data: [DONE]\n\n"));
         }
         Err(e) => {
+            log.finish(generated_local, "error");
             let err_chunk = json!({ "error": { "message": e } });
             let _ = send_sse(&tx, sse_frame(&err_chunk));
             let _ = send_sse(&tx, Bytes::from_static(b"data: [DONE]\n\n"));
@@ -2199,6 +2353,7 @@ async fn run_chat_stream_batched(
     top_p: f32,
     top_logprobs: Option<usize>,
     tx: mpsc::Sender<Bytes>,
+    log: Arc<ReqLog>,
 ) {
     let prompt_len = prompt_ids.len();
     state.metrics.record_prompt_tokens(prompt_len as u64);
@@ -2265,8 +2420,9 @@ async fn run_chat_stream_batched(
             }
         };
 
+        log.observe(&ev);
         match ev {
-            BatchEvent::Admitted { prefix_hit_tokens } => {
+            BatchEvent::Admitted { prefix_hit_tokens, .. } => {
                 cached_tokens = prefix_hit_tokens as usize;
             }
             BatchEvent::Tokens {
@@ -2341,6 +2497,7 @@ async fn run_chat_stream_batched(
     match final_res {
         Ok((completion_tokens, hit_stop, stats)) => {
             let finish_reason = tool_calls.finish_reason(hit_stop || pipeline.stop_matched());
+            log.finish(completion_tokens, finish_reason);
             let done_chunk = json!({
                 "id": req_id,
                 "object": "chat.completion.chunk",
@@ -2379,6 +2536,7 @@ async fn run_chat_stream_batched(
             let _ = send_sse_async(&tx, Bytes::from_static(b"data: [DONE]\n\n")).await;
         }
         Err(e) => {
+            log.finish(generated_local, "error");
             let err_chunk = json!({ "error": { "message": e, "type": "server_error" } });
             let _ = send_sse_async(&tx, sse_frame(&err_chunk)).await;
             let _ = send_sse_async(&tx, Bytes::from_static(b"data: [DONE]\n\n")).await;
@@ -2398,6 +2556,7 @@ async fn run_chat_sync_batched(
     top_p: f32,
     top_logprobs: Option<usize>,
     cancel: Arc<AtomicBool>,
+    log: &ReqLog,
 ) -> Result<ChatResult, String> {
     state.metrics.record_prompt_tokens(prompt_ids.len() as u64);
     let mut rx = state.engine.submit_batch(
@@ -2424,6 +2583,7 @@ async fn run_chat_sync_batched(
             cancel.store(true, Ordering::Release);
             state.engine.notify_cancel();
         },
+        Some(log),
     )
     .await
 }
@@ -2436,6 +2596,7 @@ async fn collect_batch_chat_events(
     stops: &[String],
     collect_logprobs: bool,
     on_cancel: impl Fn(),
+    log: Option<&ReqLog>,
 ) -> Result<ChatResult, String> {
     let mut pipeline = ChatOutputPipeline::new(
         tokenizer,
@@ -2455,8 +2616,11 @@ async fn collect_batch_chat_events(
     let mut finished = false;
 
     while let Some(ev) = rx.recv().await {
+        if let Some(log) = log {
+            log.observe(&ev);
+        }
         match ev {
-            BatchEvent::Admitted { prefix_hit_tokens } => {
+            BatchEvent::Admitted { prefix_hit_tokens, .. } => {
                 cached_tokens = prefix_hit_tokens as usize;
             }
             BatchEvent::Tokens {
@@ -2539,6 +2703,7 @@ fn run_chat_sync(
     top_logprobs: Option<usize>,
     forced_tokens: Option<&[u32]>,
     cancel: &AtomicBool,
+    log: &ReqLog,
 ) -> Result<ChatResult, String> {
     let mut pipeline = ChatOutputPipeline::new(
         &state.tokenizer,
@@ -2564,6 +2729,7 @@ fn run_chat_sync(
         || cancel.load(Ordering::Acquire),
         |d, a| state.metrics.record_spec_step(d, a),
         |step_tokens, step_lps| {
+            log.token(step_tokens.len());
             let mut cont = true;
             for (idx, &tok) in step_tokens.iter().enumerate() {
                 generated_local += 1;
@@ -2614,11 +2780,29 @@ fn run_chat_sync(
     })
 }
 
+/// One `text_completion` SSE chunk carrying `text`.
+fn text_chunk(
+    req_id: &str,
+    created: u64,
+    model_name: &str,
+    text: impl Into<Value>,
+    finish_reason: Option<&str>,
+) -> Value {
+    json!({
+        "id": req_id,
+        "object": "text_completion",
+        "created": created,
+        "model": model_name,
+        "choices": [{ "index": 0, "text": text.into(), "finish_reason": finish_reason }],
+    })
+}
+
 async fn handle_completion(
     body: &[u8],
     state: Arc<AppState>,
     in_flight_permit: Option<OwnedSemaphorePermit>,
 ) -> Response<RespBody> {
+    let started = Instant::now();
     let (req, stops) = match parse_completion_req(body, &state) {
         Ok(v) => v,
         Err(resp) => return resp,
@@ -2638,10 +2822,12 @@ async fn handle_completion(
             v.pop().unwrap_or_default()
         }
     };
+    let tokenize_started = Instant::now();
     let prompt_ids = match state.tokenizer.encode(&prompt_text) {
         Ok(ids) => ids,
         Err(e) => return err_resp(StatusCode::INTERNAL_SERVER_ERROR, e),
     };
+    let tokenize_time = tokenize_started.elapsed();
     let prompt_len = prompt_ids.len();
     let max_ctx = state.max_model_len as usize;
     if prompt_len == 0 {
@@ -2658,6 +2844,8 @@ async fn handle_completion(
     let req_id = state.next_id("cmpl");
     let created = state.created;
     let (seed, temperature, top_p) = req.sampling.resolved();
+    let single_stream = !state.engine.supports_batching();
+    let log = ReqLog::new(&req_id, started, prompt_len, None, tokenize_time, single_stream);
 
     if req.stream {
         let include_usage = req.stream_options.include_usage;
@@ -2677,13 +2865,7 @@ async fn handle_completion(
                 if let Some(et) = echo_text
                     && !et.is_empty()
                 {
-                    let chunk = json!({
-                        "id": req_id,
-                        "object": "text_completion",
-                        "created": created,
-                        "model": model_name,
-                        "choices": [{ "index": 0, "text": et, "finish_reason": Value::Null }],
-                    });
+                    let chunk = text_chunk(&req_id, created, &model_name, et, None);
                     if !send_sse_async(&tx, sse_frame(&chunk)).await {
                         drop(permit);
                         return;
@@ -2736,8 +2918,9 @@ async fn handle_completion(
                             None => break,
                         }
                     };
+                    log.observe(&ev);
                     match ev {
-                        BatchEvent::Admitted { prefix_hit_tokens } => {
+                        BatchEvent::Admitted { prefix_hit_tokens, .. } => {
                             cached_tokens = prefix_hit_tokens as usize;
                         }
                         BatchEvent::Tokens {
@@ -2761,13 +2944,7 @@ async fn handle_completion(
                                 }
                             }
                             if !emit_buf.is_empty() {
-                                let chunk = json!({
-                                    "id": req_id,
-                                    "object": "text_completion",
-                                    "created": created,
-                                    "model": model_name,
-                                    "choices": [{ "index": 0, "text": emit_buf, "finish_reason": Value::Null }],
-                                });
+                                let chunk = text_chunk(&req_id, created, &model_name, emit_buf, None);
                                 if !send_sse_async(&tx, sse_frame(&chunk)).await {
                                     cancel.store(true, Ordering::Release);
                                     st.engine.notify_cancel();
@@ -2808,13 +2985,7 @@ async fn handle_completion(
                 if !tail.is_empty() && !stop_filter.matched() {
                     let emit = stop_filter.push(&tail);
                     if !emit.is_empty() {
-                        let chunk = json!({
-                            "id": req_id,
-                            "object": "text_completion",
-                            "created": created,
-                            "model": model_name,
-                            "choices": [{ "index": 0, "text": emit, "finish_reason": Value::Null }],
-                        });
+                        let chunk = text_chunk(&req_id, created, &model_name, emit, None);
                         if !send_sse_async(&tx, sse_frame(&chunk)).await {
                             return;
                         }
@@ -2822,13 +2993,7 @@ async fn handle_completion(
                 }
                 let rem = stop_filter.finish();
                 if !rem.is_empty() {
-                    let chunk = json!({
-                        "id": req_id,
-                        "object": "text_completion",
-                        "created": created,
-                        "model": model_name,
-                        "choices": [{ "index": 0, "text": rem, "finish_reason": Value::Null }],
-                    });
+                    let chunk = text_chunk(&req_id, created, &model_name, rem, None);
                     if !send_sse_async(&tx, sse_frame(&chunk)).await {
                         return;
                     }
@@ -2840,13 +3005,8 @@ async fn handle_completion(
                         } else {
                             "length"
                         };
-                        let done = json!({
-                            "id": req_id,
-                            "object": "text_completion",
-                            "created": created,
-                            "model": model_name,
-                            "choices": [{ "index": 0, "text": "", "finish_reason": finish_reason }],
-                        });
+                        log.finish(completion_tokens, finish_reason);
+                        let done = text_chunk(&req_id, created, &model_name, "", Some(finish_reason));
                         if !send_sse_async(&tx, sse_frame(&done)).await {
                             return;
                         }
@@ -2898,13 +3058,7 @@ async fn handle_completion(
                         if text.is_empty() {
                             return true;
                         }
-                        let chunk = json!({
-                            "id": req_id,
-                            "object": "text_completion",
-                            "created": created,
-                            "model": model_name,
-                            "choices": [{ "index": 0, "text": text, "finish_reason": Value::Null }],
-                        });
+                        let chunk = text_chunk(&req_id, created, &model_name, text, None);
                         send_sse(&tx, sse_frame(&chunk))
                     };
                     if let Some(et) = echo_text
@@ -2924,6 +3078,7 @@ async fn handle_completion(
                         || tx.is_closed(),
                         |d, a| st.metrics.record_spec_step(d, a),
                         |step_tokens| {
+                            log.token(step_tokens.len());
                             let mut emit_buf = String::new();
                             for &tok in step_tokens {
                                 generated_local += 1;
@@ -2968,13 +3123,8 @@ async fn handle_completion(
                             } else {
                                 "length"
                             };
-                            let done = json!({
-                                "id": req_id,
-                                "object": "text_completion",
-                                "created": created,
-                                "model": model_name,
-                                "choices": [{ "index": 0, "text": "", "finish_reason": finish_reason }],
-                            });
+                            log.finish(generated_local, finish_reason);
+                            let done = text_chunk(&req_id, created, &model_name, "", Some(finish_reason));
                             if !send_sse(&tx, sse_frame(&done)) {
                                 return;
                             }
@@ -3053,8 +3203,9 @@ async fn handle_completion(
             let mut stats = SpecStats::default();
             let mut finished = false;
             while let Some(ev) = rx_b.recv().await {
+                log.observe(&ev);
                 match ev {
-                    BatchEvent::Admitted { prefix_hit_tokens } => {
+                    BatchEvent::Admitted { prefix_hit_tokens, .. } => {
                         cached_tokens = prefix_hit_tokens as usize;
                     }
                     BatchEvent::Tokens {
@@ -3119,6 +3270,7 @@ async fn handle_completion(
         .await
     } else {
         let st = state.clone();
+        let log = log.clone();
         match tokio::task::spawn_blocking(move || {
             let _permit = permit;
             let _guard = RequestGuard::start(st.clone());
@@ -3134,6 +3286,7 @@ async fn handle_completion(
                 || cancel.load(Ordering::Acquire),
                 |d, a| st.metrics.record_spec_step(d, a),
                 |step_tokens| {
+                    log.token(step_tokens.len());
                     for &tok in step_tokens {
                         generated_local += 1;
                         st.metrics.record_generation_tokens(1);
@@ -3177,6 +3330,7 @@ async fn handle_completion(
             stats,
         }) => {
             let finish_reason = if hit_stop { "stop" } else { "length" };
+            log.finish(completion_tokens, finish_reason);
             let include_spec = stats.steps > 0;
             let usage = make_usage(
                 prompt_len,
@@ -3201,7 +3355,10 @@ async fn handle_completion(
                 }),
             )
         }
-        Err(e) => err_resp(engine_error_status(&e), e),
+        Err(e) => {
+            log.finish(0, "error");
+            err_resp(engine_error_status(&e), e)
+        }
     }
 }
 
@@ -3449,6 +3606,38 @@ mod tests {
     }
 
     #[test]
+    fn request_log_line_reports_cache_use_and_timings() {
+        let started = Instant::now() - Duration::from_millis(50);
+        let log = ReqLog::new("chatcmpl-7", started, 1000, Some(40), Duration::from_millis(3), false);
+        log.observe(&BatchEvent::Admitted {
+            prefix_hit_tokens: 768,
+            active: 2,
+        });
+        for n in [1usize, 3] {
+            log.observe(&BatchEvent::Tokens {
+                tokens: vec![1; n],
+                logprobs: vec![],
+                drafted: 0,
+                accepted: 0,
+                decode_step: false,
+            });
+        }
+        let line = log.line();
+        assert!(line.starts_with("REQ id=chatcmpl-7 prompt=1000 cached=768 fresh=232 expected_fresh=40 completion=4 render_ms=3.0 ttft_ms="), "{line}");
+        assert!(line.ends_with(" finish=aborted active=2"), "{line}");
+        let ttft: f64 = line.split(" ttft_ms=").nth(1).unwrap().split(' ').next().unwrap().parse().unwrap();
+        assert!(ttft >= 50.0, "{line}");
+        log.finish(3, "tool_calls");
+        assert!(log.line().contains(" completion=3 ") && log.line().contains(" finish=tool_calls active=2"));
+
+        // Single-stream requests run alone; text completions have no expected fresh count.
+        let log = ReqLog::new("cmpl-1", Instant::now(), 5, None, Duration::ZERO, true);
+        let line = log.line();
+        assert!(line.contains(" expected_fresh=na ") && line.contains(" ttft_ms=na "), "{line}");
+        assert!(line.ends_with(" active=1"), "{line}");
+    }
+
+    #[test]
     fn effective_max_model_len_caps_per_request_context_independently_of_kv_pool() {
         assert_eq!(resolve_effective_max_model_len(131_072, 2_097_152), 131_072);
         assert_eq!(resolve_effective_max_model_len(524_288, 262_144), 262_144);
@@ -3592,7 +3781,7 @@ mod tests {
         .await
         .unwrap();
         drop(tx);
-        let res = collect_batch_chat_events(&tok, &metrics, &mut rx, false, &[], false, || {}).await;
+        let res = collect_batch_chat_events(&tok, &metrics, &mut rx, false, &[], false, || {}, None).await;
         assert!(res.is_err(), "truncated channel without Done must error");
 
         // Channel sends explicit Done -> succeeds.
@@ -3615,7 +3804,7 @@ mod tests {
         .await
         .unwrap();
         drop(tx2);
-        let ok = collect_batch_chat_events(&tok, &metrics, &mut rx2, false, &[], false, || {})
+        let ok = collect_batch_chat_events(&tok, &metrics, &mut rx2, false, &[], false, || {}, None)
             .await
             .unwrap();
         assert_eq!(ok.content, "hello");
@@ -3656,7 +3845,7 @@ mod tests {
         })
         .await
         .unwrap();
-        let res = collect_batch_chat_events(&tok, &metrics, &mut rx, false, &[], false, || {})
+        let res = collect_batch_chat_events(&tok, &metrics, &mut rx, false, &[], false, || {}, None)
             .await
             .unwrap();
         let usage = serde_json::to_value(make_usage(10, res.completion_tokens, 0, res.stats, true)).unwrap();
