@@ -92,6 +92,7 @@ private:
     std::vector<uint8_t>  struct_;     // [vocab] frozen structural class for this epoch
     std::vector<uint8_t>  override_;   // [vocab] optional explicit class
     std::vector<Slot>     slots_;
+    std::vector<uint32_t> rebase_buf_;  // Recent half kept by rebase_keep_recent_half (reserved: never allocates)
 };
 
 }  // namespace kimi::spec_boost

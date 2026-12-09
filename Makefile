@@ -21,6 +21,8 @@ LDFLAGS   := -L$(CUDA_LIB) -lcuda -libverbs -lpthread -lgomp
 #   make EXTRA_CXXFLAGS=-DKIMI_C1_FUSION_LEGACY=1   (C1 sharded pass: 1 = unfused c_attn residual / routed c_ms; default 0)
 #   make EXTRA_CXXFLAGS=-DKIMI_SPEC_PASSES=2        (C=1 draft passes, default 1; pass-2 root band: dspark_passes.h)
 #   make EXTRA_CXXFLAGS=-DKIMI_SPEC_STEP_LOG=20000  (rank-0 P2STEP/P2TREE trace of the first N C=1 spec steps; default 0)
+#   make EXTRA_CXXFLAGS=-DKIMI_BATCH_SAM_DRAFT=0    (per-sequence SAM copy drafting in batched steps: 0 = DSpark rows
+#        only and one C=1 session rebuilt at every switch; default 1; spec_boost_v7/seq_sam.hpp)
 # A change of EXTRA_CXXFLAGS rebuilds the objects (build/extra_cxxflags.stamp).
 EXTRA_CXXFLAGS ?=
 NVCCFLAGS += $(EXTRA_CXXFLAGS)
@@ -103,7 +105,7 @@ $(FLAGS_STAMP): FORCE | build
 FORCE:
 
 src/engine_api.o src/engine_batch.o src/engine_decode.o src/engine_prefill.o: spec_boost_v7/copy_index.hpp spec_boost_v7/seq_irls.hpp \
-	spec_boost_v7/c1_draft_prime.hpp spec_boost_v7/session_history.hpp src/engine_state.h
+	spec_boost_v7/c1_draft_prime.hpp spec_boost_v7/session_history.hpp spec_boost_v7/seq_sam.hpp src/engine_state.h
 src/engine_api.o: spec_boost_v7/spec_horizon.hpp dspark_tree/dspark_passes.h
 src/engine_batch.o: src/uu_overlap_probe.h
 
@@ -273,7 +275,7 @@ test-unit-build: build/test_gumbel_golden build/test_kda_ares_parity build/test_
 		build/test_z2b_mxfp8_codec_host build/test_z2b_mxfp8_parity build/test_gb10_carveout build/test_v8_batch
 	$(MAKE) -C comm_v5 CUDA_HOME="$(CUDA_HOME)" check-c17
 	$(MAKE) -C spec_boost_v7 CUDA_HOME="$(CUDA_HOME)" NVCC="$(NVCC)" test_spec_boost_v7 test_wave_l2_host test_wide_copy test_spec_horizon_host \
-		test_c1_prime_host test_sam_history_host
+		test_c1_prime_host test_sam_history_host test_batch_sam_host
 	$(MAKE) -C dspark_tree CUDA_HOME="$(CUDA_HOME)" NVCC="$(NVCC)" test_coupled_gumbel_gpu test_irls_host
 	$(MAKE) -C sched_v7 CUDA_HOME="$(CUDA_HOME)" NVCC="$(NVCC)" CUDA_INC="$(CUDA_INC)" CUDA_LIB="$(CUDA_LIB)" test_sched_v7
 	$(MAKE) -C nvme_cache_v8 test_nvme_cache
@@ -319,6 +321,7 @@ test-unit: test-unit-build
 	run_step "spec_boost_v7/test_spec_horizon_host" ./spec_boost_v7/test_spec_horizon_host; \
 	run_step "spec_boost_v7/test_c1_prime_host" ./spec_boost_v7/test_c1_prime_host; \
 	run_step "spec_boost_v7/test_sam_history_host" ./spec_boost_v7/test_sam_history_host; \
+	run_step "spec_boost_v7/test_batch_sam_host" ./spec_boost_v7/test_batch_sam_host; \
 	run_step "dspark_tree/test_coupled_gumbel_gpu" ./dspark_tree/test_coupled_gumbel_gpu; \
 	run_step "dspark_tree/test_irls_host" ./dspark_tree/test_irls_host; \
 	run_step "sched_v7/test_sched_v7" ./sched_v7/test_sched_v7 $(if $(filter 1,$(REQUIRE_TAIL_PAGES)),--require-tail-pages,); \

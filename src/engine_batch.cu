@@ -3306,6 +3306,7 @@ struct BatchStep {
     bool batch_spec_ready{};
     DSparkDraftTree batch_trees[DSPARK_MULTI_KV_SLOTS] = {};
     int32_t seq_tree_idx[SCHED_MAX_SEQS]{};
+    uint32_t seq_sam_mask[SCHED_MAX_SEQS]{};  // SAM-only nodes of each sequence's tree (kBatchSamDraft)
     bool det_plan_sync{};
     BatchedStepDescriptor batch{};
     SchedStatus bst{};
@@ -3460,6 +3461,18 @@ struct BatchStep {
             return pre_rc;
         }
         return KIMI_BATCH_OK;
+    }
+
+    // The sequence's own SAM / skeleton-SAM continuation competes for its rows (the C=1 scoring), in steps shared
+    // with another active sequence only: a lone sequence that falls through to this path drafts as before.
+    void fuse_copy_draft(uint32_t q, uint32_t sid, uint32_t rows, uint32_t anchor_pos, bool shared) {
+        const spec_boost::SeqSam* s = shared ? engine.seq_sams.get(sid) : nullptr;
+        const uint32_t root = batch_trees[q].tokens[0];
+        seq_sam_mask[sid] = spec_boost::fuse_seq_draft(s, anchor_pos, rows, batch_trees[q]);
+        KIMI_SEQ_SAM_CHECK(!seq_sam_mask[sid] || (s && s->caught_up(anchor_pos)));
+        KIMI_SEQ_SAM_CHECK(spec_boost::sam_mask_in_tree(seq_sam_mask[sid], batch_trees[q].num_nodes));
+        KIMI_SEQ_SAM_CHECK(batch_trees[q].num_nodes <= rows && batch_trees[q].tokens[0] == root);
+        (void)root;
     }
 
     KimiFastStatus build_draft_groups(const DSparkBatchSeqReq* reqs, const uint32_t* ids, uint32_t count) {
@@ -3648,11 +3661,13 @@ struct BatchStep {
                         return fail_fast_closed(KIMI_BATCH_ERR_RDMA, "dspark_tree_comm_fault");
                     }
                     inputs.dspark_synced_stream = true;  // Stream is now synchronized after tree readback
+                    const bool shared = engine.active_seq_count() >= 2u;
                     for (uint32_t q = 0u; q < num_spec_reqs; q++) {
                         uint32_t sid = req_sids[q];
                         auto& m = engine.batch_seqs[sid];
                         m.dspark_pending_n = 0u;
                         clamp_tree_rows(batch_trees[q], req_rows[q]);
+                        fuse_copy_draft(q, sid, req_rows[q], dreqs[q].anchor_pos, shared);
                         if (batch_trees[q].num_nodes >= 2u) {
                             seq_tree_idx[sid]     = int32_t(q);
                             inputs.seq_tree_nodes[sid]   = batch_trees[q].num_nodes;
@@ -3791,7 +3806,8 @@ struct BatchStep {
         try {
             for (uint32_t i = 0u; i < n_active; i++) {
                 auto& m = engine.batch_seqs[active_seqs[i]];
-                const size_t need = m.all_tokens.size() + SCHED_MAX_BATCH_ROWS + 1u;
+                const uint32_t bound = engine.seq_token_bound(uint32_t(m.prompt_tokens.size()));
+                const size_t need = spec_boost::seq_tokens_need(m.all_tokens.size(), SCHED_MAX_BATCH_ROWS + 1u, bound);
                 if (need > m.all_tokens.capacity()) {
                     try {
                         m.all_tokens.reserve(std::max(need, m.all_tokens.capacity() * 2u));
@@ -4600,10 +4616,15 @@ struct BatchStep {
             }
             const uint32_t* toks = result.seq_emitted_toks[si];
             const uint32_t bonus = result.commits[si].bonus_token;
+            const uint32_t sam_mask = seq_sam_mask[sid];
             if (auto* est = engine.seq_irls(sid)) {
-                dspark_tree_observe_step(engine.dspark_ctx, est, &tree, toks, acc_path, n_draft, bonus, 0u);
+                dspark_tree_observe_step(engine.dspark_ctx, est, &tree, toks, acc_path, n_draft, bonus, sam_mask);
             } else {
-                total_obs += dspark_tree_observe_verify(engine.dspark_ctx, &tree, toks, acc_path, n_draft, bonus, 0u);
+                total_obs += dspark_tree_observe_verify(engine.dspark_ctx, &tree, toks, acc_path, n_draft, bonus,
+                                                        sam_mask);
+            }
+            if (auto* s = engine.seq_sams.get(sid)) {
+                sam_grace_observe_path(s->sam, sam_mask, tree.num_nodes, acc_path, n_draft);
             }
         }
         // The shared estimator advances once per batch step, not once per sequence.
@@ -4672,6 +4693,14 @@ struct BatchStep {
                 if (m.max_tokens > 0u && m.generated >= m.max_tokens) {
                     seq_res_flags[si] |= KIMI_BATCH_RES_FINISHED;
                 }
+            }
+        }
+        // Committed tokens into each sequence's own SAM index; a long lag is caught up in bounded slices.
+        for (uint32_t si = 0u; si < S; si++) {
+            const uint32_t sid = batch.seqs[si].seq_id;
+            if (auto* s = engine.seq_sams.get(sid)) {
+                s->sync_step(engine.batch_seqs[sid].all_tokens, seq_new_pos[si], S);
+                KIMI_SEQ_SAM_CHECK(s->size() <= seq_new_pos[si]);
             }
         }
         for (uint32_t i = 0u; i < n_active; i++) {
