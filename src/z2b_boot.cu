@@ -35,9 +35,14 @@ using slab::Reloc;
 using slab::align256;
 
 constexpr const char* kTag = "z2b";
-constexpr uint64_t kGroupBlobBytes = 512ull << 20;  // blobs per arena: bounds peak RAM, amortizes 2 MiB rounding
-constexpr uint32_t kMaxGroupCands  = 64u;
-constexpr uint32_t kChunkGroups    = 512u;          // half-groups per encode work item
+constexpr uint64_t kGroupBlobBytes        = 512ull << 20;  // blobs per arena: bounds peak RAM, amortizes 2 MiB rounding
+constexpr uint64_t kLmHeadCarveoutReserve = 184ull << 20;  // reserved carve-out budget so lm_head (~170 MiB) always fits
+constexpr uint32_t kMaxGroupCands         = 64u;
+constexpr uint32_t kChunkGroups           = 512u;          // half-groups per encode work item
+// Z2B blobs stay GPU_CACHEABLE_YES in the display carve-out: Z2B kernels share 128 B metadata/escape lines
+// across warps, up_proj relies on L2 prefetch, and fused Z2B prefill GEMM (M < 256) reuses weight tiles across
+// M-tiles (GPU_CACHEABLE_NO regressed lm_head by ~9-14% and M=128 fused prefill by 1.82x on GB10).
+constexpr bool kCarveoutGpuCacheable = true;
 // One stream's MXFP8 decode scratch: the largest set one consumer decodes at once is a KDA qkvg (+ f_a + b)
 // copy, 8336 x 7168 tiles + scales = 61.6 MB. Prefill decodes the layer-0 dense {gate, up} pair (83.1 MB) one
 // tensor at a time (41.6 MB each; z2b_l1_decode_bytes).
@@ -101,24 +106,30 @@ struct Cand {
     bool          verified = false;
 };
 
-// cudaMalloc arena owned until it is handed to the boot state.
+// Device arena owned until handed to the boot state: GB10 display carve-out first, cudaMalloc fallback.
 struct DevArena {
-    uint8_t* p = nullptr;
-    size_t   bytes = 0u;
-    DevArena() = default;
-    DevArena(const DevArena&) = delete;
-    DevArena& operator=(const DevArena&) = delete;
-    ~DevArena() { if (p) cudaFree(p); }
-    bool alloc(size_t n) {
-        if (cudaMalloc(&p, n) != cudaSuccess) {
-            p = nullptr;
+    Gb10CarveoutGuard guard;
+    uint8_t* p() const { return guard.bytes_ptr(); }
+    size_t   bytes() const { return guard.buf.bytes; }
+    bool     is_carveout() const { return guard.buf.is_carveout; }
+    size_t   carveout_bytes() const { return guard.buf.is_carveout ? guard.buf.alloc_bytes : 0u; }
+    bool alloc(size_t n, bool try_carveout) {
+        if (try_carveout) return guard.alloc(n, kCarveoutGpuCacheable, /*allow_fallback=*/true);
+        (void)gb10_carveout_free(guard.buf);
+        void* raw = nullptr;
+        if (cudaMalloc(&raw, n) != cudaSuccess) {
             cudaGetLastError();
             return false;
         }
-        bytes = n;
+        guard.buf.ptr           = raw;
+        guard.buf.bytes         = n;
+        guard.buf.alloc_bytes   = n;
+        guard.buf.vmm_handle    = 0ull;
+        guard.buf.is_carveout   = false;
+        guard.buf.gpu_cacheable = true;
         return true;
     }
-    void* release() { void* r = p; p = nullptr; return r; }
+    Gb10CarveoutBuf release() { return guard.release(); }
 };
 
 // Host-visible staging for the CPU encoder, reused by every group (freed when boot compression ends).
@@ -295,7 +306,8 @@ bool layer_relocs(const GroupCtx& g, uint32_t l, const std::vector<ConvTensor>& 
 
 // One group. Returns 1 when committed, 0 when the group keeps its MXFP8 weights (nothing visible
 // changed), -1 when boot must abort (registry insertion or pointer check failed after the commit started).
-int run_group(const GroupCtx& g, uint32_t l0, uint32_t l1, size_t c0, size_t c1, Z2bBootState& st) {
+int run_group(const GroupCtx& g, uint32_t l0, uint32_t l1, size_t c0, size_t c1, uint64_t carveout_budget,
+              Z2bBootState& st) {
     auto& cands = *g.cands;
     uint64_t blob_end = 0ull;
     for (size_t i = c0; i < c1; i++) {
@@ -315,21 +327,22 @@ int run_group(const GroupCtx& g, uint32_t l0, uint32_t l1, size_t c0, size_t c1,
     st.arenas.reserve(st.arenas.size() + 1u);  // the hand-offs below cannot throw once the arenas exist
     st.dev_arenas.reserve(st.dev_arenas.size() + 1u);
     DevArena dev;
+    const bool try_carveout = (blob_end > 0ull) && (gb10_carveout_align(blob_end) <= carveout_budget);
     uint8_t* host = blob_end ? g.staging->get(blob_end) : nullptr;
-    if (blob_end && (!host || !dev.alloc(blob_end))) {
+    if (blob_end && (!host || !dev.alloc(blob_end, try_carveout))) {
         std::fprintf(stderr, "[z2b] L%02u..L%02u: staging / arena alloc of %llu B failed; keeping MXFP8\n",
                      (*g.layers)[l0].layer_idx, (*g.layers)[l1 - 1u].layer_idx, (unsigned long long)blob_end);
         return 0;
     }
     for (size_t i = c0; i < c1; i++) {
         cands[i].host = cands[i].measured ? host + cands[i].off : nullptr;
-        cands[i].blob = cands[i].measured ? dev.p + cands[i].off : nullptr;
+        cands[i].blob = cands[i].measured ? dev.p() + cands[i].off : nullptr;
     }
     auto t0 = Clock::now();
     if (!encode_cands(cands, c0, c1, g.nt)) return 0;
     st.encode_sec += since(t0);
     t0 = Clock::now();
-    if (blob_end && !verify_cands(cands, c0, c1, host, dev.p, blob_end, g.scratch, g.d_flags, g.stream)) return 0;
+    if (blob_end && !verify_cands(cands, c0, c1, host, dev.p(), blob_end, g.scratch, g.d_flags, g.stream)) return 0;
     st.verify_sec += since(t0);
 
     // Exact relocation plan for the verified set (a candidate that failed is now a live MXFP8 tensor).
@@ -386,22 +399,26 @@ int run_group(const GroupCtx& g, uint32_t l0, uint32_t l1, size_t c0, size_t c1,
         }
     }
     st.relocated_bytes += moved;
-    st.arena_bytes += rel_arena.buf.alloc_bytes + dev_bytes(dev.bytes);
+    const uint64_t dev_phys = dev.is_carveout() ? dev.carveout_bytes() : dev_bytes(dev.bytes());
+    st.carveout_bytes += dev.carveout_bytes();
+    st.arena_bytes += rel_arena.buf.alloc_bytes + dev_phys;
     if (rel_arena.buf.ptr) st.arenas.push_back(rel_arena.release());
-    if (dev.p) st.dev_arenas.push_back(dev.release());
+    if (dev.p()) st.dev_arenas.push_back(dev.release());
     *g.unsafe = false;  // the state owns every registered blob again
     return 1;
 }
 
 void report(const char* what, uint32_t rank, const Z2bBootState& st) {
+    const double linux_arenas = double(st.arena_bytes - st.carveout_bytes);
     std::fprintf(stderr,
                  "[z2b r%u] %s: %u tensors lossless Z2B-MXFP8 (%u kept MXFP8), MXFP8 %.1f MiB -> Z2B %.1f MiB, "
-                 "%.1f MiB relocated, arenas %.1f MiB, %.1f MiB released, scratch %.0f MiB, net %+.1f MiB; "
-                 "measure %.2f s, encode %.2f s, verify %.2f s, total %.2f s\n",
+                 "%.1f MiB relocated, arenas %.1f MiB (carveout %.1f MiB), %.1f MiB released, scratch %.0f MiB, "
+                 "net %+.1f MiB; measure %.2f s, encode %.2f s, verify %.2f s, total %.2f s\n",
                  rank, what, st.tensors, st.kept_raw, double(st.raw_bytes) / 1048576.0, double(st.z2b_bytes) / 1048576.0,
                  double(st.relocated_bytes) / 1048576.0, double(st.arena_bytes) / 1048576.0,
-                 double(st.released_bytes) / 1048576.0, double(st.scratch_bytes) / 1048576.0,
-                 (double(st.released_bytes) - double(st.arena_bytes) - double(st.scratch_bytes)) / 1048576.0,
+                 double(st.carveout_bytes) / 1048576.0, double(st.released_bytes) / 1048576.0,
+                 double(st.scratch_bytes) / 1048576.0,
+                 (double(st.released_bytes) - linux_arenas - double(st.scratch_bytes)) / 1048576.0,
                  st.measure_sec, st.encode_sec, st.verify_sec, st.total_sec);
 }
 
@@ -469,18 +486,37 @@ bool compress_layers(std::vector<LoadedLayer>& layers, uint32_t num_layers, Pack
     const GroupCtx g{&layers, &spans, &cands, &staging, scratch, flags.d, nt, stream, &unsafe};
     size_t c0 = 0u;
     for (uint32_t l0 = 0u; l0 < nl;) {
+        const uint64_t rem_total  = gb10_carveout_remaining_bytes();
+        const uint64_t rem_layers =
+            (rem_total > kLmHeadCarveoutReserve) ? (rem_total - kLmHeadCarveoutReserve) : 0ull;
+        uint64_t first_layer_bytes = 0ull;
+        for (size_t e = c0; e < cands.size() && cands[e].layer == l0; e++) {
+            if (cands[e].measured) first_layer_bytes += align256(cands[e].plan.layout.total);
+        }
+        const bool pack_carveout =
+            (first_layer_bytes > 0ull) && (gb10_carveout_align(first_layer_bytes) <= rem_layers);
+        const uint64_t carveout_budget = pack_carveout ? rem_layers : 0ull;
+        const uint64_t group_cap = pack_carveout ? std::min<uint64_t>(kGroupBlobBytes, rem_layers) : kGroupBlobBytes;
+
         uint32_t l1 = l0;
         size_t c1 = c0;
         uint64_t bytes = 0ull;
-        while (l1 < nl && bytes < kGroupBlobBytes) {
+        while (l1 < nl) {
             size_t e = c1;
-            while (e < cands.size() && cands[e].layer == l1) e++;
+            uint64_t layer_bytes = 0ull;
+            while (e < cands.size() && cands[e].layer == l1) {
+                if (cands[e].measured) layer_bytes += align256(cands[e].plan.layout.total);
+                e++;
+            }
             if (l1 > l0 && e - c0 > kMaxGroupCands) break;
-            for (size_t i = c1; i < e; i++) bytes += cands[i].measured ? cands[i].plan.layout.total : 0u;
+            if (pack_carveout && l1 > l0 && gb10_carveout_align(bytes + layer_bytes) > group_cap) break;
+            if (!pack_carveout && l1 > l0 && bytes >= kGroupBlobBytes) break;
+            bytes += layer_bytes;
             c1 = e;
             l1++;
+            if (!pack_carveout && bytes >= kGroupBlobBytes) break;
         }
-        const int r = run_group(g, l0, l1, c0, c1, st);
+        const int r = run_group(g, l0, l1, c0, c1, carveout_budget, st);
         if (r < 0) return false;
         if (r == 0) {
             for (size_t i = c0; i < c1; i++) st.kept_raw++;
@@ -573,12 +609,12 @@ bool compress_lm_head(PackV6OwnedHandle* pack, const uint8_t* w_lm, const uint8_
     DevArena dev;
     ArenaGuard rel_arena;
     uint8_t* host = staging.get(blob_bytes);
-    if (!host || !dev.alloc(blob_bytes) || (cursor > 0u && !rel_arena.buf.alloc(cursor))) {
+    if (!host || !dev.alloc(blob_bytes, /*try_carveout=*/true) || (cursor > 0u && !rel_arena.buf.alloc(cursor))) {
         st.kept_raw++;
         return true;
     }
     c.host = host;
-    c.blob = dev.p;
+    c.blob = dev.p();
     std::vector<Cand> one(1);
     one[0] = std::move(c);
     t0 = Clock::now();
@@ -588,7 +624,7 @@ bool compress_lm_head(PackV6OwnedHandle* pack, const uint8_t* w_lm, const uint8_
     }
     st.encode_sec += since(t0);
     t0 = Clock::now();
-    if (!verify_cands(one, 0u, 1u, host, dev.p, blob_bytes, scratch, flags.d, stream)) {
+    if (!verify_cands(one, 0u, 1u, host, dev.p(), blob_bytes, scratch, flags.d, stream)) {
         return false;  // fatal CUDA launch/sync/copy error: fail the cluster readiness vote
     }
     if (!one[0].verified) {
@@ -622,7 +658,9 @@ bool compress_lm_head(PackV6OwnedHandle* pack, const uint8_t* w_lm, const uint8_
     st.tensors++;
     st.raw_bytes += raw_bytes(lm.t);
     st.z2b_bytes += lm.plan.layout.total;
-    st.arena_bytes += rel_arena.buf.alloc_bytes + dev_bytes(dev.bytes);
+    const uint64_t dev_phys = dev.is_carveout() ? dev.carveout_bytes() : dev_bytes(dev.bytes());
+    st.carveout_bytes += dev.carveout_bytes();
+    st.arena_bytes += rel_arena.buf.alloc_bytes + dev_phys;
     for (const Reloc& r : rel) st.relocated_bytes += r.bytes;
     if (rel_arena.buf.ptr) st.arenas.push_back(rel_arena.release());
     st.dev_arenas.push_back(dev.release());
@@ -668,7 +706,7 @@ bool z2b_compress_lm_head(PackV6OwnedHandle* pack, const uint8_t* w_lm, const ui
 void z2b_release(Z2bBootState& state) {
     z2b_unregister_all(&state);
     if (!state.dev_arenas.empty()) cudaDeviceSynchronize();  // queued decode GEMVs may still read the blobs
-    for (void* p : state.dev_arenas) cudaFree(p);
+    for (auto& a : state.dev_arenas) gb10_carveout_free(a);
     state.dev_arenas.clear();
     for (auto& a : state.arenas) a.free();
     state.arenas.clear();

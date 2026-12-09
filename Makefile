@@ -46,6 +46,7 @@ CU_SRCS := \
 	src/engine_api.cu
 
 CPP_SRCS := \
+	src/gb10_carveout.cpp \
 	src/kimi_loader.cpp \
 	src/kimi_pack_bridge.cpp \
 	src/z2b_mxfp8_codec.cpp
@@ -125,12 +126,12 @@ endif
 
 src/kernels_kda_mla.o: include/kimi_kda_tree.cuh include/kimi_kda_tree_dfs.cuh
 
-Z2B_HDRS := include/kimi_z2b_mxfp8.h include/kimi_z2b_mxfp8_cuda.h include/kimi_z2b_hooks.cuh include/kimi_l1_gemm_fused.cuh src/z2b_boot.h src/dense_slab_plan.h
+Z2B_HDRS := include/kimi_z2b_mxfp8.h include/kimi_z2b_mxfp8_cuda.h include/kimi_z2b_hooks.cuh include/kimi_l1_gemm_fused.cuh src/gb10_carveout.h src/z2b_boot.h src/dense_slab_plan.h
 
 src/%.o: src/%.cu sched_v7/sched_page.h src/engine_state.h src/turbo_boot.h include/kimi_turbo.cuh include/kimi_turbo_w6a8.cuh $(Z2B_HDRS) src/kimi_prefill_v7_bridge.h include/kimi_fast.h include/kimi_fast_batch.h include/kimi_ptx.cuh include/kimi_kernels.cuh include/kimi_moe_layout.cuh include/kimi_moe_compact_scales.h include/kimi_moe_decode_wht.h include/kimi_loader.h include/kimi_comm_v5_ext.h include/kimi_pack_bridge.h dspark_tree/kimi_dspark_tree.h spec_boost_v7/kimi_spec_boost_v7.h comm_v5/kimi_comm_v5.h comm_v5/comm_ptx_v5.cuh comm_v5/comm_decode_v5.cuh comm_v5/comm_prefill_v5.cuh sched_v7/sched_v7.h nvme_cache_v8/kimi_nvme_cache.h $(wildcard prefill_v7/*.cuh) $(FLAGS_STAMP)
 	$(NVCC) $(NVCCFLAGS) -c $< -o $@
 
-src/%.o: src/%.cpp include/kimi_fast.h include/kimi_loader.h include/kimi_pack_bridge.h include/kimi_z2b_mxfp8.h include/kimi_moe_compact_scales.h pack_v6/kimi_pack_v6.h $(FLAGS_STAMP)
+src/%.o: src/%.cpp src/gb10_carveout.h include/kimi_fast.h include/kimi_loader.h include/kimi_pack_bridge.h include/kimi_z2b_mxfp8.h include/kimi_moe_compact_scales.h pack_v6/kimi_pack_v6.h $(FLAGS_STAMP)
 	$(CXX) $(CXXFLAGS) -c $< -o $@
 
 build/libkimi_fast.so: $(LIB_OBJS) $(ALL_LIBS) | build
@@ -190,6 +191,9 @@ build/test_z2b_mxfp8_parity: bench/test_z2b_mxfp8_parity.cu bench/z2b_mxfp8_synt
 build/test_z2b_engine_wire: bench/test_z2b_engine_wire.cu $(Z2B_HDRS) $(LIB_OBJS) $(ALL_LIBS) | build
 	$(NVCC) $(NVCCFLAGS) -Ipack_v6 bench/test_z2b_engine_wire.cu $(LIB_OBJS) $(ALL_LIBS) $(LDFLAGS) -o $@
 
+build/test_gb10_carveout: bench/test_gb10_carveout.cu src/gb10_carveout.h src/gb10_carveout.o | build
+	$(NVCC) $(NVCCFLAGS) bench/test_gb10_carveout.cu src/gb10_carveout.o $(LDFLAGS) -o $@
+
 build/bench_z2b_moe_dense: bench/bench_z2b_moe_dense.cu $(Z2B_HDRS) $(LIB_OBJS) $(ALL_LIBS) | build
 	$(NVCC) $(NVCCFLAGS) -Ipack_v6 bench/bench_z2b_moe_dense.cu $(LIB_OBJS) $(ALL_LIBS) $(LDFLAGS) -o $@
 
@@ -235,7 +239,7 @@ CHECK_CMD = python3 scripts/check_invariants.py \
 
 test-unit-build: build/test_gumbel_golden build/test_kda_ares_parity build/test_wide_single_read build/test_turbo_nvfp4 \
 		build/probe_turbo_w6a8_layout build/test_turbo_w6a8 \
-		build/test_z2b_mxfp8_codec_host build/test_z2b_mxfp8_parity
+		build/test_z2b_mxfp8_codec_host build/test_z2b_mxfp8_parity build/test_gb10_carveout
 	$(MAKE) -C comm_v5 CUDA_HOME="$(CUDA_HOME)" check-c17
 	$(MAKE) -C spec_boost_v7 CUDA_HOME="$(CUDA_HOME)" NVCC="$(NVCC)" test_spec_boost_v7 test_wave_l2_host test_wide_copy test_spec_horizon_host
 	$(MAKE) -C dspark_tree CUDA_HOME="$(CUDA_HOME)" NVCC="$(NVCC)" test_coupled_gumbel_gpu
@@ -277,6 +281,7 @@ test-unit: test-unit-build
 	run_step "build/test_turbo_w6a8" ./build/test_turbo_w6a8 --iters 5; \
 	run_step "build/test_z2b_mxfp8_codec_host" ./build/test_z2b_mxfp8_codec_host; \
 	run_step "build/test_z2b_mxfp8_parity --quick" ./build/test_z2b_mxfp8_parity --quick; \
+	run_step "build/test_gb10_carveout" ./build/test_gb10_carveout; \
 	run_step "spec_boost_v7/test_spec_boost_v7" env KIMI_DSPARK_DIR="$(DRAFT_DIR)" ./spec_boost_v7/test_spec_boost_v7; \
 	run_step "spec_boost_v7/test_wave_l2_host" ./spec_boost_v7/test_wave_l2_host; \
 	run_step "spec_boost_v7/test_spec_horizon_host" ./spec_boost_v7/test_spec_horizon_host; \

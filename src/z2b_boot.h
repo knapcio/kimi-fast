@@ -8,6 +8,7 @@
 
 #include <vector>
 
+#include "gb10_carveout.h"
 #include "kimi_loader.h"
 
 namespace kimi {
@@ -15,15 +16,16 @@ namespace kimi {
 struct PackV6OwnedHandle;
 
 struct Z2bBootState {
-    std::vector<HostNumaBuf> arenas;      // relocated live tensors (2 MiB HOST_NUMA VMM, like the pack slabs)
-    std::vector<void*>       dev_arenas;  // Z2B blobs (cudaMalloc: faster GPU streaming than HOST_NUMA VMM)
-    uint32_t tensors          = 0u;       // tensors served from Z2B blobs
-    uint32_t kept_raw         = 0u;       // candidates kept as MXFP8 (no gain, shape, encode or verify failure)
-    uint64_t raw_bytes        = 0ull;     // MXFP8 weight + scale bytes of the compressed tensors
-    uint64_t z2b_bytes        = 0ull;     // Z2B blob bytes (including metadata and alignment)
-    uint64_t relocated_bytes  = 0ull;     // live tensors moved out of released slabs
-    uint64_t arena_bytes      = 0ull;     // physical arena bytes, blobs + relocations (2 MiB granularity)
-    uint64_t released_bytes   = 0ull;     // SEC_DENSE / SEC_VOCAB physical memory returned to the OS
+    std::vector<HostNumaBuf>     arenas;      // relocated live tensors (2 MiB HOST_NUMA VMM, like the pack slabs)
+    std::vector<Gb10CarveoutBuf> dev_arenas;  // Z2B blobs (GB10 display carve-out first, cudaMalloc fallback)
+    uint32_t tensors          = 0u;           // tensors served from Z2B blobs
+    uint32_t kept_raw         = 0u;           // candidates kept as MXFP8 (no gain, shape, encode or verify failure)
+    uint64_t raw_bytes        = 0ull;         // MXFP8 weight + scale bytes of the compressed tensors
+    uint64_t z2b_bytes        = 0ull;         // Z2B blob bytes (including metadata and alignment)
+    uint64_t relocated_bytes  = 0ull;         // live tensors moved out of released slabs
+    uint64_t arena_bytes      = 0ull;         // physical arena bytes, blobs + relocations (2 MiB granularity)
+    uint64_t carveout_bytes   = 0ull;         // subset of arena_bytes in GB10 display carve-out (outside Linux RAM)
+    uint64_t released_bytes   = 0ull;         // SEC_DENSE / SEC_VOCAB physical memory returned to the OS
     uint64_t scratch_bytes    = 0ull;     // MXFP8 decode scratch of the boot stream (other streams: on first use)
     double   measure_sec      = 0.0;
     double   encode_sec       = 0.0;

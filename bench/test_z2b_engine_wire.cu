@@ -1155,9 +1155,9 @@ int main(int argc, char** argv) {
     CK(cudaDeviceSynchronize());
     const double mem3 = mem_available_mib();
     std::printf("\n=== Boot compression ===\n  dense %.2f s, total (dense + lm_head) %.2f s; %u tensors Z2B, %u kept MXFP8\n"
-                "  MemAvailable %.0f -> %.0f MiB: net %+.1f MiB (released %.1f, arenas %.1f, scratch %.1f MiB)\n",
+                "  MemAvailable %.0f -> %.0f MiB: net %+.1f MiB (released %.1f, arenas %.1f [carveout %.1f], scratch %.1f MiB)\n",
                 dense_s, boot_s, z.tensors, z.kept_raw, mem2, mem3, mem3 - mem2, double(z.released_bytes) / 1048576.0,
-                double(z.arena_bytes) / 1048576.0, double(z.scratch_bytes) / 1048576.0);
+                double(z.arena_bytes) / 1048576.0, double(z.carveout_bytes) / 1048576.0, double(z.scratch_bytes) / 1048576.0);
     if (!boot_ok || z.tensors == 0u) {
         std::printf("[FAIL] boot compression (ok=%d, tensors=%u)\n", int(boot_ok), z.tensors);
         return 1;
