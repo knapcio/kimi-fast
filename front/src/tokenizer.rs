@@ -227,13 +227,32 @@ fn recover_piece_bytes(dec: &DecoderWrapper, raw: &str) -> Option<Vec<u8>> {
     Some(bytes)
 }
 
+/// Trailing U+FFFD characters held back because they may be an incomplete UTF-8 sequence that
+/// later tokens complete (one for lossy byte-level decoding, up to three for byte-fallback).
+const STREAM_MAX_PENDING_FFFD: usize = 3;
+/// Consecutive pushes tolerated whose decode rewrites already-returned text before the decoder
+/// resynchronizes (a byte-fallback group is invalid only until its character completes).
+const STREAM_MAX_DIVERGED_PUSHES: usize = 4;
+/// Window length at which the decoder starts looking for a point to restart its window.
+const STREAM_WINDOW_SOFT: usize = 64;
+/// Window length at which the decoder restarts unconditionally.
+const STREAM_WINDOW_HARD: usize = 128;
+/// How far back from the newest token a restart point is searched for.
+const STREAM_RESTART_SCAN: usize = 16;
+
 /// Incremental UTF-8-safe streaming token decoder.
+///
+/// Each push decodes a bounded window of recent tokens and returns the part of the decoded
+/// text that is final. Trailing replacement characters are held back until the following
+/// tokens show whether they were an incomplete character, so the concatenated output equals
+/// the one-shot decode of all tokens for lossy byte-level decoders.
 pub struct StreamDecoder<'a> {
     tok: &'a KimiTokenizer,
     raw: bool,
     window: Vec<u32>,
-    emitted: usize,
-    pending_utf8: usize,
+    /// Decoded text of the current window already returned to the caller.
+    emitted: String,
+    diverged: usize,
 }
 
 impl<'a> StreamDecoder<'a> {
@@ -241,74 +260,124 @@ impl<'a> StreamDecoder<'a> {
         Self {
             tok,
             raw,
-            window: Vec::with_capacity(64),
-            emitted: 0,
-            pending_utf8: 0,
+            window: Vec::with_capacity(STREAM_WINDOW_SOFT),
+            emitted: String::new(),
+            diverged: 0,
+        }
+    }
+
+    fn decode(&self, ids: &[u32]) -> String {
+        if self.raw {
+            self.tok.decode_raw(ids)
+        } else {
+            self.tok.decode_clean(ids)
         }
     }
 
     pub fn push(&mut self, id: u32) -> String {
         self.window.push(id);
-        let full = if self.raw {
-            self.tok.decode_raw(&self.window)
+        let full = self.decode(&self.window);
+        let start = if full.starts_with(self.emitted.as_str()) {
+            self.diverged = 0;
+            self.emitted.len()
+        } else if self.diverged < STREAM_MAX_DIVERGED_PUSHES {
+            self.diverged += 1;
+            return String::new();
         } else {
-            self.tok.decode_clean(&self.window)
+            // Already-returned text cannot be taken back: continue from the same byte offset.
+            self.diverged = 0;
+            ceil_char_boundary(&full, self.emitted.len())
         };
-        if full.len() <= self.emitted || !full.is_char_boundary(self.emitted) {
-            return String::new();
-        }
-        let delta = &full[self.emitted..];
-        if delta.ends_with('\u{FFFD}') && self.pending_utf8 < 4 {
-            self.pending_utf8 += 1;
-            return String::new();
-        }
-        self.pending_utf8 = 0;
-        let out = delta.to_string();
-        self.emitted = full.len();
-        // Bound decode window to O(1) even on whitespace-free output (JSON/base64/CJK).
-        if self.window.len() >= 64 {
-            if out.ends_with(|c: char| c.is_ascii_whitespace()) {
-                self.window.clear();
-                self.emitted = 0;
-            } else if let Some(&last) = self.window.last() {
-                let anchor = if self.raw {
-                    self.tok.decode_raw(&[last])
-                } else {
-                    self.tok.decode_clean(&[last])
-                };
-                if !anchor.ends_with('\u{FFFD}') {
-                    self.window.clear();
-                    self.window.push(last);
-                    self.emitted = anchor.len();
-                } else if self.window.len() >= 128 {
-                    self.window.clear();
-                    self.emitted = 0;
-                }
-            }
+        let end = final_text_len(&full).max(start);
+        let mut out = full[start..end].to_string();
+        self.emitted.clear();
+        self.emitted.push_str(&full[..end]);
+        // Bound the decode window even on whitespace-free output (JSON/base64/CJK).
+        if self.window.len() >= STREAM_WINDOW_SOFT
+            && !self.restart_window(&full)
+            && self.window.len() >= STREAM_WINDOW_HARD
+        {
+            // No restart point among the newest tokens: the held-back replacement characters
+            // stand for bytes that no later token can complete.
+            out.push_str(&full[end..]);
+            self.window.clear();
+            self.emitted.clear();
         }
         out
     }
 
+    /// Shortens the window to a suffix that decodes to the same text as the tail of `full`,
+    /// keeping every token that the held-back text depends on. Returns false if none was found.
+    fn restart_window(&mut self, full: &str) -> bool {
+        let pending = &full[self.emitted.len()..];
+        if pending.is_empty() && full.ends_with(|c: char| c.is_ascii_whitespace()) {
+            self.window.clear();
+            self.emitted.clear();
+            return true;
+        }
+        let lowest = self.window.len().saturating_sub(STREAM_RESTART_SCAN).max(1);
+        for i in (lowest..self.window.len()).rev() {
+            if !self.starts_utf8_sequence(self.window[i]) {
+                continue;
+            }
+            let rest = self.decode(&self.window[i..]);
+            if rest.len() >= pending.len() && full.ends_with(rest.as_str()) {
+                self.window.drain(..i);
+                self.emitted.clear();
+                self.emitted.push_str(&rest[..rest.len() - pending.len()]);
+                return true;
+            }
+        }
+        false
+    }
+
+    /// True if the token's bytes begin a new UTF-8 sequence, i.e. decoding can restart there.
+    fn starts_utf8_sequence(&self, id: u32) -> bool {
+        self.tok
+            .token_piece_and_bytes(id)
+            .1
+            .is_some_and(|b| !matches!(b[0], 0x80..=0xBF))
+    }
+
     pub fn finish(&mut self) -> String {
-        self.pending_utf8 = 0;
+        self.diverged = 0;
         if self.window.is_empty() {
-            self.emitted = 0;
+            self.emitted.clear();
             return String::new();
         }
-        let full = if self.raw {
-            self.tok.decode_raw(&self.window)
+        let full = self.decode(&self.window);
+        let start = if full.starts_with(self.emitted.as_str()) {
+            self.emitted.len()
         } else {
-            self.tok.decode_clean(&self.window)
+            ceil_char_boundary(&full, self.emitted.len())
         };
-        let out = if full.len() > self.emitted && full.is_char_boundary(self.emitted) {
-            full[self.emitted..].to_string()
-        } else {
-            String::new()
-        };
+        let out = full[start..].to_string();
         self.window.clear();
-        self.emitted = 0;
+        self.emitted.clear();
         out
     }
+}
+
+/// Length of `text` without the trailing replacement characters that may still change.
+fn final_text_len(text: &str) -> usize {
+    let mut end = text.len();
+    for _ in 0..STREAM_MAX_PENDING_FFFD {
+        match text[..end].strip_suffix('\u{FFFD}') {
+            Some(rest) => end = rest.len(),
+            None => break,
+        }
+    }
+    end
+}
+
+fn ceil_char_boundary(text: &str, mut idx: usize) -> usize {
+    if idx >= text.len() {
+        return text.len();
+    }
+    while !text.is_char_boundary(idx) {
+        idx += 1;
+    }
+    idx
 }
 
 #[cfg(test)]
@@ -346,10 +415,261 @@ mod tests {
         }
         out.push_str(&dec.finish());
         assert_eq!(out.len(), 250);
-        assert_eq!(dec.pending_utf8, 0);
-        dec.pending_utf8 = 3;
+        assert_eq!(dec.diverged, 0);
+        dec.diverged = 3;
         assert_eq!(dec.finish(), "");
-        assert_eq!(dec.pending_utf8, 0);
+        assert_eq!(dec.diverged, 0);
+    }
+
+    const SPECIAL: &[u8] = b"<|end_of_msg|>";
+
+    /// ByteLevel tokenizer whose vocabulary holds the given byte strings plus one special token.
+    struct ByteVocab {
+        tok: KimiTokenizer,
+        ids: std::collections::HashMap<Vec<u8>, u32>,
+    }
+
+    impl ByteVocab {
+        fn new<'b>(pieces: impl IntoIterator<Item = &'b [u8]>) -> Self {
+            let byte_char = |b: u8| {
+                (0u32..0x144)
+                    .filter_map(char::from_u32)
+                    .find(|&c| gpt2_char_to_byte(c) == Some(b))
+                    .unwrap()
+            };
+            let mut ids = std::collections::HashMap::new();
+            ids.insert(SPECIAL.to_vec(), 1u32);
+            let mut vocab = serde_json::Map::new();
+            vocab.insert("<unk>".into(), json!(0));
+            vocab.insert(String::from_utf8(SPECIAL.to_vec()).unwrap(), json!(1));
+            for p in pieces {
+                if !ids.contains_key(p) {
+                    let id = ids.len() as u32 + 1;
+                    ids.insert(p.to_vec(), id);
+                    vocab.insert(p.iter().map(|&b| byte_char(b)).collect(), json!(id));
+                }
+            }
+            let tok_json = json!({
+                "version": "1.0",
+                "truncation": null,
+                "padding": null,
+                "added_tokens": [
+                    {"id": 1, "content": "<|end_of_msg|>", "single_word": false, "lstrip": false, "rstrip": false, "normalized": false, "special": true}
+                ],
+                "normalizer": null,
+                "pre_tokenizer": {"type": "ByteLevel", "add_prefix_space": false, "trim_offsets": true, "use_regex": false},
+                "post_processor": null,
+                "decoder": {"type": "ByteLevel", "add_prefix_space": false, "trim_offsets": true, "use_regex": false},
+                "model": {"type": "WordLevel", "unk_token": "<unk>", "vocab": vocab}
+            });
+            let tok = KimiTokenizer::from_bytes(&serde_json::to_vec(&tok_json).unwrap()).unwrap();
+            Self { tok, ids }
+        }
+
+        fn ids(&self, pieces: &[&[u8]]) -> Vec<u32> {
+            pieces.iter().map(|p| self.ids[*p]).collect()
+        }
+    }
+
+    struct StreamRun {
+        pushed: String,
+        finished: String,
+        max_window: usize,
+    }
+
+    /// Streams `ids` and checks that pushes plus `finish()` equal the one-shot decode.
+    fn stream_matches_one_shot(tok: &KimiTokenizer, ids: &[u32], raw: bool) -> StreamRun {
+        let mut dec = StreamDecoder::new(tok, raw);
+        let mut pushed = String::new();
+        let mut max_window = 0;
+        for &id in ids {
+            pushed.push_str(&dec.push(id));
+            max_window = max_window.max(dec.window.len());
+        }
+        let finished = dec.finish();
+        let expected = if raw {
+            tok.decode_raw(ids)
+        } else {
+            tok.decode_clean(ids)
+        };
+        assert_eq!(format!("{pushed}{finished}"), expected, "raw={raw} ids={ids:?}");
+        StreamRun {
+            pushed,
+            finished,
+            max_window,
+        }
+    }
+
+    fn chunks(bytes: &[u8], width: usize) -> Vec<&[u8]> {
+        bytes.chunks(width).collect()
+    }
+
+    #[test]
+    fn stream_decoder_joins_emoji_split_over_four_byte_tokens() {
+        let pieces: Vec<&[u8]> = vec![b"a", b"\xF0", b"\x9F", b"\x99", b"\x82", b"b"];
+        let v = ByteVocab::new(pieces.iter().copied());
+        let ids = v.ids(&pieces);
+        let mut dec = StreamDecoder::new(&v.tok, true);
+        let outs: Vec<String> = ids.iter().map(|&id| dec.push(id)).collect();
+        assert_eq!(outs, ["a", "", "", "", "\u{1F642}", "b"]);
+        assert_eq!(dec.finish(), "");
+        for raw in [true, false] {
+            let run = stream_matches_one_shot(&v.tok, &ids, raw);
+            assert_eq!(run.pushed, "a\u{1F642}b");
+        }
+    }
+
+    #[test]
+    fn stream_decoder_keeps_output_flowing_when_every_token_straddles_a_character() {
+        let text = "\u{1F642}\u{4E2D}\u{1F680}\u{6587}\u{1F642}\u{1F642}\u{4E2D}\u{6587}\u{1F680}";
+        for width in [2, 3, 5] {
+            let pieces = chunks(text.as_bytes(), width);
+            let v = ByteVocab::new(pieces.iter().copied());
+            let ids = v.ids(&pieces);
+            assert!(ids.len() >= 6);
+            for raw in [true, false] {
+                let run = stream_matches_one_shot(&v.tok, &ids, raw);
+                assert_eq!(run.pushed, text, "width={width}: output stalled or lost");
+                assert!(!run.pushed.contains('\u{FFFD}'));
+            }
+            // Every completed character is emitted on the push that completes it.
+            let mut dec = StreamDecoder::new(&v.tok, true);
+            let mut done = 0usize;
+            let mut out = String::new();
+            for (i, &id) in ids.iter().enumerate() {
+                out.push_str(&dec.push(id));
+                done += pieces[i].len();
+                let complete = (0..=done).rev().find(|&n| text.is_char_boundary(n)).unwrap();
+                assert_eq!(out, text[..complete], "width={width} after token {i}");
+            }
+        }
+    }
+
+    #[test]
+    fn stream_decoder_handles_three_byte_cjk() {
+        let text = "\u{4E2D}\u{6587}\u{5B57}";
+        for width in [1, 2, 4] {
+            let pieces = chunks(text.as_bytes(), width);
+            let v = ByteVocab::new(pieces.iter().copied());
+            let ids = v.ids(&pieces);
+            for raw in [true, false] {
+                assert_eq!(stream_matches_one_shot(&v.tok, &ids, raw).pushed, text);
+            }
+        }
+    }
+
+    #[test]
+    fn stream_decoder_emits_invalid_bytes_as_replacement_without_stalling() {
+        let lone_continuations: Vec<&[u8]> = [&[0x80u8][..]; 9]
+            .into_iter()
+            .chain([&b"x"[..]])
+            .collect();
+        let cases: Vec<(Vec<&[u8]>, String)> = vec![
+            (vec![b"\xFF", b"ok"], "\u{FFFD}ok".into()),
+            (vec![b"\xE4\xB8", b"x"], "\u{FFFD}x".into()),
+            (lone_continuations, format!("{}x", "\u{FFFD}".repeat(9))),
+        ];
+        for (pieces, expected) in cases {
+            let v = ByteVocab::new(pieces.iter().copied());
+            let ids = v.ids(&pieces);
+            for raw in [true, false] {
+                let run = stream_matches_one_shot(&v.tok, &ids, raw);
+                assert_eq!(run.pushed, expected);
+                assert_eq!(run.finished, "");
+            }
+        }
+        // A trailing incomplete sequence is flushed by finish().
+        let pieces: Vec<&[u8]> = vec![b"ab", b"\xF0\x9F"];
+        let v = ByteVocab::new(pieces.iter().copied());
+        let run = stream_matches_one_shot(&v.tok, &v.ids(&pieces), true);
+        assert_eq!((run.pushed.as_str(), run.finished.as_str()), ("ab", "\u{FFFD}"));
+    }
+
+    #[test]
+    fn stream_decoder_window_stays_bounded_on_long_whitespace_free_runs() {
+        let cjk = "\u{4E2D}".repeat(400);
+        let emoji = "\u{1F642}".repeat(300);
+        for (bytes, width) in [(cjk.as_bytes(), 2), (emoji.as_bytes(), 3), (emoji.as_bytes(), 1)] {
+            let pieces = chunks(bytes, width);
+            let v = ByteVocab::new(pieces.iter().copied());
+            let ids = v.ids(&pieces);
+            assert!(ids.len() > STREAM_WINDOW_HARD * 2);
+            for raw in [true, false] {
+                let run = stream_matches_one_shot(&v.tok, &ids, raw);
+                assert_eq!(run.pushed.as_bytes(), bytes);
+                assert!(run.max_window <= STREAM_WINDOW_SOFT, "window {}", run.max_window);
+            }
+        }
+        // Only continuation bytes: no token can restart decoding, the hard cap still applies.
+        let pieces: Vec<&[u8]> = vec![b"\x80"; 300];
+        let v = ByteVocab::new(pieces.iter().copied());
+        let run = stream_matches_one_shot(&v.tok, &v.ids(&pieces), true);
+        assert!(run.max_window <= STREAM_WINDOW_HARD, "window {}", run.max_window);
+    }
+
+    #[test]
+    fn stream_decoder_matches_one_shot_on_random_byte_streams() {
+        let alphabet: [&[u8]; 10] = [
+            b"a", b" ", b"\xC5\x81", b"\xE4\xB8\xAD", b"\xF0\x9F\x99\x82", b"\xFF", b"\x80",
+            b"\xE4\xB8", b"\xF0\x9F", SPECIAL,
+        ];
+        let mut state = 0x2545_F491_4F6C_DD1Du64;
+        let mut next = |n: usize| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            (state % n as u64) as usize
+        };
+        for _ in 0..40 {
+            let mut pieces: Vec<Vec<u8>> = Vec::new();
+            for _ in 0..(50 + next(250)) {
+                let unit = alphabet[next(alphabet.len())];
+                if unit == SPECIAL {
+                    pieces.push(unit.to_vec());
+                    continue;
+                }
+                for &b in unit {
+                    let extend = next(3) != 0;
+                    match pieces.last_mut() {
+                        Some(last) if extend && last.as_slice() != SPECIAL && last.len() < 4 => {
+                            last.push(b)
+                        }
+                        _ => pieces.push(vec![b]),
+                    }
+                }
+            }
+            let v = ByteVocab::new(pieces.iter().map(Vec::as_slice));
+            let refs: Vec<&[u8]> = pieces.iter().map(Vec::as_slice).collect();
+            let ids = v.ids(&refs);
+            for raw in [true, false] {
+                let run = stream_matches_one_shot(&v.tok, &ids, raw);
+                assert!(run.max_window <= STREAM_WINDOW_HARD);
+            }
+        }
+    }
+
+    #[test]
+    fn stream_decoder_byte_fallback_cjk_matches_one_shot() {
+        let mut vocab = serde_json::Map::new();
+        vocab.insert("<unk>".into(), json!(0));
+        for b in 0..=255u32 {
+            vocab.insert(format!("<0x{b:02X}>"), json!(b + 1));
+        }
+        let bf_json = json!({
+            "version": "1.0",
+            "truncation": null,
+            "padding": null,
+            "added_tokens": [],
+            "normalizer": null,
+            "pre_tokenizer": null,
+            "post_processor": null,
+            "decoder": {"type": "Sequence", "decoders": [{"type": "ByteFallback"}, {"type": "Fuse"}]},
+            "model": {"type": "WordLevel", "unk_token": "<unk>", "vocab": vocab}
+        });
+        let tok = KimiTokenizer::from_bytes(&serde_json::to_vec(&bf_json).unwrap()).unwrap();
+        let text = "a\u{4E2D}\u{6587}\u{1F642}\u{1F642}b";
+        let ids: Vec<u32> = text.bytes().map(|b| u32::from(b) + 1).collect();
+        assert_eq!(stream_matches_one_shot(&tok, &ids, true).pushed, text);
     }
 
     #[test]
