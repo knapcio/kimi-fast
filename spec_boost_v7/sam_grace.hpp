@@ -45,6 +45,16 @@ public:
     uint32_t size() const { return static_cast<uint32_t>(history_.size()); }
     size_t   memory_bytes() const;
 
+    // Token-by-token appends from an empty SAM rebuild at fixed absolute positions: the ring reaches max_tokens at
+    // token index max_tokens and every max_tokens / 2 after it, and each rebuild keeps the last max_tokens / 2. (The
+    // state and transition limits in append() cannot fire first: a SAM of n tokens has at most 2n - 1 states and
+    // 3n - 4 transitions.) seed() builds the state such appends reach after tokens[0, n) by appending only the window
+    // that survives (from the last rebuild point), so a prefix handed over in one piece equals one ingested token by
+    // token. Allocation-free.
+    void seed(const uint32_t* tokens, uint32_t n);
+    // Hash of everything a query reads (history window, states, transitions, last state).
+    uint64_t digest() const;
+
 private:
     static constexpr uint64_t EMPTY_EDGE = 0xFFFFFFFFFFFFFFFFull;
 

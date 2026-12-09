@@ -13,7 +13,8 @@
 //   6. Fusion stays within the row cap with a valid topology (root kept, parent before child, depth = parent depth
 //      + 1, no duplicate (parent, token)), leaves a tree without a match bit-identical, keeps the DSpark nodes' IRLS
 //      metadata and marks exactly the SAM-only nodes.
-//   7. The per-sequence fusion equals sam_grace_fuse_tree on an engine-style context fed the same tokens.
+//   7. The per-sequence fusion equals sam_grace_fuse_tree on an engine-style context fed the same tokens one at a
+//      time (the canonical ingest; the engine session's bulk ingest is not canonical and is not compared).
 //   8. A C=1 step whose commit fails after drafting leaves the index at the committed position and the SAM
 //      acceptance unchanged; a successful commit feeds both.
 //   9. A C=1 lag is ingested in kSeqSamC1Slice slices; the C=1 query gate stays closed until the index is caught up.
@@ -39,6 +40,11 @@
 //  20. The first access to a sequence whose job is queued behind another sequence's runs its own job on the calling
 //      thread instead of waiting, with the same result as the helper.
 //  21. The C=1 query of a sequence that is not decoding returns at once without waiting for its pending ingest.
+//  22. Pure state: for random token lists up to 200K and random ingest schedules (cold prefill chunks of random
+//      sizes, a prefix-cache hit at a random block boundary seeded in one piece, batched and C=1 catch-up slices
+//      after a lag, decode commits of 1..64 tokens), the index at every sampled caught-up position (history, exact
+//      SAM, skeleton, acceptance EMA: sam_grace_session_digest) is identical to a token-by-token ingest of the same
+//      tokens, and so are fusion, bypass and wide-copy results there.
 //
 // Build: make -C spec_boost_v7 test_batch_sam_host                (CUDA headers from CUDA_HOME)
 //        make -C spec_boost_v7 test_batch_sam_host HOST_STUBS=1   (no CUDA toolkit required)
@@ -487,7 +493,7 @@ void test_matches_c1_fusion() {
         std::vector<uint32_t> all(text.begin(), text.begin() + cut + 1u);
         s.sync(all, cut);
         sam_grace_reset_session(c1);
-        sam_grace_ingest_session(c1, all.data(), cut);
+        for (uint32_t i = 0u; i < cut; i++) sam_grace_ingest_session(c1, all.data() + i, 1u);
         for (uint32_t rows : {3u, 8u}) {
             DSparkDraftTree a = dspark_tree(all.back(), rows, cut, 5u), b = a;
             const uint32_t mask = fuse_seq_draft(&s, cut, rows, a);
@@ -950,6 +956,122 @@ void test_c1_query_not_decoding() {
           "the decoding sequence gets its index once complete");
 }
 
+uint64_t index_digest(const SeqSam& s) {
+    uint64_t h = 1469598103934665603ull;
+    for (uint32_t t : s.history.tokens()) h = (h ^ t) * 1099511628211ull;
+    return h ^ sam_grace_session_digest(s.sam);
+}
+
+struct Probe {
+    uint32_t pos;
+    uint64_t digest;
+    DSparkDraftTree fused;
+    uint32_t fuse_mask, bypassed, copy_n;
+    DSparkDraftTree bypass;
+    uint32_t copy[64];
+};
+
+// Digest plus the three query results of an index caught up to `pos` (tokens[pos] is the pending root).
+Probe probe(const SeqSam& s, const std::vector<uint32_t>& tokens, uint32_t pos) {
+    Probe p{};
+    p.pos = pos;
+    p.digest = index_digest(s);
+    p.fused = dspark_tree(tokens[pos], 8u, pos, 6u);
+    p.fuse_mask = fuse_seq_draft(&s, pos, 8u, p.fused);
+    uint32_t h_len = 0u;
+    const uint32_t* h = s.history.tail(64u, &h_len);
+    SamFuseStats st{};
+    sam_grace_try_bypass(s.sam, h, h_len, tokens[pos], pos, 8u, 1u, &p.bypass, nullptr, &st, &p.bypassed);
+    p.copy_n = sam_grace_wide_copy(s.sam, tokens.data(), pos, p.copy, 63u, 1u);
+    return p;
+}
+
+bool same_probe(const Probe& a, const Probe& b) {
+    return a.pos == b.pos && a.digest == b.digest && same_tree(a.fused, b.fused) && a.fuse_mask == b.fuse_mask &&
+           a.bypassed == b.bypassed && (!a.bypassed || same_tree(a.bypass, b.bypass)) && a.copy_n == b.copy_n &&
+           std::memcmp(a.copy, b.copy, sizeof(uint32_t) * a.copy_n) == 0;
+}
+
+// One random ingest schedule over `tokens`; probes `out` at caught-up positions (about one in `every` operations).
+void run_schedule(const std::vector<uint32_t>& tokens, uint32_t kind, uint32_t seed, std::vector<Probe>& out) {
+    using namespace kimi::spec_boost;
+    std::mt19937 gen(seed);
+    auto g = [&]() { return uint32_t(gen()); };
+    const uint32_t n = uint32_t(tokens.size()) - 1u;  // the last token stays the pending root
+    Table tab;
+    tab.enable(engine_cfg());
+    SeqSam& s = attach(tab, 1u, n + 1u);
+    SeqSamObs obs;
+    uint32_t pos = 0u, ops = 0u;
+    auto sample = [&]() {
+        if (s.size() == pos && pos > 0u && (ops++ % 5u == 0u || g() % 7u == 0u)) out.push_back(probe(s, tokens, pos));
+    };
+    if (kind == 1u) {  // prefix-cache hit at a block boundary, seeded in one piece
+        pos = std::min(n - 1u, 256u * (1u + g() % (n / 256u)));
+        s.ingest_prefix(tokens.data(), pos);
+        sample();
+    }
+    const uint32_t prompt_end = std::min(n, pos + 1u + g() % std::max(2u, n / 2u));
+    while (pos < prompt_end) {  // prefill chunks of random sizes, each finalized
+        pos = std::min(prompt_end, pos + 1u + g() % 5000u);
+        s.sync(tokens, pos, kSeqSamPrefillTokens);
+        sample();
+    }
+    while (pos < n) {
+        const uint32_t r = g() % 10u;
+        if (kind >= 2u && r == 0u) {  // a lag: tokens committed while this index was not fed, then a catch-up
+            pos = std::min(n, pos + 1u + g() % 30000u);
+            const uint32_t n_seqs = 1u + g() % 16u;
+            while (s.size() != pos) {
+                if (kind == 2u) {
+                    s.sync_step(tokens, pos, n_seqs);
+                } else {
+                    if (pos < n) pos++;  // a C=1 step commits its root while catching up
+                    seq_sam_c1_commit(s, obs, tokens, pos);
+                }
+            }
+        } else {
+            pos = std::min(n, pos + 1u + g() % 64u);  // decode commits, up to a wide copy
+            if (r % 2u) {
+                seq_sam_c1_commit(s, obs, tokens, pos);
+            } else {
+                s.sync_step(tokens, pos, 1u + g() % 16u);
+            }
+        }
+        sample();
+    }
+}
+
+void test_pure_state() {
+    std::printf("[22] index state is a pure function of the committed tokens\n");
+    std::mt19937 gen(22u);
+    auto g = [&]() { return uint32_t(gen()); };
+    uint32_t probes = 0u, bad = 0u, schedules = 0u;
+    for (uint32_t list = 0u; list < 3u; list++) {
+        const uint32_t len = list == 0u ? 200000u : 5000u + g() % 90000u;
+        const auto tokens = agent_prompt(len, 2200u + list);
+        std::vector<Probe> got;
+        for (uint32_t kind = 0u; kind < 4u; kind++) {
+            for (uint32_t rep = 0u; rep < 2u; rep++, schedules++) run_schedule(tokens, kind, g(), got);
+        }
+        std::sort(got.begin(), got.end(), [](const Probe& a, const Probe& b) { return a.pos < b.pos; });
+        // Reference: one token per ingest call from the start.
+        Table ref_tab;
+        ref_tab.enable(engine_cfg());
+        SeqSam& ref = attach(ref_tab, 1u, len + 1u);
+        uint32_t at = 0u;
+        for (const Probe& p : got) {
+            while (at < p.pos) ref.sync(tokens, ++at);
+            probes++;
+            if (!same_probe(p, probe(ref, tokens, p.pos))) {
+                if (bad++ < 5u) CHECK(false, "list %u position %u differs from the token-by-token ingest", list, p.pos);
+            }
+        }
+    }
+    CHECK(bad == 0u, "%u of %u probes differ", bad, probes);
+    std::printf("  %u schedules, %u probed positions, %u differing\n", schedules, probes, bad);
+}
+
 }  // namespace
 
 int main() {
@@ -974,6 +1096,7 @@ int main() {
     test_cancel_queued_job();
     test_own_job_runs_inline();
     test_c1_query_not_decoding();
+    test_pure_state();
     if (g_fail) {
         std::printf("test_batch_sam_host: %d check(s) FAILED\n", g_fail);
         return 1;

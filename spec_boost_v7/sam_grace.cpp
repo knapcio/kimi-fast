@@ -194,6 +194,50 @@ void CompactSam::append(uint32_t token) {
     last_ = cur;
 }
 
+void CompactSam::seed(const uint32_t* tokens, uint32_t n) {
+    reset();
+    if (!tokens || n == 0u) return;
+    const uint32_t half = max_tokens_ / 2u;
+    uint32_t start = 0u;
+    if (n > max_tokens_) {
+        const uint32_t last_rebuild = max_tokens_ + half * ((n - 1u - max_tokens_) / half);
+        start = last_rebuild - half;
+    }
+    for (uint32_t i = start; i < n; ++i) append(tokens[i]);
+}
+
+uint64_t CompactSam::digest() const {
+    uint64_t h = 1469598103934665603ull;
+    auto mix = [&](uint64_t v) {
+        h ^= v;
+        h *= 1099511628211ull;
+    };
+    mix(history_.size());
+    for (uint32_t t : history_) mix(t);
+    mix(states_.size());
+    for (const State& st : states_) {
+        mix(uint32_t(st.link));
+        mix(st.len);
+        mix(st.freq);
+        mix(st.occ_count);
+        for (uint32_t p : st.occ_pos) mix(p);
+    }
+    for (const EdgeSlot& e : edges_) {
+        mix(e.key);
+        mix(uint32_t(e.next));
+    }
+    mix(adj_head_.size());
+    for (int32_t a : adj_head_) mix(uint32_t(a));
+    mix(adj_pool_.size());
+    for (const AdjNode& a : adj_pool_) {
+        mix(a.tok);
+        mix(uint32_t(a.next_state));
+        mix(uint32_t(a.next_adj));
+    }
+    mix(uint32_t(last_));
+    return h;
+}
+
 void CompactSam::append_batch(const uint32_t* tokens, uint32_t count) {
     if (!tokens || count == 0u) return;
     for (uint32_t i = 0u; i < count; ++i) {
@@ -332,6 +376,9 @@ struct SamGraceCtx {
     kimi::spec_boost::SkeletonSam skeleton;  // Identifier-agnostic session copy index
     bool session_only = false;  // Ignore the corpus for locally replicated decisions
     float ema_sam_acc = 0.75f;  // Online empirical acceptance EMA of SAM proposals
+    // Session-only (per-sequence) contexts ingest the skeleton token by token, so their state is a pure function of
+    // the committed tokens whatever the ingest slices (bulk skeleton ingest rebuilds at the end of every call).
+    bool canonical = false;
     uint64_t total_sam_proposed = 0ull;
     uint64_t total_sam_accepted = 0ull;
 
@@ -569,6 +616,7 @@ static KimiFastStatus sam_grace_create(const SamGraceConfig* cfg, bool session_o
     auto* ctx = new (std::nothrow) SamGraceCtx(c, session_only ? 0u : c.max_tokens);
     if (!ctx) return KIMI_FAST_ERR_OOM;
     ctx->session_only = session_only;
+    ctx->canonical = session_only;
     *out_ctx = ctx;
     return KIMI_FAST_OK;
 }
@@ -597,8 +645,28 @@ void sam_grace_free(SamGraceCtx* ctx) {
 KimiFastStatus sam_grace_ingest_session(SamGraceCtx* ctx, const uint32_t* tokens, uint32_t count) {
     if (!ctx || (!tokens && count > 0u)) return KIMI_FAST_ERR_INVALID_ARG;
     ctx->session.append_batch(tokens, count);
-    ctx->skeleton.append_batch(tokens, count);
+    if (ctx->canonical) {
+        for (uint32_t i = 0u; i < count; ++i) ctx->skeleton.append(tokens[i]);
+    } else {
+        ctx->skeleton.append_batch(tokens, count);
+    }
     return KIMI_FAST_OK;
+}
+
+KimiFastStatus sam_grace_seed_session(SamGraceCtx* ctx, const uint32_t* tokens, uint32_t n) {
+    if (!ctx || (!tokens && n > 0u)) return KIMI_FAST_ERR_INVALID_ARG;
+    sam_grace_reset_session(ctx);
+    ctx->session.seed(tokens, n);
+    ctx->skeleton.seed(tokens, n);
+    return KIMI_FAST_OK;
+}
+
+uint64_t sam_grace_session_digest(const SamGraceCtx* ctx) {
+    if (!ctx) return 0u;
+    uint32_t ema_bits = 0u;
+    std::memcpy(&ema_bits, &ctx->ema_sam_acc, sizeof(ema_bits));
+    return ctx->session.digest() ^ (ctx->skeleton.digest() * 0x9E3779B97F4A7C15ull) ^
+           (uint64_t(ema_bits) << 1u) ^ uint64_t(ctx->session_only ? 1u : 0u);
 }
 
 KimiFastStatus sam_grace_ingest_corpus(SamGraceCtx* ctx, const uint32_t* tokens, uint32_t count) {

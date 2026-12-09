@@ -53,12 +53,11 @@ static constexpr uint32_t kSeqSamCatchupTokens = 8192u;
 static constexpr uint32_t kSeqSamMinShare      = 512u;
 static constexpr uint32_t kSeqSamC1Slice       = 512u;
 static constexpr uint32_t kSeqSamPrefillTokens = 32768u;
-// A prefix-cache hit hands the index its cached prefix at acquire (SeqSam::ingest_prefix): the history takes every
-// token, the SAM tables the last kSeqSamHitSamTokens. The exact SAM keeps between 16384 and 32768 recent tokens and
-// the skeleton 8192, so this is the state the exact SAM's ring has right after its own recent-half rebuild, its next
-// rebuild is 16384 commits away (not on an early decode step), and the cost is ~35 ms for any prompt size
-// (measure/i5_hit_ingest_cost.cpp; every token of a 100K prefix would cost ~0.5 s).
-static constexpr uint32_t kSeqSamHitSamTokens  = 16384u;
+//
+// The index state at a committed position is a pure function of the committed tokens: the session context ingests
+// token by token (sam_grace_init_session), so its SAM window, skeleton window, classes and rebuild phase follow
+// absolute positions whatever the slices, and a prefix-cache hit is seeded with exactly that state
+// (sam_grace_seed_session). A request sent cold and again warm from the cache proposes the same drafts.
 
 inline uint32_t seq_sam_step_allowance(uint32_t lag, uint32_t n_seqs) {
     if (lag <= kSeqSamStepTokens) return lag;
@@ -149,14 +148,14 @@ struct SeqSam {
     }
 
     // A fresh index takes a committed prefix in one piece (a prefix-cache hit): the history all `n` tokens (at most
-    // `limit`), the SAM tables the last kSeqSamHitSamTokens of them. A pure function of the tokens; allocation-free
-    // (the history storage is reserved, the SAM tables are fixed).
+    // `limit`), the SAM tables the state a token-by-token ingest of them reaches (sam_grace_seed_session: built from
+    // at most the last 32768 tokens). Equal to any other ingest of the same tokens; allocation-free (the history
+    // storage is reserved, the SAM tables are fixed).
     void ingest_prefix(const uint32_t* tokens, uint32_t n) {
         history.reset(sam);
         n = std::min(n, limit);
-        const uint32_t k = std::min(n, kSeqSamHitSamTokens);
-        history.append(nullptr, tokens, n - k);
-        history.append(sam, tokens + (n - k), k);
+        history.append(nullptr, tokens, n);
+        if (sam) sam_grace_seed_session(sam, tokens, n);
     }
 };
 

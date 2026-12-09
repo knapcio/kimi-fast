@@ -93,6 +93,14 @@ void           sam_grace_free(SamGraceCtx* ctx);
 // Appends committed tokens to per-session SAM (O(1) amortized, <0.5 us/tok on Grace).
 KimiFastStatus sam_grace_ingest_session(SamGraceCtx* ctx, const uint32_t* tokens, uint32_t count);
 
+// Resets the session and builds the state that ingesting tokens[0, n) token by token would reach (same SAM window,
+// same skeleton window, classes and rebuild phase), reading at most the last 32768 tokens. For session-only
+// contexts, whose ingest is canonical: a prefix handed over in one piece then equals any ingest of it.
+KimiFastStatus sam_grace_seed_session(SamGraceCtx* ctx, const uint32_t* tokens, uint32_t n);
+
+// Hash of everything a session query reads (exact SAM, skeleton, acceptance EMA): equal hashes, equal proposals.
+uint64_t sam_grace_session_digest(const SamGraceCtx* ctx);
+
 // Appends shared cross-turn corpus tokens (e.g. repo files / system prompt).
 KimiFastStatus sam_grace_ingest_corpus(SamGraceCtx* ctx, const uint32_t* tokens, uint32_t count);
 
