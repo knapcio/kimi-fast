@@ -358,7 +358,9 @@ struct PackV6Summary {
     double   avg_ec_bpw        = 0.0;
 };
 
-// Packs one TP6 rank shard into `opts.out_path` in a single streaming pass (zero page-cache bloat).
+// Packs one TP6 rank shard into `opts.out_path` in a single streaming pass (zero page-cache bloat). The file is
+// created or truncated and written in place, then fsynced; to keep an existing pack intact until the new one is
+// complete, pass a staged path and publish it afterwards (kimi_pack_v6 does this with StagedFile).
 bool pack_shard_v6(const PackV6Options& opts, PackV6Summary* out_summary = nullptr);
 
 // 2 MiB HOST_NUMA VMM allocation handle (self-contained in pack_v6, RAII-safe).
@@ -495,7 +497,12 @@ public:
     // Atomically publishes the staged inode as dst: link(2) fails with EEXIST instead of replacing an existing
     // dst. Then removes the staged name and fsyncs the directory. On failure dst is untouched.
     bool publish(const std::string& dst, std::string& why);
+    // Atomically renames the staged file over dst (an existing dst is replaced only here, never truncated), then
+    // fsyncs the directory. The staged data must already be on disk. Fails without touching dst if the staged
+    // name no longer refers to this object's inode; also fails (dst already replaced) if the directory fsync fails.
+    bool publish_replace(const std::string& dst, std::string& why);
 private:
+    bool prepare_publish(std::string& why);
     UniqueFd    fd_;
     std::string path_;
     uint64_t    dev_ = 0, ino_ = 0;

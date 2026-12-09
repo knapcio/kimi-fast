@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cerrno>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
@@ -392,6 +393,7 @@ bool pwrite_all(int fd, const void* buf, size_t len, uint64_t off) {
     uint64_t cur = off;
     while (rem > 0) {
         ssize_t w = ::pwrite(fd, p, rem, static_cast<off_t>(cur));
+        if (w < 0 && errno == EINTR) continue;
         if (w <= 0) return false;
         p += w;
         cur += uint64_t(w);
@@ -415,9 +417,15 @@ public:
     std::vector<uint8_t> zero_pad;
 
     PackWriter() : zero_pad(4096, 0) {}
+    PackWriter(const PackWriter&) = delete;
+    PackWriter& operator=(const PackWriter&) = delete;
+    ~PackWriter() {
+        if (fd >= 0) ::close(fd);
+    }
 
+    // Writes in place: callers that must not destroy an existing file pass a staged path (kimi_pack_v6 does).
     bool open(const std::string& path, uint64_t manifest_reserve) {
-        fd = ::open(path.c_str(), O_RDWR | O_CREAT | O_TRUNC, 0644);
+        fd = ::open(path.c_str(), O_RDWR | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
         if (fd < 0) return false;
         file_pos = align_up(manifest_reserve, PACK_V6_HUGEPAGE_ALIGN);
         return true;
@@ -509,15 +517,29 @@ public:
         return true;
     }
 
-    void close() {
-        if (fd >= 0) {
-            ::fsync(fd);
-#ifdef POSIX_FADV_DONTNEED
-            ::posix_fadvise(fd, 0, 0, POSIX_FADV_DONTNEED);
-#endif
-            ::close(fd);
-            fd = -1;
+    // Writes the header page and the manifest, sets the final file size, then flushes the file to stable storage
+    // and closes it. Logs the failing step; on an early failure the destructor closes the descriptor.
+    bool finish(const std::vector<uint8_t>& hdr_page, const std::vector<uint8_t>& manifest, uint64_t total_bytes,
+                const std::string& path) {
+        if (fd < 0) return false;
+        if (!pwrite_all(fd, hdr_page.data(), hdr_page.size(), 0) ||
+            !pwrite_all(fd, manifest.data(), manifest.size(), PACK_V6_HEADER_BYTES) ||
+            ::ftruncate(fd, static_cast<off_t>(total_bytes)) != 0) {
+            std::fprintf(stderr, "[pack_v6] Failed to write the header / manifest of %s: %s\n", path.c_str(),
+                         std::strerror(errno));
+            return false;
         }
+        int err = 0;
+        while (::fsync(fd) != 0) {
+            if (errno != EINTR) { err = errno; break; }
+        }
+#ifdef POSIX_FADV_DONTNEED
+        ::posix_fadvise(fd, 0, 0, POSIX_FADV_DONTNEED);
+#endif
+        if (::close(fd) != 0 && err == 0 && errno != EINTR) err = errno;
+        fd = -1;
+        if (err != 0) std::fprintf(stderr, "[pack_v6] Failed to sync %s to disk: %s\n", path.c_str(), std::strerror(err));
+        return err == 0;
     }
 };
 
@@ -1016,7 +1038,7 @@ bool pack_shard_v6(const PackV6Options& opts, PackV6Summary* out_summary) {
     const uint64_t MANIFEST_RESERVE = PACK_V6_HUGEPAGE_ALIGN;  // 2 MiB (holds >15,000 tensors)
     PackWriter pw;
     if (!pw.open(opts.out_path, MANIFEST_RESERVE)) {
-        std::fprintf(stderr, "[pack_v6] Failed to open output %s\n", opts.out_path.c_str());
+        std::fprintf(stderr, "[pack_v6] Failed to open output %s: %s\n", opts.out_path.c_str(), std::strerror(errno));
         return false;
     }
 
@@ -1868,10 +1890,7 @@ bool pack_shard_v6(const PackV6Options& opts, PackV6Summary* out_summary) {
     std::vector<uint8_t> hdr_page(PACK_V6_HEADER_BYTES, 0);
     std::memcpy(hdr_page.data(), &hdr, sizeof(hdr));
 
-    if (!pwrite_all(pw.fd, hdr_page.data(), hdr_page.size(), 0)) return false;
-    if (!pwrite_all(pw.fd, manifest_buf.data(), manifest_buf.size(), PACK_V6_HEADER_BYTES)) return false;
-    if (::ftruncate(pw.fd, static_cast<off_t>(hdr.total_file_bytes)) != 0) return false;
-    pw.close();
+    if (!pw.finish(hdr_page, manifest_buf, hdr.total_file_bytes, opts.out_path)) return false;
 
 #ifdef __linux__
     malloc_trim(0);
