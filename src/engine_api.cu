@@ -9,12 +9,18 @@ static_assert(SCHED_V7_PLAN_PAGE_TOKENS == SCHED_PAGE_TOKENS, "prefill_plan.h as
 
 #include <memory>
 
-// Rank-0 trace of the first N C=1 speculative steps for draft A/Bs (`-DKIMI_SPEC_STEP_LOG=N`, default 0 = off).
+// Rank-0 trace of the first N speculative steps for draft A/Bs (`-DKIMI_SPEC_STEP_LOG=N`, default 0 = off): C=1
+// steps here (P2STEP / P2TREE), batched steps in engine_batch.cu (P2BSTEP / P2BTREE).
 #ifndef KIMI_SPEC_STEP_LOG
 #define KIMI_SPEC_STEP_LOG 0
 #endif
 
 namespace kimi {
+
+#if KIMI_SPEC_STEP_LOG > 0
+// Steps logged so far: the C=1 and batched logs share this budget and number their lines from it.
+uint64_t g_spec_step_log_steps = 0u;
+#endif
 
 KimiFastStatus run_dynamic_ctx_v6_sharded_pass_ex(
     KimiEngine* eng, uint32_t sid, const KimiStepState& eff_state, bool with_head,
@@ -1998,7 +2004,6 @@ KimiFastStatus exec_commit_local(kimi::KimiEngine* eng, const uint32_t* accepted
 // P2STEP: per-step draft facts; P2TREE: the verified tree, accepted path and committed tokens (measure/ scripts).
 // Rank 0 only, at most KIMI_SPEC_STEP_LOG steps per process. passes: 0 = no DSpark candidate (SAM bypass).
 struct SpecStepTrace {
-    uint64_t steps = 0u;
     uint32_t cand_passes = 0u, cand_nodes = 0u;
     float    root_p1 = -1.0f, root_p2 = -1.0f;
     double   draft_us = 0.0;
@@ -2027,7 +2032,7 @@ void trace_spec_candidate(const DSparkDraftTree& t, double draft_us) {
 // first traced step), so a converged fit can be read off a representative run.
 void trace_spec_estimator(const KimiStepState* hs, const DSparkAcceptanceEstimator* est) {
     static uint32_t last_seq = 0xFFFFFFFFu, last_refits = 0xFFFFFFFFu;
-    if (!est || g_spec_trace.steps >= uint64_t(KIMI_SPEC_STEP_LOG)) return;
+    if (!est || kimi::g_spec_step_log_steps >= uint64_t(KIMI_SPEC_STEP_LOG)) return;
     if (hs->seq_id == last_seq && est->refits == last_refits) return;
     last_seq    = hs->seq_id;
     last_refits = est->refits;
@@ -2043,8 +2048,8 @@ void trace_spec_step(const KimiStepState* hs, const DSparkDraftTree& t, const ui
                      const uint32_t* acc_path, uint32_t n_draft, uint32_t total_out, uint32_t bonus,
                      uint32_t sam_bypassed, const SamFuseStats& sam) {
     auto& tr = g_spec_trace;
-    if (tr.steps < uint64_t(KIMI_SPEC_STEP_LOG)) {
-        const unsigned long long n = tr.steps++;
+    if (kimi::g_spec_step_log_steps < uint64_t(KIMI_SPEC_STEP_LOG)) {
+        const unsigned long long n = kimi::g_spec_step_log_steps++;
         const long long t_us = std::chrono::duration_cast<std::chrono::microseconds>(
             std::chrono::steady_clock::now().time_since_epoch()).count();
         std::fprintf(stderr,

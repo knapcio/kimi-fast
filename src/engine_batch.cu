@@ -47,7 +47,28 @@ static_assert(std::is_integral<RawC1FusionLegacyType>::value && !std::is_same<Ra
               "KIMI_C1_FUSION_LEGACY must be the integer constant 0 or 1");
 static_assert(kRawC1FusionLegacy == 0 || kRawC1FusionLegacy == 1, "KIMI_C1_FUSION_LEGACY must be 0 or 1");
 
+// Rank-0 batched step log under -DKIMI_SPEC_STEP_LOG=N (shared budget with the C=1 log in engine_api.cu): one P2BSTEP
+// line per batched decode step and one P2BTREE line per decoding stream (measure/ scripts). Default 0 = off.
+#ifndef KIMI_SPEC_STEP_LOG
+#define KIMI_SPEC_STEP_LOG 0
+#endif
+// Measurement only, needs the step log: -DKIMI_BATCH_OVERDRAFT_LOG=1 drafts every drafted stream a second time to its
+// per-stream row cap after the verified trees are final and logs that tree (P2BOD). The verify batch is unchanged;
+// the step pays for a second draft call (logged as od_us). Default 0 = off.
+#ifndef KIMI_BATCH_OVERDRAFT_LOG
+#define KIMI_BATCH_OVERDRAFT_LOG 0
+#endif
+static_assert(KIMI_BATCH_OVERDRAFT_LOG == 0 || (KIMI_BATCH_OVERDRAFT_LOG == 1 && KIMI_SPEC_STEP_LOG > 0),
+              "KIMI_BATCH_OVERDRAFT_LOG=1 needs KIMI_SPEC_STEP_LOG > 0");
+#if KIMI_SPEC_STEP_LOG > 0
+#include <cstdarg>
+#endif
+
 namespace kimi {
+
+#if KIMI_SPEC_STEP_LOG > 0
+extern uint64_t g_spec_step_log_steps;  // engine_api.cu
+#endif
 
 // The C1 key holds the exact verify row count, which the horizon changes from step to step: keep one graph per
 // possible width so a width change never evicts a graph that is still in use.
@@ -3391,6 +3412,23 @@ struct BatchStep {
     clk::time_point tv_pre{};
     bool graph_hit{};
     clk::time_point tv_fwd{};
+#if KIMI_SPEC_STEP_LOG > 0
+    // Batched step log (fixed storage; printed by rank 0 only).
+    struct StepLog {
+        clk::time_point t0{}, fwd0{}, fwd1{};
+        double   draft_us = 0.0, od_us = 0.0;
+        char     rule = 'n';  // w: waterfill, r: round robin (C=9..16), c: copy step, n: no draft rows
+        uint32_t lim = 0u, n_cand = 0u;
+        uint32_t sid[DSPARK_MULTI_KV_SLOTS] = {}, acc_q8[DSPARK_MULTI_KV_SLOTS] = {};
+        uint32_t exp_q4[DSPARK_MULTI_KV_SLOTS] = {}, req[DSPARK_MULTI_KV_SLOTS] = {};
+        uint32_t alloc[DSPARK_MULTI_KV_SLOTS] = {};
+#if KIMI_BATCH_OVERDRAFT_LOG
+        DSparkDraftTree od_trees[DSPARK_MULTI_KV_SLOTS] = {};
+        uint32_t od_sid[DSPARK_MULTI_KV_SLOTS] = {};
+        uint32_t n_od = 0u;
+#endif
+    } slog{};
+#endif
 
     int32_t fail_fast_closed(int32_t err_rc, const char* where = "unknown") {
         if (engine.has_ctrl && engine.comm) kimi_comm_v5_inject_error(engine.comm, COMM_V5_ERR_STOPPED);
@@ -3483,6 +3521,9 @@ struct BatchStep {
 
         prof_step = engine.opt_v8_profile && !engine.opt_v8_profile_done;
         tv_start = prof_step ? clk::now() : clk::time_point{};
+#if KIMI_SPEC_STEP_LOG > 0
+        slog.t0 = clk::now();
+#endif
 
         // Validate requested active_seqs (reject duplicates or inactive IDs) & build subset ONLY from active_seqs!
         uint8_t req_mask[SCHED_MAX_SEQS] = {};
@@ -3580,6 +3621,9 @@ struct BatchStep {
         uint32_t num_spec_reqs = 0u;
 
         copy_step = prepare_copies(inputs);
+#if KIMI_SPEC_STEP_LOG > 0
+        if (copy_step) slog.rule = 'c';
+#endif
         if (copy_step) {
             // Reserve before planning: appending the accepted prefix cannot fail after GPU commit.
             int32_t rc = KIMI_BATCH_OK;
@@ -3670,6 +3714,9 @@ struct BatchStep {
                 } else {
                     sched_v7_waterfill(candidates, n_dec, n_dec, btot_lim - n_dec, k_alloc);
                 }
+#if KIMI_SPEC_STEP_LOG > 0
+                log_allocation(candidates, k_alloc, n_dec, btot_lim, wide_spec);
+#endif
 
                 DSparkBatchSeqReq dreqs[DSPARK_MULTI_KV_SLOTS] = {};
                 uint32_t req_sids[DSPARK_MULTI_KV_SLOTS] = {};
@@ -3702,7 +3749,13 @@ struct BatchStep {
                 }
 
                 if (num_spec_reqs > 0u) {
+#if KIMI_SPEC_STEP_LOG > 0
+                    const auto td0 = clk::now();
+#endif
                     KimiFastStatus drc = build_draft_groups(dreqs, req_sids, num_spec_reqs);
+#if KIMI_SPEC_STEP_LOG > 0
+                    slog.draft_us += std::chrono::duration<double, std::micro>(clk::now() - td0).count();
+#endif
                     if (drc != KIMI_FAST_OK) {
                         return fail_fast_closed(drc == KIMI_FAST_ERR_RDMA ? KIMI_BATCH_ERR_RDMA : KIMI_BATCH_ERR_CUDA,
                                                 "dspark_tree_build_batched_1pass");
@@ -3725,6 +3778,10 @@ struct BatchStep {
                             inputs.seq_tokens_ptrs[sid]  = batch_trees[q].tokens;
                         }
                     }
+#if KIMI_BATCH_OVERDRAFT_LOG
+                    const int32_t orc = overdraft_for_log(dreqs, req_sids, num_spec_reqs);
+                    if (orc != KIMI_BATCH_OK) return orc;
+#endif
                 }
             }
         }
@@ -4235,6 +4292,9 @@ struct BatchStep {
         }
 
         tv_pre = prof_step ? clk::now() : clk::time_point{};
+#if KIMI_SPEC_STEP_LOG > 0
+        slog.fwd0 = clk::now();
+#endif
     }
 
     struct Recorder;
@@ -4419,6 +4479,9 @@ struct BatchStep {
         }
 
         tv_fwd = prof_step ? clk::now() : clk::time_point{};
+#if KIMI_SPEC_STEP_LOG > 0
+        slog.fwd1 = clk::now();
+#endif
         return KIMI_BATCH_OK;
     }
 
@@ -4783,8 +4846,180 @@ struct BatchStep {
                 }
             }
         }
+#if KIMI_SPEC_STEP_LOG > 0
+        log_step(result);
+#endif
         return KIMI_BATCH_OK;
     }
+
+#if KIMI_SPEC_STEP_LOG > 0
+    // One log line in a fixed buffer; output past its end is dropped and the line is not printed.
+    struct LogLine {
+        char buf[6144];
+        int  len = 0;
+        bool ok() const { return len >= 0 && size_t(len) < sizeof(buf); }
+        __attribute__((format(printf, 2, 3))) void add(const char* fmt, ...) {
+            if (!ok()) return;
+            va_list ap;
+            va_start(ap, fmt);
+            const int w = std::vsnprintf(buf + len, sizeof(buf) - size_t(len), fmt, ap);
+            va_end(ap);
+            len = w < 0 ? -1 : len + w;
+        }
+        void print() const {
+            if (ok()) std::fprintf(stderr, "%s\n", buf);
+        }
+    };
+
+    void log_allocation(const SchedDraftCandidate* c, const uint32_t* alloc, uint32_t n, uint32_t lim, bool wide) {
+        slog.rule   = wide ? 'r' : 'w';
+        slog.lim    = lim;
+        slog.n_cand = std::min<uint32_t>(n, DSPARK_MULTI_KV_SLOTS);
+        for (uint32_t i = 0u; i < slog.n_cand; i++) {
+            slog.sid[i]    = c[i].seq_id;
+            slog.acc_q8[i] = c[i].history.acceptance_q8;
+            slog.exp_q4[i] = c[i].history.experts_q4;
+            slog.req[i]    = c[i].max_rows;
+            slog.alloc[i]  = alloc[i];
+        }
+    }
+
+    static double log_us(clk::time_point a, clk::time_point b) {
+        if (a == clk::time_point{} || b == clk::time_point{}) return -1.0;
+        return std::chrono::duration<double, std::micro>(b - a).count();
+    }
+
+    // Node arrays of a drafted tree: depths, path probability, draft probability, calibrated parent probability.
+    static void log_tree_probs(LogLine& l, const DSparkDraftTree& t, uint32_t nodes) {
+        for (uint32_t i = 0u; i < nodes; i++) l.add(i ? ",%u" : " dep=%u", t.depths[i]);
+        for (uint32_t i = 0u; i < nodes; i++) l.add(i ? ",%.4f" : " pp=%.4f", double(t.path_prob[i]));
+        for (uint32_t i = 0u; i < nodes; i++) l.add(i ? ",%.4f" : " dp=%.4f", double(t.draft_prob[i]));
+        for (uint32_t i = 0u; i < nodes; i++) l.add(i ? ",%.4f" : " cal=%.4f", double(t.parent_cal_prob[i]));
+    }
+
+    // P2BTREE: the verified rows of one decoding stream, in batch row order (best-first for drafted trees).
+    // kind: d = drafted tree, c = copy continuation (a chain), r = root only.
+    void log_stream(unsigned long long n, uint32_t si, const BatchCommit& result) const {
+        const auto& sl = batch.seqs[si];
+        const uint32_t sid = sl.seq_id, rs = sl.row_start, rc = sl.row_count;
+        const bool copy = copy_count[sid] != 0u;
+        const DSparkDraftTree* t =
+            (!copy && seq_tree_idx[sid] >= 0) ? &batch_trees[seq_tree_idx[sid]] : nullptr;
+        if (t && t->num_nodes != rc) t = nullptr;
+        uint32_t alloc = rc;
+        for (uint32_t e = 0u; e < slog.n_cand; e++)
+            if (slog.sid[e] == sid) alloc = slog.alloc[e];
+        const auto& cm = result.commits[si];
+        LogLine l;
+        l.add("P2BTREE n=%llu seq=%u kv=%u alloc=%u rows=%u kind=%c out=%u sammask=0x%x", n, sid, seq_prev_pos[si],
+              alloc, rc, copy ? 'c' : t ? 'd' : 'r', result.seq_emitted_cnt[si], t ? seq_sam_mask[sid] : 0u);
+        for (uint32_t i = 0u; i < rc; i++) l.add(i ? ",%u" : " tok=%u", batch.rows[rs + i].token_id);
+        for (uint32_t i = 0u; i < rc; i++)
+            l.add(i ? ",%d" : " par=%d", t ? t->parents[i] : (copy && i ? int32_t(i) - 1 : -1));
+        if (t) {
+            log_tree_probs(l, *t, rc);
+        } else {
+            for (uint32_t i = 0u; i < rc; i++) l.add(i ? ",%u" : " dep=%u", copy ? i : 0u);
+            l.add(" pp=- dp=- cal=-");
+        }
+        const uint32_t acc_n = std::min<uint32_t>(cm.accepted_count, rc);
+        for (uint32_t k = 0u; k < acc_n; k++) l.add(k ? ",%u" : " acc=%u", cm.accepted_rows[k] - rs);
+        for (uint32_t k = 0u; k < acc_n; k++) l.add(k ? ",%u" : " commit=%u", batch.rows[cm.accepted_rows[k]].token_id);
+        l.add(" bonus=%u", cm.bonus_token);
+        l.print();
+    }
+
+    // P2BSTEP: one line per batched step with at least one decoding stream. t_us is taken after the commit, as for
+    // P2STEP, so intervals between consecutive lines of either kind are comparable. step_us runs from the start of
+    // the step to here; fwd_us covers the target launch through its completion; launch is the row count the
+    // target ran (the graph bucket when graphed); graph: r = replayed, c = captured this step, e = eager.
+    // w=sid:acceptance_q8:experts_q4:rows_requested:rows_allocated per waterfill candidate.
+    void log_step(const BatchCommit& result) {
+        if (engine.cfg.rank != 0u || n_dec == 0u || g_spec_step_log_steps >= uint64_t(KIMI_SPEC_STEP_LOG)) return;
+        const unsigned long long n = g_spec_step_log_steps++;
+        const auto now = clk::now();
+        const long long t_us =
+            std::chrono::duration_cast<std::chrono::microseconds>(now.time_since_epoch()).count();
+        LogLine l;
+        l.add("P2BSTEP n=%llu t_us=%lld step_us=%.0f fwd_us=%.0f draft_us=%.0f od_us=%.0f streams=%u dec=%u pf=%u "
+              "rows=%u launch=%u graph=%c rule=%c lim=%u",
+              n, t_us, log_us(slog.t0, now), log_us(slog.fwd0, slog.fwd1), slog.draft_us, slog.od_us, S, n_dec, n_pf,
+              B, graph_eligible ? b_cap : B, graph_hit ? 'r' : graph_eligible ? 'c' : 'e', slog.rule, slog.lim);
+        for (uint32_t e = 0u; e < slog.n_cand; e++)
+            l.add(e ? ",%u:%u:%u:%u:%u" : " w=%u:%u:%u:%u:%u", slog.sid[e], slog.acc_q8[e], slog.exp_q4[e],
+                  slog.req[e], slog.alloc[e]);
+        if (!slog.n_cand) l.add(" w=-");
+        l.print();
+        for (uint32_t si = 0u; si < S; si++)
+            if (batch.seqs[si].is_prefill == 0u) log_stream(n, si, result);
+#if KIMI_BATCH_OVERDRAFT_LOG
+        for (uint32_t q = 0u; q < slog.n_od; q++) {
+            const auto& t = slog.od_trees[q];
+            const uint32_t nodes = std::min<uint32_t>(t.num_nodes, DSPARK_MAX_TREE_NODES);
+            uint32_t kv = 0u;
+            for (uint32_t si = 0u; si < S; si++)
+                if (batch.seqs[si].seq_id == slog.od_sid[q]) kv = seq_prev_pos[si];
+            LogLine o;
+            o.add("P2BOD n=%llu seq=%u kv=%u rows=%u", n, slog.od_sid[q], kv, nodes);
+            for (uint32_t i = 0u; i < nodes; i++) o.add(i ? ",%u" : " tok=%u", t.tokens[i]);
+            for (uint32_t i = 0u; i < nodes; i++) o.add(i ? ",%d" : " par=%d", t.parents[i]);
+            log_tree_probs(o, t, nodes);
+            o.print();
+        }
+#endif
+    }
+#endif
+
+#if KIMI_BATCH_OVERDRAFT_LOG
+    // Measurement only: drafts every stream drafted this step again, to its per-stream row cap, into slog.od_trees.
+    // Runs on every rank (the drafter is tensor parallel) after the verified trees in batch_trees are final, and
+    // never touches them. The first draft already ingested the pending taps, so this one ingests none: it writes no
+    // slot KV and leaves each slot's valid end as it was (prepare_batch_drafts), so later drafts are unchanged.
+    int32_t overdraft_for_log(const DSparkBatchSeqReq* dreqs, const uint32_t* sids, uint32_t count) {
+        DSparkBatchSeqReq od[DSPARK_MULTI_KV_SLOTS] = {};
+        slog.n_od = 0u;
+        for (uint32_t q = 0u; q < count; q++) {
+            uint32_t cap = dreqs[q].tree_budget;
+            for (uint32_t e = 0u; e < slog.n_cand; e++)
+                if (slog.sid[e] == sids[q]) cap = std::max(cap, slog.req[e]);
+            od[q] = dreqs[q];
+            od[q].n_pending_taps = 0u;
+            od[q].tap_start_pos  = dreqs[q].anchor_pos;
+            od[q].draft_len      = cap - 1u;
+            od[q].tree_budget    = cap;
+            od[q].max_depth      = cap - 1u;
+            od[q].width_W        = std::min<uint32_t>(engine.dspark_cfg.width_W, cap - 1u);
+            slog.od_sid[q]       = sids[q];
+        }
+        const auto t0 = clk::now();
+        for (uint32_t begin = 0; begin < count;) {
+            const bool projected = engine.batch_seqs[sids[begin]].projected_taps;
+            uint32_t end = begin, rows = 0;
+            while (end < count && end - begin < DSPARK_MULTI_MAX_SLOTS &&
+                   rows + od[end].draft_len <= DSPARK_MAX_TREE_NODES &&
+                   engine.batch_seqs[sids[end]].projected_taps == projected) {
+                rows += od[end++].draft_len;
+            }
+            if (end == begin) return KIMI_BATCH_OK;  // nothing logged for this step
+            auto build = projected ? dspark_tree_build_batched_projected_1pass : dspark_tree_build_batched_1pass;
+            const KimiFastStatus status = build(engine.dspark_ctx, od + begin, end - begin,
+                                                engine.dspark_cfg.use_confidence, engine.dspark_cfg.adaptive,
+                                                slog.od_trees + begin, st);
+            // Request validation is replicated: an invalid request is refused on every rank alike.
+            if (status == KIMI_FAST_ERR_INVALID_ARG) return KIMI_BATCH_OK;
+            if (status != KIMI_FAST_OK) {
+                return fail_fast_closed(status == KIMI_FAST_ERR_RDMA ? KIMI_BATCH_ERR_RDMA : KIMI_BATCH_ERR_CUDA,
+                                        "overdraft_for_log");
+            }
+            begin = end;
+        }
+        if (engine.rdma_enabled && engine.comm && kimi_comm_v5_get_error(engine.comm) != COMM_V5_OK)
+            return fail_fast_closed(KIMI_BATCH_ERR_RDMA, "overdraft_comm_fault");
+        slog.od_us = std::chrono::duration<double, std::micro>(clk::now() - t0).count();
+        slog.n_od  = count;
+        return KIMI_BATCH_OK;
+    }
+#endif
 };
 
 struct BatchStep::Recorder {
