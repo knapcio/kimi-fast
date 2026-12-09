@@ -1,6 +1,7 @@
 // dspark_kernels.cu — Zero-spill Blackwell sm_121a CUDA kernels for GPU DSpark +
 // Top-256 Shortlist Markov Head + Causal Sliding-Window GQA (1-pass & 2-pass Beam-Tree).
 #include "dspark_kernels.cuh"
+#include "dspark_margin_math.cuh"
 #include "../include/kimi_ptx.cuh"
 #include "../include/kimi_turbo_w6a8.cuh"
 #include <math.h>
@@ -1397,6 +1398,118 @@ __device__ __forceinline__ void block_argmax_first256(
     out_i = ri;
 }
 
+struct SpecTreeFrontierSmem {
+    int32_t  par[GPU_MAX_FRONTIER];
+    uint32_t tok[GPU_MAX_FRONTIER];
+    uint32_t dep[GPU_MAX_FRONTIER];
+    uint32_t br[GPU_MAX_FRONTIER];
+    float    cond[GPU_MAX_FRONTIER];
+    float    path[GPU_MAX_FRONTIER];
+    uint32_t used[GPU_MAX_FRONTIER];
+    uint32_t n;
+};
+
+struct SpecTreeExpandState {
+    uint32_t active;
+    uint32_t step;
+    uint32_t par_tok;
+    int32_t  par_idx;
+    uint32_t depth;
+    uint32_t branch;
+    float    path_prob;
+};
+
+__device__ __forceinline__ void spectree_pop_next_expand(
+    const GpuTreeBuildParams& params,
+    uint32_t B, uint32_t W_eff, uint32_t D,
+    DSparkDraftTree& tree,
+    uint32_t* child_cnt,
+    SpecTreeFrontierSmem& fr,
+    SpecTreeExpandState& exp)
+{
+    exp.active = 0u;
+    while (tree.num_nodes < B) {
+        int best = -1;
+        float bp = -1.0f;
+        uint32_t bt = 0xFFFFFFFFu;
+        for (uint32_t i = 0u; i < fr.n; i++) {
+            if (fr.used[i]) continue;
+            float pp = fr.path[i];
+            uint32_t tk = fr.tok[i];
+            if (best < 0 || pp > bp || (pp == bp && tk < bt)) {
+                best = int(i); bp = pp; bt = tk;
+            }
+        }
+        if (best < 0) break;
+        fr.used[best] = 1u;
+        int32_t par  = fr.par[best];
+        uint32_t tok = fr.tok[best];
+        if (child_cnt[par] >= W_eff) continue;
+        bool dup = false;
+        for (uint32_t j = 1u; j < tree.num_nodes; j++) {
+            if (tree.parents[j] == par && tree.tokens[j] == tok) { dup = true; break; }
+        }
+        if (dup) continue;
+
+        uint32_t idx = tree.num_nodes++;
+        uint32_t dep = fr.dep[best];
+        uint32_t br  = fr.br[best];
+        tree.tokens[idx]        = tok;
+        tree.parents[idx]       = par;
+        tree.depths[idx]        = dep;
+        tree.ancestor_mask[idx] = (1u << idx) | tree.ancestor_mask[par];
+        tree.draft_prob[idx]    = fr.cond[best];
+        tree.path_prob[idx]     = bp;
+        tree.expected_accepted += bp;
+        child_cnt[par]++;
+
+        if (dep < D && tree.num_nodes < B) {
+            exp.step      = params.ran_beam2 ? (br * params.block_size + dep) : dep;
+            exp.par_tok   = tok;
+            exp.par_idx   = int32_t(idx);
+            exp.depth     = dep;
+            exp.branch    = br;
+            exp.path_prob = bp;
+            exp.active    = 1u;
+            break;
+        }
+    }
+}
+
+__device__ __forceinline__ void spectree_finalize_step_conf(
+    DSparkDraftTree& tree,
+    const float* node_conf)
+{
+    for (uint32_t d = 0u; d < DSPARK_BLOCK_SIZE; d++) tree.step_conf[d] = -1.0f;
+    int best_leaf = -1;
+    float best_prob = -1.0f;
+    for (uint32_t i = 1u; i < tree.num_nodes; i++) {
+        if (tree.depths[i] == 3u && tree.path_prob[i] > best_prob) {
+            best_prob = tree.path_prob[i];
+            best_leaf = int(i);
+        }
+    }
+    if (best_leaf < 0) {
+        uint32_t max_dep = 0u;
+        for (uint32_t i = 1u; i < tree.num_nodes; i++) {
+            if (tree.depths[i] > max_dep ||
+                (tree.depths[i] == max_dep && tree.path_prob[i] > best_prob)) {
+                max_dep = tree.depths[i];
+                best_prob = tree.path_prob[i];
+                best_leaf = int(i);
+            }
+        }
+    }
+    if (best_leaf > 0) {
+        for (int32_t p = tree.parents[best_leaf]; p >= 0; p = tree.parents[p]) {
+            uint32_t d = tree.depths[p];
+            if (d < DSPARK_BLOCK_SIZE) tree.step_conf[d] = node_conf[p];
+        }
+    } else {
+        tree.step_conf[0] = node_conf[0];
+    }
+}
+
 __device__ __forceinline__ void dspark_build_spectree_gpu_impl(
     const GpuTreeBuildParams& params,
     const uint32_t* __restrict__ shortlist_ids,
@@ -1424,28 +1537,12 @@ __device__ __forceinline__ void dspark_build_spectree_gpu_impl(
     __shared__ DSparkDraftTree sm_tree;
     __shared__ uint32_t sm_child_cnt[DSPARK_MAX_TREE_NODES];
     __shared__ float    sm_node_conf[DSPARK_MAX_TREE_NODES];
-
-    __shared__ int32_t  sm_f_par[GPU_MAX_FRONTIER];
-    __shared__ uint32_t sm_f_tok[GPU_MAX_FRONTIER];
-    __shared__ uint32_t sm_f_dep[GPU_MAX_FRONTIER];
-    __shared__ uint32_t sm_f_br[GPU_MAX_FRONTIER];
-    __shared__ float    sm_f_cond[GPU_MAX_FRONTIER];
-    __shared__ float    sm_f_path[GPU_MAX_FRONTIER];
-    __shared__ uint32_t sm_f_used[GPU_MAX_FRONTIER];
-    __shared__ uint32_t sm_f_n;
+    __shared__ SpecTreeFrontierSmem sm_fr;
+    __shared__ SpecTreeExpandState  sm_exp;
 
     __shared__ uint32_t sm_beam_forks[DSPARK_MAX_BEAM_FORKS];
     __shared__ uint32_t sm_seed_ids[DSPARK_TOPK_PER_PARENT];
     __shared__ float    sm_seed_cal[DSPARK_TOPK_PER_PARENT];
-
-    // Current expansion state broadcast from thread 0
-    __shared__ uint32_t sm_active;
-    __shared__ uint32_t sm_exp_step;
-    __shared__ uint32_t sm_exp_par_tok;
-    __shared__ int32_t  sm_exp_par_idx;
-    __shared__ uint32_t sm_exp_depth;
-    __shared__ uint32_t sm_exp_branch;
-    __shared__ float    sm_exp_path_prob;
 
     uint32_t B = params.budget_B;
     uint32_t W = params.width_W;
@@ -1461,6 +1558,10 @@ __device__ __forceinline__ void dspark_build_spectree_gpu_impl(
         for (uint32_t i = 0u; i < DSPARK_MAX_TREE_NODES; i++) {
             sm_child_cnt[i] = 0u;
             sm_node_conf[i] = -1.0f;
+            sm_tree.parent_top1_tok[i] = 0xFFFFFFFFu;
+            sm_tree.parent_margin[i]   = 0.0f;
+            sm_tree.parent_feature[i]  = 0.0f;
+            sm_tree.parent_cal_prob[i] = -1.0f;
         }
 
         sm_tree.root_kv_len = params.root_kv_len;
@@ -1472,12 +1573,10 @@ __device__ __forceinline__ void dspark_build_spectree_gpu_impl(
         sm_tree.draft_prob[0] = 1.0f;
         sm_tree.path_prob[0] = 1.0f;
         sm_tree.beam_passes_used = params.ran_beam2 ? 2u : 1u;
-        sm_f_n = 0u;
+        sm_fr.n = 0u;
 
 #pragma unroll
-        for (uint32_t i = 0u; i < DSPARK_MAX_BEAM_FORKS; i++) {
-            sm_beam_forks[i] = params.beam_forks[i];
-        }
+        for (uint32_t i = 0u; i < DSPARK_MAX_BEAM_FORKS; i++) sm_beam_forks[i] = params.beam_forks[i];
 #pragma unroll
         for (uint32_t i = 0u; i < DSPARK_TOPK_PER_PARENT; i++) {
             sm_seed_ids[i] = params.seed_ids[i];
@@ -1485,87 +1584,47 @@ __device__ __forceinline__ void dspark_build_spectree_gpu_impl(
         }
 
         if (B <= 1u || D == 0u) {
-            sm_active = 0u;
+            sm_exp.active = 0u;
         } else if (params.ran_beam2 == 1u) {
             sm_node_conf[0] = (conf_w && base_conf && params.use_conf) ? params.root_conf : -1.0f;
+            sm_tree.parent_top1_tok[0] = params.root_top1_tok;
+            sm_tree.parent_margin[0]   = params.root_margin;
+            sm_tree.parent_feature[0]  = params.root_feature;
+            sm_tree.parent_cal_prob[0] = params.root_cal_prob;
             uint32_t seed_k = (W_eff < DSPARK_TOPK_PER_PARENT) ? W_eff : DSPARK_TOPK_PER_PARENT;
             for (uint32_t k = 0u; k < seed_k; k++) {
                 uint32_t cid = sm_seed_ids[k];
                 float cp = sm_seed_cal[k];
-                if (cid >= params.full_vocab || cp <= 0.0f || sm_f_n >= GPU_MAX_FRONTIER) continue;
+                if (cid >= params.full_vocab || cp <= 0.0f || sm_fr.n >= GPU_MAX_FRONTIER) continue;
                 uint32_t br = 0u;
                 for (uint32_t f = 0u; f < params.num_forks; f++) {
                     if (sm_beam_forks[f] == cid) { br = f; break; }
                 }
-                uint32_t slot = sm_f_n++;
-                sm_f_par[slot]  = 0;
-                sm_f_tok[slot]  = cid;
-                sm_f_dep[slot]  = 1u;
-                sm_f_br[slot]   = br;
-                sm_f_cond[slot] = cp;
-                sm_f_path[slot] = cp;
-                sm_f_used[slot] = 0u;
+                uint32_t slot = sm_fr.n++;
+                sm_fr.par[slot]  = 0;
+                sm_fr.tok[slot]  = cid;
+                sm_fr.dep[slot]  = 1u;
+                sm_fr.br[slot]   = br;
+                sm_fr.cond[slot] = cp;
+                sm_fr.path[slot] = cp;
+                sm_fr.used[slot] = 0u;
             }
-            sm_active = 0u;
-            while (sm_tree.num_nodes < B) {
-                int best = -1;
-                float bp = -1.0f;
-                uint32_t bt = 0xFFFFFFFFu;
-                for (uint32_t i = 0u; i < sm_f_n; i++) {
-                    if (sm_f_used[i]) continue;
-                    float pp = sm_f_path[i];
-                    uint32_t tk = sm_f_tok[i];
-                    if (best < 0 || pp > bp || (pp == bp && tk < bt)) {
-                        best = int(i); bp = pp; bt = tk;
-                    }
-                }
-                if (best < 0) break;
-                sm_f_used[best] = 1u;
-                int32_t par = sm_f_par[best];
-                uint32_t tok = sm_f_tok[best];
-                if (sm_child_cnt[par] >= W_eff) continue;
-                bool dup = false;
-                for (uint32_t j = 1u; j < sm_tree.num_nodes; j++) {
-                    if (sm_tree.parents[j] == par && sm_tree.tokens[j] == tok) { dup = true; break; }
-                }
-                if (dup) continue;
-                uint32_t idx = sm_tree.num_nodes++;
-                uint32_t dep = sm_f_dep[best];
-                uint32_t br  = sm_f_br[best];
-                sm_tree.tokens[idx]        = tok;
-                sm_tree.parents[idx]       = par;
-                sm_tree.depths[idx]        = dep;
-                sm_tree.ancestor_mask[idx] = (1u << idx) | sm_tree.ancestor_mask[par];
-                sm_tree.draft_prob[idx]    = sm_f_cond[best];
-                sm_tree.path_prob[idx]     = bp;
-                sm_tree.expected_accepted += bp;
-                sm_child_cnt[par]++;
-                if (dep < D && sm_tree.num_nodes < B) {
-                    sm_exp_step      = br * params.block_size + dep;
-                    sm_exp_par_tok   = tok;
-                    sm_exp_par_idx   = int32_t(idx);
-                    sm_exp_depth     = dep;
-                    sm_exp_branch    = br;
-                    sm_exp_path_prob = bp;
-                    sm_active        = 1u;
-                    break;
-                }
-            }
+            spectree_pop_next_expand(params, B, W_eff, D, sm_tree, sm_child_cnt, sm_fr, sm_exp);
         } else {
-            sm_exp_step      = 0u;
-            sm_exp_par_tok   = params.root_token;
-            sm_exp_par_idx   = 0;
-            sm_exp_depth     = 0u;
-            sm_exp_branch    = 0u;
-            sm_exp_path_prob = 1.0f;
-            sm_active        = 1u;
+            sm_exp.step      = 0u;
+            sm_exp.par_tok   = params.root_token;
+            sm_exp.par_idx   = 0;
+            sm_exp.depth     = 0u;
+            sm_exp.branch    = 0u;
+            sm_exp.path_prob = 1.0f;
+            sm_exp.active    = 1u;
         }
     }
     __syncthreads();
 
-    while (sm_active) {
-        uint32_t step     = sm_exp_step;
-        uint32_t prev_tok = (sm_exp_par_tok < DSPARK_VOCAB) ? sm_exp_par_tok : 0u;
+    while (sm_exp.active) {
+        uint32_t step     = sm_exp.step;
+        uint32_t prev_tok = (sm_exp.par_tok < DSPARK_VOCAB) ? sm_exp.par_tok : 0u;
 
         // 1) Load W1[prev_tok] (512 BF16) into SMEM + confidence Markov dot (first 256 threads)
         float conf_part = 0.0f;
@@ -1594,7 +1653,6 @@ __device__ __forceinline__ void dspark_build_spectree_gpu_impl(
         }
 
         // 2) 128-Byte COALESCED dot(W1[prev_tok], W2[cand_id]): 8 threads per candidate (100% cache-line!)
-        //    128 groups x 2 candidates = 256 shortlist candidates in 16 coalesced 128B loads!
 #pragma unroll
         for (uint32_t pass = 0u; pass < 2u; pass++) {
             uint32_t cidx = grp + pass * 128u;
@@ -1646,7 +1704,9 @@ __device__ __forceinline__ void dspark_build_spectree_gpu_impl(
         float sum_e = block_sum_first256(e, sm_red);
         float inv_sum = (sum_e > 0.0f) ? (1.0f / sum_e) : 0.0f;
 
-        // 4) Extract Top-8 sorted (id, softmax_prob)
+        // 4) Extract Top-8 sorted (id, softmax_prob) + zero-cost Top-2 logit margin in registers
+        float top1_logit = -1e38f;
+        float top2_logit = -1e38f;
         for (uint32_t k = 0u; k < DSPARK_TOPK_PER_PARENT; k++) {
             float bv;
             uint32_t bi;
@@ -1654,6 +1714,8 @@ __device__ __forceinline__ void dspark_build_spectree_gpu_impl(
             if (tid == 0u) {
                 sm_top_ids[k]   = bi;
                 sm_top_probs[k] = (bv > -1e30f) ? (expf(bv - zmax) * inv_sum) : 0.0f;
+                if (k == 0u) top1_logit = bv;
+                if (k == 1u) top2_logit = bv;
             }
             if (tid < 256u && my_id == bi) {
                 my_sc = -1e38f;
@@ -1661,112 +1723,56 @@ __device__ __forceinline__ void dspark_build_spectree_gpu_impl(
             }
         }
 
-        // 5) Thread 0 calibrates, pushes W_eff children into frontier, pops next expandable node!
+        // 5) Thread 0 computes Top-2 Margin + IRLS calibration, pushes W_eff children, pops next node!
         if (tid == 0u) {
-            gpu_calibrate_probs(sm_top_probs, DSPARK_TOPK_PER_PARENT, sm_cur_conf, params.use_conf, params.adaptive);
-            if (sm_exp_par_idx >= 0 && sm_exp_par_idx < int32_t(DSPARK_MAX_TREE_NODES)) {
-                sm_node_conf[sm_exp_par_idx] = (conf_w && base_conf && params.use_conf) ? sm_cur_conf : -1.0f;
+            const bool is_greedy = !(params.gumbel_temp > 0.0f);
+            const float raw_margin = is_greedy ? dspark_extract_top2_margin(top1_logit, top2_logit) : 0.0f;
+            const bool has_conf = (conf_w && base_conf && params.use_conf &&
+                                   sm_cur_conf > 0.0f && sm_cur_conf <= 1.0f);
+            float eff_conf    = sm_cur_conf;
+            float parent_feat = 0.0f;
+            float parent_cal  = -1.0f;
+            if (has_conf) {
+                parent_feat = dspark_margin_feature(sm_cur_conf, raw_margin);
+                if (params.use_margin_irls && is_greedy) {
+                    parent_cal = dspark_irls_predict_raw(
+                        parent_feat, sm_exp.depth, params.irls_slope, params.irls_intercepts);
+                    eff_conf = parent_cal;
+                }
+            }
+
+            gpu_calibrate_probs(sm_top_probs, DSPARK_TOPK_PER_PARENT, eff_conf, params.use_conf, params.adaptive);
+            if (sm_exp.par_idx >= 0 && sm_exp.par_idx < int32_t(DSPARK_MAX_TREE_NODES)) {
+                sm_node_conf[sm_exp.par_idx]            = has_conf ? eff_conf : -1.0f;
+                sm_tree.parent_top1_tok[sm_exp.par_idx] = sm_top_ids[0];
+                sm_tree.parent_margin[sm_exp.par_idx]   = raw_margin;
+                sm_tree.parent_feature[sm_exp.par_idx]  = parent_feat;
+                sm_tree.parent_cal_prob[sm_exp.par_idx] = parent_cal;
             }
             uint32_t ek = (W_eff < DSPARK_TOPK_PER_PARENT) ? W_eff : DSPARK_TOPK_PER_PARENT;
             for (uint32_t k = 0u; k < ek; k++) {
                 uint32_t cid = sm_top_ids[k];
                 float cp = sm_top_probs[k];
-                if (cid >= params.full_vocab || cp <= 0.0f || sm_f_n >= GPU_MAX_FRONTIER) continue;
-                uint32_t slot = sm_f_n++;
-                uint32_t child_br = sm_exp_branch;
-                if (params.ran_beam2 == 2u && sm_exp_depth == 0u) {
+                if (cid >= params.full_vocab || cp <= 0.0f || sm_fr.n >= GPU_MAX_FRONTIER) continue;
+                uint32_t slot = sm_fr.n++;
+                uint32_t child_br = sm_exp.branch;
+                if (params.ran_beam2 == 2u && sm_exp.depth == 0u) {
                     child_br = (cid == sm_beam_forks[0]) ? 1u : 0u;
                 }
-                sm_f_par[slot]  = sm_exp_par_idx;
-                sm_f_tok[slot]  = cid;
-                sm_f_dep[slot]  = sm_exp_depth + 1u;
-                sm_f_br[slot]   = child_br;
-                sm_f_cond[slot] = cp;
-                sm_f_path[slot] = sm_exp_path_prob * cp;
-                sm_f_used[slot] = 0u;
+                sm_fr.par[slot]  = sm_exp.par_idx;
+                sm_fr.tok[slot]  = cid;
+                sm_fr.dep[slot]  = sm_exp.depth + 1u;
+                sm_fr.br[slot]   = child_br;
+                sm_fr.cond[slot] = cp;
+                sm_fr.path[slot] = sm_exp.path_prob * cp;
+                sm_fr.used[slot] = 0u;
             }
-
-            sm_active = 0u;
-            while (sm_tree.num_nodes < B) {
-                int best = -1;
-                float bp = -1.0f;
-                uint32_t bt = 0xFFFFFFFFu;
-                for (uint32_t i = 0u; i < sm_f_n; i++) {
-                    if (sm_f_used[i]) continue;
-                    float pp = sm_f_path[i];
-                    uint32_t tk = sm_f_tok[i];
-                    if (best < 0 || pp > bp || (pp == bp && tk < bt)) {
-                        best = int(i); bp = pp; bt = tk;
-                    }
-                }
-                if (best < 0) break;
-                sm_f_used[best] = 1u;
-                int32_t par  = sm_f_par[best];
-                uint32_t tok = sm_f_tok[best];
-                if (sm_child_cnt[par] >= W_eff) continue;
-                bool dup = false;
-                for (uint32_t j = 1u; j < sm_tree.num_nodes; j++) {
-                    if (sm_tree.parents[j] == par && sm_tree.tokens[j] == tok) { dup = true; break; }
-                }
-                if (dup) continue;
-
-                uint32_t idx = sm_tree.num_nodes++;
-                uint32_t dep = sm_f_dep[best];
-                uint32_t br  = sm_f_br[best];
-                sm_tree.tokens[idx]        = tok;
-                sm_tree.parents[idx]       = par;
-                sm_tree.depths[idx]        = dep;
-                sm_tree.ancestor_mask[idx] = (1u << idx) | sm_tree.ancestor_mask[par];
-                sm_tree.draft_prob[idx]    = sm_f_cond[best];
-                sm_tree.path_prob[idx]     = bp;
-                sm_tree.expected_accepted += bp;
-                sm_child_cnt[par]++;
-
-                if (dep < D && sm_tree.num_nodes < B) {
-                    sm_exp_step      = params.ran_beam2 ? (br * params.block_size + dep) : dep;
-                    sm_exp_par_tok   = tok;
-                    sm_exp_par_idx   = int32_t(idx);
-                    sm_exp_depth     = dep;
-                    sm_exp_branch    = br;
-                    sm_exp_path_prob = bp;
-                    sm_active        = 1u;
-                    break;
-                }
-            }
+            spectree_pop_next_expand(params, B, W_eff, D, sm_tree, sm_child_cnt, sm_fr, sm_exp);
         }
         __syncthreads();
     }
 
-    if (tid == 0u) {
-        for (uint32_t d = 0u; d < DSPARK_BLOCK_SIZE; d++) sm_tree.step_conf[d] = -1.0f;
-        int best_leaf = -1;
-        float best_prob = -1.0f;
-        for (uint32_t i = 1u; i < sm_tree.num_nodes; i++) {
-            if (sm_tree.depths[i] == 3u && sm_tree.path_prob[i] > best_prob) {
-                best_prob = sm_tree.path_prob[i];
-                best_leaf = int(i);
-            }
-        }
-        if (best_leaf < 0) {
-            uint32_t max_dep = 0u;
-            for (uint32_t i = 1u; i < sm_tree.num_nodes; i++) {
-                if (sm_tree.depths[i] > max_dep ||
-                    (sm_tree.depths[i] == max_dep && sm_tree.path_prob[i] > best_prob)) {
-                    max_dep = sm_tree.depths[i];
-                    best_prob = sm_tree.path_prob[i];
-                    best_leaf = int(i);
-                }
-            }
-        }
-        if (best_leaf > 0) {
-            for (int32_t p = sm_tree.parents[best_leaf]; p >= 0; p = sm_tree.parents[p]) {
-                uint32_t d = sm_tree.depths[p];
-                if (d < DSPARK_BLOCK_SIZE) sm_tree.step_conf[d] = sm_node_conf[p];
-            }
-        } else {
-            sm_tree.step_conf[0] = sm_node_conf[0];
-        }
-    }
+    if (tid == 0u) spectree_finalize_step_conf(sm_tree, sm_node_conf);
     __syncthreads();
 
     const uint32_t* src = reinterpret_cast<const uint32_t*>(&sm_tree);

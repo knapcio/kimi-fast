@@ -1,0 +1,219 @@
+// dspark_margin_irls.cpp — Warm-started 6-parameter Arrowhead Damped Newton-IRLS acceptance
+// estimator for DSpark Top-2 Logit Margin + Confidence Head calibration.
+//
+// Model (1 shared slope + 5 depth intercepts = 6 parameters):
+//   f(p_head, margin) = clamp(logit(clamp(p_head, 1e-6, 1-1e-6)) + 2 * log1p(clamp(margin, 0, 64)), -40, 40)
+//   P(accept top1 | f, d) = sigmoid(slope * f + intercepts[min(d, 4)])
+//
+// Each refit solves the (1 + 5) x (1 + 5) arrowhead normal equations (X^T W X + L2 * I) delta = X^T (y - p)
+// in closed-form O(K) FP64 arithmetic with observation-count damping n / (n + 50), trust-region clamp
+// |delta| <= 1.0, and exponential Fisher curvature retention (0.75) to damp alternating regime swings
+// without erasing curvature. Strictly deterministic and lossless (KL = 0.0: target verifies every draft).
+#include "kimi_dspark_tree.h"
+#include "dspark_margin_math.cuh"
+
+#include <algorithm>
+#include <cmath>
+#include <cstring>
+
+namespace {
+
+constexpr float kWarmMarginIntercepts[DSPARK_IRLS_NUM_BINS] = {
+    -1.41f, -1.79f, -2.25f, -2.25f, -2.23f
+};
+
+constexpr float kWarmHeadIntercepts[DSPARK_IRLS_NUM_BINS] = {
+    -0.52f, -0.64f, -0.96f, -0.85f, -0.74f
+};
+
+inline uint32_t depth_to_bin(uint32_t depth) {
+    return (depth < DSPARK_IRLS_NUM_BINS) ? depth : (DSPARK_IRLS_NUM_BINS - 1u);
+}
+
+}  // namespace
+
+extern "C" {
+
+void dspark_acceptance_estimator_init(
+    DSparkAcceptanceEstimator* est,
+    uint32_t warm_start,
+    uint32_t with_margin)
+{
+    if (!est) return;
+    std::memset(est, 0, sizeof(*est));
+    est->refit_interval = DSPARK_IRLS_REFIT_INTERVAL;
+    est->warm_started   = warm_start ? 1u : 0u;
+    est->with_margin    = with_margin ? 1u : 0u;
+
+    if (warm_start) {
+        est->slope = with_margin ? DSPARK_WARM_MARGIN_SLOPE : DSPARK_WARM_HEAD_SLOPE;
+        const float* priors = with_margin ? kWarmMarginIntercepts : kWarmHeadIntercepts;
+        const float a_prior = (DSPARK_IRLS_WARM_CURVATURE * 4.0f) / float(DSPARK_IRLS_NUM_BINS);
+        for (uint32_t k = 0u; k < DSPARK_IRLS_NUM_BINS; k++) {
+            est->intercepts[k] = priors[k];
+            est->info[k][0]    = a_prior;
+            est->info[k][1]    = 0.0f;
+            est->info[k][2]    = DSPARK_IRLS_WARM_CURVATURE;
+            est->grad[k][0]    = 0.0f;
+            est->grad[k][1]    = 0.0f;
+            est->counts[k]     = DSPARK_IRLS_WARM_COUNTS;
+        }
+    } else {
+        est->slope = DSPARK_WARM_HEAD_SLOPE;
+    }
+}
+
+float dspark_acceptance_estimator_predict(
+    const DSparkAcceptanceEstimator* est,
+    float feature,
+    uint32_t depth)
+{
+    if (!est || !std::isfinite(feature)) return 0.5f;
+    const float f = std::min(std::max(feature, -DSPARK_MAX_LOG_ODDS), DSPARK_MAX_LOG_ODDS);
+    return dspark_irls_predict_raw(f, depth, est->slope, est->intercepts);
+}
+
+void dspark_acceptance_estimator_accumulate_obs(
+    DSparkAcceptanceEstimator* est,
+    uint32_t depth,
+    float feature,
+    float pred,
+    uint32_t accepted)
+{
+    if (!est || !std::isfinite(feature) || !std::isfinite(pred)) return;
+    if (!(pred >= 0.0f && pred <= 1.0f)) return;
+
+    const uint32_t bin = depth_to_bin(depth);
+    const float f = std::min(std::max(feature, -DSPARK_MAX_LOG_ODDS), DSPARK_MAX_LOG_ODDS);
+    const float y = accepted ? 1.0f : 0.0f;
+    const float w = pred * (1.0f - pred);
+    const float resid = y - pred;
+
+    est->info[bin][0] += w * f * f;
+    est->info[bin][1] += w * f;
+    est->info[bin][2] += w;
+    est->grad[bin][0] += resid * f;
+    est->grad[bin][1] += resid;
+    est->counts[bin]  += 1.0f;
+    est->total_observations++;
+}
+
+uint32_t dspark_acceptance_estimator_refit(DSparkAcceptanceEstimator* est) {
+    if (!est) return 0u;
+
+    constexpr uint32_t K = DSPARK_IRLS_NUM_BINS;
+    const double l2      = double(DSPARK_IRLS_L2);
+    const double damping = double(DSPARK_IRLS_DAMPING);
+    const double max_stp = double(DSPARK_IRLS_MAX_STEP);
+
+    double a_sum = l2;
+    double g0_sum = 0.0;
+    double total_n = 0.0;
+    double shrink_sum = 0.0;
+    double coupling_sum = 0.0;
+    double c_reg[K];
+
+    for (uint32_t k = 0u; k < K; k++) {
+        const double ak  = double(est->info[k][0]);
+        const double bk  = double(est->info[k][1]);
+        const double ck  = double(est->info[k][2]) + l2;
+        const double g0k = double(est->grad[k][0]);
+        const double g1k = double(est->grad[k][1]);
+        c_reg[k] = ck;
+        a_sum += ak;
+        g0_sum += g0k;
+        total_n += double(est->counts[k]);
+        shrink_sum += (bk * bk) / ck;
+        coupling_sum += (bk * g1k) / ck;
+    }
+
+    const double denom = a_sum - shrink_sum;
+    double step_w = (denom > 1e-12) ? ((g0_sum - coupling_sum) / denom) : 0.0;
+    if (total_n > 0.0) {
+        step_w *= total_n / (total_n + damping);
+    } else {
+        step_w = 0.0;
+    }
+
+    const double w_cur = double(est->slope);
+    if (!std::isfinite(step_w) || (w_cur + step_w) < 0.0) step_w = 0.0;
+    step_w = std::min(std::max(step_w, -max_stp), max_stp);
+    const double new_w = std::min(std::max(w_cur + step_w, 0.0), double(DSPARK_IRLS_MAX_SLOPE));
+    est->slope = float(new_w);
+
+    for (uint32_t k = 0u; k < K; k++) {
+        const double bk  = double(est->info[k][1]);
+        const double g1k = double(est->grad[k][1]);
+        const double nk  = double(est->counts[k]);
+
+        double step_b = (g1k - bk * step_w) / c_reg[k];
+        if (nk > 0.0) {
+            step_b *= nk / (nk + damping);
+        } else {
+            step_b = 0.0;
+        }
+        if (!std::isfinite(step_b)) step_b = 0.0;
+        step_b = std::min(std::max(step_b, -max_stp), max_stp);
+        const double new_b = std::min(
+            std::max(double(est->intercepts[k]) + step_b, -double(DSPARK_IRLS_MAX_INTERCEPT)),
+            double(DSPARK_IRLS_MAX_INTERCEPT));
+        est->intercepts[k] = float(new_b);
+
+        // Retain exponentially decayed raw Fisher curvature; zero consumed gradients.
+        est->info[k][0] *= DSPARK_IRLS_INFO_RETENTION;
+        est->info[k][1] *= DSPARK_IRLS_INFO_RETENTION;
+        est->info[k][2] *= DSPARK_IRLS_INFO_RETENTION;
+        est->grad[k][0]  = 0.0f;
+        est->grad[k][1]  = 0.0f;
+        est->counts[k]  *= DSPARK_IRLS_INFO_RETENTION;
+    }
+
+    est->steps_since_refit = 0u;
+    est->refits++;
+    return 1u;
+}
+
+uint32_t dspark_acceptance_estimator_observe_tree(
+    DSparkAcceptanceEstimator* est,
+    const DSparkDraftTree* tree,
+    const uint32_t* acc_draft,
+    const uint32_t* acc_path,
+    uint32_t n_draft,
+    uint32_t bonus_token,
+    uint32_t sam_node_mask)
+{
+    if (!est || !tree || !acc_path || tree->num_nodes == 0u || tree->num_nodes > DSPARK_MAX_TREE_NODES) {
+        return 0u;
+    }
+    if (n_draft > 0u && !acc_draft) return 0u;
+
+    const uint32_t path_len = std::min(n_draft + 1u, DSPARK_MAX_TREE_NODES);
+    uint32_t observed = 0u;
+    for (uint32_t k = 0u; k < path_len; k++) {
+        const uint32_t p = acc_path[k];
+        if (p >= tree->num_nodes || p >= DSPARK_MAX_TREE_NODES) break;
+        if ((sam_node_mask & (1u << p)) != 0u) continue;
+
+        const float pred = tree->parent_cal_prob[p];
+        const float feat = tree->parent_feature[p];
+        const uint32_t top1_tok = tree->parent_top1_tok[p];
+        if (!(pred > 0.0f && pred < 1.0f) || !std::isfinite(feat) || top1_tok >= DSPARK_VOCAB) {
+            continue;
+        }
+        const uint32_t tgt_tok = (k < n_draft) ? acc_draft[k] : bonus_token;
+        const uint32_t accepted = (tgt_tok == top1_tok) ? 1u : 0u;
+        dspark_acceptance_estimator_accumulate_obs(est, tree->depths[p], feat, pred, accepted);
+        observed++;
+    }
+    return observed;
+}
+
+uint32_t dspark_acceptance_estimator_step_end(DSparkAcceptanceEstimator* est) {
+    if (!est) return 0u;
+    const uint32_t interval = (est->refit_interval > 0u) ? est->refit_interval : DSPARK_IRLS_REFIT_INTERVAL;
+    est->steps_since_refit++;
+    if (est->steps_since_refit < interval) return 0u;
+    return dspark_acceptance_estimator_refit(est);
+}
+
+}  // extern "C"

@@ -4400,7 +4400,33 @@ struct BatchStep {
         return KIMI_BATCH_OK;
     }
 
+    void observe_batch_dspark_irls(const BatchCommit& result) {
+        if (!engine.dspark_ctx) return;
+        uint32_t total_obs = 0u;
+        for (uint32_t si = 0u; si < S; si++) {
+            const uint32_t sid = batch.seqs[si].seq_id;
+            const uint32_t rc  = batch.seqs[si].row_count;
+            if (batch.seqs[si].is_prefill != 0u || copy_count[sid] != 0u ||
+                seq_tree_idx[sid] < 0 || rc <= 1u) {
+                continue;
+            }
+            const auto& tree = batch_trees[seq_tree_idx[sid]];
+            const uint32_t rs = batch.seqs[si].row_start;
+            const uint32_t n_draft = result.seq_acc_draft[si];
+            if (n_draft + 1u > result.commits[si].accepted_count || n_draft >= KIMI_MAX_DECODE_M) continue;
+            uint32_t acc_path[KIMI_MAX_DECODE_M] = {};
+            for (uint32_t k = 0u; k <= n_draft; k++) {
+                acc_path[k] = result.commits[si].accepted_rows[k] - rs;
+            }
+            total_obs += dspark_tree_observe_verify(
+                engine.dspark_ctx, &tree, result.seq_emitted_toks[si], acc_path,
+                n_draft, result.commits[si].bonus_token, 0u);
+        }
+        if (total_obs > 0u) dspark_tree_step_irls(engine.dspark_ctx);
+    }
+
     int32_t publish_results(const BatchCommit& result) {
+        observe_batch_dspark_irls(result);
         if (prof_step && all_decode) {
             const auto tv_end = clk::now();
             double pre_ms = std::chrono::duration<double, std::milli>(tv_pre - tv_start).count();

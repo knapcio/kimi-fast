@@ -45,6 +45,26 @@ extern "C" {
 #define DSPARK_MULTI_MAX_TAPS_PER_SLOT 8u   // Max pending accepted taps per slot (B_seq <= 8)
 
 // ============================================================================
+// Top-2 Logit Margin + Warm-Started 6-Parameter Damped Newton-IRLS Constants
+// ============================================================================
+#define DSPARK_IRLS_NUM_BINS         5u      // 1 shared slope + 5 depth intercepts (0..3, 4+) = 6 params
+#define DSPARK_MARGIN_GAIN           2.0f    // logit(p_head) + 2.0 * log(1 + margin)
+#define DSPARK_MARGIN_CAP            64.0f   // upper clamp on top1 - top2 logit margin
+#define DSPARK_MAX_LOG_ODDS          40.0f   // symmetric feature clamp [-40, 40]
+#define DSPARK_CONF_EPS              1e-6f   // raw head probability clamp [1e-6, 1 - 1e-6]
+#define DSPARK_IRLS_REFIT_INTERVAL   100u    // decode steps between Newton-IRLS refits
+#define DSPARK_IRLS_DAMPING          50.0f   // n / (n + 50) per-round step damping
+#define DSPARK_IRLS_L2               1e-3f   // ridge regularization on arrowhead Newton solve
+#define DSPARK_IRLS_INFO_RETENTION   0.75f   // exponential Fisher curvature retention (~400-step horizon)
+#define DSPARK_IRLS_WARM_CURVATURE   40.0f   // warm prior diagonal Fisher curvature on intercepts
+#define DSPARK_IRLS_WARM_COUNTS      200.0f  // warm prior observation counts per depth bin
+#define DSPARK_IRLS_MAX_STEP         1.0f    // trust-region max delta per refit
+#define DSPARK_IRLS_MAX_SLOPE        4.0f    // slope upper bound [0, 4]
+#define DSPARK_IRLS_MAX_INTERCEPT    8.0f    // intercept bounds [-8, 8]
+#define DSPARK_WARM_MARGIN_SLOPE     0.67f   // warm-start shared slope for logit(p) + 2*log1p(margin)
+#define DSPARK_WARM_HEAD_SLOPE       1.0f    // warm-start shared slope for logit(p) alone
+
+// ============================================================================
 // Lossless Verification Modes (all mathematically KL = 0.0)
 // ============================================================================
 typedef enum DSparkVerifyMode {
@@ -183,7 +203,27 @@ typedef struct DSparkDraftTree {
     float    step_conf[DSPARK_BLOCK_SIZE];       // Backbone confidence head output per depth
     float    expected_accepted;                  // Predicted E[accepted tokens] = sum_{i>0} path_prob[i]
     uint32_t beam_passes_used;                   // 1 or 2
+    uint32_t parent_top1_tok[DSPARK_MAX_TREE_NODES];  // Top-1 DSpark child token at parent i (0xFFFFFFFF if unexpanded)
+    float    parent_margin[DSPARK_MAX_TREE_NODES];    // Top-2 logit margin z1 - z2 at parent i (clamped [0, 64])
+    float    parent_feature[DSPARK_MAX_TREE_NODES];   // Calibrated feature logit(p) + 2*log1p(margin) at parent i
+    float    parent_cal_prob[DSPARK_MAX_TREE_NODES];  // IRLS-calibrated P(accept top1 | parent i), -1 if unexpanded
 } DSparkDraftTree;
+
+// Online 6-parameter Arrowhead Damped Newton-IRLS acceptance estimator (1 shared slope + 5 depth intercepts).
+// Strictly deterministic across all TP ranks when driven from rank-identical verified trees.
+typedef struct DSparkAcceptanceEstimator {
+    float    slope;                               // Shared slope w in [0, 4]
+    float    intercepts[DSPARK_IRLS_NUM_BINS];    // Per-depth intercepts b_0..b_4 in [-8, 8]
+    float    info[DSPARK_IRLS_NUM_BINS][3];       // Arrowhead Fisher info X^T W X: [a_k, b_k, c_k]
+    float    grad[DSPARK_IRLS_NUM_BINS][2];       // Score gradient X^T (y - p): [g0_k, g1_k]
+    float    counts[DSPARK_IRLS_NUM_BINS];        // Decayed observation count n_k per depth bin
+    uint32_t refit_interval;                      // Steps between refits (default 100)
+    uint32_t steps_since_refit;                   // Steps elapsed since last refit
+    uint32_t refits;                              // Total completed refits
+    uint32_t warm_started;                        // 1 if initialized with warm prior
+    uint32_t with_margin;                         // 1 if feature includes 2 * log1p(margin)
+    uint32_t total_observations;                  // Cumulative observed parent decisions
+} DSparkAcceptanceEstimator;
 
 typedef struct DSparkBatchSeqReq {
     uint32_t slot_id;                            // 0 .. DSPARK_MULTI_KV_SLOTS - 1
@@ -336,6 +376,77 @@ void dspark_tree_ttt_update_async(
     const uint32_t* accepted_tokens,
     uint32_t n_accepted,
     cudaStream_t side_stream);
+
+// ============================================================================
+// Top-2 Margin + Warm-Started 6-Parameter Damped Newton-IRLS Estimator API
+// ============================================================================
+
+// Initializes the 6-parameter acceptance estimator (warm_start=1 seeds calibrated prior + Fisher curvature).
+void dspark_acceptance_estimator_init(
+    DSparkAcceptanceEstimator* est,
+    uint32_t warm_start,
+    uint32_t with_margin);
+
+// Predicts calibrated P(accept top1 | feature, depth) = sigmoid(slope * feature + intercepts[min(depth, 4)]).
+float dspark_acceptance_estimator_predict(
+    const DSparkAcceptanceEstimator* est,
+    float feature,
+    uint32_t depth);
+
+// Accumulates a single verified parent decision (depth, feature, predicted prob, accepted in {0, 1}).
+void dspark_acceptance_estimator_accumulate_obs(
+    DSparkAcceptanceEstimator* est,
+    uint32_t depth,
+    float feature,
+    float pred,
+    uint32_t accepted);
+
+// Solves the 6-parameter arrowhead damped Newton-IRLS update with exponential Fisher retention (0.75).
+uint32_t dspark_acceptance_estimator_refit(DSparkAcceptanceEstimator* est);
+
+// Walks the verified winning path acc_path[0..n_draft] of a DSparkDraftTree, skipping SAM-masked nodes
+// and unexpanded parents, and accumulates unbiased top-1 acceptance observations into est.
+uint32_t dspark_acceptance_estimator_observe_tree(
+    DSparkAcceptanceEstimator* est,
+    const DSparkDraftTree* tree,
+    const uint32_t* acc_draft,
+    const uint32_t* acc_path,
+    uint32_t n_draft,
+    uint32_t bonus_token,
+    uint32_t sam_node_mask);
+
+// Marks the end of one decode step and triggers refit when steps_since_refit >= refit_interval.
+uint32_t dspark_acceptance_estimator_step_end(DSparkAcceptanceEstimator* est);
+
+// Enables or disables margin+IRLS calibration inside DSparkTreeCtx (lossless, CUDA-Graph safe, rank-identical).
+void dspark_tree_enable_margin_irls(
+    DSparkTreeCtx* ctx,
+    uint32_t enable,
+    uint32_t warm_start);
+
+// Copies the context's acceptance estimator state (for diagnostics/tests).
+void dspark_tree_get_acceptance_estimator(
+    const DSparkTreeCtx* ctx,
+    DSparkAcceptanceEstimator* out_est);
+
+// Loads an acceptance estimator state into DSparkTreeCtx and sets enable flag.
+void dspark_tree_set_acceptance_estimator(
+    DSparkTreeCtx* ctx,
+    const DSparkAcceptanceEstimator* est,
+    uint32_t enable);
+
+// Accumulates verified tree observations into ctx's acceptance estimator (no-op when disabled).
+uint32_t dspark_tree_observe_verify(
+    DSparkTreeCtx* ctx,
+    const DSparkDraftTree* tree,
+    const uint32_t* acc_draft,
+    const uint32_t* acc_path,
+    uint32_t n_draft,
+    uint32_t bonus_token,
+    uint32_t sam_node_mask);
+
+// Advances ctx's estimator by one decode step and triggers refit if due (returns 1 if refit ran).
+uint32_t dspark_tree_step_irls(DSparkTreeCtx* ctx);
 
 // Lazily allocates multi-sequence sliding-window KV slots inside an existing DSparkTreeCtx
 // (reuses all attached weights & scratch buffers; safe to call repeatedly as a no-op once allocated).

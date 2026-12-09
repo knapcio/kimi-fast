@@ -259,6 +259,15 @@ struct GpuTreeBuildParams {
     float    gumbel_temp;
     uint32_t gumbel_seed_lo;
     uint32_t gumbel_seed_hi;
+    // Top-2 Logit Margin + 6-Parameter Damped Newton-IRLS calibration parameters (CUDA Graph safe).
+    uint32_t use_margin_irls;
+    float    irls_slope;
+    float    irls_intercepts[DSPARK_IRLS_NUM_BINS];
+    // Root parent metadata for 2-pass beam mode (ran_beam2 == 1).
+    uint32_t root_top1_tok;
+    float    root_margin;
+    float    root_feature;
+    float    root_cal_prob;
 };
 static_assert((sizeof(GpuTreeBuildParams) & 3u) == 0u, "GpuTreeBuildParams must be 4-byte multiple");
 

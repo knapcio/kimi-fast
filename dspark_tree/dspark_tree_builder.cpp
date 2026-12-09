@@ -2,6 +2,7 @@
 // SpecTree Builder (1-pass & 2-pass Causal Beam-Tree) + 100% Lossless (KL = 0.0) Verifiers.
 #include "kimi_dspark_tree.h"
 #include "dspark_kernels.cuh"
+#include "dspark_margin_math.cuh"
 #include "../include/kimi_loader.h"
 
 #include <algorithm>
@@ -220,6 +221,10 @@ struct DSparkTreeCtx {
     cudaEvent_t ev[7] = {};
     bool events_ok = false;
 
+    // Warm-started 6-parameter Damped Newton-IRLS acceptance estimator (rank-identical, lossless)
+    DSparkAcceptanceEstimator acceptance_est{};
+    bool margin_irls_enabled = false;
+
     struct GraphEntry {
         uint32_t rows, requests, taps;
         bool projected;
@@ -274,6 +279,24 @@ struct DSparkTreeCtx {
 // Rank-local health check: free on the happy path, fail-closed (peers wake) on any local error.
 static KimiFastStatus check_draft(const DSparkTreeCtx* ctx, KimiFastStatus status) {
     return ctx->w.check_draft_status ? ctx->w.check_draft_status(ctx->w.agree_batch_launch_user, status) : status;
+}
+
+static void fill_margin_irls_params(const DSparkTreeCtx* ctx, kimi::dspark::GpuTreeBuildParams& gp) {
+    gp.root_top1_tok = 0xFFFFFFFFu;
+    gp.root_margin   = 0.0f;
+    gp.root_feature  = 0.0f;
+    gp.root_cal_prob = -1.0f;
+    if (ctx && ctx->margin_irls_enabled && gp.use_conf && !(gp.gumbel_temp > 0.0f)) {
+        gp.use_margin_irls = 1u;
+        gp.irls_slope      = ctx->acceptance_est.slope;
+        for (uint32_t k = 0u; k < DSPARK_IRLS_NUM_BINS; k++) {
+            gp.irls_intercepts[k] = ctx->acceptance_est.intercepts[k];
+        }
+    } else {
+        gp.use_margin_irls = 0u;
+        gp.irls_slope      = DSPARK_WARM_HEAD_SLOPE;
+        for (uint32_t k = 0u; k < DSPARK_IRLS_NUM_BINS; k++) gp.irls_intercepts[k] = 0.0f;
+    }
 }
 
 // Layer GEMMs (q/k/v/o/gate/up/down) read the context's W6 tiles once draft_w6a8_layers converted them.
@@ -669,6 +692,7 @@ static KimiFastStatus draft_step_impl(
         gp.gumbel_seed_lo = static_cast<uint32_t>(cfg.seed);
         gp.gumbel_seed_hi = static_cast<uint32_t>(cfg.seed >> 32u);
     }
+    fill_margin_irls_params(ctx, gp);
 
     const bool want_beam2 = cfg.beam_passes >= 2u && B >= 6u && D >= 2u && W >= 2u && active_M >= 2u;
 
@@ -798,8 +822,20 @@ static KimiFastStatus draft_step_impl(
         if (st != KIMI_FAST_OK) return check_draft(ctx, st);
 
         float cal0[DSPARK_TOPK_PER_PARENT];
-        calibrate_probs(ctx->h_mk_probs, DSPARK_TOPK_PER_PARENT, ctx->h_mk_conf[0], use_conf, gp.adaptive != 0u, cal0);
-        gp.root_conf = ctx->h_mk_conf[0];
+        const bool is_greedy = !(gp.gumbel_temp > 0.0f);
+        const float root_margin = is_greedy ? dspark_extract_top2_margin(ctx->h_mk_logits[0], ctx->h_mk_logits[1]) : 0.0f;
+        float eff_root_conf = ctx->h_mk_conf[0];
+        if (use_conf && eff_root_conf > 0.0f && eff_root_conf <= 1.0f) {
+            gp.root_feature = dspark_margin_feature(eff_root_conf, root_margin);
+            if (gp.use_margin_irls) {
+                eff_root_conf    = dspark_irls_predict_raw(gp.root_feature, 0u, gp.irls_slope, gp.irls_intercepts);
+                gp.root_cal_prob = eff_root_conf;
+            }
+        }
+        gp.root_top1_tok = ctx->h_mk_ids[0];
+        gp.root_margin   = root_margin;
+        calibrate_probs(ctx->h_mk_probs, DSPARK_TOPK_PER_PARENT, eff_root_conf, use_conf, gp.adaptive != 0u, cal0);
+        gp.root_conf = eff_root_conf;
         for (uint32_t k = 0u; k < DSPARK_TOPK_PER_PARENT; k++) {
             gp.seed_ids[k] = ctx->h_mk_ids[k];
             gp.seed_cal[k] = cal0[k];
@@ -1144,6 +1180,8 @@ KimiFastStatus dspark_tree_init(
         delete ctx;
         return st;
     }
+    dspark_acceptance_estimator_init(&ctx->acceptance_est, 1u, 1u);
+    ctx->margin_irls_enabled = false;
     *out_ctx = ctx;
     return KIMI_FAST_OK;
 }
@@ -1292,6 +1330,49 @@ void dspark_tree_ttt_update_async(
     DSparkTreeCtx*, const uint32_t*, uint32_t, cudaStream_t)
 {
     // Retained for callers of the draft-tree ABI.
+}
+
+void dspark_tree_enable_margin_irls(
+    DSparkTreeCtx* ctx, uint32_t enable, uint32_t warm_start)
+{
+    if (!ctx) return;
+    dspark_acceptance_estimator_init(&ctx->acceptance_est, warm_start, 1u);
+    ctx->margin_irls_enabled = (enable != 0u);
+}
+
+void dspark_tree_get_acceptance_estimator(
+    const DSparkTreeCtx* ctx, DSparkAcceptanceEstimator* out_est)
+{
+    if (!ctx || !out_est) return;
+    *out_est = ctx->acceptance_est;
+}
+
+void dspark_tree_set_acceptance_estimator(
+    DSparkTreeCtx* ctx, const DSparkAcceptanceEstimator* est, uint32_t enable)
+{
+    if (!ctx) return;
+    if (est) ctx->acceptance_est = *est;
+    ctx->margin_irls_enabled = (enable != 0u);
+}
+
+uint32_t dspark_tree_observe_verify(
+    DSparkTreeCtx* ctx,
+    const DSparkDraftTree* tree,
+    const uint32_t* acc_draft,
+    const uint32_t* acc_path,
+    uint32_t n_draft,
+    uint32_t bonus_token,
+    uint32_t sam_node_mask)
+{
+    if (!ctx || !ctx->margin_irls_enabled) return 0u;
+    return dspark_acceptance_estimator_observe_tree(
+        &ctx->acceptance_est, tree, acc_draft, acc_path, n_draft, bonus_token, sam_node_mask);
+}
+
+uint32_t dspark_tree_step_irls(DSparkTreeCtx* ctx)
+{
+    if (!ctx || !ctx->margin_irls_enabled) return 0u;
+    return dspark_acceptance_estimator_step_end(&ctx->acceptance_est);
 }
 
 KimiFastStatus dspark_tree_init_multi_slots(
@@ -1604,6 +1685,7 @@ static KimiFastStatus prepare_batch_drafts(
             gp.gumbel_seed_lo = static_cast<uint32_t>(r.seed);
             gp.gumbel_seed_hi = static_cast<uint32_t>(r.seed >> 32u);
         }
+        fill_margin_irls_params(ctx, gp);
     }
 
     hm.total_tap_rows = total_tap_rows;

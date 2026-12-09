@@ -9,7 +9,7 @@ NVCCFLAGS := -O3 -std=c++17 -gencode arch=$(ARCH),code=$(CODE) -I. -I../include 
 CXXFLAGS  := -O3 -std=c++17 -I. -I../include -I../spec_boost_v7 -I$(CUDA_HOME)/include -fPIC -Wall -Wextra -fopenmp
 LDFLAGS   := -L$(CUDA_HOME)/lib64 -lcudart -lpthread -lgomp
 
-OBJS            := dspark_kernels.o dspark_w6_quant.o dspark_tree_builder.o dspark_verify_host.o
+OBJS            := dspark_kernels.o dspark_w6_quant.o dspark_tree_builder.o dspark_verify_host.o dspark_margin_irls.o
 SPEC_BOOST_LIB  := ../spec_boost_v7/libkimi_spec_boost_v7.a
 SPEC_BOOST_DEPS := kimi_dspark_tree.h ../include/kimi_fast.h \
                    ../spec_boost_v7/kimi_spec_boost_v7.h \
@@ -23,7 +23,7 @@ SPEC_BOOST_DEPS := kimi_dspark_tree.h ../include/kimi_fast.h \
 
 all: libdspark_tree.a test_dspark_tree test_coupled_gumbel_gpu
 
-dspark_kernels.o: dspark_kernels.cu dspark_kernels.cuh kimi_dspark_tree.h ../include/kimi_fast.h ../include/kimi_ptx.cuh \
+dspark_kernels.o: dspark_kernels.cu dspark_kernels.cuh dspark_margin_math.cuh kimi_dspark_tree.h ../include/kimi_fast.h ../include/kimi_ptx.cuh \
                  ../include/kimi_turbo.cuh ../include/kimi_turbo_w6a8.cuh
 	$(NVCC) $(NVCCFLAGS) -c $< -o $@
 
@@ -31,10 +31,13 @@ dspark_w6_quant.o: dspark_w6_quant.cu dspark_kernels.cuh kimi_dspark_tree.h ../i
                   ../include/kimi_turbo.cuh ../include/kimi_turbo_w6a8.cuh
 	$(NVCC) $(NVCCFLAGS) -c $< -o $@
 
-dspark_tree_builder.o: dspark_tree_builder.cpp kimi_dspark_tree.h dspark_kernels.cuh ../include/kimi_fast.h ../include/kimi_loader.h ../spec_boost_v7/kimi_spec_boost_v7.h
+dspark_tree_builder.o: dspark_tree_builder.cpp kimi_dspark_tree.h dspark_kernels.cuh dspark_margin_math.cuh ../include/kimi_fast.h ../include/kimi_loader.h ../spec_boost_v7/kimi_spec_boost_v7.h
 	$(CXX) $(CXXFLAGS) -c $< -o $@
 
 dspark_verify_host.o: dspark_verify_host.cpp kimi_dspark_tree.h ../include/kimi_fast.h
+	$(CXX) $(CXXFLAGS) -c $< -o $@
+
+dspark_margin_irls.o: dspark_margin_irls.cpp kimi_dspark_tree.h dspark_margin_math.cuh ../include/kimi_fast.h
 	$(CXX) $(CXXFLAGS) -c $< -o $@
 
 libdspark_tree.a: $(OBJS)
@@ -46,7 +49,7 @@ $(SPEC_BOOST_LIB): $(SPEC_BOOST_DEPS)
 target_head_test.o: ../src/kernels_dense_fp8.cu ../include/kimi_kernels.cuh ../include/kimi_ptx.cuh ../include/kimi_turbo.cuh ../include/kimi_z2b_hooks.cuh ../comm_v5/comm_ptx_v5.cuh
 	$(NVCC) $(NVCCFLAGS) -c $< -o $@
 
-test_dspark_tree: target_head_test.o test_dspark_tree.cu $(OBJS) $(SPEC_BOOST_LIB) kimi_dspark_tree.h dspark_kernels.cuh
+test_dspark_tree: target_head_test.o test_dspark_tree.cu $(OBJS) $(SPEC_BOOST_LIB) kimi_dspark_tree.h dspark_kernels.cuh dspark_margin_math.cuh ../spec_boost_v7/spec_horizon.hpp
 	$(NVCC) $(NVCCFLAGS) -Xcompiler -fopenmp test_dspark_tree.cu target_head_test.o $(OBJS) $(SPEC_BOOST_LIB) $(LDFLAGS) -o $@
 
 # Weight-free GPU check of the coupled Gumbel-Max shortlist kernel (C=1 and batched launchers).

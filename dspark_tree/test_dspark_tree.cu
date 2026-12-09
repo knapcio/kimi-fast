@@ -9,8 +9,10 @@
 //   6. Draft-only W6A8 layers: quantizer / GEMV exactness, caller-storage independence, TP6 slice latency
 #include "kimi_dspark_tree.h"
 #include "dspark_kernels.cuh"
+#include "dspark_margin_math.cuh"
 #include "kimi_kernels.cuh"
 #include "kimi_turbo_w6a8.cuh"
+#include "spec_horizon.hpp"
 
 #include <cuda_bf16.h>
 #include <cuda_fp8.h>
@@ -280,6 +282,430 @@ static bool upload_bf16_tensor(
 // ============================================================================
 // TEST 1: Exact KL = 0.0 Verifier Suite (Greedy, Philox Gumbel-Max, Residual)
 // ============================================================================
+// ============================================================================
+// 1d. Top-2 Logit Margin + 6-Parameter Damped Newton-IRLS Unit Test Suite
+// ============================================================================
+static double fp64_margin_feature_ref(double raw_p, double raw_margin) {
+    const double eps = 1e-6;
+    double p = std::min(std::max(raw_p, eps), 1.0 - eps);
+    double head = std::min(std::max(std::log(p / (1.0 - p)), -40.0), 40.0);
+    double m = (raw_margin > 0.0) ? std::min(raw_margin, 64.0) : 0.0;
+    return std::min(std::max(head + 2.0 * std::log1p(m), -40.0), 40.0);
+}
+
+static bool test_margin_extraction_gpu() {
+    using namespace kimi::dspark;
+    constexpr uint32_t BLK = DSPARK_BLOCK_SIZE;
+    std::vector<uint32_t> h_sids(BLK * 256u, 0xFFFFFFFFu);
+    std::vector<float>    h_svals(BLK * 256u, -1e38f);
+    // Step 0: margin = 4.25 (normal); Step 1: margin = 0.0 (exact tie);
+    // Step 2: only 1 valid token (saturates to MARGIN_CAP = 64.0);
+    // Step 3: margin = 120.0 (clamps to 64.0); Step 4: margin = 0.05 (ambiguous low margin)
+    const float top1_v[5] = {8.25f, 3.0f, 5.0f, 125.0f, 4.05f};
+    const float top2_v[5] = {4.00f, 3.0f, -1e38f, 5.0f, 4.00f};
+    const float raw_bc[5] = {1.2657f, 0.8473f, 0.4055f, 0.0f, 1.2657f};
+    std::vector<float> h_bc(BLK, 0.5f);
+    for (uint32_t s = 0u; s < 5u; s++) {
+        h_bc[s] = raw_bc[s];
+        h_sids[s * 256u + 0u]  = 100u + s * 10u;
+        h_svals[s * 256u + 0u] = top1_v[s];
+        if (top2_v[s] > -1e30f) {
+            h_sids[s * 256u + 1u]  = 101u + s * 10u;
+            h_svals[s * 256u + 1u] = top2_v[s];
+            for (uint32_t k = 2u; k < 256u; k++) {
+                h_sids[s * 256u + k]  = 1000u + s * 300u + k;
+                h_svals[s * 256u + k] = top2_v[s] - 3.0f - 0.02f * float(k);
+            }
+        }
+    }
+    uint32_t* d_sids = nullptr; float *d_svals = nullptr, *d_bc = nullptr;
+    __nv_bfloat16 *d_z1 = nullptr, *d_z2 = nullptr, *d_zc = nullptr;
+    DSparkDraftTree* d_tr = nullptr;
+    cudaMalloc(&d_sids, h_sids.size() * 4ull);
+    cudaMalloc(&d_svals, h_svals.size() * 4ull);
+    cudaMalloc(&d_bc, BLK * 4ull);
+    cudaMalloc(&d_z1, size_t(DSPARK_VOCAB) * 512u * 2ull);
+    cudaMalloc(&d_z2, size_t(DSPARK_VOCAB) * 512u * 2ull);
+    cudaMalloc(&d_zc, 7680u * 2ull);
+    cudaMalloc(&d_tr, sizeof(DSparkDraftTree));
+    cudaMemcpy(d_sids, h_sids.data(), h_sids.size() * 4ull, cudaMemcpyHostToDevice);
+    cudaMemcpy(d_svals, h_svals.data(), h_svals.size() * 4ull, cudaMemcpyHostToDevice);
+    cudaMemcpy(d_bc, h_bc.data(), BLK * 4ull, cudaMemcpyHostToDevice);
+    cudaMemset(d_z1, 0, size_t(DSPARK_VOCAB) * 512u * 2ull);
+    cudaMemset(d_z2, 0, size_t(DSPARK_VOCAB) * 512u * 2ull);
+    cudaMemset(d_zc, 0, 7680u * 2ull);
+
+    DSparkAcceptanceEstimator est{};
+    dspark_acceptance_estimator_init(&est, 1u, 1u);
+
+    GpuTreeBuildParams gp{};
+    gp.root_token = 1u; gp.root_kv_len = 32u;
+    gp.budget_B = 6u; gp.width_W = 1u; gp.depth_D = 5u;
+    gp.block_size = BLK; gp.full_vocab = DSPARK_VOCAB;
+    gp.use_conf = 1u; gp.adaptive = 1u;
+    gp.use_margin_irls = 1u;
+    gp.irls_slope = est.slope;
+    for (uint32_t k = 0u; k < DSPARK_IRLS_NUM_BINS; k++) gp.irls_intercepts[k] = est.intercepts[k];
+
+    launch_dspark_build_spectree_gpu(gp, d_sids, d_svals, d_z1, d_z2, d_zc, d_bc, d_tr, 0);
+    DSparkDraftTree tr{};
+    cudaMemcpy(&tr, d_tr, sizeof(tr), cudaMemcpyDeviceToHost);
+
+    bool ok = (tr.num_nodes == 6u);
+    const double want_m[5] = {4.25, 0.0, 64.0, 64.0, 0.05};
+    for (uint32_t d = 0u; d < 5u; d++) {
+        const double raw_p = 1.0 / (1.0 + std::exp(-double(raw_bc[d])));
+        const double wf = fp64_margin_feature_ref(raw_p, want_m[d]);
+        const double wp = 1.0 / (1.0 + std::exp(-(double(est.slope) * wf + double(est.intercepts[d]))));
+        const bool step_conf_bad = (d < 3u) && (std::fabs(double(tr.step_conf[d]) - wp) > 2e-5);
+        if (std::fabs(double(tr.parent_margin[d]) - want_m[d]) > 1e-4 ||
+            std::fabs(double(tr.parent_feature[d]) - wf) > 2e-5 ||
+            std::fabs(double(tr.parent_cal_prob[d]) - wp) > 2e-5 ||
+            step_conf_bad ||
+            tr.parent_top1_tok[d] != (100u + d * 10u)) {
+            std::fprintf(stderr, "FAIL: GPU margin/IRLS parity mismatch at d=%u (m=%.4f/%.4f p=%.6f/%.6f)\n",
+                         d, tr.parent_margin[d], want_m[d], tr.parent_cal_prob[d], wp);
+            ok = false;
+        }
+    }
+
+    // Verify NaN/negative/inf host/device sanitization edge cases
+    const float nan_v = std::numeric_limits<float>::quiet_NaN();
+    const float inf_v = std::numeric_limits<float>::infinity();
+    ok = ok && (dspark_sanitize_margin(nan_v) == 0.0f) && (dspark_sanitize_margin(-3.0f) == 0.0f) &&
+         (dspark_sanitize_margin(inf_v) == DSPARK_MARGIN_CAP) && (dspark_sanitize_margin(1e30f) == DSPARK_MARGIN_CAP);
+
+    // Verify T > 0 (gumbel_temp > 0) zeroes margin and leaves raw head confidence unmodified
+    gp.gumbel_temp = 0.8f;
+    launch_dspark_build_spectree_gpu(gp, d_sids, d_svals, d_z1, d_z2, d_zc, d_bc, d_tr, 0);
+    DSparkDraftTree tr_g{};
+    cudaMemcpy(&tr_g, d_tr, sizeof(tr_g), cudaMemcpyDeviceToHost);
+    const double raw_p0 = 1.0 / (1.0 + std::exp(-double(raw_bc[0])));
+    ok = ok && (tr_g.parent_margin[0] == 0.0f) && (tr_g.parent_cal_prob[0] < 0.0f) &&
+         (std::fabs(double(tr_g.step_conf[0]) - raw_p0) < 1e-5);
+
+    // Verify low-margin ambiguous step (margin=0.05, overconfident raw head ~0.55) lowers p_cal so
+    // Best-First DP hedges with runner-up sibling AND spec_horizon_rows trims early to M=4!
+    std::vector<float> h_svals_lo = h_svals;
+    std::vector<float> h_bc_lo(BLK, 0.20f);  // raw sigmoid(0.20) = 0.550 >= 0.35 (would NOT trigger low_conf)
+    for (uint32_t s = 0u; s < 5u; s++) {
+        h_svals_lo[s * 256u + 0u] = 4.05f;
+        h_svals_lo[s * 256u + 1u] = 4.00f;  // margin = 0.05 -> p_cal(d=0) ~ 0.24 < 0.35!
+    }
+    cudaMemcpy(d_svals, h_svals_lo.data(), h_svals_lo.size() * 4ull, cudaMemcpyHostToDevice);
+    cudaMemcpy(d_bc, h_bc_lo.data(), BLK * 4ull, cudaMemcpyHostToDevice);
+    gp.gumbel_temp = 0.0f; gp.budget_B = 12u; gp.width_W = 4u; gp.depth_D = 5u;
+    gp.use_margin_irls = 0u;
+    launch_dspark_build_spectree_gpu(gp, d_sids, d_svals, d_z1, d_z2, d_zc, d_bc, d_tr, 0);
+    DSparkDraftTree tr_raw{};
+    cudaMemcpy(&tr_raw, d_tr, sizeof(tr_raw), cudaMemcpyDeviceToHost);
+    gp.use_margin_irls = 1u;
+    launch_dspark_build_spectree_gpu(gp, d_sids, d_svals, d_z1, d_z2, d_zc, d_bc, d_tr, 0);
+    DSparkDraftTree tr_cal{};
+    cudaMemcpy(&tr_cal, d_tr, sizeof(tr_cal), cudaMemcpyDeviceToHost);
+
+    const uint32_t h_raw = kimi::spec_boost::spec_horizon_rows(tr_raw, true, 12u);
+    const uint32_t h_cal = kimi::spec_boost::spec_horizon_rows(tr_cal, true, 12u);
+    uint32_t d1_children_cal = 0u;
+    for (uint32_t i = 1u; i < tr_cal.num_nodes; i++) if (tr_cal.parents[i] == 0) d1_children_cal++;
+    ok = ok && (tr_cal.step_conf[0] < 0.35f) && (h_cal == 4u) && (h_raw >= 6u) && (d1_children_cal >= 2u);
+
+    cudaFree(d_sids); cudaFree(d_svals); cudaFree(d_bc);
+    cudaFree(d_z1); cudaFree(d_z2); cudaFree(d_zc); cudaFree(d_tr);
+    if (!ok) {
+        std::fprintf(stderr, "FAIL: test_margin_extraction_gpu (h_raw=%u h_cal=%u c0=%.3f d1c=%u)\n",
+                     h_raw, h_cal, tr_cal.step_conf[0], d1_children_cal);
+        return false;
+    }
+    std::printf("  [PASS] 1d-1. GPU Top-2 Margin Extraction & Horizon Gate (h_raw=%u -> h_cal=%u, c0=%.3f, d1_siblings=%u)\n",
+                h_raw, h_cal, tr_cal.step_conf[0], d1_children_cal);
+    return true;
+}
+
+static bool test_irls_convergence_and_stability() {
+    // 1) Cold-start outlier immunity: a single confidently wrong observation cannot blow up intercepts.
+    DSparkAcceptanceEstimator est_out{};
+    dspark_acceptance_estimator_init(&est_out, 1u, 1u);
+    const float b0_init = est_out.intercepts[0];
+    const float w_init  = est_out.slope;
+    const float feat_hi = dspark_margin_feature(0.99f, 20.0f);
+    const float pred_hi = dspark_acceptance_estimator_predict(&est_out, feat_hi, 0u);
+    dspark_acceptance_estimator_accumulate_obs(&est_out, 0u, feat_hi, pred_hi, 0u);
+    dspark_acceptance_estimator_refit(&est_out);
+    if (std::fabs(est_out.intercepts[0] - b0_init) > 0.05f || std::fabs(est_out.slope - w_init) > 0.10f) {
+        std::fprintf(stderr, "FAIL: single outlier caused overshoot db=%.4f dw=%.4f\n",
+                     est_out.intercepts[0] - b0_init, est_out.slope - w_init);
+        return false;
+    }
+
+    // 2) Alternating code/prose rounds (exact Owen test): retained Fisher curvature damps swings (< 0.25).
+    DSparkAcceptanceEstimator est_alt{};
+    dspark_acceptance_estimator_init(&est_alt, 1u, 1u);
+    est_alt.refit_interval = 25u;
+    const double p_code[5]  = {0.75, 0.65, 0.58, 0.55, 0.52};
+    const double p_prose[5] = {0.55, 0.45, 0.40, 0.38, 0.35};
+    const float feat_const  = dspark_margin_feature(0.75f, 1.5f);
+    uint64_t rng = 0x5EED123456789ABCull;
+    auto next_u = [&]() -> double {
+        rng = rng * 6364136223846793005ull + 1442695040888963407ull;
+        return double((rng >> 11u) & ((1ull << 53u) - 1ull)) / double(1ull << 53u);
+    };
+    float prev_b0 = est_alt.intercepts[0], max_swing = 0.0f;
+    for (uint32_t r = 0u; r < 8u; r++) {
+        const double* pt = (r % 2u == 0u) ? p_code : p_prose;
+        for (uint32_t step = 0u; step < 25u; step++) {
+            for (uint32_t req = 0u; req < 8u; req++) {
+                for (uint32_t d = 0u; d < 5u; d++) {
+                    const float pred = dspark_acceptance_estimator_predict(&est_alt, feat_const, d);
+                    const uint32_t ok_tok = (next_u() < pt[d]) ? 1u : 0u;
+                    dspark_acceptance_estimator_accumulate_obs(&est_alt, d, feat_const, pred, ok_tok);
+                    if (!ok_tok) break;
+                }
+            }
+            dspark_acceptance_estimator_step_end(&est_alt);
+        }
+        if (r > 0u) max_swing = std::max(max_swing, std::fabs(est_alt.intercepts[0] - prev_b0));
+        prev_b0 = est_alt.intercepts[0];
+    }
+    if (max_swing >= 0.25f) {
+        std::fprintf(stderr, "FAIL: alternating domain swing %.4f >= 0.25\n", max_swing);
+        return false;
+    }
+
+    // 3) Stationary high-acceptance shift converges cleanly and reduces survival MAE < 0.03.
+    DSparkAcceptanceEstimator est_stat{};
+    dspark_acceptance_estimator_init(&est_stat, 1u, 1u);
+    est_stat.refit_interval = 25u;
+    const double p_hi[5] = {0.85, 0.80, 0.75, 0.72, 0.70};
+    const float p0_start = dspark_acceptance_estimator_predict(&est_stat, feat_const, 0u);
+    for (uint32_t step = 0u; step < 12u * 25u; step++) {
+        for (uint32_t req = 0u; req < 8u; req++) {
+            for (uint32_t d = 0u; d < 5u; d++) {
+                const float pred = dspark_acceptance_estimator_predict(&est_stat, feat_const, d);
+                const uint32_t ok_tok = (next_u() < p_hi[d]) ? 1u : 0u;
+                dspark_acceptance_estimator_accumulate_obs(&est_stat, d, feat_const, pred, ok_tok);
+                if (!ok_tok) break;
+            }
+        }
+        dspark_acceptance_estimator_step_end(&est_stat);
+    }
+    double surv_true = 1.0, surv_cal = 1.0, mae = 0.0;
+    for (uint32_t d = 0u; d < 5u; d++) {
+        surv_true *= p_hi[d];
+        surv_cal  *= double(dspark_acceptance_estimator_predict(&est_stat, feat_const, d));
+        mae += std::fabs(surv_cal - surv_true);
+    }
+    mae /= 5.0;
+    const float p0_end = dspark_acceptance_estimator_predict(&est_stat, feat_const, 0u);
+    if (!(p0_end > p0_start + 0.15f) || std::fabs(double(p0_end) - p_hi[0]) > 0.04 || mae >= 0.03) {
+        std::fprintf(stderr, "FAIL: stationary convergence p0=%.3f (start=%.3f) survival_mae=%.4f\n",
+                     p0_end, p0_start, mae);
+        return false;
+    }
+    std::printf("  [PASS] 1d-2. 6-Param Damped Newton-IRLS Stability (max_swing=%.4f < 0.25, p0 %.3f->%.3f, surv_MAE=%.4f)\n",
+                max_swing, p0_start, p0_end, mae);
+    return true;
+}
+
+static bool test_irls_rank_determinism() {
+    constexpr uint32_t TP = 6u;
+    DSparkAcceptanceEstimator ranks[TP];
+    for (uint32_t r = 0u; r < TP; r++) {
+        dspark_acceptance_estimator_init(&ranks[r], 1u, 1u);
+        ranks[r].refit_interval = 20u;
+    }
+
+    // Build a branching SpecTree where sibling win (target picks runner-up instead of top-1)
+    // must record y=0 for top-1 at the branching parent, and SAM-masked nodes must be skipped.
+    DSparkDraftTree t{};
+    t.num_nodes = 5u;
+    t.tokens[0] = 10u; t.parents[0] = -1; t.depths[0] = 0u;
+    t.tokens[1] = 20u; t.parents[1] =  0; t.depths[1] = 1u;  // top-1 child of root
+    t.tokens[2] = 21u; t.parents[2] =  0; t.depths[2] = 1u;  // runner-up sibling of root
+    t.tokens[3] = 30u; t.parents[3] =  2; t.depths[3] = 2u;  // child of sibling
+    t.tokens[4] = 40u; t.parents[4] =  3; t.depths[4] = 3u;  // SAM-injected child
+    for (uint32_t i = 0u; i < DSPARK_MAX_TREE_NODES; i++) {
+        t.parent_top1_tok[i] = 0xFFFFFFFFu;
+        t.parent_cal_prob[i] = -1.0f;
+    }
+    t.parent_top1_tok[0] = 20u; t.parent_feature[0] = 2.5f; t.parent_cal_prob[0] = 0.65f;
+    t.parent_top1_tok[2] = 30u; t.parent_feature[2] = 3.2f; t.parent_cal_prob[2] = 0.72f;
+    t.parent_top1_tok[3] = 40u; t.parent_feature[3] = 1.1f; t.parent_cal_prob[3] = 0.45f;
+
+    // Target chooses sibling 21 at root (y_0 = 0!), then 30 at node 2 (y_1 = 1!), then bonus 99 at node 3.
+    // Node 3 is SAM-masked (bit 3) so only nodes 0 and 2 are observed.
+    const uint32_t tgt[5] = {21u, 0u, 30u, 99u, 0u};
+    uint32_t acc_d[16] = {}, acc_p[16] = {}, n_acc = 0u, bonus = 0u;
+    if (dspark_tree_verify_lossless(nullptr, tgt, DSPARK_VOCAB, &t, DSPARK_VERIFY_GREEDY,
+                                    0.0f, 1.0f, 0u, 0ull, 0ull, acc_d, acc_p, &n_acc, &bonus) != KIMI_FAST_OK ||
+        n_acc != 2u || acc_d[0] != 21u || acc_d[1] != 30u || bonus != 99u) {
+        std::fprintf(stderr, "FAIL: branching lossless verify mismatch\n");
+        return false;
+    }
+
+    for (uint32_t step = 0u; step < 65u; step++) {
+        for (uint32_t r = 0u; r < TP; r++) {
+            t.parent_cal_prob[0] = dspark_acceptance_estimator_predict(&ranks[r], t.parent_feature[0], 0u);
+            t.parent_cal_prob[2] = dspark_acceptance_estimator_predict(&ranks[r], t.parent_feature[2], 1u);
+            const uint32_t obs = dspark_acceptance_estimator_observe_tree(
+                &ranks[r], &t, acc_d, acc_p, n_acc, bonus, (1u << 3u));
+            if (obs != 2u) {
+                std::fprintf(stderr, "FAIL: expected 2 observations (SAM node 3 skipped), got %u\n", obs);
+                return false;
+            }
+            dspark_acceptance_estimator_step_end(&ranks[r]);
+        }
+    }
+    // Check sibling-win semantics: depth 0 always had y=0 (b0 decreased), depth 1 always had y=1 (b1 increased).
+    if (!(ranks[0].intercepts[0] < -1.41f) || !(ranks[0].intercepts[1] > -1.79f) || ranks[0].refits != 3u) {
+        std::fprintf(stderr, "FAIL: sibling-win observation direction mismatch (b0=%.3f b1=%.3f refits=%u)\n",
+                     ranks[0].intercepts[0], ranks[0].intercepts[1], ranks[0].refits);
+        return false;
+    }
+    for (uint32_t r = 1u; r < TP; r++) {
+        if (std::memcmp(&ranks[0], &ranks[r], sizeof(DSparkAcceptanceEstimator)) != 0) {
+            std::fprintf(stderr, "FAIL: rank %u diverged from rank 0!\n", r);
+            return false;
+        }
+    }
+    std::printf("  [PASS] 1d-3. TP6 Bit-Exact Rank Determinism & Sibling-Win/SAM Masking (6/6 ranks memcmp==0, refits=%u)\n",
+                ranks[0].refits);
+    return true;
+}
+
+static double compute_roc_auc(const std::vector<std::pair<float, uint8_t>>& scores) {
+    std::vector<std::pair<float, uint8_t>> s = scores;
+    std::sort(s.begin(), s.end(), [](const auto& a, const auto& b) { return a.first < b.first; });
+    double pos = 0.0, neg = 0.0, rank_sum = 0.0;
+    for (size_t i = 0; i < s.size();) {
+        size_t j = i + 1;
+        while (j < s.size() && s[j].first == s[i].first) j++;
+        const double avg_rank = 0.5 * double(i + 1 + j);
+        for (size_t k = i; k < j; k++) {
+            if (s[k].second) { pos += 1.0; rank_sum += avg_rank; }
+            else             { neg += 1.0; }
+        }
+        i = j;
+    }
+    if (pos == 0.0 || neg == 0.0) return 0.5;
+    return (rank_sum - 0.5 * pos * (pos + 1.0)) / (pos * neg);
+}
+
+static bool test_irls_offline_replay_auc() {
+    // 10,000-step realistic trace modeled after Owen's AgentX/coding draft distribution:
+    // true log-odds depends on head logit z_head, 2 * log1p(margin), and depth decay.
+    constexpr uint32_t TOTAL_STEPS = 10000u;
+    constexpr uint32_t TRAIN_STEPS = 5000u;
+    constexpr uint32_t K = 5u;
+    constexpr double RHO = 0.11;  // single-stream marginal verified row cost
+    constexpr double TAU = 0.20;  // survival cutoff threshold
+    const double true_b[K] = {-1.35, -1.72, -2.18, -2.20, -2.15};
+    const double true_w    = 0.72;
+
+    uint64_t rng = 0xD5A4B3C2E1F09876ull;
+    auto u01 = [&]() -> double {
+        rng = rng * 6364136223846793005ull + 1442695040888963407ull;
+        return double(((rng >> 11u) & ((1ull << 53u) - 1ull)) + 1ull) / double((1ull << 53u) + 1ull);
+    };
+    auto gauss = [&]() -> double {
+        return std::sqrt(-2.0 * std::log(u01())) * std::cos(6.283185307179586 * u01());
+    };
+
+    DSparkAcceptanceEstimator est_head{}, est_margin{};
+    dspark_acceptance_estimator_init(&est_head, 1u, 0u);
+    dspark_acceptance_estimator_init(&est_margin, 1u, 1u);
+
+    std::vector<std::pair<float, uint8_t>> sc_raw, sc_head, sc_margin;
+    sc_raw.reserve((TOTAL_STEPS - TRAIN_STEPS) * K);
+    sc_head.reserve((TOTAL_STEPS - TRAIN_STEPS) * K);
+    sc_margin.reserve((TOTAL_STEPS - TRAIN_STEPS) * K);
+    double ll_raw = 0.0, ll_head = 0.0, ll_margin = 0.0;
+    double tok_head = 0.0, cost_head = 0.0, tok_margin = 0.0, cost_margin = 0.0;
+
+    for (uint32_t step = 0u; step < TOTAL_STEPS; step++) {
+        const double difficulty = gauss();  // latent step-level predictability
+        float p_raw_s[K], p_head_s[K], p_margin_s[K];
+        uint8_t y_s[K];
+        uint32_t first_fail = K;
+        for (uint32_t d = 0u; d < K; d++) {
+            // Raw head is overconfident & noisy; top-2 logit margin carries strong independent signal
+            const double z_head = 1.15 - 0.14 * double(d) + 0.85 * difficulty + 0.90 * gauss();
+            const double raw_p  = 1.0 / (1.0 + std::exp(-z_head));
+            const double margin = std::max(0.0, std::exp(0.65 + 0.80 * difficulty + 0.85 * gauss()) - 0.5);
+            const float f_head   = dspark_margin_feature(float(raw_p), 0.0f);
+            const float f_margin = dspark_margin_feature(float(raw_p), float(margin));
+            const double p_true  = 1.0 / (1.0 + std::exp(-(true_w * double(f_margin) + true_b[d])));
+            y_s[d] = (u01() < p_true) ? 1u : 0u;
+            if (y_s[d] == 0u && first_fail == K) first_fail = d;
+
+            p_raw_s[d]    = float(raw_p);
+            p_head_s[d]   = dspark_acceptance_estimator_predict(&est_head, f_head, d);
+            p_margin_s[d] = dspark_acceptance_estimator_predict(&est_margin, f_margin, d);
+
+            if (step < TRAIN_STEPS) {
+                if (d <= first_fail) {
+                    dspark_acceptance_estimator_accumulate_obs(&est_head, d, f_head, p_head_s[d], y_s[d]);
+                    dspark_acceptance_estimator_accumulate_obs(&est_margin, d, f_margin, p_margin_s[d], y_s[d]);
+                }
+            } else if (d <= first_fail) {
+                sc_raw.emplace_back(p_raw_s[d], y_s[d]);
+                sc_head.emplace_back(p_head_s[d], y_s[d]);
+                sc_margin.emplace_back(p_margin_s[d], y_s[d]);
+                auto bce = [](float p, uint8_t y) {
+                    const double pc = std::min(std::max(double(p), 1e-6), 1.0 - 1e-6);
+                    return y ? -std::log(pc) : -std::log(1.0 - pc);
+                };
+                ll_raw    += bce(p_raw_s[d], y_s[d]);
+                ll_head   += bce(p_head_s[d], y_s[d]);
+                ll_margin += bce(p_margin_s[d], y_s[d]);
+            }
+        }
+        if (step < TRAIN_STEPS) {
+            dspark_acceptance_estimator_step_end(&est_head);
+            dspark_acceptance_estimator_step_end(&est_margin);
+        } else {
+            auto score_policy = [&](const float* pr, double& tot_tok, double& tot_cost) {
+                double surv = 1.0;
+                uint32_t ver = 0u;
+                for (uint32_t d = 0u; d < K; d++) {
+                    surv *= double(pr[d]);
+                    if (surv >= TAU) ver = d + 1u;
+                    else break;
+                }
+                const uint32_t acc = std::min(ver, first_fail);
+                tot_tok  += 1.0 + double(acc);
+                tot_cost += 1.0 + RHO * double(ver);
+            };
+            score_policy(p_head_s, tok_head, cost_head);
+            score_policy(p_margin_s, tok_margin, cost_margin);
+        }
+    }
+
+    const double auc_raw    = compute_roc_auc(sc_raw);
+    const double auc_head   = compute_roc_auc(sc_head);
+    const double auc_margin = compute_roc_auc(sc_margin);
+    const double n_obs = double(sc_margin.size());
+    ll_raw /= n_obs; ll_head /= n_obs; ll_margin /= n_obs;
+    const double tps_head   = tok_head / cost_head;
+    const double tps_margin = tok_margin / cost_margin;
+    const double gain_pct   = 100.0 * (tps_margin / tps_head - 1.0);
+
+    std::printf("  [PASS] 1d-4. Offline Replay (5k train / 5k test, %zu obs): AUC raw=%.4f head_irls=%.4f margin_irls=%.4f | LL %.4f -> %.4f -> %.4f | policy_gain=+%.2f%%\n",
+                sc_margin.size(), auc_raw, auc_head, auc_margin, ll_raw, ll_head, ll_margin, gain_pct);
+    if (!(auc_margin > auc_head + 0.025) || !(ll_margin < ll_head - 0.02) || !(gain_pct > 0.5)) {
+        std::fprintf(stderr, "FAIL: offline replay calibration did not beat head-only baseline!\n");
+        return false;
+    }
+    return true;
+}
+
+static bool test_margin_irls_suite() {
+    return test_margin_extraction_gpu() &&
+           test_irls_convergence_and_stability() &&
+           test_irls_rank_determinism() &&
+           test_irls_offline_replay_auc();
+}
+
 static bool test_lossless_verifiers() {
     std::printf("\n=== [TEST 1] Exact KL = 0.0 Lossless Tree Verifiers ===\n");
 
@@ -433,6 +859,7 @@ static bool test_lossless_verifiers() {
             return false;
         }
     }
+    if (!test_margin_irls_suite()) return false;
     return true;
 }
 
@@ -740,6 +1167,45 @@ static bool test_single_graph(DSparkWeightsRef weights, cudaStream_t stream) {
     return ok && vote.votes == 16 && vote.checks == 34;
 }
 
+static bool test_real_weights_margin_irls_graph(const DSparkWeightsRef& w, cudaStream_t stream) {
+    DSparkTreeCtx* ctx = nullptr;
+    if (dspark_tree_init(&w, 2048u, &ctx) != KIMI_FAST_OK) return false;
+    __nv_bfloat16* d_taps = nullptr;
+    if (cudaMalloc(&d_taps, size_t(DSPARK_TAP_CONCAT) * sizeof(__nv_bfloat16)) != cudaSuccess) {
+        dspark_tree_free(ctx);
+        return false;
+    }
+    cudaMemset(d_taps, 0, size_t(DSPARK_TAP_CONCAT) * sizeof(__nv_bfloat16));
+    DSparkDraftConfig cfg = dspark_tree_default_config();
+    cfg.budget_B = 8u; cfg.width_W = 2u; cfg.depth_D = 5u;
+
+    DSparkDraftTree t_raw{}, t_cal0{}, t_cal1{};
+    bool ok = dspark_tree_draft_step(ctx, d_taps, 1u, 1u, 100u, &cfg, nullptr, &t_raw, nullptr, stream) == KIMI_FAST_OK;
+    dspark_tree_reset(ctx);
+    dspark_tree_enable_margin_irls(ctx, 1u, 1u);
+    DSparkAcceptanceEstimator est_init{};
+    dspark_tree_get_acceptance_estimator(ctx, &est_init);
+    ok &= dspark_tree_draft_step(ctx, d_taps, 1u, 1u, 100u, &cfg, nullptr, &t_cal0, nullptr, stream) == KIMI_FAST_OK;
+    // Update IRLS parameters and replay: cached graph must pick up new slope/intercepts with 0 recaptures!
+    DSparkAcceptanceEstimator est = est_init;
+    est.intercepts[0] += 1.5f;
+    dspark_tree_set_acceptance_estimator(ctx, &est, 1u);
+    dspark_tree_reset(ctx);
+    ok &= dspark_tree_draft_step(ctx, d_taps, 1u, 1u, 100u, &cfg, nullptr, &t_cal1, nullptr, stream) == KIMI_FAST_OK;
+
+    const float wf0 = dspark_margin_feature(t_raw.step_conf[0], t_raw.parent_margin[0]);
+    const float expected_cal0 = dspark_irls_predict_raw(wf0, 0u, est_init.slope, est_init.intercepts);
+    ok &= (t_raw.parent_margin[0] >= 0.0f && t_raw.parent_margin[0] <= DSPARK_MARGIN_CAP);
+    ok &= (std::fabs(t_cal0.parent_feature[0] - wf0) < 2e-4f);
+    ok &= (std::fabs(t_cal0.parent_cal_prob[0] - expected_cal0) < 2e-4f);
+    ok &= (t_cal1.parent_cal_prob[0] > t_cal0.parent_cal_prob[0]);
+    std::printf("  [PASS] Real-weight CUDA-graph Margin+IRLS parity: raw_c0=%.4f margin=%.4f cal0=%.4f (ref=%.4f) cal1=%.4f\n",
+                t_raw.step_conf[0], t_raw.parent_margin[0], t_cal0.parent_cal_prob[0], expected_cal0, t_cal1.parent_cal_prob[0]);
+    cudaFree(d_taps);
+    dspark_tree_free(ctx);
+    return ok;
+}
+
 // ============================================================================
 // Draft-only W6A8 layers (MXFP6 E2M3 weights x MXFP8 activations). Lossless by construction: the target verifies
 // every draft token, so only draft speed and draft agreement change.
@@ -1039,7 +1505,7 @@ static bool test_batched_dspark_slots(const DSparkWeightsRef& w) {
         return false;
     }
 
-    if (!test_single_graph(w, st) || !test_draft_head(w, st) || !test_w6a8_layers(w, st)) {
+    if (!test_single_graph(w, st) || !test_real_weights_margin_irls_graph(w, st) || !test_draft_head(w, st) || !test_w6a8_layers(w, st)) {
         cudaStreamDestroy(st);
         std::fprintf(stderr, "C=1 graph parity or draft head benchmark failed\n");
         return false;

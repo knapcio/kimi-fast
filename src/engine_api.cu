@@ -1344,6 +1344,9 @@ struct EngineInit {
                 delete eng;
                 return init_status;
             }
+            if (eng->dspark.conf_w != nullptr) {
+                dspark_tree_enable_margin_irls(eng->dspark_ctx, 1u, 1u);
+            }
             eng->dspark_cfg = dspark_tree_default_config();
             eng->dspark_cfg.budget_B    = spec_B;
             eng->dspark_cfg.width_W     = spec_W;
@@ -1576,6 +1579,10 @@ uint32_t recycle_prev_draft_tree(const DSparkDraftTree& prev, DSparkDraftTree& c
             cur.ancestor_mask[idx] = cur.ancestor_mask[cur_parent] | (1u << idx);
             cur.draft_prob[idx]    = std::max(0.05f, prev.draft_prob[best_c] * 0.85f);
             cur.path_prob[idx]     = cur.path_prob[cur_parent] * cur.draft_prob[idx];
+            cur.parent_top1_tok[idx] = 0xFFFFFFFFu;
+            cur.parent_margin[idx]   = 0.0f;
+            cur.parent_feature[idx]  = 0.0f;
+            cur.parent_cal_prob[idx] = -1.0f;
             cur_parent = idx;
             added++;
         }
@@ -1814,14 +1821,21 @@ static inline bool trim_draft_tree(DSparkDraftTree& t, uint32_t max_nodes) {
 
 // Restricts SAM stats to SAM nodes that survived trimming, i.e. the ones that are actually
 // verified. A final node is DSpark-origin if its root path exists in the pre-fuse tree.
-static void clamp_sam_stats_to_tree(const DSparkDraftTree& pre_fuse, const DSparkDraftTree& t,
+// Also remaps DSpark parent margin/IRLS metadata after any SAM node reordering.
+static void clamp_sam_stats_to_tree(const DSparkDraftTree& pre_fuse, DSparkDraftTree& t,
                                     SamFuseStats& stats) {
     if (stats.sam_nodes_added == 0u && stats.stitched_nodes == 0u) return;
     int32_t to_pre[DSPARK_MAX_TREE_NODES];
     const uint32_t n = std::min<uint32_t>(t.num_nodes, DSPARK_MAX_TREE_NODES);
     const uint32_t pn = std::min<uint32_t>(pre_fuse.num_nodes, DSPARK_MAX_TREE_NODES);
     uint32_t kept = 0u;
-    if (n > 0u) to_pre[0] = 0;
+    if (n > 0u) {
+        to_pre[0] = 0;
+        t.parent_top1_tok[0] = pre_fuse.parent_top1_tok[0];
+        t.parent_margin[0]   = pre_fuse.parent_margin[0];
+        t.parent_feature[0]  = pre_fuse.parent_feature[0];
+        t.parent_cal_prob[0] = pre_fuse.parent_cal_prob[0];
+    }
     for (uint32_t k = 1u; k < n; k++) {
         const int32_t p = t.parents[k];
         const int32_t pp = (p >= 0 && uint32_t(p) < k) ? to_pre[p] : -1;
@@ -1829,7 +1843,19 @@ static void clamp_sam_stats_to_tree(const DSparkDraftTree& pre_fuse, const DSpar
         for (uint32_t c = 1u; pp >= 0 && c < pn; c++) {
             if (pre_fuse.parents[c] == pp && pre_fuse.tokens[c] == t.tokens[k]) { to_pre[k] = int32_t(c); break; }
         }
-        kept += (to_pre[k] < 0) ? 1u : 0u;
+        if (to_pre[k] >= 0) {
+            const uint32_t o = uint32_t(to_pre[k]);
+            t.parent_top1_tok[k] = pre_fuse.parent_top1_tok[o];
+            t.parent_margin[k]   = pre_fuse.parent_margin[o];
+            t.parent_feature[k]  = pre_fuse.parent_feature[o];
+            t.parent_cal_prob[k] = pre_fuse.parent_cal_prob[o];
+        } else {
+            t.parent_top1_tok[k] = 0xFFFFFFFFu;
+            t.parent_margin[k]   = 0.0f;
+            t.parent_feature[k]  = 0.0f;
+            t.parent_cal_prob[k] = -1.0f;
+            kept++;
+        }
     }
     stats.sam_nodes_added = std::min(stats.sam_nodes_added, kept);
     stats.stitched_nodes  = std::min(stats.stitched_nodes, kept - stats.sam_nodes_added);
@@ -2073,6 +2099,10 @@ static void c1_note_spec_commit(kimi::KimiEngine* eng, const KimiStepState* host
         sam_grace_observe_path(eng->sam_ctx, sam_mask, draft_tree.num_nodes, acc_path, n_draft);
     }
     if (!sam_bypassed && eng->dspark_ctx && total_out > 0u && total_out <= KIMI_MAX_DECODE_M) {
+        if (dspark_tree_observe_verify(eng->dspark_ctx, &draft_tree, acc_draft, acc_path,
+                                       n_draft, bonus, sam_stats.sam_node_mask) > 0u) {
+            dspark_tree_step_irls(eng->dspark_ctx);
+        }
         uint32_t ttt_toks[KIMI_MAX_DECODE_M];
         for (uint32_t i = 0; i < n_draft && i < KIMI_MAX_DECODE_M; i++) ttt_toks[i] = acc_draft[i];
         if (n_draft < KIMI_MAX_DECODE_M) ttt_toks[n_draft] = bonus;
