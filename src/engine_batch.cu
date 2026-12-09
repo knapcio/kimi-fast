@@ -33,12 +33,13 @@ static_assert(kRawUuOverlapProbe == 0 || kRawUuOverlapProbe == 1, "KIMI_UU_OVERL
 #if KIMI_UU_OVERLAP_PROBE
 #include "uu_overlap_probe.h"
 #endif
-// Compile-time A/B of the C1 sharded-pass collective fusions: make EXTRA_CXXFLAGS=-DKIMI_C1_FUSION_LEGACY=1 restores
-// the separate add-residual launch after the c_attn / dense c_ms all-reduces and the unfused routed c_ms chain
-// (top-16 reduce, all-reduce, routed norm/quant). Both builds issue the same collectives with the same bytes and
-// produce the same bits, so they may share a cluster.
+// Compile-time A/B of the C1 sharded-pass collective fusions. The default (1) keeps the separate add-residual launch
+// after the c_attn / dense c_ms all-reduces and the unfused routed c_ms chain (top-16 reduce, all-reduce, routed
+// norm/quant); make EXTRA_CXXFLAGS=-DKIMI_C1_FUSION_LEGACY=0 selects the fused forms (278 fewer launches per step).
+// Measured on six ranks at 2.3K-64K context the fused forms are 1.1-1.6 ms per step slower, so they are off. Both
+// builds issue the same collectives with the same bytes and produce the same bits, so they may share a cluster.
 #ifndef KIMI_C1_FUSION_LEGACY
-#define KIMI_C1_FUSION_LEGACY 0
+#define KIMI_C1_FUSION_LEGACY 1
 #endif
 constexpr auto kRawC1FusionLegacy = (KIMI_C1_FUSION_LEGACY);
 using RawC1FusionLegacyType = std::remove_cv_t<decltype(kRawC1FusionLegacy)>;
