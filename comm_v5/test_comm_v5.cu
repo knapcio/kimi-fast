@@ -2922,6 +2922,54 @@ static void test_6rank_pf_wait_1cta_parity() {
 //          - 0-ULP bit-exact parity vs CPU 0..5 sum & vs full-row scatter/owner_reduce_only
 //          - Edge cases: M=3 (my_rows==0, nullptr), unaligned non-mult-4 slices, layout mismatch
 // ============================================================================
+static void test_10e_col_off_mismatch(cudaStream_t streams[6]) {
+    // 10e. Cross-rank layout mismatch fault detection (tested for 1CTA=0 & 1CTA=1)
+    for (int mode = 0; mode < 2; mode++) {
+        kimi_comm_v5_set_pf_wait_1cta(mode);
+        CommV5SimMesh* fm = nullptr;
+        CHECK_TRUE(kimi_comm_v5_sim_create(6, 512u * 1024u, 0, COMM_V5_DEFAULT_SINGLE_RAIL, &fm) == COMM_V5_OK,
+                   "10e sim_create failed");
+        const uint32_t M = 48u, H = 3584u, SLICE = 512u;
+        const uint32_t sentinel = 0xDEADBEEFu;
+        float *d_in[6], *d_out[6];
+        for (int r = 0; r < 6; r++) {
+            const uint32_t my_r = kimi_comm_v5_owner_row_count(r, M, 6);
+            CHECK_CUDA(cudaMalloc(&d_in[r],  size_t(M) * H * sizeof(float)));
+            CHECK_CUDA(cudaMalloc(&d_out[r], size_t(my_r) * H * sizeof(float)));
+            CHECK_CUDA(cudaMemset(d_in[r], 0, size_t(M) * H * sizeof(float)));
+            std::vector<uint32_t> can(size_t(my_r) * H, sentinel);
+            CHECK_CUDA(cudaMemcpy(d_out[r], can.data(), can.size() * sizeof(uint32_t), cudaMemcpyHostToDevice));
+        }
+        CHECK_CUDA(cudaDeviceSynchronize());
+        for (int r = 0; r < 6; r++) {
+            CommV5DevMem m = kimi_comm_v5_sim_dev_mem(fm, r);
+            // Rank 1 runs col_off=512 on both send & reduce so it does not self-fault before
+            // its proxy delivers the mismatched layout_tag to peers 0,2,3,4,5.
+            const uint32_t rank_off = (r == 1) ? SLICE : 0u;
+            kimi_comm_v5_prefill_row_col_scatter_send_f32(&m, d_in[r], M, H, rank_off, SLICE, 0u, streams[r]);
+        }
+        for (int r = 0; r < 6; r++) {
+            CommV5DevMem m = kimi_comm_v5_sim_dev_mem(fm, r);
+            const uint32_t rank_off = (r == 1) ? SLICE : 0u;
+            kimi_comm_v5_prefill_row_col_owner_reduce_f32(&m, d_out[r], M, H, rank_off, SLICE, 0u, streams[r]);
+        }
+        for (int r = 0; r < 6; r++) CHECK_CUDA(cudaStreamSynchronize(streams[r]));
+        for (int r = 0; r < 6; r++) {
+            CHECK_TRUE(kimi_comm_v5_sim_get_error(fm, r) == COMM_V5_ERR_INVALID_ARG,
+                       "10e cross-rank col_off mismatch must fail with COMM_V5_ERR_INVALID_ARG!");
+            const uint32_t my_r = kimi_comm_v5_owner_row_count(r, M, 6);
+            std::vector<uint32_t> got(size_t(my_r) * H, 0u);
+            CHECK_CUDA(cudaMemcpy(got.data(), d_out[r], got.size() * sizeof(uint32_t), cudaMemcpyDeviceToHost));
+            for (size_t i = 0; i < got.size(); i++) {
+                CHECK_TRUE(got[i] == sentinel, "10e output written despite layout mismatch!");
+            }
+            CHECK_CUDA(cudaFree(d_in[r])); CHECK_CUDA(cudaFree(d_out[r]));
+        }
+        kimi_comm_v5_sim_destroy(fm);
+    }
+    std::printf("  PASS: 10e Cross-rank layout mismatch fault detection (1CTA=0 & 1) — INVALID_ARG & 0xDEADBEEF intact!\n");
+}
+
 static void test_6rank_row_col_scatter_reduce() {
     std::printf("\n[Test 10] 6-Rank Row-Owner Column-Sliced FP32 Scatter & Reduce (7x512, M=4096, M=3, unaligned, mismatch)...\n");
     const int orig_1cta = kimi_comm_v5_get_pf_wait_1cta();
@@ -3205,48 +3253,7 @@ static void test_6rank_row_col_scatter_reduce() {
         std::printf("  PASS: 10d Scalar fallback (M=37, H=19, slices 5+7+7, +4B misaligned) — 0-byte diff, canaries intact!\n");
     }
 
-    // 10e. Cross-rank layout mismatch fault detection (tested for 1CTA=0 & 1CTA=1)
-    for (int mode = 0; mode < 2; mode++) {
-        kimi_comm_v5_set_pf_wait_1cta(mode);
-        CommV5SimMesh* fm = nullptr;
-        CHECK_TRUE(kimi_comm_v5_sim_create(6, 512u * 1024u, 0, COMM_V5_DEFAULT_SINGLE_RAIL, &fm) == COMM_V5_OK,
-                   "10e sim_create failed");
-        const uint32_t M = 48u, H = 3584u, SLICE = 512u;
-        const uint32_t sentinel = 0xDEADBEEFu;
-        float *d_in[6], *d_out[6];
-        for (int r = 0; r < 6; r++) {
-            const uint32_t my_r = kimi_comm_v5_owner_row_count(r, M, 6);
-            CHECK_CUDA(cudaMalloc(&d_in[r],  size_t(M) * H * sizeof(float)));
-            CHECK_CUDA(cudaMalloc(&d_out[r], size_t(my_r) * H * sizeof(float)));
-            CHECK_CUDA(cudaMemset(d_in[r], 0, size_t(M) * H * sizeof(float)));
-            std::vector<uint32_t> can(size_t(my_r) * H, sentinel);
-            CHECK_CUDA(cudaMemcpy(d_out[r], can.data(), can.size() * sizeof(uint32_t), cudaMemcpyHostToDevice));
-        }
-        for (int r = 0; r < 6; r++) {
-            CommV5DevMem m = kimi_comm_v5_sim_dev_mem(fm, r);
-            // Rank 1 sends col_off=512 while all other ranks send col_off=0!
-            const uint32_t send_off = (r == 1) ? SLICE : 0u;
-            kimi_comm_v5_prefill_row_col_scatter_send_f32(&m, d_in[r], M, H, send_off, SLICE, 0u, streams[r]);
-        }
-        for (int r = 0; r < 6; r++) {
-            CommV5DevMem m = kimi_comm_v5_sim_dev_mem(fm, r);
-            kimi_comm_v5_prefill_row_col_owner_reduce_f32(&m, d_out[r], M, H, 0u, SLICE, 0u, streams[r]);
-        }
-        for (int r = 0; r < 6; r++) CHECK_CUDA(cudaStreamSynchronize(streams[r]));
-        for (int r = 0; r < 6; r++) {
-            CHECK_TRUE(kimi_comm_v5_sim_get_error(fm, r) == COMM_V5_ERR_INVALID_ARG,
-                       "10e cross-rank col_off mismatch must fail with COMM_V5_ERR_INVALID_ARG!");
-            const uint32_t my_r = kimi_comm_v5_owner_row_count(r, M, 6);
-            std::vector<uint32_t> got(size_t(my_r) * H, 0u);
-            CHECK_CUDA(cudaMemcpy(got.data(), d_out[r], got.size() * sizeof(uint32_t), cudaMemcpyDeviceToHost));
-            for (size_t i = 0; i < got.size(); i++) {
-                CHECK_TRUE(got[i] == sentinel, "10e output written despite layout mismatch!");
-            }
-            CHECK_CUDA(cudaFree(d_in[r])); CHECK_CUDA(cudaFree(d_out[r]));
-        }
-        kimi_comm_v5_sim_destroy(fm);
-    }
-    std::printf("  PASS: 10e Cross-rank layout mismatch fault detection (1CTA=0 & 1) — INVALID_ARG & 0xDEADBEEF intact!\n");
+    test_10e_col_off_mismatch(streams);
 
     kimi_comm_v5_set_pf_wait_1cta(orig_1cta);
     kimi_comm_v5_sim_set_delay_us(mesh, 0);
