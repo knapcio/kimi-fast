@@ -1516,14 +1516,19 @@ struct EngineInit {
 
     // A C=1 wide copy runs only on an existing batch arena and otherwise falls back to narrow decode, whose MoE
     // arithmetic differs. Allocated lazily, the arena would exist only after an earlier concurrent request (or a
-    // sharded-KV C=1 one), so the same request could take either path. With copies possible it exists from boot.
+    // sharded-KV C=1 one), so the same request could take either path. It also must exist on every rank or on none:
+    // several step paths decide from the local arena state whether to join a status exchange, and a lazy allocation
+    // that failed on one rank (the step then failed everywhere) would leave it on the others only. So whenever the
+    // scheduler exists the arena is reserved here, once, and kept until shutdown; the lazy allocations in the step
+    // paths are then no-ops. The RAM plan already counts it (est_batch), and with the drafter and SAM bypass on (the
+    // default) it was reserved here before as well.
     // Runs after the startup digest: the allocation condition uses only digested values, and every rank with the
     // control channel votes (a rank with nothing to allocate votes success). StartupDigest spec_dyn_m bit 30 keeps
     // builds without this vote out of the cluster.
     // The vote is also the last one at startup, so it carries the remaining serving allocations: the public handle
     // (`host_ok`), a follower's command payload buffer and the engine session history.
     KimiFastStatus reserve_copy_arena(bool host_ok) {
-        const bool copies = eng->sched && eng->has_dspark_loaded() && eng->sam_enabled && eng->sam_bypass_enabled;
+        const bool reserve_arena = eng->sched != nullptr;
         try {
             if (host_ok && eng->cfg.rank != 0u && eng->has_ctrl) {
                 eng->follower_tok_buf.reserve(std::max<uint32_t>(eng->max_context_tokens, kFollowerPrefillMaxTokens));
@@ -1538,7 +1543,7 @@ struct EngineInit {
         } catch (const std::bad_alloc&) {
             host_ok = false;
         }
-        uint8_t ready = (host_ok && (!copies || eng->ensure_batch_arena_ready(false))) ? 1u : 0u;
+        uint8_t ready = (host_ok && (!reserve_arena || eng->ensure_batch_arena_ready(false))) ? 1u : 0u;
         uint8_t all_ready = ready;
         if (eng->has_ctrl && !kimi_comm_v5_ctrl_allreduce_and_bytes(eng->comm, &ready, &all_ready, 1u)) {
             delete eng;
@@ -4531,9 +4536,9 @@ bool borrow_prefill_arena(kimi::KimiEngine* eng, uint32_t pos) {
     return true;
 }
 
-// The batch arena exists from boot whenever copies are possible (reserve_copy_arena), so the borrow and the
-// narrow fallback are not taken in that configuration. Every rank still votes, so all ranks enter the same
-// collectives whichever way it goes.
+// The batch arena exists from boot whenever the scheduler does (reserve_copy_arena), so the borrow and the
+// narrow fallback are not taken in serving. Every rank still votes, so all ranks enter the same collectives
+// whichever way it goes.
 int32_t exec_isolated_copy(kimi::KimiEngine* eng, uint32_t sid, uint32_t pos, KimiBatchSeqResult* out) {
     KimiBatchSeqResult local{};
     KimiBatchSeqResult* res = out ? out : &local;

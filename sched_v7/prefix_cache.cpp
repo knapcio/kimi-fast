@@ -347,6 +347,28 @@ void detach_kda_ckpt(SchedEngine* eng, PrefixNode* u, bool thinned) {
     }
 }
 
+// Walks the blocks a registration is about to add, from the sequence's tip node. Returns whether the registration
+// can store a new checkpoint: false when its last block will not be registered (token or page list too short) or
+// already exists with a checkpoint, which the registration keeps. `fork_parent` gets the node the first new block
+// hangs under (0 when every block already exists).
+bool tip_takes_new_ckpt(const SchedEngine* eng, const SequenceState& seq, uint32_t completed_blocks,
+                        uint64_t* fork_parent) {
+    *fork_parent = 0ull;
+    uint64_t parent = seq.prefix_tip_node;
+    const PrefixNode* last = nullptr;
+    for (uint32_t b = seq.prefix_cached_blocks; b < completed_blocks; b++) {
+        if (b >= seq.kv_pages.size() || size_t(b + 1u) * SCHED_PAGE_TOKENS > seq.tokens.size()) return false;
+        last = find_exact_child(eng->prefix_cache, parent, seq.tokens.data() + size_t(b) * SCHED_PAGE_TOKENS,
+                                eng->cfg.model_precision_id);
+        if (!last) {
+            *fork_parent = parent;
+            return true;
+        }
+        parent = last->node_id;
+    }
+    return last && last->kda_ckpt_slot == SCHED_INVALID_SLOT;
+}
+
 }  // namespace
 
 bool prefix_cache_reclaim_interior_kda(
@@ -451,22 +473,13 @@ void prefix_cache_register_completed_blocks(
 
     bool allow_kda_ckpt = (max_prefix_kda > 0u);
     if (allow_kda_ckpt && !eng->kda_pool.in_prefix_cache[kda_slot_at_block_end]) {
-        if (count_prefix_kda() >= max_prefix_kda) {
-            // The node the first new block hangs under: if it already has a child, this registration makes it a
-            // fork, so the reclaim below must already treat it as one.
-            uint64_t fork_parent = 0ull;
-            uint64_t parent = seq.prefix_tip_node;
-            for (uint32_t b = seq.prefix_cached_blocks; b < completed_blocks; b++) {
-                if (b >= seq.kv_pages.size() || size_t(b + 1u) * SCHED_PAGE_TOKENS > seq.tokens.size()) break;
-                const PrefixNode* next = find_exact_child(eng->prefix_cache, parent,
-                                                          seq.tokens.data() + size_t(b) * SCHED_PAGE_TOKENS,
-                                                          eng->cfg.model_precision_id);
-                if (!next) {
-                    fork_parent = parent;
-                    break;
-                }
-                parent = next->node_id;
-            }
+        // A full cache makes room only for a checkpoint this registration will store: republishing a tip that is
+        // already checkpointed (a page-aligned prompt sent again) detaches nothing. `fork_parent` is the node the
+        // first new block hangs under: if it already has a child, this registration makes it a fork, so the
+        // reclaim below must already treat it as one.
+        uint64_t fork_parent = 0ull;
+        if (count_prefix_kda() >= max_prefix_kda &&
+            tip_takes_new_ckpt(eng, seq, completed_blocks, &fork_parent)) {
             // Each pass detaches one checkpoint (interior thinning, then the oldest unpinned checkpoint, then branch
             // checkpoints); with none left the block is registered KV-only.
             while (count_prefix_kda() >= max_prefix_kda) {

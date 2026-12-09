@@ -36,9 +36,10 @@ extern "C" {
 // different values refuse to start together. Bump it whenever any of those decisions changes for the same inputs,
 // even if the stored KV / KDA format is unchanged. 1: KDA reclaim spares branch checkpoints on its first pass.
 // 2: an admission that only lacks a KDA root detaches a cache-owned checkpoint instead of evicting KV leaves.
-// 3: the concurrent prefill slice goes to the shortest remaining prompt with aging (prefill_pick.h), and a C=1 prefill
+// 3: a registration whose last block already has a checkpoint (or is not registered) detaches none in a full cache.
+// 4: the concurrent prefill slice goes to the shortest remaining prompt with aging (prefill_pick.h), and a C=1 prefill
 //    returns to the caller after every page-aligned chunk; both decisions are taken by the engine (engine_api.cu).
-#define SCHED_V7_DECISION_POLICY_VERSION 3u
+#define SCHED_V7_DECISION_POLICY_VERSION 4u
 
 // KDA per-layer TP6 tensor sizes (matches kimi_fast.h & kernels_kda_mla.cu)
 #define SCHED_KDA_HEADS_TP6       KIMI_HEADS_TP6      // 16
@@ -91,7 +92,8 @@ typedef struct SchedConfig {
     // Virtual accounting mode: if 1, allocates small GPU slab for active test pages while enforcing
     // full production byte accounting (4M BF16 / 7M FP8) in the Admission Controller!
     uint32_t allocate_gpu_slabs;   // 1 = allocate real GPU memory for slabs, 0 = metadata-only soak
-    uint32_t gpu_kv_pages_cap;     // Max local GPU KV pages, sharded first then replicated (0 = uncapped)
+    uint32_t gpu_kv_pages_cap;     // Max local GPU KV pages, sharded first then replicated (0 = uncapped); a cap
+                                   // below the local sharded pages is rejected (SCHED_ERR_INVALID_ARG)
 
     // Explicit Admission Controller budget (bytes per rank):
     //   W_resident + S_arena + sum(S_seq) + S_prefix + S_reserve <= M_usable

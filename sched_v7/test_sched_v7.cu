@@ -2311,13 +2311,25 @@ bool test_interior_kda_thinning_lockstep_128k() {
 }
 
 static bool test_replicated_pages() {
-    // Ten local sharded pages take priority. Only the remaining cap can back replica IDs.
+    // Ten local sharded pages take priority. Only the remaining cap can back replica IDs; a cap below the sharded
+    // pages would leave pages the pool hands out without a slab, so it is rejected.
     SchedConfig capped = sched_v7_default_config(SCHED_KV_BF16_EXACT);
     capped.world_size = 6;
     capped.kv_phys_pages = 60;
     capped.repl_kv_pages = 64;
     capped.allocate_gpu_slabs = 0;
-    for (uint32_t cap : {0u, 5u, 10u, 13u, 74u, 80u}) {
+    for (uint32_t cap : {1u, 5u, 9u}) {
+        capped.gpu_kv_pages_cap = cap;
+        SchedEngine* raw = nullptr;
+        SchedPhysicalPlan plan{};
+        if (sched_v7_compute_physical_plan(&capped, &plan) != SCHED_ERR_INVALID_ARG ||
+            sched_v7_init(&capped, &raw) != SCHED_ERR_INVALID_ARG || raw != nullptr) {
+            std::fprintf(stderr, "FAIL: gpu_kv_pages_cap=%u below 10 sharded pages was accepted\n", cap);
+            if (raw) sched_v7_free(raw);
+            return false;
+        }
+    }
+    for (uint32_t cap : {0u, 10u, 13u, 74u, 80u}) {
         capped.gpu_kv_pages_cap = cap;
         const uint32_t total = cap ? std::min(cap, 74u) : 74u;
         const uint32_t replicas = total > 10u ? total - 10u : 0u;
@@ -5122,6 +5134,74 @@ static bool test_rejected_reservation_lockstep() {
     return ok;
 }
 
+// Test 10g: republishing a tip that already has a checkpoint detaches nothing. 7 KDA slots allow 3 prefix
+// checkpoints; three 256-token prompts Q, P, R (in that order) fill them. P sent again matches nothing (a
+// page-aligned prompt leaves its last block to execute), recomputes block 0 and registers it onto P's checkpointed
+// node: the cache must still hold all three checkpoints (the oldest one, Q's, used to be detached for a checkpoint
+// that was then not stored), and the 6 ranks end identical.
+static bool test_republish_checkpointed_tip() {
+    using namespace branch_kda;
+    std::printf("[Test 10g] Republishing a checkpointed 256-token prompt in a full cache detaches nothing...\n");
+    auto prompt = [](uint32_t which) {
+        std::vector<uint32_t> t(SCHED_PAGE_TOKENS);
+        for (uint32_t i = 0u; i < t.size(); i++) t[i] = 700000u + which * 1000u + i;
+        return t;
+    };
+    const std::vector<uint32_t> q = prompt(0u), p = prompt(1u), rr = prompt(2u);
+    auto root_ckpt = [](const SchedEngine* e, const std::vector<uint32_t>& toks) {
+        for (const auto& kv : e->prefix_cache.nodes) {
+            const kimi::sched::PrefixNode* nd = kv.second.get();
+            if (nd->parent_id == 0ull &&
+                std::memcmp(nd->tokens, toks.data(), SCHED_PAGE_TOKENS * sizeof(uint32_t)) == 0) {
+                return has_ckpt(nd);
+            }
+        }
+        return false;
+    };
+    SchedEngine* engs[kNRanks] = {};
+    bool ok = true;
+    for (uint32_t r = 0u; r < kNRanks && ok; r++) {
+        engs[r] = make_engine(r, 7u);
+        SchedEngine* e = engs[r];
+        if (!e) { ok = false; break; }
+        for (const auto* toks : {&q, &p, &rr}) {
+            const uint32_t sid = prefill(e, *toks, {});
+            if (sid == SCHED_INVALID_SEQ) { ok = false; break; }
+            release(e, sid);
+        }
+        if (!ok || !root_ckpt(e, q) || !root_ckpt(e, p) || !root_ckpt(e, rr)) {
+            std::fprintf(stderr, "FAIL: Test 10g setup did not leave three checkpoints (rank %u)\n", r);
+            ok = false;
+            break;
+        }
+        SchedPrefixMatch pm{};
+        const uint32_t sid = prefill(e, p, {}, &pm);
+        if (sid == SCHED_INVALID_SEQ || pm.matched_blocks != 0u || e->seqs[sid].prefix_cached_blocks != 1u) {
+            std::fprintf(stderr, "FAIL: Test 10g replay of P (rank %u)\n", r);
+            ok = false;
+            break;
+        }
+        release(e, sid);
+        SchedMemUsage u{};
+        sched_v7_get_mem_usage(e, &u);
+        if (!root_ckpt(e, q) || !root_ckpt(e, p) || !root_ckpt(e, rr) || u.kda_slots_used != 3u ||
+            e->prefix_cache.total_thinned_kda_ckpts != 0ull) {
+            std::fprintf(stderr, "FAIL: Test 10g rank %u: Q %d P %d R %d, %u KDA slots used\n", r,
+                         int(root_ckpt(e, q)), int(root_ckpt(e, p)), int(root_ckpt(e, rr)), u.kda_slots_used);
+            ok = false;
+        }
+    }
+    if (ok && !same_state(engs)) {
+        std::fprintf(stderr, "FAIL: Test 10g ranks diverged\n");
+        ok = false;
+    }
+    for (uint32_t r = 0u; r < kNRanks; r++) {
+        if (engs[r]) sched_v7_free(engs[r]);
+    }
+    if (ok) std::printf("  [PASS] Test 10g: Q, P and R keep their checkpoints after P is sent again, 6 ranks equal\n");
+    return ok;
+}
+
 int main(int argc, char** argv) {
     // --require-tail-pages: Test 6 must execute both pool sizes; a skip for lack of GPU memory fails.
     bool require_tail_pages = false;
@@ -5170,6 +5250,7 @@ int main(int argc, char** argv) {
     if (!test_release_atomic()) return 1;
     if (!test_prompt_reservation_create_allocates_nothing()) return 1;
     if (!test_rejected_reservation_lockstep()) return 1;
+    if (!test_republish_checkpointed_tip()) return 1;
     uint32_t kv64_skipped = 0u;
     if (!test_kv64_tail_pages(&kv64_skipped)) return 1;
 

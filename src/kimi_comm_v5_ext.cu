@@ -672,6 +672,10 @@ void kimi_comm_v5_argmax_ag_kernel(
                 best_id = p.id;
             }
         }
+        // kimi_vocab_local_argmax_kernel starts every shard at (-1e30, id 0) and a NaN never replaces it, so a row
+        // with no logit above -1e30 on any rank (all NaN, say) arrives here as token 0. Every rank merges the same
+        // pairs, so all of them fail the step together instead of emitting it.
+        if (!(best_v > -1e30f)) set_gpu_err(mem, COMM_V5_ERR_INVALID_ARG);
         out_global_id[tid] = (best_id == 0xFFFFFFFFu) ? 0u : best_id;
     }
     ext_end_slot(mem, slot, sm_seq, tid);
