@@ -308,6 +308,23 @@ void build_prefill_cases(std::vector<Case>& cs, const Ctx& c) {
             }, out, size_t(M) * g.N * 2u, {}});
         }
     }
+    {
+        // Byte-aligned activation scales (xs + 1): the fused Z2B GEMM reads 2 B scale pairs, so these calls keep the
+        // scratch-decode path (their previous behavior) instead of failing; outputs stay bit-identical.
+        constexpr uint32_t M = 115u;
+        const size_t xsb = size_t(kMaxM) * H / 32u;
+        uint8_t* xs_odd = dalloc<uint8_t>(xsb + 16u) + 1u;
+        CK(cudaMemcpy(xs_odd, a.xs7, xsb, cudaMemcpyDeviceToDevice));
+        auto* out = dalloc<__nv_bfloat16>(size_t(M) * (kDenseRows + 8192u));
+        cs.push_back({"prefill_gemm L0 dense gate + l1_direct_qkvg M=115, byte-aligned xs", [=]() {
+            return kimi::launch_mxfp8_prefill_gemm(a.xq7, xs_odd, dn->w_dense_gate, dn->s_dense_gate, out, M,
+                                                   kDenseRows, H, nullptr) &&
+                   kimi_v7::launch_dense_mxfp8_l1_direct_qkvg_v7(
+                       a.xq7, xs_odd, kda->w_qkvg, kda->s_qkvg, out + size_t(M) * kDenseRows,
+                       out + size_t(M) * (kDenseRows + 2048u), out + size_t(M) * (kDenseRows + 4096u),
+                       out + size_t(M) * (kDenseRows + 6144u), M, H, nullptr);
+        }, out, size_t(M) * (kDenseRows + 8192u) * 2u, {}});
+    }
     for (uint32_t M : {1u, 115u, 200u}) {
         auto* out = dalloc<__nv_bfloat16>(size_t(M) * 8192u);
         cs.push_back({"prefill_v7 l1_direct_qkvg M=" + std::to_string(M), [=]() {

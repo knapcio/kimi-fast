@@ -3072,35 +3072,46 @@ struct PrefillChunk {
         return KIMI_FAST_ERR_CUDA;
     }
 
-    bool try_repack_single(const uint8_t* w, const uint8_t* s,
-                           uint32_t N, uint32_t K,
-                           uint8_t* stage_ptr, size_t stage_cap,
-                           kimi_v7::Mxfp8WeightV7& out_w,
-                           size_t* out_used) {
+    // Outcome of try_repack_single. kNoStage: the stage cannot hold this tensor (missing, too small or misaligned
+    // stage, unsupported shape); nothing was launched and the caller runs its materialized fallback. kFailed: the
+    // repack itself failed (a bad compressed key or a failed launch; compressed failures are latched by their hook);
+    // the caller must propagate the failure and must not fall back.
+    enum class StageRepack : uint8_t { kNoStage, kReady, kFailed };
+
+    StageRepack try_repack_single(const uint8_t* w, const uint8_t* s,
+                                  uint32_t N, uint32_t K,
+                                  uint8_t* stage_ptr, size_t stage_cap,
+                                  kimi_v7::Mxfp8WeightV7& out_w,
+                                  size_t* out_used) {
         out_w = {};
         if (out_used) *out_used = 0u;
         if (args.weights_v7_repacked) {
-            if (!w || !s || (N & 7u) != 0u || (K & 63u) != 0u) return false;
+            if (!w || !s || (N & 7u) != 0u || (K & 63u) != 0u) return StageRepack::kNoStage;
             out_w.N   = N;
             out_w.K   = K;
             out_w.d_w = const_cast<uint2*>(reinterpret_cast<const uint2*>(w));
             out_w.d_s = const_cast<uint16_t*>(reinterpret_cast<const uint16_t*>(s));
-            return true;
+            return StageRepack::kReady;
         }
-        if (!w || !s || !stage_ptr || (N & 7u) != 0u || (K & 63u) != 0u) return false;
+        if (!w || !s || !stage_ptr || (N & 7u) != 0u || (K & 63u) != 0u ||
+            ((reinterpret_cast<uintptr_t>(w) & 15u) != 0u) ||
+            ((reinterpret_cast<uintptr_t>(stage_ptr) & 15u) != 0u)) {
+            return StageRepack::kNoStage;
+        }
         size_t wb = align256(size_t(N) * size_t(K));
         size_t sb = align256((size_t(N) * size_t(K)) >> 5u);
-        if (stage_cap < wb + sb) return false;
+        if (stage_cap < wb + sb) return StageRepack::kNoStage;
         out_w.N   = N;
         out_w.K   = K;
         out_w.d_w = reinterpret_cast<uint2*>(stage_ptr);
         out_w.d_s = reinterpret_cast<uint16_t*>(stage_ptr + wb);
         if (!kimi_v7::launch_repack_mxfp8_v7(w, s, out_w, st)) {
             out_w = {};
-            return false;
+            std::fprintf(stderr, "[prefill_v7_bridge] weight repack failed (N=%u K=%u)\n", N, K);
+            return StageRepack::kFailed;
         }
         if (out_used) *out_used = wb + sb;
-        return true;
+        return StageRepack::kReady;
     }
 
     bool try_run_mxfp8_multi(const uint8_t* xq, const uint8_t* xs,
@@ -3327,14 +3338,19 @@ struct PrefillChunk {
             } else {
                 kimi_v7::Mxfp8WeightV7 wq{};
                 size_t q_used = 0u;
-                if ((args.weights_v7_repacked || sub_m >= 256u) &&
-                    try_repack_single(L.w_qkvg, L.s_qkvg, 8192u, KIMI_HIDDEN,
-                                      stage_ptr ? (stage_ptr + stg_off) : nullptr,
-                                      (stage_cap > stg_off) ? (stage_cap - stg_off) : 0u,
-                                      wq, &q_used)) {
+                const StageRepack q_rp = (args.weights_v7_repacked || sub_m >= 256u)
+                    ? try_repack_single(L.w_qkvg, L.s_qkvg, 8192u, KIMI_HIDDEN,
+                                        stage_ptr ? (stage_ptr + stg_off) : nullptr,
+                                        (stage_cap > stg_off) ? (stage_cap - stg_off) : 0u,
+                                        wq, &q_used)
+                    : StageRepack::kNoStage;
+                if (q_rp == StageRepack::kReady) {
                     ok = ok && kimi_v7::launch_dense_mxfp8_prefill_128x256_qkvg(
                         n_fp8, n_sc, wq, q_o, k_o, v_o, g_o, sub_m, st);
                     if (cache_ok) { cache->w_qkvg = wq; stg_off += q_used; }
+                } else if (q_rp == StageRepack::kFailed) {
+                    cache_ok = false;
+                    ok = false;
                 } else {
                     cache_ok = false;
                     ok = ok && kimi_v7::launch_dense_mxfp8_l1_direct_qkvg_v7(
@@ -3342,14 +3358,19 @@ struct PrefillChunk {
                 }
                 kimi_v7::Mxfp8WeightV7 wfa{};
                 size_t fa_used = 0u;
-                if (cache_ok && sub_m >= 256u &&
-                    try_repack_single(L.w_fa, L.s_fa, 128u, KIMI_HIDDEN,
-                                      stage_ptr ? (stage_ptr + stg_off) : nullptr,
-                                      (stage_cap > stg_off) ? (stage_cap - stg_off) : 0u,
-                                      wfa, &fa_used)) {
+                const StageRepack fa_rp = (cache_ok && sub_m >= 256u)
+                    ? try_repack_single(L.w_fa, L.s_fa, 128u, KIMI_HIDDEN,
+                                        stage_ptr ? (stage_ptr + stg_off) : nullptr,
+                                        (stage_cap > stg_off) ? (stage_cap - stg_off) : 0u,
+                                        wfa, &fa_used)
+                    : StageRepack::kNoStage;
+                if (fa_rp == StageRepack::kReady) {
                     ok = ok && kimi_v7::launch_dense_mxfp8_prefill_v7(n_fp8, n_sc, wfa, fa_o, sub_m, st);
                     cache->w_fa = wfa;
                     stg_off += fa_used;
+                } else if (fa_rp == StageRepack::kFailed) {
+                    cache_ok = false;
+                    ok = false;
                 } else {
                     cache_ok = false;
                     ok = ok && run_mxfp8_gemm(n_fp8, n_sc, L.w_fa, L.s_fa, fa_o, sub_m, 128u, KIMI_HIDDEN,
@@ -3361,13 +3382,18 @@ struct PrefillChunk {
             kimi::launch_act_quant_bf16_to_mxfp8(fa_o, fa_f8, fa_s, sub_m, 128u, nullptr, st);
             kimi_v7::Mxfp8WeightV7 wfb{};
             size_t fb_used = 0u;
-            if (cache_ok && sub_m >= 256u &&
-                try_repack_single(L.w_fb, L.s_fb, 2048u, 128u,
-                                  stage_ptr ? (stage_ptr + stg_off) : nullptr,
-                                  (stage_cap > stg_off) ? (stage_cap - stg_off) : 0u,
-                                  wfb, &fb_used)) {
+            const StageRepack fb_rp = (cache_ok && sub_m >= 256u)
+                ? try_repack_single(L.w_fb, L.s_fb, 2048u, 128u,
+                                    stage_ptr ? (stage_ptr + stg_off) : nullptr,
+                                    (stage_cap > stg_off) ? (stage_cap - stg_off) : 0u,
+                                    wfb, &fb_used)
+                : StageRepack::kNoStage;
+            if (fb_rp == StageRepack::kReady) {
                 ok = ok && kimi_v7::launch_dense_mxfp8_prefill_v7(fa_f8, fa_s, wfb, fb_o, sub_m, st);
                 cache->w_fb = wfb;
+            } else if (fb_rp == StageRepack::kFailed) {
+                cache_ok = false;
+                ok = false;
             } else {
                 ok = ok && run_mxfp8_gemm(fa_f8, fa_s, L.w_fb, L.s_fb, fb_o, sub_m, 2048u, 128u,
                                           stage_ptr ? (stage_ptr + stg_off) : nullptr,
@@ -3460,14 +3486,19 @@ struct PrefillChunk {
                                         uint32_t N, uint32_t K, kimi_v7::Mxfp8WeightV7* slot_w) {
                     kimi_v7::Mxfp8WeightV7 wt{};
                     size_t wu = 0u;
-                    if (cache_ok && slot_w && sub_m >= 256u &&
-                        try_repack_single(w, s, N, K,
-                                          stage_ptr ? (stage_ptr + stg_off) : nullptr,
-                                          (stage_cap > stg_off) ? (stage_cap - stg_off) : 0u,
-                                          wt, &wu)) {
+                    const StageRepack rp = (cache_ok && slot_w && sub_m >= 256u)
+                        ? try_repack_single(w, s, N, K,
+                                            stage_ptr ? (stage_ptr + stg_off) : nullptr,
+                                            (stage_cap > stg_off) ? (stage_cap - stg_off) : 0u,
+                                            wt, &wu)
+                        : StageRepack::kNoStage;
+                    if (rp == StageRepack::kReady) {
                         ok = ok && kimi_v7::launch_dense_mxfp8_prefill_v7(n_fp8, n_sc, wt, out, sub_m, st);
                         *slot_w = wt;
                         stg_off += wu;
+                    } else if (rp == StageRepack::kFailed) {
+                        cache_ok = false;
+                        ok = false;
                     } else {
                         cache_ok = false;
                         ok = ok && run_mxfp8_gemm(n_fp8, n_sc, w, s, out, sub_m, N, K,
@@ -3513,14 +3544,19 @@ struct PrefillChunk {
                                           uint32_t N, kimi_v7::Mxfp8WeightV7* slot_w) {
                     kimi_v7::Mxfp8WeightV7 wt{};
                     size_t wu = 0u;
-                    if (cache_ok && slot_w && sub_m >= 256u &&
-                        try_repack_single(w, s, N, 1536u,
-                                          stage_ptr ? (stage_ptr + stg_off) : nullptr,
-                                          (stage_cap > stg_off) ? (stage_cap - stg_off) : 0u,
-                                          wt, &wu)) {
+                    const StageRepack rp = (cache_ok && slot_w && sub_m >= 256u)
+                        ? try_repack_single(w, s, N, 1536u,
+                                            stage_ptr ? (stage_ptr + stg_off) : nullptr,
+                                            (stage_cap > stg_off) ? (stage_cap - stg_off) : 0u,
+                                            wt, &wu)
+                        : StageRepack::kNoStage;
+                    if (rp == StageRepack::kReady) {
                         ok = ok && kimi_v7::launch_dense_mxfp8_prefill_v7(qr_f8, qr_sc, wt, out, sub_m, st);
                         *slot_w = wt;
                         stg_off += wu;
+                    } else if (rp == StageRepack::kFailed) {
+                        cache_ok = false;
+                        ok = false;
                     } else {
                         cache_ok = false;
                         ok = ok && run_mxfp8_gemm(qr_f8, qr_sc, w, s, out, sub_m, N, 1536u,
@@ -4321,9 +4357,12 @@ struct PrefillChunk {
             });
             if (!ok_h0) return fail_cuda("router_tp6_h0", l);
 
-            const bool dn_cached = (pp_M0 >= 256u && pp_M1 >= 256u) &&
-                                   try_repack_single(L.w_down_proj, L.s_down_proj, L.down_count, KIMI_HIDDEN,
-                                                     ffn_stage_ptr, ffn_stage_cap, layer.pp_wv7_dn, nullptr);
+            const StageRepack dn_rp = (pp_M0 >= 256u && pp_M1 >= 256u)
+                ? try_repack_single(L.w_down_proj, L.s_down_proj, L.down_count, KIMI_HIDDEN,
+                                    ffn_stage_ptr, ffn_stage_cap, layer.pp_wv7_dn, nullptr)
+                : StageRepack::kNoStage;
+            if (dn_rp == StageRepack::kFailed) return fail_cuda("down_proj_tp6_repack", l);
+            const bool dn_cached = (dn_rp == StageRepack::kReady);
             tmr->record(prof ? prof->ms_down_proj : dummy_ms, [&]() {
                 if (dn_cached) {
                     ok_h0 = kimi_v7::launch_dense_mxfp8_prefill_v7(ws.norm_fp8, ws.norm_sc, layer.pp_wv7_dn, ws.down_loc, pp_M0, st);
@@ -4341,9 +4380,12 @@ struct PrefillChunk {
             });
             if (!ok_h0) return fail_cuda("router_full_h0", l);
 
-            const bool dn_cached = (pp_M0 >= 256u && pp_M1 >= 256u) &&
-                                   try_repack_single(L.w_down_proj, L.s_down_proj, KIMI_ROUTED_HIDDEN, KIMI_HIDDEN,
-                                                     ffn_stage_ptr, ffn_stage_cap, layer.pp_wv7_dn, nullptr);
+            const StageRepack dn_rp = (pp_M0 >= 256u && pp_M1 >= 256u)
+                ? try_repack_single(L.w_down_proj, L.s_down_proj, KIMI_ROUTED_HIDDEN, KIMI_HIDDEN,
+                                    ffn_stage_ptr, ffn_stage_cap, layer.pp_wv7_dn, nullptr)
+                : StageRepack::kNoStage;
+            if (dn_rp == StageRepack::kFailed) return fail_cuda("down_proj_repack", l);
+            const bool dn_cached = (dn_rp == StageRepack::kReady);
             tmr->record(prof ? prof->ms_down_proj : dummy_ms, [&]() {
                 if (dn_cached) {
                     ok_h0 = kimi_v7::launch_dense_mxfp8_prefill_v7(ws.norm_fp8, ws.norm_sc, layer.pp_wv7_dn, ws.down_lat, pp_M0, st);
@@ -4452,9 +4494,12 @@ struct PrefillChunk {
             const bool rt_local  = (rt_rep(L, l) != nullptr);
             const bool need_bf16 = !L.is_dense_ffn && !rt_local;
             kimi_v7::Mxfp8WeightV7 wv7_o{};
-            const bool o_cached = (pp_M0 >= 256u && pp_M1 >= 256u) &&
-                                  try_repack_single(L.w_o, L.s_o, KIMI_HIDDEN, 2048u,
-                                                    ws.w_stage_attn, ws.w_stage_attn_bytes, wv7_o, nullptr);
+            const StageRepack o_rp = (pp_M0 >= 256u && pp_M1 >= 256u)
+                ? try_repack_single(L.w_o, L.s_o, KIMI_HIDDEN, 2048u,
+                                    ws.w_stage_attn, ws.w_stage_attn_bytes, wv7_o, nullptr)
+                : StageRepack::kNoStage;
+            if (o_rp == StageRepack::kFailed) return fail_cuda("o_proj_repack", l);
+            const bool o_cached = (o_rp == StageRepack::kReady);
             bool ok_w1 = true;
 
             // Step 1 (st): o_proj(H0) -> ev_pp_a
@@ -4671,9 +4716,12 @@ struct PrefillChunk {
             // Window 2 for Dense FFN (Layer 0 -> Layer 1): overlap dense_down(H0/H1) with rs_add + L1 norm/AG + L1 H0 projs!
             const kimi::LoadedLayer& next_L = args.layers[l + 1u];
             kimi_v7::Mxfp8WeightV7 wv7_dd{};
-            const bool dd_cached = (pp_M0 >= 256u && pp_M1 >= 256u) &&
-                                   try_repack_single(L.w_dense_down, L.s_dense_down, KIMI_HIDDEN, 5632u,
-                                                     ws.w_stage_attn, ws.w_stage_attn_bytes, wv7_dd, nullptr);
+            const StageRepack dd_rp = (pp_M0 >= 256u && pp_M1 >= 256u)
+                ? try_repack_single(L.w_dense_down, L.s_dense_down, KIMI_HIDDEN, 5632u,
+                                    ws.w_stage_attn, ws.w_stage_attn_bytes, wv7_dd, nullptr)
+                : StageRepack::kNoStage;
+            if (dd_rp == StageRepack::kFailed) return fail_cuda("dense_down_repack", l);
+            const bool dd_cached = (dd_rp == StageRepack::kReady);
             // Step 1 (st): dense_down(H0) -> ev_pp_a
             tmr->record(prof ? prof->ms_dense_ffn : dummy_ms, [&]() {
                 if (dd_cached) {
@@ -5041,9 +5089,12 @@ struct PrefillChunk {
                 const size_t   pp_attn_cap   = static_cast<size_t>(moe_tail_end - pp_attn_stage);
 
                 kimi_v7::Mxfp8WeightV7 wv7_up{};
-                const bool up_cached = (pp_M0 >= 256u && pp_M1 >= 256u) &&
-                                       try_repack_single(L.w_up_proj, L.s_up_proj, L.up_count, KIMI_ROUTED_HIDDEN,
-                                                         up_stage, up_cap, wv7_up, nullptr);
+                const StageRepack up_rp = (pp_M0 >= 256u && pp_M1 >= 256u)
+                    ? try_repack_single(L.w_up_proj, L.s_up_proj, L.up_count, KIMI_ROUTED_HIDDEN,
+                                        up_stage, up_cap, wv7_up, nullptr)
+                    : StageRepack::kNoStage;
+                if (up_rp == StageRepack::kFailed) return fail_cuda("up_proj_tp6_repack", l);
+                const bool up_cached = (up_rp == StageRepack::kReady);
 
                 // Step 1 (st): up_proj(H0) -> ev_pp_a
                 tmr->record(prof ? prof->ms_up_proj : dummy_ms, [&]() {

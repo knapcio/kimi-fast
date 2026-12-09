@@ -195,12 +195,13 @@ using TurboLatchErrFn = void (*)(cudaError_t err);
 
 // Prefill GEMM of M rows straight from W4 / W6 keys (all of one format), rebuilding the exact MXFP8 L1 tiles in SMEM
 // (kimi_l1_gemm_fused.cuh): bit-identical with the MXFP8 GEMM on the expanded weights. kNotTurbo (nothing launched)
-// when M >= 256, a target is not a turbo key, or the targets mix W4 and W6; kFailed on a misaligned key or a failed
-// launch. Never uses the expansion scratch, so it may be graph-captured.
+// when M >= 256, xs is not 2 B aligned (the caller's expansion path runs), a target is not a turbo key, or the
+// targets mix W4 and W6; kFailed (error latched) on a misaligned key or a failed launch. Never uses the expansion scratch, so it may be graph-captured.
 using TurboPrefillGemmFn = TurboSplit (*)(const uint8_t* xq, const uint8_t* xs, const L1GemmTarget* t,
                                           uint32_t count, uint32_t M, uint32_t K, cudaStream_t stream);
-// Expands the turbo key (w, s) of `rows` rows straight into the prefill_v7 repacked layout (d_w, d_s). 1 when
-// launched, 0 for a regular MXFP8 pointer, -1 on a misaligned key or a failed launch.
+// Expands the turbo key (w, s) of `rows` rows straight into the prefill_v7 repacked layout (d_w, d_s, 16 B aligned).
+// 1 when launched, 0 for a regular MXFP8 pointer, -1 (error latched) on a misaligned key or destination or a failed
+// launch.
 using TurboRepackV7Fn = int (*)(const uint8_t* w, const uint8_t* s, uint32_t rows, uint32_t K, uint2* d_w,
                                 uint16_t* d_s, cudaStream_t stream);
 

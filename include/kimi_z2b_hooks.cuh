@@ -56,12 +56,14 @@ struct L1GemmTarget {
     uint32_t       ld;
 };
 // Prefill GEMM of M rows (shared K) straight from Z2B weights, bit-identical with the MXFP8 prefill GEMMs. Returns
-// kNotZ2b (nothing launched) when M >= 256 or when any target is not a Z2B key, kFailed on a misaligned key or a
-// failed launch (error left set), kLaunched otherwise. Never uses the decode scratch, so it may be graph-captured.
+// kNotZ2b (nothing launched) when M >= 256, when xs is not 2 B aligned (the caller's scratch-decode path runs) or
+// when any target is not a Z2B key, kFailed on a misaligned key or a failed launch (error latched,
+// latch_launch_error), kLaunched otherwise. Never uses the decode scratch, so it may be graph-captured.
 using Z2bPrefillGemmFn = Z2bSplit (*)(const uint8_t* xq, const uint8_t* xs, const L1GemmTarget* t, uint32_t count,
                                       uint32_t M, uint32_t K, cudaStream_t stream);
-// Decodes the Z2B key (w, s) of `rows` rows straight into the prefill_v7 repacked layout (d_w, d_s). Returns 1
-// when launched, 0 for a regular MXFP8 pointer (nothing launched), -1 on a misaligned key or a failed launch.
+// Decodes the Z2B key (w, s) of `rows` rows straight into the prefill_v7 repacked layout (d_w, d_s, 16 B aligned).
+// Returns 1 when launched, 0 for a regular MXFP8 pointer (nothing launched), -1 on a misaligned key or destination
+// or a failed launch (error latched, latch_launch_error).
 using Z2bRepackV7Fn = int (*)(const uint8_t* w, const uint8_t* s, uint32_t rows, uint32_t K, uint2* d_w,
                               uint16_t* d_s, cudaStream_t stream);
 

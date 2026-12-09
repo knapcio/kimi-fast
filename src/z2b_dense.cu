@@ -261,6 +261,9 @@ Z2bSplit split_gemv_impl(const uint8_t* xq, const uint8_t* xs, const Fp8Seg* seg
 Z2bSplit prefill_gemm_impl(const uint8_t* xq, const uint8_t* xs, const L1GemmTarget* t, uint32_t count, uint32_t M,
                            uint32_t K, cudaStream_t stream) {
     if (M == 0u || M >= kFusedGemmMaxM || count == 0u || count > kZ2bGemmMaxSegs || !t) return Z2bSplit::kNotZ2b;
+    // The fused GEMM reads each activation scale pair as one uint16; byte-aligned scales keep the caller's
+    // scratch-decode path (its previous behavior) instead of failing.
+    if ((reinterpret_cast<uintptr_t>(xs) & 1u) != 0u) return Z2bSplit::kNotZ2b;
     Z2bGemmSeg zs[kZ2bGemmMaxSegs];
     {
         Registry& reg = registry();
@@ -270,6 +273,7 @@ Z2bSplit prefill_gemm_impl(const uint8_t* xq, const uint8_t* xs, const L1GemmTar
             const int kind = resolve_locked(reg, t[i].w, t[i].s, t[i].rows, K, &zs[i].w);
             if (kind == 0) return Z2bSplit::kNotZ2b;  // MXFP8 (or mixed): the caller's path handles every target
             if (kind < 0) {
+                latch_launch_error(cudaErrorInvalidValue);
                 std::fprintf(stderr, "[z2b] prefill GEMM: misaligned Z2B key w=%p rows=%u K=%u\n",
                              static_cast<const void*>(t[i].w), t[i].rows, K);
                 return Z2bSplit::kFailed;
@@ -278,7 +282,12 @@ Z2bSplit prefill_gemm_impl(const uint8_t* xq, const uint8_t* xs, const L1GemmTar
             zs[i].ld = t[i].ld;
         }
     }
-    if (!launch_z2b_mxfp8_prefill_gemm(xq, xs, zs, count, M, K, stream) || cudaPeekAtLastError() != cudaSuccess) {
+    if (!launch_z2b_mxfp8_prefill_gemm(xq, xs, zs, count, M, K, stream)) {
+        latch_launch_error(cudaErrorInvalidValue);
+        return Z2bSplit::kFailed;
+    }
+    if (const cudaError_t err = cudaPeekAtLastError(); err != cudaSuccess) {
+        latch_launch_error(err);
         return Z2bSplit::kFailed;
     }
     return Z2bSplit::kLaunched;
@@ -295,11 +304,20 @@ int repack_v7_impl(const uint8_t* w, const uint8_t* s, uint32_t rows, uint32_t K
     }
     if (kind == 0) return 0;
     if (kind < 0) {
+        latch_launch_error(cudaErrorInvalidValue);
         std::fprintf(stderr, "[z2b] repack: misaligned Z2B key w=%p rows=%u K=%u\n", static_cast<const void*>(w), rows,
                      K);
         return -1;
     }
-    return (launch_z2b_mxfp8_decode_v7(v, d_w, d_s, stream) && cudaPeekAtLastError() == cudaSuccess) ? 1 : -1;
+    if (!launch_z2b_mxfp8_decode_v7(v, d_w, d_s, stream)) {  // rejects a destination that is not 16 B aligned
+        latch_launch_error(cudaErrorInvalidValue);
+        return -1;
+    }
+    if (const cudaError_t err = cudaPeekAtLastError(); err != cudaSuccess) {
+        latch_launch_error(err);
+        return -1;
+    }
+    return 1;
 }
 
 void install_hooks() {

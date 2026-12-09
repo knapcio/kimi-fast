@@ -130,8 +130,10 @@ struct TurboL1Prod {
         olo1 = g * 32u + (t0 | 2u) * 8u + blk * 4u;
         ohi0 = kW6HiOffset + g * 16u + t0 * 4u;
         ohi1 = kW6HiOffset + g * 16u + (t0 | 2u) * 4u;
-        if (live && lane < kTile / 128u * kTurboPgPf) {
-            turbo_prefetch_l2(tiles + size_t(lane / (kTile / 128u)) * kTile + 128u * (lane % (kTile / 128u)));
+        // Prologue prefetch of panels 0 .. kTurboPgPf - 1, clamped to this row tile's P = K / 64 panels.
+        const uint32_t pf = lane / (kTile / 128u);
+        if (live && lane < kTile / 128u * kTurboPgPf && pf < (KB >> 1u)) {
+            turbo_prefetch_l2(tiles + size_t(pf) * kTile + 128u * (lane % (kTile / 128u)));
         }
     }
 
@@ -149,7 +151,10 @@ struct TurboL1Prod {
             r.ha = ld(tile + ohi0);
             r.hb = ld(tile + ohi1);
         }
-        if (lane < kTile / 128u) turbo_prefetch_l2(tile + size_t(kTurboPgPf) * kTile + 128u * lane);
+        // Never past the last panel of this row tile (nor the tensor end on the last row tile).
+        if (lane < kTile / 128u && p + kTurboPgPf < (KB >> 1u)) {
+            turbo_prefetch_l2(tile + size_t(kTurboPgPf) * kTile + 128u * lane);
+        }
     }
 
     __device__ __forceinline__ void locate(uint32_t, const Regs&, Loc&) const {}
@@ -743,6 +748,9 @@ constexpr uint32_t kFusedGemmMaxM = 256u;
 TurboSplit turbo_prefill_gemm_impl(const uint8_t* xq, const uint8_t* xs, const L1GemmTarget* t, uint32_t count,
                                    uint32_t M, uint32_t K, cudaStream_t stream) {
     if (M == 0u || M >= kFusedGemmMaxM || count == 0u || count > kTurboGemmMaxSegs || !t) return TurboSplit::kNotTurbo;
+    // The fused GEMM reads each activation scale pair as one uint16; byte-aligned scales keep the caller's
+    // expand-then-MXFP8 path (its previous behavior) instead of failing.
+    if ((reinterpret_cast<uintptr_t>(xs) & 1u) != 0u) return TurboSplit::kNotTurbo;
     TurboGemmPack pk{};
     int fmt = 0;
     uint64_t tiles = 0u;
@@ -756,6 +764,7 @@ TurboSplit turbo_prefill_gemm_impl(const uint8_t* xq, const uint8_t* xs, const L
             const int kind = resolve_locked(reg, t[i].w, t[i].s, t[i].rows, K, &tw, &ts);
             if (kind == 0 || (fmt != 0 && kind != fmt)) return TurboSplit::kNotTurbo;  // MXFP8 / mixed: caller's path
             if (kind < 0) {
+                latch_launch_error(cudaErrorInvalidValue);
                 std::fprintf(stderr, "[turbo] prefill GEMM: misaligned turbo key w=%p rows=%u K=%u\n",
                              static_cast<const void*>(t[i].w), t[i].rows, K);
                 return TurboSplit::kFailed;
@@ -768,13 +777,14 @@ TurboSplit turbo_prefill_gemm_impl(const uint8_t* xq, const uint8_t* xs, const L
     }
     pk.num = count;
     const auto mis = [](const void* p, uintptr_t m) { return (reinterpret_cast<uintptr_t>(p) & m) != 0u; };
-    bool ok = xq && xs && !mis(xq, 15u) && !mis(xs, 1u) && (K & 63u) == 0u;
+    bool ok = xq && xs && !mis(xq, 15u) && (K & 63u) == 0u;
     for (uint32_t i = 0u; i < count; i++) {
         ok = ok && pk.s[i].out && !mis(pk.s[i].out, 3u) && pk.s[i].ld >= pk.s[i].N && (pk.s[i].ld & 1u) == 0u &&
              !mis(pk.s[i].tw, 3u);
     }
     const uint64_t grid_m = (uint64_t(M) + kL1fBM - 1u) / kL1fBM;
     if (!ok || tiles * grid_m > 0x7FFFFFFFull) {
+        latch_launch_error(cudaErrorInvalidValue);
         std::fprintf(stderr, "[turbo] prefill GEMM: invalid arguments (M=%u K=%u segs=%u)\n", M, K, count);
         return TurboSplit::kFailed;
     }
@@ -782,7 +792,10 @@ TurboSplit turbo_prefill_gemm_impl(const uint8_t* xq, const uint8_t* xs, const L
     const uint32_t gm = uint32_t(grid_m);
     if (fmt == kTurboKeyW6) turbo_prefill_gemm_kernel<true><<<grid, 256, 0, stream>>>(xq, xs, pk, M, K, gm);
     else                    turbo_prefill_gemm_kernel<false><<<grid, 256, 0, stream>>>(xq, xs, pk, M, K, gm);
-    return (cudaPeekAtLastError() == cudaSuccess) ? TurboSplit::kLaunched : TurboSplit::kFailed;
+    const cudaError_t err = cudaPeekAtLastError();
+    if (err == cudaSuccess) return TurboSplit::kLaunched;
+    latch_launch_error(err);
+    return TurboSplit::kFailed;
 }
 
 int turbo_repack_v7_impl(const uint8_t* w, const uint8_t* s, uint32_t rows, uint32_t K, uint2* d_w, uint16_t* d_s,
@@ -796,14 +809,20 @@ int turbo_repack_v7_impl(const uint8_t* w, const uint8_t* s, uint32_t rows, uint
         kind = resolve_locked(reg, w, s, rows, K, &tw, &ts);
     }
     if (kind == 0) return 0;
-    if (kind < 0 || !d_w || !d_s || (reinterpret_cast<uintptr_t>(tw) & 3u) != 0u) {
-        std::fprintf(stderr, "[turbo] repack: misaligned turbo key w=%p rows=%u K=%u\n", static_cast<const void*>(w),
-                     rows, K);
+    // l1f_v7_store writes uint4: the repacked destination must be 16 B aligned (as for the multi repack and Z2B).
+    const auto mis = [](const void* p, uintptr_t m) { return (reinterpret_cast<uintptr_t>(p) & m) != 0u; };
+    if (kind < 0 || !d_w || !d_s || mis(tw, 3u) || mis(d_w, 15u) || mis(d_s, 15u)) {
+        latch_launch_error(cudaErrorInvalidValue);
+        std::fprintf(stderr, "[turbo] repack: misaligned turbo key or destination w=%p d_w=%p rows=%u K=%u\n",
+                     static_cast<const void*>(w), static_cast<const void*>(d_w), rows, K);
         return -1;
     }
     if (kind == kTurboKeyW6) turbo_expand_v7_kernel<true><<<rows >> 3u, 256, 0, stream>>>(tw, ts, rows, K, d_w, d_s);
     else                     turbo_expand_v7_kernel<false><<<rows >> 3u, 256, 0, stream>>>(tw, ts, rows, K, d_w, d_s);
-    return (cudaPeekAtLastError() == cudaSuccess) ? 1 : -1;
+    const cudaError_t err = cudaPeekAtLastError();
+    if (err == cudaSuccess) return 1;
+    latch_launch_error(err);
+    return -1;
 }
 
 void install_hooks() {

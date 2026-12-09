@@ -1109,6 +1109,11 @@ bool launch_repack_mxfp8_v7(
 {
     if (!w_l1 || !ws_rm || !dst.d_w || !dst.d_s || (dst.N & 7u) != 0u || (dst.K & 63u) != 0u)
         return false;
+    // uint4 loads / stores on every path below (as checked by launch_repack_mxfp8_multi_v7 and the Z2B repack).
+    if (((reinterpret_cast<uintptr_t>(w_l1)  & 15u) != 0u) ||
+        ((reinterpret_cast<uintptr_t>(dst.d_w) & 15u) != 0u) ||
+        ((reinterpret_cast<uintptr_t>(dst.d_s) & 15u) != 0u))
+        return false;
     // Compressed weights (--turbo W4 / W6, default-mode Z2B): rebuilt straight into the repacked layout.
     if (const int z = kimi::fused_repack_v7(w_l1, ws_rm, dst.N, dst.K, dst.d_w, dst.d_s, stream); z != 0) return z > 0;
     // Remaining turbo keys are expanded to an exact MXFP8 L1 copy first (no-op otherwise).

@@ -41,7 +41,9 @@
 #include "kimi_loader.h"
 #include "kimi_turbo.cuh"
 #include "kimi_turbo_w6a8.cuh"
+#ifdef KIMI_HAS_PREFILL_V7  // built with KIMI_PREFILL_V7=1 (Makefile default)
 #include "dense_mxfp8_v7.cuh"
+#endif
 #include "../src/turbo_boot.h"
 
 using namespace kimi;
@@ -912,6 +914,7 @@ void registry_mixed(const DevMat& d, const Acts& a, __nv_bfloat16* const* y, cud
     }
 }
 
+#ifdef KIMI_HAS_PREFILL_V7
 // Prefill consumers that rebuild W6 / W4 tiles on chip (no expansion in DRAM): the prefill_v7 L1-direct GEMM below
 // 256 rows (fused, graph-capturable) and the prefill_v7 repack (single and multi-segment) on W6 / W4 keys must equal
 // the same launches on unregistered MXFP8 copies of the expanded weights, byte for byte.
@@ -972,9 +975,42 @@ void registry_fused_prefill(const DevMat& d, const Acts& a, __nv_bfloat16* const
     CK(cudaStreamSynchronize(st));
     mp = mp && same(r[0], r[1]) && same(r[2], r[3]);
     check(mp, "prefill_v7 multi-segment repack of W6 + W4 keys == the expanded copies (byte-exact)", "");
+
+    // Byte-aligned activation scales: the fused GEMM needs 2 B, so W6 / W4 keys take the expansion path instead of
+    // failing, with the same outputs and nothing latched. y[1] / y[3] hold the M = 64 W6 / expanded-W4 results.
+    {
+        const size_t xsb = size_t(64) * K / 32u;
+        uint8_t* xs_buf = nullptr;
+        CK(cudaMalloc(&xs_buf, xsb + 16u));
+        CK(cudaMemcpy(xs_buf + 1u, a.xs, xsb, cudaMemcpyDeviceToDevice));
+        (void)attn_res_take_launch_error();
+        const size_t n = size_t(64) * N;
+        const bool ok = kimi_v7::launch_dense_mxfp8_l1_direct_v7(a.xq, xs_buf + 1u, d.w8, d.s8, y[4], 64u, N, K, st) &&
+                        kimi_v7::launch_dense_mxfp8_l1_direct_v7(a.xq, xs_buf + 1u, d.w4e, d.s4, y[5], 64u, N, K, st);
+        CK(cudaStreamSynchronize(st));
+        check(ok && attn_res_take_launch_error() == cudaSuccess && dl_bf16(y[4], n) == dl_bf16(y[1], n) &&
+                  dl_bf16(y[5], n) == dl_bf16(y[3], n),
+              "prefill_v7 L1-direct M=64 with byte-aligned xs on W6 / W4 keys falls back (same outputs, no error)", "");
+        cudaFree(xs_buf);
+    }
+
+    // A repack destination that is not 16 B aligned is rejected before any store; the turbo hook latches it.
+    {
+        kimi_v7::Mxfp8WeightV7 bad = r[0];
+        bad.d_w = reinterpret_cast<uint2*>(reinterpret_cast<uint8_t*>(r[0].d_w) + 8u);
+        (void)attn_res_take_launch_error();
+        const bool single = kimi_v7::launch_repack_mxfp8_v7(d.w8, d.s8, bad, st);
+        const int hook6 = fused_repack_v7(d.w8, d.s8, N, K, bad.d_w, bad.d_s, st);
+        const cudaError_t l6 = attn_res_take_launch_error();
+        const int hook4 = fused_repack_v7(d.w4e, d.s4, N, K, bad.d_w, bad.d_s, st);
+        const cudaError_t l4 = attn_res_take_launch_error();
+        check(!single && hook6 == -1 && l6 != cudaSuccess && hook4 == -1 && l4 != cudaSuccess,
+              "repack into a misaligned destination is rejected (single entry) and latched (W6 / W4 hook)", "");
+    }
     for (auto& w : r) w.free();
     cudaFree(w4c);
 }
+#endif  // KIMI_HAS_PREFILL_V7
 
 // --turbo registry on W6 keys: decode GEMV split, prefill GEMM expansion, materialize hook, L2 prefetch, error
 // latching. The MXFP8 buffers act as keys exactly as LoadedLayer pointers do in the engine; d.w4e stands in as the
@@ -1000,7 +1036,9 @@ void registry_dispatch(const Mat& m, const DevMat& d, cudaStream_t st) {
                   k4 == kTurboKeyW4 && uw == d.w4 && us == d.s4,
               "turbo_resolve returns the format and row-offset tiles", "");
         registry_mixed(d, a, y, st);
+#ifdef KIMI_HAS_PREFILL_V7
         registry_fused_prefill(d, a, y, st);
+#endif
 
         const bool g6 = launched(launch_mxfp8_prefill_gemm(a.xq, a.xs, d.w8, d.s8, y[0], 64u, N, K, st),
                                  "prefill GEMM on a W6 key") &&

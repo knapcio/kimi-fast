@@ -66,7 +66,7 @@ bool launch_z2b_mxfp8_decode_l1(const kimi_z2b::Z2bView& w, uint8_t* w_l1_out, u
 // K = 64 step (no MXFP8 copy in DRAM). For every segment s, out_s[m * ld_s + n] = BF16(sum_k x[m][k] w_s[n][k])
 // for m < M, n < w_s.N (all segments share K). Bit-identical (0 ULP) with kimi_mxfp8_prefill_gemm_kernel and the
 // prefill_v7 L1-direct GEMMs on the MXFP8 source: the same m16n8k32 pair per K = 64 step, in panel order, on the
-// same bytes. Returns false (no launch) on invalid arguments (xq 16 B, out 4 B, ld >= N and even).
+// same bytes. Returns false (no launch) on invalid arguments (xq 16 B, xs 2 B, out 4 B, ld >= N and even).
 constexpr uint32_t kZ2bGemmMaxSegs = 4u;
 struct Z2bGemmSeg {
     kimi_z2b::Z2bView w;
