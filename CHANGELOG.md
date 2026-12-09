@@ -32,6 +32,28 @@ All notable milestones for `kimi-fast` are recorded here. Component measurements
 
 ---
 
+## Unreleased
+
+Docs and tooling only. The engine and the archived results are unchanged, and there are no new `KIMI_*` env vars
+(still `39`).
+
+- **Reference environment** ([docs/running.md, sections 12 to 14](docs/running.md#12-reference-environment)): the
+  versions on all 6 nodes, the RoCE bandwidth drop on Linux kernel `7.0` (`~27` vs `185.1 Gb/s`), the dual-rail
+  fabric (MTU, GID index, pair checks) and the system settings behind the numbers, including the `2200 MHz` clock
+  cap and the `comm_v5` proxy running without `SCHED_FIFO`.
+- **Pinned weights:** Hugging Face revisions `84b2e312` (model) and `50f5a10c` (drafter), with checksum commands that
+  fail on any missing or different file.
+- **Pinned build and tools:** build `v1.3.0`; `speedbench` `0.3.0` at `e95a638`; packing and `--verify` are now
+  required steps for repeating the benchmarks. The full per-boot protocol is in
+  [docs/benchmarks.md, section 7](docs/benchmarks.md#7-reproduce-the-v130-runs).
+- **`scripts/cluster_6x.sh`:** `start [--turbo]`, `stop`, `status` and `logs` for the 6 ranks over SSH, with
+  pre-flight checks, safe pid handling, a readiness deadline, cleanup of a failed start and `--dry-run`.
+- **`scripts/probe_steady_state.py`:** the steady-state concurrency probe behind the `probe_steady_state` tables,
+  with a command line, hard failure on a broken stream, and a flag for windows that are too small. The measurement
+  code is unchanged.
+- **`pack_v6`:** the `kimi_pack_v6` usage text now lists `--verify-tensors` instead of `--no-tensor-hash`, which the
+  tool rejects.
+
 ## v1.3.0 (2026-12-09)
 
 Every end-to-end number below was measured on 6× DGX Spark from commit `4621a66` (one `libkimi_fast.so` staged to all 6 nodes, sha256 verified). It supersedes the earlier candidate run on `aebd6c1` (median TTFT `576 ms`, `128K` cold prefill `798.0 tok/s`), whose prefill decoded every compressed dense tensor into a scratch copy for each chunk; all `30` `quick` output hashes are identical between the two runs in both modes. Subsequent polish commits (`18a9384`..`v1.3.0`) fix the five audit items under Hardening and update documentation; `cuobjdump -sass` of the rebuilt library matches the measured one on `438` of `442` device functions, and the `4` that differ are the `--turbo` W4 / W6 prefill GEMM and prefill_v7 repack kernels with the clamped L2 prefetch (no default-mode or decode kernel changed). Raw JSON: `results/kimi_fast_v130_*.json`; protocols and full tables: [docs/benchmarks.md](docs/benchmarks.md). `0` new `KIMI_*` env vars (still `39`).

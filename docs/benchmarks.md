@@ -6,7 +6,7 @@ Everything here was measured end to end on the same cluster, with the same weigh
 |---|---|
 | **Cluster** | 6× NVIDIA DGX Spark (Blackwell GB10, `sm_121a`), dual-rail 200G ConnectX-7 RoCE via MikroTik CRS812 |
 | **Weights** | `kindlingai/Kimi-K3.1-Pro-exlr8-k1p5` + `Inferact/Kimi-K3.1-Pro-DSpark` |
-| **Tool** | [`knapcio/speedbench`](https://github.com/knapcio/speedbench) |
+| **Tools** | [`knapcio/speedbench`](https://github.com/knapcio/speedbench) `0.3.0` (commit `e95a638`) and [`scripts/probe_steady_state.py`](../scripts/probe_steady_state.py) |
 | **Version** | **`kimi-fast v1.3.0`**, commit **`4621a66`** (one `libkimi_fast.so` staged to all 6 nodes, sha256 verified) |
 | **Serving profile** | `1M` native context / `2M` exact 6-way sharded BF16 KV (`--max-model-len 1048576 --kv-cache-tokens 2097152 --max-batch-rows 4096 --spec-len 8`), `pack_v6` `O_DIRECT` VMM boot, zero `KIMI_*` overrides |
 | **`v1.2.0` columns** | From the archived `results/kimi_fast_v120_*.json` (default recorded on `c3e642c`, `--turbo` on `a2da53a`) |
@@ -109,6 +109,9 @@ Two modes are measured:
 - `max_tokens=256`, `T=0`, thinking off, all streams started together (no prefill interleaving).
 - The steady-state window excludes ramp-up and tail.
 - Same protocol as `v1.2.0`.
+- Command: `python3 scripts/probe_steady_state.py --url http://127.0.0.1:8199 --conc 1,2,4,8,16 --max-tokens 256 --out steady_state.json` (one 16-token warm-up request, one rep per level).
+- Steps and per-step times are estimates from SSE token arrival times (tokens grouped into batch steps by a `15 ms` gap), not engine timings.
+- The current probe flags a window with fewer than `10` steps or no full-`C` step (`window_valid: false`). The archived JSON files predate that flag; the one such window is marked † below.
 - Raw JSON: [`kimi_fast_v130_steady_state.json`](../results/kimi_fast_v130_steady_state.json), [`kimi_fast_v130_turbo_steady_state.json`](../results/kimi_fast_v130_turbo_steady_state.json), [`kimi_fast_v120_steady_state.json`](../results/kimi_fast_v120_steady_state.json), [`kimi_fast_v120_turbo_steady_state.json`](../results/kimi_fast_v120_turbo_steady_state.json).
 
 **Default mode:**
@@ -433,3 +436,71 @@ Complete raw `speedbench` JSON outputs from `v1.3.0`, `v1.2.0`, `v1.1.0`, `v1.0.
 | [`kimi_fast_v6_prose_quick.json`](../results/kimi_fast_v6_prose_quick.json) | `prose` (`n=8`) | `v0.6` | `18.60` med / `18.71` geo tok/s, `884 ms` TTFT |
 | [`kimi_fast_v4_b6_quick.json`](../results/kimi_fast_v4_b6_quick.json) | `quick` (`C=1`) | `v0.4.0` | `20.99` med / `22.28` geo tok/s, `2,166 ms` TTFT (`B=6` DSpark) |
 | [`baseline_tessera_wave7a_quick.json`](../results/baseline_tessera_wave7a_quick.json) | `quick` (`C=1`) | Reference baseline | `18.48` med / `18.61` geo tok/s, `679 ms` TTFT, `66.7 s` boot |
+
+---
+
+## 7. Reproduce the `v1.3.0` runs
+
+**What to set up first** (all in [running.md](running.md)):
+
+- The same environment: versions, network and system settings, including the `2200 MHz` clock cap, headless boot
+  and the `comm_v5` proxy at normal priority (sections 12 to 14).
+- The pinned weights, with both checksum commands passing (section 2).
+- The `v1.3.0` build on all 6 nodes, with matching SHA-256 (section 3). The numbers were measured on `4621a66`;
+  `v1.3.0` differs only in `4` `--turbo` prefill kernels (see [About the measured commit](#at-a-glance-v130)).
+- A packed `rank{r}.kimi` on every node that passes `kimi_pack_v6 --verify ... --verify-tensors` (section 2).
+  Without it the engine keeps plain MXFP8 (no Z2B), which is not what we measured.
+- `scripts/cluster_6x.sh` and `scripts/probe_steady_state.py` from a checkout of `main` (they were added after
+  `v1.3.0`), and `speedbench` at commit `e95a638` (section 5).
+
+**Tools.** `speedbench` is `0.3.0` at commit `e95a638b5f92d26cc0724e7941abb8053cde3e20`. Our runs used that tree
+plus one local change that only adds an optional `longctx --salt-nonce` flag, which they did not pass. The probe's
+measurement code is the one we ran. Added after `v1.3.0`: its command line, the window flag, and a hard failure
+(exit `1`, `"ok": false`) on any HTTP error, SSE `error` frame, or stream without `[DONE]` and `finish_reason`.
+
+**One boot per mode.** Start a fresh cluster with `scripts/cluster_6x.sh start` (or `start --turbo`), run the
+suites below in this order against that one boot, count rank-log errors, and stop. `longctx` runs in default mode
+only. The suites took `23 min` in default mode and `12 min` with `--turbo`.
+
+Run the suites on rank 0's node (or through the tunnel), from the `speedbench` checkout:
+
+```bash
+cd ~/speedbench
+LABEL=kimi_fast_v130          # kimi_fast_v130_turbo for the --turbo boot
+URL=http://127.0.0.1:8199
+
+# 1. Steady-state concurrent decode, C=1..16. Exit status 1 means a stream failed: rerun on a fresh boot.
+python3 ~/kimi-fast-tools/scripts/probe_steady_state.py --url "$URL" \
+  --conc 1,2,4,8,16 --max-tokens 256 --out /tmp/${LABEL}_steady_state.json
+
+# 2. Quick single-stream screen + 30-item quality guard
+python3 -m speedbench run --url "$URL" --mode quick --label "$LABEL" \
+  --metrics --quality-guard --out /tmp/${LABEL}_quick.json
+
+# 3. Long-context cold and cached prefill, 4K to 128K (default mode only)
+python3 -m speedbench longctx --url "$URL" --contexts 4k,8k,16k,32k,64k,128k --reps 1 \
+  --label "$LABEL" --metrics --out /tmp/${LABEL}_longctx.json
+
+# 4. Mixed-arrival load, C=1..16, 60 s per level
+python3 -m speedbench load --url "$URL" --conc 1,2,4,8,16 --duration 60 --max-tokens 256 \
+  --label "$LABEL" --metrics --out /tmp/${LABEL}_load.json
+```
+
+Then save every rank log, count its error lines (ours had `0` on all 6 ranks), and stop the cluster. Run this on the
+machine that holds `~/kimi-cluster.conf`. A log that cannot be read is reported as such, never as `0` errors:
+
+```bash
+cd ~/kimi-fast-tools
+mkdir -p ~/kimi-run-logs
+for r in 0 1 2 3 4 5; do
+  if scripts/cluster_6x.sh --config ~/kimi-cluster.conf logs "$r" 1000000 >~/kimi-run-logs/rank$r.log; then
+    printf 'rank %s: %s error lines\n' "$r" "$(grep -ciE 'fatal|error|segfault|abort|mismatch|cuda err' ~/kimi-run-logs/rank$r.log)"
+  else
+    echo "rank $r: log NOT read (node unreachable or log missing)"
+  fi
+done
+scripts/cluster_6x.sh --config ~/kimi-cluster.conf stop
+```
+
+**Archiving.** The files under `results/` are the raw outputs with the client host name replaced by `node-0` and the
+engine, version, commit, hardware and mode metadata filled in. No measured value was changed.

@@ -12,7 +12,7 @@ static void print_usage(const char* prog) {
     std::fprintf(stderr,
         "Usage:\n"
         "  Pack:   %s --model <exlr8-k1p5-dir> --out <rank.kimi> [options]\n"
-        "  Verify: %s --verify <rank.kimi> [--threads N] [--alloc-threads N] [--no-tensor-hash]\n"
+        "  Verify: %s --verify <rank.kimi> [--threads N] [--alloc-threads N] [--verify-tensors]\n"
         "Options:\n"
         "  --dspark <dir>         Optional DSpark checkpoint directory\n"
         "  --rank <0..5>          TP6 rank index (default: 0)\n"
@@ -20,6 +20,8 @@ static void print_usage(const char* prog) {
         "  --num-layers <1..93>   Number of layers to pack (default: 93)\n"
         "  --threads <N>          Parallel worker threads (default: 8 pack / 4 verify)\n"
         "  --alloc-threads <N>    Parallel VMM slab allocator threads (default: 4)\n"
+        "  --verify-tensors       With --verify: also check every per-tensor XXH64 (default: header,\n"
+        "                         manifest and section checksums only)\n"
         "  --ec-mxfp8             [REMOVED] Unsupported; libkimi_fast requires raw L1 MXFP8\n"
         "  --compact-scales       Use compact 4 KiB expert scales (default: full F16 serving scales)\n"
         "  --full-scales          Use full 24 KiB F16 serving scales (default)\n"

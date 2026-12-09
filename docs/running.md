@@ -14,8 +14,12 @@ walk through that. Everything after is reference.
 9. [Security](#9-security)
 10. [API behavior notes](#10-api-behavior-notes)
 11. [Runtime environment variables](#11-runtime-environment-variables)
+12. [Reference environment](#12-reference-environment)
+13. [Network fabric](#13-network-fabric)
+14. [System settings](#14-system-settings)
 
-For what the modes do under the hood, see [internals.md](internals.md).
+For what the modes do under the hood, see [internals.md](internals.md). To repeat our numbers, also match
+sections 12 to 14 and follow [benchmarks.md, section 7](benchmarks.md#7-reproduce-the-v130-runs).
 
 ---
 
@@ -24,35 +28,117 @@ For what the modes do under the hood, see [internals.md](internals.md).
 | | |
 |---|---|
 | **Hardware** | 6× NVIDIA DGX Spark (Blackwell GB10 `sm_121a`, 128 GB unified LPDDR5x per node) |
-| **Network** | A dedicated, isolated dual-rail 200G ConnectX-7 RoCE fabric (e.g. MikroTik CRS812), plus a separate LAN or Tailscale for management |
-| **Disk** | ~600 GB free per node for the weights (`~564 GiB` model + `4.96 GB` DSpark drafter). Add ~95 GB per node if you pre-pack the weights |
-| **Software** | CUDA Toolkit (`nvcc` supporting `sm_121a`), `g++` (C++17), `libibverbs-dev` |
+| **Network** | A dedicated, isolated dual-rail 200G ConnectX-7 RoCE fabric (e.g. MikroTik CRS812), plus a separate LAN or Tailscale for management. See [section 13](#13-network-fabric) |
+| **Disk** | ~620 GB free per node for the weights (`605.1 GB` model + `4.96 GB` DSpark drafter). Add up to ~100 GB per node for the packed weights (`99 GB` for rank 3) |
+| **Software** | CUDA Toolkit 13.0 or newer (`nvcc` supporting `sm_121a`), `g++` (C++17), `libibverbs-dev` |
 | **Build node only** | Rust `>= 1.88` (`cargo`; pinned via `rust-version = "1.88"` in `front/Cargo.toml`) |
 
 You build on one node and copy `build/libkimi_fast.so` and `front/target/release/kimi-serve` to the other five.
+
+### Install the packages
+
+On every node. DGX OS ships CUDA under `/usr/local/cuda`, but `nvcc` is not on `PATH` by default:
+
+```bash
+sudo apt-get update
+sudo apt-get install -y build-essential git curl python3-venv \
+  libibverbs-dev rdma-core ibverbs-utils perftest
+export PATH=/usr/local/cuda/bin:$PATH   # add to ~/.bashrc
+nvcc --version                         # release 13.0 or newer
+```
+
+On the build node only. DGX OS has no Rust; install it per user with `rustup` (we built with `1.100.0`):
+
+```bash
+curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | \
+  sh -s -- -y --profile minimal --default-toolchain 1.100.0
+. "$HOME/.cargo/env"
+rustc --version && cargo --version
+```
+
+> **Do not use Linux kernel `7.0` yet.** DGX OS OTA `7.6.0` moves you to kernel `7.0.0-1019-nvidia`, and RoCE
+> bandwidth collapses on it. Stay on `6.17.0-*-nvidia` and hold the kernel and driver packages. Details in
+> [section 12](#linux-kernel-70-breaks-roce-bandwidth).
 
 ---
 
 ## 2. Download the weights
 
 Run on all 6 nodes. The weights come straight from Hugging Face, under each checkpoint's upstream license
-(see [NOTICE](../NOTICE)):
+(see [NOTICE](../NOTICE)). Both repositories are public, so you need no token.
+
+Our numbers were measured on these exact revisions:
+
+| Repository | Revision | Size | Checked by |
+|---|---|---|---|
+| [`kindlingai/Kimi-K3.1-Pro-exlr8-k1p5`](https://huggingface.co/kindlingai/Kimi-K3.1-Pro-exlr8-k1p5) | `84b2e312cd722750104c1730ec89d468ef56760b` (2026-12-05) | `757` files, `605,138,989,304` bytes | the in-repo `SHA256SUMS` (`753` entries) |
+| [`Inferact/Kimi-K3.1-Pro-DSpark`](https://huggingface.co/Inferact/Kimi-K3.1-Pro-DSpark) | `50f5a10c9385fb9a225c534dda8f7a1f5ae87110` (2026-11-20) | `6` files, `4,959,973,895` bytes | the SHA-256 of `model.safetensors` below |
+
+The later target revision `d288406` (2026-12-07) changes only `README.md`; every weight file is the same.
+
+Install the Hugging Face CLI in a virtual environment (Ubuntu 24.04 refuses a system-wide `pip install`):
+
+```bash
+python3 -m venv ~/.venvs/hf
+~/.venvs/hf/bin/pip install "huggingface_hub==2.6.0"
+export PATH="$HOME/.venvs/hf/bin:$PATH"
+hf version
+```
+
+Download the pinned revisions:
 
 ```bash
 hf download kindlingai/Kimi-K3.1-Pro-exlr8-k1p5 \
+  --revision 84b2e312cd722750104c1730ec89d468ef56760b \
   --local-dir ~/models/Kimi-K3.1-Pro-exlr8-k1p5
 
 hf download Inferact/Kimi-K3.1-Pro-DSpark \
+  --revision 50f5a10c9385fb9a225c534dda8f7a1f5ae87110 \
   --local-dir ~/models/Kimi-K3.1-Pro-DSpark
 ```
 
-### Optional: pre-pack the weights for a fast boot
+### Check the weights
+
+Do this on every node before you pack or launch. Both commands exit non-zero if any file is missing or different.
+
+**Model.** `SHA256SUMS` lists `753` files: the `370` `*.safetensors` weight files, their `370` `hashes/**/*.sha256`
+files, and `13` config, tokenizer, code and manifest files. Only `.gitattributes`, `LICENSE`, `README.md` and
+`SHA256SUMS` itself are not covered. This reads every file with `O_DIRECT`, so it skips the page cache (`82 s` on
+one of our nodes):
+
+```bash
+cd ~/models/Kimi-K3.1-Pro-exlr8-k1p5 &&
+[ "$(grep -c . SHA256SUMS)" -eq 753 ] &&
+awk '{print $1, $2}' SHA256SUMS | xargs -P 6 -n 2 sh -c \
+  'h=$(dd if="$1" iflag=direct bs=16M status=none | sha256sum | cut -c1-64) && [ "$h" = "$0" ] || { echo "FAIL $1"; exit 1; }' &&
+echo "OK: all 753 SHA256SUMS entries match" || { echo "target checkpoint check FAILED"; false; }
+```
+
+**Drafter.** Only the weight file is pinned by hash:
+
+```bash
+cd ~/models/Kimi-K3.1-Pro-DSpark &&
+echo "83a4f35d3a68fe69275b548a0658f687b5bddaf48f8201f999ef81b538f1fb5f  model.safetensors" | sha256sum -c
+```
+
+- `hf download --local-dir` also writes a `.cache/huggingface/` folder into each directory. It is not part of the
+  checkpoint and is not checked.
+- `sha256sum -c --quiet SHA256SUMS` checks the same `753` files, but it pulls ~600 GB through the page cache, which
+  shares memory with the GPU. If you use it, run `sync && echo 1 | sudo tee /proc/sys/vm/drop_caches` afterwards.
+
+### Pack the weights for a fast boot
 
 Packing each node's share of the weights once into a `rank{r}.kimi` file lets the engine stream it straight into
 GPU memory with `O_DIRECT`. That skips safetensors parsing and keeps the Linux page cache out of the way. A packed
 cluster starts in about 20 s. The default lossless weight compression also needs a packed boot.
 
+Packing is optional to run the engine, but **every published number was measured on packed weights**. Without them
+the engine keeps plain MXFP8 (no Z2B) and you are not running the measured configuration.
+
+Do this after the [build](#3-build) checkout, on each node with its own rank:
+
 ```bash
+cd ~/kimi-fast-src
 make -C pack_v6 -j$(nproc)
 mkdir -p ~/models/kimi-pack-v6
 
@@ -63,7 +149,15 @@ RANK=0
   --dspark ~/models/Kimi-K3.1-Pro-DSpark \
   --out ~/models/kimi-pack-v6/rank${RANK}.kimi \
   --rank "${RANK}"
+
+# Then verify it. This streams the whole file into GPU memory, so run it on an idle node.
+./pack_v6/kimi_pack_v6 --verify ~/models/kimi-pack-v6/rank${RANK}.kimi --verify-tensors
 ```
+
+- A good file prints `[kimi_pack_v6 --verify] PASS <path> [DIRECT_VMM]` and exits `0`. Anything else prints
+  `FAILED` and exits `1`. Do not launch a rank whose file did not pass.
+- `--verify` checks the header, manifest and section checksums. `--verify-tensors` adds every per-tensor checksum.
+- The engine re-checks the header, manifest and section checksums on every boot and refuses a corrupted file.
 
 At launch the engine looks for the packed file in this order:
 
@@ -72,8 +166,10 @@ At launch the engine looks for the packed file in this order:
 2. `<model_dir>/rank{rank}.kimi`
 3. `<model_dir>/../kimi-pack-v6/rank{rank}.kimi`
 
-If it finds none, it falls back to streaming the safetensors checkpoint. Re-run `kimi_pack_v6` whenever you replace
-the source weights.
+If it finds none, or the file fails to load, it falls back to streaming the safetensors checkpoint. A missing file is
+not reported (a load failure logs a `[pack_v6 bridge]` line), so check that the files exist;
+[`scripts/cluster_6x.sh`](#scripted-start-and-stop) does this for you. Re-run `kimi_pack_v6` and `--verify` whenever
+you replace the source weights.
 
 ---
 
@@ -82,6 +178,11 @@ the source weights.
 Build on one ARM64 DGX Spark. Set `CUDA_HOME=/path/to/cuda` if your CUDA Toolkit is not under `/usr/local/cuda`.
 
 ```bash
+git clone https://github.com/knapcio/kimi-fast.git ~/kimi-fast-src
+cd ~/kimi-fast-src
+git checkout v1.3.0
+export PATH=/usr/local/cuda/bin:$HOME/.cargo/bin:$PATH
+
 # Core CUDA/C++ engine (build/libkimi_fast.so)
 make -j$(nproc)
 
@@ -92,7 +193,37 @@ make -j$(nproc)
 (cd front && cargo test --locked)
 ```
 
-Then `rsync` `build/libkimi_fast.so` and `front/target/release/kimi-serve` to the remaining 5 nodes.
+Then copy both files to the same place on every node and compare their checksums. All 6 must match;
+`scripts/cluster_6x.sh` refuses to start otherwise.
+
+```bash
+for h in node-0 node-1 node-2 node-3 node-4 node-5; do
+  ssh "$h" mkdir -p kimi-fast
+  scp build/libkimi_fast.so front/target/release/kimi-serve "$h":kimi-fast/
+done
+for h in node-0 node-1 node-2 node-3 node-4 node-5; do
+  ssh "$h" 'sha256sum kimi-fast/libkimi_fast.so kimi-fast/kimi-serve'
+done
+```
+
+### Which commit was measured
+
+- The `v1.3.0` numbers were measured on commit `4621a66`. Build the `v1.3.0` tag.
+- The tag adds host-side argument checks, tests and docs, and clamps an L2 prefetch hint in the `--turbo` W4 / W6
+  prefill path.
+- `cuobjdump -sass` of the two libraries matches on `438` of `442` device functions. The `4` that differ are
+  `--turbo` prefill kernels; every default-mode and decode kernel is identical.
+
+### Helper scripts
+
+`scripts/cluster_6x.sh` and `scripts/probe_steady_state.py` were added after `v1.3.0`, so the tag does not have
+them. They do not depend on the engine build. Take them from a checkout of `main`, on the machine you run
+`cluster_6x.sh` from and on rank 0's node:
+
+```bash
+git -C ~/kimi-fast-src worktree add ~/kimi-fast-tools main            # next to the v1.3.0 checkout
+git clone https://github.com/knapcio/kimi-fast.git ~/kimi-fast-tools  # anywhere else
+```
 
 ---
 
@@ -106,9 +237,79 @@ running on a node.
 - **`--peers`:** comma-separated `IPv4:port` endpoints in rank order (index 0 = `--rank 0`, ..., index 5 =
   `--rank 5`). Always give the bootstrap port (e.g. `:29500`) on every entry.
 - **`--verbs`:** comma-separated `<ib_dev>:<gid_idx>` pairs for your two ConnectX-7 RoCE rails. Find the device names
-  and RoCE v2 GID indices on each Spark with `ibv_devinfo -v`, or `rdma link show` and `show_gids`.
+  and RoCE v2 GID indices on each Spark with `ibv_devinfo -v`, or `rdma link show` and `show_gids`
+  ([section 13](#find-the-roce-gid-index)).
 
-### Start the six ranks
+### Scripted start and stop
+
+[`scripts/cluster_6x.sh`](../scripts/cluster_6x.sh) starts, stops and checks all 6 ranks over SSH. It launches
+exactly what our benchmark runs used: the recommended profile below, no `KIMI_*` overrides, and a per-node watchdog
+that stops the rank if `MemAvailable` drops below `1500 MiB`.
+
+Run it from any machine that can `ssh` to the 6 nodes (bash `3.2` or newer). The nodes need `curl` and `setsid`.
+
+Put your settings in a config file. The built-in defaults are placeholders:
+
+```bash
+cd ~/kimi-fast-tools
+cat > ~/kimi-cluster.conf <<'CONF'
+CLUSTER_HOSTS="node-0 node-1 node-2 node-3 node-4 node-5"   # 6 distinct ssh targets in rank order
+CLUSTER_PEERS="192.0.2.11:29500,192.0.2.12:29500,192.0.2.13:29500,192.0.2.14:29500,192.0.2.15:29500,192.0.2.16:29500"
+CLUSTER_VERBS="rocep1s0f0:3,roceP2p1s0f0:3"
+CLUSTER_SERVE_BIN="~/kimi-fast/kimi-serve"
+CLUSTER_LIB="~/kimi-fast/libkimi_fast.so"
+CLUSTER_MODEL_DIR="~/models/Kimi-K3.1-Pro-exlr8-k1p5"
+CLUSTER_DRAFT_DIR="~/models/Kimi-K3.1-Pro-DSpark"
+# Our runs set neither of these:
+# CLUSTER_ENV=(KIMI_FAST_TIMING=1)
+# CLUSTER_EXTRA_ARGS=(--nvme-cache-dir /var/cache/kimi-nvme)
+CONF
+```
+
+Then:
+
+```bash
+scripts/cluster_6x.sh --config ~/kimi-cluster.conf --dry-run start   # print the 6 commands and checks, run nothing
+scripts/cluster_6x.sh --config ~/kimi-cluster.conf start             # default (lossless) mode
+scripts/cluster_6x.sh --config ~/kimi-cluster.conf status            # pid, watchdog and free RAM per rank, rank-0 /health
+scripts/cluster_6x.sh --config ~/kimi-cluster.conf logs 0 50         # last 50 lines of rank 0's log
+scripts/cluster_6x.sh --config ~/kimi-cluster.conf stop
+scripts/cluster_6x.sh --config ~/kimi-cluster.conf start --turbo     # opt-in lossy mode on all 6 ranks
+```
+
+The API stays on rank 0's loopback. From another machine, use `ssh -L 8199:127.0.0.1:8199 node-0`.
+Our packed runs were healthy `20.8 s` (default) and `19.4 s` (`--turbo`) after `start`.
+
+**Before it starts anything**, `start` checks all 6 nodes. Nothing starts if a check fails:
+
+- `kimi-serve` and `libkimi_fast.so` exist and have the same SHA-256 on every node.
+- The model's `config.json`, the drafter's `model.safetensors` and the rank's packed file exist. It looks for the
+  packed file in the same order as the engine and prints the path it found. Set `CLUSTER_REQUIRE_PACK=0` to allow a
+  start without one.
+- The 6 hosts are distinct, and every peer is a valid `IPv4:port`.
+- No rank is already running, and every node has `MemAvailable >= 100 GiB`.
+
+It does not checksum the weights or the packed files; [section 2](#check-the-weights) does that.
+
+**While starting**, each node must confirm within `10 s` that its rank and watchdog are running. `start` then polls
+rank 0's `/health_generate` for up to `300 s` (`CLUSTER_HEALTH_TIMEOUT`) and checks every `10 s` that all 6 ranks
+are still alive. If anything fails, or `start` is interrupted, it prints the last log lines and stops the ranks it
+started.
+
+**Good to know:**
+
+- `stop` sends SIGTERM, waits `10 s` (`CLUSTER_STOP_TIMEOUT`), then sends SIGKILL.
+- `stop`, `status` and `logs` exit non-zero on any failure. `status` needs all 6 ranks running and rank 0's
+  `/health` returning `200`.
+- Pid files and logs live in `~/.cache/kimi-fast-cluster` on each node (`CLUSTER_RUN_DIR`, mode `700`). Logs stay
+  after `stop`; the next `start` overwrites them.
+- A pid is only signalled if its process start time and command line still match, so a reused pid is never killed.
+- The config file is parsed, not executed: one `NAME=value` or `NAME=(word ...)` per line, no `$`, backquotes,
+  backslashes or globs. Quote values that start with `~/`.
+- `CLUSTER_ENV` and `CLUSTER_EXTRA_ARGS` are bash arrays and can only be set in the config file.
+- `scripts/cluster_6x.sh help` lists every setting.
+
+### Start by hand
 
 Ranks 1 to 5 are followers and bind **no HTTP port**. Rank 0 serves the HTTP/SSE API on `127.0.0.1:8199`.
 
@@ -208,8 +409,16 @@ What happens on a timeout:
 
 ### Benchmarks with `knapcio/speedbench`
 
-Run these from a checkout of [`knapcio/speedbench`](https://github.com/knapcio/speedbench) (Python 3 standard library
-only):
+We use [`knapcio/speedbench`](https://github.com/knapcio/speedbench) `0.3.0`, pinned to commit `e95a638`. It is
+Python 3 standard library only, so there is nothing to install:
+
+```bash
+git clone https://github.com/knapcio/speedbench.git ~/speedbench
+git -C ~/speedbench checkout e95a638b5f92d26cc0724e7941abb8053cde3e20
+```
+
+Run the clients on rank 0's node, or through an SSH tunnel. Run them from the `speedbench` checkout, or set
+`PYTHONPATH=~/speedbench`:
 
 ```bash
 # Quick single-stream screen (30 prompts + 2 sentinels) + 30-item quality guard:
@@ -226,7 +435,16 @@ python3 -m speedbench load --url http://127.0.0.1:8199 --conc 1,2,4,8,16 --metri
 python3 -m speedbench longctx --url http://127.0.0.1:8199 --contexts 4k,8k,16k,32k,64k,128k --reps 1 --metrics
 ```
 
-Our own results and the method are in [benchmarks.md](benchmarks.md).
+The steady-state concurrency probe is [`scripts/probe_steady_state.py`](../scripts/probe_steady_state.py), also
+standard library only:
+
+```bash
+python3 ~/kimi-fast-tools/scripts/probe_steady_state.py --url http://127.0.0.1:8199 \
+  --conc 1,2,4,8,16 --max-tokens 256 --out steady_state.json
+```
+
+Our own results and the method are in [benchmarks.md](benchmarks.md). The exact order and commands we ran on each
+boot are in [benchmarks.md, section 7](benchmarks.md#7-reproduce-the-v130-runs).
 
 ---
 
@@ -461,3 +679,165 @@ The defaults below apply when the variable is unset. Set engine configuration co
 The test harnesses also accept three optional paths. `KIMI_FAST_MODEL` selects benchmark model weights,
 `KIMI_DSPARK_DIR` selects drafter weights for the speculation test, and `KIMI_MODEL_DIR` selects weights for the
 kernel test.
+
+---
+
+## 12. Reference environment
+
+Every published `v1.3.0` number in [benchmarks.md](benchmarks.md) comes from this cluster. We read the versions on
+the nodes on `2026-12-09`. The nodes were **not all identical**, so the table lists every version that was present.
+
+| Component | What our 6 nodes ran | Check with |
+|---|---|---|
+| DGX OS | `7.5.0` on 5 nodes, `7.2.3` on 1; Ubuntu `24.04.4` on 4, `24.04.5` on 2 | `cat /etc/dgx-release /etc/os-release` |
+| Linux kernel | `6.17.0-1032-nvidia` on 4 nodes, `6.17.0-1031-nvidia` on 2, held with `apt-mark hold` | `uname -r`, `apt-mark showhold` |
+| NVIDIA driver | `580.173.02` on 4 nodes, `580.178.04` on 1, `595.99.02` on 1 | `nvidia-smi --query-gpu=driver_version --format=csv,noheader` |
+| CUDA Toolkit | `13.0.88` (`cuda-toolkit-13-0` `13.0.3-1`) everywhere | `/usr/local/cuda/bin/nvcc --version` |
+| GCC / Make | `13.3.0` / GNU Make `4.3` | `g++ --version`, `make --version` |
+| RDMA userspace | `rdma-core` and `libibverbs` `50.0-2ubuntu0.2`, `perftest` `24.01.0+0.38-1build2`, `show_gids` from `nvidia-mlnx-tools` | `dpkg -l \| grep -iE 'rdma\|ibverbs\|mlx\|perftest'` |
+| ConnectX-7 firmware | `28.45.4028` everywhere | `cat /sys/class/infiniband/rocep1s0f0/fw_ver` |
+| Rust | `1.100.0` stable, on the build node | `rustc --version` |
+| Python | `3.12.3` | `python3 --version` |
+| `speedbench` | `0.3.0`, commit `e95a638` ([section 5](#benchmarks-with-knapciospeedbench)) | `python3 -c 'import speedbench; print(speedbench.__version__)'` |
+| Weights | the pinned revisions of [section 2](#2-download-the-weights) | the checks in [section 2](#check-the-weights) |
+
+One `libkimi_fast.so` (built with `nvcc 13.0.88` and `g++ 13.3.0`) and one `kimi-serve` were copied to all 6 nodes,
+and their SHA-256 compared before each run.
+
+### Linux kernel 7.0 breaks RoCE bandwidth
+
+DGX OS OTA `7.6.0` installs kernel `7.0.0-1019-nvidia`. We have not run `kimi-fast` on it, but on two Sparks with
+that kernel (driver `580.178.04`):
+
+| Kernel | Two-rail `ib_write_bw` |
+|---|---|
+| `7.0.0-1019-nvidia` | `13.48 + 13.34 = ~27 Gb/s`, and NVIDIA Sync's network test timed out |
+| `6.17.0-1032-nvidia` (same pair, same driver) | `92.56 + 92.56 = 185.1 Gb/s` |
+
+The fix was to go back to `6.17.0-1032-nvidia` together with `linux-modules-nvidia-580-open-6.17.0-1032-nvidia`.
+
+- Stay on a `6.17.0-*-nvidia` kernel.
+- Hold the kernel and driver packages so an update cannot move you to `7.0`.
+- After any kernel or driver update, run the [bandwidth check](#check-every-pair-of-nodes) before the first launch.
+
+---
+
+## 13. Network fabric
+
+This is how our fabric is set up. You do not have to copy it, but the checks at the end should give you similar
+numbers.
+
+| | Our cluster |
+|---|---|
+| **Switch** | MikroTik CRS812, RouterOS and `switch-marvell` `7.26beta3` (it fixes QSFP link flapping with DGX Spark). One L2 bridge with hardware offload, no IP on the data ports, PFC off, no ECN tuning |
+| **Cabling** | **One** ConnectX-7 QSFP port per Spark at 200G; the second port is unused. Four Sparks use two 400G QSFP56-DD to 2×200G breakout DACs, two use 200G QSFP56 switch ports. Switch ports forced to 200G full duplex with RS-FEC (`FEC91`) |
+| **Rails** | The one cable shows up as two netdevs and two RDMA devices, used as two rails: rail 0 `enp1s0f0np0` / `rocep1s0f0`, rail 1 `enP2p1s0f0np0` / `roceP2p1s0f0` |
+| **Addresses** | One `/24` per rail, no gateway. Management, internet and SSH stay on the separate LAN |
+| **MTU** | `1500` on every rail, no jumbo frames |
+| **RoCE GID** | RoCE v2, IPv4-mapped, index `3` on both devices (`--verbs rocep1s0f0:3,roceP2p1s0f0:3`) |
+| **Bootstrap** | TCP `29500` on rank 0's rail-0 address (see [Security](#9-security)) |
+| **Measured** | ~185 Gb/s two-rail RDMA write bandwidth and `2.5–2.8 µs` latency on all 15 node pairs |
+
+About MTU: RoCE runs at an `active_mtu` of `1024`, and `comm_v5` sets the queue-pair path MTU to `IBV_MTU_1024`.
+A bigger netdev MTU does not change the RDMA packet size.
+
+The examples below use documentation addresses. Replace them with your own private subnets:
+
+| Rail | Example subnet | Node `r` |
+|---|---|---|
+| 0 | `192.0.2.0/24` | `192.0.2.(11+r)` |
+| 1 | `203.0.113.0/24` | `203.0.113.(11+r)` |
+
+The netdev names are the DGX Spark defaults. Set the addresses with NVIDIA Sync's cluster setup or your own
+netplan. The engine only needs both rails up with an IPv4 address each, and every node reachable from every other
+node on both rails.
+
+### Find the RoCE GID index
+
+Look for the row of type `RoCE v2` (or `v2`) whose GID ends in the rail's IPv4 address (`::ffff:a.b.c.d`). Run it
+on every node. All six must agree with `--verbs`.
+
+```bash
+show_gids                                   # DEV PORT INDEX GID IPv4 VER DEV
+ibv_devinfo -v -d rocep1s0f0 | grep -E 'GID\[|active_mtu|state'
+
+# Without show_gids: the GID type at index 3 on each rail
+cat /sys/class/infiniband/rocep1s0f0/ports/1/gid_attrs/types/3     # RoCE v2
+cat /sys/class/infiniband/roceP2p1s0f0/ports/1/gid_attrs/types/3   # RoCE v2
+```
+
+### Check every pair of nodes
+
+Do this before the first launch. The example is node 0 talking to node 1.
+
+Links, addresses and MTU:
+
+```bash
+rdma link show                                      # both devices: state ACTIVE, LINK_UP
+ip -br addr show enp1s0f0np0; ip -br addr show enP2p1s0f0np0
+ping -c 3 -M do -s 1472 -I enp1s0f0np0 192.0.2.12      # rail 0, full 1500-byte frame
+ping -c 3 -M do -s 1472 -I enP2p1s0f0np0 203.0.113.12  # rail 1
+```
+
+RDMA latency on rail 0. Start the server on node 1 first, then the client on node 0:
+
+```bash
+ib_write_lat -d rocep1s0f0 -x 3                 # node 1
+ib_write_lat -d rocep1s0f0 -x 3 192.0.2.12      # node 0; t_typical ~2.5 us on our fabric
+```
+
+RDMA write bandwidth on both rails at once. Pass `--report_gbits`, or `perftest` reports MiB/s:
+
+```bash
+# node 1 (servers):
+ib_write_bw -d rocep1s0f0   -x 3 -q 4 -s 65536 -D 10 -p 18515 --report_gbits &
+ib_write_bw -d roceP2p1s0f0 -x 3 -q 4 -s 65536 -D 10 -p 18516 --report_gbits &
+wait
+
+# node 0 (clients, while the servers wait):
+ib_write_bw -d rocep1s0f0   -x 3 -q 4 -s 65536 -D 10 -p 18515 --report_gbits 192.0.2.12 &
+ib_write_bw -d roceP2p1s0f0 -x 3 -q 4 -s 65536 -D 10 -p 18516 --report_gbits 203.0.113.12 &
+wait    # "BW average[Gb/sec]": ~92.5 per rail, ~185 together
+```
+
+---
+
+## 14. System settings
+
+Our nodes ran with the settings below. Check them on every node before you compare your numbers with ours.
+
+| Setting | Ours | Check with |
+|---|---|---|
+| GPU SM clock cap | `2200 MHz` (`sudo nvidia-smi -lgc 0,2200`; GB10 can boost to `3003 MHz`) | `nvidia-smi -q -d CLOCK` under load |
+| Persistence mode | On (`nvidia-persistenced`, DGX OS default) | `nvidia-smi --query-gpu=persistence_mode --format=csv` |
+| Boot target | Headless: `multi-user.target`, no display manager | `systemctl get-default`, `systemctl is-active display-manager` |
+| `memlock` limit | `unlimited` (DGX OS default) | `ulimit -l` |
+| Real-time priority | **Not granted**: `ulimit -r` and `ulimit -e` are `0`, no `CAP_SYS_NICE` | `ulimit -r`, `ulimit -e` as the serving user |
+| Hugepages | None reserved; transparent hugepages `madvise` | `grep -i huge /proc/meminfo` |
+| CPU governor | `performance` on all 20 cores | `cat /sys/devices/system/cpu/cpu*/cpufreq/scaling_governor \| sort -u` |
+| Swap | `16 GiB` swap file; `vm.swappiness` was `0` on 4 nodes and `60` on 2, so it is not a requirement | `swapon --show`, `cat /proc/sys/vm/swappiness` |
+| Idle node | No other GPU process, no big download or copy, `MemAvailable >= 100 GiB` before launch | `nvidia-smi --query-compute-apps=pid,name --format=csv`, `free -g` |
+
+What each one does, and what changes without it:
+
+- **Clock cap.** It keeps all six GPUs at the same ceiling, so runs are comparable. A systemd timer re-applies it
+  every 10 minutes, because a driver reset clears it. We never benchmarked without it, so we do not know which way
+  the numbers would move. Undo it with `sudo nvidia-smi -rgc`.
+- **Persistence mode.** Without it the driver can tear down GPU state when no process holds it. The first CUDA start
+  gets slower and the clock cap is lost.
+- **Headless boot.** A desktop session takes memory from the same 128 GB pool and uses GPU time. Our profile leaves
+  only `6.66–7.55 GiB` free per node, so a desktop can push a node toward the watchdog floor. Switch with
+  `sudo systemctl set-default multi-user.target` and reboot.
+- **`memlock`.** RDMA memory registration counts against it for normal users. With a small limit, registering the
+  `comm_v5` buffers can fail at startup. We did not test a lower limit.
+- **Real-time priority.** The `comm_v5` proxy asks for `SCHED_FIFO` priority `50` (`KIMI_COMM_V5_PROXY_RT`, on by
+  default) and falls back to `nice(-10)`. Without the limits above both calls fail silently. **So every published
+  number was measured with the proxy at normal priority.** To grant it, add `<user> - rtprio 50` and
+  `<user> - nice -10` to a file in `/etc/security/limits.d/` and log in again. That protects RoCE progress from
+  other busy processes, but we have not measured its effect on step time.
+- **Hugepages.** The engine does not use hugetlbfs. Reserved hugepages come out of the same pool and lower
+  `MemAvailable` for the engine.
+- **CPU governor.** Host-side work (scheduler, tokenizer, `comm_v5` proxy) can run at lower clocks without it. Not
+  measured.
+- **Idle node.** The page cache and other GPU users compete for the same memory. Boot can fail the engine's RAM
+  guard or wake the OOM killer. `scripts/cluster_6x.sh start` checks free memory for you.

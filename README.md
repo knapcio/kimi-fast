@@ -129,6 +129,7 @@ the optional NVMe prompt cache, memory rules and how to repeat the benchmarks.
 | `pack_v6/` | Pre-packed weights for a fast boot |
 | `nvme_cache_v8/` | Optional prompt cache on disk |
 | `bench/`, `results/` | Component tests and archived benchmark results |
+| `scripts/` | Cluster start/stop script, steady-state probe and CI checks |
 
 ## 📚 Docs
 
