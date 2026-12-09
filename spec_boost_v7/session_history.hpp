@@ -48,6 +48,11 @@ public:
 
     const std::vector<uint32_t>& tokens() const { return tokens_; }
 
+    // Storage control for per-sequence indexes: reserve before the acquire fence, release when the sequence ends.
+    void reserve(size_t n) { tokens_.reserve(n); }
+    size_t capacity() const { return tokens_.capacity(); }
+    void release() { std::vector<uint32_t>().swap(tokens_); }
+
 private:
     bool committed_only_;
     std::vector<uint32_t> tokens_;

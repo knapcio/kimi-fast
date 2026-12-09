@@ -3,12 +3,18 @@
 // Every scheduler sequence owns one index: a session-only SamGraceCtx (exact-token SAM + skeleton SAM) and its
 // SessionHistory, both holding exactly the sequence's committed tokens (session_history.hpp convention; the pending
 // root is never ingested, queries append it). Batched steps fuse the index's continuation into the sequence's DSpark
-// tree with the C=1 scoring (sam_grace_fuse_tree) at the rows the step allotted it. The C=1 path reads and feeds
-// the same index, so a C=1 <-> C>=2 transition only appends the tokens committed since the index was last fed.
+// tree with the C=1 scoring (sam_grace_fuse_tree) at the rows the step allotted it. The C=1 path reads the same
+// index, so a C=1 <-> C>=2 transition never re-ingests the history.
 //
-// Lockstep: every rank feeds an index from the same committed tokens at the same points (acquire, batched commit,
-// C=1 commit, C=1 switch) and the fusion is host arithmetic on rank-identical inputs, so every rank builds the same
-// tree. Contexts are allocated only before an acquire's all-rank fence (reserve_spare); nothing later allocates one.
+// The index is written only at commit boundaries, from the scheduler-committed tokens (BatchSeqMeta::all_tokens):
+// a batched step's publish, a prefill chunk's finalize, a C=1 step after its scheduler commit. A lag (prompt tokens,
+// a prefix-cache hit) is ingested in bounded slices, and nothing reads the index until it holds exactly the
+// committed tokens, so no step does work proportional to the history.
+//
+// Lockstep: every rank feeds an index from the same committed tokens at the same points, and fusion is host
+// arithmetic on rank-identical inputs. Nothing here allocates after the acquire fence: the context and the history
+// storage (sized to the sequence's token limit) are created by reserve_spare() before it, the SAM tables are
+// reserved at construction and fusion uses fixed arrays.
 #pragma once
 
 #include "kimi_spec_boost_v7.h"
@@ -17,25 +23,32 @@
 #include <algorithm>
 #include <cstdint>
 #include <new>
+#include <utility>
 #include <vector>
 
 namespace kimi::spec_boost {
 
-// A batched step always ingests a sequence's own commits of that step (at most a wide copy). A longer lag (prompt
-// tokens, a prefix-cache hit, time-sliced prefill chunks) is ingested in slices of an equal share of
-// kSeqSamCatchupTokens per sequence of the step (at least kSeqSamMinShare), so one step spends at most about
-// max(kSeqSamCatchupTokens, n_seqs * kSeqSamMinShare) appends on catching up, and a sequence's slices do not depend on
-// the order in which the step lists its sequences.
+// A step always ingests a sequence's own commits of that step (at most a wide copy). A longer lag is ingested in
+// slices:
+//   batched step: an equal share of kSeqSamCatchupTokens per sequence of the step (at least kSeqSamMinShare), so a
+//                 step spends at most about max(kSeqSamCatchupTokens, n_seqs * kSeqSamMinShare) appends and a
+//                 sequence's slices do not depend on the order in which the step lists its sequences;
+//   C=1 step:     kSeqSamC1Slice (about 1 ms per slice on the host, measure/i5_seq_sam_cost.cpp);
+//   prefill chunk (seconds of GPU work per chunk): kSeqSamPrefillTokens.
 static constexpr uint32_t kSeqSamStepTokens    = 64u;
 static constexpr uint32_t kSeqSamCatchupTokens = 8192u;
 static constexpr uint32_t kSeqSamMinShare      = 512u;
-// A time-sliced prefill chunk (seconds of GPU work per 2048 prompt tokens) ingests up to this many tokens.
+static constexpr uint32_t kSeqSamC1Slice       = 512u;
 static constexpr uint32_t kSeqSamPrefillTokens = 32768u;
 
 inline uint32_t seq_sam_step_allowance(uint32_t lag, uint32_t n_seqs) {
     if (lag <= kSeqSamStepTokens) return lag;
     const uint32_t share = std::max(kSeqSamMinShare, kSeqSamCatchupTokens / std::max(n_seqs, 1u));
     return std::min(lag, share);
+}
+
+inline uint32_t seq_sam_c1_allowance(uint32_t lag) {
+    return lag <= kSeqSamStepTokens ? lag : std::min(lag, kSeqSamC1Slice);
 }
 
 // Restricts SAM stats to SAM nodes that survived trimming, i.e. the ones that are actually
@@ -80,16 +93,19 @@ inline void clamp_sam_stats_to_tree(const DSparkDraftTree& pre_fuse, DSparkDraft
     stats.sam_node_mask  &= (n >= 32u) ? 0xFFFFFFFFu : ((1u << n) - 1u);  // Drop trimmed rows.
 }
 
-// One sequence's index. `sam` is null while the slot is unattached.
+// One sequence's index. `sam` is null while the slot is unattached; `limit` is the most tokens the history may hold
+// (its storage is reserved before the acquire fence, so appends never allocate).
 struct SeqSam {
     SamGraceCtx*   sam = nullptr;
     SessionHistory history{true};
+    uint32_t       limit = 0u;
 
     uint32_t size() const { return uint32_t(history.tokens().size()); }
+    bool caught_up(uint32_t committed) const { return size() == committed; }
 
-    // Appends all_tokens[size(), committed), at most `max_new` of them. A history that is longer than `committed`
-    // or does not end like all_tokens[0, size()) is rebuilt from scratch. True when it holds exactly the committed
-    // tokens afterwards.
+    // Appends all_tokens[size(), committed), at most `max_new` of them and never past `limit`. A history that is
+    // longer than `committed` or does not end like all_tokens[0, size()) is cleared and refilled from the start.
+    // True when it holds exactly the committed tokens afterwards.
     bool sync(const std::vector<uint32_t>& all_tokens, uint32_t committed, uint32_t max_new = UINT32_MAX) {
         committed = uint32_t(std::min<size_t>(committed, all_tokens.size()));
         uint32_t have = size();
@@ -97,25 +113,58 @@ struct SeqSam {
             history.reset(sam);
             have = 0u;
         }
-        const uint32_t n = std::min(committed - have, max_new);
+        const uint32_t room = limit > have ? limit - have : 0u;
+        const uint32_t n = std::min({committed - have, max_new, room});
         history.append(sam, all_tokens.data() + have, n);
         return have + n == committed;
     }
 
-    // Batched-step update of a step with `n_seqs` sequences (seq_sam_step_allowance).
-    bool sync_step(const std::vector<uint32_t>& all_tokens, uint32_t committed, uint32_t n_seqs) {
+    uint32_t lag(uint32_t committed) const {
         const uint32_t have = size();
-        const uint32_t lag = committed >= have ? committed - have : committed;  // A shorter target rebuilds.
-        return sync(all_tokens, committed, seq_sam_step_allowance(lag, n_seqs));
+        return committed >= have ? committed - have : committed;  // A shorter target refills from the start.
+    }
+
+    // Batched-step update of a step with `n_seqs` sequences.
+    bool sync_step(const std::vector<uint32_t>& all_tokens, uint32_t committed, uint32_t n_seqs) {
+        return sync(all_tokens, committed, seq_sam_step_allowance(lag(committed), n_seqs));
     }
 };
 
+// A C=1 step's SAM acceptance observation (SAM-only node mask and accepted path), staged by the verify and fed only
+// once the scheduler commit succeeded.
+struct SeqSamObs {
+    bool     valid = false;
+    uint32_t mask = 0u;
+    uint32_t num_nodes = 0u;
+    uint32_t n_draft = 0u;
+    uint32_t acc_path[DSPARK_MAX_TREE_NODES] = {};
+
+    void stage(uint32_t sam_mask, uint32_t nodes, const uint32_t* path, uint32_t drafted) {
+        valid = true;
+        mask = sam_mask;
+        num_nodes = nodes;
+        n_draft = std::min(drafted, DSPARK_MAX_TREE_NODES - 1u);
+        for (uint32_t i = 0u; i <= n_draft; i++) acc_path[i] = path ? path[i] : 0u;
+    }
+};
+
+// C=1 commit boundary: feeds the staged observation to the sequence's SAM acceptance EMA, then ingests the newly
+// committed tokens (and one C=1 slice of any older lag). A step that fails before this point leaves both untouched.
+inline bool seq_sam_c1_commit(SeqSam& s, SeqSamObs& obs, const std::vector<uint32_t>& all_tokens,
+                              uint32_t committed) {
+    if (obs.valid && s.sam) sam_grace_observe_path(s.sam, obs.mask, obs.num_nodes, obs.acc_path, obs.n_draft);
+    obs.valid = false;
+    return s.sync(all_tokens, committed, seq_sam_c1_allowance(s.lag(committed)));
+}
+
 // Fuses the sequence's SAM / skeleton-SAM continuations into its drafted tree with the C=1 scoring
 // (sam_grace_fuse_tree: best-first selection over the DSpark nodes plus the SAM branches and the leaf stitch), keeping
-// at most `rows` nodes, then restores the DSpark nodes' IRLS metadata. `committed` is the step's anchor position; an
-// index that is not caught up to it proposes nothing. Returns the SAM-only node mask (0: the tree is unchanged).
+// at most `rows` nodes, then restores the DSpark nodes' IRLS metadata. `rows` is a cap: the fused tree may hold fewer
+// nodes than the drafted one (a SAM chain that wins, with no DSpark siblings left to fill the rows) or more (a
+// drafted tree below the cap). `committed` is the step's anchor position; an index that does not hold exactly the
+// committed tokens proposes nothing. Returns the SAM-only node mask (0: the tree is unchanged).
 inline uint32_t fuse_seq_draft(const SeqSam* s, uint32_t committed, uint32_t rows, DSparkDraftTree& tree) {
-    if (!s || !s->sam || rows < 2u || tree.num_nodes == 0u || tree.num_nodes > rows || s->size() != committed) {
+    if (!s || !s->sam || rows < 2u || tree.num_nodes == 0u || tree.num_nodes > rows || !s->caught_up(committed)) {
         return 0u;
     }
     uint32_t h_len = 0u;
@@ -131,7 +180,13 @@ inline uint32_t fuse_seq_draft(const SeqSam* s, uint32_t committed, uint32_t row
     return stats.sam_node_mask;
 }
 
-// Indexes of the scheduler slots. Disabled (get() always null) unless enable() ran at boot.
+// Debug predicate for engine checks: a SAM mask names only non-root rows of a tree of `num_nodes`.
+inline bool sam_mask_in_tree(uint32_t mask, uint32_t num_nodes) {
+    const uint32_t rows = num_nodes >= 32u ? 0xFFFFFFFFu : ((1u << num_nodes) - 1u);
+    return (mask & ~rows) == 0u && (mask & 1u) == 0u;
+}
+
+// Indexes of the scheduler slots plus one spare. Disabled (get() always null) unless enable() ran at boot.
 template <uint32_t N>
 class SeqSamTable {
 public:
@@ -140,64 +195,73 @@ public:
     SeqSamTable& operator=(const SeqSamTable&) = delete;
     ~SeqSamTable() {
         for (auto& s : slots_) sam_grace_free(s.sam);
-        for (auto* c : idle_) sam_grace_free(c);
+        sam_grace_free(spare_.sam);
     }
 
     void enable(const SamGraceConfig& cfg) {
         cfg_ = cfg;
-        idle_.reserve(1u);
         enabled_ = true;
     }
     bool enabled() const { return enabled_; }
 
-    // Called before an acquire's all-rank fence: makes sure one idle context exists. False only when it could not
-    // be allocated; the fence then rejects the request on every rank.
-    bool reserve_spare() {
-        if (!enabled_ || !idle_.empty()) return true;
-        SamGraceCtx* c = nullptr;
+    // Called before an acquire's all-rank fence: makes sure the spare has a context and history storage for
+    // `limit` tokens. False only when that could not be allocated; the fence then rejects the request on every rank.
+    bool reserve_spare(uint32_t limit) {
+        if (!enabled_) return true;
         try {
-            if (sam_grace_init_session(&cfg_, &c) != KIMI_FAST_OK) return false;
+            if (!spare_.sam && sam_grace_init_session(&cfg_, &spare_.sam) != KIMI_FAST_OK) {
+                spare_.sam = nullptr;
+                return false;
+            }
+            spare_.history.reserve(limit);
         } catch (const std::bad_alloc&) {
             return false;
         }
-        idle_.push_back(c);  // Capacity reserved in enable().
+        spare_.limit = limit;
         return true;
     }
 
     // After the acquire created `sid`: hands it the spare, empty. Without a spare the slot stays unattached.
     void attach(uint32_t sid) {
-        if (!enabled_ || sid >= N || idle_.empty()) return;
+        if (!enabled_ || sid >= N || !spare_.sam) return;
         detach(sid);
-        SeqSam& s = slots_[sid];
-        s.sam = idle_.back();
-        idle_.pop_back();
-        s.history.reset(s.sam);
+        std::swap(slots_[sid], spare_);  // the spare now holds the detached (empty) slot
+        slots_[sid].history.reset(slots_[sid].sam);
     }
 
-    // Release: the context becomes the spare (reset when it is attached again), or is freed if a spare exists, so
-    // memory follows the active sequences plus one.
+    // Release: the history storage is freed and the context becomes the spare (reset when it is attached again),
+    // or is freed when a spare exists, so memory follows the active sequences plus one context.
     void detach(uint32_t sid) {
         if (sid >= N || !slots_[sid].sam) return;
-        if (idle_.empty()) {
-            idle_.push_back(slots_[sid].sam);
+        SeqSam& s = slots_[sid];
+        s.history.release();
+        if (!spare_.sam) {
+            spare_.sam = s.sam;
         } else {
-            sam_grace_free(slots_[sid].sam);
+            sam_grace_free(s.sam);
         }
-        slots_[sid].sam = nullptr;
-        slots_[sid].history.reset(nullptr);
+        s.sam = nullptr;
+        s.limit = 0u;
     }
 
     SeqSam* get(uint32_t sid) { return (enabled_ && sid < N && slots_[sid].sam) ? &slots_[sid] : nullptr; }
     const SeqSam* get(uint32_t sid) const {
         return (enabled_ && sid < N && slots_[sid].sam) ? &slots_[sid] : nullptr;
     }
-    size_t idle() const { return idle_.size(); }
+    bool has_spare() const { return spare_.sam != nullptr; }
+    size_t spare_capacity() const { return spare_.history.capacity(); }
+    // History storage held by all slots and the spare, in tokens.
+    size_t retained_tokens() const {
+        size_t n = spare_.history.capacity();
+        for (const auto& s : slots_) n += s.history.capacity();
+        return n;
+    }
 
 private:
     SamGraceConfig cfg_{};
     bool enabled_ = false;
     SeqSam slots_[N];
-    std::vector<SamGraceCtx*> idle_;
+    SeqSam spare_;
 };
 
 }  // namespace kimi::spec_boost

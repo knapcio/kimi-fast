@@ -137,6 +137,25 @@ static_assert(std::is_integral<std::remove_cv_t<decltype(kRawBatchSamDraft)>>::v
               "KIMI_BATCH_SAM_DRAFT must be the integer constant 0 or 1");
 static constexpr bool kBatchSamDraft = kRawBatchSamDraft != 0 && kSamCommittedHistory;
 
+// Checks of the per-sequence SAM wiring at the engine call sites (`-DKIMI_SEQ_SAM_CHECKS=1`; default 0 compiles them
+// out): fusion only on an index that holds exactly the committed tokens, SAM masks only on rows of the tree, the
+// bound C=1 index belongs to the sequence being stepped.
+#ifndef KIMI_SEQ_SAM_CHECKS
+#define KIMI_SEQ_SAM_CHECKS 0
+#endif
+#if KIMI_SEQ_SAM_CHECKS
+#define KIMI_SEQ_SAM_CHECK(cond)                                                                       \
+    do {                                                                                               \
+        if (!(cond)) {                                                                                 \
+            std::fprintf(stderr, "[kimi_fast] per-sequence SAM check failed: %s (%s:%d)\n", #cond,     \
+                         __FILE__, __LINE__);                                                          \
+            std::abort();                                                                              \
+        }                                                                                              \
+    } while (0)
+#else
+#define KIMI_SEQ_SAM_CHECK(cond) do { (void)sizeof(cond); } while (0)
+#endif
+
 // TP6 DSpark fc row split of the sharded projection + fc_allgather: ranks 0..1 own 1216 rows, ranks 2..5 own 1184.
 inline uint32_t dspark_fc_tp6_offset(uint32_t rank) { return (rank < 2u) ? rank * 1216u : 2432u + (rank - 2u) * 1184u; }
 inline uint32_t dspark_fc_tp6_count(uint32_t rank) { return (rank < 2u) ? 1216u : 1184u; }
@@ -883,6 +902,7 @@ struct KimiEngine {
     // sequence whose index the C=1 path reads and feeds, SCHED_INVALID_SEQ for the engine session above.
     spec_boost::SeqSamTable<SCHED_MAX_SEQS> seq_sams;
     uint32_t              c1_sam_sid = SCHED_INVALID_SEQ;
+    spec_boost::SeqSamObs pending_c1_sam{};  // C=1 SAM observation, fed at the step's scheduler commit
     DSparkDraftTree       prev_draft_tree{};
     bool                  has_prev_draft_tree = false;
     // Margin-IRLS estimator the current C=1 draft reads and its verify feeds (null = the DSpark context's own).
@@ -909,31 +929,60 @@ struct KimiEngine {
     uint32_t dspark_budget_B() const { return dspark_cfg.budget_B; }
     DSparkAcceptanceEstimator* seq_irls(uint32_t sid) { return irls_table.select(kIrlsPerSeq, true, sid); }
 
-    // The SAM index and history the C=1 path reads and feeds.
+    // The bound sequence's own index (kBatchSamDraft), or null for the engine session.
     spec_boost::SeqSam* c1_seq_sam() { return seq_sams.get(c1_sam_sid); }
+    // The SAM context the C=1 path queries (bypass, fusion, wide-copy fallback). A sequence's own index is queried
+    // only while it holds exactly the committed tokens (all_tokens minus the pending root); during a catch-up the
+    // C=1 path drafts without SAM. Both sides of the test are identical on every rank.
     SamGraceCtx* c1_sam() {
         auto* s = c1_seq_sam();
-        return s ? s->sam : sam_ctx;
+        if (!s) return sam_ctx;
+        const auto& m = batch_seqs[c1_sam_sid];
+        return (m.in_decode && s->size() + 1u == m.all_tokens.size()) ? s->sam : nullptr;
     }
     spec_boost::SessionHistory& c1_history() {
         auto* s = c1_seq_sam();
         return s ? s->history : session;
     }
-    // Scheduler sequence `sid` enters the C=1 path: from now on it reads and feeds the sequence's own index. False
-    // (the engine session stays in use) when the sequence has none.
+    // Scheduler sequence `sid` enters the C=1 path: from now on it queries the sequence's own index. False (the
+    // engine session stays in use) when the sequence has none.
     bool bind_seq_sam(uint32_t sid) {
         c1_sam_sid = seq_sams.get(sid) ? sid : SCHED_INVALID_SEQ;
         return c1_sam_sid != SCHED_INVALID_SEQ;
     }
-    // A C=1 prefill that starts at m.prefill_pos > 0 (prefix hit, or entry mid-prefill): the C=1 history must hold
-    // the prompt prefix. The sequence's own index only appends what it lacks; the engine session is re-ingested.
+    // A C=1 prefill that starts at m.prefill_pos > 0 (prefix hit, or entry mid-prefill): the engine session is
+    // re-ingested from the prompt prefix; a sequence's own index catches up at the prefill commits instead.
     void c1_sam_prompt_prefix(const BatchSeqMeta& m) {
-        if (auto* s = c1_seq_sam()) {
-            s->sync(m.prompt_tokens, m.prefill_pos);
-            return;
-        }
+        if (c1_seq_sam()) return;
         session.reset(sam_ctx);
         session.append(sam_ctx, m.prompt_tokens.data(), m.prefill_pos);
+    }
+    // A prefill chunk of `m` was finalized by the scheduler: advance the prefill position and catch the sequence's
+    // own index up (at most kSeqSamPrefillTokens per chunk, against seconds of GPU work).
+    void prefill_chunk_committed(BatchSeqMeta& m, uint32_t chunk) {
+        m.prefill_pos += chunk;
+        if (auto* s = seq_sams.get(m.seq_id)) s->sync(m.prompt_tokens, m.prefill_pos, spec_boost::kSeqSamPrefillTokens);
+    }
+    // A C=1 decode step of `sid` committed in the scheduler and all_tokens holds its tokens: feed the staged SAM
+    // observation and ingest the new tokens plus one C=1 slice of any older lag.
+    void c1_step_committed(uint32_t sid) {
+        auto* s = seq_sams.get(sid);
+        KIMI_SEQ_SAM_CHECK(!s || c1_sam_sid == sid);
+        KIMI_SEQ_SAM_CHECK(!pending_c1_sam.valid || spec_boost::sam_mask_in_tree(pending_c1_sam.mask,
+                                                                                 pending_c1_sam.num_nodes));
+        if (s) spec_boost::seq_sam_c1_commit(*s, pending_c1_sam, batch_seqs[sid].all_tokens,
+                                             uint32_t(batch_seqs[sid].all_tokens.size() - 1u));
+        pending_c1_sam.valid = false;
+    }
+    // Token storage a sequence's index reserves at acquire: every token it can commit.
+    uint32_t seq_sam_limit(uint32_t n_prompt, uint32_t max_tokens) const {
+        const uint64_t cap = uint64_t(max_context_tokens) + 1u;
+        return uint32_t(max_tokens ? std::min<uint64_t>(uint64_t(n_prompt) + max_tokens, cap) : cap);
+    }
+    uint32_t active_seq_count() const {
+        uint32_t n = 0u;
+        for (const auto& m : batch_seqs) n += m.active ? 1u : 0u;
+        return n;
     }
 
     // Event-gated H2D staging (waits before overwriting ANY pinned H2D buffer: state, depths, abs_pos!)

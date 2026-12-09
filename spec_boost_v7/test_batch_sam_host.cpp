@@ -2,16 +2,24 @@
 // into their DSpark trees and that the C=1 path shares.
 //
 //   1. Two sequences with different histories, interleaved over batched steps: each tree gets its own sequence's
-//      copy continuation, never the other's.
+//      copy continuation, never the other's; fusing one tree leaves the other trees of the step untouched.
 //   2. The trees and SAM masks do not depend on the order in which a step lists its sequences, including while
 //      long histories are still being caught up.
-//   3. After prefill, C=1 commits, batched steps, a return to C=1, a one-row step and a prefix-cache catch-up, the
-//      index holds exactly the committed tokens (never the pending root) and answers like a fresh SAM built from them.
-//   4. A lag longer than the step allowance is ingested in bounded slices; no fusion until the index is caught up.
-//   5. Pool: a context reused by another sequence answers like a fresh one; a disabled table has no indexes.
-//   6. Fusion keeps the allotted rows, leaves a tree without a match bit-identical, keeps a valid topology and the
-//      DSpark nodes' IRLS metadata, and marks exactly the SAM-only nodes.
+//   3. After C=1 prefill chunks, C=1 commits, batched steps, a return to C=1, a one-row step and a prefix-cache
+//      catch-up, the index holds exactly the committed tokens (never the pending root) and answers like a fresh SAM.
+//   4. A batched lag longer than the step allowance is ingested in bounded slices; no fusion until caught up.
+//   5. Pool: a context reused by another sequence answers like a fresh one, a released index keeps no history
+//      storage, one spare at most; a disabled table has no indexes.
+//   6. Fusion stays within the row cap with a valid topology (root kept, parent before child, depth = parent depth
+//      + 1, no duplicate (parent, token)), leaves a tree without a match bit-identical, keeps the DSpark nodes' IRLS
+//      metadata and marks exactly the SAM-only nodes.
 //   7. The per-sequence fusion equals sam_grace_fuse_tree on an engine-style context fed the same tokens.
+//   8. A C=1 step whose commit fails after drafting leaves the index at the committed position and the SAM
+//      acceptance unchanged; a successful commit feeds both.
+//   9. A C=1 lag is ingested in kSeqSamC1Slice slices; the C=1 query gate stays closed until the index is caught up.
+//  10. The index never holds more than its reserved limit.
+//  11. After attach, fusion, batched and C=1 ingest (including SAM recent-half rebuilds and skeleton rebases),
+//      release and reuse of the spare allocate nothing.
 //
 // Build: make -C spec_boost_v7 test_batch_sam_host                (CUDA headers from CUDA_HOME)
 //        make -C spec_boost_v7 test_batch_sam_host HOST_STUBS=1   (no CUDA toolkit required)
@@ -19,8 +27,25 @@
 
 #include <algorithm>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
+#include <new>
 #include <vector>
+
+// Allocation counter for [11].
+static bool g_count_allocs = false;
+static size_t g_allocs = 0u;
+static void* counted_alloc(std::size_t n) {
+    if (g_count_allocs) g_allocs++;
+    if (void* p = std::malloc(n ? n : 1u)) return p;
+    throw std::bad_alloc();
+}
+void* operator new(std::size_t n) { return counted_alloc(n); }
+void* operator new[](std::size_t n) { return counted_alloc(n); }
+void operator delete(void* p) noexcept { std::free(p); }
+void operator delete[](void* p) noexcept { std::free(p); }
+void operator delete(void* p, std::size_t) noexcept { std::free(p); }
+void operator delete[](void* p, std::size_t) noexcept { std::free(p); }
 
 namespace {
 
@@ -41,7 +66,15 @@ using kimi::spec_boost::SeqSamTable;
 using kimi::spec_boost::fuse_seq_draft;
 
 constexpr uint32_t kSlots = 8u;
+constexpr uint32_t kLimit = 1u << 20;
 using Table = SeqSamTable<kSlots>;
+
+// Acquire: reserve before the fence, attach after.
+SeqSam& attach(Table& tab, uint32_t sid, uint32_t limit = kLimit) {
+    CHECK(tab.reserve_spare(limit), "reserve_spare");
+    tab.attach(sid);
+    return *tab.get(sid);
+}
 
 SamGraceConfig engine_cfg() {
     SamGraceConfig c = sam_grace_default_config();
@@ -78,11 +111,19 @@ DSparkDraftTree dspark_tree(uint32_t root, uint32_t nodes, uint32_t pos, uint32_
 
 bool same_tree(const DSparkDraftTree& a, const DSparkDraftTree& b) { return std::memcmp(&a, &b, sizeof(a)) == 0; }
 
-bool valid_topology(const DSparkDraftTree& t, uint32_t rows) {
-    if (t.num_nodes == 0u || t.num_nodes > rows || t.parents[0] != -1) return false;
+// A fused tree a verify step can take: within the row cap, the drafted root kept, every parent before its child,
+// depth = parent depth + 1, ancestor masks consistent, and no two children of a node with the same token.
+bool valid_topology(const DSparkDraftTree& t, uint32_t rows, const DSparkDraftTree& drafted) {
+    if (t.num_nodes == 0u || t.num_nodes > rows || t.parents[0] != -1 || t.depths[0] != 0u) return false;
+    if (t.tokens[0] != drafted.tokens[0] || t.root_kv_len != drafted.root_kv_len) return false;
     for (uint32_t i = 1u; i < t.num_nodes; i++) {
-        if (t.parents[i] < 0 || uint32_t(t.parents[i]) >= i) return false;
-        if (t.depths[i] != t.depths[t.parents[i]] + 1u || t.depths[i] >= rows) return false;
+        const int32_t p = t.parents[i];
+        if (p < 0 || uint32_t(p) >= i) return false;
+        if (t.depths[i] != t.depths[p] + 1u || t.depths[i] >= rows) return false;
+        if (t.ancestor_mask[i] != (t.ancestor_mask[p] | (1u << i))) return false;
+        for (uint32_t j = 1u; j < i; j++) {
+            if (t.parents[j] == p && t.tokens[j] == t.tokens[i]) return false;
+        }
     }
     return true;
 }
@@ -138,9 +179,18 @@ struct StepOut {
 std::vector<StepOut> batched_step(Table& tab, std::vector<Seq*> order, uint32_t rows) {
     std::vector<StepOut> out(order.size());
     for (size_t i = 0; i < order.size(); i++) {
+        out[i].tree = dspark_tree(order[i]->all.back(), rows, order[i]->committed(), order[i]->sid);
+    }
+    for (size_t i = 0; i < order.size(); i++) {
         Seq& s = *order[i];
-        out[i].tree = dspark_tree(s.all.back(), rows, s.committed(), s.sid);
+        std::vector<StepOut> before = out;
+        const DSparkDraftTree drafted = out[i].tree;
         out[i].mask = fuse_seq_draft(tab.get(s.sid), s.committed(), rows, out[i].tree);
+        CHECK(valid_topology(out[i].tree, rows, drafted), "sid %u: fused tree topology", s.sid);
+        CHECK(kimi::spec_boost::sam_mask_in_tree(out[i].mask, out[i].tree.num_nodes), "sid %u: mask in tree", s.sid);
+        for (size_t j = 0; j < order.size(); j++) {
+            if (j != i) CHECK(same_tree(out[j].tree, before[j].tree), "fusing sid %u touched another tree", s.sid);
+        }
     }
     for (size_t i = 0; i < order.size(); i++) {
         Seq& s = *order[i];
@@ -174,11 +224,7 @@ void test_two_sequences_interleaved() {
     tab.enable(engine_cfg());
     Seq a = make_seq(1u, 1000u, 37u, 100u, 400u);  // "code" repeated with period 37
     Seq b = make_seq(4u, 5000u, 23u, 60u, 400u);   // "JSON" repeated with period 23
-    for (Seq* s : {&a, &b}) {
-        CHECK(tab.reserve_spare(), "reserve");
-        tab.attach(s->sid);
-        CHECK(tab.get(s->sid)->sync(s->all, s->committed()), "prefill sync");
-    }
+    for (Seq* s : {&a, &b}) CHECK(attach(tab, s->sid).sync(s->all, s->committed()), "prefill sync");
     uint32_t acc_a = 0u, acc_b = 0u, steps = 0u;
     for (uint32_t step = 0u; step < 12u; step++, steps++) {
         const auto out = batched_step(tab, {&a, &b}, 8u);
@@ -202,8 +248,8 @@ void test_order_independent() {
     Seq a1 = make_seq(0u, 1000u, 37u, 100u, 30000u), b1 = make_seq(2u, 5000u, 23u, 20000u, 30000u),
         c1 = make_seq(5u, 7000u, 51u, 300u, 30000u);
     Seq a2 = a1, b2 = b1, c2 = c1;
-    for (auto* p : {&a1, &b1, &c1}) { t1.reserve_spare(); t1.attach(p->sid); }
-    for (auto* p : {&c2, &a2, &b2}) { t2.reserve_spare(); t2.attach(p->sid); }
+    for (auto* p : {&a1, &b1, &c1}) attach(t1, p->sid);
+    for (auto* p : {&c2, &a2, &b2}) attach(t2, p->sid);
     for (uint32_t step = 0u; step < 12u; step++) {
         const auto o1 = batched_step(t1, {&a1, &b1, &c1}, 6u);
         const auto o2 = batched_step(t2, {&c2, &b2, &a2}, 6u);
@@ -245,38 +291,32 @@ void test_committed_only_after_mixed_steps() {
     std::printf("[3] committed-only history after mixed C=1 / batched steps\n");
     Table tab;
     tab.enable(engine_cfg());
+    using kimi::spec_boost::kSeqSamPrefillTokens;
     Seq a = make_seq(3u, 2000u, 41u, 0u, 3000u);
-    a.all.clear();
-    tab.reserve_spare();
-    tab.attach(a.sid);
-    SeqSam& s = *tab.get(a.sid);
-    // C=1 prefill of 300 tokens in two chunks (exec_prefill_local: reset at position 0, then append chunks).
-    s.history.reset(s.sam);
-    s.history.append(s.sam, a.text.data(), 200u);
-    s.history.append(s.sam, a.text.data() + 200u, 100u);
+    const std::vector<uint32_t> prompt(a.text.begin(), a.text.begin() + 300);
+    SeqSam& s = attach(tab, a.sid);
+    kimi::spec_boost::SeqSamObs obs;
+    // C=1 prefill of 300 tokens in two chunks, each ingested when the scheduler finalizes it.
+    CHECK(!s.sync(prompt, 200u, kSeqSamPrefillTokens) || s.size() == 200u, "chunk 1");
+    CHECK(s.sync(prompt, 300u, kSeqSamPrefillTokens), "chunk 2");
     a.all.assign(a.text.begin(), a.text.begin() + 301u);  // prompt + first emitted token (the root)
-    // C=1 spec commits: root + accepted drafts (c1_note_spec_commit), five steps of 4 tokens.
+    // C=1 spec commits: root + accepted drafts, five steps of 4 tokens, fed at the commit boundary.
     for (int k = 0; k < 5; k++) {
-        const uint32_t c = a.committed();
-        s.history.append(s.sam, a.text.data() + c, 4u);
         for (int j = 0; j < 4; j++) a.all.push_back(a.text[a.all.size()]);
+        CHECK(kimi::spec_boost::seq_sam_c1_commit(s, obs, a.all, a.committed()), "C=1 commit");
     }
     CHECK(s.size() == a.committed(), "C=1 commits keep history == committed (%u vs %u)", s.size(), a.committed());
     // Batched steps with a peer.
     Seq b = make_seq(6u, 6000u, 29u, 500u, 3000u);
-    tab.reserve_spare();
-    tab.attach(b.sid);
+    attach(tab, b.sid);
     for (int k = 0; k < 6; k++) batched_step(tab, {&a, &b}, 5u);
     CHECK(s.size() == a.committed(), "batched commits synced (%u vs %u)", s.size(), a.committed());
-    // Back to C=1: the switch syncs (no rebuild), then a one-row step appends its root.
-    CHECK(s.sync(a.all, a.committed()), "switch sync");
-    s.history.append(s.sam, &a.all.back(), 1u);
+    // Back to C=1: the switch does nothing; a one-row step commits its root.
     a.all.push_back(a.text[a.all.size()]);
-    CHECK(s.size() == a.committed(), "one-row step");
+    CHECK(kimi::spec_boost::seq_sam_c1_commit(s, obs, a.all, a.committed()), "one-row step");
     // Another shared period, with a new peer that arrives with a 12000-token prefix-cache hit.
     Seq c = make_seq(7u, 9000u, 61u, 12000u, 14000u);
-    tab.reserve_spare();
-    tab.attach(c.sid);
+    attach(tab, c.sid);
     for (int k = 0; k < 12; k++) batched_step(tab, {&a, &c, &b}, 4u);
     for (Seq* q : {&a, &b, &c}) {
         const SeqSam& idx = *tab.get(q->sid);
@@ -297,9 +337,7 @@ void test_catch_up_is_bounded() {
     Table tab;
     tab.enable(engine_cfg());
     Seq a = make_seq(1u, 3000u, 97u, 20000u, 21000u);
-    tab.reserve_spare();
-    tab.attach(a.sid);
-    SeqSam& s = *tab.get(a.sid);
+    SeqSam& s = attach(tab, a.sid);
     uint32_t steps = 0u;
     bool fused_early = false;
     while (s.size() != a.committed() && steps < 100u) {
@@ -320,24 +358,27 @@ void test_catch_up_is_bounded() {
 }
 
 void test_pool_reuse() {
-    std::printf("[5] pool reuse and disabled table\n");
+    std::printf("[5] pool reuse, released storage, disabled table\n");
     Table off;
-    CHECK(off.reserve_spare() && off.idle() == 0u, "disabled table allocates nothing");
+    CHECK(off.reserve_spare(kLimit) && !off.has_spare(), "disabled table allocates nothing");
     off.attach(1u);
     CHECK(off.get(1u) == nullptr, "disabled table has no index");
     Table tab;
     tab.enable(engine_cfg());
     CHECK(tab.get(2u) == nullptr && tab.get(kSlots) == nullptr, "unattached / out of range");
-    tab.reserve_spare();
-    tab.attach(2u);
-    Seq x = make_seq(2u, 4000u, 19u, 2000u, 2100u);
-    tab.get(2u)->sync(x.all, x.committed());
-    SamGraceCtx* used = tab.get(2u)->sam;
+    Seq x = make_seq(2u, 4000u, 19u, 200000u, 200100u);
+    SeqSam& sx = attach(tab, 2u, 300000u);
+    CHECK(sx.history.capacity() >= 300000u && sx.limit == 300000u, "history storage reserved at acquire");
+    sx.sync(x.all, x.committed());
+    SamGraceCtx* used = sx.sam;
     tab.detach(2u);
-    CHECK(tab.get(2u) == nullptr && tab.idle() == 1u, "detach returns the context");
-    CHECK(tab.reserve_spare() && tab.idle() == 1u, "an idle context is reused, not allocated");
+    CHECK(tab.get(2u) == nullptr && tab.has_spare() && tab.retained_tokens() == 0u,
+          "detach keeps the context as the spare and frees the history storage (%zu tokens kept)",
+          tab.retained_tokens());
+    CHECK(tab.reserve_spare(1000u) && tab.has_spare(), "the spare is reused, not reallocated");
     tab.attach(5u);
-    CHECK(tab.get(5u) && tab.get(5u)->sam == used && tab.get(5u)->size() == 0u, "reused context starts empty");
+    CHECK(tab.get(5u) && tab.get(5u)->sam == used && tab.get(5u)->size() == 0u && tab.get(5u)->limit == 1000u,
+          "reused context starts empty with the new limit");
     SamQueryResult q{};
     sam_grace_query(tab.get(5u)->sam, x.all.data() + x.committed() - 8u, 8u, &q);
     CHECK(q.num_branches == 0u, "nothing of the previous sequence survives");
@@ -345,21 +386,18 @@ void test_pool_reuse() {
     tab.get(5u)->sync(y.all, y.committed());
     const std::vector<uint32_t> want(y.all.begin(), y.all.end() - 1);
     CHECK(answers_like_fresh(*tab.get(5u), want, true), "reused context answers like a fresh one");
-    tab.reserve_spare();
-    tab.attach(6u);
-    CHECK(tab.get(6u) && tab.get(6u)->sam != used && tab.idle() == 0u, "a second sequence gets a new context");
+    attach(tab, 6u);
+    CHECK(tab.get(6u) && tab.get(6u)->sam != used && !tab.has_spare(), "a second sequence gets a new context");
     tab.detach(5u);
     tab.detach(6u);
-    CHECK(tab.idle() == 1u && !tab.get(5u) && !tab.get(6u), "at most one spare is kept");
+    CHECK(tab.has_spare() && !tab.get(5u) && !tab.get(6u), "at most one spare is kept");
 }
 
 void test_fusion_properties() {
     std::printf("[6] fusion keeps rows, topology and IRLS metadata\n");
     Table tab;
     tab.enable(engine_cfg());
-    tab.reserve_spare();
-    tab.attach(0u);
-    SeqSam& s = *tab.get(0u);
+    SeqSam& s = attach(tab, 0u);
     Seq a = make_seq(0u, 1000u, 37u, 200u, 400u);
     s.sync(a.all, a.committed());
     for (uint32_t rows : {2u, 3u, 4u, 6u, 8u, 16u}) {
@@ -367,7 +405,7 @@ void test_fusion_properties() {
         const DSparkDraftTree pre = t;
         const uint32_t mask = fuse_seq_draft(&s, a.committed(), rows, t);
         CHECK(mask != 0u && (mask & 1u) == 0u, "rows %u: SAM rows proposed, root never", rows);
-        CHECK(valid_topology(t, rows), "rows %u: topology / row budget", rows);
+        CHECK(valid_topology(t, rows, pre), "rows %u: topology / row cap", rows);
         for (uint32_t i = 1u; i < t.num_nodes; i++) {
             const bool sam = (mask >> i) & 1u;
             const bool from_dspark = t.tokens[i] >= 80000u;
@@ -388,9 +426,7 @@ void test_fusion_properties() {
     }
     // No match: a root never seen after this history (and a history that never repeats) leaves the tree unchanged.
     Seq n = make_seq(1u, 50000u, 100000u, 300u, 400u);
-    tab.reserve_spare();
-    tab.attach(1u);
-    tab.get(1u)->sync(n.all, n.committed());
+    attach(tab, 1u).sync(n.all, n.committed());
     DSparkDraftTree t = dspark_tree(n.all.back(), 8u, n.committed(), 4u);
     const DSparkDraftTree pre = t;
     CHECK(fuse_seq_draft(tab.get(1u), n.committed(), 8u, t) == 0u && same_tree(t, pre), "no match: unchanged");
@@ -400,6 +436,12 @@ void test_fusion_properties() {
     CHECK(fuse_seq_draft(&s, a.committed() + 1u, 8u, t) == 0u && same_tree(t, pre2), "lagging index: unchanged");
     CHECK(fuse_seq_draft(&s, a.committed(), 4u, t) == 0u && same_tree(t, pre2), "oversized tree: unchanged");
     CHECK(fuse_seq_draft(nullptr, a.committed(), 8u, t) == 0u && same_tree(t, pre2), "no index: unchanged");
+    // The row count is a cap, not a fill: a root-only draft at k = 8 grows to the SAM chain, and a full draft whose
+    // SAM chain wins can end below the cap only if the pool runs out of candidates.
+    DSparkDraftTree r = dspark_tree(a.all.back(), 1u, a.committed(), 2u);
+    const DSparkDraftTree r0 = r;
+    CHECK(fuse_seq_draft(&s, a.committed(), 8u, r) != 0u && r.num_nodes > 1u && valid_topology(r, 8u, r0),
+          "root-only draft carries the SAM chain within the cap (%u nodes)", r.num_nodes);
 }
 
 void test_matches_c1_fusion() {
@@ -410,9 +452,7 @@ void test_matches_c1_fusion() {
     sam_grace_set_session_only(c1, 1u);
     Table tab;
     tab.enable(cfg);
-    tab.reserve_spare();
-    tab.attach(0u);
-    SeqSam& s = *tab.get(0u);
+    SeqSam& s = attach(tab, 0u);
     // A history with exact repeats and a renamed repeat (skeleton branch).
     std::vector<uint32_t> text;
     for (int rep = 0; rep < 6; rep++) {
@@ -437,6 +477,108 @@ void test_matches_c1_fusion() {
     sam_grace_free(c1);
 }
 
+void test_c1_commit_boundary() {
+    std::printf("[8] C=1 commit failure leaves the index and SAM acceptance untouched\n");
+    Table tab;
+    tab.enable(engine_cfg());
+    Seq a = make_seq(1u, 1000u, 37u, 300u, 600u);
+    SeqSam& s = attach(tab, a.sid);
+    s.sync(a.all, a.committed());
+    kimi::spec_boost::SeqSamObs obs;
+    for (int step = 0; step < 4; step++) {
+        DSparkDraftTree t = dspark_tree(a.all.back(), 8u, a.committed(), 1u);
+        const uint32_t mask = fuse_seq_draft(&s, a.committed(), 8u, t);
+        uint32_t path[DSPARK_MAX_TREE_NODES + 1] = {};
+        const uint32_t n = accept_path(t, a.truth(DSPARK_MAX_TREE_NODES), path);
+        const float ema0 = sam_grace_ema_acceptance(s.sam);
+        obs.stage(mask, t.num_nodes, path, n);  // the verify stages its observation
+        if (step % 2 == 0) {
+            obs.valid = false;  // the scheduler commit failed: the next verify starts with no observation
+            CHECK(s.size() == a.committed() && sam_grace_ema_acceptance(s.sam) == ema0,
+                  "step %d: failed commit leaves index (%u vs %u) and EMA", step, s.size(), a.committed());
+            continue;
+        }
+        for (uint32_t k = 0u; k <= n; k++) a.all.push_back(a.text[a.all.size()]);
+        CHECK(kimi::spec_boost::seq_sam_c1_commit(s, obs, a.all, a.committed()), "step %d: commit", step);
+        CHECK(s.size() == a.committed() && !obs.valid, "step %d: index at committed_pos", step);
+        CHECK(n == 0u || sam_grace_ema_acceptance(s.sam) != ema0, "step %d: SAM acceptance fed", step);
+    }
+}
+
+void test_c1_catch_up() {
+    std::printf("[9] bounded C=1 catch-up behind a closed query gate\n");
+    using kimi::spec_boost::kSeqSamC1Slice;
+    Table tab;
+    tab.enable(engine_cfg());
+    Seq a = make_seq(1u, 3000u, 97u, 100000u, 110000u);
+    SeqSam& s = attach(tab, a.sid);
+    s.sync(a.all, 4000u);  // a batched period indexed only part of a prefix-cache hit
+    kimi::spec_boost::SeqSamObs obs;
+    uint32_t steps = 0u, gated = 0u;
+    while (steps < 1000u) {
+        const bool open = s.size() + 1u == a.all.size();  // KimiEngine::c1_sam()
+        if (open) break;
+        gated++;
+        DSparkDraftTree t = dspark_tree(a.all.back(), 8u, a.committed(), 1u);
+        const DSparkDraftTree t0 = t;
+        CHECK(fuse_seq_draft(&s, a.committed(), 8u, t) == 0u && same_tree(t, t0), "no proposals while gated");
+        const uint32_t before = s.size();
+        a.all.push_back(a.text[a.all.size()]);  // a one-row step commits its root
+        kimi::spec_boost::seq_sam_c1_commit(s, obs, a.all, a.committed());
+        CHECK(s.size() - before <= kSeqSamC1Slice, "slice %u > %u", s.size() - before, kSeqSamC1Slice);
+        steps++;
+    }
+    CHECK(s.size() == a.committed(), "caught up after %u steps", steps);
+    std::printf("  96K-token lag caught up in %u C=1 steps of at most %u tokens\n", gated, kSeqSamC1Slice);
+}
+
+void test_limit() {
+    std::printf("[10] the index never exceeds its reserved limit\n");
+    Table tab;
+    tab.enable(engine_cfg());
+    Seq a = make_seq(1u, 1000u, 37u, 3000u, 3100u);
+    SeqSam& s = attach(tab, a.sid, 2000u);
+    CHECK(!s.sync(a.all, a.committed()) && s.size() == 2000u, "stops at the limit (%u)", s.size());
+    DSparkDraftTree t = dspark_tree(a.all.back(), 8u, a.committed(), 1u);
+    CHECK(fuse_seq_draft(&s, a.committed(), 8u, t) == 0u, "an index stopped at its limit proposes nothing");
+}
+
+void test_no_allocation_after_attach() {
+    std::printf("[11] no allocation after attach\n");
+    Table tab;
+    tab.enable(engine_cfg());
+    Seq a = make_seq(1u, 1000u, 37u, 2000u, 90000u);
+    Seq b = make_seq(2u, 5000u, 23u, 30000u, 90000u);
+    a.all.reserve(a.text.size());
+    b.all.reserve(b.text.size());
+    SeqSam& sa = attach(tab, a.sid, 100000u);
+    SeqSam& sb = attach(tab, b.sid, 100000u);
+    kimi::spec_boost::SeqSamObs obs;
+    tab.detach(7u);
+    g_allocs = 0u;
+    g_count_allocs = true;
+    for (uint32_t step = 0u; a.all.size() + 20u < a.text.size() && b.all.size() + 20u < b.text.size(); step++) {
+        for (Seq* q : {&a, &b}) {
+            SeqSam& s = (q == &a) ? sa : sb;
+            DSparkDraftTree t = dspark_tree(q->all.back(), 8u, q->committed(), 1u);
+            fuse_seq_draft(&s, q->committed(), 8u, t);
+            const uint32_t n = 1u + step % 16u;  // commits up to a wide copy's worth of tokens
+            for (uint32_t k = 0u; k < n; k++) q->all.push_back(q->text[q->all.size()]);
+        }
+        sa.sync_step(a.all, a.committed(), 2u);
+        if (step % 3u == 0u) {
+            kimi::spec_boost::seq_sam_c1_commit(sb, obs, b.all, b.committed());
+        } else {
+            sb.sync_step(b.all, b.committed(), 2u);
+        }
+    }
+    tab.detach(a.sid);  // release frees; the context becomes the spare
+    tab.attach(6u);     // reuse of the spare
+    g_count_allocs = false;
+    CHECK(g_allocs == 0u, "%zu allocation(s) after attach", g_allocs);
+    CHECK(sb.size() + 1u >= 80000u && tab.get(6u) != nullptr, "the run crossed SAM rebuilds (b at %u)", sb.size());
+}
+
 }  // namespace
 
 int main() {
@@ -447,6 +589,10 @@ int main() {
     test_pool_reuse();
     test_fusion_properties();
     test_matches_c1_fusion();
+    test_c1_commit_boundary();
+    test_c1_catch_up();
+    test_limit();
+    test_no_allocation_after_attach();
     if (g_fail) {
         std::printf("test_batch_sam_host: %d check(s) FAILED\n", g_fail);
         return 1;
