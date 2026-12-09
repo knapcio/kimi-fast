@@ -286,6 +286,8 @@ struct BatchSeqMeta {
     // Concurrent prefill slices granted to other sequences since this sequence's last prefill slice (identical on
     // every rank; sched_v7/prefill_pick.h).
     uint32_t              pf_waited = 0u;
+    // Served concurrent prefill slices left before a refused prefill candidate ranks with the others again.
+    uint32_t              pf_deferred = 0u;
     uint32_t              nvme_spilled_blocks = 0u;
     uint32_t              next_input_token = 0u;
     uint32_t              top_logprobs = 0u;
@@ -668,18 +670,33 @@ struct KimiEngine {
     uint32_t conc_pf_dec_budget   = 0u;     // Lockstep decode-burst counter across all ranks
     uint32_t conc_pf_short_rr     = 0u;     // Lockstep round-robin cursor for short-tail peers
     // A C=1 prefill returns to the caller after every page-aligned chunk. Between two such calls the engine-owned
-    // working state (KDA/conv scratch, ctx_pools, the C=1 DSpark context and SAM session, pending drafter taps) still
-    // holds exactly what the sequence's own earlier chunks left, so the next call continues the same run: same chunk
-    // plan, same kernels, no state restore. The record is identical on every rank (set and cleared only by lockstep
-    // operations): every batch step clears it on entry and only a C=1 prefill of `sid` that returns before the end of
-    // the prompt (or with an agreed pre-forward rejection) sets it again; releasing `sid` clears it. Admitting another
-    // sequence leaves it alone: acquire touches scheduler pools and the new sequence's tables only.
+    // single-sequence working state (KDA/conv scratch, ctx_pools, the C=1 DSpark context and SAM session, pending
+    // drafter taps) still holds exactly what the sequence's own earlier chunks left, so the next call continues the
+    // same run: same chunk plan, same kernels, no state restore. The record is identical on every rank (set and
+    // cleared only by lockstep operations): every batch step clears it on entry and only a C=1 prefill of `sid` that
+    // returns before the end of the prompt (or with an agreed pre-forward rejection) sets it again; releasing `sid`
+    // clears it. Admitting another sequence leaves it alone: acquire touches scheduler pools and the new sequence's
+    // tables only.
+    // The run does not rely on those clears alone: it also records the working-state stamp (c1_work_gen) it left, and
+    // continues only if the stamp is unchanged, i.e. no writer of that state ran on this rank since it paused.
     struct C1PrefillRun {
         uint32_t sid        = SCHED_INVALID_SEQ;
         uint32_t origin_pos = 0u;  // prefill position at which the run's first call started
         uint32_t max_chunk  = 0u;  // chunk bound fixed at that first call
+        uint64_t work_gen   = 0u;  // c1_work_gen after the run's last write
     };
     C1PrefillRun c1_pf_run;
+    // Stamp of the single-sequence working state. Every function that writes it calls touch_c1_work() first: the
+    // forwards (exec_prefill_local, exec_verify_local, exec_commit_local, exec_prefill_sharded_v8,
+    // exec_batched_forward_v8) and the restores (sync_kda_slot_to_engine, sync_sched_pages_to_ctx_pools,
+    // reset_dspark_ctx). That covers the single-session API (prefill / verify / commit, on rank 0 and on followers),
+    // C=1 decode, wide and isolated copies, the concurrent prefill slice, decode bursts and batched steps. These run
+    // in lockstep, so whether the stamp moved since a run paused is the same on every rank.
+    uint64_t c1_work_gen = 0u;
+    void touch_c1_work() {
+        ++c1_work_gen;
+        c1_pf_run = C1PrefillRun{};
+    }
 
     // v8 Continuous Batching (C=1..16) + 1M-3M 6-Way Sharded BF16 KV + 256-Tok Radix Prefix Cache!
     SchedEngine*   sched = nullptr;
@@ -1055,6 +1072,7 @@ struct KimiEngine {
 
     // Called on every C=1 session start / prefix switch.
     void reset_dspark_ctx() {
+        touch_c1_work();
         if (dspark_ctx) dspark_tree_reset(dspark_ctx);
         // Scheduler sequences carry their own estimator; the context's serves single-session API callers.
         if (dspark_ctx && kIrlsPerSeq) dspark_tree_reset_acceptance_estimator(dspark_ctx);

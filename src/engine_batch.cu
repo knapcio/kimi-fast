@@ -2222,6 +2222,7 @@ void KimiEngine::launch_uu_and_compact_kv(
 }
 
 bool KimiEngine::sync_kda_slot_to_engine(uint32_t slot, cudaStream_t st) {
+    touch_c1_work();
     if (!sched || slot == SCHED_INVALID_SLOT) return false;
     float* kda_slab = sched_v7_get_kda_state_slab(sched);
     __nv_bfloat16* conv_slab = sched_v7_get_kda_conv_slab(sched);
@@ -2347,6 +2348,7 @@ bool KimiEngine::sync_sched_pages_to_ctx_pools_sharded(uint32_t seq_id, uint32_t
 
 // Copy cached KV pages [0..num_tokens-1] from sched_v7 -> ctx_pools[]!
 bool KimiEngine::sync_sched_pages_to_ctx_pools(uint32_t seq_id, uint32_t num_tokens, cudaStream_t st) {
+    touch_c1_work();
     if (!sched || ctx_pools.empty()) return false;
     SchedSeqInfo info{};
     if (sharded_kv && sched_v7_seq_info(sched, seq_id, &info) != SCHED_OK) return false;
@@ -5633,6 +5635,7 @@ bool BatchStep::record_batched_step_body(bool in_graph, uint32_t eff_keys_arg, u
 // Unified C=1..16 Continuous Batching Forward Pass (Batched MLA/DSA, UU Compact KV, CUDA Graph!)
 int32_t KimiEngine::exec_batched_forward_v8(const uint32_t* active_seqs, uint32_t n_active,
                                             KimiBatchSeqResult* out_results) {
+    touch_c1_work();
     if (!sched || !graphs_captured) return KIMI_BATCH_ERR_STATE;
     BatchStep step{*this, active_seqs, n_active, out_results};
     auto rc = step.prepare_arena_and_validate();

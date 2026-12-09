@@ -37,8 +37,9 @@ extern "C" {
 // even if the stored KV / KDA format is unchanged. 1: KDA reclaim spares branch checkpoints on its first pass.
 // 2: an admission that only lacks a KDA root detaches a cache-owned checkpoint instead of evicting KV leaves.
 // 3: a registration whose last block already has a checkpoint (or is not registered) detaches none in a full cache.
-// 4: the concurrent prefill slice goes to the shortest remaining prompt with aging (prefill_pick.h), and a C=1 prefill
-//    returns to the caller after every page-aligned chunk; both decisions are taken by the engine (engine_api.cu).
+// 4: the concurrent prefill slice goes to the shortest remaining prompt with aging, falling back past refused
+//    candidates (prefill_pick.h); a C=1 prefill returns to the caller after every page-aligned chunk with one status
+//    vote per call, and an unaligned C=1 start stops at a page boundary (prefill_plan.h). Taken by the engine.
 #define SCHED_V7_DECISION_POLICY_VERSION 4u
 
 // KDA per-layer TP6 tensor sizes (matches kimi_fast.h & kernels_kda_mla.cu)
