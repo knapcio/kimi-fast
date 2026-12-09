@@ -395,8 +395,24 @@ void init_gpu_ctl_state(CommV5DevMem& dev, int cuda_dev, uint64_t initial_seq) {
     for (uint32_t s = 0; s < COMM_V5_DECODE_SLOTS; s++) {
         tmp.decode_slot_seq[s] = initial_seq;
     }
+    tmp.work_tail = 0ull;
+    tmp.cached_min_consumed = 0ull;
+    for (uint32_t g = 0; g < COMM_V5_DECODE_GSLOTS; g++) {
+        tmp.slot_credit_done_seq[g] = initial_seq;
+    }
     cudaSetDevice(cuda_dev);
     cudaMemcpy(dev.gpu_ctl, &tmp, sizeof(tmp), cudaMemcpyHostToDevice);
+}
+
+inline uint64_t read_work_tail_host(const CommV5DevMem& dev, int cuda_dev) {
+    if (dev.gpu_ctl) {
+        uint64_t tail = 0ull;
+        cudaSetDevice(cuda_dev);
+        if (cudaMemcpy(&tail, &dev.gpu_ctl->work_tail, sizeof(tail), cudaMemcpyDeviceToHost) == cudaSuccess) {
+            return tail;
+        }
+    }
+    return dev.ctl ? __atomic_load_n(&dev.ctl->work_tail, __ATOMIC_ACQUIRE) : 0ull;
 }
 
 void init_control_state(CommV5DevMem& dev, uint64_t epoch, uint64_t initial_seq, int cuda_dev) {
@@ -1439,7 +1455,7 @@ struct CommV5Handle {
                 }
             }
             if (gpu_quiesced && running.load(std::memory_order_acquire)) {
-                const uint64_t tail = __atomic_load_n(&dev.ctl->work_tail, __ATOMIC_ACQUIRE);
+                const uint64_t tail = read_work_tail_host(dev, cuda_dev);
                 const auto dl = std::chrono::steady_clock::now() + std::chrono::milliseconds(500);
                 bool all_caught_up = false;
                 while (std::chrono::steady_clock::now() < dl && !ctl_has_fault(dev.ctl)) {
@@ -2008,7 +2024,7 @@ CommV5Status kimi_comm_v5_set_initial_seq(CommV5Handle* handle, uint64_t start_s
     if (cudaSetDevice(handle->cuda_dev) != cudaSuccess || cudaDeviceSynchronize() != cudaSuccess) {
         return COMM_V5_ERR_CUDA;
     }
-    if (__atomic_load_n(&handle->dev.ctl->work_tail, __ATOMIC_ACQUIRE) != 0ull) {
+    if (read_work_tail_host(handle->dev, handle->cuda_dev) != 0ull) {
         return COMM_V5_ERR_INVALID_ARG;
     }
     // Update seq baselines in place WITHOUT clearing ring[].tag (proxies stay safely idle!)
@@ -2427,6 +2443,10 @@ struct CommV5SimMesh {
                 gpu_quiesced = false;
             }
             if (gpu_quiesced && running.load(std::memory_order_acquire)) {
+                uint64_t tails[COMM_V5_MAX_RANKS] = {};
+                for (uint32_t r = 0; r < world; r++) {
+                    if (devs[r].ctl) tails[r] = read_work_tail_host(devs[r], cuda_dev);
+                }
                 const auto dl = std::chrono::steady_clock::now() + std::chrono::milliseconds(500);
                 bool all_done = false;
                 while (std::chrono::steady_clock::now() < dl) {
@@ -2435,7 +2455,7 @@ struct CommV5SimMesh {
                     // BEFORE advancing rail_consumed, so checking in this order prevents observing 0 prematurely!)
                     for (uint32_t r = 0; r < world && all_done; r++) {
                         if (!devs[r].ctl) continue;
-                        uint64_t tail = __atomic_load_n(&devs[r].ctl->work_tail, __ATOMIC_ACQUIRE);
+                        const uint64_t tail = tails[r];
                         for (uint32_t rail = 0; rail < COMM_V5_RAILS; rail++) {
                             if (__atomic_load_n(&devs[r].ctl->rail_consumed[rail][0], __ATOMIC_ACQUIRE) != tail) {
                                 all_done = false;

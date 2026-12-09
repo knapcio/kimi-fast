@@ -48,6 +48,75 @@ __device__ __forceinline__ uint32_t atomic_add_gpu_u32(uint32_t* p, uint32_t v) 
 #endif
 }
 
+__device__ __forceinline__ uint32_t atomic_add_relaxed_gpu_u32(uint32_t* p, uint32_t v) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
+    uint32_t old;
+    asm volatile("atom.relaxed.gpu.global.add.u32 %0, [%1], %2;"
+                 : "=r"(old) : "l"(p), "r"(v) : "memory");
+    return old;
+#else
+    return ::atomicAdd(p, v);
+#endif
+}
+
+__device__ __forceinline__ uint64_t atomic_add_relaxed_gpu_u64(uint64_t* p, uint64_t v) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
+    uint64_t old;
+    asm volatile("atom.relaxed.gpu.global.add.u64 %0, [%1], %2;"
+                 : "=l"(old) : "l"(p), "l"(v) : "memory");
+    return old;
+#else
+    return static_cast<uint64_t>(::atomicAdd(reinterpret_cast<unsigned long long*>(p),
+                                             static_cast<unsigned long long>(v)));
+#endif
+}
+
+__device__ __forceinline__ void red_max_relaxed_gpu_u64(uint64_t* p, uint64_t v) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
+    asm volatile("red.relaxed.gpu.global.max.u64 [%0], %1;" :: "l"(p), "l"(v) : "memory");
+#else
+    ::atomicMax(reinterpret_cast<unsigned long long*>(p), static_cast<unsigned long long>(v));
+#endif
+}
+
+__device__ __forceinline__ uint32_t ld_relaxed_gpu_u32(const uint32_t* p) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
+    uint32_t v;
+    asm volatile("ld.relaxed.gpu.global.u32 %0, [%1];" : "=r"(v) : "l"(p) : "memory");
+    return v;
+#else
+    return *p;
+#endif
+}
+
+__device__ __forceinline__ uint32_t atomic_cas_acq_gpu_u32(uint32_t* p, uint32_t cmp, uint32_t val) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
+    uint32_t old;
+    asm volatile("atom.acquire.gpu.global.cas.b32 %0, [%1], %2, %3;"
+                 : "=r"(old) : "l"(p), "r"(cmp), "r"(val) : "memory");
+    return old;
+#else
+    uint32_t old = ::atomicCAS(p, cmp, val);
+    __threadfence();
+    return old;
+#endif
+}
+
+__device__ __forceinline__ uint64_t ld_relaxed_gpu_u64(const uint64_t* p) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
+    uint64_t v;
+    asm volatile("ld.relaxed.gpu.global.u64 %0, [%1];" : "=l"(v) : "l"(p) : "memory");
+    return v;
+#else
+    return *p;
+#endif
+}
+
+__device__ __forceinline__ uint64_t reserve_ring_idx(const CommV5DevMem& mem) {
+    uint64_t* p = mem.gpu_ctl ? &mem.gpu_ctl->work_tail : &mem.ctl->work_tail;
+    return atomic_add_relaxed_gpu_u64(p, 1ull);
+}
+
 __device__ __forceinline__ uint32_t atomic_cas_gpu_u32(uint32_t* p, uint32_t cmp, uint32_t val) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
     uint32_t old;
@@ -296,16 +365,14 @@ __device__ __forceinline__ bool wait_ring_and_slot_credit(
     }
 }
 
-// Warp-0 parallel decode slot claim + ring/DMA credit acquisition:
-//   - Slot CAS, per-slot seq (slots 0..4), and prev_seq/prev_flag all execute in GPU HBM (~40 ns).
-//   - Lanes 0..4 issue ONE converged ld.acquire.sys over NVLink-C2C (fault_flag, rail_consumed[0..1],
-//     slot_send_done[0..1] skipping rail 1 when prior send was 1-rail-only) IN PARALLEL with
-//     Lane 5's atomicAdd(&mem.ctl->work_tail, 1ull) — collapsing 8 serial C2C ops + pre-stage
-//     fence_sys() into 1 parallel C2C RTT!
-//   - Soundness: ld.acquire.sys on slot_send_done synchronizes with CPU proxy __ATOMIC_RELEASE
-//     after NIC CQE completion; warp convergence (__all_sync) + CTA __syncthreads() (or gpu-release
-//     to DEC_SLOT_STAGING) strictly orders all subsequent staging writes after the acquire, and
-//     the single post-stage fence_sys() flushes staging + wi->* before st.release.sys(&wi->tag).
+// Warp-0 decode slot claim + HBM-cached ring/DMA credit acquisition:
+//   - Ring work_tail lives in GPU HBM gpu_ctl (moved off HOST_NUMA C2C), updated via relaxed GPU atomic.
+//   - Slot acquire-CAS, per-slot seq (slots 0..4), cached_min_consumed, and slot_credit_done_seq all
+//     live in GPU HBM; C2C fault_flag volatile check overlaps the HBM atomics on lane 0 (~0.5-0.6 us).
+//   - When the previous collective's multi_cta_wait_peers already verified rail_consumed & other-parity
+//     slot_send_done before its fence_sys(), the HBM credit cache hits with ZERO C2C credit loads!
+//   - On any cache miss (cold parity, split-phase burst, batched signaling, ring full, or gpu_ctl==NULL),
+//     falls back fail-closed to converged 5-lane ld.acquire.sys + volatile poll loop.
 // MUST be called by all 32 lanes of Warp 0 (converged, mask 0xFFFFFFFFu)!
 __device__ __forceinline__ bool begin_decode_credit_warp0(
     const CommV5DevMem& mem,
@@ -318,33 +385,72 @@ __device__ __forceinline__ bool begin_decode_credit_warp0(
 {
     const uint32_t lane = threadIdx.x & 31u;
 
-    uint32_t cas_ok    = 0u;
+    uint32_t status    = 0u;  // 0=fail, 1=HBM fast hit, 2=slow C2C credit check
     uint32_t gslot     = 0u;
     uint32_t prev_flag = 0u;
     uint64_t seq       = 0ull;
     uint64_t prev_seq  = 0ull;
+    uint64_t my_idx    = 0ull;
 
     if (lane == 0u) {
         if (slot >= COMM_V5_DECODE_SLOTS) {
             set_gpu_err(mem, COMM_V5_ERR_INVALID_ARG);
-        } else if (atomic_cas_gpu_u32(valid_ptr, idle_val, sending_val) != idle_val) {
-            if (!check_fault_fast(mem)) {
-                set_gpu_err(mem, COMM_V5_ERR_INVALID_ARG);
-            }
         } else {
-            uint64_t* seq_p = ptr_decode_slot_seq(mem, slot);
-            seq       = *seq_p + 1ull;
-            *seq_p    = seq;
-            gslot     = decode_gslot(slot, seq);
-            prev_flag = *ptr_slot_has_sent(mem, gslot);
-            prev_seq  = *ptr_slot_last_seq(mem, gslot);
-            cas_ok    = 1u;
+            const uint64_t fault0 = ld_vol_global_u64(&mem.ctl->fault_flag);
+            const uint64_t mc0    = (mem.gpu_ctl != nullptr)
+                ? ld_relaxed_gpu_u64(&mem.gpu_ctl->cached_min_consumed) : 0ull;
+            const uint64_t ridx   = reserve_ring_idx(mem);
+            const uint32_t prev_v = atomic_cas_acq_gpu_u32(valid_ptr, idle_val, sending_val);
+            if (prev_v != idle_val) {
+                if (fault0 == 0ull && !check_fault_fast(mem)) {
+                    set_gpu_err(mem, COMM_V5_ERR_INVALID_ARG);
+                }
+            } else if (__builtin_expect(fault0 != 0ull, 0) &&
+                       ld_acq_sys_u64(&mem.ctl->fault_flag) != 0ull) {
+                st_rel_gpu_u32(valid_ptr, idle_val);
+            } else {
+                // Issue seq + BOTH parities' metadata in parallel (1 L2 RTT instead of 3 serial hops!).
+                const uint32_t g0 = slot * COMM_V5_DECODE_PARITIES;
+                const uint32_t g1 = g0 + 1u;
+                uint64_t* seq_p   = ptr_decode_slot_seq(mem, slot);
+                const uint64_t s_cur = *seq_p;
+                const uint32_t f0 = *ptr_slot_has_sent(mem, g0);
+                const uint32_t f1 = *ptr_slot_has_sent(mem, g1);
+                const uint64_t l0 = *ptr_slot_last_seq(mem, g0);
+                const uint64_t l1 = *ptr_slot_last_seq(mem, g1);
+                const uint64_t d0 = (mem.gpu_ctl != nullptr)
+                    ? ld_relaxed_gpu_u64(&mem.gpu_ctl->slot_credit_done_seq[g0]) : 0ull;
+                const uint64_t d1 = (mem.gpu_ctl != nullptr)
+                    ? ld_relaxed_gpu_u64(&mem.gpu_ctl->slot_credit_done_seq[g1]) : 0ull;
+                seq       = s_cur + 1ull;
+                *seq_p    = seq;
+                const uint32_t par = static_cast<uint32_t>(seq & 1ull);
+                gslot     = g0 + par;
+                prev_flag = (par != 0u) ? f1 : f0;
+                prev_seq  = (par != 0u) ? l1 : l0;
+                const uint64_t done_seq = (par != 0u) ? d1 : d0;
+                my_idx    = ridx;
+                if (mem.gpu_ctl != nullptr) {
+                    const bool ring_cached = (static_cast<uint64_t>(ridx - mc0) < COMM_V5_RING_CAP);
+                    const bool slot_cached = (prev_flag == 0u) || (done_seq == prev_seq);
+                    status = (ring_cached && slot_cached) ? 1u : 2u;
+                } else {
+                    status = 2u;
+                }
+            }
         }
     }
 
-    cas_ok = __shfl_sync(0xFFFFFFFFu, cas_ok, 0);
-    if (cas_ok == 0u) return false;
+    status = __shfl_sync(0xFFFFFFFFu, status, 0);
+    if (__builtin_expect(status == 1u, 1)) {
+        out_ring_idx = static_cast<uint64_t>(__shfl_sync(0xFFFFFFFFu, static_cast<unsigned long long>(my_idx), 0));
+        out_seq      = static_cast<uint64_t>(__shfl_sync(0xFFFFFFFFu, static_cast<unsigned long long>(seq), 0));
+        return true;
+    }
+    if (status == 0u) return false;
 
+    const uint64_t reserved_idx =
+        static_cast<uint64_t>(__shfl_sync(0xFFFFFFFFu, static_cast<unsigned long long>(my_idx), 0));
     gslot     = __shfl_sync(0xFFFFFFFFu, gslot, 0);
     prev_flag = __shfl_sync(0xFFFFFFFFu, prev_flag, 0);
     seq       = static_cast<uint64_t>(__shfl_sync(0xFFFFFFFFu, static_cast<unsigned long long>(seq), 0));
@@ -366,25 +472,10 @@ __device__ __forceinline__ bool begin_decode_credit_warp0(
         if (check_slot && check_rail1) load_ptr = &mem.ctl->slot_send_done[1][gslot];
     }
 
-    uint64_t my_idx = 0ull;
-    if (lane == 5u) {
-        my_idx = static_cast<uint64_t>(
-            atomicAdd(reinterpret_cast<unsigned long long*>(&mem.ctl->work_tail), 1ull));
-    }
+    uint64_t val = (load_ptr != nullptr) ? ld_acq_sys_u64(load_ptr) : 0ull;
 
-    // Converged single system-acquire load across active lanes 0..4 (overlaps C2C RTT with lane 5 atomicAdd!)
-    uint64_t val = 0ull;
-    if (load_ptr != nullptr) {
-        val = ld_acq_sys_u64(load_ptr);
-    }
-
-    const uint64_t reserved_idx =
-        static_cast<uint64_t>(__shfl_sync(0xFFFFFFFFu, static_cast<unsigned long long>(my_idx), 5));
-
-    const uint32_t fault0 = __shfl_sync(0xFFFFFFFFu, (lane == 0u && val != 0ull) ? 1u : 0u, 0);
-    if (fault0 != 0u) {
-        // Terminal fault permanently fail-stops the communicator (teardown skips ring drain when
-        // fault_flag != 0); restore valid_ptr to idle_val cleanly at zero happy-path cost.
+    const uint32_t fault_s = __shfl_sync(0xFFFFFFFFu, (lane == 0u && val != 0ull) ? 1u : 0u, 0);
+    if (fault_s != 0u) {
         if (lane == 0u) st_rel_gpu_u32(valid_ptr, idle_val);
         return false;
     }
@@ -397,9 +488,19 @@ __device__ __forceinline__ bool begin_decode_credit_warp0(
         return true;
     };
 
+    auto update_hbm_cache = [&](uint64_t v) {
+        if (mem.gpu_ctl == nullptr) return;
+        const uint64_t rc0 = static_cast<uint64_t>(__shfl_sync(0xFFFFFFFFu, static_cast<unsigned long long>(v), 1));
+        const uint64_t rc1 = static_cast<uint64_t>(__shfl_sync(0xFFFFFFFFu, static_cast<unsigned long long>(v), 2));
+        if (lane == 0u) {
+            const uint64_t min_rc = (mem.active_rails > 1u) ? ((rc0 < rc1) ? rc0 : rc1) : rc0;
+            red_max_relaxed_gpu_u64(&mem.gpu_ctl->cached_min_consumed, min_rc);
+            if (check_slot) mem.gpu_ctl->slot_credit_done_seq[gslot] = prev_seq;
+        }
+    };
+
     if (__all_sync(0xFFFFFFFFu, lane_credit_ok(val))) {
-        // Full-warp barrier establishes CUDA happens-before from lanes 3..4's ld.acquire.sys
-        // to lane 0's subsequent DEC_SLOT_STAGING release (before CTA 0 hits __syncthreads()).
+        update_hbm_cache(val);
         __syncwarp(0xFFFFFFFFu);
         out_ring_idx = reserved_idx;
         out_seq      = seq;
@@ -429,6 +530,7 @@ __device__ __forceinline__ bool begin_decode_credit_warp0(
         if (__all_sync(0xFFFFFFFFu, lane_credit_ok(pv))) {
             uint64_t acq_v = (lane >= 1u && load_ptr != nullptr) ? ld_acq_sys_u64(load_ptr) : 0ull;
             if (__all_sync(0xFFFFFFFFu, lane_credit_ok(acq_v))) {
+                update_hbm_cache(acq_v);
                 __syncwarp(0xFFFFFFFFu);
                 out_ring_idx = reserved_idx;
                 out_seq      = seq;
@@ -515,7 +617,7 @@ __device__ __forceinline__ bool multi_cta_wait_peers(
     // Separate sm_enter_ok from sm_ok so warp 0 polling can never overwrite the entry flag
     // before late warps read it!
     if (tid == 0u) {
-        uint32_t ent = atomic_add_gpu_u32(ptr_cta_enter_cnt(mem, global_slot), 1u);
+        uint32_t ent = atomic_add_relaxed_gpu_u32(ptr_cta_enter_cnt(mem, global_slot), 1u);
         if (ent >= gridDim.x) {
             set_gpu_err(mem, COMM_V5_ERR_INVALID_ARG);
             sm_enter_ok = 0u;
@@ -568,16 +670,21 @@ __device__ __forceinline__ bool multi_cta_wait_peers(
                         }
                         uint64_t got_seq = ld_vol_global_u64(&fptr->seq);
                         if (got_seq == wait_seq) {
-                            // Issue ONE system-scope acquire once seq matches to order payload + header!
-                            got_seq = ld_acq_sys_u64(&fptr->seq);
-                            if (got_seq != wait_seq) continue;
+                            // Fast header verify on the same 64B cacheline (no per-lane CCTL.IVALL!).
+                            // A single post-wait fence_sys() (MEMBAR.ALL.SYS + CCTL.IVALL) orders all
+                            // peer payloads and invalidates CTA 0 L1 once after every lane matches.
                             uint64_t got_ep  = ld_vol_global_u64(&fptr->epoch);
                             uint64_t got_tag = ld_vol_global_u64(&fptr->layout_tag);
+                            if (__builtin_expect(got_ep == mem.epoch && got_tag == expected_layout_tag, 1)) {
+                                break;
+                            }
+                            // Rare torn-write or cross-rank mismatch slow path: full sys acquire re-check
+                            fence_sys();
+                            got_seq = ld_acq_sys_u64(&fptr->seq);
+                            if (got_seq != wait_seq) continue;
+                            got_ep  = ld_acq_sys_u64(&fptr->epoch);
+                            got_tag = ld_acq_sys_u64(&fptr->layout_tag);
                             if (got_ep == mem.epoch) {
-                                if (got_tag != expected_layout_tag) {
-                                    fence_sys();
-                                    got_tag = ld_acq_sys_u64(&fptr->layout_tag);
-                                }
                                 if (got_tag != expected_layout_tag) {
                                     set_gpu_err(mem, COMM_V5_ERR_INVALID_ARG);
                                     lane_ok = 0u;
@@ -585,16 +692,6 @@ __device__ __forceinline__ bool multi_cta_wait_peers(
                                 break;
                             }
                             if (got_ep != 0ull) {
-                                fence_sys();
-                                got_ep = ld_acq_sys_u64(&fptr->epoch);
-                                if (got_ep == mem.epoch) {
-                                    got_tag = ld_acq_sys_u64(&fptr->layout_tag);
-                                    if (got_tag != expected_layout_tag) {
-                                        set_gpu_err(mem, COMM_V5_ERR_INVALID_ARG);
-                                        lane_ok = 0u;
-                                    }
-                                    break;
-                                }
                                 set_gpu_err(mem, COMM_V5_ERR_EPOCH_MISMATCH);
                                 lane_ok = 0u;
                                 break;
@@ -630,19 +727,77 @@ __device__ __forceinline__ bool multi_cta_wait_peers(
                     *out_last_rx_ns  = t_max;
                 }
             }
+            // Piggyback B2 credit-cache refresh onto the post-wait fault check in ONE converged
+            // 192ns ld.volatile across lanes 0..4, followed by ONE fence_sys() (MEMBAR.ALL.SYS +
+            // CCTL.IVALL) which acquires all peers' RDMA payloads, acquires rail_consumed and
+            // other-parity slot_send_done, and invalidates CTA 0 L1 before releasing followers!
+            const bool do_b2_cache     = (all_ok != 0u) && (mem.gpu_ctl != nullptr);
+            const bool is_dec_slot     = (global_slot < COMM_V5_DECODE_GSLOTS);
+            const uint32_t other_gslot = global_slot ^ 1u;
+
+            uint32_t other_flag = 0u;
+            uint64_t other_seq  = 0ull;
+            uint32_t other_need = 0u;
+            if (do_b2_cache && is_dec_slot) {
+                if (lane == 0u) {
+                    other_flag = *ptr_slot_has_sent(mem, other_gslot);
+                    if (other_flag != 0u) {
+                        other_seq = *ptr_slot_last_seq(mem, other_gslot);
+                        if (ld_relaxed_gpu_u64(&mem.gpu_ctl->slot_credit_done_seq[other_gslot]) != other_seq) {
+                            other_need = 1u;
+                        }
+                    }
+                }
+                other_flag = __shfl_sync(0xFFFFFFFFu, other_flag, 0);
+                other_need = __shfl_sync(0xFFFFFFFFu, other_need, 0);
+            }
+            const bool other_check_r1 = (mem.active_rails > 1u) && (other_flag != COMM_V5_SENT_RAIL0_ONLY);
+
+            const uint64_t* chk_ptr = nullptr;
             if (lane == 0u) {
-                sm_ok = (all_ok && !check_fault_fast(mem)) ? 1u : 0u;
+                chk_ptr = &mem.ctl->fault_flag;
+            } else if (do_b2_cache) {
+                if (lane == 1u) {
+                    chk_ptr = &mem.ctl->rail_consumed[0][0];
+                } else if (lane == 2u && mem.active_rails > 1u) {
+                    chk_ptr = &mem.ctl->rail_consumed[1][0];
+                } else if (lane == 3u && other_need != 0u) {
+                    chk_ptr = &mem.ctl->slot_send_done[0][other_gslot];
+                } else if (lane == 4u && other_need != 0u && other_check_r1) {
+                    chk_ptr = &mem.ctl->slot_send_done[1][other_gslot];
+                }
+            }
+
+            const uint64_t chk_val = (chk_ptr != nullptr) ? ld_vol_global_u64(chk_ptr) : 0ull;
+            const uint64_t rc0 = static_cast<uint64_t>(__shfl_sync(0xFFFFFFFFu, static_cast<unsigned long long>(chk_val), 1));
+            const uint64_t rc1 = static_cast<uint64_t>(__shfl_sync(0xFFFFFFFFu, static_cast<unsigned long long>(chk_val), 2));
+            const uint64_t sd0 = static_cast<uint64_t>(__shfl_sync(0xFFFFFFFFu, static_cast<unsigned long long>(chk_val), 3));
+            const uint64_t sd1 = static_cast<uint64_t>(__shfl_sync(0xFFFFFFFFu, static_cast<unsigned long long>(chk_val), 4));
+
+            if (lane == 0u) {
+                const bool fault_now = (__builtin_expect(chk_val != 0ull, 0) &&
+                                        ld_acq_sys_u64(&mem.ctl->fault_flag) != 0ull);
+                const uint32_t ok_final = (all_ok != 0u && !fault_now) ? 1u : 0u;
+                sm_ok = ok_final;
                 *reinterpret_cast<volatile uint32_t*>(&sm_poll_done) = 1u;
+                // Single system-scope acquire/release fence + SM L1 invalidate for CTA 0 & followers!
+                fence_sys();
+                if (ok_final != 0u && do_b2_cache) {
+                    const uint64_t min_rc = (mem.active_rails > 1u) ? ((rc0 < rc1) ? rc0 : rc1) : rc0;
+                    red_max_relaxed_gpu_u64(&mem.gpu_ctl->cached_min_consumed, min_rc);
+                    if (other_need != 0u && sd0 == other_seq && (!other_check_r1 || sd1 == other_seq)) {
+                        mem.gpu_ctl->slot_credit_done_seq[other_gslot] = other_seq;
+                    }
+                }
+                if (gridDim.x > 1u) {
+                    *ptr_wait_done_ok(mem, global_slot) = ok_final;
+                    st_rel_gpu_u64(ptr_wait_done_seq(mem, global_slot), wait_seq);
+                }
             }
         }
 
-        // CTA-wide barrier orders ALL polling lanes' ld.acquire.sys BEFORE CTA 0 releases followers!
+        // CTA-wide barrier orders warps 1..7 of CTA 0 after warp 0's fence_sys() & sm_ok!
         __syncthreads();
-        if (tid == 0u && gridDim.x > 1u) {
-            fence_sys();
-            *ptr_wait_done_ok(mem, global_slot) = sm_ok;
-            st_rel_gpu_u64(ptr_wait_done_seq(mem, global_slot), wait_seq);
-        }
         return sm_ok != 0u;
     } else {
         // Follower CTAs 1..grid-1: tid 0 polls wait_done_seq while warps 1..7 prefetch disjoint L2 slice!
@@ -663,35 +818,34 @@ __device__ __forceinline__ bool multi_cta_wait_peers(
             }
         }
         if (tid == 0u) {
-            uint32_t ok = check_fault_fast(mem) ? 0u : 1u;
-            if (ok != 0u) {
-                const uint64_t t0 = (mem.timeout_ns != 0ull) ? globaltimer_ns() : 0ull;
-                uint32_t spin = 0u;
-                uint64_t* wseq_p = ptr_wait_done_seq(mem, global_slot);
-                const bool use_gpu = (mem.gpu_ctl != nullptr);
-                for (;;) {
-                    if (spin != 0u && (spin & 255u) == 0u && check_fault_fast(mem)) {
-                        ok = 0u;
-                        break;
+            uint32_t ok = 1u;
+            const uint64_t t0 = (mem.timeout_ns != 0ull) ? globaltimer_ns() : 0ull;
+            uint32_t spin = 0u;
+            uint64_t* wseq_p = ptr_wait_done_seq(mem, global_slot);
+            const bool use_gpu = (mem.gpu_ctl != nullptr);
+            for (;;) {
+                uint64_t v = use_gpu ? ld_relaxed_gpu_u64(wseq_p) : ld_vol_global_u64(wseq_p);
+                if (v == wait_seq) {
+                    v = use_gpu ? ld_acq_gpu_u64(wseq_p) : ld_acq_sys_u64(wseq_p);
+                    if (v != wait_seq) continue;
+                    if (!use_gpu) {
+                        ok = (*ptr_wait_done_ok(mem, global_slot) != 0u &&
+                              ld_vol_global_u64(&mem.ctl->fault_flag) == 0ull) ? 1u : 0u;
+                    } else {
+                        ok = (*ptr_wait_done_ok(mem, global_slot) != 0u) ? 1u : 0u;
                     }
-                    uint64_t v = use_gpu ? ld_acq_gpu_u64(wseq_p) : ld_vol_global_u64(wseq_p);
-                    if (v == wait_seq) {
-                        if (!use_gpu) {
-                            v = ld_acq_sys_u64(wseq_p);
-                            if (v != wait_seq) continue;
-                        }
-                        ok = (*ptr_wait_done_ok(mem, global_slot) != 0u && ld_vol_global_u64(&mem.ctl->fault_flag) == 0ull) ? 1u : 0u;
-                        break;
-                    }
-                    if (++spin >= (use_gpu ? 64u : 256u)) {
-                        if (mem.timeout_ns != 0ull && (globaltimer_ns() - t0) > mem.timeout_ns) {
-                            set_gpu_err(mem, COMM_V5_ERR_GPU_TIMEOUT);
-                            ok = 0u;
-                            break;
-                        }
-                        sleep_adaptive(spin, 64u);
-                    }
+                    break;
                 }
+                if ((spin & 31u) == 31u && check_fault_fast(mem)) {
+                    ok = 0u;
+                    break;
+                }
+                if (++spin >= 64u && mem.timeout_ns != 0ull && (globaltimer_ns() - t0) > mem.timeout_ns) {
+                    set_gpu_err(mem, COMM_V5_ERR_GPU_TIMEOUT);
+                    ok = 0u;
+                    break;
+                }
+                sleep_adaptive(spin, 64u);
             }
             sm_ok = ok;
             *reinterpret_cast<volatile uint32_t*>(&sm_poll_done) = 1u;

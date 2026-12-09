@@ -232,7 +232,11 @@ typedef struct CommV5GpuCtl {
     uint32_t                 gpu_pad_[12];
     // Appended after 1152-byte aligned prefix (64B aligned):
     uint64_t                 decode_slot_seq[COMM_V5_DECODE_SLOTS];
-    uint64_t                 gpu_pad_ext_[2];
+    uint64_t                 work_tail;                                     // GPU-owned ring producer counter
+    uint64_t                 cached_min_consumed;                           // Monotonic lower bound on min(rail_consumed)
+    // Appended at 1216-byte aligned offset (64B aligned):
+    uint64_t                 slot_credit_done_seq[COMM_V5_DECODE_GSLOTS];   // Per-gslot retired send seq verified before fence_sys
+    uint64_t                 gpu_pad_ext2_[4];
 } CommV5GpuCtl;
 
 #ifdef __cplusplus
@@ -250,7 +254,8 @@ static_assert((sizeof(CommV5CtlBlock) % 64) == 0, "CommV5CtlBlock must be 64B al
 static_assert(offsetof(CommV5GpuCtl, wait_done_ok) == 480, "CommV5GpuCtl::wait_done_ok ABI offset");
 static_assert(offsetof(CommV5GpuCtl, fused_valid) == 928, "CommV5GpuCtl::fused_valid ABI offset");
 static_assert(offsetof(CommV5GpuCtl, decode_slot_seq) == 1152, "CommV5GpuCtl::decode_slot_seq 64B aligned offset");
-static_assert(sizeof(CommV5GpuCtl) == 1216, "CommV5GpuCtl size check");
+static_assert(offsetof(CommV5GpuCtl, slot_credit_done_seq) == 1216, "CommV5GpuCtl::slot_credit_done_seq 64B aligned offset");
+static_assert(sizeof(CommV5GpuCtl) == 1344, "CommV5GpuCtl size check");
 static_assert((sizeof(CommV5GpuCtl) % 64) == 0, "CommV5GpuCtl must be 64B aligned");
 #elif defined(__STDC_VERSION__) && __STDC_VERSION__ >= 201112L
 _Static_assert(COMM_V5_TOTAL_SLOTS <= COMM_V5_SLOT_DONE_STRIDE, "slot_send_done stride must cover COMM_V5_TOTAL_SLOTS");
@@ -267,7 +272,8 @@ _Static_assert((sizeof(CommV5CtlBlock) % 64) == 0, "CommV5CtlBlock must be 64B a
 _Static_assert(offsetof(CommV5GpuCtl, wait_done_ok) == 480, "CommV5GpuCtl::wait_done_ok ABI offset");
 _Static_assert(offsetof(CommV5GpuCtl, fused_valid) == 928, "CommV5GpuCtl::fused_valid ABI offset");
 _Static_assert(offsetof(CommV5GpuCtl, decode_slot_seq) == 1152, "CommV5GpuCtl::decode_slot_seq 64B aligned offset");
-_Static_assert(sizeof(CommV5GpuCtl) == 1216, "CommV5GpuCtl size check");
+_Static_assert(offsetof(CommV5GpuCtl, slot_credit_done_seq) == 1216, "CommV5GpuCtl::slot_credit_done_seq 64B aligned offset");
+_Static_assert(sizeof(CommV5GpuCtl) == 1344, "CommV5GpuCtl size check");
 _Static_assert((sizeof(CommV5GpuCtl) % 64) == 0, "CommV5GpuCtl must be 64B aligned");
 #endif
 

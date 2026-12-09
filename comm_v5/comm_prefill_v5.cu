@@ -332,7 +332,7 @@ __device__ __forceinline__ void prefill_publish_work_last_cta(
         if (gridDim.x > 1u) *ptr_cta_done_cnt(mem, barrier_gslot) = 0u;
         const uint64_t seq  = mem.ctl->prefill_slot_seq[pslot] + 1ull;
         mem.ctl->prefill_slot_seq[pslot] = seq;
-        const uint64_t ridx = atomicAdd(reinterpret_cast<unsigned long long*>(&mem.ctl->work_tail), 1ull);
+        const uint64_t ridx = reserve_ring_idx(mem);
         if (!wait_ring_and_slot_credit(mem, ridx, check_post_slot_credit, wait_gslot, wait_seq)) return;
         CommV5WorkItem* wi = &mem.ctl->ring[ridx % COMM_V5_RING_CAP];
         wi->epoch      = mem.epoch;
@@ -1008,7 +1008,7 @@ void prefill_col_scatter_send_f32_kernel(
             }
             const uint64_t seq  = mem.ctl->prefill_slot_seq[pslot] + 1ull;
             mem.ctl->prefill_slot_seq[pslot] = seq;
-            const uint64_t ridx = atomicAdd(reinterpret_cast<unsigned long long*>(&mem.ctl->work_tail), 1ull);
+            const uint64_t ridx = reserve_ring_idx(mem);
             if (!wait_ring_and_slot_credit(mem, ridx, false, 0u, 0ull)) return;
             CommV5WorkItem* wi = &mem.ctl->ring[ridx % COMM_V5_RING_CAP];
             wi->epoch      = mem.epoch;
@@ -1731,7 +1731,7 @@ void prefill_sp_rs_send_bf16_kernel(
             }
             const uint64_t seq  = mem.ctl->prefill_slot_seq[pslot] + 1ull;
             mem.ctl->prefill_slot_seq[pslot] = seq;
-            const uint64_t ridx = atomicAdd(reinterpret_cast<unsigned long long*>(&mem.ctl->work_tail), 1ull);
+            const uint64_t ridx = reserve_ring_idx(mem);
             if (!wait_ring_and_slot_credit(mem, ridx, false, 0u, 0ull)) return;
             CommV5WorkItem* wi = &mem.ctl->ring[ridx % COMM_V5_RING_CAP];
             wi->epoch      = mem.epoch;
@@ -2270,7 +2270,7 @@ void prefill_sp_up_a2a_send_kernel(
             }
             const uint64_t seq  = mem.ctl->prefill_slot_seq[pslot] + 1ull;
             mem.ctl->prefill_slot_seq[pslot] = seq;
-            const uint64_t ridx = atomicAdd(reinterpret_cast<unsigned long long*>(&mem.ctl->work_tail), 1ull);
+            const uint64_t ridx = reserve_ring_idx(mem);
             if (!wait_ring_and_slot_credit(mem, ridx, false, 0u, 0ull)) return;
             CommV5WorkItem* wi = &mem.ctl->ring[ridx % COMM_V5_RING_CAP];
             wi->epoch      = mem.epoch;
@@ -2656,7 +2656,7 @@ void prefill_sp_up_a2a_f32_send_kernel(
             }
             const uint64_t seq  = mem.ctl->prefill_slot_seq[pslot] + 1ull;
             mem.ctl->prefill_slot_seq[pslot] = seq;
-            const uint64_t ridx = atomicAdd(reinterpret_cast<unsigned long long*>(&mem.ctl->work_tail), 1ull);
+            const uint64_t ridx = reserve_ring_idx(mem);
             if (!wait_ring_and_slot_credit(mem, ridx, false, 0u, 0ull)) return;
             CommV5WorkItem* wi = &mem.ctl->ring[ridx % COMM_V5_RING_CAP];
             wi->epoch      = mem.epoch;

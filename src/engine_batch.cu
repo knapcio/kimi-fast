@@ -1138,7 +1138,7 @@ __device__ __forceinline__ bool shkv_begin_slot(
             const uint32_t gslot    = decode_gslot(slot, seq);
             const bool has_prev     = (*ptr_slot_has_sent(mem, gslot) != 0u);
             const uint64_t prev_seq = *ptr_slot_last_seq(mem, gslot);
-            const uint64_t idx = atomicAdd(reinterpret_cast<unsigned long long*>(&mem.ctl->work_tail), 1ull);
+            const uint64_t idx = reserve_ring_idx(mem);
             sm_ok  = wait_ring_and_slot_credit(mem, idx, has_prev, gslot, prev_seq) ? 1u : 0u;
             sm_idx = idx;
             sm_seq = seq;
@@ -1364,7 +1364,7 @@ __device__ __forceinline__ void shkv_pf_publish_last_cta(
         if (gridDim.x > 1u) *ptr_cta_done_cnt(mem, gslot_ga) = 0u;
         const uint64_t seq  = mem.ctl->prefill_slot_seq[pslot] + 1ull;
         mem.ctl->prefill_slot_seq[pslot] = seq;
-        const uint64_t ridx = atomicAdd(reinterpret_cast<unsigned long long*>(&mem.ctl->work_tail), 1ull);
+        const uint64_t ridx = reserve_ring_idx(mem);
         if (!wait_ring_and_slot_credit(mem, ridx, false, 0u, 0ull)) return;
         CommV5WorkItem* wi = &mem.ctl->ring[ridx % COMM_V5_RING_CAP];
         wi->epoch      = mem.epoch;

@@ -39,7 +39,7 @@ __device__ __forceinline__ bool ext_follower_wait_seq(
     __shared__ uint64_t sm_fseq;
     __shared__ uint32_t sm_fok;
     if (threadIdx.x == 0u) {
-        uint32_t ok = (slot < COMM_V5_DECODE_SLOTS && blockIdx.x < 64u && !check_fault_fast(mem)) ? 1u : 0u;
+        uint32_t ok = (slot < COMM_V5_DECODE_SLOTS && blockIdx.x < 64u) ? 1u : 0u;
         if (slot >= COMM_V5_DECODE_SLOTS || blockIdx.x >= 64u) set_gpu_err(mem, COMM_V5_ERR_INVALID_ARG);
         uint64_t sq = 0ull;
         if (ok != 0u) {
@@ -47,11 +47,11 @@ __device__ __forceinline__ bool ext_follower_wait_seq(
             uint32_t spin       = 0u;
             const bool use_gpu  = (mem.gpu_ctl != nullptr);
             uint32_t* valid_p   = ext_ptr_valid(mem, slot);
+            sleep_ns(128u);
             for (;;) {
-                if (spin != 0u && (spin & 63u) == 0u && check_fault_fast(mem)) { ok = 0u; break; }
-                uint32_t st = use_gpu ? ld_acq_gpu_u32(valid_p) : ld_vol_global_u32(valid_p);
+                uint32_t st = use_gpu ? ld_relaxed_gpu_u32(valid_p) : ld_vol_global_u32(valid_p);
                 if (st == EXT_SLOT_WAITING || (allow_staging && st == EXT_SLOT_STAGING)) {
-                    if (!use_gpu) st = ld_acq_gpu_u32(valid_p);
+                    st = ld_acq_gpu_u32(valid_p);
                     if (st == EXT_SLOT_WAITING || (allow_staging && st == EXT_SLOT_STAGING)) {
                         uint32_t g_act = *ext_ptr_grid(mem, slot);
                         uint32_t b_a   = *ext_ptr_bytes(mem, slot);
@@ -64,7 +64,7 @@ __device__ __forceinline__ bool ext_follower_wait_seq(
                         unsigned long long bit  = 1ull << blockIdx.x;
                         unsigned long long prev = atomicOr(
                             reinterpret_cast<unsigned long long*>(ext_ptr_mask(mem, slot)), bit);
-                        uint32_t st_chk = ld_acq_gpu_u32(valid_p);
+                        uint32_t st_chk = ld_relaxed_gpu_u32(valid_p);
                         if ((prev & bit) != 0ull ||
                             !(st_chk == EXT_SLOT_WAITING || (allow_staging && st_chk == EXT_SLOT_STAGING))) {
                             set_gpu_err(mem, COMM_V5_ERR_INVALID_ARG);
@@ -74,14 +74,13 @@ __device__ __forceinline__ bool ext_follower_wait_seq(
                         break;
                     }
                 }
-                if (++spin >= (use_gpu ? 256u : 2048u)) {
-                    if (mem.timeout_ns != 0ull && (globaltimer_ns() - t0) > mem.timeout_ns) {
-                        set_gpu_err(mem, COMM_V5_ERR_GPU_TIMEOUT);
-                        ok = 0u;
-                        break;
-                    }
-                    sleep_ns(32u);
+                if ((spin & 31u) == 31u && check_fault_fast(mem)) { ok = 0u; break; }
+                if (++spin >= 64u && mem.timeout_ns != 0ull && (globaltimer_ns() - t0) > mem.timeout_ns) {
+                    set_gpu_err(mem, COMM_V5_ERR_GPU_TIMEOUT);
+                    ok = 0u;
+                    break;
                 }
+                sleep_adaptive(spin, 128u);
             }
         }
         sm_fseq = sq;
@@ -190,7 +189,7 @@ __device__ __forceinline__ bool ext_begin_slot(
             const uint32_t gslot    = decode_gslot(slot, seq);
             const bool has_prev     = (*ptr_slot_has_sent(mem, gslot) != 0u);
             const uint64_t prev_seq = *ptr_slot_last_seq(mem, gslot);
-            const uint64_t idx      = atomicAdd(reinterpret_cast<unsigned long long*>(&mem.ctl->work_tail), 1ull);
+            const uint64_t idx      = reserve_ring_idx(mem);
             const bool ok           = wait_ring_and_slot_credit(mem, idx, has_prev, gslot, prev_seq);
             sm_ok       = ok ? 1u : 0u;
             sm_ring_idx = idx;

@@ -188,7 +188,7 @@ __device__ __forceinline__ void pf2_publish_ag_bulk_last_cta(
         if (gridDim.x > 1u) *kimi_comm_v5::ptr_cta_done_cnt(mem, gslot_ga) = 0u;
         const uint64_t seq  = mem.ctl->prefill_slot_seq[pslot] + 1ull;
         mem.ctl->prefill_slot_seq[pslot] = seq;
-        const uint64_t ridx = atomicAdd(reinterpret_cast<unsigned long long*>(&mem.ctl->work_tail), 1ull);
+        const uint64_t ridx = kimi_comm_v5::reserve_ring_idx(mem);
         if (!kimi_comm_v5::wait_ring_and_slot_credit(mem, ridx, false, 0u, 0ull)) return;
         CommV5WorkItem* wi = &mem.ctl->ring[ridx % COMM_V5_RING_CAP];
         wi->epoch      = mem.epoch;

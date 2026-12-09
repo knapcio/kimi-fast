@@ -388,7 +388,7 @@ void ar_send_kernel(
             const uint32_t gslot    = decode_gslot(slot, seq);
             const bool has_prev     = (*ptr_slot_has_sent(mem, gslot) != 0u);
             const uint64_t prev_seq = *ptr_slot_last_seq(mem, gslot);
-            const uint64_t idx      = atomicAdd(reinterpret_cast<unsigned long long*>(&mem.ctl->work_tail), 1ull);
+            const uint64_t idx      = reserve_ring_idx(mem);
             const bool ok           = wait_ring_and_slot_credit(mem, idx, has_prev, gslot, prev_seq);
             sm_ok       = ok ? 1u : 0u;
             sm_ring_idx = idx;
@@ -788,7 +788,7 @@ void allgather_down_router_send_kernel(
             const uint32_t gslot    = decode_gslot(slot, seq);
             const bool has_prev     = (*ptr_slot_has_sent(mem, gslot) != 0u);
             const uint64_t prev_seq = *ptr_slot_last_seq(mem, gslot);
-            const uint64_t idx      = atomicAdd(reinterpret_cast<unsigned long long*>(&mem.ctl->work_tail), 1ull);
+            const uint64_t idx      = reserve_ring_idx(mem);
             const bool ok           = wait_ring_and_slot_credit(mem, idx, has_prev, gslot, prev_seq);
             sm_ok       = ok ? 1u : 0u;
             sm_ring_idx = idx;
@@ -1135,7 +1135,7 @@ __device__ __forceinline__ bool fused_follower_wait_seq(
     __shared__ uint64_t sm_fseq;
     __shared__ uint32_t sm_fok;
     if (threadIdx.x == 0u) {
-        uint32_t ok = (blockIdx.x < 64u && !check_fault_fast(mem)) ? 1u : 0u;
+        uint32_t ok = (blockIdx.x < 64u) ? 1u : 0u;
         if (blockIdx.x >= 64u) set_gpu_err(mem, COMM_V5_ERR_INVALID_ARG);
         uint64_t sq = 0ull;
         if (ok != 0u) {
@@ -1143,15 +1143,13 @@ __device__ __forceinline__ bool fused_follower_wait_seq(
             uint32_t spin = 0u;
             uint32_t* fv_p = ptr_fused_valid(mem, slot);
             const bool use_gpu = (mem.gpu_ctl != nullptr);
+            // Yield briefly so follower CTAs do not contend with CTA 0's HBM slot CAS & work_tail atomic
+            sleep_ns(128u);
             for (;;) {
-                if (spin != 0u && (spin & 255u) == 0u && check_fault_fast(mem)) {
-                    ok = 0u;
-                    break;
-                }
-                uint32_t st = use_gpu ? ld_acq_gpu_u32(fv_p) : ld_vol_global_u32(fv_p);
+                uint32_t st = use_gpu ? ld_relaxed_gpu_u32(fv_p) : ld_vol_global_u32(fv_p);
                 const bool ready = (st == DEC_SLOT_WAITING) || (wait_staging_or_waiting && st == DEC_SLOT_STAGING);
                 if (ready) {
-                    if (!use_gpu) st = ld_acq_gpu_u32(fv_p);
+                    st = ld_acq_gpu_u32(fv_p);
                     if (st == DEC_SLOT_WAITING || (wait_staging_or_waiting && st == DEC_SLOT_STAGING)) {
                         uint32_t g_act = *ptr_fused_grid(mem, slot);
                         uint32_t op_a  = *ptr_fused_op(mem, slot);
@@ -1165,7 +1163,7 @@ __device__ __forceinline__ bool fused_follower_wait_seq(
                         unsigned long long bit  = 1ull << blockIdx.x;
                         unsigned long long prev = atomicOr(
                             reinterpret_cast<unsigned long long*>(ptr_fused_mask(mem, slot)), bit);
-                        uint32_t st_chk = ld_acq_gpu_u32(fv_p);
+                        uint32_t st_chk = ld_relaxed_gpu_u32(fv_p);
                         if ((prev & bit) != 0ull ||
                             !(st_chk == DEC_SLOT_WAITING || (wait_staging_or_waiting && st_chk == DEC_SLOT_STAGING))) {
                             set_gpu_err(mem, COMM_V5_ERR_INVALID_ARG);
@@ -1175,14 +1173,16 @@ __device__ __forceinline__ bool fused_follower_wait_seq(
                         break;
                     }
                 }
-                if (++spin >= (use_gpu ? 64u : 256u)) {
-                    if (mem.timeout_ns != 0ull && (globaltimer_ns() - t0) > mem.timeout_ns) {
-                        set_gpu_err(mem, COMM_V5_ERR_GPU_TIMEOUT);
-                        ok = 0u;
-                        break;
-                    }
-                    sleep_adaptive(spin, 64u);
+                if ((spin & 31u) == 31u && check_fault_fast(mem)) {
+                    ok = 0u;
+                    break;
                 }
+                if (++spin >= 64u && mem.timeout_ns != 0ull && (globaltimer_ns() - t0) > mem.timeout_ns) {
+                    set_gpu_err(mem, COMM_V5_ERR_GPU_TIMEOUT);
+                    ok = 0u;
+                    break;
+                }
+                sleep_adaptive(spin, 128u);
             }
         }
         sm_fseq = sq;
@@ -1264,7 +1264,7 @@ void ar_bf16_fused_kernel(
                 const uint32_t gslot    = decode_gslot(slot, seq);
                 const bool has_prev     = (*ptr_slot_has_sent(mem, gslot) != 0u);
                 const uint64_t prev_seq = *ptr_slot_last_seq(mem, gslot);
-                const uint64_t idx      = atomicAdd(reinterpret_cast<unsigned long long*>(&mem.ctl->work_tail), 1ull);
+                const uint64_t idx      = reserve_ring_idx(mem);
                 const bool ok           = wait_ring_and_slot_credit(mem, idx, has_prev, gslot, prev_seq);
                 if (__builtin_expect(mem.trace_enabled != 0u, 0)) tr_credit = globaltimer_ns();
                 sm_ok       = ok ? 1u : 0u;
@@ -1551,7 +1551,7 @@ void ar_f32_fused_kernel(
                 const uint32_t gslot    = decode_gslot(slot, seq);
                 const bool has_prev     = (*ptr_slot_has_sent(mem, gslot) != 0u);
                 const uint64_t prev_seq = *ptr_slot_last_seq(mem, gslot);
-                const uint64_t idx      = atomicAdd(reinterpret_cast<unsigned long long*>(&mem.ctl->work_tail), 1ull);
+                const uint64_t idx      = reserve_ring_idx(mem);
                 const bool ok           = wait_ring_and_slot_credit(mem, idx, has_prev, gslot, prev_seq);
                 if (__builtin_expect(mem.trace_enabled != 0u, 0)) tr_credit = globaltimer_ns();
                 sm_ok       = ok ? 1u : 0u;
@@ -1827,7 +1827,7 @@ void shared_col_reduce_f32_kernel(
                 const uint32_t gslot    = decode_gslot(slot, seq);
                 const bool has_prev     = (*ptr_slot_has_sent(mem, gslot) != 0u);
                 const uint64_t prev_seq = *ptr_slot_last_seq(mem, gslot);
-                const uint64_t idx      = atomicAdd(reinterpret_cast<unsigned long long*>(&mem.ctl->work_tail), 1ull);
+                const uint64_t idx      = reserve_ring_idx(mem);
                 const bool ok           = wait_ring_and_slot_credit(mem, idx, has_prev, gslot, prev_seq);
                 if (__builtin_expect(mem.trace_enabled != 0u, 0)) tr_credit = globaltimer_ns();
                 sm_ok       = ok ? 1u : 0u;
@@ -2007,6 +2007,63 @@ struct DownRouterFastMeta {
     uint32_t max_row_b;
 };
 
+__device__ __forceinline__ void dr_fused_publish_work(
+    const CommV5DevMem& mem, uint32_t slot, uint32_t gslot, uint64_t ring_idx,
+    uint64_t wait_seq, uint64_t layout_tag, uint32_t my_bytes, uint32_t max_bytes,
+    uint32_t rows, uint32_t ar_rails, bool single_stage, uint64_t& tr_doorbell)
+{
+    CommV5WorkItem* wi = &mem.ctl->ring[ring_idx % COMM_V5_RING_CAP];
+    if (mem.credit_fast != 0u) {
+        wi->epoch      = mem.epoch;
+        wi->seq        = wait_seq;
+        wi->layout_tag = layout_tag;
+        wi->op         = COMM_V5_OP_ALLGATHER_RAG;
+        wi->slot       = slot;
+        wi->bytes      = my_bytes;
+        wi->flags      = COMM_V5_WFLAG_DEC_PARITY_SEND;
+        wi->aux0       = max_bytes;
+        wi->aux1       = rows;
+        *ptr_slot_last_seq(mem, gslot) = wait_seq;
+        *ptr_slot_has_sent(mem, gslot) = slot_sent_flag_for_rails(ar_rails);
+        if (single_stage || gridDim.x == 1u) {
+            *ptr_fused_mask(mem, slot)  = 0ull;
+            *ptr_fused_grid(mem, slot)  = gridDim.x;
+            *ptr_fused_op(mem, slot)    = COMM_V5_OP_ALLGATHER_RAG;
+            *ptr_fused_bytes(mem, slot) = max_bytes;
+            *ptr_fused_seq(mem, slot)   = wait_seq;
+        }
+        fence_sys();
+        if (__builtin_expect(mem.trace_enabled != 0u, 0)) tr_doorbell = globaltimer_ns();
+        st_rel_sys_u64(&wi->tag, ring_idx);
+        st_rel_gpu_u32(ptr_fused_valid(mem, slot), DEC_SLOT_WAITING);
+    } else {
+        fence_sys();
+        wi->epoch      = mem.epoch;
+        wi->seq        = wait_seq;
+        wi->layout_tag = layout_tag;
+        wi->op         = COMM_V5_OP_ALLGATHER_RAG;
+        wi->slot       = slot;
+        wi->bytes      = my_bytes;
+        wi->flags      = COMM_V5_WFLAG_DEC_PARITY_SEND;
+        wi->aux0       = max_bytes;
+        wi->aux1       = rows;
+        *ptr_slot_last_seq(mem, gslot)      = wait_seq;
+        *ptr_slot_has_sent(mem, gslot)      = 1u;
+        mem.ctl->decode_last_send_seq[slot] = wait_seq;
+        mem.ctl->decode_has_sent[slot]      = 1u;
+        if (single_stage || gridDim.x == 1u) {
+            *ptr_fused_mask(mem, slot)  = 0ull;
+            *ptr_fused_grid(mem, slot)  = gridDim.x;
+            *ptr_fused_op(mem, slot)    = COMM_V5_OP_ALLGATHER_RAG;
+            *ptr_fused_bytes(mem, slot) = max_bytes;
+            *ptr_fused_seq(mem, slot)   = wait_seq;
+        }
+        if (__builtin_expect(mem.trace_enabled != 0u, 0)) tr_doorbell = globaltimer_ns();
+        st_rel_gpu_u32(ptr_fused_valid(mem, slot), DEC_SLOT_WAITING);
+        st_rel_sys_u64(&wi->tag, ring_idx);
+    }
+}
+
 template <bool DrFast>
 __global__ __launch_bounds__(256, 2)
 void down_router_ag_fused_kernel(
@@ -2081,7 +2138,7 @@ void down_router_ag_fused_kernel(
                 const uint32_t gslot    = decode_gslot(slot, seq);
                 const bool has_prev     = (*ptr_slot_has_sent(mem, gslot) != 0u);
                 const uint64_t prev_seq = *ptr_slot_last_seq(mem, gslot);
-                const uint64_t idx      = atomicAdd(reinterpret_cast<unsigned long long*>(&mem.ctl->work_tail), 1ull);
+                const uint64_t idx      = reserve_ring_idx(mem);
                 const bool ok           = wait_ring_and_slot_credit(mem, idx, has_prev, gslot, prev_seq);
                 if (__builtin_expect(mem.trace_enabled != 0u, 0)) tr_credit = globaltimer_ns();
                 sm_ok       = ok ? 1u : 0u;
@@ -2152,56 +2209,8 @@ void down_router_ag_fused_kernel(
     const uint32_t ar_rails = active_rails_for(mem, max_bytes);
     if (blockIdx.x == 0u) {
         if (tid == 0u) {
-            CommV5WorkItem* wi = &mem.ctl->ring[sm_ring_idx % COMM_V5_RING_CAP];
-            if (mem.credit_fast != 0u) {
-                wi->epoch      = mem.epoch;
-                wi->seq        = wait_seq;
-                wi->layout_tag = layout_tag;
-                wi->op         = COMM_V5_OP_ALLGATHER_RAG;
-                wi->slot       = slot;
-                wi->bytes      = my_bytes;
-                wi->flags      = COMM_V5_WFLAG_DEC_PARITY_SEND;
-                wi->aux0       = max_bytes;
-                wi->aux1       = rows;
-                *ptr_slot_last_seq(mem, gslot) = wait_seq;
-                *ptr_slot_has_sent(mem, gslot) = slot_sent_flag_for_rails(ar_rails);
-                if (single_stage || gridDim.x == 1u) {
-                    *ptr_fused_mask(mem, slot)  = 0ull;
-                    *ptr_fused_grid(mem, slot)  = gridDim.x;
-                    *ptr_fused_op(mem, slot)    = COMM_V5_OP_ALLGATHER_RAG;
-                    *ptr_fused_bytes(mem, slot) = max_bytes;
-                    *ptr_fused_seq(mem, slot)   = wait_seq;
-                }
-                fence_sys();
-                if (__builtin_expect(mem.trace_enabled != 0u, 0)) tr_doorbell = globaltimer_ns();
-                st_rel_sys_u64(&wi->tag, sm_ring_idx);
-                st_rel_gpu_u32(ptr_fused_valid(mem, slot), DEC_SLOT_WAITING);
-            } else {
-                fence_sys();
-                wi->epoch      = mem.epoch;
-                wi->seq        = wait_seq;
-                wi->layout_tag = layout_tag;
-                wi->op         = COMM_V5_OP_ALLGATHER_RAG;
-                wi->slot       = slot;
-                wi->bytes      = my_bytes;
-                wi->flags      = COMM_V5_WFLAG_DEC_PARITY_SEND;
-                wi->aux0       = max_bytes;
-                wi->aux1       = rows;
-                *ptr_slot_last_seq(mem, gslot)      = wait_seq;
-                *ptr_slot_has_sent(mem, gslot)      = 1u;
-                mem.ctl->decode_last_send_seq[slot] = wait_seq;
-                mem.ctl->decode_has_sent[slot]      = 1u;
-                if (single_stage || gridDim.x == 1u) {
-                    *ptr_fused_mask(mem, slot)  = 0ull;
-                    *ptr_fused_grid(mem, slot)  = gridDim.x;
-                    *ptr_fused_op(mem, slot)    = COMM_V5_OP_ALLGATHER_RAG;
-                    *ptr_fused_bytes(mem, slot) = max_bytes;
-                    *ptr_fused_seq(mem, slot)   = wait_seq;
-                }
-                if (__builtin_expect(mem.trace_enabled != 0u, 0)) tr_doorbell = globaltimer_ns();
-                st_rel_gpu_u32(ptr_fused_valid(mem, slot), DEC_SLOT_WAITING);
-                st_rel_sys_u64(&wi->tag, sm_ring_idx);
-            }
+            dr_fused_publish_work(mem, slot, gslot, sm_ring_idx, wait_seq, layout_tag,
+                                  my_bytes, max_bytes, rows, ar_rails, single_stage, tr_doorbell);
         }
         __syncthreads();
     }
@@ -2429,7 +2438,7 @@ void ar_f32_routed_norm_quant_fused_kernel(
                 const uint32_t gslot    = decode_gslot(slot, seq);
                 const bool has_prev     = (*ptr_slot_has_sent(mem, gslot) != 0u);
                 const uint64_t prev_seq = *ptr_slot_last_seq(mem, gslot);
-                const uint64_t idx      = atomicAdd(reinterpret_cast<unsigned long long*>(&mem.ctl->work_tail), 1ull);
+                const uint64_t idx      = reserve_ring_idx(mem);
                 const bool ok           = wait_ring_and_slot_credit(mem, idx, has_prev, gslot, prev_seq);
                 if (__builtin_expect(mem.trace_enabled != 0u, 0)) tr_credit = globaltimer_ns();
                 sm_ok       = ok ? 1u : 0u;
@@ -2688,7 +2697,7 @@ __device__ __forceinline__ bool bf16w_claim_slot(const CommV5DevMem& mem, uint32
             const uint32_t gslot    = decode_gslot(slot, seq);
             const bool has_prev     = (*ptr_slot_has_sent(mem, gslot) != 0u);
             const uint64_t prev_seq = *ptr_slot_last_seq(mem, gslot);
-            const uint64_t idx      = atomicAdd(reinterpret_cast<unsigned long long*>(&mem.ctl->work_tail), 1ull);
+            const uint64_t idx      = reserve_ring_idx(mem);
             const bool ok           = wait_ring_and_slot_credit(mem, idx, has_prev, gslot, prev_seq);
             if (__builtin_expect(mem.trace_enabled != 0u, 0)) tr_credit = globaltimer_ns();
             sm_ok       = ok ? 1u : 0u;

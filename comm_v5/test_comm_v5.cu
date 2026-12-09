@@ -2125,7 +2125,7 @@ static void t8a_routed_norm_quant_fused(CommV5SimMesh* mesh, cudaStream_t* strea
                             "wt=%llu rc0=%llu rc1=%llu seq_aux=%llu fval=%u fmask=0x%llx fgrid=%u fseq=%llu "
                             "wseq=%llu wok=%u ent=%u done=%u\n",
                             M, act, iter, r, int(st_base),
-                            (unsigned long long)m.ctl->work_tail,
+                            (unsigned long long)(m.gpu_ctl ? gctl.work_tail : m.ctl->work_tail),
                             (unsigned long long)m.ctl->rail_consumed[0][0],
                             (unsigned long long)m.ctl->rail_consumed[1][0],
                             (unsigned long long)m.ctl->decode_slot_seq[COMM_V5_SLOT_AUX],
@@ -2167,16 +2167,17 @@ static void t8a_routed_norm_quant_fused(CommV5SimMesh* mesh, cudaStream_t* strea
                         any_err = true;
                         CommV5DevMem m = kimi_comm_v5_sim_dev_mem(mesh, r);
                         uint32_t fval = 0u;
-                        uint64_t gseq = 0ull;
+                        uint64_t gseq = 0ull, gwt = m.ctl->work_tail;
                         if (m.gpu_ctl) {
                             cudaMemcpy(&fval, &m.gpu_ctl->fused_valid[COMM_V5_SLOT_MOE_SHARED_AR], 4, cudaMemcpyDeviceToHost);
                             cudaMemcpy(&gseq, &m.gpu_ctl->decode_slot_seq[COMM_V5_SLOT_MOE_SHARED_AR], 8, cudaMemcpyDeviceToHost);
+                            cudaMemcpy(&gwt,  &m.gpu_ctl->work_tail, 8, cudaMemcpyDeviceToHost);
                         }
                         std::fprintf(stderr,
                             "[Test 8a fused FAIL] M=%u act=%u iter=%u rank=%d err=%d "
                             "work_tail=%llu rc0=%llu rc1=%llu gseq=%llu fval=%u\n",
                             M, act, iter, r, int(st_fus),
-                            (unsigned long long)m.ctl->work_tail,
+                            (unsigned long long)gwt,
                             (unsigned long long)m.ctl->rail_consumed[0][0],
                             (unsigned long long)m.ctl->rail_consumed[1][0],
                             (unsigned long long)gseq, fval);
@@ -4560,7 +4561,12 @@ static void t16_fault_case(const __nv_bfloat16* d_nw, bool attn) {
     for (int r = 0; r < 6; r++) canary[r] = step.snapshot(r);
     uint64_t tail0[6];
     for (int r = 0; r < 6; r++) {
-        tail0[r] = __atomic_load_n(&kimi_comm_v5_sim_dev_mem(fm, uint32_t(r)).ctl->work_tail, __ATOMIC_ACQUIRE);
+        CommV5DevMem dm = kimi_comm_v5_sim_dev_mem(fm, uint32_t(r));
+        if (dm.gpu_ctl) {
+            CHECK_CUDA(cudaMemcpy(&tail0[r], &dm.gpu_ctl->work_tail, sizeof(tail0[r]), cudaMemcpyDeviceToHost));
+        } else {
+            tail0[r] = __atomic_load_n(&dm.ctl->work_tail, __ATOMIC_ACQUIRE);
+        }
     }
     for (int r = 0; r < 6; r++) step.enqueue(fm, r, streams[r], 16u, d_nw, attn, !attn);
     t16_wait_on_wire(fm, streams, tail0);
@@ -4946,7 +4952,7 @@ static uint64_t bench_fnv1a(const std::vector<uint8_t>& v, uint64_t h = 14695981
     return h;
 }
 
-struct BenchStat { double p50_us; double mean_us; double stage_us; double wire_us; double reduce_us; uint32_t n_tr; };
+struct BenchStat { double p50_us; double mean_us; double credit_us; double stage_us; double wire_us; double reduce_us; uint32_t n_tr; };
 
 static double bench_p50(std::vector<double> v) {
     if (v.empty()) return 0.0;
@@ -4974,26 +4980,28 @@ static BenchStat bench_run(const CommV5DevMem& mem, cudaStream_t st, uint32_t sl
     }
     CHECK_CUDA(cudaEventDestroy(ev0));
     CHECK_CUDA(cudaEventDestroy(ev1));
-    BenchStat bs{bench_p50(t), std::accumulate(t.begin(), t.end(), 0.0) / double(t.size()), 0.0, 0.0, 0.0, 0u};
+    BenchStat bs{bench_p50(t), std::accumulate(t.begin(), t.end(), 0.0) / double(t.size()), 0.0, 0.0, 0.0, 0.0, 0u};
     if (mem.trace_buf) {
-        std::vector<double> sg, wi, rd;
+        std::vector<double> cr, sg, wi, rd;
         for (uint32_t i = 0; i < COMM_V5_TRACE_CAP; i++) {
             const CommV5TraceRec& r = mem.trace_buf[i];
-            if (r.slot != slot || r.t_enter_ns == 0ull || r.t_doorbell_ns < r.t_credit_ns ||
+            if (r.slot != slot || r.t_enter_ns == 0ull || r.t_credit_ns < r.t_enter_ns ||
+                r.t_doorbell_ns < r.t_credit_ns ||
                 r.t_last_rx_ns < r.t_doorbell_ns || r.t_exit_ns < r.t_last_rx_ns) continue;
+            cr.push_back(double(r.t_credit_ns - r.t_enter_ns) * 1e-3);
             sg.push_back(double(r.t_doorbell_ns - r.t_credit_ns) * 1e-3);
             wi.push_back(double(r.t_last_rx_ns - r.t_doorbell_ns) * 1e-3);
             rd.push_back(double(r.t_exit_ns - r.t_last_rx_ns) * 1e-3);
         }
-        bs = BenchStat{bs.p50_us, bs.mean_us, bench_p50(sg), bench_p50(wi), bench_p50(rd), uint32_t(sg.size())};
+        bs = BenchStat{bs.p50_us, bs.mean_us, bench_p50(cr), bench_p50(sg), bench_p50(wi), bench_p50(rd), uint32_t(sg.size())};
     }
     return bs;
 }
 
 static void bench_print(const char* name, uint32_t M, uint32_t cap, uint32_t calls, const BenchStat& b, uint64_t hash) {
-    std::printf("[bench] %-6s M=%2u cap=%2u calls=%u  p50=%8.2f mean=%8.2f us | per-call trace p50 stage=%6.2f "
+    std::printf("[bench] %-6s M=%2u cap=%2u calls=%u  p50=%8.2f mean=%8.2f us | per-call trace p50 credit=%5.2f stage=%6.2f "
                 "wire=%7.2f reduce=%6.2f (n=%u) | out=%016llx\n",
-                name, M, cap, calls, b.p50_us, b.mean_us, b.stage_us, b.wire_us, b.reduce_us, b.n_tr,
+                name, M, cap, calls, b.p50_us, b.mean_us, b.credit_us, b.stage_us, b.wire_us, b.reduce_us, b.n_tr,
                 (unsigned long long)hash);
 }
 
