@@ -19,6 +19,19 @@ static_assert(std::is_integral<RawGraphCacheLegacyType>::value && !std::is_same<
               "KIMI_GRAPH_CACHE_LEGACY must be the integer constant 0 or 1");
 static_assert(kRawGraphCacheLegacy == 0 || kRawGraphCacheLegacy == 1, "KIMI_GRAPH_CACHE_LEGACY must be 0 or 1");
 
+// Compile-time A/B of the C1 sharded-pass collective fusions: make EXTRA_CXXFLAGS=-DKIMI_C1_FUSION_LEGACY=1 restores
+// the separate add-residual launch after the c_attn / dense c_ms all-reduces and the unfused routed c_ms chain
+// (top-16 reduce, all-reduce, routed norm/quant). Both builds issue the same collectives with the same bytes and
+// produce the same bits, so they may share a cluster.
+#ifndef KIMI_C1_FUSION_LEGACY
+#define KIMI_C1_FUSION_LEGACY 0
+#endif
+constexpr auto kRawC1FusionLegacy = (KIMI_C1_FUSION_LEGACY);
+using RawC1FusionLegacyType = std::remove_cv_t<decltype(kRawC1FusionLegacy)>;
+static_assert(std::is_integral<RawC1FusionLegacyType>::value && !std::is_same<RawC1FusionLegacyType, bool>::value,
+              "KIMI_C1_FUSION_LEGACY must be the integer constant 0 or 1");
+static_assert(kRawC1FusionLegacy == 0 || kRawC1FusionLegacy == 1, "KIMI_C1_FUSION_LEGACY must be 0 or 1");
+
 namespace kimi {
 
 // The C1 key holds the exact verify row count, which the horizon changes from step to step: keep one graph per
@@ -2769,6 +2782,17 @@ struct C1ShardedPass {
         return KIMI_FAST_OK;
     }
 
+    // BF16 all-reduce of proj_out added into the residual prefix (c_attn and the dense-FFN c_ms).
+    void reduce_residual(__nv_bfloat16* prefix_ptr, uint32_t slot, const void* pf, uint32_t pf_b) {
+        if (kRawC1FusionLegacy != 0) {
+            kimi_comm_v5_ar_bf16_fused(&e.comm_mem, e.proj_out, e.ar_out, M * KIMI_HIDDEN, slot, pf, pf_b, st);
+            launch_add_residual_bf16(prefix_ptr, e.ar_out, nullptr, KIMI_HIDDEN, e.d_state, M, st);
+            return;
+        }
+        kimi_comm_v5_ar_bf16_fused_add_residual(&e.comm_mem, e.proj_out, prefix_ptr, M * KIMI_HIDDEN, KIMI_HIDDEN,
+                                                e.d_state ? &e.d_state->active_rows : nullptr, slot, pf, pf_b, st);
+    }
+
     KimiFastStatus record(bool in_graph, uint32_t dsa_blks_arg, uint32_t own_upper_arg) {
         // Build per-rank page tables + batch DSA/Gathered descriptors on GPU using ctx_pools stage_mla/stage_dsa!
         build_batch_seq_page_tables_kernel<<<1, 256, 0, st>>>(
@@ -2821,10 +2845,8 @@ struct C1ShardedPass {
                 const void* pf_next = nullptr;
                 uint32_t    pf_b    = 0u;
                 e.post_attn_prefetch(L, pf_cap, pf_next, pf_b);
-                kimi_comm_v5_ar_bf16_fused(&e.comm_mem, e.proj_out, e.ar_out, M * KIMI_HIDDEN,
-                                           COMM_V5_SLOT_ATTN_AR, pf_b ? pf_next : nullptr, pf_b, st);
+                reduce_residual(prefix_ptr, COMM_V5_SLOT_ATTN_AR, pf_b ? pf_next : nullptr, pf_b);
             }
-            launch_add_residual_bf16(prefix_ptr, e.ar_out, nullptr, KIMI_HIDDEN, e.d_state, M, st);
 
             AttnResPtrs ap_mlp{};
             ap_mlp.num_cands = bank_cnt + 1u;
@@ -2843,10 +2865,8 @@ struct C1ShardedPass {
                 launch_situ_quant(e.dense_gate, e.dense_up, e.dense_fp8, e.dense_sc, 5632u, e.d_state, M, st);
                 Fp8Seg dn_seg = {L.w_dense_down, L.s_dense_down, e.proj_out, KIMI_HIDDEN};
                 launch_mxfp8_gemv_multi(e.dense_fp8, e.dense_sc, &dn_seg, 1u, 5632u, e.d_state, M, nullptr, st, e.weights_v7_repacked);
-                kimi_comm_v5_ar_bf16_fused(&e.comm_mem, e.proj_out, e.ar_out, M * KIMI_HIDDEN,
-                                           COMM_V5_SLOT_MOE_SHARED_AR,
-                                           pf_next_attn_b ? pf_next_attn : nullptr, pf_next_attn_b, st);
-                launch_add_residual_bf16(prefix_ptr, e.ar_out, nullptr, KIMI_HIDDEN, e.d_state, M, st);
+                reduce_residual(prefix_ptr, COMM_V5_SLOT_MOE_SHARED_AR,
+                                pf_next_attn_b ? pf_next_attn : nullptr, pf_next_attn_b);
             } else {
                 if (e.tp6_sharded_moe_dense) {
                     cudaEventRecord(e.ev_split, st);
@@ -2873,95 +2893,11 @@ struct C1ShardedPass {
                     launch_mxfp8_gemv_multi(e.norm_fp8, e.norm_sc, &dp_seg, 1u, KIMI_HIDDEN, e.d_state, M, nullptr, st, e.weights_v7_repacked);
                 }
 
-                // Overlap shared_k2 + shared_col_reduce_f32 (AUX slot) on stream_side with MoE + routed-only c_ms;
-                // MLA attention already finished on stream_main before ev_split, and ev_join closes before c_up.
-                const bool use_sh_ov = (e.tp6_sharded_moe_dense && e.rdma_enabled &&
-                                        e.opt_decode_split_shared >= 0 && L.shared_gate_k2 != nullptr &&
-                                        uint64_t(M) * KIMI_HIDDEN * 4ull <= COMM_V5_DECODE_SLOT_BYTES);
-
-                cudaEventRecord(e.ev_split, st);
-                cudaStreamWaitEvent(e.stream_side, e.ev_split, 0);
-                if (L.shared_gate_k2) {
-                    launch_shared_k2_mlp(e.norm_bf16, L.shared_gate_k2, L.shared_up_k2, L.shared_down_k2,
-                                         L.shared_scales, e.shared_bt, e.shared_out, e.d_state, M,
-                                         e.stream_side, e.shared_part);
-                    if (use_sh_ov) {
-                        kimi_comm_v5_shared_col_reduce_f32(
-                            &e.comm_mem, e.shared_out, e.ms_pack_in_f32, M, COMM_V5_SLOT_AUX, e.stream_side);
-                    }
-                }
-                cudaEventRecord(e.ev_join, e.stream_side);
-
-                const MoeDecodeWht* moe_wht = e.moe_dec_wht.get(l);
-                launch_moe_group_dispatch(e.topk_ids, e.topk_gates, e.moe_groups, e.d_num_groups, e.d_state, M, st,
-                                          moe_wht, e.down_lat, e.d_edv_path_prob, e.edv_max_u, e.edv_renorm);
-                if (L.moe_tp6_buf.ptr) {
-                    launch_moe_tp6_k1p5_fc1_fused(e.down_lat, static_cast<const uint8_t*>(L.moe_tp6_buf.ptr),
-                                                  e.moe_groups, e.d_num_groups, max_groups, e.down_btab, st, moe_wht,
-                                                  L.moe_layout);
-                    launch_moe_tp6_k1p5_down_quadob(e.down_btab, static_cast<const uint8_t*>(L.moe_tp6_buf.ptr),
-                                                    e.moe_groups, e.d_num_groups, max_groups, e.moe_accum, st,
-                                                    e.moe_partials, e.d_state, M, e.topk_ids, false, moe_wht,
-                                                    L.moe_layout);
-                } else {
-                    cudaMemsetAsync(e.moe_accum, 0, uint64_t(M) * KIMI_ROUTED_HIDDEN * 4ull, st);
-                }
-
-                const void* pf_up = static_cast<const void*>(L.w_up_proj);
-                const uint32_t pf_up_raw_b = (L.up_count ? L.up_count : KIMI_HIDDEN) * KIMI_ROUTED_HIDDEN;
-                uint32_t       pf_up_b     = (pf_up && pf_cap > 0u) ? std::min<uint32_t>(pf_cap, pf_up_raw_b) : 0u;
-                turbo_l2_prefetch_target(pf_up, pf_up_b);
-
-                if (use_sh_ov) {
-                    if (e.cms_bf16) {  // --turbo BF16-wire c_ms (FP32 rank-order sum + routed norm/quant)
-                        kimi_comm_v5_ar_bf16w_routed_norm_quant_fused(
-                            &e.comm_mem, nullptr, nullptr, nullptr, e.moe_accum, L.routed_norm, e.routed_fp8,
-                            e.routed_sc, nullptr, M, e.d_state ? &e.d_state->active_rows : nullptr,
-                            COMM_V5_SLOT_MOE_SHARED_AR, pf_up_b ? pf_up : nullptr, pf_up_b, st);
-                    } else {
-                        kimi_comm_v5_ar_f32_plain_fused(
-                            &e.comm_mem, e.moe_accum, e.ms_pack_ar_f32, M * KIMI_ROUTED_HIDDEN,
-                            COMM_V5_SLOT_MOE_SHARED_AR, pf_up_b ? pf_up : nullptr, pf_up_b, st);
-                        launch_routed_norm_quant(e.ms_pack_ar_f32, L.routed_norm, e.routed_fp8, e.routed_sc, e.d_state,
-                                                 M, st);
-                    }
-                    Fp8Seg up_seg = {L.w_up_proj, L.s_up_proj, e.up_local, L.up_count};
-                    launch_mxfp8_gemv_multi(e.routed_fp8, e.routed_sc, &up_seg, 1u, KIMI_ROUTED_HIDDEN, e.d_state, M, nullptr, st, e.weights_v7_repacked);
-                    cudaStreamWaitEvent(st, e.ev_join, 0);
-                    launch_comm_v5_up_allgather_add_residual_f32_pf(
-                        e.comm_mem, e.up_local, L.up_count, e.ms_pack_in_f32, prefix_ptr, e.d_state, M,
-                        COMM_V5_SLOT_UP_AG, st, 4, pf_next_attn_b ? pf_next_attn : nullptr, pf_next_attn_b);
-                } else {
-                    cudaStreamWaitEvent(st, e.ev_join, 0);
-                    launch_pack_moe_shared_f32(e.moe_accum, L.shared_gate_k2 ? e.shared_out : nullptr,
-                                               e.ms_pack_in_f32, e.d_state, M, st);
-                    const float* ms_full = e.ms_pack_in_f32;
-                    {
-                        if (e.tp6_sharded_moe_dense && e.opt_decode_split_shared != 0) {
-                            kimi_comm_v5_ar_f32_owner_fused(&e.comm_mem, e.ms_pack_in_f32, e.ms_pack_ar_f32,
-                                                            M * KIMI_MOE_SHARED_COLS, COMM_V5_SLOT_MOE_SHARED_AR,
-                                                            pf_up_b ? pf_up : nullptr, pf_up_b, st);
-                        } else {
-                            kimi_comm_v5_ar_f32_fused(&e.comm_mem, e.ms_pack_in_f32, e.ms_pack_ar_f32,
-                                                      M * KIMI_MOE_SHARED_COLS, COMM_V5_SLOT_MOE_SHARED_AR,
-                                                      pf_up_b ? pf_up : nullptr, pf_up_b, st);
-                        }
-                        ms_full = e.ms_pack_ar_f32;
-                    }
-                    launch_routed_norm_quant_packed_f32(ms_full, L.routed_norm, e.routed_fp8, e.routed_sc, e.d_state, M, st);
-                    if (e.tp6_sharded_moe_dense) {
-                        Fp8Seg up_seg = {L.w_up_proj, L.s_up_proj, e.up_local, L.up_count};
-                        launch_mxfp8_gemv_multi(e.routed_fp8, e.routed_sc, &up_seg, 1u, KIMI_ROUTED_HIDDEN, e.d_state, M, nullptr, st, e.weights_v7_repacked);
-                        launch_comm_v5_up_allgather_add_residual_f32_pf(
-                            e.comm_mem, e.up_local, L.up_count, ms_full, prefix_ptr, e.d_state, M,
-                            COMM_V5_SLOT_UP_AG, st, e.opt_decode_split_shared,
-                            pf_next_attn_b ? pf_next_attn : nullptr, pf_next_attn_b);
-                    } else {
-                        Fp8Seg up_seg = {L.w_up_proj, L.s_up_proj, e.proj_out, KIMI_HIDDEN};
-                        launch_mxfp8_gemv_multi(e.routed_fp8, e.routed_sc, &up_seg, 1u, KIMI_ROUTED_HIDDEN, e.d_state, M, nullptr, st, e.weights_v7_repacked);
-                        launch_add_routed_shared_residual_f32(prefix_ptr, e.proj_out, ms_full, e.d_state, M, st);
-                    }
-                }
+                // Shared k2 overlap, routed MoE, c_ms and c_up exactly as on the static path. The legacy build keeps
+                // the unfused routed c_ms chain at every row count.
+                cudaEvent_t e_none = nullptr;
+                e.record_moe_ffn_tail(L, l, st, M, max_groups, prefix_ptr, pf_next_attn, pf_next_attn_b, nullptr,
+                                      e_none, kRawC1FusionLegacy == 0);
             }
 
             if (e.has_dspark_loaded()) {

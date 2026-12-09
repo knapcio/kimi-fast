@@ -59,11 +59,13 @@ void KimiEngine::post_attn_prefetch(const LoadedLayer& L, uint32_t pf_cap, const
 }
 
 // Shared-expert fork + routed MoE (dispatch, FC1, Down) + MoE/shared AllReduce + up_proj + residual for one
-// MoE layer of a decode pass. Called by record_pass (graph capture, optional profiling) and
-// run_dynamic_ctx_v6_pass (prof == nullptr); `rows` is the launch row bound, active rows come from d_state.
+// MoE layer of a decode pass. Called by record_pass (graph capture, optional profiling), run_dynamic_ctx_v6_pass
+// and the C1 sharded pass (prof == nullptr); `rows` is the launch row bound, active rows come from d_state.
+// allow_routed_fuse == false keeps the unfused routed c_ms chain (reduce -> AR -> norm/quant) at every row count.
 void KimiEngine::record_moe_ffn_tail(const LoadedLayer& L, uint32_t l, cudaStream_t st, uint32_t rows,
                                      uint32_t max_groups, __nv_bfloat16* prefix_ptr, const void* pf_next_attn,
-                                     uint32_t pf_next_attn_b, ProfileAcc* prof, cudaEvent_t& e_cur) {
+                                     uint32_t pf_next_attn_b, ProfileAcc* prof, cudaEvent_t& e_cur,
+                                     bool allow_routed_fuse) {
     auto mk = [&](cudaStream_t s) -> cudaEvent_t { return prof ? prof->mark(s) : nullptr; };
     auto ad = [&](cudaEvent_t a, cudaEvent_t b, ProfileAcc::Bucket bk, bool side = false) {
         if (prof && a && b) prof->add(a, b, bk, side);
@@ -76,7 +78,7 @@ void KimiEngine::record_moe_ffn_tail(const LoadedLayer& L, uint32_t l, cudaStrea
                             uint64_t(rows) * KIMI_HIDDEN * 4ull <= COMM_V5_DECODE_SLOT_BYTES);
     // Fused top-16 reduce + routed AR + norm + quant up to 12 rows (static M=10/12 tree steps
     // included): bit-identical to reduce -> plain AR -> norm/quant, two launches fewer per layer.
-    const bool use_ar_routed_fuse = (use_sh_ov &&
+    const bool use_ar_routed_fuse = (use_sh_ov && allow_routed_fuse &&
                                      L.moe_tp6_buf.ptr != nullptr && moe_partials != nullptr &&
                                      rows >= 1u && rows <= 12u);
 
