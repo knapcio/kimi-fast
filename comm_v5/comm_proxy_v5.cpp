@@ -386,8 +386,8 @@ struct RegionLayout {
 
 // Initialize flags, ring tags, and control state so ANY 64-bit initial_seq works cleanly
 // (including 0, 2^32-5, 2^63-2, UINT64_MAX-2 where seq=0 is a real collective!).
-void init_gpu_ctl_state(CommV5DevMem& dev, int cuda_dev, uint64_t initial_seq) {
-    if (!dev.gpu_ctl) return;
+bool init_gpu_ctl_state(CommV5DevMem& dev, int cuda_dev, uint64_t initial_seq) {
+    if (!dev.gpu_ctl) return true;
     CommV5GpuCtl tmp{};
     for (uint32_t s = 0; s < COMM_V5_TOTAL_SLOTS; s++) {
         tmp.wait_done_seq[s] = initial_seq;
@@ -400,19 +400,55 @@ void init_gpu_ctl_state(CommV5DevMem& dev, int cuda_dev, uint64_t initial_seq) {
     for (uint32_t g = 0; g < COMM_V5_DECODE_GSLOTS; g++) {
         tmp.slot_credit_done_seq[g] = initial_seq;
     }
-    cudaSetDevice(cuda_dev);
-    cudaMemcpy(dev.gpu_ctl, &tmp, sizeof(tmp), cudaMemcpyHostToDevice);
+    if (cudaSetDevice(cuda_dev) != cudaSuccess) return false;
+    return (cudaMemcpy(dev.gpu_ctl, &tmp, sizeof(tmp), cudaMemcpyHostToDevice) == cudaSuccess);
 }
 
-inline uint64_t read_work_tail_host(const CommV5DevMem& dev, int cuda_dev) {
+// Read effective GPU ring producer tail on host (must be called after GPU quiescence).
+// Fails closed if reading gpu_ctl->work_tail fails when gpu_ctl != nullptr; sums gpu_ctl + ctl
+// tails so any null-gpu_ctl fallback submissions are also drained.
+inline bool read_work_tail_host(const CommV5DevMem& dev, int cuda_dev, uint64_t& out_tail) {
+    const uint64_t host_tail = dev.ctl ? __atomic_load_n(&dev.ctl->work_tail, __ATOMIC_ACQUIRE) : 0ull;
     if (dev.gpu_ctl) {
-        uint64_t tail = 0ull;
-        cudaSetDevice(cuda_dev);
-        if (cudaMemcpy(&tail, &dev.gpu_ctl->work_tail, sizeof(tail), cudaMemcpyDeviceToHost) == cudaSuccess) {
-            return tail;
+        uint64_t hbm_tail = 0ull;
+        if (cudaSetDevice(cuda_dev) != cudaSuccess ||
+            cudaMemcpy(&hbm_tail, &dev.gpu_ctl->work_tail, sizeof(hbm_tail), cudaMemcpyDeviceToHost) != cudaSuccess) {
+            return false;
+        }
+        out_tail = hbm_tail + host_tail;
+        return true;
+    }
+    out_tail = host_tail;
+    return true;
+}
+
+bool has_any_submitted_host(const CommV5DevMem& dev, int cuda_dev, bool& out_submitted) {
+    uint64_t tail = 0ull;
+    if (!read_work_tail_host(dev, cuda_dev, tail)) return false;
+    if (tail != 0ull) { out_submitted = true; return true; }
+    if (dev.ctl) {
+        for (uint32_t r = 0; r < dev.active_rails; r++) {
+            if (__atomic_load_n(&dev.ctl->rail_consumed[r][0], __ATOMIC_ACQUIRE) != 0ull) {
+                out_submitted = true;
+                return true;
+            }
+        }
+        for (uint32_t s = 0; s < COMM_V5_TOTAL_SLOTS; s++) {
+            if (dev.ctl->slot_has_sent[s] != 0u) { out_submitted = true; return true; }
         }
     }
-    return dev.ctl ? __atomic_load_n(&dev.ctl->work_tail, __ATOMIC_ACQUIRE) : 0ull;
+    if (dev.gpu_ctl) {
+        uint32_t g_sent[COMM_V5_DECODE_GSLOTS] = {};
+        if (cudaSetDevice(cuda_dev) != cudaSuccess ||
+            cudaMemcpy(g_sent, dev.gpu_ctl->slot_has_sent, sizeof(g_sent), cudaMemcpyDeviceToHost) != cudaSuccess) {
+            return false;
+        }
+        for (uint32_t g = 0; g < COMM_V5_DECODE_GSLOTS; g++) {
+            if (g_sent[g] != 0u) { out_submitted = true; return true; }
+        }
+    }
+    out_submitted = false;
+    return true;
 }
 
 void init_control_state(CommV5DevMem& dev, uint64_t epoch, uint64_t initial_seq, int cuda_dev) {
@@ -440,7 +476,9 @@ void init_control_state(CommV5DevMem& dev, uint64_t epoch, uint64_t initial_seq,
         dev.flags[i].layout_tag = 0ull;
         dev.flags[i].seq        = initial_seq;
     }
-    init_gpu_ctl_state(dev, cuda_dev, initial_seq);
+    if (!init_gpu_ctl_state(dev, cuda_dev, initial_seq)) {
+        record_first_err(dev.ctl, COMM_V5_ERR_CUDA);
+    }
     aarch64_dmb_osh();
 }
 
@@ -1455,23 +1493,29 @@ struct CommV5Handle {
                 }
             }
             if (gpu_quiesced && running.load(std::memory_order_acquire)) {
-                const uint64_t tail = read_work_tail_host(dev, cuda_dev);
-                const auto dl = std::chrono::steady_clock::now() + std::chrono::milliseconds(500);
-                bool all_caught_up = false;
-                while (std::chrono::steady_clock::now() < dl && !ctl_has_fault(dev.ctl)) {
-                    all_caught_up = true;
-                    for (uint32_t r = 0; r < dev.active_rails; r++) {
-                        if (__atomic_load_n(&dev.ctl->rail_consumed[r][0], __ATOMIC_ACQUIRE) != tail) {
-                            all_caught_up = false;
-                            break;
+                uint64_t tail = 0ull;
+                if (!read_work_tail_host(dev, cuda_dev, tail)) {
+                    std::fprintf(stderr, "[comm_v5] WARNING: failed to read gpu_ctl->work_tail during teardown\n");
+                    record_err(COMM_V5_ERR_CUDA);
+                    gpu_quiesced = false;
+                } else {
+                    const auto dl = std::chrono::steady_clock::now() + std::chrono::milliseconds(500);
+                    bool all_caught_up = false;
+                    while (std::chrono::steady_clock::now() < dl && !ctl_has_fault(dev.ctl)) {
+                        all_caught_up = true;
+                        for (uint32_t r = 0; r < dev.active_rails; r++) {
+                            if (__atomic_load_n(&dev.ctl->rail_consumed[r][0], __ATOMIC_ACQUIRE) != tail) {
+                                all_caught_up = false;
+                                break;
+                            }
                         }
+                        if (all_caught_up) break;
+                        std::this_thread::sleep_for(std::chrono::microseconds(50));
                     }
-                    if (all_caught_up) break;
-                    std::this_thread::sleep_for(std::chrono::microseconds(50));
-                }
-                if (!all_caught_up) {
-                    std::fprintf(stderr, "[comm_v5] WARNING: teardown timed out with undrained ring entries\n");
-                    record_err(COMM_V5_ERR_STOPPED);
+                    if (!all_caught_up) {
+                        std::fprintf(stderr, "[comm_v5] WARNING: teardown timed out with undrained ring entries\n");
+                        record_err(COMM_V5_ERR_STOPPED);
+                    }
                 }
             }
         }
@@ -2024,7 +2068,11 @@ CommV5Status kimi_comm_v5_set_initial_seq(CommV5Handle* handle, uint64_t start_s
     if (cudaSetDevice(handle->cuda_dev) != cudaSuccess || cudaDeviceSynchronize() != cudaSuccess) {
         return COMM_V5_ERR_CUDA;
     }
-    if (read_work_tail_host(handle->dev, handle->cuda_dev) != 0ull) {
+    bool submitted = false;
+    if (!has_any_submitted_host(handle->dev, handle->cuda_dev, submitted)) {
+        return COMM_V5_ERR_CUDA;
+    }
+    if (submitted) {
         return COMM_V5_ERR_INVALID_ARG;
     }
     // Update seq baselines in place WITHOUT clearing ring[].tag (proxies stay safely idle!)
@@ -2047,7 +2095,9 @@ CommV5Status kimi_comm_v5_set_initial_seq(CommV5Handle* handle, uint64_t start_s
         handle->dev.flags[i].layout_tag = 0ull;
         handle->dev.flags[i].seq        = start_seq;
     }
-    init_gpu_ctl_state(handle->dev, handle->cuda_dev, start_seq);
+    if (!init_gpu_ctl_state(handle->dev, handle->cuda_dev, start_seq)) {
+        return COMM_V5_ERR_CUDA;
+    }
     aarch64_dmb_osh();
     return COMM_V5_OK;
 }
@@ -2444,37 +2494,45 @@ struct CommV5SimMesh {
             }
             if (gpu_quiesced && running.load(std::memory_order_acquire)) {
                 uint64_t tails[COMM_V5_MAX_RANKS] = {};
+                bool tails_ok = true;
                 for (uint32_t r = 0; r < world; r++) {
-                    if (devs[r].ctl) tails[r] = read_work_tail_host(devs[r], cuda_dev);
+                    if (devs[r].ctl && !read_work_tail_host(devs[r], cuda_dev, tails[r])) {
+                        std::fprintf(stderr, "[comm_v5 sim] WARNING: failed to read gpu_ctl->work_tail for rank %u\n", r);
+                        tails_ok = false;
+                        gpu_quiesced = false;
+                        break;
+                    }
                 }
-                const auto dl = std::chrono::steady_clock::now() + std::chrono::milliseconds(500);
-                bool all_done = false;
-                while (std::chrono::steady_clock::now() < dl) {
-                    all_done = true;
-                    // Check rail_consumed FIRST, then pending_delayed (worker increments pending_delayed
-                    // BEFORE advancing rail_consumed, so checking in this order prevents observing 0 prematurely!)
-                    for (uint32_t r = 0; r < world && all_done; r++) {
-                        if (!devs[r].ctl) continue;
-                        const uint64_t tail = tails[r];
-                        for (uint32_t rail = 0; rail < COMM_V5_RAILS; rail++) {
-                            if (__atomic_load_n(&devs[r].ctl->rail_consumed[rail][0], __ATOMIC_ACQUIRE) != tail) {
+                if (tails_ok) {
+                    const auto dl = std::chrono::steady_clock::now() + std::chrono::milliseconds(500);
+                    bool all_done = false;
+                    while (std::chrono::steady_clock::now() < dl) {
+                        all_done = true;
+                        // Check rail_consumed FIRST, then pending_delayed (worker increments pending_delayed
+                        // BEFORE advancing rail_consumed, so checking in this order prevents observing 0 prematurely!)
+                        for (uint32_t r = 0; r < world && all_done; r++) {
+                            if (!devs[r].ctl) continue;
+                            const uint64_t tail = tails[r];
+                            for (uint32_t rail = 0; rail < COMM_V5_RAILS; rail++) {
+                                if (__atomic_load_n(&devs[r].ctl->rail_consumed[rail][0], __ATOMIC_ACQUIRE) != tail) {
+                                    all_done = false;
+                                    break;
+                                }
+                            }
+                        }
+                        std::atomic_thread_fence(std::memory_order_seq_cst);
+                        for (uint32_t rail = 0; rail < COMM_V5_RAILS && all_done; rail++) {
+                            if (pending_delayed[rail].load(std::memory_order_acquire) != 0u) {
                                 all_done = false;
                                 break;
                             }
                         }
+                        if (all_done) break;
+                        std::this_thread::sleep_for(std::chrono::microseconds(50));
                     }
-                    std::atomic_thread_fence(std::memory_order_seq_cst);
-                    for (uint32_t rail = 0; rail < COMM_V5_RAILS && all_done; rail++) {
-                        if (pending_delayed[rail].load(std::memory_order_acquire) != 0u) {
-                            all_done = false;
-                            break;
-                        }
+                    if (!all_done) {
+                        std::fprintf(stderr, "[comm_v5 sim] WARNING: destroy timed out with undrained ring/delayed writes\n");
                     }
-                    if (all_done) break;
-                    std::this_thread::sleep_for(std::chrono::microseconds(50));
-                }
-                if (!all_done) {
-                    std::fprintf(stderr, "[comm_v5 sim] WARNING: destroy timed out with undrained ring/delayed writes\n");
                 }
             }
         }
@@ -2547,6 +2605,14 @@ CommV5Status kimi_comm_v5_sim_create(uint32_t world_size, uint32_t prefill_peer_
             }
             m->devs[r].max_wait_ctas = sim_ctas;
             init_control_state(m->devs[r], epoch, initial_seq, m->cuda_dev);
+            if (ctl_has_fault(m->devs[r].ctl)) {
+                for (uint32_t k = 0; k <= r; k++) {
+                    if (m->devs[k].gpu_ctl) cudaFree(m->devs[k].gpu_ctl);
+                    m->regions[k].free();
+                }
+                delete m;
+                return COMM_V5_ERR_CUDA;
+            }
         }
         m->running.store(true, std::memory_order_release);
         for (uint32_t rail = 0; rail < COMM_V5_RAILS; rail++) {
