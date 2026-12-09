@@ -768,7 +768,9 @@ Z2bGemvPlan z2b_gemv_plan(const Z2bSeg* segs, uint32_t num_segs, uint32_t K) {
     uint32_t sum_n = 0u;
     for (uint32_t i = 0u; i < num_segs; i++) sum_n += segs[i].w.N;
     Z2bGemvPlan pl;
-    const bool small = (sum_n <= 1536u && K >= 2048u);
+    // KS = 8 pays off only for very few row tiles: on GB10 (rank 4 pack, bench/bench_z2b_moe_dense) it is the
+    // fastest plan for 576 x 7168, but 1.2-1.3x slower than WN = 2 / KS = 4 for the TP6 MoE up_proj (1184 x 3584).
+    const bool small = (sum_n <= 768u && K >= 2048u);
     pl.wn = small ? 1u : 2u;
     pl.ks = (small && kimi_z2b::z2b_stage_panels(K >> 6u) <= Z2B_STAGE_MAX) ? 8u : 4u;
     pl.reg = true;

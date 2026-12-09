@@ -27,7 +27,7 @@ using kimi_z2b::Z2bView;
 
 constexpr uint32_t kMaxSplitSegs = 64u;  // segments one launch_mxfp8_gemv_multi call may split
 constexpr uint32_t kMaxMatSegs   = 8u;   // segments one materialize call may decode
-constexpr size_t   kMinScratch   = 64ull << 20;
+constexpr size_t   kMinScratch   = kZ2bDecodeScratchBytes;
 
 inline size_t align256(size_t v) { return (v + 255ull) & ~size_t(255); }
 
@@ -315,6 +315,18 @@ int z2b_resolve(const uint8_t* w, const uint8_t* s, uint32_t rows, uint32_t K, Z
     Registry& reg = registry();
     std::shared_lock<std::shared_mutex> lk(reg.mu);
     return resolve_locked(reg, w, s, rows, K, out);
+}
+
+size_t z2b_l1_decode_bytes(const uint8_t* const* w, const uint8_t* const* s, const uint32_t* rows, uint32_t count,
+                           uint32_t K) {
+    Registry& reg = registry();
+    std::shared_lock<std::shared_mutex> lk(reg.mu);
+    size_t need = 0u;
+    for (uint32_t i = 0u; i < count; i++) {
+        Z2bView v{};
+        if (resolve_locked(reg, w[i], s[i], rows[i], K, &v) != 0) need += l1_copy_bytes(rows[i], K);
+    }
+    return need;
 }
 
 bool z2b_claim(const void* owner) {

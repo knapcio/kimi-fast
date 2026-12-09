@@ -39,8 +39,9 @@ constexpr uint64_t kGroupBlobBytes = 512ull << 20;  // blobs per arena: bounds p
 constexpr uint32_t kMaxGroupCands  = 64u;
 constexpr uint32_t kChunkGroups    = 512u;          // half-groups per encode work item
 // One stream's MXFP8 decode scratch: the largest set one consumer decodes at once is a KDA qkvg (+ f_a + b)
-// copy, 8336 x 7168 tiles + scales = 61.6 MB.
-constexpr size_t kScratchBytes = 64ull << 20;
+// copy, 8336 x 7168 tiles + scales = 61.6 MB. Prefill decodes the layer-0 dense {gate, up} pair (83.1 MB) one
+// tensor at a time (41.6 MB each; z2b_l1_decode_bytes).
+constexpr size_t kScratchBytes = kZ2bDecodeScratchBytes;
 // KDA f_a [128, 7168] and b [16, 7168] ride in the fused qkvg decode GEMV: compressing them keeps that launch a
 // single Z2B kernel instead of a Z2B launch plus a small MXFP8 launch.
 constexpr bool kCompressKdaFaB = true;
@@ -50,6 +51,9 @@ constexpr bool kCompressKdaFaB = true;
 // and compressing the indexer wq_b without it slows their fused launch, so both stay MXFP8, as does the indexer
 // weights_proj [32, 7168] (launched alone, no faster from Z2B).
 constexpr bool kCompressMla = true;
+// Layer-0 dense FFN: only the fused {gate, up} decode GEMV (2 x [5632, 7168]) is faster on Z2B. down [7168, 5632]
+// shrinks by only 2 % and its GEMV is no faster (bench/bench_z2b_moe_dense), so it stays MXFP8.
+constexpr uint32_t kDenseFfnRows = 5632u;
 
 using Clock = std::chrono::steady_clock;
 double since(Clock::time_point t0) { return std::chrono::duration<double>(Clock::now() - t0).count(); }
@@ -170,6 +174,14 @@ void collect_cands(const std::vector<LoadedLayer>& layers, uint32_t nl, const st
             add(L.w_idx_wk, L.s_idx_wk, 128u, KIMI_HIDDEN);
         }
         add(L.w_o, L.s_o, KIMI_HIDDEN, 2048u);
+        if (L.is_dense_ffn) {
+            add(L.w_dense_gate, L.s_dense_gate, kDenseFfnRows, KIMI_HIDDEN);
+            add(L.w_dense_up, L.s_dense_up, kDenseFfnRows, KIMI_HIDDEN);
+        } else if (L.up_count < KIMI_HIDDEN) {
+            // TP6 MoE up_proj shard only [1216 | 1184, 3584] (the measured shape). down_proj [608 | 576, 7168] stays
+            // MXFP8: its Z2B GEMV is slower cold and on wide verification rows, faster only behind the L2 prefetch.
+            add(L.w_up_proj, L.s_up_proj, L.up_count, KIMI_ROUTED_HIDDEN);
+        }
     }
 }
 
