@@ -349,6 +349,52 @@ cudaError_t host_mem_available_bytes(uint64_t& available) {
 }
 #endif
 
+// `--verbs` holds exactly two entries, `<dev0>[:<gid>],<dev1>[:<gid>]`. A missing rail-0 index means 3
+// and a missing rail-1 index means rail 0's. An index is a decimal 0..255 (the QP source GID index is
+// 8-bit).
+struct VerbsRails {
+    std::string dev[2];
+    int gid[2] = {3, 3};
+};
+
+bool parse_gid_index(const std::string& s, int& out) {
+    if (s.empty() || s.size() > 3u) return false;
+    int v = 0;
+    for (char c : s) {
+        if (c < '0' || c > '9') return false;
+        v = v * 10 + (c - '0');
+    }
+    if (v > 255) return false;
+    out = v;
+    return true;
+}
+
+bool parse_verbs(const std::string& csv, VerbsRails& out, std::string& err) {
+    const size_t comma = csv.find(',');
+    if (comma == std::string::npos || csv.find(',', comma + 1) != std::string::npos) {
+        err = "expected exactly two entries <dev0>[:<gid>],<dev1>[:<gid>]";
+        return false;
+    }
+    const std::string entries[2] = {csv.substr(0, comma), csv.substr(comma + 1)};
+    bool has_gid1 = false;
+    for (int r = 0; r < 2; r++) {
+        const size_t colon = entries[r].find(':');
+        out.dev[r] = entries[r].substr(0, colon);
+        if (out.dev[r].empty()) {
+            err = "empty device name in \"" + entries[r] + "\"";
+            return false;
+        }
+        if (colon == std::string::npos) continue;
+        if (!parse_gid_index(entries[r].substr(colon + 1), out.gid[r])) {
+            err = "GID index in \"" + entries[r] + "\" must be a decimal number 0..255";
+            return false;
+        }
+        if (r == 1) has_gid1 = true;
+    }
+    if (!has_gid1) out.gid[1] = out.gid[0];
+    return true;
+}
+
 struct EngineInit {
     kimi::KimiEngine* eng;
     const KimiFastConfig* cfg;
@@ -727,27 +773,26 @@ struct EngineInit {
 
     KimiFastStatus init_communication() {
         // 3. Initialize comm_v5 Dual-Rail CX-7 Mesh!
-        if (cfg->world_size > 1 && cfg->rdma_devs && cfg->rdma_devs[0] != '\0' &&
-            cfg->peers && cfg->peers[0] != '\0') {
-            std::string dev0 = "rocep1s0f0", dev1 = "roceP2p1s0f0";
-            int gid = 3;
-            std::string rd(cfg->rdma_devs);
-            auto comma = rd.find(',');
-            if (comma != std::string::npos) {
-                std::string p0 = rd.substr(0, comma);
-                std::string p1 = rd.substr(comma + 1);
-                auto c0 = p0.find(':');
-                if (c0 != std::string::npos) { dev0 = p0.substr(0, c0); gid = std::atoi(p0.substr(c0 + 1).c_str()); }
-                else dev0 = p0;
-                auto c1 = p1.find(':');
-                dev1 = (c1 != std::string::npos) ? p1.substr(0, c1) : p1;
+        // Real peers need --verbs (empty fails the two-entry check); native loopback without devices skips comm.
+        const bool no_verbs = !cfg->rdma_devs || cfg->rdma_devs[0] == '\0';
+        if (cfg->world_size > 1 && cfg->peers && cfg->peers[0] != '\0' &&
+            !(no_verbs && std::strcmp(cfg->peers, "loopback") == 0)) {
+            const char* verbs = no_verbs ? "" : cfg->rdma_devs;
+            VerbsRails rails;
+            std::string verr;
+            if (!parse_verbs(verbs, rails, verr)) {
+                std::fprintf(stderr, "[kimi_fast] invalid --verbs \"%s\": %s\n", verbs, verr.c_str());
+                delete eng;
+                return KIMI_FAST_ERR_INVALID_ARG;
             }
             CommV5Config ccfg{};
             ccfg.rank               = cfg->rank;
             ccfg.world_size         = cfg->world_size;
-            ccfg.dev0               = dev0.c_str();
-            ccfg.dev1               = dev1.c_str();
-            ccfg.gid_idx            = gid;
+            ccfg.dev0               = rails.dev[0].c_str();
+            ccfg.dev1               = rails.dev[1].c_str();
+            ccfg.gid_idx            = rails.gid[0];
+            ccfg.gid_idx1           = rails.gid[1];
+            ccfg.gid_idx1_set       = 1u;
             ccfg.peers_csv          = cfg->peers;
             ccfg.max_send_wr        = 64u;
             ccfg.signal_interval    = 1u;  // v6: signal every collective WR (zero 0-byte tail-flush doorbells!)
@@ -1050,10 +1095,14 @@ struct EngineInit {
                                 (nvme_dir_set ? (1u << 26) : 0u);
             local_d.pf_v7_chunk_m         = eng->pf_v7_chunk_m;
             local_d.kda_slab_slots        = kda_slots_cfg;
+            // Bit 27: the acquire fence is the one-byte AND vote (agree_acquire_fence), so ranks with the older
+            // status-broadcast fence refuse to start together. Control protocol only: the NVMe fingerprint keeps
+            // just bit 0 of this field.
             local_d.spec_dyn_m            = 1u |
                                             (((eng->conc_pf_chunk >> SCHED_PAGE_SHIFT) & 0x1Fu) << 1u) |
                                             ((eng->conc_pf_min_rem & 0x1FFFu) << 6u) |
-                                            ((eng->conc_pf_dec_burst & 0x7Fu) << 19u);
+                                            ((eng->conc_pf_dec_burst & 0x7Fu) << 19u) |
+                                            (1u << 27u);
             std::memcpy(&local_d.spec_dyn_m4_bits, &eng->spec_dyn_m4_conf, sizeof(uint32_t));
             std::memcpy(&local_d.spec_dyn_m8_bits, &eng->spec_dyn_m8_conf, sizeof(uint32_t));
             local_d.decode_split_shared   = eng->opt_decode_split_shared;
@@ -2700,6 +2749,19 @@ void spill_prefill_blocks_to_nvme(
     }
 }
 
+// Acquire fence: one bitwise AND over {stream ready, host buffers allocated}. A CUDA failure on any
+// rank is fatal everywhere; a host allocation failure rejects only this request, on every rank,
+// before any rank has created state, and keeps the control channel and follower loops alive.
+int32_t agree_acquire_fence(kimi::KimiEngine* eng, bool ready, bool host_ok) {
+    const uint8_t local_b = uint8_t((ready ? 1u : 0u) | (host_ok ? 2u : 0u));
+    uint8_t global_b = local_b;
+    if (eng->has_ctrl && kimi_comm_v5_ctrl_allreduce_and_bytes(eng->comm, &local_b, &global_b, 1u) == 0) {
+        return KIMI_BATCH_ERR_RDMA;
+    }
+    if ((global_b & 1u) == 0u) return KIMI_BATCH_ERR_CUDA;
+    return (global_b & 2u) ? KIMI_BATCH_OK : KIMI_BATCH_ERR_HOST_OOM;
+}
+
 int32_t exec_batch_acquire_local(
     kimi::KimiEngine* eng,
     const uint32_t* prompt_tokens, uint32_t n_prompt,
@@ -2707,27 +2769,41 @@ int32_t exec_batch_acquire_local(
     uint32_t* out_seq_id, uint32_t* out_prefix_hit_tokens)
 {
     if (!eng || !eng->sched) return KIMI_BATCH_ERR_STATE;
+    const bool nvme_probe = eng->nvme_cache && n_prompt >= eng->nvme_min_prompt_toks;
+    const uint32_t max_blks = nvme_probe
+        ? std::min<uint32_t>((n_prompt - 1u) >> SCHED_PAGE_SHIFT, eng->max_seq_pages) : 0u;
+    const size_t bm_bytes = (max_blks + 7u) >> 3u;
+    // Host buffers are allocated before any rank creates state, so a failed allocation is agreed in
+    // the fence below instead of leaving a sequence or a restore reservation held on the other ranks.
+    std::vector<uint32_t> prompt_copy, all_copy, pages;
+    std::vector<uint8_t> has_kda, local_bm, agreed_bm;
+    bool host_ok = true;
+    try {
+        prompt_copy.assign(prompt_tokens, prompt_tokens + n_prompt);
+        all_copy = prompt_copy;
+        has_kda.resize(max_blks, 0u);
+        local_bm.resize(bm_bytes, 0u);
+        agreed_bm.resize(bm_bytes, 0u);
+        pages.reserve(max_blks);
+    } catch (const std::bad_alloc&) {
+        host_ok = false;
+    }
     const bool reclaim = eng->has_ctrl || eng->side_commit_fence != kimi::KimiEngine::SideCommitFence::idle;
     const bool ready = eng->wait_pending_side_commit(eng->stream_main) &&
                        (!reclaim || cudaStreamSynchronize(eng->stream_main) == cudaSuccess);
     // Agree before entering either prefix restore or the acquire digest.
-    int32_t fence_rc = eng->sync_ctrl_status(ready ? KIMI_BATCH_OK : KIMI_BATCH_ERR_CUDA);
+    int32_t fence_rc = agree_acquire_fence(eng, ready, host_ok);
     if (fence_rc != KIMI_BATCH_OK) return fence_rc;
     if (reclaim) sched_v7_reclaim_retired_slots(eng->sched, sched_v7_current_epoch(eng->sched));
 
     // Opt-in 6-rank lockstep L2 NVMe prefix restore into L1 RAM radix cache
-    if (eng->nvme_cache && n_prompt >= eng->nvme_min_prompt_toks) {
-        const uint32_t raw_blks = (n_prompt - 1u) >> SCHED_PAGE_SHIFT;
-        const uint32_t max_blks = std::min<uint32_t>(raw_blks, eng->max_seq_pages);
+    if (nvme_probe) {
         const uint32_t l1_blks  = sched_v7_prefix_cache_probe_blocks(eng->sched, prompt_tokens, n_prompt);
         if (max_blks > l1_blks) {
-            std::vector<uint8_t> has_kda(max_blks, 0u);
             uint32_t local_tot = 0u;
             nvme_cache_probe_prefix(
                 eng->nvme_cache, prompt_tokens, n_prompt, 0ull,
                 &local_tot, has_kda.data(), max_blks);
-            const size_t bm_bytes = (max_blks + 7u) >> 3u;
-            std::vector<uint8_t> local_bm(bm_bytes, 0u), agreed_bm(bm_bytes, 0u);
             for (uint32_t b = l1_blks; b < local_tot && b < max_blks; b++) {
                 if (has_kda[b]) local_bm[b >> 3u] |= uint8_t(1u << (b & 7u));
             }
@@ -2748,7 +2824,7 @@ int32_t exec_batch_acquire_local(
             }
             if (agreed_end > l1_blks) {
                 const uint32_t n_res = agreed_end - l1_blks;
-                std::vector<uint32_t> pages(n_res, SCHED_INVALID_SLOT);
+                pages.assign(n_res, SCHED_INVALID_SLOT);  // n_res <= max_blks: within the reserved capacity
                 uint32_t kda_slot = SCHED_INVALID_SLOT;
                 SchedPhysicalPlan plan{};
                 sched_v7_get_physical_plan(eng->sched, &plan);
@@ -2767,8 +2843,12 @@ int32_t exec_batch_acquire_local(
                                          eng->sched, l1_blks, agreed_end, pages.data(), &kda_slot) == SCHED_OK)
                                         ? 1u : 0u;
                 if (local_ok) {
-                    eng->nvme_stage_kv.resize(plan.local_total_page_bytes);
-                    eng->nvme_stage_kda.resize(plan.kda_slot_bytes);
+                    try {
+                        eng->nvme_stage_kv.resize(plan.local_total_page_bytes);
+                        eng->nvme_stage_kda.resize(plan.kda_slot_bytes);
+                    } catch (const std::bad_alloc&) {
+                        local_ok = 0u;  // every rank then aborts the restore after the all_ok reduction
+                    }
                 }
                 // Compute chained keys [0..agreed_end-1] and read+CRC-verify [l1_blks..agreed_end-1]
                 // (non-tip blocks pass kda_buf=nullptr, kda_cap=0 -> full CRC32C still verified!)
@@ -2857,6 +2937,11 @@ int32_t exec_batch_acquire_local(
         eng->sched, prompt_tokens, n_prompt, max_tokens, seed, 1u, &sid, &pm);
     int32_t local_rc = (st == SCHED_OK) ? KIMI_BATCH_OK
                      : ((st == SCHED_ERR_ADMISSION) ? KIMI_BATCH_ERR_ADMISSION : int32_t(st));
+    // sched_v7_seq_create zeros a fresh kda_root_slot on stream 0; sync stream 0 before the
+    // non-blocking eng->stream_main reads the slot, and before the digest so a failure is agreed.
+    if (local_rc == KIMI_BATCH_OK && pm.matched_tokens == 0u && cudaStreamSynchronize(0) != cudaSuccess) {
+        local_rc = KIMI_BATCH_ERR_CUDA;
+    }
 
     // P0 #3: Cross-rank lockstep AcquireDigest + reverse ACK (fails closed on ANY rank mismatch!)
     if (eng->has_ctrl) {
@@ -2876,7 +2961,7 @@ int32_t exec_batch_acquire_local(
             if (kimi_comm_v5_bcast_ctrl(eng->comm, &local_ad, sizeof(local_ad)) == 0 ||
                 kimi_comm_v5_ctrl_ack(eng->comm, 0u) == 0) {
                 std::fprintf(stderr, "[kimi_fast r0] CTRL_BATCH_ACQUIRE digest rejected by follower!\n");
-                return KIMI_BATCH_ERR_STATE;
+                return KIMI_BATCH_ERR_RDMA;  // the control channel is closed: fatal, not per-request
             }
         } else {
             AcquireDigest r0_ad{};
@@ -2890,11 +2975,6 @@ int32_t exec_batch_acquire_local(
         }
     }
     if (local_rc != KIMI_BATCH_OK) return local_rc;
-    // sched_v7_seq_create zeros fresh kda_root_slot on stream 0; sync stream 0 before
-    // non-blocking eng->stream_main reads the slot (eliminates cross-stream WAR/RAW race!).
-    if (pm.matched_tokens == 0u) {
-        if (cudaStreamSynchronize(0) != cudaSuccess) return KIMI_BATCH_ERR_CUDA;
-    }
 
     auto& m = eng->batch_seqs[sid];
     m = kimi::BatchSeqMeta{};
@@ -2913,8 +2993,8 @@ int32_t exec_batch_acquire_local(
     m.dspark_kv_len      = pm.matched_tokens;
     m.dspark_pending_n   = 0u;
     m.dspark_pending_pos = pm.matched_tokens;
-    m.prompt_tokens.assign(prompt_tokens, prompt_tokens + n_prompt);
-    m.all_tokens.assign(prompt_tokens, prompt_tokens + n_prompt);
+    m.prompt_tokens     = std::move(prompt_copy);
+    m.all_tokens        = std::move(all_copy);
 
     if (out_seq_id) *out_seq_id = sid;
     if (out_prefix_hit_tokens) *out_prefix_hit_tokens = pm.matched_tokens;
@@ -4564,7 +4644,9 @@ KimiFastStatus kimi_fast_run_follower(KimiFastHandle* h) {
     auto* eng = h->eng;
     if (eng->cfg.rank == 0 || !eng->has_ctrl) return KIMI_FAST_OK;
 
+    // Sized once for the largest payload a command may carry, so receiving a prompt never allocates.
     std::vector<uint32_t> tok_buf;
+    tok_buf.reserve(std::max<uint32_t>(eng->max_context_tokens, 262144u));
     while (true) {
         CtrlCmd cmd{};
         // Only the top-level command header waits indefinitely while the cluster is idle;
@@ -4603,6 +4685,12 @@ KimiFastStatus kimi_fast_run_follower(KimiFastHandle* h) {
                              eng->cfg.rank, cudaGetErrorString(se), s.active_rows, s.kv_len);
                 return KIMI_FAST_ERR_CUDA;
             }
+            // Rank 0 reads the same latched status after its own sync in exec_verify_local.
+            if (kimi_comm_v5_get_error(eng->comm) != COMM_V5_OK) {
+                std::fprintf(stderr, "[kimi_fast r%u] follower CTRL_VERIFY comm fault (rows=%u kv_len=%u)\n",
+                             eng->cfg.rank, s.active_rows, s.kv_len);
+                return KIMI_FAST_ERR_RDMA;
+            }
         } else if (cmd.op == CTRL_COMMIT) {
             if (cmd.count == 0 || cmd.count > KIMI_MAX_DECODE_M) return KIMI_FAST_ERR_INVALID_ARG;
             uint32_t path[KIMI_MAX_DECODE_M] = {};
@@ -4639,7 +4727,7 @@ KimiFastStatus kimi_fast_run_follower(KimiFastHandle* h) {
             int32_t arc = exec_batch_acquire_local(eng, tok_buf.data(), hdr.n_prompt,
                                                    hdr.seed, hdr.temp, hdr.top_p, hdr.max_tokens,
                                                    nullptr, nullptr);
-            if (arc != KIMI_BATCH_OK && arc != KIMI_BATCH_ERR_ADMISSION) {
+            if (arc != KIMI_BATCH_OK && arc != KIMI_BATCH_ERR_ADMISSION && arc != KIMI_BATCH_ERR_HOST_OOM) {
                 std::fprintf(stderr, "[kimi_fast r%u] follower CTRL_BATCH_ACQUIRE failed: arc=%d (n_prompt=%u max_tokens=%u)\n",
                              eng->cfg.rank, arc, hdr.n_prompt, hdr.max_tokens);
                 return KIMI_FAST_ERR_CUDA;
@@ -4729,6 +4817,19 @@ int32_t kimi_fast_query_caps(KimiFastHandle* h, KimiFastCaps* out_caps) {
     }
 }
 
+// Every allocation that can fail before the acquire fence is agreed there, so an exception that
+// escapes an acquire comes from after it and may leave rank 0 and the followers out of step: stop
+// the mesh, close the control channel so followers fail their pending read at once, and return a
+// status the front treats as fatal.
+static int32_t acquire_exception_status(KimiFastHandle* h, int32_t local_rc) {
+    if (h && h->eng && h->eng->has_ctrl && h->eng->comm) {
+        kimi_comm_v5_inject_error(h->eng->comm, COMM_V5_ERR_STOPPED);
+        kimi_comm_v5_close_ctrl(h->eng->comm);
+        return KIMI_BATCH_ERR_RDMA;
+    }
+    return local_rc;
+}
+
 int32_t kimi_fast_seq_acquire(
     KimiFastHandle* h,
     const uint32_t* prompt_tokens,
@@ -4763,13 +4864,13 @@ int32_t kimi_fast_seq_acquire(
                                     out_seq_id, out_prefix_hit_tokens);
     } catch (const std::bad_alloc&) {
         std::fprintf(stderr, "[kimi_fast] C++ std::bad_alloc in kimi_fast_seq_acquire\n");
-        return KIMI_BATCH_ERR_OOM;
+        return acquire_exception_status(h, KIMI_BATCH_ERR_OOM);
     } catch (const std::exception& e) {
         std::fprintf(stderr, "[kimi_fast] C++ exception in kimi_fast_seq_acquire: %s\n", e.what());
-        return KIMI_BATCH_ERR_CUDA;
+        return acquire_exception_status(h, KIMI_BATCH_ERR_CUDA);
     } catch (...) {
         std::fprintf(stderr, "[kimi_fast] Unknown C++ exception in kimi_fast_seq_acquire\n");
-        return KIMI_BATCH_ERR_CUDA;
+        return acquire_exception_status(h, KIMI_BATCH_ERR_CUDA);
     }
 }
 

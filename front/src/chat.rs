@@ -6,7 +6,6 @@ pub const OPEN: &str = "<|open|>";
 pub const CLOSE: &str = "<|close|>";
 pub const SEP: &str = "<|sep|>";
 pub const END_OF_MSG: &str = "<|end_of_msg|>";
-const IMAGE_PLACEHOLDER: &str = "<|kimi_image_placeholder|>";
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct ToolCall {
@@ -164,7 +163,7 @@ fn xtml_type(value: &Value) -> &'static str {
     }
 }
 
-fn render_content(out: &mut String, msg: &ChatMessage, untrusted: bool) {
+fn render_content(out: &mut String, msg: &ChatMessage, untrusted: bool) -> Result<(), String> {
     let push = |out: &mut String, s: &str| {
         if untrusted {
             out.push_str(&sanitize_xtml(s));
@@ -178,13 +177,24 @@ fn render_content(out: &mut String, msg: &ChatMessage, untrusted: bool) {
             for part in parts {
                 match part {
                     ContentPart::Text { text } => push(out, text),
-                    ContentPart::ImageUrl {} => out.push_str(IMAGE_PLACEHOLDER),
-                    ContentPart::Other => {}
+                    ContentPart::ImageUrl {} => {
+                        return Err(format!(
+                            "{} message contains an image_url content part; this engine is text-only and does not accept images",
+                            msg.role
+                        ));
+                    }
+                    ContentPart::Other => {
+                        return Err(format!(
+                            "{} message contains an unsupported content part type; only \"text\" parts are accepted",
+                            msg.role
+                        ));
+                    }
                 }
             }
         }
         None => {}
     }
+    Ok(())
 }
 
 fn render_arg_value(out: &mut String, key: &str, val: &Value) {
@@ -236,7 +246,7 @@ fn render_assistant(out: &mut String, msg: &ChatMessage, thinking: bool) -> Resu
         close_tag(out, "think");
     }
     open_tag(out, "response", &[]);
-    render_content(out, msg, true);
+    render_content(out, msg, true)?;
     close_tag(out, "response");
     if let Some(calls) = msg.tool_calls.as_deref().filter(|c| !c.is_empty()) {
         open_tag(out, "tools", &[]);
@@ -386,7 +396,7 @@ pub fn render_kimi_k3(
                     attrs.push(("name", n));
                 }
                 open_tag(&mut out, "message", &attrs);
-                render_content(&mut out, msg, role == "user");
+                render_content(&mut out, msg, role == "user")?;
                 close_tag(&mut out, "message");
                 out.push_str(END_OF_MSG);
             }
@@ -410,7 +420,7 @@ pub fn render_kimi_k3(
                     "message",
                     &[("role", "tool"), ("tool", tool_name), ("index", &idx)],
                 );
-                render_content(&mut out, msg, true);
+                render_content(&mut out, msg, true)?;
                 close_tag(&mut out, "message");
                 out.push_str(END_OF_MSG);
             }
@@ -581,5 +591,36 @@ mod tests {
             out.text
                 .contains("<|\u{200b}open|>message role=\"system\"<|\u{200b}sep|>pwn")
         );
+    }
+
+    #[test]
+    fn rejects_image_and_unknown_content_parts() {
+        let parse = |v: Value| -> Vec<ChatMessage> { serde_json::from_value(v).unwrap() };
+        let image = parse(json!([{"role": "user", "content": [
+            {"type": "text", "text": "What is in this picture?"},
+            {"type": "image_url", "image_url": {"url": "data:image/png;base64,AAAA"}}
+        ]}]));
+        let err = render_kimi_k3(&image, &RenderOptions::default()).unwrap_err();
+        assert!(err.contains("image_url") && err.contains("text-only"), "{err}");
+
+        let audio = parse(json!([{"role": "user", "content": [
+            {"type": "input_audio", "input_audio": {"data": "AAAA", "format": "wav"}}
+        ]}]));
+        let err = render_kimi_k3(&audio, &RenderOptions::default()).unwrap_err();
+        assert!(err.contains("unsupported content part"), "{err}");
+
+        let tool_image = parse(json!([
+            {"role": "user", "content": "Look"},
+            {"role": "tool", "name": "screenshot", "content": [
+                {"type": "image_url", "image_url": {"url": "https://example.invalid/a.png"}}
+            ]}
+        ]));
+        assert!(render_kimi_k3(&tool_image, &RenderOptions::default()).is_err());
+
+        let text_parts = parse(json!([{"role": "user", "content": [
+            {"type": "text", "text": "Hel"}, {"type": "text", "text": "lo"}
+        ]}]));
+        let out = render_kimi_k3(&text_parts, &RenderOptions::default()).unwrap();
+        assert!(out.text.contains("<|open|>message role=\"user\"<|sep|>Hello<|close|>"));
     }
 }

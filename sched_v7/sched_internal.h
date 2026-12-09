@@ -59,6 +59,8 @@ struct PrefixTreeCache {
     std::unordered_map<uint64_t, std::unique_ptr<PrefixNode>> nodes;
     // Bucket map handles theoretical 128-bit hash collisions via exact 256-token memcmp!
     std::unordered_map<PrefixBlockKey, std::vector<uint64_t>, PrefixBlockKeyHash> index;
+    // Lookup scratch, reserved to max_seq_pages at init so a lookup never allocates.
+    std::vector<PrefixNode*> match_scratch;
 };
 
 // ============================================================================

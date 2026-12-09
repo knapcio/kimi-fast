@@ -1,5 +1,7 @@
 use crate::chat::{ChatMessage, RenderOptions, render_kimi_k3};
-use crate::ffi::{BatchEvent, BatchGenParams, FastEngine, SpecStats, TokenLogprob};
+use crate::ffi::{
+    BatchEvent, BatchGenParams, FastEngine, HOST_OOM_REJECTED, SpecStats, TokenLogprob,
+};
 use crate::metrics::Metrics;
 use crate::parser::{
     ByteSpanQueue, ParseEvent, ResponseParser, ToolCallAccumulator, TrackedParseEvent,
@@ -586,6 +588,15 @@ fn error_type_for_status(status: StatusCode) -> &'static str {
         StatusCode::SERVICE_UNAVAILABLE => "overloaded",
         s if s.is_server_error() => "server_error",
         _ => "invalid_request_error",
+    }
+}
+
+/// A request the engine rejected without harming its state is retryable (503); anything else is 500.
+fn engine_error_status(err: &str) -> StatusCode {
+    if err == HOST_OOM_REJECTED {
+        StatusCode::SERVICE_UNAVAILABLE
+    } else {
+        StatusCode::INTERNAL_SERVER_ERROR
     }
 }
 
@@ -1393,7 +1404,7 @@ async fn handle_chat(
                 }),
             )
         }
-        Ok(Err(e)) => err_resp(StatusCode::INTERNAL_SERVER_ERROR, e),
+        Ok(Err(e)) => err_resp(engine_error_status(&e), e),
         Err(e) => err_resp(StatusCode::INTERNAL_SERVER_ERROR, e),
     }
 }
@@ -2958,7 +2969,7 @@ async fn handle_completion(
                 }),
             )
         }
-        Err(e) => err_resp(StatusCode::INTERNAL_SERVER_ERROR, e),
+        Err(e) => err_resp(engine_error_status(&e), e),
     }
 }
 

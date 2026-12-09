@@ -15,6 +15,12 @@ pub const KIMI_MAX_TOP_LOGPROBS: usize = 20;
 
 pub const KIMI_BATCH_ERR_ADMISSION: i32 = -10;
 pub const KIMI_BATCH_ERR_NOT_FOUND: i32 = -11;
+/// A rank could not allocate host memory for one request; every rank rejected it before creating
+/// any state, so the engine stays healthy.
+pub const KIMI_BATCH_ERR_HOST_OOM: i32 = -13;
+/// Error text for a request rejected with `KIMI_BATCH_ERR_HOST_OOM` (HTTP 503).
+pub const HOST_OOM_REJECTED: &str =
+    "engine could not allocate host memory for this request; retry later";
 pub const KIMI_BATCH_RES_PREFILLING: u32 = 1 << 0;
 pub const KIMI_BATCH_RES_FINISHED: u32 = 1 << 1;
 pub const KIMI_BATCH_RES_PREFIX_HIT: u32 = 1 << 2;
@@ -1116,6 +1122,8 @@ fn admit_pending(
                 undelivered_done: None,
                 _hold: req.hold,
             });
+        } else if rc == KIMI_BATCH_ERR_HOST_OOM {
+            let _ = req.tx.try_send(BatchEvent::Error(HOST_OOM_REJECTED.into()));
         } else if rc == KIMI_BATCH_ERR_ADMISSION || (rc == -2 && !active.is_empty()) {
             // Transient admission backpressure: requeue at front and step active sequences first.
             pending.push_front(req);

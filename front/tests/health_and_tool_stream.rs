@@ -146,7 +146,8 @@ fn c_array(ids: &[u32]) -> String {
 
 /// Batched mock. Behaviour is controlled by `<pack_path>/mock_mode`, read on every acquire:
 /// `ok` (default), `hang` (sequence never produces tokens), `error` (non-fatal acquire
-/// failure), `fatal` (fatal device error that latches the engine unhealthy). In `block` mode
+/// failure), `fatal` (fatal device error that latches the engine unhealthy), `hostoom` (agreed
+/// per-request host allocation rejection). In `block` mode
 /// `kimi_fast_batch_step` itself does not return until the mode changes (a stalled native
 /// call). `<pack_path>/max_conc` (optional) sets the advertised slot count, and every
 /// successful acquire appends its `max_tokens` to `<pack_path>/acquire_log`.
@@ -255,6 +256,7 @@ int32_t kimi_fast_seq_acquire(KimiFastHandle* handle, const uint32_t* prompt, ui
     read_mode(h, mode, sizeof(mode));
     if (strncmp(mode, "error", 5) == 0) return KIMI_BATCH_ERR_STATE;
     if (strncmp(mode, "fatal", 5) == 0) return KIMI_BATCH_ERR_CUDA;
+    if (strncmp(mode, "hostoom", 7) == 0) return KIMI_BATCH_ERR_HOST_OOM;
     uint32_t slot = KIMI_BATCH_MAX_CONCURRENCY;
     for (uint32_t i = 0; i < KIMI_BATCH_MAX_CONCURRENCY; i++) {
         if (!h->slots[i].active) { slot = i; break; }
@@ -1037,6 +1039,59 @@ async fn stop_parameter_count_and_length_are_bounded() {
         let resp = dispatch(Method::POST, "/v1/completions", &raw, state.clone()).await;
         assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
     }
+    wait_for_no_live_slots(&dir).await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn host_oom_acquire_rejects_one_request_and_keeps_the_engine_healthy() {
+    let (dir, state) = batched_state("host_oom");
+    let chat = json!({"messages": [{"role": "user", "content": "Hi"}]});
+    set_mode(&dir, "hostoom");
+    for _ in 0..2 {
+        let (st, body) = post_chat(&state, &chat).await;
+        assert_eq!(st, StatusCode::SERVICE_UNAVAILABLE, "{body}");
+        let v: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(v["error"]["type"], "overloaded", "{v}");
+        let raw = serde_json::to_vec(&json!({"prompt": "Hi"})).unwrap();
+        let resp = dispatch(Method::POST, "/v1/completions", &raw, state.clone()).await;
+        assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+    }
+    assert_eq!(get(&state, "/health").await.0, StatusCode::OK);
+    assert_eq!(stat(&dir, "acquires"), 0, "no sequence was acquired");
+
+    set_mode(&dir, "ok");
+    let (st, body) = post_chat(&state, &chat).await;
+    assert_eq!(st, StatusCode::OK, "{body}");
+    wait_for_no_live_slots(&dir).await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn image_and_unknown_content_parts_are_rejected() {
+    let (dir, state) = batched_state("media_parts");
+    let image = json!({"type": "image_url", "image_url": {"url": "data:image/png;base64,AAAA"}});
+    let audio = json!({"type": "input_audio", "input_audio": {"data": "AAAA", "format": "wav"}});
+    for (part, needle) in [(image, "text-only"), (audio, "unsupported content part")] {
+        for stream in [false, true] {
+            let req = json!({
+                "messages": [{"role": "user", "content": [{"type": "text", "text": "Describe"}, part]}],
+                "stream": stream,
+            });
+            let (st, body) = post_chat(&state, &req).await;
+            assert_eq!(st, StatusCode::BAD_REQUEST, "{body}");
+            let v: Value = serde_json::from_str(&body).unwrap();
+            let msg = v["error"]["message"].as_str().unwrap();
+            assert!(msg.contains(needle), "{msg}");
+        }
+    }
+    let (st, body) = post_chat(
+        &state,
+        &json!({"messages": [{"role": "user", "content": [{"type": "text", "text": "Hi"}]}]}),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{body}");
+    assert_eq!(stat(&dir, "acquires"), 1);
     wait_for_no_live_slots(&dir).await;
     let _ = std::fs::remove_dir_all(&dir);
 }
