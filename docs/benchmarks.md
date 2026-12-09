@@ -1,19 +1,58 @@
 # Benchmarks
 
-All end-to-end serving numbers are measured on the same **6× NVIDIA DGX Spark (Blackwell GB10, `sm_121a`)** cluster (dual-rail 200G ConnectX-7 RoCE via MikroTik CRS812), on the same weights (`kindlingai/Kimi-K3.1-Pro-exlr8-k1p5` + `Inferact/Kimi-K3.1-Pro-DSpark`), using [`knapcio/speedbench`](https://github.com/knapcio/speedbench). Unless noted otherwise, the headline numbers below are **`kimi-fast v1.3.0`**, measured on commit **`4621a66`** (one `libkimi_fast.so` staged to all 6 nodes, sha256 verified). It replaces the earlier `v1.3.0` candidate run on `aebd6c1`, whose TTFT and long-context prefill regressed (Section 1A). The commit after `4621a66` changes host-side argument checks and error propagation of the compressed-weight prefill paths, clamps the L2 prefetch hints of the `--turbo` W4 / W6 prefill producer to the tensor, and adds tests; `cuobjdump -sass` of the rebuilt library matches the measured one on `438` of `442` device functions. The `4` that differ are the `--turbo` W4 / W6 prefill GEMM and prefill_v7 repack kernels that contain the clamped prefetch; every default-mode and decode kernel is identical. The serving profile is `1M` native context / `2M` exact 6-way sharded BF16 KV (`--max-model-len 1048576 --kv-cache-tokens 2097152 --max-batch-rows 4096 --spec-len 8`, `pack_v6` `O_DIRECT` VMM boot, zero `KIMI_*` overrides). The `v1.2.0` comparison columns come from the archived `results/kimi_fast_v120_*.json` (default recorded on `c3e642c`, `--turbo` on `a2da53a`).
+Everything here was measured end to end on the same cluster, with the same weights and the same tool.
+
+| | |
+|---|---|
+| **Cluster** | 6× NVIDIA DGX Spark (Blackwell GB10, `sm_121a`), dual-rail 200G ConnectX-7 RoCE via MikroTik CRS812 |
+| **Weights** | `kindlingai/Kimi-K3.1-Pro-exlr8-k1p5` + `Inferact/Kimi-K3.1-Pro-DSpark` |
+| **Tool** | [`knapcio/speedbench`](https://github.com/knapcio/speedbench) |
+| **Version** | **`kimi-fast v1.3.0`**, commit **`4621a66`** (one `libkimi_fast.so` staged to all 6 nodes, sha256 verified) |
+| **Serving profile** | `1M` native context / `2M` exact 6-way sharded BF16 KV (`--max-model-len 1048576 --kv-cache-tokens 2097152 --max-batch-rows 4096 --spec-len 8`), `pack_v6` `O_DIRECT` VMM boot, zero `KIMI_*` overrides |
+| **`v1.2.0` columns** | From the archived `results/kimi_fast_v120_*.json` (default recorded on `c3e642c`, `--turbo` on `a2da53a`) |
+
+## At a glance (`v1.3.0`)
+
+| | Default | `--turbo` *(lossy)* |
+|---|---:|---:|
+| One stream, `speedbench quick` median | 29.47 tok/s | 35.23 tok/s |
+| First token, median | 494.5 ms | 547.1 ms |
+| 8 streams, mixed load | 60.77 tok/s | 60.55 tok/s |
+| Cold prefill at `4K` / `128K` | 874.9 / 809.4 tok/s | not run |
+| Cached follow-up turn at `128K` | 1.00 s | not run |
+
+The sections below give the full tables and the comparison with `v1.2.0`.
+
+**About the measured commit**
+
+- `4621a66` replaces the earlier `v1.3.0` candidate run on `aebd6c1`, whose TTFT and long-context prefill regressed (Section 1A).
+- The commit after `4621a66` changes host-side argument checks and error propagation of the compressed-weight prefill paths, clamps the L2 prefetch hints of the `--turbo` W4 / W6 prefill producer to the tensor, and adds tests.
+- `cuobjdump -sass` of the rebuilt library matches the measured one on `438` of `442` device functions.
+- The `4` that differ are the `--turbo` W4 / W6 prefill GEMM and prefill_v7 repack kernels that contain the clamped prefetch. Every default-mode and decode kernel is identical.
+
+## Modes
 
 Two modes are measured:
 
-- **Default (lossless, `0`-ULP / `KL = 0`):** Z2B-MXFP8 dense decode weights, draft-only `W6A8` DSpark layers, DSpark `w_fc` head compaction, adaptive `C=1` verify horizon, certified sub-page DSA pruning. Z2B-MXFP8 v2 (`Z2B-v2`) is `0`-ULP bit-exact vs raw MXFP8 in same-build component verification (`bench/test_z2b_mxfp8_parity`, `bench/test_z2b_engine_wire`), so outputs equal the same build's MXFP8 engine. Cross-release output parity (`29/30` bit-identical `quick` hashes vs `v1.2.0`) is reported in Section 1.
-- **`--turbo` (opt-in, lossy):** weight profile `2` (KDA `qkvg` `W4A8`, `400` other dense tensors + `lm_head` `W6A8`) and Foveated-EDV MoE (`<= 36` unique experts per layer in `C=1` tree verify; row 0 exact). `v1.2.0 --turbo` was all-`W4A8` without EDV.
+- **Default (lossless, `0`-ULP / `KL = 0`):** Z2B-MXFP8 dense decode weights, draft-only `W6A8` DSpark layers, DSpark `w_fc` head compaction, adaptive `C=1` verify horizon, certified sub-page DSA pruning.
+  - Z2B-MXFP8 v2 (`Z2B-v2`) is `0`-ULP bit-exact vs raw MXFP8 in same-build component verification (`bench/test_z2b_mxfp8_parity`, `bench/test_z2b_engine_wire`), so outputs equal the same build's MXFP8 engine.
+  - Cross-release output parity (`29/30` bit-identical `quick` hashes vs `v1.2.0`) is reported in Section 1.
+- **`--turbo` (opt-in, lossy):** weight profile `2` and Foveated-EDV MoE.
+  - Profile `2`: KDA `qkvg` `W4A8`, `400` other dense tensors + `lm_head` `W6A8`.
+  - Foveated-EDV MoE: `<= 36` unique experts per layer in `C=1` tree verify; row 0 exact.
+  - `v1.2.0 --turbo` was all-`W4A8` without EDV.
 
-> **Strict Separation Rule:** Single-node GB10 component measurements (Section 5) are kept strictly separate from full 6-node end-to-end serving numbers (Sections 1–4). Each protocol has its own table; numbers from different protocols are never compared with each other. Raw JSON files live in [`results/`](../results/).
+> **Do not mix protocols.** Single-node GB10 component measurements (Section 5) are kept strictly separate from full 6-node end-to-end serving numbers (Sections 1–4). Each protocol has its own table, and numbers from different protocols are never compared with each other. Raw JSON files live in [`results/`](../results/).
 
 ---
 
 ## 1. `speedbench quick` (`C=1`)
 
-`speedbench run --mode quick --metrics --quality-guard`: `30` prompts across 6 categories + `2` sentinels, `max_tokens=160`, `T=0`, thinking on, `effort=low`, `warmup_prefill=8192`. Median decode tok/s per category. Raw JSON: [`kimi_fast_v130_quick.json`](../results/kimi_fast_v130_quick.json), [`kimi_fast_v130_turbo_quick.json`](../results/kimi_fast_v130_turbo_quick.json), [`kimi_fast_v120_quick.json`](../results/kimi_fast_v120_quick.json), [`kimi_fast_v120_turbo_quick.json`](../results/kimi_fast_v120_turbo_quick.json).
+**Protocol:** `speedbench run --mode quick --metrics --quality-guard`
+
+- `30` prompts across 6 categories + `2` sentinels, `max_tokens=160`, `T=0`, thinking on, `effort=low`, `warmup_prefill=8192`.
+- The tables show median decode tok/s per category.
+- Raw JSON: [`kimi_fast_v130_quick.json`](../results/kimi_fast_v130_quick.json), [`kimi_fast_v130_turbo_quick.json`](../results/kimi_fast_v130_turbo_quick.json), [`kimi_fast_v120_quick.json`](../results/kimi_fast_v120_quick.json), [`kimi_fast_v120_turbo_quick.json`](../results/kimi_fast_v120_turbo_quick.json).
 
 ### A. Default mode
 
@@ -28,10 +67,19 @@ Two modes are measured:
 | **Overall** | **30** | **28.12** *(geo 28.53)* | **29.47** *(geo **29.88**)* | **`+4.8%`** *(geo `+4.7%`)* | **29.88** | **494.5 ms** | **89.50 ms · 2.695** |
 
 - **Step time:** `ALL` median step `95.69 → 89.50 ms` (`-6.19 ms`, `-6.5%`), lower on `30/30` prompts. Tokens per step moved `2.718 → 2.695`; the gain comes from step time, not from acceptance.
-- **TTFT:** median TTFT `510.2 → 494.5 ms` (`-15.7 ms`). The earlier `aebd6c1` candidate measured `576 ms`: every prefill chunk decoded each Z2B dense tensor (`--turbo`: each W6 tensor) into an MXFP8 scratch copy before its GEMM, which is DRAM-bound and cost about `60 ms` per chunk at any prompt length. `4621a66` rebuilds the weights on chip inside the prefill GEMMs and repacks instead (weight-dependent prefill GEMMs of one `M = 115` chunk, replayed on rank 2: `152.6 → 95.5 ms`; `v1.2.0`: `101.5 ms`). Outputs did not change: all `30` output hashes equal the `aebd6c1` run's, in both modes.
+- **TTFT:** median TTFT `510.2 → 494.5 ms` (`-15.7 ms`).
 - **Categories:** 4–8 prompts per category; per-category differences are reported but not individually significant.
 - **Quality and determinism:** `30/30` PASS on `speedbench-guard-v1`, `2/2` identical-text sentinels with `0.692%` throughput drift (`v1.2.0`: `3.15%`), `0` failed requests, `0/6` rank errors (rank errors from the live 6-node run logs, not the JSON).
-- **Output parity vs `v1.2.0`:** `29/30` output hashes (`sha256`) are bit-identical between `kimi_fast_v120_quick.json` and `kimi_fast_v130_quick.json`; `structured-05` differs in its emitted reasoning (`799` vs `793` reasoning chars, both at the `160`-token cap) because cross-release changes to the speculative verify batch sizes change the floating-point reduction order.
+- **Output parity vs `v1.2.0`:** `29/30` output hashes (`sha256`) are bit-identical between `kimi_fast_v120_quick.json` and `kimi_fast_v130_quick.json`.
+  - `structured-05` differs in its emitted reasoning (`799` vs `793` reasoning chars, both at the `160`-token cap).
+  - The cause: cross-release changes to the speculative verify batch sizes change the floating-point reduction order.
+
+**Why the earlier `aebd6c1` candidate had a slower first token (`576 ms`)**
+
+- Every prefill chunk decoded each Z2B dense tensor (`--turbo`: each W6 tensor) into an MXFP8 scratch copy before its GEMM. That is DRAM-bound and cost about `60 ms` per chunk at any prompt length.
+- `4621a66` rebuilds the weights on chip inside the prefill GEMMs and repacks instead.
+- Weight-dependent prefill GEMMs of one `M = 115` chunk, replayed on rank 2: `152.6 → 95.5 ms` (`v1.2.0`: `101.5 ms`).
+- Outputs did not change: all `30` output hashes equal the `aebd6c1` run's, in both modes.
 
 ### B. Opt-in `--turbo` (lossy)
 
@@ -47,7 +95,8 @@ Two modes are measured:
 
 - **Step time:** `81.70 → 73.08 ms` (`-8.62 ms`), lower on `29/30` prompts; tok/step `2.695 → 2.586`.
 - **TTFT:** median `537.5 → 547.1 ms` (`+9.6 ms` vs `v1.2.0 --turbo`; the `aebd6c1` candidate measured `574 ms`).
-- **Quality and determinism:** `30/30` PASS, `2/2` identical-text sentinels with `-0.15%` drift (`v1.2.0 --turbo`: `0.253%`), `0` failed requests, `0/6` rank errors. The guard checks answers, not distributions: `--turbo` changes outputs, so run your own quality gate before relying on it.
+- **Quality and determinism:** `30/30` PASS, `2/2` identical-text sentinels with `-0.15%` drift (`v1.2.0 --turbo`: `0.253%`), `0` failed requests, `0/6` rank errors.
+- **Caveat:** the guard checks answers, not distributions. `--turbo` changes outputs, so run your own quality gate before relying on it.
 
 ---
 
@@ -55,7 +104,12 @@ Two modes are measured:
 
 ### A. Steady-State Concurrent Decode (`probe_steady_state`)
 
-`probe_steady_state` with `max_tokens=256`, `T=0`, thinking off, all streams started together (no prefill interleaving); the steady-state window excludes ramp-up and tail. Same protocol as `v1.2.0`. Raw JSON: [`kimi_fast_v130_steady_state.json`](../results/kimi_fast_v130_steady_state.json), [`kimi_fast_v130_turbo_steady_state.json`](../results/kimi_fast_v130_turbo_steady_state.json), [`kimi_fast_v120_steady_state.json`](../results/kimi_fast_v120_steady_state.json), [`kimi_fast_v120_turbo_steady_state.json`](../results/kimi_fast_v120_turbo_steady_state.json).
+**Protocol:** `probe_steady_state`
+
+- `max_tokens=256`, `T=0`, thinking off, all streams started together (no prefill interleaving).
+- The steady-state window excludes ramp-up and tail.
+- Same protocol as `v1.2.0`.
+- Raw JSON: [`kimi_fast_v130_steady_state.json`](../results/kimi_fast_v130_steady_state.json), [`kimi_fast_v130_turbo_steady_state.json`](../results/kimi_fast_v130_turbo_steady_state.json), [`kimi_fast_v120_steady_state.json`](../results/kimi_fast_v120_steady_state.json), [`kimi_fast_v120_turbo_steady_state.json`](../results/kimi_fast_v120_turbo_steady_state.json).
 
 **Default mode:**
 
@@ -67,7 +121,11 @@ Two modes are measured:
 | `C=8` | 81.9 | **83.6** | `+2.1%` | 71.3 *(69.9)* | `173.4 → 169.2 ms` | 14.18 |
 | `C=16` | 85.4 | **89.3** | `+4.5%` | 76.1 *(72.6)* | `396.0 → 379.5 ms` | 33.89 |
 
-*(Italic values in the full-run column are `v1.2.0`.)* Steady-state aggregate is higher than `v1.2.0` at `C=1/4/8/16` and `0.5%` lower at `C=2`; median step is lower at every level. The `C=1` full-run decode aggregate (`agg_tok_s`, which includes decode ramp but excludes TTFT) is `2.5%` lower (`33.3 → 32.5`; wall-clock `total_wall_tok_s` including TTFT is `31.46 → 30.83`).
+*(Italic values in the full-run column are `v1.2.0`.)*
+
+- Steady-state aggregate is higher than `v1.2.0` at `C=1/4/8/16` and `0.5%` lower at `C=2`; median step is lower at every level.
+- The `C=1` full-run decode aggregate (`agg_tok_s`, which includes decode ramp but excludes TTFT) is `2.5%` lower (`33.3 → 32.5`).
+- Wall-clock `total_wall_tok_s` including TTFT is `31.46 → 30.83`.
 
 **`--turbo`:**
 
@@ -79,12 +137,22 @@ Two modes are measured:
 | `C=8` | 84.2 | 81.9 † | `-2.7%` | 66.1 *(72.3)* | `159.4 → 159.7 ms` | 13.29 |
 | `C=16` | 83.1 | **83.4** | `+0.3%` | 71.4 *(72.0)* | `395.2 → 394.5 ms` | 32.95 |
 
-- † The `v1.3.0 --turbo` `C=8` steady window holds only `3` batch steps and no full-`C` step (`ss_full_c_step_frac = 0`, one stream stopped early at `11` tokens), so that steady value is not representative; the full-run aggregate fell `72.3 → 66.1 tok/s` (`-8.6%`). The `aebd6c1` candidate run showed the same `3`-step window.
-- Foveated-EDV applies only to `C=1` tree verify. At `C=2` and `C=4`, `v1.3.0 --turbo` median steps are longer than `v1.2.0 --turbo` (`+2.5 / +16.7 ms`), consistent with profile `2` streaming W6 instead of W4 for `400` tensors; aggregate throughput still rose at `C=2` and `C=4` through more tokens per step.
+- † **The `C=8` steady value is not representative.**
+  - The `v1.3.0 --turbo` `C=8` steady window holds only `3` batch steps and no full-`C` step (`ss_full_c_step_frac = 0`, one stream stopped early at `11` tokens).
+  - The full-run aggregate fell `72.3 → 66.1 tok/s` (`-8.6%`).
+  - The `aebd6c1` candidate run showed the same `3`-step window.
+- **Foveated-EDV applies only to `C=1` tree verify.**
+  - At `C=2` and `C=4`, `v1.3.0 --turbo` median steps are longer than `v1.2.0 --turbo` (`+2.5 / +16.7 ms`), consistent with profile `2` streaming W6 instead of W4 for `400` tensors.
+  - Aggregate throughput still rose at `C=2` and `C=4` through more tokens per step.
 
 ### B. Mixed-Arrival Load (`speedbench load`)
 
-`speedbench load --conc 1,2,4,8,16 --duration 60 --max-tokens 256 --metrics` (`effort=low`, staggered arrivals with prefill interleaving). Values are `block_tok_s`; the windowed `aggregate_tok_s` is `null` because per-chunk usage timestamps are disabled. Same protocol as `v1.2.0` (the `v1.1.0` run used `45 s` / `160` tok and is not compared). Raw JSON: [`kimi_fast_v130_load.json`](../results/kimi_fast_v130_load.json), [`kimi_fast_v130_turbo_load.json`](../results/kimi_fast_v130_turbo_load.json), [`kimi_fast_v120_load.json`](../results/kimi_fast_v120_load.json).
+**Protocol:** `speedbench load --conc 1,2,4,8,16 --duration 60 --max-tokens 256 --metrics`
+
+- `effort=low`, staggered arrivals with prefill interleaving.
+- Values are `block_tok_s`. The windowed `aggregate_tok_s` is `null` because per-chunk usage timestamps are disabled.
+- Same protocol as `v1.2.0`. The `v1.1.0` run used `45 s` / `160` tok and is not compared.
+- Raw JSON: [`kimi_fast_v130_load.json`](../results/kimi_fast_v130_load.json), [`kimi_fast_v130_turbo_load.json`](../results/kimi_fast_v130_turbo_load.json), [`kimi_fast_v120_load.json`](../results/kimi_fast_v120_load.json).
 
 | Conc | `v1.2.0` `block_tok_s` | **`v1.3.0` `block_tok_s`** | Diff | `v1.3.0` OK / Fail | `v1.3.0` per-stream med / geo | TTFT med `v1.2.0 → v1.3.0` | **`v1.3.0 --turbo` `block_tok_s`** |
 |---:|---:|---:|---:|---:|---:|---:|---:|
@@ -113,7 +181,12 @@ Live 6× Spark concurrent `C=2` workload pairing a short `title` request with a 
 
 ### A. `speedbench longctx` (`4K..128K`, Exact BF16 KV, Default Mode)
 
-`speedbench longctx --contexts 4k,8k,16k,32k,64k,128k --reps 1 --metrics` (`T=0`, `1M` context / `2M` exact sharded BF16 KV, zero `KIMI_*` overrides): a cold first turn, then a prefix-cached second turn. Raw JSON: [`kimi_fast_v130_longctx.json`](../results/kimi_fast_v130_longctx.json), [`kimi_fast_v120_longctx.json`](../results/kimi_fast_v120_longctx.json). `--turbo` was not run on this suite.
+**Protocol:** `speedbench longctx --contexts 4k,8k,16k,32k,64k,128k --reps 1 --metrics`
+
+- `T=0`, `1M` context / `2M` exact sharded BF16 KV, zero `KIMI_*` overrides.
+- A cold first turn, then a prefix-cached second turn.
+- `--turbo` was not run on this suite.
+- Raw JSON: [`kimi_fast_v130_longctx.json`](../results/kimi_fast_v130_longctx.json), [`kimi_fast_v120_longctx.json`](../results/kimi_fast_v120_longctx.json).
 
 | Context | Prompt tok | Cold prefill `v1.2.0 → v1.3.0` (`tok/s`) | Diff | Cold TTFT `v1.2.0 → v1.3.0` | Cached TTFT `v1.2.0 → v1.3.0` |
 |---|---:|---:|---:|---:|---:|
@@ -132,8 +205,20 @@ Decode after the long prompt (`256` tok, one request each; cold / cached turn):
 | `64K` | 19.7 / 21.7 | 22.4 / 21.5 | 133.2 / 130.7 | **132.4 / 127.3** | 2.63 / 2.83 | 2.97 / 2.74 |
 | `128K` | 23.6 / 24.7 | 20.0 / 24.0 | 140.3 / 134.2 | **132.8 / 129.7** | 3.31 / 3.31 | 2.66 / 3.11 |
 
-- Cold prefill is within `-0.8%` to `+0.1%` of `v1.2.0` at every size, cold TTFT within `+0.8%` (`128K`: `176.68 → 177.24 s`, `+0.3%`), and cached TTFT within `0.03 s` at `8K..128K`. The `4K` cached turn hit the prefix cache in this run (`3,840` cached tokens) and missed in the `v1.2.0` run. The earlier `aebd6c1` candidate was `1.7–2.3%` slower (`128K`: `798.0` tok/s, `179.78 s`) because of the per-chunk Z2B scratch decode (Section 1A); on a `4096`-row chunk the weight-dependent GEMMs replayed on rank 2 go `674.4 → 613.7 ms` with `4621a66` (`v1.2.0`: `612.2 ms`).
-- Decode step time is lower in all six long-context decodes (`-0.5%` to `-5.3%`). Decode tok/s also depends on tokens per step, which depends on the prompt text: every run draws a random `salt_nonce` (`v1.2.0`: `3be407ef4133`, `v1.3.0`: `3e90431c95c2`), so the prompts differ. The `128K` cold drop (`23.6 → 20.0 tok/s`) follows tok/step (`3.31 → 2.66`), not step time. With one rep, decode tok/s is not comparable across runs; compare `step_ms`.
+**Prefill**
+
+- Cold prefill is within `-0.8%` to `+0.1%` of `v1.2.0` at every size.
+- Cold TTFT is within `+0.8%` (`128K`: `176.68 → 177.24 s`, `+0.3%`), and cached TTFT within `0.03 s` at `8K..128K`.
+- The `4K` cached turn hit the prefix cache in this run (`3,840` cached tokens) and missed in the `v1.2.0` run.
+- The earlier `aebd6c1` candidate was `1.7–2.3%` slower (`128K`: `798.0` tok/s, `179.78 s`) because of the per-chunk Z2B scratch decode (Section 1A).
+- On a `4096`-row chunk the weight-dependent GEMMs replayed on rank 2 go `674.4 → 613.7 ms` with `4621a66` (`v1.2.0`: `612.2 ms`).
+
+**Decode after the long prompt**
+
+- Decode step time is lower in all six long-context decodes (`-0.5%` to `-5.3%`).
+- Decode tok/s also depends on tokens per step, which depends on the prompt text. Every run draws a random `salt_nonce` (`v1.2.0`: `3be407ef4133`, `v1.3.0`: `3e90431c95c2`), so the prompts differ.
+- The `128K` cold drop (`23.6 → 20.0 tok/s`) follows tok/step (`3.31 → 2.66`), not step time.
+- With one rep, decode tok/s is not comparable across runs; compare `step_ms`.
 
 ### B. Extended-Context Exact BF16 NIAH (`256K` & `512K`, `v1.1.0` Baseline)
 
@@ -148,7 +233,9 @@ Verified live across all 6 Sparks with exact BF16 KV (`1M` context / `2M` KV poo
 
 ## 4. Cold Boot & Memory Footprint (nodes `0..5`)
 
-Measured live on all 6 DGX Sparks during the `v1.3.0` benchmark sessions (`--max-model-len 1048576 --kv-cache-tokens 2097152`, prefill `shared_k2` + `w_router` replicas active). Post-boot `MemAvailable`, cluster time-to-healthy and the `0/6` rank error counts were recorded from the live 6-node cluster boot and run logs of the `4621a66` benchmark runs; they are not stored in the `speedbench` JSON files under `results/`.
+Measured live on all 6 DGX Sparks during the `v1.3.0` benchmark sessions (`--max-model-len 1048576 --kv-cache-tokens 2097152`, prefill `shared_k2` + `w_router` replicas active).
+
+Post-boot `MemAvailable`, cluster time-to-healthy and the `0/6` rank error counts were recorded from the live 6-node cluster boot and run logs of the `4621a66` benchmark runs. They are not stored in the `speedbench` JSON files under `results/`.
 
 | Metric | `v1.2.0` | **`v1.3.0` default** | **`v1.3.0 --turbo`** | Notes |
 |---|---|---|---|---|
@@ -178,7 +265,14 @@ Measured on a single GB10 node (`B = 12`, `kv = 128`, 14 `sm_121a` kernels):
 
 #### Draft-only `W6A8` DSpark layers (default, lossless `KL = 0`)
 
-`dspark_tree_init` (always requested by the engine) requantizes the 5 layers' `q/k/v/o/gate/up/down` MXFP8 weights on-GPU to MXFP6 `E2M3` tiles (`6.25` bits/weight, layout of `include/kimi_turbo_w6a8.cuh`) and runs them on `mma.sync ... kind::mxf8f6f4 .e4m3.e2m3`; `w_fc`, the draft `lm_head` and every target weight are unchanged. The target verifies every draft token, so served outputs are identical; only draft speed and draft agreement change. Measured 2026-12-08 on a single GB10 node with real `Kimi-K3.1-Pro-DSpark` weights:
+What it does:
+
+- `dspark_tree_init` (always requested by the engine) requantizes the 5 layers' `q/k/v/o/gate/up/down` MXFP8 weights on-GPU to MXFP6 `E2M3` tiles (`6.25` bits/weight, layout of `include/kimi_turbo_w6a8.cuh`).
+- It runs them on `mma.sync ... kind::mxf8f6f4 .e4m3.e2m3`.
+- `w_fc`, the draft `lm_head` and every target weight are unchanged.
+- The target verifies every draft token, so served outputs are identical; only draft speed and draft agreement change.
+
+Measured 2026-12-08 on a single GB10 node with real `Kimi-K3.1-Pro-DSpark` weights:
 
 | DSpark layer weights | Bits/weight | TP6-slice 5 layers (`B=12`, `kv=128`) | Depth-1 draft top-1 = MXFP8 | `p(top-1)`-weighted agreement | Final hidden cos vs MXFP8 |
 |---|---:|---:|---:|---:|---:|
@@ -187,10 +281,36 @@ Measured on a single GB10 node (`B = 12`, `kv = 128`, 14 `sm_121a` kernels):
 | **W6A8 `e4m3 × e2m3` (default)** | **6.25** | **`1,857 µs`** (`−454 µs`; draft step `3.023 → 2.578 ms`) | **`67.6–74.4%`** | **`84.1–87.0%`** | **`0.979–0.982`** |
 | W4A8 `e4m3 × e2m1` (rejected) | 4.25 | — | `27.1–38.6%` | `41.8–54.5%` | `0.718–0.812` |
 
-- **Agreement method:** 3 input regimes (embedding contexts, 5× embedding taps through `fc`, random taps) over 4 tokenized texts, `207` drafts each, every variant on the same inputs. A single node has no real target taps, so these inputs are off-distribution: the MXFP8 drafter predicts the real next token only `2.4–5.8%` of the time and is mostly low-confidence. In this regime even an equally valid MXFP8 encoding of the same BF16 weights (stochastic instead of nearest rounding) keeps only `53.6–61.4%` top-1 agreement. W6A8 stays inside that MXFP8 noise floor (the drafter's own `E[accepted]` moves `1.089 → 1.091`, `0.994 → 1.005`, `0.990 → 0.981`); W4A8 is far outside it, also with `o_proj`/`down_proj` kept MXFP8 (`38.6–51.2%`) or only `q/k/v` in W4 (`33.8–45.9%`).
-- **Exactness (`test_dspark_tree` TEST 6):** the GPU quantizer equals `turbo_w6_quant_block32` bit for bit, and the W6A8 GEMV equals the MXFP8 GEMV on the exactly expanded weights (`0` BF16 diffs, `M = 1/7/16/23`, fine and wide launch paths, residual epilogue). The 20 TP6-slice layer GEMVs are bandwidth bound: `1,584 → 1,202 µs` (`0.759×`, byte ratio `0.758`, `233 GB/s` for both formats).
-- **Memory:** production layer weights (ranks `0..3`) `351.9 → 266.6 MiB`. After a successful init the engine releases the MXFP8 layer storage: the whole layer arena on the safetensors path, or the `pack_v6` `SEC_DSPARK` slabs that hold only layer tensors. On the real `rank2.kimi` pack that is `286.0 MiB` (`MemAvailable +283 MiB`); `65.9 MiB` of layer tensors share a `128 MiB` slab with `markov_w2` and stay mapped, so the net saving there is `~19 MiB`/rank. Draft trees are identical before and after the release (eager and graph replay).
-- **TP6 head compaction (`build/test_dspark_head_compact`, real `rank2.kimi`, 2026-12-08):** with the sharded `fc` each rank reads only its `w_fc` rows, so the engine copies those rows (`1,184 × 35,840`), the fc scales, both norms, the confidence head and both Markov matrices into one `361.8 MiB` `cudaMalloc` arena and releases the rest. All `926.0 MiB` of `SEC_DSPARK` slabs are returned (head `512.0` + layers `414.0 MiB`); MemAvailable `-369.2` (arena) `+506.9` (head slabs) `+411.8 MiB` (layer slabs) = `+549.5 MiB`, vs `+283 MiB` for the layer-only release above. Compacted tensors equal the pack byte for byte, drafts are bit-identical (`6/6` C=1 trees, chunked ingest / single pass / graph replay), and the median C=1 draft step (1 new tap) is unchanged: `2,691.8 → 2,697.1 µs`.
+**Agreement method**
+
+- 3 input regimes (embedding contexts, 5× embedding taps through `fc`, random taps) over 4 tokenized texts, `207` drafts each, every variant on the same inputs.
+- A single node has no real target taps, so these inputs are off-distribution: the MXFP8 drafter predicts the real next token only `2.4–5.8%` of the time and is mostly low-confidence.
+- In this regime even an equally valid MXFP8 encoding of the same BF16 weights (stochastic instead of nearest rounding) keeps only `53.6–61.4%` top-1 agreement. That is the noise floor.
+- W6A8 stays inside that MXFP8 noise floor (the drafter's own `E[accepted]` moves `1.089 → 1.091`, `0.994 → 1.005`, `0.990 → 0.981`).
+- W4A8 is far outside it, also with `o_proj`/`down_proj` kept MXFP8 (`38.6–51.2%`) or only `q/k/v` in W4 (`33.8–45.9%`).
+
+**Exactness (`test_dspark_tree` TEST 6)**
+
+- The GPU quantizer equals `turbo_w6_quant_block32` bit for bit.
+- The W6A8 GEMV equals the MXFP8 GEMV on the exactly expanded weights (`0` BF16 diffs, `M = 1/7/16/23`, fine and wide launch paths, residual epilogue).
+- The 20 TP6-slice layer GEMVs are bandwidth bound: `1,584 → 1,202 µs` (`0.759×`, byte ratio `0.758`, `233 GB/s` for both formats).
+
+**Memory**
+
+- Production layer weights (ranks `0..3`): `351.9 → 266.6 MiB`.
+- After a successful init the engine releases the MXFP8 layer storage: the whole layer arena on the safetensors path, or the `pack_v6` `SEC_DSPARK` slabs that hold only layer tensors.
+- On the real `rank2.kimi` pack that is `286.0 MiB` (`MemAvailable +283 MiB`).
+- `65.9 MiB` of layer tensors share a `128 MiB` slab with `markov_w2` and stay mapped, so the net saving there is `~19 MiB`/rank.
+- Draft trees are identical before and after the release (eager and graph replay).
+
+**TP6 head compaction** (`build/test_dspark_head_compact`, real `rank2.kimi`, 2026-12-08)
+
+- With the sharded `fc` each rank reads only its `w_fc` rows.
+- The engine copies those rows (`1,184 × 35,840`), the fc scales, both norms, the confidence head and both Markov matrices into one `361.8 MiB` `cudaMalloc` arena and releases the rest.
+- All `926.0 MiB` of `SEC_DSPARK` slabs are returned (head `512.0` + layers `414.0 MiB`).
+- MemAvailable: `-369.2` (arena) `+506.9` (head slabs) `+411.8 MiB` (layer slabs) = `+549.5 MiB`, vs `+283 MiB` for the layer-only release above.
+- Compacted tensors equal the pack byte for byte, and drafts are bit-identical (`6/6` C=1 trees, chunked ingest / single pass / graph replay).
+- The median C=1 draft step (1 new tap) is unchanged: `2,691.8 → 2,697.1 µs`.
 
 ### B. `ctx_v6/` (`libkimi_ctx_v6.a`) — Exact `1M` Sharded Context & Certified Sub-Page DSA Pruning
 
@@ -204,15 +324,15 @@ Measured on a single GB10 node (CUDA events; exact BF16 KV = **`5.53 GiB/rank`**
 | **`1M` Sharded (1/6/rank)** | **1** | `294.0 µs` | **`155.1 µs`** (`90.5%`) | **`199.1 µs`** (`22.5 µs` / `4.3 µs`) | **`0/2048` diffs** |
 | **`1M` Sharded (1/6/rank)** | **8** | `1,302.0 µs` | **`341.4 µs`** (`90.5%`) | **`334.3 µs`** (`22.5 µs`) | **`0/2048` diffs** |
 
-Certified pruning uses 64-token sub-pages: each sub-page stores an 8-bit box + ball certificate inside the
-page box (`400 B`, `1600 B/page`). Every code is checked against the exact device decode when it is built,
-so `min(box, ball)` per head remains a strict FP32 upper bound with rounding slack. Seeds are the top sub-pages
-by bound, followed by an exact seed threshold, a sub-page filter, and a persistent scorer over a compact
-work list. Scores are bit-identical to the strided pipeline. Metadata is `49.3 MiB/rank` (page + sub-page) at
-`1M` sharded and `98.5 MiB/rank` at `2M` (`+25.0` / `+50.0 MiB` over page bounds).
+How certified pruning works:
 
-Cold-L2 A/B (`ctx_v6/bench_ctx_v6_prune`, 96 MiB L2 flush before every call, `v1.2.0` → this build; every case
-`0/2048` diffs on all M rows vs exhaustive):
+- It uses 64-token sub-pages: each sub-page stores an 8-bit box + ball certificate inside the page box (`400 B`, `1600 B/page`).
+- Every code is checked against the exact device decode when it is built, so `min(box, ball)` per head remains a strict FP32 upper bound with rounding slack.
+- Seeds are the top sub-pages by bound, followed by an exact seed threshold, a sub-page filter, and a persistent scorer over a compact work list.
+- Scores are bit-identical to the strided pipeline.
+- Metadata is `49.3 MiB/rank` (page + sub-page) at `1M` sharded and `98.5 MiB/rank` at `2M` (`+25.0` / `+50.0 MiB` over page bounds).
+
+Cold-L2 A/B (`ctx_v6/bench_ctx_v6_prune`, 96 MiB L2 flush before every call, `v1.2.0` → this build; every case `0/2048` diffs on all M rows vs exhaustive):
 
 | Keys | Context | `M` | `v1.2.0` pruned (pruned %) | Now pruned (pruned %) | Now exhaustive |
 |---|---|---:|---:|---:|---:|
@@ -223,11 +343,9 @@ Cold-L2 A/B (`ctx_v6/bench_ctx_v6_prune`, 96 MiB L2 flush before every call, `v1
 | real L3 weights | `1M` sharded r0 | 1 / 6 / 8 | `825` / `2,965` / `3,728 µs` (`0.0%`) | `370` / `1,157` / `1,462 µs` (`~5%`) | `302` / `1,056` / `1,353 µs` |
 | random (worst case) | `1M` sharded r0 | 1 / 6 / 8 | `801` / `2,949` / `3,687 µs` (`0.0%`) | `417` / `1,206` / `1,523 µs` (`0.0%`) | `337` / `1,046` / `1,366 µs` |
 
-Page-topic keys stay at `~90.6%`: one topic per 256-token page already makes page bounds as tight as
-per-block certificates can get. Where pruning cannot help (random, `~5%` real-weight at `1M`), the bound
-and seed pass cost up to `+270 µs` over the new exhaustive path, but every case is still `1.9–3.2×` faster
-than `v1.2.0`. "real L3 weights" projects synthetic topic hidden states through the real layer-3 indexer
-`wk` / `k_norm` / `wq_b` / `weights_proj`; it is not a long-context KV capture.
+- Page-topic keys stay at `~90.6%`: one topic per 256-token page already makes page bounds as tight as per-block certificates can get.
+- Where pruning cannot help (random, `~5%` real-weight at `1M`), the bound and seed pass cost up to `+270 µs` over the new exhaustive path, but every case is still `1.9–3.2×` faster than `v1.2.0`.
+- "real L3 weights" projects synthetic topic hidden states through the real layer-3 indexer `wk` / `k_norm` / `wq_b` / `weights_proj`; it is not a long-context KV capture.
 
 ### C. `sched_v7/` (`libkimi_sched_v7.a`) — Continuous Batching (`C=1..16`) & Radix Prefix Cache
 
@@ -236,7 +354,10 @@ than `v1.2.0`. "real L3 weights" projects synthetic topic hidden states through 
 - **Exact Prefix-Tree Cache (4 concurrent agents × `4K` shared prefix):** `3.29×` KV page reduction (`21` vs `69` pages), `0` KDA/conv/MLA KV bit-diffs vs cold prefill, `0` stalls on `32,768`-token (128-block) single-request soak with 16 KDA slots, `0` leaks across 100-cycle stress soak.
 - **Sharded KV Pool Sizing (6× 128 GB GB10):** Verified `2.0M` exact BF16 (`~11.0 GiB/rank`), opt-in `2.5M` (`~13.8 GiB/rank`), scheduler address space up to `4.0M` (`22.09 GiB/rank`) on larger-RAM topologies.
 
-- **`--turbo` Foveated-EDV provenance isolation (Test 7):** a sequence marked by `sched_v7_seq_disable_prefix_publish` registers no further KV page or KDA checkpoint, at `256`-token prefill boundaries and decode boundaries alike, through `C=1 → C=2` batched `→ C=1` transitions (unmarked control: `4/4` blocks, marked: `2/4`). A root-only commit onto a boundary before the mark still registers its block, and that block stays matchable with its KDA checkpoint. The mark clears only on release and re-allocation of the slot.
+- **`--turbo` Foveated-EDV provenance isolation (Test 7):**
+  - A sequence marked by `sched_v7_seq_disable_prefix_publish` registers no further KV page or KDA checkpoint, at `256`-token prefill boundaries and decode boundaries alike, through `C=1 → C=2` batched `→ C=1` transitions (unmarked control: `4/4` blocks, marked: `2/4`).
+  - A root-only commit onto a boundary before the mark still registers its block, and that block stays matchable with its KDA checkpoint.
+  - The mark clears only on release and re-allocation of the slot.
 
 ### D. Default-Mode Z2B-MXFP8 Dense Decode Weights (Lossless)
 
@@ -251,13 +372,33 @@ Measured with `bench/test_z2b_engine_wire` on the real `pack_v6` shards (all lay
 | MoE `up_proj` + layer-0 dense `gate` + `up` | 4 | `up_proj` `-2.0..-2.9 µs`/layer behind the decode L2 prefetch; dense `-36..-65 µs` | `-0.22..-0.31 ms` at `M=1 / 6` |
 
 - **Boot and memory (rank 2, all sets):** `490` tensors Z2B (`1` kept MXFP8) in `2.64 s`, MemAvailable net `+681 MiB`. Live rank-0 boot in the `aebd6c1` `v1.3.0` benchmark session: `490` tensors, `6774.8 → 5947.7 MiB`, `2.75 s`.
-- **Wide verification:** `-1.9 / -5.3 / -40.5 ms` per step at `24 / 48 / 64` rows (MoE `up_proj`: `+0.5 / -3.3 / -5.4 ms`). **Prefill** per 512-row chunk: `qkvg` `2020 → 1414 µs`, `up_proj` `157 → 108 µs`.
+- **Wide verification:** `-1.9 / -5.3 / -40.5 ms` per step at `24 / 48 / 64` rows (MoE `up_proj`: `+0.5 / -3.3 / -5.4 ms`).
+- **Prefill** per 512-row chunk: `qkvg` `2020 → 1414 µs`, `up_proj` `157 → 108 µs`.
 - **Kept MXFP8 (no faster from Z2B):** MoE `down_proj`, layer-0 dense `down`, MLA `q_b`, indexer `wq_b` and `weights_proj`.
 
 ### E. `--turbo` Weight Profile and Foveated-EDV MoE (Lossy)
 
-- **Profile `2` (HYBRID, default):** `69` KDA `qkvg` tensors `W4A8` (`e4m3 × e2m1`), `400` other dense tensors and `lm_head` `W6A8` (`e4m3 × e2m3`, native `sm_121a` FP6). W6 is about `10×` lower rel_L2 (`~100×` lower MSE) than W4 against MXFP8; see [turbo-w6a8.md](turbo-w6a8.md). Live boot: MXFP8 `7.03 GiB → W4 2.00 + W6 2.38 GiB` in `1.12 s`; `test_turbo_nvfp4 --pack-rank 2` frees `2.26 GiB`/rank (profile `0`: `3.26`, profile `1`: `1.35 GiB`).
-- **Foveated-EDV MoE (`build/test_edv_moe`, `rank2.kimi`, `M=6`, synthetic sigmoid top-16 routing with `U ≈ 55.5`, `path_prob = 0.75^r`):** cold-L2 MoE per layer: full `277.3 µs`, cap `36` (default) `195.3`, cap `32` `185.4`, cap `28` `178.0`, cap `24` `144.2 µs`. The armed dispatch kernel takes `10.8 µs` (unarmed `5.1 µs`). Row 0 is bit-identical in `480/480` real-layer runs, and the kernel's rewritten ids and gates match the host reference bit for bit (`360` cases). Draft-row MoE rel_L2 vs full top-16 at cap `32`: `0.16` (row 1), `0.50–0.71` (rows 2..5). The end-to-end `--turbo` numbers in Sections 1–2 include EDV; its isolated end-to-end effect was not archived.
+**Profile `2` (HYBRID, default)**
+
+- `69` KDA `qkvg` tensors `W4A8` (`e4m3 × e2m1`); `400` other dense tensors and `lm_head` `W6A8` (`e4m3 × e2m3`, native `sm_121a` FP6).
+- W6 is about `10×` lower rel_L2 (`~100×` lower MSE) than W4 against MXFP8; see [turbo-w6a8.md](turbo-w6a8.md).
+- Live boot: MXFP8 `7.03 GiB → W4 2.00 + W6 2.38 GiB` in `1.12 s`.
+- `test_turbo_nvfp4 --pack-rank 2` frees `2.26 GiB`/rank (profile `0`: `3.26`, profile `1`: `1.35 GiB`).
+
+**Foveated-EDV MoE** (`build/test_edv_moe`, `rank2.kimi`, `M=6`, synthetic sigmoid top-16 routing with `U ≈ 55.5`, `path_prob = 0.75^r`)
+
+| Cap | Cold-L2 MoE per layer |
+|---|---:|
+| full (off) | `277.3 µs` |
+| `36` (default) | `195.3 µs` |
+| `32` | `185.4 µs` |
+| `28` | `178.0 µs` |
+| `24` | `144.2 µs` |
+
+- The armed dispatch kernel takes `10.8 µs` (unarmed `5.1 µs`).
+- Row 0 is bit-identical in `480/480` real-layer runs, and the kernel's rewritten ids and gates match the host reference bit for bit (`360` cases).
+- Draft-row MoE rel_L2 vs full top-16 at cap `32`: `0.16` (row 1), `0.50–0.71` (rows 2..5).
+- The end-to-end `--turbo` numbers in Sections 1–2 include EDV; its isolated end-to-end effect was not archived.
 
 ---
 

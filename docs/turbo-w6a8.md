@@ -2,7 +2,7 @@
 
 Status: **wired into `--turbo`** through the compile-time weight profile (`KIMI_TURBO_PROFILE`, default `2` = HYBRID:
 KDA `qkvg` W4A8, every other converted tensor and `lm_head` W6A8; `1` = all W6A8; `0` = `v1.2.0` all W4A8; see
-`src/turbo_boot.h` and the `--turbo` section of `docs/running.md`). End-to-end 6x Spark tok/s and quality of profiles
+`src/turbo_boot.h` and the `--turbo` section of `docs/internals.md`). End-to-end 6x Spark tok/s and quality of profiles
 `1` / `2` are not measured yet. Kernels, host references and tests live in `include/kimi_turbo_w6a8.cuh`,
 `src/kernels_turbo_w6a8.cu`, `bench/probe_turbo_w6a8_layout.cu` and `bench/test_turbo_w6a8.cu`. Raw kernel evidence:
 `results/turbo_w6a8/` (single GB10 node, CUDA 13.0.88, 2026-12-08).

@@ -1,0 +1,320 @@
+# Engine details: default mode, `--turbo` and wide verification
+
+This page is the reference for what the two modes do under the hood. If you only want to run the engine, read
+[running.md](running.md) instead.
+
+- [Default mode: lossless Z2B-MXFP8 weights](#default-mode-lossless-z2b-mxfp8-weights)
+- [`--turbo`: lossy 4-bit and 6-bit weights](#--turbo-lossy-4-bit-and-6-bit-weights)
+- [Foveated-EDV MoE (`--turbo` only)](#foveated-edv-moe---turbo-only)
+- [Wide verification (17 to 64 rows)](#wide-verification-17-to-64-rows)
+
+---
+
+## Default mode: lossless Z2B-MXFP8 weights
+
+**In short:** at boot the engine re-packs its large dense weights into a smaller lossless form. Outputs stay
+bit-identical (`0` ULP) to plain MXFP8 on every path, decode gets a little faster and each node gains free RAM.
+
+- Z2B-MXFP8 is a lossless bit-plane re-encoding of the same MXFP8 bytes (about `7.2–7.4` bits/weight including scales).
+- It needs a `pack_v6` boot. There is no flag and no `KIMI_*` variable.
+- `rank{r}.kimi` files are unchanged (no repack).
+
+### What is re-encoded
+
+| Re-encoded to Z2B | Kept as MXFP8 | Why it is kept |
+|---|---|---|
+| KDA `qkvg` + `f_a` + `b` (one fused decode launch) | MoE `down_proj` (`608 \| 576 × 7168`) | Decodes slower cold and on wide verification rows |
+| MLA `q_a` + `kv_a` + `g_proj` + indexer `wk` (one fused decode launch) | Layer-0 dense `down` | Shrinks by only `2%` with no faster GEMV (`bench/bench_z2b_moe_dense`) |
+| Every `o_proj` | MLA `q_b`, indexer `wq_b`, `weights_proj` | Decode launches measured no faster from Z2B |
+| Every TP6 MoE `up_proj` shard (`1216 \| 1184 × 3584`) | Experts | Left as they are |
+| Layer-0 dense `gate` + `up` pair | | |
+| The `lm_head` shard | | |
+
+Each tensor is encoded on all host cores, copied into a `cudaMalloc` arena and decoded once on the GPU against its
+MXFP8 source, byte for byte, before it is used. A tensor that would not shrink, or that fails validation or GPU
+verification, stays MXFP8 (rank 4: one `o_proj`).
+
+### Boot and memory
+
+- `bench/test_z2b_engine_wire` (rank 2): `490` tensors (`1` kept MXFP8) compressed in `2.64 s`.
+- MemAvailable net gain: `+681 MiB`. This already accounts for a `64 MiB` decode scratch for the boot stream.
+- Live rank-0 boot in the `aebd6c1` `v1.3.0` benchmark session: `2.75 s` (`6774.8 → 5947.7 MiB`).
+- All other `SEC_DENSE` / `SEC_VOCAB` tensors move to new VMM arenas and every MXFP8 slab is released.
+- During compression, RAM exceeds the plain boot by at most one group of blobs (`~512 MiB`) plus staging.
+
+### Decode speed
+
+The decode GEMV reads the blobs directly. Measured with `bench/test_z2b_engine_wire`, all layers in sequence.
+
+| Component | Before → after | Notes |
+|---|---|---|
+| KDA 6-segment launch, `M=6` | `273.5 → 247.9 µs` per layer | rank 4 |
+| `o_proj` | `66.6 → 63.5 µs` | rank 4 |
+| `lm_head` | `885 → 761 µs` | rank 4 |
+| MLA input launch, `M=6` | `141.5 → 125.5 µs` per MLA layer | rank 3, about `-0.38 ms` per step over `24` layers |
+| MoE `up_proj` | `2.0–2.9 µs` faster per layer | behind the decode L2 prefetch; about a tie fully cold |
+| Dense `gate` + `up` launch | `36–65 µs` faster | |
+
+Per decode step this adds up to:
+
+- KDA + `o_proj` + `lm_head`: about **`-1.8 / -2.2 / -2.5 ms`** at `M=1 / 6 / 16`.
+- MoE `up_proj` + dense `gate` + `up`: another **`-0.22..-0.31 ms`** at `M=1 / 6`.
+- Wide verification (17..64 rows): `-1.9 / -5.3 / -40.5 ms` at `24 / 48 / 64` rows, using a multi-tile kernel that
+  decodes each weight fragment once for all row tiles. MoE `up_proj` adds `+0.5 / -3.3 / -5.4 ms`.
+
+### Prefill
+
+On the normal aligned engine path, prefill avoids writing an MXFP8 copy of a Z2B tensor to DRAM.
+
+- **Below `256` rows** (`launch_mxfp8_prefill_gemm`, the prefill_v7 L1-direct GEMMs): a GEMM decodes the Z2B panels
+  into its SMEM B tiles.
+- **At `256` rows and above:** the prefill_v7 repack decodes straight into the repacked layout
+  (`include/kimi_l1_gemm_fused.cuh`).
+- Both are bit-identical to the MXFP8 GEMMs.
+
+Every weight-dependent prefill GEMM of one chunk, replayed on rank 2 (cold L2), at `M = 115 / 4096`:
+
+| Build | Time | Note |
+|---|---|---|
+| `v1.2.0` (MXFP8) | `101.5 / 612.2 ms` | |
+| `aebd6c1` candidate | `152.6 / 674.4 ms` | Decoded every tensor into a scratch first: about `60 ms` of extra DRAM traffic per chunk |
+| `4621a66` | `95.5 / 613.7 ms` | |
+
+End to end on 6× Spark, `aebd6c1 → 4621a66`: `speedbench quick` median TTFT `576 → 494.5 ms`, `128K` cold prefill
+`798.0 → 809.4 tok/s`.
+
+Other L1-tile consumers, stage-capacity fallbacks, and GEMMs whose activation scales are only byte-aligned still
+decode into a per-stream scratch (`64 MiB` for the boot stream; other streams allocate theirs on first use).
+
+### Fallback
+
+- The safetensors loader and v7-repacked weights keep plain MXFP8.
+- `--turbo` skips Z2B entirely (it converts to W4 / W6 instead).
+- A VMM unmap/map failure while releasing slabs stops startup (as with `--turbo`).
+
+---
+
+## `--turbo`: lossy 4-bit and 6-bit weights
+
+**In short:** `--turbo` trades accuracy for decode speed. It is **off by default**; without it the engine stays
+lossless (MXFP8 / Z2B-MXFP8).
+
+### Weight profiles (chosen at compile time)
+
+One `--turbo` flag selects whatever the library was built with. Build with
+`make EXTRA_CXXFLAGS=-DKIMI_TURBO_PROFILE=<n>`.
+
+| Profile | Name | Converted tensors | `lm_head` |
+|---|---|---|---|
+| `0` | W4 (`v1.2.0` behavior) | all W4A8 | MXFP8 |
+| `1` | W6 | all W6A8 | W6A8 |
+| `2` (default) | HYBRID | KDA `qkvg` W4A8, everything else W6A8 | W6A8 |
+
+- The profile is part of the startup digest and the NVMe prefix-cache fingerprint when `--turbo` is on. Ranks built
+  with different profiles refuse to start together and never share cache entries.
+- Without `--turbo` the profile has no effect.
+
+### What changes at boot
+
+- Every rank requantizes its dense decode weights on the GPU, from the loaded MXFP8 to:
+  - **MXFP4** (W4: E2M1 + UE8M0 per 32, `4.25` bits/weight), or
+  - **MXFP6** (W6: E2M3 + UE8M0 per 32, `6.25` bits/weight).
+- Decode runs them with the Blackwell `mma.sync ... kind::mxf8f6f4 ... e4m3.e2m1` / `e4m3.e2m3` tensor-core
+  instructions against the unchanged MXFP8 activations.
+- **Converted:** KDA `qkvg`, `o_proj`, MLA `q_a` / `q_b` / `kv_a` / `g_proj` / indexer `wq_b`, the layer-0 dense FFN
+  and the TP6 MoE `down_proj` / `up_proj`, plus `lm_head` in profiles `1` and `2`.
+- **Kept at full precision:** routed and shared experts, the small KDA/DSA projections and `kv_b` (no MXFP8 runtime
+  consumer).
+- No repack is needed and `rank{r}.kimi` files are unchanged.
+
+### Memory
+
+With `pack_v6`, the MXFP8 copies of the converted layer tensors are released layer by layer (re-backed by a read-only
+zero page). Measured on `rank2.kimi` (`test_turbo_nvfp4 --pack-rank 2`, MemAvailable after vs before conversion):
+
+| Profile | Freed per rank |
+|---|---|
+| `0` | `3.26 GiB` |
+| `2` | `2.26 GiB` |
+| `1` | `1.35 GiB` |
+
+- The W6 `lm_head` (`~150 MiB`) is added next to its MXFP8 copy. The copy is kept because it shares the vocab section
+  with the embedding, and the DSpark drafter packs its draft head from it.
+- During conversion, RAM exceeds the non-turbo boot by at most one layer arena plus one unreleased 128 MiB slab.
+- With the safetensors loader the MXFP8 arenas are kept, so there is no RAM saving.
+
+### Prefill
+
+Prefill sees the same quantized weights as decode.
+
+- `launch_mxfp8_prefill_gemm` runs W4 keys on the W4A8 GEMM.
+- Below `256` rows, W6 keys there and W4 / W6 keys in the prefill_v7 L1-direct GEMMs run on a GEMM that expands the
+  tiles into SMEM.
+- prefill_v7 repacks expand straight into the repacked layout.
+- Both are bit-identical to the MXFP8 GEMM on the expanded weights, with no expansion in DRAM.
+- The remaining consumers, and GEMMs whose activation scales are only byte-aligned, use an exact MXFP8 expansion in a
+  scratch. That is `96 MiB` for each of the two engine streams, allocated at boot, so a shortage fails startup instead
+  of the first prefill.
+
+Rank-2 replay of one chunk's weight-dependent GEMMs at `M = 115 / 4096`:
+
+| Build | Time |
+|---|---|
+| `v1.2.0` W4 | `122.3 / 653.8 ms` |
+| `aebd6c1` candidate, profile `2` | `144.6 / 658.0 ms` |
+| `4621a66`, profile `2` | `122.4 / 618.7 ms` |
+
+### Rules and safety
+
+- **Wide verification:** 17..64-row verify steps run the W4 projections as 16-row W4A8 tiles and the W6 projections in
+  one W6A8 launch that streams the weights once. Every row gets the same result as on the narrow decode path.
+- **Library:** `--turbo` needs a `libkimi_fast.so` that exports `kimi_fast_init_v2`. `kimi-serve` refuses to start with
+  `--turbo` against an older library instead of silently booting MXFP8. Without `--turbo` it calls the unchanged
+  `kimi_fast_init`.
+- **One engine per process:** a second `--turbo` engine fails its boot without touching the first.
+- **Fail-closed boot:** conversion stops startup on NaN weights or reserved scales, malformed `SEC_DENSE` metadata, or
+  any VMM unmap/map/access failure while it releases the MXFP8 slabs.
+- **Fail-closed launches:** a failed W4/W6 launch at run time is latched and fails the step (never a silent MXFP8
+  fallback).
+- **Cluster:** pass `--turbo` on **all 6 ranks** or on none, with libraries built for the same profile. Ranks with
+  mismatched settings fail the startup digest.
+
+### Quality
+
+- W4 projections show roughly `12–13%` output rel_L2 versus the BF16 weights (MXFP8: about `4%`).
+- W6 weights are about `1.2%` rel_L2 from MXFP8 (W4: `12.2%`, see [turbo-w6a8.md](turbo-w6a8.md)).
+- Run your own quality gate (KLD / `speedbench --quality-guard`) before you rely on any profile.
+- `build/test_turbo_nvfp4` and `build/test_turbo_w6a8` report the component speed, accuracy and exactness checks.
+
+---
+
+## Foveated-EDV MoE (`--turbo` only)
+
+**In short:** when one stream verifies a tree of draft tokens, the draft rows skip the experts that matter least.
+This cuts weight reads, but the draft rows become approximate.
+
+### The cap
+
+- In a `C=1` speculative tree verify (`2..16` rows), each MoE layer streams at most `KIMI_TURBO_EDV_MAX_U` unique
+  routed experts.
+- Set it at build time: `make EXTRA_CXXFLAGS=-DKIMI_TURBO_EDV_MAX_U=<n>`. Default `36`, `0` = off, otherwise `31..255`
+  (a compile-time check). It is not an env var.
+- The lower bound exists because row 0's `16` experts plus one pinned pick per draft row must fit.
+
+### Which experts are kept
+
+1. **Row 0** (the committed root) keeps its full top-16 and is bit-identical to the unfiltered engine.
+2. **Every draft row** keeps its largest-gate pick: the valid slot with the largest finite positive gate, smallest
+   slot on ties. Router order is by biased score, so slot 0 is not always that pick.
+3. **The rest** of the draft-row union is ranked by `EDV(e) = sum_r path_prob[r] * gate[r][e]` (ties by expert id)
+   until the cap is reached.
+
+After the cut:
+
+- Each draft row keeps every pick whose expert survived and drops the others.
+- Kept gates are rescaled to the original row sum as `(g / kept_sum) * orig_sum`.
+- NaN, `±Inf` and negative gates count as `0` and are written back as `0`. A zero or non-finite sum leaves the gates
+  unscaled.
+
+### Where it runs
+
+- Inside the MoE dispatch kernel: no extra launch, no collective.
+- Integer and fixed-order float math, so all ranks pick the same set from the rank-identical tree.
+- **Unchanged:** `M=1` decode, prefill, micro-prefill, `C>1` batches and non-`--turbo` builds of the dispatch
+  (bit-identical SASS for the default kernel).
+
+### Why it is lossy, and how that is contained
+
+- Accepted draft tokens and the bonus token come from filtered rows.
+- The cap is therefore part of the startup digest (`sched_ready` bits `3..10`) and the NVMe prefix-cache fingerprint
+  when `--turbo` is on.
+- Once a request commits a filtered draft row (`num_accepted > 1` on an EDV-armed verify), its later KV pages and KDA
+  checkpoints are neither published to the RAM prefix cache nor spilled to NVMe
+  (`sched_v7_seq_disable_prefix_publish`). No other request can reuse state derived from that draft tree.
+- Blocks the request registered earlier stay valid.
+- The mark survives `C=1` / `C>1` transitions and clears only when the sequence slot is released
+  (`sched_v7/test_sched_v7` Test 7).
+
+### Numbers
+
+Component test (`build/test_edv_moe rank2.kimi`, `M=6`, synthetic sigmoid top-16 routing with `U ≈ 55.5`,
+`path_prob = 0.75^r`):
+
+| Cap | Cold-L2 MoE time per layer | Per step over 92 layers (rank-local) |
+|---|---|---|
+| off | `277.3 µs` | `25.5 ms` |
+| `32` | `185.4 µs` | `17.1 ms` |
+| `36` (default) | `195.3 µs` | |
+
+At cap `32`, draft-row MoE output rel_L2 versus full top-16 is `0.16` (row 1) to `0.50–0.71` (rows 2..5).
+
+Official 6× Spark `--turbo` run (profile `2` + cap `36`, `4621a66`, `results/kimi_fast_v130_turbo_*.json`):
+
+- `35.23 tok/s` `speedbench quick` median, `73.08 ms`/step, `30/30` guard, `-0.15%` sentinel drift.
+- Steady state `C=1`: `39.9 tok/s`.
+- These include the W4 / W6 weights. EDV alone was not measured end-to-end.
+
+---
+
+## Wide verification (17 to 64 rows)
+
+**In short:** a verify step with more than 16 rows reads each weight once for all rows instead of once per 16-row
+tile.
+
+### How a wide step works
+
+- Each dense, shared-expert and LM-head weight is read once per layer.
+- Each routed expert is streamed once per group of up to 8 picking rows.
+- Dense projections and the LM head apply each weight tile to every 16-row activation tile in the same CTA.
+- Routed MoE groups all rows' top-16 picks in one table.
+- The shared expert MLP applies each weight tile to every 8-row group.
+- The `down_proj` / router and `up_proj` all-gathers run once per layer for all rows.
+- The attention and dense-FFN BF16 all-reduce runs once up to 50 rows and as two balanced pieces above that.
+- The routed FP32 all-reduce and the shared-expert column reduce still run in 16-row pieces, because their fused
+  kernels take at most 16 rows.
+
+### Who uses how many rows
+
+The C batch API supports up to 64 target rows per step.
+
+| Streams | Rows per step | Path |
+|---|---|---|
+| `C=1` | `B=17..64` on an observed copy continuation (wide copy) | wide single-read, through the page, context and generation limits |
+| `C=2..8` | up to 16 in total, up to eight per stream (draft rows waterfilled) | graphed decode path |
+| `C=9..16` | three per stream (`B <= 48`) | wide single-read |
+
+- At `C=8`, four rows per stream measured `71.03 tok/s`, against `80.54 tok/s` at `B=16`.
+- Each logprob-enabled stream contributes a single target row to a mixed batch.
+- The frontend loads `kimi_fast_batch_step_wide` when available. C callers using it supply a 48-token tail per result
+  in addition to the 16 inline tokens.
+
+### Testing it on GB10
+
+With the model and draft paths configured, build the test binaries on the target architecture. The compiler prints
+per-kernel spill counts with the existing build flags.
+
+```bash
+set -o pipefail
+make -B -j4 all build/test_v8_batch 2>&1 | tee /tmp/wide-verify-build.log
+make -j4 test-unit-build 2>&1 | tee -a /tmp/wide-verify-build.log
+./spec_boost_v7/test_wide_copy
+./sched_v7/test_sched_v7
+./build/test_wide_single_read
+KIMI_FAST_LAYERS=4 ./build/test_v8_batch --wide
+KIMI_FAST_LAYERS=4 compute-sanitizer --tool memcheck --error-exitcode 1 ./build/test_v8_batch --wide
+```
+
+**The single-rank model test** seeds the SAM corpus from one-row greedy predictions.
+
+- It checks full acceptance, early rejection and next-step state at `B=24/32/48/64`.
+- It compares all local BF16 vocabulary logits on the matching chains.
+- It checks peak verify rows and output tokens at `C=4/6/8/16`.
+- For a separate six-rank comparison against the base revision, use the same model, prompts and serving settings.
+
+**`test_wide_single_read`** needs no model files.
+
+- It compares the wide kernels bit for bit with the 16-row tiles they replace, at 17 to 64 rows: dense MXFP8
+  projections (all three dispatch shapes, both weight layouts), routed MoE grouping, partials and folded sums, and
+  the shared expert MLP.
+- The routed MoE cases include one expert picked by 9, 16, 24, 32 or 64 rows of a step.
+- It also prints the expert group count with and without wide grouping, and the number of distinct experts.
