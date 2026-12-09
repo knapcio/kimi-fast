@@ -9,7 +9,7 @@ There is no framework underneath: a C++/CUDA engine, raw RDMA networking and a s
 OpenAI API.
 
 **Current version: v1.4.0** ·
-[Changelog](CHANGELOG.md) · [Benchmarks](docs/benchmarks.md) · [Running it](docs/running.md) ·
+[Changelog](CHANGELOG.md) · [Benchmarks](docs/benchmarks.md) · [RealMark](docs/realmark.md) · [Running it](docs/running.md) ·
 [Architecture](docs/architecture.md) · [Quality](docs/quality.md) · [Credits](CREDITS.md)
 
 ## ✨ What you get
@@ -34,13 +34,15 @@ OpenAI API.
 compressed weights decode to exactly the same bytes. The precision the engine runs at is written down in the
 [precision contract](docs/quality.md).
 
-**`--turbo`** is opt-in and lossy. Its quality has only been through a 30-question sanity check, not a full
-evaluation, so try it on your own tasks before you rely on it.
+**`--turbo`** is opt-in and lossy. It passed both the 30-question `speedbench` guard and all 48 long-context
+[RealMark](docs/realmark.md) tasks (`100% A+`), but it is not a full benchmark suite, so try it on your own tasks
+before you rely on it.
 
 ## 📊 Numbers
 
 Measured on 6× DGX Spark with [`knapcio/speedbench`](https://github.com/knapcio/speedbench). Raw results are in
-[`results/`](results/), and the full tables and method are in [docs/benchmarks.md](docs/benchmarks.md).
+[`results/`](results/), full tables and method are in [docs/benchmarks.md](docs/benchmarks.md), and long-context
+agentic RealMark runs (`898.6 A+` default, `874.3 A+` `--turbo`) are in [docs/realmark.md](docs/realmark.md).
 
 ### One stream
 
@@ -137,6 +139,7 @@ the optional NVMe prompt cache, memory rules and how to repeat the benchmarks.
 |---|---|
 | [docs/running.md](docs/running.md) | Building, launching, flags and repeating the benchmarks |
 | [docs/benchmarks.md](docs/benchmarks.md) | Every table, the method and comparisons between versions |
+| [docs/realmark.md](docs/realmark.md) | Long-context agentic quality and multi-lane RealMark runs (default and `--turbo`) |
 | [docs/architecture.md](docs/architecture.md) | How the engine is put together |
 | [docs/quality.md](docs/quality.md) | What precision the engine runs at and how exactness is verified |
 | [docs/internals.md](docs/internals.md) | What the default mode and `--turbo` do under the hood |

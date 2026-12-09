@@ -6,7 +6,7 @@ Everything here was measured end to end on the same cluster, with the same weigh
 |---|---|
 | **Cluster** | 6× NVIDIA DGX Spark (Blackwell GB10, `sm_121a`), dual-rail 200G ConnectX-7 RoCE via MikroTik CRS812 |
 | **Weights** | `kindlingai/Kimi-K3.1-Pro-exlr8-k1p5` + `Inferact/Kimi-K3.1-Pro-DSpark` |
-| **Tools** | [`knapcio/speedbench`](https://github.com/knapcio/speedbench) `0.3.0` (commit `e95a638`) and [`scripts/probe_steady_state.py`](../scripts/probe_steady_state.py) |
+| **Tools** | [`knapcio/speedbench`](https://github.com/knapcio/speedbench) `0.3.0` (commit `e95a638`), [`scripts/probe_steady_state.py`](../scripts/probe_steady_state.py), and [`kindlingai/realmark`](https://github.com/kindlingai/realmark) (`ripal-v19`, commit `957f600`; see [realmark.md](realmark.md)) |
 | **Version** | **`kimi-fast v1.4.0`**, measured on commit **`362bee1`** (`libkimi_fast.so` built with `KIMI_TURBO_EDV_RENORM=1`, staged to all 6 nodes, sha256 verified) |
 | **Serving profile** | `1M` native context / `2M` exact 6-way sharded BF16 KV (`--max-model-len 1048576 --kv-cache-tokens 2097152 --max-batch-rows 4096 --spec-len 8`), `pack_v6` `O_DIRECT` VMM boot, unified `6.17.0-1032-nvidia` + `595.91.07` + `rtprio 99` + `2200 MHz` cap, zero `KIMI_*` overrides |
 | **`v1.3.0` columns** | From the archived `results/kimi_fast_v130_*.json` (commit `4621a66`) |
@@ -23,7 +23,9 @@ Everything here was measured end to end on the same cluster, with the same weigh
 | Cached follow-up turn at `128K` | **1.29 s** | not run |
 | Free unified RAM post-boot (`MemAvailable`) | **7.80–8.28 GiB/node** | **7.45–7.79 GiB/node** |
 
-The sections below give the full tables and the comparison with `v1.3.0`.
+The sections below give the full `speedbench` and `probe_steady_state` tables and the comparison with `v1.3.0`.
+Long-context agentic RealMark runs (`898.6 A+` default, `874.3 A+` `--turbo`, `100% A+` across `48/48` tasks in both
+modes) are documented separately in [realmark.md](realmark.md).
 
 **About the measured commit**
 
@@ -471,6 +473,8 @@ Complete raw `speedbench` JSON outputs from `v1.3.0`, `v1.2.0`, `v1.1.0`, `v1.0.
 | [`kimi_fast_v140_load.json`](../results/kimi_fast_v140_load.json) | `load` (`C=1..16`, `60 s`/`256` tok) | **`v1.4.0`** (`362bee1`) | `70/70` ok, `30.15 / 36.36 / 47.19 / 64.06 / 67.48` `block_tok_s` |
 | [`kimi_fast_v140_turbo_load.json`](../results/kimi_fast_v140_turbo_load.json) | `load` (`C=1..16`, `--turbo`) | **`v1.4.0 --turbo`** (`362bee1`) | `75/75` ok, `37.30 / 38.87 / 49.67 / 63.21 / 72.30` `block_tok_s` |
 | [`kimi_fast_v140_longctx.json`](../results/kimi_fast_v140_longctx.json) | `longctx` (`4K..128K`, `2` reps) | **`v1.4.0`** (`362bee1`) | `843 / 877 / 856 / 876 / 863 / 812` tok/s cold, `0.52–1.29 s` cached, `113.9 / 116.8 / 122.0 ms` decode |
+| [`kimi_fast_v140_realmark_default.card.txt`](../results/kimi_fast_v140_realmark_default.card.txt) | `realmark` (`C=1, 2, 4`, `105K..332K`) | **`v1.4.0`** (`a1d725d` / `966d70c`) | RIPAL **`898.6` (`A+`)**, `C=1 731.1`, `C=2 918.1`, `C=4 1,081.0`, `48/48` `100% (A+)` ([realmark.md](realmark.md)) |
+| [`kimi_fast_v140_realmark_turbo.card.txt`](../results/kimi_fast_v140_realmark_turbo.card.txt) | `realmark` (`C=1, 2, 4`, `--turbo`) | **`v1.4.0 --turbo`** (`a1d725d` / `966d70c`) | RIPAL **`874.3` (`A+`)**, `C=1 740.1`, `C=2 820.6`, `C=4 1,100.3`, `48/48` `100% (A+)` ([realmark.md](realmark.md)) |
 | [`kimi_fast_v130_quick.json`](../results/kimi_fast_v130_quick.json) | `quick` (`C=1`) | `v1.3.0` (`4621a66`) | `29.47` med / `29.88` geo tok/s (`+4.8%`), `89.50 ms`/step (`-6.19 ms`), `494.5 ms` TTFT, `30/30` guard, `2/2` sentinels (`0.692%` drift) |
 | [`kimi_fast_v130_turbo_quick.json`](../results/kimi_fast_v130_turbo_quick.json) | `quick` (`C=1`, `--turbo`) | **`v1.3.0 --turbo`** (`4621a66`) | `35.23` med / `35.23` geo tok/s (`+7.6%` vs `v1.2.0 --turbo`), `73.08 ms`/step, `547.1 ms` TTFT, `30/30` guard, `2/2` sentinels (`-0.15%` drift) |
 | [`kimi_fast_v130_steady_state.json`](../results/kimi_fast_v130_steady_state.json) | `steady_state` (`C=1..16`, `256` tok) | **`v1.3.0`** (`4621a66`) | `35.0 / 44.8 / 58.9 / 83.6 / 89.3` tok/s steady-state (`-0.5%` to `+6.9%`) |

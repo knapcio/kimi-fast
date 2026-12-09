@@ -1,0 +1,43 @@
+╭────────────────────────────────────────────────────────────────────────────────────────────────────╮
+│ RealMark Results  ·  Kimi-K3.1-Pro-exlr8-k1p5  ·  temperature server default  ·  tool choice auto  │
+│ RIPAL Score: 874.3  A+                                                                             │
+│                                                                                                    │
+│ C    Score  Decode (t/s)  Prefill (t/s)  Fixed (s)  Context (t)   Done  Time (s)  Think  Match (%) │
+│ 1    740.1   27.7 (27.7)  343.3 (343.3)      1.19¹  105K (105K)  16/16    652.43     0%  100% (A+) │
+│ 2    820.6   36.3 (18.1)   182.2 (91.1)      1.19¹   181K (90K)  16/16    579.22     0%  100% (A+) │
+│ 4  1,100.3   45.5 (11.4)   324.8 (81.2)      1.19¹   332K (83K)  16/16    404.11     0%  100% (A+) │
+│                                                                                                    │
+│ Score  ·  Y: points ±1 task-adjusted SD           Total decode~  ·  Y: t/s ±1σ                     │
+│ 1,200 │                                           51 │                                         ⢀⣀⣹ │
+│       │                                       ⣹      │              ⣀⡀      ⣀⣀⣀⣀⣀⠤⠤⠤⠤⠔⠒⠒⠒⠒⠊⠉⠉⠉⠉⠁ ⣸ │
+│       │            ⠠⡤                   ⢀⣀⠤⠔⠊⠉⠼   38 │       ⢀⣀⣀⡠⠤⠤⠔⣺⡒⠒⠉⠉⠉⠉⠉                       │
+│       │             ⡇              ⣀⡠⠔⠒⠉⠁            │⣶⠔⠒⠒⠊⠉⠉⠁                                     │
+│       │             ⡇        ⢀⡠⠤⠒⠊⠉               25 └──────────────────────────────────────────── │
+│       │             ⡇  ⢀⣀⠤⠔⠒⠉⠁                        C=1          C=2                         C=4 │
+│   850 │          ⣀⣀⠤⡧⠒⠊⠁                                                                           │
+│       │⡤⢀⣀⡠⠤⠔⠒⠒⠉⠉   ⡇                             Total prefill~  ·  Y: t/s ±1σ                    │
+│       │⠛⠁           ⡇                             420 │⡤                                         ⢹ │
+│       │             ⡇                                 │⠛⠒⠒⠤⢄⣀⡀      ⢀⣀                 ⢀⣀⣀⣀⡠⠤⠤⠤⠔⠒⢺ │
+│       │            ⠠⠧                             255 │      ⠈⠉⠒⠒⠤⢄⣀⡀⡇ ⢀⣀⣀⣀⡠⠤⠤⠤⠔⠒⠒⠒⠊⠉⠉⠉⠁         ⠚ │
+│       │                                               │             ⠈⡏⠉⠁                           │
+│   500 └────────────────────────────────────────    90 └─────────────⠈⠉──────────────────────────── │
+│        C=1         C=2                      C=4        C=1          C=2                        C=4 │
+│                                                                                                    │
+│ Transformation by context (t)  ·  Y: mean %, x = match    Prefill by context (t)  ·  Y: t/s, C=1   │
+│ 100 │⠈⠉⠉⠉⠉⠉⠉⠉⠉⠉⠉⠉⠉⠉⠉⠉⠉⠉⠉⠉⠉⠉⠉⠉⠉⠉⠉⠉⠉⠉⠉⠉⠉⠉⠉⠉⠉⠉⠉⠉⠉⠁   460 │           ⡞⡄         ⡄       ⡄    ⡀        │
+│     │                                                 │⢀    ⢀    ⡸ ⠸⡀ ⡠⡀    ⢰⢣      ⢰⠙⣄  ⢠⠋⠢⡀      │
+│  50 │                                             360 │⠈⢆⡠⠔⠉⠁⠣⠤⠲⡀⡇  ⢣⠜ ⠈⠢⠤⠲⡀⡎⢸ ⢀⠤⠒⠢⡀⡸  ⠉⠣⡜  ⢱   ⡀  │
+│     │                                                 │ ⠈       ⠹          ⢳⠁ ⡷⠁   ⠈⠃    ⠁  ⠈⠦⢄⡔⠉⠂ │
+│   0 └──────────────────────────────────────────   260 └─────────────────────────────────────────── │
+│      77K                 91K               105K        77K                 91K                105K │
+│                                                                                                    │
+│ Prefill floor (C=1): 456 t/s + 1.19s ±0.46 a request, the low 10% line of 53 requests (p < 0.01).  │
+│ Requests wait a median 0.57s above it.                                                             │
+│ Fixed (s): what a request pays at any size, at most the C=1 fit's; the prefill rates leave it out. │
+│ Probe (C=1 first output): 0.49s + fresh at 1,734 t/s, fitted to the fastest of 10 probe            │
+│   conditions.                                                                                      │
+│ Waits beyond it: C=1 median 2.54s, p90 3.21s · C=2 median 4.21s, p90 5.74s · C=4 median 5.98s, p90 │
+│   8.78s.                                                                                           │
+│ Idle first output: 0.40s before the benchmark, 0.40s after.                                        │
+╰────────────────────────────────────────────────────────────────────────────────────────────────────╯
+  ¹ Cache hits align to 256-token units (inferred). Partial-block tails may be re-prefilled.

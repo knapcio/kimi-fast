@@ -76,6 +76,9 @@ unchanged in default mode, and existing full `pack_v6` files keep working.
 - **Memory and boot:** post-boot `MemAvailable` **`7.80–8.28 GiB`/node** default (`+11.2 GiB` cluster-wide from the GB10
   display carve-out) and **`7.45–7.79 GiB`/node** `--turbo`; cluster start to healthy **`18–19 s`** default / **`16 s`**
   `--turbo`.
+- **`realmark` (`ripal-v19`, `C=1, 2, 4`, `105K–332K` active context, commit `a1d725d` / `966d70c`; [docs/realmark.md](docs/realmark.md)):**
+  - Default (lossless): RIPAL **`898.6` (`A+`)**, `C=1 731.1` (`25.3 t/s`), `C=2 918.1` (`34.6 t/s`), `C=4 1,081.0` (`43.8 t/s`), **`100% (A+)`** on `48/48` tasks.
+  - `--turbo` (opt-in, lossy): RIPAL **`874.3` (`A+`)**, `C=1 740.1` (`27.7 t/s`), `C=2 820.6` (`36.3 t/s`, 1 cold prefill from EDV provenance isolation), `C=4 1,100.3` (`45.5 t/s`), **`100% (A+)`** on `48/48` tasks.
 
 ### Engine Changes
 

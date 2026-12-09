@@ -726,6 +726,7 @@ unified 6-node cluster (unified and verified on `2026-12-09`; earlier `v1.3.0` r
 | Rust | `1.100.0` stable, on the build node | `rustc --version` |
 | Python | `3.12.3` | `python3 --version` |
 | `speedbench` | `0.3.0`, commit `e95a638` ([section 5](#benchmarks-with-knapciospeedbench)) | `python3 -c 'import speedbench; print(speedbench.__version__)'` |
+| `realmark` | `ripal-v19`, commit `957f600` ([realmark.md](realmark.md)) | `git -C ~/realmark rev-parse --short HEAD` |
 | Weights | the pinned revisions of [section 2](#2-download-the-weights) | the checks in [section 2](#check-the-weights) |
 
 One `libkimi_fast.so` (built with `nvcc 13.0.88` and `g++ 13.3.0`) and one `kimi-serve` were copied to all 6 nodes,
