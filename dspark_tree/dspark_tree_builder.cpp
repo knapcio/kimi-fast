@@ -3,6 +3,7 @@
 #include "kimi_dspark_tree.h"
 #include "dspark_kernels.cuh"
 #include "dspark_margin_math.cuh"
+#include "dspark_passes.h"
 #include "../include/kimi_loader.h"
 
 #include <algorithm>
@@ -118,6 +119,14 @@ static constexpr uint32_t MAX_TAP_CHUNK           = 64u;
 static constexpr uint32_t MAX_BLK_ROWS            = DSPARK_MAX_TREE_NODES;  // 16 (supports 2*7 = 14)
 static constexpr uint32_t MAX_BATCH_DSPARK_ROWS   = MAX_BLK_ROWS;           // 16
 static constexpr uint32_t MAX_MK_QUERIES          = 32u;
+
+// dspark_passes.h: with two passes, pass 1 replays the single-pass graph and its tree stands unless pass 2 runs.
+static constexpr bool kPass1Graph = KIMI_SPEC_PASSES == 2;
+
+static inline bool pass2_root_in_band(float root_top1) {
+    return !KIMI_SPEC_PASS2_BANDED ||
+           (root_top1 >= KIMI_SPEC_PASS2_BAND_LO * 1e-3f && root_top1 <= KIMI_SPEC_PASS2_BAND_HI * 1e-3f);
+}
 
 }  // namespace
 
@@ -698,7 +707,7 @@ static KimiFastStatus draft_step_impl(
 
     const bool want_beam2 = cfg.beam_passes >= 2u && B >= 6u && D >= 2u && W >= 2u && active_M >= 2u;
 
-    const bool single_pass = !want_beam2 && num_new_taps <= max_chunk;
+    const bool single_pass = (kPass1Graph || !want_beam2) && num_new_taps <= max_chunk;
     DSparkDraftTree tree{};
     if (do_time) cudaEventRecord(ctx->ev[0], stream);
 
@@ -846,7 +855,7 @@ static KimiFastStatus draft_step_impl(
             gp.seed_cal[k] = cal0[k];
         }
 
-        uint32_t want_f = std::min(std::max(cfg.beam_forks, 2u), DSPARK_MAX_BEAM_FORKS);
+        uint32_t want_f = pass2_root_in_band(cal0[0]) ? std::min(std::max(cfg.beam_forks, 2u), DSPARK_MAX_BEAM_FORKS) : 0u;
         for (uint32_t k = 0u; k < want_f && k < DSPARK_TOPK_PER_PARENT; k++) {
             if (ctx->h_mk_ids[k] < ctx->w.full_vocab && cal0[k] >= 0.05f) {
                 gp.beam_forks[gp.num_forks++] = ctx->h_mk_ids[k];
@@ -875,7 +884,7 @@ static KimiFastStatus draft_step_impl(
         }
     }
 
-    if (!single_pass) {
+    if (!single_pass || (kPass1Graph && gp.ran_beam2)) {
         // T > 0: couple draft ranking with the target's own Philox Gumbel draw (draft-only, lossless).
         launch_dspark_coupled_gumbel_shortlist(
             gp, gp.ran_beam2 ? (gp.num_forks * active_M) : active_M,
