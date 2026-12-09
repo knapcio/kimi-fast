@@ -1,6 +1,12 @@
 // engine_api.cu — KimiEngine lifecycle/allocation, single-stream/batch dispatch & C ABI entrypoints
 #include "engine_state.h"
 #include "spec_horizon.hpp"
+#include "dspark_passes.h"
+
+// Rank-0 trace of the first N C=1 speculative steps for draft A/Bs (`-DKIMI_SPEC_STEP_LOG=N`, default 0 = off).
+#ifndef KIMI_SPEC_STEP_LOG
+#define KIMI_SPEC_STEP_LOG 0
+#endif
 
 namespace kimi {
 
@@ -416,7 +422,7 @@ struct EngineInit {
     uint64_t env_pool_toks = 0ull;
     uint32_t spec_B = 12u, spec_W = 4u, spec_D = 7u;
     uint32_t cache_budget = 6u, cache_depth = 5u, cache_pool_tokens{};
-    static constexpr uint32_t spec_passes = 1u;
+    static constexpr uint32_t spec_passes = KIMI_SPEC_PASSES;
     const char* nvme_dir_env{};
     bool nvme_dir_set{};
     kimi::StartupDigest local_d{};
@@ -1025,7 +1031,13 @@ struct EngineInit {
             local_d.spec_budget_B         = spec_B;
             local_d.spec_width_W          = spec_W;
             local_d.spec_depth_D          = spec_D;
+#if KIMI_SPEC_PASS2_BANDED
+            // Pass-2 root band (dspark_passes.h): permille bounds in bits 8..17 and 18..27.
+            local_d.spec_beam_passes      = spec_passes | (uint32_t(KIMI_SPEC_PASS2_BAND_LO) << 8u) |
+                                            (uint32_t(KIMI_SPEC_PASS2_BAND_HI) << 18u);
+#else
             local_d.spec_beam_passes      = spec_passes;
+#endif
             local_d.dspark_nvfp4          = dspark_2pass_c0_bits;
             local_d.dspark_dinkelbach     = 0u;
             local_d.sam_enabled           = eng->sam_enabled ? 1u : 0u;
@@ -1901,6 +1913,78 @@ KimiFastStatus exec_commit_local(kimi::KimiEngine* eng, const uint32_t* accepted
     return KIMI_FAST_OK;
 }
 
+#if KIMI_SPEC_STEP_LOG > 0
+// P2STEP: per-step draft facts; P2TREE: the verified tree, accepted path and committed tokens (measure/ scripts).
+// Rank 0 only, at most KIMI_SPEC_STEP_LOG steps per process. passes: 0 = no DSpark candidate (SAM bypass).
+struct SpecStepTrace {
+    uint64_t steps = 0u;
+    uint32_t cand_passes = 0u, cand_nodes = 0u;
+    float    root_p1 = -1.0f, root_p2 = -1.0f;
+    double   draft_us = 0.0;
+};
+SpecStepTrace g_spec_trace;
+
+void trace_spec_candidate(const DSparkDraftTree& t, double draft_us) {
+    auto& tr = g_spec_trace;
+    tr.cand_passes = t.beam_passes_used;
+    tr.cand_nodes  = t.num_nodes;
+    tr.root_p1 = tr.root_p2 = -1.0f;
+    for (uint32_t i = 1u; i < t.num_nodes && i < DSPARK_MAX_TREE_NODES; i++) {
+        if (t.parents[i] != 0) continue;
+        const float p = t.draft_prob[i];
+        if (p > tr.root_p1) {
+            tr.root_p2 = tr.root_p1;
+            tr.root_p1 = p;
+        } else if (p > tr.root_p2) {
+            tr.root_p2 = p;
+        }
+    }
+    tr.draft_us = draft_us;
+}
+
+void trace_spec_step(const KimiStepState* hs, const DSparkDraftTree& t, const uint32_t* acc_draft,
+                     const uint32_t* acc_path, uint32_t n_draft, uint32_t total_out, uint32_t bonus,
+                     uint32_t sam_bypassed, const SamFuseStats& sam) {
+    auto& tr = g_spec_trace;
+    if (tr.steps < uint64_t(KIMI_SPEC_STEP_LOG)) {
+        const unsigned long long n = tr.steps++;
+        const long long t_us = std::chrono::duration_cast<std::chrono::microseconds>(
+            std::chrono::steady_clock::now().time_since_epoch()).count();
+        std::fprintf(stderr,
+                     "P2STEP n=%llu seq=%u kv=%u t_us=%lld passes=%u p1=%.4f p2=%.4f cand=%u rows=%u nacc=%u out=%u "
+                     "bypass=%u sam=%u draft_us=%.0f\n",
+                     n, hs->seq_id, hs->kv_len, t_us, tr.cand_passes, tr.root_p1, tr.root_p2, tr.cand_nodes,
+                     t.num_nodes, n_draft, total_out, sam_bypassed, sam.sam_nodes_added, tr.draft_us);
+        const uint32_t nodes = std::min<uint32_t>(t.num_nodes, DSPARK_MAX_TREE_NODES);
+        char buf[2048];
+        int len = std::snprintf(buf, sizeof(buf), "P2TREE n=%llu seq=%u kv=%u sammask=0x%x", n, hs->seq_id,
+                                hs->kv_len, sam_bypassed ? 0xFFFFFFFFu : sam.sam_node_mask);
+        const auto room = [&]() { return (len > 0 && size_t(len) < sizeof(buf)) ? sizeof(buf) - size_t(len) : 0u; };
+        for (uint32_t i = 0u; i < nodes && room(); i++) {
+            len += std::snprintf(buf + len, room(), i ? ",%u" : " tok=%u", t.tokens[i]);
+        }
+        for (uint32_t i = 0u; i < nodes && room(); i++) {
+            len += std::snprintf(buf + len, room(), i ? ",%d" : " par=%d", t.parents[i]);
+        }
+        for (uint32_t i = 0u; i < nodes && room(); i++) {
+            len += std::snprintf(buf + len, room(), i ? ",%.4f" : " pp=%.4f", double(t.path_prob[i]));
+        }
+        for (uint32_t i = 0u; i <= n_draft && i < KIMI_MAX_DECODE_M && room(); i++) {
+            len += std::snprintf(buf + len, room(), i ? ",%u" : " acc=%u", acc_path[i]);
+        }
+        if (room()) len += std::snprintf(buf + len, room(), " commit=%u", hs->tokens[0]);
+        for (uint32_t i = 0u; i < n_draft && i + 1u < total_out && room(); i++) {
+            len += std::snprintf(buf + len, room(), ",%u", acc_draft[i]);
+        }
+        if (room()) len += std::snprintf(buf + len, room(), " bonus=%u", bonus);
+        if (room()) std::fprintf(stderr, "%s\n", buf);
+    }
+    tr.cand_passes = tr.cand_nodes = 0u;
+    tr.root_p1 = tr.root_p2 = -1.0f;
+    tr.draft_us = 0.0;
+}
+#endif
+
 static inline float recompute_expected_accepted(DSparkDraftTree& t) {
     float exp_acc = 0.0f;
     for (uint32_t i = 1u; i < t.num_nodes; i++) {
@@ -2104,8 +2188,17 @@ static KimiFastStatus c1_build_spec_draft(kimi::KimiEngine* eng, const KimiStepS
     }
 
     if (!sam_bypassed) {
+#if KIMI_SPEC_STEP_LOG > 0
+        const auto tc0 = std::chrono::steady_clock::now();
+#endif
         KimiFastStatus drc = c1_dspark_candidate_tree(eng, host_state, spec_cap, is_gumbel, eff_state, draft_tree);
         if (drc != KIMI_FAST_OK) return drc;
+#if KIMI_SPEC_STEP_LOG > 0
+        if (eng->cfg.rank == 0u) {
+            trace_spec_candidate(draft_tree, std::chrono::duration<double, std::micro>(
+                std::chrono::steady_clock::now() - tc0).count());
+        }
+#endif
         if (use_local_sam || !eng->has_ctrl || eng->cfg.rank == 0u) {
             bool changed = false;
             const bool static_buckets = !(eng->graphs_captured && !eng->ctx_pools.empty() &&
@@ -2422,6 +2515,12 @@ KimiFastStatus exec_verify_local(kimi::KimiEngine* eng, const KimiStepState* hos
 
         c1_note_spec_commit(eng, host_state, draft_tree, acc_draft, acc_path, n_draft, total_out,
                             bonus, sam_bypassed, sam_stats);
+#if KIMI_SPEC_STEP_LOG > 0
+        if (eng->cfg.rank == 0u) {
+            trace_spec_step(host_state, draft_tree, acc_draft, acc_path, n_draft, total_out, bonus, sam_bypassed,
+                            sam_stats);
+        }
+#endif
 
         if (out_acc_path) {
             for (uint32_t i = 0; i < total_out; i++) out_acc_path[i] = acc_path[i];
