@@ -4,7 +4,10 @@
 use http::{Method, StatusCode};
 use http_body_util::BodyExt;
 use kimi_serve::ffi::{FastEngine, InitParams, KimiFastLib};
-use kimi_serve::http::{AppState, HEALTH_GENERATE_MAX_CONCURRENT, dispatch};
+use kimi_serve::http::{
+    AppState, ConnTimeouts, HEALTH_GENERATE_MAX_CONCURRENT, MAX_STOP_SEQUENCE_BYTES,
+    MAX_STOP_SEQUENCES, dispatch, serve_connection,
+};
 use kimi_serve::tokenizer::KimiTokenizer;
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
@@ -1014,5 +1017,213 @@ async fn second_tool_call_truncated_in_header_reports_length_in_both_modes() {
     assert_eq!(stream.calls.len(), 2);
 
     wait_for_no_live_slots(&dir).await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn stop_parameter_count_and_length_are_bounded() {
+    let (dir, state) = batched_state("stop_limits");
+    let chat = |stop: Value| json!({"messages": [{"role": "user", "content": "Hi"}], "stop": stop});
+    let at_limit = vec!["x".repeat(MAX_STOP_SEQUENCE_BYTES); MAX_STOP_SEQUENCES];
+    let (st, body) = post_chat(&state, &chat(json!(at_limit))).await;
+    assert_eq!(st, StatusCode::OK, "{body}");
+
+    let too_many = vec!["x"; MAX_STOP_SEQUENCES + 1];
+    let too_long = "x".repeat(MAX_STOP_SEQUENCE_BYTES + 1);
+    for stop in [json!(too_many), json!(too_long), json!(["ok", too_long])] {
+        let (st, body) = post_chat(&state, &chat(stop.clone())).await;
+        assert_eq!(st, StatusCode::BAD_REQUEST, "stop={stop}: {body}");
+        let raw = serde_json::to_vec(&json!({"prompt": "Hi", "stop": stop})).unwrap();
+        let resp = dispatch(Method::POST, "/v1/completions", &raw, state.clone()).await;
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+    }
+    wait_for_no_live_slots(&dir).await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+async fn write_all(stream: &tokio::net::TcpStream, mut data: &[u8]) {
+    while !data.is_empty() {
+        stream.writable().await.unwrap();
+        match stream.try_write(data) {
+            Ok(n) => data = &data[n..],
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {}
+            Err(e) => panic!("write: {e}"),
+        }
+    }
+}
+
+/// Reads some bytes; returns 0 once the peer has closed (or reset) the connection.
+async fn read_some(stream: &tokio::net::TcpStream, buf: &mut [u8]) -> usize {
+    loop {
+        stream.readable().await.unwrap();
+        match stream.try_read(buf) {
+            Ok(n) => return n,
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {}
+            Err(_) => return 0,
+        }
+    }
+}
+
+/// Reads one `Content-Length` response from a keep-alive connection.
+async fn read_one_response(stream: &tokio::net::TcpStream) -> String {
+    let mut buf = Vec::new();
+    let mut chunk = [0u8; 4096];
+    loop {
+        let text = String::from_utf8_lossy(&buf).to_string();
+        if let Some((head, body)) = text.split_once("\r\n\r\n") {
+            let len = head
+                .to_ascii_lowercase()
+                .lines()
+                .find_map(|l| l.strip_prefix("content-length: ")?.trim().parse::<usize>().ok())
+                .expect("content-length");
+            if body.len() >= len {
+                return text;
+            }
+        }
+        let n = read_some(stream, &mut chunk).await;
+        assert!(n > 0, "connection closed mid-response: {text}");
+        buf.extend_from_slice(&chunk[..n]);
+    }
+}
+
+/// Reads until the server closes the connection and returns what was received.
+async fn read_until_closed(stream: &tokio::net::TcpStream, limit: Duration) -> String {
+    let mut out = Vec::new();
+    let mut chunk = [0u8; 4096];
+    tokio::time::timeout(limit, async {
+        loop {
+            let n = read_some(stream, &mut chunk).await;
+            if n == 0 {
+                break;
+            }
+            out.extend_from_slice(&chunk[..n]);
+        }
+    })
+    .await
+    .expect("server did not close the connection in time");
+    String::from_utf8_lossy(&out).to_string()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn connection_timeouts_close_stalled_clients_but_not_long_responses() {
+    use tokio::net::{TcpListener, TcpStream};
+
+    let (dir, state) = batched_state("conn_timeouts");
+    let timeouts = ConnTimeouts {
+        header_read: Duration::from_millis(300),
+        body_read: Duration::from_millis(300),
+    };
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (_shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+    let server_state = state.clone();
+    let server = tokio::spawn(async move {
+        loop {
+            let (stream, _) = listener.accept().await.unwrap();
+            tokio::spawn(serve_connection(
+                stream,
+                server_state.clone(),
+                timeouts,
+                shutdown_rx.clone(),
+            ));
+        }
+    });
+
+    // An idle keep-alive connection is closed after the header timeout.
+    let idle = TcpStream::connect(addr).await.unwrap();
+    write_all(&idle, b"GET /health HTTP/1.1\r\nHost: t\r\n\r\n").await;
+    assert!(read_one_response(&idle).await.starts_with("HTTP/1.1 200"));
+    let started = Instant::now();
+    assert_eq!(read_until_closed(&idle, Duration::from_secs(5)).await, "");
+    assert!(started.elapsed() >= Duration::from_millis(200));
+
+    // A client that never finishes its request head is disconnected.
+    let slow_head = TcpStream::connect(addr).await.unwrap();
+    write_all(&slow_head, b"GET /health HTTP/1.1\r\nHost:").await;
+    let _ = read_until_closed(&slow_head, Duration::from_secs(5)).await;
+
+    // A body that stalls gets 408 and frees its in-flight slot.
+    let slow_body = TcpStream::connect(addr).await.unwrap();
+    write_all(
+        &slow_body,
+        b"POST /v1/chat/completions HTTP/1.1\r\nHost: t\r\nContent-Type: application/json\r\nContent-Length: 100\r\n\r\n{\"messages\"",
+    )
+    .await;
+    let resp = read_until_closed(&slow_body, Duration::from_secs(5)).await;
+    assert!(resp.starts_with("HTTP/1.1 408"), "{resp}");
+    assert_eq!(state.requests_in_flight(), 0);
+
+    // Generations that outlast every connection timeout complete normally.
+    set_mode(&dir, "block");
+    let _unblock = UnblockOnDrop(dir.clone());
+    let mut long = Vec::new();
+    for stream in [true, false] {
+        let body = serde_json::to_string(&json!({
+            "messages": [{"role": "user", "content": "Hi"}],
+            "stream": stream,
+        }))
+        .unwrap();
+        let conn = TcpStream::connect(addr).await.unwrap();
+        let req = format!(
+            "POST /v1/chat/completions HTTP/1.1\r\nHost: t\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+            body.len()
+        );
+        write_all(&conn, req.as_bytes()).await;
+        long.push(tokio::spawn(async move {
+            read_until_closed(&conn, Duration::from_secs(10)).await
+        }));
+    }
+    tokio::time::sleep(Duration::from_millis(1000)).await;
+    assert_eq!(state.requests_in_flight(), 2);
+    set_mode(&dir, "ok");
+    let sse = long.remove(0).await.unwrap();
+    assert!(sse.starts_with("HTTP/1.1 200"), "{sse}");
+    assert!(sse.contains("Hello") && sse.contains("data: [DONE]"), "{sse}");
+    let sync = long.remove(0).await.unwrap();
+    assert!(sync.starts_with("HTTP/1.1 200"), "{sync}");
+    assert!(sync.contains("\"content\":\"Hello!\""), "{sync}");
+
+    server.abort();
+    wait_for_no_live_slots(&dir).await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn health_generate_reports_busy_when_every_slot_is_taken_but_the_engine_steps() {
+    let (dir, state) = batched_state_with_slots("health_busy", Some(1));
+
+    // A regular request holds the only slot; in `hang` mode its steps succeed but never finish.
+    set_mode(&dir, "hang");
+    let long = tokio::spawn({
+        let state = state.clone();
+        async move {
+            let body = json!({"messages": [{"role": "user", "content": "Hi"}], "stream": false});
+            post_chat(&state, &body).await
+        }
+    });
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while stat(&dir, "live") != 1 {
+        assert!(Instant::now() < deadline, "regular request was not admitted");
+        tokio::time::sleep(Duration::from_millis(2)).await;
+    }
+    let (st, v) = get(&state, "/health_generate?timeout_ms=300").await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+    assert_eq!(v["status"], "busy");
+    assert!(v["detail"].as_str().unwrap().contains("batch steps"), "{v}");
+
+    // A stalled native step is not progress: the probe still fails.
+    let _unblock = UnblockOnDrop(dir.clone());
+    set_mode(&dir, "block");
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let (st, v) = get(&state, "/health_generate?timeout_ms=300").await;
+    assert_eq!(st, StatusCode::SERVICE_UNAVAILABLE, "{v}");
+    assert!(v["error"].as_str().unwrap().contains("did not complete within 300 ms"), "{v}");
+
+    set_mode(&dir, "ok");
+    long.abort();
+    wait_for_probes_drained(&state).await;
+    wait_for_no_live_slots(&dir).await;
+    let (st, v) = get(&state, "/health_generate").await;
+    assert_eq!((st, v["status"].as_str()), (StatusCode::OK, Some("ok")), "{v}");
     let _ = std::fs::remove_dir_all(&dir);
 }

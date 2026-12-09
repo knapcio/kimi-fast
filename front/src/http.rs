@@ -10,6 +10,9 @@ use futures_util::Stream;
 use http::{Method, Request, Response, StatusCode, header};
 use http_body_util::{BodyExt, Full, LengthLimitError, Limited, StreamBody, combinators::BoxBody};
 use hyper::body::{Frame, Incoming};
+use hyper::server::conn::http1;
+use hyper::service::service_fn;
+use hyper_util::rt::{TokioIo, TokioTimer};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::VecDeque;
@@ -19,12 +22,21 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
-use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc};
+use tokio::net::TcpStream;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, watch};
 
 pub type RespBody = BoxBody<Bytes, Infallible>;
 
 /// Maximum HTTP request body size accepted by the server (32 MiB).
 pub const MAX_REQUEST_BODY_BYTES: usize = 32 * 1024 * 1024;
+/// Time allowed to receive a complete request head. It also bounds how long an idle
+/// keep-alive connection waits for its next request.
+pub const HEADER_READ_TIMEOUT: Duration = Duration::from_secs(30);
+/// Time allowed to receive a complete request body (a 32 MiB body needs about 0.6 MB/s).
+pub const REQUEST_BODY_TIMEOUT: Duration = Duration::from_secs(60);
+/// Limits on the `stop` parameter; the stop matcher scans every stop string per decoded token.
+pub const MAX_STOP_SEQUENCES: usize = 16;
+pub const MAX_STOP_SEQUENCE_BYTES: usize = 1024;
 const SSE_CHANNEL_CAPACITY: usize = 64;
 const SSE_STALL_TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -108,6 +120,11 @@ impl AppState {
         self.max_in_flight
     }
 
+    /// Regular requests holding an in-flight slot (reading the body, queued or generating).
+    pub fn requests_in_flight(&self) -> usize {
+        self.max_in_flight - self.in_flight_permits.available_permits()
+    }
+
     /// `/health_generate` probes still owned by the server or engine, including probes whose
     /// HTTP request already timed out but whose generation has not been drained yet.
     pub fn health_probes_in_flight(&self) -> usize {
@@ -179,13 +196,39 @@ enum StopSpec {
 }
 
 impl StopSpec {
-    fn into_vec(self) -> Vec<String> {
-        match self {
-            Self::One(s) if !s.is_empty() => vec![s],
-            Self::One(_) => Vec::new(),
-            Self::Many(v) => v.into_iter().filter(|s| !s.is_empty()).collect(),
+    fn into_vec(self) -> Result<Vec<String>, String> {
+        let stops = match self {
+            Self::One(s) => vec![s],
+            Self::Many(v) => v,
+        };
+        if stops.len() > MAX_STOP_SEQUENCES {
+            return Err(format!(
+                "too many stop sequences ({}); at most {MAX_STOP_SEQUENCES} are allowed",
+                stops.len()
+            ));
         }
+        if let Some(s) = stops.iter().find(|s| s.len() > MAX_STOP_SEQUENCE_BYTES) {
+            return Err(format!(
+                "stop sequence of {} bytes exceeds the {MAX_STOP_SEQUENCE_BYTES}-byte limit",
+                s.len()
+            ));
+        }
+        Ok(stops.into_iter().filter(|s| !s.is_empty()).collect())
     }
+}
+
+/// Validates the request fields shared by both completion endpoints; returns the stop strings.
+fn validate_common(
+    sampling: &SamplingParams,
+    max_tokens: Option<usize>,
+    stop: Option<StopSpec>,
+    state: &AppState,
+) -> Result<Vec<String>, String> {
+    sampling.validate(state.engine.caps.supports_t_gt_0)?;
+    if max_tokens == Some(0) {
+        return Err("max_tokens must be >= 1".into());
+    }
+    Ok(stop.map(StopSpec::into_vec).transpose()?.unwrap_or_default())
 }
 
 #[derive(Deserialize, Default)]
@@ -243,7 +286,7 @@ impl SamplingParams {
             }
             if t32 != 0.0 && !greedy_top_k && !supports_t_gt_0 {
                 return Err(format!(
-                    "unsupported temperature={t}; stochastic sampling is not enabled yet (pass temperature=0 or omit for greedy decoding)"
+                    "unsupported temperature={t}; stochastic sampling is not available in this serving mode (single-stream serving and engines without T>0 support decode greedily; pass temperature=0 or omit it)"
                 ));
             }
         }
@@ -291,15 +334,36 @@ impl SamplingParams {
         Ok(())
     }
 
+    /// Resolves `(seed, temperature, top_p)` once per request. A sampled request without an
+    /// explicit `seed` gets a fresh seed; greedy requests keep seed 0.
     fn resolved(&self) -> (u64, f32, f32) {
-        let seed = self.seed.map_or(0u64, |s| s as u64);
+        let explicit = self.seed.map(|s| s as u64);
         if matches!(self.top_k, Some(1)) {
-            return (seed, 0.0f32, 1.0f32);
+            return (explicit.unwrap_or(0), 0.0f32, 1.0f32);
         }
         let temp = self.temperature.unwrap_or(0.0) as f32;
         let top_p = self.top_p.unwrap_or(1.0) as f32;
+        let seed = match explicit {
+            Some(s) => s,
+            None if temp > 0.0 => fresh_sampling_seed(),
+            None => 0,
+        };
         (seed, temp, top_p)
     }
+}
+
+/// Per-request sampling seed for requests that do not pass one (not security-sensitive).
+fn fresh_sampling_seed() -> u64 {
+    use std::hash::{BuildHasher, Hasher};
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let mut h = std::collections::hash_map::RandomState::new().build_hasher();
+    h.write_u64(COUNTER.fetch_add(1, Ordering::Relaxed));
+    h.write_u128(
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos()),
+    );
+    h.finish()
 }
 
 #[derive(Deserialize)]
@@ -720,10 +784,66 @@ async fn acquire_infer_permit_or_closed(
     }
 }
 
+/// Per-connection time limits. None of them applies while a response is being generated.
+#[derive(Clone, Copy, Debug)]
+pub struct ConnTimeouts {
+    /// See [`HEADER_READ_TIMEOUT`].
+    pub header_read: Duration,
+    /// See [`REQUEST_BODY_TIMEOUT`].
+    pub body_read: Duration,
+}
+
+impl Default for ConnTimeouts {
+    fn default() -> Self {
+        Self {
+            header_read: HEADER_READ_TIMEOUT,
+            body_read: REQUEST_BODY_TIMEOUT,
+        }
+    }
+}
+
+/// Serves one HTTP/1 connection. When `shutdown` changes, the connection stops accepting
+/// requests and finishes the response in progress.
+pub async fn serve_connection(
+    stream: TcpStream,
+    state: Arc<AppState>,
+    timeouts: ConnTimeouts,
+    mut shutdown: watch::Receiver<bool>,
+) {
+    let svc = service_fn(move |req| handle_request_timed(req, state.clone(), timeouts.body_read));
+    let mut builder = http1::Builder::new();
+    builder
+        .timer(TokioTimer::new())
+        .header_read_timeout(timeouts.header_read);
+    let conn = builder.serve_connection(TokioIo::new(stream), svc);
+    tokio::pin!(conn);
+    let res = tokio::select! {
+        res = &mut conn => res,
+        _ = shutdown.changed() => {
+            conn.as_mut().graceful_shutdown();
+            conn.await
+        }
+    };
+    // A header timeout is the normal end of an idle keep-alive connection.
+    if let Err(e) = res
+        && !e.is_timeout()
+    {
+        eprintln!("kimi-serve: connection error: {e}");
+    }
+}
+
 /// Top-level Hyper request dispatcher with in-flight admission cap and 32 MiB request body bound.
 pub async fn handle_request(
     req: Request<Incoming>,
     state: Arc<AppState>,
+) -> Result<Response<RespBody>, Infallible> {
+    handle_request_timed(req, state, REQUEST_BODY_TIMEOUT).await
+}
+
+async fn handle_request_timed(
+    req: Request<Incoming>,
+    state: Arc<AppState>,
+    body_timeout: Duration,
 ) -> Result<Response<RespBody>, Infallible> {
     let method = req.method().clone();
     let target = req
@@ -739,8 +859,22 @@ pub async fn handle_request(
             "server overloaded; too many in-flight requests",
         ));
     };
+    // The in-flight permit is held while the body is buffered, which bounds buffered bodies.
     let limited = Limited::new(req.into_body(), MAX_REQUEST_BODY_BYTES);
-    let body_bytes = match limited.collect().await {
+    let Ok(collected) = tokio::time::timeout(body_timeout, limited.collect()).await else {
+        drop(in_flight_permit);
+        let mut resp = err_resp(
+            StatusCode::REQUEST_TIMEOUT,
+            format!(
+                "request body not received within {} s",
+                body_timeout.as_secs_f32()
+            ),
+        );
+        resp.headers_mut()
+            .insert(header::CONNECTION, header::HeaderValue::from_static("close"));
+        return Ok(resp);
+    };
+    let body_bytes = match collected {
         Ok(c) => c.to_bytes(),
         Err(e) => {
             if e.downcast_ref::<LengthLimitError>().is_some() {
@@ -888,6 +1022,10 @@ fn health_probe_prompt(tok: &KimiTokenizer) -> Result<Vec<u32>, String> {
 /// The probe's concurrency slot is held by the scheduler (batched) or the blocking native
 /// call (single-stream) until the engine actually drops the probe, so timed-out probes
 /// cannot accumulate behind a stalled native call. The probe never blocks `/health`.
+///
+/// In batched mode a probe that timed out before it got a sequence slot answers `200` with
+/// `"status": "busy"` if the scheduler completed batch steps while the probe waited: every slot
+/// is taken by a generation that is still making progress.
 async fn handle_health_generate(query: &str, state: Arc<AppState>) -> Response<RespBody> {
     let timeout = match parse_health_timeout(query) {
         Ok(t) => t,
@@ -895,12 +1033,32 @@ async fn handle_health_generate(query: &str, state: Arc<AppState>) -> Response<R
     };
     let timeout_ms = timeout.as_millis() as u64;
     let started = Instant::now();
+    let steps_before = state.engine.batch_steps();
+    let admitted = Arc::new(AtomicBool::new(false));
     let outcome = if !state.engine.is_healthy() {
         Err("engine unhealthy after prior fatal device/RDMA error".to_string())
     } else if let Ok(permit) = state.health_probe_permits.clone().try_acquire_owned() {
-        match tokio::time::timeout(timeout, run_health_probe(state, permit)).await {
+        let probe = run_health_probe(state.clone(), permit, admitted.clone());
+        match tokio::time::timeout(timeout, probe).await {
             Ok(res) => res,
-            Err(_) => Err(format!("generation did not complete within {timeout_ms} ms")),
+            Err(_) => {
+                let steps = state.engine.batch_steps() - steps_before;
+                if steps > 0 && !admitted.load(Ordering::Acquire) {
+                    let detail = format!(
+                        "no free sequence slot within {timeout_ms} ms; the engine completed {steps} batch steps meanwhile"
+                    );
+                    return json_resp(
+                        StatusCode::OK,
+                        json!({
+                            "status": "busy",
+                            "detail": detail,
+                            "elapsed_ms": started.elapsed().as_millis() as u64,
+                            "timeout_ms": timeout_ms,
+                        }),
+                    );
+                }
+                Err(format!("generation did not complete within {timeout_ms} ms"))
+            }
         }
     } else {
         Err(format!(
@@ -933,6 +1091,7 @@ async fn handle_health_generate(query: &str, state: Arc<AppState>) -> Response<R
 async fn run_health_probe(
     state: Arc<AppState>,
     probe_permit: OwnedSemaphorePermit,
+    admitted: Arc<AtomicBool>,
 ) -> Result<usize, String> {
     let prompt = health_probe_prompt(&state.tokenizer)?;
     let cancel = Arc::new(AtomicBool::new(false));
@@ -958,7 +1117,8 @@ async fn run_health_probe(
         )?;
         while let Some(ev) = rx.recv().await {
             match ev {
-                BatchEvent::Admitted { .. } | BatchEvent::Tokens { .. } => {}
+                BatchEvent::Admitted { .. } => admitted.store(true, Ordering::Release),
+                BatchEvent::Tokens { .. } => {}
                 BatchEvent::Done { generated, .. } => return Ok(generated),
                 BatchEvent::Error(e) => return Err(e),
             }
@@ -1003,9 +1163,10 @@ async fn handle_chat(
         Ok(r) => r,
         Err(e) => return err_resp(StatusCode::BAD_REQUEST, format!("invalid JSON: {e}")),
     };
-    if let Err(e) = req.sampling.validate(state.engine.caps.supports_t_gt_0) {
-        return err_resp(StatusCode::BAD_REQUEST, e);
-    }
+    let stops = match validate_common(&req.sampling, req.max_tokens, req.stop, &state) {
+        Ok(s) => s,
+        Err(e) => return err_resp(StatusCode::BAD_REQUEST, e),
+    };
     let top_logprobs = match resolve_chat_logprobs(
         req.logprobs,
         req.top_logprobs,
@@ -1014,9 +1175,6 @@ async fn handle_chat(
         Ok(v) => v,
         Err(e) => return err_resp(StatusCode::BAD_REQUEST, e),
     };
-    if req.max_tokens == Some(0) {
-        return err_resp(StatusCode::BAD_REQUEST, "max_tokens must be >= 1");
-    }
     if let Some(ref ft) = req.forced_tokens {
         if ft.is_empty() {
             return err_resp(StatusCode::BAD_REQUEST, "forced_tokens must not be empty");
@@ -1067,7 +1225,7 @@ async fn handle_chat(
     let stops = if forced_tokens.is_some() {
         Vec::new()
     } else {
-        req.stop.map(StopSpec::into_vec).unwrap_or_default()
+        stops
     };
     let model_name = req.model.unwrap_or_else(|| state.model_id.clone());
     let req_id = state.next_id("chatcmpl");
@@ -2208,12 +2366,10 @@ async fn handle_completion(
         Ok(r) => r,
         Err(e) => return err_resp(StatusCode::BAD_REQUEST, format!("invalid JSON: {e}")),
     };
-    if let Err(e) = req.sampling.validate(state.engine.caps.supports_t_gt_0) {
-        return err_resp(StatusCode::BAD_REQUEST, e);
-    }
-    if req.max_tokens == Some(0) {
-        return err_resp(StatusCode::BAD_REQUEST, "max_tokens must be >= 1");
-    }
+    let stops = match validate_common(&req.sampling, req.max_tokens, req.stop, &state) {
+        Ok(s) => s,
+        Err(e) => return err_resp(StatusCode::BAD_REQUEST, e),
+    };
     let prompt_text = match req.prompt {
         CompletionPrompt::Text(s) => s,
         CompletionPrompt::List(mut v) => {
@@ -2245,7 +2401,6 @@ async fn handle_completion(
         );
     }
     let max_tokens = req.max_tokens.unwrap_or(256).min(max_ctx - prompt_len);
-    let stops = req.stop.map(StopSpec::into_vec).unwrap_or_default();
     let model_name = req.model.unwrap_or_else(|| state.model_id.clone());
     let req_id = state.next_id("cmpl");
     let created = state.created;
@@ -2916,6 +3071,66 @@ mod tests {
         assert_eq!(resolve_effective_max_model_len(524_288, 262_144), 262_144);
         assert_eq!(resolve_effective_max_model_len(131_072, 0), 131_072);
         assert_eq!(resolve_effective_max_model_len(0, 1_048_576), 1_048_576);
+    }
+
+    #[test]
+    fn absent_seed_is_fresh_per_sampled_request_and_explicit_seed_is_kept() {
+        let sampled = SamplingParams {
+            temperature: Some(0.7),
+            ..Default::default()
+        };
+        let seeds: std::collections::HashSet<u64> =
+            (0..256).map(|_| sampled.resolved().0).collect();
+        assert_eq!(seeds.len(), 256, "an absent seed must differ between requests");
+        for s in [0i64, 1, 42, -1] {
+            let p = SamplingParams {
+                seed: Some(s),
+                ..sampled
+            };
+            assert_eq!(p.resolved(), (s as u64, 0.7f32, 1.0f32));
+        }
+        let greedy = [
+            SamplingParams::default(),
+            SamplingParams {
+                temperature: Some(0.0),
+                ..Default::default()
+            },
+            SamplingParams {
+                temperature: Some(0.7),
+                top_k: Some(1),
+                ..Default::default()
+            },
+        ];
+        for p in greedy {
+            assert_eq!(p.resolved(), (0, 0.0f32, 1.0f32));
+        }
+        // Single-stream serving reports no T>0 support: sampled requests are rejected.
+        let err = sampled.validate(false).unwrap_err();
+        assert!(err.contains("temperature=0.7"), "{err}");
+    }
+
+    #[test]
+    fn stop_sequences_are_limited_in_count_and_length() {
+        let many = |n: usize, len: usize| StopSpec::Many(vec!["s".repeat(len); n]);
+        assert_eq!(
+            many(MAX_STOP_SEQUENCES, MAX_STOP_SEQUENCE_BYTES)
+                .into_vec()
+                .unwrap()
+                .len(),
+            MAX_STOP_SEQUENCES
+        );
+        assert!(many(MAX_STOP_SEQUENCES + 1, 1).into_vec().is_err());
+        assert!(many(1, MAX_STOP_SEQUENCE_BYTES + 1).into_vec().is_err());
+        assert!(
+            StopSpec::One("s".repeat(MAX_STOP_SEQUENCE_BYTES + 1))
+                .into_vec()
+                .is_err()
+        );
+        assert_eq!(StopSpec::One(String::new()).into_vec().unwrap(), Vec::<String>::new());
+        assert_eq!(
+            StopSpec::Many(vec![String::new(), "x".into()]).into_vec().unwrap(),
+            ["x"]
+        );
     }
 
     #[test]

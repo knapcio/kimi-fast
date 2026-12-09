@@ -1,9 +1,6 @@
-use hyper::server::conn::http1;
-use hyper::service::service_fn;
-use hyper_util::rt::TokioIo;
 use kimi_serve::cli::{Args, ParseOutcome};
 use kimi_serve::ffi::{FastEngine, InitParams, KimiFastLib};
-use kimi_serve::http::{AppState, handle_request};
+use kimi_serve::http::{AppState, ConnTimeouts, serve_connection};
 use kimi_serve::tokenizer::KimiTokenizer;
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -235,7 +232,7 @@ async fn serve_http(
                 };
                 let _ = stream.set_nodelay(true);
                 let st = state.clone();
-                let mut conn_shutdown = shutdown_rx.clone();
+                let conn_shutdown = shutdown_rx.clone();
                 connections.spawn(async move {
                     let _conn_permit = conn_permit;
                     struct ConnGuard(Arc<AppState>);
@@ -246,23 +243,7 @@ async fn serve_http(
                     }
                     st.metrics.inc_conn();
                     let _conn = ConnGuard(st.clone());
-                    let io = TokioIo::new(stream);
-                    let svc = service_fn(move |req| handle_request(req, st.clone()));
-                    let conn = http1::Builder::new().serve_connection(io, svc);
-                    tokio::pin!(conn);
-                    tokio::select! {
-                        res = &mut conn => {
-                            if let Err(e) = res {
-                                eprintln!("kimi-serve: connection error: {e}");
-                            }
-                        }
-                        _ = conn_shutdown.changed() => {
-                            conn.as_mut().graceful_shutdown();
-                            if let Err(e) = conn.await {
-                                eprintln!("kimi-serve: connection error during shutdown: {e}");
-                            }
-                        }
-                    }
+                    serve_connection(stream, st, ConnTimeouts::default(), conn_shutdown).await;
                 });
             }
         }
