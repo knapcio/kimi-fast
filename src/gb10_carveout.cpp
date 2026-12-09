@@ -116,10 +116,12 @@ static_assert(sizeof(NvMemoryAllocationParams) == 128u && sizeof(Nv0000ExportObj
 
 struct CarveoutState {
     std::mutex mu;
-    size_t     used       = 0u;
-    size_t     soft_cap   = kGb10CarveoutMaxBytes;
-    bool       probed     = false;
-    bool       perm_unavail = false;
+    size_t     used            = 0u;
+    size_t     soft_cap        = kGb10CarveoutMaxBytes;
+    uint64_t   free_gen        = 0ull;
+    uint32_t   dev_probed_mask = 0u;
+    uint32_t   dev_gb10_mask   = 0u;
+    bool       perm_unavail    = false;
 };
 
 CarveoutState& state() {
@@ -188,14 +190,25 @@ bool is_gb10_device(int dev) {
     return major == 12 && minor == 1 && integrated != 0;
 }
 
+bool is_perm_open_errno(int err) {
+    return err == ENOENT || err == EACCES || err == EPERM || err == ENODEV || err == ENXIO;
+}
+
 bool probe_platform_locked(CarveoutState& s, int dev) {
-    if (s.probed) return !s.perm_unavail;
-    s.probed = true;
-    if (!is_gb10_device(dev) || ::access(kRmCtlPath, R_OK | W_OK) != 0) {
-        s.perm_unavail = true;
+    if (s.perm_unavail) return false;
+    if (::access(kRmCtlPath, R_OK | W_OK) != 0) {
+        if (is_perm_open_errno(errno)) s.perm_unavail = true;
         return false;
     }
-    return true;
+    if (dev >= 0 && dev < 32) {
+        const uint32_t bit = 1u << static_cast<uint32_t>(dev);
+        if ((s.dev_probed_mask & bit) == 0u) {
+            s.dev_probed_mask |= bit;
+            if (is_gb10_device(dev)) s.dev_gb10_mask |= bit;
+        }
+        return (s.dev_gb10_mask & bit) != 0u;
+    }
+    return is_gb10_device(dev);
 }
 
 bool resolve_rm_device_instance(int ctl_fd, uint32_t hclient, int dev, uint32_t* out_inst) {
@@ -233,7 +246,7 @@ bool rm_carveout_import(int dev, size_t alloc_bytes, bool gpu_cacheable, CUmemGe
     *out_perm_unavail = false;
     const int ctl_fd = ::open(kRmCtlPath, O_RDWR | O_CLOEXEC);
     if (ctl_fd < 0) {
-        *out_perm_unavail = true;
+        if (is_perm_open_errno(errno)) *out_perm_unavail = true;
         return false;
     }
     uint32_t hclient = 0u, hdev = 0u, hmem = 0u, dev_inst = 0u;
@@ -344,11 +357,13 @@ bool gb10_carveout_alloc(Gb10CarveoutBuf& out, size_t nbytes, bool gpu_cacheable
 
     const size_t aligned = gb10_carveout_align(nbytes);
     bool reserved = false;
+    uint64_t reserved_free_gen = 0ull;
     if (aligned > 0u && aligned <= kGb10CarveoutMaxBytes) {
         CarveoutState& s = state();
         std::lock_guard<std::mutex> lk(s.mu);
         if (probe_platform_locked(s, dev) && aligned <= s.soft_cap && s.used <= s.soft_cap - aligned) {
             s.used += aligned;
+            reserved_free_gen = s.free_gen;
             reserved = true;
         }
     }
@@ -374,7 +389,7 @@ bool gb10_carveout_alloc(Gb10CarveoutBuf& out, size_t nbytes, bool gpu_cacheable
         std::lock_guard<std::mutex> lk(s.mu);
         s.used = (s.used >= aligned) ? (s.used - aligned) : 0u;
         if (perm_unavail) s.perm_unavail = true;
-        if (rm_status == kNvErrNoMemory) {
+        if (rm_status == kNvErrNoMemory && s.free_gen == reserved_free_gen) {
             const size_t cap = (s.used + aligned > kGb10CarveoutGranule)
                                    ? (s.used + aligned - kGb10CarveoutGranule)
                                    : 0u;
@@ -394,18 +409,28 @@ bool gb10_carveout_free(Gb10CarveoutBuf& buf) {
     if (buf.is_carveout) {
         const CUdeviceptr dptr = reinterpret_cast<CUdeviceptr>(buf.ptr);
         const CUresult u = cuMemUnmap(dptr, buf.alloc_bytes);
+        if (u != CUDA_SUCCESS) return false;
         const CUresult a = cuMemAddressFree(dptr, buf.alloc_bytes);
         const CUresult r = cuMemRelease(static_cast<CUmemGenericAllocationHandle>(buf.vmm_handle));
-        ok = (u == CUDA_SUCCESS && a == CUDA_SUCCESS && r == CUDA_SUCCESS);
-        CarveoutState& s = state();
-        std::lock_guard<std::mutex> lk(s.mu);
-        s.used = (s.used >= buf.alloc_bytes) ? (s.used - buf.alloc_bytes) : 0u;
-        s.soft_cap = kGb10CarveoutMaxBytes;
+        ok = (a == CUDA_SUCCESS && r == CUDA_SUCCESS);
+        if (r == CUDA_SUCCESS) {
+            CarveoutState& s = state();
+            std::lock_guard<std::mutex> lk(s.mu);
+            s.used = (s.used >= buf.alloc_bytes) ? (s.used - buf.alloc_bytes) : 0u;
+            s.free_gen++;
+            s.soft_cap = kGb10CarveoutMaxBytes;
+        }
+        if (!ok) {
+            if (r == CUDA_SUCCESS) buf.vmm_handle = 0ull;
+            if (a == CUDA_SUCCESS) buf.ptr = nullptr;
+            return false;
+        }
     } else {
         ok = (cudaFree(buf.ptr) == cudaSuccess);
+        if (!ok) return false;
     }
     buf = Gb10CarveoutBuf{};
-    return ok;
+    return true;
 }
 
 size_t gb10_carveout_used_bytes() {

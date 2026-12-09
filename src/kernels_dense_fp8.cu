@@ -72,7 +72,8 @@ void launch_act_quant_bf16_to_mxfp8(
     uint32_t grid_m = (M > 0u) ? M : KIMI_MAX_DECODE_M;
     uint32_t blocks_k = ((K >> 5u) + 7u) / 8u;
     dim3 grid(blocks_k, grid_m);
-    (void)launch_pdl(grid, dim3(256u), 0u, stream, kimi_act_quant_kernel, x, xq, xs, M, K, d_state);
+    (void)launch_pdl_if(grid_m <= KIMI_MAX_DECODE_M, grid, dim3(256u), 0u, stream, kimi_act_quant_kernel,
+                        x, xq, xs, M, K, d_state);
 }
 
 // ============================================================================
@@ -387,19 +388,16 @@ static inline void launch_mxfp8_gemv_chunk(
     const RdmaQuarterHook empty_rh{};
     switch (tiles) {
     case 2u:
-        (void)launch_pdl(dim3(grid), dim3(WN * WK * 32), 0u, stream,
-                         kimi_mxfp8_gemv_q4_kernel<MT, WN, WK, KU, OCC, V7_LAYOUT, 2>,
-                         xq, xs, sp, K, static_cast<const KimiStepState*>(nullptr), explicit_m, empty_rh);
+        kimi_mxfp8_gemv_q4_kernel<MT, WN, WK, KU, OCC, V7_LAYOUT, 2><<<grid, WN * WK * 32, 0, stream>>>(
+            xq, xs, sp, K, nullptr, explicit_m, empty_rh);
         return;
     case 3u:
-        (void)launch_pdl(dim3(grid), dim3(WN * WK * 32), 0u, stream,
-                         kimi_mxfp8_gemv_q4_kernel<MT, WN, WK, KU_W, OCC, V7_LAYOUT, 3>,
-                         xq, xs, sp, K, static_cast<const KimiStepState*>(nullptr), explicit_m, empty_rh);
+        kimi_mxfp8_gemv_q4_kernel<MT, WN, WK, KU_W, OCC, V7_LAYOUT, 3><<<grid, WN * WK * 32, 0, stream>>>(
+            xq, xs, sp, K, nullptr, explicit_m, empty_rh);
         return;
     case 4u:
-        (void)launch_pdl(dim3(grid), dim3(WN * WK * 32), 0u, stream,
-                         kimi_mxfp8_gemv_q4_kernel<MT, WN, WK, KU_W, OCC, V7_LAYOUT, 4>,
-                         xq, xs, sp, K, static_cast<const KimiStepState*>(nullptr), explicit_m, empty_rh);
+        kimi_mxfp8_gemv_q4_kernel<MT, WN, WK, KU_W, OCC, V7_LAYOUT, 4><<<grid, WN * WK * 32, 0, stream>>>(
+            xq, xs, sp, K, nullptr, explicit_m, empty_rh);
         return;
     default:
         (void)launch_pdl(dim3(grid), dim3(WN * WK * 32), 0u, stream,

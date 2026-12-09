@@ -136,8 +136,22 @@ int main() {
     std::printf("gb10_carveout initial remaining: %.1f MiB, open_fds=%d\n",
                 double(initial_rem) / 1048576.0, fds_start);
 
-    if (initial_rem == 0u) {
-        // Non-GB10 or /dev/nvidiactl unavailable: verify clean fallback to cudaMalloc.
+    // Probe a 2 MiB carve-out allocation to detect non-GB10, ioctl-denied sandboxes, or empty BIOS carve-outs.
+    bool carveout_live = false;
+    if (initial_rem > 0u) {
+        kimi::Gb10CarveoutBuf probe{};
+        if (kimi::gb10_carveout_alloc(probe, kimi::kGb10CarveoutGranule, /*gpu_cacheable=*/true,
+                                      /*allow_fallback=*/false)) {
+            carveout_live = probe.is_carveout;
+            if (!kimi::gb10_carveout_free(probe)) {
+                std::fprintf(stderr, "[FAIL] 2 MiB probe free failed\n");
+                return 1;
+            }
+        }
+    }
+
+    if (!carveout_live) {
+        // Non-GB10, /dev/nvidiactl unavailable, or ioctl-denied: verify clean fallback to cudaMalloc.
         kimi::Gb10CarveoutGuard g;
         if (!g.alloc(16ull << 20, /*gpu_cacheable=*/false, /*allow_fallback=*/true) || g.buf.is_carveout) {
             std::fprintf(stderr, "[FAIL] expected cudaMalloc fallback when carve-out unavailable\n");
@@ -154,20 +168,20 @@ int main() {
         return 0;
     }
 
-    // 1. 3 lifecycle cycles: 4 x 480 MiB (= 1920 MiB) alternating GPU_CACHEABLE_NO / YES.
+    // 1. 3 lifecycle cycles: up to 4 x 480 MiB (= 1920 MiB) alternating GPU_CACHEABLE_NO / YES.
+    //    Supports both 2 GiB (4 chunks) and reduced ~512 MiB BIOS carve-outs (>= 1 chunk).
     constexpr size_t kChunkBytes = 480ull << 20;
-    constexpr int kChunks = 4;
+    constexpr int kMaxChunks = 4;
+    int expected_chunks = -1;
     for (int cycle = 0; cycle < 3; cycle++) {
         const double mem_before = mem_available_mib();
         const int fds_before = count_open_fds();
-        kimi::Gb10CarveoutBuf bufs[kChunks]{};
-        for (int i = 0; i < kChunks; i++) {
+        kimi::Gb10CarveoutBuf bufs[kMaxChunks]{};
+        int n_alloc = 0;
+        for (int i = 0; i < kMaxChunks; i++) {
             const bool cacheable = ((cycle + i) & 1) != 0;
             if (!kimi::gb10_carveout_alloc(bufs[i], kChunkBytes, cacheable, /*allow_fallback=*/false)) {
-                std::fprintf(stderr, "[FAIL] cycle %d chunk %d carve-out alloc failed (used=%.1f MiB)\n",
-                             cycle, i, double(kimi::gb10_carveout_used_bytes()) / 1048576.0);
-                for (int j = 0; j < i; j++) kimi::gb10_carveout_free(bufs[j]);
-                return 1;
+                break;
             }
             if (!bufs[i].is_carveout || bufs[i].gpu_cacheable != cacheable ||
                 bufs[i].alloc_bytes != kChunkBytes) {
@@ -180,45 +194,54 @@ int main() {
                 for (int j = 0; j <= i; j++) kimi::gb10_carveout_free(bufs[j]);
                 return 1;
             }
+            n_alloc++;
         }
+        if (n_alloc < 1 || (expected_chunks > 0 && n_alloc != expected_chunks)) {
+            std::fprintf(stderr, "[FAIL] cycle %d allocated %d chunks (expected %d >= 1)\n",
+                         cycle, n_alloc, expected_chunks);
+            for (int j = 0; j < n_alloc; j++) kimi::gb10_carveout_free(bufs[j]);
+            return 1;
+        }
+        expected_chunks = n_alloc;
         if (!verify_memcpy_and_graph(bufs[0].ptr, bufs[0].bytes, st)) {
             std::fprintf(stderr, "[FAIL] cycle %d cudaMemcpyAsync + CUDA Graph replay failed\n", cycle);
-            for (int j = 0; j < kChunks; j++) kimi::gb10_carveout_free(bufs[j]);
+            for (int j = 0; j < n_alloc; j++) kimi::gb10_carveout_free(bufs[j]);
             return 1;
         }
         const double mem_during = mem_available_mib();
         const double mem_drop = mem_before - mem_during;
         const int fds_during = count_open_fds();
 
-        // Check cap enforcement + fallback while 1920 MiB is held (48 MiB left under 1968 MiB cap).
+        // Check cap / physical exhaustion fallback while chunks are held.
         if (cycle == 0) {
             kimi::Gb10CarveoutBuf over{};
-            if (kimi::gb10_carveout_alloc(over, 64ull << 20, false, /*allow_fallback=*/false)) {
-                std::fprintf(stderr, "[FAIL] 64 MiB alloc above 1968 MiB cap unexpectedly succeeded without fallback\n");
+            const size_t spill_bytes = (n_alloc == kMaxChunks) ? (64ull << 20) : kChunkBytes;
+            if (kimi::gb10_carveout_alloc(over, spill_bytes, false, /*allow_fallback=*/false)) {
+                std::fprintf(stderr, "[FAIL] spill-over alloc unexpectedly succeeded without fallback\n");
                 kimi::gb10_carveout_free(over);
-                for (int j = 0; j < kChunks; j++) kimi::gb10_carveout_free(bufs[j]);
+                for (int j = 0; j < n_alloc; j++) kimi::gb10_carveout_free(bufs[j]);
                 return 1;
             }
-            if (!kimi::gb10_carveout_alloc(over, 64ull << 20, false, /*allow_fallback=*/true) || over.is_carveout) {
-                std::fprintf(stderr, "[FAIL] 64 MiB spill-over fallback to cudaMalloc failed\n");
+            if (!kimi::gb10_carveout_alloc(over, spill_bytes, false, /*allow_fallback=*/true) || over.is_carveout) {
+                std::fprintf(stderr, "[FAIL] spill-over fallback to cudaMalloc failed\n");
                 kimi::gb10_carveout_free(over);
-                for (int j = 0; j < kChunks; j++) kimi::gb10_carveout_free(bufs[j]);
+                for (int j = 0; j < n_alloc; j++) kimi::gb10_carveout_free(bufs[j]);
                 return 1;
             }
             if (!verify_gpu_rw(over.ptr, over.bytes, 0x7777ull, d_bad, st)) {
                 std::fprintf(stderr, "[FAIL] spill-over cudaMalloc RW verify failed\n");
                 kimi::gb10_carveout_free(over);
-                for (int j = 0; j < kChunks; j++) kimi::gb10_carveout_free(bufs[j]);
+                for (int j = 0; j < n_alloc; j++) kimi::gb10_carveout_free(bufs[j]);
                 return 1;
             }
             if (!kimi::gb10_carveout_free(over)) {
                 std::fprintf(stderr, "[FAIL] spill-over cudaMalloc free failed\n");
-                for (int j = 0; j < kChunks; j++) kimi::gb10_carveout_free(bufs[j]);
+                for (int j = 0; j < n_alloc; j++) kimi::gb10_carveout_free(bufs[j]);
                 return 1;
             }
         }
 
-        for (int i = 0; i < kChunks; i++) {
+        for (int i = 0; i < n_alloc; i++) {
             if (!kimi::gb10_carveout_free(bufs[i])) {
                 std::fprintf(stderr, "[FAIL] cycle %d chunk %d free failed\n", cycle, i);
                 return 1;

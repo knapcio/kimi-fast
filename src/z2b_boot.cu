@@ -307,7 +307,7 @@ bool layer_relocs(const GroupCtx& g, uint32_t l, const std::vector<ConvTensor>& 
 // One group. Returns 1 when committed, 0 when the group keeps its MXFP8 weights (nothing visible
 // changed), -1 when boot must abort (registry insertion or pointer check failed after the commit started).
 int run_group(const GroupCtx& g, uint32_t l0, uint32_t l1, size_t c0, size_t c1, uint64_t carveout_budget,
-              Z2bBootState& st) {
+              Z2bBootState& st, bool* out_carveout_fell_back) {
     auto& cands = *g.cands;
     uint64_t blob_end = 0ull;
     for (size_t i = c0; i < c1; i++) {
@@ -334,6 +334,7 @@ int run_group(const GroupCtx& g, uint32_t l0, uint32_t l1, size_t c0, size_t c1,
                      (*g.layers)[l0].layer_idx, (*g.layers)[l1 - 1u].layer_idx, (unsigned long long)blob_end);
         return 0;
     }
+    if (try_carveout && !dev.is_carveout() && out_carveout_fell_back) *out_carveout_fell_back = true;
     for (size_t i = c0; i < c1; i++) {
         cands[i].host = cands[i].measured ? host + cands[i].off : nullptr;
         cands[i].blob = cands[i].measured ? dev.p() + cands[i].off : nullptr;
@@ -485,8 +486,9 @@ bool compress_layers(std::vector<LoadedLayer>& layers, uint32_t num_layers, Pack
     Staging staging;
     const GroupCtx g{&layers, &spans, &cands, &staging, scratch, flags.d, nt, stream, &unsafe};
     size_t c0 = 0u;
+    bool dense_carveout_active = true;
     for (uint32_t l0 = 0u; l0 < nl;) {
-        const uint64_t rem_total  = gb10_carveout_remaining_bytes();
+        const uint64_t rem_total  = dense_carveout_active ? gb10_carveout_remaining_bytes() : 0ull;
         const uint64_t rem_layers =
             (rem_total > kLmHeadCarveoutReserve) ? (rem_total - kLmHeadCarveoutReserve) : 0ull;
         uint64_t first_layer_bytes = 0ull;
@@ -516,7 +518,9 @@ bool compress_layers(std::vector<LoadedLayer>& layers, uint32_t num_layers, Pack
             l1++;
             if (!pack_carveout && bytes >= kGroupBlobBytes) break;
         }
-        const int r = run_group(g, l0, l1, c0, c1, carveout_budget, st);
+        bool fell_back = false;
+        const int r = run_group(g, l0, l1, c0, c1, carveout_budget, st, &fell_back);
+        if (fell_back) dense_carveout_active = false;
         if (r < 0) return false;
         if (r == 0) {
             for (size_t i = c0; i < c1; i++) st.kept_raw++;
@@ -706,8 +710,15 @@ bool z2b_compress_lm_head(PackV6OwnedHandle* pack, const uint8_t* w_lm, const ui
 void z2b_release(Z2bBootState& state) {
     z2b_unregister_all(&state);
     if (!state.dev_arenas.empty()) cudaDeviceSynchronize();  // queued decode GEMVs may still read the blobs
-    for (auto& a : state.dev_arenas) gb10_carveout_free(a);
-    state.dev_arenas.clear();
+    std::vector<Gb10CarveoutBuf> retained;
+    for (auto& a : state.dev_arenas) {
+        if (!gb10_carveout_free(a)) {
+            std::fprintf(stderr, "[z2b] WARNING: failed to release device arena (%llu B, carveout=%d)\n",
+                         (unsigned long long)a.alloc_bytes, int(a.is_carveout));
+            retained.push_back(a);
+        }
+    }
+    state.dev_arenas = std::move(retained);
     for (auto& a : state.arenas) a.free();
     state.arenas.clear();
 }

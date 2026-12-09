@@ -673,12 +673,13 @@ static cudaError_t ar_launch(
     uint32_t grid_m = (explicit_m > 0u)
         ? ((explicit_m > AR_PREFILL_CTAS) ? AR_PREFILL_CTAS : explicit_m)
         : KIMI_MAX_DECODE_M;
-    return launch_pdl(dim3(grid_m), dim3(AR_THREADS), 0u, stream, kimi_attn_res_norm_kernel,
-                      ptrs.cands[0], ptrs.cands[1], ptrs.cands[2],
-                      ptrs.cands[3], ptrs.cands[4], ptrs.cands[5],
-                      ptrs.cands[6], ptrs.cands[7], ptrs.cands[8],
-                      ptrs.num_cands, res_norm, res_proj, out_norm,
-                      out_bf16, out_fp8, out_fp8_scales, d_state, explicit_m);
+    return launch_pdl_if(rows <= KIMI_MAX_DECODE_M, dim3(grid_m), dim3(AR_THREADS), 0u, stream,
+                         kimi_attn_res_norm_kernel,
+                         ptrs.cands[0], ptrs.cands[1], ptrs.cands[2],
+                         ptrs.cands[3], ptrs.cands[4], ptrs.cands[5],
+                         ptrs.cands[6], ptrs.cands[7], ptrs.cands[8],
+                         ptrs.num_cands, res_norm, res_proj, out_norm,
+                         out_bf16, out_fp8, out_fp8_scales, d_state, explicit_m);
 }
 
 cudaError_t launch_attn_res_norm(
@@ -959,11 +960,12 @@ void launch_router_bf16_topk16(
 {
     uint32_t grid_m = (explicit_m > 0u) ? explicit_m : KIMI_MAX_DECODE_M;
     uint32_t grid_e = (num_experts_local + 3u) / 4u;
+    const bool use_pdl = (grid_m <= KIMI_MAX_DECODE_M);
     // Always use deterministic SK=1 GEMV for full-expert router (zero atomicAdd!)
-    (void)launch_pdl(dim3(grid_e), dim3(128u), 0u, stream, kimi_router_gemv_kernel,
-                     x, w_router, d_logits_scratch, d_state, explicit_m, num_experts_local);
-    (void)launch_pdl(dim3(grid_m), dim3(256u), 0u, stream, kimi_router_topk16_redux_kernel,
-                     d_logits_scratch, bias, out_ids, out_gates, d_state, explicit_m, num_experts_local);
+    (void)launch_pdl_if(use_pdl, dim3(grid_e), dim3(128u), 0u, stream, kimi_router_gemv_kernel,
+                        x, w_router, d_logits_scratch, d_state, explicit_m, num_experts_local);
+    (void)launch_pdl_if(use_pdl, dim3(grid_m), dim3(256u), 0u, stream, kimi_router_topk16_redux_kernel,
+                        d_logits_scratch, bias, out_ids, out_gates, d_state, explicit_m, num_experts_local);
 }
 
 // Local Top-16 extraction for TP6-sharded router (150 or 148 local experts -> 16 RouterCand!)

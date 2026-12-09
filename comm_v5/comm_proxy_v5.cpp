@@ -451,7 +451,7 @@ bool has_any_submitted_host(const CommV5DevMem& dev, int cuda_dev, bool& out_sub
     return true;
 }
 
-void init_control_state(CommV5DevMem& dev, uint64_t epoch, uint64_t initial_seq, int cuda_dev) {
+bool init_control_state(CommV5DevMem& dev, uint64_t epoch, uint64_t initial_seq, int cuda_dev) {
     std::memset(dev.ctl, 0, sizeof(CommV5CtlBlock));
     dev.ctl->epoch       = epoch;
     dev.ctl->initial_seq = initial_seq;
@@ -476,10 +476,12 @@ void init_control_state(CommV5DevMem& dev, uint64_t epoch, uint64_t initial_seq,
         dev.flags[i].layout_tag = 0ull;
         dev.flags[i].seq        = initial_seq;
     }
-    if (!init_gpu_ctl_state(dev, cuda_dev, initial_seq)) {
+    const bool ok = init_gpu_ctl_state(dev, cuda_dev, initial_seq);
+    if (!ok) {
         record_first_err(dev.ctl, COMM_V5_ERR_CUDA);
     }
     aarch64_dmb_osh();
+    return ok;
 }
 
 // ============================================================================
@@ -1497,7 +1499,6 @@ struct CommV5Handle {
                 if (!read_work_tail_host(dev, cuda_dev, tail)) {
                     std::fprintf(stderr, "[comm_v5] WARNING: failed to read gpu_ctl->work_tail during teardown\n");
                     record_err(COMM_V5_ERR_CUDA);
-                    gpu_quiesced = false;
                 } else {
                     const auto dl = std::chrono::steady_clock::now() + std::chrono::milliseconds(500);
                     bool all_caught_up = false;
@@ -1598,6 +1599,162 @@ struct CommV5Handle {
     }
 };
 
+bool init_ibv_rails(CommV5Handle* h, const char* const devs[COMM_V5_RAILS], uint32_t active_rails,
+                    uint32_t rank, uint32_t world, int gid_idx, QpExchangeMsgV5& my_msg) {
+    const uint64_t cq_calc = uint64_t(h->max_send_wr) * uint64_t(COMM_V5_MAX_RANKS) * 2ull;
+    const int cq_depth = static_cast<int>(std::min<uint64_t>(std::max<uint64_t>(256ull, cq_calc), 65536ull));
+    for (uint32_t r = 0; r < active_rails; r++) {
+        auto* rc = new RailCtx();
+        h->rails[r] = rc;
+        rc->gid_idx = gid_idx;
+        rc->ctx     = open_hca_by_name(devs[r]);
+        if (!rc->ctx) {
+            std::fprintf(stderr, "[comm_v5] Failed to open HCA %s\n", devs[r]);
+            return false;
+        }
+        rc->raw_pd = ibv_alloc_pd(rc->ctx);
+        rc->pd     = rc->raw_pd;
+        if (!rc->raw_pd) {
+            std::fprintf(stderr, "[comm_v5] Failed pd on %s\n", devs[r]);
+            return false;
+        }
+        // Standard CPU-side libibverbs thread domain eliminates single-threaded QP/CQ spinlocks
+        ibv_td_init_attr td_attr{};
+        rc->td = ibv_alloc_td(rc->ctx, &td_attr);
+        if (rc->td) {
+            ibv_parent_domain_init_attr pd_attr{};
+            pd_attr.pd        = rc->raw_pd;
+            pd_attr.td        = rc->td;
+            pd_attr.comp_mask = 0;
+            ibv_pd* ppd = ibv_alloc_parent_domain(rc->ctx, &pd_attr);
+            if (ppd) {
+                rc->pd = ppd;
+            } else {
+                ibv_dealloc_td(rc->td);
+                rc->td = nullptr;
+            }
+        }
+#ifdef IBV_CQ_INIT_ATTR_MASK_PD
+        if (rc->td) {
+            ibv_cq_init_attr_ex cq_ex{};
+            cq_ex.cqe           = static_cast<uint32_t>(cq_depth);
+            cq_ex.comp_mask     = IBV_CQ_INIT_ATTR_MASK_PD;
+            cq_ex.parent_domain = rc->pd;
+            ibv_cq_ex* cqx      = ibv_create_cq_ex(rc->ctx, &cq_ex);
+            if (cqx) rc->cq = ibv_cq_ex_to_cq(cqx);
+        }
+#endif
+        if (!rc->cq) {
+            rc->cq = ibv_create_cq(rc->ctx, cq_depth, nullptr, nullptr, 0);
+        }
+        if (!rc->cq) {
+            std::fprintf(stderr, "[comm_v5] Failed cq on %s\n", devs[r]);
+            return false;
+        }
+        rc->mr = ibv_reg_mr(rc->raw_pd, h->region.ptr, h->region.alloc_bytes,
+                            IBV_ACCESS_LOCAL_WRITE | IBV_ACCESS_REMOTE_WRITE | IBV_ACCESS_REMOTE_READ);
+        if (!rc->mr || ibv_query_gid(rc->ctx, 1, gid_idx, &rc->local_gid) != 0) {
+            std::fprintf(stderr, "[comm_v5] Failed mr/gid on %s (gid=%d)\n", devs[r], gid_idx);
+            return false;
+        }
+        my_msg.rkey[r] = rc->mr->rkey;
+        my_msg.addr[r] = reinterpret_cast<uint64_t>(h->region.ptr);
+        std::memcpy(my_msg.gid[r], rc->local_gid.raw, 16);
+
+        for (uint32_t p = 0; p < world; p++) {
+            if (p == rank) continue;
+            ibv_qp_init_attr qia{};
+            qia.send_cq             = rc->cq;
+            qia.recv_cq             = rc->cq;
+            qia.qp_type             = IBV_QPT_RC;
+            qia.cap.max_send_wr     = h->max_send_wr;
+            qia.cap.max_recv_wr     = 16;
+            qia.cap.max_send_sge    = 2;
+            qia.cap.max_recv_sge    = 2;
+            qia.cap.max_inline_data = h->max_inline_data;
+            rc->qps[p] = ibv_create_qp(rc->pd, &qia);
+            if (!rc->qps[p] && h->max_inline_data > 512u) {
+                qia.cap.max_inline_data = 512u;
+                rc->qps[p] = ibv_create_qp(rc->pd, &qia);
+                if (rc->qps[p]) h->max_inline_data = 512u;
+            }
+            if (!rc->qps[p] && h->max_inline_data > 64u) {
+                qia.cap.max_inline_data = 64u;
+                rc->qps[p] = ibv_create_qp(rc->pd, &qia);
+                if (rc->qps[p]) h->max_inline_data = 64u;
+            }
+            if (!rc->qps[p]) {
+                std::fprintf(stderr, "[comm_v5] Failed ibv_create_qp(rail=%u, peer=%u, sq=%u)\n",
+                             r, p, h->max_send_wr);
+                return false;
+            }
+            my_msg.qpn[r][p] = rc->qps[p]->qp_num;
+        }
+    }
+    return true;
+}
+
+bool connect_peer_qps(CommV5Handle* h, const std::vector<QpExchangeMsgV5>& all_msgs,
+                      uint32_t active_rails, uint32_t rank, uint32_t world, int gid_idx, uint64_t epoch) {
+    for (uint32_t r = 0; r < active_rails; r++) {
+        RailCtx* rc = h->rails[r];
+        for (uint32_t p = 0; p < world; p++) {
+            if (p == rank) continue;
+            ibv_gid pgid{};
+            std::memcpy(pgid.raw, all_msgs[p].gid[r], 16);
+            if (!transition_qp_init_rtr_rts(rc->qps[p], 1, gid_idx, all_msgs[p].qpn[r][rank], pgid)) {
+                return false;
+            }
+            rc->remote_rkey[p]             = all_msgs[p].rkey[r];
+            rc->remote_addr[p]             = all_msgs[p].addr[r];
+            rc->remote_decode_recv_off[p]  = all_msgs[p].decode_recv_off;
+            rc->remote_prefill_recv_off[p] = all_msgs[p].prefill_recv_off;
+            rc->remote_flags_off[p]        = all_msgs[p].flags_off;
+            rc->tmpl[p].init(rc->mr->lkey, rc->remote_rkey[p], rc->remote_addr[p], epoch);
+        }
+    }
+    return true;
+}
+
+bool complete_ready_go_handshake(CommV5Handle* h, uint32_t rank, uint32_t world, bool qp_ok,
+                                 int& srv_fd, std::vector<int>& peer_fds,
+                                 std::chrono::steady_clock::time_point boot_dl) {
+    uint8_t ready_b = qp_ok ? 0x5Au : 0x00u;
+    if (rank == 0) {
+        bool all_ok = qp_ok;
+        for (uint32_t p = 1; p < world; p++) {
+            uint8_t b = 0;
+            if (!tcp_recv_all(peer_fds[p], &b, 1, boot_dl) || b != 0x5Au) all_ok = false;
+        }
+        uint8_t go = all_ok ? 0xA5u : 0x00u;
+        for (uint32_t p = 1; p < world; p++) {
+            if (!tcp_send_all(peer_fds[p], &go, 1, boot_dl)) {
+                // Never keep sending GO after a broken-mesh send failure!
+                all_ok = false;
+                go     = 0x00u;
+                break;
+            }
+        }
+        ::close(srv_fd);
+        srv_fd = -1;
+        if (!all_ok) return false;
+        h->ctrl_fds.reserve(world - 1u);
+        for (uint32_t p = 1; p < world; p++) {
+            h->ctrl_fds.push_back(peer_fds[p]);
+            peer_fds[p] = -1;
+        }
+        return true;
+    }
+    uint8_t go = 0;
+    const bool ok = tcp_send_all(peer_fds[0], &ready_b, 1, boot_dl) &&
+                    tcp_recv_all(peer_fds[0], &go, 1, boot_dl) && (go == 0xA5u);
+    if (!ok) return false;
+    h->ctrl_fds.reserve(1u);
+    h->ctrl_fds.push_back(peer_fds[0]);
+    peer_fds[0] = -1;
+    return true;
+}
+
 // ============================================================================
 // 7. Public C ABI Implementation (Exception-Safe)
 // ============================================================================
@@ -1666,105 +1823,10 @@ CommV5Status kimi_comm_v5_init(const CommV5Config* cfg, CommV5Handle** out_handl
         my_msg.single_rail_thresh = single_thresh;
         my_msg.prefill_slots      = COMM_V5_PREFILL_SLOTS;
 
-        const uint64_t cq_calc = uint64_t(h->max_send_wr) * uint64_t(COMM_V5_MAX_RANKS) * 2ull;
-        const int cq_depth = static_cast<int>(std::min<uint64_t>(std::max<uint64_t>(256ull, cq_calc), 65536ull));
-        for (uint32_t r = 0; r < active_rails; r++) {
-            auto* rc = new RailCtx();
-            h->rails[r] = rc;
-            rc->gid_idx = gid_idx;
-            rc->ctx     = open_hca_by_name(devs[r]);
-            if (!rc->ctx) {
-                std::fprintf(stderr, "[comm_v5] Failed to open HCA %s\n", devs[r]);
-                h->teardown();
-                delete h;
-                return COMM_V5_ERR_IBV_INIT;
-            }
-            rc->raw_pd = ibv_alloc_pd(rc->ctx);
-            rc->pd     = rc->raw_pd;
-            if (!rc->raw_pd) {
-                std::fprintf(stderr, "[comm_v5] Failed pd on %s\n", devs[r]);
-                h->teardown();
-                delete h;
-                return COMM_V5_ERR_IBV_INIT;
-            }
-            // Standard CPU-side libibverbs thread domain eliminates single-threaded QP/CQ spinlocks
-            ibv_td_init_attr td_attr{};
-            rc->td = ibv_alloc_td(rc->ctx, &td_attr);
-            if (rc->td) {
-                ibv_parent_domain_init_attr pd_attr{};
-                pd_attr.pd        = rc->raw_pd;
-                pd_attr.td        = rc->td;
-                pd_attr.comp_mask = 0;
-                ibv_pd* ppd = ibv_alloc_parent_domain(rc->ctx, &pd_attr);
-                if (ppd) {
-                    rc->pd = ppd;
-                } else {
-                    ibv_dealloc_td(rc->td);
-                    rc->td = nullptr;
-                }
-            }
-#ifdef IBV_CQ_INIT_ATTR_MASK_PD
-            if (rc->td) {
-                ibv_cq_init_attr_ex cq_ex{};
-                cq_ex.cqe           = static_cast<uint32_t>(cq_depth);
-                cq_ex.comp_mask     = IBV_CQ_INIT_ATTR_MASK_PD;
-                cq_ex.parent_domain = rc->pd;
-                ibv_cq_ex* cqx      = ibv_create_cq_ex(rc->ctx, &cq_ex);
-                if (cqx) rc->cq = ibv_cq_ex_to_cq(cqx);
-            }
-#endif
-            if (!rc->cq) {
-                rc->cq = ibv_create_cq(rc->ctx, cq_depth, nullptr, nullptr, 0);
-            }
-            if (!rc->cq) {
-                std::fprintf(stderr, "[comm_v5] Failed cq on %s\n", devs[r]);
-                h->teardown();
-                delete h;
-                return COMM_V5_ERR_IBV_INIT;
-            }
-            rc->mr = ibv_reg_mr(rc->raw_pd, h->region.ptr, h->region.alloc_bytes,
-                                IBV_ACCESS_LOCAL_WRITE | IBV_ACCESS_REMOTE_WRITE | IBV_ACCESS_REMOTE_READ);
-            if (!rc->mr || ibv_query_gid(rc->ctx, 1, gid_idx, &rc->local_gid) != 0) {
-                std::fprintf(stderr, "[comm_v5] Failed mr/gid on %s (gid=%d)\n", devs[r], gid_idx);
-                h->teardown();
-                delete h;
-                return COMM_V5_ERR_IBV_INIT;
-            }
-            my_msg.rkey[r] = rc->mr->rkey;
-            my_msg.addr[r] = reinterpret_cast<uint64_t>(h->region.ptr);
-            std::memcpy(my_msg.gid[r], rc->local_gid.raw, 16);
-
-            for (uint32_t p = 0; p < world; p++) {
-                if (p == rank) continue;
-                ibv_qp_init_attr qia{};
-                qia.send_cq             = rc->cq;
-                qia.recv_cq             = rc->cq;
-                qia.qp_type             = IBV_QPT_RC;
-                qia.cap.max_send_wr     = h->max_send_wr;
-                qia.cap.max_recv_wr     = 16;
-                qia.cap.max_send_sge    = 2;
-                qia.cap.max_recv_sge    = 2;
-                qia.cap.max_inline_data = h->max_inline_data;
-                rc->qps[p] = ibv_create_qp(rc->pd, &qia);
-                if (!rc->qps[p] && h->max_inline_data > 512u) {
-                    qia.cap.max_inline_data = 512u;
-                    rc->qps[p] = ibv_create_qp(rc->pd, &qia);
-                    if (rc->qps[p]) h->max_inline_data = 512u;
-                }
-                if (!rc->qps[p] && h->max_inline_data > 64u) {
-                    qia.cap.max_inline_data = 64u;
-                    rc->qps[p] = ibv_create_qp(rc->pd, &qia);
-                    if (rc->qps[p]) h->max_inline_data = 64u;
-                }
-                if (!rc->qps[p]) {
-                    std::fprintf(stderr, "[comm_v5] Failed ibv_create_qp(rail=%u, peer=%u, sq=%u)\n",
-                                 r, p, h->max_send_wr);
-                    h->teardown();
-                    delete h;
-                    return COMM_V5_ERR_IBV_INIT;
-                }
-                my_msg.qpn[r][p] = rc->qps[p]->qp_num;
-            }
+        if (!init_ibv_rails(h, devs, active_rails, rank, world, gid_idx, my_msg)) {
+            h->teardown();
+            delete h;
+            return COMM_V5_ERR_IBV_INIT;
         }
 
         CommV5GpuCtl* gctl = nullptr;
@@ -1954,68 +2016,12 @@ CommV5Status kimi_comm_v5_init(const CommV5Config* cfg, CommV5Handle** out_handl
             h->dev = h->layout.bind(static_cast<uint8_t*>(h->region.ptr), rank, world, epoch,
                                     single_thresh, timeout_ns, active_rails, is_loopback, h->cuda_dev);
             h->dev.gpu_ctl = gctl;
-            init_control_state(h->dev, epoch, cfg->initial_seq, h->cuda_dev);
-
-            bool qp_ok = true;
-            for (uint32_t r = 0; r < active_rails && qp_ok; r++) {
-                RailCtx* rc = h->rails[r];
-                for (uint32_t p = 0; p < world; p++) {
-                    if (p == rank) continue;
-                    ibv_gid pgid{};
-                    std::memcpy(pgid.raw, all_msgs[p].gid[r], 16);
-                    if (!transition_qp_init_rtr_rts(rc->qps[p], 1, gid_idx, all_msgs[p].qpn[r][rank], pgid)) {
-                        qp_ok = false;
-                        break;
-                    }
-                    rc->remote_rkey[p]             = all_msgs[p].rkey[r];
-                    rc->remote_addr[p]             = all_msgs[p].addr[r];
-                    rc->remote_decode_recv_off[p]  = all_msgs[p].decode_recv_off;
-                    rc->remote_prefill_recv_off[p] = all_msgs[p].prefill_recv_off;
-                    rc->remote_flags_off[p]        = all_msgs[p].flags_off;
-                    rc->tmpl[p].init(rc->mr->lkey, rc->remote_rkey[p], rc->remote_addr[p], epoch);
-                }
-            }
-
-            uint8_t ready_b = qp_ok ? 0x5Au : 0x00u;
-            if (rank == 0) {
-                bool all_ok = qp_ok;
-                for (uint32_t p = 1; p < world; p++) {
-                    uint8_t b = 0;
-                    if (!tcp_recv_all(bguard.peer_fds[p], &b, 1, boot_dl) || b != 0x5Au) all_ok = false;
-                }
-                uint8_t go = all_ok ? 0xA5u : 0x00u;
-                for (uint32_t p = 1; p < world; p++) {
-                    if (!tcp_send_all(bguard.peer_fds[p], &go, 1, boot_dl)) {
-                        // Never keep sending GO after a broken-mesh send failure!
-                        all_ok = false;
-                        go     = 0x00u;
-                        break;
-                    }
-                }
-                ::close(bguard.srv_fd);
-                bguard.srv_fd = -1;
-                if (!all_ok) {
-                    h->teardown();
-                    delete h;
-                    return COMM_V5_ERR_IBV_INIT;
-                }
-                h->ctrl_fds.reserve(world - 1u);
-                for (uint32_t p = 1; p < world; p++) {
-                    h->ctrl_fds.push_back(bguard.peer_fds[p]);
-                    bguard.peer_fds[p] = -1;
-                }
-            } else {
-                uint8_t go = 0;
-                bool ok = tcp_send_all(bguard.peer_fds[0], &ready_b, 1, boot_dl) &&
-                          tcp_recv_all(bguard.peer_fds[0], &go, 1, boot_dl) && (go == 0xA5u);
-                if (!ok) {
-                    h->teardown();
-                    delete h;
-                    return COMM_V5_ERR_IBV_INIT;
-                }
-                h->ctrl_fds.reserve(1u);
-                h->ctrl_fds.push_back(bguard.peer_fds[0]);
-                bguard.peer_fds[0] = -1;
+            const bool ctrl_ok = init_control_state(h->dev, epoch, cfg->initial_seq, h->cuda_dev);
+            const bool qp_ok   = ctrl_ok && connect_peer_qps(h, all_msgs, active_rails, rank, world, gid_idx, epoch);
+            if (!complete_ready_go_handshake(h, rank, world, qp_ok, bguard.srv_fd, bguard.peer_fds, boot_dl)) {
+                h->teardown();
+                delete h;
+                return ctrl_ok ? COMM_V5_ERR_IBV_INIT : COMM_V5_ERR_CUDA;
             }
         }
 
@@ -2023,7 +2029,11 @@ CommV5Status kimi_comm_v5_init(const CommV5Config* cfg, CommV5Handle** out_handl
             h->dev = h->layout.bind(static_cast<uint8_t*>(h->region.ptr), rank, world, epoch,
                                     single_thresh, timeout_ns, active_rails, is_loopback, h->cuda_dev);
             h->dev.gpu_ctl = gctl;
-            init_control_state(h->dev, epoch, cfg->initial_seq, h->cuda_dev);
+            if (!init_control_state(h->dev, epoch, cfg->initial_seq, h->cuda_dev)) {
+                h->teardown();
+                delete h;
+                return COMM_V5_ERR_CUDA;
+            }
         }
 
         h->running.store(true, std::memory_order_release);
@@ -2075,6 +2085,11 @@ CommV5Status kimi_comm_v5_set_initial_seq(CommV5Handle* handle, uint64_t start_s
     if (submitted) {
         return COMM_V5_ERR_INVALID_ARG;
     }
+    // Update HBM baselines BEFORE mutating host ctl/flags; fault closed if HBM copy fails.
+    if (!init_gpu_ctl_state(handle->dev, handle->cuda_dev, start_seq)) {
+        handle->record_err(COMM_V5_ERR_CUDA);
+        return COMM_V5_ERR_CUDA;
+    }
     // Update seq baselines in place WITHOUT clearing ring[].tag (proxies stay safely idle!)
     handle->dev.ctl->initial_seq = start_seq;
     for (uint32_t s = 0; s < COMM_V5_DECODE_SLOTS; s++) {
@@ -2094,9 +2109,6 @@ CommV5Status kimi_comm_v5_set_initial_seq(CommV5Handle* handle, uint64_t start_s
         handle->dev.flags[i].epoch      = 0ull;
         handle->dev.flags[i].layout_tag = 0ull;
         handle->dev.flags[i].seq        = start_seq;
-    }
-    if (!init_gpu_ctl_state(handle->dev, handle->cuda_dev, start_seq)) {
-        return COMM_V5_ERR_CUDA;
     }
     aarch64_dmb_osh();
     return COMM_V5_OK;
@@ -2499,7 +2511,6 @@ struct CommV5SimMesh {
                     if (devs[r].ctl && !read_work_tail_host(devs[r], cuda_dev, tails[r])) {
                         std::fprintf(stderr, "[comm_v5 sim] WARNING: failed to read gpu_ctl->work_tail for rank %u\n", r);
                         tails_ok = false;
-                        gpu_quiesced = false;
                         break;
                     }
                 }

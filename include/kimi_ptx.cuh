@@ -105,6 +105,20 @@ inline cudaError_t launch_pdl(
     return cudaLaunchKernelEx(&cfg, kernel, std::forward<ActTypes>(args)...);
 }
 
+// Launch with PDL only when enabled (graphed small-M decode M <= 16); wide/prefill launches use
+// plain <<<>>> so eager wide batches (B=17..64) and prefill avoid PDL serialization / launch overhead.
+template <typename... ExpTypes, typename... ActTypes>
+inline cudaError_t launch_pdl_if(
+    bool enable_pdl, dim3 grid, dim3 block, size_t smem, cudaStream_t stream,
+    void (*kernel)(ExpTypes...), ActTypes&&... args)
+{
+    if (enable_pdl) {
+        return launch_pdl(grid, block, smem, stream, kernel, std::forward<ActTypes>(args)...);
+    }
+    kernel<<<grid, block, smem, stream>>>(std::forward<ActTypes>(args)...);
+    return cudaPeekAtLastError();
+}
+
 __device__ __forceinline__ void fence_sys() {
     asm volatile("fence.acq_rel.sys;" ::: "memory");
 }

@@ -306,16 +306,16 @@ void launch_situ_quant(const __nv_bfloat16* gate, const __nv_bfloat16* up,
                        const KimiStepState* d_state, uint32_t explicit_m, cudaStream_t stream) {
     uint32_t gm = (explicit_m > 0u) ? explicit_m : KIMI_MAX_DECODE_M;
     dim3 g(((width >> 5u) + 7u) / 8u, gm);
-    (void)launch_pdl(g, dim3(256u), 0u, stream, kimi_situ_quant_kernel,
-                     gate, up, out_q, out_s, width, d_state, explicit_m);
+    (void)launch_pdl_if(gm <= KIMI_MAX_DECODE_M, g, dim3(256u), 0u, stream, kimi_situ_quant_kernel,
+                        gate, up, out_q, out_s, width, d_state, explicit_m);
 }
 
 void launch_routed_norm_quant(const float* x_in, const __nv_bfloat16* norm_w,
                               uint8_t* out_q, uint8_t* out_s,
                               const KimiStepState* d_state, uint32_t explicit_m, cudaStream_t stream) {
     uint32_t gm = (explicit_m > 0u) ? explicit_m : KIMI_MAX_DECODE_M;
-    (void)launch_pdl(dim3(gm), dim3(256u), 0u, stream, kimi_routed_norm_quant_kernel,
-                     x_in, norm_w, out_q, out_s, d_state, explicit_m);
+    (void)launch_pdl_if(gm <= KIMI_MAX_DECODE_M, dim3(gm), dim3(256u), 0u, stream, kimi_routed_norm_quant_kernel,
+                        x_in, norm_w, out_q, out_s, d_state, explicit_m);
 }
 
 void launch_dspark_markov_shortlist(const uint32_t* shortlist_ids, const float* shortlist_base,
@@ -331,8 +331,9 @@ void launch_vocab_local_argmax(const __nv_bfloat16* logits, uint32_t vocab_offse
                                const KimiStepState* d_state, uint32_t explicit_m, cudaStream_t stream) {
     uint32_t gm = (explicit_m > 0u) ? explicit_m : KIMI_MAX_DECODE_M;
     // The callers ignore the result, so latch a failed launch for the step-boundary check.
-    latch_launch_error(launch_pdl(dim3(gm), dim3(256u), 0u, stream, kimi_vocab_local_argmax_kernel,
-                                  logits, vocab_offset, local_vocab, out_val, out_id, d_state, explicit_m));
+    latch_launch_error(launch_pdl_if(gm <= KIMI_MAX_DECODE_M, dim3(gm), dim3(256u), 0u, stream,
+                                     kimi_vocab_local_argmax_kernel,
+                                     logits, vocab_offset, local_vocab, out_val, out_id, d_state, explicit_m));
 }
 
 // 4c. Exact Opt-In Per-Rank Top-K (up to 20) + Exact FP64 Local Logsumexp Shard Extraction
@@ -512,8 +513,8 @@ void launch_add_residual_bf16(__nv_bfloat16* dst_prefix, const __nv_bfloat16* de
                               const KimiStepState* d_state, uint32_t explicit_m, cudaStream_t stream) {
     uint32_t gm = (explicit_m > 0u) ? explicit_m : KIMI_MAX_DECODE_M;
     dim3 g((width + 255u) / 256u, gm);
-    (void)launch_pdl(g, dim3(256u), 0u, stream, kimi_add_residual_bf16_kernel,
-                     dst_prefix, delta_a, delta_b_f32, width, d_state, explicit_m);
+    (void)launch_pdl_if(gm <= KIMI_MAX_DECODE_M, g, dim3(256u), 0u, stream, kimi_add_residual_bf16_kernel,
+                        dst_prefix, delta_a, delta_b_f32, width, d_state, explicit_m);
 }
 
 void launch_kda_commit_leaf(const float* kda_tree_states, float* kda_committed_state,
@@ -742,16 +743,17 @@ void launch_pack_moe_shared_f32(const float* moe_accum_f32, const float* shared_
                                 uint32_t explicit_m, cudaStream_t stream) {
     uint32_t gm = (explicit_m > 0u) ? explicit_m : KIMI_MAX_DECODE_M;
     dim3 g((KIMI_MOE_SHARED_COLS + 255u) / 256u, gm);
-    (void)launch_pdl(g, dim3(256u), 0u, stream, kimi_pack_moe_shared_f32_kernel,
-                     moe_accum_f32, shared_f32, packed_out_f32, d_state, explicit_m);
+    (void)launch_pdl_if(gm <= KIMI_MAX_DECODE_M, g, dim3(256u), 0u, stream, kimi_pack_moe_shared_f32_kernel,
+                        moe_accum_f32, shared_f32, packed_out_f32, d_state, explicit_m);
 }
 
 void launch_routed_norm_quant_packed_f32(const float* packed_full_f32, const __nv_bfloat16* norm_w,
                                          uint8_t* out_q, uint8_t* out_s,
                                          const KimiStepState* d_state, uint32_t explicit_m, cudaStream_t stream) {
     uint32_t gm = (explicit_m > 0u) ? explicit_m : KIMI_MAX_DECODE_M;
-    (void)launch_pdl(dim3(gm), dim3(256u), 0u, stream, kimi_routed_norm_quant_packed_f32_kernel,
-                     packed_full_f32, norm_w, out_q, out_s, d_state, explicit_m);
+    (void)launch_pdl_if(gm <= KIMI_MAX_DECODE_M, dim3(gm), dim3(256u), 0u, stream,
+                        kimi_routed_norm_quant_packed_f32_kernel,
+                        packed_full_f32, norm_w, out_q, out_s, d_state, explicit_m);
 }
 
 void launch_add_routed_shared_residual_f32(__nv_bfloat16* dst_prefix, const __nv_bfloat16* up_proj_out,
@@ -759,8 +761,8 @@ void launch_add_routed_shared_residual_f32(__nv_bfloat16* dst_prefix, const __nv
                                            const KimiStepState* d_state, uint32_t explicit_m, cudaStream_t stream) {
     uint32_t gm = (explicit_m > 0u) ? explicit_m : KIMI_MAX_DECODE_M;
     dim3 g((KIMI_HIDDEN + 255u) / 256u, gm);
-    (void)launch_pdl(g, dim3(256u), 0u, stream, kimi_add_routed_shared_residual_f32_kernel,
-                     dst_prefix, up_proj_out, packed_full_f32, d_state, explicit_m);
+    (void)launch_pdl_if(gm <= KIMI_MAX_DECODE_M, g, dim3(256u), 0u, stream, kimi_add_routed_shared_residual_f32_kernel,
+                        dst_prefix, up_proj_out, packed_full_f32, d_state, explicit_m);
 }
 
 // ============================================================================

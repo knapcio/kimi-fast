@@ -1462,8 +1462,8 @@ void launch_mla_dsa_decode(
         out_latent, partial_acc, partial_ml, d_state, explicit_m, tree_kv);
     if (splits > 1u) {
         dim3 mg(KIMI_HEADS_TP6, grid_m);
-        (void)launch_pdl(mg, dim3(256u), 0u, stream, kimi_mla_splitk_merge_kernel,
-                         partial_acc, partial_ml, splits, out_latent, d_state, explicit_m);
+        (void)launch_pdl_if(grid_m <= KIMI_MAX_DECODE_M, mg, dim3(256u), 0u, stream, kimi_mla_splitk_merge_kernel,
+                            partial_acc, partial_ml, splits, out_latent, d_state, explicit_m);
     }
 }
 
@@ -1473,8 +1473,8 @@ void launch_rms_norm_quant(
     uint32_t D, const KimiStepState* d_state, uint32_t explicit_m, cudaStream_t stream)
 {
     uint32_t gm = (explicit_m > 0u) ? explicit_m : KIMI_MAX_DECODE_M;
-    (void)launch_pdl(dim3(gm), dim3(256u), 0u, stream, kimi_rms_norm_quant_kernel,
-                     x_in, norm_w, out_bf16, out_q, out_s, D, d_state, explicit_m);
+    (void)launch_pdl_if(gm <= KIMI_MAX_DECODE_M, dim3(gm), dim3(256u), 0u, stream, kimi_rms_norm_quant_kernel,
+                        x_in, norm_w, out_bf16, out_q, out_s, D, d_state, explicit_m);
 }
 
 // Centered affine LayerNorm for DSA index keys (128 dim) + append into dsa_cache[pos] OR stage_dsa[row]!
@@ -1734,8 +1734,8 @@ void launch_mla_absorb_q(
         return;
     }
     dim3 g(KIMI_HEADS_TP6, gm);
-    (void)launch_pdl(g, dim3(256u), 0u, stream, kimi_mla_absorb_q_kernel,
-                     q_b_out, kv_b_w, out_q_abs, out_q_pe, d_state, explicit_m, wuk_stride_rows);
+    (void)launch_pdl_if(gm <= KIMI_MAX_DECODE_M, g, dim3(256u), 0u, stream, kimi_mla_absorb_q_kernel,
+                        q_b_out, kv_b_w, out_q_abs, out_q_pe, d_state, explicit_m, wuk_stride_rows);
 }
 
 void launch_dsa_k_norm_append(
@@ -1745,8 +1745,8 @@ void launch_dsa_k_norm_append(
     __nv_bfloat16* stage_dsa)
 {
     uint32_t gm = (explicit_m > 0u) ? explicit_m : KIMI_MAX_DECODE_M;
-    (void)launch_pdl(dim3(gm), dim3(128u), 0u, stream, kimi_dsa_k_norm_append_kernel,
-                     k_proj, k_norm_w, k_norm_b, dsa_cache, start_pos, kv_cap, d_state, explicit_m, stage_dsa);
+    (void)launch_pdl_if(gm <= KIMI_MAX_DECODE_M, dim3(gm), dim3(128u), 0u, stream, kimi_dsa_k_norm_append_kernel,
+                        k_proj, k_norm_w, k_norm_b, dsa_cache, start_pos, kv_cap, d_state, explicit_m, stage_dsa);
 }
 
 // Fast causal MLA prefill for start_pos + M <= 2048 (1 CTA/row, 8 warps = 16 heads sharing SMEM KV!)
@@ -1873,8 +1873,8 @@ void launch_mla_unabsorb_v_coalesced_state(
         return;
     }
     dim3 g(KIMI_HEADS_TP6, gm);
-    (void)launch_pdl(g, dim3(128u), 0u, stream, kimi_mla_unabsorb_v_coalesced_state_kernel,
-                     out_latent, wuv_packed, g_raw, out_bf16, out_q, out_s, d_state, explicit_m);
+    (void)launch_pdl_if(gm <= KIMI_MAX_DECODE_M, g, dim3(128u), 0u, stream, kimi_mla_unabsorb_v_coalesced_state_kernel,
+                        out_latent, wuv_packed, g_raw, out_bf16, out_q, out_s, d_state, explicit_m);
 }
 
 void launch_mla_kv_norm_append(
@@ -1884,8 +1884,8 @@ void launch_mla_kv_norm_append(
     __nv_bfloat16* tree_kv)
 {
     uint32_t gm = (explicit_m > 0u) ? explicit_m : KIMI_MAX_DECODE_M;
-    (void)launch_pdl(dim3(gm), dim3(256u), 0u, stream, kimi_mla_kv_norm_append_kernel,
-                     kv_a_out, kv_norm_w, kv_cache, start_pos, kv_cap, d_state, explicit_m, tree_kv);
+    (void)launch_pdl_if(gm <= KIMI_MAX_DECODE_M, dim3(gm), dim3(256u), 0u, stream, kimi_mla_kv_norm_append_kernel,
+                        kv_a_out, kv_norm_w, kv_cache, start_pos, kv_cap, d_state, explicit_m, tree_kv);
 }
 
 void launch_mla_commit_kv_path(
@@ -1904,8 +1904,8 @@ void launch_mla_unabsorb_v_gate_quant(
 {
     uint32_t gm = (explicit_m > 0u) ? explicit_m : KIMI_MAX_DECODE_M;
     dim3 g(KIMI_HEADS_TP6, gm);
-    (void)launch_pdl(g, dim3(128u), 0u, stream, kimi_mla_unabsorb_v_gate_quant_kernel,
-                     out_latent, kv_b_w, g_raw, out_bf16, out_q, out_s, d_state, explicit_m);
+    (void)launch_pdl_if(gm <= KIMI_MAX_DECODE_M, g, dim3(128u), 0u, stream, kimi_mla_unabsorb_v_gate_quant_kernel,
+                        out_latent, kv_b_w, g_raw, out_bf16, out_q, out_s, d_state, explicit_m);
 }
 
 // ============================================================================
@@ -2107,12 +2107,13 @@ void launch_batched_kda_step_quant(
 {
     if (num_seqs == 0u) return;
     dim3 g(KIMI_HEADS_TP6, num_seqs);
-    (void)launch_pdl(g, dim3(128u), 0u, stream, kimi_batched_kda_step_quant_kernel,
-                     d_row_in_slots, d_row_out_slots, d_seq_starts, d_seq_counts,
-                     num_seqs, layer, num_kda_layers,
-                     q_raw, k_raw, v_raw, g_raw, fb_raw, b_raw,
-                     conv_q, conv_k, conv_v, dt_bias, a_log, o_norm,
-                     kda_state_slab, kda_conv_slab, out_bf16, out_fp8, out_fp8_scales);
+    // Graphed C=2..8 decode (<= 8 seqs, B <= 16) uses PDL; wider eager batches (C=9..16) stay plain.
+    (void)launch_pdl_if(num_seqs <= 8u, g, dim3(128u), 0u, stream, kimi_batched_kda_step_quant_kernel,
+                        d_row_in_slots, d_row_out_slots, d_seq_starts, d_seq_counts,
+                        num_seqs, layer, num_kda_layers,
+                        q_raw, k_raw, v_raw, g_raw, fb_raw, b_raw,
+                        conv_q, conv_k, conv_v, dt_bias, a_log, o_norm,
+                        kda_state_slab, kda_conv_slab, out_bf16, out_fp8, out_fp8_scales);
 }
 
 // ============================================================================
