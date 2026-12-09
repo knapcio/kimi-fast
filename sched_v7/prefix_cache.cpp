@@ -8,6 +8,7 @@
 #include <cstring>
 #include <limits>
 #include <memory>
+#include <new>
 #include <tuple>
 
 namespace kimi::sched {
@@ -130,6 +131,7 @@ namespace {
 // Rebuilds the scan topology: roots by ascending id, then children in insertion order.
 void scan_rebuild_topology(PrefixTreeCache& c) {
     KdaReclaimScan& s = c.reclaim_scan;
+    s.valid = false;
     s.roots.clear();
     s.order.clear();
     s.depth.clear();
@@ -164,12 +166,21 @@ void scan_rebuild_topology(PrefixTreeCache& c) {
 // with two or more children: every request that diverges there resumes from it. `fork_parent` is a node about to
 // get one more child and counts as a fork. Only the topology (parents before children) is kept between scans;
 // the victim choice below is a total order, so it does not depend on that order.
-void scan_tree(PrefixTreeCache& c, uint64_t fork_parent) {
+bool scan_tree(PrefixTreeCache& c, uint64_t fork_parent) {
     KdaReclaimScan& s = c.reclaim_scan;
-    if (!s.valid || s.order.size() != c.nodes.size()) scan_rebuild_topology(c);
+    try {
+        if (!s.valid || s.order.size() != c.nodes.size()) scan_rebuild_topology(c);
+        const size_t n = s.order.size();
+        s.prev_ckpt_depth.resize(n);
+        s.ckpt_anc.resize(n);
+        s.next_ckpt.assign(n, 0u);
+        s.below.assign(n, 0u);
+        s.branch.assign(n, 0u);
+    } catch (const std::bad_alloc&) {
+        s.valid = false;
+        return false;
+    }
     const size_t n = s.order.size();
-    s.prev_ckpt_depth.resize(n);
-    s.ckpt_anc.resize(n);
     for (size_t i = 0u; i < n; i++) {
         const uint32_t pi = s.parent_idx[i];
         if (pi == SCHED_INVALID_SLOT) {
@@ -183,40 +194,53 @@ void scan_tree(PrefixTreeCache& c, uint64_t fork_parent) {
             s.ckpt_anc[i] = s.ckpt_anc[pi];
         }
     }
-    s.next_ckpt.assign(n, 0u);
-    s.branch.assign(n, 0u);
     for (size_t r = n; r > 0u; r--) {
         const size_t i = r - 1u;
-        const uint32_t first = (s.order[i]->kda_ckpt_slot != SCHED_INVALID_SLOT) ? s.depth[i] : s.next_ckpt[i];
+        const bool has_ckpt = (s.order[i]->kda_ckpt_slot != SCHED_INVALID_SLOT);
+        const uint32_t first = has_ckpt ? s.depth[i] : s.next_ckpt[i];
         const uint32_t pi = s.parent_idx[i];
-        if (pi != SCHED_INVALID_SLOT && first > s.next_ckpt[pi]) s.next_ckpt[pi] = first;
+        if (pi == SCHED_INVALID_SLOT) continue;
+        if (first > s.next_ckpt[pi]) s.next_ckpt[pi] = first;
+        s.below[pi] += s.below[i] + (has_ckpt ? 1u : 0u);
     }
+    s.fork_ckpt = SCHED_INVALID_SLOT;
     for (size_t i = 0u; i < n; i++) {
         const PrefixNode* u = s.order[i];
-        if (u->children.size() + (u->node_id == fork_parent ? 1u : 0u) < 2u) continue;
+        const bool forking = (u->node_id == fork_parent);
+        if (u->children.size() + (forking ? 1u : 0u) < 2u) continue;
         const uint32_t anc = (u->kda_ckpt_slot != SCHED_INVALID_SLOT) ? static_cast<uint32_t>(i) : s.ckpt_anc[i];
-        if (anc != SCHED_INVALID_SLOT) s.branch[anc] = 1u;
+        if (anc == SCHED_INVALID_SLOT) continue;
+        s.branch[anc] = 1u;
+        if (forking) s.fork_ckpt = anc;
     }
+    return true;
 }
 
-// Keeps the scan topology current for a node just added to the tree (its parent is already in it).
-void scan_add_node(PrefixTreeCache& c, PrefixNode* n) {
+// Keeps the scan topology current for a node just added to the tree (its parent is already in it). The scan is
+// invalid while it is being extended, so a failed allocation leaves it to be rebuilt by the next reclaim and does
+// not fail the publication.
+void scan_add_node(PrefixTreeCache& c, PrefixNode* n) noexcept {
     KdaReclaimScan& s = c.reclaim_scan;
     if (!s.valid) return;
+    s.valid = false;
     uint32_t pi = SCHED_INVALID_SLOT;
     if (n->parent_id != 0ull) {
         auto it = c.nodes.find(n->parent_id);
         if (it == c.nodes.end() || it->second->scan_idx >= s.order.size() ||
             s.order[it->second->scan_idx] != it->second.get()) {
-            s.valid = false;
             return;
         }
         pi = it->second->scan_idx;
     }
-    n->scan_idx = static_cast<uint32_t>(s.order.size());
-    s.order.push_back(n);
-    s.depth.push_back(pi == SCHED_INVALID_SLOT ? 1u : s.depth[pi] + 1u);
-    s.parent_idx.push_back(pi);
+    try {
+        s.order.push_back(n);
+        s.depth.push_back(pi == SCHED_INVALID_SLOT ? 1u : s.depth[pi] + 1u);
+        s.parent_idx.push_back(pi);
+    } catch (const std::bad_alloc&) {
+        return;
+    }
+    n->scan_idx = static_cast<uint32_t>(s.order.size() - 1u);
+    s.valid = true;
 }
 
 // The checkpoint's slot is owned by the prefix cache alone (no sequence root shares it) and is not `exclude_slot`.
@@ -276,18 +300,30 @@ PrefixNode* pick_interior(const SchedEngine* eng, uint64_t safe_ep, const Sequen
     return victim;
 }
 
-// Oldest unpinned checkpoint (lru_tick, ties by node id) over a fresh scan, ready slots first; `ready_only`
-// skips slots that GPU work may still read.
-PrefixNode* pick_unpinned(const SchedEngine* eng, uint64_t safe_ep, uint32_t exclude_slot, bool ready_only) {
+// Oldest unpinned checkpoint (lru_tick, ties by node id) over a fresh scan, ready slots first; `ready_only` skips
+// slots that GPU work may still read. Unless `with_deferred`, two kinds wait for tier 4: the checkpoint at the fork
+// being registered, and the last checkpoint below a pinned non-branch checkpoint whose slot is still being read
+// (detaching it would leave that checkpoint without a descendant, and a pinned one is then never reclaimable).
+PrefixNode* pick_unpinned(const SchedEngine* eng, uint64_t safe_ep, uint32_t exclude_slot, bool ready_only,
+                          bool with_deferred) {
     const KdaReclaimScan& s = eng->prefix_cache.reclaim_scan;
     PrefixNode* victim = nullptr;
     bool best_late = true;
     uint64_t best_tick = std::numeric_limits<uint64_t>::max();
     uint64_t best_nid  = std::numeric_limits<uint64_t>::max();
-    for (PrefixNode* u : s.order) {
+    for (size_t i = 0u; i < s.order.size(); i++) {
+        PrefixNode* u = s.order[i];
         if (u->pin_count != 0u || !cache_owned(eng, u, exclude_slot)) continue;
         const bool late = !slot_ready(eng, u, safe_ep);
         if (late && ready_only) continue;
+        if (!with_deferred) {
+            if (i == s.fork_ckpt) continue;
+            const uint32_t a = s.ckpt_anc[i];
+            if (a != SCHED_INVALID_SLOT && s.below[a] == 1u && s.branch[a] == 0u && s.order[a]->pin_count != 0u &&
+                cache_owned(eng, s.order[a], SCHED_INVALID_SLOT) && !slot_ready(eng, s.order[a], safe_ep)) {
+                continue;
+            }
+        }
         if (std::tie(late, u->lru_tick, u->node_id) < std::tie(best_late, best_tick, best_nid)) {
             best_late = late;
             best_tick = u->lru_tick;
@@ -325,7 +361,7 @@ bool prefix_cache_reclaim_interior_kda(
     // In lockstep_reclaim mode safe_ep == completed_epoch with no async event polling, so every rank agrees.
     eng->reclaim_all(eng->completed_epoch);
     const uint64_t safe_ep = eng->safe_reclaim_epoch(eng->completed_epoch);
-    scan_tree(eng->prefix_cache, 0ull);
+    if (!scan_tree(eng->prefix_cache, 0ull)) return false;
     PrefixNode* victim = pick_interior(eng, safe_ep, cur_seq, exclude_slot, !spare_branches);
     if (!victim) return false;
     detach_kda_ckpt(eng, victim, true);
@@ -343,16 +379,17 @@ bool prefix_cache_reclaim_one_kda(
     if (!eng || eng->prefix_cache.nodes.empty()) return false;
     eng->reclaim_all(eng->completed_epoch);
     const uint64_t safe_ep = eng->safe_reclaim_epoch(eng->completed_epoch);
-    scan_tree(eng->prefix_cache, fork_parent);
+    if (!scan_tree(eng->prefix_cache, fork_parent)) return false;
     // 1) Thin interior checkpoints except branch checkpoints (0 KV pages and 0 conversation tips lost).
     PrefixNode* victim = pick_interior(eng, safe_ep, cur_seq, exclude_slot, false);
     bool thinned = true;
-    // 2) Detach the oldest unpinned checkpoint. A caller that needs a free slot now takes only ready ones here.
-    if (!victim && (victim = pick_unpinned(eng, safe_ep, exclude_slot, need_free_slot))) thinned = false;
+    // 2) Detach the oldest unpinned checkpoint, except deferred ones (pick_unpinned). A caller that needs a free
+    //    slot now takes only ready ones here.
+    if (!victim && (victim = pick_unpinned(eng, safe_ep, exclude_slot, need_free_slot, false))) thinned = false;
     // 3) Thin any interior checkpoint, cur_seq's tail included, and branch checkpoints last.
     if (!victim) victim = pick_interior(eng, safe_ep, nullptr, exclude_slot, true);
-    // 4) A slot that frees only once the GPU is done with it.
-    if (!victim && need_free_slot && (victim = pick_unpinned(eng, safe_ep, exclude_slot, false))) thinned = false;
+    // 4) Any unpinned checkpoint, deferred ones and (for a free slot now) ones the GPU still reads included.
+    if (!victim && (victim = pick_unpinned(eng, safe_ep, exclude_slot, false, true))) thinned = false;
     if (!victim) return false;
     detach_kda_ckpt(eng, victim, thinned);
     return true;
@@ -407,25 +444,27 @@ void prefix_cache_register_completed_blocks(
 
     bool allow_kda_ckpt = (max_prefix_kda > 0u);
     if (allow_kda_ckpt && !eng->kda_pool.in_prefix_cache[kda_slot_at_block_end]) {
-        // The node the first new block hangs under: if it already has a child, this registration makes it a fork,
-        // so the reclaim below must already treat it as one.
-        uint64_t fork_parent = 0ull;
-        uint64_t parent = seq.prefix_tip_node;
-        for (uint32_t b = seq.prefix_cached_blocks; b < completed_blocks; b++) {
-            if (b >= seq.kv_pages.size() || size_t(b + 1u) * SCHED_PAGE_TOKENS > seq.tokens.size()) break;
-            const PrefixNode* next = find_exact_child(eng->prefix_cache, parent,
-                                                      seq.tokens.data() + size_t(b) * SCHED_PAGE_TOKENS,
-                                                      eng->cfg.model_precision_id);
-            if (!next) {
-                fork_parent = parent;
-                break;
+        if (count_prefix_kda() >= max_prefix_kda) {
+            // The node the first new block hangs under: if it already has a child, this registration makes it a
+            // fork, so the reclaim below must already treat it as one.
+            uint64_t fork_parent = 0ull;
+            uint64_t parent = seq.prefix_tip_node;
+            for (uint32_t b = seq.prefix_cached_blocks; b < completed_blocks; b++) {
+                if (b >= seq.kv_pages.size() || size_t(b + 1u) * SCHED_PAGE_TOKENS > seq.tokens.size()) break;
+                const PrefixNode* next = find_exact_child(eng->prefix_cache, parent,
+                                                          seq.tokens.data() + size_t(b) * SCHED_PAGE_TOKENS,
+                                                          eng->cfg.model_precision_id);
+                if (!next) {
+                    fork_parent = parent;
+                    break;
+                }
+                parent = next->node_id;
             }
-            parent = next->node_id;
-        }
-        // Each pass detaches one checkpoint (interior thinning, then the oldest unpinned checkpoint, then branch
-        // checkpoints); with none left the block is registered KV-only.
-        while (count_prefix_kda() >= max_prefix_kda) {
-            if (!prefix_cache_reclaim_one_kda(eng, &seq, kda_slot_at_block_end, fork_parent, false)) break;
+            // Each pass detaches one checkpoint (interior thinning, then the oldest unpinned checkpoint, then branch
+            // checkpoints); with none left the block is registered KV-only.
+            while (count_prefix_kda() >= max_prefix_kda) {
+                if (!prefix_cache_reclaim_one_kda(eng, &seq, kda_slot_at_block_end, fork_parent, false)) break;
+            }
         }
         if (count_prefix_kda() >= max_prefix_kda) {
             allow_kda_ckpt = false;

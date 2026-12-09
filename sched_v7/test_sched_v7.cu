@@ -23,6 +23,7 @@
 #include <cstring>
 #include <limits>
 #include <memory>
+#include <new>
 #include <tuple>
 #include <vector>
 
@@ -4496,10 +4497,152 @@ static bool test_branch_kda_ckpt_fork_on_publish() {
     return ok;
 }
 
+// Test 9f: the unpinned tier must not take the checkpoint at the fork being registered. 7 slots allow 3
+// checkpoints: the trunk's 15, and 16 and 17 of lane A (released). Lane B looked up at 15 and now registers its
+// divergent block 17 under 16. Interior thinning finds nothing (16 is the coming fork, 15 is B's tail), and 16 is
+// the oldest unpinned checkpoint; A's 17 must go instead, and lane C must resume at 16.
+static bool test_branch_kda_ckpt_fork_unpinned_tier() {
+    using namespace branch_kda;
+    std::printf("[Test 9f] Checkpoint at the fork being registered kept by the unpinned tier (7 slots, 6 ranks)...\n");
+    SchedEngine* engs[kNRanks] = {};
+    bool ok = true;
+    const std::vector<uint32_t> la = lane_tokens(0u), lb = lane_tokens(1u), lc = lane_tokens(2u);
+    const std::vector<uint32_t> trunk(la.begin(), la.begin() + 15u * SCHED_PAGE_TOKENS + 1u);
+    for (uint32_t r = 0u; r < kNRanks && ok; r++) {
+        engs[r] = make_engine(r, 7u);
+        SchedEngine* e = engs[r];
+        if (!e) { ok = false; break; }
+        const uint32_t st = prefill(e, trunk, {15u});
+        if (st == SCHED_INVALID_SEQ) { ok = false; break; }
+        release(e, st);
+        uint32_t sb = SCHED_INVALID_SEQ;
+        SchedPrefixMatch pmb{};
+        if (sched_v7_seq_create(e, lb.data(), uint32_t(lb.size()), 4u, 2ull, 1u, &sb, &pmb) != SCHED_OK ||
+            pmb.matched_blocks != 15u) {
+            ok = false;
+            break;
+        }
+        std::vector<uint32_t> a17(la.begin(), la.begin() + 17u * SCHED_PAGE_TOKENS + 1u);
+        const uint32_t sa = prefill(e, a17, {16u, 17u});
+        if (sa == SCHED_INVALID_SEQ || ckpt_depths(e, a17) != std::vector<uint32_t>{15u, 16u, 17u}) {
+            ok = false;
+            break;
+        }
+        release(e, sa);
+        std::vector<uint32_t> b17(lb.begin(), lb.begin() + 17u * SCHED_PAGE_TOKENS + 1u);
+        if (!prefill_rest(e, sb, uint32_t(b17.size()), pmb.matched_tokens, {17u}) ||
+            ckpt_depths(e, a17) != std::vector<uint32_t>{15u, 16u}) {
+            std::fprintf(stderr, "FAIL: Test 9f lane A's 17 was not the checkpoint detached (rank %u)\n", r);
+            ok = false;
+            break;
+        }
+        release(e, sb);
+        uint32_t sc = SCHED_INVALID_SEQ;
+        SchedPrefixMatch pmc{};
+        if (sched_v7_seq_create(e, lc.data(), uint32_t(lc.size()), 4u, 3ull, 1u, &sc, &pmc) != SCHED_OK) {
+            ok = false;
+            break;
+        }
+        if (pmc.matched_blocks != kTrunkBlocks) {
+            std::fprintf(stderr, "FAIL: Test 9f lane C resumed at block %u, expected %u (rank %u)\n",
+                         pmc.matched_blocks, kTrunkBlocks, r);
+            ok = false;
+        }
+        release(e, sc);
+    }
+    if (ok && !same_state(engs)) ok = false;
+    for (uint32_t r = 0u; r < kNRanks; r++) {
+        if (engs[r]) sched_v7_free(engs[r]);
+    }
+    if (ok) std::printf("  [PASS] Test 9f: A's 17 detached, fork checkpoint 16 kept; lane C at 16 on 6 ranks\n");
+    else std::fprintf(stderr, "FAIL: Test 9f\n");
+    return ok;
+}
+
+// Test 9g injects host allocation failures: the n-th operator new from now throws (0 = off). Host pass only: the
+// device pass must keep the device-side allocation functions.
+static unsigned g_fail_alloc_in = 0u;
+
+#if !defined(__CUDA_ARCH__)
+void* operator new(std::size_t n) {
+    if (g_fail_alloc_in != 0u && --g_fail_alloc_in == 0u) throw std::bad_alloc();
+    if (void* p = std::malloc(n != 0u ? n : 1u)) return p;
+    throw std::bad_alloc();
+}
+void operator delete(void* p) noexcept { std::free(p); }
+void operator delete(void* p, std::size_t) noexcept { std::free(p); }
+#endif
+
+// Test 9g: a host allocation failure while the cached reclaim scan is extended must leave the scan invalid (the next
+// reclaim rebuilds it), never valid with short arrays, and must not fail the publication. Lane B publishes block 17
+// with the k-th allocation failing, for every k until one passes; the scan arrays have no spare capacity, so
+// extending them allocates.
+static bool test_kda_scan_alloc_failure() {
+    using namespace branch_kda;
+    std::printf("[Test 9g] Cached reclaim scan survives allocation failures during publication...\n");
+    const std::vector<uint32_t> la = lane_tokens(0u), lb = lane_tokens(1u);
+    bool ok = true, absorbed = false, finished = false;
+    for (unsigned k = 1u; k < 64u && ok && !finished; k++) {
+        SchedEngine* e = make_engine(0u, 32u);
+        if (!e) return false;
+        auto& sc = e->prefix_cache.reclaim_scan;
+        auto consistent = [&]() {
+            return !sc.valid || (sc.depth.size() == sc.order.size() && sc.parent_idx.size() == sc.order.size() &&
+                                 sc.order.size() == e->prefix_cache.nodes.size());
+        };
+        uint32_t sb = SCHED_INVALID_SEQ, ks = SCHED_INVALID_SLOT, need = 0u;
+        SchedPrefixMatch pmb{};
+        const uint32_t end = 17u * SCHED_PAGE_TOKENS;
+        if (prefill(e, la, {8u, 16u}) == SCHED_INVALID_SEQ || sched_v7_prefix_cache_reclaim_kda_slots(e, 1u) != 1u ||
+            !sc.valid || sched_v7_seq_create(e, lb.data(), uint32_t(lb.size()), 4u, 2ull, 1u, &sb, &pmb) != SCHED_OK ||
+            sched_v7_c1_prepare_step(e, sb, end, 1u, 1u, &ks, &need, 0) != SCHED_OK) {
+            sched_v7_free(e);
+            return false;
+        }
+        sched_v7_reclaim_retired_slots(e, sched_v7_current_epoch(e));
+        std::vector<kimi::sched::PrefixNode*>(sc.order).swap(sc.order);
+        std::vector<uint32_t>(sc.depth).swap(sc.depth);
+        std::vector<uint32_t>(sc.parent_idx).swap(sc.parent_idx);
+        bool threw = false;
+        g_fail_alloc_in = k;
+        try {
+            if (sched_v7_c1_finalize_step(e, sb, nullptr, end - pmb.matched_tokens, 1u, 1u, ks, 0) != SCHED_OK) {
+                ok = false;
+            }
+        } catch (const std::bad_alloc&) {
+            threw = true;
+        }
+        const bool fired = (g_fail_alloc_in == 0u);
+        g_fail_alloc_in = 0u;
+        if (!consistent()) {
+            std::fprintf(stderr, "FAIL: Test 9g allocation %u left a valid scan with %zu/%zu/%zu entries, %zu nodes\n",
+                         k, sc.order.size(), sc.depth.size(), sc.parent_idx.size(),
+                         e->prefix_cache.nodes.size());
+            ok = false;
+        }
+        if (fired && !threw && !sc.valid) absorbed = true;
+        finished = !fired;
+        // The next reclaim must work from a rebuilt or intact scan.
+        sched_v7_prefix_cache_reclaim_kda_slots(e, 1u);
+        if (!sc.valid || !consistent()) {
+            std::fprintf(stderr, "FAIL: Test 9g allocation %u: the scan was not rebuilt by the next reclaim\n", k);
+            ok = false;
+        }
+        sched_v7_free(e);
+    }
+    if (ok && !absorbed) std::fprintf(stderr, "FAIL: Test 9g no failure hit the scan extension\n");
+    ok = ok && absorbed && finished;
+    if (ok) std::printf("  [PASS] Test 9g: every failing allocation left the scan consistent; failures in the scan "
+                        "extension did not fail the publication\n");
+    return ok;
+}
+
 // A random cache state for Test 9e: up to 40 nodes in chains and forks, about half with checkpoints, some slots
-// shared with a live root (refcount 2), some still read by GPU work, LRU ticks with ties, and up to three live
-// sequences pinning their paths; the first one is `cur` (pinned path and tip). The same seed builds the same state.
-static void build_random_cache(SchedEngine* e, uint64_t seed, kimi::sched::SequenceState& cur) {
+// shared with a live root (refcount 2), some still read by GPU work for 1-3 more epochs, LRU ticks with ties, and
+// up to three live sequences pinning their paths; the first one is `cur` (pinned path and tip). `fork_parent` is a
+// random node (or 0) for a registration about to fork there. The same seed builds the same state.
+static void build_random_cache(SchedEngine* e, uint64_t seed, kimi::sched::SequenceState& cur,
+                               uint64_t& fork_parent) {
     uint64_t x = seed;
     auto rnd = [&x](uint32_t n) { x = splitmix64(x); return static_cast<uint32_t>(x % n); };
     std::vector<uint64_t> ids;
@@ -4510,7 +4653,9 @@ static void build_random_cache(SchedEngine* e, uint64_t seed, kimi::sched::Seque
             parent = ids[ids.size() - 1u - rnd(std::min<uint32_t>(static_cast<uint32_t>(ids.size()), 4u))];
         }
         const bool ckpt = rnd(2u) == 0u;
-        kimi::sched::PrefixNode* n = branch_kda::add_node(e, parent, ckpt, rnd(8u) != 0u, 1u + rnd(48u));
+        const bool ready = rnd(8u) != 0u;
+        kimi::sched::PrefixNode* n = branch_kda::add_node(e, parent, ckpt, ready, 1u + rnd(48u));
+        if (!ready) n->last_use_epoch += rnd(3u);
         if (ckpt && rnd(8u) == 0u) e->kda_pool.retain(n->kda_ckpt_slot, false);
         ids.push_back(n->node_id);
     }
@@ -4523,29 +4668,39 @@ static void build_random_cache(SchedEngine* e, uint64_t seed, kimi::sched::Seque
             cur.prefix_tip_node = tip;
         }
     }
+    fork_parent = rnd(2u) ? ids[rnd(static_cast<uint32_t>(ids.size()))] : 0ull;
 }
 
 // Test 9e: for random cache states and any number of requests, the policy never frees fewer checkpoints than the
 // e751a15 policy (kda_ref) frees from the same state, both as the registration loop (cur_seq's tail protected
-// first) and as sched_v7_prefix_cache_reclaim_kda_slots; for the latter also never fewer free slots.
+// first, with a random fork being registered) and as sched_v7_prefix_cache_reclaim_kda_slots; for the latter also
+// never fewer free slots. Between requests the completion fence advances at random (in-flight slots become ready).
 static bool test_kda_reclaim_never_frees_fewer() {
     std::printf("[Test 9e] KDA reclaim frees at least as much as the reference policy (random cache states)...\n");
     constexpr uint32_t kStates = 4000u;
-    uint64_t checked = 0ull;
+    uint64_t checked = 0ull, fences = 0ull;
     for (uint32_t st = 0u; st < kStates; st++) {
         for (uint32_t registration = 0u; registration < 2u; registration++) {
             SchedEngine* ref = branch_kda::make_engine(0u, 64u);
             SchedEngine* eng = branch_kda::make_engine(0u, 64u);
             if (!ref || !eng) return false;
-            build_random_cache(ref, 1000003ull * st + 17ull, ref->seqs[0]);
-            build_random_cache(eng, 1000003ull * st + 17ull, eng->seqs[0]);
+            uint64_t fork_parent = 0ull;
+            build_random_cache(ref, 1000003ull * st + 17ull, ref->seqs[0], fork_parent);
+            build_random_cache(eng, 1000003ull * st + 17ull, eng->seqs[0], fork_parent);
             uint32_t freed_ref = 0u, freed_new = 0u;
             bool ok = true;
             for (uint32_t req = 1u; req <= 41u && ok; req++) {
+                if (splitmix64(uint64_t(st) * 131ull + req) % 4u == 0u) {
+                    for (SchedEngine* e : {ref, eng}) {
+                        e->completed_epoch++;
+                        e->current_epoch = std::max(e->current_epoch, e->completed_epoch);
+                    }
+                    fences++;
+                }
                 freed_ref += kda_ref::reclaim_one(ref, &ref->seqs[0], registration != 0u) ? 1u : 0u;
                 freed_new += kimi::sched::prefix_cache_reclaim_one_kda(
-                                 eng, registration ? &eng->seqs[0] : nullptr, SCHED_INVALID_SLOT, 0ull,
-                                 registration == 0u) ? 1u : 0u;
+                                 eng, registration ? &eng->seqs[0] : nullptr, SCHED_INVALID_SLOT,
+                                 registration ? fork_parent : 0ull, registration == 0u) ? 1u : 0u;
                 const bool fewer_free = !registration &&
                                         eng->kda_pool.free_list.size() < ref->kda_pool.free_list.size();
                 if (freed_new < freed_ref || fewer_free) {
@@ -4562,8 +4717,8 @@ static bool test_kda_reclaim_never_frees_fewer() {
             if (!ok) return false;
         }
     }
-    std::printf("  [PASS] Test 9e: %u states x 2 callers, %llu request counts, never fewer freed\n", kStates,
-                (unsigned long long)checked);
+    std::printf("  [PASS] Test 9e: %u states x 2 callers, %llu request counts, %llu fence advances, never fewer "
+                "freed\n", kStates, (unsigned long long)checked, (unsigned long long)fences);
     return true;
 }
 
@@ -4606,6 +4761,8 @@ int main(int argc, char** argv) {
     if (!test_branch_kda_ckpt_reclaim_order()) return 1;
     if (!test_branch_kda_ckpt_free_slot_paths()) return 1;
     if (!test_branch_kda_ckpt_fork_on_publish()) return 1;
+    if (!test_branch_kda_ckpt_fork_unpinned_tier()) return 1;
+    if (!test_kda_scan_alloc_failure()) return 1;
     if (!test_kda_reclaim_never_frees_fewer()) return 1;
     uint32_t kv64_skipped = 0u;
     if (!test_kv64_tail_pages(&kv64_skipped)) return 1;

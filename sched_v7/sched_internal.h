@@ -63,7 +63,22 @@ struct KdaReclaimScan {
     std::vector<uint32_t>    prev_ckpt_depth;  // depth of the deepest checkpointed proper ancestor (0 = none)
     std::vector<uint32_t>    ckpt_anc;         // its index in `order`
     std::vector<uint32_t>    next_ckpt;        // depth of the first checkpoint below (forks: the farthest one)
+    std::vector<uint32_t>    below;            // number of checkpoints below
     std::vector<uint8_t>     branch;           // branch checkpoint marks
+    uint32_t                 fork_ckpt = SCHED_INVALID_SLOT;  // branch checkpoint of the fork being registered
+
+    // A tree holds at most one node per KV page, so reserving that many keeps every later scan allocation-free.
+    void reserve(size_t n) {
+        roots.reserve(n);
+        order.reserve(n);
+        depth.reserve(n);
+        parent_idx.reserve(n);
+        prev_ckpt_depth.reserve(n);
+        ckpt_anc.reserve(n);
+        next_ckpt.reserve(n);
+        below.reserve(n);
+        branch.reserve(n);
+    }
 };
 
 struct PrefixTreeCache {
@@ -453,8 +468,10 @@ bool prefix_cache_reclaim_interior_kda(
     bool spare_branches = false);
 // Detaches one KDA checkpoint that the cache alone owns: interior thinning without branch checkpoints (cur_seq's tip
 // and two newest checkpoints protected), then the oldest unpinned checkpoint, then interior thinning with branch
-// checkpoints last. `fork_parent` is a node about to get another child (0 = none). With `need_free_slot` the slot
-// must be free at once, so a checkpoint still read by GPU work is taken only when nothing else is left.
+// checkpoints last, then the unpinned checkpoints held back so far. `fork_parent` is a node about to get another
+// child (0 = none); its checkpoint is held back from the unpinned tier. With `need_free_slot` the slot must be free
+// at once, so a checkpoint still read by GPU work is taken only when nothing else is left. False (nothing
+// detached) also when the scan cannot be allocated.
 bool prefix_cache_reclaim_one_kda(
     SchedEngine* eng,
     const SequenceState* cur_seq,
