@@ -180,6 +180,27 @@ inline uint32_t fuse_seq_draft(const SeqSam* s, uint32_t committed, uint32_t row
     return stats.sam_node_mask;
 }
 
+// SAM-only mask of a bypass tree: every non-root row of a tree of `num_nodes` (what the observers count of an
+// all-ones mask, sam_grace_count_path_hits).
+inline uint32_t sam_tree_rows_mask(uint32_t num_nodes) {
+    const uint32_t rows = num_nodes >= 32u ? 0xFFFFFFFFu : ((1u << num_nodes) - 1u);
+    return rows & ~1u;
+}
+
+// The highest position a sequence can commit: the scheduler admits a commit only while its pages fit the per-sequence
+// page table (max_seq_pages pages of page_tokens). Neither max_tokens nor the logical context bounds it inside the
+// engine. The token list holds one more entry (the pending root).
+inline uint32_t seq_committed_bound(uint32_t n_prompt, uint32_t max_seq_pages, uint32_t page_tokens) {
+    const uint64_t pages = uint64_t(max_seq_pages) * page_tokens;
+    return uint32_t(std::min<uint64_t>(std::max<uint64_t>(n_prompt, pages), UINT32_MAX - 1u));
+}
+
+// Storage a step needs in the token list (`rows` more entries), never beyond what the acquire reserved for the
+// sequence (`bound` + 1), so a sequence near its end does not ask for a reallocation.
+inline size_t seq_tokens_need(size_t size, uint32_t rows, uint32_t bound) {
+    return std::min<size_t>(size + rows, size_t(bound) + 1u);
+}
+
 // Debug predicate for engine checks: a SAM mask names only non-root rows of a tree of `num_nodes`.
 inline bool sam_mask_in_tree(uint32_t mask, uint32_t num_nodes) {
     const uint32_t rows = num_nodes >= 32u ? 0xFFFFFFFFu : ((1u << num_nodes) - 1u);

@@ -974,10 +974,10 @@ struct KimiEngine {
                                              uint32_t(batch_seqs[sid].all_tokens.size() - 1u));
         pending_c1_sam.valid = false;
     }
-    // Token storage a sequence's index reserves at acquire: every token it can commit.
-    uint32_t seq_sam_limit(uint32_t n_prompt, uint32_t max_tokens) const {
-        const uint64_t cap = uint64_t(max_context_tokens) + 1u;
-        return uint32_t(max_tokens ? std::min<uint64_t>(uint64_t(n_prompt) + max_tokens, cap) : cap);
+    // The highest position the sequence can commit (spec_boost::seq_committed_bound): the SAM history holds at most
+    // this many tokens and all_tokens one more, both reserved at acquire.
+    uint32_t seq_token_bound(uint32_t n_prompt) const {
+        return spec_boost::seq_committed_bound(n_prompt, max_seq_pages, SCHED_PAGE_TOKENS);
     }
     uint32_t active_seq_count() const {
         uint32_t n = 0u;

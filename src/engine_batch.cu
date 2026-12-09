@@ -3806,7 +3806,8 @@ struct BatchStep {
         try {
             for (uint32_t i = 0u; i < n_active; i++) {
                 auto& m = engine.batch_seqs[active_seqs[i]];
-                const size_t need = m.all_tokens.size() + SCHED_MAX_BATCH_ROWS + 1u;
+                const uint32_t bound = engine.seq_token_bound(uint32_t(m.prompt_tokens.size()));
+                const size_t need = spec_boost::seq_tokens_need(m.all_tokens.size(), SCHED_MAX_BATCH_ROWS + 1u, bound);
                 if (need > m.all_tokens.capacity()) {
                     try {
                         m.all_tokens.reserve(std::max(need, m.all_tokens.capacity() * 2u));

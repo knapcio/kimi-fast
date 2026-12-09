@@ -20,6 +20,11 @@
 //  10. The index never holds more than its reserved limit.
 //  11. After attach, fusion, batched and C=1 ingest (including SAM recent-half rebuilds and skeleton rebases),
 //      release and reuse of the spare allocate nothing.
+//  12. A C=1 bypass stages the tree's non-root rows as its SAM mask: it passes the engine check, and the SAM
+//      acceptance it feeds is bit-identical to the all-ones mask the observer masked before.
+//  13. The token bound is the scheduler's page capacity, not the logical context: at (bound, bound + 1) the index
+//      catches up exactly to the bound and stops there, the reserved token list holds bound + root, and a step's
+//      reserve need never exceeds it.
 //
 // Build: make -C spec_boost_v7 test_batch_sam_host                (CUDA headers from CUDA_HOME)
 //        make -C spec_boost_v7 test_batch_sam_host HOST_STUBS=1   (no CUDA toolkit required)
@@ -579,6 +584,64 @@ void test_no_allocation_after_attach() {
     CHECK(sb.size() + 1u >= 80000u && tab.get(6u) != nullptr, "the run crossed SAM rebuilds (b at %u)", sb.size());
 }
 
+void test_bypass_mask() {
+    std::printf("[12] bypass SAM mask\n");
+    using kimi::spec_boost::sam_tree_rows_mask;
+    const SamGraceConfig cfg = engine_cfg();
+    for (uint32_t n = 1u; n <= DSPARK_MAX_TREE_NODES; n++) {
+        CHECK(kimi::spec_boost::sam_mask_in_tree(sam_tree_rows_mask(n), n), "n %u: mask passes the engine check", n);
+        CHECK(!kimi::spec_boost::sam_mask_in_tree(0xFFFFFFFFu, n), "n %u: the old all-ones mask fails it", n);
+        uint32_t path[DSPARK_MAX_TREE_NODES] = {};
+        for (uint32_t i = 0u; i < n; i++) path[i] = i;
+        for (uint32_t acc = 0u; acc < n; acc++) {
+            uint32_t p1 = 0u, a1 = 0u, p2 = 0u, a2 = 0u;
+            sam_grace_count_path_hits(0xFFFFFFFFu, n, path, acc, &p1, &a1);
+            sam_grace_count_path_hits(sam_tree_rows_mask(n), n, path, acc, &p2, &a2);
+            CHECK(p1 == p2 && a1 == a2, "n %u acc %u: same counts", n, acc);
+        }
+        SamGraceCtx *c1 = nullptr, *c2 = nullptr;
+        sam_grace_init_session(&cfg, &c1);
+        sam_grace_init_session(&cfg, &c2);
+        for (uint32_t step = 0u; step < 20u; step++) {
+            const uint32_t acc = (step * 7u) % n;
+            sam_grace_observe_path(c1, 0xFFFFFFFFu, n, path, acc);
+            sam_grace_observe_path(c2, sam_tree_rows_mask(n), n, path, acc);
+        }
+        const float e1 = sam_grace_ema_acceptance(c1), e2 = sam_grace_ema_acceptance(c2);
+        CHECK(std::memcmp(&e1, &e2, sizeof(e1)) == 0, "n %u: bit-identical SAM acceptance", n);
+        sam_grace_free(c1);
+        sam_grace_free(c2);
+    }
+}
+
+void test_token_bound() {
+    std::printf("[13] token bound at the scheduler's page capacity\n");
+    using kimi::spec_boost::seq_committed_bound;
+    using kimi::spec_boost::seq_tokens_need;
+    // Replicated, logical context 2000: 8 pages of 256 per sequence; a 1900-token prompt can commit through 2048.
+    const uint32_t bound = seq_committed_bound(1900u, 8u, 256u);
+    CHECK(bound == 2048u, "bound %u (logical context 2000, 8 pages)", bound);
+    CHECK(seq_committed_bound(5000u, 8u, 256u) == 5000u, "a prompt beyond the pages bounds itself");
+    Table tab;
+    tab.enable(engine_cfg());
+    Seq a = make_seq(1u, 1000u, 37u, 1900u, 2100u);
+    std::vector<uint32_t> all;
+    all.reserve(size_t(bound) + 1u);  // acquire
+    const size_t cap0 = all.capacity();
+    all.assign(a.text.begin(), a.text.begin() + 1901);
+    SeqSam& s = attach(tab, a.sid, bound);
+    CHECK(s.sync(all, 1900u), "prompt");
+    for (uint32_t c = 1901u; c <= bound; c++) {
+        CHECK(seq_tokens_need(all.size(), 65u, bound) <= cap0, "need at %zu within the acquire reserve", all.size());
+        all.push_back(a.text[all.size()]);  // commits through position `bound`: committed + root
+        CHECK(s.sync(all, c), "committed %u: caught up", c);
+    }
+    CHECK(all.capacity() == cap0 && all.size() == size_t(bound) + 1u, "token list holds bound + root unreallocated");
+    CHECK(s.size() == bound, "index at the bound (%u)", s.size());
+    all.push_back(a.text[all.size()]);  // bound + 1: beyond what the scheduler admits
+    CHECK(!s.sync(all, bound + 1u) && s.size() == bound, "bound + 1 is not indexed (%u)", s.size());
+}
+
 }  // namespace
 
 int main() {
@@ -593,6 +656,8 @@ int main() {
     test_c1_catch_up();
     test_limit();
     test_no_allocation_after_attach();
+    test_bypass_mask();
+    test_token_bound();
     if (g_fail) {
         std::printf("test_batch_sam_host: %d check(s) FAILED\n", g_fail);
         return 1;

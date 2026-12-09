@@ -2291,8 +2291,9 @@ static void c1_note_spec_commit(kimi::KimiEngine* eng, const KimiStepState* host
     uint32_t committed_toks[KIMI_MAX_DECODE_M];
     committed_toks[0] = host_state->tokens[0];
     for (uint32_t i = 0; i < n_draft && (i + 1u) < total_out; i++) committed_toks[i + 1u] = acc_draft[i];
-    // Bypass trees are SAM-only by construction (also on ranks that only received the tree).
-    const uint32_t sam_mask = sam_bypassed ? 0xFFFFFFFFu : sam_stats.sam_node_mask;
+    // Bypass trees are SAM-only by construction (also on ranks that only received the tree): every non-root row.
+    const uint32_t sam_mask = sam_bypassed ? kimi::spec_boost::sam_tree_rows_mask(draft_tree.num_nodes)
+                                           : sam_stats.sam_node_mask;
     if (eng->c1_seq_sam()) {
         // A sequence's own index and SAM acceptance are fed once the scheduler commit succeeded (c1_step_committed).
         eng->pending_c1_sam.stage(sam_mask, draft_tree.num_nodes, acc_path, n_draft);
@@ -2899,13 +2900,13 @@ int32_t exec_batch_acquire_local(
     bool host_ok = true;
     try {
         prompt_copy.assign(prompt_tokens, prompt_tokens + n_prompt);
-        all_copy.reserve(size_t(eng->seq_sam_limit(n_prompt, max_tokens)) + 1u);  // commits never reallocate
+        all_copy.reserve(size_t(eng->seq_token_bound(n_prompt)) + 1u);  // commits never reallocate
         all_copy = prompt_copy;
         has_kda.resize(max_blks, 0u);
         local_bm.resize(bm_bytes, 0u);
         agreed_bm.resize(bm_bytes, 0u);
         pages.reserve(max_blks);
-        host_ok = eng->seq_sams.reserve_spare(eng->seq_sam_limit(n_prompt, max_tokens));
+        host_ok = eng->seq_sams.reserve_spare(eng->seq_token_bound(n_prompt));
     } catch (const std::bad_alloc&) {
         host_ok = false;
     }
