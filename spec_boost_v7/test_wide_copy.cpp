@@ -23,7 +23,8 @@ static bool check_copy_sources() {
         for (uint32_t rows : {16u, 17u, 24u, 32u, 48u, 64u, 65u}) {
             std::array<uint32_t, 65> copy;
             copy.fill(UINT32_MAX);
-            auto count = sam_grace_wide_copy(sam, history.data(), history.size(), copy.data() + 1, rows - 1, !corpus);
+            auto count = sam_grace_wide_copy(sam, history.data(), history.size(), copy.data() + 1, rows - 1, !corpus,
+                                             nullptr);
             auto n = index.propose(history, rows, offset);
             auto expected = rows > 16 ? std::min(rows, 64u) : 0u;
             ok &= n == expected && count == (expected ? expected - 1 : 0);
@@ -35,7 +36,7 @@ static bool check_copy_sources() {
     history.push_back(999999);
     uint32_t copy[63]{};
     ok &= index.propose(history, 64, offset) == 0;
-    ok &= sam_grace_wide_copy(sam, history.data(), history.size(), copy, 63, 1) == 0;
+    ok &= sam_grace_wide_copy(sam, history.data(), history.size(), copy, 63, 1, nullptr) == 0;
     kimi::spec_boost::CopyIndex repeat_index;
     const std::vector<uint32_t> repeated(100, 7);
     ok &= repeat_index.propose(repeated, 64, offset) == 64;
@@ -82,6 +83,122 @@ static bool check_session_only() {
     return ok;
 }
 
+// The gate's decision table (spec_boost::copy_gate_rows): a proposal is verified wide only with a match of at least
+// copy_gate_min_match tokens, from either source; with the gate off every proposal keeps its rows.
+static bool check_gate_table() {
+    using kimi::spec_boost::CopyBet;
+    using kimi::spec_boost::copy_gate_min_match;
+    using kimi::spec_boost::copy_gate_rows;
+    bool ok = copy_gate_min_match == 16u;
+    for (auto source : {CopyBet::index, CopyBet::sam}) {
+        for (uint32_t match : {0u, 8u, 15u, 16u, 17u, 64u}) {
+            for (uint32_t rows : {0u, 17u, 64u}) {
+                CopyBet on{rows, match, rows ? source : CopyBet::none, false}, off = on;
+                const bool open = match >= copy_gate_min_match;
+                ok &= copy_gate_rows(on, true) == (open ? rows : 0u) && on.held == (rows && !open);
+                ok &= copy_gate_rows(off, false) == rows && !off.held;
+            }
+        }
+    }
+    return ok;
+}
+
+static bool check_back_match() {
+    using kimi::spec_boost::copy_back_match;
+    const std::vector<uint32_t> h = {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 0, 7, 3, 4, 5, 6, 7, 8, 9, 10};
+    bool ok = copy_back_match(h.data(), uint32_t(h.size()), 10, 64) == 8;  // "3..10" twice, preceded by 2 vs 7
+    ok &= copy_back_match(h.data(), uint32_t(h.size()), 10, 4) == 4;      // capped
+    ok &= copy_back_match(h.data(), uint32_t(h.size()), 3, 64) == 0;      // history[2] != history[19]
+    const std::vector<uint32_t> r(40, 5);
+    ok &= copy_back_match(r.data(), 40, 6, 64) == 6;                      // stops at the start of history
+    return ok;
+}
+
+// What copy_rows() decides from the index alone (no SAM, no row limit): the bet's rows after the gate.
+static uint32_t index_bet(kimi::spec_boost::CopyIndex& index, const std::vector<uint32_t>& history, bool gate_on,
+                          kimi::spec_boost::CopyBet* out = nullptr) {
+    using namespace kimi::spec_boost;
+    CopyBet bet{};
+    uint32_t src = 0;
+    bet.rows = index.propose(history, 64, src);
+    if (bet.rows) {
+        bet.source = CopyBet::index;
+        bet.match = copy_back_match(history.data(), uint32_t(history.size()), src, CopyIndex::max_rows);
+    }
+    const uint32_t rows = copy_gate_rows(bet, gate_on);
+    if (out) *out = bet;
+    return rows;
+}
+
+// "Repeat this file with one change": the answer copies a 300-token file from the prompt, with one token changed at
+// offset 150. No bet is placed before 16 tokens follow the source (8 of them past the index match); from there on
+// every position where the index offers the copy keeps its bet (a copy the target follows is never de-escalated), and
+// after the change the bet returns 16 tokens later. Positions where a hash collision hides the source get no proposal
+// with or without the gate. The verdict depends on the history only: an index that saw every step and a fresh one
+// (a new sequence after acquire) agree, and the gate keeps no state of its own that would need a reset.
+static bool check_gate_on_copy() {
+    // Token ids from a fixed LCG: consecutive ids would collide in the index's 2048 buckets far more than text does.
+    std::vector<uint32_t> file(300);
+    uint32_t x = 12345u;
+    for (auto& t : file) {
+        x = x * 1664525u + 1013904223u;
+        t = 1000u + (x >> 8) % 150000u;
+    }
+    std::vector<uint32_t> answer = file;
+    answer[150] = 77u;
+    std::vector<uint32_t> history = {1, 2, 3, 4};
+    history.insert(history.end(), file.begin(), file.end());
+    history.insert(history.end(), {5, 6, 7, 8});
+    kimi::spec_boost::CopyIndex stepped, off;
+    bool ok = true;
+    uint32_t open_runs = 0, proposals = 0, eligible = 0;
+    bool was_open = false;
+    for (size_t i = 0; i < answer.size(); ++i) {
+        history.push_back(answer[i]);
+        const size_t copied = i + 1;  // answer tokens in the history, the live root included
+        const size_t match = copied > 151 ? copied - 151 : copied;
+        kimi::spec_boost::CopyBet bet{};
+        const uint32_t rows = index_bet(stepped, history, true, &bet);
+        const uint32_t ungated = index_bet(off, history, false);
+        ok &= ungated == bet.rows && (ungated == 0u || ungated > 16u);
+        ok &= !ungated || bet.match == std::min<size_t>(match, 64u);
+        ok &= rows == (match >= 16 ? ungated : 0u) && bet.held == (ungated && match < 16);
+        if (match >= 16) {
+            eligible++;
+            proposals += ungated != 0u;
+        }
+        open_runs += rows && !was_open;
+        was_open = rows != 0u || (was_open && !ungated && match >= 16);
+        if (copied == 120) {
+            kimi::spec_boost::CopyIndex fresh;
+            ok &= index_bet(fresh, history, true) == rows;
+        }
+    }
+    // Two stretches of bets (before and after the change); the index offers most eligible positions (251 of 270).
+    ok &= open_runs == 2 && proposals * 10 >= eligible * 9;
+    return ok;
+}
+
+// The SAM fallback reports the suffix length its copy matched: the gate's input for SAM copies.
+static bool check_sam_match_len() {
+    std::vector<uint32_t> source(96);
+    std::iota(source.begin(), source.end(), 100u);
+    SamGraceCtx* sam = nullptr;
+    if (sam_grace_init(nullptr, &sam) != KIMI_FAST_OK) return false;
+    bool ok = sam_grace_ingest_session(sam, source.data(), source.size()) == KIMI_FAST_OK;
+    for (uint32_t len : {8u, 20u}) {
+        std::vector<uint32_t> tail = {9999u};
+        tail.insert(tail.end(), source.begin(), source.begin() + len);
+        uint32_t copy[63]{}, match = 12345u;
+        ok &= sam_grace_wide_copy(sam, tail.data(), uint32_t(tail.size()), copy, 63, 1, &match) > 0 && match == len;
+    }
+    const uint32_t none[2] = {424242u, 434343u};
+    uint32_t copy[63]{}, match = 12345u;
+    ok &= sam_grace_wide_copy(sam, none, 2, copy, 63, 1, &match) == 0 && match == 0;
+    sam_grace_free(sam);
+    return ok;
+}
+
 int main() {
     if (!check_copy_sources()) {
         std::fputs("Wide copy proposal mismatch\n", stderr);
@@ -95,5 +212,17 @@ int main() {
         std::fputs("Session-only SAM consulted the corpus\n", stderr);
         return 1;
     }
-    std::puts("Wide CopyIndex and SAM bounds passed");
+    if (!check_gate_table() || !check_back_match()) {
+        std::fputs("Wide copy gate decision table mismatch\n", stderr);
+        return 1;
+    }
+    if (!check_gate_on_copy()) {
+        std::fputs("Wide copy gate starved or mis-timed a verbatim copy\n", stderr);
+        return 1;
+    }
+    if (!check_sam_match_len()) {
+        std::fputs("SAM wide copy match length mismatch\n", stderr);
+        return 1;
+    }
+    std::puts("Wide CopyIndex, SAM bounds and wide copy gate passed");
 }

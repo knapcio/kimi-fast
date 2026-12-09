@@ -612,7 +612,8 @@ void sam_grace_set_session_only(SamGraceCtx* ctx, uint32_t session_only) {
 }
 
 uint32_t sam_grace_wide_copy(const SamGraceCtx* ctx, const uint32_t* tail, uint32_t length,
-                             uint32_t* tokens, uint32_t capacity, uint32_t use_session) {
+                             uint32_t* tokens, uint32_t capacity, uint32_t use_session, uint32_t* match_len) {
+    if (match_len) *match_len = 0u;
     if (!ctx || !ctx->cfg.enable_bypass || !tokens || capacity < 16u) return 0u;
     capacity = std::min(capacity, 63u);
     SamQueryResult matched{};
@@ -624,6 +625,7 @@ uint32_t sam_grace_wide_copy(const SamGraceCtx* ctx, const uint32_t* tail, uint3
     };
     if (use_session) query(ctx->session, ctx->cfg.sam_prior_scale);
     if (!count) query(ctx->corpus, ctx->cfg.sam_prior_scale * 0.95f);
+    if (count && match_len) *match_len = matched.best_match_len;
     return count;
 }
 

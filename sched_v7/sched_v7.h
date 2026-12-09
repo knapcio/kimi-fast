@@ -42,6 +42,14 @@ extern "C" {
 //    vote per call, and an unaligned C=1 start stops at a page boundary (prefill_plan.h). Taken by the engine.
 // 5: after a prefix-cache hit the per-sequence copy index holds the cached prefix from the first decode step (it
 //    used to catch up over many steps), which changes the draft trees every rank verifies. Taken by the engine.
+// 6: wide-copy gate (KIMI_WIDE_COPY_GATE=1): a copy becomes a wide 17..64-row verify step only once the committed
+//    tail follows its source for 16 tokens (spec_boost_v7/copy_index.hpp), which changes the verify shapes every
+//    rank executes. A build with the gate off keeps 5, so the two settings refuse to start together. Taken by the
+//    engine.
+#ifndef KIMI_WIDE_COPY_GATE
+#define KIMI_WIDE_COPY_GATE 1
+#endif
+#define SCHED_V7_DECISION_POLICY_VERSION ((KIMI_WIDE_COPY_GATE) ? 6u : 5u)
 //
 // One prefill pass per follow-up turn (compile time, `-DKIMI_PREFILL_ONE_PASS=0|1`, default 0; prefill_plan.h).
 // 1: once the rest of a sharded-path prompt fits in one chunk it runs as one forward pass, with the KDA checkpoints of
@@ -55,7 +63,6 @@ extern "C" {
 #if KIMI_PREFILL_ONE_PASS != 0 && KIMI_PREFILL_ONE_PASS != 1
 #error "KIMI_PREFILL_ONE_PASS must be 0 or 1"
 #endif
-#define SCHED_V7_DECISION_POLICY_VERSION 5u
 
 // KDA per-layer TP6 tensor sizes (matches kimi_fast.h & kernels_kda_mla.cu)
 #define SCHED_KDA_HEADS_TP6       KIMI_HEADS_TP6      // 16

@@ -36,6 +36,8 @@ LDFLAGS   := -L$(CUDA_LIB) -lcuda -libverbs -lpthread -lgomp
 #        only and one C=1 session rebuilt at every switch; default 1; spec_boost_v7/seq_sam.hpp)
 #   make EXTRA_CXXFLAGS=-DKIMI_PREFILL_ONE_PASS=1   (one C=1 prefill pass per follow-up turn, KDA checkpoints taken
 #        inside the pass; default 0; sched_v7/prefill_plan.h)
+#   make EXTRA_CXXFLAGS=-DKIMI_WIDE_COPY_GATE=0     (wide 17..64-row copy verify: 0 = bet on every proposal; default 1 =
+#        only once the tail follows the source for 16 tokens; spec_boost_v7/copy_index.hpp; decision policy 5 vs 6)
 # A change of EXTRA_CXXFLAGS rebuilds the objects (build/extra_cxxflags.stamp).
 EXTRA_CXXFLAGS ?=
 NVCCFLAGS += $(EXTRA_CXXFLAGS)
