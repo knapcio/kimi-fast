@@ -50,104 +50,23 @@ transformations → `submit_result`). RealMark scores both **exact word accuracy
 
 ## Full RIPAL cards
 
-Raw card files: [`kimi_fast_v140_realmark_default.card.txt`](../results/kimi_fast_v140_realmark_default.card.txt),
+The cards are drawn from the raw card files, which hold the same content as plain text:
+[`kimi_fast_v140_realmark_default.card.txt`](../results/kimi_fast_v140_realmark_default.card.txt),
 [`kimi_fast_v140_realmark_turbo.card.txt`](../results/kimi_fast_v140_realmark_turbo.card.txt).
 
 ### Default (lossless)
 
-```text
-╭────────────────────────────────────────────────────────────────────────────────────────────────────╮
-│ RealMark Results  ·  Kimi-K3.1-Pro-exlr8-k1p5  ·  temperature server default  ·  tool choice auto  │
-│ RIPAL Score: 898.6  A+                                                                             │
-│                                                                                                    │
-│ C    Score  Decode (t/s)  Prefill (t/s)  Fixed (s)  Context (t)   Done  Time (s)  Think  Match (%) │
-│ 1    731.1   25.3 (25.3)  259.6 (259.6)      1.00¹  105K (105K)  16/16    661.54     0%  100% (A+) │
-│ 2    918.1   34.6 (17.3)  281.1 (140.6)      1.00¹   181K (90K)  16/16    506.88     0%  100% (A+) │
-│ 4  1,081.0   43.8 (11.0)   302.8 (75.7)      1.00¹   332K (83K)  16/16    413.47     0%  100% (A+) │
-│                                                                                                    │
-│ Score  ·  Y: points ±1 task-adjusted SD           Total decode~  ·  Y: t/s ±1σ                     │
-│ 1,200 │                                           49 │                                         ⢀⣀⣲ │
-│       │                                              │              ⣀⡀      ⣀⣀⣀⣀⣀⠤⠤⠤⠤⠔⠒⠒⠒⠒⠊⠉⠉⠉⠉⠁ ⠼ │
-│       │                                       ⣹   36 │        ⢀⣀⣀⠤⠤⠔⣺⡒⠒⠉⠉⠉⠉⠉                       │
-│       │                                ⢀⣀⠤⠔⠒⠊⠉⣸      │⣤⡠⠤⠤⠒⠒⠊⠉⠁                                    │
-│       │                         ⢀⣀⡠⠤⠒⠊⠉⠁          23 └⠉─────────────────────────────────────────── │
-│       │                   ⣀⡠⠤⠔⠒⠊⠉                     C=1          C=2                         C=4 │
-│   950 │            ⠈⣏⠤⠔⠒⠊⠉                                                                         │
-│       │          ⡠⠔⠩⠧                             Total prefill~  ·  Y: t/s ±1σ                    │
-│       │       ⣀⠔⠊                                 380 │                                          ⢲ │
-│       │    ⣀⠔⠊                                        │             ⠐⡖                           ⢸ │
-│       │⣀⢀⠤⠊                                       305 │⡤          ⣀⣀⣀⣇⣀⣀⣀⣀⠤⠤⠤⠤⠤⠤⠤⠤⠤⠔⠒⠒⠒⠒⠒⠒⠒⠒⠒⠉⠉⠉⠉⢹ │
-│       │⣏⠁                                             │⡗⠒⠒⠊⠉⠉⠉⠉⠉⠉⠉   ⡇                           ⢸ │
-│   700 └────────────────────────────────────────   230 └⠉────────────⠈⠉───────────────────────────⠉ │
-│        C=1         C=2                      C=4        C=1          C=2                        C=4 │
-│                                                                                                    │
-│ Transformation by context (t)  ·  Y: mean %, x = match    Prefill by context (t)  ·  Y: t/s, C=1   │
-│ 100 │⠈⠉⠉⠉⠉⠉⠉⠉⠉⠉⠉⠉⠉⠉⠉⠉⠉⠉⠉⠉⠉⠉⠉⠉⠉⠉⠉⠉⠉⠉⠉⠉⠉⠉⠉⠉⠉⠉⠉⠉⠉⠁   360 │    ⢠          ⣼      ⡀   ⡀                 │
-│     │                                                 │ ⢠ ⢀⠏⡆⡜⡄   ⡎⠹⡀⢠⠃⡇⢰⡀  ⡜⢱  ⡰⢇  ⣀⡠⢆  ⡎⠉⠑⡆    ⡀ │
-│  50 │                                             260 │ ⡇⡇⡜ ⢣⠇⠘⡄⡜⠉  ⡇⡎ ⡇⡇⠱⡀⡜  ⢇⢠⠃⢸ ⡔⠁ ⠘⡄⢸   ⢸ ⡰⢇⢠⠃ │
-│     │                                                 │⠘ ⠱⠁ ⠈  ⠘    ⠸⠁ ⢱⠃ ⠱⠁   ⠃  ⡗⠁   ⠸⡜    ⠟ ⠘⡜  │
-│   0 └──────────────────────────────────────────   160 └────────────────⠈────────────────⠁───────⠁─ │
-│      77K                 91K               105K        77K                 91K                105K │
-│                                                                                                    │
-│ Prefill floor (C=1): 344 t/s + 1.00s ±0.13 a request, the low 10% line of 52 requests (p < 0.01).  │
-│ Requests wait a median 0.38s above it.                                                             │
-│ Fixed (s): what a request pays at any size, at most the C=1 fit's; the prefill rates leave it out. │
-│ Probe (C=1 first output): 0.49s + fresh at 1,704 t/s, fitted to the fastest of 10 probe            │
-│   conditions.                                                                                      │
-│ Waits beyond it: C=1 median 1.60s, p90 3.21s · C=2 median 3.38s, p90 5.58s · C=4 median 5.59s, p90 │
-│   8.99s.                                                                                           │
-│ Idle first output: 0.40s before the benchmark, 0.40s after.                                        │
-╰────────────────────────────────────────────────────────────────────────────────────────────────────╯
-  ¹ Cache hits align to 256-token units (inferred). Partial-block tails may be re-prefilled.
-```
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="img/realmark_v140_default_dark.svg">
+  <img alt="RealMark card, default mode: RIPAL score 898.6 (A+), 100% match at C=1, 2 and 4" src="img/realmark_v140_default_light.svg" width="848">
+</picture>
 
 ### `--turbo` (opt-in, lossy)
 
-```text
-╭────────────────────────────────────────────────────────────────────────────────────────────────────╮
-│ RealMark Results  ·  Kimi-K3.1-Pro-exlr8-k1p5  ·  temperature server default  ·  tool choice auto  │
-│ RIPAL Score: 874.3  A+                                                                             │
-│                                                                                                    │
-│ C    Score  Decode (t/s)  Prefill (t/s)  Fixed (s)  Context (t)   Done  Time (s)  Think  Match (%) │
-│ 1    740.1   27.7 (27.7)  343.3 (343.3)      1.19¹  105K (105K)  16/16    652.43     0%  100% (A+) │
-│ 2    820.6   36.3 (18.1)   182.2 (91.1)      1.19¹   181K (90K)  16/16    579.22     0%  100% (A+) │
-│ 4  1,100.3   45.5 (11.4)   324.8 (81.2)      1.19¹   332K (83K)  16/16    404.11     0%  100% (A+) │
-│                                                                                                    │
-│ Score  ·  Y: points ±1 task-adjusted SD           Total decode~  ·  Y: t/s ±1σ                     │
-│ 1,200 │                                           51 │                                         ⢀⣀⣹ │
-│       │                                       ⣹      │              ⣀⡀      ⣀⣀⣀⣀⣀⠤⠤⠤⠤⠔⠒⠒⠒⠒⠊⠉⠉⠉⠉⠁ ⣸ │
-│       │            ⠠⡤                   ⢀⣀⠤⠔⠊⠉⠼   38 │       ⢀⣀⣀⡠⠤⠤⠔⣺⡒⠒⠉⠉⠉⠉⠉                       │
-│       │             ⡇              ⣀⡠⠔⠒⠉⠁            │⣶⠔⠒⠒⠊⠉⠉⠁                                     │
-│       │             ⡇        ⢀⡠⠤⠒⠊⠉               25 └──────────────────────────────────────────── │
-│       │             ⡇  ⢀⣀⠤⠔⠒⠉⠁                        C=1          C=2                         C=4 │
-│   850 │          ⣀⣀⠤⡧⠒⠊⠁                                                                           │
-│       │⡤⢀⣀⡠⠤⠔⠒⠒⠉⠉   ⡇                             Total prefill~  ·  Y: t/s ±1σ                    │
-│       │⠛⠁           ⡇                             420 │⡤                                         ⢹ │
-│       │             ⡇                                 │⠛⠒⠒⠤⢄⣀⡀      ⢀⣀                 ⢀⣀⣀⣀⡠⠤⠤⠤⠔⠒⢺ │
-│       │            ⠠⠧                             255 │      ⠈⠉⠒⠒⠤⢄⣀⡀⡇ ⢀⣀⣀⣀⡠⠤⠤⠤⠔⠒⠒⠒⠊⠉⠉⠉⠁         ⠚ │
-│       │                                               │             ⠈⡏⠉⠁                           │
-│   500 └────────────────────────────────────────    90 └─────────────⠈⠉──────────────────────────── │
-│        C=1         C=2                      C=4        C=1          C=2                        C=4 │
-│                                                                                                    │
-│ Transformation by context (t)  ·  Y: mean %, x = match    Prefill by context (t)  ·  Y: t/s, C=1   │
-│ 100 │⠈⠉⠉⠉⠉⠉⠉⠉⠉⠉⠉⠉⠉⠉⠉⠉⠉⠉⠉⠉⠉⠉⠉⠉⠉⠉⠉⠉⠉⠉⠉⠉⠉⠉⠉⠉⠉⠉⠉⠉⠉⠁   460 │           ⡞⡄         ⡄       ⡄    ⡀        │
-│     │                                                 │⢀    ⢀    ⡸ ⠸⡀ ⡠⡀    ⢰⢣      ⢰⠙⣄  ⢠⠋⠢⡀      │
-│  50 │                                             360 │⠈⢆⡠⠔⠉⠁⠣⠤⠲⡀⡇  ⢣⠜ ⠈⠢⠤⠲⡀⡎⢸ ⢀⠤⠒⠢⡀⡸  ⠉⠣⡜  ⢱   ⡀  │
-│     │                                                 │ ⠈       ⠹          ⢳⠁ ⡷⠁   ⠈⠃    ⠁  ⠈⠦⢄⡔⠉⠂ │
-│   0 └──────────────────────────────────────────   260 └─────────────────────────────────────────── │
-│      77K                 91K               105K        77K                 91K                105K │
-│                                                                                                    │
-│ Prefill floor (C=1): 456 t/s + 1.19s ±0.46 a request, the low 10% line of 53 requests (p < 0.01).  │
-│ Requests wait a median 0.57s above it.                                                             │
-│ Fixed (s): what a request pays at any size, at most the C=1 fit's; the prefill rates leave it out. │
-│ Probe (C=1 first output): 0.49s + fresh at 1,734 t/s, fitted to the fastest of 10 probe            │
-│   conditions.                                                                                      │
-│ Waits beyond it: C=1 median 2.54s, p90 3.21s · C=2 median 4.21s, p90 5.74s · C=4 median 5.98s, p90 │
-│   8.78s.                                                                                           │
-│ Idle first output: 0.40s before the benchmark, 0.40s after.                                        │
-╰────────────────────────────────────────────────────────────────────────────────────────────────────╯
-  ¹ Cache hits align to 256-token units (inferred). Partial-block tails may be re-prefilled.
-```
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="img/realmark_v140_turbo_dark.svg">
+  <img alt="RealMark card, --turbo mode: RIPAL score 874.3 (A+), 100% match at C=1, 2 and 4" src="img/realmark_v140_turbo_light.svg" width="848">
+</picture>
 
 ## How to reproduce
 
@@ -172,6 +91,8 @@ python3 -I ripal.py --render /tmp/kimi_fast_v140_realmark.json --color never \
   --card-output /tmp/kimi_fast_v140_realmark.card.txt
 ```
 
+- GitHub's code font misaligns the braille plots of a pasted card, so this page shows each card as an image:
+  `python3 scripts/card_to_svg.py <card.txt> <card.svg> [--theme dark]`.
 - `--timeout 600` avoids false initial-deadline timeouts during the cold `73K`-token history prefill across 2–4 lanes.
 - `enable_thinking: false` is required for mechanical tool-calling runs (a sanity check with `reasoning_effort: "low"`
   spent `84%` of tokens thinking and timed out `0/2` Grade `F`).
