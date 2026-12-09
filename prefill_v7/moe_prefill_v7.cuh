@@ -126,6 +126,9 @@ bool launch_moe_prefill_v7(
     int prewht_override = -1,
     int postwht_override = -1,
     const MoeV7SignMeta* cached_sign_meta = nullptr,
-    kimi::MoeLayout layout = kimi::MoeLayout::Full);  // bit-identical results for both layouts
+    kimi::MoeLayout layout = kimi::MoeLayout::Full,  // bit-identical results for both layouts
+    // Optional [4] device trace of the chunk-wide fallback flags: (sign_in_ok, sign_out_ok) after setup, then after
+    // the last Down pass. A flag set in [0..1] and clear in [2..3] means its fallback fired for this launch.
+    uint32_t* sign_trace = nullptr);
 
 }  // namespace kimi_v7

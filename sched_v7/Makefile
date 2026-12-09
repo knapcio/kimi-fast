@@ -59,9 +59,14 @@ test_prefill_pick_host: test_prefill_pick_host.cpp prefill_pick.h
 test_prefill_plan_host: test_prefill_plan_host.cpp prefill_plan.h
 	$(HOST_CXX) $(HOST_CXXFLAGS) $< -o $@
 
+# Scheduler test of the one-pass prefill plan on the metadata-only scheduler: needs the CUDA toolkit (headers,
+# cudart) but no GPU.
+test_onepass_sched_host: test_onepass_sched_host.cpp prefill_plan.h libkimi_sched_v7.a
+	$(CXX) $(CXXFLAGS) $< libkimi_sched_v7.a $(LDFLAGS) -o $@
+
 test_host: test_prefill_pick_host test_prefill_plan_host
 	./test_prefill_pick_host
 	./test_prefill_plan_host
 
 clean:
-	rm -f $(OBJS) libkimi_sched_v7.a test_sched_v7 test_prefill_pick_host test_prefill_plan_host
+	rm -f $(OBJS) libkimi_sched_v7.a test_sched_v7 test_prefill_pick_host test_prefill_plan_host test_onepass_sched_host

@@ -538,4 +538,6 @@ struct SchedEngine {
     }
 
     bool ensure_admission(uint32_t need_kv_pages, uint32_t need_kda_slots, uint32_t head_pages = 0u);
+    // The admission inequality as it stands, without reclaiming or evicting anything.
+    bool admission_fits(uint32_t need_kv_pages, uint32_t need_kda_slots, uint32_t head_pages = 0u) const;
 };

@@ -127,11 +127,12 @@ struct StartupDigestCacheKey {
 // like the other horizon knobs (spec_dyn_m): it only changes how many rows are verified, and a request that commits
 // an EDV-filtered draft row never publishes. Bit 27 (--turbo BF16-wire c_ms) is kept: it changes every MoE layer's
 // output. The draft pass count and pass-2 band only change draft trees (the target verifies every row), so
-// spec_beam_passes takes the one-pass value. Every field after the KIMIV807 layout is zeroed and not hashed.
+// spec_beam_passes takes the one-pass value. use_prefill_v7 bit 1 (one-pass C=1 prefill plan) is masked: it publishes
+// the chunk plan's KV and KDA states. Every field after the KIMIV807 layout is zeroed and not hashed.
 inline StartupDigest startup_digest_fingerprint_input(const StartupDigest& d, const StartupDigestCacheKey& k) {
     StartupDigest fp = d;
     fp.magic          = KIMI_V8_NVME_FP_MAGIC;
-    fp.use_prefill_v7 &= ~((1u << 26u) | (1u << 27u) | (1u << 29u) | (1u << 30u) | (1u << 31u));
+    fp.use_prefill_v7 &= ~((1u << 1u) | (1u << 26u) | (1u << 27u) | (1u << 29u) | (1u << 30u) | (1u << 31u));
     fp.dspark_loaded  &= 1u;  // preserves the H-2 fingerprint for the same environment overrides
     fp.kv_pool_tokens = k.kv_pool_tokens;
     fp.spec_budget_B  = k.spec_budget_B;

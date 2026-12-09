@@ -694,8 +694,12 @@ struct KimiEngine {
         uint32_t origin_pos = 0u;  // prefill position at which the run's first call started
         uint32_t max_chunk  = 0u;  // chunk bound fixed at that first call
         uint64_t work_gen   = 0u;  // c1_work_gen after the run's last write
+        bool     no_merge   = false;  // a merged pass of this run was redone: the rest takes the chunk plan
     };
     C1PrefillRun c1_pf_run;
+    // MLA layers of the last pass with interior KDA checkpoints that ran a row-coupled path (PrefillV7RunArgs::
+    // out_row_coupled); reset by that pass.
+    uint32_t pf_row_coupled = 0u;
     // Stamp of the single-sequence working state. Every function that writes it calls touch_c1_work() first: the
     // forwards (exec_prefill_local, exec_verify_local, exec_commit_local, exec_prefill_sharded_v8,
     // exec_batched_forward_v8) and the restores (sync_kda_slot_to_engine, sync_sched_pages_to_ctx_pools,

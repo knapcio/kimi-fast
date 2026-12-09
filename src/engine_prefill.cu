@@ -1451,6 +1451,16 @@ struct ShardedPrefillStep {
         __nv_bfloat16* cv_slab = sched_v7_get_kda_conv_slab(engine.sched);
         const uint64_t nk = engine.kda_states.size();
         pargs.kda_ckpt_count = kda_ckpts->n;
+        // The pass is kept only if no row-coupled fallback ran in it: trace the MoE fallback flags and the MLA paths.
+        engine.pf_row_coupled = 0u;
+        pargs.out_row_coupled = &engine.pf_row_coupled;
+        if (engine.pf_v7_ws.moe_sign_trace &&
+            cudaMemsetAsync(engine.pf_v7_ws.moe_sign_trace, 0, size_t(KIMI_NUM_LAYERS) * 4u * sizeof(uint32_t),
+                            st) == cudaSuccess) {
+            pargs.moe_sign_trace = engine.pf_v7_ws.moe_sign_trace;
+        } else {
+            engine.pf_row_coupled = 1u;  // untraced: counts as coupled, so the pass is redone
+        }
         for (uint32_t i = 0u; i < kda_ckpts->n; i++) {
             pargs.kda_ckpt_rows[i]  = kda_ckpts->rows[i];
             pargs.kda_ckpt_state[i] = st_slab ? st_slab + uint64_t(kda_ckpts->slots[i]) * nk * SCHED_KDA_STATE_FLOATS

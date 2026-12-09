@@ -1401,19 +1401,68 @@ SchedStatus sched_v7_c1_finalize_step(
     return SCHED_OK;
 }
 
-SchedStatus sched_v7_c1_reserve_kda_ckpts(SchedEngine* eng, uint32_t seq_id, uint32_t n, uint32_t* out_slots) {
-    if (!eng || seq_id >= eng->cfg.max_seqs || n == 0u || !out_slots) return SCHED_ERR_INVALID_ARG;
+// A merged pass is admitted only if its extra pages and checkpoint slots are free now: KV pages up to `pass_end`,
+// `n_ckpt` checkpoint slots and a copy-on-write root if the root is shared, all without reclaiming a prefix-cache
+// entry, so it never takes more than the chunk plan would at this moment plus what is idle.
+static bool c1_merged_pass_fits(SchedEngine* eng, const kimi::sched::SequenceState& seq, uint32_t pass_end,
+                                uint32_t n_ckpt) {
+    const uint32_t need_pages = (pass_end + SCHED_PAGE_TOKENS - 1u) >> SCHED_PAGE_SHIFT;
+    if (need_pages > eng->cfg.max_seq_pages) return false;
+    const uint32_t cur_pages = static_cast<uint32_t>(seq.kv_pages.size());
+    const uint32_t new_pages = (need_pages > cur_pages) ? (need_pages - cur_pages) : 0u;
+    const bool root_private = eng->kda_pool.in_prefix_cache[seq.kda_root_slot] == 0u &&
+                              eng->kda_pool.refcount[seq.kda_root_slot] == 1u;
+    return eng->admission_fits(new_pages, n_ckpt + (root_private ? 0u : 1u),
+                               eng->kv_pool.head_pages(cur_pages, new_pages));
+}
+
+SchedStatus sched_v7_c1_prepare_prefill_pass(SchedEngine* eng, uint32_t seq_id, uint32_t chunk_end, uint32_t pass_end,
+                                             uint32_t n_ckpt, uint32_t* out_kda_sync_slot, uint32_t* out_need_kda_sync,
+                                             uint32_t* out_ckpt_slots, uint32_t* out_merged,
+                                             uint32_t* out_pages_before, cudaStream_t stream) {
+    if (!eng || seq_id >= eng->cfg.max_seqs || !out_ckpt_slots || !out_merged || !out_pages_before ||
+        n_ckpt > SCHED_V7_C1_MAX_KDA_CKPTS || pass_end < chunk_end) {
+        return SCHED_ERR_INVALID_ARG;
+    }
     if (eng->fault != SCHED_OK) return SCHED_ERR_CUDA;  // sched_v7_fault_status
-    if (eng->seqs[seq_id].state != SCHED_SEQ_PREFILL) return SCHED_ERR_STATE;
-    if (!eng->ensure_admission(0u, n)) return SCHED_ERR_ADMISSION;
-    for (uint32_t i = 0u; i < n; i++) {
-        out_slots[i] = eng->kda_pool.alloc_slot();
-        if (out_slots[i] == SCHED_INVALID_SLOT) {
-            for (uint32_t j = 0u; j < i; j++) eng->kda_pool.release_immediate(out_slots[j], false);
+    *out_merged = 0u;
+    auto& seq = eng->seqs[seq_id];
+    *out_pages_before = static_cast<uint32_t>(seq.kv_pages.size());
+    eng->reclaim_all(eng->completed_epoch);
+    const bool merge = n_ckpt > 0u && pass_end > chunk_end && seq.state == SCHED_SEQ_PREFILL &&
+                       seq.kda_root_slot < eng->kda_pool.total_slots && c1_merged_pass_fits(eng, seq, pass_end, n_ckpt);
+    if (!merge) {
+        return sched_v7_c1_prepare_step(eng, seq_id, chunk_end, 1u, 1u, out_kda_sync_slot, out_need_kda_sync, stream);
+    }
+    const SchedStatus st = sched_v7_c1_prepare_step(eng, seq_id, pass_end, 1u, 1u, out_kda_sync_slot,
+                                                    out_need_kda_sync, stream);
+    if (st != SCHED_OK) return st;  // prepare_step returned its own pages
+    for (uint32_t i = 0u; i < n_ckpt; i++) {
+        out_ckpt_slots[i] = eng->kda_pool.alloc_slot();
+        if (out_ckpt_slots[i] == SCHED_INVALID_SLOT) {  // not reached: the slots were free above
+            sched_v7_c1_unprepare_prefill_pass(eng, seq_id, *out_pages_before, out_ckpt_slots, i);
             return SCHED_ERR_ADMISSION;
         }
     }
+    *out_merged = 1u;
     return SCHED_OK;
+}
+
+void sched_v7_c1_unprepare_prefill_pass(SchedEngine* eng, uint32_t seq_id, uint32_t pages_before,
+                                        const uint32_t* ckpt_slots, uint32_t n_ckpt) {
+    if (!eng || seq_id >= eng->cfg.max_seqs) return;
+    if (ckpt_slots) {
+        for (uint32_t i = 0u; i < n_ckpt; i++) eng->kda_pool.release_immediate(ckpt_slots[i], false);
+    }
+    auto& seq = eng->seqs[seq_id];
+    // The pages were reserved by this prepare and never written: they return to the pool at once.
+    while (seq.kv_pages.size() > pages_before) {
+        eng->kv_pool.release_immediate(seq.kv_pages.back(), false);
+        seq.kv_pages.pop_back();
+    }
+    seq.all_pages_replicated = true;
+    for (uint32_t p : seq.kv_pages) seq.all_pages_replicated &= (p & SCHED_PAGE_REPL_BIT) != 0u;
+    if (seq.d_page_table_synced > pages_before) seq.d_page_table_synced = pages_before;
 }
 
 SchedStatus sched_v7_c1_finalize_prefill_ckpt(SchedEngine* eng, uint32_t seq_id, uint32_t count, uint32_t ckpt_slot) {

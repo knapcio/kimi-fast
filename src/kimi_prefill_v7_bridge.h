@@ -211,6 +211,7 @@ struct PrefillV7Workspace {
     size_t                          moe_sign_cache_bytes                 = 0u;
     const uint8_t*                  moe_sign_cache_blobs[KIMI_NUM_LAYERS] = {};     // host pointer tag per layer
     uint8_t                         moe_sign_cache_mask[KIMI_NUM_LAYERS]  = {};     // bit0=in verified, bit1=out verified
+    uint32_t*                       moe_sign_trace                       = nullptr; // [KIMI_NUM_LAYERS][4] PrefillV7RunArgs::moe_sign_trace (nullable)
     kimi_v7::SharedK2PrefillScratch shk2_sc{};
     kimi_v7::KdaWyScratch           kda_sc{};
     kimi_v7::FlashMlaV7Scratch      mla_sc{};
@@ -380,6 +381,13 @@ struct PrefillV7RunArgs {
     uint32_t                     kda_ckpt_rows[kKdaCkptMax]   = {};
     float*                       kda_ckpt_state[kKdaCkptMax]  = {};
     __nv_bfloat16*               kda_ckpt_conv[kKdaCkptMax]   = {};
+
+    // Row-coupling report of this chunk (both nullable). moe_sign_trace: device [num_layers][4], the routed MoE's
+    // chunk-wide fallback flags of layer l at [4l..4l+3] (kimi_v7::launch_moe_prefill_v7 sign_trace); entries of layers
+    // without routed MoE are left as they were. out_row_coupled (host): incremented once per MLA layer that ran a path
+    // whose result for a row can depend on the chunk's other rows.
+    uint32_t*                    moe_sign_trace               = nullptr;
+    uint32_t*                    out_row_coupled              = nullptr;
 };
 
 // Executes one full prefill chunk of M tokens (1 <= M <= ws.cfg.max_chunk_m) across all args.num_layers!

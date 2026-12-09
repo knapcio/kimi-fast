@@ -10,7 +10,7 @@
 //   8. Replicated shared K2 + router: row-owner fold of all six TP shards == TP6 partials folded in rank order
 //   9. Fused MoE Down finalize + ReduceScatter staging: 6-rank fold parity
 //  10. One prefill pass with interior KDA checkpoints == consecutive passes (KDA, routed MoE, dense MXFP8);
-//      `test_prefill_v7 <model_dir> 10` runs it alone
+//      not in the default set: `test_prefill_v7 <model_dir> 10` runs it alone
 #include "dense_mxfp8_v7.cuh"
 #include "kda_wy_v7.cuh"
 #include "dsa_tc_prefill_v7.cuh"
@@ -4015,7 +4015,8 @@ static bool t10_kda_case(const kimi::LoadedLayer& l1, const T10Split& sp, int in
 
 // Routed MoE rows of one split: one launch over all rows vs one launch per part (same rows, same routing).
 // `fallback_row` < M gets gate 5000 on every slot (a post-WHT sign-fallback row); returns the differing rows.
-static uint64_t t10_moe_case(const MoeTestBufs& b, const T10Split& sp, uint32_t fallback_row, bool& launch_ok) {
+static uint64_t t10_moe_case(const MoeTestBufs& b, const T10Split& sp, uint32_t fallback_row, bool& launch_ok,
+                             uint32_t* d_trace, bool& fallback_traced) {
     uint32_t M = 0u;
     for (uint32_t p : sp.parts) M += p;
     std::vector<uint32_t> ht(size_t(M) * KIMI_TOP_K);
@@ -4032,7 +4033,8 @@ static uint64_t t10_moe_case(const MoeTestBufs& b, const T10Split& sp, uint32_t 
     CHECK_CUDA(cudaMemsetAsync(b.d_out1, 0x7F, size_t(M) * row_f * 4, b.stream));
     CHECK_CUDA(cudaMemsetAsync(b.d_out2, 0xA5, size_t(M) * row_f * 4, b.stream));
     launch_ok &= kimi_v7::launch_moe_prefill_v7(b.d_lat, b.d_tids, b.d_tg, b.blobs, b.d_out1, M, *b.sc_ext,
-                                                b.stream, b.d_ext, 6500u);
+                                                b.stream, b.d_ext, 6500u, nullptr, -1, -1, nullptr,
+                                                kimi::MoeLayout::Full, d_trace);
     uint32_t r0 = 0u;
     for (uint32_t p : sp.parts) {
         launch_ok &= kimi_v7::launch_moe_prefill_v7(b.d_lat + size_t(r0) * row_f, b.d_tids + size_t(r0) * 16u,
@@ -4046,6 +4048,8 @@ static uint64_t t10_moe_case(const MoeTestBufs& b, const T10Split& sp, uint32_t 
     for (uint32_t r = 0; r < M; r++) {
         rows_diff += (std::memcmp(&h1[size_t(r) * row_f], &h2[size_t(r) * row_f], row_f * 4) != 0) ? 1u : 0u;
     }
+    const std::vector<uint32_t> tr = t10_d2h(d_trace, 4u);
+    fallback_traced = (tr[0] != 0u && tr[2] == 0u) || (tr[1] != 0u && tr[3] == 0u);
     return rows_diff;
 }
 
@@ -4131,22 +4135,27 @@ static bool t10_moe_all(const kimi::LoadedLayer& l1, cudaStream_t stream) {
     CHECK_CUDA(cudaMalloc(&b.d_ext, 6500ull * KIMI_ROUTED_HIDDEN * 4));
     CHECK_CUDA(cudaMemcpy(b.d_lat, h_lat.data(), n_max * 2, cudaMemcpyHostToDevice));
     CHECK_CUDA(sc.alloc(false) ? cudaSuccess : cudaErrorUnknown);
+    uint32_t* d_trace = nullptr;
+    CHECK_CUDA(cudaMalloc(&d_trace, 4u * sizeof(uint32_t)));
     bool ok = true;
     for (const T10Split& sp : kT10Splits) {
-        bool launch_ok = true;
-        const uint64_t rows = t10_moe_case(b, sp, UINT32_MAX, launch_ok);
-        printf("  [MoE %-16s] one pass vs parts differing rows=%llu\n", sp.name, (unsigned long long)rows);
-        ok &= launch_ok && rows == 0ull;
+        bool launch_ok = true, traced = true;
+        const uint64_t rows = t10_moe_case(b, sp, UINT32_MAX, launch_ok, d_trace, traced);
+        printf("  [MoE %-16s] one pass vs parts differing rows=%llu, fallback traced=%d (expected 0)\n", sp.name,
+               (unsigned long long)rows, traced ? 1 : 0);
+        ok &= launch_ok && rows == 0ull && !traced;
     }
     {
-        // Fallback event: a gate-5000 row in the last part trips the chunk-wide post-WHT fallback.
+        // Fallback event: a gate-5000 row in the last part trips the chunk-wide post-WHT fallback. The engine sees it
+        // in the trace and redoes such a pass with the chunk plan, so the differing rows are information only.
         const T10Split& sp = kT10Splits[1];
-        bool launch_ok = true;
-        const uint64_t rows = t10_moe_case(b, sp, 512u + 256u + 7u, launch_ok);
-        printf("  [MoE %-16s fallback row in last part] differing rows=%llu (expected > 0: fallback is per pass; "
-               "information only)\n", sp.name, (unsigned long long)rows);
-        ok &= launch_ok;
+        bool launch_ok = true, traced = false;
+        const uint64_t rows = t10_moe_case(b, sp, 512u + 256u + 7u, launch_ok, d_trace, traced);
+        printf("  [MoE %-16s fallback row in last part] differing rows=%llu (information), fallback traced=%d "
+               "(expected 1)\n", sp.name, (unsigned long long)rows, traced ? 1 : 0);
+        ok &= launch_ok && traced;
     }
+    cudaFree(d_trace);
     sc.free();
     cudaFree(b.d_lat); cudaFree(b.d_tids); cudaFree(b.d_tg); cudaFree(b.d_out1); cudaFree(b.d_out2);
     cudaFree(b.d_ext);
@@ -4166,7 +4175,7 @@ static bool test_one_pass_ckpt_v7(const kimi::LoadedLayer& l1, cudaStream_t stre
     sc.free();
     ok &= t10_moe_all(l1, stream);
     ok &= t10_dense_all(l1, stream);
-    printf("  [10] verdict: %s\n", ok ? "PASS (bit-identical without fallback events)" : "FAIL");
+    printf("  [10] verdict: %s\n", ok ? "PASS (bit-identical without fallback events; fallback traced)" : "FAIL");
     return ok;
 }
 
@@ -4216,16 +4225,15 @@ int main(int argc, char** argv) {
     bool ok7 = test_dsa_owner_merge_v7(stream);
     bool ok8 = test_replicated_shared_router_v7(model_dir, l1, stream);
     bool ok9 = test_moe_rs_fused_v7(l1, stream);
-    bool ok10 = test_one_pass_ckpt_v7(l1, stream);
 
     CHECK_CUDA(cudaStreamDestroy(stream));
 
     printf("\n===========================================================================\n");
     printf("SUMMARY: [1] dense_mxfp8=%s  [2] kda_wy=%s  [3] dsa_tc=%s  [4] flash_mla=%s  [5] shared_k2=%s  [6] moe=%s"
-           "  [7] dsa_owner_merge=%s  [8] replicated_shared_router=%s  [9] moe_rs_fused=%s  [10] one_pass_ckpt=%s\n",
+           "  [7] dsa_owner_merge=%s  [8] replicated_shared_router=%s  [9] moe_rs_fused=%s\n",
            ok1 ? "PASS" : "FAIL", ok2 ? "PASS" : "FAIL", ok3 ? "PASS" : "FAIL",
            ok4 ? "PASS" : "FAIL", ok5 ? "PASS" : "FAIL", ok6 ? "PASS" : "FAIL", ok7 ? "PASS" : "FAIL",
-           ok8 ? "PASS" : "FAIL", ok9 ? "PASS" : "FAIL", ok10 ? "PASS" : "FAIL");
+           ok8 ? "PASS" : "FAIL", ok9 ? "PASS" : "FAIL");
     printf("===========================================================================\n");
-    return (ok1 && ok2 && ok3 && ok4 && ok5 && ok6 && ok7 && ok8 && ok9 && ok10) ? 0 : 1;
+    return (ok1 && ok2 && ok3 && ok4 && ok5 && ok6 && ok7 && ok8 && ok9) ? 0 : 1;
 }

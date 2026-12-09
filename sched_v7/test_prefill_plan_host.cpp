@@ -151,15 +151,21 @@ struct PassRun {
     bool within_bounds = true;    // every pass <= its path's chunk bound, every interior checkpoint inside its pass
 };
 
-static PassRun run_passes(const Config& cfg, uint32_t origin, uint32_t start, uint32_t n_prompt, bool one_pass) {
+// Merge limits that never refuse (the plan alone), and the engine's on a 256K two-stage workspace.
+static const SchedV7C1MergeLimits kAnyMerge = {0u, 0u, 0xFFFFFFFFu};
+static const SchedV7C1MergeLimits kEngineLimits = {2048u, 16384u, 262144u};
+
+static PassRun run_passes(const Config& cfg, uint32_t origin, uint32_t start, uint32_t n_prompt, bool one_pass,
+                          const SchedV7C1MergeLimits* lim = &kAnyMerge) {
     PassRun run;
     const uint32_t ctx_limit = cfg.sharded ? (n_prompt < cfg.kv_cap ? n_prompt : cfg.kv_cap) : n_prompt;
     for (uint32_t pos = start; pos < n_prompt;) {
         const bool replicated = !cfg.sharded || (origin == 0u && pos < ctx_limit) || n_prompt <= 2048u;
         const SchedV7C1PrefillPass p = replicated
-            ? sched_v7_c1_prefill_pass(pos, n_prompt, ctx_limit, cfg.max_chunk, true, one_pass)
-            : sched_v7_c1_prefill_pass(pos, n_prompt, n_prompt, cfg.sh_max, false, one_pass);
-        if (p.len == 0u || run.ends.size() > 100000u) {
+            ? sched_v7_c1_prefill_pass(pos, n_prompt, ctx_limit, cfg.max_chunk, true, one_pass ? lim : nullptr)
+            : sched_v7_c1_prefill_pass(pos, n_prompt, n_prompt, cfg.sh_max, false, one_pass ? lim : nullptr);
+        if (p.len == 0u || p.chunk == 0u || run.ends.size() > 100000u ||
+            (p.n_ckpt == 0u && p.len != p.chunk) || (p.n_ckpt > 0u && p.chunk != p.ckpt[0] - pos)) {
             CHECK(false);
             break;
         }
@@ -218,7 +224,7 @@ static void test_one_pass_follow_ups() {
     // 100K-token history plus a 1,500-token tool result: chunks [1024, 256, 220] become one pass.
     const uint32_t hit = 98304u, n = hit + 1500u;
     CHECK((run_ends(cfg, hit, hit, n, new_plan) == std::vector<uint32_t>{hit + 1024u, hit + 1280u, n}));
-    const SchedV7C1PrefillPass p = sched_v7_c1_prefill_pass(hit, n, n, cfg.sh_max, false, true);
+    const SchedV7C1PrefillPass p = sched_v7_c1_prefill_pass(hit, n, n, cfg.sh_max, false, &kEngineLimits);
     CHECK(p.len == 1500u && p.n_ckpt == 2u && p.ckpt[0] == hit + 1024u && p.ckpt[1] == hit + 1280u);
 }
 
@@ -242,6 +248,27 @@ static void test_one_pass_cold_prompts() {
     CHECK(on.ends[7] == 30720u && on.ends[8] == 33000u);
 }
 
+// The engine's limits keep every merged pass on one attention path: no merge from below 2,048 tokens, across the
+// one-/two-stage split at 16,384, or past the 256K full-prefix range; checkpoints stay those of the chunk plan.
+static void test_one_pass_limits() {
+    const Config cfg = kConfigs[0];
+    for (uint32_t hit = 256u; hit <= 300000u; hit += (hit < 20000u ? 256u : 29u * kPage)) {
+        for (uint32_t fresh : {30u, 286u, 903u, 1500u, 4000u}) {
+            const uint32_t n = hit + fresh;
+            const SchedV7C1PrefillPass p = sched_v7_c1_prefill_pass(hit, n, n, cfg.sh_max, false, &kEngineLimits);
+            const uint32_t first_end = hit + p.chunk;
+            const bool crosses = first_end <= 16384u && n > 16384u;
+            if (p.n_ckpt > 0u) {
+                CHECK(hit >= 2048u && n <= 262144u && !crosses);
+            } else if (hit >= 2048u && n <= 262144u && !crosses && fresh <= cfg.sh_max) {
+                CHECK(p.len == p.chunk && hit + p.len == n);  // nothing to merge: one chunk already
+            }
+            const PassRun on = run_passes(cfg, hit, hit, n, true, &kEngineLimits);
+            CHECK(on.ckpts == aligned_only(run_ends(cfg, hit, hit, n, new_plan)));
+        }
+    }
+}
+
 int main() {
     test_aligned_starts_unchanged();
     test_unaligned_restarts_register_every_block();
@@ -249,6 +276,7 @@ int main() {
     test_one_pass_keeps_checkpoints();
     test_one_pass_follow_ups();
     test_one_pass_cold_prompts();
+    test_one_pass_limits();
     if (g_failures != 0) {
         std::fprintf(stderr, "test_prefill_plan_host: %d failure(s)\n", g_failures);
         return 1;

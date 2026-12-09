@@ -40,20 +40,20 @@ extern "C" {
 // 4: the concurrent prefill slice goes to the shortest remaining prompt with aging, falling back past refused
 //    candidates (prefill_pick.h); a C=1 prefill returns to the caller after every page-aligned chunk with one status
 //    vote per call, and an unaligned C=1 start stops at a page boundary (prefill_plan.h). Taken by the engine.
-// Bit 16 (not a version step, so it composes with later bumps): KIMI_PREFILL_ONE_PASS=1, the one-pass C=1 prefill
-// plan (sched_v7_c1_prefill_pass) with interior KDA checkpoints.
 //
 // One prefill pass per follow-up turn (compile time, `-DKIMI_PREFILL_ONE_PASS=0|1`, default 0; prefill_plan.h).
 // 1: once the rest of a sharded-path prompt fits in one chunk it runs as one forward pass, with the KDA checkpoints of
-// the chunks it replaces taken inside the pass; same checkpoint positions and KDA slots. Only the engine reads it
-// (this policy version and the plan call); the scheduler library has no setting.
+// the chunks it replaces taken inside the pass; same checkpoint positions, and a pass in which a row-coupled fallback
+// ran is redone with the chunk plan, so every published state equals the chunk plan's. Only the engine reads it; it
+// changes which collectives run, so ranks agree on it through StartupDigest.use_prefill_v7 bit 1, not through this
+// version (which stays a plain counter for the scheduler's own decisions).
 #ifndef KIMI_PREFILL_ONE_PASS
 #define KIMI_PREFILL_ONE_PASS 0
 #endif
 #if KIMI_PREFILL_ONE_PASS != 0 && KIMI_PREFILL_ONE_PASS != 1
 #error "KIMI_PREFILL_ONE_PASS must be 0 or 1"
 #endif
-#define SCHED_V7_DECISION_POLICY_VERSION (4u | (KIMI_PREFILL_ONE_PASS ? (1u << 16) : 0u))
+#define SCHED_V7_DECISION_POLICY_VERSION 4u
 
 // KDA per-layer TP6 tensor sizes (matches kimi_fast.h & kernels_kda_mla.cu)
 #define SCHED_KDA_HEADS_TP6       KIMI_HEADS_TP6      // 16
@@ -648,17 +648,30 @@ SchedStatus sched_v7_c1_finalize_step(
     uint32_t kda_sync_slot,
     cudaStream_t stream);
 
-// Interior KDA checkpoints of one C=1 prefill pass (sched_v7/prefill_plan.h, KIMI_PREFILL_ONE_PASS):
-//   1) `sched_v7_c1_reserve_kda_ckpts`, with the pass's prepare step and before the forward: `n` fresh KDA slots
-//      (admission as for a writable root), owned by the pass; the forward writes each one completely.
-//   2) `sched_v7_c1_finalize_prefill_ckpt`, after the forward and a stream synchronization, once per checkpoint in
-//      order: advances the prefill by `count` tokens to the checkpoint's page boundary and registers the completed
-//      blocks with `ckpt_slot` as their KDA checkpoint (what sched_v7_c1_finalize_step does there with the root).
-//      The pass then finalizes its last part with sched_v7_c1_finalize_step as before.
-//   3) `sched_v7_c1_release_kda_ckpts`: drops the pass's reference to each slot (the prefix cache keeps its own on
-//      a registered one; any other returns to the free list), after its finalize or when the pass did not get there
-//      (a rejected prepare, a failed forward). The forward that wrote the slots, if it ran, has been synchronized.
-SchedStatus sched_v7_c1_reserve_kda_ckpts(SchedEngine* eng, uint32_t seq_id, uint32_t n, uint32_t* out_slots);
+// Interior KDA checkpoints of one merged C=1 prefill pass (sched_v7/prefill_plan.h, KIMI_PREFILL_ONE_PASS):
+//   1) `sched_v7_c1_prepare_prefill_pass` in place of sched_v7_c1_prepare_step: if the pass's extra KV pages (to
+//      `pass_end`), its `n_ckpt` checkpoint slots and a copy-on-write root are all free now, without reclaiming any
+//      prefix-cache entry, it prepares the step to `pass_end` and allocates the slots (`*out_merged` = 1);
+//      otherwise it prepares the step to `chunk_end` exactly as sched_v7_c1_prepare_step does (`*out_merged` = 0),
+//      so the merge never needs more than the chunk plan at that moment. The decision reads only pool state, which
+//      is identical on every rank. `*out_pages_before` is the page count before the call.
+//   2) `sched_v7_c1_unprepare_prefill_pass`: undoes a merged prepare that was not agreed by every rank (or whose
+//      forward never ran): the slots and the pages beyond `pages_before` return to their pools. The root's
+//      copy-on-write stays, as for any agreed-away prepare (same state, private slot).
+//   3) `sched_v7_c1_finalize_prefill_ckpt`, after the pass was agreed, once per checkpoint in order: advances the
+//      prefill by `count` tokens to the checkpoint's page boundary and registers the completed blocks with
+//      `ckpt_slot` as their KDA checkpoint (what sched_v7_c1_finalize_step does there with the root). The pass then
+//      finalizes its last part with sched_v7_c1_finalize_step as before.
+//   4) `sched_v7_c1_release_kda_ckpts`: drops the pass's reference to each slot (the prefix cache keeps its own on
+//      a registered one; any other returns to the free list), after its finalize or when the pass did not get there.
+//      The forward that wrote the slots, if it ran, has been synchronized.
+#define SCHED_V7_C1_MAX_KDA_CKPTS 3u
+SchedStatus sched_v7_c1_prepare_prefill_pass(SchedEngine* eng, uint32_t seq_id, uint32_t chunk_end, uint32_t pass_end,
+                                             uint32_t n_ckpt, uint32_t* out_kda_sync_slot, uint32_t* out_need_kda_sync,
+                                             uint32_t* out_ckpt_slots, uint32_t* out_merged,
+                                             uint32_t* out_pages_before, cudaStream_t stream);
+void sched_v7_c1_unprepare_prefill_pass(SchedEngine* eng, uint32_t seq_id, uint32_t pages_before,
+                                        const uint32_t* ckpt_slots, uint32_t n_ckpt);
 SchedStatus sched_v7_c1_finalize_prefill_ckpt(SchedEngine* eng, uint32_t seq_id, uint32_t count, uint32_t ckpt_slot);
 void sched_v7_c1_release_kda_ckpts(SchedEngine* eng, const uint32_t* slots, uint32_t n);
 
