@@ -11,6 +11,7 @@ uint32_t get_synced_dsa_scr_cap(const BatchExecArena* ba);
 uint32_t get_synced_dsa_scr_rows(const BatchExecArena* ba);
 void     note_synced_dsa_scr(const BatchExecArena* ba, uint32_t need_keys, uint32_t need_rows);
 void     reset_synced_dsa_scr(const BatchExecArena* ba);
+bool     decode_graph_cache_legacy();
 
 KimiEngine::~KimiEngine() {
     if (comm) kimi_comm_v5_inject_error(comm, COMM_V5_ERR_STOPPED);
@@ -1062,7 +1063,10 @@ struct EngineInit {
             local_d.spec_dyn_m            = 1u |
                                             (((eng->conc_pf_chunk >> SCHED_PAGE_SHIFT) & 0x1Fu) << 1u) |
                                             ((eng->conc_pf_min_rem & 0x1FFFu) << 6u) |
-                                            ((eng->conc_pf_dec_burst & 0x7Fu) << 19u);
+                                            ((eng->conc_pf_dec_burst & 0x7Fu) << 19u) |
+                                            // Per-kind decode graph cache: ranks with different eviction
+                                            // policies disagree on hits and stall in the capture status exchange.
+                                            (kimi::decode_graph_cache_legacy() ? 0u : (1u << 28u));
             std::memcpy(&local_d.spec_dyn_m4_bits, &eng->spec_dyn_m4_conf, sizeof(uint32_t));
             std::memcpy(&local_d.spec_dyn_m8_bits, &eng->spec_dyn_m8_conf, sizeof(uint32_t));
             local_d.decode_split_shared   = eng->opt_decode_split_shared;

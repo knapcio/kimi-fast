@@ -2,6 +2,7 @@
 #include "engine_state.h"
 #include "../comm_v5/comm_decode_v5.cuh"
 
+#include <cuda.h>
 #include <mutex>
 #include <type_traits>
 #include <unordered_map>
@@ -25,6 +26,14 @@ namespace kimi {
 static constexpr size_t KIMI_C1_GRAPH_CACHE_CAP    = KIMI_MAX_DECODE_M;
 static constexpr size_t KIMI_BATCH_GRAPH_CACHE_CAP = 4u;
 static constexpr uint32_t KIMI_C1_GRAPH_KEY_BIT    = 0x100u;  // BatchGraphKey::sharded_mode of C1ShardedPass graphs
+
+bool decode_graph_cache_legacy() { return kRawGraphCacheLegacy != 0; }
+
+// Insertion never reallocates: an executable instantiated and agreed on by all ranks cannot be stranded by a
+// throwing push_back. Per kind at most cap entries (legacy: at most 4 in total).
+static void reserve_batch_graphs(KimiEngine& e) {
+    e.batch_graphs.reserve(KIMI_C1_GRAPH_CACHE_CAP + KIMI_BATCH_GRAPH_CACHE_CAP);
+}
 
 // Frees room for one more graph of the capturing path's kind (C1 or batched; legacy: any kind) by evicting the
 // least recently used entries. Every rank sees the same key/invalidation sequence and therefore the same ticks,
@@ -50,31 +59,32 @@ static bool graph_capture_logged(uint64_t capture_no) {
     return capture_no <= 16u || (capture_no % 64u) == 0u;
 }
 
+// Diagnostics go through the driver API so that a failed probe neither sets nor clears the runtime's last-error
+// state that the engine's launch checks read. -1 / 0 mean "not available".
 static int64_t device_free_bytes() {
     size_t free_b = 0u, total_b = 0u;
-    if (cudaMemGetInfo(&free_b, &total_b) == cudaSuccess) return int64_t(free_b);
-    (void)cudaGetLastError();  // a failed probe must not surface in a later launch check
-    return 0;
+    return (cuMemGetInfo(&free_b, &total_b) == CUDA_SUCCESS) ? int64_t(free_b) : int64_t(-1);
 }
 
 static size_t graph_node_count(cudaGraph_t g) {
     size_t n = 0u;
-    if (cudaGraphGetNodes(g, nullptr, &n) != cudaSuccess) {
-        (void)cudaGetLastError();
-        return 0u;
-    }
-    return n;
+    return (cuGraphGetNodes(g, nullptr, &n) == CUDA_SUCCESS) ? n : size_t(0u);
 }
 
 static void log_graph_capture(const KimiEngine& e, const char* which, const KimiEngine::GraphCacheStats& s,
                               const KimiEngine::BatchGraphKey& k, size_t nodes, uint64_t capture_us,
-                              int64_t free_delta) {
+                              int64_t free_before, int64_t free_after) {
+    char nodes_s[24] = "n/a", free_s[32] = "n/a";
+    if (nodes > 0u) std::snprintf(nodes_s, sizeof(nodes_s), "%zu", nodes);
+    if (free_before >= 0 && free_after >= 0) {
+        std::snprintf(free_s, sizeof(free_s), "%+.1f MiB", double(free_after - free_before) / 1048576.0);
+    }
     std::fprintf(stderr,
-                 "[kimi_fast r%u] %s graph capture #%llu: rows=%u seqs=%u blks=%u send_k=%u own=%u nodes=%zu "
-                 "cached=%zu %.1f ms, replays=%llu, device free %+.1f MiB\n",
+                 "[kimi_fast r%u] %s graph capture #%llu: rows=%u seqs=%u blks=%u send_k=%u own=%u nodes=%s "
+                 "cached=%zu %.1f ms, replays=%llu, device free change %s\n",
                  e.cfg.rank, which, (unsigned long long)s.captures, k.b_cap, k.s_cap, k.max_blks_bkt, k.max_eff_bkt,
-                 k.max_own_bkt, nodes, e.batch_graphs.size(), double(capture_us) / 1000.0,
-                 (unsigned long long)s.replays, double(free_delta) / 1048576.0);
+                 k.max_own_bkt, nodes_s, e.batch_graphs.size(), double(capture_us) / 1000.0,
+                 (unsigned long long)s.replays, free_s);
 }
 
 // Rank-uniform synced DSA scratch watermark keyed by BatchExecArena*.
@@ -3091,8 +3101,16 @@ struct C1ShardedPass {
             cold.key = key;
             cold.last_use = ++e.batch_graph_tick;
             int32_t cap_rc = KIMI_BATCH_OK;
+            const size_t c1_cap = (kRawGraphCacheLegacy != 0)
+                ? ((e.sharded_kv && e.kv_pool_tokens >= 2097152u) ? 3u : 4u)
+                : KIMI_C1_GRAPH_CACHE_CAP;
+            reserve_batch_graphs(e);
+            // Evict before instantiating so a full cache peaks at cap executables. Every rank reaches this miss
+            // with the same cache; if the capture then fails, every rank returns the error with the same victim
+            // gone and nothing inserted.
+            if (kRawGraphCacheLegacy == 0) evict_batch_graphs_for_capture(e, true, c1_cap);
             const bool log_cap  = graph_capture_logged(e.c1_graph_stats.captures + 1u);
-            const int64_t free0 = log_cap ? device_free_bytes() : 0;
+            const int64_t free0 = log_cap ? device_free_bytes() : -1;
             const auto cap_t0   = std::chrono::steady_clock::now();
             size_t cap_nodes    = 0u;
             if (cudaStreamBeginCapture(st, cudaStreamCaptureModeRelaxed) != cudaSuccess) {
@@ -3114,7 +3132,7 @@ struct C1ShardedPass {
             }
             const uint64_t cap_us = uint64_t(std::chrono::duration_cast<std::chrono::microseconds>(
                 std::chrono::steady_clock::now() - cap_t0).count());
-            const int64_t free_delta = log_cap ? device_free_bytes() - free0 : 0;
+            const int64_t free1 = log_cap ? device_free_bytes() : -1;
             if (e.has_ctrl) {
                 cap_rc = e.sync_ctrl_status(cap_rc);
             }
@@ -3123,14 +3141,11 @@ struct C1ShardedPass {
                 return KIMI_FAST_ERR_CUDA;
             }
 
-            const size_t c1_cap = (kRawGraphCacheLegacy != 0)
-                ? ((e.sharded_kv && e.kv_pool_tokens >= 2097152u) ? 3u : 4u)
-                : KIMI_C1_GRAPH_CACHE_CAP;
-            evict_batch_graphs_for_capture(e, true, c1_cap);
+            if (kRawGraphCacheLegacy != 0) evict_batch_graphs_for_capture(e, true, c1_cap);
             e.batch_graphs.push_back(cold);
             e.c1_graph_stats.captures++;
             e.c1_graph_stats.capture_us += cap_us;
-            if (log_cap) log_graph_capture(e, "c1", e.c1_graph_stats, key, cap_nodes, cap_us, free_delta);
+            if (log_cap) log_graph_capture(e, "c1", e.c1_graph_stats, key, cap_nodes, cap_us, free0, free1);
             if (cudaGraphLaunch(e.batch_graphs.back().exec, st) != cudaSuccess) {
                 if (e.has_ctrl && e.comm) kimi_comm_v5_inject_error(e.comm, COMM_V5_ERR_STOPPED);
                 return KIMI_FAST_ERR_CUDA;
@@ -4134,7 +4149,7 @@ struct BatchStep {
         KimiEngine::BatchDecodeGraphEntry  cold_entry{};
         bool has_cold_entry = false;
         bool log_cap = false;
-        int64_t cap_free_delta = 0;
+        int64_t cap_free0 = -1, cap_free1 = -1;
         uint64_t cap_us = 0u;
         size_t cap_nodes = 0u;
         if (graph_eligible) {
@@ -4166,8 +4181,13 @@ struct BatchStep {
             if (prep_rc == KIMI_BATCH_OK && !launch_match) {
                 cold_entry.key = key;
                 cold_entry.last_use = ++engine.batch_graph_tick;
+                reserve_batch_graphs(engine);
+                // Evict before instantiating (peak = cap executables). Only ranks whose preparation succeeded get
+                // here; the plan digest below fails the step on every rank otherwise, and that path empties the
+                // cache everywhere.
+                if (kRawGraphCacheLegacy == 0) evict_batch_graphs_for_capture(engine, false, KIMI_BATCH_GRAPH_CACHE_CAP);
                 log_cap = graph_capture_logged(engine.batch_graph_stats.captures + 1u);
-                cap_free_delta = log_cap ? -device_free_bytes() : 0;
+                if (log_cap) cap_free0 = device_free_bytes();
                 const auto cap_t0 = std::chrono::steady_clock::now();
                 if (cudaStreamBeginCapture(st, cudaStreamCaptureModeRelaxed) != cudaSuccess) {
                     prep_rc = KIMI_BATCH_ERR_CUDA;
@@ -4186,7 +4206,7 @@ struct BatchStep {
                 }
                 cap_us = uint64_t(std::chrono::duration_cast<std::chrono::microseconds>(
                     std::chrono::steady_clock::now() - cap_t0).count());
-                if (log_cap) cap_free_delta += device_free_bytes();
+                if (log_cap) cap_free1 = device_free_bytes();
             }
         }
 
@@ -4199,6 +4219,8 @@ struct BatchStep {
                 if (any_seq_needs_dsa) {
                     engine.invalidate_batch_decode_graphs();
                     reset_synced_dsa_scr(&ba);
+                } else if (kRawGraphCacheLegacy == 0) {
+                    engine.invalidate_batch_decode_graphs();  // some ranks may have evicted for this capture
                 }
                 if (has_cold_entry && cold_entry.exec) cudaGraphExecDestroy(cold_entry.exec);
                 return (drc != KIMI_BATCH_OK) ? drc : prep_rc;
@@ -4224,13 +4246,13 @@ struct BatchStep {
                 engine.batch_graph_stats.replays++;
                 graph_hit = true;
             } else {
-                evict_batch_graphs_for_capture(engine, false, KIMI_BATCH_GRAPH_CACHE_CAP);
+                if (kRawGraphCacheLegacy != 0) evict_batch_graphs_for_capture(engine, false, KIMI_BATCH_GRAPH_CACHE_CAP);
                 engine.batch_graphs.push_back(cold_entry);
                 engine.batch_graph_stats.captures++;
                 engine.batch_graph_stats.capture_us += cap_us;
                 if (log_cap) {
                     log_graph_capture(engine, "batch", engine.batch_graph_stats, cold_entry.key, cap_nodes, cap_us,
-                                      cap_free_delta);
+                                      cap_free0, cap_free1);
                 }
                 if (cudaGraphLaunch(engine.batch_graphs.back().exec, st) != cudaSuccess) return fail_fast_closed(KIMI_BATCH_ERR_CUDA);
             }
