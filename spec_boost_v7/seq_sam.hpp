@@ -237,14 +237,30 @@ inline bool sam_mask_in_tree(uint32_t mask, uint32_t num_nodes) {
     return (mask & ~rows) == 0u && (mask & 1u) == 0u;
 }
 
+template <uint32_t N>
+class SeqSamTable;
+
+// The SAM context the C=1 path queries for bound sequence `sid` (bypass, fusion, wide-copy fallback): only a decoding
+// sequence's index is read, and only once it holds exactly the committed tokens (all_tokens minus the pending root).
+// The sequence's state is checked before the index is touched, so a sequence that is not decoding never waits for
+// its prefix ingest here.
+template <uint32_t N>
+SamGraceCtx* seq_sam_c1_query(SeqSamTable<N>& table, uint32_t sid, bool in_decode, size_t all_tokens_size) {
+    if (!in_decode) return nullptr;
+    SeqSam* s = table.get(sid);
+    return (s && size_t(s->size()) + 1u == all_tokens_size) ? s->sam : nullptr;
+}
+
 // Indexes of the scheduler slots plus one spare. Disabled (get() always null) unless enable() ran at boot.
 //
 // Prefix-cache hits are ingested on one helper thread per table (start_worker): ingest_prefix_async() queues the
-// cached prefix of a just-acquired sequence and returns; every access to that sequence's index through the table
-// (get, detach, attach, retained_tokens) first joins its job, so the engine thread never sees a half-built index,
-// and the result is a pure function of the tokens on every rank whenever the join happens. attached() and
-// has_index() report presence without joining (for code that must not wait, e.g. before a prefill pass). Jobs are
-// queued in fixed storage (one per slot): no allocation per job.
+// cached prefix of a just-acquired sequence and returns. Every access to that sequence's index through the table
+// waits only for that sequence's own job, never behind other sequences' jobs: get() runs a job the helper has not
+// started yet on the calling thread (the same pure function of the tokens) and waits for a running one; detach()
+// (release, cancel, slot reuse) drops a job not yet started and waits only for a running one. The engine thread
+// therefore never sees a half-built index, and the result is the same on every rank whenever and wherever the job
+// ran. attached() reports presence without waiting (for code that must not wait, e.g. before a prefill pass). Jobs
+// are queued in fixed storage (one per slot): no allocation per job.
 template <uint32_t N>
 class SeqSamTable {
 public:
@@ -334,10 +350,26 @@ public:
         cv_job_.notify_one();
     }
 
-    // Blocks until no ingest job for `sid` is queued or running.
-    void join(uint32_t sid) const {
+    // Makes `sid`'s index complete: a job the helper has not started is taken off the queue and run here; a running
+    // one is waited for (a join, not a poll).
+    void join(uint32_t sid) {
+        if (sid >= N || !pending_[sid].load(std::memory_order_acquire)) return;
+        Job job{};
+        {
+            std::unique_lock<std::mutex> lk(mu_);
+            if (!take_queued(sid, &job)) {
+                cv_done_.wait(lk, [&]() { return !pending_[sid].load(std::memory_order_acquire); });
+                return;
+            }
+        }
+        slots_[sid].ingest_prefix(job.tokens, job.n);
+    }
+
+    // Removes a job `sid` no longer needs: one not started is dropped, a running one is waited for.
+    void cancel(uint32_t sid) {
         if (sid >= N || !pending_[sid].load(std::memory_order_acquire)) return;
         std::unique_lock<std::mutex> lk(mu_);
+        if (take_queued(sid, nullptr)) return;
         cv_done_.wait(lk, [&]() { return !pending_[sid].load(std::memory_order_acquire); });
     }
 
@@ -345,7 +377,7 @@ public:
     // or is freed when a spare exists, so memory follows the active sequences plus one context.
     void detach(uint32_t sid) {
         if (sid >= N) return;
-        join(sid);
+        cancel(sid);
         if (!slots_[sid].sam) return;
         SeqSam& s = slots_[sid];
         s.history.release();
@@ -363,11 +395,6 @@ public:
         join(sid);
         return &slots_[sid];
     }
-    const SeqSam* get(uint32_t sid) const {
-        if (!attached(sid)) return nullptr;
-        join(sid);
-        return &slots_[sid];
-    }
     // Presence of `sid`'s index without waiting for its ingest.
     bool attached(uint32_t sid) const { return enabled_ && sid < N && slots_[sid].sam != nullptr; }
     bool ingest_pending(uint32_t sid) const { return sid < N && pending_[sid].load(std::memory_order_acquire); }
@@ -375,7 +402,7 @@ public:
     bool has_spare() const { return spare_.sam != nullptr; }
     size_t spare_capacity() const { return spare_.history.capacity(); }
     // History storage held by all slots and the spare, in tokens.
-    size_t retained_tokens() const {
+    size_t retained_tokens() {
         size_t n = spare_.history.capacity();
         for (uint32_t i = 0u; i < N; i++) {
             join(i);
@@ -390,6 +417,20 @@ private:
         uint32_t        n;
     };
 
+    // Under mu_: takes `sid`'s job off the queue if the helper has not started it (copied to *job when given).
+    bool take_queued(uint32_t sid, Job* job) {
+        if (!pending_[sid].load(std::memory_order_relaxed) || running_[sid]) return false;
+        for (uint32_t i = 0u; i < count_; i++) {
+            if (ring_[(head_ + i) % N] != sid) continue;
+            for (uint32_t j = i; j + 1u < count_; j++) ring_[(head_ + j) % N] = ring_[(head_ + j + 1u) % N];
+            count_--;
+            break;
+        }
+        if (job) *job = jobs_[sid];
+        pending_[sid].store(false, std::memory_order_release);
+        return true;
+    }
+
     void configure_thread() {
 #if defined(__linux__)
         const long ncpu = ::sysconf(_SC_NPROCESSORS_ONLN);
@@ -401,8 +442,12 @@ private:
             CPU_SET(int(c), &set);
             allowed++;
         }
-        if (allowed > 0) (void)pthread_setaffinity_np(pthread_self(), sizeof(set), &set);
-        (void)::setpriority(PRIO_PROCESS, id_t(::syscall(SYS_gettid)), 10);
+        const bool placed = allowed > 0 && pthread_setaffinity_np(pthread_self(), sizeof(set), &set) == 0;
+        const bool niced = ::setpriority(PRIO_PROCESS, id_t(::syscall(SYS_gettid)), 10) == 0;
+        if (!placed || !niced) {
+            std::fprintf(stderr, "[kimi_fast] SAM prefix-ingest helper:%s%s (it runs anyway)\n",
+                         placed ? "" : " could not keep off the proxy cores", niced ? "" : " could not lower its priority");
+        }
 #endif
     }
 
@@ -419,6 +464,7 @@ private:
                 head_ = (head_ + 1u) % N;
                 count_--;
                 job = jobs_[sid];
+                running_[sid] = true;
             }
             try {
                 if (hook_) hook_(hook_arg_);
@@ -429,6 +475,7 @@ private:
             }
             {
                 std::lock_guard<std::mutex> lk(mu_);
+                running_[sid] = false;
                 pending_[sid].store(false, std::memory_order_release);
             }
             cv_done_.notify_all();
@@ -447,6 +494,7 @@ private:
     bool stop_ = false;
     int avoid_[2] = {-1, -1};
     Job jobs_[N] = {};
+    bool running_[N] = {};  // the helper has taken this slot's job
     uint32_t ring_[N] = {};
     uint32_t head_ = 0u, count_ = 0u;
     std::atomic<bool> pending_[N] = {};

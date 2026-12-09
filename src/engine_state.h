@@ -791,8 +791,11 @@ struct KimiEngine {
             if (m.copy_count) {
                 std::copy_n(m.all_tokens.data() + src, m.copy_count - 1, m.copy_tokens);
             } else {
-                const uint32_t n = sam_grace_wide_copy(c1_sam(), m.all_tokens.data(), m.copy_history_len,
-                                                      m.copy_tokens, SCHED_MAX_BATCH_ROWS - 1u, c1_mirror_seq_id == sid);
+                // The session is read only when it is this sequence's (the C=1 mirror); otherwise only the (empty)
+                // corpus is, so no other sequence's index is touched.
+                const bool own = c1_mirror_seq_id == sid;
+                const uint32_t n = sam_grace_wide_copy(own ? c1_sam() : sam_ctx, m.all_tokens.data(),
+                                                      m.copy_history_len, m.copy_tokens, SCHED_MAX_BATCH_ROWS - 1u, own);
                 if (n) m.copy_count = n + 1u;
             }
         }
@@ -938,10 +941,9 @@ struct KimiEngine {
     // only while it holds exactly the committed tokens (all_tokens minus the pending root); during a catch-up the
     // C=1 path drafts without SAM. Both sides of the test are identical on every rank.
     SamGraceCtx* c1_sam() {
-        auto* s = c1_seq_sam();
-        if (!s) return sam_ctx;
+        if (!c1_has_seq_sam()) return sam_ctx;
         const auto& m = batch_seqs[c1_sam_sid];
-        return (m.in_decode && s->size() + 1u == m.all_tokens.size()) ? s->sam : nullptr;
+        return spec_boost::seq_sam_c1_query(seq_sams, c1_sam_sid, m.in_decode, m.all_tokens.size());
     }
     spec_boost::SessionHistory& c1_history() {
         auto* s = c1_seq_sam();

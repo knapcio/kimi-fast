@@ -30,9 +30,15 @@
 //      and the query gate is open (fusion proposes); without it the gate stays closed for 70+ steps.
 //  15. The helper's index equals the synchronous ingest of the same prefix (history, SAM answers, fused trees) for
 //      random prompts, several jobs queued at once.
-//  16. A slowed helper: the first access to the index waits for the job (join, not poll) and sees it complete.
+//  16. A helper held inside a job: the first access to the index blocks until the job finishes (join, not poll)
+//      and sees it complete.
 //  17. The helper's ingest allocates nothing.
 //  18. Release while the helper still runs waits for it; slot reuse and table teardown with queued jobs are clean.
+//  19. Release of a sequence whose job has not started returns at once (the helper is still held on another job),
+//      drops the job and leaves the slot clean; a running job is still waited for.
+//  20. The first access to a sequence whose job is queued behind another sequence's runs its own job on the calling
+//      thread instead of waiting, with the same result as the helper.
+//  21. The C=1 query of a sequence that is not decoding returns at once without waiting for its pending ingest.
 //
 // Build: make -C spec_boost_v7 test_batch_sam_host                (CUDA headers from CUDA_HOME)
 //        make -C spec_boost_v7 test_batch_sam_host HOST_STUBS=1   (no CUDA toolkit required)
@@ -41,6 +47,8 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
+#include <mutex>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -704,7 +712,8 @@ void test_hit_first_decode_step() {
     const uint32_t hit = 100000u, n_prompt = 100300u;
     // The answer re-emits a passage of the cached prefix (a file the agent read), as in a tool-call turn.
     auto text = agent_prompt(n_prompt, 14u);
-    text.insert(text.end(), text.begin() + 90000, text.begin() + 90200);
+    const std::vector<uint32_t> passage(text.begin() + 90000, text.begin() + 90200);
+    text.insert(text.end(), passage.begin(), passage.end());
     for (bool with_ingest : {true, false}) {
         Table tab;
         tab.enable(engine_cfg());
@@ -764,33 +773,64 @@ void test_async_matches_sync() {
 }
 
 struct SlowHook {
-    std::atomic<uint32_t> ran{0u};
-    uint32_t sleep_ms = 150u;
+    std::atomic<uint32_t> entered{0u}, ran{0u};
+    uint32_t sleep_ms = 30u;
 };
 void slow_hook(void* arg) {
     auto* h = static_cast<SlowHook*>(arg);
+    h->entered++;
     std::this_thread::sleep_for(std::chrono::milliseconds(h->sleep_ms));
     h->ran++;
 }
 
+// Holds the helper inside its next job until open() (the test decides when a job may finish).
+struct Latch {
+    std::mutex mu;
+    std::condition_variable cv;
+    bool is_open = false;
+    std::atomic<uint32_t> entered{0u};
+    void open() {
+        {
+            std::lock_guard<std::mutex> lk(mu);
+            is_open = true;
+        }
+        cv.notify_all();
+    }
+    void wait_entered(uint32_t n) {
+        while (entered.load() < n) std::this_thread::yield();
+    }
+};
+void latch_hook(void* arg) {
+    auto* l = static_cast<Latch*>(arg);
+    l->entered++;
+    std::unique_lock<std::mutex> lk(l->mu);
+    l->cv.wait(lk, [&]() { return l->is_open; });
+}
+
 void test_join_before_use() {
-    std::printf("[16] the first access waits for a slowed helper\n");
+    std::printf("[16] the first access blocks until the running job finishes\n");
     Table tab;
     tab.enable(engine_cfg());
-    SlowHook hook;
-    tab.set_job_hook(slow_hook, &hook);
+    Latch latch;
+    tab.set_job_hook(latch_hook, &latch);
     CHECK(tab.start_worker(kNoCores), "helper started");
     const auto prompt = agent_prompt(50000u, 16u);
     attach(tab, 2u, 60000u);
     tab.ingest_prefix_async(2u, prompt.data(), 50000u);
-    CHECK(tab.ingest_pending(2u) && tab.attached(2u), "job pending, index present without waiting");
-    const auto t0 = std::chrono::steady_clock::now();
-    const SeqSam* s = tab.get(2u);
-    const double waited = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
-    CHECK(hook.ran == 1u && s && s->size() == 50000u && !tab.ingest_pending(2u),
-          "get() returned a complete index (%u tokens) after the job", s ? s->size() : 0u);
-    CHECK(waited >= 100.0, "get() waited %.1f ms for the job", waited);
-    std::printf("  get() joined after %.1f ms\n", waited);
+    latch.wait_entered(1u);  // the helper runs this job and is held inside it
+    CHECK(tab.ingest_pending(2u) && tab.attached(2u), "job running, index present without waiting");
+    std::atomic<bool> returned{false};
+    uint32_t seen = 0u;
+    std::thread reader([&]() {
+        seen = tab.get(2u)->size();
+        returned = true;
+    });
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    CHECK(!returned.load(), "get() did not return while the job runs");
+    latch.open();
+    reader.join();
+    CHECK(returned.load() && seen == 50000u && !tab.ingest_pending(2u), "get() returned the complete index (%u)",
+          seen);
 }
 
 void test_ingest_allocates_nothing() {
@@ -814,7 +854,7 @@ void test_release_while_running() {
     std::printf("[18] release, reuse and teardown while the helper runs\n");
     const auto prompt = agent_prompt(40000u, 18u);
     SlowHook hook;
-    hook.sleep_ms = 100u;
+    uint32_t before_teardown = 0u;
     {
         Table tab;
         tab.enable(engine_cfg());
@@ -822,19 +862,92 @@ void test_release_while_running() {
         CHECK(tab.start_worker(kNoCores), "helper started");
         attach(tab, 5u, 50000u);
         tab.ingest_prefix_async(5u, prompt.data(), 40000u);
-        tab.detach(5u);  // release (or cancel) while the job runs: waits for it
-        CHECK(hook.ran == 1u && !tab.attached(5u) && tab.has_spare() && tab.retained_tokens() == 0u,
-              "release waited for the job and returned the context");
+        while (hook.entered.load() < 1u) std::this_thread::yield();  // the job is running
+        tab.detach(5u);  // release (or cancel) of a running job: waits for it
+        CHECK(hook.ran.load() == 1u && !tab.attached(5u) && tab.has_spare() && tab.retained_tokens() == 0u,
+              "release waited for the running job and returned the context");
         SeqSam& reused = attach(tab, 5u, 50000u);  // slot reuse: a fresh, empty index
         CHECK(reused.size() == 0u, "reused slot starts empty");
         tab.ingest_prefix_async(5u, prompt.data(), 1000u);
         CHECK(tab.get(5u)->size() == 1000u, "reused slot gets its own prefix");
+        before_teardown = hook.ran.load();
         attach(tab, 6u, 50000u);
         attach(tab, 7u, 50000u);
         tab.ingest_prefix_async(6u, prompt.data(), 40000u);
         tab.ingest_prefix_async(7u, prompt.data(), 30000u);
     }  // teardown with queued jobs: the helper finishes them, then exits
-    CHECK(hook.ran == 4u, "teardown ran the queued jobs (%u)", hook.ran.load());
+    CHECK(hook.ran.load() == before_teardown + 2u, "teardown ran the two queued jobs (%u -> %u)", before_teardown,
+          hook.ran.load());
+}
+
+void test_cancel_queued_job() {
+    std::printf("[19] release of a not-started job returns at once; a running job is waited for\n");
+    const auto pa = agent_prompt(40000u, 191u), pb = agent_prompt(30000u, 192u);
+    Latch latch;
+    Table tab;
+    tab.enable(engine_cfg());
+    tab.set_job_hook(latch_hook, &latch);
+    CHECK(tab.start_worker(kNoCores), "helper started");
+    attach(tab, 1u, 50000u);
+    attach(tab, 2u, 50000u);
+    tab.ingest_prefix_async(1u, pa.data(), 40000u);
+    latch.wait_entered(1u);                          // A runs, held
+    tab.ingest_prefix_async(2u, pb.data(), 30000u);  // B queued behind it
+    tab.detach(2u);                                  // returns although the helper is still held on A
+    CHECK(!tab.attached(2u) && !tab.ingest_pending(2u), "B's job dropped, slot detached");
+    SeqSam& b2 = attach(tab, 2u, 50000u);           // slot reuse: clean and empty
+    CHECK(b2.size() == 0u && !tab.ingest_pending(2u), "reused slot is empty with no job");
+    std::atomic<bool> released{false};
+    std::thread releaser([&]() {
+        tab.detach(1u);
+        released = true;
+    });
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    CHECK(!released.load(), "release of the running job A waits for it");
+    latch.open();
+    releaser.join();
+    CHECK(released.load() && !tab.attached(1u) && latch.entered.load() == 1u,
+          "A finished, then released; B's job never ran (%u job(s) entered)", latch.entered.load());
+}
+
+void test_own_job_runs_inline() {
+    std::printf("[20] a job queued behind another sequence's runs on the reader's thread\n");
+    const auto pa = agent_prompt(40000u, 201u), pb = agent_prompt(60000u, 202u);
+    Latch latch;
+    Table tab, ref;
+    tab.enable(engine_cfg());
+    ref.enable(engine_cfg());
+    tab.set_job_hook(latch_hook, &latch);
+    CHECK(tab.start_worker(kNoCores), "helper started");
+    attach(tab, 1u, 50000u);
+    attach(tab, 2u, 70000u);
+    tab.ingest_prefix_async(1u, pa.data(), 40000u);
+    latch.wait_entered(1u);  // A runs, held for the rest of the test
+    tab.ingest_prefix_async(2u, pb.data(), 60000u);
+    SeqSam* b = tab.get(2u);  // must not wait for A
+    attach(ref, 2u, 70000u).ingest_prefix(pb.data(), 60000u);
+    CHECK(b && b->size() == 60000u && same_index(*b, *ref.get(2u)) && tab.ingest_pending(1u),
+          "B complete and equal to the synchronous ingest while A still runs");
+    latch.open();
+    CHECK(tab.get(1u)->size() == 40000u && latch.entered.load() == 1u, "A finished on the helper; B never ran there");
+}
+
+void test_c1_query_not_decoding() {
+    std::printf("[21] the C=1 query of a sequence that is not decoding does not wait\n");
+    const auto p = agent_prompt(40000u, 211u);
+    Latch latch;
+    Table tab;
+    tab.enable(engine_cfg());
+    tab.set_job_hook(latch_hook, &latch);
+    CHECK(tab.start_worker(kNoCores), "helper started");
+    attach(tab, 3u, 50000u);
+    tab.ingest_prefix_async(3u, p.data(), 40000u);
+    latch.wait_entered(1u);
+    CHECK(kimi::spec_boost::seq_sam_c1_query(tab, 3u, false, 40001u) == nullptr && tab.ingest_pending(3u),
+          "a prefilling sequence: no context, no wait");
+    latch.open();
+    CHECK(kimi::spec_boost::seq_sam_c1_query(tab, 3u, true, 40001u) == tab.get(3u)->sam,
+          "the decoding sequence gets its index once complete");
 }
 
 }  // namespace
@@ -858,6 +971,9 @@ int main() {
     test_join_before_use();
     test_ingest_allocates_nothing();
     test_release_while_running();
+    test_cancel_queued_job();
+    test_own_job_runs_inline();
+    test_c1_query_not_decoding();
     if (g_fail) {
         std::printf("test_batch_sam_host: %d check(s) FAILED\n", g_fail);
         return 1;
