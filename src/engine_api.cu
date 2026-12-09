@@ -544,18 +544,27 @@ struct EngineInit {
             }
         }
 
-        // 1. Optional pack_v6 O_DIRECT-to-VMM ~12s fast boot (auto-detects rank{r}.kimi, fail-closed fallback!)
+        // 1. Optional pack_v6 O_DIRECT-to-VMM ~12s fast boot (auto-detects rank{r}.kimi). A pack file that is
+        //    present but does not load or validate fails init: the rank must not boot in another configuration.
         if (!is_loopback && loader_world == 6u) {
+            std::string pack_file;
             eng->used_pack_v6 = kimi::try_load_pack_v6_bridge(
                 cfg->pack_path, cfg->rank, cfg->world_size, eng->num_layers,
                 (cfg->enable_dspark != 0u), &eng->pack_v6_handle,
                 eng->layers, eng->embed_buf,
                 &eng->w_lm_head, &eng->s_lm_head,
                 &eng->final_norm, &eng->out_res_norm, &eng->out_res_proj,
-                eng->dspark);
+                eng->dspark, &pack_file);
+            if (!eng->used_pack_v6 && !pack_file.empty()) {
+                std::fprintf(stderr, "[kimi_fast r%u] pack %s is present but failed to load or validate (reason above); "
+                             "not falling back to safetensors. Re-pack and --verify it, remove it, or set "
+                             "KIMI_FAST_PACK_DIR=off\n", cfg->rank, pack_file.c_str());
+                delete eng;
+                return KIMI_FAST_ERR_IO;
+            }
         }
 
-        // 2. Fallback to streaming safetensors Exlr8Loader
+        // 2. No pack file for this rank: stream the safetensors with Exlr8Loader
         if (!eng->used_pack_v6) {
             kimi::Exlr8Loader loader(cfg->pack_path, cfg->rank, loader_world);
             if (!loader.load_layers_parallel(eng->layers, eng->num_layers, load_threads, true)) {

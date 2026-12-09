@@ -12,14 +12,20 @@ namespace kimi {
 struct PackV6OwnedHandle;
 
 // Attempts to locate and load a pre-packed rank{rank}.kimi shard via pack_v6 O_DIRECT-to-VMM.
-// Checks KIMI_FAST_PACK_DIR env var first, then <model_dir>/rank{rank}.kimi.
-// Fails closed (returns false, leaves out_handle == nullptr) if:
-//   - file does not exist
+// The path is $KIMI_FAST_PACK_DIR/rank{rank}.kimi when KIMI_FAST_PACK_DIR is set and non-empty ("off", "none"
+// or "0" disable packed loading), else the first of <model_dir>/rank{rank}.kimi and
+// <model_dir>/../kimi-pack-v6/rank{rank}.kimi that exists (any directory entry, a dangling symlink included).
+// Returns false and leaves out_handle == nullptr if:
+//   - no pack exists at that path (or packed loading is disabled): *out_pack_path is left empty
+//   - the file exists but fails to load (I/O error, short read, header / manifest / section checksum)
 //   - rank/world/layers mismatch
 //   - the legacy v0 compact_scales or ec_mxfp8 flags are set (v5 requires raw L1 MXFP8)
 //   - a CompactExpertScales pack has a wrong stride / MoE tensor / sign tail (LoadedLayer::moe_layout = Compact)
+//   - any required tensor is missing
+// In every case but the first, *out_pack_path names the file and a "[pack_v6 bridge] <path>: ..." line gives the
+// reason; the caller must then fail rather than boot this rank from the safetensors.
 // On success, binds all LoadedLayer[0..num_layers-1], lm_head/norms, and optional DSpark pointers
-// directly into the VMM slabs owned by *out_handle!
+// directly into the VMM slabs owned by *out_handle, and *out_pack_path is the loaded file.
 bool try_load_pack_v6_bridge(
     const std::string& model_dir,
     uint32_t rank,
@@ -34,7 +40,8 @@ bool try_load_pack_v6_bridge(
     __nv_bfloat16** out_final_norm,
     __nv_bfloat16** out_res_norm,
     __nv_bfloat16** out_res_proj,
-    LoadedDSpark& out_dspark);
+    LoadedDSpark& out_dspark,
+    std::string* out_pack_path = nullptr);
 
 void free_pack_v6_bridge(PackV6OwnedHandle* handle);
 
