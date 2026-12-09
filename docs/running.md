@@ -275,8 +275,9 @@ running on a node.
 
 - **`--peers`:** comma-separated `IPv4:port` endpoints in rank order (index 0 = `--rank 0`, ..., index 5 =
   `--rank 5`). Always give the bootstrap port (e.g. `:29500`) on every entry.
-- **`--verbs`:** comma-separated `<ib_dev>:<gid_idx>` pairs for your two ConnectX-7 RoCE rails. Find the device names
-  and RoCE v2 GID indices on each Spark with `ibv_devinfo -v`, or `rdma link show` and `show_gids`
+- **`--verbs`:** comma-separated `<ib_dev>:<gid_idx>` pairs for your two ConnectX-7 RoCE rails. Each rail uses its
+  own index (an omitted second index means the first one); startup fails if an index holds an all-zero GID. Find the
+  device names and RoCE v2 GID indices on each Spark with `ibv_devinfo -v`, or `rdma link show` and `show_gids`
   ([section 13](#find-the-roce-gid-index)).
 
 ### Scripted start and stop
@@ -646,7 +647,8 @@ settings are clamped by the engine's unified-RAM guard.
 **Not supported**
 
 - `response_format` and `tool_choice` constraints are not enforced.
-- Multimodal image parts are not supported by this text-only engine.
+- This engine is text-only: a chat message whose `content` array holds an `image_url` part, or any part type
+  other than `text`, is rejected with HTTP `400`.
 
 **Streaming tool calls**
 
