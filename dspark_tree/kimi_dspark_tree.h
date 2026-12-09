@@ -52,14 +52,22 @@ extern "C" {
 #define DSPARK_MARGIN_CAP            64.0f   // upper clamp on top1 - top2 logit margin
 #define DSPARK_MAX_LOG_ODDS          40.0f   // symmetric feature clamp [-40, 40]
 #define DSPARK_CONF_EPS              1e-6f   // raw head probability clamp [1e-6, 1 - 1e-6]
+// Measurement: 1 = every rank prints the observations fed to the acceptance estimator ("P2OBS" lines on stderr).
+#ifndef DSPARK_IRLS_OBS_LOG
+#define DSPARK_IRLS_OBS_LOG 0
+#endif
 #ifndef DSPARK_IRLS_REFIT_INTERVAL
 #define DSPARK_IRLS_REFIT_INTERVAL   100u    // decode steps between Newton-IRLS refits
 #endif
 #define DSPARK_IRLS_DAMPING          50.0f   // n / (n + 50) per-round step damping
 #define DSPARK_IRLS_L2               1e-3f   // ridge regularization on arrowhead Newton solve
 #define DSPARK_IRLS_INFO_RETENTION   0.75f   // exponential Fisher curvature retention (~400-step horizon)
+#ifndef DSPARK_IRLS_WARM_CURVATURE
 #define DSPARK_IRLS_WARM_CURVATURE   40.0f   // warm prior diagonal Fisher curvature on intercepts
+#endif
+#ifndef DSPARK_IRLS_WARM_COUNTS
 #define DSPARK_IRLS_WARM_COUNTS      200.0f  // warm prior observation counts per depth bin
+#endif
 #define DSPARK_IRLS_MAX_STEP         1.0f    // trust-region max delta per refit
 #define DSPARK_IRLS_MAX_SLOPE        4.0f    // slope upper bound [0, 4]
 #define DSPARK_IRLS_MAX_INTERCEPT    8.0f    // intercept bounds [-8, 8]

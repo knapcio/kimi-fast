@@ -14,6 +14,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdio>
 #include <cstring>
 
 namespace {
@@ -196,6 +197,13 @@ uint32_t dspark_acceptance_estimator_observe_tree(
 
     const uint32_t path_len = std::min(n_draft + 1u, DSPARK_MAX_TREE_NODES);
     uint32_t observed = 0u;
+#if DSPARK_IRLS_OBS_LOG
+    // One line per verified step with every observation fed to the estimator (depth:feature:accepted), preceded
+    // by the estimator's observation count before the step (0 marks a freshly reset estimator), for offline
+    // replay of prior and refit-interval variants.
+    char obs_buf[768];
+    int obs_len = std::snprintf(obs_buf, sizeof(obs_buf), "P2OBS obs0=%u", est->total_observations);
+#endif
     for (uint32_t k = 0u; k < path_len; k++) {
         const uint32_t p = acc_path[k];
         if (p >= tree->num_nodes || p >= DSPARK_MAX_TREE_NODES) break;
@@ -217,7 +225,16 @@ uint32_t dspark_acceptance_estimator_observe_tree(
         const double p64 = 1.0 / (1.0 + std::exp(-z64));
         accumulate_obs_f64(est, tree->depths[p], f64, p64, accepted);
         observed++;
+#if DSPARK_IRLS_OBS_LOG
+        if (obs_len > 0 && size_t(obs_len) < sizeof(obs_buf)) {
+            obs_len += std::snprintf(obs_buf + obs_len, sizeof(obs_buf) - size_t(obs_len), " %u:%.6g:%u",
+                                     tree->depths[p], f64, accepted);
+        }
+#endif
     }
+#if DSPARK_IRLS_OBS_LOG
+    std::fprintf(stderr, "%s\n", obs_buf);
+#endif
     return observed;
 }
 
