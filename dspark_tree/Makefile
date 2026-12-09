@@ -9,6 +9,14 @@ NVCCFLAGS := -O3 -std=c++17 -gencode arch=$(ARCH),code=$(CODE) -I. -I../include 
 CXXFLAGS  := -O3 -std=c++17 -I. -I../include -I../spec_boost_v7 -I$(CUDA_HOME)/include -fPIC -Wall -Wextra -fopenmp
 LDFLAGS   := -L$(CUDA_HOME)/lib64 -lcudart -lpthread -lgomp
 
+# Host-only unit tests: HOST_STUBS=1 builds without a CUDA toolkit (header stand-ins from spec_boost_v7).
+HOST_STUBS ?= 0
+ifeq ($(HOST_STUBS),1)
+HOST_CXXFLAGS := -O2 -std=c++17 -I../spec_boost_v7/host_stubs -I. -I../include -I../spec_boost_v7 -Wall -Wextra
+else
+HOST_CXXFLAGS := -O2 -std=c++17 -I. -I../include -I../spec_boost_v7 -I$(CUDA_HOME)/include -Wall -Wextra
+endif
+
 OBJS            := dspark_kernels.o dspark_w6_quant.o dspark_tree_builder.o dspark_verify_host.o dspark_margin_irls.o
 SPEC_BOOST_LIB  := ../spec_boost_v7/libkimi_spec_boost_v7.a
 SPEC_BOOST_DEPS := kimi_dspark_tree.h ../include/kimi_fast.h \
@@ -19,7 +27,7 @@ SPEC_BOOST_DEPS := kimi_dspark_tree.h ../include/kimi_fast.h \
                    ../spec_boost_v7/dspark_online_ttt.cuh ../spec_boost_v7/dspark_online_ttt.cu \
                    ../spec_boost_v7/Makefile
 
-.PHONY: all clean test
+.PHONY: all clean test test_host
 
 all: libdspark_tree.a test_dspark_tree test_coupled_gumbel_gpu
 
@@ -56,9 +64,18 @@ test_dspark_tree: target_head_test.o test_dspark_tree.cu $(OBJS) $(SPEC_BOOST_LI
 test_coupled_gumbel_gpu: test_coupled_gumbel_gpu.cu dspark_kernels.o dspark_verify_host.o dspark_kernels.cuh kimi_dspark_tree.h
 	$(NVCC) $(NVCCFLAGS) test_coupled_gumbel_gpu.cu dspark_kernels.o dspark_verify_host.o $(LDFLAGS) -o $@
 
-test: test_dspark_tree test_coupled_gumbel_gpu
+# Margin-IRLS estimator scope: per-sequence reproducibility of widths and step boundaries (no GPU).
+test_irls_host: test_irls_host.cpp dspark_margin_irls.cpp kimi_dspark_tree.h dspark_margin_math.cuh \
+                ../include/kimi_fast.h ../spec_boost_v7/spec_horizon.hpp ../spec_boost_v7/seq_irls.hpp
+	$(CXX) $(HOST_CXXFLAGS) test_irls_host.cpp dspark_margin_irls.cpp -o $@
+
+test: test_dspark_tree test_coupled_gumbel_gpu test_irls_host
 	./test_coupled_gumbel_gpu
+	./test_irls_host
 	./test_dspark_tree
 
+test_host: test_irls_host
+	./test_irls_host
+
 clean:
-	rm -f target_head_test.o $(OBJS) libdspark_tree.a test_dspark_tree test_coupled_gumbel_gpu
+	rm -f target_head_test.o $(OBJS) libdspark_tree.a test_dspark_tree test_coupled_gumbel_gpu test_irls_host

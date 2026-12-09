@@ -838,6 +838,7 @@ struct EngineInit {
         if (eng->sam_enabled && eng->has_dspark_loaded()) {
             SamGraceConfig scfg = sam_grace_default_config();
             scfg.enable_bypass = eng->sam_bypass_enabled ? 1u : 0u;
+            scfg.history_excludes_root = kimi::kSamCommittedHistory ? 1u : 0u;
             if (sam_grace_init(&scfg, &eng->sam_ctx) != KIMI_FAST_OK) {
                 eng->sam_ctx = nullptr;
             } else if (cfg->world_size > 1u && !eng->debug_bcast_tree) {
@@ -1112,10 +1113,14 @@ struct EngineInit {
                                             (((eng->conc_pf_chunk >> SCHED_PAGE_SHIFT) & 0x1Fu) << 1u) |
                                             ((eng->conc_pf_min_rem & 0x1FFFu) << 6u) |
                                             ((eng->conc_pf_dec_burst & 0x7Fu) << 19u) |
+                                            (kimi::kIrlsPerSeq ? (1u << 26u) : 0u) |
                                             (1u << 27u) |
                                             // Per-kind decode graph cache: ranks with different eviction
                                             // policies disagree on hits and stall in the capture status exchange.
-                                            (kimi::decode_graph_cache_legacy() ? 0u : (1u << 28u));
+                                            (kimi::decode_graph_cache_legacy() ? 0u : (1u << 28u)) |
+                                            (kimi::kC1ResumeDraft ? (1u << 29u) : 0u) |
+                                            (1u << 30u) |  // boot batch-arena vote (reserve_copy_arena)
+                                            (kimi::kSamCommittedHistory ? (1u << 31u) : 0u);
             std::memcpy(&local_d.spec_dyn_m4_bits, &eng->spec_dyn_m4_conf, sizeof(uint32_t));
             std::memcpy(&local_d.spec_dyn_m8_bits, &eng->spec_dyn_m8_conf, sizeof(uint32_t));
             local_d.decode_split_shared   = eng->opt_decode_split_shared;
@@ -1447,6 +1452,28 @@ struct EngineInit {
         }
         return KIMI_FAST_OK;
     }
+
+    // A C=1 wide copy runs only on an existing batch arena and otherwise falls back to narrow decode, whose MoE
+    // arithmetic differs. Allocated lazily, the arena would exist only after an earlier concurrent request (or a
+    // sharded-KV C=1 one), so the same request could take either path. With copies possible it exists from boot.
+    // Runs after the startup digest: the allocation condition uses only digested values, and every rank with the
+    // control channel votes (a rank with nothing to allocate votes success). StartupDigest spec_dyn_m bit 30 keeps
+    // builds without this vote out of the cluster.
+    KimiFastStatus reserve_copy_arena() {
+        const bool copies = eng->sched && eng->has_dspark_loaded() && eng->sam_enabled && eng->sam_bypass_enabled;
+        uint8_t ready = (!copies || eng->ensure_batch_arena_ready(false)) ? 1u : 0u;
+        uint8_t all_ready = ready;
+        if (eng->has_ctrl && !kimi_comm_v5_ctrl_allreduce_and_bytes(eng->comm, &ready, &all_ready, 1u)) {
+            delete eng;
+            return KIMI_FAST_ERR_RDMA;
+        }
+        if (!all_ready) {
+            std::fprintf(stderr, "[kimi_fast r%u] batch arena reservation failed\n", cfg->rank);
+            delete eng;
+            return KIMI_FAST_ERR_OOM;
+        }
+        return KIMI_FAST_OK;
+    }
 };
 
 }  // namespace
@@ -1484,6 +1511,8 @@ static KimiFastStatus kimi_fast_init_impl(const KimiFastConfig* cfg, uint32_t en
             rc = init.open_nvme_cache();
             if (rc != KIMI_FAST_OK) return rc;
             rc = init.init_draft_and_capture_graphs();
+            if (rc != KIMI_FAST_OK) return rc;
+            rc = init.reserve_copy_arena();
             if (rc != KIMI_FAST_OK) return rc;
         }
 
@@ -2007,6 +2036,7 @@ static KimiFastStatus c1_dspark_candidate_tree(kimi::KimiEngine* eng, const Kimi
     step_cfg.seed        = eng->sampling_seed;
     step_cfg.step_pos    = host_state->kv_len;
     step_cfg.adaptive    = 1u;
+    step_cfg.acceptance_est = eng->c1_irls;
     KimiFastStatus drc = KIMI_FAST_OK;
     if (eng->pending_dspark_ctx_preproj && eng->pending_dspark_taps > 0u) {
         drc = dspark_tree_draft_step_ctx_bf16(
@@ -2063,8 +2093,8 @@ static KimiFastStatus c1_build_spec_draft(kimi::KimiEngine* eng, const KimiStepS
                                           double* out_draft_ms) {
     const uint32_t greedy_flag = is_gumbel ? 0u : 1u;
     auto td0 = eng->timing_on ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
-    const uint32_t h_len = static_cast<uint32_t>(std::min<size_t>(eng->session_tokens.size(), 64u));
-    const uint32_t* h_tail = (h_len > 0u) ? (eng->session_tokens.data() + eng->session_tokens.size() - h_len) : nullptr;
+    uint32_t h_len = 0u;
+    const uint32_t* h_tail = eng->session.tail(64u, &h_len);
     const bool use_local_sam = !eng->debug_bcast_tree;
 
     if (eng->sam_ctx && eng->sam_bypass_enabled && h_len > 0u) {
@@ -2157,6 +2187,7 @@ static void stage_pending_c1_irls(kimi::KimiEngine* eng, const DSparkDraftTree& 
     if (!eng || !eng->dspark_ctx) return;
     auto& p = eng->pending_c1_irls;
     p.valid         = true;
+    p.est           = eng->c1_irls;
     p.tree          = draft_tree;
     p.n_draft       = n_draft;
     p.bonus         = bonus;
@@ -2170,10 +2201,8 @@ static void flush_pending_c1_irls(kimi::KimiEngine* eng) {
     eng->pending_c1_irls.valid = false;
     if (!eng->dspark_ctx) return;
     const auto& p = eng->pending_c1_irls;
-    if (dspark_tree_observe_verify(eng->dspark_ctx, &p.tree, p.acc_draft, p.acc_path,
-                                   p.n_draft, p.bonus, p.sam_node_mask) > 0u) {
-        dspark_tree_step_irls(eng->dspark_ctx);
-    }
+    dspark_tree_observe_step(eng->dspark_ctx, p.est, &p.tree, p.acc_draft, p.acc_path,
+                             p.n_draft, p.bonus, p.sam_node_mask);
 }
 
 static int32_t fail_c1_post_verify(kimi::KimiEngine* eng, int32_t rc) {
@@ -2197,9 +2226,8 @@ static void c1_note_spec_commit(kimi::KimiEngine* eng, const KimiStepState* host
     uint32_t committed_toks[KIMI_MAX_DECODE_M];
     committed_toks[0] = host_state->tokens[0];
     for (uint32_t i = 0; i < n_draft && (i + 1u) < total_out; i++) committed_toks[i + 1u] = acc_draft[i];
-    eng->session_tokens.insert(eng->session_tokens.end(), committed_toks, committed_toks + total_out);
+    eng->session.append(eng->sam_ctx, committed_toks, total_out);
     if (eng->sam_ctx) {
-        sam_grace_ingest_session(eng->sam_ctx, committed_toks, total_out);
         // Bypass trees are SAM-only by construction (also on ranks that only received the tree).
         const uint32_t sam_mask = sam_bypassed ? 0xFFFFFFFFu : sam_stats.sam_node_mask;
         sam_grace_observe_path(eng->sam_ctx, sam_mask, draft_tree.num_nodes, acc_path, n_draft);
@@ -2230,6 +2258,7 @@ KimiFastStatus exec_verify_local(kimi::KimiEngine* eng, const KimiStepState* hos
     if (out_used_sharded_dyn) *out_used_sharded_dyn = false;
     eng->last_verify_edv = false;
     eng->pending_c1_irls.valid = false;
+    eng->c1_irls = eng->irls_table.select(kimi::kIrlsPerSeq, scheduler_backed, host_state->seq_id);
     const uint32_t pos_cap = (scheduler_backed && eng->sharded_kv) ? eng->max_context_tokens : eng->kv_cap;
     const uint32_t spec_cap = kimi::spec_boost::spec_horizon_row_cap(
         eng->dspark_budget_B(), host_state->kv_len, pos_cap, KIMI_IDX_KEEP, max_accept_cap);
@@ -2423,6 +2452,10 @@ KimiFastStatus exec_verify_local(kimi::KimiEngine* eng, const KimiStepState* hos
         KimiFastStatus crc = exec_commit_local(eng, p0, 1u, !use_sharded_dyn);
         if (crc != KIMI_FAST_OK) return crc;
     }
+    // A one-row step commits its root (in place, or just above).
+    if (kimi::kSamCommittedHistory && eff_state.active_rows == 1u) {
+        eng->session.append(eng->sam_ctx, eff_state.tokens, 1u);
+    }
 
     if ((out_accepted_tokens && out_num_accepted) || (top_logprobs > 0u && eng->graphs_captured) || out_acc_path) {
         if (cudaStreamSynchronize(eng->stream_main) != cudaSuccess) return KIMI_FAST_ERR_CUDA;
@@ -2498,10 +2531,9 @@ KimiFastStatus exec_prefill_local(kimi::KimiEngine* eng, uint32_t seq_id, const 
         if (eng->has_dspark_ctx()) {
             eng->reset_dspark_ctx();
         }
-        eng->session_tokens.clear();
+        eng->session.reset(eng->sam_ctx);
         eng->has_prev_draft_tree = false;
         eng->has_pending_tree_commit = false;
-        if (eng->sam_ctx) sam_grace_reset_session(eng->sam_ctx);
     } else if (eng->has_dspark_ctx() && eng->pending_dspark_taps > 0u) {
         // P2 #5: Flush pending DSpark taps from prior external chunk before continuing prefill!
         uint32_t flush_pos = (start_pos >= eng->pending_dspark_taps) ? (start_pos - eng->pending_dspark_taps) : 0u;
@@ -2510,10 +2542,7 @@ KimiFastStatus exec_prefill_local(kimi::KimiEngine* eng, uint32_t seq_id, const 
     }
 
     // Track exact prompt history identically across all ranks for Grace L3 SAM!
-    eng->session_tokens.insert(eng->session_tokens.end(), tokens, tokens + num_tokens);
-    if (eng->sam_ctx) {
-        sam_grace_ingest_session(eng->sam_ctx, tokens, num_tokens);
-    }
+    eng->session.append(eng->sam_ctx, tokens, num_tokens);
 
     // Use blazing-fast v7/v5 Chunked Prefill for all real prompts (> 8 tokens)
     // whenever not in loopback mode (comm_v5 prefill owner-reduce requires real mesh or world=1)!
@@ -2991,6 +3020,7 @@ int32_t exec_batch_acquire_local(
 
     auto& m = eng->batch_seqs[sid];
     m = kimi::BatchSeqMeta{};
+    eng->irls_table.reset(sid);
     m.active            = true;
     m.seq_id            = sid;
     m.temp              = temp;
@@ -3085,13 +3115,10 @@ int32_t exec_batch_c1_fast_prefill(kimi::KimiEngine* eng, uint32_t sid, KimiBatc
             eng->reset_dspark_ctx();
             if (eng->dspark_ctx) dspark_tree_set_kv_min_pos(eng->dspark_ctx, m.prefill_pos);
         }
-        eng->session_tokens.assign(m.prompt_tokens.begin(), m.prompt_tokens.begin() + m.prefill_pos);
+        eng->session.reset(eng->sam_ctx);
+        eng->session.append(eng->sam_ctx, m.prompt_tokens.data(), m.prefill_pos);
         eng->has_prev_draft_tree = false;
         eng->has_pending_tree_commit = false;
-        if (eng->sam_ctx) {
-            sam_grace_reset_session(eng->sam_ctx);
-            sam_grace_ingest_session(eng->sam_ctx, m.prompt_tokens.data(), m.prefill_pos);
-        }
     }
 
     uint32_t max_pf_chunk = eng->use_prefill_v7 ? eng->pf_v7_chunk_m : kimi::PF_CHUNK_MAX;
@@ -3319,8 +3346,7 @@ int32_t exec_batch_c1_fast_prefill(kimi::KimiEngine* eng, uint32_t sid, KimiBatc
     eng->c1_mirror_seq_id = sid;
     if ((init_prefill_pos == 0u && eng->has_dspark_ctx()) ||
         (init_prefill_pos > 0u && eng->dspark_ctx != nullptr)) {
-        eng->dspark_primed_seq_id = sid;
-        eng->dspark_primed_kv_len = n_prompt;
+        eng->c1_prime.prime(sid, n_prompt);
     } else {
         eng->invalidate_dspark_prime();
     }
@@ -3387,23 +3413,12 @@ struct C1DecodeStep {
             }
             if (eng->has_dspark_ctx()) {
                 eng->reset_dspark_ctx();
-                if (eng->dspark_ctx) dspark_tree_set_kv_min_pos(eng->dspark_ctx,
-                    m.resume_c1 ? info.committed_pos : m.prefill_pos);
-                if (m.resume_c1) {
-                    eng->dspark_primed_seq_id = sid;
-                    eng->dspark_primed_kv_len = info.committed_pos;
-                    m.resume_c1 = false;
-                }
+                dspark_tree_set_kv_min_pos(eng->dspark_ctx,
+                                           eng->c1_prime.switch_to_seq(sid, info, m, kimi::kC1ResumeDraft));
             }
-            eng->session_tokens = m.all_tokens;
+            eng->session.rebuild(eng->sam_ctx, m.all_tokens, info.committed_pos);
             eng->has_prev_draft_tree = false;
             eng->has_pending_tree_commit = false;
-            if (eng->sam_ctx) {
-                sam_grace_reset_session(eng->sam_ctx);
-                if (!m.all_tokens.empty()) {
-                    sam_grace_ingest_session(eng->sam_ctx, m.all_tokens.data(), uint32_t(m.all_tokens.size()));
-                }
-            }
             eng->c1_mirror_seq_id = sid;
         }
 
@@ -3411,7 +3426,7 @@ struct C1DecodeStep {
         const uint32_t pos_cap  = eng->sharded_kv ? eng->max_context_tokens : eng->kv_cap;
         if (prev_pos >= pos_cap) return KIMI_BATCH_ERR_ADMISSION;
 
-        allow_dspark = (eng->dspark_primed_seq_id == sid && eng->dspark_primed_kv_len == prev_pos);
+        allow_dspark = eng->c1_prime.may_draft(sid, prev_pos);
         k_to_blk = SCHED_PAGE_TOKENS - (prev_pos & (SCHED_PAGE_TOKENS - 1u));
         rem_gen  = (m.max_tokens > 0u && m.generated < m.max_tokens)
                                       ? (m.max_tokens - m.generated)
@@ -3937,9 +3952,7 @@ struct C1DecodeStep {
 
         flush_pending_c1_irls(eng);
 
-        if (allow_dspark) {
-            eng->dspark_primed_kv_len = prev_pos + n_acc;
-        }
+        eng->c1_prime.advance(allow_dspark, prev_pos, n_acc);
         for (uint32_t i = 0u; i < n_acc; i++) m.all_tokens.push_back(acc_toks[i]);
         m.next_input_token = acc_toks[n_acc - 1u];
         m.generated       += n_acc;
@@ -4321,9 +4334,9 @@ bool borrow_prefill_arena(kimi::KimiEngine* eng, uint32_t pos) {
     return true;
 }
 
-// A single stream can reach its first wide copy without ever allocating a
-// batch arena. Every rank votes, warm or cold, so all ranks enter the same
-// collectives whether the copy runs or falls back to narrow decode.
+// The batch arena exists from boot whenever copies are possible (reserve_copy_arena), so the borrow and the
+// narrow fallback are not taken in that configuration. Every rank still votes, so all ranks enter the same
+// collectives whichever way it goes.
 int32_t exec_isolated_copy(kimi::KimiEngine* eng, uint32_t sid, uint32_t pos, KimiBatchSeqResult* out) {
     KimiBatchSeqResult local{};
     KimiBatchSeqResult* res = out ? out : &local;
@@ -4512,7 +4525,7 @@ int32_t exec_batch_release_local(kimi::KimiEngine* eng, uint32_t seq_id) {
     if (eng->c1_mirror_seq_id == seq_id) {
         eng->c1_mirror_seq_id = SCHED_INVALID_SEQ;
     }
-    if (eng->dspark_primed_seq_id == seq_id) {
+    if (eng->c1_prime.primed_for(seq_id)) {
         eng->invalidate_dspark_prime();
     }
     eng->free_dspark_slot(eng->batch_seqs[seq_id].dspark_slot);

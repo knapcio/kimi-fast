@@ -3569,6 +3569,7 @@ struct BatchStep {
                     rq.kv_min_pos     = m.dspark_kv_min_pos;
                     rq.temperature    = m.temp;  // T > 0: coupled Gumbel-Max drafting
                     rq.seed           = m.seed;
+                    rq.acceptance_est = engine.seq_irls(sid);
                     for (uint32_t ti = 0u; ti < DSPARK_NUM_TAPS; ti++) {
                         rq.d_taps[ti] = engine.batch_arena.dspark_acc_taps +
                             ((uint64_t(m.dspark_slot) * DSPARK_NUM_TAPS + ti) * DSPARK_MULTI_MAX_TAPS_PER_SLOT) * KIMI_HIDDEN;
@@ -4538,10 +4539,15 @@ struct BatchStep {
             for (uint32_t k = 0u; k <= n_draft; k++) {
                 acc_path[k] = result.commits[si].accepted_rows[k] - rs;
             }
-            total_obs += dspark_tree_observe_verify(
-                engine.dspark_ctx, &tree, result.seq_emitted_toks[si], acc_path,
-                n_draft, result.commits[si].bonus_token, 0u);
+            const uint32_t* toks = result.seq_emitted_toks[si];
+            const uint32_t bonus = result.commits[si].bonus_token;
+            if (auto* est = engine.seq_irls(sid)) {
+                dspark_tree_observe_step(engine.dspark_ctx, est, &tree, toks, acc_path, n_draft, bonus, 0u);
+            } else {
+                total_obs += dspark_tree_observe_verify(engine.dspark_ctx, &tree, toks, acc_path, n_draft, bonus, 0u);
+            }
         }
+        // The shared estimator advances once per batch step, not once per sequence.
         if (total_obs > 0u) dspark_tree_step_irls(engine.dspark_ctx);
     }
 

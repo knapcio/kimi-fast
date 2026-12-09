@@ -229,4 +229,19 @@ uint32_t dspark_acceptance_estimator_step_end(DSparkAcceptanceEstimator* est) {
     return dspark_acceptance_estimator_refit(est);
 }
 
+uint32_t dspark_acceptance_estimator_observe_step(
+    DSparkAcceptanceEstimator* est,
+    const DSparkDraftTree* tree,
+    const uint32_t* acc_draft,
+    const uint32_t* acc_path,
+    uint32_t n_draft,
+    uint32_t bonus_token,
+    uint32_t sam_node_mask)
+{
+    const uint32_t observed = dspark_acceptance_estimator_observe_tree(
+        est, tree, acc_draft, acc_path, n_draft, bonus_token, sam_node_mask);
+    if (observed > 0u) dspark_acceptance_estimator_step_end(est);
+    return observed;
+}
+
 }  // extern "C"

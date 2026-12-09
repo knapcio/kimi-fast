@@ -12,7 +12,10 @@
 #include "kimi_turbo.cuh"
 #include "kimi_dspark_tree.h"
 #include "kimi_spec_boost_v7.h"
+#include "../spec_boost_v7/c1_draft_prime.hpp"
 #include "../spec_boost_v7/copy_index.hpp"
+#include "../spec_boost_v7/seq_irls.hpp"
+#include "../spec_boost_v7/session_history.hpp"
 #include "../kernels_v5/kda_mla_v5.cuh"
 #include "../kernels_v5/moe_prefill_full.cuh"
 #include "../ctx_v6/kimi_ctx_v6.h"
@@ -34,6 +37,7 @@
 #include <iterator>
 #include <new>
 #include <string>
+#include <type_traits>
 #include <vector>
 
 namespace kimi {
@@ -69,6 +73,51 @@ static constexpr uint32_t SHARDED_PF_2STAGE_MIN_KV = 16384u;
 // served distribution and the KV cache are unchanged, but every rank must run the same draft format (the draft
 // tree and its collectives are rank-replicated): StartupDigest sched_ready bit 24, masked from the NVMe fingerprint.
 static constexpr bool KIMI_DSPARK_DRAFT_W6A8 = true;
+
+// Scope of the DSpark margin-IRLS acceptance estimator (compile time, `-DKIMI_IRLS_PER_SEQ=0|1`, default 1).
+// 1: every scheduler sequence owns an estimator that starts from the warm prior at acquire and learns only from its
+// own verified steps, so a C=1 request's draft trees, verify widths and step boundaries depend only on its own tokens.
+// 0: one estimator in the DSpark context is fed by every request (and refit once per batch step at C>1).
+// Drafting only; StartupDigest spec_dyn_m bit 26, masked from the NVMe fingerprint.
+#ifndef KIMI_IRLS_PER_SEQ
+#define KIMI_IRLS_PER_SEQ 1
+#endif
+constexpr auto kRawIrlsPerSeq = (KIMI_IRLS_PER_SEQ);
+static_assert(std::is_integral<std::remove_cv_t<decltype(kRawIrlsPerSeq)>>::value &&
+                  !std::is_same<std::remove_cv_t<decltype(kRawIrlsPerSeq)>, bool>::value &&
+                  (kRawIrlsPerSeq == 0 || kRawIrlsPerSeq == 1),
+              "KIMI_IRLS_PER_SEQ must be the integer constant 0 or 1");
+static constexpr bool kIrlsPerSeq = kRawIrlsPerSeq != 0;
+
+// C=1 drafting after a sequence was not alone (compile time, `-DKIMI_C1_RESUME_DRAFT=0|1`, default 1). 1: when a
+// sequence returns to the C=1 fast path, its drafter context restarts empty at the committed position and DSpark
+// drafting continues. 0: it restarts only after a C=1 wide copy, otherwise the sequence decodes one token per step
+// for the rest of the request. Changes verify widths, so StartupDigest spec_dyn_m bit 29 (masked from the NVMe
+// fingerprint).
+#ifndef KIMI_C1_RESUME_DRAFT
+#define KIMI_C1_RESUME_DRAFT 1
+#endif
+constexpr auto kRawC1ResumeDraft = (KIMI_C1_RESUME_DRAFT);
+static_assert(std::is_integral<std::remove_cv_t<decltype(kRawC1ResumeDraft)>>::value &&
+                  !std::is_same<std::remove_cv_t<decltype(kRawC1ResumeDraft)>, bool>::value &&
+                  (kRawC1ResumeDraft == 0 || kRawC1ResumeDraft == 1),
+              "KIMI_C1_RESUME_DRAFT must be the integer constant 0 or 1");
+static constexpr bool kC1ResumeDraft = kRawC1ResumeDraft != 0;
+
+// C=1 SAM history convention (compile time, `-DKIMI_SAM_COMMITTED_HISTORY=0|1`, default 1). 1: the session history
+// holds exactly the committed tokens (spec_boost_v7/session_history.hpp); one-row steps append their root, a return
+// to C=1 rebuilds without the pending root, and SAM queries always append the root. 0: the older history (the
+// rebuild ingests the pending root, one-row steps append nothing, queries skip a root equal to the last token).
+// Changes draft proposals, so StartupDigest spec_dyn_m bit 31 (masked from the NVMe fingerprint).
+#ifndef KIMI_SAM_COMMITTED_HISTORY
+#define KIMI_SAM_COMMITTED_HISTORY 1
+#endif
+constexpr auto kRawSamCommittedHistory = (KIMI_SAM_COMMITTED_HISTORY);
+static_assert(std::is_integral<std::remove_cv_t<decltype(kRawSamCommittedHistory)>>::value &&
+                  !std::is_same<std::remove_cv_t<decltype(kRawSamCommittedHistory)>, bool>::value &&
+                  (kRawSamCommittedHistory == 0 || kRawSamCommittedHistory == 1),
+              "KIMI_SAM_COMMITTED_HISTORY must be the integer constant 0 or 1");
+static constexpr bool kSamCommittedHistory = kRawSamCommittedHistory != 0;
 
 // TP6 DSpark fc row split of the sharded projection + fc_allgather: ranks 0..1 own 1216 rows, ranks 2..5 own 1184.
 inline uint32_t dspark_fc_tp6_offset(uint32_t rank) { return (rank < 2u) ? rank * 1216u : 2432u + (rank - 2u) * 1184u; }
@@ -619,14 +668,14 @@ struct KimiEngine {
     BatchExecArena batch_arena;
     bool           batch_arena_ptrs_bound = false;
     BatchSeqMeta   batch_seqs[SCHED_MAX_SEQS];
+    spec_boost::SeqIrlsTable<SCHED_MAX_SEQS> irls_table;  // Used only with kIrlsPerSeq
     uint32_t       max_concurrency      = KIMI_BATCH_MAX_CONCURRENCY;
     uint32_t       kv_pool_tokens       = 262144u;
     uint32_t       max_context_tokens   = 262144u;
     uint32_t       max_seq_pages        = 1024u;
     bool           sharded_kv           = false;
     uint32_t       c1_mirror_seq_id     = SCHED_INVALID_SEQ;
-    uint32_t       dspark_primed_seq_id = SCHED_INVALID_SEQ;
-    uint32_t       dspark_primed_kv_len = 0u;
+    spec_boost::C1DraftPrime c1_prime;
     uint64_t       batch_step_seq       = 0ull;
 
     // Opt-in L2 NVMe Prefix-Tree Block Cache (disabled unless KIMI_FAST_NVME_CACHE_DIR is set)
@@ -682,10 +731,7 @@ struct KimiEngine {
         batch_graphs.clear();
     }
 
-    void invalidate_dspark_prime() {
-        dspark_primed_seq_id = SCHED_INVALID_SEQ;
-        dspark_primed_kv_len = 0u;
-    }
+    void invalidate_dspark_prime() { c1_prime.invalidate(); }
 
     size_t wide_kda_extra_per_layer = 0u;
     bool wide_results = false;
@@ -814,11 +860,14 @@ struct KimiEngine {
     SamGraceCtx*          sam_ctx = nullptr;
     bool                  sam_enabled = true;
     bool                  sam_bypass_enabled = true;
-    std::vector<uint32_t> session_tokens;
+    spec_boost::SessionHistory session{kSamCommittedHistory};
     DSparkDraftTree       prev_draft_tree{};
     bool                  has_prev_draft_tree = false;
+    // Margin-IRLS estimator the current C=1 draft reads and its verify feeds (null = the DSpark context's own).
+    DSparkAcceptanceEstimator* c1_irls = nullptr;
     struct PendingC1IrlsObs {
         bool            valid = false;
+        DSparkAcceptanceEstimator* est = nullptr;
         DSparkDraftTree tree{};
         uint32_t        acc_draft[KIMI_MAX_DECODE_M] = {};
         uint32_t        acc_path[KIMI_MAX_DECODE_M]  = {};
@@ -836,6 +885,7 @@ struct KimiEngine {
     }
     uint32_t dspark_tap_layer(uint32_t ti) const { return dspark.tap_layers[ti]; }
     uint32_t dspark_budget_B() const { return dspark_cfg.budget_B; }
+    DSparkAcceptanceEstimator* seq_irls(uint32_t sid) { return irls_table.select(kIrlsPerSeq, true, sid); }
 
     // Event-gated H2D staging (waits before overwriting ANY pinned H2D buffer: state, depths, abs_pos!)
     bool wait_h2d_pinned() {
@@ -925,6 +975,8 @@ struct KimiEngine {
     // Called on every C=1 session start / prefix switch.
     void reset_dspark_ctx() {
         if (dspark_ctx) dspark_tree_reset(dspark_ctx);
+        // Scheduler sequences carry their own estimator; the context's serves single-session API callers.
+        if (dspark_ctx && kIrlsPerSeq) dspark_tree_reset_acceptance_estimator(dspark_ctx);
         pending_dspark_taps = 0u;
         pending_dspark_ctx_preproj = false;
         last_verify_tap_preproj = false;
