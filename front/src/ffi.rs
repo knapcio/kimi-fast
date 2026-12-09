@@ -4,6 +4,7 @@ use std::ffi::{CStr, CString, c_char, c_int, c_void};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, TryLockError};
+use std::time::{Duration, Instant};
 use tokio::sync::mpsc as tokio_mpsc;
 
 pub const KIMI_MAX_DECODE_M: usize = 16;
@@ -21,6 +22,13 @@ pub const KIMI_BATCH_ERR_HOST_OOM: i32 = -13;
 /// Error text for a request rejected with `KIMI_BATCH_ERR_HOST_OOM` (HTTP 503).
 pub const HOST_OOM_REJECTED: &str =
     "engine could not allocate host memory for this request; retry later";
+/// Error text for a request ended because the engine kept rejecting batch steps for lack of
+/// capacity before it produced any token (HTTP 503).
+pub const CAPACITY_REJECTED: &str =
+    "engine has no capacity to continue this request; retry later";
+/// Consecutive rejected batch steps, with no sequence released in between, after which one
+/// active sequence is ended to free capacity for the others.
+const STEP_REJECT_LIMIT: u32 = 5;
 pub const KIMI_BATCH_RES_PREFILLING: u32 = 1 << 0;
 pub const KIMI_BATCH_RES_FINISHED: u32 = 1 << 1;
 pub const KIMI_BATCH_RES_PREFIX_HIT: u32 = 1 << 2;
@@ -259,11 +267,24 @@ pub struct EngineCaps {
     pub supports_logprobs: bool,
 }
 
+/// Largest context of the single-stream path: its KV cache is sized apart from the batched
+/// pool and never exceeds 262,144 tokens.
+const SINGLE_STREAM_MAX_CONTEXT: u32 = 262_144;
+/// Single-stream context of an engine that shards the batched KV cache across ranks. Whether it
+/// does is not reported to the front, so every multi-rank engine is held to this limit.
+const SINGLE_STREAM_MULTI_RANK_CONTEXT: u32 = 4_096;
+
 impl EngineCaps {
     /// Capabilities of the single-stream serving path, which decodes one greedy request at a
-    /// time without the batched prefix cache.
-    fn single_stream(self, supports_logprobs: bool) -> Self {
+    /// time without the batched prefix cache, within its own (smaller) KV cache.
+    fn single_stream(self, supports_logprobs: bool, world_size: u32) -> Self {
+        let context_cap = if world_size > 1 {
+            SINGLE_STREAM_MULTI_RANK_CONTEXT
+        } else {
+            SINGLE_STREAM_MAX_CONTEXT
+        };
         Self {
+            max_context_tokens: self.max_context_tokens.min(context_cap),
             max_concurrency: 1,
             supports_t_gt_0: false,
             supports_batching: false,
@@ -290,6 +311,7 @@ type FnCommit = unsafe extern "C" fn(*mut KimiFastHandle, u32, *const u32, u32) 
 type FnFollower = unsafe extern "C" fn(*mut KimiFastHandle) -> c_int;
 type FnFree = unsafe extern "C" fn(*mut KimiFastHandle);
 type FnSetTopLogprobs = unsafe extern "C" fn(*mut KimiFastHandle, u32) -> c_int;
+type FnSetSampling = unsafe extern "C" fn(*mut KimiFastHandle, f32, u64) -> c_int;
 type FnGetStepLogprobs =
     unsafe extern "C" fn(*mut KimiFastHandle, *mut KimiTokenLogprob, u32, *mut u32) -> c_int;
 
@@ -382,6 +404,9 @@ pub struct KimiFastLib {
     run_follower: FnFollower,
     free: FnFree,
     single_logprobs: Option<SingleLogprobsVtable>,
+    /// `kimi_fast_set_sampling`: the single-stream sampling mode. A library without it has no
+    /// sampling control and decodes greedily.
+    set_sampling: Option<FnSetSampling>,
     query_caps: Option<FnQueryCaps>,
     batch: Option<BatchVtable>,
 }
@@ -499,6 +524,8 @@ impl KimiFastLib {
                     };
                     let query_caps = opt_sym("kimi_fast_query_caps")
                         .map(|p| unsafe { std::mem::transmute::<*mut c_void, FnQueryCaps>(p) });
+                    let set_sampling = opt_sym("kimi_fast_set_sampling")
+                        .map(|p| unsafe { std::mem::transmute::<*mut c_void, FnSetSampling>(p) });
                     let (seq_set_logprobs, seq_step_logprobs) = match (
                         opt_sym("kimi_fast_seq_set_logprobs"),
                         opt_sym("kimi_fast_seq_step_logprobs"),
@@ -549,6 +576,7 @@ impl KimiFastLib {
                         run_follower,
                         free,
                         single_logprobs,
+                        set_sampling,
                         query_caps,
                         batch,
                     });
@@ -681,6 +709,9 @@ pub enum BatchEvent {
         logprobs: Vec<TokenLogprob>,
         drafted: u64,
         accepted: u64,
+        /// The step was a decode step of this sequence (with or without a draft); the step that
+        /// completes the prefill and returns the first token is not.
+        decode_step: bool,
     },
     Done {
         generated: usize,
@@ -696,6 +727,31 @@ struct HandleGuard {
     handle: *mut KimiFastHandle,
     step_seq: u32,
     last_single_top_logprobs: u32,
+    /// The single-stream sampling mode was set to greedy (temperature 0).
+    greedy_sampling_set: bool,
+}
+
+impl HandleGuard {
+    /// Puts the single-stream path in greedy mode once, whatever temperature the engine booted
+    /// with: every single-stream request is greedy.
+    fn ensure_greedy_sampling(&mut self, healthy: &AtomicBool) -> Result<(), String> {
+        let Some(set_sampling) = self.lib.set_sampling else {
+            return Ok(());
+        };
+        if self.greedy_sampling_set {
+            return Ok(());
+        }
+        // Safety: the caller holds the engine lock; the handle is valid.
+        let rc = unsafe { set_sampling(self.handle, 0.0, 0) };
+        if rc != 0 {
+            if rc <= -2 {
+                healthy.store(false, Ordering::Release);
+            }
+            return Err(format!("kimi_fast_set_sampling(greedy) failed: {rc}"));
+        }
+        self.greedy_sampling_set = true;
+        Ok(())
+    }
 }
 
 // Safety: exclusively owned by either `Mutex<HandleGuard>` or the single `BatchWorker` thread.
@@ -722,6 +778,59 @@ struct PendingBatchReq {
     /// Opaque caller resource (e.g. a concurrency permit) released only when the scheduler
     /// drops this request: on completion, error, cancellation sweep, or shutdown.
     hold: Option<SubmitHold>,
+    /// Set while the request waits for capacity after a rejected admission.
+    gate: Option<AdmissionGate>,
+    /// Later requests admitted ahead of this one while it waited for capacity.
+    bypassed: u32,
+}
+
+/// Later queue entries considered when the request due next is waiting for capacity.
+pub const ADMISSION_LOOKAHEAD: usize = 4;
+/// Later requests that may be admitted ahead of a waiting request; after that, nothing is
+/// admitted ahead of it, so freed capacity goes to it.
+pub const MAX_ADMISSION_BYPASSES: u32 = 4;
+const ADMISSION_RETRY_MIN: Duration = Duration::from_millis(50);
+const ADMISSION_RETRY_MAX: Duration = Duration::from_secs(1);
+
+/// A request whose admission was rejected for lack of capacity. Each attempt sends the whole
+/// prompt to every rank, so it is retried only once a sequence has been released since, or
+/// after a backoff (50 ms doubling up to 1 s) for capacity the engine frees on its own.
+#[derive(Clone, Copy, Debug)]
+struct AdmissionGate {
+    released_at: u64,
+    retry_at: Instant,
+    failures: u32,
+}
+
+impl AdmissionGate {
+    fn after_failure(prev: Option<Self>, released: u64, now: Instant) -> Self {
+        let failures = prev.map_or(1, |g| g.failures.saturating_add(1));
+        let backoff = ADMISSION_RETRY_MIN
+            .saturating_mul(1u32 << (failures - 1).min(5))
+            .min(ADMISSION_RETRY_MAX);
+        Self {
+            released_at: released,
+            retry_at: now + backoff,
+            failures,
+        }
+    }
+
+    fn is_open(&self, released: u64, now: Instant) -> bool {
+        released != self.released_at || now >= self.retry_at
+    }
+}
+
+/// Chooses which request to try: `head` (the request due next) when it may be tried, else the
+/// first of the next `ADMISSION_LOOKAHEAD` requests that may, unless `head` has already been
+/// bypassed `MAX_ADMISSION_BYPASSES` times.
+fn choose_ready(len: usize, head: usize, ready: impl Fn(usize) -> bool, head_bypassed: u32) -> Option<usize> {
+    if ready(head) {
+        return Some(head);
+    }
+    if head_bypassed >= MAX_ADMISSION_BYPASSES {
+        return None;
+    }
+    (head + 1..len.min(head + 1 + ADMISSION_LOOKAHEAD)).find(|&i| ready(i))
 }
 
 struct ActiveBatchSeq {
@@ -734,6 +843,8 @@ struct ActiveBatchSeq {
     stats: SpecStats,
     cancel: Arc<AtomicBool>,
     tx: tokio_mpsc::Sender<BatchEvent>,
+    /// A step has returned tokens for this sequence; the first such step completes the prefill.
+    emitted_any: bool,
     /// Terminal `Done` event that did not fit into the channel when the sequence finished.
     undelivered_done: Option<BatchEvent>,
     /// Released after `seq_release` when the sequence leaves the active set.
@@ -813,6 +924,23 @@ impl SchedInbox {
     }
 }
 
+/// Marks the engine unhealthy when the scheduler thread ends other than by shutdown, a panic
+/// included: requests would otherwise queue with nothing left to serve them.
+struct WorkerExitGuard {
+    inbox: Arc<(Mutex<SchedInbox>, Condvar)>,
+    healthy: Arc<AtomicBool>,
+}
+
+impl Drop for WorkerExitGuard {
+    fn drop(&mut self) {
+        let shutdown = self.inbox.0.lock().is_ok_and(|g| g.shutdown);
+        if !shutdown {
+            eprintln!("kimi-serve: the batch scheduler thread stopped; marking the engine unhealthy");
+            self.healthy.store(false, Ordering::Release);
+        }
+    }
+}
+
 struct BatchScheduler {
     inbox: Arc<(Mutex<SchedInbox>, Condvar)>,
     /// Batch steps that completed successfully.
@@ -840,9 +968,14 @@ impl BatchScheduler {
         let steps = Arc::new(AtomicU64::new(0));
         let steps_bg = steps.clone();
         let max_c = max_concurrency.clamp(1, KIMI_BATCH_MAX_CONCURRENCY);
+        let exit_guard = WorkerExitGuard {
+            inbox: inbox.clone(),
+            healthy: healthy.clone(),
+        };
         let worker = std::thread::Builder::new()
             .name("kimi-batch-sched".into())
             .spawn(move || {
+                let _exit_guard = exit_guard;
                 run_batch_worker(
                     guard,
                     vtable,
@@ -881,6 +1014,8 @@ impl BatchScheduler {
             tx,
             priority,
             hold,
+            gate: None,
+            bypassed: 0,
         };
         g.push(req);
         cvar.notify_one();
@@ -908,6 +1043,65 @@ impl Drop for BatchScheduler {
     }
 }
 
+/// Rejects result contents that would corrupt the front's counters or buffers.
+fn check_step_result(res: &KimiBatchSeqResult, tail_len: usize) -> Result<(), String> {
+    let count = res.num_tokens as usize;
+    if count > res.tokens.len() + tail_len {
+        return Err(format!(
+            "kimi_fast_batch_step returned {count} tokens for seq {} (at most {})",
+            res.seq_id,
+            res.tokens.len() + tail_len
+        ));
+    }
+    if res.accepted_draft_tokens > res.drafted_tokens {
+        return Err(format!(
+            "kimi_fast_batch_step reported {} accepted of {} drafted tokens for seq {}",
+            res.accepted_draft_tokens, res.drafted_tokens, res.seq_id
+        ));
+    }
+    Ok(())
+}
+
+/// A logprob record must describe the token it is delivered with.
+fn check_logprob_token(rec: &KimiTokenLogprob, tok: u32) -> Result<(), String> {
+    if rec.token_id == tok {
+        return Ok(());
+    }
+    let e = format!(
+        "logprob record is for token {} but the engine emitted token {tok}",
+        rec.token_id
+    );
+    eprintln!("kimi-serve: {e}");
+    Err(e)
+}
+
+/// Maps each result of a batch step to the index of the sequence it belongs to in `seq_ids`.
+/// Every submitted sequence must appear exactly once; otherwise tokens could reach the wrong
+/// request, and the whole step is rejected.
+fn match_step_results(
+    seq_ids: &[u32],
+    results: &[KimiBatchSeqResult],
+) -> Result<[usize; KIMI_BATCH_MAX_CONCURRENCY], String> {
+    let mut routes = [0usize; KIMI_BATCH_MAX_CONCURRENCY];
+    let mut seen = [false; KIMI_BATCH_MAX_CONCURRENCY];
+    for (r, res) in results.iter().enumerate() {
+        let Some(a) = seq_ids.iter().position(|&id| id == res.seq_id) else {
+            return Err(format!(
+                "kimi_fast_batch_step returned seq_id {} in result {r}, which was not submitted",
+                res.seq_id
+            ));
+        };
+        if std::mem::replace(&mut seen[a], true) {
+            return Err(format!(
+                "kimi_fast_batch_step returned seq_id {} more than once",
+                res.seq_id
+            ));
+        }
+        routes[r] = a;
+    }
+    Ok(routes)
+}
+
 /// Routes one sequence's batch-step result to its HTTP handler. Returns true when the
 /// sequence finished, failed, or lost its client and must be released.
 fn route_step_result(
@@ -926,19 +1120,19 @@ fn route_step_result(
         return true;
     }
 
+    if let Err(e) = check_step_result(res, tail.len()) {
+        eprintln!("kimi-serve: {e}");
+        let _ = seq.tx.try_send(BatchEvent::Error(e));
+        return true;
+    }
     let drafted = u64::from(res.drafted_tokens);
     let accepted_draft = u64::from(res.accepted_draft_tokens);
-    if drafted > 0 {
-        seq.stats.record(drafted, accepted_draft);
-    }
-
     // Wide steps return tokens beyond KIMI_BATCH_MAX_STEP_TOKENS in `tail`.
     let count = res.num_tokens as usize;
-    if count > res.tokens.len() + tail.len() {
-        let _ = seq
-            .tx
-            .try_send(BatchEvent::Error(format!("Invalid result length {count}")));
-        return true;
+    let decode_step = count > 0 && (seq.emitted_any || drafted > 0);
+    seq.emitted_any |= count > 0;
+    if decode_step {
+        seq.stats.record(drafted, accepted_draft);
     }
     let mut lp_ready = false;
     if count > 0
@@ -989,6 +1183,10 @@ fn route_step_result(
         }
         emit_toks.push(tok);
         if lp_ready && let Some(req_k) = seq.top_logprobs {
+            if let Err(e) = check_logprob_token(&raw_lps[tok_idx], tok) {
+                let _ = seq.tx.try_send(BatchEvent::Error(e));
+                return true;
+            }
             emit_logprobs.push(raw_lps[tok_idx].into_token_logprob(req_k));
         }
         seq.generated += 1;
@@ -1000,7 +1198,7 @@ fn route_step_result(
 
     let mut client_gone = seq.cancel.load(Ordering::Acquire) || seq.tx.is_closed();
     if !client_gone
-        && (!emit_toks.is_empty() || drafted > 0)
+        && (!emit_toks.is_empty() || decode_step)
         && seq
             .tx
             .try_send(BatchEvent::Tokens {
@@ -1008,6 +1206,7 @@ fn route_step_result(
                 logprobs: emit_logprobs,
                 drafted,
                 accepted: accepted_draft,
+                decode_step,
             })
             .is_err()
     {
@@ -1046,12 +1245,22 @@ fn admit_pending(
     prefix_counters: &PrefixCacheCounters,
     release_seq: &impl Fn(u32, &mut Vec<u32>),
     consecutive_priority: &mut usize,
+    released: u64,
 ) {
+    let now = Instant::now();
+    // With nothing running no capacity will be freed: every request may be tried now.
+    let force = active.is_empty();
     // 3. Admit pending requests up to `max_concurrency` (counting unreleased zombie slots!).
     while active.len() + zombie_releases.len() < max_concurrency {
-        let Some(req) = pick_admission(pending.iter().map(|r| r.priority), *consecutive_priority)
-            .and_then(|idx| pending.remove(idx))
+        let Some(head) = pick_admission(pending.iter().map(|r| r.priority), *consecutive_priority)
         else {
+            break;
+        };
+        let ready = |i: usize| force || pending[i].gate.is_none_or(|g| g.is_open(released, now));
+        let Some(idx) = choose_ready(pending.len(), head, ready, pending[head].bypassed) else {
+            break;
+        };
+        let Some(mut req) = pending.remove(idx) else {
             break;
         };
         if req.cancel.load(Ordering::Acquire) || req.tx.is_closed() {
@@ -1085,6 +1294,9 @@ fn admit_pending(
             )
         };
 
+        if rc == 0 && idx > head {
+            pending[head].bypassed += 1;
+        }
         if rc == 0 {
             let prompt_len_u32 = req.params.prompt.len() as u32;
             if prefix_hit > prompt_len_u32
@@ -1141,14 +1353,17 @@ fn admit_pending(
                 stats: SpecStats::default(),
                 cancel: req.cancel,
                 tx: req.tx,
+                emitted_any: false,
                 undelivered_done: None,
                 _hold: req.hold,
             });
         } else if rc == KIMI_BATCH_ERR_HOST_OOM {
             let _ = req.tx.try_send(BatchEvent::Error(HOST_OOM_REJECTED.into()));
         } else if rc == KIMI_BATCH_ERR_ADMISSION || (rc == -2 && !active.is_empty()) {
-            // Transient admission backpressure: requeue at front and step active sequences first.
-            pending.push_front(req);
+            // Transient admission backpressure: keep the queue position, wait for capacity, and
+            // send no other prompt in vain during this pass.
+            req.gate = Some(AdmissionGate::after_failure(req.gate, released, now));
+            pending.insert(idx, req);
             break;
         } else {
             if rc <= -2 && rc != KIMI_BATCH_ERR_ADMISSION && rc != -11 && rc != -12 {
@@ -1158,6 +1373,84 @@ fn admit_pending(
                 "kimi_fast_seq_acquire failed: {rc}"
             )));
         }
+    }
+}
+
+/// Releases a sequence, retrying once after an error. `NOT_FOUND` on the first call means the
+/// sequence is already gone. `NOT_FOUND` after a failed call is not a clean release: the failed
+/// call may have retired the sequence on some ranks but not others, so the engine state is no
+/// longer trusted and the engine is latched unhealthy. A release that fails twice also latches
+/// it; the sequence keeps its slot and is not released again.
+fn release_sequence(
+    vtable: &BatchVtable,
+    handle: *mut KimiFastHandle,
+    seq_id: u32,
+    healthy: &AtomicBool,
+    zombies: &mut Vec<u32>,
+) {
+    // Safety: the worker owns the handle exclusively; seq_id came from seq_acquire.
+    let first = unsafe { (vtable.seq_release)(handle, seq_id) };
+    if first == 0 || first == KIMI_BATCH_ERR_NOT_FOUND {
+        return;
+    }
+    // Safety: as above.
+    let retry = unsafe { (vtable.seq_release)(handle, seq_id) };
+    if retry == 0 {
+        return;
+    }
+    healthy.store(false, Ordering::Release);
+    if retry == KIMI_BATCH_ERR_NOT_FOUND {
+        eprintln!(
+            "kimi-serve: release of seq {seq_id} failed ({first}) and its retry found no sequence; engine state is inconsistent, marking the engine unhealthy"
+        );
+    } else {
+        eprintln!(
+            "kimi-serve: release of seq {seq_id} failed twice ({first}, {retry}); marking the engine unhealthy"
+        );
+        if !zombies.contains(&seq_id) {
+            zombies.push(seq_id);
+        }
+    }
+}
+
+/// Records a batch step the engine rejected with `KIMI_BATCH_ERR_ADMISSION`: nothing ran and
+/// every sequence is unchanged. The step is retried once a sequence has been released, or
+/// after a backoff. When the rejection persists `STEP_REJECT_LIMIT` times with nothing
+/// released, nothing in flight will free capacity, so the sequence with the least output is
+/// removed from `active` and returned, to be finished and released.
+fn on_step_rejected(
+    gate: Option<AdmissionGate>,
+    released: u64,
+    active: &mut Vec<ActiveBatchSeq>,
+) -> (Option<AdmissionGate>, Option<ActiveBatchSeq>) {
+    let prev = gate.filter(|g| g.released_at == released);
+    let gate = AdmissionGate::after_failure(prev, released, Instant::now());
+    if gate.failures < STEP_REJECT_LIMIT {
+        return (Some(gate), None);
+    }
+    let shed = (0..active.len()).min_by_key(|&i| active[i].generated);
+    (None, shed.map(|i| active.swap_remove(i)))
+}
+
+/// Ends a sequence the engine has no capacity to continue: `Done` (reported as
+/// `finish_reason: "length"`) when it has produced output, else a retryable error.
+fn finish_for_capacity(seq: &mut ActiveBatchSeq) {
+    eprintln!(
+        "kimi-serve: ending seq {} after {} tokens: the engine keeps rejecting batch steps for lack of capacity",
+        seq.seq_id, seq.generated
+    );
+    let ev = if seq.generated > 0 {
+        BatchEvent::Done {
+            generated: seq.generated,
+            hit_stop: false,
+            prefix_hit_tokens: seq.prefix_hit_tokens,
+            stats: seq.stats.clone(),
+        }
+    } else {
+        BatchEvent::Error(CAPACITY_REJECTED.into())
+    };
+    if let Err(tokio_mpsc::error::TrySendError::Full(ev)) = seq.tx.try_send(ev) {
+        seq.undelivered_done = Some(ev);
     }
 }
 
@@ -1177,19 +1470,14 @@ fn run_batch_worker(
     let mut raw_lps: Vec<KimiTokenLogprob> = Vec::new();
     let mut consecutive_priority: usize = 0;
     let mut pending_done: Vec<PendingDone> = Vec::new();
+    // Sequences released so far: a change may let a waiting request in.
+    let released = std::cell::Cell::new(0u64);
+    // Set while the engine rejects batch steps for lack of capacity.
+    let mut step_gate: Option<AdmissionGate> = None;
 
     let release_seq = |seq_id: u32, zombies: &mut Vec<u32>| {
-        // Safety: handle owned exclusively by this worker thread; seq_id came from seq_acquire.
-        let mut rc = unsafe { (vtable.seq_release)(guard.handle, seq_id) };
-        if rc != 0 && rc != KIMI_BATCH_ERR_NOT_FOUND {
-            rc = unsafe { (vtable.seq_release)(guard.handle, seq_id) };
-        }
-        if rc != 0 && rc != KIMI_BATCH_ERR_NOT_FOUND {
-            healthy.store(false, Ordering::Release);
-            if !zombies.contains(&seq_id) {
-                zombies.push(seq_id);
-            }
-        }
+        released.set(released.get() + 1);
+        release_sequence(&vtable, guard.handle, seq_id, &healthy, zombies);
     };
 
     loop {
@@ -1212,6 +1500,17 @@ fn run_batch_worker(
                     Err(_) => return,
                 };
             }
+            if let Some(gate) = step_gate
+                && g.queue.is_empty()
+                && !g.shutdown
+                && !gate.is_open(released.get(), Instant::now())
+            {
+                let wait = gate.retry_at.saturating_duration_since(Instant::now());
+                g = match cvar.wait_timeout(g, wait) {
+                    Ok((ng, _)) => ng,
+                    Err(_) => return,
+                };
+            }
             while let Some(req) = g.queue.pop_front() {
                 if req.priority {
                     // FIFO among priority requests, ahead of every regular request.
@@ -1225,15 +1524,6 @@ fn run_batch_worker(
         };
 
         retry_pending_done(&mut pending_done);
-
-        // Best-effort retry of any previously failed sequence releases.
-        if !zombie_releases.is_empty() {
-            zombie_releases.retain(|&seq_id| {
-                // Safety: handle owned exclusively by this worker thread.
-                let rc = unsafe { (vtable.seq_release)(guard.handle, seq_id) };
-                rc != 0 && rc != KIMI_BATCH_ERR_NOT_FOUND
-            });
-        }
 
         if shutdown {
             for seq in active.drain(..) {
@@ -1259,20 +1549,25 @@ fn run_batch_worker(
             }
         }
 
-        admit_pending(
-            &guard,
-            vtable,
-            max_concurrency,
-            &mut active,
-            &mut pending,
-            &mut zombie_releases,
-            &healthy,
-            &prefix_counters,
-            &release_seq,
-            &mut consecutive_priority,
-        );
+        // While steps are rejected for lack of capacity, admitting more would only add to it.
+        if step_gate.is_none() {
+            admit_pending(
+                &guard,
+                vtable,
+                max_concurrency,
+                &mut active,
+                &mut pending,
+                &mut zombie_releases,
+                &healthy,
+                &prefix_counters,
+                &release_seq,
+                &mut consecutive_priority,
+                released.get(),
+            );
+        }
 
         if active.is_empty() {
+            step_gate = None;
             // If no sequences are active and pending requests cannot be admitted, fail cleanly
             // rather than spinning forever.
             if let Some(req) = pending.pop_front() {
@@ -1283,6 +1578,10 @@ fn run_batch_worker(
                 };
                 let _ = req.tx.try_send(BatchEvent::Error(msg.into()));
             }
+            continue;
+        }
+
+        if step_gate.is_some_and(|g| !g.is_open(released.get(), Instant::now())) {
             continue;
         }
 
@@ -1315,30 +1614,45 @@ fn run_batch_worker(
             }
         };
 
-        if rc != 0 {
-            if rc <= -2 && rc != KIMI_BATCH_ERR_ADMISSION && rc != -11 && rc != -12 {
-                healthy.store(false, Ordering::Release);
-            }
-            let msg = format!("kimi_fast_batch_step failed: {rc}");
-            for seq in active.drain(..) {
+        if rc == KIMI_BATCH_ERR_ADMISSION {
+            let (gate, shed) = on_step_rejected(step_gate, released.get(), &mut active);
+            step_gate = gate;
+            if let Some(mut seq) = shed {
+                finish_for_capacity(&mut seq);
                 release_seq(seq.seq_id, &mut zombie_releases);
-                let _ = seq.tx.try_send(BatchEvent::Error(msg.clone()));
+                pending_done.extend(PendingDone::from_finished(seq));
             }
             continue;
         }
+        step_gate = None;
+        let routes = if rc != 0 {
+            if rc <= -2 && rc != KIMI_BATCH_ERR_ADMISSION && rc != -11 && rc != -12 {
+                healthy.store(false, Ordering::Release);
+            }
+            Err(format!("kimi_fast_batch_step failed: {rc}"))
+        } else {
+            match_step_results(&seq_ids[..n_active], &results[..n_active]).inspect_err(|e| {
+                eprintln!("kimi-serve: {e}; marking the engine unhealthy");
+                healthy.store(false, Ordering::Release);
+            })
+        };
+        let routes = match routes {
+            Ok(r) => r,
+            Err(msg) => {
+                for seq in active.drain(..) {
+                    release_seq(seq.seq_id, &mut zombie_releases);
+                    let _ = seq.tx.try_send(BatchEvent::Error(msg.clone()));
+                }
+                continue;
+            }
+        };
         steps.fetch_add(1, Ordering::Release);
         graph_counters.record(&results[0].graph_stats);
 
         // 5. Route per-sequence results back to each async HTTP handler and release finished/cancelled seqs.
         let mut finished_indices: Vec<usize> = Vec::new();
         for (res_idx, res) in results.iter().take(n_active).enumerate() {
-            let Some(active_idx) = active
-                .iter()
-                .position(|s| s.seq_id == res.seq_id)
-                .or_else(|| (res_idx < active.len()).then_some(res_idx))
-            else {
-                continue;
-            };
+            let active_idx = routes[res_idx];
             let tail: &[u32] = if vtable.batch_step_wide.is_some() {
                 &tails[res_idx]
             } else {
@@ -1363,6 +1677,26 @@ fn run_batch_worker(
             let seq = active.swap_remove(idx);
             release_seq(seq.seq_id, &mut zombie_releases);
             pending_done.extend(PendingDone::from_finished(seq));
+        }
+    }
+}
+
+/// Turns single-stream logprobs off again when a request that enabled them ends.
+struct LogprobResetGuard<'a> {
+    eng: &'a mut HandleGuard,
+    vt: Option<SingleLogprobsVtable>,
+}
+
+impl Drop for LogprobResetGuard<'_> {
+    fn drop(&mut self) {
+        if let Some(vt) = self.vt
+            && !self.eng.handle.is_null()
+            && self.eng.last_single_top_logprobs != 0
+        {
+            // Safety: handle still valid while mutex guard `eng` is alive.
+            if unsafe { (vt.set_top_logprobs)(self.eng.handle, 0) } == 0 {
+                self.eng.last_single_top_logprobs = 0;
+            }
         }
     }
 }
@@ -1503,6 +1837,7 @@ impl FastEngine {
             handle,
             step_seq: 0,
             last_single_top_logprobs: 0,
+            greedy_sampling_set: false,
         };
         let healthy = Arc::new(AtomicBool::new(true));
         let prefix_counters = Arc::new(PrefixCacheCounters::default());
@@ -1523,7 +1858,7 @@ impl FastEngine {
         } else {
             (
                 EngineMode::SingleStream(Mutex::new(guard)),
-                caps.single_stream(single_logprobs),
+                caps.single_stream(single_logprobs, p.world_size),
             )
         };
 
@@ -1739,6 +2074,7 @@ impl FastEngine {
             self.healthy.store(false, Ordering::Release);
             return Err("engine handle is null".into());
         }
+        eng.ensure_greedy_sampling(&self.healthy)?;
 
         let lp_vt = match top_logprobs {
             Some(_) => {
@@ -1761,23 +2097,6 @@ impl FastEngine {
             }
         };
 
-        struct LogprobResetGuard<'a> {
-            eng: &'a mut HandleGuard,
-            vt: Option<SingleLogprobsVtable>,
-        }
-        impl Drop for LogprobResetGuard<'_> {
-            fn drop(&mut self) {
-                if let Some(vt) = self.vt
-                    && !self.eng.handle.is_null()
-                    && self.eng.last_single_top_logprobs != 0
-                {
-                    // Safety: handle still valid while mutex guard `eng` is alive.
-                    if unsafe { (vt.set_top_logprobs)(self.eng.handle, 0) } == 0 {
-                        self.eng.last_single_top_logprobs = 0;
-                    }
-                }
-            }
-        }
         let lp_guard = LogprobResetGuard {
             eng: &mut *eng,
             vt: lp_vt,
@@ -1846,6 +2165,9 @@ impl FastEngine {
                 return Err(format!(
                     "kimi_fast_get_step_logprobs failed after prefill: rc={lprc}, count={cnt}"
                 ));
+            }
+            if forced.is_none() {
+                check_logprob_token(&raw[0], next_tok)?;
             }
             prefill_lps.push(raw[0].into_token_logprob(req_k));
         }
@@ -1919,7 +2241,12 @@ impl FastEngine {
                 }
                 return Err(format!("kimi_fast_step_verify failed: {rc}"));
             }
-            let count = (n_acc as usize).clamp(1, KIMI_MAX_DECODE_M);
+            let count = n_acc as usize;
+            if !(1..=KIMI_MAX_DECODE_M).contains(&count) {
+                let e = format!("kimi_fast_step_verify reported {count} accepted tokens");
+                eprintln!("kimi-serve: {e}");
+                return Err(e);
+            }
             if let Some(vt) = lp_vt {
                 if raw_lps.len() < KIMI_MAX_DECODE_M {
                     raw_lps.resize(KIMI_MAX_DECODE_M, KimiTokenLogprob::default());
@@ -1956,7 +2283,9 @@ impl FastEngine {
                 return Err(format!("kimi_fast_commit failed: {rc}"));
             }
 
-            if active_rows > 1 || self.use_dspark {
+            // Every verify is a decode step. This ABI does not report how many tokens the engine
+            // drafted, so with drafting on the draft size is estimated from the configured budget.
+            let (drafted_this, accepted_draft) = if active_rows > 1 || self.use_dspark {
                 let eff_rows = if active_rows > 1 {
                     active_rows
                 } else {
@@ -1966,11 +2295,13 @@ impl FastEngine {
                         .max(count)
                         .clamp(2, KIMI_MAX_DECODE_M)
                 };
-                let drafted_this = (eff_rows - 1) as u64;
-                let accepted_draft = count.saturating_sub(1).min(eff_rows - 1) as u64;
-                stats.record(drafted_this, accepted_draft);
-                on_spec_step(drafted_this, accepted_draft);
-            }
+                let accepted = count.saturating_sub(1).min(eff_rows - 1);
+                ((eff_rows - 1) as u64, accepted as u64)
+            } else {
+                (0, 0)
+            };
+            stats.record(drafted_this, accepted_draft);
+            on_spec_step(drafted_this, accepted_draft);
 
             let mut batch = [0u32; KIMI_MAX_DECODE_M];
             let mut lp_batch: Vec<TokenLogprob> = if top_logprobs.is_some() {
@@ -2004,6 +2335,7 @@ impl FastEngine {
                     }
                     batch[batch_len] = tok;
                     if let Some(req_k) = top_logprobs {
+                        check_logprob_token(&raw_lps[tok_idx], tok)?;
                         lp_batch.push(raw_lps[tok_idx].into_token_logprob(req_k));
                     }
                     batch_len += 1;
@@ -2290,6 +2622,7 @@ mod tests {
                 run_follower: follower,
                 free,
                 single_logprobs: None,
+                set_sampling: None,
                 query_caps: None,
                 batch: None,
             }
@@ -2418,6 +2751,7 @@ mod tests {
                 stats: SpecStats::default(),
                 cancel: Arc::new(AtomicBool::new(false)),
                 tx,
+                emitted_any: false,
                 undelivered_done: None,
                 _hold: None,
             };
@@ -2505,6 +2839,8 @@ mod tests {
                     tx,
                     priority: false,
                     hold: None,
+                    gate: None,
+                    bypassed: 0,
                 });
                 waiting.push(Some((rx, cancel)));
                 if inbox.queue.len() == 4 {
@@ -2553,6 +2889,331 @@ mod tests {
                 assert!(!engine.caps.supports_prefix_cache);
                 assert!(!engine.caps.supports_logprobs);
                 assert_eq!(engine.caps.max_context_tokens, 4096);
+            }
+
+            // The single-stream path has its own KV cache: at most 262,144 tokens, and 4,096 on
+            // a multi-rank engine, whatever the batched path reports.
+            for (world_size, want) in [(1, 262_144), (6, 4_096)] {
+                let p = InitParams {
+                    world_size,
+                    max_context: 1_048_576,
+                    ..params(0)
+                };
+                let engine = FastEngine::open_mode(batch_capable_lib(), &p, false, true).unwrap();
+                assert_eq!(engine.caps.max_context_tokens, want, "world_size={world_size}");
+                let batched = FastEngine::open_mode(batch_capable_lib(), &p, false, false).unwrap();
+                assert_eq!(batched.caps.max_context_tokens, 1_048_576);
+            }
+        }
+
+        fn active_seq(tx: tokio_mpsc::Sender<BatchEvent>, top_logprobs: Option<usize>) -> ActiveBatchSeq {
+            ActiveBatchSeq {
+                seq_id: 3,
+                max_tokens: 64,
+                stop_ids: Vec::new(),
+                top_logprobs,
+                generated: 0,
+                prefix_hit_tokens: 0,
+                stats: SpecStats::default(),
+                cancel: Arc::new(AtomicBool::new(false)),
+                tx,
+                emitted_any: false,
+                undelivered_done: None,
+                _hold: None,
+            }
+        }
+
+        fn step(tokens: &[u32], drafted: u32, accepted: u32, flags: u32) -> KimiBatchSeqResult {
+            let mut res = KimiBatchSeqResult {
+                seq_id: 3,
+                num_tokens: tokens.len() as u32,
+                drafted_tokens: drafted,
+                accepted_draft_tokens: accepted,
+                flags,
+                ..KimiBatchSeqResult::default()
+            };
+            res.tokens[..tokens.len()].copy_from_slice(tokens);
+            res
+        }
+
+        #[test]
+        fn decode_steps_count_root_only_steps_but_not_the_prefill_token() {
+            let (tx, mut rx) = tokio_mpsc::channel(16);
+            let mut seq = active_seq(tx, None);
+            let vt = batch_capable_lib().batch.unwrap();
+            let steps = [
+                step(&[5], 0, 0, 0),                          // prefill completes: first token
+                step(&[6, 7, 8], 4, 2, 0),                    // drafted step
+                step(&[9], 0, 0, 0),                          // root-only step
+                step(&[10, 11], 2, 1, KIMI_BATCH_RES_FINISHED), // drafted step, finished
+            ];
+            let mut flags = Vec::new();
+            for res in &steps {
+                route_step_result(&mut seq, res, &vt, fake_handle(), &mut Vec::new(), &[]);
+                if let Ok(BatchEvent::Tokens { decode_step, .. }) = rx.try_recv() {
+                    flags.push(decode_step);
+                }
+            }
+            assert_eq!(flags, [false, true, true, true]);
+            match rx.try_recv() {
+                Ok(BatchEvent::Done { generated, stats, .. }) => {
+                    assert_eq!(generated, 7);
+                    assert_eq!((stats.steps, stats.drafted, stats.accepted), (3, 6, 3));
+                    assert_eq!(stats.accepted_hist, [1, 1, 1]);
+                }
+                other => panic!("expected Done, got {other:?}"),
+            }
+        }
+
+        unsafe extern "C" fn step_lp_wrong_token(
+            _: *mut KimiFastHandle,
+            _: u32,
+            out: *mut KimiTokenLogprob,
+            _: u32,
+            count: *mut u32,
+        ) -> i32 {
+            // Safety: the frontend passes room for KIMI_BATCH_MAX_STEP_TOKENS records.
+            unsafe {
+                *out = KimiTokenLogprob {
+                    token_id: 999,
+                    ..KimiTokenLogprob::default()
+                };
+                *count = 1;
+            }
+            0
+        }
+
+        #[test]
+        fn malformed_step_results_fail_the_sequence_before_touching_its_state() {
+            let mut vt = batch_capable_lib().batch.unwrap();
+            for (res, needle) in [
+                (step(&[5, 6], 1, 2, 0), "accepted of 1 drafted"),
+                (
+                    KimiBatchSeqResult {
+                        num_tokens: u32::MAX,
+                        drafted_tokens: u32::MAX,
+                        accepted_draft_tokens: u32::MAX,
+                        ..step(&[], 0, 0, 0)
+                    },
+                    "tokens for seq 3",
+                ),
+            ] {
+                let (tx, mut rx) = tokio_mpsc::channel(4);
+                let mut seq = active_seq(tx, None);
+                assert!(route_step_result(&mut seq, &res, &vt, fake_handle(), &mut Vec::new(), &[]));
+                match rx.try_recv() {
+                    Ok(BatchEvent::Error(e)) => assert!(e.contains(needle), "{e}"),
+                    other => panic!("expected an error, got {other:?}"),
+                }
+                assert_eq!(seq.stats.steps, 0);
+                assert!(seq.stats.accepted_hist.is_empty());
+                assert_eq!(seq.generated, 0);
+            }
+
+            // A logprob record for another token than the one emitted.
+            vt.seq_step_logprobs = Some(step_lp_wrong_token);
+            let (tx, mut rx) = tokio_mpsc::channel(4);
+            let mut seq = active_seq(tx, Some(1));
+            assert!(route_step_result(&mut seq, &step(&[5], 0, 0, 0), &vt, fake_handle(), &mut Vec::new(), &[]));
+            assert!(matches!(rx.try_recv(), Ok(BatchEvent::Error(e)) if e.contains("logprob record is for token 999")));
+        }
+
+        #[test]
+        fn step_results_must_match_the_submitted_sequences_one_to_one() {
+            let res = |ids: &[u32]| -> Vec<KimiBatchSeqResult> {
+                ids.iter()
+                    .map(|&seq_id| KimiBatchSeqResult {
+                        seq_id,
+                        ..KimiBatchSeqResult::default()
+                    })
+                    .collect()
+            };
+            let routes = match_step_results(&[4, 9, 2], &res(&[2, 4, 9])).unwrap();
+            assert_eq!(&routes[..3], &[2, 0, 1]);
+            let dup = match_step_results(&[4, 9], &res(&[4, 4])).unwrap_err();
+            assert!(dup.contains("more than once"), "{dup}");
+            let unknown = match_step_results(&[4, 9], &res(&[4, 7])).unwrap_err();
+            assert!(unknown.contains("seq_id 7") && unknown.contains("not submitted"), "{unknown}");
+        }
+
+        #[test]
+        fn blocked_admissions_wait_for_a_release_or_backoff_and_are_bypassed_boundedly() {
+            let now = Instant::now();
+            let g1 = AdmissionGate::after_failure(None, 7, now);
+            assert!(!g1.is_open(7, now));
+            assert!(g1.is_open(8, now), "a release opens the gate");
+            assert!(g1.is_open(7, now + ADMISSION_RETRY_MIN));
+            let mut g = g1;
+            for _ in 0..10 {
+                g = AdmissionGate::after_failure(Some(g), 7, now);
+            }
+            assert_eq!(g.retry_at - now, ADMISSION_RETRY_MAX, "backoff is bounded");
+
+            let ready_set = |set: &'static [usize]| move |i: usize| set.contains(&i);
+            assert_eq!(choose_ready(5, 0, ready_set(&[0, 2]), 0), Some(0));
+            assert_eq!(choose_ready(5, 0, ready_set(&[2, 3]), 0), Some(2));
+            assert_eq!(choose_ready(9, 0, ready_set(&[ADMISSION_LOOKAHEAD + 1]), 0), None);
+            assert_eq!(choose_ready(5, 0, ready_set(&[2]), MAX_ADMISSION_BYPASSES), None);
+            assert_eq!(choose_ready(5, 1, ready_set(&[0, 3]), 0), Some(3), "only later entries");
+        }
+
+        #[test]
+        fn rejected_steps_back_off_then_end_the_sequence_with_least_output() {
+            let (tx, mut rx) = tokio_mpsc::channel(4);
+            let (tx2, _rx2) = tokio_mpsc::channel(4);
+            let mut active = vec![active_seq(tx, None), active_seq(tx2, None)];
+            active[1].generated = 9;
+            let mut gate = None;
+            for i in 1..STEP_REJECT_LIMIT {
+                let (g, shed) = on_step_rejected(gate, 3, &mut active);
+                assert!(shed.is_none() && g.is_some_and(|g| g.failures == i));
+                gate = g;
+            }
+            // A release in between restarts the count.
+            let (g, shed) = on_step_rejected(gate, 4, &mut active);
+            assert!(shed.is_none() && g.is_some_and(|g| g.failures == 1));
+            gate = g;
+            for _ in 1..STEP_REJECT_LIMIT - 1 {
+                gate = on_step_rejected(gate, 4, &mut active).0;
+            }
+            let (g, shed) = on_step_rejected(gate, 4, &mut active);
+            assert!(g.is_none());
+            let mut shed = shed.unwrap();
+            assert_eq!((shed.generated, active.len()), (0, 1));
+            finish_for_capacity(&mut shed);
+            assert!(matches!(rx.try_recv(), Ok(BatchEvent::Error(e)) if e == CAPACITY_REJECTED));
+            let mut rest = active.pop().unwrap();
+            let (tx3, mut rx3) = tokio_mpsc::channel(4);
+            rest.tx = tx3;
+            finish_for_capacity(&mut rest);
+            assert!(matches!(
+                rx3.try_recv(),
+                Ok(BatchEvent::Done { generated: 9, hit_stop: false, .. })
+            ));
+        }
+
+        #[test]
+        fn worker_exit_outside_shutdown_marks_the_engine_unhealthy() {
+            for shutdown in [false, true] {
+                let inbox = Arc::new((
+                    Mutex::new(SchedInbox {
+                        queue: VecDeque::new(),
+                        shutdown,
+                    }),
+                    Condvar::new(),
+                ));
+                let healthy = Arc::new(AtomicBool::new(true));
+                drop(WorkerExitGuard {
+                    inbox,
+                    healthy: healthy.clone(),
+                });
+                assert_eq!(healthy.load(Ordering::Acquire), shutdown);
+            }
+        }
+
+        static RELEASE_CODES: Mutex<Vec<i32>> = Mutex::new(Vec::new());
+        unsafe extern "C" fn scripted_release(_: *mut KimiFastHandle, _: u32) -> i32 {
+            RELEASE_CODES.lock().unwrap().remove(0)
+        }
+
+        #[test]
+        fn release_error_followed_by_not_found_is_an_engine_fault() {
+            let vt = BatchVtable {
+                seq_release: scripted_release,
+                ..batch_capable_lib().batch.unwrap()
+            };
+            for (codes, healthy_after, zombie) in [
+                (vec![0], true, false),
+                (vec![KIMI_BATCH_ERR_NOT_FOUND], true, false),
+                (vec![-12, 0], true, false),
+                (vec![-12, KIMI_BATCH_ERR_NOT_FOUND], false, false),
+                (vec![-12, -4], false, true),
+            ] {
+                *RELEASE_CODES.lock().unwrap() = codes.clone();
+                let healthy = AtomicBool::new(true);
+                let mut zombies = Vec::new();
+                release_sequence(&vt, fake_handle(), 3, &healthy, &mut zombies);
+                assert_eq!(healthy.load(Ordering::Acquire), healthy_after, "{codes:?}");
+                assert_eq!(!zombies.is_empty(), zombie, "{codes:?}");
+                assert!(RELEASE_CODES.lock().unwrap().is_empty(), "{codes:?}: no further calls");
+            }
+        }
+
+        unsafe extern "C" fn prefill_ok(
+            _: *mut KimiFastHandle,
+            _: u32,
+            _: *const u32,
+            _: u32,
+            _: u32,
+            out: *mut u32,
+        ) -> c_int {
+            // Safety: the frontend passes a valid output slot.
+            unsafe { *out = 5 };
+            0
+        }
+        unsafe extern "C" fn verify_counted(
+            _: *mut KimiFastHandle,
+            _: *const KimiStepState,
+            out: *mut u32,
+            n: *mut u32,
+        ) -> c_int {
+            let count = VERIFY_COUNT.with(Cell::get);
+            // Safety: the frontend passes room for KIMI_MAX_DECODE_M tokens.
+            unsafe {
+                for i in 0..count {
+                    *out.add(i as usize) = 6 + i;
+                }
+                *n = count;
+            }
+            0
+        }
+        unsafe extern "C" fn commit_ok(_: *mut KimiFastHandle, _: u32, _: *const u32, _: u32) -> c_int {
+            0
+        }
+        thread_local! {
+            static VERIFY_COUNT: Cell<u32> = const { Cell::new(1) };
+        }
+
+        #[test]
+        fn legacy_verify_counts_every_step_and_rejects_impossible_token_counts() {
+            let lib = || KimiFastLib {
+                prefill_chunk: prefill_ok,
+                step_verify: verify_counted,
+                commit: commit_ok,
+                ..mock_lib(resolve_absent)
+            };
+            let p = InitParams {
+                rank: 0,
+                world_size: 1,
+                max_context: 4096,
+                max_batch_rows: 1536,
+                enable_ec_mxfp8: false,
+                enable_dspark: false,
+                enable_l2_prefetch: true,
+                pack_path: Path::new("/nonexistent/model"),
+                rdma_devs: "",
+                peers: "",
+                spec_len: 4,
+                tree_budget: None,
+            };
+            let engine = FastEngine::open(lib(), &p).unwrap();
+            VERIFY_COUNT.with(|c| c.set(1));
+            let steps = std::cell::Cell::new(0u32);
+            let mut toks = Vec::new();
+            let (generated, _, stats) = engine
+                .generate_tokens(&[1, 2], 4, &[], |_, _| steps.set(steps.get() + 1), |t| {
+                    toks.push(t);
+                    true
+                })
+                .unwrap();
+            // The prefill token is not a step; each of the three verifies is one.
+            assert_eq!((generated, stats.steps, steps.get()), (4, 3, 3));
+            for bad in [0u32, KIMI_MAX_DECODE_M as u32 + 1] {
+                VERIFY_COUNT.with(|c| c.set(bad));
+                let err = engine
+                    .generate_tokens(&[1, 2], 4, &[], |_, _| {}, |_| true)
+                    .unwrap_err();
+                assert!(err.contains("accepted tokens"), "{err}");
             }
         }
 
