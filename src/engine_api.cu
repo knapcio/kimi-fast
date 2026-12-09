@@ -4839,6 +4839,16 @@ KimiFastStatus kimi_fast_commit(KimiFastHandle* h, uint32_t seq_id,
     }
 }
 
+// A step that returns ADMISSION promises that no forward ran, every sequence is unchanged and the cluster is intact
+// (all ranks agreed on it), so callers may retry it. An admission failure after the forward has stopped the
+// communicator instead; that step must not look retryable on any rank.
+static int32_t step_status_after_fault(const kimi::KimiEngine* eng, int32_t rc) {
+    if (rc == KIMI_BATCH_ERR_ADMISSION && eng->comm && kimi_comm_v5_get_error(eng->comm) != COMM_V5_OK) {
+        return KIMI_BATCH_ERR_STATE;
+    }
+    return rc;
+}
+
 KimiFastStatus kimi_fast_run_follower(KimiFastHandle* h) {
     try {
     if (!h || !h->eng) return KIMI_FAST_ERR_INVALID_ARG;
@@ -4942,7 +4952,7 @@ KimiFastStatus kimi_fast_run_follower(KimiFastHandle* h) {
             if (!receive_batch_step(*eng, cmd, sids)) {
                 return KIMI_FAST_ERR_RDMA;
             }
-            int32_t brc = exec_batch_step_local(eng, sids, n_act, nullptr);
+            int32_t brc = step_status_after_fault(eng, exec_batch_step_local(eng, sids, n_act, nullptr));
             if (brc != KIMI_BATCH_OK && brc != KIMI_BATCH_ERR_ADMISSION) {
                 std::fprintf(stderr, "[kimi_fast r%u] follower CTRL_BATCH_STEP failed: brc=%d (n_act=%u s0=%u cuda=%s)\n",
                              eng->cfg.rank, brc, n_act, sids[0], cudaGetErrorString(cudaPeekAtLastError()));
@@ -5115,7 +5125,7 @@ int32_t kimi_fast_batch_step_wide(
         std::all_of(active_seqs, active_seqs + n_active, [&](uint32_t sid) { return eng->batch_seqs[sid].in_decode; });
     if (eng->cfg.rank == 0u && eng->has_ctrl && !broadcast_batch_step(*eng, active_seqs, n_active))
         return KIMI_BATCH_ERR_RDMA;
-    int32_t rc = exec_batch_step_local(eng, active_seqs, n_active, out_results);
+    int32_t rc = step_status_after_fault(eng, exec_batch_step_local(eng, active_seqs, n_active, out_results));
     if (rc == KIMI_BATCH_OK && tail) {
         for (uint32_t i = 0; i < n_active; ++i) {
             uint32_t count = out_results[i].num_tokens;

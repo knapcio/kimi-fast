@@ -3378,7 +3378,8 @@ struct BatchStep {
                      "[kimi_fast r%u] exec_batched_forward_v8 fail_fast_closed at %s: rc=%d (S=%u cuda=%s)\n",
                      engine.cfg.rank, where, err_rc, n_active,
                      cudaGetErrorString(cudaPeekAtLastError()));
-        return err_rc;
+        // Fatal by definition; ADMISSION is reserved for the rejection every rank agreed on before the forward.
+        return err_rc == KIMI_BATCH_ERR_ADMISSION ? KIMI_BATCH_ERR_STATE : err_rc;
     }
 
     // Grow to sixteen draft slots at nine streams, but shrink only after the batch
