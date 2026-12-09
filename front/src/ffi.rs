@@ -20,6 +20,8 @@ pub const KIMI_BATCH_RES_FINISHED: u32 = 1 << 1;
 pub const KIMI_BATCH_RES_PREFIX_HIT: u32 = 1 << 2;
 
 const BATCH_EVENT_CHANNEL_CAPACITY: usize = 256;
+/// How often an idle scheduler retries terminal events that found their channel full.
+const UNDELIVERED_DONE_RETRY: std::time::Duration = std::time::Duration::from_millis(2);
 
 /// Shared atomic counters incremented immediately upon native `kimi_fast_seq_acquire`
 /// prefix-cache hits so Prometheus metrics always reflect engine state directly.
@@ -229,6 +231,21 @@ pub struct EngineCaps {
     pub supports_prefix_cache: bool,
     pub kv_precision: u32,
     pub supports_logprobs: bool,
+}
+
+impl EngineCaps {
+    /// Capabilities of the single-stream serving path, which decodes one greedy request at a
+    /// time without the batched prefix cache.
+    fn single_stream(self, supports_logprobs: bool) -> Self {
+        Self {
+            max_concurrency: 1,
+            supports_t_gt_0: false,
+            supports_batching: false,
+            supports_prefix_cache: false,
+            supports_logprobs,
+            ..self
+        }
+    }
 }
 
 type FnInit = unsafe extern "C" fn(*const KimiFastConfig, *mut *mut KimiFastHandle) -> c_int;
@@ -691,8 +708,46 @@ struct ActiveBatchSeq {
     stats: SpecStats,
     cancel: Arc<AtomicBool>,
     tx: tokio_mpsc::Sender<BatchEvent>,
+    /// Terminal `Done` event that did not fit into the channel when the sequence finished.
+    undelivered_done: Option<BatchEvent>,
     /// Released after `seq_release` when the sequence leaves the active set.
     _hold: Option<SubmitHold>,
+}
+
+/// Terminal event of a released sequence, retried on later scheduler iterations until the
+/// handler has room for it or goes away.
+struct PendingDone {
+    event: Option<BatchEvent>,
+    cancel: Arc<AtomicBool>,
+    tx: tokio_mpsc::Sender<BatchEvent>,
+    _hold: Option<SubmitHold>,
+}
+
+impl PendingDone {
+    fn from_finished(seq: ActiveBatchSeq) -> Option<Self> {
+        Some(Self {
+            event: Some(seq.undelivered_done?),
+            cancel: seq.cancel,
+            tx: seq.tx,
+            _hold: seq._hold,
+        })
+    }
+}
+
+/// Retries every pending terminal event without blocking; keeps those that still do not fit.
+fn retry_pending_done(pending: &mut Vec<PendingDone>) {
+    pending.retain_mut(|p| {
+        if p.cancel.load(Ordering::Acquire) {
+            return false;
+        }
+        match p.event.take().map(|ev| p.tx.try_send(ev)) {
+            Some(Err(tokio_mpsc::error::TrySendError::Full(ev))) => {
+                p.event = Some(ev);
+                true
+            }
+            _ => false,
+        }
+    });
 }
 
 /// Opaque resource tied to the scheduler-side lifetime of a submitted request.
@@ -722,8 +777,20 @@ struct SchedInbox {
     shutdown: bool,
 }
 
+impl SchedInbox {
+    /// Queues a request. Requests whose handler already went away are dropped first: while the
+    /// worker is stuck in a native call it does not drain the inbox, and their prompts would
+    /// otherwise pile up behind it as clients time out and retry.
+    fn push(&mut self, req: PendingBatchReq) {
+        self.queue.retain(|r| !r.cancel.load(Ordering::Acquire) && !r.tx.is_closed());
+        self.queue.push_back(req);
+    }
+}
+
 struct BatchScheduler {
     inbox: Arc<(Mutex<SchedInbox>, Condvar)>,
+    /// Batch steps that completed successfully.
+    steps: Arc<AtomicU64>,
     worker: Option<std::thread::JoinHandle<()>>,
 }
 
@@ -743,15 +810,26 @@ impl BatchScheduler {
             Condvar::new(),
         ));
         let inbox_bg = inbox.clone();
+        let steps = Arc::new(AtomicU64::new(0));
+        let steps_bg = steps.clone();
         let max_c = max_concurrency.clamp(1, KIMI_BATCH_MAX_CONCURRENCY);
         let worker = std::thread::Builder::new()
             .name("kimi-batch-sched".into())
             .spawn(move || {
-                run_batch_worker(guard, vtable, max_c, inbox_bg, healthy, prefix_counters);
+                run_batch_worker(
+                    guard,
+                    vtable,
+                    max_c,
+                    inbox_bg,
+                    healthy,
+                    prefix_counters,
+                    steps_bg,
+                );
             })
             .map_err(|e| format!("failed to spawn kimi-batch-sched thread: {e}"))?;
         Ok(Self {
             inbox,
+            steps,
             worker: Some(worker),
         })
     }
@@ -776,7 +854,7 @@ impl BatchScheduler {
             priority,
             hold,
         };
-        g.queue.push_back(req);
+        g.push(req);
         cvar.notify_one();
         Ok(rx)
     }
@@ -912,12 +990,15 @@ fn route_step_result(
     let engine_finished = (res.flags & KIMI_BATCH_RES_FINISHED) != 0;
     if hit_stop || hit_len || engine_finished || client_gone {
         if !client_gone {
-            let _ = seq.tx.try_send(BatchEvent::Done {
+            let done = BatchEvent::Done {
                 generated: seq.generated,
                 hit_stop: hit_stop || (engine_finished && !hit_len),
                 prefix_hit_tokens: seq.prefix_hit_tokens,
                 stats: seq.stats.clone(),
-            });
+            };
+            if let Err(tokio_mpsc::error::TrySendError::Full(done)) = seq.tx.try_send(done) {
+                seq.undelivered_done = Some(done);
+            }
         }
         true
     } else {
@@ -1032,6 +1113,7 @@ fn admit_pending(
                 stats: SpecStats::default(),
                 cancel: req.cancel,
                 tx: req.tx,
+                undelivered_done: None,
                 _hold: req.hold,
             });
         } else if rc == KIMI_BATCH_ERR_ADMISSION || (rc == -2 && !active.is_empty()) {
@@ -1056,12 +1138,14 @@ fn run_batch_worker(
     inbox: Arc<(Mutex<SchedInbox>, Condvar)>,
     healthy: Arc<AtomicBool>,
     prefix_counters: Arc<PrefixCacheCounters>,
+    steps: Arc<AtomicU64>,
 ) {
     let mut pending: VecDeque<PendingBatchReq> = VecDeque::new();
     let mut active: Vec<ActiveBatchSeq> = Vec::with_capacity(max_concurrency);
     let mut zombie_releases: Vec<u32> = Vec::new();
     let mut raw_lps: Vec<KimiTokenLogprob> = Vec::new();
     let mut consecutive_priority: usize = 0;
+    let mut pending_done: Vec<PendingDone> = Vec::new();
 
     let release_seq = |seq_id: u32, zombies: &mut Vec<u32>| {
         // Safety: handle owned exclusively by this worker thread; seq_id came from seq_acquire.
@@ -1085,6 +1169,13 @@ fn run_batch_worker(
                 break;
             };
             while !g.shutdown && g.queue.is_empty() && active.is_empty() && pending.is_empty() {
+                if !pending_done.is_empty() {
+                    g = match cvar.wait_timeout(g, UNDELIVERED_DONE_RETRY) {
+                        Ok((ng, _)) => ng,
+                        Err(_) => return,
+                    };
+                    break;
+                }
                 g = match cvar.wait(g) {
                     Ok(ng) => ng,
                     Err(_) => return,
@@ -1101,6 +1192,8 @@ fn run_batch_worker(
             }
             g.shutdown
         };
+
+        retry_pending_done(&mut pending_done);
 
         // Best-effort retry of any previously failed sequence releases.
         if !zombie_releases.is_empty() {
@@ -1202,6 +1295,7 @@ fn run_batch_worker(
             }
             continue;
         }
+        steps.fetch_add(1, Ordering::Release);
 
         // 5. Route per-sequence results back to each async HTTP handler and release finished/cancelled seqs.
         let mut finished_indices: Vec<usize> = Vec::new();
@@ -1236,6 +1330,7 @@ fn run_batch_worker(
         for idx in finished_indices.into_iter().rev() {
             let seq = active.swap_remove(idx);
             release_seq(seq.seq_id, &mut zombie_releases);
+            pending_done.extend(PendingDone::from_finished(seq));
         }
     }
 }
@@ -1267,6 +1362,19 @@ impl FastEngine {
         lib: KimiFastLib,
         p: &InitParams<'_>,
         enable_turbo: bool,
+    ) -> Result<Self, String> {
+        let force_single = std::env::var("KIMI_SERVE_SINGLE_STREAM")
+            .ok()
+            .as_deref()
+            == Some("1");
+        Self::open_mode(lib, p, enable_turbo, force_single)
+    }
+
+    fn open_mode(
+        lib: KimiFastLib,
+        p: &InitParams<'_>,
+        enable_turbo: bool,
+        force_single: bool,
     ) -> Result<Self, String> {
         let pack_c =
             CString::new(p.pack_path.to_string_lossy().as_ref()).map_err(|e| e.to_string())?;
@@ -1355,6 +1463,7 @@ impl FastEngine {
             let m = (p.max_batch_rows as usize).max(6);
             m - (m % 6)
         };
+        let single_logprobs = lib.single_logprobs.is_some();
 
         let guard = HandleGuard {
             lib,
@@ -1365,22 +1474,22 @@ impl FastEngine {
         let healthy = Arc::new(AtomicBool::new(true));
         let prefix_counters = Arc::new(PrefixCacheCounters::default());
 
-        let force_single = std::env::var("KIMI_SERVE_SINGLE_STREAM")
-            .ok()
-            .as_deref()
-            == Some("1");
         // Follower ranks (rank > 0) stay in SingleStream mode to call `run_follower`.
-        let mode = if p.rank == 0 && caps.supports_batching && !force_single {
+        let (mode, caps) = if p.rank == 0 && caps.supports_batching && !force_single {
             let vt = batch_vtable.expect("batch vtable present when supports_batching is true");
-            EngineMode::Batched(BatchScheduler::start(
+            let sched = BatchScheduler::start(
                 guard,
                 vt,
                 caps.max_concurrency as usize,
                 healthy.clone(),
                 prefix_counters.clone(),
-            )?)
+            )?;
+            (EngineMode::Batched(sched), caps)
         } else {
-            EngineMode::SingleStream(Mutex::new(guard))
+            (
+                EngineMode::SingleStream(Mutex::new(guard)),
+                caps.single_stream(single_logprobs),
+            )
         };
 
         Ok(Self {
@@ -1444,6 +1553,15 @@ impl FastEngine {
             EngineMode::SingleStream(_) => {
                 Err("batched API unavailable on single-stream libkimi_fast.so".into())
             }
+        }
+    }
+
+    /// Batch steps the continuous-batching scheduler has completed successfully (0 in
+    /// single-stream mode).
+    pub fn batch_steps(&self) -> u64 {
+        match &self.mode {
+            EngineMode::Batched(sched) => sched.steps.load(Ordering::Acquire),
+            EngineMode::SingleStream(_) => 0,
         }
     }
 
@@ -2193,6 +2311,209 @@ mod tests {
             assert!(!engine.supports_batching());
             drop(engine);
             assert_eq!(FREES.with(Cell::get), 1);
+        }
+
+        unsafe extern "C" fn batch_caps(_: *mut KimiFastHandle, out: *mut KimiFastCaps) -> i32 {
+            let caps = KimiFastCaps {
+                abi_version: KIMI_BATCH_ABI_VERSION,
+                max_concurrency: 8,
+                supports_t_gt_0: 1,
+                supports_batching: 1,
+                supports_prefix_cache: 1,
+                supports_logprobs: 1,
+                ..KimiFastCaps::default()
+            };
+            // Safety: the frontend passes a valid caps slot.
+            unsafe { *out = caps };
+            0
+        }
+        unsafe extern "C" fn seq_acquire(
+            _: *mut KimiFastHandle,
+            _: *const u32,
+            _: u32,
+            _: u64,
+            _: f32,
+            _: f32,
+            _: u32,
+            _: *mut u32,
+            _: *mut u32,
+        ) -> i32 {
+            -1
+        }
+        unsafe extern "C" fn batch_step(
+            _: *mut KimiFastHandle,
+            _: *const u32,
+            _: u32,
+            _: *mut KimiBatchSeqResult,
+        ) -> i32 {
+            -1
+        }
+        unsafe extern "C" fn seq_release(_: *mut KimiFastHandle, _: u32) -> i32 {
+            0
+        }
+
+        fn batch_capable_lib() -> KimiFastLib {
+            KimiFastLib {
+                query_caps: Some(batch_caps),
+                batch: Some(BatchVtable {
+                    seq_acquire,
+                    batch_step,
+                    batch_step_wide: None,
+                    seq_release,
+                    seq_set_logprobs: None,
+                    seq_step_logprobs: None,
+                }),
+                ..mock_lib(resolve_absent)
+            }
+        }
+
+        fn finished_seq(tx: tokio_mpsc::Sender<BatchEvent>) -> (ActiveBatchSeq, bool) {
+            let mut seq = ActiveBatchSeq {
+                seq_id: 0,
+                max_tokens: 8,
+                stop_ids: Vec::new(),
+                top_logprobs: None,
+                generated: 0,
+                prefix_hit_tokens: 0,
+                stats: SpecStats::default(),
+                cancel: Arc::new(AtomicBool::new(false)),
+                tx,
+                undelivered_done: None,
+                _hold: None,
+            };
+            let mut res = KimiBatchSeqResult {
+                num_tokens: 1,
+                flags: KIMI_BATCH_RES_FINISHED,
+                ..KimiBatchSeqResult::default()
+            };
+            res.tokens[0] = 5;
+            let vt = batch_capable_lib().batch.unwrap();
+            let finished =
+                route_step_result(&mut seq, &res, &vt, fake_handle(), &mut Vec::new(), &[]);
+            (seq, finished)
+        }
+
+        #[test]
+        fn done_event_is_retried_when_the_channel_is_full() {
+            let (tx, mut rx) = tokio_mpsc::channel(2);
+            tx.try_send(BatchEvent::Admitted {
+                prefix_hit_tokens: 0,
+            })
+            .unwrap();
+            // The final Tokens event takes the last free slot, so Done does not fit.
+            let (seq, finished) = finished_seq(tx);
+            assert!(finished);
+            let mut pending: Vec<PendingDone> = PendingDone::from_finished(seq).into_iter().collect();
+            assert_eq!(pending.len(), 1);
+            retry_pending_done(&mut pending);
+            assert_eq!(pending.len(), 1, "still no room: keep the event");
+            assert!(matches!(rx.try_recv(), Ok(BatchEvent::Admitted { .. })));
+            assert!(matches!(rx.try_recv(), Ok(BatchEvent::Tokens { .. })));
+            retry_pending_done(&mut pending);
+            assert!(pending.is_empty());
+            assert!(matches!(
+                rx.try_recv(),
+                Ok(BatchEvent::Done { generated: 1, .. })
+            ));
+
+            // With room in the channel Done is sent at once and nothing is kept.
+            let (tx, mut rx) = tokio_mpsc::channel(4);
+            let (seq, _) = finished_seq(tx);
+            assert!(PendingDone::from_finished(seq).is_none());
+            assert!(matches!(rx.try_recv(), Ok(BatchEvent::Tokens { .. })));
+            assert!(matches!(rx.try_recv(), Ok(BatchEvent::Done { .. })));
+
+            // A handler that went away (or cancelled) drops the pending event.
+            for cancel in [false, true] {
+                let (tx, rx) = tokio_mpsc::channel(1);
+                let (seq, _) = finished_seq(tx);
+                let flag = seq.cancel.clone();
+                let mut pending: Vec<PendingDone> =
+                    PendingDone::from_finished(seq).into_iter().collect();
+                assert_eq!(pending.len(), 1);
+                if cancel {
+                    flag.store(true, Ordering::Release);
+                } else {
+                    drop(rx);
+                }
+                retry_pending_done(&mut pending);
+                assert!(pending.is_empty());
+            }
+        }
+
+        #[test]
+        fn inbox_drops_abandoned_requests_when_a_new_one_is_queued() {
+            let mut inbox = SchedInbox {
+                queue: VecDeque::new(),
+                shutdown: false,
+            };
+            let mut waiting = Vec::new();
+            for _ in 0..5 {
+                let (tx, rx) = tokio_mpsc::channel(1);
+                let cancel = Arc::new(AtomicBool::new(false));
+                inbox.push(PendingBatchReq {
+                    params: BatchGenParams {
+                        prompt: vec![1; 1024],
+                        max_tokens: 1,
+                        stop_ids: Vec::new(),
+                        seed: 0,
+                        temperature: 0.0,
+                        top_p: 1.0,
+                        top_logprobs: None,
+                    },
+                    cancel: cancel.clone(),
+                    tx,
+                    priority: false,
+                    hold: None,
+                });
+                waiting.push(Some((rx, cancel)));
+                if inbox.queue.len() == 4 {
+                    // Request 0 lost its handler and request 2 was cancelled before request 4.
+                    waiting[0] = None;
+                    waiting[2].as_ref().unwrap().1.store(true, Ordering::Release);
+                }
+            }
+            assert_eq!(inbox.queue.len(), 3);
+            assert!(inbox.queue.iter().all(|r| !r.tx.is_closed()));
+            assert!(inbox.queue.iter().all(|r| !r.cancel.load(Ordering::Acquire)));
+        }
+
+        #[test]
+        fn caps_describe_the_selected_serving_mode() {
+            let params = |rank| InitParams {
+                rank,
+                world_size: 1,
+                max_context: 4096,
+                max_batch_rows: 1536,
+                enable_ec_mxfp8: false,
+                enable_dspark: false,
+                enable_l2_prefetch: true,
+                pack_path: Path::new("/nonexistent/model"),
+                rdma_devs: "",
+                peers: "",
+                spec_len: 4,
+                tree_budget: None,
+            };
+            let batched = FastEngine::open_mode(batch_capable_lib(), &params(0), false, false)
+                .expect("batched open");
+            assert!(batched.supports_batching());
+            assert_eq!(batched.caps.max_concurrency, 8);
+            assert!(batched.caps.supports_t_gt_0 && batched.caps.supports_prefix_cache);
+            drop(batched);
+
+            // A forced single-stream engine (and a follower rank) serve greedily, one at a time.
+            for (rank, force_single) in [(0, true), (1, false)] {
+                let engine =
+                    FastEngine::open_mode(batch_capable_lib(), &params(rank), false, force_single)
+                        .expect("single-stream open");
+                assert!(!engine.supports_batching());
+                assert_eq!(engine.caps.max_concurrency, 1);
+                assert!(!engine.caps.supports_t_gt_0);
+                assert!(!engine.caps.supports_batching);
+                assert!(!engine.caps.supports_prefix_cache);
+                assert!(!engine.caps.supports_logprobs);
+                assert_eq!(engine.caps.max_context_tokens, 4096);
+            }
         }
 
         #[test]
