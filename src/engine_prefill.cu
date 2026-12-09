@@ -396,6 +396,7 @@ KimiFastStatus KimiEngine::exec_prefill_chunk_v5(const uint32_t* tokens, uint32_
                                                  bool is_last_chunk, bool need_head, uint32_t* out_next_token,
                                                  uint32_t top_logprobs) {
     if (!pf_ws.alloc(has_dspark_loaded())) return KIMI_FAST_ERR_OOM;
+    (void)attn_res_take_launch_error();  // drop errors latched before this chunk
     cudaStream_t st = stream_main;
     auto& pf = pf_ws;
 
@@ -749,6 +750,13 @@ KimiFastStatus KimiEngine::finish_prefill_chunk_v5(uint32_t M, uint32_t start_po
         } else {
             launch_vocab_local_argmax(logits_local, vocab_offset, vocab_count,
                                       argmax_val, argmax_id, nullptr, 1u, st);
+            if (attn_res_take_launch_error() != cudaSuccess) {
+                if (rdma_enabled && comm) {
+                    kimi_comm_v5_inject_error(comm, COMM_V5_ERR_STOPPED);
+                }
+                (void)cudaStreamSynchronize(st);
+                return KIMI_FAST_ERR_CUDA;
+            }
             if (rdma_enabled) {
                 launch_comm_v5_argmax_allgather(comm_mem, argmax_val, argmax_id,
                                                 nullptr, 1u, d_out_tokens, COMM_V5_SLOT_ARGMAX_AG, st);

@@ -5594,6 +5594,10 @@ struct PrefillChunk {
                 if (!args.emit_logits_only) {
                     kimi::launch_vocab_local_argmax(args.logits_local, args.vocab_offset, args.vocab_count,
                                                     amax_v, amax_i, nullptr, 1u, st);
+                    if (kimi::attn_res_take_launch_error() != cudaSuccess) {
+                        head_ok = false;
+                        return;
+                    }
                     if (rdma) {
                         kimi::launch_comm_v5_argmax_allgather(*args.comm_mem, amax_v, amax_i,
                                                               nullptr, 1u, d_otok, COMM_V5_SLOT_ARGMAX_AG, st);
