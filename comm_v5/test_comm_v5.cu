@@ -83,6 +83,13 @@ static void check_nonblocking_streams(cudaStream_t* streams, int n) {
     }
 }
 
+// cudaMemset and pageable cudaMemcpy run on the legacy default stream, which does not order against
+// cudaStreamNonBlocking streams, and either may still be in flight when it returns. Call this after such
+// initialization and before the first launch on a non-blocking rank stream.
+static void sync_init_before_stream_launch() {
+    CHECK_CUDA(cudaDeviceSynchronize());
+}
+
 // ============================================================================
 // Test 1: Real CX-7 Dual-Rail Small-SQ 5-Peer-QP Stress + Isolated ar_send Latency
 //         Tests BOTH signal_interval=1 AND signal_interval=2 (idle tail flush!)
@@ -3965,6 +3972,7 @@ static void ar_bf16_resid_case(CommV5SimMesh* mesh, cudaStream_t* streams, uint3
         CHECK_CUDA(cudaMemcpy(d_in[r],  hin[r].data(),  size_t(N) * 2, cudaMemcpyHostToDevice));
         CHECK_CUDA(cudaMemcpy(d_res[r], hres[r].data(), size_t(N) * 2, cudaMemcpyHostToDevice));
     }
+    sync_init_before_stream_launch();
     std::vector<uint16_t> ar_cpu(N), got(N);
     for (uint32_t i = 0; i < N; i++) {
         float acc = 0.0f;
@@ -4181,7 +4189,7 @@ static void test_6rank_moe_decode_postwht_fused() {
 //   16e. gpu_ctl == nullptr fallback asking for 16 CTAs: c_ms, c_attn and queued c_aux still exact.
 //   16f. CUDA-graph capture at 12 / 16 CTAs replayed 3 times == eager run at 4 CTAs.
 //   16g. Mid-flight fault with c_ms (16 CTAs) / c_attn (12 CTAs) in flight: no hang, no output.
-//   16h. --bench-grid --caps parser rejects malformed lists.
+//   16h. --bench-grid option parser rejects malformed --caps lists and options without a value.
 // ============================================================================
 static void t16_ms_case(CommV5SimMesh* mesh, cudaStream_t* streams, const __nv_bfloat16* d_nw,
                         uint32_t M, uint32_t act, bool postwht, uint32_t max_ctas, uint32_t iter) {
@@ -4222,6 +4230,7 @@ static void t16_ms_case(CommV5SimMesh* mesh, cudaStream_t* streams, const __nv_b
             CHECK_CUDA(cudaMemset(d_q[v][r], canary, size_t(M) * W)); CHECK_CUDA(cudaMemset(d_s[v][r], canary, size_t(M) * S));
         }
     }
+    sync_init_before_stream_launch();
     // Reference: k=0..15 reduce (+ Post-WHT) -> plain AR (default caps, AUX slot) -> routed norm/quant.
     for (int r = 0; r < 6; r++) {
         if (postwht) {
@@ -4318,6 +4327,7 @@ static void t16_aux_case(CommV5SimMesh* mesh, cudaStream_t* streams, const std::
             CHECK_CUDA(cudaMemset(d_out[b], 0xFF, size_t(M) * kT16UCnt[r] * 4));
         }
     }
+    sync_init_before_stream_launch();
     for (uint32_t k = 0; k < rounds; k++) {
         uint32_t off = 0u;
         for (uint32_t rows : pieces) {
@@ -4429,6 +4439,7 @@ struct T16Step {
             CHECK_CUDA(cudaMemset(s[r], v, size_t(M) * S));
             CHECK_CUDA(cudaMemset(own[r], v, size_t(aux_rows) * kT16UCnt[r] * 4));
         }
+        sync_init_before_stream_launch();  // also covers the constructor's uploads
     }
     // c_attn residual reset + add-residual, c_ms one call, c_aux as balanced <= 25-row pieces queued
     // back to back (64 -> 22 + 22 + 20). attn / ms select the collectives that are enqueued.
@@ -4501,10 +4512,34 @@ static void t16_graph_case(CommV5SimMesh* mesh, cudaStream_t* streams, const __n
     std::printf("  PASS: 16f graph capture (c_attn 12 + c_ms 16 CTAs + c_aux 22+22+20) x 3 replays == eager 4 CTAs, 0-byte diff\n");
 }
 
+// 16g helper: blocks until every rank's first collective of the step is on the wire, i.e. CTA 0 has
+// published its work item and both sim rails have consumed it (rail_consumed passes the ring tail read
+// before the enqueue, and the payload now sits in the delayed-delivery queue). CTA 0 is then waiting on
+// its peers. Every stream must still be busy, so the fault is injected mid-flight and not before the
+// doorbell or after completion.
+static void t16_wait_on_wire(CommV5SimMesh* fm, const cudaStream_t* streams, const uint64_t* tail0) {
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+    for (int r = 0; r < 6; r++) {
+        const CommV5CtlBlock* ctl = kimi_comm_v5_sim_dev_mem(fm, uint32_t(r)).ctl;
+        for (uint32_t rail = 0; rail < COMM_V5_RAILS; rail++) {
+            while (__atomic_load_n(&ctl->rail_consumed[rail][0], __ATOMIC_ACQUIRE) <= tail0[r]) {
+                CHECK_TRUE(std::chrono::steady_clock::now() < deadline,
+                           "Test 16g collective never reached the wire (work item not published / consumed)");
+                std::this_thread::sleep_for(std::chrono::microseconds(20));
+            }
+        }
+    }
+    for (int r = 0; r < 6; r++) {
+        CHECK_TRUE(cudaStreamQuery(streams[r]) == cudaErrorNotReady,
+                   "Test 16g step finished before the fault was injected (wire delay too short)");
+    }
+}
+
 // 16g. Mid-flight fault on the widened grids: 20 ms wire delay, c_attn (M=48, 12 CTAs) or c_ms (M=48,
 // 16 CTAs) in flight on all 6 ranks with a 22-row c_aux queued behind it; IBV_WC is injected on every
-// rank after 2 ms. CTA 0 and every follower must exit (no hang), the initiating error must survive,
-// and no residual / q / s / c_aux output may be written.
+// rank once all 6 ranks have the collective on the wire (t16_wait_on_wire). CTA 0 and every follower
+// must exit (no hang), the initiating error must survive, and no residual / q / s / c_aux output may
+// be written.
 static void t16_fault_case(const __nv_bfloat16* d_nw, bool attn) {
     CommV5SimMesh* fm = nullptr;
     CHECK_TRUE(kimi_comm_v5_sim_create(6, 256 * 1024, 0, COMM_V5_DEFAULT_SINGLE_RAIL, &fm) == COMM_V5_OK,
@@ -4516,8 +4551,12 @@ static void t16_fault_case(const __nv_bfloat16* d_nw, bool attn) {
     CHECK_CUDA(cudaDeviceSynchronize());
     std::vector<uint8_t> canary[6];
     for (int r = 0; r < 6; r++) canary[r] = step.snapshot(r);
+    uint64_t tail0[6];
+    for (int r = 0; r < 6; r++) {
+        tail0[r] = __atomic_load_n(&kimi_comm_v5_sim_dev_mem(fm, uint32_t(r)).ctl->work_tail, __ATOMIC_ACQUIRE);
+    }
     for (int r = 0; r < 6; r++) step.enqueue(fm, r, streams[r], 16u, d_nw, attn, !attn);
-    std::this_thread::sleep_for(std::chrono::milliseconds(2));
+    t16_wait_on_wire(fm, streams, tail0);
     for (int r = 0; r < 6; r++) kimi_comm_v5_sim_inject_error(fm, r, COMM_V5_ERR_IBV_WC);
     for (int r = 0; r < 6; r++) CHECK_CUDA(cudaStreamSynchronize(streams[r]));
     for (int r = 0; r < 6; r++) {
@@ -4538,6 +4577,13 @@ static void t16_fault_case(const __nv_bfloat16* d_nw, bool attn) {
 }
 
 static bool bench_parse_caps(const char* text, std::vector<uint32_t>& out);
+struct BenchGridOpts {
+    uint32_t ms_piece  = COMM_V5_MS_ROUTED_SLOT_ROWS;
+    uint32_t aux_piece = COMM_V5_AUX_SHARED_SLOT_ROWS;
+    int iters          = 200;
+    std::vector<uint32_t> caps{0u};
+};
+static bool bench_parse_options(int argc, const char* const* argv, BenchGridOpts& o);
 
 static void test_6rank_wide_slot_and_grid() {
     std::printf("\n[Test 16] 6-Rank wide c_ms/c_aux slots and wider c_attn/c_ms grids...\n");
@@ -4621,7 +4667,20 @@ static void test_6rank_wide_slot_and_grid() {
                                 "99999999999999999999"}) {
             CHECK_TRUE(!bench_parse_caps(bad, caps), "--caps accepted a malformed list");
         }
-        std::printf("  PASS: 16h --bench-grid --caps parser rejects empty / non-digit / bad-delimiter / >1024 tokens\n");
+        using Argv = std::vector<const char*>;
+        auto parse = [](const Argv& a, BenchGridOpts& o) { return bench_parse_options(int(a.size()), a.data(), o); };
+        BenchGridOpts o;
+        CHECK_TRUE(parse({"t", "--bench-grid", "--caps", "4,8", "--iters", "7"}, o) &&
+                   o.caps == std::vector<uint32_t>({4u, 8u}) && o.iters == 7, "--caps 4,8 --iters 7");
+        for (const Argv& bad : {Argv{"t", "--bench-grid", "--caps"}, Argv{"t", "--bench-grid", "--iters"},
+                                Argv{"t", "--bench-grid", "--iters", "5", "--ms-piece-rows"},
+                                Argv{"t", "--bench-grid", "--caps", "--iters", "5"},
+                                Argv{"t", "--bench-grid", "--iters", "0"}}) {
+            BenchGridOpts ob;
+            CHECK_TRUE(!parse(bad, ob), "--bench-grid accepted an option without a valid value");
+        }
+        std::printf("  PASS: 16h --bench-grid --caps parser rejects empty / non-digit / bad-delimiter / >1024 tokens "
+                    "and options without a value (trailing --caps)\n");
     }
 
     CHECK_CUDA(cudaFree(d_nw));
@@ -4693,6 +4752,7 @@ static void t17_case(CommV5SimMesh* mesh, cudaStream_t* streams, const __nv_bflo
     }
     CHECK_CUDA(cudaMalloc(&d_qref, size_t(M) * W)); CHECK_CUDA(cudaMalloc(&d_sref, size_t(M) * S));
     CHECK_CUDA(cudaMemset(d_qref, canary, size_t(M) * W)); CHECK_CUDA(cudaMemset(d_sref, canary, size_t(M) * S));
+    sync_init_before_stream_launch();
     // Per-rank folded FP32 accumulators (the values each rank rounds to BF16).
     for (int r = 0; r < 6 && use_part; r++) {
         if (use_wht) {
@@ -4740,6 +4800,7 @@ static void t17_case(CommV5SimMesh* mesh, cudaStream_t* streams, const __nv_bflo
     CHECK_CUDA(cudaMalloc(&d_exp, size_t(M) * W * 4));
     CHECK_CUDA(cudaMemset(d_exp, 0, size_t(M) * W * 4));
     CHECK_CUDA(cudaMemcpy(d_exp, exp_sum.data(), exp_sum.size() * 4, cudaMemcpyHostToDevice));
+    sync_init_before_stream_launch();
     ref_routed_norm_quant_kernel<<<M, 256, 0, streams[0]>>>(d_exp, d_nw, d_qref, d_sref, d_act, M);
     CHECK_CUDA(cudaStreamSynchronize(streams[0]));
     std::vector<uint8_t> qref(size_t(M) * W), sref(size_t(M) * S), q32(size_t(M) * W), s32(size_t(M) * S);
@@ -4755,6 +4816,7 @@ static void t17_case(CommV5SimMesh* mesh, cudaStream_t* streams, const __nv_bflo
             CHECK_CUDA(cudaMemset(d_q[r], canary, size_t(M) * W)); CHECK_CUDA(cudaMemset(d_s[r], canary, size_t(M) * S));
             CHECK_CUDA(cudaMemset(d_sum[r], 0xFF, size_t(M) * W * 4));
         }
+        sync_init_before_stream_launch();
         for (int r = 0; r < 6; r++) {
             CommV5DevMem m = kimi_comm_v5_sim_dev_mem(mesh, r);
             kimi_comm_v5_ar_bf16w_routed_norm_quant_fused(
@@ -4961,20 +5023,31 @@ static bool bench_parse_caps(const char* text, std::vector<uint32_t>& out) {
     }
 }
 
-static void bench_decode_grid(int argc, char** argv) {
-    uint32_t ms_piece = COMM_V5_MS_ROUTED_SLOT_ROWS, aux_piece = COMM_V5_AUX_SHARED_SLOT_ROWS;
-    int iters = 200;
-    std::vector<uint32_t> caps{0u};
-    for (int i = 1; i + 1 < argc; i++) {
-        if (!std::strcmp(argv[i], "--ms-piece-rows"))  ms_piece  = uint32_t(std::atoi(argv[i + 1]));
-        if (!std::strcmp(argv[i], "--aux-piece-rows")) aux_piece = uint32_t(std::atoi(argv[i + 1]));
-        if (!std::strcmp(argv[i], "--iters"))          iters     = std::atoi(argv[i + 1]);
-        if (!std::strcmp(argv[i], "--caps")) {
-            CHECK_TRUE(bench_parse_caps(argv[i + 1], caps),
-                       "bad --caps: want comma-separated decimal CTA caps 0..1024 (0 = library default), e.g. 4,8,16");
-        }
+// --bench-grid options. Returns false on a malformed --caps list or an option without its value; unknown
+// arguments are ignored. A trailing "--caps" must not silently keep the default.
+static bool bench_parse_options(int argc, const char* const* argv, BenchGridOpts& o) {
+    for (int i = 1; i < argc; i++) {
+        const bool ms_opt = !std::strcmp(argv[i], "--ms-piece-rows"), aux_opt = !std::strcmp(argv[i], "--aux-piece-rows");
+        const bool it_opt = !std::strcmp(argv[i], "--iters"), caps_opt = !std::strcmp(argv[i], "--caps");
+        if (!(ms_opt || aux_opt || it_opt || caps_opt)) continue;
+        if (i + 1 >= argc) return false;
+        const char* val = argv[++i];
+        if (ms_opt)  o.ms_piece  = uint32_t(std::atoi(val));
+        if (aux_opt) o.aux_piece = uint32_t(std::atoi(val));
+        if (it_opt)  o.iters     = std::atoi(val);
+        if (caps_opt && !bench_parse_caps(val, o.caps)) return false;
     }
-    CHECK_TRUE(ms_piece >= 1u && aux_piece >= 1u && iters > 0 && !caps.empty(), "bad --bench-grid options");
+    return o.ms_piece >= 1u && o.aux_piece >= 1u && o.iters > 0 && !o.caps.empty();
+}
+
+static void bench_decode_grid(int argc, char** argv) {
+    BenchGridOpts opts;
+    CHECK_TRUE(bench_parse_options(argc, argv, opts),
+               "bad --bench-grid options: --ms-piece-rows / --aux-piece-rows / --iters need a positive value, --caps "
+               "a comma-separated list of decimal CTA caps 0..1024 (0 = library default), e.g. 4,8,16");
+    const uint32_t ms_piece = opts.ms_piece, aux_piece = opts.aux_piece;
+    const int iters = opts.iters;
+    const std::vector<uint32_t> caps = opts.caps;
     constexpr uint32_t H = 7168u, W = 3584u, K = 16u, S = 112u;
     CommV5Handle* h = bench_init_loopback();
     const CommV5DevMem mem = kimi_comm_v5_dev_mem(h);
