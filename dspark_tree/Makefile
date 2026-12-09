@@ -66,7 +66,7 @@ test_coupled_gumbel_gpu: test_coupled_gumbel_gpu.cu dspark_kernels.o dspark_veri
 
 # Margin-IRLS estimator scope: per-sequence reproducibility of widths and step boundaries (no GPU).
 test_irls_host: test_irls_host.cpp dspark_margin_irls.cpp kimi_dspark_tree.h dspark_margin_math.cuh \
-                ../include/kimi_fast.h ../spec_boost_v7/spec_horizon.hpp
+                ../include/kimi_fast.h ../spec_boost_v7/spec_horizon.hpp ../spec_boost_v7/seq_irls.hpp
 	$(CXX) $(HOST_CXXFLAGS) test_irls_host.cpp dspark_margin_irls.cpp -o $@
 
 test: test_dspark_tree test_coupled_gumbel_gpu test_irls_host

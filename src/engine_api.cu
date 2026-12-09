@@ -1386,6 +1386,27 @@ struct EngineInit {
         }
         return KIMI_FAST_OK;
     }
+
+    // A C=1 wide copy runs only on an existing batch arena and otherwise falls back to narrow decode, whose MoE
+    // arithmetic differs. Allocated lazily, the arena would exist only after an earlier concurrent request (or a
+    // sharded-KV C=1 one), so the same request could take either path. With copies possible it exists from boot.
+    KimiFastStatus reserve_copy_arena() {
+        if (!eng->sched || !eng->cfg.enable_dspark || !eng->sam_enabled || !eng->sam_bypass_enabled) {
+            return KIMI_FAST_OK;
+        }
+        uint8_t ready = eng->ensure_batch_arena_ready(false) ? 1u : 0u;
+        uint8_t all_ready = ready;
+        if (eng->has_ctrl && !kimi_comm_v5_ctrl_allreduce_and_bytes(eng->comm, &ready, &all_ready, 1u)) {
+            delete eng;
+            return KIMI_FAST_ERR_RDMA;
+        }
+        if (!all_ready) {
+            std::fprintf(stderr, "[kimi_fast r%u] batch arena reservation failed\n", cfg->rank);
+            delete eng;
+            return KIMI_FAST_ERR_OOM;
+        }
+        return KIMI_FAST_OK;
+    }
 };
 
 }  // namespace
@@ -1423,6 +1444,8 @@ static KimiFastStatus kimi_fast_init_impl(const KimiFastConfig* cfg, uint32_t en
             rc = init.open_nvme_cache();
             if (rc != KIMI_FAST_OK) return rc;
             rc = init.init_draft_and_capture_graphs();
+            if (rc != KIMI_FAST_OK) return rc;
+            rc = init.reserve_copy_arena();
             if (rc != KIMI_FAST_OK) return rc;
         }
 
@@ -2169,7 +2192,7 @@ KimiFastStatus exec_verify_local(kimi::KimiEngine* eng, const KimiStepState* hos
     if (out_used_sharded_dyn) *out_used_sharded_dyn = false;
     eng->last_verify_edv = false;
     eng->pending_c1_irls.valid = false;
-    eng->c1_irls = scheduler_backed ? eng->seq_irls(host_state->seq_id) : nullptr;
+    eng->c1_irls = eng->irls_table.select(kimi::kIrlsPerSeq, scheduler_backed, host_state->seq_id);
     const uint32_t pos_cap = (scheduler_backed && eng->sharded_kv) ? eng->max_context_tokens : eng->kv_cap;
     const uint32_t spec_cap = kimi::spec_boost::spec_horizon_row_cap(
         eng->dspark_budget_B(), host_state->kv_len, pos_cap, KIMI_IDX_KEEP, max_accept_cap);
@@ -2900,6 +2923,7 @@ int32_t exec_batch_acquire_local(
 
     auto& m = eng->batch_seqs[sid];
     m = kimi::BatchSeqMeta{};
+    eng->irls_table.reset(sid);
     m.active            = true;
     m.seq_id            = sid;
     m.temp              = temp;
@@ -4230,9 +4254,9 @@ bool borrow_prefill_arena(kimi::KimiEngine* eng, uint32_t pos) {
     return true;
 }
 
-// A single stream can reach its first wide copy without ever allocating a
-// batch arena. Every rank votes, warm or cold, so all ranks enter the same
-// collectives whether the copy runs or falls back to narrow decode.
+// The batch arena exists from boot whenever copies are possible (reserve_copy_arena), so the borrow and the
+// narrow fallback are not taken in that configuration. Every rank still votes, so all ranks enter the same
+// collectives whichever way it goes.
 int32_t exec_isolated_copy(kimi::KimiEngine* eng, uint32_t sid, uint32_t pos, KimiBatchSeqResult* out) {
     KimiBatchSeqResult local{};
     KimiBatchSeqResult* res = out ? out : &local;

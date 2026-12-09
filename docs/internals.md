@@ -418,7 +418,12 @@ Four lossless mechanisms added in `v1.4.0` (all active by default, zero new `KIM
   `C=1` verify horizon without changing target verification exactness. Each sequence owns its estimator: it starts from
   the warm prior at acquire (also after a prefix-cache hit) and learns only from that sequence's verified steps, so the
   draft trees, verify widths and step boundaries of a request served alone no longer depend on earlier requests
-  through the estimator.
+  through the estimator. The batch arena that `C=1` wide copies run on is allocated at boot, so whether a copy runs
+  wide does not depend on earlier requests either. Two inputs still do. After a prefix-cache hit the drafter has no
+  taps for the cached part of the prompt (they are not stored), so it drafts differently from a cold run of the same
+  prompt: reproducibility holds between runs with the same hit length, reported per request as
+  `usage.prompt_tokens_details.cached_tokens` (omitted when `0`). And when the KV pool cannot reserve a full step, the
+  `C=1` verify cap is lowered for that step (down to one row).
   `make EXTRA_CXXFLAGS=-DKIMI_IRLS_PER_SEQ=0` builds the previous single engine-wide estimator (speed A/B only).
 - `build/test_compact_expert_scales rank5.kimi`: `5303` checks, `0` failures, covering decode at `M = 1, 6, 16`, wide
   verify, prefill v7 including both fail-closed fallbacks, and v5 `prefill_full`. Its synthetic part runs in

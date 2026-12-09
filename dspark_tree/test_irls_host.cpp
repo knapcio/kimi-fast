@@ -10,11 +10,14 @@
 //      ran before it, and a sequence that shared the engine with another one keeps its own estimator.
 //   3. Engine-wide scope (the old behaviour) is not reproducible in this model: earlier traffic changes the widths.
 //   4. A request shorter than one refit interval runs entirely on the warm prior.
+//   5. The engine's estimator table (spec_boost_v7/seq_irls.hpp): scheduler sequences get their own slot, acquire
+//      resets a reused slot to the prior, and only single-session callers or the engine-wide build get null.
 //
 // Build: make -C dspark_tree test_irls_host                (CUDA headers from CUDA_HOME)
 //        make -C dspark_tree test_irls_host HOST_STUBS=1   (no CUDA toolkit required)
 #include "kimi_dspark_tree.h"
 #include "dspark_margin_math.cuh"
+#include "seq_irls.hpp"
 #include "spec_horizon.hpp"
 
 #include <cmath>
@@ -134,11 +137,7 @@ std::vector<Step> run_request(const Request& r, DSparkAcceptanceEstimator& est) 
     return steps;
 }
 
-DSparkAcceptanceEstimator prior() {
-    DSparkAcceptanceEstimator est{};
-    dspark_acceptance_estimator_init(&est, 1u, 1u);
-    return est;
-}
+DSparkAcceptanceEstimator prior() { return kimi::spec_boost::margin_irls_prior(); }
 
 const Request kTarget{7u, 1200u, 0.9f, 0.8f};
 const Request kEarlier[] = {
@@ -240,6 +239,65 @@ void test_short_request_runs_on_prior() {
     std::printf("  %zu steps, 0 refits, identical to the frozen prior\n", s.size());
 }
 
+bool same(const DSparkAcceptanceEstimator& a, const DSparkAcceptanceEstimator& b) {
+    return std::memcmp(&a, &b, sizeof(a)) == 0;
+}
+
+void test_engine_table() {
+    std::printf("[5] engine estimator table: selection, acquire reset, no cross-sequence feeding\n");
+    constexpr uint32_t kSeqs = 64u;  // SCHED_MAX_SEQS
+    DSparkAcceptanceEstimator warm{};
+    dspark_acceptance_estimator_init(&warm, 1u, 1u);  // what kimi_fast_init enables in the DSpark context
+    kimi::spec_boost::SeqIrlsTable<kSeqs> table;
+    for (uint32_t sid = 0u; sid < kSeqs; sid++) {
+        DSparkAcceptanceEstimator* e = table.select(true, true, sid);
+        CHECK(e != nullptr, "scheduler sequence %u selects the context estimator", sid);
+        if (!e) continue;
+        CHECK(same(*e, warm), "slot %u does not start from the boot prior", sid);
+        CHECK(sid == 0u || e != table.select(true, true, sid - 1u), "slots %u and %u share an estimator", sid, sid - 1u);
+        CHECK(table.select(false, true, sid) == nullptr, "engine-wide build selected slot %u", sid);
+        CHECK(table.select(true, false, sid) == nullptr, "single-session caller selected slot %u", sid);
+    }
+    CHECK(table.select(true, true, kSeqs) == nullptr, "out-of-range sequence id selected a slot");
+
+    // A request reuses slot 3 after another request trained it; acquire must hand it the prior again.
+    DSparkAcceptanceEstimator solo = prior();
+    const std::vector<Step> want = run_request(kTarget, solo);
+    run_request(kEarlier[0], *table.select(true, true, 3u));
+    DSparkAcceptanceEstimator* reused = table.select(true, true, 3u);
+    CHECK(!same(*reused, warm), "the previous occupant did not move slot 3, so the reset check proves nothing");
+    std::vector<Step> stale_steps;
+    {
+        DSparkAcceptanceEstimator stale = *reused;
+        stale_steps = run_request(kTarget, stale);
+    }
+    table.reset(3u);
+    CHECK(same(*reused, warm), "acquire did not restore the prior");
+    CHECK(run_request(kTarget, *reused) == want, "a reused slot gives different steps than a fresh one");
+    CHECK(same(*reused, solo), "a reused slot ends with different estimator bits than a fresh one");
+    CHECK(!(stale_steps == want), "skipping the acquire reset would go unnoticed");
+    CHECK(same(*table.select(true, true, 4u), warm), "resetting slot 3 or training it touched slot 4");
+
+    // Two sequences decode in alternation, each feeding the slot its own id selects.
+    DSparkAcceptanceEstimator* a = table.select(true, true, 1u);
+    DSparkAcceptanceEstimator* b = table.select(true, true, 2u);
+    std::vector<Step> sa;
+    for (uint32_t pos = 0u, opos = 0u; pos < kTarget.length;) {
+        if (opos < kEarlier[1].length) opos += run_step(kEarlier[1], opos, *b).n_draft + 1u;
+        sa.push_back(run_step(kTarget, pos, *a));
+        pos += sa.back().n_draft + 1u;
+    }
+    CHECK(sa == want && same(*a, solo), "a concurrently decoding sequence changed this sequence's steps");
+    DSparkAcceptanceEstimator crossed = prior();
+    std::vector<Step> sc;
+    for (uint32_t pos = 0u, opos = 0u; pos < kTarget.length;) {
+        if (opos < kEarlier[1].length) opos += run_step(kEarlier[1], opos, crossed).n_draft + 1u;
+        sc.push_back(run_step(kTarget, pos, crossed));
+        pos += sc.back().n_draft + 1u;
+    }
+    CHECK(!(sc == want), "feeding another sequence's steps into this estimator would go unnoticed");
+}
+
 }  // namespace
 
 int main() {
@@ -247,6 +305,7 @@ int main() {
     test_per_sequence_scope();
     test_engine_wide_scope_is_history_dependent();
     test_short_request_runs_on_prior();
+    test_engine_table();
     if (g_fail) {
         std::printf("test_irls_host: %d check(s) FAILED\n", g_fail);
         return 1;

@@ -13,6 +13,7 @@
 #include "kimi_dspark_tree.h"
 #include "kimi_spec_boost_v7.h"
 #include "../spec_boost_v7/copy_index.hpp"
+#include "../spec_boost_v7/seq_irls.hpp"
 #include "../kernels_v5/kda_mla_v5.cuh"
 #include "../kernels_v5/moe_prefill_full.cuh"
 #include "../ctx_v6/kimi_ctx_v6.h"
@@ -85,13 +86,6 @@ static_assert(std::is_integral<std::remove_cv_t<decltype(kRawIrlsPerSeq)>>::valu
                   (kRawIrlsPerSeq == 0 || kRawIrlsPerSeq == 1),
               "KIMI_IRLS_PER_SEQ must be the integer constant 0 or 1");
 static constexpr bool kIrlsPerSeq = kRawIrlsPerSeq != 0;
-
-// The prior kimi_fast_init enables in the DSpark context (dspark_tree_enable_margin_irls(ctx, 1, 1)).
-inline DSparkAcceptanceEstimator margin_irls_prior() {
-    DSparkAcceptanceEstimator est{};
-    dspark_acceptance_estimator_init(&est, 1u, 1u);
-    return est;
-}
 
 // TP6 DSpark fc row split of the sharded projection + fc_allgather: ranks 0..1 own 1216 rows, ranks 2..5 own 1184.
 inline uint32_t dspark_fc_tp6_offset(uint32_t rank) { return (rank < 2u) ? rank * 1216u : 2432u + (rank - 2u) * 1184u; }
@@ -273,7 +267,6 @@ struct BatchSeqMeta {
     uint32_t dspark_kv_len      = 0u;   // Next expected tap pos in DSpark multi-slot
     uint32_t dspark_pending_n   = 0u;   // Pending accepted taps in ba.dspark_acc_taps[dspark_slot] (0..8)
     uint32_t dspark_pending_pos = 0u;   // Absolute pos of first pending tap
-    DSparkAcceptanceEstimator irls = margin_irls_prior();  // Used only with kIrlsPerSeq
 };
 
 // Keep the final global router IDs adjacent to the sampled tokens. A single
@@ -643,6 +636,7 @@ struct KimiEngine {
     BatchExecArena batch_arena;
     bool           batch_arena_ptrs_bound = false;
     BatchSeqMeta   batch_seqs[SCHED_MAX_SEQS];
+    spec_boost::SeqIrlsTable<SCHED_MAX_SEQS> irls_table;  // Used only with kIrlsPerSeq
     uint32_t       max_concurrency      = KIMI_BATCH_MAX_CONCURRENCY;
     uint32_t       kv_pool_tokens       = 262144u;
     uint32_t       max_context_tokens   = 262144u;
@@ -855,9 +849,7 @@ struct KimiEngine {
     }
     uint32_t dspark_tap_layer(uint32_t ti) const { return dspark.tap_layers[ti]; }
     uint32_t dspark_budget_B() const { return dspark_cfg.budget_B; }
-    DSparkAcceptanceEstimator* seq_irls(uint32_t sid) {
-        return (kIrlsPerSeq && sid < SCHED_MAX_SEQS) ? &batch_seqs[sid].irls : nullptr;
-    }
+    DSparkAcceptanceEstimator* seq_irls(uint32_t sid) { return irls_table.select(kIrlsPerSeq, true, sid); }
 
     // Event-gated H2D staging (waits before overwriting ANY pinned H2D buffer: state, depths, abs_pos!)
     bool wait_h2d_pinned() {
