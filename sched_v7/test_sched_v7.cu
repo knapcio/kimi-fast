@@ -3754,6 +3754,153 @@ static bool test_edv_taint_no_prefix_publish() {
     return ok;
 }
 
+static bool test_multi_lane_kda_tip_retention() {
+    std::printf("[Test 8] Multi-lane KDA tip retention under 4x73K pressure (22 KDA slots, 6 ranks, lockstep)...\n");
+    constexpr uint32_t NRANKS = 6u;
+    constexpr uint32_t NLANES = 4u;
+    constexpr uint32_t CHUNK_TOKS = 2048u;
+    constexpr uint32_t NCHUNKS = 36u;
+    constexpr uint32_t LANE_TOKS = CHUNK_TOKS * NCHUNKS;              // 73,728 tokens
+    constexpr uint32_t LANE_BLKS = LANE_TOKS / SCHED_PAGE_TOKENS;   // 288 blocks
+
+    SchedEngine* engs[NRANKS] = {};
+    auto cleanup = [&]() {
+        for (uint32_t r = 0u; r < NRANKS; r++) {
+            if (engs[r]) { sched_v7_free(engs[r]); engs[r] = nullptr; }
+        }
+    };
+
+    for (uint32_t r = 0u; r < NRANKS; r++) {
+        SchedConfig cfg = sched_v7_default_config(SCHED_KV_BF16_EXACT);
+        cfg.max_seqs           = 16u;
+        cfg.world_size         = NRANKS;
+        cfg.rank               = r;
+        cfg.allocate_gpu_slabs = 0u;
+        cfg.kv_phys_pages      = 2048u;  // Plenty of KV pages (4 * 288 = 1152 < 2048)
+        cfg.kda_slab_slots     = 22u;    // Tight KDA pool (matches production C=16 default)
+        cfg.max_seq_pages      = 1024u;
+        if (sched_v7_init(&cfg, &engs[r]) != SCHED_OK) {
+            std::fprintf(stderr, "FAIL: Test 8 init failed rank=%u!\n", r);
+            cleanup();
+            return false;
+        }
+        sched_v7_set_inplace_non_speculative(engs[r], 0u);
+        sched_v7_set_lockstep_reclaim(engs[r], 1u);
+    }
+
+    std::vector<std::vector<uint32_t>> lane_prompts(NLANES, std::vector<uint32_t>(LANE_TOKS));
+    for (uint32_t l = 0u; l < NLANES; l++) {
+        for (uint32_t t = 0u; t < LANE_TOKS; t++) {
+            lane_prompts[l][t] = 1000u + static_cast<uint32_t>(splitmix64((uint64_t(l) << 32) + t + 77ull) % 150000ull);
+        }
+    }
+
+    // Lane 0 finishes 73K and releases (its tip becomes an unpinned leaf).
+    // Lanes 1..3 then prefill 73K concurrently in interleaved 2048-token chunks.
+    uint32_t sids[NLANES][NRANKS];
+    for (uint32_t l = 0u; l < NLANES; l++)
+        for (uint32_t r = 0u; r < NRANKS; r++) sids[l][r] = SCHED_INVALID_SEQ;
+
+    auto create_lane = [&](uint32_t l, const std::vector<uint32_t>& toks, SchedPrefixMatch* out_pm) -> bool {
+        for (uint32_t r = 0u; r < NRANKS; r++) {
+            SchedPrefixMatch pm{};
+            if (sched_v7_seq_create(engs[r], toks.data(), uint32_t(toks.size()), 16u,
+                                    10000ull + l * 100ull, 1u, &sids[l][r], &pm) != SCHED_OK) {
+                return false;
+            }
+            if (out_pm && r == 0u) *out_pm = pm;
+            if (r > 0u && out_pm &&
+                (pm.matched_blocks != out_pm->matched_blocks || pm.kda_ckpt_slot != out_pm->kda_ckpt_slot)) {
+                return false;
+            }
+        }
+        return true;
+    };
+    auto step_chunk = [&](uint32_t l, uint32_t end_pos) -> bool {
+        for (uint32_t r = 0u; r < NRANKS; r++) {
+            uint32_t ks = SCHED_INVALID_SLOT, ns = 0u;
+            if (sched_v7_c1_prepare_step(engs[r], sids[l][r], end_pos, 1u, 1u, &ks, &ns, 0) != SCHED_OK) return false;
+            sched_v7_reclaim_retired_slots(engs[r], sched_v7_current_epoch(engs[r]));
+            if (sched_v7_c1_finalize_step(engs[r], sids[l][r], nullptr, CHUNK_TOKS, 1u, 1u, ks, 0) != SCHED_OK) return false;
+        }
+        for (uint32_t r = 1u; r < NRANKS; r++) {
+            if (engs[r]->prefix_cache.total_thinned_kda_ckpts != engs[0]->prefix_cache.total_thinned_kda_ckpts ||
+                engs[r]->kda_pool.free_list != engs[0]->kda_pool.free_list) return false;
+        }
+        return true;
+    };
+    auto release_lane = [&](uint32_t l) {
+        for (uint32_t r = 0u; r < NRANKS; r++) {
+            if (sids[l][r] != SCHED_INVALID_SEQ) {
+                sched_v7_seq_release(engs[r], sids[l][r], 0);
+                sched_v7_reclaim_retired_slots(engs[r], sched_v7_current_epoch(engs[r]));
+                sids[l][r] = SCHED_INVALID_SEQ;
+            }
+        }
+    };
+
+    if (!create_lane(0u, lane_prompts[0], nullptr)) { cleanup(); return false; }
+    for (uint32_t c = 1u; c <= NCHUNKS; c++) {
+        if (!step_chunk(0u, c * CHUNK_TOKS)) { std::fprintf(stderr, "FAIL: Test 8 lane 0 chunk %u\n", c); cleanup(); return false; }
+    }
+    release_lane(0u);  // Lane 0 tip (block 288) is now unpinned!
+
+    for (uint32_t l = 1u; l < NLANES; l++) {
+        if (!create_lane(l, lane_prompts[l], nullptr)) { cleanup(); return false; }
+    }
+    for (uint32_t c = 1u; c <= NCHUNKS; c++) {
+        for (uint32_t l = 1u; l < NLANES; l++) {
+            if (!step_chunk(l, c * CHUNK_TOKS)) {
+                std::fprintf(stderr, "FAIL: Test 8 lane %u chunk %u\n", l, c);
+                cleanup();
+                return false;
+            }
+        }
+    }
+    for (uint32_t l = 1u; l < NLANES; l++) release_lane(l);
+
+    // Direct reclaim check: thinning must prefer remaining interior checkpoints over unpinned tips.
+    for (uint32_t r = 0u; r < NRANKS; r++) {
+        (void)sched_v7_prefix_cache_reclaim_kda_slots(engs[r], 1u);
+    }
+
+    // Turn 2 on ALL 4 lanes (+128 new tokens each): EVERY lane MUST hit 288/288 blocks with exact KDA ckpt!
+    for (uint32_t l = 0u; l < NLANES; l++) {
+        std::vector<uint32_t> t2 = lane_prompts[l];
+        for (uint32_t k = 0u; k < 128u; k++) t2.push_back(900000u + l * 1000u + k);
+        SchedPrefixMatch pm{};
+        if (!create_lane(l, t2, &pm)) {
+            std::fprintf(stderr, "FAIL: Test 8 Turn-2 seq_create/lockstep failed lane=%u!\n", l);
+            cleanup();
+            return false;
+        }
+        if (pm.matched_blocks != LANE_BLKS || pm.kda_ckpt_slot == SCHED_INVALID_SLOT) {
+            std::fprintf(stderr, "FAIL: Test 8 lane %u lost prefix tip! matched=%u/%u kda_slot=%u\n",
+                         l, pm.matched_blocks, LANE_BLKS, pm.kda_ckpt_slot);
+            cleanup();
+            return false;
+        }
+        release_lane(l);
+    }
+
+    for (uint32_t r = 0u; r < NRANKS; r++) {
+        sched_v7_prefix_cache_evict_lru(engs[r], ~0ull);
+        sched_v7_reclaim_retired_slots(engs[r], sched_v7_current_epoch(engs[r]));
+        SchedMemUsage u{};
+        sched_v7_get_mem_usage(engs[r], &u);
+        if (u.kv_pages_used != 0u || u.kda_slots_used != 0u) {
+            std::fprintf(stderr, "FAIL: Test 8 leak rank=%u (kv=%u kda=%u)!\n", r, u.kv_pages_used, u.kda_slots_used);
+            cleanup();
+            return false;
+        }
+    }
+    const uint64_t thinned = engs[0]->prefix_cache.total_thinned_kda_ckpts;
+    cleanup();
+    std::printf("  [PASS] Test 8: 4x73K multi-lane tip retention 288/288 blocks on all 4 lanes across 6 ranks (%llu interior thinnings, 0 tip evictions, 0 leaks)!\n",
+                (unsigned long long)thinned);
+    return true;
+}
+
 int main(int argc, char** argv) {
     // --require-tail-pages: Test 6 must execute both pool sizes; a skip for lack of GPU memory fails.
     bool require_tail_pages = false;
@@ -3788,6 +3935,7 @@ int main(int argc, char** argv) {
     if (!test_inplace_kda_splitv_and_fast_c1_commit()) return 1;
     if (!test_interior_kda_thinning_lockstep_128k()) return 1;
     if (!test_edv_taint_no_prefix_publish()) return 1;
+    if (!test_multi_lane_kda_tip_retention()) return 1;
     uint32_t kv64_skipped = 0u;
     if (!test_kv64_tail_pages(&kv64_skipped)) return 1;
 
