@@ -20,6 +20,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::VecDeque;
 use std::convert::Infallible;
+use std::fmt;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -32,6 +33,14 @@ pub type RespBody = BoxBody<Bytes, Infallible>;
 
 /// Maximum HTTP request body size accepted by the server (32 MiB).
 pub const MAX_REQUEST_BODY_BYTES: usize = 32 * 1024 * 1024;
+/// Bytes per token of the context limit a prompt may take before it is tokenized. Real text
+/// averages about 5 bytes per token; a longer prompt is turned away without tokenizing it.
+pub const MAX_PROMPT_BYTES_PER_TOKEN: usize = 32;
+
+/// Largest prompt text, in bytes, worth tokenizing for a context of `max_ctx` tokens.
+fn max_prompt_bytes(max_ctx: usize) -> usize {
+    max_ctx.saturating_mul(MAX_PROMPT_BYTES_PER_TOKEN)
+}
 /// Time allowed to receive a complete request head. It also bounds how long an idle
 /// keep-alive connection waits for its next request.
 pub const HEADER_READ_TIMEOUT: Duration = Duration::from_secs(30);
@@ -170,51 +179,95 @@ impl Drop for RequestGuard {
     }
 }
 
-/// One `REQ` line on stderr per generation request, written when the last handle to it drops,
-/// so a request that fails or loses its client is logged too (`finish=aborted`). It carries no
-/// prompt text. `fresh` (prompt minus cached tokens) far above `expected_fresh` (the tokens
-/// after the last assistant message, generation prompt included) means the previous answer
-/// was not served from the prefix cache.
+/// One `REQ` line on stderr per generation request whose body was parsed, written when the
+/// last handle to it drops; it carries no prompt text.
+///
+/// `finish` is the response's finish reason, `rejected` (turned away before admission, with the
+/// HTTP status), `error` (failed after admission) or `aborted` (the client went away).
+/// `render_tokenize_ms` is the time spent rendering the chat template and tokenizing the prompt
+/// (text completions: tokenizing). `fresh` is prompt minus cached tokens; `expected_fresh` is
+/// the token count of the messages after the last assistant message, generation prompt
+/// included, counted after the request ends; `fresh` far above it means the previous answer was
+/// not served from the prefix cache. Unknown values are `na`.
 struct ReqLog {
     id: String,
     started: Instant,
-    prompt: usize,
-    expected_fresh: Option<usize>,
-    render: Duration,
     state: std::sync::Mutex<ReqLogState>,
 }
 
 struct ReqLogState {
+    prompt: usize,
+    render: Option<Duration>,
+    /// Text counted for `expected_fresh`, with the state that owns the tokenizer.
+    new_turn: Option<(String, Arc<AppState>)>,
     cached: usize,
-    active: usize,
+    active: Option<usize>,
     first_token: Option<Instant>,
     completion: usize,
     finish: &'static str,
+    status: u16,
+}
+
+/// Longest new-turn text counted for `expected_fresh`; longer ones are logged as `na`.
+const EXPECTED_FRESH_MAX_BYTES: usize = 64 << 10;
+
+/// Whether a new-turn text is counted for `expected_fresh`: counting must stay cheap.
+fn countable_new_turn(text: &str) -> bool {
+    !text.is_empty() && text.len() <= EXPECTED_FRESH_MAX_BYTES
+}
+
+/// The values of one `REQ` line.
+struct ReqLine {
+    id: String,
+    prompt: usize,
+    cached: usize,
+    completion: usize,
+    render_ms: Option<f64>,
+    ttft_ms: Option<f64>,
+    total_ms: f64,
+    finish: &'static str,
+    status: u16,
+    active: Option<usize>,
+}
+
+impl ReqLine {
+    fn format(&self, expected_fresh: Option<usize>) -> String {
+        fn opt<T: fmt::Display>(v: Option<T>) -> String {
+            v.map_or_else(|| "na".to_string(), |v| v.to_string())
+        }
+        format!(
+            "REQ id={} prompt={} cached={} fresh={} expected_fresh={} completion={} render_tokenize_ms={} ttft_ms={} total_ms={:.1} finish={} status={} active={}",
+            self.id,
+            self.prompt,
+            self.cached,
+            self.prompt.saturating_sub(self.cached),
+            opt(expected_fresh),
+            self.completion,
+            opt(self.render_ms.map(|v| format!("{v:.1}"))),
+            opt(self.ttft_ms.map(|v| format!("{v:.1}"))),
+            self.total_ms,
+            self.finish,
+            self.status,
+            opt(self.active),
+        )
+    }
 }
 
 impl ReqLog {
-    /// `render` is the time spent rendering and tokenizing the prompt. In single-stream mode
-    /// the request is the only active sequence.
-    fn new(
-        id: &str,
-        started: Instant,
-        prompt: usize,
-        expected_fresh: Option<usize>,
-        render: Duration,
-        single_stream: bool,
-    ) -> Arc<Self> {
+    fn new(id: &str, started: Instant) -> Arc<Self> {
         Arc::new(Self {
             id: id.to_string(),
             started,
-            prompt,
-            expected_fresh,
-            render,
             state: std::sync::Mutex::new(ReqLogState {
+                prompt: 0,
+                render: None,
+                new_turn: None,
                 cached: 0,
-                active: usize::from(single_stream),
+                active: None,
                 first_token: None,
                 completion: 0,
                 finish: "aborted",
+                status: 200,
             }),
         })
     }
@@ -225,6 +278,25 @@ impl ReqLog {
         }
     }
 
+    /// The prompt is ready: its token count, the time it took, and the new-turn text (counted
+    /// only when the request ends, and only if it is non-empty and at most
+    /// `EXPECTED_FRESH_MAX_BYTES`).
+    fn prompt(&self, prompt: usize, render: Duration, new_turn: Option<(&str, &Arc<AppState>)>) {
+        let new_turn = new_turn
+            .filter(|(text, _)| countable_new_turn(text))
+            .map(|(text, state)| (text.to_string(), state.clone()));
+        self.with_state(|st| {
+            st.prompt = prompt;
+            st.render = Some(render);
+            st.new_turn = new_turn;
+        });
+    }
+
+    /// Generation started on the single-stream path, where a request runs alone.
+    fn single_stream_admitted(&self) {
+        self.with_state(|st| st.active = Some(1));
+    }
+
     /// Records what a scheduler event tells about the request.
     fn observe(&self, ev: &BatchEvent) {
         match ev {
@@ -233,7 +305,7 @@ impl ReqLog {
                 active,
             } => self.with_state(|st| {
                 st.cached = *prefix_hit_tokens as usize;
-                st.active = *active;
+                st.active = Some(*active);
             }),
             BatchEvent::Tokens { tokens, .. } if !tokens.is_empty() => self.token(tokens.len()),
             _ => {}
@@ -255,40 +327,65 @@ impl ReqLog {
             st.finish = finish;
         });
     }
-}
 
-impl ReqLog {
-    /// The log line: `REQ ` and `key=value` pairs.
-    fn line(&self) -> String {
-        let Ok(st) = self.state.lock() else {
-            return format!("REQ id={} state=unavailable", self.id);
-        };
+    /// The request failed with `status` (200 once a stream has started): `rejected` if it was
+    /// never admitted, else `error`. Tokens counted so far are kept.
+    fn fail(&self, status: StatusCode) {
+        self.with_state(|st| {
+            st.finish = if st.active.is_some() { "error" } else { "rejected" };
+            st.status = status.as_u16();
+        });
+    }
+
+    fn snapshot(&self) -> Option<(ReqLine, Option<(String, Arc<AppState>)>)> {
+        let mut st = self.state.lock().ok()?;
         let ms = |d: Duration| d.as_secs_f64() * 1000.0;
-        let ttft = st
-            .first_token
-            .map_or_else(|| "na".to_string(), |t| format!("{:.1}", ms(t - self.started)));
-        let expected = self
-            .expected_fresh
-            .map_or_else(|| "na".to_string(), |n| n.to_string());
-        format!(
-            "REQ id={} prompt={} cached={} fresh={} expected_fresh={expected} completion={} render_ms={:.1} ttft_ms={ttft} total_ms={:.1} finish={} active={}",
-            self.id,
-            self.prompt,
-            st.cached,
-            self.prompt.saturating_sub(st.cached),
-            st.completion,
-            ms(self.render),
-            ms(self.started.elapsed()),
-            st.finish,
-            st.active,
-        )
+        let line = ReqLine {
+            id: self.id.clone(),
+            prompt: st.prompt,
+            cached: st.cached,
+            completion: st.completion,
+            render_ms: st.render.map(ms),
+            ttft_ms: st.first_token.map(|t| ms(t - self.started)),
+            total_ms: ms(self.started.elapsed()),
+            finish: st.finish,
+            status: st.status,
+            active: st.active,
+        };
+        Some((line, st.new_turn.take()))
+    }
+
+    #[cfg(test)]
+    fn line(&self, expected_fresh: Option<usize>) -> String {
+        self.snapshot().map(|(l, _)| l.format(expected_fresh)).unwrap_or_default()
     }
 }
 
 impl Drop for ReqLog {
     fn drop(&mut self) {
-        eprintln!("{}", self.line());
+        let Some((line, new_turn)) = self.snapshot() else {
+            return;
+        };
+        let Some((text, state)) = new_turn else {
+            eprintln!("{}", line.format(None));
+            return;
+        };
+        // The request is over; count the new turn off the async workers.
+        let write = move || {
+            let n = state.tokenizer.encode(&text).ok().map(|ids| ids.len());
+            eprintln!("{}", line.format(n));
+        };
+        match tokio::runtime::Handle::try_current() {
+            Ok(rt) => drop(rt.spawn_blocking(write)),
+            Err(_) => write(),
+        }
     }
+}
+
+/// Logs a request turned away before admission and returns its error response.
+fn rejected(log: &ReqLog, resp: Response<RespBody>) -> Response<RespBody> {
+    log.fail(resp.status());
+    resp
 }
 
 struct CancelGuard {
@@ -1497,6 +1594,8 @@ async fn handle_chat(
         Ok(r) => r,
         Err(e) => return err_resp(StatusCode::BAD_REQUEST, format!("invalid JSON: {e}")),
     };
+    let req_id = state.next_id("chatcmpl");
+    let log = ReqLog::new(&req_id, started);
     let stops = match validate_common(
         &req.sampling,
         req.max_tokens,
@@ -1505,7 +1604,7 @@ async fn handle_chat(
         &state,
     ) {
         Ok(s) => s,
-        Err(resp) => return resp,
+        Err(resp) => return rejected(&log, resp),
     };
     let top_logprobs = match resolve_chat_logprobs(
         req.logprobs,
@@ -1513,19 +1612,22 @@ async fn handle_chat(
         state.engine.caps.supports_logprobs,
     ) {
         Ok(v) => v,
-        Err(e) => return err_resp(StatusCode::BAD_REQUEST, e),
+        Err(e) => return rejected(&log, err_resp(StatusCode::BAD_REQUEST, e)),
     };
     if let Some(ref ft) = req.forced_tokens {
         if ft.is_empty() {
-            return err_resp(StatusCode::BAD_REQUEST, "forced_tokens must not be empty");
+            let resp = err_resp(StatusCode::BAD_REQUEST, "forced_tokens must not be empty");
+            return rejected(&log, resp);
         }
         if req.stream || state.engine.supports_batching() {
-            return err_resp(
+            let resp = err_resp(
                 StatusCode::BAD_REQUEST,
                 "forced_tokens requires non-streaming single-stream mode (KIMI_SERVE_SINGLE_STREAM=1)",
             );
+            return rejected(&log, resp);
         }
     }
+    let max_ctx = state.max_model_len as usize;
     let think = req
         .enable_thinking
         .or(req.chat_template_kwargs.enable_thinking);
@@ -1542,33 +1644,32 @@ async fn handle_chat(
             reasoning_effort: effort,
             tools: &req.tools,
             reserved: Some(&state.reserved),
+            max_bytes: Some(max_prompt_bytes(max_ctx)),
         },
     ) {
         Ok(r) => r,
-        Err(e) => return err_resp(StatusCode::BAD_REQUEST, e),
+        Err(e) => return rejected(&log, err_resp(StatusCode::BAD_REQUEST, e)),
     };
     let prompt_ids = match state.tokenizer.encode(&rendered.text) {
         Ok(ids) => ids,
-        Err(e) => return err_resp(StatusCode::INTERNAL_SERVER_ERROR, e),
+        Err(e) => return rejected(&log, err_resp(StatusCode::INTERNAL_SERVER_ERROR, e)),
     };
-    let render_time = render_started.elapsed();
     let prompt_len = prompt_ids.len();
-    let max_ctx = state.max_model_len as usize;
+    // The new turn starts at a message tag, where tokenization splits anyway, so its token
+    // count is the tail of the prompt's. A first turn has no earlier answer to compare with.
+    let new_turn = (rendered.new_turn_offset > 0)
+        .then(|| (&rendered.text[rendered.new_turn_offset..], &state));
+    log.prompt(prompt_len, render_started.elapsed(), new_turn);
     if prompt_len == 0 {
-        return err_resp(StatusCode::BAD_REQUEST, "prompt must not be empty");
+        return rejected(&log, err_resp(StatusCode::BAD_REQUEST, "prompt must not be empty"));
     }
     if prompt_len >= max_ctx {
-        return err_resp(
+        let resp = err_resp(
             StatusCode::BAD_REQUEST,
             format!("prompt length ({prompt_len} tokens) exceeds max_model_len ({max_ctx})"),
         );
+        return rejected(&log, resp);
     }
-    // The new turn starts at a message tag, where tokenization splits anyway, so its tokens are
-    // exactly the tail of the prompt's.
-    let expected_fresh = state
-        .tokenizer
-        .encode(&rendered.text[rendered.new_turn_offset..])
-        .map_or(prompt_len, |ids| ids.len());
     let max_tokens = req.max_tokens.unwrap_or(2048).min(max_ctx - prompt_len);
     let forced_tokens = req.forced_tokens;
     let stops = if forced_tokens.is_some() {
@@ -1577,17 +1678,8 @@ async fn handle_chat(
         stops
     };
     let model_name = state.model_id.clone();
-    let req_id = state.next_id("chatcmpl");
     let created = state.created;
     let (seed, temperature, top_p) = req.sampling.resolved();
-    let log = ReqLog::new(
-        &req_id,
-        started,
-        prompt_len,
-        Some(expected_fresh),
-        render_time,
-        !state.engine.supports_batching(),
-    );
 
     if req.stream {
         let include_usage = req.stream_options.include_usage;
@@ -1661,7 +1753,7 @@ async fn handle_chat(
     }
 
     let Ok(permit) = state.infer_permits.clone().acquire_owned().await else {
-        return err_resp(StatusCode::SERVICE_UNAVAILABLE, "server shutting down");
+        return rejected(&log, err_resp(StatusCode::SERVICE_UNAVAILABLE, "server shutting down"));
     };
     let cancel = Arc::new(AtomicBool::new(false));
     let _cancel_guard = CancelGuard::new(cancel.clone(), state.clone());
@@ -1756,14 +1848,8 @@ async fn handle_chat(
                 }),
             )
         }
-        Ok(Err(e)) => {
-            log.finish(0, "error");
-            err_resp(engine_error_status(&e), e)
-        }
-        Err(e) => {
-            log.finish(0, "error");
-            err_resp(StatusCode::INTERNAL_SERVER_ERROR, e)
-        }
+        Ok(Err(e)) => rejected(&log, err_resp(engine_error_status(&e), e)),
+        Err(e) => rejected(&log, err_resp(StatusCode::INTERNAL_SERVER_ERROR, e)),
     }
 }
 
@@ -2210,6 +2296,7 @@ fn run_chat_stream(
     tx: mpsc::Sender<Bytes>,
     log: &ReqLog,
 ) {
+    log.single_stream_admitted();
     let prompt_len = prompt_ids.len();
     state.metrics.record_prompt_tokens(prompt_len as u64);
     let role_chunk = make_chat_sse_chunk(
@@ -2317,7 +2404,7 @@ fn run_chat_stream(
             let _ = send_sse(&tx, Bytes::from_static(b"data: [DONE]\n\n"));
         }
         Err(e) => {
-            log.finish(generated_local, "error");
+            log.fail(StatusCode::OK);
             let err_chunk = json!({ "error": { "message": e } });
             let _ = send_sse(&tx, sse_frame(&err_chunk));
             let _ = send_sse(&tx, Bytes::from_static(b"data: [DONE]\n\n"));
@@ -2387,6 +2474,7 @@ async fn run_chat_stream_batched(
         Ok(r) => r,
         Err(e) => {
             drop(permit);
+            log.fail(StatusCode::OK);
             let err_chunk = json!({ "error": { "message": e } });
             let _ = send_sse_async(&tx, sse_frame(&err_chunk)).await;
             let _ = send_sse_async(&tx, Bytes::from_static(b"data: [DONE]\n\n")).await;
@@ -2536,7 +2624,7 @@ async fn run_chat_stream_batched(
             let _ = send_sse_async(&tx, Bytes::from_static(b"data: [DONE]\n\n")).await;
         }
         Err(e) => {
-            log.finish(generated_local, "error");
+            log.fail(StatusCode::OK);
             let err_chunk = json!({ "error": { "message": e, "type": "server_error" } });
             let _ = send_sse_async(&tx, sse_frame(&err_chunk)).await;
             let _ = send_sse_async(&tx, Bytes::from_static(b"data: [DONE]\n\n")).await;
@@ -2705,6 +2793,7 @@ fn run_chat_sync(
     cancel: &AtomicBool,
     log: &ReqLog,
 ) -> Result<ChatResult, String> {
+    log.single_stream_admitted();
     let mut pipeline = ChatOutputPipeline::new(
         &state.tokenizer,
         starts_thinking,
@@ -2803,49 +2892,49 @@ async fn handle_completion(
     in_flight_permit: Option<OwnedSemaphorePermit>,
 ) -> Response<RespBody> {
     let started = Instant::now();
+    let req_id = state.next_id("cmpl");
+    let log = ReqLog::new(&req_id, started);
     let (req, stops) = match parse_completion_req(body, &state) {
         Ok(v) => v,
-        Err(resp) => return resp,
+        Err(resp) => return rejected(&log, resp),
     };
     let prompt_text = match req.prompt {
         CompletionPrompt::Text(s) => s,
         CompletionPrompt::List(mut v) => {
             if v.len() > 1 {
-                return err_resp(
-                    StatusCode::BAD_REQUEST,
-                    format!(
-                        "batch prompt arrays with {} items are not supported yet; pass a single prompt",
-                        v.len()
-                    ),
+                let msg = format!(
+                    "batch prompt arrays with {} items are not supported yet; pass a single prompt",
+                    v.len()
                 );
+                return rejected(&log, err_resp(StatusCode::BAD_REQUEST, msg));
             }
             v.pop().unwrap_or_default()
         }
     };
+    let max_ctx = state.max_model_len as usize;
+    if prompt_text.len() > max_prompt_bytes(max_ctx) {
+        let msg = format!("prompt of {} bytes exceeds max_model_len ({max_ctx})", prompt_text.len());
+        return rejected(&log, err_resp(StatusCode::BAD_REQUEST, msg));
+    }
     let tokenize_started = Instant::now();
     let prompt_ids = match state.tokenizer.encode(&prompt_text) {
         Ok(ids) => ids,
-        Err(e) => return err_resp(StatusCode::INTERNAL_SERVER_ERROR, e),
+        Err(e) => return rejected(&log, err_resp(StatusCode::INTERNAL_SERVER_ERROR, e)),
     };
-    let tokenize_time = tokenize_started.elapsed();
     let prompt_len = prompt_ids.len();
-    let max_ctx = state.max_model_len as usize;
-    if prompt_len == 0 {
-        return err_resp(StatusCode::BAD_REQUEST, "prompt must not be empty");
-    }
-    if prompt_len >= max_ctx {
-        return err_resp(
-            StatusCode::BAD_REQUEST,
-            format!("prompt length ({prompt_len} tokens) exceeds max_model_len ({max_ctx})"),
-        );
+    log.prompt(prompt_len, tokenize_started.elapsed(), None);
+    if prompt_len == 0 || prompt_len >= max_ctx {
+        let msg = if prompt_len == 0 {
+            "prompt must not be empty".to_string()
+        } else {
+            format!("prompt length ({prompt_len} tokens) exceeds max_model_len ({max_ctx})")
+        };
+        return rejected(&log, err_resp(StatusCode::BAD_REQUEST, msg));
     }
     let max_tokens = req.max_tokens.unwrap_or(256).min(max_ctx - prompt_len);
     let model_name = state.model_id.clone();
-    let req_id = state.next_id("cmpl");
     let created = state.created;
     let (seed, temperature, top_p) = req.sampling.resolved();
-    let single_stream = !state.engine.supports_batching();
-    let log = ReqLog::new(&req_id, started, prompt_len, None, tokenize_time, single_stream);
 
     if req.stream {
         let include_usage = req.stream_options.include_usage;
@@ -2888,6 +2977,7 @@ async fn handle_completion(
                     Ok(r) => r,
                     Err(e) => {
                         drop(permit);
+                        log.fail(StatusCode::OK);
                         let _ =
                             send_sse_async(&tx, sse_frame(&json!({ "error": { "message": e } })))
                                 .await;
@@ -3034,6 +3124,7 @@ async fn handle_completion(
                         let _ = send_sse_async(&tx, Bytes::from_static(b"data: [DONE]\n\n")).await;
                     }
                     Err(e) => {
+                        log.fail(StatusCode::OK);
                         let _ = send_sse_async(
                             &tx,
                             sse_frame(&json!({ "error": { "message": e, "type": "server_error" } })),
@@ -3052,6 +3143,7 @@ async fn handle_completion(
                     return;
                 };
                 let _ = tokio::task::spawn_blocking(move || {
+                    log.single_stream_admitted();
                     let _guard = RequestGuard::start(st.clone());
                     st.metrics.record_prompt_tokens(prompt_len as u64);
                     let emit_text = |text: String| -> bool {
@@ -3147,6 +3239,7 @@ async fn handle_completion(
                             let _ = send_sse(&tx, Bytes::from_static(b"data: [DONE]\n\n"));
                         }
                         Err(e) => {
+                            log.fail(StatusCode::OK);
                             let _ = send_sse(&tx, sse_frame(&json!({ "error": { "message": e } })));
                             let _ = send_sse(&tx, Bytes::from_static(b"data: [DONE]\n\n"));
                         }
@@ -3165,7 +3258,7 @@ async fn handle_completion(
     }
 
     let Ok(permit) = state.infer_permits.clone().acquire_owned().await else {
-        return err_resp(StatusCode::SERVICE_UNAVAILABLE, "server shutting down");
+        return rejected(&log, err_resp(StatusCode::SERVICE_UNAVAILABLE, "server shutting down"));
     };
     let cancel = Arc::new(AtomicBool::new(false));
     let _cancel_guard = CancelGuard::new(cancel.clone(), state.clone());
@@ -3272,6 +3365,7 @@ async fn handle_completion(
         let st = state.clone();
         let log = log.clone();
         match tokio::task::spawn_blocking(move || {
+            log.single_stream_admitted();
             let _permit = permit;
             let _guard = RequestGuard::start(st.clone());
             st.metrics.record_prompt_tokens(prompt_len as u64);
@@ -3355,10 +3449,7 @@ async fn handle_completion(
                 }),
             )
         }
-        Err(e) => {
-            log.finish(0, "error");
-            err_resp(engine_error_status(&e), e)
-        }
+        Err(e) => rejected(&log, err_resp(engine_error_status(&e), e)),
     }
 }
 
@@ -3608,7 +3699,8 @@ mod tests {
     #[test]
     fn request_log_line_reports_cache_use_and_timings() {
         let started = Instant::now() - Duration::from_millis(50);
-        let log = ReqLog::new("chatcmpl-7", started, 1000, Some(40), Duration::from_millis(3), false);
+        let log = ReqLog::new("chatcmpl-7", started);
+        log.prompt(1000, Duration::from_millis(3), None);
         log.observe(&BatchEvent::Admitted {
             prefix_hit_tokens: 768,
             active: 2,
@@ -3622,19 +3714,35 @@ mod tests {
                 decode_step: false,
             });
         }
-        let line = log.line();
-        assert!(line.starts_with("REQ id=chatcmpl-7 prompt=1000 cached=768 fresh=232 expected_fresh=40 completion=4 render_ms=3.0 ttft_ms="), "{line}");
-        assert!(line.ends_with(" finish=aborted active=2"), "{line}");
+        let line = log.line(Some(40));
+        assert!(line.starts_with("REQ id=chatcmpl-7 prompt=1000 cached=768 fresh=232 expected_fresh=40 completion=4 render_tokenize_ms=3.0 ttft_ms="), "{line}");
+        assert!(line.ends_with(" finish=aborted status=200 active=2"), "{line}");
         let ttft: f64 = line.split(" ttft_ms=").nth(1).unwrap().split(' ').next().unwrap().parse().unwrap();
         assert!(ttft >= 50.0, "{line}");
         log.finish(3, "tool_calls");
-        assert!(log.line().contains(" completion=3 ") && log.line().contains(" finish=tool_calls active=2"));
+        assert!(log.line(None).contains(" completion=3 ") && log.line(None).contains(" finish=tool_calls "));
+        // A failure after admission is an error and keeps the tokens counted so far.
+        log.fail(StatusCode::OK);
+        assert!(log.line(None).contains(" completion=3 ") && log.line(None).contains(" finish=error status=200 "));
 
-        // Single-stream requests run alone; text completions have no expected fresh count.
-        let log = ReqLog::new("cmpl-1", Instant::now(), 5, None, Duration::ZERO, true);
-        let line = log.line();
-        assert!(line.contains(" expected_fresh=na ") && line.contains(" ttft_ms=na "), "{line}");
-        assert!(line.ends_with(" active=1"), "{line}");
+        // Turned away before admission: the HTTP status, nothing unknown made up.
+        let log = ReqLog::new("cmpl-1", Instant::now());
+        log.fail(StatusCode::BAD_REQUEST);
+        let line = log.line(None);
+        assert!(line.contains(" prompt=0 ") && line.contains(" expected_fresh=na "), "{line}");
+        assert!(line.contains(" render_tokenize_ms=na ttft_ms=na "), "{line}");
+        assert!(line.ends_with(" finish=rejected status=400 active=na"), "{line}");
+        let log = ReqLog::new("cmpl-2", Instant::now());
+        log.single_stream_admitted();
+        assert!(log.line(None).ends_with(" active=1"));
+    }
+
+    #[test]
+    fn expected_fresh_counts_only_a_short_new_turn() {
+        assert!(countable_new_turn("<|open|>message role=\"user\"<|sep|>more"));
+        assert!(!countable_new_turn(""));
+        assert!(countable_new_turn(&"x".repeat(EXPECTED_FRESH_MAX_BYTES)));
+        assert!(!countable_new_turn(&"x".repeat(EXPECTED_FRESH_MAX_BYTES + 1)));
     }
 
     #[test]

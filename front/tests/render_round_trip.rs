@@ -22,8 +22,28 @@ fn renders_upstream_template_goldens() {
         serde_json::from_str(include_str!("fixtures/upstream_render_goldens.json")).unwrap();
     for case in cases {
         let text = render_kimi_k3(&case.messages, &RenderOptions::default()).unwrap().text;
-        assert_eq!(text, case.expected, "{}", case.name);
+        assert_eq!(text, known_deviation(&case.expected), "{}", case.name);
     }
+}
+
+/// The one place the renderer departs from the upstream template on purpose. Upstream reads an
+/// arguments string as one object and ignores any text after its closing brace (Python's
+/// `JSONDecoder.raw_decode`), so `  {"raw_num": 1e2, ...} trailing` becomes typed arguments.
+/// This renderer keeps the meaning the arguments had before order preservation: a string that
+/// is not exactly one JSON object (`serde_json` rejects trailing text) is rendered verbatim in a
+/// raw `json` block.
+fn known_deviation(expected: &str) -> String {
+    const UPSTREAM: &str = concat!(
+        "<|open|>argument key=\"raw_num\" type=\"number\"<|sep|>1e2<|close|>argument<|sep|>",
+        "<|open|>argument key=\"arr\" type=\"array\"<|sep|>[1,2]<|close|>argument<|sep|>",
+        "<|open|>argument key=\"s\" type=\"string\"<|sep|>a\nb<|close|>argument<|sep|>",
+    );
+    const RAW_BLOCK: &str = concat!(
+        "<|open|>json type=\"object\"<|sep|>",
+        "  {\"raw_num\": 1e2, \"arr\": [1,2], \"s\": \"a\\nb\"} trailing",
+        "<|close|>json<|sep|>",
+    );
+    expected.replace(UPSTREAM, RAW_BLOCK)
 }
 
 /// The assistant message a client sends back for a parsed reply, as built from the response.
