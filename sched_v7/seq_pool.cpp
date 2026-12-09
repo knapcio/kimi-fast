@@ -313,6 +313,9 @@ SchedStatus sched_v7_compute_physical_plan(const SchedConfig* cfg, SchedPhysical
     std::memset(out, 0, sizeof(*out));
     out->world_size = world;
     out->local_phys_pages = 1u + (cfg->kv_phys_pages - 1u) / world;
+    // The cap trims replica pages only (sched_v7_init gives the pool that many): the pool hands out every sharded
+    // page, so a cap below them would leave pages with no slab behind them.
+    if (cfg->gpu_kv_pages_cap > 0u && cfg->gpu_kv_pages_cap < out->local_phys_pages) return SCHED_ERR_INVALID_ARG;
     out->gpu_kv_pages_allocated = out->local_phys_pages + (world > 1u ? cfg->repl_kv_pages : 0u);
     if (cfg->gpu_kv_pages_cap > 0u)
         out->gpu_kv_pages_allocated = std::min(out->gpu_kv_pages_allocated, cfg->gpu_kv_pages_cap);
