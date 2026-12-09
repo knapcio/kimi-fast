@@ -67,8 +67,8 @@ SchedPrefixMatch prefix_cache_lookup_and_pin(
     // may hold exact KV pages with kda_ckpt_slot == SCHED_INVALID_SLOT, while chunk-end boundaries
     // carry exact KDA checkpoints. We pin ONLY up to the deepest matched block with a valid exact KDA
     // checkpoint so KDA restoration is ALWAYS 100% bit-exact (KL = 0.0)!
-    std::vector<PrefixNode*> matched_nodes;
-    matched_nodes.reserve(max_blocks);
+    std::vector<PrefixNode*>& matched_nodes = eng->prefix_cache.match_scratch;
+    matched_nodes.clear();
     int32_t deepest_kda_idx = -1;
     for (uint32_t b = 0u; b < max_blocks; b++) {
         const uint32_t* blk_ptr = prompt_tokens + size_t(b) * SCHED_PAGE_TOKENS;
@@ -608,14 +608,14 @@ SchedStatus sched_v7_prefix_cache_prepare_restore(
     const uint32_t num_blocks = end_block - start_block;
     const uint32_t world = eng->kv_pool.world_size ? eng->kv_pool.world_size : 1u;
 
-    std::vector<uint32_t> need_per_owner(world, 0u);
-    for (uint32_t b = start_block; b < end_block; b++) {
-        need_per_owner[b % world]++;
-    }
-
+    // Blocks b in [0, n) with b % world == r, so the per-owner need is computed without allocating.
+    auto blocks_below = [world](uint32_t n, uint32_t r) -> uint32_t {
+        return (n > r) ? ((n - r - 1u) / world + 1u) : 0u;
+    };
     auto buckets_ready = [&]() -> bool {
         for (uint32_t r = 0u; r < world; r++) {
-            if (eng->kv_pool.free_count_for_owner(r) < need_per_owner[r]) return false;
+            const uint32_t need = blocks_below(end_block, r) - blocks_below(start_block, r);
+            if (eng->kv_pool.free_count_for_owner(r) < need) return false;
         }
         return true;
     };

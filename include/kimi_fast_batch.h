@@ -42,6 +42,8 @@ extern "C" {
 #define KIMI_BATCH_ERR_ADMISSION    (-10)  // Transient KV/slot admission backpressure
 #define KIMI_BATCH_ERR_NOT_FOUND    (-11)  // Unknown or already-released seq_id
 #define KIMI_BATCH_ERR_STATE        (-12)  // Invalid sequence lifecycle state
+#define KIMI_BATCH_ERR_HOST_OOM     (-13)  // A rank could not allocate host memory for this request;
+                                           // every rank rejected it before creating any state
 
 // Opaque native engine handle (matches include/kimi_fast.h)
 typedef struct KimiFastHandle KimiFastHandle;
@@ -113,7 +115,9 @@ int32_t kimi_fast_query_caps(KimiFastHandle* h, KimiFastCaps* out_caps);
 
 // Admits a new sequence into sched_v7, querying the exact 256-token Radix Prefix-Tree Cache.
 // Returns KIMI_BATCH_OK (0) on success, KIMI_BATCH_ERR_ADMISSION (-10) under temporary KV/slot
-// backpressure (caller may retry after active sequences finish), or < 0 on hard error.
+// backpressure (caller may retry after active sequences finish), KIMI_BATCH_ERR_HOST_OOM (-13)
+// when some rank could not allocate this request's host buffers (the request is rejected on every
+// rank and the engine stays usable), or < 0 on hard error.
 int32_t kimi_fast_seq_acquire(
     KimiFastHandle* h,
     const uint32_t* prompt_tokens,

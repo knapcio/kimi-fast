@@ -13,6 +13,7 @@
 #include <dirent.h>
 #include <fcntl.h>
 #include <mutex>
+#include <new>
 #include <string>
 #include <sys/stat.h>
 #include <sys/statvfs.h>
@@ -630,7 +631,7 @@ uint32_t nvme_cache_probe_prefix(
     return deepest_kda_blocks;
 }
 
-int nvme_cache_read_block(
+static int read_block_unchecked(
     NvmeCacheHandle* h,
     NvmeBlockKey key,
     const uint32_t* expected_tokens_256,
@@ -740,6 +741,30 @@ int nvme_cache_read_block(
     if (out_kv_bytes) *out_kv_bytes = static_cast<size_t>(hdr.kv_bytes);
     if (out_kda_bytes) *out_kda_bytes = skip_kda ? 0u : static_cast<size_t>(hdr.kda_bytes);
     return 0;
+}
+
+// The block path and index bookkeeping allocate; a failed allocation is a read failure, so a
+// caller inside a cross-rank restore vote reports it through the vote instead of unwinding past it.
+int nvme_cache_read_block(
+    NvmeCacheHandle* h,
+    NvmeBlockKey key,
+    const uint32_t* expected_tokens_256,
+    uint64_t namespace_hash,
+    void* kv_buf,
+    size_t kv_cap,
+    size_t* out_kv_bytes,
+    void* kda_buf,
+    size_t kda_cap,
+    size_t* out_kda_bytes)
+{
+    try {
+        return read_block_unchecked(h, key, expected_tokens_256, namespace_hash,
+                                    kv_buf, kv_cap, out_kv_bytes, kda_buf, kda_cap, out_kda_bytes);
+    } catch (const std::bad_alloc&) {
+        if (out_kv_bytes) *out_kv_bytes = 0u;
+        if (out_kda_bytes) *out_kda_bytes = 0u;
+        return -1;
+    }
 }
 
 int nvme_cache_spill_async(

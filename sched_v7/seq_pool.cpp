@@ -336,7 +336,11 @@ SchedStatus sched_v7_init(const SchedConfig* cfg, SchedEngine** out_eng) {
     for (uint32_t i = 0; i < cfg->max_seqs; i++) {
         eng->seqs[i].seq_id = i;
         eng->seqs[i].state  = SCHED_SEQ_FREE;
+        // Full capacity up front: sequence creation and page growth then never allocate.
+        eng->seqs[i].kv_pages.reserve(cfg->max_seq_pages);
+        eng->seqs[i].pinned_prefix_nodes.reserve(cfg->max_seq_pages);
     }
+    eng->prefix_cache.match_scratch.reserve(cfg->max_seq_pages);
 
     // Allocate shared ExecutionArena + exact mode-matched GPU slabs if requested
     if (cfg->allocate_gpu_slabs) {

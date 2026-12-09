@@ -2742,6 +2742,19 @@ void spill_prefill_blocks_to_nvme(
     }
 }
 
+// Acquire fence: one bitwise AND over {stream ready, host buffers allocated}. A CUDA failure on any
+// rank is fatal everywhere; a host allocation failure rejects only this request, on every rank,
+// before any rank has created state, and keeps the control channel and follower loops alive.
+int32_t agree_acquire_fence(kimi::KimiEngine* eng, bool ready, bool host_ok) {
+    const uint8_t local_b = uint8_t((ready ? 1u : 0u) | (host_ok ? 2u : 0u));
+    uint8_t global_b = local_b;
+    if (eng->has_ctrl && kimi_comm_v5_ctrl_allreduce_and_bytes(eng->comm, &local_b, &global_b, 1u) == 0) {
+        return KIMI_BATCH_ERR_RDMA;
+    }
+    if ((global_b & 1u) == 0u) return KIMI_BATCH_ERR_CUDA;
+    return (global_b & 2u) ? KIMI_BATCH_OK : KIMI_BATCH_ERR_HOST_OOM;
+}
+
 int32_t exec_batch_acquire_local(
     kimi::KimiEngine* eng,
     const uint32_t* prompt_tokens, uint32_t n_prompt,
@@ -2772,8 +2785,7 @@ int32_t exec_batch_acquire_local(
     const bool ready = eng->wait_pending_side_commit(eng->stream_main) &&
                        (!reclaim || cudaStreamSynchronize(eng->stream_main) == cudaSuccess);
     // Agree before entering either prefix restore or the acquire digest.
-    int32_t fence_rc = eng->sync_ctrl_status(!ready ? KIMI_BATCH_ERR_CUDA
-                                             : (host_ok ? KIMI_BATCH_OK : KIMI_BATCH_ERR_OOM));
+    int32_t fence_rc = agree_acquire_fence(eng, ready, host_ok);
     if (fence_rc != KIMI_BATCH_OK) return fence_rc;
     if (reclaim) sched_v7_reclaim_retired_slots(eng->sched, sched_v7_current_epoch(eng->sched));
 
@@ -2918,6 +2930,11 @@ int32_t exec_batch_acquire_local(
         eng->sched, prompt_tokens, n_prompt, max_tokens, seed, 1u, &sid, &pm);
     int32_t local_rc = (st == SCHED_OK) ? KIMI_BATCH_OK
                      : ((st == SCHED_ERR_ADMISSION) ? KIMI_BATCH_ERR_ADMISSION : int32_t(st));
+    // sched_v7_seq_create zeros a fresh kda_root_slot on stream 0; sync stream 0 before the
+    // non-blocking eng->stream_main reads the slot, and before the digest so a failure is agreed.
+    if (local_rc == KIMI_BATCH_OK && pm.matched_tokens == 0u && cudaStreamSynchronize(0) != cudaSuccess) {
+        local_rc = KIMI_BATCH_ERR_CUDA;
+    }
 
     // P0 #3: Cross-rank lockstep AcquireDigest + reverse ACK (fails closed on ANY rank mismatch!)
     if (eng->has_ctrl) {
@@ -2937,7 +2954,7 @@ int32_t exec_batch_acquire_local(
             if (kimi_comm_v5_bcast_ctrl(eng->comm, &local_ad, sizeof(local_ad)) == 0 ||
                 kimi_comm_v5_ctrl_ack(eng->comm, 0u) == 0) {
                 std::fprintf(stderr, "[kimi_fast r0] CTRL_BATCH_ACQUIRE digest rejected by follower!\n");
-                return KIMI_BATCH_ERR_STATE;
+                return KIMI_BATCH_ERR_RDMA;  // the control channel is closed: fatal, not per-request
             }
         } else {
             AcquireDigest r0_ad{};
@@ -2951,11 +2968,6 @@ int32_t exec_batch_acquire_local(
         }
     }
     if (local_rc != KIMI_BATCH_OK) return local_rc;
-    // sched_v7_seq_create zeros fresh kda_root_slot on stream 0; sync stream 0 before
-    // non-blocking eng->stream_main reads the slot (eliminates cross-stream WAR/RAW race!).
-    if (pm.matched_tokens == 0u) {
-        if (cudaStreamSynchronize(0) != cudaSuccess) return KIMI_BATCH_ERR_CUDA;
-    }
 
     auto& m = eng->batch_seqs[sid];
     m = kimi::BatchSeqMeta{};
@@ -4625,7 +4637,9 @@ KimiFastStatus kimi_fast_run_follower(KimiFastHandle* h) {
     auto* eng = h->eng;
     if (eng->cfg.rank == 0 || !eng->has_ctrl) return KIMI_FAST_OK;
 
+    // Sized once for the largest payload a command may carry, so receiving a prompt never allocates.
     std::vector<uint32_t> tok_buf;
+    tok_buf.reserve(std::max<uint32_t>(eng->max_context_tokens, 262144u));
     while (true) {
         CtrlCmd cmd{};
         // Only the top-level command header waits indefinitely while the cluster is idle;
@@ -4664,6 +4678,12 @@ KimiFastStatus kimi_fast_run_follower(KimiFastHandle* h) {
                              eng->cfg.rank, cudaGetErrorString(se), s.active_rows, s.kv_len);
                 return KIMI_FAST_ERR_CUDA;
             }
+            // Rank 0 reads the same latched status after its own sync in exec_verify_local.
+            if (kimi_comm_v5_get_error(eng->comm) != COMM_V5_OK) {
+                std::fprintf(stderr, "[kimi_fast r%u] follower CTRL_VERIFY comm fault (rows=%u kv_len=%u)\n",
+                             eng->cfg.rank, s.active_rows, s.kv_len);
+                return KIMI_FAST_ERR_RDMA;
+            }
         } else if (cmd.op == CTRL_COMMIT) {
             if (cmd.count == 0 || cmd.count > KIMI_MAX_DECODE_M) return KIMI_FAST_ERR_INVALID_ARG;
             uint32_t path[KIMI_MAX_DECODE_M] = {};
@@ -4700,7 +4720,7 @@ KimiFastStatus kimi_fast_run_follower(KimiFastHandle* h) {
             int32_t arc = exec_batch_acquire_local(eng, tok_buf.data(), hdr.n_prompt,
                                                    hdr.seed, hdr.temp, hdr.top_p, hdr.max_tokens,
                                                    nullptr, nullptr);
-            if (arc != KIMI_BATCH_OK && arc != KIMI_BATCH_ERR_ADMISSION) {
+            if (arc != KIMI_BATCH_OK && arc != KIMI_BATCH_ERR_ADMISSION && arc != KIMI_BATCH_ERR_HOST_OOM) {
                 std::fprintf(stderr, "[kimi_fast r%u] follower CTRL_BATCH_ACQUIRE failed: arc=%d (n_prompt=%u max_tokens=%u)\n",
                              eng->cfg.rank, arc, hdr.n_prompt, hdr.max_tokens);
                 return KIMI_FAST_ERR_CUDA;
@@ -4790,6 +4810,17 @@ int32_t kimi_fast_query_caps(KimiFastHandle* h, KimiFastCaps* out_caps) {
     }
 }
 
+// Every allocation that can fail before the acquire fence is agreed there, so an exception that
+// escapes an acquire comes from after it and may leave rank 0 and the followers out of step: stop
+// the mesh (followers fail their next control read) and return a status the front treats as fatal.
+static int32_t acquire_exception_status(KimiFastHandle* h, int32_t local_rc) {
+    if (h && h->eng && h->eng->has_ctrl && h->eng->comm) {
+        kimi_comm_v5_inject_error(h->eng->comm, COMM_V5_ERR_STOPPED);
+        return KIMI_BATCH_ERR_RDMA;
+    }
+    return local_rc;
+}
+
 int32_t kimi_fast_seq_acquire(
     KimiFastHandle* h,
     const uint32_t* prompt_tokens,
@@ -4824,13 +4855,13 @@ int32_t kimi_fast_seq_acquire(
                                     out_seq_id, out_prefix_hit_tokens);
     } catch (const std::bad_alloc&) {
         std::fprintf(stderr, "[kimi_fast] C++ std::bad_alloc in kimi_fast_seq_acquire\n");
-        return KIMI_BATCH_ERR_OOM;
+        return acquire_exception_status(h, KIMI_BATCH_ERR_OOM);
     } catch (const std::exception& e) {
         std::fprintf(stderr, "[kimi_fast] C++ exception in kimi_fast_seq_acquire: %s\n", e.what());
-        return KIMI_BATCH_ERR_CUDA;
+        return acquire_exception_status(h, KIMI_BATCH_ERR_CUDA);
     } catch (...) {
         std::fprintf(stderr, "[kimi_fast] Unknown C++ exception in kimi_fast_seq_acquire\n");
-        return KIMI_BATCH_ERR_CUDA;
+        return acquire_exception_status(h, KIMI_BATCH_ERR_CUDA);
     }
 }
 
