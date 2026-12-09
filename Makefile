@@ -246,7 +246,7 @@ test-unit-build: build/test_gumbel_golden build/test_kda_ares_parity build/test_
 		build/test_z2b_mxfp8_codec_host build/test_z2b_mxfp8_parity build/test_gb10_carveout
 	$(MAKE) -C comm_v5 CUDA_HOME="$(CUDA_HOME)" check-c17
 	$(MAKE) -C spec_boost_v7 CUDA_HOME="$(CUDA_HOME)" NVCC="$(NVCC)" test_spec_boost_v7 test_wave_l2_host test_wide_copy test_spec_horizon_host
-	$(MAKE) -C dspark_tree CUDA_HOME="$(CUDA_HOME)" NVCC="$(NVCC)" test_coupled_gumbel_gpu
+	$(MAKE) -C dspark_tree CUDA_HOME="$(CUDA_HOME)" NVCC="$(NVCC)" test_coupled_gumbel_gpu test_irls_host
 	$(MAKE) -C sched_v7 CUDA_HOME="$(CUDA_HOME)" NVCC="$(NVCC)" CUDA_INC="$(CUDA_INC)" CUDA_LIB="$(CUDA_LIB)" test_sched_v7
 	$(MAKE) -C nvme_cache_v8 test_nvme_cache
 	$(MAKE) -C ctx_v6 CUDA_HOME="$(CUDA_HOME)" NVCC="$(NVCC)" CUDA_LIB="$(CUDA_LIB)" test_ctx_v6
@@ -290,6 +290,7 @@ test-unit: test-unit-build
 	run_step "spec_boost_v7/test_wave_l2_host" ./spec_boost_v7/test_wave_l2_host; \
 	run_step "spec_boost_v7/test_spec_horizon_host" ./spec_boost_v7/test_spec_horizon_host; \
 	run_step "dspark_tree/test_coupled_gumbel_gpu" ./dspark_tree/test_coupled_gumbel_gpu; \
+	run_step "dspark_tree/test_irls_host" ./dspark_tree/test_irls_host; \
 	run_step "sched_v7/test_sched_v7" ./sched_v7/test_sched_v7 $(if $(filter 1,$(REQUIRE_TAIL_PAGES)),--require-tail-pages,); \
 	run_step "nvme_cache_v8/test_nvme_cache" ./nvme_cache_v8/test_nvme_cache; \
 	if [ -f "$(MODEL_DIR)/dense/exlr8-dense-003.safetensors" ]; then \

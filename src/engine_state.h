@@ -34,6 +34,7 @@
 #include <iterator>
 #include <new>
 #include <string>
+#include <type_traits>
 #include <vector>
 
 namespace kimi {
@@ -69,6 +70,28 @@ static constexpr uint32_t SHARDED_PF_2STAGE_MIN_KV = 16384u;
 // served distribution and the KV cache are unchanged, but every rank must run the same draft format (the draft
 // tree and its collectives are rank-replicated): StartupDigest sched_ready bit 24, masked from the NVMe fingerprint.
 static constexpr bool KIMI_DSPARK_DRAFT_W6A8 = true;
+
+// Scope of the DSpark margin-IRLS acceptance estimator (compile time, `-DKIMI_IRLS_PER_SEQ=0|1`, default 1).
+// 1: every scheduler sequence owns an estimator that starts from the warm prior at acquire and learns only from its
+// own verified steps, so a C=1 request's draft trees, verify widths and step boundaries depend only on its own tokens.
+// 0: one estimator in the DSpark context is fed by every request (and refit once per batch step at C>1).
+// Drafting only; StartupDigest spec_dyn_m bit 26, masked from the NVMe fingerprint.
+#ifndef KIMI_IRLS_PER_SEQ
+#define KIMI_IRLS_PER_SEQ 1
+#endif
+constexpr auto kRawIrlsPerSeq = (KIMI_IRLS_PER_SEQ);
+static_assert(std::is_integral<std::remove_cv_t<decltype(kRawIrlsPerSeq)>>::value &&
+                  !std::is_same<std::remove_cv_t<decltype(kRawIrlsPerSeq)>, bool>::value &&
+                  (kRawIrlsPerSeq == 0 || kRawIrlsPerSeq == 1),
+              "KIMI_IRLS_PER_SEQ must be the integer constant 0 or 1");
+static constexpr bool kIrlsPerSeq = kRawIrlsPerSeq != 0;
+
+// The prior kimi_fast_init enables in the DSpark context (dspark_tree_enable_margin_irls(ctx, 1, 1)).
+inline DSparkAcceptanceEstimator margin_irls_prior() {
+    DSparkAcceptanceEstimator est{};
+    dspark_acceptance_estimator_init(&est, 1u, 1u);
+    return est;
+}
 
 // TP6 DSpark fc row split of the sharded projection + fc_allgather: ranks 0..1 own 1216 rows, ranks 2..5 own 1184.
 inline uint32_t dspark_fc_tp6_offset(uint32_t rank) { return (rank < 2u) ? rank * 1216u : 2432u + (rank - 2u) * 1184u; }
@@ -250,6 +273,7 @@ struct BatchSeqMeta {
     uint32_t dspark_kv_len      = 0u;   // Next expected tap pos in DSpark multi-slot
     uint32_t dspark_pending_n   = 0u;   // Pending accepted taps in ba.dspark_acc_taps[dspark_slot] (0..8)
     uint32_t dspark_pending_pos = 0u;   // Absolute pos of first pending tap
+    DSparkAcceptanceEstimator irls = margin_irls_prior();  // Used only with kIrlsPerSeq
 };
 
 // Keep the final global router IDs adjacent to the sampled tokens. A single
@@ -809,8 +833,11 @@ struct KimiEngine {
     std::vector<uint32_t> session_tokens;
     DSparkDraftTree       prev_draft_tree{};
     bool                  has_prev_draft_tree = false;
+    // Margin-IRLS estimator the current C=1 draft reads and its verify feeds (null = the DSpark context's own).
+    DSparkAcceptanceEstimator* c1_irls = nullptr;
     struct PendingC1IrlsObs {
         bool            valid = false;
+        DSparkAcceptanceEstimator* est = nullptr;
         DSparkDraftTree tree{};
         uint32_t        acc_draft[KIMI_MAX_DECODE_M] = {};
         uint32_t        acc_path[KIMI_MAX_DECODE_M]  = {};
@@ -828,6 +855,9 @@ struct KimiEngine {
     }
     uint32_t dspark_tap_layer(uint32_t ti) const { return dspark.tap_layers[ti]; }
     uint32_t dspark_budget_B() const { return dspark_cfg.budget_B; }
+    DSparkAcceptanceEstimator* seq_irls(uint32_t sid) {
+        return (kIrlsPerSeq && sid < SCHED_MAX_SEQS) ? &batch_seqs[sid].irls : nullptr;
+    }
 
     // Event-gated H2D staging (waits before overwriting ANY pinned H2D buffer: state, depths, abs_pos!)
     bool wait_h2d_pinned() {
@@ -917,6 +947,8 @@ struct KimiEngine {
     // Called on every C=1 session start / prefix switch.
     void reset_dspark_ctx() {
         if (dspark_ctx) dspark_tree_reset(dspark_ctx);
+        // Scheduler sequences carry their own estimator; the context's serves single-session API callers.
+        if (dspark_ctx && kIrlsPerSeq) dspark_tree_reset_acceptance_estimator(dspark_ctx);
         pending_dspark_taps = 0u;
         pending_dspark_ctx_preproj = false;
         last_verify_tap_preproj = false;

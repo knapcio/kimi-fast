@@ -171,6 +171,8 @@ typedef struct DSparkWeightsRef {
     uint32_t               fc_rows_sliced;
 } DSparkWeightsRef;
 
+typedef struct DSparkAcceptanceEstimator DSparkAcceptanceEstimator;
+
 // ============================================================================
 // Draft Configuration, Output SpecTree, and Per-Stage Microsecond Timing
 // ============================================================================
@@ -189,6 +191,7 @@ typedef struct DSparkDraftConfig {
     uint64_t seed;              // Deterministic seed for coupled Gumbel-Max drafting
     uint64_t step_pos;          // Position counter for Philox4x32 Gumbel-Max
     uint32_t adaptive;          // 1 = adaptive EAGLE-2 residual calibration + W>=4 (0 = off)
+    const DSparkAcceptanceEstimator* acceptance_est;  // Margin-IRLS calibration source (null = the context's own)
 } DSparkDraftConfig;
 
 typedef struct DSparkDraftTree {
@@ -211,7 +214,7 @@ typedef struct DSparkDraftTree {
 
 // Online 6-parameter Arrowhead Damped Newton-IRLS acceptance estimator (1 shared slope + 5 depth intercepts).
 // Strictly deterministic across all TP ranks when driven from rank-identical verified trees.
-typedef struct DSparkAcceptanceEstimator {
+struct DSparkAcceptanceEstimator {
     float    slope;                               // Shared slope w in [0, 4]
     float    intercepts[DSPARK_IRLS_NUM_BINS];    // Per-depth intercepts b_0..b_4 in [-8, 8]
     float    info[DSPARK_IRLS_NUM_BINS][3];       // Arrowhead Fisher info X^T W X: [a_k, b_k, c_k]
@@ -223,7 +226,7 @@ typedef struct DSparkAcceptanceEstimator {
     uint32_t warm_started;                        // 1 if initialized with warm prior
     uint32_t with_margin;                         // 1 if feature includes 2 * log1p(margin)
     uint32_t total_observations;                  // Cumulative observed parent decisions
-} DSparkAcceptanceEstimator;
+};
 
 typedef struct DSparkBatchSeqReq {
     uint32_t slot_id;                            // 0 .. DSPARK_MULTI_KV_SLOTS - 1
@@ -240,6 +243,7 @@ typedef struct DSparkBatchSeqReq {
     float    temperature;                        // Sequence sampling temperature (0 = greedy drafting)
     uint32_t reserved0;
     uint64_t seed;                               // Sequence Philox seed (coupled Gumbel-Max drafting)
+    const DSparkAcceptanceEstimator* acceptance_est;  // Margin-IRLS calibration source (null = the context's own)
 } DSparkBatchSeqReq;
 
 typedef struct DSparkStepTiming {
@@ -418,6 +422,17 @@ uint32_t dspark_acceptance_estimator_observe_tree(
 // Marks the end of one decode step and triggers refit when steps_since_refit >= refit_interval.
 uint32_t dspark_acceptance_estimator_step_end(DSparkAcceptanceEstimator* est);
 
+// One verified step of one estimator: observe_tree, then step_end if the step produced an observation.
+// Returns the number of observations.
+uint32_t dspark_acceptance_estimator_observe_step(
+    DSparkAcceptanceEstimator* est,
+    const DSparkDraftTree* tree,
+    const uint32_t* acc_draft,
+    const uint32_t* acc_path,
+    uint32_t n_draft,
+    uint32_t bonus_token,
+    uint32_t sam_node_mask);
+
 // Enables or disables margin+IRLS calibration inside DSparkTreeCtx (lossless, CUDA-Graph safe, rank-identical).
 void dspark_tree_enable_margin_irls(
     DSparkTreeCtx* ctx,
@@ -447,6 +462,20 @@ uint32_t dspark_tree_observe_verify(
 
 // Advances ctx's estimator by one decode step and triggers refit if due (returns 1 if refit ran).
 uint32_t dspark_tree_step_irls(DSparkTreeCtx* ctx);
+
+// dspark_acceptance_estimator_observe_step on est (null = ctx's estimator); no-op when calibration is disabled.
+uint32_t dspark_tree_observe_step(
+    DSparkTreeCtx* ctx,
+    DSparkAcceptanceEstimator* est,
+    const DSparkDraftTree* tree,
+    const uint32_t* acc_draft,
+    const uint32_t* acc_path,
+    uint32_t n_draft,
+    uint32_t bonus_token,
+    uint32_t sam_node_mask);
+
+// Restores ctx's estimator to the prior it was enabled with; the enable flag is unchanged.
+void dspark_tree_reset_acceptance_estimator(DSparkTreeCtx* ctx);
 
 // Lazily allocates multi-sequence sliding-window KV slots inside an existing DSparkTreeCtx
 // (reuses all attached weights & scratch buffers; safe to call repeatedly as a no-op once allocated).

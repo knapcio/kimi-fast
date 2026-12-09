@@ -415,7 +415,11 @@ Four lossless mechanisms added in `v1.4.0` (all active by default, zero new `KIM
   collectives and per-node priority captured graphs (`cudaGraphInstantiateFlagUseNodePriority`).
 - **DSpark Top-2 margin + 6-param Newton-IRLS (`dspark_tree/dspark_margin_irls.cpp`):** extracts the drafter's Top-2
   logit margin and fits an online commit-gated 6-parameter damped Newton-IRLS acceptance model to calibrate the adaptive
-  `C=1` verify horizon without changing target verification exactness.
+  `C=1` verify horizon without changing target verification exactness. Each sequence owns its estimator: it starts from
+  the warm prior at acquire (also after a prefix-cache hit) and learns only from that sequence's verified steps, so the
+  draft trees, verify widths and step boundaries of a request served alone no longer depend on earlier requests
+  through the estimator.
+  `make EXTRA_CXXFLAGS=-DKIMI_IRLS_PER_SEQ=0` builds the previous single engine-wide estimator (speed A/B only).
 - `build/test_compact_expert_scales rank5.kimi`: `5303` checks, `0` failures, covering decode at `M = 1, 6, 16`, wide
   verify, prefill v7 including both fail-closed fallbacks, and v5 `prefill_full`. Its synthetic part runs in
   `make test-unit`.

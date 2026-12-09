@@ -1053,7 +1053,8 @@ struct EngineInit {
             local_d.spec_dyn_m            = 1u |
                                             (((eng->conc_pf_chunk >> SCHED_PAGE_SHIFT) & 0x1Fu) << 1u) |
                                             ((eng->conc_pf_min_rem & 0x1FFFu) << 6u) |
-                                            ((eng->conc_pf_dec_burst & 0x7Fu) << 19u);
+                                            ((eng->conc_pf_dec_burst & 0x7Fu) << 19u) |
+                                            (kimi::kIrlsPerSeq ? (1u << 26u) : 0u);
             std::memcpy(&local_d.spec_dyn_m4_bits, &eng->spec_dyn_m4_conf, sizeof(uint32_t));
             std::memcpy(&local_d.spec_dyn_m8_bits, &eng->spec_dyn_m8_conf, sizeof(uint32_t));
             local_d.decode_split_shared   = eng->opt_decode_split_shared;
@@ -1945,6 +1946,7 @@ static KimiFastStatus c1_dspark_candidate_tree(kimi::KimiEngine* eng, const Kimi
     step_cfg.seed        = eng->sampling_seed;
     step_cfg.step_pos    = host_state->kv_len;
     step_cfg.adaptive    = 1u;
+    step_cfg.acceptance_est = eng->c1_irls;
     KimiFastStatus drc = KIMI_FAST_OK;
     if (eng->pending_dspark_ctx_preproj && eng->pending_dspark_taps > 0u) {
         drc = dspark_tree_draft_step_ctx_bf16(
@@ -2095,6 +2097,7 @@ static void stage_pending_c1_irls(kimi::KimiEngine* eng, const DSparkDraftTree& 
     if (!eng || !eng->dspark_ctx) return;
     auto& p = eng->pending_c1_irls;
     p.valid         = true;
+    p.est           = eng->c1_irls;
     p.tree          = draft_tree;
     p.n_draft       = n_draft;
     p.bonus         = bonus;
@@ -2108,10 +2111,8 @@ static void flush_pending_c1_irls(kimi::KimiEngine* eng) {
     eng->pending_c1_irls.valid = false;
     if (!eng->dspark_ctx) return;
     const auto& p = eng->pending_c1_irls;
-    if (dspark_tree_observe_verify(eng->dspark_ctx, &p.tree, p.acc_draft, p.acc_path,
-                                   p.n_draft, p.bonus, p.sam_node_mask) > 0u) {
-        dspark_tree_step_irls(eng->dspark_ctx);
-    }
+    dspark_tree_observe_step(eng->dspark_ctx, p.est, &p.tree, p.acc_draft, p.acc_path,
+                             p.n_draft, p.bonus, p.sam_node_mask);
 }
 
 static int32_t fail_c1_post_verify(kimi::KimiEngine* eng, int32_t rc) {
@@ -2168,6 +2169,7 @@ KimiFastStatus exec_verify_local(kimi::KimiEngine* eng, const KimiStepState* hos
     if (out_used_sharded_dyn) *out_used_sharded_dyn = false;
     eng->last_verify_edv = false;
     eng->pending_c1_irls.valid = false;
+    eng->c1_irls = scheduler_backed ? eng->seq_irls(host_state->seq_id) : nullptr;
     const uint32_t pos_cap = (scheduler_backed && eng->sharded_kv) ? eng->max_context_tokens : eng->kv_cap;
     const uint32_t spec_cap = kimi::spec_boost::spec_horizon_row_cap(
         eng->dspark_budget_B(), host_state->kv_len, pos_cap, KIMI_IDX_KEEP, max_accept_cap);
