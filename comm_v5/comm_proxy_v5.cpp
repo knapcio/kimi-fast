@@ -648,6 +648,41 @@ struct QpExchangeMsgV5 {
 
 static constexpr uint64_t COMM_V5_MAGIC = 0x4B494D49434D5636ull;  // "KIMICMV6"
 
+// Whether a peer's bootstrap hello describes the same transport geometry as this rank's own hello (`local`).
+// Remote write offsets are computed from the local compile-time slot geometry (COMM_V5_DECODE_SLOT_BYTES, slot,
+// parity and rank counts, prefill geometry), and every region offset up to the control block derives from it, so
+// equal offsets mean an equal layout: a build with another slot size fails the bootstrap instead of writing at wrong
+// offsets inside the peer's region.
+static bool qp_hello_matches(const QpExchangeMsgV5& m, const QpExchangeMsgV5& local, uint32_t self_rank,
+                             uint32_t expected_rank) {
+    const bool layout_ok = (m.decode_recv_off == local.decode_recv_off &&
+                            m.prefill_recv_off == local.prefill_recv_off &&
+                            m.flags_off == local.flags_off);
+    const bool ok = (m.magic == COMM_V5_MAGIC &&
+                     m.rank == expected_rank &&
+                     m.world == local.world &&
+                     m.active_rails == local.active_rails &&
+                     m.prefill_peer_bytes == local.prefill_peer_bytes &&
+                     m.prefill_slots == local.prefill_slots &&
+                     m.single_rail_thresh == local.single_rail_thresh &&
+                     m.initial_seq == local.initial_seq &&
+                     layout_ok);
+    if (!ok) {
+        std::fprintf(stderr,
+            "[comm_v5 r%u] Bootstrap geometry mismatch vs peer rank=%u: "
+            "prefill_peer_bytes=%u(local=%u) prefill_slots=%u(local=%u) rails=%u(local=%u) "
+            "decode_recv_off=%llu(local=%llu) prefill_recv_off=%llu(local=%llu) flags_off=%llu(local=%llu)\n",
+            self_rank, expected_rank,
+            m.prefill_peer_bytes, local.prefill_peer_bytes,
+            m.prefill_slots, local.prefill_slots,
+            m.active_rails, local.active_rails,
+            (unsigned long long)m.decode_recv_off, (unsigned long long)local.decode_recv_off,
+            (unsigned long long)m.prefill_recv_off, (unsigned long long)local.prefill_recv_off,
+            (unsigned long long)m.flags_off, (unsigned long long)local.flags_off);
+    }
+    return ok;
+}
+
 void set_socket_timeouts(int fd, int sec) {
     if (fd < 0) return;
     timeval tv{};
@@ -1918,24 +1953,7 @@ CommV5Status kimi_comm_v5_init(const CommV5Config* cfg, CommV5Handle** out_handl
             const auto boot_dl = std::chrono::steady_clock::now() + std::chrono::seconds(30);
 
             auto msg_matches_local = [&](const QpExchangeMsgV5& m, uint32_t expected_rank) -> bool {
-                const bool ok = (m.magic == COMM_V5_MAGIC &&
-                                 m.rank == expected_rank &&
-                                 m.world == world &&
-                                 m.active_rails == active_rails &&
-                                 m.prefill_peer_bytes == h->layout.prefill_peer_bytes &&
-                                 m.prefill_slots == COMM_V5_PREFILL_SLOTS &&
-                                 m.single_rail_thresh == single_thresh &&
-                                 m.initial_seq == cfg->initial_seq);
-                if (!ok) {
-                    std::fprintf(stderr,
-                        "[comm_v5 r%u] Bootstrap geometry mismatch vs peer rank=%u: "
-                        "prefill_peer_bytes=%u(local=%u) prefill_slots=%u(local=%u) rails=%u(local=%u)\n",
-                        rank, expected_rank,
-                        m.prefill_peer_bytes, h->layout.prefill_peer_bytes,
-                        m.prefill_slots, COMM_V5_PREFILL_SLOTS,
-                        m.active_rails, active_rails);
-                }
-                return ok;
+                return qp_hello_matches(m, my_msg, rank, expected_rank);
             };
 
             if (rank == 0) {

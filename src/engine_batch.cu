@@ -695,11 +695,13 @@ void build_batch_seq_page_tables_kernel(
 
     const uint32_t rel_rs = rs - wave_r0;
     const bool seq_tree = (meta->has_tree_spec != 0u && meta->is_prefill[si] == 0u && rc > 1u && rc <= CTX_V6_MAX_TREE_M);
+    // The C1 sharded pass passes no stage buffers (it patches the DSA and gathered stage pointers afterwards), so a
+    // null base stays null instead of becoming an offset from null.
     for (uint32_t ml = tid; ml < n_mla; ml += 256u) {
         CtxV6BatchSeqMlaDesc md{};
         md.d_local_page_table    = lpt;
         md.d_owned_logical_pages = (world > 1u) ? own : nullptr;
-        md.d_stage_mla           = stage_mla_all + (uint64_t(ml) * max_b + rs) * 576ull;
+        md.d_stage_mla           = stage_mla_all ? stage_mla_all + (uint64_t(ml) * max_b + rs) * 576ull : nullptr;
         md.d_ancestor_mask       = (seq_tree && d_ancestor_mask) ? (d_ancestor_mask + rs) : nullptr;
         md.d_topk_slots          = need_dsa ? (dsa_loc_slots + uint64_t(rs) * KIMI_IDX_KEEP) : nullptr;
         md.d_topk_counts         = need_dsa ? (dsa_loc_counts + rs) : nullptr;
@@ -716,7 +718,7 @@ void build_batch_seq_page_tables_kernel(
         CtxV6BatchDsaSeqDesc dd{};
         dd.d_local_page_table    = lpt;
         dd.d_owned_logical_pages = own;
-        dd.d_stage_dsa           = stage_dsa_all + (uint64_t(ml) * max_b + rs) * KIMI_IDX_DIM;
+        dd.d_stage_dsa           = stage_dsa_all ? stage_dsa_all + (uint64_t(ml) * max_b + rs) * KIMI_IDX_DIM : nullptr;
         dd.d_ancestor_mask       = (seq_tree && d_ancestor_mask) ? (d_ancestor_mask + rs) : nullptr;
         dd.d_node_depths         = (seq_tree && d_node_depths)   ? (d_node_depths   + rs) : nullptr;
         dd.row_start             = rs;
@@ -731,7 +733,7 @@ void build_batch_seq_page_tables_kernel(
 
         CtxV6BatchGatheredSeqDesc gd{};
         gd.d_kv_base        = gathered_kv;
-        gd.d_stage_mla      = stage_mla_all + (uint64_t(ml) * max_b + rs) * 576ull;
+        gd.d_stage_mla      = stage_mla_all ? stage_mla_all + (uint64_t(ml) * max_b + rs) * 576ull : nullptr;
         gd.d_topk_slots     = uu_remap_slots + uint64_t(rs) * KIMI_IDX_KEEP;
         gd.d_topk_counts    = uu_row_out_cnts + rs;
         gd.d_ancestor_mask  = (seq_tree && d_ancestor_mask) ? (d_ancestor_mask + rs) : nullptr;
@@ -1563,12 +1565,18 @@ void comm_v5_compact_kv_ag_aux_kernel(
     const uint32_t my_tot  = owner_cnts[mem.rank];
     const uint32_t my_off0 = owner_offs[mem.rank] + c0;
     const uint32_t my_cnt  = (my_tot > c0) ? min(round_keys, my_tot - c0) : 0u;
+    // A key whose page lies outside this rank's slab (a corrupt page table) still counts as a row of this round:
+    // record an overflow, which fails the step, instead of silently sending what the bank held before. The
+    // collective itself completes so that peers do not wait on this rank.
+    bool bad_page = false;
     for (uint32_t j = blockIdx.x; j < my_cnt; j += gridDim.x) {
         uint64_t key64   = unique_keys[my_off0 + j];
         uint32_t gp      = uint32_t((key64 >> 8u) & 0xFFFFFFFFull);
         uint32_t off     = uint32_t(key64 & 255u);
         uint32_t local_p = sched_page_local_index(gp, mem.ranks);
-        if (local_p < max_local_pages && tid < 72u) {
+        if (local_p >= max_local_pages) {
+            bad_page = true;
+        } else if (tid < 72u) {
             const uint4* src = reinterpret_cast<const uint4*>(
                 mla_layer_base + uint64_t(local_p) * kv_page_stride_elems + uint64_t(off) * 576ull);
             uint4* dst = reinterpret_cast<uint4*>(send_dst + uint64_t(j) * 1152ull);
@@ -1576,6 +1584,7 @@ void comm_v5_compact_kv_ag_aux_kernel(
         }
     }
 
+    if (bad_page && tid == 0u) kimi_comm_v5::set_gpu_err(mem, COMM_V5_ERR_GPU_OVERFLOW);
     const uint32_t gslot = kimi_comm_v5::decode_gslot(slot, wait_seq);
     if (!shkv_comm::shkv_stage_barrier(mem, gslot, tid)) return;
 
@@ -1681,6 +1690,8 @@ void comm_v5_compact_kv_bulk_send_kernel(
     const uint32_t my_tot  = owner_cnts[mem.rank];
     const uint32_t my_off0 = owner_offs[mem.rank] + c0;
     const uint32_t my_cnt  = (my_tot > c0) ? min(slice_cap, my_tot - c0) : 0u;
+    // As in the AUX gather: an out-of-slab page still publishes its row, so record an overflow (fails the step).
+    bool bad_page = false;
     uint8_t* my_buf = mem.prefill_send +
         (uint64_t(pslot) * COMM_V5_MAX_RANKS + mem.rank) * mem.prefill_peer_bytes;
 
@@ -1689,13 +1700,16 @@ void comm_v5_compact_kv_bulk_send_kernel(
         uint32_t gp      = uint32_t((key64 >> 8u) & 0xFFFFFFFFull);
         uint32_t off     = uint32_t(key64 & 255u);
         uint32_t local_p = sched_page_local_index(gp, mem.ranks);
-        if (local_p < max_local_pages && tid < 72u) {
+        if (local_p >= max_local_pages) {
+            bad_page = true;
+        } else if (tid < 72u) {
             const uint4* src = reinterpret_cast<const uint4*>(
                 mla_layer_base + uint64_t(local_p) * kv_page_stride_elems + uint64_t(off) * 576ull);
             uint4* dst = reinterpret_cast<uint4*>(my_buf + uint64_t(j) * 1152ull);
             dst[tid]   = src[tid];
         }
     }
+    if (bad_page && tid == 0u) kimi_comm_v5::set_gpu_err(mem, COMM_V5_ERR_GPU_OVERFLOW);
     __syncthreads();
 
     const uint32_t chunk_tag = ((c0 / slice_cap) & 0xFFFFu) + 1u;
@@ -3036,6 +3050,8 @@ struct C1ShardedPass {
                         if (opt_tap_ov) {
                             // Incremental side-stream overlap of DSpark tap w_fc slices across target layers
                             // {76, 80, 84, 88, 92} (design inspired by kindlingai/tessera PR #2367 by mmastrac).
+                            // fc_tap_q is reused per tap: the previous tap's k-slice must have read it first.
+                            if (ti) cudaStreamWaitEvent(st, e.ev_tap_join, 0);
                             dspark_tree_quant_single_tap_state(
                                 prefix_ptr, e.dspark_fc_tap_q, e.dspark_fc_tap_s, e.d_state, M, st);
                             cudaEventRecord(e.ev_tap_split, st);
@@ -3045,6 +3061,7 @@ struct C1ShardedPass {
                                 e.dspark_fc_acc_f32,
                                 fc_sharded ? e.dspark_fc_local_bf16 : e.dspark_ctx_all_bf16,
                                 e.d_state, M, fc_cnt, ti, e.stream_side);
+                            cudaEventRecord(e.ev_tap_join, e.stream_side);
                         } else {
                             cudaMemcpyAsync(e.dspark_taps + uint64_t(ti) * 16ull * KIMI_HIDDEN,
                                             prefix_ptr, uint64_t(M) * KIMI_HIDDEN * 2ull,
@@ -3392,15 +3409,20 @@ struct BatchStep {
         return DSPARK_MULTI_MAX_SLOTS;
     }
 
-    bool prepare_draft_slots() {
-        const uint32_t slots = slot_count();
-        if (engine.batch_dspark_slots == slots) return true;
-        if (!ba.ensure_batch_dspark_taps()) return false;
+    // No draft slot is left assigned; the next batched step with drafting creates them anew.
+    void drop_draft_slots() {
         engine.batch_dspark_slots = 0u;
         for (auto& m : engine.batch_seqs) {
             engine.free_dspark_slot(m.dspark_slot);
             m.dspark_pending_n = 0u;
         }
+    }
+
+    bool prepare_draft_slots() {
+        const uint32_t slots = slot_count();
+        if (engine.batch_dspark_slots == slots) return true;
+        if (!ba.ensure_batch_dspark_taps()) return false;
+        drop_draft_slots();
         if (dspark_tree_init_multi_slots(engine.dspark_ctx, slots,
             engine.batch_spec_window * DSPARK_MULTI_MAX_SLOTS / slots) != KIMI_FAST_OK) return false;
         engine.batch_dspark_slots = slots;
@@ -3442,9 +3464,10 @@ struct BatchStep {
         const uint64_t cur_step_seq = engine.batch_step_seq++;
         want_batch_spec_init = engine.opt_batch_spec && !(n_active == 1u && active_seqs[0] < SCHED_MAX_SEQS &&
             engine.copy_rows(active_seqs[0], SCHED_MAX_BATCH_ROWS)) && engine.has_dspark_ctx() && (engine.cfg.enable_dspark != 0u);
+        const bool draft_slot_change = want_batch_spec_init &&
+            (engine.batch_dspark_slots != slot_count() || !engine.batch_arena.dspark_taps_ptr);
         const bool had_cold_arena_or_flush = (!engine.batch_arena.initialized || !engine.batch_arena_ptrs_bound ||
-                                              engine.c1_mirror_seq_id != SCHED_INVALID_SEQ ||
-                                              (want_batch_spec_init && (engine.batch_dspark_slots != slot_count() || !engine.batch_arena.dspark_taps_ptr)));
+                                              engine.c1_mirror_seq_id != SCHED_INVALID_SEQ || draft_slot_change);
         int32_t pre_rc = KIMI_BATCH_OK;
         if (!engine.ensure_batch_arena_ready(false)) {
             pre_rc = KIMI_BATCH_ERR_OOM;
@@ -3479,6 +3502,9 @@ struct BatchStep {
         if (engine.has_ctrl && det_pre_sync) pre_rc = engine.sync_ctrl_status(pre_rc, true);
         if (pre_rc != KIMI_BATCH_OK) {
             if (!det_pre_sync) return fail_fast_closed(pre_rc, "pre_sync");
+            // The slot change may have completed on some ranks only; leaving none anywhere keeps the next step's
+            // decision to join this exchange (draft_slot_change) the same on every rank.
+            if (draft_slot_change) drop_draft_slots();
             return pre_rc;
         }
         return KIMI_BATCH_OK;

@@ -412,6 +412,8 @@ void KimiEngine::record_pass(cudaStream_t st, uint32_t max_m, uint32_t max_group
                     if (opt_tap_ov) {
                         // Incremental side-stream overlap of DSpark tap w_fc slices across target layers
                         // {76, 80, 84, 88, 92} (design inspired by kindlingai/tessera PR #2367 by mmastrac).
+                        // fc_tap_q is reused per tap: the previous tap's k-slice must have read it first.
+                        if (ti) cudaStreamWaitEvent(st, ev_tap_join, 0);
                         dspark_tree_quant_single_tap_state(
                             prefix_ptr, dspark_fc_tap_q, dspark_fc_tap_s, d_state, max_m, st);
                         cudaEventRecord(ev_tap_split, st);
@@ -421,6 +423,7 @@ void KimiEngine::record_pass(cudaStream_t st, uint32_t max_m, uint32_t max_group
                             dspark_fc_acc_f32,
                             fc_sharded ? dspark_fc_local_bf16 : dspark_ctx_all_bf16,
                             d_state, max_m, fc_cnt, ti, stream_side);
+                        cudaEventRecord(ev_tap_join, stream_side);
                     } else {
                         cudaMemcpyAsync(dspark_taps + uint64_t(ti) * 16ull * KIMI_HIDDEN,
                                         prefix_ptr, uint64_t(max_m) * KIMI_HIDDEN * 2ull,
@@ -979,6 +982,8 @@ KimiFastStatus KimiEngine::run_dynamic_ctx_v6_pass(const KimiStepState& eff_stat
                     if (opt_tap_ov) {
                         // Incremental side-stream overlap of DSpark tap w_fc slices across target layers
                         // {76, 80, 84, 88, 92} (design inspired by kindlingai/tessera PR #2367 by mmastrac).
+                        // fc_tap_q is reused per tap: the previous tap's k-slice must have read it first.
+                        if (ti) cudaStreamWaitEvent(st, ev_tap_join, 0);
                         dspark_tree_quant_single_tap_state(
                             prefix_ptr, dspark_fc_tap_q, dspark_fc_tap_s, d_state, M, st);
                         cudaEventRecord(ev_tap_split, st);
@@ -988,6 +993,7 @@ KimiFastStatus KimiEngine::run_dynamic_ctx_v6_pass(const KimiStepState& eff_stat
                             dspark_fc_acc_f32,
                             fc_sharded ? dspark_fc_local_bf16 : dspark_ctx_all_bf16,
                             d_state, M, fc_cnt, ti, stream_side);
+                        cudaEventRecord(ev_tap_join, stream_side);
                     } else {
                         cudaMemcpyAsync(dspark_taps + uint64_t(ti) * 16ull * KIMI_HIDDEN,
                                         prefix_ptr, uint64_t(M) * KIMI_HIDDEN * 2ull,
