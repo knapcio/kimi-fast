@@ -12,6 +12,7 @@
 #include "kimi_turbo.cuh"
 #include "kimi_dspark_tree.h"
 #include "kimi_spec_boost_v7.h"
+#include "../spec_boost_v7/c1_draft_prime.hpp"
 #include "../spec_boost_v7/copy_index.hpp"
 #include "../spec_boost_v7/seq_irls.hpp"
 #include "../kernels_v5/kda_mla_v5.cuh"
@@ -86,6 +87,21 @@ static_assert(std::is_integral<std::remove_cv_t<decltype(kRawIrlsPerSeq)>>::valu
                   (kRawIrlsPerSeq == 0 || kRawIrlsPerSeq == 1),
               "KIMI_IRLS_PER_SEQ must be the integer constant 0 or 1");
 static constexpr bool kIrlsPerSeq = kRawIrlsPerSeq != 0;
+
+// C=1 drafting after a sequence was not alone (compile time, `-DKIMI_C1_RESUME_DRAFT=0|1`, default 1). 1: when a
+// sequence returns to the C=1 fast path, its drafter context restarts empty at the committed position and DSpark
+// drafting continues. 0: it restarts only after a C=1 wide copy, otherwise the sequence decodes one token per step
+// for the rest of the request. Changes verify widths, so StartupDigest spec_dyn_m bit 29 (masked from the NVMe
+// fingerprint).
+#ifndef KIMI_C1_RESUME_DRAFT
+#define KIMI_C1_RESUME_DRAFT 1
+#endif
+constexpr auto kRawC1ResumeDraft = (KIMI_C1_RESUME_DRAFT);
+static_assert(std::is_integral<std::remove_cv_t<decltype(kRawC1ResumeDraft)>>::value &&
+                  !std::is_same<std::remove_cv_t<decltype(kRawC1ResumeDraft)>, bool>::value &&
+                  (kRawC1ResumeDraft == 0 || kRawC1ResumeDraft == 1),
+              "KIMI_C1_RESUME_DRAFT must be the integer constant 0 or 1");
+static constexpr bool kC1ResumeDraft = kRawC1ResumeDraft != 0;
 
 // TP6 DSpark fc row split of the sharded projection + fc_allgather: ranks 0..1 own 1216 rows, ranks 2..5 own 1184.
 inline uint32_t dspark_fc_tp6_offset(uint32_t rank) { return (rank < 2u) ? rank * 1216u : 2432u + (rank - 2u) * 1184u; }
@@ -643,8 +659,7 @@ struct KimiEngine {
     uint32_t       max_seq_pages        = 1024u;
     bool           sharded_kv           = false;
     uint32_t       c1_mirror_seq_id     = SCHED_INVALID_SEQ;
-    uint32_t       dspark_primed_seq_id = SCHED_INVALID_SEQ;
-    uint32_t       dspark_primed_kv_len = 0u;
+    spec_boost::C1DraftPrime c1_prime;
     uint64_t       batch_step_seq       = 0ull;
 
     // Opt-in L2 NVMe Prefix-Tree Block Cache (disabled unless KIMI_FAST_NVME_CACHE_DIR is set)
@@ -692,10 +707,7 @@ struct KimiEngine {
         batch_graphs.clear();
     }
 
-    void invalidate_dspark_prime() {
-        dspark_primed_seq_id = SCHED_INVALID_SEQ;
-        dspark_primed_kv_len = 0u;
-    }
+    void invalidate_dspark_prime() { c1_prime.invalidate(); }
 
     size_t wide_kda_extra_per_layer = 0u;
     bool wide_results = false;

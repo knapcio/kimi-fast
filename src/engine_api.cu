@@ -1054,7 +1054,8 @@ struct EngineInit {
                                             (((eng->conc_pf_chunk >> SCHED_PAGE_SHIFT) & 0x1Fu) << 1u) |
                                             ((eng->conc_pf_min_rem & 0x1FFFu) << 6u) |
                                             ((eng->conc_pf_dec_burst & 0x7Fu) << 19u) |
-                                            (kimi::kIrlsPerSeq ? (1u << 26u) : 0u);
+                                            (kimi::kIrlsPerSeq ? (1u << 26u) : 0u) |
+                                            (kimi::kC1ResumeDraft ? (1u << 29u) : 0u);
             std::memcpy(&local_d.spec_dyn_m4_bits, &eng->spec_dyn_m4_conf, sizeof(uint32_t));
             std::memcpy(&local_d.spec_dyn_m8_bits, &eng->spec_dyn_m8_conf, sizeof(uint32_t));
             local_d.decode_split_shared   = eng->opt_decode_split_shared;
@@ -3252,8 +3253,7 @@ int32_t exec_batch_c1_fast_prefill(kimi::KimiEngine* eng, uint32_t sid, KimiBatc
     eng->c1_mirror_seq_id = sid;
     if ((init_prefill_pos == 0u && eng->has_dspark_ctx()) ||
         (init_prefill_pos > 0u && eng->dspark_ctx != nullptr)) {
-        eng->dspark_primed_seq_id = sid;
-        eng->dspark_primed_kv_len = n_prompt;
+        eng->c1_prime.prime(sid, n_prompt);
     } else {
         eng->invalidate_dspark_prime();
     }
@@ -3320,13 +3320,10 @@ struct C1DecodeStep {
             }
             if (eng->has_dspark_ctx()) {
                 eng->reset_dspark_ctx();
-                if (eng->dspark_ctx) dspark_tree_set_kv_min_pos(eng->dspark_ctx,
-                    m.resume_c1 ? info.committed_pos : m.prefill_pos);
-                if (m.resume_c1) {
-                    eng->dspark_primed_seq_id = sid;
-                    eng->dspark_primed_kv_len = info.committed_pos;
-                    m.resume_c1 = false;
-                }
+                const uint32_t kv_floor = eng->c1_prime.switch_to(sid, info.committed_pos, m.prefill_pos,
+                                                                  kimi::kC1ResumeDraft || m.resume_c1);
+                dspark_tree_set_kv_min_pos(eng->dspark_ctx, kv_floor);
+                m.resume_c1 = false;
             }
             eng->session_tokens = m.all_tokens;
             eng->has_prev_draft_tree = false;
@@ -3344,7 +3341,7 @@ struct C1DecodeStep {
         const uint32_t pos_cap  = eng->sharded_kv ? eng->max_context_tokens : eng->kv_cap;
         if (prev_pos >= pos_cap) return KIMI_BATCH_ERR_ADMISSION;
 
-        allow_dspark = (eng->dspark_primed_seq_id == sid && eng->dspark_primed_kv_len == prev_pos);
+        allow_dspark = eng->c1_prime.may_draft(sid, prev_pos);
         k_to_blk = SCHED_PAGE_TOKENS - (prev_pos & (SCHED_PAGE_TOKENS - 1u));
         rem_gen  = (m.max_tokens > 0u && m.generated < m.max_tokens)
                                       ? (m.max_tokens - m.generated)
@@ -3870,9 +3867,7 @@ struct C1DecodeStep {
 
         flush_pending_c1_irls(eng);
 
-        if (allow_dspark) {
-            eng->dspark_primed_kv_len = prev_pos + n_acc;
-        }
+        eng->c1_prime.advance(allow_dspark, prev_pos, n_acc);
         for (uint32_t i = 0u; i < n_acc; i++) m.all_tokens.push_back(acc_toks[i]);
         m.next_input_token = acc_toks[n_acc - 1u];
         m.generated       += n_acc;
@@ -4445,7 +4440,7 @@ int32_t exec_batch_release_local(kimi::KimiEngine* eng, uint32_t seq_id) {
     if (eng->c1_mirror_seq_id == seq_id) {
         eng->c1_mirror_seq_id = SCHED_INVALID_SEQ;
     }
-    if (eng->dspark_primed_seq_id == seq_id) {
+    if (eng->c1_prime.primed_for(seq_id)) {
         eng->invalidate_dspark_prime();
     }
     eng->free_dspark_slot(eng->batch_seqs[seq_id].dspark_slot);
