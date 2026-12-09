@@ -2715,27 +2715,42 @@ int32_t exec_batch_acquire_local(
     uint32_t* out_seq_id, uint32_t* out_prefix_hit_tokens)
 {
     if (!eng || !eng->sched) return KIMI_BATCH_ERR_STATE;
+    const bool nvme_probe = eng->nvme_cache && n_prompt >= eng->nvme_min_prompt_toks;
+    const uint32_t max_blks = nvme_probe
+        ? std::min<uint32_t>((n_prompt - 1u) >> SCHED_PAGE_SHIFT, eng->max_seq_pages) : 0u;
+    const size_t bm_bytes = (max_blks + 7u) >> 3u;
+    // Host buffers are allocated before any rank creates state, so a failed allocation is agreed in
+    // the fence below instead of leaving a sequence or a restore reservation held on the other ranks.
+    std::vector<uint32_t> prompt_copy, all_copy, pages;
+    std::vector<uint8_t> has_kda, local_bm, agreed_bm;
+    bool host_ok = true;
+    try {
+        prompt_copy.assign(prompt_tokens, prompt_tokens + n_prompt);
+        all_copy = prompt_copy;
+        has_kda.resize(max_blks, 0u);
+        local_bm.resize(bm_bytes, 0u);
+        agreed_bm.resize(bm_bytes, 0u);
+        pages.reserve(max_blks);
+    } catch (const std::bad_alloc&) {
+        host_ok = false;
+    }
     const bool reclaim = eng->has_ctrl || eng->side_commit_fence != kimi::KimiEngine::SideCommitFence::idle;
     const bool ready = eng->wait_pending_side_commit(eng->stream_main) &&
                        (!reclaim || cudaStreamSynchronize(eng->stream_main) == cudaSuccess);
     // Agree before entering either prefix restore or the acquire digest.
-    int32_t fence_rc = eng->sync_ctrl_status(ready ? KIMI_BATCH_OK : KIMI_BATCH_ERR_CUDA);
+    int32_t fence_rc = eng->sync_ctrl_status(!ready ? KIMI_BATCH_ERR_CUDA
+                                             : (host_ok ? KIMI_BATCH_OK : KIMI_BATCH_ERR_OOM));
     if (fence_rc != KIMI_BATCH_OK) return fence_rc;
     if (reclaim) sched_v7_reclaim_retired_slots(eng->sched, sched_v7_current_epoch(eng->sched));
 
     // Opt-in 6-rank lockstep L2 NVMe prefix restore into L1 RAM radix cache
-    if (eng->nvme_cache && n_prompt >= eng->nvme_min_prompt_toks) {
-        const uint32_t raw_blks = (n_prompt - 1u) >> SCHED_PAGE_SHIFT;
-        const uint32_t max_blks = std::min<uint32_t>(raw_blks, eng->max_seq_pages);
+    if (nvme_probe) {
         const uint32_t l1_blks  = sched_v7_prefix_cache_probe_blocks(eng->sched, prompt_tokens, n_prompt);
         if (max_blks > l1_blks) {
-            std::vector<uint8_t> has_kda(max_blks, 0u);
             uint32_t local_tot = 0u;
             nvme_cache_probe_prefix(
                 eng->nvme_cache, prompt_tokens, n_prompt, 0ull,
                 &local_tot, has_kda.data(), max_blks);
-            const size_t bm_bytes = (max_blks + 7u) >> 3u;
-            std::vector<uint8_t> local_bm(bm_bytes, 0u), agreed_bm(bm_bytes, 0u);
             for (uint32_t b = l1_blks; b < local_tot && b < max_blks; b++) {
                 if (has_kda[b]) local_bm[b >> 3u] |= uint8_t(1u << (b & 7u));
             }
@@ -2756,7 +2771,7 @@ int32_t exec_batch_acquire_local(
             }
             if (agreed_end > l1_blks) {
                 const uint32_t n_res = agreed_end - l1_blks;
-                std::vector<uint32_t> pages(n_res, SCHED_INVALID_SLOT);
+                pages.assign(n_res, SCHED_INVALID_SLOT);  // n_res <= max_blks: within the reserved capacity
                 uint32_t kda_slot = SCHED_INVALID_SLOT;
                 SchedPhysicalPlan plan{};
                 sched_v7_get_physical_plan(eng->sched, &plan);
@@ -2775,8 +2790,12 @@ int32_t exec_batch_acquire_local(
                                          eng->sched, l1_blks, agreed_end, pages.data(), &kda_slot) == SCHED_OK)
                                         ? 1u : 0u;
                 if (local_ok) {
-                    eng->nvme_stage_kv.resize(plan.local_total_page_bytes);
-                    eng->nvme_stage_kda.resize(plan.kda_slot_bytes);
+                    try {
+                        eng->nvme_stage_kv.resize(plan.local_total_page_bytes);
+                        eng->nvme_stage_kda.resize(plan.kda_slot_bytes);
+                    } catch (const std::bad_alloc&) {
+                        local_ok = 0u;  // every rank then aborts the restore after the all_ok reduction
+                    }
                 }
                 // Compute chained keys [0..agreed_end-1] and read+CRC-verify [l1_blks..agreed_end-1]
                 // (non-tip blocks pass kda_buf=nullptr, kda_cap=0 -> full CRC32C still verified!)
@@ -2921,8 +2940,8 @@ int32_t exec_batch_acquire_local(
     m.dspark_kv_len      = pm.matched_tokens;
     m.dspark_pending_n   = 0u;
     m.dspark_pending_pos = pm.matched_tokens;
-    m.prompt_tokens.assign(prompt_tokens, prompt_tokens + n_prompt);
-    m.all_tokens.assign(prompt_tokens, prompt_tokens + n_prompt);
+    m.prompt_tokens     = std::move(prompt_copy);
+    m.all_tokens        = std::move(all_copy);
 
     if (out_seq_id) *out_seq_id = sid;
     if (out_prefix_hit_tokens) *out_prefix_hit_tokens = pm.matched_tokens;
