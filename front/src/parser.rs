@@ -21,9 +21,8 @@ const OPEN_JSON_PREFIX: &str = "<|open|>json ";
 const CLOSE_JSON_XTML: &str = "<|close|>json<|sep|>";
 const SEP: &str = "<|sep|>";
 
-/// Markers that end a string or scalar argument: its close tag, or structure that cannot occur
-/// inside an argument value (the call closing, the next call opening, the tools block or
-/// message ending).
+/// Markers a string or scalar argument value is scanned for: its close tag, and structure that
+/// may mean the argument was never closed.
 const ARG_END_MARKERS: [&str; 5] = [
     CLOSE_ARG_XTML,
     CLOSE_CALL_XTML,
@@ -31,6 +30,94 @@ const ARG_END_MARKERS: [&str; 5] = [
     CLOSE_TOOLS_XTML,
     END_OF_MSG,
 ];
+
+/// Where a string or scalar argument value ends.
+///
+/// The value ends at its close tag, unless a complete call header (`<|open|>call ...<|sep|>`,
+/// with or without the previous call's close tag right before it) comes first: then the
+/// argument was never closed and the next call starts there. Other markup inside the value,
+/// such as a literal call or tools close tag in file content, is held back until it is known
+/// which: a later argument close tag makes it ordinary text. If the output ends with the
+/// argument still open, it ends at the first tools close or end of message (with a call close
+/// right before it), if any; otherwise the value is a truncated prefix.
+#[derive(Default)]
+struct ArgEndScan {
+    /// Buffer offset where scanning resumes; nothing before it ends the value.
+    from: usize,
+    /// Start of the first marker that may end the value; text from here on is held back.
+    hold: Option<usize>,
+    /// Where the value ends if the output ends without an argument close tag.
+    at_eof: Option<usize>,
+}
+
+enum ArgEnd {
+    /// The argument close tag starts here.
+    Closed(usize),
+    /// The argument was never closed; the next structural element starts here.
+    Unclosed(usize),
+    /// Bytes before this offset are argument text; more input is needed to decide the rest.
+    Text(usize),
+}
+
+impl ArgEndScan {
+    fn advance(&mut self, buf: &str) -> ArgEnd {
+        let mut i = self.from;
+        while let Some(off) = buf[i..].find("<|") {
+            let p = i + off;
+            let rest = &buf[p..];
+            if rest.starts_with(CLOSE_ARG_XTML) {
+                return ArgEnd::Closed(p);
+            }
+            if rest.starts_with(OPEN_CALL_PREFIX) {
+                let after = p + OPEN_CALL_PREFIX.len();
+                match buf[after..].find("<|").map(|q| &buf[after + q..]) {
+                    Some(next) if next.starts_with(SEP) => {
+                        let start = if buf[..p].ends_with(CLOSE_CALL_XTML) {
+                            p - CLOSE_CALL_XTML.len()
+                        } else {
+                            p
+                        };
+                        return ArgEnd::Unclosed(start);
+                    }
+                    Some(next) if !SEP.starts_with(next) => {
+                        self.hold.get_or_insert(p);
+                        i = p + 2;
+                        continue;
+                    }
+                    _ => return self.wait_at(p),
+                }
+            }
+            if rest.starts_with(CLOSE_TOOLS_XTML) || rest.starts_with(END_OF_MSG) {
+                self.hold.get_or_insert(p);
+                let start = if buf[..p].ends_with(CLOSE_CALL_XTML) {
+                    p - CLOSE_CALL_XTML.len()
+                } else {
+                    p
+                };
+                self.at_eof.get_or_insert(start);
+            } else if rest.starts_with(CLOSE_CALL_XTML) {
+                self.hold.get_or_insert(p);
+            } else if ARG_END_MARKERS.iter().any(|m| m.starts_with(rest)) {
+                return self.wait_at(p);
+            }
+            i = p + 2;
+        }
+        let end = if buf.ends_with('<') { buf.len() - 1 } else { buf.len() };
+        self.wait_at(end.max(i.min(buf.len())))
+    }
+
+    fn wait_at(&mut self, p: usize) -> ArgEnd {
+        self.from = p;
+        ArgEnd::Text(self.hold.unwrap_or(p))
+    }
+
+    /// The first `n` bytes of the buffer were consumed (never past `hold`).
+    fn consumed(&mut self, n: usize) {
+        self.from = self.from.saturating_sub(n);
+        self.hold = self.hold.map(|h| h.saturating_sub(n));
+        self.at_eof = self.at_eof.map(|h| h.saturating_sub(n));
+    }
+}
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct ParsedToolCall {
@@ -711,6 +798,7 @@ impl ResponseParser {
                                 json_aware: matches!(ty.as_str(), "object" | "array"),
                                 scan: JsonScan::default(),
                                 raw: String::new(),
+                                end: ArgEndScan::default(),
                             };
                         }
                         _ => {
@@ -721,35 +809,42 @@ impl ResponseParser {
                                 head.push_str(":\"");
                                 push_args(out, call.index, &head);
                             }
-                            call.scan = BodyScan::ArgString { emit };
+                            call.scan = BodyScan::ArgString {
+                                emit,
+                                end: ArgEndScan::default(),
+                            };
                         }
                     }
                 }
-                BodyScan::ArgString { emit } => {
-                    if let Some((end, _)) = find_earliest(&self.buf, &ARG_END_MARKERS) {
-                        if !self.buf[end..].starts_with(CLOSE_ARG_XTML) {
+                BodyScan::ArgString { emit, mut end } => {
+                    let (text_len, unclosed) = match end.advance(&self.buf) {
+                        ArgEnd::Closed(at) => {
                             if emit {
-                                push_args(out, call.index, &json_string_fragment(&self.buf[..end]));
+                                let mut delta = json_string_fragment(&self.buf[..at]);
+                                delta.push('"');
+                                push_args(out, call.index, &delta);
                             }
-                            self.consume(end);
-                            return self.abandon_call(call.index, out);
+                            self.consume(at + CLOSE_ARG_XTML.len());
+                            continue;
                         }
-                        if emit {
-                            let mut delta = json_string_fragment(&self.buf[..end]);
-                            delta.push('"');
-                            push_args(out, call.index, &delta);
-                        }
-                        self.consume(end + CLOSE_ARG_XTML.len());
-                        continue;
-                    }
-                    // A trailing partial end marker is never flushed (not even at EOF), so the
-                    // streamed text is always a prefix of the final canonical arguments.
-                    let ready = safe_prefix_len(&self.buf, &ARG_END_MARKERS);
+                        ArgEnd::Unclosed(at) => (at, true),
+                        ArgEnd::Text(_) if eof => match end.at_eof {
+                            Some(at) => (at, true),
+                            // A trailing partial close tag is never flushed (not even at EOF),
+                            // so the streamed text is always a prefix of the final arguments.
+                            None => (safe_prefix_len(&self.buf, &[CLOSE_ARG_XTML]), false),
+                        },
+                        ArgEnd::Text(ready) => (ready, false),
+                    };
                     if emit {
-                        push_args(out, call.index, &json_string_fragment(&self.buf[..ready]));
+                        push_args(out, call.index, &json_string_fragment(&self.buf[..text_len]));
                     }
-                    self.consume(ready);
-                    call.scan = BodyScan::ArgString { emit };
+                    self.consume(text_len);
+                    end.consumed(text_len);
+                    if unclosed {
+                        return self.abandon_call(call.index, out);
+                    }
+                    call.scan = BodyScan::ArgString { emit, end };
                     if eof {
                         return self.tools_call_eof(call, out);
                     }
@@ -761,20 +856,27 @@ impl ResponseParser {
                     json_aware,
                     mut scan,
                     mut raw,
+                    mut end,
                 } => {
                     let (used, closed) = if json_aware {
                         scan.advance(&self.buf, CLOSE_ARG_XTML)
-                    } else if let Some((end, _)) = find_earliest(&self.buf, &ARG_END_MARKERS) {
-                        if !self.buf[end..].starts_with(CLOSE_ARG_XTML) {
-                            self.consume(end);
-                            return self.abandon_call(call.index, out);
-                        }
-                        (end, true)
                     } else {
-                        (safe_prefix_len(&self.buf, &ARG_END_MARKERS), false)
+                        match end.advance(&self.buf) {
+                            ArgEnd::Closed(at) => (at, true),
+                            ArgEnd::Unclosed(at) => {
+                                self.consume(at);
+                                return self.abandon_call(call.index, out);
+                            }
+                            ArgEnd::Text(_) if eof && let Some(at) = end.at_eof => {
+                                self.consume(at);
+                                return self.abandon_call(call.index, out);
+                            }
+                            ArgEnd::Text(ready) => (ready, false),
+                        }
                     };
                     raw.push_str(&self.buf[..used]);
                     self.consume(used);
+                    end.consumed(if json_aware { 0 } else { used });
                     if closed {
                         self.consume(CLOSE_ARG_XTML.len());
                         if emit {
@@ -796,6 +898,7 @@ impl ResponseParser {
                         json_aware,
                         scan,
                         raw,
+                        end,
                     };
                     if eof {
                         return self.tools_call_eof(call, out);
@@ -883,6 +986,7 @@ enum BodyScan {
     ArgHeader,
     ArgString {
         emit: bool,
+        end: ArgEndScan,
     },
     ArgRaw {
         emit: bool,
@@ -890,6 +994,8 @@ enum BodyScan {
         json_aware: bool,
         scan: JsonScan,
         raw: String,
+        /// Used for scalar values; object/array values end where `scan` finds the close tag.
+        end: ArgEndScan,
     },
 }
 
@@ -1674,6 +1780,39 @@ mod tests {
         assert_calls_at_every_chunk_size(
             &format!("{head}{string_arg}<|end_of_msg|>ignored"),
             &[("a", "{\"x\":\"abc", false)],
+            "",
+        );
+    }
+
+    #[test]
+    fn markup_literals_inside_a_closed_string_argument_are_text() {
+        // A file's content mentions call and tools close tags; the argument is closed later.
+        let content = "line1\n<|close|>call<|sep|>\nline2 <|close|>tools<|sep|> <|open|>call x end";
+        let raw = format!(
+            "<|open|>tools<|sep|><|open|>call tool=\"write_file\" index=\"1\"<|sep|>\
+             <|open|>argument key=\"path\" type=\"string\"<|sep|>a.rs<|close|>argument<|sep|>\
+             <|open|>argument key=\"content\" type=\"string\"<|sep|>{content}<|close|>argument<|sep|>\
+             <|close|>call<|sep|><|close|>tools<|sep|>"
+        );
+        let args = format!("{{\"path\":\"a.rs\",\"content\":{}}}", json_string(content));
+        assert_calls_at_every_chunk_size(&raw, &[("write_file", &args, true)], "");
+    }
+
+    #[test]
+    fn an_unclosed_argument_ends_where_a_complete_call_header_follows() {
+        let raw = concat!(
+            "<|open|>tools<|sep|><|open|>call tool=\"a\" index=\"1\"<|sep|>",
+            "<|open|>argument key=\"x\" type=\"string\"<|sep|>abc <|close|>call<|sep|> def",
+            "<|open|>call tool=\"b\" index=\"2\"<|sep|>",
+            "<|open|>argument key=\"y\" type=\"string\"<|sep|>hi<|close|>argument<|sep|>",
+            "<|close|>call<|sep|><|close|>tools<|sep|>",
+        );
+        assert_calls_at_every_chunk_size(
+            raw,
+            &[
+                ("a", "{\"x\":\"abc <|close|>call<|sep|> def", false),
+                ("b", "{\"y\":\"hi\"}", true),
+            ],
             "",
         );
     }
