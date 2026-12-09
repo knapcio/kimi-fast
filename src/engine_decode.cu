@@ -695,7 +695,7 @@ bool KimiEngine::capture_one(cudaGraph_t& g, cudaGraphExec_t& ge, uint32_t max_m
         if (g) { cudaGraphDestroy(g); g = nullptr; }
         return false;
     }
-    bool ok = (cudaGraphInstantiate(&ge, g, 0) == cudaSuccess);
+    bool ok = (cudaGraphInstantiate(&ge, g, KIMI_GRAPH_INSTANTIATE_FLAGS) == cudaSuccess);
     cudaGraphDestroy(g);
     g = nullptr;
     if (!ok && ge) { cudaGraphExecDestroy(ge); ge = nullptr; }

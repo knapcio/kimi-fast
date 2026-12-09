@@ -3015,7 +3015,7 @@ struct C1ShardedPass {
                 if (body_rc == KIMI_FAST_OK && attn_res_take_launch_error() != cudaSuccess) body_rc = KIMI_FAST_ERR_CUDA;
                 if (cudaStreamEndCapture(st, &cold.graph) != cudaSuccess ||
                     body_rc != KIMI_FAST_OK ||
-                    cudaGraphInstantiate(&cold.exec, cold.graph, 0) != cudaSuccess) {
+                    cudaGraphInstantiate(&cold.exec, cold.graph, KIMI_GRAPH_INSTANTIATE_FLAGS) != cudaSuccess) {
                     if (cold.exec)  { cudaGraphExecDestroy(cold.exec); cold.exec = nullptr; }
                     if (cold.graph) { cudaGraphDestroy(cold.graph);    cold.graph = nullptr; }
                     cap_rc = KIMI_BATCH_ERR_CUDA;
@@ -4078,7 +4078,7 @@ struct BatchStep {
                 } else {
                     bool cap_ok = record_batched_step_body(true, max_eff_bkt, max_blks_bkt, max_own_bkt, true);
                     if (cudaStreamEndCapture(st, &cold_entry.graph) != cudaSuccess || !cap_ok ||
-                        cudaGraphInstantiate(&cold_entry.exec, cold_entry.graph, 0) != cudaSuccess) {
+                        cudaGraphInstantiate(&cold_entry.exec, cold_entry.graph, KIMI_GRAPH_INSTANTIATE_FLAGS) != cudaSuccess) {
                         if (cold_entry.exec) { cudaGraphExecDestroy(cold_entry.exec); cold_entry.exec = nullptr; }
                         if (cold_entry.graph) { cudaGraphDestroy(cold_entry.graph); cold_entry.graph = nullptr; }
                         prep_rc = KIMI_BATCH_ERR_CUDA;

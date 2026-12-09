@@ -113,6 +113,10 @@ struct StartupDigest {
 static_assert(sizeof(StartupDigest) == 136u, "StartupDigest wire size must remain 136 bytes");
 static constexpr uint64_t KIMI_V8_DIGEST_MAGIC  = 0x4B494D4956383137ull;  // "KIMIV817" (wire handshake)
 static constexpr uint64_t KIMI_V8_NVME_FP_MAGIC = 0x4B494D4956383037ull;  // "KIMIV807" (persistent L2 cache compat)
+// Captured decode graphs fork work onto the high-priority stream_side. With flags = 0 a graph runs every node at
+// the priority of its launch stream (stream_main) and ignores the per-node priorities recorded at capture.
+// Scheduling only; outputs are unchanged.
+static constexpr unsigned long long KIMI_GRAPH_INSTANTIATE_FLAGS = cudaGraphInstantiateFlagUseNodePriority;
 
 // Lazily allocated chunked-prefill workspace (supports req_m=256 ~85 MiB or 1024 ~330 MiB, reused across prompts!)
 struct PrefillWorkspace {
