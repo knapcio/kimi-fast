@@ -9,6 +9,11 @@
 // Both change draft trees, so they enter StartupDigest spec_beam_passes (startup_digest_spec_passes: the pass count and
 // both band endpoints, distinct for every legal combination), and builds that differ refuse to boot together. They do
 // not change the KV cache, so the NVMe fingerprint takes the one-pass value.
+//
+// Measured on six ranks (30-prompt quick set, T=0, same boot order off / always / band 300-820 / off): 31.94 /
+// 29.97 / 30.42 / 32.09 tok/s. The second pass adds about 3.2 ms of draft time per step in which it runs and does not
+// raise the committed tokens per step in any root-probability bucket, so the default stays one pass; the variant is
+// kept for experiments only.
 #pragma once
 
 #ifndef KIMI_SPEC_PASSES
