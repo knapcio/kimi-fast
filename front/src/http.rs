@@ -1228,8 +1228,9 @@ fn health_probe_prompt(tok: &KimiTokenizer) -> Result<Vec<u32>, String> {
 /// cannot accumulate behind a stalled native call. The probe never blocks `/health`.
 ///
 /// In batched mode a probe that timed out before it got a sequence slot answers `200` with
-/// `"status": "busy"` if the scheduler completed batch steps while the probe waited: every slot
-/// is taken by a generation that is still making progress.
+/// `"status": "busy"` if the scheduler completed batch steps while the probe waited (every slot
+/// is taken by a generation that is still making progress), or if the engine is deferring
+/// steps for lack of capacity (it answers, and admits nothing until capacity frees up).
 async fn handle_health_generate(query: &str, state: Arc<AppState>) -> Response<RespBody> {
     let timeout = match parse_health_timeout(query) {
         Ok(t) => t,
@@ -1247,10 +1248,17 @@ async fn handle_health_generate(query: &str, state: Arc<AppState>) -> Response<R
             Ok(res) => res,
             Err(_) => {
                 let steps = state.engine.batch_steps() - steps_before;
-                if steps > 0 && !admitted.load(Ordering::Acquire) {
-                    let detail = format!(
-                        "no free sequence slot within {timeout_ms} ms; the engine completed {steps} batch steps meanwhile"
-                    );
+                let deferred = state.engine.steps_deferred();
+                if (steps > 0 || deferred) && !admitted.load(Ordering::Acquire) {
+                    let detail = if deferred {
+                        format!(
+                            "not admitted within {timeout_ms} ms; the engine is deferring batch steps for lack of capacity"
+                        )
+                    } else {
+                        format!(
+                            "no free sequence slot within {timeout_ms} ms; the engine completed {steps} batch steps meanwhile"
+                        )
+                    };
                     return json_resp(
                         StatusCode::OK,
                         json!({

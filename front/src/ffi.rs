@@ -851,8 +851,8 @@ struct ActiveBatchSeq {
     _hold: Option<SubmitHold>,
 }
 
-/// Terminal event of a released sequence, retried on later scheduler iterations until the
-/// handler has room for it or goes away.
+/// Terminal event (`Done` or `Error`) of a released sequence, retried on later scheduler
+/// iterations until the handler has room for it or goes away.
 struct PendingDone {
     event: Option<BatchEvent>,
     cancel: Arc<AtomicBool>,
@@ -945,6 +945,8 @@ struct BatchScheduler {
     inbox: Arc<(Mutex<SchedInbox>, Condvar)>,
     /// Batch steps that completed successfully.
     steps: Arc<AtomicU64>,
+    /// The engine is rejecting batch steps for lack of capacity; nothing is admitted meanwhile.
+    deferred: Arc<AtomicBool>,
     worker: Option<std::thread::JoinHandle<()>>,
 }
 
@@ -967,6 +969,8 @@ impl BatchScheduler {
         let inbox_bg = inbox.clone();
         let steps = Arc::new(AtomicU64::new(0));
         let steps_bg = steps.clone();
+        let deferred = Arc::new(AtomicBool::new(false));
+        let deferred_bg = deferred.clone();
         let max_c = max_concurrency.clamp(1, KIMI_BATCH_MAX_CONCURRENCY);
         let exit_guard = WorkerExitGuard {
             inbox: inbox.clone(),
@@ -985,12 +989,14 @@ impl BatchScheduler {
                     prefix_counters,
                     graph_counters,
                     steps_bg,
+                    deferred_bg,
                 );
             })
             .map_err(|e| format!("failed to spawn kimi-batch-sched thread: {e}"))?;
         Ok(Self {
             inbox,
             steps,
+            deferred,
             worker: Some(worker),
         })
     }
@@ -1113,17 +1119,13 @@ fn route_step_result(
     tail: &[u32],
 ) -> bool {
     if res.status != 0 {
-        let _ = seq.tx.try_send(BatchEvent::Error(format!(
-            "kimi_fast_batch_step seq {} failed: {}",
-            seq.seq_id, res.status
-        )));
-        return true;
+        let msg = format!("kimi_fast_batch_step seq {} failed: {}", seq.seq_id, res.status);
+        return fail_seq(seq, msg);
     }
 
     if let Err(e) = check_step_result(res, tail.len()) {
         eprintln!("kimi-serve: {e}");
-        let _ = seq.tx.try_send(BatchEvent::Error(e));
-        return true;
+        return fail_seq(seq, e);
     }
     let drafted = u64::from(res.drafted_tokens);
     let accepted_draft = u64::from(res.accepted_draft_tokens);
@@ -1139,10 +1141,7 @@ fn route_step_result(
         && let Some(req_k) = seq.top_logprobs
     {
         let Some(step_lp) = vtable.seq_step_logprobs else {
-            let _ = seq.tx.try_send(BatchEvent::Error(
-                "kimi_fast_seq_step_logprobs unavailable".into(),
-            ));
-            return true;
+            return fail_seq(seq, "kimi_fast_seq_step_logprobs unavailable".into());
         };
         if raw_lps.len() < KIMI_BATCH_MAX_STEP_TOKENS {
             raw_lps.resize(KIMI_BATCH_MAX_STEP_TOKENS, KimiTokenLogprob::default());
@@ -1159,11 +1158,11 @@ fn route_step_result(
             )
         };
         if lprc != 0 || (lp_cnt as usize) < count {
-            let _ = seq.tx.try_send(BatchEvent::Error(format!(
+            let msg = format!(
                 "kimi_fast_seq_step_logprobs failed for seq {}: rc={lprc}, count={lp_cnt}/{count}",
                 seq.seq_id
-            )));
-            return true;
+            );
+            return fail_seq(seq, msg);
         }
         lp_ready = req_k <= KIMI_MAX_TOP_LOGPROBS;
     }
@@ -1184,8 +1183,7 @@ fn route_step_result(
         emit_toks.push(tok);
         if lp_ready && let Some(req_k) = seq.top_logprobs {
             if let Err(e) = check_logprob_token(&raw_lps[tok_idx], tok) {
-                let _ = seq.tx.try_send(BatchEvent::Error(e));
-                return true;
+                return fail_seq(seq, e);
             }
             emit_logprobs.push(raw_lps[tok_idx].into_token_logprob(req_k));
         }
@@ -1196,41 +1194,57 @@ fn route_step_result(
         }
     }
 
-    let mut client_gone = seq.cancel.load(Ordering::Acquire) || seq.tx.is_closed();
-    if !client_gone
-        && (!emit_toks.is_empty() || decode_step)
-        && seq
-            .tx
-            .try_send(BatchEvent::Tokens {
-                tokens: emit_toks,
-                logprobs: emit_logprobs,
-                drafted,
-                accepted: accepted_draft,
-                decode_step,
-            })
-            .is_err()
-    {
-        // Bounded channel full or closed: abort sequence immediately to protect worker memory.
-        client_gone = true;
+    let client_gone = seq.cancel.load(Ordering::Acquire) || seq.tx.is_closed();
+    if client_gone {
+        return true;
+    }
+    if !emit_toks.is_empty() || decode_step {
+        let tokens = BatchEvent::Tokens {
+            tokens: emit_toks,
+            logprobs: emit_logprobs,
+            drafted,
+            accepted: accepted_draft,
+            decode_step,
+        };
+        match seq.tx.try_send(tokens) {
+            Ok(()) => {}
+            Err(tokio_mpsc::error::TrySendError::Closed(_)) => return true,
+            Err(tokio_mpsc::error::TrySendError::Full(_)) => {
+                // The handler is this far behind: end the sequence to bound the worker's memory,
+                // and tell the handler once it has caught up.
+                return fail_seq(seq, "response consumer fell behind the engine; request aborted".into());
+            }
+        }
     }
 
     let engine_finished = (res.flags & KIMI_BATCH_RES_FINISHED) != 0;
-    if hit_stop || hit_len || engine_finished || client_gone {
-        if !client_gone {
-            let done = BatchEvent::Done {
-                generated: seq.generated,
-                hit_stop: hit_stop || (engine_finished && !hit_len),
-                prefix_hit_tokens: seq.prefix_hit_tokens,
-                stats: seq.stats.clone(),
-            };
-            if let Err(tokio_mpsc::error::TrySendError::Full(done)) = seq.tx.try_send(done) {
-                seq.undelivered_done = Some(done);
-            }
-        }
+    if hit_stop || hit_len || engine_finished {
+        let done = BatchEvent::Done {
+            generated: seq.generated,
+            hit_stop: hit_stop || (engine_finished && !hit_len),
+            prefix_hit_tokens: seq.prefix_hit_tokens,
+            stats: seq.stats.clone(),
+        };
+        send_terminal(seq, done);
         true
     } else {
         false
     }
+}
+
+/// Sends the terminal event of a sequence that is about to be released. When the channel is
+/// full the event is kept in `undelivered_done` and delivered by `PendingDone` once there is
+/// room; a handler that went away gets nothing.
+fn send_terminal(seq: &mut ActiveBatchSeq, ev: BatchEvent) {
+    if let Err(tokio_mpsc::error::TrySendError::Full(ev)) = seq.tx.try_send(ev) {
+        seq.undelivered_done = Some(ev);
+    }
+}
+
+/// Ends a sequence with an error; returns `true` (release it).
+fn fail_seq(seq: &mut ActiveBatchSeq, msg: String) -> bool {
+    send_terminal(seq, BatchEvent::Error(msg));
+    true
 }
 
 
@@ -1359,10 +1373,16 @@ fn admit_pending(
             });
         } else if rc == KIMI_BATCH_ERR_HOST_OOM {
             let _ = req.tx.try_send(BatchEvent::Error(HOST_OOM_REJECTED.into()));
+        } else if active.is_empty() && rc == KIMI_BATCH_ERR_ADMISSION {
+            // Nothing runs that could free capacity: the engine has rejected this request.
+            let _ = req.tx.try_send(BatchEvent::Error(
+                "engine memory admission rejected request".into(),
+            ));
         } else if rc == KIMI_BATCH_ERR_ADMISSION || (rc == -2 && !active.is_empty()) {
-            // Transient admission backpressure: keep the queue position, wait for capacity, and
-            // send no other prompt in vain during this pass.
-            req.gate = Some(AdmissionGate::after_failure(req.gate, released, now));
+            // Transient admission backpressure: keep the queue position, wait for capacity
+            // (measured from the end of the failed call), and send no other prompt in vain
+            // during this pass.
+            req.gate = Some(AdmissionGate::after_failure(req.gate, released, Instant::now()));
             pending.insert(idx, req);
             break;
         } else {
@@ -1413,23 +1433,100 @@ fn release_sequence(
     }
 }
 
-/// Records a batch step the engine rejected with `KIMI_BATCH_ERR_ADMISSION`: nothing ran and
-/// every sequence is unchanged. The step is retried once a sequence has been released, or
-/// after a backoff. When the rejection persists `STEP_REJECT_LIMIT` times with nothing
-/// released, nothing in flight will free capacity, so the sequence with the least output is
-/// removed from `active` and returned, to be finished and released.
-fn on_step_rejected(
+/// Recovery from batch steps the engine rejects with `KIMI_BATCH_ERR_ADMISSION`: no forward ran
+/// and every sequence is unchanged, so any subset may be stepped instead. A rejected step is
+/// retried after a backoff (50 ms doubling, from the end of the failed call); any change of the
+/// active set starts over. While steps are being rejected no request is admitted.
+///
+/// After `STEP_REJECT_LIMIT` rejections of the whole batch, its sequences are stepped one at a
+/// time, each until it runs or has been rejected `STEP_REJECT_LIMIT` times alone with nothing
+/// else changing; only such a sequence is ended. Once every sequence has run alone, the whole
+/// batch is tried again, and one more rejection returns to stepping them one at a time.
+#[derive(Default)]
+struct StepRejection {
+    /// Backoff before the next attempt; `None` while steps are not being rejected.
     gate: Option<AdmissionGate>,
-    released: u64,
-    active: &mut Vec<ActiveBatchSeq>,
-) -> (Option<AdmissionGate>, Option<ActiveBatchSeq>) {
-    let prev = gate.filter(|g| g.released_at == released);
-    let gate = AdmissionGate::after_failure(prev, released, Instant::now());
-    if gate.failures < STEP_REJECT_LIMIT {
-        return (Some(gate), None);
+    /// Index into the active set of the sequence stepped alone.
+    solo: Option<usize>,
+}
+
+impl StepRejection {
+    fn rejecting(&self) -> bool {
+        self.gate.is_some()
     }
-    let shed = (0..active.len()).min_by_key(|&i| active[i].generated);
-    (None, shed.map(|i| active.swap_remove(i)))
+
+    /// Starts over when the active set changed since the last rejection.
+    fn observe_releases(&mut self, released: u64) {
+        if self.gate.is_some_and(|g| g.released_at != released) {
+            *self = Self::default();
+        }
+    }
+
+    fn retry_at(&self) -> Option<Instant> {
+        self.gate.map(|g| g.retry_at)
+    }
+
+    /// Active-set indices of the sequences in the next step.
+    fn members(&self, n_active: usize) -> std::ops::Range<usize> {
+        match self.solo {
+            Some(i) => i..i + 1,
+            None => 0..n_active,
+        }
+    }
+
+    fn immediate(released: u64, failures: u32) -> Option<AdmissionGate> {
+        Some(AdmissionGate {
+            released_at: released,
+            retry_at: Instant::now(),
+            failures,
+        })
+    }
+
+    /// Records a rejected step; returns the active-set index of a sequence to end, if any.
+    fn rejected(&mut self, released: u64, n_active: usize) -> Option<usize> {
+        let gate = AdmissionGate::after_failure(self.gate, released, Instant::now());
+        if gate.failures < STEP_REJECT_LIMIT {
+            self.gate = Some(gate);
+            return None;
+        }
+        match self.solo {
+            None if n_active > 1 => {
+                self.solo = Some(0);
+                self.gate = Self::immediate(released, 0);
+                None
+            }
+            solo => {
+                *self = Self::default();
+                Some(solo.unwrap_or(0))
+            }
+        }
+    }
+
+    /// Records a step that ran. `released` is the count from before its results were routed, so
+    /// a sequence finishing in this step still counts as a change of the active set.
+    fn succeeded(&mut self, released: u64, n_active: usize) {
+        match self.solo {
+            None => *self = Self::default(),
+            Some(i) if i + 1 < n_active => {
+                self.solo = Some(i + 1);
+                self.gate = Self::immediate(released, 0);
+            }
+            Some(_) => {
+                self.solo = None;
+                self.gate = Self::immediate(released, STEP_REJECT_LIMIT - 1);
+            }
+        }
+    }
+}
+
+/// A cancelled or abandoned request is waiting to be swept: the worker must not sleep.
+fn any_abandoned(active: &[ActiveBatchSeq], pending: &VecDeque<PendingBatchReq>) -> bool {
+    active
+        .iter()
+        .any(|s| s.cancel.load(Ordering::Acquire) || s.tx.is_closed())
+        || pending
+            .iter()
+            .any(|r| r.cancel.load(Ordering::Acquire) || r.tx.is_closed())
 }
 
 /// Ends a sequence the engine has no capacity to continue: `Done` (reported as
@@ -1449,9 +1546,7 @@ fn finish_for_capacity(seq: &mut ActiveBatchSeq) {
     } else {
         BatchEvent::Error(CAPACITY_REJECTED.into())
     };
-    if let Err(tokio_mpsc::error::TrySendError::Full(ev)) = seq.tx.try_send(ev) {
-        seq.undelivered_done = Some(ev);
-    }
+    send_terminal(seq, ev);
 }
 
 fn run_batch_worker(
@@ -1463,6 +1558,7 @@ fn run_batch_worker(
     prefix_counters: Arc<PrefixCacheCounters>,
     graph_counters: Arc<GraphCacheCounters>,
     steps: Arc<AtomicU64>,
+    deferred: Arc<AtomicBool>,
 ) {
     let mut pending: VecDeque<PendingBatchReq> = VecDeque::new();
     let mut active: Vec<ActiveBatchSeq> = Vec::with_capacity(max_concurrency);
@@ -1472,8 +1568,7 @@ fn run_batch_worker(
     let mut pending_done: Vec<PendingDone> = Vec::new();
     // Sequences released so far: a change may let a waiting request in.
     let released = std::cell::Cell::new(0u64);
-    // Set while the engine rejects batch steps for lack of capacity.
-    let mut step_gate: Option<AdmissionGate> = None;
+    let mut rejection = StepRejection::default();
 
     let release_seq = |seq_id: u32, zombies: &mut Vec<u32>| {
         released.set(released.get() + 1);
@@ -1500,12 +1595,16 @@ fn run_batch_worker(
                     Err(_) => return,
                 };
             }
-            if let Some(gate) = step_gate
+            // Backoff after a rejected step. Cancellation flags are checked under the inbox lock
+            // that `notify` takes, so a cancellation before the wait is seen here and one after
+            // it wakes the wait.
+            if let Some(retry_at) = rejection.retry_at()
                 && g.queue.is_empty()
                 && !g.shutdown
-                && !gate.is_open(released.get(), Instant::now())
+                && Instant::now() < retry_at
+                && !any_abandoned(&active, &pending)
             {
-                let wait = gate.retry_at.saturating_duration_since(Instant::now());
+                let wait = retry_at.saturating_duration_since(Instant::now());
                 g = match cvar.wait_timeout(g, wait) {
                     Ok((ng, _)) => ng,
                     Err(_) => return,
@@ -1526,7 +1625,8 @@ fn run_batch_worker(
         retry_pending_done(&mut pending_done);
 
         if shutdown {
-            for seq in active.drain(..) {
+            for mut seq in active.drain(..) {
+                send_terminal(&mut seq, BatchEvent::Error("server shutting down".into()));
                 release_seq(seq.seq_id, &mut zombie_releases);
             }
             for req in pending.drain(..) {
@@ -1549,8 +1649,10 @@ fn run_batch_worker(
             }
         }
 
+        rejection.observe_releases(released.get());
+        deferred.store(rejection.rejecting(), Ordering::Release);
         // While steps are rejected for lack of capacity, admitting more would only add to it.
-        if step_gate.is_none() {
+        if !rejection.rejecting() {
             admit_pending(
                 &guard,
                 vtable,
@@ -1567,29 +1669,32 @@ fn run_batch_worker(
         }
 
         if active.is_empty() {
-            step_gate = None;
-            // If no sequences are active and pending requests cannot be admitted, fail cleanly
-            // rather than spinning forever.
-            if let Some(req) = pending.pop_front() {
-                let msg = if !healthy.load(Ordering::Acquire) {
-                    "engine unhealthy after prior fatal device/RDMA error"
-                } else {
-                    "engine memory admission rejected request"
-                };
-                let _ = req.tx.try_send(BatchEvent::Error(msg.into()));
+            rejection = StepRejection::default();
+            // With nothing running, admission has tried every queued request (and answered
+            // each one the engine rejected); requests left over can only be refused because
+            // the engine is unhealthy and released slots are still held.
+            if !healthy.load(Ordering::Acquire) {
+                for req in pending.drain(..) {
+                    let _ = req.tx.try_send(BatchEvent::Error(
+                        "engine unhealthy after prior fatal device/RDMA error".into(),
+                    ));
+                }
             }
             continue;
         }
 
-        if step_gate.is_some_and(|g| !g.is_open(released.get(), Instant::now())) {
+        if rejection.retry_at().is_some_and(|t| Instant::now() < t) {
             continue;
         }
 
-        // 4. Execute ONE heterogeneous continuous-batching step across all active sequences!
-        let n_active = active.len().min(KIMI_BATCH_MAX_CONCURRENCY);
+        // 4. Execute ONE heterogeneous continuous-batching step across the active sequences
+        // (or the one being stepped alone).
+        let members = rejection.members(active.len().min(KIMI_BATCH_MAX_CONCURRENCY));
+        let first_member = members.start;
+        let n_active = members.len();
         let mut seq_ids = [0u32; KIMI_BATCH_MAX_CONCURRENCY];
         let mut results = [KimiBatchSeqResult::default(); KIMI_BATCH_MAX_CONCURRENCY];
-        for (idx, seq) in active.iter().take(n_active).enumerate() {
+        for (idx, seq) in active[members].iter().enumerate() {
             seq_ids[idx] = seq.seq_id;
         }
 
@@ -1615,18 +1720,21 @@ fn run_batch_worker(
         };
 
         if rc == KIMI_BATCH_ERR_ADMISSION {
-            let (gate, shed) = on_step_rejected(step_gate, released.get(), &mut active);
-            step_gate = gate;
-            if let Some(mut seq) = shed {
+            let n_all = active.len().min(KIMI_BATCH_MAX_CONCURRENCY);
+            if let Some(idx) = rejection.rejected(released.get(), n_all) {
+                let mut seq = active.swap_remove(idx);
                 finish_for_capacity(&mut seq);
                 release_seq(seq.seq_id, &mut zombie_releases);
                 pending_done.extend(PendingDone::from_finished(seq));
             }
             continue;
         }
-        step_gate = None;
+        let released_before = released.get();
         let routes = if rc != 0 {
-            if rc <= -2 && rc != KIMI_BATCH_ERR_ADMISSION && rc != -11 && rc != -12 {
+            rejection = StepRejection::default();
+            // A step that failed after the engine committed to it (-12 included) leaves the
+            // ranks out of step: every code below -1 but the agreed rejection is fatal.
+            if rc <= -2 && rc != KIMI_BATCH_ERR_NOT_FOUND {
                 healthy.store(false, Ordering::Release);
             }
             Err(format!("kimi_fast_batch_step failed: {rc}"))
@@ -1639,20 +1747,22 @@ fn run_batch_worker(
         let routes = match routes {
             Ok(r) => r,
             Err(msg) => {
-                for seq in active.drain(..) {
+                for mut seq in active.drain(..) {
+                    send_terminal(&mut seq, BatchEvent::Error(msg.clone()));
                     release_seq(seq.seq_id, &mut zombie_releases);
-                    let _ = seq.tx.try_send(BatchEvent::Error(msg.clone()));
+                    pending_done.extend(PendingDone::from_finished(seq));
                 }
                 continue;
             }
         };
+        rejection.succeeded(released_before, active.len().min(KIMI_BATCH_MAX_CONCURRENCY));
         steps.fetch_add(1, Ordering::Release);
         graph_counters.record(&results[0].graph_stats);
 
         // 5. Route per-sequence results back to each async HTTP handler and release finished/cancelled seqs.
         let mut finished_indices: Vec<usize> = Vec::new();
         for (res_idx, res) in results.iter().take(n_active).enumerate() {
-            let active_idx = routes[res_idx];
+            let active_idx = first_member + routes[res_idx];
             let tail: &[u32] = if vtable.batch_step_wide.is_some() {
                 &tails[res_idx]
             } else {
@@ -1937,6 +2047,15 @@ impl FastEngine {
         match &self.mode {
             EngineMode::Batched(sched) => sched.steps.load(Ordering::Acquire),
             EngineMode::SingleStream(_) => 0,
+        }
+    }
+
+    /// Whether the engine is currently rejecting batch steps for lack of capacity (false in
+    /// single-stream mode). Queued requests wait meanwhile.
+    pub fn steps_deferred(&self) -> bool {
+        match &self.mode {
+            EngineMode::Batched(sched) => sched.deferred.load(Ordering::Acquire),
+            EngineMode::SingleStream(_) => false,
         }
     }
 
@@ -3058,38 +3177,103 @@ mod tests {
         }
 
         #[test]
-        fn rejected_steps_back_off_then_end_the_sequence_with_least_output() {
+        fn rejected_steps_isolate_the_sequence_that_cannot_run_before_ending_it() {
+            // One sequence: it is ended after STEP_REJECT_LIMIT rejections with nothing released.
+            let mut r = StepRejection::default();
+            for _ in 1..STEP_REJECT_LIMIT {
+                assert_eq!(r.rejected(3, 1), None);
+                assert!(r.rejecting() && r.retry_at().unwrap() > Instant::now());
+            }
+            // A release in between starts over.
+            r.observe_releases(4);
+            assert!(!r.rejecting());
+            for _ in 1..STEP_REJECT_LIMIT {
+                assert_eq!(r.rejected(4, 1), None);
+            }
+            assert_eq!(r.rejected(4, 1), Some(0));
+            assert!(!r.rejecting());
+
+            // Two sequences: the batch is rejected, then each is stepped alone. One that runs
+            // alone is not ended; the other is ended after being rejected alone LIMIT times.
+            let mut r = StepRejection::default();
+            for _ in 1..STEP_REJECT_LIMIT {
+                assert_eq!(r.rejected(5, 2), None);
+                assert_eq!(r.members(2), 0..2);
+            }
+            assert_eq!(r.rejected(5, 2), None);
+            assert_eq!(r.members(2), 0..1, "now stepping sequence 0 alone, at once");
+            assert!(r.retry_at().unwrap() <= Instant::now());
+            r.succeeded(5, 2);
+            assert_eq!(r.members(2), 1..2);
+            for _ in 1..STEP_REJECT_LIMIT {
+                assert_eq!(r.rejected(5, 2), None);
+                assert_eq!(r.members(2), 1..2);
+            }
+            assert_eq!(r.rejected(5, 2), Some(1));
+
+            // Both run alone: the whole batch is tried again and one rejection isolates again.
+            let mut r = StepRejection::default();
+            for _ in 0..STEP_REJECT_LIMIT {
+                r.rejected(6, 2);
+            }
+            r.succeeded(6, 2);
+            r.succeeded(6, 2);
+            assert_eq!(r.members(2), 0..2);
+            assert!(r.rejecting(), "nothing is admitted before the whole batch runs");
+            assert_eq!(r.rejected(6, 2), None);
+            assert_eq!(r.members(2), 0..1);
+            r.succeeded(6, 2);
+            r.succeeded(6, 2);
+            r.succeeded(6, 2);
+            assert!(!r.rejecting(), "the whole batch ran");
+        }
+
+        #[test]
+        fn a_sequence_ended_for_capacity_gets_one_terminal_event() {
             let (tx, mut rx) = tokio_mpsc::channel(4);
-            let (tx2, _rx2) = tokio_mpsc::channel(4);
-            let mut active = vec![active_seq(tx, None), active_seq(tx2, None)];
-            active[1].generated = 9;
-            let mut gate = None;
-            for i in 1..STEP_REJECT_LIMIT {
-                let (g, shed) = on_step_rejected(gate, 3, &mut active);
-                assert!(shed.is_none() && g.is_some_and(|g| g.failures == i));
-                gate = g;
-            }
-            // A release in between restarts the count.
-            let (g, shed) = on_step_rejected(gate, 4, &mut active);
-            assert!(shed.is_none() && g.is_some_and(|g| g.failures == 1));
-            gate = g;
-            for _ in 1..STEP_REJECT_LIMIT - 1 {
-                gate = on_step_rejected(gate, 4, &mut active).0;
-            }
-            let (g, shed) = on_step_rejected(gate, 4, &mut active);
-            assert!(g.is_none());
-            let mut shed = shed.unwrap();
-            assert_eq!((shed.generated, active.len()), (0, 1));
-            finish_for_capacity(&mut shed);
+            let mut seq = active_seq(tx, None);
+            finish_for_capacity(&mut seq);
             assert!(matches!(rx.try_recv(), Ok(BatchEvent::Error(e)) if e == CAPACITY_REJECTED));
-            let mut rest = active.pop().unwrap();
-            let (tx3, mut rx3) = tokio_mpsc::channel(4);
-            rest.tx = tx3;
-            finish_for_capacity(&mut rest);
+            let (tx, mut rx) = tokio_mpsc::channel(4);
+            let mut seq = active_seq(tx, None);
+            seq.generated = 9;
+            finish_for_capacity(&mut seq);
             assert!(matches!(
-                rx3.try_recv(),
+                rx.try_recv(),
                 Ok(BatchEvent::Done { generated: 9, hit_stop: false, .. })
             ));
+            assert!(rx.try_recv().is_err());
+        }
+
+        #[test]
+        fn terminal_events_survive_a_full_channel() {
+            let vt = batch_capable_lib().batch.unwrap();
+            // Tokens do not fit: the sequence is ended and its error waits for room.
+            let (tx, mut rx) = tokio_mpsc::channel(1);
+            let mut seq = active_seq(tx, None);
+            seq.emitted_any = true;
+            seq.tx.try_send(BatchEvent::Admitted { prefix_hit_tokens: 0 }).unwrap();
+            assert!(route_step_result(&mut seq, &step(&[6], 1, 0, 0), &vt, fake_handle(), &mut Vec::new(), &[]));
+            let mut pending: Vec<PendingDone> = PendingDone::from_finished(seq).into_iter().collect();
+            assert_eq!(pending.len(), 1);
+            assert!(matches!(rx.try_recv(), Ok(BatchEvent::Admitted { .. })));
+            retry_pending_done(&mut pending);
+            assert!(pending.is_empty());
+            assert!(matches!(rx.try_recv(), Ok(BatchEvent::Error(e)) if e.contains("fell behind")));
+
+            // A per-sequence error on a full channel is kept as well.
+            let (tx, mut rx) = tokio_mpsc::channel(1);
+            let mut seq = active_seq(tx, None);
+            seq.tx.try_send(BatchEvent::Admitted { prefix_hit_tokens: 0 }).unwrap();
+            let failed = KimiBatchSeqResult {
+                status: -3,
+                ..step(&[], 0, 0, 0)
+            };
+            assert!(route_step_result(&mut seq, &failed, &vt, fake_handle(), &mut Vec::new(), &[]));
+            let mut pending: Vec<PendingDone> = PendingDone::from_finished(seq).into_iter().collect();
+            let _ = rx.try_recv();
+            retry_pending_done(&mut pending);
+            assert!(matches!(rx.try_recv(), Ok(BatchEvent::Error(e)) if e.contains("failed: -3")));
         }
 
         #[test]

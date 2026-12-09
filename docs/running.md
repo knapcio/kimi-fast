@@ -646,6 +646,7 @@ settings are clamped by the engine's unified-RAM guard.
 - `stop` accepts at most `16` strings of at most `1024` bytes each (`400` otherwise).
 - A request head must arrive within `30 s` (this also closes idle keep-alive connections) and the request body within
   `60 s` (`408` otherwise). Neither limit applies while a response is being generated or streamed.
+- A connection is closed when the client accepts no response bytes for `60 s` while a response write is waiting.
 - Queue overload (`max_in_flight=64`) is rejected with HTTP `503` before prompt tokenization.
 - If a rank cannot allocate a request's host buffers in the check that runs before any rank creates the sequence,
   every rank rejects that request: HTTP `503` (`overloaded`) without streaming, an error event with streaming, and

@@ -1,7 +1,7 @@
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use std::borrow::Cow;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::OnceLock;
 
 pub const OPEN: &str = "<|open|>";
@@ -370,98 +370,84 @@ fn render_assistant(
     Ok(())
 }
 
-/// A tool result matched to a call of the preceding assistant message: the call's 1-based
-/// index and its function name.
-type ToolMatch<'a> = Option<(usize, &'a str)>;
+/// A tool result matched by `tool_call_id` to a call of the preceding assistant message: the
+/// call's function name and, when every result of that turn is matched exactly, the call's
+/// 1-based index (otherwise results are numbered in the order they are rendered).
+type ToolMatch<'a> = Option<(&'a str, Option<usize>)>;
 
-/// Resolves one tool result to the position of the call it answers. The `tool_call_id` decides;
-/// a result whose id is missing or unknown is matched by `name` only when exactly one call of
-/// that name is still unanswered. Anything else is ambiguous and rejected.
-fn resolve_tool_result(
-    calls: &[ToolCall],
-    answered: &mut [bool],
-    msg: &ChatMessage,
-) -> Result<usize, String> {
-    let id = msg.tool_call_id.as_deref();
-    let mut by_id = calls
-        .iter()
-        .enumerate()
-        .filter(|(_, c)| id.is_some() && c.id.as_deref() == id)
-        .map(|(pos, _)| pos);
-    let pos = match (by_id.next(), by_id.next()) {
-        (Some(pos), None) => pos,
-        (Some(_), Some(_)) => {
-            return Err(format!(
-                "tool_call_id {:?} matches several tool_calls of the preceding assistant message",
-                id.unwrap_or_default()
-            ));
+/// Whether every tool result between an assistant message and the next one carries a
+/// `tool_call_id` that names exactly one of `calls`, no two results naming the same call. Only
+/// then is a result rendered with the index of the call it answers.
+fn turn_matches_exactly(calls: &[ToolCall], rest: &[ChatMessage]) -> bool {
+    let results = rest.iter().take_while(|m| m.role != "assistant").filter(|m| m.role == "tool");
+    let mut seen: Vec<&str> = Vec::new();
+    for m in results {
+        let Some(id) = m.tool_call_id.as_deref() else {
+            return false;
+        };
+        if calls.iter().filter(|c| c.id.as_deref() == Some(id)).count() != 1 || seen.contains(&id) {
+            return false;
         }
-        (None, _) => {
-            let name = msg.name.as_deref().filter(|n| !n.is_empty());
-            let mut by_name = calls
-                .iter()
-                .enumerate()
-                .filter(|&(pos, c)| !answered[pos] && Some(c.function.name.as_str()) == name)
-                .map(|(pos, _)| pos);
-            match (by_name.next(), by_name.next()) {
-                (Some(pos), None) => pos,
-                _ => {
-                    return Err(format!(
-                        "tool message with tool_call_id {id:?} does not match any tool_call of the preceding assistant message"
-                    ));
-                }
-            }
-        }
-    };
-    if std::mem::replace(&mut answered[pos], true) {
-        return Err(format!(
-            "more than one tool message answers tool_call {} ({:?}) of the preceding assistant message",
-            pos + 1,
-            calls[pos].id.as_deref().unwrap_or_default()
-        ));
+        seen.push(id);
     }
-    Ok(pos)
+    true
 }
 
-/// Orders tool results by the call they answer. Results that carry no `tool_call_id` after an
-/// assistant message whose calls carry no ids keep their order and are numbered by position.
-fn ordered_messages(messages: &[ChatMessage]) -> Result<Vec<(&ChatMessage, ToolMatch<'_>)>, String> {
+/// Orders each run of consecutive tool results by the call it answers when every result of the
+/// run has a known `tool_call_id`; otherwise the run keeps the order it was sent in.
+fn ordered_messages(messages: &[ChatMessage]) -> Vec<(&ChatMessage, ToolMatch<'_>)> {
     let mut out = Vec::with_capacity(messages.len());
-    let mut calls: &[ToolCall] = &[];
-    let mut answered: Vec<bool> = Vec::new();
+    let mut index: HashMap<&str, (usize, &str)> = HashMap::new();
+    let mut exact = false;
     let mut i = 0usize;
     while i < messages.len() {
         let msg = &messages[i];
-        if msg.role != "tool" {
-            if msg.role == "assistant" {
-                calls = msg.tool_calls.as_deref().unwrap_or_default();
-                answered = vec![false; calls.len()];
+        if msg.role == "assistant" {
+            index.clear();
+            let calls = msg.tool_calls.as_deref().unwrap_or_default();
+            for (pos, call) in calls.iter().enumerate() {
+                if let Some(id) = call.id.as_deref() {
+                    index
+                        .entry(id)
+                        .or_insert((pos + 1, call.function.name.as_str()));
+                }
             }
+            exact = turn_matches_exactly(calls, &messages[i + 1..]);
             out.push((msg, None));
             i += 1;
             continue;
         }
-        let end = i + messages[i..].iter().take_while(|m| m.role == "tool").count();
-        let run = &messages[i..end];
-        i = end;
-        let positional = run.iter().all(|m| m.tool_call_id.is_none())
-            || calls.iter().all(|c| c.id.is_none());
-        if positional {
-            out.extend(run.iter().map(|m| (m, None)));
+        if msg.role != "tool" {
+            out.push((msg, None));
+            i += 1;
             continue;
         }
-        let mut resolved = Vec::with_capacity(run.len());
-        for m in run {
-            resolved.push((resolve_tool_result(calls, &mut answered, m)?, m));
+        let mut run = Vec::new();
+        let mut unresolved = false;
+        let mut offset = 0usize;
+        while i < messages.len() && messages[i].role == "tool" {
+            let tm = &messages[i];
+            match tm.tool_call_id.as_deref().and_then(|id| index.get(id)) {
+                Some(&(pos, name)) => run.push((pos, offset, tm, Some(name))),
+                None => {
+                    unresolved = true;
+                    run.push((usize::MAX, offset, tm, None));
+                }
+            }
+            offset += 1;
+            i += 1;
         }
-        resolved.sort_by_key(|&(pos, _)| pos);
-        out.extend(
-            resolved
-                .into_iter()
-                .map(|(pos, m)| (m, Some((pos + 1, calls[pos].function.name.as_str())))),
-        );
+        if unresolved {
+            out.extend(run.into_iter().map(|(_, _, m, _)| (m, None)));
+        } else {
+            run.sort_by_key(|&(pos, off, _, _)| (pos, off));
+            out.extend(
+                run.into_iter()
+                    .map(|(pos, _, m, name)| (m, name.map(|n| (n, exact.then_some(pos))))),
+            );
+        }
     }
-    Ok(out)
+    out
 }
 
 /// Renders OpenAI chat messages into Kimi-K3.1-Pro XTML prompt text.
@@ -531,7 +517,7 @@ pub fn render_kimi_k3(
         out.push_str(END_OF_MSG);
     }
 
-    let ordered = ordered_messages(messages)?;
+    let ordered = ordered_messages(messages);
     let mut last_calls: Option<&[ToolCall]> = None;
     let mut tool_index = 0usize;
     for (msg_idx, (msg, matched_tool)) in ordered.into_iter().enumerate() {
@@ -553,23 +539,20 @@ pub fn render_kimi_k3(
             }
             "tool" => {
                 tool_index += 1;
-                let (call_index, tool_name) = match matched_tool {
-                    Some((pos, call_name)) => (pos, call_name),
-                    None => (
-                        tool_index,
-                        name.or_else(|| {
-                            last_calls
-                                .and_then(|cs| cs.get(tool_index - 1))
-                                .map(|c| c.function.name.as_str())
-                        })
-                        .ok_or_else(|| {
-                            String::from(
-                                "tool message requires `name` or a matching preceding assistant tool_call",
-                            )
-                        })?,
-                    ),
-                };
-                let idx = call_index.to_string();
+                let (matched_name, call_index) = matched_tool.unzip();
+                let tool_name = matched_name
+                    .or(name)
+                    .or_else(|| {
+                        last_calls
+                            .and_then(|cs| cs.get(tool_index - 1))
+                            .map(|c| c.function.name.as_str())
+                    })
+                    .ok_or_else(|| {
+                        String::from(
+                            "tool message requires `name` or a matching preceding assistant tool_call",
+                        )
+                    })?;
+                let idx = call_index.flatten().unwrap_or(tool_index).to_string();
                 open_tag(
                     &mut out,
                     m,
@@ -1031,79 +1014,145 @@ mod tests {
         render_kimi_k3(msgs, &RenderOptions::default()).map(|r| r.text)
     }
 
+    /// The `tool=".." index=".."<|sep|>content` part of every rendered tool result, in order.
+    fn rendered_results(msgs: &[ChatMessage]) -> Vec<String> {
+        let text = render_plain(msgs).unwrap();
+        text.split("<|open|>message role=\"tool\" ")
+            .skip(1)
+            .map(|seg| seg.split("<|close|>message").next().unwrap().to_string())
+            .collect()
+    }
+
+    fn assistant_with_content(calls: Vec<ToolCall>) -> ChatMessage {
+        ChatMessage {
+            content: Some(MessageContent::Text("c".into())),
+            ..assistant_calls(calls)
+        }
+    }
+
     #[test]
-    fn tool_result_keeps_the_index_of_the_call_it_answers() {
+    fn tool_results_that_do_not_all_match_exactly_render_as_before() {
+        let q = || ChatMessage::text("user", "q");
+        // Expected strings follow the renderer before exact matching (b04ec94~1): such runs keep
+        // the order they were sent in, are numbered as rendered, and take the name from the
+        // matched call, the message `name`, or the call at the same position.
+        let cases: Vec<(&str, Vec<ChatMessage>, Vec<&str>)> = vec![
+            (
+                "exact id, then a result without id or name",
+                vec![
+                    q(),
+                    assistant_with_content(vec![call(Some("a"), "read"), call(Some("b"), "grep")]),
+                    tool_result(Some("a"), None, "ra"),
+                    tool_result(None, None, "r2"),
+                ],
+                vec!["tool=\"read\" index=\"1\"<|sep|>ra", "tool=\"grep\" index=\"2\"<|sep|>r2"],
+            ),
+            (
+                "unknown id on the only result",
+                vec![q(), assistant_calls(vec![call(Some("a"), "read")]), tool_result(Some("zzz"), None, "r")],
+                vec!["tool=\"read\" index=\"1\"<|sep|>r"],
+            ),
+            (
+                "rewritten id with a name, then an exact id",
+                vec![
+                    q(),
+                    assistant_calls(vec![call(Some("a"), "read"), call(Some("b"), "read")]),
+                    tool_result(Some("zzz"), Some("read"), "r1"),
+                    tool_result(Some("a"), None, "r2"),
+                ],
+                vec!["tool=\"read\" index=\"1\"<|sep|>r1", "tool=\"read\" index=\"2\"<|sep|>r2"],
+            ),
+            (
+                "the same two results in the other order",
+                vec![
+                    q(),
+                    assistant_calls(vec![call(Some("a"), "read"), call(Some("b"), "read")]),
+                    tool_result(Some("a"), None, "r2"),
+                    tool_result(Some("zzz"), Some("read"), "r1"),
+                ],
+                vec!["tool=\"read\" index=\"1\"<|sep|>r2", "tool=\"read\" index=\"2\"<|sep|>r1"],
+            ),
+            (
+                "two results with the same id",
+                vec![
+                    q(),
+                    assistant_calls(vec![call(Some("a"), "f"), call(Some("b"), "g")]),
+                    tool_result(Some("a"), None, "x"),
+                    tool_result(Some("a"), None, "y"),
+                ],
+                vec!["tool=\"f\" index=\"1\"<|sep|>x", "tool=\"f\" index=\"2\"<|sep|>y"],
+            ),
+            (
+                "an id shared by two calls",
+                vec![
+                    q(),
+                    assistant_calls(vec![call(Some("a"), "f"), call(Some("a"), "g")]),
+                    tool_result(Some("a"), None, "r"),
+                ],
+                vec!["tool=\"f\" index=\"1\"<|sep|>r"],
+            ),
+            (
+                "ids on results after calls without ids",
+                vec![
+                    q(),
+                    assistant_calls(vec![call(None, "f"), call(None, "g")]),
+                    tool_result(Some("x"), None, "r1"),
+                    tool_result(Some("y"), None, "r2"),
+                ],
+                vec!["tool=\"f\" index=\"1\"<|sep|>r1", "tool=\"g\" index=\"2\"<|sep|>r2"],
+            ),
+            (
+                "an exact id, then after a user message a result without id",
+                vec![
+                    q(),
+                    assistant_calls(vec![call(Some("a"), "f"), call(Some("b"), "g")]),
+                    tool_result(Some("b"), None, "r2"),
+                    ChatMessage::text("user", "u"),
+                    tool_result(None, None, "r?"),
+                ],
+                vec!["tool=\"g\" index=\"1\"<|sep|>r2", "tool=\"g\" index=\"2\"<|sep|>r?"],
+            ),
+            (
+                "named results without ids or calls",
+                vec![q(), ChatMessage::text("assistant", "a"), tool_result(None, Some("x"), "r")],
+                vec!["tool=\"x\" index=\"1\"<|sep|>r"],
+            ),
+            (
+                "all ids exact and complete, sent out of order",
+                vec![
+                    q(),
+                    assistant_calls(vec![call(Some("a"), "f"), call(Some("b"), "g")]),
+                    tool_result(Some("b"), None, "rb"),
+                    tool_result(Some("a"), None, "ra"),
+                ],
+                vec!["tool=\"f\" index=\"1\"<|sep|>ra", "tool=\"g\" index=\"2\"<|sep|>rb"],
+            ),
+        ];
+        for (what, msgs, want) in cases {
+            assert_eq!(rendered_results(&msgs), want, "{what}");
+        }
+    }
+
+    #[test]
+    fn exactly_matched_results_keep_the_index_of_the_call_they_answer() {
         // The same function called twice; only the second call's result is present.
         let msgs = [
             ChatMessage::text("user", "q"),
             assistant_calls(vec![call(Some("a"), "f"), call(Some("b"), "f")]),
             tool_result(Some("b"), None, "second"),
         ];
-        let text = render_plain(&msgs).unwrap();
-        assert!(text.contains("tool=\"f\" index=\"2\"<|sep|>second"), "{text}");
-        assert!(!text.contains("index=\"1\"<|sep|>second"), "{text}");
-    }
-
-    #[test]
-    fn unknown_tool_call_id_does_not_discard_valid_matches() {
-        let calls = || assistant_calls(vec![call(Some("a"), "f"), call(Some("b"), "g")]);
-        // Unknown id without a usable name: ambiguous, rejected.
-        let msgs = [
-            ChatMessage::text("user", "q"),
-            calls(),
-            tool_result(Some("zzz"), None, "r?"),
-            tool_result(Some("a"), None, "ra"),
-        ];
-        let err = render_plain(&msgs).unwrap_err();
-        assert!(err.contains("zzz") && err.contains("does not match"), "{err}");
-
-        // Unknown id whose name selects exactly one unanswered call; the valid id keeps its call.
-        let msgs = [
-            ChatMessage::text("user", "q"),
-            calls(),
-            tool_result(Some("zzz"), Some("g"), "rg"),
-            tool_result(Some("a"), None, "ra"),
-        ];
-        let text = render_plain(&msgs).unwrap();
-        let p1 = text.find("tool=\"f\" index=\"1\"<|sep|>ra").expect(&text);
-        let p2 = text.find("tool=\"g\" index=\"2\"<|sep|>rg").expect(&text);
-        assert!(p1 < p2);
-
-        // Two results for one call, or a name shared by two unanswered calls: rejected.
-        let dup = [
-            ChatMessage::text("user", "q"),
-            calls(),
-            tool_result(Some("a"), None, "1"),
-            tool_result(Some("a"), None, "2"),
-        ];
-        assert!(render_plain(&dup).unwrap_err().contains("more than one tool message"));
-        let same_name = [
-            ChatMessage::text("user", "q"),
-            assistant_calls(vec![call(Some("a"), "f"), call(Some("b"), "f")]),
-            tool_result(Some("a"), None, "1"),
-            tool_result(None, Some("f"), "2"),
-            tool_result(Some("zzz"), Some("f"), "3"),
-        ];
-        assert!(render_plain(&same_name).unwrap_err().contains("zzz"));
-    }
-
-    #[test]
-    fn tool_results_without_ids_stay_positional() {
-        let msgs = [
-            ChatMessage::text("user", "q"),
-            assistant_calls(vec![call(None, "f"), call(None, "g")]),
-            tool_result(None, None, "r1"),
-            tool_result(None, None, "r2"),
-        ];
-        let text = render_plain(&msgs).unwrap();
-        assert!(text.contains("tool=\"f\" index=\"1\"<|sep|>r1"), "{text}");
-        assert!(text.contains("tool=\"g\" index=\"2\"<|sep|>r2"), "{text}");
-        // Calls with ids answered without ids keep the previous positional numbering too.
+        assert_eq!(rendered_results(&msgs), ["tool=\"f\" index=\"2\"<|sep|>second"]);
+        // Separated runs of exact results keep their call indices too, without collisions.
         let msgs = [
             ChatMessage::text("user", "q"),
             assistant_calls(vec![call(Some("a"), "f"), call(Some("b"), "g")]),
-            tool_result(None, None, "r1"),
+            tool_result(Some("b"), None, "rb"),
+            ChatMessage::text("user", "u"),
+            tool_result(Some("a"), None, "ra"),
         ];
-        assert!(render_plain(&msgs).unwrap().contains("tool=\"f\" index=\"1\"<|sep|>r1"));
+        assert_eq!(
+            rendered_results(&msgs),
+            ["tool=\"g\" index=\"2\"<|sep|>rb", "tool=\"f\" index=\"1\"<|sep|>ra"]
+        );
     }
 }
