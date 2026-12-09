@@ -302,6 +302,11 @@ void dspark_tree_free(DSparkTreeCtx* ctx);
 // Returns a default DSparkDraftConfig (B=12, W=4, D=7, beam_passes=1, greedy).
 DSparkDraftConfig dspark_tree_default_config(void);
 
+// Compile-time C=1 draft pass count and pass-2 root band [band_lo, band_hi] permille (dspark_passes.h) that this
+// library was built with, reported by the translation unit that runs them. The engine advertises these values in its
+// startup digest and refuses to start when its own pass count differs.
+void dspark_tree_build_config(uint32_t* out_passes, uint32_t* out_band_lo, uint32_t* out_band_hi);
+
 // Runs full GPU DSpark forward pass + Top-256 Shortlist Markov + Best-First SpecTree builder
 // using concatenated target taps [num_new_taps, 35840] BF16 (device pointer).
 // Populates out_step_state (ready for Kimi-K3.1-Pro verify!) and out_draft_tree.
@@ -406,6 +411,17 @@ void dspark_tree_ttt_update_async(
 // ============================================================================
 // Top-2 Margin + Warm-Started 6-Parameter Damped Newton-IRLS Estimator API
 // ============================================================================
+
+// Warm prior of the margin estimator as compiled into this library (the values dspark_acceptance_estimator_init seeds
+// with warm_start=1, with_margin=1, and the refit interval every estimator starts with).
+typedef struct DSparkEstimatorBuildPrior {
+    float    margin_slope;
+    float    margin_intercepts[DSPARK_IRLS_NUM_BINS];
+    uint32_t refit_interval;
+    float    warm_counts;
+    float    warm_curvature;
+} DSparkEstimatorBuildPrior;
+void dspark_acceptance_estimator_build_prior(DSparkEstimatorBuildPrior* out);
 
 // Initializes the 6-parameter acceptance estimator (warm_start=1 seeds calibrated prior + Fisher curvature).
 void dspark_acceptance_estimator_init(

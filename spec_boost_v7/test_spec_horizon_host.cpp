@@ -10,10 +10,18 @@
 //
 // Build: make -C spec_boost_v7 test_spec_horizon_host                (CUDA headers from CUDA_HOME)
 //        make -C spec_boost_v7 test_spec_horizon_host HOST_STUBS=1   (no CUDA toolkit required)
+// test_spec_horizon_host always tests the frozen default model (built without EXTRA_CXXFLAGS).
+// test_spec_horizon_selected_host is the same source built with EXTRA_CXXFLAGS and KIMI_HORIZON_TEST_SELECTED_MODEL=1:
+// it checks the cost model selected for the engine (startup bits, policies, ratio invariance) and runs the
+// default-width tests only when that model is the default one.
 // Offline decision table for another cost model (no tests run):
 //        ./test_spec_horizon_host --table STEP_MS ROW_MS [TURBO_STEP_MS TURBO_ROW_MS]
 #include "kimi_spec_boost_v7.h"
 #include "spec_horizon.hpp"
+
+#ifndef KIMI_HORIZON_TEST_SELECTED_MODEL
+#define KIMI_HORIZON_TEST_SELECTED_MODEL 0
+#endif
 
 #include <algorithm>
 #include <cmath>
@@ -603,11 +611,13 @@ constexpr uint64_t kHorizonGoldenFingerprint = 0x68f336560c09cf19ull;
 void test_horizon_cost_model() {
     std::printf("[TEST] Horizon: default cost model decision table and ratio invariance\n");
     using namespace kimi::spec_boost;
-    CHECK(spec_horizon_cost_tag() == 0u, "default build carries cost tag 0x%08x", spec_horizon_cost_tag());
+    CHECK(spec_horizon_cost_is_default(), "frozen default test built with a non-default cost model");
     CHECK(kHorizonGateScale == 1.0f, "default gate scale %.9g", double(kHorizonGateScale));
-    CHECK(spec_horizon_cost_fnv(84.4f, 5.4f, 75.3f, 4.05f) != spec_horizon_cost_fnv(94.6f, 7.0f, 75.3f, 4.05f) &&
-          spec_horizon_cost_fnv(94.6f, 7.0f, 69.4f, 3.3f) != spec_horizon_cost_fnv(94.6f, 7.0f, 75.3f, 4.05f),
-          "cost tag does not distinguish models");
+    const SpecHorizonCostBits bits = spec_horizon_cost_bits();
+    CHECK(bits.step_ms == 0x42bd3333u && bits.row_ms == 0x40e00000u && bits.turbo_step_ms == 0x4296999au &&
+              bits.turbo_row_ms == 0x4081999au,
+          "default startup cost bits 0x%08x 0x%08x 0x%08x 0x%08x", bits.step_ms, bits.row_ms, bits.turbo_step_ms,
+          bits.turbo_row_ms);
     const SpecHorizonPolicy def{};
     const SpecHorizonPolicy rebuilt = spec_horizon_policy_for_cost(94.6f, 7.0f);
     CHECK(rebuilt.exit_path_p == def.exit_path_p && rebuilt.deep_entry_p == def.deep_entry_p &&
@@ -622,6 +632,59 @@ void test_horizon_cost_model() {
         const uint64_t fk = horizon_fingerprint(cases, spec_horizon_policy_for_cost(94.6f * k, 7.0f * k),
                                                 spec_horizon_policy_for_cost(75.3f * k, 4.05f * k));
         CHECK(fk == fp, "costs x%.1f change the decision table", double(k));
+    }
+}
+
+uint32_t float_bits(float v) {
+    uint32_t b = 0u;
+    std::memcpy(&b, &v, sizeof(b));
+    return b;
+}
+
+// The cost model this binary was built with (the flag-stamped build passes EXTRA_CXXFLAGS, so it is the model the
+// engine objects use): the startup bits are exactly the selected constants, the default and --turbo policies run
+// those costs with gates scaled from them, and only the row / step ratio matters.
+void test_horizon_selected_model() {
+    using namespace kimi::spec_boost;
+    std::printf("[TEST] Horizon: selected cost model step %.9g / row %.9g, --turbo step %.9g / row %.9g (%s)\n",
+                double(kHorizonStepMs), double(kHorizonRowMs), double(kHorizonTurboStepMs),
+                double(kHorizonTurboRowMs), spec_horizon_cost_is_default() ? "default" : "variant");
+    const SpecHorizonCostBits bits = spec_horizon_cost_bits();
+    CHECK(bits.step_ms == float_bits(float(KIMI_HORIZON_STEP_MS)) && bits.row_ms == float_bits(float(KIMI_HORIZON_ROW_MS)) &&
+              bits.turbo_step_ms == float_bits(float(KIMI_HORIZON_TURBO_STEP_MS)) &&
+              bits.turbo_row_ms == float_bits(float(KIMI_HORIZON_TURBO_ROW_MS)),
+          "startup cost bits do not match the KIMI_HORIZON_* constants of this build");
+    const bool default_bits = bits.step_ms == float_bits(94.6f) && bits.row_ms == float_bits(7.0f) &&
+                              bits.turbo_step_ms == float_bits(75.3f) && bits.turbo_row_ms == float_bits(4.05f);
+    CHECK(default_bits == spec_horizon_cost_is_default(), "startup bits and the default-model test disagree");
+
+    const SpecHorizonPolicy def{};
+    const SpecHorizonPolicy want = spec_horizon_policy_for_cost(kHorizonStepMs, kHorizonRowMs);
+    CHECK(def.step_ms == kHorizonStepMs && def.row_ms == kHorizonRowMs, "default policy costs %.9g / %.9g",
+          double(def.step_ms), double(def.row_ms));
+    CHECK(def.exit_path_p == want.exit_path_p && def.deep_entry_p == want.deep_entry_p &&
+              def.deep_floor_p == want.deep_floor_p,
+          "default policy gates %.9g/%.9g/%.9g, expected %.9g/%.9g/%.9g", double(def.exit_path_p),
+          double(def.deep_entry_p), double(def.deep_floor_p), double(want.exit_path_p), double(want.deep_entry_p),
+          double(want.deep_floor_p));
+    const SpecHorizonPolicy edv = spec_horizon_turbo_edv_policy();
+    CHECK(edv.step_ms == kHorizonTurboStepMs && edv.row_ms == kHorizonTurboRowMs, "--turbo policy costs %.9g / %.9g",
+          double(edv.step_ms), double(edv.row_ms));
+
+    const auto cases = horizon_corpus();
+    const uint64_t fp = horizon_fingerprint(cases, def, edv);
+    for (float k : {0.5f, 2.0f}) {
+        const uint64_t fk = horizon_fingerprint(cases, spec_horizon_policy_for_cost(kHorizonStepMs * k, kHorizonRowMs * k),
+                                                spec_horizon_policy_for_cost(kHorizonTurboStepMs * k,
+                                                                             kHorizonTurboRowMs * k));
+        CHECK(fk == fp, "selected costs x%.1f change the decision table", double(k));
+    }
+    if (spec_horizon_cost_is_default()) {
+        CHECK(fp == kHorizonGoldenFingerprint, "default decision table fingerprint 0x%016llx, golden 0x%016llx",
+              (unsigned long long)fp, (unsigned long long)kHorizonGoldenFingerprint);
+    } else {
+        std::printf("   decision table fingerprint 0x%016llx (default model 0x%016llx)\n", (unsigned long long)fp,
+                    (unsigned long long)kHorizonGoldenFingerprint);
     }
 }
 
@@ -725,12 +788,20 @@ int main(int argc, char** argv) {
     test_sam_parent_boost_rescores_descendants();
     test_sam_bypass_mask();
     test_sam_path_attribution();
-    test_horizon_early_exit();
-    test_horizon_deep_extend();
-    test_horizon_caps();
-    test_horizon_legacy_equivalence();
-    test_horizon_turbo_edv();
-    test_horizon_cost_model();
+    test_horizon_selected_model();
+    // The remaining horizon tests encode the default model's widths. The frozen build always runs them (and fails on a
+    // non-default model); the flag-stamped build runs them only when the selected model is the default.
+    const bool default_model_tests =
+        !KIMI_HORIZON_TEST_SELECTED_MODEL || kimi::spec_boost::spec_horizon_cost_is_default();
+    if (!default_model_tests) std::printf("[SKIP] default-model horizon width tests (variant cost model)\n");
+    if (default_model_tests) {
+        test_horizon_early_exit();
+        test_horizon_deep_extend();
+        test_horizon_caps();
+        test_horizon_legacy_equivalence();
+        test_horizon_turbo_edv();
+        test_horizon_cost_model();
+    }
     if (g_fail) {
         std::printf("test_spec_horizon_host: %d check(s) FAILED\n", g_fail);
         return 1;

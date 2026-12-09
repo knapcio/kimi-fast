@@ -2329,7 +2329,7 @@ bool launch_moe_v7_verify_signs(
     if (layout == kimi::MoeLayout::Compact) {
         moe_v7_compact_sign_meta_kernel<<<1, 256, 0, stream>>>(
             moe_blobs, d_out_meta, check_in ? 1u : 0u, check_out ? 1u : 0u);
-        return cudaGetLastError() == cudaSuccess;
+        return cudaPeekAtLastError() == cudaSuccess;  // a launch error stays pending for the caller to report
     }
     moe_v7_init_sign_meta_kernel<<<1, 128, 0, stream>>>(
         d_out_meta, check_in ? 1u : 0u, check_out ? 1u : 0u);
@@ -2338,7 +2338,7 @@ bool launch_moe_v7_verify_signs(
         moe_v7_extract_verify_signs_kernel<<<sign_blocks, 256, 0, stream>>>(
             moe_blobs, d_out_meta, check_in ? 1u : 0u, check_out ? 1u : 0u);
     }
-    return cudaGetLastError() == cudaSuccess;
+    return cudaPeekAtLastError() == cudaSuccess;  // a launch error stays pending for the caller to report
 }
 
 uint32_t moe_prefill_v7_query_down_ob_step(uint32_t M, int* out_scatter_mode, int postwht_override) {

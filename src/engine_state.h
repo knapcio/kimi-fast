@@ -9,6 +9,7 @@
 #include "kimi_pack_bridge.h"
 #include "turbo_boot.h"
 #include "z2b_boot.h"
+#include "startup_digest.h"
 #include "kimi_turbo.cuh"
 #include "kimi_dspark_tree.h"
 #include "kimi_spec_boost_v7.h"
@@ -160,45 +161,9 @@ static constexpr bool kBatchSamDraft = kRawBatchSamDraft != 0 && kSamCommittedHi
 inline uint32_t dspark_fc_tp6_offset(uint32_t rank) { return (rank < 2u) ? rank * 1216u : 2432u + (rank - 2u) * 1184u; }
 inline uint32_t dspark_fc_tp6_count(uint32_t rank) { return (rank < 2u) ? 1216u : 1184u; }
 
-// Startup cross-rank handshake digest (prevents silent collective desync across 6 Sparks!)
-struct StartupDigest {
-    uint64_t magic;
-    uint32_t world_size;
-    uint32_t num_layers;
-    uint32_t tp6_sharded_moe_dense;
-    uint32_t dspark_loaded;  // Bits 0..2: loaded, confidence weight, confidence bias.
-    uint32_t max_context;
-    uint32_t spec_budget_B;
-    uint32_t spec_width_W;
-    uint32_t spec_depth_D;
-    uint32_t spec_beam_passes;
-    uint32_t dspark_nvfp4;
-    uint32_t dspark_dinkelbach;
-    uint32_t sam_enabled;
-    uint32_t sam_bypass;
-    uint32_t sam_ready;
-    uint32_t temp_bits;
-    uint32_t seed_lo;
-    uint32_t seed_hi;
-    uint32_t use_prefill_v7;
-    uint32_t sched_ready;
-    uint32_t max_concurrency;
-    uint32_t sharded_kv;
-    uint32_t kv_pool_tokens;
-    uint32_t debug_bcast_tree;
-    uint32_t opt_flags;
-    uint32_t pf_v7_chunk_m;
-    uint32_t kda_slab_slots;
-    uint32_t spec_dyn_m;
-    uint32_t spec_dyn_m4_bits;
-    uint32_t spec_dyn_m8_bits;
-    int32_t  decode_split_shared;
-    uint32_t batch_digest_interval;
-    uint32_t batch_spec_cfg;
-};
-static_assert(sizeof(StartupDigest) == 136u, "StartupDigest wire size must remain 136 bytes");
-static constexpr uint64_t KIMI_V8_DIGEST_MAGIC  = 0x4B494D4956383137ull;  // "KIMIV817" (wire handshake)
-static constexpr uint64_t KIMI_V8_NVME_FP_MAGIC = 0x4B494D4956383037ull;  // "KIMIV807" (persistent L2 cache compat)
+// Startup cross-rank handshake digest and NVMe fingerprint input: StartupDigest in startup_digest.h.
+static_assert(KIMI_NUM_LAYERS <= 32u * kStartupDigestLayerWords, "StartupDigest per-layer bitmaps are too small");
+
 // Captured decode graphs fork work onto the high-priority stream_side. With flags = 0 a graph runs every node at
 // the priority of its launch stream (stream_main) and ignores the per-node priorities recorded at capture.
 // Scheduling only; outputs are unchanged.

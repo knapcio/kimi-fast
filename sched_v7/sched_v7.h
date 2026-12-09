@@ -30,6 +30,14 @@ extern "C" {
 #define SCHED_INVALID_SLOT        0xFFFFFFFFu
 #define SCHED_INVALID_SEQ         0xFFFFFFFFu
 
+// Version of the scheduler's cross-rank decision policies. Every rank runs its own scheduler and must take the same
+// admission, eviction, KDA checkpoint reclaim and chunk-planning decisions for the same inputs (they decide prefix-hit
+// lengths, page placement and which collectives run), so the engine compares this value at startup and ranks with
+// different values refuse to start together. Bump it whenever any of those decisions changes for the same inputs,
+// even if the stored KV / KDA format is unchanged. 1: KDA reclaim spares branch checkpoints on its first pass.
+// 2: an admission that only lacks a KDA root detaches a cache-owned checkpoint instead of evicting KV leaves.
+#define SCHED_V7_DECISION_POLICY_VERSION 2u
+
 // KDA per-layer TP6 tensor sizes (matches kimi_fast.h & kernels_kda_mla.cu)
 #define SCHED_KDA_HEADS_TP6       KIMI_HEADS_TP6      // 16
 #define SCHED_KDA_HEAD_DIM        KIMI_HEAD_DIM       // 128

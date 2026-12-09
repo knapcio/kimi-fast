@@ -435,6 +435,7 @@ struct EngineInit {
     uint32_t spec_B = 12u, spec_W = 4u, spec_D = 7u;
     uint32_t cache_budget = 6u, cache_depth = 5u, cache_pool_tokens{};
     static constexpr uint32_t spec_passes = KIMI_SPEC_PASSES;
+    uint32_t lib_passes{}, lib_band_lo{}, lib_band_hi{};  // dspark_tree_build_config() of the linked drafter
     const char* nvme_dir_env{};
     bool nvme_dir_set{};
     kimi::StartupDigest local_d{};
@@ -595,7 +596,20 @@ struct EngineInit {
             if (raw_c < SCHED_PAGE_TOKENS) raw_c = SCHED_PAGE_TOKENS;
             eng->conc_pf_chunk = raw_c;
         }
-        return KIMI_FAST_OK;
+        return check_dspark_build_config();
+    }
+
+    // The drafter's pass count and pass-2 band are compiled into libdspark_tree (dspark_tree_builder.cpp); the engine
+    // passes its own pass count in DSparkDraftConfig. A library built with other flags than this object (a separate
+    // standalone build) would run a mixed configuration, so it is rejected; the digest advertises the library's values.
+    KimiFastStatus check_dspark_build_config() {
+        dspark_tree_build_config(&lib_passes, &lib_band_lo, &lib_band_hi);
+        if (lib_passes == spec_passes) return KIMI_FAST_OK;
+        std::fprintf(stderr, "[kimi_fast r%u] libdspark_tree was built with KIMI_SPEC_PASSES=%u (band [%u, %u]) but the "
+                     "engine with KIMI_SPEC_PASSES=%u; rebuild both with the same EXTRA_CXXFLAGS\n",
+                     cfg->rank, lib_passes, lib_band_lo, lib_band_hi, spec_passes);
+        delete eng;
+        return KIMI_FAST_ERR_INVALID_ARG;
     }
 
     KimiFastStatus load_weights_and_state() {
@@ -682,8 +696,7 @@ struct EngineInit {
             delete eng;
             return KIMI_FAST_ERR_OOM;
         }
-        init_moe_decode_wht();
-        return KIMI_FAST_OK;
+        return init_moe_decode_wht();
     }
 
     KimiFastStatus enable_turbo_weights() {
@@ -775,8 +788,10 @@ struct EngineInit {
     }
 
     // Decode MoE sign factoring (Pre-WHT FC1 / Post-WHT Down) on every layer whose expert scales pass the
-    // bitwise v7 sign verification. Failure of any kind leaves the affected layers on the baseline kernels.
-    void init_moe_decode_wht() {
+    // bitwise v7 sign verification; a layer that fails verification keeps the baseline kernels. A CUDA error while
+    // building the table (allocation, verification launch, copy) fails init: the other ranks would otherwise run
+    // factored arithmetic on layers where this one runs the baseline. The per-layer result enters the startup digest.
+    KimiFastStatus init_moe_decode_wht() {
         const uint8_t* blobs[KIMI_NUM_LAYERS] = {};
         kimi::MoeLayout layouts[KIMI_NUM_LAYERS] = {};
         const uint32_t nl = std::min<uint32_t>(eng->num_layers, KIMI_NUM_LAYERS);
@@ -789,14 +804,17 @@ struct EngineInit {
         }
         kimi::MoeDecodeWhtTable& t = eng->moe_dec_wht;
         if (!t.build(blobs, nl, eng->opt_moe_prewht_fc1, eng->opt_moe_postwht_4pass, eng->stream_main, layouts)) {
-            cudaGetLastError();
-            std::fprintf(stderr, "[kimi_fast] decode MoE sign factoring disabled (CUDA error during verification)\n");
-            return;
+            const cudaError_t err = t.error;
+            std::fprintf(stderr, "[kimi_fast r%u] decode MoE sign factoring table build failed (%s); aborting init\n",
+                         cfg->rank, cudaGetErrorString(err));
+            delete eng;
+            return (err == cudaErrorMemoryAllocation) ? KIMI_FAST_ERR_OOM : KIMI_FAST_ERR_CUDA;
         }
         if (t.n_moe > 0u) {
             std::fprintf(stderr, "[kimi_fast] decode MoE sign factoring: Pre-WHT FC1 %u/%u, Post-WHT Down %u/%u layers, %.2f MiB\n",
                          t.n_in_ok, t.n_moe, t.n_out_ok, t.n_moe, double(t.bytes) / 1048576.0);
         }
+        return KIMI_FAST_OK;
     }
 
     KimiFastStatus init_communication() {
@@ -1034,7 +1052,7 @@ struct EngineInit {
             const float dspark_2pass_c0 = 0.45f;
             uint32_t dspark_2pass_c0_bits = 0u;
             std::memcpy(&dspark_2pass_c0_bits, &dspark_2pass_c0, sizeof(uint32_t));
-            local_d.magic                 = kimi::KIMI_V8_DIGEST_MAGIC;  // "KIMIV817"
+            local_d.magic                 = kimi::KIMI_V8_DIGEST_MAGIC;  // "KIMIV818"
             local_d.world_size            = cfg->world_size;
             local_d.num_layers            = eng->num_layers;
             local_d.tp6_sharded_moe_dense = eng->tp6_sharded_moe_dense ? 1u : 0u;
@@ -1044,13 +1062,9 @@ struct EngineInit {
             local_d.spec_budget_B         = spec_B;
             local_d.spec_width_W          = spec_W;
             local_d.spec_depth_D          = spec_D;
-#if KIMI_SPEC_PASS2_BANDED
-            // Pass-2 root band (dspark_passes.h): permille bounds in bits 8..17 and 18..27.
-            local_d.spec_beam_passes      = spec_passes | (uint32_t(KIMI_SPEC_PASS2_BAND_LO) << 8u) |
-                                            (uint32_t(KIMI_SPEC_PASS2_BAND_HI) << 18u);
-#else
-            local_d.spec_beam_passes      = spec_passes;
-#endif
+            // Draft pass count and pass-2 root band as compiled into the linked drafter (dspark_tree_build_config),
+            // every legal combination distinct.
+            local_d.spec_beam_passes      = kimi::startup_digest_spec_passes(lib_passes, lib_band_lo, lib_band_hi);
             local_d.dspark_nvfp4          = dspark_2pass_c0_bits;
             local_d.dspark_dinkelbach     = 0u;
             local_d.sam_enabled           = eng->sam_enabled ? 1u : 0u;
@@ -1150,51 +1164,87 @@ struct EngineInit {
                                             (kimi::kSamCommittedHistory ? (1u << 31u) : 0u);
             std::memcpy(&local_d.spec_dyn_m4_bits, &eng->spec_dyn_m4_conf, sizeof(uint32_t));
             std::memcpy(&local_d.spec_dyn_m8_bits, &eng->spec_dyn_m8_conf, sizeof(uint32_t));
-            // Compile-time horizon cost model (KIMI_HORIZON_*): ranks must pick the same verify widths. The tag is 0
-            // for the default model; like the other horizon knobs it is masked from the NVMe fingerprint.
-            constexpr uint32_t horizon_cost_tag = kimi::spec_boost::spec_horizon_cost_tag();
-            local_d.spec_dyn_m8_bits ^= horizon_cost_tag;
             local_d.decode_split_shared   = eng->opt_decode_split_shared;
             local_d.batch_digest_interval = eng->batch_digest_interval;
             local_d.batch_spec_cfg        = (eng->batch_spec_max_bseq & 0xFFu) |
                                             ((eng->batch_spec_max_rows & 0xFFu) << 8u) |
                                             ((eng->batch_spec_window & 0xFFFFu) << 16u);
         }
-        if (eng->has_ctrl) {
-            if (cfg->rank == 0u) {
-                if (kimi_comm_v5_bcast_ctrl(eng->comm, &local_d, sizeof(local_d)) == 0 ||
-                    kimi_comm_v5_ctrl_ack(eng->comm, 0u) == 0) {
-                    std::fprintf(stderr, "[kimi_fast r0] Startup config digest rejected by follower rank!\n");
-                    delete eng;
-                    return KIMI_FAST_ERR_INVALID_ARG;
-                }
-            } else {
-                kimi::StartupDigest r0_d{};
-                bool ok = (kimi_comm_v5_recv_ctrl(eng->comm, &r0_d, sizeof(r0_d)) != 0 &&
-                           std::memcmp(&r0_d, &local_d, sizeof(local_d)) == 0);
-                kimi_comm_v5_ctrl_ack(eng->comm, ok ? 0u : 1u);
-                if (!ok) {
-                    std::fprintf(stderr, "[kimi_fast r%u] Startup config digest MISMATCH vs rank 0! "
-                                 "(local dspark=%u c0=0x%x sam=%u/%u/%u temp=0x%x seed=%llu pv7=0x%x sr=0x%x shkv=0x%x B=%u W=%u D=%u p=%u dynm=0x%x layers=%u ctx=%u opt=0x%x dbg=0x%x pfm=%u kda=%u dss=%d "
-                                 "vs r0 dspark=%u c0=0x%x sam=%u/%u/%u temp=0x%x seed=%llu pv7=0x%x sr=0x%x shkv=0x%x B=%u W=%u D=%u p=%u dynm=0x%x layers=%u ctx=%u opt=0x%x dbg=0x%x pfm=%u kda=%u dss=%d)\n",
-                                 cfg->rank, local_d.dspark_loaded, local_d.dspark_nvfp4,
-                                 local_d.sam_enabled, local_d.sam_bypass, local_d.sam_ready,
-                                 local_d.temp_bits, (unsigned long long)eng->sampling_seed, local_d.use_prefill_v7, local_d.sched_ready, local_d.sharded_kv,
-                                 local_d.spec_budget_B, local_d.spec_width_W, local_d.spec_depth_D,
-                                 local_d.spec_beam_passes, local_d.spec_dyn_m, local_d.num_layers, local_d.max_context,
-                                 local_d.opt_flags, local_d.debug_bcast_tree, local_d.pf_v7_chunk_m, local_d.kda_slab_slots, local_d.decode_split_shared,
-                                 r0_d.dspark_loaded, r0_d.dspark_nvfp4,
-                                 r0_d.sam_enabled, r0_d.sam_bypass, r0_d.sam_ready,
-                                 r0_d.temp_bits,
-                                 (unsigned long long)((uint64_t(r0_d.seed_hi) << 32) | uint64_t(r0_d.seed_lo)),
-                                 r0_d.use_prefill_v7, r0_d.sched_ready, r0_d.sharded_kv,
-                                 r0_d.spec_budget_B, r0_d.spec_width_W, r0_d.spec_depth_D,
-                                 r0_d.spec_beam_passes, r0_d.spec_dyn_m, r0_d.num_layers, r0_d.max_context,
-                                 r0_d.opt_flags, r0_d.debug_bcast_tree, r0_d.pf_v7_chunk_m, r0_d.kda_slab_slots, r0_d.decode_split_shared);
-                    delete eng;
-                    return KIMI_FAST_ERR_INVALID_ARG;
-                }
+        fill_digest_extension();
+        return exchange_startup_digest();
+    }
+
+    // Startup-only fields after the KIMIV807 layout (startup_digest.h); none of them enters the NVMe fingerprint.
+    void fill_digest_extension() {
+        // Compile-time horizon cost model (KIMI_HORIZON_*): ranks must pick the same verify widths. spec_horizon.hpp is
+        // header-only and this translation unit is the only one in the library that instantiates it
+        // (choose_verify_budget), so the advertised constants are the ones the decision uses.
+        const kimi::spec_boost::SpecHorizonCostBits hb = kimi::spec_boost::spec_horizon_cost_bits();
+        local_d.horizon_step_ms_bits       = hb.step_ms;
+        local_d.horizon_row_ms_bits        = hb.row_ms;
+        local_d.horizon_turbo_step_ms_bits = hb.turbo_step_ms;
+        local_d.horizon_turbo_row_ms_bits  = hb.turbo_row_ms;
+        local_d.sched_policy_version       = SCHED_V7_DECISION_POLICY_VERSION;
+        // Request validation and copy limits use the logical limit; the page table bounds every sequence.
+        local_d.max_context_tokens         = eng->max_context_tokens;
+        local_d.max_seq_pages              = eng->max_seq_pages;
+        // Configured switches whose effective state is compared elsewhere: enable_dspark gates C=1 drafting and the
+        // wide-copy dispatch (copy_rows) even on ranks without a loaded drafter.
+        local_d.config_flags = (cfg->enable_dspark != 0u) ? kimi::kStartupConfigEnableDspark : 0u;
+        const kimi::MoeDecodeWhtTable& wht = eng->moe_dec_wht;
+        const uint32_t nl = std::min<uint32_t>(eng->num_layers, KIMI_NUM_LAYERS);
+        for (uint32_t l = 0u; l < nl; l++) {
+            const kimi::MoeDecodeWht* w = wht.get(l);
+            if (!w) continue;
+            if (w->sign_in_mask) local_d.moe_wht_in_layers[l >> 5u] |= 1u << (l & 31u);
+            if (w->sign_out_mask) local_d.moe_wht_out_layers[l >> 5u] |= 1u << (l & 31u);
+        }
+        fill_digest_dspark_prior();
+    }
+
+    // Margin-IRLS warm prior as compiled into the linked estimator (dspark_margin_irls.cpp reports the values it seeds
+    // every estimator with, so a separately built library cannot advertise one prior and run another).
+    void fill_digest_dspark_prior() {
+        DSparkEstimatorBuildPrior prior{};
+        dspark_acceptance_estimator_build_prior(&prior);
+        static_assert(DSPARK_IRLS_NUM_BINS == kimi::kStartupDigestPriorBins, "one digest word per warm-prior intercept");
+        local_d.dspark_warm_margin_slope_bits = kimi::startup_digest_float_bits(prior.margin_slope);
+        for (uint32_t k = 0u; k < DSPARK_IRLS_NUM_BINS; k++) {
+            local_d.dspark_warm_margin_intercept_bits[k] = kimi::startup_digest_float_bits(prior.margin_intercepts[k]);
+        }
+        local_d.dspark_irls_refit_interval      = prior.refit_interval;
+        local_d.dspark_irls_warm_counts_bits    = kimi::startup_digest_float_bits(prior.warm_counts);
+        local_d.dspark_irls_warm_curvature_bits = kimi::startup_digest_float_bits(prior.warm_curvature);
+        local_d.reserved_zero                   = 0u;
+    }
+
+    KimiFastStatus exchange_startup_digest() {
+        if (!eng->has_ctrl) return KIMI_FAST_OK;
+        if (cfg->rank == 0u) {
+            if (kimi_comm_v5_bcast_ctrl(eng->comm, &local_d, sizeof(local_d)) == 0 ||
+                kimi_comm_v5_ctrl_ack(eng->comm, 0u) == 0) {
+                std::fprintf(stderr, "[kimi_fast r0] Startup config digest rejected by follower rank! "
+                             "(the rejecting rank logs the differing fields)\n");
+                delete eng;
+                return KIMI_FAST_ERR_INVALID_ARG;
             }
+            return KIMI_FAST_OK;
+        }
+        kimi::StartupDigest r0_d{};
+        const bool received = kimi_comm_v5_recv_ctrl(eng->comm, &r0_d, sizeof(r0_d)) != 0;
+        const bool ok = received && std::memcmp(&r0_d, &local_d, sizeof(local_d)) == 0;
+        kimi_comm_v5_ctrl_ack(eng->comm, ok ? 0u : 1u);
+        if (!ok) {
+            if (!received) {
+                std::fprintf(stderr, "[kimi_fast r%u] Startup config digest not received from rank 0\n", cfg->rank);
+            } else {
+                char prefix[32];
+                std::snprintf(prefix, sizeof(prefix), "[kimi_fast r%u]", cfg->rank);
+                std::fprintf(stderr, "%s Startup config digest MISMATCH vs rank 0, differing fields:\n", prefix);
+                kimi::startup_digest_print_diff(stderr, prefix, local_d, r0_d);
+            }
+            delete eng;
+            return KIMI_FAST_ERR_INVALID_ARG;
         }
         return KIMI_FAST_OK;
     }
@@ -1262,39 +1312,17 @@ struct EngineInit {
     KimiFastStatus open_nvme_cache() {
         // 4b. Opt-in L2 NVMe Prefix-Tree Block Cache (zero dirs created and zero overhead unless env var is set)
         if (nvme_dir_set && eng->sched != nullptr) {
-            // Mask off 0-ULP scheduling-only knobs (concurrent-prefill + Wave D HGRP16 / WAIT_1CTA /
-            // S1_OVERLAP / 2STAGE_MIN_KV + Wave E1-A/B MOE_RS_OVERLAP / MOE_DOWN_OB_STEP / SH_W_BATCH4 +
-            // Wave F bit 11 BOOT_REPACK_V7 + sched_ready bits 17..18 shared direct-row owner / DSA owner merge
-            // + bits 19..20 replicated shared K2 / router schedule + bit 21 MoE Down RS pass plan) and keep persistent
-            // cache magic at KIMIV807 so upgrades & 0-ULP toggles preserve on-disk L2 NVMe cache. Retain bit 28 (absorbed sparse MLA),
-            // sharded_kv bits 18..28 (SH_TMP_MLA_CAP), and sched_ready bits 12..14 (KDA inter48,
-            // MoE pre-WHT FC1 and post-WHT Down) because they can alter arithmetic/state. sched_ready bit 24
-            // (draft-only W6A8 DSpark layers) is masked: the draft format never changes the KV cache. Bit 25
-            // (--turbo EDV without draft-row gate renormalization) is kept: it changes committed draft rows. Bit 26
-            // (--turbo EDV-aware verify horizon) is masked like the other horizon knobs (spec_dyn_m): it only
-            // changes how many rows are verified, and a request that commits an EDV-filtered draft row never
-            // publishes. Bit 27 (--turbo BF16-wire c_ms) is kept: it changes every MoE layer's output.
-            // Full unmasked local_d is checked across ranks under KIMI_V8_DIGEST_MAGIC ("KIMIV817").
-            kimi::StartupDigest fp_d = local_d;
-            fp_d.magic          = kimi::KIMI_V8_NVME_FP_MAGIC;
-            fp_d.use_prefill_v7 &= ~((1u << 26u) | (1u << 27u) | (1u << 29u) | (1u << 30u) | (1u << 31u));
-            // Preserve the H-2 fingerprint for the same environment overrides.
-            fp_d.dspark_loaded &= 1u;
-            fp_d.kv_pool_tokens = cache_pool_tokens;
-            fp_d.spec_budget_B = cache_budget;
-            fp_d.spec_depth_D = cache_depth;
-            fp_d.spec_dyn_m8_bits = 0x3f800000u;
-            fp_d.batch_spec_cfg = (fp_d.batch_spec_cfg & ~0xFFFFu) | (KIMI_MAX_DECODE_M << 8u) | 6u;
-            fp_d.spec_dyn_m     &= 1u;
-            fp_d.opt_flags      &= ~(1u << 10u);
-            fp_d.sharded_kv     &= (1u | (0x7FFu << 18u));
-            fp_d.sched_ready    &= (1u | (0xFFu << 3u) | (1u << 12u) | (1u << 13u) | (1u << 14u) | (1u << 15u) |
-                                    (3u << 22u) | (1u << 25u) | (1u << 27u));
-            if (eng->opt_kda_slots == 0u &&
-                eng->num_layers >= 64u && eng->sched != nullptr) {
-                fp_d.kda_slab_slots = std::max<uint32_t>(eng->max_concurrency + 6u, 22u);
-            }
-            uint64_t fp = uint64_t(nvme_cache_crc32c(&fp_d, sizeof(fp_d), 0x517CC1B7u)) << 32;
+            // Canonical KIMIV807 fingerprint input (masks and their rationale: startup_digest_fingerprint_input).
+            // Full unmasked local_d is checked across ranks under KIMI_V8_DIGEST_MAGIC ("KIMIV818").
+            kimi::StartupDigestCacheKey key{};
+            key.kv_pool_tokens = cache_pool_tokens;
+            key.spec_budget_B  = cache_budget;
+            key.spec_depth_D   = cache_depth;
+            key.max_decode_m   = KIMI_MAX_DECODE_M;
+            key.kda_slab_slots = (eng->opt_kda_slots == 0u && eng->num_layers >= 64u && eng->sched != nullptr)
+                                     ? std::max<uint32_t>(eng->max_concurrency + 6u, 22u) : 0u;
+            const kimi::StartupDigest fp_d = kimi::startup_digest_fingerprint_input(local_d, key);
+            uint64_t fp = uint64_t(nvme_cache_crc32c(&fp_d, kimi::kStartupDigestFingerprintBytes, 0x517CC1B7u)) << 32;
             fp ^= uint64_t(nvme_cache_crc32c(
                 cfg->pack_path, std::strlen(cfg->pack_path),
                 cfg->rank ^ (eng->sharded_kv ? 0x9E37u : 0u)));

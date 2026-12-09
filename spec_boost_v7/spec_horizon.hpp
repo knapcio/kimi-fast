@@ -29,11 +29,12 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <cstring>
 
 // Compile-time cost model for A/B builds, e.g. make EXTRA_CXXFLAGS="-DKIMI_HORIZON_STEP_MS=84.6
 // -DKIMI_HORIZON_ROW_MS=5.39". STEP_MS is the step cost at default_rows (6) launched rows, not the zero-row intercept.
 // The TURBO pair is the --turbo Foveated-EDV profile. Builds with different values refuse to boot together
-// (StartupDigest spec_dyn_m8_bits carries spec_horizon_cost_tag()).
+// (StartupDigest horizon_*_bits carry the exact bit patterns of all four, see spec_horizon_cost_bits()).
 #ifndef KIMI_HORIZON_STEP_MS
 #define KIMI_HORIZON_STEP_MS 94.6f
 #endif
@@ -71,26 +72,24 @@ static_assert(spec_horizon_cost_sane(kHorizonTurboStepMs, kHorizonTurboRowMs),
               "KIMI_HORIZON_TURBO_STEP_MS / KIMI_HORIZON_TURBO_ROW_MS out of range (20..500 ms, 0.5..50 ms, "
               "step > 5 * row)");
 
-// Exact for every float in [0.5, 1024): such a value is an integer multiple of 2^-24.
-constexpr uint64_t spec_horizon_cost_fixed(float ms) { return uint64_t(double(ms) * 16777216.0); }
-
-constexpr uint32_t spec_horizon_cost_fnv(float a, float b, float c, float d) {
-    const uint64_t v[4] = {spec_horizon_cost_fixed(a), spec_horizon_cost_fixed(b), spec_horizon_cost_fixed(c),
-                           spec_horizon_cost_fixed(d)};
-    uint32_t h = 2166136261u;
-    for (uint64_t x : v) {
-        for (uint32_t i = 0u; i < 8u; i++) {
-            h ^= uint32_t((x >> (8u * i)) & 0xFFu);
-            h *= 16777619u;
-        }
-    }
-    return h;
+// The four cost constants as compared at startup: exact IEEE-754 bit patterns, so two builds agree only when they
+// use the same model (ordinary step, ordinary row, --turbo step, --turbo row).
+struct SpecHorizonCostBits {
+    uint32_t step_ms, row_ms, turbo_step_ms, turbo_row_ms;
+};
+inline SpecHorizonCostBits spec_horizon_cost_bits() {
+    SpecHorizonCostBits b{};
+    std::memcpy(&b.step_ms, &kHorizonStepMs, sizeof(uint32_t));
+    std::memcpy(&b.row_ms, &kHorizonRowMs, sizeof(uint32_t));
+    std::memcpy(&b.turbo_step_ms, &kHorizonTurboStepMs, sizeof(uint32_t));
+    std::memcpy(&b.turbo_row_ms, &kHorizonTurboRowMs, sizeof(uint32_t));
+    return b;
 }
 
-// 0 for the default cost model, a value-derived tag otherwise.
-constexpr uint32_t spec_horizon_cost_tag() {
-    return spec_horizon_cost_fnv(kHorizonStepMs, kHorizonRowMs, kHorizonTurboStepMs, kHorizonTurboRowMs) ^
-           spec_horizon_cost_fnv(94.6f, 7.0f, 75.3f, 4.05f);
+// True when the build uses the frozen v1.4 default model (94.6 / 7.0, --turbo 75.3 / 4.05).
+constexpr bool spec_horizon_cost_is_default() {
+    return kHorizonStepMs == 94.6f && kHorizonRowMs == 7.0f && kHorizonTurboStepMs == 75.3f &&
+           kHorizonTurboRowMs == 4.05f;
 }
 
 struct SpecHorizonPolicy {
