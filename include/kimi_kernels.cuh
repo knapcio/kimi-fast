@@ -551,6 +551,11 @@ inline bool moe_dec_prewht_on(const MoeDecodeWht* w) {
 // Build grouped expert dispatch table on GPU from router outputs (M <= 16).
 // When moe_dec_prewht_on(wht), extra CTAs also write wht->x_wht = WHT128(x_latent * signs.in) for the
 // launched rows (same kernel launch, no extra graph node).
+// Opt-in --turbo Foveated-EDV (edv_path_prob != nullptr, edv_max_u > 0, d_state != nullptr, launch bound >= 2
+// rows): when d_state is a tree-mode verify (flags bit1) with >= 2 active rows and edv_path_prob[0] == 1.0f,
+// the dispatch first caps the layer's unique experts at edv_max_u (row 0 and each draft row's top-1 always kept,
+// the rest by expected draft value) and REWRITES topk_ids / topk_gates in place: dropped draft-row picks become
+// id 0xFFFFFFFF / gate 0 and kept draft-row gates are renormalized. Row 0 stays bit-identical to full top-16.
 void launch_moe_group_dispatch(
     const uint32_t* topk_ids,        // [M, 16]
     const float* topk_gates,         // [M, 16]
@@ -560,7 +565,9 @@ void launch_moe_group_dispatch(
     uint32_t explicit_m,
     cudaStream_t stream,
     const MoeDecodeWht* wht = nullptr,
-    const __nv_bfloat16* x_latent = nullptr);  // [M, 3584], required when moe_dec_prewht_on(wht)
+    const __nv_bfloat16* x_latent = nullptr,   // [M, 3584], required when moe_dec_prewht_on(wht)
+    const float* edv_path_prob = nullptr,      // opt-in --turbo Foveated-EDV: device [16] path_prob
+    uint32_t edv_max_u = 0u);                  // ... unique-expert cap; 0 / nullptr = default dispatch
 
 // Extract the MoeDecodeWht magnitude record of all 896 experts of one layer (block b0 of gate_su,
 // up_su and down_sv). Meaningful only for the sides whose sign verification passed.

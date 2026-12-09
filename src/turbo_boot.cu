@@ -17,9 +17,19 @@
 static_assert(KIMI_TURBO_PROFILE >= 0 && KIMI_TURBO_PROFILE <= 2,
               "KIMI_TURBO_PROFILE must be 0 (W4), 1 (W6) or 2 (HYBRID W4 qkvg + W6)");
 
+// Compile-time --turbo Foveated-EDV MoE unique-expert cap: make EXTRA_CXXFLAGS=-DKIMI_TURBO_EDV_MAX_U=<0..255>
+// (0 disables the filter).
+#ifndef KIMI_TURBO_EDV_MAX_U
+#define KIMI_TURBO_EDV_MAX_U 32
+#endif
+static_assert(KIMI_TURBO_EDV_MAX_U >= 0 && KIMI_TURBO_EDV_MAX_U <= 255,
+              "KIMI_TURBO_EDV_MAX_U must be 0 (off) .. 255 unique experts per MoE layer");
+
 namespace kimi {
 
 uint32_t turbo_profile() { return uint32_t(KIMI_TURBO_PROFILE); }
+
+uint32_t turbo_edv_max_u() { return uint32_t(KIMI_TURBO_EDV_MAX_U); }
 
 const char* turbo_profile_name(uint32_t profile) {
     return profile == kTurboProfileW4 ? "W4" : profile == kTurboProfileW6 ? "W6" : "HYBRID";

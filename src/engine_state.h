@@ -741,6 +741,13 @@ struct KimiEngine {
     KimiStepState  last_host_state{};
     KimiStepState* d_state = nullptr;
     KimiStepState* h_pinned_state = nullptr;
+    // Opt-in --turbo Foveated-EDV MoE (null / 0 without --turbo or with KIMI_TURBO_EDV_MAX_U=0): device [16]
+    // draft-row path_prob read by the MoE dispatch. [0] == 1.0f arms the filter for the uploaded tree verify,
+    // 0 disarms it; written only together with the step state (same pinned-buffer generation).
+    float*         d_edv_path_prob = nullptr;
+    float*         h_pinned_edv_path_prob = nullptr;
+    uint32_t       edv_max_u = 0u;
+    bool           edv_armed = false;
     uint32_t*      d_out_tokens = nullptr;
     uint32_t*      h_pinned_tokens = nullptr;
     uint32_t*      h_pinned_depths = nullptr;
@@ -834,7 +841,10 @@ struct KimiEngine {
         return true;
     }
 
-    bool upload_step_state_on(const KimiStepState& s, cudaStream_t st) {
+    // edv_path_prob (--turbo Foveated-EDV only): the C=1 speculative tree's per-node path_prob arms the MoE filter
+    // for this state; nullptr disarms it unless edv_keep (commit uploads, which run no forward pass).
+    bool upload_step_state_on(const KimiStepState& s, cudaStream_t st, const float* edv_path_prob = nullptr,
+                              bool edv_keep = false) {
         if (!wait_h2d_pinned()) return false;
         last_host_state = s;
         std::memcpy(h_pinned_state, &s, sizeof(KimiStepState));
@@ -842,11 +852,23 @@ struct KimiEngine {
                             cudaMemcpyHostToDevice, st) != cudaSuccess) {
             return false;
         }
+        if (d_edv_path_prob != nullptr && (edv_path_prob != nullptr || (edv_armed && !edv_keep))) {
+            const uint32_t rows = std::min<uint32_t>(s.active_rows, KIMI_MAX_DECODE_M);
+            for (uint32_t i = 0u; i < KIMI_MAX_DECODE_M; i++) {
+                h_pinned_edv_path_prob[i] = (edv_path_prob != nullptr && i < rows) ? edv_path_prob[i] : 0.0f;
+            }
+            if (edv_path_prob != nullptr) h_pinned_edv_path_prob[0] = 1.0f;
+            if (cudaMemcpyAsync(d_edv_path_prob, h_pinned_edv_path_prob, KIMI_MAX_DECODE_M * sizeof(float),
+                                cudaMemcpyHostToDevice, st) != cudaSuccess) {
+                return false;
+            }
+            edv_armed = (edv_path_prob != nullptr);
+        }
         return mark_h2d_pinned(st);
     }
 
-    bool upload_step_state(const KimiStepState& s) {
-        return upload_step_state_on(s, stream_main);
+    bool upload_step_state(const KimiStepState& s, const float* edv_path_prob = nullptr) {
+        return upload_step_state_on(s, stream_main, edv_path_prob);
     }
 
     // Called on every C=1 session start / prefix switch.

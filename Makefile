@@ -148,6 +148,11 @@ build/test_v5_prefill: bench/test_v5_prefill.cu $(LIB_OBJS) $(ALL_LIBS) | build
 build/test_decode_moe_wht: bench/test_decode_moe_wht.cu src/kernels_moe_trellis.o src/moe_decode_wht.o $(PREFILL_V7_LIB) | build
 	$(NVCC) $(NVCCFLAGS) bench/test_decode_moe_wht.cu src/kernels_moe_trellis.o src/moe_decode_wht.o $(PREFILL_V7_LIB) $(LDFLAGS) -o $@
 
+# Opt-in --turbo Foveated-EDV MoE filter: host-reference exactness, row 0 0-ULP, disarm parity; with a pack argument
+# (build/test_edv_moe rankR.kimi) also draft-row quality and cold-L2 MoE latency for U_keep 24..36 on real layers.
+build/test_edv_moe: bench/test_edv_moe.cu src/kernels_moe_trellis.o src/moe_decode_wht.o $(PREFILL_V7_LIB) | build
+	$(NVCC) $(NVCCFLAGS) bench/test_edv_moe.cu src/kernels_moe_trellis.o src/moe_decode_wht.o $(PREFILL_V7_LIB) $(LDFLAGS) -o $@
+
 build/test_v8_batch: bench/test_v8_batch.cu $(LIB_OBJS) $(ALL_LIBS) | build
 	$(NVCC) $(NVCCFLAGS) bench/test_v8_batch.cu $(LIB_OBJS) $(ALL_LIBS) $(LDFLAGS) -o $@
 
@@ -230,6 +235,7 @@ test-unit-build: build/test_gumbel_golden build/test_kda_ares_parity build/test_
 ifneq ($(KIMI_PREFILL_V7),0)
 	$(MAKE) -C prefill_v7 CUDA_HOME="$(CUDA_HOME)" NVCC="$(NVCC)" build/test_prefill_v7
 	$(MAKE) build/test_decode_moe_wht
+	$(MAKE) build/test_edv_moe
 endif
 
 test-unit: test-unit-build
@@ -279,6 +285,7 @@ test-unit: test-unit-build
 	fi; \
 	if [ "$(KIMI_PREFILL_V7)" != "0" ]; then \
 		run_step "build/test_decode_moe_wht" ./build/test_decode_moe_wht; \
+		run_step "build/test_edv_moe" ./build/test_edv_moe; \
 		if [ -f "$(MODEL_DIR)/dense/exlr8-dense-001.safetensors" ]; then \
 			run_step "prefill_v7/build/test_prefill_v7" ./prefill_v7/build/test_prefill_v7 "$(MODEL_DIR)"; \
 		else \
