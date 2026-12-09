@@ -987,9 +987,14 @@ struct EngineInit {
                 }
                 // Additional draft memory since KIMIV807, including the larger batched workspace.
                 const uint64_t draft_growth = draft_head_bytes + (est_batch_spec ? (1ull << 20) : 0ull);
+                // KIMI_REMOTE_KV_CACHE: the C=1 KV cache pool and state live in the batch arena of a sharded mesh
+                // (BatchExecArena::rkv_wanted).
+                const uint64_t est_rkv     = (kimi::rkv::kEnabled && sc.world_size > 1u)
+                    ? kimi::rkv::ArenaView::arena_bytes(uint32_t(eng->ctx_pools.size())) : 0ull;
                 const uint64_t est_batch   = ((eng->sharded_kv || eng->max_concurrency > 1u) ? (280ull << 20) : (150ull << 20)) +
                                              (128ull << 20) +
-                                             est_dsa_scr + est_batch_spec + sc.num_kda_layers * eng->wide_kda_extra_per_layer;
+                                             est_dsa_scr + est_batch_spec + sc.num_kda_layers * eng->wide_kda_extra_per_layer +
+                                             est_rkv;
                 const uint64_t est_sched   = plan.mla_kv_slab_bytes + plan.dsa_kv_slab_bytes +
                                              plan.kda_slab_bytes + plan.arena_and_tables_bytes +
                                              uint64_t(plan.gpu_kv_pages_allocated) * plan.local_bounds_page_bytes;
@@ -1023,12 +1028,10 @@ struct EngineInit {
                         return KIMI_FAST_ERR_OOM;
                     }
                     // Reproduce H-2 admission for the disk key, including TP page rounding.
-                    // The live pool and startup agreement still use the full draft reservation.
-                    if (est_total - draft_growth > NODE_RAM_CEILING) {
-                        const auto cache_pages = uint32_t((NODE_RAM_CEILING - (base_fixed - draft_growth)) /
-                                                          per_local_page) * sc.world_size;
-                        cache_pool_tokens = cache_pages * SCHED_PAGE_TOKENS;
-                    }
+                    // The live pool and startup agreement still use the full draft (and KV cache) reservation.
+                    cache_pool_tokens = kimi::startup_digest_cache_pool_tokens(
+                        cache_pool_tokens, NODE_RAM_CEILING, est_total, base_fixed, draft_growth, est_rkv,
+                        per_local_page, sc.world_size, SCHED_PAGE_TOKENS);
                     sc.kv_phys_pages    = max_fit_pages;
                     eng->kv_pool_tokens = max_fit_pages * SCHED_PAGE_TOKENS;
                     if (eng->max_context_tokens > eng->kv_pool_tokens) {
@@ -1201,6 +1204,10 @@ struct EngineInit {
         // Configured switches whose effective state is compared elsewhere: enable_dspark gates C=1 drafting and the
         // wide-copy dispatch (copy_rows) even on ranks without a loaded drafter.
         local_d.config_flags = (cfg->enable_dspark != 0u) ? kimi::kStartupConfigEnableDspark : 0u;
+        // Build switches that change the C=1 sharded pass's KV gather payloads (remote_kv_cache.h).
+        if (kimi::rkv::kEnabled) local_d.config_flags |= kimi::kStartupConfigRemoteKvCache;
+        if (kimi::rkv::kCheck) local_d.config_flags |= kimi::kStartupConfigRemoteKvCacheCheck;
+        if (kimi::rkv::kCheckCorrupt) local_d.config_flags |= kimi::kStartupConfigRemoteKvCacheCorrupt;
         const kimi::MoeDecodeWhtTable& wht = eng->moe_dec_wht;
         const uint32_t nl = std::min<uint32_t>(eng->num_layers, KIMI_NUM_LAYERS);
         for (uint32_t l = 0u; l < nl; l++) {
@@ -4169,13 +4176,32 @@ struct C1DecodeStep {
 // at most the C=1 mirror now holds this sequence's committed state, identically everywhere) and stays active. It may
 // be stepped again later, which repeats the reservation (it succeeds once pages or KDA slots are free), or released.
 // When the sequence has reached its context capacity the rejection repeats forever: release it.
+#if KIMI_REMOTE_KV_CACHE
+// A C=1 decode step that failed after its sharded pass was launched may have failed on this rank only: stop the mesh
+// (as fail_c1_post_verify does) so that no later step runs with KV cache tickets that differ between ranks.
+static void c1_rkv_stop_mesh(void* ctx) {
+    auto* eng = static_cast<kimi::KimiEngine*>(ctx);
+    if (eng->has_ctrl && eng->comm) kimi_comm_v5_inject_error(eng->comm, COMM_V5_ERR_STOPPED);
+}
+#endif
+
 int32_t exec_batch_c1_fast_decode(kimi::KimiEngine* eng, uint32_t sid, KimiBatchSeqResult* out_res) {
     C1DecodeStep step{eng, sid, out_res};
+#if KIMI_REMOTE_KV_CACHE
+    // The sharded pass's KV cache continues only from this sequence's previous C=1 decode step (remote_kv_cache.h).
+    kimi::rkv::TicketStep rkv_step(eng->rkv_ticket, sid, &eng->c1_work_gen, c1_rkv_stop_mesh, eng);
+    int32_t rc = step.prepare();
+    if (rc == KIMI_BATCH_OK) rc = step.reserve();
+    if (rc == KIMI_BATCH_OK) rc = step.verify_and_commit();
+    rkv_step.finish(rc == KIMI_BATCH_OK);
+    return rc;
+#else
     int32_t rc = step.prepare();
     if (rc != KIMI_BATCH_OK) return rc;
     rc = step.reserve();
     if (rc != KIMI_BATCH_OK) return rc;
     return step.verify_and_commit();
+#endif
 }
 
 // Time-sliced single-slot prefill_v7 chunk during concurrent C >= 2 serving.
@@ -4754,6 +4780,12 @@ int32_t exec_batch_step_local(
 // ownership state the others do not share.
 int32_t exec_batch_release_local(kimi::KimiEngine* eng, uint32_t seq_id) {
     if (!eng || !eng->sched) return KIMI_BATCH_ERR_STATE;
+#if KIMI_REMOTE_KV_CACHE
+    eng->rkv_ticket.release(seq_id);  // its pages and its id may come back with other rows
+#endif
+#if KIMI_REMOTE_KV_CACHE_CHECK
+    if (eng->rkv_check_report("release", true) != KIMI_FAST_OK) return KIMI_BATCH_ERR_CUDA;
+#endif
     if (seq_id >= SCHED_MAX_SEQS || !eng->batch_seqs[seq_id].active) return KIMI_BATCH_ERR_NOT_FOUND;
 #if KIMI_UU_OVERLAP_PROBE
     kimi::uu_overlap_probe_release(eng->cfg.rank, seq_id);
@@ -4764,6 +4796,16 @@ int32_t exec_batch_release_local(kimi::KimiEngine* eng, uint32_t seq_id) {
         eng->side_commit_fence = kimi::KimiEngine::SideCommitFence::idle;
     }
     if (cudaStreamSynchronize(eng->stream_main) != cudaSuccess) return KIMI_BATCH_ERR_CUDA;
+#if KIMI_REMOTE_KV_CACHE
+    // No layer state outlives a release, whichever sequence built it: its pages may come back with other rows, and a
+    // header that is never reused cannot meet its epoch again. Stream-ordered before any later pass.
+    const auto& rkv_arena = eng->batch_arena.rkv;
+    if (rkv_arena.layers > 0u &&
+        cudaMemsetAsync(rkv_arena.hdr, 0, rkv_arena.layers * sizeof(kimi::rkv::LayerHdr), eng->stream_main) !=
+            cudaSuccess) {
+        return KIMI_BATCH_ERR_CUDA;
+    }
+#endif
     SchedStatus st = sched_v7_seq_release(eng->sched, seq_id, eng->stream_main);
     if (st != SCHED_OK) return int32_t(st);
     if (eng->c1_pf_run.sid == seq_id) eng->c1_pf_run = kimi::KimiEngine::C1PrefillRun{};
