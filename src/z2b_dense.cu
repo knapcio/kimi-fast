@@ -14,6 +14,7 @@
 #include "kimi_z2b_mxfp8_cuda.h"
 
 #include <algorithm>
+#include <cstdint>
 #include <cstdio>
 #include <mutex>
 #include <shared_mutex>
@@ -319,14 +320,24 @@ int z2b_resolve(const uint8_t* w, const uint8_t* s, uint32_t rows, uint32_t K, Z
 
 size_t z2b_l1_decode_bytes(const uint8_t* const* w, const uint8_t* const* s, const uint32_t* rows, uint32_t count,
                            uint32_t K) {
+    if (count == 0u) return 0u;
+    if (!w || !s || !rows) return kZ2bDecodeBytesInvalid;
     Registry& reg = registry();
     std::shared_lock<std::shared_mutex> lk(reg.mu);
-    size_t need = 0u;
+    uint64_t need = 0u;
     for (uint32_t i = 0u; i < count; i++) {
         Z2bView v{};
-        if (resolve_locked(reg, w[i], s[i], rows[i], K, &v) != 0) need += l1_copy_bytes(rows[i], K);
+        const int kind = resolve_locked(reg, w[i], s[i], rows[i], K, &v);
+        if (kind == 0) continue;                       // plain MXFP8: nothing to decode
+        if (kind < 0) return kZ2bDecodeBytesInvalid;   // misaligned / mismatched key: never size from caller dims
+        // Size from the registry's validated view (N rows of K), 64-bit and overflow-checked.
+        if (!kimi_z2b::z2b_shape_ok(v.N, v.K)) return kZ2bDecodeBytesInvalid;
+        const uint64_t tiles = uint64_t(v.N) * uint64_t(v.K);  // < 2^64: both factors are 32-bit
+        const uint64_t bytes = align256(size_t(tiles)) + align256(size_t(tiles >> 5u));
+        if (bytes < tiles || need > UINT64_MAX - bytes) return kZ2bDecodeBytesInvalid;
+        need += bytes;
     }
-    return need;
+    return (need >= uint64_t(kZ2bDecodeBytesInvalid)) ? kZ2bDecodeBytesInvalid : size_t(need);
 }
 
 bool z2b_claim(const void* owner) {

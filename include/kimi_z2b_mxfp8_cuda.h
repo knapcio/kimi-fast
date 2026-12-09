@@ -95,7 +95,11 @@ uint8_t* z2b_scratch(const void* owner, cudaStream_t stream, size_t bytes);
 // elsewhere). A consumer that would decode more at once (z2b_l1_decode_bytes) must split its launch instead.
 constexpr size_t kZ2bDecodeScratchBytes = 64ull << 20;
 // Scratch bytes the materialize hook needs to decode the Z2B keys among w[i], s[i] (rows[i] rows, shared K) at
-// once; 0 when none is a Z2B key.
+// once, sized from the registered (validated) Z2B views; 0 when none is a Z2B key (or count == 0), and
+// kZ2bDecodeBytesInvalid (larger than any scratch, so a caller comparing against kZ2bDecodeScratchBytes falls back)
+// for null arrays with count > 0, a key inside a Z2B tensor that does not line up (z2b_resolve() == -1) or an
+// overflowing total.
+constexpr size_t kZ2bDecodeBytesInvalid = ~size_t(0);
 size_t z2b_l1_decode_bytes(const uint8_t* const* w, const uint8_t* const* s, const uint32_t* rows, uint32_t count,
                            uint32_t K);
 

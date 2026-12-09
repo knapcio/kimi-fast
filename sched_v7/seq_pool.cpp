@@ -526,6 +526,7 @@ SchedStatus sched_v7_seq_create(
     seq.prefix_tip_node = 0ull;
     seq.prefix_cached_blocks = 0u;
     seq.prefix_cached_tokens = 0u;
+    seq.no_prefix_publish = false;
     seq.pinned_prefix_nodes.clear();
     seq.pending_spec_kda_slots.clear();
     seq.pending_spec_kda_gens.clear();
@@ -702,9 +703,25 @@ SchedStatus sched_v7_seq_release(SchedEngine* eng, uint32_t seq_id, cudaStream_t
     seq.generated_tokens = 0u;
     seq.all_pages_replicated = true;
     seq.prefix_cached_tokens = 0u;
+    seq.no_prefix_publish = false;
     seq.retire_epoch = retire_ep;
     seq.state = SCHED_SEQ_RETIRED;
     return SCHED_OK;
+}
+
+SchedStatus sched_v7_seq_disable_prefix_publish(SchedEngine* eng, uint32_t seq_id) {
+    if (!eng || seq_id >= eng->cfg.max_seqs) return SCHED_ERR_INVALID_ARG;
+    auto& seq = eng->seqs[seq_id];
+    if (seq.state != SCHED_SEQ_PREFILL && seq.state != SCHED_SEQ_DECODE) return SCHED_ERR_STATE;
+    seq.no_prefix_publish = true;
+    return SCHED_OK;
+}
+
+uint32_t sched_v7_seq_prefix_publish_allowed(const SchedEngine* eng, uint32_t seq_id) {
+    if (!eng || seq_id >= eng->cfg.max_seqs) return 0u;
+    const auto& seq = eng->seqs[seq_id];
+    if (seq.state != SCHED_SEQ_PREFILL && seq.state != SCHED_SEQ_DECODE) return 0u;
+    return seq.no_prefix_publish ? 0u : 1u;
 }
 
 SchedStatus sched_v7_seq_info(const SchedEngine* eng, uint32_t seq_id, SchedSeqInfo* out) {

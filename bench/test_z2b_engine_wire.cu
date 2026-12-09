@@ -798,8 +798,20 @@ bool graph_capture_ok(const Ctx& c) {
     const LoadedLayer& L = (*c.layers)[c.kda];
     const LoadedLayer& Lm = (*c.layers)[c.moe];
     const LoadedLayer& Ld = (*c.layers)[c.dense];
+    const LoadedLayer& Lq = (*c.layers)[c.mla];
     const size_t o_moe = size_t(16) * (8336u + H + c.vocab);
-    const size_t n_out = o_moe + size_t(16) * (Lm.down_count + Lm.up_count + 2u * kDenseRows);
+    const size_t o_mla = o_moe + size_t(16) * (Lm.down_count + Lm.up_count + 2u * kDenseRows);
+    const size_t n_out = o_mla + size_t(16) * kMlaInN;
+    // Mixed MLA input launch: 4 Z2B segments (q_a, kv_a, g_proj, indexer wk) + indexer weights_proj (MXFP8).
+    const auto mla5 = mla_in_segs(Lq, nullptr, 16u, true);
+    uint32_t mla5_z = 0u, mla5_raw = 0u;
+    for (const Fp8Seg& sg : mla5) {
+        kimi_z2b::Z2bView v{};
+        const int k = kimi::z2b_resolve(sg.w, sg.s, sg.N, H, &v);
+        mla5_z += (k == 1) ? 1u : 0u;
+        mla5_raw += (k == 0) ? 1u : 0u;
+    }
+    const bool mla5_mixed = mla5.size() == 5u && mla5_z == 4u && mla5_raw == 1u;
     auto* ref = dalloc<__nv_bfloat16>(n_out);
     auto* got = dalloc<__nv_bfloat16>(n_out);
     auto enqueue = [&](__nv_bfloat16* o, cudaStream_t st) {
@@ -809,7 +821,10 @@ bool graph_capture_ok(const Ctx& c) {
         const auto ds = down_seg(Lm, o + o_moe);
         const auto us = up_seg(Lm, o + o_moe + 16u * Lm.down_count);
         const auto gs = dense_gu_segs(Ld, o + o_moe + 16u * (Lm.down_count + Lm.up_count), 16u);
-        return kimi::launch_mxfp8_gemv_multi(c.a.xq7, c.a.xs7, s.data(), 6u, H, c.d_state, 16u, nullptr, st) &&
+        const auto ms = mla_in_segs(Lq, o + o_mla, 16u, true);
+        return kimi::launch_mxfp8_gemv_multi(c.a.xq7, c.a.xs7, ms.data(), uint32_t(ms.size()), H, c.d_state, 16u,
+                                             nullptr, st) &&
+               kimi::launch_mxfp8_gemv_multi(c.a.xq7, c.a.xs7, s.data(), 6u, H, c.d_state, 16u, nullptr, st) &&
                kimi::launch_mxfp8_gemv_multi(c.a.xq2, c.a.xs2, &os, 1u, 2048u, c.d_state, 16u, nullptr, st) &&
                kimi::launch_mxfp8_gemv_multi(c.a.xq7, c.a.xs7, &ls, 1u, H, c.d_state, 16u, nullptr, st) &&
                kimi::launch_mxfp8_gemv_multi(c.a.xq7, c.a.xs7, ds.data(), 1u, H, c.d_state, 16u, nullptr, st) &&
@@ -845,9 +860,19 @@ bool graph_capture_ok(const Ctx& c) {
     cudaStreamDestroy(st);
     cudaFree(ref);
     cudaFree(got);
-    ok = ok && bad == 0u && refused;
-    std::printf("  [%s] CUDA graph capture + 3 replays of KDA 6-seg / o_proj / lm_head / MoE down, up / dense gate+up "
-                "(d_state M=6): %zu of %zu differ; scratch decode %s under capture\n", ok ? "PASS" : "FAIL", bad, n_out,
+    size_t bad_mla = 0;
+    for (size_t i = o_mla; i < n_out; i++) bad_mla += (a[i] != b[i]);
+    // Rows 0..5 of the MLA slab must be written (not the 0xFFFF canary) so the parity check is not vacuous.
+    size_t mla_written = 0;
+    for (uint32_t sg = 0; sg < 5u; sg++) {
+        const uint32_t off = sg == 0u ? 0u : sg == 1u ? 1536u : sg == 2u ? 2112u : sg == 3u ? 4160u : 4288u;
+        const uint32_t n = sg == 0u ? 1536u : sg == 1u ? 576u : sg == 2u ? 2048u : sg == 3u ? 128u : 32u;
+        for (size_t i = 0; i < size_t(6) * n; i++) mla_written += (a[o_mla + size_t(16) * off + i] != 0xFFFFu);
+    }
+    ok = ok && bad == 0u && refused && mla5_mixed && mla_written > 0u;
+    std::printf("  [%s] CUDA graph capture + 3 replays of MLA 5-seg (%u Z2B + %u MXFP8) / KDA 6-seg / o_proj / lm_head / "
+                "MoE down, up / dense gate+up (d_state M=6): %zu of %zu differ (MLA slab %zu, %zu written); scratch "
+                "decode %s under capture\n", ok ? "PASS" : "FAIL", mla5_z, mla5_raw, bad, n_out, bad_mla, mla_written,
                 refused ? "refused" : "NOT refused");
     return ok;
 }
@@ -896,7 +921,63 @@ bool hooks_ok(const Ctx& c) {
                        kq <= kimi::kZ2bDecodeScratchBytes && kq > 0u;
     std::printf("  [%s] decode scratch %zu B: dense gate+up %zu B (split), one dense tensor %zu B, KDA 6-seg %zu B\n",
                 split ? "PASS" : "FAIL", kimi::kZ2bDecodeScratchBytes, gu, one, kq);
+    // z2b_l1_decode_bytes validation: sized from the registered view, sentinel for bad input, 0 for plain MXFP8.
+    {
+        auto a256 = [](size_t v) { return (v + 255u) & ~size_t(255); };
+        const size_t want_one = a256(size_t(kDenseRows) * H) + a256(size_t(kDenseRows) * H / 32u);
+        const uint8_t* bw[1] = {Ld.w_dense_gate + 1};  // inside a Z2B tensor, not on an 8-row boundary
+        const uint8_t* bs[1] = {Ld.s_dense_gate};
+        const uint32_t odd[1] = {kDenseRows - 4u};      // not a multiple of 8 rows
+        const uint32_t over[1] = {kDenseRows + 8u};     // past the registered rows
+        const uint8_t* dw[1] = {Lm.w_down_proj};
+        const uint8_t* ds[1] = {Lm.s_down_proj};
+        const uint32_t dr[1] = {Lm.down_count};
+        const size_t inv = kimi::kZ2bDecodeBytesInvalid;
+        const bool v_one = one == want_one;
+        const bool v_null = kimi::z2b_l1_decode_bytes(nullptr, nullptr, nullptr, 1u, H) == inv &&
+                            kimi::z2b_l1_decode_bytes(gw, nullptr, gr, 1u, H) == inv &&
+                            kimi::z2b_l1_decode_bytes(nullptr, nullptr, nullptr, 0u, H) == 0u;
+        const bool v_mis = kimi::z2b_l1_decode_bytes(bw, bs, gr, 1u, H) == inv &&
+                           kimi::z2b_l1_decode_bytes(gw, gs, odd, 1u, H) == inv &&
+                           kimi::z2b_l1_decode_bytes(gw, gs, over, 1u, H) == inv &&
+                           kimi::z2b_l1_decode_bytes(gw, gs, gr, 1u, H + 64u) == inv &&
+                           kimi::z2b_l1_decode_bytes(gw, ds, gr, 1u, H) == inv;
+        const bool v_raw = kimi::z2b_l1_decode_bytes(dw, ds, dr, 1u, H) == 0u;
+        const bool vok = v_one && v_null && v_mis && v_raw;
+        std::printf("  [%s] z2b_l1_decode_bytes: view-sized %zu B (%s), null arrays %s, misaligned / mismatched keys %s, "
+                    "MXFP8 key 0 B (%s)\n", vok ? "PASS" : "FAIL", one, v_one ? "ok" : "WRONG",
+                    v_null ? "rejected" : "NOT rejected", v_mis ? "rejected" : "NOT rejected", v_raw ? "ok" : "WRONG");
+        ok &= vok;
+    }
     return ok && split;
+}
+
+// Every MLA layer's 4 compressed input projections must be registered Z2B keys with the expected shape (so the MLA
+// parity cases are not satisfied by KDA / lm_head alone), while q_b, indexer wq_b and weights_proj stay MXFP8.
+bool mla_registration_ok(const Ctx& c) {
+    uint32_t n_mla = 0u, n_z = 0u, n_missing = 0u, n_bad = 0u, n_raw_ok = 0u;
+    for (const LoadedLayer& L : *c.layers) {
+        if (!L.is_mla || !L.w_qa) continue;
+        n_mla++;
+        struct T { const uint8_t* w; const uint8_t* s; uint32_t N; };
+        for (const T& t : {T{L.w_qa, L.s_qa, 1536u}, T{L.w_kva, L.s_kva, 576u}, T{L.w_g, L.s_g, 2048u},
+                           T{L.w_idx_wk, L.s_idx_wk, 128u}}) {
+            if (!t.w || !t.s) { n_missing++; continue; }
+            kimi_z2b::Z2bView v{};
+            if (kimi::z2b_resolve(t.w, t.s, t.N, H, &v) == 1 && v.N == t.N && v.K == H) n_z++;
+            else n_bad++;
+        }
+        kimi_z2b::Z2bView v{};
+        const bool qb = kimi::z2b_resolve(L.w_qb, L.s_qb, 3072u, 1536u, &v) == 0;
+        const bool wq = !L.w_idx_wq || kimi::z2b_resolve(L.w_idx_wq, L.s_idx_wq, 4096u, 1536u, &v) == 0;
+        const bool wp = !L.w_idx_w || kimi::z2b_resolve(L.w_idx_w, L.s_idx_w, 32u, H, &v) == 0;
+        n_raw_ok += (qb && wq && wp) ? 1u : 0u;
+    }
+    const bool ok = n_mla > 0u && n_z == 4u * n_mla && n_missing == 0u && n_bad == 0u && n_raw_ok == n_mla;
+    std::printf("  [%s] MLA input projections registered as Z2B: %u / %u (q_a, kv_a, g_proj, indexer wk on %u MLA "
+                "layers; %u missing, %u not Z2B); q_b / wq_b / weights_proj MXFP8 on %u / %u layers\n",
+                ok ? "PASS" : "FAIL", n_z, 4u * n_mla, n_mla, n_missing, n_bad, n_raw_ok, n_mla);
+    return ok;
 }
 
 uint32_t pick_layer(const std::vector<LoadedLayer>& Ls, bool mla, bool dense_ffn_ok) {
@@ -1020,6 +1101,7 @@ int main(int argc, char** argv) {
 
     std::printf("\n=== Parity through the engine entry points (original pointers = Z2B keys) ===\n");
     ok &= run_cases(cases, false);
+    ok &= mla_registration_ok(c);
     ok &= graph_capture_ok(c);
     ok &= hooks_ok(c);
     if (g_timing) {

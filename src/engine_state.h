@@ -748,6 +748,9 @@ struct KimiEngine {
     float*         h_pinned_edv_path_prob = nullptr;
     uint32_t       edv_max_u = 0u;
     bool           edv_armed = false;
+    // Set by exec_verify_local: the last verify ran with the EDV filter armed, so its accepted draft rows (rows >= 1)
+    // are lossy. The C=1 batch commit then calls sched_v7_seq_disable_prefix_publish before committing n_acc > 1.
+    bool           last_verify_edv = false;
     uint32_t*      d_out_tokens = nullptr;
     uint32_t*      h_pinned_tokens = nullptr;
     uint32_t*      h_pinned_depths = nullptr;
@@ -860,6 +863,10 @@ struct KimiEngine {
             if (edv_path_prob != nullptr) h_pinned_edv_path_prob[0] = 1.0f;
             if (cudaMemcpyAsync(d_edv_path_prob, h_pinned_edv_path_prob, KIMI_MAX_DECODE_M * sizeof(float),
                                 cudaMemcpyHostToDevice, st) != cudaSuccess) {
+                // The d_state DMA above is already queued from h_pinned_state: fence it (event, else drain the
+                // stream) so the next wait_h2d_pinned() cannot let the host overwrite the pinned buffer in flight.
+                // edv_armed keeps its old value, so the next upload retries the disarm.
+                if (!mark_h2d_pinned(st)) (void)cudaStreamSynchronize(st);
                 return false;
             }
             edv_armed = (edv_path_prob != nullptr);

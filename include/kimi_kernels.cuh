@@ -548,14 +548,29 @@ inline bool moe_dec_prewht_on(const MoeDecodeWht* w) {
     return w != nullptr && w->mags != nullptr && w->x_wht != nullptr && w->sign_in_mask != nullptr;
 }
 
+// --turbo Foveated-EDV draft-row gate arithmetic, shared by the dispatch kernel and its host reference
+// (bench/test_edv_moe). A non-finite or negative gate counts as 0 in every EDV sum and is written back as 0.
+__host__ __device__ __forceinline__ float moe_edv_sanitize_gate(float g) {
+    return (g >= 0.0f && g <= 3.40282346639e+38f) ? g : 0.0f;  // NaN, +-Inf and negatives -> 0
+}
+// Kept gate g (sanitized) of a draft row whose sanitized kept / original sums are kept_sum / orig_sum: rescaled
+// as (g / kept_sum) * orig_sum, which cannot overflow (0 <= g <= kept_sum). A fully kept row (kept_sum ==
+// orig_sum), an empty kept set or a non-finite sum leaves g unscaled.
+__host__ __device__ __forceinline__ float moe_edv_renorm_gate(float g, float kept_sum, float orig_sum) {
+    const bool ok = kept_sum > 0.0f && kept_sum <= 3.40282346639e+38f && orig_sum >= 0.0f &&
+                    orig_sum <= 3.40282346639e+38f && kept_sum != orig_sum;
+    return ok ? (g / kept_sum) * orig_sum : g;
+}
+
 // Build grouped expert dispatch table on GPU from router outputs (M <= 16).
 // When moe_dec_prewht_on(wht), extra CTAs also write wht->x_wht = WHT128(x_latent * signs.in) for the
 // launched rows (same kernel launch, no extra graph node).
 // Opt-in --turbo Foveated-EDV (edv_path_prob != nullptr, edv_max_u > 0, d_state != nullptr, launch bound >= 2
 // rows): when d_state is a tree-mode verify (flags bit1) with >= 2 active rows and edv_path_prob[0] == 1.0f,
-// the dispatch first caps the layer's unique experts at edv_max_u (row 0 and each draft row's top-1 always kept,
-// the rest by expected draft value) and REWRITES topk_ids / topk_gates in place: dropped draft-row picks become
-// id 0xFFFFFFFF / gate 0 and kept draft-row gates are renormalized. Row 0 stays bit-identical to full top-16.
+// the dispatch first caps the layer's unique experts at edv_max_u (row 0 and each draft row's largest-gate pick
+// always kept, the rest by expected draft value) and REWRITES topk_ids / topk_gates in place: dropped draft-row
+// picks become id 0xFFFFFFFF / gate 0 and kept draft-row gates are sanitized (moe_edv_sanitize_gate) and
+// renormalized (moe_edv_renorm_gate). Row 0 stays bit-identical to full top-16.
 void launch_moe_group_dispatch(
     const uint32_t* topk_ids,        // [M, 16]
     const float* topk_gates,         // [M, 16]

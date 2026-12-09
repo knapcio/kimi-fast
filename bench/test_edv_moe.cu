@@ -2,7 +2,11 @@
 //
 //   1. Synthetic layer (exact rank*.kimi expert blob layout, random trellis codes, sign-invariant scales):
 //      a. The rewritten topk_ids / topk_gates match a host reference of the algorithm bit for bit
-//         (M = 2..16, caps 1..255, graph-style launch bound 16 and explicit M), including pin / cap invariants.
+//         (M = 2..16, caps 1..255, graph-style launch bound 16 and explicit M), including pin / cap invariants
+//         (each draft row keeps its largest-gate slot).
+//      d. Gate edge cases: the renormalization (kept_sum = 1e-39 with orig_sum ~ 1, zero / NaN / Inf sums) device
+//         vs host bit for bit; a denormal or zero gate at the biased slot 0 (the argmax pick is kept); NaN / +-Inf /
+//         negative gates are sanitized to 0, outputs stay finite and row 0 stays bit-identical.
 //      b. Row 0 of the MoE output is bit-identical to full top-16 (max |diff| == 0); the output is bit-deterministic.
 //      c. Disarmed cases are bit-identical to the default dispatch for every row: path_prob[0] != 1, tree flag
 //         clear, M = 1, cap >= U. The default launch (no EDV arguments) equals the disarmed EDV launch.
@@ -197,6 +201,18 @@ Result run_get(const Bufs& b, const MoeDecodeWht* w, const Routing& R, uint32_t 
 }
 
 // ---- Host reference of moe_edv_filter (same arithmetic order) ----
+// Pinned slot of row r: the valid slot with the largest positive sanitized gate, smallest slot on ties; 0 if none.
+uint32_t pin_slot_host(const Routing& R, uint32_t r) {
+    uint32_t best = 0u;
+    float bg = 0.0f;
+    for (uint32_t k = 0; k < K; k++) {
+        const uint32_t t = r * K + k;
+        const float gs = (R.ids[t] < E) ? moe_edv_sanitize_gate(R.g[t]) : 0.0f;
+        if (gs > bg) { bg = gs; best = k; }
+    }
+    return best;
+}
+
 void edv_host(const Routing& R, uint32_t M, const float* pp_in, uint32_t cap, std::vector<uint32_t>& ids,
               std::vector<float>& g, uint32_t* n_pinned_out = nullptr) {
     ids = R.ids;
@@ -204,13 +220,14 @@ void edv_host(const Routing& R, uint32_t M, const float* pp_in, uint32_t cap, st
     const uint32_t n = M * K;
     float pp[MAXM];
     for (uint32_t i = 0; i < MAXM; i++) pp[i] = (pp_in[i] >= 0.01f) ? std::fmin(pp_in[i], 1.0f) : 0.01f;
-    std::vector<uint32_t> sid(NP, DROP), owner(NP);
+    std::vector<uint32_t> sid(NP, DROP), owner(NP), pslot(MAXM, 0u);
     std::vector<float> sg(NP, 0.0f), score(NP, 0.0f);
     std::vector<uint8_t> valid(NP, 0), is_owner(NP, 0), pinned(NP, 0), keep_owner(NP, 0);
     for (uint32_t t = 0; t < NP; t++) {
         valid[t] = (t < n && R.ids[t] < E);
-        if (valid[t]) { sid[t] = R.ids[t]; sg[t] = R.g[t]; }
+        if (valid[t]) { sid[t] = R.ids[t]; sg[t] = moe_edv_sanitize_gate(R.g[t]); }
     }
+    for (uint32_t r = 0; r < M; r++) pslot[r] = pin_slot_host(R, r);
     for (uint32_t t = 0; t < n; t++) {
         owner[t] = t;
         if (!valid[t]) continue;
@@ -222,13 +239,14 @@ void edv_host(const Routing& R, uint32_t M, const float* pp_in, uint32_t cap, st
         if (pinned[t]) continue;
         float s = 0.0f;
         for (uint32_t rr = r; rr < M; rr++) {
+            const uint32_t tp = rr * K + pslot[rr];
+            if (valid[tp] && sid[tp] == sid[t]) pinned[t] = 1u;
+            bool in_row = false;
+            float ge = 0.0f;
             for (uint32_t j = 0; j < K; j++) {
-                if (sid[rr * K + j] == sid[t]) {
-                    if (j == 0u) pinned[t] = 1u;
-                    s = std::fmaf(pp[rr], sg[rr * K + j], s);
-                    break;
-                }
+                if (sid[rr * K + j] == sid[t]) { in_row = true; ge = sg[rr * K + j]; }  // last match, as the kernel
             }
+            if (in_row) s = std::fmaf(pp[rr], ge, s);
         }
         if (!(s >= 0.0f)) s = 0.0f;
         score[t] = s;
@@ -265,7 +283,7 @@ void edv_host(const Routing& R, uint32_t M, const float* pp_in, uint32_t cap, st
             const uint32_t t = r * K + k;
             if (!valid[t]) continue;
             if (!keep[k]) { ids[t] = DROP; g[t] = 0.0f; }
-            else if (c[k] != a[k] && c[k] > 0.0f) g[t] = g[t] * (a[k] / c[k]);
+            else g[t] = moe_edv_renorm_gate(sg[t], c[k], a[k]);
         }
     }
 }
@@ -389,7 +407,9 @@ void exactness_suite(const Bufs& b, const MoeDecodeWht* w, std::mt19937& rng) {
                     for (uint32_t k = 0; k < K; k++) EXPECT(got.ids[k] == R.ids[k] && fbits(got.g[k]) == fbits(R.g[k]),
                                                             "row 0 pick %u rewritten", k);
                     for (uint32_t r = 1; r < M; r++) {
-                        EXPECT(got.ids[r * K] == R.ids[r * K], "M=%u cap=%u row %u top-1 dropped", M, cap, r);
+                        const uint32_t ps = pin_slot_host(R, r);
+                        EXPECT(got.ids[r * K + ps] == R.ids[r * K + ps], "M=%u cap=%u row %u pinned slot %u dropped", M,
+                               cap, r, ps);
                         double s = 0.0, s0 = 0.0;
                         for (uint32_t k = 0; k < K; k++) { s += got.g[r * K + k]; s0 += R.g[r * K + k]; }
                         EXPECT(std::fabs(s - s0) <= 1e-5 * s0, "M=%u cap=%u row %u gate sum %.7f vs %.7f", M, cap, r, s, s0);
@@ -447,6 +467,138 @@ void exactness_suite(const Bufs& b, const MoeDecodeWht* w, std::mt19937& rng) {
                "M=%u default: graph-style vs explicit launch differ", M);
     }
     std::printf("  disarmed (path_prob[0] != 1, tree flag clear, M = 1) and cap >= U: bit-identical to default\n");
+}
+
+// ---------------------------------------------------------------- Section 1b: gate edge cases
+__global__ void renorm_probe_kernel(const float* in, float* out, uint32_t n) {
+    const uint32_t i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) {
+        out[2u * i]      = moe_edv_renorm_gate(moe_edv_sanitize_gate(in[3u * i]), in[3u * i + 1u], in[3u * i + 2u]);
+        out[2u * i + 1u] = moe_edv_sanitize_gate(in[3u * i]);
+    }
+}
+
+// Every rewritten id / gate equals the host reference; returns the number of differing picks.
+uint32_t host_diff(const Result& got, const Routing& R, uint32_t M, const float* pp, uint32_t cap) {
+    std::vector<uint32_t> hid; std::vector<float> hg;
+    edv_host(R, M, pp, cap, hid, hg);
+    uint32_t bad = 0u;
+    for (uint32_t t = 0; t < M * K; t++) bad += (got.ids[t] != hid[t] || fbits(got.g[t]) != fbits(hg[t]));
+    return bad;
+}
+
+void edge_suite(const Bufs& b, const MoeDecodeWht* w, std::mt19937& rng) {
+    // (i-a) The renormalization itself, device vs host, bit for bit: kept_sum = 1e-39 with orig_sum ~ 1 must not
+    //       overflow (the old g * (orig_sum / kept_sum) gives Inf), and bad sums leave the sanitized gate unscaled.
+    {
+        const float inf = INFINITY, nan = std::nanf("");
+        const float cases[][3] = {  // g, kept_sum, orig_sum
+            {1e-39f, 1e-39f, 1.0f}, {5e-40f, 1e-39f, 0.99999994f}, {1e-39f, 1e-39f, 1e-39f}, {0.25f, 0.5f, 1.0f},
+            {0.3f, 0.0f, 1.0f}, {0.3f, -0.0f, 1.0f}, {0.3f, nan, 1.0f}, {0.3f, inf, 1.0f}, {0.3f, 0.5f, inf},
+            {0.3f, 0.5f, nan}, {nan, 0.5f, 1.0f}, {inf, 0.5f, 1.0f}, {-inf, 0.5f, 1.0f}, {-0.2f, 0.5f, 1.0f},
+            {3.0e38f, 3.2e38f, 3.4e38f}, {1.4e-45f, 1.4e-45f, 1.0f},
+        };
+        const uint32_t n = sizeof(cases) / sizeof(cases[0]);
+        float* d_in = nullptr;
+        float* d_out = nullptr;
+        CK(cudaMalloc(&d_in, sizeof(cases)));
+        CK(cudaMalloc(&d_out, n * 2u * sizeof(float)));
+        CK(cudaMemcpy(d_in, cases, sizeof(cases), cudaMemcpyHostToDevice));
+        renorm_probe_kernel<<<1, 32>>>(d_in, d_out, n);
+        CK(cudaGetLastError());
+        std::vector<float> dev(n * 2u);
+        CK(cudaMemcpy(dev.data(), d_out, dev.size() * sizeof(float), cudaMemcpyDeviceToHost));
+        cudaFree(d_in);
+        cudaFree(d_out);
+        for (uint32_t i = 0; i < n; i++) {
+            const float gs = moe_edv_sanitize_gate(cases[i][0]);
+            const float h = moe_edv_renorm_gate(gs, cases[i][1], cases[i][2]);
+            EXPECT(fbits(dev[2u * i]) == fbits(h) && fbits(dev[2u * i + 1u]) == fbits(gs),
+                   "renorm case %u: device %a / %a vs host %a / %a", i, dev[2u * i], dev[2u * i + 1u], h, gs);
+            EXPECT(std::isfinite(h) && h >= 0.0f, "renorm case %u: %a not a finite non-negative gate", i, h);
+        }
+        EXPECT(fbits(moe_edv_renorm_gate(1e-39f, 1e-39f, 1.0f)) == fbits(1.0f), "1e-39 / 1e-39 * 1 != 1");
+        const volatile float old_ratio = 1.0f / 1e-39f;  // the pre-fix order overflowed here
+        EXPECT(std::isinf(1e-39f * old_ratio), "old formula unexpectedly finite (test premise)");
+        EXPECT(fbits(moe_edv_renorm_gate(0.3f, 0.0f, 1.0f)) == fbits(0.3f) &&
+               fbits(moe_edv_renorm_gate(0.3f, nan, 1.0f)) == fbits(0.3f) &&
+               fbits(moe_edv_renorm_gate(0.3f, 0.5f, inf)) == fbits(0.3f), "bad sums must leave the gate unscaled");
+    }
+
+    float pp[MAXM];
+    chain_pp(pp, 0.7f);
+    constexpr uint32_t M = 6u;
+    auto row_finite = [](const Result& r, uint32_t row) {
+        for (uint32_t c = 0; c < W; c++) if (!std::isfinite(r.out[size_t(row) * W + c])) return false;
+        return true;
+    };
+    auto row_nonzero = [](const Result& r, uint32_t row) {
+        for (uint32_t c = 0; c < W; c++) if (r.out[size_t(row) * W + c] != 0.0f) return true;
+        return false;
+    };
+    for (uint32_t cap : {1u, 31u, 36u}) {
+        // (i-b) Kernel: row 1's biased slot 0 carries a denormal gate (1e-39) while its mass (~1) sits in the other
+        //       slots. The argmax pin keeps a large gate, so kept_sum is never tiny and the row stays finite.
+        {
+            Routing R = make_pool_routing(rng, 896u);
+            R.g[1u * K + 0u] = 1e-39f;
+            const Result full = run_get(b, w, R, M, nullptr, true, true, Mode::Default, 0u);
+            const Result got = run_get(b, w, R, M, pp, true, true, Mode::Edv, cap);
+            const uint32_t ps = pin_slot_host(R, 1u);
+            double s = 0.0, s0 = 0.0;
+            for (uint32_t k = 0; k < K; k++) { s += got.g[K + k]; s0 += R.g[K + k]; }
+            EXPECT(host_diff(got, R, M, pp, cap) == 0u, "tiny slot-0 gate cap=%u: differs from host reference", cap);
+            EXPECT(ps != 0u && got.ids[K + ps] == R.ids[K + ps], "tiny slot-0 gate cap=%u: argmax slot %u not kept", cap, ps);
+            EXPECT(std::fabs(s - s0) <= 1e-5 * s0, "tiny slot-0 gate cap=%u: row 1 sum %.7f vs %.7f", cap, s, s0);
+            EXPECT(row_finite(got, 1u) && row_nonzero(got, 1u), "tiny slot-0 gate cap=%u: row 1 not finite / zero", cap);
+            EXPECT(row_bits_equal(full.out, got.out, 0u), "tiny slot-0 gate cap=%u: row 0 changed", cap);
+        }
+        // (ii) Kernel: row 2 has a zero gate at the biased slot 0 and its only positive gate at slot 5. The pin
+        //      must be slot 5 so the row keeps its full routed mass (it was 0 with a slot-0 pin).
+        {
+            Routing R = make_pool_routing(rng, 896u);
+            for (uint32_t k = 0; k < K; k++) R.g[2u * K + k] = 0.0f;
+            R.g[2u * K + 5u] = 0.75f;
+            const Result full = run_get(b, w, R, M, nullptr, true, true, Mode::Default, 0u);
+            const Result got = run_get(b, w, R, M, pp, true, true, Mode::Edv, cap);
+            EXPECT(pin_slot_host(R, 2u) == 5u, "zero slot-0 gate: host pin is not slot 5");
+            EXPECT(host_diff(got, R, M, pp, cap) == 0u, "zero slot-0 gate cap=%u: differs from host reference", cap);
+            EXPECT(got.ids[2u * K + 5u] == R.ids[2u * K + 5u] && fbits(got.g[2u * K + 5u]) == fbits(0.75f),
+                   "zero slot-0 gate cap=%u: slot 5 not kept at gate 0.75 (id %u gate %a)", cap, got.ids[2u * K + 5u],
+                   got.g[2u * K + 5u]);
+            EXPECT(row_finite(got, 2u) && row_nonzero(got, 2u), "zero slot-0 gate cap=%u: row 2 lost its routed mass",
+                   cap);
+            EXPECT(row_bits_equal(full.out, got.out, 0u), "zero slot-0 gate cap=%u: row 0 changed", cap);
+        }
+        // (iii) Kernel: NaN / +-Inf / negative gates in draft rows, and a row of NaN only. They count as 0, are
+        //       written back as 0, every draft-row gate stays finite and >= 0, outputs stay finite, row 0 exact.
+        {
+            Routing R = make_pool_routing(rng, 896u);
+            const float nan = std::nanf(""), inf = INFINITY;
+            R.g[1u * K + 0u] = nan;   R.g[1u * K + 3u] = inf;
+            R.g[2u * K + 1u] = -inf;  R.g[2u * K + 7u] = -0.25f;
+            R.g[3u * K + 0u] = inf;
+            for (uint32_t k = 0; k < K; k++) R.g[4u * K + k] = nan;  // no usable gate at all
+            const Result full = run_get(b, w, R, M, nullptr, true, true, Mode::Default, 0u);
+            const Result got = run_get(b, w, R, M, pp, true, true, Mode::Edv, cap);
+            EXPECT(host_diff(got, R, M, pp, cap) == 0u, "NaN/Inf gates cap=%u: differs from host reference", cap);
+            bool gates_ok = true, ids_ok = true;
+            for (uint32_t t = K; t < M * K; t++) {
+                gates_ok = gates_ok && std::isfinite(got.g[t]) && got.g[t] >= 0.0f;
+                ids_ok = ids_ok && (got.ids[t] == DROP || got.ids[t] == R.ids[t]);
+            }
+            EXPECT(gates_ok && ids_ok, "NaN/Inf gates cap=%u: a draft-row gate is not finite / >= 0 or an id changed",
+                   cap);
+            EXPECT(fbits(got.g[1u * K + 0u]) == 0u || got.ids[1u * K + 0u] == DROP, "NaN gate not zeroed (cap=%u)", cap);
+            EXPECT(got.ids[4u * K + 0u] == R.ids[4u * K + 0u], "all-NaN row: slot-0 fallback pin dropped (cap=%u)", cap);
+            bool fin = true;
+            for (uint32_t r = 0; r < M; r++) fin = fin && row_finite(got, r);
+            EXPECT(fin, "NaN/Inf gates cap=%u: non-finite MoE output", cap);
+            EXPECT(row_bits_equal(full.out, got.out, 0u), "NaN/Inf gates cap=%u: row 0 changed", cap);
+        }
+    }
+    std::printf("  gate edge cases: renorm (kept_sum 1e-39, bad sums) device == host, tiny / zero slot-0 gate keeps "
+                "the argmax pick, NaN / Inf / negative gates sanitized; row 0 0-ULP\n");
 }
 
 // ---------------------------------------------------------------- Section 2: real pack
@@ -610,7 +762,7 @@ void real_pack_suite(const char* path, const Bufs& b) {
                 upload(b, R, M, pp, true, b.st);
                 CK(cudaEventRecord(e0, b.st));
                 if (q == 0u) launch_moe_group_dispatch(b.ids, b.gates, b.groups, b.ng, b.state, MAXM, b.st, w, b.x);
-                else launch_moe_group_dispatch(b.ids, b.gates, b.groups, b.ng, b.state, MAXM, b.st, w, b.x, b.pp, 32u);
+                else launch_moe_group_dispatch(b.ids, b.gates, b.groups, b.ng, b.state, MAXM, b.st, w, b.x, b.pp, 36u);
                 CK(cudaEventRecord(e1, b.st));
                 CK(cudaEventSynchronize(e1));
                 float ms = 0.0f;
@@ -662,7 +814,7 @@ void real_pack_suite(const char* path, const Bufs& b) {
         if (caps[c] == 1u) std::snprintf(lab, sizeof(lab), "pinned only"); else std::snprintf(lab, sizeof(lab), "U_keep %u", caps[c]);
         std::printf("  %-14s %10.1f %14.2f %+11.2f%%\n", lab, u, u * 92.0f / 1000.0f, 100.0f * (u - uf) / uf);
     }
-    std::printf("  dispatch kernel alone (hot): default %.2f us, EDV armed (cap 32) %.2f us\n", med(t_disp_def),
+    std::printf("  dispatch kernel alone (hot): default %.2f us, EDV armed (cap 36) %.2f us\n", med(t_disp_def),
                 med(t_disp_edv));
     CK(cudaEventDestroy(e0)); CK(cudaEventDestroy(e1));
     CK(cudaFreeHost(stage));
@@ -712,6 +864,7 @@ int main(int argc, char** argv) {
     for (const MoeDecodeWht* w : {static_cast<const MoeDecodeWht*>(nullptr), t.get(0u)}) {
         std::printf(" %s\n", w ? "Pre/Post-WHT factored (live config):" : "baseline per-expert WHT:");
         exactness_suite(b, w, rng);
+        edge_suite(b, w, rng);
     }
     t.release();
     if (argc > 1) {

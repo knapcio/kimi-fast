@@ -116,15 +116,20 @@ __device__ __forceinline__ void moe_dec_prewht_warp(
 // ============================================================================
 // 1a. Opt-in --turbo Foveated-EDV expert filter (C=1 speculative verify only; called by the EDV instantiation
 //     of the dispatch kernel, never in default mode). One pick (row r = tid / 16, slot k = tid % 16) per thread.
-//     Kept unconditionally ("pinned"): every expert of row 0 and the top-1 expert of every draft row.
+//     Gates are sanitized first (moe_edv_sanitize_gate: NaN / Inf / negative -> 0) for every sum below.
+//     Kept unconditionally ("pinned"): every expert of row 0 and, for each draft row, the valid slot with the
+//     largest positive sanitized gate (smallest slot on ties; slot 0 if no gate is positive). The router orders
+//     picks by the biased score but the gates are unbiased sigmoid values, so slot 0 is not necessarily the
+//     largest gate; pinning the argmax keeps kept_sum > 0 whenever the row has any positive gate.
 //     Every other expert of the draft-row union is ranked by EDV(e) = sum_r path_prob[r] * g[r][e] (rows in
 //     ascending order) DESC, expert id ASC, and the first max_u - |pinned| are kept. Draft rows keep each pick
-//     whose expert is kept and rescale those gates by orig_sum / kept_sum; dropped picks become id 0xFFFFFFFF
-//     (gate 0) in topk_ids / topk_gates, which the Down reducers already skip. Row 0 is never touched, so its
-//     output is bit-identical to full top-16. Integer / fixed-order float only: deterministic and rank-identical.
+//     whose expert is kept, written back as moe_edv_renorm_gate(g, kept_sum, orig_sum); dropped picks become id
+//     0xFFFFFFFF (gate 0) in topk_ids / topk_gates, which the Down reducers already skip. Row 0 is never touched,
+//     so its output is bit-identical to full top-16. Integer / fixed-order float only: deterministic and
+//     rank-identical.
 // ============================================================================
 static constexpr uint32_t MOE_EDV_DROPPED = 0xFFFFFFFFu;
-static constexpr uint32_t MOE_EDV_PINNED  = 1u << 16;  // s_info: in row 0 or top-1 of some draft row
+static constexpr uint32_t MOE_EDV_PINNED  = 1u << 16;  // s_info: in row 0 or the pinned slot of some draft row
 static constexpr uint32_t MOE_EDV_KEPT    = 1u << 17;  // s_info: candidate that made the cut
 
 __device__ __forceinline__ void moe_edv_filter(
@@ -142,13 +147,29 @@ __device__ __forceinline__ void moe_edv_filter(
 
     const uint32_t n = M * KIMI_TOP_K;
     const uint32_t r = tid >> 4u;
+    const uint32_t k = tid & 15u;
     const bool valid = (tid < n) && (e < KIMI_EXPERTS);
+    const float gs = valid ? moe_edv_sanitize_gate(g) : 0.0f;
+
+    // Pinned slot of this row: argmax over valid slots of the positive sanitized gate, smallest slot on ties
+    // (finite non-negative floats order like their bit patterns). Fixed butterfly over the row's 16 lanes.
+    uint32_t best_b = (gs > 0.0f) ? __float_as_uint(gs) : 0u;
+    uint32_t best_k = k;
+#pragma unroll
+    for (uint32_t off = 8u; off > 0u; off >>= 1u) {
+        const uint32_t ob = __shfl_xor_sync(0xFFFFFFFFu, best_b, off, 16);
+        const uint32_t ok = __shfl_xor_sync(0xFFFFFFFFu, best_k, off, 16);
+        if (ob > best_b || (ob == best_b && ok < best_k)) { best_b = ob; best_k = ok; }
+    }
+    const uint32_t pin_k = (best_b != 0u) ? best_k : 0u;
+    const bool pin_pick = valid && (r == 0u || k == pin_k);
+
     for (uint32_t i = tid; i < KIMI_EXPERTS; i += 256u) {
         s_first[i] = MOE_EDV_DROPPED;
         s_info[i]  = 0u;
     }
     s_id[tid] = valid ? e : MOE_EDV_DROPPED;
-    s_g[tid]  = valid ? g : 0.0f;
+    s_g[tid]  = gs;
     if (tid < KIMI_MAX_DECODE_M) {
         const float p = path_prob[tid];
         s_pp[tid] = (p >= 0.01f) ? fminf(p, 1.0f) : 0.01f;  // NaN / missing / tiny -> 0.01
@@ -157,7 +178,7 @@ __device__ __forceinline__ void moe_edv_filter(
     __syncthreads();
     if (valid) {
         atomicMin(&s_first[e], tid);
-        atomicOr(&s_info[e], (1u << r) | ((r == 0u || (tid & 15u) == 0u) ? MOE_EDV_PINNED : 0u));
+        atomicOr(&s_info[e], (1u << r) | (pin_pick ? MOE_EDV_PINNED : 0u));
     }
     __syncthreads();
 
@@ -166,7 +187,7 @@ __device__ __forceinline__ void moe_edv_filter(
     const bool pinned   = (info & MOE_EDV_PINNED) != 0u;
     float score = 0.0f;
     if (is_owner && !pinned) {
-        // Not in row 0: EDV = sum over the rows containing it (ascending) of path_prob * gate.
+        // Not in row 0: EDV = sum over the rows containing it (ascending) of path_prob * sanitized gate.
         for (uint32_t rows = info & 0xFFFFu; rows != 0u; rows &= rows - 1u) {
             const uint32_t rr = uint32_t(__ffs(int(rows))) - 1u;
             const uint32_t* row_id = s_id + (rr << 4u);
@@ -176,7 +197,7 @@ __device__ __forceinline__ void moe_edv_filter(
             for (uint32_t j = 0u; j < KIMI_TOP_K; j++) ge = (row_id[j] == e) ? row_g[j] : ge;
             score = fmaf(s_pp[rr], ge, score);
         }
-        if (!(score >= 0.0f)) score = 0.0f;  // NaN gates rank last, deterministically
+        if (!(score >= 0.0f)) score = 0.0f;  // defensive: sanitized inputs keep it >= 0 (+Inf ranks first)
         const uint32_t slot = atomicAdd(&s_ncand, 1u);
         s_cscore[slot] = score;
         s_cexp[slot]   = e;
@@ -196,10 +217,10 @@ __device__ __forceinline__ void moe_edv_filter(
     __syncthreads();
 
     const bool keep = valid && (r == 0u || (s_info[e] & (MOE_EDV_PINNED | MOE_EDV_KEPT)) != 0u);
-    // Per-row sums over the row's 16 lanes (one half-warp), fixed butterfly order: every lane gets the same bits,
-    // and a fully kept row has kept_sum == orig_sum bit for bit.
-    float orig_sum = valid ? g : 0.0f;
-    float kept_sum = keep ? g : 0.0f;
+    // Per-row sanitized sums over the row's 16 lanes (one half-warp), fixed butterfly order: every lane gets the
+    // same bits, and a fully kept row has kept_sum == orig_sum bit for bit.
+    float orig_sum = gs;
+    float kept_sum = keep ? gs : 0.0f;
 #pragma unroll
     for (uint32_t off = 8u; off > 0u; off >>= 1u) {
         orig_sum += __shfl_xor_sync(0xFFFFFFFFu, orig_sum, off, 16);
@@ -211,9 +232,12 @@ __device__ __forceinline__ void moe_edv_filter(
         g = 0.0f;
         topk_ids[tid]   = MOE_EDV_DROPPED;
         topk_gates[tid] = 0.0f;
-    } else if (kept_sum != orig_sum && kept_sum > 0.0f) {
-        g = g * (orig_sum / kept_sum);
-        topk_gates[tid] = g;
+        return;
+    }
+    const float out = moe_edv_renorm_gate(gs, kept_sum, orig_sum);
+    if (__float_as_uint(out) != __float_as_uint(g)) {
+        g = out;
+        topk_gates[tid] = out;
     }
 }
 

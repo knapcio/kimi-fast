@@ -378,6 +378,9 @@ struct SequenceState {
     // Prefix cache attachment: deepest matched/inserted block node id (0 = root)
     uint64_t prefix_tip_node = 0;
     uint32_t prefix_cached_blocks = 0;  // Number of 256-token blocks already registered/pinned in prefix cache
+    // Sticky until release: no further prefix-cache (RAM radix / NVMe) publication of this sequence's KV pages or
+    // KDA checkpoints (sched_v7_seq_disable_prefix_publish; --turbo Foveated-EDV draft rows committed).
+    bool no_prefix_publish = false;
     std::vector<uint64_t> pinned_prefix_nodes;
 
     // Ephemeral speculative KDA slots & generations allocated for this sequence in current in-flight batch

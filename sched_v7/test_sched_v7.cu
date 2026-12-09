@@ -3444,6 +3444,131 @@ static bool test_waterfill() {
     return alloc[0] == 1 && alloc[1] == 2;
 }
 
+// ============================================================================
+// Test 7: --turbo Foveated-EDV provenance isolation. A sequence marked with sched_v7_seq_disable_prefix_publish
+// (the engine does this once a C=1 verify commits an EDV-filtered draft row) must not register any further KV page
+// or KDA checkpoint in the RAM prefix cache (decode or prefill commits), and sched_v7_seq_prefix_publish_allowed
+// (which gates the engine's NVMe spill) must report 0. An untouched control sequence and a fresh sequence reusing
+// the released slot publish normally; blocks registered before the mark stay usable.
+// ============================================================================
+static bool test_edv_taint_no_prefix_publish() {
+    std::printf("\n=== [TEST 7] EDV-tainted sequences never publish to the prefix caches ===\n");
+    SchedConfig cfg = sched_v7_default_config(SCHED_KV_BF16_EXACT);
+    cfg.num_kda_layers     = 2u;
+    cfg.num_mla_layers     = 2u;
+    cfg.max_seqs           = 8u;
+    cfg.kv_phys_pages      = 64u;
+    cfg.kda_slab_slots     = 24u;
+    cfg.max_seq_pages      = 8u;
+    cfg.world_size         = 1u;
+    cfg.allocate_gpu_slabs = 1u;
+    cfg.usable_mem_bytes   = 16ull << 30;
+    cfg.resident_weights_bytes = 0ull;
+    cfg.arena_bytes        = 1ull << 20;
+    cfg.reserve_bytes      = 1ull << 20;
+    SchedEngine* eng = nullptr;
+    if (sched_v7_init(&cfg, &eng) != SCHED_OK) {
+        std::fprintf(stderr, "FAIL: Test 7 init failed!\n");
+        return false;
+    }
+    sched_v7_set_inplace_non_speculative(eng, 1u);
+    bool ok = true;
+    auto expect = [&](bool c, const char* what) {
+        if (!c) { std::fprintf(stderr, "FAIL: Test 7 %s\n", what); ok = false; }
+        return c;
+    };
+
+    constexpr uint32_t PROMPT = 300u, DEC = 212u, TOTAL = PROMPT + DEC;  // decode reaches the 512-token boundary
+    // Runs one sequence: prefill 256 (registers block 0) + 44, optional taint after `taint_at` ("pf256": after the
+    // first block, "dec": after prefill), decode to 512 registering block 1, prefill-style checks.
+    auto run_seq = [&](uint32_t base, const char* taint_at, uint32_t* out_sid, std::vector<uint32_t>& toks) -> bool {
+        toks.resize(TOTAL + 1u);  // + 1: a follow-up prompt must leave its last token to run
+        for (uint32_t t = 0u; t <= TOTAL; t++) toks[t] = base + t;
+        uint32_t sid = SCHED_INVALID_SEQ;
+        if (!expect(sched_v7_seq_create(eng, toks.data(), PROMPT, 1024u, base, 1u, &sid, nullptr) == SCHED_OK,
+                    "seq_create")) return false;
+        *out_sid = sid;
+        if (!expect(sched_v7_seq_prefix_publish_allowed(eng, sid) == 1u, "fresh sequence not publishable")) return false;
+        uint32_t ks = SCHED_INVALID_SLOT, nks = 0u;
+        if (!expect(sched_v7_c1_prepare_step(eng, sid, 256u, 1u, 1u, &ks, &nks, 0) == SCHED_OK &&
+                    sched_v7_c1_finalize_step(eng, sid, nullptr, 256u, 1u, 1u, ks, 0) == SCHED_OK,
+                    "prefill block 0")) return false;
+        if (std::strcmp(taint_at, "pf256") == 0) {
+            if (!expect(sched_v7_seq_disable_prefix_publish(eng, sid) == SCHED_OK, "disable after block 0")) return false;
+        }
+        if (!expect(sched_v7_c1_prepare_step(eng, sid, PROMPT, 1u, 1u, &ks, &nks, 0) == SCHED_OK &&
+                    sched_v7_c1_finalize_step(eng, sid, nullptr, PROMPT - 256u, 1u, 0u, ks, 0) == SCHED_OK,
+                    "prefill tail")) return false;
+        if (std::strcmp(taint_at, "dec") == 0) {
+            if (!expect(sched_v7_seq_disable_prefix_publish(eng, sid) == SCHED_OK, "disable after prefill")) return false;
+        }
+        if (!expect(sched_v7_c1_prepare_step(eng, sid, TOTAL, 0u, 1u, &ks, &nks, 0) == SCHED_OK &&
+                    sched_v7_c1_finalize_step(eng, sid, toks.data() + PROMPT, DEC, 0u, 1u, ks, 0) == SCHED_OK,
+                    "decode to the 512-token boundary")) return false;
+        cudaDeviceSynchronize();
+        return true;
+    };
+
+    std::vector<uint32_t> ta, tb, tc;
+    uint32_t sa = SCHED_INVALID_SEQ, sb = SCHED_INVALID_SEQ, sc = SCHED_INVALID_SEQ;
+    // A: tainted after prefill (as after a C=1 EDV verify commit); B: control; C: tainted before its prompt tail.
+    if (!run_seq(100000u, "dec", &sa, ta) || !run_seq(200000u, "none", &sb, tb) || !run_seq(300000u, "pf256", &sc, tc)) {
+        sched_v7_free(eng);
+        return false;
+    }
+    expect(sched_v7_seq_prefix_publish_allowed(eng, sa) == 0u, "tainted A still reports publishable (NVMe spill gate)");
+    expect(sched_v7_seq_prefix_publish_allowed(eng, sc) == 0u, "tainted C still reports publishable (NVMe spill gate)");
+    expect(sched_v7_seq_prefix_publish_allowed(eng, sb) == 1u, "control B lost publishability");
+    const uint32_t ba = sched_v7_prefix_cache_probe_blocks(eng, ta.data(), TOTAL + 1u);
+    const uint32_t bb = sched_v7_prefix_cache_probe_blocks(eng, tb.data(), TOTAL + 1u);
+    const uint32_t bc = sched_v7_prefix_cache_probe_blocks(eng, tc.data(), TOTAL + 1u);
+    expect(ba == 1u, "tainted A published its decoded block (RAM radix)");
+    expect(bc == 1u, "tainted C published a block after the mark");
+    expect(bb == 2u, "control B did not publish its decoded block");
+    // No KV-only node either: exactly 1 (A) + 2 (B) + 1 (C) KV pages and KDA checkpoints are in the prefix cache.
+    SchedMemUsage mu{};
+    sched_v7_get_mem_usage(eng, &mu);
+    uint32_t kda_cached = 0u;
+    for (uint32_t s = 0u; s < eng->kda_pool.total_slots; s++) kda_cached += eng->kda_pool.in_prefix_cache[s] ? 1u : 0u;
+    expect(mu.kv_pages_prefix_cached == 4u, "tainted sequences registered KV pages");
+    expect(kda_cached == 4u, "tainted sequences registered KDA checkpoints");
+
+    // A follow-up request over A's full history gets only the clean block 0 (with its KDA checkpoint).
+    uint32_t sd = SCHED_INVALID_SEQ;
+    SchedPrefixMatch pm{};
+    expect(sched_v7_seq_create(eng, ta.data(), TOTAL + 1u, 8u, 7ull, 1u, &sd, &pm) == SCHED_OK && pm.matched_tokens == 256u &&
+               pm.kda_ckpt_slot != SCHED_INVALID_SLOT,
+           "follow-up over tainted history must match exactly the pre-taint block");
+    SchedPrefixMatch pmb{};
+    uint32_t se = SCHED_INVALID_SEQ;
+    expect(sched_v7_seq_create(eng, tb.data(), TOTAL + 1u, 8u, 8ull, 1u, &se, &pmb) == SCHED_OK && pmb.matched_tokens == 512u,
+           "follow-up over control history must match both blocks");
+
+    // Release resets the flag; invalid / released sequences are rejected.
+    sched_v7_seq_release(eng, sa, 0);
+    expect(sched_v7_seq_disable_prefix_publish(eng, sa) != SCHED_OK, "disable on a released sequence accepted");
+    expect(sched_v7_seq_prefix_publish_allowed(eng, sa) == 0u, "released sequence reports publishable");
+    expect(sched_v7_seq_disable_prefix_publish(eng, cfg.max_seqs) == SCHED_ERR_INVALID_ARG, "out-of-range seq accepted");
+    cudaDeviceSynchronize();
+    sched_v7_reclaim_retired_slots(eng, sched_v7_current_epoch(eng));
+    std::vector<uint32_t> tf(PROMPT, 400000u);
+    uint32_t sf = SCHED_INVALID_SEQ;
+    expect(sched_v7_seq_create(eng, tf.data(), PROMPT, 8u, 9ull, 1u, &sf, nullptr) == SCHED_OK &&
+               sched_v7_seq_prefix_publish_allowed(eng, sf) == 1u,
+           "fresh sequence after release inherited the taint");
+
+    for (uint32_t s : {sb, sc, sd, se, sf}) {
+        if (s != SCHED_INVALID_SEQ) sched_v7_seq_release(eng, s, 0);
+    }
+    cudaDeviceSynchronize();
+    sched_v7_free(eng);
+    if (ok) {
+        std::printf("  [PASS] Test 7: tainted sequences publish 0 blocks after the mark (RAM radix + NVMe gate), "
+                    "control publishes 2/2, flag resets on release\n");
+    }
+    return ok;
+}
+
 int main(int argc, char** argv) {
     // --require-tail-pages: Test 6 must execute both pool sizes; a skip for lack of GPU memory fails.
     bool require_tail_pages = false;
@@ -3477,6 +3602,7 @@ int main(int argc, char** argv) {
     if (!test_admission_and_stress_soak()) return 1;
     if (!test_inplace_kda_splitv_and_fast_c1_commit()) return 1;
     if (!test_interior_kda_thinning_lockstep_128k()) return 1;
+    if (!test_edv_taint_no_prefix_publish()) return 1;
     uint32_t kv64_skipped = 0u;
     if (!test_kv64_tail_pages(&kv64_skipped)) return 1;
 

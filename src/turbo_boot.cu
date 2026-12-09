@@ -17,13 +17,15 @@
 static_assert(KIMI_TURBO_PROFILE >= 0 && KIMI_TURBO_PROFILE <= 2,
               "KIMI_TURBO_PROFILE must be 0 (W4), 1 (W6) or 2 (HYBRID W4 qkvg + W6)");
 
-// Compile-time --turbo Foveated-EDV MoE unique-expert cap: make EXTRA_CXXFLAGS=-DKIMI_TURBO_EDV_MAX_U=<0..255>
-// (0 disables the filter).
+// Compile-time --turbo Foveated-EDV MoE unique-expert cap: make EXTRA_CXXFLAGS=-DKIMI_TURBO_EDV_MAX_U=<0 | 31..255>
+// (0 disables the filter). A nonzero cap must hold every pinned expert of a 16-row verify (row 0's 16 experts plus
+// one pinned pick per draft row: 16 + 15 = 31), so the cap only ever ranks the optional picks.
 #ifndef KIMI_TURBO_EDV_MAX_U
-#define KIMI_TURBO_EDV_MAX_U 32
+#define KIMI_TURBO_EDV_MAX_U 36
 #endif
-static_assert(KIMI_TURBO_EDV_MAX_U >= 0 && KIMI_TURBO_EDV_MAX_U <= 255,
-              "KIMI_TURBO_EDV_MAX_U must be 0 (off) .. 255 unique experts per MoE layer");
+static_assert(KIMI_TURBO_EDV_MAX_U == 0 ||
+                  (KIMI_TURBO_EDV_MAX_U >= int(kimi::kTurboEdvMinU) && KIMI_TURBO_EDV_MAX_U <= 255),
+              "KIMI_TURBO_EDV_MAX_U must be 0 (off) or 31..255 unique experts per MoE layer");
 
 namespace kimi {
 

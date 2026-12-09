@@ -272,6 +272,9 @@ void prefix_cache_register_completed_blocks(
     SchedEngine* eng, SequenceState& seq, uint32_t kda_slot_at_block_end)
 {
     if (!eng || kda_slot_at_block_end == SCHED_INVALID_SLOT) return;
+    // sched_v7_seq_disable_prefix_publish (--turbo Foveated-EDV draft rows committed): the sequence's KV pages and
+    // KDA checkpoints from here on depend on its own draft tree, so they are never published as an exact prefix.
+    if (seq.no_prefix_publish) return;
 
     uint32_t completed_blocks = seq.committed_pos >> SCHED_PAGE_SHIFT;
     if (completed_blocks <= seq.prefix_cached_blocks) return;

@@ -258,6 +258,19 @@ SchedStatus sched_v7_seq_release(SchedEngine* eng, uint32_t seq_id, cudaStream_t
 // Inspects a sequence's immutable metadata snapshot.
 SchedStatus sched_v7_seq_info(const SchedEngine* eng, uint32_t seq_id, SchedSeqInfo* out_info);
 
+// Stops a live sequence from publishing anything further to the exact prefix caches: no later commit, decode or
+// prefill of it registers KV pages or KDA checkpoints in the RAM radix cache, and
+// sched_v7_seq_prefix_publish_allowed() turns 0 so the engine skips its NVMe spill too. Blocks registered before the
+// call stay valid (they were computed exactly). Sticky until the sequence is released; a new sequence in the same
+// slot starts publishable. Used for opt-in --turbo Foveated-EDV: once a C=1 verify commits a draft row computed with
+// the filtered (lossy) MoE, the sequence's KV and KDA state depend on that request's draft tree and must never be
+// served to another request as an exact prefix. Must be called in lockstep on every rank (same seq, same step).
+SchedStatus sched_v7_seq_disable_prefix_publish(SchedEngine* eng, uint32_t seq_id);
+
+// 1 if the sequence may still publish to the exact prefix caches (RAM radix / NVMe), 0 after
+// sched_v7_seq_disable_prefix_publish or for an invalid / free sequence.
+uint32_t    sched_v7_seq_prefix_publish_allowed(const SchedEngine* eng, uint32_t seq_id);
+
 // Advances GPU completion fence and reclaims all retired KDA slots with retire_epoch <= completed_epoch.
 uint32_t    sched_v7_reclaim_retired_slots(SchedEngine* eng, uint64_t completed_epoch);
 uint64_t    sched_v7_current_epoch(const SchedEngine* eng);

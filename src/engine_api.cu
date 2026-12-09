@@ -631,7 +631,8 @@ struct EngineInit {
             eng->edv_max_u = edv_max_u;
             if (cfg->rank == 0u) {
                 std::fprintf(stderr, "[turbo r0] Foveated-EDV MoE ON (lossy draft rows, opt-in): <= %u unique "
-                             "experts/layer in C=1 tree verify; row 0 exact\n", edv_max_u);
+                             "experts/layer in C=1 tree verify (default 36, valid 31..255); row 0 exact; "
+                             "requests that commit a filtered draft row skip the prefix caches\n", edv_max_u);
             }
         }
         return KIMI_FAST_OK;
@@ -2066,6 +2067,7 @@ KimiFastStatus exec_verify_local(kimi::KimiEngine* eng, const KimiStepState* hos
                                  bool sharded_scratch_synced = false) {
     if (eng->cfg.rank == 0u) eng->last_step_logprobs.clear();
     if (out_used_sharded_dyn) *out_used_sharded_dyn = false;
+    eng->last_verify_edv = false;
     const uint32_t pos_cap = (scheduler_backed && eng->sharded_kv) ? eng->max_context_tokens : eng->kv_cap;
     const uint32_t spec_cap = kimi::spec_boost::spec_horizon_row_cap(
         eng->dspark_budget_B(), host_state->kv_len, pos_cap, KIMI_IDX_KEEP, max_accept_cap);
@@ -2097,6 +2099,8 @@ KimiFastStatus exec_verify_local(kimi::KimiEngine* eng, const KimiStepState* hos
         return KIMI_FAST_ERR_CUDA;
     }
     // --turbo Foveated-EDV: arm the MoE filter with the tree's path_prob for a speculative verify, else disarm.
+    // last_verify_edv tells the caller that accepted draft rows (rows >= 1) of this verify are EDV-filtered.
+    eng->last_verify_edv = run_dspark_spec && eng->d_edv_path_prob != nullptr && eng->edv_max_u > 0u;
     if (!eng->upload_step_state(eff_state, run_dspark_spec ? draft_tree.path_prob : nullptr)) {
         return KIMI_FAST_ERR_CUDA;
     }
@@ -2508,6 +2512,8 @@ void spill_prefill_blocks_to_nvme(
     uint32_t kda_sync_slot)
 {
     if (!eng || !eng->nvme_cache || !eng->sched || kda_sync_slot == SCHED_INVALID_SLOT) return;
+    // A sequence that committed --turbo Foveated-EDV draft rows never spills (its KV / KDA state are not exact).
+    if (sched_v7_seq_prefix_publish_allowed(eng->sched, sid) == 0u) return;
     const uint32_t n_prompt = uint32_t(m.prompt_tokens.size());
     if (n_prompt < eng->nvme_min_prompt_toks) return;
     if ((end_pos & (SCHED_PAGE_TOKENS - 1u)) != 0u) return;
@@ -3536,6 +3542,22 @@ struct C1DecodeStep {
         comm_t[0] = m.next_input_token;
         for (uint32_t i = 1u; i < n_acc; i++) comm_t[i] = acc_toks[i - 1u];
 
+        // --turbo Foveated-EDV: committing any draft row (n_acc > 1) of an EDV-armed verify makes this sequence's
+        // KV pages and KDA state depend on its draft tree, so it stops publishing to the exact prefix caches (RAM
+        // radix and NVMe) before the commit below could register a block. Row 0 alone is exact: a straddling
+        // commit whose first slice holds only row 0 still registers that block boundary. n_acc and the arming are
+        // identical on every rank, so the radix caches stay in lockstep.
+        const bool edv_taint = eng->last_verify_edv && n_acc > 1u;
+        auto taint_edv = [&]() -> int32_t {
+            if (!edv_taint || sched_v7_seq_prefix_publish_allowed(eng->sched, sid) == 0u) return KIMI_BATCH_OK;
+            return sched_v7_seq_disable_prefix_publish(eng->sched, sid) == SCHED_OK ? KIMI_BATCH_OK
+                                                                                   : KIMI_BATCH_ERR_STATE;
+        };
+        if (!(may_straddle && eng->has_pending_tree_commit && k_to_blk < n_acc && k_to_blk <= 1u)) {
+            const int32_t trc = taint_edv();
+            if (trc != KIMI_BATCH_OK) return trc;
+        }
+
         auto commit_kv_from_staged_or_ctx = [&](uint32_t slice_pos, uint32_t slice_cnt,
                                                 const uint32_t* staged_acc_path,
                                                 cudaStream_t st) -> bool {
@@ -3666,6 +3688,8 @@ struct C1DecodeStep {
                 }
                 int32_t rc1 = commit_sched_slice(prev_pos, comm_t, k_to_blk, comm_t[k_to_blk], true, sh_path);
                 if (rc1 != KIMI_BATCH_OK) return rc1;
+                const int32_t trc = taint_edv();  // no-op if already tainted above (k_to_blk >= 2)
+                if (trc != KIMI_BATCH_OK) return trc;
                 if (exec_commit_local(eng, acc_path + k_to_blk, n_acc - k_to_blk, !used_sharded_dyn, false, true, false) != KIMI_FAST_OK) {
                     return KIMI_BATCH_ERR_CUDA;
                 }
