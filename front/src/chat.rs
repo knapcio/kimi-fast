@@ -1,5 +1,7 @@
-use serde::{Deserialize, Serialize};
-use serde_json::value::RawValue;
+use crate::tool_args::{
+    self, Arguments, MAX_CALL_ARGUMENT_BYTES, MAX_CALL_ARGUMENTS, MAX_REQUEST_ARGUMENT_BYTES,
+};
+use serde::Deserialize;
 use serde_json::{Map, Value};
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
@@ -13,7 +15,7 @@ pub const END_OF_MSG: &str = "<|end_of_msg|>";
 /// Character inserted into a reserved marker found in request data so that it no longer matches.
 const MARKER_BREAK: char = '\u{200b}';
 
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize)]
 pub struct ToolCall {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub id: Option<String>,
@@ -26,12 +28,11 @@ fn default_function_kind() -> String {
     String::from("function")
 }
 
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize)]
 pub struct FunctionCall {
     pub name: String,
-    /// The JSON text the client sent (a string or an object), kept as is so that the order of
-    /// the keys and the text of the values reach the renderer unchanged.
-    pub arguments: Box<RawValue>,
+    /// Read so that the order of the arguments and the text of their values survive.
+    pub arguments: Arguments,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -193,6 +194,9 @@ pub struct RenderOptions<'a> {
     pub tools: &'a [Value],
     /// Markers neutralized in request data; the structural delimiters when `None`.
     pub reserved: Option<&'a ReservedMarkers>,
+    /// Largest rendered prompt in bytes; checked after every message, before anything larger
+    /// is built or tokenized.
+    pub max_bytes: Option<usize>,
 }
 
 #[derive(Clone, Debug)]
@@ -262,17 +266,6 @@ fn sort_json(value: &mut Value) {
     }
 }
 
-fn xtml_type(value: &Value) -> &'static str {
-    match value {
-        Value::Bool(_) => "boolean",
-        Value::Null => "null",
-        Value::Number(_) => "number",
-        Value::String(_) => "string",
-        Value::Object(_) => "object",
-        Value::Array(_) => "array",
-    }
-}
-
 /// Renders a message's text. Text parts are joined before reserved markers are neutralized, so
 /// fragments split across parts cannot assemble a marker.
 fn render_content(out: &mut String, m: &ReservedMarkers, msg: &ChatMessage) -> Result<(), String> {
@@ -304,166 +297,87 @@ fn render_content(out: &mut String, m: &ReservedMarkers, msg: &ChatMessage) -> R
     Ok(())
 }
 
-/// Byte offset just past the JSON string literal that starts at `i` (`s[i] == '"'`).
-fn json_string_end(s: &str, i: usize) -> Option<usize> {
-    let b = s.as_bytes();
-    let mut j = i + 1;
-    while j < b.len() {
-        match b[j] {
-            b'\\' => j += 2,
-            b'"' => return Some(j + 1),
-            _ => j += 1,
-        }
-    }
-    None
-}
-
-/// Byte offset just past the JSON value that starts at `i`, found without parsing it.
-fn json_value_end(s: &str, i: usize) -> Option<usize> {
-    let b = s.as_bytes();
-    match *b.get(i)? {
-        b'"' => json_string_end(s, i),
-        b'{' | b'[' => {
-            let mut depth = 0usize;
-            let mut j = i;
-            while j < b.len() {
-                match b[j] {
-                    b'"' => {
-                        j = json_string_end(s, j)?;
-                        continue;
-                    }
-                    b'{' | b'[' => depth += 1,
-                    b'}' | b']' => {
-                        depth -= 1;
-                        if depth == 0 {
-                            return Some(j + 1);
-                        }
-                    }
-                    _ => {}
-                }
-                j += 1;
-            }
-            None
-        }
-        _ => {
-            let end = s[i..]
-                .find([',', '}', ']', ' ', '\t', '\n', '\r'])
-                .map_or(s.len(), |k| i + k);
-            (end > i).then_some(end)
-        }
-    }
-}
-
-/// One top-level tool-call argument: key, XTML type, and its JSON text (a string value still
-/// JSON-encoded).
-type ArgLiteral<'s> = (String, &'static str, &'s str);
-
-/// Parses a JSON object one level deep, the way the upstream chat template does: keys in their
-/// order (repeated keys kept), every value as its original JSON text. Text after the closing
-/// brace is ignored. `None` unless `s` starts with a well-formed object.
-fn parse_arguments_object(s: &str) -> Option<Vec<ArgLiteral<'_>>> {
-    let ws = |i: usize| i + s[i..].len() - s[i..].trim_start_matches([' ', '\t', '\n', '\r']).len();
-    let mut i = ws(0);
-    if s.as_bytes().get(i) != Some(&b'{') {
-        return None;
-    }
-    i = ws(i + 1);
-    let mut args = Vec::new();
-    if s.as_bytes().get(i) == Some(&b'}') {
-        return Some(args);
-    }
-    loop {
-        if s.as_bytes().get(i) != Some(&b'"') {
-            return None;
-        }
-        let key_end = json_string_end(s, i)?;
-        let key: String = serde_json::from_str(&s[i..key_end]).ok()?;
-        i = ws(key_end);
-        if s.as_bytes().get(i) != Some(&b':') {
-            return None;
-        }
-        i = ws(i + 1);
-        let end = json_value_end(s, i)?;
-        let literal = &s[i..end];
-        let ty = xtml_type(&serde_json::from_str::<Value>(literal).ok()?);
-        args.push((key, ty, literal));
-        i = ws(end);
-        match s.as_bytes().get(i) {
-            Some(b'}') => return Some(args),
-            Some(b',') => i = ws(i + 1),
-            _ => return None,
-        }
-    }
-}
-
-/// Re-spaces a JSON value the way Python's `json.dumps(value, ensure_ascii=False)` writes it:
-/// `", "` and `": "` separators, no other whitespace, strings re-encoded. Key order and number
-/// text are kept.
-fn python_json(literal: &str) -> String {
-    let mut out = String::with_capacity(literal.len() + 8);
-    let mut i = 0usize;
-    while i < literal.len() {
-        let ch = literal[i..].chars().next().unwrap_or(' ');
-        match ch {
-            '"' => {
-                let end = json_string_end(literal, i).unwrap_or(literal.len());
-                match serde_json::from_str::<String>(&literal[i..end]) {
-                    Ok(decoded) => out.push_str(&serde_json::to_string(&decoded).unwrap_or_default()),
-                    Err(_) => out.push_str(&literal[i..end]),
-                }
-                i = end;
-                continue;
-            }
-            ',' => out.push_str(", "),
-            ':' => out.push_str(": "),
-            ' ' | '\t' | '\n' | '\r' => {}
-            other => out.push(other),
-        }
-        i += ch.len_utf8();
-    }
-    out
-}
-
 fn render_arg(out: &mut String, m: &ReservedMarkers, key: &str, ty: &str, text: &str) {
     open_tag(out, m, "argument", &[("key", key), ("type", ty)]);
     out.push_str(&m.sanitize(text));
     close_tag(out, "argument");
 }
 
-/// Renders `function.arguments` as the upstream template does. A JSON string holding an object
-/// becomes one typed argument per top-level key, in order: string values decoded, other values
-/// exactly as written, so arguments this server produced render back to the markup the model
-/// generated. A JSON object sent as such renders its non-string values as Python's `json.dumps`
-/// would. Any other string (not an object, or malformed) is rendered verbatim as a raw `json`
-/// block; an empty string renders no arguments.
-fn render_call_args(out: &mut String, m: &ReservedMarkers, args: &RawValue) -> Result<(), String> {
-    let raw = args.get();
-    let (text, sent_as_object) = match raw.as_bytes().first() {
-        Some(b'"') => (serde_json::from_str::<String>(raw).map_err(|e| e.to_string())?, false),
-        Some(b'{') => (raw.to_string(), true),
-        _ => {
+/// Arguments text a request may still carry (`MAX_REQUEST_ARGUMENT_BYTES` in all).
+struct ArgumentBudget(usize);
+
+impl ArgumentBudget {
+    /// Adds `bytes` to the arguments of the current call (`call_bytes` so far).
+    fn charge(&mut self, call_bytes: &mut usize, bytes: usize) -> Result<(), String> {
+        *call_bytes += bytes;
+        if *call_bytes > MAX_CALL_ARGUMENT_BYTES {
+            return Err(format!(
+                "tool call arguments exceed the {MAX_CALL_ARGUMENT_BYTES}-byte limit of one call"
+            ));
+        }
+        self.0 = self.0.checked_sub(bytes).ok_or_else(|| {
+            format!("tool call arguments exceed {MAX_REQUEST_ARGUMENT_BYTES} bytes in one request")
+        })?;
+        Ok(())
+    }
+}
+
+/// Renders `function.arguments` as the upstream template does, in the client's order.
+/// - A JSON string holding exactly one object (this server's own output): one typed argument
+///   per top-level key in order, string values decoded, other values exactly as written, so the
+///   call renders back to the markup the model generated.
+/// - A JSON object sent as such: its members in document order, non-string values written as
+///   Python's `json.dumps` writes them.
+/// - Any other string: rendered verbatim in a raw `json` block; an empty string: no arguments.
+///
+/// A repeated key keeps its last value, at the position of its first occurrence.
+fn render_call_args(
+    out: &mut String,
+    m: &ReservedMarkers,
+    args: &Arguments,
+    budget: &mut ArgumentBudget,
+) -> Result<(), String> {
+    let mut call_bytes = 0usize;
+    match args {
+        Arguments::Text(text) => {
+            budget.charge(&mut call_bytes, text.len())?;
+            if text.is_empty() {
+                return Ok(());
+            }
+            let Some(spans) = tool_args::scan_object(text)? else {
+                open_tag(out, m, "json", &[("type", "object")]);
+                out.push_str(&m.sanitize(text));
+                close_tag(out, "json");
+                return Ok(());
+            };
+            for (key, ty, literal) in spans {
+                if ty == "string" {
+                    let value: String = serde_json::from_str(literal).unwrap_or_default();
+                    render_arg(out, m, &key, ty, &value);
+                } else {
+                    render_arg(out, m, &key, ty, literal);
+                }
+            }
+        }
+        Arguments::Object(entries) => {
+            if entries.len() > MAX_CALL_ARGUMENTS {
+                return Err(format!("a tool call has more than {MAX_CALL_ARGUMENTS} arguments"));
+            }
+            let mut text = String::new();
+            for (key, value) in entries {
+                text.clear();
+                match value {
+                    tool_args::OrderedJson::Str(s) => text.push_str(s),
+                    other => tool_args::python_dump(other, &mut text),
+                }
+                budget.charge(&mut call_bytes, key.len() + text.len())?;
+                render_arg(out, m, key, tool_args::ordered_type(value), &text);
+            }
+        }
+        Arguments::Other => {
             return Err(
                 "Kimi K3 tool call arguments must be a JSON object or JSON object string.".into(),
             );
-        }
-    };
-    if text.is_empty() {
-        return Ok(());
-    }
-    let Some(parsed) = parse_arguments_object(&text) else {
-        open_tag(out, m, "json", &[("type", "object")]);
-        out.push_str(&m.sanitize(&text));
-        close_tag(out, "json");
-        return Ok(());
-    };
-    for (key, ty, literal) in parsed {
-        if ty == "string" {
-            let value: String = serde_json::from_str(literal).unwrap_or_default();
-            render_arg(out, m, &key, ty, &value);
-        } else if sent_as_object {
-            render_arg(out, m, &key, ty, &python_json(literal));
-        } else {
-            render_arg(out, m, &key, ty, literal);
         }
     }
     Ok(())
@@ -474,6 +388,7 @@ fn render_assistant(
     m: &ReservedMarkers,
     msg: &ChatMessage,
     thinking: bool,
+    budget: &mut ArgumentBudget,
 ) -> Result<(), String> {
     if thinking {
         open_tag(out, m, "think", &[]);
@@ -495,7 +410,7 @@ fn render_assistant(
                 "call",
                 &[("tool", &call.function.name), ("index", &idx)],
             );
-            render_call_args(out, m, &call.function.arguments)?;
+            render_call_args(out, m, &call.function.arguments, budget)?;
             close_tag(out, "call");
         }
         close_tag(out, "tools");
@@ -650,6 +565,17 @@ pub fn render_kimi_k3(
         out.push_str(END_OF_MSG);
     }
 
+    let max_bytes = options.max_bytes.unwrap_or(usize::MAX);
+    let too_large = |len: usize| -> Result<(), String> {
+        if len > max_bytes {
+            return Err(format!(
+                "the rendered prompt exceeds {max_bytes} bytes, more than the context limit can hold"
+            ));
+        }
+        Ok(())
+    };
+    too_large(out.len())?;
+    let mut budget = ArgumentBudget(MAX_REQUEST_ARGUMENT_BYTES);
     let ordered = ordered_messages(messages);
     let last_assistant = ordered.iter().rposition(|(m, _)| m.role == "assistant");
     let mut new_turn_offset = 0usize;
@@ -706,7 +632,7 @@ pub fn render_kimi_k3(
                     attrs.push(("name", n));
                 }
                 open_tag(&mut out, m, "message", &attrs);
-                render_assistant(&mut out, m, msg, thinking)?;
+                render_assistant(&mut out, m, msg, thinking, &mut budget)?;
                 close_tag(&mut out, "message");
                 out.push_str(END_OF_MSG);
                 if Some(msg_idx) == last_assistant {
@@ -715,6 +641,7 @@ pub fn render_kimi_k3(
             }
             other => return Err(format!("unknown message role {other:?} at index {msg_idx}")),
         }
+        too_large(out.len())?;
     }
 
     open_tag(&mut out, m, "message", &[("role", "assistant")]);
@@ -732,8 +659,8 @@ mod tests {
     use super::*;
     use serde_json::json;
 
-    fn raw(v: Value) -> Box<RawValue> {
-        RawValue::from_string(v.to_string()).unwrap()
+    fn raw(v: Value) -> Arguments {
+        serde_json::from_str(&v.to_string()).unwrap()
     }
 
     #[test]
@@ -1313,5 +1240,93 @@ mod tests {
         assert!(r.text[r.new_turn_offset..].ends_with("<|open|>think<|sep|>"));
         let first = render_kimi_k3(&msgs[..1], &RenderOptions::default()).unwrap();
         assert_eq!(first.new_turn_offset, 0);
+    }
+
+    fn one_call(arguments: &str) -> Vec<ChatMessage> {
+        let text = format!(
+            r#"[{{"role":"user","content":"q"}},{{"role":"assistant","content":null,"tool_calls":[{{"id":"a","type":"function","function":{{"name":"f","arguments":{arguments}}}}}]}}]"#
+        );
+        serde_json::from_str(&text).unwrap()
+    }
+
+    fn rendered_call(arguments: &str) -> Result<String, String> {
+        let text = render_kimi_k3(&one_call(arguments), &RenderOptions::default())?.text;
+        let start = text.find("<|open|>call ").unwrap();
+        let end = text.find("<|close|>call<|sep|>").unwrap();
+        Ok(text[text[start..].find("<|sep|>").unwrap() + start + 7..end].to_string())
+    }
+
+    fn arg(key: &str, ty: &str, text: &str) -> String {
+        format!("<|open|>argument key=\"{key}\" type=\"{ty}\"<|sep|>{text}<|close|>argument<|sep|>")
+    }
+
+    #[test]
+    fn arguments_keep_the_parents_meaning_in_the_clients_order() {
+        // A string holding one object: order as sent, values as written.
+        assert_eq!(
+            rendered_call(r#""{\"z\": 1e2, \"a\": {\"y\": 1, \"b\": 2}, \"s\": \"t\\n\"}""#).unwrap(),
+            [arg("z", "number", "1e2"), arg("a", "object", r#"{"y": 1, "b": 2}"#), arg("s", "string", "t\n")].concat()
+        );
+        // A repeated key: one argument, the last value, at the first position (both forms).
+        let want = [arg("x", "number", "3"), arg("y", "number", "2")].concat();
+        assert_eq!(rendered_call(r#""{\"x\":1,\"y\":2,\"x\":3}""#).unwrap(), want);
+        assert_eq!(rendered_call(r#"{"x":1,"y":2,"x":3}"#).unwrap(), want);
+        // Not exactly one object: the whole string, verbatim, as before.
+        for text in [r#""{\"x\":1} trailing""#, r#""[1, 2]""#, r#""{bad""#, r#""  ""#] {
+            let inner: String = serde_json::from_str(text).unwrap();
+            assert_eq!(
+                rendered_call(text).unwrap(),
+                format!("<|open|>json type=\"object\"<|sep|>{inner}<|close|>json<|sep|>"),
+                "{text}"
+            );
+        }
+        // An empty string: no arguments, as the upstream template renders it.
+        assert_eq!(rendered_call(r#""""#).unwrap(), "");
+        // An object sent as such: values as Python's json.dumps writes them.
+        assert_eq!(
+            rendered_call(r#"{"o": {"k": [1,2], "x": "ł"}, "f": 1e2}"#).unwrap(),
+            [arg("o", "object", r#"{"k": [1, 2], "x": "ł"}"#), arg("f", "number", "100.0")].concat()
+        );
+        assert!(rendered_call("null").unwrap_err().contains("JSON object"));
+    }
+
+    #[test]
+    fn a_key_named_like_serde_internals_is_an_ordinary_key() {
+        let key = "$serde_json::private::RawValue";
+        assert_eq!(
+            rendered_call(&format!(r#"{{"x":{{"{key}":"\"ok\""}}}}"#)).unwrap(),
+            arg("x", "object", &format!(r#"{{"{key}": "\"ok\""}}"#))
+        );
+        let tools = [json!({"type": "function", "function": {"name": "f",
+            "parameters": {"type": "object", "properties": {key: {"type": "string"}}}}})];
+        let msgs = [ChatMessage::text("user", "q")];
+        let opts = RenderOptions { tools: &tools, ..Default::default() };
+        assert!(render_kimi_k3(&msgs, &opts).unwrap().text.contains(key));
+    }
+
+    #[test]
+    fn argument_and_prompt_size_are_bounded_before_tokenization() {
+        // About 10 MB of a repeated key: refused before anything is rendered per member.
+        let many = format!("{{{}}}", vec!["\"x\":0"; 1_700_000].join(","));
+        let started = std::time::Instant::now();
+        let err = rendered_call(&serde_json::to_string(&many).unwrap()).unwrap_err();
+        assert!(err.contains("4194304-byte limit"), "{err}");
+        assert!(started.elapsed() < std::time::Duration::from_secs(5));
+        let count = format!("{{{}}}", vec!["\"x\":0"; tool_args::MAX_CALL_ARGUMENTS + 1].join(","));
+        let err = rendered_call(&serde_json::to_string(&count).unwrap()).unwrap_err();
+        assert!(err.contains("more than 1024 arguments"), "{err}");
+        // Across calls the request limit applies.
+        let big = serde_json::to_string(&format!("{{\"s\":\"{}\"}}", "a".repeat(3 << 20))).unwrap();
+        let calls: Vec<String> = (0..6)
+            .map(|i| format!(r#"{{"id":"c{i}","type":"function","function":{{"name":"f","arguments":{big}}}}}"#))
+            .collect();
+        let text = format!(r#"[{{"role":"user","content":"q"}},{{"role":"assistant","tool_calls":[{}]}}]"#, calls.join(","));
+        let msgs: Vec<ChatMessage> = serde_json::from_str(&text).unwrap();
+        let err = render_kimi_k3(&msgs, &RenderOptions::default()).unwrap_err();
+        assert!(err.contains("bytes in one request"), "{err}");
+        // The rendered prompt is bounded too.
+        let msgs = [ChatMessage::text("user", "x".repeat(10_000))];
+        let opts = RenderOptions { max_bytes: Some(4_000), ..Default::default() };
+        assert!(render_kimi_k3(&msgs, &opts).unwrap_err().contains("exceeds 4000 bytes"));
     }
 }

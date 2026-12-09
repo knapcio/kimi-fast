@@ -670,6 +670,8 @@ settings are clamped by the engine's unified-RAM guard.
 - Typed `<|open|>argument>` payloads render as a JSON object in model order. String values stream character
   by character; number/boolean/null/object/array values are emitted once complete, as the model wrote them; a
   repeated key keeps its first value.
+- Because those values are passed on as written, an integer beyond 64 bits keeps all its digits and a key repeated
+  inside a nested object is not merged; parse `arguments` accordingly.
 - Raw `<|open|>json>` payloads stream verbatim with surrounding whitespace trimmed.
 
 **`finish_reason` with tool calls**

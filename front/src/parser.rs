@@ -1,5 +1,4 @@
 use serde::Serialize;
-use serde_json::Value;
 use std::collections::VecDeque;
 
 const CLOSE_THINK_XTML: &str = "<|close|>think<|sep|>";
@@ -887,7 +886,7 @@ impl ResponseParser {
                             let mut entry = String::from(call.next_entry_separator());
                             entry.push_str(&json_string(&key));
                             entry.push(':');
-                            if serde_json::from_str::<Value>(text).is_ok() {
+                            if serde_json::from_str::<serde_json::Value>(text).is_ok() {
                                 entry.push_str(text);
                             } else {
                                 entry.push_str(&json_string(&raw));
@@ -1193,6 +1192,7 @@ fn parse_attr(attrs: &str, key: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::Value;
 
     fn collect_events(evs: Vec<ParseEvent>) -> (String, String, Vec<ParsedToolCall>) {
         let (mut r, mut c) = (String::new(), String::new());
@@ -1819,5 +1819,23 @@ mod tests {
             ],
             "",
         );
+    }
+
+    #[test]
+    fn object_arguments_keep_their_text_whatever_their_keys() {
+        let raw = concat!(
+            "<|open|>tools<|sep|><|open|>call tool=\"f\" index=\"1\"<|sep|>",
+            "<|open|>argument key=\"o\" type=\"object\"<|sep|>{\"$serde_json::private::RawValue\": 1}<|close|>argument<|sep|>",
+            "<|open|>argument key=\"n\" type=\"number\"<|sep|>1e999<|close|>argument<|sep|>",
+            "<|close|>call<|sep|><|close|>tools<|sep|>",
+        );
+        let (_, _, calls) = parse_full(raw, false);
+        // A number out of range is not valid JSON for clients: it is passed on as a string.
+        assert_eq!(
+            calls[0].function.arguments,
+            r#"{"o":{"$serde_json::private::RawValue": 1},"n":"1e999"}"#
+        );
+        let v: Value = serde_json::from_str(&calls[0].function.arguments).unwrap();
+        assert!(v["o"].is_object());
     }
 }
