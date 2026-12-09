@@ -997,6 +997,16 @@ KimiFastStatus KimiEngine::run_dynamic_ctx_v6_pass(const KimiStepState& eff_stat
         if (sampling_temp <= 0.0f) {
             launch_vocab_local_argmax(logits_local, vocab_offset, vocab_count,
                                       argmax_val, argmax_id, d_state, M, st);
+            if (attn_res_take_launch_error() != cudaSuccess) {
+                if (rdma_enabled && comm) {
+                    kimi_comm_v5_inject_error(comm, COMM_V5_ERR_STOPPED);
+                }
+                if (opt_tap_ov) {
+                    (void)cudaStreamSynchronize(stream_side);
+                }
+                (void)cudaStreamSynchronize(st);
+                return KIMI_FAST_ERR_CUDA;
+            }
             if (rdma_enabled) {
                 launch_comm_v5_argmax_allgather(comm_mem, argmax_val, argmax_id,
                                                 d_state, M, d_out_tokens, COMM_V5_SLOT_ARGMAX_AG, st);
