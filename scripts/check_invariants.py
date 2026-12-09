@@ -5,15 +5,20 @@ Python 3 standard library only (zero external dependencies).
 
 Checks:
   1. Invariant 1 — Draft ON vs Draft OFF:
-     100% identical outputs across 20 deterministic prompts (T=0, max_tokens=64, seed=42).
-     Provide --no-draft-url <URL> or --restart-no-draft-cmd <CMD> (and optional
-     --restart-draft-on-cmd <CMD>) to run both arms; otherwise marked SKIP (or FAIL
-     with --require-draft-off).
+     100% identical outputs and completion-token counts across 20 deterministic prompts
+     (T=0, max_tokens=64, seed=42). Provide --no-draft-url <URL> or --restart-no-draft-cmd <CMD>
+     (and optional --restart-draft-on-cmd <CMD>) to run both arms; otherwise marked SKIP (or FAIL
+     with --require-draft-off). The arms must be distinct: the server-reported draft counters
+     (`usage.step_stats.draft_tokens`, or `usage.speculative.drafted`) must be positive in the ON arm
+     and zero on every OFF-arm request, and --no-draft-url equal to --url without a restart hook
+     FAILS. --allow-self-compare runs such a self-comparison as a smoke test, reported NOT RUN.
   2. Invariant 2 — C=1 vs C=4:
      4 concurrent deterministic prompts at C=4 must match C=1 outputs 100% identically.
   3. Invariant 3 — Prefix Cache Hit vs Cold Scratch (8K & 32K):
-     Fresh cold prompt (cached_tokens == 0) vs warm cached repeat (cached_tokens > 0)
-     must produce 100% identical outputs at both ~8K and ~32K context.
+     Fresh cold prompt (cached_tokens == 0) vs warm cached repeat must produce 100% identical
+     outputs at both ~8K and ~32K context. The warm hit must be a positive whole number of 256-token
+     cache blocks that leaves at least the final prompt token to compute:
+     0 < cached_tokens <= 256 * floor((prompt_tokens - 1) / 256), cached_tokens % 256 == 0.
   4. Invariant 4 — Repeatability:
      2 consecutive runs of the same prompts produce 100% identical outputs.
   5. Golden Baseline (tests/golden_20.json):
@@ -29,7 +34,7 @@ that issued it (row 0 covers the shared C=1 sweep). An engine that fails every r
 pass by producing identical empty outputs on every arm.
 
 Prints a clean Markdown PASS/FAIL summary table ready to paste into a GitHub PR, followed by a warning
-that names every SKIPPED check and why. `--self-test` runs an offline test of the stream parser and the
+that names every SKIPPED or NOT RUN check and why. A NOT RUN check makes the result non-PASS (exit 3). `--self-test` runs an offline test of the stream parser and the
 summary against canned streams and a local fake server.
 """
 
@@ -46,6 +51,7 @@ import subprocess
 import sys
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 import uuid
 from dataclasses import asdict, dataclass
@@ -320,6 +326,13 @@ SPEED_GUARD_IDS = [
 ]
 
 
+# The radix prefix cache restores whole blocks of this many tokens (sched_v7 SCHED_PAGE_TOKENS) and never the
+# final prompt token, which always runs to produce the first logit (prefix_cache_lookup_and_pin).
+PREFIX_BLOCK_TOKENS = 256
+
+EXIT_NOT_RUN = 3
+
+
 # ---------------------------------------------------------------------------
 # HTTP / SSE client (stdlib only)
 # ---------------------------------------------------------------------------
@@ -570,10 +583,12 @@ def run_chat_stream(
     completion_tokens = int(usage.get("completion_tokens") or 0)
     ptd = usage.get("prompt_tokens_details") or {}
     cached_tokens = int(ptd.get("cached_tokens") or 0)
+    # The server omits both objects when the request ran no speculative step, so absence means zero drafts.
     step_stats = usage.get("step_stats") or {}
+    speculative = usage.get("speculative") or {}
     steps = int(step_stats.get("steps") or 0)
-    draft_tokens = int(step_stats.get("draft_tokens") or 0)
-    accepted_tokens = int(step_stats.get("accepted_tokens") or 0)
+    draft_tokens = max(int(step_stats.get("draft_tokens") or 0), int(speculative.get("drafted") or 0))
+    accepted_tokens = max(int(step_stats.get("accepted_tokens") or 0), int(speculative.get("accepted") or 0))
 
     decode_tokens = max(completion_tokens - 1, 0)
     ms_per_step: Optional[float] = None
@@ -766,6 +781,76 @@ def compare_arms(
     return identical, errs
 
 
+def normalize_url(url: str) -> str:
+    """scheme://host:port/path with loopback aliases folded, so two spellings of one server compare equal."""
+    parts = urllib.parse.urlsplit(url.strip())
+    scheme = (parts.scheme or "http").lower()
+    host = (parts.hostname or "").lower()
+    if host in ("localhost", "::1", "0.0.0.0", "127.0.0.1"):
+        host = "127.0.0.1"
+    port = parts.port or (443 if scheme == "https" else 80)
+    return f"{scheme}://{host}:{port}{parts.path.rstrip('/')}"
+
+
+def check_draft_arms(
+    pids: Sequence[str],
+    on_results: Dict[str, CompletionResult],
+    off_results: Dict[str, CompletionResult],
+) -> Tuple[List[str], str]:
+    """The ON arm must have drafted and the OFF arm must not have: server-reported draft counters, per request.
+
+    Also requires equal completion-token counts per prompt (identical text from different token IDs differs here).
+    Returns (errors, summary note).
+    """
+    errs: List[str] = []
+    on_drafts = sum(on_results[p].draft_tokens for p in pids if p in on_results)
+    on_drafting = sum(1 for p in pids if p in on_results and on_results[p].draft_tokens > 0)
+    if on_drafts <= 0:
+        errs.append(
+            "DRAFT_ON_ARM_DID_NOT_DRAFT: the Draft ON arm reported 0 draft tokens over "
+            f"{sum(1 for p in pids if p in on_results)} requests (usage.step_stats / usage.speculative), "
+            "so the comparison does not exercise speculative decoding"
+        )
+    off_drafting = [p for p in pids if p in off_results and off_results[p].draft_tokens > 0]
+    for p in off_drafting:
+        errs.append(f"DRAFT_OFF_ARM_DRAFTED `{p}`: the Draft OFF arm reported {off_results[p].draft_tokens} draft tokens")
+    for p in pids:
+        a, b = on_results.get(p), off_results.get(p)
+        if a is not None and b is not None and a.completion_tokens != b.completion_tokens:
+            errs.append(
+                f"TOKEN_COUNT_MISMATCH `{p}`: Draft_ON completion_tokens={a.completion_tokens} "
+                f"!= Draft_OFF completion_tokens={b.completion_tokens}"
+            )
+    note = (f"ON arm drafted {on_drafts} tokens on {on_drafting}/{len(pids)} prompts; "
+            f"OFF arm drafted on {len(off_drafting)}/{len(pids)}")
+    return errs, note
+
+
+def check_prefix_hit(tag: str, cold: CompletionResult, warm: CompletionResult) -> List[str]:
+    """A warm repeat restores a positive whole number of cache blocks and never the final prompt token.
+
+    The exact hit length also depends on which block boundaries hold a KDA checkpoint (prefill chunk ends, checkpoint
+    thinning under pool pressure), so only the block granularity and the upper bound are required.
+    """
+    errs: List[str] = []
+    if cold.cached_tokens != 0:
+        errs.append(f"PREFIX_COLD_NOT_FRESH `{tag}`: expected cached_tokens==0 on fresh nonce, got {cold.cached_tokens}")
+    if warm.prompt_tokens != cold.prompt_tokens or warm.prompt_tokens <= 0:
+        errs.append(f"PREFIX_PROMPT_MISMATCH `{tag}`: cold prompt_tokens={cold.prompt_tokens}, "
+                    f"warm prompt_tokens={warm.prompt_tokens}")
+    hit = warm.cached_tokens
+    max_hit = PREFIX_BLOCK_TOKENS * ((warm.prompt_tokens - 1) // PREFIX_BLOCK_TOKENS) if warm.prompt_tokens > 0 else 0
+    if hit <= 0:
+        errs.append(f"PREFIX_WARM_NO_HIT `{tag}`: expected cached_tokens>0 on repeat, got {hit}")
+    elif hit % PREFIX_BLOCK_TOKENS != 0:
+        errs.append(f"PREFIX_HIT_NOT_BLOCK_ALIGNED `{tag}`: cached_tokens={hit} is not a multiple of "
+                    f"{PREFIX_BLOCK_TOKENS}")
+    elif hit > max_hit:
+        errs.append(f"PREFIX_HIT_TOO_LONG `{tag}`: cached_tokens={hit} exceeds {max_hit} "
+                    f"(whole blocks before the final token of a {warm.prompt_tokens}-token prompt)")
+    return errs
+
+
 def serialize_golden_record(r: CompletionResult) -> Dict[str, Any]:
     return {
         "prompt_id": r.prompt_id,
@@ -789,6 +874,7 @@ def _print_markdown_summary(rows: List[Tuple[str, str, str]], elapsed_s: float) 
         lines.append(f"| {name} | **{status}** | {details} |")
     lines.append("")
     skipped = [(name, details) for name, status, details in rows if status == "SKIP"]
+    not_run = [(name, details) for name, status, details in rows if status == "NOT RUN"]
     failed = [name for name, status, _ in rows if status == "FAIL"]
     if skipped:
         lines.append(
@@ -798,8 +884,15 @@ def _print_markdown_summary(rows: List[Tuple[str, str, str]], elapsed_s: float) 
         for name, details in skipped:
             lines.append(f"> - **{name}**: {details}")
         lines.append("")
+    if not_run:
+        lines.append(f"> **{len(not_run)} of {len(rows)} checks were NOT RUN as specified, so the result is not PASS:**")
+        for name, details in not_run:
+            lines.append(f"> - **{name}**: {details}")
+        lines.append("")
     if failed:
         verdict = f"FAIL ({len(failed)} failed: {', '.join(failed)})"
+    elif not_run:
+        verdict = f"NOT PASS ({len(not_run)} NOT RUN: {', '.join(name for name, _ in not_run)})"
     elif skipped:
         verdict = f"PASS with {len(skipped)} SKIPPED (see the warning above)"
     else:
@@ -831,26 +924,40 @@ def _finish(reason: str = "stop") -> Dict[str, Any]:
     return {"object": "chat.completion.chunk", "choices": [{"index": 0, "delta": {}, "finish_reason": reason}]}
 
 
-def _usage(completion_tokens: int, cached: int = 0) -> Dict[str, Any]:
-    return {
-        "object": "chat.completion.chunk",
-        "choices": [],
-        "usage": {
-            "prompt_tokens": 10,
-            "completion_tokens": completion_tokens,
-            "prompt_tokens_details": {"cached_tokens": cached},
-            "step_stats": {"steps": max(completion_tokens - 1, 1), "draft_tokens": 0, "accepted_tokens": 0},
-        },
-    }
+def _usage(completion_tokens: int, cached: int = 0, prompt_tokens: int = 10, drafts: int = 0) -> Dict[str, Any]:
+    usage: Dict[str, Any] = {"prompt_tokens": prompt_tokens, "completion_tokens": completion_tokens}
+    if cached:
+        usage["prompt_tokens_details"] = {"cached_tokens": cached}
+    if drafts:
+        # Like the server: both counter objects appear only for requests that ran speculative steps.
+        steps = max(completion_tokens - 1, 1)
+        usage["step_stats"] = {"steps": steps, "draft_tokens": drafts, "accepted_tokens": min(drafts, steps)}
+        usage["speculative"] = {"steps": steps, "drafted": drafts, "accepted": min(drafts, steps)}
+    return {"object": "chat.completion.chunk", "choices": [], "usage": usage}
 
 
-def _run_fake_suite(mode: str, extra_args: Sequence[str]) -> Tuple[int, str]:
-    """Runs main() against a local stdlib HTTP server. mode: "ok" (deterministic answers) or "error" (every
-    completion ends in an in-stream error frame). Returns (exit code, Markdown summary)."""
-    import contextlib
+@dataclass
+class FakeServerCfg:
+    """Behaviour of one fake server. error: every completion ends in an in-stream error frame. drafts: draft tokens
+    reported per request (0 = the counters are omitted, as for a server that does not draft). cached: "blocks" reports
+    whole 256-token blocks short of the final prompt token on a repeat, "bad8" reports 8, "over" whole blocks that
+    include the final prompt token."""
+    error: bool = False
+    drafts: int = 0
+    cached: str = "blocks"
+
+
+def _fake_cached_tokens(cfg: FakeServerCfg, prompt_tokens: int) -> int:
+    if cfg.cached == "bad8":
+        return 8
+    if cfg.cached == "over":
+        return PREFIX_BLOCK_TOKENS * ((prompt_tokens + PREFIX_BLOCK_TOKENS - 1) // PREFIX_BLOCK_TOKENS)
+    return PREFIX_BLOCK_TOKENS * ((prompt_tokens - 1) // PREFIX_BLOCK_TOKENS)
+
+
+def _start_fake_server(cfg: FakeServerCfg) -> Any:
+    """Starts a local stdlib HTTP server with deterministic answers; returns the server (url via server_address)."""
     import http.server
-    import io
-    import tempfile
     import threading
 
     seen: set = set()
@@ -880,33 +987,91 @@ def _run_fake_suite(mode: str, extra_args: Sequence[str]) -> Tuple[int, str]:
         def do_POST(self) -> None:
             req = json.loads(self.rfile.read(int(self.headers.get("Content-Length") or 0)))
             key = json.dumps(req["messages"], sort_keys=True)
-            if mode == "error":
+            if cfg.error:
                 frames = _sse({"error": {"message": "engine step failed", "type": "server_error"}}, "[DONE]")
             else:
+                prompt_tokens = max(1, len(key) // 4)
                 with seen_lock:
-                    cached = 8 if key in seen else 0
+                    cached = _fake_cached_tokens(cfg, prompt_tokens) if key in seen else 0
                     seen.add(key)
                 text = "answer-" + hashlib.sha256(key.encode()).hexdigest()[:8]
                 frames = _sse(_delta(content=text[:4]), _delta(content=text[4:]), _finish("stop"),
-                              _usage(2, cached), "[DONE]")
+                              _usage(2, cached, prompt_tokens, cfg.drafts), "[DONE]")
             self._send(200, "text/event-stream", b"".join(frames))
 
     srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
-    th = threading.Thread(target=srv.serve_forever, daemon=True)
-    th.start()
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    return srv
+
+
+def _run_fake_suite(on: FakeServerCfg, extra_args: Sequence[str], off: Optional[FakeServerCfg] = None,
+                    same_server_off: bool = False) -> Tuple[int, str]:
+    """Runs main() against fake servers: `on` serves --url; `off` (when given) serves --no-draft-url, and
+    same_server_off passes --url again as --no-draft-url. Returns (exit code, Markdown summary + output)."""
+    import contextlib
+    import io
+    import tempfile
+
+    servers = [_start_fake_server(on)]
+    url = f"http://127.0.0.1:{servers[0].server_address[1]}"
+    args = list(extra_args)
+    if off is not None:
+        servers.append(_start_fake_server(off))
+        args += ["--no-draft-url", f"http://localhost:{servers[1].server_address[1]}/"]
+    elif same_server_off:
+        args += ["--no-draft-url", url.replace("127.0.0.1", "localhost") + "/"]
     try:
         with tempfile.TemporaryDirectory() as td:
             md_path = os.path.join(td, "summary.md")
-            argv = ["--url", f"http://127.0.0.1:{srv.server_address[1]}", "--golden", os.path.join(td, "missing.json"),
-                    "--out-md", md_path, "--timeout", "10", *extra_args]
+            argv = ["--url", url, "--golden", os.path.join(td, "missing.json"),
+                    "--out-md", md_path, "--timeout", "10", *args]
             sink = io.StringIO()
             with contextlib.redirect_stdout(sink), contextlib.redirect_stderr(sink):
                 rc = main(argv)
             md = Path(md_path).read_text(encoding="utf-8") if os.path.exists(md_path) else ""
             return rc, md + "\n" + sink.getvalue()
     finally:
-        srv.shutdown()
-        srv.server_close()
+        for srv in servers:
+            srv.shutdown()
+            srv.server_close()
+
+
+def _row_status(out: str, row: str) -> str:
+    for ln in out.splitlines():
+        if ln.startswith(f"| {row}"):
+            cells = [c.strip() for c in ln.split("|")]
+            return cells[2].strip("*") if len(cells) > 2 else ""
+    return ""
+
+
+def _self_test_draft_arms(expect: Any) -> None:
+    """Invariant 1 must PASS only for distinct arms that drafted (ON) and did not (OFF)."""
+    inv1 = "1. Invariant: Draft ON vs Draft OFF"
+    base = ["--skip-speed", "--skip-longctx"]
+    rc, out = _run_fake_suite(FakeServerCfg(drafts=5), base, off=FakeServerCfg(drafts=0))
+    expect("distinct arms, ON drafted, OFF did not: Invariant 1 PASS", rc == 0 and _row_status(out, inv1) == "PASS",
+           f"rc={rc}\n{out}")
+    rc, out = _run_fake_suite(FakeServerCfg(drafts=5), base, same_server_off=True)
+    expect("--no-draft-url naming the ON server: Invariant 1 FAIL", rc == 1 and _row_status(out, inv1) == "FAIL"
+           and "INVARIANT_1_SAME_SERVER" in out, f"rc={rc}\n{out}")
+    rc, out = _run_fake_suite(FakeServerCfg(drafts=5), base + ["--allow-self-compare"], same_server_off=True)
+    expect("self-comparison opt-out: Invariant 1 NOT RUN, result not PASS",
+           rc == EXIT_NOT_RUN and _row_status(out, inv1) == "NOT RUN" and "Result: NOT PASS" in out, f"rc={rc}\n{out}")
+    rc, out = _run_fake_suite(FakeServerCfg(drafts=0), base, off=FakeServerCfg(drafts=0))
+    expect("ON arm with zero drafts: Invariant 1 FAIL", rc == 1 and _row_status(out, inv1) == "FAIL"
+           and "DRAFT_ON_ARM_DID_NOT_DRAFT" in out, f"rc={rc}\n{out}")
+    rc, out = _run_fake_suite(FakeServerCfg(drafts=5), base, off=FakeServerCfg(drafts=5))
+    expect("OFF arm that drafted: Invariant 1 FAIL", rc == 1 and _row_status(out, inv1) == "FAIL"
+           and "DRAFT_OFF_ARM_DRAFTED" in out, f"rc={rc}\n{out}")
+
+
+def _self_test_prefix_hits(expect: Any) -> None:
+    """Invariant 3 must reject hit lengths the block cache cannot produce."""
+    pfx = "3. Invariant: Prefix Cache"
+    for cached, code in (("bad8", "PREFIX_HIT_NOT_BLOCK_ALIGNED"), ("over", "PREFIX_HIT_TOO_LONG")):
+        rc, out = _run_fake_suite(FakeServerCfg(cached=cached), ["--skip-speed"])
+        expect(f"prefix hit '{cached}': Invariant 3 FAIL ({code})",
+               rc == 1 and _row_status(out, pfx) == "FAIL" and code in out, f"rc={rc}\n{out}")
 
 
 def run_self_test() -> int:
@@ -965,17 +1130,24 @@ def run_self_test() -> int:
                    "--url", "http://127.0.0.1:9"])
     expect("--require-golden with a missing file exits non-zero", rc != 0, f"rc={rc}")
 
-    rc, out = _run_fake_suite("error", [])
+    expect("normalize_url folds loopback spellings", normalize_url("http://localhost:8199/") ==
+           normalize_url("http://127.0.0.1:8199") != normalize_url("http://127.0.0.1:8200"))
+
+    rc, out = _run_fake_suite(FakeServerCfg(error=True), [])
     expect("engine failing every request in-stream: suite FAILS", rc == 1, f"rc={rc}\n{out}")
     for row in ("0. C=1 sweep", "2. Invariant: C=1 vs C=4", "3. Invariant: Prefix Cache", "4. Invariant: Repeatability",
                 "6. Quick Speed Guard"):
         expect(f"  row '{row}' is FAIL", any(ln.startswith(f"| {row}") and "**FAIL**" in ln for ln in out.splitlines()))
     expect("  STREAM_ERROR_FRAME reported", "STREAM_ERROR_FRAME" in out)
 
-    rc, out = _run_fake_suite("ok", ["--skip-speed"])
+    rc, out = _run_fake_suite(FakeServerCfg(), ["--skip-speed"])
     expect("healthy fake engine: suite passes", rc == 0, f"rc={rc}\n{out}")
     expect("  missing golden is reported as SKIPPED", "**5. Golden Baseline (20 prompts)**: golden file" in out
            and "PASS with 3 SKIPPED" in out, out)
+    expect("  block-aligned prefix hits pass", _row_status(out, "3. Invariant: Prefix Cache") == "PASS", out)
+
+    _self_test_draft_arms(expect)
+    _self_test_prefix_hits(expect)
 
     print("")
     if failures:
@@ -1006,6 +1178,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     ap.add_argument("--restart-no-draft-cmd", default=None, help="Optional shell hook to restart server with Draft OFF for Invariant 1")
     ap.add_argument("--restart-draft-on-cmd", default=None, help="Optional shell hook to restore Draft ON after Invariant 1")
     ap.add_argument("--require-draft-off", action="store_true", help="Fail if Invariant 1 (Draft OFF) cannot run")
+    ap.add_argument("--allow-self-compare", action="store_true",
+                    help="Run Invariant 1 although --no-draft-url is the --url server (smoke test only): the check "
+                         "is reported NOT RUN and the result is never PASS")
     ap.add_argument("--require-golden", action="store_true", help="Fail if golden file does not exist yet")
     ap.add_argument("--skip-longctx", action="store_true", help="Skip Invariant 3 (8K/32K prefix cache check)")
     ap.add_argument("--skip-speed", action="store_true", help="Skip Check 6 (Quick Speed Guard)")
@@ -1100,14 +1275,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 pfx_errors.extend(e for e in (cold_err, warm_err) if e)
                 pfx_notes.append(f"{tag}: request failed")
                 continue
-            if cold.cached_tokens != 0:
-                pfx_errors.append(
-                    f"PREFIX_COLD_NOT_FRESH `{tag}`: expected cached_tokens==0 on fresh nonce, got {cold.cached_tokens}"
-                )
-            if warm.cached_tokens <= 0:
-                pfx_errors.append(
-                    f"PREFIX_WARM_NO_HIT `{tag}`: expected cached_tokens>0 on repeat, got {warm.cached_tokens}"
-                )
+            pfx_errors.extend(check_prefix_hit(tag, cold, warm))
             diff_err = compare_pair(f"{tag}_cold", asdict(cold), f"{tag}_warm", asdict(warm))
             if diff_err:
                 pfx_errors.append(diff_err)
@@ -1194,7 +1362,19 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     # Check 1: Invariant 1 — Draft ON vs Draft OFF (20 prompts)
     # ------------------------------------------------------------------
     inv1_row: Tuple[str, str, str]
-    if args.no_draft_url or args.restart_no_draft_cmd:
+    inv1_name = "1. Invariant: Draft ON vs Draft OFF"
+    # Without a restart hook the OFF arm is whatever already serves --no-draft-url: it must be another server.
+    self_compare = bool(args.no_draft_url) and not args.restart_no_draft_cmd and (
+        normalize_url(args.no_draft_url) == normalize_url(args.url))
+    if self_compare and not args.allow_self_compare:
+        any_fail = True
+        detailed_errors.append(
+            f"INVARIANT_1_SAME_SERVER: --no-draft-url {args.no_draft_url} is the Draft ON server {args.url} and no "
+            "--restart-no-draft-cmd was given, so both arms would be one server. Point --no-draft-url at a Draft OFF "
+            "server, or pass --allow-self-compare to run it as a smoke test (reported NOT RUN)."
+        )
+        inv1_row = (inv1_name, "FAIL", "--no-draft-url is the Draft ON server (no restart hook)")
+    elif args.no_draft_url or args.restart_no_draft_cmd:
         print("[STEP] Invariant 1: Draft ON vs Draft OFF (20 prompts)...")
         no_draft_url = args.no_draft_url or args.url
         try:
@@ -1207,13 +1387,21 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             )
             inv1_same, inv1_diffs = compare_arms(all_pids, "Draft_ON", c1_results, "Draft_OFF", nd_results)
             inv1_diffs = [nd_errors[pid] for pid in all_pids if pid in nd_errors] + inv1_diffs
-            if inv1_diffs:
+            arm_errs, arm_note = check_draft_arms(all_pids, c1_results, nd_results)
+            if self_compare:
+                # --allow-self-compare: one server on both arms proves nothing about drafting, whatever it returns.
+                detailed_errors.extend(inv1_diffs + arm_errs)
+                inv1_row = (inv1_name, "NOT RUN",
+                            f"self-comparison of {args.url} (--allow-self-compare): {inv1_same}/{len(PROMPTS_20)} "
+                            f"identical; {arm_note}")
+            elif inv1_diffs or arm_errs:
                 any_fail = True
-                detailed_errors.extend(inv1_diffs)
+                detailed_errors.extend(inv1_diffs + arm_errs)
                 nd_note = f", {len(nd_errors)} Draft OFF request(s) failed" if nd_errors else ""
-                inv1_row = ("1. Invariant: Draft ON vs Draft OFF", "FAIL", f"{inv1_same}/{len(PROMPTS_20)} identical{nd_note}")
+                inv1_row = (inv1_name, "FAIL", f"{inv1_same}/{len(PROMPTS_20)} identical{nd_note}; {arm_note}")
             else:
-                inv1_row = ("1. Invariant: Draft ON vs Draft OFF", "PASS", f"{len(PROMPTS_20)}/{len(PROMPTS_20)} identical (100% SHA256 match)")
+                inv1_row = (inv1_name, "PASS", f"{len(PROMPTS_20)}/{len(PROMPTS_20)} identical (100% SHA256 match, "
+                                               f"equal token counts); {arm_note}")
         finally:
             if args.restart_draft_on_cmd:
                 subprocess.run(args.restart_draft_on_cmd, shell=True, check=True)
@@ -1222,9 +1410,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         if args.require_draft_off:
             any_fail = True
             detailed_errors.append("INVARIANT_1_MISSING: pass --no-draft-url or --restart-no-draft-cmd")
-            inv1_row = ("1. Invariant: Draft ON vs Draft OFF", "FAIL", "no Draft OFF endpoint configured (--require-draft-off)")
+            inv1_row = (inv1_name, "FAIL", "no Draft OFF endpoint configured (--require-draft-off)")
         else:
-            inv1_row = ("1. Invariant: Draft ON vs Draft OFF", "SKIP", "pass --no-draft-url or --restart-no-draft-cmd to enable")
+            inv1_row = (inv1_name, "SKIP", "pass --no-draft-url or --restart-no-draft-cmd to enable")
 
     # The C=1 sweep and Check 1 head the summary
     summary_rows[0:0] = [sweep_row, inv1_row]
@@ -1349,7 +1537,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     if args.out_md:
         Path(args.out_md).write_text(md + "\n", encoding="utf-8")
 
-    return 1 if any_fail else 0
+    if any_fail:
+        return 1
+    return EXIT_NOT_RUN if any(status == "NOT RUN" for _, status, _ in summary_rows) else 0
 
 
 if __name__ == "__main__":

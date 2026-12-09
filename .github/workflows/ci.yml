@@ -47,6 +47,12 @@ jobs:
       - name: Build and run spec_boost_v7 host tests (CUDA header stand-ins)
         run: make -C spec_boost_v7 test_host HOST_STUBS=1
 
+      - name: Build and run dspark_tree host tests (CUDA header stand-ins)
+        run: make -C dspark_tree test_host HOST_STUBS=1
+
+      - name: Build and run host tests with a non-default C=1 horizon cost model
+        run: make test-host-horizon-variant
+
   code-guards:
     name: Static Code-Health & Env-Var Guards
     runs-on: ubuntu-latest
@@ -63,8 +69,14 @@ jobs:
 
       - name: Verify test & gate script syntax
         run: |
-          python3 -m py_compile scripts/ci_guard.py scripts/check_invariants.py
+          python3 -m py_compile scripts/ci_guard.py scripts/check_invariants.py scripts/check_gate_result.py
           bash -n scripts/run_gate.sh
+
+      - name: Run check_invariants self-test (offline fake servers)
+        run: python3 scripts/check_invariants.py --self-test
+
+      - name: Run release gate self-test (stub server and stub speedbench)
+        run: bash scripts/run_gate.sh --self-test
 
       - name: Run ci_guard self-test
         run: python3 scripts/ci_guard.py --self-test
