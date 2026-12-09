@@ -152,10 +152,15 @@ RANK=0
 ~/bin/kimi_pack_v6 --verify ~/models/kimi-pack-v6/rank${RANK}.kimi --verify-tensors
 ```
 
+- `kimi_pack_v6` writes to a temporary file next to `--out` and renames it over `--out` only after the whole pack is
+  written and synced to disk. Re-packing over an existing file keeps the old one intact until then, and a failed run
+  (for example a full disk) removes the temporary file and leaves `--out` as it was. Re-packing therefore needs free
+  space for a second copy (up to `~100 GB`) while it runs. `--out` must be a regular file path, not a symlink.
 - A good file prints `[kimi_pack_v6 --verify] PASS <path> [DIRECT_VMM]` and exits `0`. Anything else prints
   `FAILED` and exits `1`. Do not launch a rank whose file did not pass.
 - `--verify` checks the header, manifest and section checksums. `--verify-tensors` adds every per-tensor checksum.
-- The engine re-checks the header, manifest and section checksums on every boot and refuses a corrupted file.
+- The engine re-checks the header, manifest and section checksums on every boot and refuses a corrupted file: the
+  rank fails to start (see below).
 
 At launch the engine looks for the packed file in this order:
 
@@ -164,10 +169,19 @@ At launch the engine looks for the packed file in this order:
 2. `<model_dir>/rank{rank}.kimi`
 3. `<model_dir>/../kimi-pack-v6/rank{rank}.kimi`
 
-If it finds none, or the file fails to load, it falls back to streaming the safetensors checkpoint. A missing file is
-not reported (a load failure logs a `[pack_v6 bridge]` line), so check that the files exist;
-[`scripts/cluster_6x.sh`](#scripted-start-and-stop) does this for you. Re-run `kimi_pack_v6` and `--verify` whenever
-you replace the source weights.
+With `KIMI_FAST_PACK_DIR` set, only that directory is used. Otherwise the engine takes the first of 2 and 3 that
+exists. Anything at that path counts as this rank's pack, including a directory or a dangling symlink.
+
+- **No pack file** (or `KIMI_FAST_PACK_DIR=off`): the rank streams the safetensors checkpoint and logs a
+  `[pack_v6 bridge] r<rank>: no pack at ...` line. This is not the measured configuration (see above).
+- **A pack file that fails to load or validate** (read error, short file, checksum mismatch, wrong rank or world size,
+  unsupported flags, missing tensor): the engine does **not** fall back. It logs a `[pack_v6 bridge] <path>: <reason>`
+  line, then `pack <path> is present but failed to load or validate`, and `init` fails with an I/O error, so the rank
+  does not start. Re-pack and `--verify` the file, remove it, or set `KIMI_FAST_PACK_DIR=off` to boot from the
+  safetensors on purpose.
+
+[`scripts/cluster_6x.sh`](#scripted-start-and-stop) checks for the files the same way before it starts anything.
+Re-run `kimi_pack_v6` and `--verify` whenever you replace the source weights.
 
 ### Optional: CompactExpertScales packs
 
@@ -310,7 +324,8 @@ Our packed `v1.4.0` runs were healthy `18–19 s` (default) and `16 s` (`--turbo
 - `kimi-serve` and `libkimi_fast.so` exist and have the same SHA-256 on every node.
 - The model's `config.json`, the drafter's `model.safetensors` and the rank's packed file exist. It looks for the
   packed file in the same order as the engine and prints the path it found. Set `CLUSTER_REQUIRE_PACK=0` to allow a
-  start without one.
+  start without one. Something at the pack path that is not a readable regular file (for example a dangling symlink)
+  always stops the start, because the engine would refuse it.
 - The 6 hosts are distinct, and every peer is a valid `IPv4:port`.
 - No rank is already running, and every node has `MemAvailable >= 100 GiB`.
 
@@ -420,7 +435,9 @@ How probes share the engine with real traffic:
   while a regular request is waiting. The next free slot then goes to that request, so probes cannot starve real
   traffic.
 - A probe still needs a free sequence slot. If all slots stay busy with long generations for longer than
-  `timeout_ms`, it reports `503`. Size `timeout_ms` for the expected worst-case wait under load.
+  `timeout_ms` but the scheduler completed batch steps meanwhile, it reports
+  `200 {"status":"busy","detail":...,"elapsed_ms":...,"timeout_ms":...}`: the engine is healthy and making progress.
+  If no batch step completed while it waited, it reports `503`.
 - In single-stream mode the probe waits for the engine like any other request.
 
 What happens on a timeout:
@@ -616,10 +633,14 @@ settings are clamped by the engine's unified-RAM guard.
 
 **Defaults and errors**
 
-- `temperature` defaults to `0.0` (deterministic greedy). `seed` defaults to `0` with counter-based `Philox4x32`
-  sampling.
+- `temperature` defaults to `0.0` (deterministic greedy). Sampling uses counter-based `Philox4x32`; a request with
+  `temperature > 0` and no `seed` gets a fresh random seed, so pass `seed` for reproducible samples.
 - Unknown `model` IDs return HTTP `404`.
-- Invalid sampling parameters, or prompts exceeding `--max-model-len`, return HTTP `400`.
+- Invalid sampling parameters, or prompts exceeding `--max-model-len`, return HTTP `400`. `temperature > 0` is
+  rejected with `400` in single-stream mode (`KIMI_SERVE_SINGLE_STREAM=1`), which decodes greedily.
+- `stop` accepts at most `16` strings of at most `1024` bytes each (`400` otherwise).
+- A request head must arrive within `30 s` (this also closes idle keep-alive connections) and the request body within
+  `60 s` (`408` otherwise). Neither limit applies while a response is being generated or streamed.
 - Queue overload (`max_in_flight=64`) is rejected with HTTP `503` before prompt tokenization.
 
 **Not supported**
@@ -667,7 +688,7 @@ The defaults below apply when the variable is unset. Set engine configuration co
 |---|---|---|
 | `KIMI_FAST_LIB` | Library search path | Selects the engine shared library when `--lib` is omitted. |
 | `KIMI_FAST_PEERS` | Empty | Supplies the rank-ordered peer list for `kimi-serve` when `--peers` is omitted. |
-| `KIMI_FAST_PACK_DIR` | Auto-discover | Searches for rank shards in the model directory and its sibling `kimi-pack-v6`. Set to `off`, `none`, or `0` to disable packed loading. |
+| `KIMI_FAST_PACK_DIR` | Auto-discover | Searches for rank shards in the model directory and its sibling `kimi-pack-v6`. Set to `off`, `none`, or `0` to disable packed loading. A rank whose pack file exists but fails to load or validate does not start (no safetensors fallback). |
 | `KIMI_FAST_DSPARK` | Unset | Supplies the drafter weights path. The frontend also sets it from `--draft`. |
 | `KIMI_FAST_LOAD_THREADS` | 8 | Sets the number of parallel safetensors loader threads (1–16). |
 | `KIMI_FAST_LAYERS` | 93 | Limits the number of target layers for partial-model runs. |
