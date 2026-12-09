@@ -21,10 +21,23 @@
 #include "session_history.hpp"
 
 #include <algorithm>
+#include <atomic>
+#include <condition_variable>
 #include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <mutex>
 #include <new>
+#include <thread>
 #include <utility>
 #include <vector>
+#if defined(__linux__)
+#include <pthread.h>
+#include <sched.h>
+#include <sys/resource.h>
+#include <sys/syscall.h>
+#include <unistd.h>
+#endif
 
 namespace kimi::spec_boost {
 
@@ -40,6 +53,12 @@ static constexpr uint32_t kSeqSamCatchupTokens = 8192u;
 static constexpr uint32_t kSeqSamMinShare      = 512u;
 static constexpr uint32_t kSeqSamC1Slice       = 512u;
 static constexpr uint32_t kSeqSamPrefillTokens = 32768u;
+// A prefix-cache hit hands the index its cached prefix at acquire (SeqSam::ingest_prefix): the history takes every
+// token, the SAM tables the last kSeqSamHitSamTokens. The exact SAM keeps between 16384 and 32768 recent tokens and
+// the skeleton 8192, so this is the state the exact SAM's ring has right after its own recent-half rebuild, its next
+// rebuild is 16384 commits away (not on an early decode step), and the cost is ~35 ms for any prompt size
+// (measure/i5_hit_ingest_cost.cpp; every token of a 100K prefix would cost ~0.5 s).
+static constexpr uint32_t kSeqSamHitSamTokens  = 16384u;
 
 inline uint32_t seq_sam_step_allowance(uint32_t lag, uint32_t n_seqs) {
     if (lag <= kSeqSamStepTokens) return lag;
@@ -128,6 +147,17 @@ struct SeqSam {
     bool sync_step(const std::vector<uint32_t>& all_tokens, uint32_t committed, uint32_t n_seqs) {
         return sync(all_tokens, committed, seq_sam_step_allowance(lag(committed), n_seqs));
     }
+
+    // A fresh index takes a committed prefix in one piece (a prefix-cache hit): the history all `n` tokens (at most
+    // `limit`), the SAM tables the last kSeqSamHitSamTokens of them. A pure function of the tokens; allocation-free
+    // (the history storage is reserved, the SAM tables are fixed).
+    void ingest_prefix(const uint32_t* tokens, uint32_t n) {
+        history.reset(sam);
+        n = std::min(n, limit);
+        const uint32_t k = std::min(n, kSeqSamHitSamTokens);
+        history.append(nullptr, tokens, n - k);
+        history.append(sam, tokens + (n - k), k);
+    }
 };
 
 // A C=1 step's SAM acceptance observation (SAM-only node mask and accepted path), staged by the verify and fed only
@@ -208,6 +238,13 @@ inline bool sam_mask_in_tree(uint32_t mask, uint32_t num_nodes) {
 }
 
 // Indexes of the scheduler slots plus one spare. Disabled (get() always null) unless enable() ran at boot.
+//
+// Prefix-cache hits are ingested on one helper thread per table (start_worker): ingest_prefix_async() queues the
+// cached prefix of a just-acquired sequence and returns; every access to that sequence's index through the table
+// (get, detach, attach, retained_tokens) first joins its job, so the engine thread never sees a half-built index,
+// and the result is a pure function of the tokens on every rank whenever the join happens. attached() and
+// has_index() report presence without joining (for code that must not wait, e.g. before a prefill pass). Jobs are
+// queued in fixed storage (one per slot): no allocation per job.
 template <uint32_t N>
 class SeqSamTable {
 public:
@@ -215,6 +252,12 @@ public:
     SeqSamTable(const SeqSamTable&) = delete;
     SeqSamTable& operator=(const SeqSamTable&) = delete;
     ~SeqSamTable() {
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            stop_ = true;
+        }
+        cv_job_.notify_all();
+        if (worker_.joinable()) worker_.join();  // finishes the queued jobs first
         for (auto& s : slots_) sam_grace_free(s.sam);
         sam_grace_free(spare_.sam);
     }
@@ -224,6 +267,28 @@ public:
         enabled_ = true;
     }
     bool enabled() const { return enabled_; }
+
+    // Starts the helper thread once. On Linux it runs on any core except `avoid` (the communicator's pinned proxy
+    // cores; -1 = none) at a lower priority (nice +10) than the engine thread. Without it, ingest_prefix_async()
+    // ingests synchronously. False when the thread could not be started.
+    bool start_worker(const int avoid[2]) {
+        if (!enabled_) return false;
+        if (worker_.joinable()) return true;
+        avoid_[0] = avoid ? avoid[0] : -1;
+        avoid_[1] = avoid ? avoid[1] : -1;
+        try {
+            worker_ = std::thread([this]() { run(); });
+        } catch (...) {
+            return false;
+        }
+        return true;
+    }
+
+    // Test hook: runs on the helper thread before each job.
+    void set_job_hook(void (*hook)(void*), void* arg) {
+        hook_ = hook;
+        hook_arg_ = arg;
+    }
 
     // Called before an acquire's all-rank fence: makes sure the spare has a context and history storage for
     // `limit` tokens. False only when that could not be allocated; the fence then rejects the request on every rank.
@@ -250,10 +315,38 @@ public:
         slots_[sid].history.reset(slots_[sid].sam);
     }
 
+    // Hands the just-attached `sid` its cached prefix tokens[0, n) (a prefix-cache hit). `tokens` must stay valid
+    // and unchanged until the job is joined (the sequence's prompt). Queued on the helper thread when it runs.
+    void ingest_prefix_async(uint32_t sid, const uint32_t* tokens, uint32_t n) {
+        if (!enabled_ || sid >= N || !slots_[sid].sam || n == 0u) return;
+        join(sid);
+        if (!worker_.joinable()) {
+            slots_[sid].ingest_prefix(tokens, n);
+            return;
+        }
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            jobs_[sid] = Job{tokens, n};
+            ring_[(head_ + count_) % N] = sid;
+            count_++;
+            pending_[sid].store(true, std::memory_order_relaxed);
+        }
+        cv_job_.notify_one();
+    }
+
+    // Blocks until no ingest job for `sid` is queued or running.
+    void join(uint32_t sid) const {
+        if (sid >= N || !pending_[sid].load(std::memory_order_acquire)) return;
+        std::unique_lock<std::mutex> lk(mu_);
+        cv_done_.wait(lk, [&]() { return !pending_[sid].load(std::memory_order_acquire); });
+    }
+
     // Release: the history storage is freed and the context becomes the spare (reset when it is attached again),
     // or is freed when a spare exists, so memory follows the active sequences plus one context.
     void detach(uint32_t sid) {
-        if (sid >= N || !slots_[sid].sam) return;
+        if (sid >= N) return;
+        join(sid);
+        if (!slots_[sid].sam) return;
         SeqSam& s = slots_[sid];
         s.history.release();
         if (!spare_.sam) {
@@ -265,24 +358,100 @@ public:
         s.limit = 0u;
     }
 
-    SeqSam* get(uint32_t sid) { return (enabled_ && sid < N && slots_[sid].sam) ? &slots_[sid] : nullptr; }
-    const SeqSam* get(uint32_t sid) const {
-        return (enabled_ && sid < N && slots_[sid].sam) ? &slots_[sid] : nullptr;
+    SeqSam* get(uint32_t sid) {
+        if (!attached(sid)) return nullptr;
+        join(sid);
+        return &slots_[sid];
     }
+    const SeqSam* get(uint32_t sid) const {
+        if (!attached(sid)) return nullptr;
+        join(sid);
+        return &slots_[sid];
+    }
+    // Presence of `sid`'s index without waiting for its ingest.
+    bool attached(uint32_t sid) const { return enabled_ && sid < N && slots_[sid].sam != nullptr; }
+    bool ingest_pending(uint32_t sid) const { return sid < N && pending_[sid].load(std::memory_order_acquire); }
+    bool worker_running() const { return worker_.joinable(); }
     bool has_spare() const { return spare_.sam != nullptr; }
     size_t spare_capacity() const { return spare_.history.capacity(); }
     // History storage held by all slots and the spare, in tokens.
     size_t retained_tokens() const {
         size_t n = spare_.history.capacity();
-        for (const auto& s : slots_) n += s.history.capacity();
+        for (uint32_t i = 0u; i < N; i++) {
+            join(i);
+            n += slots_[i].history.capacity();
+        }
         return n;
     }
 
 private:
+    struct Job {
+        const uint32_t* tokens;
+        uint32_t        n;
+    };
+
+    void configure_thread() {
+#if defined(__linux__)
+        const long ncpu = ::sysconf(_SC_NPROCESSORS_ONLN);
+        cpu_set_t set;
+        CPU_ZERO(&set);
+        int allowed = 0;
+        for (long c = 0; c < ncpu && c < CPU_SETSIZE; c++) {
+            if (int(c) == avoid_[0] || int(c) == avoid_[1]) continue;
+            CPU_SET(int(c), &set);
+            allowed++;
+        }
+        if (allowed > 0) (void)pthread_setaffinity_np(pthread_self(), sizeof(set), &set);
+        (void)::setpriority(PRIO_PROCESS, id_t(::syscall(SYS_gettid)), 10);
+#endif
+    }
+
+    void run() {
+        configure_thread();
+        for (;;) {
+            uint32_t sid = N;
+            Job job{};
+            {
+                std::unique_lock<std::mutex> lk(mu_);
+                cv_job_.wait(lk, [&]() { return stop_ || count_ > 0u; });
+                if (count_ == 0u) return;  // stop_ with nothing queued
+                sid = ring_[head_];
+                head_ = (head_ + 1u) % N;
+                count_--;
+                job = jobs_[sid];
+            }
+            try {
+                if (hook_) hook_(hook_arg_);
+                slots_[sid].ingest_prefix(job.tokens, job.n);  // allocation-free (reserved history, fixed tables)
+            } catch (...) {
+                std::fprintf(stderr, "[kimi_fast] per-sequence SAM prefix ingest failed (sid %u)\n", sid);
+                std::abort();
+            }
+            {
+                std::lock_guard<std::mutex> lk(mu_);
+                pending_[sid].store(false, std::memory_order_release);
+            }
+            cv_done_.notify_all();
+        }
+    }
+
     SamGraceConfig cfg_{};
     bool enabled_ = false;
     SeqSam slots_[N];
     SeqSam spare_;
+    // Helper thread and its job queue (guarded by mu_; pending_ is also read without it).
+    mutable std::mutex mu_;
+    mutable std::condition_variable cv_done_;
+    std::condition_variable cv_job_;
+    std::thread worker_;
+    bool stop_ = false;
+    int avoid_[2] = {-1, -1};
+    Job jobs_[N] = {};
+    uint32_t ring_[N] = {};
+    uint32_t head_ = 0u, count_ = 0u;
+    std::atomic<bool> pending_[N] = {};
+    void (*hook_)(void*) = nullptr;
+    void* hook_arg_ = nullptr;
 };
 
 }  // namespace kimi::spec_boost

@@ -1433,7 +1433,7 @@ struct ShardedPrefillStep {
                 KimiFastStatus frc = engine.flush_pending_dspark_taps(flush_pos, st);
                 if (frc != KIMI_FAST_OK) return frc;
             }
-            if (!engine.c1_seq_sam()) engine.session.append(engine.sam_ctx, tokens, M);
+            if (!engine.c1_has_seq_sam()) engine.session.append(engine.sam_ctx, tokens, M);
         }
         return KIMI_FAST_OK;
     }

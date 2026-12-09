@@ -929,8 +929,11 @@ struct KimiEngine {
     uint32_t dspark_budget_B() const { return dspark_cfg.budget_B; }
     DSparkAcceptanceEstimator* seq_irls(uint32_t sid) { return irls_table.select(kIrlsPerSeq, true, sid); }
 
-    // The bound sequence's own index (kBatchSamDraft), or null for the engine session.
+    // The bound sequence's own index (kBatchSamDraft), or null for the engine session. Joins its prefix ingest.
     spec_boost::SeqSam* c1_seq_sam() { return seq_sams.get(c1_sam_sid); }
+    // Whether the bound sequence has its own index, without waiting for its prefix ingest (the C=1 writers of the
+    // engine session only need to know they are not in use; a prefill pass must not wait for the ingest).
+    bool c1_has_seq_sam() const { return seq_sams.attached(c1_sam_sid); }
     // The SAM context the C=1 path queries (bypass, fusion, wide-copy fallback). A sequence's own index is queried
     // only while it holds exactly the committed tokens (all_tokens minus the pending root); during a catch-up the
     // C=1 path drafts without SAM. Both sides of the test are identical on every rank.
@@ -947,18 +950,20 @@ struct KimiEngine {
     // Scheduler sequence `sid` enters the C=1 path: from now on it queries the sequence's own index. False (the
     // engine session stays in use) when the sequence has none.
     bool bind_seq_sam(uint32_t sid) {
-        c1_sam_sid = seq_sams.get(sid) ? sid : SCHED_INVALID_SEQ;
+        c1_sam_sid = seq_sams.attached(sid) ? sid : SCHED_INVALID_SEQ;
         return c1_sam_sid != SCHED_INVALID_SEQ;
     }
     // A C=1 prefill that starts at m.prefill_pos > 0 (prefix hit, or entry mid-prefill): the engine session is
-    // re-ingested from the prompt prefix; a sequence's own index catches up at the prefill commits instead.
+    // re-ingested from the prompt prefix; a sequence's own index got its cached prefix at acquire (helper thread) and
+    // the rest at the prefill commits.
     void c1_sam_prompt_prefix(const BatchSeqMeta& m) {
-        if (c1_seq_sam()) return;
+        if (c1_has_seq_sam()) return;
         session.reset(sam_ctx);
         session.append(sam_ctx, m.prompt_tokens.data(), m.prefill_pos);
     }
     // A prefill chunk of `m` was finalized by the scheduler: advance the prefill position and catch the sequence's
-    // own index up (at most kSeqSamPrefillTokens per chunk, against seconds of GPU work).
+    // own index up (at most kSeqSamPrefillTokens per chunk, against seconds of GPU work). The first call joins the
+    // prefix ingest queued at acquire, which ran during the pass.
     void prefill_chunk_committed(BatchSeqMeta& m, uint32_t chunk) {
         m.prefill_pos += chunk;
         if (auto* s = seq_sams.get(m.seq_id)) s->sync(m.prompt_tokens, m.prefill_pos, spec_boost::kSeqSamPrefillTokens);

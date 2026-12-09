@@ -887,7 +887,13 @@ struct EngineInit {
                 // same committed tokens, so they always pick the same path.
                 sam_grace_set_session_only(eng->sam_ctx, 1u);
             }
-            if (kimi::kBatchSamDraft && eng->sam_ctx) eng->seq_sams.enable(scfg);
+            if (kimi::kBatchSamDraft && eng->sam_ctx) {
+                eng->seq_sams.enable(scfg);
+                // Prefix-cache hits are ingested on the table's helper thread, off the communicator's proxy cores.
+                int proxy_cores[2] = {-1, -1};
+                if (eng->comm) kimi_comm_v5_get_proxy_cores(eng->comm, proxy_cores);
+                (void)eng->seq_sams.start_worker(proxy_cores);
+            }
         }
         {
             SchedConfig sc = sched_v7_default_config(SCHED_KV_BF16_EXACT);
@@ -2370,7 +2376,7 @@ static void c1_note_spec_commit(kimi::KimiEngine* eng, const KimiStepState* host
     // Bypass trees are SAM-only by construction (also on ranks that only received the tree): every non-root row.
     const uint32_t sam_mask = sam_bypassed ? kimi::spec_boost::sam_tree_rows_mask(draft_tree.num_nodes)
                                            : sam_stats.sam_node_mask;
-    if (eng->c1_seq_sam()) {
+    if (eng->c1_has_seq_sam()) {
         // A sequence's own index and SAM acceptance are fed once the scheduler commit succeeded (c1_step_committed).
         eng->pending_c1_sam.stage(sam_mask, draft_tree.num_nodes, acc_path, n_draft);
     } else {
@@ -2621,7 +2627,7 @@ KimiFastStatus exec_verify_local(kimi::KimiEngine* eng, const KimiStepState* hos
         if (crc != KIMI_FAST_OK) return crc;
     }
     // A one-row step commits its root (in place, or just above).
-    if (kimi::kSamCommittedHistory && eff_state.active_rows == 1u && !eng->c1_seq_sam()) {
+    if (kimi::kSamCommittedHistory && eff_state.active_rows == 1u && !eng->c1_has_seq_sam()) {
         eng->session.append(eng->sam_ctx, eff_state.tokens, 1u);
     }
 
@@ -2700,7 +2706,7 @@ KimiFastStatus exec_prefill_local(kimi::KimiEngine* eng, uint32_t seq_id, const 
         if (eng->has_dspark_ctx()) {
             eng->reset_dspark_ctx();
         }
-        if (!eng->c1_seq_sam()) eng->session.reset(eng->sam_ctx);
+        if (!eng->c1_has_seq_sam()) eng->session.reset(eng->sam_ctx);
         eng->has_prev_draft_tree = false;
         eng->has_pending_tree_commit = false;
     } else if (eng->has_dspark_ctx() && eng->pending_dspark_taps > 0u) {
@@ -2712,7 +2718,7 @@ KimiFastStatus exec_prefill_local(kimi::KimiEngine* eng, uint32_t seq_id, const 
 
     // Track exact prompt history identically across all ranks for Grace L3 SAM (a sequence's own index catches up
     // when the scheduler finalizes the chunk)!
-    if (!eng->c1_seq_sam()) eng->session.append(eng->sam_ctx, tokens, num_tokens);
+    if (!eng->c1_has_seq_sam()) eng->session.append(eng->sam_ctx, tokens, num_tokens);
 
     // Use blazing-fast v7/v5 Chunked Prefill for all real prompts (> 8 tokens)
     // whenever not in loopback mode (comm_v5 prefill owner-reduce requires real mesh or world=1)!
@@ -3218,6 +3224,9 @@ int32_t exec_batch_acquire_local(
     m.dspark_pending_pos = pm.matched_tokens;
     m.prompt_tokens     = std::move(prompt_copy);
     m.all_tokens        = std::move(all_copy);
+    // The cached prefix enters the sequence's SAM index on the helper thread while the prefill pass runs; the first
+    // access to the index joins it. The prompt storage stays unchanged until release, which joins first.
+    eng->seq_sams.ingest_prefix_async(sid, m.prompt_tokens.data(), m.prefill_pos);
 
     if (out_seq_id) *out_seq_id = sid;
     if (out_prefix_hit_tokens) *out_prefix_hit_tokens = pm.matched_tokens;
