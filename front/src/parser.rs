@@ -880,14 +880,18 @@ impl ResponseParser {
                     if closed {
                         self.consume(CLOSE_ARG_XTML.len());
                         if emit {
-                            let value = serde_json::from_str::<Value>(raw.trim())
-                                .unwrap_or_else(|_| Value::String(raw.clone()));
+                            // A valid JSON value keeps the model's own text (key order, spacing,
+                            // number spelling), so that rendering these arguments back yields the
+                            // markup the model generated; anything else becomes a string.
+                            let text = raw.trim();
                             let mut entry = String::from(call.next_entry_separator());
                             entry.push_str(&json_string(&key));
                             entry.push(':');
-                            entry.push_str(
-                                &serde_json::to_string(&value).unwrap_or_else(|_| "null".into()),
-                            );
+                            if serde_json::from_str::<Value>(text).is_ok() {
+                                entry.push_str(text);
+                            } else {
+                                entry.push_str(&json_string(&raw));
+                            }
                             push_args(out, call.index, &entry);
                         }
                         continue;
@@ -1379,7 +1383,7 @@ mod tests {
     );
 
     const CALL0_ARGS: &str =
-        r#"{"city":"Łódź \"Old\\Town\"\n","days":3,"opts":{"s":"<|close|>argument<|sep|>","unit":"C"}}"#;
+        r#"{"city":"Łódź \"Old\\Town\"\n","days":3,"opts":{"unit": "C", "s": "<|close|>argument<|sep|>"}}"#;
     const CALL1_ARGS: &str = "{\"q\": \"a<|close|>json<|sep|>b\",\n   \"n\": [1, 2]}";
 
     #[test]

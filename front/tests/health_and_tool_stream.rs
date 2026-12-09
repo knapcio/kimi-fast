@@ -58,7 +58,7 @@ fn default_script_pieces() -> Vec<&'static [u8]> {
     ]
 }
 
-const CALL0_ARGS: &str = r#"{"city":"Łódź \"Old Town\"","days":3,"opts":{"unit":"C"}}"#;
+const CALL0_ARGS: &str = r#"{"city":"Łódź \"Old Town\"","days":3,"opts":{"unit": "C"}}"#;
 const CALL1_ARGS: &str = r#"{"q": "a<|close|>json<|sep|>b", "n": [1, 2]}"#;
 
 /// GPT-2 byte-to-unicode table used by the ByteLevel decoder.

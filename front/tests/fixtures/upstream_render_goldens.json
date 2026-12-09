@@ -1,0 +1,129 @@
+[
+ {
+  "name": "all_arg_types_dict_and_str_and_malformed",
+  "messages": [
+   {
+    "role": "user",
+    "content": "run tools"
+   },
+   {
+    "role": "assistant",
+    "reasoning_content": "calling 3 tools",
+    "content": "",
+    "tool_calls": [
+     {
+      "id": "call_a",
+      "type": "function",
+      "function": {
+       "name": "multi&\"tool\"",
+       "arguments": {
+        "s": "hello\nworld",
+        "num_str": "00123",
+        "n": 42,
+        "f": 1.5,
+        "b": true,
+        "z": null,
+        "o": {
+         "k": [
+          1,
+          2
+         ],
+         "x": "ł"
+        },
+        "a": [
+         1,
+         "two",
+         false
+        ],
+        "k&\"q\"": "v"
+       }
+      }
+     },
+     {
+      "id": "call_b",
+      "type": "function",
+      "function": {
+       "name": "str_args",
+       "arguments": "  {\"raw_num\": 1e2, \"arr\": [1,2], \"s\": \"a\\nb\"} trailing"
+      }
+     },
+     {
+      "id": "call_c",
+      "type": "function",
+      "function": {
+       "name": "bad_json",
+       "arguments": "{not valid json"
+      }
+     },
+     {
+      "id": "call_d",
+      "type": "function",
+      "function": {
+       "name": "empty_args",
+       "arguments": ""
+      }
+     }
+    ]
+   },
+   {
+    "role": "tool",
+    "tool_call_id": "call_d",
+    "name": "stale_name",
+    "content": "res_d"
+   },
+   {
+    "role": "tool",
+    "tool_call_id": "call_b",
+    "content": "res_b"
+   },
+   {
+    "role": "tool",
+    "tool_call_id": "call_a",
+    "content": "res_a"
+   },
+   {
+    "role": "tool",
+    "tool_call_id": "call_c",
+    "content": "res_c"
+   }
+  ],
+  "expected": "<|open|>message role=\"system\" type=\"thinking-effort\"<|sep|>`thinking_effort` guides on how much to think in your thinking channel (not including the response channel), supported values include `low`, `medium`, `high`, and `max`.\nNow the system is invoked with `thinking_effort=max`.<|close|>message<|sep|><|end_of_msg|><|open|>message role=\"user\"<|sep|>run tools<|close|>message<|sep|><|end_of_msg|><|open|>message role=\"assistant\"<|sep|><|open|>think<|sep|>calling 3 tools<|close|>think<|sep|><|open|>response<|sep|><|close|>response<|sep|><|open|>tools<|sep|><|open|>call tool=\"multi&amp;&quot;tool&quot;\" index=\"1\"<|sep|><|open|>argument key=\"s\" type=\"string\"<|sep|>hello\nworld<|close|>argument<|sep|><|open|>argument key=\"num_str\" type=\"string\"<|sep|>00123<|close|>argument<|sep|><|open|>argument key=\"n\" type=\"number\"<|sep|>42<|close|>argument<|sep|><|open|>argument key=\"f\" type=\"number\"<|sep|>1.5<|close|>argument<|sep|><|open|>argument key=\"b\" type=\"boolean\"<|sep|>true<|close|>argument<|sep|><|open|>argument key=\"z\" type=\"null\"<|sep|>null<|close|>argument<|sep|><|open|>argument key=\"o\" type=\"object\"<|sep|>{\"k\": [1, 2], \"x\": \"ł\"}<|close|>argument<|sep|><|open|>argument key=\"a\" type=\"array\"<|sep|>[1, \"two\", false]<|close|>argument<|sep|><|open|>argument key=\"k&amp;&quot;q&quot;\" type=\"string\"<|sep|>v<|close|>argument<|sep|><|close|>call<|sep|><|open|>call tool=\"str_args\" index=\"2\"<|sep|><|open|>argument key=\"raw_num\" type=\"number\"<|sep|>1e2<|close|>argument<|sep|><|open|>argument key=\"arr\" type=\"array\"<|sep|>[1,2]<|close|>argument<|sep|><|open|>argument key=\"s\" type=\"string\"<|sep|>a\nb<|close|>argument<|sep|><|close|>call<|sep|><|open|>call tool=\"bad_json\" index=\"3\"<|sep|><|open|>json type=\"object\"<|sep|>{not valid json<|close|>json<|sep|><|close|>call<|sep|><|open|>call tool=\"empty_args\" index=\"4\"<|sep|><|close|>call<|sep|><|close|>tools<|sep|><|close|>message<|sep|><|end_of_msg|><|open|>message role=\"tool\" tool=\"multi&amp;&quot;tool&quot;\" index=\"1\"<|sep|>res_a<|close|>message<|sep|><|end_of_msg|><|open|>message role=\"tool\" tool=\"str_args\" index=\"2\"<|sep|>res_b<|close|>message<|sep|><|end_of_msg|><|open|>message role=\"tool\" tool=\"bad_json\" index=\"3\"<|sep|>res_c<|close|>message<|sep|><|end_of_msg|><|open|>message role=\"tool\" tool=\"empty_args\" index=\"4\"<|sep|>res_d<|close|>message<|sep|><|end_of_msg|><|open|>message role=\"assistant\"<|sep|><|open|>think<|sep|>"
+ },
+ {
+  "name": "assistant_empty_and_whitespace_reasoning",
+  "messages": [
+   {
+    "role": "user",
+    "content": "a"
+   },
+   {
+    "role": "assistant",
+    "reasoning_content": null,
+    "content": "one"
+   },
+   {
+    "role": "user",
+    "content": "b"
+   },
+   {
+    "role": "assistant",
+    "reasoning_content": "",
+    "content": "two"
+   },
+   {
+    "role": "user",
+    "content": "c"
+   },
+   {
+    "role": "assistant",
+    "reasoning_content": "   \n ",
+    "content": "three"
+   },
+   {
+    "role": "user",
+    "content": "d"
+   }
+  ],
+  "expected": "<|open|>message role=\"system\" type=\"thinking-effort\"<|sep|>`thinking_effort` guides on how much to think in your thinking channel (not including the response channel), supported values include `low`, `medium`, `high`, and `max`.\nNow the system is invoked with `thinking_effort=max`.<|close|>message<|sep|><|end_of_msg|><|open|>message role=\"user\"<|sep|>a<|close|>message<|sep|><|end_of_msg|><|open|>message role=\"assistant\"<|sep|><|open|>think<|sep|><|close|>think<|sep|><|open|>response<|sep|>one<|close|>response<|sep|><|close|>message<|sep|><|end_of_msg|><|open|>message role=\"user\"<|sep|>b<|close|>message<|sep|><|end_of_msg|><|open|>message role=\"assistant\"<|sep|><|open|>think<|sep|><|close|>think<|sep|><|open|>response<|sep|>two<|close|>response<|sep|><|close|>message<|sep|><|end_of_msg|><|open|>message role=\"user\"<|sep|>c<|close|>message<|sep|><|end_of_msg|><|open|>message role=\"assistant\"<|sep|><|open|>think<|sep|>   \n <|close|>think<|sep|><|open|>response<|sep|>three<|close|>response<|sep|><|close|>message<|sep|><|end_of_msg|><|open|>message role=\"user\"<|sep|>d<|close|>message<|sep|><|end_of_msg|><|open|>message role=\"assistant\"<|sep|><|open|>think<|sep|>"
+ }
+]
