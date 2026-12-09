@@ -28,6 +28,7 @@ struct Gb10CarveoutBuf {
     uint64_t vmm_handle    = 0ull;   // CUmemGenericAllocationHandle (valid iff is_carveout)
     bool     is_carveout   = false;  // true = GB10 display carve-out; false = cudaMalloc fallback
     bool     gpu_cacheable = true;   // GPU L2 cacheability attribute (carve-out only)
+    bool     unmapped      = false;  // true after cuMemUnmap succeeded during a partial teardown retry
 };
 
 // Allocates `nbytes` of GPU-accessible memory. Tries the GB10 display carve-out first (aligned to 2 MiB, within

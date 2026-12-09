@@ -401,7 +401,8 @@ bool init_gpu_ctl_state(CommV5DevMem& dev, int cuda_dev, uint64_t initial_seq) {
         tmp.slot_credit_done_seq[g] = initial_seq;
     }
     if (cudaSetDevice(cuda_dev) != cudaSuccess) return false;
-    return (cudaMemcpy(dev.gpu_ctl, &tmp, sizeof(tmp), cudaMemcpyHostToDevice) == cudaSuccess);
+    if (cudaMemcpy(dev.gpu_ctl, &tmp, sizeof(tmp), cudaMemcpyHostToDevice) != cudaSuccess) return false;
+    return (cudaStreamSynchronize(nullptr) == cudaSuccess);
 }
 
 // Read effective GPU ring producer tail on host (must be called after GPU quiescence).

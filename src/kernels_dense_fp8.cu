@@ -283,10 +283,10 @@ void kimi_mxfp8_gemv_q4_kernel(
         }
     };
 
-    // Software-pipelined double-buffered K loop (first weight tiles overlap predecessor before pdl_wait())
+    // Software-pipelined double-buffered K loop (first weight tiles overlap predecessor before pdl_wait() when TILES == 1)
     if (p0 < p1) {
         load_w(ba, p0);
-        pdl_wait();
+        if constexpr (TILES == 1) pdl_wait();
         uint32_t p = p0;
         for (; p + KU < p1; p += 2u * KU) {
             load_w(bb, p + KU);
@@ -296,7 +296,7 @@ void kimi_mxfp8_gemv_q4_kernel(
         }
         if (p < p1) compute(ba, p);
     } else {
-        pdl_wait();
+        if constexpr (TILES == 1) pdl_wait();
     }
 
     // Store warp split-K partials to SMEM
@@ -318,7 +318,7 @@ void kimi_mxfp8_gemv_q4_kernel(
         }
     }
     __syncthreads();
-    pdl_launch_dependents();
+    if constexpr (TILES == 1) pdl_launch_dependents();
 
     // Reduce across WK warps and write to Y (and optional direct RDMA quarter slot!)
     uint32_t total_out = M * ROWS_CTA;

@@ -345,7 +345,7 @@ bool fallback_cuda_malloc(Gb10CarveoutBuf& out, size_t nbytes) {
 }  // namespace
 
 bool gb10_carveout_alloc(Gb10CarveoutBuf& out, size_t nbytes, bool gpu_cacheable, bool allow_fallback) {
-    (void)gb10_carveout_free(out);
+    if (!gb10_carveout_free(out)) return false;
     if (nbytes == 0u) return true;
 
     ensure_cuda_ready();
@@ -401,33 +401,34 @@ bool gb10_carveout_alloc(Gb10CarveoutBuf& out, size_t nbytes, bool gpu_cacheable
 }
 
 bool gb10_carveout_free(Gb10CarveoutBuf& buf) {
-    if (!buf.ptr) {
+    if (!buf.ptr && buf.vmm_handle == 0ull) {
         buf = Gb10CarveoutBuf{};
         return true;
     }
-    bool ok = true;
     if (buf.is_carveout) {
-        const CUdeviceptr dptr = reinterpret_cast<CUdeviceptr>(buf.ptr);
-        const CUresult u = cuMemUnmap(dptr, buf.alloc_bytes);
-        if (u != CUDA_SUCCESS) return false;
-        const CUresult a = cuMemAddressFree(dptr, buf.alloc_bytes);
-        const CUresult r = cuMemRelease(static_cast<CUmemGenericAllocationHandle>(buf.vmm_handle));
-        ok = (a == CUDA_SUCCESS && r == CUDA_SUCCESS);
-        if (r == CUDA_SUCCESS) {
-            CarveoutState& s = state();
-            std::lock_guard<std::mutex> lk(s.mu);
-            s.used = (s.used >= buf.alloc_bytes) ? (s.used - buf.alloc_bytes) : 0u;
-            s.free_gen++;
-            s.soft_cap = kGb10CarveoutMaxBytes;
+        if (buf.ptr) {
+            const CUdeviceptr dptr = reinterpret_cast<CUdeviceptr>(buf.ptr);
+            if (!buf.unmapped) {
+                if (cuMemUnmap(dptr, buf.alloc_bytes) != CUDA_SUCCESS) return false;
+                buf.unmapped = true;
+            }
+            if (cuMemAddressFree(dptr, buf.alloc_bytes) == CUDA_SUCCESS) {
+                buf.ptr = nullptr;
+            }
         }
-        if (!ok) {
-            if (r == CUDA_SUCCESS) buf.vmm_handle = 0ull;
-            if (a == CUDA_SUCCESS) buf.ptr = nullptr;
-            return false;
+        if (buf.vmm_handle != 0ull) {
+            if (cuMemRelease(static_cast<CUmemGenericAllocationHandle>(buf.vmm_handle)) == CUDA_SUCCESS) {
+                buf.vmm_handle = 0ull;
+                CarveoutState& s = state();
+                std::lock_guard<std::mutex> lk(s.mu);
+                s.used = (s.used >= buf.alloc_bytes) ? (s.used - buf.alloc_bytes) : 0u;
+                s.free_gen++;
+                s.soft_cap = kGb10CarveoutMaxBytes;
+            }
         }
+        if (buf.ptr || buf.vmm_handle != 0ull) return false;
     } else {
-        ok = (cudaFree(buf.ptr) == cudaSuccess);
-        if (!ok) return false;
+        if (cudaFree(buf.ptr) != cudaSuccess) return false;
     }
     buf = Gb10CarveoutBuf{};
     return true;

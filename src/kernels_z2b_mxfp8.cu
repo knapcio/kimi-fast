@@ -312,10 +312,10 @@ struct Z2bWalk {
     uint32_t        t0, lane;
     uint64_t        pol;
 
-    template <bool REG, bool STAGE, class Acc>
+    template <bool REG, bool STAGE, bool USE_PDL = true, class Acc>
     __device__ __forceinline__ void run(const Z2bMma& mm, Acc& c, uint4* stage) const {
         if (pa >= pb) {
-            if constexpr (!STAGE) pdl_wait();
+            if constexpr (!STAGE && USE_PDL) pdl_wait();
             return;  // warp-uniform
         }
         uint2 xa[Z2B_KU], xb[Z2B_KU];
@@ -328,7 +328,7 @@ struct Z2bWalk {
         const uint32_t skip_bits = (pskip != Z2B_NO_SKIP) ? 32u * (__ldg(boff + g0 + 1u) - b0) : 0u;
         Z2bEsc<REG> es;
         es.begin(ring, esc, b0, b1, lane, pol);
-        if constexpr (!STAGE) pdl_wait();
+        if constexpr (!STAGE && USE_PDL) pdl_wait();
         uint32_t cur = 0u;
         auto batch = [&](const uint2 (&x)[Z2B_KU], const uint32_t (&cc)[Z2B_KU], uint32_t p) {
             Z2bWords4 w[Z2B_KU];
@@ -578,7 +578,7 @@ void kimi_z2b_mxfp8_gemv_tiles_kernel(
     float c[T][4];
 #pragma unroll
     for (int i = 0; i < T; i++) c[i][0] = c[i][1] = c[i][2] = c[i][3] = 0.0f;
-    wk.template run<REG, false>(mm, c, nullptr);
+    wk.template run<REG, false, false>(mm, c, nullptr);
 
     const uint32_t col_base = wi_n * 8u + 2u * t;
 #pragma unroll
@@ -593,7 +593,6 @@ void kimi_z2b_mxfp8_gemv_tiles_kernel(
         }
     }
     __syncthreads();
-    pdl_launch_dependents();
 
     const uint32_t total_out = M * ROWS_CTA;
     for (uint32_t idx = threadIdx.x; idx < total_out; idx += blockDim.x) {
@@ -903,9 +902,9 @@ void launch_z2b_tiles_chunk(const uint8_t* xq, const uint8_t* xs, const Z2bSeg* 
     }
     const uint32_t total_n = sp.row0[num_segs];
     if (total_n == 0u) return;
-    (void)launch_pdl(dim3((total_n + ROWS_CTA - 1u) / ROWS_CTA), dim3(WN * 4 * 32), 0u, stream,
-                     kimi_z2b_mxfp8_gemv_tiles_kernel<WN, REG, OCC, T>,
-                     xq, xs, sp, K, M);
+    // Wide 17..64-row Z2B GEMVs run eagerly (ungraphed); keep plain launch with zero PDL overhead.
+    kimi_z2b_mxfp8_gemv_tiles_kernel<WN, REG, OCC, T><<<(total_n + ROWS_CTA - 1u) / ROWS_CTA, WN * 4 * 32, 0, stream>>>(
+        xq, xs, sp, K, M);
 }
 
 // Launch bounds: three / four tiles need about 160 / 185 registers, so they allow up to 255 (256-thread CTAs) or

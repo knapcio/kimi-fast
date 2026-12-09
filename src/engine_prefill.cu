@@ -1557,6 +1557,12 @@ struct ShardedPrefillStep {
             } else {
                 launch_vocab_local_argmax(engine.logits_local, engine.vocab_offset, engine.vocab_count,
                                           engine.argmax_val, engine.argmax_id, nullptr, 1u, st);
+                if (attn_res_take_launch_error() != cudaSuccess) {
+                    if (engine.rdma_enabled && engine.comm) {
+                        kimi_comm_v5_inject_error(engine.comm, COMM_V5_ERR_STOPPED);
+                    }
+                    return KIMI_FAST_ERR_CUDA;
+                }
                 launch_comm_v5_argmax_allgather(engine.comm_mem, engine.argmax_val, engine.argmax_id,
                                                 nullptr, 1u, engine.d_out_tokens, COMM_V5_SLOT_ARGMAX_AG, st);
             }
@@ -1962,6 +1968,12 @@ struct ShardedPrefillStep {
             } else {
                 launch_vocab_local_argmax(engine.logits_local, engine.vocab_offset, engine.vocab_count,
                                           engine.argmax_val, engine.argmax_id, nullptr, 1u, st);
+                if (attn_res_take_launch_error() != cudaSuccess) {
+                    if (engine.rdma_enabled && engine.comm) {
+                        kimi_comm_v5_inject_error(engine.comm, COMM_V5_ERR_STOPPED);
+                    }
+                    return KIMI_FAST_ERR_CUDA;
+                }
                 launch_comm_v5_argmax_allgather(engine.comm_mem, engine.argmax_val, engine.argmax_id,
                                                 nullptr, 1u, engine.d_out_tokens, COMM_V5_SLOT_ARGMAX_AG, st);
             }

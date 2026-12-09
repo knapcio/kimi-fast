@@ -2107,13 +2107,12 @@ void launch_batched_kda_step_quant(
 {
     if (num_seqs == 0u) return;
     dim3 g(KIMI_HEADS_TP6, num_seqs);
-    // Graphed C=2..8 decode (<= 8 seqs, B <= 16) uses PDL; wider eager batches (C=9..16) stay plain.
-    (void)launch_pdl_if(num_seqs <= 8u, g, dim3(128u), 0u, stream, kimi_batched_kda_step_quant_kernel,
-                        d_row_in_slots, d_row_out_slots, d_seq_starts, d_seq_counts,
-                        num_seqs, layer, num_kda_layers,
-                        q_raw, k_raw, v_raw, g_raw, fb_raw, b_raw,
-                        conv_q, conv_k, conv_v, dt_bias, a_log, o_norm,
-                        kda_state_slab, kda_conv_slab, out_bf16, out_fp8, out_fp8_scales);
+    kimi_batched_kda_step_quant_kernel<<<g, 128, 0, stream>>>(
+        d_row_in_slots, d_row_out_slots, d_seq_starts, d_seq_counts,
+        num_seqs, layer, num_kda_layers,
+        q_raw, k_raw, v_raw, g_raw, fb_raw, b_raw,
+        conv_q, conv_k, conv_v, dt_bias, a_log, o_norm,
+        kda_state_slab, kda_conv_slab, out_bf16, out_fp8, out_fp8_scales);
 }
 
 // ============================================================================

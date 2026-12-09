@@ -137,6 +137,8 @@ int main() {
                 double(initial_rem) / 1048576.0, fds_start);
 
     // Probe a 2 MiB carve-out allocation to detect non-GB10, ioctl-denied sandboxes, or empty BIOS carve-outs.
+    // On a live GB10 host where RM did NOT mark carve-out unavailable/exhausted (remaining > 0 after probe fail),
+    // treat a failed 2 MiB probe as a broken mapping path rather than silently accepting fallback.
     bool carveout_live = false;
     if (initial_rem > 0u) {
         kimi::Gb10CarveoutBuf probe{};
@@ -147,6 +149,10 @@ int main() {
                 std::fprintf(stderr, "[FAIL] 2 MiB probe free failed\n");
                 return 1;
             }
+        } else if (kimi::gb10_carveout_remaining_bytes() > 0u) {
+            std::fprintf(stderr, "[FAIL] 2 MiB GB10 carve-out probe failed unexpectedly (remaining=%.1f MiB)\n",
+                         double(kimi::gb10_carveout_remaining_bytes()) / 1048576.0);
+            return 1;
         }
     }
 
@@ -248,9 +254,10 @@ int main() {
             }
         }
         const int fds_after = count_open_fds();
-        std::printf("  [PASS] cycle %d: 4x480 MiB (=1920 MiB) RW+memcpy+Graph5x OK | MemAvail delta=%+.1f MiB | "
+        const size_t total_mib = size_t(n_alloc) * (kChunkBytes >> 20);
+        std::printf("  [PASS] cycle %d: %dx480 MiB (=%zu MiB) RW+memcpy+Graph5x OK | MemAvail delta=%+.1f MiB | "
                     "fds=%d->%d->%d\n",
-                    cycle + 1, mem_during - mem_before, fds_before, fds_during, fds_after);
+                    cycle + 1, n_alloc, total_mib, mem_during - mem_before, fds_before, fds_during, fds_after);
 
         if (fds_during != fds_before || fds_after != fds_before) {
             std::fprintf(stderr, "[FAIL] cycle %d FD leak detected (%d -> %d -> %d)\n",

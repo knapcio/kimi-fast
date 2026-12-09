@@ -395,9 +395,10 @@ SchedStatus sched_v7_init(const SchedConfig* cfg, SchedEngine** out_eng) {
         size_t bnd_elems = size_t(plan.gpu_kv_pages_allocated) * cfg->num_mla_layers;
         ok = ok && dalloc(eng->d_dsa_kv_slab, dsa_elems);
         ok = ok && dalloc(eng->d_kv_page_bounds, bnd_elems);
-        // Zero the bounds so a page that is spilled to NVMe before its first write never carries
-        // uninitialized device memory.
-        ok = ok && cudaMemset(eng->d_kv_page_bounds, 0, bnd_elems * sizeof(*eng->d_kv_page_bounds)) == cudaSuccess;
+        // Zero the bounds and wait for completion so a subsequent nonblocking NVMe restore or spill
+        // never races the default-stream memset or reads uninitialized device memory.
+        ok = ok && cudaMemset(eng->d_kv_page_bounds, 0, bnd_elems * sizeof(*eng->d_kv_page_bounds)) == cudaSuccess &&
+             cudaStreamSynchronize(nullptr) == cudaSuccess;
 
         if (!ok) {
             sched_v7_free(eng);
