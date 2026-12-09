@@ -303,7 +303,7 @@ scripts/cluster_6x.sh --config ~/kimi-cluster.conf start --turbo     # opt-in lo
 ```
 
 The API stays on rank 0's loopback. From another machine, use `ssh -L 8199:127.0.0.1:8199 node-0`.
-Our packed runs were healthy `20.8 s` (default) and `19.4 s` (`--turbo`) after `start`.
+Our packed `v1.4.0` runs were healthy `18–19 s` (default) and `16 s` (`--turbo`) after `start`.
 
 **Before it starts anything**, `start` checks all 6 nodes. Nothing starts if a check fails:
 
@@ -343,7 +343,7 @@ Ranks 1 to 5 are followers and bind **no HTTP port**. Rank 0 serves the HTTP/SSE
 PEERS="192.0.2.11:29500,192.0.2.12:29500,192.0.2.13:29500,192.0.2.14:29500,192.0.2.15:29500,192.0.2.16:29500"
 VERBS="rocep1s0f0:3,roceP2p1s0f0:3"
 
-# Recommended v1.3.0 launch profile
+# Recommended v1.4.0 launch profile
 RANK=0
 ./front/target/release/kimi-serve \
   --model ~/models/Kimi-K3.1-Pro-exlr8-k1p5 \
@@ -369,24 +369,17 @@ RANK=0
 - **Bigger pool (opt-in):** use `--kv-cache-tokens 2621440` on all 6 ranks for a 2.5M-token pool. A request is still
   capped at 1M.
 
-### Upgrading from `v1.2.0`
+### Upgrading from `v1.3.0` to `v1.4.0`
 
-Upgrade all 6 ranks together. A mixed `v1.2.0` / `v1.3.0` cluster fails closed at the startup handshake.
+Upgrade all 6 ranks together. `v1.4.0` changes the wide-step collective layout and HBM credit path, so it bumps the
+`StartupDigest` wire magic from `KIMIV816` to `KIMIV817` and a mixed `v1.3.0` / `v1.4.0` cluster fails closed at the
+startup handshake. `--turbo` builds also set `sched_ready` bits `26` and `27` (and bit `25` when built with
+`KIMI_TURBO_EDV_RENORM=0`). The on-disk NVMe prefix cache key stays `KIMIV807` in default mode, and existing full
+`pack_v6` files keep working without repacking.
 
 1. Stop all 6 ranks.
-2. Put the same `v1.3.0` `libkimi_fast.so` and `kimi-serve` on every node.
+2. Put the same `v1.4.0` `libkimi_fast.so` and `kimi-serve` on every node.
 3. Start them together.
-
-Why: `v1.3.0` bumps the `StartupDigest` wire magic from `KIMIV815` to `KIMIV816` and sets DSpark W6 bit 24 in
-`sched_ready`. The on-disk NVMe prefix cache key stays `KIMIV807` when `--turbo` is off, so an existing
-`--nvme-cache-dir` stays valid for default-mode runs.
-
-### Upgrading to the `v1.4` alpha
-
-The same rule applies: upgrade all 6 ranks together. The `v1.4` alpha splits wide-step collectives differently, so it
-bumps the wire magic to `KIMIV817` and a mixed `v1.3.0` / `v1.4` cluster fails closed at the handshake. `--turbo`
-builds also set `sched_ready` bits `26` and `27`. The NVMe prefix cache key stays `KIMIV807` in default mode, and
-existing full packs keep working.
 
 ---
 
@@ -484,19 +477,19 @@ boot are in [benchmarks.md, section 7](benchmarks.md#7-reproduce-the-v130-runs).
 
 | | Default | `--turbo` (opt-in) |
 |---|---|---|
-| Output contract | lossless: `0`-ULP vs MXFP8, `KL = 0` | lossy dense weights and lossy `C=1` draft rows |
-| Dense decode weights | Z2B-MXFP8 (`490` tensors, lossless) | profile `2`: `W4A8` KDA `qkvg` (`69`), `W6A8` other `400` + `lm_head` |
+| Output contract | lossless: `0`-ULP vs MXFP8, `KL = 0` | lossy dense weights, BF16-wire `c_ms`, lossy `C=1` draft rows |
+| Dense decode weights | Z2B-MXFP8 (`490` tensors, lossless; up to `1968 MiB` in GB10 display carve-out) | profile `2`: `W4A8` KDA `qkvg` (`69`), `W6A8` other `400` + `lm_head` |
 | MoE in `C=1` tree verify | full top-16 per row | Foveated-EDV, `<= 36` unique experts per layer, row 0 exact |
-| DSpark drafter | draft-only `W6A8` layers + compact `w_fc` head | same |
+| DSpark drafter | draft-only `W6A8` layers + compact `w_fc` head + Top-2 margin IRLS | same + EDV-aware verify horizon |
 | Prefix caches | every request publishes | requests that commit a filtered draft row stop publishing |
-| `speedbench quick` (6× Spark, `4621a66`) | `29.47` tok/s, `89.50 ms`/step, TTFT `494.5 ms` | `35.23` tok/s, `73.08 ms`/step, TTFT `547.1 ms` |
-| Free RAM per node after boot | `6.66–7.55 GiB` | `8.12–9.07 GiB` |
+| `speedbench quick` (6× Spark, `v1.4.0`) | `32.90` tok/s, `80.89 ms`/step, TTFT `479.2 ms` | `41.02` tok/s, `67.13 ms`/step, TTFT `474.6 ms` |
+| Free RAM per node after boot | `7.80–8.28 GiB` | `7.45–7.79 GiB` |
 
 Where these numbers come from:
 
-- `speedbench quick`: `results/kimi_fast_v130_quick.json` and `results/kimi_fast_v130_turbo_quick.json`.
+- `speedbench quick`: `results/kimi_fast_v140_quick.json` and `results/kimi_fast_v140_turbo_quick.json`.
 - Free RAM after boot (`MemAvailable`), cluster time-to-healthy and the `0/6` rank error counts: the live 6-node
-  boot and run logs of the `4621a66` benchmark runs. They are not stored in the `speedbench` JSON files.
+  boot and run logs of the `v1.4.0` (`362bee1`) benchmark runs. They are not stored in the `speedbench` JSON files.
 - Every protocol is described in [benchmarks.md](benchmarks.md).
 
 ### Default mode
@@ -717,14 +710,15 @@ kernel test.
 
 ## 12. Reference environment
 
-Every published `v1.3.0` number in [benchmarks.md](benchmarks.md) comes from this cluster. We read the versions on
-the nodes on `2026-12-09`. The nodes were **not all identical**, so the table lists every version that was present.
+Every published `v1.4.0` number in [benchmarks.md](benchmarks.md) comes from this
+unified 6-node cluster (unified and verified on `2026-12-09`; earlier `v1.3.0` runs used mixed `580.173` / `580.178` /
+`595.99` drivers and `6.17.0-1031` / `1032` kernels without `SCHED_FIFO`).
 
-| Component | What our 6 nodes ran | Check with |
+| Component | What all 6 nodes ran (`v1.4.0`) | Check with |
 |---|---|---|
-| DGX OS | `7.5.0` on 5 nodes, `7.2.3` on 1; Ubuntu `24.04.4` on 4, `24.04.5` on 2 | `cat /etc/dgx-release /etc/os-release` |
-| Linux kernel | `6.17.0-1032-nvidia` on 4 nodes, `6.17.0-1031-nvidia` on 2, held with `apt-mark hold` | `uname -r`, `apt-mark showhold` |
-| NVIDIA driver | `580.173.02` on 4 nodes, `580.178.04` on 1, `595.99.02` on 1 | `nvidia-smi --query-gpu=driver_version --format=csv,noheader` |
+| DGX OS | `7.5.0` on 5 nodes, `7.2.3` on 1; Ubuntu `24.04` LTS | `cat /etc/dgx-release /etc/os-release` |
+| Linux kernel | `6.17.0-1032-nvidia` on all 6 nodes, held with `apt-mark hold` | `uname -r`, `apt-mark showhold` |
+| NVIDIA driver | `595.91.07` open kernel modules (`linux-modules-nvidia-595-open-6.17.0-1032-nvidia`, Canonical-signed, Secure Boot on) on all 6 nodes, held | `nvidia-smi --query-gpu=driver_version --format=csv,noheader` |
 | CUDA Toolkit | `13.0.88` (`cuda-toolkit-13-0` `13.0.3-1`) everywhere | `/usr/local/cuda/bin/nvcc --version` |
 | GCC / Make | `13.3.0` / GNU Make `4.3` | `g++ --version`, `make --version` |
 | RDMA userspace | `rdma-core` and `libibverbs` `50.0-2ubuntu0.2`, `perftest` `24.01.0+0.38-1build2`, `show_gids` from `nvidia-mlnx-tools` | `dpkg -l \| grep -iE 'rdma\|ibverbs\|mlx\|perftest'` |
@@ -845,7 +839,7 @@ Our nodes ran with the settings below. Check them on every node before you compa
 | Persistence mode | On (`nvidia-persistenced`, DGX OS default) | `nvidia-smi --query-gpu=persistence_mode --format=csv` |
 | Boot target | Headless: `multi-user.target`, no display manager | `systemctl get-default`, `systemctl is-active display-manager` |
 | `memlock` limit | `unlimited` (DGX OS default) | `ulimit -l` |
-| Real-time priority | **Not granted**: `ulimit -r` and `ulimit -e` are `0`, no `CAP_SYS_NICE` | `ulimit -r`, `ulimit -e` as the serving user |
+| Real-time priority | Granted on all 6 nodes: `ulimit -r` is `99` (`/etc/security/limits.d/99-kimi-rtprio.conf`) | `ulimit -r` as the serving user |
 | Hugepages | None reserved; transparent hugepages `madvise` | `grep -i huge /proc/meminfo` |
 | CPU governor | `performance` on all 20 cores | `cat /sys/devices/system/cpu/cpu*/cpufreq/scaling_governor \| sort -u` |
 | Swap | `16 GiB` swap file; `vm.swappiness` was `0` on 4 nodes and `60` on 2, so it is not a requirement | `swapon --show`, `cat /proc/sys/vm/swappiness` |
@@ -858,16 +852,17 @@ What each one does, and what changes without it:
   the numbers would move. Undo it with `sudo nvidia-smi -rgc`.
 - **Persistence mode.** Without it the driver can tear down GPU state when no process holds it. The first CUDA start
   gets slower and the clock cap is lost.
-- **Headless boot.** A desktop session takes memory from the same 128 GB pool and uses GPU time. Our profile leaves
-  only `6.66–7.55 GiB` free per node, so a desktop can push a node toward the watchdog floor. Switch with
+- **Headless boot.** A desktop session takes memory from the same 128 GB pool and uses GPU time. Even with the
+  GB10 display carve-out freeing `+11 GiB` cluster-wide in `v1.4.0` (`7.80–8.28 GiB` free per node), a desktop can
+  still contend for GPU time or push a node toward the watchdog floor. Switch with
   `sudo systemctl set-default multi-user.target` and reboot.
 - **`memlock`.** RDMA memory registration counts against it for normal users. With a small limit, registering the
   `comm_v5` buffers can fail at startup. We did not test a lower limit.
-- **Real-time priority.** The `comm_v5` proxy asks for `SCHED_FIFO` priority `50` (`KIMI_COMM_V5_PROXY_RT`, on by
-  default) and falls back to `nice(-10)`. Without the limits above both calls fail silently. **So every published
-  number was measured with the proxy at normal priority.** To grant it, add `<user> - rtprio 50` and
-  `<user> - nice -10` to a file in `/etc/security/limits.d/` and log in again. That protects RoCE progress from
-  other busy processes, but we have not measured its effect on step time.
+- **Real-time priority.** The `comm_v5` proxy requests `SCHED_FIFO` priority `50` (`KIMI_COMM_V5_PROXY_RT`, on by
+  default) and falls back to `nice(-10)`. For `v1.4.0`, all 6 nodes grant `rtprio 99` in
+  `/etc/security/limits.d/99-kimi-rtprio.conf` (`<user> - rtprio 99`), so the proxy runs at `SCHED_FIFO` `50`.
+  (Earlier `v1.3.0` runs had `ulimit -r 0` and ran at normal priority.) That keeps RoCE progress responsive under
+  CPU load.
 - **Hugepages.** The engine does not use hugetlbfs. Reserved hugepages come out of the same pool and lower
   `MemAvailable` for the engine.
 - **CPU governor.** Host-side work (scheduler, tokenizer, `comm_v5` proxy) can run at lower clocks without it. Not

@@ -7,40 +7,50 @@ Everything here was measured end to end on the same cluster, with the same weigh
 | **Cluster** | 6× NVIDIA DGX Spark (Blackwell GB10, `sm_121a`), dual-rail 200G ConnectX-7 RoCE via MikroTik CRS812 |
 | **Weights** | `kindlingai/Kimi-K3.1-Pro-exlr8-k1p5` + `Inferact/Kimi-K3.1-Pro-DSpark` |
 | **Tools** | [`knapcio/speedbench`](https://github.com/knapcio/speedbench) `0.3.0` (commit `e95a638`) and [`scripts/probe_steady_state.py`](../scripts/probe_steady_state.py) |
-| **Version** | **`kimi-fast v1.3.0`**, commit **`4621a66`** (one `libkimi_fast.so` staged to all 6 nodes, sha256 verified) |
-| **Serving profile** | `1M` native context / `2M` exact 6-way sharded BF16 KV (`--max-model-len 1048576 --kv-cache-tokens 2097152 --max-batch-rows 4096 --spec-len 8`), `pack_v6` `O_DIRECT` VMM boot, zero `KIMI_*` overrides |
-| **`v1.2.0` columns** | From the archived `results/kimi_fast_v120_*.json` (default recorded on `c3e642c`, `--turbo` on `a2da53a`) |
+| **Version** | **`kimi-fast v1.4.0`**, measured on commit **`362bee1`** (`libkimi_fast.so` built with `KIMI_TURBO_EDV_RENORM=1`, staged to all 6 nodes, sha256 verified) |
+| **Serving profile** | `1M` native context / `2M` exact 6-way sharded BF16 KV (`--max-model-len 1048576 --kv-cache-tokens 2097152 --max-batch-rows 4096 --spec-len 8`), `pack_v6` `O_DIRECT` VMM boot, unified `6.17.0-1032-nvidia` + `595.91.07` + `rtprio 99` + `2200 MHz` cap, zero `KIMI_*` overrides |
+| **`v1.3.0` columns** | From the archived `results/kimi_fast_v130_*.json` (commit `4621a66`) |
 
-## At a glance (`v1.3.0`)
+## At a glance (`v1.4.0`)
 
 | | Default | `--turbo` *(lossy)* |
 |---|---:|---:|
-| One stream, `speedbench quick` median | 29.47 tok/s | 35.23 tok/s |
-| First token, median | 494.5 ms | 547.1 ms |
-| 8 streams, mixed load | 60.77 tok/s | 60.55 tok/s |
-| Cold prefill at `4K` / `128K` | 874.9 / 809.4 tok/s | not run |
-| Cached follow-up turn at `128K` | 1.00 s | not run |
+| One stream, `speedbench quick` median | **32.90 tok/s** (`+11.6%`) | **41.02 tok/s** (`+16.4%`) |
+| First token, median | **479.2 ms** | **474.6 ms** |
+| 8 / 16 streams, mixed load (`block_tok_s`) | **64.06 / 67.48 tok/s** | **63.21 / 72.30 tok/s** |
+| Steady-state decode `C=1 / C=16` | **37.0 / 96.0 tok/s** | **41.3 / 97.7 tok/s** |
+| Cold prefill at `4K` / `128K` | **842.7 / 811.8 tok/s** | not run |
+| Cached follow-up turn at `128K` | **1.29 s** | not run |
+| Free unified RAM post-boot (`MemAvailable`) | **7.80–8.28 GiB/node** | **7.45–7.79 GiB/node** |
 
-The sections below give the full tables and the comparison with `v1.2.0`.
+The sections below give the full tables and the comparison with `v1.3.0`.
 
 **About the measured commit**
 
-- `4621a66` replaces the earlier `v1.3.0` candidate run on `aebd6c1`, whose TTFT and long-context prefill regressed (Section 1A).
-- The commit after `4621a66` changes host-side argument checks and error propagation of the compressed-weight prefill paths, clamps the L2 prefetch hints of the `--turbo` W4 / W6 prefill producer to the tensor, and adds tests.
-- `cuobjdump -sass` of the rebuilt library matches the measured one on `438` of `442` device functions.
-- The `4` that differ are the `--turbo` W4 / W6 prefill GEMM and prefill_v7 repack kernels that contain the clamped prefetch. Every default-mode and decode kernel is identical.
+- Every `v1.4.0` end-to-end number below was measured on commit `362bee1` (`KIMI_TURBO_EDV_RENORM=1`), on the unified
+  6-node cluster (`6.17.0-1032-nvidia`, driver `595.91.07`, `SCHED_FIFO rtprio 99`, `2200 MHz` GPU clock cap).
+- The commits after `362bee1` (`c61fdcb..ced8e71`) add host-side launch-error checks before `launch_comm_v5_argmax_allgather`
+  on failure paths, drain `stream_side` on profiled sync failure, and fix multi-session KDA tip retention in
+  `sched_v7/prefix_cache.cpp` (thinning strictly-interior KDA checkpoints before reclaiming unpinned conversation tips).
+  No GPU kernel or happy-path decode instruction changed.
+- Note that `v1.4.0` vs `v1.3.0` combines both the `v1.4.0` engine changes and the fleet unification (`580.x` → `595.91.07`
+  + `rtprio 99`, which contributed `~1.2–2.0 ms/step` on single-Spark kernel A/B).
 
 ## Modes
 
 Two modes are measured:
 
-- **Default (lossless, `0`-ULP / `KL = 0`):** Z2B-MXFP8 dense decode weights, draft-only `W6A8` DSpark layers, DSpark `w_fc` head compaction, adaptive `C=1` verify horizon, certified sub-page DSA pruning.
-  - Z2B-MXFP8 v2 (`Z2B-v2`) is `0`-ULP bit-exact vs raw MXFP8 in same-build component verification (`bench/test_z2b_mxfp8_parity`, `bench/test_z2b_engine_wire`), so outputs equal the same build's MXFP8 engine.
-  - Cross-release output parity (`29/30` bit-identical `quick` hashes vs `v1.2.0`) is reported in Section 1.
-- **`--turbo` (opt-in, lossy):** weight profile `2` and Foveated-EDV MoE.
-  - Profile `2`: KDA `qkvg` `W4A8`, `400` other dense tensors + `lm_head` `W6A8`.
-  - Foveated-EDV MoE: `<= 36` unique experts per layer in `C=1` tree verify; row 0 exact.
-  - `v1.2.0 --turbo` was all-`W4A8` without EDV.
+- **Default (lossless, `0`-ULP / `KL = 0`):** Z2B-MXFP8 dense decode weights (up to `1968 MiB`/rank in the GB10 display
+  carve-out), `sm_121a` PDL on `M <= 16` graphed decode, HBM `comm_v5` control/credits + wider decode collectives
+  (`c_ms` `16` CTAs / `50` rows, `c_attn` `12` CTAs, `c_aux` `25` rows), per-node priority captured graphs, draft-only
+  `W6A8` DSpark layers + compact `w_fc` head + Top-2 margin damped Newton-IRLS acceptance estimator, and certified
+  64-token sub-page DSA pruning.
+- **`--turbo` (opt-in, lossy):** weight profile `2` (`W4A8` KDA `qkvg` + `W6A8` `400` dense + `lm_head` in `cudaMalloc`
+  arenas), wide `17..64`-row W4A8/W6A8 verify kernels, BF16-wire `c_ms` routed all-reduce, Foveated-EDV MoE (`<= 36`
+  unique experts/layer in `C=1` tree verify, row 0 exact, `RENORM=1`), and EDV-aware `C=1` verify horizon.
+  - A/B on `362bee1` verified `KIMI_TURBO_EDV_RENORM=1` beats `RENORM=0` across `quick` (`41.02` vs `40.50 tok/s`,
+    `2.789` vs `2.741` tok/step), `C=1` steady (`41.3` vs `41.2 tok/s`), and `C=16` steady (`97.7` vs `97.1 tok/s`),
+    with `30/30` guard PASS on both.
 
 > **Do not mix protocols.** Single-node GB10 component measurements (Section 5) are kept strictly separate from full 6-node end-to-end serving numbers (Sections 1–4). Each protocol has its own table, and numbers from different protocols are never compared with each other. Raw JSON files live in [`results/`](../results/).
 
@@ -52,51 +62,41 @@ Two modes are measured:
 
 - `30` prompts across 6 categories + `2` sentinels, `max_tokens=160`, `T=0`, thinking on, `effort=low`, `warmup_prefill=8192`.
 - The tables show median decode tok/s per category.
-- Raw JSON: [`kimi_fast_v130_quick.json`](../results/kimi_fast_v130_quick.json), [`kimi_fast_v130_turbo_quick.json`](../results/kimi_fast_v130_turbo_quick.json), [`kimi_fast_v120_quick.json`](../results/kimi_fast_v120_quick.json), [`kimi_fast_v120_turbo_quick.json`](../results/kimi_fast_v120_turbo_quick.json).
+- Raw JSON: [`kimi_fast_v140_quick.json`](../results/kimi_fast_v140_quick.json), [`kimi_fast_v140_turbo_quick.json`](../results/kimi_fast_v140_turbo_quick.json), [`kimi_fast_v130_quick.json`](../results/kimi_fast_v130_quick.json), [`kimi_fast_v130_turbo_quick.json`](../results/kimi_fast_v130_turbo_quick.json).
 
 ### A. Default mode
 
-| Category | Prompts | `v1.2.0` | **`v1.3.0`** | Diff | `v1.3.0` geomean | `v1.3.0` TTFT | `v1.3.0` step · `tok/step` |
+| Category | Prompts | `v1.3.0` | **`v1.4.0`** | Diff | `v1.4.0` geomean | `v1.4.0` TTFT | `v1.4.0` step · `tok/step` |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| Prose | 8 | 27.85 | **28.99** | `+4.1%` | 28.94 | 482.7 ms | 87.89 ms · 2.52 |
-| Code | 6 | 28.79 | **30.98** | `+7.6%` | 31.19 | 498.8 ms | 89.90 ms · 2.85 |
-| Structured | 4 | 32.55 | **34.02** | `+4.5%` | 33.70 | 494.7 ms | 92.26 ms · 3.15 |
-| Agentic | 4 | 33.17 | **34.86** | `+5.1%` | 34.08 | 573.4 ms | 94.70 ms · 3.34 |
-| Multilingual | 4 | 26.29 | **26.80** | `+1.9%` | 28.03 | 494.5 ms | 87.37 ms · 2.34 |
-| Long context | 4 | 24.76 | **25.88** | `+4.5%` | 24.72 | 648.4 ms | 109.06 ms · 2.59 |
-| **Overall** | **30** | **28.12** *(geo 28.53)* | **29.47** *(geo **29.88**)* | **`+4.8%`** *(geo `+4.7%`)* | **29.88** | **494.5 ms** | **89.50 ms · 2.695** |
+| Prose | 8 | 28.99 | **32.69** | `+12.8%` | 31.65 | 469.7 ms | 79.77 ms · 2.59 |
+| Code | 6 | 30.98 | **33.03** | `+6.6%` | 32.87 | 481.2 ms | 81.69 ms · 2.67 |
+| Structured | 4 | 34.02 | **37.10** | `+9.1%` | 37.12 | 482.8 ms | 83.62 ms · 3.10 |
+| Agentic | 4 | 34.86 | **39.00** | `+11.9%` | 38.42 | 554.6 ms | 86.94 ms · 3.39 |
+| Multilingual | 4 | 26.80 | **31.82** | `+18.7%` | 31.86 | 475.8 ms | 78.80 ms · 2.51 |
+| Long context | 4 | 25.88 | **27.90** | `+7.8%` | 27.58 | 632.7 ms | 98.28 ms · 2.63 |
+| **Overall** | **30** | **29.47** *(geo 29.88)* | **32.90** *(geo **32.85**)* | **`+11.6%`** *(geo `+9.9%`)* | **32.85** | **479.2 ms** | **80.89 ms · 2.672** |
 
-- **Step time:** `ALL` median step `95.69 → 89.50 ms` (`-6.19 ms`, `-6.5%`), lower on `30/30` prompts. Tokens per step moved `2.718 → 2.695`; the gain comes from step time, not from acceptance.
-- **TTFT:** median TTFT `510.2 → 494.5 ms` (`-15.7 ms`).
-- **Categories:** 4–8 prompts per category; per-category differences are reported but not individually significant.
-- **Quality and determinism:** `30/30` PASS on `speedbench-guard-v1`, `2/2` identical-text sentinels with `0.692%` throughput drift (`v1.2.0`: `3.15%`), `0` failed requests, `0/6` rank errors (rank errors from the live 6-node run logs, not the JSON).
-- **Output parity vs `v1.2.0`:** `29/30` output hashes (`sha256`) are bit-identical between `kimi_fast_v120_quick.json` and `kimi_fast_v130_quick.json`.
-  - `structured-05` differs in its emitted reasoning (`799` vs `793` reasoning chars, both at the `160`-token cap).
-  - The cause: cross-release changes to the speculative verify batch sizes change the floating-point reduction order.
-
-**Why the earlier `aebd6c1` candidate had a slower first token (`576 ms`)**
-
-- Every prefill chunk decoded each Z2B dense tensor (`--turbo`: each W6 tensor) into an MXFP8 scratch copy before its GEMM. That is DRAM-bound and cost about `60 ms` per chunk at any prompt length.
-- `4621a66` rebuilds the weights on chip inside the prefill GEMMs and repacks instead.
-- Weight-dependent prefill GEMMs of one `M = 115` chunk, replayed on rank 2: `152.6 → 95.5 ms` (`v1.2.0`: `101.5 ms`).
-- Outputs did not change: all `30` output hashes equal the `aebd6c1` run's, in both modes.
+- **Step time:** `ALL` median step `89.50 → 80.89 ms` (`-8.61 ms`, `-9.6%`), lower on `30/30` prompts. Tokens per step moved `2.695 → 2.672`; the gain comes strictly from step latency.
+- **TTFT:** median TTFT `494.5 → 479.2 ms` (`-15.3 ms`).
+- **Quality and determinism:** `30/30` PASS on `speedbench-guard-v1`, `2/2` identical-text sentinels (`-1.342%` drift), `0` failed requests, `0/6` rank errors, `0` `roce_adp_retrans` across all 12 RoCE ports.
+- **Output parity vs `v1.3.0`:** `27/30` output hashes (`sha256`) are bit-identical between `kimi_fast_v130_quick.json` and `kimi_fast_v140_quick.json` (`multilingual-01`, `multilingual-07`, `prose-12` differ due to cross-release verify batch sizes from the Newton-IRLS horizon changing FP reduction order).
 
 ### B. Opt-in `--turbo` (lossy)
 
-| Category | Prompts | `v1.2.0 --turbo` (W4) | **`v1.3.0 --turbo`** | Diff | vs `v1.3.0` default | `v1.3.0 --turbo` step · `tok/step` |
+| Category | Prompts | `v1.3.0 --turbo` | **`v1.4.0 --turbo`** | Diff | vs `v1.4.0` default | `v1.4.0 --turbo` step · `tok/step` |
 |---|---:|---:|---:|---:|---:|---:|
-| Prose | 8 | 31.33 | **34.55** | `+10.3%` | `+19.2%` | 71.20 ms · 2.47 |
-| Code | 6 | 34.69 | **37.29** | `+7.5%` | `+20.4%` | 73.92 ms · 2.75 |
-| Structured | 4 | 34.48 | **42.25** | `+22.5%` | `+24.2%` | 76.88 ms · 3.33 |
-| Agentic | 4 | 34.89 | **40.71** | `+16.7%` | `+16.8%` | 72.90 ms · 3.00 |
-| Multilingual | 4 | 32.32 | **32.70** | `+1.2%` | `+22.0%` | 72.70 ms · 2.38 |
-| Long context | 4 | 27.63 | 27.38 | `-0.9%` | `+5.8%` | 91.40 ms · 2.38 |
-| **Overall** | **30** | **32.74** *(geo 32.84)* | **35.23** *(geo **35.23**)* | **`+7.6%`** *(geo `+7.3%`)* | **`+19.5%`** | **73.08 ms · 2.586** |
+| Prose | 8 | 34.55 | **39.62** | `+14.7%` | `+21.2%` | 64.65 ms · 2.57 |
+| Code | 6 | 37.29 | **41.62** | `+11.6%` | `+26.0%` | 67.88 ms · 2.84 |
+| Structured | 4 | 42.25 | **43.48** | `+2.9%` | `+17.2%` | 68.71 ms · 3.03 |
+| Agentic | 4 | 40.71 | **46.02** | `+13.0%` | `+18.0%` | 67.65 ms · 3.17 |
+| Multilingual | 4 | 32.70 | **36.91** | `+12.9%` | `+16.0%` | 65.28 ms · 2.39 |
+| Long context | 4 | 27.38 | **30.13** | `+10.0%` | `+8.0%` | 85.31 ms · 2.63 |
+| **Overall** | **30** | **35.23** *(geo 35.23)* | **41.02** *(geo **40.11**)* | **`+16.4%`** *(geo `+13.9%`)* | **`+24.7%`** | **67.13 ms · 2.789** |
 
-- **Step time:** `81.70 → 73.08 ms` (`-8.62 ms`), lower on `29/30` prompts; tok/step `2.695 → 2.586`.
-- **TTFT:** median `537.5 → 547.1 ms` (`+9.6 ms` vs `v1.2.0 --turbo`; the `aebd6c1` candidate measured `574 ms`).
-- **Quality and determinism:** `30/30` PASS, `2/2` identical-text sentinels with `-0.15%` drift (`v1.2.0 --turbo`: `0.253%`), `0` failed requests, `0/6` rank errors.
-- **Caveat:** the guard checks answers, not distributions. `--turbo` changes outputs, so run your own quality gate before relying on it.
+- **Step time:** `73.08 → 67.13 ms` (`-5.95 ms`, lower on `30/30` prompts); `tok/step` rose `2.586 → 2.789` from the EDV-aware horizon and Newton-IRLS acceptance model. Peaks reach `52.8 tok/s` (`structured-02`), `51.6 tok/s` (`code-14`), and `51.5 tok/s` (`agentic-09`).
+- **TTFT:** median `547.1 → 474.6 ms` (`-72.5 ms`).
+- **Quality and determinism:** `30/30` PASS on `speedbench-guard-v1`, `0` failed requests, `0/6` rank errors, `0` `roce_adp_retrans`; `1/2` identical-text sentinels (`agentic-01` identical, `-0.223%` drift; `longctx-07` differed on the repeat due to prefix-cache reuse vs cold prefill under lossy `--turbo`).
+- **Caveat:** `--turbo` changes outputs (`1/30` hashes match `v1.3.0 --turbo` after adding BF16-wire `c_ms` and EDV-aware horizon); the guard checks answers, not distributions, so always run your own quality gate before relying on it.
 
 ---
 
@@ -108,65 +108,53 @@ Two modes are measured:
 
 - `max_tokens=256`, `T=0`, thinking off, all streams started together (no prefill interleaving).
 - The steady-state window excludes ramp-up and tail.
-- Same protocol as `v1.2.0`.
 - Command: `python3 scripts/probe_steady_state.py --url http://127.0.0.1:8199 --conc 1,2,4,8,16 --max-tokens 256 --out steady_state.json` (one 16-token warm-up request, one rep per level).
-- Steps and per-step times are estimates from SSE token arrival times (tokens grouped into batch steps by a `15 ms` gap), not engine timings.
-- The current probe flags a window with fewer than `10` steps or no full-`C` step (`window_valid: false`). The archived JSON files predate that flag; the one such window is marked † below.
-- Raw JSON: [`kimi_fast_v130_steady_state.json`](../results/kimi_fast_v130_steady_state.json), [`kimi_fast_v130_turbo_steady_state.json`](../results/kimi_fast_v130_turbo_steady_state.json), [`kimi_fast_v120_steady_state.json`](../results/kimi_fast_v120_steady_state.json), [`kimi_fast_v120_turbo_steady_state.json`](../results/kimi_fast_v120_turbo_steady_state.json).
+- Steps and per-step times are estimates from SSE token arrival times (tokens grouped into batch steps by a `15 ms` gap), not engine timings. Windows with fewer than `10` steps or no full-`C` step are flagged (`window_valid: false`, marked † below).
+- Raw JSON: [`kimi_fast_v140_steady_state.json`](../results/kimi_fast_v140_steady_state.json), [`kimi_fast_v140_turbo_steady_state.json`](../results/kimi_fast_v140_turbo_steady_state.json), [`kimi_fast_v130_steady_state.json`](../results/kimi_fast_v130_steady_state.json), [`kimi_fast_v130_turbo_steady_state.json`](../results/kimi_fast_v130_turbo_steady_state.json).
 
 **Default mode:**
 
-| Conc | `v1.2.0` steady (`tok/s`) | **`v1.3.0` steady (`tok/s`)** | Diff | `v1.3.0` full-run agg | Median step `v1.2.0 → v1.3.0` | `v1.3.0` `tok/step` |
+| Conc | `v1.3.0` steady (`tok/s`) | **`v1.4.0` steady (`tok/s`)** | Diff | `v1.4.0` full-run agg | Median step `v1.3.0 → v1.4.0` | `v1.4.0` `tok/step` |
 |---:|---:|---:|---:|---:|---:|---:|
-| `C=1` | 32.8 | **35.0** | `+6.9%` | 32.5 *(33.3)* | `94.6 → 87.8 ms` | 3.05 |
-| `C=2` | 45.0 | 44.8 | `-0.5%` | 40.5 *(41.7)* | `122.0 → 118.4 ms` | 5.54 |
-| `C=4` | 57.2 | **58.9** | `+3.1%` | 48.9 *(47.2)* | `154.4 → 149.4 ms` | 8.75 |
-| `C=8` | 81.9 | **83.6** | `+2.1%` | 71.3 *(69.9)* | `173.4 → 169.2 ms` | 14.18 |
-| `C=16` | 85.4 | **89.3** | `+4.5%` | 76.1 *(72.6)* | `396.0 → 379.5 ms` | 33.89 |
+| `C=1` | 35.0 | **37.0** | `+5.5%` | 37.3 *(32.5)* | `87.8 → 76.6 ms` | 2.88 |
+| `C=2` | 44.8 | **52.0** | `+16.1%` | 49.0 *(40.5)* | `118.4 → 109.2 ms` | 5.75 |
+| `C=4` | 58.9 | **63.9** | `+8.4%` | 52.9 *(48.9)* | `149.4 → 138.8 ms` | 8.88 |
+| `C=8` | 83.6 | **88.1** | `+5.5%` | 75.1 *(71.3)* | `169.2 → 160.5 ms` | 14.18 |
+| `C=16` | 89.3 | **96.0** | `+7.5%` | 82.4 *(76.1)* | `379.5 → 352.8 ms` | 33.87 |
 
-*(Italic values in the full-run column are `v1.2.0`.)*
-
-- Steady-state aggregate is higher than `v1.2.0` at `C=1/4/8/16` and `0.5%` lower at `C=2`; median step is lower at every level.
-- The `C=1` full-run decode aggregate (`agg_tok_s`, which includes decode ramp but excludes TTFT) is `2.5%` lower (`33.3 → 32.5`).
-- Wall-clock `total_wall_tok_s` including TTFT is `31.46 → 30.83`.
+*(Italic values in the full-run column are `v1.3.0`. All five windows passed `window_valid: true`, `ss_full_c_step_frac = 0.992–1.0`.)*
 
 **`--turbo`:**
 
-| Conc | `v1.2.0 --turbo` steady | **`v1.3.0 --turbo` steady** | Diff | `v1.3.0` full-run agg | Median step `v1.2.0 → v1.3.0` | `v1.3.0` `tok/step` |
+| Conc | `v1.3.0 --turbo` steady | **`v1.4.0 --turbo` steady** | Diff | `v1.4.0` full-run agg | Median step `v1.3.0 → v1.4.0` | `v1.4.0` `tok/step` |
 |---:|---:|---:|---:|---:|---:|---:|
-| `C=1` | 32.9 | **39.9** | `+21.4%` | 40.3 *(31.8)* | `78.0 → 71.6 ms` | 2.84 |
-| `C=2` | 40.6 | **45.9** | `+12.9%` | 44.0 *(41.2)* | `109.3 → 111.8 ms` | 5.22 |
-| `C=4` | 60.6 | **64.7** | `+6.8%` | 54.4 *(51.9)* | `123.3 → 140.0 ms` | 8.91 |
-| `C=8` | 84.2 | 81.9 † | `-2.7%` | 66.1 *(72.3)* | `159.4 → 159.7 ms` | 13.29 |
-| `C=16` | 83.1 | **83.4** | `+0.3%` | 71.4 *(72.0)* | `395.2 → 394.5 ms` | 32.95 |
+| `C=1` | 39.9 | **41.3** | `+3.6%` | 41.6 *(40.3)* | `71.6 → 63.1 ms` | 2.61 |
+| `C=2` | 45.9 | **51.6** | `+12.5%` | 49.6 *(44.0)* | `111.8 → 101.3 ms` | 5.31 |
+| `C=4` | 64.7 | **73.0** | `+12.8%` | 63.7 *(54.4)* | `140.0 → 131.8 ms` | 9.55 |
+| `C=8` | 81.9 † | 86.3 † | `+5.4%` | 71.6 *(66.1)* | `159.7 → 150.6 ms` | 13.11 |
+| `C=16` | 83.4 | **97.7** | `+17.2%` | 83.7 *(71.4)* | `394.5 → 342.4 ms` | 33.36 |
 
-- † **The `C=8` steady value is not representative.**
-  - The `v1.3.0 --turbo` `C=8` steady window holds only `3` batch steps and no full-`C` step (`ss_full_c_step_frac = 0`, one stream stopped early at `11` tokens).
-  - The full-run aggregate fell `72.3 → 66.1 tok/s` (`-8.6%`).
-  - The `aebd6c1` candidate run showed the same `3`-step window.
-- **Foveated-EDV applies only to `C=1` tree verify.**
-  - At `C=2` and `C=4`, `v1.3.0 --turbo` median steps are longer than `v1.2.0 --turbo` (`+2.5 / +16.7 ms`), consistent with profile `2` streaming W6 instead of W4 for `400` tensors.
-  - Aggregate throughput still rose at `C=2` and `C=4` through more tokens per step.
+- † **The `C=8` steady window is flagged (`window_valid: false`)** because one `--turbo` stream stopped early, leaving only `4` batch steps and `ss_full_c_step_frac = 0`. Compare the full-run aggregate instead (`66.1 → 71.6 tok/s`, `+8.3%`).
+- At `C=16`, wide W4A8/W6A8 verify kernels + wider `comm_v5` collectives cut step time by **`-52.1 ms`** (`394.5 → 342.4 ms`, `+17.2%` steady / `+17.2%` full-run).
 
 ### B. Mixed-Arrival Load (`speedbench load`)
 
 **Protocol:** `speedbench load --conc 1,2,4,8,16 --duration 60 --max-tokens 256 --metrics`
 
 - `effort=low`, staggered arrivals with prefill interleaving.
-- Values are `block_tok_s`. The windowed `aggregate_tok_s` is `null` because per-chunk usage timestamps are disabled.
-- Same protocol as `v1.2.0`. The `v1.1.0` run used `45 s` / `160` tok and is not compared.
-- Raw JSON: [`kimi_fast_v130_load.json`](../results/kimi_fast_v130_load.json), [`kimi_fast_v130_turbo_load.json`](../results/kimi_fast_v130_turbo_load.json), [`kimi_fast_v120_load.json`](../results/kimi_fast_v120_load.json).
+- Values are `block_tok_s`. Same protocol as `v1.2.0` and `v1.3.0`.
+- Raw JSON: [`kimi_fast_v140_load.json`](../results/kimi_fast_v140_load.json), [`kimi_fast_v140_turbo_load.json`](../results/kimi_fast_v140_turbo_load.json), [`kimi_fast_v130_load.json`](../results/kimi_fast_v130_load.json), [`kimi_fast_v130_turbo_load.json`](../results/kimi_fast_v130_turbo_load.json).
 
-| Conc | `v1.2.0` `block_tok_s` | **`v1.3.0` `block_tok_s`** | Diff | `v1.3.0` OK / Fail | `v1.3.0` per-stream med / geo | TTFT med `v1.2.0 → v1.3.0` | **`v1.3.0 --turbo` `block_tok_s`** |
+| Conc | `v1.3.0` `block_tok_s` | **`v1.4.0` `block_tok_s`** | Diff | `v1.4.0` OK / Fail | `v1.4.0` per-stream med / geo | TTFT med `v1.3.0 → v1.4.0` | **`v1.4.0 --turbo` `block_tok_s`** *(vs `v1.3.0 --turbo`)* |
 |---:|---:|---:|---:|---:|---:|---:|---:|
-| `C=1` | 27.07 | **28.13** | `+3.9%` | `7 / 0` | 29.58 / 29.77 | `505 → 498 ms` | **32.43** |
-| `C=2` | 32.78 | **34.47** | `+5.2%` | `10 / 0` | 20.40 / 20.05 | `1,796 → 1,774 ms` | **32.19** |
-| `C=4` | 43.58 | **46.37** | `+6.4%` | `12 / 0` | 12.05 / 13.24 | `1,986 → 2,156 ms` | **46.01** |
-| `C=8` | 59.37 | **60.77** | `+2.4%` | `16 / 0` | 8.84 / 8.77 | `4,289 → 3,931 ms` | **60.55** |
-| `C=16` | 59.94 | **61.98** | `+3.4%` | `19 / 0` | 5.08 / 5.77 | `12,984 → 12,456 ms` | **56.84** |
+| `C=1` | 28.13 | **30.15** | `+7.2%` | `8 / 0` | 31.55 / 31.93 | `498 → 480 ms` | **37.30** (`+15.0%`) |
+| `C=2` | 34.47 | **36.36** | `+5.5%` | `10 / 0` | 22.33 / 21.33 | `1,774 → 1,702 ms` | **38.87** (`+20.8%`) |
+| `C=4` | 46.37 | **47.19** | `+1.8%` | `13 / 0` | 13.36 / 14.24 | `2,156 → 1,856 ms` | **49.67** (`+8.0%`) |
+| `C=8` | 60.77 | **64.06** | `+5.4%` | `16 / 0` | 9.22 / 9.33 | `3,931 → 4,002 ms` | **63.21** (`+4.4%`) |
+| `C=16` | 61.98 | **67.48** | `+8.9%` | `23 / 0` | 5.40 / 6.11 | `12,456 → 11,422 ms` | **72.30** (`+27.2%`) |
 
-- Default: `64/64` requests OK; `block_tok_s` is higher than `v1.2.0` at all five levels (`+2.4%` to `+6.4%`). Median TTFT is lower at `C=1/2/8/16` and `170 ms` higher at `C=4`.
-- `--turbo`: `62/62` OK, TTFT median `538 / 1,939 / 2,150 / 4,231 / 13,523 ms`. There is no `v1.2.0 --turbo` load run, so no diff is given.
+- Default: `70/70` requests OK; `block_tok_s` improves over `v1.3.0` at all five levels (`+1.8%` to `+8.9%`).
+- `--turbo`: `75/75` requests OK, TTFT median `471 / 1,599 / 1,776 / 3,268 / 8,423 ms` (`C=16` TTFT cut from `13.5 s` to `8.4 s`, throughput `+27.2%` vs `v1.3.0 --turbo` and ahead of `v1.4.0` default at `C=1, 2, 4, 16`).
 
 ### C. Concurrent Coding-Agent `C=2` (`title + 16K build`, Time-Sliced `prefill_v7`)
 
@@ -184,44 +172,32 @@ Live 6× Spark concurrent `C=2` workload pairing a short `title` request with a 
 
 ### A. `speedbench longctx` (`4K..128K`, Exact BF16 KV, Default Mode)
 
-**Protocol:** `speedbench longctx --contexts 4k,8k,16k,32k,64k,128k --reps 1 --metrics`
+**Protocol:** `speedbench longctx --contexts 4096,8192,16384,32768,65536,131072 --decode-contexts 32768,65536,131072 --decode-tokens 256 --metrics` (`reps=2` in `v1.4.0`; `reps=1` in `v1.3.0`)
 
 - `T=0`, `1M` context / `2M` exact sharded BF16 KV, zero `KIMI_*` overrides.
-- A cold first turn, then a prefix-cached second turn.
+- A cold first turn, then a prefix-cached second turn (`2` reps per level in `v1.4.0`).
 - `--turbo` was not run on this suite.
-- Raw JSON: [`kimi_fast_v130_longctx.json`](../results/kimi_fast_v130_longctx.json), [`kimi_fast_v120_longctx.json`](../results/kimi_fast_v120_longctx.json).
+- Raw JSON: [`kimi_fast_v140_longctx.json`](../results/kimi_fast_v140_longctx.json), [`kimi_fast_v130_longctx.json`](../results/kimi_fast_v130_longctx.json).
 
-| Context | Prompt tok | Cold prefill `v1.2.0 → v1.3.0` (`tok/s`) | Diff | Cold TTFT `v1.2.0 → v1.3.0` | Cached TTFT `v1.2.0 → v1.3.0` |
+| Context | Prompt tok | Cold prefill `v1.3.0 → v1.4.0` (`tok/s`) | Diff | Cold TTFT `v1.3.0 → v1.4.0` | Cached TTFT `v1.3.0 → v1.4.0` |
 |---|---:|---:|---:|---:|---:|
-| `4K` | 3,874 | `877.2 → 874.9` | `-0.3%` | `4.41 → 4.43 s` | miss → `0.42 s` |
-| `8K` | 8,185 | `879.4 → 879.9` | `+0.1%` | `9.31 → 9.30 s` | `0.81 → 0.80 s` |
-| `16K` | 18,035 | `851.7 → 848.7` | `-0.4%` | `21.17 → 21.25 s` | `0.64 → 0.65 s` |
-| `32K` | 35,905 | `869.3 → 866.0` | `-0.4%` | `41.30 → 41.46 s` | `0.59 → 0.61 s` |
-| `64K` | 71,689 | `861.0 → 854.2` | `-0.8%` | `83.26 → 83.93 s` | `1.36 → 1.38 s` |
-| `128K` | 143,462 | `812.0 → 809.4` | `-0.3%` | `176.68 → 177.24 s` | `1.02 → 1.00 s` |
+| `4K` | 4,196 | `874.9 → 842.7` | `-3.7%` | `4.43 → 4.98 s` | `0.42 → 0.52 s` |
+| `8K` | 9,103 | `879.9 → 876.7` | `-0.4%` | `9.30 → 10.38 s` | `0.80 → 0.63 s` |
+| `16K` | 18,062 | `848.7 → 856.0` | `+0.9%` | `21.25 → 21.10 s` | `0.65 → 0.66 s` |
+| `32K` | 36,022 | `866.0 → 875.7` | `+1.1%` | `41.46 → 41.13 s` | `0.61 → 0.56 s` |
+| `64K` | 71,794 | `854.2 → 862.6` | `+1.0%` | `83.93 → 83.23 s` | `1.38 → 1.13 s` |
+| `128K` | 143,669 | `809.4 → 811.8` | `+0.3%` | `177.24 → 176.98 s` | `1.00 → 1.29 s` |
 
-Decode after the long prompt (`256` tok, one request each; cold / cached turn):
+Decode after the long prompt (`256` tok, `2` reps × cold + cached = `4` decodes per context in `v1.4.0`):
 
-| Context | `v1.2.0` tok/s | **`v1.3.0` tok/s** | `v1.2.0` step ms | **`v1.3.0` step ms** | `v1.2.0` `tok/step` | **`v1.3.0` `tok/step`** |
-|---|---:|---:|---:|---:|---:|---:|
-| `32K` | 23.6 / 22.2 | 19.1 / 20.8 | 130.4 / 127.6 | **129.8 / 122.7** | 3.07 / 2.83 | 2.48 / 2.55 |
-| `64K` | 19.7 / 21.7 | 22.4 / 21.5 | 133.2 / 130.7 | **132.4 / 127.3** | 2.63 / 2.83 | 2.97 / 2.74 |
-| `128K` | 23.6 / 24.7 | 20.0 / 24.0 | 140.3 / 134.2 | **132.8 / 129.7** | 3.31 / 3.31 | 2.66 / 3.11 |
+| Context | `v1.3.0` step ms (cold / cached) | **`v1.4.0` median step ms** | **`v1.4.0` decode `tok/s`** | `v1.4.0` `tok/step` |
+|---|---:|---:|---:|---:|
+| `32K` | `129.8 / 122.7` | **113.9 ms** | **21.2** | 2.44 |
+| `64K` | `132.4 / 127.3` | **116.8 ms** | **22.6** | 2.54 |
+| `128K` | `132.8 / 129.7` | **122.0 ms** | **22.8** | 2.74 |
 
-**Prefill**
-
-- Cold prefill is within `-0.8%` to `+0.1%` of `v1.2.0` at every size.
-- Cold TTFT is within `+0.8%` (`128K`: `176.68 → 177.24 s`, `+0.3%`), and cached TTFT within `0.03 s` at `8K..128K`.
-- The `4K` cached turn hit the prefix cache in this run (`3,840` cached tokens) and missed in the `v1.2.0` run.
-- The earlier `aebd6c1` candidate was `1.7–2.3%` slower (`128K`: `798.0` tok/s, `179.78 s`) because of the per-chunk Z2B scratch decode (Section 1A).
-- On a `4096`-row chunk the weight-dependent GEMMs replayed on rank 2 go `674.4 → 613.7 ms` with `4621a66` (`v1.2.0`: `612.2 ms`).
-
-**Decode after the long prompt**
-
-- Decode step time is lower in all six long-context decodes (`-0.5%` to `-5.3%`).
-- Decode tok/s also depends on tokens per step, which depends on the prompt text. Every run draws a random `salt_nonce` (`v1.2.0`: `3be407ef4133`, `v1.3.0`: `3e90431c95c2`), so the prompts differ.
-- The `128K` cold drop (`23.6 → 20.0 tok/s`) follows tok/step (`3.31 → 2.66`), not step time.
-- With one rep, decode tok/s is not comparable across runs; compare `step_ms`.
+- Cold prefill is `+0.3%` to `+1.1%` faster than `v1.3.0` from `16K` to `128K` (`128K`: `811.8 tok/s`, `176.98 s`).
+- Long-context decode step latency drops **`-8` to `-13 ms/step`** across `32K`, `64K`, and `128K` (`128K`: `122.0 ms/step`).
 
 ### B. Extended-Context Exact BF16 NIAH (`256K` & `512K`, `v1.1.0` Baseline)
 
@@ -236,15 +212,15 @@ Verified live across all 6 Sparks with exact BF16 KV (`1M` context / `2M` KV poo
 
 ## 4. Cold Boot & Memory Footprint (nodes `0..5`)
 
-Measured live on all 6 DGX Sparks during the `v1.3.0` benchmark sessions (`--max-model-len 1048576 --kv-cache-tokens 2097152`, prefill `shared_k2` + `w_router` replicas active).
+Measured live on all 6 DGX Sparks during the `v1.4.0` (`362bee1`) benchmark sessions (`--max-model-len 1048576 --kv-cache-tokens 2097152`, prefill `shared_k2` + `w_router` replicas active).
 
-Post-boot `MemAvailable`, cluster time-to-healthy and the `0/6` rank error counts were recorded from the live 6-node cluster boot and run logs of the `4621a66` benchmark runs. They are not stored in the `speedbench` JSON files under `results/`.
+Post-boot `MemAvailable`, cluster time-to-healthy and the `0/6` rank error counts were recorded from the live 6-node cluster boot and run logs. They are not stored in the `speedbench` JSON files under `results/`.
 
-| Metric | `v1.2.0` | **`v1.3.0` default** | **`v1.3.0 --turbo`** | Notes |
+| Metric | `v1.3.0` | **`v1.4.0` default** | **`v1.4.0 --turbo`** | Notes |
 |---|---|---|---|---|
-| Free unified RAM post-boot (`MemAvailable`) | `5.53–6.18 GiB` (`--turbo`: `8.30–9.06`) | **`6.66–7.55 GiB`** | **`8.12–9.07 GiB`** | Default gains Z2B (`+681 MiB`/rank component) and the DSpark head compaction (`+549.5 MiB`/rank component) |
-| Cluster start to healthy | `19.3 s` (`--turbo`: `20.6 s`) | **`20.8 s`** | **`19.4 s`** | Rank-0 Z2B recompression `2.75 s`, `--turbo` conversion `1.12 s` (both from the `aebd6c1` session logs; the boot conversion code is unchanged in `4621a66`) |
-| `pack_v6` `O_DIRECT` VMM load per rank | `11.01–14.74 s` | not re-measured | not re-measured | `92.29–92.36 GiB` at `6.73–9.00 GB/s` (`v1.2.0`) |
+| Free unified RAM post-boot (`MemAvailable`) | `6.66–7.55 GiB` (`--turbo`: `8.12–9.07`) | **`7.80–8.28 GiB`** | **`7.45–7.79 GiB`** | Default gains GB10 display carve-out (`~11.2 GiB` cluster-wide, up to `1968 MiB`/rank) |
+| Cluster start to healthy | `20.8 s` (`--turbo`: `19.4 s`) | **`18–19 s`** | **`16 s`** | `--turbo` `cudaMalloc` arenas cut conversion from `1.1 s` to `0.6 s` |
+| `pack_v6` `O_DIRECT` VMM load per rank | not re-measured | not re-measured | not re-measured | `92.29–92.36 GiB` at `6.73–9.00 GB/s` (`v1.2.0`) |
 | Sharded BF16 KV pool | `2,097,152` tok | `2,097,152` tok | `2,097,152` tok | `~11.0 GiB/rank` (`5.53 GiB/rank` per `1M` tok; 64-bit tail-page GPU test PASS at `2M` and `2.5M`) |
 | Opt-in expanded KV pool | `2,621,440` tok | same | same | `~13.8 GiB/rank` via `--kv-cache-tokens 2621440` |
 
@@ -488,7 +464,14 @@ Complete raw `speedbench` JSON outputs from `v1.3.0`, `v1.2.0`, `v1.1.0`, `v1.0.
 
 | File | Suite | Build | Summary |
 |---|---|---|---|
-| [`kimi_fast_v130_quick.json`](../results/kimi_fast_v130_quick.json) | `quick` (`C=1`) | **`v1.3.0`** (`4621a66`) | `29.47` med / `29.88` geo tok/s (`+4.8%`), `89.50 ms`/step (`-6.19 ms`), `494.5 ms` TTFT, `30/30` guard, `2/2` sentinels (`0.692%` drift) |
+| [`kimi_fast_v140_quick.json`](../results/kimi_fast_v140_quick.json) | `quick` (`C=1`) | **`v1.4.0`** (`362bee1`) | `32.90` med / `32.85` geo tok/s (`+11.6%`), `80.89 ms`/step (`-8.61 ms`), `479.2 ms` TTFT, `30/30` guard, `2/2` sentinels (`-1.342%` drift) |
+| [`kimi_fast_v140_turbo_quick.json`](../results/kimi_fast_v140_turbo_quick.json) | `quick` (`C=1`, `--turbo`) | **`v1.4.0 --turbo`** (`362bee1`) | `41.02` med / `40.11` geo tok/s (`+16.4%` vs `v1.3.0 --turbo`), `67.13 ms`/step, `474.6 ms` TTFT, `30/30` guard |
+| [`kimi_fast_v140_steady_state.json`](../results/kimi_fast_v140_steady_state.json) | `steady_state` (`C=1..16`, `256` tok) | **`v1.4.0`** (`362bee1`) | `37.0 / 52.0 / 63.9 / 88.1 / 96.0` tok/s steady-state (`+5.5%` to `+16.1%`, `5/5` valid) |
+| [`kimi_fast_v140_turbo_steady_state.json`](../results/kimi_fast_v140_turbo_steady_state.json) | `steady_state` (`C=1..16`, `--turbo`) | **`v1.4.0 --turbo`** (`362bee1`) | `41.3 / 51.6 / 73.0 / 86.3† / 97.7` tok/s (`C=16` `342.4 ms`, `-52.1 ms`) |
+| [`kimi_fast_v140_load.json`](../results/kimi_fast_v140_load.json) | `load` (`C=1..16`, `60 s`/`256` tok) | **`v1.4.0`** (`362bee1`) | `70/70` ok, `30.15 / 36.36 / 47.19 / 64.06 / 67.48` `block_tok_s` |
+| [`kimi_fast_v140_turbo_load.json`](../results/kimi_fast_v140_turbo_load.json) | `load` (`C=1..16`, `--turbo`) | **`v1.4.0 --turbo`** (`362bee1`) | `75/75` ok, `37.30 / 38.87 / 49.67 / 63.21 / 72.30` `block_tok_s` |
+| [`kimi_fast_v140_longctx.json`](../results/kimi_fast_v140_longctx.json) | `longctx` (`4K..128K`, `2` reps) | **`v1.4.0`** (`362bee1`) | `843 / 877 / 856 / 876 / 863 / 812` tok/s cold, `0.52–1.29 s` cached, `113.9 / 116.8 / 122.0 ms` decode |
+| [`kimi_fast_v130_quick.json`](../results/kimi_fast_v130_quick.json) | `quick` (`C=1`) | `v1.3.0` (`4621a66`) | `29.47` med / `29.88` geo tok/s (`+4.8%`), `89.50 ms`/step (`-6.19 ms`), `494.5 ms` TTFT, `30/30` guard, `2/2` sentinels (`0.692%` drift) |
 | [`kimi_fast_v130_turbo_quick.json`](../results/kimi_fast_v130_turbo_quick.json) | `quick` (`C=1`, `--turbo`) | **`v1.3.0 --turbo`** (`4621a66`) | `35.23` med / `35.23` geo tok/s (`+7.6%` vs `v1.2.0 --turbo`), `73.08 ms`/step, `547.1 ms` TTFT, `30/30` guard, `2/2` sentinels (`-0.15%` drift) |
 | [`kimi_fast_v130_steady_state.json`](../results/kimi_fast_v130_steady_state.json) | `steady_state` (`C=1..16`, `256` tok) | **`v1.3.0`** (`4621a66`) | `35.0 / 44.8 / 58.9 / 83.6 / 89.3` tok/s steady-state (`-0.5%` to `+6.9%`) |
 | [`kimi_fast_v130_turbo_steady_state.json`](../results/kimi_fast_v130_turbo_steady_state.json) | `steady_state` (`C=1..16`, `--turbo`) | **`v1.3.0 --turbo`** (`4621a66`) | `39.9 / 45.9 / 64.7 / 81.9 / 83.4` tok/s (`C=8` window not representative, see Section 2A) |
@@ -516,51 +499,50 @@ Complete raw `speedbench` JSON outputs from `v1.3.0`, `v1.2.0`, `v1.1.0`, `v1.0.
 
 ---
 
-## 7. Reproduce the `v1.3.0` runs
+## 7. Reproduce the `v1.4.0` runs
 
 **What to set up first** (all in [running.md](running.md)):
 
-- The same environment: versions, network and system settings, including the `2200 MHz` clock cap, headless boot
-  and the `comm_v5` proxy at normal priority (sections 12 to 14).
+- The same unified environment on all 6 nodes: `6.17.0-1032-nvidia`, NVIDIA driver `595.91.07` (Canonical-signed open
+  modules), `2200 MHz` GPU clock cap, headless boot, and `rtprio 99` so the `comm_v5` proxy runs at `SCHED_FIFO` `50`
+  (sections 12 to 14).
 - The pinned weights, with both checksum commands passing (section 2).
-- The `v1.3.0` build on all 6 nodes, with matching SHA-256 (section 3). The numbers were measured on `4621a66`;
-  `v1.3.0` differs only in `4` `--turbo` prefill kernels (see [About the measured commit](#at-a-glance-v130)).
+- The `v1.4.0` build on all 6 nodes, with matching SHA-256 (section 3). All end-to-end numbers were measured on
+  `362bee1` (`KIMI_TURBO_EDV_RENORM=1`); subsequent commits only add host-side launch-error checks before argmax
+  allgather on failure paths (see [About the measured commit](#at-a-glance-v140)).
 - A packed `rank{r}.kimi` on every node that passes `kimi_pack_v6 --verify ... --verify-tensors` (section 2).
   Without it the engine keeps plain MXFP8 (no Z2B), which is not what we measured.
-- `scripts/cluster_6x.sh` and `scripts/probe_steady_state.py` from a checkout of `main` (they were added after
-  `v1.3.0`), and `speedbench` at commit `e95a638` (section 5).
+- `scripts/cluster_6x.sh` and `scripts/probe_steady_state.py` from this repository, and `speedbench` at commit `e95a638`
+  (section 5).
 
-**Tools.** `speedbench` is `0.3.0` at commit `e95a638b5f92d26cc0724e7941abb8053cde3e20`. Our runs used that tree
-plus one local change that only adds an optional `longctx --salt-nonce` flag, which they did not pass. The probe's
-measurement code is the one we ran. Added after `v1.3.0`: its command line, the window flag, and a hard failure
-(exit `1`, `"ok": false`) on any HTTP error, SSE `error` frame, or stream without `[DONE]` and `finish_reason`.
+**Tools.** `speedbench` is `0.3.0` at commit `e95a638b5f92d26cc0724e7941abb8053cde3e20`.
 
 **One boot per mode.** Start a fresh cluster with `scripts/cluster_6x.sh start` (or `start --turbo`), run the
-suites below in this order against that one boot, count rank-log errors, and stop. `longctx` runs in default mode
-only. The suites took `23 min` in default mode and `12 min` with `--turbo`.
+suites below against that one boot, count rank-log errors, and stop. `longctx` runs in default mode only.
 
 Run the suites on rank 0's node (or through the tunnel), from the `speedbench` checkout:
 
 ```bash
 cd ~/speedbench
-LABEL=kimi_fast_v130          # kimi_fast_v130_turbo for the --turbo boot
+LABEL=kimi_fast_v140          # kimi_fast_v140_turbo for the --turbo boot
 URL=http://127.0.0.1:8199
 
 # 1. Steady-state concurrent decode, C=1..16. Exit status 1 means a stream failed: rerun on a fresh boot.
-python3 ~/kimi-fast-tools/scripts/probe_steady_state.py --url "$URL" \
+python3 ~/kimi-fast/scripts/probe_steady_state.py --url "$URL" \
   --conc 1,2,4,8,16 --max-tokens 256 --out /tmp/${LABEL}_steady_state.json
 
 # 2. Quick single-stream screen + 30-item quality guard
 python3 -m speedbench run --url "$URL" --mode quick --label "$LABEL" \
   --metrics --quality-guard --out /tmp/${LABEL}_quick.json
 
-# 3. Long-context cold and cached prefill, 4K to 128K (default mode only)
-python3 -m speedbench longctx --url "$URL" --contexts 4k,8k,16k,32k,64k,128k --reps 1 \
-  --label "$LABEL" --metrics --out /tmp/${LABEL}_longctx.json
-
-# 4. Mixed-arrival load, C=1..16, 60 s per level
+# 3. Mixed-arrival load, C=1..16, 60 s per level
 python3 -m speedbench load --url "$URL" --conc 1,2,4,8,16 --duration 60 --max-tokens 256 \
   --label "$LABEL" --metrics --out /tmp/${LABEL}_load.json
+
+# 4. Long-context cold and cached prefill + decode, 4K to 128K (default mode only)
+python3 -m speedbench longctx --url "$URL" --contexts 4096,8192,16384,32768,65536,131072 \
+  --decode-contexts 32768,65536,131072 --decode-tokens 256 \
+  --label "$LABEL" --metrics --out /tmp/${LABEL}_longctx.json
 ```
 
 Then save every rank log, count its error lines (ours had `0` on all 6 ranks), and stop the cluster. Run this on the

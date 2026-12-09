@@ -8,6 +8,7 @@ This page is the reference for what the two modes do under the hood. If you only
 - [Foveated-EDV MoE (`--turbo` only)](#foveated-edv-moe---turbo-only)
 - [Wide verification (17 to 64 rows)](#wide-verification-17-to-64-rows)
 - [CompactExpertScales MoE layout](#compactexpertscales-moe-layout)
+- [v1.4.0 lossless runtime paths](#v140-lossless-runtime-paths)
 
 ---
 
@@ -277,11 +278,11 @@ Component test (`build/test_edv_moe rank2.kimi`, `M=6`, synthetic sigmoid top-16
 
 At cap `32`, draft-row MoE output rel_L2 versus full top-16 is `0.16` (row 1) to `0.50–0.71` (rows 2..5).
 
-Official 6× Spark `--turbo` run (profile `2` + cap `36`, `4621a66`, `results/kimi_fast_v130_turbo_*.json`):
+Official 6× Spark `--turbo` run (`v1.4.0`, profile `2` + cap `36` + `RENORM=1` + wide W4 + BF16-wire `c_ms`, `results/kimi_fast_v140_turbo_*.json`):
 
-- `35.23 tok/s` `speedbench quick` median, `73.08 ms`/step, `30/30` guard, `-0.15%` sentinel drift.
-- Steady state `C=1`: `39.9 tok/s`.
-- These include the W4 / W6 weights. EDV alone was not measured end-to-end.
+- `41.02 tok/s` `speedbench quick` median (`67.13 ms`/step, `30/30` guard, `474.6 ms` TTFT); `RENORM=1` outperformed `RENORM=0` A/B (`41.02` vs `40.50 tok/s`, `2.789` vs `2.741` tok/step, both `30/30` guard).
+- Steady state `C=1`: `41.3 tok/s` (`63.1 ms`/step); `C=16`: `97.7 tok/s` (`342.4 ms`/step); mixed load `C=16`: `72.30 tok/s`.
+- Previous `v1.3.0 --turbo` (`4621a66`): `35.23 tok/s` `quick` median (`73.08 ms`/step), `39.9 tok/s` steady `C=1`.
 
 Verify-width sweep (`build/test_edv_moe rank2.kimi`, `6` real layers, `16` contexts, cold-L2 MoE per layer):
 
@@ -393,6 +394,28 @@ KIMI_FAST_LAYERS=4 compute-sanitizer --tool memcheck --error-exitcode 1 ./build/
 - The bridge checks the stride, the tensor layout, `256 B` alignment, the sign-table magic and the mask rules before
   it binds a compact tensor, and refuses the pack otherwise. A corrupted pack fails its section checksum.
 - The startup digest and the `KIMIV807` NVMe cache key are unchanged because the results are identical.
+
+---
+
+## `v1.4.0` lossless runtime paths
+
+Four lossless mechanisms added in `v1.4.0` (all active by default, zero new `KIMI_*` env vars, bit-exact target outputs):
+
+- **GB10 display carve-out arenas (`src/gb10_carveout.cpp`, `src/z2b_boot.cu`):** on headless GB10 nodes, Z2B dense
+  decode arenas allocate up to `1968 MiB` per rank from the unused GB10 display carve-out via RM VMM import, returning
+  `~11.2 GiB` cluster-wide to system `MemAvailable` (`7.80–8.28 GiB`/node free post-boot in default mode). Falls back
+  cleanly to `cudaMalloc` on non-GB10 hosts or when the carve-out is unavailable.
+- **Programmatic Dependent Launch (`include/kimi_ptx.cuh`, `sm_121a` PDL):** `griddepcontrol` (`pdl_wait` /
+  `pdl_launch_dependents`) overlaps back-to-back kernels across `M <= 16` graphed decode chains (`launch_pdl_if`).
+  Wide eager verify kernels (`M = 17..64`, tiled Z2B and multi-tile MXFP8) compile PDL out and use plain launches so
+  `C=16` (`B=48`) carries zero PDL overhead.
+- **HBM `comm_v5` control and credit path (`comm_v5/comm_decode_v5.cu`, `comm_v5/comm_proxy_v5.cpp`):** decode
+  `work_tail` and slot credit rings move to GPU HBM with formal PTX acquire/release chains, trimming sys-scope wait
+  overhead alongside wider `c_ms` (`16` CTAs, up to `50` rows/call), `c_attn` (`12` CTAs), and `c_aux` (`25` rows/call)
+  collectives and per-node priority captured graphs (`cudaGraphInstantiateFlagUseNodePriority`).
+- **DSpark Top-2 margin + 6-param Newton-IRLS (`dspark_tree/dspark_margin_irls.cpp`):** extracts the drafter's Top-2
+  logit margin and fits an online commit-gated 6-parameter damped Newton-IRLS acceptance model to calibrate the adaptive
+  `C=1` verify horizon without changing target verification exactness.
 - `build/test_compact_expert_scales rank5.kimi`: `5303` checks, `0` failures, covering decode at `M = 1, 6, 16`, wide
   verify, prefill v7 including both fail-closed fallbacks, and v5 `prefill_full`. Its synthetic part runs in
   `make test-unit`.

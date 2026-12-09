@@ -1,6 +1,6 @@
 # kimi-fast ⚡
 
-**Run Kimi-K3.1-Pro, a 2.8-trillion-parameter model, on six NVIDIA DGX Sparks at about 30 tokens per second.**
+**Run Kimi-K3.1-Pro, a 2.8-trillion-parameter model, on six NVIDIA DGX Sparks at 33 tokens per second (41 tok/s with `--turbo`).**
 
 `kimi-fast` is an inference engine written from scratch for one model on one setup:
 [Kimi-K3.1-Pro (`exlr8-k1p5`)](https://huggingface.co/kindlingai/Kimi-K3.1-Pro-exlr8-k1p5) with the public
@@ -8,27 +8,27 @@
 There is no framework underneath: a C++/CUDA engine, raw RDMA networking and a small Rust server that speaks the
 OpenAI API.
 
-**Current version: v1.3.0** ·
+**Current version: v1.4.0** ·
 [Changelog](CHANGELOG.md) · [Benchmarks](docs/benchmarks.md) · [Running it](docs/running.md) ·
 [Architecture](docs/architecture.md) · [Quality](docs/quality.md) · [Credits](CREDITS.md)
 
 ## ✨ What you get
 
-- **~30 tok/s** on a single stream with thinking on, first token in **0.5 s**
-- **60+ tok/s** in total when 8 to 16 requests run at once
-- Prompts are read at **800–880 tok/s**, and a follow-up turn on a cached 128K prompt starts in about **1 s**
-- **1M tokens** of context per request
+- **~33 tok/s** lossless on a single stream with thinking on (**41 tok/s** with `--turbo`), first token in **0.48 s**
+- **64–72 tok/s** in total when 8 to 16 requests run at once (up to **96–98 tok/s** steady-state decode)
+- Prompts are read at **810–880 tok/s**, and a follow-up turn on a cached 128K prompt starts in about **1 s**
+- **1M tokens** of context per request (`2M` shared BF16 KV pool) with **~8 GiB** free RAM per Spark
 - OpenAI-compatible API with streaming, reasoning and tool calls
-- The whole cluster boots in about **20 s**
+- The whole cluster boots in **16–19 s**
 
 ## 🎛️ Two modes
 
 | | Default | `--turbo` |
 |---|---|---|
-| **What it does** | Runs the model as is | Stores part of the weights in 4 and 6 bits and skips minor experts on draft tokens |
+| **What it does** | Runs the model as is | Stores part of the weights in 4 and 6 bits, skips minor experts on draft tokens, uses BF16 wire for MoE all-reduce |
 | **Output** | Unchanged | Can differ from the default mode |
-| **Speed, one stream** | 29.5 tok/s | 35.2 tok/s |
-| **Speed, many streams** | Best choice | No gain over default |
+| **Speed, one stream** | 32.9 tok/s | 41.0 tok/s |
+| **Speed, 16 streams** | 67.5 tok/s | 72.3 tok/s |
 
 **Default** never changes what the model would say. Draft tokens are always checked by the full model, and the
 compressed weights decode to exactly the same bytes. The precision the engine runs at is written down in the
@@ -48,10 +48,10 @@ Median tok/s over 30 prompts, thinking on, 160 tokens each.
 
 | | prose | code | structured | agentic | multilingual | long context | **all** |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| **Default** | 29.0 | 31.0 | 34.0 | 34.9 | 26.8 | 25.9 | **29.5** |
-| **`--turbo`** *(lossy)* | 34.6 | 37.3 | 42.3 | 40.7 | 32.7 | 27.4 | **35.2** |
+| **Default** | 32.7 | 33.0 | 37.1 | 39.0 | 31.8 | 27.9 | **32.9** |
+| **`--turbo`** *(lossy)* | 39.6 | 41.6 | 43.5 | 46.0 | 36.9 | 30.1 | **41.0** |
 
-Median time to first token: 0.49 s default, 0.55 s with `--turbo`.
+Median time to first token: 0.48 s default, 0.47 s with `--turbo`.
 
 ### Many streams
 
@@ -59,9 +59,9 @@ Requests arrive one after another for 60 s per level, 256 tokens each. Total tok
 
 | streams | 1 | 2 | 4 | 8 | 16 |
 |---|---:|---:|---:|---:|---:|
-| **Default** | 28.1 | 34.5 | 46.4 | 60.8 | 62.0 |
-| **`--turbo`** *(lossy)* | 32.4 | 32.2 | 46.0 | 60.5 | 56.8 |
-| Default, first token | 0.5 s | 1.8 s | 2.2 s | 3.9 s | 12.5 s |
+| **Default** | 30.2 | 36.4 | 47.2 | 64.1 | 67.5 |
+| **`--turbo`** *(lossy)* | 37.3 | 38.9 | 49.7 | 63.2 | 72.3 |
+| Default, first token | 0.5 s | 1.7 s | 1.9 s | 4.0 s | 11.4 s |
 
 ### Long prompts
 
@@ -69,12 +69,12 @@ Default mode. "Cached" is the second turn on the same prompt.
 
 | prompt | read speed | first token, cold | first token, cached |
 |---|---:|---:|---:|
-| 4K | 875 tok/s | 4.4 s | 0.4 s |
-| 8K | 880 tok/s | 9.3 s | 0.8 s |
-| 16K | 849 tok/s | 21 s | 0.6 s |
-| 32K | 866 tok/s | 41 s | 0.6 s |
-| 64K | 854 tok/s | 84 s | 1.4 s |
-| 128K | 809 tok/s | 177 s | 1.0 s |
+| 4K | 843 tok/s | 5.0 s | 0.5 s |
+| 8K | 877 tok/s | 10.4 s | 0.6 s |
+| 16K | 856 tok/s | 21 s | 0.7 s |
+| 32K | 876 tok/s | 41 s | 0.6 s |
+| 64K | 863 tok/s | 83 s | 1.1 s |
+| 128K | 812 tok/s | 177 s | 1.3 s |
 
 ## 🚀 Quick start
 

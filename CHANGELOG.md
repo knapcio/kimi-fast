@@ -4,6 +4,7 @@ All notable milestones for `kimi-fast` are recorded here. Component measurements
 
 | Release | Date | Cold Boot (6× Spark) | 6× Spark `speedbench` (`ALL` med / geo) | Highlights |
 |---|---|---:|---:|---|
+| [v1.4.0](#v140-2026-12-09) | 2026-12-09 | `18–19 s` cluster to healthy (`16 s` `--turbo`) | **`32.90` / `32.85`** *(opt-in `--turbo`: **`41.02` / `40.11`**)* | Lossless `sm_121a` PDL on `M <= 16` graphed decode, HBM `comm_v5` control/credits + wider decode collectives (`c_ms` `16` CTAs / `50` rows, `c_attn` `12` CTAs, `c_aux` `25` rows), GB10 display carve-out arenas (`~11.2 GiB` cluster RAM reclaimed, `7.80–8.28 GiB`/node free), per-node priority captured graphs, DSpark Top-2 margin damped Newton-IRLS acceptance estimator, optional `CompactExpertScales` packs (`-1.63 GiB`/rank); `80.89 ms`/step (`-8.61 ms`, `+11.6%` lossless `quick`, faster than `v1.2.0 --turbo`), steady `C=1..16` `37.0 / 52.0 / 63.9 / 88.1 / 96.0 tok/s`, load `C=16` `67.48 tok/s` (`+8.9%`); `--turbo` wide W4A8/W6A8 verify + BF16-wire `c_ms` + EDV-aware horizon + `cudaMalloc` arenas (`41.02 tok/s` `quick`, `67.13 ms`/step, `97.7 tok/s` steady `C=16`, `72.30 tok/s` load `C=16`, `+27.2%`); `30/30` guard in both modes, `0/6` rank errors, `0` RoCE retrans |
 | [v1.3.0](#v130-2026-12-09) | 2026-12-09 | `20.8 s` cluster to healthy (`19.4 s` `--turbo`) | **`29.47` / `29.88`** *(opt-in `--turbo`: **`35.23` / `35.23`**)* | Lossless Z2B-MXFP8 dense decode weights (`490` tensors, `0`-ULP), on-chip prefill rebuild of compressed weights, draft-only `W6A8` DSpark layers (`-0.45 ms`/step), DSpark `w_fc` head compaction (`+550 MiB`/rank), adaptive `C=1` verify horizon, certified 64-token sub-page DSA pruning; `89.50 ms`/step (`-6.19 ms`), median TTFT `494.5 ms` (`-15.7 ms`), `128K` prefill within `0.3%` of `v1.2.0`, `speedbench load` ahead of `v1.2.0` at all `5` levels, steady-state `C=1..16` `-0.5%` to `+6.9%`, MemAvailable `6.66–7.55 GiB`/node; `--turbo` HYBRID `W4A8` / `W6A8` + Foveated-EDV MoE (`71.6 ms`/step at `C=1`); `30/30` guard in both modes, `0/6` rank errors |
 | [v1.2.0](#v120-2026-12-08) | 2026-12-08 | **`11.0–14.7 s` VMM / `19.3 s` cluster** | **`28.12` / `28.53`** *(opt-in `--turbo`: **`32.74` / `32.84`**)* | **`+16.9%`–`+22.8%` prefill (`879.4 tok/s` @ `8K`, `861.0` @ `64K`, `812.0 tok/s` / `176.68 s` @ `128K` — `3.56×` vs `v1.0.0`)**, **`speedbench load` (`60 s`/`256` tok, `62/62` OK) `C=8` `59.37`, `C=16` `59.94 tok/s` `block_tok_s`**, **steady-state `C=2: 45.0 (+30.5%)`, `C=4: 57.2 (+19.9%)`, `C=8: 81.9 (+32.0%)`, `C=16: 85.4 tok/s` (`results/kimi_fast_v120_steady_state.json`)**, **opt-in `--turbo` Blackwell TC `W4A8` (`32.74 tok/s`, `81.7 ms`/step, `30/30` guard, `+3.3 GiB` RAM, default OFF)**, **`C=1` wide copy `81.3 tok/s`**, **decode MoE WHT factoring (`92/92`)**, **coupled Gumbel-Max `T>0` drafting**, **Skeleton SAM**, **`/health_generate` & incremental SSE `tool_calls.arguments`**, **64-bit `2M/2.5M` KV tail-page verified**, `30/30` guard, `0/6` rank errors, `0` warnings / `0 B` spills |
 | [v1.1.0](#v110-2026-12-08) | 2026-12-08 | **`11.1–14.0 s` VMM / `17.4 s` cluster** | **`28.28` / `28.81`** (`+1.04%` / `+1.34%` vs `v1.0.0`; `longctx` **`+12.2%`**) | **2.91× faster `128K` prefill** (`662.0 tok/s`, `216.70 s`, `1.02 s` cached), **`64K` prefill `+64.5%`** (`701.0 tok/s`, `1.41 s` cached), **`256K` (`563 tok/s`) & `512K` (`467 tok/s`) exact BF16 NIAH `4/4` PASS**, **`+22.0%`–`+29.1%` multi-stream load** (`C=2: 30.09`, `C=4: 37.72`, `C=8: 47.74`, steady `BatchDSpark` `C=8: 62.0 tok/s`), **`2.30×` faster concurrent `16K` TTFT**, `0` warnings / `0 B` spills across `349/349` kernels |
@@ -29,49 +30,82 @@ All notable milestones for `kimi-fast` are recorded here. Component measurements
 | **`kimi-fast` `v1.2.0 --turbo`** *(opt-in, lossy W4A8)* | **`20.6 s`** (`+0.93 s` W4) | **`32.74` / `32.84`** | **`31.33`** | **`34.69`** | **`34.89`** | **`34.48`** | `538 ms` / **`666 ms`** | **`30/30`** (`2/2` sent.) | [`kimi_fast_v120_turbo_quick.json`](results/kimi_fast_v120_turbo_quick.json) |
 | `kimi-fast` `v1.3.0` | `20.8 s` (to healthy) | `29.47` / `29.88` | `28.99` | `30.98` | `34.86` | `34.02` | `494.5 ms` / `648.4 ms` | `30/30` (`2/2` sent.) | [`kimi_fast_v130_quick.json`](results/kimi_fast_v130_quick.json) |
 | `kimi-fast` `v1.3.0 --turbo` *(opt-in, lossy W4A8 / W6A8 + EDV)* | `19.4 s` (to healthy) | `35.23` / `35.23` | `34.55` | `37.29` | `40.71` | `42.25` | `547.1 ms` / `724.2 ms` | `30/30` (`2/2` sent.) | [`kimi_fast_v130_turbo_quick.json`](results/kimi_fast_v130_turbo_quick.json) |
+| **`kimi-fast` `v1.4.0`** | **`18–19 s`** | **`32.90` / `32.85`** | **`32.69`** | **`33.03`** | **`39.00`** | **`37.10`** | **`479.2 ms` / `632.7 ms`** | **`30/30`** (`2/2` sent.) | [`kimi_fast_v140_quick.json`](results/kimi_fast_v140_quick.json) |
+| **`kimi-fast` `v1.4.0 --turbo`** *(opt-in, lossy)* | **`16 s`** | **`41.02` / `40.11`** | **`39.62`** | **`41.62`** | **`46.02`** | **`43.48`** | **`474.6 ms` / `625.5 ms`** | **`30/30`** (`1/2` sent.) | [`kimi_fast_v140_turbo_quick.json`](results/kimi_fast_v140_turbo_quick.json) |
 
 ---
 
-## Unreleased
+## v1.4.0 (2026-12-09)
 
-### Engine (`v1.4` alpha)
+Every end-to-end number below was measured on our unified 6× DGX Spark cluster (`6.17.0-1032-nvidia`, Canonical-signed
+NVIDIA driver `595.91.07`, `SCHED_FIFO rtprio 99`, `2200 MHz` GPU clock cap) from commit `362bee1`
+(`KIMI_TURBO_EDV_RENORM=1`, one `libkimi_fast.so` staged to all 6 nodes, sha256 verified). Subsequent commits
+(`c61fdcb..ced8e71`) add host-side launch-error guards before `launch_comm_v5_argmax_allgather` on failure paths,
+side-stream drain on profiled sync failure, and multi-session KDA tip retention in `sched_v7/prefix_cache.cpp`; no
+GPU kernel or happy-path decode instruction changed. Raw JSON: `results/kimi_fast_v140_*.json`; full tables:
+[docs/benchmarks.md](docs/benchmarks.md). `0` new `KIMI_*` env vars (still `39`).
 
-Nothing here has been measured end to end on the 6-node cluster yet. Every number is a component measurement on one
-GB10 or on the CX-7 loopback. No new `KIMI_*` env vars (still `39`).
+**Upgrade requirement:** `v1.4.0` bumps the `StartupDigest` wire magic from `KIMIV816` to `KIMIV817`, so `v1.3.0` and
+`v1.4.0` ranks refuse to start together. Upgrade all 6 ranks together. `--turbo` builds also set `sched_ready` bits
+`26` and `27` (and bit `25` when built with `KIMI_TURBO_EDV_RENORM=0`). The `KIMIV807` NVMe prefix-cache key is
+unchanged in default mode, and existing full `pack_v6` files keep working.
 
-**Upgrade:** the startup digest magic is now `KIMIV817`, so `v1.3.0` and `v1.4` ranks refuse to start together. The
-`KIMIV807` NVMe prefix-cache key is unchanged. `--turbo` builds also set `sched_ready` bits `26` and `27` (and bit
-`25` when built with `KIMI_TURBO_EDV_RENORM=0`).
+### End-to-End Results (6× DGX Spark, `362bee1`, vs `v1.3.0`)
 
-- **Wider decode collectives (`comm_v5`):** the routed `c_ms` all-reduce uses up to `16` CTAs (was `4`) and takes up
-  to `50` rows in one call, so a wide verify step runs it once up to `B=50`. `c_attn` uses up to `12` CTAs. The
-  shared-expert `c_aux` reduce takes `25` rows per call (`B=48` is `2 × 24` instead of `3 × 16`). Outputs are
-  byte-identical to `v1.3.0`. CX-7 loopback p50: `c_ms` `M=16` `95.9 → 77.8 µs`, `M=48` `282.0 → 181.8 µs`; `c_attn`
-  `M=48` `181.6 → 165.8 µs`; `c_aux` `M=48` `148.0 → 128.6 µs`.
-- **`c_aux` descriptor fix:** the ragged descriptor of a queued shared-expert reduce is now kept per send buffer, so
-  a third queued piece can no longer overwrite the one the proxy is still reading (`B=64`, `22 + 22 + 20` rows).
+- **`speedbench quick`** (`30` prompts + `2` sentinels, `160` tok, thinking on, `effort=low`, `T=0`):
+  - Default (lossless): **`32.90`** median / **`32.85`** geomean tok/s (`+11.6%` / `+9.9%` vs `v1.3.0` `29.47` / `29.88`,
+    and ahead of `v1.2.0 --turbo` `32.74`). `ALL` median step `89.50 → 80.89 ms` (`-8.61 ms`, lower on `30/30` prompts);
+    median TTFT `494.5 → 479.2 ms` (`-15.3 ms`). `30/30` guard PASS, `2/2` identical sentinels (`-1.342%` drift), `27/30`
+    bit-identical hashes vs `v1.3.0`, `0/6` rank errors, `0` `roce_adp_retrans`.
+  - `--turbo` (opt-in, lossy, `RENORM=1`): **`41.02`** median / **`40.11`** geomean tok/s (`+16.4%` vs `v1.3.0 --turbo`
+    `35.23`, `+24.7%` over `v1.4.0` default), `73.08 → 67.13 ms`/step (lower on `30/30` prompts), `tok/step` `2.586 → 2.789`,
+    TTFT `547.1 → 474.6 ms` (`-72.5 ms`). `30/30` guard PASS, `0/6` rank errors, `0` `roce_adp_retrans`. Beat `RENORM=0`
+    A/B (`41.02` vs `40.50` `quick`, `2.789` vs `2.741` tok/step).
+- **`probe_steady_state`** (`256` tok, no-think, `T=0`, `C=1..16`):
+  - Default: **`37.0 / 52.0 / 63.9 / 88.1 / 96.0`** tok/s (`+5.5%` to `+16.1%` vs `v1.3.0`, `5/5` valid windows;
+    `C=1` `76.6 ms`, `C=16` `352.8 ms`).
+  - `--turbo`: **`41.3 / 51.6 / 73.0 / 86.3† / 97.7`** tok/s (`C=1` `63.1 ms`, `C=16` `342.4 ms`, `-52.1 ms` / `+17.2%`
+    vs `v1.3.0 --turbo`; `C=8` window flagged `4` steps, full-run aggregate `66.1 → 71.6 tok/s`).
+- **`speedbench load`** (`60 s`/level, `256` tok, `C=1..16`, `block_tok_s`):
+  - Default: **`30.15 / 36.36 / 47.19 / 64.06 / 67.48`** (`+1.8%` to `+8.9%` across all 5 levels, `70/70` OK).
+  - `--turbo`: **`37.30 / 38.87 / 49.67 / 63.21 / 72.30`** (`+4.4%` to `+27.2%` vs `v1.3.0 --turbo`, `75/75` OK,
+    `C=16` TTFT cut `13.5 → 8.4 s`).
+- **`speedbench longctx`** (`4K..128K`, `2` reps, default mode): cold prefill `842.7 / 876.7 / 856.0 / 875.7 / 862.6 / 811.8`
+  tok/s (`128K`: `176.98 s` cold / `1.29 s` cached); decode step latency cut **`-8` to `-13 ms/step`** across
+  `32K / 64K / 128K` (`113.9 / 116.8 / 122.0 ms`, `21.2 / 22.6 / 22.8 tok/s`).
+- **Memory and boot:** post-boot `MemAvailable` **`7.80–8.28 GiB`/node** default (`+11.2 GiB` cluster-wide from the GB10
+  display carve-out) and **`7.45–7.79 GiB`/node** `--turbo`; cluster start to healthy **`18–19 s`** default / **`16 s`**
+  `--turbo`.
+
+### Engine Changes
+
+- **GB10 display carve-out arenas (`src/gb10_carveout.cpp`, `src/z2b_boot.cu`, `bench/test_gb10_carveout.cu`):** places
+  up to `1968 MiB`/rank of Z2B dense weights in the unused GB10 display carve-out via RM VMM import, reclaiming
+  `~11.2 GiB` cluster-wide in system `MemAvailable` with automatic `cudaMalloc` fallback on non-GB10 hosts.
+- **Lossless `sm_121a` PDL (`include/kimi_ptx.cuh`):** wires `griddepcontrol` (`pdl_wait` / `pdl_launch_dependents`)
+  strictly across `M <= 16` graphed decode chains (`launch_pdl_if`), while compiling PDL out of eager wide (`M = 17..64`)
+  Z2B and MXFP8 kernels so `C=16` incurs zero PDL overhead.
+- **HBM `comm_v5` control/credits + wider decode collectives (`comm_v5/`):** moves decode `work_tail` and slot credit
+  rings to GPU HBM with formal PTX acquire/release chains; widens `c_ms` to `16` CTAs / `50` rows per call, `c_attn`
+  to `12` CTAs, and `c_aux` to `25` rows per call (`B=48` is `2 × 24` instead of `3 × 16`); banks `MS_OWNER` ragged
+  descriptors per send buffer (`B=64`). Outputs are byte-identical to `v1.3.0`.
+- **DSpark Top-2 logit margin + 6-param Newton-IRLS (`dspark_tree/dspark_margin_irls.cpp`):** extracts the drafter's
+  Top-2 logit margin and fits an online commit-gated damped Newton-IRLS acceptance estimator to calibrate the adaptive
+  `C=1` verify horizon (`0`-ULP target).
 - **Captured graphs keep node priority:** decode and batch graphs are instantiated with
-  `cudaGraphInstantiateFlagUseNodePriority`, so the work they fork onto the high-priority side stream runs at that
-  priority instead of the launch stream's. Scheduling only; outputs are unchanged.
-- **CompactExpertScales packs (optional, lossless):** a `pack_v6` layout that stores the routed experts' redundant
-  per-column scales as one block value plus a layer-wide sign pattern. `-1.631 GiB` per rank, bit-identical outputs
-  on every path (`5303` checks on all `92` layers of `rank5.kimi`), decode MoE latency within noise (`-0.17%` to
-  `+0.33%`). Convert with `build/kimi_pack_compact` or pack with `kimi_pack_v6 --compact-scales`. Full packs load as
-  before, and ranks may mix both layouts. See
-  [running.md](docs/running.md#optional-compactexpertscales-packs).
-- **`--turbo` EDV-aware `C=1` verify horizon:** with Foveated-EDV on, the horizon prices extra verify rows at the
-  `--turbo` cost (`4.05 ms`/row instead of `7.0 ms`). It never verifies fewer rows than the default policy and still
-  stops at `M=12`.
-- **`--turbo` `KIMI_TURBO_EDV_RENORM` (compile time, default `1`):** `0` keeps the surviving draft-row gates at their
-  router values. Draft-row MoE rel_L2 vs full top-16 at cap `36`: `0.50 → 0.40` (`M=6`), `0.67 → 0.50` (`M=12`). Draft
-  acceptance with `0` is not measured.
-- **`--turbo` BF16-wire `c_ms`:** the routed MoE all-reduce sends BF16 and sums the six copies in FP32 in rank order
-  `0..5` (half the wire bytes: `86,016 → 43,008 B` per rank at `M=6`). The sum differs from FP32 by rel_L2
-  `1.6–1.7e-3`.
-- **`--turbo` wide W4 verify rows:** W4A8 GEMVs with `17..64` rows stream the weights once per launch. KDA `qkvg` at
-  `M=48`: `430.9 → 259.9 µs` (MXFP8 `337.8 µs`).
-- **`--turbo` `cudaMalloc` arenas:** the W4 / W6 tiles and the W6 `lm_head` moved from HOST_NUMA to `cudaMalloc`:
-  `+2.39` instead of `+2.23 GiB` MemAvailable after conversion, conversion `1.1 → 0.6 s`, same GEMV speed.
+  `cudaGraphInstantiateFlagUseNodePriority`, keeping side-stream work at its configured priority.
+- **CompactExpertScales packs (optional, lossless):** optional `pack_v6` layout storing routed-expert per-column scales
+  as one block value plus a layer-wide sign pattern (`-1.631 GiB`/rank, bit-identical across `5303` checks on `92`
+  layers; `build/kimi_pack_compact` or `kimi_pack_v6 --compact-scales`).
+- **`--turbo` upgrades:** wide `17..64`-row W4A8/W6A8 verify kernels (KDA `qkvg` `M=48`: `430.9 → 259.9 µs`), BF16-wire
+  `c_ms` routed all-reduce (halving wire bytes `86,016 → 43,008 B`/rank at `M=6`), EDV-aware `C=1` verify horizon
+  (pricing extra rows at `4.05 ms` instead of `7.0 ms`), compile-time `KIMI_TURBO_EDV_RENORM` switch (default `1`),
+  and `cudaMalloc` weight arenas (conversion `1.1 → 0.6 s`).
+- **Hardening:** multi-session prefix-cache KDA tip retention (`sched_v7/prefix_cache.cpp`: thins strictly-interior
+  KDA checkpoints before reclaiming unpinned conversation tips, preventing multi-lane `73K+` prefix-cache thrashing
+  at `C=2..4`); fail-closed launch-error guards before `launch_comm_v5_argmax_allgather` on all eager prefill, decode,
+  batch, and profiled paths; synchronized `init_gpu_ctl_state` H2D copy and `sched_v7` `d_kv_page_bounds` zeroing;
+  retryable partial teardown in `gb10_carveout_free`.
 
 ### Docs and tooling
 
