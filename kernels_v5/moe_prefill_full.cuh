@@ -17,6 +17,7 @@
 //   - MoePrefillScratch is stream-exclusive until the stream completes.
 
 #include "../include/kimi_fast.h"
+#include "../include/kimi_moe_compact_scales.h"
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
 #include <cstdint>
@@ -64,6 +65,7 @@ bool launch_moe_prefill_full(
     uint32_t M,
     MoePrefillScratch& sc,
     cudaStream_t stream = nullptr,
-    uint32_t* out_num_tiles = nullptr);
+    uint32_t* out_num_tiles = nullptr,
+    kimi::MoeLayout layout = kimi::MoeLayout::Full);  // bit-identical results for both expert layouts
 
 }  // namespace kimi_v5

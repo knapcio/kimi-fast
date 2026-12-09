@@ -633,7 +633,7 @@ KimiFastStatus KimiEngine::exec_prefill_chunk_v5(const uint32_t* tokens, uint32_
                 if (!kimi_v5::launch_moe_prefill_full(
                         pf.down_lat, pf.topk_ids, pf.topk_gates,
                         static_cast<const uint8_t*>(L.moe_tp6_buf.ptr),
-                        pf.moe_f32, M, pf.moe_sc, st)) {
+                        pf.moe_f32, M, pf.moe_sc, st, nullptr, L.moe_layout)) {
                     return fail_v5_gemm("moe_prefill_full", l);
                 }
             } else {
@@ -1870,7 +1870,7 @@ struct ShardedPrefillStep {
                     if (!kimi_v5::launch_moe_prefill_full(
                             pf.down_lat, pf.topk_ids, pf.topk_gates,
                             static_cast<const uint8_t*>(L.moe_tp6_buf.ptr),
-                            pf.moe_f32, M, pf.moe_sc, st)) {
+                            pf.moe_f32, M, pf.moe_sc, st, nullptr, L.moe_layout)) {
                         return fail_sh_gemm("moe_prefill_full", l);
                     }
                 } else {

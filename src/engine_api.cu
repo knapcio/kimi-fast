@@ -695,14 +695,17 @@ struct EngineInit {
     // bitwise v7 sign verification. Failure of any kind leaves the affected layers on the baseline kernels.
     void init_moe_decode_wht() {
         const uint8_t* blobs[KIMI_NUM_LAYERS] = {};
+        kimi::MoeLayout layouts[KIMI_NUM_LAYERS] = {};
         const uint32_t nl = std::min<uint32_t>(eng->num_layers, KIMI_NUM_LAYERS);
-        constexpr size_t kMinMoeBytes = size_t(KIMI_EXPERTS) * KIMI_EXPERT_STRIDE_BYTES;
         for (uint32_t l = 0u; l < nl; l++) {
-            const auto& buf = eng->layers[l].moe_tp6_buf;
-            if (buf.ptr && buf.bytes >= kMinMoeBytes) blobs[l] = static_cast<const uint8_t*>(buf.ptr);
+            const auto& L = eng->layers[l];
+            const size_t min_bytes = (L.moe_layout == kimi::MoeLayout::Compact)
+                ? size_t(kimi::moe_cs::kCompactLayerBytes) : size_t(KIMI_EXPERTS) * KIMI_EXPERT_STRIDE_BYTES;
+            if (L.moe_tp6_buf.ptr && L.moe_tp6_buf.bytes >= min_bytes) blobs[l] = static_cast<const uint8_t*>(L.moe_tp6_buf.ptr);
+            layouts[l] = L.moe_layout;
         }
         kimi::MoeDecodeWhtTable& t = eng->moe_dec_wht;
-        if (!t.build(blobs, nl, eng->opt_moe_prewht_fc1, eng->opt_moe_postwht_4pass, eng->stream_main)) {
+        if (!t.build(blobs, nl, eng->opt_moe_prewht_fc1, eng->opt_moe_postwht_4pass, eng->stream_main, layouts)) {
             cudaGetLastError();
             std::fprintf(stderr, "[kimi_fast] decode MoE sign factoring disabled (CUDA error during verification)\n");
             return;

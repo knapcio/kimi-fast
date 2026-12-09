@@ -2818,10 +2818,12 @@ struct C1ShardedPass {
                                           moe_wht, e.down_lat, e.d_edv_path_prob, e.edv_max_u, e.edv_renorm);
                 if (L.moe_tp6_buf.ptr) {
                     launch_moe_tp6_k1p5_fc1_fused(e.down_lat, static_cast<const uint8_t*>(L.moe_tp6_buf.ptr),
-                                                  e.moe_groups, e.d_num_groups, max_groups, e.down_btab, st, moe_wht);
+                                                  e.moe_groups, e.d_num_groups, max_groups, e.down_btab, st, moe_wht,
+                                                  L.moe_layout);
                     launch_moe_tp6_k1p5_down_quadob(e.down_btab, static_cast<const uint8_t*>(L.moe_tp6_buf.ptr),
                                                     e.moe_groups, e.d_num_groups, max_groups, e.moe_accum, st,
-                                                    e.moe_partials, e.d_state, M, e.topk_ids, false, moe_wht);
+                                                    e.moe_partials, e.d_state, M, e.topk_ids, false, moe_wht,
+                                                    L.moe_layout);
                 } else {
                     cudaMemsetAsync(e.moe_accum, 0, uint64_t(M) * KIMI_ROUTED_HIDDEN * 4ull, st);
                 }
@@ -4932,9 +4934,11 @@ struct BatchStep::Recorder {
         const uint32_t max_g = B_grid * KIMI_TOP_K;
         const uint8_t* blobs = static_cast<const uint8_t*>(L.moe_tp6_buf.ptr);
         launch_moe_group_dispatch_wide(ba.readback->router_ids, ba.topk_gates, ba.wide_groups, ba.wide_num_groups, B_grid, st);
-        launch_moe_tp6_k1p5_fc1_fused(ba.down_lat, blobs, ba.wide_groups, ba.wide_num_groups, max_g, ba.wide_btab, st);
+        launch_moe_tp6_k1p5_fc1_fused(ba.down_lat, blobs, ba.wide_groups, ba.wide_num_groups, max_g, ba.wide_btab, st,
+            nullptr, L.moe_layout);
         launch_moe_tp6_k1p5_down_quadob(ba.wide_btab, blobs, ba.wide_groups, ba.wide_num_groups, max_g,
-            ba.moe_f32, st, ba.wide_partials, nullptr, B_grid, ba.readback->router_ids, fuse_routed);
+            ba.moe_f32, st, ba.wide_partials, nullptr, B_grid, ba.readback->router_ids, fuse_routed, nullptr,
+            L.moe_layout);
         if (!fuse_routed) return;
         // The --turbo BF16 wire (routed_ms_fused with engine.cms_bf16) takes at most 16 rows per call.
         const uint32_t slot_rows = engine.cms_bf16 ? KIMI_MAX_DECODE_M : COMM_V5_MS_ROUTED_SLOT_ROWS;
@@ -5004,10 +5008,10 @@ struct BatchStep::Recorder {
                         moe_wht, ba.down_lat + off * KIMI_ROUTED_HIDDEN);
                     launch_moe_tp6_k1p5_fc1_fused(ba.down_lat + off * KIMI_ROUTED_HIDDEN,
                         static_cast<const uint8_t*>(L.moe_tp6_buf.ptr), engine.moe_groups,
-                        engine.d_num_groups, max_g, engine.down_btab, st, moe_wht);
+                        engine.d_num_groups, max_g, engine.down_btab, st, moe_wht, L.moe_layout);
                     launch_moe_tp6_k1p5_down_quadob(engine.down_btab, static_cast<const uint8_t*>(L.moe_tp6_buf.ptr),
                         engine.moe_groups, engine.d_num_groups, max_g, ba.moe_f32 + off * KIMI_ROUTED_HIDDEN,
-                        st, engine.moe_partials, d_bs, m, ids, fuse_routed, moe_wht);
+                        st, engine.moe_partials, d_bs, m, ids, fuse_routed, moe_wht, L.moe_layout);
                     if (fuse_routed && !step.use_decode_gemv)
                         routed_ms_fused(L.routed_norm, engine.moe_partials, ids, nullptr, off, m, nullptr, nullptr, 0u);
                 }
@@ -5015,7 +5019,7 @@ struct BatchStep::Recorder {
                 moe_pf_ok = kimi_v5::launch_moe_prefill_full(
                     ba.down_lat, ba.readback->router_ids, ba.topk_gates,
                     static_cast<const uint8_t*>(L.moe_tp6_buf.ptr),
-                    ba.moe_f32, B_grid, ba.moe_sc, st);
+                    ba.moe_f32, B_grid, ba.moe_sc, st, nullptr, L.moe_layout);
             }
         } else {
             cudaMemsetAsync(ba.moe_f32, 0, uint64_t(B_grid) * KIMI_ROUTED_HIDDEN * 4ull, st);

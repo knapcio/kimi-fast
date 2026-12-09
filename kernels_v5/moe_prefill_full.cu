@@ -1,6 +1,7 @@
 // moe_prefill_full.cu — Complete Reused-WHT + Dual-OB + Active-Token Scatter bm=64 MoE Prefill
 #include "moe_prefill_full.cuh"
 #include "../include/kimi_ptx.cuh"
+#include "../include/kimi_moe_layout.cuh"
 
 namespace kimi_v5 {
 
@@ -9,11 +10,9 @@ static constexpr uint32_t OFF_UP_CODES   = KIMI_EXPERT_CODES_BYTES;
 static constexpr uint32_t OFF_DOWN_CODES = 2u * KIMI_EXPERT_CODES_BYTES;
 static constexpr uint32_t OFF_SCALES_F16 = 3u * KIMI_EXPERT_CODES_BYTES;
 
+// Signed per-column tables of the full layout (gate_sv / up_sv / down_su offsets: kimi::MoeBlobLayout).
 static constexpr uint32_t SC_GATE_SU = 0u;
-static constexpr uint32_t SC_GATE_SV = 3584u;
 static constexpr uint32_t SC_UP_SU   = 3584u + 512u;
-static constexpr uint32_t SC_UP_SV   = 3584u + 512u + 3584u;
-static constexpr uint32_t SC_DOWN_SU = 3584u + 512u + 3584u + 512u;
 static constexpr uint32_t SC_DOWN_SV = 3584u + 512u + 3584u + 512u + 512u;
 
 size_t MoePrefillScratch::total_bytes() {
@@ -210,6 +209,7 @@ void moe_pf_group_tiles_kernel(
 }
 
 // Stage 2: Separate Exact Gate & Up Expert-Scale WHT128 Prep (computed ONCE, reused 4x!)
+template <bool COMPACT>
 __global__ __launch_bounds__(256, 4)
 void moe_pf_prep_gate_up_kernel(
     const __nv_bfloat16* __restrict__ x_latent,
@@ -237,10 +237,15 @@ void moe_pf_prep_gate_up_kernel(
     uint32_t ati = (nr + 7u) >> 3u;
     uint32_t col = (kb << 7u) + (lane << 2u);
 
-    const uint8_t* blob = moe_blobs + uint64_t(td.expert_id) * KIMI_EXPERT_STRIDE_BYTES;
+    const uint8_t* blob = moe_blobs + uint64_t(td.expert_id) * kimi::MoeBlobLayout<COMPACT>::STRIDE;
     const __half* sc    = reinterpret_cast<const __half*>(blob + OFF_SCALES_F16);
-    uint2 gsu2 = *reinterpret_cast<const uint2*>(sc + SC_GATE_SU + col);
-    uint2 usu2 = *reinterpret_cast<const uint2*>(sc + SC_UP_SU   + col);
+    uint2 gsu2, usu2;
+    if constexpr (COMPACT) {
+        kimi::moe_cs_su4_pair(moe_blobs, sc, col, gsu2, usu2);
+    } else {
+        gsu2 = *reinterpret_cast<const uint2*>(sc + SC_GATE_SU + col);
+        usu2 = *reinterpret_cast<const uint2*>(sc + SC_UP_SU   + col);
+    }
     const __half2* gs = reinterpret_cast<const __half2*>(&gsu2);
     const __half2* us = reinterpret_cast<const __half2*>(&usu2);
 
@@ -280,6 +285,7 @@ void moe_pf_prep_gate_up_kernel(
 }
 
 // Stage 3A: Complete bm=64 Double-Buffered FC1 Gate + WHT128 * gate_sv
+template <bool COMPACT>
 __global__ __launch_bounds__(256, 2)
 void moe_pf_fc1_gate_kernel(
     const uint32_t* __restrict__ xpre_gate,
@@ -305,9 +311,9 @@ void moe_pf_fc1_gate_kernel(
     __shared__ alignas(16) uint32_t sm_wt[2][768];
     __shared__ alignas(16) float    sm_out[8][128];
 
-    const uint8_t* blob   = moe_blobs + uint64_t(td.expert_id) * KIMI_EXPERT_STRIDE_BYTES;
+    const uint8_t* blob   = moe_blobs + uint64_t(td.expert_id) * kimi::MoeBlobLayout<COMPACT>::STRIDE;
     const uint8_t* wbase  = blob + OFF_GATE_CODES + uint64_t(c) * 28u * 3072u;
-    const __half*  gsv_p  = reinterpret_cast<const __half*>(blob + OFF_SCALES_F16) + SC_GATE_SV;
+    const __half*  gsv_p  = reinterpret_cast<const __half*>(blob + OFF_SCALES_F16) + kimi::MoeBlobLayout<COMPACT>::GATE_SV;
     const uint32_t* xbase = xpre_gate + uint64_t(bt) * 28u * 4096u;
 
     uint64_t pol = kimi::l2_evict_first_policy();
@@ -379,6 +385,7 @@ void moe_pf_fc1_gate_kernel(
 }
 
 // Stage 3B: Complete bm=64 Double-Buffered FC1 Up + Fused WHT + SiTU + down_su + WHT -> down_pre_btab
+template <bool COMPACT>
 __global__ __launch_bounds__(256, 2)
 void moe_pf_fc1_up_situ_kernel(
     const uint32_t* __restrict__ xpre_up,
@@ -405,7 +412,7 @@ void moe_pf_fc1_up_situ_kernel(
     __shared__ alignas(16) uint32_t sm_wt[2][768];
     __shared__ alignas(16) float    sm_out[8][128];
 
-    const uint8_t* blob   = moe_blobs + uint64_t(td.expert_id) * KIMI_EXPERT_STRIDE_BYTES;
+    const uint8_t* blob   = moe_blobs + uint64_t(td.expert_id) * kimi::MoeBlobLayout<COMPACT>::STRIDE;
     const uint8_t* wbase  = blob + OFF_UP_CODES + uint64_t(c) * 28u * 3072u;
     const __half*  sc     = reinterpret_cast<const __half*>(blob + OFF_SCALES_F16);
     const uint32_t* xbase = xpre_up + uint64_t(bt) * 28u * 4096u;
@@ -450,8 +457,8 @@ void moe_pf_fc1_up_situ_kernel(
     }
 
     uint32_t base = (c << 7u) + (lane << 2u);
-    uint2 usv2 = *reinterpret_cast<const uint2*>(sc + SC_UP_SV   + base);
-    uint2 dsu2 = *reinterpret_cast<const uint2*>(sc + SC_DOWN_SU + base);
+    uint2 usv2 = *reinterpret_cast<const uint2*>(sc + kimi::MoeBlobLayout<COMPACT>::UP_SV   + base);
+    uint2 dsu2 = *reinterpret_cast<const uint2*>(sc + kimi::MoeBlobLayout<COMPACT>::DOWN_SU + base);
     const __half2* usv = reinterpret_cast<const __half2*>(&usv2);
     const __half2* dsu = reinterpret_cast<const __half2*>(&dsu2);
     float u_sc[4] = { __half2float(usv[0].x), __half2float(usv[0].y), __half2float(usv[1].x), __half2float(usv[1].y) };
@@ -501,6 +508,7 @@ void moe_pf_fc1_up_situ_kernel(
 }
 
 // Stage 4: Complete bm=64 Double-Buffered Down GEMM -> tile_out (112 regs, 2 CTAs/SM!)
+template <bool COMPACT>
 __global__ __launch_bounds__(256, 2)
 void moe_pf_down_kernel(
     const uint32_t* __restrict__ down_pre_btab,
@@ -527,7 +535,7 @@ void moe_pf_down_kernel(
     __shared__ alignas(16) uint32_t sm_wt[2][768];
     __shared__ alignas(16) float    sm_out[8][128];
 
-    const uint8_t* blob   = moe_blobs + uint64_t(td.expert_id) * KIMI_EXPERT_STRIDE_BYTES;
+    const uint8_t* blob   = moe_blobs + uint64_t(td.expert_id) * kimi::MoeBlobLayout<COMPACT>::STRIDE;
     const uint8_t* wbase  = blob + OFF_DOWN_CODES + uint64_t(ob) * 4u * 3072u;
     const __half*  dsv_p  = reinterpret_cast<const __half*>(blob + OFF_SCALES_F16) + SC_DOWN_SV;
     const uint32_t* xbase = down_pre_btab + uint64_t(bt) * 4u * 4096u;
@@ -572,7 +580,13 @@ void moe_pf_down_kernel(
     }
 
     uint32_t base = (ob << 7u) + (lane << 2u);
-    uint2 dsv2 = *reinterpret_cast<const uint2*>(dsv_p + base);
+    uint2 dsv2;
+    if constexpr (COMPACT) {
+        dsv2 = kimi::moe_cs_scale4(moe_blobs, reinterpret_cast<const __half*>(blob + OFF_SCALES_F16),
+                                     kimi::MOE_CS_DOWN_SV, base);
+    } else {
+        dsv2 = *reinterpret_cast<const uint2*>(dsv_p + base);
+    }
     const __half2* dsv = reinterpret_cast<const __half2*>(&dsv2);
     float sc[4] = { __half2float(dsv[0].x), __half2float(dsv[0].y), __half2float(dsv[1].x), __half2float(dsv[1].y) };
 
@@ -709,7 +723,8 @@ void moe_pf_scatter_deterministic_kernel(
 
 }  // namespace
 
-bool launch_moe_prefill_full(
+template <bool COMPACT>
+static bool moe_prefill_full_run(
     const __nv_bfloat16* x_latent,
     const uint32_t* topk_ids,
     const float* topk_gates,
@@ -745,19 +760,19 @@ bool launch_moe_prefill_full(
         uint32_t blen = (t0 + MOE_PF_BATCH_TILES <= num_tiles) ? MOE_PF_BATCH_TILES : (num_tiles - t0);
         uint32_t max_active = (M < blen * MOE_PF_BM) ? M : (blen * MOE_PF_BM);
 
-        moe_pf_prep_gate_up_kernel<<<dim3(28u, blen), 256, 0, stream>>>(
+        moe_pf_prep_gate_up_kernel<COMPACT><<<dim3(28u, blen), 256, 0, stream>>>(
             x_latent, moe_blobs, sc.sorted_tok, sc.tiles, t0, blen, sc.xpre_gate, sc.xpre_up);
         if (cudaGetLastError() != cudaSuccess) return false;
 
-        moe_pf_fc1_gate_kernel<<<dim3(4u, blen), 256, 0, stream>>>(
+        moe_pf_fc1_gate_kernel<COMPACT><<<dim3(4u, blen), 256, 0, stream>>>(
             sc.xpre_gate, moe_blobs, sc.tiles, t0, blen, sc.gate_raw);
         if (cudaGetLastError() != cudaSuccess) return false;
 
-        moe_pf_fc1_up_situ_kernel<<<dim3(4u, blen), 256, 0, stream>>>(
+        moe_pf_fc1_up_situ_kernel<COMPACT><<<dim3(4u, blen), 256, 0, stream>>>(
             sc.xpre_up, sc.gate_raw, moe_blobs, sc.tiles, t0, blen, sc.down_pre_btab);
         if (cudaGetLastError() != cudaSuccess) return false;
 
-        moe_pf_down_kernel<<<dim3(28u, blen), 256, 0, stream>>>(
+        moe_pf_down_kernel<COMPACT><<<dim3(28u, blen), 256, 0, stream>>>(
             sc.down_pre_btab, moe_blobs, sc.sorted_gate, sc.tiles, t0, blen, sc.tile_out);
         if (cudaGetLastError() != cudaSuccess) return false;
 
@@ -770,6 +785,26 @@ bool launch_moe_prefill_full(
         if (cudaGetLastError() != cudaSuccess) return false;
     }
     return true;
+}
+
+bool launch_moe_prefill_full(
+    const __nv_bfloat16* x_latent,
+    const uint32_t* topk_ids,
+    const float* topk_gates,
+    const uint8_t* moe_blobs,
+    float* out_f32,
+    uint32_t M,
+    MoePrefillScratch& sc,
+    cudaStream_t stream,
+    uint32_t* out_num_tiles,
+    kimi::MoeLayout layout)
+{
+    if (layout == kimi::MoeLayout::Compact) {
+        return moe_prefill_full_run<true>(x_latent, topk_ids, topk_gates, moe_blobs, out_f32, M, sc, stream,
+                                          out_num_tiles);
+    }
+    return moe_prefill_full_run<false>(x_latent, topk_ids, topk_gates, moe_blobs, out_f32, M, sc, stream,
+                                       out_num_tiles);
 }
 
 }  // namespace kimi_v5

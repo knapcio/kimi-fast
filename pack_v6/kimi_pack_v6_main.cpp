@@ -23,7 +23,8 @@ static void print_usage(const char* prog) {
         "  --verify-tensors       With --verify: also check every per-tensor XXH64 (default: header,\n"
         "                         manifest and section checksums only)\n"
         "  --ec-mxfp8             [REMOVED] Unsupported; libkimi_fast requires raw L1 MXFP8\n"
-        "  --compact-scales       Use compact 4 KiB expert scales (default: full F16 serving scales)\n"
+        "  --compact-scales       Write lossless CompactExpertScales MoE layers (packs the full layout to\n"
+        "                         <out>.full.tmp, then converts it exactly like build/kimi_pack_compact)\n"
         "  --full-scales          Use full 24 KiB F16 serving scales (default)\n"
         "  --sharded-embed        Shard embed_tokens across TP6 (default: full self-contained SEC_EMBED)\n"
         "  --no-vocab             Skip vocab section\n"
@@ -111,6 +112,7 @@ int main(int argc, char** argv) {
     uint32_t alloc_threads = 4u;
     bool verify_tensors = false;
     bool threads_explicit = false;
+    bool compact_expert_scales = false;
 
     for (int i = 1; i < argc; i++) {
         if (std::strcmp(argv[i], "--verify") == 0 && i + 1 < argc) {
@@ -142,9 +144,9 @@ int main(int argc, char** argv) {
                 "[kimi_pack_v6] Re-run without --ec-mxfp8.\n");
             return 1;
         } else if (std::strcmp(argv[i], "--compact-scales") == 0) {
-            opts.compact_scales = true;
+            compact_expert_scales = true;
         } else if (std::strcmp(argv[i], "--full-scales") == 0) {
-            opts.compact_scales = false;
+            compact_expert_scales = false;
         } else if (std::strcmp(argv[i], "--sharded-embed") == 0) {
             opts.sharded_embed = true;
         } else if (std::strcmp(argv[i], "--no-vocab") == 0) {
@@ -170,9 +172,27 @@ int main(int argc, char** argv) {
     }
 
     kimi_v6::PackV6Summary sum{};
+    const std::string final_out = opts.out_path;
+    if (compact_expert_scales) opts.out_path = final_out + ".full.tmp";
     if (!kimi_v6::pack_shard_v6(opts, &sum)) {
         std::fprintf(stderr, "[kimi_pack_v6] FAILED!\n");
+        if (compact_expert_scales) ::unlink(opts.out_path.c_str());
         return 1;
+    }
+    if (compact_expert_scales) {
+        kimi_v6::CompactPackStats cs{};
+        std::string err;
+        const bool ok = kimi_v6::compact_pack_v6(opts.out_path, final_out, &cs, &err, opts.verbose);
+        ::unlink(opts.out_path.c_str());
+        if (!ok) {
+            std::fprintf(stderr, "[kimi_pack_v6] --compact-scales FAILED: %s\n", err.c_str());
+            return 1;
+        }
+        if (opts.verbose) {
+            std::printf("[kimi_pack_v6] CompactExpertScales: %s (%.2f GiB, MoE -%.2f GiB)\n", final_out.c_str(),
+                        double(cs.dst_bytes) / double(1ull << 30),
+                        double(cs.moe_bytes_before - cs.moe_bytes_after) / double(1ull << 30));
+        }
     }
     if (opts.use_ec_mxfp8 && opts.verbose) {
         std::printf("[kimi_pack_v6] Average EC-MXFP8 density: %.3f bits/weight\n", sum.avg_ec_bpw);

@@ -5336,7 +5336,7 @@ struct PrefillChunk {
                 if (!kimi_v7::launch_moe_v7_verify_signs(
                         blobs, ws.moe_sign_cache + l,
                         (verify_bits & 1u) != 0u,
-                        (verify_bits & 2u) != 0u, st)) {
+                        (verify_bits & 2u) != 0u, st, L.moe_layout)) {
                     return fail_cuda("moe_verify_signs", l);
                 }
                 ws.moe_sign_cache_blobs[l] = blobs;
@@ -5353,7 +5353,7 @@ struct PrefillChunk {
                     ws.moe_f32, M, ws.moe_sc, st,
                     moe_tile_ptr, moe_tile_rows,
                     use_moe_rs_overlap ? &ov_cb : nullptr,
-                    moe_prewht_ovr, moe_postwht_ovr, sign_meta_ptr);
+                    moe_prewht_ovr, moe_postwht_ovr, sign_meta_ptr, L.moe_layout);
             } else {
                 ok = (cudaMemsetAsync(ws.moe_f32, 0, uint64_t(M) * KIMI_ROUTED_HIDDEN * 4ull, st) == cudaSuccess);
             }

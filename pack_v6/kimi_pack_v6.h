@@ -8,6 +8,8 @@
 #include <string>
 #include <vector>
 
+#include "../include/kimi_moe_compact_scales.h"
+
 namespace kimi_v6 {
 
 // ============================================================================
@@ -34,18 +36,34 @@ static constexpr uint32_t KIMI_EXPERT_SCALES_FULL   = 24576u;    // Legacy expan
 static constexpr uint32_t KIMI_EXPERT_SCALES_COMP   = 4096u;     // Compact exact scales (4 KiB aligned!)
 static constexpr uint32_t KIMI_EXPERT_STRIDE_COMP   = 3u * KIMI_EXPERT_CODES_BYTES + KIMI_EXPERT_SCALES_COMP;  // 1,036,288 B
 static constexpr uint32_t KIMI_EXPERT_STRIDE_FULL   = 3u * KIMI_EXPERT_CODES_BYTES + KIMI_EXPERT_SCALES_FULL;  // 1,056,768 B
+// CompactExpertScales (PACK_V6_FLAG_COMPACT_EXPERT_SCALES, kimi_moe_compact_scales.h): servable, lossless.
+static constexpr uint32_t KIMI_EXPERT_SCALES_CS     = kimi::moe_cs::kCompactScalesBytes;                  // 3,328 B
+static constexpr uint32_t KIMI_EXPERT_STRIDE_CS     = 3u * KIMI_EXPERT_CODES_BYTES + KIMI_EXPERT_SCALES_CS;  // 1,035,520 B
+static constexpr uint64_t KIMI_MOE_LAYER_BYTES_FULL = uint64_t(KIMI_EXPERTS) * KIMI_EXPERT_STRIDE_FULL;
+static constexpr uint64_t KIMI_MOE_LAYER_BYTES_CS   = kimi::moe_cs::kCompactLayerBytes;  // 896 experts + 4 KiB sign tail
+static_assert(KIMI_EXPERT_STRIDE_CS == kimi::moe_cs::kCompactStride &&
+              KIMI_EXPERT_STRIDE_FULL == kimi::moe_cs::kFullStride &&
+              KIMI_EXPERT_SCALES_FULL == kimi::moe_cs::kFullScalesBytes &&
+              KIMI_EXPERT_CODES_BYTES == kimi::moe_cs::kCodesBytes && KIMI_EXPERTS == kimi::moe_cs::kExperts,
+              "pack_v6 expert layout must match kimi_moe_compact_scales.h");
 static constexpr uint32_t KIMI_SHARED_CODES_BYTES   = 8u * 56u * 4096u;  // 1,835,008 B
 static constexpr uint32_t KIMI_SHARED_SCALES_BYTES  = (7168u + 1024u + 7168u + 1024u + 1024u + 7168u) * 2u;
 
 // Header flags
 static constexpr uint32_t PACK_V6_FLAG_EC_MXFP8        = 1u << 0;  // Dense weights stored as lossless EC-MXFP8
-static constexpr uint32_t PACK_V6_FLAG_COMPACT_SCALES  = 1u << 1;  // MoE experts use 4 KiB compact exact scales
+// Legacy in-process v0 compact scales (4 KiB records, sign bits as SEC_DENSE tensors): never servable, the bridge
+// rejects it. Superseded by PACK_V6_FLAG_COMPACT_EXPERT_SCALES.
+static constexpr uint32_t PACK_V6_FLAG_COMPACT_SCALES  = 1u << 1;
 static constexpr uint32_t PACK_V6_FLAG_SHARDED_EMBED   = 1u << 2;  // embed_tokens row-sharded across TP6
 static constexpr uint32_t PACK_V6_FLAG_SHARDED_ROUTED  = 1u << 3;  // down_proj, up_proj, router output-row sharded
 static constexpr uint32_t PACK_V6_FLAG_COALESCED_WUV   = 1u << 4;  // MLA W_uv packed [H][L/2][D][2 BF16]
 static constexpr uint32_t PACK_V6_FLAG_HAS_VOCAB       = 1u << 5;
 static constexpr uint32_t PACK_V6_FLAG_HAS_DSPARK      = 1u << 6;
 static constexpr uint32_t PACK_V6_FLAG_HAS_MOE         = 1u << 7;
+// MoE layers use CompactExpertScales (kimi_moe_compact_scales.h): LAYOUT_MOE_CS_TP6 tensors of 896 x 1,035,520 B
+// experts + a 4 KiB layer sign tail, header expert_stride_bytes = 1,035,520 and expert_scales_bytes = 3,328.
+// Lossless: every kernel gives bit-identical results to the full layout. Packs without it load unchanged.
+static constexpr uint32_t PACK_V6_FLAG_COMPACT_EXPERT_SCALES = 1u << 8;
 
 // Precision contract ID (fail-closed mismatch guard)
 // Bit-exact IEEE/CUDA E4M3FN saturating round-to-nearest-even (e=15 m=0..6 finite up to 448.0),
@@ -83,6 +101,7 @@ enum PackV6Layout : uint32_t {
     LAYOUT_WUV_COALESCED    = 3u,  // [H=16][L/2=256][D=128][2 BF16]
     LAYOUT_MOE_COMPACT_TP6  = 4u,  // [E=896][gate|up|down_T|compact_4k_scales]
     LAYOUT_SHARED_K2_TP6    = 5u,  // [gate|up|down_T|f16_scales]
+    LAYOUT_MOE_CS_TP6       = 6u,  // [E=896][gate|up|down_T|3,328 B CompactExpertScales record] + 4 KiB sign tail
 };
 
 // ============================================================================
@@ -324,7 +343,9 @@ struct PackV6Options {
     bool        pack_vocab     = true;
     bool        pack_moe       = true;
     bool        use_ec_mxfp8   = false;
-    bool        compact_scales = false;  // Default false (full F16 scales) for direct libkimi_fast.so serving!
+    // Legacy v0 4 KiB compact scales (PACK_V6_FLAG_COMPACT_SCALES, not servable; test_pack_v6 only). The servable
+    // CompactExpertScales layout comes from compact_pack_v6() (kimi_pack_v6 --compact-scales, build/kimi_pack_compact).
+    bool        compact_scales = false;
     bool        sharded_embed  = false;  // Default false (full self-contained embed_tokens in SEC_EMBED)!
     bool        verbose        = true;
 };
@@ -428,5 +449,25 @@ bool load_pack_v6(const std::string& path,
 
 // Reads /proc/meminfo MemAvailable & Cached (in KiB) on Linux; returns false on non-Linux.
 bool read_proc_meminfo_kb(int64_t& mem_avail_kb, int64_t& cached_kb);
+
+// ============================================================================
+// Full -> CompactExpertScales streaming converter (build/kimi_pack_compact, kimi_pack_v6 --compact-scales)
+// ============================================================================
+struct CompactPackStats {
+    uint64_t src_bytes        = 0;
+    uint64_t dst_bytes        = 0;
+    uint64_t moe_bytes_before = 0;   // SEC_MOE_K1P5 logical bytes
+    uint64_t moe_bytes_after  = 0;
+    uint32_t moe_layers       = 0;
+    double   elapsed_sec      = 0.0;
+};
+
+// Streams a full-layout pack into a new CompactExpertScales pack at dst_path. Every source section / MoE tensor
+// checksum is verified on the way, every MoE layer must pass the bitwise sign verification
+// (kimi::moe_cs::compact_layer, fail-closed), and the output gets fresh tensor / section / manifest / header
+// XXH64s. Only SEC_MOE_K1P5 and the header / manifest change; every other section is copied byte for byte.
+// dst_path is created with O_EXCL (an existing file is never overwritten) and removed on any failure.
+bool compact_pack_v6(const std::string& src_path, const std::string& dst_path,
+                     CompactPackStats* stats = nullptr, std::string* err_msg = nullptr, bool verbose = true);
 
 }  // namespace kimi_v6

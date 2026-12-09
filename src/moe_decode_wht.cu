@@ -1,7 +1,8 @@
 // moe_decode_wht.cu — Builds the per-layer decode MoE sign-factoring state (MoeDecodeWhtTable).
 // Verification is the prefill v7 Wave F check (launch_moe_v7_verify_signs): every expert's gate_su/up_su
 // (signs.in) and down_sv (signs.out) 128-blocks must equal block b0 XOR one layer-wide sign pattern,
-// bit for bit, with no Inf/NaN. Any mismatch leaves that side of that layer on the baseline kernels.
+// bit for bit, with no Inf/NaN. Any mismatch leaves that side of that layer on the baseline kernels. Compact
+// layers (MoeLayout::Compact) carry the verified sign vectors in their sign tail and factor on both sides.
 #include "kimi_moe_decode_wht.h"
 #ifdef KIMI_HAS_PREFILL_V7
 #include "moe_prefill_v7.cuh"
@@ -24,7 +25,7 @@ void MoeDecodeWhtTable::release() {
 
 #ifndef KIMI_HAS_PREFILL_V7
 // Without the v7 verifier no layer can be proven sign-invariant: every layer stays on the baseline.
-bool MoeDecodeWhtTable::build(const uint8_t* const*, uint32_t, bool, bool, cudaStream_t) {
+bool MoeDecodeWhtTable::build(const uint8_t* const*, uint32_t, bool, bool, cudaStream_t, const MoeLayout*) {
     release();
     return true;
 }
@@ -47,7 +48,7 @@ const uint32_t* meta_mask(const kimi_v7::MoeV7SignMeta* metas, uint32_t l, size_
 }  // namespace
 
 bool MoeDecodeWhtTable::build(const uint8_t* const* blobs, uint32_t num_layers, bool use_in, bool use_out,
-                              cudaStream_t stream) {
+                              cudaStream_t stream, const MoeLayout* layouts) {
     release();
     if (blobs == nullptr || num_layers == 0u || num_layers > KIMI_NUM_LAYERS || !(use_in || use_out)) return true;
     const size_t mb = meta_bytes(num_layers);
@@ -59,7 +60,11 @@ bool MoeDecodeWhtTable::build(const uint8_t* const* blobs, uint32_t num_layers, 
     for (uint32_t l = 0u; l < num_layers; l++) {
         if (blobs[l] == nullptr) continue;
         n_moe++;
-        if (!kimi_v7::launch_moe_v7_verify_signs(blobs[l], metas + l, use_in, use_out, stream)) { release(); return false; }
+        const MoeLayout ly = layouts ? layouts[l] : MoeLayout::Full;
+        if (!kimi_v7::launch_moe_v7_verify_signs(blobs[l], metas + l, use_in, use_out, stream, ly)) {
+            release();
+            return false;
+        }
     }
     std::vector<kimi_v7::MoeV7SignMeta> h_meta(num_layers);
     if (cudaMemcpyAsync(h_meta.data(), metas, size_t(num_layers) * sizeof(kimi_v7::MoeV7SignMeta),
@@ -82,7 +87,7 @@ bool MoeDecodeWhtTable::build(const uint8_t* const* blobs, uint32_t num_layers, 
     for (size_t i = 0u; i < fact.size(); i++) {
         const uint32_t l = fact[i];
         __half* mags = reinterpret_cast<__half*>(static_cast<uint8_t*>(mag_mem) + i * kLayerMagsB);
-        launch_moe_decode_extract_mags(blobs[l], mags, stream);
+        launch_moe_decode_extract_mags(blobs[l], mags, stream, layouts ? layouts[l] : MoeLayout::Full);
         MoeDecodeWht& w = layer[l];
         w.mags          = mags;
         w.x_wht         = x_wht;

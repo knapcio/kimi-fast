@@ -115,16 +115,20 @@ bool load_v6_raw(const std::string& path, uint32_t rank, uint32_t world_size, ui
         return false;
     }
     const auto& hdr = out_box->pack.header;
-    // Fail-closed validation: require matching rank/world/layers, vocab, full F16 serving scales,
-    // raw L1 MXFP8, and MoE payload whenever loading > 1 layer (layers 1..92 are MoE)!
+    // Fail-closed validation: require matching rank/world/layers, vocab, raw L1 MXFP8, MoE payload whenever
+    // loading > 1 layer (layers 1..92 are MoE), and either full F16 serving scales or CompactExpertScales with
+    // its exact stride (never the legacy v0 4 KiB compact scales).
     const bool need_moe = (num_layers > 1u);
+    const bool cs = (hdr.flags & kimi_v6::PACK_V6_FLAG_COMPACT_EXPERT_SCALES) != 0u;
+    const bool stride_ok = cs ? (hdr.expert_stride_bytes == kimi_v6::KIMI_EXPERT_STRIDE_CS &&
+                                 hdr.expert_scales_bytes == kimi_v6::KIMI_EXPERT_SCALES_CS)
+                              : hdr.expert_stride_bytes == kimi_v6::KIMI_EXPERT_STRIDE_FULL;
     if (hdr.rank != rank || hdr.world_size != world_size || hdr.start_layer != 0u ||
         hdr.num_layers < num_layers ||
         (hdr.flags & kimi_v6::PACK_V6_FLAG_HAS_VOCAB) == 0u ||
         (need_moe && (hdr.flags & kimi_v6::PACK_V6_FLAG_HAS_MOE) == 0u) ||
         (hdr.flags & kimi_v6::PACK_V6_FLAG_COMPACT_SCALES) != 0u ||
-        (hdr.flags & kimi_v6::PACK_V6_FLAG_EC_MXFP8) != 0u ||
-        hdr.expert_stride_bytes != kimi_v6::KIMI_EXPERT_STRIDE_FULL) {
+        (hdr.flags & kimi_v6::PACK_V6_FLAG_EC_MXFP8) != 0u || !stride_ok) {
         std::fprintf(stderr, "[pack_v6 bridge] incompatible pack_v6 flags/shape (flags=0x%x stride=%u), falling back to safetensors\n",
                      hdr.flags, hdr.expert_stride_bytes);
         delete out_box;
@@ -199,6 +203,35 @@ bool steal_monolithic_embed_vmm(PackV6Box* box,
 }
 
 uint32_t box_flags(const PackV6Box* box) { return box->pack.header.flags; }
+
+// Binds layer `name`'s routed expert blob. Full packs: unchanged check (>= 896 full experts). CompactExpertScales
+// packs: exactly one LAYOUT_MOE_CS_TP6 tensor of 896 compact experts + the 4 KiB sign tail, whose structure (tail
+// magic, mask invariants, finite block values) is re-checked here on top of the loader's section XXH64. Anything
+// else fails closed with `why` set.
+const uint8_t* box_moe_blob(const PackV6Box* box, const std::string& name, bool& compact, size_t& bytes,
+                            std::string& why) {
+    compact = (box->pack.header.flags & kimi_v6::PACK_V6_FLAG_COMPACT_EXPERT_SCALES) != 0u;
+    const auto* td = box->pack.find_tensor(name.c_str());
+    const bool desc_ok = td && (compact ? (td->dtype == kimi_v6::DTYPE_TRELLIS_K1P5 &&
+                                           td->layout == kimi_v6::LAYOUT_MOE_CS_TP6 &&
+                                           td->dims[0] == kimi_v6::KIMI_EXPERTS &&
+                                           td->dims[1] == kimi_v6::KIMI_EXPERT_STRIDE_CS &&
+                                           td->byte_len == kimi_v6::KIMI_MOE_LAYER_BYTES_CS)
+                                        : td->byte_len >= kimi_v6::KIMI_MOE_LAYER_BYTES_FULL);
+    if (!desc_ok) {
+        why = "missing MoE/shared/router tensor";
+        if (td) why = "MoE expert tensor does not match the pack's expert layout";
+        return nullptr;
+    }
+    const auto* p = static_cast<const uint8_t*>(box->pack.tensor_ptr(*td));
+    if (!p) {
+        why = "MoE expert tensor is not mapped";
+        return nullptr;
+    }
+    if (compact && !kimi::moe_cs::validate_compact_layer(p, &why)) return nullptr;
+    bytes = td->byte_len;
+    return p;
+}
 uint32_t box_has_dspark_flag()    { return kimi_v6::PACK_V6_FLAG_HAS_DSPARK; }
 uint32_t box_has_moe_flag()       { return kimi_v6::PACK_V6_FLAG_HAS_MOE; }
 uint32_t box_sharded_embed_flag() { return kimi_v6::PACK_V6_FLAG_SHARDED_EMBED; }
@@ -559,12 +592,13 @@ bool try_load_pack_v6_bridge(
             if (!has_moe) return fail_close("PACK_V6_FLAG_HAS_MOE not set", l);
             constexpr size_t sh_bytes = 3ull * kimi_v6::KIMI_SHARED_CODES_BYTES + kimi_v6::KIMI_SHARED_SCALES_BYTES;
             auto* sh = static_cast<uint8_t*>(gather_source(box, sp + "shared_k2", sh_bytes, L.shared_k2_bytes));
-            constexpr size_t moe_min_bytes = size_t(KIMI_EXPERTS) * KIMI_EXPERT_STRIDE_BYTES;
             size_t moe_bytes = 0u;
-            auto* moe_p = static_cast<uint8_t*>(gather_source(box, sp + "moe_k1p5", moe_min_bytes, moe_bytes));
+            bool moe_compact = false;
+            std::string moe_why;
+            auto* moe_p = const_cast<uint8_t*>(box_moe_blob(box, sp + "moe_k1p5", moe_compact, moe_bytes, moe_why));
+            if (!moe_p) return fail_close(moe_why.c_str(), l);
             if (!L.w_router || !L.router_bias || !L.routed_norm ||
-                !L.w_down_proj || !L.s_down_proj || !L.w_up_proj || !L.s_up_proj ||
-                !sh || !moe_p) {
+                !L.w_down_proj || !L.s_down_proj || !L.w_up_proj || !L.s_up_proj || !sh) {
                 return fail_close("missing MoE/shared/router tensor", l);
             }
             constexpr size_t SH_CODES = kimi_v6::KIMI_SHARED_CODES_BYTES;
@@ -575,6 +609,7 @@ bool try_load_pack_v6_bridge(
             // Non-owning pointer alias (is_vmm=false, ptr owned by PackV6OwnedHandle -> cleared before free!)
             L.moe_tp6_buf.ptr   = moe_p;
             L.moe_tp6_buf.bytes = moe_bytes;
+            L.moe_layout        = moe_compact ? kimi::MoeLayout::Compact : kimi::MoeLayout::Full;
         }
     }
 

@@ -39,7 +39,9 @@ all: build/libkimi_prefill_v7.a build/test_prefill_v7
 build:
 	mkdir -p build
 
-build/%.o: %.cu %.cuh ../include/kimi_fast.h ../include/kimi_ptx.cuh ../include/kimi_kernels.cuh ../include/kimi_turbo.cuh ../include/kimi_z2b_hooks.cuh | build
+MOE_LAYOUT_HDRS := ../include/kimi_moe_layout.cuh ../include/kimi_moe_compact_scales.h
+
+build/%.o: %.cu %.cuh ../include/kimi_fast.h ../include/kimi_ptx.cuh ../include/kimi_kernels.cuh ../include/kimi_turbo.cuh ../include/kimi_z2b_hooks.cuh $(MOE_LAYOUT_HDRS) | build
 	$(NVCC) $(NVCCFLAGS) -c $< -o $@
 
 build/libkimi_prefill_v7.a: $(V7_OBJS) | build

@@ -25,11 +25,13 @@ struct MoeDecodeWhtTable {
     uint32_t n_in_ok   = 0u;       // layers using Pre-WHT FC1
     uint32_t n_out_ok  = 0u;       // layers using Post-WHT Down
 
-    // blobs[l] = layer l expert blob base (896 * KIMI_EXPERT_STRIDE_BYTES) or nullptr. use_in / use_out
-    // enable the Pre-WHT FC1 / Post-WHT Down sides. Synchronizes `stream`. Returns false only on CUDA
-    // errors (the table is then released and every layer is baseline). Builds without the prefill v7
-    // verifier (KIMI_PREFILL_V7=0) keep every layer on the baseline.
-    bool build(const uint8_t* const* blobs, uint32_t num_layers, bool use_in, bool use_out, cudaStream_t stream);
+    // blobs[l] = layer l expert blob base or nullptr; layouts[l] its MoeLayout (layouts == nullptr: all full).
+    // use_in / use_out enable the Pre-WHT FC1 / Post-WHT Down sides. A compact layer's factorization was proven
+    // when it was compacted, so its sides come straight from the layer sign tail (no verification pass).
+    // Synchronizes `stream`. Returns false only on CUDA errors (the table is then released and every layer is
+    // baseline). Builds without the prefill v7 verifier (KIMI_PREFILL_V7=0) keep every layer on the baseline.
+    bool build(const uint8_t* const* blobs, uint32_t num_layers, bool use_in, bool use_out, cudaStream_t stream,
+               const MoeLayout* layouts = nullptr);
     const MoeDecodeWht* get(uint32_t l) const {
         return (l < KIMI_NUM_LAYERS && layer[l].mags != nullptr) ? &layer[l] : nullptr;
     }

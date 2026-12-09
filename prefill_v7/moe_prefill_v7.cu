@@ -2,6 +2,7 @@
 // 100% Bit-Exact Deterministic Ascending-Expert Trellis k1p5 MoE Prefill (sm_121a, 0 B spills, M = 1..4096!)
 #include "moe_prefill_v7.cuh"
 #include "../include/kimi_ptx.cuh"
+#include "../include/kimi_moe_layout.cuh"
 
 
 namespace kimi_v7 {
@@ -11,11 +12,9 @@ static constexpr uint32_t OFF_UP_CODES   = KIMI_EXPERT_CODES_BYTES;
 static constexpr uint32_t OFF_DOWN_CODES = 2u * KIMI_EXPERT_CODES_BYTES;
 static constexpr uint32_t OFF_SCALES_F16 = 3u * KIMI_EXPERT_CODES_BYTES;
 
+// Signed per-column tables of the full layout (gate_sv / up_sv / down_su offsets: kimi::MoeBlobLayout).
 static constexpr uint32_t SC_GATE_SU = 0u;
-static constexpr uint32_t SC_GATE_SV = 3584u;
 static constexpr uint32_t SC_UP_SU   = 3584u + 512u;
-static constexpr uint32_t SC_UP_SV   = 3584u + 512u + 3584u;
-static constexpr uint32_t SC_DOWN_SU = 3584u + 512u + 3584u + 512u;
 static constexpr uint32_t SC_DOWN_SV = 3584u + 512u + 3584u + 512u + 512u;
 
 static constexpr uint32_t L2_OB_PASSES  = 7u;
@@ -637,6 +636,48 @@ void moe_v7_extract_verify_signs_kernel(
     }
 }
 
+// Stage 1C (compact layout): the layer was verified bitwise when it was compacted (kimi_moe_compact_scales.h),
+// so the meta is read from its sign tail. Produces exactly what moe_v7_init_sign_meta_kernel +
+// moe_v7_extract_verify_signs_kernel write for a passing full layer: the checked sides' masks (unchecked sides
+// zero), sign_*_ok = check_*, and max_abs_in_scale = max |gate_su / up_su block value| when check_in.
+__global__ __launch_bounds__(256, 1)
+void moe_v7_compact_sign_meta_kernel(
+    const uint8_t* __restrict__ moe_blobs,
+    MoeV7SignMeta* __restrict__ meta,
+    uint32_t check_in,
+    uint32_t check_out)
+{
+    const uint32_t tid  = threadIdx.x;
+    const uint32_t lane = tid & 31u;
+    const uint32_t* tail = reinterpret_cast<const uint32_t*>(moe_blobs + kimi::moe_cs::kSignTailOff);
+    if (tid < 112u) {
+        meta->sign_in_mask[tid]  = check_in  ? tail[tid] : 0u;
+        meta->sign_out_mask[tid] = check_out ? tail[kimi::moe_cs::kMaskWords + tid] : 0u;
+    }
+    float m = 0.0f;
+    if (check_in != 0u) {
+        for (uint32_t e = tid; e < KIMI_EXPERTS; e += 256u) {
+            const uint16_t* rec = reinterpret_cast<const uint16_t*>(
+                moe_blobs + uint64_t(e) * kimi::moe_cs::kCompactStride + OFF_SCALES_F16);
+            for (uint32_t i = kimi::moe_cs::kMagGateUp; i < kimi::moe_cs::kMagGateUp + 2u * kimi::moe_cs::kBlocks; i++) {
+                m = fmaxf(m, __half2float(__ushort_as_half(static_cast<unsigned short>(rec[i] & 0x7FFFu))));
+            }
+        }
+    }
+    m = kimi::warp_max_f32(m);
+    __shared__ float sm_max[8];
+    if (lane == 0u) sm_max[tid >> 5u] = m;
+    __syncthreads();
+    if (tid == 0u) {
+        float mm = 0.0f;
+        for (uint32_t w = 0u; w < 8u; w++) mm = fmaxf(mm, sm_max[w]);
+        meta->sign_in_ok       = check_in;
+        meta->sign_out_ok      = check_out;
+        meta->max_abs_in_scale = mm;
+        meta->_pad             = 0u;
+    }
+}
+
 // Stage 1D (Lever F2-A): Pre-WHT128 on x_latent -> x_wht_f16 (aliased into dead out_accum, 0 B extra VRAM!)
 // Executes WHT128(x * norm_sign_in) ONCE per (tok, kb) instead of 32x inside FC1 (16 experts x Gate/Up).
 // Fail-closed: if any transformed block is nonfinite or outside safe FP16 dynamic range, clears sign_in_ok
@@ -756,14 +797,57 @@ __device__ __forceinline__ void pf_fc1_flush_sub(
     __syncthreads();
 }
 
+// Signed per-column scale loads shared by both expert layouts. COMPACT rebuilds the full-layout F16 bits from
+// the block value and the layer sign tail (kimi_moe_layout.cuh), so every consumer sees identical operands.
+template <bool COMPACT>
+__device__ __forceinline__ uint2 pf_load_su4(const uint8_t* moe_blobs, const __half* sc_p, const __half* su_p,
+                                             uint32_t is_up, uint32_t col) {
+    if constexpr (COMPACT) {
+        return kimi::moe_cs_scale4(moe_blobs, sc_p, is_up ? kimi::MOE_CS_UP_SU : kimi::MOE_CS_GATE_SU, col);
+    } else {
+        return *reinterpret_cast<const uint2*>(su_p + col);
+    }
+}
+
+template <bool COMPACT>
+__device__ __forceinline__ uint16_t pf_load_su_b0(const __half* sc_p, const __half* su_p, uint32_t is_up, uint32_t kb) {
+    if constexpr (COMPACT) {
+        return kimi::moe_cs_block_bits(sc_p, is_up ? kimi::MOE_CS_UP_SU : kimi::MOE_CS_GATE_SU, kb);
+    } else {
+        return *reinterpret_cast<const uint16_t*>(su_p + (kb << 7u));
+    }
+}
+
+template <bool COMPACT>
+__device__ __forceinline__ uint2 pf_load_down_sv4(const uint8_t* moe_blobs, const uint8_t* blob, uint32_t col) {
+    const __half* sc = reinterpret_cast<const __half*>(blob + OFF_SCALES_F16);
+    if constexpr (COMPACT) {
+        return kimi::moe_cs_scale4(moe_blobs, sc, kimi::MOE_CS_DOWN_SV, col);
+    } else {
+        return *reinterpret_cast<const uint2*>(sc + SC_DOWN_SV + col);
+    }
+}
+
+template <bool COMPACT>
+__device__ __forceinline__ __half pf_load_down_sv_b0(const uint8_t* blob, const __half* dsv_p, uint32_t ob) {
+    if constexpr (COMPACT) {
+        return __ushort_as_half(kimi::moe_cs_block_bits(reinterpret_cast<const __half*>(blob + OFF_SCALES_F16),
+                                                        kimi::MOE_CS_DOWN_SV, ob));
+    } else {
+        return dsv_p[ob << 7u];
+    }
+}
+
+template <bool COMPACT>
 __device__ __forceinline__ void pf_load_fc1_scales(
     const __half* sc_p, uint32_t c_idx, uint32_t lane,
     float gs[4], float us[4], float ds[4])
 {
+    using LY = kimi::MoeBlobLayout<COMPACT>;
     uint32_t base = (c_idx << 7u) + (lane << 2u);
-    uint2 gsv2 = *reinterpret_cast<const uint2*>(sc_p + SC_GATE_SV + base);
-    uint2 usv2 = *reinterpret_cast<const uint2*>(sc_p + SC_UP_SV   + base);
-    uint2 dsu2 = *reinterpret_cast<const uint2*>(sc_p + SC_DOWN_SU + base);
+    uint2 gsv2 = *reinterpret_cast<const uint2*>(sc_p + LY::GATE_SV + base);
+    uint2 usv2 = *reinterpret_cast<const uint2*>(sc_p + LY::UP_SV   + base);
+    uint2 dsu2 = *reinterpret_cast<const uint2*>(sc_p + LY::DOWN_SU + base);
     const __half2* gsv = reinterpret_cast<const __half2*>(&gsv2);
     const __half2* usv = reinterpret_cast<const __half2*>(&usv2);
     const __half2* dsu = reinterpret_cast<const __half2*>(&dsu2);
@@ -776,6 +860,7 @@ __device__ __forceinline__ void pf_load_fc1_scales(
 }
 
 // Stage 2A: 512-Thread 4xC BM=32 Fused FC1 (for small M < 512; decoupled half-CTA barriers + parallel epilogue)
+template <bool COMPACT>
 __global__ __launch_bounds__(512, 1)
 void moe_v7_fc1_4xc_bm32_kernel(
     const __nv_bfloat16* __restrict__ x_latent,
@@ -818,7 +903,7 @@ void moe_v7_fc1_4xc_bm32_kernel(
         if (tid < nr) sm_toks[tid] = sorted_tok[td.start_off + tid];
         __syncthreads();
 
-        const uint8_t* blob    = moe_blobs + uint64_t(eid) * KIMI_EXPERT_STRIDE_BYTES;
+        const uint8_t* blob    = moe_blobs + uint64_t(eid) * kimi::MoeBlobLayout<COMPACT>::STRIDE;
         const __half*  sc_p    = reinterpret_cast<const __half*>(blob + OFF_SCALES_F16);
         const uint8_t* wc_base = blob + (is_up ? OFF_UP_CODES : OFF_GATE_CODES);
         const __half*  su_p    = sc_p + (is_up ? SC_UP_SU : SC_GATE_SU);
@@ -842,7 +927,7 @@ void moe_v7_fc1_4xc_bm32_kernel(
         for (uint32_t kb = 0u; kb < 28u; kb++) {
             if (kb > 0u) half_cta_sync(is_up);
             uint32_t col = (kb << 7u) + (lane << 2u);
-            uint2 su2 = *reinterpret_cast<const uint2*>(su_p + col);
+            uint2 su2 = pf_load_su4<COMPACT>(moe_blobs, sc_p, su_p, is_up, col);
             const __half2* su = reinterpret_cast<const __half2*>(&su2);
             float s0 = __half2float(su[0].x), s1 = __half2float(su[0].y);
             float s2 = __half2float(su[1].x), s3 = __half2float(su[1].y);
@@ -894,7 +979,7 @@ void moe_v7_fc1_4xc_bm32_kernel(
 
         auto emit_c = [&](uint32_t c_idx, float a[4][4]) {
             float gs[4], us[4], ds[4];
-            pf_load_fc1_scales(sc_p, c_idx, lane, gs, us, ds);
+            pf_load_fc1_scales<COMPACT>(sc_p, c_idx, lane, gs, us, ds);
             const float* ff0[2] = {a[0], a[1]};
             pf_fc1_flush_sub<2u>(sm_og, sm_ou, sm_ep, down_pre_btab, sub_stride_u32, td.sub_off,
                                  c_idx, nr, 0u, min(2u, ati), ff0, gs, us, ds, tid, is_up, j, lane, col_o, r2);
@@ -972,6 +1057,7 @@ static_assert(sizeof(MoeFc1PreWhtBm80Smem) <= 101376u, "MoeFc1PreWhtBm80Smem mus
 // Stage 2B: Wave-3 512-Thread 4xC BM=40 Shared-X Fused FC1 (0 B spills, 128 regs)
 // Double-buffers shared x_latent across Gate & Up via cp.async16 (1x x_latent + 1x wht128 per expert tile)
 // and executes a single-pass bank-conflict-free (stride=132) 5-subtile epilogue.
+template <bool COMPACT>
 __global__ __launch_bounds__(512, 1)
 void moe_v7_fc1_4xc_shx_bm40_kernel(
     const __nv_bfloat16* __restrict__ x_latent,
@@ -1011,7 +1097,7 @@ void moe_v7_fc1_4xc_shx_bm40_kernel(
         if (tid < nr) sm.toks[tid] = sorted_tok[td.start_off + tid];
         __syncthreads();
 
-        const uint8_t* blob    = moe_blobs + uint64_t(eid) * KIMI_EXPERT_STRIDE_BYTES;
+        const uint8_t* blob    = moe_blobs + uint64_t(eid) * kimi::MoeBlobLayout<COMPACT>::STRIDE;
         const __half*  sc_p    = reinterpret_cast<const __half*>(blob + OFF_SCALES_F16);
         const uint8_t* wc_base = blob + (is_up ? OFF_UP_CODES : OFF_GATE_CODES);
         const __half*  su_p    = sc_p + (is_up ? SC_UP_SU : SC_GATE_SU);
@@ -1048,7 +1134,7 @@ void moe_v7_fc1_4xc_shx_bm40_kernel(
             if (kb + 1u < 28u) cp_x((kb + 1u) & 1u, kb + 1u);
 
             uint32_t col = (kb << 7u) + (lane << 2u);
-            uint2 su2 = *reinterpret_cast<const uint2*>(su_p + col);
+            uint2 su2 = pf_load_su4<COMPACT>(moe_blobs, sc_p, su_p, is_up, col);
             const __half2* su = reinterpret_cast<const __half2*>(&su2);
             float s0 = __half2float(su[0].x), s1 = __half2float(su[0].y);
             float s2 = __half2float(su[1].x), s3 = __half2float(su[1].y);
@@ -1097,7 +1183,7 @@ void moe_v7_fc1_4xc_shx_bm40_kernel(
         uint32_t r2    = (lane & 3u) << 1u;
         auto emit_c = [&](uint32_t c_idx, float a[5][4]) {
             float gs[4], us[4], ds[4];
-            pf_load_fc1_scales(sc_p, c_idx, lane, gs, us, ds);
+            pf_load_fc1_scales<COMPACT>(sc_p, c_idx, lane, gs, us, ds);
             float* dst = is_up ? sm.e.ou : sm.e.og;
 #pragma unroll
             for (uint32_t q = 0u; q < 5u; q++) {
@@ -1146,6 +1232,7 @@ void moe_v7_fc1_4xc_shx_bm40_kernel(
 }
 
 // Stage 2C: Wave-3 512-Thread 2xC BM=80 Shared-X Fused FC1 (0 B spills, 127 regs; fallback for unverified input signs)
+template <bool COMPACT>
 __global__ __launch_bounds__(512, 1)
 void moe_v7_fc1_2xc_shx_bm80_kernel(
     const __nv_bfloat16* __restrict__ x_latent,
@@ -1188,7 +1275,7 @@ void moe_v7_fc1_2xc_shx_bm80_kernel(
         if (tid < nr) sm.toks[tid] = sorted_tok[td.start_off + tid];
         __syncthreads();
 
-        const uint8_t* blob    = moe_blobs + uint64_t(eid) * KIMI_EXPERT_STRIDE_BYTES;
+        const uint8_t* blob    = moe_blobs + uint64_t(eid) * kimi::MoeBlobLayout<COMPACT>::STRIDE;
         const __half*  sc_p    = reinterpret_cast<const __half*>(blob + OFF_SCALES_F16);
         const uint8_t* wc_base = blob + (is_up ? OFF_UP_CODES : OFF_GATE_CODES);
         const __half*  su_p    = sc_p + (is_up ? SC_UP_SU : SC_GATE_SU);
@@ -1229,7 +1316,7 @@ void moe_v7_fc1_2xc_shx_bm80_kernel(
                 if (kb + 1u < 28u) cp_x((kb + 1u) & 1u, kb + 1u);
 
                 uint32_t col = (kb << 7u) + (lane << 2u);
-                uint2 su2 = *reinterpret_cast<const uint2*>(su_p + col);
+                uint2 su2 = pf_load_su4<COMPACT>(moe_blobs, sc_p, su_p, is_up, col);
                 const __half2* su = reinterpret_cast<const __half2*>(&su2);
                 float s0 = __half2float(su[0].x), s1 = __half2float(su[0].y);
                 float s2 = __half2float(su[1].x), s3 = __half2float(su[1].y);
@@ -1268,7 +1355,7 @@ void moe_v7_fc1_2xc_shx_bm80_kernel(
             uint32_t r2    = (lane & 3u) << 1u;
             auto emit_c = [&](uint32_t c_idx, float a[10][4]) {
                 float gs[4], us[4], ds[4];
-                pf_load_fc1_scales(sc_p, c_idx, lane, gs, us, ds);
+                pf_load_fc1_scales<COMPACT>(sc_p, c_idx, lane, gs, us, ds);
                 const float* ff0[4] = {a[0], a[1], a[2], a[3]};
                 pf_fc1_flush_sub<4u>(sm.e.og, sm.e.ou, sm.e.ep, down_pre_btab, sub_stride_u32, td.sub_off,
                                      c_idx, nr, 0u, min(4u, ati), ff0, gs, us, ds, tid, is_up, j, lane, col_o, r2);
@@ -1356,6 +1443,7 @@ __device__ __forceinline__ void pf_fc1_flush_sub_132_5(
 // Stage 2D: 512-Thread 2xC BM=80 Pre-WHT ldmatrix FC1 (53,584 B SMEM, <=124 regs, 0 B spills!)
 // Reads pre-WHT'd FP16 activations via cp.async16 into ONE XOR-swizzled sm.k.b[2][80][128] shared by Gate & Up,
 // loads B-fragments directly with ldmatrix.x4/x2.b16, and applies per-kb scalar alpha = gate_su/up_su[kb*128+0] via __hmul2.
+template <bool COMPACT>
 __global__ __launch_bounds__(512, 1)
 void moe_v7_fc1_2xc_prewht_bm80_kernel(
     const __half* __restrict__ x_wht_f16,
@@ -1398,7 +1486,7 @@ void moe_v7_fc1_2xc_prewht_bm80_kernel(
         if (tid < nr) sm.toks[tid] = sorted_tok[td.start_off + tid];
         __syncthreads();
 
-        const uint8_t* blob    = moe_blobs + uint64_t(eid) * KIMI_EXPERT_STRIDE_BYTES;
+        const uint8_t* blob    = moe_blobs + uint64_t(eid) * kimi::MoeBlobLayout<COMPACT>::STRIDE;
         const __half*  sc_p    = reinterpret_cast<const __half*>(blob + OFF_SCALES_F16);
         const uint8_t* wc_base = blob + (is_up ? OFF_UP_CODES : OFF_GATE_CODES);
         const __half*  su_p    = sc_p + (is_up ? SC_UP_SU : SC_GATE_SU);
@@ -1451,7 +1539,7 @@ void moe_v7_fc1_2xc_prewht_bm80_kernel(
                 const uint32_t cur = kb & 1u, nxt = cur ^ 1u;
                 if (kb + 1u < 28u) cp_b(nxt, kb + 1u);
 
-                const uint16_t a_bits   = *reinterpret_cast<const uint16_t*>(su_p + (kb << 7u));
+                const uint16_t a_bits   = pf_load_su_b0<COMPACT>(sc_p, su_p, is_up, kb);
                 const uint32_t alpha_h2 = (uint32_t(a_bits) << 16u) | uint32_t(a_bits);
 
                 if (l_in < 192u) rw = ld_wc(wc1 + uint64_t(kb) * 3072u + uint64_t(l_in) * 16u);
@@ -1475,7 +1563,7 @@ void moe_v7_fc1_2xc_prewht_bm80_kernel(
             const uint32_t r2    = (lane & 3u) << 1u;
             auto emit_c = [&](uint32_t c_idx, float a[10][4]) {
                 float gs[4], us[4], ds[4];
-                pf_load_fc1_scales(sc_p, c_idx, lane, gs, us, ds);
+                pf_load_fc1_scales<COMPACT>(sc_p, c_idx, lane, gs, us, ds);
                 const float* ff0[5] = {a[0], a[1], a[2], a[3], a[4]};
                 pf_fc1_flush_sub_132_5(sm.e.og, sm.e.ou, sm.e.ep, down_pre_btab, sub_stride_u32, td.sub_off,
                                        c_idx, nr, 0u, min(5u, ati), ff0, gs, us, ds, tid, is_up, j, lane, col_o, r2);
@@ -1516,6 +1604,118 @@ struct alignas(16) MoeDownPostWht512Smem {
 static_assert(sizeof(MoeDownPostWht512Smem) == 94864u,  "MoeDownPostWht512Smem must be 94,864 B");
 static_assert(sizeof(MoeDownPostWht512Smem) <= 101376u, "MoeDownPostWht512Smem must fit <= 101,376 B SM121a opt-in SMEM");
 
+// ati <= 10 sweep of moe_v7_down_bm128_fused_smem_btab_kernel: all 4 kb of down_pre_btab stay SMEM-resident for
+// the whole ob_r = 0..ob_cnt-1 sweep (2 output blocks per kb step, then the odd tail block).
+template <class SmemT, class EmitF>
+__device__ __forceinline__ void pf_down_bm128_le10_sweep(
+    SmemT& sm, const uint32_t* xbase, uint32_t sub_stride_u32, uint32_t nv4, const uint8_t* blob,
+    uint32_t ob0, uint32_t ob_cnt, uint32_t ati, uint32_t tid, uint32_t j, uint32_t lane,
+    const kimi::WordMap& wm, uint64_t pol, EmitF& emit_all_le10)
+{
+    // Load ALL 4 kb of down_pre_btab into SMEM ONCE for the entire ob_r = 0..ob_cnt-1 sweep!
+    for (uint32_t kb = 0u; kb < 4u; kb++) {
+        const uint32_t* src = xbase + uint64_t(kb) * sub_stride_u32;
+        uint32_t* dst = sm.btab + kb * 5120u;
+        for (uint32_t i = tid; i < nv4; i += 256u) {
+            kimi::cp_async16(dst + (i << 2u), src + (i << 2u));
+        }
+    }
+    kimi::cp_async_commit();
+    uint4 rw0{};
+    if (tid < 192u) {
+        const uint8_t* w0 = blob + OFF_DOWN_CODES + uint64_t(ob0) * 4u * 3072u;
+        rw0 = kimi::ld_evict_v4(w0 + uint64_t(tid) * 16u, pol);
+    }
+    kimi::cp_async_wait<0>();
+    if (tid < 192u) reinterpret_cast<uint4*>(sm.u.wt[0])[tid] = rw0;
+    __syncthreads();
+
+    uint32_t ob_r = 0u;
+    for (; ob_r + 1u < ob_cnt; ob_r += 2u) {
+        const uint32_t ob    = ob0 + ob_r;
+        const uint8_t* wbase = blob + OFF_DOWN_CODES + uint64_t(ob) * 4u * 3072u;
+
+        float acc0_lo[8][4], acc0_hi[2][4];
+        float acc1_lo[8][4], acc1_hi[2][4];
+#pragma unroll
+        for (uint32_t ti = 0u; ti < 8u; ti++) {
+            acc0_lo[ti][0] = acc0_lo[ti][1] = acc0_lo[ti][2] = acc0_lo[ti][3] = 0.0f;
+            acc1_lo[ti][0] = acc1_lo[ti][1] = acc1_lo[ti][2] = acc1_lo[ti][3] = 0.0f;
+        }
+#pragma unroll
+        for (uint32_t ti = 0u; ti < 2u; ti++) {
+            acc0_hi[ti][0] = acc0_hi[ti][1] = acc0_hi[ti][2] = acc0_hi[ti][3] = 0.0f;
+            acc1_hi[ti][0] = acc1_hi[ti][1] = acc1_hi[ti][2] = acc1_hi[ti][3] = 0.0f;
+        }
+
+        uint4 rw{};
+        for (uint32_t kb = 0u; kb < 4u; kb++) {
+            if (tid < 192u) {
+                rw = kimi::ld_evict_v4(wbase + uint64_t(4u + kb) * 3072u + uint64_t(tid) * 16u, pol);
+            }
+            pf_mma_k1p5_le10_dispatch(ati, sm.u.wt[0], sm.btab + kb * 5120u, j, lane, wm, acc0_lo, acc0_hi);
+            if (tid < 192u) reinterpret_cast<uint4*>(sm.u.wt[1])[tid] = rw;
+            __syncthreads();
+
+            if (kb + 1u < 4u) {
+                if (tid < 192u) {
+                    rw = kimi::ld_evict_v4(wbase + uint64_t(kb + 1u) * 3072u + uint64_t(tid) * 16u, pol);
+                }
+            } else {
+                if (ob_r + 2u < ob_cnt && tid < 192u) {
+                    rw = kimi::ld_evict_v4(wbase + 8u * 3072u + uint64_t(tid) * 16u, pol);
+                }
+            }
+            pf_mma_k1p5_le10_dispatch(ati, sm.u.wt[1], sm.btab + kb * 5120u, j, lane, wm, acc1_lo, acc1_hi);
+            if (kb + 1u < 4u) {
+                if (tid < 192u) reinterpret_cast<uint4*>(sm.u.wt[0])[tid] = rw;
+                __syncthreads();
+            }
+        }
+        __syncthreads();
+        emit_all_le10(ob, acc0_lo, acc0_hi);
+        emit_all_le10(ob + 1u, acc1_lo, acc1_hi);
+        if (ob_r + 2u < ob_cnt) {
+            if (tid < 192u) reinterpret_cast<uint4*>(sm.u.wt[0])[tid] = rw;
+            __syncthreads();
+        }
+    }
+
+    for (; ob_r < ob_cnt; ob_r++) {
+        const uint32_t ob    = ob0 + ob_r;
+        const uint8_t* wbase = blob + OFF_DOWN_CODES + uint64_t(ob) * 4u * 3072u;
+
+        float acc_lo[8][4], acc_hi[2][4];
+#pragma unroll
+        for (uint32_t ti = 0u; ti < 8u; ti++) {
+            acc_lo[ti][0] = acc_lo[ti][1] = acc_lo[ti][2] = acc_lo[ti][3] = 0.0f;
+        }
+#pragma unroll
+        for (uint32_t ti = 0u; ti < 2u; ti++) {
+            acc_hi[ti][0] = acc_hi[ti][1] = acc_hi[ti][2] = acc_hi[ti][3] = 0.0f;
+        }
+
+        uint4 rw{};
+        for (uint32_t kb = 0u; kb < 4u; kb++) {
+            const uint32_t cur = kb & 1u, nxt = cur ^ 1u;
+            if ((kb + 1u < 4u || ob_r + 1u < ob_cnt) && tid < 192u) {
+                rw = kimi::ld_evict_v4(wbase + uint64_t(kb + 1u) * 3072u + uint64_t(tid) * 16u, pol);
+            }
+            pf_mma_k1p5_le10_dispatch(ati, sm.u.wt[cur], sm.btab + kb * 5120u, j, lane, wm, acc_lo, acc_hi);
+            if (kb + 1u < 4u) {
+                if (tid < 192u) reinterpret_cast<uint4*>(sm.u.wt[nxt])[tid] = rw;
+                __syncthreads();
+            }
+        }
+        __syncthreads();
+        emit_all_le10(ob, acc_lo, acc_hi);
+        if (ob_r + 1u < ob_cnt) {
+            if (tid < 192u) reinterpret_cast<uint4*>(sm.u.wt[0])[tid] = rw;
+            __syncthreads();
+        }
+    }
+}
+
 // Stage 3C: 1-CTA/SM Opt-In SMEM-Resident btab Down
 // Loads ALL 4 kb of down_pre_btab ONCE per tile for ati <= 10 (eliminating all L2/DRAM btab re-reads across ob_r!),
 // and full 2x8192 double-buffered btab for ati > 10.
@@ -1524,7 +1724,7 @@ static_assert(sizeof(MoeDownPostWht512Smem) <= 101376u, "MoeDownPostWht512Smem m
 // ENABLE_2XOB=true: fuses 2 output blocks (ob, ob+1) per kb step inside
 // the same SMEM budget (<= 99,856 B) and <= 255 regs/thread (0 B spills), halving ati > 10 down_pre_btab loads while
 // keeping ob_step=4 L2 atomic footprint tiny!
-template <int SCATTER_MODE, bool PREFETCH_OPT, bool ENABLE_2XOB>
+template <int SCATTER_MODE, bool PREFETCH_OPT, bool ENABLE_2XOB, bool COMPACT>
 __global__ __launch_bounds__(256, 1)
 void moe_v7_down_bm128_fused_smem_btab_kernel(
     const uint32_t* __restrict__ down_pre_btab,
@@ -1580,7 +1780,7 @@ void moe_v7_down_bm128_fused_smem_btab_kernel(
             sm.toks[tid]  = sorted_tok[td.start_off + tid];
         }
 
-        const uint8_t*  blob  = moe_blobs + uint64_t(td.expert_id) * KIMI_EXPERT_STRIDE_BYTES;
+        const uint8_t*  blob  = moe_blobs + uint64_t(td.expert_id) * kimi::MoeBlobLayout<COMPACT>::STRIDE;
         const uint32_t* xbase = down_pre_btab + uint64_t(td.sub_off) * 512u;
 
         auto emit_chunk = [&](uint32_t ti_base, uint32_t n_sub, const float* const ff[OUT_SUBS],
@@ -1612,8 +1812,7 @@ void moe_v7_down_bm128_fused_smem_btab_kernel(
         auto emit_all_le10 = [&](uint32_t ob, const float acc_lo[8][4], const float acc_hi[2][4]) {
             const uint32_t gbase    = (ob << 7u) + (lane << 2u);
             const uint32_t col_base = gbase;
-            uint2 dsv2 = *reinterpret_cast<const uint2*>(
-                reinterpret_cast<const __half*>(blob + OFF_SCALES_F16) + SC_DOWN_SV + gbase);
+            uint2 dsv2 = pf_load_down_sv4<COMPACT>(moe_blobs, blob, gbase);
             const __half2* dsv = reinterpret_cast<const __half2*>(&dsv2);
             float sc[4] = {__half2float(dsv[0].x), __half2float(dsv[0].y),
                            __half2float(dsv[1].x), __half2float(dsv[1].y)};
@@ -1633,8 +1832,7 @@ void moe_v7_down_bm128_fused_smem_btab_kernel(
         auto emit_all = [&](uint32_t ob, const float acc_lo[8][4], const float acc_hi[8][4]) {
             const uint32_t gbase    = (ob << 7u) + (lane << 2u);
             const uint32_t col_base = gbase;
-            uint2 dsv2 = *reinterpret_cast<const uint2*>(
-                reinterpret_cast<const __half*>(blob + OFF_SCALES_F16) + SC_DOWN_SV + gbase);
+            uint2 dsv2 = pf_load_down_sv4<COMPACT>(moe_blobs, blob, gbase);
             const __half2* dsv = reinterpret_cast<const __half2*>(&dsv2);
             float sc[4] = {__half2float(dsv[0].x), __half2float(dsv[0].y),
                            __half2float(dsv[1].x), __half2float(dsv[1].y)};
@@ -1656,108 +1854,8 @@ void moe_v7_down_bm128_fused_smem_btab_kernel(
         };
 
         if (ati <= 10u) {
-            // Load ALL 4 kb of down_pre_btab into SMEM ONCE for the entire ob_r = 0..ob_cnt-1 sweep!
-            for (uint32_t kb = 0u; kb < 4u; kb++) {
-                const uint32_t* src = xbase + uint64_t(kb) * sub_stride_u32;
-                uint32_t* dst = sm.btab + kb * 5120u;
-                for (uint32_t i = tid; i < nv4; i += 256u) {
-                    kimi::cp_async16(dst + (i << 2u), src + (i << 2u));
-                }
-            }
-            kimi::cp_async_commit();
-            uint4 rw0{};
-            if (tid < 192u) {
-                const uint8_t* w0 = blob + OFF_DOWN_CODES + uint64_t(ob0) * 4u * 3072u;
-                rw0 = kimi::ld_evict_v4(w0 + uint64_t(tid) * 16u, pol);
-            }
-            kimi::cp_async_wait<0>();
-            if (tid < 192u) reinterpret_cast<uint4*>(sm.u.wt[0])[tid] = rw0;
-            __syncthreads();
-
-            uint32_t ob_r = 0u;
-            for (; ob_r + 1u < ob_cnt; ob_r += 2u) {
-                const uint32_t ob    = ob0 + ob_r;
-                const uint8_t* wbase = blob + OFF_DOWN_CODES + uint64_t(ob) * 4u * 3072u;
-
-                float acc0_lo[8][4], acc0_hi[2][4];
-                float acc1_lo[8][4], acc1_hi[2][4];
-#pragma unroll
-                for (uint32_t ti = 0u; ti < 8u; ti++) {
-                    acc0_lo[ti][0] = acc0_lo[ti][1] = acc0_lo[ti][2] = acc0_lo[ti][3] = 0.0f;
-                    acc1_lo[ti][0] = acc1_lo[ti][1] = acc1_lo[ti][2] = acc1_lo[ti][3] = 0.0f;
-                }
-#pragma unroll
-                for (uint32_t ti = 0u; ti < 2u; ti++) {
-                    acc0_hi[ti][0] = acc0_hi[ti][1] = acc0_hi[ti][2] = acc0_hi[ti][3] = 0.0f;
-                    acc1_hi[ti][0] = acc1_hi[ti][1] = acc1_hi[ti][2] = acc1_hi[ti][3] = 0.0f;
-                }
-
-                uint4 rw{};
-                for (uint32_t kb = 0u; kb < 4u; kb++) {
-                    if (tid < 192u) {
-                        rw = kimi::ld_evict_v4(wbase + uint64_t(4u + kb) * 3072u + uint64_t(tid) * 16u, pol);
-                    }
-                    pf_mma_k1p5_le10_dispatch(ati, sm.u.wt[0], sm.btab + kb * 5120u, j, lane, wm, acc0_lo, acc0_hi);
-                    if (tid < 192u) reinterpret_cast<uint4*>(sm.u.wt[1])[tid] = rw;
-                    __syncthreads();
-
-                    if (kb + 1u < 4u) {
-                        if (tid < 192u) {
-                            rw = kimi::ld_evict_v4(wbase + uint64_t(kb + 1u) * 3072u + uint64_t(tid) * 16u, pol);
-                        }
-                    } else {
-                        if (ob_r + 2u < ob_cnt && tid < 192u) {
-                            rw = kimi::ld_evict_v4(wbase + 8u * 3072u + uint64_t(tid) * 16u, pol);
-                        }
-                    }
-                    pf_mma_k1p5_le10_dispatch(ati, sm.u.wt[1], sm.btab + kb * 5120u, j, lane, wm, acc1_lo, acc1_hi);
-                    if (kb + 1u < 4u) {
-                        if (tid < 192u) reinterpret_cast<uint4*>(sm.u.wt[0])[tid] = rw;
-                        __syncthreads();
-                    }
-                }
-                __syncthreads();
-                emit_all_le10(ob, acc0_lo, acc0_hi);
-                emit_all_le10(ob + 1u, acc1_lo, acc1_hi);
-                if (ob_r + 2u < ob_cnt) {
-                    if (tid < 192u) reinterpret_cast<uint4*>(sm.u.wt[0])[tid] = rw;
-                    __syncthreads();
-                }
-            }
-
-            for (; ob_r < ob_cnt; ob_r++) {
-                const uint32_t ob    = ob0 + ob_r;
-                const uint8_t* wbase = blob + OFF_DOWN_CODES + uint64_t(ob) * 4u * 3072u;
-
-                float acc_lo[8][4], acc_hi[2][4];
-#pragma unroll
-                for (uint32_t ti = 0u; ti < 8u; ti++) {
-                    acc_lo[ti][0] = acc_lo[ti][1] = acc_lo[ti][2] = acc_lo[ti][3] = 0.0f;
-                }
-#pragma unroll
-                for (uint32_t ti = 0u; ti < 2u; ti++) {
-                    acc_hi[ti][0] = acc_hi[ti][1] = acc_hi[ti][2] = acc_hi[ti][3] = 0.0f;
-                }
-
-                uint4 rw{};
-                for (uint32_t kb = 0u; kb < 4u; kb++) {
-                    const uint32_t cur = kb & 1u, nxt = cur ^ 1u;
-                    if ((kb + 1u < 4u || ob_r + 1u < ob_cnt) && tid < 192u) {
-                        rw = kimi::ld_evict_v4(wbase + uint64_t(kb + 1u) * 3072u + uint64_t(tid) * 16u, pol);
-                    }
-                    pf_mma_k1p5_le10_dispatch(ati, sm.u.wt[cur], sm.btab + kb * 5120u, j, lane, wm, acc_lo, acc_hi);
-                    if (kb + 1u < 4u) {
-                        if (tid < 192u) reinterpret_cast<uint4*>(sm.u.wt[nxt])[tid] = rw;
-                        __syncthreads();
-                    }
-                }
-                __syncthreads();
-                emit_all_le10(ob, acc_lo, acc_hi);
-                if (ob_r + 1u < ob_cnt) {
-                    if (tid < 192u) reinterpret_cast<uint4*>(sm.u.wt[0])[tid] = rw;
-                    __syncthreads();
-                }
-            }
+            pf_down_bm128_le10_sweep(sm, xbase, sub_stride_u32, nv4, blob, ob0, ob_cnt, ati, tid, j, lane, wm, pol,
+                                     emit_all_le10);
         } else {
             // ati > 10: full 2x8192 double-buffered btab inside the 80 KiB sm.btab buffer
             auto cp_st = [&](uint32_t st, uint32_t kb) {
@@ -1885,6 +1983,7 @@ void moe_v7_down_bm128_fused_smem_btab_kernel(
 // Warps 0..7 compute `ob`, Warps 8..15 compute `ob+1` in parallel sharing 100% SMEM-resident `sm.btab` (94,864 B <= 101,376 B).
 // Each warp holds ONLY 1 ob (`acc_lo[8][4] + acc_hi[2][4]` = 40 acc regs -> ~75 regs/thread, 0 B spills, 16 warps/SM!).
 // Directly scatters Q14.17 `red_add_s32` from registers (ZERO WHT128, ZERO sm.u.out transpose, ZERO epilogue sync!).
+template <bool COMPACT>
 __global__ __launch_bounds__(512, 1)
 void moe_v7_down_bm80_2ob_512_kernel(
     const uint32_t* __restrict__ down_pre_btab,
@@ -1941,7 +2040,7 @@ void moe_v7_down_bm80_2ob_512_kernel(
             sm.toks[tid]  = sorted_tok[td.start_off + tid];
         }
 
-        const uint8_t*  blob  = moe_blobs + uint64_t(td.expert_id) * KIMI_EXPERT_STRIDE_BYTES;
+        const uint8_t*  blob  = moe_blobs + uint64_t(td.expert_id) * kimi::MoeBlobLayout<COMPACT>::STRIDE;
         const __half*   dsv_p = reinterpret_cast<const __half*>(blob + OFF_SCALES_F16) + SC_DOWN_SV;
         const uint32_t* xbase = down_pre_btab + uint64_t(td.sub_off) * 512u;
 
@@ -1999,7 +2098,7 @@ void moe_v7_down_bm80_2ob_512_kernel(
                 }
             }
 
-            const float d_sv0_mul1 = __half2float(dsv_p[ob << 7u]) * kimi::MUL1_SCALE;
+            const float d_sv0_mul1 = __half2float(pf_load_down_sv_b0<COMPACT>(blob, dsv_p, ob)) * kimi::MUL1_SCALE;
             const uint32_t gcol0   = (ob << 7u) + col0;
             const uint32_t gcol1   = (ob << 7u) + col1;
 
@@ -2196,9 +2295,15 @@ bool launch_moe_v7_verify_signs(
     MoeV7SignMeta* d_out_meta,
     bool check_in,
     bool check_out,
-    cudaStream_t stream)
+    cudaStream_t stream,
+    kimi::MoeLayout layout)
 {
     if (!moe_blobs || !d_out_meta) return false;
+    if (layout == kimi::MoeLayout::Compact) {
+        moe_v7_compact_sign_meta_kernel<<<1, 256, 0, stream>>>(
+            moe_blobs, d_out_meta, check_in ? 1u : 0u, check_out ? 1u : 0u);
+        return cudaGetLastError() == cudaSuccess;
+    }
     moe_v7_init_sign_meta_kernel<<<1, 128, 0, stream>>>(
         d_out_meta, check_in ? 1u : 0u, check_out ? 1u : 0u);
     if (check_in || check_out) {
@@ -2215,7 +2320,8 @@ uint32_t moe_prefill_v7_query_down_ob_step(uint32_t M, int* out_scatter_mode, in
     return select_moe_down_ob_step(M, postwht_override != 0);
 }
 
-bool launch_moe_prefill_v7(
+template <bool COMPACT>
+static bool moe_prefill_v7_run(
     const __nv_bfloat16* x_latent,
     const uint32_t* topk_ids,
     const float* topk_gates,
@@ -2231,6 +2337,7 @@ bool launch_moe_prefill_v7(
     int postwht_override,
     const MoeV7SignMeta* cached_sign_meta)
 {
+    constexpr kimi::MoeLayout kLayout = COMPACT ? kimi::MoeLayout::Compact : kimi::MoeLayout::Full;
     if (M == 0u || M > MOE_V7_MAX_M || !x_latent || !topk_ids || !topk_gates || !moe_blobs || !out_accum ||
         !sc.sorted_tok || !sc.sorted_gate || !sc.pair_loc ||
         !sc.tiles || !sc.tiles_fc1 || !sc.sbs || !sc.d_num_tiles || !sc.d_work_ctrs || !sc.down_pre_btab) {
@@ -2298,7 +2405,8 @@ bool launch_moe_prefill_v7(
                 return false;
             }
         } else {
-            if (!launch_moe_v7_verify_signs(moe_blobs, sign_meta, use_prewht_fc1, use_postwht_4pass, stream)) {
+            if (!launch_moe_v7_verify_signs(moe_blobs, sign_meta, use_prewht_fc1, use_postwht_4pass, stream,
+                                            kLayout)) {
                 return false;
             }
         }
@@ -2308,28 +2416,28 @@ bool launch_moe_prefill_v7(
     if (use_prewht_fc1) {
         constexpr size_t smem_pre = sizeof(MoeFc1PreWhtBm80Smem);
         constexpr size_t smem_fb  = sizeof(MoeFc1Bm80Smem);
-        if (!ensure_moe_smem_optin(reinterpret_cast<const void*>(moe_v7_fc1_2xc_prewht_bm80_kernel), smem_pre) ||
-            !ensure_moe_smem_optin(reinterpret_cast<const void*>(moe_v7_fc1_2xc_shx_bm80_kernel), smem_fb)) {
+        if (!ensure_moe_smem_optin(reinterpret_cast<const void*>(moe_v7_fc1_2xc_prewht_bm80_kernel<COMPACT>), smem_pre) ||
+            !ensure_moe_smem_optin(reinterpret_cast<const void*>(moe_v7_fc1_2xc_shx_bm80_kernel<COMPACT>), smem_fb)) {
             return false;
         }
         __half* x_wht_f16 = reinterpret_cast<__half*>(out_accum);
         const uint32_t pre_blocks = (M * 28u + 7u) >> 3u;
         moe_v7_pre_wht128_kernel<<<pre_blocks, 256, 0, stream>>>(x_latent, sign_meta, x_wht_f16, M);
-        moe_v7_fc1_2xc_prewht_bm80_kernel<<<fc1_blocks, 512, smem_pre, stream>>>(
+        moe_v7_fc1_2xc_prewht_bm80_kernel<COMPACT><<<fc1_blocks, 512, smem_pre, stream>>>(
             x_wht_f16, sign_meta, moe_blobs, sc.sorted_tok, sc.tiles_fc1, sc.d_num_tiles,
             sc.d_work_ctrs, sc.down_pre_btab, MOE_V7_SUB_STRIDE_U32);
         // Zero-host-sync fail-closed fallback (exits on instruction 1 when sign_in_ok != 0):
-        moe_v7_fc1_2xc_shx_bm80_kernel<<<fc1_blocks, 512, smem_fb, stream>>>(
+        moe_v7_fc1_2xc_shx_bm80_kernel<COMPACT><<<fc1_blocks, 512, smem_fb, stream>>>(
             x_latent, moe_blobs, sc.sorted_tok, sc.tiles_fc1, sc.d_num_tiles,
             sc.d_work_ctrs, sc.down_pre_btab, MOE_V7_SUB_STRIDE_U32, &sign_meta->sign_in_ok);
     } else if (fc1_bm == 40u) {
         constexpr size_t smem_b = sizeof(MoeFc1Bm40Smem);
-        if (!ensure_moe_smem_optin(reinterpret_cast<const void*>(moe_v7_fc1_4xc_shx_bm40_kernel), smem_b)) return false;
-        moe_v7_fc1_4xc_shx_bm40_kernel<<<fc1_blocks, 512, smem_b, stream>>>(
+        if (!ensure_moe_smem_optin(reinterpret_cast<const void*>(moe_v7_fc1_4xc_shx_bm40_kernel<COMPACT>), smem_b)) return false;
+        moe_v7_fc1_4xc_shx_bm40_kernel<COMPACT><<<fc1_blocks, 512, smem_b, stream>>>(
             x_latent, moe_blobs, sc.sorted_tok, sc.tiles_fc1, sc.d_num_tiles,
             sc.d_work_ctrs, sc.down_pre_btab, MOE_V7_SUB_STRIDE_U32);
     } else {
-        moe_v7_fc1_4xc_bm32_kernel<<<fc1_blocks, 512, 0, stream>>>(
+        moe_v7_fc1_4xc_bm32_kernel<COMPACT><<<fc1_blocks, 512, 0, stream>>>(
             x_latent, moe_blobs, sc.sorted_tok, sc.tiles_fc1, sc.d_num_tiles,
             sc.d_work_ctrs, sc.down_pre_btab, MOE_V7_SUB_STRIDE_U32);
     }
@@ -2337,13 +2445,13 @@ bool launch_moe_prefill_v7(
     const uint32_t dn_blocks_1cta = (M < 64u) ? 24u : 48u;
 
     if (use_postwht_4pass) {
-        if (!ensure_moe_smem_optin(reinterpret_cast<const void*>(moe_v7_down_bm80_2ob_512_kernel),
+        if (!ensure_moe_smem_optin(reinterpret_cast<const void*>(moe_v7_down_bm80_2ob_512_kernel<COMPACT>),
                                    sizeof(MoeDownPostWht512Smem))) {
             return false;
         }
     }
     constexpr size_t smem_b = sizeof(MoeDownSmemBtab4);
-    if (!ensure_moe_smem_optin(reinterpret_cast<const void*>(moe_v7_down_bm128_fused_smem_btab_kernel<3, true, true>), smem_b)) return false;
+    if (!ensure_moe_smem_optin(reinterpret_cast<const void*>(moe_v7_down_bm128_fused_smem_btab_kernel<3, true, true, COMPACT>), smem_b)) return false;
 
     // Every pass writes only its own [ob0, ob0 + ob_cnt) blocks, so zeroing each slice right before its Down
     // pass is exact and keeps the slice L2-resident; zero_whole_accum keeps the single memset as an A/B reference.
@@ -2372,7 +2480,7 @@ bool launch_moe_prefill_v7(
         }
         if (use_postwht_4pass) {
             constexpr size_t smem_pw = sizeof(MoeDownPostWht512Smem);
-            moe_v7_down_bm80_2ob_512_kernel<<<dn_blocks_1cta, 512, smem_pw, stream>>>(
+            moe_v7_down_bm80_2ob_512_kernel<COMPACT><<<dn_blocks_1cta, 512, smem_pw, stream>>>(
                 sc.down_pre_btab, MOE_V7_SUB_STRIDE_U32, moe_blobs, sign_meta,
                 sc.sorted_tok, sc.sorted_gate, tiles_down, sc.d_num_tiles,
                 ob0, ob_cnt, out_accum, wctr);
@@ -2381,7 +2489,7 @@ bool launch_moe_prefill_v7(
                 out_accum, sign_meta, M, ob0, ob_cnt, fused_pack ? 1u : 0u);
         }
 
-        moe_v7_down_bm128_fused_smem_btab_kernel<3, true, true><<<dn_blocks_1cta, 256, smem_b, stream>>>(
+        moe_v7_down_bm128_fused_smem_btab_kernel<3, true, true, COMPACT><<<dn_blocks_1cta, 256, smem_b, stream>>>(
             sc.down_pre_btab, MOE_V7_SUB_STRIDE_U32, moe_blobs, sc.sorted_tok, sc.sorted_gate,
             tiles_down, sc.d_num_tiles, ob0, ob_cnt, out_accum, wctr_fb, fb_guard);
 
@@ -2398,6 +2506,33 @@ bool launch_moe_prefill_v7(
     }
 
     return cudaGetLastError() == cudaSuccess;
+}
+
+bool launch_moe_prefill_v7(
+    const __nv_bfloat16* x_latent,
+    const uint32_t* topk_ids,
+    const float* topk_gates,
+    const uint8_t* moe_blobs,
+    float* out_accum,
+    uint32_t M,
+    MoeV7Scratch& sc,
+    cudaStream_t stream,
+    float* ext_tile_out,
+    uint32_t ext_tile_out_cap_rows,
+    const MoeDownPassCallbacks* pass_cb,
+    int prewht_override,
+    int postwht_override,
+    const MoeV7SignMeta* cached_sign_meta,
+    kimi::MoeLayout layout)
+{
+    if (layout == kimi::MoeLayout::Compact) {
+        return moe_prefill_v7_run<true>(x_latent, topk_ids, topk_gates, moe_blobs, out_accum, M, sc, stream,
+                                        ext_tile_out, ext_tile_out_cap_rows, pass_cb, prewht_override,
+                                        postwht_override, cached_sign_meta);
+    }
+    return moe_prefill_v7_run<false>(x_latent, topk_ids, topk_gates, moe_blobs, out_accum, M, sc, stream,
+                                     ext_tile_out, ext_tile_out_cap_rows, pass_cb, prewht_override,
+                                     postwht_override, cached_sign_meta);
 }
 
 }  // namespace kimi_v7

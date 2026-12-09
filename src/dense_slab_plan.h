@@ -53,8 +53,9 @@ void for_each_layer_ptr(Layer& L, F&& f) {
     f(L.routed_norm); f(L.moe_tp6_buf.ptr); f(L.shared_k2_buf.ptr);
     f(L.shared_gate_k2); f(L.shared_up_k2); f(L.shared_down_k2); f(L.shared_scales); f(L.dense_buf.ptr);
 }
-// 61 direct pointers + 3 HostNumaBuf (40 B) + 8 x u32 + 3 x size_t + the 8-byte header on LP64 targets.
-static_assert(sizeof(void*) != 8u || sizeof(LoadedLayer) == 672u,
+// 61 direct pointers + 3 HostNumaBuf (40 B) + 8 x u32 + 3 x size_t + the 8-byte header on LP64 targets, plus the
+// MoeLayout moe_layout tag (u32, padded to 8 B; not a pointer).
+static_assert(sizeof(void*) != 8u || sizeof(LoadedLayer) == 680u,
               "LoadedLayer changed: add any new pointer member to for_each_layer_ptr, then update the size");
 
 template <class P>

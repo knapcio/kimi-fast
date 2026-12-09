@@ -10,6 +10,7 @@
 #include <unordered_map>
 #include <vector>
 #include "kimi_fast.h"
+#include "kimi_moe_compact_scales.h"
 
 namespace kimi {
 
@@ -113,8 +114,11 @@ struct LoadedLayer {
     uint8_t*       w_up_proj     = nullptr;  uint8_t* s_up_proj   = nullptr; // [up_count, 3584]
     __nv_bfloat16* routed_norm   = nullptr;  // [3584]
 
-    // Contiguous TP6 MoE k1p5 blob: [896 * 1,056,768 B] = 946.9 MB/layer
+    // Contiguous TP6 MoE k1p5 blob: [896 * 1,056,768 B] = 946.9 MB/layer (MoeLayout::Full), or the lossless
+    // CompactExpertScales layout [896 * 1,035,520 B + 4 KiB sign tail] = 927.8 MB/layer (MoeLayout::Compact).
+    // Every MoE launcher takes moe_layout; both layouts give bit-identical results.
     HostNumaBuf moe_tp6_buf;
+    MoeLayout   moe_layout = MoeLayout::Full;
 
     // Shared trellis_k2 MLP (TP6: 1024 cols): 3 * 1,835,008 B + F16 scales
     HostNumaBuf shared_k2_buf;

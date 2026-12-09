@@ -16,7 +16,8 @@ struct PackV6OwnedHandle;
 // Fails closed (returns false, leaves out_handle == nullptr) if:
 //   - file does not exist
 //   - rank/world/layers mismatch
-//   - compact_scales or ec_mxfp8 flags are set (v5 requires --full-scales raw L1 MXFP8)
+//   - the legacy v0 compact_scales or ec_mxfp8 flags are set (v5 requires raw L1 MXFP8)
+//   - a CompactExpertScales pack has a wrong stride / MoE tensor / sign tail (LoadedLayer::moe_layout = Compact)
 // On success, binds all LoadedLayer[0..num_layers-1], lm_head/norms, and optional DSpark pointers
 // directly into the VMM slabs owned by *out_handle!
 bool try_load_pack_v6_bridge(

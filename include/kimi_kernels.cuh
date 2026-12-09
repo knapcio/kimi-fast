@@ -6,6 +6,7 @@
 #include <cuda_runtime.h>
 #include <stdint.h>
 #include "kimi_fast.h"
+#include "kimi_moe_layout.cuh"
 
 struct CommV5DevMem;
 
@@ -525,8 +526,8 @@ struct ActiveExpertGroup {
 // Lossless sign-factored decode MoE for one layer (Pre-WHT FC1 / Post-WHT Down, same algebra as the
 // prefill v7 path). gate_su/up_su (signs.in) and down_sv (signs.out) are, for every expert e and 128-block b,
 // m_e[b] * s[k] with one layer-wide sign vector s, so WHT128(x * su) = m[b] * WHT128(x * s) and
-// sum_e g_e * down_sv_e * WHT128(y_e) = s_out * WHT128(sum_e g_e * m_e[b] * y_e). The rank*.kimi layout is
-// untouched; the blobs keep their 24,576 B scales (gate_sv/up_sv/down_su are still read from there).
+// sum_e g_e * down_sv_e * WHT128(y_e) = s_out * WHT128(sum_e g_e * m_e[b] * y_e). gate_sv/up_sv/down_su are
+// still read from the expert blob (full 24,576 B scales or the compact 3,328 B record, see MoeLayout).
 // A null mask selects the baseline per-expert WHT path for that side (fail-closed sign verification).
 struct MoeDecodeWht {
     const uint32_t* sign_in_mask  = nullptr;  // [112] signs.in bitmask, or nullptr (FC1 baseline)
@@ -588,7 +589,8 @@ void launch_moe_group_dispatch(
 
 // Extract the MoeDecodeWht magnitude record of all 896 experts of one layer (block b0 of gate_su,
 // up_su and down_sv). Meaningful only for the sides whose sign verification passed.
-void launch_moe_decode_extract_mags(const uint8_t* moe_blobs, __half* mags, cudaStream_t stream);
+void launch_moe_decode_extract_mags(const uint8_t* moe_blobs, __half* mags, cudaStream_t stream,
+                                    MoeLayout layout = MoeLayout::Full);
 
 // Wide verification (17..64 rows): one expert grouping for all rows, so an expert's
 // weights stream once per 8 picking rows, not once per 16-row tile. Partials use global
@@ -606,7 +608,9 @@ void launch_moe_group_dispatch_wide(
     cudaStream_t stream);
 
 // Single-CTA Fused TP6 k1p5 FC1 (gate + up + situ_join + wht128 -> compact down_btab)
-// Weight blob per expert: [gate_k1p5(344064B) | up_k1p5(344064B) | down_k1p5(344064B) | f16_scales(24576B)]
+// Weight blob per expert: [gate_k1p5(344064B) | up_k1p5(344064B) | down_k1p5(344064B) | f16_scales(24576B)],
+// or the CompactExpertScales layout (kimi_moe_compact_scales.h) when layout == MoeLayout::Compact. Both layouts
+// give bit-identical results on every path; the blob layout of each layer comes from LoadedLayer::moe_layout.
 void launch_moe_tp6_k1p5_fc1_fused(
     const __nv_bfloat16* x_latent,   // [M, 3584]
     const uint8_t* moe_blobs,        // [896 * KIMI_EXPERT_STRIDE_BYTES] contiguous
@@ -615,7 +619,8 @@ void launch_moe_tp6_k1p5_fc1_fused(
     uint32_t max_groups,
     uint32_t* down_btab,             // [max_groups, 4, 512] compact f16 B-fragments
     cudaStream_t stream,
-    const MoeDecodeWht* wht = nullptr);  // Pre-WHT when moe_dec_prewht_on(wht) (x_wht from dispatch)
+    const MoeDecodeWht* wht = nullptr,   // Pre-WHT when moe_dec_prewht_on(wht) (x_wht from dispatch)
+    MoeLayout layout = MoeLayout::Full);
 
 // QUAD-ob (4 output blocks = 512 cols/CTA) TP6 k1p5 Down with L2::evict_first
 // When moe_partials != nullptr ([M, 16, 3584] L2-resident), writes non-atomic float4 partials
@@ -636,7 +641,8 @@ void launch_moe_tp6_k1p5_down_quadob(
     uint32_t explicit_m = 0u,
     const uint32_t* topk_ids = nullptr,
     bool skip_reduce = false,
-    const MoeDecodeWht* wht = nullptr);
+    const MoeDecodeWht* wht = nullptr,
+    MoeLayout layout = MoeLayout::Full);
 
 // Fast trellis_k2 (K2=4) Shared MLP (FFN_TP6 = 1024, HIDDEN = 7168, supports M=1..16!)
 void launch_shared_k2_mlp(
@@ -665,7 +671,7 @@ bool launch_shared_k2_mlp_wide(
     uint32_t rows,
     cudaStream_t stream);
 
-// Prefill TP6 k1p5 MoE (bm = 64 WITH PF_WT_DB = true!)
+// Prefill TP6 k1p5 MoE (bm = 64 WITH PF_WT_DB = true!). Bench-only; full expert layout only.
 void launch_moe_tp6_k1p5_prefill(
     const uint32_t* xpre_btab,       // [num_tiles, 28, 8 * 512] pre-WHT'd f16 B-frags (bm=64)
     const uint32_t* tile_expert_id,  // [num_tiles]

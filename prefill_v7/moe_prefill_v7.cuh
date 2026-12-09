@@ -13,6 +13,7 @@
 #pragma once
 
 #include "../include/kimi_fast.h"
+#include "../include/kimi_moe_compact_scales.h"
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
@@ -101,8 +102,12 @@ struct MoeDownPassCallbacks {
     bool     zero_whole_accum = false;  // A/B reference only: one full memset instead of per-pass L2-resident slices
 };
 
+// Full layout: bitwise sign verification of the layer's expert scales. Compact layout (kimi_moe_compact_scales.h):
+// the factorization was proven when the layer was compacted, so the meta comes from the layer sign tail with
+// sign_in_ok = check_in, sign_out_ok = check_out and the same masks / max_abs_in_scale the full verifier yields.
 bool     launch_moe_v7_verify_signs(const uint8_t* moe_blobs, MoeV7SignMeta* d_out_meta,
-                                    bool check_in, bool check_out, cudaStream_t stream);
+                                    bool check_in, bool check_out, cudaStream_t stream,
+                                    kimi::MoeLayout layout = kimi::MoeLayout::Full);
 uint32_t moe_prefill_v7_query_down_ob_step(uint32_t M, int* out_scatter_mode = nullptr,
                                            int postwht_override = -1);
 
@@ -110,7 +115,7 @@ bool launch_moe_prefill_v7(
     const __nv_bfloat16* x_latent,   // [M, 3584] BF16
     const uint32_t* topk_ids,        // [M, 16]
     const float* topk_gates,         // [M, 16]
-    const uint8_t* moe_blobs,        // [896 * KIMI_EXPERT_STRIDE_BYTES]
+    const uint8_t* moe_blobs,        // one layer's expert blob (`layout`)
     float* out_accum,                // [M, 3584] FP32 (fully overwritten; 100% bit-exact deterministic!)
     uint32_t M,
     MoeV7Scratch& sc,
@@ -120,6 +125,7 @@ bool launch_moe_prefill_v7(
     const MoeDownPassCallbacks* pass_cb = nullptr,
     int prewht_override = -1,
     int postwht_override = -1,
-    const MoeV7SignMeta* cached_sign_meta = nullptr);
+    const MoeV7SignMeta* cached_sign_meta = nullptr,
+    kimi::MoeLayout layout = kimi::MoeLayout::Full);  // bit-identical results for both layouts
 
 }  // namespace kimi_v7

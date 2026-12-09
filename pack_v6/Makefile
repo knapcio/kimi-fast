@@ -10,24 +10,32 @@ CXXFLAGS  := -O3 -std=c++17 -pthread -fPIC -Wall -Wextra -I$(CUDA_INC) -I.
 NVFLAGS   := -O3 -std=c++17 $(ARCH) -Xcompiler "-pthread -fPIC -Wall" -I.
 LDFLAGS   := -L$(CUDA_LIB) -lcudart -lcuda -lpthread
 
-all: libkimi_pack_v6.a kimi_pack_v6 test_pack_v6
+all: libkimi_pack_v6.a kimi_pack_v6 kimi_pack_compact test_pack_v6
 
-kimi_packer_v6.o: kimi_packer_v6.cpp kimi_pack_v6.h
+PACK_HDRS := kimi_pack_v6.h ../include/kimi_moe_compact_scales.h
+
+kimi_packer_v6.o: kimi_packer_v6.cpp $(PACK_HDRS)
 	$(CXX) $(CXXFLAGS) -fPIC -c $< -o $@
 
-kimi_fast_load_v6.o: kimi_fast_load_v6.cpp kimi_pack_v6.h
+kimi_fast_load_v6.o: kimi_fast_load_v6.cpp $(PACK_HDRS)
 	$(CXX) $(CXXFLAGS) -fPIC -c $< -o $@
 
-libkimi_pack_v6.a: kimi_packer_v6.o kimi_fast_load_v6.o
+kimi_pack_compact.o: kimi_pack_compact.cpp $(PACK_HDRS)
+	$(CXX) $(CXXFLAGS) -fPIC -c $< -o $@
+
+libkimi_pack_v6.a: kimi_packer_v6.o kimi_fast_load_v6.o kimi_pack_compact.o
 	ar rcs $@ $^
 
-kimi_pack_v6: kimi_pack_v6_main.cpp libkimi_pack_v6.a kimi_pack_v6.h
+kimi_pack_v6: kimi_pack_v6_main.cpp libkimi_pack_v6.a $(PACK_HDRS)
 	$(CXX) $(CXXFLAGS) $< libkimi_pack_v6.a -o $@ $(LDFLAGS)
 
-test_pack_v6: test_pack_v6.cu libkimi_pack_v6.a kimi_pack_v6.h
+kimi_pack_compact: kimi_pack_compact_main.cpp libkimi_pack_v6.a $(PACK_HDRS)
+	$(CXX) $(CXXFLAGS) $< libkimi_pack_v6.a -o $@ $(LDFLAGS)
+
+test_pack_v6: test_pack_v6.cu libkimi_pack_v6.a $(PACK_HDRS)
 	$(NVCC) $(NVFLAGS) $< libkimi_pack_v6.a -o $@ $(LDFLAGS)
 
 clean:
-	rm -f *.o libkimi_pack_v6.a kimi_pack_v6 test_pack_v6
+	rm -f *.o libkimi_pack_v6.a kimi_pack_v6 kimi_pack_compact test_pack_v6
 
 .PHONY: all clean

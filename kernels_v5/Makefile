@@ -34,7 +34,7 @@ all: build/libkimi_v5_kernels.a build/test_kernels_v5
 build:
 	mkdir -p build
 
-build/%.o: %.cu %.cuh ../include/kimi_fast.h ../include/kimi_ptx.cuh | build
+build/%.o: %.cu %.cuh ../include/kimi_fast.h ../include/kimi_ptx.cuh ../include/kimi_moe_layout.cuh ../include/kimi_moe_compact_scales.h | build
 	$(NVCC) $(NVCCFLAGS) -c $< -o $@
 
 build/libkimi_v5_kernels.a: $(V5_OBJS) | build
