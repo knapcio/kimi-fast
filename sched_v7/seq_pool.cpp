@@ -342,6 +342,7 @@ SchedStatus sched_v7_init(const SchedConfig* cfg, SchedEngine** out_eng) {
             eng->seqs[i].pinned_prefix_nodes.reserve(cfg->max_seq_pages);
         }
         eng->prefix_cache.match_scratch.reserve(cfg->max_seq_pages);
+        eng->prefix_cache.reclaim_scan.reserve(eng->kv_pool.total_pages);
     } catch (const std::bad_alloc&) {
         // Free the partly built host containers (nothing is on the GPU yet) and rethrow: callers treat
         // SCHED_ERR_OOM as a recoverable device-memory shortfall, while a host allocation failure must
