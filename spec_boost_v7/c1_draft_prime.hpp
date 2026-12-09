@@ -39,11 +39,21 @@ public:
     // context restarts empty at committed_pos and drafting continues; it refills from this sequence's own accepted
     // taps only. Without, the sequence decodes one token per step until something re-primes it. Returns the drafter
     // KV floor; positions below it are never attended.
-    uint32_t switch_to(uint32_t sid, uint32_t committed_pos, uint32_t prefill_pos, bool resume) {
+    [[nodiscard]] uint32_t switch_to(uint32_t sid, uint32_t committed_pos, uint32_t prefill_pos, bool resume) {
         invalidate();
         if (!resume) return prefill_pos;
         prime(sid, committed_pos);
         return committed_pos;
+    }
+
+    // switch_to for the engine: positions come from the scheduler's sequence info (`committed_pos`) and the
+    // sequence's metadata (`prefill_pos`, and `resume_c1`, set by a C=1 wide copy and consumed here), so a caller
+    // cannot pass one position for the other.
+    template <class SeqInfo, class SeqMeta>
+    [[nodiscard]] uint32_t switch_to_seq(uint32_t sid, const SeqInfo& info, SeqMeta& m, bool resume_on_switch) {
+        const bool resume = resume_on_switch || m.resume_c1;
+        m.resume_c1 = false;
+        return switch_to(sid, info.committed_pos, m.prefill_pos, resume);
     }
 
 private:

@@ -348,6 +348,16 @@ static inline float elapsed_us(std::chrono::steady_clock::time_point t0) {
     return std::chrono::duration<float, std::micro>(dt).count();
 }
 
+// Query suffix ending at the root: up to 64 history tokens, then the root (see history_excludes_root).
+static uint32_t root_query(const SamGraceConfig& cfg, const uint32_t* tail, uint32_t tail_len, uint32_t root,
+                           uint32_t buf[65]) {
+    const uint32_t copy_n = (tail && tail_len) ? std::min(tail_len, 64u) : 0u;
+    if (copy_n > 0u) std::memcpy(buf, tail + (tail_len - copy_n), copy_n * sizeof(uint32_t));
+    uint32_t qlen = copy_n;
+    if (cfg.history_excludes_root || qlen == 0u || buf[qlen - 1u] != root) buf[qlen++] = root;
+    return qlen;
+}
+
 // Re-normalizes ancestor_mask, depths, and expected_accepted on a topologically sorted tree.
 static void finalize_tree_metadata(DSparkDraftTree& tree) {
     tree.parents[0] = -1;
@@ -675,16 +685,8 @@ KimiFastStatus sam_grace_try_bypass(const SamGraceCtx* ctx,
         return KIMI_FAST_OK;
     }
 
-    // Build suffix ending at root_token (avoid duplicating if tail already ends with root_token).
     uint32_t buf[65];
-    uint32_t copy_n = std::min(tail_len, 64u);
-    if (copy_n > 0u && history_tail) {
-        std::memcpy(buf, history_tail + (tail_len - copy_n), copy_n * sizeof(uint32_t));
-    }
-    uint32_t qlen = copy_n;
-    if (qlen == 0u || buf[qlen - 1u] != root_token) {
-        buf[qlen++] = root_token;
-    }
+    const uint32_t qlen = root_query(ctx->cfg, history_tail, tail_len, root_token, buf);
 
     SamQueryResult qr{};
     KimiFastStatus st = sam_grace_query(ctx, buf, qlen, &qr);
@@ -779,16 +781,8 @@ KimiFastStatus sam_grace_fuse_tree(const SamGraceCtx* ctx,
                                            in_out_tree->draft_prob[i], 0u);
     }
 
-    // Build suffix buffer ending at root_token.
     uint32_t root_buf[65];
-    uint32_t copy_n = std::min(tail_len, 64u);
-    if (copy_n > 0u && history_tail) {
-        std::memcpy(root_buf, history_tail + (tail_len - copy_n), copy_n * sizeof(uint32_t));
-    }
-    uint32_t root_qlen = copy_n;
-    if (root_qlen == 0u || root_buf[root_qlen - 1u] != in_out_tree->tokens[0]) {
-        root_buf[root_qlen++] = in_out_tree->tokens[0];
-    }
+    const uint32_t root_qlen = root_query(ctx->cfg, history_tail, tail_len, in_out_tree->tokens[0], root_buf);
 
     uint32_t best_match_len = 0u;
 

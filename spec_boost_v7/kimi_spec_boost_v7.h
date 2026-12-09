@@ -49,6 +49,10 @@ typedef struct SamGraceConfig {
     uint32_t enable_bypass;       // 1 = allow zero-GPU-cost SAM bypass on strong matches
     uint32_t enable_tail_stitch;  // 1 = stretch DSpark leaf with exact suffix tail
     uint32_t enable_tree_fusion;  // 1 = inject top-2 SAM branches into DSpark SpecTree PQ
+    // 1 = history_tail (try_bypass / fuse_tree) never contains the root: the query is always tail + root, so a
+    // tail that ends in a token equal to the root is real history. 0 (default) = append the root unless the tail
+    // already ends with it.
+    uint32_t history_excludes_root;
 } SamGraceConfig;
 
 typedef struct SamBranch {

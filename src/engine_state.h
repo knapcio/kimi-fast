@@ -15,6 +15,7 @@
 #include "../spec_boost_v7/c1_draft_prime.hpp"
 #include "../spec_boost_v7/copy_index.hpp"
 #include "../spec_boost_v7/seq_irls.hpp"
+#include "../spec_boost_v7/session_history.hpp"
 #include "../kernels_v5/kda_mla_v5.cuh"
 #include "../kernels_v5/moe_prefill_full.cuh"
 #include "../ctx_v6/kimi_ctx_v6.h"
@@ -102,6 +103,21 @@ static_assert(std::is_integral<std::remove_cv_t<decltype(kRawC1ResumeDraft)>>::v
                   (kRawC1ResumeDraft == 0 || kRawC1ResumeDraft == 1),
               "KIMI_C1_RESUME_DRAFT must be the integer constant 0 or 1");
 static constexpr bool kC1ResumeDraft = kRawC1ResumeDraft != 0;
+
+// C=1 SAM history convention (compile time, `-DKIMI_SAM_COMMITTED_HISTORY=0|1`, default 1). 1: the session history
+// holds exactly the committed tokens (spec_boost_v7/session_history.hpp); one-row steps append their root, a return
+// to C=1 rebuilds without the pending root, and SAM queries always append the root. 0: the older history (the
+// rebuild ingests the pending root, one-row steps append nothing, queries skip a root equal to the last token).
+// Changes draft proposals, so StartupDigest spec_dyn_m bit 31 (masked from the NVMe fingerprint).
+#ifndef KIMI_SAM_COMMITTED_HISTORY
+#define KIMI_SAM_COMMITTED_HISTORY 1
+#endif
+constexpr auto kRawSamCommittedHistory = (KIMI_SAM_COMMITTED_HISTORY);
+static_assert(std::is_integral<std::remove_cv_t<decltype(kRawSamCommittedHistory)>>::value &&
+                  !std::is_same<std::remove_cv_t<decltype(kRawSamCommittedHistory)>, bool>::value &&
+                  (kRawSamCommittedHistory == 0 || kRawSamCommittedHistory == 1),
+              "KIMI_SAM_COMMITTED_HISTORY must be the integer constant 0 or 1");
+static constexpr bool kSamCommittedHistory = kRawSamCommittedHistory != 0;
 
 // TP6 DSpark fc row split of the sharded projection + fc_allgather: ranks 0..1 own 1216 rows, ranks 2..5 own 1184.
 inline uint32_t dspark_fc_tp6_offset(uint32_t rank) { return (rank < 2u) ? rank * 1216u : 2432u + (rank - 2u) * 1184u; }
@@ -836,7 +852,7 @@ struct KimiEngine {
     SamGraceCtx*          sam_ctx = nullptr;
     bool                  sam_enabled = true;
     bool                  sam_bypass_enabled = true;
-    std::vector<uint32_t> session_tokens;
+    spec_boost::SessionHistory session{kSamCommittedHistory};
     DSparkDraftTree       prev_draft_tree{};
     bool                  has_prev_draft_tree = false;
     // Margin-IRLS estimator the current C=1 draft reads and its verify feeds (null = the DSpark context's own).

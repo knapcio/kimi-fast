@@ -1426,17 +1426,14 @@ struct ShardedPrefillStep {
         }
         seq_pages = ba.tmp_pages_buf.data();
 
-        // Flush any pending DSpark tap & mirror prompt history into SAM / session_tokens ONLY for C=1!
+        // Flush any pending DSpark tap & mirror prompt history into the SAM session history ONLY for C=1!
         if (capture_dspark) {
             if (engine.has_dspark_ctx() && engine.pending_dspark_taps > 0u) {
                 uint32_t flush_pos = (start_pos >= engine.pending_dspark_taps) ? (start_pos - engine.pending_dspark_taps) : 0u;
                 KimiFastStatus frc = engine.flush_pending_dspark_taps(flush_pos, st);
                 if (frc != KIMI_FAST_OK) return frc;
             }
-            engine.session_tokens.insert(engine.session_tokens.end(), tokens, tokens + M);
-            if (engine.sam_ctx) {
-                sam_grace_ingest_session(engine.sam_ctx, tokens, M);
-            }
+            engine.session.append(engine.sam_ctx, tokens, M);
         }
         return KIMI_FAST_OK;
     }

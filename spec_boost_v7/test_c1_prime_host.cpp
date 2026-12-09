@@ -2,7 +2,7 @@
 //
 // A small model of the engine drives the real C1DraftPrime through the transitions the engine makes:
 //   C=1 prefill end                 -> prime(sid, prompt_len)          (exec_batch_c1_fast_prefill)
-//   C=1 decode step                 -> switch_to on a mirror change, may_draft, advance  (C1DecodeStep)
+//   C=1 decode step                 -> switch_to_seq on a mirror change, may_draft, advance  (C1DecodeStep)
 //   batched step / isolated copy    -> invalidate, mirror cleared; a copy also sets resume_c1  (exec_batched_forward_v8)
 //   time-sliced prefill chunk       -> invalidate, mirror cleared      (exec_batch_conc_pf_v7_chunk)
 //   release                         -> mirror and prime dropped if they belong to the sequence
@@ -38,7 +38,7 @@ using kimi::spec_boost::C1DraftPrime;
 constexpr uint32_t kNone = C1DraftPrime::kNone;
 
 struct Seq {
-    uint32_t prompt = 0u, pos = 0u;
+    uint32_t prefill_pos = 0u, pos = 0u;  // field names as in BatchSeqMeta
     bool resume_c1 = false;
 };
 
@@ -62,8 +62,8 @@ struct Engine {
         Seq& m = seqs[sid];
         if (mirror != sid) {
             prime.invalidate();
-            floor = prime.switch_to(sid, m.pos, m.prompt, resume || m.resume_c1);
-            m.resume_c1 = false;
+            struct { uint32_t committed_pos; } info{m.pos};  // as SchedSeqInfo
+            floor = prime.switch_to_seq(sid, info, m, resume);
             mirror = sid;
         }
         const bool drafted = prime.may_draft(sid, m.pos);
@@ -133,6 +133,7 @@ void test_one_shared_step() {
         // A C=1 wide copy re-primes in both builds.
         e.batched_step({0u}, true);
         CHECK(count_drafted(e, 0u, 10u) == 10u, "resume=%d: no drafting after a wide copy", int(resume));
+        CHECK(!e.seqs[0].resume_c1, "resume=%d: the switch did not consume resume_c1", int(resume));
     }
 }
 
