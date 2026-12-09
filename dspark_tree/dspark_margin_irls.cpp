@@ -19,7 +19,7 @@
 namespace {
 
 constexpr float kWarmMarginIntercepts[DSPARK_IRLS_NUM_BINS] = {
-    -1.41f, -1.79f, -2.25f, -2.25f, -2.23f
+    DSPARK_WARM_MARGIN_B0, DSPARK_WARM_MARGIN_B1, DSPARK_WARM_MARGIN_B2, DSPARK_WARM_MARGIN_B3, DSPARK_WARM_MARGIN_B4
 };
 
 constexpr float kWarmHeadIntercepts[DSPARK_IRLS_NUM_BINS] = {

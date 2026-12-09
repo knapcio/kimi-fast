@@ -85,6 +85,8 @@ typedef struct SamGraceCtx SamGraceCtx;
 SamGraceConfig sam_grace_default_config(void);
 
 KimiFastStatus sam_grace_init(const SamGraceConfig* cfg, SamGraceCtx** out_ctx);
+// A context for one sequence's session only: no corpus table is reserved and queries never read a corpus.
+KimiFastStatus sam_grace_init_session(const SamGraceConfig* cfg, SamGraceCtx** out_ctx);
 void           sam_grace_reset_session(SamGraceCtx* ctx);
 void           sam_grace_free(SamGraceCtx* ctx);
 

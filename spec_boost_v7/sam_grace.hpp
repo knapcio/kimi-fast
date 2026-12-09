@@ -69,6 +69,7 @@ private:
     };
     std::vector<int32_t>  adj_head_;
     std::vector<AdjNode>  adj_pool_;
+    std::vector<uint32_t> rebuild_buf_;  // Recent half kept by rebuild_recent_half (reserved: appends never allocate)
 };
 
 }  // namespace kimi::spec_boost

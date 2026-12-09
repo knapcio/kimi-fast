@@ -24,11 +24,12 @@ WAVE_L2_HOST_SRCS := test_wave_l2_host.cpp sam_grace.cpp skeleton_sam.cpp draft_
                      ../dspark_tree/dspark_verify_host.cpp
 HORIZON_HOST_SRCS := test_spec_horizon_host.cpp sam_grace.cpp skeleton_sam.cpp
 HISTORY_HOST_SRCS := test_sam_history_host.cpp sam_grace.cpp skeleton_sam.cpp
+BATCH_SAM_HOST_SRCS := test_batch_sam_host.cpp sam_grace.cpp skeleton_sam.cpp
 
 .PHONY: all clean test test_host
 
 all: libkimi_spec_boost_v7.a test_spec_boost_v7 test_wave_l2_host test_spec_horizon_host test_c1_prime_host \
-     test_sam_history_host
+     test_sam_history_host test_batch_sam_host
 
 sam_grace.o: sam_grace.cpp sam_grace.hpp skeleton_sam.hpp $(HDRS)
 	$(CXX) $(CXXFLAGS) -c $< -o $@
@@ -63,24 +64,29 @@ test_c1_prime_host: test_c1_prime_host.cpp c1_draft_prime.hpp
 test_sam_history_host: $(HISTORY_HOST_SRCS) session_history.hpp sam_grace.hpp skeleton_sam.hpp $(HDRS)
 	$(CXX) $(HOST_CXXFLAGS) $(HISTORY_HOST_SRCS) -o $@
 
+test_batch_sam_host: $(BATCH_SAM_HOST_SRCS) seq_sam.hpp session_history.hpp sam_grace.hpp skeleton_sam.hpp $(HDRS)
+	$(CXX) $(HOST_CXXFLAGS) $(BATCH_SAM_HOST_SRCS) -o $@
+
 test_wide_copy: test_wide_copy.cpp copy_index.hpp sam_grace.o skeleton_sam.o
 	$(CXX) $(CXXFLAGS) test_wide_copy.cpp sam_grace.o skeleton_sam.o -o $@
 
 test: test_wide_copy test_spec_boost_v7 test_wave_l2_host test_spec_horizon_host test_c1_prime_host \
-      test_sam_history_host
+      test_sam_history_host test_batch_sam_host
 	./test_wide_copy
 	./test_wave_l2_host
 	./test_spec_horizon_host
 	./test_c1_prime_host
 	./test_sam_history_host
+	./test_batch_sam_host
 	./test_spec_boost_v7
 
-test_host: test_wave_l2_host test_spec_horizon_host test_c1_prime_host test_sam_history_host
+test_host: test_wave_l2_host test_spec_horizon_host test_c1_prime_host test_sam_history_host test_batch_sam_host
 	./test_wave_l2_host
 	./test_spec_horizon_host
 	./test_c1_prime_host
 	./test_sam_history_host
+	./test_batch_sam_host
 
 clean:
 	rm -f $(OBJS) libkimi_spec_boost_v7.a test_spec_boost_v7 test_wave_l2_host test_spec_horizon_host test_wide_copy \
-	      test_c1_prime_host test_sam_history_host
+	      test_c1_prime_host test_sam_history_host test_batch_sam_host

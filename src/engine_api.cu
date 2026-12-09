@@ -865,6 +865,7 @@ struct EngineInit {
                 // same committed tokens, so they always pick the same path.
                 sam_grace_set_session_only(eng->sam_ctx, 1u);
             }
+            if (kimi::kBatchSamDraft && eng->sam_ctx) eng->seq_sams.enable(scfg);
         }
         {
             SchedConfig sc = sched_v7_default_config(SCHED_KV_BF16_EXACT);
@@ -1123,11 +1124,13 @@ struct EngineInit {
                 sched_v7_get_mem_usage(eng->sched, &su);
                 kda_slots_cfg = su.kda_slots_total;
             }
-            // Preserve all baked option bits, including the reserved zeros at 10 and 30.
+            // Preserve all baked option bits, including the reserved zero at 30. Bit 10: per-sequence SAM copy
+            // drafting (kBatchSamDraft): other draft trees and verify rows, so ranks must agree; draft-only, so the
+            // NVMe fingerprint masks it.
             constexpr uint32_t fixed_opt_flags = 0x3FFu | (0x3FFu << 11) |
                                                  (0xFu << 22) | (7u << 27) | (1u << 31);
             local_d.opt_flags = fixed_opt_flags | (eng->opt_batch_spec ? (1u << 21) : 0u) |
-                                (nvme_dir_set ? (1u << 26) : 0u);
+                                (nvme_dir_set ? (1u << 26) : 0u) | (kimi::kBatchSamDraft ? (1u << 10) : 0u);
             local_d.pf_v7_chunk_m         = eng->pf_v7_chunk_m;
             local_d.kda_slab_slots        = kda_slots_cfg;
             // Bit 27: the acquire fence is the one-byte AND vote (agree_acquire_fence), so ranks with the older
@@ -1283,6 +1286,7 @@ struct EngineInit {
             fp_d.spec_dyn_m8_bits = 0x3f800000u;
             fp_d.batch_spec_cfg = (fp_d.batch_spec_cfg & ~0xFFFFu) | (KIMI_MAX_DECODE_M << 8u) | 6u;
             fp_d.spec_dyn_m     &= 1u;
+            fp_d.opt_flags      &= ~(1u << 10u);
             fp_d.sharded_kv     &= (1u | (0x7FFu << 18u));
             fp_d.sched_ready    &= (1u | (0xFFu << 3u) | (1u << 12u) | (1u << 13u) | (1u << 14u) | (1u << 15u) |
                                     (3u << 22u) | (1u << 25u) | (1u << 27u));
@@ -1968,6 +1972,22 @@ void trace_spec_candidate(const DSparkDraftTree& t, double draft_us) {
     tr.draft_us = draft_us;
 }
 
+// P2IRLS: the acceptance estimator this sequence drafts with, printed whenever it has refitted (and once at its
+// first traced step), so a converged fit can be read off a representative run.
+void trace_spec_estimator(const KimiStepState* hs, const DSparkAcceptanceEstimator* est) {
+    static uint32_t last_seq = 0xFFFFFFFFu, last_refits = 0xFFFFFFFFu;
+    if (!est || g_spec_trace.steps >= uint64_t(KIMI_SPEC_STEP_LOG)) return;
+    if (hs->seq_id == last_seq && est->refits == last_refits) return;
+    last_seq    = hs->seq_id;
+    last_refits = est->refits;
+    std::fprintf(stderr,
+                 "P2IRLS seq=%u kv=%u refits=%u obs=%u slope=%.5f b=%.5f,%.5f,%.5f,%.5f,%.5f "
+                 "n=%.1f,%.1f,%.1f,%.1f,%.1f\n",
+                 hs->seq_id, hs->kv_len, est->refits, est->total_observations, est->slope, est->intercepts[0],
+                 est->intercepts[1], est->intercepts[2], est->intercepts[3], est->intercepts[4], est->counts[0],
+                 est->counts[1], est->counts[2], est->counts[3], est->counts[4]);
+}
+
 void trace_spec_step(const KimiStepState* hs, const DSparkDraftTree& t, const uint32_t* acc_draft,
                      const uint32_t* acc_path, uint32_t n_draft, uint32_t total_out, uint32_t bonus,
                      uint32_t sam_bypassed, const SamFuseStats& sam) {
@@ -2029,49 +2049,6 @@ static inline bool trim_draft_tree(DSparkDraftTree& t, uint32_t max_nodes) {
     return false;
 }
 
-// Restricts SAM stats to SAM nodes that survived trimming, i.e. the ones that are actually
-// verified. A final node is DSpark-origin if its root path exists in the pre-fuse tree.
-// Also remaps DSpark parent margin/IRLS metadata after any SAM node reordering.
-static void clamp_sam_stats_to_tree(const DSparkDraftTree& pre_fuse, DSparkDraftTree& t,
-                                    SamFuseStats& stats) {
-    if (stats.sam_nodes_added == 0u && stats.stitched_nodes == 0u) return;
-    int32_t to_pre[DSPARK_MAX_TREE_NODES];
-    const uint32_t n = std::min<uint32_t>(t.num_nodes, DSPARK_MAX_TREE_NODES);
-    const uint32_t pn = std::min<uint32_t>(pre_fuse.num_nodes, DSPARK_MAX_TREE_NODES);
-    uint32_t kept = 0u;
-    if (n > 0u) {
-        to_pre[0] = 0;
-        t.parent_top1_tok[0] = pre_fuse.parent_top1_tok[0];
-        t.parent_margin[0]   = pre_fuse.parent_margin[0];
-        t.parent_feature[0]  = pre_fuse.parent_feature[0];
-        t.parent_cal_prob[0] = pre_fuse.parent_cal_prob[0];
-    }
-    for (uint32_t k = 1u; k < n; k++) {
-        const int32_t p = t.parents[k];
-        const int32_t pp = (p >= 0 && uint32_t(p) < k) ? to_pre[p] : -1;
-        to_pre[k] = -1;
-        for (uint32_t c = 1u; pp >= 0 && c < pn; c++) {
-            if (pre_fuse.parents[c] == pp && pre_fuse.tokens[c] == t.tokens[k]) { to_pre[k] = int32_t(c); break; }
-        }
-        if (to_pre[k] >= 0) {
-            const uint32_t o = uint32_t(to_pre[k]);
-            t.parent_top1_tok[k] = pre_fuse.parent_top1_tok[o];
-            t.parent_margin[k]   = pre_fuse.parent_margin[o];
-            t.parent_feature[k]  = pre_fuse.parent_feature[o];
-            t.parent_cal_prob[k] = pre_fuse.parent_cal_prob[o];
-        } else {
-            t.parent_top1_tok[k] = 0xFFFFFFFFu;
-            t.parent_margin[k]   = 0.0f;
-            t.parent_feature[k]  = 0.0f;
-            t.parent_cal_prob[k] = -1.0f;
-            kept++;
-        }
-    }
-    stats.sam_nodes_added = std::min(stats.sam_nodes_added, kept);
-    stats.stitched_nodes  = std::min(stats.stitched_nodes, kept - stats.sam_nodes_added);
-    stats.sam_node_mask  &= (n >= 32u) ? 0xFFFFFFFFu : ((1u << n) - 1u);  // Drop trimmed rows.
-}
-
 // Zero-GPU SAM bypass: runs locally on every rank unless rank-zero tree broadcast debugging is on.
 static KimiFastStatus c1_try_sam_bypass(kimi::KimiEngine* eng, const KimiStepState* host_state,
                                         const uint32_t* h_tail, uint32_t h_len, uint32_t spec_cap,
@@ -2082,7 +2059,7 @@ static KimiFastStatus c1_try_sam_bypass(kimi::KimiEngine* eng, const KimiStepSta
     const uint32_t sam_cap = std::min<uint32_t>(spec_cap, 8u);
     if (use_local_sam || !eng->has_ctrl || eng->cfg.rank == 0u) {
         KimiFastStatus brc = sam_grace_try_bypass(
-            eng->sam_ctx, h_tail, h_len, host_state->tokens[0], host_state->kv_len,
+            eng->c1_sam(), h_tail, h_len, host_state->tokens[0], host_state->kv_len,
             sam_cap, greedy_flag, &draft_tree, &eff_state, &sam_stats, &sam_bypassed);
         if (brc != KIMI_FAST_OK) sam_bypassed = 0u;
         if (sam_bypassed) {
@@ -2181,14 +2158,14 @@ static KimiFastStatus c1_refine_draft_tree(kimi::KimiEngine* eng, const uint32_t
         recycled = recycle_prev_draft_tree(eng->prev_draft_tree, draft_tree, eff_budget);
     }
     const DSparkDraftTree pre_fuse = draft_tree;
-    if (eng->sam_ctx && h_len > 0u) {
-        sam_grace_fuse_tree(eng->sam_ctx, h_tail, h_len, eff_budget, greedy_flag,
+    if (eng->c1_sam() && h_len > 0u) {
+        sam_grace_fuse_tree(eng->c1_sam(), h_tail, h_len, eff_budget, greedy_flag,
                             &draft_tree, nullptr, &sam_stats);
     }
     const bool trimmed = trim_draft_tree(draft_tree, spec_cap);
     out_changed = trimmed || dyn_trimmed || recycled > 0u || sam_stats.sam_nodes_added > 0u ||
                   sam_stats.stitched_nodes > 0u || draft_tree.num_nodes != orig_nodes;
-    clamp_sam_stats_to_tree(pre_fuse, draft_tree, sam_stats);
+    kimi::spec_boost::clamp_sam_stats_to_tree(pre_fuse, draft_tree, sam_stats);
     if (!out_changed) return KIMI_FAST_OK;
     recompute_expected_accepted(draft_tree);
     return spec_boost_sync_step_state(&draft_tree, greedy_flag, &eff_state);
@@ -2204,10 +2181,10 @@ static KimiFastStatus c1_build_spec_draft(kimi::KimiEngine* eng, const KimiStepS
     const uint32_t greedy_flag = is_gumbel ? 0u : 1u;
     auto td0 = eng->timing_on ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
     uint32_t h_len = 0u;
-    const uint32_t* h_tail = eng->session.tail(64u, &h_len);
+    const uint32_t* h_tail = eng->c1_history().tail(64u, &h_len);
     const bool use_local_sam = !eng->debug_bcast_tree;
 
-    if (eng->sam_ctx && eng->sam_bypass_enabled && h_len > 0u) {
+    if (eng->c1_sam() && eng->sam_bypass_enabled && h_len > 0u) {
         KimiFastStatus brc = c1_try_sam_bypass(eng, host_state, h_tail, h_len, spec_cap, greedy_flag,
                                                eff_state, draft_tree, sam_stats, sam_bypassed);
         if (brc != KIMI_FAST_OK) return brc;
@@ -2345,11 +2322,15 @@ static void c1_note_spec_commit(kimi::KimiEngine* eng, const KimiStepState* host
     uint32_t committed_toks[KIMI_MAX_DECODE_M];
     committed_toks[0] = host_state->tokens[0];
     for (uint32_t i = 0; i < n_draft && (i + 1u) < total_out; i++) committed_toks[i + 1u] = acc_draft[i];
-    eng->session.append(eng->sam_ctx, committed_toks, total_out);
-    if (eng->sam_ctx) {
-        // Bypass trees are SAM-only by construction (also on ranks that only received the tree).
-        const uint32_t sam_mask = sam_bypassed ? 0xFFFFFFFFu : sam_stats.sam_node_mask;
-        sam_grace_observe_path(eng->sam_ctx, sam_mask, draft_tree.num_nodes, acc_path, n_draft);
+    // Bypass trees are SAM-only by construction (also on ranks that only received the tree): every non-root row.
+    const uint32_t sam_mask = sam_bypassed ? kimi::spec_boost::sam_tree_rows_mask(draft_tree.num_nodes)
+                                           : sam_stats.sam_node_mask;
+    if (eng->c1_seq_sam()) {
+        // A sequence's own index and SAM acceptance are fed once the scheduler commit succeeded (c1_step_committed).
+        eng->pending_c1_sam.stage(sam_mask, draft_tree.num_nodes, acc_path, n_draft);
+    } else {
+        eng->session.append(eng->sam_ctx, committed_toks, total_out);
+        if (eng->sam_ctx) sam_grace_observe_path(eng->sam_ctx, sam_mask, draft_tree.num_nodes, acc_path, n_draft);
     }
     if (!sam_bypassed && eng->dspark_ctx && total_out > 0u && total_out <= KIMI_MAX_DECODE_M) {
         stage_pending_c1_irls(eng, draft_tree, acc_draft, acc_path, n_draft, bonus, sam_stats.sam_node_mask);
@@ -2377,7 +2358,9 @@ KimiFastStatus exec_verify_local(kimi::KimiEngine* eng, const KimiStepState* hos
     if (out_used_sharded_dyn) *out_used_sharded_dyn = false;
     eng->last_verify_edv = false;
     eng->pending_c1_irls.valid = false;
+    eng->pending_c1_sam.valid = false;
     eng->c1_irls = eng->irls_table.select(kimi::kIrlsPerSeq, scheduler_backed, host_state->seq_id);
+    if (!scheduler_backed) eng->c1_sam_sid = SCHED_INVALID_SEQ;
     const uint32_t pos_cap = (scheduler_backed && eng->sharded_kv) ? eng->max_context_tokens : eng->kv_cap;
     const uint32_t spec_cap = kimi::spec_boost::spec_horizon_row_cap(
         eng->dspark_budget_B(), host_state->kv_len, pos_cap, KIMI_IDX_KEEP, max_accept_cap);
@@ -2544,6 +2527,13 @@ KimiFastStatus exec_verify_local(kimi::KimiEngine* eng, const KimiStepState* hos
                             bonus, sam_bypassed, sam_stats);
 #if KIMI_SPEC_STEP_LOG > 0
         if (eng->cfg.rank == 0u) {
+            DSparkAcceptanceEstimator ctx_est{};
+            const DSparkAcceptanceEstimator* est = eng->c1_irls;
+            if (!est && eng->dspark_ctx) {
+                dspark_tree_get_acceptance_estimator(eng->dspark_ctx, &ctx_est);
+                est = &ctx_est;
+            }
+            trace_spec_estimator(host_state, est);
             trace_spec_step(host_state, draft_tree, acc_draft, acc_path, n_draft, total_out, bonus, sam_bypassed,
                             sam_stats);
         }
@@ -2579,7 +2569,7 @@ KimiFastStatus exec_verify_local(kimi::KimiEngine* eng, const KimiStepState* hos
         if (crc != KIMI_FAST_OK) return crc;
     }
     // A one-row step commits its root (in place, or just above).
-    if (kimi::kSamCommittedHistory && eff_state.active_rows == 1u) {
+    if (kimi::kSamCommittedHistory && eff_state.active_rows == 1u && !eng->c1_seq_sam()) {
         eng->session.append(eng->sam_ctx, eff_state.tokens, 1u);
     }
 
@@ -2657,7 +2647,7 @@ KimiFastStatus exec_prefill_local(kimi::KimiEngine* eng, uint32_t seq_id, const 
         if (eng->has_dspark_ctx()) {
             eng->reset_dspark_ctx();
         }
-        eng->session.reset(eng->sam_ctx);
+        if (!eng->c1_seq_sam()) eng->session.reset(eng->sam_ctx);
         eng->has_prev_draft_tree = false;
         eng->has_pending_tree_commit = false;
     } else if (eng->has_dspark_ctx() && eng->pending_dspark_taps > 0u) {
@@ -2667,8 +2657,9 @@ KimiFastStatus exec_prefill_local(kimi::KimiEngine* eng, uint32_t seq_id, const 
         if (frc != KIMI_FAST_OK) return frc;
     }
 
-    // Track exact prompt history identically across all ranks for Grace L3 SAM!
-    eng->session.append(eng->sam_ctx, tokens, num_tokens);
+    // Track exact prompt history identically across all ranks for Grace L3 SAM (a sequence's own index catches up
+    // when the scheduler finalizes the chunk)!
+    if (!eng->c1_seq_sam()) eng->session.append(eng->sam_ctx, tokens, num_tokens);
 
     // Use blazing-fast v7/v5 Chunked Prefill for all real prompts (> 8 tokens)
     // whenever not in loopback mode (comm_v5 prefill owner-reduce requires real mesh or world=1)!
@@ -2948,11 +2939,13 @@ int32_t exec_batch_acquire_local(
     bool host_ok = true;
     try {
         prompt_copy.assign(prompt_tokens, prompt_tokens + n_prompt);
+        all_copy.reserve(size_t(eng->seq_token_bound(n_prompt)) + 1u);  // commits never reallocate
         all_copy = prompt_copy;
         has_kda.resize(max_blks, 0u);
         local_bm.resize(bm_bytes, 0u);
         agreed_bm.resize(bm_bytes, 0u);
         pages.reserve(max_blks);
+        host_ok = eng->seq_sams.reserve_spare(eng->seq_token_bound(n_prompt));
         // The scheduler's copy of the prompt (sched_v7_seq_create), so creation after the fence does not allocate.
         if (sched_v7_reserve_prompt_tokens(eng->sched, n_prompt) != SCHED_OK) host_ok = false;
     } catch (const std::bad_alloc&) {
@@ -3149,6 +3142,7 @@ int32_t exec_batch_acquire_local(
     auto& m = eng->batch_seqs[sid];
     m = kimi::BatchSeqMeta{};
     eng->irls_table.reset(sid);
+    eng->seq_sams.attach(sid);
     m.active            = true;
     m.seq_id            = sid;
     m.temp              = temp;
@@ -3229,6 +3223,7 @@ int32_t exec_batch_c1_fast_prefill(kimi::KimiEngine* eng, uint32_t sid, KimiBatc
     eng->invalidate_dspark_prime();
     SchedSeqInfo info{};
     if (sched_v7_seq_info(eng->sched, sid, &info) != SCHED_OK) return KIMI_BATCH_ERR_STATE;
+    eng->bind_seq_sam(sid);
 
     eng->sampling_temp = m.temp;
     eng->sampling_seed = m.seed;
@@ -3261,8 +3256,7 @@ int32_t exec_batch_c1_fast_prefill(kimi::KimiEngine* eng, uint32_t sid, KimiBatc
             eng->reset_dspark_ctx();
             if (eng->dspark_ctx) dspark_tree_set_kv_min_pos(eng->dspark_ctx, m.prefill_pos);
         }
-        eng->session.reset(eng->sam_ctx);
-        eng->session.append(eng->sam_ctx, m.prompt_tokens.data(), m.prefill_pos);
+        eng->c1_sam_prompt_prefix(m);
         eng->has_prev_draft_tree = false;
         eng->has_pending_tree_commit = false;
     }
@@ -3372,7 +3366,7 @@ int32_t exec_batch_c1_fast_prefill(kimi::KimiEngine* eng, uint32_t sid, KimiBatc
             if (reg_prefix != 0u) {
                 spill_prefill_blocks_to_nvme(eng, sid, m, end_pos, kda_sync_slot);
             }
-            m.prefill_pos += chunk;
+            eng->prefill_chunk_committed(m, chunk);
         } else {
             // Sharded >4K suffix or prefix-hit >2K: unified prefill_v7 (M <= pf_v7_chunk_m) directly on sched_v7!
             uint32_t rem = n_prompt - m.prefill_pos;
@@ -3475,7 +3469,7 @@ int32_t exec_batch_c1_fast_prefill(kimi::KimiEngine* eng, uint32_t sid, KimiBatc
             if (reg_prefix != 0u) {
                 spill_prefill_blocks_to_nvme(eng, sid, m, end_pos, kda_sync_slot);
             }
-            m.prefill_pos += chunk;
+            eng->prefill_chunk_committed(m, chunk);
         }
     }
 
@@ -3563,7 +3557,8 @@ struct C1DecodeStep {
                 dspark_tree_set_kv_min_pos(eng->dspark_ctx,
                                            eng->c1_prime.switch_to_seq(sid, info, m, kimi::kC1ResumeDraft));
             }
-            eng->session.rebuild(eng->sam_ctx, m.all_tokens, info.committed_pos);
+            // A sequence's own index is not rebuilt: it catches up at this sequence's commits.
+            if (!eng->bind_seq_sam(sid)) eng->session.rebuild(eng->sam_ctx, m.all_tokens, info.committed_pos);
             eng->has_prev_draft_tree = false;
             eng->has_pending_tree_commit = false;
             eng->c1_mirror_seq_id = sid;
@@ -4066,6 +4061,7 @@ struct C1DecodeStep {
 
         eng->c1_prime.advance(allow_dspark, prev_pos, n_acc);
         for (uint32_t i = 0u; i < n_acc; i++) m.all_tokens.push_back(acc_toks[i]);
+        eng->c1_step_committed(sid);
         m.next_input_token = acc_toks[n_acc - 1u];
         m.generated       += n_acc;
 
@@ -4341,7 +4337,7 @@ int32_t exec_batch_conc_pf_v7_chunk(
     }
 
     // 7. Commit sid_pf metadata, out_results[0..n_active-1], and burst budget ONLY AFTER finalize succeeds!
-    m.prefill_pos += chunk;
+    eng->prefill_chunk_committed(m, chunk);
     if (is_final) {
         m.in_decode        = true;
         m.next_input_token = tok0;
@@ -4657,6 +4653,8 @@ int32_t exec_batch_release_local(kimi::KimiEngine* eng, uint32_t seq_id) {
     }
     eng->free_dspark_slot(eng->batch_seqs[seq_id].dspark_slot);
     eng->batch_seqs[seq_id].dspark_pending_n = 0u;
+    if (eng->c1_sam_sid == seq_id) eng->c1_sam_sid = SCHED_INVALID_SEQ;
+    eng->seq_sams.detach(seq_id);
     eng->batch_seqs[seq_id].active = false;
     eng->batch_seqs[seq_id].top_logprobs = 0u;
     eng->batch_seqs[seq_id].last_logprobs.clear();
@@ -4757,6 +4755,7 @@ KimiFastStatus kimi_fast_prefill_chunk(KimiFastHandle* h, uint32_t seq_id, const
             return KIMI_FAST_ERR_RDMA;
         }
     }
+    eng->c1_sam_sid = SCHED_INVALID_SEQ;
     return exec_prefill_local(eng, seq_id, tokens, num_tokens, start_pos, out_next_token, eng->single_top_logprobs);
     } catch (const std::bad_alloc&) {
         std::fprintf(stderr, "[kimi_fast] C++ std::bad_alloc in kimi_fast_prefill_chunk\n");
@@ -4833,6 +4832,7 @@ KimiFastStatus kimi_fast_run_follower(KimiFastHandle* h) {
             if (kimi_comm_v5_recv_ctrl(eng->comm, tok_buf.data(), uint64_t(cmd.count) * sizeof(uint32_t)) == 0) {
                 return KIMI_FAST_ERR_RDMA;
             }
+            eng->c1_sam_sid = SCHED_INVALID_SEQ;
             KimiFastStatus prc = exec_prefill_local(eng, cmd.seq_id, tok_buf.data(), cmd.count, cmd.start_pos, nullptr,
                                                     eng->single_top_logprobs);
             if (prc != KIMI_FAST_OK) {

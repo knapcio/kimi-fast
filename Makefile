@@ -21,6 +21,8 @@ LDFLAGS   := -L$(CUDA_LIB) -lcuda -libverbs -lpthread -lgomp
 #   make EXTRA_CXXFLAGS=-DKIMI_C1_FUSION_LEGACY=1   (C1 sharded pass: 1 = unfused c_attn residual / routed c_ms; default 0)
 #   make EXTRA_CXXFLAGS=-DKIMI_SPEC_PASSES=2        (C=1 draft passes, default 1; pass-2 root band: dspark_passes.h)
 #   make EXTRA_CXXFLAGS=-DKIMI_SPEC_STEP_LOG=20000  (rank-0 P2STEP/P2TREE trace of the first N C=1 spec steps; default 0)
+#   make EXTRA_CXXFLAGS=-DKIMI_BATCH_SAM_DRAFT=0    (per-sequence SAM copy drafting in batched steps: 0 = DSpark rows
+#        only and one C=1 session rebuilt at every switch; default 1; spec_boost_v7/seq_sam.hpp)
 # A change of EXTRA_CXXFLAGS rebuilds the objects (build/extra_cxxflags.stamp).
 EXTRA_CXXFLAGS ?=
 NVCCFLAGS += $(EXTRA_CXXFLAGS)
@@ -76,7 +78,8 @@ endif
 
 LIB_OBJS   := $(CU_SRCS:.cu=.o) $(CPP_SRCS:.cpp=.o)
 
-.PHONY: all clean bench dspark_lib test test-unit test-unit-build check gate z2b-spill-check FORCE
+.PHONY: all clean bench dspark_lib test test-unit test-unit-build test-host test-host-horizon-variant check gate \
+	z2b-spill-check FORCE
 
 MODEL_DIR          ?= $(HOME)/models/Kimi-K3.1-Pro-exlr8-k1p5
 DRAFT_DIR          ?= $(HOME)/models/Kimi-K3.1-Pro-DSpark
@@ -102,7 +105,7 @@ $(FLAGS_STAMP): FORCE | build
 FORCE:
 
 src/engine_api.o src/engine_batch.o src/engine_decode.o src/engine_prefill.o: spec_boost_v7/copy_index.hpp spec_boost_v7/seq_irls.hpp \
-	spec_boost_v7/c1_draft_prime.hpp spec_boost_v7/session_history.hpp src/engine_state.h
+	spec_boost_v7/c1_draft_prime.hpp spec_boost_v7/session_history.hpp spec_boost_v7/seq_sam.hpp src/engine_state.h
 src/engine_api.o: spec_boost_v7/spec_horizon.hpp dspark_tree/dspark_passes.h
 src/engine_batch.o: src/uu_overlap_probe.h
 
@@ -213,19 +216,35 @@ build/bench_z2b_moe_dense: bench/bench_z2b_moe_dense.cu $(Z2B_HDRS) $(LIB_OBJS) 
 build/test_dspark_head_compact: bench/test_dspark_head_compact.cu include/kimi_pack_bridge.h include/kimi_loader.h $(LIB_OBJS) $(ALL_LIBS) | build
 	$(NVCC) $(NVCCFLAGS) bench/test_dspark_head_compact.cu $(LIB_OBJS) $(ALL_LIBS) $(LDFLAGS) -o $@
 
+# The log is written to a temporary file and renamed only after both compiles succeed, so a failed compile never
+# leaves a log newer than its sources that a retry would accept without recompiling.
 build/z2b_ptxas.log: src/kernels_z2b_mxfp8.cu src/z2b_dense.cu $(Z2B_HDRS) include/kimi_ptx.cuh include/kimi_kernels.cuh $(FLAGS_STAMP) | build
+	@rm -f $@ $@.tmp
 	( $(NVCC) $(NVCCFLAGS) -c src/kernels_z2b_mxfp8.cu -o build/z2b_ptxas_check.o && \
-	  $(NVCC) $(NVCCFLAGS) -c src/z2b_dense.cu -o build/z2b_dense_ptxas_check.o ) > $@ 2>&1 || (cat $@; exit 1)
+	  $(NVCC) $(NVCCFLAGS) -c src/z2b_dense.cu -o build/z2b_dense_ptxas_check.o ) > $@.tmp 2>&1 || \
+		{ cat $@.tmp; rm -f $@.tmp; exit 1; }
+	@mv $@.tmp $@
 
+# Every entry function must have a ptxas register and stack-frame record; a log without records fails.
 z2b-spill-check: build/z2b_ptxas.log
 	@grep -E "Compiling entry function|Used [0-9]+ registers|bytes stack frame" build/z2b_ptxas.log | sed 's/^/  /'
-	@if grep -qE "[1-9][0-9]* bytes (stack frame|spill stores|spill loads)" build/z2b_ptxas.log; then \
+	@n_entry=$$(grep -c "Compiling entry function" build/z2b_ptxas.log); \
+	n_regs=$$(grep -cE "Used [0-9]+ registers" build/z2b_ptxas.log); \
+	n_frame=$$(grep -c "bytes stack frame" build/z2b_ptxas.log); \
+	if [ "$$n_entry" -eq 0 ]; then \
+		echo "[FAIL] Z2B kernels: no ptxas entry-function records in build/z2b_ptxas.log"; exit 1; \
+	fi; \
+	if [ "$$n_regs" -lt "$$n_entry" ] || [ "$$n_frame" -lt "$$n_entry" ]; then \
+		echo "[FAIL] Z2B kernels: $$n_entry entry functions but $$n_regs register and $$n_frame stack-frame records"; \
+		exit 1; \
+	fi; \
+	if grep -qE "[1-9][0-9]* bytes (stack frame|spill stores|spill loads)" build/z2b_ptxas.log; then \
 		echo "[FAIL] Z2B kernels spill"; exit 1; \
 	fi; \
 	if grep -qiE "warning" build/z2b_ptxas.log; then \
 		echo "[FAIL] Z2B kernels compile with warnings"; exit 1; \
 	fi; \
-	echo "[PASS] Z2B kernels: 0 B stack frame, 0 B spills, 0 warnings"
+	echo "[PASS] Z2B kernels ($$n_entry entry functions): 0 B stack frame, 0 B spills, 0 warnings"
 
 build/test_wide_single_read: bench/test_wide_single_read.cu $(LIB_OBJS) $(ALL_LIBS) | build
 	$(NVCC) $(NVCCFLAGS) bench/test_wide_single_read.cu $(LIB_OBJS) $(ALL_LIBS) $(LDFLAGS) -o $@
@@ -250,12 +269,13 @@ CHECK_CMD = python3 scripts/check_invariants.py \
 	$(if $(filter 1,$(REQUIRE_GOLDEN)),--require-golden,) \
 	$(CHECK_FLAGS)
 
+# build/test_v8_batch is built (not run: it needs model files) so its calls keep matching the engine's signatures.
 test-unit-build: build/test_gumbel_golden build/test_kda_ares_parity build/test_wide_single_read build/test_turbo_nvfp4 \
 		build/probe_turbo_w6a8_layout build/test_turbo_w6a8 \
-		build/test_z2b_mxfp8_codec_host build/test_z2b_mxfp8_parity build/test_gb10_carveout
+		build/test_z2b_mxfp8_codec_host build/test_z2b_mxfp8_parity build/test_gb10_carveout build/test_v8_batch
 	$(MAKE) -C comm_v5 CUDA_HOME="$(CUDA_HOME)" check-c17
 	$(MAKE) -C spec_boost_v7 CUDA_HOME="$(CUDA_HOME)" NVCC="$(NVCC)" test_spec_boost_v7 test_wave_l2_host test_wide_copy test_spec_horizon_host \
-		test_c1_prime_host test_sam_history_host
+		test_c1_prime_host test_sam_history_host test_batch_sam_host
 	$(MAKE) -C dspark_tree CUDA_HOME="$(CUDA_HOME)" NVCC="$(NVCC)" test_coupled_gumbel_gpu test_irls_host
 	$(MAKE) -C sched_v7 CUDA_HOME="$(CUDA_HOME)" NVCC="$(NVCC)" CUDA_INC="$(CUDA_INC)" CUDA_LIB="$(CUDA_LIB)" test_sched_v7
 	$(MAKE) -C nvme_cache_v8 test_nvme_cache
@@ -301,6 +321,7 @@ test-unit: test-unit-build
 	run_step "spec_boost_v7/test_spec_horizon_host" ./spec_boost_v7/test_spec_horizon_host; \
 	run_step "spec_boost_v7/test_c1_prime_host" ./spec_boost_v7/test_c1_prime_host; \
 	run_step "spec_boost_v7/test_sam_history_host" ./spec_boost_v7/test_sam_history_host; \
+	run_step "spec_boost_v7/test_batch_sam_host" ./spec_boost_v7/test_batch_sam_host; \
 	run_step "dspark_tree/test_coupled_gumbel_gpu" ./dspark_tree/test_coupled_gumbel_gpu; \
 	run_step "dspark_tree/test_irls_host" ./dspark_tree/test_irls_host; \
 	run_step "sched_v7/test_sched_v7" ./sched_v7/test_sched_v7 $(if $(filter 1,$(REQUIRE_TAIL_PAGES)),--require-tail-pages,); \
@@ -340,6 +361,53 @@ test-unit: test-unit-build
 		add_row "  [SKIP] front (cargo not installed)"; \
 	fi; \
 	echo ""; echo "=== Unit Test Summary ==="; printf "%b" "$${SUMMARY}"
+
+# ----------------------------------------------------------------------------
+# Host-only tests: no GPU, no CUDA toolkit (CUDA header stand-ins) and no model files. `make test-host` runs every
+# one of them in one command; the CI workflow runs the same tests.
+# ----------------------------------------------------------------------------
+HOST_TEST_CXXFLAGS := -O2 -std=c++17 -Wall -Wextra -Ispec_boost_v7/host_stubs -Iinclude -Idspark_tree -Ispec_boost_v7
+# Non-default C=1 horizon cost model for the variant build (the documented A/B pair, see EXTRA_CXXFLAGS above).
+HORIZON_VARIANT_FLAGS ?= -DKIMI_HORIZON_STEP_MS=84.6 -DKIMI_HORIZON_ROW_MS=5.39
+HOST_VARIANT_DIR      := build/host-horizon-variant
+SAM_HOST_SRCS         := spec_boost_v7/sam_grace.cpp spec_boost_v7/skeleton_sam.cpp
+
+build/host/test_wide_copy: spec_boost_v7/test_wide_copy.cpp spec_boost_v7/copy_index.hpp $(SAM_HOST_SRCS) | build
+	mkdir -p $(@D)
+	$(CXX) $(HOST_TEST_CXXFLAGS) spec_boost_v7/test_wide_copy.cpp $(SAM_HOST_SRCS) -o $@
+
+# The variant binaries rebuild on every run (their flags are not stamped). Source lists follow spec_boost_v7/Makefile
+# and dspark_tree/Makefile. test_spec_horizon_host is compiled but not run: its decision-table goldens describe
+# only the default cost model, and the run reports it as NOT RUN.
+test-host-horizon-variant: | build
+	@rm -rf $(HOST_VARIANT_DIR) && mkdir -p $(HOST_VARIANT_DIR)
+	$(CXX) $(HOST_TEST_CXXFLAGS) $(HORIZON_VARIANT_FLAGS) spec_boost_v7/test_wave_l2_host.cpp $(SAM_HOST_SRCS) \
+		spec_boost_v7/draft_rls.cpp spec_boost_v7/spec_coupled.cpp dspark_tree/dspark_verify_host.cpp -lpthread \
+		-o $(HOST_VARIANT_DIR)/test_wave_l2_host
+	$(CXX) $(HOST_TEST_CXXFLAGS) $(HORIZON_VARIANT_FLAGS) spec_boost_v7/test_spec_horizon_host.cpp $(SAM_HOST_SRCS) \
+		-o $(HOST_VARIANT_DIR)/test_spec_horizon_host
+	$(CXX) $(HOST_TEST_CXXFLAGS) $(HORIZON_VARIANT_FLAGS) spec_boost_v7/test_c1_prime_host.cpp \
+		-o $(HOST_VARIANT_DIR)/test_c1_prime_host
+	$(CXX) $(HOST_TEST_CXXFLAGS) $(HORIZON_VARIANT_FLAGS) spec_boost_v7/test_sam_history_host.cpp $(SAM_HOST_SRCS) \
+		-o $(HOST_VARIANT_DIR)/test_sam_history_host
+	$(CXX) $(HOST_TEST_CXXFLAGS) $(HORIZON_VARIANT_FLAGS) dspark_tree/test_irls_host.cpp dspark_tree/dspark_margin_irls.cpp \
+		-o $(HOST_VARIANT_DIR)/test_irls_host
+	@set -e; for t in test_wave_l2_host test_c1_prime_host test_sam_history_host test_irls_host; do \
+		echo "=== [HOST, $(HORIZON_VARIANT_FLAGS)] $$t ==="; ./$(HOST_VARIANT_DIR)/$$t; \
+	done
+	@echo "[NOT RUN] test_spec_horizon_host with $(HORIZON_VARIANT_FLAGS): built only (default-model goldens)"
+
+test-host: build/test_z2b_mxfp8_codec_host build/host/test_wide_copy
+	$(MAKE) -C spec_boost_v7 test_host HOST_STUBS=1
+	$(MAKE) -C dspark_tree test_host HOST_STUBS=1
+	$(MAKE) -C nvme_cache_v8 test
+	./build/test_z2b_mxfp8_codec_host
+	./build/host/test_wide_copy
+	$(MAKE) test-host-horizon-variant
+	python3 scripts/check_invariants.py --self-test
+	bash scripts/run_gate.sh --self-test
+	python3 scripts/ci_guard.py --self-test
+	@echo ""; echo "[PASS] host-only tests (the horizon-variant test_spec_horizon_host above is NOT RUN)"
 
 check:
 	$(CHECK_CMD)

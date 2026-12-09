@@ -102,7 +102,8 @@ int main() {
                 if (cpu_better(sc, gid, best_s, best_id)) { best_s = sc; best_id = gid; }
             }
             double diff = std::fabs(h_out[m].score - best_s);
-            if (h_out[m].global_id != best_id || diff > 1e-12) {
+            // `diff > tol` is false when either score is NaN, so require a finite score and diff <= tol instead.
+            if (h_out[m].global_id != best_id || !std::isfinite(h_out[m].score) || !(diff <= 1e-12)) {
                 std::printf("FAIL T=%.1f row=%u gpu=(%u, %.15f) cpu=(%u, %.15f) diff=%.3e\n",
                             T, m, h_out[m].global_id, h_out[m].score, best_id, best_s, diff);
                 fails++;

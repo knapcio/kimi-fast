@@ -45,6 +45,7 @@ SkeletonSam::SkeletonSam(uint32_t max_tokens, uint32_t vocab)
     slots_.assign(cap, Slot{0ull, 0u, 0u});
     hist_.reserve(max_tokens_);
     prev_.reserve(max_tokens_);
+    rebase_buf_.reserve(max_tokens_ / 2u);
     last_pos_.assign(vocab_, NONE);
     count_.assign(vocab_, 0u);
     struct_.assign(vocab_, 0u);
@@ -52,7 +53,7 @@ SkeletonSam::SkeletonSam(uint32_t max_tokens, uint32_t vocab)
 }
 
 size_t SkeletonSam::memory_bytes() const {
-    return hist_.capacity() * 4u + prev_.capacity() * 4u + last_pos_.capacity() * 4u +
+    return hist_.capacity() * 4u + prev_.capacity() * 4u + rebase_buf_.capacity() * 4u + last_pos_.capacity() * 4u +
            count_.capacity() * 4u + struct_.capacity() + override_.capacity() +
            slots_.capacity() * sizeof(Slot);
 }
@@ -152,12 +153,12 @@ void SkeletonSam::rebuild() {
 void SkeletonSam::rebase_keep_recent_half() {
     const uint32_t n = static_cast<uint32_t>(hist_.size());
     const uint32_t keep = n / 2u;
-    std::vector<uint32_t> tail(hist_.end() - keep, hist_.end());
+    rebase_buf_.assign(hist_.end() - keep, hist_.end());  // within the reserved capacity
     hist_.clear();
     prev_.clear();
     std::fill(last_pos_.begin(), last_pos_.end(), NONE);
     std::fill(count_.begin(), count_.end(), 0u);
-    for (uint32_t t : tail) push_token(t);
+    for (uint32_t t : rebase_buf_) push_token(t);
 }
 
 void SkeletonSam::append(uint32_t token) {
