@@ -2039,6 +2039,33 @@ void trace_spec_estimator(const KimiStepState* hs, const DSparkAcceptanceEstimat
                  est->counts[1], est->counts[2], est->counts[3], est->counts[4]);
 }
 
+// P2WIDE: one line per C=1 copy proposal of more than 16 rows, from its own budget of KIMI_SPEC_STEP_LOG lines.
+// gate=open|off: a wide step ran (bet = rows proposed, rows = rows verified after the page / budget limit, out =
+// tokens it emitted, elapsed_us = host time of the batched forward); gate=hold: the gate kept the proposal narrow and
+// the ordinary step that ran instead prints its own P2STEP line. kv is the root position as in P2STEP; src and
+// match are the gate's inputs (index: tokens the tail shares with the source, sam: SAM match length).
+uint64_t g_wide_trace_lines = 0u;
+
+void trace_wide_copy(uint32_t sid, uint32_t kv, const kimi::spec_boost::CopyBet& bet, uint32_t rows, uint32_t out,
+                     double elapsed_us) {
+    if (g_wide_trace_lines >= uint64_t(KIMI_SPEC_STEP_LOG)) return;
+    const unsigned long long n = g_wide_trace_lines++;
+    const long long t_us = std::chrono::duration_cast<std::chrono::microseconds>(
+        std::chrono::steady_clock::now().time_since_epoch()).count();
+    const char* src = bet.source == kimi::spec_boost::CopyBet::index ? "index" :
+                      bet.source == kimi::spec_boost::CopyBet::sam ? "sam" : "none";
+    const char* gate = bet.held ? "hold" : (kimi::kWideCopyGate ? "open" : "off");
+    std::fprintf(stderr, "P2WIDE n=%llu seq=%u kv=%u t_us=%lld src=%s match=%u bet=%u rows=%u out=%u elapsed_us=%.0f "
+                 "gate=%s\n", n, sid, kv, t_us, src, bet.match, bet.rows, rows, out, elapsed_us, gate);
+}
+
+// Rank 0, before an ordinary C=1 step: a proposal the gate held at this history length gets its P2WIDE line.
+void trace_wide_hold(const kimi::KimiEngine* eng, uint32_t sid, uint32_t kv) {
+    const auto& m = eng->batch_seqs[sid];
+    if (eng->cfg.rank == 0u && m.copy_bet.held && m.copy_history_len == m.all_tokens.size())
+        trace_wide_copy(sid, kv, m.copy_bet, 0u, 0u, 0.0);
+}
+
 void trace_spec_step(const KimiStepState* hs, const DSparkDraftTree& t, const uint32_t* acc_draft,
                      const uint32_t* acc_path, uint32_t n_draft, uint32_t total_out, uint32_t bonus,
                      uint32_t sam_bypassed, const SamFuseStats& sam) {
@@ -4553,11 +4580,21 @@ int32_t exec_isolated_copy(kimi::KimiEngine* eng, uint32_t sid, uint32_t pos, Ki
         if (eng->has_ctrl) rc = eng->sync_ctrl_status(rc);
         return rc == KIMI_BATCH_OK ? exec_batch_c1_fast_decode(eng, sid, out) : rc;
     }
+#if KIMI_SPEC_STEP_LOG > 0
+    const uint32_t rows = eng->copy_rows(sid, SCHED_MAX_BATCH_ROWS);
+    const auto t0 = std::chrono::steady_clock::now();
+#endif
     int32_t rc = eng->exec_batched_forward_v8(&sid, 1, res);
     unwind.armed = false;
     // An asynchronous commit failure must never surface as accepted tokens.
     if (!release_borrowed_arena(eng) && rc == KIMI_BATCH_OK) rc = KIMI_BATCH_ERR_CUDA;
     if (rc != KIMI_BATCH_OK) res->num_tokens = 0;
+#if KIMI_SPEC_STEP_LOG > 0
+    if (eng->cfg.rank == 0u) {
+        trace_wide_copy(sid, pos, eng->batch_seqs[sid].copy_bet, rows, res->num_tokens,
+                        std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count());
+    }
+#endif
     return rc;
 }
 
@@ -4623,6 +4660,9 @@ int32_t exec_batch_step_local(
             info.committed_pos + KIMI_MAX_DECODE_M < c1_cap) {
             if (eng->copy_rows(sid, SCHED_MAX_BATCH_ROWS))
                 return exec_isolated_copy(eng, sid, info.committed_pos, out_results);
+#if KIMI_SPEC_STEP_LOG > 0
+            trace_wide_hold(eng, sid, info.committed_pos);
+#endif
             return exec_batch_c1_fast_decode(eng, sid, out_results);
         }
     }

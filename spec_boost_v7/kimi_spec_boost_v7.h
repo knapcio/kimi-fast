@@ -100,9 +100,10 @@ KimiFastStatus sam_grace_ingest_corpus(SamGraceCtx* ctx, const uint32_t* tokens,
 // decide locally must not consult a corpus that only some ranks ingested.
 void sam_grace_set_session_only(SamGraceCtx* ctx, uint32_t session_only);
 
-// Copy up to 63 observed successors of a high-confidence suffix into caller storage.
+// Copy up to 63 observed successors of a high-confidence suffix into caller storage. When match_len is not null it
+// receives the matched suffix length of the returned copy (0 when nothing is copied).
 uint32_t sam_grace_wide_copy(const SamGraceCtx* ctx, const uint32_t* tail, uint32_t length,
-                             uint32_t* tokens, uint32_t capacity, uint32_t use_session);
+                             uint32_t* tokens, uint32_t capacity, uint32_t use_session, uint32_t* match_len);
 
 // Queries session SAM (and optional corpus SAM) for top-2 suffix continuation branches.
 KimiFastStatus sam_grace_query(const SamGraceCtx* ctx,

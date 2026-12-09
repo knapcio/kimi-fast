@@ -138,6 +138,17 @@ static_assert(std::is_integral<std::remove_cv_t<decltype(kRawBatchSamDraft)>>::v
               "KIMI_BATCH_SAM_DRAFT must be the integer constant 0 or 1");
 static constexpr bool kBatchSamDraft = kRawBatchSamDraft != 0 && kSamCommittedHistory;
 
+// Wide-copy gate (compile time, `-DKIMI_WIDE_COPY_GATE=0|1`, default in sched_v7/sched_v7.h): 1 verifies a copy as
+// a wide 17..64-row step only once the committed tail follows its source for spec_boost::copy_gate_min_match tokens
+// (spec_boost_v7/copy_index.hpp); 0 bets on every proposal as before. Changes the verify shapes every rank executes,
+// so SCHED_V7_DECISION_POLICY_VERSION differs between the settings.
+constexpr auto kRawWideCopyGate = (KIMI_WIDE_COPY_GATE);
+static_assert(std::is_integral<std::remove_cv_t<decltype(kRawWideCopyGate)>>::value &&
+                  !std::is_same<std::remove_cv_t<decltype(kRawWideCopyGate)>, bool>::value &&
+                  (kRawWideCopyGate == 0 || kRawWideCopyGate == 1),
+              "KIMI_WIDE_COPY_GATE must be the integer constant 0 or 1");
+static constexpr bool kWideCopyGate = kRawWideCopyGate != 0;
+
 // Checks of the per-sequence SAM wiring at the engine call sites (`-DKIMI_SEQ_SAM_CHECKS=1`; default 0 compiles them
 // out): fusion only on an index that holds exactly the committed tokens, SAM masks only on rows of the tree, the
 // bound C=1 index belongs to the sequence being stepped.
@@ -299,6 +310,9 @@ struct BatchSeqMeta {
     spec_boost::CopyIndex copy_index;
     uint32_t copy_tokens[KIMI_MAX_VERIFY_ROWS - 1u]{};
     uint32_t copy_history_len = 0, copy_count = 0;
+    // Proposal and gate verdict at copy_history_len (rank 0; the step log prints it). Derived from all_tokens like
+    // copy_count, so nothing here needs carrying across the C=1 / batched paths.
+    spec_boost::CopyBet copy_bet{};
     bool resume_c1 = false;
     bool     projected_taps = false;
     int32_t  dspark_slot        = -1;   // -1 = unallocated; 0..DSPARK_MULTI_KV_SLOTS-1
@@ -787,17 +801,24 @@ struct KimiEngine {
         if (m.copy_history_len != m.all_tokens.size()) {
             uint32_t src = 0;
             m.copy_history_len = uint32_t(m.all_tokens.size());
-            m.copy_count = m.copy_index.propose(m.all_tokens, SCHED_MAX_BATCH_ROWS, src);
-            if (m.copy_count) {
-                std::copy_n(m.all_tokens.data() + src, m.copy_count - 1, m.copy_tokens);
+            m.copy_bet = {};
+            m.copy_bet.rows = m.copy_index.propose(m.all_tokens, SCHED_MAX_BATCH_ROWS, src);
+            if (m.copy_bet.rows) {
+                std::copy_n(m.all_tokens.data() + src, m.copy_bet.rows - 1, m.copy_tokens);
+                m.copy_bet.source = spec_boost::CopyBet::index;
+                m.copy_bet.match = spec_boost::copy_back_match(m.all_tokens.data(), m.copy_history_len, src,
+                                                               spec_boost::CopyIndex::max_rows);
             } else {
                 // The session is read only when it is this sequence's (the C=1 mirror); otherwise only the (empty)
                 // corpus is, so no other sequence's index is touched.
                 const bool own = c1_mirror_seq_id == sid;
                 const uint32_t n = sam_grace_wide_copy(own ? c1_sam() : sam_ctx, m.all_tokens.data(),
-                                                      m.copy_history_len, m.copy_tokens, SCHED_MAX_BATCH_ROWS - 1u, own);
-                if (n) m.copy_count = n + 1u;
+                                                      m.copy_history_len, m.copy_tokens, SCHED_MAX_BATCH_ROWS - 1u, own,
+                                                      &m.copy_bet.match);
+                if (n) m.copy_bet = {n + 1u, m.copy_bet.match, spec_boost::CopyBet::sam, false};
             }
+            // A held index proposal does not fall back to SAM: the step stays narrow.
+            m.copy_count = spec_boost::copy_gate_rows(m.copy_bet, kWideCopyGate);
         }
         return std::min(limit, m.copy_count);
     }
