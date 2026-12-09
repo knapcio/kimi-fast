@@ -6,6 +6,7 @@
 #include <cstring>
 #include <fcntl.h>
 #include <string>
+#include <sys/stat.h>
 #include <unistd.h>
 
 static void print_usage(const char* prog) {
@@ -13,6 +14,8 @@ static void print_usage(const char* prog) {
         "Usage:\n"
         "  Pack:   %s --model <exlr8-k1p5-dir> --out <rank.kimi> [options]\n"
         "  Verify: %s --verify <rank.kimi> [--threads N] [--alloc-threads N] [--verify-tensors]\n"
+        "Packing writes a unique staged file next to <out> and renames it over <out> only once it is complete\n"
+        "and synced, so a failed run leaves an existing <out> untouched (needs free space for both meanwhile).\n"
         "Options:\n"
         "  --dspark <dir>         Optional DSpark checkpoint directory\n"
         "  --rank <0..5>          TP6 rank index (default: 0)\n"
@@ -103,6 +106,35 @@ static int run_verify(const std::string& path, uint32_t io_threads, uint32_t all
                 st.effective_gbps, st.total_gbps,
                 cached_delta_mb, avail_delta_mb, (unsigned long long)read_self_rss_mb());
     lp.clear();
+    return 0;
+}
+
+// Default (full layout): packs into a unique staged file next to <out> and renames it over <out> once it is
+// complete and fsynced. Until then an existing <out> stays intact; on any failure the staged file is removed.
+static int pack_full(kimi_v6::PackV6Options opts, kimi_v6::PackV6Summary& sum) {
+    const std::string final_out = opts.out_path;
+    std::string why;
+    struct stat st{};
+    if (::lstat(final_out.c_str(), &st) == 0 && !S_ISREG(st.st_mode)) {
+        std::fprintf(stderr, "[kimi_pack_v6] %s exists and is not a regular file (%s); pass the real file path\n",
+                     final_out.c_str(), S_ISLNK(st.st_mode) ? "symlink" : "not a file");
+        return 1;
+    }
+    kimi_v6::StagedFile staged;
+    if (!staged.create(final_out, "partial", why)) {
+        std::fprintf(stderr, "[kimi_pack_v6] %s\n", why.c_str());
+        return 1;
+    }
+    opts.out_path = staged.path();
+    if (!kimi_v6::pack_shard_v6(opts, &sum)) {
+        std::fprintf(stderr, "[kimi_pack_v6] FAILED! (%s left unchanged)\n", final_out.c_str());
+        return 1;
+    }
+    if (!staged.publish_replace(final_out, why)) {
+        std::fprintf(stderr, "[kimi_pack_v6] FAILED: %s\n", why.c_str());
+        return 1;
+    }
+    if (opts.verbose) std::printf("[kimi_pack_v6] Published %s\n", final_out.c_str());
     return 0;
 }
 
@@ -209,9 +241,9 @@ int main(int argc, char** argv) {
     if (compact_expert_scales) {
         const int rc = pack_compact(opts, sum);
         if (rc != 0) return rc;
-    } else if (!kimi_v6::pack_shard_v6(opts, &sum)) {
-        std::fprintf(stderr, "[kimi_pack_v6] FAILED!\n");
-        return 1;
+    } else {
+        const int rc = pack_full(opts, sum);
+        if (rc != 0) return rc;
     }
     if (opts.use_ec_mxfp8 && opts.verbose) {
         std::printf("[kimi_pack_v6] Average EC-MXFP8 density: %.3f bits/weight\n", sum.avg_ec_bpw);

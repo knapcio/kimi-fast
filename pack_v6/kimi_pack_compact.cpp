@@ -121,7 +121,7 @@ std::string StagedFile::reopen_path() const {
     return path_;
 }
 
-bool StagedFile::publish(const std::string& dst, std::string& why) {
+bool StagedFile::prepare_publish(std::string& why) {
     if (fd_.get() < 0 || published_) {
         why = "nothing staged to publish";
         return false;
@@ -132,6 +132,11 @@ bool StagedFile::publish(const std::string& dst, std::string& why) {
         why = "cannot set the mode of " + path_ + ": " + errno_str();
         return false;
     }
+    return true;
+}
+
+bool StagedFile::publish(const std::string& dst, std::string& why) {
+    if (!prepare_publish(why)) return false;
     int rc = -1;
 #ifdef __linux__
     // Link the inode this object holds open, not whatever the staged name refers to now.
@@ -157,6 +162,25 @@ bool StagedFile::publish(const std::string& dst, std::string& why) {
     if (owns_path()) ::unlink(path_.c_str());
     UniqueFd dir(::open(dir_of(dst).c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC));
     if (dir.get() >= 0) ::fsync(dir.get());
+    return true;
+}
+
+bool StagedFile::publish_replace(const std::string& dst, std::string& why) {
+    if (!prepare_publish(why)) return false;
+    if (!owns_path()) {
+        why = "staged file " + path_ + " was replaced; not publishing";
+        return false;
+    }
+    if (::rename(path_.c_str(), dst.c_str()) != 0) {
+        why = "cannot publish " + dst + " (rename): " + errno_str();
+        return false;
+    }
+    published_ = true;
+    UniqueFd dir(::open(dir_of(dst).c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC));
+    if (dir.get() < 0 || ::fsync(dir.get()) != 0) {
+        why = dst + " is in place but syncing its directory failed: " + errno_str();
+        return false;
+    }
     return true;
 }
 
