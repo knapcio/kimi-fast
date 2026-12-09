@@ -43,7 +43,10 @@ extern "C" {
 #define KIMI_BATCH_ERR_NOT_FOUND    (-11)  // Unknown or already-released seq_id
 #define KIMI_BATCH_ERR_STATE        (-12)  // Invalid sequence lifecycle state
 #define KIMI_BATCH_ERR_HOST_OOM     (-13)  // A rank could not allocate host memory for this request;
-                                           // every rank rejected it before creating any state
+                                           // every rank rejected it before creating any state.
+                                           // Added without an ABI version bump: a front must treat it
+                                           // as a per-request rejection (not fatal), so deploy the
+                                           // front and this library together.
 
 // Opaque native engine handle (matches include/kimi_fast.h)
 typedef struct KimiFastHandle KimiFastHandle;

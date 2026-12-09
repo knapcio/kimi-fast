@@ -330,17 +330,22 @@ SchedStatus sched_v7_init(const SchedConfig* cfg, SchedEngine** out_eng) {
     eng->physical_plan  = plan;
     eng->kv_page_bytes  = plan.kv_page_bytes_per_logical;
     eng->kda_slot_bytes = plan.kda_slot_bytes;
-    eng->kv_pool.init(cfg->kv_phys_pages, plan.world_size, eng->cfg.repl_kv_pages);
-    eng->kda_pool.init(cfg->kda_slab_slots);
-    eng->seqs.resize(cfg->max_seqs);
-    for (uint32_t i = 0; i < cfg->max_seqs; i++) {
-        eng->seqs[i].seq_id = i;
-        eng->seqs[i].state  = SCHED_SEQ_FREE;
-        // Full capacity up front: sequence creation and page growth then never allocate.
-        eng->seqs[i].kv_pages.reserve(cfg->max_seq_pages);
-        eng->seqs[i].pinned_prefix_nodes.reserve(cfg->max_seq_pages);
+    try {
+        eng->kv_pool.init(cfg->kv_phys_pages, plan.world_size, eng->cfg.repl_kv_pages);
+        eng->kda_pool.init(cfg->kda_slab_slots);
+        eng->seqs.resize(cfg->max_seqs);
+        for (uint32_t i = 0; i < cfg->max_seqs; i++) {
+            eng->seqs[i].seq_id = i;
+            eng->seqs[i].state  = SCHED_SEQ_FREE;
+            // Full capacity up front: sequence creation and page growth then never allocate.
+            eng->seqs[i].kv_pages.reserve(cfg->max_seq_pages);
+            eng->seqs[i].pinned_prefix_nodes.reserve(cfg->max_seq_pages);
+        }
+        eng->prefix_cache.match_scratch.reserve(cfg->max_seq_pages);
+    } catch (const std::bad_alloc&) {
+        sched_v7_free(eng);  // nothing on the GPU yet; frees the partly built host containers
+        return SCHED_ERR_OOM;
     }
-    eng->prefix_cache.match_scratch.reserve(cfg->max_seq_pages);
 
     // Allocate shared ExecutionArena + exact mode-matched GPU slabs if requested
     if (cfg->allocate_gpu_slabs) {

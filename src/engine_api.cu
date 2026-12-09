@@ -773,12 +773,12 @@ struct EngineInit {
 
     KimiFastStatus init_communication() {
         // 3. Initialize comm_v5 Dual-Rail CX-7 Mesh!
-        if (cfg->world_size > 1 && cfg->rdma_devs && cfg->rdma_devs[0] != '\0' &&
-            cfg->peers && cfg->peers[0] != '\0') {
+        if (cfg->world_size > 1 && cfg->peers && cfg->peers[0] != '\0') {
+            const char* verbs = cfg->rdma_devs ? cfg->rdma_devs : "";  // empty fails the two-entry check
             VerbsRails rails;
             std::string verr;
-            if (!parse_verbs(cfg->rdma_devs, rails, verr)) {
-                std::fprintf(stderr, "[kimi_fast] invalid --verbs \"%s\": %s\n", cfg->rdma_devs, verr.c_str());
+            if (!parse_verbs(verbs, rails, verr)) {
+                std::fprintf(stderr, "[kimi_fast] invalid --verbs \"%s\": %s\n", verbs, verr.c_str());
                 delete eng;
                 return KIMI_FAST_ERR_INVALID_ARG;
             }
@@ -1092,10 +1092,14 @@ struct EngineInit {
                                 (nvme_dir_set ? (1u << 26) : 0u);
             local_d.pf_v7_chunk_m         = eng->pf_v7_chunk_m;
             local_d.kda_slab_slots        = kda_slots_cfg;
+            // Bit 27: the acquire fence is the one-byte AND vote (agree_acquire_fence), so ranks with the older
+            // status-broadcast fence refuse to start together. Control protocol only: the NVMe fingerprint keeps
+            // just bit 0 of this field.
             local_d.spec_dyn_m            = 1u |
                                             (((eng->conc_pf_chunk >> SCHED_PAGE_SHIFT) & 0x1Fu) << 1u) |
                                             ((eng->conc_pf_min_rem & 0x1FFFu) << 6u) |
-                                            ((eng->conc_pf_dec_burst & 0x7Fu) << 19u);
+                                            ((eng->conc_pf_dec_burst & 0x7Fu) << 19u) |
+                                            (1u << 27u);
             std::memcpy(&local_d.spec_dyn_m4_bits, &eng->spec_dyn_m4_conf, sizeof(uint32_t));
             std::memcpy(&local_d.spec_dyn_m8_bits, &eng->spec_dyn_m8_conf, sizeof(uint32_t));
             local_d.decode_split_shared   = eng->opt_decode_split_shared;
@@ -4812,10 +4816,12 @@ int32_t kimi_fast_query_caps(KimiFastHandle* h, KimiFastCaps* out_caps) {
 
 // Every allocation that can fail before the acquire fence is agreed there, so an exception that
 // escapes an acquire comes from after it and may leave rank 0 and the followers out of step: stop
-// the mesh (followers fail their next control read) and return a status the front treats as fatal.
+// the mesh, close the control channel so followers fail their pending read at once, and return a
+// status the front treats as fatal.
 static int32_t acquire_exception_status(KimiFastHandle* h, int32_t local_rc) {
     if (h && h->eng && h->eng->has_ctrl && h->eng->comm) {
         kimi_comm_v5_inject_error(h->eng->comm, COMM_V5_ERR_STOPPED);
+        kimi_comm_v5_close_ctrl(h->eng->comm);
         return KIMI_BATCH_ERR_RDMA;
     }
     return local_rc;

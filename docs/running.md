@@ -278,8 +278,10 @@ running on a node.
 - **`--verbs`:** exactly two comma-separated `<ib_dev>[:<gid_idx>]` entries, rail 0 then rail 1, for your two
   ConnectX-7 RoCE rails. Each rail uses its own GID index, a decimal `0`–`255`. An omitted index means `3` on rail 0
   and rail 0's index on rail 1. Startup fails on a single entry, more than two entries, an empty device name, a
-  malformed index (`dev:`, `dev:4x`, `dev:-1`, `dev:256`), or an index that holds an all-zero GID. Find the device
-  names and RoCE v2 GID indices on each Spark with `ibv_devinfo -v`, or `rdma link show` and `show_gids`
+  malformed index (`dev:`, `dev:4x`, `dev:-1`, `dev:256`), or an index that holds an all-zero GID. The engine checks
+  `--verbs` when it initialises the RDMA layer, which happens on every launch with more than one rank and a
+  non-empty `--peers`; an explicit empty `--verbs ""` there is rejected. Single-rank runs ignore `--verbs`. Find the
+  device names and RoCE v2 GID indices on each Spark with `ibv_devinfo -v`, or `rdma link show` and `show_gids`
   ([section 13](#find-the-roce-gid-index)).
 
 ### Scripted start and stop
@@ -645,8 +647,11 @@ settings are clamped by the engine's unified-RAM guard.
 - A request head must arrive within `30 s` (this also closes idle keep-alive connections) and the request body within
   `60 s` (`408` otherwise). Neither limit applies while a response is being generated or streamed.
 - Queue overload (`max_in_flight=64`) is rejected with HTTP `503` before prompt tokenization.
-- If any rank cannot allocate host memory for a request's buffers, every rank rejects that request before creating
-  state: HTTP `503` (`overloaded`) without streaming, an error event with streaming. The engine stays healthy.
+- If a rank cannot allocate a request's host buffers in the check that runs before any rank creates the sequence,
+  every rank rejects that request: HTTP `503` (`overloaded`) without streaming, an error event with streaming, and
+  the engine stays healthy. A host allocation failure after that point (in scheduler sequence creation or while
+  publishing an NVMe-restored prefix) is fatal: the request fails with an engine error and the engine is marked
+  unhealthy.
 
 **Not supported**
 

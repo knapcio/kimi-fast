@@ -506,7 +506,7 @@ ibv_context* open_hca_by_name(const char* name) {
 
 int rail_gid_idx(const CommV5Config* cfg, uint32_t rail) {
     const int rail0 = (cfg->gid_idx >= 0) ? cfg->gid_idx : 3;
-    return (rail == 1u && cfg->gid_idx1_set != 0u) ? cfg->gid_idx1 : rail0;
+    return (rail == 1u && (cfg->gid_idx1_set != 0u || cfg->gid_idx1 != 0)) ? cfg->gid_idx1 : rail0;
 }
 
 bool gid_is_zero(const ibv_gid& gid) {
@@ -2104,6 +2104,13 @@ void kimi_comm_v5_inject_error(CommV5Handle* handle, CommV5Status err_code) {
     handle->record_err(err_code);
 }
 
+void kimi_comm_v5_close_ctrl(CommV5Handle* handle) {
+    if (!handle) return;
+    for (int& cfd : handle->ctrl_fds) {
+        if (cfd >= 0) { ::close(cfd); cfd = -1; }
+    }
+}
+
 CommV5Status kimi_comm_v5_set_initial_seq(CommV5Handle* handle, uint64_t start_seq) {
     if (!handle || !handle->dev.ctl) return COMM_V5_ERR_INVALID_ARG;
     if (handle->dev.loopback_mode == 0u) return COMM_V5_ERR_INVALID_ARG;
@@ -2251,21 +2258,18 @@ int kimi_comm_v5_ctrl_allreduce_and_bytes(
             return 0;
         }
         std::memmove(global_out, local_in, len);
-        std::vector<uint8_t> peer_buf;
-        try {
-            peer_buf.resize(len);
-        } catch (...) {
-            for (int& cfd : handle->ctrl_fds) { if (cfd >= 0) { ::close(cfd); cfd = -1; } }
-            if (!ctl_has_fault(handle->dev.ctl)) handle->record_err(COMM_V5_ERR_ALLOC);
-            return 0;
-        }
+        // Fixed stack chunk: the acquire fence votes through here when the host is out of memory.
+        uint8_t peer_buf[512];
         for (int& fd : handle->ctrl_fds) {
-            if (fd < 0 || !tcp_recv_all(fd, peer_buf.data(), len, deadline, handle->dev.ctl)) {
-                for (int& cfd : handle->ctrl_fds) { if (cfd >= 0) { ::close(cfd); cfd = -1; } }
-                if (!ctl_has_fault(handle->dev.ctl)) handle->record_err(COMM_V5_ERR_TCP_BOOTSTRAP);
-                return 0;
+            for (size_t off = 0u; off < len; off += sizeof(peer_buf)) {
+                const size_t n = std::min(len - off, sizeof(peer_buf));
+                if (fd < 0 || !tcp_recv_all(fd, peer_buf, n, deadline, handle->dev.ctl)) {
+                    for (int& cfd : handle->ctrl_fds) { if (cfd >= 0) { ::close(cfd); cfd = -1; } }
+                    if (!ctl_has_fault(handle->dev.ctl)) handle->record_err(COMM_V5_ERR_TCP_BOOTSTRAP);
+                    return 0;
+                }
+                for (size_t i = 0u; i < n; i++) global_out[off + i] &= peer_buf[i];
             }
-            for (size_t i = 0u; i < len; i++) global_out[i] &= peer_buf[i];
         }
         return kimi_comm_v5_bcast_ctrl(handle, global_out, len);
     } else {
