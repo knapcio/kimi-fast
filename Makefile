@@ -214,8 +214,8 @@ z2b-spill-check: build/z2b_ptxas.log
 build/test_wide_single_read: bench/test_wide_single_read.cu $(LIB_OBJS) $(ALL_LIBS) | build
 	$(NVCC) $(NVCCFLAGS) bench/test_wide_single_read.cu $(LIB_OBJS) $(ALL_LIBS) $(LDFLAGS) -o $@
 
-build/test_gumbel_golden: bench/test_gumbel_golden.cu src/kernels_extra_dspark.o | build
-	$(NVCC) $(NVCCFLAGS) bench/test_gumbel_golden.cu src/kernels_extra_dspark.o $(LDFLAGS) -o $@
+build/test_gumbel_golden: bench/test_gumbel_golden.cu src/kernels_extra_dspark.o src/kernels_attnres_router.o | build
+	$(NVCC) $(NVCCFLAGS) bench/test_gumbel_golden.cu src/kernels_extra_dspark.o src/kernels_attnres_router.o $(LDFLAGS) -o $@
 
 build/test_kda_ares_parity: bench/test_kda_ares_parity.cu src/kernels_kda_mla.o src/kernels_attnres_router.o | build
 	$(NVCC) $(NVCCFLAGS) bench/test_kda_ares_parity.cu src/kernels_kda_mla.o src/kernels_attnres_router.o $(LDFLAGS) -o $@

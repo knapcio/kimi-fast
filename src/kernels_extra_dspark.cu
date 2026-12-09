@@ -330,8 +330,9 @@ void launch_vocab_local_argmax(const __nv_bfloat16* logits, uint32_t vocab_offse
                                float* out_val, uint32_t* out_id,
                                const KimiStepState* d_state, uint32_t explicit_m, cudaStream_t stream) {
     uint32_t gm = (explicit_m > 0u) ? explicit_m : KIMI_MAX_DECODE_M;
-    (void)launch_pdl(dim3(gm), dim3(256u), 0u, stream, kimi_vocab_local_argmax_kernel,
-                     logits, vocab_offset, local_vocab, out_val, out_id, d_state, explicit_m);
+    // The callers ignore the result, so latch a failed launch for the step-boundary check.
+    latch_launch_error(launch_pdl(dim3(gm), dim3(256u), 0u, stream, kimi_vocab_local_argmax_kernel,
+                                  logits, vocab_offset, local_vocab, out_val, out_id, d_state, explicit_m));
 }
 
 // 4c. Exact Opt-In Per-Rank Top-K (up to 20) + Exact FP64 Local Logsumexp Shard Extraction

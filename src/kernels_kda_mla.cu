@@ -1944,10 +1944,6 @@ void kimi_batched_kda_step_quant_kernel(
     uint32_t si = blockIdx.y;
     if (h >= KIMI_HEADS_TP6 || si >= num_seqs) return;
 
-    uint32_t r0    = seq_starts[si];
-    uint32_t count = seq_counts[si];
-    if (count == 0u) return;
-
     uint32_t tid  = threadIdx.x;
     uint32_t warp = tid >> 5u;
     uint32_t lane = tid & 31u;
@@ -1974,7 +1970,11 @@ void kimi_batched_kda_step_quant_kernel(
     float dtb   = dt_bias[ch];
     float a_exp = expf(a_log[h]);
     float on_w  = __bfloat162float(o_norm[tid]);
+    // seq_starts / seq_counts may be written by the predecessor: read them only after pdl_wait().
     pdl_wait();
+    const uint32_t r0    = seq_starts[si];
+    const uint32_t count = seq_counts[si];
+    if (count == 0u) return;
     pdl_launch_dependents();
 
     constexpr uint64_t state_layer_stride = 16ull * 128ull * 128ull;
