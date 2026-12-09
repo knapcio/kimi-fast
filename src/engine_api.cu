@@ -349,6 +349,52 @@ cudaError_t host_mem_available_bytes(uint64_t& available) {
 }
 #endif
 
+// `--verbs` holds exactly two entries, `<dev0>[:<gid>],<dev1>[:<gid>]`. A missing rail-0 index means 3
+// and a missing rail-1 index means rail 0's. An index is a decimal 0..255 (the QP source GID index is
+// 8-bit).
+struct VerbsRails {
+    std::string dev[2];
+    int gid[2] = {3, 3};
+};
+
+bool parse_gid_index(const std::string& s, int& out) {
+    if (s.empty() || s.size() > 3u) return false;
+    int v = 0;
+    for (char c : s) {
+        if (c < '0' || c > '9') return false;
+        v = v * 10 + (c - '0');
+    }
+    if (v > 255) return false;
+    out = v;
+    return true;
+}
+
+bool parse_verbs(const std::string& csv, VerbsRails& out, std::string& err) {
+    const size_t comma = csv.find(',');
+    if (comma == std::string::npos || csv.find(',', comma + 1) != std::string::npos) {
+        err = "expected exactly two entries <dev0>[:<gid>],<dev1>[:<gid>]";
+        return false;
+    }
+    const std::string entries[2] = {csv.substr(0, comma), csv.substr(comma + 1)};
+    bool has_gid1 = false;
+    for (int r = 0; r < 2; r++) {
+        const size_t colon = entries[r].find(':');
+        out.dev[r] = entries[r].substr(0, colon);
+        if (out.dev[r].empty()) {
+            err = "empty device name in \"" + entries[r] + "\"";
+            return false;
+        }
+        if (colon == std::string::npos) continue;
+        if (!parse_gid_index(entries[r].substr(colon + 1), out.gid[r])) {
+            err = "GID index in \"" + entries[r] + "\" must be a decimal number 0..255";
+            return false;
+        }
+        if (r == 1) has_gid1 = true;
+    }
+    if (!has_gid1) out.gid[1] = out.gid[0];
+    return true;
+}
+
 struct EngineInit {
     kimi::KimiEngine* eng;
     const KimiFastConfig* cfg;
@@ -729,33 +775,21 @@ struct EngineInit {
         // 3. Initialize comm_v5 Dual-Rail CX-7 Mesh!
         if (cfg->world_size > 1 && cfg->rdma_devs && cfg->rdma_devs[0] != '\0' &&
             cfg->peers && cfg->peers[0] != '\0') {
-            std::string dev0 = "rocep1s0f0", dev1 = "roceP2p1s0f0";
-            int gid = 3, gid1 = -1;
-            std::string rd(cfg->rdma_devs);
-            auto comma = rd.find(',');
-            if (comma != std::string::npos) {
-                std::string p0 = rd.substr(0, comma);
-                std::string p1 = rd.substr(comma + 1);
-                auto c0 = p0.find(':');
-                if (c0 != std::string::npos) { dev0 = p0.substr(0, c0); gid = std::atoi(p0.substr(c0 + 1).c_str()); }
-                else dev0 = p0;
-                auto c1 = p1.find(':');
-                if (c1 != std::string::npos) { dev1 = p1.substr(0, c1); gid1 = std::atoi(p1.substr(c1 + 1).c_str()); }
-                else dev1 = p1;
-            }
-            if (gid1 == 0 && gid != 0) {
-                std::fprintf(stderr, "[kimi_fast] --verbs: GID index 0 on the second rail is only supported "
-                                     "when the first rail also uses 0\n");
+            VerbsRails rails;
+            std::string verr;
+            if (!parse_verbs(cfg->rdma_devs, rails, verr)) {
+                std::fprintf(stderr, "[kimi_fast] invalid --verbs \"%s\": %s\n", cfg->rdma_devs, verr.c_str());
                 delete eng;
                 return KIMI_FAST_ERR_INVALID_ARG;
             }
             CommV5Config ccfg{};
             ccfg.rank               = cfg->rank;
             ccfg.world_size         = cfg->world_size;
-            ccfg.dev0               = dev0.c_str();
-            ccfg.dev1               = dev1.c_str();
-            ccfg.gid_idx            = gid;
-            ccfg.gid_idx1           = (gid1 > 0) ? gid1 : gid;
+            ccfg.dev0               = rails.dev[0].c_str();
+            ccfg.dev1               = rails.dev[1].c_str();
+            ccfg.gid_idx            = rails.gid[0];
+            ccfg.gid_idx1           = rails.gid[1];
+            ccfg.gid_idx1_set       = 1u;
             ccfg.peers_csv          = cfg->peers;
             ccfg.max_send_wr        = 64u;
             ccfg.signal_interval    = 1u;  // v6: signal every collective WR (zero 0-byte tail-flush doorbells!)

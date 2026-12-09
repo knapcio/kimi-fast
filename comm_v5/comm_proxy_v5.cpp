@@ -506,7 +506,7 @@ ibv_context* open_hca_by_name(const char* name) {
 
 int rail_gid_idx(const CommV5Config* cfg, uint32_t rail) {
     const int rail0 = (cfg->gid_idx >= 0) ? cfg->gid_idx : 3;
-    return (rail == 1u && cfg->gid_idx1 > 0) ? cfg->gid_idx1 : rail0;
+    return (rail == 1u && cfg->gid_idx1_set != 0u) ? cfg->gid_idx1 : rail0;
 }
 
 bool gid_is_zero(const ibv_gid& gid) {
