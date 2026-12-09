@@ -50,9 +50,23 @@ const uint32_t* meta_mask(const kimi_v7::MoeV7SignMeta* metas, uint32_t l, size_
 bool MoeDecodeWhtTable::build(const uint8_t* const* blobs, uint32_t num_layers, bool use_in, bool use_out,
                               cudaStream_t stream, const MoeLayout* layouts) {
     release();
+    error = cudaSuccess;
     if (blobs == nullptr || num_layers == 0u || num_layers > KIMI_NUM_LAYERS || !(use_in || use_out)) return true;
+    bool any_blob = false;
+    for (uint32_t l = 0u; l < num_layers; l++) any_blob = any_blob || blobs[l] != nullptr;
+    if (!any_blob) return true;  // dense-only: no MoE layer, nothing to factor or allocate
+    // Every failure below records its CUDA status once in `error` (the verifier launcher leaves it pending).
+    const auto fail = [this](cudaError_t e) {
+        const cudaError_t pending = cudaGetLastError();
+        error = (e != cudaSuccess) ? e : ((pending != cudaSuccess) ? pending : cudaErrorUnknown);
+        release();
+        return false;
+    };
     const size_t mb = meta_bytes(num_layers);
-    if (cudaMalloc(&meta_mem, mb + kXWhtBytes) != cudaSuccess) { meta_mem = nullptr; return false; }
+    if (const cudaError_t e = cudaMalloc(&meta_mem, mb + kXWhtBytes); e != cudaSuccess) {
+        meta_mem = nullptr;
+        return fail(e);
+    }
     auto* metas = static_cast<kimi_v7::MoeV7SignMeta*>(meta_mem);
     float* x_wht = reinterpret_cast<float*>(static_cast<uint8_t*>(meta_mem) + mb);
 
@@ -62,17 +76,16 @@ bool MoeDecodeWhtTable::build(const uint8_t* const* blobs, uint32_t num_layers, 
         n_moe++;
         const MoeLayout ly = layouts ? layouts[l] : MoeLayout::Full;
         if (!kimi_v7::launch_moe_v7_verify_signs(blobs[l], metas + l, use_in, use_out, stream, ly)) {
-            release();
-            return false;
+            return fail(cudaSuccess);
         }
     }
     std::vector<kimi_v7::MoeV7SignMeta> h_meta(num_layers);
-    if (cudaMemcpyAsync(h_meta.data(), metas, size_t(num_layers) * sizeof(kimi_v7::MoeV7SignMeta),
-                        cudaMemcpyDeviceToHost, stream) != cudaSuccess ||
-        cudaStreamSynchronize(stream) != cudaSuccess) {
-        release();
-        return false;
+    if (const cudaError_t e = cudaMemcpyAsync(h_meta.data(), metas, size_t(num_layers) * sizeof(kimi_v7::MoeV7SignMeta),
+                                              cudaMemcpyDeviceToHost, stream);
+        e != cudaSuccess) {
+        return fail(e);
     }
+    if (const cudaError_t e = cudaStreamSynchronize(stream); e != cudaSuccess) return fail(e);
 
     // 2. Compact magnitude records only for layers with at least one verified side.
     std::vector<uint32_t> fact;
@@ -81,7 +94,10 @@ bool MoeDecodeWhtTable::build(const uint8_t* const* blobs, uint32_t num_layers, 
     }
     bytes = mb + kXWhtBytes;
     if (!fact.empty()) {
-        if (cudaMalloc(&mag_mem, fact.size() * kLayerMagsB) != cudaSuccess) { mag_mem = nullptr; release(); return false; }
+        if (const cudaError_t e = cudaMalloc(&mag_mem, fact.size() * kLayerMagsB); e != cudaSuccess) {
+            mag_mem = nullptr;
+            return fail(e);
+        }
         bytes += fact.size() * kLayerMagsB;
     }
     for (size_t i = 0u; i < fact.size(); i++) {
@@ -98,10 +114,8 @@ bool MoeDecodeWhtTable::build(const uint8_t* const* blobs, uint32_t num_layers, 
         n_in_ok  += h_meta[l].sign_in_ok  ? 1u : 0u;
         n_out_ok += h_meta[l].sign_out_ok ? 1u : 0u;
     }
-    if (cudaGetLastError() != cudaSuccess || cudaStreamSynchronize(stream) != cudaSuccess) {
-        release();
-        return false;
-    }
+    if (const cudaError_t e = cudaGetLastError(); e != cudaSuccess) return fail(e);
+    if (const cudaError_t e = cudaStreamSynchronize(stream); e != cudaSuccess) return fail(e);
     return true;
 }
 #endif  // KIMI_HAS_PREFILL_V7

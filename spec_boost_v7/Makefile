@@ -18,16 +18,12 @@ else
 HOST_CXXFLAGS := -O2 -std=c++17 -I. -I../include -I../dspark_tree -I$(CUDA_HOME)/include -Wall -Wextra
 endif
 
-# The top-level build passes its EXTRA_CXXFLAGS (e.g. -DKIMI_HORIZON_STEP_MS=84.6) and its flag stamp as FLAGS_STAMP.
-# test_spec_horizon_host stays the frozen default-model regression (no EXTRA_CXXFLAGS); test_spec_horizon_selected_host
-# is built with them and re-built on a flag change, so it checks the cost model the engine objects were built with.
-# Standalone runs keep their own stamp.
+# The top-level build passes its EXTRA_CXXFLAGS (e.g. -DKIMI_HORIZON_STEP_MS=84.6). test_spec_horizon_host stays the
+# frozen default-model regression (no EXTRA_CXXFLAGS); test_spec_horizon_selected_host is built with them. Its one flag
+# stamp lives here and is rewritten whenever the flags differ from its last build, standalone or from the top level,
+# so the binary always matches the flags of the latest invocation.
 EXTRA_CXXFLAGS ?=
-FLAGS_STAMP    ?=
-ifeq ($(strip $(FLAGS_STAMP)),)
-LOCAL_FLAGS_STAMP := 1
-FLAGS_STAMP       := extra_cxxflags.stamp
-endif
+FLAGS_STAMP    := extra_cxxflags.stamp
 
 HDRS := kimi_spec_boost_v7.h ../include/kimi_fast.h ../dspark_tree/kimi_dspark_tree.h
 OBJS := sam_grace.o skeleton_sam.o draft_rls.o spec_coupled.o dspark_online_ttt.o
@@ -42,11 +38,8 @@ all: libkimi_spec_boost_v7.a test_spec_boost_v7 test_wave_l2_host test_spec_hori
      test_spec_horizon_selected_host test_c1_prime_host test_sam_history_host
 
 FORCE:
-ifdef LOCAL_FLAGS_STAMP
-# Rewritten only when EXTRA_CXXFLAGS differs from the last build.
 $(FLAGS_STAMP): FORCE
 	@printf '%s\n' '$(EXTRA_CXXFLAGS)' | cmp -s - $@ || printf '%s\n' '$(EXTRA_CXXFLAGS)' > $@
-endif
 
 sam_grace.o: sam_grace.cpp sam_grace.hpp skeleton_sam.hpp $(HDRS)
 	$(CXX) $(CXXFLAGS) -c $< -o $@

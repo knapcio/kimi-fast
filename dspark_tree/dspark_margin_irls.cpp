@@ -52,6 +52,15 @@ inline void accumulate_obs_f64(DSparkAcceptanceEstimator* est, uint32_t depth,
 
 extern "C" {
 
+void dspark_acceptance_estimator_build_prior(DSparkEstimatorBuildPrior* out) {
+    if (!out) return;
+    out->margin_slope = DSPARK_WARM_MARGIN_SLOPE;
+    for (uint32_t k = 0u; k < DSPARK_IRLS_NUM_BINS; k++) out->margin_intercepts[k] = kWarmMarginIntercepts[k];
+    out->refit_interval = DSPARK_IRLS_REFIT_INTERVAL;
+    out->warm_counts    = DSPARK_IRLS_WARM_COUNTS;
+    out->warm_curvature = DSPARK_IRLS_WARM_CURVATURE;
+}
+
 void dspark_acceptance_estimator_init(
     DSparkAcceptanceEstimator* est,
     uint32_t warm_start,

@@ -430,6 +430,7 @@ struct EngineInit {
     uint32_t spec_B = 12u, spec_W = 4u, spec_D = 7u;
     uint32_t cache_budget = 6u, cache_depth = 5u, cache_pool_tokens{};
     static constexpr uint32_t spec_passes = KIMI_SPEC_PASSES;
+    uint32_t lib_passes{}, lib_band_lo{}, lib_band_hi{};  // dspark_tree_build_config() of the linked drafter
     const char* nvme_dir_env{};
     bool nvme_dir_set{};
     kimi::StartupDigest local_d{};
@@ -590,7 +591,20 @@ struct EngineInit {
             if (raw_c < SCHED_PAGE_TOKENS) raw_c = SCHED_PAGE_TOKENS;
             eng->conc_pf_chunk = raw_c;
         }
-        return KIMI_FAST_OK;
+        return check_dspark_build_config();
+    }
+
+    // The drafter's pass count and pass-2 band are compiled into libdspark_tree (dspark_tree_builder.cpp); the engine
+    // passes its own pass count in DSparkDraftConfig. A library built with other flags than this object (a separate
+    // standalone build) would run a mixed configuration, so it is rejected; the digest advertises the library's values.
+    KimiFastStatus check_dspark_build_config() {
+        dspark_tree_build_config(&lib_passes, &lib_band_lo, &lib_band_hi);
+        if (lib_passes == spec_passes) return KIMI_FAST_OK;
+        std::fprintf(stderr, "[kimi_fast r%u] libdspark_tree was built with KIMI_SPEC_PASSES=%u (band [%u, %u]) but the "
+                     "engine with KIMI_SPEC_PASSES=%u; rebuild both with the same EXTRA_CXXFLAGS\n",
+                     cfg->rank, lib_passes, lib_band_lo, lib_band_hi, spec_passes);
+        delete eng;
+        return KIMI_FAST_ERR_INVALID_ARG;
     }
 
     KimiFastStatus load_weights_and_state() {
@@ -785,7 +799,7 @@ struct EngineInit {
         }
         kimi::MoeDecodeWhtTable& t = eng->moe_dec_wht;
         if (!t.build(blobs, nl, eng->opt_moe_prewht_fc1, eng->opt_moe_postwht_4pass, eng->stream_main, layouts)) {
-            const cudaError_t err = cudaGetLastError();
+            const cudaError_t err = t.error;
             std::fprintf(stderr, "[kimi_fast r%u] decode MoE sign factoring table build failed (%s); aborting init\n",
                          cfg->rank, cudaGetErrorString(err));
             delete eng;
@@ -1042,9 +1056,9 @@ struct EngineInit {
             local_d.spec_budget_B         = spec_B;
             local_d.spec_width_W          = spec_W;
             local_d.spec_depth_D          = spec_D;
-            // Draft pass count and pass-2 root band (dspark_passes.h), every legal combination distinct.
-            local_d.spec_beam_passes      = kimi::startup_digest_spec_passes(
-                spec_passes, uint32_t(KIMI_SPEC_PASS2_BAND_LO), uint32_t(KIMI_SPEC_PASS2_BAND_HI));
+            // Draft pass count and pass-2 root band as compiled into the linked drafter (dspark_tree_build_config),
+            // every legal combination distinct.
+            local_d.spec_beam_passes      = kimi::startup_digest_spec_passes(lib_passes, lib_band_lo, lib_band_hi);
             local_d.dspark_nvfp4          = dspark_2pass_c0_bits;
             local_d.dspark_dinkelbach     = 0u;
             local_d.sam_enabled           = eng->sam_enabled ? 1u : 0u;
@@ -1154,7 +1168,9 @@ struct EngineInit {
 
     // Startup-only fields after the KIMIV807 layout (startup_digest.h); none of them enters the NVMe fingerprint.
     void fill_digest_extension() {
-        // Compile-time horizon cost model (KIMI_HORIZON_*): ranks must pick the same verify widths.
+        // Compile-time horizon cost model (KIMI_HORIZON_*): ranks must pick the same verify widths. spec_horizon.hpp is
+        // header-only and this translation unit is the only one in the library that instantiates it
+        // (choose_verify_budget), so the advertised constants are the ones the decision uses.
         const kimi::spec_boost::SpecHorizonCostBits hb = kimi::spec_boost::spec_horizon_cost_bits();
         local_d.horizon_step_ms_bits       = hb.step_ms;
         local_d.horizon_row_ms_bits        = hb.row_ms;
@@ -1178,25 +1194,19 @@ struct EngineInit {
         fill_digest_dspark_prior();
     }
 
-    // Margin-IRLS warm prior, read through the same macros dspark_margin_irls.cpp builds with. Trees that predate the
-    // per-bin intercept macros use the five literals of kWarmMarginIntercepts.
+    // Margin-IRLS warm prior as compiled into the linked estimator (dspark_margin_irls.cpp reports the values it seeds
+    // every estimator with, so a separately built library cannot advertise one prior and run another).
     void fill_digest_dspark_prior() {
-#ifdef DSPARK_WARM_MARGIN_B0
-        const float b[] = {DSPARK_WARM_MARGIN_B0, DSPARK_WARM_MARGIN_B1, DSPARK_WARM_MARGIN_B2,
-                           DSPARK_WARM_MARGIN_B3, DSPARK_WARM_MARGIN_B4};
-#else
-        const float b[] = {-1.41f, -1.79f, -2.25f, -2.25f, -2.23f};
-#endif
-        static_assert(sizeof(b) / sizeof(b[0]) == DSPARK_IRLS_NUM_BINS &&
-                          DSPARK_IRLS_NUM_BINS == kimi::kStartupDigestPriorBins,
-                      "one digest word per warm-prior intercept");
-        local_d.dspark_warm_margin_slope_bits = kimi::startup_digest_float_bits(float(DSPARK_WARM_MARGIN_SLOPE));
+        DSparkEstimatorBuildPrior prior{};
+        dspark_acceptance_estimator_build_prior(&prior);
+        static_assert(DSPARK_IRLS_NUM_BINS == kimi::kStartupDigestPriorBins, "one digest word per warm-prior intercept");
+        local_d.dspark_warm_margin_slope_bits = kimi::startup_digest_float_bits(prior.margin_slope);
         for (uint32_t k = 0u; k < DSPARK_IRLS_NUM_BINS; k++) {
-            local_d.dspark_warm_margin_intercept_bits[k] = kimi::startup_digest_float_bits(b[k]);
+            local_d.dspark_warm_margin_intercept_bits[k] = kimi::startup_digest_float_bits(prior.margin_intercepts[k]);
         }
-        local_d.dspark_irls_refit_interval      = uint32_t(DSPARK_IRLS_REFIT_INTERVAL);
-        local_d.dspark_irls_warm_counts_bits    = kimi::startup_digest_float_bits(float(DSPARK_IRLS_WARM_COUNTS));
-        local_d.dspark_irls_warm_curvature_bits = kimi::startup_digest_float_bits(float(DSPARK_IRLS_WARM_CURVATURE));
+        local_d.dspark_irls_refit_interval      = prior.refit_interval;
+        local_d.dspark_irls_warm_counts_bits    = kimi::startup_digest_float_bits(prior.warm_counts);
+        local_d.dspark_irls_warm_curvature_bits = kimi::startup_digest_float_bits(prior.warm_curvature);
         local_d.reserved_zero                   = 0u;
     }
 

@@ -979,6 +979,13 @@ DSparkDraftConfig dspark_tree_default_config(void) {
     return c;
 }
 
+void dspark_tree_build_config(uint32_t* out_passes, uint32_t* out_band_lo, uint32_t* out_band_hi) {
+    // The same macros kPass1Graph and pass2_root_in_band use in this translation unit.
+    if (out_passes) *out_passes = uint32_t(KIMI_SPEC_PASSES);
+    if (out_band_lo) *out_band_lo = uint32_t(KIMI_SPEC_PASS2_BAND_LO);
+    if (out_band_hi) *out_band_hi = uint32_t(KIMI_SPEC_PASS2_BAND_HI);
+}
+
 // Requantizes the five layers' MXFP8 GEMM weights to draft-only W6 tiles in one context-owned arena and copies the
 // per-layer norms beside them, so the context never reads the caller's layer storage again (the caller may release
 // it). Lossless: the target verifies every draft token. Rejects NaN weights or reserved scales.
