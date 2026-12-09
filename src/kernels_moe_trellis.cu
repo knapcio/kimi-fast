@@ -28,6 +28,12 @@ static constexpr uint32_t OFF_SCALES_F16 = 3u * KIMI_EXPERT_CODES_BYTES;
 static constexpr uint32_t SC_GATE_SU = 0u;
 static constexpr uint32_t SC_UP_SU   = 3584u + 512u;
 static constexpr uint32_t SC_DOWN_SV = 3584u + 512u + 3584u + 512u + 512u;
+// PDL wave threshold on 48-SM GB10: for > 28 Down waves (1,344 tasks, max_groups > 96, M >= 7),
+// fc1_2c and down_opt run multi-pass 192-CTA waves concurrently with stream_side shared_k2; disabling
+// PDL on fc1_2c/down_opt above 28 waves prevents GigaThread from starving stream_side shared_k2 while
+// keeping full PDL on M=1..6 MoE and on all attention/dense/post-reduce chains at every M.
+static constexpr uint32_t KIMI_PDL_MAX_MOE_WAVES = 28u;
+static constexpr uint32_t KIMI_PDL_MAX_MOE_TASKS = KIMI_PDL_MAX_MOE_WAVES * 48u;
 
 // Cooperatively load one 64-tile block of K2=3 (3072 B = 192 x 16B) or K2=4 (4096 B = 256 x 16B)
 template <uint32_t K2>
@@ -260,8 +266,10 @@ void kimi_moe_group_dispatch_kernel(
     uint32_t tid = threadIdx.x;
     uint32_t M = d_state ? d_state->active_rows : explicit_m;
     if (M > KIMI_MAX_DECODE_M) M = KIMI_MAX_DECODE_M;
+    pdl_wait();
     if (blockIdx.x != 0u) {
         moe_dec_prewht_warp(x_latent, sign_in_mask, x_wht, (blockIdx.x - 1u) * 8u + (tid >> 5u), M);
+        pdl_launch_dependents();
         return;
     }
     uint32_t total_picks = M * KIMI_TOP_K;  // <= 256
@@ -359,6 +367,7 @@ void kimi_moe_group_dispatch_kernel(
         }
     }
     __syncthreads();
+    pdl_launch_dependents();
 
     if (pos < 16u && e < KIMI_EXPERTS) {
         uint32_t sub       = pos >> 3u;
@@ -393,16 +402,20 @@ void launch_moe_group_dispatch(
     if (edv) {
         const uint32_t ctrl = (edv_max_u < MOE_EDV_CTRL_KEEP_GATES ? edv_max_u : MOE_EDV_CTRL_KEEP_GATES - 1u) |
                               (edv_renorm ? 0u : MOE_EDV_CTRL_KEEP_GATES);
-        kimi_moe_group_dispatch_kernel<true, true><<<grid, 256, 0, stream>>>(
-            topk_ids, topk_gates, groups, d_num_groups, d_state, explicit_m,
-            pre ? x_latent : nullptr, pre ? wht->sign_in_mask : nullptr, pre ? wht->x_wht : nullptr,
-            edv_path_prob, ctrl);
+        (void)launch_pdl(dim3(grid), dim3(256u), 0u, stream, kimi_moe_group_dispatch_kernel<true, true>,
+                         topk_ids, topk_gates, groups, d_num_groups, d_state, explicit_m,
+                         pre ? x_latent : static_cast<const __nv_bfloat16*>(nullptr),
+                         pre ? wht->sign_in_mask : static_cast<const uint32_t*>(nullptr),
+                         pre ? wht->x_wht : static_cast<float*>(nullptr),
+                         edv_path_prob, ctrl);
         return;
     }
-    kimi_moe_group_dispatch_kernel<true, false><<<grid, 256, 0, stream>>>(
-        topk_ids, topk_gates, groups, d_num_groups, d_state, explicit_m,
-        pre ? x_latent : nullptr, pre ? wht->sign_in_mask : nullptr, pre ? wht->x_wht : nullptr,
-        nullptr, 0u);
+    (void)launch_pdl(dim3(grid), dim3(256u), 0u, stream, kimi_moe_group_dispatch_kernel<true, false>,
+                     topk_ids, topk_gates, groups, d_num_groups, d_state, explicit_m,
+                     pre ? x_latent : static_cast<const __nv_bfloat16*>(nullptr),
+                     pre ? wht->sign_in_mask : static_cast<const uint32_t*>(nullptr),
+                     pre ? wht->x_wht : static_cast<float*>(nullptr),
+                     static_cast<const float*>(nullptr), 0u);
 }
 
 // One thread per (expert, 128-block): block b0 (signed) of gate_su / up_su / down_sv, the value every
@@ -622,9 +635,11 @@ void kimi_moe_tp6_k1p5_fc1_fused_kernel(
     const float* __restrict__ x_wht,              // Pre-WHT only: [M, 3584] FP32
     const __half* __restrict__ mags)              // Pre-WHT only: [896, MOE_DEC_MAG_STRIDE]
 {
+    pdl_wait();
     uint32_t ng = *d_num_groups;
     uint32_t total_tasks = ng * 4u;
     if (total_tasks == 0u) return;
+    pdl_launch_dependents();
 
     uint32_t tid    = threadIdx.x;
     uint32_t j      = tid >> 5u;   // warp 0..7
@@ -794,7 +809,7 @@ void kimi_moe_tp6_k1p5_fc1_fused_kernel(
 // 2b. 2-Chunk Persistent FC1 (c2 = 0..1, 256 cols/CTA, <= 56 regs, 0 B spills!)
 //     Cuts x_latent, gate_su/up_su loads and wht128 warp shuffles in HALF, and leaves SM
 //     register headroom (3*56*256 + 56*256 = 57,344 <= 65,536) for concurrent shared_k2!
-template <bool PREWHT, bool COMPACT>
+template <bool PREWHT, bool COMPACT, bool USE_PDL>
 __global__ __maxnreg__(56)
 void kimi_moe_tp6_k1p5_fc1_2c_kernel(
     const __nv_bfloat16* __restrict__ x_latent,   // [M, 3584]
@@ -805,6 +820,7 @@ void kimi_moe_tp6_k1p5_fc1_2c_kernel(
     const float* __restrict__ x_wht,              // Pre-WHT only: [M, 3584] FP32
     const __half* __restrict__ mags)              // Pre-WHT only: [896, MOE_DEC_MAG_STRIDE]
 {
+    if constexpr (USE_PDL) pdl_wait();
     uint32_t ng = *d_num_groups;
     uint32_t total_tasks = ng * 2u;
     if (total_tasks == 0u) return;
@@ -954,6 +970,9 @@ void kimi_moe_tp6_k1p5_fc1_2c_kernel(
         };
         ep(c0, ag0, au0);
         __syncthreads();
+        if constexpr (USE_PDL) {
+            if (task + gridDim.x >= total_tasks) pdl_launch_dependents();
+        }
         ep(c1, ag1, au1);
         if (task + gridDim.x < total_tasks) __syncthreads();
     }
@@ -968,24 +987,26 @@ static void moe_fc1_fused_launch(
     // Phase 2a B1: kimi_moe_tp6_k1p5_fc1_2c_kernel is 1D persistent over [0..ng*2),
     // with no upper bound on ng; removing `&& max_groups <= 96u` fixes the B=7..16 cliff.
     if (max_groups > 32u) {
-        uint32_t grid = min(max_groups * 2u, 192u);
-        if (pre) {
-            kimi_moe_tp6_k1p5_fc1_2c_kernel<true, COMPACT><<<grid, 256, 0, stream>>>(
+        const dim3 grid(min(max_groups * 2u, 192u));
+        // PDL only up to KIMI_PDL_MAX_MOE_WAVES Down waves; the template flag must match the launch.
+        if (max_groups * 14u <= KIMI_PDL_MAX_MOE_TASKS) {
+            (void)launch_pdl(grid, dim3(256u), 0u, stream,
+                             pre ? kimi_moe_tp6_k1p5_fc1_2c_kernel<true, COMPACT, true>
+                                 : kimi_moe_tp6_k1p5_fc1_2c_kernel<false, COMPACT, true>,
+                             x_latent, moe_blobs, groups, d_num_groups, down_btab, x_wht, mags);
+        } else if (pre) {
+            kimi_moe_tp6_k1p5_fc1_2c_kernel<true, COMPACT, false><<<grid, 256u, 0u, stream>>>(
                 x_latent, moe_blobs, groups, d_num_groups, down_btab, x_wht, mags);
         } else {
-            kimi_moe_tp6_k1p5_fc1_2c_kernel<false, COMPACT><<<grid, 256, 0, stream>>>(
+            kimi_moe_tp6_k1p5_fc1_2c_kernel<false, COMPACT, false><<<grid, 256u, 0u, stream>>>(
                 x_latent, moe_blobs, groups, d_num_groups, down_btab, x_wht, mags);
         }
         return;
     }
-    uint32_t grid = min(max_groups * 4u, 192u);
-    if (pre) {
-        kimi_moe_tp6_k1p5_fc1_fused_kernel<true, COMPACT><<<grid, 256, 0, stream>>>(
-            x_latent, moe_blobs, groups, d_num_groups, down_btab, x_wht, mags);
-    } else {
-        kimi_moe_tp6_k1p5_fc1_fused_kernel<false, COMPACT><<<grid, 256, 0, stream>>>(
-            x_latent, moe_blobs, groups, d_num_groups, down_btab, x_wht, mags);
-    }
+    (void)launch_pdl(dim3(min(max_groups * 4u, 192u)), dim3(256u), 0u, stream,
+                     pre ? kimi_moe_tp6_k1p5_fc1_fused_kernel<true, COMPACT>
+                         : kimi_moe_tp6_k1p5_fc1_fused_kernel<false, COMPACT>,
+                     x_latent, moe_blobs, groups, d_num_groups, down_btab, x_wht, mags);
 }
 
 void launch_moe_tp6_k1p5_fc1_fused(
@@ -1020,7 +1041,7 @@ void launch_moe_tp6_k1p5_fc1_fused(
 // ============================================================================
 // POSTWHT (deterministic partials only): the epilogue writes g * m_e[ob] * y (no wht128, no down_sv read);
 // the k-sum consumer applies signs.out * WHT128 once per row and 128-column block.
-template <bool NONDET, bool POSTWHT, bool COMPACT>
+template <bool NONDET, bool POSTWHT, bool COMPACT, bool USE_PDL>
 __global__ __maxnreg__(56)
 void kimi_moe_tp6_k1p5_down_opt_kernel(
     const uint32_t* __restrict__ down_btab,
@@ -1033,6 +1054,7 @@ void kimi_moe_tp6_k1p5_down_opt_kernel(
     static_assert(!(NONDET && POSTWHT), "Post-WHT Down needs the deterministic partial buffer");
     constexpr uint32_t OB_PER_CTA = 2u;
     constexpr uint32_t CHUNKS     = 14u;  // 28 / 2 = 14 -> 256 cols/chunk * 14 = 3584!
+    if constexpr (USE_PDL) pdl_wait();
     uint32_t ng = *d_num_groups;
     uint32_t total_tasks = ng * CHUNKS;
     if (total_tasks == 0u) return;
@@ -1214,6 +1236,9 @@ void kimi_moe_tp6_k1p5_down_opt_kernel(
                 sm_out[r2 + 1u][col_o + 8u] = acc[3] * MUL1_SCALE;
             }
             __syncthreads();
+            if constexpr (USE_PDL) {
+                if (!has_nxt) pdl_launch_dependents();
+            }
             run_epilogue(ob0 + 1u);
         }
 
@@ -1240,6 +1265,8 @@ void kimi_moe_reduce_topk16_f32_kernel(
     if (row >= M) return;
     uint32_t col = (blockIdx.x * 64u + threadIdx.x) * 4u;
     if (col >= KIMI_ROUTED_HIDDEN) return;
+    pdl_wait();
+    pdl_launch_dependents();
 
     const float* rbase   = partials + uint64_t(row) * (KIMI_TOP_K * KIMI_ROUTED_HIDDEN) + col;
     const uint32_t* rids = topk_ids ? (topk_ids + uint64_t(row) * KIMI_TOP_K) : nullptr;
@@ -1259,24 +1286,53 @@ void kimi_moe_reduce_topk16_f32_kernel(
     *reinterpret_cast<float4*>(out_accum + uint64_t(row) * KIMI_ROUTED_HIDDEN + col) = acc;
 }
 
+// Launch with the PDL attribute when use_pdl, else as a plain stream-ordered launch.
+template <typename... ExpTypes, typename... ActTypes>
+static void moe_launch_opt_pdl(bool use_pdl, dim3 grid, dim3 block, cudaStream_t stream,
+                               void (*kernel)(ExpTypes...), ActTypes&&... args)
+{
+    if (use_pdl) {
+        (void)launch_pdl(grid, block, 0u, stream, kernel, std::forward<ActTypes>(args)...);
+    } else {
+        kernel<<<grid, block, 0u, stream>>>(std::forward<ActTypes>(args)...);
+    }
+}
+
+// Down kernels with USE_PDL = true wait on griddepcontrol and trigger after their last task; the flag must
+// match the launch, so each variant is picked by use_pdl.
+template <bool NONDET, bool POSTWHT, bool COMPACT>
+static void moe_down_opt_launch(bool use_pdl, uint32_t grid, cudaStream_t stream, const uint32_t* down_btab,
+                                const uint8_t* moe_blobs, const ActiveExpertGroup* groups,
+                                const uint32_t* d_num_groups, float* out, const __half* mags)
+{
+    if (use_pdl) {
+        (void)launch_pdl(dim3(grid), dim3(256u), 0u, stream,
+                         kimi_moe_tp6_k1p5_down_opt_kernel<NONDET, POSTWHT, COMPACT, true>,
+                         down_btab, moe_blobs, groups, d_num_groups, out, mags);
+    } else {
+        kimi_moe_tp6_k1p5_down_opt_kernel<NONDET, POSTWHT, COMPACT, false><<<grid, 256u, 0u, stream>>>(
+            down_btab, moe_blobs, groups, d_num_groups, out, mags);
+    }
+}
+
 template <bool COMPACT>
 static void moe_down_quadob_launch(
     const uint32_t* down_btab, const uint8_t* moe_blobs, const ActiveExpertGroup* groups,
     const uint32_t* d_num_groups, uint32_t grid, float* out, cudaStream_t stream, float* moe_partials,
-    const __half* postwht_mags)
+    const __half* postwht_mags, bool use_pdl)
 {
     if (moe_partials != nullptr) {
         if (postwht_mags != nullptr) {
-            kimi_moe_tp6_k1p5_down_opt_kernel<false, true, COMPACT><<<grid, 256, 0, stream>>>(
-                down_btab, moe_blobs, groups, d_num_groups, moe_partials, postwht_mags);
+            moe_down_opt_launch<false, true, COMPACT>(use_pdl, grid, stream, down_btab, moe_blobs, groups,
+                                                      d_num_groups, moe_partials, postwht_mags);
         } else {
-            kimi_moe_tp6_k1p5_down_opt_kernel<false, false, COMPACT><<<grid, 256, 0, stream>>>(
-                down_btab, moe_blobs, groups, d_num_groups, moe_partials, nullptr);
+            moe_down_opt_launch<false, false, COMPACT>(use_pdl, grid, stream, down_btab, moe_blobs, groups,
+                                                       d_num_groups, moe_partials, nullptr);
         }
         return;
     }
-    kimi_moe_tp6_k1p5_down_opt_kernel<true, false, COMPACT><<<grid, 256, 0, stream>>>(
-        down_btab, moe_blobs, groups, d_num_groups, out, nullptr);
+    moe_down_opt_launch<true, false, COMPACT>(use_pdl, grid, stream, down_btab, moe_blobs, groups, d_num_groups,
+                                              out, nullptr);
 }
 
 void launch_moe_tp6_k1p5_down_quadob(
@@ -1297,20 +1353,21 @@ void launch_moe_tp6_k1p5_down_quadob(
 {
     if (max_groups == 0u) return;
     uint32_t grid = min(max_groups * 14u, 192u);
+    const bool use_pdl = (max_groups * 14u <= KIMI_PDL_MAX_MOE_TASKS);
     const uint32_t* so = (moe_partials != nullptr) ? moe_dec_postwht_mask(wht) : nullptr;
     const __half* pw_mags = (so != nullptr) ? wht->mags : nullptr;
     if (layout == MoeLayout::Compact) {
         moe_down_quadob_launch<true>(down_btab, moe_blobs, groups, d_num_groups, grid, out_accum, stream,
-                                     moe_partials, pw_mags);
+                                     moe_partials, pw_mags, use_pdl);
     } else {
         moe_down_quadob_launch<false>(down_btab, moe_blobs, groups, d_num_groups, grid, out_accum, stream,
-                                      moe_partials, pw_mags);
+                                      moe_partials, pw_mags, use_pdl);
     }
     if (moe_partials != nullptr && !skip_reduce) {
         uint32_t grid_m = (explicit_m > 0u) ? explicit_m : KIMI_MAX_DECODE_M;
         dim3 rgrid(KIMI_ROUTED_HIDDEN / 256u, grid_m);  // 14 x M
-        kimi_moe_reduce_topk16_f32_kernel<<<rgrid, 64, 0, stream>>>(
-            moe_partials, topk_ids, out_accum, d_state, explicit_m, so);
+        moe_launch_opt_pdl(use_pdl, rgrid, dim3(64u), stream, kimi_moe_reduce_topk16_f32_kernel,
+                           moe_partials, topk_ids, out_accum, d_state, explicit_m, so);
     }
 }
 

@@ -2723,13 +2723,13 @@ struct C1ShardedPass {
             AttnResPtrs ap_attn{};
             ap_attn.num_cands = bank_cnt + 1u;
             for (uint32_t b = 0u; b < ap_attn.num_cands; b++) ap_attn.cands[b] = e.attn_bank[b];
-            if (launch_attn_res_norm(ap_attn, L.attn_res_norm, L.attn_res_proj, L.input_ln,
-                                     e.norm_bf16, e.norm_fp8, e.norm_sc, e.d_state, M, st) != cudaSuccess) {
-                return KIMI_FAST_ERR_CUDA;
-            }
             if (writes && bank_cnt < KIMI_MAX_BANK) {
                 bank_cnt++;
                 cudaMemsetAsync(e.attn_bank[bank_cnt], 0, uint64_t(M) * KIMI_HIDDEN * 2ull, st);
+            }
+            if (launch_attn_res_norm(ap_attn, L.attn_res_norm, L.attn_res_proj, L.input_ln,
+                                     e.norm_bf16, e.norm_fp8, e.norm_sc, e.d_state, M, st) != cudaSuccess) {
+                return KIMI_FAST_ERR_CUDA;
             }
             __nv_bfloat16* prefix_ptr = e.attn_bank[bank_cnt];
 
@@ -5140,13 +5140,13 @@ struct BatchStep::Recorder {
         AttnResPtrs ap_attn{};
         ap_attn.num_cands = bank_cnt + 1u;
         for (uint32_t b = 0u; b < ap_attn.num_cands; b++) ap_attn.cands[b] = ba.bank[b];
-        cudaError_t ares = launch_attn_res_norm(ap_attn, L.attn_res_norm, L.attn_res_proj, L.input_ln,
-                                                ba.norm_bf16, ba.norm_fp8, ba.norm_sc, d_bs, B_grid, st);
-        if (ares != cudaSuccess) return fail_body("attn_res_norm", l, int32_t(ares));
         if (writes && bank_cnt < KIMI_MAX_BANK) {
             bank_cnt++;
             cudaMemsetAsync(ba.bank[bank_cnt], 0, uint64_t(B_grid) * KIMI_HIDDEN * 2ull, st);
         }
+        cudaError_t ares = launch_attn_res_norm(ap_attn, L.attn_res_norm, L.attn_res_proj, L.input_ln,
+                                                ba.norm_bf16, ba.norm_fp8, ba.norm_sc, d_bs, B_grid, st);
+        if (ares != cudaSuccess) return fail_body("attn_res_norm", l, int32_t(ares));
         __nv_bfloat16* prefix_ptr = ba.bank[bank_cnt];
         if (!L.is_mla) {
             if (!record_kda(L, l)) return false;

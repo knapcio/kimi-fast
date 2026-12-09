@@ -50,6 +50,8 @@ void kimi_act_quant_kernel(
     uint32_t lane = threadIdx.x & 31u;
     uint32_t row = blockIdx.y;
     if (row >= M || blk >= kb_total) return;
+    pdl_wait();
+    pdl_launch_dependents();
 
     uint64_t idx = uint64_t(row) * K + blk * 32u + lane;
     float v = __bfloat162float(x[idx]);
@@ -70,7 +72,7 @@ void launch_act_quant_bf16_to_mxfp8(
     uint32_t grid_m = (M > 0u) ? M : KIMI_MAX_DECODE_M;
     uint32_t blocks_k = ((K >> 5u) + 7u) / 8u;
     dim3 grid(blocks_k, grid_m);
-    kimi_act_quant_kernel<<<grid, 256, 0, stream>>>(x, xq, xs, M, K, d_state);
+    (void)launch_pdl(grid, dim3(256u), 0u, stream, kimi_act_quant_kernel, x, xq, xs, M, K, d_state);
 }
 
 // ============================================================================
@@ -280,9 +282,10 @@ void kimi_mxfp8_gemv_q4_kernel(
         }
     };
 
-    // Software-pipelined double-buffered K loop
+    // Software-pipelined double-buffered K loop (first weight tiles overlap predecessor before pdl_wait())
     if (p0 < p1) {
         load_w(ba, p0);
+        pdl_wait();
         uint32_t p = p0;
         for (; p + KU < p1; p += 2u * KU) {
             load_w(bb, p + KU);
@@ -291,6 +294,8 @@ void kimi_mxfp8_gemv_q4_kernel(
             compute(bb, p + KU);
         }
         if (p < p1) compute(ba, p);
+    } else {
+        pdl_wait();
     }
 
     // Store warp split-K partials to SMEM
@@ -312,6 +317,7 @@ void kimi_mxfp8_gemv_q4_kernel(
         }
     }
     __syncthreads();
+    pdl_launch_dependents();
 
     // Reduce across WK warps and write to Y (and optional direct RDMA quarter slot!)
     uint32_t total_out = M * ROWS_CTA;
@@ -378,22 +384,27 @@ static inline void launch_mxfp8_gemv_chunk(
     // KU <= 2 so the extra accumulators fit without spills.
     constexpr int KU_W = KU > 2 ? 2 : KU;
     const uint32_t tiles = d_state ? 1u : (explicit_m + KIMI_MAX_DECODE_M - 1u) / KIMI_MAX_DECODE_M;
+    const RdmaQuarterHook empty_rh{};
     switch (tiles) {
     case 2u:
-        kimi_mxfp8_gemv_q4_kernel<MT, WN, WK, KU, OCC, V7_LAYOUT, 2><<<grid, WN * WK * 32, 0, stream>>>(
-            xq, xs, sp, K, nullptr, explicit_m, {});
+        (void)launch_pdl(dim3(grid), dim3(WN * WK * 32), 0u, stream,
+                         kimi_mxfp8_gemv_q4_kernel<MT, WN, WK, KU, OCC, V7_LAYOUT, 2>,
+                         xq, xs, sp, K, static_cast<const KimiStepState*>(nullptr), explicit_m, empty_rh);
         return;
     case 3u:
-        kimi_mxfp8_gemv_q4_kernel<MT, WN, WK, KU_W, OCC, V7_LAYOUT, 3><<<grid, WN * WK * 32, 0, stream>>>(
-            xq, xs, sp, K, nullptr, explicit_m, {});
+        (void)launch_pdl(dim3(grid), dim3(WN * WK * 32), 0u, stream,
+                         kimi_mxfp8_gemv_q4_kernel<MT, WN, WK, KU_W, OCC, V7_LAYOUT, 3>,
+                         xq, xs, sp, K, static_cast<const KimiStepState*>(nullptr), explicit_m, empty_rh);
         return;
     case 4u:
-        kimi_mxfp8_gemv_q4_kernel<MT, WN, WK, KU_W, OCC, V7_LAYOUT, 4><<<grid, WN * WK * 32, 0, stream>>>(
-            xq, xs, sp, K, nullptr, explicit_m, {});
+        (void)launch_pdl(dim3(grid), dim3(WN * WK * 32), 0u, stream,
+                         kimi_mxfp8_gemv_q4_kernel<MT, WN, WK, KU_W, OCC, V7_LAYOUT, 4>,
+                         xq, xs, sp, K, static_cast<const KimiStepState*>(nullptr), explicit_m, empty_rh);
         return;
     default:
-        kimi_mxfp8_gemv_q4_kernel<MT, WN, WK, KU, OCC, V7_LAYOUT><<<grid, WN * WK * 32, 0, stream>>>(
-            xq, xs, sp, K, d_state, explicit_m, rh);
+        (void)launch_pdl(dim3(grid), dim3(WN * WK * 32), 0u, stream,
+                         kimi_mxfp8_gemv_q4_kernel<MT, WN, WK, KU, OCC, V7_LAYOUT, 1>,
+                         xq, xs, sp, K, d_state, explicit_m, rh);
         return;
     }
 }

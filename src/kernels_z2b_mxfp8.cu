@@ -314,16 +314,21 @@ struct Z2bWalk {
 
     template <bool REG, bool STAGE, class Acc>
     __device__ __forceinline__ void run(const Z2bMma& mm, Acc& c, uint4* stage) const {
-        if (pa >= pb) return;  // warp-uniform
+        if (pa >= pb) {
+            if constexpr (!STAGE) pdl_wait();
+            return;  // warp-uniform
+        }
         uint2 xa[Z2B_KU], xb[Z2B_KU];
         uint32_t ca[Z2B_KU], cb[Z2B_KU];
         // Start-up: both plane batches, then the range offsets, then every escape window in flight.
+        // All startup reads touch only immutable Z2B weights, so they overlap the predecessor before pdl_wait().
         z2b_load_planes(pan, pa, pb, lane, pol, xa, ca);
         z2b_load_planes(pan, pa + Z2B_KU, pb, lane, pol, xb, cb);
         const uint32_t b0 = __ldg(boff + g0), b1 = __ldg(boff + g1);
         const uint32_t skip_bits = (pskip != Z2B_NO_SKIP) ? 32u * (__ldg(boff + g0 + 1u) - b0) : 0u;
         Z2bEsc<REG> es;
         es.begin(ring, esc, b0, b1, lane, pol);
+        if constexpr (!STAGE) pdl_wait();
         uint32_t cur = 0u;
         auto batch = [&](const uint2 (&x)[Z2B_KU], const uint32_t (&cc)[Z2B_KU], uint32_t p) {
             Z2bWords4 w[Z2B_KU];
@@ -464,6 +469,7 @@ void kimi_z2b_mxfp8_gemv_kernel(
         wk.template run<REG, true>(mm, c, stage);
     }
     if (KS == 8) {
+        if (half != 0u) pdl_wait();
         __syncthreads();  // every second half is staged
         if (half == 0u) z2b_mma_staged(mm, c, stage, mid, s1, lane);
     }
@@ -481,6 +487,7 @@ void kimi_z2b_mxfp8_gemv_kernel(
         }
     }
     __syncthreads();
+    pdl_launch_dependents();
 
     const uint32_t total_out = M * ROWS_CTA;
     for (uint32_t idx = threadIdx.x; idx < total_out; idx += blockDim.x) {
@@ -586,6 +593,7 @@ void kimi_z2b_mxfp8_gemv_tiles_kernel(
         }
     }
     __syncthreads();
+    pdl_launch_dependents();
 
     const uint32_t total_out = M * ROWS_CTA;
     for (uint32_t idx = threadIdx.x; idx < total_out; idx += blockDim.x) {
@@ -858,8 +866,9 @@ void launch_z2b_gemv_chunk(const uint8_t* xq, const uint8_t* xs, const Z2bSeg* s
     if (total_n == 0u) return;
     const uint32_t grid = (total_n + ROWS_CTA - 1u) / ROWS_CTA;
     const size_t smem = (KS == 8) ? size_t(WN) * kimi_z2b::Z2B_WK * kimi_z2b::z2b_stage_panels(K >> 6u) * 512u : 0u;
-    kimi_z2b_mxfp8_gemv_kernel<WN, KS, REG, OCC><<<grid, WN * KS * 32, smem, stream>>>(
-        xq, xs, sp, K, d_state, explicit_m);
+    (void)launch_pdl(dim3(grid), dim3(WN * KS * 32), smem, stream,
+                     kimi_z2b_mxfp8_gemv_kernel<WN, KS, REG, OCC>,
+                     xq, xs, sp, K, d_state, explicit_m);
 }
 
 // Same CTA shapes as the raw dispatch (WN only changes the CTA row grouping, never the per-row MMA /
@@ -894,8 +903,9 @@ void launch_z2b_tiles_chunk(const uint8_t* xq, const uint8_t* xs, const Z2bSeg* 
     }
     const uint32_t total_n = sp.row0[num_segs];
     if (total_n == 0u) return;
-    kimi_z2b_mxfp8_gemv_tiles_kernel<WN, REG, OCC, T><<<(total_n + ROWS_CTA - 1u) / ROWS_CTA, WN * 4 * 32, 0, stream>>>(
-        xq, xs, sp, K, M);
+    (void)launch_pdl(dim3((total_n + ROWS_CTA - 1u) / ROWS_CTA), dim3(WN * 4 * 32), 0u, stream,
+                     kimi_z2b_mxfp8_gemv_tiles_kernel<WN, REG, OCC, T>,
+                     xq, xs, sp, K, M);
 }
 
 // Launch bounds: three / four tiles need about 160 / 185 registers, so they allow up to 255 (256-thread CTAs) or

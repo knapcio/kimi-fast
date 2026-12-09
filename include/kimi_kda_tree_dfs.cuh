@@ -229,6 +229,8 @@ __device__ __forceinline__ void dfs_prepare_nodes(DfsShared& sm, const KdaTreeIo
     const float wv2 = __bfloat162float(io.conv_v[c4 + 2u]), wv3 = __bfloat162float(io.conv_v[c4 + 3u]);
     const float dtb   = io.dt_bias[ch];
     const float a_exp = expf(io.a_log[h]);
+    pdl_wait();
+    pdl_launch_dependents();
 
     for (uint32_t r = 0u; r < M; r++) {
         float hq[3], hk[3], hv[3];

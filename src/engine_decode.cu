@@ -234,13 +234,12 @@ void KimiEngine::record_pass(cudaStream_t st, uint32_t max_m, uint32_t max_group
         AttnResPtrs ap_attn{};
         ap_attn.num_cands = bank_cnt + 1u;
         for (uint32_t b = 0; b < ap_attn.num_cands; b++) ap_attn.cands[b] = attn_bank[b];
-        launch_attn_res_norm(ap_attn, L.attn_res_norm, L.attn_res_proj, L.input_ln,
-                             norm_bf16, norm_fp8, norm_sc, d_state, max_m, st);
-
         if (writes && bank_cnt < KIMI_MAX_BANK) {
             bank_cnt++;
             cudaMemsetAsync(attn_bank[bank_cnt], 0, uint64_t(max_m) * KIMI_HIDDEN * 2ull, st);
         }
+        launch_attn_res_norm(ap_attn, L.attn_res_norm, L.attn_res_proj, L.input_ln,
+                             norm_bf16, norm_fp8, norm_sc, d_state, max_m, st);
         __nv_bfloat16* prefix_ptr = attn_bank[bank_cnt];
         { cudaEvent_t e_nxt = mk(st); ad(e_cur, e_nxt, ProfileAcc::B_ATTN_RES); e_cur = e_nxt; }
 
@@ -802,12 +801,12 @@ KimiFastStatus KimiEngine::run_dynamic_ctx_v6_pass(const KimiStepState& eff_stat
         AttnResPtrs ap_attn{};
         ap_attn.num_cands = bank_cnt + 1u;
         for (uint32_t b = 0; b < ap_attn.num_cands; b++) ap_attn.cands[b] = attn_bank[b];
-        launch_attn_res_norm(ap_attn, L.attn_res_norm, L.attn_res_proj, L.input_ln,
-                             norm_bf16, norm_fp8, norm_sc, d_state, M, st);
         if (writes && bank_cnt < KIMI_MAX_BANK) {
             bank_cnt++;
             cudaMemsetAsync(attn_bank[bank_cnt], 0, uint64_t(M) * KIMI_HIDDEN * 2ull, st);
         }
+        launch_attn_res_norm(ap_attn, L.attn_res_norm, L.attn_res_proj, L.input_ln,
+                             norm_bf16, norm_fp8, norm_sc, d_state, M, st);
         __nv_bfloat16* prefix_ptr = attn_bank[bank_cnt];
 
         if (!L.is_mla) {

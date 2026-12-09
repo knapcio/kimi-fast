@@ -104,6 +104,8 @@ void kimi_attn_res_norm_kernel(
         }
     }
     __syncthreads();
+    pdl_wait();
+    pdl_launch_dependents();
 
     for (uint32_t row = blockIdx.x; row < m; row += gridDim.x) {
         float mix_lo0 = 0.0f, mix_lo1 = 0.0f, mix_lo2 = 0.0f, mix_lo3 = 0.0f;
@@ -444,6 +446,8 @@ void kimi_attn_res_norm_cluster_kernel(
     }
     ar_unpack8(*reinterpret_cast<const uint4*>(out_norm + idx0), onlo);
     ar_unpack8(*reinterpret_cast<const uint4*>(out_norm + idx1), onhi);
+    pdl_wait();
+    pdl_launch_dependents();
 
     for (uint32_t row = blockIdx.y; row < m; row += gridDim.y) {
         uint4 va[KIMI_MAX_BANK + 1], vb[KIMI_MAX_BANK + 1];
@@ -648,12 +652,18 @@ static cudaError_t ar_launch(
 {
     const uint32_t rows = (explicit_m > 0u) ? explicit_m : KIMI_MAX_DECODE_M;
     if (impl == AttnResImpl::Auto && rows <= AR_CL_MAX_ROWS) {
-        cudaLaunchAttribute attr = ar_cluster_attr();
-        const cudaLaunchConfig_t cfg = ar_cluster_config(rows, stream, attr);
+        cudaLaunchAttribute attrs[2]{};
+        attrs[0] = ar_cluster_attr();
+        attrs[1].id = cudaLaunchAttributeProgrammaticStreamSerialization;
+        attrs[1].val.programmaticStreamSerializationAllowed = 1;
+        const cudaLaunchConfig_t occ_cfg = ar_cluster_config(rows, stream, attrs[0]);
         bool supported = false;
-        cudaError_t err = ar_cluster_supported(cfg, supported);
+        cudaError_t err = ar_cluster_supported(occ_cfg, supported);
         if (err != cudaSuccess) return err;
         if (supported) {
+            cudaLaunchConfig_t cfg = occ_cfg;
+            cfg.attrs = attrs;
+            cfg.numAttrs = 2u;
             err = cudaLaunchKernelEx(&cfg, kimi_attn_res_norm_cluster_kernel, ptrs, res_norm, res_proj, out_norm,
                                      out_bf16, out_fp8, out_fp8_scales, d_state, explicit_m);
             if (!ar_cluster_rejected(err)) return err;
@@ -663,13 +673,12 @@ static cudaError_t ar_launch(
     uint32_t grid_m = (explicit_m > 0u)
         ? ((explicit_m > AR_PREFILL_CTAS) ? AR_PREFILL_CTAS : explicit_m)
         : KIMI_MAX_DECODE_M;
-    kimi_attn_res_norm_kernel<<<grid_m, AR_THREADS, 0, stream>>>(
-        ptrs.cands[0], ptrs.cands[1], ptrs.cands[2],
-        ptrs.cands[3], ptrs.cands[4], ptrs.cands[5],
-        ptrs.cands[6], ptrs.cands[7], ptrs.cands[8],
-        ptrs.num_cands, res_norm, res_proj, out_norm,
-        out_bf16, out_fp8, out_fp8_scales, d_state, explicit_m);
-    return cudaPeekAtLastError();
+    return launch_pdl(dim3(grid_m), dim3(AR_THREADS), 0u, stream, kimi_attn_res_norm_kernel,
+                      ptrs.cands[0], ptrs.cands[1], ptrs.cands[2],
+                      ptrs.cands[3], ptrs.cands[4], ptrs.cands[5],
+                      ptrs.cands[6], ptrs.cands[7], ptrs.cands[8],
+                      ptrs.num_cands, res_norm, res_proj, out_norm,
+                      out_bf16, out_fp8, out_fp8_scales, d_state, explicit_m);
 }
 
 cudaError_t launch_attn_res_norm(
@@ -713,6 +722,8 @@ void kimi_router_gemv_kernel(
 
     uint64_t pol = l2_evict_first_policy();
     const __nv_bfloat16* wrow = w_router + uint64_t(e) * KIMI_HIDDEN;
+    pdl_wait();
+    pdl_launch_dependents();
 
     // Process up to 16 rows in a single weight sweep (2 passes of 8 rows if M > 8)
     for (uint32_t r0 = 0u; r0 < m; r0 += 8u) {
@@ -772,6 +783,8 @@ void kimi_router_topk16_redux_kernel(
     uint32_t row = blockIdx.x;
     if (row >= m) return;
     if (num_experts > KIMI_EXPERTS) num_experts = KIMI_EXPERTS;
+    pdl_wait();
+    pdl_launch_dependents();
 
     uint32_t tid = threadIdx.x;
     uint32_t warp = tid >> 5u;
@@ -947,10 +960,10 @@ void launch_router_bf16_topk16(
     uint32_t grid_m = (explicit_m > 0u) ? explicit_m : KIMI_MAX_DECODE_M;
     uint32_t grid_e = (num_experts_local + 3u) / 4u;
     // Always use deterministic SK=1 GEMV for full-expert router (zero atomicAdd!)
-    kimi_router_gemv_kernel<<<grid_e, 128, 0, stream>>>(
-        x, w_router, d_logits_scratch, d_state, explicit_m, num_experts_local);
-    kimi_router_topk16_redux_kernel<<<grid_m, 256, 0, stream>>>(
-        d_logits_scratch, bias, out_ids, out_gates, d_state, explicit_m, num_experts_local);
+    (void)launch_pdl(dim3(grid_e), dim3(128u), 0u, stream, kimi_router_gemv_kernel,
+                     x, w_router, d_logits_scratch, d_state, explicit_m, num_experts_local);
+    (void)launch_pdl(dim3(grid_m), dim3(256u), 0u, stream, kimi_router_topk16_redux_kernel,
+                     d_logits_scratch, bias, out_ids, out_gates, d_state, explicit_m, num_experts_local);
 }
 
 // Local Top-16 extraction for TP6-sharded router (150 or 148 local experts -> 16 RouterCand!)

@@ -7,6 +7,7 @@
 #include <cuda_fp8.h>
 #include <cuda_runtime.h>
 #include <stdint.h>
+#include <utility>
 
 namespace kimi {
 
@@ -84,6 +85,24 @@ __device__ __forceinline__ void pdl_wait() {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
     asm volatile("griddepcontrol.wait;" ::: "memory");
 #endif
+}
+
+template <typename... ExpTypes, typename... ActTypes>
+inline cudaError_t launch_pdl(
+    dim3 grid, dim3 block, size_t smem, cudaStream_t stream,
+    void (*kernel)(ExpTypes...), ActTypes&&... args)
+{
+    cudaLaunchAttribute attr{};
+    attr.id = cudaLaunchAttributeProgrammaticStreamSerialization;
+    attr.val.programmaticStreamSerializationAllowed = 1;
+    cudaLaunchConfig_t cfg{};
+    cfg.gridDim = grid;
+    cfg.blockDim = block;
+    cfg.dynamicSmemBytes = smem;
+    cfg.stream = stream;
+    cfg.attrs = &attr;
+    cfg.numAttrs = 1u;
+    return cudaLaunchKernelEx(&cfg, kernel, std::forward<ActTypes>(args)...);
 }
 
 __device__ __forceinline__ void fence_sys() {
