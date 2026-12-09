@@ -8,6 +8,9 @@
 //   6. moe_prefill_v7: Zero-Host-Sync 4xC BM=32 Fused FC1 + L2 7x5k BM=128 Down & 1-Warp Scatter
 //   7. DSA query-owner merge: per-owner rank-major Top-K merge == full all-gather merge (0-byte diff)
 //   8. Replicated shared K2 + router: row-owner fold of all six TP shards == TP6 partials folded in rank order
+//   9. Fused MoE Down finalize + ReduceScatter staging: 6-rank fold parity
+//  10. One prefill pass with interior KDA checkpoints == consecutive passes (KDA, routed MoE, dense MXFP8);
+//      `test_prefill_v7 <model_dir> 10` runs it alone
 #include "dense_mxfp8_v7.cuh"
 #include "kda_wy_v7.cuh"
 #include "dsa_tc_prefill_v7.cuh"
@@ -3854,6 +3857,319 @@ static bool test_moe_rs_fused_v7(const kimi::LoadedLayer& l1, cudaStream_t strea
     return ok;
 }
 
+// ============================================================================
+// TEST 10: One prefill pass with interior KDA checkpoints vs consecutive passes (one-pass C=1 prefill plan)
+//   A follow-up turn's chunks [a,b) [b,c) ... run today as separate passes; with KIMI_PREFILL_ONE_PASS=1 they run as
+//   one pass over [a,c) whose KDA kernel ends a slab at every b and copies the state there into a checkpoint slot.
+//   On real Layer 1 weights, for row splits taken from the chunk plan:
+//   - KDA: consecutive calls (state and conv history carried) vs one call with interior checkpoints. Checkpoint
+//     state and conv history at every b, final state and history, BF16 / MXFP8 outputs: all bytes must be equal.
+//     Also counts the differences of one call WITHOUT forced slab ends (information only).
+//   - Routed MoE (production pre-/post-WHT options): one launch over all rows vs one launch per part. Rows must be
+//     bit-identical. A last case puts a sign-fallback row (gate 5000) into the last part: the fallback is chunk-wide,
+//     so the differing rows are counted and reported (expected non-zero, not a failure).
+//   - Dense MXFP8 projections: each part on the kernel its size selects (repacked v7 at >= 256 rows, the older kernel
+//     below) vs the whole pass on the v7 kernel. Must be bit-identical.
+// ============================================================================
+struct T10Split {
+    const char* name;
+    std::vector<uint32_t> parts;  // rows per pass of today's plan; their sum is the one pass
+};
+
+static const T10Split kT10Splits[] = {
+    {"[256,30]",          {256u, 30u}},
+    {"[512,256,135]",     {512u, 256u, 135u}},
+    {"[768,256,253]",     {768u, 256u, 253u}},
+    {"[1024,256,220]",    {1024u, 256u, 220u}},
+    {"[2,254,256,100]",   {2u, 254u, 256u, 100u}},
+    {"[3840,256]",        {3840u, 256u}},
+};
+
+static uint64_t t10_bytes_diff(const void* a, const void* b, size_t n) {
+    const uint8_t* x = static_cast<const uint8_t*>(a);
+    const uint8_t* y = static_cast<const uint8_t*>(b);
+    uint64_t d = 0ull;
+    for (size_t i = 0; i < n; i++) d += (x[i] != y[i]) ? 1u : 0u;
+    return d;
+}
+
+template <class T>
+static std::vector<T> t10_d2h(const T* d, size_t n) {
+    std::vector<T> h(n);
+    CHECK_CUDA(cudaMemcpy(h.data(), d, n * sizeof(T), cudaMemcpyDeviceToHost));
+    return h;
+}
+
+// Device buffers of one KDA run: state, conv history (engine layout q|k|v), outputs.
+struct T10KdaRun {
+    float* state = nullptr;
+    __nv_bfloat16* hist = nullptr;
+    __nv_bfloat16* out = nullptr;
+    uint8_t* fq = nullptr;
+    uint8_t* fs = nullptr;
+    void alloc(uint32_t M, const std::vector<float>& s0, const std::vector<__nv_bfloat16>& h0) {
+        CHECK_CUDA(cudaMalloc(&state, s0.size() * 4));
+        CHECK_CUDA(cudaMalloc(&hist, h0.size() * 2));
+        CHECK_CUDA(cudaMalloc(&out, size_t(M) * 2048u * 2));
+        CHECK_CUDA(cudaMalloc(&fq, size_t(M) * 2048u));
+        CHECK_CUDA(cudaMalloc(&fs, size_t(M) * 64u));
+        CHECK_CUDA(cudaMemcpy(state, s0.data(), s0.size() * 4, cudaMemcpyHostToDevice));
+        CHECK_CUDA(cudaMemcpy(hist, h0.data(), h0.size() * 2, cudaMemcpyHostToDevice));
+    }
+    void free() { cudaFree(state); cudaFree(hist); cudaFree(out); cudaFree(fq); cudaFree(fs); }
+};
+
+struct T10KdaInputs {
+    __nv_bfloat16 *q = nullptr, *k = nullptr, *v = nullptr, *g = nullptr, *fb = nullptr, *b = nullptr;
+};
+
+static bool t10_kda_call(const kimi::LoadedLayer& l1, const T10KdaInputs& in, T10KdaRun& run, uint32_t r0,
+                         uint32_t rows, kimi_v7::KdaWyScratch& sc, cudaStream_t stream, int inter48,
+                         const kimi_v7::KdaWyCheckpoints* ck) {
+    const size_t o = size_t(r0) * 2048u;
+    return kimi_v7::launch_kda_wy_prefill_v7(
+        in.q + o, in.k + o, in.v + o, in.g + o, in.fb + o, in.b + size_t(r0) * 16u,
+        l1.conv_q, l1.conv_k, l1.conv_v, l1.dt_bias, l1.a_log, l1.o_norm,
+        run.hist, run.hist + 3u * 2048u, run.hist + 6u * 2048u, run.state,
+        run.out + o, run.fq + o, run.fs + size_t(r0) * 64u, rows, sc, stream, inter48, ck);
+}
+
+// One split on real Layer 1 KDA weights; returns true when every compared byte is equal.
+static bool t10_kda_case(const kimi::LoadedLayer& l1, const T10Split& sp, int inter48, kimi_v7::KdaWyScratch& sc,
+                         cudaStream_t stream) {
+    uint32_t M = 0u;
+    for (uint32_t p : sp.parts) M += p;
+    const size_t n_st = 16u * 128u * 128u, n_h = 9u * 2048u;
+    std::vector<__nv_bfloat16> h_q(size_t(M) * 2048u), h_k(h_q.size()), h_v(h_q.size()), h_g(h_q.size()),
+        h_fb(h_q.size()), h_b(size_t(M) * 16u), h_h0(n_h);
+    fill_rand_bf16(h_q, 10001u + M, 0.3f);  fill_rand_bf16(h_k, 10002u + M, 0.3f);
+    fill_rand_bf16(h_v, 10003u + M, 0.3f);  fill_rand_bf16(h_g, 10004u + M, 0.5f);
+    fill_rand_bf16(h_fb, 10005u + M, 1.0f); fill_rand_bf16(h_b, 10006u + M, 0.5f);
+    fill_rand_bf16(h_h0, 10007u, 0.2f);
+    std::vector<float> h_s0(n_st);
+    {
+        std::mt19937 rng(10008u + M);
+        std::normal_distribution<float> nd(0.0f, 0.05f);
+        for (auto& x : h_s0) x = nd(rng);
+    }
+    T10KdaInputs in{};
+    __nv_bfloat16** bufs[5] = {&in.q, &in.k, &in.v, &in.g, &in.fb};
+    const std::vector<__nv_bfloat16>* srcs[5] = {&h_q, &h_k, &h_v, &h_g, &h_fb};
+    for (int i = 0; i < 5; i++) {
+        CHECK_CUDA(cudaMalloc(bufs[i], srcs[i]->size() * 2));
+        CHECK_CUDA(cudaMemcpy(*bufs[i], srcs[i]->data(), srcs[i]->size() * 2, cudaMemcpyHostToDevice));
+    }
+    CHECK_CUDA(cudaMalloc(&in.b, h_b.size() * 2));
+    CHECK_CUDA(cudaMemcpy(in.b, h_b.data(), h_b.size() * 2, cudaMemcpyHostToDevice));
+
+    T10KdaRun two{}, one{}, plain{};
+    two.alloc(M, h_s0, h_h0); one.alloc(M, h_s0, h_h0); plain.alloc(M, h_s0, h_h0);
+    kimi_v7::KdaWyCheckpoints ck{};
+    std::vector<std::vector<float>> snap_s;
+    std::vector<std::vector<__nv_bfloat16>> snap_h;
+    bool ok = true;
+    uint32_t r0 = 0u;
+    for (size_t i = 0; i < sp.parts.size(); i++) {
+        ok &= t10_kda_call(l1, in, two, r0, sp.parts[i], sc, stream, inter48, nullptr);
+        r0 += sp.parts[i];
+        if (i + 1u < sp.parts.size()) {
+            CHECK_CUDA(cudaStreamSynchronize(stream));
+            snap_s.push_back(t10_d2h(two.state, n_st));
+            snap_h.push_back(t10_d2h(two.hist, n_h));
+            ck.rows[ck.n] = r0;
+            CHECK_CUDA(cudaMalloc(&ck.state[ck.n], n_st * 4));
+            CHECK_CUDA(cudaMalloc(&ck.conv[ck.n], n_h * 2));
+            ck.n++;
+        }
+    }
+    ok &= t10_kda_call(l1, in, one, 0u, M, sc, stream, inter48, &ck);
+    ok &= t10_kda_call(l1, in, plain, 0u, M, sc, stream, inter48, nullptr);
+    CHECK_CUDA(cudaStreamSynchronize(stream));
+
+    uint64_t d_ck = 0ull;
+    for (uint32_t i = 0; i < ck.n; i++) {
+        d_ck += t10_bytes_diff(snap_s[i].data(), t10_d2h(ck.state[i], n_st).data(), n_st * 4);
+        d_ck += t10_bytes_diff(snap_h[i].data(), t10_d2h(ck.conv[i], n_h).data(), n_h * 2);
+    }
+    auto run_diff = [&](const T10KdaRun& x) {
+        return t10_bytes_diff(t10_d2h(two.state, n_st).data(), t10_d2h(x.state, n_st).data(), n_st * 4) +
+               t10_bytes_diff(t10_d2h(two.hist, n_h).data(), t10_d2h(x.hist, n_h).data(), n_h * 2) +
+               t10_bytes_diff(t10_d2h(two.out, size_t(M) * 2048u).data(), t10_d2h(x.out, size_t(M) * 2048u).data(),
+                              size_t(M) * 2048u * 2) +
+               t10_bytes_diff(t10_d2h(two.fq, size_t(M) * 2048u).data(), t10_d2h(x.fq, size_t(M) * 2048u).data(),
+                              size_t(M) * 2048u) +
+               t10_bytes_diff(t10_d2h(two.fs, size_t(M) * 64u).data(), t10_d2h(x.fs, size_t(M) * 64u).data(),
+                              size_t(M) * 64u);
+    };
+    const uint64_t d_one = run_diff(one), d_plain = run_diff(plain);
+    printf("  [KDA %-16s M=%4u inter48=%d] checkpoint bytes diff=%llu | final state+conv+outputs diff=%llu "
+           "| info: one call without forced slab ends diff=%llu\n", sp.name, M, inter48,
+           (unsigned long long)d_ck, (unsigned long long)d_one, (unsigned long long)d_plain);
+    ok &= (d_ck == 0ull && d_one == 0ull);
+    for (uint32_t i = 0; i < ck.n; i++) { cudaFree(ck.state[i]); cudaFree(ck.conv[i]); }
+    two.free(); one.free(); plain.free();
+    for (int i = 0; i < 5; i++) cudaFree(*bufs[i]);
+    cudaFree(in.b);
+    return ok;
+}
+
+// Routed MoE rows of one split: one launch over all rows vs one launch per part (same rows, same routing).
+// `fallback_row` < M gets gate 5000 on every slot (a post-WHT sign-fallback row); returns the differing rows.
+static uint64_t t10_moe_case(const MoeTestBufs& b, const T10Split& sp, uint32_t fallback_row, bool& launch_ok) {
+    uint32_t M = 0u;
+    for (uint32_t p : sp.parts) M += p;
+    std::vector<uint32_t> ht(size_t(M) * KIMI_TOP_K);
+    std::vector<float> hg(size_t(M) * KIMI_TOP_K);
+    for (uint32_t r = 0; r < M; r++) {
+        for (uint32_t k = 0; k < KIMI_TOP_K; k++) {
+            ht[r * 16 + k] = (k < 11u) ? ((r * 13u + k * 17u) % 200u) : ((r * 37u + k * 53u) % 896u);
+            hg[r * 16 + k] = (r == fallback_row) ? 5000.0f : 0.03f + 0.005f * float(k);
+        }
+    }
+    CHECK_CUDA(cudaMemcpy(b.d_tids, ht.data(), ht.size() * 4, cudaMemcpyHostToDevice));
+    CHECK_CUDA(cudaMemcpy(b.d_tg, hg.data(), hg.size() * 4, cudaMemcpyHostToDevice));
+    const size_t row_f = KIMI_ROUTED_HIDDEN;
+    CHECK_CUDA(cudaMemsetAsync(b.d_out1, 0x7F, size_t(M) * row_f * 4, b.stream));
+    CHECK_CUDA(cudaMemsetAsync(b.d_out2, 0xA5, size_t(M) * row_f * 4, b.stream));
+    launch_ok &= kimi_v7::launch_moe_prefill_v7(b.d_lat, b.d_tids, b.d_tg, b.blobs, b.d_out1, M, *b.sc_ext,
+                                                b.stream, b.d_ext, 6500u);
+    uint32_t r0 = 0u;
+    for (uint32_t p : sp.parts) {
+        launch_ok &= kimi_v7::launch_moe_prefill_v7(b.d_lat + size_t(r0) * row_f, b.d_tids + size_t(r0) * 16u,
+                                                    b.d_tg + size_t(r0) * 16u, b.blobs, b.d_out2 + size_t(r0) * row_f,
+                                                    p, *b.sc_ext, b.stream, b.d_ext, 6500u);
+        r0 += p;
+    }
+    CHECK_CUDA(cudaStreamSynchronize(b.stream));
+    const std::vector<float> h1 = t10_d2h(b.d_out1, size_t(M) * row_f), h2 = t10_d2h(b.d_out2, size_t(M) * row_f);
+    uint64_t rows_diff = 0ull;
+    for (uint32_t r = 0; r < M; r++) {
+        rows_diff += (std::memcmp(&h1[size_t(r) * row_f], &h2[size_t(r) * row_f], row_f * 4) != 0) ? 1u : 0u;
+    }
+    return rows_diff;
+}
+
+// Dense MXFP8 rows of one split: parts on the kernel their size selects in run_mxfp8_gemm (repacked v7 kernel at
+// >= 256 rows, the older kernel below) vs the whole pass on the kernel its size selects. Returns differing bytes.
+static uint64_t t10_dense_case(const uint8_t* d_w, const uint8_t* d_s, const kimi_v7::Mxfp8WeightV7& wv7,
+                               uint32_t N, uint32_t K, const T10Split& sp, cudaStream_t stream, bool& launch_ok) {
+    uint32_t M = 0u;
+    for (uint32_t p : sp.parts) M += p;
+    std::vector<__nv_bfloat16> h_x(size_t(M) * K);
+    fill_rand_bf16(h_x, 10101u + M + N, 0.5f);
+    __nv_bfloat16 *d_x = nullptr, *d_one = nullptr, *d_two = nullptr;
+    uint8_t *d_xq = nullptr, *d_xs = nullptr;
+    CHECK_CUDA(cudaMalloc(&d_x, h_x.size() * 2));
+    CHECK_CUDA(cudaMalloc(&d_xq, size_t(M) * K));
+    CHECK_CUDA(cudaMalloc(&d_xs, size_t(M) * (K / 32u)));
+    CHECK_CUDA(cudaMalloc(&d_one, size_t(M) * N * 2));
+    CHECK_CUDA(cudaMalloc(&d_two, size_t(M) * N * 2));
+    CHECK_CUDA(cudaMemcpy(d_x, h_x.data(), h_x.size() * 2, cudaMemcpyHostToDevice));
+    kimi::launch_act_quant_bf16_to_mxfp8(d_x, d_xq, d_xs, M, K, nullptr, stream);
+    auto gemm = [&](uint32_t r0, uint32_t rows, __nv_bfloat16* out) {
+        const uint8_t* xq = d_xq + size_t(r0) * K;
+        const uint8_t* xs = d_xs + size_t(r0) * (K / 32u);
+        if (rows >= 256u) {
+            launch_ok &= kimi_v7::launch_dense_mxfp8_prefill_v7(xq, xs, wv7, out + size_t(r0) * N, rows, stream);
+        } else {
+            launch_ok &= kimi::launch_mxfp8_prefill_gemm(xq, xs, d_w, d_s, out + size_t(r0) * N, rows, N, K, stream);
+        }
+    };
+    gemm(0u, M, d_one);
+    uint32_t r0 = 0u;
+    for (uint32_t p : sp.parts) { gemm(r0, p, d_two); r0 += p; }
+    CHECK_CUDA(cudaStreamSynchronize(stream));
+    const uint64_t d = t10_bytes_diff(t10_d2h(d_one, size_t(M) * N).data(), t10_d2h(d_two, size_t(M) * N).data(),
+                                      size_t(M) * N * 2);
+    cudaFree(d_x); cudaFree(d_xq); cudaFree(d_xs); cudaFree(d_one); cudaFree(d_two);
+    return d;
+}
+
+static bool t10_dense_all(const kimi::LoadedLayer& l1, cudaStream_t stream) {
+    struct Shape { const char* name; const uint8_t* w; const uint8_t* s; uint32_t N, K; };
+    const Shape shapes[2] = {{"qkvg [8192x7168]", l1.w_qkvg, l1.s_qkvg, 8192u, 7168u},
+                             {"o    [7168x2048]", l1.w_o, l1.s_o, 7168u, 2048u}};
+    bool ok = true;
+    for (const Shape& sh : shapes) {
+        if (!sh.w || !sh.s) continue;
+        kimi_v7::Mxfp8WeightV7 wv7{};
+        CHECK_CUDA(wv7.alloc(sh.N, sh.K) ? cudaSuccess : cudaErrorUnknown);
+        CHECK_CUDA(kimi_v7::launch_repack_mxfp8_v7(sh.w, sh.s, wv7, stream) ? cudaSuccess : cudaErrorUnknown);
+        uint8_t *d_w = nullptr, *d_s = nullptr;
+        CHECK_CUDA(cudaMalloc(&d_w, size_t(sh.N) * sh.K));
+        CHECK_CUDA(cudaMalloc(&d_s, size_t(sh.N) * (sh.K / 32u)));
+        CHECK_CUDA(cudaMemcpy(d_w, sh.w, size_t(sh.N) * sh.K, cudaMemcpyDefault));
+        CHECK_CUDA(cudaMemcpy(d_s, sh.s, size_t(sh.N) * (sh.K / 32u), cudaMemcpyDefault));
+        for (const T10Split& sp : kT10Splits) {
+            bool launch_ok = true;
+            const uint64_t d = t10_dense_case(d_w, d_s, wv7, sh.N, sh.K, sp, stream, launch_ok);
+            printf("  [Dense %s %-16s] one pass vs parts bytes diff=%llu\n", sh.name, sp.name,
+                   (unsigned long long)d);
+            ok &= launch_ok && d == 0ull;
+        }
+        cudaFree(d_w); cudaFree(d_s);
+        wv7.free();
+    }
+    return ok;
+}
+
+static bool t10_moe_all(const kimi::LoadedLayer& l1, cudaStream_t stream) {
+    const uint32_t MAX_M = 4096u;
+    std::vector<__nv_bfloat16> h_lat(size_t(MAX_M) * KIMI_ROUTED_HIDDEN);
+    fill_rand_bf16(h_lat, 10201u, 0.25f);
+    MoeTestBufs b{};
+    kimi_v7::MoeV7Scratch sc{};
+    b.blobs = static_cast<const uint8_t*>(l1.moe_tp6_buf.ptr);
+    b.sc_ext = &sc;
+    b.stream = stream;
+    const size_t n_max = size_t(MAX_M) * KIMI_ROUTED_HIDDEN;
+    CHECK_CUDA(cudaMalloc(&b.d_lat, n_max * 2));
+    CHECK_CUDA(cudaMalloc(&b.d_tids, size_t(MAX_M) * KIMI_TOP_K * 4));
+    CHECK_CUDA(cudaMalloc(&b.d_tg, size_t(MAX_M) * KIMI_TOP_K * 4));
+    CHECK_CUDA(cudaMalloc(&b.d_out1, n_max * 4));
+    CHECK_CUDA(cudaMalloc(&b.d_out2, n_max * 4));
+    CHECK_CUDA(cudaMalloc(&b.d_ext, 6500ull * KIMI_ROUTED_HIDDEN * 4));
+    CHECK_CUDA(cudaMemcpy(b.d_lat, h_lat.data(), n_max * 2, cudaMemcpyHostToDevice));
+    CHECK_CUDA(sc.alloc(false) ? cudaSuccess : cudaErrorUnknown);
+    bool ok = true;
+    for (const T10Split& sp : kT10Splits) {
+        bool launch_ok = true;
+        const uint64_t rows = t10_moe_case(b, sp, UINT32_MAX, launch_ok);
+        printf("  [MoE %-16s] one pass vs parts differing rows=%llu\n", sp.name, (unsigned long long)rows);
+        ok &= launch_ok && rows == 0ull;
+    }
+    {
+        // Fallback event: a gate-5000 row in the last part trips the chunk-wide post-WHT fallback.
+        const T10Split& sp = kT10Splits[1];
+        bool launch_ok = true;
+        const uint64_t rows = t10_moe_case(b, sp, 512u + 256u + 7u, launch_ok);
+        printf("  [MoE %-16s fallback row in last part] differing rows=%llu (expected > 0: fallback is per pass; "
+               "information only)\n", sp.name, (unsigned long long)rows);
+        ok &= launch_ok;
+    }
+    sc.free();
+    cudaFree(b.d_lat); cudaFree(b.d_tids); cudaFree(b.d_tg); cudaFree(b.d_out1); cudaFree(b.d_out2);
+    cudaFree(b.d_ext);
+    return ok;
+}
+
+static bool test_one_pass_ckpt_v7(const kimi::LoadedLayer& l1, cudaStream_t stream) {
+    printf("\n===========================================================================\n");
+    printf("[10] One prefill pass with interior KDA checkpoints vs consecutive passes (real Layer 1)\n");
+    printf("===========================================================================\n");
+    bool ok = true;
+    kimi_v7::KdaWyScratch sc{};
+    CHECK_CUDA(sc.alloc() ? cudaSuccess : cudaErrorUnknown);
+    for (int inter48 : {1, 0}) {
+        for (const T10Split& sp : kT10Splits) ok &= t10_kda_case(l1, sp, inter48, sc, stream);
+    }
+    sc.free();
+    ok &= t10_moe_all(l1, stream);
+    ok &= t10_dense_all(l1, stream);
+    printf("  [10] verdict: %s\n", ok ? "PASS (bit-identical without fallback events)" : "FAIL");
+    return ok;
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -3883,6 +4199,14 @@ int main(int argc, char** argv) {
     cudaStream_t stream = nullptr;
     CHECK_CUDA(cudaStreamCreate(&stream));
 
+    // `test_prefill_v7 <model_dir> 10` runs only test 10.
+    if (argc > 2 && std::string(argv[2]) == "10") {
+        const bool ok10 = test_one_pass_ckpt_v7(l1, stream);
+        CHECK_CUDA(cudaStreamDestroy(stream));
+        printf("\nSUMMARY: [10] one_pass_ckpt=%s\n", ok10 ? "PASS" : "FAIL");
+        return ok10 ? 0 : 1;
+    }
+
     bool ok1 = test_dense_mxfp8_v7(l1, l3, stream);
     bool ok2 = test_kda_wy_v7(l1, stream);
     bool ok3 = test_dsa_tc_prefill_v7(stream);
@@ -3892,15 +4216,16 @@ int main(int argc, char** argv) {
     bool ok7 = test_dsa_owner_merge_v7(stream);
     bool ok8 = test_replicated_shared_router_v7(model_dir, l1, stream);
     bool ok9 = test_moe_rs_fused_v7(l1, stream);
+    bool ok10 = test_one_pass_ckpt_v7(l1, stream);
 
     CHECK_CUDA(cudaStreamDestroy(stream));
 
     printf("\n===========================================================================\n");
     printf("SUMMARY: [1] dense_mxfp8=%s  [2] kda_wy=%s  [3] dsa_tc=%s  [4] flash_mla=%s  [5] shared_k2=%s  [6] moe=%s"
-           "  [7] dsa_owner_merge=%s  [8] replicated_shared_router=%s  [9] moe_rs_fused=%s\n",
+           "  [7] dsa_owner_merge=%s  [8] replicated_shared_router=%s  [9] moe_rs_fused=%s  [10] one_pass_ckpt=%s\n",
            ok1 ? "PASS" : "FAIL", ok2 ? "PASS" : "FAIL", ok3 ? "PASS" : "FAIL",
            ok4 ? "PASS" : "FAIL", ok5 ? "PASS" : "FAIL", ok6 ? "PASS" : "FAIL", ok7 ? "PASS" : "FAIL",
-           ok8 ? "PASS" : "FAIL", ok9 ? "PASS" : "FAIL");
+           ok8 ? "PASS" : "FAIL", ok9 ? "PASS" : "FAIL", ok10 ? "PASS" : "FAIL");
     printf("===========================================================================\n");
-    return (ok1 && ok2 && ok3 && ok4 && ok5 && ok6 && ok7 && ok8 && ok9) ? 0 : 1;
+    return (ok1 && ok2 && ok3 && ok4 && ok5 && ok6 && ok7 && ok8 && ok9 && ok10) ? 0 : 1;
 }

@@ -1,5 +1,7 @@
 // Host tests for the C=1 prefill chunk plan (prefill_plan.h): unchanged from a page-aligned start, every chunk but a
 // prompt's last ends on a page boundary, and every completed 256-token block is registered after an unaligned restart.
+// The one-pass plan (sched_v7_c1_prefill_pass) registers the same page boundaries in fewer passes, takes one pass for
+// a follow-up whose suffix fits in one chunk, and keeps a cold prompt's chunks up to its last pass.
 #include "prefill_plan.h"
 
 #include <cstdio>
@@ -142,10 +144,111 @@ static void test_review_example() {
     CHECK(!registers_every_block(old_ends, 4112u, 4353u));
 }
 
+// A C=1 run planned in passes (sched_v7_c1_prefill_pass), as the engine's loop takes them.
+struct PassRun {
+    std::vector<uint32_t> ends;   // pass ends
+    std::vector<uint32_t> ckpts;  // page boundaries registered: interior checkpoints and page-aligned pass ends
+    bool within_bounds = true;    // every pass <= its path's chunk bound, every interior checkpoint inside its pass
+};
+
+static PassRun run_passes(const Config& cfg, uint32_t origin, uint32_t start, uint32_t n_prompt, bool one_pass) {
+    PassRun run;
+    const uint32_t ctx_limit = cfg.sharded ? (n_prompt < cfg.kv_cap ? n_prompt : cfg.kv_cap) : n_prompt;
+    for (uint32_t pos = start; pos < n_prompt;) {
+        const bool replicated = !cfg.sharded || (origin == 0u && pos < ctx_limit) || n_prompt <= 2048u;
+        const SchedV7C1PrefillPass p = replicated
+            ? sched_v7_c1_prefill_pass(pos, n_prompt, ctx_limit, cfg.max_chunk, true, one_pass)
+            : sched_v7_c1_prefill_pass(pos, n_prompt, n_prompt, cfg.sh_max, false, one_pass);
+        if (p.len == 0u || run.ends.size() > 100000u) {
+            CHECK(false);
+            break;
+        }
+        const uint32_t bound = replicated ? cfg.max_chunk : cfg.sh_max;
+        if (p.len > bound && p.n_ckpt > 0u) run.within_bounds = false;
+        for (uint32_t i = 0u; i < p.n_ckpt; i++) {
+            if (p.ckpt[i] <= pos || p.ckpt[i] >= pos + p.len || (i > 0u && p.ckpt[i] <= p.ckpt[i - 1u])) {
+                run.within_bounds = false;
+            }
+            run.ckpts.push_back(p.ckpt[i]);
+        }
+        pos += p.len;
+        run.ends.push_back(pos);
+        if (pos % kPage == 0u) run.ckpts.push_back(pos);
+    }
+    return run;
+}
+
+static std::vector<uint32_t> aligned_only(const std::vector<uint32_t>& ends) {
+    std::vector<uint32_t> out;
+    for (uint32_t e : ends) {
+        if (e % kPage == 0u) out.push_back(e);
+    }
+    return out;
+}
+
+// Without the one-pass switch every pass is today's chunk; with it the registered page boundaries (and so the KDA
+// checkpoints used) are exactly today's, every run ends at the prompt end, and the number of passes never grows.
+static void test_one_pass_keeps_checkpoints() {
+    for (const Config& cfg : kConfigs) {
+        for (uint32_t n = 1u; n <= 70000u; n += (n < 5000u ? 1u : 97u)) {
+            for (uint32_t start = 0u; start < n; start += (start < 8192u ? 61u : 7u * kPage + 13u)) {
+                const std::vector<uint32_t> chunks = run_ends(cfg, start, start, n, new_plan);
+                const PassRun off = run_passes(cfg, start, start, n, false);
+                CHECK(off.ends == chunks);
+                CHECK(off.ckpts == aligned_only(chunks));
+                const PassRun on = run_passes(cfg, start, start, n, true);
+                CHECK(on.within_bounds);
+                CHECK(on.ckpts == aligned_only(chunks));
+                CHECK(!on.ends.empty() && on.ends.back() == n);
+                CHECK(on.ends.size() <= chunks.size());
+            }
+        }
+    }
+}
+
+// A follow-up turn (page-aligned prefix hit on the sharded path) whose suffix fits in one chunk takes one pass.
+static void test_one_pass_follow_ups() {
+    const Config cfg = kConfigs[0];
+    for (uint32_t hit = 4096u; hit <= 160000u; hit += 37u * kPage) {
+        for (uint32_t fresh = 1u; fresh <= cfg.sh_max; fresh += 7u) {
+            const PassRun on = run_passes(cfg, hit, hit, hit + fresh, true);
+            CHECK(on.ends.size() == 1u);
+        }
+    }
+    // 100K-token history plus a 1,500-token tool result: chunks [1024, 256, 220] become one pass.
+    const uint32_t hit = 98304u, n = hit + 1500u;
+    CHECK((run_ends(cfg, hit, hit, n, new_plan) == std::vector<uint32_t>{hit + 1024u, hit + 1280u, n}));
+    const SchedV7C1PrefillPass p = sched_v7_c1_prefill_pass(hit, n, n, cfg.sh_max, false, true);
+    CHECK(p.len == 1500u && p.n_ckpt == 2u && p.ckpt[0] == hit + 1024u && p.ckpt[1] == hit + 1280u);
+}
+
+// A cold prompt keeps its 4,096-token chunks; only the chunks after the rest of the prompt fits in one chunk merge.
+static void test_one_pass_cold_prompts() {
+    for (const Config& cfg : kConfigs) {
+        for (uint32_t n = 1u; n <= 160000u; n += (n < 9000u ? 3u : 1009u)) {
+            const std::vector<uint32_t> chunks = run_ends(cfg, 0u, 0u, n, new_plan);
+            const PassRun on = run_passes(cfg, 0u, 0u, n, true);
+            CHECK(on.ends.size() >= 1u && on.ends.size() <= chunks.size());
+            for (size_t i = 0; i + 1u < on.ends.size(); i++) CHECK(on.ends[i] == chunks[i]);
+        }
+    }
+    // 33,000 tokens: [2048, 4096 x 7, 1792, 256 (near-tail), 232]. From 30,720 the rest (2,280) fits in one chunk,
+    // so the last three chunks become one pass with interior checkpoints at 32,512 and 32,768.
+    const Config cfg = kConfigs[0];
+    const std::vector<uint32_t> chunks = run_ends(cfg, 0u, 0u, 33000u, new_plan);
+    const PassRun on = run_passes(cfg, 0u, 0u, 33000u, true);
+    CHECK(chunks.size() == 11u && on.ends.size() == 9u);
+    CHECK(chunks[7] == 30720u && chunks[8] == 32512u && chunks[9] == 32768u);
+    CHECK(on.ends[7] == 30720u && on.ends[8] == 33000u);
+}
+
 int main() {
     test_aligned_starts_unchanged();
     test_unaligned_restarts_register_every_block();
     test_review_example();
+    test_one_pass_keeps_checkpoints();
+    test_one_pass_follow_ups();
+    test_one_pass_cold_prompts();
     if (g_failures != 0) {
         std::fprintf(stderr, "test_prefill_plan_host: %d failure(s)\n", g_failures);
         return 1;

@@ -20,11 +20,21 @@
 // replicated path, and also for the prompt's tail, where the original plan ran to the prompt end in one chunk and so
 // left a completed block unregistered (for example 4,353 tokens restarted at 4,112: chunks 4,112..4,352 and
 // 4,352..4,353 instead of one chunk 4,112..4,353).
+//
+// One-pass plan (sched_v7_c1_prefill_pass, KIMI_PREFILL_ONE_PASS=1): on the sharded path, once the rest of the prompt
+// fits in one chunk, the chunks above that would cover it run as ONE forward pass. The page boundaries where those
+// chunks would have ended become interior checkpoints of the pass: the KDA kernel ends a slab there and copies the
+// recurrent state and conv history into a checkpoint slot, and the blocks up to each of them are registered with that
+// slot, exactly as if a chunk had ended there. Checkpoint positions, registered blocks and KDA slots used are those of
+// the chunk plan; only the number of forward passes falls (a follow-up turn [k*256, 256, tail] becomes one pass).
 #pragma once
 
 #include <stdint.h>
 
 #define SCHED_V7_PLAN_PAGE_TOKENS 256u
+// Interior checkpoints a pass can carry: an unaligned start (first page boundary), the page-aligned body end, the
+// near-tail page and, without a tail, nothing more (the prompt end is the pass end).
+#define SCHED_V7_PLAN_MAX_CKPTS 3u
 
 // Length of the next C=1 prefill chunk at `pos` (< limit <= n_prompt). `limit` is the end of the replicated range for
 // the replicated path and n_prompt for the sharded path.
@@ -64,4 +74,32 @@ static inline uint32_t sched_v7_c1_prefill_chunk(uint32_t pos, uint32_t n_prompt
         if (cut > pos) chunk = cut - pos;
     }
     return chunk;
+}
+
+// One C=1 prefill forward pass: `len` tokens from the position it was planned at, and the page boundaries strictly
+// inside it (absolute positions, ascending) whose KDA state is checkpointed during the pass.
+typedef struct SchedV7C1PrefillPass {
+    uint32_t len;
+    uint32_t n_ckpt;
+    uint32_t ckpt[SCHED_V7_PLAN_MAX_CKPTS];
+} SchedV7C1PrefillPass;
+
+// Next C=1 prefill pass at `pos` (same arguments as sched_v7_c1_prefill_chunk). Without `one_pass`, on the replicated
+// path, or while the rest of the prompt is longer than `max_chunk`, the pass is the chunk above and has no interior
+// checkpoint. Otherwise the pass runs to the prompt end and every end of the chunks it replaces is an interior
+// checkpoint (each one a page boundary, since every chunk but a prompt's last ends on one).
+static inline SchedV7C1PrefillPass sched_v7_c1_prefill_pass(uint32_t pos, uint32_t n_prompt, uint32_t limit,
+                                                            uint32_t max_chunk, bool replicated, bool one_pass) {
+    SchedV7C1PrefillPass pass = {sched_v7_c1_prefill_chunk(pos, n_prompt, limit, max_chunk, replicated), 0u, {0u}};
+    if (!one_pass || replicated || limit != n_prompt || n_prompt - pos > max_chunk) return pass;
+    SchedV7C1PrefillPass merged = {n_prompt - pos, 0u, {0u}};
+    uint32_t end = pos + pass.len;
+    while (end < n_prompt) {
+        if (merged.n_ckpt == SCHED_V7_PLAN_MAX_CKPTS || (end & (SCHED_V7_PLAN_PAGE_TOKENS - 1u)) != 0u) return pass;
+        merged.ckpt[merged.n_ckpt++] = end;
+        const uint32_t next = sched_v7_c1_prefill_chunk(end, n_prompt, n_prompt, max_chunk, false);
+        if (next == 0u) return pass;
+        end += next;
+    }
+    return merged;
 }

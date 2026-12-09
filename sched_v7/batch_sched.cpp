@@ -1401,4 +1401,50 @@ SchedStatus sched_v7_c1_finalize_step(
     return SCHED_OK;
 }
 
+SchedStatus sched_v7_c1_reserve_kda_ckpts(SchedEngine* eng, uint32_t seq_id, uint32_t n, uint32_t* out_slots) {
+    if (!eng || seq_id >= eng->cfg.max_seqs || n == 0u || !out_slots) return SCHED_ERR_INVALID_ARG;
+    if (eng->fault != SCHED_OK) return SCHED_ERR_CUDA;  // sched_v7_fault_status
+    if (eng->seqs[seq_id].state != SCHED_SEQ_PREFILL) return SCHED_ERR_STATE;
+    if (!eng->ensure_admission(0u, n)) return SCHED_ERR_ADMISSION;
+    for (uint32_t i = 0u; i < n; i++) {
+        out_slots[i] = eng->kda_pool.alloc_slot();
+        if (out_slots[i] == SCHED_INVALID_SLOT) {
+            for (uint32_t j = 0u; j < i; j++) eng->kda_pool.release_immediate(out_slots[j], false);
+            return SCHED_ERR_ADMISSION;
+        }
+    }
+    return SCHED_OK;
+}
+
+SchedStatus sched_v7_c1_finalize_prefill_ckpt(SchedEngine* eng, uint32_t seq_id, uint32_t count, uint32_t ckpt_slot) {
+    if (!eng || count == 0u || seq_id >= eng->cfg.max_seqs) return SCHED_ERR_INVALID_ARG;
+    auto& seq = eng->seqs[seq_id];
+    if (seq.state != SCHED_SEQ_PREFILL || seq.committed_pos != seq.prefill_done ||
+        count >= seq.prompt_len - seq.prefill_done || !seq.pending_spec_kda_slots.empty()) {
+        return SCHED_ERR_STATE;
+    }
+    const uint32_t end_pos = seq.committed_pos + count;
+    if ((end_pos & (SCHED_PAGE_TOKENS - 1u)) != 0u ||
+        ((end_pos + SCHED_PAGE_TOKENS - 1u) >> SCHED_PAGE_SHIFT) > seq.kv_pages.size() ||
+        ckpt_slot >= eng->kda_pool.total_slots || ckpt_slot == seq.kda_root_slot ||
+        eng->kda_pool.refcount[ckpt_slot] == 0u || eng->kda_pool.in_prefix_cache[ckpt_slot] != 0u) {
+        return SCHED_ERR_STATE;
+    }
+    const uint32_t old_blocks = seq.committed_pos >> SCHED_PAGE_SHIFT;
+    seq.prefill_done  += count;
+    seq.committed_pos += count;
+    if ((seq.committed_pos >> SCHED_PAGE_SHIFT) > old_blocks) {
+        kimi::sched::prefix_cache_register_completed_blocks(eng, seq, ckpt_slot);
+    }
+    return SCHED_OK;
+}
+
+// The GPU no longer touches these slots (never launched, or the stream was synchronized after the forward), so the
+// pass's reference goes without a retirement epoch. A registered slot keeps the prefix cache's reference; an
+// unregistered one (KV-only block, a block that already had a checkpoint) returns to the free list.
+void sched_v7_c1_release_kda_ckpts(SchedEngine* eng, const uint32_t* slots, uint32_t n) {
+    if (!eng || !slots) return;
+    for (uint32_t i = 0u; i < n; i++) eng->kda_pool.release_immediate(slots[i], false);
+}
+
 }  // extern "C"

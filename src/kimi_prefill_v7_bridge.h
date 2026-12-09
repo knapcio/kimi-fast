@@ -368,6 +368,18 @@ struct PrefillV7RunArgs {
     //   opt_dsa_owner_merge  : Stage-1 DSA Top-K merge on the query-row owner + position-only gather.
     int                          opt_shared_direct_row = -1;
     int                          opt_dsa_owner_merge   = -1;
+
+    // Interior KDA checkpoints of this chunk (one-pass C=1 prefill plan, sched_v7/prefill_plan.h). After
+    // kda_ckpt_rows[i] rows every KDA layer j copies its recurrent state to kda_ckpt_state[i] + j * kKdaCkptStateFloats
+    // and its conv history to kda_ckpt_conv[i] + j * kKdaCkptConvElems (one scheduler KDA slot per checkpoint), as a
+    // chunk ending there would leave them (kimi_v7::KdaWyCheckpoints). 0 = none.
+    static constexpr uint32_t    kKdaCkptMax         = 3u;
+    static constexpr size_t      kKdaCkptStateFloats = size_t(KIMI_HEADS_TP6) * KIMI_HEAD_DIM * KIMI_HEAD_DIM;
+    static constexpr size_t      kKdaCkptConvElems   = 9u * size_t(KIMI_KDA_OUT_TP6);
+    uint32_t                     kda_ckpt_count               = 0u;
+    uint32_t                     kda_ckpt_rows[kKdaCkptMax]   = {};
+    float*                       kda_ckpt_state[kKdaCkptMax]  = {};
+    __nv_bfloat16*               kda_ckpt_conv[kKdaCkptMax]   = {};
 };
 
 // Executes one full prefill chunk of M tokens (1 <= M <= ws.cfg.max_chunk_m) across all args.num_layers!

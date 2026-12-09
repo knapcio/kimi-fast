@@ -626,6 +626,16 @@ void launch_c1_commit_staged_kv_to_sched(
     uint32_t world_size, uint32_t rank, uint32_t max_local_pages,
     __nv_bfloat16* mla_slab, __nv_bfloat16* dsa_slab, cudaStream_t st);
 
+// Interior KDA checkpoints of one C=1 prefill pass (sched_v7_c1_prefill_pass, sched_v7/prefill_plan.h): after `rows[i]`
+// rows of the pass, the recurrent state and conv history of every KDA layer are copied into scheduler KDA slot
+// `slots[i]`, reserved before the pass on every rank.
+struct PrefillKdaCkpts {
+    static constexpr uint32_t kMax = 3u;
+    uint32_t n = 0u;
+    uint32_t rows[kMax]  = {};
+    uint32_t slots[kMax] = {};
+};
+
 struct KimiEngine {
     KimiFastConfig cfg{};
     uint32_t num_layers = KIMI_NUM_LAYERS;
@@ -1329,7 +1339,8 @@ struct KimiEngine {
                                            uint32_t start_pos, bool is_last_chunk,
                                            bool need_head, uint32_t* out_next_token,
                                            uint32_t top_logprobs = 0u,
-                                           bool capture_dspark = true);
+                                           bool capture_dspark = true,
+                                           const PrefillKdaCkpts* kda_ckpts = nullptr);
 
     // Continuous batching, sched_v7 sync & sharded KV decode (src/engine_batch.cu)
     bool ensure_batch_arena_ready(bool need_moe_sc = false);

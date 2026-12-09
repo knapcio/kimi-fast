@@ -2505,6 +2505,7 @@ struct PrefillChunk {
             return KIMI_FAST_ERR_INVALID_ARG;
         }
         if (M == 0u || M > ws.cfg.max_chunk_m) return KIMI_FAST_ERR_INVALID_ARG;
+        if (args.kda_ckpt_count > PrefillV7RunArgs::kKdaCkptMax) return KIMI_FAST_ERR_INVALID_ARG;
 
         // 64-bit overflow-safe position & capacity check
         sharded_mla = (args.sharded_mla_fn != nullptr);
@@ -4188,6 +4189,21 @@ struct PrefillChunk {
         return KIMI_FAST_OK;
     }
 
+    // KDA layer `kda_idx`'s share of the chunk's interior checkpoints: its layer in every checkpoint slot.
+    kimi_v7::KdaWyCheckpoints layer_kda_ckpts(uint32_t kda_idx) const {
+        static_assert(PrefillV7RunArgs::kKdaCkptMax == kimi_v7::KDA_WY_MAX_CKPTS, "one KDA checkpoint table size");
+        kimi_v7::KdaWyCheckpoints ck{};
+        ck.n = args.kda_ckpt_count;
+        for (uint32_t i = 0u; i < ck.n; i++) {
+            ck.rows[i]  = args.kda_ckpt_rows[i];
+            ck.state[i] = args.kda_ckpt_state[i]
+                ? args.kda_ckpt_state[i] + uint64_t(kda_idx) * PrefillV7RunArgs::kKdaCkptStateFloats : nullptr;
+            ck.conv[i]  = args.kda_ckpt_conv[i]
+                ? args.kda_ckpt_conv[i] + uint64_t(kda_idx) * PrefillV7RunArgs::kKdaCkptConvElems : nullptr;
+        }
+        return ck;
+    }
+
     KimiFastStatus run_attn_core(const kimi::LoadedLayer& L, uint32_t l, uint32_t sub_m,
                                  uint32_t kv_start_pos, uint32_t kda_idx, uint32_t mla_idx) {
         const uint32_t sub_tot_kv = kv_start_pos + sub_m;
@@ -4198,13 +4214,14 @@ struct PrefillChunk {
                 return KIMI_FAST_ERR_INVALID_ARG;
             }
             __nv_bfloat16* ch = args.conv_hist[kda_idx];
+            const kimi_v7::KdaWyCheckpoints ckpts = layer_kda_ckpts(kda_idx);
             tmr->record(prof ? prof->ms_kda_core : dummy_ms, [&]() {
                 ok = kimi_v7::launch_kda_wy_prefill_v7(
                     ws.q_raw, ws.k_raw, ws.v_raw, ws.g_raw, ws.fb_out, ws.b_out,
                     L.conv_q, L.conv_k, L.conv_v, L.dt_bias, L.a_log, L.o_norm,
                     ch, ch + 3u * 2048u, ch + 6u * 2048u,
                     args.kda_states[kda_idx], ws.attn_out, ws.attn_fp8, ws.attn_sc,
-                    sub_m, ws.kda_sc, st, kda_inter48_ovr);
+                    sub_m, ws.kda_sc, st, kda_inter48_ovr, ckpts.n > 0u ? &ckpts : nullptr);
             });
             if (!ok) return fail_cuda("kda_wy", l);
             return KIMI_FAST_OK;

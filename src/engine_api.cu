@@ -1088,6 +1088,9 @@ struct EngineInit {
                 (eng->opt_moe_postwht_4pass ? (1u << 31) : 0u) |  // RS overlap
 #endif
                 (7u << 5) |                      // dual-OB Down, BF16 residual, near-tail checkpoint
+                // One-pass C=1 prefill plan (KIMI_PREFILL_ONE_PASS): other forward passes, so other prefill bits
+                // and other stored KDA checkpoints for the same prompt; kept in the NVMe fingerprint.
+                (KIMI_PREFILL_ONE_PASS ? (1u << 1) : 0u) |
                 ((pf_peer_mb & 0xFFu) << 8) |
                 (1u << 16) | (3u << 17) |        // SMEM btab and Q14.17 scatter mode
                 (7u << 19) |                     // ping-pong, grouped GEMM, fused routed AR
@@ -3440,6 +3443,72 @@ int32_t c1_prefill_commit_chunk(kimi::KimiEngine* eng, uint32_t sid, kimi::Batch
     return KIMI_BATCH_OK;
 }
 
+// One prefill pass per follow-up turn (sched_v7/prefill_plan.h). Only the sharded prefill_v7 path takes interior
+// checkpoints, so the plan merges chunks only there.
+constexpr bool kPrefillOnePass = KIMI_PREFILL_ONE_PASS != 0;
+static_assert(SCHED_V7_PLAN_MAX_CKPTS == kimi::PrefillKdaCkpts::kMax, "one interior checkpoint bound");
+
+// Reserves the KDA slots of a pass's interior checkpoints with its prepare step (before the status agreement), and
+// records where in the pass each one is taken.
+SchedStatus c1_reserve_pass_ckpts(kimi::KimiEngine* eng, uint32_t sid, const SchedV7C1PrefillPass& pass,
+                                  uint32_t pos, kimi::PrefillKdaCkpts& ck) {
+    uint32_t slots[kimi::PrefillKdaCkpts::kMax] = {};
+    const SchedStatus st = sched_v7_c1_reserve_kda_ckpts(eng->sched, sid, pass.n_ckpt, slots);
+    if (st != SCHED_OK) return st;
+    ck.n = pass.n_ckpt;
+    for (uint32_t i = 0u; i < ck.n; i++) {
+        ck.rows[i]  = pass.ckpt[i] - pos;
+        ck.slots[i] = slots[i];
+    }
+    return SCHED_OK;
+}
+
+// Drops the pass's reference to every checkpoint slot it still holds (none after a complete commit). The stream is
+// synchronized first, since a failed forward may have left copies into the slots in flight.
+void c1_drop_pass_ckpts(kimi::KimiEngine* eng, kimi::PrefillKdaCkpts& ck) {
+    if (ck.n == 0u) return;
+    (void)cudaStreamSynchronize(eng->stream_main);
+    sched_v7_c1_release_kda_ckpts(eng->sched, ck.slots, ck.n);
+    ck.n = 0u;
+}
+
+// Post-forward part of a pass's interior checkpoints on this rank, in order: the prefill advances to the checkpoint's
+// page boundary and registers the blocks it completed with the checkpoint's slot, exactly as a chunk ending there
+// does with the root (c1_prefill_commit_chunk), then the pass drops its reference to the slot. The pass's own
+// forward wrote the slots, so one stream synchronization and the comm check come first.
+int32_t c1_prefill_commit_ckpts(kimi::KimiEngine* eng, uint32_t sid, kimi::BatchSeqMeta& m, kimi::PrefillKdaCkpts& ck) {
+    if (ck.n == 0u) return KIMI_BATCH_OK;
+    if (cudaGetLastError() != cudaSuccess || cudaStreamSynchronize(eng->stream_main) != cudaSuccess) {
+        return KIMI_BATCH_ERR_CUDA;
+    }
+    if (eng->comm && kimi_comm_v5_get_error(eng->comm) != COMM_V5_OK) return KIMI_BATCH_ERR_RDMA;
+    sched_v7_reclaim_retired_slots(eng->sched, sched_v7_current_epoch(eng->sched));
+    const uint32_t start = m.prefill_pos;
+    for (uint32_t i = 0u; i < ck.n; i++) {
+        const uint32_t count = start + ck.rows[i] - m.prefill_pos;
+        const SchedStatus fst = sched_v7_c1_finalize_prefill_ckpt(eng->sched, sid, count, ck.slots[i]);
+        if (fst != SCHED_OK) return c1_map_sched_err(fst);
+        spill_prefill_blocks_to_nvme(eng, sid, m, start + ck.rows[i], ck.slots[i]);
+        sched_v7_c1_release_kda_ckpts(eng->sched, &ck.slots[i], 1u);
+        ck.slots[i] = SCHED_INVALID_SLOT;
+        eng->prefill_chunk_committed(m, count);
+    }
+    ck.n = 0u;
+    return KIMI_BATCH_OK;
+}
+
+// Post-forward part of a C=1 prefill pass: its interior checkpoints, then the rest of the pass as a chunk
+// (c1_prefill_commit_chunk). A pass without interior checkpoints is exactly that chunk.
+int32_t c1_prefill_commit_pass(kimi::KimiEngine* eng, uint32_t sid, kimi::BatchSeqMeta& m, KimiFastStatus frc,
+                               uint32_t len, uint32_t reg_prefix, uint32_t kda_sync_slot, bool replicated,
+                               kimi::PrefillKdaCkpts& ck) {
+    const uint32_t start = m.prefill_pos;
+    const int32_t crc = (frc == KIMI_FAST_OK) ? c1_prefill_commit_ckpts(eng, sid, m, ck) : int32_t(frc);
+    c1_drop_pass_ckpts(eng, ck);
+    if (crc != KIMI_BATCH_OK) return crc;
+    return c1_prefill_commit_chunk(eng, sid, m, len - (m.prefill_pos - start), reg_prefix, kda_sync_slot, replicated);
+}
+
 // End of a C=1 prefill call after its last chunk. One status agreement over that chunk's forward, KV and KDA
 // writeback, synchronization and finalize on every rank (sync_ctrl_status: rank 0 broadcasts its status, every follower
 // acks, rank 0 broadcasts GO), so rank 0 never reports progress or a first token a follower does not share. On a
@@ -3531,9 +3600,11 @@ int32_t exec_batch_c1_fast_prefill(kimi::KimiEngine* eng, uint32_t sid, const ki
         const bool can_ctx_pf = !eng->sharded_kv ||
             (init_prefill_pos == 0u && m.prefill_pos < ctx_pf_limit) ||
             (n_prompt <= KIMI_IDX_KEEP);
-        const uint32_t chunk = can_ctx_pf
-            ? sched_v7_c1_prefill_chunk(m.prefill_pos, n_prompt, ctx_pf_limit, max_pf_chunk, true)
-            : sched_v7_c1_prefill_chunk(m.prefill_pos, n_prompt, n_prompt, sh_max_chunk, false);
+        const SchedV7C1PrefillPass pass = can_ctx_pf
+            ? sched_v7_c1_prefill_pass(m.prefill_pos, n_prompt, ctx_pf_limit, max_pf_chunk, true, false)
+            : sched_v7_c1_prefill_pass(m.prefill_pos, n_prompt, n_prompt, sh_max_chunk, false,
+                                       kPrefillOnePass && sh_use_v7);
+        const uint32_t chunk = pass.len;
         const bool is_final = (m.prefill_pos + chunk >= n_prompt);
         const uint32_t end_pos    = m.prefill_pos + chunk;
         const uint32_t reg_prefix = ((end_pos & (SCHED_PAGE_TOKENS - 1u)) == 0u) ? 1u : 0u;
@@ -3548,12 +3619,16 @@ int32_t exec_batch_c1_fast_prefill(kimi::KimiEngine* eng, uint32_t sid, const ki
         }
         uint32_t kda_sync_slot = SCHED_INVALID_SLOT;
         uint32_t need_kda_sync = 0u;
+        kimi::PrefillKdaCkpts ckpts{};
         {
-            // Always reserve writable KDA root & check KDA slot admission upfront.
+            // Always reserve writable KDA root & check KDA slot admission upfront, with the slots of the pass's
+            // interior checkpoints.
             SchedStatus pst = sched_v7_c1_prepare_step(
                 eng->sched, sid, end_pos, 1u, 1u, &kda_sync_slot, &need_kda_sync, eng->stream_main);
+            if (pst == SCHED_OK && pass.n_ckpt > 0u) pst = c1_reserve_pass_ckpts(eng, sid, pass, m.prefill_pos, ckpts);
             const int32_t prep_rc = agree_recoverable_status(eng, c1_map_sched_err(pst));
             if (prep_rc != KIMI_BATCH_OK) {
+                c1_drop_pass_ckpts(eng, ckpts);
                 if (prep_rc != KIMI_BATCH_ERR_ADMISSION) eng->c1_pf_run = kimi::KimiEngine::C1PrefillRun{};
                 return prep_rc;
             }
@@ -3564,10 +3639,9 @@ int32_t exec_batch_c1_fast_prefill(kimi::KimiEngine* eng, uint32_t sid, const ki
             ? exec_prefill_local(eng, sid, toks, chunk, m.prefill_pos,
                                  is_final ? &tok0 : nullptr, is_final ? m.top_logprobs : 0u)
             : eng->exec_prefill_sharded_v8(sid, toks, chunk, m.prefill_pos, is_final, is_final,
-                                           is_final ? &tok0 : nullptr, is_final ? m.top_logprobs : 0u);
-        crc = (frc == KIMI_FAST_OK)
-            ? c1_prefill_commit_chunk(eng, sid, m, chunk, reg_prefix, kda_sync_slot, can_ctx_pf)
-            : int32_t(frc);
+                                           is_final ? &tok0 : nullptr, is_final ? m.top_logprobs : 0u,
+                                           true, &ckpts);
+        crc = c1_prefill_commit_pass(eng, sid, m, frc, chunk, reg_prefix, kda_sync_slot, can_ctx_pf, ckpts);
         if (crc != KIMI_BATCH_OK || is_final) break;
         // The run's own writes for this chunk are done: record the working-state stamp they left.
         eng->c1_pf_run = kimi::KimiEngine::C1PrefillRun{sid, init_prefill_pos, max_pf_chunk, eng->c1_work_gen};
