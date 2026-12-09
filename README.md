@@ -14,7 +14,8 @@ A standalone C++17 + CUDA (`sm_121a`) + `libibverbs` + Rust inference engine for
 
 ## Modes
 
-- **Default (lossless, `0`-ULP / `KL = 0`):** outputs equal the MXFP8 engine's. At boot, `490` dense decode tensors
+- **Default (lossless, `0`-ULP / `KL = 0`):** Z2B-MXFP8 v2 (`Z2B-v2`) is `0`-ULP bit-exact vs raw MXFP8 in
+  same-build component verification, so outputs equal the same build's MXFP8 engine. At boot, `490` dense decode tensors
   (KDA `qkvg` + `f_a` + `b`, MLA `q_a` + `kv_a` + `g_proj` + indexer `wk`, `o_proj`, MoE `up_proj`, layer-0 dense
   `gate` + `up`, `lm_head`) are re-encoded as lossless Z2B-MXFP8 (`2.64 s`, `+681 MiB`/rank net). The DSpark drafter
   runs its 5 layers as draft-only `W6A8` (`-0.45 ms`/step; the target still verifies every token) and keeps only its
@@ -47,7 +48,10 @@ Default: geomean **29.87 tok/s** (`+4.7%` vs `v1.2.0`), median step `-6.46 ms` (
 same tokens per step (`2.718 → 2.695`). `--turbo`: geomean **35.28 tok/s** (`+7.4%` vs `v1.2.0 --turbo`, `+18.1%` vs the
 `v1.3.0` default). Both modes: `30/30` quality guard, `2/2` identical sentinels (drift `0.05%` default, `0.384%`
 `--turbo`), `0` failed requests, `0/6` rank errors. Median TTFT is higher than in `v1.2.0`: `576 ms` vs `510 ms`
-default, `574 ms` vs `538 ms` `--turbo`.
+default, `574 ms` vs `538 ms` `--turbo`. Cross-release output parity (default `quick` archives, `v1.2.0` vs
+`v1.3.0`): `29/30` output hashes are bit-identical; `structured-05` differs in its emitted reasoning (both runs hit the
+`160`-token cap), because the speculative verify batch sizes changed between releases and with them the
+floating-point reduction order.
 
 **Steady-state concurrent decode** (`probe_steady_state`, `256` tokens, thinking off, `T=0`, all streams together;
 aggregate tok/s in the steady window; [`results/kimi_fast_v130_steady_state.json`](results/kimi_fast_v130_steady_state.json),
@@ -76,8 +80,8 @@ aggregate tok/s in the steady window; [`results/kimi_fast_v130_steady_state.json
 Default `63/63` and `--turbo` `64/64` requests completed with `0` failures.
 
 **Prefill & prefix cache** (default mode, `4K..128K` via
-[`results/kimi_fast_v130_longctx.json`](results/kimi_fast_v130_longctx.json), one rep with a random prompt salt;
-`256K..512K` exact BF16 NIAH `4/4` PASS verified on `v1.1.0`):
+[`results/kimi_fast_v130_longctx.json`](results/kimi_fast_v130_longctx.json), `speedbench longctx`, one rep with a
+random prompt salt):
 
 | context | prompt tok | cold prefill (tok/s) | cold TTFT | cached TTFT | decode step (cold / cached) |
 |---|---:|---:|---:|---:|---:|
@@ -87,10 +91,12 @@ Default `63/63` and `--turbo` `64/64` requests completed with `0` failures.
 | 32K | 35,902 | 849.7 | 42.25 s | 0.79 s | 129.6 / 123.9 ms |
 | 64K | 71,686 | 843.9 | 84.95 s | 1.51 s | 129.0 / 124.2 ms |
 | 128K | 143,459 | 798.0 | 179.78 s | 1.06 s | 137.8 / 133.4 ms |
-| 256K *(v1.1.0 NIAH)* | 256,058 | 563.0 | 454.8 s | 1.37 s | — |
-| 512K *(v1.1.0 NIAH)* | 512,018 | 467.1 | 1,096.2 s | 1.77 s | — |
 
 Cold prefill is `1.7–2.3%` slower than `v1.2.0` (`128K`: `812.0` tok/s); decode step time is `0.6–5.0%` lower.
+
+*Historical, separate protocol:* exact BF16 NIAH at `256K` / `512K` passed `4/4` on `v1.1.0` (cold prefill `563.0` /
+`467.1` tok/s, cached TTFT `1.37 s` / `1.77 s`); it has not been re-run since (see
+[docs/benchmarks.md](docs/benchmarks.md)).
 
 **Boot, memory, context and quality:**
 

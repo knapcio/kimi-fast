@@ -2,7 +2,7 @@ test_turbo_w6a8 on NVIDIA GB10 (sm_121), iters 20
 [helpers]
   [PASS] turbo_e2m3_code == brute-force round-to-nearest-even (19 x 127 cases)
   [PASS] turbo_e2m3_to_e4m3 exact (64 codes)
-[pack] /home/knapcio/models/kimi-pack-v6/rank2.kimi: rank 2, 93 layers, 3176 tensors
+[pack] <pack-dir>/rank2.kimi: rank 2, 93 layers, 3176 tensors
 [weights] L00.qkvg.w       [ 8192 x  7168] real MXFP8 (pack)
 [weights] L00.o_proj.w     [ 7168 x  2048] real MXFP8 (pack)
 [weights] L01.down_proj.w  [  608 x  7168] real MXFP8 (pack)

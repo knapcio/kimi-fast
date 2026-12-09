@@ -95,6 +95,13 @@ The C batch API supports up to 64 target rows per step. At C=2..8, batched DSpar
 
 ## 4. Launch Across 6 Ranks
 
+### Upgrading from `v1.2.0` (all 6 ranks together)
+
+`v1.3.0` bumps the `StartupDigest` wire magic from `KIMIV815` to `KIMIV816` and sets DSpark W6 bit 24 in `sched_ready`.
+A mixed `v1.2.0` / `v1.3.0` cluster therefore fails closed at the startup handshake: stop all 6 ranks, stage the same
+`v1.3.0` `libkimi_fast.so` and `kimi-serve` on every node, then start them together. The on-disk NVMe prefix cache key
+stays `KIMIV807` when `--turbo` is off, so an existing `--nvme-cache-dir` stays valid for default-mode runs.
+
 ### Peer Ordering & RDMA Device Discovery
 - **`--peers`:** Comma-separated list of `IPv4:port` endpoints in rank order (`index 0` = `--rank 0`, ..., `index 5` = `--rank 5`). Always specify the explicit bootstrap port (e.g. `:29500`) on every entry.
 - **`--verbs`:** Comma-separated `<ib_dev>:<gid_idx>` pairs for your dual-rail ConnectX-7 RoCE interfaces. Inspect local device names and RoCE v2 GID indices on each Spark with `ibv_devinfo -v` or `rdma link show` and `show_gids`.
@@ -151,7 +158,7 @@ The per-node L2 NVMe prefix cache is **disabled by default** (zero directories o
 | `speedbench quick` (6× Spark, `aebd6c1`) | `29.48` tok/s, `89.23 ms`/step | `35.25` tok/s, `73.22 ms`/step |
 | Free RAM per node after boot | `6.62–7.53 GiB` | `8.09–9.01 GiB` |
 
-Numbers come from `results/kimi_fast_v130_quick.json` and `results/kimi_fast_v130_turbo_quick.json`; see [benchmarks.md](benchmarks.md) for every protocol.
+`speedbench quick` numbers come from `results/kimi_fast_v130_quick.json` and `results/kimi_fast_v130_turbo_quick.json`. Free RAM after boot (`MemAvailable`), cluster time-to-healthy and the `0/6` rank error counts were recorded from the live 6-node cluster boot and run logs of the `aebd6c1` benchmark runs; they are not stored in the `speedbench` JSON files. See [benchmarks.md](benchmarks.md) for every protocol.
 
 ### Default: lossless Z2B-MXFP8 dense decode weights (no flag)
 Without `--turbo`, a `pack_v6` boot recompresses the large-N dense decode tensors to **Z2B-MXFP8**, a lossless bit-plane re-encoding of the same MXFP8 bytes (about `7.2–7.4` bits/weight including scales). Outputs are **bit-identical (0 ULP)** to MXFP8 on every path. There is no flag and no `KIMI_*` variable, and `rank{r}.kimi` files are unchanged (no repack).

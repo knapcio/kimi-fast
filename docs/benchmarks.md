@@ -4,7 +4,7 @@ All end-to-end serving numbers are measured on the same **6× NVIDIA DGX Spark (
 
 Two modes are measured:
 
-- **Default (lossless, `0`-ULP / `KL = 0`):** Z2B-MXFP8 dense decode weights, draft-only `W6A8` DSpark layers, DSpark `w_fc` head compaction, adaptive `C=1` verify horizon, certified sub-page DSA pruning. Outputs equal the MXFP8 engine's.
+- **Default (lossless, `0`-ULP / `KL = 0`):** Z2B-MXFP8 dense decode weights, draft-only `W6A8` DSpark layers, DSpark `w_fc` head compaction, adaptive `C=1` verify horizon, certified sub-page DSA pruning. Z2B-MXFP8 v2 (`Z2B-v2`) is `0`-ULP bit-exact vs raw MXFP8 in same-build component verification (`bench/test_z2b_mxfp8_parity`, `bench/test_z2b_engine_wire`), so outputs equal the same build's MXFP8 engine. Cross-release output parity (`29/30` bit-identical `quick` hashes vs `v1.2.0`) is reported in Section 1.
 - **`--turbo` (opt-in, lossy):** weight profile `2` (KDA `qkvg` `W4A8`, `400` other dense tensors + `lm_head` `W6A8`) and Foveated-EDV MoE (`<= 36` unique experts per layer in `C=1` tree verify; row 0 exact). `v1.2.0 --turbo` was all-`W4A8` without EDV.
 
 > **Strict Separation Rule:** Single-node GB10 component measurements (Section 5) are kept strictly separate from full 6-node end-to-end serving numbers (Sections 1–4). Each protocol has its own table; numbers from different protocols are never compared with each other. Raw JSON files live in [`results/`](../results/).
@@ -29,8 +29,9 @@ Two modes are measured:
 
 - **Step time:** `ALL` median step `95.69 → 89.23 ms` (`-6.46 ms`, `-6.8%`), lower on `30/30` prompts. Tokens per step moved `2.718 → 2.695`; the gain comes from step time, not from acceptance.
 - **TTFT regression:** median TTFT rose `510 → 576 ms` (`+66 ms`). The cause has not been isolated.
-- **Categories:** 4–6 prompts per category; per-category differences are reported but not individually significant.
-- **Quality and determinism:** `30/30` PASS on `speedbench-guard-v1`, `2/2` identical-text sentinels with `0.05%` throughput drift (`v1.2.0`: `3.15%`), `0` failed requests, `0/6` rank errors.
+- **Categories:** 4–8 prompts per category; per-category differences are reported but not individually significant.
+- **Quality and determinism:** `30/30` PASS on `speedbench-guard-v1`, `2/2` identical-text sentinels with `0.05%` throughput drift (`v1.2.0`: `3.15%`), `0` failed requests, `0/6` rank errors (rank errors from the live 6-node run logs, not the JSON).
+- **Output parity vs `v1.2.0`:** `29/30` output hashes (`sha256`) are bit-identical between `kimi_fast_v120_quick.json` and `kimi_fast_v130_quick.json`; `structured-05` differs in its emitted reasoning (`799` vs `793` reasoning chars, both at the `160`-token cap) because cross-release changes to the speculative verify batch sizes change the floating-point reduction order.
 
 ### B. Opt-in `--turbo` (lossy)
 
@@ -146,7 +147,7 @@ Verified live across all 6 Sparks with exact BF16 KV (`1M` context / `2M` KV poo
 
 ## 4. Cold Boot & Memory Footprint (nodes `0..5`)
 
-Measured live on all 6 DGX Sparks during the `v1.3.0` benchmark sessions (`--max-model-len 1048576 --kv-cache-tokens 2097152`, prefill `shared_k2` + `w_router` replicas active):
+Measured live on all 6 DGX Sparks during the `v1.3.0` benchmark sessions (`--max-model-len 1048576 --kv-cache-tokens 2097152`, prefill `shared_k2` + `w_router` replicas active). Post-boot `MemAvailable`, cluster time-to-healthy and the `0/6` rank error counts were recorded from the live 6-node cluster boot and run logs of the `aebd6c1` benchmark runs; they are not stored in the `speedbench` JSON files under `results/`.
 
 | Metric | `v1.2.0` | **`v1.3.0` default** | **`v1.3.0 --turbo`** | Notes |
 |---|---|---|---|---|
@@ -176,7 +177,7 @@ Measured on a single GB10 node (`B = 12`, `kv = 128`, 14 `sm_121a` kernels):
 
 #### Draft-only `W6A8` DSpark layers (default, lossless `KL = 0`)
 
-`dspark_tree_init` (always requested by the engine) requantizes the 5 layers' `q/k/v/o/gate/up/down` MXFP8 weights on-GPU to MXFP6 `E2M3` tiles (`6.25` bits/weight, layout of `include/kimi_turbo_w6a8.cuh`) and runs them on `mma.sync ... kind::mxf8f6f4 .e4m3.e2m3`; `w_fc`, the draft `lm_head` and every target weight are unchanged. The target verifies every draft token, so served outputs are identical; only draft speed and draft agreement change. Measured 2026-12-08 on one GB10 (`Spark_03`) with real `Kimi-K3.1-Pro-DSpark` weights:
+`dspark_tree_init` (always requested by the engine) requantizes the 5 layers' `q/k/v/o/gate/up/down` MXFP8 weights on-GPU to MXFP6 `E2M3` tiles (`6.25` bits/weight, layout of `include/kimi_turbo_w6a8.cuh`) and runs them on `mma.sync ... kind::mxf8f6f4 .e4m3.e2m3`; `w_fc`, the draft `lm_head` and every target weight are unchanged. The target verifies every draft token, so served outputs are identical; only draft speed and draft agreement change. Measured 2026-12-08 on a single GB10 node with real `Kimi-K3.1-Pro-DSpark` weights:
 
 | DSpark layer weights | Bits/weight | TP6-slice 5 layers (`B=12`, `kv=128`) | Depth-1 draft top-1 = MXFP8 | `p(top-1)`-weighted agreement | Final hidden cos vs MXFP8 |
 |---|---:|---:|---:|---:|---:|

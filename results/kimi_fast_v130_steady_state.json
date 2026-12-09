@@ -1,4 +1,10 @@
 {
+  "meta": {
+    "engine": "kimi-fast",
+    "version": "v1.3.0",
+    "commit": "aebd6c1",
+    "mode": "default"
+  },
   "concs": [
     1,
     2,

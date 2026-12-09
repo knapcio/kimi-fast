@@ -36,6 +36,8 @@ All notable milestones for `kimi-fast` are recorded here. Component measurements
 
 Release candidate. Every end-to-end number below was measured on 6× DGX Spark from commit `aebd6c1` (one `libkimi_fast.so` staged to all 6 nodes, sha256 verified). The commit after it changes only host-side error handling (`upload_step_state_on`), a compile-time check (`KIMI_TURBO_EDV_MAX_U`), a unit test (`test_sched_v7` Test 7) and docs; `cuobjdump -sass` of the rebuilt library matches the measured one on all `436` device functions. Raw JSON: `results/kimi_fast_v130_*.json`; protocols and full tables: [docs/benchmarks.md](docs/benchmarks.md). `0` new `KIMI_*` env vars (still `39`).
 
+**Upgrade requirement:** `v1.3.0` bumps the `StartupDigest` wire magic from `KIMIV815` to `KIMIV816` and sets DSpark W6 bit 24 in `sched_ready`, so a mixed `v1.2.0` / `v1.3.0` cluster fails closed at the startup handshake. Upgrade all 6 ranks together. The on-disk NVMe prefix cache key stays `KIMIV807` when `--turbo` is off.
+
 ### End-to-End Results (6× DGX Spark, `aebd6c1`, compared with `v1.2.0` under the same protocol)
 
 - **`speedbench quick`** (`30` prompts + `2` sentinels, `160` tok, thinking on, `effort=low`, `T=0`; [`kimi_fast_v130_quick.json`](results/kimi_fast_v130_quick.json), [`kimi_fast_v130_turbo_quick.json`](results/kimi_fast_v130_turbo_quick.json)):

@@ -5,7 +5,7 @@ KDA `qkvg` W4A8, every other converted tensor and `lm_head` W6A8; `1` = all W6A8
 `src/turbo_boot.h` and the `--turbo` section of `docs/running.md`). End-to-end 6x Spark tok/s and quality of profiles
 `1` / `2` are not measured yet. Kernels, host references and tests live in `include/kimi_turbo_w6a8.cuh`,
 `src/kernels_turbo_w6a8.cu`, `bench/probe_turbo_w6a8_layout.cu` and `bench/test_turbo_w6a8.cu`. Raw kernel evidence:
-`results/turbo_w6a8/` (GB10 `Spark_03`, CUDA 13.0.88, 2026-12-08).
+`results/turbo_w6a8/` (single GB10 node, CUDA 13.0.88, 2026-12-08).
 
 Hardware path: `mma.sync.aligned.kind::mxf8f6f4.block_scale.scale_vec::1X.m16n8k32.row.col.f32.e4m3.e2m3.f32.ue8m0`.
 
@@ -81,7 +81,7 @@ old default, 1.23x). Known gap: `o_proj` M=64 (0.91x).
 * `lm_head` (profiles 1, 2): converted to W6 and registered; its MXFP8 copy is kept (vocab section shared with the
   embedding, DSpark draft head packed from it).
 * Startup digest `sched_ready` bits 22..23 and the NVMe fingerprint carry the profile when `--turbo` is on (0 without).
-* Real boot path on `rank2.kimi` (`test_turbo_nvfp4 --pack-rank 2`, 2026-12-08, `Spark_03`): profile 2 converts 69
+* Real boot path on `rank2.kimi` (`test_turbo_nvfp4 --pack-rank 2`, 2026-12-08, single GB10 node): profile 2 converts 69
   tensors to W4 and 400 to W6 (1.14 s) plus `lm_head` (26 ms) and frees 2.26 GiB; profile 1: 469 W6 + `lm_head`,
   1.35 GiB; profile 0: 469 W4, 3.26 GiB. Every probed key routes to its profile's format and equals the direct launch;
   W6 outputs cos 0.99988-0.99994 vs the MXFP8 snapshot (W4: 0.992-0.993), `lm_head` cos 0.999925.
