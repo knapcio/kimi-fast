@@ -690,13 +690,13 @@ KimiFastStatus KimiEngine::run_profiled_pass(uint32_t active_m, bool inplace_kda
     if (ares_err != cudaSuccess && rdma_enabled && comm) {
         kimi_comm_v5_inject_error(comm, COMM_V5_ERR_STOPPED);
     }
-    if (ares_err != cudaSuccess && stream_side && stream_side != stream_main) {
-        (void)cudaStreamSynchronize(stream_side);
-    }
     cudaError_t serr = cudaStreamSynchronize(stream_main);
     if (serr != cudaSuccess || ares_err != cudaSuccess) {
         if (rdma_enabled && comm) {
             kimi_comm_v5_inject_error(comm, COMM_V5_ERR_STOPPED);
+        }
+        if (stream_side && stream_side != stream_main) {
+            (void)cudaStreamSynchronize(stream_side);
         }
         for (auto e : prof.pool) cudaEventDestroy(e);
         return KIMI_FAST_ERR_CUDA;
