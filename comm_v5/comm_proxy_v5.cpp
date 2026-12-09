@@ -645,6 +645,20 @@ void set_socket_timeouts(int fd, int sec) {
     ::setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
 }
 
+// The bootstrap sockets stay open as the control channel, where an idle follower waits for the next header with
+// no deadline. Keepalive probes (after 30 s idle, every 10 s, 3 misses) close the channel about 60 s after the
+// peer host vanished without a FIN / RST, instead of the system default of about two hours.
+void set_ctrl_keepalive(int fd) {
+    int on = 1;
+    ::setsockopt(fd, SOL_SOCKET, SO_KEEPALIVE, &on, sizeof(on));
+#if defined(TCP_KEEPIDLE) && defined(TCP_KEEPINTVL) && defined(TCP_KEEPCNT)
+    int idle = 30, intvl = 10, cnt = 3;
+    ::setsockopt(fd, IPPROTO_TCP, TCP_KEEPIDLE, &idle, sizeof(idle));
+    ::setsockopt(fd, IPPROTO_TCP, TCP_KEEPINTVL, &intvl, sizeof(intvl));
+    ::setsockopt(fd, IPPROTO_TCP, TCP_KEEPCNT, &cnt, sizeof(cnt));
+#endif
+}
+
 bool tcp_send_all(int fd, const void* buf, size_t len,
                   std::chrono::steady_clock::time_point deadline,
                   const CommV5CtlBlock* fault_ctl = nullptr) {
@@ -1936,6 +1950,7 @@ CommV5Status kimi_comm_v5_init(const CommV5Config* cfg, CommV5Handle** out_handl
                     }
                     int nd = 1;
                     ::setsockopt(cfd, IPPROTO_TCP, TCP_NODELAY, &nd, sizeof(nd));
+                    set_ctrl_keepalive(cfd);
                     set_socket_timeouts(cfd, 30);
                     QpExchangeMsgV5 msg{};
                     if (!tcp_recv_all(cfd, &msg, sizeof(msg), boot_dl) ||
@@ -1989,9 +2004,9 @@ CommV5Status kimi_comm_v5_init(const CommV5Config* cfg, CommV5Handle** out_handl
                     return COMM_V5_ERR_TCP_BOOTSTRAP;
                 }
                 bguard.peer_fds.push_back(cfd);
-                int nd = 1, ka = 1;
+                int nd = 1;
                 ::setsockopt(cfd, IPPROTO_TCP, TCP_NODELAY, &nd, sizeof(nd));
-                ::setsockopt(cfd, SOL_SOCKET, SO_KEEPALIVE, &ka, sizeof(ka));
+                set_ctrl_keepalive(cfd);
                 set_socket_timeouts(cfd, 30);
                 if (!tcp_send_all(cfd, &my_msg, sizeof(my_msg), boot_dl) ||
                     !tcp_recv_all(cfd, all_msgs.data(), world * sizeof(QpExchangeMsgV5), boot_dl)) {
