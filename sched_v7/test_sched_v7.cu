@@ -3906,17 +3906,17 @@ static bool test_multi_lane_kda_tip_retention() {
         sc.rank = 0u;
         sc.allocate_gpu_slabs = 0u;
         sc.kv_phys_pages = 128u;
-        sc.kda_slab_slots = 6u;  // live_seqs=1 -> working_reserve=4 -> max_prefix_kda = 2 tips!
+        sc.kda_slab_slots = 6u;  // half_pool=3 -> working_reserve=3 -> max_prefix_kda = 3 tips!
         sc.max_seq_pages = 32u;
         SchedEngine* e = nullptr;
         if (sched_v7_init(&sc, &e) != SCHED_OK) { cleanup(); return false; }
         sched_v7_set_inplace_non_speculative(e, 0u);
         sched_v7_set_lockstep_reclaim(e, 1u);
-        for (uint32_t s = 0u; s < 3u; s++) {
-            std::vector<uint32_t> p(256u);
-            for (uint32_t t = 0u; t < 256u; t++) p[t] = 700000u + s * 512u + t;
+        std::vector<std::vector<uint32_t>> tips(4u, std::vector<uint32_t>(256u));
+        for (uint32_t s = 0u; s < 4u; s++) {
+            for (uint32_t t = 0u; t < 256u; t++) tips[s][t] = 700000u + s * 512u + t;
             uint32_t sid = SCHED_INVALID_SEQ, ks = SCHED_INVALID_SLOT, ns = 0u;
-            if (sched_v7_seq_create(e, p.data(), 256u, 4u, 3000ull + s, 1u, &sid, nullptr) != SCHED_OK ||
+            if (sched_v7_seq_create(e, tips[s].data(), 256u, 4u, 3000ull + s, 1u, &sid, nullptr) != SCHED_OK ||
                 sched_v7_c1_prepare_step(e, sid, 256u, 1u, 1u, &ks, &ns, 0) != SCHED_OK) {
                 sched_v7_free(e); cleanup(); return false;
             }
@@ -3931,8 +3931,16 @@ static bool test_multi_lane_kda_tip_retention() {
         for (const auto& kv : e->prefix_cache.nodes) {
             if (kv.second->kda_ckpt_slot != SCHED_INVALID_SLOT) kda_cnt++;
         }
+        // Verify oldest tip (s=0) lost its KDA checkpoint while newer tips (s=1..3) kept theirs,
+        // and all 4 KV blocks remain resident in the radix tree.
+        auto probe_hit = [&](uint32_t s) -> uint32_t {
+            std::vector<uint32_t> q = tips[s];
+            q.push_back(999999u);
+            return sched_v7_prefix_cache_probe_blocks(e, q.data(), uint32_t(q.size()));
+        };
         const uint32_t blks = sched_v7_prefix_cache_num_blocks(e);
-        const bool ok8b = (blks == 3u && kda_cnt == 2u && e->prefix_cache.total_thinned_kda_ckpts == 0ull);
+        const bool ok8b = (blks == 4u && kda_cnt == 3u && e->prefix_cache.total_thinned_kda_ckpts == 0ull &&
+                           probe_hit(0u) == 0u && probe_hit(1u) == 1u && probe_hit(2u) == 1u && probe_hit(3u) == 1u);
         sched_v7_prefix_cache_evict_lru(e, ~0ull);
         sched_v7_reclaim_retired_slots(e, sched_v7_current_epoch(e));
         SchedMemUsage u{};
