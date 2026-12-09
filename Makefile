@@ -15,6 +15,9 @@ LDFLAGS   := -L$(CUDA_LIB) -lcuda -libverbs -lpthread -lgomp
 # Extra compiler flags for every libkimi_fast object and test binary, e.g. the --turbo weight profile A/B:
 #   make EXTRA_CXXFLAGS=-DKIMI_TURBO_PROFILE=1     (0 = W4, 1 = W6, 2 = HYBRID W4 qkvg + W6 rest; default 2)
 #   make EXTRA_CXXFLAGS=-DKIMI_GRAPH_CACHE_LEGACY=1 (decode graph cache: 1 = old shared 3/4-entry LRU; default 0)
+#   make EXTRA_CXXFLAGS=-DKIMI_UU_OVERLAP_PROBE=1   (measurement: rank-0 "[i1ovl]" union-overlap log; default 0)
+#   make EXTRA_CXXFLAGS="-DKIMI_HORIZON_STEP_MS=84.6 -DKIMI_HORIZON_ROW_MS=5.39" (C=1 horizon cost model, also
+#        KIMI_HORIZON_TURBO_STEP_MS / _ROW_MS; STEP_MS = step at 6 rows; spec_boost_v7/spec_horizon.hpp)
 # A change of EXTRA_CXXFLAGS rebuilds the objects (build/extra_cxxflags.stamp).
 EXTRA_CXXFLAGS ?=
 NVCCFLAGS += $(EXTRA_CXXFLAGS)
@@ -98,6 +101,7 @@ FORCE:
 src/engine_api.o src/engine_batch.o src/engine_decode.o src/engine_prefill.o: spec_boost_v7/copy_index.hpp spec_boost_v7/seq_irls.hpp \
 	spec_boost_v7/c1_draft_prime.hpp spec_boost_v7/session_history.hpp src/engine_state.h
 src/engine_api.o: spec_boost_v7/spec_horizon.hpp
+src/engine_batch.o: src/uu_overlap_probe.h
 
 $(DSPARK_LIB): dspark_tree/kimi_dspark_tree.h dspark_tree/dspark_kernels.cuh dspark_tree/dspark_margin_math.cuh dspark_tree/dspark_kernels.cu dspark_tree/dspark_w6_quant.cu dspark_tree/dspark_tree_builder.cpp dspark_tree/dspark_verify_host.cpp dspark_tree/dspark_margin_irls.cpp include/kimi_fast.h include/kimi_loader.h include/kimi_ptx.cuh include/kimi_turbo.cuh include/kimi_turbo_w6a8.cuh
 	$(MAKE) -C dspark_tree CUDA_HOME="$(CUDA_HOME)" NVCC="$(NVCC)" libdspark_tree.a

@@ -12,11 +12,18 @@ uint32_t get_synced_dsa_scr_rows(const BatchExecArena* ba);
 void     note_synced_dsa_scr(const BatchExecArena* ba, uint32_t need_keys, uint32_t need_rows);
 void     reset_synced_dsa_scr(const BatchExecArena* ba);
 bool     decode_graph_cache_legacy();
+#if KIMI_UU_OVERLAP_PROBE
+void     uu_overlap_probe_release(uint32_t rank, uint32_t sid);
+void     uu_overlap_probe_shutdown(uint32_t rank);
+#endif
 
 KimiEngine::~KimiEngine() {
     if (comm) kimi_comm_v5_inject_error(comm, COMM_V5_ERR_STOPPED);
     if (stream_main) cudaStreamSynchronize(stream_main);
     if (stream_side) cudaStreamSynchronize(stream_side);
+#if KIMI_UU_OVERLAP_PROBE
+    uu_overlap_probe_shutdown(cfg.rank);
+#endif
     if (sam_ctx) { sam_grace_free(sam_ctx); sam_ctx = nullptr; }
     if (c1_graph_stats.captures + c1_graph_stats.replays + batch_graph_stats.captures + batch_graph_stats.replays > 0u) {
         std::fprintf(stderr,
@@ -1123,6 +1130,10 @@ struct EngineInit {
                                             (kimi::kSamCommittedHistory ? (1u << 31u) : 0u);
             std::memcpy(&local_d.spec_dyn_m4_bits, &eng->spec_dyn_m4_conf, sizeof(uint32_t));
             std::memcpy(&local_d.spec_dyn_m8_bits, &eng->spec_dyn_m8_conf, sizeof(uint32_t));
+            // Compile-time horizon cost model (KIMI_HORIZON_*): ranks must pick the same verify widths. The tag is 0
+            // for the default model; like the other horizon knobs it is masked from the NVMe fingerprint.
+            constexpr uint32_t horizon_cost_tag = kimi::spec_boost::spec_horizon_cost_tag();
+            local_d.spec_dyn_m8_bits ^= horizon_cost_tag;
             local_d.decode_split_shared   = eng->opt_decode_split_shared;
             local_d.batch_digest_interval = eng->batch_digest_interval;
             local_d.batch_spec_cfg        = (eng->batch_spec_max_bseq & 0xFFu) |
@@ -4516,6 +4527,9 @@ int32_t exec_batch_step_local(
 int32_t exec_batch_release_local(kimi::KimiEngine* eng, uint32_t seq_id) {
     if (!eng || !eng->sched) return KIMI_BATCH_ERR_STATE;
     if (seq_id >= SCHED_MAX_SEQS || !eng->batch_seqs[seq_id].active) return KIMI_BATCH_ERR_NOT_FOUND;
+#if KIMI_UU_OVERLAP_PROBE
+    kimi::uu_overlap_probe_release(eng->cfg.rank, seq_id);
+#endif
     // Wait on any pending overlapped side commit BEFORE mutating seq metadata or releasing pages!
     if (!eng->wait_pending_side_commit(eng->stream_main)) {
         if (cudaStreamSynchronize(eng->stream_side) != cudaSuccess) return KIMI_BATCH_ERR_CUDA;

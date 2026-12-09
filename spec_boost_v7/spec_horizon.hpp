@@ -20,6 +20,9 @@
 // the whole verify, so a draft row adds no expert traffic once the cap binds and the marginal row cost drops. That
 // profile uses the --turbo step cost and scales the three survival-probability gates by the ratio of the relative
 // marginal row costs, so every gate keeps the break-even it had under the default cost model.
+//
+// Every cost comparison below is homogeneous in (step_ms, row_ms): decisions depend only on row_ms / step_ms, and the
+// gates are scaled by that ratio relative to the one they were tuned at (7.0 / 94.6).
 #pragma once
 
 #include "../dspark_tree/kimi_dspark_tree.h"
@@ -27,7 +30,68 @@
 #include <algorithm>
 #include <cstdint>
 
+// Compile-time cost model for A/B builds, e.g. make EXTRA_CXXFLAGS="-DKIMI_HORIZON_STEP_MS=84.6
+// -DKIMI_HORIZON_ROW_MS=5.39". STEP_MS is the step cost at default_rows (6) launched rows, not the zero-row intercept.
+// The TURBO pair is the --turbo Foveated-EDV profile. Builds with different values refuse to boot together
+// (StartupDigest spec_dyn_m8_bits carries spec_horizon_cost_tag()).
+#ifndef KIMI_HORIZON_STEP_MS
+#define KIMI_HORIZON_STEP_MS 94.6f
+#endif
+#ifndef KIMI_HORIZON_ROW_MS
+#define KIMI_HORIZON_ROW_MS 7.0f
+#endif
+#ifndef KIMI_HORIZON_TURBO_STEP_MS
+#define KIMI_HORIZON_TURBO_STEP_MS 75.3f
+#endif
+#ifndef KIMI_HORIZON_TURBO_ROW_MS
+#define KIMI_HORIZON_TURBO_ROW_MS 4.05f
+#endif
+
 namespace kimi::spec_boost {
+
+constexpr float kHorizonStepMs      = float(KIMI_HORIZON_STEP_MS);
+constexpr float kHorizonRowMs       = float(KIMI_HORIZON_ROW_MS);
+constexpr float kHorizonTurboStepMs = float(KIMI_HORIZON_TURBO_STEP_MS);
+constexpr float kHorizonTurboRowMs  = float(KIMI_HORIZON_TURBO_ROW_MS);
+// Relative row cost the survival-probability gates were tuned at (the v1.2 cost model); 1.0 in the default build.
+constexpr float kHorizonGateRefRel  = 7.0f / 94.6f;
+constexpr float kHorizonGateScale   = (kHorizonRowMs / kHorizonStepMs) / kHorizonGateRefRel;
+constexpr float kHorizonExitRefP    = 0.12f;
+constexpr float kHorizonEntryRefP   = 0.35f;
+constexpr float kHorizonFloorRefP   = 0.22f;
+
+// The modeled step must stay positive down to one launched row (step - 5 * row > 0) and within a plausible range.
+constexpr bool spec_horizon_cost_sane(float step_ms, float row_ms) {
+    return step_ms >= 20.0f && step_ms <= 500.0f && row_ms >= 0.5f && row_ms <= 50.0f &&
+           step_ms - 5.0f * row_ms > 0.0f;
+}
+static_assert(spec_horizon_cost_sane(kHorizonStepMs, kHorizonRowMs),
+              "KIMI_HORIZON_STEP_MS / KIMI_HORIZON_ROW_MS out of range (20..500 ms, 0.5..50 ms, step > 5 * row)");
+static_assert(spec_horizon_cost_sane(kHorizonTurboStepMs, kHorizonTurboRowMs),
+              "KIMI_HORIZON_TURBO_STEP_MS / KIMI_HORIZON_TURBO_ROW_MS out of range (20..500 ms, 0.5..50 ms, "
+              "step > 5 * row)");
+
+// Exact for every float in [0.5, 1024): such a value is an integer multiple of 2^-24.
+constexpr uint64_t spec_horizon_cost_fixed(float ms) { return uint64_t(double(ms) * 16777216.0); }
+
+constexpr uint32_t spec_horizon_cost_fnv(float a, float b, float c, float d) {
+    const uint64_t v[4] = {spec_horizon_cost_fixed(a), spec_horizon_cost_fixed(b), spec_horizon_cost_fixed(c),
+                           spec_horizon_cost_fixed(d)};
+    uint32_t h = 2166136261u;
+    for (uint64_t x : v) {
+        for (uint32_t i = 0u; i < 8u; i++) {
+            h ^= uint32_t((x >> (8u * i)) & 0xFFu);
+            h *= 16777619u;
+        }
+    }
+    return h;
+}
+
+// 0 for the default cost model, a value-derived tag otherwise.
+constexpr uint32_t spec_horizon_cost_tag() {
+    return spec_horizon_cost_fnv(kHorizonStepMs, kHorizonRowMs, kHorizonTurboStepMs, kHorizonTurboRowMs) ^
+           spec_horizon_cost_fnv(94.6f, 7.0f, 75.3f, 4.05f);
+}
 
 struct SpecHorizonPolicy {
     uint32_t default_rows   = 6u;     // Rows without decisive evidence either way.
@@ -36,13 +100,14 @@ struct SpecHorizonPolicy {
     uint32_t max_rows       = 12u;    // Deep-extension ceiling (largest C=1 verify bucket in use).
     float    low_conf       = 0.35f;  // step_conf[0] below this -> low_conf_rows.
     float    deep_conf      = 0.80f;  // step_conf[0] * [1] * [2] at/above this opens extension.
-    float    exit_path_p    = 0.12f;  // Only rows with survival prob below this may be dropped.
-    float    deep_entry_p   = 0.35f;  // path_prob[default_rows - 1] at/above this opens extension.
-    float    deep_floor_p   = 0.22f;  // An extension step needs one row at/above this.
-    // Cost model carried over from the v1.2 budget: the prose probe spent 2.5 ms on 0.366
+    // Reference gates scaled to the built cost model (exactly 0.12 / 0.35 / 0.22 in the default build).
+    float    exit_path_p    = kHorizonExitRefP * kHorizonGateScale;   // Only rows below this survival prob may drop.
+    float    deep_entry_p   = kHorizonEntryRefP * kHorizonGateScale;  // path_prob[default_rows - 1] >= opens extension.
+    float    deep_floor_p   = kHorizonFloorRefP * kHorizonGateScale;  // An extension step needs one row at/above this.
+    // Default cost model carried over from the v1.2 budget: the prose probe spent 2.5 ms on 0.366
     // additional rows per step (~7 ms per row, i.e. extra rows are not free at C=1).
-    float    step_ms        = 94.6f;  // Measured C=1 verify step at default_rows.
-    float    row_ms         = 7.0f;   // Measured marginal verify cost per launched row.
+    float    step_ms        = kHorizonStepMs;  // C=1 verify step at default_rows.
+    float    row_ms         = kHorizonRowMs;   // Marginal verify cost per launched row.
     bool     static_buckets = true;   // True on static CUDA graph buckets {1,4,6,8,10,12,16}.
 };
 
@@ -57,22 +122,27 @@ inline uint32_t spec_horizon_launch_rows(uint32_t m, bool static_buckets) {
 
 inline bool spec_horizon_valid_prob(float p) { return p >= 0.0f && p <= 1.0f; }  // NaN -> false
 
+// Policy for an arbitrary cost pair: the reference gates scaled by (row_ms / step_ms) / (7.0 / 94.6). With the
+// default pair it equals SpecHorizonPolicy{} (scale 1.0).
+inline SpecHorizonPolicy spec_horizon_policy_for_cost(float step_ms, float row_ms) {
+    SpecHorizonPolicy p{};
+    p.step_ms = step_ms;
+    p.row_ms  = row_ms;
+    const float scale = (row_ms / step_ms) / kHorizonGateRefRel;
+    p.exit_path_p  = kHorizonExitRefP * scale;
+    p.deep_entry_p = kHorizonEntryRefP * scale;
+    p.deep_floor_p = kHorizonFloorRefP * scale;
+    return p;
+}
+
 // --turbo + Foveated-EDV C=1 cost profile (engine: edv_max_u > 0, which implies --turbo). Least-squares fit of
 // step_ms on verified rows over the 25 short-context speedbench quick prompts of the v1.3.0 --turbo run (profile 2,
 // cap 36, results/kimi_fast_v130_turbo_quick.json, longctx and the 16-step agentic-01 excluded): 4.05 +- 0.51 ms
 // per row, 75.3 ms at 6 rows. The same fit gives 6.59 ms/row for the default-mode run, so EDV removes ~2.5 ms of
 // MoE traffic per row; the rest (attention, KDA, dense GEMMs, collectives) still scales with the row count.
-// Default gates are scaled by (4.05 / 75.3) / (7.0 / 94.6) = 0.727: exit 0.087, entry 0.254, floor 0.160.
+// Reference gates are scaled by (4.05 / 75.3) / (7.0 / 94.6) = 0.727: exit 0.087, entry 0.254, floor 0.160.
 inline SpecHorizonPolicy spec_horizon_turbo_edv_policy() {
-    SpecHorizonPolicy p{};
-    const float base_rel = p.row_ms / p.step_ms;
-    p.step_ms = 75.3f;
-    p.row_ms  = 4.05f;
-    const float scale = (p.row_ms / p.step_ms) / base_rel;
-    p.exit_path_p  *= scale;
-    p.deep_entry_p *= scale;
-    p.deep_floor_p *= scale;
-    return p;
+    return spec_horizon_policy_for_cost(kHorizonTurboStepMs, kHorizonTurboRowMs);
 }
 
 // Hard C=1 row cap: tree budget, remaining KV positions (pos_cap), the static-graph pre-DSA window

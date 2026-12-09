@@ -19,6 +19,21 @@ static_assert(std::is_integral<RawGraphCacheLegacyType>::value && !std::is_same<
               "KIMI_GRAPH_CACHE_LEGACY must be the integer constant 0 or 1");
 static_assert(kRawGraphCacheLegacy == 0 || kRawGraphCacheLegacy == 1, "KIMI_GRAPH_CACHE_LEGACY must be 0 or 1");
 
+// Measurement build: make EXTRA_CXXFLAGS=-DKIMI_UU_OVERLAP_PROBE=1 logs, on rank 0, the step-to-step overlap of the
+// C=1 sharded Unique-Union key sets ("[i1ovl]" lines on stderr, see src/uu_overlap_probe.h). Synchronizes the
+// stream after every sharded pass; results, decisions and collectives are unchanged.
+#ifndef KIMI_UU_OVERLAP_PROBE
+#define KIMI_UU_OVERLAP_PROBE 0
+#endif
+constexpr auto kRawUuOverlapProbe = (KIMI_UU_OVERLAP_PROBE);
+using RawUuOverlapProbeType = std::remove_cv_t<decltype(kRawUuOverlapProbe)>;
+static_assert(std::is_integral<RawUuOverlapProbeType>::value && !std::is_same<RawUuOverlapProbeType, bool>::value,
+              "KIMI_UU_OVERLAP_PROBE must be the integer constant 0 or 1");
+static_assert(kRawUuOverlapProbe == 0 || kRawUuOverlapProbe == 1, "KIMI_UU_OVERLAP_PROBE must be 0 or 1");
+#if KIMI_UU_OVERLAP_PROBE
+#include "uu_overlap_probe.h"
+#endif
+
 namespace kimi {
 
 // The C1 key holds the exact verify row count, which the horizon changes from step to step: keep one graph per
@@ -2461,6 +2476,103 @@ int32_t KimiEngine::sync_ctrl_status(int32_t local_status) {
     }
 }
 
+#if KIMI_UU_OVERLAP_PROBE
+// Rank 0 only. The pass's graph copies every MLA layer's unique keys, uu_meta and merged per-row selections into
+// pinned buffers (the device buffers are reused by the next layer); uu_probe_observe reads them after synchronizing
+// the stream.
+struct UuProbeBuffers {
+    uint64_t* keys   = nullptr;  // [layers][CTX_V6_MAX_TREE_M * KIMI_IDX_KEEP]
+    uint32_t* meta   = nullptr;  // [layers][8], [0] = U
+    uint32_t* slots  = nullptr;  // [layers][CTX_V6_MAX_TREE_M * KIMI_IDX_KEEP], dsa_glb_slots
+    uint32_t* counts = nullptr;  // [layers][CTX_V6_MAX_TREE_M], dsa_glb_counts
+    uint32_t  layers = 0u;
+    bool      failed = false;
+    uu_probe::OverlapProbe probe;
+    std::vector<uint64_t>  fresh;
+};
+static constexpr uint64_t kUuProbeLayerKeys = uint64_t(CTX_V6_MAX_TREE_M) * KIMI_IDX_KEEP;
+
+static UuProbeBuffers& uu_probe_state() {
+    static UuProbeBuffers s;
+    return s;
+}
+
+// Allocated before the first sharded pass, outside any capture; never freed because captured graphs point at it.
+static void uu_probe_reserve(uint32_t rank, uint32_t n_mla) {
+    UuProbeBuffers& p = uu_probe_state();
+    if (rank != 0u || p.keys || p.failed || n_mla == 0u) return;
+    const bool clean = (cudaPeekAtLastError() == cudaSuccess);
+    const auto alloc = [n_mla](auto*& ptr, uint64_t per_layer) {
+        return cudaHostAlloc(reinterpret_cast<void**>(&ptr), n_mla * per_layer * sizeof(*ptr),
+                             cudaHostAllocDefault) == cudaSuccess;
+    };
+    if (!alloc(p.keys, kUuProbeLayerKeys) || !alloc(p.meta, 8u) || !alloc(p.slots, kUuProbeLayerKeys) ||
+        !alloc(p.counts, CTX_V6_MAX_TREE_M)) {
+        if (clean) (void)cudaGetLastError();
+        for (void* ptr : {static_cast<void*>(p.keys), static_cast<void*>(p.meta), static_cast<void*>(p.slots),
+                          static_cast<void*>(p.counts)}) {
+            if (ptr) cudaFreeHost(ptr);
+        }
+        p.keys = nullptr;
+        p.meta = nullptr;
+        p.slots = nullptr;
+        p.counts = nullptr;
+        p.failed = true;
+        std::fprintf(stderr, "[i1ovl] pinned buffer allocation failed, probe disabled\n");
+        return;
+    }
+    std::memset(p.meta, 0, n_mla * 8ull * 4ull);
+    p.layers = n_mla;
+}
+
+static void uu_probe_copy(const BatchExecArena& ba, uint32_t rank, uint32_t mla_idx, uint32_t rows, cudaStream_t st) {
+    UuProbeBuffers& p = uu_probe_state();
+    if (rank != 0u || !p.keys || mla_idx >= p.layers) return;
+    cudaMemcpyAsync(p.keys + uint64_t(mla_idx) * kUuProbeLayerKeys, ba.uu_unique_keys,
+                    uint64_t(rows) * KIMI_IDX_KEEP * 8ull, cudaMemcpyDeviceToHost, st);
+    cudaMemcpyAsync(p.meta + uint64_t(mla_idx) * 8ull, ba.uu_meta, 8ull * 4ull, cudaMemcpyDeviceToHost, st);
+    cudaMemcpyAsync(p.slots + uint64_t(mla_idx) * kUuProbeLayerKeys, ba.dsa_glb_slots,
+                    uint64_t(rows) * KIMI_IDX_KEEP * 4ull, cudaMemcpyDeviceToHost, st);
+    cudaMemcpyAsync(p.counts + uint64_t(mla_idx) * CTX_V6_MAX_TREE_M, ba.dsa_glb_counts, uint64_t(rows) * 4ull,
+                    cudaMemcpyDeviceToHost, st);
+}
+
+static void uu_probe_observe(KimiEngine& e, uint32_t sid, const KimiStepState& s, cudaStream_t st) {
+    UuProbeBuffers& p = uu_probe_state();
+    if (e.cfg.rank != 0u || !p.keys || cudaStreamSynchronize(st) != cudaSuccess) return;
+    const uint32_t rows = s.active_rows, kv = s.kv_len, world = e.cfg.world_size;
+    const uint32_t acc = p.probe.begin_step(sid, kv, rows, world, e.cfg.rank, p.layers);
+    if (acc > 0u) {
+        // Positions committed by the previous step; same key encoding as uu_build_and_sort_rows_kernel.
+        const auto& pages = e.batch_arena.tmp_pages_buf;
+        p.fresh.clear();
+        for (uint32_t pos = kv - acc; pos < kv; pos++) {
+            const uint32_t lp = pos >> SCHED_PAGE_SHIFT;
+            if (lp >= pages.size()) break;
+            const uint32_t gp = pages[lp];
+            p.fresh.push_back((uint64_t(sched_page_owner(gp, lp, world)) << 40u) | (uint64_t(gp) << 8u) |
+                              uint64_t(pos & (SCHED_PAGE_TOKENS - 1u)));
+        }
+        p.probe.set_fresh(p.fresh.data(), p.fresh.size());
+    }
+    for (uint32_t l = 0u; l < p.layers; l++) {
+        const uint32_t U = std::min<uint32_t>(p.meta[uint64_t(l) * 8ull], rows * KIMI_IDX_KEEP);
+        p.probe.layer(l, p.keys + uint64_t(l) * kUuProbeLayerKeys, U, p.slots + uint64_t(l) * kUuProbeLayerKeys,
+                      p.counts + uint64_t(l) * CTX_V6_MAX_TREE_M, KIMI_IDX_KEEP);
+    }
+    p.probe.end_step();
+}
+
+void uu_overlap_probe_release(uint32_t rank, uint32_t sid) {
+    UuProbeBuffers& p = uu_probe_state();
+    if (rank == 0u && p.probe.active_for(sid)) p.probe.flush("release");
+}
+
+void uu_overlap_probe_shutdown(uint32_t rank) {
+    if (rank == 0u) uu_probe_state().probe.flush("shutdown");
+}
+#endif
+
 // Full-speed C=1 Long-Context (>2K) Dynamic Forward Pass directly over 6-way sharded sched_v7 KV!
 // Includes Fast-30 92-layer MoE/Comm overlap + 4 MiB L2 prefetch, tight DSA/compact-KV bounds,
 // optional skip of redundant ctrl sync when caller pre-validated scratch, and bucketed CUDA Graph!
@@ -2752,6 +2864,9 @@ struct C1ShardedPass {
                 mla_base, page_stride, max_local_kv_pages,
                 0u, M, 0u, ba.dsa_glb_slots, ba.dsa_glb_counts, nullptr,
                 own_upper_arg, in_graph, ba.gathered_kv, st);
+#if KIMI_UU_OVERLAP_PROBE
+            uu_probe_copy(ba, kv_rank, mla_idx, M, st);
+#endif
             rc = ctx_v6_mla_attend_gathered_batched(
                 d_gd, ba.d_row_seq_map, 1u, M, KIMI_IDX_KEEP,
                 &e.mla_scratch, e.mla_q_nope, e.mla_q_rope, e.mla_out_lat, st);
@@ -3173,9 +3288,18 @@ KimiFastStatus run_dynamic_ctx_v6_sharded_pass_ex(
         return KIMI_FAST_ERR_INVALID_ARG;
     }
     C1ShardedPass pass{*eng, sid, eff_state, with_head, scratch_already_synced};
+#if KIMI_UU_OVERLAP_PROBE
+    uu_probe_reserve(eng->cfg.rank, uint32_t(eng->ctx_pools.size()));
+    auto rc = pass.prepare();
+    if (rc != KIMI_FAST_OK) return rc;
+    rc = pass.launch();
+    if (rc == KIMI_FAST_OK) uu_probe_observe(*eng, sid, eff_state, eng->stream_main);
+    return rc;
+#else
     auto rc = pass.prepare();
     if (rc != KIMI_FAST_OK) return rc;
     return pass.launch();
+#endif
 }
 
 KimiFastStatus KimiEngine::run_dynamic_ctx_v6_sharded_pass(uint32_t sid, const KimiStepState& eff_state, bool with_head) {
