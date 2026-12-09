@@ -1041,6 +1041,35 @@ async fn stop_parameter_count_and_length_are_bounded() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+#[tokio::test]
+async fn image_and_unknown_content_parts_are_rejected() {
+    let (dir, state) = batched_state("media_parts");
+    let image = json!({"type": "image_url", "image_url": {"url": "data:image/png;base64,AAAA"}});
+    let audio = json!({"type": "input_audio", "input_audio": {"data": "AAAA", "format": "wav"}});
+    for (part, needle) in [(image, "text-only"), (audio, "unsupported content part")] {
+        for stream in [false, true] {
+            let req = json!({
+                "messages": [{"role": "user", "content": [{"type": "text", "text": "Describe"}, part]}],
+                "stream": stream,
+            });
+            let (st, body) = post_chat(&state, &req).await;
+            assert_eq!(st, StatusCode::BAD_REQUEST, "{body}");
+            let v: Value = serde_json::from_str(&body).unwrap();
+            let msg = v["error"]["message"].as_str().unwrap();
+            assert!(msg.contains(needle), "{msg}");
+        }
+    }
+    let (st, body) = post_chat(
+        &state,
+        &json!({"messages": [{"role": "user", "content": [{"type": "text", "text": "Hi"}]}]}),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{body}");
+    assert_eq!(stat(&dir, "acquires"), 1);
+    wait_for_no_live_slots(&dir).await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 async fn write_all(stream: &tokio::net::TcpStream, mut data: &[u8]) {
     while !data.is_empty() {
         stream.writable().await.unwrap();
