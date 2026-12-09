@@ -40,7 +40,9 @@ extern "C" {
 // 4: the concurrent prefill slice goes to the shortest remaining prompt with aging, falling back past refused
 //    candidates (prefill_pick.h); a C=1 prefill returns to the caller after every page-aligned chunk with one status
 //    vote per call, and an unaligned C=1 start stops at a page boundary (prefill_plan.h). Taken by the engine.
-#define SCHED_V7_DECISION_POLICY_VERSION 4u
+// 5: after a prefix-cache hit the per-sequence copy index holds the cached prefix from the first decode step (it
+//    used to catch up over many steps), which changes the draft trees every rank verifies. Taken by the engine.
+#define SCHED_V7_DECISION_POLICY_VERSION 5u
 
 // KDA per-layer TP6 tensor sizes (matches kimi_fast.h & kernels_kda_mla.cu)
 #define SCHED_KDA_HEADS_TP6       KIMI_HEADS_TP6      // 16
