@@ -393,7 +393,8 @@ SchedStatus sched_v7_commit_batch(
 uint64_t    sched_v7_prefix_cache_evict_lru(SchedEngine* eng, uint64_t target_free_bytes);
 
 // Deterministically reclaims up to `target_slots` exclusively-owned KDA checkpoints from the prefix
-// cache (unpinned nodes first, then interior hierarchical thinning) while keeping KV pages intact.
+// cache while keeping KV pages intact: interior hierarchical thinning first, then the oldest unpinned
+// checkpoints, then branch checkpoints (the deepest checkpoint at or above a node with >= 2 children).
 // Returns the number of KDA checkpoint slots released/retired.
 uint32_t    sched_v7_prefix_cache_reclaim_kda_slots(SchedEngine* eng, uint32_t target_slots);
 

@@ -3972,6 +3972,263 @@ static bool test_multi_lane_kda_tip_retention() {
     return true;
 }
 
+// Two lanes share a 16-block trunk and diverge after it, so trunk block 16 has two children. Lane checkpoints sit
+// where the chunks below end; the trunk carries the near-tail pair 15/16 a prompt ending in block 17 leaves.
+namespace branch_kda {
+
+constexpr uint32_t kNRanks      = 6u;
+constexpr uint32_t kTrunkBlocks = 16u;
+constexpr uint32_t kLaneBlocks  = 32u;
+
+static std::vector<uint32_t> lane_tokens(uint32_t lane) {
+    std::vector<uint32_t> t(kLaneBlocks * SCHED_PAGE_TOKENS + 1u);
+    for (uint32_t i = 0u; i < t.size(); i++) {
+        t[i] = (i < kTrunkBlocks * SCHED_PAGE_TOKENS)
+                   ? 1000u + static_cast<uint32_t>(splitmix64(i + 911ull) % 150000ull)
+                   : 200000u + lane * 50000u + i;
+    }
+    return t;
+}
+
+static SchedEngine* make_engine(uint32_t rank, uint32_t kda_slots) {
+    SchedConfig cfg = sched_v7_default_config(SCHED_KV_BF16_EXACT);
+    cfg.max_seqs           = 8u;
+    cfg.world_size         = kNRanks;
+    cfg.rank               = rank;
+    cfg.allocate_gpu_slabs = 0u;
+    cfg.kv_phys_pages      = 256u;
+    cfg.kda_slab_slots     = kda_slots;
+    cfg.max_seq_pages      = 64u;
+    SchedEngine* e = nullptr;
+    if (sched_v7_init(&cfg, &e) != SCHED_OK) return nullptr;
+    sched_v7_set_inplace_non_speculative(e, 1u);
+    sched_v7_set_lockstep_reclaim(e, 1u);
+    return e;
+}
+
+// Prefills `toks` from its cache hit with chunks ending at the given blocks (each registers a checkpoint), then the
+// one-token tail. The sequence stays live; returns its id, or SCHED_INVALID_SEQ on any scheduler error.
+static uint32_t prefill(SchedEngine* e, const std::vector<uint32_t>& toks, std::initializer_list<uint32_t> end_blocks,
+                        SchedPrefixMatch* out_pm = nullptr) {
+    uint32_t sid = SCHED_INVALID_SEQ;
+    SchedPrefixMatch pm{};
+    const uint32_t n = static_cast<uint32_t>(toks.size());
+    if (sched_v7_seq_create(e, toks.data(), n, 4u, 1ull, 1u, &sid, &pm) != SCHED_OK) return SCHED_INVALID_SEQ;
+    if (out_pm) *out_pm = pm;
+    std::vector<uint32_t> ends;
+    for (uint32_t b : end_blocks) {
+        if (b * SCHED_PAGE_TOKENS > pm.matched_tokens) ends.push_back(b * SCHED_PAGE_TOKENS);
+    }
+    ends.push_back(n);
+    uint32_t pos = pm.matched_tokens;
+    for (uint32_t end : ends) {
+        uint32_t ks = SCHED_INVALID_SLOT, need = 0u;
+        const uint32_t reg = ((end & (SCHED_PAGE_TOKENS - 1u)) == 0u) ? 1u : 0u;
+        if (sched_v7_c1_prepare_step(e, sid, end, 1u, 1u, &ks, &need, 0) != SCHED_OK) return SCHED_INVALID_SEQ;
+        sched_v7_reclaim_retired_slots(e, sched_v7_current_epoch(e));
+        if (sched_v7_c1_finalize_step(e, sid, nullptr, end - pos, 1u, reg, ks, 0) != SCHED_OK) return SCHED_INVALID_SEQ;
+        pos = end;
+    }
+    return sid;
+}
+
+static void release(SchedEngine* e, uint32_t sid) {
+    sched_v7_seq_release(e, sid, 0);
+    sched_v7_reclaim_retired_slots(e, sched_v7_current_epoch(e));
+}
+
+static uint32_t node_depth(const SchedEngine* e, uint64_t nid) {
+    uint32_t d = 0u;
+    for (auto it = e->prefix_cache.nodes.find(nid); it != e->prefix_cache.nodes.end();
+         it = e->prefix_cache.nodes.find(it->second->parent_id)) {
+        d++;
+    }
+    return d;
+}
+
+// Depths (in blocks) of the checkpoints on the cached path of `toks`.
+static std::vector<uint32_t> ckpt_depths(const SchedEngine* e, const std::vector<uint32_t>& toks) {
+    std::vector<uint32_t> out;
+    uint64_t parent = 0ull;
+    for (uint32_t b = 0u; b < kLaneBlocks; b++) {
+        const kimi::sched::PrefixNode* next = nullptr;
+        for (const auto& kv : e->prefix_cache.nodes) {
+            const kimi::sched::PrefixNode* nd = kv.second.get();
+            if (nd->parent_id == parent && std::memcmp(nd->tokens, toks.data() + size_t(b) * SCHED_PAGE_TOKENS,
+                                                       SCHED_PAGE_TOKENS * sizeof(uint32_t)) == 0) {
+                next = nd;
+                break;
+            }
+        }
+        if (!next) break;
+        if (next->kda_ckpt_slot != SCHED_INVALID_SLOT) out.push_back(b + 1u);
+        parent = next->node_id;
+    }
+    return out;
+}
+
+static bool same_state(SchedEngine* const* engs) {
+    for (uint32_t r = 1u; r < kNRanks; r++) {
+        if (engs[r]->prefix_cache.last_thinned_node_id != engs[0]->prefix_cache.last_thinned_node_id ||
+            engs[r]->prefix_cache.total_thinned_kda_ckpts != engs[0]->prefix_cache.total_thinned_kda_ckpts ||
+            engs[r]->kda_pool.free_list != engs[0]->kda_pool.free_list) {
+            return false;
+        }
+    }
+    return true;
+}
+
+}  // namespace branch_kda
+
+// Test 9: registration under KDA pressure keeps the branch checkpoint. 12 slots leave room for 8 prefix checkpoints;
+// lane A leaves {8, 15, 16, 17, 24, 32}, and lane B's block 32 needs a slot. Block 16 has the smallest gap (2), so
+// gap order alone thins it and the next lane resumes at 15; it must thin 15 instead and lane C must resume at 16.
+static bool test_branch_kda_ckpt_under_pressure() {
+    using namespace branch_kda;
+    std::printf("[Test 9] Branch KDA checkpoint kept under registration pressure (12 KDA slots, 6 ranks)...\n");
+    SchedEngine* engs[kNRanks] = {};
+    bool ok = true;
+    auto fail = [&](const char* what, uint32_t r) {
+        std::fprintf(stderr, "FAIL: Test 9 %s (rank %u)\n", what, r);
+        ok = false;
+    };
+    const std::vector<uint32_t> la = lane_tokens(0u), lb = lane_tokens(1u), lc = lane_tokens(2u);
+    for (uint32_t r = 0u; r < kNRanks && ok; r++) {
+        engs[r] = make_engine(r, 12u);
+        if (!engs[r]) { fail("init", r); break; }
+        SchedEngine* e = engs[r];
+        const uint32_t sa = prefill(e, la, {8u, 15u, 16u, 17u, 24u, 32u});
+        if (sa == SCHED_INVALID_SEQ) { fail("lane A prefill", r); break; }
+        release(e, sa);
+        if (e->prefix_cache.total_thinned_kda_ckpts != 0ull) fail("lane A thinned without pressure", r);
+        SchedPrefixMatch pmb{};
+        const uint32_t sb = prefill(e, lb, {17u, 24u, 32u}, &pmb);
+        if (sb == SCHED_INVALID_SEQ || pmb.matched_blocks != kTrunkBlocks) { fail("lane B prefill", r); break; }
+        release(e, sb);
+        if (e->prefix_cache.total_thinned_kda_ckpts != 1ull ||
+            node_depth(e, e->prefix_cache.last_thinned_node_id) != 15u) {
+            fail("lane B registration did not thin trunk block 15", r);
+        }
+        if (ckpt_depths(e, lb) != std::vector<uint32_t>{8u, 16u, 17u, 24u, 32u}) fail("lane B checkpoints", r);
+        uint32_t sc = SCHED_INVALID_SEQ;
+        SchedPrefixMatch pmc{};
+        if (sched_v7_seq_create(e, lc.data(), uint32_t(lc.size()), 4u, 3ull, 1u, &sc, &pmc) != SCHED_OK) {
+            fail("lane C create", r);
+            break;
+        }
+        if (pmc.matched_blocks != kTrunkBlocks || pmc.kda_ckpt_slot == SCHED_INVALID_SLOT) {
+            std::fprintf(stderr, "FAIL: Test 9 lane C resumed at block %u, expected %u (rank %u)\n",
+                         pmc.matched_blocks, kTrunkBlocks, r);
+            ok = false;
+        }
+        release(e, sc);
+    }
+    if (ok && !same_state(engs)) fail("ranks diverged", 0u);
+    for (uint32_t r = 0u; r < kNRanks; r++) {
+        if (!engs[r]) continue;
+        sched_v7_prefix_cache_evict_lru(engs[r], ~0ull);
+        sched_v7_reclaim_retired_slots(engs[r], sched_v7_current_epoch(engs[r]));
+        SchedMemUsage u{};
+        sched_v7_get_mem_usage(engs[r], &u);
+        if (ok && (u.kv_pages_used != 0u || u.kda_slots_used != 0u)) fail("leak", r);
+        sched_v7_free(engs[r]);
+    }
+    if (ok) std::printf("  [PASS] Test 9: trunk 15 thinned instead of branch 16; lane C resumed at 16 on 6 ranks\n");
+    return ok;
+}
+
+// Test 9b: order of direct reclaims (sched_v7_prefix_cache_reclaim_kda_slots, 1 slot at a time) on the same tree
+// built with ample slots (nothing thinned while building). Branch checkpoints go after every other interior
+// checkpoint and after unpinned tips, stay reclaimable when only they are left, and the order of depths does not
+// depend on which lane was inserted first. With a KV-only branch node (no checkpoint at block 16) its nearest
+// checkpointed ancestor (15) is the branch checkpoint.
+static bool test_branch_kda_ckpt_reclaim_order() {
+    using namespace branch_kda;
+    std::printf("[Test 9b] Branch KDA checkpoint reclaim order (both insertion orders, KV-only branch, 6 ranks)...\n");
+    struct Case {
+        bool b_first, kv_only_branch, keep_live;
+        std::vector<uint32_t> want;
+    };
+    const Case cases[] = {
+        {false, false, true, {15u, 17u, 17u, 8u, 24u, 24u, 16u}},
+        {true, false, true, {15u, 17u, 17u, 8u, 24u, 24u, 16u}},
+        {false, true, true, {17u, 17u, 8u, 24u, 24u, 15u}},
+        {true, true, true, {17u, 17u, 8u, 24u, 24u, 15u}},
+        // Released lanes: the unpinned tips go first (oldest first), then the no longer interior branch.
+        {false, false, false, {15u, 17u, 17u, 8u, 24u, 24u, 32u, 32u, 16u}},
+    };
+    bool ok = true;
+    for (const Case& c : cases) {
+        const std::vector<uint32_t> first = lane_tokens(c.b_first ? 1u : 0u), second = lane_tokens(c.b_first ? 0u : 1u);
+        const std::vector<uint32_t> probe = lane_tokens(2u);
+        SchedEngine* engs[kNRanks] = {};
+        std::vector<uint32_t> got[kNRanks];
+        bool case_ok = true;
+        for (uint32_t r = 0u; r < kNRanks && case_ok; r++) {
+            engs[r] = make_engine(r, 32u);
+            SchedEngine* e = engs[r];
+            if (!e) { case_ok = false; break; }
+            const uint32_t s1 = c.kv_only_branch ? prefill(e, first, {8u, 15u, 17u, 24u, 32u})
+                                                 : prefill(e, first, {8u, 15u, 16u, 17u, 24u, 32u});
+            SchedPrefixMatch pm2{};
+            const uint32_t s2 = prefill(e, second, {17u, 24u, 32u}, &pm2);
+            if (s1 == SCHED_INVALID_SEQ || s2 == SCHED_INVALID_SEQ ||
+                pm2.matched_blocks != (c.kv_only_branch ? kTrunkBlocks - 1u : kTrunkBlocks) ||
+                e->prefix_cache.total_thinned_kda_ckpts != 0ull) {
+                case_ok = false;
+                break;
+            }
+            if (!c.keep_live) {
+                release(e, s1);
+                release(e, s2);
+                // A request that stops at the branch makes it more recently used than both tips.
+                uint32_t sp = SCHED_INVALID_SEQ;
+                const uint32_t np = static_cast<uint32_t>(probe.size());
+                if (sched_v7_seq_create(e, probe.data(), np, 4u, 5ull, 1u, &sp, nullptr) != SCHED_OK) {
+                    case_ok = false;
+                    break;
+                }
+                release(e, sp);
+            }
+        }
+        for (uint32_t step = 0u; case_ok && step <= c.want.size(); step++) {
+            for (uint32_t r = 0u; r < kNRanks; r++) {
+                // The depth that left either lane's path (an unpinned detach does not set last_thinned_node_id).
+                const std::vector<uint32_t> before[2] = {ckpt_depths(engs[r], first), ckpt_depths(engs[r], second)};
+                const uint32_t n = sched_v7_prefix_cache_reclaim_kda_slots(engs[r], 1u);
+                const std::vector<uint32_t> after[2] = {ckpt_depths(engs[r], first), ckpt_depths(engs[r], second)};
+                uint32_t removed = 0u;
+                for (uint32_t l = 0u; l < 2u; l++) {
+                    for (uint32_t d : before[l]) {
+                        if (std::find(after[l].begin(), after[l].end(), d) == after[l].end()) removed = d;
+                    }
+                }
+                if (n == 1u) got[r].push_back(removed);
+                if (step == c.want.size() && n != 0u) case_ok = false;
+            }
+            if (!same_state(engs)) case_ok = false;
+        }
+        for (uint32_t r = 1u; r < kNRanks && case_ok; r++) case_ok = (got[r] == got[0]);
+        if (!case_ok || got[0] != c.want) {
+            std::fprintf(stderr, "FAIL: Test 9b case b_first=%d kv_only=%d live=%d: reclaimed depths",
+                         int(c.b_first), int(c.kv_only_branch), int(c.keep_live));
+            for (uint32_t d : got[0]) std::fprintf(stderr, " %u", d);
+            std::fprintf(stderr, " (want");
+            for (uint32_t d : c.want) std::fprintf(stderr, " %u", d);
+            std::fprintf(stderr, ")%s\n", case_ok ? "" : ", or a build / lockstep / final-reclaim check failed");
+            ok = false;
+        }
+        for (uint32_t r = 0u; r < kNRanks; r++) {
+            if (engs[r]) sched_v7_free(engs[r]);
+        }
+    }
+    if (ok) {
+        std::printf("  [PASS] Test 9b: branch checkpoints reclaimed last (after unpinned tips), same order for both "
+                    "insertion orders, KV-only branch protects its ancestor, 6 ranks identical\n");
+    }
+    return ok;
+}
+
 int main(int argc, char** argv) {
     // --require-tail-pages: Test 6 must execute both pool sizes; a skip for lack of GPU memory fails.
     bool require_tail_pages = false;
@@ -4007,6 +4264,8 @@ int main(int argc, char** argv) {
     if (!test_interior_kda_thinning_lockstep_128k()) return 1;
     if (!test_edv_taint_no_prefix_publish()) return 1;
     if (!test_multi_lane_kda_tip_retention()) return 1;
+    if (!test_branch_kda_ckpt_under_pressure()) return 1;
+    if (!test_branch_kda_ckpt_reclaim_order()) return 1;
     uint32_t kv64_skipped = 0u;
     if (!test_kv64_tail_pages(&kv64_skipped)) return 1;
 

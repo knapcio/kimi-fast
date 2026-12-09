@@ -8,6 +8,7 @@
 #include <cstring>
 #include <limits>
 #include <memory>
+#include <tuple>
 
 namespace kimi::sched {
 
@@ -128,7 +129,8 @@ bool prefix_cache_reclaim_interior_kda(
     SchedEngine* eng,
     const SequenceState* cur_seq,
     uint32_t exclude_slot,
-    uint64_t* out_victim_node_id)
+    uint64_t* out_victim_node_id,
+    bool spare_branches)
 {
     if (out_victim_node_id) *out_victim_node_id = 0ull;
     if (!eng || eng->prefix_cache.nodes.empty()) return false;
@@ -170,10 +172,12 @@ bool prefix_cache_reclaim_interior_kda(
     std::vector<uint32_t> depth;
     std::vector<uint32_t> prev_ckpt_depth;
     std::vector<uint32_t> parent_idx;
+    std::vector<uint32_t> ckpt_anc;  // index in `order` of the deepest checkpointed proper ancestor
     order.reserve(total_nodes);
     depth.reserve(total_nodes);
     prev_ckpt_depth.reserve(total_nodes);
     parent_idx.reserve(total_nodes);
+    ckpt_anc.reserve(total_nodes);
 
     for (uint64_t rid : roots) {
         auto it = eng->prefix_cache.nodes.find(rid);
@@ -182,13 +186,14 @@ bool prefix_cache_reclaim_interior_kda(
         depth.push_back(1u);
         prev_ckpt_depth.push_back(0u);
         parent_idx.push_back(SCHED_INVALID_SLOT);
+        ckpt_anc.push_back(SCHED_INVALID_SLOT);
     }
 
     for (size_t i = 0u; i < order.size(); i++) {
         PrefixNode* u = order[i];
-        const uint32_t pass_ckpt = (u->kda_ckpt_slot != SCHED_INVALID_SLOT)
-                                       ? depth[i]
-                                       : prev_ckpt_depth[i];
+        const bool has_ckpt = (u->kda_ckpt_slot != SCHED_INVALID_SLOT);
+        const uint32_t pass_ckpt = has_ckpt ? depth[i] : prev_ckpt_depth[i];
+        const uint32_t pass_anc = has_ckpt ? static_cast<uint32_t>(i) : ckpt_anc[i];
         for (uint64_t cid : u->children) {
             auto cit = eng->prefix_cache.nodes.find(cid);
             if (cit == eng->prefix_cache.nodes.end()) continue;
@@ -196,6 +201,7 @@ bool prefix_cache_reclaim_interior_kda(
             depth.push_back(depth[i] + 1u);
             prev_ckpt_depth.push_back(pass_ckpt);
             parent_idx.push_back(static_cast<uint32_t>(i));
+            ckpt_anc.push_back(pass_anc);
         }
     }
 
@@ -219,9 +225,20 @@ bool prefix_cache_reclaim_interior_kda(
         }
     }
 
+    // A branch checkpoint is the deepest checkpoint at or above a node with two or more children: every
+    // request that diverges there resumes from it, so it ranks after every other interior candidate.
+    std::vector<uint8_t> branch_ckpt(n_ord, 0u);
+    for (size_t i = 0u; i < n_ord; i++) {
+        if (order[i]->children.size() < 2u) continue;
+        const uint32_t anc = (order[i]->kda_ckpt_slot != SCHED_INVALID_SLOT) ? uint32_t(i) : ckpt_anc[i];
+        if (anc != SCHED_INVALID_SLOT) branch_ckpt[anc] = 1u;
+    }
+
     // Hierarchical victim selection: pick eligible interior KDA checkpoint whose removal produces
     // the smallest gap (next_ckpt_depth - prev_ckpt_depth), tie-breaking by smallest node_id!
+    // Branch checkpoints rank after all others (and are skipped with `spare_branches`).
     PrefixNode* victim = nullptr;
+    bool best_branch = true;
     uint32_t best_gap = std::numeric_limits<uint32_t>::max();
     uint64_t best_nid = std::numeric_limits<uint64_t>::max();
 
@@ -244,9 +261,12 @@ bool prefix_cache_reclaim_interior_kda(
         // Strictly interior: must have at least one descendant KDA checkpoint below u.
         const uint32_t next_d = max_child_next_ckpt[i];
         if (next_d <= depth[i]) continue;
+        const bool branch = (branch_ckpt[i] != 0u);
+        if (branch && spare_branches) continue;
 
         const uint32_t gap = next_d - prev_ckpt_depth[i];
-        if (gap < best_gap || (gap == best_gap && u->node_id < best_nid)) {
+        if (std::tie(branch, gap, u->node_id) < std::tie(best_branch, best_gap, best_nid)) {
+            best_branch = branch;
             best_gap = gap;
             best_nid = u->node_id;
             victim   = u;
@@ -366,17 +386,18 @@ void prefix_cache_register_completed_blocks(
     bool allow_kda_ckpt = (max_prefix_kda > 0u);
     if (allow_kda_ckpt && !eng->kda_pool.in_prefix_cache[kda_slot_at_block_end]) {
         while (count_prefix_kda() >= max_prefix_kda) {
-            // 1) Thin strictly-interior KDA checkpoints first (0 KV pages lost, 0 conversation tips lost).
-            if (prefix_cache_reclaim_interior_kda(eng, &seq, kda_slot_at_block_end, nullptr)) {
+            // 1) Thin strictly-interior KDA checkpoints first (0 KV pages lost, 0 conversation tips lost),
+            //    except branch checkpoints, where requests that share a prefix resume.
+            if (prefix_cache_reclaim_interior_kda(eng, &seq, kda_slot_at_block_end, nullptr, true)) {
                 continue;
             }
-            // 2) Only if zero interior checkpoints remain anywhere, detach the oldest unpinned tip KDA
+            // 2) Only if zero such interior checkpoints remain anywhere, detach the oldest unpinned tip KDA
             //    slot without evicting KV pages (evict_lru is reserved for KV page pressure).
             if (reclaim_oldest_unpinned_kda_slot(eng)) {
                 continue;
             }
             // 3) If all remaining KDA slots belong to live pinned sequences, thin any interior checkpoint
-            //    (including seq's non-tip tail) before falling back to a KV-only node.
+            //    (including seq's non-tip tail; branch checkpoints last) before falling back to a KV-only node.
             if (prefix_cache_reclaim_interior_kda(eng, nullptr, kda_slot_at_block_end, nullptr)) {
                 continue;
             }
@@ -539,14 +560,19 @@ uint32_t sched_v7_prefix_cache_reclaim_kda_slots(SchedEngine* eng, uint32_t targ
 
     while (reclaimed < target_slots) {
         // 1) Thin strictly-interior KDA checkpoints first so unpinned multi-turn conversation tips
-        //    keep their exact KDA checkpoints and KV pages stay intact.
-        if (kimi::sched::prefix_cache_reclaim_interior_kda(eng, nullptr, SCHED_INVALID_SLOT, nullptr)) {
+        //    keep their exact KDA checkpoints and KV pages stay intact. Branch checkpoints are spared.
+        if (kimi::sched::prefix_cache_reclaim_interior_kda(eng, nullptr, SCHED_INVALID_SLOT, nullptr, true)) {
             reclaimed++;
             continue;
         }
-        // 2) Only if zero interior checkpoints remain anywhere, detach the oldest unpinned KDA
+        // 2) Only if zero such interior checkpoints remain anywhere, detach the oldest unpinned KDA
         //    checkpoint without evicting KV pages.
         if (kimi::sched::reclaim_oldest_unpinned_kda_slot(eng)) {
+            reclaimed++;
+            continue;
+        }
+        // 3) Branch checkpoints last.
+        if (kimi::sched::prefix_cache_reclaim_interior_kda(eng, nullptr, SCHED_INVALID_SLOT, nullptr)) {
             reclaimed++;
             continue;
         }

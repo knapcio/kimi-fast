@@ -433,7 +433,8 @@ bool prefix_cache_reclaim_interior_kda(
     SchedEngine* eng,
     const SequenceState* cur_seq,
     uint32_t exclude_slot = SCHED_INVALID_SLOT,
-    uint64_t* out_victim_node_id = nullptr);
+    uint64_t* out_victim_node_id = nullptr,
+    bool spare_branches = false);
 void prefix_cache_register_completed_blocks(
     SchedEngine* eng, SequenceState& seq, uint32_t kda_slot_at_block_end);
 
