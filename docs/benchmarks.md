@@ -403,6 +403,83 @@ Measured with `bench/test_z2b_engine_wire` on the real `pack_v6` shards (all lay
 - Draft-row MoE rel_L2 vs full top-16 at cap `32`: `0.16` (row 1), `0.50–0.71` (rows 2..5).
 - The end-to-end `--turbo` numbers in Sections 1–2 include EDV; its isolated end-to-end effect was not archived.
 
+### F. `v1.4` alpha (component only, not measured end-to-end)
+
+None of these has a 6-node run yet. Cold L2 means a read-only `256 MiB` flush before each timed call.
+
+**Decode collectives** (`comm_v5/build/test_comm_v5 --bench-grid`, CX-7 loopback, p50, all outputs hash-identical
+to `v1.3.0`)
+
+| Collective | Rows | `v1.3.0` | `v1.4` alpha |
+|---|---|---:|---:|
+| `c_ms` (routed all-reduce + norm/quant) | `M=6` | `51.6 µs` | `43.8 µs` |
+| `c_ms` | `M=16` | `95.9 µs` | `77.8 µs` |
+| `c_ms` | `M=48` | `282.0 µs` (3 calls) | `181.8 µs` (1 call) |
+| `c_attn` (BF16 all-reduce + residual) | `M=16` | `73.5 µs` | `70.2 µs` |
+| `c_attn` | `M=48` | `181.6 µs` | `165.8 µs` |
+| `c_aux` (shared-expert column reduce) | `M=48` | `148.0 µs` (3 calls) | `128.6 µs` (2 calls) |
+
+**`--turbo` wide W4A8 rows** (`build/test_turbo_nvfp4`, `rank4.kimi`, real layer-1 slices, `M=48`)
+
+| Tensor | `v1.3.0` (3 × 16-row launches) | `v1.4` alpha (one launch) | MXFP8 |
+|---|---:|---:|---:|
+| `kda_qkvg` | `430.9 µs` | `259.9 µs` | `337.8 µs` |
+| `o_proj` | `116.6 µs` | `57.2 µs` | `79.7 µs` |
+| `moe_down_proj` | `57.2 µs` | `30.5 µs` | `67.4 µs` |
+| `moe_up_proj` | `51.0 µs` | `28.5 µs` | `66.4 µs` |
+
+- WK8 / WK16 launches over `3–4` activation tiles were `1.3–2×` slower than 16-row launches (`qkvg` `M=48`:
+  `876 / 577 µs`), so `49..64` rows run as two launches of up to `32` rows.
+
+**`--turbo` BF16-wire `c_ms`** (`comm_v5` Test 17, 6-rank sim mesh, `M = 1..16`)
+
+- The sum equals the host BF16 rank-order sum bit for bit on every rank; rel_L2 vs the FP32 sum `1.64–1.70e-3`.
+- `5.4–5.8%` of the E4M3 outputs are one step off the FP32 path (dequantized rel_L2 `0.90–1.05e-2`).
+- Wire bytes per row: `7,168 B` instead of `14,336 B`.
+
+**`--turbo` arena placement** (`build/test_turbo_nvfp4 --pack-rank 4`, 6 keys summed at `M = 1 / 6 / 16 / 48`)
+
+| Copy of the same tiles | Time |
+|---|---|
+| boot `cudaMalloc` arena | `906 / 916 / 934 / 2350 µs` |
+| fresh `cudaMalloc` | `853 / 864 / 880 / 2303 µs` |
+| fresh HOST_NUMA | `911 / 924 / 965 / 2439 µs` |
+| fresh device VMM | `891 / 900 / 916 / 2334 µs` |
+
+- Outputs are byte-identical on all four. Over three runs the HOST_NUMA copy took `0.94–1.05×` the boot arena's time:
+  single allocations of the same type differ by up to `20%`, so page layout matters more than the type.
+- MemAvailable gain of the conversion: `+2.38–2.39 GiB` (three runs) vs `+2.23 GiB` with HOST_NUMA arenas.
+
+**Foveated-EDV verify-width sweep** (`build/test_edv_moe rank2.kimi`, `6` real layers, `16` contexts drawn at `M=12`
+and reused as row prefixes)
+
+| Rows | Full top-16 | Cap `36` | Cap `32` | Cap `36` rel_L2, renorm → off | Cap `32` rel_L2, renorm → off |
+|---|---:|---:|---:|---|---|
+| `M=6` | `280.4 µs` | `195.4 µs` | `185.2 µs` | `0.504 → 0.402` | `0.615 → 0.473` |
+| `M=8` | `324.5 µs` | `196.4 µs` | `186.2 µs` | `0.590 → 0.459` | `0.675 → 0.512` |
+| `M=10` | `363.5 µs` | `197.5 µs` | `188.2 µs` | `0.632 → 0.485` | `0.711 → 0.531` |
+| `M=12` | `396.1 µs` | `198.6 µs` | `189.2 µs` | `0.666 → 0.505` | `0.742 → 0.547` |
+
+- Per extra row over 92 layers: full top-16 `+1.774 ms`, cap `36` `+0.049 ms`, cap `32` `+0.061 ms`.
+- Renormalization does not change latency or the per-row cosine (minimum `0.842 / 0.809 / 0.808 / 0.776` at cap
+  `36`). Row 0 stayed bit-identical in all `2,688` runs.
+- The archived `v1.3.0` `quick` runs give `4.05 ± 0.51 ms` per verified row with `--turbo` and `6.59 ± 0.46 ms` in
+  default mode (least squares over `25` short-context prompts), so wider `--turbo` verifies still cost about `4 ms`
+  per row outside the MoE.
+
+**CompactExpertScales** (`build/test_compact_expert_scales rank5.kimi`, `13` sampled layers, served Pre/Post-WHT
+decode path, two runs)
+
+| Rows | Full | Compact |
+|---|---|---|
+| `M=1` | `95.94` / `95.69 µs` | `96.07` / `96.01 µs` |
+| `M=6` | `427.79` / `427.38 µs` | `428.78` / `426.63 µs` |
+| `M=16` | `1024.35` / `1025.51 µs` | `1025.29` / `1026.87 µs` |
+
+- `-0.17%` to `+0.33%`, within run-to-run noise. `5303` parity checks, `0` failures.
+- SEC_MOE `81.129 → 79.498 GiB`, file `99.10 → 97.35 GB`, MemAvailable after a bridge boot `+1.628` / `+1.732 GiB`.
+- `build/kimi_pack_compact` converts `rank5.kimi` in `45.3 s` (`67.4 s` with `--verify`).
+
 ---
 
 ## 6. Archived Raw JSONs (`results/`)

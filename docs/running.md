@@ -169,6 +169,33 @@ not reported (a load failure logs a `[pack_v6 bridge]` line), so check that the 
 [`scripts/cluster_6x.sh`](#scripted-start-and-stop) does this for you. Re-run `kimi_pack_v6` and `--verify` whenever
 you replace the source weights.
 
+### Optional: CompactExpertScales packs
+
+A CompactExpertScales pack is about `1.63 GiB` smaller per rank, and the engine keeps that much more RAM free. Outputs
+are **bit-identical (0 ULP)** to a full pack on every path. It is optional; full packs keep working.
+
+- **What changes:** each routed expert's `gate_su`, `up_su` and `down_sv` scales are one value per 128-column block
+  times a sign pattern shared by the whole layer. The compact layout stores just that: `1,035,520 B` per expert
+  instead of `1,056,768 B`, plus a `4 KiB` sign table per layer. Every kernel rebuilds the exact F16 values.
+- **Measured on `rank5.kimi`:** file `99.10 → 97.35 GB`, `+1.63–1.73 GiB` MemAvailable after boot, decode MoE latency
+  `-0.17%` to `+0.33%` (noise).
+- **Mixing is fine:** the startup digest and the `KIMIV807` NVMe cache key do not change, so ranks may use either
+  layout. The engine reads the layout from the file header; there is no flag and no `KIMI_*` variable.
+
+Convert an existing full pack (`--verify` loads the result through the `pack_v6` loader before it is published):
+
+```bash
+cd ~/kimi-fast-src && make build/kimi_pack_compact
+./build/kimi_pack_compact ~/models/kimi-pack-v6/rank${RANK}.kimi /path/to/new/rank${RANK}.kimi --verify
+```
+
+- The source is only read. The converter checks every source checksum and the sign pattern of all `92` MoE layers,
+  and refuses the whole pack if any expert deviates.
+- The output is written to a temporary file next to the destination and moved into place only after every check
+  passed. An existing destination is never overwritten, and a failed run leaves no file behind.
+- To pack straight from the checkpoint, add `--compact-scales` to `kimi_pack_v6`. It packs the full layout to a
+  temporary file next to `--out` first, so it needs that disk space for a while. `--out` must not exist.
+
 ---
 
 ## 3. Build
@@ -354,6 +381,13 @@ Why: `v1.3.0` bumps the `StartupDigest` wire magic from `KIMIV815` to `KIMIV816`
 `sched_ready`. The on-disk NVMe prefix cache key stays `KIMIV807` when `--turbo` is off, so an existing
 `--nvme-cache-dir` stays valid for default-mode runs.
 
+### Upgrading to the `v1.4` alpha
+
+The same rule applies: upgrade all 6 ranks together. The `v1.4` alpha splits wide-step collectives differently, so it
+bumps the wire magic to `KIMIV817` and a mixed `v1.3.0` / `v1.4` cluster fails closed at the handshake. `--turbo`
+builds also set `sched_ready` bits `26` and `27`. The NVMe prefix cache key stays `KIMIV807` in default mode, and
+existing full packs keep working.
+
 ---
 
 ## 5. Check and benchmark
@@ -483,15 +517,16 @@ There is nothing to switch on. Without `--turbo`, a packed boot re-encodes the l
 - **No repack:** `rank{r}.kimi` files are unchanged; the weights are converted on the GPU at boot.
 - **Quality:** run your own quality gate (KLD / `speedbench --quality-guard`) before you rely on it.
 
-Two things are fixed when you build the library, not at launch:
+Three things are fixed when you build the library, not at launch:
 
 | Build option | Default | Values |
 |---|---|---|
 | `make EXTRA_CXXFLAGS=-DKIMI_TURBO_PROFILE=<n>` | `2` | `0` = all W4, `lm_head` MXFP8 (`v1.2.0` behavior) · `1` = all W6 · `2` = HYBRID (KDA `qkvg` W4, the rest and `lm_head` W6) |
 | `make EXTRA_CXXFLAGS=-DKIMI_TURBO_EDV_MAX_U=<n>` | `36` | `0` = off · `31..255` = most unique experts per MoE layer in a `C=1` tree verify |
+| `make EXTRA_CXXFLAGS=-DKIMI_TURBO_EDV_RENORM=<n>` | `1` | `1` = rescale the kept draft-row gates to the original row sum · `0` = keep the router values |
 
-Both are compile-time macros, not env vars. Details, memory savings and measured error:
-[internals.md](internals.md#--turbo-lossy-4-bit-and-6-bit-weights).
+All three are compile-time macros, not env vars. Combine them in one `EXTRA_CXXFLAGS` string. Details, memory
+savings and measured error: [internals.md](internals.md#--turbo-lossy-4-bit-and-6-bit-weights).
 
 ---
 

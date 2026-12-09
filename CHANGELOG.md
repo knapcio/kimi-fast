@@ -34,8 +34,46 @@ All notable milestones for `kimi-fast` are recorded here. Component measurements
 
 ## Unreleased
 
-Docs and tooling only. The engine and the archived results are unchanged, and there are no new `KIMI_*` env vars
-(still `39`).
+### Engine (`v1.4` alpha)
+
+Nothing here has been measured end to end on the 6-node cluster yet. Every number is a component measurement on one
+GB10 or on the CX-7 loopback. No new `KIMI_*` env vars (still `39`).
+
+**Upgrade:** the startup digest magic is now `KIMIV817`, so `v1.3.0` and `v1.4` ranks refuse to start together. The
+`KIMIV807` NVMe prefix-cache key is unchanged. `--turbo` builds also set `sched_ready` bits `26` and `27` (and bit
+`25` when built with `KIMI_TURBO_EDV_RENORM=0`).
+
+- **Wider decode collectives (`comm_v5`):** the routed `c_ms` all-reduce uses up to `16` CTAs (was `4`) and takes up
+  to `50` rows in one call, so a wide verify step runs it once up to `B=50`. `c_attn` uses up to `12` CTAs. The
+  shared-expert `c_aux` reduce takes `25` rows per call (`B=48` is `2 × 24` instead of `3 × 16`). Outputs are
+  byte-identical to `v1.3.0`. CX-7 loopback p50: `c_ms` `M=16` `95.9 → 77.8 µs`, `M=48` `282.0 → 181.8 µs`; `c_attn`
+  `M=48` `181.6 → 165.8 µs`; `c_aux` `M=48` `148.0 → 128.6 µs`.
+- **`c_aux` descriptor fix:** the ragged descriptor of a queued shared-expert reduce is now kept per send buffer, so
+  a third queued piece can no longer overwrite the one the proxy is still reading (`B=64`, `22 + 22 + 20` rows).
+- **Captured graphs keep node priority:** decode and batch graphs are instantiated with
+  `cudaGraphInstantiateFlagUseNodePriority`, so the work they fork onto the high-priority side stream runs at that
+  priority instead of the launch stream's. Scheduling only; outputs are unchanged.
+- **CompactExpertScales packs (optional, lossless):** a `pack_v6` layout that stores the routed experts' redundant
+  per-column scales as one block value plus a layer-wide sign pattern. `-1.631 GiB` per rank, bit-identical outputs
+  on every path (`5303` checks on all `92` layers of `rank5.kimi`), decode MoE latency within noise (`-0.17%` to
+  `+0.33%`). Convert with `build/kimi_pack_compact` or pack with `kimi_pack_v6 --compact-scales`. Full packs load as
+  before, and ranks may mix both layouts. See
+  [running.md](docs/running.md#optional-compactexpertscales-packs).
+- **`--turbo` EDV-aware `C=1` verify horizon:** with Foveated-EDV on, the horizon prices extra verify rows at the
+  `--turbo` cost (`4.05 ms`/row instead of `7.0 ms`). It never verifies fewer rows than the default policy and still
+  stops at `M=12`.
+- **`--turbo` `KIMI_TURBO_EDV_RENORM` (compile time, default `1`):** `0` keeps the surviving draft-row gates at their
+  router values. Draft-row MoE rel_L2 vs full top-16 at cap `36`: `0.50 → 0.40` (`M=6`), `0.67 → 0.50` (`M=12`). Draft
+  acceptance with `0` is not measured.
+- **`--turbo` BF16-wire `c_ms`:** the routed MoE all-reduce sends BF16 and sums the six copies in FP32 in rank order
+  `0..5` (half the wire bytes: `86,016 → 43,008 B` per rank at `M=6`). The sum differs from FP32 by rel_L2
+  `1.6–1.7e-3`.
+- **`--turbo` wide W4 verify rows:** W4A8 GEMVs with `17..64` rows stream the weights once per launch. KDA `qkvg` at
+  `M=48`: `430.9 → 259.9 µs` (MXFP8 `337.8 µs`).
+- **`--turbo` `cudaMalloc` arenas:** the W4 / W6 tiles and the W6 `lm_head` moved from HOST_NUMA to `cudaMalloc`:
+  `+2.39` instead of `+2.23 GiB` MemAvailable after conversion, conversion `1.1 → 0.6 s`, same GEMV speed.
+
+### Docs and tooling
 
 - **Reference environment** ([docs/running.md, sections 12 to 14](docs/running.md#12-reference-environment)): the
   versions on all 6 nodes, the RoCE bandwidth drop on Linux kernel `7.0` (`~27` vs `185.1 Gb/s`), the dual-rail

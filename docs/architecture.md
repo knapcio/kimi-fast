@@ -57,6 +57,7 @@
 
 ### 3. Fast `O_DIRECT` VMM Boot (`pack_v6/`)
 - Pre-packs each rank's exact TP6/EP6 weight shard into `rank{r}.kimi` aligned for `O_DIRECT` direct-to-VMM streaming, avoiding Linux page-cache pressure on unified-memory GB10 nodes.
+- Optional lossless **CompactExpertScales** MoE layout (`PACK_V6_FLAG_COMPACT_EXPERT_SCALES`): `1,035,520 B` experts and a `4 KiB` sign table per layer, `1.63 GiB` less RAM per rank, bit-identical outputs. `LoadedLayer::moe_layout` selects the `COMPACT` instantiation of every expert-blob kernel. See [internals.md](internals.md#compactexpertscales-moe-layout).
 - Loads `92.29–92.36 GiB`/Spark in **`11.01–14.74 s`** (**`19.3 s`** full 6-node cluster ready in `v1.2.0` including boot-gathered prefill replicas and decode MoE sign factoring — `~3.5×` faster than Tessera Wave 7a's `66.7 s`).
 
 ### 4. Sharded 1-Shot Bulk Prefill (`prefill_v7/`)

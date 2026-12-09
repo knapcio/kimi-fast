@@ -7,6 +7,7 @@ This page is the reference for what the two modes do under the hood. If you only
 - [`--turbo`: lossy 4-bit and 6-bit weights](#--turbo-lossy-4-bit-and-6-bit-weights)
 - [Foveated-EDV MoE (`--turbo` only)](#foveated-edv-moe---turbo-only)
 - [Wide verification (17 to 64 rows)](#wide-verification-17-to-64-rows)
+- [CompactExpertScales MoE layout](#compactexpertscales-moe-layout)
 
 ---
 
@@ -138,6 +139,9 @@ zero page). Measured on `rank2.kimi` (`test_turbo_nvfp4 --pack-rank 2`, MemAvail
 | `2` | `2.26 GiB` |
 | `1` | `1.35 GiB` |
 
+- The W4 / W6 tiles, their scales and the W6 `lm_head` live in `cudaMalloc` arenas (only the GPU touches them). On
+  `rank4.kimi` this frees `+2.39 GiB` instead of `+2.23 GiB` with the `v1.3.0` HOST_NUMA arenas, and conversion takes
+  `0.6 s` instead of `1.1 s`. GEMV outputs and speed are the same.
 - The W6 `lm_head` (`~150 MiB`) is added next to its MXFP8 copy. The copy is kept because it shares the vocab section
   with the embedding, and the DSpark drafter packs its draft head from it.
 - During conversion, RAM exceeds the non-turbo boot by at most one layer arena plus one unreleased 128 MiB slab.
@@ -166,8 +170,18 @@ Rank-2 replay of one chunk's weight-dependent GEMMs at `M = 115 / 4096`:
 
 ### Rules and safety
 
-- **Wide verification:** 17..64-row verify steps run the W4 projections as 16-row W4A8 tiles and the W6 projections in
-  one W6A8 launch that streams the weights once. Every row gets the same result as on the narrow decode path.
+- **Wide verification:** 17..64-row verify steps stream the W4 and W6 weights once per launch. W4A8 runs `17..32`
+  rows in one launch (bit-identical to 16-row launches), `33..48` rows in the MXFP8 GEMV's split-K order and `49..64`
+  rows as two launches. KDA `qkvg` at `M=48`: `259.9 µs`, against `430.9 µs` for three 16-row launches in `v1.3.0` and
+  `337.8 µs` for the default MXFP8 GEMV.
+- **BF16-wire routed all-reduce:** with `--turbo` the routed MoE all-reduce (`c_ms`) sends each rank's FP32 partial as
+  BF16 and every rank sums the six copies in FP32 in rank order `0..5` before the routed RMSNorm and MXFP8
+  quantization. That halves the wire and HOST_NUMA bytes (`43,008` instead of `86,016 B` per rank at `M=6`). The sum
+  is `1.6–1.7e-3` rel_L2 from the FP32 sum, and about `5.6%` of the quantized elements move by one E4M3 step
+  (`comm_v5` Test 17). It takes at most 16 rows per call, so wide steps run it in balanced pieces.
+- **Startup digest:** `--turbo` sets `sched_ready` bit `15`, the profile (bits `22..23`) and the EDV cap (bits
+  `3..10`). It also sets bit `25` when renormalization is off, bit `26` when the EDV-aware verify horizon is active
+  (masked from the NVMe fingerprint) and bit `27` for the BF16 wire. Without `--turbo` none of these is set.
 - **Library:** `--turbo` needs a `libkimi_fast.so` that exports `kimi_fast_init_v2`. `kimi-serve` refuses to start with
   `--turbo` against an older library instead of silently booting MXFP8. Without `--turbo` it calls the unchanged
   `kimi_fast_init`.
@@ -212,7 +226,9 @@ This cuts weight reads, but the draft rows become approximate.
 After the cut:
 
 - Each draft row keeps every pick whose expert survived and drops the others.
-- Kept gates are rescaled to the original row sum as `(g / kept_sum) * orig_sum`.
+- Kept gates are rescaled to the original row sum as `(g / kept_sum) * orig_sum`. Build with
+  `make EXTRA_CXXFLAGS=-DKIMI_TURBO_EDV_RENORM=0` to keep them at their router values instead (default `1`; the value
+  must be `0` or `1`, anything else fails the build).
 - NaN, `±Inf` and negative gates count as `0` and are written back as `0`. A zero or non-finite sum leaves the gates
   unscaled.
 
@@ -222,6 +238,19 @@ After the cut:
 - Integer and fixed-order float math, so all ranks pick the same set from the rank-identical tree.
 - **Unchanged:** `M=1` decode, prefill, micro-prefill, `C>1` batches and non-`--turbo` builds of the dispatch
   (bit-identical SASS for the default kernel).
+
+### Verify horizon
+
+With the filter on, the `C=1` horizon uses `spec_horizon_turbo_edv_policy()`. It prices extra rows at the `--turbo`
+cost (`75.3 ms` at `M=6` plus `4.05 ms` per row, fitted on the `v1.3.0 --turbo` `quick` run) instead of the default
+`94.6 ms` / `7.0 ms`. It scales the early-exit, path-entry and extension-floor survival gates by the same ratio
+(`0.727`).
+
+- It never verifies fewer rows than the default policy (`0` of `200,000` random trees in `test_spec_horizon_host`).
+- It still stops at `M=12` and at the remaining context / `max_tokens`. The DSpark builder already drafts up to `12`
+  nodes.
+- Extra rows are not free: with the cap the MoE grows only `+0.05 ms` per row, but attention, KDA, dense GEMMs and
+  collectives still cost about `4 ms` per row.
 
 ### Why it is lossy, and how that is contained
 
@@ -254,6 +283,18 @@ Official 6× Spark `--turbo` run (profile `2` + cap `36`, `4621a66`, `results/ki
 - Steady state `C=1`: `39.9 tok/s`.
 - These include the W4 / W6 weights. EDV alone was not measured end-to-end.
 
+Verify-width sweep (`build/test_edv_moe rank2.kimi`, `6` real layers, `16` contexts, cold-L2 MoE per layer):
+
+| Rows | Full top-16 | Cap `36` | Cap `36` draft-row rel_L2 (renorm → off) |
+|---|---|---|---|
+| `M=6` | `280.4 µs` | `195.4 µs` | `0.504 → 0.402` |
+| `M=8` | `324.5 µs` | `196.4 µs` | `0.590 → 0.459` |
+| `M=10` | `363.5 µs` | `197.5 µs` | `0.632 → 0.485` |
+| `M=12` | `396.1 µs` | `198.6 µs` | `0.666 → 0.505` |
+
+Renormalization does not change latency or the per-row cosine. Row 0 stayed bit-identical in all `2,688` runs. None
+of this was measured end-to-end.
+
 ---
 
 ## Wide verification (17 to 64 rows)
@@ -270,8 +311,11 @@ tile.
 - The shared expert MLP applies each weight tile to every 8-row group.
 - The `down_proj` / router and `up_proj` all-gathers run once per layer for all rows.
 - The attention and dense-FFN BF16 all-reduce runs once up to 50 rows and as two balanced pieces above that.
-- The routed FP32 all-reduce and the shared-expert column reduce still run in 16-row pieces, because their fused
-  kernels take at most 16 rows.
+- The routed FP32 all-reduce also runs once up to 50 rows (one decode slot) and in balanced pieces above that. The
+  `--turbo` BF16-wire version takes balanced pieces of at most 16 rows.
+- The shared-expert column reduce stages all six owner slices, so one call takes 25 rows: `B=48` runs as `2 × 24`.
+- On the GPU-control path `c_ms` uses up to 16 CTAs and `c_attn` up to 12. Every output byte is independent of the
+  piece split and the grid size.
 
 ### Who uses how many rows
 
@@ -318,3 +362,37 @@ KIMI_FAST_LAYERS=4 compute-sanitizer --tool memcheck --error-exitcode 1 ./build/
   the shared expert MLP.
 - The routed MoE cases include one expert picked by 9, 16, 24, 32 or 64 rows of a step.
 - It also prints the expert group count with and without wide grouping, and the number of distinct experts.
+
+---
+
+## CompactExpertScales MoE layout
+
+**In short:** an optional `pack_v6` layout that drops the redundant per-column scales of the routed experts. It saves
+`1.631 GiB` per rank and changes no output bit. How to make one:
+[running.md](running.md#optional-compactexpertscales-packs).
+
+### The layout
+
+- `gate_su`, `up_su` and `down_sv` equal one value per 128-column block times a sign pattern shared by the layer.
+  This holds bitwise on all `92` layers; it is the same factorization the Pre/Post-WHT paths already verify.
+- A compact expert keeps its trellis codes, the `28 × 3` block values and the per-column `gate_sv` / `up_sv` /
+  `down_su` (a `3,328 B` record): `1,035,520 B` instead of `1,056,768 B`.
+- Each layer adds a `4 KiB` sign table. Every MoE layer shrinks by `19,034,112 B`.
+- The flag is `PACK_V6_FLAG_COMPACT_EXPERT_SCALES`; the layout code is in `include/kimi_moe_compact_scales.h`.
+
+### Kernels
+
+- Every kernel that reads an expert blob has a `COMPACT` instantiation, chosen by `LoadedLayer::moe_layout`: decode
+  FC1, Down and magnitude extract, prefill v7 FC1, Down and sign meta, and the v5 `prefill_full` fallback.
+- They rebuild the exact F16 values from the block value and the sign table. The full-layout instantiations keep
+  their code.
+- The decode FC1 stages the mask and block values in shared memory, so the `56`-register kernel does not spill.
+
+### Safety
+
+- The bridge checks the stride, the tensor layout, `256 B` alignment, the sign-table magic and the mask rules before
+  it binds a compact tensor, and refuses the pack otherwise. A corrupted pack fails its section checksum.
+- The startup digest and the `KIMIV807` NVMe cache key are unchanged because the results are identical.
+- `build/test_compact_expert_scales rank5.kimi`: `5303` checks, `0` failures, covering decode at `M = 1, 6, 16`, wide
+  verify, prefill v7 including both fail-closed fallbacks, and v5 `prefill_full`. Its synthetic part runs in
+  `make test-unit`.

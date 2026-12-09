@@ -1167,7 +1167,7 @@ struct EngineInit {
             // (--turbo EDV-aware verify horizon) is masked like the other horizon knobs (spec_dyn_m): it only
             // changes how many rows are verified, and a request that commits an EDV-filtered draft row never
             // publishes. Bit 27 (--turbo BF16-wire c_ms) is kept: it changes every MoE layer's output.
-            // Full unmasked local_d is checked across ranks in KIMIV815.
+            // Full unmasked local_d is checked across ranks under KIMI_V8_DIGEST_MAGIC ("KIMIV817").
             kimi::StartupDigest fp_d = local_d;
             fp_d.magic          = kimi::KIMI_V8_NVME_FP_MAGIC;
             fp_d.use_prefill_v7 &= ~((1u << 26u) | (1u << 27u) | (1u << 29u) | (1u << 30u) | (1u << 31u));
