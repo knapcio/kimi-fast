@@ -569,8 +569,9 @@ __host__ __device__ __forceinline__ float moe_edv_renorm_gate(float g, float kep
 // rows): when d_state is a tree-mode verify (flags bit1) with >= 2 active rows and edv_path_prob[0] == 1.0f,
 // the dispatch first caps the layer's unique experts at edv_max_u (row 0 and each draft row's largest-gate pick
 // always kept, the rest by expected draft value) and REWRITES topk_ids / topk_gates in place: dropped draft-row
-// picks become id 0xFFFFFFFF / gate 0 and kept draft-row gates are sanitized (moe_edv_sanitize_gate) and
-// renormalized (moe_edv_renorm_gate). Row 0 stays bit-identical to full top-16.
+// picks become id 0xFFFFFFFF / gate 0 and kept draft-row gates are sanitized (moe_edv_sanitize_gate) and, with
+// edv_renorm, renormalized (moe_edv_renorm_gate); without it they keep their sanitized router value (the dropped
+// mass is simply lost). Row 0 stays bit-identical to full top-16. edv_max_u must stay below 2^31.
 void launch_moe_group_dispatch(
     const uint32_t* topk_ids,        // [M, 16]
     const float* topk_gates,         // [M, 16]
@@ -582,7 +583,8 @@ void launch_moe_group_dispatch(
     const MoeDecodeWht* wht = nullptr,
     const __nv_bfloat16* x_latent = nullptr,   // [M, 3584], required when moe_dec_prewht_on(wht)
     const float* edv_path_prob = nullptr,      // opt-in --turbo Foveated-EDV: device [16] path_prob
-    uint32_t edv_max_u = 0u);                  // ... unique-expert cap; 0 / nullptr = default dispatch
+    uint32_t edv_max_u = 0u,                   // ... unique-expert cap; 0 / nullptr = default dispatch
+    bool edv_renorm = true);                   // ... rescale kept draft-row gates to the original row sum
 
 // Extract the MoeDecodeWht magnitude record of all 896 experts of one layer (block b0 of gate_su,
 // up_su and down_sv). Meaningful only for the sides whose sign verification passed.

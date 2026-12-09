@@ -15,6 +15,11 @@
 //                       path evidence (path_prob[default_rows - 1] >= deep_entry_p); adds row
 //                       pairs while the pair keeps a row >= deep_floor_p and raises throughput.
 // The result never exceeds row_cap (caller's remaining context / max_tokens / tree budget).
+//
+// --turbo Foveated-EDV (spec_horizon_turbo_edv_policy): the MoE filter caps each layer's unique routed experts for
+// the whole verify, so a draft row adds no expert traffic once the cap binds and the marginal row cost drops. That
+// profile uses the --turbo step cost and scales the three survival-probability gates by the ratio of the relative
+// marginal row costs, so every gate keeps the break-even it had under the default cost model.
 #pragma once
 
 #include "../dspark_tree/kimi_dspark_tree.h"
@@ -51,6 +56,24 @@ inline uint32_t spec_horizon_launch_rows(uint32_t m, bool static_buckets) {
 }
 
 inline bool spec_horizon_valid_prob(float p) { return p >= 0.0f && p <= 1.0f; }  // NaN -> false
+
+// --turbo + Foveated-EDV C=1 cost profile (engine: edv_max_u > 0, which implies --turbo). Least-squares fit of
+// step_ms on verified rows over the 25 short-context speedbench quick prompts of the v1.3.0 --turbo run (profile 2,
+// cap 36, results/kimi_fast_v130_turbo_quick.json, longctx and the 16-step agentic-01 excluded): 4.05 +- 0.51 ms
+// per row, 75.3 ms at 6 rows. The same fit gives 6.59 ms/row for the default-mode run, so EDV removes ~2.5 ms of
+// MoE traffic per row; the rest (attention, KDA, dense GEMMs, collectives) still scales with the row count.
+// Default gates are scaled by (4.05 / 75.3) / (7.0 / 94.6) = 0.727: exit 0.087, entry 0.254, floor 0.160.
+inline SpecHorizonPolicy spec_horizon_turbo_edv_policy() {
+    SpecHorizonPolicy p{};
+    const float base_rel = p.row_ms / p.step_ms;
+    p.step_ms = 75.3f;
+    p.row_ms  = 4.05f;
+    const float scale = (p.row_ms / p.step_ms) / base_rel;
+    p.exit_path_p  *= scale;
+    p.deep_entry_p *= scale;
+    p.deep_floor_p *= scale;
+    return p;
+}
 
 // Hard C=1 row cap: tree budget, remaining KV positions (pos_cap), the static-graph pre-DSA window
 // (kv_len + rows must not straddle pre_dsa_keep) and the caller's remaining max_tokens

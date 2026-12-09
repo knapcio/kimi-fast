@@ -36,6 +36,7 @@ int g_fail = 0;
 using kimi::spec_boost::SpecHorizonPolicy;
 using kimi::spec_boost::spec_horizon_row_cap;
 using kimi::spec_boost::spec_horizon_rows;
+using kimi::spec_boost::spec_horizon_turbo_edv_policy;
 
 // Appends node (token, parent, draft_prob) to t and keeps depths / ancestor_mask / path_prob valid.
 uint32_t add_node(DSparkDraftTree& t, uint32_t token, int32_t parent, float draft_prob) {
@@ -455,6 +456,80 @@ void test_horizon_legacy_equivalence() {
     CHECK(equal_cases > 1000u && le_cases > 10000u, "weak coverage (eq %u, le %u)", equal_cases, le_cases);
 }
 
+// --turbo Foveated-EDV cost profile: the default policy is untouched, the EDV profile carries the fitted --turbo
+// costs and break-even-scaled gates, extends where the default stops, trims less, and never grows a tree past its
+// row cap or the M=12 ceiling. On 100k random trees it never verifies fewer rows than the default policy.
+void test_horizon_turbo_edv() {
+    std::printf("[TEST] Horizon: --turbo Foveated-EDV cost profile\n");
+    const SpecHorizonPolicy def{};
+    CHECK(def.step_ms == 94.6f && def.row_ms == 7.0f && def.exit_path_p == 0.12f && def.deep_entry_p == 0.35f &&
+          def.deep_floor_p == 0.22f && def.default_rows == 6u && def.max_rows == 12u,
+          "default policy changed (non---turbo horizon must stay bit-identical)");
+    const SpecHorizonPolicy edv = spec_horizon_turbo_edv_policy();
+    const float scale = (4.05f / 75.3f) / (7.0f / 94.6f);
+    CHECK(edv.step_ms == 75.3f && edv.row_ms == 4.05f, "EDV costs %.2f / %.2f", edv.step_ms, edv.row_ms);
+    CHECK(std::fabs(scale - 0.7268f) < 1e-3f, "gate scale %.4f", scale);
+    CHECK(std::fabs(edv.exit_path_p - 0.12f * scale) < 1e-6f && std::fabs(edv.deep_entry_p - 0.35f * scale) < 1e-6f &&
+          std::fabs(edv.deep_floor_p - 0.22f * scale) < 1e-6f,
+          "EDV gates %.4f / %.4f / %.4f", edv.exit_path_p, edv.deep_entry_p, edv.deep_floor_p);
+    CHECK(edv.default_rows == def.default_rows && edv.low_conf_rows == def.low_conf_rows &&
+          edv.min_rows == def.min_rows && edv.max_rows == def.max_rows && edv.low_conf == def.low_conf &&
+          edv.deep_conf == def.deep_conf && edv.static_buckets == def.static_buckets, "EDV changed a row shape");
+
+    // Path gate 0.30: closed for the default (< 0.35), open for EDV (>= 0.254). tokens(6) = 3.65 at 75.3 ms:
+    // rows 6-7 gain 0.48 (best 0.26 >= 0.160) > 3.65 * 8.1 / 75.3 = 0.393 -> M=8; rows 8-9 gain 0.33 < 4.13 * 8.1 /
+    // 83.4 = 0.401 -> stop.
+    const auto mid = tree_from_paths({1.f, .8f, .65f, .5f, .4f, .30f, .26f, .22f, .18f, .15f, .12f, .1f}, .7f, .7f, .7f);
+    CHECK(spec_horizon_rows(mid, true, 16u) == 6u, "default must stay at M=6, got %u", spec_horizon_rows(mid, true, 16u));
+    CHECK(spec_horizon_rows(mid, true, 16u, edv) == 8u, "EDV must extend to M=8, got %u",
+          spec_horizon_rows(mid, true, 16u, edv));
+    // The deep tree of test_horizon_deep_extend: default M=10, EDV goes to the M=12 ceiling.
+    const auto deep = tree_from_paths({1.f, .9f, .85f, .8f, .7f, .6f, .55f, .5f, .45f, .4f, .35f, .3f, .25f},
+                                      .7f, .7f, .7f);
+    CHECK(spec_horizon_rows(deep, true, 16u, edv) == 12u, "EDV deep tree -> M=12, got %u",
+          spec_horizon_rows(deep, true, 16u, edv));
+    CHECK(spec_horizon_rows(deep, true, 10u, edv) == 10u, "EDV respects row_cap 10");
+    // Thin tail: the default trims to M=4; EDV keeps M=6 (row 5 = 0.08 is below 0.087, but M=5 shares the M=6
+    // graph, and row 4 = 0.10 is above the EDV exit gate).
+    const auto thin = tree_from_paths({1.f, .6f, .4f, .25f, .10f, .08f, .05f}, .6f, .6f, .6f);
+    CHECK(spec_horizon_rows(thin, true, 16u) == 4u, "default thin tail -> M=4");
+    CHECK(spec_horizon_rows(thin, true, 16u, edv) == 6u, "EDV thin tail keeps M=6, got %u",
+          spec_horizon_rows(thin, true, 16u, edv));
+    // Low confidence and missing confidence behave as in the default policy.
+    auto low = deep;
+    low.step_conf[0] = 0.3f;
+    CHECK(spec_horizon_rows(low, true, 16u, edv) == 4u, "EDV low confidence -> M=4");
+    CHECK(spec_horizon_rows(deep, false, 16u, edv) == 6u, "EDV without confidence head -> M=6");
+
+    uint32_t bad_range = 0u, fewer = 0u, more = 0u;
+    for (uint32_t it = 0u; it < 100000u; it++) {
+        const uint32_t n = 1u + uint32_t(rnd() * 15.99f);
+        std::vector<float> paths(n);
+        paths[0] = 1.0f;
+        float p = 1.0f;
+        for (uint32_t i = 1u; i < n; i++) {
+            p *= 0.45f + 0.55f * rnd();
+            paths[i] = p;
+        }
+        if (rnd() < 0.3f) std::sort(paths.begin() + 1, paths.end(), [](float a, float b) { return a > b; });
+        const auto t = tree_from_paths(paths, rnd(), 0.5f + 0.5f * rnd(), 0.5f + 0.5f * rnd());
+        const uint32_t cap = 1u + uint32_t(rnd() * 15.99f);
+        for (bool static_buckets : {true, false}) {
+            SpecHorizonPolicy d = def, e = edv;
+            d.static_buckets = e.static_buckets = static_buckets;
+            const uint32_t md = spec_horizon_rows(t, true, cap, d);
+            const uint32_t me = spec_horizon_rows(t, true, cap, e);
+            if (me < 1u || me > cap || me > 12u) bad_range++;
+            fewer += (me < md) ? 1u : 0u;
+            more += (me > md) ? 1u : 0u;
+        }
+    }
+    CHECK(bad_range == 0u, "%u EDV results outside [1, min(cap, 12)]", bad_range);
+    CHECK(fewer == 0u, "%u random trees verify fewer rows under EDV than under the default policy", fewer);
+    CHECK(more > 1000u, "EDV profile rarely changes the horizon (%u / 200000)", more);
+    std::printf("  EDV profile: %u / 200000 random (tree, cap, bucket mode) cases verify more rows, 0 fewer\n", more);
+}
+
 }  // namespace
 
 int main() {
@@ -465,6 +540,7 @@ int main() {
     test_horizon_deep_extend();
     test_horizon_caps();
     test_horizon_legacy_equivalence();
+    test_horizon_turbo_edv();
     if (g_fail) {
         std::printf("test_spec_horizon_host: %d check(s) FAILED\n", g_fail);
         return 1;

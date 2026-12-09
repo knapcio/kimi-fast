@@ -35,9 +35,18 @@ static_assert(kimi::kTurboEdvMinU == 31u, "KIMI_TURBO_EDV_MAX_U range check assu
 static_assert(kRawTurboEdvMaxU == 0 || (kRawTurboEdvMaxU >= 31 && kRawTurboEdvMaxU <= 255),
               "KIMI_TURBO_EDV_MAX_U must be 0 (off) or 31..255 unique experts per MoE layer");
 
+// Compile-time --turbo Foveated-EDV draft-row gate renormalization: make EXTRA_CXXFLAGS=-DKIMI_TURBO_EDV_RENORM=0
+// keeps each kept draft-row gate at its router value instead of rescaling the kept set to the original row sum.
+#ifndef KIMI_TURBO_EDV_RENORM
+#define KIMI_TURBO_EDV_RENORM 1
+#endif
+static_assert(KIMI_TURBO_EDV_RENORM == 0 || KIMI_TURBO_EDV_RENORM == 1, "KIMI_TURBO_EDV_RENORM must be 0 or 1");
+
 namespace kimi {
 
 uint32_t turbo_profile() { return uint32_t(KIMI_TURBO_PROFILE); }
+
+bool turbo_edv_renorm() { return KIMI_TURBO_EDV_RENORM != 0; }
 
 uint32_t turbo_edv_max_u() { return static_cast<uint32_t>(kRawTurboEdvMaxU); }
 

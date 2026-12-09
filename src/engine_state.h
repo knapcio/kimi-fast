@@ -600,9 +600,10 @@ struct KimiEngine {
     static constexpr int32_t opt_decode_split_shared = 1;
     static constexpr float spec_dyn_m4_conf = 0.35f;
     static constexpr float spec_dyn_m8_conf = 0.80f;
-    // C=1 adaptive verify horizon (spec_boost_v7/spec_horizon.hpp); never exceeds row_cap.
+    // C=1 adaptive verify horizon (spec_boost_v7/spec_horizon.hpp); never exceeds row_cap. turbo_edv (edv_max_u > 0,
+    // --turbo only) prices rows with the Foveated-EDV cost profile; false keeps the default policy unchanged.
     static uint32_t choose_verify_budget(const DSparkDraftTree& tree, bool has_confidence,
-                                         uint32_t row_cap, bool static_buckets = true);
+                                         uint32_t row_cap, bool static_buckets = true, bool turbo_edv = false);
     uint32_t conc_pf_chunk        = 2048u;  // Page-aligned, bounded by pf_v7_chunk_m and 2048 rows
     static constexpr uint32_t conc_pf_min_rem = 128u;
     static constexpr uint32_t conc_pf_dec_burst = 4u;
@@ -750,6 +751,7 @@ struct KimiEngine {
     float*         d_edv_path_prob = nullptr;
     float*         h_pinned_edv_path_prob = nullptr;
     uint32_t       edv_max_u = 0u;
+    bool           edv_renorm = true;  // kimi::turbo_edv_renorm() of this build (meaningful only with edv_max_u > 0)
     bool           edv_armed = false;
     // Set by exec_verify_local: the last verify ran with the EDV filter armed, so its accepted draft rows (rows >= 1)
     // are lossy. The C=1 batch commit then calls sched_v7_seq_disable_prefix_publish before committing n_acc > 1.

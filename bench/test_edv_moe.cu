@@ -2,19 +2,24 @@
 //
 //   1. Synthetic layer (exact rank*.kimi expert blob layout, random trellis codes, sign-invariant scales):
 //      a. The rewritten topk_ids / topk_gates match a host reference of the algorithm bit for bit
-//         (M = 2..16, caps 1..255, graph-style launch bound 16 and explicit M), including pin / cap invariants
-//         (each draft row keeps its largest-gate slot).
+//         (M = 2..16, caps 1..255, graph-style launch bound 16 and explicit M, draft-row gate renormalization on and
+//         off), including pin / cap invariants (each draft row keeps its largest-gate slot; renormalized rows keep
+//         their gate sum, un-renormalized rows keep every surviving gate bit for bit).
 //      d. Gate edge cases: the renormalization (kept_sum = 1e-39 with orig_sum ~ 1, zero / NaN / Inf sums) device
 //         vs host bit for bit; a denormal or zero gate at the biased slot 0 (the argmax pick is kept); NaN / +-Inf /
-//         negative gates are sanitized to 0, outputs stay finite and row 0 stays bit-identical.
+//         negative gates are sanitized to 0 (with and without renormalization), outputs stay finite and row 0
+//         stays bit-identical.
 //      b. Row 0 of the MoE output is bit-identical to full top-16 (max |diff| == 0); the output is bit-deterministic.
 //      c. Disarmed cases are bit-identical to the default dispatch for every row: path_prob[0] != 1, tree flag
 //         clear, M = 1, cap >= U. The default launch (no EDV arguments) equals the disarmed EDV launch.
-//   2. Optional real pack (argv[1] = rank*.kimi pack_v6 file), M = 6, chain path_prob 0.75^r, synthetic sigmoid
-//      top-16 routing correlated across rows so that full top-16 touches U ~ 56 unique experts:
+//   2. Optional real pack (argv[1] = rank*.kimi pack_v6 file), verify widths M = 6, 8, 10, 12 (row prefixes of the
+//      same contexts), chain path_prob 0.75^r, synthetic sigmoid top-16 routing correlated across rows so that full
+//      top-16 touches U ~ 56 unique experts at M = 6:
 //      a. Row 0 is bit-identical to full top-16 on every sampled real layer (Pre/Post-WHT factored, as live).
-//      b. Draft-row rel_L2 and cosine vs full top-16 for U_keep = 24, 28, 32, 36 (and pinned-only).
-//      c. Cold-L2 latency of dispatch + FC1 + Down + reduce per layer and projected x92 ms/step.
+//      b. Draft-row rel_L2 and cosine vs full top-16 for U_keep = 24, 28, 32, 36 (and pinned-only), with U_keep 32
+//         and 36 also without renormalization (KIMI_TURBO_EDV_RENORM=0).
+//      c. Cold-L2 latency of dispatch + FC1 + Down + reduce per layer and projected x92 ms/step, and its growth
+//         per extra verified row from M = 6 to 12 (full top-16 vs capped).
 //   The outputs are this rank's TP6 slice of the routed MoE sum (the other ranks hold the other column slices).
 #include "kimi_kernels.cuh"
 #include "kimi_moe_decode_wht.h"
@@ -164,11 +169,12 @@ void upload(const Bufs& b, const Routing& R, uint32_t M, const float* pp, bool t
 
 enum class Mode { Default, Edv };
 
-void run_moe(const Bufs& b, const MoeDecodeWht* w, uint32_t M, bool graph_style, Mode mode, uint32_t cap) {
+void run_moe(const Bufs& b, const MoeDecodeWht* w, uint32_t M, bool graph_style, Mode mode, uint32_t cap,
+             bool renorm = true) {
     const uint32_t em = graph_style ? MAXM : M;
     const uint32_t mg = std::min<uint32_t>(256u, em * K);
     if (mode == Mode::Edv) {
-        launch_moe_group_dispatch(b.ids, b.gates, b.groups, b.ng, b.state, em, b.st, w, b.x, b.pp, cap);
+        launch_moe_group_dispatch(b.ids, b.gates, b.groups, b.ng, b.state, em, b.st, w, b.x, b.pp, cap, renorm);
     } else {
         launch_moe_group_dispatch(b.ids, b.gates, b.groups, b.ng, b.state, em, b.st, w, b.x);
     }
@@ -185,10 +191,10 @@ struct Result {
 };
 
 Result run_get(const Bufs& b, const MoeDecodeWht* w, const Routing& R, uint32_t M, const float* pp, bool tree_flag,
-               bool graph_style, Mode mode, uint32_t cap) {
+               bool graph_style, Mode mode, uint32_t cap, bool renorm = true) {
     upload(b, R, M, pp, tree_flag, b.st);
     CK(cudaMemsetAsync(b.out, 0xFF, size_t(MAXM) * W * 4u, b.st));  // NaN canary
-    run_moe(b, w, M, graph_style, mode, cap);
+    run_moe(b, w, M, graph_style, mode, cap, renorm);
     CK(cudaStreamSynchronize(b.st));
     Result r;
     r.out.resize(size_t(M) * W);
@@ -214,7 +220,7 @@ uint32_t pin_slot_host(const Routing& R, uint32_t r) {
 }
 
 void edv_host(const Routing& R, uint32_t M, const float* pp_in, uint32_t cap, std::vector<uint32_t>& ids,
-              std::vector<float>& g, uint32_t* n_pinned_out = nullptr) {
+              std::vector<float>& g, uint32_t* n_pinned_out = nullptr, bool renorm = true) {
     ids = R.ids;
     g = R.g;
     const uint32_t n = M * K;
@@ -283,7 +289,7 @@ void edv_host(const Routing& R, uint32_t M, const float* pp_in, uint32_t cap, st
             const uint32_t t = r * K + k;
             if (!valid[t]) continue;
             if (!keep[k]) { ids[t] = DROP; g[t] = 0.0f; }
-            else g[t] = moe_edv_renorm_gate(sg[t], c[k], a[k]);
+            else g[t] = renorm ? moe_edv_renorm_gate(sg[t], c[k], a[k]) : sg[t];
         }
     }
 }
@@ -390,16 +396,17 @@ void exactness_suite(const Bufs& b, const MoeDecodeWht* w, std::mt19937& rng) {
             pp[4] = 3.0f;
             const Result full = run_get(b, w, R, M, nullptr, true, true, Mode::Default, 0u);
             for (uint32_t cap : caps) {
-                for (bool graph_style : {true, false}) {
-                    const Result got = run_get(b, w, R, M, pp, true, graph_style, Mode::Edv, cap);
+                for (uint32_t variant = 0u; variant < 4u; variant++) {
+                    const bool graph_style = (variant & 1u) == 0u, renorm = variant < 2u;
+                    const Result got = run_get(b, w, R, M, pp, true, graph_style, Mode::Edv, cap, renorm);
                     std::vector<uint32_t> hid; std::vector<float> hg;
                     uint32_t npin = 0u;
-                    edv_host(R, M, pp, cap, hid, hg, &npin);
+                    edv_host(R, M, pp, cap, hid, hg, &npin, renorm);
                     n_cases++;
                     uint32_t bad = 0u;
                     for (uint32_t t = 0; t < M * K; t++) bad += (got.ids[t] != hid[t] || fbits(got.g[t]) != fbits(hg[t]));
-                    EXPECT(bad == 0u, "M=%u pool=%u cap=%u %s: %u picks differ from host reference", M, pool_n, cap,
-                           graph_style ? "graph" : "explicit", bad);
+                    EXPECT(bad == 0u, "M=%u pool=%u cap=%u %s renorm=%d: %u picks differ from host reference", M,
+                           pool_n, cap, graph_style ? "graph" : "explicit", int(renorm), bad);
                     const uint32_t u0 = unique_experts(R.ids, M), u1 = unique_experts(got.ids, M);
                     EXPECT(u1 <= std::max(cap, npin), "M=%u cap=%u: U %u > max(cap, pinned %u)", M, cap, u1, npin);
                     EXPECT(u1 == std::min(u0, std::max(cap, npin)), "M=%u cap=%u: U %u, expected %u", M, cap, u1,
@@ -411,8 +418,20 @@ void exactness_suite(const Bufs& b, const MoeDecodeWht* w, std::mt19937& rng) {
                         EXPECT(got.ids[r * K + ps] == R.ids[r * K + ps], "M=%u cap=%u row %u pinned slot %u dropped", M,
                                cap, r, ps);
                         double s = 0.0, s0 = 0.0;
-                        for (uint32_t k = 0; k < K; k++) { s += got.g[r * K + k]; s0 += R.g[r * K + k]; }
-                        EXPECT(std::fabs(s - s0) <= 1e-5 * s0, "M=%u cap=%u row %u gate sum %.7f vs %.7f", M, cap, r, s, s0);
+                        bool raw_kept = true;
+                        for (uint32_t k = 0; k < K; k++) {
+                            const uint32_t t = r * K + k;
+                            s += got.g[t];
+                            s0 += R.g[t];
+                            raw_kept = raw_kept && (got.ids[t] == DROP || fbits(got.g[t]) == fbits(R.g[t]));
+                        }
+                        if (renorm) {
+                            EXPECT(std::fabs(s - s0) <= 1e-5 * s0, "M=%u cap=%u row %u gate sum %.7f vs %.7f", M, cap, r,
+                                   s, s0);
+                        } else {
+                            EXPECT(raw_kept && s <= s0 * (1.0 + 1e-6), "M=%u cap=%u row %u: no-renorm gates rescaled", M,
+                                   cap, r);
+                        }
                     }
                     EXPECT(row_bits_equal(full.out, got.out, 0u), "M=%u cap=%u: row 0 not bit-identical (max %.3e)", M,
                            cap, row_max_abs_diff(full.out, got.out, 0u));
@@ -427,7 +446,7 @@ void exactness_suite(const Bufs& b, const MoeDecodeWht* w, std::mt19937& rng) {
                     for (float v : got.out) fin = fin && std::isfinite(v);
                     EXPECT(fin, "M=%u cap=%u: non-finite output", M, cap);
                     if (cap == 24u && graph_style) {
-                        const Result again = run_get(b, w, R, M, pp, true, true, Mode::Edv, cap);
+                        const Result again = run_get(b, w, R, M, pp, true, true, Mode::Edv, cap, renorm);
                         EXPECT(std::memcmp(again.out.data(), got.out.data(), got.out.size() * 4u) == 0 &&
                                again.ids == got.ids, "M=%u: EDV not bit-deterministic", M);
                     }
@@ -435,8 +454,8 @@ void exactness_suite(const Bufs& b, const MoeDecodeWht* w, std::mt19937& rng) {
             }
         }
     }
-    std::printf("  host-reference exactness: %u cases (%u pruned), row 0 0-ULP, caps/pins/gate sums OK\n", n_cases,
-                n_pruned);
+    std::printf("  host-reference exactness: %u cases (%u pruned; renorm on / off), row 0 0-ULP, caps/pins/gate sums "
+                "OK\n", n_cases, n_pruned);
 
     // Disarmed / no-op cases: every row bit-identical to the default dispatch.
     const Routing R = make_pool_routing(rng, 896u);
@@ -479,9 +498,10 @@ __global__ void renorm_probe_kernel(const float* in, float* out, uint32_t n) {
 }
 
 // Every rewritten id / gate equals the host reference; returns the number of differing picks.
-uint32_t host_diff(const Result& got, const Routing& R, uint32_t M, const float* pp, uint32_t cap) {
+uint32_t host_diff(const Result& got, const Routing& R, uint32_t M, const float* pp, uint32_t cap,
+                   bool renorm = true) {
     std::vector<uint32_t> hid; std::vector<float> hg;
-    edv_host(R, M, pp, cap, hid, hg);
+    edv_host(R, M, pp, cap, hid, hg, nullptr, renorm);
     uint32_t bad = 0u;
     for (uint32_t t = 0; t < M * K; t++) bad += (got.ids[t] != hid[t] || fbits(got.g[t]) != fbits(hg[t]));
     return bad;
@@ -595,10 +615,17 @@ void edge_suite(const Bufs& b, const MoeDecodeWht* w, std::mt19937& rng) {
             for (uint32_t r = 0; r < M; r++) fin = fin && row_finite(got, r);
             EXPECT(fin, "NaN/Inf gates cap=%u: non-finite MoE output", cap);
             EXPECT(row_bits_equal(full.out, got.out, 0u), "NaN/Inf gates cap=%u: row 0 changed", cap);
+            // Same routing without renormalization (KIMI_TURBO_EDV_RENORM=0): still sanitized, finite, row 0 exact.
+            const Result nr = run_get(b, w, R, M, pp, true, true, Mode::Edv, cap, false);
+            bool nr_gates_ok = true, nr_fin = true;
+            for (uint32_t t = K; t < M * K; t++) nr_gates_ok = nr_gates_ok && std::isfinite(nr.g[t]) && nr.g[t] >= 0.0f;
+            for (uint32_t r = 0; r < M; r++) nr_fin = nr_fin && row_finite(nr, r);
+            EXPECT(host_diff(nr, R, M, pp, cap, false) == 0u && nr_gates_ok && nr_fin &&
+                   row_bits_equal(full.out, nr.out, 0u), "NaN/Inf gates cap=%u renorm off: host / finite / row 0", cap);
         }
     }
     std::printf("  gate edge cases: renorm (kept_sum 1e-39, bad sums) device == host, tiny / zero slot-0 gate keeps "
-                "the argmax pick, NaN / Inf / negative gates sanitized; row 0 0-ULP\n");
+                "the argmax pick, NaN / Inf / negative gates sanitized with and without renorm; row 0 0-ULP\n");
 }
 
 // ---------------------------------------------------------------- Section 2: real pack
@@ -644,6 +671,174 @@ struct Acc {
     uint32_t n = 0u;
 };
 
+// Real-pack sweep: unique-expert cap (1 = pinned only: row 0 + one pick per draft row) x draft-row gate
+// renormalization (KIMI_TURBO_EDV_RENORM), at verify widths M = 6..12 (static C=1 buckets).
+struct EdvCfg { uint32_t cap; bool renorm; };
+constexpr EdvCfg kCfgs[] = {{24u, true}, {28u, true}, {32u, true}, {32u, false},
+                            {36u, true}, {36u, false}, {1u, true}};
+constexpr uint32_t NCFG = sizeof(kCfgs) / sizeof(kCfgs[0]);
+constexpr uint32_t kSweepM[] = {6u, 8u, 10u, 12u};
+constexpr uint32_t NSWEEP = sizeof(kSweepM) / sizeof(kSweepM[0]);
+constexpr uint32_t NCTX = 16u, ITERS = 48u;
+
+std::string cfg_label(const EdvCfg& c) {
+    char lab[32];
+    if (c.cap == 1u) std::snprintf(lab, sizeof(lab), "pinned only");
+    else std::snprintf(lab, sizeof(lab), "U<=%u %s", c.cap, c.renorm ? "renorm" : "no-renorm");
+    return lab;
+}
+
+struct SweepM {
+    uint32_t M = 0u;
+    std::vector<Routing> ctx;  // row prefixes of the shared M=12 contexts (paired across M)
+    double u_full = 0.0;
+    Acc acc[NCFG];
+    std::vector<float> t_full, t_cfg[NCFG];
+    uint32_t row0_runs = 0u, row0_bad = 0u;
+};
+
+// Rows [0, M) of R; later rows dropped.
+Routing routing_prefix(const Routing& R, uint32_t M) {
+    Routing p = R;
+    for (uint32_t t = M * K; t < NP; t++) { p.ids[t] = DROP; p.g[t] = 0.0f; }
+    return p;
+}
+
+// Draft-row quality of every config vs full top-16 on one layer; row 0 must stay bit-identical.
+void sweep_quality(const Bufs& b, const MoeDecodeWht* w, const float* pp, SweepM& s, uint32_t layer) {
+    for (const Routing& R : s.ctx) {
+        const Result full = run_get(b, w, R, s.M, pp, true, true, Mode::Default, 0u);
+        for (uint32_t c = 0; c < NCFG; c++) {
+            const Result got = run_get(b, w, R, s.M, pp, true, true, Mode::Edv, kCfgs[c].cap, kCfgs[c].renorm);
+            s.row0_runs++;
+            if (!row_bits_equal(full.out, got.out, 0u)) s.row0_bad++;
+            Acc& a = s.acc[c];
+            a.u += unique_experts(got.ids, s.M);
+            for (uint32_t r = 1; r < s.M; r++) {
+                double rel = 0.0, cv = 0.0;
+                bool fin = false;
+                row_metrics(full.out, got.out, r, rel, cv, fin);
+                EXPECT(fin, "layer %u M=%u %s row %u non-finite", layer, s.M, cfg_label(kCfgs[c]).c_str(), r);
+                a.rel[r] += rel;
+                a.cosv[r] += cv;
+                a.worst_rel = std::max(a.worst_rel, rel);
+            }
+            a.n++;
+        }
+    }
+}
+
+// Cold-L2 latency (dispatch + FC1 + Down + reduce) of full top-16 and every config on one layer: interleaved,
+// order rotated every iteration, graph-style launch bound 16 as in the engine's static C=1 graphs.
+void sweep_timing(const Bufs& b, const MoeDecodeWht* w, const float* pp, SweepM& s, cudaEvent_t e0, cudaEvent_t e1) {
+    const uint64_t flush_n = FLUSH_BYTES / 16u;
+    for (uint32_t it = 0; it < ITERS; it++) {
+        const Routing& R = s.ctx[it % NCTX];
+        for (uint32_t q = 0; q <= NCFG; q++) {
+            const uint32_t p = (q + it) % (NCFG + 1u);  // p == NCFG: full top-16
+            upload(b, R, s.M, pp, true, b.st);
+            l2_flush_kernel<<<192, 256, 0, b.st>>>(b.flush, flush_n, b.sink);
+            CK(cudaEventRecord(e0, b.st));
+            if (p == NCFG) run_moe(b, w, s.M, true, Mode::Default, 0u);
+            else run_moe(b, w, s.M, true, Mode::Edv, kCfgs[p].cap, kCfgs[p].renorm);
+            CK(cudaEventRecord(e1, b.st));
+            CK(cudaEventSynchronize(e1));
+            float ms = 0.0f;
+            CK(cudaEventElapsedTime(&ms, e0, e1));
+            (p == NCFG ? s.t_full : s.t_cfg[p]).push_back(1000.0f * ms);
+        }
+    }
+}
+
+// Dispatch kernel alone (hot, M = 6): default vs armed EDV cap 36 with and without renormalization.
+void dispatch_timing(const Bufs& b, const MoeDecodeWht* w, const Routing& R, const float* pp, cudaEvent_t e0,
+                     cudaEvent_t e1, std::vector<float>* t) {
+    for (uint32_t it = 0; it < ITERS; it++) {
+        for (uint32_t q = 0; q < 3u; q++) {
+            upload(b, R, 6u, pp, true, b.st);
+            CK(cudaEventRecord(e0, b.st));
+            if (q == 0u) launch_moe_group_dispatch(b.ids, b.gates, b.groups, b.ng, b.state, MAXM, b.st, w, b.x);
+            else launch_moe_group_dispatch(b.ids, b.gates, b.groups, b.ng, b.state, MAXM, b.st, w, b.x, b.pp, 36u,
+                                           q == 1u);
+            CK(cudaEventRecord(e1, b.st));
+            CK(cudaEventSynchronize(e1));
+            float ms = 0.0f;
+            CK(cudaEventElapsedTime(&ms, e0, e1));
+            t[q].push_back(1000.0f * ms);
+        }
+    }
+}
+
+float median(std::vector<float> v) {
+    std::sort(v.begin(), v.end());
+    return v.empty() ? 0.0f : v[v.size() / 2];
+}
+
+// Mean draft-row rel_L2 over rows 1..M-1, unweighted and weighted by path_prob (expected-acceptance weight).
+void rel_means(const Acc& a, uint32_t M, const float* pp, double& mean, double& pp_mean, double& min_cos) {
+    double s = 0.0, sw = 0.0, w = 0.0;
+    min_cos = 1.0;
+    for (uint32_t r = 1; r < M; r++) {
+        const double rel = a.rel[r] / a.n;
+        s += rel;
+        sw += pp[r] * rel;
+        w += pp[r];
+        min_cos = std::min(min_cos, a.cosv[r] / a.n);
+    }
+    mean = s / double(M - 1u);
+    pp_mean = sw / w;
+}
+
+void report_sweep(const std::vector<SweepM>& sw, const float* pp, uint32_t n_layers) {
+    for (const SweepM& s : sw) {
+        const float uf = median(s.t_full);
+        std::printf("\n  [M=%u] full top-16: U = %.1f unique experts, cold-L2 %.1f us/layer (%.2f ms/step x92); "
+                    "row 0 bit-identical in %u/%u runs\n", s.M, s.u_full, uf, uf * 92.0f / 1000.0f,
+                    s.row0_runs - s.row0_bad, s.row0_runs);
+        std::printf("  %-17s %6s %9s %8s %8s %8s %8s %8s %8s   relL2 per draft row r1..r%u\n", "config", "U", "us/layer",
+                    "ms x92", "vs full", "relL2", "pp-wtd", "worst", "min cos", s.M - 1u);
+        for (uint32_t c = 0; c < NCFG; c++) {
+            const Acc& a = s.acc[c];
+            const float u = median(s.t_cfg[c]);
+            double mean = 0.0, pw = 0.0, mc = 0.0;
+            rel_means(a, s.M, pp, mean, pw, mc);
+            std::printf("  %-17s %6.1f %9.1f %8.2f %+7.1f%% %8.4f %8.4f %8.4f %8.5f  ", cfg_label(kCfgs[c]).c_str(),
+                        a.u / a.n, u, u * 92.0f / 1000.0f, 100.0f * (u - uf) / uf, mean, pw, a.worst_rel, mc);
+            for (uint32_t r = 1; r < s.M; r++) std::printf(" %.3f", a.rel[r] / a.n);
+            std::printf("\n");
+        }
+    }
+    std::printf("\n  [flatness] median cold-L2 us/layer by verify width (%u layers x %u iters); slope = MoE cost per extra "
+                "verified row, ms/step over 92 layers (M=6 -> M=%u)\n", n_layers, ITERS, kSweepM[NSWEEP - 1u]);
+    std::printf("  %-17s", "config");
+    for (const SweepM& s : sw) std::printf("   M=%-5u", s.M);
+    std::printf("   slope ms/row\n");
+    const auto row = [&](const char* lab, auto get) {
+        std::printf("  %-17s", lab);
+        for (const SweepM& s : sw) std::printf(" %9.1f", get(s));
+        const float d = get(sw.back()) - get(sw.front());
+        std::printf("   %+11.3f\n", d / float(sw.back().M - sw.front().M) * 92.0f / 1000.0f);
+    };
+    row("full top-16", [](const SweepM& s) { return median(s.t_full); });
+    for (uint32_t c = 0; c < NCFG; c++) {
+        row(cfg_label(kCfgs[c]).c_str(), [c](const SweepM& s) { return median(s.t_cfg[c]); });
+    }
+    std::printf("\n  [renorm] path_prob-weighted draft-row relL2 (renorm -> no-renorm), mean cosine unchanged check\n");
+    for (uint32_t cap : {32u, 36u}) {
+        for (const SweepM& s : sw) {
+            uint32_t ci_r = 0u, ci_n = 0u;
+            for (uint32_t c = 0; c < NCFG; c++) {
+                if (kCfgs[c].cap == cap) (kCfgs[c].renorm ? ci_r : ci_n) = c;
+            }
+            double m_r = 0.0, p_r = 0.0, c_r = 0.0, m_n = 0.0, p_n = 0.0, c_n = 0.0;
+            rel_means(s.acc[ci_r], s.M, pp, m_r, p_r, c_r);
+            rel_means(s.acc[ci_n], s.M, pp, m_n, p_n, c_n);
+            std::printf("  U<=%u M=%2u: relL2 mean %.4f -> %.4f, pp-weighted %.4f -> %.4f, min cos %.5f -> %.5f\n", cap,
+                        s.M, m_r, m_n, p_r, p_n, c_r, c_n);
+        }
+    }
+}
+
 void real_pack_suite(const char* path, const Bufs& b) {
     const int fd = ::open(path, O_RDONLY);
     EXPECT(fd >= 0, "cannot open %s", path);
@@ -665,31 +860,30 @@ void real_pack_suite(const char* path, const Bufs& b) {
     uint8_t* stage = nullptr;
     CK(cudaMallocHost(&stage, blob_b));
 
-    constexpr uint32_t M = 6u, NCTX = 16u, ITERS = 48u;
+    // Contexts are drawn once at the widest M; narrower verifies use their row prefixes (paired comparison).
     const float rho = tune_rho(56u);
     float pp[MAXM];
     chain_pp(pp, 0.75f);
     std::mt19937 rng(20261209u);
-    std::vector<Routing> ctx;
-    double u_full = 0.0;
-    for (uint32_t i = 0; i < NCTX; i++) {
-        ctx.push_back(make_ctx_routing(rng, M, rho));
-        u_full += unique_experts(ctx.back().ids, M);
+    std::vector<Routing> wide;
+    for (uint32_t i = 0; i < NCTX; i++) wide.push_back(make_ctx_routing(rng, kSweepM[NSWEEP - 1u], rho));
+    std::vector<SweepM> sw(NSWEEP);
+    for (uint32_t m = 0; m < NSWEEP; m++) {
+        sw[m].M = kSweepM[m];
+        for (const Routing& R : wide) {
+            sw[m].ctx.push_back(routing_prefix(R, sw[m].M));
+            sw[m].u_full += unique_experts(sw[m].ctx.back().ids, sw[m].M);
+        }
+        sw[m].u_full /= NCTX;
     }
-    u_full /= NCTX;
-    std::printf("  routing: M=%u, sigmoid top-16, row correlation rho=%.2f -> full top-16 U = %.1f unique experts; "
-                "path_prob = 0.75^r\n", M, rho, u_full);
+    std::printf("  routing: sigmoid top-16, row correlation rho=%.2f (full top-16 U = %.1f at M=6), path_prob = "
+                "0.75^r; M = 6, 8, 10, 12 share the same contexts\n", rho, sw[0].u_full);
 
-    const uint32_t caps[] = {24u, 28u, 32u, 36u, 1u};  // 1 = pinned only (row 0 + draft top-1s)
-    constexpr uint32_t NCAP = sizeof(caps) / sizeof(caps[0]);
-    Acc acc[NCAP], acc_nr[NCAP];  // acc_nr: same kept experts, original (not renormalized) gates
-    std::vector<float> t_full, t_cap[NCAP], t_disp_def, t_disp_edv;
+    std::vector<float> t_disp[3];
     cudaEvent_t e0, e1;
     CK(cudaEventCreate(&e0)); CK(cudaEventCreate(&e1));
-    const uint64_t flush_n = FLUSH_BYTES / 16u;
-
     const uint32_t layers[] = {1u, 12u, 23u, 46u, 69u, 92u};
-    uint32_t n_layers = 0u, n_row0 = 0u;
+    uint32_t n_layers = 0u;
     for (uint32_t l : layers) {
         char nm[64];
         std::snprintf(nm, sizeof(nm), "L%02u.moe_k1p5", l);
@@ -705,117 +899,27 @@ void real_pack_suite(const char* path, const Bufs& b) {
         EXPECT(tab.build(blobs, 1u, true, true, b.st), "layer %u build", l);
         const MoeDecodeWht* w = tab.get(0u);
         n_layers++;
-        uint32_t l_row0_bad = 0u;
-        for (uint32_t i = 0; i < NCTX; i++) {
-            const Result full = run_get(b, w, ctx[i], M, pp, true, true, Mode::Default, 0u);
-            for (uint32_t c = 0; c < NCAP; c++) {
-                const Result got = run_get(b, w, ctx[i], M, pp, true, true, Mode::Edv, caps[c]);
-                n_row0++;
-                if (!row_bits_equal(full.out, got.out, 0u)) l_row0_bad++;
-                acc[c].u += unique_experts(got.ids, M);
-                for (uint32_t r = 1; r < M; r++) {
-                    double rel = 0.0, cv = 0.0;
-                    bool fin = false;
-                    row_metrics(full.out, got.out, r, rel, cv, fin);
-                    EXPECT(fin, "layer %u cap %u row %u non-finite", l, caps[c], r);
-                    acc[c].rel[r] += rel;
-                    acc[c].cosv[r] += cv;
-                    acc[c].worst_rel = std::max(acc[c].worst_rel, rel);
-                }
-                acc[c].n++;
-                // Reference variant: identical kept set without renormalization (dropped picks only).
-                std::vector<uint32_t> hid; std::vector<float> hg;
-                edv_host(ctx[i], M, pp, caps[c], hid, hg);
-                Routing nr = ctx[i];
-                for (uint32_t t2 = 0; t2 < NP; t2++) if (hid[t2] == DROP) { nr.ids[t2] = DROP; nr.g[t2] = 0.0f; }
-                const Result gnr = run_get(b, w, nr, M, nullptr, true, true, Mode::Default, 0u);
-                acc_nr[c].u += unique_experts(gnr.ids, M);
-                for (uint32_t r = 1; r < M; r++) {
-                    double rel = 0.0, cv = 0.0;
-                    bool fin = false;
-                    row_metrics(full.out, gnr.out, r, rel, cv, fin);
-                    acc_nr[c].rel[r] += rel;
-                    acc_nr[c].cosv[r] += cv;
-                    acc_nr[c].worst_rel = std::max(acc_nr[c].worst_rel, rel);
-                }
-                acc_nr[c].n++;
-            }
+        uint32_t bad_before = 0u, runs_before = 0u;
+        for (const SweepM& s : sw) { bad_before += s.row0_bad; runs_before += s.row0_runs; }
+        for (SweepM& s : sw) {
+            sweep_quality(b, w, pp, s, l);
+            sweep_timing(b, w, pp, s, e0, e1);
         }
-        EXPECT(l_row0_bad == 0u, "layer %u: row 0 differs from full top-16 in %u runs", l, l_row0_bad);
-        // Cold-L2 timing on this layer: interleaved, path order rotated every iteration.
-        for (uint32_t it = 0; it < ITERS; it++) {
-            const Routing& R = ctx[it % NCTX];
-            for (uint32_t q = 0; q <= NCAP; q++) {
-                const uint32_t p = (q + it) % (NCAP + 1u);  // p == NCAP: full top-16
-                upload(b, R, M, pp, true, b.st);
-                l2_flush_kernel<<<192, 256, 0, b.st>>>(b.flush, flush_n, b.sink);
-                CK(cudaEventRecord(e0, b.st));
-                run_moe(b, w, M, true, p == NCAP ? Mode::Default : Mode::Edv, p == NCAP ? 0u : caps[p]);
-                CK(cudaEventRecord(e1, b.st));
-                CK(cudaEventSynchronize(e1));
-                float ms = 0.0f;
-                CK(cudaEventElapsedTime(&ms, e0, e1));
-                (p == NCAP ? t_full : t_cap[p]).push_back(1000.0f * ms);
-            }
-            // Dispatch kernel alone (hot), default vs armed EDV (cap 32): the filter's own cost.
-            for (uint32_t q = 0; q < 2u; q++) {
-                upload(b, R, M, pp, true, b.st);
-                CK(cudaEventRecord(e0, b.st));
-                if (q == 0u) launch_moe_group_dispatch(b.ids, b.gates, b.groups, b.ng, b.state, MAXM, b.st, w, b.x);
-                else launch_moe_group_dispatch(b.ids, b.gates, b.groups, b.ng, b.state, MAXM, b.st, w, b.x, b.pp, 36u);
-                CK(cudaEventRecord(e1, b.st));
-                CK(cudaEventSynchronize(e1));
-                float ms = 0.0f;
-                CK(cudaEventElapsedTime(&ms, e0, e1));
-                (q == 0u ? t_disp_def : t_disp_edv).push_back(1000.0f * ms);
-            }
-        }
-        std::printf("  layer %2u: WHT factoring %s, row 0 bit-identical in %u/%u runs\n", l,
-                    w ? "on" : "off", NCTX * NCAP - l_row0_bad, NCTX * NCAP);
+        dispatch_timing(b, w, sw[0].ctx[0], pp, e0, e1, t_disp);
+        uint32_t bad = 0u, runs = 0u;
+        for (const SweepM& s : sw) { bad += s.row0_bad; runs += s.row0_runs; }
+        bad -= bad_before;
+        runs -= runs_before;
+        EXPECT(bad == 0u, "layer %u: row 0 differs from full top-16 in %u runs", l, bad);
+        std::printf("  layer %2u: WHT factoring %s, row 0 bit-identical in %u/%u runs\n", l, w ? "on" : "off",
+                    runs - bad, runs);
     }
     EXPECT(n_layers > 0u, "no MoE layers found");
-    if (n_layers == 0u) { CK(cudaFreeHost(stage)); ::close(fd); return; }
-
-    auto med = [](std::vector<float> v) { std::sort(v.begin(), v.end()); return v.empty() ? 0.0f : v[v.size() / 2]; };
-    std::printf("\n  [quality] draft rows vs full top-16 (mean over %u layers x %u contexts; rank-slice outputs)\n",
-                n_layers, NCTX);
-    std::printf("  %-10s %7s", "U_keep", "U");
-    for (uint32_t r = 1; r < M; r++) std::printf("   relL2 r%u", r);
-    std::printf("   worst relL2   min cos\n");
-    for (int variant = 0; variant < 2; variant++) {
-        const Acc* av = variant ? acc_nr : acc;
-        if (variant) std::printf("  reference: same kept experts, gates NOT renormalized (not what the kernel does)\n");
-        for (uint32_t c = 0; c < NCAP; c++) {
-            const double n = av[c].n;
-            double min_cos = 1.0;
-            for (uint32_t r = 1; r < M; r++) min_cos = std::min(min_cos, av[c].cosv[r] / n);
-            char lab[16];
-            if (caps[c] == 1u) std::snprintf(lab, sizeof(lab), "pinned"); else std::snprintf(lab, sizeof(lab), "%u", caps[c]);
-            std::printf("  %-10s %7.1f", lab, av[c].u / n);
-            for (uint32_t r = 1; r < M; r++) std::printf("   %9.4f", av[c].rel[r] / n);
-            std::printf("   %11.4f   %7.5f\n", av[c].worst_rel, min_cos);
-        }
+    if (n_layers > 0u) {
+        report_sweep(sw, pp, n_layers);
+        std::printf("\n  dispatch kernel alone (hot, M=6): default %.2f us, EDV cap 36 renorm %.2f us, no-renorm %.2f us\n",
+                    median(t_disp[0]), median(t_disp[1]), median(t_disp[2]));
     }
-    std::printf("  mean cosine per draft row:\n");
-    for (uint32_t c = 0; c < NCAP; c++) {
-        const double n = acc[c].n;
-        std::printf("  %-10s", caps[c] == 1u ? "pinned" : std::to_string(caps[c]).c_str());
-        for (uint32_t r = 1; r < M; r++) std::printf("  r%u %.5f", r, acc[c].cosv[r] / n);
-        std::printf("\n");
-    }
-    const float uf = med(t_full);
-    std::printf("\n  [cold-L2 latency] dispatch + FC1 + Down + reduce, M=%u, median of %u x %u layers\n", M, ITERS,
-                n_layers);
-    std::printf("  %-14s %10s %14s %12s\n", "config", "us/layer", "ms/step (x92)", "vs full");
-    std::printf("  %-14s %10.1f %14.2f %12s\n", "full top-16", uf, uf * 92.0f / 1000.0f, "-");
-    for (uint32_t c = 0; c < NCAP; c++) {
-        const float u = med(t_cap[c]);
-        char lab[24];
-        if (caps[c] == 1u) std::snprintf(lab, sizeof(lab), "pinned only"); else std::snprintf(lab, sizeof(lab), "U_keep %u", caps[c]);
-        std::printf("  %-14s %10.1f %14.2f %+11.2f%%\n", lab, u, u * 92.0f / 1000.0f, 100.0f * (u - uf) / uf);
-    }
-    std::printf("  dispatch kernel alone (hot): default %.2f us, EDV armed (cap 36) %.2f us\n", med(t_disp_def),
-                med(t_disp_edv));
     CK(cudaEventDestroy(e0)); CK(cudaEventDestroy(e1));
     CK(cudaFreeHost(stage));
     ::close(fd);

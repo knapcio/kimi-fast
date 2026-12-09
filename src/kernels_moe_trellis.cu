@@ -123,7 +123,8 @@ __device__ __forceinline__ void moe_dec_prewht_warp(
 //     largest gate; pinning the argmax keeps kept_sum > 0 whenever the row has any positive gate.
 //     Every other expert of the draft-row union is ranked by EDV(e) = sum_r path_prob[r] * g[r][e] (rows in
 //     ascending order) DESC, expert id ASC, and the first max_u - |pinned| are kept. Draft rows keep each pick
-//     whose expert is kept, written back as moe_edv_renorm_gate(g, kept_sum, orig_sum); dropped picks become id
+//     whose expert is kept, written back as moe_edv_renorm_gate(g, kept_sum, orig_sum) (renorm) or as the sanitized
+//     gate itself (!renorm, KIMI_TURBO_EDV_RENORM=0 builds); dropped picks become id
 //     0xFFFFFFFF (gate 0) in topk_ids / topk_gates, which the Down reducers already skip. Row 0 is never touched,
 //     so its output is bit-identical to full top-16. Integer / fixed-order float only: deterministic and
 //     rank-identical.
@@ -131,9 +132,11 @@ __device__ __forceinline__ void moe_dec_prewht_warp(
 static constexpr uint32_t MOE_EDV_DROPPED = 0xFFFFFFFFu;
 static constexpr uint32_t MOE_EDV_PINNED  = 1u << 16;  // s_info: in row 0 or the pinned slot of some draft row
 static constexpr uint32_t MOE_EDV_KEPT    = 1u << 17;  // s_info: candidate that made the cut
+// Dispatch kernel edv_ctrl flag (above every valid cap): keep the sanitized draft-row gates, no renormalization.
+static constexpr uint32_t MOE_EDV_CTRL_KEEP_GATES = 1u << 31;
 
 __device__ __forceinline__ void moe_edv_filter(
-    uint32_t tid, uint32_t M, const float* __restrict__ path_prob, uint32_t max_u,
+    uint32_t tid, uint32_t M, const float* __restrict__ path_prob, uint32_t max_u, bool renorm,
     uint32_t* __restrict__ topk_ids, float* __restrict__ topk_gates, uint32_t& e, float& g)
 {
     __shared__ uint32_t s_first[KIMI_EXPERTS];  // lowest pick index of each expert (its owner)
@@ -234,7 +237,7 @@ __device__ __forceinline__ void moe_edv_filter(
         topk_gates[tid] = 0.0f;
         return;
     }
-    const float out = moe_edv_renorm_gate(gs, kept_sum, orig_sum);
+    const float out = renorm ? moe_edv_renorm_gate(gs, kept_sum, orig_sum) : gs;
     if (__float_as_uint(out) != __float_as_uint(g)) {
         g = out;
         topk_gates[tid] = out;
@@ -254,7 +257,7 @@ void kimi_moe_group_dispatch_kernel(
     const uint32_t* __restrict__ sign_in_mask,
     float* __restrict__ x_wht,
     const float* __restrict__ edv_path_prob,      // Edv only: [16], [0] == 1.0f arms the filter
-    uint32_t edv_max_u)                           // Edv only: unique-expert cap (> 0)
+    uint32_t edv_ctrl)                            // Edv only: unique-expert cap (> 0) | MOE_EDV_CTRL_KEEP_GATES
 {
     uint32_t tid = threadIdx.x;
     uint32_t M = d_state ? d_state->active_rows : explicit_m;
@@ -291,7 +294,8 @@ void kimi_moe_group_dispatch_kernel(
     if constexpr (Edv) {
         // Armed only for a tree-mode speculative verify (host writes path_prob[0] = 1.0f) with >= 2 rows.
         if (M >= 2u && d_state != nullptr && (d_state->flags & 2u) != 0u && edv_path_prob[0] == 1.0f) {
-            moe_edv_filter(tid, M, edv_path_prob, edv_max_u, const_cast<uint32_t*>(topk_ids),
+            moe_edv_filter(tid, M, edv_path_prob, edv_ctrl & ~MOE_EDV_CTRL_KEEP_GATES,
+                           (edv_ctrl & MOE_EDV_CTRL_KEEP_GATES) == 0u, const_cast<uint32_t*>(topk_ids),
                            const_cast<float*>(topk_gates), e, g);
         }
         if (tid < total_picks && e < KIMI_EXPERTS) {
@@ -379,19 +383,22 @@ void launch_moe_group_dispatch(
     ActiveExpertGroup* groups, uint32_t* d_num_groups,
     const KimiStepState* d_state, uint32_t explicit_m, cudaStream_t stream,
     const MoeDecodeWht* wht, const __nv_bfloat16* x_latent,
-    const float* edv_path_prob, uint32_t edv_max_u)
+    const float* edv_path_prob, uint32_t edv_max_u, bool edv_renorm)
 {
     const bool pre = moe_dec_prewht_on(wht) && x_latent != nullptr;
     // Rows covered by the Pre-WHT CTAs: the launch bound (graphs pass max_m), else all 16.
     const uint32_t m_launch = (explicit_m > 0u && explicit_m < KIMI_MAX_DECODE_M) ? explicit_m : KIMI_MAX_DECODE_M;
     const uint32_t grid     = pre ? 1u + (m_launch * 28u + 7u) / 8u : 1u;
     // Foveated-EDV (--turbo only): needs the device path_prob array, a cap and a launch bound of >= 2 rows.
+    // A cap at or above MOE_EDV_CTRL_KEEP_GATES is clamped below it (no 2^31-expert layer exists).
     const bool edv = edv_path_prob != nullptr && edv_max_u > 0u && d_state != nullptr && m_launch >= 2u;
     if (edv) {
+        const uint32_t ctrl = (edv_max_u < MOE_EDV_CTRL_KEEP_GATES ? edv_max_u : MOE_EDV_CTRL_KEEP_GATES - 1u) |
+                              (edv_renorm ? 0u : MOE_EDV_CTRL_KEEP_GATES);
         kimi_moe_group_dispatch_kernel<true, true><<<grid, 256, 0, stream>>>(
             topk_ids, topk_gates, groups, d_num_groups, d_state, explicit_m,
             pre ? x_latent : nullptr, pre ? wht->sign_in_mask : nullptr, pre ? wht->x_wht : nullptr,
-            edv_path_prob, edv_max_u);
+            edv_path_prob, ctrl);
         return;
     }
     kimi_moe_group_dispatch_kernel<true, false><<<grid, 256, 0, stream>>>(

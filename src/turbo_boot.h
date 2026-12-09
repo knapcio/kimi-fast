@@ -36,6 +36,12 @@ const char* turbo_profile_name(uint32_t profile);
 // See launch_moe_group_dispatch.
 constexpr uint32_t kTurboEdvMinU = 16u + 15u;  // row 0's top-16 + one pinned pick per draft row (M <= 16)
 uint32_t turbo_edv_max_u();
+// Draft-row gate renormalization of the EDV filter (compile time, `-DKIMI_TURBO_EDV_RENORM=0|1`, default 1). With 0
+// the kept draft-row gates keep their router values (no rescale to the original row sum); synthetic rank2.kimi
+// routing measured a lower draft-row MoE rel_L2 that way at the same cosine. Only a --turbo build with the filter on
+// and renormalization off sets its startup digest / NVMe fingerprint bit (sched_ready bit 25), so default and
+// renorm-on builds keep the 446f893 digest.
+bool turbo_edv_renorm();
 
 struct TurboBootState {
     std::vector<HostNumaBuf> arenas;     // one per converted layer (+ lm_head): tiles + scales + relocated tensors

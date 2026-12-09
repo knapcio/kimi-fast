@@ -313,8 +313,9 @@ bool KimiEngine::alloc_activations_and_state(uint32_t max_ctx_tokens) {
 
 
 uint32_t KimiEngine::choose_verify_budget(const DSparkDraftTree& tree, bool has_confidence,
-                                          uint32_t row_cap, bool static_buckets) {
-    spec_boost::SpecHorizonPolicy policy{};
+                                          uint32_t row_cap, bool static_buckets, bool turbo_edv) {
+    spec_boost::SpecHorizonPolicy policy = turbo_edv ? spec_boost::spec_horizon_turbo_edv_policy()
+                                                     : spec_boost::SpecHorizonPolicy{};
     policy.low_conf       = spec_dyn_m4_conf;
     policy.deep_conf      = spec_dyn_m8_conf;
     policy.static_buckets = static_buckets;
@@ -629,10 +630,12 @@ struct EngineInit {
                 return KIMI_FAST_ERR_OOM;
             }
             eng->edv_max_u = edv_max_u;
+            eng->edv_renorm = kimi::turbo_edv_renorm();
             if (cfg->rank == 0u) {
                 std::fprintf(stderr, "[turbo r0] Foveated-EDV MoE ON (lossy draft rows, opt-in): <= %u unique "
-                             "experts/layer in C=1 tree verify (default 36, valid 31..255); row 0 exact; "
-                             "requests that commit a filtered draft row skip the prefix caches\n", edv_max_u);
+                             "experts/layer in C=1 tree verify (default 36, valid 31..255), draft-row gates %s; "
+                             "row 0 exact; EDV-aware C=1 verify horizon; requests that commit a filtered draft row "
+                             "skip the prefix caches\n", edv_max_u, eng->edv_renorm ? "renormalized" : "not renormalized");
             }
         }
         return KIMI_FAST_OK;
@@ -992,6 +995,10 @@ struct EngineInit {
                                   (eng->turbo ? ((kimi::turbo_profile() & 3u) << 22) : 0u) |
                                   // --turbo Foveated-EDV MoE unique-expert cap (0 = off); 0 without --turbo
                                   (eng->turbo ? ((kimi::turbo_edv_max_u() & 0xFFu) << 3) : 0u) |
+                                  // --turbo Foveated-EDV draft-row gates NOT renormalized (KIMI_TURBO_EDV_RENORM=0);
+                                  // 0 without --turbo, with the filter off or with renormalization (the default)
+                                  ((eng->turbo && kimi::turbo_edv_max_u() > 0u && !kimi::turbo_edv_renorm())
+                                       ? (1u << 25) : 0u) |
                                   // startup-only: draft-only W6A8 DSpark layers (no KV / output change)
                                   (kimi::KIMI_DSPARK_DRAFT_W6A8 ? (1u << 24) : 0u) |
                                   pf_wire_cut_bits;
@@ -1140,7 +1147,8 @@ struct EngineInit {
             // cache magic at KIMIV807 so upgrades & 0-ULP toggles preserve on-disk L2 NVMe cache. Retain bit 28 (absorbed sparse MLA),
             // sharded_kv bits 18..28 (SH_TMP_MLA_CAP), and sched_ready bits 12..14 (KDA inter48,
             // MoE pre-WHT FC1 and post-WHT Down) because they can alter arithmetic/state. sched_ready bit 24
-            // (draft-only W6A8 DSpark layers) is masked: the draft format never changes the KV cache.
+            // (draft-only W6A8 DSpark layers) is masked: the draft format never changes the KV cache. Bit 25
+            // (--turbo EDV without draft-row gate renormalization) is kept: it changes committed draft rows.
             // Full unmasked local_d is checked across ranks in KIMIV815.
             kimi::StartupDigest fp_d = local_d;
             fp_d.magic          = kimi::KIMI_V8_NVME_FP_MAGIC;
@@ -1155,7 +1163,7 @@ struct EngineInit {
             fp_d.spec_dyn_m     &= 1u;
             fp_d.sharded_kv     &= (1u | (0x7FFu << 18u));
             fp_d.sched_ready    &= (1u | (0xFFu << 3u) | (1u << 12u) | (1u << 13u) | (1u << 14u) | (1u << 15u) |
-                                    (3u << 22u));
+                                    (3u << 22u) | (1u << 25u));
             if (eng->opt_kda_slots == 0u &&
                 eng->num_layers >= 64u && eng->sched != nullptr) {
                 fp_d.kda_slab_slots = std::max<uint32_t>(eng->max_concurrency + 6u, 22u);
@@ -1827,7 +1835,8 @@ static KimiFastStatus c1_try_sam_bypass(kimi::KimiEngine* eng, const KimiStepSta
             // Exact-match trees carry the suffix match confidence in step_conf.
             const bool static_buckets = !(eng->graphs_captured && !eng->ctx_pools.empty() &&
                                           host_state->kv_len >= KIMI_IDX_KEEP);
-            const auto budget = eng->choose_verify_budget(draft_tree, true, sam_cap, static_buckets);
+            const auto budget = eng->choose_verify_budget(draft_tree, true, sam_cap, static_buckets,
+                                                          eng->edv_max_u > 0u);
             if (trim_draft_tree(draft_tree, budget)) {
                 if (spec_boost_sync_step_state(&draft_tree, greedy_flag, &eff_state) != KIMI_FAST_OK) {
                     sam_bypassed = 0u;
@@ -1909,7 +1918,8 @@ static KimiFastStatus c1_refine_draft_tree(kimi::KimiEngine* eng, const uint32_t
                                            SamFuseStats& sam_stats, bool& out_changed) {
     const uint32_t orig_nodes = draft_tree.num_nodes;
     const bool confidence_head = eng->dspark.conf_w && eng->dspark.conf_b;
-    const auto eff_budget = eng->choose_verify_budget(draft_tree, confidence_head, spec_cap, static_buckets);
+    const auto eff_budget = eng->choose_verify_budget(draft_tree, confidence_head, spec_cap, static_buckets,
+                                                      eng->edv_max_u > 0u);
     const bool dyn_trimmed = trim_draft_tree(draft_tree, eff_budget);
     uint32_t recycled = 0u;
     if (eng->has_prev_draft_tree && draft_tree.num_nodes < eff_budget) {

@@ -2815,7 +2815,7 @@ struct C1ShardedPass {
 
                 const MoeDecodeWht* moe_wht = e.moe_dec_wht.get(l);
                 launch_moe_group_dispatch(e.topk_ids, e.topk_gates, e.moe_groups, e.d_num_groups, e.d_state, M, st,
-                                          moe_wht, e.down_lat, e.d_edv_path_prob, e.edv_max_u);
+                                          moe_wht, e.down_lat, e.d_edv_path_prob, e.edv_max_u, e.edv_renorm);
                 if (L.moe_tp6_buf.ptr) {
                     launch_moe_tp6_k1p5_fc1_fused(e.down_lat, static_cast<const uint8_t*>(L.moe_tp6_buf.ptr),
                                                   e.moe_groups, e.d_num_groups, max_groups, e.down_btab, st, moe_wht);
