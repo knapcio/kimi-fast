@@ -334,10 +334,10 @@ struct SamGraceCtx {
     uint64_t total_sam_proposed = 0ull;
     uint64_t total_sam_accepted = 0ull;
 
-    explicit SamGraceCtx(const SamGraceConfig& c)
+    SamGraceCtx(const SamGraceConfig& c, uint32_t corpus_tokens)
         : cfg(c),
           session(c.max_tokens),
-          corpus(c.max_tokens),
+          corpus(corpus_tokens),
           skeleton(std::min<uint32_t>(c.max_tokens, 8192u)) {}
 };
 
@@ -529,7 +529,7 @@ SamGraceConfig sam_grace_default_config(void) {
     return c;
 }
 
-KimiFastStatus sam_grace_init(const SamGraceConfig* cfg, SamGraceCtx** out_ctx) {
+static KimiFastStatus sam_grace_create(const SamGraceConfig* cfg, bool session_only, SamGraceCtx** out_ctx) {
     if (!out_ctx) return KIMI_FAST_ERR_INVALID_ARG;
     *out_ctx = nullptr;
     SamGraceConfig c = cfg ? *cfg : sam_grace_default_config();
@@ -541,10 +541,20 @@ KimiFastStatus sam_grace_init(const SamGraceConfig* cfg, SamGraceCtx** out_ctx) 
     if (c.sam_prior_scale <= 0.0f || c.sam_prior_scale > 0.99f) {
         c.sam_prior_scale = 0.92f;
     }
-    auto* ctx = new (std::nothrow) SamGraceCtx(c);
+    // The corpus SAM of a session-only context is never filled: keep it at the minimum size.
+    auto* ctx = new (std::nothrow) SamGraceCtx(c, session_only ? 0u : c.max_tokens);
     if (!ctx) return KIMI_FAST_ERR_OOM;
+    ctx->session_only = session_only;
     *out_ctx = ctx;
     return KIMI_FAST_OK;
+}
+
+KimiFastStatus sam_grace_init(const SamGraceConfig* cfg, SamGraceCtx** out_ctx) {
+    return sam_grace_create(cfg, false, out_ctx);
+}
+
+KimiFastStatus sam_grace_init_session(const SamGraceConfig* cfg, SamGraceCtx** out_ctx) {
+    return sam_grace_create(cfg, true, out_ctx);
 }
 
 void sam_grace_reset_session(SamGraceCtx* ctx) {

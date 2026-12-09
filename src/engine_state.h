@@ -15,6 +15,7 @@
 #include "../spec_boost_v7/c1_draft_prime.hpp"
 #include "../spec_boost_v7/copy_index.hpp"
 #include "../spec_boost_v7/seq_irls.hpp"
+#include "../spec_boost_v7/seq_sam.hpp"
 #include "../spec_boost_v7/session_history.hpp"
 #include "../kernels_v5/kda_mla_v5.cuh"
 #include "../kernels_v5/moe_prefill_full.cuh"
@@ -118,6 +119,23 @@ static_assert(std::is_integral<std::remove_cv_t<decltype(kRawSamCommittedHistory
                   (kRawSamCommittedHistory == 0 || kRawSamCommittedHistory == 1),
               "KIMI_SAM_COMMITTED_HISTORY must be the integer constant 0 or 1");
 static constexpr bool kSamCommittedHistory = kRawSamCommittedHistory != 0;
+
+// Per-sequence SAM copy drafting (compile time, `-DKIMI_BATCH_SAM_DRAFT=0|1`, default 1; spec_boost_v7/seq_sam.hpp).
+// 1: every scheduler sequence owns a SAM / skeleton-SAM index of its committed tokens. Batched steps (C=2..16) fuse
+// its continuation into the sequence's DSpark tree with the C=1 scoring at the rows the step allotted it, and the
+// C=1 path reads and feeds the same index, so a return to C=1 no longer rebuilds the session from the whole history.
+// 0: batched steps draft DSpark rows only and the C=1 path keeps one engine session, rebuilt at every switch. Needs
+// the committed-only history (KIMI_SAM_COMMITTED_HISTORY=1); otherwise off. Changes draft trees and therefore
+// verify rows, so StartupDigest opt_flags bit 10 (masked from the NVMe fingerprint).
+#ifndef KIMI_BATCH_SAM_DRAFT
+#define KIMI_BATCH_SAM_DRAFT 1
+#endif
+constexpr auto kRawBatchSamDraft = (KIMI_BATCH_SAM_DRAFT);
+static_assert(std::is_integral<std::remove_cv_t<decltype(kRawBatchSamDraft)>>::value &&
+                  !std::is_same<std::remove_cv_t<decltype(kRawBatchSamDraft)>, bool>::value &&
+                  (kRawBatchSamDraft == 0 || kRawBatchSamDraft == 1),
+              "KIMI_BATCH_SAM_DRAFT must be the integer constant 0 or 1");
+static constexpr bool kBatchSamDraft = kRawBatchSamDraft != 0 && kSamCommittedHistory;
 
 // TP6 DSpark fc row split of the sharded projection + fc_allgather: ranks 0..1 own 1216 rows, ranks 2..5 own 1184.
 inline uint32_t dspark_fc_tp6_offset(uint32_t rank) { return (rank < 2u) ? rank * 1216u : 2432u + (rank - 2u) * 1184u; }
@@ -756,7 +774,7 @@ struct KimiEngine {
             if (m.copy_count) {
                 std::copy_n(m.all_tokens.data() + src, m.copy_count - 1, m.copy_tokens);
             } else {
-                const uint32_t n = sam_grace_wide_copy(sam_ctx, m.all_tokens.data(), m.copy_history_len,
+                const uint32_t n = sam_grace_wide_copy(c1_sam(), m.all_tokens.data(), m.copy_history_len,
                                                       m.copy_tokens, SCHED_MAX_BATCH_ROWS - 1u, c1_mirror_seq_id == sid);
                 if (n) m.copy_count = n + 1u;
             }
@@ -861,6 +879,10 @@ struct KimiEngine {
     bool                  sam_enabled = true;
     bool                  sam_bypass_enabled = true;
     spec_boost::SessionHistory session{kSamCommittedHistory};
+    // kBatchSamDraft: one index per scheduler sequence (batched drafting and the C=1 path); c1_sam_sid is the
+    // sequence whose index the C=1 path reads and feeds, SCHED_INVALID_SEQ for the engine session above.
+    spec_boost::SeqSamTable<SCHED_MAX_SEQS> seq_sams;
+    uint32_t              c1_sam_sid = SCHED_INVALID_SEQ;
     DSparkDraftTree       prev_draft_tree{};
     bool                  has_prev_draft_tree = false;
     // Margin-IRLS estimator the current C=1 draft reads and its verify feeds (null = the DSpark context's own).
@@ -886,6 +908,33 @@ struct KimiEngine {
     uint32_t dspark_tap_layer(uint32_t ti) const { return dspark.tap_layers[ti]; }
     uint32_t dspark_budget_B() const { return dspark_cfg.budget_B; }
     DSparkAcceptanceEstimator* seq_irls(uint32_t sid) { return irls_table.select(kIrlsPerSeq, true, sid); }
+
+    // The SAM index and history the C=1 path reads and feeds.
+    spec_boost::SeqSam* c1_seq_sam() { return seq_sams.get(c1_sam_sid); }
+    SamGraceCtx* c1_sam() {
+        auto* s = c1_seq_sam();
+        return s ? s->sam : sam_ctx;
+    }
+    spec_boost::SessionHistory& c1_history() {
+        auto* s = c1_seq_sam();
+        return s ? s->history : session;
+    }
+    // Scheduler sequence `sid` enters the C=1 path: from now on it reads and feeds the sequence's own index. False
+    // (the engine session stays in use) when the sequence has none.
+    bool bind_seq_sam(uint32_t sid) {
+        c1_sam_sid = seq_sams.get(sid) ? sid : SCHED_INVALID_SEQ;
+        return c1_sam_sid != SCHED_INVALID_SEQ;
+    }
+    // A C=1 prefill that starts at m.prefill_pos > 0 (prefix hit, or entry mid-prefill): the C=1 history must hold
+    // the prompt prefix. The sequence's own index only appends what it lacks; the engine session is re-ingested.
+    void c1_sam_prompt_prefix(const BatchSeqMeta& m) {
+        if (auto* s = c1_seq_sam()) {
+            s->sync(m.prompt_tokens, m.prefill_pos);
+            return;
+        }
+        session.reset(sam_ctx);
+        session.append(sam_ctx, m.prompt_tokens.data(), m.prefill_pos);
+    }
 
     // Event-gated H2D staging (waits before overwriting ANY pinned H2D buffer: state, depths, abs_pos!)
     bool wait_h2d_pinned() {

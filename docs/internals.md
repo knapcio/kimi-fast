@@ -330,6 +330,12 @@ The C batch API supports up to 64 target rows per step.
 
 - At `C=8`, four rows per stream measured `71.03 tok/s`, against `80.54 tok/s` at `B=16`.
 - Each logprob-enabled stream contributes a single target row to a mixed batch.
+- At `C=2..16` each stream's drafted rows also hold its own SAM / skeleton-SAM continuation where it scores higher
+  than the DSpark rows it replaces (the `C=1` fusion, at the rows the waterfill allotted, never more). Every scheduler
+  sequence owns that index (`spec_boost_v7/seq_sam.hpp`, committed tokens only); the `C=1` path uses the same one, so
+  a return to `C=1` appends only the tokens committed since, instead of re-ingesting the whole history.
+  `make EXTRA_CXXFLAGS=-DKIMI_BATCH_SAM_DRAFT=0` restores DSpark-only batched rows and the rebuilt `C=1` session
+  (speed A/B only; the builds differ in StartupDigest `opt_flags` bit 10 and do not boot together).
 - The frontend loads `kimi_fast_batch_step_wide` when available. C callers using it supply a 48-token tail per result
   in addition to the 16 inline tokens.
 
