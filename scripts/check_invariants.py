@@ -23,7 +23,14 @@ Checks:
      Median ms/step and tok/step across 6 prompts within +/-2% threshold of saved
      baseline in tests/golden_20.json.
 
-Prints a clean Markdown PASS/FAIL summary table ready to paste into a GitHub PR.
+Every request must stream a complete, non-empty completion: an in-stream error frame, a stream that
+ends without `data: [DONE]` or without a terminal finish_reason, or an empty completion fails the check
+that issued it (row 0 covers the shared C=1 sweep). An engine that fails every request therefore cannot
+pass by producing identical empty outputs on every arm.
+
+Prints a clean Markdown PASS/FAIL summary table ready to paste into a GitHub PR, followed by a warning
+that names every SKIPPED check and why. `--self-test` runs an offline test of the stream parser and the
+summary against canned streams and a local fake server.
 """
 
 from __future__ import annotations
@@ -44,7 +51,7 @@ import uuid
 from dataclasses import asdict, dataclass
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
 
 
 # ---------------------------------------------------------------------------
@@ -381,6 +388,132 @@ def discover_model(base_url: str, explicit_model: Optional[str], timeout: float 
     return str(models[0]["id"])
 
 
+class StreamError(RuntimeError):
+    """A streamed completion that must not be compared: in-stream error, truncated or empty."""
+
+
+# Raised by one request; the check that issued it reports FAIL with the message instead of aborting the suite.
+REQUEST_ERRORS = (StreamError, OSError, ValueError, RuntimeError)
+
+
+@dataclass
+class ParsedStream:
+    reasoning: str
+    content: str
+    tool_calls_json: str
+    finish_reason: str
+    usage: Dict[str, Any]
+    t_first_tok: Optional[float]
+    t_last_tok: Optional[float]
+
+
+def parse_sse_stream(lines: Iterable[Any], prompt_id: str) -> ParsedStream:
+    """Parse an OpenAI chat-completions SSE stream (bytes or str lines).
+
+    Raises StreamError on an in-stream error frame, a malformed frame, a stream that ends without
+    `data: [DONE]`, a missing terminal `finish_reason`, or a completion with no text and no tool calls:
+    an engine that fails every request must not produce matching (empty) hashes on every arm.
+    """
+    reasoning_parts: List[str] = []
+    content_parts: List[str] = []
+    tool_calls_by_idx: Dict[int, Dict[str, Any]] = {}
+    finish_reason = ""
+    usage: Dict[str, Any] = {}
+    saw_done = False
+    t_first_tok: Optional[float] = None
+    t_last_tok: Optional[float] = None
+
+    for raw_line in lines:
+        if isinstance(raw_line, bytes):
+            raw_line = raw_line.decode("utf-8", errors="replace")
+        line = raw_line.strip()
+        if not line or not line.startswith("data:"):
+            continue
+        data_str = line[5:].strip()
+        if data_str == "[DONE]":
+            saw_done = True
+            break
+        try:
+            chunk = json.loads(data_str)
+        except ValueError as exc:
+            raise StreamError(f"STREAM_BAD_FRAME `{prompt_id}`: {exc}: {data_str[:200]}") from None
+        if not isinstance(chunk, dict):
+            raise StreamError(f"STREAM_BAD_FRAME `{prompt_id}`: not a JSON object: {data_str[:200]}")
+        if "error" in chunk:
+            err = chunk["error"]
+            msg = err.get("message", err) if isinstance(err, dict) else err
+            raise StreamError(f"STREAM_ERROR_FRAME `{prompt_id}`: server reported an error mid-stream: {msg}")
+        if isinstance(chunk.get("usage"), dict):
+            usage = chunk["usage"]
+        choices = chunk.get("choices") or []
+        if not choices:
+            continue
+        ch0 = choices[0]
+        if ch0.get("finish_reason"):
+            finish_reason = str(ch0["finish_reason"])
+        delta = ch0.get("delta") or {}
+        emitted_any = False
+
+        rc = delta.get("reasoning_content")
+        if isinstance(rc, str) and rc:
+            reasoning_parts.append(rc)
+            emitted_any = True
+
+        ct = delta.get("content")
+        if isinstance(ct, str) and ct:
+            content_parts.append(ct)
+            emitted_any = True
+
+        tcs = delta.get("tool_calls")
+        if isinstance(tcs, list) and tcs:
+            emitted_any = True
+            for tc in tcs:
+                idx = int(tc.get("index", 0))
+                acc = tool_calls_by_idx.setdefault(
+                    idx,
+                    {"type": tc.get("type", "function"), "function": {"name": "", "arguments": ""}},
+                )
+                fn = tc.get("function") or {}
+                if fn.get("name"):
+                    acc["function"]["name"] += str(fn["name"])
+                if fn.get("arguments"):
+                    acc["function"]["arguments"] += str(fn["arguments"])
+
+        if emitted_any:
+            now = time.monotonic()
+            if t_first_tok is None:
+                t_first_tok = now
+            t_last_tok = now
+
+    reasoning = "".join(reasoning_parts)
+    content = "".join(content_parts)
+    tool_calls_list = [tool_calls_by_idx[k] for k in sorted(tool_calls_by_idx)]
+    tool_calls_json = (
+        json.dumps(tool_calls_list, sort_keys=True, separators=(",", ":"))
+        if tool_calls_list
+        else ""
+    )
+
+    if not saw_done:
+        raise StreamError(f"STREAM_TRUNCATED `{prompt_id}`: stream ended without `data: [DONE]`")
+    if not finish_reason:
+        raise StreamError(f"STREAM_NO_FINISH_REASON `{prompt_id}`: no choice carried a terminal finish_reason")
+    if not (reasoning or content or tool_calls_json):
+        raise StreamError(
+            f"STREAM_EMPTY `{prompt_id}`: empty completion (finish_reason={finish_reason}, "
+            f"completion_tokens={usage.get('completion_tokens')})"
+        )
+    return ParsedStream(
+        reasoning=reasoning,
+        content=content,
+        tool_calls_json=tool_calls_json,
+        finish_reason=finish_reason,
+        usage=usage,
+        t_first_tok=t_first_tok,
+        t_last_tok=t_last_tok,
+    )
+
+
 def run_chat_stream(
     base_url: str,
     model: str,
@@ -413,84 +546,25 @@ def run_chat_stream(
         method="POST",
     )
 
-    reasoning_parts: List[str] = []
-    content_parts: List[str] = []
-    tool_calls_by_idx: Dict[int, Dict[str, Any]] = {}
-    finish_reason = ""
-    usage: Dict[str, Any] = {}
-
     t_start = time.monotonic()
-    t_first_tok: Optional[float] = None
-    t_last_tok: Optional[float] = None
-
     with urllib.request.urlopen(req, timeout=timeout) as resp:
         if resp.status != 200:
             err_body = resp.read().decode("utf-8", errors="replace")
             raise RuntimeError(f"HTTP {resp.status} on {prompt_id}: {err_body[:400]}")
-
-        for raw_line in resp:
-            line = raw_line.decode("utf-8", errors="replace").strip()
-            if not line or not line.startswith("data:"):
-                continue
-            data_str = line[5:].strip()
-            if data_str == "[DONE]":
-                break
-            chunk = json.loads(data_str)
-            if isinstance(chunk.get("usage"), dict):
-                usage = chunk["usage"]
-            choices = chunk.get("choices") or []
-            if not choices:
-                continue
-            ch0 = choices[0]
-            if ch0.get("finish_reason"):
-                finish_reason = str(ch0["finish_reason"])
-            delta = ch0.get("delta") or {}
-            emitted_any = False
-
-            rc = delta.get("reasoning_content")
-            if isinstance(rc, str) and rc:
-                reasoning_parts.append(rc)
-                emitted_any = True
-
-            ct = delta.get("content")
-            if isinstance(ct, str) and ct:
-                content_parts.append(ct)
-                emitted_any = True
-
-            tcs = delta.get("tool_calls")
-            if isinstance(tcs, list) and tcs:
-                emitted_any = True
-                for tc in tcs:
-                    idx = int(tc.get("index", 0))
-                    acc = tool_calls_by_idx.setdefault(
-                        idx,
-                        {"type": tc.get("type", "function"), "function": {"name": "", "arguments": ""}},
-                    )
-                    fn = tc.get("function") or {}
-                    if fn.get("name"):
-                        acc["function"]["name"] += str(fn["name"])
-                    if fn.get("arguments"):
-                        acc["function"]["arguments"] += str(fn["arguments"])
-
-            if emitted_any:
-                now = time.monotonic()
-                if t_first_tok is None:
-                    t_first_tok = now
-                t_last_tok = now
+        parsed = parse_sse_stream(resp, prompt_id)
 
     t_end = time.monotonic()
+    t_first_tok = parsed.t_first_tok
+    t_last_tok = parsed.t_last_tok
     total_s = t_end - t_start
     ttft_s = (t_first_tok - t_start) if t_first_tok is not None else total_s
     decode_s = (t_last_tok - t_first_tok) if (t_first_tok is not None and t_last_tok is not None) else 0.0
 
-    reasoning = "".join(reasoning_parts)
-    content = "".join(content_parts)
-    tool_calls_list = [tool_calls_by_idx[k] for k in sorted(tool_calls_by_idx)]
-    tool_calls_json = (
-        json.dumps(tool_calls_list, sort_keys=True, separators=(",", ":"))
-        if tool_calls_list
-        else ""
-    )
+    reasoning = parsed.reasoning
+    content = parsed.content
+    tool_calls_json = parsed.tool_calls_json
+    finish_reason = parsed.finish_reason
+    usage = parsed.usage
 
     prompt_tokens = int(usage.get("prompt_tokens") or 0)
     completion_tokens = int(usage.get("completion_tokens") or 0)
@@ -585,6 +659,17 @@ def compare_pair(
 # Suite runners
 # ---------------------------------------------------------------------------
 
+def try_chat_stream(*args: Any, **kwargs: Any) -> Tuple[Optional[CompletionResult], str]:
+    """run_chat_stream that returns (None, message) instead of raising for a failed request."""
+    prompt_id = kwargs.get("prompt_id", args[2] if len(args) > 2 else "unknown")
+    try:
+        return run_chat_stream(*args, **kwargs), ""
+    except StreamError as exc:
+        return None, str(exc)
+    except REQUEST_ERRORS as exc:
+        return None, f"REQUEST_FAILED `{prompt_id}`: {type(exc).__name__}: {exc}"
+
+
 def run_suite_sequential(
     base_url: str,
     model: str,
@@ -592,10 +677,12 @@ def run_suite_sequential(
     max_tokens: int,
     seed: int,
     timeout: float,
-) -> Dict[str, CompletionResult]:
+) -> Tuple[Dict[str, CompletionResult], Dict[str, str]]:
+    """Returns (results, errors), both keyed by prompt id; a prompt is in exactly one of them."""
     out: Dict[str, CompletionResult] = {}
+    errors: Dict[str, str] = {}
     for p in prompts:
-        res = run_chat_stream(
+        res, err = try_chat_stream(
             base_url=base_url,
             model=model,
             prompt_id=p["id"],
@@ -605,8 +692,11 @@ def run_suite_sequential(
             enable_thinking=p.get("enable_thinking"),
             timeout=timeout,
         )
-        out[p["id"]] = res
-    return out
+        if res is None:
+            errors[p["id"]] = err
+        else:
+            out[p["id"]] = res
+    return out, errors
 
 
 def run_suite_concurrent(
@@ -617,12 +707,14 @@ def run_suite_concurrent(
     seed: int,
     timeout: float,
     workers: int = 4,
-) -> Dict[str, CompletionResult]:
+) -> Tuple[Dict[str, CompletionResult], Dict[str, str]]:
+    """Returns (results, errors), both keyed by prompt id; a prompt is in exactly one of them."""
     out: Dict[str, CompletionResult] = {}
+    errors: Dict[str, str] = {}
     with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
         futs = {
             pool.submit(
-                run_chat_stream,
+                try_chat_stream,
                 base_url,
                 model,
                 p["id"],
@@ -635,9 +727,43 @@ def run_suite_concurrent(
             for p in prompts
         }
         for fut in concurrent.futures.as_completed(futs):
-            res = fut.result()
-            out[res.prompt_id] = res
-    return out
+            pid = futs[fut]
+            res, err = fut.result()
+            if res is None:
+                errors[pid] = err
+            else:
+                out[pid] = res
+    return out, errors
+
+
+def compare_arms(
+    pids: Sequence[str],
+    label_a: str,
+    results_a: Dict[str, Any],
+    label_b: str,
+    results_b: Dict[str, Any],
+) -> Tuple[int, List[str]]:
+    """Compares results_a[pid] with results_b[pid] (CompletionResult or golden record dict).
+
+    Returns (identical count, error strings). A prompt missing on either side (its request failed) is never
+    counted as identical.
+    """
+    identical = 0
+    errs: List[str] = []
+    for pid in pids:
+        ra, rb = results_a.get(pid), results_b.get(pid)
+        if ra is None or rb is None:
+            missing = label_a if ra is None else label_b
+            errs.append(f"NOT_COMPARED `{pid}`: no {missing} result (its request failed or it is not recorded)")
+            continue
+        da = ra if isinstance(ra, dict) else asdict(ra)
+        db = rb if isinstance(rb, dict) else asdict(rb)
+        err = compare_pair(label_a, da, label_b, db)
+        if err:
+            errs.append(err)
+        else:
+            identical += 1
+    return identical, errs
 
 
 def serialize_golden_record(r: CompletionResult) -> Dict[str, Any]:
@@ -662,8 +788,201 @@ def _print_markdown_summary(rows: List[Tuple[str, str, str]], elapsed_s: float) 
     for name, status, details in rows:
         lines.append(f"| {name} | **{status}** | {details} |")
     lines.append("")
+    skipped = [(name, details) for name, status, details in rows if status == "SKIP"]
+    failed = [name for name, status, _ in rows if status == "FAIL"]
+    if skipped:
+        lines.append(
+            f"> **WARNING: {len(skipped)} of {len(rows)} checks were SKIPPED and verified nothing. "
+            "The result below does not cover them:**"
+        )
+        for name, details in skipped:
+            lines.append(f"> - **{name}**: {details}")
+        lines.append("")
+    if failed:
+        verdict = f"FAIL ({len(failed)} failed: {', '.join(failed)})"
+    elif skipped:
+        verdict = f"PASS with {len(skipped)} SKIPPED (see the warning above)"
+    else:
+        verdict = "PASS (all checks ran)"
+    lines.append(f"**Result: {verdict}**")
+    lines.append("")
     lines.append(f"_Total wall time: `{elapsed_s:.1f}s`_")
     return "\n".join(lines)
+
+
+# ---------------------------------------------------------------------------
+# Offline self-test (--self-test): canned SSE streams and a local fake server
+# ---------------------------------------------------------------------------
+
+def _sse(*frames: Any) -> List[bytes]:
+    out = []
+    for f in frames:
+        data = f if isinstance(f, str) else json.dumps(f)
+        out.append(f"data: {data}\n".encode("utf-8"))
+        out.append(b"\n")
+    return out
+
+
+def _delta(**kw: Any) -> Dict[str, Any]:
+    return {"object": "chat.completion.chunk", "choices": [{"index": 0, "delta": kw, "finish_reason": None}]}
+
+
+def _finish(reason: str = "stop") -> Dict[str, Any]:
+    return {"object": "chat.completion.chunk", "choices": [{"index": 0, "delta": {}, "finish_reason": reason}]}
+
+
+def _usage(completion_tokens: int, cached: int = 0) -> Dict[str, Any]:
+    return {
+        "object": "chat.completion.chunk",
+        "choices": [],
+        "usage": {
+            "prompt_tokens": 10,
+            "completion_tokens": completion_tokens,
+            "prompt_tokens_details": {"cached_tokens": cached},
+            "step_stats": {"steps": max(completion_tokens - 1, 1), "draft_tokens": 0, "accepted_tokens": 0},
+        },
+    }
+
+
+def _run_fake_suite(mode: str, extra_args: Sequence[str]) -> Tuple[int, str]:
+    """Runs main() against a local stdlib HTTP server. mode: "ok" (deterministic answers) or "error" (every
+    completion ends in an in-stream error frame). Returns (exit code, Markdown summary)."""
+    import contextlib
+    import http.server
+    import io
+    import tempfile
+    import threading
+
+    seen: set = set()
+    seen_lock = threading.Lock()
+
+    class Handler(http.server.BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.0"
+
+        def log_message(self, *a: Any) -> None:
+            pass
+
+        def _send(self, code: int, ctype: str, body: bytes) -> None:
+            self.send_response(code)
+            self.send_header("Content-Type", ctype)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def do_GET(self) -> None:
+            if self.path == "/health":
+                self._send(200, "text/plain", b"ok")
+            elif self.path == "/v1/models":
+                self._send(200, "application/json", json.dumps({"data": [{"id": "fake"}]}).encode())
+            else:
+                self._send(404, "text/plain", b"")
+
+        def do_POST(self) -> None:
+            req = json.loads(self.rfile.read(int(self.headers.get("Content-Length") or 0)))
+            key = json.dumps(req["messages"], sort_keys=True)
+            if mode == "error":
+                frames = _sse({"error": {"message": "engine step failed", "type": "server_error"}}, "[DONE]")
+            else:
+                with seen_lock:
+                    cached = 8 if key in seen else 0
+                    seen.add(key)
+                text = "answer-" + hashlib.sha256(key.encode()).hexdigest()[:8]
+                frames = _sse(_delta(content=text[:4]), _delta(content=text[4:]), _finish("stop"),
+                              _usage(2, cached), "[DONE]")
+            self._send(200, "text/event-stream", b"".join(frames))
+
+    srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    th = threading.Thread(target=srv.serve_forever, daemon=True)
+    th.start()
+    try:
+        with tempfile.TemporaryDirectory() as td:
+            md_path = os.path.join(td, "summary.md")
+            argv = ["--url", f"http://127.0.0.1:{srv.server_address[1]}", "--golden", os.path.join(td, "missing.json"),
+                    "--out-md", md_path, "--timeout", "10", *extra_args]
+            sink = io.StringIO()
+            with contextlib.redirect_stdout(sink), contextlib.redirect_stderr(sink):
+                rc = main(argv)
+            md = Path(md_path).read_text(encoding="utf-8") if os.path.exists(md_path) else ""
+            return rc, md + "\n" + sink.getvalue()
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+
+def run_self_test() -> int:
+    failures: List[str] = []
+
+    def expect(name: str, cond: bool, info: str = "") -> None:
+        print(f"[{'PASS' if cond else 'FAIL'}] {name}" + (f": {info}" if info and not cond else ""))
+        if not cond:
+            failures.append(name)
+
+    def parse_err(lines: Iterable[Any]) -> str:
+        try:
+            parse_sse_stream(lines, "t")
+        except StreamError as exc:
+            return str(exc)
+        return ""
+
+    usage = _usage(3)
+    ok = parse_sse_stream(_sse(_delta(reasoning_content="think "), _delta(content="Hel"), _delta(content="lo"),
+                               _finish("length"), usage, "[DONE]"), "t")
+    expect("normal stream parses", ok.content == "Hello" and ok.reasoning == "think " and ok.finish_reason == "length"
+           and ok.usage.get("completion_tokens") == 3, repr(ok))
+    as_str = [ln.decode() for ln in _sse(_delta(content="x"), _finish(), "[DONE]")]
+    expect("str lines accepted", parse_sse_stream(as_str, "t").content == "x")
+    tool = parse_sse_stream(_sse(_delta(tool_calls=[{"index": 0, "type": "function",
+                                                     "function": {"name": "f", "arguments": "{}"}}]),
+                                 _finish("tool_calls"), "[DONE]"), "t")
+    expect("tool-call-only stream is not empty", bool(tool.tool_calls_json) and tool.content == "")
+    expect("error frame fails", parse_err(_sse(_delta(content="partial"),
+                                               {"error": {"message": "boom", "type": "server_error"}},
+                                               "[DONE]")).startswith("STREAM_ERROR_FRAME"))
+    expect("error frame without choices fails", "boom" in parse_err(_sse({"error": {"message": "boom"}}, "[DONE]")))
+    expect("empty completion fails", parse_err(_sse(_finish("stop"), usage, "[DONE]")).startswith("STREAM_EMPTY"))
+    expect("missing finish_reason fails",
+           parse_err(_sse(_delta(content="abc"), usage, "[DONE]")).startswith("STREAM_NO_FINISH_REASON"))
+    expect("missing [DONE] fails", parse_err(_sse(_delta(content="abc"), _finish())).startswith("STREAM_TRUNCATED"))
+    expect("malformed frame fails", parse_err(_sse("{not json", "[DONE]")).startswith("STREAM_BAD_FRAME"))
+
+    res = CompletionResult(prompt_id="a", content="x", reasoning_content="", tool_calls_json="",
+                           sha256=_canonical_sha256("", "x", ""), finish_reason="stop", prompt_tokens=1,
+                           completion_tokens=1, cached_tokens=0, steps=1, draft_tokens=0, accepted_tokens=0,
+                           ttft_s=0.0, decode_s=0.0, total_s=0.0, ms_per_step=None, tok_per_step=None)
+    same, errs = compare_arms(["a", "b"], "A", {"a": res, "b": res}, "B", {"a": res})
+    expect("compare_arms: a failed request is never identical", same == 1 and len(errs) == 1
+           and errs[0].startswith("NOT_COMPARED"), repr(errs))
+
+    md = _print_markdown_summary([("1. x", "PASS", "fine"), ("5. y", "SKIP", "no golden")], 1.0)
+    expect("summary names SKIPPED checks", "1 of 2 checks were SKIPPED" in md and "**5. y**: no golden" in md
+           and "PASS with 1 SKIPPED" in md, md)
+
+    import contextlib
+    import io
+
+    with contextlib.redirect_stderr(io.StringIO()):
+        rc = main(["--require-golden", "--golden", os.path.join("/nonexistent", uuid.uuid4().hex, "golden.json"),
+                   "--url", "http://127.0.0.1:9"])
+    expect("--require-golden with a missing file exits non-zero", rc != 0, f"rc={rc}")
+
+    rc, out = _run_fake_suite("error", [])
+    expect("engine failing every request in-stream: suite FAILS", rc == 1, f"rc={rc}\n{out}")
+    for row in ("0. C=1 sweep", "2. Invariant: C=1 vs C=4", "3. Invariant: Prefix Cache", "4. Invariant: Repeatability",
+                "6. Quick Speed Guard"):
+        expect(f"  row '{row}' is FAIL", any(ln.startswith(f"| {row}") and "**FAIL**" in ln for ln in out.splitlines()))
+    expect("  STREAM_ERROR_FRAME reported", "STREAM_ERROR_FRAME" in out)
+
+    rc, out = _run_fake_suite("ok", ["--skip-speed"])
+    expect("healthy fake engine: suite passes", rc == 0, f"rc={rc}\n{out}")
+    expect("  missing golden is reported as SKIPPED", "**5. Golden Baseline (20 prompts)**: golden file" in out
+           and "PASS with 3 SKIPPED" in out, out)
+
+    print("")
+    if failures:
+        print(f"[FAIL] check_invariants self-test: {len(failures)} failure(s): {', '.join(failures)}")
+        return 1
+    print("[PASS] check_invariants self-test")
+    return 0
 
 
 # ---------------------------------------------------------------------------
@@ -692,10 +1011,24 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     ap.add_argument("--skip-speed", action="store_true", help="Skip Check 6 (Quick Speed Guard)")
     ap.add_argument("--timeout", type=float, default=300.0, help="Per-request HTTP timeout in seconds (default: 300)")
     ap.add_argument("--out-md", default=None, help="Optional file path to write the Markdown summary table")
+    ap.add_argument("--self-test", action="store_true", help="Run the offline SSE parser / summary self-test and exit (no server)")
     args = ap.parse_args(argv)
+
+    if args.self_test:
+        return run_self_test()
+
+    golden_path = Path(args.golden)
+    if args.require_golden and not args.record and not golden_path.is_file():
+        print(
+            f"[ERROR] --require-golden: golden baseline `{args.golden}` not found. Record it with `--record` "
+            "after the Tier-3 gate passes, or drop --require-golden to run without it (checks 5 and 6 are then SKIPPED).",
+            file=sys.stderr,
+        )
+        return 1
 
     t_suite_start = time.monotonic()
     prompt_by_id = {p["id"]: p for p in PROMPTS_20}
+    all_pids = [p["id"] for p in PROMPTS_20]
     summary_rows: List[Tuple[str, str, str]] = []
     detailed_errors: List[str] = []
     any_fail = False
@@ -712,27 +1045,32 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     # Primary C=1 sweep across all 20 deterministic prompts
     # ------------------------------------------------------------------
     print("[STEP] Running 20 deterministic prompts sequentially (C=1, Draft ON)...")
-    c1_results = run_suite_sequential(
+    c1_results, c1_errors = run_suite_sequential(
         args.url, model, PROMPTS_20, args.max_tokens, args.seed, args.timeout
     )
+    sweep_name = "0. C=1 sweep (20 prompts, Draft ON)"
+    if c1_errors:
+        any_fail = True
+        detailed_errors.extend(c1_errors[pid] for pid in all_pids if pid in c1_errors)
+        sweep_row = (sweep_name, "FAIL", f"{len(c1_errors)}/{len(PROMPTS_20)} requests failed (error frame, truncated or empty)")
+    else:
+        sweep_row = (sweep_name, "PASS", f"{len(PROMPTS_20)}/{len(PROMPTS_20)} complete, non-empty streams")
 
     # ------------------------------------------------------------------
     # Check 2: Invariant 2 — C=1 vs C=4
     # ------------------------------------------------------------------
     print(f"[STEP] Invariant 2: Running C=4 concurrent batch ({len(C4_PROMPT_IDS)} prompts)...")
     c4_prompts = [prompt_by_id[pid] for pid in C4_PROMPT_IDS]
-    c4_results = run_suite_concurrent(
+    c4_results, c4_errors = run_suite_concurrent(
         args.url, model, c4_prompts, args.max_tokens, args.seed, args.timeout, workers=4
     )
-    c4_diffs: List[str] = []
-    for pid in C4_PROMPT_IDS:
-        err = compare_pair("C=1", asdict(c1_results[pid]), "C=4", asdict(c4_results[pid]))
-        if err:
-            c4_diffs.append(err)
+    c4_same, c4_diffs = compare_arms(C4_PROMPT_IDS, "C=1", c1_results, "C=4", c4_results)
+    c4_diffs = [c4_errors[pid] for pid in C4_PROMPT_IDS if pid in c4_errors] + c4_diffs
     if c4_diffs:
         any_fail = True
         detailed_errors.extend(c4_diffs)
-        summary_rows.append(("2. Invariant: C=1 vs C=4", "FAIL", f"{len(C4_PROMPT_IDS) - len(c4_diffs)}/{len(C4_PROMPT_IDS)} identical"))
+        c4_note = f", {len(c4_errors)} C=4 request(s) failed" if c4_errors else ""
+        summary_rows.append(("2. Invariant: C=1 vs C=4", "FAIL", f"{c4_same}/{len(C4_PROMPT_IDS)} identical{c4_note}"))
     else:
         summary_rows.append(("2. Invariant: C=1 vs C=4", "PASS", f"{len(C4_PROMPT_IDS)}/{len(C4_PROMPT_IDS)} identical (100% SHA256 match)"))
 
@@ -750,14 +1088,18 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             tag = f"{ctx_tok // 1024}K"
             long_prompt = _build_long_context_prompt(ctx_tok, f"{run_nonce}-{tag}")
             msgs = [{"role": "user", "content": long_prompt}]
-            cold = run_chat_stream(
+            cold, cold_err = try_chat_stream(
                 args.url, model, f"pfx_{tag}_cold", msgs, max_tokens=args.max_tokens,
                 seed=args.seed, enable_thinking=False, timeout=max(args.timeout, 300.0)
             )
-            warm = run_chat_stream(
+            warm, warm_err = try_chat_stream(
                 args.url, model, f"pfx_{tag}_warm", msgs, max_tokens=args.max_tokens,
                 seed=args.seed, enable_thinking=False, timeout=max(args.timeout, 300.0)
             )
+            if cold is None or warm is None:
+                pfx_errors.extend(e for e in (cold_err, warm_err) if e)
+                pfx_notes.append(f"{tag}: request failed")
+                continue
             if cold.cached_tokens != 0:
                 pfx_errors.append(
                     f"PREFIX_COLD_NOT_FRESH `{tag}`: expected cached_tokens==0 on fresh nonce, got {cold.cached_tokens}"
@@ -785,24 +1127,25 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     rep_errors: List[str] = []
     for pid in REPEAT_PROMPT_IDS:
         p = prompt_by_id[pid]
-        r1 = run_chat_stream(
+        r1, r1_err = try_chat_stream(
             args.url, model, f"{pid}_rep1", p["messages"], max_tokens=args.max_tokens,
             seed=args.seed, enable_thinking=p.get("enable_thinking"), timeout=args.timeout
         )
-        r2 = run_chat_stream(
+        r2, r2_err = try_chat_stream(
             args.url, model, f"{pid}_rep2", p["messages"], max_tokens=args.max_tokens,
             seed=args.seed, enable_thinking=p.get("enable_thinking"), timeout=args.timeout
         )
-        err = compare_pair("run1", asdict(r1), "run2", asdict(r2))
-        if err:
-            rep_errors.append(err)
-        err_c1 = compare_pair("C=1", asdict(c1_results[pid]), "rep1", asdict(r1))
-        if err_c1:
-            rep_errors.append(err_c1)
+        if r1 is None or r2 is None:
+            rep_errors.extend(e for e in (r1_err, r2_err) if e)
+            continue
+        _, errs = compare_arms([pid], "run1", {pid: r1}, "run2", {pid: r2})
+        rep_errors.extend(errs)
+        _, errs = compare_arms([pid], "C=1", c1_results, "rep1", {pid: r1})
+        rep_errors.extend(errs)
     if rep_errors:
         any_fail = True
         detailed_errors.extend(rep_errors)
-        summary_rows.append(("4. Invariant: Repeatability (2x consecutive)", "FAIL", f"{len(rep_errors)} mismatch(es)"))
+        summary_rows.append(("4. Invariant: Repeatability (2x consecutive)", "FAIL", f"{len(rep_errors)} failed request(s) or mismatch(es)"))
     else:
         summary_rows.append(("4. Invariant: Repeatability (2x consecutive)", "PASS", f"{len(REPEAT_PROMPT_IDS)}/{len(REPEAT_PROMPT_IDS)} identical across consecutive runs"))
 
@@ -810,6 +1153,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     # Check 6 (measured before optional server restart): Quick Speed Guard (6 prompts)
     # ------------------------------------------------------------------
     speed_measurements: Dict[str, Any] = {}
+    speed_errors: List[str] = []
     if not args.skip_speed:
         print(f"[STEP] Quick Speed Guard: Running {len(SPEED_GUARD_IDS)} prompts (max_tokens={args.speed_max_tokens})...")
         ms_list: List[float] = []
@@ -817,10 +1161,13 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         per_prompt_speed: Dict[str, Dict[str, Any]] = {}
         for pid in SPEED_GUARD_IDS:
             p = prompt_by_id[pid]
-            res = run_chat_stream(
+            res, err = try_chat_stream(
                 args.url, model, f"{pid}_speed", p["messages"], max_tokens=args.speed_max_tokens,
                 seed=args.seed, enable_thinking=p.get("enable_thinking"), timeout=args.timeout
             )
+            if res is None:
+                speed_errors.append(err)
+                continue
             per_prompt_speed[pid] = {
                 "steps": res.steps,
                 "completion_tokens": res.completion_tokens,
@@ -832,7 +1179,10 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 ms_list.append(res.ms_per_step)
             if res.tok_per_step is not None:
                 tps_list.append(res.tok_per_step)
-        if ms_list and tps_list:
+        if speed_errors:
+            any_fail = True
+            detailed_errors.extend(speed_errors)
+        elif ms_list and tps_list:
             speed_measurements = {
                 "median_ms_per_step": round(statistics.median(ms_list), 3),
                 "median_tok_per_step": round(statistics.median(tps_list), 4),
@@ -852,19 +1202,16 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 subprocess.run(args.restart_no_draft_cmd, shell=True, check=True)
                 wait_for_health(no_draft_url)
             nd_model = discover_model(no_draft_url, args.model)
-            nd_results = run_suite_sequential(
+            nd_results, nd_errors = run_suite_sequential(
                 no_draft_url, nd_model, PROMPTS_20, args.max_tokens, args.seed, args.timeout
             )
-            inv1_diffs: List[str] = []
-            for p in PROMPTS_20:
-                pid = p["id"]
-                err = compare_pair("Draft_ON", asdict(c1_results[pid]), "Draft_OFF", asdict(nd_results[pid]))
-                if err:
-                    inv1_diffs.append(err)
+            inv1_same, inv1_diffs = compare_arms(all_pids, "Draft_ON", c1_results, "Draft_OFF", nd_results)
+            inv1_diffs = [nd_errors[pid] for pid in all_pids if pid in nd_errors] + inv1_diffs
             if inv1_diffs:
                 any_fail = True
                 detailed_errors.extend(inv1_diffs)
-                inv1_row = ("1. Invariant: Draft ON vs Draft OFF", "FAIL", f"{len(PROMPTS_20) - len(inv1_diffs)}/{len(PROMPTS_20)} identical")
+                nd_note = f", {len(nd_errors)} Draft OFF request(s) failed" if nd_errors else ""
+                inv1_row = ("1. Invariant: Draft ON vs Draft OFF", "FAIL", f"{inv1_same}/{len(PROMPTS_20)} identical{nd_note}")
             else:
                 inv1_row = ("1. Invariant: Draft ON vs Draft OFF", "PASS", f"{len(PROMPTS_20)}/{len(PROMPTS_20)} identical (100% SHA256 match)")
         finally:
@@ -879,13 +1226,12 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         else:
             inv1_row = ("1. Invariant: Draft ON vs Draft OFF", "SKIP", "pass --no-draft-url or --restart-no-draft-cmd to enable")
 
-    # Insert Check 1 at the top of summary_rows
-    summary_rows.insert(0, inv1_row)
+    # The C=1 sweep and Check 1 head the summary
+    summary_rows[0:0] = [sweep_row, inv1_row]
 
     # ------------------------------------------------------------------
     # Check 5 & Check 6 Evaluation: Golden Baseline & Speed Guard
     # ------------------------------------------------------------------
-    golden_path = Path(args.golden)
     if args.record:
         if any_fail:
             print("[ERROR] Refusing to write golden baseline because live invariants FAILED!", file=sys.stderr)
@@ -921,32 +1267,36 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 detailed_errors.append(f"GOLDEN_MISSING: {golden_path} not found (record after Tier 3 passes)")
                 summary_rows.append(("5. Golden Baseline (20 prompts)", "FAIL", f"`{args.golden}` missing"))
             else:
-                summary_rows.append(("5. Golden Baseline (20 prompts)", "SKIP", f"`{args.golden}` not recorded yet (run `--record` after Tier 3)"))
-            if speed_measurements:
+                summary_rows.append((
+                    "5. Golden Baseline (20 prompts)",
+                    "SKIP",
+                    f"golden file `{args.golden}` does not exist, so outputs were not compared to a recorded baseline "
+                    "(record it with `--record` after Tier 3; `--require-golden` / `make check REQUIRE_GOLDEN=1` fails instead)",
+                ))
+            if args.skip_speed:
+                summary_rows.append(("6. Quick Speed Guard (6 prompts, +/-2%)", "SKIP", "skipped via --skip-speed"))
+            elif speed_measurements:
                 summary_rows.append((
                     "6. Quick Speed Guard (6 prompts, +/-2%)",
                     "SKIP",
-                    f"no baseline yet (current: `{speed_measurements['median_ms_per_step']:.2f} ms/step`, "
+                    f"no speed baseline: golden file `{args.golden}` does not exist (current: "
+                    f"`{speed_measurements['median_ms_per_step']:.2f} ms/step`, "
                     f"`{speed_measurements['median_tok_per_step']:.3f} tok/step`)",
                 ))
             else:
-                summary_rows.append(("6. Quick Speed Guard (6 prompts, +/-2%)", "SKIP", "skipped or no baseline"))
+                summary_rows.append((
+                    "6. Quick Speed Guard (6 prompts, +/-2%)",
+                    "SKIP",
+                    f"no speed baseline (golden file `{args.golden}` does not exist) and no step_stats measured",
+                ))
         else:
             golden_data = json.loads(golden_path.read_text(encoding="utf-8"))
             golden_by_id = {rec["prompt_id"]: rec for rec in golden_data.get("prompts", [])}
-            g_diffs: List[str] = []
-            for p in PROMPTS_20:
-                pid = p["id"]
-                if pid not in golden_by_id:
-                    g_diffs.append(f"GOLDEN_PROMPT_MISSING: `{pid}` not in {args.golden}")
-                    continue
-                err = compare_pair("golden", golden_by_id[pid], "current", asdict(c1_results[pid]))
-                if err:
-                    g_diffs.append(err)
+            g_same, g_diffs = compare_arms(all_pids, "golden", golden_by_id, "current", c1_results)
             if g_diffs:
                 any_fail = True
                 detailed_errors.extend(g_diffs)
-                summary_rows.append(("5. Golden Baseline (20 prompts)", "FAIL", f"{len(PROMPTS_20) - len(g_diffs)}/{len(PROMPTS_20)} identical vs `{args.golden}`"))
+                summary_rows.append(("5. Golden Baseline (20 prompts)", "FAIL", f"{g_same}/{len(PROMPTS_20)} identical vs `{args.golden}`"))
             else:
                 summary_rows.append(("5. Golden Baseline (20 prompts)", "PASS", f"{len(PROMPTS_20)}/{len(PROMPTS_20)} identical vs `{args.golden}`"))
 
@@ -978,6 +1328,14 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                     summary_rows.append(("6. Quick Speed Guard (6 prompts, +/-2%)", "FAIL", detail))
                 else:
                     summary_rows.append(("6. Quick Speed Guard (6 prompts, +/-2%)", "PASS", detail))
+
+    if speed_errors:
+        summary_rows = [r for r in summary_rows if not r[0].startswith("6.")]
+        summary_rows.append((
+            "6. Quick Speed Guard (6 prompts, +/-2%)",
+            "FAIL",
+            f"{len(speed_errors)}/{len(SPEED_GUARD_IDS)} requests failed (error frame, truncated or empty)",
+        ))
 
     elapsed_s = time.monotonic() - t_suite_start
     md = _print_markdown_summary(summary_rows, elapsed_s)

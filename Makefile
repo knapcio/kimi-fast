@@ -76,6 +76,8 @@ DRAFT_DIR          ?= $(HOME)/models/Kimi-K3.1-Pro-DSpark
 KIMI_TEST_URL      ?= http://127.0.0.1:8199
 KIMI_NO_DRAFT_URL  ?=
 GOLDEN_FILE        ?= tests/golden_20.json
+# 1 => make check fails when GOLDEN_FILE is missing (default: checks 5 and 6 are reported as SKIPPED).
+REQUIRE_GOLDEN     ?= 0
 REQUIRE_REGRESSION ?= 0
 # 1 => sched_v7 Test 6 (2M/2.5M tail pages) must run; a low-memory skip fails test-unit.
 REQUIRE_TAIL_PAGES ?= 0
@@ -101,7 +103,7 @@ $(DSPARK_LIB): dspark_tree/kimi_dspark_tree.h dspark_tree/dspark_kernels.cuh dsp
 $(SPEC_BOOST_LIB): spec_boost_v7/kimi_spec_boost_v7.h spec_boost_v7/sam_grace.hpp spec_boost_v7/sam_grace.cpp spec_boost_v7/skeleton_sam.hpp spec_boost_v7/skeleton_sam.cpp spec_boost_v7/draft_rls.cpp spec_boost_v7/spec_coupled.cpp spec_boost_v7/dspark_online_ttt.cuh spec_boost_v7/dspark_online_ttt.cu include/kimi_fast.h dspark_tree/kimi_dspark_tree.h
 	$(MAKE) -C spec_boost_v7 CUDA_HOME="$(CUDA_HOME)" NVCC="$(NVCC)" libkimi_spec_boost_v7.a
 
-$(V5K_LIB): kernels_v5/kda_mla_v5.cu kernels_v5/moe_prefill_full.cu kernels_v5/moe_prefill_full.cuh include/kimi_moe_layout.cuh include/kimi_moe_compact_scales.h
+$(V5K_LIB): kernels_v5/kda_mla_v5.cu kernels_v5/kda_mla_v5.cuh kernels_v5/moe_prefill_full.cu kernels_v5/moe_prefill_full.cuh include/kimi_fast.h include/kimi_ptx.cuh include/kimi_moe_layout.cuh include/kimi_moe_compact_scales.h
 	$(MAKE) -C kernels_v5 CUDA_HOME="$(CUDA_HOME)" NVCC="$(NVCC)" build/libkimi_v5_kernels.a
 
 $(CTX_LIB): ctx_v6/kimi_ctx_v6.h ctx_v6/ctx_v6_bounds.cuh ctx_v6/dsa_indexer.cu ctx_v6/tree_mla_paged.cu
@@ -125,10 +127,11 @@ $(PREFILL_V7_LIB): $(wildcard prefill_v7/*.cu prefill_v7/*.h prefill_v7/*.cuh) i
 endif
 
 src/kernels_kda_mla.o: include/kimi_kda_tree.cuh include/kimi_kda_tree_dfs.cuh
+src/kimi_loader.o: kernels_v5/kda_mla_v5.cuh
 
 Z2B_HDRS := include/kimi_z2b_mxfp8.h include/kimi_z2b_mxfp8_cuda.h include/kimi_z2b_hooks.cuh include/kimi_l1_gemm_fused.cuh src/gb10_carveout.h src/z2b_boot.h src/dense_slab_plan.h
 
-src/%.o: src/%.cu sched_v7/sched_page.h src/engine_state.h src/turbo_boot.h include/kimi_turbo.cuh include/kimi_turbo_w6a8.cuh $(Z2B_HDRS) src/kimi_prefill_v7_bridge.h include/kimi_fast.h include/kimi_fast_batch.h include/kimi_ptx.cuh include/kimi_kernels.cuh include/kimi_moe_layout.cuh include/kimi_moe_compact_scales.h include/kimi_moe_decode_wht.h include/kimi_loader.h include/kimi_comm_v5_ext.h include/kimi_pack_bridge.h dspark_tree/kimi_dspark_tree.h spec_boost_v7/kimi_spec_boost_v7.h comm_v5/kimi_comm_v5.h comm_v5/comm_ptx_v5.cuh comm_v5/comm_decode_v5.cuh comm_v5/comm_prefill_v5.cuh sched_v7/sched_v7.h nvme_cache_v8/kimi_nvme_cache.h $(wildcard prefill_v7/*.cuh) $(FLAGS_STAMP)
+src/%.o: src/%.cu sched_v7/sched_page.h src/engine_state.h src/turbo_boot.h include/kimi_turbo.cuh include/kimi_turbo_w6a8.cuh $(Z2B_HDRS) src/kimi_prefill_v7_bridge.h include/kimi_fast.h include/kimi_fast_batch.h include/kimi_ptx.cuh include/kimi_kernels.cuh include/kimi_moe_layout.cuh include/kimi_moe_compact_scales.h include/kimi_moe_decode_wht.h include/kimi_loader.h include/kimi_comm_v5_ext.h include/kimi_pack_bridge.h kernels_v5/kda_mla_v5.cuh kernels_v5/moe_prefill_full.cuh ctx_v6/kimi_ctx_v6.h dspark_tree/kimi_dspark_tree.h spec_boost_v7/kimi_spec_boost_v7.h comm_v5/kimi_comm_v5.h comm_v5/comm_ptx_v5.cuh comm_v5/comm_decode_v5.cuh comm_v5/comm_prefill_v5.cuh sched_v7/sched_v7.h nvme_cache_v8/kimi_nvme_cache.h $(wildcard prefill_v7/*.cuh) $(FLAGS_STAMP)
 	$(NVCC) $(NVCCFLAGS) -c $< -o $@
 
 src/%.o: src/%.cpp src/gb10_carveout.h include/kimi_fast.h include/kimi_loader.h include/kimi_pack_bridge.h include/kimi_z2b_mxfp8.h include/kimi_moe_compact_scales.h pack_v6/kimi_pack_v6.h $(FLAGS_STAMP)
@@ -235,6 +238,7 @@ CHECK_CMD = python3 scripts/check_invariants.py \
 	--url "$(KIMI_TEST_URL)" \
 	--golden "$(GOLDEN_FILE)" \
 	$(if $(KIMI_NO_DRAFT_URL),--no-draft-url "$(KIMI_NO_DRAFT_URL)",) \
+	$(if $(filter 1,$(REQUIRE_GOLDEN)),--require-golden,) \
 	$(CHECK_FLAGS)
 
 test-unit-build: build/test_gumbel_golden build/test_kda_ares_parity build/test_wide_single_read build/test_turbo_nvfp4 \
