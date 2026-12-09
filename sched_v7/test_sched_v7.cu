@@ -4780,6 +4780,9 @@ static bool test_reclaim_event_error_is_fault() {
     }
     // The failing event stays queued; drop it so sched_v7_free does not wait on it.
     e->pending_events.clear();
+    // The injected wait on a null event leaves the CUDA runtime's sticky error set on a real GPU; clear it so the
+    // tests that run later start from a clean error state.
+    (void)cudaGetLastError();
     sched_v7_free(e);
     if (ok) std::printf("  [PASS] Test 10a: retirement kept, fault sticky, create / prepare / build refused\n");
     return ok;
