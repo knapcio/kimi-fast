@@ -200,6 +200,42 @@ void SkeletonSam::append_batch(const uint32_t* tokens, uint32_t count) {
     rebuild();
 }
 
+void SkeletonSam::seed(const uint32_t* tokens, uint32_t n) {
+    reset();
+    if (!tokens || n == 0u) return;
+    const uint32_t half = max_tokens_ / 2u;
+    if (n <= max_tokens_) {
+        for (uint32_t i = 0u; i < n; i++) append(tokens[i]);
+        return;
+    }
+    const uint32_t last_rebase = max_tokens_ + half * ((n - 1u - max_tokens_) / half);
+    for (uint32_t i = last_rebase - half; i <= last_rebase; i++) push_token(tokens[i]);
+    rebuild();
+    for (uint32_t i = last_rebase + 1u; i < n; i++) append(tokens[i]);
+}
+
+uint64_t SkeletonSam::digest() const {
+    uint64_t h = 1469598103934665603ull;
+    auto mix = [&](uint64_t v) {
+        h ^= v;
+        h *= 1099511628211ull;
+    };
+    mix(hist_.size());
+    for (uint32_t t : hist_) mix(t);
+    for (uint32_t p : prev_) mix(p);
+    for (uint32_t p : last_pos_) mix(p);
+    for (uint32_t c : count_) mix(c);
+    for (uint8_t c : struct_) mix(c);
+    for (uint8_t c : override_) mix(c);
+    for (const Slot& s : slots_) {
+        mix(s.key);
+        mix(s.end_pos);
+        mix(s.window);
+    }
+    mix(next_epoch_);
+    return h;
+}
+
 void SkeletonSam::set_class_override(const uint8_t* classes, uint32_t n) {
     std::fill(override_.begin(), override_.end(), uint8_t(0));
     if (classes) std::memcpy(override_.data(), classes, std::min(n, vocab_));

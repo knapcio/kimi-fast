@@ -59,6 +59,14 @@ public:
     size_t   memory_bytes() const;
     uint64_t rebuilds() const { return rebuilds_; }
 
+    // append() token by token from an empty index rebases at fixed absolute positions (token index max_tokens and
+    // every max_tokens / 2 after it, keeping the last max_tokens / 2 plus the new token, then rebuilding) and
+    // rebuilds at epochs counted from there. seed() builds the state those appends reach after tokens[0, n): the
+    // window and rebuild of the last rebase point, then token-by-token appends of the rest. Allocation-free.
+    void seed(const uint32_t* tokens, uint32_t n);
+    // Hash of everything a query reads (window, previous occurrences, classes, slots, next epoch).
+    uint64_t digest() const;
+
 private:
     struct Slot {
         uint64_t key;      // 0 = empty
