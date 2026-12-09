@@ -3450,6 +3450,13 @@ static bool test_waterfill() {
 // or KDA checkpoint in the RAM prefix cache (decode or prefill commits), and sched_v7_seq_prefix_publish_allowed
 // (which gates the engine's NVMe spill) must report 0. An untouched control sequence and a fresh sequence reusing
 // the released slot publish normally; blocks registered before the mark stay usable.
+// It then covers the block-boundary cases explicitly, every commit asking for publication:
+//   (a) a sequence marked before its first block crosses the 256-token prefill and 512-token decode boundaries
+//       and registers nothing;
+//   (b) a root-only commit landing on a block boundary registers that block, the mark is set before the next
+//       draft-row commit, and the earlier block stays matchable while no later block publishes;
+//   (c) the mark survives a C=1 -> C>1 batched -> C=1 transition (a clean control registers in every phase) and is
+//       cleared only when the slot is released and re-allocated.
 // ============================================================================
 static bool test_edv_taint_no_prefix_publish() {
     std::printf("\n=== [TEST 7] EDV-tainted sequences never publish to the prefix caches ===\n");
@@ -3458,7 +3465,7 @@ static bool test_edv_taint_no_prefix_publish() {
     cfg.num_mla_layers     = 2u;
     cfg.max_seqs           = 8u;
     cfg.kv_phys_pages      = 64u;
-    cfg.kda_slab_slots     = 24u;
+    cfg.kda_slab_slots     = 32u;
     cfg.max_seq_pages      = 8u;
     cfg.world_size         = 1u;
     cfg.allocate_gpu_slabs = 1u;
@@ -3561,10 +3568,188 @@ static bool test_edv_taint_no_prefix_publish() {
         if (s != SCHED_INVALID_SEQ) sched_v7_seq_release(eng, s, 0);
     }
     cudaDeviceSynchronize();
+    sched_v7_reclaim_retired_slots(eng, sched_v7_current_epoch(eng));
+
+    // Shared helpers for (a)-(c). Every C=1 commit and every batched commit below asks for prefix publication.
+    auto c1_commit = [&](uint32_t sid, uint32_t end_pos, uint32_t is_prefill, const uint32_t* toks, uint32_t count,
+                         const char* what) -> bool {
+        uint32_t ks = SCHED_INVALID_SLOT, nks = 0u;
+        return expect(sched_v7_c1_prepare_step(eng, sid, end_pos, is_prefill, 1u, &ks, &nks, 0) == SCHED_OK &&
+                          sched_v7_c1_finalize_step(eng, sid, toks, count, is_prefill, 1u, ks, 0) == SCHED_OK,
+                      what);
+    };
+    auto make_tokens = [](uint32_t base, uint32_t n) {
+        std::vector<uint32_t> v(n);
+        for (uint32_t t = 0u; t < n; t++) v[t] = base + t;
+        return v;
+    };
+    auto cached_counts = [&](uint32_t* kv, uint32_t* kda) {
+        SchedMemUsage u{};
+        sched_v7_get_mem_usage(eng, &u);
+        *kv = u.kv_pages_prefix_cached;
+        *kda = 0u;
+        for (uint32_t s = 0u; s < eng->kda_pool.total_slots; s++) *kda += eng->kda_pool.in_prefix_cache[s] ? 1u : 0u;
+    };
+    auto probe = [&](const std::vector<uint32_t>& t) {
+        return sched_v7_prefix_cache_probe_blocks(eng, t.data(), uint32_t(t.size()));
+    };
+    uint32_t kv0 = 0u, kda0 = 0u, kv1 = 0u, kda1 = 0u;
+
+    // (a) Marked before its first block: the 256-token prefill boundary and the 512-token decode boundary both
+    // register nothing (no KV-only node, no KDA checkpoint), and the NVMe gate stays closed.
+    {
+        const std::vector<uint32_t> tg = make_tokens(500000u, TOTAL + 1u);
+        cached_counts(&kv0, &kda0);
+        uint32_t sg = SCHED_INVALID_SEQ;
+        if (expect(sched_v7_seq_create(eng, tg.data(), PROMPT, 1024u, 11ull, 1u, &sg, nullptr) == SCHED_OK,
+                   "(a) seq_create") &&
+            expect(sched_v7_seq_disable_prefix_publish(eng, sg) == SCHED_OK, "(a) disable before block 0") &&
+            c1_commit(sg, 256u, 1u, nullptr, 256u, "(a) prefill across the 256-token boundary") &&
+            c1_commit(sg, PROMPT, 1u, nullptr, PROMPT - 256u, "(a) prefill tail") &&
+            c1_commit(sg, TOTAL, 0u, tg.data() + PROMPT, DEC, "(a) decode across the 512-token boundary")) {
+            cudaDeviceSynchronize();
+            cached_counts(&kv1, &kda1);
+            expect(probe(tg) == 0u, "(a) tainted sequence published a block at a 256-token boundary");
+            expect(kv1 == kv0 && kda1 == kda0, "(a) tainted sequence registered a KV page or KDA checkpoint");
+            expect(sched_v7_seq_prefix_publish_allowed(eng, sg) == 0u, "(a) NVMe spill gate open");
+        }
+        if (sg != SCHED_INVALID_SEQ) sched_v7_seq_release(eng, sg, 0);
+    }
+
+    // (b) Engine straddle order: a root-only commit (row 0 alone) lands on the 512-token boundary and registers
+    // block 1; the mark is set before the draft rows of the same verify commit; the next boundary (768) publishes
+    // nothing while blocks 0 and 1 stay matchable with their exact KDA checkpoint.
+    {
+        constexpr uint32_t END = 768u;
+        const std::vector<uint32_t> th = make_tokens(600000u, END + 1u);
+        uint32_t sh = SCHED_INVALID_SEQ;
+        cached_counts(&kv0, &kda0);
+        if (expect(sched_v7_seq_create(eng, th.data(), PROMPT, 1024u, 12ull, 1u, &sh, nullptr) == SCHED_OK,
+                   "(b) seq_create") &&
+            c1_commit(sh, 256u, 1u, nullptr, 256u, "(b) prefill block 0") &&
+            c1_commit(sh, PROMPT, 1u, nullptr, PROMPT - 256u, "(b) prefill tail") &&
+            c1_commit(sh, 511u, 0u, th.data() + PROMPT, 511u - PROMPT, "(b) decode to 511") &&
+            c1_commit(sh, 512u, 0u, th.data() + 511u, 1u, "(b) root-only commit onto the 512-token boundary")) {
+            cudaDeviceSynchronize();
+            expect(probe(th) == 2u, "(b) clean root-only boundary commit did not register its block");
+            if (expect(sched_v7_seq_disable_prefix_publish(eng, sh) == SCHED_OK, "(b) disable before draft rows") &&
+                c1_commit(sh, 516u, 0u, th.data() + 512u, 4u, "(b) draft-row commit after the mark") &&
+                c1_commit(sh, END, 0u, th.data() + 516u, END - 516u, "(b) decode across the 768-token boundary")) {
+                cudaDeviceSynchronize();
+                cached_counts(&kv1, &kda1);
+                expect(probe(th) == 2u, "(b) block after the mark was published");
+                expect(kv1 == kv0 + 2u && kda1 == kda0 + 2u, "(b) expected exactly the 2 pre-mark blocks cached");
+                SchedPrefixMatch pmh{};
+                uint32_t sh2 = SCHED_INVALID_SEQ;
+                expect(sched_v7_seq_create(eng, th.data(), END + 1u, 8u, 13ull, 1u, &sh2, &pmh) == SCHED_OK &&
+                           pmh.matched_tokens == 512u && pmh.kda_ckpt_slot != SCHED_INVALID_SLOT,
+                       "(b) follow-up must match exactly the 2 pre-mark blocks with a KDA checkpoint");
+                if (sh2 != SCHED_INVALID_SEQ) sched_v7_seq_release(eng, sh2, 0);
+            }
+        }
+        if (sh != SCHED_INVALID_SEQ) sched_v7_seq_release(eng, sh, 0);
+    }
+    cudaDeviceSynchronize();
+    sched_v7_reclaim_retired_slots(eng, sched_v7_current_epoch(eng));
+
+    // (c) C=1 -> C>1 batched -> C=1. X is marked at a C=1 draft-row commit; Y is the clean control. Each phase
+    // crosses one block boundary: 512 (C=1, before the mark), 768 (C=2 single-row batched steps), 1024 (C=1).
+    {
+        constexpr uint32_t END = 1024u;
+        const std::vector<uint32_t> tx = make_tokens(700000u, END + 1u);
+        const std::vector<uint32_t> ty = make_tokens(800000u, END + 1u);
+        uint32_t sx = SCHED_INVALID_SEQ, sy = SCHED_INVALID_SEQ;
+        bool phase_ok =
+            expect(sched_v7_seq_create(eng, tx.data(), PROMPT, 1024u, 14ull, 1u, &sx, nullptr) == SCHED_OK &&
+                       sched_v7_seq_create(eng, ty.data(), PROMPT, 1024u, 15ull, 1u, &sy, nullptr) == SCHED_OK,
+                   "(c) seq_create");
+        for (uint32_t i = 0u; phase_ok && i < 2u; i++) {
+            const uint32_t sid = i == 0u ? sx : sy;
+            const std::vector<uint32_t>& t = i == 0u ? tx : ty;
+            phase_ok = c1_commit(sid, 256u, 1u, nullptr, 256u, "(c) prefill block 0") &&
+                       c1_commit(sid, PROMPT, 1u, nullptr, PROMPT - 256u, "(c) prefill tail") &&
+                       c1_commit(sid, 512u, 0u, t.data() + PROMPT, 512u - PROMPT, "(c) C=1 decode to 512");
+        }
+        // C=1: X's EDV-armed verify commits draft rows (mark first, as the engine does); Y commits the same shape.
+        phase_ok = phase_ok &&
+                   expect(sched_v7_seq_disable_prefix_publish(eng, sx) == SCHED_OK, "(c) disable X") &&
+                   c1_commit(sx, 516u, 0u, tx.data() + 512u, 4u, "(c) X draft-row commit") &&
+                   c1_commit(sy, 516u, 0u, ty.data() + 512u, 4u, "(c) Y commit") &&
+                   c1_commit(sx, 764u, 0u, tx.data() + 516u, 248u, "(c) X C=1 decode to 764") &&
+                   c1_commit(sy, 764u, 0u, ty.data() + 516u, 248u, "(c) Y C=1 decode to 764");
+        if (phase_ok) {
+            cudaDeviceSynchronize();
+            expect(probe(tx) == 2u && probe(ty) == 2u, "(c) C=1 phase: expected 2 blocks each");
+            expect(sched_v7_seq_prefix_publish_allowed(eng, sx) == 0u, "(c) X not marked after C=1 draft rows");
+        }
+        // C>1: 8 single-row batched steps (764 -> 772) across the 768-token boundary.
+        const uint32_t pair[2] = {sx, sy};
+        for (uint32_t step = 0u; phase_ok && step < 8u; step++) {
+            uint32_t nodes[SCHED_MAX_SEQS] = {};
+            nodes[sx] = 1u;
+            nodes[sy] = 1u;
+            BatchedStepDescriptor bd{};
+            phase_ok = expect(sched_v7_build_batch_active(eng, pair, 2u, nodes, nullptr, nullptr, 16u, 0.1f, &bd, 0) ==
+                                      SCHED_OK && bd.concurrency_C == 2u && bd.num_seqs == 2u && bd.num_rows == 2u,
+                              "(c) C=2 build_batch_active");
+            if (!phase_ok) break;
+            SchedSeqCommitReq cm[2] = {};
+            for (uint32_t si = 0u; si < 2u; si++) {
+                const SchedSeqBatchSlice& slc = bd.seqs[si];
+                const SchedRowDesc& row = bd.rows[slc.row_start];
+                const std::vector<uint32_t>& t = slc.seq_id == sx ? tx : ty;
+                cm[si].seq_id             = slc.seq_id;
+                cm[si].accepted_count     = 1u;
+                cm[si].accepted_rows[0]   = slc.row_start;
+                cm[si].accepted_tokens[0] = t[row.abs_pos];
+                cm[si].winning_kda_slot   = row.kda_out_slot;
+            }
+            phase_ok = expect(sched_v7_commit_batch(eng, &bd, cm, 2u, 1u, 0) == SCHED_OK, "(c) C=2 commit");
+            cudaDeviceSynchronize();
+            sched_v7_reclaim_retired_slots(eng, sched_v7_current_epoch(eng));
+            if (phase_ok) {
+                expect(sched_v7_seq_prefix_publish_allowed(eng, sx) == 0u, "(c) X lost its mark in a C=2 step");
+                expect(sched_v7_seq_prefix_publish_allowed(eng, sy) == 1u, "(c) Y marked by a C=2 step");
+            }
+        }
+        if (phase_ok) {
+            expect(probe(tx) == 2u, "(c) X published its 768 block in a C=2 batched step");
+            expect(probe(ty) == 3u, "(c) control Y did not publish its 768 block in a C=2 batched step");
+        }
+        // Back to C=1 across the 1024-token boundary; a repeated mark is idempotent.
+        phase_ok = phase_ok &&
+                   expect(sched_v7_seq_disable_prefix_publish(eng, sx) == SCHED_OK, "(c) repeated disable") &&
+                   c1_commit(sx, END, 0u, tx.data() + 772u, END - 772u, "(c) X C=1 decode to 1024") &&
+                   c1_commit(sy, END, 0u, ty.data() + 772u, END - 772u, "(c) Y C=1 decode to 1024");
+        if (phase_ok) {
+            cudaDeviceSynchronize();
+            expect(probe(tx) == 2u, "(c) X published its 1024 block after returning to C=1");
+            expect(probe(ty) == 4u, "(c) control Y did not publish its 1024 block");
+            expect(sched_v7_seq_prefix_publish_allowed(eng, sx) == 0u, "(c) X lost its mark after C=2 -> C=1");
+            expect(sched_v7_seq_prefix_publish_allowed(eng, sy) == 1u, "(c) control Y lost publishability");
+        }
+        // Only release + re-allocation of the slot clears the mark.
+        if (sx != SCHED_INVALID_SEQ) {
+            sched_v7_seq_release(eng, sx, 0);
+            cudaDeviceSynchronize();
+            sched_v7_reclaim_retired_slots(eng, sched_v7_current_epoch(eng));
+            const std::vector<uint32_t> tz = make_tokens(900000u, PROMPT);
+            uint32_t sz = SCHED_INVALID_SEQ;
+            expect(sched_v7_seq_create(eng, tz.data(), PROMPT, 8u, 16ull, 1u, &sz, nullptr) == SCHED_OK && sz == sx &&
+                       sched_v7_seq_prefix_publish_allowed(eng, sz) == 1u,
+                   "(c) re-allocated slot must start publishable");
+            if (sz != SCHED_INVALID_SEQ) sched_v7_seq_release(eng, sz, 0);
+        }
+        if (sy != SCHED_INVALID_SEQ) sched_v7_seq_release(eng, sy, 0);
+    }
+
+    cudaDeviceSynchronize();
     sched_v7_free(eng);
     if (ok) {
         std::printf("  [PASS] Test 7: tainted sequences publish 0 blocks after the mark (RAM radix + NVMe gate), "
-                    "control publishes 2/2, flag resets on release\n");
+                    "control publishes 2/2, flag resets on release; (a) pre-block mark publishes 0 at 256/512, "
+                    "(b) root-only 512 commit registers, post-mark 768 does not, (c) mark held across "
+                    "C=1 -> C=2 -> C=1 (control 4/4, marked 2/4), cleared only by re-allocation\n");
     }
     return ok;
 }

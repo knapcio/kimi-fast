@@ -9,6 +9,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cstdio>
+#include <type_traits>
 
 // Compile-time --turbo weight profile: make EXTRA_CXXFLAGS=-DKIMI_TURBO_PROFILE=<0|1|2>.
 #ifndef KIMI_TURBO_PROFILE
@@ -23,15 +24,22 @@ static_assert(KIMI_TURBO_PROFILE >= 0 && KIMI_TURBO_PROFILE <= 2,
 #ifndef KIMI_TURBO_EDV_MAX_U
 #define KIMI_TURBO_EDV_MAX_U 36
 #endif
-static_assert(KIMI_TURBO_EDV_MAX_U == 0 ||
-                  (KIMI_TURBO_EDV_MAX_U >= int(kimi::kTurboEdvMinU) && KIMI_TURBO_EDV_MAX_U <= 255),
+// Bound once, parenthesized, so an expression such as `1&255` is checked as a whole and a floating-point value
+// (`31.5`) is rejected instead of being truncated. The range check stays in signed literals so a negative value
+// cannot wrap into range through an unsigned comparison.
+constexpr auto kRawTurboEdvMaxU = (KIMI_TURBO_EDV_MAX_U);
+using RawTurboEdvMaxUType = std::remove_cv_t<decltype(kRawTurboEdvMaxU)>;
+static_assert(std::is_integral<RawTurboEdvMaxUType>::value && !std::is_same<RawTurboEdvMaxUType, bool>::value,
+              "KIMI_TURBO_EDV_MAX_U must be an integer constant");
+static_assert(kimi::kTurboEdvMinU == 31u, "KIMI_TURBO_EDV_MAX_U range check assumes a 31-expert floor");
+static_assert(kRawTurboEdvMaxU == 0 || (kRawTurboEdvMaxU >= 31 && kRawTurboEdvMaxU <= 255),
               "KIMI_TURBO_EDV_MAX_U must be 0 (off) or 31..255 unique experts per MoE layer");
 
 namespace kimi {
 
 uint32_t turbo_profile() { return uint32_t(KIMI_TURBO_PROFILE); }
 
-uint32_t turbo_edv_max_u() { return uint32_t(KIMI_TURBO_EDV_MAX_U); }
+uint32_t turbo_edv_max_u() { return static_cast<uint32_t>(kRawTurboEdvMaxU); }
 
 const char* turbo_profile_name(uint32_t profile) {
     return profile == kTurboProfileW4 ? "W4" : profile == kTurboProfileW6 ? "W6" : "HYBRID";

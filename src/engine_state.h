@@ -734,6 +734,9 @@ struct KimiEngine {
     cudaEvent_t  ev_tap_split   = nullptr;
     cudaEvent_t  ev_tap_join    = nullptr;
     bool         state_dma_pending = false;
+    // Non-null while a pinned H2D fence could be neither recorded nor drained: wait_h2d_pinned() must drain this
+    // stream (ev_state_dma may hold an older, completed record) before any pinned buffer is reused.
+    cudaStream_t state_dma_drain = nullptr;
     enum class SideCommitFence { idle, drain_stream, event };
     SideCommitFence side_commit_fence = SideCommitFence::idle;
 
@@ -810,16 +813,34 @@ struct KimiEngine {
     // Event-gated H2D staging (waits before overwriting ANY pinned H2D buffer: state, depths, abs_pos!)
     bool wait_h2d_pinned() {
         if (state_dma_pending) {
-            if (cudaEventSynchronize(ev_state_dma) != cudaSuccess) return false;
+            if (state_dma_drain != nullptr) {
+                if (cudaStreamSynchronize(state_dma_drain) != cudaSuccess) return false;
+            } else if (cudaEventSynchronize(ev_state_dma) != cudaSuccess) {
+                return false;
+            }
             state_dma_pending = false;
+            state_dma_drain = nullptr;
         }
         return true;
     }
 
+    // Fences every pinned H2D copy queued on st: records ev_state_dma, else drains st. If neither succeeds the copy
+    // may still be reading the pinned buffers, so the fence stays pending on st and wait_h2d_pinned() fails closed
+    // until st drains; no retry can overwrite a pinned buffer in flight.
     bool mark_h2d_pinned(cudaStream_t st) {
-        if (cudaEventRecord(ev_state_dma, st) != cudaSuccess) return false;
+        if (cudaEventRecord(ev_state_dma, st) == cudaSuccess) {
+            state_dma_pending = true;
+            state_dma_drain = nullptr;
+            return true;
+        }
+        if (cudaStreamSynchronize(st) == cudaSuccess) {
+            state_dma_pending = false;
+            state_dma_drain = nullptr;
+            return true;
+        }
         state_dma_pending = true;
-        return true;
+        state_dma_drain = st;
+        return false;
     }
 
     bool finish_side_commit() {
@@ -851,27 +872,23 @@ struct KimiEngine {
         if (!wait_h2d_pinned()) return false;
         last_host_state = s;
         std::memcpy(h_pinned_state, &s, sizeof(KimiStepState));
-        if (cudaMemcpyAsync(d_state, h_pinned_state, sizeof(KimiStepState),
-                            cudaMemcpyHostToDevice, st) != cudaSuccess) {
-            return false;
-        }
-        if (d_edv_path_prob != nullptr && (edv_path_prob != nullptr || (edv_armed && !edv_keep))) {
+        bool copied = cudaMemcpyAsync(d_state, h_pinned_state, sizeof(KimiStepState),
+                                      cudaMemcpyHostToDevice, st) == cudaSuccess;
+        if (copied && d_edv_path_prob != nullptr && (edv_path_prob != nullptr || (edv_armed && !edv_keep))) {
             const uint32_t rows = std::min<uint32_t>(s.active_rows, KIMI_MAX_DECODE_M);
             for (uint32_t i = 0u; i < KIMI_MAX_DECODE_M; i++) {
                 h_pinned_edv_path_prob[i] = (edv_path_prob != nullptr && i < rows) ? edv_path_prob[i] : 0.0f;
             }
             if (edv_path_prob != nullptr) h_pinned_edv_path_prob[0] = 1.0f;
-            if (cudaMemcpyAsync(d_edv_path_prob, h_pinned_edv_path_prob, KIMI_MAX_DECODE_M * sizeof(float),
-                                cudaMemcpyHostToDevice, st) != cudaSuccess) {
-                // The d_state DMA above is already queued from h_pinned_state: fence it (event, else drain the
-                // stream) so the next wait_h2d_pinned() cannot let the host overwrite the pinned buffer in flight.
-                // edv_armed keeps its old value, so the next upload retries the disarm.
-                if (!mark_h2d_pinned(st)) (void)cudaStreamSynchronize(st);
-                return false;
-            }
-            edv_armed = (edv_path_prob != nullptr);
+            copied = cudaMemcpyAsync(d_edv_path_prob, h_pinned_edv_path_prob, KIMI_MAX_DECODE_M * sizeof(float),
+                                     cudaMemcpyHostToDevice, st) == cudaSuccess;
+            // On failure edv_armed keeps its old value, so the next upload retries the disarm.
+            if (copied) edv_armed = (edv_path_prob != nullptr);
         }
-        return mark_h2d_pinned(st);
+        // One fence for whatever was queued from the pinned buffers (d_state and the optional path_prob), on success
+        // and on failure alike: event, else stream drain, else the fence stays pending (see mark_h2d_pinned).
+        const bool fenced = mark_h2d_pinned(st);
+        return copied && fenced;
     }
 
     bool upload_step_state(const KimiStepState& s, const float* edv_path_prob = nullptr) {
