@@ -11,12 +11,22 @@ uint32_t get_synced_dsa_scr_cap(const BatchExecArena* ba);
 uint32_t get_synced_dsa_scr_rows(const BatchExecArena* ba);
 void     note_synced_dsa_scr(const BatchExecArena* ba, uint32_t need_keys, uint32_t need_rows);
 void     reset_synced_dsa_scr(const BatchExecArena* ba);
+bool     decode_graph_cache_legacy();
 
 KimiEngine::~KimiEngine() {
     if (comm) kimi_comm_v5_inject_error(comm, COMM_V5_ERR_STOPPED);
     if (stream_main) cudaStreamSynchronize(stream_main);
     if (stream_side) cudaStreamSynchronize(stream_side);
     if (sam_ctx) { sam_grace_free(sam_ctx); sam_ctx = nullptr; }
+    if (c1_graph_stats.captures + c1_graph_stats.replays + batch_graph_stats.captures + batch_graph_stats.replays > 0u) {
+        std::fprintf(stderr,
+                     "[kimi_fast r%u] graph cache totals: c1 captures=%llu replays=%llu capture_ms=%.1f, "
+                     "batch captures=%llu replays=%llu capture_ms=%.1f\n",
+                     cfg.rank, (unsigned long long)c1_graph_stats.captures,
+                     (unsigned long long)c1_graph_stats.replays, double(c1_graph_stats.capture_us) / 1000.0,
+                     (unsigned long long)batch_graph_stats.captures, (unsigned long long)batch_graph_stats.replays,
+                     double(batch_graph_stats.capture_us) / 1000.0);
+    }
     invalidate_batch_decode_graphs();
     if (nvme_cache) { nvme_cache_close(nvme_cache); nvme_cache = nullptr; }
     if (sched) { sched_v7_free(sched); sched = nullptr; }
@@ -1102,7 +1112,10 @@ struct EngineInit {
                                             (((eng->conc_pf_chunk >> SCHED_PAGE_SHIFT) & 0x1Fu) << 1u) |
                                             ((eng->conc_pf_min_rem & 0x1FFFu) << 6u) |
                                             ((eng->conc_pf_dec_burst & 0x7Fu) << 19u) |
-                                            (1u << 27u);
+                                            (1u << 27u) |
+                                            // Per-kind decode graph cache: ranks with different eviction
+                                            // policies disagree on hits and stall in the capture status exchange.
+                                            (kimi::decode_graph_cache_legacy() ? 0u : (1u << 28u));
             std::memcpy(&local_d.spec_dyn_m4_bits, &eng->spec_dyn_m4_conf, sizeof(uint32_t));
             std::memcpy(&local_d.spec_dyn_m8_bits, &eng->spec_dyn_m8_conf, sizeof(uint32_t));
             local_d.decode_split_shared   = eng->opt_decode_split_shared;
@@ -4909,6 +4922,15 @@ int32_t kimi_fast_batch_step_wide(
             uint32_t count = out_results[i].num_tokens;
             if (count > KIMI_BATCH_MAX_STEP_TOKENS)
                 std::copy_n(eng->result_tail[active_seqs[i]], count - KIMI_BATCH_MAX_STEP_TOKENS, tail[i]);
+        }
+    }
+    if (rc == KIMI_BATCH_OK) {
+        for (uint32_t i = 0; i < n_active; ++i) {
+            uint64_t* gs = out_results[i].graph_stats;
+            gs[KIMI_BATCH_GSTAT_C1_CAPTURES]    = eng->c1_graph_stats.captures;
+            gs[KIMI_BATCH_GSTAT_C1_REPLAYS]     = eng->c1_graph_stats.replays;
+            gs[KIMI_BATCH_GSTAT_BATCH_CAPTURES] = eng->batch_graph_stats.captures;
+            gs[KIMI_BATCH_GSTAT_BATCH_REPLAYS]  = eng->batch_graph_stats.replays;
         }
     }
     return rc;

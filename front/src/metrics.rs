@@ -1,4 +1,4 @@
-use crate::ffi::PrefixCacheCounters;
+use crate::ffi::{GraphCacheCounters, PrefixCacheCounters};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -16,18 +16,25 @@ pub struct Metrics {
     spec_draft_tokens_total: AtomicU64,
     spec_accepted_tokens_total: AtomicU64,
     prefix_counters: Arc<PrefixCacheCounters>,
+    graph_counters: Arc<GraphCacheCounters>,
     batch_concurrency_max: AtomicU64,
 }
 
 impl Metrics {
     pub fn new(kv_cache_tokens: u64) -> Self {
-        Self::with_engine_counters(kv_cache_tokens, 1, Arc::new(PrefixCacheCounters::default()))
+        Self::with_engine_counters(
+            kv_cache_tokens,
+            1,
+            Arc::new(PrefixCacheCounters::default()),
+            Arc::new(GraphCacheCounters::default()),
+        )
     }
 
     pub fn with_engine_counters(
         kv_cache_tokens: u64,
         max_concurrency: u64,
         prefix_counters: Arc<PrefixCacheCounters>,
+        graph_counters: Arc<GraphCacheCounters>,
     ) -> Self {
         Self {
             kv_cache_size_tokens: AtomicU64::new(kv_cache_tokens),
@@ -41,6 +48,7 @@ impl Metrics {
             spec_draft_tokens_total: AtomicU64::new(0),
             spec_accepted_tokens_total: AtomicU64::new(0),
             prefix_counters,
+            graph_counters,
             batch_concurrency_max: AtomicU64::new(max_concurrency.max(1)),
         }
     }
@@ -100,6 +108,11 @@ impl Metrics {
         let pc_hits = self.prefix_counters.hits_total.load(Ordering::Relaxed);
         let pc_toks = self.prefix_counters.tokens_total.load(Ordering::Relaxed);
         let max_c = self.batch_concurrency_max.load(Ordering::Relaxed);
+        let g = &self.graph_counters;
+        let c1_cap = g.c1_captures.load(Ordering::Relaxed);
+        let c1_rep = g.c1_replays.load(Ordering::Relaxed);
+        let b_cap = g.batch_captures.load(Ordering::Relaxed);
+        let b_rep = g.batch_replays.load(Ordering::Relaxed);
         format!(
             "# HELP vllm:kv_cache_size_tokens KV cache capacity in tokens.\n\
              # TYPE vllm:kv_cache_size_tokens gauge\n\
@@ -169,7 +182,15 @@ impl Metrics {
              tessera:prefix_cache_tokens_total {pc_toks}\n\
              # HELP tessera:batch_concurrency_max Maximum concurrent sequences supported.\n\
              # TYPE tessera:batch_concurrency_max gauge\n\
-             tessera:batch_concurrency_max {max_c}\n"
+             tessera:batch_concurrency_max {max_c}\n\
+             # HELP kimi_fast:graph_captures_total Decode CUDA graphs captured on rank 0, by cache.\n\
+             # TYPE kimi_fast:graph_captures_total counter\n\
+             kimi_fast:graph_captures_total{{cache=\"c1\"}} {c1_cap}\n\
+             kimi_fast:graph_captures_total{{cache=\"batch\"}} {b_cap}\n\
+             # HELP kimi_fast:graph_replays_total Cached decode CUDA graphs replayed on rank 0, by cache.\n\
+             # TYPE kimi_fast:graph_replays_total counter\n\
+             kimi_fast:graph_replays_total{{cache=\"c1\"}} {c1_rep}\n\
+             kimi_fast:graph_replays_total{{cache=\"batch\"}} {b_rep}\n"
         )
     }
 }

@@ -48,6 +48,25 @@ impl PrefixCacheCounters {
     }
 }
 
+/// Rank-0 decode CUDA-graph cache counters, copied from `KimiBatchSeqResult::graph_stats` after every
+/// successful batch step (the engine keeps the cumulative totals).
+#[derive(Default)]
+pub struct GraphCacheCounters {
+    pub c1_captures: AtomicU64,
+    pub c1_replays: AtomicU64,
+    pub batch_captures: AtomicU64,
+    pub batch_replays: AtomicU64,
+}
+
+impl GraphCacheCounters {
+    pub fn record(&self, stats: &[u64; 4]) {
+        self.c1_captures.store(stats[0], Ordering::Relaxed);
+        self.c1_replays.store(stats[1], Ordering::Relaxed);
+        self.batch_captures.store(stats[2], Ordering::Relaxed);
+        self.batch_replays.store(stats[3], Ordering::Relaxed);
+    }
+}
+
 #[repr(C)]
 pub struct KimiFastHandle {
     _opaque: [u8; 0],
@@ -196,7 +215,8 @@ pub struct KimiBatchSeqResult {
     pub flags: u32,
     pub status: i32,
     pub reserved0: u32,
-    pub reserved: [u64; 4],
+    /// `KIMI_BATCH_GSTAT_*` decode graph cache counters (zero from a library that predates them).
+    pub graph_stats: [u64; 4],
 }
 
 impl KimiBatchSeqResult {
@@ -221,7 +241,7 @@ impl Default for KimiBatchSeqResult {
             flags: 0,
             status: 0,
             reserved0: 0,
-            reserved: [0; 4],
+            graph_stats: [0; 4],
         }
     }
 }
@@ -807,6 +827,7 @@ impl BatchScheduler {
         max_concurrency: usize,
         healthy: Arc<AtomicBool>,
         prefix_counters: Arc<PrefixCacheCounters>,
+        graph_counters: Arc<GraphCacheCounters>,
     ) -> Result<Self, String> {
         let inbox = Arc::new((
             Mutex::new(SchedInbox {
@@ -829,6 +850,7 @@ impl BatchScheduler {
                     inbox_bg,
                     healthy,
                     prefix_counters,
+                    graph_counters,
                     steps_bg,
                 );
             })
@@ -1146,6 +1168,7 @@ fn run_batch_worker(
     inbox: Arc<(Mutex<SchedInbox>, Condvar)>,
     healthy: Arc<AtomicBool>,
     prefix_counters: Arc<PrefixCacheCounters>,
+    graph_counters: Arc<GraphCacheCounters>,
     steps: Arc<AtomicU64>,
 ) {
     let mut pending: VecDeque<PendingBatchReq> = VecDeque::new();
@@ -1304,6 +1327,7 @@ fn run_batch_worker(
             continue;
         }
         steps.fetch_add(1, Ordering::Release);
+        graph_counters.record(&results[0].graph_stats);
 
         // 5. Route per-sequence results back to each async HTTP handler and release finished/cancelled seqs.
         let mut finished_indices: Vec<usize> = Vec::new();
@@ -1352,6 +1376,7 @@ pub struct FastEngine {
     mode: EngineMode,
     healthy: Arc<AtomicBool>,
     prefix_counters: Arc<PrefixCacheCounters>,
+    graph_counters: Arc<GraphCacheCounters>,
     pub caps: EngineCaps,
     pub max_batch_rows: usize,
     pub spec_len: usize,
@@ -1481,6 +1506,7 @@ impl FastEngine {
         };
         let healthy = Arc::new(AtomicBool::new(true));
         let prefix_counters = Arc::new(PrefixCacheCounters::default());
+        let graph_counters = Arc::new(GraphCacheCounters::default());
 
         // Follower ranks (rank > 0) stay in SingleStream mode to call `run_follower`.
         let (mode, caps) = if p.rank == 0 && caps.supports_batching && !force_single {
@@ -1491,6 +1517,7 @@ impl FastEngine {
                 caps.max_concurrency as usize,
                 healthy.clone(),
                 prefix_counters.clone(),
+                graph_counters.clone(),
             )?;
             (EngineMode::Batched(sched), caps)
         } else {
@@ -1504,6 +1531,7 @@ impl FastEngine {
             mode,
             healthy,
             prefix_counters,
+            graph_counters,
             caps,
             max_batch_rows: aligned_chunk,
             spec_len: p.spec_len.clamp(1, KIMI_MAX_DECODE_M),
@@ -1518,6 +1546,10 @@ impl FastEngine {
 
     pub fn prefix_counters(&self) -> Arc<PrefixCacheCounters> {
         self.prefix_counters.clone()
+    }
+
+    pub fn graph_counters(&self) -> Arc<GraphCacheCounters> {
+        self.graph_counters.clone()
     }
 
     /// Submits a request to the async continuous-batching scheduler (zero global mutex!).
@@ -2107,7 +2139,7 @@ mod tests {
         assert_eq!(offset_of!(KimiBatchSeqResult, flags), 84);
         assert_eq!(offset_of!(KimiBatchSeqResult, status), 88);
         assert_eq!(offset_of!(KimiBatchSeqResult, reserved0), 92);
-        assert_eq!(offset_of!(KimiBatchSeqResult, reserved), 96);
+        assert_eq!(offset_of!(KimiBatchSeqResult, graph_stats), 96);
 
         assert_eq!(align_of::<KimiTokenLogprob>(), 4);
         assert_eq!(size_of::<KimiTokenLogprob>(), 176);

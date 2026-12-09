@@ -802,6 +802,10 @@ int32_t kimi_fast_batch_step(
         KimiBatchSeqResult* res = &out_results[i];
         memset(res, 0, sizeof(*res));
         res->seq_id = sid;
+        res->graph_stats[KIMI_BATCH_GSTAT_C1_CAPTURES]    = 3u;
+        res->graph_stats[KIMI_BATCH_GSTAT_C1_REPLAYS]     = 97u;
+        res->graph_stats[KIMI_BATCH_GSTAT_BATCH_CAPTURES] = 2u;
+        res->graph_stats[KIMI_BATCH_GSTAT_BATCH_REPLAYS]  = 41u;
         if (sid >= KIMI_BATCH_MAX_CONCURRENCY || !h->slots[sid].active) {
             res->status = KIMI_BATCH_ERR_NOT_FOUND;
             continue;
@@ -1389,6 +1393,64 @@ async fn continuous_batching_c8_prefix_cache_stochastic_and_cancellation() {
     );
 
     drop(state);
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[tokio::test]
+async fn batch_step_graph_cache_counters_reach_metrics() {
+    let tmp = std::env::temp_dir().join(format!("kimi_serve_gstat_test_{}", std::process::id()));
+    std::fs::create_dir_all(&tmp).unwrap();
+    let lib_path = build_mock_batch_lib(&tmp);
+    let lib = KimiFastLib::load(Some(&lib_path)).unwrap();
+    let engine = FastEngine::open(
+        lib,
+        &InitParams {
+            rank: 0,
+            world_size: 1,
+            max_context: 262_144,
+            max_batch_rows: 1536,
+            enable_ec_mxfp8: false,
+            enable_dspark: true,
+            enable_l2_prefetch: true,
+            pack_path: &tmp,
+            rdma_devs: "",
+            peers: "",
+            spec_len: 4,
+            tree_budget: Some(4),
+        },
+    )
+    .unwrap();
+    assert!(engine.supports_batching());
+    let state = Arc::new(AppState::new(
+        "kimi-k3.1-pro".into(),
+        262_144,
+        262_144,
+        engine,
+        mock_batch_tokenizer(),
+    ));
+
+    let req = serde_json::to_vec(&json!({
+        "messages": [{"role": "user", "content": "Hi"}],
+        "max_tokens": 8
+    }))
+    .unwrap();
+    let (st, _) =
+        read_body(dispatch(Method::POST, "/v1/chat/completions", &req, state.clone()).await).await;
+    assert_eq!(st, StatusCode::OK);
+
+    // The mock reports graph_stats {3, 97, 2, 41} in every result.
+    let (st_m, metrics) =
+        read_body(dispatch(Method::GET, "/metrics", b"", state.clone()).await).await;
+    assert_eq!(st_m, StatusCode::OK);
+    for needle in [
+        "# TYPE kimi_fast:graph_captures_total counter",
+        "kimi_fast:graph_captures_total{cache=\"c1\"} 3",
+        "kimi_fast:graph_replays_total{cache=\"c1\"} 97",
+        "kimi_fast:graph_captures_total{cache=\"batch\"} 2",
+        "kimi_fast:graph_replays_total{cache=\"batch\"} 41",
+    ] {
+        assert!(metrics.contains(needle), "missing {needle} in:\n{metrics}");
+    }
     let _ = std::fs::remove_dir_all(&tmp);
 }
 
