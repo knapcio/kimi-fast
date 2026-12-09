@@ -3859,9 +3859,23 @@ static bool test_multi_lane_kda_tip_retention() {
     }
     for (uint32_t l = 1u; l < NLANES; l++) release_lane(l);
 
-    // Direct reclaim check: thinning must prefer remaining interior checkpoints over unpinned tips.
+    // Direct reclaim check: thinning must prefer remaining interior checkpoints over unpinned tips,
+    // keep KV blocks intact, and stay lockstep identical across all 6 ranks.
+    const uint32_t blks_before_reclaim = sched_v7_prefix_cache_num_blocks(engs[0]);
+    const uint64_t thin_before_reclaim = engs[0]->prefix_cache.total_thinned_kda_ckpts;
     for (uint32_t r = 0u; r < NRANKS; r++) {
-        (void)sched_v7_prefix_cache_reclaim_kda_slots(engs[r], 1u);
+        const uint32_t got = sched_v7_prefix_cache_reclaim_kda_slots(engs[r], 1u);
+        if (got != 1u || sched_v7_prefix_cache_num_blocks(engs[r]) != blks_before_reclaim ||
+            engs[r]->prefix_cache.total_thinned_kda_ckpts != thin_before_reclaim + 1ull ||
+            engs[r]->prefix_cache.last_thinned_node_id != engs[0]->prefix_cache.last_thinned_node_id ||
+            engs[r]->kda_pool.free_list != engs[0]->kda_pool.free_list) {
+            std::fprintf(stderr, "FAIL: Test 8 direct reclaim rank=%u got=%u thin=%llu/%llu blks=%u/%u!\n",
+                         r, got, (unsigned long long)engs[r]->prefix_cache.total_thinned_kda_ckpts,
+                         (unsigned long long)(thin_before_reclaim + 1ull),
+                         sched_v7_prefix_cache_num_blocks(engs[r]), blks_before_reclaim);
+            cleanup();
+            return false;
+        }
     }
 
     // Turn 2 on ALL 4 lanes (+128 new tokens each): EVERY lane MUST hit 288/288 blocks with exact KDA ckpt!
@@ -3881,6 +3895,55 @@ static bool test_multi_lane_kda_tip_retention() {
             return false;
         }
         release_lane(l);
+    }
+
+    // Sub-case 8b: When zero interior checkpoints exist (each conversation is a single 1-block tip),
+    // registration under KDA pressure must detach the oldest unpinned tip KDA slot while preserving all KV blocks!
+    {
+        SchedConfig sc = sched_v7_default_config(SCHED_KV_BF16_EXACT);
+        sc.max_seqs = 8u;
+        sc.world_size = NRANKS;
+        sc.rank = 0u;
+        sc.allocate_gpu_slabs = 0u;
+        sc.kv_phys_pages = 128u;
+        sc.kda_slab_slots = 6u;  // live_seqs=1 -> working_reserve=4 -> max_prefix_kda = 2 tips!
+        sc.max_seq_pages = 32u;
+        SchedEngine* e = nullptr;
+        if (sched_v7_init(&sc, &e) != SCHED_OK) { cleanup(); return false; }
+        sched_v7_set_inplace_non_speculative(e, 0u);
+        sched_v7_set_lockstep_reclaim(e, 1u);
+        for (uint32_t s = 0u; s < 3u; s++) {
+            std::vector<uint32_t> p(256u);
+            for (uint32_t t = 0u; t < 256u; t++) p[t] = 700000u + s * 512u + t;
+            uint32_t sid = SCHED_INVALID_SEQ, ks = SCHED_INVALID_SLOT, ns = 0u;
+            if (sched_v7_seq_create(e, p.data(), 256u, 4u, 3000ull + s, 1u, &sid, nullptr) != SCHED_OK ||
+                sched_v7_c1_prepare_step(e, sid, 256u, 1u, 1u, &ks, &ns, 0) != SCHED_OK) {
+                sched_v7_free(e); cleanup(); return false;
+            }
+            sched_v7_reclaim_retired_slots(e, sched_v7_current_epoch(e));
+            if (sched_v7_c1_finalize_step(e, sid, nullptr, 256u, 1u, 1u, ks, 0) != SCHED_OK) {
+                sched_v7_free(e); cleanup(); return false;
+            }
+            sched_v7_seq_release(e, sid, 0);
+            sched_v7_reclaim_retired_slots(e, sched_v7_current_epoch(e));
+        }
+        uint32_t kda_cnt = 0u;
+        for (const auto& kv : e->prefix_cache.nodes) {
+            if (kv.second->kda_ckpt_slot != SCHED_INVALID_SLOT) kda_cnt++;
+        }
+        const uint32_t blks = sched_v7_prefix_cache_num_blocks(e);
+        const bool ok8b = (blks == 3u && kda_cnt == 2u && e->prefix_cache.total_thinned_kda_ckpts == 0ull);
+        sched_v7_prefix_cache_evict_lru(e, ~0ull);
+        sched_v7_reclaim_retired_slots(e, sched_v7_current_epoch(e));
+        SchedMemUsage u{};
+        sched_v7_get_mem_usage(e, &u);
+        sched_v7_free(e);
+        if (!ok8b || u.kv_pages_used != 0u || u.kda_slots_used != 0u) {
+            std::fprintf(stderr, "FAIL: Test 8b unpinned detach fallback blks=%u kda=%u kv_leak=%u kda_leak=%u!\n",
+                         blks, kda_cnt, u.kv_pages_used, u.kda_slots_used);
+            cleanup();
+            return false;
+        }
     }
 
     for (uint32_t r = 0u; r < NRANKS; r++) {
