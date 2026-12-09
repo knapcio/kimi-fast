@@ -1190,7 +1190,7 @@ struct KimiEngine {
     void post_attn_prefetch(const LoadedLayer& L, uint32_t pf_cap, const void*& p, uint32_t& bytes) const;
     void record_moe_ffn_tail(const LoadedLayer& L, uint32_t l, cudaStream_t st, uint32_t rows, uint32_t max_groups,
                              __nv_bfloat16* prefix_ptr, const void* pf_next_attn, uint32_t pf_next_attn_b,
-                             ProfileAcc* prof, cudaEvent_t& e_cur);
+                             ProfileAcc* prof, cudaEvent_t& e_cur, bool allow_routed_fuse = true);
     void record_pass(cudaStream_t st, uint32_t max_m, uint32_t max_groups,
                      bool inplace_kda, bool tree_mla, bool with_head,
                      ProfileAcc* prof = nullptr, bool with_greedy_argmax = true);
