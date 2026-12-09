@@ -966,7 +966,7 @@ struct Probe {
     uint32_t pos;
     uint64_t digest;
     DSparkDraftTree fused;
-    uint32_t fuse_mask, bypassed, copy_n;
+    uint32_t fuse_mask, bypassed, copy_n, copy_match;
     DSparkDraftTree bypass;
     uint32_t copy[64];
 };
@@ -982,13 +982,14 @@ Probe probe(const SeqSam& s, const std::vector<uint32_t>& tokens, uint32_t pos) 
     const uint32_t* h = s.history.tail(64u, &h_len);
     SamFuseStats st{};
     sam_grace_try_bypass(s.sam, h, h_len, tokens[pos], pos, 8u, 1u, &p.bypass, nullptr, &st, &p.bypassed);
-    p.copy_n = sam_grace_wide_copy(s.sam, tokens.data(), pos, p.copy, 63u, 1u);
+    p.copy_n = sam_grace_wide_copy(s.sam, tokens.data(), pos, p.copy, 63u, 1u, &p.copy_match);
     return p;
 }
 
 bool same_probe(const Probe& a, const Probe& b) {
     return a.pos == b.pos && a.digest == b.digest && same_tree(a.fused, b.fused) && a.fuse_mask == b.fuse_mask &&
            a.bypassed == b.bypassed && (!a.bypassed || same_tree(a.bypass, b.bypass)) && a.copy_n == b.copy_n &&
+           a.copy_match == b.copy_match &&
            std::memcmp(a.copy, b.copy, sizeof(uint32_t) * a.copy_n) == 0;
 }
 
