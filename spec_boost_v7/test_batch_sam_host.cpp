@@ -25,23 +25,35 @@
 //  13. The token bound is the scheduler's page capacity, not the logical context: at (bound, bound + 1) the index
 //      catches up exactly to the bound and stops there, the reserved token list holds bound + root, and a step's
 //      reserve need never exceeds it.
+//  14. A sequence acquired with a 100K-token cached prefix and a 300-token suffix: the prefix is ingested on the
+//      helper thread during the prefill pass, and at the first decode step the index holds the committed position
+//      and the query gate is open (fusion proposes); without it the gate stays closed for 70+ steps.
+//  15. The helper's index equals the synchronous ingest of the same prefix (history, SAM answers, fused trees) for
+//      random prompts, several jobs queued at once.
+//  16. A slowed helper: the first access to the index waits for the job (join, not poll) and sees it complete.
+//  17. The helper's ingest allocates nothing.
+//  18. Release while the helper still runs waits for it; slot reuse and table teardown with queued jobs are clean.
 //
 // Build: make -C spec_boost_v7 test_batch_sam_host                (CUDA headers from CUDA_HOME)
 //        make -C spec_boost_v7 test_batch_sam_host HOST_STUBS=1   (no CUDA toolkit required)
 #include "seq_sam.hpp"
 
 #include <algorithm>
+#include <atomic>
+#include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <new>
+#include <random>
+#include <thread>
 #include <vector>
 
-// Allocation counter for [11].
-static bool g_count_allocs = false;
-static size_t g_allocs = 0u;
+// Allocation counter for [11] and [17] (any thread).
+static std::atomic<bool> g_count_allocs{false};
+static std::atomic<size_t> g_allocs{0u};
 static void* counted_alloc(std::size_t n) {
-    if (g_count_allocs) g_allocs++;
+    if (g_count_allocs.load()) g_allocs++;
     if (void* p = std::malloc(n ? n : 1u)) return p;
     throw std::bad_alloc();
 }
@@ -580,7 +592,7 @@ void test_no_allocation_after_attach() {
     tab.detach(a.sid);  // release frees; the context becomes the spare
     tab.attach(6u);     // reuse of the spare
     g_count_allocs = false;
-    CHECK(g_allocs == 0u, "%zu allocation(s) after attach", g_allocs);
+    CHECK(g_allocs == 0u, "%zu allocation(s) after attach", g_allocs.load());
     CHECK(sb.size() + 1u >= 80000u && tab.get(6u) != nullptr, "the run crossed SAM rebuilds (b at %u)", sb.size());
 }
 
@@ -642,6 +654,189 @@ void test_token_bound() {
     CHECK(!s.sync(all, bound + 1u) && s.size() == bound, "bound + 1 is not indexed (%u)", s.size());
 }
 
+// A prompt with exact repeats (code read twice, JSON shapes): `n` tokens.
+std::vector<uint32_t> agent_prompt(uint32_t n, uint32_t seed) {
+    std::mt19937 g(seed);
+    std::vector<std::vector<uint32_t>> files;
+    std::vector<uint32_t> out;
+    out.reserve(n);
+    while (out.size() < n) {
+        if (files.empty() || g() % 10u < 4u) {
+            std::vector<uint32_t> f(100u + g() % 400u);
+            for (auto& t : f) t = 100u + g() % 5000u;
+            files.push_back(f);
+            out.insert(out.end(), f.begin(), f.end());
+        } else {
+            const auto& f = files[g() % files.size()];
+            out.insert(out.end(), f.begin(), f.end());
+        }
+    }
+    out.resize(n);
+    return out;
+}
+
+bool same_index(const SeqSam& a, const SeqSam& b) {
+    if (a.history.tokens() != b.history.tokens()) return false;
+    const auto& h = a.history.tokens();
+    for (uint32_t len : {1u, 4u, 16u, 64u}) {
+        for (uint32_t back : {0u, 7u, 300u}) {
+            if (h.size() < size_t(len) + back) continue;
+            const uint32_t* tail = h.data() + h.size() - back - len;
+            SamQueryResult q1{}, q2{};
+            sam_grace_query(a.sam, tail, len, &q1);
+            sam_grace_query(b.sam, tail, len, &q2);
+            if (std::memcmp(&q1, &q2, sizeof(q1)) != 0) return false;
+            DSparkDraftTree f1 = dspark_tree(tail[len - 1u], 8u, 0u, 3u), f2 = f1;
+            SamFuseStats s1{}, s2{};
+            sam_grace_fuse_tree(a.sam, tail, len, 8u, 1u, &f1, nullptr, &s1);
+            sam_grace_fuse_tree(b.sam, tail, len, 8u, 1u, &f2, nullptr, &s2);
+            if (!same_tree(f1, f2) || s1.sam_node_mask != s2.sam_node_mask) return false;
+        }
+    }
+    return true;
+}
+
+const int kNoCores[2] = {-1, -1};
+
+void test_hit_first_decode_step() {
+    std::printf("[14] 100K cached prefix + 300-token suffix: gate open at the first decode step\n");
+    using kimi::spec_boost::kSeqSamPrefillTokens;
+    const uint32_t hit = 100000u, n_prompt = 100300u;
+    // The answer re-emits a passage of the cached prefix (a file the agent read), as in a tool-call turn.
+    auto text = agent_prompt(n_prompt, 14u);
+    text.insert(text.end(), text.begin() + 90000, text.begin() + 90200);
+    for (bool with_ingest : {true, false}) {
+        Table tab;
+        tab.enable(engine_cfg());
+        CHECK(tab.start_worker(kNoCores), "helper started");
+        const std::vector<uint32_t> prompt(text.begin(), text.begin() + n_prompt);
+        SeqSam* idx = &attach(tab, 1u, n_prompt + 1000u);
+        if (with_ingest) tab.ingest_prefix_async(1u, prompt.data(), hit);  // acquire, after the fence
+        // Prefill pass of the 300-token suffix, then its finalize (KimiEngine::prefill_chunk_committed).
+        idx = tab.get(1u);
+        idx->sync(prompt, n_prompt, kSeqSamPrefillTokens);
+        std::vector<uint32_t> all(prompt);
+        all.reserve(n_prompt + 200u);
+        all.push_back(text[n_prompt]);  // the first token: the pending root
+        uint32_t closed = 0u, fused = 0u;
+        kimi::spec_boost::SeqSamObs obs;
+        for (uint32_t step = 0u; step < 8u; step++) {
+            const bool open = idx->size() + 1u == all.size();  // KimiEngine::c1_sam()
+            closed += open ? 0u : 1u;
+            DSparkDraftTree t = dspark_tree(all.back(), 8u, uint32_t(all.size() - 1u), 1u);
+            fused += fuse_seq_draft(idx, uint32_t(all.size() - 1u), 8u, t) != 0u ? 1u : 0u;
+            for (int j = 0; j < 3; j++) all.push_back(text[all.size()]);
+            kimi::spec_boost::seq_sam_c1_commit(*idx, obs, all, uint32_t(all.size() - 1u));
+        }
+        if (with_ingest) {
+            CHECK(closed == 0u && fused > 0u, "gate open from step 1 (closed %u of 8, fused %u)", closed, fused);
+        } else {
+            CHECK(closed == 8u, "without the prefix ingest the gate stays closed (%u of 8)", closed);
+        }
+        std::printf("  %s: gate closed in %u of 8 steps, SAM proposals in %u\n",
+                    with_ingest ? "prefix ingested at acquire" : "no prefix ingest", closed, fused);
+    }
+}
+
+void test_async_matches_sync() {
+    std::printf("[15] helper ingest equals the synchronous reference\n");
+    Table async_tab, sync_tab;
+    async_tab.enable(engine_cfg());
+    sync_tab.enable(engine_cfg());
+    CHECK(async_tab.start_worker(kNoCores), "helper started");
+    std::mt19937 g(15u);
+    std::vector<std::vector<uint32_t>> prompts;
+    for (uint32_t i = 0u; i < 6u; i++) {
+        const uint32_t n = (i == 5u) ? 200000u : 1u + g() % 60000u;
+        prompts.push_back(agent_prompt(n, 100u + i));
+    }
+    for (uint32_t i = 0u; i < prompts.size(); i++) {  // all queued before any is read
+        attach(async_tab, i, uint32_t(prompts[i].size()));
+        async_tab.ingest_prefix_async(i, prompts[i].data(), uint32_t(prompts[i].size()));
+    }
+    for (uint32_t i = 0u; i < prompts.size(); i++) {
+        attach(sync_tab, i, uint32_t(prompts[i].size()));
+        sync_tab.get(i)->ingest_prefix(prompts[i].data(), uint32_t(prompts[i].size()));
+        CHECK(same_index(*async_tab.get(i), *sync_tab.get(i)), "prompt %u (%zu tokens): same index", i,
+              prompts[i].size());
+        CHECK(async_tab.get(i)->size() == prompts[i].size(), "prompt %u: history holds the prefix", i);
+    }
+}
+
+struct SlowHook {
+    std::atomic<uint32_t> ran{0u};
+    uint32_t sleep_ms = 150u;
+};
+void slow_hook(void* arg) {
+    auto* h = static_cast<SlowHook*>(arg);
+    std::this_thread::sleep_for(std::chrono::milliseconds(h->sleep_ms));
+    h->ran++;
+}
+
+void test_join_before_use() {
+    std::printf("[16] the first access waits for a slowed helper\n");
+    Table tab;
+    tab.enable(engine_cfg());
+    SlowHook hook;
+    tab.set_job_hook(slow_hook, &hook);
+    CHECK(tab.start_worker(kNoCores), "helper started");
+    const auto prompt = agent_prompt(50000u, 16u);
+    attach(tab, 2u, 60000u);
+    tab.ingest_prefix_async(2u, prompt.data(), 50000u);
+    CHECK(tab.ingest_pending(2u) && tab.attached(2u), "job pending, index present without waiting");
+    const auto t0 = std::chrono::steady_clock::now();
+    const SeqSam* s = tab.get(2u);
+    const double waited = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+    CHECK(hook.ran == 1u && s && s->size() == 50000u && !tab.ingest_pending(2u),
+          "get() returned a complete index (%u tokens) after the job", s ? s->size() : 0u);
+    CHECK(waited >= 100.0, "get() waited %.1f ms for the job", waited);
+    std::printf("  get() joined after %.1f ms\n", waited);
+}
+
+void test_ingest_allocates_nothing() {
+    std::printf("[17] the helper's ingest allocates nothing\n");
+    Table tab;
+    tab.enable(engine_cfg());
+    CHECK(tab.start_worker(kNoCores), "helper started");
+    const auto p1 = agent_prompt(120000u, 171u), p2 = agent_prompt(9000u, 172u);
+    attach(tab, 3u, 130000u);
+    attach(tab, 4u, 10000u);
+    g_allocs = 0u;
+    g_count_allocs = true;
+    tab.ingest_prefix_async(3u, p1.data(), 120000u);
+    tab.ingest_prefix_async(4u, p2.data(), 9000u);
+    const bool done = tab.get(3u) && tab.get(4u);
+    g_count_allocs = false;
+    CHECK(done && g_allocs == 0u, "%zu allocation(s) during the helper's ingest", g_allocs.load());
+}
+
+void test_release_while_running() {
+    std::printf("[18] release, reuse and teardown while the helper runs\n");
+    const auto prompt = agent_prompt(40000u, 18u);
+    SlowHook hook;
+    hook.sleep_ms = 100u;
+    {
+        Table tab;
+        tab.enable(engine_cfg());
+        tab.set_job_hook(slow_hook, &hook);
+        CHECK(tab.start_worker(kNoCores), "helper started");
+        attach(tab, 5u, 50000u);
+        tab.ingest_prefix_async(5u, prompt.data(), 40000u);
+        tab.detach(5u);  // release (or cancel) while the job runs: waits for it
+        CHECK(hook.ran == 1u && !tab.attached(5u) && tab.has_spare() && tab.retained_tokens() == 0u,
+              "release waited for the job and returned the context");
+        SeqSam& reused = attach(tab, 5u, 50000u);  // slot reuse: a fresh, empty index
+        CHECK(reused.size() == 0u, "reused slot starts empty");
+        tab.ingest_prefix_async(5u, prompt.data(), 1000u);
+        CHECK(tab.get(5u)->size() == 1000u, "reused slot gets its own prefix");
+        attach(tab, 6u, 50000u);
+        attach(tab, 7u, 50000u);
+        tab.ingest_prefix_async(6u, prompt.data(), 40000u);
+        tab.ingest_prefix_async(7u, prompt.data(), 30000u);
+    }  // teardown with queued jobs: the helper finishes them, then exits
+    CHECK(hook.ran == 4u, "teardown ran the queued jobs (%u)", hook.ran.load());
+}
+
 }  // namespace
 
 int main() {
@@ -658,6 +853,11 @@ int main() {
     test_no_allocation_after_attach();
     test_bypass_mask();
     test_token_bound();
+    test_hit_first_decode_step();
+    test_async_matches_sync();
+    test_join_before_use();
+    test_ingest_allocates_nothing();
+    test_release_while_running();
     if (g_fail) {
         std::printf("test_batch_sam_host: %d check(s) FAILED\n", g_fail);
         return 1;
