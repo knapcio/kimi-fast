@@ -125,6 +125,194 @@ void prefix_cache_unpin_seq(SchedEngine* eng, SequenceState& seq, uint64_t retir
     seq.prefix_cached_blocks = 0u;
 }
 
+namespace {
+
+// Rebuilds the scan topology: roots by ascending id, then children in insertion order.
+void scan_rebuild_topology(PrefixTreeCache& c) {
+    KdaReclaimScan& s = c.reclaim_scan;
+    s.roots.clear();
+    s.order.clear();
+    s.depth.clear();
+    s.parent_idx.clear();
+    for (const auto& kv : c.nodes) {
+        if (kv.second->parent_id == 0ull) s.roots.push_back(kv.first);
+    }
+    std::sort(s.roots.begin(), s.roots.end());
+    auto push = [&s](PrefixNode* n, uint32_t d, uint32_t parent) {
+        n->scan_idx = static_cast<uint32_t>(s.order.size());
+        s.order.push_back(n);
+        s.depth.push_back(d);
+        s.parent_idx.push_back(parent);
+    };
+    for (uint64_t rid : s.roots) {
+        auto it = c.nodes.find(rid);
+        if (it != c.nodes.end()) push(it->second.get(), 1u, SCHED_INVALID_SLOT);
+    }
+    for (size_t i = 0u; i < s.order.size(); i++) {
+        const uint32_t d = s.depth[i];
+        for (uint64_t cid : s.order[i]->children) {
+            auto it = c.nodes.find(cid);
+            if (it != c.nodes.end()) push(it->second.get(), d + 1u, static_cast<uint32_t>(i));
+        }
+    }
+    s.valid = true;
+}
+
+// Fills the cache's reclaim scan for the current tree: each node's depth, the depth and index of its deepest
+// checkpointed proper ancestor, the depth of the checkpoint below it (on a fork the farthest first checkpoint across
+// the children) and the branch checkpoint marks. A branch checkpoint is the deepest checkpoint at or above a node
+// with two or more children: every request that diverges there resumes from it. `fork_parent` is a node about to
+// get one more child and counts as a fork. Only the topology (parents before children) is kept between scans;
+// the victim choice below is a total order, so it does not depend on that order.
+void scan_tree(PrefixTreeCache& c, uint64_t fork_parent) {
+    KdaReclaimScan& s = c.reclaim_scan;
+    if (!s.valid || s.order.size() != c.nodes.size()) scan_rebuild_topology(c);
+    const size_t n = s.order.size();
+    s.prev_ckpt_depth.resize(n);
+    s.ckpt_anc.resize(n);
+    for (size_t i = 0u; i < n; i++) {
+        const uint32_t pi = s.parent_idx[i];
+        if (pi == SCHED_INVALID_SLOT) {
+            s.prev_ckpt_depth[i] = 0u;
+            s.ckpt_anc[i] = SCHED_INVALID_SLOT;
+        } else if (s.order[pi]->kda_ckpt_slot != SCHED_INVALID_SLOT) {
+            s.prev_ckpt_depth[i] = s.depth[pi];
+            s.ckpt_anc[i] = pi;
+        } else {
+            s.prev_ckpt_depth[i] = s.prev_ckpt_depth[pi];
+            s.ckpt_anc[i] = s.ckpt_anc[pi];
+        }
+    }
+    s.next_ckpt.assign(n, 0u);
+    s.branch.assign(n, 0u);
+    for (size_t r = n; r > 0u; r--) {
+        const size_t i = r - 1u;
+        const uint32_t first = (s.order[i]->kda_ckpt_slot != SCHED_INVALID_SLOT) ? s.depth[i] : s.next_ckpt[i];
+        const uint32_t pi = s.parent_idx[i];
+        if (pi != SCHED_INVALID_SLOT && first > s.next_ckpt[pi]) s.next_ckpt[pi] = first;
+    }
+    for (size_t i = 0u; i < n; i++) {
+        const PrefixNode* u = s.order[i];
+        if (u->children.size() + (u->node_id == fork_parent ? 1u : 0u) < 2u) continue;
+        const uint32_t anc = (u->kda_ckpt_slot != SCHED_INVALID_SLOT) ? static_cast<uint32_t>(i) : s.ckpt_anc[i];
+        if (anc != SCHED_INVALID_SLOT) s.branch[anc] = 1u;
+    }
+}
+
+// Keeps the scan topology current for a node just added to the tree (its parent is already in it).
+void scan_add_node(PrefixTreeCache& c, PrefixNode* n) {
+    KdaReclaimScan& s = c.reclaim_scan;
+    if (!s.valid) return;
+    uint32_t pi = SCHED_INVALID_SLOT;
+    if (n->parent_id != 0ull) {
+        auto it = c.nodes.find(n->parent_id);
+        if (it == c.nodes.end() || it->second->scan_idx >= s.order.size() ||
+            s.order[it->second->scan_idx] != it->second.get()) {
+            s.valid = false;
+            return;
+        }
+        pi = it->second->scan_idx;
+    }
+    n->scan_idx = static_cast<uint32_t>(s.order.size());
+    s.order.push_back(n);
+    s.depth.push_back(pi == SCHED_INVALID_SLOT ? 1u : s.depth[pi] + 1u);
+    s.parent_idx.push_back(pi);
+}
+
+// The checkpoint's slot is owned by the prefix cache alone (no sequence root shares it) and is not `exclude_slot`.
+bool cache_owned(const SchedEngine* eng, const PrefixNode* u, uint32_t exclude_slot) {
+    const uint32_t slot = u->kda_ckpt_slot;
+    return slot != SCHED_INVALID_SLOT && slot < eng->kda_pool.total_slots && slot != exclude_slot &&
+           eng->kda_pool.in_prefix_cache[slot] != 0u && eng->kda_pool.refcount[slot] == 1u;
+}
+
+// No GPU work that may still read the slot is pending, so a detach frees it at once.
+bool slot_ready(const SchedEngine* eng, const PrefixNode* u, uint64_t safe_ep) {
+    return std::max(u->last_use_epoch, eng->kda_pool.last_gpu_use_epoch[u->kda_ckpt_slot]) <= safe_ep;
+}
+
+// Interior thinning over a fresh scan: a ready checkpoint with a checkpoint below it, smallest gap (next - prev
+// depth) first, ties by node id. `cur_seq` protects its tip and its two most recent checkpoints. Without
+// `with_branches` branch checkpoints are skipped. With it they rank last, and a branch checkpoint stays eligible
+// after the checkpoints below it are gone: an unpinned descendant may be detached first, and the pin a live
+// sequence holds on the branch would otherwise leave its slot unreclaimable.
+PrefixNode* pick_interior(const SchedEngine* eng, uint64_t safe_ep, const SequenceState* cur_seq,
+                          uint32_t exclude_slot, bool with_branches) {
+    const KdaReclaimScan& s = eng->prefix_cache.reclaim_scan;
+    uint64_t protected_ids[3] = {0ull, 0ull, 0ull};
+    if (cur_seq) {
+        protected_ids[0] = cur_seq->prefix_tip_node;
+        uint32_t n_prot = 0u;
+        for (auto rit = cur_seq->pinned_prefix_nodes.rbegin();
+             rit != cur_seq->pinned_prefix_nodes.rend() && n_prot < 2u; ++rit) {
+            auto it = eng->prefix_cache.nodes.find(*rit);
+            if (it != eng->prefix_cache.nodes.end() && it->second->kda_ckpt_slot != SCHED_INVALID_SLOT) {
+                protected_ids[1u + n_prot++] = it->second->node_id;
+            }
+        }
+    }
+    PrefixNode* victim = nullptr;
+    bool best_branch = true;
+    uint32_t best_gap = std::numeric_limits<uint32_t>::max();
+    uint64_t best_nid = std::numeric_limits<uint64_t>::max();
+    for (size_t i = 0u; i < s.order.size(); i++) {
+        PrefixNode* u = s.order[i];
+        if (!cache_owned(eng, u, exclude_slot) || !slot_ready(eng, u, safe_ep)) continue;
+        if (cur_seq && (u->node_id == protected_ids[0] || u->node_id == protected_ids[1] ||
+                        u->node_id == protected_ids[2])) {
+            continue;
+        }
+        const bool branch = (s.branch[i] != 0u);
+        const bool interior = (s.next_ckpt[i] > s.depth[i]);
+        if (branch ? !with_branches : !interior) continue;
+        const uint32_t gap = interior ? s.next_ckpt[i] - s.prev_ckpt_depth[i] : std::numeric_limits<uint32_t>::max();
+        if (std::tie(branch, gap, u->node_id) < std::tie(best_branch, best_gap, best_nid)) {
+            best_branch = branch;
+            best_gap    = gap;
+            best_nid    = u->node_id;
+            victim      = u;
+        }
+    }
+    return victim;
+}
+
+// Oldest unpinned checkpoint (lru_tick, ties by node id) over a fresh scan, ready slots first; `ready_only`
+// skips slots that GPU work may still read.
+PrefixNode* pick_unpinned(const SchedEngine* eng, uint64_t safe_ep, uint32_t exclude_slot, bool ready_only) {
+    const KdaReclaimScan& s = eng->prefix_cache.reclaim_scan;
+    PrefixNode* victim = nullptr;
+    bool best_late = true;
+    uint64_t best_tick = std::numeric_limits<uint64_t>::max();
+    uint64_t best_nid  = std::numeric_limits<uint64_t>::max();
+    for (PrefixNode* u : s.order) {
+        if (u->pin_count != 0u || !cache_owned(eng, u, exclude_slot)) continue;
+        const bool late = !slot_ready(eng, u, safe_ep);
+        if (late && ready_only) continue;
+        if (std::tie(late, u->lru_tick, u->node_id) < std::tie(best_late, best_tick, best_nid)) {
+            best_late = late;
+            best_tick = u->lru_tick;
+            best_nid  = u->node_id;
+            victim    = u;
+        }
+    }
+    return victim;
+}
+
+// Detaches only the KDA checkpoint: KV page, pins and the radix tree stay intact.
+void detach_kda_ckpt(SchedEngine* eng, PrefixNode* u, bool thinned) {
+    const uint32_t old_slot   = u->kda_ckpt_slot;
+    const uint64_t eff_use_ep = std::max(u->last_use_epoch, eng->kda_pool.last_gpu_use_epoch[old_slot]);
+    u->kda_ckpt_slot = SCHED_INVALID_SLOT;
+    eng->kda_pool.release_safe(old_slot, eff_use_ep, true);
+    eng->reclaim_all(eng->completed_epoch);
+    if (thinned) {
+        eng->prefix_cache.last_thinned_node_id = u->node_id;
+        eng->prefix_cache.total_thinned_kda_ckpts++;
+    }
+}
+
+}  // namespace
+
 bool prefix_cache_reclaim_interior_kda(
     SchedEngine* eng,
     const SequenceState* cur_seq,
@@ -134,202 +322,39 @@ bool prefix_cache_reclaim_interior_kda(
 {
     if (out_victim_node_id) *out_victim_node_id = 0ull;
     if (!eng || eng->prefix_cache.nodes.empty()) return false;
-
-    // Advance/reclaim deterministically (in lockstep_reclaim mode, safe_ep == completed_epoch
-    // with zero async cudaEventQuery polling so every TP rank sees the exact same epoch!).
+    // In lockstep_reclaim mode safe_ep == completed_epoch with no async event polling, so every rank agrees.
     eng->reclaim_all(eng->completed_epoch);
     const uint64_t safe_ep = eng->safe_reclaim_epoch(eng->completed_epoch);
-
-    // Tail protection: exclude the 2 most recent KDA checkpoints of `cur_seq` and its current tip.
-    uint64_t protected_tail[2] = {0ull, 0ull};
-    uint32_t n_prot = 0u;
-    uint64_t cur_tip_id = 0ull;
-    if (cur_seq) {
-        cur_tip_id = cur_seq->prefix_tip_node;
-        for (auto rit = cur_seq->pinned_prefix_nodes.rbegin();
-             rit != cur_seq->pinned_prefix_nodes.rend() && n_prot < 2u; ++rit) {
-            auto it = eng->prefix_cache.nodes.find(*rit);
-            if (it != eng->prefix_cache.nodes.end() &&
-                it->second->kda_ckpt_slot != SCHED_INVALID_SLOT) {
-                protected_tail[n_prot++] = it->second->node_id;
-            }
-        }
-    }
-
-    // Collect roots (parent_id == 0) in deterministic ascending node_id order and walk top-down.
-    // Using dense index arrays indexed by topological order avoids any unordered_map order bias.
-    const size_t total_nodes = eng->prefix_cache.nodes.size();
-    std::vector<uint64_t> roots;
-    roots.reserve(16u);
-    for (const auto& kv : eng->prefix_cache.nodes) {
-        if (kv.second->parent_id == 0ull) {
-            roots.push_back(kv.first);
-        }
-    }
-    std::sort(roots.begin(), roots.end());
-
-    std::vector<PrefixNode*> order;
-    std::vector<uint32_t> depth;
-    std::vector<uint32_t> prev_ckpt_depth;
-    std::vector<uint32_t> parent_idx;
-    std::vector<uint32_t> ckpt_anc;  // index in `order` of the deepest checkpointed proper ancestor
-    order.reserve(total_nodes);
-    depth.reserve(total_nodes);
-    prev_ckpt_depth.reserve(total_nodes);
-    parent_idx.reserve(total_nodes);
-    ckpt_anc.reserve(total_nodes);
-
-    for (uint64_t rid : roots) {
-        auto it = eng->prefix_cache.nodes.find(rid);
-        if (it == eng->prefix_cache.nodes.end()) continue;
-        order.push_back(it->second.get());
-        depth.push_back(1u);
-        prev_ckpt_depth.push_back(0u);
-        parent_idx.push_back(SCHED_INVALID_SLOT);
-        ckpt_anc.push_back(SCHED_INVALID_SLOT);
-    }
-
-    for (size_t i = 0u; i < order.size(); i++) {
-        PrefixNode* u = order[i];
-        const bool has_ckpt = (u->kda_ckpt_slot != SCHED_INVALID_SLOT);
-        const uint32_t pass_ckpt = has_ckpt ? depth[i] : prev_ckpt_depth[i];
-        const uint32_t pass_anc = has_ckpt ? static_cast<uint32_t>(i) : ckpt_anc[i];
-        for (uint64_t cid : u->children) {
-            auto cit = eng->prefix_cache.nodes.find(cid);
-            if (cit == eng->prefix_cache.nodes.end()) continue;
-            order.push_back(cit->second.get());
-            depth.push_back(depth[i] + 1u);
-            prev_ckpt_depth.push_back(pass_ckpt);
-            parent_idx.push_back(static_cast<uint32_t>(i));
-            ckpt_anc.push_back(pass_anc);
-        }
-    }
-
-    // Bottom-up pass: compute nearest descendant KDA checkpoint depth for every node.
-    // On a linear chain, max_child_next_ckpt[i] is the exact depth of the next checkpoint below u;
-    // on a branch point, it is the farthest first-checkpoint across child branches (worst-case gap).
-    const size_t n_ord = order.size();
-    std::vector<uint32_t> first_ckpt_sub(n_ord, 0u);
-    std::vector<uint32_t> max_child_next_ckpt(n_ord, 0u);
-
-    for (size_t rev = n_ord; rev > 0u; rev--) {
-        const size_t i = rev - 1u;
-        PrefixNode* u = order[i];
-        const uint32_t f_sub = (u->kda_ckpt_slot != SCHED_INVALID_SLOT)
-                                   ? depth[i]
-                                   : max_child_next_ckpt[i];
-        first_ckpt_sub[i] = f_sub;
-        const uint32_t pi = parent_idx[i];
-        if (pi != SCHED_INVALID_SLOT && f_sub > max_child_next_ckpt[pi]) {
-            max_child_next_ckpt[pi] = f_sub;
-        }
-    }
-
-    // A branch checkpoint is the deepest checkpoint at or above a node with two or more children: every
-    // request that diverges there resumes from it, so it ranks after every other interior candidate.
-    std::vector<uint8_t> branch_ckpt(n_ord, 0u);
-    for (size_t i = 0u; i < n_ord; i++) {
-        if (order[i]->children.size() < 2u) continue;
-        const uint32_t anc = (order[i]->kda_ckpt_slot != SCHED_INVALID_SLOT) ? uint32_t(i) : ckpt_anc[i];
-        if (anc != SCHED_INVALID_SLOT) branch_ckpt[anc] = 1u;
-    }
-
-    // Hierarchical victim selection: pick eligible interior KDA checkpoint whose removal produces
-    // the smallest gap (next_ckpt_depth - prev_ckpt_depth), tie-breaking by smallest node_id!
-    // Branch checkpoints rank after all others (and are skipped with `spare_branches`).
-    PrefixNode* victim = nullptr;
-    bool best_branch = true;
-    uint32_t best_gap = std::numeric_limits<uint32_t>::max();
-    uint64_t best_nid = std::numeric_limits<uint64_t>::max();
-
-    for (size_t i = 0u; i < n_ord; i++) {
-        PrefixNode* u = order[i];
-        const uint32_t slot = u->kda_ckpt_slot;
-        if (slot == SCHED_INVALID_SLOT || slot >= eng->kda_pool.total_slots) continue;
-        if (slot == exclude_slot) continue;
-        if (eng->kda_pool.in_prefix_cache[slot] == 0u) continue;
-        // CRITICAL: Must be owned SOLELY by the prefix cache (NOT any active seq's kda_root_slot!)
-        if (eng->kda_pool.refcount[slot] != 1u) continue;
-        // Preserve latest GPU-use epoch across both node and KDA slot (protects in-flight COW reads!)
-        const uint64_t eff_use_ep = std::max(u->last_use_epoch, eng->kda_pool.last_gpu_use_epoch[slot]);
-        if (eff_use_ep > safe_ep) continue;
-        if (u->node_id == cur_tip_id) continue;
-        if ((n_prot >= 1u && u->node_id == protected_tail[0]) ||
-            (n_prot >= 2u && u->node_id == protected_tail[1])) {
-            continue;
-        }
-        // Strictly interior: must have at least one descendant KDA checkpoint below u.
-        const uint32_t next_d = max_child_next_ckpt[i];
-        if (next_d <= depth[i]) continue;
-        const bool branch = (branch_ckpt[i] != 0u);
-        if (branch && spare_branches) continue;
-
-        const uint32_t gap = next_d - prev_ckpt_depth[i];
-        if (std::tie(branch, gap, u->node_id) < std::tie(best_branch, best_gap, best_nid)) {
-            best_branch = branch;
-            best_gap = gap;
-            best_nid = u->node_id;
-            victim   = u;
-        }
-    }
-
+    scan_tree(eng->prefix_cache, 0ull);
+    PrefixNode* victim = pick_interior(eng, safe_ep, cur_seq, exclude_slot, !spare_branches);
     if (!victim) return false;
-
-    // Detach ONLY victim->kda_ckpt_slot — leave kv_phys_page, pin_count, and radix tree intact!
-    const uint32_t old_slot   = victim->kda_ckpt_slot;
-    const uint64_t eff_use_ep = std::max(victim->last_use_epoch, eng->kda_pool.last_gpu_use_epoch[old_slot]);
-    victim->kda_ckpt_slot = SCHED_INVALID_SLOT;
-    eng->kda_pool.release_safe(old_slot, eff_use_ep, true);
-    eng->reclaim_all(safe_ep);
-
-    eng->prefix_cache.last_thinned_node_id = victim->node_id;
-    eng->prefix_cache.total_thinned_kda_ckpts++;
+    detach_kda_ckpt(eng, victim, true);
     if (out_victim_node_id) *out_victim_node_id = victim->node_id;
     return true;
 }
 
-static bool reclaim_oldest_unpinned_kda_slot(SchedEngine* eng) {
-    if (!eng) return false;
+bool prefix_cache_reclaim_one_kda(
+    SchedEngine* eng,
+    const SequenceState* cur_seq,
+    uint32_t exclude_slot,
+    uint64_t fork_parent,
+    bool need_free_slot)
+{
+    if (!eng || eng->prefix_cache.nodes.empty()) return false;
     eng->reclaim_all(eng->completed_epoch);
     const uint64_t safe_ep = eng->safe_reclaim_epoch(eng->completed_epoch);
-    uint64_t victim_ready = 0ull;
-    uint64_t tick_ready   = std::numeric_limits<uint64_t>::max();
-    uint64_t victim_any   = 0ull;
-    uint64_t tick_any     = std::numeric_limits<uint64_t>::max();
-    for (const auto& kv : eng->prefix_cache.nodes) {
-        const auto& nd = kv.second;
-        const uint32_t slot = nd->kda_ckpt_slot;
-        if (nd->pin_count != 0u || slot == SCHED_INVALID_SLOT ||
-            slot >= eng->kda_pool.total_slots) {
-            continue;
-        }
-        if (eng->kda_pool.in_prefix_cache[slot] == 0u ||
-            eng->kda_pool.refcount[slot] != 1u) {
-            continue;
-        }
-        const uint64_t eff_use_ep = std::max(nd->last_use_epoch, eng->kda_pool.last_gpu_use_epoch[slot]);
-        if (eff_use_ep <= safe_ep &&
-            (nd->lru_tick < tick_ready ||
-             (nd->lru_tick == tick_ready && (victim_ready == 0ull || nd->node_id < victim_ready)))) {
-            tick_ready   = nd->lru_tick;
-            victim_ready = nd->node_id;
-        }
-        if (nd->lru_tick < tick_any ||
-            (nd->lru_tick == tick_any && (victim_any == 0ull || nd->node_id < victim_any))) {
-            tick_any   = nd->lru_tick;
-            victim_any = nd->node_id;
-        }
-    }
-    const uint64_t victim_id = (victim_ready != 0ull) ? victim_ready : victim_any;
-    if (victim_id == 0ull) return false;
-    auto it = eng->prefix_cache.nodes.find(victim_id);
-    if (it == eng->prefix_cache.nodes.end()) return false;
-    PrefixNode* nd = it->second.get();
-    const uint32_t old_slot   = nd->kda_ckpt_slot;
-    const uint64_t eff_use_ep = std::max(nd->last_use_epoch, eng->kda_pool.last_gpu_use_epoch[old_slot]);
-    nd->kda_ckpt_slot = SCHED_INVALID_SLOT;
-    eng->kda_pool.release_safe(old_slot, eff_use_ep, true);
-    eng->reclaim_all(eng->completed_epoch);
+    scan_tree(eng->prefix_cache, fork_parent);
+    // 1) Thin interior checkpoints except branch checkpoints (0 KV pages and 0 conversation tips lost).
+    PrefixNode* victim = pick_interior(eng, safe_ep, cur_seq, exclude_slot, false);
+    bool thinned = true;
+    // 2) Detach the oldest unpinned checkpoint. A caller that needs a free slot now takes only ready ones here.
+    if (!victim && (victim = pick_unpinned(eng, safe_ep, exclude_slot, need_free_slot))) thinned = false;
+    // 3) Thin any interior checkpoint, cur_seq's tail included, and branch checkpoints last.
+    if (!victim) victim = pick_interior(eng, safe_ep, nullptr, exclude_slot, true);
+    // 4) A slot that frees only once the GPU is done with it.
+    if (!victim && need_free_slot && (victim = pick_unpinned(eng, safe_ep, exclude_slot, false))) thinned = false;
+    if (!victim) return false;
+    detach_kda_ckpt(eng, victim, thinned);
     return true;
 }
 
@@ -354,13 +379,10 @@ void prefix_cache_register_completed_blocks(
     bool exact_boundary = ((seq.committed_pos & (SCHED_PAGE_TOKENS - 1u)) == 0u);
     if (!exact_boundary) return;
 
-    // Enforce KDA checkpoint cap before inserting a multi-block chain:
-    //   1) Evict unreferenced LRU leaves first.
-    //   2) If all cached blocks are pinned (e.g. single 64K/128K..1M prompt exceeding max_prefix_kda),
-    //      hierarchically thin older interior KDA checkpoints (preserving KV pages & tail checkpoints!).
-    //   3) Even if no KDA slot can be freed (e.g. 16 concurrent sequences each holding only 1 tip),
-    //      still register KV-only radix nodes (kda_ckpt_slot = SCHED_INVALID_SLOT) so the radix
-    //      chain never silently stalls or drops blocks!
+    // Enforce KDA checkpoint cap before inserting a multi-block chain: detach existing checkpoints
+    // (prefix_cache_reclaim_one_kda, KV pages stay). Even if no KDA slot can be freed (e.g. 16 concurrent
+    // sequences each holding only 1 tip), still register KV-only radix nodes (kda_ckpt_slot = SCHED_INVALID_SLOT)
+    // so the radix chain never silently stalls or drops blocks!
     uint32_t live_seqs = 0u;
     for (const auto& s : eng->seqs) {
         if (s.state == SCHED_SEQ_PREFILL || s.state == SCHED_SEQ_DECODE) live_seqs++;
@@ -385,23 +407,25 @@ void prefix_cache_register_completed_blocks(
 
     bool allow_kda_ckpt = (max_prefix_kda > 0u);
     if (allow_kda_ckpt && !eng->kda_pool.in_prefix_cache[kda_slot_at_block_end]) {
+        // The node the first new block hangs under: if it already has a child, this registration makes it a fork,
+        // so the reclaim below must already treat it as one.
+        uint64_t fork_parent = 0ull;
+        uint64_t parent = seq.prefix_tip_node;
+        for (uint32_t b = seq.prefix_cached_blocks; b < completed_blocks; b++) {
+            if (b >= seq.kv_pages.size() || size_t(b + 1u) * SCHED_PAGE_TOKENS > seq.tokens.size()) break;
+            const PrefixNode* next = find_exact_child(eng->prefix_cache, parent,
+                                                      seq.tokens.data() + size_t(b) * SCHED_PAGE_TOKENS,
+                                                      eng->cfg.model_precision_id);
+            if (!next) {
+                fork_parent = parent;
+                break;
+            }
+            parent = next->node_id;
+        }
+        // Each pass detaches one checkpoint (interior thinning, then the oldest unpinned checkpoint, then branch
+        // checkpoints); with none left the block is registered KV-only.
         while (count_prefix_kda() >= max_prefix_kda) {
-            // 1) Thin strictly-interior KDA checkpoints first (0 KV pages lost, 0 conversation tips lost),
-            //    except branch checkpoints, where requests that share a prefix resume.
-            if (prefix_cache_reclaim_interior_kda(eng, &seq, kda_slot_at_block_end, nullptr, true)) {
-                continue;
-            }
-            // 2) Only if zero such interior checkpoints remain anywhere, detach the oldest unpinned tip KDA
-            //    slot without evicting KV pages (evict_lru is reserved for KV page pressure).
-            if (reclaim_oldest_unpinned_kda_slot(eng)) {
-                continue;
-            }
-            // 3) If all remaining KDA slots belong to live pinned sequences, thin any interior checkpoint
-            //    (including seq's non-tip tail; branch checkpoints last) before falling back to a KV-only node.
-            if (prefix_cache_reclaim_interior_kda(eng, nullptr, kda_slot_at_block_end, nullptr)) {
-                continue;
-            }
-            break;
+            if (!prefix_cache_reclaim_one_kda(eng, &seq, kda_slot_at_block_end, fork_parent, false)) break;
         }
         if (count_prefix_kda() >= max_prefix_kda) {
             allow_kda_ckpt = false;
@@ -465,7 +489,9 @@ void prefix_cache_register_completed_blocks(
             }
         }
         eng->prefix_cache.index[node->key].push_back(nid);
+        PrefixNode* added = node.get();
         eng->prefix_cache.nodes.emplace(nid, std::move(node));
+        scan_add_node(eng->prefix_cache, added);
 
         seq.pinned_prefix_nodes.push_back(nid);
         seq.prefix_tip_node = nid;
@@ -514,6 +540,7 @@ uint64_t sched_v7_prefix_cache_evict_lru(SchedEngine* eng, uint64_t target_free_
         if (it == eng->prefix_cache.nodes.end()) break;
         auto victim = std::move(it->second);
         eng->prefix_cache.nodes.erase(it);
+        eng->prefix_cache.reclaim_scan.valid = false;
 
         // Detach from parent's children list
         if (victim->parent_id != 0ull) {
@@ -558,25 +585,9 @@ uint32_t sched_v7_prefix_cache_reclaim_kda_slots(SchedEngine* eng, uint32_t targ
     if (!eng || target_slots == 0u) return 0u;
     uint32_t reclaimed = 0u;
 
-    while (reclaimed < target_slots) {
-        // 1) Thin strictly-interior KDA checkpoints first so unpinned multi-turn conversation tips
-        //    keep their exact KDA checkpoints and KV pages stay intact. Branch checkpoints are spared.
-        if (kimi::sched::prefix_cache_reclaim_interior_kda(eng, nullptr, SCHED_INVALID_SLOT, nullptr, true)) {
-            reclaimed++;
-            continue;
-        }
-        // 2) Only if zero such interior checkpoints remain anywhere, detach the oldest unpinned KDA
-        //    checkpoint without evicting KV pages.
-        if (kimi::sched::reclaim_oldest_unpinned_kda_slot(eng)) {
-            reclaimed++;
-            continue;
-        }
-        // 3) Branch checkpoints last.
-        if (kimi::sched::prefix_cache_reclaim_interior_kda(eng, nullptr, SCHED_INVALID_SLOT, nullptr)) {
-            reclaimed++;
-            continue;
-        }
-        break;
+    while (reclaimed < target_slots &&
+           kimi::sched::prefix_cache_reclaim_one_kda(eng, nullptr, SCHED_INVALID_SLOT, 0ull, true)) {
+        reclaimed++;
     }
     return reclaimed;
 }
@@ -776,7 +787,9 @@ SchedStatus sched_v7_prefix_cache_commit_restore(
             }
         }
         eng->prefix_cache.index[node->key].push_back(nid);
+        kimi::sched::PrefixNode* added = node.get();
         eng->prefix_cache.nodes.emplace(nid, std::move(node));
+        kimi::sched::scan_add_node(eng->prefix_cache, added);
         cur_parent = nid;
     }
 

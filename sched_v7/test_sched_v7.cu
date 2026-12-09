@@ -21,6 +21,9 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <limits>
+#include <memory>
+#include <tuple>
 #include <vector>
 
 namespace {
@@ -4006,8 +4009,28 @@ static SchedEngine* make_engine(uint32_t rank, uint32_t kda_slots) {
     return e;
 }
 
-// Prefills `toks` from its cache hit with chunks ending at the given blocks (each registers a checkpoint), then the
-// one-token tail. The sequence stays live; returns its id, or SCHED_INVALID_SEQ on any scheduler error.
+// Prefills live sequence `sid` (prompt `n` tokens, prefilled up to `pos`) with chunks ending at the given blocks
+// (each registers a checkpoint), then the one-token tail. False on any scheduler error.
+static bool prefill_rest(SchedEngine* e, uint32_t sid, uint32_t n, uint32_t pos,
+                         std::initializer_list<uint32_t> end_blocks) {
+    std::vector<uint32_t> ends;
+    for (uint32_t b : end_blocks) {
+        if (b * SCHED_PAGE_TOKENS > pos) ends.push_back(b * SCHED_PAGE_TOKENS);
+    }
+    ends.push_back(n);
+    for (uint32_t end : ends) {
+        uint32_t ks = SCHED_INVALID_SLOT, need = 0u;
+        const uint32_t reg = ((end & (SCHED_PAGE_TOKENS - 1u)) == 0u) ? 1u : 0u;
+        if (sched_v7_c1_prepare_step(e, sid, end, 1u, 1u, &ks, &need, 0) != SCHED_OK) return false;
+        sched_v7_reclaim_retired_slots(e, sched_v7_current_epoch(e));
+        if (sched_v7_c1_finalize_step(e, sid, nullptr, end - pos, 1u, reg, ks, 0) != SCHED_OK) return false;
+        pos = end;
+    }
+    return true;
+}
+
+// Creates a sequence for `toks` and prefills it from its cache hit (see prefill_rest). The sequence stays live;
+// returns its id, or SCHED_INVALID_SEQ on any scheduler error.
 static uint32_t prefill(SchedEngine* e, const std::vector<uint32_t>& toks, std::initializer_list<uint32_t> end_blocks,
                         SchedPrefixMatch* out_pm = nullptr) {
     uint32_t sid = SCHED_INVALID_SEQ;
@@ -4015,21 +4038,7 @@ static uint32_t prefill(SchedEngine* e, const std::vector<uint32_t>& toks, std::
     const uint32_t n = static_cast<uint32_t>(toks.size());
     if (sched_v7_seq_create(e, toks.data(), n, 4u, 1ull, 1u, &sid, &pm) != SCHED_OK) return SCHED_INVALID_SEQ;
     if (out_pm) *out_pm = pm;
-    std::vector<uint32_t> ends;
-    for (uint32_t b : end_blocks) {
-        if (b * SCHED_PAGE_TOKENS > pm.matched_tokens) ends.push_back(b * SCHED_PAGE_TOKENS);
-    }
-    ends.push_back(n);
-    uint32_t pos = pm.matched_tokens;
-    for (uint32_t end : ends) {
-        uint32_t ks = SCHED_INVALID_SLOT, need = 0u;
-        const uint32_t reg = ((end & (SCHED_PAGE_TOKENS - 1u)) == 0u) ? 1u : 0u;
-        if (sched_v7_c1_prepare_step(e, sid, end, 1u, 1u, &ks, &need, 0) != SCHED_OK) return SCHED_INVALID_SEQ;
-        sched_v7_reclaim_retired_slots(e, sched_v7_current_epoch(e));
-        if (sched_v7_c1_finalize_step(e, sid, nullptr, end - pos, 1u, reg, ks, 0) != SCHED_OK) return SCHED_INVALID_SEQ;
-        pos = end;
-    }
-    return sid;
+    return prefill_rest(e, sid, n, pm.matched_tokens, end_blocks) ? sid : SCHED_INVALID_SEQ;
 }
 
 static void release(SchedEngine* e, uint32_t sid) {
@@ -4078,7 +4087,150 @@ static bool same_state(SchedEngine* const* engs) {
     return true;
 }
 
+
+// Builds cache states directly. A checkpoint gets a cache-owned slot; `ready == false` stamps a use epoch past
+// completed_epoch, so detaching it frees the slot only once that GPU work is done.
+static kimi::sched::PrefixNode* add_node(SchedEngine* e, uint64_t parent, bool ckpt, bool ready = true,
+                                         uint64_t tick = 0ull) {
+    auto node = std::make_unique<kimi::sched::PrefixNode>();
+    node->node_id        = e->prefix_cache.next_node_id++;
+    node->parent_id      = parent;
+    node->lru_tick       = tick ? tick : node->node_id;
+    node->last_use_epoch = ready ? e->completed_epoch : e->completed_epoch + 1ull;
+    if (ckpt) {
+        node->kda_ckpt_slot = e->kda_pool.alloc_slot();
+        if (node->kda_ckpt_slot == SCHED_INVALID_SLOT) return nullptr;
+        e->kda_pool.in_prefix_cache[node->kda_ckpt_slot] = 1u;
+    }
+    if (parent != 0ull) e->prefix_cache.nodes.at(parent)->children.push_back(node->node_id);
+    kimi::sched::PrefixNode* raw = node.get();
+    e->prefix_cache.nodes.emplace(raw->node_id, std::move(node));
+    return raw;
+}
+
+// Pins the path from the root to `nid` the way a live sequence does; returns it root first.
+static std::vector<uint64_t> pin_path(SchedEngine* e, uint64_t nid) {
+    std::vector<uint64_t> path;
+    for (; nid != 0ull; nid = e->prefix_cache.nodes.at(nid)->parent_id) {
+        e->prefix_cache.nodes.at(nid)->pin_count++;
+        path.insert(path.begin(), nid);
+    }
+    return path;
+}
+
+static void fill_kda_pool(SchedEngine* e) {
+    while (e->kda_pool.alloc_slot() != SCHED_INVALID_SLOT) {}
+}
+
+static bool has_ckpt(const kimi::sched::PrefixNode* n) { return n->kda_ckpt_slot != SCHED_INVALID_SLOT; }
+
 }  // namespace branch_kda
+
+// The reclaim policy of e751a15 (before branch checkpoints), kept as the reference for the randomized comparison.
+namespace kda_ref {
+
+using kimi::sched::PrefixNode;
+
+static void detach(SchedEngine* e, PrefixNode* u, uint64_t reclaim_ep) {
+    const uint32_t slot = u->kda_ckpt_slot;
+    const uint64_t ep = std::max(u->last_use_epoch, e->kda_pool.last_gpu_use_epoch[slot]);
+    u->kda_ckpt_slot = SCHED_INVALID_SLOT;
+    e->kda_pool.release_safe(slot, ep, true);
+    e->reclaim_all(reclaim_ep);
+}
+
+static bool owned(const SchedEngine* e, const PrefixNode* u) {
+    const uint32_t slot = u->kda_ckpt_slot;
+    return slot != SCHED_INVALID_SLOT && slot < e->kda_pool.total_slots && e->kda_pool.in_prefix_cache[slot] != 0u &&
+           e->kda_pool.refcount[slot] == 1u;
+}
+
+static bool interior(SchedEngine* e, const kimi::sched::SequenceState* cur, uint32_t exclude_slot) {
+    if (e->prefix_cache.nodes.empty()) return false;
+    e->reclaim_all(e->completed_epoch);
+    const uint64_t safe_ep = e->safe_reclaim_epoch(e->completed_epoch);
+    std::vector<uint64_t> prot;
+    if (cur) {
+        prot.push_back(cur->prefix_tip_node);
+        for (auto it = cur->pinned_prefix_nodes.rbegin(); it != cur->pinned_prefix_nodes.rend() && prot.size() < 3u;
+             ++it) {
+            auto n = e->prefix_cache.nodes.find(*it);
+            if (n != e->prefix_cache.nodes.end() && n->second->kda_ckpt_slot != SCHED_INVALID_SLOT) prot.push_back(*it);
+        }
+    }
+    std::vector<uint64_t> roots;
+    for (const auto& kv : e->prefix_cache.nodes) {
+        if (kv.second->parent_id == 0ull) roots.push_back(kv.first);
+    }
+    std::sort(roots.begin(), roots.end());
+    std::vector<PrefixNode*> order;
+    std::vector<uint32_t> depth, prev, parent;
+    for (uint64_t r : roots) {
+        order.push_back(e->prefix_cache.nodes.at(r).get());
+        depth.push_back(1u);
+        prev.push_back(0u);
+        parent.push_back(SCHED_INVALID_SLOT);
+    }
+    for (size_t i = 0u; i < order.size(); i++) {
+        const uint32_t pass = (order[i]->kda_ckpt_slot != SCHED_INVALID_SLOT) ? depth[i] : prev[i];
+        for (uint64_t c : order[i]->children) {
+            order.push_back(e->prefix_cache.nodes.at(c).get());
+            depth.push_back(depth[i] + 1u);
+            prev.push_back(pass);
+            parent.push_back(uint32_t(i));
+        }
+    }
+    std::vector<uint32_t> next(order.size(), 0u);
+    for (size_t r = order.size(); r > 0u; r--) {
+        const size_t i = r - 1u;
+        const uint32_t f = (order[i]->kda_ckpt_slot != SCHED_INVALID_SLOT) ? depth[i] : next[i];
+        if (parent[i] != SCHED_INVALID_SLOT && f > next[parent[i]]) next[parent[i]] = f;
+    }
+    PrefixNode* victim = nullptr;
+    uint32_t best_gap = std::numeric_limits<uint32_t>::max();
+    for (size_t i = 0u; i < order.size(); i++) {
+        PrefixNode* u = order[i];
+        if (!owned(e, u) || u->kda_ckpt_slot == exclude_slot) continue;
+        if (std::max(u->last_use_epoch, e->kda_pool.last_gpu_use_epoch[u->kda_ckpt_slot]) > safe_ep) continue;
+        if (std::find(prot.begin(), prot.end(), u->node_id) != prot.end() || next[i] <= depth[i]) continue;
+        const uint32_t gap = next[i] - prev[i];
+        if (!victim || gap < best_gap || (gap == best_gap && u->node_id < victim->node_id)) {
+            best_gap = gap;
+            victim = u;
+        }
+    }
+    if (!victim) return false;
+    detach(e, victim, safe_ep);
+    return true;
+}
+
+static bool oldest_unpinned(SchedEngine* e) {
+    e->reclaim_all(e->completed_epoch);
+    const uint64_t safe_ep = e->safe_reclaim_epoch(e->completed_epoch);
+    PrefixNode* best = nullptr;
+    bool best_ready = false;
+    for (const auto& kv : e->prefix_cache.nodes) {
+        PrefixNode* u = kv.second.get();
+        if (u->pin_count != 0u || !owned(e, u)) continue;
+        const bool ready = std::max(u->last_use_epoch, e->kda_pool.last_gpu_use_epoch[u->kda_ckpt_slot]) <= safe_ep;
+        if (!best || std::make_tuple(!ready, u->lru_tick, u->node_id) <
+                         std::make_tuple(!best_ready, best->lru_tick, best->node_id)) {
+            best = u;
+            best_ready = ready;
+        }
+    }
+    if (!best) return false;
+    detach(e, best, e->completed_epoch);
+    return true;
+}
+
+// One reclaim as the registration loop (cur_seq given) or sched_v7_prefix_cache_reclaim_kda_slots did it.
+static bool reclaim_one(SchedEngine* e, const kimi::sched::SequenceState* cur, bool registration) {
+    if (!registration) return interior(e, nullptr, SCHED_INVALID_SLOT) || oldest_unpinned(e);
+    return interior(e, cur, SCHED_INVALID_SLOT) || oldest_unpinned(e) || interior(e, nullptr, SCHED_INVALID_SLOT);
+}
+
+}  // namespace kda_ref
 
 // Test 9: registration under KDA pressure keeps the branch checkpoint. 12 slots leave room for 8 prefix checkpoints;
 // lane A leaves {8, 15, 16, 17, 24, 32}, and lane B's block 32 needs a slot. Block 16 has the smallest gap (2), so
@@ -4229,6 +4381,192 @@ static bool test_branch_kda_ckpt_reclaim_order() {
     return ok;
 }
 
+// Test 9c: (a) a pinned branch checkpoint whose idle descendants go first stays reclaimable. B is pinned by a live
+// sequence that resumed at it and moved to a private root; its children T1 and T2 are idle tips; the pool is full
+// and three logged decode lanes each need a slot. The tips go first, then B must still be thinned (gap order alone
+// thinned B first; a branch kept only by interior thinning was left with its descendants gone and its pin
+// keeping it from the unpinned tier: the third lane got nothing). (b) A caller that needs a slot now gets a ready
+// one: with an empty free list, a ready pinned branch B (pinned children) and an unpinned checkpoint T whose slot
+// GPU work still reads, B is thinned and the slot is free at once; T is left.
+static bool test_branch_kda_ckpt_free_slot_paths() {
+    using namespace branch_kda;
+    std::printf("[Test 9c] Branch KDA checkpoint stays reclaimable; reclaim for a free slot takes a ready one...\n");
+    bool ok = true;
+    for (uint32_t one_call = 0u; one_call < 2u; one_call++) {
+        SchedEngine* e = make_engine(0u, 8u);
+        if (!e) return false;
+        auto* root = add_node(e, 0ull, false);
+        auto* b    = add_node(e, root->node_id, true);
+        auto* t1   = add_node(e, b->node_id, true);
+        auto* t2   = add_node(e, b->node_id, true);
+        pin_path(e, b->node_id);
+        fill_kda_pool(e);
+        uint32_t got = 0u;
+        if (one_call) {
+            got = sched_v7_prefix_cache_reclaim_kda_slots(e, 3u);
+        } else {
+            for (uint32_t lane = 0u; lane < 3u; lane++) {
+                got += sched_v7_prefix_cache_reclaim_kda_slots(e, 1u);
+                if (e->kda_pool.alloc_slot() == SCHED_INVALID_SLOT) {
+                    std::fprintf(stderr, "FAIL: Test 9c (a) lane %u got no KDA slot\n", lane);
+                    ok = false;
+                }
+            }
+        }
+        if (got != 3u || has_ckpt(b) || has_ckpt(t1) || has_ckpt(t2)) {
+            std::fprintf(stderr, "FAIL: Test 9c (a) %s freed %u of 3 (B %d T1 %d T2 %d still held)\n",
+                         one_call ? "one call" : "three calls", got, int(has_ckpt(b)), int(has_ckpt(t1)),
+                         int(has_ckpt(t2)));
+            ok = false;
+        }
+        sched_v7_free(e);
+    }
+    {
+        SchedEngine* e = make_engine(0u, 8u);
+        if (!e) return false;
+        auto* root = add_node(e, 0ull, false);
+        auto* b    = add_node(e, root->node_id, true);
+        auto* c1   = add_node(e, b->node_id, true);
+        auto* c2   = add_node(e, b->node_id, true);
+        pin_path(e, c1->node_id);
+        pin_path(e, c2->node_id);
+        auto* t = add_node(e, 0ull, true, false);
+        fill_kda_pool(e);
+        const uint32_t got = sched_v7_prefix_cache_reclaim_kda_slots(e, 1u);
+        if (got != 1u || e->kda_pool.free_list.size() != 1u || has_ckpt(b) || !has_ckpt(t)) {
+            std::fprintf(stderr, "FAIL: Test 9c (b) got=%u free=%zu (B %d T %d still held)\n", got,
+                         e->kda_pool.free_list.size(), int(has_ckpt(b)), int(has_ckpt(t)));
+            ok = false;
+        }
+        sched_v7_free(e);
+    }
+    if (ok) std::printf("  [PASS] Test 9c: 3/3 slots for three lanes and in one call; a ready slot comes first\n");
+    return ok;
+}
+
+// Test 9d: the registration that creates a fork must not thin the fork's checkpoint. The trunk is cached through
+// block 15 when lane B looks up; lane A then publishes 16, 17, 20, 24, 28 and 32 and fills the 8 checkpoints that
+// 12 slots allow. B's block 17 hangs under 16, which so far has one child; 16 has the smallest gap (2), so before
+// B's child exists it looks like an ordinary interior checkpoint. Lane C must still resume at 16.
+static bool test_branch_kda_ckpt_fork_on_publish() {
+    using namespace branch_kda;
+    std::printf("[Test 9d] Branch KDA checkpoint kept by the registration that creates the fork (6 ranks)...\n");
+    SchedEngine* engs[kNRanks] = {};
+    bool ok = true;
+    const std::vector<uint32_t> la = lane_tokens(0u), lb = lane_tokens(1u), lc = lane_tokens(2u);
+    std::vector<uint32_t> trunk(la.begin(), la.begin() + 15u * SCHED_PAGE_TOKENS + 1u);
+    for (uint32_t r = 0u; r < kNRanks && ok; r++) {
+        engs[r] = make_engine(r, 12u);
+        SchedEngine* e = engs[r];
+        if (!e) { ok = false; break; }
+        const uint32_t st = prefill(e, trunk, {8u, 15u});
+        if (st == SCHED_INVALID_SEQ) { ok = false; break; }
+        release(e, st);
+        uint32_t sb = SCHED_INVALID_SEQ;
+        SchedPrefixMatch pmb{};
+        if (sched_v7_seq_create(e, lb.data(), uint32_t(lb.size()), 4u, 2ull, 1u, &sb, &pmb) != SCHED_OK ||
+            pmb.matched_blocks != 15u) {
+            ok = false;
+            break;
+        }
+        const uint32_t sa = prefill(e, la, {16u, 17u, 20u, 24u, 28u, 32u});
+        if (sa == SCHED_INVALID_SEQ || e->prefix_cache.total_thinned_kda_ckpts != 0ull) { ok = false; break; }
+        release(e, sa);
+        if (!prefill_rest(e, sb, uint32_t(lb.size()), pmb.matched_tokens, {17u, 24u, 32u})) { ok = false; break; }
+        release(e, sb);
+        uint32_t sc = SCHED_INVALID_SEQ;
+        SchedPrefixMatch pmc{};
+        if (sched_v7_seq_create(e, lc.data(), uint32_t(lc.size()), 4u, 3ull, 1u, &sc, &pmc) != SCHED_OK) {
+            ok = false;
+            break;
+        }
+        if (pmc.matched_blocks != kTrunkBlocks) {
+            std::fprintf(stderr, "FAIL: Test 9d lane C resumed at block %u, expected %u (rank %u)\n",
+                         pmc.matched_blocks, kTrunkBlocks, r);
+            ok = false;
+        }
+        release(e, sc);
+    }
+    if (ok && !same_state(engs)) ok = false;
+    for (uint32_t r = 0u; r < kNRanks; r++) {
+        if (engs[r]) sched_v7_free(engs[r]);
+    }
+    if (ok) std::printf("  [PASS] Test 9d: block 16 kept while B created the fork; lane C resumed at 16 on 6 ranks\n");
+    else std::fprintf(stderr, "FAIL: Test 9d\n");
+    return ok;
+}
+
+// A random cache state for Test 9e: up to 40 nodes in chains and forks, about half with checkpoints, some slots
+// shared with a live root (refcount 2), some still read by GPU work, LRU ticks with ties, and up to three live
+// sequences pinning their paths; the first one is `cur` (pinned path and tip). The same seed builds the same state.
+static void build_random_cache(SchedEngine* e, uint64_t seed, kimi::sched::SequenceState& cur) {
+    uint64_t x = seed;
+    auto rnd = [&x](uint32_t n) { x = splitmix64(x); return static_cast<uint32_t>(x % n); };
+    std::vector<uint64_t> ids;
+    const uint32_t n_nodes = 4u + rnd(37u);
+    for (uint32_t i = 0u; i < n_nodes; i++) {
+        uint64_t parent = 0ull;
+        if (!ids.empty() && rnd(8u) != 0u) {
+            parent = ids[ids.size() - 1u - rnd(std::min<uint32_t>(static_cast<uint32_t>(ids.size()), 4u))];
+        }
+        const bool ckpt = rnd(2u) == 0u;
+        kimi::sched::PrefixNode* n = branch_kda::add_node(e, parent, ckpt, rnd(8u) != 0u, 1u + rnd(48u));
+        if (ckpt && rnd(8u) == 0u) e->kda_pool.retain(n->kda_ckpt_slot, false);
+        ids.push_back(n->node_id);
+    }
+    const uint32_t n_live = rnd(4u);
+    for (uint32_t l = 0u; l < n_live; l++) {
+        const uint64_t tip = ids[rnd(static_cast<uint32_t>(ids.size()))];
+        std::vector<uint64_t> path = branch_kda::pin_path(e, tip);
+        if (l == 0u) {
+            cur.pinned_prefix_nodes = path;
+            cur.prefix_tip_node = tip;
+        }
+    }
+}
+
+// Test 9e: for random cache states and any number of requests, the policy never frees fewer checkpoints than the
+// e751a15 policy (kda_ref) frees from the same state, both as the registration loop (cur_seq's tail protected
+// first) and as sched_v7_prefix_cache_reclaim_kda_slots; for the latter also never fewer free slots.
+static bool test_kda_reclaim_never_frees_fewer() {
+    std::printf("[Test 9e] KDA reclaim frees at least as much as the reference policy (random cache states)...\n");
+    constexpr uint32_t kStates = 4000u;
+    uint64_t checked = 0ull;
+    for (uint32_t st = 0u; st < kStates; st++) {
+        for (uint32_t registration = 0u; registration < 2u; registration++) {
+            SchedEngine* ref = branch_kda::make_engine(0u, 64u);
+            SchedEngine* eng = branch_kda::make_engine(0u, 64u);
+            if (!ref || !eng) return false;
+            build_random_cache(ref, 1000003ull * st + 17ull, ref->seqs[0]);
+            build_random_cache(eng, 1000003ull * st + 17ull, eng->seqs[0]);
+            uint32_t freed_ref = 0u, freed_new = 0u;
+            bool ok = true;
+            for (uint32_t req = 1u; req <= 41u && ok; req++) {
+                freed_ref += kda_ref::reclaim_one(ref, &ref->seqs[0], registration != 0u) ? 1u : 0u;
+                freed_new += kimi::sched::prefix_cache_reclaim_one_kda(
+                                 eng, registration ? &eng->seqs[0] : nullptr, SCHED_INVALID_SLOT, 0ull,
+                                 registration == 0u) ? 1u : 0u;
+                const bool fewer_free = !registration &&
+                                        eng->kda_pool.free_list.size() < ref->kda_pool.free_list.size();
+                if (freed_new < freed_ref || fewer_free) {
+                    std::fprintf(stderr, "FAIL: Test 9e state %u %s after %u requests: freed %u vs reference %u, "
+                                 "free slots %zu vs %zu\n", st, registration ? "registration" : "reclaim API", req,
+                                 freed_new, freed_ref, eng->kda_pool.free_list.size(),
+                                 ref->kda_pool.free_list.size());
+                    ok = false;
+                }
+                checked++;
+            }
+            sched_v7_free(ref);
+            sched_v7_free(eng);
+            if (!ok) return false;
+        }
+    }
+    std::printf("  [PASS] Test 9e: %u states x 2 callers, %llu request counts, never fewer freed\n", kStates,
+                (unsigned long long)checked);
+    return true;
+}
+
 int main(int argc, char** argv) {
     // --require-tail-pages: Test 6 must execute both pool sizes; a skip for lack of GPU memory fails.
     bool require_tail_pages = false;
@@ -4266,6 +4604,9 @@ int main(int argc, char** argv) {
     if (!test_multi_lane_kda_tip_retention()) return 1;
     if (!test_branch_kda_ckpt_under_pressure()) return 1;
     if (!test_branch_kda_ckpt_reclaim_order()) return 1;
+    if (!test_branch_kda_ckpt_free_slot_paths()) return 1;
+    if (!test_branch_kda_ckpt_fork_on_publish()) return 1;
+    if (!test_kda_reclaim_never_frees_fewer()) return 1;
     uint32_t kv64_skipped = 0u;
     if (!test_kv64_tail_pages(&kv64_skipped)) return 1;
 

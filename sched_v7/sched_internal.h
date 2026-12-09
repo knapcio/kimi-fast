@@ -48,7 +48,22 @@ struct PrefixNode {
     uint32_t pin_count = 0;      // Live sequences holding this block or descendants
     uint64_t lru_tick = 0;
     uint64_t last_use_epoch = 0; // Highest GPU epoch that may still read kv_phys_page / kda_ckpt_slot
+    uint32_t scan_idx = 0;       // Position in PrefixTreeCache::reclaim_scan.order while that scan is valid
     std::vector<uint64_t> children;
+};
+
+// Per-reclaim view of the radix tree (prefix_cache.cpp scan_tree). The topology (order, depth, parent_idx) is kept
+// between reclaims: an added node is appended, an evicted node clears `valid`.
+struct KdaReclaimScan {
+    bool                     valid = false;
+    std::vector<uint64_t>    roots;
+    std::vector<PrefixNode*> order;            // parents before children
+    std::vector<uint32_t>    depth;
+    std::vector<uint32_t>    parent_idx;
+    std::vector<uint32_t>    prev_ckpt_depth;  // depth of the deepest checkpointed proper ancestor (0 = none)
+    std::vector<uint32_t>    ckpt_anc;         // its index in `order`
+    std::vector<uint32_t>    next_ckpt;        // depth of the first checkpoint below (forks: the farthest one)
+    std::vector<uint8_t>     branch;           // branch checkpoint marks
 };
 
 struct PrefixTreeCache {
@@ -61,6 +76,7 @@ struct PrefixTreeCache {
     std::unordered_map<PrefixBlockKey, std::vector<uint64_t>, PrefixBlockKeyHash> index;
     // Lookup scratch, reserved to max_seq_pages at init so a lookup never allocates.
     std::vector<PrefixNode*> match_scratch;
+    KdaReclaimScan reclaim_scan;
 };
 
 // ============================================================================
@@ -435,6 +451,16 @@ bool prefix_cache_reclaim_interior_kda(
     uint32_t exclude_slot = SCHED_INVALID_SLOT,
     uint64_t* out_victim_node_id = nullptr,
     bool spare_branches = false);
+// Detaches one KDA checkpoint that the cache alone owns: interior thinning without branch checkpoints (cur_seq's tip
+// and two newest checkpoints protected), then the oldest unpinned checkpoint, then interior thinning with branch
+// checkpoints last. `fork_parent` is a node about to get another child (0 = none). With `need_free_slot` the slot
+// must be free at once, so a checkpoint still read by GPU work is taken only when nothing else is left.
+bool prefix_cache_reclaim_one_kda(
+    SchedEngine* eng,
+    const SequenceState* cur_seq,
+    uint32_t exclude_slot,
+    uint64_t fork_parent,
+    bool need_free_slot);
 void prefix_cache_register_completed_blocks(
     SchedEngine* eng, SequenceState& seq, uint32_t kda_slot_at_block_end);
 
