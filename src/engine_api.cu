@@ -1953,6 +1953,22 @@ void trace_spec_candidate(const DSparkDraftTree& t, double draft_us) {
     tr.draft_us = draft_us;
 }
 
+// P2IRLS: the acceptance estimator this sequence drafts with, printed whenever it has refitted (and once at its
+// first traced step), so a converged fit can be read off a representative run.
+void trace_spec_estimator(const KimiStepState* hs, const DSparkAcceptanceEstimator* est) {
+    static uint32_t last_seq = 0xFFFFFFFFu, last_refits = 0xFFFFFFFFu;
+    if (!est || g_spec_trace.steps >= uint64_t(KIMI_SPEC_STEP_LOG)) return;
+    if (hs->seq_id == last_seq && est->refits == last_refits) return;
+    last_seq    = hs->seq_id;
+    last_refits = est->refits;
+    std::fprintf(stderr,
+                 "P2IRLS seq=%u kv=%u refits=%u obs=%u slope=%.5f b=%.5f,%.5f,%.5f,%.5f,%.5f "
+                 "n=%.1f,%.1f,%.1f,%.1f,%.1f\n",
+                 hs->seq_id, hs->kv_len, est->refits, est->total_observations, est->slope, est->intercepts[0],
+                 est->intercepts[1], est->intercepts[2], est->intercepts[3], est->intercepts[4], est->counts[0],
+                 est->counts[1], est->counts[2], est->counts[3], est->counts[4]);
+}
+
 void trace_spec_step(const KimiStepState* hs, const DSparkDraftTree& t, const uint32_t* acc_draft,
                      const uint32_t* acc_path, uint32_t n_draft, uint32_t total_out, uint32_t bonus,
                      uint32_t sam_bypassed, const SamFuseStats& sam) {
@@ -2528,6 +2544,13 @@ KimiFastStatus exec_verify_local(kimi::KimiEngine* eng, const KimiStepState* hos
                             bonus, sam_bypassed, sam_stats);
 #if KIMI_SPEC_STEP_LOG > 0
         if (eng->cfg.rank == 0u) {
+            DSparkAcceptanceEstimator ctx_est{};
+            const DSparkAcceptanceEstimator* est = eng->c1_irls;
+            if (!est && eng->dspark_ctx) {
+                dspark_tree_get_acceptance_estimator(eng->dspark_ctx, &ctx_est);
+                est = &ctx_est;
+            }
+            trace_spec_estimator(host_state, est);
             trace_spec_step(host_state, draft_tree, acc_draft, acc_path, n_draft, total_out, bonus, sam_bypassed,
                             sam_stats);
         }

@@ -52,7 +52,9 @@ extern "C" {
 #define DSPARK_MARGIN_CAP            64.0f   // upper clamp on top1 - top2 logit margin
 #define DSPARK_MAX_LOG_ODDS          40.0f   // symmetric feature clamp [-40, 40]
 #define DSPARK_CONF_EPS              1e-6f   // raw head probability clamp [1e-6, 1 - 1e-6]
+#ifndef DSPARK_IRLS_REFIT_INTERVAL
 #define DSPARK_IRLS_REFIT_INTERVAL   100u    // decode steps between Newton-IRLS refits
+#endif
 #define DSPARK_IRLS_DAMPING          50.0f   // n / (n + 50) per-round step damping
 #define DSPARK_IRLS_L2               1e-3f   // ridge regularization on arrowhead Newton solve
 #define DSPARK_IRLS_INFO_RETENTION   0.75f   // exponential Fisher curvature retention (~400-step horizon)
@@ -61,7 +63,19 @@ extern "C" {
 #define DSPARK_IRLS_MAX_STEP         1.0f    // trust-region max delta per refit
 #define DSPARK_IRLS_MAX_SLOPE        4.0f    // slope upper bound [0, 4]
 #define DSPARK_IRLS_MAX_INTERCEPT    8.0f    // intercept bounds [-8, 8]
+// Warm prior of the margin estimator: the state every sequence starts from when estimators are per sequence, so it
+// decides draft widths for the first refit interval of every request. Build-time overridable for calibration A/Bs
+// (all ranks must use the same values: they change the verify shape).
+#ifndef DSPARK_WARM_MARGIN_SLOPE
 #define DSPARK_WARM_MARGIN_SLOPE     0.67f   // warm-start shared slope for logit(p) + 2*log1p(margin)
+#endif
+#ifndef DSPARK_WARM_MARGIN_B0
+#define DSPARK_WARM_MARGIN_B0        -1.41f  // warm-start intercepts per depth bin (0..3, 4+)
+#define DSPARK_WARM_MARGIN_B1        -1.79f
+#define DSPARK_WARM_MARGIN_B2        -2.25f
+#define DSPARK_WARM_MARGIN_B3        -2.25f
+#define DSPARK_WARM_MARGIN_B4        -2.23f
+#endif
 #define DSPARK_WARM_HEAD_SLOPE       1.0f    // warm-start shared slope for logit(p) alone
 
 // ============================================================================
