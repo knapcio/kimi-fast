@@ -419,12 +419,14 @@ void kimi_moe_decode_extract_mags_kernel(const uint8_t* __restrict__ moe_blobs, 
     const __half* sc = reinterpret_cast<const __half*>(moe_blobs + uint64_t(e) * MoeBlobLayout<COMPACT>::STRIDE + OFF_SCALES_F16);
     __half* rec = mags + uint64_t(e) * MOE_DEC_MAG_STRIDE;
     const __half z = __ushort_as_half(0u);
-    if (b < 28u && COMPACT) {
-        reinterpret_cast<__half2*>(rec)[b] = moe_cs_gate_up_block(sc, b);  // same {gate, up} pair layout
-        rec[MOE_DEC_MAG_DOWN + b] = __ushort_as_half(moe_cs_block_bits(sc, MOE_CS_DOWN_SV, b));
-    } else if (b < 28u) {
-        reinterpret_cast<__half2*>(rec)[b] = __halves2half2(sc[SC_GATE_SU + (b << 7u)], sc[SC_UP_SU + (b << 7u)]);
-        rec[MOE_DEC_MAG_DOWN + b] = sc[SC_DOWN_SV + (b << 7u)];
+    if (b < 28u) {
+        if constexpr (COMPACT) {
+            reinterpret_cast<__half2*>(rec)[b] = moe_cs_gate_up_block(sc, b);  // same {gate, up} pair layout
+            rec[MOE_DEC_MAG_DOWN + b] = __ushort_as_half(moe_cs_block_bits(sc, MOE_CS_DOWN_SV, b));
+        } else {
+            reinterpret_cast<__half2*>(rec)[b] = __halves2half2(sc[SC_GATE_SU + (b << 7u)], sc[SC_UP_SU + (b << 7u)]);
+            rec[MOE_DEC_MAG_DOWN + b] = sc[SC_DOWN_SV + (b << 7u)];
+        }
     } else {
         reinterpret_cast<__half2*>(rec)[b] = __halves2half2(z, z);  // halves 56..63
         rec[MOE_DEC_MAG_DOWN + b] = z;                               // halves 92..95
@@ -594,18 +596,18 @@ __device__ __forceinline__ void fc1_prep_row(
             }
             wht128(vg, INV_SQRT128);
             wht128(vu, INV_SQRT128);
-            return;
+        } else {
+            uint2 gsu2 = __ldg(reinterpret_cast<const uint2*>(sc + SC_GATE_SU + col));
+            uint2 usu2 = __ldg(reinterpret_cast<const uint2*>(sc + SC_UP_SU   + col));
+            const __half2* gs = reinterpret_cast<const __half2*>(&gsu2);
+            const __half2* us = reinterpret_cast<const __half2*>(&usu2);
+            vg[0] = xf[0] * __half2float(gs[0].x); vg[1] = xf[1] * __half2float(gs[0].y);
+            vg[2] = xf[2] * __half2float(gs[1].x); vg[3] = xf[3] * __half2float(gs[1].y);
+            vu[0] = xf[0] * __half2float(us[0].x); vu[1] = xf[1] * __half2float(us[0].y);
+            vu[2] = xf[2] * __half2float(us[1].x); vu[3] = xf[3] * __half2float(us[1].y);
+            wht128(vg, INV_SQRT128);
+            wht128(vu, INV_SQRT128);
         }
-        uint2 gsu2 = __ldg(reinterpret_cast<const uint2*>(sc + SC_GATE_SU + col));
-        uint2 usu2 = __ldg(reinterpret_cast<const uint2*>(sc + SC_UP_SU   + col));
-        const __half2* gs = reinterpret_cast<const __half2*>(&gsu2);
-        const __half2* us = reinterpret_cast<const __half2*>(&usu2);
-        vg[0] = xf[0] * __half2float(gs[0].x); vg[1] = xf[1] * __half2float(gs[0].y);
-        vg[2] = xf[2] * __half2float(gs[1].x); vg[3] = xf[3] * __half2float(gs[1].y);
-        vu[0] = xf[0] * __half2float(us[0].x); vu[1] = xf[1] * __half2float(us[0].y);
-        vu[2] = xf[2] * __half2float(us[1].x); vu[3] = xf[3] * __half2float(us[1].y);
-        wht128(vg, INV_SQRT128);
-        wht128(vu, INV_SQRT128);
     }
 }
 
@@ -1092,7 +1094,7 @@ void kimi_moe_tp6_k1p5_down_opt_kernel(
 
         const uint8_t* blob    = moe_blobs + uint64_t(eid) * MoeBlobLayout<COMPACT>::STRIDE;
         const __half*  sc_d    = reinterpret_cast<const __half*>(blob + OFF_SCALES_F16);
-        const __half*  down_sv = sc_d + SC_DOWN_SV;
+        const __half*  down_sv = moe_full_scale_ptr<COMPACT>(sc_d, SC_DOWN_SV);
         const __half*  mag_d   = POSTWHT ? mags + uint64_t(eid) * MOE_DEC_MAG_STRIDE + MOE_DEC_MAG_DOWN : nullptr;
         uint32_t ob0 = qob * OB_PER_CTA;
 

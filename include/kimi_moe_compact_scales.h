@@ -26,6 +26,8 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <exception>
+#include <mutex>
 #include <string>
 #include <thread>
 #include <vector>
@@ -137,8 +139,23 @@ inline float f16_to_f32(uint16_t h) {
 
 inline bool f16_nonfinite(uint16_t h) { return (h & 0x7C00u) == 0x7C00u; }
 
+// Joins every thread it holds on destruction, so an exception (including a failed thread creation halfway
+// through the pool) can never leave a joinable std::thread behind.
+struct JoinedThreads {
+    std::vector<std::thread> pool;
+    JoinedThreads() = default;
+    JoinedThreads(const JoinedThreads&) = delete;
+    JoinedThreads& operator=(const JoinedThreads&) = delete;
+    ~JoinedThreads() {
+        for (auto& th : pool) {
+            if (th.joinable()) th.join();
+        }
+    }
+};
+
 // Runs fn(i) for i in [0, n) on up to `threads` threads (the caller included). Every result below is merged in
-// index order, so the outcome does not depend on the thread count.
+// index order, so the outcome does not depend on the thread count. The first exception thrown by fn (on any
+// thread) or by thread creation stops the remaining work and is rethrown after every started thread joined.
 template <class F>
 inline void parallel_for(uint32_t n, uint32_t threads, F&& fn) {
     const uint32_t t = std::min(std::max(threads, 1u), n);
@@ -147,14 +164,34 @@ inline void parallel_for(uint32_t n, uint32_t threads, F&& fn) {
         return;
     }
     std::atomic<uint32_t> next{0u};
-    auto work = [&]() {
-        for (uint32_t i = next.fetch_add(1u); i < n; i = next.fetch_add(1u)) fn(i);
+    std::atomic<bool>     stop{false};
+    std::mutex            err_mu;
+    std::exception_ptr    err;
+    auto record = [&](std::exception_ptr e) {
+        stop.store(true, std::memory_order_relaxed);
+        std::lock_guard<std::mutex> lk(err_mu);
+        if (!err) err = e;
     };
-    std::vector<std::thread> pool;
-    pool.reserve(t - 1u);
-    for (uint32_t k = 1u; k < t; k++) pool.emplace_back(work);
-    work();
-    for (auto& th : pool) th.join();
+    auto work = [&]() noexcept {
+        try {
+            for (uint32_t i = next.fetch_add(1u); i < n && !stop.load(std::memory_order_relaxed); i = next.fetch_add(1u)) {
+                fn(i);
+            }
+        } catch (...) {
+            record(std::current_exception());
+        }
+    };
+    {
+        JoinedThreads jt;
+        try {
+            jt.pool.reserve(t - 1u);
+            for (uint32_t k = 1u; k < t; k++) jt.pool.emplace_back(work);
+        } catch (...) {
+            record(std::current_exception());
+        }
+        work();
+    }
+    if (err) std::rethrow_exception(err);
 }
 
 // One side of moe_v7_extract_verify_signs_kernel for block b: reference search over `tabs` in order (first
@@ -263,7 +300,13 @@ inline void expand_expert_scales(const uint8_t* rec, const uint8_t* tail, uint8_
 }
 
 // Structural check of a compact layer (tail magic / version / zero padding, block-start mask bits clear,
-// finite block values, zero record padding). Reads only the records and the tail (~150 KiB).
+// finite block values, zero record padding, and the canonical mask of all-zero blocks). Reads only the records
+// and the tail (~150 KiB).
+//
+// Canonical zero blocks: when every expert's block value on one side of block b has zero magnitude, the full
+// verifier (verify_block / moe_v7_extract_verify_signs_kernel) finds no reference expert and its relative sign
+// pattern for b is all zero, so compact_layer always writes 0 there. A nonzero mask word for such a block would
+// expand to signed zeros the full layout never had; it is rejected.
 inline bool validate_compact_layer(const uint8_t* compact_layer, std::string* err) {
     auto fail = [&](const char* m) { if (err) *err = m; return false; };
     const uint8_t* tail = compact_layer + kSignTailOff;
@@ -277,16 +320,51 @@ inline bool validate_compact_layer(const uint8_t* compact_layer, std::string* er
     for (uint32_t w = 0u; w < 2u * kMaskWords; w += 4u) {
         if ((detail::ld32(tail + w * 4u) & 1u) != 0u) return fail("compact sign mask sets a block-start bit");
     }
+    uint32_t nz_in = 0u, nz_out = 0u;  // bit b: some expert has a nonzero block value on that side of block b
     for (uint32_t e = 0u; e < kExperts; e++) {
         const uint8_t* rec = compact_layer + uint64_t(e) * kCompactStride + kScalesOff;
         for (uint32_t i = 0u; i < kMagHalves; i++) {
-            if ((detail::ld16(rec + i * 2u) & 0x7FFFu) >= 0x7C00u) return fail("compact block value is not finite");
+            const uint32_t mag = detail::ld16(rec + i * 2u) & 0x7FFFu;
+            if (mag >= 0x7C00u) return fail("compact block value is not finite");
+            if (mag != 0u) {
+                if (i < kMagDown) nz_in |= 1u << ((i - kMagGateUp) >> 1u);
+                else              nz_out |= 1u << (i - kMagDown);
+            }
         }
         for (uint32_t i = kMagHalves * 2u; i < kCsGateSv * 2u; i++) {
             if (rec[i] != 0u) return fail("compact record padding is not zero");
         }
     }
+    for (uint32_t b = 0u; b < kBlocks; b++) {
+        for (uint32_t w = 0u; w < 4u; w++) {
+            if (((nz_in >> b) & 1u) == 0u && detail::ld32(tail + ((b << 2u) + w) * 4u) != 0u) {
+                return fail("compact signs.in mask is not zero for an all-zero block");
+            }
+            if (((nz_out >> b) & 1u) == 0u && detail::ld32(tail + (kMaskWords + (b << 2u) + w) * 4u) != 0u) {
+                return fail("compact signs.out mask is not zero for an all-zero block");
+            }
+        }
+    }
     return true;
+}
+
+// Required alignment of a bound compact MoE tensor: its section offset and its mapped base address. The pack
+// format places tensors at 256 B (PACK_V6_TENSOR_ALIGN); the kernels' vector loads of the records and the sign
+// tail rely on it.
+constexpr uint64_t kBlobAlign = 256u;
+
+// Binding check of one compact MoE tensor (bridge, kimi_pack_compact --verify): 256 B aligned section offset and
+// base address, then validate_compact_layer. Nothing is read from a misaligned blob.
+inline bool check_compact_blob(const uint8_t* compact_layer, uint64_t offset_in_section, std::string* err) {
+    if ((offset_in_section % kBlobAlign) != 0u) {
+        if (err) *err = "compact MoE tensor section offset is not 256 B aligned";
+        return false;
+    }
+    if ((reinterpret_cast<uintptr_t>(compact_layer) % kBlobAlign) != 0u) {
+        if (err) *err = "compact MoE tensor base address is not 256 B aligned";
+        return false;
+    }
+    return validate_compact_layer(compact_layer, err);
 }
 
 // Compacts one full layer (kFullLayerBytes) into `out` (kCompactLayerBytes, must not alias). Fails closed,

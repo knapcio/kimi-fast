@@ -462,12 +462,62 @@ struct CompactPackStats {
     double   elapsed_sec      = 0.0;
 };
 
-// Streams a full-layout pack into a new CompactExpertScales pack at dst_path. Every source section / MoE tensor
-// checksum is verified on the way, every MoE layer must pass the bitwise sign verification
-// (kimi::moe_cs::compact_layer, fail-closed), and the output gets fresh tensor / section / manifest / header
-// XXH64s. Only SEC_MOE_K1P5 and the header / manifest change; every other section is copied byte for byte.
-// dst_path is created with O_EXCL (an existing file is never overwritten) and removed on any failure.
+// Owns one file descriptor; closes it on destruction.
+class UniqueFd {
+public:
+    UniqueFd() = default;
+    explicit UniqueFd(int fd) : fd_(fd) {}
+    UniqueFd(const UniqueFd&) = delete;
+    UniqueFd& operator=(const UniqueFd&) = delete;
+    ~UniqueFd() { reset(); }
+    int  get() const { return fd_; }
+    void reset(int fd = -1);
+private:
+    int fd_ = -1;
+};
+
+// A file this invocation created exclusively (mkstemp, mode 0600) in the directory of `dst`, named
+// ".<dst name>.<tag>.XXXXXX". The destructor unlinks it unless it was published, and only while the name
+// still refers to the inode this object created (a replaced name is never removed).
+class StagedFile {
+public:
+    StagedFile() = default;
+    StagedFile(const StagedFile&) = delete;
+    StagedFile& operator=(const StagedFile&) = delete;
+    ~StagedFile();
+    bool create(const std::string& dst, const char* tag, std::string& why);
+    int                fd() const { return fd_.get(); }
+    const std::string& path() const { return path_; }
+    // The path still names this object's inode.
+    bool owns_path() const;
+    // Path that reopens this inode even if the name changed (/proc/self/fd/N on Linux, else path()).
+    std::string reopen_path() const;
+    // Atomically publishes the staged inode as dst: link(2) fails with EEXIST instead of replacing an existing
+    // dst. Then removes the staged name and fsyncs the directory. On failure dst is untouched.
+    bool publish(const std::string& dst, std::string& why);
+private:
+    UniqueFd    fd_;
+    std::string path_;
+    uint64_t    dev_ = 0, ino_ = 0;
+    bool        published_ = false;
+};
+
+// Fails (why set) if `path` exists, including as a dangling symlink.
+bool path_absent(const std::string& path, std::string& why);
+
+// Checks the staged pack before it is published (kimi_pack_compact --verify). `path` reopens the staged inode.
+using CompactVerifyFn = bool (*)(const std::string& path, void* ctx, std::string& why);
+
+// Streams a full-layout pack into a new CompactExpertScales pack at dst_path. Every source checksum is verified on
+// the way (each section's XXH64 including SEC_MOE_K1P5, and each tensor's XXH64), every MoE layer must pass the
+// bitwise sign verification (kimi::moe_cs::compact_layer, fail-closed), and the output gets fresh tensor /
+// section / manifest / header XXH64s. Only SEC_MOE_K1P5 and the header / manifest change; every other section is
+// copied byte for byte. The output is written to a unique staged file next to dst_path (StagedFile), checked by
+// `verify` if given, and published with link(2), so an existing dst_path is never replaced and a failure leaves
+// no file behind.
 bool compact_pack_v6(const std::string& src_path, const std::string& dst_path,
                      CompactPackStats* stats = nullptr, std::string* err_msg = nullptr, bool verbose = true);
+bool compact_pack_v6(const std::string& src_path, const std::string& dst_path, CompactPackStats* stats,
+                     std::string* err_msg, bool verbose, CompactVerifyFn verify, void* verify_ctx);
 
 }  // namespace kimi_v6

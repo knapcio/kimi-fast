@@ -640,6 +640,10 @@ void moe_v7_extract_verify_signs_kernel(
 // so the meta is read from its sign tail. Produces exactly what moe_v7_init_sign_meta_kernel +
 // moe_v7_extract_verify_signs_kernel write for a passing full layer: the checked sides' masks (unchecked sides
 // zero), sign_*_ok = check_*, and max_abs_in_scale = max |gate_su / up_su block value| when check_in.
+// Canonical zero blocks (as validate_compact_layer): if every block value on one side of block b has zero
+// magnitude, the full verifier has no reference expert and requires a zero relative sign pattern, so a nonzero
+// mask word there clears that side's sign_*_ok (fail closed to the exact fallback) like the full verifier would
+// on the expanded layer.
 __global__ __launch_bounds__(256, 1)
 void moe_v7_compact_sign_meta_kernel(
     const uint8_t* __restrict__ moe_blobs,
@@ -647,33 +651,55 @@ void moe_v7_compact_sign_meta_kernel(
     uint32_t check_in,
     uint32_t check_out)
 {
+    namespace cs = kimi::moe_cs;
     const uint32_t tid  = threadIdx.x;
     const uint32_t lane = tid & 31u;
-    const uint32_t* tail = reinterpret_cast<const uint32_t*>(moe_blobs + kimi::moe_cs::kSignTailOff);
-    if (tid < 112u) {
-        meta->sign_in_mask[tid]  = check_in  ? tail[tid] : 0u;
-        meta->sign_out_mask[tid] = check_out ? tail[kimi::moe_cs::kMaskWords + tid] : 0u;
-    }
+    const uint32_t* tail = reinterpret_cast<const uint32_t*>(moe_blobs + cs::kSignTailOff);
     float m = 0.0f;
-    if (check_in != 0u) {
-        for (uint32_t e = tid; e < KIMI_EXPERTS; e += 256u) {
-            const uint16_t* rec = reinterpret_cast<const uint16_t*>(
-                moe_blobs + uint64_t(e) * kimi::moe_cs::kCompactStride + OFF_SCALES_F16);
-            for (uint32_t i = kimi::moe_cs::kMagGateUp; i < kimi::moe_cs::kMagGateUp + 2u * kimi::moe_cs::kBlocks; i++) {
-                m = fmaxf(m, __half2float(__ushort_as_half(static_cast<unsigned short>(rec[i] & 0x7FFFu))));
-            }
+    uint32_t nz_in = 0u, nz_out = 0u;  // bit b: some block value on that side of block b is nonzero
+    for (uint32_t e = tid; e < KIMI_EXPERTS; e += 256u) {
+        const uint16_t* rec = reinterpret_cast<const uint16_t*>(moe_blobs + uint64_t(e) * cs::kCompactStride + OFF_SCALES_F16);
+        for (uint32_t b = 0u; b < cs::kBlocks; b++) {
+            const uint32_t g = rec[cs::kMagGateUp + 2u * b] & 0x7FFFu;
+            const uint32_t u = rec[cs::kMagGateUp + 2u * b + 1u] & 0x7FFFu;
+            const uint32_t d = rec[cs::kMagDown + b] & 0x7FFFu;
+            m = fmaxf(m, __half2float(__ushort_as_half(static_cast<unsigned short>(g))));
+            m = fmaxf(m, __half2float(__ushort_as_half(static_cast<unsigned short>(u))));
+            nz_in  |= ((g | u) != 0u ? 1u : 0u) << b;
+            nz_out |= (d != 0u ? 1u : 0u) << b;
         }
     }
-    m = kimi::warp_max_f32(m);
-    __shared__ float sm_max[8];
-    if (lane == 0u) sm_max[tid >> 5u] = m;
+    m      = kimi::warp_max_f32(m);
+    nz_in  = __reduce_or_sync(0xFFFFFFFFu, nz_in);
+    nz_out = __reduce_or_sync(0xFFFFFFFFu, nz_out);
+    __shared__ float    sm_max[8];
+    __shared__ uint32_t sm_nz[2][8];
+    if (lane == 0u) {
+        sm_max[tid >> 5u]   = m;
+        sm_nz[0][tid >> 5u] = nz_in;
+        sm_nz[1][tid >> 5u] = nz_out;
+    }
     __syncthreads();
+    bool bad_in = false, bad_out = false;
+    if (tid < cs::kMaskWords) {
+        uint32_t all_in = 0u, all_out = 0u;
+        for (uint32_t w = 0u; w < 8u; w++) { all_in |= sm_nz[0][w]; all_out |= sm_nz[1][w]; }
+        const uint32_t wi = tail[tid];
+        const uint32_t wo = tail[cs::kMaskWords + tid];
+        const uint32_t b  = tid >> 2u;  // 4 mask words per 128-column block
+        bad_in  = check_in  != 0u && ((all_in  >> b) & 1u) == 0u && wi != 0u;
+        bad_out = check_out != 0u && ((all_out >> b) & 1u) == 0u && wo != 0u;
+        meta->sign_in_mask[tid]  = check_in  ? wi : 0u;
+        meta->sign_out_mask[tid] = check_out ? wo : 0u;
+    }
+    const int any_bad_in  = __syncthreads_or(bad_in ? 1 : 0);
+    const int any_bad_out = __syncthreads_or(bad_out ? 1 : 0);
     if (tid == 0u) {
         float mm = 0.0f;
         for (uint32_t w = 0u; w < 8u; w++) mm = fmaxf(mm, sm_max[w]);
-        meta->sign_in_ok       = check_in;
-        meta->sign_out_ok      = check_out;
-        meta->max_abs_in_scale = mm;
+        meta->sign_in_ok       = any_bad_in  ? 0u : check_in;
+        meta->sign_out_ok      = any_bad_out ? 0u : check_out;
+        meta->max_abs_in_scale = check_in ? mm : 0.0f;
         meta->_pad             = 0u;
     }
 }
@@ -906,7 +932,7 @@ void moe_v7_fc1_4xc_bm32_kernel(
         const uint8_t* blob    = moe_blobs + uint64_t(eid) * kimi::MoeBlobLayout<COMPACT>::STRIDE;
         const __half*  sc_p    = reinterpret_cast<const __half*>(blob + OFF_SCALES_F16);
         const uint8_t* wc_base = blob + (is_up ? OFF_UP_CODES : OFF_GATE_CODES);
-        const __half*  su_p    = sc_p + (is_up ? SC_UP_SU : SC_GATE_SU);
+        const __half*  su_p    = kimi::moe_full_scale_ptr<COMPACT>(sc_p, is_up ? SC_UP_SU : SC_GATE_SU);
         uint32_t*      sm_b    = is_up ? sm_bu : sm_bg;
         auto ld_wc = [&](const uint8_t* ptr) -> uint4 {
             return keep_l2 ? kimi::ld_stream_v4(ptr) : kimi::ld_evict_v4(ptr, pol);
@@ -1100,7 +1126,7 @@ void moe_v7_fc1_4xc_shx_bm40_kernel(
         const uint8_t* blob    = moe_blobs + uint64_t(eid) * kimi::MoeBlobLayout<COMPACT>::STRIDE;
         const __half*  sc_p    = reinterpret_cast<const __half*>(blob + OFF_SCALES_F16);
         const uint8_t* wc_base = blob + (is_up ? OFF_UP_CODES : OFF_GATE_CODES);
-        const __half*  su_p    = sc_p + (is_up ? SC_UP_SU : SC_GATE_SU);
+        const __half*  su_p    = kimi::moe_full_scale_ptr<COMPACT>(sc_p, is_up ? SC_UP_SU : SC_GATE_SU);
         uint32_t*      sm_b    = is_up ? sm.k.bu : sm.k.bg;
         auto ld_wc = [&](const uint8_t* ptr) -> uint4 {
             return keep_l2 ? kimi::ld_stream_v4(ptr) : kimi::ld_evict_v4(ptr, pol);
@@ -1278,7 +1304,7 @@ void moe_v7_fc1_2xc_shx_bm80_kernel(
         const uint8_t* blob    = moe_blobs + uint64_t(eid) * kimi::MoeBlobLayout<COMPACT>::STRIDE;
         const __half*  sc_p    = reinterpret_cast<const __half*>(blob + OFF_SCALES_F16);
         const uint8_t* wc_base = blob + (is_up ? OFF_UP_CODES : OFF_GATE_CODES);
-        const __half*  su_p    = sc_p + (is_up ? SC_UP_SU : SC_GATE_SU);
+        const __half*  su_p    = kimi::moe_full_scale_ptr<COMPACT>(sc_p, is_up ? SC_UP_SU : SC_GATE_SU);
         uint32_t*      sm_b    = is_up ? sm.k.bu : sm.k.bg;
         auto ld_wc = [&](const uint8_t* ptr) -> uint4 {
             return keep_l2 ? kimi::ld_stream_v4(ptr) : kimi::ld_evict_v4(ptr, pol);
@@ -1489,7 +1515,7 @@ void moe_v7_fc1_2xc_prewht_bm80_kernel(
         const uint8_t* blob    = moe_blobs + uint64_t(eid) * kimi::MoeBlobLayout<COMPACT>::STRIDE;
         const __half*  sc_p    = reinterpret_cast<const __half*>(blob + OFF_SCALES_F16);
         const uint8_t* wc_base = blob + (is_up ? OFF_UP_CODES : OFF_GATE_CODES);
-        const __half*  su_p    = sc_p + (is_up ? SC_UP_SU : SC_GATE_SU);
+        const __half*  su_p    = kimi::moe_full_scale_ptr<COMPACT>(sc_p, is_up ? SC_UP_SU : SC_GATE_SU);
         auto ld_wc = [&](const uint8_t* ptr) -> uint4 {
             return keep_l2 ? kimi::ld_stream_v4(ptr) : kimi::ld_evict_v4(ptr, pol);
         };
@@ -2041,7 +2067,8 @@ void moe_v7_down_bm80_2ob_512_kernel(
         }
 
         const uint8_t*  blob  = moe_blobs + uint64_t(td.expert_id) * kimi::MoeBlobLayout<COMPACT>::STRIDE;
-        const __half*   dsv_p = reinterpret_cast<const __half*>(blob + OFF_SCALES_F16) + SC_DOWN_SV;
+        const __half*   dsv_p = kimi::moe_full_scale_ptr<COMPACT>(reinterpret_cast<const __half*>(blob + OFF_SCALES_F16),
+                                                                  SC_DOWN_SV);
         const uint32_t* xbase = down_pre_btab + uint64_t(td.sub_off) * 512u;
 
         // All 512 threads load all 4 kb of down_pre_btab ONCE into sm.btab

@@ -537,7 +537,8 @@ void moe_pf_down_kernel(
 
     const uint8_t* blob   = moe_blobs + uint64_t(td.expert_id) * kimi::MoeBlobLayout<COMPACT>::STRIDE;
     const uint8_t* wbase  = blob + OFF_DOWN_CODES + uint64_t(ob) * 4u * 3072u;
-    const __half*  dsv_p  = reinterpret_cast<const __half*>(blob + OFF_SCALES_F16) + SC_DOWN_SV;
+    const __half*  dsv_p  = kimi::moe_full_scale_ptr<COMPACT>(reinterpret_cast<const __half*>(blob + OFF_SCALES_F16),
+                                                              SC_DOWN_SV);
     const uint32_t* xbase = down_pre_btab + uint64_t(bt) * 4u * 4096u;
 
     uint64_t pol = kimi::l2_evict_first_policy();

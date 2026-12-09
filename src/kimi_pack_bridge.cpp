@@ -205,9 +205,9 @@ bool steal_monolithic_embed_vmm(PackV6Box* box,
 uint32_t box_flags(const PackV6Box* box) { return box->pack.header.flags; }
 
 // Binds layer `name`'s routed expert blob. Full packs: unchanged check (>= 896 full experts). CompactExpertScales
-// packs: exactly one LAYOUT_MOE_CS_TP6 tensor of 896 compact experts + the 4 KiB sign tail, whose structure (tail
-// magic, mask invariants, finite block values) is re-checked here on top of the loader's section XXH64. Anything
-// else fails closed with `why` set.
+// packs: exactly one LAYOUT_MOE_CS_TP6 tensor of 896 compact experts + the 4 KiB sign tail, 256 B aligned in its
+// section and in memory, whose structure (tail magic, mask invariants, finite block values) is re-checked here on
+// top of the loader's section XXH64 (kimi::moe_cs::check_compact_blob). Anything else fails closed with `why` set.
 const uint8_t* box_moe_blob(const PackV6Box* box, const std::string& name, bool& compact, size_t& bytes,
                             std::string& why) {
     compact = (box->pack.header.flags & kimi_v6::PACK_V6_FLAG_COMPACT_EXPERT_SCALES) != 0u;
@@ -228,7 +228,7 @@ const uint8_t* box_moe_blob(const PackV6Box* box, const std::string& name, bool&
         why = "MoE expert tensor is not mapped";
         return nullptr;
     }
-    if (compact && !kimi::moe_cs::validate_compact_layer(p, &why)) return nullptr;
+    if (compact && !kimi::moe_cs::check_compact_blob(p, td->offset_in_section, &why)) return nullptr;
     bytes = td->byte_len;
     return p;
 }

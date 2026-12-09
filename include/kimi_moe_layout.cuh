@@ -39,6 +39,19 @@ __device__ __forceinline__ const uint32_t* moe_cs_mask(const uint8_t* moe_blobs,
            (table == MOE_CS_DOWN_SV ? moe_cs::kMaskWords : 0u);
 }
 
+// Full-layout scale table pointer, `tab` halves from the scale base `sc`. Only the full instantiation forms it:
+// in a compact expert that offset lies past the 3,328 B record (for the last expert, past the layer). COMPACT
+// code reads those tables through the moe_cs_* accessors and gets nullptr here.
+template <bool COMPACT>
+__device__ __forceinline__ const __half* moe_full_scale_ptr(const __half* sc, uint32_t tab) {
+    if constexpr (COMPACT) {
+        (void)sc; (void)tab;
+        return nullptr;
+    } else {
+        return sc + tab;
+    }
+}
+
 // F16 bits of block value `blk` (column 128 * blk) of a compact table. `sc` = blob + 3 * KIMI_EXPERT_CODES_BYTES.
 __device__ __forceinline__ uint16_t moe_cs_block_bits(const __half* sc, uint32_t table, uint32_t blk) {
     const uint32_t idx = (table == MOE_CS_DOWN_SV) ? moe_cs::kMagDown + blk : moe_cs::kMagGateUp + 2u * blk + table;

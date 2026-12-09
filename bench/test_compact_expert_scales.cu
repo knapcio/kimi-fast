@@ -7,9 +7,13 @@
 //      magnitude tables and MoeV7SignMeta bit-identical.
 //   3. Prefill v7 (Pre+Post-WHT, plain BM=32/40 + BM=128, hot input that trips both fail-closed fallbacks) and
 //      kernels_v5 prefill_full: bit-identical.
-//   4. Fail-closed: sign flip / Inf block rejected by compact_layer; bad tail magic / block-start mask bit rejected
-//      by validate_compact_layer; converter on a mini pack: corrupt tensor / section checksum, ineligible layer and
-//      an existing destination are all refused, leaving no output file.
+//   4. Fail-closed: sign flip / Inf block rejected by compact_layer; bad tail magic / block-start mask bit / nonzero
+//      mask of an all-zero block rejected by validate_compact_layer (and the GPU sign meta falls back exactly like
+//      the full verifier on the expanded layer); a misaligned compact blob rejected by check_compact_blob (the
+//      bridge's binding check); converter on a mini pack: corrupt MoE tensor / MoE section / dense section /
+//      dense tensor checksum, ineligible layer, MoE tensor outside [start_layer, start_layer + num_layers), a
+//      failing --verify, an existing destination and a destination that appears before publication are all
+//      refused, leaving no output or staged file; a pack with start_layer = 40 converts.
 //   5. RAM: exact bytes saved per layer and per rank.
 // Real pack (argv[1] = full rankR.kimi, only ever read):
 //   6. Every MoE layer: host compaction (bitwise verification), expand(compact) == source bytes, GPU decode M = 1,
@@ -30,6 +34,7 @@
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
 
+#include <dirent.h>
 #include <fcntl.h>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -58,6 +63,9 @@ struct CompactPackStats {
 };
 bool compact_pack_v6(const std::string& src_path, const std::string& dst_path, CompactPackStats* stats,
                      std::string* err_msg, bool verbose);
+using CompactVerifyFn = bool (*)(const std::string& path, void* ctx, std::string& why);
+bool compact_pack_v6(const std::string& src_path, const std::string& dst_path, CompactPackStats* stats,
+                     std::string* err_msg, bool verbose, CompactVerifyFn verify, void* verify_ctx);
 }  // namespace kimi_v6
 
 using namespace kimi;
@@ -514,34 +522,45 @@ void upload_layer(Dev& d, const uint8_t* full, const uint8_t* comp) {
 constexpr uint64_t kMiB2 = 2ull << 20;
 constexpr uint32_t kMiniDenseBytes = 8192u;
 
-bool write_mini_pack(const std::string& path, const uint8_t* layer, const std::vector<uint8_t>& dense) {
+struct MiniOpts {
+    uint32_t start_layer   = 0u;
+    int32_t  moe_layer_rel = 1;   // MoE tensor layer_idx = start_layer + moe_layer_rel (meta 1 stays start_layer + 1)
+    uint64_t dense_tensor_hash_xor = 0u;
+    uint64_t moe_section_hash_xor  = 0u;
+};
+
+bool write_mini_pack(const std::string& path, const uint8_t* layer, const std::vector<uint8_t>& dense,
+                     const MiniOpts& o = MiniOpts{}) {
     PkSection secs[2] = {};
     secs[0] = {kSecDense, 0u, kMiB2, kMiniDenseBytes, kMiniDenseBytes, kimi_v6::xxh64(dense.data(), dense.size(), 0u)};
-    secs[1] = {kSecMoe, 0u, 2u * kMiB2, cs::kFullLayerBytes, cs::kFullLayerBytes,
-               kimi_v6::xxh64(layer, cs::kFullLayerBytes, 0u)};
+    const uint64_t moe_hash = kimi_v6::xxh64(layer, cs::kFullLayerBytes, 0u);
+    secs[1] = {kSecMoe, 0u, 2u * kMiB2, cs::kFullLayerBytes, cs::kFullLayerBytes, moe_hash ^ o.moe_section_hash_xor};
+    const uint32_t L0 = o.start_layer, Lm = uint32_t(int32_t(o.start_layer) + o.moe_layer_rel);
     PkLayer lm[2] = {};
-    lm[0].layer_idx = 0u; lm[0].is_dense_ffn = 1u; lm[0].dense_sec = 0u; lm[0].dense_bytes = kMiniDenseBytes;
-    lm[1].layer_idx = 1u; lm[1].has_moe = 1u; lm[1].moe_sec = 1u; lm[1].moe_bytes = cs::kFullLayerBytes;
+    lm[0].layer_idx = L0; lm[0].is_dense_ffn = 1u; lm[0].dense_sec = 0u; lm[0].dense_bytes = kMiniDenseBytes;
+    lm[1].layer_idx = L0 + 1u; lm[1].has_moe = 1u; lm[1].moe_sec = 1u; lm[1].moe_bytes = cs::kFullLayerBytes;
     PkTensor t[2] = {};
-    std::snprintf(t[0].name, sizeof(t[0].name), "L00.dummy");
-    t[0].section_idx = 0u; t[0].dtype = 5u; t[0].byte_len = kMiniDenseBytes; t[0].dims[0] = kMiniDenseBytes;
-    t[0].xxh64 = secs[0].xxh64;
-    std::snprintf(t[1].name, sizeof(t[1].name), "L01.moe_k1p5");
-    t[1].section_idx = 1u; t[1].dtype = kDtypeK1p5; t[1].layout = kLayoutMoeFull; t[1].layer_idx = 1u;
+    std::snprintf(t[0].name, sizeof(t[0].name), "L%02u.dummy", L0);
+    t[0].section_idx = 0u; t[0].dtype = 5u; t[0].layer_idx = L0; t[0].byte_len = kMiniDenseBytes;
+    t[0].dims[0] = kMiniDenseBytes;
+    t[0].xxh64 = secs[0].xxh64 ^ o.dense_tensor_hash_xor;
+    std::snprintf(t[1].name, sizeof(t[1].name), "L%02u.moe_k1p5", Lm);
+    t[1].section_idx = 1u; t[1].dtype = kDtypeK1p5; t[1].layout = kLayoutMoeFull; t[1].layer_idx = Lm;
     t[1].byte_len = cs::kFullLayerBytes; t[1].rank_rows = E; t[1].dims[0] = E; t[1].dims[1] = cs::kFullStride;
-    t[1].xxh64 = secs[1].xxh64;
+    t[1].xxh64 = moe_hash;
     std::vector<uint8_t> man(sizeof(secs) + sizeof(lm) + sizeof(t));
     std::memcpy(man.data(), secs, sizeof(secs));
     std::memcpy(man.data() + sizeof(secs), lm, sizeof(lm));
     std::memcpy(man.data() + sizeof(secs) + sizeof(lm), t, sizeof(t));
     PkHeader h{};
     h.magic = kPackMagic; h.version = 6u; h.precision_contract = 0x4B335031u; h.rank = 0u; h.world_size = 6u;
-    h.num_layers = 2u; h.total_model_layers = 93u; h.flags = kFlagHasMoe; h.num_sections = 2u; h.num_tensors = 2u;
+    h.start_layer = o.start_layer; h.num_layers = 2u; h.total_model_layers = 93u; h.flags = kFlagHasMoe; h.num_sections = 2u; h.num_tensors = 2u;
     h.manifest_off = 4096u; h.manifest_bytes = man.size(); h.manifest_xxh64 = kimi_v6::xxh64(man.data(), man.size(), 0u);
     h.total_file_bytes = 2u * kMiB2 + cs::kFullLayerBytes;
     h.expert_stride_bytes = cs::kFullStride; h.expert_scales_bytes = cs::kFullScalesBytes;
     h.header_xxh64 = kimi_v6::xxh64(&h, offsetof(PkHeader, header_xxh64), 0u);
-    const int fd = ::open(path.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    ::unlink(path.c_str());
+    const int fd = ::open(path.c_str(), O_WRONLY | O_CREAT | O_EXCL, 0644);
     if (fd < 0) return false;
     std::vector<uint8_t> page(4096u, 0u);
     std::memcpy(page.data(), &h, sizeof(h));
@@ -564,6 +583,61 @@ bool flip_byte(const std::string& path, uint64_t off) {
     return ok;
 }
 
+// Staged files (".<name>.<tag>.XXXXXX") left in `dir`; every converter call must leave none.
+uint32_t count_staged(const std::string& dir) {
+    uint32_t n = 0u;
+    if (DIR* dp = ::opendir(dir.c_str())) {
+        while (const dirent* de = ::readdir(dp)) {
+            const std::string nm = de->d_name;
+            if (nm.size() > 1u && nm[0] == '.' && (nm.find(".compact.") != std::string::npos ||
+                                                   nm.find(".full.") != std::string::npos)) {
+                n++;
+            }
+        }
+        ::closedir(dp);
+    }
+    return n;
+}
+
+// --verify stand-ins: the staged pack must be readable through `path` and dst must not exist yet.
+struct VerifyProbe {
+    std::string dst;
+    uint32_t calls = 0u;
+    bool saw_pack = false, dst_absent = false;
+    bool veto = false;          // fail the verification
+    bool create_dst = false;    // make dst appear between the verification and publication
+};
+
+bool probe_verify(const std::string& path, void* ctx, std::string& why) {
+    auto* p = static_cast<VerifyProbe*>(ctx);
+    p->calls++;
+    PkHeader h{};
+    const int fd = ::open(path.c_str(), O_RDONLY);
+    p->saw_pack = fd >= 0 && pread_full(fd, &h, sizeof(h), 0u) && h.magic == kPackMagic &&
+                  (h.flags & kFlagCompactCs) != 0u;
+    if (fd >= 0) ::close(fd);
+    p->dst_absent = !file_exists(p->dst);
+    if (p->create_dst) {
+        const int d = ::open(p->dst.c_str(), O_WRONLY | O_CREAT | O_EXCL, 0644);
+        if (d >= 0) ::close(d);
+    }
+    if (p->veto) why = "test veto";
+    return !p->veto;
+}
+
+// One refused conversion: false return, `want` in the error, no new destination and no staged file left behind.
+void expect_refused(const std::string& dir, const std::string& src, const std::string& dst, const char* what,
+                    const char* want, kimi_v6::CompactVerifyFn vf = nullptr, void* vctx = nullptr) {
+    std::string err;
+    const bool existed = file_exists(dst);
+    const bool ok = kimi_v6::compact_pack_v6(src, dst, nullptr, &err, false, vf, vctx);
+    EXPECT(!ok, "%s accepted by the converter", what);
+    EXPECT(existed || !file_exists(dst), "%s: a destination was left behind", what);
+    EXPECT(err.find(want) != std::string::npos, "%s: unexpected error '%s' (want '%s')", what, err.c_str(), want);
+    EXPECT(count_staged(dir) == 0u, "%s: staged file left behind", what);
+    std::printf("  %-36s refused: %s\n", what, err.c_str());
+}
+
 void converter_suite(const std::string& dir, uint8_t* full, const uint8_t* comp) {
     const std::string src = dir + "/mini_full.kimi", dst = dir + "/mini_cs.kimi", dst2 = dir + "/mini_cs2.kimi";
     std::vector<uint8_t> dense(kMiniDenseBytes);
@@ -571,7 +645,18 @@ void converter_suite(const std::string& dir, uint8_t* full, const uint8_t* comp)
     EXPECT(write_mini_pack(src, full, dense), "write mini pack");
     kimi_v6::CompactPackStats st{};
     std::string err;
-    EXPECT(kimi_v6::compact_pack_v6(src, dst, &st, &err, false), "mini pack conversion failed: %s", err.c_str());
+    VerifyProbe vp;
+    vp.dst = dst;
+    EXPECT(kimi_v6::compact_pack_v6(src, dst, &st, &err, false, probe_verify, &vp), "mini pack conversion failed: %s",
+           err.c_str());
+    EXPECT(vp.calls == 1u && vp.saw_pack && vp.dst_absent, "--verify did not run on the staged pack before "
+           "publication (calls %u, staged pack %d, dst absent %d)", vp.calls, int(vp.saw_pack), int(vp.dst_absent));
+    EXPECT(count_staged(dir) == 0u, "staged file left behind after a successful conversion");
+    struct stat ps{};
+    const mode_t um = ::umask(0);
+    ::umask(um);
+    EXPECT(::stat(dst.c_str(), &ps) == 0 && (ps.st_mode & 0777) == (0644 & ~um),
+           "published pack mode %o, want %o", unsigned(ps.st_mode & 0777), unsigned(0644 & ~um));
     Manifest m, ms;
     std::string why;
     EXPECT(read_manifest(dst, m, why), "%s", why.c_str());
@@ -593,35 +678,78 @@ void converter_suite(const std::string& dir, uint8_t* full, const uint8_t* comp)
         if (fd >= 0) ::close(fd);
         EXPECT(st.moe_bytes_before - st.moe_bytes_after == cs::kSavedLayerBytes, "mini: saved bytes");
     }
-    // The destination exists: O_EXCL refuses, the existing file is untouched.
+    // The destination exists: refused before any work, the existing file is untouched.
     struct stat s0{}, s1{};
     ::stat(dst.c_str(), &s0);
-    EXPECT(!kimi_v6::compact_pack_v6(src, dst, nullptr, &err, false), "existing destination was not refused");
+    expect_refused(dir, src, dst, "existing destination", "already exists");
+    EXPECT(file_exists(dst), "existing destination was removed");
     ::stat(dst.c_str(), &s1);
     EXPECT(s0.st_size == s1.st_size && s0.st_mtime == s1.st_mtime && s0.st_ino == s1.st_ino,
            "existing destination was modified");
-    std::printf("  existing destination refused: %s\n", err.c_str());
-    // Corrupt one trellis code byte of the source layer: tensor XXH64 must fail, no output may remain.
+    // A failing --verify: nothing is published.
+    VerifyProbe veto;
+    veto.dst = dst2;
+    veto.veto = true;
+    expect_refused(dir, src, dst2, "failing --verify", "test veto", probe_verify, &veto);
+    // The destination appears after the checks but before publication: link(2) refuses, the newcomer is untouched.
+    VerifyProbe race;
+    race.dst = dst2;
+    race.create_dst = true;
+    std::string rerr;
+    EXPECT(!kimi_v6::compact_pack_v6(src, dst2, nullptr, &rerr, false, probe_verify, &race) &&
+           ::stat(dst2.c_str(), &s1) == 0 && s1.st_size == 0 && count_staged(dir) == 0u,
+           "destination created before publication was replaced (%s)", rerr.c_str());
+    std::printf("  %-36s refused: %s\n", "destination appearing concurrently", rerr.c_str());
+    ::unlink(dst2.c_str());
+    // Corrupt one trellis code byte of the source layer: the MoE tensor XXH64 must fail.
     const uint64_t code_off = 2u * kMiB2 + 123457u;
     EXPECT(flip_byte(src, code_off), "flip source code byte");
-    EXPECT(!kimi_v6::compact_pack_v6(src, dst2, nullptr, &err, false) && !file_exists(dst2),
-           "corrupt source MoE tensor accepted");
-    std::printf("  corrupt source MoE tensor refused: %s\n", err.c_str());
+    expect_refused(dir, src, dst2, "corrupt source MoE tensor", "tensor XXH64 mismatch");
     EXPECT(flip_byte(src, code_off), "restore source code byte");
     // Corrupt the dense section: section XXH64 must fail.
     EXPECT(flip_byte(src, kMiB2 + 100u), "flip source dense byte");
-    EXPECT(!kimi_v6::compact_pack_v6(src, dst2, nullptr, &err, false) && !file_exists(dst2),
-           "corrupt source section accepted");
-    std::printf("  corrupt source section refused: %s\n", err.c_str());
+    expect_refused(dir, src, dst2, "corrupt source dense section", "source section XXH64 mismatch");
     EXPECT(flip_byte(src, kMiB2 + 100u), "restore source dense byte");
+    // Stored hashes that disagree with intact bytes: MoE section XXH64, non-MoE tensor XXH64.
+    MiniOpts mo;
+    mo.moe_section_hash_xor = 1u;
+    EXPECT(write_mini_pack(src, full, dense, mo), "write mini pack (MoE section hash)");
+    expect_refused(dir, src, dst2, "wrong MoE section XXH64", "source MoE section XXH64 mismatch");
+    mo = MiniOpts{};
+    mo.dense_tensor_hash_xor = 1u;
+    EXPECT(write_mini_pack(src, full, dense, mo), "write mini pack (dense tensor hash)");
+    expect_refused(dir, src, dst2, "wrong dense tensor XXH64", "source tensor L00.dummy XXH64 mismatch");
+    // Nonzero start_layer: metas are indexed by layer_idx - start_layer.
+    mo = MiniOpts{};
+    mo.start_layer = 40u;
+    EXPECT(write_mini_pack(src, full, dense, mo), "write mini pack (start_layer 40)");
+    EXPECT(kimi_v6::compact_pack_v6(src, dst2, nullptr, &err, false) && count_staged(dir) == 0u,
+           "start_layer = 40 pack not converted: %s", err.c_str());
+    Manifest m40;
+    EXPECT(read_manifest(dst2, m40, why), "%s", why.c_str());
+    if (m40.layers.size() == 2u && m40.tensors.size() == 2u) {
+        EXPECT(m40.hdr.start_layer == 40u && m40.layers[1].layer_idx == 41u &&
+               m40.layers[1].moe_bytes == cs::kCompactLayerBytes && m40.layers[1].moe_off == 0u &&
+               m40.layers[0].moe_bytes == 0u && m40.tensors[1].layout == kLayoutMoeCs &&
+               std::strcmp(m40.tensors[1].name, "L41.moe_k1p5") == 0,
+               "start_layer = 40: layer meta / tensor not updated at layer_idx - start_layer");
+    }
+    std::printf("  %-36s converted (L41.moe_k1p5 -> meta 1)\n", "start_layer = 40");
+    ::unlink(dst2.c_str());
+    mo.moe_layer_rel = -1;  // L39 < start_layer
+    EXPECT(write_mini_pack(src, full, dense, mo), "write mini pack (layer below start)");
+    expect_refused(dir, src, dst2, "MoE tensor below start_layer", "outside [start_layer");
+    mo.moe_layer_rel = 2;   // L42 >= start_layer + num_layers
+    EXPECT(write_mini_pack(src, full, dense, mo), "write mini pack (layer past end)");
+    expect_refused(dir, src, dst2, "MoE tensor past start_layer + num_layers", "outside [start_layer");
+    mo.moe_layer_rel = 0;   // L40 is in range but its meta has no MoE
+    EXPECT(write_mini_pack(src, full, dense, mo), "write mini pack (layer without MoE meta)");
+    expect_refused(dir, src, dst2, "MoE tensor on a non-MoE meta", "unexpected MoE tensor");
     // Ineligible layer with valid checksums: one gate_su sign flipped.
     uint16_t* s = full_scales(full, 7u);
     s[cs::kFullGateSu + 300u] ^= 0x8000u;
     EXPECT(write_mini_pack(src, full, dense), "write ineligible mini pack");
-    EXPECT(!kimi_v6::compact_pack_v6(src, dst2, nullptr, &err, false) && !file_exists(dst2),
-           "ineligible layer accepted by the converter");
-    EXPECT(err.find("not compact-eligible") != std::string::npos, "unexpected ineligible error: %s", err.c_str());
-    std::printf("  ineligible layer refused: %s\n", err.c_str());
+    expect_refused(dir, src, dst2, "ineligible layer", "not compact-eligible");
     s[cs::kFullGateSu + 300u] ^= 0x8000u;
     ::unlink(src.c_str());
     ::unlink(dst.c_str());
@@ -671,6 +799,97 @@ void host_fail_closed_suite(uint8_t* full, uint8_t* comp) {
         comp[m.off] = keep;
     }
     EXPECT(cs::validate_compact_layer(comp, &err), "restored compact layer rejected: %s", err.c_str());
+    // check_compact_blob (the bridge's binding check): 256 B aligned section offset and base address. The shifted
+    // copy is a valid layer, so alignment is the only reason it can be refused.
+    EXPECT(cs::check_compact_blob(comp, 4096u, &err), "aligned compact blob rejected: %s", err.c_str());
+    EXPECT(!cs::check_compact_blob(comp, 4096u + 128u, &err) && err.find("section offset") != std::string::npos,
+           "misaligned section offset accepted (%s)", err.c_str());
+    std::printf("  %-28s refused: %s\n", "section offset 4096 + 128", err.c_str());
+    void* raw = nullptr;
+    EXPECT(::posix_memalign(&raw, 256u, cs::kCompactLayerBytes + 256u) == 0, "posix_memalign");
+    if (raw) {
+        uint8_t* mis = static_cast<uint8_t*>(raw) + 128u;
+        std::memcpy(mis, comp, cs::kCompactLayerBytes);
+        EXPECT(cs::validate_compact_layer(mis, &err), "shifted copy is not a valid layer: %s", err.c_str());
+        EXPECT(!cs::check_compact_blob(mis, 0u, &err) && err.find("base address") != std::string::npos,
+               "misaligned base address accepted (%s)", err.c_str());
+        std::printf("  %-28s refused: %s\n", "base address 256 B + 128", err.c_str());
+        std::free(raw);
+    }
+}
+
+// All-zero blocks. A nonzero relative sign mask under block values of zero magnitude (+0 or -0 in every expert)
+// is not what the full verifier produces: the host validator rejects it per side and accepts the zero mask. On the
+// GPU the compact sign meta then clears sign_*_ok exactly like the full verifier on the expanded layer, prefill v7
+// output stays bit-identical (both fall back), and the canonical zero mask gives an identical passing meta.
+void zero_block_suite(Dev& d, const uint8_t* full, const uint8_t* comp, std::mt19937& rng) {
+    constexpr uint32_t kBin = 5u, kBout = 7u;
+    std::vector<uint8_t> ct(comp, comp + cs::kCompactLayerBytes);
+    uint8_t* tail = ct.data() + cs::kSignTailOff;
+    auto mask16 = [&](uint32_t side, uint32_t b) { return tail + (side * cs::kMaskWords + b * 4u) * 4u; };
+    auto any_nz = [](const uint8_t* p) { return std::any_of(p, p + 16, [](uint8_t v) { return v != 0u; }); };
+    EXPECT(any_nz(mask16(0u, kBin)) && any_nz(mask16(1u, kBout)), "synthetic masks of blocks %u / %u are zero", kBin,
+           kBout);
+    for (uint32_t e = 0; e < E; e++) {
+        uint8_t* rec = ct.data() + uint64_t(e) * cs::kCompactStride + cs::kScalesOff;
+        const uint16_t z = (e & 1u) ? 0x8000u : 0u;  // zero magnitude, either sign
+        std::memcpy(rec + cs::mag_gate(kBin) * 2u, &z, 2u);
+        std::memcpy(rec + cs::mag_up(kBin) * 2u, &z, 2u);
+        std::memcpy(rec + cs::mag_down(kBout) * 2u, &z, 2u);
+    }
+    uint8_t keep_in[16], keep_out[16];
+    std::memcpy(keep_in, mask16(0u, kBin), 16u);
+    std::memcpy(keep_out, mask16(1u, kBout), 16u);
+    std::string err;
+    EXPECT(!cs::validate_compact_layer(ct.data(), &err) && err.find("signs.in") != std::string::npos,
+           "nonzero signs.in mask of an all-zero block accepted (%s)", err.c_str());
+    std::printf("  %-28s refused: %s\n", "zero block, signs.in mask", err.c_str());
+    std::memset(mask16(0u, kBin), 0, 16u);
+    EXPECT(!cs::validate_compact_layer(ct.data(), &err) && err.find("signs.out") != std::string::npos,
+           "nonzero signs.out mask of an all-zero block accepted (%s)", err.c_str());
+    std::printf("  %-28s refused: %s\n", "zero block, signs.out mask", err.c_str());
+    std::memset(mask16(1u, kBout), 0, 16u);
+    EXPECT(cs::validate_compact_layer(ct.data(), &err), "canonical all-zero blocks rejected: %s", err.c_str());
+
+    std::vector<uint8_t> ft(cs::kFullLayerBytes);
+    std::vector<uint32_t> all(E), ids;
+    std::vector<float> g;
+    for (uint32_t e = 0; e < E; e++) all[e] = e;
+    for (int canonical = 1; canonical >= 0; canonical--) {
+        if (!canonical) {
+            std::memcpy(mask16(0u, kBin), keep_in, 16u);
+            std::memcpy(mask16(1u, kBout), keep_out, 16u);
+        }
+        // The full layer the compact one stands for (codes + rebuilt scales), as the full verifier sees it.
+        for (uint32_t e = 0; e < E; e++) {
+            const uint8_t* src = ct.data() + uint64_t(e) * cs::kCompactStride;
+            uint8_t* dst = ft.data() + uint64_t(e) * cs::kFullStride;
+            std::memcpy(dst, src, cs::kScalesOff);
+            cs::expand_expert_scales(src + cs::kScalesOff, tail, dst + cs::kScalesOff);
+        }
+        const cs::SignFactorization hf = cs::verify_layer_signs(ft.data(), 16u);
+        EXPECT(hf.in_ok == bool(canonical) && hf.out_ok == bool(canonical),
+               "host full verifier on the expanded layer (canonical %d): in %d out %d", canonical, int(hf.in_ok),
+               int(hf.out_ok));
+        CK(cudaMemcpy(d.full, ft.data(), ft.size(), cudaMemcpyHostToDevice));
+        CK(cudaMemcpy(d.comp, ct.data(), ct.size(), cudaMemcpyHostToDevice));
+        make_routing(rng, all, 64u, ids, g);
+        upload_inputs(d, rng, ids, g, 64u, 1.0f);
+        kimi_v7::MoeV7SignMeta mf{}, mc{};
+        const std::vector<float> a = prefill_v7_out(d, MoeLayout::Full, 64u, 1, 1, &mf);
+        const std::vector<float> b = prefill_v7_out(d, MoeLayout::Compact, 64u, 1, 1, &mc);
+        EXPECT(count_nonfinite(a) == 0u && same_bits(a, b), "zero blocks (canonical %d): prefill v7 compact != full",
+               canonical);
+        const uint32_t want = canonical ? 1u : 0u;
+        EXPECT(mf.sign_in_ok == want && mf.sign_out_ok == want && mc.sign_in_ok == want && mc.sign_out_ok == want,
+               "zero blocks (canonical %d): sign meta ok full in %u out %u, compact in %u out %u", canonical,
+               mf.sign_in_ok, mf.sign_out_ok, mc.sign_in_ok, mc.sign_out_ok);
+        if (canonical) EXPECT(std::memcmp(&mf, &mc, sizeof(mf)) == 0, "zero blocks (canonical): sign meta differs");
+        std::printf("  %-28s GPU sign meta in/out ok %u/%u (full %u/%u), prefill v7 bit-identical\n",
+                    canonical ? "zero blocks, zero masks" : "zero blocks, nonzero masks", mc.sign_in_ok,
+                    mc.sign_out_ok, mf.sign_in_ok, mf.sign_out_ok);
+    }
+    upload_layer(d, full, comp);
 }
 
 int synthetic_suite(const std::string& tmp_dir) {
@@ -732,6 +951,7 @@ int synthetic_suite(const std::string& tmp_dir) {
 
     std::printf("  4. fail-closed:\n");
     host_fail_closed_suite(full, comp);
+    zero_block_suite(d, full, comp, rng);
     converter_suite(tmp_dir, full, comp);
 
     const double saved_rank = double(cs::kSavedLayerBytes) * 92.0;
