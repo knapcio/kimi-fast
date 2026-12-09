@@ -3,6 +3,8 @@
 #include "spec_horizon.hpp"
 #include "dspark_passes.h"
 
+#include <memory>
+
 // Rank-0 trace of the first N C=1 speculative steps for draft A/Bs (`-DKIMI_SPEC_STEP_LOG=N`, default 0 = off).
 #ifndef KIMI_SPEC_STEP_LOG
 #define KIMI_SPEC_STEP_LOG 0
@@ -417,6 +419,9 @@ bool parse_verbs(const std::string& csv, VerbsRails& out, std::string& err) {
     if (!has_gid1) out.gid[1] = out.gid[0];
     return true;
 }
+
+// Largest CTRL_PREFILL chunk a follower accepts.
+constexpr uint32_t kFollowerPrefillMaxTokens = 262144u;
 
 struct EngineInit {
     kimi::KimiEngine* eng;
@@ -1482,9 +1487,18 @@ struct EngineInit {
     // Runs after the startup digest: the allocation condition uses only digested values, and every rank with the
     // control channel votes (a rank with nothing to allocate votes success). StartupDigest spec_dyn_m bit 30 keeps
     // builds without this vote out of the cluster.
-    KimiFastStatus reserve_copy_arena() {
+    // The vote is also the last one at startup, so it carries the remaining serving allocations: the public handle
+    // (`host_ok`) and a follower's command payload buffer.
+    KimiFastStatus reserve_copy_arena(bool host_ok) {
         const bool copies = eng->sched && eng->has_dspark_loaded() && eng->sam_enabled && eng->sam_bypass_enabled;
-        uint8_t ready = (!copies || eng->ensure_batch_arena_ready(false)) ? 1u : 0u;
+        if (host_ok && eng->cfg.rank != 0u && eng->has_ctrl) {
+            try {
+                eng->follower_tok_buf.reserve(std::max<uint32_t>(eng->max_context_tokens, kFollowerPrefillMaxTokens));
+            } catch (const std::bad_alloc&) {
+                host_ok = false;
+            }
+        }
+        uint8_t ready = (host_ok && (!copies || eng->ensure_batch_arena_ready(false))) ? 1u : 0u;
         uint8_t all_ready = ready;
         if (eng->has_ctrl && !kimi_comm_v5_ctrl_allreduce_and_bytes(eng->comm, &ready, &all_ready, 1u)) {
             delete eng;
@@ -1515,6 +1529,8 @@ static KimiFastStatus kimi_fast_init_impl(const KimiFastConfig* cfg, uint32_t en
         if (!eng) return KIMI_FAST_ERR_OOM;
         eng->cfg = *cfg;
         EngineInit init{eng, cfg, enable_turbo};
+        // Allocated before the final startup vote (reserve_copy_arena), which then also covers it.
+        std::unique_ptr<KimiFastHandle> h(new (std::nothrow) KimiFastHandle{eng});
         auto rc = init.init_streams_and_buffers();
         if (rc != KIMI_FAST_OK) return rc;
 
@@ -1535,13 +1551,12 @@ static KimiFastStatus kimi_fast_init_impl(const KimiFastConfig* cfg, uint32_t en
             if (rc != KIMI_FAST_OK) return rc;
             rc = init.init_draft_and_capture_graphs();
             if (rc != KIMI_FAST_OK) return rc;
-            rc = init.reserve_copy_arena();
+            rc = init.reserve_copy_arena(h != nullptr);
             if (rc != KIMI_FAST_OK) return rc;
         }
 
-        auto* h = new (std::nothrow) KimiFastHandle{eng};
         if (!h) { delete eng; return KIMI_FAST_ERR_OOM; }
-        *out_handle = h;
+        *out_handle = h.release();
         return KIMI_FAST_OK;
     } catch (const std::bad_alloc&) {
         std::fprintf(stderr, "[kimi_fast] C++ std::bad_alloc in kimi_fast_init\n");
@@ -2477,10 +2492,11 @@ KimiFastStatus exec_verify_local(kimi::KimiEngine* eng, const KimiStepState* hos
             if (grc != KIMI_FAST_OK) return grc;
         }
         if (eng->timing_on && out_accepted_tokens) cudaEventRecord(eng->ev_t1, eng->stream_main);
-        if (out_accepted_tokens || run_dspark_spec || top_logprobs > 0u) {
-            cudaMemcpyAsync(eng->h_pinned_tokens, eng->d_out_tokens,
-                            eff_state.active_rows * sizeof(uint32_t),
-                            cudaMemcpyDeviceToHost, eng->stream_main);
+        // A failed submission would leave the previous step's tokens in the pinned buffer for the accept decision.
+        if ((out_accepted_tokens || run_dspark_spec || top_logprobs > 0u) &&
+            cudaMemcpyAsync(eng->h_pinned_tokens, eng->d_out_tokens, eff_state.active_rows * sizeof(uint32_t),
+                            cudaMemcpyDeviceToHost, eng->stream_main) != cudaSuccess) {
+            return KIMI_FAST_ERR_CUDA;
         }
     }
 
@@ -2787,9 +2803,9 @@ KimiFastStatus exec_prefill_local(kimi::KimiEngine* eng, uint32_t seq_id, const 
             if (lrc != KIMI_FAST_OK) return lrc;
         }
         const bool want_pred_r0 = is_last_chunk && (out_next_token != nullptr || (extract_lp && eng->cfg.rank == 0u));
-        if (want_pred_r0) {
-            cudaMemcpyAsync(eng->h_pinned_tokens, eng->d_out_tokens, m * sizeof(uint32_t),
-                            cudaMemcpyDeviceToHost, eng->stream_main);
+        if (want_pred_r0 && cudaMemcpyAsync(eng->h_pinned_tokens, eng->d_out_tokens, m * sizeof(uint32_t),
+                                            cudaMemcpyDeviceToHost, eng->stream_main) != cudaSuccess) {
+            return KIMI_FAST_ERR_CUDA;
         }
         if (cudaStreamSynchronize(eng->stream_main) != cudaSuccess) return KIMI_FAST_ERR_CUDA;
         if (eng->comm && kimi_comm_v5_get_error(eng->comm) != COMM_V5_OK) return KIMI_FAST_ERR_RDMA;
@@ -2937,6 +2953,8 @@ int32_t exec_batch_acquire_local(
         local_bm.resize(bm_bytes, 0u);
         agreed_bm.resize(bm_bytes, 0u);
         pages.reserve(max_blks);
+        // The scheduler's copy of the prompt (sched_v7_seq_create), so creation after the fence does not allocate.
+        if (sched_v7_reserve_prompt_tokens(eng->sched, n_prompt) != SCHED_OK) host_ok = false;
     } catch (const std::bad_alloc&) {
         host_ok = false;
     }
@@ -3154,6 +3172,23 @@ int32_t exec_batch_acquire_local(
     return KIMI_BATCH_OK;
 }
 
+// Grows a sequence's token history by `extra` tokens before a step's status vote, so the append after the commit
+// cannot fail on one rank only. Doubles up to the context limit; false on host allocation failure.
+static bool reserve_seq_history(kimi::KimiEngine* eng, kimi::BatchSeqMeta& m, size_t extra) noexcept {
+    const size_t need = m.all_tokens.size() + extra;
+    if (need <= m.all_tokens.capacity()) return true;
+    try {
+        m.all_tokens.reserve(std::max(need, std::min(size_t(eng->max_context_tokens) + 1u, 2u * m.all_tokens.capacity())));
+        return true;
+    } catch (const std::bad_alloc&) {}
+    try {
+        m.all_tokens.reserve(need);
+        return true;
+    } catch (const std::bad_alloc&) {
+        return false;
+    }
+}
+
 // Non-destructive cross-rank agreement for operations that may return recoverable KIMI_BATCH_ERR_ADMISSION.
 // Uses ctrl_allreduce_and_bytes (never closes ctrl_fds on unanimous OK or unanimous ADMISSION) and
 // falls through to fatal sync_ctrl_status only on hard errors or cross-rank disagreement.
@@ -3187,6 +3222,7 @@ int32_t exec_batch_c1_fast_prefill(kimi::KimiEngine* eng, uint32_t sid, KimiBatc
     auto& m = eng->batch_seqs[sid];
     {
         int32_t frc = eng->flush_c1_mirror_to_sched(eng->stream_main);
+        if (frc == KIMI_BATCH_OK && !reserve_seq_history(eng, m, 1u)) frc = KIMI_BATCH_ERR_OOM;  // first token
         frc = agree_recoverable_status(eng, frc);
         if (frc != KIMI_BATCH_OK) return frc;
     }
@@ -3497,7 +3533,8 @@ struct C1DecodeStep {
         const bool switched_seq = (eng->c1_mirror_seq_id != sid);
         if (switched_seq) {
             int32_t frc = eng->flush_c1_mirror_to_sched(eng->stream_main);
-            if (eng->has_ctrl) frc = eng->sync_ctrl_status(frc);
+            // Before any mutation: a failed flush (no copy-on-write KDA slot) leaves the previous mirror in place.
+            if (eng->has_ctrl) frc = eng->sync_ctrl_status(frc, true);
             if (frc != KIMI_BATCH_OK) return frc;
         }
         if (sched_v7_seq_info(eng->sched, sid, &info) != SCHED_OK) return KIMI_BATCH_ERR_STATE;
@@ -3672,48 +3709,11 @@ struct C1DecodeStep {
                 }
             }
             pre_rc = map_sched_err(pst);
-        } else if (pre_rc == KIMI_BATCH_OK) {
-            uint32_t need_pages = ((prev_pos + step_accept_cap) > info.num_kv_pages * SCHED_PAGE_TOKENS) ? 1u : 0u;
-            const uint32_t max_ephemeral = (mu.kda_slots_total > 1u) ? (mu.kda_slots_total - 1u) : 1u;
-            uint32_t need_kda = (step_accept_cap > 1u)
-                ? std::min<uint32_t>(step_accept_cap + 1u, max_ephemeral)
-                : 0u;
-            auto has_room = [&](uint32_t np, uint32_t nk) {
-                uint32_t fp = (mu.kv_pages_total > mu.kv_pages_used) ? (mu.kv_pages_total - mu.kv_pages_used) : 0u;
-                uint32_t fk = (mu.kda_slots_total > mu.kda_slots_used) ? (mu.kda_slots_total - mu.kda_slots_used) : 0u;
-                return (fp >= np && fk >= nk);
-            };
-            if (!has_room(need_pages, need_kda)) {
-                sched_v7_prefix_cache_evict_lru(eng->sched, 1ull << 30);
-                sched_v7_reclaim_retired_slots(eng->sched, sched_v7_current_epoch(eng->sched));
-                sched_v7_get_mem_usage(eng->sched, &mu);
-                if (!has_room(need_pages, need_kda) && step_accept_cap > 1u) {
-                    if (k_to_blk > 1u && has_room(0u, std::min<uint32_t>(k_to_blk, need_kda))) {
-                        step_accept_cap = std::min<uint32_t>(step_accept_cap, k_to_blk - 1u);
-                    } else {
-                        step_accept_cap = 1u;
-                    }
-                    need_pages = ((prev_pos + step_accept_cap) > info.num_kv_pages * SCHED_PAGE_TOKENS) ? 1u : 0u;
-                    need_kda   = (step_accept_cap > 1u)
-                        ? std::min<uint32_t>(step_accept_cap + 1u, max_ephemeral)
-                        : 0u;
-                }
-                if (!has_room(need_pages, need_kda)) pre_rc = KIMI_BATCH_ERR_ADMISSION;
-            }
-            if (pre_rc == KIMI_BATCH_OK) {
-                // Ensure writable KDA root & KV pages BEFORE forward so commit_sched_slice never hits post-forward admission failure!
-                SchedStatus pst = sched_v7_c1_prepare_step(
-                    eng->sched, sid, prev_pos + step_accept_cap, 0u, 1u,
-                    nullptr, nullptr, eng->stream_main);
-                if (pst == SCHED_ERR_ADMISSION && step_accept_cap > 1u) {
-                    uint32_t fallback_cap = (k_to_blk > 1u) ? (k_to_blk - 1u) : 1u;
-                    pst = sched_v7_c1_prepare_step(
-                        eng->sched, sid, prev_pos + fallback_cap, 0u, 1u,
-                        nullptr, nullptr, eng->stream_main);
-                    if (pst == SCHED_OK) step_accept_cap = fallback_cap;
-                }
-                pre_rc = map_sched_err(pst);
-            }
+        }
+        // Appending the accepted tokens after the commit must not be able to fail on one rank only.
+        if (pre_rc == KIMI_BATCH_OK &&
+            (!reserve_seq_history(eng, m, step_accept_cap) || !eng->session.reserve_more(step_accept_cap))) {
+            pre_rc = KIMI_BATCH_ERR_OOM;
         }
 
         bool     ran_sharded_scr_ensure = false;
@@ -3798,8 +3798,10 @@ struct C1DecodeStep {
                     global_cap++;
                 }
                 if (global_cap == 0u) {
-                    // Propagate exact error code across ranks cleanly.
-                    pre_rc = eng->sync_ctrl_status(pre_rc);
+                    // Some rank failed. A unanimous ADMISSION (no rank could reserve even one row) is a clean
+                    // rejection: nothing has run, failed reservations were rolled back, and the switch above (if
+                    // any) is identical everywhere. Any other outcome is fatal on every rank.
+                    pre_rc = eng->sync_ctrl_status(pre_rc, true);
                     if (pre_rc == KIMI_BATCH_OK) pre_rc = KIMI_BATCH_ERR_STATE;
                 } else {
                     step_accept_cap = global_cap;
@@ -4085,6 +4087,11 @@ struct C1DecodeStep {
 };
 }  // namespace
 
+// KIMI_BATCH_ERR_ADMISSION from this step is the same on every rank and comes before any forward pass: the sequence
+// is unchanged on every rank (scheduler position, pages, KDA root, token history, next input token, generated count;
+// at most the C=1 mirror now holds this sequence's committed state, identically everywhere) and stays active. It may
+// be stepped again later, which repeats the reservation (it succeeds once pages or KDA slots are free), or released.
+// When the sequence has reached its context capacity the rejection repeats forever: release it.
 int32_t exec_batch_c1_fast_decode(kimi::KimiEngine* eng, uint32_t sid, KimiBatchSeqResult* out_res) {
     C1DecodeStep step{eng, sid, out_res};
     int32_t rc = step.prepare();
@@ -4623,6 +4630,11 @@ int32_t exec_batch_step_local(
     return eng->exec_batched_forward_v8(active_seqs, n_active, dst);
 }
 
+// Releases a sequence on this rank. The scheduler releases first (it cannot fail for want of an epoch event: it
+// falls back to a stream synchronize, see sched_v7_seq_release); the engine forgets the sequence only after that, so
+// a failure leaves it active here and visible to a retry. Every non-OK result is fatal for the cluster: rank 0
+// closes the control channel (kimi_fast_seq_release) and a follower leaves its command loop, so no rank serves on
+// with ownership state the others do not share. No new control message on any path.
 int32_t exec_batch_release_local(kimi::KimiEngine* eng, uint32_t seq_id) {
     if (!eng || !eng->sched) return KIMI_BATCH_ERR_STATE;
     if (seq_id >= SCHED_MAX_SEQS || !eng->batch_seqs[seq_id].active) return KIMI_BATCH_ERR_NOT_FOUND;
@@ -4635,6 +4647,8 @@ int32_t exec_batch_release_local(kimi::KimiEngine* eng, uint32_t seq_id) {
         eng->side_commit_fence = kimi::KimiEngine::SideCommitFence::idle;
     }
     if (cudaStreamSynchronize(eng->stream_main) != cudaSuccess) return KIMI_BATCH_ERR_CUDA;
+    SchedStatus st = sched_v7_seq_release(eng->sched, seq_id, eng->stream_main);
+    if (st != SCHED_OK) return int32_t(st);
     if (eng->c1_mirror_seq_id == seq_id) {
         eng->c1_mirror_seq_id = SCHED_INVALID_SEQ;
     }
@@ -4648,13 +4662,20 @@ int32_t exec_batch_release_local(kimi::KimiEngine* eng, uint32_t seq_id) {
     eng->batch_seqs[seq_id].last_logprobs.clear();
     eng->batch_seqs[seq_id].prompt_tokens.clear();
     eng->batch_seqs[seq_id].all_tokens.clear();
-    SchedStatus st = sched_v7_seq_release(eng->sched, seq_id, eng->stream_main);
     if (cudaStreamSynchronize(eng->stream_main) != cudaSuccess) return KIMI_BATCH_ERR_CUDA;
     sched_v7_reclaim_retired_slots(eng->sched, sched_v7_current_epoch(eng->sched));
-    return (st == SCHED_OK) ? KIMI_BATCH_OK : int32_t(st);
+    return (sched_v7_fault_status(eng->sched) == SCHED_OK) ? KIMI_BATCH_OK : KIMI_BATCH_ERR_CUDA;
 }
 
 }  // namespace
+
+static int32_t acquire_exception_status(KimiFastHandle* h, int32_t local_rc);
+
+// A single-stream call that throws on rank 0 after its command was broadcast leaves the followers in a different
+// state: stop the mesh and close the control channel so they leave their loop instead of waiting idle.
+static KimiFastStatus single_stream_exception_status(KimiFastHandle* h, KimiFastStatus local_rc) {
+    return KimiFastStatus(acquire_exception_status(h, int32_t(local_rc)));
+}
 
 KimiFastStatus kimi_fast_step_verify(KimiFastHandle* h, const KimiStepState* host_state,
                                      uint32_t* out_accepted_tokens, uint32_t* out_num_accepted) {
@@ -4663,6 +4684,13 @@ KimiFastStatus kimi_fast_step_verify(KimiFastHandle* h, const KimiStepState* hos
         return KIMI_FAST_ERR_INVALID_ARG;
     }
     auto* eng = h->eng;
+    // exec_verify_local rejects a row at or past the context capacity; followers treat that as fatal, so reject
+    // before broadcasting.
+    for (uint32_t i = 0u; i < host_state->active_rows; i++) {
+        if (eng->graphs_captured && host_state->positions[i] >= eng->kv_cap) return KIMI_FAST_ERR_INVALID_ARG;
+    }
+    // The committed tokens are appended to the session history after verification; reserve before broadcasting.
+    if (!eng->session.reserve_more(KIMI_MAX_DECODE_M)) return KIMI_FAST_ERR_OOM;
     auto t0 = eng->timing_on ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
     if (eng->cfg.rank == 0 && eng->has_ctrl) {
         CtrlCmd cmd{CTRL_VERIFY, host_state->seq_id, host_state->active_rows, host_state->kv_len};
@@ -4700,13 +4728,13 @@ KimiFastStatus kimi_fast_step_verify(KimiFastHandle* h, const KimiStepState* hos
     return rc;
     } catch (const std::bad_alloc&) {
         std::fprintf(stderr, "[kimi_fast] C++ std::bad_alloc in kimi_fast_step_verify\n");
-        return KIMI_FAST_ERR_OOM;
+        return single_stream_exception_status(h, KIMI_FAST_ERR_OOM);
     } catch (const std::exception& e) {
         std::fprintf(stderr, "[kimi_fast] C++ exception in kimi_fast_step_verify: %s\n", e.what());
-        return KIMI_FAST_ERR_CUDA;
+        return single_stream_exception_status(h, KIMI_FAST_ERR_CUDA);
     } catch (...) {
         std::fprintf(stderr, "[kimi_fast] Unknown C++ exception in kimi_fast_step_verify\n");
-        return KIMI_FAST_ERR_CUDA;
+        return single_stream_exception_status(h, KIMI_FAST_ERR_CUDA);
     }
 }
 
@@ -4716,6 +4744,12 @@ KimiFastStatus kimi_fast_prefill_chunk(KimiFastHandle* h, uint32_t seq_id, const
     try {
     if (!h || !h->eng || !tokens || num_tokens == 0) return KIMI_FAST_ERR_INVALID_ARG;
     auto* eng = h->eng;
+    // Reject what a follower would reject (its CTRL_PREFILL bound, exec_prefill_local's range check) before the
+    // broadcast: followers treat a failed chunk as fatal.
+    if (num_tokens > kFollowerPrefillMaxTokens ||
+        (eng->graphs_captured && uint64_t(start_pos) + uint64_t(num_tokens) > uint64_t(eng->kv_cap))) {
+        return KIMI_FAST_ERR_INVALID_ARG;
+    }
     if (eng->cfg.rank == 0 && eng->has_ctrl) {
         CtrlCmd cmd{CTRL_PREFILL, seq_id, num_tokens, start_pos};
         if (kimi_comm_v5_bcast_ctrl(eng->comm, &cmd, sizeof(cmd)) == 0 ||
@@ -4726,13 +4760,13 @@ KimiFastStatus kimi_fast_prefill_chunk(KimiFastHandle* h, uint32_t seq_id, const
     return exec_prefill_local(eng, seq_id, tokens, num_tokens, start_pos, out_next_token, eng->single_top_logprobs);
     } catch (const std::bad_alloc&) {
         std::fprintf(stderr, "[kimi_fast] C++ std::bad_alloc in kimi_fast_prefill_chunk\n");
-        return KIMI_FAST_ERR_OOM;
+        return single_stream_exception_status(h, KIMI_FAST_ERR_OOM);
     } catch (const std::exception& e) {
         std::fprintf(stderr, "[kimi_fast] C++ exception in kimi_fast_prefill_chunk: %s\n", e.what());
-        return KIMI_FAST_ERR_CUDA;
+        return single_stream_exception_status(h, KIMI_FAST_ERR_CUDA);
     } catch (...) {
         std::fprintf(stderr, "[kimi_fast] Unknown C++ exception in kimi_fast_prefill_chunk\n");
-        return KIMI_FAST_ERR_CUDA;
+        return single_stream_exception_status(h, KIMI_FAST_ERR_CUDA);
     }
 }
 
@@ -4767,13 +4801,13 @@ KimiFastStatus kimi_fast_commit(KimiFastHandle* h, uint32_t seq_id,
     return rc;
     } catch (const std::bad_alloc&) {
         std::fprintf(stderr, "[kimi_fast] C++ std::bad_alloc in kimi_fast_commit\n");
-        return KIMI_FAST_ERR_OOM;
+        return single_stream_exception_status(h, KIMI_FAST_ERR_OOM);
     } catch (const std::exception& e) {
         std::fprintf(stderr, "[kimi_fast] C++ exception in kimi_fast_commit: %s\n", e.what());
-        return KIMI_FAST_ERR_CUDA;
+        return single_stream_exception_status(h, KIMI_FAST_ERR_CUDA);
     } catch (...) {
         std::fprintf(stderr, "[kimi_fast] Unknown C++ exception in kimi_fast_commit\n");
-        return KIMI_FAST_ERR_CUDA;
+        return single_stream_exception_status(h, KIMI_FAST_ERR_CUDA);
     }
 }
 
@@ -4783,9 +4817,10 @@ KimiFastStatus kimi_fast_run_follower(KimiFastHandle* h) {
     auto* eng = h->eng;
     if (eng->cfg.rank == 0 || !eng->has_ctrl) return KIMI_FAST_OK;
 
-    // Sized once for the largest payload a command may carry, so receiving a prompt never allocates.
-    std::vector<uint32_t> tok_buf;
-    tok_buf.reserve(std::max<uint32_t>(eng->max_context_tokens, 262144u));
+    // Sized once for the largest payload a command may carry, so receiving a prompt never allocates. Reserved at
+    // startup before the final vote; the reserve here only covers an engine that skipped that vote.
+    std::vector<uint32_t>& tok_buf = eng->follower_tok_buf;
+    tok_buf.reserve(std::max<uint32_t>(eng->max_context_tokens, kFollowerPrefillMaxTokens));
     while (true) {
         CtrlCmd cmd{};
         // Only the top-level command header waits indefinitely while the cluster is idle;
@@ -4793,7 +4828,7 @@ KimiFastStatus kimi_fast_run_follower(KimiFastHandle* h) {
         if (kimi_comm_v5_recv_ctrl_idle(eng->comm, &cmd, sizeof(cmd)) == 0) return KIMI_FAST_ERR_RDMA;
         if (cmd.op == CTRL_SHUTDOWN) break;
         if (cmd.op == CTRL_PREFILL) {
-            if (cmd.count == 0 || cmd.count > 262144u) return KIMI_FAST_ERR_INVALID_ARG;
+            if (cmd.count == 0 || cmd.count > kFollowerPrefillMaxTokens) return KIMI_FAST_ERR_INVALID_ARG;
             tok_buf.resize(cmd.count);
             if (kimi_comm_v5_recv_ctrl(eng->comm, tok_buf.data(), uint64_t(cmd.count) * sizeof(uint32_t)) == 0) {
                 return KIMI_FAST_ERR_RDMA;
@@ -4809,6 +4844,11 @@ KimiFastStatus kimi_fast_run_follower(KimiFastHandle* h) {
             KimiStepState s{};
             if (kimi_comm_v5_recv_ctrl(eng->comm, &s, sizeof(s)) == 0) return KIMI_FAST_ERR_RDMA;
             if (s.active_rows == 0u || s.active_rows > KIMI_MAX_DECODE_M) return KIMI_FAST_ERR_INVALID_ARG;
+            if (!eng->session.reserve_more(KIMI_MAX_DECODE_M)) {
+                std::fprintf(stderr, "[kimi_fast r%u] follower CTRL_VERIFY: session history reservation failed\n",
+                             eng->cfg.rank);
+                return KIMI_FAST_ERR_OOM;
+            }
             KimiFastStatus vrc = run_verify_ares_checked(eng, [&] {
                 return exec_verify_local(eng, &s, nullptr, nullptr, nullptr, nullptr, nullptr,
                                          true, false, nullptr, 0u, nullptr, eng->single_top_logprobs);
@@ -4885,10 +4925,13 @@ KimiFastStatus kimi_fast_run_follower(KimiFastHandle* h) {
                 return KIMI_FAST_ERR_CUDA;
             }
         } else if (cmd.op == CTRL_BATCH_RELEASE) {
+            // Rank 0 broadcasts only a sequence it holds active, so NOT_FOUND here is a divergence: any failure
+            // is fatal, as on rank 0.
             int32_t rrc = exec_batch_release_local(eng, cmd.seq_id);
-            if (rrc != KIMI_BATCH_OK && rrc != KIMI_BATCH_ERR_NOT_FOUND) {
+            if (rrc != KIMI_BATCH_OK) {
                 std::fprintf(stderr, "[kimi_fast r%u] follower CTRL_BATCH_RELEASE failed: rrc=%d (seq_id=%u)\n",
                              eng->cfg.rank, rrc, cmd.seq_id);
+                kimi_comm_v5_inject_error(eng->comm, COMM_V5_ERR_STOPPED);
                 return KIMI_FAST_ERR_CUDA;
             }
         } else if (cmd.op == CTRL_SET_LOGPROBS) {
@@ -4906,7 +4949,11 @@ KimiFastStatus kimi_fast_run_follower(KimiFastHandle* h) {
             return KIMI_FAST_ERR_INVALID_ARG;
         }
     }
-    cudaStreamSynchronize(eng->stream_main);
+    // Report a failed drain instead of a clean shutdown.
+    if (cudaStreamSynchronize(eng->stream_main) != cudaSuccess) {
+        std::fprintf(stderr, "[kimi_fast r%u] follower CTRL_SHUTDOWN: stream drain failed\n", eng->cfg.rank);
+        return KIMI_FAST_ERR_CUDA;
+    }
     return KIMI_FAST_OK;
     } catch (const std::bad_alloc&) {
         if (h && h->eng && h->eng->has_ctrl && h->eng->comm)
@@ -4959,7 +5006,8 @@ int32_t kimi_fast_query_caps(KimiFastHandle* h, KimiFastCaps* out_caps) {
 // Every allocation that can fail before the acquire fence is agreed there, so an exception that
 // escapes an acquire comes from after it and may leave rank 0 and the followers out of step: stop
 // the mesh, close the control channel so followers fail their pending read at once, and return a
-// status the front treats as fatal.
+// status the front treats as fatal. Release and the single-stream calls use it the same way for a failure after
+// their command was broadcast.
 static int32_t acquire_exception_status(KimiFastHandle* h, int32_t local_rc) {
     if (h && h->eng && h->eng->has_ctrl && h->eng->comm) {
         kimi_comm_v5_inject_error(h->eng->comm, COMM_V5_ERR_STOPPED);
@@ -5087,6 +5135,8 @@ int32_t kimi_fast_seq_release(KimiFastHandle* h, uint32_t seq_id) {
     if (!h || !h->eng) return KIMI_BATCH_ERR_INVALID_ARG;
     auto* eng = h->eng;
     if (!eng->sched) return KIMI_BATCH_ERR_STATE;
+    // After a fatal failure (a release that failed late included) a retry must not read as an accepted release.
+    if (eng->has_ctrl && eng->comm && kimi_comm_v5_get_error(eng->comm) != COMM_V5_OK) return KIMI_BATCH_ERR_RDMA;
     if (seq_id >= SCHED_MAX_SEQS || !eng->batch_seqs[seq_id].active) return KIMI_BATCH_ERR_NOT_FOUND;
     if (eng->cfg.rank == 0u && eng->has_ctrl) {
         CtrlCmd cmd{CTRL_BATCH_RELEASE, seq_id, 0u, 0u};
@@ -5094,16 +5144,22 @@ int32_t kimi_fast_seq_release(KimiFastHandle* h, uint32_t seq_id) {
             return KIMI_BATCH_ERR_RDMA;
         }
     }
-    return exec_batch_release_local(eng, seq_id);
+    // The followers have been told to release: a local failure is fatal (stop the mesh, close control).
+    const int32_t rrc = exec_batch_release_local(eng, seq_id);
+    if (rrc != KIMI_BATCH_OK) {
+        std::fprintf(stderr, "[kimi_fast r%u] seq_release(%u) failed: rc=%d\n", eng->cfg.rank, seq_id, rrc);
+        return acquire_exception_status(h, rrc);
+    }
+    return KIMI_BATCH_OK;
     } catch (const std::bad_alloc&) {
         std::fprintf(stderr, "[kimi_fast] C++ std::bad_alloc in kimi_fast_seq_release\n");
-        return KIMI_BATCH_ERR_OOM;
+        return acquire_exception_status(h, KIMI_BATCH_ERR_OOM);
     } catch (const std::exception& e) {
         std::fprintf(stderr, "[kimi_fast] C++ exception in kimi_fast_seq_release: %s\n", e.what());
-        return KIMI_BATCH_ERR_CUDA;
+        return acquire_exception_status(h, KIMI_BATCH_ERR_CUDA);
     } catch (...) {
         std::fprintf(stderr, "[kimi_fast] Unknown C++ exception in kimi_fast_seq_release\n");
-        return KIMI_BATCH_ERR_CUDA;
+        return acquire_exception_status(h, KIMI_BATCH_ERR_CUDA);
     }
 }
 

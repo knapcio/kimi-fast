@@ -4621,6 +4621,11 @@ static bool test_kda_scan_alloc_failure() {
             ok = false;
         }
         if (fired && !threw && !sc.valid) absorbed = true;
+        // A failed scan extension only defers the scan to the next reclaim: no rank-visible difference, no fault.
+        if (sched_v7_fault_status(e) != SCHED_OK) {
+            std::fprintf(stderr, "FAIL: Test 9g allocation %u set the scheduler fault\n", k);
+            ok = false;
+        }
         finished = !fired;
         // The next reclaim must work from a rebuilt or intact scan.
         sched_v7_prefix_cache_reclaim_kda_slots(e, 1u);
@@ -4722,6 +4727,309 @@ static bool test_kda_reclaim_never_frees_fewer() {
     return true;
 }
 
+// Test 10a: in lockstep reclaim a failed wait on an epoch event is a scheduler fault, not unfinished work. A retired
+// sequence and its pages stay retired on the failing rank (as before), the sticky fault is set, and every entry
+// point that starts a step or a sequence returns SCHED_ERR_CUDA so the engine's vote turns it into a fatal outcome.
+static bool test_reclaim_event_error_is_fault() {
+    using namespace branch_kda;
+    std::printf("[Test 10a] Failed epoch-event wait sets the sticky scheduler fault...\n");
+    SchedEngine* e = make_engine(0u, 8u);
+    if (!e) return false;
+    bool ok = true;
+    auto fail = [&](const char* what) { std::fprintf(stderr, "FAIL: Test 10a %s\n", what); ok = false; };
+    const std::vector<uint32_t> la = lane_tokens(0u);
+    std::vector<uint32_t> p300(300u);
+    for (uint32_t i = 0u; i < p300.size(); i++) p300[i] = 400000u + i;
+    uint32_t sa = SCHED_INVALID_SEQ, sb = SCHED_INVALID_SEQ;
+    if (sched_v7_seq_create(e, la.data(), uint32_t(la.size()), 4u, 1ull, 0u, &sa, nullptr) != SCHED_OK ||
+        sched_v7_seq_create(e, p300.data(), uint32_t(p300.size()), 4u, 2ull, 0u, &sb, nullptr) != SCHED_OK) {
+        fail("create");
+    }
+    // A clean reclaim leaves no fault.
+    sched_v7_reclaim_retired_slots(e, sched_v7_current_epoch(e));
+    if (ok && sched_v7_fault_status(e) != SCHED_OK) fail("fault set without an error");
+    // Release sa; its retirement epoch gets an event whose wait fails (an invalid handle).
+    if (ok && sched_v7_seq_release(e, sa, 0) != SCHED_OK) fail("release");
+    const uint64_t retire_ep = sched_v7_current_epoch(e);
+    e->pending_events.push_back(kimi::sched::PendingEpochEvent{retire_ep, nullptr});
+    const uint32_t got = sched_v7_reclaim_retired_slots(e, retire_ep);
+    if (ok && got != 0u) fail("reclaimed past a failed event");
+    if (ok && e->seqs[sa].state != SCHED_SEQ_RETIRED) fail("sequence slot left retirement");
+    if (ok && sched_v7_fault_status(e) != SCHED_ERR_CUDA) fail("fault not set");
+    uint32_t sc = SCHED_INVALID_SEQ, ks = SCHED_INVALID_SLOT, need = 0u;
+    if (ok && sched_v7_seq_create(e, p300.data(), uint32_t(p300.size()), 4u, 3ull, 0u, &sc, nullptr) != SCHED_ERR_CUDA) {
+        fail("seq_create not gated");
+    }
+    if (ok && sched_v7_c1_prepare_step(e, sb, 300u, 1u, 1u, &ks, &need, 0) != SCHED_ERR_CUDA) fail("prepare not gated");
+    if (ok && sched_v7_prepare_writable_kda_root(e, sb, &ks, 0) != SCHED_ERR_CUDA) fail("writable root not gated");
+    BatchedStepDescriptor bd{};
+    if (ok && sched_v7_build_batch_active(e, &sb, 1u, nullptr, nullptr, nullptr, 16u, 0.7f, &bd, 0) != SCHED_ERR_CUDA) {
+        fail("build_batch not gated");
+    }
+    // The failing event stays queued; drop it so sched_v7_free does not wait on it.
+    e->pending_events.clear();
+    sched_v7_free(e);
+    if (ok) std::printf("  [PASS] Test 10a: retirement kept, fault sticky, create / prepare / build refused\n");
+    return ok;
+}
+
+// Test 10b: a reclaim scan that cannot allocate is not "no victim". (1) The reclaim API detaches nothing and sets
+// the fault. (2) Lane B registers under KDA pressure (Test 9) with the scan arrays emptied and the k-th host
+// allocation failing, for every k until one passes: each run either throws, or sets the fault, or ends with
+// exactly the reference cache (no silent KV-only publication that another rank would not make).
+static bool test_kda_scan_failure_is_fault() {
+    using namespace branch_kda;
+    std::printf("[Test 10b] KDA reclaim scan allocation failure sets the sticky scheduler fault...\n");
+    const std::vector<uint32_t> la = lane_tokens(0u), lb = lane_tokens(1u);
+    auto empty_scan = [](SchedEngine* e) {
+        auto& sc = e->prefix_cache.reclaim_scan;
+        sc.valid = false;
+        std::vector<uint64_t>().swap(sc.roots);
+        std::vector<kimi::sched::PrefixNode*>().swap(sc.order);
+        std::vector<uint32_t>().swap(sc.depth);
+        std::vector<uint32_t>().swap(sc.parent_idx);
+        std::vector<uint32_t>().swap(sc.prev_ckpt_depth);
+        std::vector<uint32_t>().swap(sc.ckpt_anc);
+        std::vector<uint32_t>().swap(sc.next_ckpt);
+        std::vector<uint32_t>().swap(sc.below);
+        std::vector<uint8_t>().swap(sc.branch);
+    };
+    bool ok = true;
+    {
+        SchedEngine* e = make_engine(0u, 32u);
+        if (!e) return false;
+        const uint32_t sa = prefill(e, la, {8u, 16u, 24u});
+        if (sa == SCHED_INVALID_SEQ) { sched_v7_free(e); return false; }
+        release(e, sa);
+        empty_scan(e);
+        bool threw = false;
+        uint32_t got = 0u;
+        g_fail_alloc_in = 1u;
+        try {
+            got = sched_v7_prefix_cache_reclaim_kda_slots(e, 1u);
+        } catch (const std::bad_alloc&) {
+            threw = true;
+        }
+        const bool fired = (g_fail_alloc_in == 0u);
+        g_fail_alloc_in = 0u;
+        if (!fired || threw || got != 0u || sched_v7_fault_status(e) != SCHED_ERR_OOM) {
+            std::fprintf(stderr, "FAIL: Test 10b (1) fired=%d threw=%d got=%u fault=%d\n", int(fired), int(threw), got,
+                         int(sched_v7_fault_status(e)));
+            ok = false;
+        }
+        sched_v7_free(e);
+    }
+    // Reference: lane B's registration under pressure without failures.
+    std::vector<uint32_t> ref_depths;
+    size_t ref_nodes = 0u;
+    uint64_t ref_thinned = 0ull;
+    {
+        SchedEngine* e = make_engine(0u, 12u);
+        if (!e) return false;
+        const uint32_t sa = prefill(e, la, {8u, 15u, 16u, 17u, 24u, 32u});
+        if (sa != SCHED_INVALID_SEQ) release(e, sa);
+        empty_scan(e);
+        const uint32_t sb = prefill(e, lb, {17u, 24u, 32u});
+        if (sa == SCHED_INVALID_SEQ || sb == SCHED_INVALID_SEQ || sched_v7_fault_status(e) != SCHED_OK) {
+            std::fprintf(stderr, "FAIL: Test 10b reference run\n");
+            sched_v7_free(e);
+            return false;
+        }
+        ref_depths = ckpt_depths(e, lb);
+        ref_nodes = e->prefix_cache.nodes.size();
+        ref_thinned = e->prefix_cache.total_thinned_kda_ckpts;
+        sched_v7_free(e);
+    }
+    bool faulted = false, finished = false;
+    for (unsigned k = 1u; k < 2000u && ok && !finished; k++) {
+        SchedEngine* e = make_engine(0u, 12u);
+        if (!e) return false;
+        const uint32_t sa = prefill(e, la, {8u, 15u, 16u, 17u, 24u, 32u});
+        if (sa == SCHED_INVALID_SEQ) { sched_v7_free(e); return false; }
+        release(e, sa);
+        empty_scan(e);
+        bool threw = false;
+        uint32_t sb = SCHED_INVALID_SEQ;
+        g_fail_alloc_in = k;
+        try {
+            sb = prefill(e, lb, {17u, 24u, 32u});
+        } catch (const std::bad_alloc&) {
+            threw = true;
+        }
+        const bool fired = (g_fail_alloc_in == 0u);
+        g_fail_alloc_in = 0u;
+        finished = !fired;
+        const bool fault = sched_v7_fault_status(e) != SCHED_OK;
+        faulted |= fault && !threw;
+        const bool same = sb != SCHED_INVALID_SEQ && ckpt_depths(e, lb) == ref_depths &&
+                          e->prefix_cache.nodes.size() == ref_nodes &&
+                          e->prefix_cache.total_thinned_kda_ckpts == ref_thinned;
+        if (!threw && !fault && !same) {
+            std::fprintf(stderr, "FAIL: Test 10b allocation %u changed the publication without a fault "
+                         "(nodes %zu vs %zu, thinned %llu vs %llu)\n", k, e->prefix_cache.nodes.size(), ref_nodes,
+                         (unsigned long long)e->prefix_cache.total_thinned_kda_ckpts,
+                         (unsigned long long)ref_thinned);
+            ok = false;
+        }
+        sched_v7_free(e);
+    }
+    if (ok && (!faulted || !finished)) {
+        std::fprintf(stderr, "FAIL: Test 10b faulted=%d finished=%d\n", int(faulted), int(finished));
+        ok = false;
+    }
+    if (ok) std::printf("  [PASS] Test 10b: a failed scan detaches nothing and faults; every injected failure in a "
+                        "pressured registration threw, faulted or left the reference cache\n");
+    return ok;
+}
+
+// Test 10c: fresh admission short of a KDA slot only (free list empty, KV pages ample) detaches a cache-owned
+// checkpoint instead of evicting LRU leaves: lane A's 32 cached blocks all stay, its first interior checkpoint
+// (block 8; gaps tie at 16, lowest node id) is thinned, and the 6 ranks end identical.
+static bool test_fresh_admission_kda_only_reclaim() {
+    using namespace branch_kda;
+    std::printf("[Test 10c] Fresh admission short of KDA slots thins a checkpoint, keeps KV leaves (6 ranks)...\n");
+    SchedEngine* engs[kNRanks] = {};
+    bool ok = true;
+    const std::vector<uint32_t> la = lane_tokens(0u);
+    std::vector<uint32_t> fresh(300u);
+    for (uint32_t i = 0u; i < fresh.size(); i++) fresh[i] = 500000u + i;
+    for (uint32_t r = 0u; r < kNRanks && ok; r++) {
+        engs[r] = make_engine(r, 12u);
+        SchedEngine* e = engs[r];
+        if (!e) { ok = false; break; }
+        const uint32_t sa = prefill(e, la, {8u, 16u, 24u, 32u});
+        if (sa == SCHED_INVALID_SEQ) { ok = false; break; }
+        release(e, sa);
+        const size_t nodes = e->prefix_cache.nodes.size();
+        fill_kda_pool(e);
+        uint32_t sf = SCHED_INVALID_SEQ;
+        SchedPrefixMatch pm{};
+        if (sched_v7_seq_create(e, fresh.data(), uint32_t(fresh.size()), 4u, 9ull, 1u, &sf, &pm) != SCHED_OK) {
+            std::fprintf(stderr, "FAIL: Test 10c fresh create rejected (rank %u)\n", r);
+            ok = false;
+            break;
+        }
+        if (e->prefix_cache.nodes.size() != nodes || ckpt_depths(e, la) != std::vector<uint32_t>{16u, 24u, 32u} ||
+            e->prefix_cache.total_thinned_kda_ckpts != 1ull) {
+            std::fprintf(stderr, "FAIL: Test 10c rank %u: %zu of %zu cached blocks left, %llu thinned\n", r,
+                         e->prefix_cache.nodes.size(), nodes,
+                         (unsigned long long)e->prefix_cache.total_thinned_kda_ckpts);
+            ok = false;
+        }
+    }
+    if (ok && !same_state(engs)) {
+        std::fprintf(stderr, "FAIL: Test 10c ranks diverged\n");
+        ok = false;
+    }
+    for (uint32_t r = 0u; r < kNRanks; r++) {
+        if (engs[r]) sched_v7_free(engs[r]);
+    }
+    if (ok) std::printf("  [PASS] Test 10c: 32/32 blocks kept, checkpoint 8 thinned, 6 ranks identical\n");
+    return ok;
+}
+
+// Test 10d: release is atomic per rank. With the k-th host allocation failing, for every k until one passes:
+// SCHED_OK means fully released; any other result either changed nothing (the sequence, its pages, root and pins are
+// as before, so a retry releases it) or set the sticky fault.
+static bool test_release_atomic() {
+    using namespace branch_kda;
+    std::printf("[Test 10d] Release is atomic or faults, under host allocation failures...\n");
+    const std::vector<uint32_t> la = lane_tokens(0u);
+    bool ok = true, finished = false, failed_once = false;
+    for (unsigned k = 1u; k < 256u && ok && !finished; k++) {
+        SchedEngine* e = make_engine(0u, 16u);
+        if (!e) return false;
+        // Unpublished, so every one of its 33 pages is retired (not kept by the cache) on release.
+        uint32_t sa = SCHED_INVALID_SEQ;
+        if (sched_v7_seq_create(e, la.data(), uint32_t(la.size()), 4u, 1ull, 0u, &sa, nullptr) != SCHED_OK ||
+            sched_v7_seq_disable_prefix_publish(e, sa) != SCHED_OK ||
+            !prefill_rest(e, sa, uint32_t(la.size()), 0u, {})) {
+            sched_v7_free(e);
+            return false;
+        }
+        // Leave the retirement queues without spare room so retiring allocates.
+        std::deque<kimi::sched::RetiredKvPage>().swap(e->kv_pool.retired);
+        std::deque<kimi::sched::RetiredKdaSlot>().swap(e->kda_pool.retired);
+        const auto before = e->seqs[sa];
+        const uint32_t kv_used = e->kv_pool.used_pages, kda_used = e->kda_pool.used_slots;
+        g_fail_alloc_in = k;
+        SchedStatus st = SCHED_OK;
+        bool threw = false;
+        try {
+            st = sched_v7_seq_release(e, sa, 0);
+        } catch (const std::bad_alloc&) {
+            threw = true;
+        }
+        const bool fired = (g_fail_alloc_in == 0u);
+        g_fail_alloc_in = 0u;
+        finished = !fired;
+        const auto& after = e->seqs[sa];
+        if (threw) {
+            std::fprintf(stderr, "FAIL: Test 10d allocation %u escaped sched_v7_seq_release\n", k);
+            ok = false;
+        } else if (st == SCHED_OK) {
+            if (after.state != SCHED_SEQ_RETIRED || sched_v7_fault_status(e) != SCHED_OK) {
+                std::fprintf(stderr, "FAIL: Test 10d allocation %u: OK but not retired / faulted\n", k);
+                ok = false;
+            }
+        } else {
+            failed_once = true;
+            const bool unchanged = after.state == before.state && after.kv_pages == before.kv_pages &&
+                                   after.kda_root_slot == before.kda_root_slot &&
+                                   after.pinned_prefix_nodes == before.pinned_prefix_nodes &&
+                                   e->kv_pool.used_pages == kv_used && e->kda_pool.used_slots == kda_used;
+            if (!unchanged && sched_v7_fault_status(e) == SCHED_OK) {
+                std::fprintf(stderr, "FAIL: Test 10d allocation %u: partial release (st=%d) without a fault\n", k,
+                             int(st));
+                ok = false;
+            }
+        }
+        sched_v7_free(e);
+    }
+    if (ok && (!finished || !failed_once)) {
+        std::fprintf(stderr, "FAIL: Test 10d finished=%d failed_once=%d\n", int(finished), int(failed_once));
+        ok = false;
+    }
+    if (ok) std::printf("  [PASS] Test 10d: every failure left the sequence intact or set the fault\n");
+    return ok;
+}
+
+// Test 10e: after sched_v7_reserve_prompt_tokens, creating a sequence for that prompt allocates nothing (the engine
+// reserves before its acquire vote and creates after it). Without the reservation the same creation allocates.
+static bool test_prompt_reservation_create_allocates_nothing() {
+    using namespace branch_kda;
+    std::printf("[Test 10e] Reserved prompt storage: sequence creation allocates nothing...\n");
+    bool ok = true;
+    std::vector<uint32_t> prompt(5000u);
+    for (uint32_t i = 0u; i < prompt.size(); i++) prompt[i] = 600000u + i;
+    for (uint32_t reserved = 0u; reserved < 2u; reserved++) {
+        SchedEngine* e = make_engine(0u, 8u);
+        if (!e) return false;
+        if (reserved && sched_v7_reserve_prompt_tokens(e, uint32_t(prompt.size())) != SCHED_OK) ok = false;
+        uint32_t sid = SCHED_INVALID_SEQ;
+        SchedStatus st = SCHED_OK;
+        bool threw = false;
+        g_fail_alloc_in = 1u;
+        try {
+            st = sched_v7_seq_create(e, prompt.data(), uint32_t(prompt.size()), 4u, 1ull, 1u, &sid, nullptr);
+        } catch (const std::bad_alloc&) {
+            threw = true;
+        }
+        const bool fired = (g_fail_alloc_in == 0u);
+        g_fail_alloc_in = 0u;
+        if (reserved ? (fired || threw || st != SCHED_OK || e->seqs[sid].tokens.size() != prompt.size() ||
+                        !std::equal(prompt.begin(), prompt.end(), e->seqs[sid].tokens.begin()))
+                     : !fired) {
+            std::fprintf(stderr, "FAIL: Test 10e reserved=%u fired=%d threw=%d st=%d\n", reserved, int(fired),
+                         int(threw), int(st));
+            ok = false;
+        }
+        sched_v7_free(e);
+    }
+    if (ok) std::printf("  [PASS] Test 10e: 0 allocations with the reservation, >= 1 without\n");
+    return ok;
+}
+
 int main(int argc, char** argv) {
     // --require-tail-pages: Test 6 must execute both pool sizes; a skip for lack of GPU memory fails.
     bool require_tail_pages = false;
@@ -4764,6 +5072,11 @@ int main(int argc, char** argv) {
     if (!test_branch_kda_ckpt_fork_unpinned_tier()) return 1;
     if (!test_kda_scan_alloc_failure()) return 1;
     if (!test_kda_reclaim_never_frees_fewer()) return 1;
+    if (!test_reclaim_event_error_is_fault()) return 1;
+    if (!test_kda_scan_failure_is_fault()) return 1;
+    if (!test_fresh_admission_kda_only_reclaim()) return 1;
+    if (!test_release_atomic()) return 1;
+    if (!test_prompt_reservation_create_allocates_nothing()) return 1;
     uint32_t kv64_skipped = 0u;
     if (!test_kv64_tail_pages(&kv64_skipped)) return 1;
 

@@ -834,6 +834,8 @@ struct KimiEngine {
     KimiLogprobShard*  h_pinned_lp_shards = nullptr;
     uint32_t           single_top_logprobs = 0u;
     std::vector<KimiTokenLogprob> last_step_logprobs;
+    // Follower command payload buffer, reserved before the final startup vote (kimi_fast_run_follower).
+    std::vector<uint32_t> follower_tok_buf;
 
     float**         d_eng_kda_ptrs = nullptr;
     __nv_bfloat16** d_eng_conv_ptrs = nullptr;
@@ -1251,7 +1253,7 @@ struct KimiEngine {
     bool sync_sched_pages_to_ctx_pools(uint32_t seq_id, uint32_t num_tokens, cudaStream_t st);
     bool sync_ctx_pools_range_to_sched(uint32_t seq_id, uint32_t start_pos, uint32_t count, cudaStream_t st);
     int32_t flush_c1_mirror_to_sched(cudaStream_t st);
-    int32_t sync_ctrl_status(int32_t local_status);
+    int32_t sync_ctrl_status(int32_t local_status, bool admission_recoverable = false);
     KimiFastStatus run_dynamic_ctx_v6_sharded_pass(uint32_t sid, const KimiStepState& eff_state, bool with_head);
     int32_t exec_batched_forward_v8(const uint32_t* active_seqs, uint32_t n_active,
                                     KimiBatchSeqResult* out_results);

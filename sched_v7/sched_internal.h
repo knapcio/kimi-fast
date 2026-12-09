@@ -471,7 +471,7 @@ bool prefix_cache_reclaim_interior_kda(
 // checkpoints last, then the unpinned checkpoints held back so far. `fork_parent` is a node about to get another
 // child (0 = none); its checkpoint is held back from the unpinned tier. With `need_free_slot` the slot must be free
 // at once, so a checkpoint still read by GPU work is taken only when nothing else is left. False (nothing
-// detached) also when the scan cannot be allocated.
+// detached) also when the scan cannot be allocated; that case sets the sticky scheduler fault.
 bool prefix_cache_reclaim_one_kda(
     SchedEngine* eng,
     const SequenceState* cur_seq,
@@ -502,6 +502,16 @@ struct SchedEngine {
     kimi::sched::ExecutionArena  arena;
     std::vector<kimi::sched::SequenceState> seqs;
     std::deque<kimi::sched::PendingEpochEvent> pending_events;
+    // Sticky fault: an error that may have left this rank's pools or cache different from the other ranks' (a failed
+    // epoch-event wait, a host allocation failure inside a mutation). Once set, the entry points that start a step or
+    // a sequence return SCHED_ERR_CUDA, which the engine's existing status votes turn into a fatal outcome.
+    SchedStatus fault = SCHED_OK;
+    void note_fault(SchedStatus st) {
+        if (fault == SCHED_OK) fault = st;
+    }
+    // Prompt token storage reserved by sched_v7_reserve_prompt_tokens before the engine's acquire vote and handed to
+    // the slot sched_v7_seq_create picks, so creating a sequence does not allocate for its prompt.
+    std::vector<uint32_t> prompt_stage;
 
     // Real GPU slabs (allocated when cfg.allocate_gpu_slabs != 0, matching physical_plan!)
     uint32_t         gpu_kv_pages_allocated = 0;

@@ -556,20 +556,23 @@ static KimiFastStatus eval_markov_queries(
     if (nq == 0u) return KIMI_FAST_OK;
     if (nq > MAX_MK_QUERIES) return KIMI_FAST_ERR_INVALID_ARG;
     std::memcpy(ctx->h_mk_q, queries, nq * sizeof(MarkovQuery));
-    cudaMemcpyAsync(ctx->d_mk_q, ctx->h_mk_q, nq * sizeof(MarkovQuery),
-                    cudaMemcpyHostToDevice, stream);
-    launch_dspark_markov_shortlist_batch(
-        ctx->d_mk_q, nq,
-        ctx->d_short_ids, ctx->d_short_vals,
-        ctx->w.markov_w1, ctx->w.markov_w2,
-        ctx->w.conf_w, ctx->w.conf_w ? ctx->d_base_conf : nullptr,
-        ctx->d_mk_ids, ctx->d_mk_logits, ctx->d_mk_probs, ctx->d_mk_conf, stream);
-    cudaMemcpyAsync(ctx->h_mk_ids,    ctx->d_mk_ids,    nq * DSPARK_TOPK_PER_PARENT * sizeof(uint32_t), cudaMemcpyDeviceToHost, stream);
-    cudaMemcpyAsync(ctx->h_mk_logits, ctx->d_mk_logits, nq * DSPARK_TOPK_PER_PARENT * sizeof(float),    cudaMemcpyDeviceToHost, stream);
-    cudaMemcpyAsync(ctx->h_mk_probs,  ctx->d_mk_probs,  nq * DSPARK_TOPK_PER_PARENT * sizeof(float),    cudaMemcpyDeviceToHost, stream);
-    cudaMemcpyAsync(ctx->h_mk_conf,   ctx->d_mk_conf,   nq * sizeof(float),                            cudaMemcpyDeviceToHost, stream);
-    cudaError_t err = cudaStreamSynchronize(stream);
-    return (err == cudaSuccess) ? KIMI_FAST_OK : KIMI_FAST_ERR_CUDA;
+    // Every submission is checked: a failed copy with a successful sync would leave stale host scores behind.
+    cudaError_t err = cudaMemcpyAsync(ctx->d_mk_q, ctx->h_mk_q, nq * sizeof(MarkovQuery),
+                                      cudaMemcpyHostToDevice, stream);
+    if (err == cudaSuccess) {
+        launch_dspark_markov_shortlist_batch(
+            ctx->d_mk_q, nq,
+            ctx->d_short_ids, ctx->d_short_vals,
+            ctx->w.markov_w1, ctx->w.markov_w2,
+            ctx->w.conf_w, ctx->w.conf_w ? ctx->d_base_conf : nullptr,
+            ctx->d_mk_ids, ctx->d_mk_logits, ctx->d_mk_probs, ctx->d_mk_conf, stream);
+    }
+    if (err == cudaSuccess) err = cudaMemcpyAsync(ctx->h_mk_ids,    ctx->d_mk_ids,    nq * DSPARK_TOPK_PER_PARENT * sizeof(uint32_t), cudaMemcpyDeviceToHost, stream);
+    if (err == cudaSuccess) err = cudaMemcpyAsync(ctx->h_mk_logits, ctx->d_mk_logits, nq * DSPARK_TOPK_PER_PARENT * sizeof(float),    cudaMemcpyDeviceToHost, stream);
+    if (err == cudaSuccess) err = cudaMemcpyAsync(ctx->h_mk_probs,  ctx->d_mk_probs,  nq * DSPARK_TOPK_PER_PARENT * sizeof(float),    cudaMemcpyDeviceToHost, stream);
+    if (err == cudaSuccess) err = cudaMemcpyAsync(ctx->h_mk_conf,   ctx->d_mk_conf,   nq * sizeof(float),                            cudaMemcpyDeviceToHost, stream);
+    const cudaError_t sync = cudaStreamSynchronize(stream);
+    return (err == cudaSuccess && sync == cudaSuccess) ? KIMI_FAST_OK : KIMI_FAST_ERR_CUDA;
 }
 
 static inline bool is_sharded_fc_active(const DSparkTreeCtx* ctx, uint32_t rows) {

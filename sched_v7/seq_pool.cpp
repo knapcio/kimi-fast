@@ -115,6 +115,8 @@ uint32_t SchedEngine::reclaim_explicit(uint64_t requested_epoch) {
         if (pe.epoch <= capped_req && cudaEventSynchronize(pe.event) == cudaSuccess) {
             cudaEventDestroy(pe.event);
         } else {
+            // A failed wait is an error, not unfinished work: this rank would keep retired what its peers reuse.
+            if (pe.epoch <= capped_req) note_fault(SCHED_ERR_CUDA);
             if (pe.epoch < min_pending) min_pending = pe.epoch;
             pending_events.push_back(pe);
         }
@@ -185,6 +187,42 @@ bool SchedEngine::ensure_admission(uint32_t need_kv_pages, uint32_t need_kda_slo
         if (freed == 0ull) break;
     }
     return fits();
+}
+
+// The mutation half of sched_v7_seq_release (retirement queues may grow).
+static void release_retire(SchedEngine* eng, kimi::sched::SequenceState& seq, uint64_t retire_ep) {
+    // 1) Retire any pending speculative KDA slots safely behind retire_ep
+    for (uint32_t s : seq.pending_spec_kda_slots) {
+        if (s != seq.kda_root_slot) eng->kda_pool.release_safe(s, retire_ep, false);
+    }
+    seq.pending_spec_kda_slots.clear();
+    seq.pending_spec_kda_gens.clear();
+
+    // 2) Retire committed KDA root slot safely behind retire_ep
+    if (seq.kda_root_slot != SCHED_INVALID_SLOT) {
+        eng->kda_pool.release_safe(seq.kda_root_slot, retire_ep, false);
+        seq.kda_root_slot = SCHED_INVALID_SLOT;
+        seq.kda_root_gen = 0ull;
+    }
+
+    // 3) Unpin prefix-cache nodes (stamping last_use_epoch = retire_ep!) &
+    //    retire ALL sequence KV pages safely behind retire_ep!
+    kimi::sched::prefix_cache_unpin_seq(eng, seq, retire_ep);
+    for (uint32_t p : seq.kv_pages) {
+        eng->kv_pool.release_safe(p, retire_ep, false);
+    }
+    seq.kv_pages.clear();
+    seq.tokens.clear();
+    seq.d_page_table_synced = 0u;
+    seq.committed_pos = 0u;
+    seq.prefill_done = 0u;
+    seq.prompt_len = 0u;
+    seq.generated_tokens = 0u;
+    seq.all_pages_replicated = true;
+    seq.prefix_cached_tokens = 0u;
+    seq.no_prefix_publish = false;
+    seq.retire_epoch = retire_ep;
+    seq.state = SCHED_SEQ_RETIRED;
 }
 
 extern "C" {
@@ -515,6 +553,7 @@ SchedStatus sched_v7_seq_create(
         return SCHED_ERR_INVALID_ARG;
     }
     if (out_prefix_match) std::memset(out_prefix_match, 0, sizeof(*out_prefix_match));
+    if (eng->fault != SCHED_OK) return SCHED_ERR_CUDA;
 
     // Poll GPU completion events & reclaim any completed retired sequence/KV/KDA slots first
     eng->reclaim_all(eng->completed_epoch);
@@ -531,6 +570,10 @@ SchedStatus sched_v7_seq_create(
     if (sid == SCHED_INVALID_SEQ) return SCHED_ERR_ADMISSION;
 
     auto& seq = eng->seqs[sid];
+    // Take the storage sched_v7_reserve_prompt_tokens set aside when this slot's own is too small.
+    if (seq.tokens.capacity() < prompt_len && eng->prompt_stage.capacity() >= prompt_len) {
+        seq.tokens.swap(eng->prompt_stage);
+    }
     seq.tokens.assign(prompt_tokens, prompt_tokens + prompt_len);
     seq.prompt_len = prompt_len;
     seq.max_new_tokens = max_new_tokens;
@@ -564,6 +607,9 @@ SchedStatus sched_v7_seq_create(
     uint32_t uncached_prompt = prompt_len - pm.matched_tokens;
     uint32_t need_init_pages = (uncached_prompt > 0u) ? 1u : 0u;
 
+    // Short of a KDA slot only: detach a cache-owned checkpoint (its KV pages stay cached) before
+    // ensure_admission would evict whole LRU leaves, as the decode planner does.
+    if (need_fresh_kda && eng->kda_pool.free_list.empty()) sched_v7_prefix_cache_reclaim_kda_slots(eng, 1u);
     if (!eng->ensure_admission(need_init_pages, need_fresh_kda ? 1u : 0u,
                                eng->kv_pool.head_pages(pm.matched_blocks, need_init_pages))) {
         // Roll back any pinned prefix pages cleanly (never exposed to GPU!)
@@ -685,44 +731,19 @@ SchedStatus sched_v7_seq_release(SchedEngine* eng, uint32_t seq_id, cudaStream_t
     // BEFORE releasing ANY KDA slots, KV pages, or sequence slot (d_page_table)!
     // Neither KV pages, KDA slots, nor seq_id can be reused until `stream` completes!
     uint64_t retire_ep = eng->current_epoch + 1ull;
-    if (eng->cfg.allocate_gpu_slabs) {
-        SchedStatus est = eng->record_epoch_event(retire_ep, stream);
-        if (est != SCHED_OK) return est;
+    if (eng->cfg.allocate_gpu_slabs && eng->record_epoch_event(retire_ep, stream) != SCHED_OK) {
+        // No event for retire_ep: the stream is complete once this returns, so nothing pending reads what is
+        // retired below and reclaim may pass retire_ep (every rank advances its fence at the same explicit calls).
+        if (cudaStreamSynchronize(stream) != cudaSuccess) return SCHED_ERR_CUDA;
     }
     eng->current_epoch = retire_ep;
-
-    // 1) Retire any pending speculative KDA slots safely behind retire_ep
-    for (uint32_t s : seq.pending_spec_kda_slots) {
-        if (s != seq.kda_root_slot) eng->kda_pool.release_safe(s, retire_ep, false);
+    try {
+        release_retire(eng, seq, retire_ep);
+    } catch (const std::bad_alloc&) {
+        // Partly retired: this rank's pools no longer match its peers'.
+        eng->note_fault(SCHED_ERR_OOM);
+        return SCHED_ERR_OOM;
     }
-    seq.pending_spec_kda_slots.clear();
-    seq.pending_spec_kda_gens.clear();
-
-    // 2) Retire committed KDA root slot safely behind retire_ep
-    if (seq.kda_root_slot != SCHED_INVALID_SLOT) {
-        eng->kda_pool.release_safe(seq.kda_root_slot, retire_ep, false);
-        seq.kda_root_slot = SCHED_INVALID_SLOT;
-        seq.kda_root_gen = 0ull;
-    }
-
-    // 3) Unpin prefix-cache nodes (stamping last_use_epoch = retire_ep!) &
-    //    retire ALL sequence KV pages safely behind retire_ep!
-    kimi::sched::prefix_cache_unpin_seq(eng, seq, retire_ep);
-    for (uint32_t p : seq.kv_pages) {
-        eng->kv_pool.release_safe(p, retire_ep, false);
-    }
-    seq.kv_pages.clear();
-    seq.tokens.clear();
-    seq.d_page_table_synced = 0u;
-    seq.committed_pos = 0u;
-    seq.prefill_done = 0u;
-    seq.prompt_len = 0u;
-    seq.generated_tokens = 0u;
-    seq.all_pages_replicated = true;
-    seq.prefix_cached_tokens = 0u;
-    seq.no_prefix_publish = false;
-    seq.retire_epoch = retire_ep;
-    seq.state = SCHED_SEQ_RETIRED;
     return SCHED_OK;
 }
 
@@ -763,6 +784,21 @@ SchedStatus sched_v7_seq_info(const SchedEngine* eng, uint32_t seq_id, SchedSeqI
 uint32_t sched_v7_reclaim_retired_slots(SchedEngine* eng, uint64_t completed_epoch) {
     if (!eng) return 0u;
     return eng->reclaim_explicit(completed_epoch);
+}
+
+SchedStatus sched_v7_fault_status(const SchedEngine* eng) {
+    return eng ? eng->fault : SCHED_ERR_INVALID_ARG;
+}
+
+SchedStatus sched_v7_reserve_prompt_tokens(SchedEngine* eng, uint32_t prompt_len) {
+    if (!eng) return SCHED_ERR_INVALID_ARG;
+    if (eng->prompt_stage.capacity() >= prompt_len) return SCHED_OK;
+    try {
+        eng->prompt_stage.reserve(prompt_len);
+    } catch (const std::bad_alloc&) {
+        return SCHED_ERR_OOM;
+    }
+    return SCHED_OK;
 }
 
 uint64_t sched_v7_current_epoch(const SchedEngine* eng) {

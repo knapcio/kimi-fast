@@ -2463,12 +2463,22 @@ int32_t KimiEngine::flush_c1_mirror_to_sched(cudaStream_t st) {
     return KIMI_BATCH_OK;
 }
 
-int32_t KimiEngine::sync_ctrl_status(int32_t local_status) {
+// Status vote: rank 0 broadcasts its status, every follower acks (nonzero = bad, which makes rank 0 close every
+// control socket), then rank 0 broadcasts GO. A follower whose own status is OK adopts a failing rank-0 status.
+// With admission_recoverable a follower also acks 0 when it and rank 0 both hold KIMI_BATCH_ERR_ADMISSION, so a
+// unanimous admission rejection returns ADMISSION on every rank with the control channel open; any split involving
+// ADMISSION (one rank admitted, another did not) is acked bad and returns a fatal status (never OK or ADMISSION).
+// The message sequence is the same in both modes.
+int32_t KimiEngine::sync_ctrl_status(int32_t local_status, bool admission_recoverable) {
     if (!has_ctrl) return local_status;
+    auto fatal = [admission_recoverable](int32_t rc) {
+        return (admission_recoverable && (rc == KIMI_BATCH_OK || rc == KIMI_BATCH_ERR_ADMISSION))
+                   ? int32_t(KIMI_BATCH_ERR_STATE) : rc;
+    };
     if (cfg.rank == 0u) {
         int32_t r0_st = local_status;
         if (kimi_comm_v5_bcast_ctrl(comm, &r0_st, sizeof(r0_st)) == 0) return KIMI_BATCH_ERR_STATE;
-        if (kimi_comm_v5_ctrl_ack(comm, 0u) == 0) return (r0_st != 0) ? r0_st : KIMI_BATCH_ERR_STATE;
+        if (kimi_comm_v5_ctrl_ack(comm, 0u) == 0) return fatal((r0_st != 0) ? r0_st : KIMI_BATCH_ERR_STATE);
         uint8_t go = (r0_st == 0) ? 1u : 0u;
         if (kimi_comm_v5_bcast_ctrl(comm, &go, sizeof(go)) == 0) return KIMI_BATCH_ERR_STATE;
         return r0_st;
@@ -2476,12 +2486,16 @@ int32_t KimiEngine::sync_ctrl_status(int32_t local_status) {
         int32_t r0_st = 0;
         if (kimi_comm_v5_recv_ctrl(comm, &r0_st, sizeof(r0_st)) == 0) return KIMI_BATCH_ERR_STATE;
         uint32_t bad = (local_status != 0) ? 1u : 0u;
+        if (admission_recoverable) {
+            bad = (local_status == KIMI_BATCH_ERR_ADMISSION) ? uint32_t(r0_st != KIMI_BATCH_ERR_ADMISSION)
+                                                             : uint32_t(bad != 0u || r0_st == KIMI_BATCH_ERR_ADMISSION);
+        }
         if (kimi_comm_v5_ctrl_ack(comm, bad) == 0) {
-            return (local_status != 0) ? local_status : ((r0_st != 0) ? r0_st : KIMI_BATCH_ERR_STATE);
+            return fatal((local_status != 0) ? local_status : ((r0_st != 0) ? r0_st : KIMI_BATCH_ERR_STATE));
         }
         uint8_t go = 0u;
         if (kimi_comm_v5_recv_ctrl(comm, &go, sizeof(go)) == 0) {
-            return (local_status != 0) ? local_status : KIMI_BATCH_ERR_STATE;
+            return fatal((local_status != 0) ? local_status : KIMI_BATCH_ERR_STATE);
         }
         if (r0_st != 0) return r0_st;
         return (go != 0u) ? local_status : KIMI_BATCH_ERR_STATE;
@@ -3454,7 +3468,9 @@ struct BatchStep {
         const bool periodic_sync = (engine.batch_digest_interval > 0u) &&
                                    ((cur_step_seq % uint64_t(engine.batch_digest_interval)) == 0ull);
         det_pre_sync = had_cold_arena_or_flush || periodic_sync;
-        if (engine.has_ctrl && det_pre_sync) pre_rc = engine.sync_ctrl_status(pre_rc);
+        // Before any forward; a failed mirror flush (no copy-on-write KDA slot) has changed nothing, so a unanimous
+        // ADMISSION rejects the step with every sequence and the pending C=1 mirror as they were.
+        if (engine.has_ctrl && det_pre_sync) pre_rc = engine.sync_ctrl_status(pre_rc, true);
         if (pre_rc != KIMI_BATCH_OK) {
             if (!det_pre_sync) return fail_fast_closed(pre_rc, "pre_sync");
             return pre_rc;
@@ -3786,6 +3802,9 @@ struct BatchStep {
                 }
             }
         }
+        // A scheduler fault (e.g. a failed epoch wait in the reclaim above) may leave this rank's pending counts, and
+        // so det_plan_sync, different from its peers': fail closed before choosing whether to run the plan digest.
+        if (sched_v7_fault_status(engine.sched) != SCHED_OK) return fail_fast_closed(KIMI_BATCH_ERR_CUDA, "sched_fault");
         det_plan_sync = det_pre_sync || (n_pf > 0u) || reclaimed_retired;
 
         try {

@@ -361,7 +361,10 @@ bool prefix_cache_reclaim_interior_kda(
     // In lockstep_reclaim mode safe_ep == completed_epoch with no async event polling, so every rank agrees.
     eng->reclaim_all(eng->completed_epoch);
     const uint64_t safe_ep = eng->safe_reclaim_epoch(eng->completed_epoch);
-    if (!scan_tree(eng->prefix_cache, 0ull)) return false;
+    if (!scan_tree(eng->prefix_cache, 0ull)) {
+        eng->note_fault(SCHED_ERR_OOM);  // could not scan: not the same as "no victim" on the other ranks
+        return false;
+    }
     PrefixNode* victim = pick_interior(eng, safe_ep, cur_seq, exclude_slot, !spare_branches);
     if (!victim) return false;
     detach_kda_ckpt(eng, victim, true);
@@ -379,7 +382,11 @@ bool prefix_cache_reclaim_one_kda(
     if (!eng || eng->prefix_cache.nodes.empty()) return false;
     eng->reclaim_all(eng->completed_epoch);
     const uint64_t safe_ep = eng->safe_reclaim_epoch(eng->completed_epoch);
-    if (!scan_tree(eng->prefix_cache, fork_parent)) return false;
+    if (!scan_tree(eng->prefix_cache, fork_parent)) {
+        // Could not scan: the other ranks may detach a victim here, so this is a fault, not "no victim".
+        eng->note_fault(SCHED_ERR_OOM);
+        return false;
+    }
     // 1) Thin interior checkpoints except branch checkpoints (0 KV pages and 0 conversation tips lost).
     PrefixNode* victim = pick_interior(eng, safe_ep, cur_seq, exclude_slot, false);
     bool thinned = true;

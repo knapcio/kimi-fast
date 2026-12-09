@@ -485,6 +485,7 @@ SchedStatus build_batch_impl(
 {
     if (!eng || !out_batch) return SCHED_ERR_INVALID_ARG;
     std::memset(out_batch, 0, sizeof(*out_batch));
+    if (eng->fault != SCHED_OK) return SCHED_ERR_CUDA;  // sched_v7_fault_status
 
     // Poll GPU completion events & reclaim any retired KV/KDA/seq slots whose GPU epoch finished
     eng->reclaim_all(eng->completed_epoch);
@@ -1093,6 +1094,7 @@ SchedStatus sched_v7_prepare_writable_kda_root(
     cudaStream_t stream)
 {
     if (!eng || !out_writable_slot || seq_id >= eng->cfg.max_seqs) return SCHED_ERR_INVALID_ARG;
+    if (eng->fault != SCHED_OK) return SCHED_ERR_CUDA;  // sched_v7_fault_status
     auto& seq = eng->seqs[seq_id];
     if (seq.state == SCHED_SEQ_FREE || seq.state == SCHED_SEQ_RETIRED ||
         seq.kda_root_slot == SCHED_INVALID_SLOT ||
@@ -1256,6 +1258,7 @@ SchedStatus sched_v7_c1_prepare_step(
     cudaStream_t stream)
 {
     if (!eng || seq_id >= eng->cfg.max_seqs) return SCHED_ERR_INVALID_ARG;
+    if (eng->fault != SCHED_OK) return SCHED_ERR_CUDA;  // sched_v7_fault_status
     eng->reclaim_all(eng->completed_epoch);
 
     auto& seq = eng->seqs[seq_id];
