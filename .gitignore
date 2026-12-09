@@ -18,6 +18,8 @@ sched_v7/test_sched_v7
 spec_boost_v7/test_spec_boost_v7
 spec_boost_v7/test_wave_l2_host
 spec_boost_v7/test_spec_horizon_host
+spec_boost_v7/test_spec_horizon_selected_host
+spec_boost_v7/extra_cxxflags.stamp
 spec_boost_v7/test_c1_prime_host
 spec_boost_v7/test_sam_history_host
 

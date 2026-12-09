@@ -6,7 +6,9 @@
 // `-DKIMI_SPEC_PASS2_BAND_LO=<permille> -DKIMI_SPEC_PASS2_BAND_HI=<permille>` (default 0 / 1000: every step) run
 // pass 2 only when the calibrated root top-1 probability lies in [LO, HI] / 1000. That probability comes from the
 // merged root shortlist, which every rank holds, so all ranks take the same decision and build the same tree.
-// Both change draft trees, so they enter StartupDigest spec_beam_passes (builds that differ refuse to boot together).
+// Both change draft trees, so they enter StartupDigest spec_beam_passes (startup_digest_spec_passes: the pass count and
+// both band endpoints, distinct for every legal combination), and builds that differ refuse to boot together. They do
+// not change the KV cache, so the NVMe fingerprint takes the one-pass value.
 #pragma once
 
 #ifndef KIMI_SPEC_PASSES
