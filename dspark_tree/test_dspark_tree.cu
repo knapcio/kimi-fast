@@ -426,6 +426,15 @@ static bool test_margin_extraction_gpu() {
          std::isfinite(tr_bad.parent_margin[0]) && std::fabs(tr_bad.parent_margin[0] - 4.50f) < 1e-4f &&
          std::isfinite(tr_bad.parent_cal_prob[0]) && (tr_bad.parent_cal_prob[0] > 0.0f && tr_bad.parent_cal_prob[0] < 1.0f);
 
+    // Extreme finite confidence logit (-100) must clamp to [1e-6, 1-1e-6] instead of underflowing to 0.0f!
+    std::vector<float> h_bc_neg(BLK, -100.0f);
+    cudaMemcpy(d_bc, h_bc_neg.data(), BLK * 4ull, cudaMemcpyHostToDevice);
+    launch_dspark_build_spectree_gpu(gp, d_sids, d_svals, d_z1, d_z2, d_zc, d_bc, d_tr, 0);
+    DSparkDraftTree tr_neg{};
+    cudaMemcpy(&tr_neg, d_tr, sizeof(tr_neg), cudaMemcpyDeviceToHost);
+    ok = ok && (tr_neg.parent_cal_prob[0] > 0.0f && tr_neg.parent_cal_prob[0] < 1.0f) &&
+         (tr_neg.step_conf[0] > 0.0f) && (tr_neg.parent_feature[0] < -9.0f);
+
     cudaFree(d_sids); cudaFree(d_svals); cudaFree(d_bc);
     cudaFree(d_z1); cudaFree(d_z2); cudaFree(d_zc); cudaFree(d_tr);
     if (!ok) {

@@ -825,6 +825,9 @@ static KimiFastStatus draft_step_impl(
         const bool is_greedy = !(gp.gumbel_temp > 0.0f);
         const float root_margin = is_greedy ? dspark_extract_top2_margin(ctx->h_mk_logits[0], ctx->h_mk_logits[1]) : 0.0f;
         float eff_root_conf = ctx->h_mk_conf[0];
+        if (std::isfinite(eff_root_conf) && eff_root_conf >= 0.0f && eff_root_conf <= 1.0f) {
+            eff_root_conf = std::min(std::max(eff_root_conf, DSPARK_CONF_EPS), 1.0f - DSPARK_CONF_EPS);
+        }
         if (use_conf && eff_root_conf > 0.0f && eff_root_conf <= 1.0f) {
             gp.root_feature = dspark_margin_feature(eff_root_conf, root_margin);
             if (gp.use_margin_irls) {

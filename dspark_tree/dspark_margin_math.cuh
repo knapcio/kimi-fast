@@ -17,6 +17,17 @@
 #define DSPARK_HD static inline
 #endif
 
+// Maps a raw confidence-head logit to [DSPARK_CONF_EPS, 1 - DSPARK_CONF_EPS] when finite,
+// or -1.0f sentinel when non-finite, so extreme finite logits (e.g. -100) never underflow to 0.0f.
+DSPARK_HD float dspark_conf_sigmoid(float logit) {
+    if (!isfinite(logit)) return -1.0f;
+    float p = 1.0f / (1.0f + expf(-logit));
+    if (!(p > DSPARK_CONF_EPS)) p = DSPARK_CONF_EPS;
+    const float p_hi = 1.0f - DSPARK_CONF_EPS;
+    if (p > p_hi) p = p_hi;
+    return p;
+}
+
 // Sanitizes a raw logit margin: NaN, -inf, or <= 0 -> 0.0f; > MARGIN_CAP -> MARGIN_CAP.
 DSPARK_HD float dspark_sanitize_margin(float raw_margin) {
     if (!(raw_margin > 0.0f)) return 0.0f;

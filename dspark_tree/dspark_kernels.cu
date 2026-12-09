@@ -1233,7 +1233,7 @@ void dspark_markov_shortlist_batch_kernel(
             float csum = block_sum_256(conf_part, sm_red);
             if (tid == 0u) {
                 float x = base_conf[step] + csum;
-                out_conf[q] = isfinite(x) ? (1.0f / (1.0f + expf(-x))) : -1.0f;
+                out_conf[q] = dspark_conf_sigmoid(x);
             }
         } else if (tid == 0u) {
             out_conf[q] = -1.0f;
@@ -1653,7 +1653,7 @@ __device__ __forceinline__ void dspark_build_spectree_gpu_impl(
             float csum = block_sum_first256(conf_part, sm_red);
             if (tid == 0u) {
                 float x = base_conf[step] + csum;
-                sm_cur_conf = isfinite(x) ? (1.0f / (1.0f + expf(-x))) : -1.0f;
+                sm_cur_conf = dspark_conf_sigmoid(x);
             }
         } else if (tid == 0u) {
             sm_cur_conf = -1.0f;
