@@ -2936,6 +2936,20 @@ struct C1ShardedPass {
             if (!is_gumbel) {
                 launch_vocab_local_argmax(e.logits_local, e.vocab_offset, e.vocab_count,
                                           e.argmax_val, e.argmax_id, e.d_state, M, st);
+                if (!in_graph) {
+                    const cudaError_t err = attn_res_take_launch_error();
+                    if (err != cudaSuccess) {
+                        latch_launch_error(err);
+                        if (e.rdma_enabled && e.comm) {
+                            kimi_comm_v5_inject_error(e.comm, COMM_V5_ERR_STOPPED);
+                        }
+                        if (opt_tap_ov) {
+                            (void)cudaStreamSynchronize(e.stream_side);
+                        }
+                        (void)cudaStreamSynchronize(st);
+                        return KIMI_FAST_ERR_CUDA;
+                    }
+                }
                 launch_comm_v5_argmax_allgather(e.comm_mem, e.argmax_val, e.argmax_id,
                                                 e.d_state, M, e.d_out_tokens, COMM_V5_SLOT_ARGMAX_AG, st);
             }
@@ -5240,16 +5254,25 @@ struct BatchStep::Recorder {
     }
 
     // Greedy winners of `count` rows land in device memory at d_dst.
-    void greedy(uint32_t count, uint32_t* d_dst, const __nv_bfloat16* lg) {
+    bool greedy(uint32_t count, uint32_t* d_dst, const __nv_bfloat16* lg) {
         launch_vocab_local_argmax(lg, engine.vocab_offset, engine.vocab_count,
                                   engine.argmax_val, engine.argmax_id, d_bs, count, st);
+        const cudaError_t err = attn_res_take_launch_error();
+        if (err != cudaSuccess) {
+            latch_launch_error(err);
+            if (!in_graph && engine.rdma_enabled && engine.comm) {
+                kimi_comm_v5_inject_error(engine.comm, COMM_V5_ERR_STOPPED);
+            }
+            return false;
+        }
         if (engine.rdma_enabled) {
             launch_comm_v5_argmax_allgather(engine.comm_mem, engine.argmax_val, engine.argmax_id, d_bs, count,
                                             d_dst, COMM_V5_SLOT_ARGMAX_AG, st);
         } else {
-            cudaMemcpyAsync(d_dst, engine.argmax_id, uint64_t(count) * sizeof(uint32_t),
-                            cudaMemcpyDeviceToDevice, st);
+            if (cudaMemcpyAsync(d_dst, engine.argmax_id, uint64_t(count) * sizeof(uint32_t),
+                                cudaMemcpyDeviceToDevice, st) != cudaSuccess) return false;
         }
+        return true;
     }
 
     bool record_samples() {
@@ -5257,7 +5280,7 @@ struct BatchStep::Recorder {
             // B <= 16: winners and router ids reach the host in one readback copy.
             if (!logits(ba.d_sample_rows, n_sample_grid)) return false;
             if (!do_greedy_tail) return true;
-            greedy(n_sample_grid, ba.readback->tokens, engine.logits_local);
+            if (!greedy(n_sample_grid, ba.readback->tokens, engine.logits_local)) return false;
             return step.read_sampled_tokens(n_sample_grid);
         }
         if (!wide_logits()) return false;
@@ -5265,7 +5288,7 @@ struct BatchStep::Recorder {
             const uint32_t count = std::min(n_sample_grid - off, KIMI_MAX_DECODE_M);
             const __nv_bfloat16* lg = ba.wide_logits + uint64_t(off) * engine.vocab_count;
             if (do_greedy_tail) {
-                greedy(count, engine.d_out_tokens, lg);
+                if (!greedy(count, engine.d_out_tokens, lg)) return false;
             } else if (!step.sample_stochastic(off, count, engine.d_out_tokens, lg)) {
                 return false;
             }

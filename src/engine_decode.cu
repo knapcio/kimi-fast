@@ -454,6 +454,19 @@ void KimiEngine::record_pass(cudaStream_t st, uint32_t max_m, uint32_t max_group
         if (with_greedy_argmax) {
             launch_vocab_local_argmax(logits_local, vocab_offset, vocab_count,
                                       argmax_val, argmax_id, d_state, max_m, st);
+            if (prof != nullptr) {
+                const cudaError_t err = attn_res_take_launch_error();
+                if (err != cudaSuccess) {
+                    latch_launch_error(err);
+                    if (rdma_enabled && comm) {
+                        kimi_comm_v5_inject_error(comm, COMM_V5_ERR_STOPPED);
+                    }
+                    if (opt_tap_ov) {
+                        cudaStreamWaitEvent(st, ev_tap_join, 0);
+                    }
+                    return;
+                }
+            }
             if (rdma_enabled) {
                 launch_comm_v5_argmax_allgather(comm_mem, argmax_val, argmax_id,
                                                 d_state, max_m, d_out_tokens, COMM_V5_SLOT_ARGMAX_AG, st);
@@ -674,8 +687,17 @@ KimiFastStatus KimiEngine::run_profiled_pass(uint32_t active_m, bool inplace_kda
     (void)attn_res_take_launch_error();  // drop errors latched before this pass
     record_pass(stream_main, max_m, max_groups, inplace_kda, tree_mla, true, &prof, with_greedy_argmax);
     const cudaError_t ares_err = attn_res_take_launch_error();
+    if (ares_err != cudaSuccess && rdma_enabled && comm) {
+        kimi_comm_v5_inject_error(comm, COMM_V5_ERR_STOPPED);
+    }
+    if (ares_err != cudaSuccess && stream_side && stream_side != stream_main) {
+        (void)cudaStreamSynchronize(stream_side);
+    }
     cudaError_t serr = cudaStreamSynchronize(stream_main);
     if (serr != cudaSuccess || ares_err != cudaSuccess) {
+        if (rdma_enabled && comm) {
+            kimi_comm_v5_inject_error(comm, COMM_V5_ERR_STOPPED);
+        }
         for (auto e : prof.pool) cudaEventDestroy(e);
         return KIMI_FAST_ERR_CUDA;
     }
