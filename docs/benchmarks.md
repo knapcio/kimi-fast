@@ -108,7 +108,9 @@ Two modes are measured:
 
 **Protocol:** `probe_steady_state`
 
-- `max_tokens=256`, `T=0`, thinking off, all streams started together (no prefill interleaving).
+- `max_tokens=256`, `T=0`, thinking off. The probe releases all `C` streams from one barrier, then stream `i` waits
+  `5 ms × i` before sending its request, so requests arrive staggered: the last one is sent `~75 ms` after the first
+  at `C=16` (recorded starts `0.0`–`0.075 s`), which shapes admission and the ramp of the full-run aggregate.
 - The steady-state window excludes ramp-up and tail.
 - Command: `python3 scripts/probe_steady_state.py --url http://127.0.0.1:8199 --conc 1,2,4,8,16 --max-tokens 256 --out steady_state.json` (one 16-token warm-up request, one rep per level).
 - Steps and per-step times are estimates from SSE token arrival times (tokens grouped into batch steps by a `15 ms` gap), not engine timings. Windows with fewer than `10` steps or no full-`C` step are flagged (`window_valid: false`, marked † below).
@@ -565,5 +567,8 @@ done
 scripts/cluster_6x.sh --config ~/kimi-cluster.conf stop
 ```
 
-**Archiving.** The files under `results/` are the raw outputs with the client host name replaced by `node-0` and the
-engine, version, commit, hardware and mode metadata filled in. No measured value was changed.
+**Archiving.** The files under `results/` are the raw outputs with the client host name replaced by `node-0`. No
+measured value was changed. The `v1.0.0`–`v1.3.0` `speedbench` files carry the engine, version, commit, hardware and
+mode in `meta`. The `v1.4.0` `speedbench` files (`quick`, `load`, `longctx`, both modes) do not: their `meta` reads
+`unknown` for engine, version, commit and hardware, and the `steady_state` files have no `meta`. Their commit
+(`362bee1`) is stated only in this document, so the files alone cannot show which build produced them.

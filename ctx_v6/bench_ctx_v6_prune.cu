@@ -4,6 +4,10 @@
 // revisions for A/B runs. For every (distribution, context, M) case it:
 //   1. Runs exhaustive (prune=0) and certified pruned (prune=1) Top-2048 for ALL M rows and
 //      counts per-row diffs in (count, pos, slot, score) — the pass criterion is 0/2048.
+//      A case also fails unless every selector call returns KIMI_FAST_OK, both paths return the
+//      key count the configuration implies (min(2048, keys visible to the row)) on every row, a
+//      positive number of entries was compared, and, for the topic-structured distributions on
+//      configurations that take the certified-pruning path, pruning skipped some key blocks.
 //   2. Times exhaustive and pruned selection with a 96 MiB L2 flush before every iteration
 //      (cold-L2), plus back-to-back warm timing for continuity with the TEST 5 table.
 //
@@ -286,30 +290,70 @@ void flush_l2(Bufs& b, uint32_t salt) {
 
 struct CaseResult {
     uint32_t diffs = 0, worst_row = 0;
+    uint64_t compared = 0;  // (pos, slot, score) entries compared between the exhaustive and pruned lists
     float prune = 0.f;
     float exh_cold = 0.f, pr_cold = 0.f, pr_warm = 0.f;
     bool ok = true;
+    const char* why = "";   // First requirement the case failed
 };
 
-uint32_t compare_rows(const Bufs& b, uint32_t M, uint32_t& worst_row) {
+void fail_case(CaseResult& r, const char* why) {
+    if (r.ok) r.why = why;
+    r.ok = false;
+}
+
+// Committed keys on the pages rank `rank` owns (logical page lp is owned when lp % world == rank, ctx_v6_pool_init).
+uint32_t local_committed_keys(uint32_t kv_len, uint32_t rank, uint32_t world) {
+    uint64_t n = 0;
+    for (uint64_t lp = rank; lp * CTX_V6_PAGE_TOKENS < kv_len; lp += world) {
+        n += std::min<uint64_t>(CTX_V6_PAGE_TOKENS, kv_len - lp * CTX_V6_PAGE_TOKENS);
+    }
+    return uint32_t(n);
+}
+
+uint32_t local_committed_pages(uint32_t kv_len, uint32_t rank, uint32_t world) {
+    const uint32_t total = (kv_len + CTX_V6_PAGE_TOKENS - 1u) / CTX_V6_PAGE_TOKENS;
+    return (total > rank) ? (total - 1u - rank) / world + 1u : 0u;
+}
+
+// Entries row r must return: every committed local key plus, with include_staged and no ancestor mask, the causal
+// staged prefix 0..r, capped at keep_k = 2048.
+uint32_t expected_row_count(uint32_t local_keys, uint32_t incl, uint32_t r) {
+    return std::min<uint32_t>(2048u, local_keys + (incl ? r + 1u : 0u));
+}
+
+// The selector prunes only with more than 64 owned pages and owned pages x M > 256 (ctx_v6_dsa_select_topk). On such
+// configurations the topic-structured key distributions are built to be prunable (published 87-91% skipped), so a
+// zero prune ratio there means the pruning path did not run. Random, near-tie, all-equal and real-weight keys may
+// legitimately prune nothing.
+bool expects_pruning(uint32_t dist, uint32_t kv_len, uint32_t rank, uint32_t world, uint32_t M) {
+    const uint32_t pages = local_committed_pages(kv_len, rank, world);
+    return (dist == DIST_PAGE_TOPIC || dist == DIST_TEMPORAL) && pages > 64u && pages * M > 256u;
+}
+
+// Compares the exhaustive (index 0) and pruned (index 1) outputs. Both row counts must equal `expected[r]`; returns the
+// worst per-row diff count (2048 for a count mismatch) and adds the number of compared entries to `compared`.
+uint32_t compare_rows(const Bufs& b, uint32_t M, const std::vector<uint32_t>& expected, uint32_t& worst_row,
+                      uint64_t& compared, bool& copy_ok) {
     std::vector<uint32_t> p0(M * 2048u), p1(M * 2048u), s0(M * 2048u), s1(M * 2048u), c0(M), c1(M);
     std::vector<float> f0(M * 2048u), f1(M * 2048u);
-    cudaMemcpy(p0.data(), b.pos[0], p0.size() * 4, cudaMemcpyDeviceToHost);
-    cudaMemcpy(p1.data(), b.pos[1], p1.size() * 4, cudaMemcpyDeviceToHost);
-    cudaMemcpy(s0.data(), b.sl[0], s0.size() * 4, cudaMemcpyDeviceToHost);
-    cudaMemcpy(s1.data(), b.sl[1], s1.size() * 4, cudaMemcpyDeviceToHost);
-    cudaMemcpy(f0.data(), b.sc[0], f0.size() * 4, cudaMemcpyDeviceToHost);
-    cudaMemcpy(f1.data(), b.sc[1], f1.size() * 4, cudaMemcpyDeviceToHost);
-    cudaMemcpy(c0.data(), b.cnt[0], M * 4, cudaMemcpyDeviceToHost);
-    cudaMemcpy(c1.data(), b.cnt[1], M * 4, cudaMemcpyDeviceToHost);
+    copy_ok = cudaMemcpy(p0.data(), b.pos[0], p0.size() * 4, cudaMemcpyDeviceToHost) == cudaSuccess &&
+              cudaMemcpy(p1.data(), b.pos[1], p1.size() * 4, cudaMemcpyDeviceToHost) == cudaSuccess &&
+              cudaMemcpy(s0.data(), b.sl[0], s0.size() * 4, cudaMemcpyDeviceToHost) == cudaSuccess &&
+              cudaMemcpy(s1.data(), b.sl[1], s1.size() * 4, cudaMemcpyDeviceToHost) == cudaSuccess &&
+              cudaMemcpy(f0.data(), b.sc[0], f0.size() * 4, cudaMemcpyDeviceToHost) == cudaSuccess &&
+              cudaMemcpy(f1.data(), b.sc[1], f1.size() * 4, cudaMemcpyDeviceToHost) == cudaSuccess &&
+              cudaMemcpy(c0.data(), b.cnt[0], M * 4, cudaMemcpyDeviceToHost) == cudaSuccess &&
+              cudaMemcpy(c1.data(), b.cnt[1], M * 4, cudaMemcpyDeviceToHost) == cudaSuccess;
     uint32_t worst = 0;
     for (uint32_t r = 0; r < M; r++) {
-        uint32_t d = (c0[r] != c1[r]) ? 2048u : 0u;
+        uint32_t d = (c0[r] != c1[r] || c0[r] != expected[r]) ? 2048u : 0u;
         uint32_t n = std::min(c0[r], 2048u);
         for (uint32_t i = 0; i < n && d == 0u; i++) {
             size_t k = size_t(r) * 2048u + i;
             if (p0[k] != p1[k] || s0[k] != s1[k] ||
                 std::memcmp(&f0[k], &f1[k], 4) != 0) d++;
+            compared++;
         }
         if (d > worst) { worst = d; worst_row = r; }
     }
@@ -317,20 +361,19 @@ uint32_t compare_rows(const Bufs& b, uint32_t M, uint32_t& worst_row) {
 }
 
 float time_select(const CtxV6LayerPool& pool, CtxV6DsaScratch& sc, Bufs& b, uint32_t M,
-                  uint32_t incl, uint32_t prune, bool cold, int iters) {
+                  uint32_t incl, uint32_t prune, bool cold, int iters, bool& ok) {
     cudaEvent_t e0, e1;
     cudaEventCreate(&e0); cudaEventCreate(&e1);
     float total = 0.f;
+    // The status is a host-side return value: checking it adds no GPU work to the timed region.
+    auto select = [&]() {
+        ok = (ctx_v6_dsa_select_topk(&pool, &sc, b.q, nullptr, b.w, nullptr, nullptr, M, 2048u, incl, prune,
+                                     b.sl[1], b.pos[1], b.sc[1], b.cnt[1], nullptr, 0) == KIMI_FAST_OK) && ok;
+    };
     if (!cold) {
-        for (int i = 0; i < 3; i++) {
-            ctx_v6_dsa_select_topk(&pool, &sc, b.q, nullptr, b.w, nullptr, nullptr, M, 2048u, incl, prune,
-                                   b.sl[1], b.pos[1], b.sc[1], b.cnt[1], nullptr, 0);
-        }
+        for (int i = 0; i < 3; i++) select();
         cudaEventRecord(e0, 0);
-        for (int i = 0; i < iters; i++) {
-            ctx_v6_dsa_select_topk(&pool, &sc, b.q, nullptr, b.w, nullptr, nullptr, M, 2048u, incl, prune,
-                                   b.sl[1], b.pos[1], b.sc[1], b.cnt[1], nullptr, 0);
-        }
+        for (int i = 0; i < iters; i++) select();
         cudaEventRecord(e1, 0);
         cudaEventSynchronize(e1);
         cudaEventElapsedTime(&total, e0, e1);
@@ -338,8 +381,7 @@ float time_select(const CtxV6LayerPool& pool, CtxV6DsaScratch& sc, Bufs& b, uint
         for (int i = 0; i < iters + 2; i++) {
             flush_l2(b, uint32_t(i));
             cudaEventRecord(e0, 0);
-            ctx_v6_dsa_select_topk(&pool, &sc, b.q, nullptr, b.w, nullptr, nullptr, M, 2048u, incl, prune,
-                                   b.sl[1], b.pos[1], b.sc[1], b.cnt[1], nullptr, 0);
+            select();
             cudaEventRecord(e1, 0);
             cudaEventSynchronize(e1);
             float ms = 0.f;
@@ -362,7 +404,7 @@ CaseResult run_case(const Case& c, uint32_t dist, uint32_t M, Bufs& b, const Rea
     CtxV6DsaScratch sc{};
     if (ctx_v6_pool_init(&pc, &pool) != KIMI_FAST_OK ||
         ctx_v6_dsa_scratch_init(pool.max_local_pages, M, &sc) != KIMI_FAST_OK) {
-        res.ok = false;
+        fail_case(res, "pool/scratch init");
         return res;
     }
     pool.committed_kv_len = c.kv_len;
@@ -370,34 +412,51 @@ CaseResult run_case(const Case& c, uint32_t dist, uint32_t M, Bufs& b, const Rea
                                                    pool.max_local_pages, c.kv_len, dist,
                                                    0x9E37ull + dist * 1315423911ull,
                                                    d_real_base, d_real_w, d_real_b);
+    if (cudaGetLastError() != cudaSuccess) fail_case(res, "key generation launch");
     // Staged speculative keys (rank 0 only): reuse the first M committed keys + jitter-free copy.
     uint32_t incl = (c.rank == 0u) ? 1u : 0u;
-    cudaMemcpy(pool.d_stage_dsa, pool.d_dsa_pages, size_t(M) * 128u * 2u, cudaMemcpyDeviceToDevice);
+    if (cudaMemcpy(pool.d_stage_dsa, pool.d_dsa_pages, size_t(M) * 128u * 2u, cudaMemcpyDeviceToDevice) != cudaSuccess) {
+        fail_case(res, "staged key copy");
+    }
     pool.staged_dsa_count = M;
-    ctx_v6_dsa_rebuild_bounds(&pool, c.kv_len, 0);
-    cudaDeviceSynchronize();
+    if (ctx_v6_dsa_rebuild_bounds(&pool, c.kv_len, 0) != KIMI_FAST_OK) fail_case(res, "rebuild_bounds status");
+    if (cudaDeviceSynchronize() != cudaSuccess) fail_case(res, "setup sync");
 
     // Exactness: exhaustive vs pruned (both include_staged modes).
-    for (uint32_t pass_incl = 0u; pass_incl <= incl; pass_incl++) {
-        ctx_v6_dsa_select_topk(&pool, &sc, b.q, nullptr, b.w, nullptr, nullptr, M, 2048u, pass_incl, 0u,
-                               b.sl[0], b.pos[0], b.sc[0], b.cnt[0], nullptr, 0);
+    const uint32_t local_keys = local_committed_keys(c.kv_len, c.rank, c.world);
+    for (uint32_t pass_incl = 0u; res.ok && pass_incl <= incl; pass_incl++) {
+        const KimiFastStatus rc_exh =
+            ctx_v6_dsa_select_topk(&pool, &sc, b.q, nullptr, b.w, nullptr, nullptr, M, 2048u, pass_incl, 0u,
+                                   b.sl[0], b.pos[0], b.sc[0], b.cnt[0], nullptr, 0);
         CtxV6DsaStats st{};
-        ctx_v6_dsa_select_topk(&pool, &sc, b.q, nullptr, b.w, nullptr, nullptr, M, 2048u, pass_incl, 1u,
-                               b.sl[1], b.pos[1], b.sc[1], b.cnt[1], &st, 0);
-        if (cudaDeviceSynchronize() != cudaSuccess) { res.ok = false; break; }
+        const KimiFastStatus rc_pr =
+            ctx_v6_dsa_select_topk(&pool, &sc, b.q, nullptr, b.w, nullptr, nullptr, M, 2048u, pass_incl, 1u,
+                                   b.sl[1], b.pos[1], b.sc[1], b.cnt[1], &st, 0);
+        if (rc_exh != KIMI_FAST_OK || rc_pr != KIMI_FAST_OK) { fail_case(res, "select status"); break; }
+        if (cudaDeviceSynchronize() != cudaSuccess) { fail_case(res, "select sync"); break; }
+        std::vector<uint32_t> expected(M);
+        for (uint32_t r = 0; r < M; r++) expected[r] = expected_row_count(local_keys, pass_incl, r);
         uint32_t wr = 0;
-        uint32_t d = compare_rows(b, M, wr);
+        bool copy_ok = true;
+        uint32_t d = compare_rows(b, M, expected, wr, res.compared, copy_ok);
+        if (!copy_ok) fail_case(res, "result copy");
         if (d > res.diffs) { res.diffs = d; res.worst_row = wr; }
         if (pass_incl == 0u) res.prune = st.prune_ratio;
     }
+    if (res.ok && res.compared == 0u) fail_case(res, "0 entries compared");
+    if (res.ok && expects_pruning(dist, c.kv_len, c.rank, c.world, M) && !(res.prune > 0.0f)) {
+        fail_case(res, "pruning skipped nothing");
+    }
     if (do_time && res.ok) {
-        res.exh_cold = time_select(pool, sc, b, M, 0u, 0u, true, iters);
-        res.pr_cold  = time_select(pool, sc, b, M, 0u, 1u, true, iters);
-        res.pr_warm  = time_select(pool, sc, b, M, 0u, 1u, false, iters);
+        bool t_ok = true;
+        res.exh_cold = time_select(pool, sc, b, M, 0u, 0u, true, iters, t_ok);
+        res.pr_cold  = time_select(pool, sc, b, M, 0u, 1u, true, iters, t_ok);
+        res.pr_warm  = time_select(pool, sc, b, M, 0u, 1u, false, iters, t_ok);
+        if (!t_ok) fail_case(res, "timed select status");
     }
     ctx_v6_dsa_scratch_free(&sc);
     ctx_v6_pool_free(&pool);
-    if (cudaGetLastError() != cudaSuccess) res.ok = false;
+    if (cudaGetLastError() != cudaSuccess) fail_case(res, "CUDA error");
     return res;
 }
 
@@ -467,9 +526,10 @@ int main(int argc, char** argv) {
         cudaMemcpy(b.w, real ? rw.w.data() : hw.data(), 16u * 32u * 4u, cudaMemcpyHostToDevice);
         Case c{uint32_t(one[1]), uint32_t(one[2]), 0u};
         CaseResult r = run_case(c, uint32_t(one[0]), uint32_t(one[3]), b, rw, d_rb, d_rw, d_rbias, true, iters);
-        std::printf("%s kv=%d world=%d M=%d: diffs=%u/2048 prune=%.2f%% exh_cold=%.1f us prune_cold=%.1f us prune_warm=%.1f us\n",
-                    dist_name(uint32_t(one[0])), one[1], one[2], one[3], r.diffs, r.prune * 100.f,
-                    r.exh_cold, r.pr_cold, r.pr_warm);
+        std::printf("%s kv=%d world=%d M=%d: diffs=%u/2048 compared=%llu prune=%.2f%% exh_cold=%.1f us "
+                    "prune_cold=%.1f us prune_warm=%.1f us%s%s\n",
+                    dist_name(uint32_t(one[0])), one[1], one[2], one[3], r.diffs, (unsigned long long)r.compared,
+                    r.prune * 100.f, r.exh_cold, r.pr_cold, r.pr_warm, r.ok ? "" : "  <-- FAIL: ", r.why);
         return (r.ok && r.diffs == 0u) ? 0 : 1;
     }
 
@@ -485,7 +545,8 @@ int main(int argc, char** argv) {
     const uint32_t exact_dists[] = {DIST_PAGE_TOPIC, DIST_TEMPORAL, DIST_REAL_W, DIST_RANDOM,
                                     DIST_NEAR_TIE, DIST_ALL_EQUAL};
 
-    uint32_t total_fail = 0;
+    uint32_t total_fail = 0, pruning_cases = 0;
+    uint64_t total_compared = 0;
     std::printf("\n%-10s | %-18s | %2s | %9s | %7s | %10s | %10s | %10s\n", "dist", "context", "M",
                 "diffs", "prune%", "exh cold", "prune cold", "prune warm");
     auto ctx_label = [](const Case& c) {
@@ -506,9 +567,11 @@ int main(int argc, char** argv) {
                 CaseResult r = run_case(c, dist, M, b, rw, d_rb, d_rw, d_rbias, true, iters);
                 bool pass = r.ok && r.diffs == 0u;
                 total_fail += pass ? 0u : 1u;
-                std::printf("%-10s | %-18s | %2u | %4u/2048 | %6.2f%% | %7.1f us | %7.1f us | %7.1f us%s\n",
+                total_compared += r.compared;
+                pruning_cases += expects_pruning(dist, c.kv_len, c.rank, c.world, M) ? 1u : 0u;
+                std::printf("%-10s | %-18s | %2u | %4u/2048 | %6.2f%% | %7.1f us | %7.1f us | %7.1f us%s%s\n",
                             dist_name(dist), ctx_label(c).c_str(), M, r.diffs, r.prune * 100.f,
-                            r.exh_cold, r.pr_cold, r.pr_warm, pass ? "" : "  <-- FAIL");
+                            r.exh_cold, r.pr_cold, r.pr_warm, pass ? "" : "  <-- FAIL ", r.why);
                 std::fflush(stdout);
             }
         }
@@ -530,11 +593,19 @@ int main(int argc, char** argv) {
                 CaseResult r = run_case(c, dist, M, b, rw, d_rb, d_rw, d_rbias, false, iters);
                 bool pass = r.ok && r.diffs == 0u;
                 total_fail += pass ? 0u : 1u;
-                std::printf("%-10s | %-18s | %2u | %4u/2048 | %6.2f%%%s\n", dist_name(dist),
-                            ctx_label(c).c_str(), M, r.diffs, r.prune * 100.f, pass ? "" : "  <-- FAIL");
+                total_compared += r.compared;
+                pruning_cases += expects_pruning(dist, c.kv_len, c.rank, c.world, M) ? 1u : 0u;
+                std::printf("%-10s | %-18s | %2u | %4u/2048 | %6.2f%%%s%s\n", dist_name(dist),
+                            ctx_label(c).c_str(), M, r.diffs, r.prune * 100.f, pass ? "" : "  <-- FAIL ", r.why);
             }
         }
     }
-    std::printf("\n%s (%u failing cases)\n", total_fail ? "BENCH FAILED" : "ALL EXACT (0/2048 diffs)", total_fail);
+    if (pruning_cases == 0u) {
+        std::printf("no case took the certified-pruning path with prunable keys\n");
+        total_fail++;
+    }
+    std::printf("\n%s (%u failing cases; %llu entries compared; %u cases required pruning)\n",
+                total_fail ? "BENCH FAILED" : "ALL EXACT (0/2048 diffs)", total_fail,
+                (unsigned long long)total_compared, pruning_cases);
     return total_fail ? 1 : 0;
 }

@@ -802,6 +802,234 @@ static bool test_margin_irls_suite() {
            test_irls_bounds_and_saturation();
 }
 
+// ============================================================================
+// Independent sequential-decoding reference for the lossless verifiers.
+// Written from the sampling definition, without the verifier's helpers (its own Philox4x32-10, softmax,
+// top-k / top-p filter and argmax), so that a sampler bug cannot appear on both sides of a comparison.
+// ============================================================================
+struct RefSampling {
+    float temperature;  // <= 0: greedy argmax
+    float top_p;        // keep the smallest most-probable prefix with mass >= top_p (1 = off)
+    uint32_t top_k;     // keep the k most probable tokens before top_p (0 = off)
+};
+
+// Philox4x32 with 10 rounds (Salmon et al., SC'11; Random123 constants).
+static void ref_philox4x32_10(uint32_t ctr[4], uint32_t k0, uint32_t k1) {
+    for (int round = 0; round < 10; ++round) {
+        const uint64_t a = uint64_t(0xD2511F53u) * ctr[0];
+        const uint64_t b = uint64_t(0xCD9E8D57u) * ctr[2];
+        const uint32_t out[4] = {uint32_t(b >> 32) ^ ctr[1] ^ k0, uint32_t(b), uint32_t(a >> 32) ^ ctr[3] ^ k1,
+                                 uint32_t(a)};
+        std::memcpy(ctr, out, sizeof(out));
+        k0 += 0x9E3779B9u;
+        k1 += 0xBB67AE85u;
+    }
+}
+
+// Gumbel(0, 1) noise of vocabulary id `id` at decode position `pos` (counter {id, pos lo, pos hi, 0}, key = seed;
+// a 52-bit uniform from the first two output words, offset by half an ulp so it is never 0 or 1).
+static double ref_gumbel(uint64_t seed, uint64_t pos, uint32_t id) {
+    uint32_t ctr[4] = {id, uint32_t(pos), uint32_t(pos >> 32), 0u};
+    ref_philox4x32_10(ctr, uint32_t(seed), uint32_t(seed >> 32));
+    const uint64_t bits = ((uint64_t(ctr[0]) << 20) ^ (uint64_t(ctr[1]) >> 12)) & ((1ull << 52) - 1ull);
+    const double u = (double(bits) + 0.5) / 4503599627370496.0;  // 2^52
+    return -std::log(-std::log(u));
+}
+
+static uint32_t ref_argmax(const float* logits, uint32_t V) {
+    uint32_t best = V;
+    for (uint32_t i = 0; i < V; ++i) {
+        if (std::isfinite(logits[i]) && (best == V || logits[i] > logits[best])) best = i;  // lowest id on ties
+    }
+    return best == V ? 0u : best;
+}
+
+// One token of sequential target decoding: argmax at T <= 0, else Gumbel-Max over the temperature / top-k / top-p
+// filtered distribution. argmax_i(log p_i + g_i) over the kept set equals argmax_i(logit_i / T + g_i): the
+// normalisation is a shared constant.
+static uint32_t ref_sample(const float* logits, uint32_t V, const RefSampling& s, uint64_t seed, uint64_t pos) {
+    if (s.temperature <= 0.0f) return ref_argmax(logits, V);
+    std::vector<uint32_t> ids;
+    double max_logit = -INFINITY;
+    for (uint32_t i = 0; i < V; ++i) {
+        if (!std::isfinite(logits[i])) continue;
+        ids.push_back(i);
+        max_logit = std::max(max_logit, double(logits[i]));
+    }
+    if (ids.empty()) return 0u;
+    std::vector<double> w(V, 0.0);
+    for (uint32_t i : ids) w[i] = std::exp((double(logits[i]) - max_logit) / double(s.temperature));
+    std::stable_sort(ids.begin(), ids.end(), [&](uint32_t a, uint32_t b) { return w[a] > w[b]; });
+    if (s.top_k > 0u && s.top_k < ids.size()) ids.resize(s.top_k);
+    if (s.top_p > 0.0f && s.top_p < 1.0f && ids.size() > 1u) {
+        double mass = 0.0;
+        for (uint32_t i : ids) mass += w[i];
+        double cum = 0.0;
+        size_t keep = 0;
+        while (keep < ids.size()) {
+            cum += w[ids[keep++]] / mass;
+            if (cum >= double(s.top_p)) break;
+        }
+        ids.resize(keep);
+    }
+    uint32_t best = ids[0];
+    double best_score = -INFINITY;
+    for (uint32_t i : ids) {
+        const double score = double(logits[i]) / double(s.temperature) + ref_gumbel(seed, pos, i);
+        if (score > best_score || (score == best_score && i < best)) {
+            best_score = score;
+            best = i;
+        }
+    }
+    return best;
+}
+
+struct RefWalk {
+    uint32_t n_acc = 0, bonus = 0;
+    uint32_t toks[DSPARK_MAX_TREE_NODES] = {};
+    uint32_t path[DSPARK_MAX_TREE_NODES + 1] = {};
+};
+
+// Sequential decoding constrained to the draft tree: the k-th emitted token is drawn at position pos0 + k from the
+// target row of the node reached so far; it is accepted while some child of that node carries it.
+static RefWalk ref_walk(const DSparkDraftTree& t, const float* logits, uint32_t V, const RefSampling& s,
+                        uint64_t seed, uint64_t pos0) {
+    RefWalk w;
+    uint32_t node = 0u;
+    while (true) {
+        const uint32_t tok = ref_sample(logits + uint64_t(node) * V, V, s, seed, pos0 + w.n_acc);
+        uint32_t next = 0u;
+        for (uint32_t c = node + 1u; c < t.num_nodes && next == 0u; ++c) {
+            if (t.parents[c] == int32_t(node) && t.tokens[c] == tok) next = c;
+        }
+        if (next == 0u) {
+            w.bonus = tok;
+            return w;
+        }
+        w.toks[w.n_acc++] = tok;
+        w.path[w.n_acc] = next;
+        node = next;
+    }
+}
+
+static bool same_walk(const RefWalk& ref, uint32_t n_acc, const uint32_t* toks, const uint32_t* path, uint32_t bonus) {
+    if (n_acc != ref.n_acc || bonus != ref.bonus || path[0] != 0u) return false;
+    for (uint32_t i = 0; i < n_acc; ++i) {
+        if (toks[i] != ref.toks[i] || path[i + 1u] != ref.path[i + 1u]) return false;
+    }
+    return true;
+}
+
+// The reference Philox against the published Random123 known-answer vectors for philox4x32-10.
+static bool ref_philox_kat() {
+    struct Kat { uint32_t ctr[4], k0, k1, out[4]; };
+    const Kat kats[3] = {
+        {{0u, 0u, 0u, 0u}, 0u, 0u, {0x6627e8d5u, 0xe169c58du, 0xbc57ac4cu, 0x9b00dbd8u}},
+        {{0xffffffffu, 0xffffffffu, 0xffffffffu, 0xffffffffu}, 0xffffffffu, 0xffffffffu,
+         {0x408f276du, 0x41c83b0eu, 0xa20bc7c6u, 0x6d5451fdu}},
+        {{0x243f6a88u, 0x85a308d3u, 0x13198a2eu, 0x03707344u}, 0xa4093822u, 0x299f31d0u,
+         {0xd16cfe09u, 0x94fdccebu, 0x5001e420u, 0x24126ea1u}},
+    };
+    for (const Kat& k : kats) {
+        uint32_t c[4] = {k.ctr[0], k.ctr[1], k.ctr[2], k.ctr[3]};
+        ref_philox4x32_10(c, k.k0, k.k1);
+        if (std::memcmp(c, k.out, sizeof(c)) != 0) return false;
+    }
+    return true;
+}
+
+// 1d. Verifier vs the independent reference: GUMBEL_MAX at T = 0.8 / top_p = 0.9 / top_k = 32 over 500 seeds, and
+// GREEDY from logits (no target ids) over 200 random logit sets. Sensitivity controls require that dropping top_p,
+// top_k or the temperature from the reference changes some outcome on these fixtures, so a verifier that ignored
+// one of them would disagree with the reference here.
+static bool test_verifiers_vs_reference(const DSparkDraftTree& tree, const std::vector<float>& logits, uint32_t V) {
+    if (!ref_philox_kat()) {
+        std::fprintf(stderr, "FAIL: reference Philox4x32-10 does not reproduce the Random123 known answers\n");
+        return false;
+    }
+    const RefSampling cfg{0.8f, 0.9f, 32u};
+    const RefSampling no_top_p{0.8f, 1.0f, 32u}, no_top_k{0.8f, 0.9f, 0u}, t_one{1.0f, 0.9f, 32u};
+    uint32_t differs_top_p = 0u, differs_top_k = 0u, differs_temp = 0u, deep = 0u;
+    for (uint64_t seed = 1; seed <= 500; ++seed) {
+        const uint64_t pos0 = seed * 17ull;
+        uint32_t toks[16], path[17], n_acc = 0, bonus = 0;
+        if (dspark_tree_verify_lossless(logits.data(), nullptr, V, &tree, DSPARK_VERIFY_GUMBEL_MAX, cfg.temperature,
+                                        cfg.top_p, cfg.top_k, seed, pos0, toks, path, &n_acc, &bonus) != KIMI_FAST_OK) {
+            std::fprintf(stderr, "FAIL: Gumbel verify returned an error at seed=%llu\n", (unsigned long long)seed);
+            return false;
+        }
+        const RefWalk ref = ref_walk(tree, logits.data(), V, cfg, seed, pos0);
+        if (!same_walk(ref, n_acc, toks, path, bonus)) {
+            std::fprintf(stderr, "FAIL: Gumbel verify != independent reference at seed=%llu (n_acc %u vs %u, bonus "
+                         "%u vs %u)\n", (unsigned long long)seed, n_acc, ref.n_acc, bonus, ref.bonus);
+            return false;
+        }
+        const auto differs = [&](const RefSampling& s) {
+            const RefWalk o = ref_walk(tree, logits.data(), V, s, seed, pos0);
+            return !same_walk(o, ref.n_acc, ref.toks, ref.path, ref.bonus);
+        };
+        differs_top_p += differs(no_top_p) ? 1u : 0u;
+        differs_top_k += differs(no_top_k) ? 1u : 0u;
+        differs_temp += differs(t_one) ? 1u : 0u;
+        deep += (n_acc >= 2u) ? 1u : 0u;
+    }
+    if (differs_top_p == 0u || differs_top_k == 0u || differs_temp == 0u || deep == 0u) {
+        std::fprintf(stderr, "FAIL: reference fixture is insensitive (top_p %u, top_k %u, temperature %u, depth>=2 %u "
+                     "of 500)\n", differs_top_p, differs_top_k, differs_temp, deep);
+        return false;
+    }
+
+    uint64_t rng = 0xA5A5F00D12345678ull;
+    const auto next_f = [&]() -> float {
+        rng ^= rng >> 12; rng ^= rng << 25; rng ^= rng >> 27;
+        return float(double((rng * 0x2545F4914F6CDD1Dull) >> 40) / double(1 << 24)) * 4.0f - 2.0f;
+    };
+    std::vector<float> g(size_t(tree.num_nodes) * V);
+    uint32_t greedy_deep = 0u;
+    for (uint32_t trial = 0; trial < 200u; ++trial) {
+        for (float& x : g) x = next_f();
+        // Lift one child token of every node above the rest on most trials so the walk goes deep.
+        for (uint32_t c = 1; c < tree.num_nodes; ++c) {
+            if ((trial + c) % 3u != 0u) g[size_t(tree.parents[c]) * V + tree.tokens[c]] += 2.5f + 0.01f * float(c);
+        }
+        const RefWalk ref = ref_walk(tree, g.data(), V, RefSampling{0.0f, 1.0f, 0u}, 0u, 0u);
+        for (uint32_t mode : {uint32_t(DSPARK_VERIFY_GREEDY), uint32_t(DSPARK_VERIFY_GUMBEL_MAX)}) {
+            uint32_t toks[16], path[17], n_acc = 0, bonus = 0;
+            // GUMBEL_MAX at T = 0 must reduce to argmax as well.
+            if (dspark_tree_verify_lossless(g.data(), nullptr, V, &tree, mode, 0.0f, 0.9f, 32u, 7u, 0u, toks, path,
+                                            &n_acc, &bonus) != KIMI_FAST_OK ||
+                !same_walk(ref, n_acc, toks, path, bonus)) {
+                std::fprintf(stderr, "FAIL: greedy verify (mode %u) != argmax reference at trial %u\n", mode, trial);
+                return false;
+            }
+        }
+        greedy_deep += (ref.n_acc >= 2u) ? 1u : 0u;
+    }
+    // Exact ties take the lowest id: row 0 ties tokens 20, 21 and 63 (accept node 1, token 20), every other row is
+    // flat (bonus token 0).
+    std::fill(g.begin(), g.end(), 0.5f);
+    g[20] = g[21] = g[V - 1u] = 3.0f;
+    const RefWalk tie_ref = ref_walk(tree, g.data(), V, RefSampling{0.0f, 1.0f, 0u}, 0u, 0u);
+    for (uint32_t mode : {uint32_t(DSPARK_VERIFY_GREEDY), uint32_t(DSPARK_VERIFY_GUMBEL_MAX)}) {
+        uint32_t toks[16], path[17], n_acc = 0, bonus = 0;
+        if (tie_ref.n_acc != 1u || tie_ref.toks[0] != 20u || tie_ref.bonus != 0u ||
+            dspark_tree_verify_lossless(g.data(), nullptr, V, &tree, mode, 0.0f, 1.0f, 0u, 0u, 0u, toks, path,
+                                        &n_acc, &bonus) != KIMI_FAST_OK ||
+            !same_walk(tie_ref, n_acc, toks, path, bonus)) {
+            std::fprintf(stderr, "FAIL: greedy tie-break (mode %u) is not lowest-id\n", mode);
+            return false;
+        }
+    }
+    if (greedy_deep == 0u) {
+        std::fprintf(stderr, "FAIL: greedy reference fixture never accepted two levels\n");
+        return false;
+    }
+    std::printf("  [PASS] 1d. Verifier == independent reference: Gumbel 500/500 (top_p/top_k/T change %u/%u/%u "
+                "outcomes, %u deep), greedy-from-logits 200/200 (%u deep)\n",
+                differs_top_p, differs_top_k, differs_temp, deep, greedy_deep);
+    return true;
+}
+
 static bool test_lossless_verifiers() {
     std::printf("\n=== [TEST 1] Exact KL = 0.0 Lossless Tree Verifiers ===\n");
 
@@ -908,6 +1136,8 @@ static bool test_lossless_verifiers() {
         }
         std::printf("  [PASS] 1b. Philox4x32 Gumbel-Max coupled: 500/500 trials 100%% BIT-EXACT (avg acc=%.2f)\n",
                     double(total_acc) / 500.0);
+        // 1b compares the verifier with itself on one-node trees; 1d checks both against an independent sampler.
+        if (!test_verifiers_vs_reference(tree, logits, V)) return false;
     }
 
     // 1c. SpecInfer Exact Residual Rejection KL = 0.0 Monte Carlo Proof (200,000 samples!)
