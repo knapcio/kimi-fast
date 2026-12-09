@@ -30,6 +30,24 @@ inline uint32_t depth_to_bin(uint32_t depth) {
     return (depth < DSPARK_IRLS_NUM_BINS) ? depth : (DSPARK_IRLS_NUM_BINS - 1u);
 }
 
+inline void accumulate_obs_f64(DSparkAcceptanceEstimator* est, uint32_t depth,
+                               double feature, double pred_f64, uint32_t accepted) {
+    const uint32_t bin = depth_to_bin(depth);
+    const double f = std::min(std::max(feature, -double(DSPARK_MAX_LOG_ODDS)), double(DSPARK_MAX_LOG_ODDS));
+    const double p = std::min(std::max(pred_f64, 1e-12), 1.0 - 1e-12);
+    const double y = accepted ? 1.0 : 0.0;
+    const double w = p * (1.0 - p);
+    const double resid = y - p;
+
+    est->info[bin][0] = float(double(est->info[bin][0]) + w * f * f);
+    est->info[bin][1] = float(double(est->info[bin][1]) + w * f);
+    est->info[bin][2] = float(double(est->info[bin][2]) + w);
+    est->grad[bin][0] = float(double(est->grad[bin][0]) + resid * f);
+    est->grad[bin][1] = float(double(est->grad[bin][1]) + resid);
+    est->counts[bin]  = float(double(est->counts[bin]) + 1.0);
+    est->total_observations++;
+}
+
 }  // namespace
 
 extern "C" {
@@ -82,20 +100,7 @@ void dspark_acceptance_estimator_accumulate_obs(
 {
     if (!est || !std::isfinite(feature) || !std::isfinite(pred)) return;
     if (!(pred >= 0.0f && pred <= 1.0f)) return;
-
-    const uint32_t bin = depth_to_bin(depth);
-    const float f = std::min(std::max(feature, -DSPARK_MAX_LOG_ODDS), DSPARK_MAX_LOG_ODDS);
-    const float y = accepted ? 1.0f : 0.0f;
-    const float w = pred * (1.0f - pred);
-    const float resid = y - pred;
-
-    est->info[bin][0] += w * f * f;
-    est->info[bin][1] += w * f;
-    est->info[bin][2] += w;
-    est->grad[bin][0] += resid * f;
-    est->grad[bin][1] += resid;
-    est->counts[bin]  += 1.0f;
-    est->total_observations++;
+    accumulate_obs_f64(est, depth, double(feature), double(pred), accepted);
 }
 
 uint32_t dspark_acceptance_estimator_refit(DSparkAcceptanceEstimator* est) {
@@ -136,9 +141,10 @@ uint32_t dspark_acceptance_estimator_refit(DSparkAcceptanceEstimator* est) {
     }
 
     const double w_cur = double(est->slope);
-    if (!std::isfinite(step_w) || (w_cur + step_w) < 0.0) step_w = 0.0;
+    if (!std::isfinite(step_w)) step_w = 0.0;
     step_w = std::min(std::max(step_w, -max_stp), max_stp);
     const double new_w = std::min(std::max(w_cur + step_w, 0.0), double(DSPARK_IRLS_MAX_SLOPE));
+    const double applied_dw = new_w - w_cur;
     est->slope = float(new_w);
 
     for (uint32_t k = 0u; k < K; k++) {
@@ -146,7 +152,8 @@ uint32_t dspark_acceptance_estimator_refit(DSparkAcceptanceEstimator* est) {
         const double g1k = double(est->grad[k][1]);
         const double nk  = double(est->counts[k]);
 
-        double step_b = (g1k - bk * step_w) / c_reg[k];
+        // Back-substitute the bounded applied slope delta (not the unclamped step_w).
+        double step_b = (g1k - bk * applied_dw) / c_reg[k];
         if (nk > 0.0) {
             step_b *= nk / (nk + damping);
         } else {
@@ -197,12 +204,18 @@ uint32_t dspark_acceptance_estimator_observe_tree(
         const float pred = tree->parent_cal_prob[p];
         const float feat = tree->parent_feature[p];
         const uint32_t top1_tok = tree->parent_top1_tok[p];
-        if (!(pred > 0.0f && pred < 1.0f) || !std::isfinite(feat) || top1_tok >= DSPARK_VOCAB) {
+        // Accept any positive finite probability including FP32-saturated 1.0f (0.0f / -1.0f are sentinels).
+        if (!(pred > 0.0f && pred <= 1.0f) || !std::isfinite(feat) || top1_tok >= DSPARK_VOCAB) {
             continue;
         }
         const uint32_t tgt_tok = (k < n_draft) ? acc_draft[k] : bonus_token;
         const uint32_t accepted = (tgt_tok == top1_tok) ? 1u : 0u;
-        dspark_acceptance_estimator_accumulate_obs(est, tree->depths[p], feat, pred, accepted);
+        // Recompute prediction in FP64 from (feature, depth) so FP32-saturated rows stay exact & learnable.
+        const uint32_t bin = depth_to_bin(tree->depths[p]);
+        const double f64 = std::min(std::max(double(feat), -double(DSPARK_MAX_LOG_ODDS)), double(DSPARK_MAX_LOG_ODDS));
+        const double z64 = double(est->slope) * f64 + double(est->intercepts[bin]);
+        const double p64 = 1.0 / (1.0 + std::exp(-z64));
+        accumulate_obs_f64(est, tree->depths[p], f64, p64, accepted);
         observed++;
     }
     return observed;

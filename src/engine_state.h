@@ -809,6 +809,16 @@ struct KimiEngine {
     std::vector<uint32_t> session_tokens;
     DSparkDraftTree       prev_draft_tree{};
     bool                  has_prev_draft_tree = false;
+    struct PendingC1IrlsObs {
+        bool            valid = false;
+        DSparkDraftTree tree{};
+        uint32_t        acc_draft[KIMI_MAX_DECODE_M] = {};
+        uint32_t        acc_path[KIMI_MAX_DECODE_M]  = {};
+        uint32_t        n_draft = 0u;
+        uint32_t        bonus = 0u;
+        uint32_t        sam_node_mask = 0u;
+    };
+    PendingC1IrlsObs      pending_c1_irls{};
 
     bool has_dspark_loaded() const { return dspark.loaded; }
     bool has_dspark_ctx() const { return dspark_ctx != nullptr; }

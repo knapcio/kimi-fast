@@ -4321,12 +4321,12 @@ struct BatchStep {
         }
         if (batch.tree_log_decode && !engine.finish_side_commit())
             return fail_fast_closed(KIMI_BATCH_ERR_CUDA);
-        if (cst == SCHED_ERR_CUDA) return fail_fast_closed(KIMI_BATCH_ERR_CUDA);
-        if (cst == SCHED_ERR_ADMISSION) return KIMI_BATCH_ERR_ADMISSION;
-        // Host OOM is rank-local: another rank may have committed this step. Abort comm so
-        // every rank fails closed together instead of splitting TP6 commit state.
+        if (cst == SCHED_ERR_CUDA) return fail_fast_closed(KIMI_BATCH_ERR_CUDA, "sched_commit_cuda");
+        // Post-forward commit failure can be rank-local (another rank may commit and update IRLS).
+        // Fail the communicator closed in TP6 so ranks never continue with split commit or IRLS state.
+        if (cst == SCHED_ERR_ADMISSION) return fail_fast_closed(KIMI_BATCH_ERR_ADMISSION, "sched_commit_admission");
         if (commit_oom) return fail_fast_closed(KIMI_BATCH_ERR_OOM, "sched_commit_oom");
-        if (cst != SCHED_OK) return KIMI_BATCH_ERR_STATE;
+        if (cst != SCHED_OK) return fail_fast_closed(KIMI_BATCH_ERR_STATE, "sched_commit_state");
         return KIMI_BATCH_OK;
     }
 

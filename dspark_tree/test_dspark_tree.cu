@@ -410,6 +410,22 @@ static bool test_margin_extraction_gpu() {
     for (uint32_t i = 1u; i < tr_cal.num_nodes; i++) if (tr_cal.parents[i] == 0) d1_children_cal++;
     ok = ok && (tr_cal.step_conf[0] < 0.35f) && (h_cal == 4u) && (h_raw >= 6u) && (d1_children_cal >= 2u);
 
+    // Verify P2 #3: NaN and +Inf in shortlist lane 0/1 are sanitized before argmax/Top-2 reduction
+    std::vector<float> h_svals_bad = h_svals;
+    h_svals_bad[0] = nan_v;   // lane 0 = NaN (must not stick in argmax)
+    h_svals_bad[1] = inf_v;   // lane 1 = +Inf (must not poison softmax exp(+Inf - +Inf))
+    h_svals_bad[2] = 6.50f;   // valid finite top-1
+    h_svals_bad[3] = 2.00f;   // valid finite top-2 -> margin = 4.50
+    cudaMemcpy(d_svals, h_svals_bad.data(), h_svals_bad.size() * 4ull, cudaMemcpyHostToDevice);
+    cudaMemcpy(d_bc, h_bc.data(), BLK * 4ull, cudaMemcpyHostToDevice);
+    gp.budget_B = 4u; gp.width_W = 2u; gp.depth_D = 2u; gp.use_margin_irls = 1u;
+    launch_dspark_build_spectree_gpu(gp, d_sids, d_svals, d_z1, d_z2, d_zc, d_bc, d_tr, 0);
+    DSparkDraftTree tr_bad{};
+    cudaMemcpy(&tr_bad, d_tr, sizeof(tr_bad), cudaMemcpyDeviceToHost);
+    ok = ok && (tr_bad.parent_top1_tok[0] == h_sids[2]) &&
+         std::isfinite(tr_bad.parent_margin[0]) && std::fabs(tr_bad.parent_margin[0] - 4.50f) < 1e-4f &&
+         std::isfinite(tr_bad.parent_cal_prob[0]) && (tr_bad.parent_cal_prob[0] > 0.0f && tr_bad.parent_cal_prob[0] < 1.0f);
+
     cudaFree(d_sids); cudaFree(d_svals); cudaFree(d_bc);
     cudaFree(d_z1); cudaFree(d_z2); cudaFree(d_zc); cudaFree(d_tr);
     if (!ok) {
@@ -699,11 +715,82 @@ static bool test_irls_offline_replay_auc() {
     return true;
 }
 
+static bool test_irls_bounds_and_saturation() {
+    // 1) P2 #4 upper-bound back-substitution: w=4.0 (MAX_SLOPE), b=-4.0.
+    //    f=0.5 (y=0, resid=-0.119) vs f=1.2 (y=1, resid=+0.310) yields strong positive step_w > 0
+    //    and net positive g1 > 0 while g1 - bk*1.0 < 0. Clamping w at 4.0 gives applied_dw = 0.0,
+    //    so b[0] MUST move upward (> -3.7), NOT downward!
+    DSparkAcceptanceEstimator est_hi{};
+    dspark_acceptance_estimator_init(&est_hi, 0u, 1u);
+    est_hi.slope = DSPARK_IRLS_MAX_SLOPE;
+    for (uint32_t k = 0u; k < DSPARK_IRLS_NUM_BINS; k++) est_hi.intercepts[k] = -4.0f;
+    for (uint32_t i = 0u; i < 60u; i++) {
+        const float f = (i % 2u == 0u) ? 0.5f : 1.2f;
+        const uint32_t y = (i % 2u == 0u) ? 0u : 1u;
+        const float p = dspark_acceptance_estimator_predict(&est_hi, f, 0u);
+        dspark_acceptance_estimator_accumulate_obs(&est_hi, 0u, f, p, y);
+    }
+    dspark_acceptance_estimator_refit(&est_hi);
+    if (std::fabs(est_hi.slope - DSPARK_IRLS_MAX_SLOPE) > 1e-6f || !(est_hi.intercepts[0] > -3.7f)) {
+        std::fprintf(stderr, "FAIL: P2#4 upper-bound back-sub w=%.4f b0=%.4f (expected w=4.0, b0 > -3.7)\n",
+                     est_hi.slope, est_hi.intercepts[0]);
+        return false;
+    }
+
+    // 2) P2 #4 lower-bound feasible movement: w=0.3 with negative gradient moves to 0.0 instead of discarding!
+    DSparkAcceptanceEstimator est_lo{};
+    dspark_acceptance_estimator_init(&est_lo, 0u, 1u);
+    est_lo.slope = 0.3f;
+    for (uint32_t i = 0u; i < 100u; i++) {
+        // Anti-correlated labels: high f -> rejected, low f -> accepted => strong negative step_w
+        const float f = (i % 2u == 0u) ? 3.0f : -3.0f;
+        const uint32_t y = (i % 2u == 0u) ? 0u : 1u;
+        const float p = dspark_acceptance_estimator_predict(&est_lo, f, 0u);
+        dspark_acceptance_estimator_accumulate_obs(&est_lo, 0u, f, p, y);
+    }
+    dspark_acceptance_estimator_refit(&est_lo);
+    if (est_lo.slope != 0.0f) {
+        std::fprintf(stderr, "FAIL: P2#4 lower-bound feasible step w=%.4f (expected 0.0)\n", est_lo.slope);
+        return false;
+    }
+
+    // 3) P2 #5 FP32 saturation eligibility: p_head=1.0, margin=64.0 (z >> 20 -> FP32 sigmoid rounds to 1.0f)
+    //    with rejected top-1 token MUST stay eligible and move parameters downward!
+    DSparkAcceptanceEstimator est_sat{};
+    dspark_acceptance_estimator_init(&est_sat, 1u, 1u);
+    est_sat.slope = 2.0f;
+    est_sat.intercepts[0] = 0.0f;
+    const float feat_sat = dspark_margin_feature(1.0f, DSPARK_MARGIN_CAP);
+    DSparkDraftTree t{};
+    t.num_nodes = 2u;
+    t.tokens[0] = 10u; t.parents[0] = -1; t.depths[0] = 0u;
+    t.tokens[1] = 20u; t.parents[1] =  0; t.depths[1] = 1u;
+    for (uint32_t i = 0u; i < DSPARK_MAX_TREE_NODES; i++) {
+        t.parent_top1_tok[i] = 0xFFFFFFFFu;
+        t.parent_cal_prob[i] = -1.0f;
+    }
+    t.parent_top1_tok[0] = 20u;
+    t.parent_feature[0]  = feat_sat;
+    t.parent_cal_prob[0] = 1.0f;  // Explicitly test exact FP32-saturated 1.0f!
+    const uint32_t acc_p[2] = {0u, 0u};
+    const uint32_t obs = dspark_acceptance_estimator_observe_tree(&est_sat, &t, nullptr, acc_p, 0u, 99u, 0u);
+    dspark_acceptance_estimator_refit(&est_sat);
+    if (obs != 1u || !(est_sat.slope < 2.0f) || !(est_sat.intercepts[0] < 0.0f)) {
+        std::fprintf(stderr, "FAIL: P2#5 saturated observation skipped or ignored (obs=%u w=%.4f b0=%.4f)\n",
+                     obs, est_sat.slope, est_sat.intercepts[0]);
+        return false;
+    }
+    std::printf("  [PASS] 1d-5. Bounded Newton Back-Sub & FP32-Saturation Learning (hi_b0=%.3f, lo_w=%.2f, sat_obs=%u w=%.3f b0=%.3f)\n",
+                est_hi.intercepts[0], est_lo.slope, obs, est_sat.slope, est_sat.intercepts[0]);
+    return true;
+}
+
 static bool test_margin_irls_suite() {
     return test_margin_extraction_gpu() &&
            test_irls_convergence_and_stability() &&
            test_irls_rank_determinism() &&
-           test_irls_offline_replay_auc();
+           test_irls_offline_replay_auc() &&
+           test_irls_bounds_and_saturation();
 }
 
 static bool test_lossless_verifiers() {

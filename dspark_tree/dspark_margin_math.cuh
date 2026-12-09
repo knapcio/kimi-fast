@@ -46,12 +46,18 @@ DSPARK_HD float dspark_margin_feature(float raw_conf_prob, float raw_margin) {
     return feat;
 }
 
-// Evaluates sigmoid(slope * feature + intercepts[min(depth, DSPARK_IRLS_NUM_BINS - 1)]).
+// Evaluates sigmoid(slope * feature + intercepts[min(depth, DSPARK_IRLS_NUM_BINS - 1)]),
+// clamped strictly inside [DSPARK_CONF_EPS, 1 - DSPARK_CONF_EPS] so extreme log-odds never
+// round to 0.0f or 1.0f and stay distinguishable from uninitialized/sentinel parent rows.
 DSPARK_HD float dspark_irls_predict_raw(float feature, uint32_t depth,
                                         float slope, const float* intercepts) {
     const uint32_t bin = (depth < DSPARK_IRLS_NUM_BINS) ? depth : (DSPARK_IRLS_NUM_BINS - 1u);
     const float z = slope * feature + intercepts[bin];
-    return 1.0f / (1.0f + expf(-z));
+    float p = 1.0f / (1.0f + expf(-z));
+    if (!(p > DSPARK_CONF_EPS)) p = DSPARK_CONF_EPS;
+    const float p_hi = 1.0f - DSPARK_CONF_EPS;
+    if (p > p_hi) p = p_hi;
+    return p;
 }
 
 #undef DSPARK_HD

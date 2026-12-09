@@ -2080,8 +2080,43 @@ static KimiFastStatus run_verify_ares_checked(kimi::KimiEngine* eng, Pass&& pass
 }
 }  // extern "C++"
 
+static void stage_pending_c1_irls(kimi::KimiEngine* eng, const DSparkDraftTree& draft_tree,
+                                  const uint32_t* acc_draft, const uint32_t* acc_path,
+                                  uint32_t n_draft, uint32_t bonus, uint32_t sam_node_mask) {
+    if (!eng || !eng->dspark_ctx) return;
+    auto& p = eng->pending_c1_irls;
+    p.valid         = true;
+    p.tree          = draft_tree;
+    p.n_draft       = n_draft;
+    p.bonus         = bonus;
+    p.sam_node_mask = sam_node_mask;
+    for (uint32_t i = 0u; i < n_draft && i < KIMI_MAX_DECODE_M; i++) p.acc_draft[i] = acc_draft[i];
+    for (uint32_t i = 0u; i <= n_draft && i < KIMI_MAX_DECODE_M; i++) p.acc_path[i] = acc_path[i];
+}
+
+static void flush_pending_c1_irls(kimi::KimiEngine* eng) {
+    if (!eng || !eng->pending_c1_irls.valid) return;
+    eng->pending_c1_irls.valid = false;
+    if (!eng->dspark_ctx) return;
+    const auto& p = eng->pending_c1_irls;
+    if (dspark_tree_observe_verify(eng->dspark_ctx, &p.tree, p.acc_draft, p.acc_path,
+                                   p.n_draft, p.bonus, p.sam_node_mask) > 0u) {
+        dspark_tree_step_irls(eng->dspark_ctx);
+    }
+}
+
+static int32_t fail_c1_post_verify(kimi::KimiEngine* eng, int32_t rc) {
+    if (eng) {
+        eng->pending_c1_irls.valid = false;
+        if (eng->has_ctrl && eng->comm) {
+            kimi_comm_v5_inject_error(eng->comm, COMM_V5_ERR_STOPPED);
+        }
+    }
+    return rc;
+}
+
 // Post-verify bookkeeping kept identical on all ranks: session history, SAM ingest/feedback and
-// the TTT hook.
+// the TTT hook. IRLS updates are staged and flushed only after commit/finalization succeeds.
 // SAM feedback counts only committed nodes that SAM itself introduced (sam_node_mask); rows
 // that DSpark proposed, including SAM-agreeing consensus rows, never feed the SAM EMA.
 static void c1_note_spec_commit(kimi::KimiEngine* eng, const KimiStepState* host_state,
@@ -2099,10 +2134,7 @@ static void c1_note_spec_commit(kimi::KimiEngine* eng, const KimiStepState* host
         sam_grace_observe_path(eng->sam_ctx, sam_mask, draft_tree.num_nodes, acc_path, n_draft);
     }
     if (!sam_bypassed && eng->dspark_ctx && total_out > 0u && total_out <= KIMI_MAX_DECODE_M) {
-        if (dspark_tree_observe_verify(eng->dspark_ctx, &draft_tree, acc_draft, acc_path,
-                                       n_draft, bonus, sam_stats.sam_node_mask) > 0u) {
-            dspark_tree_step_irls(eng->dspark_ctx);
-        }
+        stage_pending_c1_irls(eng, draft_tree, acc_draft, acc_path, n_draft, bonus, sam_stats.sam_node_mask);
         uint32_t ttt_toks[KIMI_MAX_DECODE_M];
         for (uint32_t i = 0; i < n_draft && i < KIMI_MAX_DECODE_M; i++) ttt_toks[i] = acc_draft[i];
         if (n_draft < KIMI_MAX_DECODE_M) ttt_toks[n_draft] = bonus;
@@ -2126,6 +2158,7 @@ KimiFastStatus exec_verify_local(kimi::KimiEngine* eng, const KimiStepState* hos
     if (eng->cfg.rank == 0u) eng->last_step_logprobs.clear();
     if (out_used_sharded_dyn) *out_used_sharded_dyn = false;
     eng->last_verify_edv = false;
+    eng->pending_c1_irls.valid = false;
     const uint32_t pos_cap = (scheduler_backed && eng->sharded_kv) ? eng->max_context_tokens : eng->kv_cap;
     const uint32_t spec_cap = kimi::spec_boost::spec_horizon_row_cap(
         eng->dspark_budget_B(), host_state->kv_len, pos_cap, KIMI_IDX_KEEP, max_accept_cap);
@@ -2295,7 +2328,12 @@ KimiFastStatus exec_verify_local(kimi::KimiEngine* eng, const KimiStepState* hos
         }
         if (!defer_spec_commit) {
             KimiFastStatus crc = exec_commit_local(eng, acc_path, total_out, !use_sharded_dyn);
-            if (crc != KIMI_FAST_OK) return crc;
+            if (crc != KIMI_FAST_OK) {
+                eng->pending_c1_irls.valid = false;
+                if (eng->has_ctrl && eng->comm) kimi_comm_v5_inject_error(eng->comm, COMM_V5_ERR_STOPPED);
+                return crc;
+            }
+            flush_pending_c1_irls(eng);
         }
         if (out_accepted_tokens && out_num_accepted) {
             for (uint32_t i = 0; i < n_draft; i++) out_accepted_tokens[i] = acc_draft[i];
@@ -3613,7 +3651,7 @@ struct C1DecodeStep {
         };
         if (!(may_straddle && eng->has_pending_tree_commit && k_to_blk < n_acc && k_to_blk <= 1u)) {
             const int32_t trc = taint_edv();
-            if (trc != KIMI_BATCH_OK) return trc;
+            if (trc != KIMI_BATCH_OK) return fail_c1_post_verify(eng, trc);
         }
 
         auto commit_kv_from_staged_or_ctx = [&](uint32_t slice_pos, uint32_t slice_cnt,
@@ -3742,28 +3780,28 @@ struct C1DecodeStep {
         if (may_straddle && eng->has_pending_tree_commit) {
             if (k_to_blk < n_acc) {
                 if (exec_commit_local(eng, acc_path, k_to_blk, !used_sharded_dyn, true, false, false) != KIMI_FAST_OK) {
-                    return KIMI_BATCH_ERR_CUDA;
+                    return fail_c1_post_verify(eng, KIMI_BATCH_ERR_CUDA);
                 }
                 int32_t rc1 = commit_sched_slice(prev_pos, comm_t, k_to_blk, comm_t[k_to_blk], true, sh_path);
-                if (rc1 != KIMI_BATCH_OK) return rc1;
+                if (rc1 != KIMI_BATCH_OK) return fail_c1_post_verify(eng, rc1);
                 const int32_t trc = taint_edv();  // no-op if already tainted above (k_to_blk >= 2)
-                if (trc != KIMI_BATCH_OK) return trc;
+                if (trc != KIMI_BATCH_OK) return fail_c1_post_verify(eng, trc);
                 if (exec_commit_local(eng, acc_path + k_to_blk, n_acc - k_to_blk, !used_sharded_dyn, false, true, false) != KIMI_FAST_OK) {
-                    return KIMI_BATCH_ERR_CUDA;
+                    return fail_c1_post_verify(eng, KIMI_BATCH_ERR_CUDA);
                 }
                 copy_dspark_accepted_taps(eng, acc_path, n_acc);
                 bool hit_blk2 = (((prev_pos + n_acc) & (SCHED_PAGE_TOKENS - 1u)) == 0u);
                 int32_t rc2 = commit_sched_slice(prev_pos + k_to_blk, comm_t + k_to_blk, n_acc - k_to_blk,
                                                  acc_toks[n_acc - 1u], hit_blk2,
                                                  sh_path ? (sh_path + k_to_blk) : nullptr);
-                if (rc2 != KIMI_BATCH_OK) return rc2;
+                if (rc2 != KIMI_BATCH_OK) return fail_c1_post_verify(eng, rc2);
             } else {
                 if (exec_commit_local(eng, acc_path, n_acc, !used_sharded_dyn, false, false, true) != KIMI_FAST_OK) {
-                    return KIMI_BATCH_ERR_CUDA;
+                    return fail_c1_post_verify(eng, KIMI_BATCH_ERR_CUDA);
                 }
                 bool hit_blk = (((prev_pos + n_acc) & (SCHED_PAGE_TOKENS - 1u)) == 0u);
                 int32_t rc1 = commit_sched_slice(prev_pos, comm_t, n_acc, acc_toks[n_acc - 1u], hit_blk, sh_path);
-                if (rc1 != KIMI_BATCH_OK) return rc1;
+                if (rc1 != KIMI_BATCH_OK) return fail_c1_post_verify(eng, rc1);
             }
         } else if (try_commit_overlap && eng->has_pending_tree_commit) {
             bool hit_blk = (((prev_pos + n_acc) & (SCHED_PAGE_TOKENS - 1u)) == 0u);
@@ -3772,28 +3810,30 @@ struct C1DecodeStep {
                 copy_dspark_accepted_taps(eng, acc_path, n_acc);
                 if (cudaEventRecord(eng->ev_split, eng->stream_main) != cudaSuccess ||
                     cudaStreamWaitEvent(eng->stream_side, eng->ev_split, 0) != cudaSuccess) {
-                    return KIMI_BATCH_ERR_CUDA;
+                    return fail_c1_post_verify(eng, KIMI_BATCH_ERR_CUDA);
                 }
                 eng->side_commit_fence = kimi::KimiEngine::SideCommitFence::drain_stream;
                 if (exec_commit_local(eng, acc_path, n_acc, !used_sharded_dyn, false, false, false, eng->stream_side) != KIMI_FAST_OK) {
                     eng->wait_pending_side_commit(eng->stream_main);
-                    return KIMI_BATCH_ERR_CUDA;
+                    return fail_c1_post_verify(eng, KIMI_BATCH_ERR_CUDA);
                 }
                 int32_t rc1 = commit_sched_slice(prev_pos, comm_t, n_acc, acc_toks[n_acc - 1u], false, sh_path, eng->stream_side);
-                if (!eng->finish_side_commit()) return KIMI_BATCH_ERR_CUDA;
-                if (rc1 != KIMI_BATCH_OK) return rc1;
+                if (!eng->finish_side_commit()) return fail_c1_post_verify(eng, KIMI_BATCH_ERR_CUDA);
+                if (rc1 != KIMI_BATCH_OK) return fail_c1_post_verify(eng, rc1);
             } else {
                 if (exec_commit_local(eng, acc_path, n_acc, !used_sharded_dyn, false, false, true) != KIMI_FAST_OK) {
-                    return KIMI_BATCH_ERR_CUDA;
+                    return fail_c1_post_verify(eng, KIMI_BATCH_ERR_CUDA);
                 }
                 int32_t rc1 = commit_sched_slice(prev_pos, comm_t, n_acc, acc_toks[n_acc - 1u], hit_blk, sh_path);
-                if (rc1 != KIMI_BATCH_OK) return rc1;
+                if (rc1 != KIMI_BATCH_OK) return fail_c1_post_verify(eng, rc1);
             }
         } else {
             bool hit_blk = (((prev_pos + n_acc) & (SCHED_PAGE_TOKENS - 1u)) == 0u);
             int32_t rc1 = commit_sched_slice(prev_pos, comm_t, n_acc, acc_toks[n_acc - 1u], hit_blk, sh_path);
-            if (rc1 != KIMI_BATCH_OK) return rc1;
+            if (rc1 != KIMI_BATCH_OK) return fail_c1_post_verify(eng, rc1);
         }
+
+        flush_pending_c1_irls(eng);
 
         if (allow_dspark) {
             eng->dspark_primed_kv_len = prev_pos + n_acc;

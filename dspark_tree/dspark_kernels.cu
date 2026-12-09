@@ -1233,7 +1233,7 @@ void dspark_markov_shortlist_batch_kernel(
             float csum = block_sum_256(conf_part, sm_red);
             if (tid == 0u) {
                 float x = base_conf[step] + csum;
-                out_conf[q] = 1.0f / (1.0f + expf(-x));
+                out_conf[q] = isfinite(x) ? (1.0f / (1.0f + expf(-x))) : -1.0f;
             }
         } else if (tid == 0u) {
             out_conf[q] = -1.0f;
@@ -1245,7 +1245,7 @@ void dspark_markov_shortlist_batch_kernel(
     uint32_t cand_id = shortlist_ids[s_off];
     float base_v = shortlist_base[s_off];
     float sc = -1e38f;
-    if (cand_id < DSPARK_VOCAB && base_v > -1e30f) {
+    if (cand_id < DSPARK_VOCAB && base_v > -1e30f && isfinite(base_v)) {
         const uint4* w2_v4 = reinterpret_cast<const uint4*>(
             markov_w2 + uint64_t(cand_id) * DSPARK_MARKOV_RANK);
         float dot = 0.0f;
@@ -1266,14 +1266,21 @@ void dspark_markov_shortlist_batch_kernel(
             dot = fmaf(sm_w1[d + 6u], __bfloat162float(b3.x), dot);
             dot = fmaf(sm_w1[d + 7u], __bfloat162float(b3.y), dot);
         }
-        sc = base_v + dot;
+        float raw_sc = base_v + dot;
+        if (isfinite(raw_sc) && raw_sc > -1e30f) {
+            sc = raw_sc;
+        } else {
+            cand_id = 0xFFFFFFFFu;
+        }
+    } else {
+        cand_id = 0xFFFFFFFFu;
     }
 
-    // Exact softmax denominator over Top-256 shortlist
+    // Exact softmax denominator over Top-256 shortlist (all scores guaranteed finite)
     float zmax;
     uint32_t zmax_id;
     block_argmax_256(sc, cand_id, sm_red, sm_ri, zmax, zmax_id);
-    float e = (sc > -1e30f) ? expf(sc - zmax) : 0.0f;
+    float e = (sc > -1e30f && isfinite(zmax)) ? expf(sc - zmax) : 0.0f;
     float sum_e = block_sum_256(e, sm_red);
     float inv_sum = (sum_e > 0.0f) ? (1.0f / sum_e) : 0.0f;
 
@@ -1646,7 +1653,7 @@ __device__ __forceinline__ void dspark_build_spectree_gpu_impl(
             float csum = block_sum_first256(conf_part, sm_red);
             if (tid == 0u) {
                 float x = base_conf[step] + csum;
-                sm_cur_conf = 1.0f / (1.0f + expf(-x));
+                sm_cur_conf = isfinite(x) ? (1.0f / (1.0f + expf(-x))) : -1.0f;
             }
         } else if (tid == 0u) {
             sm_cur_conf = -1.0f;
@@ -1659,7 +1666,7 @@ __device__ __forceinline__ void dspark_build_spectree_gpu_impl(
             uint32_t s_off = step * DSPARK_SHORTLIST_K + cidx;
             uint32_t cand_id = shortlist_ids[s_off];
             float base_v = shortlist_base[s_off];
-            bool valid = (cand_id < DSPARK_VOCAB && base_v > -1e30f);
+            bool valid = (cand_id < DSPARK_VOCAB && base_v > -1e30f && isfinite(base_v));
             float dot = 0.0f;
             if (valid) {
                 const uint4* w2_v4 = reinterpret_cast<const uint4*>(
@@ -1686,23 +1693,26 @@ __device__ __forceinline__ void dspark_build_spectree_gpu_impl(
             dot += __shfl_xor_sync(0xFFFFFFFFu, dot, 4);
             dot += __shfl_xor_sync(0xFFFFFFFFu, dot, 2);
             dot += __shfl_xor_sync(0xFFFFFFFFu, dot, 1);
-            float sc = valid ? (base_v + dot) : -1e38f;
+            float raw_sc = valid ? (base_v + dot) : -1e38f;
+            bool ok_sc = valid && isfinite(raw_sc) && raw_sc > -1e30f;
+            float sc = ok_sc ? raw_sc : -1e38f;
+            uint32_t out_id = ok_sc ? cand_id : 0xFFFFFFFFu;
             if (sub == 0u) {
                 sm_scores[cidx] = sc;
-                sm_ids[cidx]    = cand_id;
+                sm_ids[cidx]    = out_id;
             }
         }
         __syncthreads();
 
-        // 3) Exact softmax over Top-256 shortlist (first 256 threads)
+        // 3) Exact softmax over Top-256 shortlist (first 256 threads; all scores guaranteed finite)
         float my_sc = (tid < 256u) ? sm_scores[tid] : -1e38f;
         uint32_t my_id = (tid < 256u) ? sm_ids[tid] : 0xFFFFFFFFu;
         float zmax;
         uint32_t zmax_id;
         block_argmax_first256(my_sc, my_id, sm_red, sm_ri, zmax, zmax_id);
-        float e = (tid < 256u && my_sc > -1e30f) ? expf(my_sc - zmax) : 0.0f;
+        float e = (tid < 256u && my_sc > -1e30f && isfinite(zmax)) ? expf(my_sc - zmax) : 0.0f;
         float sum_e = block_sum_first256(e, sm_red);
-        float inv_sum = (sum_e > 0.0f) ? (1.0f / sum_e) : 0.0f;
+        float inv_sum = (sum_e > 0.0f && isfinite(sum_e)) ? (1.0f / sum_e) : 0.0f;
 
         // 4) Extract Top-8 sorted (id, softmax_prob) + zero-cost Top-2 logit margin in registers
         float top1_logit = -1e38f;
@@ -1713,7 +1723,8 @@ __device__ __forceinline__ void dspark_build_spectree_gpu_impl(
             block_argmax_first256(my_sc, my_id, sm_red, sm_ri, bv, bi);
             if (tid == 0u) {
                 sm_top_ids[k]   = bi;
-                sm_top_probs[k] = (bv > -1e30f) ? (expf(bv - zmax) * inv_sum) : 0.0f;
+                sm_top_probs[k] = (bv > -1e30f && isfinite(bv) && isfinite(zmax))
+                    ? (expf(bv - zmax) * inv_sum) : 0.0f;
                 if (k == 0u) top1_logit = bv;
                 if (k == 1u) top2_logit = bv;
             }
