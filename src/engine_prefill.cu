@@ -2014,6 +2014,7 @@ KimiFastStatus KimiEngine::exec_prefill_sharded_v8(uint32_t sid, const uint32_t*
                                                    bool need_head, uint32_t* out_next_token,
                                                    uint32_t top_logprobs,
                                                    bool capture_dspark) {
+    touch_c1_work();
 #ifdef KIMI_HAS_PREFILL_V7
     const bool sh_use_v7 = use_prefill_v7;
 #else
