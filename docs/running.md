@@ -109,7 +109,7 @@ one of our nodes):
 ```bash
 cd ~/models/Kimi-K3.1-Pro-exlr8-k1p5 &&
 [ "$(grep -c . SHA256SUMS)" -eq 753 ] &&
-awk '{print $1, $2}' SHA256SUMS | xargs -P 6 -n 2 sh -c \
+awk '{print $1, $2}' SHA256SUMS | xargs -P 6 -n 2 bash -o pipefail -c \
   'h=$(dd if="$1" iflag=direct bs=16M status=none | sha256sum | cut -c1-64) && [ "$h" = "$0" ] || { echo "FAIL $1"; exit 1; }' &&
 echo "OK: all 753 SHA256SUMS entries match" || { echo "target checkpoint check FAILED"; false; }
 ```
@@ -135,23 +135,21 @@ cluster starts in about 20 s. The default lossless weight compression also needs
 Packing is optional to run the engine, but **every published number was measured on packed weights**. Without them
 the engine keeps plain MXFP8 (no Z2B) and you are not running the measured configuration.
 
-Do this after the [build](#3-build) checkout, on each node with its own rank:
+Build `kimi_pack_v6` once on the [build](#3-build) node (`cd ~/kimi-fast-src && make -C pack_v6 -j$(nproc)`), copy `pack_v6/kimi_pack_v6` to the other five nodes (e.g. `~/bin/kimi_pack_v6`), then run it once on each node with its own rank:
 
 ```bash
-cd ~/kimi-fast-src
-make -C pack_v6 -j$(nproc)
 mkdir -p ~/models/kimi-pack-v6
 
 # Run once on each node with its corresponding RANK (0 through 5):
 RANK=0
-./pack_v6/kimi_pack_v6 \
+~/bin/kimi_pack_v6 \
   --model ~/models/Kimi-K3.1-Pro-exlr8-k1p5 \
   --dspark ~/models/Kimi-K3.1-Pro-DSpark \
   --out ~/models/kimi-pack-v6/rank${RANK}.kimi \
   --rank "${RANK}"
 
 # Then verify it. This streams the whole file into GPU memory, so run it on an idle node.
-./pack_v6/kimi_pack_v6 --verify ~/models/kimi-pack-v6/rank${RANK}.kimi --verify-tensors
+~/bin/kimi_pack_v6 --verify ~/models/kimi-pack-v6/rank${RANK}.kimi --verify-tensors
 ```
 
 - A good file prints `[kimi_pack_v6 --verify] PASS <path> [DIRECT_VMM]` and exits `0`. Anything else prints

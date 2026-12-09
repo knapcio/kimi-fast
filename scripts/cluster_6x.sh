@@ -353,6 +353,7 @@ pid_state() {
 # signal_wait PID START TAG SIG SECONDS: 0 = gone, 1 = still running at the deadline, 2 = kill failed.
 signal_wait() {
   local end
+  same_proc "$1" "$2" "$3" || return 0
   if ! kill -s "$4" "$1" 2>/dev/null; then
     same_proc "$1" "$2" "$3" || return 0
     return 2
@@ -771,11 +772,13 @@ cmd_start() {
     cmd_logs all 15 >&2 || true
     abort_start "readiness failed"
   fi
-  trap - INT TERM
   echo "healthy after $((SECONDS - t0)) s"
-  rc=0; cmd_status || rc=$?
+  if ! cmd_status; then
+    abort_start "post-start status check failed"
+  fi
+  trap - INT TERM
   echo "mode: $([[ "$CLUSTER_TURBO" == 1 ]] && echo '--turbo (lossy)' || echo 'default (lossless)')"
-  return "$rc"
+  return 0
 }
 
 # ---------------------------------------------------------------------------------------------------------
