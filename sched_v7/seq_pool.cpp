@@ -343,8 +343,11 @@ SchedStatus sched_v7_init(const SchedConfig* cfg, SchedEngine** out_eng) {
         }
         eng->prefix_cache.match_scratch.reserve(cfg->max_seq_pages);
     } catch (const std::bad_alloc&) {
-        sched_v7_free(eng);  // nothing on the GPU yet; frees the partly built host containers
-        return SCHED_ERR_OOM;
+        // Free the partly built host containers (nothing is on the GPU yet) and rethrow: callers treat
+        // SCHED_ERR_OOM as a recoverable device-memory shortfall, while a host allocation failure must
+        // abort the caller's initialisation as it always has.
+        sched_v7_free(eng);
+        throw;
     }
 
     // Allocate shared ExecutionArena + exact mode-matched GPU slabs if requested

@@ -318,7 +318,7 @@ typedef struct CommV5Config {
     uint64_t    initial_seq;         // Starting seq offset (first collective gets initial_seq + 1)
     int         proxy_cores[2];      // {-1, -1} = auto-detect top Cortex-X925 cores
     uint32_t    loopback_peers;      // Loopback mode: virtual peer QPs (0 = world_size - 1; 1..5)
-    int         gid_idx1;            // Rail-1 GID index; 0 with gid_idx1_set == 0 means "same as gid_idx"
+    int         gid_idx1;            // Rail-1 GID index; <= 0 with gid_idx1_set == 0 means "same as gid_idx"
     uint32_t    gid_idx1_set;        // Non-zero: use gid_idx1 even when it is 0
 } CommV5Config;
 
@@ -331,7 +331,8 @@ CommV5DevMem kimi_comm_v5_dev_mem(const CommV5Handle* handle);
 CommV5Status kimi_comm_v5_get_error(const CommV5Handle* handle);
 void         kimi_comm_v5_inject_error(CommV5Handle* handle, CommV5Status err_code);
 // Closes the TCP control sockets so every peer's pending or next control read fails at once.
-// Idempotent and allocation-free (safe in an exception handler).
+// Idempotent and allocation-free (safe in an exception handler). Call it only from the thread that
+// owns the control channel: it is not safe concurrently with another control call or with shutdown.
 void         kimi_comm_v5_close_ctrl(CommV5Handle* handle);
 // Only valid on loopback handles before any work is submitted (returns COMM_V5_ERR_INVALID_ARG otherwise).
 // On real multi-rank meshes, set CommV5Config.initial_seq before kimi_comm_v5_init().

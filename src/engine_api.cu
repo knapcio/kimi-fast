@@ -773,8 +773,11 @@ struct EngineInit {
 
     KimiFastStatus init_communication() {
         // 3. Initialize comm_v5 Dual-Rail CX-7 Mesh!
-        if (cfg->world_size > 1 && cfg->peers && cfg->peers[0] != '\0') {
-            const char* verbs = cfg->rdma_devs ? cfg->rdma_devs : "";  // empty fails the two-entry check
+        // Real peers need --verbs (empty fails the two-entry check); native loopback without devices skips comm.
+        const bool no_verbs = !cfg->rdma_devs || cfg->rdma_devs[0] == '\0';
+        if (cfg->world_size > 1 && cfg->peers && cfg->peers[0] != '\0' &&
+            !(no_verbs && std::strcmp(cfg->peers, "loopback") == 0)) {
+            const char* verbs = no_verbs ? "" : cfg->rdma_devs;
             VerbsRails rails;
             std::string verr;
             if (!parse_verbs(verbs, rails, verr)) {
