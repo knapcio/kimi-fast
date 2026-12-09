@@ -10,6 +10,7 @@
 #include "turbo_boot.h"
 #include "z2b_boot.h"
 #include "startup_digest.h"
+#include "remote_kv_cache.h"
 #include "kimi_turbo.cuh"
 #include "kimi_dspark_tree.h"
 #include "kimi_spec_boost_v7.h"
@@ -268,7 +269,7 @@ struct BatchStepGpuMeta {
     uint32_t b_cap;
     uint32_t s_cap;
     uint32_t has_tree_spec;
-    uint32_t _pad_f2;
+    uint32_t c1_kv_epoch;  // C=1 sharded pass with KIMI_REMOTE_KV_CACHE: cache epoch (remote_kv_cache.h), else 0
 };
 
 
@@ -500,6 +501,12 @@ struct BatchExecArena {
     uint32_t* d_tap_src_row       = nullptr;      // [16]
     uint32_t* d_tap_dst_slot      = nullptr;      // [16]
     uint32_t* d_tap_dst_pos       = nullptr;      // [16]
+#if KIMI_REMOTE_KV_CACHE
+    // C=1 sharded pass KV cache: pool rows follow the unique rows in gathered_kv, state block after the above.
+    // rkv_wanted is set by the engine before alloc (a sharded multi-rank mesh, where the C=1 sharded pass runs).
+    rkv::ArenaView rkv;
+    bool           rkv_wanted = false;
+#endif
     void*          dspark_taps_ptr = nullptr;     // Lazy 5.47 MiB slab (0 B when KIMI_FAST_BATCH_SPEC=0)
     __nv_bfloat16* dspark_taps     = nullptr;     // [5, 16, 7168] BF16 (1.09 MiB)
     __nv_bfloat16* dspark_acc_taps = nullptr;     // [8, 5, 8, 7168] BF16 (4.38 MiB)
@@ -693,6 +700,11 @@ struct KimiEngine {
     // C=1 decode, wide and isolated copies, the concurrent prefill slice, decode bursts and batched steps. These run
     // in lockstep, so whether the stamp moved since a run paused is the same on every rank.
     uint64_t c1_work_gen = 0u;
+#if KIMI_REMOTE_KV_CACHE
+    // C=1 sharded pass KV cache: continues only across consecutive C=1 decode steps of one sequence with no other
+    // writer of the working state in between (remote_kv_cache.h).
+    rkv::Ticket rkv_ticket;
+#endif
     void touch_c1_work() {
         ++c1_work_gen;
         c1_pf_run = C1PrefillRun{};
@@ -1344,6 +1356,18 @@ struct KimiEngine {
         uint32_t upper_keys_bound, bool in_graph,
         __nv_bfloat16* out_unique_kv, cudaStream_t st,
         const uint32_t* d_ancestor_mask = nullptr);
+    void launch_uu_union(
+        uint32_t r0, uint32_t n_rows, uint32_t row_base,
+        const uint32_t* d_in_slots, const uint32_t* d_in_counts,
+        const uint32_t* d_seq_row_starts, cudaStream_t st,
+        const uint32_t* d_ancestor_mask);
+#if KIMI_REMOTE_KV_CACHE
+    // C=1 sharded pass: union, cache plan, gather of the misses into the pool and remap translation (one MLA layer).
+    void launch_uu_delta_kv(
+        const __nv_bfloat16* mla_base, uint64_t page_stride, uint32_t max_local_pages,
+        uint32_t n_rows, const uint32_t* d_in_slots, const uint32_t* d_in_counts,
+        uint32_t upper_keys_bound, uint32_t mla_idx, cudaStream_t st);
+#endif
     bool sync_kda_slot_to_engine(uint32_t slot, cudaStream_t st);
     bool sync_engine_to_kda_slot(uint32_t slot, cudaStream_t st);
     bool sync_sched_pages_to_ctx_pools_sharded(uint32_t seq_id, uint32_t num_tokens, cudaStream_t st);

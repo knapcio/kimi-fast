@@ -294,6 +294,10 @@ void test_fingerprint_invariance() {
              d.max_seq_pages = 4096u;
          }},
         {"enable_dspark off", [](StartupDigest& d) { d.config_flags = 0u; }},
+        {"remote KV cache", [](StartupDigest& d) { d.config_flags |= kimi::kStartupConfigRemoteKvCache; }},
+        {"remote KV cache check", [](StartupDigest& d) {
+             d.config_flags |= kimi::kStartupConfigRemoteKvCache | kimi::kStartupConfigRemoteKvCacheCheck;
+         }},
         {"layer 7 unfactored", [](StartupDigest& d) {
              d.moe_wht_in_layers[0] &= ~(1u << 7u);
              d.moe_wht_out_layers[0] &= ~(1u << 7u);

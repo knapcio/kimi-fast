@@ -981,9 +981,14 @@ struct EngineInit {
                 }
                 // Additional draft memory since KIMIV807, including the larger batched workspace.
                 const uint64_t draft_growth = draft_head_bytes + (est_batch_spec ? (1ull << 20) : 0ull);
+                // KIMI_REMOTE_KV_CACHE: the C=1 KV cache pool and state live in the batch arena of a sharded mesh
+                // (BatchExecArena::rkv_wanted).
+                const uint64_t est_rkv     = (kimi::rkv::kEnabled && sc.world_size > 1u)
+                    ? kimi::rkv::ArenaView::arena_bytes(uint32_t(eng->ctx_pools.size())) : 0ull;
                 const uint64_t est_batch   = ((eng->sharded_kv || eng->max_concurrency > 1u) ? (280ull << 20) : (150ull << 20)) +
                                              (128ull << 20) +
-                                             est_dsa_scr + est_batch_spec + sc.num_kda_layers * eng->wide_kda_extra_per_layer;
+                                             est_dsa_scr + est_batch_spec + sc.num_kda_layers * eng->wide_kda_extra_per_layer +
+                                             est_rkv;
                 const uint64_t est_sched   = plan.mla_kv_slab_bytes + plan.dsa_kv_slab_bytes +
                                              plan.kda_slab_bytes + plan.arena_and_tables_bytes +
                                              uint64_t(plan.gpu_kv_pages_allocated) * plan.local_bounds_page_bytes;
@@ -1195,6 +1200,9 @@ struct EngineInit {
         // Configured switches whose effective state is compared elsewhere: enable_dspark gates C=1 drafting and the
         // wide-copy dispatch (copy_rows) even on ranks without a loaded drafter.
         local_d.config_flags = (cfg->enable_dspark != 0u) ? kimi::kStartupConfigEnableDspark : 0u;
+        // Build switches that change the C=1 sharded pass's KV gather payloads (remote_kv_cache.h).
+        if (kimi::rkv::kEnabled) local_d.config_flags |= kimi::kStartupConfigRemoteKvCache;
+        if (kimi::rkv::kCheck) local_d.config_flags |= kimi::kStartupConfigRemoteKvCacheCheck;
         const kimi::MoeDecodeWhtTable& wht = eng->moe_dec_wht;
         const uint32_t nl = std::min<uint32_t>(eng->num_layers, KIMI_NUM_LAYERS);
         for (uint32_t l = 0u; l < nl; l++) {
@@ -4162,11 +4170,21 @@ struct C1DecodeStep {
 // When the sequence has reached its context capacity the rejection repeats forever: release it.
 int32_t exec_batch_c1_fast_decode(kimi::KimiEngine* eng, uint32_t sid, KimiBatchSeqResult* out_res) {
     C1DecodeStep step{eng, sid, out_res};
+#if KIMI_REMOTE_KV_CACHE
+    // The sharded pass's KV cache continues only from this sequence's previous C=1 decode step (remote_kv_cache.h).
+    kimi::rkv::TicketStep rkv_step(eng->rkv_ticket, sid, &eng->c1_work_gen);
+    int32_t rc = step.prepare();
+    if (rc == KIMI_BATCH_OK) rc = step.reserve();
+    if (rc == KIMI_BATCH_OK) rc = step.verify_and_commit();
+    rkv_step.finish(rc == KIMI_BATCH_OK);
+    return rc;
+#else
     int32_t rc = step.prepare();
     if (rc != KIMI_BATCH_OK) return rc;
     rc = step.reserve();
     if (rc != KIMI_BATCH_OK) return rc;
     return step.verify_and_commit();
+#endif
 }
 
 // Time-sliced single-slot prefill_v7 chunk during concurrent C >= 2 serving.
@@ -4745,6 +4763,9 @@ int32_t exec_batch_step_local(
 // ownership state the others do not share.
 int32_t exec_batch_release_local(kimi::KimiEngine* eng, uint32_t seq_id) {
     if (!eng || !eng->sched) return KIMI_BATCH_ERR_STATE;
+#if KIMI_REMOTE_KV_CACHE
+    eng->rkv_ticket.release(seq_id);  // its pages and its id may come back with other rows
+#endif
     if (seq_id >= SCHED_MAX_SEQS || !eng->batch_seqs[seq_id].active) return KIMI_BATCH_ERR_NOT_FOUND;
 #if KIMI_UU_OVERLAP_PROBE
     kimi::uu_overlap_probe_release(eng->cfg.rank, seq_id);

@@ -76,6 +76,10 @@ struct StartupDigest {
 
 // config_flags bits.
 constexpr uint32_t kStartupConfigEnableDspark = 1u << 0;  // KimiFastConfig.enable_dspark != 0
+// Build switches of the C=1 sharded pass's KV cache (src/remote_kv_cache.h): they change the KV gather's payloads (the
+// check build also runs a second gather per layer), never the arithmetic, so they stay out of the NVMe fingerprint.
+constexpr uint32_t kStartupConfigRemoteKvCache      = 1u << 1;  // KIMI_REMOTE_KV_CACHE=1
+constexpr uint32_t kStartupConfigRemoteKvCacheCheck = 1u << 2;  // KIMI_REMOTE_KV_CACHE_CHECK=1
 
 constexpr size_t kStartupDigestFingerprintBytes = offsetof(StartupDigest, horizon_step_ms_bits);
 static_assert(kStartupDigestFingerprintBytes == 136u, "the NVMe fingerprint covers exactly the KIMIV807 layout");
