@@ -21,6 +21,17 @@ const OPEN_JSON_PREFIX: &str = "<|open|>json ";
 const CLOSE_JSON_XTML: &str = "<|close|>json<|sep|>";
 const SEP: &str = "<|sep|>";
 
+/// Markers that end a string or scalar argument: its close tag, or structure that cannot occur
+/// inside an argument value (the call closing, the next call opening, the tools block or
+/// message ending).
+const ARG_END_MARKERS: [&str; 5] = [
+    CLOSE_ARG_XTML,
+    CLOSE_CALL_XTML,
+    OPEN_CALL_PREFIX,
+    CLOSE_TOOLS_XTML,
+    END_OF_MSG,
+];
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct ParsedToolCall {
     pub id: String,
@@ -57,7 +68,8 @@ pub enum ParseEvent {
     },
     /// `complete == false` means the call was never explicitly closed with
     /// `<|close|>call<|sep|>`: the output ended (EOF/truncation) inside the call, the
-    /// enclosing tools block/message ended first, or the next call opened first. The streamed arguments are then a strict
+    /// enclosing tools block/message ended first, the next call opened first, or an argument
+    /// was still open when one of these happened. The streamed arguments are then a strict
     /// prefix of a well-formed value. If the output was cut inside a call *header*, an
     /// incomplete `ToolCallEnd` is emitted without a preceding `ToolCallStart` (the header is
     /// never reported), so the response is still flagged as truncated.
@@ -217,6 +229,11 @@ impl ByteSpanQueue {
     pub(crate) fn clear(&mut self) {
         self.queue.clear();
     }
+
+    /// Smallest token id still queued (ids are queued in increasing order).
+    pub(crate) fn first_id(&self) -> Option<usize> {
+        self.queue.iter().find_map(|item| item.ids.first().copied())
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -281,6 +298,11 @@ impl ResponseParser {
 
     pub fn finish_tracked(&mut self, out: &mut Vec<TrackedParseEvent>) {
         self.drain_into(true, |tev| out.push(tev));
+    }
+
+    /// Smallest token id whose bytes are still buffered and may yet be emitted as content.
+    pub(crate) fn first_pending_token(&self) -> Option<usize> {
+        self.spans.first_id()
     }
 
     fn drain_into(&mut self, eof: bool, mut emit: impl FnMut(TrackedParseEvent)) {
@@ -704,7 +726,14 @@ impl ResponseParser {
                     }
                 }
                 BodyScan::ArgString { emit } => {
-                    if let Some(end) = self.buf.find(CLOSE_ARG_XTML) {
+                    if let Some((end, _)) = find_earliest(&self.buf, &ARG_END_MARKERS) {
+                        if !self.buf[end..].starts_with(CLOSE_ARG_XTML) {
+                            if emit {
+                                push_args(out, call.index, &json_string_fragment(&self.buf[..end]));
+                            }
+                            self.consume(end);
+                            return self.abandon_call(call.index, out);
+                        }
                         if emit {
                             let mut delta = json_string_fragment(&self.buf[..end]);
                             delta.push('"');
@@ -713,9 +742,9 @@ impl ResponseParser {
                         self.consume(end + CLOSE_ARG_XTML.len());
                         continue;
                     }
-                    // A trailing partial close tag is never flushed (not even at EOF), so the
+                    // A trailing partial end marker is never flushed (not even at EOF), so the
                     // streamed text is always a prefix of the final canonical arguments.
-                    let ready = safe_prefix_len(&self.buf, &[CLOSE_ARG_XTML]);
+                    let ready = safe_prefix_len(&self.buf, &ARG_END_MARKERS);
                     if emit {
                         push_args(out, call.index, &json_string_fragment(&self.buf[..ready]));
                     }
@@ -735,10 +764,14 @@ impl ResponseParser {
                 } => {
                     let (used, closed) = if json_aware {
                         scan.advance(&self.buf, CLOSE_ARG_XTML)
-                    } else if let Some(end) = self.buf.find(CLOSE_ARG_XTML) {
+                    } else if let Some((end, _)) = find_earliest(&self.buf, &ARG_END_MARKERS) {
+                        if !self.buf[end..].starts_with(CLOSE_ARG_XTML) {
+                            self.consume(end);
+                            return self.abandon_call(call.index, out);
+                        }
                         (end, true)
                     } else {
-                        (safe_prefix_len(&self.buf, &[CLOSE_ARG_XTML]), false)
+                        (safe_prefix_len(&self.buf, &ARG_END_MARKERS), false)
                     };
                     raw.push_str(&self.buf[..used]);
                     self.consume(used);
@@ -771,6 +804,31 @@ impl ResponseParser {
                 }
             }
         }
+    }
+
+    /// An argument was still open when the call closed, the next call opened, or the tools block
+    /// or message ended. The call ends incomplete with its arguments as a truncated prefix, and
+    /// the marker at the head of the buffer is parsed as structure, so a following call is parsed
+    /// separately.
+    fn abandon_call(&mut self, index: usize, out: &mut Vec<ParseEvent>) -> ToolsStep {
+        out.push(ParseEvent::ToolCallEnd {
+            index,
+            complete: false,
+        });
+        if self.buf.starts_with(CLOSE_CALL_XTML) {
+            self.consume(CLOSE_CALL_XTML.len());
+            return ToolsStep::Continue(ToolsState::Idle);
+        }
+        if self.buf.starts_with(OPEN_CALL_PREFIX) {
+            self.consume(OPEN_CALL_PREFIX.len());
+            return ToolsStep::Continue(ToolsState::Header);
+        }
+        if self.buf.starts_with(CLOSE_TOOLS_XTML) {
+            self.consume(CLOSE_TOOLS_XTML.len());
+            return ToolsStep::Exit(State::Between);
+        }
+        self.consume(END_OF_MSG.len().min(self.buf.len()));
+        ToolsStep::Exit(State::Done)
     }
 
     /// Output ended inside a call body: whatever was streamed so far stays as a truncated prefix.
@@ -1509,5 +1567,114 @@ mod tests {
             assert_eq!(calls[1].function.name, "b");
             assert_eq!(calls[1].function.arguments, "{\"y\":\"hi\"}");
         }
+    }
+
+    /// Parses `raw` at every chunk size and checks the result against `expect`:
+    /// `(name, arguments, complete)` per call, plus the visible content.
+    fn assert_calls_at_every_chunk_size(raw: &str, expect: &[(&str, &str, bool)], content: &str) {
+        for step in 1..=raw.len() {
+            let evs = feed_chunked(raw, step, false);
+            let ends: Vec<(usize, bool)> = evs
+                .iter()
+                .filter_map(|e| match e {
+                    ParseEvent::ToolCallEnd { index, complete } => Some((*index, *complete)),
+                    _ => None,
+                })
+                .collect();
+            let want_ends: Vec<(usize, bool)> =
+                expect.iter().enumerate().map(|(i, e)| (i, e.2)).collect();
+            assert_eq!(ends, want_ends, "step={step}: {evs:?}");
+            let (_, c, calls) = collect_events(evs);
+            assert_eq!(c, content, "step={step}");
+            let got: Vec<(&str, &str)> = calls
+                .iter()
+                .map(|c| (c.function.name.as_str(), c.function.arguments.as_str()))
+                .collect();
+            let want: Vec<(&str, &str)> = expect.iter().map(|e| (e.0, e.1)).collect();
+            assert_eq!(got, want, "step={step}");
+        }
+    }
+
+    #[test]
+    fn unclosed_string_argument_does_not_swallow_the_next_call() {
+        let raw = concat!(
+            "<|open|>tools<|sep|>",
+            "<|open|>call tool=\"a\" index=\"1\"<|sep|>",
+            "<|open|>argument key=\"x\" type=\"string\"<|sep|>hello <|close|>arg",
+            // Call A's string argument is never closed; call B is well formed.
+            "<|open|>call tool=\"b\" index=\"2\"<|sep|>",
+            "<|open|>argument key=\"y\" type=\"string\"<|sep|>hi<|close|>argument<|sep|>",
+            "<|close|>call<|sep|>",
+            "<|close|>tools<|sep|><|open|>response<|sep|>done<|end_of_msg|>",
+        );
+        assert_calls_at_every_chunk_size(
+            raw,
+            &[
+                ("a", "{\"x\":\"hello <|close|>arg", false),
+                ("b", "{\"y\":\"hi\"}", true),
+            ],
+            "done",
+        );
+        let (_, _, calls) = parse_full(raw, false);
+        assert_eq!(calls[1].id, "call_2");
+
+        // The next call's open tag split across two deltas is never streamed into call A.
+        let mut p = ResponseParser::new(false);
+        let mut evs = Vec::new();
+        p.push(
+            "<|open|>tools<|sep|><|open|>call tool=\"a\" index=\"1\"<|sep|><|open|>argument key=\"x\" type=\"string\"<|sep|>v<|open|>ca",
+            &mut evs,
+        );
+        p.push("ll tool=\"b\" index=\"2\"<|sep|>", &mut evs);
+        let args: String = evs
+            .iter()
+            .filter_map(|e| match e {
+                ParseEvent::ToolCallArgs { index: 0, delta } => Some(delta.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(args, "{\"x\":\"v");
+        assert!(evs.contains(&ParseEvent::ToolCallStart {
+            index: 1,
+            id: "call_2".into(),
+            name: "b".into()
+        }));
+    }
+
+    #[test]
+    fn unclosed_argument_ends_its_call_at_call_tools_or_message_close() {
+        let head = concat!(
+            "<|open|>tools<|sep|>",
+            "<|open|>call tool=\"a\" index=\"1\"<|sep|>",
+        );
+        let string_arg = "<|open|>argument key=\"x\" type=\"string\"<|sep|>abc";
+        let number_arg = "<|open|>argument key=\"n\" type=\"number\"<|sep|>12";
+        let next = concat!(
+            "<|open|>call tool=\"b\" index=\"2\"<|sep|><|close|>call<|sep|>",
+            "<|close|>tools<|sep|>",
+        );
+        // Closed call with an open argument: incomplete; the next call is still parsed.
+        assert_calls_at_every_chunk_size(
+            &format!("{head}{string_arg}<|close|>call<|sep|>{next}"),
+            &[("a", "{\"x\":\"abc", false), ("b", "{}", true)],
+            "",
+        );
+        // An unclosed scalar argument is never emitted and does not swallow the next call.
+        assert_calls_at_every_chunk_size(
+            &format!("{head}{number_arg}{next}"),
+            &[("a", "{", false), ("b", "{}", true)],
+            "",
+        );
+        // The tools block or the message ends while the argument is open.
+        assert_calls_at_every_chunk_size(
+            &format!("{head}{string_arg}<|close|>tools<|sep|>after"),
+            &[("a", "{\"x\":\"abc", false)],
+            "after",
+        );
+        assert_calls_at_every_chunk_size(
+            &format!("{head}{string_arg}<|end_of_msg|>ignored"),
+            &[("a", "{\"x\":\"abc", false)],
+            "",
+        );
     }
 }
