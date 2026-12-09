@@ -504,6 +504,18 @@ ibv_context* open_hca_by_name(const char* name) {
     return ctx;
 }
 
+int rail_gid_idx(const CommV5Config* cfg, uint32_t rail) {
+    const int rail0 = (cfg->gid_idx >= 0) ? cfg->gid_idx : 3;
+    return (rail == 1u && cfg->gid_idx1 > 0) ? cfg->gid_idx1 : rail0;
+}
+
+bool gid_is_zero(const ibv_gid& gid) {
+    for (uint8_t b : gid.raw) {
+        if (b != 0u) return false;
+    }
+    return true;
+}
+
 bool transition_qp_init_rtr_rts(ibv_qp* qp, uint32_t port_num, int gid_idx,
                                 uint32_t remote_qpn, const ibv_gid& remote_gid) {
     ibv_qp_attr attr{};
@@ -1615,13 +1627,13 @@ struct CommV5Handle {
 };
 
 bool init_ibv_rails(CommV5Handle* h, const char* const devs[COMM_V5_RAILS], uint32_t active_rails,
-                    uint32_t rank, uint32_t world, int gid_idx, QpExchangeMsgV5& my_msg) {
+                    uint32_t rank, uint32_t world, const int gid_idx[COMM_V5_RAILS], QpExchangeMsgV5& my_msg) {
     const uint64_t cq_calc = uint64_t(h->max_send_wr) * uint64_t(COMM_V5_MAX_RANKS) * 2ull;
     const int cq_depth = static_cast<int>(std::min<uint64_t>(std::max<uint64_t>(256ull, cq_calc), 65536ull));
     for (uint32_t r = 0; r < active_rails; r++) {
         auto* rc = new RailCtx();
         h->rails[r] = rc;
-        rc->gid_idx = gid_idx;
+        rc->gid_idx = gid_idx[r];
         rc->ctx     = open_hca_by_name(devs[r]);
         if (!rc->ctx) {
             std::fprintf(stderr, "[comm_v5] Failed to open HCA %s\n", devs[r]);
@@ -1668,8 +1680,13 @@ bool init_ibv_rails(CommV5Handle* h, const char* const devs[COMM_V5_RAILS], uint
         }
         rc->mr = ibv_reg_mr(rc->raw_pd, h->region.ptr, h->region.alloc_bytes,
                             IBV_ACCESS_LOCAL_WRITE | IBV_ACCESS_REMOTE_WRITE | IBV_ACCESS_REMOTE_READ);
-        if (!rc->mr || ibv_query_gid(rc->ctx, 1, gid_idx, &rc->local_gid) != 0) {
-            std::fprintf(stderr, "[comm_v5] Failed mr/gid on %s (gid=%d)\n", devs[r], gid_idx);
+        if (!rc->mr || ibv_query_gid(rc->ctx, 1, rc->gid_idx, &rc->local_gid) != 0) {
+            std::fprintf(stderr, "[comm_v5] Failed mr/gid on %s (gid=%d)\n", devs[r], rc->gid_idx);
+            return false;
+        }
+        if (gid_is_zero(rc->local_gid)) {
+            std::fprintf(stderr, "[comm_v5] GID index %d on %s is empty (all-zero GID); "
+                                 "pick a populated RoCE v2 index (show_gids)\n", rc->gid_idx, devs[r]);
             return false;
         }
         my_msg.rkey[r] = rc->mr->rkey;
@@ -1710,14 +1727,14 @@ bool init_ibv_rails(CommV5Handle* h, const char* const devs[COMM_V5_RAILS], uint
 }
 
 bool connect_peer_qps(CommV5Handle* h, const std::vector<QpExchangeMsgV5>& all_msgs,
-                      uint32_t active_rails, uint32_t rank, uint32_t world, int gid_idx, uint64_t epoch) {
+                      uint32_t active_rails, uint32_t rank, uint32_t world, uint64_t epoch) {
     for (uint32_t r = 0; r < active_rails; r++) {
         RailCtx* rc = h->rails[r];
         for (uint32_t p = 0; p < world; p++) {
             if (p == rank) continue;
             ibv_gid pgid{};
             std::memcpy(pgid.raw, all_msgs[p].gid[r], 16);
-            if (!transition_qp_init_rtr_rts(rc->qps[p], 1, gid_idx, all_msgs[p].qpn[r][rank], pgid)) {
+            if (!transition_qp_init_rtr_rts(rc->qps[p], 1, rc->gid_idx, all_msgs[p].qpn[r][rank], pgid)) {
                 return false;
             }
             rc->remote_rkey[p]             = all_msgs[p].rkey[r];
@@ -1822,7 +1839,7 @@ CommV5Status kimi_comm_v5_init(const CommV5Config* cfg, CommV5Handle** out_handl
             (cfg->dev0 && cfg->dev0[0]) ? cfg->dev0 : "rocep1s0f0",
             (cfg->dev1 && cfg->dev1[0]) ? cfg->dev1 : "roceP2p1s0f0"
         };
-        const int gid_idx = (cfg->gid_idx >= 0) ? cfg->gid_idx : 3;
+        const int gid_idx[COMM_V5_RAILS] = {rail_gid_idx(cfg, 0u), rail_gid_idx(cfg, 1u)};
 
         QpExchangeMsgV5 my_msg{};
         my_msg.magic              = COMM_V5_MAGIC;
@@ -1857,7 +1874,7 @@ CommV5Status kimi_comm_v5_init(const CommV5Config* cfg, CommV5Handle** out_handl
             for (uint32_t r = 0; r < active_rails; r++) {
                 RailCtx* rc = h->rails[r];
                 for (uint32_t p = 1; p < world; p++) {
-                    if (!transition_qp_init_rtr_rts(rc->qps[p], 1, gid_idx, rc->qps[p]->qp_num, rc->local_gid)) {
+                    if (!transition_qp_init_rtr_rts(rc->qps[p], 1, rc->gid_idx, rc->qps[p]->qp_num, rc->local_gid)) {
                         std::fprintf(stderr, "[comm_v5] Loopback QP RTS failed rail=%u peer=%u\n", r, p);
                         h->teardown();
                         delete h;
@@ -2033,7 +2050,7 @@ CommV5Status kimi_comm_v5_init(const CommV5Config* cfg, CommV5Handle** out_handl
                                     single_thresh, timeout_ns, active_rails, is_loopback, h->cuda_dev);
             h->dev.gpu_ctl = gctl;
             const bool ctrl_ok = init_control_state(h->dev, epoch, cfg->initial_seq, h->cuda_dev);
-            const bool qp_ok   = ctrl_ok && connect_peer_qps(h, all_msgs, active_rails, rank, world, gid_idx, epoch);
+            const bool qp_ok   = ctrl_ok && connect_peer_qps(h, all_msgs, active_rails, rank, world, epoch);
             if (!complete_ready_go_handshake(h, rank, world, qp_ok, bguard.srv_fd, bguard.peer_fds, boot_dl)) {
                 h->teardown();
                 delete h;

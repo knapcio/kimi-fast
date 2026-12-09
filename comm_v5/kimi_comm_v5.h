@@ -318,6 +318,7 @@ typedef struct CommV5Config {
     uint64_t    initial_seq;         // Starting seq offset (first collective gets initial_seq + 1)
     int         proxy_cores[2];      // {-1, -1} = auto-detect top Cortex-X925 cores
     uint32_t    loopback_peers;      // Loopback mode: virtual peer QPs (0 = world_size - 1; 1..5)
+    int         gid_idx1;            // Rail-1 GID index (0 = same as gid_idx)
 } CommV5Config;
 
 typedef struct CommV5Handle CommV5Handle;

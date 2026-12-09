@@ -730,7 +730,7 @@ struct EngineInit {
         if (cfg->world_size > 1 && cfg->rdma_devs && cfg->rdma_devs[0] != '\0' &&
             cfg->peers && cfg->peers[0] != '\0') {
             std::string dev0 = "rocep1s0f0", dev1 = "roceP2p1s0f0";
-            int gid = 3;
+            int gid = 3, gid1 = -1;
             std::string rd(cfg->rdma_devs);
             auto comma = rd.find(',');
             if (comma != std::string::npos) {
@@ -740,7 +740,14 @@ struct EngineInit {
                 if (c0 != std::string::npos) { dev0 = p0.substr(0, c0); gid = std::atoi(p0.substr(c0 + 1).c_str()); }
                 else dev0 = p0;
                 auto c1 = p1.find(':');
-                dev1 = (c1 != std::string::npos) ? p1.substr(0, c1) : p1;
+                if (c1 != std::string::npos) { dev1 = p1.substr(0, c1); gid1 = std::atoi(p1.substr(c1 + 1).c_str()); }
+                else dev1 = p1;
+            }
+            if (gid1 == 0 && gid != 0) {
+                std::fprintf(stderr, "[kimi_fast] --verbs: GID index 0 on the second rail is only supported "
+                                     "when the first rail also uses 0\n");
+                delete eng;
+                return KIMI_FAST_ERR_INVALID_ARG;
             }
             CommV5Config ccfg{};
             ccfg.rank               = cfg->rank;
@@ -748,6 +755,7 @@ struct EngineInit {
             ccfg.dev0               = dev0.c_str();
             ccfg.dev1               = dev1.c_str();
             ccfg.gid_idx            = gid;
+            ccfg.gid_idx1           = (gid1 > 0) ? gid1 : gid;
             ccfg.peers_csv          = cfg->peers;
             ccfg.max_send_wr        = 64u;
             ccfg.signal_interval    = 1u;  // v6: signal every collective WR (zero 0-byte tail-flush doorbells!)
