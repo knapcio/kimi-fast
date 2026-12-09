@@ -413,6 +413,7 @@ test-host-horizon-variant: | build
 test-host: build/test_z2b_mxfp8_codec_host build/host/test_wide_copy
 	$(MAKE) -C spec_boost_v7 test_host HOST_STUBS=1
 	$(MAKE) -C dspark_tree test_host HOST_STUBS=1
+	$(MAKE) -C sched_v7 test_host
 	$(MAKE) -C nvme_cache_v8 test
 	./build/test_z2b_mxfp8_codec_host
 	./build/host/test_wide_copy

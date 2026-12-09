@@ -17,6 +17,7 @@ nvme_cache_v8/test_nvme_cache
 pack_v6/kimi_pack_v6
 pack_v6/test_pack_v6
 sched_v7/test_sched_v7
+sched_v7/test_prefill_pick_host
 spec_boost_v7/test_spec_boost_v7
 spec_boost_v7/test_wave_l2_host
 spec_boost_v7/test_spec_horizon_host

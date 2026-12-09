@@ -36,7 +36,9 @@ extern "C" {
 // different values refuse to start together. Bump it whenever any of those decisions changes for the same inputs,
 // even if the stored KV / KDA format is unchanged. 1: KDA reclaim spares branch checkpoints on its first pass.
 // 2: an admission that only lacks a KDA root detaches a cache-owned checkpoint instead of evicting KV leaves.
-#define SCHED_V7_DECISION_POLICY_VERSION 2u
+// 3: the concurrent prefill slice goes to the shortest remaining prompt with aging (prefill_pick.h), and a C=1 prefill
+//    returns to the caller after every page-aligned chunk; both decisions are taken by the engine (engine_api.cu).
+#define SCHED_V7_DECISION_POLICY_VERSION 3u
 
 // KDA per-layer TP6 tensor sizes (matches kimi_fast.h & kernels_kda_mla.cu)
 #define SCHED_KDA_HEADS_TP6       KIMI_HEADS_TP6      // 16

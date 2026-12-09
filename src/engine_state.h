@@ -283,6 +283,9 @@ struct BatchSeqMeta {
     uint32_t              generated = 0u;
     uint32_t              prefix_hit_tokens = 0u;
     uint32_t              prefill_pos = 0u;
+    // Concurrent prefill slices granted to other sequences since this sequence's last prefill slice (identical on
+    // every rank; sched_v7/prefill_pick.h).
+    uint32_t              pf_waited = 0u;
     uint32_t              nvme_spilled_blocks = 0u;
     uint32_t              next_input_token = 0u;
     uint32_t              top_logprobs = 0u;
@@ -664,6 +667,19 @@ struct KimiEngine {
     static constexpr uint32_t conc_pf_dec_burst = 4u;
     uint32_t conc_pf_dec_budget   = 0u;     // Lockstep decode-burst counter across all ranks
     uint32_t conc_pf_short_rr     = 0u;     // Lockstep round-robin cursor for short-tail peers
+    // A C=1 prefill returns to the caller after every page-aligned chunk. Between two such calls the engine-owned
+    // working state (KDA/conv scratch, ctx_pools, the C=1 DSpark context and SAM session, pending drafter taps) still
+    // holds exactly what the sequence's own earlier chunks left, so the next call continues the same run: same chunk
+    // plan, same kernels, no state restore. The record is identical on every rank (set and cleared only by lockstep
+    // operations): every batch step clears it on entry and only a C=1 prefill of `sid` that returns before the end of
+    // the prompt (or with an agreed pre-forward rejection) sets it again; releasing `sid` clears it. Admitting another
+    // sequence leaves it alone: acquire touches scheduler pools and the new sequence's tables only.
+    struct C1PrefillRun {
+        uint32_t sid        = SCHED_INVALID_SEQ;
+        uint32_t origin_pos = 0u;  // prefill position at which the run's first call started
+        uint32_t max_chunk  = 0u;  // chunk bound fixed at that first call
+    };
+    C1PrefillRun c1_pf_run;
 
     // v8 Continuous Batching (C=1..16) + 1M-3M 6-Way Sharded BF16 KV + 256-Tok Radix Prefix Cache!
     SchedEngine*   sched = nullptr;

@@ -2,6 +2,7 @@
 #include "engine_state.h"
 #include "spec_horizon.hpp"
 #include "dspark_passes.h"
+#include "../sched_v7/prefill_pick.h"
 
 #include <memory>
 
@@ -3234,8 +3235,105 @@ int32_t agree_recoverable_status(kimi::KimiEngine* eng, int32_t local_rc) {
                ? fatal_rc : KIMI_BATCH_ERR_STATE;
 }
 
+// A C=1 prefill that starts at m.prefill_pos > 0 (prefix hit, or a sequence entering C=1 mid-prefill after a
+// concurrent C>=2 peer finished) restores the engine-owned working state from the scheduler: the exact KDA/conv
+// state of the root slot, the cached MLA pages when the replicated ctx_pools path will read them, and a fresh drafter
+// context and SAM session from the prompt prefix.
+int32_t c1_prefill_restore(kimi::KimiEngine* eng, uint32_t sid, const kimi::BatchSeqMeta& m,
+                           const SchedSeqInfo& info, bool use_ctx_pf_whole) {
+    if (!eng->sync_kda_slot_to_engine(info.kda_root_slot, eng->stream_main)) {
+        return KIMI_BATCH_ERR_CUDA;
+    }
+    if (use_ctx_pf_whole) {
+        if (eng->sharded_kv) {
+            int32_t arc = eng->ensure_batch_arena_ready(false) ? KIMI_BATCH_OK : KIMI_BATCH_ERR_OOM;
+            if (eng->has_ctrl) arc = eng->sync_ctrl_status(arc);
+            if (arc != KIMI_BATCH_OK) return arc;
+        }
+        if (!eng->sync_sched_pages_to_ctx_pools(sid, m.prefill_pos, eng->stream_main)) {
+            return KIMI_BATCH_ERR_CUDA;
+        }
+    }
+    if (eng->has_dspark_ctx()) {
+        eng->reset_dspark_ctx();
+        if (eng->dspark_ctx) dspark_tree_set_kv_min_pos(eng->dspark_ctx, m.prefill_pos);
+    }
+    eng->c1_sam_prompt_prefix(m);
+    eng->has_prev_draft_tree = false;
+    eng->has_pending_tree_commit = false;
+    return KIMI_BATCH_OK;
+}
+
+// Largest C=1 prefill chunk. It is read once when a C=1 run starts (KimiEngine::C1PrefillRun), as the single-call
+// loop did, so the chunk plan cannot depend on how many calls the run takes.
+uint32_t c1_prefill_max_chunk(const kimi::KimiEngine* eng) {
+    uint32_t max_pf_chunk = eng->use_prefill_v7 ? eng->pf_v7_chunk_m : kimi::PF_CHUNK_MAX;
+#ifdef KIMI_HAS_PREFILL_V7
+    if (eng->use_prefill_v7 && eng->pf_v7_ws.initialized) {
+        max_pf_chunk = eng->pf_v7_ws.cfg.max_chunk_m;
+    }
+#endif
+    return max_pf_chunk;
+}
+
+// Result of a C=1 prefill step that returns between chunks: the report the concurrent path gives a sequence that is
+// still prefilling (no token, kv_pos = prefill position).
+int32_t c1_prefill_yield(kimi::BatchSeqMeta& m, uint32_t sid, KimiBatchSeqResult* out_res) {
+    m.last_logprobs.clear();
+    if (out_res) {
+        std::memset(out_res, 0, sizeof(*out_res));
+        out_res->seq_id = sid;
+        out_res->kv_pos = m.prefill_pos;
+        out_res->status = KIMI_BATCH_OK;
+        out_res->flags  = KIMI_BATCH_RES_PREFILLING;
+        if (m.prefix_hit_tokens > 0u) out_res->flags |= KIMI_BATCH_RES_PREFIX_HIT;
+    }
+    return KIMI_BATCH_OK;
+}
+
+// The prompt's last chunk committed with first token `tok0`: the sequence enters C=1 decode.
+int32_t c1_prefill_finish(kimi::KimiEngine* eng, uint32_t sid, kimi::BatchSeqMeta& m, uint32_t tok0,
+                          uint32_t init_prefill_pos, KimiBatchSeqResult* out_res) {
+    const uint32_t n_prompt = uint32_t(m.prompt_tokens.size());
+    m.in_decode        = true;
+    m.next_input_token = tok0;
+    m.generated       += 1u;
+    m.all_tokens.push_back(tok0);
+    if (m.top_logprobs > 0u && eng->cfg.rank == 0u) {
+        m.last_logprobs = std::move(eng->last_step_logprobs);
+        eng->last_step_logprobs.clear();
+    } else {
+        m.last_logprobs.clear();
+    }
+    eng->c1_mirror_seq_id = sid;
+    if ((init_prefill_pos == 0u && eng->has_dspark_ctx()) ||
+        (init_prefill_pos > 0u && eng->dspark_ctx != nullptr)) {
+        eng->c1_prime.prime(sid, n_prompt);
+    } else {
+        eng->invalidate_dspark_prime();
+    }
+
+    if (out_res) {
+        std::memset(out_res, 0, sizeof(*out_res));
+        out_res->seq_id     = sid;
+        out_res->num_tokens = 1u;
+        out_res->tokens[0]  = tok0;
+        out_res->kv_pos     = n_prompt;
+        out_res->status     = KIMI_BATCH_OK;
+        if (m.prefix_hit_tokens > 0u) out_res->flags |= KIMI_BATCH_RES_PREFIX_HIT;
+        if (m.max_tokens > 0u && m.generated >= m.max_tokens) out_res->flags |= KIMI_BATCH_RES_FINISHED;
+    }
+    return KIMI_BATCH_OK;
+}
+
 // Fast-path C=1 Prefill (prefill_v7 / sharded_v8 + exact 256-tok Radix Prefix Cache registration!)
-int32_t exec_batch_c1_fast_prefill(kimi::KimiEngine* eng, uint32_t sid, KimiBatchSeqResult* out_res) {
+// One call runs the prompt's chunks up to and including the next one that ends on a page boundary (every chunk but a
+// prompt's last does), then returns with the sequence still prefilling, so the caller can admit, cancel or probe
+// between chunks. `run` is the record the previous step left (KimiEngine::C1PrefillRun); when it names `sid` this call
+// continues that run where it stopped, so an undisturbed prompt gets the same chunks, kernels, KDA syncs and
+// prefix-cache publications as a single call running every chunk.
+int32_t exec_batch_c1_fast_prefill(kimi::KimiEngine* eng, uint32_t sid, const kimi::KimiEngine::C1PrefillRun& run,
+                                   KimiBatchSeqResult* out_res) {
     auto map_sched_err = [](SchedStatus st) -> int32_t {
         if (st == SCHED_OK) return KIMI_BATCH_OK;
         if (st == SCHED_ERR_ADMISSION) return KIMI_BATCH_ERR_ADMISSION;
@@ -3244,7 +3342,9 @@ int32_t exec_batch_c1_fast_prefill(kimi::KimiEngine* eng, uint32_t sid, KimiBatc
         return KIMI_BATCH_ERR_STATE;
     };
     auto& m = eng->batch_seqs[sid];
-    {
+    // A continued run needs no mirror flush (done when the run started, nothing ran since) and no state restore.
+    const bool resume = (run.sid == sid);
+    if (!resume) {
         int32_t frc = eng->flush_c1_mirror_to_sched(eng->stream_main);
         frc = agree_recoverable_status(eng, frc);
         if (frc != KIMI_BATCH_OK) return frc;
@@ -3258,44 +3358,22 @@ int32_t exec_batch_c1_fast_prefill(kimi::KimiEngine* eng, uint32_t sid, KimiBatc
     eng->sampling_seed = m.seed;
 
     const uint32_t n_prompt         = uint32_t(m.prompt_tokens.size());
-    const uint32_t init_prefill_pos = m.prefill_pos;
+    const uint32_t init_prefill_pos = resume ? run.origin_pos : m.prefill_pos;
     // Note: a sequence may also enter C=1 mid-prefill (init_prefill_pos > 0, prefix_hit_tokens == 0)
     // after a concurrent C>=2 peer finishes; under sharded_kv, only fresh pos==0 or <=2K prompts can
     // use the replicated ctx_pools prefill path safely!
-    const bool use_ctx_pf_whole = !eng->sharded_kv ||
-                                  (init_prefill_pos == 0u && n_prompt <= eng->kv_cap) ||
-                                  (n_prompt <= KIMI_IDX_KEEP);
-
-    // Restore cached 256-token prefix blocks (exact KDA checkpoint + optional <=2K MLA pages) if hit!
-    if (m.prefill_pos > 0u) {
-        if (!eng->sync_kda_slot_to_engine(info.kda_root_slot, eng->stream_main)) {
-            return KIMI_BATCH_ERR_CUDA;
-        }
-        if (use_ctx_pf_whole) {
-            if (eng->sharded_kv) {
-                int32_t arc = eng->ensure_batch_arena_ready(false) ? KIMI_BATCH_OK : KIMI_BATCH_ERR_OOM;
-                if (eng->has_ctrl) arc = eng->sync_ctrl_status(arc);
-                if (arc != KIMI_BATCH_OK) return arc;
-            }
-            if (!eng->sync_sched_pages_to_ctx_pools(sid, m.prefill_pos, eng->stream_main)) {
-                return KIMI_BATCH_ERR_CUDA;
-            }
-        }
-        if (eng->has_dspark_ctx()) {
-            eng->reset_dspark_ctx();
-            if (eng->dspark_ctx) dspark_tree_set_kv_min_pos(eng->dspark_ctx, m.prefill_pos);
-        }
-        eng->c1_sam_prompt_prefix(m);
-        eng->has_prev_draft_tree = false;
-        eng->has_pending_tree_commit = false;
+    if (!resume && m.prefill_pos > 0u) {
+        const bool use_ctx_pf_whole = !eng->sharded_kv ||
+                                      (init_prefill_pos == 0u && n_prompt <= eng->kv_cap) ||
+                                      (n_prompt <= KIMI_IDX_KEEP);
+        const int32_t rrc = c1_prefill_restore(eng, sid, m, info, use_ctx_pf_whole);
+        if (rrc != KIMI_BATCH_OK) return rrc;
     }
 
-    uint32_t max_pf_chunk = eng->use_prefill_v7 ? eng->pf_v7_chunk_m : kimi::PF_CHUNK_MAX;
-#ifdef KIMI_HAS_PREFILL_V7
-    if (eng->use_prefill_v7 && eng->pf_v7_ws.initialized) {
-        max_pf_chunk = eng->pf_v7_ws.cfg.max_chunk_m;
-    }
-#endif
+    const uint32_t max_pf_chunk = resume ? run.max_chunk : c1_prefill_max_chunk(eng);
+    // The engine state matches m.prefill_pos here and at every chunk boundary, so the run can be continued after any
+    // return that leaves the sequence consistent: a yield, or an agreed pre-forward rejection.
+    eng->c1_pf_run = kimi::KimiEngine::C1PrefillRun{sid, init_prefill_pos, max_pf_chunk};
     uint32_t tok0 = 0u;
     const uint32_t ctx_pf_limit = eng->sharded_kv ? std::min<uint32_t>(n_prompt, eng->kv_cap) : n_prompt;
     auto sync_retired_if_ctrl = [&]() -> bool {
@@ -3396,6 +3474,8 @@ int32_t exec_batch_c1_fast_prefill(kimi::KimiEngine* eng, uint32_t sid, KimiBatc
                 spill_prefill_blocks_to_nvme(eng, sid, m, end_pos, kda_sync_slot);
             }
             eng->prefill_chunk_committed(m, chunk);
+            // Page boundary with the KDA state in the scheduler root: any path can take the sequence over here.
+            if (reg_prefix != 0u && kda_sync_slot != SCHED_INVALID_SLOT) break;
         } else {
             // Sharded >4K suffix or prefix-hit >2K: unified prefill_v7 (M <= pf_v7_chunk_m) directly on sched_v7!
             uint32_t rem = n_prompt - m.prefill_pos;
@@ -3499,38 +3579,14 @@ int32_t exec_batch_c1_fast_prefill(kimi::KimiEngine* eng, uint32_t sid, KimiBatc
                 spill_prefill_blocks_to_nvme(eng, sid, m, end_pos, kda_sync_slot);
             }
             eng->prefill_chunk_committed(m, chunk);
+            // Page boundary with the KDA state in the scheduler root: any path can take the sequence over here.
+            if (reg_prefix != 0u && kda_sync_slot != SCHED_INVALID_SLOT) break;
         }
     }
 
-    m.in_decode        = true;
-    m.next_input_token = tok0;
-    m.generated       += 1u;
-    m.all_tokens.push_back(tok0);
-    if (m.top_logprobs > 0u && eng->cfg.rank == 0u) {
-        m.last_logprobs = std::move(eng->last_step_logprobs);
-        eng->last_step_logprobs.clear();
-    } else {
-        m.last_logprobs.clear();
-    }
-    eng->c1_mirror_seq_id = sid;
-    if ((init_prefill_pos == 0u && eng->has_dspark_ctx()) ||
-        (init_prefill_pos > 0u && eng->dspark_ctx != nullptr)) {
-        eng->c1_prime.prime(sid, n_prompt);
-    } else {
-        eng->invalidate_dspark_prime();
-    }
-
-    if (out_res) {
-        std::memset(out_res, 0, sizeof(*out_res));
-        out_res->seq_id     = sid;
-        out_res->num_tokens = 1u;
-        out_res->tokens[0]  = tok0;
-        out_res->kv_pos     = n_prompt;
-        out_res->status     = KIMI_BATCH_OK;
-        if (m.prefix_hit_tokens > 0u) out_res->flags |= KIMI_BATCH_RES_PREFIX_HIT;
-        if (m.max_tokens > 0u && m.generated >= m.max_tokens) out_res->flags |= KIMI_BATCH_RES_FINISHED;
-    }
-    return KIMI_BATCH_OK;
+    if (m.prefill_pos < n_prompt) return c1_prefill_yield(m, sid, out_res);
+    eng->c1_pf_run = kimi::KimiEngine::C1PrefillRun{};
+    return c1_prefill_finish(eng, sid, m, tok0, init_prefill_pos, out_res);
 }
 
 // Fast-path C=1 Speculative Decode (full v8 DSpark + Grace L3 SAM + CUDA Graph / Sharded >2K!)
@@ -4508,6 +4564,12 @@ int32_t exec_isolated_copy(kimi::KimiEngine* eng, uint32_t sid, uint32_t pos, Ki
     return rc;
 }
 
+// A concurrent prefill slice of pf_cands[served] committed: restart its wait and age every other candidate.
+void charge_prefill_slice(kimi::KimiEngine* eng, SchedPrefillCand* pf_cands, uint32_t n_pf, uint32_t served) {
+    sched_v7_prefill_charge(pf_cands, n_pf, served);
+    for (uint32_t k = 0u; k < n_pf; k++) eng->batch_seqs[pf_cands[k].seq_id].pf_waited = pf_cands[k].waited;
+}
+
 int32_t exec_batch_step_local(
     kimi::KimiEngine* eng,
     const uint32_t* active_seqs, uint32_t n_active,
@@ -4520,6 +4582,8 @@ int32_t exec_batch_step_local(
         eng->conc_pf_dec_budget = 0u;
         eng->conc_pf_short_rr   = 0u;
     }
+    // Every step ends a C=1 prefill run unless it is that run's next chunk (KimiEngine::C1PrefillRun).
+    const kimi::KimiEngine::C1PrefillRun c1_run = std::exchange(eng->c1_pf_run, kimi::KimiEngine::C1PrefillRun{});
     // C == 1 ultra-fast path (both replicated ctx_pools AND 2M-4M 6-way sharded KV!)
     uint32_t total_active = 0u;
     for (uint32_t s = 0u; s < SCHED_MAX_SEQS; s++) {
@@ -4531,7 +4595,8 @@ int32_t exec_batch_step_local(
         auto& m = eng->batch_seqs[sid];
         const uint32_t c1_cap = eng->sharded_kv ? eng->max_context_tokens : eng->kv_cap;
         if (!m.in_decode && m.prompt_tokens.size() <= c1_cap) {
-            return exec_batch_c1_fast_prefill(eng, sid, out_results ? &out_results[0] : nullptr);
+            m.pf_waited = 0u;  // served alone: no concurrent prefill is waiting on it
+            return exec_batch_c1_fast_prefill(eng, sid, c1_run, out_results ? &out_results[0] : nullptr);
         }
         SchedSeqInfo info{};
         if (m.in_decode && sched_v7_seq_info(eng->sched, sid, &info) == SCHED_OK &&
@@ -4552,9 +4617,11 @@ int32_t exec_batch_step_local(
         uint32_t short_seqs[KIMI_BATCH_MAX_CONCURRENCY]     = {};
         uint32_t short_orig_idx[KIMI_BATCH_MAX_CONCURRENCY] = {};
         uint32_t short_rem[KIMI_BATCH_MAX_CONCURRENCY]      = {};
+        SchedPrefillCand pf_cands[KIMI_BATCH_MAX_CONCURRENCY]   = {};
+        uint32_t pf_orig_idx[KIMI_BATCH_MAX_CONCURRENCY]        = {};
         uint32_t n_dec = 0u;
         uint32_t n_short_pf = 0u;
-        int32_t  pf_idx = -1;
+        uint32_t n_pf = 0u;
         for (uint32_t i = 0u; i < n_active; i++) {
             const uint32_t sid = active_seqs[i];
             if (sid >= SCHED_MAX_SEQS || !eng->batch_seqs[sid].active) return KIMI_BATCH_ERR_NOT_FOUND;
@@ -4570,7 +4637,9 @@ int32_t exec_batch_step_local(
                 if (m.prefill_pos < n_prompt && n_prompt <= eng->max_context_tokens) {
                     const uint32_t rem = n_prompt - m.prefill_pos;
                     if (rem >= eng->conc_pf_min_rem) {
-                        if (pf_idx < 0) pf_idx = int32_t(i);
+                        pf_cands[n_pf]    = SchedPrefillCand{sid, rem, m.pf_waited};
+                        pf_orig_idx[n_pf] = i;
+                        n_pf++;
                     } else {
                         short_seqs[n_short_pf]     = sid;
                         short_orig_idx[n_short_pf] = i;
@@ -4580,6 +4649,10 @@ int32_t exec_batch_step_local(
                 }
             }
         }
+        // The prefill slice goes to the shortest remaining prompt unless one is overdue (sched_v7/prefill_pick.h): a
+        // pure function of per-sequence state that is identical on every rank, whatever order active_seqs lists.
+        const uint32_t pf_pick = sched_v7_prefill_pick(pf_cands, n_pf, SCHED_V7_PREFILL_AGE_SLICES);
+        const int32_t  pf_idx  = (pf_pick < n_pf) ? int32_t(pf_orig_idx[pf_pick]) : -1;
         // Build burst subset: all decoding peers plus round-robin short-prompt / short-tail peers
         // (capped to <= 16 estimated rows when decoding peers are present, always including
         // at least 1 short peer in round-robin order so short prompts never starve regardless of
@@ -4645,8 +4718,10 @@ int32_t exec_batch_step_local(
             }
             return KIMI_BATCH_OK;
         } else {
-            return exec_batch_conc_pf_v7_chunk(
+            const int32_t rc = exec_batch_conc_pf_v7_chunk(
                 eng, active_seqs, n_active, uint32_t(pf_idx), n_dec, n_short_pf, out_results);
+            if (rc == KIMI_BATCH_OK) charge_prefill_slice(eng, pf_cands, n_pf, pf_pick);
+            return rc;
         }
     }
     // True heterogeneous C=1..16 continuous batching + 1M-3M 6-way sharded BF16 KV path!
@@ -4674,6 +4749,7 @@ int32_t exec_batch_release_local(kimi::KimiEngine* eng, uint32_t seq_id) {
     if (cudaStreamSynchronize(eng->stream_main) != cudaSuccess) return KIMI_BATCH_ERR_CUDA;
     SchedStatus st = sched_v7_seq_release(eng->sched, seq_id, eng->stream_main);
     if (st != SCHED_OK) return int32_t(st);
+    if (eng->c1_pf_run.sid == seq_id) eng->c1_pf_run = kimi::KimiEngine::C1PrefillRun{};
     if (eng->c1_mirror_seq_id == seq_id) {
         eng->c1_mirror_seq_id = SCHED_INVALID_SEQ;
     }

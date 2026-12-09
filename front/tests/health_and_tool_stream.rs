@@ -3,7 +3,7 @@
 
 use http::{Method, StatusCode};
 use http_body_util::BodyExt;
-use kimi_serve::ffi::{FastEngine, InitParams, KimiFastLib};
+use kimi_serve::ffi::{BatchEvent, BatchGenParams, FastEngine, InitParams, KimiFastLib};
 use kimi_serve::http::{
     AppState, ConnTimeouts, HEALTH_GENERATE_MAX_CONCURRENT, MAX_STOP_SEQUENCE_BYTES,
     MAX_STOP_SEQUENCES, dispatch, serve_connection,
@@ -13,6 +13,7 @@ use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 const OPEN: &[u8] = b"<|open|>";
@@ -162,7 +163,9 @@ fn c_array(ids: &[u32]) -> String {
 /// it includes the slot named in `<pack_path>/reject_seq`, or has more sequences than
 /// `<pack_path>/reject_batch_over`. `<pack_path>/step_ms` sets how long a step takes (default
 /// 2 ms); `step_calls` counts step calls as they start. In `stepfault` mode a step returns
-/// `KIMI_BATCH_ERR_STATE`.
+/// `KIMI_BATCH_ERR_STATE`. `<pack_path>/long_prefill_steps` (optional) sets how many steps a prompt
+/// of 1024 or more tokens spends prefilling (default 1), each returning no token, as the engine's
+/// chunked prefill does.
 const MOCK_BATCH_SRC: &str = r#"
 #define _POSIX_C_SOURCE 200809L
 #include "kimi_fast_batch.h"
@@ -310,7 +313,7 @@ int32_t kimi_fast_seq_acquire(KimiFastHandle* handle, const uint32_t* prompt, ui
     memset(s, 0, sizeof(*s));
     s->active = 1;
     s->hang = strncmp(mode, "hang", 4) == 0;
-    s->prefill_rem = 1u;
+    s->prefill_rem = n_prompt >= 1024u ? read_num(h, "long_prefill_steps", 1u) : 1u;
     if (seed == @TOOL_SEED@ull) {
         s->script = SCRIPT_TOOLS;
         s->script_len = (uint32_t)(sizeof(SCRIPT_TOOLS) / sizeof(SCRIPT_TOOLS[0]));
@@ -1394,6 +1397,98 @@ async fn health_generate_reports_busy_when_every_slot_is_taken_but_the_engine_st
     wait_for_no_live_slots(&dir).await;
     let (st, v) = get(&state, "/health_generate").await;
     assert_eq!((st, v["status"].as_str()), (StatusCode::OK, Some("ok")), "{v}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Submits a long prompt (`long_prefill_steps` applies) straight to the batch scheduler.
+fn submit_long(
+    state: &Arc<AppState>,
+    cancel: Arc<AtomicBool>,
+) -> tokio::sync::mpsc::Receiver<BatchEvent> {
+    let params = BatchGenParams {
+        prompt: vec![20; 4096],
+        max_tokens: 64,
+        stop_ids: Vec::new(),
+        seed: 0,
+        temperature: 0.0,
+        top_p: 1.0,
+        top_logprobs: None,
+    };
+    state.engine.submit_batch(params, cancel).unwrap()
+}
+
+/// Waits until the scheduler has run `n` more steps while `live` sequences were held.
+async fn wait_for_steps(dir: &Path, live: u32, n: u32) {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while stat(dir, "live") != live {
+        assert!(Instant::now() < deadline, "expected {live} live sequences");
+        tokio::time::sleep(Duration::from_millis(2)).await;
+    }
+    let start = stat(dir, "step_calls");
+    while stat(dir, "step_calls") < start + n {
+        assert!(Instant::now() < deadline, "the scheduler stopped stepping");
+        tokio::time::sleep(Duration::from_millis(2)).await;
+    }
+}
+
+/// A long prompt prefilled alone returns from the engine after every chunk with no token. Between
+/// chunks the scheduler answers a health probe, admits and completes a second request, and
+/// honours a cancellation of the prefilling request; an uncancelled one still finishes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn single_sequence_prefill_admits_probes_and_cancels_between_chunks() {
+    let (dir, state) = batched_state("prefill_between_chunks");
+    std::fs::write(dir.join("step_ms"), "10").unwrap();
+    std::fs::write(dir.join("long_prefill_steps"), "60").unwrap();
+
+    // A long prefill runs alone, one chunk per step, without producing a token.
+    let cancel_a = Arc::new(AtomicBool::new(false));
+    let mut rx_a = submit_long(&state, cancel_a.clone());
+    assert!(matches!(rx_a.recv().await, Some(BatchEvent::Admitted { .. })));
+    wait_for_steps(&dir, 1, 3).await;
+    assert!(rx_a.try_recv().is_err(), "no token before the prefill ends");
+
+    // A probe and a short request are served while it is still prefilling.
+    let t0 = Instant::now();
+    let (st, v) = get(&state, "/health_generate?timeout_ms=2000").await;
+    assert_eq!((st, v["status"].as_str()), (StatusCode::OK, Some("ok")), "{v}");
+    let chat = json!({"messages": [{"role": "user", "content": "Hi"}], "max_tokens": 8});
+    let (st, body) = post_chat(&state, &chat).await;
+    assert_eq!(st, StatusCode::OK, "{body}");
+    assert!(t0.elapsed() < Duration::from_millis(500), "served behind the prefill");
+    wait_for_steps(&dir, 1, 1).await;
+    assert!(rx_a.try_recv().is_err(), "the long request is still prefilling");
+
+    // Left alone, the long request completes normally.
+    let mut tokens = 0usize;
+    let done = tokio::time::timeout(Duration::from_secs(10), async {
+        while let Some(ev) = rx_a.recv().await {
+            match ev {
+                BatchEvent::Tokens { tokens: t, .. } => tokens += t.len(),
+                BatchEvent::Done { generated, .. } => return generated,
+                other => panic!("unexpected event {other:?}"),
+            }
+        }
+        panic!("stream closed without Done");
+    })
+    .await
+    .unwrap();
+    assert!(done > 0 && done == tokens);
+    wait_for_no_live_slots(&dir).await;
+
+    // A cancellation lands between chunks: the prefilling sequence is released at once.
+    std::fs::write(dir.join("long_prefill_steps"), "1000000").unwrap();
+    let cancel_b = Arc::new(AtomicBool::new(false));
+    let mut rx_b = submit_long(&state, cancel_b.clone());
+    assert!(matches!(rx_b.recv().await, Some(BatchEvent::Admitted { .. })));
+    wait_for_steps(&dir, 1, 3).await;
+    let t0 = Instant::now();
+    cancel_b.store(true, Ordering::Release);
+    state.engine.notify_cancel();
+    wait_for_no_live_slots(&dir).await;
+    assert!(t0.elapsed() < Duration::from_millis(500));
+    let closed = tokio::time::timeout(Duration::from_secs(2), rx_b.recv()).await.unwrap();
+    assert!(closed.is_none(), "a cancelled request gets no further events");
+    assert!(state.engine.is_healthy());
     let _ = std::fs::remove_dir_all(&dir);
 }
 
