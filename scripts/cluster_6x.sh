@@ -522,11 +522,13 @@ if [ -n "$PD" ]; then
   esac
 else
   for c in "$MODEL/rank$RANK.kimi" "$MODEL/../kimi-pack-v6/rank$RANK.kimi"; do
-    if [ -f "$c" ]; then PACK="$c"; break; fi
+    if [ -e "$c" ] || [ -L "$c" ]; then PACK="$c"; break; fi
   done
 fi
 if [ -n "$PACK" ] && [ -f "$PACK" ] && [ -r "$PACK" ]; then
   PACK="$(cd "$(dirname "$PACK")" && pwd -P)/$(basename "$PACK")"
+elif [ -n "$PACK" ] && { [ -e "$PACK" ] || [ -L "$PACK" ]; }; then
+  fail "$PACK exists but is not a readable regular file; the engine refuses to boot from it (fix or remove it, or set KIMI_FAST_PACK_DIR=off)"
 elif [ "$REQUIRE_PACK" = 1 ]; then
   fail "no pack_v6 shard rank$RANK.kimi (KIMI_FAST_PACK_DIR=${PD:-unset}; looked for ${PACK:-$MODEL/rank$RANK.kimi and $MODEL/../kimi-pack-v6/rank$RANK.kimi}); pack it (docs/running.md Section 2) or set CLUSTER_REQUIRE_PACK=0"
 else

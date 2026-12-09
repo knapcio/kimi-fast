@@ -4,6 +4,7 @@
 #include <cuda.h>
 #include <cuda_runtime.h>
 #include <algorithm>
+#include <cerrno>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -89,15 +90,21 @@ bool map_zero_page(PackV6Box* box, uint64_t va, size_t len) {
     return true;
 }
 
-bool file_exists(const std::string& p) {
+// Something exists at p (any file type, a dangling symlink included), or p cannot be checked. Such a path is
+// treated as this rank's pack: it must load, there is no fallback past it.
+bool path_present(const std::string& p) {
     struct stat st{};
-    return (::stat(p.c_str(), &st) == 0 && S_ISREG(st.st_mode));
+    if (::lstat(p.c_str(), &st) == 0) return true;
+    return errno != ENOENT && errno != ENOTDIR;
 }
 
 bool load_v6_raw(const std::string& path, uint32_t rank, uint32_t world_size, uint32_t num_layers,
                  PackV6Box*& out_box) {
     out_box = new (std::nothrow) PackV6Box();
-    if (!out_box) return false;
+    if (!out_box) {
+        std::fprintf(stderr, "[pack_v6 bridge] %s: out of host memory\n", path.c_str());
+        return false;
+    }
     kimi_v6::LoadV6Options opts{};
     opts.num_threads = 4u;
     opts.alloc_threads = 4u;
@@ -129,8 +136,9 @@ bool load_v6_raw(const std::string& path, uint32_t rank, uint32_t world_size, ui
         (need_moe && (hdr.flags & kimi_v6::PACK_V6_FLAG_HAS_MOE) == 0u) ||
         (hdr.flags & kimi_v6::PACK_V6_FLAG_COMPACT_SCALES) != 0u ||
         (hdr.flags & kimi_v6::PACK_V6_FLAG_EC_MXFP8) != 0u || !stride_ok) {
-        std::fprintf(stderr, "[pack_v6 bridge] incompatible pack_v6 flags/shape (flags=0x%x stride=%u), falling back to safetensors\n",
-                     hdr.flags, hdr.expert_stride_bytes);
+        std::fprintf(stderr, "[pack_v6 bridge] %s: incompatible pack (rank=%u/%u world=%u/%u start_layer=%u layers=%u/%u "
+                     "flags=0x%x stride=%u)\n", path.c_str(), hdr.rank, rank, hdr.world_size, world_size,
+                     hdr.start_layer, hdr.num_layers, num_layers, hdr.flags, hdr.expert_stride_bytes);
         delete out_box;
         out_box = nullptr;
         return false;
@@ -398,8 +406,10 @@ bool try_load_pack_v6_bridge(
     __nv_bfloat16** out_final_norm,
     __nv_bfloat16** out_res_norm,
     __nv_bfloat16** out_res_proj,
-    LoadedDSpark& out_dspark)
+    LoadedDSpark& out_dspark,
+    std::string* out_pack_path)
 {
+    if (out_pack_path) out_pack_path->clear();
     if (!out_handle) return false;
     *out_handle = nullptr;
 
@@ -408,17 +418,26 @@ bool try_load_pack_v6_bridge(
     std::string pack_path;
     if (const char* env_p = std::getenv("KIMI_FAST_PACK_DIR"); env_p && env_p[0] != '\0') {
         if (std::strcmp(env_p, "off") == 0 || std::strcmp(env_p, "none") == 0 || std::strcmp(env_p, "0") == 0) {
+            std::fprintf(stderr, "[pack_v6 bridge] r%u: KIMI_FAST_PACK_DIR=%s, packed loading disabled\n", rank, env_p);
             return false;
         }
         pack_path = std::string(env_p) + fname;
+        if (!path_present(pack_path)) {
+            std::fprintf(stderr, "[pack_v6 bridge] r%u: no pack at %s\n", rank, pack_path.c_str());
+            return false;
+        }
     } else {
         std::string cand1 = model_dir + fname;
         std::string cand2 = model_dir + "/../kimi-pack-v6" + fname;
-        if (file_exists(cand1))      pack_path = cand1;
-        else if (file_exists(cand2)) pack_path = cand2;
-        else return false;
+        if (path_present(cand1))      pack_path = cand1;
+        else if (path_present(cand2)) pack_path = cand2;
+        else {
+            std::fprintf(stderr, "[pack_v6 bridge] r%u: no pack at %s or %s\n", rank, cand1.c_str(), cand2.c_str());
+            return false;
+        }
     }
-    if (!file_exists(pack_path)) return false;
+    // From here on a pack file is present: every failure below is reported with this path.
+    if (out_pack_path) *out_pack_path = pack_path;
 
     PackV6Box* box = nullptr;
     if (!load_v6_raw(pack_path, rank, world_size, num_layers, box)) return false;
@@ -435,6 +454,7 @@ bool try_load_pack_v6_bridge(
     *out_res_norm   = get_bf("vocab.output_attn_res_norm");
     *out_res_proj   = get_bf("vocab.output_attn_res_proj");
     if (!*out_lm_w || !*out_lm_s || !*out_final_norm || !*out_res_norm || !*out_res_proj) {
+        std::fprintf(stderr, "[pack_v6 bridge] %s: missing vocab lm_head / norm tensors\n", pack_path.c_str());
         delete box;
         return false;
     }
@@ -458,17 +478,26 @@ bool try_load_pack_v6_bridge(
     } else if (is_valid_full_embed_desc(etd)) {
         const void* src = find_ptr(box, "vocab.embed_tokens");
         size_t eb = static_cast<size_t>(etd->byte_len);
-        if (!src || !out_embed_buf.alloc(eb)) { delete box; return false; }
+        if (!src || !out_embed_buf.alloc(eb)) {
+            std::fprintf(stderr, "[pack_v6 bridge] %s: cannot copy vocab.embed_tokens (%zu B)\n", pack_path.c_str(), eb);
+            delete box;
+            return false;
+        }
         std::memcpy(out_embed_buf.ptr, src, eb);
     } else if (etd && !pack_has_sharded_embed) {
-        std::fprintf(stderr, "[pack_v6 bridge] Invalid vocab.embed_tokens descriptor (dtype=%u layout=%u dims=[%u,%u,%u,%u] bytes=%llu)\n",
-                     etd->dtype, etd->layout, etd->dims[0], etd->dims[1], etd->dims[2], etd->dims[3],
+        std::fprintf(stderr, "[pack_v6 bridge] %s: invalid vocab.embed_tokens descriptor (dtype=%u layout=%u dims=[%u,%u,%u,%u] bytes=%llu)\n",
+                     pack_path.c_str(), etd->dtype, etd->layout, etd->dims[0], etd->dims[1], etd->dims[2], etd->dims[3],
                      (unsigned long long)etd->byte_len);
         delete box;
         return false;
     } else {
         StFile vf;
-        if (!vf.open(model_dir + "/dense/exlr8-vocab.safetensors")) { delete box; return false; }
+        if (!vf.open(model_dir + "/dense/exlr8-vocab.safetensors")) {
+            std::fprintf(stderr, "[pack_v6 bridge] %s: sharded-embed pack, cannot open %s/dense/exlr8-vocab.safetensors\n",
+                         pack_path.c_str(), model_dir.c_str());
+            delete box;
+            return false;
+        }
         auto it = vf.tensors.find("embed_tokens.bf16");
         constexpr uint64_t kExpectedEmbedBytes =
             uint64_t(KIMI_VOCAB) * uint64_t(KIMI_HIDDEN) * sizeof(uint16_t);
@@ -479,12 +508,15 @@ bool try_load_pack_v6_bridge(
             it->second.shape[1] != KIMI_HIDDEN ||
             it->second.off_end < it->second.off_begin ||
             (it->second.off_end - it->second.off_begin) != kExpectedEmbedBytes) {
-            std::fprintf(stderr, "[pack_v6 bridge] Invalid fallback embed_tokens.bf16 metadata\n");
+            std::fprintf(stderr, "[pack_v6 bridge] %s: invalid embed_tokens.bf16 metadata in exlr8-vocab.safetensors\n",
+                         pack_path.c_str());
             delete box;
             return false;
         }
         size_t eb = static_cast<size_t>(kExpectedEmbedBytes);
         if (!out_embed_buf.alloc(eb) || !vf.read_range(it->second, 0, out_embed_buf.ptr, eb)) {
+            std::fprintf(stderr, "[pack_v6 bridge] %s: cannot read embed_tokens.bf16 from exlr8-vocab.safetensors\n",
+                         pack_path.c_str());
             out_embed_buf.free();
             delete box;
             return false;
@@ -495,8 +527,7 @@ bool try_load_pack_v6_bridge(
     out_layers.clear();
     out_layers.resize(num_layers);
     auto fail_close = [&](const char* reason, uint32_t layer_idx) -> bool {
-        std::fprintf(stderr, "[pack_v6 bridge] fail-closed at L%02u (%s), falling back to safetensors\n",
-                     layer_idx, reason);
+        std::fprintf(stderr, "[pack_v6 bridge] %s: invalid at L%02u (%s)\n", pack_path.c_str(), layer_idx, reason);
         for (auto& L : out_layers) L.moe_tp6_buf.ptr = nullptr;
         out_layers.clear();
         out_embed_buf.free();
