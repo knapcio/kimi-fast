@@ -657,6 +657,18 @@ struct PrefillKdaCkpts {
     uint32_t slots[kMax] = {};
 };
 
+// Test only (`-DKIMI_PREFILL_ONE_PASS_FORCE_REDO=N`, default 0 = compiled out; needs KIMI_PREFILL_ONE_PASS=1): every
+// N-th merged C=1 prefill pass counts as row-coupled on every rank, so the engine redoes it with the chunk plan. The
+// count is of merged passes, which run in lockstep, so all ranks force the same passes. Rank 0 logs each forced redo
+// and the total at kimi_fast_free. StartupDigest config_flags bit 4 (kStartupConfigOnePassForceRedo).
+#ifndef KIMI_PREFILL_ONE_PASS_FORCE_REDO
+#define KIMI_PREFILL_ONE_PASS_FORCE_REDO 0
+#endif
+static_assert(KIMI_PREFILL_ONE_PASS_FORCE_REDO >= 0, "KIMI_PREFILL_ONE_PASS_FORCE_REDO must be 0 or a period N >= 1");
+#if KIMI_PREFILL_ONE_PASS_FORCE_REDO && !KIMI_PREFILL_ONE_PASS
+#error "KIMI_PREFILL_ONE_PASS_FORCE_REDO needs KIMI_PREFILL_ONE_PASS=1"
+#endif
+
 struct KimiEngine {
     KimiFastConfig cfg{};
     uint32_t num_layers = KIMI_NUM_LAYERS;
@@ -721,6 +733,12 @@ struct KimiEngine {
     // MLA layers of the last pass with interior KDA checkpoints that ran a row-coupled path (PrefillV7RunArgs::
     // out_row_coupled); reset by that pass.
     uint32_t pf_row_coupled = 0u;
+#if KIMI_PREFILL_ONE_PASS_FORCE_REDO
+    uint64_t pf_merged_passes = 0u;   // merged passes voted on so far (lockstep on every rank)
+    uint64_t pf_forced_redos  = 0u;   // of those, forced to count as row-coupled
+    uint32_t pf_vote_sid      = 0u;   // sequence and length of the merged pass being voted on (for the log)
+    uint32_t pf_vote_len      = 0u;
+#endif
     // Stamp of the single-sequence working state. Every function that writes it calls touch_c1_work() first: the
     // forwards (exec_prefill_local, exec_verify_local, exec_commit_local, exec_prefill_sharded_v8,
     // exec_batched_forward_v8) and the restores (sync_kda_slot_to_engine, sync_sched_pages_to_ctx_pools,

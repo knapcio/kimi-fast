@@ -1218,6 +1218,7 @@ struct EngineInit {
         if (kimi::rkv::kEnabled) local_d.config_flags |= kimi::kStartupConfigRemoteKvCache;
         if (kimi::rkv::kCheck) local_d.config_flags |= kimi::kStartupConfigRemoteKvCacheCheck;
         if (kimi::rkv::kCheckCorrupt) local_d.config_flags |= kimi::kStartupConfigRemoteKvCacheCorrupt;
+        if (KIMI_PREFILL_ONE_PASS_FORCE_REDO) local_d.config_flags |= kimi::kStartupConfigOnePassForceRedo;
         const kimi::MoeDecodeWhtTable& wht = eng->moe_dec_wht;
         const uint32_t nl = std::min<uint32_t>(eng->num_layers, KIMI_NUM_LAYERS);
         for (uint32_t l = 0u; l < nl; l++) {
@@ -3627,6 +3628,21 @@ bool c1_merged_pass_row_local(kimi::KimiEngine* eng, bool& read_ok) {
 #endif
 }
 
+#if KIMI_PREFILL_ONE_PASS_FORCE_REDO
+// Test build: every KIMI_PREFILL_ONE_PASS_FORCE_REDO-th merged pass counts as row-coupled, exactly where the traced
+// fallback flags enter the vote below.
+bool c1_force_redo(kimi::KimiEngine* eng) {
+    const uint64_t k = ++eng->pf_merged_passes;
+    if (k % uint64_t(KIMI_PREFILL_ONE_PASS_FORCE_REDO) != 0u) return false;
+    ++eng->pf_forced_redos;
+    if (eng->cfg.rank == 0u) {
+        std::fprintf(stderr, "[one-pass] forced redo #%llu seq=%u tokens=%u\n",
+                     (unsigned long long)eng->pf_forced_redos, eng->pf_vote_sid, eng->pf_vote_len);
+    }
+    return true;
+}
+#endif
+
 // One AND vote over every rank's {forward, stream and comm OK} and {pass row-local}, before anything of the merged
 // pass is published. Returns the agreed failure, or OK with `row_local_all`.
 int32_t c1_merged_pass_vote(kimi::KimiEngine* eng, KimiFastStatus frc, bool& row_local_all) {
@@ -3639,7 +3655,12 @@ int32_t c1_merged_pass_vote(kimi::KimiEngine* eng, KimiFastStatus frc, bool& row
         local = KIMI_BATCH_ERR_RDMA;
     }
     bool read_ok = true;
+#if KIMI_PREFILL_ONE_PASS_FORCE_REDO
+    const bool forced = c1_force_redo(eng);  // counted on every rank, whatever the local status
+    const bool row_local = !forced && (local == KIMI_BATCH_OK) && c1_merged_pass_row_local(eng, read_ok);
+#else
     const bool row_local = (local == KIMI_BATCH_OK) && c1_merged_pass_row_local(eng, read_ok);
+#endif
     if (!read_ok) local = KIMI_BATCH_ERR_CUDA;
     uint8_t local_b = uint8_t((local == KIMI_BATCH_OK ? 1u : 0u) | (row_local ? 2u : 0u));
     uint8_t global_b = local_b;
@@ -3652,15 +3673,17 @@ int32_t c1_merged_pass_vote(kimi::KimiEngine* eng, KimiFastStatus frc, bool& row
 }
 
 // A merged pass some rank ran with a row-coupled fallback is redone with the chunk plan from its start: the root
-// slot holds the KDA state at the start (copied before the forward), the drafter context restarts there, and the
-// pages stay reserved. The local outcome is agreed on every rank (this path only).
+// slot holds the KDA state and conv history at the start (copied before the forward) and the pages stay reserved;
+// nothing of the pass was published (that waits for the vote). The drafter keeps its context: the chunk plan's passes
+// ingest the same tap positions again, overwriting the merged pass's, and only the last row the merged pass held back
+// for the first draft step is dropped, so the chunk plan's first pass does not flush it at the wrong position. The
+// local outcome is agreed on every rank (this path only).
 int32_t c1_redo_merged_pass(kimi::KimiEngine* eng, kimi::BatchSeqMeta& m, uint32_t root_slot, C1MergedPass& held) {
+    (void)m;
     held.release();
     int32_t rc = eng->sync_kda_slot_to_engine(root_slot, eng->stream_main) ? KIMI_BATCH_OK : KIMI_BATCH_ERR_CUDA;
-    if (eng->has_dspark_ctx()) {
-        eng->reset_dspark_ctx();
-        if (eng->dspark_ctx) dspark_tree_set_kv_min_pos(eng->dspark_ctx, m.prefill_pos);
-    }
+    eng->pending_dspark_taps = 0u;
+    eng->pending_dspark_ctx_preproj = false;
     if (rc == KIMI_BATCH_OK && cudaStreamSynchronize(eng->stream_main) != cudaSuccess) rc = KIMI_BATCH_ERR_CUDA;
     if (eng->has_ctrl) rc = eng->sync_ctrl_status(rc);
     return rc;
@@ -3690,6 +3713,10 @@ int32_t c1_prefill_commit_ckpts(kimi::KimiEngine* eng, uint32_t sid, kimi::Batch
 int32_t c1_commit_merged_pass(kimi::KimiEngine* eng, kimi::BatchSeqMeta& m, KimiFastStatus frc, uint32_t len,
                               uint32_t reg_prefix, uint32_t kda_sync_slot, C1MergedPass& held, bool& redo) {
     bool row_local_all = false;
+#if KIMI_PREFILL_ONE_PASS_FORCE_REDO
+    eng->pf_vote_sid = held.sid;
+    eng->pf_vote_len = len;
+#endif
     const int32_t vrc = c1_merged_pass_vote(eng, frc, row_local_all);
     if (vrc != KIMI_BATCH_OK) return vrc;
     if (!row_local_all) {
@@ -5774,6 +5801,13 @@ void kimi_fast_free(KimiFastHandle* h) {
     if (!h) return;
     try {
         if (auto* eng = h->eng) {
+#if KIMI_PREFILL_ONE_PASS_FORCE_REDO
+            if (eng->cfg.rank == 0) {
+                std::fprintf(stderr, "[one-pass] forced redos: %llu of %llu merged passes (period %d)\n",
+                             (unsigned long long)eng->pf_forced_redos, (unsigned long long)eng->pf_merged_passes,
+                             int(KIMI_PREFILL_ONE_PASS_FORCE_REDO));
+            }
+#endif
             if (eng->cfg.rank == 0 && eng->has_ctrl) {
                 CtrlCmd bye{CTRL_SHUTDOWN, 0u, 0u, 0u};
                 kimi_comm_v5_bcast_ctrl(eng->comm, &bye, sizeof(bye));
