@@ -40,6 +40,9 @@ LDFLAGS   := -L$(CUDA_LIB) -lcuda -libverbs -lpthread -lgomp
 #        batch, one more draft call per step; default 0)
 #   make EXTRA_CXXFLAGS=-DKIMI_BATCH_SAM_DRAFT=0    (per-sequence SAM copy drafting in batched steps: 0 = DSpark rows
 #        only and one C=1 session rebuilt at every switch; default 1; spec_boost_v7/seq_sam.hpp)
+#   make EXTRA_CXXFLAGS=-DKIMI_SHORT_SUFFIX_DECODE_PASS=1 (C=1 sharded suffixes of 1..16 tokens use decode
+#        arithmetic, split at page boundaries; StartupDigest use_prefill_v7 bit 3 (a distinct NVMe fingerprint) and
+#        decision-policy bit 9; default 0; build/test_kda_ares_parity --short-suffix, build/test_v8_batch --short-suffix-mesh)
 #   make EXTRA_CXXFLAGS=-DKIMI_PREFILL_ONE_PASS=0   (one C=1 prefill pass per follow-up turn, KDA checkpoints taken
 #        inside the pass: 0 = the chunk plan for every pass; default 1; sched_v7/prefill_plan.h)
 #   make EXTRA_CXXFLAGS=-DKIMI_PREFILL_ONE_PASS_FORCE_REDO=1 (test only: every N-th merged
@@ -245,7 +248,7 @@ SUB_EXTRA = EXTRA_CXXFLAGS="$(EXTRA_CXXFLAGS)"
 
 src/engine_api.o src/engine_batch.o src/engine_decode.o src/engine_prefill.o: spec_boost_v7/copy_index.hpp spec_boost_v7/seq_irls.hpp \
 	spec_boost_v7/c1_draft_prime.hpp spec_boost_v7/session_history.hpp spec_boost_v7/seq_sam.hpp src/engine_state.h \
-	src/startup_digest.h src/remote_kv_cache.h src/uu_bitmap.h
+	src/startup_digest.h src/short_suffix.h src/remote_kv_cache.h src/uu_bitmap.h
 src/engine_api.o: src/engine_ctrl.h sched_v7/sched_internal.h sched_v7/packed_roots.h sched_v7/prefill_plan.h spec_boost_v7/spec_horizon.hpp dspark_tree/dspark_passes.h
 src/engine_batch.o: src/uu_overlap_probe.h src/uu_union.cuh
 src/kimi_prefill_v7_bridge.o: src/moe_rs_overlap.cuh sched_v7/prefill_plan.h prefill_v7/dsa_pack_shard.cuh
@@ -351,8 +354,10 @@ build/test_edv_moe: bench/test_edv_moe.cu src/kernels_moe_trellis.o src/moe_deco
 build/test_superchunk_tp6: bench/test_superchunk_tp6.cu sched_v7/sched_internal.h $(LIB_OBJS) $(ALL_LIBS) | build
 	$(NVCC) $(NVCCFLAGS) $< $(LIB_OBJS) $(ALL_LIBS) $(LDFLAGS) -o $@
 
-build/test_v8_batch: bench/test_v8_batch.cu $(LIB_OBJS) $(ALL_LIBS) | build
-	$(NVCC) $(NVCCFLAGS) bench/test_v8_batch.cu $(LIB_OBJS) $(ALL_LIBS) $(LDFLAGS) -o $@
+# KIMI_SHORT_SUFFIX_DECODE_PASS: --short-suffix-mesh checks the first draft's taps through a wrapped draft step.
+build/test_v8_batch: bench/test_v8_batch.cu bench/short_suffix_mesh.cuh $(LIB_OBJS) $(ALL_LIBS) | build
+	$(NVCC) $(NVCCFLAGS) bench/test_v8_batch.cu $(LIB_OBJS) $(ALL_LIBS) \
+		$(if $(call kimi_switch_on,KIMI_SHORT_SUFFIX_DECODE_PASS),-Xlinker --wrap=dspark_tree_draft_step_5ptrs) $(LDFLAGS) -o $@
 
 # Opt-in --turbo W4A8: quantizer/expansion/GEMV/GEMM exactness, accuracy vs BF16 and cold-L2 speed vs MXFP8.
 build/test_turbo_nvfp4: bench/test_turbo_nvfp4.cu include/kimi_turbo.cuh $(LIB_OBJS) $(ALL_LIBS) | build
@@ -431,9 +436,10 @@ build/test_wide_single_read: bench/test_wide_single_read.cu $(LIB_OBJS) $(ALL_LI
 build/test_gumbel_golden: bench/test_gumbel_golden.cu src/kernels_extra_dspark.o src/kernels_attnres_router.o | build
 	$(NVCC) $(NVCCFLAGS) bench/test_gumbel_golden.cu src/kernels_extra_dspark.o src/kernels_attnres_router.o $(LDFLAGS) -o $@
 
-build/test_kda_ares_parity: bench/test_kda_ares_parity.cu src/kernels_kda_mla.o src/kernels_attnres_router.o include/kimi_kda_tree.cuh include/kimi_kda_tree_dfs.cuh $(FLAGS_STAMP) | build
-	$(NVCC) $(NVCCFLAGS) bench/test_kda_ares_parity.cu src/kernels_kda_mla.o src/kernels_attnres_router.o $(LDFLAGS) -o $@
-
+# KIMI_SHORT_SUFFIX_DECODE_PASS: --short-suffix also runs the prefill KDA (prefill_v7 archive) against decode.
+SHORT_SUFFIX_PARITY_LIBS := $(if $(call kimi_switch_on,KIMI_SHORT_SUFFIX_DECODE_PASS),$(PREFILL_V7_LIB))
+build/test_kda_ares_parity: bench/test_kda_ares_parity.cu src/kernels_kda_mla.o src/kernels_attnres_router.o include/kimi_kda_tree.cuh include/kimi_kda_tree_dfs.cuh src/short_suffix.h $(SHORT_SUFFIX_PARITY_LIBS) $(FLAGS_STAMP) | build
+	$(NVCC) $(NVCCFLAGS) bench/test_kda_ares_parity.cu src/kernels_kda_mla.o src/kernels_attnres_router.o $(SHORT_SUFFIX_PARITY_LIBS) $(LDFLAGS) -o $@
 # Committed-key union, bitmap form against the default form: byte equality on randomized / degenerate / batched
 # unions and graph timing of both forms (one GPU, no model files; --no-timing skips the timing).
 build/test_uu_union: bench/test_uu_union.cu src/uu_union.cuh src/uu_bitmap.h sched_v7/sched_page.h $(FLAGS_STAMP) | build

@@ -71,7 +71,7 @@ HOST_CXXFLAGS := -O2 -std=c++17 -I. -Wall -Wextra -Werror
 test_prefill_pick_host: test_prefill_pick_host.cpp prefill_pick.h $(FLAGS_STAMP)
 	$(HOST_CXX) $(HOST_CXXFLAGS) $(EXTRA_CXXFLAGS) $< -o $@
 
-test_prefill_plan_host: test_prefill_plan_host.cpp prefill_plan.h ../comm_v5/prefill_reservation.h ../src/packed_prefill.h $(FLAGS_STAMP)
+test_prefill_plan_host: test_prefill_plan_host.cpp prefill_plan.h ../comm_v5/prefill_reservation.h ../src/packed_prefill.h ../src/short_suffix.h ../include/kimi_fast.h $(FLAGS_STAMP)
 	$(HOST_CXX) $(HOST_CXXFLAGS) $(EXTRA_CXXFLAGS) $< -o $@
 
 # Scheduler test of the one-pass prefill plan on the metadata-only scheduler: needs the CUDA toolkit (headers,

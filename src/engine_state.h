@@ -10,6 +10,7 @@
 #include "turbo_boot.h"
 #include "z2b_boot.h"
 #include "startup_digest.h"
+#include "short_suffix.h"
 #include "remote_kv_cache.h"
 #include "uu_bitmap.h"
 #include "kimi_turbo.cuh"
@@ -1536,6 +1537,13 @@ struct KimiEngine {
     KimiFastStatus run_dynamic_ctx_v6_sharded_pass(uint32_t sid, const KimiStepState& eff_state, bool with_head);
     int32_t exec_batched_forward_v8(const uint32_t* active_seqs, uint32_t n_active,
                                     KimiBatchSeqResult* out_results);
+#if KIMI_SHORT_SUFFIX_DECODE_PASS
+    // Rank-local entry points for lockstep mesh tests that inspect each rank's device state between steps.
+    int32_t acquire_local(const uint32_t* tokens, uint32_t n, float temp, uint32_t max_tokens,
+                          uint32_t& sid, uint32_t& hit);
+    int32_t step_local(uint32_t sid, KimiBatchSeqResult& result);
+    int32_t release_local(uint32_t sid);
+#endif
 };
 
 }  // namespace kimi

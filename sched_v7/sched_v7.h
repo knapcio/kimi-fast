@@ -56,7 +56,28 @@ extern "C" {
 #ifndef KIMI_WIDE_COPY_GATE
 #define KIMI_WIDE_COPY_GATE 1
 #endif
-#define SCHED_V7_DECISION_POLICY_VERSION ((KIMI_WIDE_COPY_GATE) ? 8u : 9u)
+// Build switches that change prefill scheduling decisions add one bit each above bit 8, so every combination has its
+// own version and the all-off build keeps 8 / 9: bit 9 KIMI_SHORT_SUFFIX_DECODE_PASS (1..16-token C=1 sharded tails
+// run as decode passes), bit 10 KIMI_PREFILL_SUPERCHUNK (complete 4K chunks merged into 8K..16K passes), bit 11
+// KIMI_PACKED_PREFILL (two concurrent short tails admitted into one packed pass).
+#if KIMI_SHORT_SUFFIX_DECODE_PASS
+#define SCHED_V7_POLICY_SHORT_SUFFIX (1u << 9)
+#else
+#define SCHED_V7_POLICY_SHORT_SUFFIX 0u
+#endif
+#if KIMI_PREFILL_SUPERCHUNK
+#define SCHED_V7_POLICY_SUPERCHUNK (1u << 10)
+#else
+#define SCHED_V7_POLICY_SUPERCHUNK 0u
+#endif
+#if KIMI_PACKED_PREFILL
+#define SCHED_V7_POLICY_PACKED_PREFILL (1u << 11)
+#else
+#define SCHED_V7_POLICY_PACKED_PREFILL 0u
+#endif
+#define SCHED_V7_DECISION_POLICY_VERSION                                                                               \
+    (((KIMI_WIDE_COPY_GATE) ? 8u : 9u) | SCHED_V7_POLICY_SHORT_SUFFIX | SCHED_V7_POLICY_SUPERCHUNK |                  \
+     SCHED_V7_POLICY_PACKED_PREFILL)
 //
 // One prefill pass per follow-up turn (compile time, `-DKIMI_PREFILL_ONE_PASS=0|1`, default 1; prefill_plan.h).
 // 1: once the rest of a sharded-path prompt fits in one chunk it runs as one forward pass, with the KDA checkpoints of

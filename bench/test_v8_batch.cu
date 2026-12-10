@@ -20,12 +20,15 @@
 
 #include <algorithm>
 #include <cmath>
+#include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <sys/wait.h>
 #include <unistd.h>
 #include <vector>
+
+#include "short_suffix_mesh.cuh"
 
 static const char* get_model_dir() {
     const char* d = std::getenv("KIMI_FAST_MODEL");
@@ -1090,7 +1093,105 @@ static int test_wide_verify() {
     return 0;
 }
 
+// Run the normal batch ABI against the same page-aligned prefix repeatedly. Acquisition, release,
+// prefix seeding and the continuation token are outside the timed interval.
+static bool suffix_mesh_trial(KimiFastHandle* h, const std::vector<uint32_t>& prompt, uint32_t prefix,
+                              float temp, bool check_logprobs, double& us, uint32_t (&tokens)[2]) {
+    uint32_t sid, hit;
+    if (kimi_fast_seq_acquire(h, prompt.data(), uint32_t(prompt.size()), 42, temp, 1.0f, 8, &sid, &hit) != 0)
+        return false;
+    bool ok = hit == prefix;
+    if (!ok) std::fprintf(stderr, "expected prefix %u, matched %u\n", prefix, hit);
+    if (ok && check_logprobs) ok = kimi_fast_seq_set_logprobs(h, sid, 3u) == 0;
+    for (unsigned i = 0; ok && i < 2; ++i) {
+        KimiBatchSeqResult r{};
+        const auto start = std::chrono::steady_clock::now();
+        ok = kimi_fast_batch_step(h, &sid, 1u, &r) == 0 && r.status == 0 && r.num_tokens >= 1u;
+        if (i == 0u) us = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - start).count();
+        ok = ok && (i ? r.drafted_tokens > 0u : r.num_tokens == 1u) &&
+             r.kv_pos == prompt.size() + (i ? r.num_tokens : 0u) && r.tokens[0] < KIMI_VOCAB;
+#if KIMI_SHORT_SUFFIX_DECODE_PASS
+        if (ok && i == 0u && prompt.size() - prefix <= KIMI_MAX_DECODE_M) {
+            const auto& s = h->eng->last_host_state;
+            ok = s.kv_len == prefix && s.active_rows == prompt.size() - prefix && s.accepted_count == s.active_rows;
+            for (uint32_t j = 0u; ok && j < s.active_rows; ++j) {
+                ok = s.tokens[j] == prompt[prefix + j] && s.positions[j] == prefix + j && s.accepted_path[j] == j;
+            }
+        }
+#endif
+        tokens[i] = r.tokens[0];
+        if (ok && check_logprobs) {
+            KimiTokenLogprob lp[KIMI_MAX_DECODE_M]{};
+            uint32_t count = 0u;
+            ok = kimi_fast_seq_step_logprobs(h, sid, lp, KIMI_MAX_DECODE_M, &count) == 0 && count == r.num_tokens &&
+                 lp[0].token_id == tokens[i] && lp[0].top_k == 3u && std::isfinite(lp[0].logprob);
+        }
+    }
+    return kimi_fast_seq_release(h, sid) == 0 && ok;
+}
+
+static bool suffix_mesh_shapes(KimiFastHandle* h, uint32_t prefix) {
+    std::vector<uint32_t> prompt(prefix + 1u);
+    for (uint32_t i = 0; i < prefix; ++i) prompt[i] = 1000u + ((i * 73u + 17u) % 40000u);
+    uint32_t sid, hit;
+    if (kimi_fast_seq_acquire(h, prompt.data(), uint32_t(prompt.size()), 42, 0, 1, 1, &sid, &hit) != 0) return false;
+    KimiBatchSeqResult seed{};
+    do {
+        if (kimi_fast_batch_step(h, &sid, 1u, &seed) != 0 || seed.status != 0) return false;
+    } while (seed.num_tokens == 0u);
+    if (kimi_fast_seq_release(h, sid) != 0) return false;
+    for (uint32_t m : {1u, 4u, 8u, 16u, 17u}) {
+        prompt.resize(prefix);
+        for (uint32_t i = 0; i < m; ++i) prompt.push_back(900u + 13u * i);
+        double samples[15], us;
+        uint32_t expected[2]{}, got[2]{};
+        // Check the final logit row for coupled sampling as well as greedy emission.
+        if (!suffix_mesh_trial(h, prompt, prefix, 0.8f, true, us, expected) ||
+            !suffix_mesh_trial(h, prompt, prefix, 0.8f, true, us, got) ||
+            std::memcmp(expected, got, sizeof(got)) != 0) return false;
+        for (int i = -3; i < 15; ++i) {
+            if (!suffix_mesh_trial(h, prompt, prefix, 0.0f, false, us, got)) return false;
+            if (i == -3) std::copy_n(got, 2, expected);
+            if (std::memcmp(expected, got, sizeof(got)) != 0) return false;
+            if (i >= 0) samples[i] = us;
+        }
+        std::sort(samples, samples + 15);
+        std::printf("[suffix-mesh] switch=%d prefix=%u M=%u median_us=%.1f first=%u next=%u PASS\n",
+                    KIMI_SHORT_SUFFIX_DECODE_PASS, prefix, m, samples[7], got[0], got[1]);
+    }
+    return true;
+}
+
+static int test_short_suffix_mesh(uint32_t rank, const char* peers, const char* verbs) {
+    setenv("KIMI_FAST_SAM_BYPASS", "0", 1);
+    KimiFastConfig cfg{};
+    cfg.pack_path = get_model_dir();
+    cfg.world_size = 6u;
+    cfg.rank = rank;
+    cfg.peers = peers;
+    cfg.rdma_devs = verbs;
+    cfg.max_context = 131072u + 512u;
+    cfg.enable_dspark = 1u;
+    KimiFastHandle* h = nullptr;
+    if (kimi_fast_init(&cfg, &h) != KIMI_FAST_OK) return 1;
+    bool ok = h->eng->sharded_kv && h->eng->use_prefill_v7 && h->eng->graphs_captured &&
+              h->eng->has_dspark_loaded() && h->eng->has_dspark_ctx();
+#if KIMI_SHORT_SUFFIX_DECODE_PASS
+    ok = mesh_agree(*h->eng, ok, "loaded drafter and sharded target") &&
+         check_suffix_mesh(*h->eng, 32768u) && check_suffix_mesh(*h->eng, 131072u);
+#endif
+    if (rank) {
+        ok = (kimi_fast_run_follower(h) == KIMI_FAST_OK) && ok;
+    } else if (ok) {
+        ok = suffix_mesh_shapes(h, 32768u) && suffix_mesh_shapes(h, 131072u);
+    }
+    kimi_fast_free(h);
+    return ok ? 0 : 1;
+}
+
 int main(int argc, char** argv) {
+    if (argc == 5 && std::strcmp(argv[1], "--short-suffix-mesh") == 0)
+        return test_short_suffix_mesh(uint32_t(std::strtoul(argv[2], nullptr, 10)), argv[3], argv[4]);
     if (argc == 2 && std::strcmp(argv[1], "--wide") == 0) return test_wide_verify();
     setvbuf(stdout, nullptr, _IONBF, 0);
     printf("=== libkimi_fast.so v8 Continuous Batching + Prefix Cache + 1M-3M Sharded KV Gate ===\n");

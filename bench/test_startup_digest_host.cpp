@@ -139,7 +139,7 @@ constexpr uint32_t kDefaultFingerprintCrc = 0x06a76a15u;  // crc32c(fingerprint 
 
 uint32_t fingerprint_crc(const StartupDigest& d) {
     const StartupDigest fp = kimi::startup_digest_fingerprint_input(d, default_cache_key());
-    return nvme_cache_crc32c(&fp, kimi::kStartupDigestFingerprintBytes, 0x517CC1B7u);
+    return nvme_cache_crc32c(&fp, kimi::startup_digest_fingerprint_bytes(d), 0x517CC1B7u);
 }
 
 bool same_fingerprint_input(const StartupDigest& a, const StartupDigest& b) {
@@ -382,6 +382,29 @@ std::string capture_diff(const StartupDigest& a, const StartupDigest& b, uint32_
     return out;
 }
 
+void test_short_suffix_fingerprint() {
+    const auto off = default_build_digest();
+    auto on = off;
+    on.use_prefill_v7 |= kimi::kStartupPrefillShortSuffixDecode;
+    uint32_t n = 0u;
+    const auto diff = capture_diff(on, off, n);
+    CHECK(n == 1u && diff.find("  use_prefill_v7:") != std::string::npos, "short suffix agreement: %s", diff.c_str());
+    CHECK(!same_fingerprint_input(on, off) && fingerprint_crc(on) != fingerprint_crc(off),
+          "short suffix shares the prefill cache namespace");
+    auto merge = on;
+    merge.use_prefill_v7 ^= 1u << 1;
+    merge.config_flags |= kimi::kStartupConfigOnePassForceRedo | (3u << kimi::kStartupConfigOnePassForceRedoShift);
+    CHECK(fingerprint_crc(merge) == fingerprint_crc(on), "merge admission or redo changes the tail fingerprint");
+    for (unsigned l : {0u, 32u, 92u}) {
+        auto changed = on;
+        changed.moe_wht_in_layers[l / 32] ^= 1u << (l % 32);
+        CHECK(fingerprint_crc(changed) != fingerprint_crc(on), "FC1 mask layer %u missing", l);
+        changed = on;
+        changed.moe_wht_out_layers[l / 32] ^= 1u << (l % 32);
+        CHECK(fingerprint_crc(changed) != fingerprint_crc(on), "Down mask layer %u missing", l);
+    }
+}
+
 // Two builds that differ only in one setting refuse to start together, the report names exactly the differing
 // fields, and the NVMe fingerprint is the same (both settings are decode-only).
 void expect_startup_only_diff(const char* what, const StartupDigest& other, const char* const* fields, uint32_t n_fields) {
@@ -487,6 +510,7 @@ int main() {
     test_horizon_collision();
     test_dspark_prior();
     test_fingerprint_pinned();
+    test_short_suffix_fingerprint();
     test_fingerprint_invariance();
     test_cache_pool_tokens_transport_only();
     test_default_vs_variant_builds();

@@ -2,6 +2,11 @@
 // Target: Kimi-K3.1-Pro (2.8T, exlr8-k1p5) + DSpark on 6x NVIDIA DGX Spark (GB10 sm_121a)
 #pragma once
 
+// Route a short C=1 sharded prompt tail through the target's linear decode tree.
+#ifndef KIMI_SHORT_SUFFIX_DECODE_PASS
+#define KIMI_SHORT_SUFFIX_DECODE_PASS 0
+#endif
+
 #include <stddef.h>
 #include <stdint.h>
 
