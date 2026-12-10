@@ -97,6 +97,10 @@ LDFLAGS   := -L$(CUDA_LIB) -lcuda -libverbs -lpthread -lgomp
 #   make EXTRA_CXXFLAGS=-DKIMI_TURBO_PREFILL_FP8=1  (--turbo only, lossy: prefill routed-MoE FC1 on E4M3 tensor cores,
 #        MXFP8 activations x E4M3 weights; default 0 = not compiled, every mode exact as before; StartupDigest
 #        config_flags bits 8..10, use_prefill_v7 bits 22..23 in the NVMe fingerprint)
+#   make EXTRA_CXXFLAGS=-DKIMI_TURBO_FC1_BTAB=1     (--turbo only, lossy: decode MoE FC1 pre-packs WHT128 FP16 B-table
+#        once per layer and scales each kb tile's FP32 accumulator by m_gate / m_up, with cp.async weight overlap;
+#        default 0 = not compiled; StartupDigest config_flags bit 14, sched_ready bit 31 in the NVMe fingerprint;
+#        src/moe_fc1_btab.cuh, src/kernels_moe_trellis.cu, build/test_fc1_btab_ab)
 # Stack s151 (single quotes: make, not the shell, expands the variables):
 #   make 'EXTRA_CXXFLAGS=$(STACK151_LOSSLESS_FLAGS)' build/libkimi_fast.so
 #   make 'EXTRA_CXXFLAGS=$(STACK151_SIEVED_FLAGS)' build/libkimi_fast.so
@@ -253,7 +257,7 @@ src/kimi_loader.o: kernels_v5/kda_mla_v5.cuh
 
 Z2B_HDRS := include/kimi_z2b_mxfp8.h include/kimi_z2b_mxfp8_cuda.h include/kimi_z2b_hooks.cuh include/kimi_l1_gemm_fused.cuh src/gb10_carveout.h src/z2b_boot.h src/dense_slab_plan.h
 
-src/%.o: src/%.cu sched_v7/sched_page.h src/engine_state.h src/turbo_boot.h include/kimi_turbo.cuh include/kimi_turbo_w6a8.cuh $(Z2B_HDRS) src/kimi_prefill_v7_bridge.h include/kimi_fast.h include/kimi_fast_batch.h include/kimi_ptx.cuh include/kimi_kernels.cuh include/kimi_moe_layout.cuh include/kimi_moe_compact_scales.h include/kimi_moe_decode_wht.h include/kimi_loader.h include/kimi_comm_v5_ext.h include/kimi_pack_bridge.h kernels_v5/kda_mla_v5.cuh kernels_v5/moe_prefill_full.cuh ctx_v6/kimi_ctx_v6.h dspark_tree/kimi_dspark_tree.h spec_boost_v7/kimi_spec_boost_v7.h comm_v5/kimi_comm_v5.h comm_v5/comm_ptx_v5.cuh comm_v5/comm_decode_v5.cuh comm_v5/comm_prefill_v5.cuh sched_v7/sched_v7.h nvme_cache_v8/kimi_nvme_cache.h dspark_tree/dspark_step_variants.h $(wildcard prefill_v7/*.cuh) $(FLAGS_STAMP)
+src/%.o: src/%.cu sched_v7/sched_page.h src/engine_state.h src/moe_fc1_btab.cuh src/turbo_boot.h include/kimi_turbo.cuh include/kimi_turbo_w6a8.cuh $(Z2B_HDRS) src/kimi_prefill_v7_bridge.h include/kimi_fast.h include/kimi_fast_batch.h include/kimi_ptx.cuh include/kimi_kernels.cuh include/kimi_moe_layout.cuh include/kimi_moe_compact_scales.h include/kimi_moe_decode_wht.h include/kimi_loader.h include/kimi_comm_v5_ext.h include/kimi_pack_bridge.h kernels_v5/kda_mla_v5.cuh kernels_v5/moe_prefill_full.cuh ctx_v6/kimi_ctx_v6.h dspark_tree/kimi_dspark_tree.h spec_boost_v7/kimi_spec_boost_v7.h comm_v5/kimi_comm_v5.h comm_v5/comm_ptx_v5.cuh comm_v5/comm_decode_v5.cuh comm_v5/comm_prefill_v5.cuh sched_v7/sched_v7.h nvme_cache_v8/kimi_nvme_cache.h dspark_tree/dspark_step_variants.h $(wildcard prefill_v7/*.cuh) $(FLAGS_STAMP)
 	$(NVCC) $(NVCCFLAGS) -c $< -o $@
 
 src/%.o: src/%.cpp src/gb10_carveout.h include/kimi_fast.h include/kimi_loader.h include/kimi_pack_bridge.h include/kimi_z2b_mxfp8.h include/kimi_moe_compact_scales.h pack_v6/kimi_pack_v6.h $(FLAGS_STAMP)
@@ -283,6 +287,9 @@ build/test_compact_expert_scales: bench/test_compact_expert_scales.cu $(LIB_OBJS
 
 build/test_decode_moe_wht: bench/test_decode_moe_wht.cu src/kernels_moe_trellis.o src/moe_decode_wht.o $(PREFILL_V7_LIB) $(COMM_LIB) | build
 	$(NVCC) $(NVCCFLAGS) bench/test_decode_moe_wht.cu src/kernels_moe_trellis.o src/moe_decode_wht.o $(PREFILL_V7_LIB) $(COMM_LIB) $(LDFLAGS) -o $@
+
+build/test_fc1_btab_ab: bench/test_fc1_btab_ab.cu src/kernels_moe_trellis.cu src/moe_fc1_btab.cuh src/moe_decode_wht.o $(PREFILL_V7_LIB) | build
+	$(NVCC) $(NVCCFLAGS) -Isrc bench/test_fc1_btab_ab.cu src/moe_decode_wht.o $(PREFILL_V7_LIB) $(LDFLAGS) -o $@
 
 # Opt-in --turbo Foveated-EDV MoE filter: host-reference exactness (renorm on / off), row 0 0-ULP, disarm parity; with
 # a pack argument (build/test_edv_moe rankR.kimi) also draft-row quality and cold-L2 MoE latency for U_keep 24..36,

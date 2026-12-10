@@ -1180,6 +1180,7 @@ struct EngineInit {
                                   // window attention, W6 w_fc (no KV / output change)
                                   ((KIMI_DSPARK_GQA_TILED == 2) ? (1u << 28) : 0u) |
                                   (KIMI_DSPARK_FC_W6A8 ? (1u << 29) : 0u) |
+                                  (eng->turbo_fc1_btab() ? kimi::kStartupSchedTurboFc1Btab : 0u) |
                                   pf_wire_cut_bits;
             local_d.max_concurrency       = eng->max_concurrency;
             constexpr uint32_t tmp_mla_code = (262144u - 81920u) >> 8u;
@@ -1278,6 +1279,9 @@ struct EngineInit {
         const uint32_t pf_fp8_built = kimi_v7::moe_prefill_v7_turbo_fp8_variant();
         local_d.config_flags |= (pf_fp8_built << kimi::kStartupConfigTurboPrefillFp8Shift) &
                                 kimi::kStartupConfigTurboPrefillFp8Mask;
+#endif
+#if KIMI_TURBO_FC1_BTAB
+        local_d.config_flags |= kimi::kStartupConfigTurboFc1Btab;
 #endif
         const kimi::MoeDecodeWhtTable& wht = eng->moe_dec_wht;
         const uint32_t nl = std::min<uint32_t>(eng->num_layers, KIMI_NUM_LAYERS);

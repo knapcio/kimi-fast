@@ -6,6 +6,7 @@
 //   4. Fast trellis_k2 (K2=4, BOOK_PMUL1X_F16) Shared MLP (FFN_TP6 = 1024, >= 220 GB/s!)
 //   5. Prefill TP6 k1p5 MoE (bm = 64 WITH PF_WT_DB = true!)
 #include "kimi_kernels.cuh"
+#include "moe_fc1_btab.cuh"
 #include "kimi_ptx.cuh"
 #include <cstdlib>
 
@@ -121,6 +122,48 @@ __device__ __forceinline__ void moe_dec_prewht_warp(
     wht128(v, INV_SQRT128);
     *reinterpret_cast<float4*>(x_wht + uint64_t(tok) * KIMI_ROUTED_HIDDEN + col) = make_float4(v[0], v[1], v[2], v[3]);
 }
+
+#if KIMI_TURBO_FC1_BTAB || defined(KIMI_FC1_BTAB_AB_TEST)
+__device__ __forceinline__ void moe_dec_wht_values(uint2 xv, const uint32_t* signs, uint32_t kb, float v[4])
+{
+    const __nv_bfloat162* x2 = reinterpret_cast<const __nv_bfloat162*>(&xv);
+    v[0] = __bfloat162float(x2[0].x); v[1] = __bfloat162float(x2[0].y);
+    v[2] = __bfloat162float(x2[1].x); v[3] = __bfloat162float(x2[1].y);
+    apply_sign_mask128(v, signs, kb);
+    wht128(v, INV_SQRT128);
+}
+
+// Pre-packs one (tok, kb) block of WHT128(x * signs.in) / sqrt(128) as m16n8k16 FP16 B-fragments into the first half
+// of wht->x_wht (28,672 u32s) and writes a per-block range flag into the second half. Any block with overflow, NaN/Inf,
+// or non-zero subnormal (< 2^-14) stores the original BF16 x_latent and marks fp32=1 so FC1 replays FP32 scaling.
+__device__ __forceinline__ void moe_dec_pack_warp(
+    const __nv_bfloat16* __restrict__ x, const uint32_t* __restrict__ signs,
+    float* __restrict__ scratch, uint32_t wid, uint32_t rows)
+{
+    if (wid >= rows * 28u) return;
+    const uint32_t lane = threadIdx.x & 31u;
+    const uint2 xv = __ldg(reinterpret_cast<const uint2*>(x + uint64_t(wid) * 128u) + lane);
+    float v[4];
+    moe_dec_wht_values(xv, signs, wid % 28u, v);
+    bool unsafe = false;
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        const float a = fabsf(v[i]);
+        unsafe |= !(a <= 65504.0f) || (a != 0.0f && a < 0x1p-14f);
+    }
+    const uint32_t fp32 = __any_sync(0xFFFFFFFFu, unsafe) ? 1u : 0u;
+    uint32_t* words = reinterpret_cast<uint32_t*>(scratch);
+    if (lane == 0u) words[KIMI_MAX_DECODE_M * KIMI_ROUTED_HIDDEN / 2u + wid] = fp32;
+    uint32_t* dst = words + uint64_t(wid) * 64u;
+    if (fp32 != 0u) {
+        reinterpret_cast<uint2*>(dst)[lane] = xv;
+    } else {
+        const uint32_t off = (lane >> 2u) * 8u + (lane & 1u) * 4u + ((lane & 3u) >> 1u);
+        dst[off]      = f32x2_to_f16x2(v[0], v[1]);
+        dst[off + 2u] = f32x2_to_f16x2(v[2], v[3]);
+    }
+}
+#endif
 
 // ============================================================================
 // 1a. Opt-in --turbo Foveated-EDV expert filter (C=1 speculative verify only; called by the EDV instantiation
@@ -256,7 +299,11 @@ __device__ __forceinline__ void moe_edv_filter(
     }
 }
 
+#if KIMI_TURBO_FC1_BTAB || defined(KIMI_FC1_BTAB_AB_TEST)
+template <bool SortExperts, bool Edv, bool Pack = false>
+#else
 template <bool SortExperts, bool Edv>
+#endif
 __global__ __launch_bounds__(256, 2)
 void kimi_moe_group_dispatch_kernel(
     const uint32_t* __restrict__ topk_ids,
@@ -276,6 +323,11 @@ void kimi_moe_group_dispatch_kernel(
     if (M > KIMI_MAX_DECODE_M) M = KIMI_MAX_DECODE_M;
     pdl_wait();
     if (blockIdx.x != 0u) {
+#if KIMI_TURBO_FC1_BTAB || defined(KIMI_FC1_BTAB_AB_TEST)
+        if constexpr (Pack) {
+            moe_dec_pack_warp(x_latent, sign_in_mask, x_wht, (blockIdx.x - 1u) * 8u + (tid >> 5u), M);
+        } else
+#endif
         moe_dec_prewht_warp(x_latent, sign_in_mask, x_wht, (blockIdx.x - 1u) * 8u + (tid >> 5u), M);
         pdl_launch_dependents();
         return;
@@ -425,6 +477,36 @@ void launch_moe_group_dispatch(
                      pre ? wht->x_wht : static_cast<float*>(nullptr),
                      static_cast<const float*>(nullptr), 0u);
 }
+
+#if KIMI_TURBO_FC1_BTAB || defined(KIMI_FC1_BTAB_AB_TEST)
+void launch_moe_group_dispatch(
+    const uint32_t* topk_ids, const float* topk_gates,
+    ActiveExpertGroup* groups, uint32_t* d_num_groups,
+    const KimiStepState* d_state, uint32_t explicit_m, cudaStream_t stream,
+    MoeFc1Mode mode, const __nv_bfloat16* x_latent,
+    const float* edv_path_prob, uint32_t edv_max_u, bool edv_renorm)
+{
+    const MoeDecodeWht* wht = mode.wht;
+    if (!mode.packed_fc1 || !moe_dec_prewht_on(wht) || x_latent == nullptr) {
+        launch_moe_group_dispatch(topk_ids, topk_gates, groups, d_num_groups, d_state, explicit_m, stream,
+                                  wht, x_latent, edv_path_prob, edv_max_u, edv_renorm);
+        return;
+    }
+    const uint32_t rows = (explicit_m > 0u && explicit_m < KIMI_MAX_DECODE_M) ? explicit_m : KIMI_MAX_DECODE_M;
+    const uint32_t grid = 1u + (rows * 28u + 7u) / 8u;
+    const bool edv = edv_path_prob != nullptr && edv_max_u > 0u && d_state != nullptr && rows >= 2u;
+    const uint32_t ctrl = edv
+        ? ((edv_max_u < MOE_EDV_CTRL_KEEP_GATES ? edv_max_u : MOE_EDV_CTRL_KEEP_GATES - 1u) |
+           (edv_renorm ? 0u : MOE_EDV_CTRL_KEEP_GATES))
+        : 0u;
+    (void)launch_pdl(dim3(grid), dim3(256u), 0u, stream,
+                     edv ? kimi_moe_group_dispatch_kernel<true, true, true>
+                         : kimi_moe_group_dispatch_kernel<true, false, true>,
+                     topk_ids, topk_gates, groups, d_num_groups, d_state, explicit_m, x_latent,
+                     wht->sign_in_mask, wht->x_wht,
+                     edv ? edv_path_prob : static_cast<const float*>(nullptr), ctrl);
+}
+#endif
 
 #if KIMI_TURBO_BATCH_EDV
 // ============================================================================
@@ -1108,6 +1190,294 @@ void kimi_moe_tp6_k1p5_fc1_2c_kernel(
         if (task + gridDim.x < total_tasks) __syncthreads();
     }
 }
+
+#if KIMI_TURBO_FC1_BTAB || defined(KIMI_FC1_BTAB_AB_TEST)
+// ============================================================================
+// 2c. --turbo Algebraic FP16 B-Table 2-Chunk Persistent FC1 (KIMI_TURBO_FC1_BTAB)
+//     Reads pre-packed FP16 B-table once per (row, kb) into double-buffered sm.b[2][512],
+//     overlaps per-warp cp.async weight loads with MMA across c=0/1 and kb=0..27 (28 CTA
+//     barriers/task), and scales each kb tile's FP32 accumulator by m_gate / m_up once per tile.
+//     Out-of-range / subnormal blocks replay exact FP32 WHT + expert scaling (Mixed=true).
+// ============================================================================
+__device__ __forceinline__ void fc1_btab_epilogue(
+    uint32_t c, const float ag[4], const float au[4], uint32_t nr, uint32_t j, uint32_t lane,
+    const __half* gate_sv, const __half* up_sv, const __half* down_su, float sm_g[8][132],
+    float sm_u[8][132], uint32_t* sm_btab, uint32_t* down_btab, uint32_t slot)
+{
+    const uint32_t col_o = (j << 4u) + (lane >> 2u);
+    const uint32_t r2    = (lane & 3u) << 1u;
+    if (r2 < nr) {
+        sm_g[r2][col_o]      = ag[0] * MUL1_SCALE;
+        sm_g[r2][col_o + 8u] = ag[2] * MUL1_SCALE;
+        sm_u[r2][col_o]      = au[0] * MUL1_SCALE;
+        sm_u[r2][col_o + 8u] = au[2] * MUL1_SCALE;
+    }
+    if (r2 + 1u < nr) {
+        sm_g[r2 + 1u][col_o]      = ag[1] * MUL1_SCALE;
+        sm_g[r2 + 1u][col_o + 8u] = ag[3] * MUL1_SCALE;
+        sm_u[r2 + 1u][col_o]      = au[1] * MUL1_SCALE;
+        sm_u[r2 + 1u][col_o + 8u] = au[3] * MUL1_SCALE;
+    }
+    __syncthreads();
+    if (j < nr) {
+        const uint32_t base = (c << 7u) + (lane << 2u);
+        const float4 gf = *reinterpret_cast<const float4*>(&sm_g[j][lane << 2u]);
+        const float4 uf = *reinterpret_cast<const float4*>(&sm_u[j][lane << 2u]);
+        float gv[4] = {gf.x, gf.y, gf.z, gf.w};
+        float uv[4] = {uf.x, uf.y, uf.z, uf.w};
+        wht128(gv, INV_SQRT128);
+        wht128(uv, INV_SQRT128);
+        const uint2 gsv2 = __ldg(reinterpret_cast<const uint2*>(gate_sv + base));
+        const uint2 usv2 = __ldg(reinterpret_cast<const uint2*>(up_sv   + base));
+        const uint2 dsu2 = __ldg(reinterpret_cast<const uint2*>(down_su + base));
+        const __half2* gsv = reinterpret_cast<const __half2*>(&gsv2);
+        const __half2* usv = reinterpret_cast<const __half2*>(&usv2);
+        const __half2* dsu = reinterpret_cast<const __half2*>(&dsu2);
+        float a[4];
+        a[0] = situ_join_f32(gv[0] * __half2float(gsv[0].x), uv[0] * __half2float(usv[0].x),
+                             KIMI_SITU_BETA, KIMI_SITU_LIN_BETA) * __half2float(dsu[0].x);
+        a[1] = situ_join_f32(gv[1] * __half2float(gsv[0].y), uv[1] * __half2float(usv[0].y),
+                             KIMI_SITU_BETA, KIMI_SITU_LIN_BETA) * __half2float(dsu[0].y);
+        a[2] = situ_join_f32(gv[2] * __half2float(gsv[1].x), uv[2] * __half2float(usv[1].x),
+                             KIMI_SITU_BETA, KIMI_SITU_LIN_BETA) * __half2float(dsu[1].x);
+        a[3] = situ_join_f32(gv[3] * __half2float(gsv[1].y), uv[3] * __half2float(usv[1].y),
+                             KIMI_SITU_BETA, KIMI_SITU_LIN_BETA) * __half2float(dsu[1].y);
+        wht128(a, INV_SQRT128);
+        store_bfrag(sm_btab, j, lane, a);
+    }
+    __syncthreads();
+    if ((lane >> 2u) < nr) {
+        uint32_t* dst = down_btab + (uint64_t(slot) * 4u + c) * 512u;
+        const uint32_t off = j * 64u + (lane << 1u);
+        *reinterpret_cast<uint2*>(&dst[off]) = *reinterpret_cast<const uint2*>(&sm_btab[off]);
+    }
+}
+
+__device__ __forceinline__ void fc1_cp_async_warp_weights(
+    uint32_t* words, const uint8_t* src, uint32_t j, uint32_t lane)
+{
+    if (lane < 24u) {
+        const uint32_t u   = lane / 3u;
+        const uint32_t vec = lane - 3u * u;
+        cp_async16(reinterpret_cast<uint4*>(words) + lane,
+                   src + ((u * 8u + j) * 3u + vec) * 16u);
+    }
+}
+
+template <bool Mixed>
+__device__ __forceinline__ void fc1_scaled_tile(
+    const uint32_t* weights, const uint32_t* btab, uint32_t lane, const WordMap& wm,
+    float scale, uint32_t fp32_pair, float acc[4])
+{
+    float tile[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    if constexpr (Mixed) {
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            if (fp32_pair & (1u << (i & 1))) tile[i] = acc[i];
+        }
+    }
+#pragma unroll
+    for (uint32_t u = 0u; u < 8u; ++u) {
+        uint32_t fa[4];
+        decode_tile_pmul1x_f16<3u>(weights + u * 12u, wm, fa);
+        const uint2 b = *reinterpret_cast<const uint2*>(btab + u * 64u + (lane << 1u));
+        uint32_t fb[2] = {b.x, b.y};
+        mma_m16n8k16_f16(tile, fa, fb);
+    }
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        acc[i] = (Mixed && (fp32_pair & (1u << (i & 1)))) ? tile[i] : fmaf(scale, tile[i], acc[i]);
+    }
+}
+
+struct Fc1BtabShared {
+    alignas(16) uint32_t b[2][512];         // 4,096 B
+    alignas(16) uint32_t gate[2][8][96];    // 6,144 B (double-buffered per-warp cp.async weights)
+    alignas(16) uint32_t up[2][8][96];      // 6,144 B -> Total 16,384 B
+};
+
+template <bool Mixed>
+__device__ __forceinline__ void fc1_btab_chunks(
+    const uint32_t* packed, const uint32_t* signs, const uint8_t* chunk, const __half2* mgu, uint32_t nr, uint32_t rid,
+    uint32_t j, uint32_t lane, uint32_t row_mask, const WordMap& wm, Fc1BtabShared& sm,
+    float ag[2][4], float au[2][4])
+{
+    const uint32_t b_off = (lane >> 2u) * 64u + j * 8u + (lane & 3u) * 2u;
+
+    // Prologue: prefetch (kb=0, c=0) weights into buffer 0.
+    fc1_cp_async_warp_weights(sm.gate[0][j], chunk + OFF_GATE_CODES, j, lane);
+    fc1_cp_async_warp_weights(sm.up[0][j],   chunk + OFF_UP_CODES,   j, lane);
+    cp_async_commit();
+
+    for (uint32_t kb = 0u; kb < 28u; ++kb) {
+        uint32_t fp32_rows = 0u;
+        if constexpr (Mixed) fp32_rows = __ballot_sync(0xFFFFFFFFu, row_mask & (1u << kb));
+        const uint32_t fp32_pair = (fp32_rows >> ((lane & 3u) * 2u)) & 3u;
+        uint32_t* const gate_b = sm.b[Mixed ? 0u : (kb & 1u)];
+        uint32_t* const up_b   = Mixed ? sm.b[1] : gate_b;
+        const uint2* row = reinterpret_cast<const uint2*>(packed + (uint64_t(rid) * 28u + kb) * 64u);
+        const float2 m   = __half22float2(__ldg(mgu + kb));
+
+        if (Mixed && (fp32_rows & (1u << j))) {
+            float vg[4], vu[4];
+            moe_dec_wht_values(__ldg(row + lane), signs, kb, vg);
+#pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                vu[i] = vg[i] * m.y;
+                vg[i] *= m.x;
+            }
+            store_bfrag(gate_b, j, lane, vg);
+            store_bfrag(up_b, j, lane, vu);
+        } else if (j < nr || kb < 2u) {
+            const uint2 v = (j < nr) ? __ldg(row + lane) : make_uint2(0u, 0u);
+            *reinterpret_cast<uint2*>(gate_b + b_off) = v;
+            if constexpr (Mixed) *reinterpret_cast<uint2*>(up_b + b_off) = v;
+        }
+        __syncthreads();  // all eight B rows visible; previous kb's buf 1 reads complete
+
+        // c = 0: wait for buf 0, prefetch (kb, c=1) into buf 1, compute c=0 MMA.
+        cp_async_wait<0>();
+        __syncwarp();
+        const uint8_t* blk1 = chunk + (28u + kb) * 3072u;
+        fc1_cp_async_warp_weights(sm.gate[1][j], blk1 + OFF_GATE_CODES, j, lane);
+        fc1_cp_async_warp_weights(sm.up[1][j],   blk1 + OFF_UP_CODES,   j, lane);
+        cp_async_commit();
+        fc1_scaled_tile<Mixed>(sm.gate[0][j], gate_b, lane, wm, m.x, fp32_pair, ag[0]);
+        fc1_scaled_tile<Mixed>(sm.up[0][j],   up_b,   lane, wm, m.y, fp32_pair, au[0]);
+
+        // c = 1: wait for buf 1 (buf 0 is now free), prefetch (kb+1, c=0) into buf 0, compute c=1 MMA.
+        cp_async_wait<0>();
+        __syncwarp();
+        if (kb + 1u < 28u) {
+            const uint8_t* blk_next = chunk + (kb + 1u) * 3072u;
+            fc1_cp_async_warp_weights(sm.gate[0][j], blk_next + OFF_GATE_CODES, j, lane);
+            fc1_cp_async_warp_weights(sm.up[0][j],   blk_next + OFF_UP_CODES,   j, lane);
+            cp_async_commit();
+        }
+        fc1_scaled_tile<Mixed>(sm.gate[1][j], gate_b, lane, wm, m.x, fp32_pair, ag[1]);
+        fc1_scaled_tile<Mixed>(sm.up[1][j],   up_b,   lane, wm, m.y, fp32_pair, au[1]);
+
+        if constexpr (Mixed) __syncthreads();
+    }
+}
+
+template <bool COMPACT, bool USE_PDL>
+__global__ __maxnreg__(56)
+void kimi_moe_fc1_btab_kernel(
+    const uint32_t* __restrict__ packed,
+    const uint32_t* __restrict__ signs,
+    const uint8_t* __restrict__ moe_blobs,
+    const ActiveExpertGroup* __restrict__ groups,
+    const uint32_t* __restrict__ d_num_groups,
+    uint32_t* __restrict__ down_btab,
+    const __half* __restrict__ mags
+#if KIMI_MOE_DOWN_Q1417
+    , float* __restrict__ q_slab, uint32_t q_rows
+#endif
+    )
+{
+    using LY = MoeBlobLayout<COMPACT>;
+    if constexpr (USE_PDL) pdl_wait();
+#if KIMI_MOE_DOWN_Q1417
+    if (q_slab != nullptr) moe_dec_q1417_clear(q_slab, q_rows);
+#endif
+    const uint32_t tasks = *d_num_groups * 2u;
+    if (tasks == 0u) return;
+
+    __shared__ uint32_t row_masks[8];
+    const uint32_t j = threadIdx.x >> 5u, lane = threadIdx.x & 31u;
+    const WordMap wm = map_word_pair<3u>(lane);
+    __shared__ union {
+        Fc1BtabShared k;
+        struct {
+            alignas(16) float g[8][132], u[8][132];
+            alignas(16) uint32_t out[512];
+        } ep;
+    } sm;
+
+    for (uint32_t task = blockIdx.x; task < tasks; task += gridDim.x) {
+        const uint32_t slot = task >> 1u, c0 = (task & 1u) * 2u;
+        const ActiveExpertGroup& grp = groups[slot];
+        const uint32_t nr = grp.nr, eid = grp.expert_id;
+        const uint32_t rid = (j < nr) ? grp.row_ids[j] : 0u;
+        const uint8_t* blob  = moe_blobs + uint64_t(eid) * LY::STRIDE;
+        const uint8_t* chunk = blob + uint64_t(c0) * 28u * 3072u;
+        const __half2* mgu   = reinterpret_cast<const __half2*>(mags + uint64_t(eid) * MOE_DEC_MAG_STRIDE);
+
+        float ag[2][4] = {}, au[2][4] = {};
+        const uint32_t* formats = packed + KIMI_MAX_DECODE_M * KIMI_ROUTED_HIDDEN / 2u;
+        const uint32_t mask = __ballot_sync(0xFFFFFFFFu, j < nr && lane < 28u && formats[rid * 28u + lane] != 0u);
+        if (lane == 0u) row_masks[j] = mask;
+        if (__syncthreads_or(mask != 0u)) {
+            const uint32_t row_mask = (lane < nr) ? row_masks[lane] : 0u;
+            fc1_btab_chunks<true>(packed, signs, chunk, mgu, nr, rid, j, lane, row_mask, wm, sm.k, ag, au);
+        } else {
+            fc1_btab_chunks<false>(packed, signs, chunk, mgu, nr, rid, j, lane, 0u, wm, sm.k, ag, au);
+        }
+        __syncthreads();  // release sm.k union to epilogue
+
+        const __half* sc = reinterpret_cast<const __half*>(blob + OFF_SCALES_F16);
+#pragma unroll
+        for (int c = 0; c < 2; ++c) {
+            if constexpr (USE_PDL) {
+                if (c == 1 && task + gridDim.x >= tasks) pdl_launch_dependents();
+            }
+            fc1_btab_epilogue(c0 + c, ag[c], au[c], nr, j, lane, sc + LY::GATE_SV, sc + LY::UP_SV,
+                              sc + LY::DOWN_SU, sm.ep.g, sm.ep.u, sm.ep.out, down_btab, slot);
+            if (c == 0 || task + gridDim.x < tasks) __syncthreads();
+        }
+    }
+}
+
+template <bool COMPACT, typename... Q>
+static void moe_fc1_btab_launch(
+    const MoeDecodeWht& mode, const uint8_t* blobs, const ActiveExpertGroup* groups,
+    const uint32_t* ng, uint32_t max_groups, uint32_t* out, cudaStream_t stream, Q... q)
+{
+    const dim3 grid(min(max_groups * 2u, 192u));
+    const bool pdl = max_groups * 14u <= KIMI_PDL_MAX_MOE_TASKS;
+    (void)launch_pdl_if(pdl, grid, dim3(256u), 0u, stream,
+                        pdl ? kimi_moe_fc1_btab_kernel<COMPACT, true> : kimi_moe_fc1_btab_kernel<COMPACT, false>,
+                        reinterpret_cast<const uint32_t*>(mode.x_wht), mode.sign_in_mask, blobs,
+                        groups, ng, out, mode.mags, q...);
+}
+
+void launch_moe_tp6_k1p5_fc1_fused(
+    const __nv_bfloat16* x, const uint8_t* blobs, const ActiveExpertGroup* groups, const uint32_t* ng,
+    uint32_t max_groups, uint32_t* out, cudaStream_t stream, MoeFc1Mode mode, MoeLayout layout,
+    float* moe_partials, uint32_t partial_rows)
+{
+    if (!mode.packed_fc1 || !moe_dec_prewht_on(mode.wht)) {
+        launch_moe_tp6_k1p5_fc1_fused(x, blobs, groups, ng, max_groups, out, stream, mode.wht, layout,
+                                      moe_partials, partial_rows);
+        return;
+    }
+#if !KIMI_MOE_DOWN_Q1417
+    (void)moe_partials;
+    (void)partial_rows;
+#endif
+    auto run = [&](auto... q) {
+        if (layout == MoeLayout::Compact) {
+            moe_fc1_btab_launch<true>(*mode.wht, blobs, groups, ng, max_groups, out, stream, q...);
+        } else {
+            moe_fc1_btab_launch<false>(*mode.wht, blobs, groups, ng, max_groups, out, stream, q...);
+        }
+    };
+#if KIMI_MOE_DOWN_Q1417
+    if (max_groups == 0u) {
+        if (moe_partials != nullptr && partial_rows > 0u) {
+            (void)cudaMemset2DAsync(moe_partials, MOE_DEC_Q_ROW_WORDS * 4u, 0, MOE_DEC_Q_CLEAR_WORDS * 4u,
+                                    partial_rows, stream);
+        }
+        return;
+    }
+    run(moe_partials, moe_partials != nullptr ? partial_rows : 0u);
+#else
+    if (max_groups == 0u) return;
+    run();
+#endif
+}
+#endif  // KIMI_TURBO_FC1_BTAB || defined(KIMI_FC1_BTAB_AB_TEST)
 
 // `q...` is empty, or (KIMI_MOE_DOWN_Q1417 builds) the partials slab and row count whose Q14.17 words FC1 clears.
 template <bool COMPACT, typename... Q>

@@ -100,13 +100,18 @@ void KimiEngine::record_moe_ffn_tail(const LoadedLayer& L, uint32_t l, cudaStrea
     cudaEventRecord(ev_join, stream_side);
 
     const MoeDecodeWht* moe_wht = moe_dec_wht.get(l);
+#if KIMI_TURBO_FC1_BTAB
+    const auto fc1_mode = moe_dec_fc1_mode(moe_wht, turbo, max_groups);
+#else
+    const auto fc1_mode = moe_wht;
+#endif
     launch_moe_group_dispatch(topk_ids, topk_gates, moe_groups, d_num_groups, d_state, rows, st,
-                              moe_wht, down_lat, d_edv_path_prob, edv_max_u, edv_renorm);
+                              fc1_mode, down_lat, d_edv_path_prob, edv_max_u, edv_renorm);
 
     if (L.moe_tp6_buf.ptr) {
         launch_moe_tp6_k1p5_fc1_fused(
             down_lat, static_cast<const uint8_t*>(L.moe_tp6_buf.ptr),
-            moe_groups, d_num_groups, max_groups, down_btab, st, moe_wht, L.moe_layout, moe_partials, rows);
+            moe_groups, d_num_groups, max_groups, down_btab, st, fc1_mode, L.moe_layout, moe_partials, rows);
         launch_moe_tp6_k1p5_down_quadob(
             down_btab, static_cast<const uint8_t*>(L.moe_tp6_buf.ptr),
             moe_groups, d_num_groups, max_groups, moe_accum, st,

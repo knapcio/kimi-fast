@@ -3,6 +3,7 @@
 #include "kimi_fast.h"
 #include "kimi_fast_batch.h"
 #include "kimi_kernels.cuh"
+#include "moe_fc1_btab.cuh"
 #include "kimi_moe_decode_wht.h"
 #include "kimi_loader.h"
 #include "kimi_comm_v5_ext.h"
@@ -1027,6 +1028,14 @@ struct KimiEngine {
         return (turbo && use_prefill_v7 && opt_moe_prewht_fc1) ? kimi_v7::moe_prefill_v7_turbo_fp8_variant() : 0u;
 #else
         return 0u;
+#endif
+    }
+    // Algebraic FP16 B-table decode MoE FC1 (KIMI_TURBO_FC1_BTAB): active only when compiled in and running with --turbo.
+    bool turbo_fc1_btab() const {
+#if KIMI_TURBO_FC1_BTAB
+        return turbo;
+#else
+        return false;
 #endif
     }
     bool has_dspark_ctx() const { return dspark_ctx != nullptr; }
