@@ -154,8 +154,8 @@ constexpr uint32_t kDefaultFingerprintWords[34] = {
     0x3f800000u, 0x00000001u, 0x00000040u, 0x04001006u,
 };
 constexpr uint32_t kDefaultFingerprintCrc = 0x06a76a15u;  // crc32c(fingerprint input, 136 B, 0x517CC1B7)
-// crc32c of all 232 wire bytes of the default build above, as the layout before the estimator variants gave them.
-constexpr uint32_t kDefaultWireCrc = 0xae73e02fu;
+// crc32c of all 240 wire bytes of the default build above (KIMIV819 layout; switch_flags and profile_every 0).
+constexpr uint32_t kDefaultWireCrc = 0x2b5ab2c8u;
 
 uint32_t fingerprint_crc(const StartupDigest& d) {
     const StartupDigest fp = kimi::startup_digest_fingerprint_input(d, default_cache_key());
@@ -595,6 +595,11 @@ void test_switch_flags_bits() {
         const StartupDigest got = kimi::startup_digest_fingerprint_input(d, default_cache_key());
         StartupDigest want = kimi::startup_digest_fingerprint_input(def, default_cache_key());
         want.dspark_dinkelbach |= b;
+        if (b == kimi::kStartupSwitchShortSuffixDecode) {
+            // The short-suffix build also hashes the effective per-layer WHT masks (startup_digest_fingerprint_bytes).
+            std::memcpy(want.moe_wht_in_layers, d.moe_wht_in_layers, sizeof(want.moe_wht_in_layers));
+            std::memcpy(want.moe_wht_out_layers, d.moe_wht_out_layers, sizeof(want.moe_wht_out_layers));
+        }
         CHECK(std::memcmp(&got, &want, sizeof(got)) == 0, "switch_flags bit 0x%08x fingerprint encoding", b);
         crcs.push_back(fingerprint_crc(d));
         StartupDigest dq = d;
@@ -806,6 +811,7 @@ void test_switch_bit_table() {
          1u | (1u << 31) | (7u << 5) | (0xFFu << 8) | (1u << 16) | (3u << 17) | (7u << 19) | (15u << 25) | (1u << 30),
          -1},
         {"KIMI_PREFILL_ONE_PASS", 2, 1u << 1, 0},
+        {"KIMI_PREFILL_ALPHA_ON_WEIGHTS active", 2, kimi::kStartupPrefillAlphaOnWeights, 1},
         {"KIMI_WIDE_DECODE_FAST", 2, kimi::kStartupPrefillWideDecodeFast, 1},
         {"KIMI_TURBO_PREFILL_FP8 effective", 2, kimi::kStartupPrefillTurboFp8Mask, 1},
         {"KIMI_TURBO_KDA_FP16 effective", 2, kimi::kStartupPrefillTurboKdaFp16, 1},
@@ -1027,7 +1033,7 @@ void test_mismatch_report() {
     CHECK(out.find("[t]  moe_wht_out_layers[2]:") != std::string::npos &&
               out.find("moe_wht_out_layers[0]") == std::string::npos,
           "array word not named precisely:\n%s", out.c_str());
-    CHECK(out.find("[t]  magic: local=0x4b494d4956383137 r0=0x4b494d4956383138") != std::string::npos,
+    CHECK(out.find("[t]  magic: local=0x4b494d4956383137 r0=0x4b494d4956383139") != std::string::npos,
           "magic not named:\n%s", out.c_str());
 }
 
