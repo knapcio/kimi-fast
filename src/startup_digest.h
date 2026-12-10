@@ -94,6 +94,9 @@ constexpr uint32_t kStartupFingerprintMoeDownQ1417Bit = 30u;
 static_assert(kStartupFingerprintMoeDownQ1417Bit != 28u && kStartupFingerprintMoeDownQ1417Bit != 29u,
               "the Q14.17 fingerprint bit must not alias a live sched_ready bit");
 
+// Separate the RAM-only tip policy from ordinary builds and from caches that admitted tip-derived shards.
+constexpr uint32_t kStartupPrefillPartialTip = 1u << 3;  // use_prefill_v7, included in the fingerprint
+
 constexpr size_t kStartupDigestFingerprintBytes = offsetof(StartupDigest, horizon_step_ms_bits);
 static_assert(kStartupDigestFingerprintBytes == 136u, "the NVMe fingerprint covers exactly the KIMIV807 layout");
 static_assert(offsetof(StartupDigest, spec_beam_passes) == 40u && offsetof(StartupDigest, spec_dyn_m8_bits) == 120u &&

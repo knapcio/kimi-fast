@@ -321,6 +321,12 @@ void test_fingerprint_invariance() {
               "%s: variant changes the NVMe fingerprint", v.name);
     }
     // Arithmetic that changes stored prefill state still separates fingerprints.
+    StartupDigest tips = base;
+    tips.use_prefill_v7 |= kimi::kStartupPrefillPartialTip;
+    CHECK(!same_fingerprint_input(tips, base), "partial-tip builds must use a separate NVMe cache key");
+    StartupDigest spilling_tips = base;
+    spilling_tips.use_prefill_v7 |= 1u << 2;
+    CHECK(!same_fingerprint_input(tips, spilling_tips), "RAM-only tips share a key with tip-derived disk shards");
     StartupDigest no_prewht = base;
     no_prewht.sched_ready &= ~(1u << 13u);
     CHECK(!same_fingerprint_input(no_prewht, base), "MoE pre-WHT FC1 (sched_ready bit 13) left the fingerprint");

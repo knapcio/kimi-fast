@@ -19,6 +19,8 @@
 #include <memory>
 
 #include <algorithm>
+#include <array>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -1090,7 +1092,141 @@ static int test_wide_verify() {
     return 0;
 }
 
+#if KIMI_PARTIAL_TIP_CACHE
+namespace {
+bool tip_read_bytes(std::vector<uint8_t>& dst, const void* src, size_t count) {
+    const size_t off = dst.size();
+    dst.resize(off + count);
+    return cudaMemcpy(dst.data() + off, src, count, cudaMemcpyDeviceToHost) == cudaSuccess;
+}
+
+// Use the engine mirror as the oracle. Read a restored scheduler slot before its first writable prepare.
+bool tip_state(kimi::KimiEngine& e, uint32_t slot, std::vector<uint8_t>& out) {
+    if (cudaDeviceSynchronize() != cudaSuccess || e.kda_states.empty()) return false;
+    out.clear();
+    for (size_t i = 0; i < e.kda_states.size(); ++i) {
+        const float* state = e.kda_states[i];
+        const __nv_bfloat16* conv = e.conv_hist[i];
+        if (slot != SCHED_INVALID_SLOT) {
+            const size_t layer = size_t(slot) * e.kda_states.size() + i;
+            state = sched_v7_get_kda_state_slab(e.sched) + layer * SCHED_KDA_STATE_FLOATS;
+            conv = sched_v7_get_kda_conv_slab(e.sched) + layer * SCHED_KDA_CONV_ELEMS;
+        }
+        if (!tip_read_bytes(out, state, SCHED_KDA_STATE_FLOATS * sizeof(*state)) ||
+            !tip_read_bytes(out, conv, SCHED_KDA_CONV_ELEMS * sizeof(*conv))) return false;
+    }
+    return true;
+}
+
+bool tip_first_token(KimiFastHandle* h, uint32_t sid, KimiBatchSeqResult& r) {
+    do {
+        if (kimi_fast_batch_step(h, &sid, 1, &r) || r.status) return false;
+    } while (r.flags & KIMI_BATCH_RES_PREFILLING);
+    return r.num_tokens == 1;
+}
+
+// Produce one scalar decode commit beyond the prompt. all_tokens includes its still-uncommitted prediction.
+bool tip_seed_turn(KimiFastHandle* h, const std::vector<uint32_t>& prompt, uint32_t& sid,
+                   std::vector<uint32_t>& extension) {
+    auto& e = *h->eng;
+    sched_v7_prefix_cache_evict_lru(e.sched, UINT64_MAX);
+    uint32_t hit;
+    KimiBatchSeqResult r{};
+    if (kimi_fast_seq_acquire(h, prompt.data(), prompt.size(), 42, 0, 1, 8, &sid, &hit) || hit ||
+        !tip_first_token(h, sid, r) || !tip_first_token(h, sid, r) ||
+        e.c1_mirror_seq_id != sid || r.kv_pos != prompt.size() + 1u) return false;
+    extension = e.batch_seqs[sid].all_tokens;
+    return extension.size() == r.kv_pos + 1u;
+}
+
+bool tip_continuation(kimi::KimiEngine& e, std::vector<uint8_t>& out) {
+    return tip_state(e, SCHED_INVALID_SLOT, out) &&
+           tip_read_bytes(out, e.logits_local, e.vocab_count * sizeof(*e.logits_local));
+}
+
+bool tip_check_mirror(KimiFastHandle* h, const std::vector<uint32_t>& prompt) {
+    auto& e = *h->eng;
+    std::vector<uint32_t> extension;
+    std::vector<uint8_t> committed, reference, got;
+    uint32_t next = 0;
+    for (bool interleaved : {true, false}) {
+        uint32_t sid, hit;
+        SchedSeqInfo info{};
+        if (!tip_seed_turn(h, prompt, sid, extension) || !tip_state(e, SCHED_INVALID_SLOT, committed) ||
+            sched_v7_seq_info(e.sched, sid, &info) != SCHED_OK || !tip_state(e, info.kda_root_slot, got) ||
+            got == committed) return false;
+        const uint32_t prior = info.committed_pos;
+        if (interleaved) {
+            // Continue directly on the committed mirror. This independent single-session writer must first
+            // save the batch sequence, so releasing it later also exercises the non-mirrored path.
+            if (kimi_fast_prefill_chunk(h, sid + 1u, &extension.back(), 1, prior, &next) ||
+                !tip_continuation(e, reference)) return false;
+        }
+        if (kimi_fast_seq_release(h, sid) ||
+            kimi_fast_seq_acquire(h, extension.data(), extension.size(), 42, 0, 1, 8, &sid, &hit) || hit != prior ||
+            sched_v7_seq_info(e.sched, sid, &info) != SCHED_OK ||
+            !tip_state(e, info.kda_root_slot, got) || got != committed) return false;
+        KimiBatchSeqResult r{};
+        if (!tip_first_token(h, sid, r) || r.tokens[0] != next ||
+            !tip_continuation(e, got) || got != reference || kimi_fast_seq_release(h, sid)) return false;
+    }
+    return true;
+}
+
+bool tip_measure(KimiFastHandle* h, const std::vector<uint32_t>& prompt, bool tips, double& median) {
+    std::array<double, 15> samples{};
+    for (int rep = -3; rep < int(samples.size()); ++rep) {
+        uint32_t sid, hit;
+        std::vector<uint32_t> extension;
+        if (!tip_seed_turn(h, prompt, sid, extension)) return false;
+        // Leave the source's full checkpoints in place in both cases.
+        if (!tips && sched_v7_seq_disable_prefix_publish(h->eng->sched, sid) != SCHED_OK) return false;
+        const uint32_t prior = uint32_t(extension.size() - 1);
+        const uint32_t expected = tips ? prior : prior - prior % SCHED_PAGE_TOKENS;
+        KimiBatchSeqResult r{};
+        using Clock = std::chrono::steady_clock;
+        const auto start = Clock::now();
+        if (kimi_fast_seq_release(h, sid) ||
+            kimi_fast_seq_acquire(h, extension.data(), extension.size(), 42, 0, 1, 8, &sid, &hit) ||
+            hit != expected || !tip_first_token(h, sid, r)) return false;
+        const auto end = Clock::now();
+        if (rep >= 0) samples[rep] = std::chrono::duration<double, std::micro>(end - start).count();
+        if (kimi_fast_seq_release(h, sid)) return false;
+    }
+    std::sort(samples.begin(), samples.end());
+    median = samples[samples.size() / 2];
+    return true;
+}
+
+int test_partial_tip_engine() {
+    KimiFastConfig cfg{};
+    cfg.pack_path = get_model_dir();
+    cfg.world_size = 1;
+    cfg.max_context = 2048;
+    KimiFastHandle* raw = nullptr;
+    if (kimi_fast_init(&cfg, &raw) != KIMI_FAST_OK) return 1;
+    std::unique_ptr<KimiFastHandle, decltype(&kimi_fast_free)> h(raw, kimi_fast_free);
+    for (uint32_t tail : {1u, 127u, 255u}) {
+        std::vector<uint32_t> prompt(SCHED_PAGE_TOKENS + tail - 1u);
+        for (size_t i = 0; i < prompt.size(); ++i) prompt[i] = 1000 + (i * 73 + 17) % 40000;
+        double block_us = 0, tip_us = 0;
+        if (!tip_check_mirror(raw, prompt) || !tip_measure(raw, prompt, false, block_us) ||
+            !tip_measure(raw, prompt, true, tip_us)) {
+            std::fprintf(stderr, "[partial-tip-engine] failed at tail=%u\n", tail);
+            return 1;
+        }
+        std::printf("[partial-tip-engine] base=256 tail=%u layers=%u block_us=%.1f tip_us=%.1f byte_diff=0\n",
+                    tail, raw->eng->num_layers, block_us, tip_us);
+    }
+    return 0;
+}
+}  // namespace
+#endif
+
 int main(int argc, char** argv) {
+#if KIMI_PARTIAL_TIP_CACHE
+    if (argc == 2 && std::strcmp(argv[1], "--partial-tip") == 0) return test_partial_tip_engine();
+#endif
     if (argc == 2 && std::strcmp(argv[1], "--wide") == 0) return test_wide_verify();
     setvbuf(stdout, nullptr, _IONBF, 0);
     printf("=== libkimi_fast.so v8 Continuous Batching + Prefix Cache + 1M-3M Sharded KV Gate ===\n");

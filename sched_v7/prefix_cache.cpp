@@ -59,24 +59,90 @@ static bool noncanonical_long_head(const SchedEngine* eng, uint32_t page, uint32
 }
 #endif
 
-SchedPrefixMatch prefix_cache_lookup_and_pin(
-    SchedEngine* eng, SequenceState& seq, const uint32_t* prompt_tokens, uint32_t prompt_len)
-{
-    SchedPrefixMatch res{};
-    res.kda_ckpt_slot = SCHED_INVALID_SLOT;
-    if (!eng || !prompt_tokens || prompt_len < SCHED_PAGE_TOKENS) return res;
+#if KIMI_PARTIAL_TIP_CACHE
+// A tip holds its parent in the radix tree. Its KV is immutable and only read by the
+// synchronous acquire copy. Its KDA root uses the existing shared-checkpoint CoW path.
+static bool tip_ready(const SchedEngine* eng, const PartialTip& tip) {
+    return tip.length && tip.ready_epoch <= eng->completed_epoch;
+}
 
-    // Never match all prompt_len tokens if prompt_len is an exact multiple of 256 — leave at least
-    // 1 token OR match full blocks up to (prompt_len - 1) / 256 so the final prompt token always
-    // executes to produce the first next-token logit cleanly (matching standard LM serving)!
-    uint32_t max_blocks = (prompt_len > 1u) ? ((prompt_len - 1u) >> SCHED_PAGE_SHIFT) : 0u;
-    uint64_t cur_parent = 0ull;
-    uint64_t tick = ++eng->prefix_cache.tick;
+static PartialTip* oldest_ready_tip(SchedEngine* eng, bool replicated_only = false, bool free_slot = false) {
+    PartialTip* oldest = nullptr;
+    for (auto& tip : eng->prefix_cache.tips) {
+        if (!tip_ready(eng, tip) || (replicated_only && !(tip.page & SCHED_PAGE_REPL_BIT))) continue;
+        if (free_slot && eng->kda_pool.refcount[tip.slot] != 1u) continue;
+        if (eng->kda_pool.last_gpu_use_epoch[tip.slot] > eng->completed_epoch) continue;
+        if (!oldest || tip.tick < oldest->tick) oldest = &tip;
+    }
+    return oldest;
+}
 
-    // Walk exact 256-token radix chain; intermediate blocks inside a large prefill chunk (e.g. 4096)
-    // may hold exact KV pages with kda_ckpt_slot == SCHED_INVALID_SLOT, while chunk-end boundaries
-    // carry exact KDA checkpoints. We pin ONLY up to the deepest matched block with a valid exact KDA
-    // checkpoint so KDA restoration is ALWAYS 100% bit-exact (KL = 0.0)!
+static void drop_ready_tip(SchedEngine* eng, PartialTip& tip) {
+    if (tip.parent) --eng->prefix_cache.nodes.at(tip.parent)->pin_count;
+    eng->kv_pool.release_immediate(tip.page, true);
+    eng->kda_pool.release_immediate(tip.slot, true);
+    tip.length = 0;
+}
+
+static bool can_copy_tip(const SchedEngine* eng, const PartialTip& tip, uint32_t prompt_len) {
+    // A sharded source is only readable on its owner. A replicated source can supply any destination owner.
+    if (!(tip.page & SCHED_PAGE_REPL_BIT)) {
+        return eng->kv_pool.free_count_for_owner(tip.page) && eng->admission_fits(1u, 1u);
+    }
+    const bool short_prompt = prompt_len <= kHeadPages * SCHED_PAGE_TOKENS;
+    return eng->admission_fits(1u, 1u, short_prompt ? 1u : 0u);
+}
+
+// Match only complete tips along the verified chain and leave a prompt token for logits.
+// A KV-only block below a matched tip need not have its own KDA checkpoint.
+static PartialTip* match_tip(SchedEngine* eng, const uint32_t* tokens, uint32_t len, uint32_t aligned,
+                             bool& transfer) {
+    const auto& chain = eng->prefix_cache.match_scratch;
+    PartialTip* best = nullptr;
+    uint32_t longest = aligned;
+    for (auto& tip : eng->prefix_cache.tips) {
+        const uint32_t end = tip.blocks * SCHED_PAGE_TOKENS + tip.length;
+        if (!tip_ready(eng, tip) || end <= longest || end >= len || tip.blocks > chain.size()) continue;
+        if (tip.parent != (tip.blocks ? chain[tip.blocks - 1u]->node_id : 0ull)) continue;
+        if (std::memcmp(tip.tokens, tokens + end - tip.length, tip.length * sizeof(*tokens))) continue;
+        const bool copy = can_copy_tip(eng, tip, len);
+        // Under pressure a sole, fenced owner can hand both references directly to the new sequence.
+        if (!copy && (eng->kda_pool.refcount[tip.slot] != 1u ||
+                      eng->kda_pool.last_gpu_use_epoch[tip.slot] > eng->completed_epoch)) continue;
+        transfer = !copy;
+        longest = end;
+        best = &tip;
+    }
+    return best;
+}
+
+static bool copy_tip_page(SchedEngine* eng, const PartialTip& tip, uint32_t dst) {
+    const uint32_t world = eng->kv_pool.world_size;
+    uint32_t src_local = 0, dst_local = 0;
+    if (!eng->cfg.allocate_gpu_slabs ||
+        !sched_page_decode_local(dst, tip.blocks, eng->cfg.rank, world, true, &dst_local)) return true;
+    if (!sched_page_decode_local(tip.page, tip.blocks, eng->cfg.rank, world, true, &src_local)) return false;
+    const auto& plan = eng->physical_plan;
+    auto copy_rows = [&](void* slab, size_t page_bytes) {
+        auto* base = static_cast<uint8_t*>(slab);
+        const size_t pitch = page_bytes / eng->cfg.num_mla_layers;
+        const size_t width = (pitch / SCHED_PAGE_TOKENS) * tip.length;
+        return cudaMemcpy2DAsync(base + dst_local * page_bytes, pitch, base + src_local * page_bytes, pitch,
+                                 width, eng->cfg.num_mla_layers, cudaMemcpyDeviceToDevice, nullptr) == cudaSuccess;
+    };
+    void* mla = eng->d_mla_kv_slab_fp8 ? static_cast<void*>(eng->d_mla_kv_slab_fp8) : eng->d_mla_kv_slab;
+    const size_t layers = eng->cfg.num_mla_layers;
+    const bool ok = copy_rows(mla, plan.local_mla_page_bytes) && copy_rows(eng->d_dsa_kv_slab, plan.local_dsa_page_bytes) &&
+                    cudaMemcpyAsync(eng->d_kv_page_bounds + dst_local * layers, eng->d_kv_page_bounds + src_local * layers,
+                                    plan.local_bounds_page_bytes, cudaMemcpyDeviceToDevice, nullptr) == cudaSuccess;
+    return cudaStreamSynchronize(nullptr) == cudaSuccess && ok;
+}
+#endif
+
+// Save the verified chain in preallocated scratch for either admission or pinning. With KIMI_REPL_HEAD_DEMOTE the walk
+// of a prompt longer than the head stops before a noncanonical head page (prompt_len 0 walks the whole chain).
+static int32_t walk_prefix(SchedEngine* eng, const uint32_t* prompt_tokens, uint32_t max_blocks, uint32_t prompt_len) {
+    uint64_t cur_parent = 0;
     std::vector<PrefixNode*>& matched_nodes = eng->prefix_cache.match_scratch;
     matched_nodes.clear();
     int32_t deepest_kda_idx = -1;
@@ -86,6 +152,8 @@ SchedPrefixMatch prefix_cache_lookup_and_pin(
         if (!node || node->kv_phys_page == SCHED_INVALID_SLOT) break;
 #if KIMI_REPL_HEAD_DEMOTE
         if (kimi::sched::noncanonical_long_head(eng, node->kv_phys_page, b, prompt_len)) break;
+#else
+        (void)prompt_len;
 #endif
         matched_nodes.push_back(node);
         if (node->kda_ckpt_slot != SCHED_INVALID_SLOT) {
@@ -93,8 +161,49 @@ SchedPrefixMatch prefix_cache_lookup_and_pin(
         }
         cur_parent = node->node_id;
     }
+    return deepest_kda_idx;
+}
 
-    cur_parent = 0ull;
+SchedPrefixMatch prefix_cache_lookup_and_pin(
+    SchedEngine* eng, SequenceState& seq, const uint32_t* prompt_tokens, uint32_t prompt_len)
+{
+    SchedPrefixMatch res{};
+    res.kda_ckpt_slot = SCHED_INVALID_SLOT;
+#if KIMI_PARTIAL_TIP_CACHE
+    if (!eng || !prompt_tokens || prompt_len < 2u) return res;
+#else
+    if (!eng || !prompt_tokens || prompt_len < SCHED_PAGE_TOKENS) return res;
+#endif
+
+    // Never match all prompt_len tokens if prompt_len is an exact multiple of 256 — leave at least
+    // 1 token OR match full blocks up to (prompt_len - 1) / 256 so the final prompt token always
+    // executes to produce the first next-token logit cleanly (matching standard LM serving)!
+    uint32_t max_blocks = (prompt_len > 1u) ? ((prompt_len - 1u) >> SCHED_PAGE_SHIFT) : 0u;
+    uint64_t tick = ++eng->prefix_cache.tick;
+
+    int32_t deepest_kda_idx = walk_prefix(eng, prompt_tokens, max_blocks, prompt_len);
+    auto& matched_nodes = eng->prefix_cache.match_scratch;
+
+#if KIMI_PARTIAL_TIP_CACHE
+    bool transfer = false;
+    auto* partial = match_tip(eng, prompt_tokens, prompt_len, uint32_t(deepest_kda_idx + 1) * SCHED_PAGE_TOKENS, transfer);
+    uint32_t private_page = SCHED_INVALID_SLOT;
+    if (partial && !transfer) {
+        private_page = (partial->page & SCHED_PAGE_REPL_BIT) ? alloc_seq_page(eng->kv_pool, seq, partial->blocks)
+                                                           : eng->kv_pool.alloc_page_for_owner(partial->page, true);
+        if (private_page == SCHED_INVALID_SLOT) {
+            eng->note_fault(SCHED_ERR_STATE);
+            return res;
+        }
+        if (!copy_tip_page(eng, *partial, private_page)) {
+            eng->note_fault(SCHED_ERR_CUDA);  // quarantine the destination on a failed DMA fence
+            return res;
+        }
+    }
+    seq.tip_derived = partial || (deepest_kda_idx >= 0 && matched_nodes[deepest_kda_idx]->tip_derived);
+    if (partial) deepest_kda_idx = int32_t(partial->blocks) - 1;
+#endif
+    uint64_t cur_parent = 0ull;
     if (deepest_kda_idx >= 0) {
         const uint32_t n_pin = uint32_t(deepest_kda_idx) + 1u;
         for (uint32_t b = 0u; b < n_pin; b++) {
@@ -114,6 +223,22 @@ SchedPrefixMatch prefix_cache_lookup_and_pin(
         res.cache_node_id  = tip->node_id;
     }
 
+#if KIMI_PARTIAL_TIP_CACHE
+    if (partial) {
+        seq.append_page(transfer ? partial->page : private_page);
+        res.matched_tokens += partial->length;
+        res.kda_ckpt_slot = partial->slot;
+        if (transfer) {
+            eng->kv_pool.in_prefix_cache[eng->kv_pool.index(partial->page)] = 0u;
+            eng->kda_pool.in_prefix_cache[partial->slot] = 0u;
+            seq.kda_root_slot = partial->slot;
+            if (partial->parent) --matched_nodes[partial->blocks - 1u]->pin_count;
+            partial->length = 0;
+        } else {
+            partial->tick = tick;
+        }
+    }
+#endif
     seq.prefix_tip_node      = cur_parent;
     seq.prefix_cached_blocks = res.matched_blocks;
     return res;
@@ -375,6 +500,9 @@ bool tip_takes_new_ckpt(const SchedEngine* eng, const SequenceState& seq, uint32
             *fork_parent = parent;
             return true;
         }
+#if KIMI_PARTIAL_TIP_CACHE
+        if ((seq.tip_derived || last->tip_derived) && last->kv_phys_page != seq.kv_pages[b]) return false;
+#endif
         parent = last->node_id;
     }
     return last && last->kda_ckpt_slot == SCHED_INVALID_SLOT;
@@ -449,6 +577,17 @@ uint32_t prefix_cache_evict_repl_leaves(SchedEngine* eng, uint32_t want_free) {
     if (!eng) return 0u;
     KvPagePool& pool = eng->kv_pool;
     if (pool.repl_free.size() >= want_free) return 0u;
+    uint32_t evicted = 0u;
+#if KIMI_PARTIAL_TIP_CACHE
+    while (pool.repl_free.size() < want_free) {
+        auto* tip = oldest_ready_tip(eng, true);
+        if (!tip) break;
+        drop_ready_tip(eng, *tip);
+        ++evicted;
+        ++eng->repl_head_evictions;
+    }
+    if (pool.repl_free.size() >= want_free) return evicted;
+#endif
     // Fixed for the call: replicated pages exist only with world_size > 1, where the engine runs in lockstep_reclaim
     // mode, safe_ep == completed_epoch on every rank and the reclaims below do not advance it.
     const uint64_t safe_ep = eng->safe_reclaim_epoch(eng->completed_epoch);
@@ -458,7 +597,6 @@ uint32_t prefix_cache_evict_repl_leaves(SchedEngine* eng, uint32_t want_free) {
     // before every eviction.
     auto& heap = eng->prefix_cache.repl_heap;
     const auto later = std::greater<std::pair<uint64_t, uint64_t>>();
-    uint32_t evicted = 0u;
     try {
         heap.clear();
         for (const auto& kv : eng->prefix_cache.nodes) {
@@ -522,6 +660,14 @@ bool prefix_cache_reclaim_one_kda(
     uint64_t fork_parent,
     bool need_free_slot)
 {
+#if KIMI_PARTIAL_TIP_CACHE
+    if (eng) {
+        if (auto* tip = oldest_ready_tip(eng, false, need_free_slot)) {
+            drop_ready_tip(eng, *tip);
+            return true;
+        }
+    }
+#endif
     if (!eng || eng->prefix_cache.nodes.empty()) return false;
     eng->reclaim_all(eng->completed_epoch);
     const uint64_t safe_ep = eng->safe_reclaim_epoch(eng->completed_epoch);
@@ -627,6 +773,13 @@ void prefix_cache_register_completed_blocks(
         PrefixNode* existing = find_exact_child(
             eng->prefix_cache, seq.prefix_tip_node, blk_tokens, eng->cfg.model_precision_id);
         if (existing) {
+#if KIMI_PARTIAL_TIP_CACHE
+            // A partial resume may have used different prefill boundaries to compute these same tokens.
+            if ((seq.tip_derived || existing->tip_derived) && existing->kv_phys_page != seq.kv_pages[b]) {
+                seq.no_prefix_publish = true;
+                return;
+            }
+#endif
             if (is_tip && ckpt_slot != SCHED_INVALID_SLOT &&
                 existing->kda_ckpt_slot == SCHED_INVALID_SLOT) {
                 existing->kda_ckpt_slot = ckpt_slot;
@@ -650,6 +803,9 @@ void prefix_cache_register_completed_blocks(
         node->parent_id = seq.prefix_tip_node;
         node->key = PrefixBlockKey{seq.prefix_tip_node, hlo, hhi, eng->cfg.model_precision_id};
         std::memcpy(node->tokens, blk_tokens, SCHED_PAGE_TOKENS * sizeof(uint32_t));
+#if KIMI_PARTIAL_TIP_CACHE
+        node->tip_derived = seq.tip_derived;
+#endif
         node->kv_phys_page   = seq.kv_pages[b];
         node->kda_ckpt_slot  = ckpt_slot;
         node->pin_count      = 1u;
@@ -713,6 +869,102 @@ bool kimi::sched::evict_for_sharded_page(SchedEngine* eng, uint32_t owner) {
 
 extern "C" {
 
+#if KIMI_PARTIAL_TIP_CACHE
+uint32_t sched_v7_seq_tip_derived(const SchedEngine* eng, uint32_t sid) {
+    return eng && sid < eng->seqs.size() && eng->seqs[sid].tip_derived;
+}
+
+// The disk chain can only extend an ordinary full checkpoint. Stop before the first
+// RAM-only page, even if its KDA checkpoint has since been thinned.
+uint32_t sched_v7_probe_restore(SchedEngine* eng, const uint32_t* tokens, uint32_t len,
+                                uint32_t* full_blocks, uint32_t* disk_limit) {
+    using namespace kimi::sched;
+    if (!full_blocks || !disk_limit) return 0u;
+    *full_blocks = 0u;
+    if (!eng || !tokens || len < 2u) { *disk_limit = 0u; return 0u; }
+    *disk_limit = std::min({*disk_limit, (len - 1u) >> SCHED_PAGE_SHIFT, eng->cfg.max_seq_pages});
+    *full_blocks = uint32_t(walk_prefix(eng, tokens, *disk_limit, len) + 1);
+    const auto& chain = eng->prefix_cache.match_scratch;
+    for (uint32_t b = 0; b < chain.size(); ++b) {
+        if (chain[b]->tip_derived) { *disk_limit = b; break; }
+    }
+    const uint32_t aligned = *full_blocks * SCHED_PAGE_TOKENS;
+    bool transfer = false;
+    const auto* tip = match_tip(eng, tokens, len, aligned, transfer);
+    return tip ? tip->blocks * SCHED_PAGE_TOKENS + tip->length : aligned;
+}
+
+uint32_t sched_v7_seq_can_cache_tip(const SchedEngine* eng, uint32_t sid) {
+    if (!eng || sid >= eng->seqs.size() || eng->fault != SCHED_OK) return 0u;
+    const auto& seq = eng->seqs[sid];
+    const uint32_t blocks = seq.committed_pos >> SCHED_PAGE_SHIFT;
+    const uint32_t len = seq.committed_pos % SCHED_PAGE_TOKENS;
+    if (!len || (seq.state != SCHED_SEQ_DECODE && seq.state != SCHED_SEQ_FINISHED) ||
+        seq.no_prefix_publish || !seq.pending_spec_kda_slots.empty() ||
+        seq.tokens.size() < seq.committed_pos || seq.kv_pages.size() <= blocks ||
+        seq.prefix_cached_blocks != blocks || seq.pinned_prefix_nodes.size() != blocks) return 0u;
+    const uint32_t root = seq.kda_root_slot;
+    const uint32_t page_idx = eng->kv_pool.index(seq.kv_pages[blocks]);
+    if (root >= eng->kda_pool.total_slots || page_idx >= eng->kv_pool.total_pages ||
+        eng->kv_pool.refcount[page_idx] != 1u) return 0u;
+    // A mirror flush may need a private root. Do not evict other checkpoints to publish an optional tip.
+    if ((eng->kda_pool.refcount[root] != 1u || eng->kda_pool.in_prefix_cache[root]) &&
+        !eng->admission_fits(0u, 1u)) return 0u;
+    // Duplicate radix nodes may contain a different forward pass's page. The KDA snapshot must
+    // accompany precisely the pages that were visible when this sequence produced its tail.
+    for (uint32_t b = 0; b < blocks; ++b) {
+        const auto it = eng->prefix_cache.nodes.find(seq.pinned_prefix_nodes[b]);
+        if (it == eng->prefix_cache.nodes.end() || it->second->kv_phys_page != seq.kv_pages[b]) return 0u;
+    }
+    const auto* tail = seq.tokens.data() + seq.committed_pos - len;
+    for (const auto& tip : eng->prefix_cache.tips) {
+        if (tip.parent == seq.prefix_tip_node && tip.length == len &&
+            !std::memcmp(tip.tokens, tail, len * sizeof(*tail))) return 0u;
+    }
+    return 1u;
+}
+
+SchedStatus sched_v7_seq_release_with_tip(SchedEngine* eng, uint32_t sid, cudaStream_t stream) {
+    using namespace kimi::sched;
+    if (!sched_v7_seq_can_cache_tip(eng, sid)) return sched_v7_seq_release(eng, sid, stream);
+    const auto& seq = eng->seqs[sid];
+    const uint32_t blocks = seq.prefix_cached_blocks;
+    const uint32_t page = seq.kv_pages[blocks];
+    const uint32_t slot = seq.kda_root_slot;
+    if (eng->kda_pool.refcount[slot] != 1u || eng->kda_pool.in_prefix_cache[slot]) {
+        return sched_v7_seq_release(eng, sid, stream);
+    }
+    PartialTip* dest = nullptr;
+    for (auto& tip : eng->prefix_cache.tips) {
+        if (!tip.length) { dest = &tip; break; }
+    }
+    if (!dest) dest = oldest_ready_tip(eng);
+    if (!dest) return sched_v7_seq_release(eng, sid, stream);
+
+    PartialTip fresh{};
+    fresh.parent = seq.prefix_tip_node;
+    fresh.blocks = blocks;
+    fresh.length = seq.committed_pos % SCHED_PAGE_TOKENS;
+    fresh.page = page;
+    fresh.slot = slot;
+    std::memcpy(fresh.tokens, seq.tokens.data() + seq.committed_pos - fresh.length, fresh.length * sizeof(uint32_t));
+    eng->kv_pool.retain(page, true);
+    eng->kda_pool.retain(slot, true);
+    const SchedStatus rc = sched_v7_seq_release(eng, sid, stream);
+    if (rc != SCHED_OK) {
+        eng->kv_pool.release_immediate(page, true);
+        eng->kda_pool.release_immediate(slot, true);
+        return rc;
+    }
+    if (dest->length) drop_ready_tip(eng, *dest);
+    if (fresh.parent) ++eng->prefix_cache.nodes.at(fresh.parent)->pin_count;
+    fresh.ready_epoch = eng->current_epoch;
+    fresh.tick = ++eng->prefix_cache.tick;
+    *dest = fresh;
+    return SCHED_OK;
+}
+#endif
+
 uint64_t sched_v7_prefix_cache_evict_lru(SchedEngine* eng, uint64_t target_free_bytes) {
     if (!eng || target_free_bytes == 0ull) return 0ull;
     // Poll completed GPU events first so already-completed blocks reclaim immediately!
@@ -721,6 +973,15 @@ uint64_t sched_v7_prefix_cache_evict_lru(SchedEngine* eng, uint64_t target_free_
     uint64_t freed_total = 0ull;
 
     while (freed_total < target_free_bytes) {
+#if KIMI_PARTIAL_TIP_CACHE
+        if (auto* tip = kimi::sched::oldest_ready_tip(eng)) {
+            const uint64_t before = eng->used_kv_bytes();
+            const uint32_t slots = eng->kda_pool.used_slots;
+            kimi::sched::drop_ready_tip(eng, *tip);
+            freed_total += before - eng->used_kv_bytes() + (slots - eng->kda_pool.used_slots) * eng->kda_slot_bytes;
+            continue;
+        }
+#endif
         // Prefer oldest unpinned LEAF whose GPU epoch already completed (last_use_epoch <= safe_ep);
         // if none exist, fall back to oldest unpinned leaf (retiring safely behind last_use_epoch!).
         uint64_t victim_ready = 0ull;
@@ -912,6 +1173,13 @@ SchedStatus sched_v7_prefix_cache_commit_restore(
         }
     }
 
+#if KIMI_PARTIAL_TIP_CACHE
+    // Restore transfers ownership below. Reject an incompatible path before consuming its first reservation.
+    kimi::sched::walk_prefix(eng, prompt_tokens, end_block, 0u);
+    for (const auto* node : eng->prefix_cache.match_scratch) {
+        if (node->tip_derived) return SCHED_ERR_STATE;
+    }
+#endif
     // Verify existing L1 ancestor chain [0 .. start_block-1] BEFORE mutating anything.
     uint64_t cur_parent = 0ull;
     for (uint32_t b = 0u; b < start_block; b++) {

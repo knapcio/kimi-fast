@@ -108,8 +108,10 @@ STACK151_SIEVED_FLAGS   := -DKIMI_MLA_SMEM_PITCH17=1 -DKIMI_MLA_KEY_TILES=1 -DKI
 # SCHED_V7_DECISION_POLICY_VERSION (sched_v7/sched_v7.h), so builds that differ in any of them refuse to start together.
 #   make EXTRA_CXXFLAGS=-DKIMI_REPL_HEAD_DEMOTE=1   (demote cached long heads at release, owner-aware admission; default 0;
 #        policy bit 0)
+#   make EXTRA_CXXFLAGS=-DKIMI_PARTIAL_TIP_CACHE=1  (reuse released partial KV pages and KDA roots, four tips; default 0;
+#        policy bit 1; StartupDigest use_prefill_v7 bit 3, in the NVMe fingerprint)
 #   make 'EXTRA_CXXFLAGS=$(P151_SERVING_FLAGS)' build/libkimi_fast.so
-P151_SERVING_FLAGS := -DKIMI_REPL_HEAD_DEMOTE=1
+P151_SERVING_FLAGS := -DKIMI_REPL_HEAD_DEMOTE=1 -DKIMI_PARTIAL_TIP_CACHE=1
 # A change of EXTRA_CXXFLAGS rebuilds the objects (build/extra_cxxflags.stamp).
 EXTRA_CXXFLAGS ?=
 NVCCFLAGS += $(EXTRA_CXXFLAGS)
@@ -201,7 +203,7 @@ SUB_EXTRA = EXTRA_CXXFLAGS="$(EXTRA_CXXFLAGS)"
 src/engine_api.o src/engine_batch.o src/engine_decode.o src/engine_prefill.o: spec_boost_v7/copy_index.hpp spec_boost_v7/seq_irls.hpp \
 	spec_boost_v7/c1_draft_prime.hpp spec_boost_v7/session_history.hpp spec_boost_v7/seq_sam.hpp src/engine_state.h \
 	src/startup_digest.h src/remote_kv_cache.h src/uu_bitmap.h
-src/engine_api.o: spec_boost_v7/spec_horizon.hpp dspark_tree/dspark_passes.h
+src/engine_api.o: sched_v7/prefill_plan.h spec_boost_v7/spec_horizon.hpp dspark_tree/dspark_passes.h
 src/engine_batch.o: src/uu_overlap_probe.h src/uu_union.cuh
 
 # Always recurses: dspark_tree keeps its own flag stamp, so an archive built standalone with other EXTRA_CXXFLAGS is
@@ -392,8 +394,8 @@ test-unit-build: build/test_gumbel_golden build/test_kda_ares_parity build/test_
 	$(MAKE) -C spec_boost_v7 CUDA_HOME="$(CUDA_HOME)" EXTRA_CXXFLAGS="$(EXTRA_CXXFLAGS)" test_spec_horizon_selected_host
 	$(MAKE) -C dspark_tree CUDA_HOME="$(CUDA_HOME)" NVCC="$(NVCC)" $(SUB_EXTRA) test_coupled_gumbel_gpu test_irls_host
 	$(MAKE) -C dspark_tree CUDA_HOME="$(CUDA_HOME)" NVCC="$(NVCC)" $(SUB_EXTRA) test_build_config
-	$(MAKE) -C sched_v7 CUDA_HOME="$(CUDA_HOME)" NVCC="$(NVCC)" CUDA_INC="$(CUDA_INC)" CUDA_LIB="$(CUDA_LIB)" $(SUB_EXTRA) test_sched_v7
-	$(MAKE) -C sched_v7 CUDA_HOME="$(CUDA_HOME)" NVCC="$(NVCC)" CUDA_INC="$(CUDA_INC)" CUDA_LIB="$(CUDA_LIB)" $(SUB_EXTRA) test_repl_head_sched_host
+	$(MAKE) -C sched_v7 CUDA_HOME="$(CUDA_HOME)" NVCC="$(NVCC)" CUDA_INC="$(CUDA_INC)" CUDA_LIB="$(CUDA_LIB)" $(SUB_EXTRA) test_sched_v7 \
+		test_repl_head_sched_host test_onepass_sched_host
 	$(MAKE) -C nvme_cache_v8 test_nvme_cache
 	$(MAKE) -C ctx_v6 CUDA_HOME="$(CUDA_HOME)" NVCC="$(NVCC)" CUDA_LIB="$(CUDA_LIB)" $(SUB_EXTRA) test_ctx_v6
 	$(MAKE) -C dspark_tree CUDA_HOME="$(CUDA_HOME)" NVCC="$(NVCC)" $(SUB_EXTRA) test_dspark_tree
@@ -445,6 +447,7 @@ test-unit: test-unit-build
 	run_step "dspark_tree/test_irls_host" ./dspark_tree/test_irls_host; \
 	run_step "dspark_tree/test_build_config" ./dspark_tree/test_build_config; \
 	run_step "sched_v7/test_repl_head_sched_host" ./sched_v7/test_repl_head_sched_host; \
+	run_step "sched_v7/test_onepass_sched_host" ./sched_v7/test_onepass_sched_host; \
 	run_step "sched_v7/test_sched_v7" ./sched_v7/test_sched_v7 $(if $(filter 1,$(REQUIRE_TAIL_PAGES)),--require-tail-pages,); \
 	run_step "nvme_cache_v8/test_nvme_cache" ./nvme_cache_v8/test_nvme_cache; \
 	if [ -f "$(MODEL_DIR)/dense/exlr8-dense-003.safetensors" ]; then \

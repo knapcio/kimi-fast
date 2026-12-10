@@ -46,6 +46,9 @@ struct PrefixNode {
     uint32_t tokens[SCHED_PAGE_TOKENS] = {};
     uint32_t kv_phys_page = SCHED_INVALID_SLOT;
     uint32_t kda_ckpt_slot = SCHED_INVALID_SLOT;
+#if KIMI_PARTIAL_TIP_CACHE
+    bool tip_derived = false;  // This execution resumed inside a KV page. RAM-only lineage.
+#endif
     uint32_t pin_count = 0;      // Live sequences holding this block or descendants
     uint64_t lru_tick = 0;
     uint64_t last_use_epoch = 0; // Highest GPU epoch that may still read kv_phys_page / kda_ckpt_slot
@@ -82,7 +85,23 @@ struct KdaReclaimScan {
     }
 };
 
+#if KIMI_PARTIAL_TIP_CACHE
+struct PartialTip {
+    uint64_t parent = 0;
+    uint64_t ready_epoch = 0;
+    uint64_t tick = 0;
+    uint32_t blocks = 0;
+    uint32_t length = 0;  // zero marks an empty entry
+    uint32_t tokens[SCHED_PAGE_TOKENS - 1u]{};
+    uint32_t page = SCHED_INVALID_SLOT;
+    uint32_t slot = SCHED_INVALID_SLOT;
+};
+#endif
+
 struct PrefixTreeCache {
+#if KIMI_PARTIAL_TIP_CACHE
+    PartialTip tips[4]{};
+#endif
     uint64_t next_node_id = 1;
     uint64_t tick = 0;
     uint64_t last_thinned_node_id = 0;
@@ -248,7 +267,7 @@ struct KvPagePool {
         }
     }
 
-    // Immediate release ONLY for never-launched rollback pages (never exposed to any GPU kernel!).
+    // Immediate release for rollback or a cache page whose GPU uses have completed.
     void release_immediate(uint32_t page, bool from_prefix = false) {
         uint32_t p = index(page);
         if (p >= total_pages || refcount[p] == 0u) return;
@@ -347,7 +366,7 @@ struct KdaSlabPool {
         if (as_prefix) in_prefix_cache[s] = 1u;
     }
 
-    // Immediate release ONLY for never-launched rollback slots.
+    // Immediate release for rollback or a cache slot whose GPU uses have completed.
     void release_immediate(uint32_t s, bool from_prefix = false) {
         if (s >= total_slots || refcount[s] == 0u) return;
         if (from_prefix) in_prefix_cache[s] = 0u;
@@ -441,6 +460,9 @@ struct SequenceState {
     uint32_t prefix_cached_blocks = 0;  // Number of 256-token blocks already registered/pinned in prefix cache
     // Sticky until release: no further prefix-cache (RAM radix / NVMe) publication of this sequence's KV pages or
     // KDA checkpoints (sched_v7_seq_disable_prefix_publish; --turbo Foveated-EDV draft rows committed).
+#if KIMI_PARTIAL_TIP_CACHE
+    bool tip_derived = false;  // This execution resumed inside a KV page. RAM-only lineage.
+#endif
     bool no_prefix_publish = false;
     std::vector<uint64_t> pinned_prefix_nodes;
 

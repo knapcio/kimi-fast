@@ -17,10 +17,8 @@
 
 #include <algorithm>
 #include <array>
-#include <cmath>
-#if KIMI_REPL_HEAD_DEMOTE
 #include <chrono>
-#endif
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -5488,6 +5486,155 @@ static bool test_republish_checkpointed_tip() {
     return ok;
 }
 
+#if KIMI_PARTIAL_TIP_CACHE
+namespace {
+bool tip_kv_rows(SchedEngine* e, const BatchedStepDescriptor& batch, const BatchActs& acts) {
+    const auto& first = batch.rows[0];
+    const uint32_t n = batch.num_rows;
+    uint32_t local = 0;
+    if (!sched_page_decode_local(first.kv_phys_page, first.abs_pos / SCHED_PAGE_TOKENS, e->cfg.rank,
+                                 e->cfg.world_size, true, &local)) return true;
+    uint32_t rows[SCHED_MAX_BATCH_ROWS], pages[SCHED_MAX_BATCH_ROWS], offs[SCHED_MAX_BATCH_ROWS];
+    for (uint32_t r = 0; r < n; ++r) {
+        rows[r] = r;
+        pages[r] = batch.rows[r].kv_phys_page;
+        offs[r] = batch.rows[r].kv_page_off;
+        if (pages[r] != first.kv_phys_page || offs[r] != first.kv_page_off + r) return false;
+    }
+    for (uint32_t l = 0; l < e->cfg.num_mla_layers; ++l) {
+        if (sched_v7_launch_batched_mla_kv_write(e, l, acts.d_mla_kv, rows, pages, offs, n, nullptr) != SCHED_OK)
+            return false;
+        const size_t page_layer = size_t(local) * e->cfg.num_mla_layers + l;
+        const size_t row = page_layer * SCHED_PAGE_TOKENS + first.kv_page_off;
+        const size_t width = CTX_V6_DSA_DIM * sizeof(__nv_bfloat16);
+        if (cudaMemcpy2DAsync(e->d_dsa_kv_slab + row * CTX_V6_DSA_DIM, width, acts.d_q + l,
+                              KIMI_KDA_OUT_TP6 * sizeof(__nv_bfloat16), width, n,
+                              cudaMemcpyDeviceToDevice, nullptr) != cudaSuccess) return false;
+        // A nonzero sentinel per layer travels with the page even when a follow-up only appends.
+        if (first.kv_page_off == 0 &&
+            cudaMemsetAsync(e->d_kv_page_bounds + page_layer, l + 1u, sizeof(CtxV6PageBounds), nullptr) != cudaSuccess)
+            return false;
+    }
+    return true;
+}
+
+bool tip_prefill(SchedEngine* e, uint32_t sid, BatchActs& acts, const SyntheticKdaLayerWeights& w, bool publish,
+                 const __nv_bfloat16** last_output = nullptr) {
+    while (e->seqs[sid].state == SCHED_SEQ_PREFILL) {
+        BatchedStepDescriptor b{};
+        if (sched_v7_build_batch(e, nullptr, nullptr, nullptr, 64, 0.7f, &b, nullptr) != SCHED_OK ||
+            b.num_seqs != 1 || !b.num_rows) return false;
+        acts.fill_for_batch(b);
+        if (sched_v7_launch_batched_kda_layer(e, &b, 0, acts.d_q, acts.d_k, acts.d_v, acts.d_g, acts.d_fb,
+                acts.d_b, w.d_conv_q, w.d_conv_k, w.d_conv_v, w.d_dt_bias, w.d_a_log, w.d_o_norm,
+                acts.d_out, nullptr) != SCHED_OK || !tip_kv_rows(e, b, acts)) return false;
+        SchedSeqCommitReq cm{};
+        cm.seq_id = sid;
+        cm.accepted_count = b.num_rows;
+        cm.winning_kda_slot = b.rows[b.num_rows - 1u].kda_out_slot;
+        for (uint32_t r = 0; r < b.num_rows; ++r) {
+            cm.accepted_rows[r] = r;
+            cm.accepted_tokens[r] = b.rows[r].token_id;
+        }
+        if (sched_v7_commit_batch(e, &b, &cm, 1, publish, nullptr) != SCHED_OK ||
+            cudaDeviceSynchronize() != cudaSuccess) return false;
+        sched_v7_reclaim_retired_slots(e, b.step_epoch);
+        if (last_output) *last_output = acts.d_out + size_t(b.num_rows - 1u) * KIMI_KDA_OUT_TP6;
+    }
+    return true;
+}
+
+std::vector<uint8_t> tip_snapshot(SchedEngine* e, uint32_t sid) {
+    const auto& s = e->seqs[sid];
+    std::vector<uint8_t> bytes;
+    auto append = [&](const void* src, size_t n) {
+        auto part = read_device_bytes(src, n);
+        bytes.insert(bytes.end(), part.begin(), part.end());
+    };
+    append(e->d_kda_state_slab + size_t(s.kda_root_slot) * SCHED_KDA_STATE_FLOATS, SCHED_KDA_STATE_FLOATS * 4u);
+    append(e->d_kda_conv_slab + size_t(s.kda_root_slot) * SCHED_KDA_CONV_ELEMS, SCHED_KDA_CONV_ELEMS * 2u);
+    const auto* mla = e->d_mla_kv_slab_fp8 ? e->d_mla_kv_slab_fp8 : reinterpret_cast<uint8_t*>(e->d_mla_kv_slab);
+    const size_t mla_width = e->d_mla_kv_slab_fp8 ? SCHED_KV_FP8_MLA_BYTES : CTX_V6_MLA_DIM * 2u;
+    for (uint32_t lp = 0; lp * SCHED_PAGE_TOKENS < s.committed_pos; ++lp) {
+        uint32_t local = 0;
+        if (!sched_page_decode_local(s.kv_pages[lp], lp, e->cfg.rank, e->cfg.world_size, true, &local)) continue;
+        const size_t n = std::min<uint32_t>(SCHED_PAGE_TOKENS, s.committed_pos - lp * SCHED_PAGE_TOKENS);
+        for (uint32_t l = 0; l < e->cfg.num_mla_layers; ++l) {
+            const size_t idx = size_t(local) * e->cfg.num_mla_layers + l;
+            append(mla + idx * SCHED_PAGE_TOKENS * mla_width, n * mla_width);
+            append(e->d_dsa_kv_slab + idx * SCHED_PAGE_TOKENS * CTX_V6_DSA_DIM, n * CTX_V6_DSA_DIM * 2u);
+            append(e->d_kv_page_bounds + idx, sizeof(CtxV6PageBounds));
+        }
+    }
+    return bytes;
+}
+
+bool tip_shape(uint32_t base, uint32_t tail, uint32_t mode, BatchActs& acts, const SyntheticKdaLayerWeights& w) {
+    const uint32_t prior = base + tail, len = prior + 3;
+    std::vector<uint32_t> tokens(len);
+    for (uint32_t i = 0; i < len; ++i) tokens[i] = splitmix64(i) % 50000u;
+    std::vector<uint8_t> reference;
+    for (int tips = 0; tips <= 1; ++tips) {
+        auto cfg = sched_v7_default_config(mode);
+        cfg.rank = (base / SCHED_PAGE_TOKENS) % cfg.world_size;
+        cfg.kv_phys_pages = 96;
+        cfg.repl_kv_pages = 8;
+        cfg.kda_slab_slots = 24;
+        cfg.max_seq_pages = 16;
+        cfg.num_kda_layers = 1;
+        cfg.resident_weights_bytes = 0;
+        SchedEngine* e = nullptr;
+        if (sched_v7_init(&cfg, &e) != SCHED_OK) return false;
+        std::unique_ptr<SchedEngine, decltype(&sched_v7_free)> owner(e, sched_v7_free);
+        if (sched_v7_set_lockstep_reclaim(e, 1u) != SCHED_OK) return false;
+        uint32_t sid = SCHED_INVALID_SEQ;
+        SchedPrefixMatch pm{};
+        if (sched_v7_seq_create(e, tokens.data(), prior, 8, 1, 1, &sid, &pm) != SCHED_OK ||
+            !tip_prefill(e, sid, acts, w, true)) return false;
+        const uint32_t source = e->seqs[sid].kv_pages.back();
+        if ((tips ? sched_v7_seq_release_with_tip(e, sid, nullptr) : sched_v7_seq_release(e, sid, nullptr)) != SCHED_OK)
+            return false;
+        sched_v7_reclaim_retired_slots(e, sched_v7_current_epoch(e));
+        const __nv_bfloat16* last_output = nullptr;
+        if (sched_v7_seq_create(e, tokens.data(), len, 8, 1, 1, &sid, &pm) != SCHED_OK ||
+            pm.matched_tokens != (tips ? prior : base) ||
+            (tips && e->seqs[sid].kv_pages.back() == source) || !tip_prefill(e, sid, acts, w, false, &last_output))
+            return false;
+        auto state = tip_snapshot(e, sid);
+        auto output = read_device_bytes(last_output, KIMI_KDA_OUT_TP6 * sizeof(*last_output));
+        state.insert(state.end(), output.begin(), output.end());
+        if (!tips) reference = std::move(state);
+        else if (state != reference) return false;
+        if (sched_v7_seq_release(e, sid, nullptr) != SCHED_OK) return false;
+    }
+    std::printf("[partial-tip] base=%u tail=%u kv=%s byte_diff=0\n",
+                base, tail, mode == SCHED_KV_BF16_EXACT ? "bf16" : "fp8");
+    return true;
+}
+
+bool test_partial_tip_gpu() {
+    BatchActs acts;
+    SyntheticKdaLayerWeights w;
+    acts.init();
+    w.init(731);
+    bool ok = true;
+    for (auto mode : {SCHED_KV_BF16_EXACT, SCHED_KV_FP8_MLA_BF16_DSA}) {
+        for (const auto shape : {std::pair<uint32_t,uint32_t>{0, 1}, {256, 127}, {2048, 255}}) {
+            if (!tip_shape(shape.first, shape.second, mode, acts, w)) {
+                std::fprintf(stderr, "[partial-tip] FAILED base=%u tail=%u kv=%u\n", shape.first, shape.second,
+                             unsigned(mode));
+                ok = false;
+                break;
+            }
+        }
+    }
+    w.free();
+    acts.free();
+    return ok;
+}
+}  // namespace
+#endif
+
 int main(int argc, char** argv) {
 #if KIMI_REPL_HEAD_DEMOTE
     if (argc == 2 && std::strcmp(argv[1], "--head-demote") == 0) {
@@ -5495,6 +5642,10 @@ int main(int argc, char** argv) {
         return test_head_demotion() && kv64_run_case({"2M", 8192u, 1366u}, &skipped) && !skipped ? 0 : 1;
     }
     if (!test_head_demotion()) return 1;
+#endif
+#if KIMI_PARTIAL_TIP_CACHE
+    if (argc == 2 && std::strcmp(argv[1], "--partial-tip") == 0) return test_partial_tip_gpu() ? 0 : 1;
+    if (!test_partial_tip_gpu()) return 1;
 #endif
     // --require-tail-pages: Test 6 must execute both pool sizes; a skip for lack of GPU memory fails.
     bool require_tail_pages = false;

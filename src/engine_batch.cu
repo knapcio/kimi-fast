@@ -2630,6 +2630,9 @@ int32_t KimiEngine::flush_c1_mirror_to_sched(cudaStream_t st) {
         c1_mirror_seq_id = SCHED_INVALID_SEQ;
         return KIMI_BATCH_OK;
     }
+#if KIMI_PARTIAL_TIP_CACHE
+    if (batch_seqs[sid].tip_mirror_gen != c1_work_gen) return KIMI_BATCH_ERR_STATE;
+#endif
     uint32_t writable_slot = SCHED_INVALID_SLOT;
     SchedStatus wst = sched_v7_prepare_writable_kda_root(sched, sid, &writable_slot, st);
     if (wst != SCHED_OK || writable_slot == SCHED_INVALID_SLOT) {
@@ -2639,6 +2642,9 @@ int32_t KimiEngine::flush_c1_mirror_to_sched(cudaStream_t st) {
     if (!sync_engine_to_kda_slot(writable_slot, st)) {
         return KIMI_BATCH_ERR_CUDA;
     }
+#if KIMI_PARTIAL_TIP_CACHE
+    batch_seqs[sid].tip_root_current = true;
+#endif
     c1_mirror_seq_id = SCHED_INVALID_SEQ;
     return KIMI_BATCH_OK;
 }
@@ -6141,11 +6147,16 @@ bool BatchStep::record_batched_step_body(bool in_graph, uint32_t eff_keys_arg, u
 // Unified C=1..16 Continuous Batching Forward Pass (Batched MLA/DSA, UU Compact KV, CUDA Graph!)
 int32_t KimiEngine::exec_batched_forward_v8(const uint32_t* active_seqs, uint32_t n_active,
                                             KimiBatchSeqResult* out_results) {
+#if !KIMI_PARTIAL_TIP_CACHE
     touch_c1_work();
+#endif
     if (!sched || !graphs_captured) return KIMI_BATCH_ERR_STATE;
     BatchStep step{*this, active_seqs, n_active, out_results};
     auto rc = step.prepare_arena_and_validate();
     if (rc != KIMI_BATCH_OK) return rc;
+#if KIMI_PARTIAL_TIP_CACHE
+    touch_c1_work();  // prepare has flushed the previous mirror.
+#endif
     // Only once the step goes ahead (agreed when prepare voted): a rejected step leaves the C=1 sequence's draft
     // prime as it was, so its next C=1 step drafts as it would have.
     invalidate_dspark_prime();

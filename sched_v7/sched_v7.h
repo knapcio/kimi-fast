@@ -63,7 +63,12 @@ extern "C" {
 #ifndef KIMI_REPL_HEAD_DEMOTE
 #define KIMI_REPL_HEAD_DEMOTE 0
 #endif
-#define SCHED_V7_POLICY_SWITCH_MASK ((KIMI_REPL_HEAD_DEMOTE) ? 1u : 0u)
+// Bit 1, KIMI_PARTIAL_TIP_CACHE: retain up to four released partial pages and their exact recurrent state for
+// follow-up requests.
+#ifndef KIMI_PARTIAL_TIP_CACHE
+#define KIMI_PARTIAL_TIP_CACHE 0
+#endif
+#define SCHED_V7_POLICY_SWITCH_MASK (((KIMI_REPL_HEAD_DEMOTE) ? 1u : 0u) | ((KIMI_PARTIAL_TIP_CACHE) ? 2u : 0u))
 #define SCHED_V7_DECISION_POLICY_VERSION (((KIMI_WIDE_COPY_GATE) ? 8u : 9u) + (SCHED_V7_POLICY_SWITCH_MASK << 8u))
 //
 // One prefill pass per follow-up turn (compile time, `-DKIMI_PREFILL_ONE_PASS=0|1`, default 1; prefill_plan.h).
@@ -247,7 +252,7 @@ typedef struct SchedSeqCommitReq {
 // Prefix-cache lookup result
 typedef struct SchedPrefixMatch {
     uint32_t matched_blocks;     // Number of exact 256-token blocks matched
-    uint32_t matched_tokens;     // matched_blocks * 256
+    uint32_t matched_tokens;     // Full-block tokens plus the restored partial tip, if any
     uint32_t kda_ckpt_slot;      // Exact KDA+conv checkpoint slot at matched_tokens (or INVALID if 0)
     uint64_t cache_node_id;      // Internal radix node id of deepest matched block
 } SchedPrefixMatch;
@@ -314,6 +319,15 @@ SchedStatus sched_v7_seq_create(
 // If the retirement event cannot be created or recorded, waits for `stream` instead. Any other non-OK result
 // (a failed wait, a host allocation failure while queueing the retirements) means nothing was released.
 SchedStatus sched_v7_seq_release(SchedEngine* eng, uint32_t seq_id, cudaStream_t stream);
+#if KIMI_PARTIAL_TIP_CACHE
+uint32_t sched_v7_seq_tip_derived(const SchedEngine* eng, uint32_t sid);
+// Returns the usable RAM match in tokens, its deepest full checkpoint, and a compatible disk search limit.
+uint32_t sched_v7_probe_restore(SchedEngine* eng, const uint32_t* tokens, uint32_t len,
+                                uint32_t* full_blocks, uint32_t* disk_limit);
+// A serving caller with a live KDA mirror must flush it before requesting tip publication.
+uint32_t sched_v7_seq_can_cache_tip(const SchedEngine* eng, uint32_t seq_id);
+SchedStatus sched_v7_seq_release_with_tip(SchedEngine* eng, uint32_t seq_id, cudaStream_t stream);
+#endif
 
 // Inspects a sequence's immutable metadata snapshot.
 SchedStatus sched_v7_seq_info(const SchedEngine* eng, uint32_t seq_id, SchedSeqInfo* out_info);
