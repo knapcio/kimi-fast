@@ -63,6 +63,7 @@
 #include "../src/prefill_moe_dispatch.cuh"
 #if KIMI_PREFILL_DOWN_TWO_PASS
 #include "../src/moe_rs_overlap.cuh"
+#include <functional>
 #endif
 #include "../include/kimi_postwht_pack.cuh"
 #if KIMI_PREFILL_KDA_L2 || KIMI_DSA_GLOBAL_THRESHOLD
@@ -5273,7 +5274,8 @@ static bool t18_case(const MoeTestBufs& b, uint8_t* stage, uint32_t rows, kimi::
         for (int j = 0; j < 2; ++j) {
             const int arm = (j + iter) % 2;
             t.step = arm ? 14u : 28u;
-            cb.ob_step_override = arm ? kimi_v7::moe_prefill_v7_query_down_ob_step(rows, nullptr, 1) : 28u;
+            // Exercise local AUTO in its configured arm, forcing only the comparison arm.
+            cb.ob_step_override = arm == (KIMI_PREFILL_DOWN_TWO_PASS_LOCAL != 0) ? 0u : t.step;
             float* output = arm ? b.d_out2 : b.d_out1;
             // Distinct poison exposes omitted writes, including outputs whose expected bits are zero.
             CHECK_CUDA(cudaMemsetAsync(output, arm ? 0xa5 : 0x5a, size_t(rows) * KIMI_ROUTED_HIDDEN * 4u, b.stream));
@@ -5419,6 +5421,9 @@ struct T18MeshRank {
     MoeTestBufs buf{};
     uint8_t *owner_q{}, *owner_s{}, *gather_q{}, *gather_s{};
     bool side_pending = false;
+    kimi_v7::MoeDownPassCallbacks rs_callbacks{};
+    std::function<void()> last_pack;
+    uint32_t gather_slot{};
 
     uint32_t collect_clean_slots(uint32_t forbid, uint32_t want, uint32_t* out) const {
         return kimi_prefill_v7::collect_prefill_slots(pf_slot_cur, forbid, want, out);
@@ -5430,12 +5435,11 @@ struct T18MeshRank {
         buf.blobs = input.blobs;
         buf.d_lat = input.d_lat;
         buf.sc_ext = &scratch;
-        CHECK_CUDA(cudaStreamCreateWithFlags(&buf.stream, cudaStreamNonBlocking));
+        buf.stream = input.stream;
         CHECK_CUDA(scratch.alloc(true) ? cudaSuccess : cudaErrorMemoryAllocation);
         CHECK_CUDA(cudaMalloc(&buf.d_tids, rows * KIMI_TOP_K * sizeof(uint32_t)));
         CHECK_CUDA(cudaMalloc(&buf.d_tg, rows * KIMI_TOP_K * sizeof(float)));
         t9_set_routing(buf, rows, mem.rank, false);
-        CHECK_CUDA(cudaStreamSynchronize(nullptr));  // finish pageable uploads before the nonblocking rank stream
         overlap.M = rows;
         overlap.comm_mem = &mem;
         overlap.my_rt_rows = kimi_comm_v5_owner_row_count(mem.rank, rows, mem.ranks);
@@ -5459,11 +5463,32 @@ struct T18MeshRank {
             overlap.M, scratch, buf.stream, nullptr, 0u, &cb, 1, 1) ? cudaSuccess : cudaErrorUnknown);
     }
 
+    static void pack(void* user, uint32_t pass, uint32_t count, uint32_t ob0, uint32_t width,
+                     const kimi_v7::MoeV7SignMeta* meta, cudaStream_t st) {
+        auto* rank = static_cast<T11MeshRank*>(user);
+        CHECK_CUDA(count == 2u && pass == uint32_t(rank->overlap.has_prev) && !rank->last_pack &&
+                   ob0 == pass * 14u && width == 14u
+                   ? cudaSuccess : cudaErrorInvalidValue);
+        auto send = [=] {
+            rank->rs_callbacks.pack_postwht(rank->rs_callbacks.user, pass, count, ob0, width, meta, st);
+        };
+        // Pass 0 only sends. Pass 1 also waits for every rank's pass 0.
+        // Its Q14 slice and sign metadata stay live in this rank's private scratch.
+        if (pass == 0u) send();
+        else rank->last_pack = send;
+    }
+
+    bool comm_ok(CommV5SimMesh* mesh) const {
+        const auto err = kimi_comm_v5_sim_get_error(mesh, mem.rank);
+        if (err != COMM_V5_OK) std::fprintf(stderr, "[11] SimMesh rank=%u comm_error=%d\n", mem.rank, int(err));
+        return err == COMM_V5_OK;
+    }
+
     void free() {
         scratch.free();
         cudaFree(buf.d_tids); cudaFree(buf.d_tg); cudaFree(buf.d_out2);
         cudaFree(overlap.owner_rt); cudaFree(owner_q); cudaFree(owner_s);
-        cudaFree(gather_q); cudaFree(gather_s); cudaStreamDestroy(buf.stream);
+        cudaFree(gather_q); cudaFree(gather_s);
     }
 };
 
@@ -5493,18 +5518,31 @@ static bool t18_mesh(const MoeTestBufs& b, const __nv_bfloat16* norm) {
     CHECK_CUDA(cudaStreamSynchronize(b.stream));
     const auto expected_q = t10_d2h(ref_q, n);
     const auto expected_s = t10_d2h(ref_s, n / 32u);
+    // On one GPU submit each collective's sends for every rank before the first peer wait.
+    // This also permits lazy kernel loading without synchronizing behind an unmatched wait.
     for (auto& rank : ranks) {
-        auto cb = rank.overlap.callbacks(rank, kimi_v7::moe_prefill_v7_query_down_ob_step(rows));
-        rank.launch(cb);
-        CHECK_CUDA(rank.overlap.join_err);
-        rank.overlap.finish(norm, rank.owner_q, rank.owner_s, rank.gather_q, rank.gather_s,
-                            kimi_comm_v5_owner_row_count(0u, rows, T9_RANKS), rank.buf.stream);
+        rank.rs_callbacks = rank.overlap.callbacks(rank, kimi_v7::moe_prefill_v7_query_down_ob_step(rows));
+        kimi_v7::MoeDownPassCallbacks phased = rank.rs_callbacks;
+        phased.user = &rank;
+        phased.pack_postwht = &T11MeshRank::pack;
+        phased.on_pass_done = nullptr;
+        rank.launch(phased);
+        CHECK_CUDA(rank.last_pack ? cudaSuccess : cudaErrorInvalidValue);
     }
+    for (auto& rank : ranks) {
+        rank.last_pack();
+        CHECK_CUDA(rank.overlap.join_err);
+    }
+    const uint32_t max_owner_rows = kimi_comm_v5_owner_row_count(0u, rows, T9_RANKS);
+    for (auto& rank : ranks)
+        rank.gather_slot = rank.overlap.send_gather(norm, rank.owner_q, rank.owner_s, max_owner_rows, b.stream);
+    for (auto& rank : ranks)
+        rank.overlap.wait_gather(rank.gather_q, rank.gather_s, max_owner_rows, rank.gather_slot, b.stream);
+    CHECK_CUDA(cudaStreamSynchronize(b.stream));
     uint64_t owner_diff = 0, gather_diff = 0;
     bool ok = true;
     for (auto& rank : ranks) {
-        CHECK_CUDA(cudaStreamSynchronize(rank.buf.stream));
-        ok &= kimi_comm_v5_sim_get_error(mesh, rank.mem.rank) == COMM_V5_OK;
+        ok &= rank.comm_ok(mesh);
         ok &= rank.overlap.has_prev2 && rank.overlap.prev2_slot == 7u && rank.overlap.prev_slot == 1u &&
               rank.ga_live_mask == 4u && rank.pf_slot_cur == 3u;
         const size_t offset = kimi_comm_v5_owner_row_begin(rank.mem.rank, rows, T9_RANKS) * KIMI_ROUTED_HIDDEN;
@@ -5519,13 +5557,19 @@ static bool t18_mesh(const MoeTestBufs& b, const __nv_bfloat16* norm) {
 #if KIMI_PREFILL_DOWN_TWO_PASS_CHECK
     // A checker failure on rank 3 must be visible to all six chunk committers.
     for (int bad_rank : {-1, 3}) {
+        uint32_t slots[T9_RANKS];
         for (auto& rank : ranks)
-            kimi_prefill_v7::vote_down_check(rank, &rank.mem, rank.scratch.down_reference,
-                                             int(rank.mem.rank) != bad_rank, rank.buf.stream);
+            slots[rank.mem.rank] = kimi_prefill_v7::send_down_check_vote(rank, &rank.mem, rank.scratch.down_reference,
+                                                                         int(rank.mem.rank) != bad_rank, b.stream);
+        for (auto& rank : ranks)
+            kimi_comm_v5_prefill_owner_reduce_send_f32(&rank.mem, nullptr, 1u, 1u, slots[rank.mem.rank], b.stream);
+        for (auto& rank : ranks)
+            kimi_prefill_v7::finish_down_check_vote(rank, &rank.mem, rank.scratch.down_reference,
+                                                    slots[rank.mem.rank], b.stream);
+        CHECK_CUDA(cudaStreamSynchronize(b.stream));
         for (auto& rank : ranks) {
-            CHECK_CUDA(cudaStreamSynchronize(rank.buf.stream));
             ok &= t10_d2h(rank.scratch.down_reference, 1u)[0] == (bad_rank < 0 ? 0.f : 1.f);
-            ok &= kimi_comm_v5_sim_get_error(mesh, rank.mem.rank) == COMM_V5_OK;
+            ok &= rank.comm_ok(mesh);
         }
     }
 #endif

@@ -233,10 +233,11 @@ P151_LONGCTX_ARITH_FLAGS := -DKIMI_MLA_RANK_PARTIAL_LSE=1
 #   make EXTRA_CXXFLAGS=-DKIMI_PREFILL_SKIP_PLACEHOLDER_ROWS=1 (replicated prefill router sends only owner candidates,
 #        bit-exact, default 0, startup config_flags bit 15). Add -DKIMI_PREFILL_SKIP_PLACEHOLDER_ROWS_CHECK=1
 #        for dense replay and mismatch counts (config_flags bit 14). Both modes preserve the NVMe fingerprint.
-#   make EXTRA_CXXFLAGS=-DKIMI_PREFILL_DOWN_TWO_PASS=1 (two 14-block post-WHT Down slices at 512..1170 rows;
-#        default 0. Bit-exact; ranks agree on the ReduceScatter wire layout (config_flags bit 13, the check build
-#        also bit 12), outside the NVMe fingerprint; test_prefill_v7 test 18)
+#   make EXTRA_CXXFLAGS=-DKIMI_PREFILL_DOWN_TWO_PASS=1 (two 14-block post-WHT Down slices for ReduceScatter at
+#        512..1170 rows; default 0. Bit-exact; ranks agree on the ReduceScatter wire layout (StartupDigest switch_flags
+#        bit 7, the check build also bit 8), outside the NVMe fingerprint; test_prefill_v7 test 18)
 #   Add -DKIMI_PREFILL_DOWN_TWO_PASS_CHECK=1 to compare both Down schedules and report [down-check] counters.
+#   Add -DKIMI_PREFILL_DOWN_TWO_PASS_LOCAL=1 to also split standalone Down (slower on GB10; no wire change).
 #   make EXTRA_CXXFLAGS=-DKIMI_PREFILL_SUPERCHUNK=1 (default 0: combine 2..4 complete 4096-row sharded C=1
 #        chunks on a common attention path; reserve the largest mesh workspace before sizing the KV pool;
 #        test_prefill_v7 test 19, build/test_superchunk_tp6)

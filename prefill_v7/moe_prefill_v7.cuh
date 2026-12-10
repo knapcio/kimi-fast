@@ -217,6 +217,7 @@ struct MoeDownPassCallbacks {
 bool     launch_moe_v7_verify_signs(const uint8_t* moe_blobs, MoeV7SignMeta* d_out_meta,
                                     bool check_in, bool check_out, cudaStream_t stream,
                                     kimi::MoeLayout layout = kimi::MoeLayout::Full);
+// Slice width for planning the ReduceScatter callbacks before launching Down.
 uint32_t moe_prefill_v7_query_down_ob_step(uint32_t M, int* out_scatter_mode = nullptr,
                                            int postwht_override = -1);
 
