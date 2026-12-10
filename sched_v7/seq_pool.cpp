@@ -181,12 +181,16 @@ bool SchedEngine::ensure_admission(uint32_t need_kv_pages, uint32_t need_kda_slo
     // A sequence whose pages are all replicated keeps a batch on the local attention path, so a head page takes a
     // replicated page whenever evicting cached replicated leaves that nothing else references can free one. Leaves
     // holding sharded pages are never evicted for this; without an eligible leaf the head page falls back to sharded.
-    if (repl_head_evict && head_pages > kv_pool.repl_free.size()) {
-        kimi::sched::prefix_cache_evict_repl_leaves(this, head_pages);
-    }
-
+    // Runs again after every LRU eviction below: evicting a sharded tail for total room can leave its replicated
+    // parent an eligible leaf.
+    auto top_up_replicas = [&]() {
+        if (repl_head_evict && head_pages > kv_pool.repl_free.size()) {
+            kimi::sched::prefix_cache_evict_repl_leaves(this, head_pages);
+        }
+    };
     auto fits = [&]() -> bool { return admission_fits(need_kv_pages, need_kda_slots, head_pages); };
 
+    top_up_replicas();
     if (fits()) return true;
 
     // 2) Evict unreferenced LRU prefix-cache leaf blocks one by one until admission succeeds!
@@ -194,6 +198,7 @@ bool SchedEngine::ensure_admission(uint32_t need_kv_pages, uint32_t need_kda_slo
         uint64_t freed = sched_v7_prefix_cache_evict_lru(this, 1ull);
         reclaim_all(completed_epoch);
         if (freed == 0ull) break;
+        top_up_replicas();
     }
     return fits();
 }
@@ -443,6 +448,7 @@ SchedStatus sched_v7_init(const SchedConfig* cfg, SchedEngine** out_eng) {
         }
         eng->prefix_cache.match_scratch.reserve(cfg->max_seq_pages);
         eng->prefix_cache.reclaim_scan.reserve(eng->kv_pool.total_pages);
+        eng->prefix_cache.repl_heap.reserve(eng->kv_pool.total_pages);
     } catch (const std::bad_alloc&) {
         // Free the partly built host containers (nothing is on the GPU yet) and rethrow: callers treat
         // SCHED_ERR_OOM as a recoverable device-memory shortfall, while a host allocation failure must
@@ -571,8 +577,6 @@ void sched_v7_get_mem_usage(const SchedEngine* eng, SchedMemUsage* out) {
     out->kda_slots_used         = eng->kda_pool.used_slots;
     out->kda_slots_retired_pending = static_cast<uint32_t>(eng->kda_pool.retired.size());
     out->kv_pages_retired_pending  = static_cast<uint32_t>(eng->kv_pool.retired.size());
-    out->repl_head_evictions       = eng->repl_head_evictions;
-    out->repl_head_fallbacks       = eng->kv_pool.head_sharded_fallbacks;
 
     uint64_t prefix_kv_bytes = 0u;
     for (uint32_t p = 0u; p < eng->kv_pool.total_pages; p++) {
@@ -601,6 +605,11 @@ void sched_v7_get_mem_usage(const SchedEngine* eng, SchedMemUsage* out) {
         else if (s.state == SCHED_SEQ_QUEUED) out->queued_seqs++;
         else if (s.state == SCHED_SEQ_RETIRED) out->seqs_retired_pending++;
     }
+}
+
+void sched_v7_get_repl_head_stats(const SchedEngine* eng, uint64_t* out_evictions, uint64_t* out_sharded_heads) {
+    if (out_evictions) *out_evictions = eng ? eng->repl_head_evictions : 0u;
+    if (out_sharded_heads) *out_sharded_heads = eng ? eng->kv_pool.head_sharded_fallbacks : 0u;
 }
 
 SchedStatus sched_v7_seq_create(

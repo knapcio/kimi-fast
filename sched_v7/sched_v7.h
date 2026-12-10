@@ -154,8 +154,6 @@ typedef struct SchedMemUsage {
     uint32_t queued_seqs;
     uint32_t kv_pages_retired_pending;
     uint32_t seqs_retired_pending;
-    uint64_t repl_head_evictions;  // prefix-cache leaves evicted to give a head page a replicated page
-    uint64_t repl_head_fallbacks;  // head pages (logical page < 8) allocated sharded: the replicated pool was empty
 } SchedMemUsage;
 
 // Unified physical allocation plan & memory-ceiling ledger
@@ -272,6 +270,10 @@ SchedStatus sched_v7_compute_physical_plan(const SchedConfig* cfg, SchedPhysical
 SchedStatus sched_v7_init(const SchedConfig* cfg, SchedEngine** out_eng);
 void        sched_v7_free(SchedEngine* eng);
 void        sched_v7_get_mem_usage(const SchedEngine* eng, SchedMemUsage* out_usage);
+// Replicated head-page counters, O(1): prefix-cache leaves evicted to give a head page (logical page < 8) a replicated
+// page, and head pages allocated sharded while the world has a replicated pool (by the allocator because the pool was
+// empty, or by an NVMe restore, which restores sharded pages only). Lockstep state: equal on every rank.
+void        sched_v7_get_repl_head_stats(const SchedEngine* eng, uint64_t* out_evictions, uint64_t* out_sharded_heads);
 void        sched_v7_get_physical_plan(const SchedEngine* eng, SchedPhysicalPlan* out_plan);
 
 // Computes per-page byte footprint for 24 MLA layers (sharded across world_size).

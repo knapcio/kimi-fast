@@ -1403,7 +1403,10 @@ SchedStatus sched_v7_c1_finalize_step(
 
 // A merged pass is admitted only if its extra pages and checkpoint slots are free now: KV pages up to `pass_end`,
 // `n_ckpt` checkpoint slots and a copy-on-write root if the root is shared, all without reclaiming a prefix-cache
-// entry, so it never takes more than the chunk plan would at this moment plus what is idle.
+// entry, so it never takes more than the chunk plan would at this moment plus what is idle. That holds for the engine's
+// merged passes, which start at token 2048 or later (SchedV7C1MergeLimits::min_start), so they take no head page. A
+// merge with head pages beyond the free replicated pool would make its prepare evict cached replicated leaves
+// (ensure_admission), which an unprepare does not restore.
 static bool c1_merged_pass_fits(SchedEngine* eng, const kimi::sched::SequenceState& seq, uint32_t pass_end,
                                 uint32_t n_ckpt) {
     const uint32_t need_pages = (pass_end + SCHED_PAGE_TOKENS - 1u) >> SCHED_PAGE_SHIFT;

@@ -7,7 +7,10 @@
 //   - a cached entry that a live sequence shares is not evicted;
 //   - a cached entry with sharded pages is not evicted to obtain replicated pages: the head page falls back to sharded
 //     until total memory pressure has evicted its sharded tail;
-//   - two schedulers of different ranks fed the same calls end with identical pools, caches and page tables.
+//   - when total room evicts a cached prefix's sharded tail, its replicated parent is evicted for the head page in the
+//     same admission;
+//   - two schedulers of different ranks fed the same calls end with identical pools, caches and page tables;
+//   - the single-pass eviction picks the same victims in the same order as a fresh scan before every victim.
 #include "sched_v7.h"
 #include "sched_internal.h"
 
@@ -94,15 +97,15 @@ void release(SchedEngine* e, uint32_t sid) {
 }
 
 uint64_t evictions(const SchedEngine* e) {
-    SchedMemUsage u{};
-    sched_v7_get_mem_usage(e, &u);
-    return u.repl_head_evictions;
+    uint64_t n = 0;
+    sched_v7_get_repl_head_stats(e, &n, nullptr);
+    return n;
 }
 
 uint64_t fallbacks(const SchedEngine* e) {
-    SchedMemUsage u{};
-    sched_v7_get_mem_usage(e, &u);
-    return u.repl_head_fallbacks;
+    uint64_t n = 0;
+    sched_v7_get_repl_head_stats(e, nullptr, &n);
+    return n;
 }
 
 // Page accounting: free + used = total, and every replicated page is either free or referenced.
@@ -252,6 +255,39 @@ void test_long_entry_not_evicted() {
                 (unsigned long long)fallbacks(e.get()));
 }
 
+// (c2) Total room first evicts the oldest leaf, the sharded tail of a cached 9-page prefix; that leaves the prefix's
+// last replicated page an eligible leaf, and the same admission evicts it for the head page instead of handing out a
+// sharded page.
+void test_lru_exposes_replica() {
+    SchedConfig cfg = sched_v7_default_config(SCHED_KV_BF16_EXACT);
+    cfg.world_size = kWorld;
+    cfg.allocate_gpu_slabs = 0;
+    cfg.kv_phys_pages = 12;
+    cfg.repl_kv_pages = 8;
+    cfg.max_seq_pages = 64;
+    cfg.num_kda_layers = 1;
+    cfg.num_mla_layers = 1;
+    SchedEngine* raw = nullptr;
+    CHECK(sched_v7_init(&cfg, &raw) == SCHED_OK);
+    if (!raw) return;
+    EnginePtr e(raw, sched_v7_free);
+    sched_v7_set_lockstep_reclaim(raw, 1u);
+    const uint32_t l = run_prefill(raw, make_prompt(9u * kPage, 650u));
+    CHECK(l != SCHED_INVALID_SEQ && repl_heads(raw, l) == 8u);
+    release(raw, l);
+    // A live 11-page sequence takes the other 11 sharded pages (its heads fall back: nothing replicated is eligible).
+    const uint32_t hog = run_prefill(raw, make_prompt(11u * kPage, 651u));
+    CHECK(hog != SCHED_INVALID_SEQ && repl_heads(raw, hog) == 0u && fallbacks(raw) == 8u);
+    CHECK(raw->kv_pool.free_count() == 0u);
+    const uint32_t s = run_prefill(raw, make_prompt(2u * kPage, 652u));
+    CHECK(s != SCHED_INVALID_SEQ && repl_heads(raw, s) == 2u);
+    CHECK(evictions(raw) == 2u && fallbacks(raw) == 8u);
+    CHECK(sched_v7_prefix_cache_num_blocks(raw) == 6u + 11u + 2u);  // l's first 6, hog's 11, s's 2
+    CHECK(pool_consistent(raw));
+    std::printf("  total-room eviction exposes a replicated leaf: head pages replicated=%u, evictions %llu\n",
+                repl_heads(raw, s), (unsigned long long)evictions(raw));
+}
+
 // Everything the scheduler decides from: pools, retirement queue, cache nodes, sequences and counters.
 struct Snapshot {
     std::vector<uint32_t> repl_free, refcount;
@@ -326,13 +362,107 @@ void test_rank_determinism() {
                 (unsigned long long)fallbacks(a.get()), sched_v7_prefix_cache_num_blocks(a.get()));
 }
 
+// The eviction before the single-pass heap: a fresh scan of every node before each victim.
+uint32_t reference_evict_repl_leaves(SchedEngine* e, uint32_t want_free) {
+    uint32_t evicted = 0;
+    while (e->kv_pool.repl_free.size() < want_free) {
+        const uint64_t safe_ep = e->safe_reclaim_epoch(e->completed_epoch);
+        const kimi::sched::PrefixNode* victim = nullptr;
+        for (const auto& kv : e->prefix_cache.nodes) {
+            const kimi::sched::PrefixNode* nd = kv.second.get();
+            if (!kimi::sched::prefix_cache_repl_leaf_evictable(e, nd, safe_ep)) continue;
+            if (!victim || std::tie(nd->lru_tick, nd->node_id) < std::tie(victim->lru_tick, victim->node_id)) {
+                victim = nd;
+            }
+        }
+        if (!victim) break;
+        const size_t before = e->kv_pool.repl_free.size();
+        if (!kimi::sched::prefix_cache_evict_leaf(e, victim->node_id)) break;
+        e->reclaim_all(e->completed_epoch);
+        ++evicted;
+        ++e->repl_head_evictions;
+        if (e->kv_pool.repl_free.size() <= before) break;
+    }
+    return evicted;
+}
+
+// A branching cache built without replica eviction: shared base prefixes with page-aligned tails of several lengths,
+// follow-ups that hit a base (re-ticking its nodes, so parents can be newer than their children), short and long
+// requests, at most 12 live, all released at the end.
+void branching_load(SchedEngine* e, uint32_t seed) {
+    e->repl_head_evict = false;
+    uint32_t x = seed * 2654435761u + 1u;
+    auto rnd = [&x](uint32_t n) { x = x * 1664525u + 1013904223u; return (x >> 8) % n; };
+    std::vector<std::vector<uint32_t>> bases;
+    for (uint32_t b = 0; b < 5; b++) bases.push_back(make_prompt((1u + rnd(6)) * kPage, 3000u + seed * 10u + b));
+    std::deque<uint32_t> running;
+    for (uint32_t i = 0; i < 60; i++) {
+        if (running.size() == 12u || (running.size() > 0u && rnd(3) == 0u)) {
+            release(e, running.front());
+            running.pop_front();
+        }
+        std::vector<uint32_t> p;
+        if (rnd(4) == 0u) {
+            p = make_prompt((1u + rnd(3)) * kPage, 4000u + seed * 100u + i);
+        } else {
+            p = bases[rnd(uint32_t(bases.size()))];
+            const std::vector<uint32_t> t = make_prompt(rnd(5) * kPage + (rnd(2) ? 0u : 37u), 5000u + seed * 100u + i);
+            p.insert(p.end(), t.begin(), t.end());
+        }
+        const uint32_t sid = run_prefill(e, p);
+        CHECK(sid != SCHED_INVALID_SEQ);
+        if (sid != SCHED_INVALID_SEQ) running.push_back(sid);
+    }
+    while (!running.empty()) {
+        release(e, running.front());
+        running.pop_front();
+    }
+    e->repl_head_evict = true;
+}
+
+// (e) The single-pass heap evicts the same leaves in the same order as a fresh scan per victim: for every shortfall
+// k on branching caches, the pools (replicated free list order = victim order), caches and counters are identical.
+void test_heap_matches_reference() {
+    uint32_t cases = 0, max_k = 0, parents_exposed = 0;
+    for (uint32_t seed = 1; seed <= 6; seed++) {
+        auto probe = make_engine(64u);
+        CHECK(probe != nullptr);
+        if (!probe) return;
+        branching_load(probe.get(), seed);
+        const uint32_t cached_repl = 64u - uint32_t(probe->kv_pool.repl_free.size());
+        for (uint32_t k = 1; k <= cached_repl + 1u; k++) {
+            auto a = make_engine(64u), b = make_engine(64u);
+            CHECK(a && b);
+            if (!a || !b) return;
+            branching_load(a.get(), seed);
+            branching_load(b.get(), seed);
+            const uint32_t want = uint32_t(a->kv_pool.repl_free.size()) + k;
+            uint32_t eligible0 = 0;
+            for (const auto& kv : a->prefix_cache.nodes) {
+                eligible0 += kimi::sched::prefix_cache_repl_leaf_evictable(a.get(), kv.second.get(), a->completed_epoch);
+            }
+            const uint32_t na = kimi::sched::prefix_cache_evict_repl_leaves(a.get(), want);
+            const uint32_t nb = reference_evict_repl_leaves(b.get(), want);
+            CHECK(na == nb);
+            CHECK(snapshot(a.get()) == snapshot(b.get()));
+            cases++;
+            max_k = std::max(max_k, na);
+            if (na > eligible0) parents_exposed++;  // took parents that became leaves during the call
+        }
+    }
+    std::printf("  single-pass heap vs a scan per victim: %u cases identical, up to %u victims per call, %u calls "
+                "took parents exposed during the call\n", cases, max_k, parents_exposed);
+}
+
 }  // namespace
 
 int main() {
     test_short_requests_window();
     test_shared_entry_kept();
     test_long_entry_not_evicted();
+    test_lru_exposes_replica();
     test_rank_determinism();
+    test_heap_matches_reference();
     if (g_failures != 0) {
         std::fprintf(stderr, "test_repl_head_sched_host: %d failure(s)\n", g_failures);
         return 1;

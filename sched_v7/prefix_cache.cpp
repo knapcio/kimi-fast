@@ -6,6 +6,7 @@
 
 #include <algorithm>
 #include <cstring>
+#include <functional>
 #include <limits>
 #include <memory>
 #include <new>
@@ -371,12 +372,31 @@ bool tip_takes_new_ckpt(const SchedEngine* eng, const SequenceState& seq, uint32
 
 }  // namespace
 
-// Removes the unpinned leaf `victim_id` from the tree and its hash index and drops the cache's references to its KV
-// page and KDA checkpoint, retired behind the node's last GPU use: if that epoch has completed, the caller's next
-// reclaim returns them to their free lists; otherwise in-flight GPU work keeps them until it completes.
-static bool evict_leaf(SchedEngine* eng, uint64_t victim_id) {
+bool prefix_cache_evict_leaf(SchedEngine* eng, uint64_t victim_id) {
     auto it = eng->prefix_cache.nodes.find(victim_id);
     if (it == eng->prefix_cache.nodes.end()) return false;
+    // Queue the retirements of the references that drop to zero first, the only step that can fail (host allocation):
+    // on failure nothing has changed. The releases below then do not queue again. Same entries as release_safe queues.
+    const PrefixNode& v = *it->second;
+    KvPagePool& kv = eng->kv_pool;
+    KdaSlabPool& kda = eng->kda_pool;
+    const uint32_t kv_i = (v.kv_phys_page != SCHED_INVALID_SLOT) ? kv.index(v.kv_phys_page) : kv.total_pages;
+    const bool kv_last = kv_i < kv.total_pages && kv.refcount[kv_i] == 1u;
+    const uint32_t slot = v.kda_ckpt_slot;
+    const bool kda_last = slot < kda.total_slots && kda.refcount[slot] == 1u;
+    bool kv_queued = false;
+    try {
+        if (kv_last) {
+            kv.retired.push_back(RetiredKvPage{v.kv_phys_page, v.last_use_epoch});
+            kv_queued = true;
+        }
+        if (kda_last) kda.retired.push_back(RetiredKdaSlot{slot, std::max(kda.last_gpu_use_epoch[slot], v.last_use_epoch)});
+    } catch (const std::bad_alloc&) {
+        if (kv_queued) kv.retired.pop_back();
+        eng->note_fault(SCHED_ERR_OOM);  // the other ranks may evict this leaf
+        return false;
+    }
+
     auto victim = std::move(it->second);
     eng->prefix_cache.nodes.erase(it);
     eng->prefix_cache.reclaim_scan.valid = false;
@@ -399,41 +419,66 @@ static bool evict_leaf(SchedEngine* eng, uint64_t victim_id) {
     }
 
     if (victim->kv_phys_page != SCHED_INVALID_SLOT) {
-        eng->kv_pool.release_safe(victim->kv_phys_page, victim->last_use_epoch, true);
+        kv.release_safe(victim->kv_phys_page, victim->last_use_epoch, true, false);
     }
     if (victim->kda_ckpt_slot != SCHED_INVALID_SLOT) {
-        eng->kda_pool.release_safe(victim->kda_ckpt_slot, victim->last_use_epoch, true);
+        kda.release_safe(victim->kda_ckpt_slot, victim->last_use_epoch, true, false);
     }
     return true;
+}
+
+bool prefix_cache_repl_leaf_evictable(const SchedEngine* eng, const PrefixNode* nd, uint64_t safe_ep) {
+    if (nd->pin_count != 0u || !nd->children.empty() || nd->last_use_epoch > safe_ep) return false;
+    const uint32_t page = nd->kv_phys_page;
+    if (page == SCHED_INVALID_SLOT || (page & SCHED_PAGE_REPL_BIT) == 0u) return false;
+    const uint32_t i = eng->kv_pool.index(page);
+    return i < eng->kv_pool.total_pages && eng->kv_pool.refcount[i] == 1u;
 }
 
 uint32_t prefix_cache_evict_repl_leaves(SchedEngine* eng, uint32_t want_free) {
     if (!eng) return 0u;
     KvPagePool& pool = eng->kv_pool;
+    if (pool.repl_free.size() >= want_free) return 0u;
+    // Fixed for the call: replicated pages exist only with world_size > 1, where the engine runs in lockstep_reclaim
+    // mode, safe_ep == completed_epoch on every rank and the reclaims below do not advance it.
+    const uint64_t safe_ep = eng->safe_reclaim_epoch(eng->completed_epoch);
+    // Min-heap of eligible leaves by (lru_tick, node id), built in one pass. An eviction changes the eligibility of
+    // no node but the victim's parent (it may have lost its last child; refcounts, pins and epochs of other nodes are
+    // untouched), so pushing that parent when it qualifies picks the same victims, in the same order, as a fresh scan
+    // before every eviction.
+    auto& heap = eng->prefix_cache.repl_heap;
+    const auto later = std::greater<std::pair<uint64_t, uint64_t>>();
     uint32_t evicted = 0u;
-    while (pool.repl_free.size() < want_free) {
-        // In lockstep_reclaim mode safe_ep == completed_epoch, so every rank sees the same eligible leaves.
-        const uint64_t safe_ep = eng->safe_reclaim_epoch(eng->completed_epoch);
-        const PrefixNode* victim = nullptr;
+    try {
+        heap.clear();
         for (const auto& kv : eng->prefix_cache.nodes) {
             const PrefixNode* nd = kv.second.get();
-            if (nd->pin_count != 0u || !nd->children.empty() || nd->last_use_epoch > safe_ep) continue;
-            const uint32_t page = nd->kv_phys_page;
-            if (page == SCHED_INVALID_SLOT || (page & SCHED_PAGE_REPL_BIT) == 0u) continue;
-            const uint32_t i = pool.index(page);
-            if (i >= pool.total_pages || pool.refcount[i] != 1u) continue;
-            if (!victim || std::tie(nd->lru_tick, nd->node_id) < std::tie(victim->lru_tick, victim->node_id)) {
-                victim = nd;
+            if (prefix_cache_repl_leaf_evictable(eng, nd, safe_ep)) heap.emplace_back(nd->lru_tick, nd->node_id);
+        }
+        std::make_heap(heap.begin(), heap.end(), later);
+        while (pool.repl_free.size() < want_free && !heap.empty()) {
+            std::pop_heap(heap.begin(), heap.end(), later);
+            const uint64_t id = heap.back().second;
+            heap.pop_back();
+            auto it = eng->prefix_cache.nodes.find(id);
+            if (it == eng->prefix_cache.nodes.end()) continue;  // not reached: each node is pushed once
+            const uint64_t parent_id = it->second->parent_id;
+            const size_t free_before = pool.repl_free.size();
+            if (!prefix_cache_evict_leaf(eng, id)) break;
+            eng->reclaim_all(eng->completed_epoch);
+            ++evicted;
+            ++eng->repl_head_evictions;
+            if (pool.repl_free.size() <= free_before) break;  // not reached: the page had no pending GPU use
+            auto pit = (parent_id != 0ull) ? eng->prefix_cache.nodes.find(parent_id) : eng->prefix_cache.nodes.end();
+            if (pit != eng->prefix_cache.nodes.end() && prefix_cache_repl_leaf_evictable(eng, pit->second.get(), safe_ep)) {
+                heap.emplace_back(pit->second->lru_tick, parent_id);
+                std::push_heap(heap.begin(), heap.end(), later);
             }
         }
-        if (!victim) break;
-        const size_t free_before = pool.repl_free.size();
-        if (!evict_leaf(eng, victim->node_id)) break;
-        eng->reclaim_all(eng->completed_epoch);
-        ++evicted;
-        ++eng->repl_head_evictions;
-        if (pool.repl_free.size() <= free_before) break;  // not reached: the page had no pending GPU use
+    } catch (const std::bad_alloc&) {
+        eng->note_fault(SCHED_ERR_OOM);  // not reached: the heap holds at most one entry per node, reserved at init
     }
+    heap.clear();
     return evicted;
 }
 
@@ -663,7 +708,7 @@ uint64_t sched_v7_prefix_cache_evict_lru(SchedEngine* eng, uint64_t target_free_
 
         uint64_t kv_before = eng->used_kv_bytes();
         uint32_t kda_before = eng->kda_pool.used_slots;
-        if (!kimi::sched::evict_leaf(eng, victim_id)) break;
+        if (!kimi::sched::prefix_cache_evict_leaf(eng, victim_id)) break;
         eng->reclaim_all(eng->completed_epoch);
 
         uint64_t freed_this = (kv_before - eng->used_kv_bytes()) +
@@ -783,6 +828,9 @@ SchedStatus sched_v7_prefix_cache_prepare_restore(
             out_kv_pages[i] = SCHED_INVALID_SLOT;
         }
         return SCHED_ERR_ADMISSION;
+    }
+    if (eng->kv_pool.total_pages > eng->kv_pool.sharded_pages) {
+        eng->kv_pool.head_sharded_fallbacks += kimi::sched::KvPagePool::head_pages(start_block, num_blocks);
     }
     *out_kda_slot = kda_slot;
     return SCHED_OK;

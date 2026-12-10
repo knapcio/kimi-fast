@@ -8,6 +8,7 @@
 #include <deque>
 #include <memory>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 namespace kimi::sched {
@@ -92,6 +93,8 @@ struct PrefixTreeCache {
     // Lookup scratch, reserved to max_seq_pages at init so a lookup never allocates.
     std::vector<PrefixNode*> match_scratch;
     KdaReclaimScan reclaim_scan;
+    // Replicated-leaf eviction heap of (lru_tick, node id), reserved to the page count at init (one node per page).
+    std::vector<std::pair<uint64_t, uint64_t>> repl_heap;
 };
 
 // ============================================================================
@@ -119,7 +122,8 @@ struct KvPagePool {
     std::vector<uint32_t> repl_free;
     uint32_t sharded_pages = 0;
     uint32_t repl_base = 0;
-    // Head pages (logical page < 8) handed out sharded because the replicated pool was empty.
+    // Head pages (logical page < 8) allocated sharded although the world has replicated pages: by
+    // alloc_page_for_logical because the replicated pool was empty, or by an NVMe restore (sharded pages only).
     uint64_t head_sharded_fallbacks = 0;
 
     uint32_t index(uint32_t page) const {
@@ -490,11 +494,18 @@ bool prefix_cache_reclaim_one_kda(
     bool need_free_slot);
 void prefix_cache_register_completed_blocks(
     SchedEngine* eng, SequenceState& seq, uint32_t kda_slot_at_block_end);
-// Evicts prefix-cache leaves until `want_free` replicated pages are free or no eligible leaf is left, and returns
-// how many it evicted. Eligible: an unpinned leaf with no pending GPU use whose KV page is replicated and referenced
-// by the cache alone, so its eviction returns that page to the replicated pool at once. Oldest first (lru_tick, then
-// node id). A leaf holding a sharded page is never taken, so a cached prefix longer than the 8 head pages keeps its
-// head pages (they are interior nodes) until its sharded tail is evicted under total memory pressure.
+// Removes the unpinned leaf `victim_id` from the tree and its hash index and drops the cache's references to its KV
+// page and KDA checkpoint, retired behind the node's last GPU use: if that epoch has completed, the caller's next
+// reclaim returns them to their free lists; otherwise in-flight GPU work keeps them until it completes. False when
+// the node does not exist, or when queueing a retirement failed (host allocation; nothing changed, sticky fault set).
+bool prefix_cache_evict_leaf(SchedEngine* eng, uint64_t victim_id);
+// An unpinned leaf with no GPU use after `safe_ep` whose KV page is replicated and referenced by the cache alone, so
+// its eviction returns that page to the replicated pool at once.
+bool prefix_cache_repl_leaf_evictable(const SchedEngine* eng, const PrefixNode* nd, uint64_t safe_ep);
+// Evicts eligible leaves (prefix_cache_repl_leaf_evictable) oldest first (lru_tick, then node id) until `want_free`
+// replicated pages are free or none is left, and returns how many it evicted. A leaf holding a sharded page is never
+// taken, so a cached prefix longer than the 8 head pages keeps its head pages (they are interior nodes) until its
+// sharded tail is evicted under total memory pressure.
 uint32_t prefix_cache_evict_repl_leaves(SchedEngine* eng, uint32_t want_free);
 
 }  // namespace kimi::sched
