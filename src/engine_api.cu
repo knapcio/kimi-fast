@@ -1218,6 +1218,11 @@ struct EngineInit {
         if (kimi::rkv::kEnabled) local_d.config_flags |= kimi::kStartupConfigRemoteKvCache;
         if (kimi::rkv::kCheck) local_d.config_flags |= kimi::kStartupConfigRemoteKvCacheCheck;
         if (kimi::rkv::kCheckCorrupt) local_d.config_flags |= kimi::kStartupConfigRemoteKvCacheCorrupt;
+        // Decode MoE Down in Q14.17 (KIMI_MOE_DOWN_Q1417): other arithmetic, so ranks must agree and the NVMe
+        // fingerprint separates it (startup_digest_fingerprint_input).
+#if KIMI_MOE_DOWN_Q1417
+        local_d.config_flags |= kimi::kStartupConfigMoeDownQ1417;
+#endif
         if (KIMI_PREFILL_ONE_PASS_FORCE_REDO) {
             local_d.config_flags |= kimi::kStartupConfigOnePassForceRedo |
                                     (uint32_t(KIMI_PREFILL_ONE_PASS_FORCE_REDO) << kimi::kStartupConfigOnePassForceRedoShift);

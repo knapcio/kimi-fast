@@ -48,6 +48,9 @@ void kimi_comm_v5_ar_f32_routed_norm_quant_fused(
 // Same, for Post-WHT MoE Down partials (decode sign factoring): each 128-column block of the local
 // k=0..15 sum is finalized as signs.out * WHT128 / sqrt(128) (`postwht_sign_mask`, [112] words of
 // MoeV7SignMeta::sign_out_mask) before the AllReduce. A NULL mask is exactly the function above.
+// Built with -DKIMI_MOE_DOWN_Q1417=1 (both functions, and the BF16-wire one in kimi_comm_v5.h): moe_partials holds
+// the decode Down's per-row Q14.17 accumulators (include/kimi_ptx.cuh) and each row is read once per column
+// (kimi::moe_dec_q1417_fold) instead of folding 16 slots; topk_ids is not read.
 void kimi_comm_v5_ar_f32_routed_norm_quant_fused_postwht(
     const CommV5DevMem* mem,
     const float* moe_partials,

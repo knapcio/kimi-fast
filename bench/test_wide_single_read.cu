@@ -200,7 +200,7 @@ struct MoeRig {
             launch_moe_group_dispatch(d_ids + off * KIMI_TOP_K, d_gates + off * KIMI_TOP_K, groups16, ng16,
                                       nullptr, mt, nullptr);
             launch_moe_tp6_k1p5_fc1_fused(x + size_t(off) * KIMI_ROUTED_HIDDEN, blobs, groups16, ng16,
-                                          mt * KIMI_TOP_K, btab16, nullptr);
+                                          mt * KIMI_TOP_K, btab16, nullptr, nullptr, MoeLayout::Full, part16, mt);
             launch_moe_tp6_k1p5_down_quadob(btab16, blobs, groups16, ng16, mt * KIMI_TOP_K,
                                             out_ref + size_t(off) * KIMI_ROUTED_HIDDEN, nullptr, part16,
                                             nullptr, mt, d_ids + off * KIMI_TOP_K, false);
@@ -211,7 +211,8 @@ struct MoeRig {
             tile_groups += ng;
         }
         launch_moe_group_dispatch_wide(d_ids, d_gates, groupsw, ngw, m, nullptr);
-        launch_moe_tp6_k1p5_fc1_fused(x, blobs, groupsw, ngw, m * KIMI_TOP_K, btabw, nullptr);
+        launch_moe_tp6_k1p5_fc1_fused(x, blobs, groupsw, ngw, m * KIMI_TOP_K, btabw, nullptr, nullptr, MoeLayout::Full,
+                                      partw, m);
         launch_moe_tp6_k1p5_down_quadob(btabw, blobs, groupsw, ngw, m * KIMI_TOP_K, outw, nullptr, partw,
                                         nullptr, m, d_ids, false);
         CK(cudaDeviceSynchronize());
