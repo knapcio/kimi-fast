@@ -41,6 +41,7 @@ LDFLAGS   := -L$(CUDA_LIB) -lcuda -libverbs -lpthread -lgomp
 #        pass is redone with the chunk plan; outputs must equal the chunk-plan build; default 0 = compiled out)
 #   make EXTRA_CXXFLAGS=-DKIMI_WIDE_COPY_GATE=0     (wide 17..64-row copy verify: 0 = bet on every proposal; default 1 =
 #        only once the tail follows the source for 16 tokens; spec_boost_v7/copy_index.hpp; decision policy 6 vs 7)
+#   make EXTRA_CXXFLAGS=-DKIMI_REPL_HEAD_DEMOTE=1  (demote cached long heads at release, owner-aware admission; default 0)
 # A change of EXTRA_CXXFLAGS rebuilds the objects (build/extra_cxxflags.stamp).
 EXTRA_CXXFLAGS ?=
 NVCCFLAGS += $(EXTRA_CXXFLAGS)
@@ -148,8 +149,8 @@ $(COMM_LIB): sched_v7/sched_page.h comm_v5/kimi_comm_v5.h comm_v5/comm_ptx_v5.cu
 $(PACK_LIB): pack_v6/kimi_pack_v6.h pack_v6/kimi_packer_v6.cpp pack_v6/kimi_fast_load_v6.cpp pack_v6/kimi_pack_compact.cpp include/kimi_moe_compact_scales.h
 	$(MAKE) -C pack_v6 CUDA_HOME="$(CUDA_HOME)" NVCC="$(NVCC)" CUDA_INC="$(CUDA_INC)" CUDA_LIB="$(CUDA_LIB)" libkimi_pack_v6.a
 
-$(SCHED_LIB): include/kimi_ptx.cuh include/kimi_fast.h include/kimi_kda_tree.cuh include/kimi_kda_tree_dfs.cuh include/kimi_kernels.cuh sched_v7/sched_page.h sched_v7/sched_v7.h sched_v7/sched_internal.h sched_v7/seq_pool.cpp sched_v7/prefix_cache.cpp sched_v7/batch_sched.cpp sched_v7/batched_kda_swap.cu
-	$(MAKE) -C sched_v7 CUDA_HOME="$(CUDA_HOME)" NVCC="$(NVCC)" CUDA_INC="$(CUDA_INC)" CUDA_LIB="$(CUDA_LIB)" libkimi_sched_v7.a
+$(SCHED_LIB): FORCE include/kimi_ptx.cuh include/kimi_fast.h include/kimi_kda_tree.cuh include/kimi_kda_tree_dfs.cuh include/kimi_kernels.cuh sched_v7/sched_page.h sched_v7/sched_v7.h sched_v7/sched_internal.h sched_v7/seq_pool.cpp sched_v7/prefix_cache.cpp sched_v7/batch_sched.cpp sched_v7/batched_kda_swap.cu
+	$(MAKE) -C sched_v7 CUDA_HOME="$(CUDA_HOME)" NVCC="$(NVCC)" CUDA_INC="$(CUDA_INC)" CUDA_LIB="$(CUDA_LIB)" EXTRA_CXXFLAGS="$(EXTRA_CXXFLAGS)" libkimi_sched_v7.a
 
 $(NVME_CACHE_LIB): nvme_cache_v8/kimi_nvme_cache.h nvme_cache_v8/nvme_cache.cpp
 	$(MAKE) -C nvme_cache_v8 libkimi_nvme_cache_v8.a
@@ -305,7 +306,9 @@ test-unit-build: build/test_gumbel_golden build/test_kda_ares_parity build/test_
 	$(MAKE) -C spec_boost_v7 CUDA_HOME="$(CUDA_HOME)" EXTRA_CXXFLAGS="$(EXTRA_CXXFLAGS)" test_spec_horizon_selected_host
 	$(MAKE) -C dspark_tree CUDA_HOME="$(CUDA_HOME)" NVCC="$(NVCC)" test_coupled_gumbel_gpu test_irls_host
 	$(MAKE) -C dspark_tree CUDA_HOME="$(CUDA_HOME)" NVCC="$(NVCC)" EXTRA_CXXFLAGS="$(EXTRA_CXXFLAGS)" test_build_config
-	$(MAKE) -C sched_v7 CUDA_HOME="$(CUDA_HOME)" NVCC="$(NVCC)" CUDA_INC="$(CUDA_INC)" CUDA_LIB="$(CUDA_LIB)" test_sched_v7
+	$(MAKE) -C sched_v7 CUDA_HOME="$(CUDA_HOME)" NVCC="$(NVCC)" CUDA_INC="$(CUDA_INC)" CUDA_LIB="$(CUDA_LIB)" EXTRA_CXXFLAGS="$(EXTRA_CXXFLAGS)" test_sched_v7
+	$(MAKE) -C sched_v7 CUDA_HOME="$(CUDA_HOME)" NVCC="$(NVCC)" CUDA_INC="$(CUDA_INC)" CUDA_LIB="$(CUDA_LIB)" \
+		SCHED_BUILD_DIR=../build/head-demote EXTRA_CXXFLAGS=-DKIMI_REPL_HEAD_DEMOTE=1 ../build/head-demote/test_repl_head_sched_host
 	$(MAKE) -C nvme_cache_v8 test_nvme_cache
 	$(MAKE) -C ctx_v6 CUDA_HOME="$(CUDA_HOME)" NVCC="$(NVCC)" CUDA_LIB="$(CUDA_LIB)" test_ctx_v6
 	$(MAKE) -C dspark_tree CUDA_HOME="$(CUDA_HOME)" NVCC="$(NVCC)" test_dspark_tree
@@ -355,6 +358,7 @@ test-unit: test-unit-build
 	run_step "dspark_tree/test_coupled_gumbel_gpu" ./dspark_tree/test_coupled_gumbel_gpu; \
 	run_step "dspark_tree/test_irls_host" ./dspark_tree/test_irls_host; \
 	run_step "dspark_tree/test_build_config" ./dspark_tree/test_build_config; \
+	run_step "build/head-demote/test_repl_head_sched_host" ./build/head-demote/test_repl_head_sched_host; \
 	run_step "sched_v7/test_sched_v7" ./sched_v7/test_sched_v7 $(if $(filter 1,$(REQUIRE_TAIL_PAGES)),--require-tail-pages,); \
 	run_step "nvme_cache_v8/test_nvme_cache" ./nvme_cache_v8/test_nvme_cache; \
 	if [ -f "$(MODEL_DIR)/dense/exlr8-dense-003.safetensors" ]; then \

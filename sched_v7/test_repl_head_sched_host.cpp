@@ -261,6 +261,165 @@ void test_shared_entry_kept() {
                 "fallbacks\n", a_pages.size(), (unsigned long long)fallbacks(e.get()));
 }
 
+#if KIMI_REPL_HEAD_DEMOTE
+void test_shared_demotion() {
+    for (uint32_t rank = 0; rank < kWorld; ++rank) {
+        auto e = make_engine(8u, rank);
+        auto prompt = make_prompt(7u * kPage, 600u);
+        uint32_t sid = run_prefill(e.get(), prompt);
+        CHECK(sid != SCHED_INVALID_SEQ && grow(e.get(), sid, 2u * kPage, 601u));
+        prompt.push_back(1);
+        uint32_t hit = run_prefill(e.get(), prompt);
+        CHECK(hit != SCHED_INVALID_SEQ);
+        const auto nodes = e->seqs[sid].pinned_prefix_nodes;
+        const auto pages = e->seqs[sid].kv_pages;
+        CHECK(nodes.size() == 9u && e->seqs[hit].prefix_cached_blocks == 7u);
+        CHECK(sched_v7_seq_release(e.get(), sid, 0) == SCHED_OK);
+        sched_v7_reclaim_retired_slots(e.get(), e->current_epoch - 1u);
+        CHECK(e->kv_pool.repl_free.empty());
+        sched_v7_reclaim_retired_slots(e.get(), e->current_epoch);
+        for (unsigned i = 0; i < 7; ++i) {
+            CHECK(e->prefix_cache.nodes.at(nodes[i])->kv_phys_page == pages[i]);
+            CHECK(e->seqs[hit].kv_pages[i] == pages[i]);
+        }
+        CHECK(e->kv_pool.repl_free.size() == 1u);
+        release(e.get(), hit);
+        CHECK(e->kv_pool.repl_free.size() == 8u);
+        for (unsigned i = 0; i < 9; ++i) {
+            const uint32_t gp = e->prefix_cache.nodes.at(nodes[i])->kv_phys_page;
+            CHECK(!is_repl(gp) && gp % kWorld == i % kWorld);
+            CHECK(e->kv_pool.refcount[gp] == 1u && e->kv_pool.in_prefix_cache[gp]);
+        }
+        hit = run_prefill(e.get(), prompt);
+        CHECK(e->seqs[hit].prefix_cached_blocks == 7u && !e->seqs[hit].all_pages_replicated);
+        CHECK(pool_consistent(e.get()));
+    }
+}
+
+void test_demotion_owner_retry() {
+    auto e = make_engine(8u);
+    const uint32_t sid = run_prefill(e.get(), make_prompt(7u * kPage, 610u));
+    CHECK(sid != SCHED_INVALID_SEQ && grow(e.get(), sid, 2u * kPage, 611u));
+    const auto nodes = e->seqs[sid].pinned_prefix_nodes;
+    const auto pages = e->seqs[sid].kv_pages;
+    std::vector<uint32_t> held;
+    while (e->kv_pool.free_count_for_owner(0)) held.push_back(e->kv_pool.alloc_page_for_owner(0, true));
+    release(e.get(), sid);
+    CHECK(e->kv_pool.repl_free.size() == 6u && e->prefix_cache.nodes.size() == 9u);
+    for (uint32_t lp : {0u, 6u}) CHECK(e->prefix_cache.nodes.at(nodes[lp])->kv_phys_page == pages[lp]);
+    for (uint32_t gp : held) e->kv_pool.release_immediate(gp);
+    release(e.get(), run_prefill(e.get(), make_prompt(1u, 612u)));
+    CHECK(e->kv_pool.repl_free.size() == 8u && pool_consistent(e.get()));
+    for (uint32_t lp : {0u, 6u}) {
+        const auto gp = e->prefix_cache.nodes.at(nodes[lp])->kv_phys_page;
+        CHECK(!is_repl(gp) && gp % kWorld == 0u);
+    }
+}
+
+void test_overlapping_release_epochs() {
+    auto e = make_engine(8);
+    auto sid = run_prefill(e.get(), make_prompt(7 * kPage, 617));
+    CHECK(sid != SCHED_INVALID_SEQ && grow(e.get(), sid, 2 * kPage, 618));
+    auto other = run_prefill(e.get(), make_prompt(1, 619));
+    CHECK(sched_v7_seq_release(e.get(), sid, nullptr) == SCHED_OK);
+    const auto epoch = e->current_epoch;
+    CHECK(sched_v7_seq_release(e.get(), other, nullptr) == SCHED_OK && e->current_epoch == epoch + 1);
+    sched_v7_reclaim_retired_slots(e.get(), epoch - 1);
+    CHECK(e->kv_pool.repl_free.empty());
+    sched_v7_reclaim_retired_slots(e.get(), epoch);
+    CHECK(e->kv_pool.repl_free.size() == 8 && e->seqs[other].state == SCHED_SEQ_RETIRED);
+}
+
+void test_noncanonical_hit(uint32_t block) {
+    auto e = make_engine(0);
+    auto& pool = e->kv_pool;
+    auto prompt = make_prompt(9 * kPage, 623);
+    if (block) release(e.get(), run_prefill(e.get(), {prompt.begin(), prompt.begin() + block * kPage}));
+    std::vector<uint32_t> held;
+    while (pool.free_count_for_owner(block)) held.push_back(pool.alloc_page_for_owner(block, true));
+    const auto end = (block + 1) * kPage;
+    auto sid = run_prefill(e.get(), {prompt.begin(), prompt.begin() + end});
+    CHECK(sid != SCHED_INVALID_SEQ);
+    if (sid == SCHED_INVALID_SEQ) return;
+    CHECK(e->seqs[sid].kv_pages[block] % kWorld == block + 1);
+    release(e.get(), sid);
+    CHECK(sched_v7_prefix_cache_probe_blocks(e.get(), prompt.data(), end + 1) == block + 1);
+    CHECK(sched_v7_prefix_cache_probe_blocks(e.get(), prompt.data(), prompt.size()) == block);
+    CHECK(run_prefill(e.get(), prompt) == SCHED_INVALID_SEQ);
+    if (!block) CHECK(run_prefill(e.get(), make_prompt(9 * kPage, 628)) == SCHED_INVALID_SEQ);
+    uint32_t page, slot;
+    CHECK(sched_v7_prefix_cache_prepare_restore(e.get(), block, block + 1, &page, &slot) == SCHED_ERR_ADMISSION);
+    CHECK(e->prefix_cache.nodes.size() == block + 1);
+    for (auto gp : held) pool.release_immediate(gp);
+    sid = run_prefill(e.get(), prompt);
+    CHECK(sid != SCHED_INVALID_SEQ);
+    if (sid == SCHED_INVALID_SEQ) return;
+    CHECK(e->seqs[sid].prefix_cached_tokens == block * kPage && e->seqs[sid].kv_pages[block] % kWorld == block);
+}
+
+void test_mixed_branch_eviction(bool restore) {
+    auto e = make_engine(2);
+    auto& pool = e->kv_pool;
+    const auto prompt = make_prompt(2 * kPage, 624);
+    // Keep both replicas live while publishing the sharded parent.
+    auto occupied = run_prefill(e.get(), make_prompt(kPage + 1, 625));
+    auto sid = run_prefill(e.get(), {prompt.begin(), prompt.begin() + kPage});
+    CHECK(sid != SCHED_INVALID_SEQ);
+    if (sid == SCHED_INVALID_SEQ) return;
+    const auto parent_page = e->seqs[sid].kv_pages[0];
+    CHECK(!is_repl(parent_page) && parent_page % kWorld == 0);
+    release(e.get(), sid);
+    release(e.get(), occupied);
+    sid = run_prefill(e.get(), prompt);
+    CHECK(e->seqs[sid].kv_pages[0] == parent_page && is_repl(e->seqs[sid].kv_pages[1]));
+    release(e.get(), sid);
+    auto unrelated = make_prompt(kPage, 626);
+    release(e.get(), run_prefill(e.get(), unrelated));
+    std::vector<uint32_t> held;
+    while (pool.free_count_for_owner(0)) held.push_back(pool.alloc_page_for_owner(0, true));
+    uint32_t page, slot;
+    if (restore) {
+        auto rc = sched_v7_prefix_cache_prepare_restore(e.get(), 0, 1, &page, &slot);
+        CHECK(rc == SCHED_OK);
+        if (rc != SCHED_OK) return;
+        CHECK(page == parent_page);
+        sched_v7_prefix_cache_abort_restore(e.get(), 1, &page, slot);
+    } else {
+        auto long_prompt = make_prompt(9 * kPage, 627);
+        CHECK(sched_v7_seq_create(e.get(), long_prompt.data(), long_prompt.size(), 0, 0, 1, &sid, nullptr) == SCHED_OK);
+        CHECK(e->seqs[sid].kv_pages[0] == parent_page);
+    }
+    unrelated.push_back(1);
+    CHECK(sched_v7_prefix_cache_probe_blocks(e.get(), unrelated.data(), unrelated.size()) == 1);
+    for (auto gp : held) pool.release_immediate(gp);
+}
+
+void test_owner_shortage() {
+    auto e = make_engine(8u);
+    release(e.get(), run_prefill(e.get(), make_prompt(2u * kPage, 620u)));
+    auto& pool = e->kv_pool;
+    std::vector<uint32_t> held;
+    while (pool.free_count_for_owner(0)) held.push_back(pool.alloc_page_for_owner(0, true));
+    auto long_prompt = make_prompt(9u * kPage, 621u);
+    // Acquire can take page zero, but the remaining head range needs another page on owner zero.
+    pool.release_immediate(held.back());
+    held.pop_back();
+    uint32_t sid, slot, need;
+    CHECK(sched_v7_seq_create(e.get(), long_prompt.data(), long_prompt.size(), 0, 0, 1, &sid, nullptr) == SCHED_OK);
+    CHECK(sched_v7_c1_prepare_step(e.get(), sid, 8u * kPage, 1u, 1u, &slot, &need, 0) == SCHED_ERR_ADMISSION);
+    CHECK(e->seqs[sid].kv_pages.size() == 1u && e->prefix_cache.nodes.size() == 2u);
+    release(e.get(), sid);
+    held.push_back(pool.alloc_page_for_owner(0, true));
+    CHECK(run_prefill(e.get(), long_prompt) == SCHED_INVALID_SEQ);
+    CHECK(e->prefix_cache.nodes.size() == 2u && pool.repl_free.size() == 6u);
+    for (uint32_t r = 1; r < kWorld; ++r)
+        while (pool.free_count_for_owner(r)) held.push_back(pool.alloc_page_for_owner(r, true));
+    CHECK(!e->ensure_admission(1u, 0u));
+    CHECK(e->prefix_cache.nodes.size() == 2u && pool.repl_free.size() == 6u);
+    for (uint32_t gp : held) pool.release_immediate(gp);
+    CHECK(run_prefill(e.get(), long_prompt) != SCHED_INVALID_SEQ);
+}
+#else
 // (c) A cached 10-page conversation (8 replicated head pages from a 2,048-token prompt, then 2 sharded pages generated)
 // is not evicted to obtain replicated pages: the new head pages fall back to sharded. Once total pressure has evicted its sharded tail, its last head page is a
 // replicated leaf like any other and can be evicted.
@@ -326,6 +485,8 @@ void test_lru_exposes_replica() {
     std::printf("  total-room eviction exposes a replicated leaf: head pages replicated=%u, evictions %llu\n",
                 repl_heads(raw, s), (unsigned long long)evictions(raw));
 }
+
+#endif
 
 // (f) A prompt longer than 2,048 tokens takes its head pages from the sharded owner buckets: the replicated pool is
 // untouched, and they count as long-prompt head pages, not as a shortage.
@@ -584,10 +745,22 @@ void test_heap_matches_reference() {
 }  // namespace
 
 int main() {
+    CHECK(sched_v7_decision_policy_version() == SCHED_V7_DECISION_POLICY_VERSION);
     test_short_requests_window();
     test_shared_entry_kept();
+#if KIMI_REPL_HEAD_DEMOTE
+    test_shared_demotion();
+    test_demotion_owner_retry();
+    test_owner_shortage();
+    test_overlapping_release_epochs();
+    test_noncanonical_hit(0);
+    test_noncanonical_hit(1);
+    test_mixed_branch_eviction(false);
+    test_mixed_branch_eviction(true);
+#else
     test_long_entry_not_evicted();
     test_lru_exposes_replica();
+#endif
     test_long_prompt_sharded_heads();
     test_benchmark_rounds();
     test_short_hit_then_grows();

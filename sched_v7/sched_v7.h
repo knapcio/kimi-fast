@@ -56,7 +56,15 @@ extern "C" {
 #ifndef KIMI_WIDE_COPY_GATE
 #define KIMI_WIDE_COPY_GATE 1
 #endif
+// Migrate cached replicated heads after release and require owner-local capacity for long heads.
+#ifndef KIMI_REPL_HEAD_DEMOTE
+#define KIMI_REPL_HEAD_DEMOTE 0
+#endif
+#if KIMI_REPL_HEAD_DEMOTE
+#define SCHED_V7_DECISION_POLICY_VERSION ((KIMI_WIDE_COPY_GATE) ? 112u : 113u)
+#else
 #define SCHED_V7_DECISION_POLICY_VERSION ((KIMI_WIDE_COPY_GATE) ? 8u : 9u)
+#endif
 //
 // One prefill pass per follow-up turn (compile time, `-DKIMI_PREFILL_ONE_PASS=0|1`, default 1; prefill_plan.h).
 // 1: once the rest of a sharded-path prompt fits in one chunk it runs as one forward pass, with the KDA checkpoints of
@@ -266,6 +274,7 @@ typedef struct SchedEngine SchedEngine;
 // ============================================================================
 // 1. Engine & Ownership Lifecycle
 // ============================================================================
+uint32_t sched_v7_decision_policy_version(void);
 SchedConfig sched_v7_default_config(uint32_t kv_precision);
 SchedStatus sched_v7_compute_physical_plan(const SchedConfig* cfg, SchedPhysicalPlan* out_plan);
 SchedStatus sched_v7_init(const SchedConfig* cfg, SchedEngine** out_eng);

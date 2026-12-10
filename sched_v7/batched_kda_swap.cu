@@ -249,6 +249,27 @@ void batched_kda_pointer_swap_kernel(
 // ============================================================================
 // 3. Zero-Spill KDA Slot Copy (only for explicit checkpoint clone if needed)
 // ============================================================================
+#if KIMI_REPL_HEAD_DEMOTE
+template<class T>
+__device__ __forceinline__ void copy_slab_range(T* dst, const T* src, uint64_t count) {
+    const uint64_t stride = uint64_t(gridDim.x) * blockDim.x;
+    for (uint64_t i = uint64_t(blockIdx.x) * blockDim.x + threadIdx.x; i < count; i += stride)
+        dst[i] = src[i];
+}
+
+struct PageSpan {
+    uint4* base;
+    uint64_t vectors;
+};
+
+__global__ __launch_bounds__(256, 4)
+void copy_head_page_kernel(PageSpan mla, PageSpan dsa, PageSpan bounds, uint32_t src, uint32_t dst) {
+    copy_slab_range(mla.base + dst * mla.vectors, mla.base + src * mla.vectors, mla.vectors);
+    copy_slab_range(dsa.base + dst * dsa.vectors, dsa.base + src * dsa.vectors, dsa.vectors);
+    copy_slab_range(bounds.base + dst * bounds.vectors, bounds.base + src * bounds.vectors, bounds.vectors);
+}
+#endif
+
 __global__ __launch_bounds__(256, 4)
 void batched_kda_slot_copy_kernel(
     float* __restrict__ dst_state,
@@ -258,6 +279,10 @@ void batched_kda_slot_copy_kernel(
     const __nv_bfloat16* __restrict__ src_conv,
     uint64_t conv_count)
 {
+#if KIMI_REPL_HEAD_DEMOTE
+    copy_slab_range(dst_state, src_state, state_count);
+    copy_slab_range(dst_conv, src_conv, conv_count);
+#else
     uint64_t idx = uint64_t(blockIdx.x) * blockDim.x + threadIdx.x;
     uint64_t stride = uint64_t(gridDim.x) * blockDim.x;
     for (uint64_t i = idx; i < state_count; i += stride) {
@@ -266,6 +291,7 @@ void batched_kda_slot_copy_kernel(
     for (uint64_t i = idx; i < conv_count; i += stride) {
         dst_conv[i] = src_conv[i];
     }
+#endif
 }
 
 // ============================================================================
@@ -1291,6 +1317,19 @@ void commit_tree_logs(std::conditional_t<Wide, SchedKdaLogBatchWide, SchedKdaLog
 }
 
 }  // namespace
+
+#if KIMI_REPL_HEAD_DEMOTE
+bool SchedEngine::copy_head_page(uint32_t src, uint32_t dst) {
+    static_assert(SCHED_PAGE_TOKENS % sizeof(uint4) == 0 && sizeof(CtxV6PageBounds) % sizeof(uint4) == 0);
+    if (src >= gpu_kv_pages_allocated || dst >= gpu_kv_pages_allocated) return false;
+    auto span = [](void* base, uint64_t bytes) { return PageSpan{static_cast<uint4*>(base), bytes / sizeof(uint4)}; };
+    void* mla = d_mla_kv_slab ? static_cast<void*>(d_mla_kv_slab) : static_cast<void*>(d_mla_kv_slab_fp8);
+    copy_head_page_kernel<<<192, 256>>>(span(mla, physical_plan.local_mla_page_bytes),
+        span(d_dsa_kv_slab, physical_plan.local_dsa_page_bytes), span(d_kv_page_bounds, physical_plan.local_bounds_page_bytes),
+        src, dst);
+    return cudaGetLastError() == cudaSuccess;
+}
+#endif
 
 SchedStatus kimi::sched::launch_accepted_kv(SchedEngine* eng, const SchedStagedKv& kv,
                                           const AcceptedKvRows& rows, uint32_t count, cudaStream_t stream) {

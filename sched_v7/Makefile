@@ -14,30 +14,43 @@ NVCCFLAGS := -O3 -std=c++17 $(ARCH) -I. -I../include -I../ctx_v6 --expt-relaxed-
 CXXFLAGS  := -O3 -std=c++17 -I. -I../include -I../ctx_v6 -I$(CUDA_INC) -fPIC -Wall -Wextra
 LDFLAGS   := -L$(CUDA_LIB) -lcudart -lpthread
 
-OBJS      := seq_pool.o prefix_cache.o batch_sched.o batched_kda_swap.o
+NVCCFLAGS += $(EXTRA_CXXFLAGS)
+CXXFLAGS  += $(EXTRA_CXXFLAGS)
+
+# Separate archive and flag stamp for the always-enabled unit-test build.
+OUT       := $(if $(SCHED_BUILD_DIR),$(SCHED_BUILD_DIR)/)
+OBJS      := $(addprefix $(OUT),seq_pool.o prefix_cache.o batch_sched.o batched_kda_swap.o)
+SCHED_LIB := $(OUT)libkimi_sched_v7.a
 
 .PHONY: all lib test test_host clean
 
 all: lib test
 
-lib: libkimi_sched_v7.a
+.PHONY: FORCE
+$(OUT)extra_cxxflags.stamp: FORCE
+	@mkdir -p $(@D)
+	@printf '%s\n' '$(EXTRA_CXXFLAGS)' | cmp -s - $@ || printf '%s\n' '$(EXTRA_CXXFLAGS)' > $@
 
-libkimi_sched_v7.a: $(OBJS)
+$(OBJS): $(OUT)extra_cxxflags.stamp
+
+lib: $(SCHED_LIB)
+
+$(SCHED_LIB): $(OBJS)
 	$(AR) rcs $@ $(OBJS)
 
-seq_pool.o: seq_pool.cpp sched_internal.h sched_v7.h sched_page.h
+$(OUT)seq_pool.o: seq_pool.cpp sched_internal.h sched_v7.h sched_page.h
 	$(CXX) $(CXXFLAGS) -c $< -o $@
 
-prefix_cache.o: prefix_cache.cpp sched_internal.h sched_v7.h sched_page.h
+$(OUT)prefix_cache.o: prefix_cache.cpp sched_internal.h sched_v7.h sched_page.h
 	$(CXX) $(CXXFLAGS) -c $< -o $@
 
-batch_sched.o: batch_sched.cpp sched_internal.h sched_v7.h sched_page.h
+$(OUT)batch_sched.o: batch_sched.cpp sched_internal.h sched_v7.h sched_page.h
 	$(CXX) $(CXXFLAGS) -c $< -o $@
 
-batched_kda_swap.o: batched_kda_swap.cu sched_internal.h sched_v7.h sched_page.h ../include/kimi_ptx.cuh ../include/kimi_kda_tree.cuh ../include/kimi_kda_tree_dfs.cuh ../include/kimi_kernels.cuh ../include/kimi_fast.h
+$(OUT)batched_kda_swap.o: batched_kda_swap.cu sched_internal.h sched_v7.h sched_page.h ../include/kimi_ptx.cuh ../include/kimi_kda_tree.cuh ../include/kimi_kda_tree_dfs.cuh ../include/kimi_kernels.cuh ../include/kimi_fast.h
 	$(NVCC) $(NVCCFLAGS) -c $< -o $@
 
-test: test_sched_v7
+test: $(OUT)test_sched_v7
 
 # The unit test reads sched_v7 KV slabs back through the ctx_v6 strided readers.
 CTX_LIB   := ../ctx_v6/libkimi_ctx_v6.a
@@ -45,8 +58,8 @@ CTX_LIB   := ../ctx_v6/libkimi_ctx_v6.a
 $(CTX_LIB): ../ctx_v6/kimi_ctx_v6.h ../ctx_v6/dsa_indexer.cu ../ctx_v6/tree_mla_paged.cu
 	$(MAKE) -C ../ctx_v6 CUDA_HOME="$(CUDA_HOME)" NVCC="$(NVCC)" CUDA_LIB="$(CUDA_LIB)" libkimi_ctx_v6.a
 
-test_sched_v7: test_sched_v7.cu libkimi_sched_v7.a $(CTX_LIB)
-	$(NVCC) $(NVCCFLAGS) test_sched_v7.cu libkimi_sched_v7.a $(CTX_LIB) $(LDFLAGS) -o $@
+$(OUT)test_sched_v7: test_sched_v7.cu $(SCHED_LIB) $(CTX_LIB)
+	$(NVCC) $(NVCCFLAGS) test_sched_v7.cu $(SCHED_LIB) $(CTX_LIB) $(LDFLAGS) -o $@
 
 # Host-only unit tests of the concurrent prefill slice choice (prefill_pick.h) and the C=1 prefill chunk plan
 # (prefill_plan.h); they need no CUDA toolkit.
@@ -61,18 +74,18 @@ test_prefill_plan_host: test_prefill_plan_host.cpp prefill_plan.h
 
 # Scheduler test of the one-pass prefill plan on the metadata-only scheduler: needs the CUDA toolkit (headers,
 # cudart) but no GPU.
-test_onepass_sched_host: test_onepass_sched_host.cpp prefill_plan.h libkimi_sched_v7.a
-	$(CXX) $(CXXFLAGS) $< libkimi_sched_v7.a $(LDFLAGS) -o $@
+$(OUT)test_onepass_sched_host: test_onepass_sched_host.cpp prefill_plan.h $(SCHED_LIB)
+	$(CXX) $(CXXFLAGS) $< $(SCHED_LIB) $(LDFLAGS) -o $@
 
 # Scheduler test of replicated head pages (eviction of cached replicated leaves at admission) on the metadata-only
 # scheduler: needs the CUDA toolkit (headers, cudart) but no GPU.
-test_repl_head_sched_host: test_repl_head_sched_host.cpp libkimi_sched_v7.a
-	$(CXX) $(CXXFLAGS) $< libkimi_sched_v7.a $(LDFLAGS) -o $@
+$(OUT)test_repl_head_sched_host: test_repl_head_sched_host.cpp $(SCHED_LIB)
+	$(CXX) $(CXXFLAGS) $< $(SCHED_LIB) $(LDFLAGS) -o $@
 
 test_host: test_prefill_pick_host test_prefill_plan_host
 	./test_prefill_pick_host
 	./test_prefill_plan_host
 
 clean:
-	rm -f $(OBJS) libkimi_sched_v7.a test_sched_v7 test_prefill_pick_host test_prefill_plan_host test_onepass_sched_host \
-	      test_repl_head_sched_host
+	rm -f $(OUT)extra_cxxflags.stamp $(OBJS) $(SCHED_LIB) $(OUT)test_sched_v7 test_prefill_pick_host test_prefill_plan_host $(OUT)test_onepass_sched_host \
+	      $(OUT)test_repl_head_sched_host

@@ -871,7 +871,8 @@ SchedStatus sched_v7_commit_staged_batch(
     CommitPlan plans[SCHED_MAX_SEQS] = {};
     bool seen_commit[SCHED_MAX_SEQS] = {};
     bool checkpoint_needs_sync = false;
-    uint32_t total_new_kv_pages = 0u, head_pages = 0u;
+    uint32_t total_new_kv_pages = 0u;
+    kimi::sched::HeadDemand head_pages = 0u;
 
     for (uint32_t ci = 0u; ci < num_commits; ci++) {
         const auto& cm = commits[ci];

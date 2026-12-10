@@ -5695,6 +5695,9 @@ struct BatchStep::Recorder {
         const CtxV6BatchDsaSeqDesc*      d_dd = ba.d_batch_dsa_descs + uint64_t(mla_idx) * SCHED_MAX_SEQS;
         CtxV6BatchGatheredSeqDesc*       d_gd = ba.d_batch_gath_descs + uint64_t(mla_idx) * SCHED_MAX_SEQS;
 
+        const uint32_t batch_keys = step.batch.tree_log_decode ? std::max(eff_keys_arg, KIMI_IDX_KEEP) : eff_keys_arg;
+        auto* paged_scratch = step.batch.tree_log_decode && !step.use_decode_gemv && engine.kv_cap <= 256u ?
+            nullptr : &engine.mla_scratch;
         if (step.all_pages_replicated || !engine.sharded_kv || !engine.rdma_enabled) {
             if (layer_has_dsa) {
                 KimiFastStatus dsa_st = ctx_v6_dsa_select_topk_strided_batched(
@@ -5710,14 +5713,17 @@ struct BatchStep::Recorder {
             }
             KimiFastStatus mst = ctx_v6_tree_mla_attend_partial_batched(
                     mla_base, page_stride, d_md, ba.d_row_seq_map, S_grid, B_grid,
-                    step.batch.tree_log_decode ? std::max(eff_keys_arg, KIMI_IDX_KEEP) : eff_keys_arg,
-                    step.batch.tree_log_decode && !step.use_decode_gemv && engine.kv_cap <= 256u ?
-                        nullptr : &engine.mla_scratch, ba.mla_q_abs, ba.mla_q_pe, ba.mla_out,
+                    batch_keys, paged_scratch, ba.mla_q_abs, ba.mla_q_pe, ba.mla_out,
                     nullptr, nullptr, st);
             if (mst != KIMI_FAST_OK) {
                 return fail_body("mla_attend_partial_batched", l, int32_t(mst));
             }
         } else {
+#if KIMI_REPL_HEAD_DEMOTE
+            auto* wave_scratch = ctx_v6_batched_latent_scratch(paged_scratch, B_grid, batch_keys);
+#else
+            auto* wave_scratch = &engine.mla_scratch;
+#endif
             if (layer_has_dsa) {
                 KimiFastStatus dsa_st = ctx_v6_dsa_select_topk_strided_batched(
                         dsa_layer_base, dsa_page_stride, step.max_local_kv_pages,
@@ -5773,7 +5779,7 @@ struct BatchStep::Recorder {
                     st, step.has_tree_spec ? ba.d_ancestor_mask : nullptr);
                 KimiFastStatus gst = ctx_v6_mla_attend_gathered_batched(
                         d_gd, ba.d_row_seq_map, S_grid, B_grid, KIMI_IDX_KEEP,
-                        &engine.mla_scratch, ba.mla_q_abs, ba.mla_q_pe, ba.mla_out, st);
+                        wave_scratch, ba.mla_q_abs, ba.mla_q_pe, ba.mla_out, st);
                 if (gst != KIMI_FAST_OK) {
                     return fail_body("mla_attend_gathered_graph", l, int32_t(gst));
                 }
@@ -5804,7 +5810,7 @@ struct BatchStep::Recorder {
                                 sm, seq_rc);
                             KimiFastStatus gst = ctx_v6_mla_attend_gathered_batched(
                                     d_gd, ba.d_row_seq_map + gr0, step.S, sm, KIMI_IDX_KEEP,
-                                    &engine.mla_scratch,
+                                    wave_scratch,
                                     ba.mla_q_abs + uint64_t(gr0) * 16ull * 512ull,
                                     ba.mla_q_pe  + uint64_t(gr0) * 16ull * 64ull,
                                     ba.mla_out   + uint64_t(gr0) * 16ull * 512ull, st);
@@ -5837,7 +5843,7 @@ struct BatchStep::Recorder {
                         st, step.has_tree_spec ? ba.d_ancestor_mask : nullptr);
                     KimiFastStatus gst = ctx_v6_mla_attend_gathered_batched(
                             d_gd, ba.d_row_seq_map + r0, step.S, rw, KIMI_IDX_KEEP,
-                            &engine.mla_scratch,
+                            wave_scratch,
                             ba.mla_q_abs + uint64_t(r0) * 16ull * 512ull,
                             ba.mla_q_pe  + uint64_t(r0) * 16ull * 64ull,
                             ba.mla_out   + uint64_t(r0) * 16ull * 512ull, st);

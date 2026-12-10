@@ -52,6 +52,13 @@ static PrefixNode* find_exact_child(
     return nullptr;
 }
 
+#if KIMI_REPL_HEAD_DEMOTE
+static bool noncanonical_long_head(const SchedEngine* eng, uint32_t page, uint32_t block, uint32_t prompt_len) {
+    return prompt_len > kHeadPages * SCHED_PAGE_TOKENS && block < kHeadPages &&
+           sched_page_owner(page, block, eng->kv_pool.world_size) != block % eng->kv_pool.world_size;
+}
+#endif
+
 SchedPrefixMatch prefix_cache_lookup_and_pin(
     SchedEngine* eng, SequenceState& seq, const uint32_t* prompt_tokens, uint32_t prompt_len)
 {
@@ -77,6 +84,9 @@ SchedPrefixMatch prefix_cache_lookup_and_pin(
         const uint32_t* blk_ptr = prompt_tokens + size_t(b) * SCHED_PAGE_TOKENS;
         PrefixNode* node = find_exact_child(eng->prefix_cache, cur_parent, blk_ptr, eng->cfg.model_precision_id);
         if (!node || node->kv_phys_page == SCHED_INVALID_SLOT) break;
+#if KIMI_REPL_HEAD_DEMOTE
+        if (kimi::sched::noncanonical_long_head(eng, node->kv_phys_page, b, prompt_len)) break;
+#endif
         matched_nodes.push_back(node);
         if (node->kda_ckpt_slot != SCHED_INVALID_SLOT) {
             deepest_kda_idx = int32_t(b);
@@ -671,6 +681,36 @@ void prefix_cache_register_completed_blocks(
 
 }  // namespace kimi::sched
 
+#if KIMI_REPL_HEAD_DEMOTE
+// The target page must become available at this epoch. Its pin count covers every descendant.
+// Prefer a leaf already exposed, then the oldest target and id. Remove one leaf per admission check.
+bool kimi::sched::evict_for_sharded_page(SchedEngine* eng, uint32_t owner) {
+    const auto& nodes = eng->prefix_cache.nodes;
+    const auto& pool = eng->kv_pool;
+    const uint64_t safe = eng->safe_reclaim_epoch(eng->completed_epoch);
+    const PrefixNode* target = nullptr;
+    auto priority = [](const PrefixNode& n) {
+        return std::make_tuple(!n.children.empty(), n.lru_tick, n.node_id);
+    };
+    for (const auto& entry : nodes) {
+        const auto& n = *entry.second;
+        const uint32_t p = n.kv_phys_page;
+        if (p >= pool.sharded_pages || n.pin_count || n.last_use_epoch > safe || pool.refcount[p] != 1u) continue;
+        if (owner != SCHED_INVALID_SLOT && p % pool.world_size != owner) continue;
+        if (!target || priority(n) < priority(*target)) target = &n;
+    }
+    if (!target) return false;
+    while (!target->children.empty()) {
+        const auto& children = target->children;
+        auto oldest = std::min_element(children.begin(), children.end(), [&](uint64_t a, uint64_t b) {
+            return priority(*nodes.at(a)) < priority(*nodes.at(b));
+        });
+        target = nodes.at(*oldest).get();
+    }
+    return prefix_cache_evict_leaf(eng, target->node_id);
+}
+#endif
+
 extern "C" {
 
 uint64_t sched_v7_prefix_cache_evict_lru(SchedEngine* eng, uint64_t target_free_bytes) {
@@ -761,6 +801,9 @@ uint32_t sched_v7_prefix_cache_probe_blocks(
         const kimi::sched::PrefixNode* node = kimi::sched::find_exact_child(
             eng->prefix_cache, cur_parent, blk_ptr, eng->cfg.model_precision_id);
         if (!node || node->kv_phys_page == SCHED_INVALID_SLOT) break;
+#if KIMI_REPL_HEAD_DEMOTE
+        if (kimi::sched::noncanonical_long_head(eng, node->kv_phys_page, b, prompt_len)) break;
+#endif
         if (node->kda_ckpt_slot != SCHED_INVALID_SLOT) {
             deepest_kda_blocks = b + 1u;
         }
@@ -788,24 +831,30 @@ SchedStatus sched_v7_prefix_cache_prepare_restore(
     auto blocks_below = [world](uint32_t n, uint32_t r) -> uint32_t {
         return (n > r) ? ((n - r - 1u) / world + 1u) : 0u;
     };
-    auto buckets_ready = [&]() -> bool {
+    auto deficient_owner = [&]() -> uint32_t {
         for (uint32_t r = 0u; r < world; r++) {
             const uint32_t need = blocks_below(end_block, r) - blocks_below(start_block, r);
-            if (eng->kv_pool.free_count_for_owner(r) < need) return false;
+            if (eng->kv_pool.free_count_for_owner(r) < need) return r;
         }
-        return true;
+        return SCHED_INVALID_SLOT;
     };
 
     eng->reclaim_all(eng->completed_epoch);
+#if !KIMI_REPL_HEAD_DEMOTE
     if (!eng->ensure_admission(num_blocks, 1u)) {
         return SCHED_ERR_ADMISSION;
     }
-    while (!buckets_ready()) {
+#endif
+    for (uint32_t owner; (owner = deficient_owner()) != SCHED_INVALID_SLOT;) {
+#if KIMI_REPL_HEAD_DEMOTE
+        uint64_t freed = kimi::sched::evict_for_sharded_page(eng, owner);
+#else
         uint64_t freed = sched_v7_prefix_cache_evict_lru(eng, 1ull);
+#endif
         eng->reclaim_all(eng->completed_epoch);
         if (freed == 0ull) break;
     }
-    if (!buckets_ready() || !eng->ensure_admission(num_blocks, 1u)) {
+    if (deficient_owner() != SCHED_INVALID_SLOT || !eng->ensure_admission(num_blocks, 1u)) {
         return SCHED_ERR_ADMISSION;
     }
 

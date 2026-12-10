@@ -151,6 +151,14 @@ typedef struct CtxV6MlaScratch {
     float*   d_partial_ml;       // [max_m, CTX_V6_MAX_SPLITS, 16, 2]
 } CtxV6MlaScratch;
 
+// A BF16 output batch uses eight splits when it fits the scratch or has enough keys to
+// justify chunking. Gathered waves inherit this choice from the full paged batch.
+static inline CtxV6MlaScratch* ctx_v6_batched_latent_scratch(
+    CtxV6MlaScratch* scratch, uint32_t batch_rows, uint32_t max_eff_keys) {
+    return scratch && scratch->max_m && (scratch->max_m >= batch_rows || max_eff_keys >= 2048u)
+               ? scratch : NULL;
+}
+
 // Diagnostic statistics from a certified DSA pruning run
 typedef struct CtxV6DsaStats {
     uint32_t total_pages;        // Committed local pages
