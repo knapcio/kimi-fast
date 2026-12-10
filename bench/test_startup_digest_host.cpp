@@ -15,16 +15,22 @@
 //      KIMIV807 input of the previous layout), and pass count / band, horizon model and every startup-only field leave
 //      it unchanged; the Q14.17 decode MoE Down build switch (config_flags bit 7) changes it.
 //   5. Mismatch report: names exactly the differing fields.
+//   6. Switch bits: no two build switches share a config_flags or dspark_irls_variant bit; the decision-policy version
+//      (sched_v7/sched_policy_version.h) is 8 / 9 with every policy switch off, each switch has its own bit, and every
+//      setting of the switches (and of the wide-copy threshold 8..64) gives its own version; this build's version has
+//      exactly the bits of the switches it was compiled with.
 //
 // Build: make build/test_startup_digest_host (no CUDA toolkit required).
 #include "startup_digest.h"
 #include "remote_kv_cache.h"
 #include "kimi_nvme_cache.h"
+#include "../sched_v7/sched_policy_version.h"
 
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <set>
 #include <string>
 #include <utility>
 
@@ -530,6 +536,66 @@ void test_mismatch_report() {
 
 }  // namespace
 
+static void test_switch_bits() {
+    // config_flags: every switch (and the force-redo period field) owns its bits.
+    const std::pair<const char*, uint32_t> config_bits[] = {
+        {"enable_dspark", kimi::kStartupConfigEnableDspark},
+        {"KIMI_REMOTE_KV_CACHE", kimi::kStartupConfigRemoteKvCache},
+        {"KIMI_REMOTE_KV_CACHE_CHECK", kimi::kStartupConfigRemoteKvCacheCheck},
+        {"KIMI_REMOTE_KV_CACHE_CHECK=2", kimi::kStartupConfigRemoteKvCacheCorrupt},
+        {"KIMI_PREFILL_ONE_PASS_FORCE_REDO", kimi::kStartupConfigOnePassForceRedo},
+        {"KIMI_PREFILL_ONE_PASS_FORCE_REDO period", 0xFFFFu << kimi::kStartupConfigOnePassForceRedoShift},
+        {"KIMI_LONE_DECODER_FAST_PATH", kimi::kStartupConfigLoneDecoder},
+        {"KIMI_MOE_DOWN_Q1417", kimi::kStartupConfigMoeDownQ1417},
+    };
+    uint32_t used = 0u;
+    for (const auto& b : config_bits) {
+        CHECK(b.second != 0u && (used & b.second) == 0u, "config_flags bits of %s (0x%08x) overlap 0x%08x", b.first,
+              b.second, used);
+        used |= b.second;
+    }
+    // dspark_irls_variant: first-refit field and short-prior bit are disjoint; a build without them keeps 0.
+    CHECK((kimi::kStartupIrlsFirstRefitMask & kimi::kStartupIrlsShortPrior) == 0u, "dspark_irls_variant bits overlap");
+    CHECK(kimi::startup_digest_irls_variant(0u, 0u) == 0u, "dspark_irls_variant of a default build is not 0");
+
+    // Decision-policy version: 8 / 9 with every policy switch off.
+    CHECK(SCHED_V7_POLICY_VERSION_OF(1, 16, 0, 0, 0, 0, 0) == 8u, "all-off policy version with the wide-copy gate");
+    CHECK(SCHED_V7_POLICY_VERSION_OF(0, 16, 0, 0, 0, 0, 0) == 9u, "all-off policy version without the wide-copy gate");
+    // One bit per switch, above bit 7, none shared.
+    const uint32_t single[5] = {
+        SCHED_V7_POLICY_VERSION_OF(1, 16, 1, 0, 0, 0, 0) - 8u, SCHED_V7_POLICY_VERSION_OF(1, 16, 0, 1, 0, 0, 0) - 8u,
+        SCHED_V7_POLICY_VERSION_OF(1, 16, 0, 0, 1, 0, 0) - 8u, SCHED_V7_POLICY_VERSION_OF(1, 16, 0, 0, 0, 1, 0) - 8u,
+        SCHED_V7_POLICY_VERSION_OF(1, 16, 0, 0, 0, 0, 1) - 8u};
+    uint32_t policy_used = 0u;
+    for (uint32_t i = 0u; i < 5u; i++) {
+        CHECK(single[i] >= 256u && (single[i] & (single[i] - 1u)) == 0u && (policy_used & single[i]) == 0u,
+              "policy switch %u adds 0x%x (not a bit of its own above bit 7)", i, single[i]);
+        policy_used |= single[i];
+    }
+    // Every setting gives its own version.
+    std::set<uint32_t> versions;
+    uint32_t settings = 0u;
+    for (uint32_t gate = 0u; gate < 2u; gate++) {
+        for (uint32_t mm = 8u; mm <= 64u; mm++) {
+            for (uint32_t bits = 0u; bits < 32u; bits++) {
+                versions.insert(SCHED_V7_POLICY_VERSION_OF(gate, mm, bits & 1u, bits & 2u, bits & 4u, bits & 8u,
+                                                           bits & 16u));
+                settings++;
+            }
+        }
+    }
+    CHECK(versions.size() == settings, "%zu policy versions for %u switch settings", versions.size(), settings);
+    // This build's value is the composition of the switches it was compiled with.
+    const uint32_t v = SCHED_V7_DECISION_POLICY_VERSION;
+    const uint32_t expect = ((KIMI_WIDE_COPY_GATE) ? 8u : 9u) + ((KIMI_BATCH_SAM_SKELETON_FLOOR) ? single[0] : 0u) +
+                            ((KIMI_BATCH_DRAFT_TRIM) ? single[1] : 0u) + ((KIMI_HORIZON_CONF_FLOOR) ? single[2] : 0u) +
+                            ((KIMI_DSPARK_CTX_WITH_TIP) ? single[3] : 0u) +
+                            ((KIMI_LONE_DECODER_FAST_PATH) ? single[4] : 0u) +
+                            ((KIMI_WIDE_COPY_MIN_MATCH) == 16 ? 0u : (uint32_t(KIMI_WIDE_COPY_MIN_MATCH) << 16));
+    CHECK(v == expect, "this build's decision-policy version %u, expected %u", v, expect);
+    std::printf("  decision-policy version of this build: %u (0x%x)\n", v, v);
+}
+
 int main() {
     test_layout();
     test_pass_band_encoding();
@@ -541,6 +607,7 @@ int main() {
     test_default_vs_variant_builds();
     test_irls_variants();
     test_mismatch_report();
+    test_switch_bits();
     if (g_fail) {
         std::printf("test_startup_digest_host: %d check(s) FAILED\n", g_fail);
         return 1;
