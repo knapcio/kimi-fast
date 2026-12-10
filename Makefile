@@ -131,6 +131,12 @@ STACK151_SIEVED_FLAGS   := -DKIMI_MLA_SMEM_PITCH17=1 -DKIMI_MLA_KEY_TILES=1 -DKI
                            -DKIMI_DSPARK_GQA_TILED=1 -DKIMI_DSPARK_EPILOGUE_FUSED=1 -DKIMI_PREFILL_DOWN_TRANSPOSED=1
 # STACK151_TURBO_FLAGS: the --turbo switches of the stack (active only with --turbo; lossy or startup-agreement bits).
 STACK151_TURBO_FLAGS    := -DKIMI_TURBO_CMS_WIDE=1 -DKIMI_TURBO_BATCH_EDV=1 -DKIMI_TURBO_PREFILL_FP8=1
+# P151_EXACT2_FLAGS: package p151-exact2, the bit-exact kernel switches (A/B on top of the sieved flags):
+#   make 'EXTRA_CXXFLAGS=$(STACK151_SIEVED_FLAGS) $(P151_EXACT2_FLAGS)' build/libkimi_fast.so
+# KIMI_WIDE_DECODE_FAST sets StartupDigest use_prefill_v7 bit 4 (other arithmetic for 17..64-row steps, kept by the
+# NVMe fingerprint); the other three need no bit (same bits, same collectives).
+P151_EXACT2_FLAGS       := -DKIMI_KDA_DECODE_OPT=1 -DKIMI_WIDE_DECODE_FAST=1 -DKIMI_PREFILL_KDA_SMEM_OPT=1 \
+                           -DKIMI_C1_RESIDUAL_FUSED=1
 # A change of EXTRA_CXXFLAGS rebuilds the objects (build/extra_cxxflags.stamp).
 EXTRA_CXXFLAGS ?=
 NVCCFLAGS += $(EXTRA_CXXFLAGS)
