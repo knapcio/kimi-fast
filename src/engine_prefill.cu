@@ -1117,7 +1117,7 @@ static KimiFastStatus sharded_mla_v7_cb(
                               ba.mla_out   + uint64_t(s0) * 16ull * 512ull, st)
                         :
 #endif
-                    ctx_v6_mla_attend_gathered_batched(
+                    ctx_v6_mla_attend_gathered_batched_with_layout(CTX_V6_DESC_KEYS_ALIGNED16,
                         ba.d_batch_gath_descs, ba.d_row_seq_map, 1u, sm, KIMI_IDX_KEEP,
                         &e.mla_scratch,
                         ba.mla_q_abs + uint64_t(s0) * 16ull * 512ull,
@@ -1154,7 +1154,7 @@ static KimiFastStatus sharded_mla_v7_cb(
                           &e.mla_scratch, ba.mla_q_abs, ba.mla_q_pe, ba.mla_out, st)
                     :
 #endif
-                ctx_v6_mla_attend_gathered_batched(
+                ctx_v6_mla_attend_gathered_batched_with_layout(CTX_V6_DESC_KEYS_ALIGNED16,
                     ba.d_batch_gath_descs, ba.d_row_seq_map, 1u, rw, KIMI_IDX_KEEP,
                     &e.mla_scratch, ba.mla_q_abs, ba.mla_q_pe, ba.mla_out, st);
             if (gath_st != KIMI_FAST_OK) {
@@ -1181,7 +1181,7 @@ static KimiFastStatus sharded_mla_v7_cb(
                           &e.mla_scratch, ba.mla_q_abs, ba.mla_q_pe, ba.mla_out, st)
                     :
 #endif
-                ctx_v6_mla_attend_gathered_batched(
+                ctx_v6_mla_attend_gathered_batched_with_layout(CTX_V6_DESC_KEYS_ALIGNED16,
                     ba.d_batch_gath_descs, ba.d_row_seq_map, 1u, rw, KIMI_IDX_KEEP,
                     &e.mla_scratch, ba.mla_q_abs, ba.mla_q_pe, ba.mla_out, st);
             if (gath_st != KIMI_FAST_OK) {
@@ -2067,7 +2067,7 @@ struct ShardedPrefillStep {
                               &engine.mla_scratch, w_q_abs, w_q_pe, w_out, st)
                         :
 #endif
-                    ctx_v6_mla_attend_gathered_batched(
+                    ctx_v6_mla_attend_gathered_batched_with_layout(CTX_V6_DESC_KEYS_ALIGNED16,
                         ba.d_batch_gath_descs, ba.d_row_seq_map, 1u, rw, KIMI_IDX_KEEP,
                         &engine.mla_scratch, w_q_abs, w_q_pe, w_out, st);
                 if (gath_st != KIMI_FAST_OK) {

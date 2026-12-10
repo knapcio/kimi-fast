@@ -13,7 +13,10 @@
 // device that expf(+-0) is exactly 1.0f and prints registers, shared memory and resident blocks per SM of every
 // variant. Synthetic inputs; no model weights are needed. Exit code 0 only when every shape matches bit for bit.
 //
-// Usage: ./test_ctx_v6_smem_ab [runs (default 15)] [all|pitch|tiles|dsa|tree (default all)]
+// Usage: ./test_ctx_v6_smem_ab [runs (default 15)] [all|pitch|tiles|tiles-stride|dsa|tree (default all)]
+// The layout regression exercises the tiles-enabled public launcher against the explicit original kernel.
+#undef KIMI_MLA_KEY_TILES
+#define KIMI_MLA_KEY_TILES 1
 #include "kimi_ctx_v6.h"
 #include "ctx_v6_bounds.cuh"
 #include "kimi_mla_smem.cuh"
@@ -785,6 +788,73 @@ uint32_t* make_topk_slots(DevArena& a, Rng& rng, uint32_t rows, uint32_t keep_k,
 constexpr uint64_t MLA_PAGE_ELEMS = uint64_t(CTX_V6_PAGE_TOKENS) * CTX_V6_MLA_DIM;
 constexpr uint64_t MLA_SLAB_STRIDE = 2u * MLA_PAGE_ELEMS;
 
+// Capture the actual launch so byte equality alone cannot mask selecting the wrong specialization.
+bool test_tiles_stride() {
+    DevArena a;
+    Rng rng(121);
+    RowsIn r = make_rows(a, rng, 1, false);
+    constexpr size_t n_out = KIMI_HEADS_TP6 * KIMI_KV_LATENT;
+    auto* out = a.alloc<__nv_bfloat16>(n_out);
+    auto* base = a.bf16(2 * MLA_PAGE_ELEMS + 4, rng, 0.25f);
+    CtxV6LayerPool pool{};
+    pool.cfg.world_size = 1;
+    pool.d_page_table = a.up(std::vector<uint32_t>{0, 1});
+    pool.max_logical_pages = 2;
+    pool.committed_kv_len = CTX_V6_PAGE_TOKENS + 1;
+    pool.staged_mla_count = 1;
+    cudaStream_t st;
+    CK(cudaStreamCreateWithFlags(&st, cudaStreamNonBlocking));
+    bool ok = true;
+    struct Layout { uint32_t base_offset, page_padding, stage_offset; };
+    for (Layout layout : {Layout{0, 2, 0}, Layout{2, 0, 0}, Layout{0, 0, 2}, Layout{0, 0, 0}}) {
+        pool.d_mla_pages = base + layout.base_offset;
+        pool.mla_page_stride_elems = MLA_PAGE_ELEMS + layout.page_padding;
+        pool.d_stage_mla = r.stage + layout.stage_offset;
+        std::vector<uint16_t> bytes[2];
+        void* kernels[2]{};
+        for (int v = 0; v < 2; ++v) {
+            CK(cudaMemsetAsync(out, v ? 0xA5 : 0x5A, n_out * sizeof(*out), st));
+            CK(cudaStreamBeginCapture(st, cudaStreamCaptureModeThreadLocal));
+            if (v == 0) {
+                ab_mla::mla_tree_paged_splitk_kernel<KIMI_MLA_LAT_PAD, false><<<1, 256, 0, st>>>(
+                    r.q_abs, r.q_pe, pool.d_mla_pages, pool.mla_page_stride_elems, pool.d_page_table, 2,
+                    pool.d_stage_mla, 1, pool.committed_kv_len, nullptr, nullptr, nullptr, 0, 1, out, nullptr, nullptr);
+            } else if (ab_mla::ctx_v6_tree_mla_attend(&pool, nullptr, r.q_abs, r.q_pe, nullptr, nullptr, nullptr,
+                                                       0, 1, out, st) != KIMI_FAST_OK) {
+                std::fprintf(stderr, "paged MLA launch failed\n");
+                std::exit(2);
+            }
+            cudaGraph_t graph;
+            CK(cudaStreamEndCapture(st, &graph));
+            cudaGraphNode_t node;
+            size_t count = 0;
+            CK(cudaGraphGetNodes(graph, nullptr, &count));
+            if (count != 1) { std::fprintf(stderr, "expected one attention launch\n"); std::exit(2); }
+            CK(cudaGraphGetNodes(graph, &node, &count));
+            cudaKernelNodeParams params{};
+            CK(cudaGraphKernelNodeGetParams(node, &params));
+            kernels[v] = params.func;
+            cudaGraphExec_t exec;
+            CK(cudaGraphInstantiate(&exec, graph, 0));
+            CK(cudaGraphLaunch(exec, st));
+            bytes[v].resize(n_out);
+            CK(cudaStreamSynchronize(st));
+            CK(cudaMemcpy(bytes[v].data(), out, n_out * sizeof(*out), cudaMemcpyDeviceToHost));
+            CK(cudaGraphExecDestroy(exec));
+            CK(cudaGraphDestroy(graph));
+        }
+        const bool tiled = kernels[0] != kernels[1];
+        const bool expect_tiled = !layout.base_offset && !layout.page_padding && !layout.stage_offset;
+        const bool match = bytes[0] == bytes[1];
+        std::printf("tiles-stride base+%u stride=%llu stage+%u: %s, bytes %s\n", layout.base_offset,
+                    (unsigned long long)pool.mla_page_stride_elems, layout.stage_offset,
+                    tiled ? "tiled" : "original", match ? "match" : "differ");
+        ok &= (tiled == expect_tiled && match);
+    }
+    CK(cudaStreamDestroy(st));
+    return ok;
+}
+
 struct PagedSeq { uint32_t* d_lpt = nullptr; uint32_t n_lp = 0u; uint32_t* d_own = nullptr; uint32_t n_own = 0u; };
 
 struct PagedSlab {
@@ -1199,8 +1269,12 @@ void print_occupancy() {
 int main(int argc, char** argv) {
     const uint32_t runs = (argc > 1) ? uint32_t(std::max(9, std::atoi(argv[1]))) : 15u;
     const std::string which = (argc > 2) ? argv[2] : "all";
+    if (which == "all" || which == "tiles" || which == "tiles-stride") {
+        if (!test_tiles_stride()) return 1;
+        if (which == "tiles-stride") return 0;
+    }
     if (which != "all" && which != "pitch" && which != "tiles" && which != "dsa" && which != "tree") {
-        std::fprintf(stderr, "usage: %s [runs] [all|pitch|tiles|dsa|tree]\n", argv[0]);
+        std::fprintf(stderr, "usage: %s [runs] [all|pitch|tiles|tiles-stride|dsa|tree]\n", argv[0]);
         return 2;
     }
     cudaDeviceProp prop{};

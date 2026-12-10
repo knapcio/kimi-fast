@@ -1341,8 +1341,8 @@ KimiFastStatus KimiEngine::launch_rank_partial_lse(const __nv_bfloat16* pages, u
     for (uint32_t dest = 0; dest < KIMI_TP_RANKS; ++dest) {
         const auto* q = queries + dest * rows * kLseQ;
         float* partial = send + dest * rows * kLsePartial;
-        auto rc = ctx_v6_tree_mla_attend_partial_batched(pages, page_stride, desc, ba.d_row_seq_map,
-            1u, rows, KIMI_IDX_KEEP, &mla_scratch, q, q + latent, nullptr, partial, partial + latent, st);
+        auto rc = ctx_v6_tree_mla_attend_partial_batched_with_layout(CTX_V6_DESC_KEYS_ALIGNED16,
+            pages, page_stride, desc, ba.d_row_seq_map, 1u, rows, KIMI_IDX_KEEP, &mla_scratch, q, q + latent, nullptr, partial, partial + latent, st);
         if (rc != KIMI_FAST_OK) return rc;
     }
     kimi_comm_v5_prefill_scatter_send_f32(&comm_mem, send, wire_rows, kLsePartial, kLseSlot, st);
@@ -2193,10 +2193,11 @@ bool BatchExecArena::alloc(uint32_t ws_ranks, uint32_t n_mla, uint32_t max_seq_p
         return false;
     }
 #if KIMI_UNION_BITMAP
-    // Without it (borrowed storage, no pool layout, failed allocation) the union takes the default form: same bytes.
-    if (storage == nullptr && uu_bm_local_pages > 0u) {
-        (void)uu_bm.alloc(world_size, uu_bm_local_pages, uu_bm_repl_base, uint32_t(M), uint32_t(KK),
-                          uint32_t(TM * KK), stream);
+    // OOM can use the byte-identical sorted union locally. CUDA setup failures fail the readiness vote.
+    if (!storage && uu_bm_local_pages && uu_bm.alloc(world_size, uu_bm_local_pages, uu_bm_repl_base,
+            uint32_t(M), uint32_t(KK), uint32_t(TM * KK), stream) == ubm::AllocResult::error) {
+        free();
+        return false;
     }
 #endif
     initialized = true;
@@ -2537,7 +2538,8 @@ KimiFastStatus KimiEngine::attend_wide_gathered_mla(const __nv_bfloat16* pages, 
                       ba.mla_out + uint64_t(r) * KIMI_HEADS_TP6 * KIMI_KV_LATENT, st)
                 :
 #endif
-            ctx_v6_mla_attend_gathered_batched(descs, ba.d_row_seq_map + r, seqs, n, KIMI_IDX_KEEP,
+            ctx_v6_mla_attend_gathered_batched_with_layout(CTX_V6_DESC_KEYS_ALIGNED16,
+            descs, ba.d_row_seq_map + r, seqs, n, KIMI_IDX_KEEP,
             scratch, ba.mla_q_abs + uint64_t(r) * KIMI_HEADS_TP6 * KIMI_KV_LATENT,
             ba.mla_q_pe + uint64_t(r) * KIMI_HEADS_TP6 * KIMI_ROPE_DIM,
             ba.mla_out + uint64_t(r) * KIMI_HEADS_TP6 * KIMI_KV_LATENT, st);
@@ -3229,8 +3231,8 @@ KimiFastStatus KimiEngine::attend_c1_selected_mla(const __nv_bfloat16* pages, ui
             &mla_scratch, mla_q_nope, mla_q_rope, mla_out_lat, st);
     }
 #endif
-    return ctx_v6_mla_attend_gathered_batched(desc, batch_arena.d_row_seq_map, 1u, rows, KIMI_IDX_KEEP,
-        &mla_scratch, mla_q_nope, mla_q_rope, mla_out_lat, st);
+    return ctx_v6_mla_attend_gathered_batched_with_layout(CTX_V6_DESC_KEYS_ALIGNED16,
+        desc, batch_arena.d_row_seq_map, 1u, rows, KIMI_IDX_KEEP, &mla_scratch, mla_q_nope, mla_q_rope, mla_out_lat, st);
 }
 
 // Full-speed C=1 Long-Context (>2K) Dynamic Forward Pass directly over 6-way sharded sched_v7 KV!
@@ -3436,7 +3438,8 @@ KimiFastStatus KimiEngine::attend_copy_mirror(uint32_t layer, uint32_t rows, con
                       ba.mla_out + head_offset * 512u, stream_main)
                 :
 #endif
-            ctx_v6_mla_attend_gathered_batched(desc, ba.d_row_seq_map + first, 1u, n, KIMI_IDX_KEEP,
+            ctx_v6_mla_attend_gathered_batched_with_layout(CTX_V6_DESC_KEYS_ALIGNED16,
+                  desc, ba.d_row_seq_map + first, 1u, n, KIMI_IDX_KEEP,
                   &mla_scratch, ba.mla_q_abs + head_offset * 512u, ba.mla_q_pe + head_offset * 64u,
                   ba.mla_out + head_offset * 512u, stream_main);
         if (rc != KIMI_FAST_OK) return rc;
@@ -6641,7 +6644,7 @@ struct BatchStep::Recorder {
                           nullptr, nullptr, st)
                     :
 #endif
-                ctx_v6_tree_mla_attend_partial_batched(
+                ctx_v6_tree_mla_attend_partial_batched_with_layout(CTX_V6_DESC_KEYS_ALIGNED16,
                     mla_base, page_stride, d_md, ba.d_row_seq_map, S_grid, B_grid,
                     batch_keys, paged_scratch, ba.mla_q_abs, ba.mla_q_pe, ba.mla_out,
                     nullptr, nullptr, st);
@@ -6734,7 +6737,7 @@ struct BatchStep::Recorder {
                               wave_scratch, ba.mla_q_abs, ba.mla_q_pe, ba.mla_out, st)
                         :
 #endif
-                    ctx_v6_mla_attend_gathered_batched(
+                    ctx_v6_mla_attend_gathered_batched_with_layout(CTX_V6_DESC_KEYS_ALIGNED16,
                         d_gd, ba.d_row_seq_map, S_grid, B_grid, KIMI_IDX_KEEP,
                         wave_scratch, ba.mla_q_abs, ba.mla_q_pe, ba.mla_out, st);
                 if (gst != KIMI_FAST_OK) {
@@ -6783,7 +6786,7 @@ struct BatchStep::Recorder {
                                   ba.mla_out   + uint64_t(r0) * 16ull * 512ull, st)
                             :
 #endif
-                        ctx_v6_mla_attend_gathered_batched(
+                        ctx_v6_mla_attend_gathered_batched_with_layout(CTX_V6_DESC_KEYS_ALIGNED16,
                             d_gd, ba.d_row_seq_map + r0, step.S, rw, KIMI_IDX_KEEP,
                             wave_scratch,
                             ba.mla_q_abs + uint64_t(r0) * 16ull * 512ull,

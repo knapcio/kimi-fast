@@ -471,6 +471,19 @@ KimiFastStatus ctx_v6_tree_mla_attend_partial_batched(
     float* d_out_ml,                             // [total_rows, 16, 2]   FP32 OR nullptr when d_out_latent != nullptr
     cudaStream_t stream);
 
+// Host guarantee for key bases embedded in device descriptors. The engine's aligned slabs
+// contain whole 576-BF16 rows. The paged launcher checks its separate layer base and stride.
+typedef enum CtxV6DescKeyAlignment {
+    CTX_V6_DESC_KEYS_UNCHECKED,
+    CTX_V6_DESC_KEYS_ALIGNED16
+} CtxV6DescKeyAlignment;
+
+KimiFastStatus ctx_v6_tree_mla_attend_partial_batched_with_layout(
+    CtxV6DescKeyAlignment alignment, const __nv_bfloat16* d_mla_layer_base, uint64_t kv_page_stride_elems,
+    const CtxV6BatchSeqMlaDesc* d_seq_descs, const uint32_t* d_row_seq_map, uint32_t num_seqs,
+    uint32_t total_rows, uint32_t max_eff_keys, CtxV6MlaScratch* scratch, const __nv_bfloat16* d_q_abs,
+    const __nv_bfloat16* d_q_pe, __nv_bfloat16* d_out_latent, float* d_out_acc, float* d_out_ml, cudaStream_t stream);
+
 typedef enum CtxV6GatheredMode {
     CTX_V6_GATH_SHARED_PLUS_STAGED = 0, // d_kv_base[0..committed_kv_len-1] + d_stage_mla (causal or d_ancestor_mask)
     CTX_V6_GATH_PER_ROW            = 1, // direct d_kv_base[r_in_seq, 0..cnt-1, 576]
@@ -504,6 +517,11 @@ KimiFastStatus ctx_v6_mla_attend_gathered_batched(
     const __nv_bfloat16* d_q_pe,                 // [total_rows, 16, 64]  BF16
     __nv_bfloat16* d_out_latent,                 // [total_rows, 16, 512] BF16
     cudaStream_t stream);
+
+KimiFastStatus ctx_v6_mla_attend_gathered_batched_with_layout(
+    CtxV6DescKeyAlignment alignment, const CtxV6BatchGatheredSeqDesc* d_seq_descs, const uint32_t* d_row_seq_map,
+    uint32_t num_seqs, uint32_t total_rows, uint32_t max_eff_keys, CtxV6MlaScratch* scratch,
+    const __nv_bfloat16* d_q_abs, const __nv_bfloat16* d_q_pe, __nv_bfloat16* d_out_latent, cudaStream_t stream);
 
 // Returns 1 if libkimi_ctx_v6.a was compiled with KIMI_TURBO_MLA_TC=1, else 0.
 uint32_t ctx_v6_mla_tc_compiled(void);

@@ -1638,7 +1638,9 @@ void launch_mla_dsa_decode(
     dim3 grid(splits, grid_m);
     // Keep split-K attention on a plain launch so 48-CTA grids (M=6, 1 CTA/SM) never spill into a second wave
     // behind a still-draining predecessor; it still triggers mla_splitk_merge_kernel late via pdl_launch_dependents().
-    kimi_mla_shared_kv_splitk_kernel<KIMI_MLA_LAT_PAD, KIMI_MLA_TILED><<<grid, 256, 0, stream>>>(
+    auto kernel = KIMI_MLA_KEY_KERNEL(kimi_mla_shared_kv_splitk_kernel,
+        mla_key_tiles::aligned_rows(kv_cache, 0, tree_kv));
+    kernel<<<grid, 256, 0, stream>>>(
         q_nope, q_rope, kv_cache, topk_idx, kv_len, keep_k,
         out_latent, partial_acc, partial_ml, d_state, explicit_m, tree_kv);
     if (splits > 1u) {
@@ -2063,7 +2065,9 @@ void launch_mla_prefill_causal(
     __nv_bfloat16* out_latent, cudaStream_t stream)
 {
     if (M == 0u) return;
-    kimi_mla_prefill_causal_kernel<KIMI_MLA_LAT_PAD, KIMI_MLA_TILED><<<M, 256, 0, stream>>>(
+    auto kernel = KIMI_MLA_KEY_KERNEL(kimi_mla_prefill_causal_kernel,
+        mla_key_tiles::aligned_rows(kv_cache));
+    kernel<<<M, 256, 0, stream>>>(
         q_nope, q_rope, kv_cache, start_pos, M, out_latent);
 }
 

@@ -65,6 +65,8 @@ struct View {
     uint32_t  owners;           // owners the state covers
 };
 
+enum class AllocResult { ready, unavailable, error };
+
 struct State {
     void*          mem = nullptr;
     View           v{};
@@ -96,18 +98,24 @@ struct State {
     bool ready(uint32_t world) const { return mem != nullptr && world >= 1u && world <= v.owners; }
 
     // Zeroed on `stream` and synchronized: the first union may run on any stream.
-    bool alloc(uint32_t owners, uint32_t local_pages, uint32_t repl_base, uint32_t rows, uint32_t row_keys,
-               uint32_t union_keys, cudaStream_t stream) {
-        if (mem != nullptr) return true;
-        if (owners == 0u || owners > kMaxOwners || local_pages == 0u || repl_base > local_pages) return false;
+    AllocResult alloc(uint32_t owners, uint32_t local_pages, uint32_t repl_base, uint32_t rows, uint32_t row_keys,
+                      uint32_t union_keys, cudaStream_t stream) {
+        if (mem != nullptr) return AllocResult::ready;
+        if (owners == 0u || owners > kMaxOwners || local_pages == 0u || repl_base > local_pages) {
+            return AllocResult::unavailable;
+        }
         const size_t total = bytes(owners, local_pages, rows, row_keys, union_keys);
-        if (cudaMalloc(&mem, total) != cudaSuccess) {
+        const cudaError_t err = cudaMalloc(&mem, total);
+        if (err != cudaSuccess) {
             mem = nullptr;
-            return false;
+            if (err != cudaErrorMemoryAllocation) return AllocResult::error;
+            // A later eager launch checks this thread's last error.
+            const cudaError_t pending = cudaGetLastError();
+            return (pending == err || pending == cudaSuccess) ? AllocResult::unavailable : AllocResult::error;
         }
         if (cudaMemsetAsync(mem, 0, total, stream) != cudaSuccess || cudaStreamSynchronize(stream) != cudaSuccess) {
             release();
-            return false;
+            return AllocResult::error;
         }
         n_words  = owners * span(local_pages) * kPageWords;
         n_chunks = n_words / kChunkWords;
@@ -131,7 +139,7 @@ struct State {
             ref_remap    = static_cast<uint32_t*>(take(size_t(rows) * row_keys * 4u));
             ref_row_cnts = static_cast<uint32_t*>(take(size_t(rows) * 4u));
         }
-        return true;
+        return AllocResult::ready;
     }
 
     void release() {

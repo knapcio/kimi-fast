@@ -297,8 +297,8 @@ struct Harness {
     void init() {
         CK(cudaStreamCreateWithFlags(&st, cudaStreamNonBlocking));
         const Pool p6(6u), p1(1u);
-        if (!bm6.alloc(6u, p6.local_pages, p6.local_phys, MAXR, KK, MAXR * KK, st) ||
-            !bm1.alloc(1u, p1.local_pages, p1.local_phys, MAXR, KK, MAXR * KK, st)) {
+        if (bm6.alloc(6u, p6.local_pages, p6.local_phys, MAXR, KK, MAXR * KK, st) != ubm::AllocResult::ready ||
+            bm1.alloc(1u, p1.local_pages, p1.local_phys, MAXR, KK, MAXR * KK, st) != ubm::AllocResult::ready) {
             std::fprintf(stderr, "bitmap allocation failed\n");
             std::exit(2);
         }

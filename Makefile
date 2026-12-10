@@ -105,7 +105,7 @@ LDFLAGS   := -L$(CUDA_LIB) -lcuda -libverbs -lpthread -lgomp
 #        default 0; bit-identical scores, no config_flags bit; supersedes KIMI_DSA_KEY_REGS in that kernel;
 #        ctx_v6/dsa_indexer.cu)
 #   A/B of each switch against the default build: make -C ctx_v6 test_ctx_v6_smem_ab &&
-#        ./ctx_v6/test_ctx_v6_smem_ab 15 [all|pitch|tiles|dsa|tree]
+#        ./ctx_v6/test_ctx_v6_smem_ab 15 [all|pitch|tiles|tiles-stride|dsa|tree]
 #   make EXTRA_CXXFLAGS=-DKIMI_UNION_BITMAP=1       (committed-key union of the long-context MLA layers: bitmap over the
 #        KV pool's key space + popcount-prefix compaction, 3 launches, instead of sort / merge / one-CTA dedup; byte-identical
 #        union, remap and owner partition, so no startup-agreement bit; +2.2 MB per rank; default 0; src/uu_bitmap.h,
@@ -823,6 +823,10 @@ HORIZON_VARIANT_FLAGS ?= -DKIMI_HORIZON_STEP_MS=84.6 -DKIMI_HORIZON_ROW_MS=5.39
 HOST_VARIANT_DIR      := build/host-horizon-variant
 SAM_HOST_SRCS         := spec_boost_v7/sam_grace.cpp spec_boost_v7/skeleton_sam.cpp
 
+build/host/test_uu_bitmap_alloc: bench/test_uu_bitmap_alloc_host.cpp src/uu_bitmap.h spec_boost_v7/host_stubs/cuda_runtime.h | build
+	mkdir -p $(@D)
+	$(CXX) $(HOST_TEST_CXXFLAGS) -DKIMI_UNION_BITMAP=1 -Isrc $< -o $@
+
 build/host/test_short_routed: bench/test_short_routed_host.cpp src/short_routed.cuh include/kimi_fast.h | build
 	mkdir -p $(@D)
 	$(CXX) $(HOST_TEST_CXXFLAGS) -Isrc $< -o $@
@@ -869,7 +873,7 @@ build/host/test_dsa_threshold: prefill_v7/test_dsa_threshold_host.cpp prefill_v7
 test-host-dsa-threshold: build/host/test_dsa_threshold
 	./build/host/test_dsa_threshold
 
-test-host: test-host-c1-fusion build/host/test_short_routed build/host/test_router_rows build/test_z2b_mxfp8_codec_host build/host/test_wide_copy build/host/test_remote_kv_cache
+test-host: test-host-c1-fusion build/host/test_uu_bitmap_alloc build/host/test_short_routed build/host/test_router_rows build/test_z2b_mxfp8_codec_host build/host/test_wide_copy build/host/test_remote_kv_cache
 	$(CXX) $(HOST_TEST_CXXFLAGS) -DKIMI_PREFILL_KDA_L2=1 -DKIMI_PREFILL_KDA_L2_CHECK=1 $(EXTRA_CXXFLAGS) -fsyntax-only bench/test_kda_wy_range_host.cpp
 	$(MAKE) -C spec_boost_v7 $(SUB_EXTRA) test_host HOST_STUBS=1
 	$(MAKE) -C dspark_tree $(SUB_EXTRA) test_host HOST_STUBS=1
@@ -877,6 +881,7 @@ test-host: test-host-c1-fusion build/host/test_short_routed build/host/test_rout
 	$(MAKE) -C nvme_cache_v8 test
 	./build/test_z2b_mxfp8_codec_host
 	./build/host/test_short_routed
+	./build/host/test_uu_bitmap_alloc
 	./build/host/test_wide_copy
 	./build/host/test_router_rows
 	./build/host/test_remote_kv_cache

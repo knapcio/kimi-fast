@@ -28,7 +28,18 @@
 
 constexpr bool KIMI_MLA_TILED = (KIMI_MLA_KEY_TILES != 0);
 
+// With tiles disabled the condition short-circuits and both arms name the original specialization.
+#define KIMI_MLA_KEY_KERNEL(kernel, aligned) \
+    (KIMI_MLA_TILED && (aligned) ? kernel<KIMI_MLA_LAT_PAD, KIMI_MLA_TILED> : kernel<KIMI_MLA_LAT_PAD, false>)
+
 namespace mla_key_tiles {
+
+// All within-page and staged row offsets are multiples of 576 BF16 elements.
+inline bool aligned_rows(const void* base, uint64_t page_stride_elems = 0, const void* staged = nullptr) {
+    return (reinterpret_cast<uintptr_t>(base) % 16u == 0u) &&
+           (page_stride_elems % (16u / sizeof(__nv_bfloat16)) == 0u) &&
+           (reinterpret_cast<uintptr_t>(staged) % 16u == 0u);
+}
 
 constexpr uint32_t THREADS    = 256u;  // every kernel using the loop runs 8 warps, 2 heads per warp
 constexpr uint32_t TILE_KEYS  = 16u;

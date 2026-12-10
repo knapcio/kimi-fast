@@ -2306,7 +2306,9 @@ KimiFastStatus ctx_v6_tree_mla_attend(
     uint32_t splits = (scratch && scratch->max_m >= M) ? choose_dynamic_splits(eff_keys, M) : 1u;
 
     dim3 g(splits, M);
-    mla_tree_paged_splitk_kernel<KIMI_MLA_LAT_PAD, KIMI_MLA_TILED><<<g, 256, 0, stream>>>(
+    auto kernel = KIMI_MLA_KEY_KERNEL(mla_tree_paged_splitk_kernel,
+        mla_key_tiles::aligned_rows(pool->d_mla_pages, stride, pool->d_stage_mla));
+    kernel<<<g, 256, 0, stream>>>(
         d_q_abs, d_q_pe,
         pool->d_mla_pages, stride, pool->d_page_table, pool->max_logical_pages,
         pool->d_stage_mla, pool->staged_mla_count, pool->committed_kv_len,
@@ -2346,7 +2348,9 @@ KimiFastStatus ctx_v6_mla_attend_gathered(
     uint32_t splits = (scratch && scratch->max_m >= M) ? choose_dynamic_splits(keep_k, M) : 1u;
 
     dim3 g(splits, M);
-    mla_gathered_splitk_kernel<KIMI_MLA_LAT_PAD, KIMI_MLA_TILED><<<g, 256, 0, stream>>>(
+    auto kernel = KIMI_MLA_KEY_KERNEL(mla_gathered_splitk_kernel,
+        mla_key_tiles::aligned_rows(d_gathered_kv));
+    kernel<<<g, 256, 0, stream>>>(
         d_q_abs, d_q_pe, d_gathered_kv, d_counts, keep_k, M,
         d_out_latent,
         scratch ? scratch->d_partial_acc : nullptr,
@@ -2620,7 +2624,9 @@ KimiFastStatus ctx_v6_tree_mla_attend_partial_strided(
     uint32_t splits = (scratch && scratch->max_m >= M) ? choose_dynamic_splits(eff_keys, M) : 1u;
 
     dim3 g(splits, M);
-    mla_tree_paged_local_partial_splitk_kernel<KIMI_MLA_LAT_PAD, KIMI_MLA_TILED><<<g, 256, 0, stream>>>(
+    auto kernel = KIMI_MLA_KEY_KERNEL(mla_tree_paged_local_partial_splitk_kernel,
+        mla_key_tiles::aligned_rows(d_mla_layer_base, stride, d_stage_mla));
+    kernel<<<g, 256, 0, stream>>>(
         d_q_abs, d_q_pe,
         d_mla_layer_base, stride, d_local_page_table, d_owned_logical_pages,
         num_owned_pages, max_logical_pages,
@@ -2711,6 +2717,28 @@ KimiFastStatus ctx_v6_tree_mla_attend_partial_batched(
     float* d_out_ml,
     cudaStream_t stream)
 {
+    return ctx_v6_tree_mla_attend_partial_batched_with_layout(CTX_V6_DESC_KEYS_UNCHECKED,
+        d_mla_layer_base, kv_page_stride_elems, d_seq_descs, d_row_seq_map, num_seqs, total_rows, max_eff_keys,
+        scratch, d_q_abs, d_q_pe, d_out_latent, d_out_acc, d_out_ml, stream);
+}
+
+KimiFastStatus ctx_v6_tree_mla_attend_partial_batched_with_layout(
+    CtxV6DescKeyAlignment alignment,
+    const __nv_bfloat16* d_mla_layer_base,
+    uint64_t kv_page_stride_elems,
+    const CtxV6BatchSeqMlaDesc* d_seq_descs,
+    const uint32_t* d_row_seq_map,
+    uint32_t num_seqs,
+    uint32_t total_rows,
+    uint32_t max_eff_keys,
+    CtxV6MlaScratch* scratch,
+    const __nv_bfloat16* d_q_abs,
+    const __nv_bfloat16* d_q_pe,
+    __nv_bfloat16* d_out_latent,
+    float* d_out_acc,
+    float* d_out_ml,
+    cudaStream_t stream)
+{
     if (!d_seq_descs || !d_row_seq_map || !d_q_abs || !d_q_pe ||
         num_seqs == 0u || total_rows == 0u ||
         (d_out_latent == nullptr && (!d_out_acc || !d_out_ml))) {
@@ -2726,12 +2754,14 @@ KimiFastStatus ctx_v6_tree_mla_attend_partial_batched(
                                  ? choose_dynamic_splits(max_eff_keys, total_rows)
                                  : 1u);
 
+    auto kernel = KIMI_MLA_KEY_KERNEL(mla_tree_paged_batched_splitk_kernel,
+        alignment == CTX_V6_DESC_KEYS_ALIGNED16 && mla_key_tiles::aligned_rows(d_mla_layer_base, stride));
     if (splits > 1u && d_out_latent != nullptr && total_rows > scratch->max_m) {
         const uint32_t chunk_m = scratch->max_m;
         for (uint32_t r0 = 0u; r0 < total_rows; r0 += chunk_m) {
             uint32_t rc = (total_rows - r0 < chunk_m) ? (total_rows - r0) : chunk_m;
             dim3 g(splits, rc);
-            mla_tree_paged_batched_splitk_kernel<KIMI_MLA_LAT_PAD, KIMI_MLA_TILED><<<g, 256, 0, stream>>>(
+            kernel<<<g, 256, 0, stream>>>(
                 d_q_abs, d_q_pe, d_mla_layer_base, stride,
                 d_seq_descs, d_row_seq_map, num_seqs, total_rows, r0,
                 d_out_latent, scratch->d_partial_acc, scratch->d_partial_ml);
@@ -2748,7 +2778,7 @@ KimiFastStatus ctx_v6_tree_mla_attend_partial_batched(
     float* p_acc = (splits == 1u) ? d_out_acc : scratch->d_partial_acc;
     float* p_ml  = (splits == 1u) ? d_out_ml  : scratch->d_partial_ml;
     dim3 g(splits, total_rows);
-    mla_tree_paged_batched_splitk_kernel<KIMI_MLA_LAT_PAD, KIMI_MLA_TILED><<<g, 256, 0, stream>>>(
+    kernel<<<g, 256, 0, stream>>>(
         d_q_abs, d_q_pe, d_mla_layer_base, stride,
         d_seq_descs, d_row_seq_map, num_seqs, total_rows, 0u,
         d_out_latent, p_acc, p_ml);
@@ -2784,6 +2814,23 @@ KimiFastStatus ctx_v6_mla_attend_gathered_batched(
     __nv_bfloat16* d_out_latent,
     cudaStream_t stream)
 {
+    return ctx_v6_mla_attend_gathered_batched_with_layout(CTX_V6_DESC_KEYS_UNCHECKED,
+        d_seq_descs, d_row_seq_map, num_seqs, total_rows, max_eff_keys, scratch, d_q_abs, d_q_pe, d_out_latent, stream);
+}
+
+KimiFastStatus ctx_v6_mla_attend_gathered_batched_with_layout(
+    CtxV6DescKeyAlignment alignment,
+    const CtxV6BatchGatheredSeqDesc* d_seq_descs,
+    const uint32_t* d_row_seq_map,
+    uint32_t num_seqs,
+    uint32_t total_rows,
+    uint32_t max_eff_keys,
+    CtxV6MlaScratch* scratch,
+    const __nv_bfloat16* d_q_abs,
+    const __nv_bfloat16* d_q_pe,
+    __nv_bfloat16* d_out_latent,
+    cudaStream_t stream)
+{
     if (!d_seq_descs || !d_row_seq_map || !d_q_abs || !d_q_pe || !d_out_latent ||
         num_seqs == 0u || total_rows == 0u) {
         return KIMI_FAST_ERR_INVALID_ARG;
@@ -2793,7 +2840,9 @@ KimiFastStatus ctx_v6_mla_attend_gathered_batched(
                           : 1u;
 
     dim3 g(splits, total_rows);
-    mla_gathered_batched_splitk_kernel<KIMI_MLA_LAT_PAD, KIMI_MLA_TILED><<<g, 256, 0, stream>>>(
+    auto kernel = KIMI_MLA_KEY_KERNEL(mla_gathered_batched_splitk_kernel,
+        alignment == CTX_V6_DESC_KEYS_ALIGNED16);
+    kernel<<<g, 256, 0, stream>>>(
         d_q_abs, d_q_pe, d_seq_descs, d_row_seq_map, num_seqs, total_rows,
         d_out_latent,
         scratch ? scratch->d_partial_acc : nullptr,
