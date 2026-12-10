@@ -1029,6 +1029,14 @@ struct KimiEngine {
         return 0u;
 #endif
     }
+    // --turbo Tensor-Core MLA attention (KIMI_TURBO_MLA_TC): active only when compiled in and running with --turbo.
+    bool turbo_mla_tc() const {
+#if defined(KIMI_TURBO_MLA_TC) && KIMI_TURBO_MLA_TC
+        return turbo && (ctx_v6_mla_tc_compiled() != 0u);
+#else
+        return false;
+#endif
+    }
     bool has_dspark_ctx() const { return dspark_ctx != nullptr; }
     // The DSpark fc projection runs TP6 row-sharded (each rank its fc rows + fc_allgather).
     bool dspark_fc_tp6_sharded() const {

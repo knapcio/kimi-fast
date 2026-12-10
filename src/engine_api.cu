@@ -1156,6 +1156,7 @@ struct EngineInit {
                 0u;
 #endif
             local_d.sched_ready = (eng->sched ? 1u : 0u) | (1u << 2) |  // optimized batch budget
+                                  (eng->turbo_mla_tc() ? kimi::kStartupSchedTurboMlaTc : 0u) |
                                   (eng->weights_v7_repacked   ? (1u << 11) : 0u) |
                                   (eng->opt_kda_inter48       ? (1u << 12) : 0u) |
                                   (eng->opt_moe_prewht_fc1    ? (1u << 13) : 0u) |
@@ -1279,6 +1280,13 @@ struct EngineInit {
         local_d.config_flags |= (pf_fp8_built << kimi::kStartupConfigTurboPrefillFp8Shift) &
                                 kimi::kStartupConfigTurboPrefillFp8Mask;
 #endif
+        if (ctx_v6_mla_tc_compiled() != 0u
+#if defined(KIMI_TURBO_MLA_TC) && KIMI_TURBO_MLA_TC
+            || true
+#endif
+        ) {
+            local_d.config_flags |= kimi::kStartupConfigTurboMlaTc;
+        }
         const kimi::MoeDecodeWhtTable& wht = eng->moe_dec_wht;
         const uint32_t nl = std::min<uint32_t>(eng->num_layers, KIMI_NUM_LAYERS);
         for (uint32_t l = 0u; l < nl; l++) {

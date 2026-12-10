@@ -503,6 +503,11 @@ KimiFastStatus KimiEngine::exec_prefill_chunk_v5(const uint32_t* tokens, uint32_
                 }
                 pool.committed_kv_len = start_pos + M;
                 dsa_bounds_dirty[mla_idx] = true;
+#if defined(KIMI_TURBO_MLA_TC) && KIMI_TURBO_MLA_TC
+                if (turbo_mla_tc()) {
+                    launch_mla_prefill_causal_tc(pf.mla_q_abs, pf.mla_q_pe, pool.d_mla_pages, start_pos, M, pf.mla_out, st);
+                } else
+#endif
                 launch_mla_prefill_causal(pf.mla_q_abs, pf.mla_q_pe, pool.d_mla_pages, start_pos, M, pf.mla_out, st);
             } else {
                 // Long-context (> 2048) EXACT causal Top-2048 DSA + certified page pruning via ctx_v6!
@@ -526,6 +531,14 @@ KimiFastStatus KimiEngine::exec_prefill_chunk_v5(const uint32_t* tokens, uint32_
                         if (rc != KIMI_FAST_OK) return rc;
                     }
                     if (pool.committed_kv_len + bm <= KIMI_IDX_KEEP) {
+#if defined(KIMI_TURBO_MLA_TC) && KIMI_TURBO_MLA_TC
+                        if (turbo_mla_tc()) {
+                            rc = ctx_v6_tree_mla_attend_tc(
+                                &pool, &mla_scratch, pf.mla_q_abs + uint64_t(b0) * 16u * 512u,
+                                pf.mla_q_pe + uint64_t(b0) * 16u * 64u, nullptr, nullptr, nullptr,
+                                KIMI_IDX_KEEP, bm, pf.mla_out + uint64_t(b0) * 16u * 512u, st);
+                        } else
+#endif
                         rc = ctx_v6_tree_mla_attend(
                             &pool, &mla_scratch, pf.mla_q_abs + uint64_t(b0) * 16u * 512u,
                             pf.mla_q_pe + uint64_t(b0) * 16u * 64u, nullptr, nullptr, nullptr,
@@ -537,6 +550,15 @@ KimiFastStatus KimiEngine::exec_prefill_chunk_v5(const uint32_t* tokens, uint32_
                             bm, KIMI_IDX_KEEP, 1u, 1u,
                             dsa_topk_slots, dsa_topk_pos, dsa_topk_scores, dsa_topk_counts, nullptr, st);
                         if (rc != KIMI_FAST_OK) return rc;
+#if defined(KIMI_TURBO_MLA_TC) && KIMI_TURBO_MLA_TC
+                        if (turbo_mla_tc()) {
+                            rc = ctx_v6_tree_mla_attend_tc(
+                                &pool, &mla_scratch, pf.mla_q_abs + uint64_t(b0) * 16u * 512u,
+                                pf.mla_q_pe + uint64_t(b0) * 16u * 64u, nullptr,
+                                dsa_topk_slots, dsa_topk_counts, KIMI_IDX_KEEP, bm,
+                                pf.mla_out + uint64_t(b0) * 16u * 512u, st);
+                        } else
+#endif
                         rc = ctx_v6_tree_mla_attend(
                             &pool, &mla_scratch, pf.mla_q_abs + uint64_t(b0) * 16u * 512u,
                             pf.mla_q_pe + uint64_t(b0) * 16u * 64u, nullptr,
@@ -946,12 +968,24 @@ static KimiFastStatus sharded_mla_v7_cb(
                     ba.dsa_glb_counts + s0,
                     nullptr,
                     sm * KIMI_IDX_KEEP, false, ba.gathered_kv, st);
-                if (ctx_v6_mla_attend_gathered_batched(
+                KimiFastStatus gath_st =
+#if defined(KIMI_TURBO_MLA_TC) && KIMI_TURBO_MLA_TC
+                    e.turbo_mla_tc()
+                        ? ctx_v6_mla_attend_gathered_batched_tc(
+                              ba.d_batch_gath_descs, ba.d_row_seq_map, 1u, sm, KIMI_IDX_KEEP,
+                              &e.mla_scratch,
+                              ba.mla_q_abs + uint64_t(s0) * 16ull * 512ull,
+                              ba.mla_q_pe  + uint64_t(s0) * 16ull * 64ull,
+                              ba.mla_out   + uint64_t(s0) * 16ull * 512ull, st)
+                        :
+#endif
+                    ctx_v6_mla_attend_gathered_batched(
                         ba.d_batch_gath_descs, ba.d_row_seq_map, 1u, sm, KIMI_IDX_KEEP,
                         &e.mla_scratch,
                         ba.mla_q_abs + uint64_t(s0) * 16ull * 512ull,
                         ba.mla_q_pe  + uint64_t(s0) * 16ull * 64ull,
-                        ba.mla_out   + uint64_t(s0) * 16ull * 512ull, st) != KIMI_FAST_OK) {
+                        ba.mla_out   + uint64_t(s0) * 16ull * 512ull, st);
+                if (gath_st != KIMI_FAST_OK) {
                     return KIMI_FAST_ERR_CUDA;
                 }
             }
@@ -974,9 +1008,18 @@ static KimiFastStatus sharded_mla_v7_cb(
                 scatter_uu_to_shared_kv_kernel<<<std::min<uint32_t>(wave_comm_len, 128u), 128, 0, st>>>(
                     ba.gathered_kv, ba.uu_remap_slots, ba.uu_meta, wave_comm_len, ba.shared_kv);
             }
-            if (ctx_v6_mla_attend_gathered_batched(
+            KimiFastStatus gath_st =
+#if defined(KIMI_TURBO_MLA_TC) && KIMI_TURBO_MLA_TC
+                e.turbo_mla_tc()
+                    ? ctx_v6_mla_attend_gathered_batched_tc(
+                          ba.d_batch_gath_descs, ba.d_row_seq_map, 1u, rw, KIMI_IDX_KEEP,
+                          &e.mla_scratch, ba.mla_q_abs, ba.mla_q_pe, ba.mla_out, st)
+                    :
+#endif
+                ctx_v6_mla_attend_gathered_batched(
                     ba.d_batch_gath_descs, ba.d_row_seq_map, 1u, rw, KIMI_IDX_KEEP,
-                    &e.mla_scratch, ba.mla_q_abs, ba.mla_q_pe, ba.mla_out, st) != KIMI_FAST_OK) {
+                    &e.mla_scratch, ba.mla_q_abs, ba.mla_q_pe, ba.mla_out, st);
+            if (gath_st != KIMI_FAST_OK) {
                 return KIMI_FAST_ERR_CUDA;
             }
         } else {
@@ -992,9 +1035,18 @@ static KimiFastStatus sharded_mla_v7_cb(
                 0u, rw, 0u,
                 nullptr, nullptr, ba.d_kda_st,
                 wave_comm_len, false, ba.gathered_kv, st);
-            if (ctx_v6_mla_attend_gathered_batched(
+            KimiFastStatus gath_st =
+#if defined(KIMI_TURBO_MLA_TC) && KIMI_TURBO_MLA_TC
+                e.turbo_mla_tc()
+                    ? ctx_v6_mla_attend_gathered_batched_tc(
+                          ba.d_batch_gath_descs, ba.d_row_seq_map, 1u, rw, KIMI_IDX_KEEP,
+                          &e.mla_scratch, ba.mla_q_abs, ba.mla_q_pe, ba.mla_out, st)
+                    :
+#endif
+                ctx_v6_mla_attend_gathered_batched(
                     ba.d_batch_gath_descs, ba.d_row_seq_map, 1u, rw, KIMI_IDX_KEEP,
-                    &e.mla_scratch, ba.mla_q_abs, ba.mla_q_pe, ba.mla_out, st) != KIMI_FAST_OK) {
+                    &e.mla_scratch, ba.mla_q_abs, ba.mla_q_pe, ba.mla_out, st);
+            if (gath_st != KIMI_FAST_OK) {
                 return KIMI_FAST_ERR_CUDA;
             }
         }
@@ -1795,9 +1847,18 @@ struct ShardedPrefillStep {
                     wave_dsa ? ba.dsa_glb_counts : nullptr,
                     wave_dsa ? nullptr : ba.d_kda_st,
                     upper_keys, false, ba.gathered_kv, st);
-                if (ctx_v6_mla_attend_gathered_batched(
+                KimiFastStatus gath_st =
+#if defined(KIMI_TURBO_MLA_TC) && KIMI_TURBO_MLA_TC
+                    engine.turbo_mla_tc()
+                        ? ctx_v6_mla_attend_gathered_batched_tc(
+                              ba.d_batch_gath_descs, ba.d_row_seq_map, 1u, rw, KIMI_IDX_KEEP,
+                              &engine.mla_scratch, w_q_abs, w_q_pe, w_out, st)
+                        :
+#endif
+                    ctx_v6_mla_attend_gathered_batched(
                         ba.d_batch_gath_descs, ba.d_row_seq_map, 1u, rw, KIMI_IDX_KEEP,
-                        &engine.mla_scratch, w_q_abs, w_q_pe, w_out, st) != KIMI_FAST_OK) {
+                        &engine.mla_scratch, w_q_abs, w_q_pe, w_out, st);
+                if (gath_st != KIMI_FAST_OK) {
                     return KIMI_FAST_ERR_CUDA;
                 }
             }

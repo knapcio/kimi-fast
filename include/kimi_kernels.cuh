@@ -442,6 +442,24 @@ void launch_mla_dsa_decode(
     float* partial_ml  = nullptr,
     const __nv_bfloat16* tree_kv = nullptr);  // optional [16, 576] node-staged tree KV!
 
+#if defined(KIMI_TURBO_MLA_TC) && KIMI_TURBO_MLA_TC
+void launch_mla_dsa_decode_tc(
+    const __nv_bfloat16* q_nope,
+    const __nv_bfloat16* q_rope,
+    const __nv_bfloat16* kv_cache,
+    const __nv_bfloat16* g_raw,
+    const uint32_t* topk_idx,
+    uint32_t kv_len,
+    uint32_t keep_k,
+    __nv_bfloat16* out_latent,
+    const KimiStepState* d_state,
+    uint32_t explicit_m,
+    cudaStream_t stream,
+    float* partial_acc = nullptr,
+    float* partial_ml  = nullptr,
+    const __nv_bfloat16* tree_kv = nullptr);
+#endif
+
 void launch_rms_norm_quant(
     const __nv_bfloat16* x_in, const __nv_bfloat16* norm_w,
     __nv_bfloat16* out_bf16, uint8_t* out_q, uint8_t* out_s,
@@ -486,6 +504,17 @@ void launch_mla_prefill_causal(
     uint32_t M,
     __nv_bfloat16* out_latent,            // [M, 16, 512]
     cudaStream_t stream);
+
+#if defined(KIMI_TURBO_MLA_TC) && KIMI_TURBO_MLA_TC
+void launch_mla_prefill_causal_tc(
+    const __nv_bfloat16* q_nope,
+    const __nv_bfloat16* q_rope,
+    const __nv_bfloat16* kv_cache,
+    uint32_t start_pos,
+    uint32_t M,
+    __nv_bfloat16* out_latent,
+    cudaStream_t stream);
+#endif
 
 void launch_mla_commit_kv_path(
     const __nv_bfloat16* tree_kv,

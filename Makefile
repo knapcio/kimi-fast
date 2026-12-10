@@ -97,6 +97,10 @@ LDFLAGS   := -L$(CUDA_LIB) -lcuda -libverbs -lpthread -lgomp
 #   make EXTRA_CXXFLAGS=-DKIMI_TURBO_PREFILL_FP8=1  (--turbo only, lossy: prefill routed-MoE FC1 on E4M3 tensor cores,
 #        MXFP8 activations x E4M3 weights; default 0 = not compiled, every mode exact as before; StartupDigest
 #        config_flags bits 8..10, use_prefill_v7 bits 22..23 in the NVMe fingerprint)
+#   make EXTRA_CXXFLAGS=-DKIMI_TURBO_MLA_TC=1       (--turbo only, lossy: absorbed MLA Q*K^T and P*V on BF16 tensor
+#        cores (mma_m16n8k16_bf16) over double-buffered 16-key SMEM tiles across all 7 MLA kernels in
+#        ctx_v6/tree_mla_paged.cu and src/kernels_kda_mla.cu; default 0 = not compiled; StartupDigest config_flags
+#        bit 11, sched_ready bit 1 in the NVMe fingerprint; include/kimi_mla_tc.cuh, ctx_v6/test_ctx_v6_mla_tc_ab)
 # Stack s151 (single quotes: make, not the shell, expands the variables):
 #   make 'EXTRA_CXXFLAGS=$(STACK151_LOSSLESS_FLAGS)' build/libkimi_fast.so
 #   make 'EXTRA_CXXFLAGS=$(STACK151_SIEVED_FLAGS)' build/libkimi_fast.so
@@ -223,7 +227,7 @@ $(V5K_LIB): kernels_v5/kda_mla_v5.cu kernels_v5/kda_mla_v5.cuh kernels_v5/moe_pr
 
 # Always recurses: ctx_v6 keeps its own flag stamp, so the kernel layout switches in EXTRA_CXXFLAGS reach its objects.
 $(CTX_LIB): FORCE ctx_v6/kimi_ctx_v6.h ctx_v6/ctx_v6_bounds.cuh ctx_v6/dsa_indexer.cu ctx_v6/tree_mla_paged.cu include/kimi_mla_smem.cuh \
-	include/kimi_mla_key_tiles.cuh
+	include/kimi_mla_key_tiles.cuh include/kimi_mla_tc.cuh
 	$(MAKE) -C ctx_v6 CUDA_HOME="$(CUDA_HOME)" NVCC="$(NVCC)" CUDA_LIB="$(CUDA_LIB)" $(SUB_EXTRA) libkimi_ctx_v6.a
 
 # The routed c_ms fold reads the decode MoE Down accumulators, so comm_v5 is built with the same
@@ -248,7 +252,7 @@ $(PREFILL_V7_LIB): FORCE $(wildcard prefill_v7/*.cu prefill_v7/*.h prefill_v7/*.
 	$(MAKE) -C prefill_v7 CUDA_HOME="$(CUDA_HOME)" NVCC="$(NVCC)" $(SUB_EXTRA) build/libkimi_prefill_v7.a
 endif
 
-src/kernels_kda_mla.o: include/kimi_kda_tree.cuh include/kimi_kda_tree_dfs.cuh include/kimi_mla_smem.cuh include/kimi_mla_key_tiles.cuh
+src/kernels_kda_mla.o: include/kimi_kda_tree.cuh include/kimi_kda_tree_dfs.cuh include/kimi_mla_smem.cuh include/kimi_mla_key_tiles.cuh include/kimi_mla_tc.cuh
 src/kimi_loader.o: kernels_v5/kda_mla_v5.cuh
 
 Z2B_HDRS := include/kimi_z2b_mxfp8.h include/kimi_z2b_mxfp8_cuda.h include/kimi_z2b_hooks.cuh include/kimi_l1_gemm_fused.cuh src/gb10_carveout.h src/z2b_boot.h src/dense_slab_plan.h

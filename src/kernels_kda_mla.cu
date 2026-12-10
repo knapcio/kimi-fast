@@ -4,6 +4,7 @@
 #include "kimi_ptx.cuh"
 #include "kimi_mla_smem.cuh"
 #include "kimi_mla_key_tiles.cuh"
+#include "kimi_mla_tc.cuh"
 #include <atomic>
 #include <cstdint>
 #include <math.h>
@@ -1098,6 +1099,85 @@ void kimi_mla_shared_kv_splitk_kernel(
     }
 }
 
+#if KIMI_TURBO_MLA_TC || defined(KIMI_MLA_TC_AB_TEST)
+__global__ __launch_bounds__(256, 2)
+void kimi_mla_shared_kv_splitk_tc_kernel(
+    const __nv_bfloat16* __restrict__ q_nope,
+    const __nv_bfloat16* __restrict__ q_rope,
+    const __nv_bfloat16* __restrict__ kv_cache,
+    const uint32_t* __restrict__ topk_idx,
+    uint32_t explicit_kv_len,
+    uint32_t keep_k,
+    __nv_bfloat16* __restrict__ out_latent,
+    float* __restrict__ partial_acc,
+    float* __restrict__ partial_ml,
+    const KimiStepState* __restrict__ d_state,
+    uint32_t explicit_m,
+    const __nv_bfloat16* __restrict__ tree_kv)
+{
+    uint32_t M   = d_state ? d_state->active_rows : explicit_m;
+    uint32_t row = blockIdx.y;
+    uint32_t sp  = blockIdx.x;
+    if (row >= M) return;
+
+    uint32_t committed_len = d_state ? (tree_kv ? d_state->kv_len : (d_state->kv_len + row + 1u))
+                                     : explicit_kv_len;
+    if (!tree_kv && committed_len == 0u) committed_len = 1u;
+
+    constexpr float SCALE = 0.07216878364870323f;
+    __shared__ mla_tc::Smem sm_tc;
+    __shared__ uint8_t sm_anc[KIMI_MAX_DECODE_M];
+    __shared__ uint32_t sm_n_anc;
+
+    if (threadIdx.x == 0u) {
+        uint32_t na = 0u;
+        if (tree_kv != nullptr) {
+            uint32_t amask = d_state ? d_state->ancestor_mask[row] : ((1u << (row + 1u)) - 1u);
+            uint32_t m_lim = (M < KIMI_MAX_DECODE_M) ? M : KIMI_MAX_DECODE_M;
+            for (uint32_t j = 0u; j < m_lim; j++) {
+                if ((amask >> j) & 1u) sm_anc[na++] = static_cast<uint8_t>(j);
+            }
+        }
+        sm_n_anc = na;
+    }
+    __syncthreads();
+
+    uint32_t q_frag[5][4];
+    mla_tc::load_q_frags(q_frag,
+                         q_nope + uint64_t(row) * KIMI_HEADS_TP6 * KIMI_KV_LATENT,
+                         q_rope + uint64_t(row) * KIMI_HEADS_TP6 * KIMI_ROPE_DIM);
+
+    float acc[8][4] = {};
+    float m = -1e30f, l = 0.0f;
+
+    uint32_t n_comm     = topk_idx ? min(committed_len, keep_k) : committed_len;
+    uint32_t n_anc      = sm_n_anc;
+    uint32_t total_keys = n_comm + n_anc;
+    uint32_t splits     = gridDim.x;
+    uint32_t k_per      = (total_keys + splits - 1u) / splits;
+    uint32_t k0         = sp * k_per;
+    uint32_t k1         = min(total_keys, k0 + k_per);
+
+    auto resolve = [&](uint32_t ki) -> const __nv_bfloat16* {
+        if (ki < n_comm) {
+            uint32_t k_pos = topk_idx ? topk_idx[uint64_t(row) * keep_k + ki] : ki;
+            return kv_cache + uint64_t(k_pos) * (KIMI_KV_LATENT + KIMI_ROPE_DIM);
+        }
+        return tree_kv + uint64_t(sm_anc[ki - n_comm]) * (KIMI_KV_LATENT + KIMI_ROPE_DIM);
+    };
+    mla_tc::attend<false>(sm_tc, k0, k1, resolve, SCALE, q_frag, acc, m, l);
+    pdl_launch_dependents();
+
+    const bool normalize = (splits == 1u || !partial_acc || !partial_ml);
+    if (normalize && sp != 0u) return;
+    mla_tc::store_output(
+        sm_tc, acc, m, l, normalize,
+        out_latent  ? (out_latent  + uint64_t(row) * KIMI_HEADS_TP6 * KIMI_KV_LATENT) : nullptr,
+        partial_acc ? (partial_acc + (uint64_t(row) * splits + sp) * KIMI_HEADS_TP6 * KIMI_KV_LATENT) : nullptr,
+        partial_ml  ? (partial_ml  + (uint64_t(row) * splits + sp) * KIMI_HEADS_TP6 * 2u) : nullptr);
+}
+#endif  // KIMI_TURBO_MLA_TC || KIMI_MLA_TC_AB_TEST
+
 // FlashDecoding Split-K LogSumExp Merge across 8 splits in FP32
 __global__ __launch_bounds__(256, 4)
 void kimi_mla_splitk_merge_kernel(
@@ -1483,6 +1563,31 @@ void launch_mla_dsa_decode(
                             partial_acc, partial_ml, splits, out_latent, d_state, explicit_m);
     }
 }
+
+#if KIMI_TURBO_MLA_TC
+void launch_mla_dsa_decode_tc(
+    const __nv_bfloat16* q_nope, const __nv_bfloat16* q_rope,
+    const __nv_bfloat16* kv_cache, const __nv_bfloat16* g_raw,
+    const uint32_t* topk_idx, uint32_t kv_len, uint32_t keep_k,
+    __nv_bfloat16* out_latent, const KimiStepState* d_state,
+    uint32_t explicit_m, cudaStream_t stream,
+    float* partial_acc, float* partial_ml,
+    const __nv_bfloat16* tree_kv)
+{
+    (void)g_raw;
+    uint32_t grid_m = (explicit_m > 0u) ? explicit_m : KIMI_MAX_DECODE_M;
+    uint32_t splits = (kv_len <= 256u || !partial_acc || !partial_ml) ? 1u : MLA_SPLITS;
+    dim3 grid(splits, grid_m);
+    kimi_mla_shared_kv_splitk_tc_kernel<<<grid, 256, 0, stream>>>(
+        q_nope, q_rope, kv_cache, topk_idx, kv_len, keep_k,
+        out_latent, partial_acc, partial_ml, d_state, explicit_m, tree_kv);
+    if (splits > 1u) {
+        dim3 mg(KIMI_HEADS_TP6, grid_m);
+        (void)launch_pdl_if(grid_m <= KIMI_MAX_DECODE_M, mg, dim3(256u), 0u, stream, kimi_mla_splitk_merge_kernel,
+                            partial_acc, partial_ml, splits, out_latent, d_state, explicit_m);
+    }
+}
+#endif
 
 void launch_rms_norm_quant(
     const __nv_bfloat16* x_in, const __nv_bfloat16* norm_w,
@@ -1877,6 +1982,55 @@ void launch_mla_prefill_causal(
     kimi_mla_prefill_causal_kernel<KIMI_MLA_LAT_PAD, KIMI_MLA_TILED><<<M, 256, 0, stream>>>(
         q_nope, q_rope, kv_cache, start_pos, M, out_latent);
 }
+
+#if KIMI_TURBO_MLA_TC || defined(KIMI_MLA_TC_AB_TEST)
+__global__ __launch_bounds__(256, 2)
+void kimi_mla_prefill_causal_tc_kernel(
+    const __nv_bfloat16* __restrict__ q_nope,
+    const __nv_bfloat16* __restrict__ q_rope,
+    const __nv_bfloat16* __restrict__ kv_cache,
+    uint32_t start_pos,
+    uint32_t M,
+    __nv_bfloat16* __restrict__ out_latent)
+{
+    uint32_t row = blockIdx.x;
+    if (row >= M) return;
+    uint32_t kv_end = start_pos + row + 1u;
+
+    constexpr float SCALE = 0.07216878364870323f;
+    __shared__ mla_tc::Smem sm_tc;
+
+    uint32_t q_frag[5][4];
+    mla_tc::load_q_frags(q_frag,
+                         q_nope + uint64_t(row) * KIMI_HEADS_TP6 * KIMI_KV_LATENT,
+                         q_rope + uint64_t(row) * KIMI_HEADS_TP6 * KIMI_ROPE_DIM);
+
+    float acc[8][4] = {};
+    float m = -1e30f, l = 0.0f;
+
+    auto resolve = [&](uint32_t k_pos) -> const __nv_bfloat16* {
+        return kv_cache + uint64_t(k_pos) * (KIMI_KV_LATENT + KIMI_ROPE_DIM);
+    };
+    mla_tc::attend<false>(sm_tc, 0u, kv_end, resolve, SCALE, q_frag, acc, m, l);
+
+    mla_tc::store_output(
+        sm_tc, acc, m, l, true,
+        out_latent + uint64_t(row) * KIMI_HEADS_TP6 * KIMI_KV_LATENT,
+        nullptr, nullptr);
+}
+#endif  // KIMI_TURBO_MLA_TC || KIMI_MLA_TC_AB_TEST
+
+#if KIMI_TURBO_MLA_TC
+void launch_mla_prefill_causal_tc(
+    const __nv_bfloat16* q_nope, const __nv_bfloat16* q_rope,
+    const __nv_bfloat16* kv_cache, uint32_t start_pos, uint32_t M,
+    __nv_bfloat16* out_latent, cudaStream_t stream)
+{
+    if (M == 0u) return;
+    kimi_mla_prefill_causal_tc_kernel<<<M, 256, 0, stream>>>(
+        q_nope, q_rope, kv_cache, start_pos, M, out_latent);
+}
+#endif
 
 void launch_mla_unabsorb_v_coalesced_state(
     const __nv_bfloat16* out_latent, const __nv_bfloat162* wuv_packed,

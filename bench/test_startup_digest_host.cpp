@@ -437,6 +437,28 @@ void test_turbo_prefill_fp8() {
     CHECK(!same_fingerprint_input(turbo, def), "--turbo shares NVMe entries with the default build");
 }
 
+void test_turbo_mla_tc() {
+    std::printf("[TEST] --turbo Tensor-Core MLA: startup agreement and NVMe fingerprint\n");
+    const StartupDigest def = default_build_digest();
+    CHECK((def.config_flags & kimi::kStartupConfigTurboMlaTc) == 0u &&
+              (def.sched_ready & kimi::kStartupSchedTurboMlaTc) == 0u,
+          "the default build sets the MLA TC bits");
+    StartupDigest built = def;
+    built.config_flags |= kimi::kStartupConfigTurboMlaTc;
+    const char* cfg_fields[] = {"config_flags"};
+    expect_startup_only_diff("MLA TC compiled, no --turbo", built, cfg_fields, 1u);
+
+    StartupDigest turbo = def;
+    turbo.sched_ready |= (1u << 15) | (2u << 22) | (36u << 3) | (1u << 26) | (1u << 27);
+    StartupDigest turbo_mla = turbo;
+    turbo_mla.config_flags |= kimi::kStartupConfigTurboMlaTc;
+    turbo_mla.sched_ready  |= kimi::kStartupSchedTurboMlaTc;
+    CHECK(std::memcmp(&turbo_mla, &turbo, sizeof(turbo)) != 0, "--turbo MLA TC keeps the --turbo digest");
+    CHECK(!same_fingerprint_input(turbo_mla, turbo) && fingerprint_crc(turbo_mla) != fingerprint_crc(turbo),
+          "--turbo MLA TC shares NVMe entries with --turbo without it");
+    CHECK(!same_fingerprint_input(turbo_mla, def), "--turbo MLA TC shares NVMe entries with the default build");
+}
+
 // Every switch bit of config_flags, sched_ready and use_prefill_v7 (the fixed protocol bits of the default build
 // included) is its own: no two entries of one field share a bit. Each switch also keeps its NVMe fingerprint property:
 // `kept` entries change the fingerprint input, the others do not. sched_ready bit 30 is not a live bit: only the
@@ -465,8 +487,10 @@ void test_switch_bit_table() {
         {"KIMI_TURBO_BATCH_EDV", 0, kimi::kStartupConfigTurboBatchEdv, 0},
         {"KIMI_MOE_DOWN_Q1417", 0, kimi::kStartupConfigMoeDownQ1417, 1},
         {"KIMI_TURBO_PREFILL_FP8 compiled", 0, kimi::kStartupConfigTurboPrefillFp8Mask, 0},
+        {"KIMI_TURBO_MLA_TC compiled", 0, kimi::kStartupConfigTurboMlaTc, 0},
         {"sched_ready fixed (sched, batch budget, repack, KDA inter48, MoE WHT)", 1,
          1u | (1u << 2) | (1u << 11) | (1u << 12) | (1u << 13) | (1u << 14), -1},
+        {"KIMI_TURBO_MLA_TC effective", 1, kimi::kStartupSchedTurboMlaTc, 1},
         {"--turbo", 1, 1u << 15, 1},
         {"--turbo EDV cap", 1, 0xFFu << 3, 1},
         {"prefill wire / replica / RS plan", 1, 0x1Fu << 17, 0},
@@ -570,6 +594,7 @@ int main() {
     test_cache_pool_tokens_transport_only();
     test_default_vs_variant_builds();
     test_turbo_prefill_fp8();
+    test_turbo_mla_tc();
     test_switch_bit_table();
     test_mismatch_report();
     if (g_fail) {
