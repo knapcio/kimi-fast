@@ -14,10 +14,11 @@ NVCCFLAGS := -O3 -std=c++17 $(ARCH) -I. -I../include -I../ctx_v6 --expt-relaxed-
 CXXFLAGS  := -O3 -std=c++17 -I. -I../include -I../ctx_v6 -I$(CUDA_INC) -fPIC -Wall -Wextra
 LDFLAGS   := -L$(CUDA_LIB) -lcudart -lpthread
 
-# Tree-DFS schedule switches from the top-level EXTRA_CXXFLAGS (-DKIMI_KDA_LINEAR_FAST*, ../include/kimi_kda_tree_dfs.cuh).
-# The stamp is rewritten only when they differ from the last build, so batched_kda_swap.o rebuilds exactly then.
-SCHED_EXTRA_FLAGS ?=
-NVCCFLAGS += $(SCHED_EXTRA_FLAGS)
+# The top-level EXTRA_CXXFLAGS reach the CUDA objects: the Tree-DFS schedule switches (-DKIMI_KDA_LINEAR_FAST*,
+# ../include/kimi_kda_tree_dfs.cuh) change batched_kda_swap.o. The stamp is rewritten only when the flags differ from
+# the last build, so batched_kda_swap.o rebuilds exactly then.
+EXTRA_CXXFLAGS ?=
+NVCCFLAGS += $(EXTRA_CXXFLAGS)
 FLAGS_STAMP := extra_cxxflags.stamp
 
 OBJS      := seq_pool.o prefix_cache.o batch_sched.o batched_kda_swap.o
@@ -25,7 +26,7 @@ OBJS      := seq_pool.o prefix_cache.o batch_sched.o batched_kda_swap.o
 .PHONY: all lib test test_host clean FORCE
 
 $(FLAGS_STAMP): FORCE
-	@printf '%s\n' '$(SCHED_EXTRA_FLAGS)' | cmp -s - $@ || printf '%s\n' '$(SCHED_EXTRA_FLAGS)' > $@
+	@printf '%s\n' '$(EXTRA_CXXFLAGS)' | cmp -s - $@ || printf '%s\n' '$(EXTRA_CXXFLAGS)' > $@
 FORCE:
 
 all: lib test
@@ -53,7 +54,7 @@ test: test_sched_v7
 CTX_LIB   := ../ctx_v6/libkimi_ctx_v6.a
 
 $(CTX_LIB): ../ctx_v6/kimi_ctx_v6.h ../ctx_v6/dsa_indexer.cu ../ctx_v6/tree_mla_paged.cu
-	$(MAKE) -C ../ctx_v6 CUDA_HOME="$(CUDA_HOME)" NVCC="$(NVCC)" CUDA_LIB="$(CUDA_LIB)" libkimi_ctx_v6.a
+	$(MAKE) -C ../ctx_v6 CUDA_HOME="$(CUDA_HOME)" NVCC="$(NVCC)" CUDA_LIB="$(CUDA_LIB)" EXTRA_CXXFLAGS="$(EXTRA_CXXFLAGS)" libkimi_ctx_v6.a
 
 test_sched_v7: test_sched_v7.cu libkimi_sched_v7.a $(CTX_LIB)
 	$(NVCC) $(NVCCFLAGS) test_sched_v7.cu libkimi_sched_v7.a $(CTX_LIB) $(LDFLAGS) -o $@

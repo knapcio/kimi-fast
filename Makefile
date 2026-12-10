@@ -87,6 +87,15 @@ LDFLAGS   := -L$(CUDA_LIB) -lcuda -libverbs -lpthread -lgomp
 #   make EXTRA_CXXFLAGS="-DKIMI_PREFILL_TILE_REUSE=1 -DKIMI_PREFILL_DOWN_TRANSPOSED=1" (prefill MoE: FC1 scales the
 #        x_wht tile once per kb in SMEM / Down issues Q14.17 updates as 128 B token-row segments; byte-identical
 #        outputs, so no StartupDigest bit; default 0 each; prefill_v7/Makefile, test_prefill_v7 tests 12-14)
+# Stack s151, every byte-identical switch at 1 (the LOSSLESS-ON A/B arm; KIMI_MOE_DOWN_Q1417, KIMI_DSPARK_GQA_TILED=2
+# and KIMI_DSPARK_FC_W6A8 change arithmetic and are not in it):
+#   make 'EXTRA_CXXFLAGS=$(STACK151_LOSSLESS_FLAGS)' build/libkimi_fast.so
+#   make 'EXTRA_CXXFLAGS=$(STACK151_LOSSLESS_FLAGS) -DKIMI_MOE_DOWN_Q1417=1' build/libkimi_fast.so
+# (single quotes: make, not the shell, expands the variable).
+STACK151_LOSSLESS_FLAGS := -DKIMI_MLA_SMEM_PITCH17=1 -DKIMI_MLA_KEY_TILES=1 -DKIMI_DSA_KEY_REGS=1 -DKIMI_DSA_SCORE_TREE=1 \
+                           -DKIMI_UNION_BITMAP=1 -DKIMI_KDA_LINEAR_FAST=1 -DKIMI_DSPARK_KV_ONE_CALL=1 \
+                           -DKIMI_DSPARK_GQA_TILED=1 -DKIMI_DSPARK_EPILOGUE_FUSED=1 -DKIMI_MOE_FC1_DBUF=1 \
+                           -DKIMI_PREFILL_GROUP_PARALLEL=1 -DKIMI_PREFILL_TILE_REUSE=1 -DKIMI_PREFILL_DOWN_TRANSPOSED=1
 # A change of EXTRA_CXXFLAGS rebuilds the objects (build/extra_cxxflags.stamp).
 EXTRA_CXXFLAGS ?=
 NVCCFLAGS += $(EXTRA_CXXFLAGS)
@@ -168,6 +177,13 @@ $(FLAGS_STAMP): FORCE | build
 	@printf '%s\n' '$(EXTRA_CXXFLAGS)' | cmp -s - $@ || printf '%s\n' '$(EXTRA_CXXFLAGS)' > $@
 FORCE:
 
+# Sub-builds with build switches (dspark_tree, ctx_v6, comm_v5, sched_v7, prefill_v7) all work the same way: the
+# rule always recurses (FORCE) and passes this build's EXTRA_CXXFLAGS as EXTRA_CXXFLAGS; each directory keeps its
+# own flag stamp, rewritten only when the flags differ from its last build, so its objects rebuild exactly on a
+# change, including after a standalone build of that directory with other flags. Every sub-make of these
+# directories below (library and test targets) passes SUB_EXTRA so none rewrites a stamp with other flags.
+SUB_EXTRA = EXTRA_CXXFLAGS="$(EXTRA_CXXFLAGS)"
+
 src/engine_api.o src/engine_batch.o src/engine_decode.o src/engine_prefill.o: spec_boost_v7/copy_index.hpp spec_boost_v7/seq_irls.hpp \
 	spec_boost_v7/c1_draft_prime.hpp spec_boost_v7/session_history.hpp spec_boost_v7/seq_sam.hpp src/engine_state.h \
 	src/startup_digest.h src/remote_kv_cache.h src/uu_bitmap.h
@@ -177,7 +193,7 @@ src/engine_batch.o: src/uu_overlap_probe.h src/uu_union.cuh
 # Always recurses: dspark_tree keeps its own flag stamp, so an archive built standalone with other EXTRA_CXXFLAGS is
 # rebuilt with this build's flags (the engine also rejects a drafter whose pass count differs at init).
 $(DSPARK_LIB): FORCE dspark_tree/kimi_dspark_tree.h dspark_tree/dspark_step_variants.h dspark_tree/dspark_kernels.cuh dspark_tree/dspark_margin_math.cuh dspark_tree/dspark_kernels.cu dspark_tree/dspark_w6_quant.cu dspark_tree/dspark_step_kernels.cu dspark_tree/dspark_tree_builder.cpp dspark_tree/dspark_verify_host.cpp dspark_tree/dspark_margin_irls.cpp dspark_tree/dspark_passes.h include/kimi_fast.h include/kimi_loader.h include/kimi_ptx.cuh include/kimi_turbo.cuh include/kimi_turbo_w6a8.cuh $(FLAGS_STAMP)
-	$(MAKE) -C dspark_tree CUDA_HOME="$(CUDA_HOME)" NVCC="$(NVCC)" EXTRA_CXXFLAGS="$(EXTRA_CXXFLAGS)" libdspark_tree.a
+	$(MAKE) -C dspark_tree CUDA_HOME="$(CUDA_HOME)" NVCC="$(NVCC)" $(SUB_EXTRA) libdspark_tree.a
 
 $(SPEC_BOOST_LIB): spec_boost_v7/kimi_spec_boost_v7.h spec_boost_v7/sam_grace.hpp spec_boost_v7/sam_grace.cpp spec_boost_v7/skeleton_sam.hpp spec_boost_v7/skeleton_sam.cpp spec_boost_v7/draft_rls.cpp spec_boost_v7/spec_coupled.cpp spec_boost_v7/dspark_online_ttt.cuh spec_boost_v7/dspark_online_ttt.cu include/kimi_fast.h dspark_tree/kimi_dspark_tree.h
 	$(MAKE) -C spec_boost_v7 CUDA_HOME="$(CUDA_HOME)" NVCC="$(NVCC)" libkimi_spec_boost_v7.a
@@ -188,22 +204,19 @@ $(V5K_LIB): kernels_v5/kda_mla_v5.cu kernels_v5/kda_mla_v5.cuh kernels_v5/moe_pr
 # Always recurses: ctx_v6 keeps its own flag stamp, so the kernel layout switches in EXTRA_CXXFLAGS reach its objects.
 $(CTX_LIB): FORCE ctx_v6/kimi_ctx_v6.h ctx_v6/ctx_v6_bounds.cuh ctx_v6/dsa_indexer.cu ctx_v6/tree_mla_paged.cu include/kimi_mla_smem.cuh \
 	include/kimi_mla_key_tiles.cuh
-	$(MAKE) -C ctx_v6 CUDA_HOME="$(CUDA_HOME)" NVCC="$(NVCC)" CUDA_LIB="$(CUDA_LIB)" EXTRA_CXXFLAGS="$(EXTRA_CXXFLAGS)" libkimi_ctx_v6.a
+	$(MAKE) -C ctx_v6 CUDA_HOME="$(CUDA_HOME)" NVCC="$(NVCC)" CUDA_LIB="$(CUDA_LIB)" $(SUB_EXTRA) libkimi_ctx_v6.a
 
 # The routed c_ms fold reads the decode MoE Down accumulators, so comm_v5 is built with the same
 # KIMI_MOE_DOWN_Q1417 setting (comm_v5 keeps its own flag stamp; always recursing rebuilds it on a change).
-COMM_EXTRA_CXXFLAGS := $(filter -DKIMI_MOE_DOWN_Q1417%,$(EXTRA_CXXFLAGS))
 $(COMM_LIB): FORCE sched_v7/sched_page.h comm_v5/kimi_comm_v5.h comm_v5/comm_ptx_v5.cuh comm_v5/comm_prefill_v5.cuh comm_v5/comm_proxy_v5.cpp comm_v5/comm_decode_v5.cu comm_v5/comm_prefill_v5.cu include/kimi_ptx.cuh include/kimi_postwht_pack.cuh
-	$(MAKE) -C comm_v5 EXTRA_CXXFLAGS="$(COMM_EXTRA_CXXFLAGS)" build/libkimi_comm_v5.a
+	$(MAKE) -C comm_v5 $(SUB_EXTRA) build/libkimi_comm_v5.a
 
 $(PACK_LIB): pack_v6/kimi_pack_v6.h pack_v6/kimi_packer_v6.cpp pack_v6/kimi_fast_load_v6.cpp pack_v6/kimi_pack_compact.cpp include/kimi_moe_compact_scales.h
 	$(MAKE) -C pack_v6 CUDA_HOME="$(CUDA_HOME)" NVCC="$(NVCC)" CUDA_INC="$(CUDA_INC)" CUDA_LIB="$(CUDA_LIB)" libkimi_pack_v6.a
 
 # The Tree-DFS schedule switches also reach the batched Tree-KDA in sched_v7, which keeps its own flag stamp.
-SCHED_EXTRA_FLAGS := $(filter -DKIMI_KDA_LINEAR_FAST%,$(EXTRA_CXXFLAGS))
-
-$(SCHED_LIB): include/kimi_ptx.cuh include/kimi_fast.h include/kimi_kda_tree.cuh include/kimi_kda_tree_dfs.cuh include/kimi_kernels.cuh sched_v7/sched_page.h sched_v7/sched_v7.h sched_v7/sched_internal.h sched_v7/seq_pool.cpp sched_v7/prefix_cache.cpp sched_v7/batch_sched.cpp sched_v7/batched_kda_swap.cu $(FLAGS_STAMP)
-	$(MAKE) -C sched_v7 CUDA_HOME="$(CUDA_HOME)" NVCC="$(NVCC)" CUDA_INC="$(CUDA_INC)" CUDA_LIB="$(CUDA_LIB)" SCHED_EXTRA_FLAGS="$(SCHED_EXTRA_FLAGS)" libkimi_sched_v7.a
+$(SCHED_LIB): FORCE include/kimi_ptx.cuh include/kimi_fast.h include/kimi_kda_tree.cuh include/kimi_kda_tree_dfs.cuh include/kimi_kernels.cuh sched_v7/sched_page.h sched_v7/sched_v7.h sched_v7/sched_internal.h sched_v7/seq_pool.cpp sched_v7/prefix_cache.cpp sched_v7/batch_sched.cpp sched_v7/batched_kda_swap.cu
+	$(MAKE) -C sched_v7 CUDA_HOME="$(CUDA_HOME)" NVCC="$(NVCC)" CUDA_INC="$(CUDA_INC)" CUDA_LIB="$(CUDA_LIB)" $(SUB_EXTRA) libkimi_sched_v7.a
 
 $(NVME_CACHE_LIB): nvme_cache_v8/kimi_nvme_cache.h nvme_cache_v8/nvme_cache.cpp
 	$(MAKE) -C nvme_cache_v8 libkimi_nvme_cache_v8.a
@@ -211,7 +224,7 @@ $(NVME_CACHE_LIB): nvme_cache_v8/kimi_nvme_cache.h nvme_cache_v8/nvme_cache.cpp
 ifneq ($(KIMI_PREFILL_V7),0)
 # Always recurses: prefill_v7 keeps its own flag stamp, so its objects follow this build's EXTRA_CXXFLAGS.
 $(PREFILL_V7_LIB): FORCE $(wildcard prefill_v7/*.cu prefill_v7/*.h prefill_v7/*.cuh) include/kimi_fast.h include/kimi_ptx.cuh include/kimi_turbo.cuh include/kimi_z2b_hooks.cuh include/kimi_moe_layout.cuh include/kimi_moe_compact_scales.h
-	$(MAKE) -C prefill_v7 CUDA_HOME="$(CUDA_HOME)" NVCC="$(NVCC)" EXTRA_CXXFLAGS="$(EXTRA_CXXFLAGS)" build/libkimi_prefill_v7.a
+	$(MAKE) -C prefill_v7 CUDA_HOME="$(CUDA_HOME)" NVCC="$(NVCC)" $(SUB_EXTRA) build/libkimi_prefill_v7.a
 endif
 
 src/kernels_kda_mla.o: include/kimi_kda_tree.cuh include/kimi_kda_tree_dfs.cuh include/kimi_mla_smem.cuh include/kimi_mla_key_tiles.cuh
@@ -363,14 +376,14 @@ test-unit-build: build/test_gumbel_golden build/test_kda_ares_parity build/test_
 	$(MAKE) -C spec_boost_v7 CUDA_HOME="$(CUDA_HOME)" NVCC="$(NVCC)" test_spec_boost_v7 test_wave_l2_host test_wide_copy test_spec_horizon_host \
 		test_c1_prime_host test_sam_history_host test_batch_sam_host
 	$(MAKE) -C spec_boost_v7 CUDA_HOME="$(CUDA_HOME)" EXTRA_CXXFLAGS="$(EXTRA_CXXFLAGS)" test_spec_horizon_selected_host
-	$(MAKE) -C dspark_tree CUDA_HOME="$(CUDA_HOME)" NVCC="$(NVCC)" test_coupled_gumbel_gpu test_irls_host
-	$(MAKE) -C dspark_tree CUDA_HOME="$(CUDA_HOME)" NVCC="$(NVCC)" EXTRA_CXXFLAGS="$(EXTRA_CXXFLAGS)" test_build_config
-	$(MAKE) -C sched_v7 CUDA_HOME="$(CUDA_HOME)" NVCC="$(NVCC)" CUDA_INC="$(CUDA_INC)" CUDA_LIB="$(CUDA_LIB)" SCHED_EXTRA_FLAGS="$(SCHED_EXTRA_FLAGS)" test_sched_v7
+	$(MAKE) -C dspark_tree CUDA_HOME="$(CUDA_HOME)" NVCC="$(NVCC)" $(SUB_EXTRA) test_coupled_gumbel_gpu test_irls_host
+	$(MAKE) -C dspark_tree CUDA_HOME="$(CUDA_HOME)" NVCC="$(NVCC)" $(SUB_EXTRA) test_build_config
+	$(MAKE) -C sched_v7 CUDA_HOME="$(CUDA_HOME)" NVCC="$(NVCC)" CUDA_INC="$(CUDA_INC)" CUDA_LIB="$(CUDA_LIB)" $(SUB_EXTRA) test_sched_v7
 	$(MAKE) -C nvme_cache_v8 test_nvme_cache
-	$(MAKE) -C ctx_v6 CUDA_HOME="$(CUDA_HOME)" NVCC="$(NVCC)" CUDA_LIB="$(CUDA_LIB)" test_ctx_v6
-	$(MAKE) -C dspark_tree CUDA_HOME="$(CUDA_HOME)" NVCC="$(NVCC)" test_dspark_tree
+	$(MAKE) -C ctx_v6 CUDA_HOME="$(CUDA_HOME)" NVCC="$(NVCC)" CUDA_LIB="$(CUDA_LIB)" $(SUB_EXTRA) test_ctx_v6
+	$(MAKE) -C dspark_tree CUDA_HOME="$(CUDA_HOME)" NVCC="$(NVCC)" $(SUB_EXTRA) test_dspark_tree
 ifneq ($(KIMI_PREFILL_V7),0)
-	$(MAKE) -C prefill_v7 CUDA_HOME="$(CUDA_HOME)" NVCC="$(NVCC)" EXTRA_CXXFLAGS="$(EXTRA_CXXFLAGS)" build/test_prefill_v7
+	$(MAKE) -C prefill_v7 CUDA_HOME="$(CUDA_HOME)" NVCC="$(NVCC)" $(SUB_EXTRA) build/test_prefill_v7
 	$(MAKE) build/test_decode_moe_wht
 	$(MAKE) build/test_edv_moe
 	$(MAKE) build/test_compact_expert_scales
