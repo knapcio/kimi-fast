@@ -48,6 +48,8 @@ extern "C" {
                                            // as a per-request rejection (not fatal), so deploy the
                                            // front and this library together.
 
+#define KIMI_BATCH_ERR_KV_CAP       (-14)  // Lifetime KV budget refused at acquire (per-request overload).
+
 // Opaque native engine handle (matches include/kimi_fast.h)
 typedef struct KimiFastHandle KimiFastHandle;
 
@@ -127,7 +129,8 @@ int32_t kimi_fast_query_caps(KimiFastHandle* h, KimiFastCaps* out_caps);
 // Returns KIMI_BATCH_OK (0) on success, KIMI_BATCH_ERR_ADMISSION (-10) under temporary KV/slot
 // backpressure (caller may retry after active sequences finish), KIMI_BATCH_ERR_HOST_OOM (-13)
 // when some rank could not allocate this request's host buffers (the request is rejected on every
-// rank and the engine stays usable), or < 0 on hard error.
+// rank and the engine stays usable), KIMI_BATCH_ERR_KV_CAP (-14) when the request would overbook
+// the shared KV pool, or < 0 on hard error.
 int32_t kimi_fast_seq_acquire(
     KimiFastHandle* h,
     const uint32_t* prompt_tokens,

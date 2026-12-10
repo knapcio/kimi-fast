@@ -52,6 +52,170 @@ static PrefixNode* find_exact_child(
     return nullptr;
 }
 
+namespace {
+
+// Future table entries may all need shards except for head entries covered by replicas already free.
+struct KvDemand {
+    uint64_t growth = 0;
+    uint64_t heads = 0;
+    uint64_t pins = 0;
+
+    void add(uint32_t pages, uint32_t attached, bool sharded_heads) {
+        if (pages <= attached) return;
+        growth += pages - attached;
+        if (!sharded_heads) heads += KvPagePool::head_pages(attached, pages - attached);
+    }
+};
+
+uint64_t token_end(uint32_t context_limit, uint32_t prompt_len, uint32_t max_tokens) {
+    return max_tokens ? uint64_t(prompt_len) + max_tokens - 1u : context_limit;
+}
+
+uint32_t page_count(uint64_t end) {
+    return uint32_t((end + SCHED_PAGE_TOKENS - 1u) >> SCHED_PAGE_SHIFT);
+}
+
+bool reusable_shard(const SchedEngine& eng, const PrefixNode& node) {
+    // Every live attachment pins its entire radix path. An unpinned subtree can be peeled leaf-first;
+    // a page whose own last read is outstanding still has to retire after its node is evicted.
+    return node.kv_phys_page < eng.kv_pool.sharded_pages && node.pin_count == 0 &&
+           node.last_use_epoch <= eng.completed_epoch && eng.kv_pool.refcount[node.kv_phys_page] == 1;
+}
+
+// A known path may share canonical pages with other sequences even when both recompute their own KV.
+struct PinPath {
+    uint64_t tip = 0;
+    uint32_t remaining = 0;
+    uint32_t hit = 0;
+    uint64_t hit_tip = 0;
+    const uint32_t* partial = nullptr;
+    uint32_t partial_len = 0;
+};
+
+PinPath known_path(SchedEngine& eng, KvDemand& demand, uint64_t parent, uint32_t first,
+                   const uint32_t* tokens, size_t known, uint64_t end) {
+    PinPath path{};
+    const uint32_t blocks = uint32_t(end >> SCHED_PAGE_SHIFT);
+    const uint32_t known_blocks = uint32_t(std::min<uint64_t>(known >> SCHED_PAGE_SHIFT, blocks));
+    for (uint32_t b = first; b < known_blocks; ++b) {
+        const auto* node = find_exact_child(eng.prefix_cache, parent, tokens + size_t(b) * SCHED_PAGE_TOKENS,
+                                            eng.cfg.model_precision_id);
+        if (!node || node->kv_phys_page == SCHED_INVALID_SLOT) return path;
+        if (reusable_shard(eng, *node) && !eng.prefix_cache.known_pins[node->kv_phys_page]) {
+            eng.prefix_cache.known_pins[node->kv_phys_page] = 1;
+            ++demand.pins;
+        }
+        parent = node->node_id;
+        if (size_t(b + 1u) * SCHED_PAGE_TOKENS < known && node->kda_ckpt_slot != SCHED_INVALID_SLOT) {
+            path.hit = b + 1u;
+            path.hit_tip = parent;
+        }
+        if (node->children.empty()) return path;
+    }
+    path.tip = parent;
+    path.remaining = blocks - std::min(blocks, std::max(first, known_blocks));
+    if (path.remaining && known_blocks >= first && known % SCHED_PAGE_TOKENS) {
+        path.partial_len = uint32_t(known % SCHED_PAGE_TOKENS);
+        path.partial = tokens + known - path.partial_len;
+    }
+    return path;
+}
+
+// Unknown tokens follow at most one descendant path. Exclude shards already charged on any known path.
+uint32_t unknown_pins(SchedEngine& eng, PinPath path) {
+    auto& cache = eng.prefix_cache;
+    if (!path.remaining) return 0;
+    auto& visits = cache.pin_visits;
+    visits.clear();
+    auto children = [&](const PrefixNode& n, uint32_t remaining, uint32_t pins) {
+        for (auto id : n.children) visits.push_back({cache.nodes.at(id).get(), remaining, pins});
+    };
+    if (path.tip) children(*cache.nodes.at(path.tip), path.remaining, 0);
+    else for (const auto& entry : cache.nodes) {
+        if (!entry.second->parent_id) visits.push_back({entry.second.get(), path.remaining, 0});
+    }
+    uint32_t worst = 0;
+    while (!visits.empty()) {
+        auto visit = visits.back();
+        visits.pop_back();
+        const auto& node = *visit.node;
+        if (visit.remaining == path.remaining && path.partial_len &&
+            std::memcmp(node.tokens, path.partial, path.partial_len * sizeof(uint32_t)) != 0) continue;
+        if (reusable_shard(eng, node) && !cache.known_pins[node.kv_phys_page]) ++visit.pins;
+        worst = std::max(worst, visit.pins);
+        if (visit.remaining > 1) children(node, visit.remaining - 1, visit.pins);
+    }
+    return worst;
+}
+
+// Reserve the byte cost of every KDA slot and replica. Production allocates both slabs in full at init.
+// Use the same rounded per-shard byte charge as admission_fits.
+int64_t shard_capacity(const SchedEngine& eng) {
+    uint64_t bytes = eng.cfg.usable_mem_bytes;
+    const auto& plan = eng.physical_plan;
+    for (uint64_t fixed : {eng.cfg.resident_weights_bytes, eng.cfg.reserve_bytes, plan.effective_arena_bytes,
+                           plan.kda_slab_bytes, uint64_t(eng.cfg.repl_kv_pages) * plan.local_total_page_bytes}) {
+        if (fixed > bytes) return -1;
+        bytes -= fixed;
+    }
+    return uint32_t(std::min<uint64_t>(eng.kv_pool.sharded_pages, bytes / eng.kv_page_bytes));
+}
+
+bool capacity_fits(SchedEngine& eng, const uint32_t* prompt, uint32_t len, uint64_t end,
+                   uint32_t restore, uint32_t context_limit, bool lookup) {
+    const auto& pool = eng.kv_pool;
+    const uint64_t free_shards = pool.free_count() - pool.repl_free.size();
+    const uint64_t used = pool.sharded_pages - free_shards;
+    const int64_t capacity = shard_capacity(eng);
+    if (capacity < 0) return false;
+    KvDemand demand{};
+    demand.growth = restore;
+    for (const auto& seq : eng.seqs) {
+        if (seq.state == SCHED_SEQ_FREE || seq.state == SCHED_SEQ_RETIRED) continue;
+        demand.add(page_count(token_end(context_limit, seq.prompt_len, seq.max_new_tokens)), seq.kv_pages.size(),
+                   seq.sharded_heads);
+    }
+    const bool sharded_heads = len > kHeadPages * SCHED_PAGE_TOKENS;
+    uint64_t replicas = pool.repl_free.size();
+    auto fits = [&](const KvDemand& d, uint64_t reusable) {
+        return used - reusable + d.growth - std::min(d.heads, replicas) +
+               std::min(d.pins, reusable) <= uint64_t(capacity);
+    };
+    KvDemand cold = demand;
+    cold.add(page_count(end), 0, sharded_heads);
+    if (fits(cold, 0)) return true;
+
+    auto& cache = eng.prefix_cache;
+    std::fill(cache.known_pins.begin(), cache.known_pins.end(), 0);
+    PinPath paths[SCHED_MAX_SEQS + 1]{};
+    paths[0] = known_path(eng, demand, 0, 0, prompt, len, end);
+    const uint32_t hit = lookup ? paths[0].hit : 0;
+    demand.add(page_count(end), hit, sharded_heads);
+    // Creation pins the hit, then immediately allocates one uncached page. All proper ancestors
+    // of the hit have children, so only its tip can stop being an eligible replica leaf.
+    bool reclaim_head = len && !sharded_heads && hit < kHeadPages && !replicas && eng.repl_head_evict;
+    uint64_t reusable = 0;
+    for (const auto& entry : cache.nodes) {
+        reusable += reusable_shard(eng, *entry.second);
+        if (reclaim_head && (!hit || entry.first != paths[0].hit_tip) &&
+            prefix_cache_repl_leaf_evictable(&eng, entry.second.get(), eng.completed_epoch)) {
+            ++replicas;
+            reclaim_head = false;
+        }
+    }
+    if (!fits(demand, reusable)) return false;
+    size_t count = 1;
+    for (const auto& seq : eng.seqs) {
+        if (seq.state == SCHED_SEQ_FREE || seq.state == SCHED_SEQ_RETIRED || seq.no_prefix_publish) continue;
+        paths[count++] = known_path(eng, demand, seq.prefix_tip_node, seq.prefix_cached_blocks, seq.tokens.data(),
+                                    seq.tokens.size(), token_end(context_limit, seq.prompt_len, seq.max_new_tokens));
+    }
+    for (size_t i = 0; i < count; ++i) demand.pins += unknown_pins(eng, paths[i]);
+    return fits(demand, reusable);
+}
+
+}  // namespace
+
 SchedPrefixMatch prefix_cache_lookup_and_pin(
     SchedEngine* eng, SequenceState& seq, const uint32_t* prompt_tokens, uint32_t prompt_len)
 {
@@ -673,6 +837,25 @@ void prefix_cache_register_completed_blocks(
 
 extern "C" {
 
+SchedStatus sched_v7_check_acquire_capacity(SchedEngine* eng, const uint32_t* prompt,
+                                            uint32_t len, uint32_t max_tokens, uint32_t enable_prefix_cache) {
+    if (!eng || !prompt || !len) return SCHED_ERR_INVALID_ARG;
+    if (eng->fault != SCHED_OK) return SCHED_ERR_CUDA;
+    const uint32_t context_limit = eng->cfg.admission_context;
+    if (!context_limit) return SCHED_OK;
+    const uint64_t end = kimi::sched::token_end(context_limit, len, max_tokens);
+    if (end < len || end > context_limit || end > UINT32_MAX - (SCHED_PAGE_TOKENS - 1u) ||
+        kimi::sched::page_count(end) > eng->cfg.max_seq_pages) return SCHED_ERR_KV_CAP;
+    return kimi::sched::capacity_fits(*eng, prompt, len, end, 0, context_limit, enable_prefix_cache) ? SCHED_OK : SCHED_ERR_KV_CAP;
+}
+
+uint32_t sched_v7_restore_capacity_fits(SchedEngine* eng, uint32_t pages) {
+    // Charge the entire strict-owner span. On success each reserved block either becomes one new cache page
+    // or is returned for one existing node. A later refused acquire must still leave incumbents room to finish.
+    return eng && (!eng->cfg.admission_context ||
+                   kimi::sched::capacity_fits(*eng, nullptr, 0, 0, pages, eng->cfg.admission_context, false));
+}
+
 uint64_t sched_v7_prefix_cache_evict_lru(SchedEngine* eng, uint64_t target_free_bytes) {
     if (!eng || target_free_bytes == 0ull) return 0ull;
     // Poll completed GPU events first so already-completed blocks reclaim immediately!
@@ -782,6 +965,8 @@ SchedStatus sched_v7_prefix_cache_prepare_restore(
     }
     *out_kda_slot = SCHED_INVALID_SLOT;
     const uint32_t num_blocks = end_block - start_block;
+    if (eng->cfg.admission_context && !sched_v7_restore_capacity_fits(eng, num_blocks))
+        return SCHED_ERR_ADMISSION;
     const uint32_t world = eng->kv_pool.world_size ? eng->kv_pool.world_size : 1u;
 
     // Blocks b in [0, n) with b % world == r, so the per-owner need is computed without allocating.

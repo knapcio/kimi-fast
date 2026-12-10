@@ -770,6 +770,7 @@ struct KimiEngine {
     spec_boost::SeqIrlsTable<SCHED_MAX_SEQS> irls_table;  // Used only with kIrlsPerSeq
     uint32_t       max_concurrency      = KIMI_BATCH_MAX_CONCURRENCY;
     uint32_t       kv_pool_tokens       = 262144u;
+    bool           kv_admission_cap = false;
     uint32_t       max_context_tokens   = 262144u;
     uint32_t       max_seq_pages        = 1024u;
     bool           sharded_kv           = false;

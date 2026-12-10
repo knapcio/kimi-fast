@@ -1,6 +1,6 @@
 use crate::chat::{ChatMessage, RenderOptions, ReservedMarkers, render_kimi_k3};
 use crate::ffi::{
-    BatchEvent, BatchGenParams, CAPACITY_REJECTED, FastEngine, HOST_OOM_REJECTED, SpecStats,
+    BatchEvent, BatchGenParams, CAPACITY_REJECTED, FastEngine, HOST_OOM_REJECTED, KV_CAP_REJECTED, SpecStats,
     TokenLogprob,
 };
 use crate::metrics::Metrics;
@@ -874,11 +874,16 @@ fn error_type_for_status(status: StatusCode) -> &'static str {
 
 /// A request the engine rejected without harming its state is retryable (503); anything else is 500.
 fn engine_error_status(err: &str) -> StatusCode {
-    if err == HOST_OOM_REJECTED || err == CAPACITY_REJECTED {
+    if matches!(err, HOST_OOM_REJECTED | CAPACITY_REJECTED | KV_CAP_REJECTED) {
         StatusCode::SERVICE_UNAVAILABLE
     } else {
         StatusCode::INTERNAL_SERVER_ERROR
     }
+}
+
+fn batch_stream_error(err: &str) -> Value {
+    let kind = if err == KV_CAP_REJECTED { "overloaded" } else { "server_error" };
+    json!({ "error": { "message": err, "type": kind } })
 }
 
 fn err_resp(status: StatusCode, msg: impl Into<String>) -> Response<RespBody> {
@@ -2625,7 +2630,7 @@ async fn run_chat_stream_batched(
         }
         Err(e) => {
             log.fail(StatusCode::OK);
-            let err_chunk = json!({ "error": { "message": e, "type": "server_error" } });
+            let err_chunk = batch_stream_error(&e);
             let _ = send_sse_async(&tx, sse_frame(&err_chunk)).await;
             let _ = send_sse_async(&tx, Bytes::from_static(b"data: [DONE]\n\n")).await;
         }
@@ -3127,7 +3132,7 @@ async fn handle_completion(
                         log.fail(StatusCode::OK);
                         let _ = send_sse_async(
                             &tx,
-                            sse_frame(&json!({ "error": { "message": e, "type": "server_error" } })),
+                            sse_frame(&batch_stream_error(&e)),
                         )
                         .await;
                         let _ = send_sse_async(&tx, Bytes::from_static(b"data: [DONE]\n\n")).await;
@@ -3842,6 +3847,7 @@ mod tests {
 
     #[tokio::test]
     async fn err_resp_classifies_http_error_types() {
+        assert_eq!(engine_error_status(KV_CAP_REJECTED), StatusCode::SERVICE_UNAVAILABLE);
         for (status, expected_type) in [
             (StatusCode::BAD_REQUEST, "invalid_request_error"),
             (StatusCode::TOO_MANY_REQUESTS, "rate_limit_error"),

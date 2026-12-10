@@ -56,7 +56,8 @@ extern "C" {
 #ifndef KIMI_WIDE_COPY_GATE
 #define KIMI_WIDE_COPY_GATE 1
 #endif
-#define SCHED_V7_DECISION_POLICY_VERSION ((KIMI_WIDE_COPY_GATE) ? 8u : 9u)
+// 130/131: native acquire guarantees KV growth through the request budget, including restore peaks.
+#define SCHED_V7_DECISION_POLICY_VERSION(cap) ((cap) ? (KIMI_WIDE_COPY_GATE ? 130u : 131u) : (KIMI_WIDE_COPY_GATE ? 8u : 9u))
 //
 // One prefill pass per follow-up turn (compile time, `-DKIMI_PREFILL_ONE_PASS=0|1`, default 1; prefill_plan.h).
 // 1: once the rest of a sharded-path prompt fits in one chunk it runs as one forward pass, with the KDA checkpoints of
@@ -84,7 +85,8 @@ typedef enum SchedStatus {
     SCHED_ERR_CUDA        = -3,
     SCHED_ERR_ADMISSION   = -10,  // Explicit memory admission rejection (never OOMs GB10!)
     SCHED_ERR_NOT_FOUND   = -11,
-    SCHED_ERR_STATE       = -12
+    SCHED_ERR_STATE       = -12,
+    SCHED_ERR_KV_CAP      = -14   // The requested lifetime KV budget cannot be guaranteed
 } SchedStatus;
 
 typedef enum SchedKvPrecision {
@@ -134,6 +136,7 @@ typedef struct SchedConfig {
     uint64_t model_precision_id;   // Exact model+precision fingerprint for prefix cache isolation
     uint32_t tree_log_decode;      // Caller consumes row logs and commits the accepted path
     uint32_t repl_kv_pages;        // Additional replicated physical pages per sharded rank
+    uint32_t admission_context;    // Serving KV cap context in tokens (zero disables the cap)
 } SchedConfig;
 
 typedef struct SchedMemUsage {
@@ -299,6 +302,18 @@ SchedStatus sched_v7_seq_create(
     uint32_t enable_prefix_cache,
     uint32_t* out_seq_id,
     SchedPrefixMatch* out_prefix_match);
+
+// For an admitted prompt, prefill emits the first output before decode consumes another KV position.
+static inline uint32_t sched_v7_serving_max_tokens(uint32_t prompt_len, uint32_t requested, uint32_t context_limit) {
+    return requested ? requested : context_limit - prompt_len + 1u;
+}
+
+// Read-only at the serving acquire fence. Zero output limit charges KV through the engine's enforced context limit.
+SchedStatus sched_v7_check_acquire_capacity(SchedEngine* eng, const uint32_t* prompt,
+                                            uint32_t prompt_len, uint32_t max_tokens, uint32_t enable_prefix_cache);
+// Can an optional strict-owner restore occupy this many shards while incumbents keep their budgets?
+// prepare_restore checks the individual owner buckets.
+uint32_t sched_v7_restore_capacity_fits(SchedEngine* eng, uint32_t pages);
 
 // Cancels/finishes a sequence, immediately releasing its KV page refs and retiring its KDA root slot
 // safely at the current GPU epoch (zero leaks, zero in-flight reader corruption!).

@@ -19,6 +19,8 @@ pub const KIMI_BATCH_ERR_NOT_FOUND: i32 = -11;
 /// A rank could not allocate host memory for one request; every rank rejected it before creating
 /// any state, so the engine stays healthy.
 pub const KIMI_BATCH_ERR_HOST_OOM: i32 = -13;
+pub const KIMI_BATCH_ERR_KV_CAP: i32 = -14;
+pub const KV_CAP_REJECTED: &str = "insufficient KV capacity for this prompt and output budget";
 /// Error text for a request rejected with `KIMI_BATCH_ERR_HOST_OOM` (HTTP 503).
 pub const HOST_OOM_REJECTED: &str =
     "engine could not allocate host memory for this request; retry later";
@@ -100,6 +102,7 @@ pub struct KimiFastConfig {
 pub struct KimiFastInitOptions {
     pub struct_size: u32,
     pub enable_turbo: u32,
+    pub kv_admission_cap: u32,
 }
 
 #[repr(C, align(64))]
@@ -301,7 +304,7 @@ type FnInitV2 = unsafe extern "C" fn(
     *const KimiFastInitOptions,
     *mut *mut KimiFastHandle,
 ) -> c_int;
-/// Looks up `kimi_fast_init_v2` in a loaded library handle (only called for `--turbo`).
+/// Looks up `kimi_fast_init_v2` in a loaded library handle when versioned options are requested.
 type InitV2Resolver = fn(*mut c_void) -> Option<FnInitV2>;
 type FnVerify =
     unsafe extern "C" fn(*mut KimiFastHandle, *const KimiStepState, *mut u32, *mut u32) -> c_int;
@@ -601,25 +604,28 @@ impl KimiFastLib {
         Err("kimi-serve requires Unix dlopen".into())
     }
 
-    /// Creates the engine handle. Without `--turbo` this is the legacy `kimi_fast_init` call and
-    /// `kimi_fast_init_v2` is never looked up, so older libraries behave exactly as before. With
-    /// `--turbo` the library must export `kimi_fast_init_v2`; an older library is rejected here
-    /// instead of silently booting the lossless MXFP8 weights.
+    /// Uses legacy init unless the caller requests versioned options.
     fn init_handle(
         &self,
         cfg: &KimiFastConfig,
         enable_turbo: bool,
+        kv_admission_cap: bool,
     ) -> Result<*mut KimiFastHandle, String> {
         let mut handle: *mut KimiFastHandle = std::ptr::null_mut();
-        let (name, rc) = if enable_turbo {
+        let (name, rc) = if enable_turbo || kv_admission_cap {
             let init_v2 = (self.resolve_init_v2)(self._dl.0).ok_or_else(|| {
-                "--turbo requires a libkimi_fast that exports kimi_fast_init_v2; the loaded \
-                 library is older (rebuild it or run without --turbo)"
-                    .to_string()
+                let flag = if kv_admission_cap { "--kv-admission-cap" } else { "--turbo" };
+                format!("{flag} requires a libkimi_fast that exports kimi_fast_init_v2")
             })?;
             let opts = KimiFastInitOptions {
-                struct_size: size_of::<KimiFastInitOptions>() as u32,
-                enable_turbo: 1,
+                // Keep the original options layout for turbo-only calls into older libraries.
+                struct_size: if kv_admission_cap {
+                    size_of::<KimiFastInitOptions>()
+                } else {
+                    std::mem::offset_of!(KimiFastInitOptions, kv_admission_cap)
+                } as u32,
+                enable_turbo: enable_turbo.into(),
+                kv_admission_cap: kv_admission_cap.into(),
             };
             // Safety: `cfg`, `opts` and their string pointers stay valid for the call.
             ("kimi_fast_init_v2", unsafe { init_v2(cfg, &opts, &mut handle) })
@@ -1310,6 +1316,12 @@ fn admit_pending(
             )
         };
 
+        // A probe that loses capacity to an incumbent waits for progress within its health deadline.
+        let rc = if rc == KIMI_BATCH_ERR_KV_CAP && req.priority && !active.is_empty() {
+            KIMI_BATCH_ERR_ADMISSION
+        } else {
+            rc
+        };
         if rc == 0 && idx > head {
             pending[head].bypassed += 1;
         }
@@ -1374,6 +1386,8 @@ fn admit_pending(
                 undelivered_done: None,
                 _hold: req.hold,
             });
+        } else if rc == KIMI_BATCH_ERR_KV_CAP {
+            let _ = req.tx.try_send(BatchEvent::Error(KV_CAP_REJECTED.into()));
         } else if rc == KIMI_BATCH_ERR_HOST_OOM {
             let _ = req.tx.try_send(BatchEvent::Error(HOST_OOM_REJECTED.into()));
         } else if active.is_empty() && rc == KIMI_BATCH_ERR_ADMISSION {
@@ -1843,17 +1857,27 @@ impl FastEngine {
         p: &InitParams<'_>,
         enable_turbo: bool,
     ) -> Result<Self, String> {
+        Self::open_with_options(lib, p, enable_turbo, false)
+    }
+
+    pub fn open_with_options(
+        lib: KimiFastLib,
+        p: &InitParams<'_>,
+        enable_turbo: bool,
+        kv_admission_cap: bool,
+    ) -> Result<Self, String> {
         let force_single = std::env::var("KIMI_SERVE_SINGLE_STREAM")
             .ok()
             .as_deref()
             == Some("1");
-        Self::open_mode(lib, p, enable_turbo, force_single)
+        Self::open_mode(lib, p, enable_turbo, kv_admission_cap, force_single)
     }
 
     fn open_mode(
         lib: KimiFastLib,
         p: &InitParams<'_>,
         enable_turbo: bool,
+        kv_admission_cap: bool,
         force_single: bool,
     ) -> Result<Self, String> {
         let pack_c =
@@ -1874,7 +1898,7 @@ impl FastEngine {
             peers: peers_c.as_ptr(),
         };
 
-        let handle = lib.init_handle(&cfg, enable_turbo)?;
+        let handle = lib.init_handle(&cfg, enable_turbo, kv_admission_cap)?;
 
         // Fail-closed capability negotiation via `kimi_fast_query_caps`.
         // Batched mode & stochastic sampling require a valid `abi_version == 1` caps response.
@@ -2547,7 +2571,7 @@ mod tests {
         assert_eq!(offset_of!(KimiFastConfig, peers), 48);
 
         assert_eq!(align_of::<KimiFastInitOptions>(), 4);
-        assert_eq!(size_of::<KimiFastInitOptions>(), 8);
+        assert_eq!(size_of::<KimiFastInitOptions>(), 12);
         assert_eq!(offset_of!(KimiFastInitOptions, struct_size), 0);
         assert_eq!(offset_of!(KimiFastInitOptions, enable_turbo), 4);
 
@@ -2660,7 +2684,7 @@ mod tests {
             static LEGACY_CALLS: Cell<u32> = const { Cell::new(0) };
             static V2_CALLS: Cell<u32> = const { Cell::new(0) };
             static V2_LOOKUPS: Cell<u32> = const { Cell::new(0) };
-            static V2_OPTS: Cell<(u32, u32)> = const { Cell::new((0, 0)) };
+            static V2_OPTS: Cell<(u32, u32, u32)> = const { Cell::new((0, 0, 0)) };
             static FREES: Cell<u32> = const { Cell::new(0) };
         }
 
@@ -2686,7 +2710,7 @@ mod tests {
             V2_CALLS.with(|c| c.set(c.get() + 1));
             // Safety: the frontend passes a valid options struct and handle slot.
             let o = unsafe { *opts };
-            V2_OPTS.with(|c| c.set((o.struct_size, o.enable_turbo)));
+            V2_OPTS.with(|c| c.set((o.struct_size, o.enable_turbo, o.kv_admission_cap)));
             unsafe { *out = fake_handle() };
             0
         }
@@ -2763,10 +2787,10 @@ mod tests {
             for c in [&LEGACY_CALLS, &V2_CALLS, &V2_LOOKUPS, &FREES] {
                 c.with(|v| v.set(0));
             }
-            V2_OPTS.with(|c| c.set((0, 0)));
+            V2_OPTS.with(|c| c.set((0, 0, 0)));
         }
 
-        fn open(lib: KimiFastLib, turbo: bool) -> Result<FastEngine, String> {
+        fn open(lib: KimiFastLib, turbo: bool, cap: bool) -> Result<FastEngine, String> {
             let pack = Path::new("/nonexistent/model");
             let params = InitParams {
                 rank: 1,
@@ -2782,13 +2806,13 @@ mod tests {
                 spec_len: 4,
                 tree_budget: None,
             };
-            FastEngine::open_with_turbo(lib, &params, turbo)
+            FastEngine::open_with_options(lib, &params, turbo, cap)
         }
 
         #[test]
         fn turbo_fails_cleanly_without_init_v2_symbol() {
             reset();
-            let err = open(mock_lib(resolve_absent), true)
+            let err = open(mock_lib(resolve_absent), true, false)
                 .err()
                 .expect("--turbo against a library without kimi_fast_init_v2 must fail");
             assert!(err.contains("kimi_fast_init_v2"), "{err}");
@@ -2800,12 +2824,19 @@ mod tests {
         #[test]
         fn turbo_uses_init_v2_when_present() {
             reset();
-            let engine = open(mock_lib(resolve_present), true).expect("--turbo with init_v2");
+            let engine = open(mock_lib(resolve_present), true, false).expect("--turbo with init_v2");
             assert_eq!(counters(), (0, 1, 1, 0));
-            assert_eq!(V2_OPTS.with(Cell::get), (8, 1));
+            assert_eq!(V2_OPTS.with(Cell::get), (8, 1, 0));
             assert!(!engine.supports_batching());
             drop(engine);
             assert_eq!(FREES.with(Cell::get), 1);
+        }
+
+        #[test]
+        fn admission_cap_uses_extended_init_options() {
+            reset();
+            let _engine = open(mock_lib(resolve_present), false, true).unwrap();
+            assert_eq!(V2_OPTS.with(Cell::get), (12, 0, 1));
         }
 
         unsafe extern "C" fn batch_caps(_: *mut KimiFastHandle, out: *mut KimiFastCaps) -> i32 {
@@ -2860,6 +2891,51 @@ mod tests {
                 }),
                 ..mock_lib(resolve_absent)
             }
+        }
+
+        #[test]
+        fn kv_cap_refusal_admits_the_next_request_with_a_live_peer() {
+            unsafe extern "C" fn acquire(
+                _: *mut KimiFastHandle, _: *const u32, _: u32, _: u64, _: f32, _: f32,
+                max_tokens: u32, id: *mut u32, _: *mut u32,
+            ) -> i32 {
+                if max_tokens > 1 {
+                    return KIMI_BATCH_ERR_KV_CAP;
+                }
+                // Safety: the worker supplies the output slot.
+                unsafe { *id = 4 };
+                0
+            }
+            let lib = batch_capable_lib();
+            let mut vt = lib.batch.unwrap();
+            vt.seq_acquire = acquire;
+            let guard = HandleGuard {
+                lib, handle: fake_handle(), step_seq: 0, last_single_top_logprobs: 0,
+                greedy_sampling_set: false,
+            };
+            let (peer, _peer_rx) = tokio_mpsc::channel(2);
+            let mut active = vec![active_seq(peer, None)];
+            let request = |max_tokens| {
+                let (tx, rx) = tokio_mpsc::channel(2);
+                (PendingBatchReq {
+                    params: BatchGenParams {
+                        prompt: vec![1], max_tokens, stop_ids: vec![], seed: 0, temperature: 0.0,
+                        top_p: 1.0, top_logprobs: None,
+                    },
+                    cancel: Arc::new(AtomicBool::new(false)), tx, priority: false, hold: None,
+                    gate: None, bypassed: 0,
+                }, rx)
+            };
+            let (large, mut refused) = request(512);
+            let (small, mut accepted) = request(1);
+            let mut pending = VecDeque::from([large, small]);
+            let healthy = AtomicBool::new(true);
+            admit_pending(&guard, vt, 2, &mut active, &mut pending, &mut Vec::new(), &healthy,
+                          &PrefixCacheCounters::default(), &|_, _| panic!("unexpected release"), &mut 0, 0);
+            assert!(matches!(refused.try_recv(), Ok(BatchEvent::Error(e)) if e == KV_CAP_REJECTED));
+            assert!(matches!(accepted.try_recv(), Ok(BatchEvent::Admitted { .. })));
+            assert_eq!((active[0].seq_id, active[1].seq_id), (3, 4));
+            assert!(pending.is_empty() && healthy.load(Ordering::Acquire));
         }
 
         fn finished_seq(tx: tokio_mpsc::Sender<BatchEvent>) -> (ActiveBatchSeq, bool) {
@@ -2993,7 +3069,7 @@ mod tests {
                 spec_len: 4,
                 tree_budget: None,
             };
-            let batched = FastEngine::open_mode(batch_capable_lib(), &params(0), false, false)
+            let batched = FastEngine::open_mode(batch_capable_lib(), &params(0), false, false, false)
                 .expect("batched open");
             assert!(batched.supports_batching());
             assert_eq!(batched.caps.max_concurrency, 8);
@@ -3003,7 +3079,7 @@ mod tests {
             // A forced single-stream engine (and a follower rank) serve greedily, one at a time.
             for (rank, force_single) in [(0, true), (1, false)] {
                 let engine =
-                    FastEngine::open_mode(batch_capable_lib(), &params(rank), false, force_single)
+                    FastEngine::open_mode(batch_capable_lib(), &params(rank), false, false, force_single)
                         .expect("single-stream open");
                 assert!(!engine.supports_batching());
                 assert_eq!(engine.caps.max_concurrency, 1);
@@ -3022,9 +3098,9 @@ mod tests {
                     max_context: 1_048_576,
                     ..params(0)
                 };
-                let engine = FastEngine::open_mode(batch_capable_lib(), &p, false, true).unwrap();
+                let engine = FastEngine::open_mode(batch_capable_lib(), &p, false, false, true).unwrap();
                 assert_eq!(engine.caps.max_context_tokens, want, "world_size={world_size}");
-                let batched = FastEngine::open_mode(batch_capable_lib(), &p, false, false).unwrap();
+                let batched = FastEngine::open_mode(batch_capable_lib(), &p, false, false, false).unwrap();
                 assert_eq!(batched.caps.max_context_tokens, 1_048_576);
             }
         }
@@ -3409,7 +3485,7 @@ mod tests {
         fn default_off_uses_legacy_init_and_never_resolves_init_v2() {
             for resolver in [resolve_absent as InitV2Resolver, resolve_present] {
                 reset();
-                let engine = open(mock_lib(resolver), false).expect("legacy init");
+                let engine = open(mock_lib(resolver), false, false).expect("legacy init");
                 assert_eq!(counters(), (1, 0, 0, 0));
                 drop(engine);
                 assert_eq!(FREES.with(Cell::get), 1);
