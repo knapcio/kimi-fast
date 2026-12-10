@@ -18,6 +18,9 @@
 #include "shared_k2_prefill_v7.cuh"
 #include "moe_prefill_v7.cuh"
 #include "../include/kimi_postwht_pack.cuh"
+#if KIMI_PREFILL_KDA_L2
+#include "../src/kimi_prefill_v7_bridge.h"
+#endif
 
 #include "../include/kimi_kernels.cuh"
 #include "../include/kimi_loader.h"
@@ -3921,38 +3924,41 @@ struct T10KdaRun {
 
 struct T10KdaInputs {
     __nv_bfloat16 *q = nullptr, *k = nullptr, *v = nullptr, *g = nullptr, *fb = nullptr, *b = nullptr;
+    void free() { cudaFree(q); cudaFree(k); cudaFree(v); cudaFree(g); cudaFree(fb); cudaFree(b); }
 };
 
 static bool t10_kda_call(const kimi::LoadedLayer& l1, const T10KdaInputs& in, T10KdaRun& run, uint32_t r0,
                          uint32_t rows, kimi_v7::KdaWyScratch& sc, cudaStream_t stream, int inter48,
-                         const kimi_v7::KdaWyCheckpoints* ck) {
+                         const kimi_v7::KdaWyCheckpoints* ck
+#if KIMI_PREFILL_KDA_L2
+                         , kimi_v7::KdaWyRange range = {}
+#endif
+                         ) {
     const size_t o = size_t(r0) * 2048u;
     return kimi_v7::launch_kda_wy_prefill_v7(
         in.q + o, in.k + o, in.v + o, in.g + o, in.fb + o, in.b + size_t(r0) * 16u,
         l1.conv_q, l1.conv_k, l1.conv_v, l1.dt_bias, l1.a_log, l1.o_norm,
         run.hist, run.hist + 3u * 2048u, run.hist + 6u * 2048u, run.state,
-        run.out + o, run.fq + o, run.fs + size_t(r0) * 64u, rows, sc, stream, inter48, ck);
+        run.out + o, run.fq + o, run.fs + size_t(r0) * 64u, rows, sc, stream, inter48, ck
+#if KIMI_PREFILL_KDA_L2
+        , range
+#endif
+        );
 }
 
-// One split on real Layer 1 KDA weights; returns true when every compared byte is equal.
-static bool t10_kda_case(const kimi::LoadedLayer& l1, const T10Split& sp, int inter48, kimi_v7::KdaWyScratch& sc,
-                         cudaStream_t stream) {
-    uint32_t M = 0u;
-    for (uint32_t p : sp.parts) M += p;
-    const size_t n_st = 16u * 128u * 128u, n_h = 9u * 2048u;
+static void t10_kda_inputs(uint32_t M, T10KdaInputs& in, std::vector<float>& h_s0,
+                           std::vector<__nv_bfloat16>& h_h0) {
     std::vector<__nv_bfloat16> h_q(size_t(M) * 2048u), h_k(h_q.size()), h_v(h_q.size()), h_g(h_q.size()),
-        h_fb(h_q.size()), h_b(size_t(M) * 16u), h_h0(n_h);
+        h_fb(h_q.size()), h_b(size_t(M) * 16u);
     fill_rand_bf16(h_q, 10001u + M, 0.3f);  fill_rand_bf16(h_k, 10002u + M, 0.3f);
     fill_rand_bf16(h_v, 10003u + M, 0.3f);  fill_rand_bf16(h_g, 10004u + M, 0.5f);
     fill_rand_bf16(h_fb, 10005u + M, 1.0f); fill_rand_bf16(h_b, 10006u + M, 0.5f);
     fill_rand_bf16(h_h0, 10007u, 0.2f);
-    std::vector<float> h_s0(n_st);
     {
         std::mt19937 rng(10008u + M);
         std::normal_distribution<float> nd(0.0f, 0.05f);
         for (auto& x : h_s0) x = nd(rng);
     }
-    T10KdaInputs in{};
     __nv_bfloat16** bufs[5] = {&in.q, &in.k, &in.v, &in.g, &in.fb};
     const std::vector<__nv_bfloat16>* srcs[5] = {&h_q, &h_k, &h_v, &h_g, &h_fb};
     for (int i = 0; i < 5; i++) {
@@ -3961,6 +3967,32 @@ static bool t10_kda_case(const kimi::LoadedLayer& l1, const T10Split& sp, int in
     }
     CHECK_CUDA(cudaMalloc(&in.b, h_b.size() * 2));
     CHECK_CUDA(cudaMemcpy(in.b, h_b.data(), h_b.size() * 2, cudaMemcpyHostToDevice));
+}
+
+static uint64_t t10_output_diff(const T10KdaRun& ref, const T10KdaRun& x, uint32_t rows) {
+    const size_t n = size_t(rows) * KIMI_KDA_OUT_TP6;
+    return t10_bytes_diff(t10_d2h(ref.out, n).data(), t10_d2h(x.out, n).data(), n * 2) +
+           t10_bytes_diff(t10_d2h(ref.fq, n).data(), t10_d2h(x.fq, n).data(), n) +
+           t10_bytes_diff(t10_d2h(ref.fs, n / 32).data(), t10_d2h(x.fs, n / 32).data(), n / 32);
+}
+
+static uint64_t t10_run_diff(const T10KdaRun& ref, const T10KdaRun& x, uint32_t M) {
+    constexpr size_t n_st = 16u * 128u * 128u, n_h = 9u * 2048u;
+    return t10_bytes_diff(t10_d2h(ref.state, n_st).data(), t10_d2h(x.state, n_st).data(), n_st * 4) +
+           t10_bytes_diff(t10_d2h(ref.hist, n_h).data(), t10_d2h(x.hist, n_h).data(), n_h * 2) +
+           t10_output_diff(ref, x, M);
+}
+
+// One split on real Layer 1 KDA weights; returns true when every compared byte is equal.
+static bool t10_kda_case(const kimi::LoadedLayer& l1, const T10Split& sp, int inter48, kimi_v7::KdaWyScratch& sc,
+                         cudaStream_t stream) {
+    uint32_t M = 0u;
+    for (uint32_t p : sp.parts) M += p;
+    const size_t n_st = 16u * 128u * 128u, n_h = 9u * 2048u;
+    std::vector<__nv_bfloat16> h_h0(n_h);
+    std::vector<float> h_s0(n_st);
+    T10KdaInputs in{};
+    t10_kda_inputs(M, in, h_s0, h_h0);
 
     T10KdaRun two{}, one{}, plain{};
     two.alloc(M, h_s0, h_h0); one.alloc(M, h_s0, h_h0); plain.alloc(M, h_s0, h_h0);
@@ -3991,25 +4023,14 @@ static bool t10_kda_case(const kimi::LoadedLayer& l1, const T10Split& sp, int in
         d_ck += t10_bytes_diff(snap_s[i].data(), t10_d2h(ck.state[i], n_st).data(), n_st * 4);
         d_ck += t10_bytes_diff(snap_h[i].data(), t10_d2h(ck.conv[i], n_h).data(), n_h * 2);
     }
-    auto run_diff = [&](const T10KdaRun& x) {
-        return t10_bytes_diff(t10_d2h(two.state, n_st).data(), t10_d2h(x.state, n_st).data(), n_st * 4) +
-               t10_bytes_diff(t10_d2h(two.hist, n_h).data(), t10_d2h(x.hist, n_h).data(), n_h * 2) +
-               t10_bytes_diff(t10_d2h(two.out, size_t(M) * 2048u).data(), t10_d2h(x.out, size_t(M) * 2048u).data(),
-                              size_t(M) * 2048u * 2) +
-               t10_bytes_diff(t10_d2h(two.fq, size_t(M) * 2048u).data(), t10_d2h(x.fq, size_t(M) * 2048u).data(),
-                              size_t(M) * 2048u) +
-               t10_bytes_diff(t10_d2h(two.fs, size_t(M) * 64u).data(), t10_d2h(x.fs, size_t(M) * 64u).data(),
-                              size_t(M) * 64u);
-    };
-    const uint64_t d_one = run_diff(one), d_plain = run_diff(plain);
+    const uint64_t d_one = t10_run_diff(two, one, M), d_plain = t10_run_diff(two, plain, M);
     printf("  [KDA %-16s M=%4u inter48=%d] checkpoint bytes diff=%llu | final state+conv+outputs diff=%llu "
            "| info: one call without forced slab ends diff=%llu\n", sp.name, M, inter48,
            (unsigned long long)d_ck, (unsigned long long)d_one, (unsigned long long)d_plain);
     ok &= (d_ck == 0ull && d_one == 0ull);
     for (uint32_t i = 0; i < ck.n; i++) { cudaFree(ck.state[i]); cudaFree(ck.conv[i]); }
     two.free(); one.free(); plain.free();
-    for (int i = 0; i < 5; i++) cudaFree(*bufs[i]);
-    cudaFree(in.b);
+    in.free();
     return ok;
 }
 
@@ -4179,11 +4200,297 @@ static bool test_one_pass_ckpt_v7(const kimi::LoadedLayer& l1, cudaStream_t stre
     return ok;
 }
 
+#if KIMI_PREFILL_KDA_L2
+static float t11_median(const kimi::LoadedLayer& l, const T10KdaInputs& in, T10KdaRun& run,
+                        const std::vector<float>& state, const std::vector<__nv_bfloat16>& hist,
+                        uint32_t rows, uint32_t cut, uint32_t slab, int inter48,
+                        kimi_v7::KdaWyCheckpoints& ck, kimi_v7::KdaWyScratch& sc, cudaStream_t stream,
+                        const T10KdaRun* reference, uint64_t& diff) {
+    cudaEvent_t begin, end;
+    CHECK_CUDA(cudaEventCreate(&begin));
+    CHECK_CUDA(cudaEventCreate(&end));
+    const int fill = reference ? 0x5a : 0xa5;
+    const size_t n = size_t(rows) * KIMI_KDA_OUT_TP6;
+    CHECK_CUDA(cudaMemsetAsync(run.out, fill, n * 2, stream));
+    CHECK_CUDA(cudaMemsetAsync(run.fq, fill, n, stream));
+    CHECK_CUDA(cudaMemsetAsync(run.fs, fill, n / 32, stream));
+    for (uint32_t j = 0; j < ck.n; ++j) {
+        CHECK_CUDA(cudaMemsetAsync(ck.state[j], fill, state.size() * 4, stream));
+        CHECK_CUDA(cudaMemsetAsync(ck.conv[j], fill, hist.size() * 2, stream));
+    }
+    float samples[15];
+    for (int i = -3; i < 15; ++i) {
+        CHECK_CUDA(cudaMemcpyAsync(run.state, state.data(), state.size() * 4, cudaMemcpyHostToDevice, stream));
+        CHECK_CUDA(cudaMemcpyAsync(run.hist, hist.data(), hist.size() * 2, cudaMemcpyHostToDevice, stream));
+        CHECK_CUDA(cudaEventRecord(begin, stream));
+        auto call = [&](uint32_t lo, uint32_t hi) {
+            CHECK_CUDA(t10_kda_call(l, in, run, 0, rows, sc, stream, inter48, &ck, {lo, hi, slab})
+                       ? cudaSuccess : cudaErrorUnknown);
+        };
+        call(0, cut ? cut : rows);
+        if (cut) {
+            if (i == -3 && reference) {
+                CHECK_CUDA(cudaStreamSynchronize(stream));
+                diff += t10_output_diff(*reference, run, cut);
+                diff += t10_bytes_diff(hist.data(), t10_d2h(run.hist, hist.size()).data(), hist.size() * 2);
+            }
+            call(cut, rows);
+        }
+        CHECK_CUDA(cudaEventRecord(end, stream));
+        CHECK_CUDA(cudaEventSynchronize(end));
+        if (i >= 0) CHECK_CUDA(cudaEventElapsedTime(samples + i, begin, end));
+    }
+    CHECK_CUDA(cudaEventDestroy(begin));
+    CHECK_CUDA(cudaEventDestroy(end));
+    std::sort(samples, samples + 15);
+    return samples[7] * 1000;
+}
+
+static bool t11_case(const kimi::LoadedLayer& l, uint32_t rows, int inter48,
+                     const std::vector<uint32_t>& checkpoints, kimi_v7::KdaWyScratch& sc, cudaStream_t stream) {
+    std::vector<float> state(16u * 128u * 128u);
+    std::vector<__nv_bfloat16> hist(9u * 2048u);
+    T10KdaInputs in{};
+    t10_kda_inputs(rows, in, state, hist);
+    T10KdaRun ref{}, got{};
+#if KIMI_PREFILL_KDA_L2_CHECK
+    kimi_v7::KdaWyCheck replay{};
+    CHECK_CUDA(replay.alloc(rows, 0) ? cudaSuccess : cudaErrorUnknown);
+    ref = {replay.state, replay.hist, replay.out, replay.fp8, replay.scales};
+#else
+    ref.alloc(rows, state, hist);
+#endif
+    got.alloc(rows, state, hist);
+    kimi_v7::KdaWyCheckpoints ck[2]{};
+    for (auto& table : ck) {
+        for (auto row : checkpoints) {
+            table.rows[table.n] = row;
+            CHECK_CUDA(cudaMalloc(&table.state[table.n], state.size() * 4));
+            CHECK_CUDA(cudaMalloc(&table.conv[table.n], hist.size() * 2));
+            ++table.n;
+        }
+    }
+
+    uint32_t half = rows >= 512 ? (rows / 2) & ~255u : 0;
+    if (!inter48 || !kimi_v7::kda_wy_cut_valid(half, ck[1].rows, ck[1].n)) half = 0;
+    uint64_t diff = 0;
+    const float ref_us = t11_median(l, in, ref, state, hist, rows, 0, 384, inter48, ck[0], sc, stream,
+                                    nullptr, diff);
+    float us[3];
+    uint32_t i = 0;
+    for (uint32_t slab : {128u, 192u, 256u}) {
+        us[i++] = t11_median(l, in, got, state, hist, rows, half, slab, inter48, ck[1], sc, stream, &ref, diff);
+        diff += t10_run_diff(ref, got, rows);
+        for (uint32_t j = 0; j < ck[0].n; ++j) {
+            diff += t10_bytes_diff(t10_d2h(ck[0].state[j], state.size()).data(),
+                                   t10_d2h(ck[1].state[j], state.size()).data(), state.size() * 4);
+            diff += t10_bytes_diff(t10_d2h(ck[0].conv[j], hist.size()).data(),
+                                   t10_d2h(ck[1].conv[j], hist.size()).data(), hist.size() * 2);
+        }
+    }
+    printf("[11] M=%u inter48=%d half=%u checkpoints=%u diff_bytes=%llu us384=%.2f us128=%.2f "
+           "us192=%.2f us256=%.2f\n", rows, inter48, half, ck[0].n, (unsigned long long)diff,
+           ref_us, us[0], us[1], us[2]);
+    for (auto& table : ck)
+        for (uint32_t j = 0; j < table.n; ++j) { cudaFree(table.state[j]); cudaFree(table.conv[j]); }
+#if KIMI_PREFILL_KDA_L2_CHECK
+    replay.free();
+#else
+    ref.free();
+#endif
+    got.free(); in.free();
+    return diff == 0;
+}
+
+// A full layer consumes both normalized halves in the dense FFN after the side-stream join.
+constexpr uint32_t t11_bridge_rows = 4096;
+using kimi_prefill_v7::PrefillV7RunArgs;
+
+struct T11BridgeRank {
+    kimi::LoadedLayer layer{};
+    kimi_prefill_v7::PrefillV7Workspace ws{};
+    kimi_prefill_v7::PrefillV7Profile profile{};
+    PrefillV7RunArgs args{};
+    CommV5DevMem mem{};
+    float* state = nullptr;
+    __nv_bfloat16* hist = nullptr;
+
+    bool init(const std::string& dir, CommV5SimMesh* mesh, uint32_t rank, const __nv_bfloat16* embed) {
+        mem = kimi_comm_v5_sim_dev_mem(mesh, rank);
+        kimi::Exlr8Loader loader(dir, rank, mem.ranks);
+        kimi_prefill_v7::PrefillV7Config cfg{};
+        cfg.max_chunk_m = cfg.max_kv_len = t11_bridge_rows;
+        cfg.rdma_enabled = true;
+        cfg.world_size = mem.ranks;
+#if KIMI_PREFILL_KDA_L2_CHECK
+        cfg.check_rank = rank;
+#endif
+        if (!loader.load_layer(0, layer, false) || !ws.alloc(cfg)) return false;
+        CHECK_CUDA(cudaMalloc(&state, PrefillV7RunArgs::kKdaCkptStateFloats * sizeof(*state)));
+        CHECK_CUDA(cudaMalloc(&hist, PrefillV7RunArgs::kKdaCkptConvElems * sizeof(*hist)));
+        CHECK_CUDA(cudaStreamCreateWithFlags(&args.stream_main, cudaStreamNonBlocking));
+        CHECK_CUDA(cudaStreamCreateWithFlags(&args.stream_side, cudaStreamNonBlocking));
+        CHECK_CUDA(cudaEventCreateWithFlags(&args.ev_split, cudaEventDisableTiming));
+        CHECK_CUDA(cudaEventCreateWithFlags(&args.ev_join, cudaEventDisableTiming));
+        args.layers = &layer;
+        args.num_layers = 1;
+        args.kda_states = &state;
+        args.conv_hist = &hist;
+        args.embed_table = embed;
+        args.comm_mem = &mem;
+        args.prof = &profile;
+        return true;
+    }
+
+    void reset(bool reference, int iteration) {
+        profile = {};
+        profile.enabled = (iteration == -3);
+        args.kda_wy_reference = reference;
+        if (iteration == -3 || iteration == 14)
+            CHECK_CUDA(cudaMemsetAsync(ws.dev_arena, reference ? 0x5a : 0xa5, ws.arena_bytes, args.stream_main));
+        CHECK_CUDA(cudaMemsetAsync(state, 0, PrefillV7RunArgs::kKdaCkptStateFloats * sizeof(*state), args.stream_main));
+        CHECK_CUDA(cudaMemsetAsync(hist, 0, PrefillV7RunArgs::kKdaCkptConvElems * sizeof(*hist), args.stream_main));
+    }
+
+    std::vector<uint8_t> snapshot() const {
+        constexpr size_t n = size_t(t11_bridge_rows) * KIMI_HIDDEN;
+        const size_t owned = 2 * kimi_comm_v5_owner_row_count(mem.rank, t11_bridge_rows / 2, mem.ranks);
+        std::vector<uint8_t> data;
+        auto append = [&](const void* src, size_t bytes) {
+            const size_t off = data.size();
+            data.resize(off + bytes);
+            CHECK_CUDA(cudaMemcpy(data.data() + off, src, bytes, cudaMemcpyDeviceToHost));
+        };
+        append(ws.norm_fp8, n);
+        append(ws.norm_sc, n / 32);
+        append(ws.bank[1], owned * KIMI_HIDDEN * sizeof(*hist));
+        append(state, PrefillV7RunArgs::kKdaCkptStateFloats * sizeof(*state));
+        append(hist, PrefillV7RunArgs::kKdaCkptConvElems * sizeof(*hist));
+        return data;
+    }
+
+    ~T11BridgeRank() {
+        ws.free();
+        cudaFree(state);
+        cudaFree(hist);
+        if (args.ev_split) cudaEventDestroy(args.ev_split);
+        if (args.ev_join) cudaEventDestroy(args.ev_join);
+        if (args.stream_side) cudaStreamDestroy(args.stream_side);
+        if (args.stream_main) cudaStreamDestroy(args.stream_main);
+        layer.dense_buf.free();
+    }
+};
+
+// Wall time covers all six concurrent layer calls, including the final stream joins.
+static bool t11_bridge_iteration(T11BridgeRank (&rank)[KIMI_TP_RANKS], const std::vector<uint32_t>& tokens,
+                                 bool reference, int iteration, double& us, uint32_t& split_layers) {
+    std::thread workers[KIMI_TP_RANKS];
+    KimiFastStatus status[KIMI_TP_RANKS]{};
+    for (auto& local : rank) local.reset(reference, iteration);
+    CHECK_CUDA(cudaDeviceSynchronize());
+    const auto start = std::chrono::steady_clock::now();
+    for (uint32_t r = 0; r < KIMI_TP_RANKS; ++r) {
+        workers[r] = std::thread([&, r]() {
+            CHECK_CUDA(cudaSetDevice(0));
+            status[r] = kimi_prefill_v7::exec_prefill_chunk_v7(rank[r].ws, rank[r].args,
+                tokens.data(), t11_bridge_rows, 0, true, false, nullptr);
+        });
+    }
+    for (auto& worker : workers) worker.join();
+    us = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - start).count();
+    for (uint32_t r = 0; r < KIMI_TP_RANKS; ++r) {
+        const auto splits = rank[r].profile.kda_split_layers;
+        if (status[r] != KIMI_FAST_OK || (iteration == -3 && splits != uint32_t(!reference))) {
+            std::fprintf(stderr, "[11] bridge rank=%u reference=%d status=%d split_layers=%u\n",
+                         r, int(reference), int(status[r]), splits);
+            return false;
+        }
+        if (iteration == -3) split_layers += splits;
+    }
+    return true;
+}
+
+static bool t11_bridge(const std::string& dir) {
+    constexpr uint32_t ranks = KIMI_TP_RANKS;
+    CommV5SimMesh* mesh = nullptr;
+    if (kimi_comm_v5_sim_create(ranks, COMM_V5_DEFAULT_PREFILL_PEER, 0, COMM_V5_DEFAULT_SINGLE_RAIL,
+                                &mesh) != COMM_V5_OK) {
+        std::fprintf(stderr, "[11] SimMesh allocation failed\n");
+        return false;
+    }
+    std::vector<__nv_bfloat16> embeddings(257u * KIMI_HIDDEN);
+    fill_rand_bf16(embeddings, 11011);
+    __nv_bfloat16* embed = nullptr;
+    CHECK_CUDA(cudaMalloc(&embed, embeddings.size() * sizeof(*embed)));
+    CHECK_CUDA(cudaMemcpy(embed, embeddings.data(), embeddings.size() * sizeof(*embed), cudaMemcpyHostToDevice));
+    std::vector<uint32_t> tokens(t11_bridge_rows);
+    for (uint32_t i = 0; i < t11_bridge_rows; ++i) tokens[i] = i % 257;
+
+    T11BridgeRank rank[ranks];
+    std::vector<uint8_t> reference[ranks];
+    bool ok = true;
+    for (uint32_t r = 0; r < ranks && ok; ++r) ok = rank[r].init(dir, mesh, r, embed);
+    uint64_t diff = 0;
+    uint32_t split_layers = 0;
+    double median_us[2]{};
+    for (int pass = 0; pass < 2 && ok; ++pass) {
+        double samples[15]{};
+        for (int i = -3; i < 15 && ok; ++i) {
+            double us = 0;
+            ok = t11_bridge_iteration(rank, tokens, pass == 0, i, us, split_layers);
+            if (i >= 0) samples[i] = us;
+            if (!ok || (i != -3 && i != 14)) continue;
+            for (uint32_t r = 0; r < ranks; ++r) {
+                auto data = rank[r].snapshot();
+                if (reference[r].empty()) reference[r].swap(data);
+                else diff += t10_bytes_diff(reference[r].data(), data.data(), data.size());
+#if KIMI_PREFILL_KDA_L2_CHECK
+                const auto& check = rank[r].ws.kda_check;
+                if (t10_d2h(check.diff, 1)[0] != 0) {
+                    check.report("bridge");
+                    ok = false;
+                }
+#endif
+            }
+        }
+        std::sort(samples, samples + 15);
+        median_us[pass] = samples[7];
+    }
+    cudaFree(embed);
+    kimi_comm_v5_sim_destroy(mesh);
+    std::printf("[11] bridge M=%u ranks=%u split_layers=%u diff_bytes=%llu sim_us384=%.2f sim_us192=%.2f %s\n",
+                t11_bridge_rows, ranks, split_layers, (unsigned long long)diff, median_us[0], median_us[1],
+                ok && diff == 0 ? "PASS" : "FAIL");
+    return ok && diff == 0;
+}
+
+static bool test_kda_l2(const kimi::LoadedLayer& l, cudaStream_t stream) {
+    kimi_v7::KdaWyScratch sc{};
+    CHECK_CUDA(sc.alloc() ? cudaSuccess : cudaErrorUnknown);
+    bool ok = true;
+    for (uint32_t m : {1u, 2u, 63u, 64u, 65u, 128u, 191u, 192u, 193u, 256u, 257u, 383u,
+                       384u, 385u, 512u, 1024u, 2048u, 2117u, 4096u})
+        ok &= t11_case(l, m, 1, {}, sc, stream);
+    ok &= t11_case(l, 903, 1, {2, 256, 512}, sc, stream);
+    ok &= t11_case(l, 1025, 1, {257, 800}, sc, stream);
+    ok &= t11_case(l, 903, 0, {256}, sc, stream);
+    sc.free();
+    return ok;
+}
+#endif
+
 }  // namespace
 
 int main(int argc, char** argv) {
     std::string model_dir = "/path/to/models/Kimi-K3.1-Pro-exlr8-k1p5";
     if (argc > 1) model_dir = argv[1];
+
+#if !KIMI_PREFILL_KDA_L2
+    if (argc > 2 && std::string(argv[2]) == "11") {
+        std::fprintf(stderr, "Test 11 requires -DKIMI_PREFILL_KDA_L2=1\n");
+        return 2;
+    }
+#endif
 
     cudaDeviceProp prop{};
     CHECK_CUDA(cudaGetDeviceProperties(&prop, 0));
@@ -4197,6 +4504,19 @@ int main(int argc, char** argv) {
     printf("===========================================================================\n");
 
     kimi::Exlr8Loader loader(model_dir, /*rank=*/0u, /*world_size=*/6u);
+#if KIMI_PREFILL_KDA_L2
+    if (argc > 2 && std::string(argv[2]) == "11") {
+        kimi::LoadedLayer l1{};
+        if (!loader.load_layer(1u, l1, false)) return 1;
+        cudaStream_t stream{};
+        CHECK_CUDA(cudaStreamCreate(&stream));
+        const bool slabs_ok = test_kda_l2(l1, stream);
+        CHECK_CUDA(cudaStreamDestroy(stream));
+        l1.dense_buf.free();
+        const bool ok = t11_bridge(model_dir) && slabs_ok;
+        return ok ? 0 : 1;
+    }
+#endif
     kimi::LoadedLayer l1{}, l3{};
     printf("Loading real Layer 1 (KDA + QKV-G + o_proj + SharedK2 + MoE) & Layer 3 (MLA kv_b_bf16)...\n");
     if (!loader.load_layer(1u, l1, /*load_moe=*/true) ||

@@ -36,6 +36,9 @@ namespace kimi_prefill_v7 {
 inline constexpr uint32_t SH_TMP_MLA_CAP = 262144u;
 
 struct PrefillV7Config {
+#if KIMI_PREFILL_KDA_L2_CHECK
+    uint32_t check_rank = 0;
+#endif
     uint32_t max_chunk_m           = 4096u;   // Up to 4096 tokens per chunk (MOE_V7_MAX_M)
     uint32_t max_kv_len            = 65536u;  // Max MLA/DSA context length
     uint32_t dsa_slab_m            = 1024u;   // Query slab size for >2048 DSA scoring (multiple of 64)
@@ -68,6 +71,9 @@ struct PrefillV7Profile {
     double   ms_comm      = 0.0;
     double   ms_lm_head   = 0.0;
     uint32_t kda_layers   = 0u;
+#if KIMI_PREFILL_KDA_L2
+    uint32_t kda_split_layers = 0u;
+#endif
     uint32_t mla_layers   = 0u;
     uint32_t moe_layers   = 0u;
     uint32_t dense_layers = 0u;
@@ -214,6 +220,12 @@ struct PrefillV7Workspace {
     uint32_t*                       moe_sign_trace                       = nullptr; // [KIMI_NUM_LAYERS][4] PrefillV7RunArgs::moe_sign_trace (nullable)
     kimi_v7::SharedK2PrefillScratch shk2_sc{};
     kimi_v7::KdaWyScratch           kda_sc{};
+#if KIMI_PREFILL_KDA_L2
+    cudaEvent_t kda_h1_time[KIMI_NUM_KDA_LAYERS][2]{};
+#endif
+#if KIMI_PREFILL_KDA_L2_CHECK
+    kimi_v7::KdaWyCheck kda_check{};
+#endif
     kimi_v7::FlashMlaV7Scratch      mla_sc{};
     kimi_v7::DsaTcScratch           dsa_sc{};
     kimi_v7::DsaPageBoundsV7*       d_dsa_bounds = nullptr;  // [ceil(max_kv_len / 256)]
@@ -360,6 +372,9 @@ struct PrefillV7RunArgs {
 
     // The default (-1) and 1 enable these kernels. Direct callers can pass 0 for the reference path.
     int                          opt_kda_inter48       = -1;
+#if KIMI_PREFILL_KDA_L2
+    bool                         kda_wy_reference      = false;  // Unsplit 384-row schedule for parity runs.
+#endif
     int                          opt_moe_prewht_fc1    = -1;
     int                          opt_moe_postwht_4pass = -1;
 

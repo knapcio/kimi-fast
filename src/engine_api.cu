@@ -5167,6 +5167,10 @@ int32_t exec_batch_release_local(kimi::KimiEngine* eng, uint32_t seq_id) {
         eng->side_commit_fence = kimi::KimiEngine::SideCommitFence::idle;
     }
     if (cudaStreamSynchronize(eng->stream_main) != cudaSuccess) return KIMI_BATCH_ERR_CUDA;
+#if defined(KIMI_HAS_PREFILL_V7) && KIMI_PREFILL_KDA_L2_CHECK
+    if (eng->pf_v7_ws.initialized && !eng->pf_v7_ws.kda_check.report("release"))
+        return KIMI_BATCH_ERR_CUDA;
+#endif
 #if KIMI_REMOTE_KV_CACHE
     // No layer state outlives a release, whichever sequence built it: its pages may come back with other rows, and a
     // header that is never reused cannot meet its epoch again. Stream-ordered before any later pass.

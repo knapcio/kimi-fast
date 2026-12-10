@@ -7,13 +7,25 @@
 //   - Blackwell sm_121a Split-TF32 Tensor Core MMA (mma.sync.aligned.m16n8k8.f32.tf32.tf32.f32,
 //     3-pass X_hi@Y_hi + X_hi@Y_lo + X_lo@Y_hi -> 20+ bit mantissa accuracy, rel_err <= 1e-5).
 //   - Exact 128x128 FP32 state kept 100% SMEM-resident across chunks -> zero DRAM state round-trips!
-//   - Streams arbitrary M (1..16384+) in bounded KDA_WY_MAX_SUB = 1024-token slabs (~68 MiB scratch).
+//   - Streams arbitrary M in slabs bounded by KDA_WY_MAX_SUB.
 
 #include "../include/kimi_fast.h"
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
 #include <cstdint>
 #include <cstddef>
+
+// Smaller slabs preserve the FP32 inter48 carry at whole WY chunk boundaries.
+#ifndef KIMI_PREFILL_KDA_L2
+#define KIMI_PREFILL_KDA_L2 0
+#endif
+// Debug replay compares both schedules on the same initial state.
+#ifndef KIMI_PREFILL_KDA_L2_CHECK
+#define KIMI_PREFILL_KDA_L2_CHECK 0
+#endif
+static_assert(KIMI_PREFILL_KDA_L2 == 0 || KIMI_PREFILL_KDA_L2 == 1);
+static_assert(KIMI_PREFILL_KDA_L2_CHECK == 0 || KIMI_PREFILL_KDA_L2_CHECK == 1);
+static_assert(!KIMI_PREFILL_KDA_L2_CHECK || KIMI_PREFILL_KDA_L2, "KDA L2 check requires KDA L2");
 
 namespace kimi_v7 {
 
@@ -57,6 +69,49 @@ struct KdaWyCheckpoints {
     __nv_bfloat16* conv[KDA_WY_MAX_CKPTS]  = {};
 };
 
+#if KIMI_PREFILL_KDA_L2
+// begin/end index the original call so prep can read the original convolution taps.
+// end == 0 denotes M. Storage retains the six-chunk capacity for the split-half state kernel.
+struct KdaWyRange {
+    uint32_t begin = 0, end = 0, slab = 192;
+};
+
+constexpr bool kda_wy_cut_valid(uint32_t row, const uint32_t* stops, uint32_t count) {
+    uint32_t base = 0;
+    for (uint32_t i = 0; i < count && stops[i] <= row; ++i) base = stops[i];
+    return (row - base) % KDA_WY_CHUNK == 0;
+}
+
+constexpr bool kda_wy_range_valid(KdaWyRange r, uint32_t rows, bool inter48,
+                                  const KdaWyCheckpoints* ck) {
+    const uint32_t stop = r.end ? r.end : rows;
+    if (!r.slab || r.slab > KDA_WY_MAX_SUB || r.slab % KDA_WY_CHUNK ||
+        r.begin >= stop || stop > rows) return false;
+    if (r.begin == 0 && stop == rows) return true;
+    const uint32_t* cuts = ck ? ck->rows : nullptr;
+    const uint32_t count = ck ? ck->n : 0;
+    return inter48 && kda_wy_cut_valid(r.begin, cuts, count) &&
+           (stop == rows || kda_wy_cut_valid(stop, cuts, count));
+}
+#endif
+
+#if KIMI_PREFILL_KDA_L2_CHECK
+struct KdaWyCheck {
+    float* state = nullptr;
+    __nv_bfloat16 *hist = nullptr, *out = nullptr;
+    uint8_t *fp8 = nullptr, *scales = nullptr;
+    unsigned long long* diff = nullptr;
+    KdaWyCheckpoints ck{};
+    unsigned long long steps = 0;
+    uint32_t rank = 0;
+    bool alloc(uint32_t rows, uint32_t rank_id);
+    void free();
+    bool compare(const void* ref, const void* got, size_t bytes, cudaStream_t stream);
+    bool report(const char* phase) const;
+    static size_t bytes(uint32_t rows);
+};
+#endif
+
 // Full KDA Prefill (Conv1d + SiLU + L2-RMS + Decay + Sub-Block WY TC Recurrence + O-Norm*Gate + MXFP8 Quant)
 // Matches kernels_v5/kda_mla_v5.cu within rel_err <= 1e-5 (typically ~2e-7) even at g in [-5, 0]!
 bool launch_kda_wy_prefill_v7(
@@ -83,7 +138,11 @@ bool launch_kda_wy_prefill_v7(
     KdaWyScratch& sc,
     cudaStream_t stream = nullptr,
     int inter48_override = -1,
-    const KdaWyCheckpoints* ckpts = nullptr);  // nullable: no interior checkpoint
+    const KdaWyCheckpoints* ckpts = nullptr
+#if KIMI_PREFILL_KDA_L2
+    , KdaWyRange range = {}
+#endif
+    );  // nullable: no interior checkpoint
 
 // Direct recurrence-only entrypoint on pre-prepared (q, k, v, g_log, rate) for adversarial g in [-5, 0] testing!
 bool launch_kda_wy_recurrence_only_v7(
