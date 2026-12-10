@@ -1,0 +1,103 @@
+# v1.5.1 switches: startup agreement and decision policy
+
+One tree (`stack/v151-all`) carries every package's build switches. All default to 0; a build with every switch off
+has the same device code as `stack/s151-next` and the same NVMe fingerprint. Which switches ship is decided per
+release; this file lists where each one is agreed between the six ranks.
+
+## StartupDigest (`src/startup_digest.h`)
+
+Layout `KIMIV819`, 240 bytes, compared byte for byte at startup (rank 0 broadcasts, every follower acks). The NVMe
+prefix-cache key hashes a canonical copy of the first 136 bytes (`KIMIV807` layout, unchanged); a build with every
+switch off keeps the pinned fingerprint `0x06a76a15`. Columns: **compiled** bits are set whenever the switch is built in;
+**effective** bits only when it acts (for example with `--turbo`); **NVMe** says whether the bit changes the
+fingerprint (yes = stored KV / KDA state differs).
+
+| Word (offset) | Bits | Switch | Kind | NVMe |
+|---|---|---|---|---|
+| config_flags | 0 | `enable_dspark` (run time) | effective | no |
+| | 1 / 2 / 3 | `KIMI_REMOTE_KV_CACHE`, `_CHECK`, `_CHECK=2` | compiled | no |
+| | 4, 16..31 | `KIMI_PREFILL_ONE_PASS_FORCE_REDO`, its period | compiled | no |
+| | 5 | `KIMI_TURBO_CMS_WIDE` | effective | no |
+| | 6 | `KIMI_TURBO_BATCH_EDV` | effective | no |
+| | 7 | `KIMI_MOE_DOWN_Q1417` | compiled | yes (copy: sched_ready 30) |
+| | 8..10 | `KIMI_TURBO_PREFILL_FP8` | compiled | no (effective: use_prefill_v7 22..23) |
+| | 11 / 12 / 13 / 14 | `KIMI_TURBO_MLA_TC` / `_DSA_TC` / `_KDA_FP16` / `_FC1_BTAB` | compiled | no (effective bits below) |
+| | 15 | `KIMI_TURBO_PREFILL_DYNK` | effective | yes (copy: use_prefill_v7 3) |
+| use_prefill_v7 | 2 | `KIMI_PREFILL_ALPHA_ON_WEIGHTS` | effective | yes |
+| | 4 | `KIMI_WIDE_DECODE_FAST` | compiled | yes |
+| | 22..23 | `KIMI_TURBO_PREFILL_FP8` | effective | yes |
+| | 24 | `KIMI_TURBO_KDA_FP16` | effective | yes |
+| sched_ready | 1 / 16 / 31 | `KIMI_TURBO_MLA_TC` / `_DSA_TC` / `_FC1_BTAB` | effective | yes |
+| dspark_irls_variant (228) | 0..15, 16 | `KIMI_IRLS_FIRST_REFIT`, `KIMI_IRLS_SHORT_PRIOR` (+ `KIMISP01` record) | compiled | no |
+| switch_flags (232) | 0 | `KIMI_C1_SHORT_UNFUSED_CHECK` | compiled | no |
+| | 1 / 2 | `KIMI_MLA_LOCAL_MIRROR`, `_CHECK` | compiled | no |
+| | 3 / 4 | `KIMI_MOE_DOWN_PIPELINED`, `_CHECK` | compiled | no |
+| | 5 | `KIMI_MLA_RANK_PARTIAL_LSE` | compiled | yes |
+| | 6 | `KIMI_PACKED_PREFILL` | compiled | no |
+| | 7 / 8 | `KIMI_PREFILL_DOWN_TWO_PASS`, `_CHECK` | compiled | no |
+| | 9 / 10 | `KIMI_PREFILL_SKIP_PLACEHOLDER_ROWS`, `_CHECK` | compiled | no |
+| | 11 | `KIMI_SHORT_SUFFIX_DECODE_PASS` | compiled | yes (also hashes the WHT masks) |
+| | 12 | `KIMI_PARTIAL_TIP_CACHE` | compiled | yes |
+| | 13 | `KIMI_LONE_DECODER_FAST_PATH` | compiled | yes |
+| | 14 | `KIMI_PREFILL_NEAR_TAIL_CKPT` | compiled | yes |
+| | 15..31 | free | | |
+| profile_every (236) | all | `KIMI_FAST_PROFILE_EVERY` cadence (run time) | effective | no |
+
+Fingerprinted switch_flags bits enter the fingerprint copy in the same bit of `dspark_dinkelbach` (0 in every live
+digest). Switches without a digest bit are byte-identical (the sieved stack, `KIMI_KDA_DECODE_OPT`,
+`KIMI_PREFILL_KDA_SMEM_OPT`, `KIMI_C1_RESIDUAL_FUSED`, `KIMI_DSPARK_SHORTLIST_MERGE`, `KIMI_PREFILL_GROUP_PARALLEL`,
+`KIMI_PREFILL_DOWN_LOCAL_AGG`, `KIMI_PREFILL_DOWN_OWNER_ROWS`, `KIMI_PREFILL_SUPERCHUNK`, `KIMI_PREFILL_KDA_L2`,
+`KIMI_W6A8_REG80`, `KIMI_TREE_*` and the other policy switches below) or negotiate in the readiness vote.
+
+Readiness vote (one byte, AND over ranks, `src/engine_api.cu`): bit 0 ready; 1 / 2 `KIMI_DSA_GLOBAL_THRESHOLD`
+(+ `_CHECK`); 3 / 4 `KIMI_LONGCTX_CTRL_SLIM` (+ `_CHECK`); 5 / 6 / 7 `KIMI_DSA_PERSIST_BOUNDS` pool (+ `_CHECK`,
++ `KIMI_DSA_ADAPTIVE_STAGE2`). A failed reservation clears the whole byte.
+
+Startup records exchanged after the digest: `KIMISP01` short prior (`KIMI_IRLS_SHORT_PRIOR`), depth-2 sibling
+thresholds (`KIMI_TREE_D2_SIBLING`), deep-chain limits and priors (`KIMI_TREE_DEEP_CHAIN`).
+
+## Decision policy (`sched_v7/sched_policy_version.h`)
+
+`SCHED_V7_DECISION_POLICY_VERSION` = 8 with the wide-copy gate on, 9 with it off, plus one bit per switch. All off
+keeps 8 / 9; the host test checks every single switch and every pair of switches gives a distinct version.
+
+| Bit | Switch |
+|---|---|
+| 8 | `KIMI_BATCH_SAM_SKELETON_FLOOR` |
+| 9 | `KIMI_BATCH_DRAFT_TRIM` |
+| 10 | `KIMI_HORIZON_CONF_FLOOR` |
+| 11 | `KIMI_DSPARK_CTX_WITH_TIP` |
+| 12 | `KIMI_LONE_DECODER_FAST_PATH` |
+| 13 | `KIMI_TREE_D2_SIBLING` |
+| 14 | `KIMI_TREE_DEEP_CHAIN` |
+| 15 | `KIMI_SHORT_SUFFIX_DECODE_PASS` |
+| 16..23 | `KIMI_WIDE_COPY_MIN_MATCH` when not 16 |
+| 24 | `KIMI_PREFILL_SUPERCHUNK` |
+| 25 | `KIMI_PACKED_PREFILL` |
+| 26 | `KIMI_REPL_HEAD_DEMOTE` |
+| 27 | `KIMI_PARTIAL_TIP_CACHE` |
+| 28 | `KIMI_COALESCE_COLD_PREFIX` |
+| 29 | run-time KV admission cap (`--kv-admission-cap`) |
+| 30 | `KIMI_PREFILL_NEAR_TAIL_CKPT` |
+| 31 | free |
+
+## Other shared tables
+
+Batch error codes: -10 admission, -11 not found, -12 state, -13 host OOM, -14 prefix wait, -15 KV cap
+(`SCHED_ERR_KV_CAP` = `KIMI_BATCH_ERR_KV_CAP`).
+
+Refused combinations (compile error): `KIMI_TURBO_PREFILL_FP8` + `KIMI_PREFILL_ALPHA_ON_WEIGHTS`,
+`KIMI_PREFILL_TILE_REUSE` + `KIMI_PREFILL_ALPHA_ON_WEIGHTS`, `KIMI_C1_SHORT_UNFUSED_CHECK` + `KIMI_MOE_DOWN_PIPELINED`.
+
+KDA WY prefill (`prefill_v7/kda_wy_v7.cu`): `KIMI_PREFILL_KDA_L2` and `KIMI_PREFILL_KDA_SMEM_OPT` both apply;
+`KIMI_PREFILL_KDA_L2` and `KIMI_TURBO_KDA_FP16` both apply (the FP16 kernels run per L2 slab); with `--turbo` the FP16
+path replaces the exact intra-chunk kernel that `KIMI_PREFILL_KDA_SMEM_OPT` optimises, so FP16 wins there.
+
+Test numbers: `test_prefill_v7` 1..9 suite, 10 one-pass checkpoints, 11 group parallel, 12..14 tile reuse / Down
+transposed, 15 turbo FP8 FC1, 16 dynamic K, 17 owner Down, 18 (18-all) two-pass Down, 19 superchunk, 20 persistent
+DSA bounds, 21 KDA L2, 22 packed prefill, 23 alpha on weights, 24 DSA global threshold, 25 Down local aggregation.
+`test_v8_batch` modes: `--wide`, `--batch-trim`, `--conf-floor`, `--conf-floor-tp6`, `--lone-decoder`, `--d2-sibling`,
+`--deep-chain`, `--deep-chain-serving`, `--cold-prefix`, `--partial-tip`, `--kv-admission`, `--short-suffix-mesh`,
+`--longctx-ctrl`, `--mla-mirror`, `--rank-partial-lse`, `--profile`, `--tip-window`. `test_sched_v7`: `--head-demote`,
+`--partial-tip`, `--cold-prefix`, `--kv-admission`, `--near-tail-ckpt`. `test_dspark_tree`: `--batch-trim`,
+`--tip-window`. `test_wide_single_read`: `--c1-residual`, `--pipeline`, `--pipeline-eager`, `--unit`.
