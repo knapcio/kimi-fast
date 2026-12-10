@@ -65,11 +65,31 @@ libdspark_tree.a: $(OBJS)
 $(SPEC_BOOST_LIB): $(SPEC_BOOST_DEPS)
 	$(MAKE) -C ../spec_boost_v7 CUDA_HOME="$(CUDA_HOME)" NVCC="$(NVCC)" libkimi_spec_boost_v7.a
 
+ifneq ($(filter -DKIMI_BATCH_DRAFT_TRIM=1,$(EXTRA_CXXFLAGS)),)
+TRIM_OBJS := trim_z2b_kernels.o trim_z2b_registry.o trim_z2b_codec.o trim_attnres.o
+TRIM_LIBS := -lcuda
+TRIM_SCHED := ../sched_v7/libkimi_sched_v7.a
+$(TRIM_SCHED): $(wildcard ../sched_v7/*.cpp ../sched_v7/*.h ../sched_v7/batched_kda_swap.cu)
+	$(MAKE) -C ../sched_v7 CUDA_HOME="$(CUDA_HOME)" NVCC="$(NVCC)" lib
+
+trim_attnres.o: ../src/kernels_attnres_router.cu ../include/kimi_kernels.cuh ../include/kimi_ptx.cuh
+	$(NVCC) $(NVCCFLAGS) -c $< -o $@
+
+trim_z2b_kernels.o: ../src/kernels_z2b_mxfp8.cu ../include/kimi_z2b_mxfp8*.h ../include/kimi_l1_gemm_fused.cuh ../include/kimi_ptx.cuh
+	$(NVCC) $(NVCCFLAGS) -c $< -o $@
+
+trim_z2b_registry.o: ../src/z2b_dense.cu ../include/kimi_z2b_mxfp8*.h ../include/kimi_z2b_hooks.cuh ../include/kimi_kernels.cuh
+	$(NVCC) $(NVCCFLAGS) -c $< -o $@
+
+trim_z2b_codec.o: ../src/z2b_mxfp8_codec.cpp ../include/kimi_z2b_mxfp8.h
+	$(CXX) $(CXXFLAGS) -c $< -o $@
+endif
+
 target_head_test.o: ../src/kernels_dense_fp8.cu ../include/kimi_kernels.cuh ../include/kimi_ptx.cuh ../include/kimi_turbo.cuh ../include/kimi_z2b_hooks.cuh ../comm_v5/comm_ptx_v5.cuh
 	$(NVCC) $(NVCCFLAGS) -c $< -o $@
 
-test_dspark_tree: target_head_test.o test_dspark_tree.cu $(OBJS) $(SPEC_BOOST_LIB) kimi_dspark_tree.h dspark_kernels.cuh dspark_margin_math.cuh ../spec_boost_v7/spec_horizon.hpp
-	$(NVCC) $(NVCCFLAGS) -Xcompiler -fopenmp test_dspark_tree.cu target_head_test.o $(OBJS) $(SPEC_BOOST_LIB) $(LDFLAGS) -o $@
+test_dspark_tree: batch_draft_trim.h $(FLAGS_STAMP) target_head_test.o $(TRIM_OBJS) $(TRIM_SCHED) test_dspark_tree.cu $(OBJS) $(SPEC_BOOST_LIB) kimi_dspark_tree.h dspark_kernels.cuh dspark_margin_math.cuh ../spec_boost_v7/spec_horizon.hpp
+	$(NVCC) $(NVCCFLAGS) $(filter -DKIMI_BATCH_DRAFT_TRIM=%,$(EXTRA_CXXFLAGS)) -Xcompiler -fopenmp test_dspark_tree.cu target_head_test.o $(TRIM_OBJS) $(TRIM_SCHED) $(OBJS) $(SPEC_BOOST_LIB) $(LDFLAGS) $(TRIM_LIBS) -o $@
 
 # Weight-free GPU check of the coupled Gumbel-Max shortlist kernel (C=1 and batched launchers).
 test_coupled_gumbel_gpu: test_coupled_gumbel_gpu.cu dspark_kernels.o dspark_verify_host.o dspark_kernels.cuh kimi_dspark_tree.h
@@ -89,11 +109,18 @@ test_irls_host: test_irls_host.cpp dspark_margin_irls.cpp kimi_dspark_tree.h dsp
 test: test_dspark_tree test_coupled_gumbel_gpu test_irls_host
 	./test_coupled_gumbel_gpu
 	./test_irls_host
+ifneq ($(filter -DKIMI_BATCH_DRAFT_TRIM=1,$(EXTRA_CXXFLAGS)),)
+	./test_dspark_tree --batch-trim
+endif
 	./test_dspark_tree
 
-test_host: test_irls_host
+test_batch_trim_host: test_batch_trim_host.cpp batch_draft_trim.h kimi_dspark_tree.h ../sched_v7/sched_v7.h ../sched_v7/sched_page.h
+	$(CXX) $(HOST_CXXFLAGS) $(if $(filter 1,$(HOST_STUBS)),-D__host__= -D__device__=) $< -o $@
+
+test_host: test_irls_host test_batch_trim_host
+	./test_batch_trim_host
 	./test_irls_host
 
 clean:
-	rm -f target_head_test.o $(OBJS) libdspark_tree.a test_dspark_tree test_coupled_gumbel_gpu test_irls_host \
-	      test_build_config $(FLAGS_STAMP)
+	rm -f target_head_test.o trim_attnres.o trim_z2b_kernels.o trim_z2b_registry.o trim_z2b_codec.o $(OBJS) libdspark_tree.a test_dspark_tree test_coupled_gumbel_gpu test_irls_host \
+	      test_build_config test_batch_trim_host $(FLAGS_STAMP)

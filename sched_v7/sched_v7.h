@@ -56,7 +56,17 @@ extern "C" {
 #ifndef KIMI_WIDE_COPY_GATE
 #define KIMI_WIDE_COPY_GATE 1
 #endif
+// Post-draft trimming changes the rows sent to batched verification.
+#ifndef KIMI_BATCH_DRAFT_TRIM
+#define KIMI_BATCH_DRAFT_TRIM 0
+#endif
+#if KIMI_BATCH_DRAFT_TRIM == 1
+#define SCHED_V7_DECISION_POLICY_VERSION ((KIMI_WIDE_COPY_GATE) ? 152u : 153u)
+#elif KIMI_BATCH_DRAFT_TRIM == 0
 #define SCHED_V7_DECISION_POLICY_VERSION ((KIMI_WIDE_COPY_GATE) ? 8u : 9u)
+#else
+#error "KIMI_BATCH_DRAFT_TRIM must be 0 or 1"
+#endif
 //
 // One prefill pass per follow-up turn (compile time, `-DKIMI_PREFILL_ONE_PASS=0|1`, default 1; prefill_plan.h).
 // 1: once the rest of a sharded-path prompt fits in one chunk it runs as one forward pass, with the KDA checkpoints of

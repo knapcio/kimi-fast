@@ -1,5 +1,8 @@
 // engine_batch.cu — Continuous batching, sched_v7 sync, sharded KV & Unique-Union compact RDMA
 #include "engine_state.h"
+#if KIMI_BATCH_DRAFT_TRIM
+#include "../dspark_tree/batch_draft_trim.h"
+#endif
 #include "../comm_v5/comm_decode_v5.cuh"
 
 #include <cuda.h>
@@ -4450,6 +4453,15 @@ struct BatchStep {
             if (bst == SCHED_ERR_ADMISSION) return KIMI_BATCH_ERR_ADMISSION;
             return KIMI_BATCH_ERR_STATE;
         }
+#if KIMI_BATCH_DRAFT_TRIM
+        if (!copy_step && !n_pf && batch.tree_log_decode && n_dec >= 2 && n_dec <= DSPARK_MULTI_KV_SLOTS) {
+            // Every admitted decode row is sampled. Only greedy narrow batches with a head use graph buckets.
+            bool graph = batch.num_rows <= KIMI_MAX_DECODE_M && engine.w_lm_head && engine.final_norm;
+            for (uint32_t i = 0; graph && i < batch.num_seqs; ++i)
+                if (engine.batch_seqs[batch.seqs[i].seq_id].temp > 0.0f) graph = false;
+            trim_admitted_drafts(batch, batch_trees, seq_tree_idx, seq_sam_mask, graph);
+        }
+#endif
         return KIMI_BATCH_OK;
     }
 

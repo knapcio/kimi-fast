@@ -13,6 +13,11 @@
 #include "kimi_kernels.cuh"
 #include "kimi_turbo_w6a8.cuh"
 #include "spec_horizon.hpp"
+#if KIMI_BATCH_DRAFT_TRIM
+#include "batch_draft_trim.h"
+#include "kimi_z2b_mxfp8_cuda.h"
+#include <memory>
+#endif
 
 #include <cuda_bf16.h>
 #include <cuda_fp8.h>
@@ -1270,6 +1275,212 @@ struct DeviceArray {
     DeviceArray(const DeviceArray&) = delete;
 };
 
+#if KIMI_BATCH_DRAFT_TRIM
+struct TrimShape {
+    std::vector<uint32_t> lengths, expected;
+    bool graph;
+    bool defer_last = false;
+    bool one_weak = false;
+};
+
+// Build the untrimmed plan with scheduler admission enabled. Token IDs index the original activations.
+static bool trim_sources(const TrimShape& shape, std::vector<uint32_t> (&source)[2]) {
+    const uint32_t streams = uint32_t(shape.lengths.size());
+    auto cfg = sched_v7_default_config(SCHED_KV_BF16_EXACT);
+    cfg.world_size = 1;
+    cfg.allocate_gpu_slabs = 0;
+    cfg.tree_log_decode = 1;
+    cfg.repl_kv_pages = 0;
+    cfg.kv_phys_pages = streams;
+    SchedEngine* raw = nullptr;
+    if (sched_v7_init(&cfg, &raw) != SCHED_OK) return false;
+    std::unique_ptr<SchedEngine, decltype(&sched_v7_free)> sched(raw, sched_v7_free);
+    if (sched_v7_set_inplace_non_speculative(raw, 1) != SCHED_OK) return false;
+    DSparkDraftTree trees[DSPARK_MULTI_KV_SLOTS]{};
+    uint32_t ids[SCHED_MAX_SEQS]{}, masks[SCHED_MAX_SEQS]{}, lengths[SCHED_MAX_SEQS]{};
+    int32_t idx[SCHED_MAX_SEQS]{};
+    const int32_t* parents[SCHED_MAX_SEQS]{};
+    const uint32_t* tokens[SCHED_MAX_SEQS]{};
+    uint32_t base = 0;
+    for (uint32_t i = 0; i < streams; ++i) {
+        uint32_t prompt[SCHED_PAGE_TOKENS]{};
+        const uint32_t len = shape.defer_last && i + 1 == streams ? SCHED_PAGE_TOKENS : 1;
+        if (sched_v7_seq_create(raw, prompt, len, 16, 0, 0, &ids[i], nullptr) != SCHED_OK ||
+            sched_v7_fast_c1_commit(raw, ids[i], nullptr, len, 1, 0, nullptr, nullptr, nullptr) != SCHED_OK)
+            return false;
+        const uint32_t sid = ids[i];
+        auto& t = trees[i];
+        idx[sid] = shape.lengths[i] > 1 ? int32_t(i) : -1;
+        t.num_nodes = lengths[sid] = shape.lengths[i];
+        masks[sid] = (1u << t.num_nodes) - 2;
+        parents[sid] = t.parents;
+        tokens[sid] = t.tokens;
+        for (uint32_t j = 0; j < t.num_nodes; ++j) {
+            t.parents[j] = int32_t(j) - 1;
+            t.tokens[j] = base++;
+            t.path_prob[j] = j < 2 || (shape.one_weak && (i != 0 || j != 3)) ? 0.8f : 0.08f - 0.002f * i;
+        }
+    }
+    BatchedStepDescriptor batch{};
+    if (sched_v7_build_batch_active(raw, ids, streams, lengths, parents, tokens, 1, 0.7f, &batch, nullptr) != SCHED_OK ||
+        batch.num_seqs != shape.expected.size() || !batch.tree_log_decode) return false;
+    for (uint32_t r = 0; r < batch.num_rows; ++r) {
+        if (batch.rows[r].token_id != r) return false;
+        source[0].push_back(r);
+    }
+    kimi::trim_admitted_drafts(batch, trees, idx, masks, shape.graph);
+    for (uint32_t i = 0; i < batch.num_seqs; ++i) {
+        const auto& slice = batch.seqs[i];
+        const uint32_t n = shape.expected[i], sid = ids[i];
+        if (slice.seq_id != sid || slice.row_count != n || slice.draft_budget != n || slice.row_start != source[1].size() ||
+            trees[i].num_nodes != n || masks[sid] != (1u << n) - 2) return false;
+        for (uint32_t j = 0; j < n; ++j) {
+            const auto& row = batch.rows[slice.row_start + j];
+            if (row.seq_id != sid || row.node_id != j || row.token_id != trees[i].tokens[j] ||
+                row.parent_row != (j ? int32_t(slice.row_start + j - 1) : -1)) return false;
+            source[1].push_back(row.token_id);
+        }
+    }
+    return source[1].size() == batch.num_rows;
+}
+
+static uint16_t trim_expected_logit(uint32_t row, uint32_t col) {
+    // Eight equal panels have multipliers 1,1,1,1,1/2,1/2,2,1/4 (mean 29/32).
+    // E4M3 activation byte 16 + row is normal for every source row.
+    const uint32_t x = 16 + row;
+    const float activation = std::ldexp(1.f + (x % 8) / 8.f, int(x / 8) - 7);
+    const float weight = (col & 8 ? -1.f : 1.f) * (1.f + (col % 8) / 8.f);
+    const float y = std::ldexp((DSPARK_HIDDEN * (29.f / 32.f)) * activation * weight, int((col / 16) % 4) - 1);
+    uint32_t bits;
+    std::memcpy(&bits, &y, sizeof(bits));
+    return uint16_t((bits + 0x7fffu + ((bits >> 16) & 1u)) >> 16);
+}
+
+static bool test_batch_trim_shape(const TrimShape& shape, const kimi::Fp8Seg& seg, uint8_t* x,
+                                  const uint8_t* xs, bool packed) {
+    constexpr uint32_t K = DSPARK_HIDDEN;
+    std::vector<uint32_t> source[2];
+    if (!trim_sources(shape, source)) {
+        std::fprintf(stderr, "batch-trim scheduler fixture failed, streams=%zu\n", shape.lengths.size());
+        return false;
+    }
+    auto launch_rows = [&](uint32_t n) {
+        return !shape.graph ? n : n > 12 ? 16u : n > 10 ? 12u : n > 8 ? 10u : 8u;
+    };
+    DeviceArray<KimiStepState> state(2);
+    if (!state.p) return false;
+    constexpr uint32_t arm_stride = 48 * K;
+    uint32_t m[2];
+    for (int arm = 0; arm < 2; ++arm) {
+        const uint32_t active = uint32_t(source[arm].size());
+        m[arm] = launch_rows(active);
+        std::vector<uint8_t> activations(m[arm] * K, 0);
+        for (size_t r = 0; r < active; ++r)
+            std::fill_n(activations.data() + r * K, K, uint8_t(16 + source[arm][r]));
+        KimiStepState step{};
+        step.active_rows = active;
+        if (cudaMemcpy(state.p + arm, &step, sizeof(step), cudaMemcpyHostToDevice) != cudaSuccess ||
+            cudaMemcpy(x + arm * arm_stride, activations.data(), activations.size(),
+                       cudaMemcpyHostToDevice) != cudaSuccess) return false;
+    }
+    float samples[2][15]{};
+    std::vector<uint16_t> logits[2];
+    cudaEvent_t start, stop;
+    if (cudaEventCreate(&start) != cudaSuccess) return false;
+    if (cudaEventCreate(&stop) != cudaSuccess) { cudaEventDestroy(start); return false; }
+    bool ok = true;
+    for (int it = 0; it < 18 && ok; ++it) {
+        for (int q = 0; q < 2 && ok; ++q) {
+            const int arm = q ^ (it & 1);
+            const auto* ds = shape.graph ? state.p + arm : nullptr;
+            float ms = 0;
+            ok = cudaEventRecord(start) == cudaSuccess &&
+                 kimi::launch_mxfp8_gemv_multi(x + arm * arm_stride, xs, &seg, 1, K, ds, m[arm], nullptr, nullptr) &&
+                 cudaEventRecord(stop) == cudaSuccess && cudaEventSynchronize(stop) == cudaSuccess &&
+                 cudaEventElapsedTime(&ms, start, stop) == cudaSuccess;
+            if (it >= 3) samples[arm][it - 3] = 1000.f * ms;
+            if (ok && it == 17) {
+                logits[arm].resize(source[arm].size() * seg.N);
+                ok = cudaMemcpy(logits[arm].data(), seg.out, logits[arm].size() * 2,
+                                cudaMemcpyDeviceToHost) == cudaSuccess;
+            }
+        }
+    }
+    cudaEventDestroy(start);
+    cudaEventDestroy(stop);
+    if (!ok) return false;
+    for (uint32_t r = 0; r < source[1].size(); ++r) {
+        const uint32_t src = source[1][r];
+        const auto* ref = logits[0].data() + src * seg.N;
+        const auto* got = logits[1].data() + r * seg.N;
+        for (uint32_t col = 0; col < seg.N; ++col) {
+            const uint16_t expected = trim_expected_logit(src, col);
+            if (ref[col] != expected || got[col] != expected) {
+                std::fprintf(stderr, "N=%u row=%u col=%u expected=%04x before=%04x after=%04x\n",
+                             seg.N, src, col, expected, ref[col], got[col]);
+                return false;
+            }
+        }
+    }
+    for (auto& arm : samples) std::sort(arm, arm + 15);
+    std::printf("batch-trim %s N=%u %s C=%zu rows=%zu->%zu launch=%u->%u head_us=%.2f->%.2f\n",
+                packed ? "Z2B" : "MXFP8", seg.N, shape.graph ? "bucket" : "eager", shape.lengths.size(),
+                source[0].size(), source[1].size(), m[0], m[1], samples[0][7], samples[1][7]);
+    return true;
+}
+
+static bool test_trim_shard(uint32_t N, const std::vector<TrimShape>& shapes) {
+    constexpr uint32_t K = DSPARK_HIDDEN, M = 48;
+    DeviceArray<uint8_t> w(N * K), ws(N * (K / 32)), x(2 * M * K), xs(M * (K / 32));
+    DeviceArray<__nv_bfloat16> logits(M * N);
+    std::vector<uint8_t> weights(N * K), scales(N * (K / 32));
+    for (uint32_t col = 0; col < N; ++col) {
+        const uint8_t value = uint8_t(0x38 + col % 8 + ((col & 8) ? 128 : 0));
+        for (uint32_t panel = 0; panel < K / 64; ++panel) {
+            const size_t offset = ((col / 8 * (K / 64) + panel) * 8 + col % 8) * 64;
+            constexpr int panel_exponents[] = {0, 0, 0, 0, -1, -1, 1, -2};
+            std::fill_n(weights.data() + offset, 64, uint8_t(value + 8 * panel_exponents[panel % 8]));
+        }
+        std::fill_n(scales.data() + col * (K / 32), K / 32, uint8_t(126 + (col / 16) % 4));
+    }
+    if (!w.p || !ws.p || !x.p || !xs.p || !logits.p ||
+        cudaMemcpy(w.p, weights.data(), weights.size(), cudaMemcpyHostToDevice) != cudaSuccess ||
+        cudaMemcpy(ws.p, scales.data(), scales.size(), cudaMemcpyHostToDevice) != cudaSuccess ||
+        cudaMemset(xs.p, 127, M * (K / 32)) != cudaSuccess) return false;
+    const kimi::Fp8Seg seg{w.p, ws.p, logits.p, N};
+    for (const auto& shape : shapes)
+        if (!test_batch_trim_shape(shape, seg, x.p, xs.p, false)) return false;
+
+    kimi::Z2bDeviceTensor z{};
+    std::vector<uint8_t> blob;
+    if (!kimi_z2b::z2b_encode(weights.data(), scales.data(), N, K, 4, blob, nullptr) ||
+        !kimi::z2b_upload(blob, z)) return false;
+    bool ok = kimi::z2b_claim(&z) && kimi::z2b_register(&z, w.p, ws.p, z.view);
+    // The original allocation is only a registry key in packed serving. Detect accidental raw fallback.
+    ok = ok && cudaMemset(w.p, 0, weights.size()) == cudaSuccess;
+    for (const auto& shape : shapes)
+        if (ok) ok = test_batch_trim_shape(shape, seg, x.p, xs.p, true);
+    kimi::z2b_unregister_all(&z);
+    kimi::z2b_free_device_tensor(z);
+    return ok;
+}
+
+static bool test_batch_trim() {
+    std::vector<TrimShape> shapes{
+        {{5,5}, {5,5}, true}, {{8,8}, {8,4}, true}, {{3,3,3}, {3,3,2}, true},
+        {{3,3,3,2}, {3,3,2,2}, true}, {{4,3,3,3}, {4,3,3,2}, true},
+        {{4,4,4,4}, {4,4,2,2}, true}, {{3,3,3,3,3}, {3,3,2,2,2}, true},
+        {{3,3,3,3,2,2}, {2,2,2,2,2,2}, true}, {{3,3,2,2,2,2,2}, {3,3,2,2,2,2,2}, true},
+        {{2,2,2,2,2,2,2,2}, {2,2,2,2,2,2,2,2}, true},
+        {{4,4,3,3}, {4,4,3,3}, true, false, true}, {{4,4,3,3}, {3,4,3,3}, false, false, true},
+        {{3,3,3,3,3,3,3,3,1}, {3,2,2,2,2,2,2,2}, false, true}
+    };
+    for (uint32_t c = 9; c <= 16; ++c)
+        shapes.push_back({std::vector<uint32_t>(c, 3), std::vector<uint32_t>(c, 2), false});
+    return test_trim_shard(27312, shapes) && test_trim_shard(27296, shapes);
+}
+#endif
+
 template<class Launch>
 static float median_head_ms(Launch launch, cudaStream_t stream) {
     cudaEvent_t start{}, end{};
@@ -2123,17 +2334,24 @@ static bool test_batched_dspark_slots(const DSparkWeightsRef& w) {
     return true;
 }
 
-}  // namespace
-
-int main(int argc, char** argv) {
-    const char* dspark_path = (argc > 1) ? argv[1] : "/path/to/models/Kimi-K3.1-Pro-DSpark/model.safetensors";
-    const char* vocab_path  = (argc > 2) ? argv[2] : "/path/to/models/Kimi-K3.1-Pro-exlr8-k1p5/dense/exlr8-vocab.safetensors";
-
+static void print_device_info() {
     cudaDeviceProp prop{};
     cudaGetDeviceProperties(&prop, 0);
     std::printf("Device 0: %s (sm_%d%d, %d SMs, %.1f GB)\n",
                 prop.name, prop.major, prop.minor, prop.multiProcessorCount,
                 double(prop.totalGlobalMem) / double(1ull << 30));
+}
+
+}  // namespace
+
+int main(int argc, char** argv) {
+#if KIMI_BATCH_DRAFT_TRIM
+    if (argc == 2 && std::strcmp(argv[1], "--batch-trim") == 0) return test_batch_trim() ? 0 : 1;
+#endif
+    const char* dspark_path = (argc > 1) ? argv[1] : "/path/to/models/Kimi-K3.1-Pro-DSpark/model.safetensors";
+    const char* vocab_path  = (argc > 2) ? argv[2] : "/path/to/models/Kimi-K3.1-Pro-exlr8-k1p5/dense/exlr8-vocab.safetensors";
+
+    print_device_info();
 
     // 1. Run exact KL=0.0 verifier proofs first
     if (!test_lossless_verifiers()) return 1;

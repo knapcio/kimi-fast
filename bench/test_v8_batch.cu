@@ -1065,10 +1065,121 @@ static bool check_wide_concurrency(KimiFastHandle* h, uint32_t concurrency) {
     for (auto id : ids) if (kimi_fast_seq_release(h, id)) return false;
     std::printf("C=%u peak verify rows=%u\n", concurrency, peak_rows);
     // C<=8 stays on the graphed B<=16 path; C=9..16 verify three rows per stream.
+#if KIMI_BATCH_DRAFT_TRIM
+    if (concurrency > 8) return completed && peak_rows >= 2u * concurrency && peak_rows <= 3u * concurrency;
+#endif
     return completed && (concurrency <= 8 ? peak_rows <= KIMI_MAX_DECODE_M : peak_rows == concurrency * 3u);
 }
 
-static int test_wide_verify() {
+#if KIMI_BATCH_DRAFT_TRIM
+// Link-time substitutes at the SAM fusion and observation boundaries of a single real engine step.
+struct TrimProbe {
+    uint32_t sid, root, observed_nodes = 0, observed_mask = 0;
+    SamGraceCtx* sam;
+};
+static constexpr uint32_t trim_streams = 9;
+static TrimProbe* trim_probes;
+
+static TrimProbe* find_trim_probe(const SamGraceCtx* ctx) {
+    if (trim_probes)
+        for (uint32_t i = 0; i < trim_streams; ++i)
+            if (trim_probes[i].sam == ctx) return trim_probes + i;
+    return nullptr;
+}
+
+extern "C" decltype(sam_grace_fuse_tree) __real_sam_grace_fuse_tree;
+extern "C" decltype(sam_grace_observe_path) __real_sam_grace_observe_path;
+
+extern "C" KimiFastStatus __wrap_sam_grace_fuse_tree(const SamGraceCtx* ctx, const uint32_t* history,
+        uint32_t len, uint32_t budget, uint32_t greedy, DSparkDraftTree* tree, KimiStepState* state,
+        SamFuseStats* stats) {
+    auto* p = find_trim_probe(ctx);
+    if (!p || budget != 3 || !stats)
+        return __real_sam_grace_fuse_tree(ctx, history, len, budget, greedy, tree, state, stats);
+    tree->num_nodes = 3;
+    for (uint32_t j = 1; j <= 2; ++j) {
+        tree->tokens[j] = 1000 + 3 * p->sid + j;
+        tree->parents[j] = int32_t(j - 1);
+        tree->depths[j] = j;
+        tree->ancestor_mask[j] = (2u << j) - 1u;
+        tree->draft_prob[j] = j == 2 && p == trim_probes + 1 ? 0.05f : 0.9f;
+        tree->path_prob[j] = tree->draft_prob[j] * (j == 1 ? 1.f : tree->path_prob[1]);
+    }
+    tree->expected_accepted = tree->path_prob[1] + tree->path_prob[2];
+    *stats = {};
+    stats->sam_nodes_added = 2;
+    stats->sam_node_mask = 6;
+    return KIMI_FAST_OK;
+}
+
+extern "C" void __wrap_sam_grace_observe_path(SamGraceCtx* ctx, uint32_t mask, uint32_t nodes,
+                                              const uint32_t* path, uint32_t accepted) {
+    if (auto* p = find_trim_probe(ctx)) {
+        p->observed_nodes = nodes;
+        p->observed_mask = mask;
+    }
+    __real_sam_grace_observe_path(ctx, mask, nodes, path, accepted);
+}
+
+static bool check_engine_trim(KimiFastHandle* h) {
+    // Capture all five draft inputs from the five-layer single-device target.
+    for (uint32_t i = 0; i < DSPARK_NUM_TAPS; ++i) h->eng->dspark.tap_layers[i] = i + 1;
+    uint32_t ids[trim_streams];
+    TrimProbe probes[trim_streams]{};
+    KimiBatchSeqResult results[trim_streams]{};
+    for (uint32_t i = 0; i < trim_streams; ++i) {
+        const uint32_t prompt[] = {101, 200 + i, 303, 400 + i};
+        uint32_t hit;
+        if (kimi_fast_seq_acquire(h, prompt, 4, 42, 0, 1, 64, &ids[i], &hit)) return false;
+    }
+    for (uint32_t step = 0; step < 16; ++step) {
+        bool ready = true;
+        for (uint32_t i = 0; i < trim_streams; ++i) {
+            const auto& m = h->eng->batch_seqs[ids[i]];
+            const auto* sam = h->eng->seq_sams.get(ids[i]);
+            probes[i].sid = ids[i];
+            probes[i].root = m.next_input_token;
+            probes[i].sam = sam ? sam->sam : nullptr;
+            ready &= m.in_decode && m.dspark_slot >= 0 && m.dspark_pending_n && probes[i].sam;
+        }
+        trim_probes = ready ? probes : nullptr;
+        const int rc = kimi_fast_batch_step(h, ids, trim_streams, results);
+        trim_probes = nullptr;
+        if (rc) return false;
+        for (const auto& result : results) if (result.status) return false;
+        if (!ready) continue;
+        const auto& hs = *h->eng->batch_arena.h_staging;
+        if (hs.meta.total_rows != 26 || hs.meta.num_seqs != trim_streams) {
+            std::fprintf(stderr, "expected 26 rows across 9 streams, got %u across %u\n",
+                         hs.meta.total_rows, hs.meta.num_seqs);
+            return false;
+        }
+        uint32_t start = 0;
+        for (uint32_t i = 0; i < trim_streams; ++i) {
+            const uint32_t n = i == 1 ? 2 : 3;
+            const auto& p = probes[i];
+            if (hs.meta.seq_id[i] != p.sid || hs.meta.row_start[i] != start || hs.meta.row_count[i] != n ||
+                results[i].drafted_tokens != n - 1 || p.observed_nodes != n || p.observed_mask != (1u << n) - 2) {
+                std::fprintf(stderr, "seq %u expected %u rows and SAM mask %#x, staged %u, observed %u/%#x\n",
+                             p.sid, n, (1u << n) - 2, hs.meta.row_count[i], p.observed_nodes, p.observed_mask);
+                return false;
+            }
+            for (uint32_t j = 0; j < n; ++j)
+                if (hs.toks[start + j] != (j == 0 ? p.root : 1000 + 3 * p.sid + j)) return false;
+            start += n;
+        }
+        for (uint32_t sid : ids) if (kimi_fast_seq_release(h, sid)) return false;
+        std::puts("batch-trim engine passed: 27 -> 26 rows, retained tokens and SAM masks matched");
+        return true;
+    }
+    return false;
+}
+#endif
+
+static int test_wide_verify(bool trim_only = false) {
+#if KIMI_BATCH_DRAFT_TRIM
+    if (trim_only && setenv("KIMI_FAST_LAYERS", "5", 1) != 0) return 1;
+#endif
     KimiFastConfig cfg{};
     cfg.pack_path = get_model_dir();
     cfg.world_size = 1;
@@ -1077,6 +1188,15 @@ static int test_wide_verify() {
     KimiFastHandle* raw = nullptr;
     if (kimi_fast_init(&cfg, &raw) != KIMI_FAST_OK) return 1;
     std::unique_ptr<KimiFastHandle, decltype(&kimi_fast_free)> h(raw, kimi_fast_free);
+#if KIMI_BATCH_DRAFT_TRIM
+    if (trim_only) {
+        if (check_engine_trim(raw)) return 0;
+        std::fprintf(stderr, "batch-trim engine fixture failed\n");
+        return 1;
+    }
+#else
+    (void)trim_only;
+#endif
     for (uint32_t rows : {24u, 32u, 48u, 64u}) {
         for (uint32_t mismatch : {1u, 0u, rows / 2u}) {
             if (!check_wide_copy(raw, rows, mismatch)) {
@@ -1091,6 +1211,9 @@ static int test_wide_verify() {
 }
 
 int main(int argc, char** argv) {
+#if KIMI_BATCH_DRAFT_TRIM
+    if (argc == 2 && std::strcmp(argv[1], "--batch-trim") == 0) return test_wide_verify(true);
+#endif
     if (argc == 2 && std::strcmp(argv[1], "--wide") == 0) return test_wide_verify();
     setvbuf(stdout, nullptr, _IONBF, 0);
     printf("=== libkimi_fast.so v8 Continuous Batching + Prefix Cache + 1M-3M Sharded KV Gate ===\n");
