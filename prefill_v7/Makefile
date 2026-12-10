@@ -44,6 +44,9 @@ MOE_LAYOUT_HDRS := ../include/kimi_moe_layout.cuh ../include/kimi_moe_compact_sc
 build/%.o: %.cu %.cuh ../include/kimi_fast.h ../include/kimi_ptx.cuh ../include/kimi_kernels.cuh ../include/kimi_turbo.cuh ../include/kimi_z2b_hooks.cuh $(MOE_LAYOUT_HDRS) | build
 	$(NVCC) $(NVCCFLAGS) -c $< -o $@
 
+build/dsa_tc_prefill_v7.o: override NVCCFLAGS += $(DSA_FLAGS)
+build/dsa_tc_prefill_v7.o: build/dsa_flags.stamp ../sched_v7/sched_page.h
+
 build/libkimi_prefill_v7.a: $(V7_OBJS) | build
 	$(AR) rcs $@ $(V7_OBJS)
 
@@ -59,14 +62,35 @@ build/ref_v5_kda_mla.o: ../kernels_v5/kda_mla_v5.cu ../kernels_v5/kda_mla_v5.cuh
 build/ref_loader.o: ../src/kimi_loader.cpp $(REF_HDRS) | build
 	$(CXX) $(CXXFLAGS) -ffunction-sections -fdata-sections -c $< -o $@
 
-build/test_prefill_v7: test_prefill_v7.cu dense_mxfp8_v7.cuh kda_wy_v7.cuh dsa_tc_prefill_v7.cuh flash_mla_unabsorbed_v7.cuh ../include/kimi_postwht_pack.cuh \
-                       build/libkimi_prefill_v7.a $(REF_CU_OBJS) $(REF_CPP_OBJS) | build
-	$(NVCC) -O3 -std=c++17 -gencode arch=$(ARCH),code=$(CODE) -I. -I../include -I../kernels_v5 --expt-relaxed-constexpr \
+DSA_FLAGS := $(filter -DKIMI_DSA_PERSIST_BOUNDS%,$(EXTRA_CXXFLAGS))
+ifneq ($(filter -DKIMI_DSA_PERSIST_BOUNDS=1 -DKIMI_DSA_PERSIST_BOUNDS,$(DSA_FLAGS)),)
+MODEL_DIR ?= $(HOME)/models/Kimi-K3.1-Pro-exlr8-k1p5
+TEST_ARGS := "$(MODEL_DIR)"
+MESH_OBJ := build/stage2_bridge.o
+MESH_LIB := ../comm_v5/build/libkimi_comm_v5.a
+MESH_LDLIBS := -libverbs
+
+$(MESH_OBJ): ../src/kimi_prefill_v7_bridge.cu build/dsa_flags.stamp | build
+	$(NVCC) $(NVCCFLAGS) $(DSA_FLAGS) -Xcompiler -ffunction-sections,-fdata-sections -MMD -MF build/stage2_bridge.d -c $< -o $@
+-include build/stage2_bridge.d
+
+$(MESH_LIB): FORCE
+	$(MAKE) -C ../comm_v5 build/libkimi_comm_v5.a
+endif
+
+build/test_prefill_v7: test_prefill_v7.cu dsa_pack_shard.cuh dense_mxfp8_v7.cuh kda_wy_v7.cuh dsa_tc_prefill_v7.cuh flash_mla_unabsorbed_v7.cuh ../include/kimi_postwht_pack.cuh \
+                       $(MESH_OBJ) $(MESH_LIB) build/libkimi_prefill_v7.a $(REF_CU_OBJS) $(REF_CPP_OBJS) | build
+	$(NVCC) $(DSA_FLAGS) -O3 -std=c++17 -gencode arch=$(ARCH),code=$(CODE) -I. -I../include -I../kernels_v5 --expt-relaxed-constexpr \
 		-Xcompiler "-Wall -Wextra" -Xlinker --gc-sections \
-		test_prefill_v7.cu build/libkimi_prefill_v7.a $(REF_CU_OBJS) $(REF_CPP_OBJS) $(LDFLAGS) -o $@
+		test_prefill_v7.cu $(MESH_OBJ) build/libkimi_prefill_v7.a $(REF_CU_OBJS) $(REF_CPP_OBJS) $(MESH_LIB) $(MESH_LDLIBS) $(LDFLAGS) -o $@
 
 test: build/test_prefill_v7
-	./build/test_prefill_v7
+	./build/test_prefill_v7 $(TEST_ARGS)
+
+.PHONY: FORCE
+FORCE:
+build/dsa_flags.stamp: FORCE | build
+	@printf '%s\n' '$(DSA_FLAGS)' | cmp -s - $@ || printf '%s\n' '$(DSA_FLAGS)' > $@
 
 clean:
 	rm -rf build

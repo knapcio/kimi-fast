@@ -14,6 +14,10 @@
 #include "dense_mxfp8_v7.cuh"
 #include "kda_wy_v7.cuh"
 #include "dsa_tc_prefill_v7.cuh"
+#if KIMI_DSA_PERSIST_BOUNDS
+#include "dsa_pack_shard.cuh"
+#include "../src/kimi_prefill_v7_bridge.h"
+#endif
 #include "flash_mla_unabsorbed_v7.cuh"
 #include "shared_k2_prefill_v7.cuh"
 #include "moe_prefill_v7.cuh"
@@ -36,6 +40,7 @@
 #include <random>
 #include <string>
 #include <thread>
+#include <type_traits>
 #include <vector>
 
 #define CHECK_CUDA(expr) do {                                                                 \
@@ -4179,9 +4184,360 @@ static bool test_one_pass_ckpt_v7(const kimi::LoadedLayer& l1, cudaStream_t stre
     return ok;
 }
 
+#if KIMI_DSA_PERSIST_BOUNDS
+template<class T>
+static T* t11_device(size_t n) {
+    T* p = nullptr;
+    CHECK_CUDA(cudaMalloc(&p, n * sizeof(T)));
+    return p;
+}
+
+template<class Fn>
+static float t11_median_us(cudaStream_t st, Fn&& run) {
+    float samples[15];
+    for (int i = -3; i < 15; ++i) {
+        float ms = bench_ms(st, 0, 1, run);
+        if (i >= 0) samples[i] = ms * 1000.0f;
+    }
+    std::sort(samples, samples + 15);
+    return samples[7];
+}
+
+// Each rank owns its physical pages and all writable bridge scratch. Inputs common to
+// the simulated ranks can share device storage because they stay read-only.
+enum class MeshGather { Full, TileUnion, SlabUnions };
+
+static bool test_mla_mesh_shape(uint32_t distinct, uint32_t candidate_cap, MeshGather expected_path) {
+    using namespace kimi_prefill_v7;
+    constexpr uint32_t world = 6, rows = 4096, prefix = 16384, pages = prefix / 256u;
+    constexpr uint32_t peer_bytes = 576u * 1024u, keep = KIMI_IDX_KEEP;
+    constexpr size_t channels = size_t(rows) * KIMI_KDA_OUT_TP6;
+    constexpr size_t output_bytes = channels * 3u + channels / 32u;
+    constexpr uint64_t stride = 256ull * 576u;
+    CommV5SimMesh* mesh = nullptr;
+    CHECK_CUDA(kimi_comm_v5_sim_create(world, peer_bytes, 0, 0, &mesh) == COMM_V5_OK
+               ? cudaSuccess : cudaErrorUnknown);
+    std::vector<uint32_t> ids(pages), lps(world * pages), counts(world);
+    for (uint32_t lp = 0; lp < pages; ++lp) {
+        const uint32_t owner = lp % 3u ? 4u : (lp / 3u) % world;
+        ids[lp] = counts[owner] * world + owner;
+        lps[owner * pages + counts[owner]++] = lp;
+    }
+    // A nonidentity compact map spanning several owners and multiple wire waves.
+    auto position = [](uint32_t i) { return (i * 13u) % (prefix - rows); };
+    const bool separate_slabs = expected_path == MeshGather::SlabUnions;
+    const uint32_t slab_distinct = separate_slabs ? distinct / 2u : distinct;
+    std::vector<uint32_t> top(size_t(rows) * keep);
+    for (uint32_t row = 0; row < rows; ++row)
+        for (uint32_t j = 0; j < keep; ++j)
+            top[size_t(row) * keep + j] = position((row * 17u + j) % slab_distinct +
+                                                  (separate_slabs && row >= rows / 2u ? slab_distinct : 0u));
+
+    auto upload = [](const auto& h) {
+        using T = typename std::decay_t<decltype(h)>::value_type;
+        T* d = t11_device<T>(h.size());
+        CHECK_CUDA(cudaMemcpy(d, h.data(), h.size() * sizeof(T), cudaMemcpyHostToDevice));
+        return d;
+    };
+    auto random_device = [&](size_t n, uint32_t seed) {
+        std::vector<__nv_bfloat16> h(n);
+        fill_rand_bf16(h, seed, 0.125f);
+        return upload(h);
+    };
+    auto* positions = upload(top);
+    auto* device_ids = upload(ids);
+    auto* device_lps = upload(lps);
+    auto* device_counts = upload(counts);
+    auto* q = random_device(size_t(rows) * 3072u, 113u);
+    auto* gate = random_device(channels, 117u);
+    kimi::LoadedLayer layer{};
+    layer.kv_b_bf16 = random_device(16u * 256u * 512u, 119u);
+    kimi_v7::DsaBoundPool bounds{};
+    bounds.selected_gather = true;
+    ShardedBulkKvArgs sb{};
+    sb.bounds = &bounds;
+    sb.seq_gpages_dev = device_ids;
+    sb.rank_lps_dev = device_lps;
+    sb.rank_own_cnts_dev = device_counts;
+    sb.max_own_stride = pages;
+    sb.max_local_pages = sb.max_own_pages = *std::max_element(counts.begin(), counts.end());
+
+    struct Rank {
+        CommV5DevMem mem{};
+        PrefillV7Workspace ws{};
+        PrefillV7RunArgs args{};
+        __nv_bfloat16* physical{};
+        uint8_t* output{};
+        std::vector<uint8_t> reference;
+    };
+    Rank ranks[world];
+    for (uint32_t r = 0; r < world; ++r) {
+        auto& rank = ranks[r];
+        auto& ws = rank.ws;
+        rank.mem = kimi_comm_v5_sim_dev_mem(mesh, r);
+        rank.args.comm_mem = &rank.mem;
+        rank.args.layers = &layer;
+        rank.args.sharded_bulk_kv = &sb;
+        CHECK_CUDA(cudaStreamCreateWithFlags(&rank.args.stream_main, cudaStreamNonBlocking));
+        rank.physical = random_device(stride * counts[r], 121u + r);
+        ws.mla_qb = q;
+        ws.g_raw = gate;
+        ws.dsa_topk_pos = positions;
+        ws.sh_tmp_mla = t11_device<__nv_bfloat16>(size_t(prefix) * 576u);
+        ws.sh_tmp_dsa_cap = 4096u;
+        ws.sh_tmp_dsa = t11_device<__nv_bfloat16>(ws.sh_tmp_dsa_cap * KIMI_IDX_DIM);
+        ws.w_stage_attn_bytes = 2ull * 2048u * 16u * 512u * sizeof(__nv_bfloat16);
+        ws.w_stage_attn = t11_device<uint8_t>(ws.w_stage_attn_bytes);
+        CHECK_CUDA(cudaMallocHost(&ws.h_act_cnts_pinned, world * sizeof(uint32_t)));
+        CHECK_CUDA(ws.su_sc.alloc(prefix, 1u) ? cudaSuccess : cudaErrorUnknown);
+        rank.output = t11_device<uint8_t>(output_bytes);
+        ws.attn_out = reinterpret_cast<__nv_bfloat16*>(rank.output);
+        ws.attn_fp8 = rank.output + 2u * channels;
+        ws.attn_sc = rank.output + 3u * channels;
+        rank.reference.resize(output_bytes);
+    }
+    const uint32_t full_waves = (sb.max_own_pages + 1u) / 2u;  // two pages per peer payload
+    const uint32_t key_cap = peer_bytes / 1152u;
+    uint32_t selected_waves = 0u;
+    for (uint32_t base = 0; base < distinct; base += slab_distinct) {
+        uint32_t owner_counts[world]{};
+        for (uint32_t i = base; i < base + slab_distinct; ++i) ++owner_counts[ids[position(i) >> 8u] % world];
+        selected_waves += (*std::max_element(owner_counts, owner_counts + world) + key_cap - 1u) / key_cap;
+    }
+    auto sequence = [](const CommV5DevMem& mem) {
+        uint64_t sum = 0;
+        for (uint32_t slot = 0; slot < COMM_V5_PREFILL_SLOTS; ++slot) sum += mem.ctl->prefill_slot_seq[slot];
+        return sum;
+    };
+    auto run = [&](bool reference) {
+        std::thread workers[world];
+        for (uint32_t r = 0; r < world; ++r) workers[r] = std::thread([&, r] {
+            auto& rank = ranks[r];
+            rank.ws.sh_tmp_cap = reference ? prefix : candidate_cap;
+            const uint64_t before = sequence(rank.mem);
+            CHECK_CUDA(test_absorbed_stage2(rank.ws, rank.args, rank.physical, stride, rows, prefix, reference)
+                       == KIMI_FAST_OK ? cudaSuccess : cudaErrorUnknown);
+            CHECK_CUDA(cudaStreamSynchronize(rank.args.stream_main));
+            const uint32_t expected = reference || expected_path == MeshGather::Full ? full_waves : selected_waves;
+            const uint64_t posted = sequence(rank.mem) - before;
+            if (posted != expected || kimi_comm_v5_sim_get_error(mesh, r) != COMM_V5_OK) {
+                fprintf(stderr, "[11] rank %u expected %u gather waves, posted %llu\n",
+                        r, expected, (unsigned long long)posted);
+                std::exit(1);
+            }
+        });
+        for (auto& worker : workers) worker.join();
+    };
+    run(true);
+    std::vector<uint8_t> got(output_bytes);
+    for (auto& rank : ranks) {
+        CHECK_CUDA(cudaMemcpy(rank.reference.data(), rank.output, output_bytes, cudaMemcpyDeviceToHost));
+        std::transform(rank.reference.begin(), rank.reference.end(), got.begin(), [](uint8_t v) { return uint8_t(~v); });
+        CHECK_CUDA(cudaMemcpy(rank.output, got.data(), output_bytes, cudaMemcpyHostToDevice));
+        CHECK_CUDA(cudaMemset(rank.ws.sh_tmp_mla, 0xff, size_t(prefix) * 1152u));
+        CHECK_CUDA(cudaMemset(rank.ws.su_sc.d_pos_to_uidx, 0xff, prefix * sizeof(uint32_t)));
+    }
+    run(false);
+    size_t diff = 0;
+    for (auto& rank : ranks) {
+        CHECK_CUDA(cudaMemcpy(got.data(), rank.output, output_bytes, cudaMemcpyDeviceToHost));
+        for (size_t i = 0; i < got.size(); ++i) diff += got[i] != rank.reference[i];
+    }
+    float full_us = t11_median_us(nullptr, [&] { run(true); });
+    float adaptive_us = t11_median_us(nullptr, [&] { run(false); });
+    printf("[11] MLA SimMesh M=%u prefix=%u active=%u capacity=%u full_us=%.1f adaptive_us=%.1f mismatched_bytes=%zu\n",
+           rows, prefix, distinct, candidate_cap, full_us, adaptive_us, diff);
+    for (auto& rank : ranks) {
+        rank.ws.su_sc.free();
+        cudaFreeHost(rank.ws.h_act_cnts_pinned);
+        cudaFree(rank.ws.w_stage_attn); cudaFree(rank.ws.sh_tmp_mla); cudaFree(rank.ws.sh_tmp_dsa);
+        cudaFree(rank.output); cudaFree(rank.physical);
+        cudaStreamDestroy(rank.args.stream_main);
+    }
+    cudaFree(device_ids); cudaFree(device_lps); cudaFree(device_counts);
+    cudaFree(positions); cudaFree(q); cudaFree(gate); cudaFree(layer.kv_b_bf16);
+    kimi_comm_v5_sim_destroy(mesh);
+    return diff == 0;
+}
+
+static bool test_paged_dsa(uint32_t m, uint32_t keys, bool ties, cudaStream_t st, bool split_waves = false) {
+    using namespace kimi_v7;
+    const uint32_t pages = (keys + 255u) / 256u;
+    const uint32_t logical = pages * 6u;
+    constexpr uint32_t dim = DSA_V7_DIM, keep = DSA_V7_KEEP;
+    constexpr uint64_t stride = 2ull * 256u * dim;
+    const size_t pairs = size_t(m) * keep;
+    std::vector<uint32_t> lps(pages), gpages(logical, 0xffffffffu);
+    std::vector<__nv_bfloat16> hp(size_t(pages) * stride);
+    std::vector<__nv_bfloat16> hq(size_t(m) * DSA_V7_HEADS * dim);
+    std::vector<float> hw(size_t(m) * DSA_V7_HEADS);
+    for (size_t i = 0; i < hq.size(); ++i)
+        hq[i] = __float2bfloat16_rn(0.5f + float(i % 11u) / 32.0f);
+    for (size_t i = 0; i < hw.size(); ++i) hw[i] = i % 32u ? 0.125f : -0.5f;
+
+    if (split_waves) {
+        std::fill(hw.begin(), hw.end(), 1.0f);
+        for (size_t i = 0; i < hq.size(); ++i) {
+            uint32_t first = i < 64u * DSA_V7_HEADS * dim ? 0u : 2u;
+            hq[i] = __float2bfloat16_rn(i % dim == first || i % dim == first + 1u ? 1.0f : 0.0f);
+        }
+    }
+    auto* q = t11_device<__nv_bfloat16>(hq.size());
+    auto* w = t11_device<float>(hw.size());
+    auto* flat = t11_device<__nv_bfloat16>(size_t(keys) * dim);
+    auto* slab = t11_device<__nv_bfloat16>(hp.size());
+    auto* map = t11_device<uint32_t>(logical);
+    auto* owned = t11_device<uint32_t>(pages);
+    auto* bounds = t11_device<DsaPageBoundsV7>(pages);
+    auto* pos = t11_device<uint32_t>(pairs);
+    auto* scores = t11_device<float>(pairs);
+    auto* ref_pos = t11_device<uint32_t>(pairs);
+    auto* ref_scores = t11_device<float>(pairs);
+    DsaTcScratch sc{};
+    DsaBoundPool pool{};
+    // One extra local page exercises the uncached overflow of an imbalanced shard.
+    CHECK_CUDA(pool.reserve(logical - 6u, 1, m, 6u));
+    CHECK_CUDA(sc.alloc(m, keys, 32u) ? cudaSuccess : cudaErrorUnknown);
+    CHECK_CUDA(cudaMemcpy(q, hq.data(), hq.size() * 2u, cudaMemcpyHostToDevice));
+    CHECK_CUDA(cudaMemcpy(w, hw.data(), hw.size() * 4u, cudaMemcpyHostToDevice));
+    // Shift the first two pages closer together, leaving room for the tip inside the node table.
+    for (uint32_t p = 0; p < pages; ++p) {
+        lps[p] = p == 0u ? 0u : (p - 1u) * 6u + 1u;
+        uint32_t phys = pages - 1u - p;
+        gpages[lps[p]] = p == 0u ? (0x40000000u | phys) : phys * 6u;
+    }
+    CHECK_CUDA(cudaMemcpy(map, gpages.data(), logical * 4u, cudaMemcpyHostToDevice));
+    CHECK_CUDA(cudaMemcpy(owned, lps.data(), pages * 4u, cudaMemcpyHostToDevice));
+    std::fill_n(pool.host_nodes, pool.pages, 0ull);
+    const auto view = pool.layer(0, {map, stride, 6u, pages});
+    const uint32_t end = lps.back() * 256u + (keys - (pages - 1u) * 256u);
+    if (split_waves) {
+        DsaBoundPool small{};
+        CHECK_CUDA(small.reserve(pages - 1u, 1u, 64u, 6u));
+        sc.paged = small.layer(0, view.keys);
+        auto accepts = [&](uint32_t rows, uint32_t n) {
+            return launch_dsa_tc_pruned_topk_v7(q, w, slab, bounds, end - m, rows, n, keep,
+                                                1u, pos, scores, sc, nullptr, st, owned);
+        };
+        if (launch_dsa_sub_bounds(slab, owned, keys, sc.paged, st) ||
+            accepts(64u, keys) || accepts(128u, keys - 256u)) {
+            fprintf(stderr, "[11] accepted an undersized bounds workspace\n");
+            std::exit(1);
+        }
+        sc.paged = {};
+    }
+    auto run = [&](bool paged) {
+        sc.paged = paged ? view : DsaBoundLayer{};
+        if (!paged) {
+            uint32_t blocks = std::min(256u, (keys + 15u) / 16u);
+            kimi_prefill_v7::pf2_pack_local_dsa_shard_kernel<<<blocks, 256, 0, st>>>(
+                slab, stride, pages, 6u, map, owned, keys, flat);
+            CHECK_CUDA(cudaGetLastError());
+        }
+        bool prune = keys > 8192u;
+        bool ok = true;
+        if (prune) ok = paged ? launch_dsa_sub_bounds(slab, owned, keys, view, st)
+                              : launch_dsa_build_page_bounds_v7(flat, keys, bounds, st);
+        if (ok) ok = launch_dsa_tc_pruned_topk_v7(q, w, paged ? slab : flat, bounds, end - m,
+                    m, keys, keep, prune, paged ? pos : ref_pos, paged ? scores : ref_scores, sc, nullptr, st, owned);
+        CHECK_CUDA(ok ? cudaSuccess : cudaErrorUnknown);
+    };
+    std::vector<uint32_t> reference(2u * pairs), got(reference.size());
+    auto read = [&](std::vector<uint32_t>& v, uint32_t* p, float* s) {
+        CHECK_CUDA(cudaMemcpyAsync(v.data(), p, pairs * 4u, cudaMemcpyDeviceToHost, st));
+        CHECK_CUDA(cudaMemcpyAsync(v.data() + pairs, s, pairs * 4u, cudaMemcpyDeviceToHost, st));
+        CHECK_CUDA(cudaStreamSynchronize(st));
+    };
+    size_t diff = 0;
+    for (uint32_t pass = 0; pass < 3; ++pass) {
+        for (uint32_t p = 0; p < pages; ++p) {
+            uint32_t phys = pages - 1u - p;
+            const bool mutable_page = p + 2u >= pages;
+            const bool replaced = pass && (p == 1u || mutable_page);
+            pool.host_nodes[lps[p]] = mutable_page ? 0ull : (1ull + p + (replaced ? pages : 0u));
+            for (uint32_t t = p * 256u; t < std::min(keys, (p + 1u) * 256u); ++t) {
+                for (uint32_t d = 0; d < dim; ++d) {
+                    float x = replaced ? 8.0f : ties ? 0.0f :
+                        float(int((t / 64u) % 17u) - 8) * 0.125f + float((d + t) % 19u) / 512.0f;
+                    if (split_waves) {
+                        // Alternating coordinates give the first 16 pages loose bounds but low scores.
+                        // Both blocks must replace their seed winners; only the second keeps all pages.
+                        x = 0.0f;
+                        if (d < 4u) {
+                            if (p < 16u) x = (d + t) % 2u ? 4.0f : 0.0f;
+                            else if (d < 2u) x = p < 24u ? 3.0f : 0.0f;
+                            else x = 2.25f + float(p) / 128.0f;
+                        }
+                    }
+                    auto v = __float2bfloat16_rn(x);
+                    hp[size_t(phys) * stride + size_t(t % 256u) * dim + d] = v;
+                }
+            }
+        }
+        CHECK_CUDA(cudaMemcpy(pool.nodes, pool.host_nodes, pool.pages * 8u, cudaMemcpyHostToDevice));
+        CHECK_CUDA(cudaMemcpy(slab, hp.data(), hp.size() * 2u, cudaMemcpyHostToDevice));
+        run(false);
+        read(reference, ref_pos, ref_scores);
+        if (split_waves) {
+            // The seeded pages score 4 per head. Check the packed oracle needed a merge in both blocks.
+            for (uint32_t row : {0u, 64u}) {
+                float best;
+                std::memcpy(&best, &reference[pairs + size_t(row) * keep], sizeof(best));
+                if (!(best > 4.0f * DSA_V7_HEADS)) {
+                    fprintf(stderr, "[11] packed wave did not replace seed winners in row %u\n", row);
+                    ++diff;
+                }
+            }
+        }
+        std::transform(reference.begin(), reference.end(), got.begin(), [](uint32_t x) { return ~x; });
+        CHECK_CUDA(cudaMemcpy(pos, got.data(), pairs * 4u, cudaMemcpyHostToDevice));
+        CHECK_CUDA(cudaMemcpy(scores, got.data() + pairs, pairs * 4u, cudaMemcpyHostToDevice));
+        run(true);
+        read(got, pos, scores);
+        if (split_waves) {
+            uint32_t counts[2]{};
+            CHECK_CUDA(cudaMemcpy(counts, sc.d_surv_cnt, sizeof(counts), cudaMemcpyDeviceToHost));
+            const uint32_t wave = (sc.wave_cap_keys - keep) / 256u;
+            if (!(counts[0] > 0u && counts[0] <= wave && counts[1] > wave)) {
+                fprintf(stderr, "[11] unexpected survivor counts %u %u (wave %u)\n", counts[0], counts[1], wave);
+                ++diff;
+            }
+        }
+        for (size_t i = 0; i < got.size(); ++i) diff += reference[i] != got[i];
+    }
+    float legacy = t11_median_us(st, [&]() { run(false); });
+    float warm = t11_median_us(st, [&]() { run(true); });
+    printf("[11] M=%u local_keys=%u legacy_us=%.1f paged_warm_us=%.1f mismatched_words=%zu\n",
+           m, keys, legacy, warm, diff);
+    cudaFree(q); cudaFree(w); cudaFree(flat); cudaFree(slab); cudaFree(map); cudaFree(owned);
+    cudaFree(pos); cudaFree(scores); cudaFree(ref_pos); cudaFree(ref_scores); cudaFree(bounds); sc.free();
+    return !diff;
+}
+
+static bool test11() {
+    bool ok = test_paged_dsa(17u, 2731u, false, nullptr);
+    ok &= test_paged_dsa(1u, 10923u, true, nullptr);
+    ok &= test_paged_dsa(64u, 21845u, false, nullptr);
+    ok &= test_paged_dsa(257u, 43691u, false, nullptr);
+    ok &= test_paged_dsa(1024u, 174763u, false, nullptr);
+    ok &= test_paged_dsa(128u, 24576u, false, nullptr, true);
+    ok &= test_mla_mesh_shape(8192u, 16384u, MeshGather::TileUnion);
+    ok &= test_mla_mesh_shape(8193u, 16384u, MeshGather::Full);
+    ok &= test_mla_mesh_shape(4096u, 4096u, MeshGather::TileUnion);
+    ok &= test_mla_mesh_shape(8192u, 4096u, MeshGather::SlabUnions);
+    return ok;
+}
+#endif
+
 }  // namespace
 
 int main(int argc, char** argv) {
+#if KIMI_DSA_PERSIST_BOUNDS
+    if ((argc == 2 && std::string(argv[1]) == "11") || (argc == 3 && std::string(argv[2]) == "11"))
+        return test11() ? 0 : 1;
+    const bool only_checkpoint = argc > 2 && std::string(argv[2]) == "10";
+    if (!only_checkpoint && !test11()) return 1;
+#endif
     std::string model_dir = "/path/to/models/Kimi-K3.1-Pro-exlr8-k1p5";
     if (argc > 1) model_dir = argv[1];
 

@@ -14,6 +14,9 @@ LDFLAGS   := -L$(CUDA_LIB) -lcuda -libverbs -lpthread -lgomp
 
 # Extra compiler flags for every libkimi_fast object and test binary, e.g. the --turbo weight profile A/B:
 #   make EXTRA_CXXFLAGS=-DKIMI_TURBO_PROFILE=1     (0 = W4, 1 = W6, 2 = HYBRID W4 qkvg + W6 rest; default 2)
+#   make EXTRA_CXXFLAGS=-DKIMI_DSA_PERSIST_BOUNDS=1 (sharded prefill: paged TC scoring and cached 64-key bounds;
+#        default 0. The boot readiness vote enables adaptive selected-key gathers on supporting meshes.
+#        Add -DKIMI_DSA_PERSIST_BOUNDS_CHECK=1 to compare score/position pairs and adaptive MLA output bytes.)
 #   make EXTRA_CXXFLAGS=-DKIMI_GRAPH_CACHE_LEGACY=1 (decode graph cache: 1 = old shared 3/4-entry LRU; default 0)
 #   make EXTRA_CXXFLAGS=-DKIMI_UU_OVERLAP_PROBE=1   (measurement: rank-0 "[i1ovl]" union-overlap log; default 0)
 #   make EXTRA_CXXFLAGS=-DKIMI_REMOTE_KV_CACHE=0    (C=1 sharded pass without the remote-KV cache. Default 1: each rank
@@ -43,14 +46,19 @@ LDFLAGS   := -L$(CUDA_LIB) -lcuda -libverbs -lpthread -lgomp
 #        only once the tail follows the source for 16 tokens; spec_boost_v7/copy_index.hpp; decision policy 6 vs 7)
 # A change of EXTRA_CXXFLAGS rebuilds the objects (build/extra_cxxflags.stamp).
 EXTRA_CXXFLAGS ?=
-NVCCFLAGS += $(EXTRA_CXXFLAGS)
-CXXFLAGS  += $(EXTRA_CXXFLAGS)
 FLAGS_STAMP := build/extra_cxxflags.stamp
 
 KIMI_PREFILL_V7 ?= 1
+ENGINE_FEATURE_FLAGS := $(EXTRA_CXXFLAGS)
 ifneq ($(KIMI_PREFILL_V7),0)
-NVCCFLAGS += -DKIMI_HAS_PREFILL_V7 -Iprefill_v7
-CXXFLAGS  += -DKIMI_HAS_PREFILL_V7 -Iprefill_v7
+ENGINE_FEATURE_FLAGS += -DKIMI_HAS_PREFILL_V7 -Iprefill_v7
+endif
+ifneq ($(filter -DKIMI_DSA_PERSIST_BOUNDS=1 -DKIMI_DSA_PERSIST_BOUNDS,$(EXTRA_CXXFLAGS)),)
+override NVCCFLAGS += $(ENGINE_FEATURE_FLAGS)
+override CXXFLAGS  += $(ENGINE_FEATURE_FLAGS)
+else
+NVCCFLAGS += $(ENGINE_FEATURE_FLAGS)
+CXXFLAGS  += $(ENGINE_FEATURE_FLAGS)
 endif
 
 CU_SRCS := \
@@ -125,6 +133,7 @@ FORCE:
 src/engine_api.o src/engine_batch.o src/engine_decode.o src/engine_prefill.o: spec_boost_v7/copy_index.hpp spec_boost_v7/seq_irls.hpp \
 	spec_boost_v7/c1_draft_prime.hpp spec_boost_v7/session_history.hpp spec_boost_v7/seq_sam.hpp src/engine_state.h \
 	src/startup_digest.h src/remote_kv_cache.h
+src/kimi_prefill_v7_bridge.o: sched_v7/prefill_plan.h
 src/engine_api.o: spec_boost_v7/spec_horizon.hpp dspark_tree/dspark_passes.h
 src/engine_batch.o: src/uu_overlap_probe.h
 
@@ -148,14 +157,14 @@ $(COMM_LIB): sched_v7/sched_page.h comm_v5/kimi_comm_v5.h comm_v5/comm_ptx_v5.cu
 $(PACK_LIB): pack_v6/kimi_pack_v6.h pack_v6/kimi_packer_v6.cpp pack_v6/kimi_fast_load_v6.cpp pack_v6/kimi_pack_compact.cpp include/kimi_moe_compact_scales.h
 	$(MAKE) -C pack_v6 CUDA_HOME="$(CUDA_HOME)" NVCC="$(NVCC)" CUDA_INC="$(CUDA_INC)" CUDA_LIB="$(CUDA_LIB)" libkimi_pack_v6.a
 
-$(SCHED_LIB): include/kimi_ptx.cuh include/kimi_fast.h include/kimi_kda_tree.cuh include/kimi_kda_tree_dfs.cuh include/kimi_kernels.cuh sched_v7/sched_page.h sched_v7/sched_v7.h sched_v7/sched_internal.h sched_v7/seq_pool.cpp sched_v7/prefix_cache.cpp sched_v7/batch_sched.cpp sched_v7/batched_kda_swap.cu
+$(SCHED_LIB): FORCE include/kimi_ptx.cuh include/kimi_fast.h include/kimi_kda_tree.cuh include/kimi_kda_tree_dfs.cuh include/kimi_kernels.cuh sched_v7/sched_page.h sched_v7/sched_v7.h sched_v7/sched_internal.h sched_v7/seq_pool.cpp sched_v7/prefix_cache.cpp sched_v7/batch_sched.cpp sched_v7/batched_kda_swap.cu
 	$(MAKE) -C sched_v7 CUDA_HOME="$(CUDA_HOME)" NVCC="$(NVCC)" CUDA_INC="$(CUDA_INC)" CUDA_LIB="$(CUDA_LIB)" libkimi_sched_v7.a
 
 $(NVME_CACHE_LIB): nvme_cache_v8/kimi_nvme_cache.h nvme_cache_v8/nvme_cache.cpp
 	$(MAKE) -C nvme_cache_v8 libkimi_nvme_cache_v8.a
 
 ifneq ($(KIMI_PREFILL_V7),0)
-$(PREFILL_V7_LIB): $(wildcard prefill_v7/*.cu prefill_v7/*.h prefill_v7/*.cuh) include/kimi_fast.h include/kimi_ptx.cuh include/kimi_turbo.cuh include/kimi_z2b_hooks.cuh include/kimi_moe_layout.cuh include/kimi_moe_compact_scales.h
+$(PREFILL_V7_LIB): FORCE $(wildcard prefill_v7/*.cu prefill_v7/*.h prefill_v7/*.cuh) include/kimi_fast.h include/kimi_ptx.cuh include/kimi_turbo.cuh include/kimi_z2b_hooks.cuh include/kimi_moe_layout.cuh include/kimi_moe_compact_scales.h
 	$(MAKE) -C prefill_v7 CUDA_HOME="$(CUDA_HOME)" NVCC="$(NVCC)" build/libkimi_prefill_v7.a
 endif
 

@@ -878,6 +878,25 @@ struct EngineInit {
         return KIMI_FAST_OK;
     }
 
+#if defined(KIMI_HAS_PREFILL_V7) && KIMI_DSA_PERSIST_BOUNDS
+    bool bounds_fit{};
+
+    void plan_optional_bounds(uint32_t world) {
+        if (!eng->use_prefill_v7 || !eng->sharded_kv || !eng->has_ctrl) return;
+        const size_t bytes = kimi_v7::DsaBoundPool::reservation_bytes(bound_page_capacity(),
+            KIMI_NUM_MLA_LAYERS, 1024u, world, eng->pf_v7_chunk_m);
+        bounds_fit = ram_plan_ok && bytes <= ram_plan_ceiling - ram_plan_total;
+        if (bounds_fit) {
+            ram_plan_total += bytes;
+            ram_plan_lazy += bytes;
+        }
+    }
+
+    uint32_t bound_page_capacity() const {
+        return (std::min(1048576u, std::max(81920u, eng->max_context_tokens)) + 255u) / 256u;
+    }
+#endif
+
     KimiFastStatus init_scheduler() {
         // 3b. Initialize Grace L3 SAM, sched_v7 Continuous Batching Pool, & prefill_v7 BEFORE StartupDigest
         //     so all 6 ranks agree on ACTUAL readiness before entering any collective!
@@ -1048,6 +1067,9 @@ struct EngineInit {
                     sc.max_seq_pages   = eng->max_seq_pages;
                 }
             }
+#if defined(KIMI_HAS_PREFILL_V7) && KIMI_DSA_PERSIST_BOUNDS
+            plan_optional_bounds(sc.world_size);
+#endif
             if (sched_v7_init(&sc, &eng->sched) != SCHED_OK) {
                 std::fprintf(stderr, "[kimi_fast r%u] sched_v7_init failed (pages=%u, kda_slots=%u, world=%u); batch ABI disabled\n",
                              cfg->rank, sc.kv_phys_pages, sc.kda_slab_slots, sc.world_size);
@@ -1588,11 +1610,37 @@ struct EngineInit {
         }
         uint8_t ready = (host_ok && (!reserve_arena || (eng->ensure_batch_arena_ready(false) &&
                                                         reserve_batch_draft()))) ? 1u : 0u;
+#if defined(KIMI_HAS_PREFILL_V7) && KIMI_DSA_PERSIST_BOUNDS
+        if (ready && bounds_fit && reserve_arena) {
+            const cudaError_t rc = eng->pf_bounds.emplace().reserve(bound_page_capacity(), KIMI_NUM_MLA_LAYERS,
+                                                                   1024u, eng->cfg.world_size, eng->pf_v7_chunk_m);
+            if (rc == cudaSuccess) {
+                ready = KIMI_DSA_PERSIST_BOUNDS_CHECK ? 7u : 3u;
+            } else {
+                // Memory for bounds is optional. Preserve the mandatory arena vote on OOM.
+                const cudaError_t pending = cudaGetLastError();
+                ready = rc == cudaErrorMemoryAllocation && (pending == cudaSuccess || pending == rc) ? 1u : 0u;
+                eng->pf_bounds.reset();
+            }
+        }
+#endif
         uint8_t all_ready = ready;
         if (eng->has_ctrl && !kimi_comm_v5_ctrl_allreduce_and_bytes(eng->comm, &ready, &all_ready, 1u)) {
             delete eng;
             return KIMI_FAST_ERR_RDMA;
         }
+#if defined(KIMI_HAS_PREFILL_V7) && KIMI_DSA_PERSIST_BOUNDS
+        if (all_ready & 2u) {
+            eng->pf_bounds->selected_gather = true;
+            eng->pf_bounds->check_enabled = (all_ready & 4u) != 0u;
+        } else {
+            eng->pf_bounds.reset();
+        }
+#if KIMI_DSA_PERSIST_BOUNDS_CHECK
+        if (!(all_ready & 4u) && eng->use_prefill_v7 && eng->sharded_kv)
+            std::fprintf(stderr, "[dsa-bounds-check r%u] verification disabled by startup vote\n", cfg->rank);
+#endif
+#endif
         if (!all_ready) {
             std::fprintf(stderr, "[kimi_fast r%u] batch arena reservation failed\n", cfg->rank);
             delete eng;
@@ -5151,6 +5199,9 @@ int32_t exec_batch_step_local(
 // ownership state the others do not share.
 int32_t exec_batch_release_local(kimi::KimiEngine* eng, uint32_t seq_id) {
     if (!eng || !eng->sched) return KIMI_BATCH_ERR_STATE;
+#if defined(KIMI_HAS_PREFILL_V7) && KIMI_DSA_PERSIST_BOUNDS && KIMI_DSA_PERSIST_BOUNDS_CHECK
+    if (!eng->report_dsa_bounds(true)) return KIMI_BATCH_ERR_CUDA;
+#endif
 #if KIMI_REMOTE_KV_CACHE
     eng->rkv_ticket.release(seq_id);  // its pages and its id may come back with other rows
 #endif

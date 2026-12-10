@@ -39,6 +39,7 @@
 #include <exception>
 #include <iterator>
 #include <new>
+#include <optional>
 #include <string>
 #include <type_traits>
 #include <vector>
@@ -1316,6 +1317,12 @@ struct KimiEngine {
     // Lazy chunked-prefill workspaces (allocated on first prompt > 8 tokens!)
     PrefillWorkspace pf_ws;
 #ifdef KIMI_HAS_PREFILL_V7
+#if KIMI_DSA_PERSIST_BOUNDS
+    std::optional<kimi_v7::DsaBoundPool> pf_bounds;
+#if KIMI_DSA_PERSIST_BOUNDS_CHECK
+    bool report_dsa_bounds(bool release);
+#endif
+#endif
     kimi_prefill_v7::PrefillV7Workspace pf_v7_ws;
     kimi_prefill_v7::PrefillReplicaSet  pf_replicas;  // prefill-only replicated shared K2 / router shards
 #endif

@@ -25,7 +25,8 @@ lib: libkimi_sched_v7.a
 libkimi_sched_v7.a: $(OBJS)
 	$(AR) rcs $@ $(OBJS)
 
-seq_pool.o: seq_pool.cpp sched_internal.h sched_v7.h sched_page.h
+seq_pool.o: override CXXFLAGS += $(DSA_FLAGS)
+seq_pool.o: seq_pool.cpp dsa_flags.stamp sched_internal.h sched_v7.h sched_page.h
 	$(CXX) $(CXXFLAGS) -c $< -o $@
 
 prefix_cache.o: prefix_cache.cpp sched_internal.h sched_v7.h sched_page.h
@@ -56,8 +57,8 @@ HOST_CXXFLAGS := -O2 -std=c++17 -I. -Wall -Wextra -Werror
 test_prefill_pick_host: test_prefill_pick_host.cpp prefill_pick.h
 	$(HOST_CXX) $(HOST_CXXFLAGS) $< -o $@
 
-test_prefill_plan_host: test_prefill_plan_host.cpp prefill_plan.h
-	$(HOST_CXX) $(HOST_CXXFLAGS) $< -o $@
+test_prefill_plan_host: test_prefill_plan_host.cpp prefill_plan.h dsa_flags.stamp
+	$(HOST_CXX) $(HOST_CXXFLAGS) $(DSA_FLAGS) $< -o $@
 
 # Scheduler test of the one-pass prefill plan on the metadata-only scheduler: needs the CUDA toolkit (headers,
 # cudart) but no GPU.
@@ -66,13 +67,19 @@ test_onepass_sched_host: test_onepass_sched_host.cpp prefill_plan.h libkimi_sche
 
 # Scheduler test of replicated head pages (eviction of cached replicated leaves at admission) on the metadata-only
 # scheduler: needs the CUDA toolkit (headers, cudart) but no GPU.
-test_repl_head_sched_host: test_repl_head_sched_host.cpp libkimi_sched_v7.a
-	$(CXX) $(CXXFLAGS) $< libkimi_sched_v7.a $(LDFLAGS) -o $@
+test_repl_head_sched_host: test_repl_head_sched_host.cpp libkimi_sched_v7.a dsa_flags.stamp
+	$(CXX) $(CXXFLAGS) $(DSA_FLAGS) $< libkimi_sched_v7.a $(LDFLAGS) -o $@
 
 test_host: test_prefill_pick_host test_prefill_plan_host
 	./test_prefill_pick_host
 	./test_prefill_plan_host
 
+DSA_FLAGS := $(filter -DKIMI_DSA_PERSIST_BOUNDS%,$(EXTRA_CXXFLAGS))
+.PHONY: FORCE
+FORCE:
+dsa_flags.stamp: FORCE
+	@printf '%s\n' '$(DSA_FLAGS)' | cmp -s - $@ || printf '%s\n' '$(DSA_FLAGS)' > $@
+
 clean:
-	rm -f $(OBJS) libkimi_sched_v7.a test_sched_v7 test_prefill_pick_host test_prefill_plan_host test_onepass_sched_host \
+	rm -f dsa_flags.stamp $(OBJS) libkimi_sched_v7.a test_sched_v7 test_prefill_pick_host test_prefill_plan_host test_onepass_sched_host \
 	      test_repl_head_sched_host

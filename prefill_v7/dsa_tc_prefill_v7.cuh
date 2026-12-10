@@ -16,6 +16,14 @@
 #include <cuda_runtime.h>
 #include <cstdint>
 
+// Cache immutable prefix-node certificates for sharded TC prefill.
+#ifndef KIMI_DSA_PERSIST_BOUNDS
+#define KIMI_DSA_PERSIST_BOUNDS 0
+#endif
+#ifndef KIMI_DSA_PERSIST_BOUNDS_CHECK
+#define KIMI_DSA_PERSIST_BOUNDS_CHECK 0
+#endif
+
 namespace kimi_v7 {
 
 static constexpr uint32_t DSA_V7_BQ          = 64u;
@@ -37,6 +45,55 @@ struct alignas(16) DsaPageBoundsV7 {
     uint32_t valid_count;
     uint32_t pad;
 };
+
+#if KIMI_DSA_PERSIST_BOUNDS
+struct DsaPagedKeys {
+    const uint32_t* gpages{};
+    uint64_t stride{};  // BF16 elements per physical page
+    uint32_t world{}, local_pages{};
+};
+
+struct DsaBoundLayer {
+    DsaPageBoundsV7* cache{};
+    DsaPageBoundsV7* overflow{};
+    uint64_t* tags{};             // one immutable node ID per 64-key certificate
+    const uint64_t* nodes{};      // indexed by logical page
+    float* sub_ub{};
+    uint32_t cache_pages{}, page_capacity{}, qblock_capacity{};
+    DsaPagedKeys keys{};
+};
+
+struct DsaBoundPool {
+    uint32_t pages{}, cache_pages{}, layers{}, rows{};
+    bool selected_gather{}, check_enabled{};
+    DsaPageBoundsV7 *cache{}, *overflow{};
+    uint64_t *tags{}, *nodes{}, *host_nodes{};
+    float* sub_ub{};
+    cudaEvent_t ids_uploaded{}, union_begin{}, union_end{};
+#if KIMI_DSA_PERSIST_BOUNDS_CHECK
+    uint32_t* ref_pos{};
+    float* ref_scores{};
+    unsigned long long* mismatches{};
+    uint64_t steps{};
+#endif
+    static size_t reservation_bytes(uint32_t page_count, uint32_t layer_count, uint32_t slab_rows,
+                                    uint32_t world, uint32_t chunk_rows);
+    cudaError_t reserve(uint32_t page_count, uint32_t layer_count, uint32_t slab_rows, uint32_t world,
+                        uint32_t chunk_rows = 0u);
+    bool alloc(uint32_t page_count, uint32_t layer_count, uint32_t slab_rows, uint32_t world,
+               uint32_t chunk_rows = 0u) {
+        return reserve(page_count, layer_count, slab_rows, world, chunk_rows) == cudaSuccess;
+    }
+    DsaBoundLayer layer(uint32_t i, DsaPagedKeys keys) const;
+    DsaBoundPool() = default;
+    DsaBoundPool(const DsaBoundPool&) = delete;
+    DsaBoundPool& operator=(const DsaBoundPool&) = delete;
+    ~DsaBoundPool();
+};
+
+bool launch_dsa_sub_bounds(const __nv_bfloat16* keys, const uint32_t* lps, uint32_t n,
+                           DsaBoundLayer layer, cudaStream_t stream);
+#endif
 
 // Query-block (64 queries) envelope per head (32 heads)
 struct alignas(16) DsaQBlockEnv {
@@ -73,6 +130,12 @@ struct DsaTcScratch {
     uint32_t*      d_wave_pos    = nullptr; // [max_qblocks * 64, wave_keys]
     uint32_t       wave_cap_keys = 0u;
 
+#if KIMI_DSA_PERSIST_BOUNDS
+    // Inline readback space covers the 1M context / 1024-row serving slab.
+    uint32_t inline_counts[4096u + 2u * 16u];
+    uint32_t* host_counts{};  // larger standalone scratch shapes
+    DsaBoundLayer paged{};
+#endif
     bool alloc(uint32_t max_m, uint32_t max_kv_len, uint32_t wave_pages = 256u);
     void free();
 };
