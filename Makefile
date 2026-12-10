@@ -27,6 +27,8 @@ LDFLAGS   := -L$(CUDA_LIB) -lcuda -libverbs -lpthread -lgomp
 #   make EXTRA_CXXFLAGS="-DKIMI_HORIZON_STEP_MS=84.6 -DKIMI_HORIZON_ROW_MS=5.39" (C=1 horizon cost model, also
 #        KIMI_HORIZON_TURBO_STEP_MS / _ROW_MS; STEP_MS = step at 6 rows; spec_boost_v7/spec_horizon.hpp)
 #   make EXTRA_CXXFLAGS=-DKIMI_C1_FUSION_LEGACY=0   (C1 sharded pass: 0 = fused c_attn residual / routed c_ms; default 1 = unfused)
+#   make EXTRA_CXXFLAGS=-DKIMI_DSPARK_SHORTLIST_MERGE=1 (merge sorted rank lists after the DSpark allgather, default 0)
+#        Add -DKIMI_DSPARK_SHORTLIST_MERGE_CHECK=1 to check all ranks on step 1, every 64 steps and at release. Rank 0 reports counts; a mismatch faults the mesh.
 #   make EXTRA_CXXFLAGS=-DKIMI_SPEC_PASSES=2        (C=1 draft passes, default 1; pass-2 root band: dspark_passes.h)
 #   make EXTRA_CXXFLAGS=-DKIMI_SPEC_STEP_LOG=20000  (rank-0 trace of the first N decode steps: P2STEP/P2TREE for C=1,
 #        P2BSTEP/P2BTREE for batched steps; default 0)
@@ -125,6 +127,8 @@ FORCE:
 src/engine_api.o src/engine_batch.o src/engine_decode.o src/engine_prefill.o: spec_boost_v7/copy_index.hpp spec_boost_v7/seq_irls.hpp \
 	spec_boost_v7/c1_draft_prime.hpp spec_boost_v7/session_history.hpp spec_boost_v7/seq_sam.hpp src/engine_state.h \
 	src/startup_digest.h src/remote_kv_cache.h
+$(CU_SRCS:.cu=.o): include/kimi_dspark_shortlist.h
+src/kimi_comm_v5_ext.o: src/dspark_shortlist.cuh
 src/engine_api.o: spec_boost_v7/spec_horizon.hpp dspark_tree/dspark_passes.h
 src/engine_batch.o: src/uu_overlap_probe.h
 

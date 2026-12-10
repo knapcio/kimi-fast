@@ -910,6 +910,11 @@ struct KimiEngine {
 
     // Device & pinned StepState + sampling & dynamic depth staging
     KimiStepState  last_host_state{};
+#if KIMI_DSPARK_SHORTLIST_MERGE_CHECK
+    shortlist::CheckCounters* d_shortlist_check = nullptr;
+    unsigned long long shortlist_check_steps = 0;
+    KimiFastStatus shortlist_check_report(bool release);
+#endif
     KimiStepState* d_state = nullptr;
     KimiStepState* h_pinned_state = nullptr;
     // Opt-in --turbo Foveated-EDV MoE (null / 0 without --turbo or with KIMI_TURBO_EDV_MAX_U=0): device [16]

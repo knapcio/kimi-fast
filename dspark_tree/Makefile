@@ -72,8 +72,10 @@ test_dspark_tree: target_head_test.o test_dspark_tree.cu $(OBJS) $(SPEC_BOOST_LI
 	$(NVCC) $(NVCCFLAGS) -Xcompiler -fopenmp test_dspark_tree.cu target_head_test.o $(OBJS) $(SPEC_BOOST_LIB) $(LDFLAGS) -o $@
 
 # Weight-free GPU check of the coupled Gumbel-Max shortlist kernel (C=1 and batched launchers).
-test_coupled_gumbel_gpu: test_coupled_gumbel_gpu.cu dspark_kernels.o dspark_verify_host.o dspark_kernels.cuh kimi_dspark_tree.h
-	$(NVCC) $(NVCCFLAGS) test_coupled_gumbel_gpu.cu dspark_kernels.o dspark_verify_host.o $(LDFLAGS) -o $@
+test_coupled_gumbel_gpu: test_coupled_gumbel_gpu.cu dspark_kernels.o dspark_verify_host.o dspark_kernels.cuh kimi_dspark_tree.h \
+                         ../include/kimi_dspark_shortlist.h ../src/dspark_shortlist.cuh ../comm_v5/comm_ptx_v5.cuh ../comm_v5/kimi_comm_v5.h \
+                         test_shortlist_merge.cuh test_shortlist_cases.h $(FLAGS_STAMP)
+	$(NVCC) $(NVCCFLAGS) $(EXTRA_CXXFLAGS) test_coupled_gumbel_gpu.cu dspark_kernels.o dspark_verify_host.o $(LDFLAGS) -o $@
 
 # The build configuration the library reports (dspark_tree_build_config, dspark_acceptance_estimator_build_prior)
 # equals the macros of the same flags. Links the CUDA objects but runs without a GPU.
@@ -91,9 +93,13 @@ test: test_dspark_tree test_coupled_gumbel_gpu test_irls_host
 	./test_irls_host
 	./test_dspark_tree
 
-test_host: test_irls_host
+test_shortlist_host: test_shortlist_host.cpp test_shortlist_cases.h ../include/kimi_dspark_shortlist.h
+	$(CXX) $(HOST_CXXFLAGS) -DKIMI_DSPARK_SHORTLIST_MERGE=1 $< -o $@
+
+test_host: test_irls_host test_shortlist_host
 	./test_irls_host
+	./test_shortlist_host
 
 clean:
 	rm -f target_head_test.o $(OBJS) libdspark_tree.a test_dspark_tree test_coupled_gumbel_gpu test_irls_host \
-	      test_build_config $(FLAGS_STAMP)
+	      test_build_config test_shortlist_host $(FLAGS_STAMP)

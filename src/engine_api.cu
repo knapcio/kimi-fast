@@ -35,12 +35,49 @@ void     uu_overlap_probe_release(uint32_t rank, uint32_t sid);
 void     uu_overlap_probe_shutdown(uint32_t rank);
 #endif
 
+// A rank that fails after command broadcast must wake peers waiting for the next command.
+static int32_t stop_control_mesh(KimiEngine* eng, int32_t local_rc) {
+    if (eng && eng->has_ctrl && eng->comm) {
+        kimi_comm_v5_inject_error(eng->comm, COMM_V5_ERR_STOPPED);
+        kimi_comm_v5_close_ctrl(eng->comm);
+        return KIMI_BATCH_ERR_RDMA;
+    }
+    return local_rc;
+}
+
+#if KIMI_DSPARK_SHORTLIST_MERGE_CHECK
+KimiFastStatus KimiEngine::shortlist_check_report(bool release) {
+    if (!release) {
+        ++shortlist_check_steps;
+        if (shortlist_check_steps != 1 && shortlist_check_steps % 64 != 0) return KIMI_FAST_OK;
+    }
+    shortlist::CheckCounters h{};
+    if (cudaStreamSynchronize(stream_main) != cudaSuccess ||
+        cudaMemcpy(&h, d_shortlist_check, sizeof(h), cudaMemcpyDeviceToHost) != cudaSuccess) {
+        std::fprintf(stderr, "[shortlist-check] rank=%u counters unavailable\n", cfg.rank);
+        return KimiFastStatus(stop_control_mesh(this, KIMI_FAST_ERR_CUDA));
+    }
+    if (cfg.rank == 0u || h.mismatches != 0) {
+        std::fprintf(stderr, "[shortlist-check] %s rank=%u steps=%llu rows=%llu mismatches=%llu\n",
+                     release ? "release" : "step", cfg.rank, shortlist_check_steps, h.rows, h.mismatches);
+    }
+    if (h.mismatches != 0) return KimiFastStatus(stop_control_mesh(this, KIMI_FAST_ERR_CUDA));
+    return KIMI_FAST_OK;
+}
+#endif
+
 KimiEngine::~KimiEngine() {
     if (comm) kimi_comm_v5_inject_error(comm, COMM_V5_ERR_STOPPED);
     if (stream_main) cudaStreamSynchronize(stream_main);
     if (stream_side) cudaStreamSynchronize(stream_side);
 #if KIMI_UU_OVERLAP_PROBE
     uu_overlap_probe_shutdown(cfg.rank);
+#endif
+#if KIMI_DSPARK_SHORTLIST_MERGE_CHECK
+    if (d_shortlist_check) {
+        if (shortlist_check_steps) shortlist_check_report(true);
+        cudaFree(d_shortlist_check);
+    }
 #endif
     if (sam_ctx) { sam_grace_free(sam_ctx); sam_ctx = nullptr; }
     if (c1_graph_stats.captures + c1_graph_stats.replays + batch_graph_stats.captures + batch_graph_stats.replays > 0u) {
@@ -141,7 +178,11 @@ int KimiEngine::dspark_shortlist_merge_cb(void* user, uint32_t* short_ids, float
                                      float* short_lse, uint32_t rows, cudaStream_t st) {
     auto* eng = static_cast<KimiEngine*>(user);
     if (!eng || !eng->rdma_enabled) return 0;
-    launch_comm_v5_shortlist_merge(eng->comm_mem, short_ids, short_vals, short_lse, rows, COMM_V5_SLOT_AUX, st);
+    launch_comm_v5_shortlist_merge(eng->comm_mem, short_ids, short_vals, short_lse, rows, COMM_V5_SLOT_AUX,
+#if KIMI_DSPARK_SHORTLIST_MERGE_CHECK
+                                   eng->d_shortlist_check,
+#endif
+                                   st);
     return 0;
 }
 
@@ -475,6 +516,14 @@ struct EngineInit {
             delete eng;
             return KIMI_FAST_ERR_CUDA;
         }
+#if KIMI_DSPARK_SHORTLIST_MERGE_CHECK
+        if (cudaMalloc(&eng->d_shortlist_check, sizeof(kimi::shortlist::CheckCounters)) != cudaSuccess ||
+            cudaMemsetAsync(eng->d_shortlist_check, 0, sizeof(kimi::shortlist::CheckCounters), eng->stream_main) != cudaSuccess ||
+            cudaStreamSynchronize(eng->stream_main) != cudaSuccess) {
+            delete eng;
+            return KIMI_FAST_ERR_CUDA;
+        }
+#endif
         if (cudaMalloc(&eng->d_state, sizeof(KimiStepState)) != cudaSuccess ||
             cudaHostAlloc(&eng->h_pinned_state, sizeof(KimiStepState), cudaHostAllocDefault) != cudaSuccess ||
             cudaMalloc(&eng->d_out_tokens, KIMI_MAX_DECODE_M * sizeof(uint32_t)) != cudaSuccess ||
@@ -2392,9 +2441,15 @@ static KimiFastStatus run_ares_checked(Pass&& pass) {
 
 // A failed verify (including a latched AttnRes launch error) must not leave a commit pending:
 // drop the pending tree commit, staged rows and in-place marker so a later commit fails closed.
-template <class Pass>
+template <bool SingleStep = false, class Pass>
 static KimiFastStatus run_verify_ares_checked(kimi::KimiEngine* eng, Pass&& pass) {
-    const KimiFastStatus rc = run_ares_checked(pass);
+    KimiFastStatus rc = run_ares_checked(pass);
+#if KIMI_DSPARK_SHORTLIST_MERGE_CHECK
+    // Batch verifies report once at the outer step boundary.
+    if constexpr (SingleStep) {
+        if (rc == KIMI_FAST_OK && eng->graphs_captured) rc = eng->shortlist_check_report(false);
+    }
+#endif
     if (rc != KIMI_FAST_OK) {
         eng->has_pending_tree_commit = false;
         eng->last_verify_inplace = false;
@@ -5151,6 +5206,10 @@ int32_t exec_batch_step_local(
 // ownership state the others do not share.
 int32_t exec_batch_release_local(kimi::KimiEngine* eng, uint32_t seq_id) {
     if (!eng || !eng->sched) return KIMI_BATCH_ERR_STATE;
+#if KIMI_DSPARK_SHORTLIST_MERGE_CHECK
+    const auto check_rc = eng->shortlist_check_report(true);
+    if (check_rc != KIMI_FAST_OK) return check_rc;
+#endif
 #if KIMI_REMOTE_KV_CACHE
     eng->rkv_ticket.release(seq_id);  // its pages and its id may come back with other rows
 #endif
@@ -5256,7 +5315,7 @@ KimiFastStatus kimi_fast_step_verify(KimiFastHandle* h, const KimiStepState* hos
     }
     auto t1 = eng->timing_on ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
     double draft_ms = 0.0;
-    KimiFastStatus rc = run_verify_ares_checked(eng, [&] { return exec_verify_local(
+    KimiFastStatus rc = run_verify_ares_checked<true>(eng, [&] { return exec_verify_local(
         eng, host_state, out_accepted_tokens, out_num_accepted, &draft_ms,
         nullptr, nullptr, true, false, nullptr, 0u, nullptr, eng->single_top_logprobs); });
     if (eng->timing_on && eng->cfg.rank == 0 && rc == KIMI_FAST_OK) {
@@ -5368,7 +5427,10 @@ KimiFastStatus kimi_fast_commit(KimiFastHandle* h, uint32_t seq_id,
 // A step that returns ADMISSION promises that no forward ran, every sequence is unchanged and the cluster is intact
 // (all ranks agreed on it), so callers may retry it. An admission failure after the forward has stopped the
 // communicator instead; that step must not look retryable on any rank.
-static int32_t step_status_after_fault(const kimi::KimiEngine* eng, int32_t rc) {
+static int32_t step_status_after_fault(kimi::KimiEngine* eng, int32_t rc) {
+#if KIMI_DSPARK_SHORTLIST_MERGE_CHECK
+    if (rc == KIMI_BATCH_OK) return eng->shortlist_check_report(false);
+#endif
     if (rc == KIMI_BATCH_ERR_ADMISSION && eng->comm && kimi_comm_v5_get_error(eng->comm) != COMM_V5_OK) {
         return KIMI_BATCH_ERR_STATE;
     }
@@ -5409,7 +5471,7 @@ KimiFastStatus kimi_fast_run_follower(KimiFastHandle* h) {
             KimiStepState s{};
             if (kimi_comm_v5_recv_ctrl(eng->comm, &s, sizeof(s)) == 0) return KIMI_FAST_ERR_RDMA;
             if (s.active_rows == 0u || s.active_rows > KIMI_MAX_DECODE_M) return KIMI_FAST_ERR_INVALID_ARG;
-            KimiFastStatus vrc = run_verify_ares_checked(eng, [&] {
+            KimiFastStatus vrc = run_verify_ares_checked<true>(eng, [&] {
                 return exec_verify_local(eng, &s, nullptr, nullptr, nullptr, nullptr, nullptr,
                                          true, false, nullptr, 0u, nullptr, eng->single_top_logprobs);
             });
@@ -5570,12 +5632,7 @@ int32_t kimi_fast_query_caps(KimiFastHandle* h, KimiFastCaps* out_caps) {
 // status the front treats as fatal. Release and the single-stream calls use it the same way for a failure after
 // their command was broadcast.
 static int32_t acquire_exception_status(KimiFastHandle* h, int32_t local_rc) {
-    if (h && h->eng && h->eng->has_ctrl && h->eng->comm) {
-        kimi_comm_v5_inject_error(h->eng->comm, COMM_V5_ERR_STOPPED);
-        kimi_comm_v5_close_ctrl(h->eng->comm);
-        return KIMI_BATCH_ERR_RDMA;
-    }
-    return local_rc;
+    return kimi::stop_control_mesh(h ? h->eng : nullptr, local_rc);
 }
 
 int32_t kimi_fast_seq_acquire(

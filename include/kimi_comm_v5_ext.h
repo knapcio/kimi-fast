@@ -8,6 +8,7 @@
 #include <cuda_runtime.h>
 #include <stdint.h>
 #include "kimi_fast.h"
+#include "kimi_dspark_shortlist.h"
 #include "../comm_v5/kimi_comm_v5.h"
 
 namespace kimi {
@@ -57,6 +58,9 @@ void launch_comm_v5_shortlist_merge(
     float* d_short_lse,                  // [M_blk] in/out
     uint32_t M_blk,
     uint32_t slot,                       // COMM_V5_SLOT_AUX (5)
+#if KIMI_DSPARK_SHORTLIST_MERGE_CHECK
+    shortlist::CheckCounters* check,
+#endif
     cudaStream_t stream);
 
 // Opt-in Exact Top-20 Logprobs Shard AllGather on COMM_V5_SLOT_AUX (5):
