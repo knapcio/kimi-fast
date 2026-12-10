@@ -5,6 +5,12 @@
 #include "../include/kimi_ptx.cuh"
 #include <math.h>
 
+#ifndef KIMI_PREFILL_KDA_SMEM_OPT
+#define KIMI_PREFILL_KDA_SMEM_OPT 0
+#endif
+static_assert((KIMI_PREFILL_KDA_SMEM_OPT) == 0 || (KIMI_PREFILL_KDA_SMEM_OPT) == 1,
+              "KIMI_PREFILL_KDA_SMEM_OPT must be 0 or 1");
+
 namespace kimi_v7 {
 
 size_t KdaWyScratch::total_bytes() {
@@ -289,6 +295,11 @@ struct alignas(128) WyIntraSmem {
 };
 static_assert(sizeof(WyIntraSmem) <= 98304u, "WyIntraSmem must fit inside GB10 99 KB opt-in SMEM");
 
+// With KIMI_PREFILL_KDA_SMEM_OPT=1 the library launches kda_wy_intra_chunk_opt_kernel instead; this kernel stays for
+// the A/B instances (test_kda_ab_inst.cu), so its unused-function warning is suppressed in that build only.
+#if KIMI_PREFILL_KDA_SMEM_OPT
+#pragma nv_diag_suppress 177
+#endif
 __global__ __launch_bounds__(256, 1)
 void kda_wy_intra_chunk_kernel(
     const float* __restrict__ q_prep,
@@ -764,6 +775,11 @@ void kda_wy_intra_chunk_kernel(
         }
     }
 }
+
+#if KIMI_PREFILL_KDA_SMEM_OPT
+#pragma nv_diag_default 177
+#include "kda_wy_intra_exact_opt.cuh"
+#endif
 
 // ============================================================================
 // Step 2: 4-Way Value-Column Sliced Pre-Split FP16 SMEM-Resident Inter-Chunk State!
@@ -1646,9 +1662,15 @@ static bool ensure_smem_optin(const void* kernel, size_t bytes) {
 }
 
 static bool ensure_kda_wy_smem_attrs(bool use_inter48) {
+#if KIMI_PREFILL_KDA_SMEM_OPT
+    if (!ensure_smem_optin(reinterpret_cast<const void*>(kda_wy_intra_chunk_opt_kernel), sizeof(WyIntraSmemOpt))) {
+        return false;
+    }
+#else
     if (!ensure_smem_optin(reinterpret_cast<const void*>(kda_wy_intra_chunk_kernel), sizeof(WyIntraSmem))) {
         return false;
     }
+#endif
     if (use_inter48) {
         return ensure_smem_optin(reinterpret_cast<const void*>(kda_wy_inter_chunk_state_48cta_kernel), sizeof(WyInterSmem48));
     }
@@ -1698,10 +1720,17 @@ bool launch_kda_wy_recurrence_only_v7(
             continue;
         }
 #endif
+#if KIMI_PREFILL_KDA_SMEM_OPT
+        kda_wy_intra_chunk_opt_kernel<<<dim3(n_chk, KIMI_HEADS_TP6), 256, sizeof(WyIntraSmemOpt), stream>>>(
+            q_prep + row_off, k_prep + row_off, v_prep + row_off,
+            g_log + row_off, rate_prep + uint64_t(off) * KIMI_HEADS_TP6,
+            sc.w_buf, sc.u_buf, sc.p_buf, sc.k_dec, sc.q_dec, sc.exp_g63, M_sub, n_chk);
+#else
         kda_wy_intra_chunk_kernel<<<dim3(n_chk, KIMI_HEADS_TP6), 256, sizeof(WyIntraSmem), stream>>>(
             q_prep + row_off, k_prep + row_off, v_prep + row_off,
             g_log + row_off, rate_prep + uint64_t(off) * KIMI_HEADS_TP6,
             sc.w_buf, sc.u_buf, sc.p_buf, sc.k_dec, sc.q_dec, sc.exp_g63, M_sub, n_chk);
+#endif
         if (cudaGetLastError() != cudaSuccess) return false;
 
         if (use_inter48) {
@@ -1821,9 +1850,15 @@ bool launch_kda_wy_prefill_v7(
         } else
 #endif
         {
+#if KIMI_PREFILL_KDA_SMEM_OPT
+            kda_wy_intra_chunk_opt_kernel<<<dim3(n_chk, KIMI_HEADS_TP6), 256, sizeof(WyIntraSmemOpt), stream>>>(
+                sc.q_prep, sc.k_prep, sc.v_prep, sc.g_log, sc.rate_prep,
+                sc.w_buf, sc.u_buf, sc.p_buf, sc.k_dec, sc.q_dec, sc.exp_g63, M_sub, n_chk);
+#else
             kda_wy_intra_chunk_kernel<<<dim3(n_chk, KIMI_HEADS_TP6), 256, sizeof(WyIntraSmem), stream>>>(
                 sc.q_prep, sc.k_prep, sc.v_prep, sc.g_log, sc.rate_prep,
                 sc.w_buf, sc.u_buf, sc.p_buf, sc.k_dec, sc.q_dec, sc.exp_g63, M_sub, n_chk);
+#endif
             if (cudaGetLastError() != cudaSuccess) return false;
 
             if (use_inter48) {

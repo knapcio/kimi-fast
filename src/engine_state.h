@@ -13,6 +13,7 @@
 #include "startup_digest.h"
 #include "remote_kv_cache.h"
 #include "uu_bitmap.h"
+#include "c1_residual_fusion.h"
 #include "kimi_turbo.cuh"
 #include "kimi_dspark_tree.h"
 #include "kimi_spec_boost_v7.h"
@@ -932,6 +933,12 @@ struct KimiEngine {
 
     // Device & pinned StepState + sampling & dynamic depth staging
     KimiStepState  last_host_state{};
+#if KIMI_C1_RESIDUAL_FUSED_CHECK
+    unsigned long long* residual_mismatches = nullptr;
+    unsigned long long* h_residual_mismatches = nullptr;
+    unsigned long long residual_check_passes = 0;
+    KimiFastStatus residual_check_report(bool release);
+#endif
     KimiStepState* d_state = nullptr;
     KimiStepState* h_pinned_state = nullptr;
     // Opt-in --turbo Foveated-EDV MoE (null / 0 without --turbo or with KIMI_TURBO_EDV_MAX_U=0): device [16]
@@ -1435,7 +1442,7 @@ struct KimiEngine {
     void post_attn_prefetch(const LoadedLayer& L, uint32_t pf_cap, const void*& p, uint32_t& bytes) const;
     void record_moe_ffn_tail(const LoadedLayer& L, uint32_t l, cudaStream_t st, uint32_t rows, uint32_t max_groups,
                              __nv_bfloat16* prefix_ptr, const void* pf_next_attn, uint32_t pf_next_attn_b,
-                             ProfileAcc* prof, cudaEvent_t& e_cur, bool allow_routed_fuse = true);
+                             ProfileAcc* prof, cudaEvent_t& e_cur, C1Fusion policy = c1_fusion(false, false));
     void record_pass(cudaStream_t st, uint32_t max_m, uint32_t max_groups,
                      bool inplace_kda, bool tree_mla, bool with_head,
                      ProfileAcc* prof = nullptr, bool with_greedy_argmax = true);

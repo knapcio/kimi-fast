@@ -34,20 +34,6 @@ static_assert(kRawUuOverlapProbe == 0 || kRawUuOverlapProbe == 1, "KIMI_UU_OVERL
 #if KIMI_UU_OVERLAP_PROBE
 #include "uu_overlap_probe.h"
 #endif
-// Compile-time A/B of the C1 sharded-pass collective fusions. The default (1) keeps the separate add-residual launch
-// after the c_attn / dense c_ms all-reduces and the unfused routed c_ms chain (top-16 reduce, all-reduce, routed
-// norm/quant); make EXTRA_CXXFLAGS=-DKIMI_C1_FUSION_LEGACY=0 selects the fused forms (278 fewer launches per step).
-// Measured on six ranks at 2.3K-64K context the fused forms are 1.1-1.6 ms per step slower, so they are off. Both
-// builds issue the same collectives with the same bytes and produce the same bits, so they may share a cluster.
-#ifndef KIMI_C1_FUSION_LEGACY
-#define KIMI_C1_FUSION_LEGACY 1
-#endif
-constexpr auto kRawC1FusionLegacy = (KIMI_C1_FUSION_LEGACY);
-using RawC1FusionLegacyType = std::remove_cv_t<decltype(kRawC1FusionLegacy)>;
-static_assert(std::is_integral<RawC1FusionLegacyType>::value && !std::is_same<RawC1FusionLegacyType, bool>::value,
-              "KIMI_C1_FUSION_LEGACY must be the integer constant 0 or 1");
-static_assert(kRawC1FusionLegacy == 0 || kRawC1FusionLegacy == 1, "KIMI_C1_FUSION_LEGACY must be 0 or 1");
-
 // Rank-0 batched step log under -DKIMI_SPEC_STEP_LOG=N (shared budget with the C=1 log in engine_api.cu): one P2BSTEP
 // line per batched decode step and one P2BTREE line per decoding stream (measure/ scripts). Default 0 = off.
 #ifndef KIMI_SPEC_STEP_LOG
@@ -2785,6 +2771,30 @@ void uu_overlap_probe_shutdown(uint32_t rank) {
 // Includes Fast-30 92-layer MoE/Comm overlap + 4 MiB L2 prefetch, tight DSA/compact-KV bounds,
 // optional skip of redundant ctrl sync when caller pre-validated scratch, and bucketed CUDA Graph!
 namespace {
+#if KIMI_C1_RESIDUAL_FUSED_CHECK
+// The next use of this slot on main follows the check. Peers must finish that next
+// exchange before they can send again into this parity bank.
+__global__ void residual_check_sum_kernel(CommV5DevMem mem, uint32_t slot, __nv_bfloat16* sum) {
+    const uint32_t i = blockIdx.x * blockDim.x + threadIdx.x;
+    const uint64_t seq = *kimi_comm_v5::ptr_decode_slot_seq(mem, slot);
+    float acc = 0.0f;
+    for (uint32_t r = 0; r < mem.ranks; ++r) {
+        const uint8_t* src = r == mem.rank ? kimi_comm_v5::decode_send_ptr(mem, slot, seq)
+                                           : shkv_comm::shkv_recv_ptr(mem, slot, seq & 1u, r);
+        acc += __bfloat162float(reinterpret_cast<const __nv_bfloat16*>(src)[i]);
+    }
+    sum[i] = __float2bfloat16_rn(acc);
+}
+
+__global__ void residual_check_compare_kernel(const __nv_bfloat16* got, const __nv_bfloat16* ref,
+                                               unsigned long long* mismatches) {
+    const uint32_t i = blockIdx.x * blockDim.x + threadIdx.x;
+    const unsigned int bad = __ballot_sync(0xffffffffu, __bfloat16_as_ushort(got[i]) != __bfloat16_as_ushort(ref[i]));
+    if ((threadIdx.x & 31u) == 0u && bad) atomicAdd(mismatches, static_cast<unsigned long long>(__popc(bad)));
+}
+static_assert(KIMI_HIDDEN % 256u == 0u);
+#endif
+
 struct C1ShardedPass {
     KimiEngine& e;
     uint32_t sid;
@@ -3136,13 +3146,19 @@ struct C1ShardedPass {
 
     // BF16 all-reduce of proj_out added into the residual prefix (c_attn and the dense-FFN c_ms).
     void reduce_residual(__nv_bfloat16* prefix_ptr, uint32_t slot, const void* pf, uint32_t pf_b) {
-        if (kRawC1FusionLegacy != 0) {
-            kimi_comm_v5_ar_bf16_fused(&e.comm_mem, e.proj_out, e.ar_out, M * KIMI_HIDDEN, slot, pf, pf_b, st);
-            launch_add_residual_bf16(prefix_ptr, e.ar_out, nullptr, KIMI_HIDDEN, e.d_state, M, st);
-            return;
-        }
-        kimi_comm_v5_ar_bf16_fused_add_residual(&e.comm_mem, e.proj_out, prefix_ptr, M * KIMI_HIDDEN, KIMI_HIDDEN,
-                                                e.d_state ? &e.d_state->active_rows : nullptr, slot, pf, pf_b, st);
+#if KIMI_C1_RESIDUAL_FUSED_CHECK
+        latch_launch_error(cudaMemcpyAsync(ba.ar_out, prefix_ptr, size_t(M) * KIMI_HIDDEN * sizeof(*prefix_ptr),
+                                           cudaMemcpyDeviceToDevice, st));
+#endif
+        c1_reduce_residual<kC1Fusion.residual>(e.comm_mem, e.proj_out, prefix_ptr, e.ar_out,
+                                               e.d_state, M, slot, pf, pf_b, st);
+#if KIMI_C1_RESIDUAL_FUSED_CHECK
+        const uint32_t blocks = M * (KIMI_HIDDEN / 256u);
+        residual_check_sum_kernel<<<blocks, 256, 0, st>>>(e.comm_mem, slot, e.ar_out);
+        launch_add_residual_bf16(ba.ar_out, e.ar_out, nullptr, KIMI_HIDDEN, e.d_state, M, st);
+        residual_check_compare_kernel<<<blocks, 256, 0, st>>>(prefix_ptr, ba.ar_out, e.residual_mismatches);
+        latch_launch_error(cudaPeekAtLastError());
+#endif
     }
 
     KimiFastStatus record(bool in_graph, uint32_t dsa_blks_arg, uint32_t own_upper_arg) {
@@ -3245,11 +3261,10 @@ struct C1ShardedPass {
                     launch_mxfp8_gemv_multi(e.norm_fp8, e.norm_sc, &dp_seg, 1u, KIMI_HIDDEN, e.d_state, M, nullptr, st, e.weights_v7_repacked);
                 }
 
-                // Shared k2 overlap, routed MoE, c_ms and c_up exactly as on the static path. The legacy build keeps
-                // the unfused routed c_ms chain at every row count.
+                // Only full fusion lets the routed collective fold the top-16 partials.
                 cudaEvent_t e_none = nullptr;
                 e.record_moe_ffn_tail(L, l, st, M, max_groups, prefix_ptr, pf_next_attn, pf_next_attn_b, nullptr,
-                                      e_none, kRawC1FusionLegacy == 0);
+                                      e_none, kC1Fusion);
             }
 
             if (e.has_dspark_loaded()) {
@@ -3551,6 +3566,25 @@ KimiFastStatus KimiEngine::decode_check_report(const char* why, bool force) {
 }
 #endif
 
+#if KIMI_C1_RESIDUAL_FUSED_CHECK
+KimiFastStatus KimiEngine::residual_check_report(bool release) {
+    if (!release) ++residual_check_passes;
+    if (!release && residual_check_passes != 1 && residual_check_passes % 64 != 0) return KIMI_FAST_OK;
+    if (cudaMemcpyAsync(h_residual_mismatches, residual_mismatches, sizeof(*h_residual_mismatches),
+                        cudaMemcpyDeviceToHost, stream_main) != cudaSuccess ||
+        cudaStreamSynchronize(stream_main) != cudaSuccess) {
+        if (has_ctrl && comm) kimi_comm_v5_inject_error(comm, COMM_V5_ERR_STOPPED);
+        return KIMI_FAST_ERR_CUDA;
+    }
+    const auto bad = *h_residual_mismatches;
+    if (cfg.rank == 0u || bad != 0) {
+        std::fprintf(stderr, "[residual-check] r%u %s passes=%llu mismatches=%llu\n",
+                     cfg.rank, release ? "release" : "pass", residual_check_passes, bad);
+    }
+    return KIMI_FAST_OK;
+}
+#endif
+
 KimiFastStatus run_dynamic_ctx_v6_sharded_pass_ex(
     KimiEngine* eng, uint32_t sid, const KimiStepState& eff_state, bool with_head,
     bool scratch_already_synced)
@@ -3565,6 +3599,9 @@ KimiFastStatus run_dynamic_ctx_v6_sharded_pass_ex(
     auto rc = pass.prepare();
     if (rc != KIMI_FAST_OK) return rc;
     rc = pass.launch();
+#if KIMI_C1_RESIDUAL_FUSED_CHECK
+    if (rc == KIMI_FAST_OK) rc = eng->residual_check_report(false);
+#endif
 #if KIMI_UU_OVERLAP_PROBE
     if (rc == KIMI_FAST_OK) uu_probe_observe(*eng, sid, eff_state, eng->stream_main);
 #endif
@@ -4568,7 +4605,7 @@ struct BatchStep {
             b_cap * KIMI_IDX_KEEP, std::max<uint32_t>(peak_batch_own_toks, 1u));
         max_own_bkt = (engine.sharded_kv && engine.rdma_enabled) ? own_keys_bucket(max_own_upper) : 0u;
 
-        if (prep_rc == KIMI_BATCH_OK && !use_decode_gemv && !batch.tree_log_decode && !ba.ensure_moe_sc()) {
+        if (prep_rc == KIMI_BATCH_OK && !use_decode_gemv && !batch.tree_log_decode && !KIMI_WIDE_DECODE_FAST && !ba.ensure_moe_sc()) {
             prep_rc = KIMI_BATCH_ERR_OOM;
         }
         dsa_need_realloc = false;
@@ -5399,7 +5436,7 @@ struct BatchStep::Recorder {
 
     bool run_fp8(const uint8_t* aq, const uint8_t* as, const uint8_t* w, const uint8_t* s,
                  __nv_bfloat16* out, uint32_t N, uint32_t K) {
-        if (step.use_decode_gemv || step.batch.tree_log_decode) {
+        if (step.use_decode_gemv || step.batch.tree_log_decode || (KIMI_WIDE_DECODE_FAST != 0)) {
             Fp8Seg seg = {w, s, out, N};
             return launch_mxfp8_gemv_multi(aq, as, &seg, 1u, K, d_bs, B_grid, nullptr, st, engine.weights_v7_repacked);
         }
@@ -5426,7 +5463,7 @@ struct BatchStep::Recorder {
     }
 
     bool record_kda(const LoadedLayer& L, uint32_t l) {
-        if (step.use_decode_gemv || step.batch.tree_log_decode) {
+        if (step.use_decode_gemv || step.batch.tree_log_decode || (KIMI_WIDE_DECODE_FAST != 0)) {
             Fp8Seg segs[6] = {
                 {L.w_qkvg,                     L.s_qkvg,                     ba.q_raw,  2048u},
                 {L.w_qkvg + 2048ull * 7168ull, L.s_qkvg + 2048ull * 224ull,  ba.k_raw,  2048u},
@@ -5482,7 +5519,7 @@ struct BatchStep::Recorder {
 
     bool record_mla(const LoadedLayer& L, uint32_t l) {
         const bool layer_has_dsa = (step.any_seq_needs_dsa && L.w_idx_wq != nullptr && L.w_idx_w != nullptr && step.dsa_slab != nullptr);
-        if (step.use_decode_gemv || step.batch.tree_log_decode) {
+        if (step.use_decode_gemv || step.batch.tree_log_decode || (KIMI_WIDE_DECODE_FAST != 0)) {
             Fp8Seg m_in[4] = {
                 {L.w_qa, L.s_qa, ba.mla_qa, 1536u},
                 {L.w_kva, L.s_kva, ba.mla_kva, 576u},
@@ -5508,7 +5545,7 @@ struct BatchStep::Recorder {
             }
         }
         launch_rms_norm_quant(ba.mla_qa, L.q_norm, nullptr, ba.mla_qr_fp8, ba.mla_qr_sc, 1536u, d_bs, B_grid, st);
-        if ((step.use_decode_gemv || step.batch.tree_log_decode) && layer_has_dsa) {
+        if ((step.use_decode_gemv || step.batch.tree_log_decode || (KIMI_WIDE_DECODE_FAST != 0)) && layer_has_dsa) {
             Fp8Seg q_segs[2] = {
                 {L.w_qb,     L.s_qb,     ba.mla_qb, 3072u},
                 {L.w_idx_wq, L.s_idx_wq, ba.dsa_q,  4096u},
@@ -5896,7 +5933,7 @@ struct BatchStep::Recorder {
     // routed all-reduce runs once up to B=50 and in balanced pieces above; the --turbo
     // BF16 wire keeps balanced pieces of at most 16 rows. Each row's bytes do not depend
     // on the piece split.
-    void record_routed_wide(const LoadedLayer& L, bool fuse_routed) {
+    void record_routed_wide(const LoadedLayer& L, bool fuse_routed, const MoeDecodeWht* moe_wht = nullptr) {
         const uint32_t max_g = B_grid * KIMI_TOP_K;
         const uint8_t* blobs = static_cast<const uint8_t*>(L.moe_tp6_buf.ptr);
 #if KIMI_TURBO_BATCH_EDV
@@ -5905,11 +5942,15 @@ struct BatchStep::Recorder {
                                            engine.edv_max_u, engine.edv_renorm, false, st);
         }
 #endif
-        launch_moe_group_dispatch_wide(ba.readback->router_ids, ba.topk_gates, ba.wide_groups, ba.wide_num_groups, B_grid, st);
+#if !KIMI_WIDE_DECODE_FAST
+        moe_wht = nullptr;
+#endif
+        launch_moe_group_dispatch_wide(ba.readback->router_ids, ba.topk_gates, ba.wide_groups, ba.wide_num_groups,
+                                       B_grid, st, moe_wht, ba.down_lat);
         launch_moe_tp6_k1p5_fc1_fused(ba.down_lat, blobs, ba.wide_groups, ba.wide_num_groups, max_g, ba.wide_btab, st,
-            nullptr, L.moe_layout, ba.wide_partials, B_grid);
+            moe_wht, L.moe_layout, ba.wide_partials, B_grid);
         launch_moe_tp6_k1p5_down_quadob(ba.wide_btab, blobs, ba.wide_groups, ba.wide_num_groups, max_g,
-            ba.moe_f32, st, ba.wide_partials, nullptr, B_grid, ba.readback->router_ids, fuse_routed, nullptr,
+            ba.moe_f32, st, ba.wide_partials, nullptr, B_grid, ba.readback->router_ids, fuse_routed, moe_wht,
             L.moe_layout);
         if (!fuse_routed) return;
         // The --turbo BF16 wire (routed_ms_fused with engine.cms_bf16) takes at most COMM_V5_MS_BF16W_MAX_ROWS rows
@@ -5920,22 +5961,23 @@ struct BatchStep::Recorder {
         const uint32_t slot_rows = engine.cms_bf16 ? KIMI_MAX_DECODE_M : COMM_V5_MS_ROUTED_SLOT_ROWS;
 #endif
         const uint32_t step_rows = balanced_piece_rows(B_grid, slot_rows);
+        const uint32_t* postwht_mask = moe_dec_postwht_mask(moe_wht);
         for (uint32_t off = 0; off < B_grid; off += step_rows) {
             routed_ms_fused(L.routed_norm, ba.wide_partials + uint64_t(off) * KIMI_TOP_K * KIMI_ROUTED_HIDDEN,
-                            ba.readback->router_ids + off * KIMI_TOP_K, nullptr, off,
+                            ba.readback->router_ids + off * KIMI_TOP_K, postwht_mask, off,
                             std::min(step_rows, B_grid - off), nullptr, nullptr, 0u);
         }
     }
 
     bool record_moe_experts(const LoadedLayer& L, uint32_t l, __nv_bfloat16* prefix_ptr) {
-        const bool shared_overlap = (step.use_decode_gemv || step.batch.tree_log_decode) && engine.rdma_enabled && engine.tp6_sharded_moe_dense &&
+        const bool wide_decode_forms = step.use_decode_gemv || step.batch.tree_log_decode || (KIMI_WIDE_DECODE_FAST != 0);
+        const bool shared_overlap = wide_decode_forms && engine.rdma_enabled && engine.tp6_sharded_moe_dense &&
             engine.cfg.world_size == 6u && engine.comm_mem.loopback_mode == 0u &&
             L.shared_gate_k2;
         const bool fuse_routed = shared_overlap && L.moe_tp6_buf.ptr && engine.moe_partials;
-        const bool wide = step.batch.tree_log_decode && B_grid > KIMI_MAX_DECODE_M;
-        // Decode-GEMV only (B <= 16, one 16-row piece): the bm=64 prefill MoE and the wide
-        // 17..64 single-read path have no Post-WHT form and stay on the baseline kernels.
-        const MoeDecodeWht* moe_wht = (step.use_decode_gemv && !wide) ? engine.moe_dec_wht.get(l) : nullptr;
+        const bool wide = (step.batch.tree_log_decode || (KIMI_WIDE_DECODE_FAST != 0)) && B_grid > KIMI_MAX_DECODE_M;
+        const MoeDecodeWht* moe_wht = ((step.use_decode_gemv && !wide) || (KIMI_WIDE_DECODE_FAST != 0 && wide))
+                                          ? engine.moe_dec_wht.get(l) : nullptr;
         if (cudaEventRecord(engine.ev_split, st) != cudaSuccess ||
             cudaStreamWaitEvent(engine.stream_side, engine.ev_split, 0) != cudaSuccess) {
             return fail_body("sh_ev_split", l, int32_t(KIMI_BATCH_ERR_CUDA));
@@ -5972,8 +6014,8 @@ struct BatchStep::Recorder {
         bool moe_pf_ok = true;
         if (L.moe_tp6_buf.ptr) {
             if (wide) {
-                record_routed_wide(L, fuse_routed);
-            } else if (step.use_decode_gemv || step.batch.tree_log_decode) {
+                record_routed_wide(L, fuse_routed, moe_wht);
+            } else if (wide_decode_forms) {
                 // The prefill scatter accumulates fixed point. Verification uses
                 // the decode FP32 top-k fold, reusing the 16-row partials slab.
 #if KIMI_TURBO_BATCH_EDV

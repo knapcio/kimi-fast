@@ -145,7 +145,8 @@ struct DfsShared {
 // ---------------------------------------------------------------------------------------------
 // Scheduler (one thread)
 // ---------------------------------------------------------------------------------------------
-__device__ __forceinline__ void dfs_push_op(DfsShared& sm, uint32_t& n, uint32_t kind, uint32_t x) {
+template <typename SharedT>
+__device__ __forceinline__ void dfs_push_op(SharedT& sm, uint32_t& n, uint32_t kind, uint32_t x) {
     if (n < DFS_MAX_OPS) sm.ops[n] = static_cast<uint8_t>((kind << 4u) | x);
     n++;
 }
@@ -162,7 +163,8 @@ __device__ __forceinline__ uint32_t dfs_pick(uint32_t rem, const DfsBuild& b) {
     return best;
 }
 
-__device__ __forceinline__ void dfs_restore_ops(DfsShared& sm, uint32_t& n, uint32_t u, uint8_t slot) {
+template <typename SharedT>
+__device__ __forceinline__ void dfs_restore_ops(SharedT& sm, uint32_t& n, uint32_t u, uint8_t slot) {
     if (slot == DFS_SLOT_ROOT) { dfs_push_op(sm, n, DFS_OP_ROOT, 0u); return; }
     if (slot < DFS_MAX_SLOTS)  { dfs_push_op(sm, n, DFS_OP_RESTORE, slot); return; }
     uint32_t len = 0u;  // DFS_SLOT_RECOMP: replay committed root -> u without outputs
@@ -172,7 +174,8 @@ __device__ __forceinline__ void dfs_restore_ops(DfsShared& sm, uint32_t& n, uint
 }
 
 // Worst case (0 slots, M = 16) is < 110 ops: 16 outputs plus <= 7 replays of <= 13 ops each.
-__device__ __forceinline__ void dfs_build_schedule(DfsShared& sm, uint32_t M, uint32_t nslots) {
+template <typename SharedT>
+__device__ __forceinline__ void dfs_build_schedule(SharedT& sm, uint32_t M, uint32_t nslots) {
     DfsBuild& b = sm.b;
     for (uint32_t u = 0u; u <= DFS_ROOT; u++) { b.kids[u] = 0u; b.size[u] = 1u; }
     for (uint32_t r = 0u; r < M; r++) {
@@ -236,7 +239,8 @@ static constexpr uint32_t DFS_SCHED_DEFAULT =
     KIMI_KDA_LINEAR_FAST_CHECK ? DFS_SCHED_CHECK : (KIMI_KDA_LINEAR_FAST ? DFS_SCHED_LINEAR : DFS_SCHED_BUILD);
 
 // Warp 0: true when rows 1..M-1 each hang off the previous row (row 0 always hangs off the root).
-__device__ __forceinline__ bool dfs_is_chain(const DfsShared& sm, uint32_t M) {
+template <typename SharedT>
+__device__ __forceinline__ bool dfs_is_chain(const SharedT& sm, uint32_t M) {
     const uint32_t lane = threadIdx.x & 31u;
     const bool link = (lane == 0u) || (lane >= M) || (sm.par[lane] == int32_t(lane) - 1);
     return __all_sync(0xFFFFFFFFu, link);
@@ -244,7 +248,8 @@ __device__ __forceinline__ bool dfs_is_chain(const DfsShared& sm, uint32_t M) {
 
 // Warp 0: the scheduler's op list for a chain. Each node is its parent's only (last) child, so the
 // scheduler emits every node destructively in row order and never saves, restores or replays.
-__device__ __forceinline__ void dfs_emit_chain(DfsShared& sm, uint32_t M) {
+template <typename SharedT>
+__device__ __forceinline__ void dfs_emit_chain(SharedT& sm, uint32_t M) {
     const uint32_t lane = threadIdx.x & 31u;
     if (lane < M) sm.ops[lane] = static_cast<uint8_t>((DFS_OP_EMIT << 4u) | lane);
     if (lane == 0u) sm.n_ops = M;
@@ -261,7 +266,8 @@ static inline bool dfs_linear_check_read(unsigned long long* out) {
 #endif
 
 // Warp 0: the scheduler, then on a chain the comparison with the chain op list, which is then used.
-__device__ __forceinline__ void dfs_schedule_checked(DfsShared& sm, uint32_t M, uint32_t nslots) {
+template <typename SharedT>
+__device__ __forceinline__ void dfs_schedule_checked(SharedT& sm, uint32_t M, uint32_t nslots) {
     const uint32_t lane = threadIdx.x & 31u;
     const bool chain = dfs_is_chain(sm, M);
     if (lane == 0u) dfs_build_schedule(sm, M, nslots);
@@ -602,3 +608,5 @@ __device__ __forceinline__ void tree_dfs_finish(DfsShared& sm, uint32_t* counter
 }
 
 }  // namespace kimi::kda_detail
+
+#include "kimi_kda_tree_dfs_opt.cuh"

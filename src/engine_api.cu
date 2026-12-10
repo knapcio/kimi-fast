@@ -91,6 +91,9 @@ KimiEngine::~KimiEngine() {
 #if KIMI_TURBO_BATCH_EDV
     if (d_edv_segs) cudaFree(d_edv_segs);
 #endif
+#if KIMI_C1_RESIDUAL_FUSED_CHECK
+    if (h_residual_mismatches) cudaFreeHost(h_residual_mismatches);
+#endif
     if (h_pinned_state) cudaFreeHost(h_pinned_state);
     if (d_state) cudaFree(d_state);
     if (act_dev_ptr) cudaFree(act_dev_ptr);
@@ -258,6 +261,11 @@ bool KimiEngine::alloc_activations_and_state(uint32_t max_ctx_tokens) {
     d_lp_local_shards  = static_cast<KimiLogprobShard*>(bump(KIMI_MAX_DECODE_M * sizeof(KimiLogprobShard)));
     d_lp_all_shards    = static_cast<KimiLogprobShard*>(bump(KIMI_TP_RANKS * KIMI_MAX_DECODE_M * sizeof(KimiLogprobShard)));
     if (!d_gumbel_pairs_f64 || !d_lp_all_shards) return false;
+#if KIMI_C1_RESIDUAL_FUSED_CHECK
+    residual_mismatches = static_cast<unsigned long long*>(bump(sizeof(*residual_mismatches)));
+    if (!residual_mismatches ||
+        cudaMallocHost(&h_residual_mismatches, sizeof(*h_residual_mismatches)) != cudaSuccess) return false;
+#endif
 
     // GPU-local KDA state arena (69 KDA layers, v7 Log-Structured Tree-KDA saves 1.05 GiB/rank!) + zero-copy ctx_v6 pools!
     uint32_t n_kda = 0, n_mla = 0;
@@ -1270,6 +1278,11 @@ struct EngineInit {
         // fingerprint separates it (startup_digest_fingerprint_input).
 #if KIMI_MOE_DOWN_Q1417
         local_d.config_flags |= kimi::kStartupConfigMoeDownQ1417;
+#endif
+#if KIMI_WIDE_DECODE_FAST
+        // Wide decode forms (KIMI_WIDE_DECODE_FAST): other arithmetic for 17..64-row steps, so ranks must agree and
+        // the NVMe fingerprint keeps the bit.
+        local_d.use_prefill_v7 |= kimi::kStartupPrefillWideDecodeFast;
 #endif
         if (KIMI_PREFILL_ONE_PASS_FORCE_REDO) {
             local_d.config_flags |= kimi::kStartupConfigOnePassForceRedo |
@@ -5312,6 +5325,9 @@ int32_t exec_batch_release_local(kimi::KimiEngine* eng, uint32_t seq_id) {
     if (!kimi_v7::moe_v7_group_check_report(eng->cfg.rank, "release", true, eng->stream_main)) {
         return KIMI_BATCH_ERR_CUDA;
     }
+#endif
+#if KIMI_C1_RESIDUAL_FUSED_CHECK
+    if (eng->residual_check_report(true) != KIMI_FAST_OK) return KIMI_BATCH_ERR_CUDA;
 #endif
     if (seq_id >= SCHED_MAX_SEQS || !eng->batch_seqs[seq_id].active) return KIMI_BATCH_ERR_NOT_FOUND;
 #if KIMI_UU_OVERLAP_PROBE

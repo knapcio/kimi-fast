@@ -61,6 +61,8 @@ FORCE:
 
 MOE_LAYOUT_HDRS := ../include/kimi_moe_layout.cuh ../include/kimi_moe_compact_scales.h
 
+build/kda_wy_v7.o: kda_wy_intra_exact_opt.cuh
+
 build/%.o: %.cu %.cuh ../include/kimi_fast.h ../include/kimi_ptx.cuh ../include/kimi_kernels.cuh ../include/kimi_turbo.cuh ../include/kimi_z2b_hooks.cuh $(MOE_LAYOUT_HDRS) $(FLAGS_STAMP) | build
 	$(NVCC) $(NVCCFLAGS) -c $< -o $@
 
@@ -110,6 +112,18 @@ build/test_kda_fp16_ab: test_kda_fp16_ab.cu kda_wy_v7.cu kda_wy_v7.cuh kda_wy_fp
                         $(FLAGS_STAMP) | build
 	$(NVCC) -O3 -std=c++17 -gencode arch=$(ARCH),code=$(CODE) -I. -I../include --expt-relaxed-constexpr \
 		-Xcompiler "-Wall -Wextra" $(EXTRA_CXXFLAGS) test_kda_fp16_ab.cu $(LDFLAGS) -o $@
+
+# kda_wy_v7.cu once per KIMI_PREFILL_KDA_SMEM_OPT setting, each in its own namespace (test_kda_ab_inst.cu). Both
+# copies and the test get every other switch of this build's EXTRA_CXXFLAGS; each copy fixes the A/B switch itself.
+KDA_AB_EXTRA := $(filter-out -DKIMI_PREFILL_KDA_SMEM_OPT=%,$(EXTRA_CXXFLAGS))
+KDA_AB_OBJS := build/kda_ab_off.o build/kda_ab_opt.o
+build/kda_ab_off.o: KDA_AB_FLAGS := -DKIMI_KDA_AB_NS=kda_ab_off -DKIMI_PREFILL_KDA_SMEM_OPT=0
+build/kda_ab_opt.o: KDA_AB_FLAGS := -DKIMI_KDA_AB_NS=kda_ab_opt -DKIMI_PREFILL_KDA_SMEM_OPT=1
+$(KDA_AB_OBJS): build/kda_ab_%.o: test_kda_ab_inst.cu test_kda_ab_inst.cuh kda_wy_v7.cu kda_wy_v7.cuh kda_wy_intra_exact_opt.cuh kda_wy_fp16.cuh ../include/kimi_fast.h ../include/kimi_ptx.cuh $(FLAGS_STAMP) | build
+	$(NVCC) $(NVCCFLAGS_AB) $(KDA_AB_EXTRA) $(KDA_AB_FLAGS) -c $< -o $@
+
+build/test_kda_prefill_exact_ab: test_kda_prefill_exact_ab.cu test_kda_ab_inst.cuh $(KDA_AB_OBJS) $(FLAGS_STAMP) | build
+	$(NVCC) $(NVCCFLAGS_AB) $(KDA_AB_EXTRA) test_kda_prefill_exact_ab.cu $(KDA_AB_OBJS) $(LDFLAGS) -o $@
 
 test: build/test_prefill_v7
 	./build/test_prefill_v7

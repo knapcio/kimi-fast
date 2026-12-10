@@ -614,6 +614,7 @@ void test_switch_bit_table() {
          1u | (1u << 31) | (7u << 5) | (0xFFu << 8) | (1u << 16) | (3u << 17) | (7u << 19) | (15u << 25) | (1u << 30),
          -1},
         {"KIMI_PREFILL_ONE_PASS", 2, 1u << 1, 0},
+        {"KIMI_WIDE_DECODE_FAST", 2, kimi::kStartupPrefillWideDecodeFast, 1},
         {"KIMI_TURBO_PREFILL_FP8 effective", 2, kimi::kStartupPrefillTurboFp8Mask, 1},
         {"KIMI_TURBO_KDA_FP16 effective", 2, kimi::kStartupPrefillTurboKdaFp16, 1},
         {"KIMI_TURBO_PREFILL_DYNK (fingerprint copy only)", 2, 1u << kimi::kStartupFingerprintTurboPrefillDynkBit, -1},
@@ -651,6 +652,16 @@ void test_switch_bit_table() {
               (fb.use_prefill_v7 & (1u << kimi::kStartupFingerprintTurboPrefillDynkBit)) == 0u &&
               (fdk.use_prefill_v7 & (1u << kimi::kStartupFingerprintTurboPrefillDynkBit)) != 0u,
           "KIMI_TURBO_PREFILL_DYNK fingerprint bit");
+    // KIMI_WIDE_DECODE_FAST: off in the default build, on it changes only use_prefill_v7 and a different NVMe key.
+    StartupDigest w = base;
+    w.use_prefill_v7 |= kimi::kStartupPrefillWideDecodeFast;
+    CHECK((base.use_prefill_v7 & kimi::kStartupPrefillWideDecodeFast) == 0u, "wide decode bit set in the default build");
+    CHECK(fingerprint_crc(w) != kDefaultFingerprintCrc && fingerprint_crc(base) == kDefaultFingerprintCrc,
+          "wide decode NVMe key");
+    // The bits other p151 packages assign in use_prefill_v7 (2: prefill alpha, 3: short-suffix decode / partial tip /
+    // dynamic-k fingerprint copy, 24: --turbo FP16 KDA) stay clear of it.
+    CHECK((kimi::kStartupPrefillWideDecodeFast & ((1u << 2) | (1u << 3) | (1u << 24))) == 0u,
+          "wide decode bit aliases a p151 package bit");
 }
 
 // Package p151-turbo: every switch compiled in but no --turbo keeps the default NVMe fingerprint (the default path is

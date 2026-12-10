@@ -163,6 +163,19 @@ static_assert(((kStartupPrefillTurboKdaFp16 | (1u << kStartupFingerprintTurboPre
               "a --turbo use_prefill_v7 bit aliases a live use_prefill_v7 bit");
 static_assert((kStartupPrefillTurboKdaFp16 & (1u << kStartupFingerprintTurboPrefillDynkBit)) == 0u,
               "KIMI_TURBO_KDA_FP16 and KIMI_TURBO_PREFILL_DYNK share a use_prefill_v7 bit");
+// use_prefill_v7 bit 4: KIMI_WIDE_DECODE_FAST compiled in (17..64-row batched steps run the decode forms with factored
+// Pre/Post-WHT MoE and single-pass Z2B). Other arithmetic for those steps' rows, so ranks must agree and the NVMe
+// fingerprint keeps the bit (it is not masked in startup_digest_fingerprint_input). A live use_prefill_v7 bit, not a
+// config_flags bit: config_flags bits 0..15 are all taken by the p151 packages (bits 16..31 hold the redo period),
+// and use_prefill_v7 bits 2, 3 and 24 are taken by their switches.
+constexpr uint32_t kStartupPrefillWideDecodeFast = 1u << 4;
+static_assert((kStartupPrefillWideDecodeFast &
+               (1u | (1u << 1) | (7u << 5) | (0xFFu << 8) | (0x3Fu << 16) | kStartupPrefillTurboFp8Mask |
+                (15u << 25) | (1u << 29) | (1u << 30) | (1u << 31) | (1u << 2) | (1u << 3) | (1u << 24))) == 0u,
+              "the KIMI_WIDE_DECODE_FAST use_prefill_v7 bit aliases a live, masked or reserved bit");
+static_assert((kStartupConfigTurboPrefillFp8Mask & (kStartupConfigTurboCmsWide | kStartupConfigTurboBatchEdv |
+                                                    kStartupConfigMoeDownQ1417 | (0xFFFFu << kStartupConfigOnePassForceRedoShift))) == 0u,
+              "config_flags bits of KIMI_TURBO_PREFILL_FP8 overlap other switches");
 
 constexpr size_t kStartupDigestFingerprintBytes = offsetof(StartupDigest, horizon_step_ms_bits);
 static_assert(kStartupDigestFingerprintBytes == 136u, "the NVMe fingerprint covers exactly the KIMIV807 layout");

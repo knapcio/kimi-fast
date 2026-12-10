@@ -681,11 +681,134 @@ void kimi_moe_group_dispatch_wide_kernel(
     if (tid == 0u) *d_num_groups = sm_ng;
 }
 
+#if KIMI_WIDE_DECODE_FAST
+__global__ __launch_bounds__(256)
+void kimi_moe_dec_prewht_rows_kernel(const __nv_bfloat16* __restrict__ x_latent,
+                                     const uint32_t* __restrict__ sign_in_mask,
+                                     float* __restrict__ x_wht, uint32_t m)
+{
+    moe_dec_prewht_warp(x_latent, sign_in_mask, x_wht, blockIdx.x * 8u + (threadIdx.x >> 5u), m);
+}
+
+void launch_moe_dec_prewht_rows(const __nv_bfloat16* x_latent, const MoeDecodeWht* wht,
+                                uint32_t m, cudaStream_t stream)
+{
+    if (!moe_dec_prewht_on(wht) || x_latent == nullptr || m == 0u) return;
+    if (m > KIMI_MOE_XWHT_ROWS) m = KIMI_MOE_XWHT_ROWS;
+    kimi_moe_dec_prewht_rows_kernel<<<(m * 28u + 7u) / 8u, 256u, 0u, stream>>>(
+        x_latent, wht->sign_in_mask, wht->x_wht, m);
+}
+
+// Fused single-launch wide dispatch + Pre-WHT: CTA 0 sorts picks into groups while CTAs 1..N run
+// moe_dec_prewht_warp (32 warps/CTA) in parallel across the remaining SMs (1 wave at M=48).
+__global__ __launch_bounds__(1024, 1)
+void kimi_moe_group_dispatch_wide_prewht_kernel(
+    const uint32_t* __restrict__ topk_ids,
+    const float* __restrict__ topk_gates,
+    ActiveExpertGroup* __restrict__ groups,
+    uint32_t* __restrict__ d_num_groups,
+    uint32_t M,
+    const __nv_bfloat16* __restrict__ x_latent,
+    const uint32_t* __restrict__ sign_in_mask,
+    float* __restrict__ x_wht)
+{
+    if (M > KIMI_MOE_WIDE_ROWS) M = KIMI_MOE_WIDE_ROWS;
+    if (blockIdx.x > 0u) {
+        moe_dec_prewht_warp(x_latent, sign_in_mask, x_wht,
+                            (blockIdx.x - 1u) * 32u + (threadIdx.x >> 5u), M);
+        return;
+    }
+    constexpr uint32_t MAX_SUB = KIMI_MOE_WIDE_ROWS / 8u;
+    const uint32_t tid  = threadIdx.x;
+    const uint32_t warp = tid >> 5u;
+    const uint32_t lane = tid & 31u;
+    const uint32_t total_picks = M * KIMI_TOP_K;
+
+    __shared__ uint32_t sm_cnt[KIMI_EXPERTS];
+    __shared__ uint16_t sm_base[KIMI_EXPERTS];
+    __shared__ uint32_t sm_chunk[32];
+    __shared__ uint32_t sm_ng;
+
+    for (uint32_t e = tid; e < KIMI_EXPERTS; e += blockDim.x) sm_cnt[e] = 0u;
+    __syncthreads();
+
+    uint32_t e = 0xFFFFFFFFu, pos = 0xFFFFFFFFu;
+    float g = 0.0f;
+    if (tid < total_picks) {
+        e = topk_ids[tid];
+        g = topk_gates[tid];
+        if (e < KIMI_EXPERTS) pos = atomicAdd(&sm_cnt[e], 1u);
+    }
+    __syncthreads();
+
+    if (warp < KIMI_EXPERTS / 32u) {
+        const uint32_t ee  = warp * 32u + lane;
+        const uint32_t nge = min((sm_cnt[ee] + 7u) >> 3u, MAX_SUB);
+        uint32_t inc = nge;
+#pragma unroll
+        for (uint32_t o = 1u; o < 32u; o <<= 1u) {
+            uint32_t v = __shfl_up_sync(0xFFFFFFFFu, inc, o);
+            if (lane >= o) inc += v;
+        }
+        sm_base[ee] = static_cast<uint16_t>(inc - nge);
+        if (lane == 31u) sm_chunk[warp] = inc;
+    }
+    __syncthreads();
+    if (warp == 0u) {
+        const uint32_t cv = (lane < KIMI_EXPERTS / 32u) ? sm_chunk[lane] : 0u;
+        uint32_t inc = cv;
+#pragma unroll
+        for (uint32_t o = 1u; o < 32u; o <<= 1u) {
+            uint32_t v = __shfl_up_sync(0xFFFFFFFFu, inc, o);
+            if (lane >= o) inc += v;
+        }
+        __syncwarp();
+        if (lane < KIMI_EXPERTS / 32u) sm_chunk[lane] = inc - cv;
+        if (lane == 31u) sm_ng = inc;
+    }
+    __syncthreads();
+    if (warp < KIMI_EXPERTS / 32u) {
+        const uint32_t ee   = warp * 32u + lane;
+        const uint32_t cnt  = sm_cnt[ee];
+        const uint32_t base = sm_chunk[warp] + sm_base[ee];
+        sm_base[ee] = static_cast<uint16_t>(base);
+        const uint32_t nge = min((cnt + 7u) >> 3u, MAX_SUB);
+        for (uint32_t q = 0u; q < nge; q++) {
+            groups[base + q].expert_id = ee;
+            groups[base + q].nr        = min(cnt - 8u * q, 8u);
+        }
+    }
+    __syncthreads();
+
+    if (pos < 8u * MAX_SUB && e < KIMI_EXPERTS) {
+        const uint32_t gidx = uint32_t(sm_base[e]) + (pos >> 3u);
+        const uint32_t lp   = pos & 7u;
+        groups[gidx].row_ids[lp] = tid >> 4u;
+        groups[gidx].gates[lp]   = g;
+        groups[gidx].k_slots[lp] = static_cast<uint8_t>(tid & 15u);
+    }
+    if (tid == 0u) *d_num_groups = sm_ng;
+}
+#endif
+
 void launch_moe_group_dispatch_wide(
     const uint32_t* topk_ids, const float* topk_gates,
     ActiveExpertGroup* groups, uint32_t* d_num_groups,
-    uint32_t m, cudaStream_t stream)
+    uint32_t m, cudaStream_t stream,
+    const MoeDecodeWht* wht, const __nv_bfloat16* x_latent)
 {
+#if KIMI_WIDE_DECODE_FAST
+    if (m > 0u && moe_dec_prewht_on(wht) && x_latent != nullptr) {
+        const uint32_t mc = min(m, KIMI_MOE_WIDE_ROWS);
+        const uint32_t n_wht_ctas = (mc * 28u + 31u) / 32u;
+        kimi_moe_group_dispatch_wide_prewht_kernel<<<1u + n_wht_ctas, KIMI_MOE_WIDE_ROWS * KIMI_TOP_K, 0, stream>>>(
+            topk_ids, topk_gates, groups, d_num_groups, mc, x_latent, wht->sign_in_mask, wht->x_wht);
+        return;
+    }
+#else
+    (void)wht;
+    (void)x_latent;
+#endif
     kimi_moe_group_dispatch_wide_kernel<<<1, KIMI_MOE_WIDE_ROWS * KIMI_TOP_K, 0, stream>>>(
         topk_ids, topk_gates, groups, d_num_groups, m);
 }
@@ -1953,6 +2076,15 @@ static void moe_down_quadob_launch(
                                               out, nullptr);
 }
 
+void launch_moe_reduce_topk16_f32(const float* partials, const uint32_t* ids, float* accum,
+                                 const KimiStepState* state, uint32_t rows, const uint32_t* mask,
+                                 uint32_t max_groups, cudaStream_t stream) {
+    const uint32_t grid_m = rows > 0u ? rows : KIMI_MAX_DECODE_M;
+    const dim3 grid(KIMI_ROUTED_HIDDEN / 256u, grid_m);  // 14 x M
+    moe_launch_opt_pdl(max_groups * 14u <= KIMI_PDL_MAX_MOE_TASKS, grid, dim3(64u), stream,
+                       kimi_moe_reduce_topk16_f32_kernel, partials, ids, accum, state, rows, mask);
+}
+
 static void moe_down_quadob_impl(
     const uint32_t* down_btab, const uint8_t* moe_blobs, const ActiveExpertGroup* groups,
     const uint32_t* d_num_groups, uint32_t max_groups, float* out_accum, cudaStream_t stream, float* moe_partials,
@@ -1972,17 +2104,16 @@ static void moe_down_quadob_impl(
                                       moe_partials, pw_mags, use_pdl, q14);
     }
     if (moe_partials != nullptr && !skip_reduce) {
-        uint32_t grid_m = (explicit_m > 0u) ? explicit_m : KIMI_MAX_DECODE_M;
-        dim3 rgrid(KIMI_ROUTED_HIDDEN / 256u, grid_m);  // 14 x M
 #if KIMI_MOE_DOWN_Q1417
         if (q14) {
+            uint32_t grid_m = (explicit_m > 0u) ? explicit_m : KIMI_MAX_DECODE_M;
+            dim3 rgrid(KIMI_ROUTED_HIDDEN / 256u, grid_m);  // 14 x M
             moe_launch_opt_pdl(use_pdl, rgrid, dim3(64u), stream, kimi_moe_reduce_q1417_kernel,
                                moe_partials, out_accum, d_state, explicit_m, so);
             return;
         }
 #endif
-        moe_launch_opt_pdl(use_pdl, rgrid, dim3(64u), stream, kimi_moe_reduce_topk16_f32_kernel,
-                           moe_partials, topk_ids, out_accum, d_state, explicit_m, so);
+        launch_moe_reduce_topk16_f32(moe_partials, topk_ids, out_accum, d_state, explicit_m, so, max_groups, stream);
     }
 }
 
