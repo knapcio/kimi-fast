@@ -48,14 +48,21 @@ extern "C" {
 //    tail follows its source for 16 tokens (spec_boost_v7/copy_index.hpp), which changes the verify shapes every
 //    rank executes. A build with the gate off keeps 6, so the two settings refuse to start together. Taken by the
 //    engine.
-// 8: batched copy drafting (spec_boost_v7/seq_sam.hpp): a skeleton branch needs a match over the longest skeleton
-//    window (kSeqSamSkeletonMinWindow), and the fused tree may hold more nodes than the drafted tree only for a match
-//    of kSeqSamPadMinMatch tokens, which changes the draft trees every rank verifies. With the wide-copy gate off the
-//    same change is 9 (was 6). Taken by the engine.
+// 8: a head page (logical page < 8) that finds the replicated pool short evicts the oldest unpinned prefix-cache
+//    leaves whose replicated page only the cache references (SchedEngine::ensure_admission), so cached short requests
+//    no longer keep later sequences on sharded head pages. 9: the same with the wide-copy gate off (not 7, which the
+//    gate-on build without this eviction uses).
+// 10: batched copy drafting takes a skeleton (identifier-renaming) match only over the longest skeleton window
+//    (KIMI_BATCH_SAM_SKELETON_FLOOR=1, spec_boost_v7/seq_sam.hpp), which changes the draft trees every rank verifies.
+//    11: the same with the wide-copy gate off. The floor switched off keeps 8 / 9.
 #ifndef KIMI_WIDE_COPY_GATE
 #define KIMI_WIDE_COPY_GATE 1
 #endif
-#define SCHED_V7_DECISION_POLICY_VERSION ((KIMI_WIDE_COPY_GATE) ? 8u : 9u)
+#ifndef KIMI_BATCH_SAM_SKELETON_FLOOR
+#define KIMI_BATCH_SAM_SKELETON_FLOOR 1  // default also in spec_boost_v7/seq_sam.hpp
+#endif
+#define SCHED_V7_DECISION_POLICY_VERSION \
+    ((KIMI_BATCH_SAM_SKELETON_FLOOR) ? ((KIMI_WIDE_COPY_GATE) ? 10u : 11u) : ((KIMI_WIDE_COPY_GATE) ? 8u : 9u))
 //
 // One prefill pass per follow-up turn (compile time, `-DKIMI_PREFILL_ONE_PASS=0|1`, default 1; prefill_plan.h).
 // 1: once the rest of a sharded-path prompt fits in one chunk it runs as one forward pass, with the KDA checkpoints of
