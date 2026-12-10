@@ -2895,6 +2895,201 @@ static int test_deep_chain() {
 }
 #endif
 
+// A decode shape is known independently of the profile line. A zero row count denotes prompt processing.
+struct ProfileTestShape {
+    uint32_t rows, cap, context;
+    const char* path;
+    bool stochastic = false;
+};
+
+static bool profile_line_matches(const char* line, ProfileTestShape shape, uint32_t streams) {
+    uint32_t rows = 0, cap = 0, n = 0, ctx = 0;
+    double sum = 0, wall = 0;
+    char path[16]{};
+    const char* group = std::strstr(line, " | path=");
+    return std::sscanf(line, "[kimi_fast r0 v7 profile M=%u(cap=%u)] sum=%lf ms", &rows, &cap, &sum) == 3 &&
+           group && std::sscanf(group, " | path=%15s streams=%u ctx=%u wall_ms=%lf", path, &n, &ctx, &wall) == 4 &&
+           rows == shape.rows && cap == shape.cap && ctx == shape.context && n == streams &&
+           std::strcmp(path, shape.path) == 0 && sum > 0 && wall > 0 && std::strstr(group, " sample=");
+}
+
+using ProfileTokens = std::vector<std::vector<uint32_t>>;
+
+struct ProfileTestRun {
+    KimiFastHandle* h;
+    bool enabled;
+    uint32_t every;
+    ProfileTokens& emitted;
+    uint32_t step = 0;
+
+    // Replay captured stderr even on failure. Keep the sequence and step boundaries in the token oracle.
+    bool run_step(uint32_t* ids, uint32_t streams, ProfileTestShape shape) {
+        const bool decode = shape.rows != 0;
+        if (decode) ++step;
+        const bool expect = enabled && decode && (every ? step % every == 0 : step == 4);
+        std::unique_ptr<FILE, decltype(&std::fclose)> log(std::tmpfile(), &std::fclose);
+        if (!log) return false;
+        std::fflush(stderr);
+        const int saved = dup(STDERR_FILENO);
+        if (saved < 0) return false;
+        if (dup2(fileno(log.get()), STDERR_FILENO) < 0) { close(saved); return false; }
+        KimiBatchSeqResult results[2]{};
+        uint32_t tail[2][KIMI_BATCH_TAIL_TOKENS]{};
+        const int32_t rc = kimi_fast_batch_step_wide(h, ids, streams, results, shape.rows > 16 ? tail : nullptr);
+        std::fflush(stderr);
+        const bool restored = dup2(saved, STDERR_FILENO) >= 0;
+        close(saved);
+        if (!restored) return false;
+        std::rewind(log.get());
+        uint32_t lines = 0;
+        bool ok = rc == KIMI_BATCH_OK;
+        char line[2048];
+        while (std::fgets(line, sizeof(line), log.get())) {
+            std::fputs(line, stderr);
+            if (!std::strstr(line, "v7 profile")) continue;
+            ++lines;
+            ok &= expect && profile_line_matches(line, shape, streams);
+        }
+        for (uint32_t i = 0; i < streams; ++i) {
+            const auto& r = results[i];
+            if (r.status || r.num_tokens > KIMI_MAX_VERIFY_ROWS) return false;
+            if (decode) {
+                const uint32_t drafts = streams == 1 ? shape.rows - 1u : 0u;
+                if (r.drafted_tokens != drafts || r.accepted_draft_tokens > drafts ||
+                    r.num_tokens != r.accepted_draft_tokens + 1u ||
+                    (streams == 1 && r.kv_pos != shape.context + r.num_tokens)) {
+                    std::fprintf(stderr, "profile step %u seq %u: ctx=%u drafted=%u expected=%u accepted=%u emitted=%u kv_pos=%u\n",
+                                 step, ids[i], shape.context, r.drafted_tokens, drafts,
+                                 r.accepted_draft_tokens, r.num_tokens, r.kv_pos);
+                    return false;
+                }
+            }
+            auto& out = emitted.emplace_back();
+            for (uint32_t k = 0; k < r.num_tokens; ++k)
+                out.push_back(k < KIMI_BATCH_MAX_STEP_TOKENS ? r.tokens[k] : tail[i][k - KIMI_BATCH_MAX_STEP_TOKENS]);
+        }
+        if (expect && h->eng->profile) {
+            const auto& spans = h->eng->profile->spans;
+            auto recorded = [&](kimi::ProfileAcc::Bucket bucket) {
+                return std::any_of(spans.begin(), spans.end(), [&](const auto& span) { return span.bucket == bucket; });
+            };
+            ok &= recorded(kimi::ProfileAcc::B_SAMPLE) == shape.stochastic;
+            if (shape.context >= KIMI_IDX_KEEP) ok &= recorded(kimi::ProfileAcc::B_MLA_ATTN);
+            if (shape.rows > 16 && h->eng->layers[1].moe_tp6_buf.ptr) ok &= recorded(kimi::ProfileAcc::B_DISPATCH);
+        }
+        if (!ok || lines != uint32_t(expect)) {
+            std::fprintf(stderr, "profile step %u failed: streams=%u rows=%u ctx=%u rc=%d lines=%u expected=%u\n",
+                         step, streams, shape.rows, shape.context, rc, lines, uint32_t(expect));
+            return false;
+        }
+        return true;
+    }
+
+    bool prefill(uint32_t* ids, uint32_t streams) {
+        for (uint32_t i = 0; i < 128; ++i) {
+            if (!run_step(ids, streams, {})) return false;
+            if (std::all_of(ids, ids + streams, [&](uint32_t id) { return h->eng->batch_seqs[id].in_decode; }))
+                return true;
+        }
+        return false;
+    }
+
+    bool acquire(const std::vector<uint32_t>& prompt, uint32_t& id, float temp = 0) {
+        uint32_t hit = 0;
+        return !kimi_fast_seq_acquire(h, prompt.data(), uint32_t(prompt.size()), 42, temp, 1, 64, &id, &hit);
+    }
+
+    bool exercise() {
+        const std::vector<uint32_t> short_prompt{791, 1001, 123};
+        uint32_t ids[2]{};
+        if (!acquire(short_prompt, ids[0], 0.7f) || !prefill(ids, 1)) return false;
+        std::vector<uint32_t> scalar;
+        for (uint32_t i = 0; i < 25; ++i) {
+            if (!run_step(ids, 1, {1, 1, 3 + i, "c1", true})) return false;
+            scalar.push_back(emitted.back()[0]);
+        }
+        if (kimi_fast_seq_release(h, ids[0])) return false;
+        if (!acquire({791, 121}, ids[0]) || !acquire({791, 122}, ids[1]) || !prefill(ids, 2)) return false;
+        const uint64_t captures = h->eng->batch_graph_stats.captures;
+        for (uint32_t i = 0; i < 4; ++i) {
+            if (!run_step(ids, 2, {2, 4, 2 + i, "batch"})) return false;
+            if (h->eng->batch_graph_stats.captures != captures + 1) {
+                std::fprintf(stderr, "Expected cold capture on first two-stream decode, step %u\n", i + 1);
+                return false;
+            }
+        }
+        for (auto id : ids) if (kimi_fast_seq_release(h, id)) return false;
+
+        std::vector<uint32_t> long_prompt(2047);
+        for (uint32_t i = 0; i < long_prompt.size(); ++i) long_prompt[i] = 1000 + i;
+        if (!acquire(long_prompt, ids[0], 0.7f) || !prefill(ids, 1)) return false;
+        for (uint32_t i = 0; i < 4; ++i)
+            if (!run_step(ids, 1, {1, 1, 2047 + i, "c1", true})) return false;
+        if (kimi_fast_seq_release(h, ids[0])) return false;
+
+        if (!acquire(short_prompt, ids[0], 0.7f) || !prefill(ids, 1)) return false;
+        // Supply a 24-row proposal as in CTRL_BATCH_STEP. Verification can reject a scalar
+        // prediction. Only the matching children and one target token advance the context.
+        auto& m = h->eng->batch_seqs[ids[0]];
+        m.copy_history_len = uint32_t(m.all_tokens.size());
+        m.copy_count = 24;
+        std::copy_n(scalar.data(), 23, m.copy_tokens);
+        if (!run_step(ids, 1, {24, 24, 3, "wide", true})) return false;
+        const auto& wide = emitted.back();
+        const uint32_t accepted = uint32_t(wide.size()) - 1u;
+        if (!std::equal(wide.begin(), wide.end() - 1, scalar.begin()) ||
+            (accepted < 23u && wide.back() == scalar[accepted])) return false;
+        const uint32_t next_context = uint32_t(short_prompt.size() + wide.size());
+        if (!run_step(ids, 1, {1, 1, next_context, "c1", true}) ||
+            kimi_fast_seq_release(h, ids[0])) return false;
+
+        // A 16-token prefill alongside one decoder uses tiled MoE and the narrow Gumbel readback.
+        if (!acquire({91, 92, 93}, ids[0], 0.7f) || !prefill(ids, 1) ||
+            !acquire(std::vector<uint32_t>(16, 94), ids[1], 0.7f)) return false;
+        if (!run_step(ids, 2, {17, 17, 3, "wide", true}) ||
+            !run_step(ids, 2, {2, 2, 16, "batch", true})) return false;
+        for (auto id : ids) if (kimi_fast_seq_release(h, id)) return false;
+        return true;
+    }
+};
+
+static bool run_profile_cases(bool enabled, uint32_t every, ProfileTokens& tokens) {
+    KimiFastConfig cfg{};
+    cfg.pack_path = get_model_dir();
+    cfg.world_size = 1;
+    cfg.max_context = 4096;
+    cfg.enable_dspark = 1;  // enables wide copy verification, including received proposals
+    KimiFastHandle* raw = nullptr;
+    if (kimi_fast_init(&cfg, &raw) != KIMI_FAST_OK) return false;
+    std::unique_ptr<KimiFastHandle, decltype(&kimi_fast_free)> h(raw, kimi_fast_free);
+    return bool(h->eng->profile) == enabled && ProfileTestRun{raw, enabled, every, tokens}.exercise();
+}
+
+static int test_profile_steps() {
+    setenv("KIMI_FAST_LAYERS", "4", 1);
+    setenv("KIMI_FAST_BATCH_SPEC", "0", 1);
+    setenv("KIMI_FAST_SAM", "1", 1);
+    setenv("KIMI_FAST_SAM_BYPASS", "1", 1);  // copy_rows must admit the injected proposal
+    setenv("KIMI_FAST_SPEC_BUDGET", "1", 1);  // scalar reference for the wide proposal
+    const char* flag = std::getenv("KIMI_FAST_PROFILE");
+    const bool enabled = flag && flag[0] == '1';
+    const char* interval = std::getenv("KIMI_FAST_PROFILE_EVERY");
+    uint32_t every = 0;
+    if (!kimi::parse_profile_every(interval, every)) return 1;
+    ProfileTokens reference, sampled;
+    if (!enabled) return run_profile_cases(false, every, reference) ? 0 : 1;
+    // A fresh engine for each configuration keeps the graph and scheduler caches independent.
+    unsetenv("KIMI_FAST_PROFILE");
+    if (!run_profile_cases(false, every, reference)) return 1;
+    setenv("KIMI_FAST_PROFILE", "1", 1);
+    if (!run_profile_cases(true, every, sampled) || sampled != reference) {
+        std::fputs("Profiled decode differs from the profiling-off run\n", stderr);
+        return 1;
+    }
+    std::puts("Decode profile cadence, shapes and token IDs passed");
+    return 0;
+}
+
 int main(int argc, char** argv) {
     if (argc == 2 && std::strcmp(argv[1], "--d2-sibling") == 0) {
 #if KIMI_TREE_D2_SIBLING
@@ -2973,6 +3168,7 @@ int main(int argc, char** argv) {
         return 2;
 #endif
     }
+    if (argc == 2 && std::strcmp(argv[1], "--profile") == 0) return test_profile_steps();
     if (argc == 2 && std::strcmp(argv[1], "--wide") == 0) return test_wide_verify();
 #if KIMI_DSPARK_CTX_WITH_TIP
     if (argc == 2 && !std::strcmp(argv[1], "--tip-window")) return test_tip_release_reacquire();

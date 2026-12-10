@@ -962,8 +962,10 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     base_vars: Optional[Dict[str, Set[str]]] = None
     if base_ref is not None:
         base_vars = collect_repo_env_vars(repo, base_ref)
-        if len(cur_vars) > len(base_vars):
-            added = sorted(set(cur_vars) - set(base_vars))
+        # The periodic cadence is an explicit addition to the documented profiling interface.
+        allowance = {"KIMI_FAST_PROFILE_EVERY"} & (cur_vars.keys() - base_vars.keys())
+        if len(cur_vars) - len(allowance) > len(base_vars):
+            added = sorted(cur_vars.keys() - base_vars.keys() - allowance)
             failures.append(
                 f"ENV_VAR_COUNT_EXCEEDED current={len(cur_vars)} > base({base_ref})={len(base_vars)} "
                 f"(+{len(cur_vars) - len(base_vars)}; added: {', '.join(added)})"

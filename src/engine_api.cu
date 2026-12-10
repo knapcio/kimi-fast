@@ -36,7 +36,7 @@ uint64_t g_spec_step_log_steps = 0u;
 
 KimiFastStatus run_dynamic_ctx_v6_sharded_pass_ex(
     KimiEngine* eng, uint32_t sid, const KimiStepState& eff_state, bool with_head,
-    bool scratch_already_synced);
+    bool scratch_already_synced, ProfileAcc* prof);
 #if KIMI_SHORT_SUFFIX_DECODE_PASS
 KimiFastStatus run_short_suffix_pass(KimiEngine& e, const KimiStepState& state, bool with_head);
 #endif
@@ -611,6 +611,23 @@ struct EngineInit {
         return KIMI_FAST_OK;
     }
 
+    KimiFastStatus init_profile() {
+        const char* value = std::getenv("KIMI_FAST_PROFILE_EVERY");
+        uint32_t every = 0;
+        if (!kimi::parse_profile_every(value, every)) {
+            std::fprintf(stderr, "[kimi_fast r%u] KIMI_FAST_PROFILE_EVERY='%s' requires an integer in [1, 4294967295]\n",
+                         cfg->rank, value);
+            return KIMI_FAST_ERR_INVALID_ARG;
+        }
+        const char* enabled = std::getenv("KIMI_FAST_PROFILE");
+        if (!enabled || enabled[0] != '1' || (!every && cfg->rank != 0u)) return KIMI_FAST_OK;
+        if (cfg->pack_path && cfg->pack_path[0]) {
+            eng->profile = std::make_unique<kimi::ProfileAcc>();
+            eng->profile->every = every;
+        }
+        return KIMI_FAST_OK;
+    }
+
     KimiFastStatus read_options() {
         const char* env_layers = std::getenv("KIMI_FAST_LAYERS");
         if (env_layers) {
@@ -648,9 +665,6 @@ struct EngineInit {
         }
         if (const char* es = std::getenv("KIMI_FAST_SEED"); es && es[0] != '\0') {
             eng->sampling_seed = std::strtoull(es, nullptr, 10);
-        }
-        if (const char* ep = std::getenv("KIMI_FAST_PROFILE"); ep && ep[0] == '1') {
-            eng->profile_on = true;
         }
         if (const char* eb = std::getenv("KIMI_FAST_DEBUG_BCAST_TREE"); eb && eb[0] == '1') {
             eng->debug_bcast_tree = true;
@@ -1627,6 +1641,7 @@ struct EngineInit {
             if (w->sign_in_mask) local_d.moe_wht_in_layers[l >> 5u] |= 1u << (l & 31u);
             if (w->sign_out_mask) local_d.moe_wht_out_layers[l >> 5u] |= 1u << (l & 31u);
         }
+        kimi::startup_digest_set_profile(local_d, eng->profile.get());
         fill_digest_dspark_prior();
     }
 
@@ -2142,6 +2157,8 @@ struct EngineInit {
     KimiFastStatus reserve_copy_arena(bool host_ok) {
         const bool reserve_arena = eng->sched != nullptr;
         try {
+            if (host_ok && eng->profile && !eng->cfg.rank)
+                host_ok = eng->profile->reserve(eng->num_layers);
             if (host_ok && eng->cfg.rank != 0u && eng->has_ctrl) {
                 eng->follower_tok_buf.reserve(std::max<uint32_t>(eng->max_context_tokens, kFollowerPrefillMaxTokens));
             }
@@ -2302,7 +2319,9 @@ static KimiFastStatus kimi_fast_init_impl(const KimiFastConfig* cfg, uint32_t en
         EngineInit init{eng, cfg, enable_turbo};
         // Allocated before the final startup vote (reserve_copy_arena), which then also covers it.
         std::unique_ptr<KimiFastHandle> h(new (std::nothrow) KimiFastHandle{eng});
-        auto rc = init.init_streams_and_buffers();
+        auto rc = init.init_profile();
+        if (rc != KIMI_FAST_OK) { delete eng; return rc; }
+        rc = init.init_streams_and_buffers();
         if (rc != KIMI_FAST_OK) return rc;
 
         if (cfg->pack_path && cfg->pack_path[0] != '\0') {
@@ -3311,12 +3330,19 @@ KimiFastStatus exec_verify_local(kimi::KimiEngine* eng, const KimiStepState* hos
     uint32_t sam_bypassed = 0u;
     const bool is_gumbel = (eng->sampling_temp > 0.0f);
 
+    auto* profile = eng->profile.get();
+    kimi::ProfileAcc* prof = nullptr;
+    if (eng->graphs_captured && profile && profile->every && profile->advance()) {
+        prof = profile;
+        prof->begin("c1");
+    }
     if (run_dspark_spec) {
 #if KIMI_TREE_D2_SIBLING
         // A later scheduler call can supply a wide result buffer for this same request.
         const bool can_copy = scheduler_backed && eng->sam_enabled && eng->sam_bypass_enabled;
         dspark_tree_enable_d2_sibling(eng->dspark_ctx, !eng->edv_max_u && !can_copy);
 #endif
+        auto draft_start = prof ? prof->mark(eng->stream_main) : nullptr;
         KimiFastStatus drc = c1_build_spec_draft(eng, host_state,
 #if KIMI_TREE_DEEP_CHAIN
             eng->deep_allowed(scheduler_backed, host_state->seq_id) ? kimi::spec_boost::spec_horizon_row_cap(
@@ -3324,6 +3350,7 @@ KimiFastStatus exec_verify_local(kimi::KimiEngine* eng, const KimiStepState* hos
 #endif
             spec_cap, is_gumbel, eff_state, draft_tree, sam_stats, sam_bypassed, out_draft_ms);
         if (drc != KIMI_FAST_OK) return drc;
+        kimi::ProfileAcc::cut(prof, draft_start, eng->stream_main, kimi::ProfileAcc::B_DRAFT);
     }
 
     if (!validate_tree_topology(eff_state)) {
@@ -3364,8 +3391,8 @@ KimiFastStatus exec_verify_local(kimi::KimiEngine* eng, const KimiStepState* hos
         if (use_dynamic_dsa) {
             // Long-context (> 2048): exact ctx_v6 causal Top-2048 DSA (sharded sched_v7 OR replicated pool)!
             KimiFastStatus drc = use_sharded_dyn
-                ? kimi::run_dynamic_ctx_v6_sharded_pass_ex(eng, eff_state.seq_id, eff_state, true, sharded_scratch_synced)
-                : eng->run_dynamic_ctx_v6_pass(eff_state, true);
+                ? kimi::run_dynamic_ctx_v6_sharded_pass_ex(eng, eff_state.seq_id, eff_state, true, sharded_scratch_synced, prof)
+                : eng->run_dynamic_ctx_v6_pass(eff_state, true, prof);
             if (drc != KIMI_FAST_OK) return drc;
             eng->last_verify_tap_preproj = eng->dspark_tap_overlap_active_for_pass(true);
             eng->has_pending_tree_commit = true;
@@ -3376,13 +3403,14 @@ KimiFastStatus exec_verify_local(kimi::KimiEngine* eng, const KimiStepState* hos
             if (!eng->ensure_static_graph_synced(eff_state.active_rows, use_m1_inplace, is_gumbel, &ge, short_decode)) {
                 return KIMI_FAST_ERR_CUDA;
             }
-            bool do_profile = (eng->profile_on && !eng->profile_done && eng->cfg.rank == 0u &&
-                               eng->profile_step_cnt == 3u);
-            if (eng->profile_on && !eng->profile_done && eng->cfg.rank == 0u) eng->profile_step_cnt++;
+            if (profile && !profile->every && profile->advance()) {
+                prof = profile;
+                prof->begin("c1");
+            }
             KimiFastStatus launch_rc = KIMI_FAST_OK;
-            if (do_profile) {
-                launch_rc = eng->run_profiled_pass(eff_state.active_rows, use_m1_inplace, !use_m1_inplace, !is_gumbel, short_decode);
-                eng->profile_done = true;
+            if (prof) {
+                launch_rc = eng->run_profiled_pass(eff_state.active_rows, use_m1_inplace, !use_m1_inplace, !is_gumbel, prof,
+                                                   short_decode);
             } else if (cudaGraphLaunch(ge, eng->stream_main) != cudaSuccess) {
                 launch_rc = KIMI_FAST_ERR_CUDA;
             }
@@ -3413,9 +3441,16 @@ KimiFastStatus exec_verify_local(kimi::KimiEngine* eng, const KimiStepState* hos
                 eng->has_pending_tree_commit = true;
             }
         }
+        if (prof) {
+            prof->context = eff_state.kv_len;
+            prof->streams = 1u;
+            prof->rows = eff_state.active_rows;
+            prof->cap = use_dynamic_dsa ? prof->rows : eng->verify_caps[eng->verify_bucket(prof->rows, use_m1_inplace)];
+        }
         // v7 Zero-RDMA Sharded FP64 Philox4x32 Gumbel-Max (T > 0, output-identical to no-draft decode)
         // P0 #1 FIX: Philox RNG position MUST be kv_len + depth[i] (NOT positions[i] == kv_len + row_index!)
         // so sibling nodes at depth d share the exact coupled draw for position kv_len + d!
+        kimi::ProfileStages sampling{is_gumbel ? prof : nullptr, eng->stream_main};
         if (is_gumbel) {
             uint64_t rng_pos[KIMI_MAX_DECODE_M] = {};
             if (!spec_tree_rng_positions(eff_state.tree_parent, eff_state.active_rows, eff_state.kv_len, rng_pos)) {
@@ -3431,6 +3466,7 @@ KimiFastStatus exec_verify_local(kimi::KimiEngine* eng, const KimiStepState* hos
                             cudaMemcpyDeviceToHost, eng->stream_main) != cudaSuccess) {
             return KIMI_FAST_ERR_CUDA;
         }
+        sampling.cut(kimi::ProfileAcc::B_SAMPLE);
     }
 
     if (run_dspark_spec) {
@@ -6987,10 +7023,10 @@ static KimiFastStatus single_stream_exception_status(KimiFastHandle* h, KimiFast
 KimiFastStatus kimi_fast_step_verify(KimiFastHandle* h, const KimiStepState* host_state,
                                      uint32_t* out_accepted_tokens, uint32_t* out_num_accepted) {
     try {
-    if (!h || !h->eng || !host_state || !validate_tree_topology(*host_state)) {
-        return KIMI_FAST_ERR_INVALID_ARG;
-    }
+    if (!h || !h->eng) return KIMI_FAST_ERR_INVALID_ARG;
     auto* eng = h->eng;
+    if (eng->profile) eng->profile->start_wall();
+    if (!host_state || !validate_tree_topology(*host_state)) return KIMI_FAST_ERR_INVALID_ARG;
     // exec_verify_local rejects a verified row at or past the context capacity; followers treat that as fatal, so
     // reject before broadcasting. The caller's positions are verified only when the step does not draft.
     const uint32_t ss_spec_cap = kimi::spec_boost::spec_horizon_row_cap(
@@ -7031,6 +7067,10 @@ KimiFastStatus kimi_fast_step_verify(KimiFastHandle* h, const KimiStepState* hos
                          eng->timing_steps, eng->sum_draft_ms / n, eng->sum_gpu_ms / n, tot,
                          avg_toks, (avg_toks * 1000.0) / tot);
         }
+    }
+    if (rc == KIMI_FAST_OK && eng->profile && !eng->profile->report(eng->stream_main, eng->stream_side)) {
+        if (out_num_accepted) *out_num_accepted = 0;
+        return single_stream_exception_status(h, KIMI_FAST_ERR_CUDA);
     }
     return rc;
     } catch (const std::bad_alloc&) {
@@ -7442,11 +7482,11 @@ int32_t kimi_fast_batch_step_wide(
     KimiBatchSeqResult* out_results, uint32_t (*tail)[KIMI_BATCH_TAIL_TOKENS])
 {
     try {
-    if (!h || !h->eng || !active_seqs || n_active == 0u || n_active > KIMI_BATCH_MAX_CONCURRENCY || !out_results) {
-        return KIMI_BATCH_ERR_INVALID_ARG;
-    }
+    if (!h || !h->eng) return KIMI_BATCH_ERR_INVALID_ARG;
     auto* eng = h->eng;
-    if (!eng->sched || n_active > eng->max_concurrency) return KIMI_BATCH_ERR_INVALID_ARG;
+    if (eng->profile) eng->profile->start_wall();
+    if (!active_seqs || !out_results || !eng->sched || n_active == 0u ||
+        n_active > KIMI_BATCH_MAX_CONCURRENCY || n_active > eng->max_concurrency) return KIMI_BATCH_ERR_INVALID_ARG;
     uint8_t seen_seq[SCHED_MAX_SEQS] = {};
     for (uint32_t i = 0u; i < n_active; i++) {
         uint32_t sid = active_seqs[i];
@@ -7490,6 +7530,13 @@ int32_t kimi_fast_batch_step_wide(
             gs[KIMI_BATCH_GSTAT_C1_REPLAYS]     = eng->c1_graph_stats.replays;
             gs[KIMI_BATCH_GSTAT_BATCH_CAPTURES] = eng->batch_graph_stats.captures;
             gs[KIMI_BATCH_GSTAT_BATCH_REPLAYS]  = eng->batch_graph_stats.replays;
+        }
+    }
+    if (rc == KIMI_BATCH_OK && eng->profile && !eng->profile->report(eng->stream_main, eng->stream_side)) {
+        rc = acquire_exception_status(h, KIMI_BATCH_ERR_CUDA);
+        for (uint32_t i = 0; i < n_active; ++i) {
+            out_results[i].num_tokens = 0;
+            out_results[i].status = rc;
         }
     }
     return rc;

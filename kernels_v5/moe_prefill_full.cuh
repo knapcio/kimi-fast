@@ -66,6 +66,7 @@ bool launch_moe_prefill_full(
     MoePrefillScratch& sc,
     cudaStream_t stream = nullptr,
     uint32_t* out_num_tiles = nullptr,
-    kimi::MoeLayout layout = kimi::MoeLayout::Full);  // bit-identical results for both expert layouts
+    kimi::MoeLayout layout = kimi::MoeLayout::Full,
+    cudaEvent_t grouped = nullptr);  // optional timing boundary after expert grouping
 
 }  // namespace kimi_v5

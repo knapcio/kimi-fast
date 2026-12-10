@@ -42,6 +42,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <memory>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -640,7 +641,7 @@ struct BatchExecArena {
     void free();
 };
 
-struct ProfileAcc {
+struct ProfileAcc : ProfileSchedule {
     enum Bucket : uint32_t {
         B_EMBED = 0, B_ATTN_RES, B_KDA_DENSE, B_KDA_CORE, B_MLA_DENSE, B_MLA_ATTN,
         B_O_PROJ, B_COMM_ATTN, B_DENSE_FFN, B_RTR_DOWN, B_COMM_DR, B_MOE,
@@ -648,58 +649,133 @@ struct ProfileAcc {
 #if KIMI_MOE_DOWN_PIPELINED
         B_DOWN_CMS,
 #endif
-        B_COUNT
+        B_DISPATCH, B_DRAFT, B_KV_KDA_COMMIT, B_SAMPLE, B_SHARED_SIDE, B_COUNT
     };
+    using Clock = std::chrono::steady_clock;
     struct Span { cudaEvent_t a; cudaEvent_t b; Bucket bucket; };
     std::vector<cudaEvent_t> pool;
     std::vector<Span> spans;
-    std::vector<Span> side_spans;
+    size_t used = 0;
+    bool overflow = false;
+    cudaError_t event_error = cudaSuccess;
+    double draft_host_ms = 0, mirror_host_ms = 0;
+    Clock::time_point started{};
+    uint32_t rows = 0, cap = 0, streams = 0, context = 0;
+    const char* path = nullptr;
 
+    ~ProfileAcc() { for (auto e : pool) if (e) cudaEventDestroy(e); }
+
+    bool reserve(uint32_t layers) {
+        // Per-layer main and side boundaries, plus the drafter, upload, head and commit.
+        // The last two events are reserved for step completion even if stage storage fills.
+        pool.resize(32u * layers + 128u);
+        spans.reserve(pool.size());
+        for (auto& e : pool) if (cudaEventCreate(&e) != cudaSuccess) return false;
+        return true;
+    }
+
+    void start_wall() {
+        path = nullptr;
+        draft_host_ms = mirror_host_ms = 0;
+        if (due() && !pool.empty()) started = Clock::now();
+    }
+
+    Clock::time_point preparation_start() const {
+        return every && due() && !pool.empty() ? Clock::now() : Clock::time_point{};
+    }
+
+    void begin(const char* label) {
+        path = label;
+        used = 0;
+        spans.clear();
+        overflow = false;
+        event_error = cudaSuccess;
+    }
+
+    cudaEvent_t next_event() {
+        if (pool.empty()) return nullptr;  // follower runs the same eager body
+        if (used == pool.size() - 2) {
+            overflow = true;
+            return nullptr;
+        }
+        return pool[used++];
+    }
     cudaEvent_t mark(cudaStream_t st) {
-        cudaEvent_t e = nullptr;
-        cudaEventCreate(&e);
-        cudaEventRecord(e, st);
-        pool.push_back(e);
+        auto e = next_event();
+        if (e) {
+            const auto rc = cudaEventRecord(e, st);
+            if (rc != cudaSuccess) { event_error = rc; return nullptr; }
+        }
         return e;
     }
     void add(cudaEvent_t a, cudaEvent_t b, Bucket bk, bool side = false) {
-        if (side) side_spans.push_back({a, b, bk});
-        else spans.push_back({a, b, bk});
+        if (a && b) spans.push_back({a, b, side ? B_SHARED_SIDE : bk});
     }
-    void report_and_free(uint32_t rank, uint32_t max_m, uint32_t active_m) {
+    static void cut(ProfileAcc* p, cudaEvent_t& prev, cudaStream_t st, Bucket bk) {
+        if (p) {
+            auto next = p->mark(st);
+            p->add(prev, next, bk);
+            prev = next;
+        }
+    }
+
+    bool timing_error(cudaError_t rc) const {
+        std::fprintf(stderr, "[kimi_fast r0] profiling %s step failed: %s\n", path, cudaGetErrorString(rc));
+        return false;
+    }
+
+    bool report(cudaStream_t main, cudaStream_t side) {
+        if (!path || pool.empty()) return true;
+        const auto end_main = pool[pool.size() - 2], end_side = pool.back();
+        auto rc = event_error;
+        if (rc == cudaSuccess) rc = cudaEventRecord(end_main, main);
+        if (rc == cudaSuccess) rc = cudaEventRecord(end_side, side);
+        if (rc == cudaSuccess) rc = cudaEventSynchronize(end_main);
+        if (rc == cudaSuccess) rc = cudaEventSynchronize(end_side);
+        if (rc != cudaSuccess) return timing_error(rc);
+        if (overflow) {
+            std::fprintf(stderr, "[kimi_fast r0] profile event capacity exceeded for %s step\n", path);
+            return true;
+        }
+        const double wall = std::chrono::duration<double, std::milli>(Clock::now() - started).count();
         double ms[B_COUNT] = {};
-        double side_ms = 0.0;
         for (const auto& s : spans) {
             float dt = 0.0f;
-            if (cudaEventElapsedTime(&dt, s.a, s.b) == cudaSuccess) ms[s.bucket] += double(dt);
-        }
-        for (const auto& s : side_spans) {
-            float dt = 0.0f;
-            if (cudaEventElapsedTime(&dt, s.a, s.b) == cudaSuccess) side_ms += double(dt);
+            rc = cudaEventElapsedTime(&dt, s.a, s.b);
+            if (rc != cudaSuccess) return timing_error(rc);
+            ms[s.bucket] += double(dt);
         }
         double tot = 0.0;
-        for (uint32_t i = 0; i < B_COUNT; i++) tot += ms[i];
+        for (uint32_t i = 0; i < B_SHARED_SIDE; i++) tot += ms[i];
         std::fprintf(stderr,
             "[kimi_fast r%u v7 profile M=%u(cap=%u)] sum=%.2f ms | ares=%.2f kda_d=%.2f kda=%.2f mla_d=%.2f mla=%.2f o=%.2f c_attn=%.2f | "
             "rtr_dn=%.2f c_dr=%.2f moe=%.2f (sh_side=%.2f) c_ms=%.2f "
 #if KIMI_MOE_DOWN_PIPELINED
             "down+c_ms_wall=%.2f "
 #endif
-            "up=%.2f c_up=%.2f dffn=%.2f | lm=%.2f emb=%.2f oth=%.2f\n",
-            rank, active_m, max_m, tot,
+            "up=%.2f c_up=%.2f dffn=%.2f | lm=%.2f emb=%.2f oth=%.2f"
+            " | path=%s streams=%u ctx=%u wall_ms=%.2f dispatch=%.2f draft=%.2f kv_kda_commit=%.2f sample=%.2f draft_host_ms=%.2f mirror_host_ms=%.2f\n",
+            0u, rows, cap, tot,
             ms[B_ATTN_RES], ms[B_KDA_DENSE], ms[B_KDA_CORE], ms[B_MLA_DENSE], ms[B_MLA_ATTN],
             ms[B_O_PROJ], ms[B_COMM_ATTN],
-            ms[B_RTR_DOWN], ms[B_COMM_DR], ms[B_MOE], side_ms, ms[B_COMM_MS],
+            ms[B_RTR_DOWN], ms[B_COMM_DR], ms[B_MOE], ms[B_SHARED_SIDE], ms[B_COMM_MS],
 #if KIMI_MOE_DOWN_PIPELINED
             ms[B_DOWN_CMS],
 #endif
             ms[B_UP_PROJ], ms[B_COMM_UP], ms[B_DENSE_FFN],
-            ms[B_LM_HEAD], ms[B_EMBED], ms[B_OTHER]);
-        for (auto e : pool) cudaEventDestroy(e);
-        pool.clear(); spans.clear(); side_spans.clear();
+            ms[B_LM_HEAD], ms[B_EMBED], ms[B_OTHER], path, streams, context, wall,
+            ms[B_DISPATCH], ms[B_DRAFT], ms[B_KV_KDA_COMMIT], ms[B_SAMPLE], draft_host_ms, mirror_host_ms);
+        return true;
     }
 };
 
+
+struct ProfileStages {
+    ProfileAcc* prof;
+    cudaStream_t st;
+    cudaEvent_t prev = prof ? prof->mark(st) : nullptr;
+    void cut(ProfileAcc::Bucket bucket) { ProfileAcc::cut(prof, prev, st, bucket); }
+};
 
 // Cross-TU CUDA kernel launch wrappers (defined in the TU that owns each device kernel)
 void set_mla_multirow_enabled(bool enabled);
@@ -1626,9 +1702,7 @@ struct KimiEngine {
 
     // Lightweight KIMI_FAST_TIMING=1 & KIMI_FAST_PROFILE=1 counters
     bool     timing_on = false;
-    bool     profile_on = false;
-    bool     profile_done = false;
-    uint32_t profile_step_cnt = 0;
+    std::unique_ptr<ProfileAcc> profile;
     uint32_t timing_steps = 0;
     uint64_t sum_tokens = 0;
     double   sum_ctrl_ms = 0.0;
@@ -1688,14 +1762,15 @@ struct KimiEngine {
     KimiFastStatus finalize_logprobs_synced(
         uint32_t count, const uint32_t* row_top_ks, const uint32_t* chosen_tokens,
         std::vector<KimiTokenLogprob>* out_vec);
-    KimiFastStatus run_profiled_pass(uint32_t active_m, bool inplace_kda, bool tree_mla, bool with_greedy_argmax, bool short_decode = false);
+    KimiFastStatus run_profiled_pass(uint32_t active_m, bool inplace_kda, bool tree_mla, bool with_greedy_argmax, ProfileAcc* prof,
+                                     bool short_decode = false);
     bool capture_one(cudaGraph_t& g, cudaGraphExec_t& ge, uint32_t max_m, uint32_t max_groups,
                      bool inplace_kda, bool tree_mla, bool with_head, bool with_greedy_argmax = true, bool short_decode = false);
     bool capture_verify_bucket(StaticGraph& slot, uint32_t cap, bool inplace, bool gumbel);
     bool capture_graphs();
     bool ensure_prefill_graph_synced();
     bool ensure_static_graph_synced(uint32_t active_rows, bool inplace_m1, bool is_gumbel, cudaGraphExec_t* out_ge, bool short_decode = false);
-    KimiFastStatus run_dynamic_ctx_v6_pass(const KimiStepState& eff_state, bool with_head);
+    KimiFastStatus run_dynamic_ctx_v6_pass(const KimiStepState& eff_state, bool with_head, ProfileAcc* prof = nullptr);
 
     // Chunked & sharded prefill (src/engine_prefill.cu)
     bool ensure_pf_v7_ws();
