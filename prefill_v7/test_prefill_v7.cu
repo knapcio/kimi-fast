@@ -18,6 +18,9 @@
 #include "shared_k2_prefill_v7.cuh"
 #include "moe_prefill_v7.cuh"
 #include "../include/kimi_postwht_pack.cuh"
+#if KIMI_DSA_GLOBAL_THRESHOLD
+#include "../src/kimi_prefill_v7_bridge.h"
+#endif
 
 #include "../include/kimi_kernels.cuh"
 #include "../include/kimi_loader.h"
@@ -4179,9 +4182,357 @@ static bool test_one_pass_ckpt_v7(const kimi::LoadedLayer& l1, cudaStream_t stre
     return ok;
 }
 
+#if KIMI_DSA_GLOBAL_THRESHOLD
+// Test 11 compares independent rank-major merges and both serving wire protocols.
+struct ThresholdShape {
+    unsigned rows, length, start;
+    enum Pattern { clustered, loose, tied } pattern;
+};
+
+template<class T>
+struct ThresholdBuffer {
+    T* ptr = nullptr;
+    void alloc(size_t n) { CHECK_CUDA(cudaMalloc(&ptr, n * sizeof(T))); }
+    ~ThresholdBuffer() { if (ptr) cudaFree(ptr); }
+};
+
+#define THRESHOLD_REQUIRE(expr) do { \
+    if (!(expr)) { \
+        std::fprintf(stderr, "[11] %s:%d failed: %s\n", __FILE__, __LINE__, #expr); \
+        std::exit(1); \
+    } \
+} while (0)
+
+struct ThresholdShard {
+    kimi_v7::DsaTcScratch sc{};
+    kimi_prefill_v7::PrefillV7Workspace ws{};
+    ThresholdBuffer<__nv_bfloat16> tmp;
+    ThresholdBuffer<float> barrier, slab_scores;
+    ThresholdBuffer<unsigned> reference;
+    cudaStream_t stream = nullptr;
+    ThresholdBuffer<__nv_bfloat16> keys;
+    ThresholdBuffer<unsigned> pages, pos;
+    ThresholdBuffer<float> scores;
+    ThresholdBuffer<kimi_v7::DsaPageBoundsV7> bounds;
+    unsigned n = 0;
+
+    void init(const ThresholdShape& c, unsigned rank) {
+        std::vector<unsigned> lp;
+        for (unsigned p = rank; p * 256 < c.length; p += 6) lp.push_back(p);
+        n = unsigned(lp.size() - 1) * 256 + std::min(256u, c.length - lp.back() * 256);
+        std::vector<__nv_bfloat16> k(size_t(n) * 128, __float2bfloat16(0));
+        for (unsigned i = 0; i < n; ++i) {
+            unsigned pg = i >> 8;
+            bool hot = (pg == 0 || pg == 3 || (pg == 7 && rank >= 2) || (pg == 10 && rank == 5)) && (i & 255) != 0;
+            if (c.pattern == ThresholdShape::loose) hot = pg < 2 * rank + 1;
+            float x = hot ? 4.0f : 0.25f, y = 0;
+            if (c.pattern == ThresholdShape::clustered && hot && (i & 1)) y = 0.5f;
+            if (c.pattern == ThresholdShape::loose && pg % 3 == 2) {
+                x = (i & 1) ? 3.0f : 0.0f;
+                y = 3.0f - x;
+            }
+            if (c.pattern == ThresholdShape::tied) x = 1.0f;
+            k[size_t(i) * 128] = __float2bfloat16(x);
+            k[size_t(i) * 128 + 1] = __float2bfloat16(y);
+        }
+        keys.alloc(k.size());
+        pages.alloc(lp.size());
+        bounds.alloc(lp.size());
+        pos.alloc(size_t(c.rows) * KIMI_IDX_KEEP);
+        scores.alloc(size_t(c.rows) * KIMI_IDX_KEEP);
+        CHECK_CUDA(cudaMemcpy(keys.ptr, k.data(), k.size() * sizeof(k[0]), cudaMemcpyHostToDevice));
+        CHECK_CUDA(cudaMemcpy(pages.ptr, lp.data(), lp.size() * sizeof(unsigned), cudaMemcpyHostToDevice));
+        THRESHOLD_REQUIRE(sc.alloc(c.rows, n, 20));
+        THRESHOLD_REQUIRE(kimi_v7::launch_dsa_build_page_bounds_v7(keys.ptr, n, bounds.ptr, nullptr));
+    }
+
+    void prepare_bridge(const ThresholdShape& c, __nv_bfloat16* q, float* w) {
+        ws.cfg.dsa_slab_m = std::min(c.rows, 256u);
+        THRESHOLD_REQUIRE(ws.dsa_sc.alloc(ws.cfg.dsa_slab_m, n, 20));
+        slab_scores.alloc(size_t(ws.cfg.dsa_slab_m) * KIMI_IDX_KEEP);
+        ws.sh_tmp_dsa_cap = 4096;  // 1 MiB forces several collective chunks in a 256-row slab.
+        tmp.alloc(size_t(ws.sh_tmp_dsa_cap) * KIMI_IDX_DIM);
+        barrier.alloc(1);
+        CHECK_CUDA(cudaMemset(barrier.ptr, 0, sizeof(float)));
+        CHECK_CUDA(cudaMallocHost(&ws.h_act_cnts_pinned, 6 * sizeof(unsigned)));
+        CHECK_CUDA(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking));
+        CHECK_CUDA(cudaEventCreate(&begin));
+        CHECK_CUDA(cudaEventCreate(&end));
+        ws.idx_q = q;
+        ws.idx_w_f32 = w;
+        ws.d_dsa_bounds = bounds.ptr;
+        ws.sh_tmp_dsa = tmp.ptr;
+        ws.d_fb_amax_val = barrier.ptr;
+        ws.dsa_topk_pos = pos.ptr;
+        ws.dsa_topk_scores = slab_scores.ptr;
+#if KIMI_DSA_GLOBAL_THRESHOLD_CHECK
+        reference.alloc(size_t(ws.cfg.dsa_slab_m) * KIMI_IDX_KEEP);
+        ws.proj_out = reinterpret_cast<__nv_bfloat16*>(reference.ptr);
+#endif
+    }
+
+    ~ThresholdShard() {
+        ws.dsa_sc.free();
+        sc.free();
+        if (begin) cudaEventDestroy(begin);
+        if (end) cudaEventDestroy(end);
+        if (ws.h_act_cnts_pinned) cudaFreeHost(ws.h_act_cnts_pinned);
+        if (stream) cudaStreamDestroy(stream);
+    }
+};
+
+__global__ void threshold_test_pack(const unsigned* pos, const float* scores, unsigned width,
+                                    kimi_v7::DsaScorePosV7* dst) {
+    unsigned row = blockIdx.x;
+    for (unsigned i = threadIdx.x; i < width; i += blockDim.x) {
+        size_t src = size_t(row) * KIMI_IDX_KEEP + i;
+        dst[size_t(row) * width + i] = {scores[src], pos[src]};
+    }
+}
+
+struct ThresholdReplay {
+    ThresholdShape c;
+    ThresholdShard shard[6];
+    ThresholdBuffer<__nv_bfloat16> q;
+    ThresholdBuffer<float> w, samples, out_scores;
+    ThresholdBuffer<unsigned> widths, out_pos;
+    ThresholdBuffer<kimi_v7::DsaScorePosV7> pairs;
+    unsigned width = 0;
+
+    explicit ThresholdReplay(ThresholdShape shape) : c(shape) {
+        std::vector<__nv_bfloat16> hq(size_t(c.rows) * 4096, __float2bfloat16(0));
+        std::vector<float> hw(size_t(c.rows) * 32);
+        for (unsigned r = 0; r < c.rows; ++r) {
+            for (unsigned h = 0; h < 32; ++h) {
+                size_t head = size_t(r) * 32 + h;
+                hq[head * 128] = __float2bfloat16(1.0f + float(r % 3) * 0.25f);
+                hq[head * 128 + 1] = __float2bfloat16(c.pattern == ThresholdShape::clustered && r % 5 == 1 ? -1.0f : 1.0f);
+                hw[head] = h % 4 == 3 ? -0.5f : 1.0f;
+                if (c.pattern == ThresholdShape::loose && r % 7 == 0) hw[head] = -hw[head];
+            }
+        }
+        q.alloc(hq.size());
+        w.alloc(hw.size());
+        CHECK_CUDA(cudaMemcpy(q.ptr, hq.data(), hq.size() * sizeof(hq[0]), cudaMemcpyHostToDevice));
+        CHECK_CUDA(cudaMemcpy(w.ptr, hw.data(), hw.size() * sizeof(float), cudaMemcpyHostToDevice));
+        samples.alloc(6 * c.rows * kimi_v7::dsa_sample_count);
+        widths.alloc(6);
+        out_pos.alloc(size_t(c.rows) * KIMI_IDX_KEEP);
+        out_scores.alloc(size_t(c.rows) * KIMI_IDX_KEEP);
+        pairs.alloc(6 * size_t(c.rows) * KIMI_IDX_KEEP);
+        for (unsigned r = 0; r < 6; ++r) {
+            shard[r].init(c, r);
+            shard[r].prepare_bridge(c, q.ptr, w.ptr);
+        }
+    }
+
+    void select(unsigned rank, kimi_v7::DsaSeedPhase phase, kimi_v7::DsaPruneStats* stats) {
+        auto& s = shard[rank];
+        THRESHOLD_REQUIRE(kimi_v7::launch_dsa_tc_pruned_topk_v7(
+            q.ptr, w.ptr, s.keys.ptr, s.bounds.ptr, c.start, c.rows, s.n, KIMI_IDX_KEEP, 1, s.pos.ptr,
+            s.scores.ptr, s.sc, stats, nullptr, s.pages.ptr, phase, (c.length + 1535) / 1536));
+    }
+
+    uint64_t run_oracle(bool global) {
+        using namespace kimi_v7;
+        uint64_t scored = 0;
+        if (global) {
+            for (unsigned r = 0; r < 6; ++r) {
+                select(r, DsaSeedPhase::seed, nullptr);
+                THRESHOLD_REQUIRE(launch_dsa_seed_samples(shard[r].scores.ptr, c.rows,
+                    samples.ptr + size_t(r) * c.rows * dsa_sample_count, nullptr));
+            }
+        }
+        for (unsigned r = 0; r < 6; ++r) {
+            DsaPruneStats stats{};
+            if (global) THRESHOLD_REQUIRE(launch_dsa_seed_floor(samples.ptr, c.rows, shard[r].sc.d_tau_q, nullptr));
+            select(r, global ? DsaSeedPhase::finish : DsaSeedPhase::local, &stats);
+            scored += stats.scored_block_pages;
+            if (global) THRESHOLD_REQUIRE(launch_dsa_wire_width(shard[r].scores.ptr, shard[r].sc.d_tau_q,
+                                                              c.rows, widths.ptr + r, nullptr));
+        }
+        width = KIMI_IDX_KEEP;
+        if (global) {
+            unsigned h[6];
+            CHECK_CUDA(cudaMemcpy(h, widths.ptr, sizeof(h), cudaMemcpyDeviceToHost));
+            width = *std::max_element(h, h + 6);
+            THRESHOLD_REQUIRE(width && width <= KIMI_IDX_KEEP);
+        }
+        for (unsigned r = 0; r < 6; ++r) {
+            threshold_test_pack<<<c.rows, 256>>>(shard[r].pos.ptr, shard[r].scores.ptr, width,
+                                                pairs.ptr + size_t(r) * c.rows * width);
+            CHECK_CUDA(cudaGetLastError());
+        }
+        THRESHOLD_REQUIRE(launch_dsa_merge_ranks_topk_v7(pairs.ptr, 6, c.rows, width,
+                                                        out_pos.ptr, out_scores.ptr, nullptr, KIMI_IDX_KEEP));
+        return scored;
+    }
+
+    KimiFastStatus run_bridge_rank(CommV5SimMesh* mesh, unsigned r, bool owner, bool global_floor, bool check) {
+        using namespace kimi_prefill_v7;
+        auto& rank = shard[r];
+        auto mem = kimi_comm_v5_sim_dev_mem(mesh, r);
+        ShardedBulkKvArgs bulk{};
+        bulk.max_own_pages = (c.length + 1535) / 1536;
+        PrefillV7RunArgs args{};
+        args.comm_mem = &mem;
+        args.sharded_bulk_kv = &bulk;
+        args.stream_main = rank.stream;
+        args.opt_dsa_owner_merge = owner;
+        rank.ws.dsa_threshold_vote = check ? kimi_v7::dsa_threshold_vote : kimi_v7::dsa_threshold_bit;
+        return replay_dsa_stage(rank.ws, args, c.rows, c.start, rank.keys.ptr, rank.n, rank.pages.ptr, global_floor);
+    }
+
+    float run_mesh(CommV5SimMesh* mesh, bool owner, bool global_floor, bool check) {
+        std::thread workers[6];
+        float times[6]{};
+        int device;
+        CHECK_CUDA(cudaGetDevice(&device));
+        for (unsigned r = 0; r < 6; ++r) {
+            workers[r] = std::thread([&, r] {
+                CHECK_CUDA(cudaSetDevice(device));
+                auto& s = shard[r];
+                CHECK_CUDA(cudaEventRecord(s.begin, s.stream));
+                auto rc = run_bridge_rank(mesh, r, owner, global_floor, check);
+                CHECK_CUDA(cudaEventRecord(s.end, s.stream));
+                CHECK_CUDA(cudaEventSynchronize(s.end));
+                auto comm_rc = kimi_comm_v5_sim_get_error(mesh, r);
+                if (rc != KIMI_FAST_OK || comm_rc != COMM_V5_OK) {
+                    std::fprintf(stderr, "[11] M=%u L=%u rank=%u owner=%d global=%d stage=%d comm=%d\n",
+                                 c.rows, c.length, r, int(owner), int(global_floor), int(rc), int(comm_rc));
+                    std::exit(1);
+                }
+                CHECK_CUDA(cudaEventElapsedTime(&times[r], s.begin, s.end));
+            });
+        }
+        for (auto& worker : workers) worker.join();
+        return *std::max_element(times, times + 6);
+    }
+
+    float median_mesh_ms(CommV5SimMesh* mesh, bool global_floor) {
+        for (unsigned i = 0; i < 3; ++i) run_mesh(mesh, true, global_floor, false);
+        float times[15];
+        for (auto& ms : times) ms = run_mesh(mesh, true, global_floor, false);
+        std::sort(times, times + 15);
+        return times[7];
+    }
+
+    uint64_t bridge_diff(CommV5SimMesh* mesh, bool owner, const std::vector<unsigned>& expected,
+                         const std::vector<float>& floors, const std::vector<unsigned>& wire_widths) {
+        for (auto& s : shard)
+            CHECK_CUDA(cudaMemsetAsync(s.pos.ptr, 0xa5, expected.size() * sizeof(unsigned), s.stream));
+        run_mesh(mesh, owner, true, owner);
+        uint64_t diff = 0;
+        for (unsigned r = 0; r < 6; ++r) {
+            auto& s = shard[r];
+            diff += t10_bytes_diff(expected.data(), t10_d2h(s.pos.ptr, expected.size()).data(), expected.size() * sizeof(unsigned));
+            diff += t10_bytes_diff(floors.data(), t10_d2h(s.ws.dsa_sc.d_tau_q, floors.size()).data(), floors.size() * sizeof(float));
+            if (!(s.ws.dsa_threshold_vote & kimi_v7::dsa_check_bit))
+                diff += t10_bytes_diff(wire_widths.data(), s.ws.h_act_cnts_pinned, 6 * sizeof(unsigned));
+        }
+#if KIMI_DSA_GLOBAL_THRESHOLD_CHECK
+        if (owner) THRESHOLD_REQUIRE(shard[0].ws.dsa_check_entries == 6ull * expected.size() && !shard[0].ws.dsa_check_bad);
+#endif
+        return diff;
+    }
+
+    uint64_t verify_bridge(const std::vector<unsigned>& expected, float& local_ms, float& global_ms) {
+        const unsigned slab = shard[0].ws.cfg.dsa_slab_m;
+        const unsigned last = (c.rows - 1) / slab * slab;
+        const unsigned rows = c.rows - last;
+        auto floors = t10_d2h(shard[0].sc.d_tau_q + last, rows);
+        for (unsigned r = 0; r < 6; ++r) {
+            auto& s = shard[r];
+            THRESHOLD_REQUIRE(kimi_v7::launch_dsa_wire_width(s.scores.ptr + size_t(last) * KIMI_IDX_KEEP,
+                s.sc.d_tau_q + last, rows, widths.ptr + r, nullptr));
+        }
+        auto expected_widths = t10_d2h(widths.ptr, 6);
+        if (c.pattern == ThresholdShape::clustered) {
+            auto range = std::minmax_element(expected_widths.begin(), expected_widths.end());
+            THRESHOLD_REQUIRE(*range.first < *range.second && *range.second < KIMI_IDX_KEEP);
+        }
+        CommV5SimMesh* mesh = nullptr;
+        THRESHOLD_REQUIRE(kimi_comm_v5_sim_create(6, 256u << 10, 0, COMM_V5_DEFAULT_SINGLE_RAIL, &mesh) == COMM_V5_OK);
+        uint64_t diff = bridge_diff(mesh, false, expected, floors, expected_widths);
+        diff += bridge_diff(mesh, true, expected, floors, expected_widths);
+        local_ms = median_mesh_ms(mesh, false);
+        for (auto& s : shard) {
+            auto local = t10_d2h(s.pos.ptr, expected.size());
+            diff += t10_bytes_diff(expected.data(), local.data(), expected.size() * sizeof(unsigned));
+        }
+        global_ms = median_mesh_ms(mesh, true);
+        if (c.rows == 1) {
+            // The sticky fault prevents unpacking. Even plausible stale widths must fail the step.
+            const unsigned stale[6] = {512, 512, 512, 512, 512, 512};
+            CHECK_CUDA(cudaMemcpy(shard[5].ws.sh_tmp_dsa, stale, sizeof(stale), cudaMemcpyHostToDevice));
+            kimi_comm_v5_sim_inject_error(mesh, 5, COMM_V5_ERR_IBV_WC);
+            THRESHOLD_REQUIRE(run_bridge_rank(mesh, 5, false, true, false) == KIMI_FAST_ERR_RDMA);
+        }
+        kimi_comm_v5_sim_destroy(mesh);
+        return diff;
+    }
+
+    bool verify() {
+        size_t n = size_t(c.rows) * KIMI_IDX_KEEP;
+        uint64_t old_pages = run_oracle(false);
+        auto pos = t10_d2h(out_pos.ptr, n);
+        auto scores = t10_d2h(out_scores.ptr, n);
+        CHECK_CUDA(cudaMemset(out_pos.ptr, 0xa5, n * sizeof(unsigned)));
+        CHECK_CUDA(cudaMemset(out_scores.ptr, 0xa5, n * sizeof(float)));
+        uint64_t new_pages = run_oracle(true);
+        auto actual_pos = t10_d2h(out_pos.ptr, n);
+        auto actual_scores = t10_d2h(out_scores.ptr, n);
+        auto diff = t10_bytes_diff(pos.data(), actual_pos.data(), n * sizeof(unsigned)) +
+                    t10_bytes_diff(scores.data(), actual_scores.data(), n * sizeof(float));
+        float old_ms, new_ms;
+        diff += verify_bridge(pos, old_ms, new_ms);
+        bool ok = !diff && new_pages <= old_pages;
+        if (c.pattern == ThresholdShape::clustered && c.start > KIMI_IDX_KEEP)
+            ok = ok && new_pages < old_pages && width < KIMI_IDX_KEEP;
+        if (c.pattern == ThresholdShape::tied) {
+            ok = ok && width == KIMI_IDX_KEEP;
+            for (unsigned r = 0; r < c.rows; ++r) {
+                for (unsigned k = 0; k < KIMI_IDX_KEEP; ++k) {
+                    unsigned expected = k <= c.start + r ? k : 0xffffffffu;
+                    ok = ok && actual_pos[size_t(r) * KIMI_IDX_KEEP + k] == expected;
+                }
+            }
+        }
+        printf("[11] M=%u L=%u start=%u local_ms=%.3f global_ms=%.3f scored_pages=%llu/%llu "
+               "wire_k=%u diff_bytes=%llu %s\n", c.rows, c.length, c.start, old_ms, new_ms,
+               (unsigned long long)old_pages, (unsigned long long)new_pages, width,
+               (unsigned long long)diff, ok ? "PASS" : "FAIL");
+        return ok;
+    }
+};
+
+static bool test_global_threshold() {
+    // Includes an underfilled causal prefix, partial final pages and query blocks,
+    // a threshold tie across shards, loose upper bounds and multiple score waves.
+    const ThresholdShape cases[] = {
+        {1, 65537, 127, ThresholdShape::tied},
+        {65, 65537, 65472, ThresholdShape::tied},
+        {64, 1048576, 1048512, ThresholdShape::clustered},
+        {257, 131099, 130842, ThresholdShape::loose},
+        {512, 65543, 65031, ThresholdShape::clustered},
+        {1024, 131073, 130049, ThresholdShape::clustered},
+    };
+    bool ok = true;
+    for (auto c : cases) ok = ThresholdReplay(c).verify() && ok;
+    return ok;
+}
+#endif
+
 }  // namespace
 
 int main(int argc, char** argv) {
+    if (argc == 2 && std::string(argv[1]) == "--has-test-11") {
+        std::puts(KIMI_DSA_GLOBAL_THRESHOLD ? "1" : "0");
+        return 0;
+    }
+#if KIMI_DSA_GLOBAL_THRESHOLD
+    if (argc == 2 && std::string(argv[1]) == "11") return test_global_threshold() ? 0 : 1;
+#endif
     std::string model_dir = "/path/to/models/Kimi-K3.1-Pro-exlr8-k1p5";
     if (argc > 1) model_dir = argv[1];
 

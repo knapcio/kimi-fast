@@ -41,6 +41,9 @@ LDFLAGS   := -L$(CUDA_LIB) -lcuda -libverbs -lpthread -lgomp
 #        pass is redone with the chunk plan; outputs must equal the chunk-plan build; default 0 = compiled out)
 #   make EXTRA_CXXFLAGS=-DKIMI_WIDE_COPY_GATE=0     (wide 17..64-row copy verify: 0 = bet on every proposal; default 1 =
 #        only once the tail follows the source for 16 tokens; spec_boost_v7/copy_index.hpp; decision policy 6 vs 7)
+#   make EXTRA_CXXFLAGS=-DKIMI_DSA_GLOBAL_THRESHOLD=1 (two-stage sharded DSA: certified seed floor and
+#        compact top-k exchange, default 0. Add -DKIMI_DSA_GLOBAL_THRESHOLD_CHECK=1 for rank-0 totals of merged-position
+#        mismatches across all ranks every 64 checked prefill steps and on sequence release. Mixed builds use their common startup capabilities.)
 # A change of EXTRA_CXXFLAGS rebuilds the objects (build/extra_cxxflags.stamp).
 EXTRA_CXXFLAGS ?=
 NVCCFLAGS += $(EXTRA_CXXFLAGS)
@@ -117,9 +120,10 @@ all: build/libkimi_fast.so build/kimi_pack_compact build/bench_layer1 build/test
 build:
 	mkdir -p build
 
-# Rewritten only when EXTRA_CXXFLAGS differs from the last build, so objects rebuild exactly on a flag change.
+# Track effective compiler flags, including overridden NVCCFLAGS and CXXFLAGS.
+stamp_flags = printf '%s\n' '$(subst ','"'"',$(NVCCFLAGS))' '$(subst ','"'"',$(CXXFLAGS))'
 $(FLAGS_STAMP): FORCE | build
-	@printf '%s\n' '$(EXTRA_CXXFLAGS)' | cmp -s - $@ || printf '%s\n' '$(EXTRA_CXXFLAGS)' > $@
+	@$(stamp_flags) | cmp -s - $@ || $(stamp_flags) > $@
 FORCE:
 
 src/engine_api.o src/engine_batch.o src/engine_decode.o src/engine_prefill.o: spec_boost_v7/copy_index.hpp spec_boost_v7/seq_irls.hpp \
@@ -155,16 +159,22 @@ $(NVME_CACHE_LIB): nvme_cache_v8/kimi_nvme_cache.h nvme_cache_v8/nvme_cache.cpp
 	$(MAKE) -C nvme_cache_v8 libkimi_nvme_cache_v8.a
 
 ifneq ($(KIMI_PREFILL_V7),0)
-$(PREFILL_V7_LIB): $(wildcard prefill_v7/*.cu prefill_v7/*.h prefill_v7/*.cuh) include/kimi_fast.h include/kimi_ptx.cuh include/kimi_turbo.cuh include/kimi_z2b_hooks.cuh include/kimi_moe_layout.cuh include/kimi_moe_compact_scales.h
+$(PREFILL_V7_LIB): export DSA_NVCCFLAGS := $(NVCCFLAGS)
+$(PREFILL_V7_LIB): export DSA_FLAG_DIR := $(CURDIR)
+$(PREFILL_V7_LIB): FORCE $(wildcard prefill_v7/*.cu prefill_v7/*.h prefill_v7/*.cuh) include/kimi_fast.h include/kimi_ptx.cuh include/kimi_turbo.cuh include/kimi_z2b_hooks.cuh include/kimi_moe_layout.cuh include/kimi_moe_compact_scales.h
 	$(MAKE) -C prefill_v7 CUDA_HOME="$(CUDA_HOME)" NVCC="$(NVCC)" build/libkimi_prefill_v7.a
 endif
+
+# Link the prefill test with the engine objects so the six-rank replay calls the serving bridge.
+prefill_v7/build/test_prefill_v7: prefill_v7/test_prefill_v7.cu $(LIB_OBJS) $(ALL_LIBS) $(FLAGS_STAMP)
+	$(NVCC) $(NVCCFLAGS) $< $(LIB_OBJS) $(ALL_LIBS) $(LDFLAGS) -o $@
 
 src/kernels_kda_mla.o: include/kimi_kda_tree.cuh include/kimi_kda_tree_dfs.cuh
 src/kimi_loader.o: kernels_v5/kda_mla_v5.cuh
 
 Z2B_HDRS := include/kimi_z2b_mxfp8.h include/kimi_z2b_mxfp8_cuda.h include/kimi_z2b_hooks.cuh include/kimi_l1_gemm_fused.cuh src/gb10_carveout.h src/z2b_boot.h src/dense_slab_plan.h
 
-src/%.o: src/%.cu sched_v7/sched_page.h src/engine_state.h src/turbo_boot.h include/kimi_turbo.cuh include/kimi_turbo_w6a8.cuh $(Z2B_HDRS) src/kimi_prefill_v7_bridge.h include/kimi_fast.h include/kimi_fast_batch.h include/kimi_ptx.cuh include/kimi_kernels.cuh include/kimi_moe_layout.cuh include/kimi_moe_compact_scales.h include/kimi_moe_decode_wht.h include/kimi_loader.h include/kimi_comm_v5_ext.h include/kimi_pack_bridge.h kernels_v5/kda_mla_v5.cuh kernels_v5/moe_prefill_full.cuh ctx_v6/kimi_ctx_v6.h dspark_tree/kimi_dspark_tree.h spec_boost_v7/kimi_spec_boost_v7.h comm_v5/kimi_comm_v5.h comm_v5/comm_ptx_v5.cuh comm_v5/comm_decode_v5.cuh comm_v5/comm_prefill_v5.cuh sched_v7/sched_v7.h nvme_cache_v8/kimi_nvme_cache.h $(wildcard prefill_v7/*.cuh) $(FLAGS_STAMP)
+src/%.o: src/%.cu sched_v7/sched_page.h src/engine_state.h src/turbo_boot.h include/kimi_turbo.cuh include/kimi_turbo_w6a8.cuh $(Z2B_HDRS) src/kimi_prefill_v7_bridge.h include/kimi_fast.h include/kimi_fast_batch.h include/kimi_ptx.cuh include/kimi_kernels.cuh include/kimi_moe_layout.cuh include/kimi_moe_compact_scales.h include/kimi_moe_decode_wht.h include/kimi_loader.h include/kimi_comm_v5_ext.h include/kimi_pack_bridge.h kernels_v5/kda_mla_v5.cuh kernels_v5/moe_prefill_full.cuh ctx_v6/kimi_ctx_v6.h dspark_tree/kimi_dspark_tree.h spec_boost_v7/kimi_spec_boost_v7.h comm_v5/kimi_comm_v5.h comm_v5/comm_ptx_v5.cuh comm_v5/comm_decode_v5.cuh comm_v5/comm_prefill_v5.cuh sched_v7/sched_v7.h nvme_cache_v8/kimi_nvme_cache.h $(wildcard prefill_v7/*.cuh) prefill_v7/dsa_threshold.h $(FLAGS_STAMP)
 	$(NVCC) $(NVCCFLAGS) -c $< -o $@
 
 src/%.o: src/%.cpp src/gb10_carveout.h include/kimi_fast.h include/kimi_loader.h include/kimi_pack_bridge.h include/kimi_z2b_mxfp8.h include/kimi_moe_compact_scales.h pack_v6/kimi_pack_v6.h $(FLAGS_STAMP)
@@ -310,7 +320,7 @@ test-unit-build: build/test_gumbel_golden build/test_kda_ares_parity build/test_
 	$(MAKE) -C ctx_v6 CUDA_HOME="$(CUDA_HOME)" NVCC="$(NVCC)" CUDA_LIB="$(CUDA_LIB)" test_ctx_v6
 	$(MAKE) -C dspark_tree CUDA_HOME="$(CUDA_HOME)" NVCC="$(NVCC)" test_dspark_tree
 ifneq ($(KIMI_PREFILL_V7),0)
-	$(MAKE) -C prefill_v7 CUDA_HOME="$(CUDA_HOME)" NVCC="$(NVCC)" build/test_prefill_v7
+	$(MAKE) prefill_v7/build/test_prefill_v7
 	$(MAKE) build/test_decode_moe_wht
 	$(MAKE) build/test_edv_moe
 	$(MAKE) build/test_compact_expert_scales
@@ -334,6 +344,12 @@ test-unit: test-unit-build
 			exit $${rc}; \
 		fi; \
 	}; \
+	if [ "$(KIMI_PREFILL_V7)" != "0" ]; then \
+		case "$$(./prefill_v7/build/test_prefill_v7 --has-test-11)" in \
+			1) run_step "prefill_v7/build/test_prefill_v7 11" env CUDA_MODULE_LOADING=EAGER CUDA_DEVICE_MAX_CONNECTIONS=32 ./prefill_v7/build/test_prefill_v7 11 ;; \
+			0) ;; *) exit 1 ;; \
+		esac; \
+	fi; \
 	run_step "build/test_gumbel_golden" ./build/test_gumbel_golden; \
 	run_step "build/test_kda_ares_parity" ./build/test_kda_ares_parity; \
 	run_step "build/test_wide_single_read" ./build/test_wide_single_read; \
@@ -432,6 +448,14 @@ test-host-horizon-variant: | build
 		echo "=== [HOST, $(HORIZON_VARIANT_FLAGS)] $$t ==="; ./$(HOST_VARIANT_DIR)/$$t; \
 	done
 	@echo "[NOT RUN] test_spec_horizon_host with $(HORIZON_VARIANT_FLAGS): built only (default-model goldens)"
+
+build/host/test_dsa_threshold: prefill_v7/test_dsa_threshold_host.cpp prefill_v7/dsa_threshold.h
+	@mkdir -p $(@D)
+	$(CXX) -O2 -std=c++17 -Wall -Wextra -DKIMI_DSA_GLOBAL_THRESHOLD=1 $< -o $@
+
+.PHONY: test-host-dsa-threshold
+test-host-dsa-threshold: build/host/test_dsa_threshold
+	./build/host/test_dsa_threshold
 
 test-host: build/test_z2b_mxfp8_codec_host build/host/test_wide_copy build/host/test_remote_kv_cache
 	$(MAKE) -C spec_boost_v7 test_host HOST_STUBS=1
