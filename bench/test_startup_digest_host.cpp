@@ -503,6 +503,28 @@ void test_turbo_kda_fp16() {
     CHECK(!same_fingerprint_input(turbo_kda, def), "--turbo KDA FP16 shares NVMe entries with the default build");
 }
 
+void test_turbo_fc1_btab() {
+    std::printf("[TEST] --turbo algebraic FP16 B-table decode FC1: startup agreement and NVMe fingerprint\n");
+    const StartupDigest def = default_build_digest();
+    CHECK((def.config_flags & kimi::kStartupConfigTurboFc1Btab) == 0u &&
+              (def.sched_ready & kimi::kStartupSchedTurboFc1Btab) == 0u,
+          "the default build sets the FC1 btab bits");
+    StartupDigest built = def;
+    built.config_flags |= kimi::kStartupConfigTurboFc1Btab;
+    const char* cfg_fields[] = {"config_flags"};
+    expect_startup_only_diff("FC1 btab compiled, no --turbo", built, cfg_fields, 1u);
+
+    StartupDigest turbo = def;
+    turbo.sched_ready |= (1u << 15) | (2u << 22) | (36u << 3) | (1u << 26) | (1u << 27);
+    StartupDigest turbo_fc1 = turbo;
+    turbo_fc1.config_flags |= kimi::kStartupConfigTurboFc1Btab;
+    turbo_fc1.sched_ready  |= kimi::kStartupSchedTurboFc1Btab;
+    CHECK(std::memcmp(&turbo_fc1, &turbo, sizeof(turbo)) != 0, "--turbo FC1 btab keeps the --turbo digest");
+    CHECK(!same_fingerprint_input(turbo_fc1, turbo) && fingerprint_crc(turbo_fc1) != fingerprint_crc(turbo),
+          "--turbo FC1 btab shares NVMe entries with --turbo without it");
+    CHECK(!same_fingerprint_input(turbo_fc1, def), "--turbo FC1 btab shares NVMe entries with the default build");
+}
+
 // Every switch bit of config_flags, sched_ready and use_prefill_v7 (the fixed protocol bits of the default build
 // included) is its own: no two entries of one field share a bit. Each switch also keeps its NVMe fingerprint property:
 // `kept` entries change the fingerprint input, the others do not. sched_ready bit 30 is not a live bit: only the
@@ -534,6 +556,7 @@ void test_switch_bit_table() {
         {"KIMI_TURBO_MLA_TC compiled", 0, kimi::kStartupConfigTurboMlaTc, 0},
         {"KIMI_TURBO_DSA_TC compiled", 0, kimi::kStartupConfigTurboDsaTc, 0},
         {"KIMI_TURBO_KDA_FP16 compiled", 0, kimi::kStartupConfigTurboKdaFp16, 0},
+        {"KIMI_TURBO_FC1_BTAB compiled", 0, kimi::kStartupConfigTurboFc1Btab, 0},
         {"sched_ready fixed (sched, batch budget, repack, KDA inter48, MoE WHT)", 1,
          1u | (1u << 2) | (1u << 11) | (1u << 12) | (1u << 13) | (1u << 14), -1},
         {"KIMI_TURBO_MLA_TC effective", 1, kimi::kStartupSchedTurboMlaTc, 1},
@@ -549,6 +572,7 @@ void test_switch_bit_table() {
         {"KIMI_DSPARK_GQA_TILED=2", 1, 1u << 28, 0},
         {"KIMI_DSPARK_FC_W6A8", 1, 1u << 29, 0},
         {"KIMI_MOE_DOWN_Q1417 (fingerprint copy only)", 1, 1u << kimi::kStartupFingerprintMoeDownQ1417Bit, -1},
+        {"KIMI_TURBO_FC1_BTAB effective", 1, kimi::kStartupSchedTurboFc1Btab, 1},
         {"use_prefill_v7 fixed (v7, RS overlap, Down / residual / ckpt, peer MB, scatter, schedules)", 2,
          1u | (1u << 31) | (7u << 5) | (0xFFu << 8) | (1u << 16) | (3u << 17) | (7u << 19) | (15u << 25) | (1u << 30),
          -1},
@@ -645,6 +669,7 @@ int main() {
     test_turbo_mla_tc();
     test_turbo_dsa_tc();
     test_turbo_kda_fp16();
+    test_turbo_fc1_btab();
     test_switch_bit_table();
     test_mismatch_report();
     if (g_fail) {

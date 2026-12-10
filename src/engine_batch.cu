@@ -5965,12 +5965,17 @@ struct BatchStep::Recorder {
                     const uint32_t m = std::min(KIMI_MAX_DECODE_M, B_grid - off);
                     const uint32_t* ids = ba.readback->router_ids + off * KIMI_TOP_K;
                     uint32_t max_g = m * KIMI_TOP_K;
+#if KIMI_TURBO_FC1_BTAB
+                    const auto fc1_mode = moe_dec_fc1_mode(moe_wht, engine.turbo, max_g);
+#else
+                    const auto fc1_mode = moe_wht;
+#endif
                     launch_moe_group_dispatch(ids, ba.topk_gates + off * KIMI_TOP_K,
                         engine.moe_groups, engine.d_num_groups, d_bs, m, st,
-                        moe_wht, ba.down_lat + off * KIMI_ROUTED_HIDDEN);
+                        fc1_mode, ba.down_lat + off * KIMI_ROUTED_HIDDEN);
                     launch_moe_tp6_k1p5_fc1_fused(ba.down_lat + off * KIMI_ROUTED_HIDDEN,
                         static_cast<const uint8_t*>(L.moe_tp6_buf.ptr), engine.moe_groups,
-                        engine.d_num_groups, max_g, engine.down_btab, st, moe_wht, L.moe_layout,
+                        engine.d_num_groups, max_g, engine.down_btab, st, fc1_mode, L.moe_layout,
                         engine.moe_partials, m);
                     launch_moe_tp6_k1p5_down_quadob(engine.down_btab, static_cast<const uint8_t*>(L.moe_tp6_buf.ptr),
                         engine.moe_groups, engine.d_num_groups, max_g, ba.moe_f32 + off * KIMI_ROUTED_HIDDEN,

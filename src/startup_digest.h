@@ -124,7 +124,15 @@ constexpr uint32_t kStartupConfigTurboKdaFp16  = 1u << 13u;
 constexpr uint32_t kStartupPrefillTurboKdaFp16 = 1u << 24u;
 static_assert((kStartupConfigTurboPrefillFp8Mask & (kStartupConfigTurboCmsWide | kStartupConfigTurboBatchEdv |
                                                     kStartupConfigMoeDownQ1417 | kStartupConfigTurboMlaTc |
+// --turbo algebraic FP16 B-table decode MoE FC1 (KIMI_TURBO_FC1_BTAB): compiled switch in config_flags bit 14
+// (startup-only without --turbo); effective --turbo state in sched_ready bit 31 (kept in the NVMe fingerprint so
+// cached KV/KDA blocks never mix across builds).
+constexpr uint32_t kStartupConfigTurboFc1Btab = 1u << 14u;
+constexpr uint32_t kStartupSchedTurboFc1Btab  = 1u << 31u;
+static_assert((kStartupConfigTurboPrefillFp8Mask & (kStartupConfigTurboCmsWide | kStartupConfigTurboBatchEdv |
+                                                    kStartupConfigMoeDownQ1417 | kStartupConfigTurboMlaTc |
                                                     kStartupConfigTurboDsaTc | kStartupConfigTurboKdaFp16 |
+                                                    kStartupConfigTurboFc1Btab |
                                                     (0xFFFFu << kStartupConfigOnePassForceRedoShift))) == 0u,
               "config_flags bits of KIMI_TURBO_PREFILL_FP8 overlap other switches");
 
@@ -199,7 +207,8 @@ inline StartupDigest startup_digest_fingerprint_input(const StartupDigest& d, co
     fp.opt_flags      &= ~(1u << 10u);  // per-sequence SAM drafting in batched steps: draft-only
     fp.sharded_kv     &= (1u | (0x7FFu << 18u));
     fp.sched_ready    &= (1u | kStartupSchedTurboMlaTc | (0xFFu << 3u) | (1u << 12u) | (1u << 13u) | (1u << 14u) |
-                          (1u << 15u) | kStartupSchedTurboDsaTc | (3u << 22u) | (1u << 25u) | (1u << 27u));
+                          (1u << 15u) | kStartupSchedTurboDsaTc | (3u << 22u) | (1u << 25u) | (1u << 27u) |
+                          kStartupSchedTurboFc1Btab);
     if ((d.config_flags & kStartupConfigMoeDownQ1417) != 0u) fp.sched_ready |= 1u << kStartupFingerprintMoeDownQ1417Bit;
     if (k.kda_slab_slots != 0u) fp.kda_slab_slots = k.kda_slab_slots;
     std::memset(reinterpret_cast<unsigned char*>(&fp) + kStartupDigestFingerprintBytes, 0,
