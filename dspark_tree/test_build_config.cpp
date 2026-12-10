@@ -10,6 +10,7 @@
 // Build: make -C dspark_tree test_build_config [EXTRA_CXXFLAGS=...]
 #include "kimi_dspark_tree.h"
 #include "dspark_passes.h"
+#include "d2_sibling.h"
 
 #include <cstdint>
 #include <cstdio>
@@ -105,6 +106,10 @@ void test_prior() {
 }  // namespace
 
 int main() {
+    uint32_t expected[4], linked[4];
+    kimi::dspark::d2_build_config(expected);
+    dspark_tree_d2_build_config(linked);
+    CHECK(!std::memcmp(expected, linked, sizeof(expected)), "linked kernel has different depth-2 settings");
     test_passes();
     test_prior();
     if (g_fail) {

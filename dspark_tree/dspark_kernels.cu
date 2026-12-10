@@ -1,10 +1,15 @@
 // dspark_kernels.cu — Zero-spill Blackwell sm_121a CUDA kernels for GPU DSpark +
 // Top-256 Shortlist Markov Head + Causal Sliding-Window GQA (1-pass & 2-pass Beam-Tree).
 #include "dspark_kernels.cuh"
+#include "d2_sibling.h"
 #include "dspark_margin_math.cuh"
 #include "../include/kimi_ptx.cuh"
 #include "../include/kimi_turbo_w6a8.cuh"
 #include <math.h>
+
+extern "C" void dspark_tree_d2_build_config(uint32_t bits[4]) {
+    kimi::dspark::d2_build_config(bits);
+}
 
 namespace kimi::dspark {
 
@@ -1406,6 +1411,10 @@ __device__ __forceinline__ void block_argmax_first256(
 }
 
 struct SpecTreeFrontierSmem {
+#if KIMI_TREE_D2_SIBLING
+    uint32_t d2_slot;       // Runner-up frontier slot. The preceding slot contains the main child.
+    uint32_t d2_row;        // Its already inserted tree row, or zero until insertion.
+#endif
     int32_t  par[GPU_MAX_FRONTIER];
     uint32_t tok[GPU_MAX_FRONTIER];
     uint32_t dep[GPU_MAX_FRONTIER];
@@ -1451,25 +1460,33 @@ __device__ __forceinline__ void spectree_pop_next_expand(
         fr.used[best] = 1u;
         int32_t par  = fr.par[best];
         uint32_t tok = fr.tok[best];
-        if (child_cnt[par] >= W_eff) continue;
-        bool dup = false;
-        for (uint32_t j = 1u; j < tree.num_nodes; j++) {
-            if (tree.parents[j] == par && tree.tokens[j] == tok) { dup = true; break; }
-        }
-        if (dup) continue;
-
-        uint32_t idx = tree.num_nodes++;
         uint32_t dep = fr.dep[best];
         uint32_t br  = fr.br[best];
-        tree.tokens[idx]        = tok;
-        tree.parents[idx]       = par;
-        tree.depths[idx]        = dep;
-        tree.ancestor_mask[idx] = (1u << idx) | tree.ancestor_mask[par];
-        tree.draft_prob[idx]    = fr.cond[best];
-        tree.path_prob[idx]     = bp;
-        tree.expected_accepted += bp;
-        child_cnt[par]++;
+        uint32_t idx;
+#if KIMI_TREE_D2_SIBLING
+        // A reserved child still competes for expansion at its original priority.
+        if (fr.d2_row && (uint32_t(best) == fr.d2_slot || uint32_t(best) + 1u == fr.d2_slot)) {
+            idx = fr.d2_row - (uint32_t(best) != fr.d2_slot);
+        } else
+#endif
+        {
+            if (child_cnt[par] >= W_eff) continue;
+            bool dup = false;
+            for (uint32_t j = 1u; j < tree.num_nodes; j++) {
+                if (tree.parents[j] == par && tree.tokens[j] == tok) { dup = true; break; }
+            }
+            if (dup) continue;
 
+            idx = tree.num_nodes++;
+            tree.tokens[idx]        = tok;
+            tree.parents[idx]       = par;
+            tree.depths[idx]        = dep;
+            tree.ancestor_mask[idx] = (1u << idx) | tree.ancestor_mask[par];
+            tree.draft_prob[idx]    = fr.cond[best];
+            tree.path_prob[idx]     = bp;
+            tree.expected_accepted += bp;
+            child_cnt[par]++;
+        }
         if (dep < D && tree.num_nodes < B) {
             exp.step      = params.ran_beam2 ? (br * params.block_size + dep) : dep;
             exp.par_tok   = tok;
@@ -1581,6 +1598,10 @@ __device__ __forceinline__ void dspark_build_spectree_gpu_impl(
         sm_tree.path_prob[0] = 1.0f;
         sm_tree.beam_passes_used = params.ran_beam2 ? 2u : 1u;
         sm_fr.n = 0u;
+#if KIMI_TREE_D2_SIBLING
+        sm_fr.d2_slot = GPU_MAX_FRONTIER;
+        sm_fr.d2_row = 0u;
+#endif
 
 #pragma unroll
         for (uint32_t i = 0u; i < DSPARK_MAX_BEAM_FORKS; i++) sm_beam_forks[i] = params.beam_forks[i];
@@ -1766,6 +1787,17 @@ __device__ __forceinline__ void dspark_build_spectree_gpu_impl(
                 float cp = sm_top_probs[k];
                 if (cid >= params.full_vocab || cp <= 0.0f || sm_fr.n >= GPU_MAX_FRONTIER) continue;
                 uint32_t slot = sm_fr.n++;
+#if KIMI_TREE_D2_SIBLING
+                if (k == 1u && params.reserve_d2_sibling && !params.ran_beam2 && sm_exp.depth == 1u &&
+                    sm_exp.par_tok == sm_tree.parent_top1_tok[0] &&
+                    slot > 0u && sm_fr.par[slot - 1u] == sm_exp.par_idx &&
+                    sm_fr.tok[slot - 1u] == sm_top_ids[0] && has_conf &&
+                    reserve_d2_pair(sm_tree, B, sm_exp.par_idx, sm_node_conf[0], eff_conf, sm_top_ids, sm_top_probs)) {
+                    sm_child_cnt[sm_exp.par_idx] = 2u;
+                    sm_fr.d2_row = sm_tree.num_nodes - 1u;
+                    sm_fr.d2_slot = slot;
+                }
+#endif
                 uint32_t child_br = sm_exp.branch;
                 if (params.ran_beam2 == 2u && sm_exp.depth == 0u) {
                     child_br = (cid == sm_beam_forks[0]) ? 1u : 0u;
@@ -1783,6 +1815,10 @@ __device__ __forceinline__ void dspark_build_spectree_gpu_impl(
         __syncthreads();
     }
 
+#if KIMI_TREE_D2_SIBLING
+    if (tid == 0u && params.reserve_d2_sibling)
+        *params.reserve_d2_sibling = sm_fr.d2_row ? sm_tree.tokens[sm_fr.d2_row] + 1u : 0u;
+#endif
     if (tid == 0u) spectree_finalize_step_conf(sm_tree, sm_node_conf);
     __syncthreads();
 

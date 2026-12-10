@@ -24,6 +24,8 @@ LDFLAGS   := -L$(CUDA_LIB) -lcuda -libverbs -lpthread -lgomp
 #        separate scratch and compares every union row and attention input entry on the device, "[rkv-check]" lines on
 #        stderr, a step fails if its counters cannot be read; slow; config_flags bit 2. CHECK=2 adds a positive control
 #        that flips one bit of an attention input row every 64 layer plans, which must be reported; bit 3)
+#   make EXTRA_CXXFLAGS=-DKIMI_TREE_D2_SIBLING=1 (one-pass C=1 depth-2 runner-up outside EDV and wide-copy serving, default 0. Thresholds
+#        KIMI_TREE_D2_SIBLING_MIN_P1 / KIMI_TREE_D2_SIBLING_P2_LO / KIMI_TREE_D2_SIBLING_P2_HI default to .70/.25/.65)
 #   make EXTRA_CXXFLAGS=-DKIMI_HORIZON_CONF_FLOOR=1 (dynamic C=1 verify can trim to one row for root p1 < 0.30, default 0)
 #   make EXTRA_CXXFLAGS="-DKIMI_HORIZON_STEP_MS=84.6 -DKIMI_HORIZON_ROW_MS=5.39" (C=1 horizon cost model, also
 #        KIMI_HORIZON_TURBO_STEP_MS / _ROW_MS; STEP_MS = step at 6 rows; spec_boost_v7/spec_horizon.hpp)
@@ -216,7 +218,7 @@ SUB_EXTRA = EXTRA_CXXFLAGS="$(EXTRA_CXXFLAGS)"
 src/engine_api.o src/engine_batch.o src/engine_decode.o src/engine_prefill.o: spec_boost_v7/copy_index.hpp spec_boost_v7/seq_irls.hpp \
 	spec_boost_v7/c1_draft_prime.hpp spec_boost_v7/session_history.hpp spec_boost_v7/seq_sam.hpp src/engine_state.h \
 	src/startup_digest.h src/remote_kv_cache.h src/uu_bitmap.h
-src/engine_api.o: sched_v7/prefill_pick.h sched_v7/draft_tip.hpp sched_v7/sched_internal.h dspark_tree/tip_window.hpp spec_boost_v7/spec_horizon.hpp dspark_tree/dspark_passes.h
+src/engine_api.o: dspark_tree/d2_sibling.h sched_v7/prefill_pick.h sched_v7/draft_tip.hpp sched_v7/sched_internal.h dspark_tree/tip_window.hpp spec_boost_v7/spec_horizon.hpp dspark_tree/dspark_passes.h
 src/engine_batch.o: src/uu_overlap_probe.h src/uu_union.cuh
 
 # Always recurses: dspark_tree keeps its own flag stamp, so an archive built standalone with other EXTRA_CXXFLAGS is
@@ -305,8 +307,11 @@ ifneq ($(filter -DKIMI_BATCH_DRAFT_TRIM=1,$(EXTRA_CXXFLAGS)),)
 TRIM_TEST_LDFLAGS := -Xlinker --wrap=sam_grace_fuse_tree -Xlinker --wrap=sam_grace_fuse_tree_skeleton_floor \
                      -Xlinker --wrap=sam_grace_observe_path
 endif
+ifneq ($(filter -DKIMI_TREE_D2_SIBLING=1,$(EXTRA_CXXFLAGS)),)
+D2_TEST_LDFLAGS := -Xlinker --wrap=dspark_tree_init -Xlinker --wrap=dspark_tree_draft_step_5ptrs
+endif
 build/test_v8_batch: bench/test_v8_batch.cu $(LIB_OBJS) $(ALL_LIBS) | build
-	$(NVCC) $(NVCCFLAGS) bench/test_v8_batch.cu $(LIB_OBJS) $(ALL_LIBS) $(LDFLAGS) $(TRIM_TEST_LDFLAGS) -o $@
+	$(NVCC) $(NVCCFLAGS) bench/test_v8_batch.cu $(LIB_OBJS) $(ALL_LIBS) $(LDFLAGS) $(TRIM_TEST_LDFLAGS) $(D2_TEST_LDFLAGS) -o $@
 
 # Opt-in --turbo W4A8: quantizer/expansion/GEMV/GEMM exactness, accuracy vs BF16 and cold-L2 speed vs MXFP8.
 build/test_turbo_nvfp4: bench/test_turbo_nvfp4.cu include/kimi_turbo.cuh $(LIB_OBJS) $(ALL_LIBS) | build

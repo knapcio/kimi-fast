@@ -55,7 +55,7 @@ FORCE:
 $(FLAGS_STAMP): FORCE
 	@printf '%s\n' '$(EXTRA_CXXFLAGS)' | cmp -s - $@ || printf '%s\n' '$(EXTRA_CXXFLAGS)' > $@
 
-dspark_kernels.o: dspark_kernels.cu dspark_kernels.cuh dspark_margin_math.cuh kimi_dspark_tree.h ../include/kimi_fast.h ../include/kimi_ptx.cuh \
+dspark_kernels.o: dspark_kernels.cu d2_sibling.h dspark_kernels.cuh dspark_margin_math.cuh kimi_dspark_tree.h ../include/kimi_fast.h ../include/kimi_ptx.cuh \
                  ../include/kimi_turbo.cuh ../include/kimi_turbo_w6a8.cuh dspark_step_variants.h $(FLAGS_STAMP)
 	$(NVCC) $(NVCCFLAGS) -c $< -o $@
 
@@ -67,7 +67,7 @@ dspark_step_kernels.o: dspark_step_kernels.cu dspark_kernels.cuh kimi_dspark_tre
                       ../include/kimi_fast.h ../include/kimi_ptx.cuh ../include/kimi_turbo_w6a8.cuh $(FLAGS_STAMP)
 	$(NVCC) $(NVCCFLAGS) -c $< -o $@
 
-dspark_tree_builder.o: dspark_tree_builder.cpp tip_window.hpp tip_window_copy.hpp ../include/kimi_dspark_tip.h kimi_dspark_tree.h dspark_step_variants.h dspark_kernels.cuh dspark_margin_math.cuh dspark_passes.h ../include/kimi_fast.h ../include/kimi_loader.h ../spec_boost_v7/kimi_spec_boost_v7.h $(FLAGS_STAMP)
+dspark_tree_builder.o: dspark_tree_builder.cpp d2_sibling.h tip_window.hpp tip_window_copy.hpp ../include/kimi_dspark_tip.h kimi_dspark_tree.h dspark_step_variants.h dspark_kernels.cuh dspark_margin_math.cuh dspark_passes.h ../include/kimi_fast.h ../include/kimi_loader.h ../spec_boost_v7/kimi_spec_boost_v7.h $(FLAGS_STAMP)
 	$(CXX) $(CXXFLAGS) -c $< -o $@
 
 dspark_verify_host.o: dspark_verify_host.cpp kimi_dspark_tree.h ../include/kimi_fast.h $(FLAGS_STAMP)

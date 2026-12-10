@@ -320,6 +320,9 @@ struct GpuTreeBuildParams {
     float    root_margin;
     float    root_feature;
     float    root_cal_prob;
+#if KIMI_TREE_D2_SIBLING
+    uint32_t* reserve_d2_sibling;  // Optional private C=1 output: reserved token + 1, or zero.
+#endif
 };
 static_assert((sizeof(GpuTreeBuildParams) & 3u) == 0u, "GpuTreeBuildParams must be 4-byte multiple");
 

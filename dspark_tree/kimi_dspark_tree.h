@@ -13,6 +13,14 @@
 #include "dspark_step_variants.h"
 #include "../include/kimi_dspark_tip.h"
 
+// Reserve a one-pass C=1 verify row for the main depth-2 token's runner-up.
+#ifndef KIMI_TREE_D2_SIBLING
+#define KIMI_TREE_D2_SIBLING 0
+#endif
+#if KIMI_TREE_D2_SIBLING != 0 && KIMI_TREE_D2_SIBLING != 1
+#error "KIMI_TREE_D2_SIBLING must be 0 or 1"
+#endif
+
 #ifdef __cplusplus
 extern "C" {
 #endif

@@ -31,7 +31,7 @@ int main() {
     static_assert(SCHED_V7_DECISION_POLICY_VERSION ==
                   SCHED_V7_POLICY_VERSION_OF(KIMI_WIDE_COPY_GATE, KIMI_WIDE_COPY_MIN_MATCH, KIMI_BATCH_SAM_SKELETON_FLOOR,
                                              KIMI_BATCH_DRAFT_TRIM, KIMI_HORIZON_CONF_FLOOR, 0,
-                                             KIMI_LONE_DECODER_FAST_PATH) + (1u << 11));
+                                             KIMI_LONE_DECODER_FAST_PATH, KIMI_TREE_D2_SIBLING) + (1u << 11));
     test_pinned_checkpoint();
     using namespace kimi::dspark;
     TipRange r;
