@@ -186,11 +186,26 @@ inline bool seq_sam_c1_commit(SeqSam& s, SeqSamObs& obs, const std::vector<uint3
     return s.sync(all_tokens, committed, seq_sam_c1_allowance(s.lag(committed)));
 }
 
+// Batched fusion takes a skeleton (identifier-renaming) branch only from a match over the longest skeleton window.
+// Over shorter windows its rows enter the best-first selection at 0.55 / 0.70 and on mixed batched load were
+// accepted at 1-2 % (0.55-rooted chains: 6 of 885 root rows, 0 of 419 continuation rows), displacing DSpark rows or
+// filling rows the DSpark tree left free. Exact-token branches (verbatim copies) and the leaf stitch are unchanged.
+// The C=1 path keeps every window.
+static constexpr uint32_t kSeqSamSkeletonMinWindow = 16u;
+
+// Batched fusion may grow a sequence's tree beyond the nodes the drafter kept (rows the drafter pruned, up to the
+// step's allotment) only for a real match: one of at least kSeqSamPadMinMatch tokens (SamFuseStats::match_len, the
+// longest exact, skeleton or leaf-stitch match the fusion read; the length the exact SAM itself requires before it
+// offers a wide copy). A weaker match may still replace DSpark nodes but not add rows: in steps of 17-64 rows every
+// added row costs the whole batch, and on prose those rows were accepted less often than the rows they joined.
+static constexpr uint32_t kSeqSamPadMinMatch = 8u;
+
 // Fuses the sequence's SAM / skeleton-SAM continuations into its drafted tree with the C=1 scoring
 // (sam_grace_fuse_tree: best-first selection over the DSpark nodes plus the SAM branches and the leaf stitch), keeping
 // at most `rows` nodes, then restores the DSpark nodes' IRLS metadata. `rows` is a cap: the fused tree may hold fewer
-// nodes than the drafted one (a SAM chain that wins, with no DSpark siblings left to fill the rows) or more (a
-// drafted tree below the cap). `committed` is the step's anchor position; an index that does not hold exactly the
+// nodes than the drafted one (a SAM chain that wins, with no DSpark siblings left to fill the rows) or, for a match
+// of at least kSeqSamPadMinMatch tokens, more (a drafted tree below the cap). Skeleton branches need
+// kSeqSamSkeletonMinWindow. `committed` is the step's anchor position; an index that does not hold exactly the
 // committed tokens proposes nothing. Returns the SAM-only node mask (0: the tree is unchanged).
 inline uint32_t fuse_seq_draft(const SeqSam* s, uint32_t committed, uint32_t rows, DSparkDraftTree& tree) {
     if (!s || !s->sam || rows < 2u || tree.num_nodes == 0u || tree.num_nodes > rows || !s->caught_up(committed)) {
@@ -201,9 +216,20 @@ inline uint32_t fuse_seq_draft(const SeqSam* s, uint32_t committed, uint32_t row
     if (h_len == 0u) return 0u;
     const DSparkDraftTree pre_fuse = tree;
     SamFuseStats stats{};
-    if (sam_grace_fuse_tree(s->sam, h_tail, h_len, rows, 1u, &tree, nullptr, &stats) != KIMI_FAST_OK) {
+    if (sam_grace_fuse_tree_skeleton_floor(s->sam, h_tail, h_len, rows, 1u, &tree, nullptr, &stats,
+                                           kSeqSamSkeletonMinWindow) != KIMI_FAST_OK) {
         tree = pre_fuse;
         return 0u;
+    }
+    if (tree.num_nodes > pre_fuse.num_nodes && stats.match_len < kSeqSamPadMinMatch) {
+        // A weak match: select again within the drafted node count (the same candidates, a smaller budget).
+        tree = pre_fuse;
+        stats = SamFuseStats{};
+        if (sam_grace_fuse_tree_skeleton_floor(s->sam, h_tail, h_len, pre_fuse.num_nodes, 1u, &tree, nullptr,
+                                               &stats, kSeqSamSkeletonMinWindow) != KIMI_FAST_OK) {
+            tree = pre_fuse;
+            return 0u;
+        }
     }
     clamp_sam_stats_to_tree(pre_fuse, tree, stats);
     return stats.sam_node_mask;
@@ -250,7 +276,16 @@ SamGraceCtx* seq_sam_c1_query(SeqSamTable<N>& table, uint32_t sid, bool in_decod
     return (s && size_t(s->size()) + 1u == all_tokens_size) ? s->sam : nullptr;
 }
 
+// A released index keeps its reserved history storage for the next sequence (only written pages are resident) unless
+// it held more than this many tokens: the storage of a long sequence is freed so its pages do not stay resident.
+static constexpr size_t kSeqSamKeptHistoryTokens = size_t(1) << 16;
+
 // Indexes of the scheduler slots plus one spare. Disabled (get() always null) unless enable() ran at boot.
+//
+// Contexts are never freed while the table lives: a released index goes back to a free pool with its context and
+// (unless it held more than kSeqSamKeptHistoryTokens tokens) its history storage, and the next acquire takes it from
+// there, so once the pool has reached the highest number of concurrent sequences an acquire allocates nothing. A
+// context is reset when it is attached; the reset clears only what its previous sequence wrote.
 //
 // Prefix-cache hits are ingested on one helper thread per table (start_worker): ingest_prefix_async() queues the
 // cached prefix of a just-acquired sequence and returns. Every access to that sequence's index through the table
@@ -274,6 +309,7 @@ public:
         cv_job_.notify_all();
         if (worker_.joinable()) worker_.join();  // finishes the queued jobs first
         for (auto& s : slots_) sam_grace_free(s.sam);
+        for (uint32_t i = 0u; i < n_free_; i++) sam_grace_free(free_[i].sam);
         sam_grace_free(spare_.sam);
     }
 
@@ -310,6 +346,7 @@ public:
     bool reserve_spare(uint32_t limit) {
         if (!enabled_) return true;
         try {
+            if (!spare_.sam && n_free_ > 0u) std::swap(spare_, free_[--n_free_]);
             if (!spare_.sam && sam_grace_init_session(&cfg_, &spare_.sam) != KIMI_FAST_OK) {
                 spare_.sam = nullptr;
                 return false;
@@ -372,21 +409,20 @@ public:
         cv_done_.wait(lk, [&]() { return !pending_[sid].load(std::memory_order_acquire); });
     }
 
-    // Release: the history storage is freed and the context becomes the spare (reset when it is attached again),
-    // or is freed when a spare exists, so memory follows the active sequences plus one context.
+    // Release: the context becomes the spare, or joins the free pool when a spare exists (reset when it is attached
+    // again). The history storage stays with the context unless it held more than kSeqSamKeptHistoryTokens tokens.
     void detach(uint32_t sid) {
         if (sid >= N) return;
         cancel(sid);
         if (!slots_[sid].sam) return;
         SeqSam& s = slots_[sid];
-        s.history.release();
-        if (!spare_.sam) {
-            spare_.sam = s.sam;
-        } else {
-            sam_grace_free(s.sam);
-        }
-        s.sam = nullptr;
+        if (s.size() > kSeqSamKeptHistoryTokens) s.history.release();
         s.limit = 0u;
+        if (!spare_.sam) {
+            std::swap(spare_, s);
+        } else {
+            std::swap(free_[n_free_++], s);  // at most N + 1 contexts exist, so the pool never holds more than N
+        }
     }
 
     SeqSam* get(uint32_t sid) {
@@ -400,9 +436,12 @@ public:
     bool worker_running() const { return worker_.joinable(); }
     bool has_spare() const { return spare_.sam != nullptr; }
     size_t spare_capacity() const { return spare_.history.capacity(); }
-    // History storage held by all slots and the spare, in tokens.
+    // Released contexts waiting in the free pool (besides the spare).
+    uint32_t pooled() const { return n_free_; }
+    // History storage held by all slots, the spare and the free pool, in tokens.
     size_t retained_tokens() {
         size_t n = spare_.history.capacity();
+        for (uint32_t i = 0u; i < n_free_; i++) n += free_[i].history.capacity();
         for (uint32_t i = 0u; i < N; i++) {
             join(i);
             n += slots_[i].history.capacity();
@@ -485,6 +524,8 @@ private:
     bool enabled_ = false;
     SeqSam slots_[N];
     SeqSam spare_;
+    SeqSam free_[N];  // released contexts beyond the spare: free_[0, n_free_)
+    uint32_t n_free_ = 0u;
     // Helper thread and its job queue (guarded by mu_; pending_ is also read without it).
     mutable std::mutex mu_;
     mutable std::condition_variable cv_done_;

@@ -46,6 +46,7 @@ SkeletonSam::SkeletonSam(uint32_t max_tokens, uint32_t vocab)
     hist_.reserve(max_tokens_);
     prev_.reserve(max_tokens_);
     rebase_buf_.reserve(max_tokens_ / 2u);
+    used_slots_.reserve(cap);
     last_pos_.assign(vocab_, NONE);
     count_.assign(vocab_, 0u);
     struct_.assign(vocab_, 0u);
@@ -55,16 +56,40 @@ SkeletonSam::SkeletonSam(uint32_t max_tokens, uint32_t vocab)
 size_t SkeletonSam::memory_bytes() const {
     return hist_.capacity() * 4u + prev_.capacity() * 4u + rebase_buf_.capacity() * 4u + last_pos_.capacity() * 4u +
            count_.capacity() * 4u + struct_.capacity() + override_.capacity() +
-           slots_.capacity() * sizeof(Slot);
+           slots_.capacity() * sizeof(Slot) + used_slots_.capacity() * 4u;
+}
+
+void SkeletonSam::clear_slots() {
+    if (!used_slots_overflow_ && used_slots_.size() * 4u < slots_.size()) {
+        for (uint32_t i : used_slots_) slots_[i] = Slot{0ull, 0u, 0u};
+    } else {
+        std::fill(slots_.begin(), slots_.end(), Slot{0ull, 0u, 0u});
+    }
+    used_slots_.clear();
+    used_slots_overflow_ = false;
+}
+
+// Called while hist_ still holds the tokens pushed since the last clear.
+void SkeletonSam::clear_token_stats() {
+    if (hist_.size() * 8u < vocab_) {
+        for (uint32_t t : hist_) {
+            if (t < vocab_) {
+                last_pos_[t] = NONE;
+                count_[t] = 0u;
+            }
+        }
+    } else {
+        std::fill(last_pos_.begin(), last_pos_.end(), NONE);
+        std::fill(count_.begin(), count_.end(), 0u);
+    }
 }
 
 void SkeletonSam::reset() {
+    clear_token_stats();
     hist_.clear();
     prev_.clear();
-    std::fill(last_pos_.begin(), last_pos_.end(), NONE);
-    std::fill(count_.begin(), count_.end(), 0u);
     std::fill(struct_.begin(), struct_.end(), uint8_t(0));
-    std::fill(slots_.begin(), slots_.end(), Slot{0ull, 0u, 0u});
+    clear_slots();
     next_epoch_ = 64u;
 }
 
@@ -107,6 +132,10 @@ void SkeletonSam::index_window(uint32_t end, uint32_t win) {
     for (uint32_t probe = 0u; probe <= slot_mask_; probe++) {
         Slot& sl = slots_[i];
         if (sl.key == 0ull || (sl.key == key && sl.window == win)) {
+            if (sl.key == 0ull) {
+                if (used_slots_.size() < used_slots_.capacity()) used_slots_.push_back(i);
+                else used_slots_overflow_ = true;
+            }
             sl.key = key;
             sl.end_pos = end;  // Most recent occurrence wins (recency for code edits).
             sl.window = win;
@@ -136,8 +165,12 @@ void SkeletonSam::push_token(uint32_t token) {
 void SkeletonSam::rebuild() {
     const uint32_t n = static_cast<uint32_t>(hist_.size());
     const uint32_t thr = std::max(kMinCount, n / kCountDiv);
-    for (uint32_t t = 0u; t < vocab_; t++) struct_[t] = (count_[t] >= thr) ? 1u : 0u;
-    std::fill(slots_.begin(), slots_.end(), Slot{0ull, 0u, 0u});
+    // Only tokens of hist_ have a count (thr >= kMinCount > 0), so every other class is 0.
+    std::fill(struct_.begin(), struct_.end(), uint8_t(0));
+    for (uint32_t t : hist_) {
+        if (t < vocab_) struct_[t] = (count_[t] >= thr) ? 1u : 0u;
+    }
+    clear_slots();
     for (uint32_t e = 0u; e + 1u < n; e++) index_windows_ending_at(e);
     rebuilds_++;
     // Epochs at 64, 256, 1024, 4096 tokens, then every 2048 tokens.
@@ -154,10 +187,9 @@ void SkeletonSam::rebase_keep_recent_half() {
     const uint32_t n = static_cast<uint32_t>(hist_.size());
     const uint32_t keep = n / 2u;
     rebase_buf_.assign(hist_.end() - keep, hist_.end());  // within the reserved capacity
+    clear_token_stats();
     hist_.clear();
     prev_.clear();
-    std::fill(last_pos_.begin(), last_pos_.end(), NONE);
-    std::fill(count_.begin(), count_.end(), 0u);
     for (uint32_t t : rebase_buf_) push_token(t);
 }
 
@@ -182,10 +214,9 @@ void SkeletonSam::append_batch(const uint32_t* tokens, uint32_t count) {
     // Only the last max_tokens_ survive the window anyway: ingest just that slice so a long prefill
     // (128K-1M tokens) costs one rebuild instead of one O(vocab) rebase per max_tokens_/2 tokens.
     if (count >= max_tokens_) {
+        clear_token_stats();
         hist_.clear();
         prev_.clear();
-        std::fill(last_pos_.begin(), last_pos_.end(), NONE);
-        std::fill(count_.begin(), count_.end(), 0u);
         tokens += count - max_tokens_;
         count = max_tokens_;
     }
