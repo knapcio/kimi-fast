@@ -16,18 +16,20 @@
 //      `test_prefill_v7 <model_dir> 11 [routes.u32]` runs it alone
 //  12-14. Build-time MoE switches KIMI_PREFILL_TILE_REUSE (12), KIMI_PREFILL_DOWN_TRANSPOSED (13), both (14):
 //      byte equality with both switches at 0 on all six TP shards, and paired timing; not in the default set:
-//      `test_prefill_v7 <model_dir> 12|13|14|ab` (ab = all three, loading the shards once)
+//      `test_prefill_v7 <model_dir> 12|13|14|ab` (ab = all, loading the shards once)
+//  16. KIMI_PREFILL_DOWN_LOCAL_AGG (zero-atomic local-aggregation Down) against both switches at 0, same harness:
+//      `test_prefill_v7 <model_dir> 16` (also in `ab`); prefill_v7/build/test_down_local_agg_ab is the synthetic A/B
 //  17. TP6 owner Down projection and gather on a single-GPU mesh (KIMI_PREFILL_DOWN_OWNER_ROWS=1 builds only):
 //      `test_prefill_v7 <model_dir> 17`
 //  18. One- vs two-pass post-WHT Down parity and timing (KIMI_PREFILL_DOWN_TWO_PASS=1 builds only):
 //      `test_prefill_v7 <model_dir> 18|18-all`
 //  19. Super-chunk MoE (2..4 full 4096-row slices in one call) vs consecutive 4K calls: byte equality and per-slice
 //      fallback flags (KIMI_PREFILL_SUPERCHUNK=1 builds only): `test_prefill_v7 <model_dir> 19`
-//  21. 192-row KDA WY slabs vs the 384-row schedule, and a whole 4096-row layer through the production bridge on a
-//      six-rank single-GPU mesh with the KDA half overlap (KIMI_PREFILL_KDA_L2=1 builds only): `test_prefill_v7 <model_dir> 21`
 //  20. Persistent DSA bounds: paged TC scoring vs packed shards and the stage-2 MLA gathers on a single-GPU mesh
 //      (KIMI_DSA_PERSIST_BOUNDS=1 builds only; no model files): `test_prefill_v7 [<model_dir>] 20`; the default
 //      suite of such a build runs it first
+//  21. 192-row KDA WY slabs vs the 384-row schedule, and a whole 4096-row layer through the production bridge on a
+//      six-rank single-GPU mesh with the KDA half overlap (KIMI_PREFILL_KDA_L2=1 builds only): `test_prefill_v7 <model_dir> 21`
 //  22. Two packed prefill tails vs two standalone forwards (KDA, MLA, DSA, conv state, outputs, fallback replay;
 //      KIMI_PACKED_PREFILL=1 builds only): `test_prefill_v7 <model_dir> 22 [full]` (full = all 93 layers)
 //  23. --turbo pre-WHT FC1 block scaling (KIMI_PREFILL_ALPHA_ON_WEIGHTS=1 builds only; other arithmetic): signed alpha
