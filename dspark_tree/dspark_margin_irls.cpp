@@ -11,6 +11,7 @@
 // without erasing curvature. Strictly deterministic and lossless (KL = 0.0: target verifies every draft).
 #include "kimi_dspark_tree.h"
 #include "dspark_margin_math.cuh"
+#include "deep_chain.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -48,9 +49,9 @@ inline uint32_t depth_to_bin(uint32_t depth) {
     return (depth < DSPARK_IRLS_NUM_BINS) ? depth : (DSPARK_IRLS_NUM_BINS - 1u);
 }
 
-inline void accumulate_obs_f64(DSparkAcceptanceEstimator* est, uint32_t depth,
+template<class Fit>
+inline void accumulate_obs_f64(Fit* est, uint32_t bin,
                                double feature, double pred_f64, uint32_t accepted) {
-    const uint32_t bin = depth_to_bin(depth);
     const double f = std::min(std::max(feature, -double(DSPARK_MAX_LOG_ODDS)), double(DSPARK_MAX_LOG_ODDS));
     const double p = std::min(std::max(pred_f64, 1e-12), 1.0 - 1e-12);
     const double y = accepted ? 1.0 : 0.0;
@@ -64,6 +65,84 @@ inline void accumulate_obs_f64(DSparkAcceptanceEstimator* est, uint32_t depth,
     est->grad[bin][1] = float(double(est->grad[bin][1]) + resid);
     est->counts[bin]  = float(double(est->counts[bin]) + 1.0);
     est->total_observations++;
+}
+
+template<class Fit>
+uint32_t refit(Fit* est) {
+    if (!est) return 0u;
+
+    constexpr uint32_t K = sizeof(est->intercepts) / sizeof(float);
+    const double l2      = double(DSPARK_IRLS_L2);
+    const double damping = double(DSPARK_IRLS_DAMPING);
+    const double max_stp = double(DSPARK_IRLS_MAX_STEP);
+
+    double a_sum = l2;
+    double g0_sum = 0.0;
+    double total_n = 0.0;
+    double shrink_sum = 0.0;
+    double coupling_sum = 0.0;
+    double c_reg[K];
+
+    for (uint32_t k = 0u; k < K; k++) {
+        const double ak  = double(est->info[k][0]);
+        const double bk  = double(est->info[k][1]);
+        const double ck  = double(est->info[k][2]) + l2;
+        const double g0k = double(est->grad[k][0]);
+        const double g1k = double(est->grad[k][1]);
+        c_reg[k] = ck;
+        a_sum += ak;
+        g0_sum += g0k;
+        total_n += double(est->counts[k]);
+        shrink_sum += (bk * bk) / ck;
+        coupling_sum += (bk * g1k) / ck;
+    }
+
+    const double denom = a_sum - shrink_sum;
+    double step_w = (denom > 1e-12) ? ((g0_sum - coupling_sum) / denom) : 0.0;
+    if (total_n > 0.0) {
+        step_w *= total_n / (total_n + damping);
+    } else {
+        step_w = 0.0;
+    }
+
+    const double w_cur = double(est->slope);
+    if (!std::isfinite(step_w)) step_w = 0.0;
+    step_w = std::min(std::max(step_w, -max_stp), max_stp);
+    const double new_w = std::min(std::max(w_cur + step_w, 0.0), double(DSPARK_IRLS_MAX_SLOPE));
+    const double applied_dw = new_w - w_cur;
+    est->slope = float(new_w);
+
+    for (uint32_t k = 0u; k < K; k++) {
+        const double bk  = double(est->info[k][1]);
+        const double g1k = double(est->grad[k][1]);
+        const double nk  = double(est->counts[k]);
+
+        // Back-substitute the bounded applied slope delta (not the unclamped step_w).
+        double step_b = (g1k - bk * applied_dw) / c_reg[k];
+        if (nk > 0.0) {
+            step_b *= nk / (nk + damping);
+        } else {
+            step_b = 0.0;
+        }
+        if (!std::isfinite(step_b)) step_b = 0.0;
+        step_b = std::min(std::max(step_b, -max_stp), max_stp);
+        const double new_b = std::min(
+            std::max(double(est->intercepts[k]) + step_b, -double(DSPARK_IRLS_MAX_INTERCEPT)),
+            double(DSPARK_IRLS_MAX_INTERCEPT));
+        est->intercepts[k] = float(new_b);
+
+        // Retain exponentially decayed raw Fisher curvature; zero consumed gradients.
+        est->info[k][0] *= DSPARK_IRLS_INFO_RETENTION;
+        est->info[k][1] *= DSPARK_IRLS_INFO_RETENTION;
+        est->info[k][2] *= DSPARK_IRLS_INFO_RETENTION;
+        est->grad[k][0]  = 0.0f;
+        est->grad[k][1]  = 0.0f;
+        est->counts[k]  *= DSPARK_IRLS_INFO_RETENTION;
+    }
+
+    est->steps_since_refit = 0u;
+    est->refits++;
+    return 1u;
 }
 
 }  // namespace
@@ -144,84 +223,11 @@ void dspark_acceptance_estimator_accumulate_obs(
 {
     if (!est || !std::isfinite(feature) || !std::isfinite(pred)) return;
     if (!(pred >= 0.0f && pred <= 1.0f)) return;
-    accumulate_obs_f64(est, depth, double(feature), double(pred), accepted);
+    accumulate_obs_f64(est, depth_to_bin(depth), double(feature), double(pred), accepted);
 }
 
 uint32_t dspark_acceptance_estimator_refit(DSparkAcceptanceEstimator* est) {
-    if (!est) return 0u;
-
-    constexpr uint32_t K = DSPARK_IRLS_NUM_BINS;
-    const double l2      = double(DSPARK_IRLS_L2);
-    const double damping = double(DSPARK_IRLS_DAMPING);
-    const double max_stp = double(DSPARK_IRLS_MAX_STEP);
-
-    double a_sum = l2;
-    double g0_sum = 0.0;
-    double total_n = 0.0;
-    double shrink_sum = 0.0;
-    double coupling_sum = 0.0;
-    double c_reg[K];
-
-    for (uint32_t k = 0u; k < K; k++) {
-        const double ak  = double(est->info[k][0]);
-        const double bk  = double(est->info[k][1]);
-        const double ck  = double(est->info[k][2]) + l2;
-        const double g0k = double(est->grad[k][0]);
-        const double g1k = double(est->grad[k][1]);
-        c_reg[k] = ck;
-        a_sum += ak;
-        g0_sum += g0k;
-        total_n += double(est->counts[k]);
-        shrink_sum += (bk * bk) / ck;
-        coupling_sum += (bk * g1k) / ck;
-    }
-
-    const double denom = a_sum - shrink_sum;
-    double step_w = (denom > 1e-12) ? ((g0_sum - coupling_sum) / denom) : 0.0;
-    if (total_n > 0.0) {
-        step_w *= total_n / (total_n + damping);
-    } else {
-        step_w = 0.0;
-    }
-
-    const double w_cur = double(est->slope);
-    if (!std::isfinite(step_w)) step_w = 0.0;
-    step_w = std::min(std::max(step_w, -max_stp), max_stp);
-    const double new_w = std::min(std::max(w_cur + step_w, 0.0), double(DSPARK_IRLS_MAX_SLOPE));
-    const double applied_dw = new_w - w_cur;
-    est->slope = float(new_w);
-
-    for (uint32_t k = 0u; k < K; k++) {
-        const double bk  = double(est->info[k][1]);
-        const double g1k = double(est->grad[k][1]);
-        const double nk  = double(est->counts[k]);
-
-        // Back-substitute the bounded applied slope delta (not the unclamped step_w).
-        double step_b = (g1k - bk * applied_dw) / c_reg[k];
-        if (nk > 0.0) {
-            step_b *= nk / (nk + damping);
-        } else {
-            step_b = 0.0;
-        }
-        if (!std::isfinite(step_b)) step_b = 0.0;
-        step_b = std::min(std::max(step_b, -max_stp), max_stp);
-        const double new_b = std::min(
-            std::max(double(est->intercepts[k]) + step_b, -double(DSPARK_IRLS_MAX_INTERCEPT)),
-            double(DSPARK_IRLS_MAX_INTERCEPT));
-        est->intercepts[k] = float(new_b);
-
-        // Retain exponentially decayed raw Fisher curvature; zero consumed gradients.
-        est->info[k][0] *= DSPARK_IRLS_INFO_RETENTION;
-        est->info[k][1] *= DSPARK_IRLS_INFO_RETENTION;
-        est->info[k][2] *= DSPARK_IRLS_INFO_RETENTION;
-        est->grad[k][0]  = 0.0f;
-        est->grad[k][1]  = 0.0f;
-        est->counts[k]  *= DSPARK_IRLS_INFO_RETENTION;
-    }
-
-    est->steps_since_refit = 0u;
-    est->refits++;
-    return 1u;
+    return refit(est);
 }
 
 uint32_t dspark_acceptance_estimator_observe_tree(
@@ -266,7 +272,7 @@ uint32_t dspark_acceptance_estimator_observe_tree(
         const double f64 = std::min(std::max(double(feat), -double(DSPARK_MAX_LOG_ODDS)), double(DSPARK_MAX_LOG_ODDS));
         const double z64 = double(est->slope) * f64 + double(est->intercepts[bin]);
         const double p64 = 1.0 / (1.0 + std::exp(-z64));
-        accumulate_obs_f64(est, tree->depths[p], f64, p64, accepted);
+        accumulate_obs_f64(est, bin, f64, p64, accepted);
         observed++;
 #if DSPARK_IRLS_OBS_LOG
         if (obs_len > 0 && size_t(obs_len) < sizeof(obs_buf)) {
@@ -308,3 +314,51 @@ uint32_t dspark_acceptance_estimator_observe_step(
 }
 
 }  // extern "C"
+
+#if KIMI_TREE_DEEP_CHAIN
+namespace kimi::dspark {
+void deep_build_prior(float (&prior)[4]) {
+    const float values[] = {KIMI_TREE_DEEP_CHAIN_B3, KIMI_TREE_DEEP_CHAIN_B4,
+                            KIMI_TREE_DEEP_CHAIN_B5, KIMI_TREE_DEEP_CHAIN_B6};
+    std::copy_n(values, 4, prior);
+}
+
+void init_deep_fit(DeepFit& fit, uint32_t prompt_tokens) {
+    DSparkAcceptanceEstimator seed{};
+    dspark_acceptance_estimator_init_for_prompt(&seed, prompt_tokens);
+    fit = {};
+    fit.slope = seed.slope;
+    fit.first_refit = seed.first_refit;
+    fit.refit_interval = seed.refit_interval;
+    std::copy_n(seed.intercepts, 3, fit.intercepts);
+    float prior[4];
+    deep_build_prior(prior);
+    std::copy_n(prior, 4, fit.intercepts + 3);
+    for (unsigned i = 0; i < 7; ++i) {
+        fit.counts[i] = DSPARK_IRLS_WARM_COUNTS;
+        fit.info[i][0] = DSPARK_IRLS_WARM_CURVATURE * 4.f / 7.f;
+        fit.info[i][2] = DSPARK_IRLS_WARM_CURVATURE;
+    }
+}
+
+void observe_deep_step(DeepFit& fit, const DSparkDraftTree& tree, const uint32_t* tokens,
+                       const uint32_t* path, uint32_t n, uint32_t bonus, uint32_t sam_mask) {
+    const auto before = fit.total_observations;
+    for (unsigned i = 0; i <= n && i < DSPARK_MAX_TREE_NODES; ++i) {
+        const auto p = path[i];
+        if (p >= tree.num_nodes || p >= DSPARK_MAX_TREE_NODES || !dspark_on_top1_chain(tree, p)) break;
+        if ((sam_mask >> p & 1u) || !(tree.parent_cal_prob[p] > 0.f && tree.parent_cal_prob[p] <= 1.f) ||
+            tree.parent_top1_tok[p] >= DSPARK_VOCAB || !std::isfinite(tree.parent_feature[p])) continue;
+        const unsigned bin = std::min(tree.depths[p], 6u);
+        const double f = tree.parent_feature[p];
+        const double q = 1. / (1. + std::exp(-(fit.slope * f + fit.intercepts[bin])));
+        accumulate_obs_f64(&fit, bin, f, q, (i < n ? tokens[i] : bonus) == tree.parent_top1_tok[p]);
+    }
+    if (fit.total_observations == before) return;
+    ++fit.steps_since_refit;
+    if (fit.steps_since_refit >= fit.refit_interval ||
+        (!fit.refits && fit.first_refit && fit.steps_since_refit >= fit.first_refit &&
+         fit.total_observations >= DSPARK_IRLS_FIRST_REFIT_MIN_OBS)) refit(&fit);
+}
+}  // namespace kimi::dspark
+#endif

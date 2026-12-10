@@ -80,7 +80,7 @@ void KimiEngine::record_moe_ffn_tail(const LoadedLayer& L, uint32_t l, cudaStrea
     // included): bit-identical to reduce -> plain AR -> norm/quant, two launches fewer per layer.
     const bool use_ar_routed_fuse = (use_sh_ov && allow_routed_fuse &&
                                      L.moe_tp6_buf.ptr != nullptr && moe_partials != nullptr &&
-                                     rows >= 1u && rows <= 12u);
+                                     rows >= 1u && rows <= KIMI_ROUTED_FUSE_MAX_ROWS);
 
     // Fork Shared k2 AFTER c_dr so it overlaps 100% inside MoE (33.3 ms >> 7.2 ms) with ZERO c_dr preemption!
     cudaEventRecord(ev_split, st);
@@ -731,6 +731,19 @@ bool KimiEngine::capture_one(cudaGraph_t& g, cudaGraphExec_t& ge, uint32_t max_m
 bool KimiEngine::capture_graphs() {
     if (graphs_captured) return true;
     if (!capture_one(verify_graphs[0][0].graph, verify_graphs[0][0].exec, 1u, 16u, true, false, true, true)) return false;
+#if KIMI_TREE_DEEP_CHAIN
+    if (dspark_ctx && !turbo && dspark_cfg.depth_D >= dspark.block_size) {
+        const auto cap = std::min({deep_rows, deep_depth + 1u, 2u * dspark.block_size + 1u,
+                                   uint32_t(KIMI_ROUTED_FUSE_MAX_ROWS)});
+        for (auto rows = dspark.block_size + 2u; rows <= cap; ++rows) {
+            const auto idx = verify_bucket(rows, false);
+            auto& slot = verify_graphs[0][idx];
+            const auto launched = verify_caps[idx];
+            if (!slot.exec && !capture_one(slot.graph, slot.exec, launched, launched * KIMI_TOP_K,
+                                           false, true, true, true)) return false;
+        }
+    }
+#endif
     graphs_captured = true;
     return true;
 }

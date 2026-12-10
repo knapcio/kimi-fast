@@ -562,12 +562,13 @@ static void test_switch_bits() {
     CHECK(SCHED_V7_POLICY_VERSION_OF(1, 16, 0, 0, 0, 0, 0) == 8u, "all-off policy version with the wide-copy gate");
     CHECK(SCHED_V7_POLICY_VERSION_OF(0, 16, 0, 0, 0, 0, 0) == 9u, "all-off policy version without the wide-copy gate");
     // One bit per switch, above bit 7, none shared.
-    const uint32_t single[5] = {
-        SCHED_V7_POLICY_VERSION_OF(1, 16, 1, 0, 0, 0, 0) - 8u, SCHED_V7_POLICY_VERSION_OF(1, 16, 0, 1, 0, 0, 0) - 8u,
-        SCHED_V7_POLICY_VERSION_OF(1, 16, 0, 0, 1, 0, 0) - 8u, SCHED_V7_POLICY_VERSION_OF(1, 16, 0, 0, 0, 1, 0) - 8u,
-        SCHED_V7_POLICY_VERSION_OF(1, 16, 0, 0, 0, 0, 1) - 8u};
+    const uint32_t single[6] = {
+        SCHED_V7_POLICY_VERSION_WITH_DEEP(1, 16, 1, 0, 0, 0, 0, 0) - 8u, SCHED_V7_POLICY_VERSION_WITH_DEEP(1, 16, 0, 1, 0, 0, 0, 0) - 8u,
+        SCHED_V7_POLICY_VERSION_WITH_DEEP(1, 16, 0, 0, 1, 0, 0, 0) - 8u, SCHED_V7_POLICY_VERSION_WITH_DEEP(1, 16, 0, 0, 0, 1, 0, 0) - 8u,
+        SCHED_V7_POLICY_VERSION_WITH_DEEP(1, 16, 0, 0, 0, 0, 1, 0) - 8u, SCHED_V7_POLICY_VERSION_WITH_DEEP(1, 16, 0, 0, 0, 0, 0, 1) - 8u};
+    CHECK(single[5] == (1u << 13), "deep-chain policy version uses bit 13");
     uint32_t policy_used = 0u;
-    for (uint32_t i = 0u; i < 5u; i++) {
+    for (uint32_t i = 0u; i < 6u; i++) {
         CHECK(single[i] >= 256u && (single[i] & (single[i] - 1u)) == 0u && (policy_used & single[i]) == 0u,
               "policy switch %u adds 0x%x (not a bit of its own above bit 7)", i, single[i]);
         policy_used |= single[i];
@@ -577,9 +578,9 @@ static void test_switch_bits() {
     uint32_t settings = 0u;
     for (uint32_t gate = 0u; gate < 2u; gate++) {
         for (uint32_t mm = 8u; mm <= 64u; mm++) {
-            for (uint32_t bits = 0u; bits < 32u; bits++) {
-                versions.insert(SCHED_V7_POLICY_VERSION_OF(gate, mm, bits & 1u, bits & 2u, bits & 4u, bits & 8u,
-                                                           bits & 16u));
+            for (uint32_t bits = 0u; bits < 64u; bits++) {
+                versions.insert(SCHED_V7_POLICY_VERSION_WITH_DEEP(gate, mm, bits & 1u, bits & 2u, bits & 4u, bits & 8u,
+                                                           bits & 16u, bits & 32u));
                 settings++;
             }
         }
@@ -591,6 +592,7 @@ static void test_switch_bits() {
                             ((KIMI_BATCH_DRAFT_TRIM) ? single[1] : 0u) + ((KIMI_HORIZON_CONF_FLOOR) ? single[2] : 0u) +
                             ((KIMI_DSPARK_CTX_WITH_TIP) ? single[3] : 0u) +
                             ((KIMI_LONE_DECODER_FAST_PATH) ? single[4] : 0u) +
+                            ((KIMI_TREE_DEEP_CHAIN) ? single[5] : 0u) +
                             ((KIMI_WIDE_COPY_MIN_MATCH) == 16 ? 0u : (uint32_t(KIMI_WIDE_COPY_MIN_MATCH) << 16));
     CHECK(v == expect, "this build's decision-policy version %u, expected %u", v, expect);
     std::printf("  decision-policy version of this build: %u (0x%x)\n", v, v);

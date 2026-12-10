@@ -456,6 +456,9 @@ struct EngineInit {
     uint32_t loader_world{};
     uint64_t env_pool_toks = 0ull;
     uint32_t spec_B = 12u, spec_W = 4u, spec_D = 7u;
+#if KIMI_TREE_DEEP_CHAIN
+    uint32_t deep_B{};
+#endif
     uint32_t cache_budget = 6u, cache_depth = 5u, cache_pool_tokens{};
     static constexpr uint32_t spec_passes = KIMI_SPEC_PASSES;
     uint32_t lib_passes{}, lib_band_lo{}, lib_band_hi{};  // dspark_tree_build_config() of the linked drafter
@@ -592,9 +595,17 @@ struct EngineInit {
 #endif
         kimi::set_mla_multirow_enabled(true);
 
+#if KIMI_TREE_DEEP_CHAIN
+        kimi::dspark::deep_builder_limits(deep_B, eng->deep_depth, eng->deep_survival);
+#endif
         if (const char* sb = std::getenv("KIMI_FAST_SPEC_BUDGET")) {
             uint32_t b = static_cast<uint32_t>(std::atoi(sb));
-            if (b >= 1u && b <= 16u) cache_budget = spec_B = b;
+            if (b >= 1u && b <= 16u) {
+                cache_budget = spec_B = b;
+#if KIMI_TREE_DEEP_CHAIN
+                deep_B = std::min(deep_B, b);
+#endif
+            }
         }
         if (const char* sw = std::getenv("KIMI_FAST_SPEC_WIDTH")) {
             uint32_t w = static_cast<uint32_t>(std::atoi(sw));
@@ -1310,6 +1321,22 @@ struct EngineInit {
             st = exchange_startup_record("short-prompt prior", local_short_prior,
                                          kimi::startup_short_prior_print_diff);
         }
+#if KIMI_TREE_DEEP_CHAIN
+        if (st == KIMI_FAST_OK) {
+            using kimi::startup_digest_float_bits;
+            struct DeepConfig { uint32_t words[7]; };
+            float prior[4];
+            kimi::dspark::deep_build_prior(prior);
+            const DeepConfig local{{deep_B, eng->deep_depth, startup_digest_float_bits(eng->deep_survival),
+                startup_digest_float_bits(prior[0]), startup_digest_float_bits(prior[1]),
+                startup_digest_float_bits(prior[2]), startup_digest_float_bits(prior[3])}};
+            st = exchange_startup_record("deep chain", local, [](FILE* f, const char* prefix,
+                                         const DeepConfig& a, const DeepConfig& b) {
+                for (unsigned i = 0; i < 7; ++i) if (a.words[i] != b.words[i])
+                    std::fprintf(f, "%s deep chain word %u local=%x root=%x\n", prefix, i, a.words[i], b.words[i]);
+            });
+        }
+#endif
         if (st != KIMI_FAST_OK) delete eng;
         return st;
     }
@@ -1591,6 +1618,10 @@ struct EngineInit {
             }
             eng->dspark_cfg = dspark_tree_default_config();
             eng->dspark_cfg.budget_B    = spec_B;
+#if KIMI_TREE_DEEP_CHAIN
+            eng->deep_rows = deep_B;
+            kimi::dspark::init_deep_fit(eng->deep_fits[SCHED_MAX_SEQS], UINT32_MAX);
+#endif
             eng->dspark_cfg.width_W     = spec_W;
             eng->dspark_cfg.depth_D     = spec_D;
             eng->dspark_cfg.beam_passes = spec_passes;
@@ -1601,7 +1632,13 @@ struct EngineInit {
         }
 
         if (auto zrc = enable_z2b_lm_head(); zrc != KIMI_FAST_OK) return zrc;
+#if KIMI_TREE_DEEP_CHAIN
+        int32_t captured = eng->capture_graphs() ? KIMI_BATCH_OK : KIMI_BATCH_ERR_CUDA;
+        if (eng->has_ctrl) captured = eng->sync_ctrl_status(captured);
+        if (captured != KIMI_BATCH_OK) {
+#else
         if (!eng->capture_graphs()) {
+#endif
             delete eng;
             return KIMI_FAST_ERR_CUDA;
         }
@@ -2134,6 +2171,10 @@ KimiFastStatus exec_commit_local(kimi::KimiEngine* eng, const uint32_t* accepted
 // Rank 0 only, at most KIMI_SPEC_STEP_LOG steps per process. passes: 0 = no DSpark candidate (SAM bypass).
 struct SpecStepTrace {
     uint32_t cand_passes = 0u, cand_nodes = 0u;
+#if KIMI_TREE_DEEP_CHAIN
+    uint32_t continuation_nodes = 0u, survived = 0u;
+    double continuation_us = 0.;
+#endif
     float    root_p1 = -1.0f, root_p2 = -1.0f;
     double   draft_us = 0.0;
 };
@@ -2230,9 +2271,16 @@ void trace_spec_step(const KimiStepState* hs, const DSparkDraftTree& t, const ui
             std::chrono::steady_clock::now().time_since_epoch()).count();
         std::fprintf(stderr,
                      "P2STEP n=%llu seq=%u kv=%u t_us=%lld passes=%u p1=%.4f p2=%.4f cand=%u rows=%u nacc=%u out=%u "
+#if KIMI_TREE_DEEP_CHAIN
+                     "survived=%u cont_nodes=%u cont_us=%.0f depth=%u "
+#endif
                      "bypass=%u sam=%u draft_us=%.0f\n",
                      n, hs->seq_id, hs->kv_len, t_us, tr.cand_passes, tr.root_p1, tr.root_p2, tr.cand_nodes,
-                     t.num_nodes, n_draft, total_out, sam_bypassed, sam.sam_nodes_added, tr.draft_us);
+                     t.num_nodes, n_draft, total_out,
+#if KIMI_TREE_DEEP_CHAIN
+                     tr.survived, tr.continuation_nodes, tr.continuation_us, *std::max_element(t.depths, t.depths + t.num_nodes),
+#endif
+                     sam_bypassed, sam.sam_nodes_added, tr.draft_us);
         const uint32_t nodes = std::min<uint32_t>(t.num_nodes, DSPARK_MAX_TREE_NODES);
         char buf[2048];
         int len = std::snprintf(buf, sizeof(buf), "P2TREE n=%llu seq=%u kv=%u sammask=0x%x", n, hs->seq_id,
@@ -2257,6 +2305,10 @@ void trace_spec_step(const KimiStepState* hs, const DSparkDraftTree& t, const ui
         if (room()) len += std::snprintf(buf + len, room(), " bonus=%u", bonus);
         if (room()) std::fprintf(stderr, "%s\n", buf);
     }
+#if KIMI_TREE_DEEP_CHAIN
+    tr.survived = tr.continuation_nodes = 0u;
+    tr.continuation_us = 0.;
+#endif
     tr.cand_passes = tr.cand_nodes = 0u;
     tr.root_p1 = tr.root_p2 = -1.0f;
     tr.draft_us = 0.0;
@@ -2403,9 +2455,61 @@ static KimiFastStatus c1_refine_draft_tree(kimi::KimiEngine* eng, const uint32_t
     return spec_boost_sync_step_state(&draft_tree, greedy_flag, &eff_state);
 }
 
+#if KIMI_TREE_DEEP_CHAIN
+static bool c1_share_tree(kimi::KimiEngine* eng, DSparkDraftTree& tree) {
+    return !eng->debug_bcast_tree || !eng->has_ctrl || (eng->cfg.rank == 0u ?
+        kimi_comm_v5_bcast_ctrl(eng->comm, &tree, sizeof(tree)) :
+        kimi_comm_v5_recv_ctrl(eng->comm, &tree, sizeof(tree))) != 0;
+}
+
+static KimiFastStatus c1_try_continuation(kimi::KimiEngine* eng, const DSparkDraftTree& first, uint32_t cap,
+                                          DSparkDraftTree& incumbent, KimiStepState& state, SamFuseStats& sam) {
+    using namespace kimi::spec_boost;
+    const bool buckets = !(eng->graphs_captured && !eng->ctx_pools.empty() && state.kv_len >= KIMI_IDX_KEEP);
+    const uint32_t block = eng->dspark.block_size ? eng->dspark.block_size : DSPARK_BLOCK_SIZE;
+    if (buckets) cap = std::min(cap, KIMI_ROUTED_FUSE_MAX_ROWS);
+    if (cap <= block + 1u || eng->dspark_cfg.depth_D < block) return KIMI_FAST_OK;
+    const auto depth = std::min({cap - 1u, eng->deep_depth, 2u * block});
+    if (depth <= block) return KIMI_FAST_OK;
+    DSparkDraftTree chain{};
+    const bool decide = !eng->debug_bcast_tree || !eng->has_ctrl || eng->cfg.rank == 0u;
+    if (decide) {
+        const bool survived = kimi::dspark::deep_chain_prefix(first, block, *eng->deep_fit, eng->deep_survival, chain);
+#if KIMI_SPEC_STEP_LOG > 0
+        g_spec_trace.survived = survived;
+#endif
+        if (!survived || !continuation_pays(incumbent, chain, depth, buckets)) chain.num_nodes = 0u;
+    }
+    if (!c1_share_tree(eng, chain)) return KIMI_FAST_ERR_RDMA;
+    if (!chain.num_nodes) return KIMI_FAST_OK;
+#if KIMI_SPEC_STEP_LOG > 0
+    const auto started = std::chrono::steady_clock::now();
+#endif
+    auto rc = kimi::dspark::continue_chain(eng->dspark_ctx, *eng->deep_fit, depth, chain, eng->stream_main);
+    if (rc != KIMI_FAST_OK) return rc;
+#if KIMI_SPEC_STEP_LOG > 0
+    g_spec_trace.continuation_nodes = chain.num_nodes;
+    g_spec_trace.continuation_us = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - started).count();
+    g_spec_trace.draft_us += g_spec_trace.continuation_us;
+#endif
+    if (decide) chain.num_nodes = spec_horizon_continuation(incumbent, chain, block, buckets);
+    if (!c1_share_tree(eng, chain)) return KIMI_FAST_ERR_RDMA;
+    if (!chain.num_nodes) return KIMI_FAST_OK;
+    recompute_expected_accepted(chain);
+    incumbent = chain;
+    eng->deep_verify = true;
+    kimi::dspark::expect_continuation_taps(eng->dspark_ctx);
+    sam = {};
+    return spec_boost_sync_step_state(&incumbent, 1u, &state);
+}
+#endif
+
 // Builds the C=1 speculative tree (SAM bypass or DSpark candidate + refinement) identically on
 // every rank, or on rank 0 with a broadcast when tree-broadcast debugging is enabled.
 static KimiFastStatus c1_build_spec_draft(kimi::KimiEngine* eng, const KimiStepState* host_state,
+#if KIMI_TREE_DEEP_CHAIN
+                                          uint32_t deep_cap,
+#endif
                                           uint32_t spec_cap, bool is_gumbel,
                                           KimiStepState& eff_state, DSparkDraftTree& draft_tree,
                                           SamFuseStats& sam_stats, uint32_t& sam_bypassed,
@@ -2433,6 +2537,9 @@ static KimiFastStatus c1_build_spec_draft(kimi::KimiEngine* eng, const KimiStepS
             trace_spec_candidate(draft_tree, std::chrono::duration<double, std::micro>(
                 std::chrono::steady_clock::now() - tc0).count());
         }
+#endif
+#if KIMI_TREE_DEEP_CHAIN
+        const DSparkDraftTree first = draft_tree;
 #endif
         if (use_local_sam || !eng->has_ctrl || eng->cfg.rank == 0u) {
             bool changed = false;
@@ -2467,6 +2574,12 @@ static KimiFastStatus c1_build_spec_draft(kimi::KimiEngine* eng, const KimiStepS
                 if (ssrc != KIMI_FAST_OK) return ssrc;
             }
         }
+#if KIMI_TREE_DEEP_CHAIN
+        if (deep_cap && eng->deep_fit) {
+            drc = c1_try_continuation(eng, first, deep_cap, draft_tree, eff_state, sam_stats);
+            if (drc != KIMI_FAST_OK) return drc;
+        }
+#endif
     }
 
     eff_state.seq_id   = host_state->seq_id;
@@ -2529,6 +2642,11 @@ static void flush_pending_c1_irls(kimi::KimiEngine* eng) {
     eng->pending_c1_irls.valid = false;
     if (!eng->dspark_ctx) return;
     const auto& p = eng->pending_c1_irls;
+#if KIMI_TREE_DEEP_CHAIN
+    if (eng->deep_fit) kimi::dspark::observe_deep_step(*eng->deep_fit, p.tree, p.acc_draft, p.acc_path,
+                                                      p.n_draft, p.bonus, p.sam_node_mask);
+    if (eng->deep_verify) return;  // A continuation observation belongs to the C=1 fit.
+#endif
     dspark_tree_observe_step(eng->dspark_ctx, p.est, &p.tree, p.acc_draft, p.acc_path,
                              p.n_draft, p.bonus, p.sam_node_mask);
 }
@@ -2601,6 +2719,11 @@ KimiFastStatus exec_verify_local(kimi::KimiEngine* eng, const KimiStepState* hos
     eng->pending_c1_irls.valid = false;
     eng->pending_c1_sam.valid = false;
     eng->c1_irls = eng->irls_table.select(kimi::kIrlsPerSeq, scheduler_backed, host_state->seq_id);
+#if KIMI_TREE_DEEP_CHAIN
+    eng->deep_verify = false;
+    eng->deep_fit = eng->deep_rows && !eng->turbo && eng->sampling_temp == 0.f
+        ? &eng->deep_fits[eng->c1_irls ? host_state->seq_id : SCHED_MAX_SEQS] : nullptr;
+#endif
     if (!scheduler_backed) eng->c1_sam_sid = SCHED_INVALID_SEQ;
     const uint32_t pos_cap = (scheduler_backed && eng->sharded_kv) ? eng->max_context_tokens : eng->kv_cap;
     const uint32_t spec_cap = kimi::spec_boost::spec_horizon_row_cap(
@@ -2614,8 +2737,12 @@ KimiFastStatus exec_verify_local(kimi::KimiEngine* eng, const KimiStepState* hos
     const bool is_gumbel = (eng->sampling_temp > 0.0f);
 
     if (run_dspark_spec) {
-        KimiFastStatus drc = c1_build_spec_draft(eng, host_state, spec_cap, is_gumbel,
-                                                 eff_state, draft_tree, sam_stats, sam_bypassed, out_draft_ms);
+        KimiFastStatus drc = c1_build_spec_draft(eng, host_state,
+#if KIMI_TREE_DEEP_CHAIN
+            eng->deep_allowed(scheduler_backed, host_state->seq_id) ? kimi::spec_boost::spec_horizon_row_cap(
+                eng->deep_rows, host_state->kv_len, pos_cap, KIMI_IDX_KEEP, max_accept_cap) : 0u,
+#endif
+            spec_cap, is_gumbel, eff_state, draft_tree, sam_stats, sam_bypassed, out_draft_ms);
         if (drc != KIMI_FAST_OK) return drc;
     }
 
@@ -3399,6 +3526,9 @@ int32_t exec_batch_acquire_local(
     m.last_logprobs = std::move(result_storage);
 #endif
     eng->irls_table.reset(sid, n_prompt);
+#if KIMI_TREE_DEEP_CHAIN
+    kimi::dspark::init_deep_fit(eng->deep_fits[sid], n_prompt);
+#endif
     eng->seq_sams.attach(sid);
     m.active            = true;
     m.seq_id            = sid;

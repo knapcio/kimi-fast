@@ -32,6 +32,7 @@
 #include "dspark_margin_math.cuh"
 #include "seq_irls.hpp"
 #include "spec_horizon.hpp"
+#include "deep_chain.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -545,9 +546,111 @@ void test_early_refit_stability() {
                 double(max_swing), worst_gain);
 }
 
+#if KIMI_TREE_DEEP_CHAIN
+void test_deep_prior() {
+    const float prior_b[] = {KIMI_TREE_DEEP_CHAIN_B3, KIMI_TREE_DEEP_CHAIN_B4,
+                             KIMI_TREE_DEEP_CHAIN_B5, KIMI_TREE_DEEP_CHAIN_B6};
+    for (unsigned k = 0; k < 4; ++k) {
+        kimi::dspark::DeepFit e;
+        kimi::dspark::init_deep_fit(e, UINT32_MAX);
+        for (unsigned d = 0; d < 14; ++d) {
+            const float want = d < 3u ? e.intercepts[d] : prior_b[std::min(d - 3u, 3u)];
+            CHECK(kimi::dspark::deep_intercept(e, d) == want, "wrong initial C=1 intercept at depth %u", d);
+        }
+        const uint32_t depth = k == 3 ? 12 : 3 + k;
+        DSparkDraftTree t{};
+        t.num_nodes = depth + 1u;
+        uint32_t path[DSPARK_MAX_TREE_NODES]{};
+        for (unsigned i = 0; i <= depth; ++i) {
+            path[i] = t.depths[i] = i;
+            t.parents[i] = int32_t(i) - 1;
+            t.tokens[i] = 100u + i;
+            t.parent_top1_tok[i] = t.tokens[i] + 1u;
+        }
+        t.parent_cal_prob[depth] = 0.5f;
+        t.parent_feature[depth] = 2.f;
+        e.refit_interval = 100;
+        e.first_refit = 0;
+        const float initial_slope = e.slope;
+        for (unsigned n = 0; n < 100; ++n)
+            kimi::dspark::observe_deep_step(e, t, t.tokens + 1, path, depth, t.parent_top1_tok[depth], 0);
+        CHECK(e.refits == 1 && e.slope > initial_slope, "deep likelihood must update its own slope");
+        for (unsigned i = 0; i < 4; ++i) {
+            CHECK(i == k ? e.intercepts[i + 3u] > prior_b[i] : e.intercepts[i + 3u] == prior_b[i],
+                  "observations at depth %u moved the wrong intercept %u", depth, i);
+        }
+        kimi::dspark::init_deep_fit(e, UINT32_MAX);
+        e.intercepts[k + 3u] = -2.f * e.slope;
+        e.refit_interval = 2;
+        e.first_refit = 0;
+        const auto calibrated = e;
+        for (uint32_t y : {0u, 1u})
+            kimi::dspark::observe_deep_step(e, t, t.tokens + 1, path, depth, t.parent_top1_tok[depth] + y, 0);
+        CHECK(e.refits == 1 && e.slope == calibrated.slope && e.intercepts[k + 3u] == calibrated.intercepts[k + 3u],
+              "balanced observations at p=.5 must leave slope and intercept fixed");
+    }
+}
+
+void test_deep_chain_candidates() {
+    constexpr unsigned block = DSPARK_BLOCK_SIZE;
+    DSparkDraftTree first{}, chain{};
+    first.num_nodes = block + 2;
+    // Row one is a sibling. Only the calibrated top-1 child at row two may continue.
+    first.tokens[1] = 100;
+    for (unsigned i = 0; i < block; ++i) {
+        const unsigned p = i ? i + 1 : 0;
+        first.parents[i + 2] = int(p);
+        first.parent_top1_tok[p] = first.tokens[i + 2] = 10 + i;
+        first.parent_cal_prob[p] = first.draft_prob[i + 2] = 1.f;
+    }
+    CHECK(dspark_on_top1_chain(first, block + 1) && !dspark_on_top1_chain(first, 1),
+          "only descendants of the calibrated top-1 token use the tail prior");
+    kimi::dspark::DeepFit fit{};
+    std::fill_n(fit.intercepts, 7, 8.f);
+    CHECK(kimi::dspark::deep_chain_prefix(first, block, fit, .8f, chain), "certain block should continue");
+    for (unsigned i = 1; i <= block; ++i) {
+        CHECK(chain.parents[i] == int(i) - 1 && chain.ancestor_mask[i] == (2u << i) - 1 &&
+              chain.tokens[i] == 9u + i && chain.depths[i] == i, "repacked node %u", i);
+    }
+    first.parent_cal_prob[0] = 0.f;
+    CHECK(!kimi::dspark::deep_chain_prefix(first, block, fit, 0.f, chain), "invalid calibration must close gate");
+    first.parent_cal_prob[0] = 1.f;
+    std::fill_n(fit.intercepts, 7, 0.f);
+    CHECK(kimi::dspark::deep_chain_prefix(first, block, fit, 1.f / 128.f, chain), "inclusive survival threshold");
+    CHECK(!kimi::dspark::deep_chain_prefix(first, block, fit, .01f, chain), "whole-block gate");
+    DSparkDraftTree base{};
+    base.num_nodes = block + 1;
+    std::fill_n(base.path_prob, base.num_nodes, 1.f);
+    chain.num_nodes = 13;
+    std::fill_n(chain.path_prob, chain.num_nodes, 1.f);
+    using kimi::spec_boost::spec_horizon_continuation;
+    if (kimi::spec_boost::spec_horizon_cost_is_default() && KIMI_TREE_DEEP_CHAIN_MAX_ROWS >= 13) {
+        CHECK(spec_horizon_continuation(base, chain, block, true) == 12, "13 rows launch the 16-row graph");
+        CHECK(spec_horizon_continuation(base, chain, block, false) == 13, "dynamic rows reach depth 12");
+    }
+    if (kimi::spec_boost::spec_horizon_cost_is_default() && KIMI_TREE_DEEP_CHAIN_MAX_ROWS >= 10) {
+        chain.num_nodes = 10;
+        chain.path_prob[8] = .8f;
+        chain.path_prob[9] = .02f;
+        CHECK(spec_horizon_continuation(base, chain, block, false) == 9, "profitable ninth row");
+        CHECK(!spec_horizon_continuation(base, chain, block, true), "static ninth row pays for ten");
+        chain.num_nodes = 8;
+        CHECK(!kimi::spec_boost::continuation_pays(base, chain, 8, true), "unprofitable second pass");
+        chain.num_nodes = 10;
+    }
+    std::fill(chain.path_prob + base.num_nodes, chain.path_prob + chain.num_nodes, 0.f);
+    for (bool buckets : {false, true})
+        CHECK(spec_horizon_continuation(base, chain, block, buckets) == 0, "weak tail displaced incumbent");
+}
+#endif
+
 }  // namespace
 
 int main() {
+#if KIMI_TREE_DEEP_CHAIN
+    test_deep_prior();
+    test_deep_chain_candidates();
+#endif
     test_observe_step();
     test_per_sequence_scope();
     test_engine_wide_scope_is_history_dependent();

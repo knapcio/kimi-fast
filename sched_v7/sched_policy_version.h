@@ -17,6 +17,7 @@
 //   bit 12: KIMI_LONE_DECODER_FAST_PATH=1, a lone decoder with resident peers (or a decode-only burst of one) runs
 //           the C=1 path instead of the batched one, which changes the scheduling decisions every rank takes (its
 //           arithmetic difference is StartupDigest config_flags bit 5).
+//   bit 13: KIMI_TREE_DEEP_CHAIN=1, C=1 conditional depth priors and main-chain continuation.
 //   bits 16..23: KIMI_WIDE_COPY_MIN_MATCH when it is not 16 (8..64, spec_boost_v7/copy_index.hpp): the wide-copy
 //           gate's threshold.
 // The acceptance-estimator switches KIMI_IRLS_SHORT_PRIOR / KIMI_IRLS_FIRST_REFIT are agreed through
@@ -56,13 +57,23 @@
 #error "KIMI_LONE_DECODER_FAST_PATH must be 0 or 1"
 #endif
 
-#define SCHED_V7_POLICY_VERSION_OF(gate, min_match, skeleton_floor, draft_trim, conf_floor, ctx_with_tip, lone)  \
+#ifndef KIMI_TREE_DEEP_CHAIN
+#define KIMI_TREE_DEEP_CHAIN 0
+#endif
+#if KIMI_TREE_DEEP_CHAIN != 0 && KIMI_TREE_DEEP_CHAIN != 1
+#error "KIMI_TREE_DEEP_CHAIN must be 0 or 1"
+#endif
+
+#define SCHED_V7_POLICY_VERSION_WITH_DEEP(gate, min_match, skeleton_floor, draft_trim, conf_floor, ctx_with_tip, lone, deep)  \
     (((gate) ? 8u : 9u) +                                                                                         \
      (((skeleton_floor) ? (1u << 8) : 0u) | ((draft_trim) ? (1u << 9) : 0u) | ((conf_floor) ? (1u << 10) : 0u) | \
       ((ctx_with_tip) ? (1u << 11) : 0u) | ((lone) ? (1u << 12) : 0u) |                                         \
-      ((min_match) == 16 ? 0u : ((unsigned)(min_match) & 0xFFu) << 16)))
+      ((deep) ? (1u << 13) : 0u) | ((min_match) == 16 ? 0u : ((unsigned)(min_match) & 0xFFu) << 16)))
+
+#define SCHED_V7_POLICY_VERSION_OF(gate, min_match, skeleton_floor, draft_trim, conf_floor, ctx_with_tip, lone) \
+    SCHED_V7_POLICY_VERSION_WITH_DEEP(gate, min_match, skeleton_floor, draft_trim, conf_floor, ctx_with_tip, lone, 0)
 
 #define SCHED_V7_DECISION_POLICY_VERSION                                                                          \
-    SCHED_V7_POLICY_VERSION_OF(KIMI_WIDE_COPY_GATE, KIMI_WIDE_COPY_MIN_MATCH, KIMI_BATCH_SAM_SKELETON_FLOOR,      \
+    SCHED_V7_POLICY_VERSION_WITH_DEEP(KIMI_WIDE_COPY_GATE, KIMI_WIDE_COPY_MIN_MATCH, KIMI_BATCH_SAM_SKELETON_FLOOR,      \
                                KIMI_BATCH_DRAFT_TRIM, KIMI_HORIZON_CONF_FLOOR, KIMI_DSPARK_CTX_WITH_TIP,          \
-                               KIMI_LONE_DECODER_FAST_PATH)
+                               KIMI_LONE_DECODER_FAST_PATH, KIMI_TREE_DEEP_CHAIN)

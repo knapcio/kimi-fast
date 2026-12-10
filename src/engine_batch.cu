@@ -3406,6 +3406,12 @@ struct C1ShardedPass {
                 return launched();
             }
 
+#if KIMI_TREE_DEEP_CHAIN
+            if (e.deep_verify) {
+                const auto rc = record(false, dsa_blks_eager, tight_own_upper);
+                return rc == KIMI_FAST_OK ? launched() : rc;
+            }
+#endif
             // Cold capture (all ranks agree deterministically on !launch_match -> sync capture status!)
             KimiEngine::BatchDecodeGraphEntry cold{};
             cold.key = key;
