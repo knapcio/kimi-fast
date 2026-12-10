@@ -1,5 +1,11 @@
 // Test the private layer boundary with the serving workspace, slot allocator and stream handoffs.
+#include <cuda_runtime.h>
+namespace {
+void finish_sim_sends(cudaStream_t stream);
+}
+#define KIMI_PREFILL_SIM_SENDS_READY(stream) finish_sim_sends(stream)
 #include "../src/kimi_prefill_v7_bridge.cu"
+#undef KIMI_PREFILL_SIM_SENDS_READY
 #include "../src/kimi_prefill_v7_replica.cu"
 
 #include <array>
@@ -45,6 +51,14 @@ struct RankBarrier {
     ~RankBarrier() { pthread_barrier_destroy(&barrier); }
     void wait() { pthread_barrier_wait(&barrier); }
 };
+
+// A rank with no local rows can launch a wait before the row owner's normalization
+// even launches. Retire every send on its actual stream (main or side) first.
+void finish_sim_sends(cudaStream_t stream) {
+    static RankBarrier producers;
+    checked(cudaStreamSynchronize(stream));
+    producers.wait();
+}
 
 struct Rank {
     CommV5DevMem mem{};
@@ -297,7 +311,7 @@ struct Mesh {
         for (uint32_t r = 0; r < ranks; ++r) check_comm(sim, r);
     }
 
-    // One common start, one end event per receiver. No host synchronization between collective waves.
+    // One common start, one end event per receiver. Both arms include the simulated send barriers.
     float schedule_us() {
         float samples[15]{};
         RankBarrier boundary;
@@ -339,6 +353,10 @@ struct Mesh {
         float total[2]{}, us[4]{};
         for (int owner = 0; owner <= 1; ++owner) {
             for (auto& r : rank) r.arm(owner);
+            std::printf("[11] M=%u split=%u weights=%s arm=%s owner=%u\n", M, pp ? rank[0].chunk->pp_M0 : 0u,
+                        rank[0].args.weights_v7_repacked ? "v7" : "L1", owner ? "owner" : "reference",
+                        unsigned(rank[0].chunk->owner_down_layer));
+            std::fflush(stdout);
             each_rank([&](uint32_t r) { rank[r].run(); });
             check_ranks();
             if (!owner) reference.read(rank[0]);
@@ -367,6 +385,7 @@ struct Mesh {
 bool test_owner_down(const std::string& model_dir) {
     Mesh mesh;
     mesh.init(model_dir);
+    std::puts("[11] Single-GPU schedule times include synchronization between simulated ranks.");
     for (bool v7 : {false, true}) {
         RankBarrier stage_barrier;
         each_rank([&](uint32_t r) { mesh.rank[r].stage(v7, stage_barrier, mesh.sim); });
