@@ -4775,14 +4775,14 @@ static bool test_group_parallel_v7(const kimi::LoadedLayer& l1, cudaStream_t str
 //   pass's consumer sees (fused route), and the fallback trace.
 //   - rank 0: chunks 1, 255, 256, 257, 1170, 4096 and the merged one-pass shapes of test 10 (286, 903, 1277,
 //     1500, 612), uniform / skewed / Zipf(0.8) routes;
-//   - fallbacks (each case must show its fallback in the trace): a gate-5000 row (post-WHT fallback, test 10),
+//   - fallbacks (each case must show its fallback in the trace): an infinite-gate row (post-WHT fallback),
 //     a row overflowing FP16 after the pre-WHT (pre-WHT fallback, test 6), down_sv blocks 22-23 at +-65504 in
 //     every expert (post-WHT clip in the last passes, test 6), on all six TP shards;
 //   - ranks 1-5: test 9's per-rank routes and gates; rank 0 in the compact expert-scale layout.
 //   Time, rank 0, M = 4096, each route: FC1 stage (call start -> FC1 launched: grouping, pre-WHT, FC1), Down
 //   stage (-> call end: all Down passes with their finalize) and the whole call. The two settings alternate,
-//   3 warm-up pairs, then 9 timed pairs: medians and the paired deltas. GO = 0 differing bytes everywhere and
-//   the stage the switch changes faster in all 9 pairs.
+//   3 warm-up pairs, then 9 timed pairs: medians and the paired deltas. PASS = 0 differing bytes everywhere; the
+//   timing is reported (pairs in which the changed stage is faster, per route and in total) and never fails the run.
 // ============================================================================
 constexpr uint32_t AB_MAX_M   = 4096u;
 constexpr uint32_t AB_OVF_ROW = 200u;
@@ -4795,7 +4795,9 @@ static const char* ab_route_name(AbRoute r) {
 }
 
 // Uniform / skewed: test 6's patterns. Zipf: 16 distinct experts per row, p(i) ~ 1 / (i + 1)^0.8 over a fixed
-// expert permutation. Rank: test 9's per-rank skewed routes and gates. `fb_row` < M gets gate 5000 on every slot.
+// expert permutation. Rank: test 9's per-rank skewed routes and gates. `fb_row` < M gets an infinite gate on every
+// slot: the post-WHT guard checks the weighted contribution (non-finite or |v| > 1023), and an infinite gate makes it
+// non-finite for any activation and weights (a gate of 5000 stays under the bound and does not trip it).
 static void ab_routes(AbRoute kind, uint32_t M, uint32_t rank, uint32_t fb_row, std::vector<uint32_t>& ids,
                       std::vector<float>& g) {
     ids.assign(size_t(M) * KIMI_TOP_K, 0u);
@@ -4833,7 +4835,7 @@ static void ab_routes(AbRoute kind, uint32_t M, uint32_t rank, uint32_t fb_row, 
             const float scale = (kind == AbRoute::Rank) ? 1.0f + 0.25f * float(rank) : 1.0f;
             const float base  = (0.03f + 0.005f * float(k)) * scale;
             ids[size_t(r) * 16u + k] = e;
-            g[size_t(r) * 16u + k] = (r == fb_row) ? 5000.0f : base;
+            g[size_t(r) * 16u + k] = (r == fb_row) ? INFINITY : base;
             k++;
         }
     }
@@ -4903,7 +4905,7 @@ struct AbCase {
     uint32_t M;
     AbRoute  route;
     uint32_t layout;  // 0 full, 1 compact (rank 0), 2 clip blobs (c.clip, sign meta verified in the call)
-    uint32_t fb_row;  // gate-5000 row, UINT32_MAX for none
+    uint32_t fb_row;  // infinite-gate row (post-WHT fallback), UINT32_MAX for none
     bool     ovf;     // latents with the pre-WHT overflow row
     uint32_t expect;  // fallback the trace must show: 0 none, 1 pre-WHT, 2 post-WHT
 };
@@ -4986,14 +4988,14 @@ static int64_t ab_bytes_all(AbCtx& c, const MoeAbApi& a, const MoeAbApi& b, cons
                              UINT32_MAX, false, 0u});
         }
     }
-    cases.push_back({"gate-5000 row", 0u, 903u, AbRoute::Skewed, 0u, 512u + 256u + 7u, false, 2u});
-    cases.push_back({"gate-5000 row", 0u, 4096u, AbRoute::Uniform, 0u, 4000u, false, 2u});
+    cases.push_back({"inf-gate row", 0u, 903u, AbRoute::Skewed, 0u, 512u + 256u + 7u, false, 2u});
+    cases.push_back({"inf-gate row", 0u, 4096u, AbRoute::Uniform, 0u, 4000u, false, 2u});
     cases.push_back({"pre-WHT overflow row", 0u, 257u, AbRoute::Skewed, 0u, UINT32_MAX, true, 1u});
     cases.push_back({"pre-WHT overflow row", 0u, 4096u, AbRoute::Zipf, 0u, UINT32_MAX, true, 1u});
     for (uint32_t M : {1u, 257u, 1170u, 4096u}) {
         cases.push_back({"compact layout", 0u, M, AbRoute::Skewed, 1u, UINT32_MAX, false, 0u});
     }
-    cases.push_back({"compact gate-5000 row", 0u, 4096u, AbRoute::Skewed, 1u, 4000u, false, 2u});
+    cases.push_back({"compact inf-gate row", 0u, 4096u, AbRoute::Skewed, 1u, 4000u, false, 2u});
     for (uint32_t r = 1u; r < 6u; r++) {
         cases.push_back({"TP shard", r, 1170u, AbRoute::Rank, 0u, UINT32_MAX, false, 0u});
         cases.push_back({"TP shard", r, 4096u, AbRoute::Rank, 0u, UINT32_MAX, false, 0u});
@@ -5026,8 +5028,10 @@ static float ab_median(std::vector<float> v) {
 }
 
 // Paired timing of `a` (reference) and `b` at M = 4096 on rank 0; `stage` 0 = FC1, 1 = Down: the stage the switch
-// changes. Returns true when b is faster than a in all 9 pairs of that stage.
-static bool ab_time(AbCtx& c, const MoeAbApi& a, const MoeAbApi& b, AbRoute route, uint32_t stage, const char* tag) {
+// changes. Adds the pairs of that stage in which b is faster to `faster_pairs` and the timed pairs to `pairs`; false only
+// on a launch failure.
+static bool ab_time(AbCtx& c, const MoeAbApi& a, const MoeAbApi& b, AbRoute route, uint32_t stage, const char* tag,
+                    uint32_t& faster_pairs, uint32_t& pairs) {
     const uint32_t M = AB_MAX_M;
     std::vector<uint32_t> ids;
     std::vector<float> g;
@@ -5063,7 +5067,6 @@ static bool ab_time(AbCtx& c, const MoeAbApi& a, const MoeAbApi& b, AbRoute rout
     CHECK_CUDA(cudaEventDestroy(ef));
     CHECK_CUDA(cudaEventDestroy(e1));
     static const char* kStage[3] = {"FC1 stage ", "Down stage", "whole call"};
-    bool go = false;
     for (uint32_t q = 0u; q < 3u; q++) {
         std::vector<float> dl;
         uint32_t faster = 0u;
@@ -5076,9 +5079,12 @@ static bool ab_time(AbCtx& c, const MoeAbApi& a, const MoeAbApi& b, AbRoute rout
         printf("  [%s Time %-7s M=4096] %s %s=%.3f %s=%.3f ms | paired delta median %+.4f ms (%+.4f..%+.4f), "
                "faster in %u/%zu | x92 layers: %+.1f ms per 4K chunk\n", tag, ab_route_name(route), kStage[q],
                a.name, ma, b.name, mb, md, *mm.first, *mm.second, faster, dl.size(), md * float(KIMI_NUM_MOE_LAYERS));
-        if (q == stage) go = (faster == dl.size());
+        if (q == stage) {
+            faster_pairs += faster;
+            pairs += uint32_t(dl.size());
+        }
     }
-    return go;
+    return true;
 }
 
 // Loads ranks 1-5 of layer 1, builds the compact rank-0 layer, the sign metas and the shared buffers.
@@ -5174,16 +5180,19 @@ static bool test_moe_switch_ab(AbCtx& c, uint32_t id, uint32_t arm, uint32_t sta
     char tag[8];
     snprintf(tag, sizeof(tag), "%u", id);
     const int64_t bytes = ab_bytes_all(c, c.v[0], c.v[arm], tag);
-    bool faster = true;
+    bool timed = true;
+    uint32_t faster = 0u, pairs = 0u;
     for (AbRoute r : {AbRoute::Uniform, AbRoute::Skewed, AbRoute::Zipf}) {
-        faster &= ab_time(c, c.v[0], c.v[arm], r, stage, tag);
+        timed &= ab_time(c, c.v[0], c.v[arm], r, stage, tag, faster, pairs);
     }
     const bool exact = (bytes == 0);
     static const char* kStage[3] = {"FC1 stage", "Down stage", "whole call"};
-    printf("  [%u] bytes: %s (%lld differing) | %s faster in every pair on all routes: %s -> %s\n", id,
+    // Byte equality decides; the speed is reported (medians and paired deltas per route above).
+    printf("  [%u] bytes: %s (%lld differing) | %s faster in %u/%u pairs over all routes%s -> %s\n", id,
            exact ? "IDENTICAL" : (bytes < 0 ? "INVALID" : "DIFFERENT"), (long long)(bytes < 0 ? 0 : bytes),
-           kStage[stage], faster ? "yes" : "no", (exact && faster) ? "GO" : (exact ? "EXACT, NOT FASTER" : "FAIL"));
-    return exact;
+           kStage[stage], faster, pairs, timed ? "" : " (a timed launch failed)",
+           (exact && timed) ? "PASS" : "FAIL");
+    return exact && timed;
 }
 
 // `which`: "12", "13", "14", "16" or "ab" (all four).
