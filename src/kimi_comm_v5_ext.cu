@@ -2,6 +2,9 @@
 #include "../sched_v7/sched_page.h"
 #include <cstdlib>
 #include "../include/kimi_comm_v5_ext.h"
+#if KIMI_DSPARK_SHORTLIST_MERGE
+#include "dspark_shortlist.cuh"
+#endif
 #include "../include/kimi_kernels.cuh"
 #include "../include/kimi_ptx.cuh"
 #include "../comm_v5/comm_ptx_v5.cuh"
@@ -694,6 +697,9 @@ void kimi_comm_v5_shortlist_merge_kernel(
     float* __restrict__ short_vals,
     float* __restrict__ short_lse,
     uint32_t M_blk,
+#if KIMI_DSPARK_SHORTLIST_MERGE_CHECK
+    shortlist::CheckCounters* check,
+#endif
     uint32_t slot)
 {
     if (M_blk == 0u) return;
@@ -702,8 +708,10 @@ void kimi_comm_v5_shortlist_merge_kernel(
         if (blockIdx.x == 0u && tid == 0u) set_gpu_err(mem, COMM_V5_ERR_GPU_OVERFLOW);
         return;
     }
+#if !KIMI_DSPARK_SHORTLIST_MERGE
     uint32_t warp  = tid >> 5u;
     uint32_t lane  = tid & 31u;
+#endif
     uint32_t bytes = M_blk * EXT_SHORT_ROW_BYTES;
     uint64_t tag   = ext_layout_tag(3u, bytes);
     uint64_t wait_seq = 0ull;
@@ -781,6 +789,25 @@ void kimi_comm_v5_shortlist_merge_kernel(
         return;
     }
 
+#if KIMI_DSPARK_SHORTLIST_MERGE
+    for (uint32_t r = blockIdx.x; r < M_blk; r += gridDim.x) {
+        const shortlist::RankRows rows{mem, slot, wait_seq, r};
+        if (tid == 0u) short_lse[r] = shortlist::global_lse<COMM_V5_MAX_RANKS>(rows, mem.ranks);
+        const auto winner = shortlist::merge_sorted(rows, mem.ranks);
+#if KIMI_DSPARK_SHORTLIST_MERGE_CHECK
+        const auto ref = shortlist::winner_search<COMM_V5_MAX_RANKS>(rows, mem.ranks);
+        const int bad = __syncthreads_count(winner.id != ref.id ||
+                                            __float_as_uint(winner.score) != __float_as_uint(ref.score));
+        if (tid == 0) {
+            atomicAdd(&check->rows, 1ull);
+            atomicAdd(&check->mismatches, static_cast<unsigned long long>(bad));
+        }
+#endif
+        short_ids[uint64_t(r) * EXT_SHORT_K + tid]  = winner.id;
+        short_vals[uint64_t(r) * EXT_SHORT_K + tid] = winner.score;
+        __syncthreads();
+    }
+#else
     const uint8_t* send_dst = decode_send_ptr(mem, slot, wait_seq);
     const uint32_t parity   = static_cast<uint32_t>(wait_seq & 1ull);
     __shared__ float    sm_wv[8];
@@ -866,6 +893,7 @@ void kimi_comm_v5_shortlist_merge_kernel(
         short_vals[uint64_t(r) * EXT_SHORT_K + tid] = sm_out_vals[tid];
         __syncthreads();
     }
+#endif
     ext_end_slot_multi(mem, slot, wait_seq, tid);
 }
 
@@ -1544,14 +1572,22 @@ void launch_comm_v5_argmax_f64_allgather(
 
 void launch_comm_v5_shortlist_merge(
     const CommV5DevMem& mem, uint32_t* d_short_ids, float* d_short_vals,
-    float* d_short_lse, uint32_t M_blk, uint32_t slot, cudaStream_t stream)
+    float* d_short_lse, uint32_t M_blk, uint32_t slot,
+#if KIMI_DSPARK_SHORTLIST_MERGE_CHECK
+    shortlist::CheckCounters* check,
+#endif
+    cudaStream_t stream)
 {
     if (M_blk == 0u || slot >= COMM_V5_DECODE_SLOTS) return;
     uint32_t grid = M_blk;
     if (mem.max_wait_ctas > 0u && grid > mem.max_wait_ctas) grid = mem.max_wait_ctas;
     if (grid < 1u) grid = 1u;
     kimi_comm_v5_shortlist_merge_kernel<<<grid, 256, 0, stream>>>(
-        mem, d_short_ids, d_short_vals, d_short_lse, M_blk, slot);
+        mem, d_short_ids, d_short_vals, d_short_lse, M_blk,
+#if KIMI_DSPARK_SHORTLIST_MERGE_CHECK
+        check,
+#endif
+        slot);
 }
 
 void launch_comm_v5_logprobs_allgather(

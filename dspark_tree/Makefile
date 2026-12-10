@@ -19,8 +19,11 @@ CXXFLAGS  += $(EXTRA_CXXFLAGS)
 #   -DKIMI_DSPARK_GQA_TILED=1|2    tiled window attention: 1 bit-identical, 2 split window (draft arithmetic changes)
 #   -DKIMI_DSPARK_EPILOGUE_FUSED=1 TP residual add + next RMSNorm/quant in one kernel (bit-identical)
 #   -DKIMI_DSPARK_FC_W6A8=1        W6 w_fc for the TP6-compacted head (draft arithmetic changes)
-DSPARK_STEP_DEFS := $(filter -DKIMI_DSPARK_%,$(EXTRA_CXXFLAGS))
-NVCCFLAGS += $(DSPARK_STEP_DEFS)
+# Every CUDA object and test program of this directory gets the full EXTRA_CXXFLAGS (one flag set for the whole
+# build); the step-variant translation unit is linked only when one of the step switches above is set.
+DSPARK_STEP_DEFS := $(filter -DKIMI_DSPARK_KV_ONE_CALL% -DKIMI_DSPARK_GQA_TILED% -DKIMI_DSPARK_EPILOGUE_FUSED% \
+                             -DKIMI_DSPARK_FC_W6A8%,$(EXTRA_CXXFLAGS))
+NVCCFLAGS += $(EXTRA_CXXFLAGS)
 LDFLAGS   := -L$(CUDA_HOME)/lib64 -lcudart -lpthread -lgomp
 
 # Host-only unit tests: HOST_STUBS=1 builds without a CUDA toolkit (header stand-ins from spec_boost_v7).
@@ -86,7 +89,9 @@ test_dspark_tree: target_head_test.o test_dspark_tree.cu $(OBJS) $(SPEC_BOOST_LI
 	$(NVCC) $(NVCCFLAGS) -Xcompiler -fopenmp test_dspark_tree.cu target_head_test.o $(OBJS) $(SPEC_BOOST_LIB) $(LDFLAGS) -o $@
 
 # Weight-free GPU check of the coupled Gumbel-Max shortlist kernel (C=1 and batched launchers).
-test_coupled_gumbel_gpu: test_coupled_gumbel_gpu.cu dspark_kernels.o dspark_verify_host.o dspark_kernels.cuh kimi_dspark_tree.h $(FLAGS_STAMP)
+test_coupled_gumbel_gpu: test_coupled_gumbel_gpu.cu dspark_kernels.o dspark_verify_host.o dspark_kernels.cuh kimi_dspark_tree.h \
+                         ../include/kimi_dspark_shortlist.h ../src/dspark_shortlist.cuh ../comm_v5/comm_ptx_v5.cuh ../comm_v5/kimi_comm_v5.h \
+                         test_shortlist_merge.cuh test_shortlist_cases.h $(FLAGS_STAMP)
 	$(NVCC) $(NVCCFLAGS) test_coupled_gumbel_gpu.cu dspark_kernels.o dspark_verify_host.o $(LDFLAGS) -o $@
 
 # The build configuration the library reports (dspark_tree_build_config, dspark_acceptance_estimator_build_prior)
@@ -105,9 +110,13 @@ test: test_dspark_tree test_coupled_gumbel_gpu test_irls_host
 	./test_irls_host
 	./test_dspark_tree
 
-test_host: test_irls_host
+test_shortlist_host: test_shortlist_host.cpp test_shortlist_cases.h ../include/kimi_dspark_shortlist.h
+	$(CXX) $(HOST_CXXFLAGS) -DKIMI_DSPARK_SHORTLIST_MERGE=1 $< -o $@
+
+test_host: test_irls_host test_shortlist_host
 	./test_irls_host
+	./test_shortlist_host
 
 clean:
 	rm -f target_head_test.o $(OBJS) dspark_step_kernels.o libdspark_tree.a test_dspark_tree test_coupled_gumbel_gpu test_irls_host \
-	      test_build_config $(FLAGS_STAMP)
+	      test_build_config test_shortlist_host $(FLAGS_STAMP)
