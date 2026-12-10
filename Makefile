@@ -16,9 +16,10 @@ LDFLAGS   := -L$(CUDA_LIB) -lcuda -libverbs -lpthread -lgomp
 #   make EXTRA_CXXFLAGS=-DKIMI_TURBO_PROFILE=1     (0 = W4, 1 = W6, 2 = HYBRID W4 qkvg + W6 rest; default 2)
 #   make EXTRA_CXXFLAGS=-DKIMI_GRAPH_CACHE_LEGACY=1 (decode graph cache: 1 = old shared 3/4-entry LRU; default 0)
 #   make EXTRA_CXXFLAGS=-DKIMI_UU_OVERLAP_PROBE=1   (measurement: rank-0 "[i1ovl]" union-overlap log; default 0)
-#   make EXTRA_CXXFLAGS=-DKIMI_REMOTE_KV_CACHE=1    (C=1 sharded pass: each rank keeps the KV rows gathered by earlier
-#        steps in a 6,144-row pool per MLA layer (+174 MB) and gathers only the missing rows; bit-identical outputs,
-#        other collective payloads, so StartupDigest config_flags bit 1; default 0 = today's gather; src/remote_kv_cache.h)
+#   make EXTRA_CXXFLAGS=-DKIMI_REMOTE_KV_CACHE=0    (C=1 sharded pass without the remote-KV cache. Default 1: each rank
+#        keeps the KV rows gathered by earlier steps in a 6,144-row pool per MLA layer (+174 MB) and gathers only the
+#        missing rows; bit-identical outputs, other collective payloads, so StartupDigest config_flags bit 1;
+#        src/remote_kv_cache.h)
 #   make EXTRA_CXXFLAGS="-DKIMI_REMOTE_KV_CACHE=1 -DKIMI_REMOTE_KV_CACHE_CHECK=1" (debug: also gathers the full union into
 #        separate scratch and compares every union row and attention input entry on the device, "[rkv-check]" lines on
 #        stderr, a step fails if its counters cannot be read; slow; config_flags bit 2. CHECK=2 adds a positive control

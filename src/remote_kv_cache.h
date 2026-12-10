@@ -25,9 +25,11 @@
 #include <cstdint>
 #include <type_traits>
 
-// Compile-time switch: make EXTRA_CXXFLAGS=-DKIMI_REMOTE_KV_CACHE=1. 0 (default) builds today's C=1 sharded pass.
+// Compile-time switch, on by default. make EXTRA_CXXFLAGS=-DKIMI_REMOTE_KV_CACHE=0 builds the C=1 sharded pass without
+// the cache (every step gathers the whole union). Builds with and without it refuse to start together
+// (StartupDigest config_flags bit 1).
 #ifndef KIMI_REMOTE_KV_CACHE
-#define KIMI_REMOTE_KV_CACHE 0
+#define KIMI_REMOTE_KV_CACHE 1
 #endif
 // Debug cross-check (requires the cache): each layer also gathers the full union the old way into separate scratch and
 // compares every union row and every attention input entry with it on the device; a summary is printed after the

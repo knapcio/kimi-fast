@@ -3,8 +3,11 @@
 //   1. Layout: the field table covers every byte once, pre-existing fields keep their KIMIV807 offsets.
 //   2. Pass-2 band: every legal (pass count, band) combination encodes to its own spec_beam_passes value, including
 //      the band [0, 0] versus the full band [0, 1000]; the one-pass default keeps the value 1.
-//   3. Horizon cost model: two models whose old 32-bit tag collided give different digests; every DSpark warm-prior
-//      value (slope, five intercepts, refit interval, counts, curvature) is compared exactly.
+//   3. Horizon cost model: two models whose old 32-bit tag collided give different digests; the default (94.6 / 7.0)
+//      and a -DKIMI_HORIZON_STEP_MS=84.6 -DKIMI_HORIZON_ROW_MS=5.39 build differ in exactly the two cost fields; every
+//      DSpark warm-prior value (slope, five intercepts, refit interval, counts, curvature) is compared exactly.
+//   3b. Remote-KV cache: the default build sets config_flags bit 1 (src/remote_kv_cache.h), a build without the cache
+//      differs from it in exactly config_flags, and both have the same NVMe fingerprint.
 //   4. NVMe fingerprint: the canonical input of a default production build is pinned byte for byte (it equals the
 //      KIMIV807 input of the previous layout), and pass count / band, horizon model and every startup-only field leave
 //      it unchanged.
@@ -12,6 +15,7 @@
 //
 // Build: make build/test_startup_digest_host (no CUDA toolkit required).
 #include "startup_digest.h"
+#include "remote_kv_cache.h"
 #include "kimi_nvme_cache.h"
 
 #include <cmath>
@@ -87,7 +91,7 @@ StartupDigest default_build_digest() {
     d.sched_policy_version = 1u;
     d.max_context_tokens = 2097152u;
     d.max_seq_pages = 8192u;
-    d.config_flags = kimi::kStartupConfigEnableDspark;
+    d.config_flags = kimi::kStartupConfigEnableDspark | kimi::kStartupConfigRemoteKvCache;
     for (uint32_t l = 1u; l < 93u; l++) {  // layer 0 is dense; MoE layers 1..92 all factored
         d.moe_wht_in_layers[l >> 5u] |= 1u << (l & 31u);
         d.moe_wht_out_layers[l >> 5u] |= 1u << (l & 31u);
@@ -293,8 +297,8 @@ void test_fingerprint_invariance() {
              d.max_context_tokens = 1048576u;
              d.max_seq_pages = 4096u;
          }},
-        {"enable_dspark off", [](StartupDigest& d) { d.config_flags = 0u; }},
-        {"remote KV cache", [](StartupDigest& d) { d.config_flags |= kimi::kStartupConfigRemoteKvCache; }},
+        {"enable_dspark off", [](StartupDigest& d) { d.config_flags &= ~kimi::kStartupConfigEnableDspark; }},
+        {"remote KV cache off", [](StartupDigest& d) { d.config_flags &= ~kimi::kStartupConfigRemoteKvCache; }},
         {"remote KV cache check", [](StartupDigest& d) {
              d.config_flags |= kimi::kStartupConfigRemoteKvCache | kimi::kStartupConfigRemoteKvCacheCheck;
          }},
@@ -331,6 +335,42 @@ std::string capture_diff(const StartupDigest& a, const StartupDigest& b, uint32_
     while (std::fgets(buf, sizeof(buf), f)) out += buf;
     std::fclose(f);
     return out;
+}
+
+// Two builds that differ only in one setting refuse to start together, the report names exactly the differing
+// fields, and the NVMe fingerprint is the same (both settings are decode-only).
+void expect_startup_only_diff(const char* what, const StartupDigest& other, const char* const* fields, uint32_t n_fields) {
+    const StartupDigest def = default_build_digest();
+    CHECK(std::memcmp(&other, &def, sizeof(def)) != 0, "%s: same digest as the default build", what);
+    uint32_t n = 0u;
+    const std::string out = capture_diff(other, def, n);
+    CHECK(n == n_fields, "%s: %u differing fields reported, want %u:\n%s", what, n, n_fields, out.c_str());
+    for (uint32_t i = 0u; i < n_fields; i++) {
+        CHECK(out.find(std::string("[t]  ") + fields[i] + ":") != std::string::npos, "%s: field %s not named:\n%s",
+              what, fields[i], out.c_str());
+    }
+    CHECK(same_fingerprint_input(other, def) && fingerprint_crc(other) == kDefaultFingerprintCrc,
+          "%s: changes the NVMe fingerprint", what);
+}
+
+void test_default_vs_variant_builds() {
+    std::printf("[TEST] Horizon 84.6 / 5.39 and remote-KV-cache-off builds against the default build\n");
+    const StartupDigest def = default_build_digest();
+    CHECK(def.horizon_step_ms_bits == 0x42bd3333u && def.horizon_row_ms_bits == 0x40e00000u,
+          "default horizon bits 0x%08x 0x%08x", def.horizon_step_ms_bits, def.horizon_row_ms_bits);
+    CHECK(((def.config_flags & kimi::kStartupConfigRemoteKvCache) != 0u) == kimi::rkv::kEnabled,
+          "default digest's remote-KV cache bit does not match remote_kv_cache.h");
+    StartupDigest horizon = def;
+    horizon.horizon_step_ms_bits = fbits(84.6f);
+    horizon.horizon_row_ms_bits = fbits(5.39f);
+    CHECK(horizon.horizon_step_ms_bits == 0x42a93333u && horizon.horizon_row_ms_bits == 0x40ac7ae1u,
+          "84.6 / 5.39 bits 0x%08x 0x%08x", horizon.horizon_step_ms_bits, horizon.horizon_row_ms_bits);
+    const char* horizon_fields[] = {"horizon_step_ms_bits", "horizon_row_ms_bits"};
+    expect_startup_only_diff("horizon 84.6 / 5.39", horizon, horizon_fields, 2u);
+    StartupDigest no_rkv = def;
+    no_rkv.config_flags &= ~kimi::kStartupConfigRemoteKvCache;
+    const char* rkv_fields[] = {"config_flags"};
+    expect_startup_only_diff("remote KV cache off", no_rkv, rkv_fields, 1u);
 }
 
 // The KV pool the fingerprint records on a RAM-clipped boot ignores the C=1 KV cache arena (transport only): the same
@@ -391,6 +431,7 @@ int main() {
     test_fingerprint_pinned();
     test_fingerprint_invariance();
     test_cache_pool_tokens_transport_only();
+    test_default_vs_variant_builds();
     test_mismatch_report();
     if (g_fail) {
         std::printf("test_startup_digest_host: %d check(s) FAILED\n", g_fail);
