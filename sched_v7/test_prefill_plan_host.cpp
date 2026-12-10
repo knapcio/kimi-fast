@@ -341,6 +341,8 @@ static void test_selected_waves() {
         for (uint32_t b = 0u; b <= 512u; b += 5u) {
             uint32_t bound = sched_v7_selected_wave_bound(a + b, 2u, 2u, peer);
             if (bound) CHECK((bound - 1u) / 256u == ((a > b ? a : b) - 1u) / 256u);
+        }
+    }
 }
 #endif
 
