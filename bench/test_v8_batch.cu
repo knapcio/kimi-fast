@@ -15,10 +15,11 @@
 #include "kimi_ctx_v6.h"
 #include "kimi_kernels.cuh"
 #include "sched_v7.h"
-#include "../src/engine_state.h"
+#include "spec_horizon.hpp"
 #include <memory>
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -1229,10 +1230,213 @@ static int test_wide_verify(bool trim_only = false) {
     return 0;
 }
 
+#if KIMI_HORIZON_CONF_FLOOR
+// Replay a target tree pass against the same committed prefix each time. The dynamic pass
+// overwrites staged KV and KDA tree logs, so neither variant advances the starting state.
+static bool time_floor_shape(kimi::KimiEngine& e, uint32_t kv, uint32_t root, float p1,
+                             uint32_t cap, uint32_t expected_rows) {
+    using namespace kimi::spec_boost;
+    DSparkDraftTree tree{};
+    tree.num_nodes = 4;
+    tree.root_kv_len = kv;
+    tree.beam_passes_used = 1;
+    tree.step_conf[0] = .2f;
+    for (uint32_t i = 0; i < tree.num_nodes; ++i) {
+        tree.tokens[i] = i ? 100u + i : root;
+        tree.parents[i] = int32_t(i) - 1;
+        tree.depths[i] = i;
+        tree.ancestor_mask[i] = (2u << i) - 1u;
+        tree.draft_prob[i] = i == 0 ? 1.f : (i == 1 ? p1 : .05f);
+        tree.path_prob[i] = i ? tree.path_prob[i - 1] * tree.draft_prob[i] : 1.f;
+    }
+    SpecHorizonPolicy policy{};
+    policy.static_buckets = false;
+    const uint32_t widths[] = {spec_horizon_rows<false>(tree, true, cap, policy),
+                               e.choose_verify_budget(tree, true, cap, false, false)};
+    if (widths[1] < 1u || widths[1] > widths[0] || widths[0] > std::min(cap, tree.num_nodes) ||
+        (spec_horizon_cost_is_default() && (widths[0] != std::min(cap, 3u) || widths[1] != expected_rows))) {
+        std::fprintf(stderr, "Unexpected widths for p1=%.2f cap=%u: %u -> %u\n", p1, cap, widths[0], widths[1]);
+        return false;
+    }
+    double us[2][15]{};
+    for (unsigned it = 0; it < 18; ++it) {
+        uint32_t tokens[2][4]{};
+        for (unsigned j = 0; j < 2; ++j) {
+            const unsigned v = (it + j) % 2;
+            tree.num_nodes = widths[v];
+            KimiStepState step{};
+            if (spec_boost_sync_step_state(&tree, 1u, &step) != KIMI_FAST_OK ||
+                !e.upload_step_state(step) ||
+                cudaMemsetAsync(e.d_out_tokens, 0xff, widths[v] * sizeof(uint32_t), e.stream_main) != cudaSuccess ||
+                cudaStreamSynchronize(e.stream_main) != cudaSuccess) return false;
+            const auto start = std::chrono::steady_clock::now();
+            if (e.run_dynamic_ctx_v6_pass(step, true) != KIMI_FAST_OK ||
+                cudaStreamSynchronize(e.stream_main) != cudaSuccess) return false;
+            if (it >= 3) us[v][it - 3] = std::chrono::duration<double, std::micro>(
+                std::chrono::steady_clock::now() - start).count();
+            if (cudaMemcpy(tokens[v], e.d_out_tokens, widths[v] * sizeof(uint32_t),
+                           cudaMemcpyDeviceToHost) != cudaSuccess) return false;
+            for (uint32_t row = 0; row < widths[v]; ++row) {
+                if (tokens[v][row] >= KIMI_VOCAB) {
+                    std::fprintf(stderr, "Invalid prediction %u at M=%u row=%u iteration=%u\n",
+                                 tokens[v][row], widths[v], row, it);
+                    return false;
+                }
+            }
+        }
+        if (!std::equal(tokens[1], tokens[1] + widths[1], tokens[0])) {
+            std::fprintf(stderr, "Shared predictions differ for M=%u -> %u on iteration %u\n", widths[0], widths[1], it);
+            return false;
+        }
+    }
+    for (auto& samples : us) std::sort(samples, samples + 15);
+    std::printf("dynamic kv=%u p1=%.2f old_M=%u new_M=%u old_us=%.1f new_us=%.1f\n",
+                kv, p1, widths[0], widths[1], us[0][7], us[1][7]);
+    return true;
+}
+
+static std::vector<uint32_t> floor_prompt() {
+    std::vector<uint32_t> prompt(2560);
+    for (uint32_t i = 0; i < prompt.size(); ++i) prompt[i] = 1000u + (i * 257u) % 25000u;
+    return prompt;
+}
+
+static int test_conf_floor() {
+    KimiFastConfig cfg{};
+    cfg.pack_path = get_model_dir();
+    cfg.world_size = 1;
+    cfg.max_context = 4096;
+    KimiFastHandle* raw = nullptr;
+    if (kimi_fast_init(&cfg, &raw) != KIMI_FAST_OK || !raw) return 1;
+    std::unique_ptr<KimiFastHandle, decltype(&kimi_fast_free)> h(raw, kimi_fast_free);
+    if (!raw->eng->graphs_captured || raw->eng->ctx_pools.empty() ||
+        !raw->eng->w_lm_head || !raw->eng->final_norm || raw->eng->sampling_temp != 0.f) {
+        std::fprintf(stderr, "The confidence-floor test requires a loaded target head, dynamic DSA and greedy sampling\n");
+        return 1;
+    }
+    const auto prompt = floor_prompt();
+    const uint32_t kv = uint32_t(prompt.size());
+    uint32_t root;
+    if (kimi_fast_prefill_chunk(raw, 0u, prompt.data(), kv, 0u, &root) != KIMI_FAST_OK) return 1;
+    return time_floor_shape(*raw->eng, kv, root, .04f, 4u, 1u) &&
+           time_floor_shape(*raw->eng, kv, root, .04f, 2u, 1u) &&
+           time_floor_shape(*raw->eng, kv, root, .29f, 4u, 2u) &&
+           time_floor_shape(*raw->eng, kv, root, .30f, 4u, 3u) ? 0 : 1;
+}
+
+// Pin the draft confidence to sigmoid(-12) on every rank. Even the cheapest supported
+// row costs more than the expected gain of these children. These two tensors belong
+// to the process-local drafter.
+static bool fix_draft_confidence(kimi::KimiEngine& e) {
+    if (!e.dspark_ctx || !e.dspark.conf_w || !e.dspark.conf_b) return false;
+    dspark_tree_enable_margin_irls(e.dspark_ctx, 0u, 0u);
+    const __nv_bfloat16 bias = __float2bfloat16(-12.f);
+    return cudaMemsetAsync(e.dspark.conf_w, 0, (DSPARK_HIDDEN + DSPARK_MARKOV_RANK) * sizeof(bias),
+                           e.stream_main) == cudaSuccess &&
+           cudaMemcpyAsync(e.dspark.conf_b, &bias, sizeof(bias), cudaMemcpyHostToDevice, e.stream_main) == cudaSuccess &&
+           cudaStreamSynchronize(e.stream_main) == cudaSuccess;
+}
+
+static bool check_floor_commits(KimiFastHandle* h, const std::vector<uint32_t>& prompt,
+                                const std::vector<uint32_t>& greedy) {
+    uint32_t sid, hit;
+    const uint32_t kv = uint32_t(prompt.size());
+    // Four tokens leave a three-row budget after prefill. Stop after reading the token
+    // predicted from the newly committed root and its successor.
+    if (kimi_fast_seq_acquire(h, prompt.data(), kv, 0, 0.f, 1.f, 4u, &sid, &hit) != KIMI_BATCH_OK) return false;
+    bool ok = greedy.size() == 3u && hit == 0u;
+    uint32_t seen = 0;
+    for (uint32_t step = 0; ok && seen < 3u && step < kv + 3u; ++step) {
+        KimiBatchSeqResult r{};
+        if (kimi_fast_batch_step(h, &sid, 1u, &r) != KIMI_BATCH_OK || r.status != KIMI_BATCH_OK) {
+            ok = false;
+            break;
+        }
+        if (!r.num_tokens) continue;  // intermediate prefill chunk
+        SchedSeqInfo info{};
+        ok = r.num_tokens == 1u && r.tokens[0] < KIMI_VOCAB && r.tokens[0] == greedy[seen] &&
+             r.kv_pos == kv + seen && sched_v7_seq_info(h->eng->sched, sid, &info) == SCHED_OK &&
+             info.committed_pos == r.kv_pos;
+        if (seen == 1u) {
+            const auto& tree = h->eng->prev_draft_tree;
+            const auto& state = h->eng->last_host_state;
+            // Trimming shortens num_nodes in place. The two populated suffix slots prove
+            // DSpark actually proposed a three-row chain before it was shortened.
+            const bool had_chain = tree.depths[1] == 1u && tree.parents[1] == 0 &&
+                                   tree.depths[2] == 2u && tree.parents[2] == 1 && tree.path_prob[2] > 0.f;
+            ok = ok && had_chain && h->eng->has_prev_draft_tree && tree.beam_passes_used && tree.root_kv_len == kv &&
+                 tree.num_nodes == 1u && state.kv_len == kv && state.active_rows == 1u &&
+                 state.accepted_count == 1u && state.accepted_path[0] == 0u && r.drafted_tokens == 0u;
+        }
+        if (!ok) std::fprintf(stderr, "TP6 token %u: greedy=%u actual=%u count=%u kv=%u active=%u\n",
+                              seen, greedy[seen], r.tokens[0], r.num_tokens, r.kv_pos, h->eng->last_host_state.active_rows);
+        ++seen;
+    }
+    return kimi_fast_seq_release(h, sid) == KIMI_BATCH_OK && ok && seen == 3u;
+}
+
+static bool run_floor_tp6_phase(KimiFastConfig cfg, std::vector<uint32_t>& greedy) {
+    KimiFastHandle* raw = nullptr;
+    if (kimi_fast_init(&cfg, &raw) != KIMI_FAST_OK || !raw) return false;
+    std::unique_ptr<KimiFastHandle, decltype(&kimi_fast_free)> h(raw, kimi_fast_free);
+    auto& e = *raw->eng;
+    if (!e.has_ctrl || !e.comm) return false;
+    uint8_t ready = e.sharded_kv && e.rdma_enabled && !e.comm_mem.loopback_mode && e.sched &&
+                    e.graphs_captured && !e.ctx_pools.empty() && !e.kda_states.empty() && e.w_lm_head && e.final_norm &&
+                    (!cfg.enable_dspark || fix_draft_confidence(e));
+    uint8_t all_ready = 0;
+    if (!kimi_comm_v5_ctrl_allreduce_and_bytes(e.comm, &ready, &all_ready, 1u) || !all_ready) {
+        std::fprintf(stderr, "TP6 test requires sharded RDMA, target weights and a writable draft confidence head\n");
+        return false;
+    }
+    if (cfg.rank) return kimi_fast_run_follower(raw) == KIMI_FAST_OK;
+    const auto prompt = floor_prompt();
+    if (cfg.enable_dspark) return check_floor_commits(raw, prompt, greedy);
+    uint32_t hit = 0;
+    return run_single_seq(raw, prompt, 0u, 0.f, 3u, greedy, hit) && hit == 0u;
+}
+
+static int test_conf_floor_tp6(const char* rank, const char* peers, const char* verbs) {
+    if (std::strlen(rank) != 1 || rank[0] < '0' || rank[0] > '5' || !*peers || !*verbs) return 1;
+    setenv("KIMI_FAST_SHARDED_KV", "1", 1);
+    setenv("KIMI_FAST_KV_POOL_TOKENS", "8192", 1);
+    setenv("KIMI_FAST_SAM", "0", 1);
+    setenv("KIMI_FAST_SPEC_BUDGET", "3", 1);
+    setenv("KIMI_FAST_SPEC_WIDTH", "1", 1);
+    setenv("KIMI_FAST_SPEC_DEPTH", "2", 1);
+    KimiFastConfig cfg{};
+    cfg.rank = uint32_t(rank[0] - '0');
+    cfg.world_size = 6;
+    cfg.peers = peers;
+    cfg.rdma_devs = verbs;
+    cfg.pack_path = get_model_dir();
+    cfg.max_context = 4096;
+    std::vector<uint32_t> greedy;
+    const bool reference_ok = run_floor_tp6_phase(cfg, greedy);
+    // All ranks boot a fresh scheduler and prefix cache for the speculative run.
+    cfg.enable_dspark = 1u;
+    const bool floor_ok = run_floor_tp6_phase(cfg, greedy);
+    if (!reference_ok || !floor_ok) return 1;
+    if (!cfg.rank) std::printf("TP6 M=3 -> 1 root committed; following greedy token=%u\n", greedy[2]);
+    return 0;
+}
+#endif
+
 int main(int argc, char** argv) {
 #if KIMI_BATCH_DRAFT_TRIM
     if (argc == 2 && std::strcmp(argv[1], "--batch-trim") == 0) return test_wide_verify(true);
 #endif
+    if (argc >= 2 && (std::strcmp(argv[1], "--conf-floor") == 0 || std::strcmp(argv[1], "--conf-floor-tp6") == 0)) {
+#if KIMI_HORIZON_CONF_FLOOR
+        if (std::strcmp(argv[1], "--conf-floor") == 0 && argc == 2) return test_conf_floor();
+        if (std::strcmp(argv[1], "--conf-floor-tp6") == 0 && argc == 5)
+            return test_conf_floor_tp6(argv[2], argv[3], argv[4]);
+        std::fprintf(stderr, "Usage: %s --conf-floor | --conf-floor-tp6 RANK PEERS VERBS\n", argv[0]);
+#else
+        std::fprintf(stderr, "Rebuild with EXTRA_CXXFLAGS=-DKIMI_HORIZON_CONF_FLOOR=1\n");
+#endif
+        return 1;
+    }
     if (argc == 2 && std::strcmp(argv[1], "--wide") == 0) return test_wide_verify();
     setvbuf(stdout, nullptr, _IONBF, 0);
     printf("=== libkimi_fast.so v8 Continuous Batching + Prefix Cache + 1M-3M Sharded KV Gate ===\n");

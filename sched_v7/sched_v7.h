@@ -60,6 +60,8 @@ extern "C" {
 //           verifies.
 //   bit 9:  KIMI_BATCH_DRAFT_TRIM=1, batched steps trim weak fused draft-tree tails before verification
 //           (dspark_tree/batch_draft_trim.h), which changes the rows every rank verifies.
+//   bit 10: KIMI_HORIZON_CONF_FLOOR=1, the dynamic C=1 verify horizon may go below three rows (down to the root)
+//           when every root child is weak (spec_boost_v7/spec_horizon.hpp).
 //   bits 16..23: KIMI_WIDE_COPY_MIN_MATCH when it is not 16 (spec_boost_v7/copy_index.hpp, 8..64): the wide-copy
 //           gate's threshold.
 #ifndef KIMI_WIDE_COPY_GATE
@@ -80,8 +82,15 @@ extern "C" {
 #if KIMI_BATCH_DRAFT_TRIM != 0 && KIMI_BATCH_DRAFT_TRIM != 1
 #error "KIMI_BATCH_DRAFT_TRIM must be 0 or 1"
 #endif
+#ifndef KIMI_HORIZON_CONF_FLOOR
+#define KIMI_HORIZON_CONF_FLOOR 0  // default also in spec_boost_v7/spec_horizon.hpp
+#endif
+#if KIMI_HORIZON_CONF_FLOOR != 0 && KIMI_HORIZON_CONF_FLOOR != 1
+#error "KIMI_HORIZON_CONF_FLOOR must be 0 or 1"
+#endif
 #define SCHED_V7_POLICY_SWITCH_BITS \
     (((KIMI_BATCH_SAM_SKELETON_FLOOR) ? (1u << 8) : 0u) | ((KIMI_BATCH_DRAFT_TRIM) ? (1u << 9) : 0u) | \
+     ((KIMI_HORIZON_CONF_FLOOR) ? (1u << 10) : 0u) | \
      ((KIMI_WIDE_COPY_MIN_MATCH) == 16 ? 0u : ((unsigned)(KIMI_WIDE_COPY_MIN_MATCH) & 0xFFu) << 16))
 #define SCHED_V7_DECISION_POLICY_VERSION (((KIMI_WIDE_COPY_GATE) ? 8u : 9u) + SCHED_V7_POLICY_SWITCH_BITS)
 //
