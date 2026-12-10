@@ -5761,7 +5761,17 @@ KimiFastStatus exec_prefill_chunk_v7(
     if (rc != KIMI_FAST_OK) return rc;
     // A failed AttnRes launch must never publish committed_kv_len or the next token.
     if (kimi::attn_res_take_launch_error() != cudaSuccess) return chunk.fail_cuda("attn_res", args.num_layers);
+#if KIMI_PREFILL_GROUP_PARALLEL_CHECK
+    rc = chunk.retire_slots_and_commit(copied_next_tok, h_otok_used);
+    if (rc == KIMI_FAST_OK &&
+        !kimi_v7::moe_v7_group_check_report(args.comm_mem ? args.comm_mem->rank : 0u, "chunk", false,
+                                             args.stream_main)) {
+        return KIMI_FAST_ERR_CUDA;
+    }
+    return rc;
+#else
     return chunk.retire_slots_and_commit(copied_next_tok, h_otok_used);
+#endif
 }
 
 }  // namespace kimi_prefill_v7

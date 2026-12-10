@@ -11,6 +11,8 @@
 //   9. Fused MoE Down finalize + ReduceScatter staging: 6-rank fold parity
 //  10. One prefill pass with interior KDA checkpoints == consecutive passes (KDA, routed MoE, dense MXFP8);
 //      not in the default set: `test_prefill_v7 <model_dir> 10` runs it alone
+//  11. Multi-CTA MoE grouping == single-CTA grouping, byte for byte, and its timing (KIMI_PREFILL_GROUP_PARALLEL=1
+//      builds only); not in the default set: `test_prefill_v7 <model_dir> 11 [routes.u32]` runs it alone
 #include "dense_mxfp8_v7.cuh"
 #include "kda_wy_v7.cuh"
 #include "dsa_tc_prefill_v7.cuh"
@@ -4179,6 +4181,339 @@ static bool test_one_pass_ckpt_v7(const kimi::LoadedLayer& l1, cudaStream_t stre
     return ok;
 }
 
+// ============================================================================
+// TEST 11: Multi-CTA routed-MoE grouping (KIMI_PREFILL_GROUP_PARALLEL=1) vs the single-CTA kernel
+//   Both forms group the same routes into two scratches pre-filled with the same byte. Every scratch output (pair
+//   lists, gates, pair_loc, FC1 / Down tiles, super-batches, counts, work counters) must be byte-identical, in the
+//   production configuration (pre-/post-WHT, BM=80 tiles) and in the reference one (BM=32/40 FC1, BM=128 Down,
+//   pair_loc, super-batches; once with small super-batches). A host model (stable grouping in ascending pair order)
+//   checks the lists of each form, so an order difference shows which form left ascending order.
+//   Routes: realistic skew (hot experts + Zipf tail), uniform, Test 6's pattern, 16 experts shared by every row,
+//   one expert in every slot, sparse experts with invalid ids, all ids invalid, and an optional file of recorded
+//   routes (raw uint32 [rows, 16]). Rows: 1..4096 incl. 255/256/257, 1170, CTA and kernel-switch edges and the merged
+//   one-pass shapes of Test 10.
+//   Timing (M = 4096, production configuration): median of 9 launches after 3 warm-ups, each launch timed by its own
+//   event pair, of the grouping stage alone and of a whole MoE layer call on real Layer 1 weights, both forms.
+//   Built only with KIMI_PREFILL_GROUP_PARALLEL=1; `test_prefill_v7 <model_dir> 11 [routes.u32]` runs it alone.
+// ============================================================================
+#if KIMI_PREFILL_GROUP_PARALLEL
+enum T11Route : uint32_t {
+    T11_SKEWED = 0u, T11_UNIFORM, T11_TEST6, T11_SHARED16, T11_ONE_EXPERT, T11_SPARSE_INVALID, T11_ALL_INVALID,
+    T11_ROUTE_N
+};
+static const char* const kT11RouteName[T11_ROUTE_N] = {
+    "skewed", "uniform", "test6", "shared16", "one_expert", "sparse_invalid", "all_invalid"};
+
+struct T11Cfg {
+    const char* name;
+    int prewht, postwht;
+    uint32_t ext_cap_rows;
+    bool pair_loc;  // the configuration writes pair_loc (and super-batches)
+};
+static const T11Cfg kT11Cfgs[3] = {
+    {"prod",     -1, -1, 6500u, false},
+    {"ref",       0,  0, 6500u, true},
+    {"ref_sb64",  0,  0,   64u, true},  // 448-row super-batches
+};
+
+static float t11_gate(uint32_t p, uint32_t seed) {
+    const uint32_t h = (p + 1u) * 2654435761u ^ (seed * 40503u + 0x9E3779B9u);
+    return 0.01f + float(h >> 8u) * (1.0f / 16777216.0f);
+}
+
+// Realistic skew: Zipf(0.7) over a fixed permutation of the experts, and 8 hot experts at 8x the mean weight;
+// 16 distinct experts per row.
+static void t11_skewed_rows(uint32_t M, uint32_t seed, std::vector<uint32_t>& ids) {
+    std::mt19937 rng(seed);
+    std::vector<uint32_t> perm(KIMI_EXPERTS);
+    for (uint32_t e = 0u; e < KIMI_EXPERTS; e++) perm[e] = e;
+    std::shuffle(perm.begin(), perm.end(), rng);
+    std::vector<double> w(KIMI_EXPERTS);
+    double mean = 0.0;
+    for (uint32_t r = 0u; r < KIMI_EXPERTS; r++) mean += std::pow(double(r + 1u), -0.7) / double(KIMI_EXPERTS);
+    for (uint32_t r = 0u; r < KIMI_EXPERTS; r++) w[perm[r]] = (r < 8u) ? 8.0 * mean : std::pow(double(r + 1u), -0.7);
+    std::discrete_distribution<uint32_t> pick(w.begin(), w.end());
+    for (uint32_t r = 0u; r < M; r++) {
+        uint32_t* row = ids.data() + size_t(r) * KIMI_TOP_K;
+        for (uint32_t k = 0u; k < KIMI_TOP_K;) {
+            const uint32_t e = pick(rng);
+            if (std::find(row, row + k, e) == row + k) row[k++] = e;
+        }
+    }
+}
+
+static void t11_routes(uint32_t kind, uint32_t M, uint32_t seed, std::vector<uint32_t>& ids, std::vector<float>& g) {
+    ids.assign(size_t(M) * KIMI_TOP_K, 0u);
+    g.resize(ids.size());
+    if (kind == T11_SKEWED) t11_skewed_rows(M, seed, ids);
+    for (uint32_t r = 0u; r < M; r++) {
+        for (uint32_t k = 0u; k < KIMI_TOP_K; k++) {
+            const uint32_t p = r * KIMI_TOP_K + k;
+            uint32_t& e = ids[p];
+            switch (kind) {
+                case T11_UNIFORM:    e = (r * 37u + k * 53u) % 896u; break;
+                case T11_TEST6:      e = (k < 11u) ? ((r * 13u + k * 17u) % 200u) : ((r * 37u + k * 53u) % 896u); break;
+                case T11_SHARED16:   e = 5u + 12u * k; break;
+                case T11_ONE_EXPERT: e = 895u; break;
+                case T11_SPARSE_INVALID: {
+                    const uint32_t h = (p * 2654435761u) >> 24u;
+                    e = (h < 64u) ? ((h & 1u) ? 999u : 0xFFFFFFFFu) : ((h & 8u) ? (h & 7u) : 888u + (h & 7u));
+                    break;
+                }
+                case T11_ALL_INVALID: e = 999u; break;
+                default: break;
+            }
+            g[p] = t11_gate(p, seed);
+        }
+    }
+}
+
+// Scratch outputs of one grouping launch, as bytes. Fields: lists, gates, pair_loc (or BM=80 Down tiles), BM=128
+// Down tiles, FC1 tiles, super-batches, counts, first 64 work counters.
+static constexpr uint32_t T11_FIELDS = 8u;
+static const char* const kT11Field[T11_FIELDS] = {
+    "sorted_tok", "sorted_gate", "pair_loc", "tiles", "tiles_fc1", "sbs", "counts", "work_ctrs"};
+
+static void t11_field_ptrs(kimi_v7::MoeV7Scratch& sc, void* p[T11_FIELDS], size_t n[T11_FIELDS]) {
+    p[0] = sc.sorted_tok;  n[0] = kimi_v7::MOE_V7_MAX_PAIRS * 4u;
+    p[1] = sc.sorted_gate; n[1] = kimi_v7::MOE_V7_MAX_PAIRS * 4u;
+    p[2] = sc.pair_loc;    n[2] = kimi_v7::MOE_V7_MAX_PAIRS * 4u;
+    p[3] = sc.tiles;       n[3] = kimi_v7::MOE_V7_MAX_TILES * sizeof(kimi_v7::MoeV7Tile);
+    p[4] = sc.tiles_fc1;   n[4] = kimi_v7::MOE_V7_MAX_TILES_32 * sizeof(kimi_v7::MoeV7Tile);
+    p[5] = sc.sbs;         n[5] = kimi_v7::MOE_V7_MAX_TILES * sizeof(kimi_v7::MoeV7SbDesc);
+    p[6] = sc.d_num_tiles; n[6] = 4u * 4u;
+    p[7] = sc.d_work_ctrs; n[7] = 64u * 4u;
+}
+
+static std::vector<std::vector<uint8_t>> t11_run_form(kimi_v7::MoeV7Scratch& sc, const uint32_t* d_ids,
+                                                     const float* d_g, uint32_t M, const T11Cfg& cfg,
+                                                     kimi_v7::MoeV7GroupForm form, cudaStream_t stream, bool& ok) {
+    void* p[T11_FIELDS]; size_t n[T11_FIELDS];
+    t11_field_ptrs(sc, p, n);
+    for (uint32_t f = 0u; f < T11_FIELDS; f++) CHECK_CUDA(cudaMemsetAsync(p[f], 0xCD, n[f], stream));
+    ok &= kimi_v7::launch_moe_v7_group_only(d_ids, d_g, M, sc, cfg.ext_cap_rows, cfg.prewht, cfg.postwht, form,
+                                            stream);
+    CHECK_CUDA(cudaStreamSynchronize(stream));
+    std::vector<std::vector<uint8_t>> out(T11_FIELDS);
+    for (uint32_t f = 0u; f < T11_FIELDS; f++) {
+        out[f].resize(n[f]);
+        CHECK_CUDA(cudaMemcpy(out[f].data(), p[f], n[f], cudaMemcpyDeviceToHost));
+    }
+    return out;
+}
+
+// Differing 32-bit words of one form's lists / gates / pair_loc against stable grouping in ascending pair order.
+static uint64_t t11_host_diff(const std::vector<std::vector<uint8_t>>& o, const std::vector<uint32_t>& ids,
+                              const std::vector<float>& g, uint32_t M, bool with_pair_loc) {
+    const uint32_t total = M * KIMI_TOP_K;
+    std::vector<uint32_t> off(KIMI_EXPERTS + 1u, 0u);
+    for (uint32_t p = 0u; p < total; p++) if (ids[p] < KIMI_EXPERTS) off[ids[p] + 1u]++;
+    for (uint32_t e = 0u; e < KIMI_EXPERTS; e++) off[e + 1u] += off[e];
+    const uint32_t n_valid = off[KIMI_EXPERTS];
+    std::vector<uint32_t> tok(n_valid), gate(n_valid), loc(total, 0xFFFFFFFFu);
+    for (uint32_t p = 0u; p < total; p++) {
+        if (ids[p] >= KIMI_EXPERTS) continue;
+        const uint32_t pos = off[ids[p]]++;
+        tok[pos] = p / KIMI_TOP_K;
+        std::memcpy(&gate[pos], &g[p], 4u);
+        loc[p] = pos;
+    }
+    const uint32_t* got_tok  = reinterpret_cast<const uint32_t*>(o[0].data());
+    const uint32_t* got_gate = reinterpret_cast<const uint32_t*>(o[1].data());
+    const uint32_t* got_loc  = reinterpret_cast<const uint32_t*>(o[2].data());
+    uint64_t d = 0ull;
+    for (uint32_t i = 0u; i < n_valid; i++) d += (got_tok[i] != tok[i]) + (got_gate[i] != gate[i]);
+    if (with_pair_loc) for (uint32_t p = 0u; p < total; p++) d += (got_loc[p] != loc[p]);
+    return d;
+}
+
+struct T11Tally {
+    uint64_t cases = 0ull, bytes = 0ull, host_serial = 0ull, host_parallel = 0ull;
+    uint64_t field[T11_FIELDS] = {};
+    bool launch_ok = true;
+};
+
+// One (routes, M, configuration) case: both forms, byte comparison of every field, host model of each form.
+static void t11_eq_case(kimi_v7::MoeV7Scratch& sa, kimi_v7::MoeV7Scratch& sb, uint32_t* d_ids, float* d_g,
+                        const std::vector<uint32_t>& ids, const std::vector<float>& g, uint32_t M,
+                        const T11Cfg& cfg, const char* route, cudaStream_t stream, T11Tally& t) {
+    CHECK_CUDA(cudaMemcpy(d_ids, ids.data(), size_t(M) * KIMI_TOP_K * 4u, cudaMemcpyHostToDevice));
+    CHECK_CUDA(cudaMemcpy(d_g, g.data(), size_t(M) * KIMI_TOP_K * 4u, cudaMemcpyHostToDevice));
+    const auto a = t11_run_form(sa, d_ids, d_g, M, cfg, kimi_v7::MOE_V7_GROUP_SERIAL, stream, t.launch_ok);
+    const auto b = t11_run_form(sb, d_ids, d_g, M, cfg, kimi_v7::MOE_V7_GROUP_PARALLEL, stream, t.launch_ok);
+    uint64_t bytes = 0ull, fd[T11_FIELDS] = {};
+    for (uint32_t f = 0u; f < T11_FIELDS; f++) {
+        fd[f] = t10_bytes_diff(a[f].data(), b[f].data(), a[f].size());
+        t.field[f] += fd[f];
+        bytes += fd[f];
+    }
+    const uint64_t hs = t11_host_diff(a, ids, g, M, cfg.pair_loc);
+    const uint64_t hp = t11_host_diff(b, ids, g, M, cfg.pair_loc);
+    t.cases++;
+    t.bytes += bytes;
+    t.host_serial += hs;
+    t.host_parallel += hp;
+    if (bytes != 0ull || hs != 0ull || hp != 0ull) {
+        printf("  [11 eq] FAIL route=%s M=%u cfg=%s bytes_diff=%llu (", route, M, cfg.name, (unsigned long long)bytes);
+        for (uint32_t f = 0u; f < T11_FIELDS; f++) {
+            printf("%s%s=%llu", f ? " " : "", kT11Field[f], (unsigned long long)fd[f]);
+        }
+        printf(") host_diff serial=%llu parallel=%llu\n", (unsigned long long)hs, (unsigned long long)hp);
+    }
+}
+
+static bool t11_equality(kimi_v7::MoeV7Scratch& sa, kimi_v7::MoeV7Scratch& sb, uint32_t* d_ids, float* d_g,
+                         const std::vector<uint32_t>& file_ids, cudaStream_t stream) {
+    static const uint32_t kMs[] = {1u, 2u, 127u, 128u, 129u, 255u, 256u, 257u, 286u, 511u, 512u, 612u, 903u,
+                                   1170u, 1277u, 1500u, 2341u, 4095u, 4096u};
+    bool ok = true;
+    std::vector<uint32_t> ids;
+    std::vector<float> g;
+    for (uint32_t kind = 0u; kind < T11_ROUTE_N; kind++) {
+        for (const T11Cfg& cfg : kT11Cfgs) {
+            T11Tally t{};
+            for (uint32_t M : kMs) {
+                t11_routes(kind, M, 1100u + M, ids, g);
+                t11_eq_case(sa, sb, d_ids, d_g, ids, g, M, cfg, kT11RouteName[kind], stream, t);
+            }
+            printf("  [11 eq] route=%-14s cfg=%-8s cases=%llu bytes_diff=%llu host_diff serial=%llu parallel=%llu%s\n",
+                   kT11RouteName[kind], cfg.name, (unsigned long long)t.cases, (unsigned long long)t.bytes,
+                   (unsigned long long)t.host_serial, (unsigned long long)t.host_parallel,
+                   t.launch_ok ? "" : " LAUNCH FAILED");
+            ok &= t.launch_ok && t.bytes == 0ull && t.host_serial == 0ull && t.host_parallel == 0ull;
+        }
+    }
+    const uint32_t file_rows = uint32_t(file_ids.size() / KIMI_TOP_K);
+    for (const T11Cfg& cfg : kT11Cfgs) {
+        if (file_rows == 0u) break;
+        T11Tally t{};
+        for (uint32_t r0 = 0u; r0 < file_rows; r0 += 4096u) {
+            const uint32_t M = std::min(4096u, file_rows - r0);
+            ids.assign(file_ids.begin() + size_t(r0) * KIMI_TOP_K, file_ids.begin() + size_t(r0 + M) * KIMI_TOP_K);
+            g.resize(ids.size());
+            for (size_t p = 0; p < g.size(); p++) g[p] = t11_gate(uint32_t(p), r0);
+            t11_eq_case(sa, sb, d_ids, d_g, ids, g, M, cfg, "file", stream, t);
+        }
+        printf("  [11 eq] route=%-14s cfg=%-8s cases=%llu bytes_diff=%llu host_diff serial=%llu parallel=%llu%s\n",
+               "file", cfg.name, (unsigned long long)t.cases, (unsigned long long)t.bytes,
+               (unsigned long long)t.host_serial, (unsigned long long)t.host_parallel,
+               t.launch_ok ? "" : " LAUNCH FAILED");
+        ok &= t.launch_ok && t.bytes == 0ull && t.host_serial == 0ull && t.host_parallel == 0ull;
+    }
+    return ok;
+}
+
+// Median of 9 launches after 3 warm-ups; each launch has its own event pair.
+template <typename Fn>
+static float t11_median_ms(cudaStream_t stream, Fn&& fn) {
+    for (int i = 0; i < 3; i++) fn();
+    CHECK_CUDA(cudaStreamSynchronize(stream));
+    std::vector<float> ms(9);
+    cudaEvent_t e0, e1;
+    CHECK_CUDA(cudaEventCreate(&e0));
+    CHECK_CUDA(cudaEventCreate(&e1));
+    for (float& m : ms) {
+        CHECK_CUDA(cudaEventRecord(e0, stream));
+        fn();
+        CHECK_CUDA(cudaEventRecord(e1, stream));
+        CHECK_CUDA(cudaEventSynchronize(e1));
+        CHECK_CUDA(cudaEventElapsedTime(&m, e0, e1));
+    }
+    CHECK_CUDA(cudaEventDestroy(e0));
+    CHECK_CUDA(cudaEventDestroy(e1));
+    std::sort(ms.begin(), ms.end());
+    return ms[4];
+}
+
+// Grouping alone and a whole production MoE call at M = 4096, both forms; per 4K chunk = 92 MoE layers.
+static void t11_timing(const MoeTestBufs& b, const char* route, const std::vector<uint32_t>& ids,
+                       const std::vector<float>& g) {
+    const uint32_t M = 4096u;
+    CHECK_CUDA(cudaMemcpy(b.d_tids, ids.data(), size_t(M) * KIMI_TOP_K * 4u, cudaMemcpyHostToDevice));
+    CHECK_CUDA(cudaMemcpy(b.d_tg, g.data(), size_t(M) * KIMI_TOP_K * 4u, cudaMemcpyHostToDevice));
+    float grp[2], moe[2];
+    bool ok = true;
+    for (uint32_t f = 0u; f < 2u; f++) {
+        const auto form = static_cast<kimi_v7::MoeV7GroupForm>(f);
+        grp[f] = t11_median_ms(b.stream, [&]() {
+            ok &= kimi_v7::launch_moe_v7_group_only(b.d_tids, b.d_tg, M, *b.sc_ext, 6500u, -1, -1, form, b.stream);
+        });
+        kimi_v7::moe_v7_set_group_form(form);
+        moe[f] = t11_median_ms(b.stream, [&]() {
+            ok &= kimi_v7::launch_moe_prefill_v7(b.d_lat, b.d_tids, b.d_tg, b.blobs, b.d_out1, M, *b.sc_ext,
+                                                 b.stream, b.d_ext, 6500u);
+        });
+    }
+    kimi_v7::moe_v7_set_group_form(kimi_v7::MOE_V7_GROUP_PARALLEL);
+    printf("  [11 time] route=%-8s M=%u group serial=%.4f parallel=%.4f ms (delta %+.4f ms, x92 = %+.1f ms/4K) | "
+           "moe serial=%.3f parallel=%.3f ms (delta %+.3f ms, x92 = %+.1f ms/4K)%s%s\n",
+           route, M, grp[0], grp[1], grp[1] - grp[0], 92.0 * (grp[1] - grp[0]), moe[0], moe[1], moe[1] - moe[0],
+           92.0 * (moe[1] - moe[0]), ok ? "" : " LAUNCH FAILED",
+           KIMI_PREFILL_GROUP_PARALLEL_CHECK ? " (check build: every MoE call runs both forms)" : "");
+}
+
+static std::vector<uint32_t> t11_read_routes(const char* path) {
+    std::vector<uint32_t> ids;
+    if (!path) return ids;
+    FILE* f = std::fopen(path, "rb");
+    if (!f) {
+        fprintf(stderr, "  [11] cannot open routes file %s\n", path);
+        return ids;
+    }
+    std::fseek(f, 0, SEEK_END);
+    const long bytes = std::ftell(f);
+    std::fseek(f, 0, SEEK_SET);
+    ids.resize(size_t(bytes > 0 ? bytes : 0) / (KIMI_TOP_K * 4u) * KIMI_TOP_K);
+    if (std::fread(ids.data(), 4u, ids.size(), f) != ids.size()) ids.clear();
+    std::fclose(f);
+    printf("  [11] routes file %s: %zu rows\n", path, ids.size() / KIMI_TOP_K);
+    return ids;
+}
+
+static bool test_group_parallel_v7(const kimi::LoadedLayer& l1, cudaStream_t stream, const char* routes_path) {
+    printf("\n===========================================================================\n");
+    printf("[11] Multi-CTA MoE grouping vs single-CTA grouping (byte equality + timing, real Layer 1)\n");
+    printf("===========================================================================\n");
+    const uint32_t MAX_M = 4096u;
+    const std::vector<uint32_t> file_ids = t11_read_routes(routes_path);
+    if (routes_path && file_ids.empty()) return false;
+    kimi_v7::MoeV7Scratch sa{}, sb{};
+    CHECK_CUDA((sa.alloc(false) && sb.alloc(false)) ? cudaSuccess : cudaErrorUnknown);
+    MoeTestBufs b{};
+    b.blobs  = static_cast<const uint8_t*>(l1.moe_tp6_buf.ptr);
+    b.sc_ext = &sb;
+    b.stream = stream;
+    const size_t n_max = size_t(MAX_M) * KIMI_ROUTED_HIDDEN;
+    std::vector<__nv_bfloat16> h_lat(n_max);
+    fill_rand_bf16(h_lat, 11001u, 0.25f);
+    CHECK_CUDA(cudaMalloc(&b.d_lat, n_max * 2));
+    CHECK_CUDA(cudaMalloc(&b.d_tids, size_t(MAX_M) * KIMI_TOP_K * 4));
+    CHECK_CUDA(cudaMalloc(&b.d_tg, size_t(MAX_M) * KIMI_TOP_K * 4));
+    CHECK_CUDA(cudaMalloc(&b.d_out1, n_max * 4));
+    CHECK_CUDA(cudaMalloc(&b.d_ext, 6500ull * KIMI_ROUTED_HIDDEN * 4));
+    CHECK_CUDA(cudaMemcpy(b.d_lat, h_lat.data(), n_max * 2, cudaMemcpyHostToDevice));
+
+    bool ok = t11_equality(sa, sb, b.d_tids, b.d_tg, file_ids, stream);
+
+    std::vector<uint32_t> ids;
+    std::vector<float> g;
+    for (uint32_t kind : {uint32_t(T11_SKEWED), uint32_t(T11_UNIFORM), uint32_t(T11_TEST6)}) {
+        t11_routes(kind, MAX_M, 1100u + MAX_M, ids, g);
+        t11_timing(b, kT11RouteName[kind], ids, g);
+    }
+    if (file_ids.size() >= size_t(MAX_M) * KIMI_TOP_K) {
+        ids.assign(file_ids.begin(), file_ids.begin() + size_t(MAX_M) * KIMI_TOP_K);
+        g.resize(ids.size());
+        for (size_t p = 0; p < g.size(); p++) g[p] = t11_gate(uint32_t(p), 0u);
+        t11_timing(b, "file", ids, g);
+    }
+    sa.free(); sb.free();
+    cudaFree(b.d_lat); cudaFree(b.d_tids); cudaFree(b.d_tg); cudaFree(b.d_out1); cudaFree(b.d_ext);
+    printf("  [11] verdict: %s\n", ok ? "PASS (both forms byte-identical, lists in ascending pair order)" : "FAIL");
+    return ok;
+}
+#endif  // KIMI_PREFILL_GROUP_PARALLEL
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -4214,6 +4549,18 @@ int main(int argc, char** argv) {
         CHECK_CUDA(cudaStreamDestroy(stream));
         printf("\nSUMMARY: [10] one_pass_ckpt=%s\n", ok10 ? "PASS" : "FAIL");
         return ok10 ? 0 : 1;
+    }
+    // `test_prefill_v7 <model_dir> 11 [routes.u32]` runs only test 11 (needs KIMI_PREFILL_GROUP_PARALLEL=1).
+    if (argc > 2 && std::string(argv[2]) == "11") {
+#if KIMI_PREFILL_GROUP_PARALLEL
+        const bool ok11 = test_group_parallel_v7(l1, stream, argc > 3 ? argv[3] : nullptr);
+#else
+        printf("\n[11] not built: rebuild with EXTRA_CXXFLAGS=-DKIMI_PREFILL_GROUP_PARALLEL=1\n");
+        const bool ok11 = false;
+#endif
+        CHECK_CUDA(cudaStreamDestroy(stream));
+        printf("\nSUMMARY: [11] group_parallel=%s\n", ok11 ? "PASS" : "FAIL");
+        return ok11 ? 0 : 1;
     }
 
     bool ok1 = test_dense_mxfp8_v7(l1, l3, stream);
