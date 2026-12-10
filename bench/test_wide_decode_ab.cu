@@ -209,7 +209,7 @@ bool run_moe_section(int runs, L2Flusher& fl, cudaStream_t st) {
         return false;
     }
     for (uint32_t li = 0u; li < 2u; li++) {
-        if (!moe_dec_prewht_on(wht_tbl.get(li)) || !moe_dec_postwht_on(wht_tbl.get(li))) {
+        if (!moe_dec_prewht_on(wht_tbl.get(li)) || (moe_dec_postwht_mask(wht_tbl.get(li)) == nullptr)) {
             std::fprintf(stderr, "FAIL: layer %u did not certify Pre+Post-WHT\n", li);
             return false;
         }
