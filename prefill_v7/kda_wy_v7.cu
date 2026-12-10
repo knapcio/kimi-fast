@@ -295,6 +295,11 @@ struct alignas(128) WyIntraSmem {
 };
 static_assert(sizeof(WyIntraSmem) <= 98304u, "WyIntraSmem must fit inside GB10 99 KB opt-in SMEM");
 
+// With KIMI_PREFILL_KDA_SMEM_OPT=1 the library launches kda_wy_intra_chunk_opt_kernel instead; this kernel stays for
+// the A/B instances (test_kda_ab_inst.cu), so its unused-function warning is suppressed in that build only.
+#if KIMI_PREFILL_KDA_SMEM_OPT
+#pragma nv_diag_suppress 177
+#endif
 __global__ __launch_bounds__(256, 1)
 void kda_wy_intra_chunk_kernel(
     const float* __restrict__ q_prep,
@@ -772,6 +777,7 @@ void kda_wy_intra_chunk_kernel(
 }
 
 #if KIMI_PREFILL_KDA_SMEM_OPT
+#pragma nv_diag_default 177
 #include "kda_wy_intra_exact_opt.cuh"
 #endif
 

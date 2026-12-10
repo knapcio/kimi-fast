@@ -312,7 +312,8 @@ void print_attrs(const char* name, const void* fn) {
     cudaFuncAttributes a{};
     CK(cudaFuncGetAttributes(&a, fn));
     std::printf("  %-24s regs=%3d  local=%4zu B  static_smem=%5zu B  max_dyn_smem=%5zu B\n",
-                name, a.numRegs, a.localSizeBytes, a.sharedSizeBytes, a.maxDynamicSharedSizeBytes);
+                name, a.numRegs, size_t(a.localSizeBytes), size_t(a.sharedSizeBytes),
+                size_t(a.maxDynamicSharedSizeBytes));
 }
 
 }  // namespace
