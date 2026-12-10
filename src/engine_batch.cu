@@ -3868,6 +3868,10 @@ struct BatchStep {
     uint32_t B{};
     uint32_t S{};
     bool has_tree_spec{};
+#if KIMI_TURBO_BATCH_EDV
+    bool edv_batch{};                           // the MoE layers launch the batched EDV filter (stage_edv_segments)
+    bool edv_seq_armed[SCHED_MAX_SEQS]{};       // per batch slice: its draft rows are EDV-filtered this step
+#endif
     bool sample_affinity{};
     uint32_t kv_world{};
     uint32_t kv_rank{};
@@ -4668,6 +4672,43 @@ struct BatchStep {
         }
     }
 
+#if KIMI_TURBO_BATCH_EDV
+    // --turbo batched Foveated-EDV. Arms every decode slice that verifies a DSpark tree of 2..16 rows (not a copy
+    // draft, not prefill) with its tree's path_prob, as exec_verify_local arms a C=1 verify: 1.0f at the root row,
+    // path_prob[node] at each draft row. For a graphed step, whether the layers launch the filter depends only on
+    // graph-key state (has_tree_spec, the decode / tree-log MoE path) and the build, so a cached graph always matches,
+    // and the table is uploaded every such step; an ungraphed step with no armed slice skips the launches. A pure
+    // function of the scheduled batch and the draft trees, identical on every rank.
+    void stage_edv_segments() {
+        edv_batch = engine.d_edv_segs != nullptr && has_tree_spec && (use_decode_gemv || batch.tree_log_decode);
+        std::memset(edv_seq_armed, 0, sizeof(edv_seq_armed));
+        if (!edv_batch) return;
+        MoeEdvSegments& es = staging->edv_segs;
+        std::memset(&es, 0, sizeof(es));
+        for (uint32_t si = 0u; si < S && es.n_seg < KIMI_MOE_EDV_MAX_SEGS; si++) {
+            const uint32_t sid = batch.seqs[si].seq_id;
+            const uint32_t rs  = batch.seqs[si].row_start;
+            const uint32_t rc  = batch.seqs[si].row_count;
+            const int32_t  q   = seq_tree_idx[sid];
+            if (batch.seqs[si].is_prefill != 0u || copy_count[sid] != 0u || q < 0 || rc < 2u ||
+                rc > KIMI_MAX_DECODE_M || rs + rc > B) {
+                continue;
+            }
+            const DSparkDraftTree& t = batch_trees[q];
+            es.row_start[es.n_seg] = rs;
+            es.row_count[es.n_seg] = rc;
+            es.n_seg++;
+            es.path_prob[rs] = 1.0f;
+            for (uint32_t k = 1u; k < rc; k++) {
+                const uint32_t nid = batch.rows[rs + k].node_id;
+                es.path_prob[rs + k] = (nid < t.num_nodes) ? t.path_prob[nid] : 0.0f;
+            }
+            edv_seq_armed[si] = true;
+        }
+        if (es.n_seg == 0u && !graph_eligible) edv_batch = false;
+    }
+#endif
+
     void prepare_graph_shape_and_upload(const BatchKvGeometry& geometry) {
         auto& hs = *staging;
         use_decode_gemv = (B <= 16u);
@@ -4677,6 +4718,9 @@ struct BatchStep {
                           engine.num_layers && !engine.layers[engine.num_layers - 1].is_dense_ffn;
         graph_eligible = all_decode && all_sample_greedy && n_sample > 0u &&
                                     engine.w_lm_head && engine.final_norm;
+#if KIMI_TURBO_BATCH_EDV
+        stage_edv_segments();
+#endif
         b_cap = graph_eligible
             ? (has_tree_spec ? ((B <= 8u) ? 8u : ((B <= 10u) ? 10u : ((B <= 12u) ? 12u : 16u)))
                              : ((B <= 4u) ? 4u : ((B <= 8u) ? 8u : 16u)))
@@ -4779,6 +4823,12 @@ struct BatchStep {
                        cudaMemcpyAsync(ba.d_batch_state, &hs.step_state, sizeof(KimiStepState),
                                        cudaMemcpyHostToDevice, st) != cudaSuccess) {
                 prep_rc = KIMI_BATCH_ERR_CUDA;
+#if KIMI_TURBO_BATCH_EDV
+            } else if (edv_batch &&
+                       cudaMemcpyAsync(engine.d_edv_segs, &hs.edv_segs, sizeof(MoeEdvSegments),
+                                       cudaMemcpyHostToDevice, st) != cudaSuccess) {
+                prep_rc = KIMI_BATCH_ERR_CUDA;
+#endif
             } else if (n_pf_writes > 0u) {
                 if (cudaMemcpyAsync(ba.d_dsa_sr, hs.pf_sr, uint64_t(n_pf_writes) * 4ull, cudaMemcpyHostToDevice, st) != cudaSuccess ||
                     cudaMemcpyAsync(ba.d_dsa_pg, hs.pf_pg, uint64_t(n_pf_writes) * 4ull, cudaMemcpyHostToDevice, st) != cudaSuccess ||
@@ -5107,6 +5157,22 @@ struct BatchStep {
                 result.seq_emitted_cnt[si]     = 1u;
             }
         }
+#if KIMI_TURBO_BATCH_EDV
+        // --turbo batched Foveated-EDV: a slice that commits any draft row of a filtered tree (accepted_count > 1)
+        // makes its sequence's KV pages and KDA state depend on that tree, so it stops publishing to the exact prefix
+        // caches (RAM radix, NVMe) before the commit below can register a block. Root-only commits stay exact. The
+        // arming and accepted counts are identical on every rank, so the caches stay in lockstep.
+        for (uint32_t si = 0u; si < S; si++) {
+            const uint32_t sid = batch.seqs[si].seq_id;
+            if (!edv_seq_armed[si] || result.commits[si].accepted_count <= 1u ||
+                sched_v7_seq_prefix_publish_allowed(engine.sched, sid) == 0u) {
+                continue;
+            }
+            if (sched_v7_seq_disable_prefix_publish(engine.sched, sid) != SCHED_OK) {
+                return fail_fast_closed(KIMI_BATCH_ERR_STATE, "edv_disable_prefix_publish");
+            }
+        }
+#endif
         cudaStream_t commit_stream = st;
         const float* logs = nullptr;
         const __nv_bfloat16* histories = nullptr;
@@ -5963,6 +6029,12 @@ struct BatchStep::Recorder {
     void record_routed_wide(const LoadedLayer& L, bool fuse_routed) {
         const uint32_t max_g = B_grid * KIMI_TOP_K;
         const uint8_t* blobs = static_cast<const uint8_t*>(L.moe_tp6_buf.ptr);
+#if KIMI_TURBO_BATCH_EDV
+        if (step.edv_batch) {
+            launch_moe_edv_filter_segments(ba.readback->router_ids, ba.topk_gates, engine.d_edv_segs, B_grid / 2u,
+                                           engine.edv_max_u, engine.edv_renorm, false, st);
+        }
+#endif
         launch_moe_group_dispatch_wide(ba.readback->router_ids, ba.topk_gates, ba.wide_groups, ba.wide_num_groups, B_grid, st);
         launch_moe_tp6_k1p5_fc1_fused(ba.down_lat, blobs, ba.wide_groups, ba.wide_num_groups, max_g, ba.wide_btab, st,
             nullptr, L.moe_layout);
@@ -5970,8 +6042,13 @@ struct BatchStep::Recorder {
             ba.moe_f32, st, ba.wide_partials, nullptr, B_grid, ba.readback->router_ids, fuse_routed, nullptr,
             L.moe_layout);
         if (!fuse_routed) return;
-        // The --turbo BF16 wire (routed_ms_fused with engine.cms_bf16) takes at most 16 rows per call.
+        // The --turbo BF16 wire (routed_ms_fused with engine.cms_bf16) takes at most COMM_V5_MS_BF16W_MAX_ROWS rows
+        // per call: 16, or a whole decode slot of BF16 rows (100 >= every step) with KIMI_TURBO_CMS_WIDE.
+#if KIMI_TURBO_CMS_WIDE
+        const uint32_t slot_rows = engine.cms_bf16 ? COMM_V5_MS_BF16W_MAX_ROWS : COMM_V5_MS_ROUTED_SLOT_ROWS;
+#else
         const uint32_t slot_rows = engine.cms_bf16 ? KIMI_MAX_DECODE_M : COMM_V5_MS_ROUTED_SLOT_ROWS;
+#endif
         const uint32_t step_rows = balanced_piece_rows(B_grid, slot_rows);
         for (uint32_t off = 0; off < B_grid; off += step_rows) {
             routed_ms_fused(L.routed_norm, ba.wide_partials + uint64_t(off) * KIMI_TOP_K * KIMI_ROUTED_HIDDEN,
@@ -6029,6 +6106,13 @@ struct BatchStep::Recorder {
             } else if (step.use_decode_gemv || step.batch.tree_log_decode) {
                 // The prefill scatter accumulates fixed point. Verification uses
                 // the decode FP32 top-k fold, reusing the 16-row partials slab.
+#if KIMI_TURBO_BATCH_EDV
+                // B_grid <= 16 here (wider tree-log steps take record_routed_wide): one dispatch covers every row.
+                if (step.edv_batch) {
+                    launch_moe_edv_filter_segments(ba.readback->router_ids, ba.topk_gates, engine.d_edv_segs,
+                                                   B_grid / 2u, engine.edv_max_u, engine.edv_renorm, true, st);
+                }
+#endif
                 for (uint32_t off = 0; off < B_grid; off += KIMI_MAX_DECODE_M) {
                     const uint32_t m = std::min(KIMI_MAX_DECODE_M, B_grid - off);
                     const uint32_t* ids = ba.readback->router_ids + off * KIMI_TOP_K;

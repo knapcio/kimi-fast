@@ -84,6 +84,12 @@ constexpr uint32_t kStartupConfigRemoteKvCacheCorrupt = 1u << 3;  // KIMI_REMOTE
 // Test build that redoes merged C=1 prefill passes with the chunk plan (KIMI_PREFILL_ONE_PASS_FORCE_REDO > 0): it runs
 // other passes and collectives, but publishes the chunk plan's states, so it stays out of the NVMe fingerprint.
 constexpr uint32_t kStartupConfigOnePassForceRedo = 1u << 4;
+// --turbo build switches (set only with --turbo, so default-mode ranks of either build still agree). Both stay out of
+// the NVMe fingerprint: KIMI_TURBO_CMS_WIDE changes only the BF16-wire c_ms call shape (same output bits), and a
+// sequence that commits a draft row filtered by KIMI_TURBO_BATCH_EDV stops publishing (sched_v7_seq_disable_prefix_
+// publish) before that commit, so every published block is still computed exactly.
+constexpr uint32_t kStartupConfigTurboCmsWide  = 1u << 5;  // KIMI_TURBO_CMS_WIDE=1 with the BF16-wire c_ms
+constexpr uint32_t kStartupConfigTurboBatchEdv = 1u << 6;  // KIMI_TURBO_BATCH_EDV=1 with the EDV filter on
 constexpr uint32_t kStartupConfigOnePassForceRedoShift = 16u;  // bits 16..31: its period N (1..65535)
 
 constexpr size_t kStartupDigestFingerprintBytes = offsetof(StartupDigest, horizon_step_ms_bits);

@@ -58,6 +58,22 @@ extern "C" {
 // c_aux stages all six owner slices, [rows, 7168] FP32 (25 rows).
 #define COMM_V5_MS_ROUTED_SLOT_ROWS  (COMM_V5_DECODE_SLOT_BYTES / (3584u * 4u))
 #define COMM_V5_AUX_SHARED_SLOT_ROWS (COMM_V5_DECODE_SLOT_BYTES / (7168u * 4u))
+// Opt-in --turbo BF16-wire routed c_ms limits (compile time, make EXTRA_CXXFLAGS=-DKIMI_TURBO_CMS_WIDE=1, default 0).
+// 0: at most 16 rows per call on min(rows, 4) CTAs. 1: up to one decode slot of BF16 rows (100: the payload bound the
+// proxy enforces, bytes <= COMM_V5_DECODE_SLOT_BYTES, and the size of each peer's receive bank) on the FP32 routed
+// c_ms grid; every output byte is the same for any rows per call and any grid.
+#ifndef KIMI_TURBO_CMS_WIDE
+#define KIMI_TURBO_CMS_WIDE 0
+#endif
+#if !(KIMI_TURBO_CMS_WIDE == 0 || KIMI_TURBO_CMS_WIDE == 1)
+#error "KIMI_TURBO_CMS_WIDE must be 0 or 1"
+#endif
+#define COMM_V5_MS_ROUTED_BF16_SLOT_ROWS (COMM_V5_DECODE_SLOT_BYTES / (3584u * 2u))
+#if KIMI_TURBO_CMS_WIDE
+#define COMM_V5_MS_BF16W_MAX_ROWS COMM_V5_MS_ROUTED_BF16_SLOT_ROWS
+#else
+#define COMM_V5_MS_BF16W_MAX_ROWS 16u
+#endif
 #define COMM_V5_DEFAULT_PREFILL_PEER (4u << 20u)          // 4 MiB default per (slot, peer) slice (KIMI_COMM_V5_PREFILL_PEER_MB=4..16)
 #define COMM_V5_DEFAULT_SINGLE_RAIL  12288u               // <= 12 KiB uses 1 rail (c_dr 8.4 KB on 1 rail; c_up 14.6 KB on 2 rails)
 #define COMM_V5_ROUTER_TOP_K         16u
@@ -490,7 +506,8 @@ void kimi_comm_v5_ar_f32_owner_fused(
 // 0..ranks-1 (bit-identical on every rank), then routed RMSNorm + MXFP8 quant into out_q / out_s like
 // kimi_comm_v5_ar_f32_routed_norm_quant_fused_postwht. Exactly one source: moe_partials [rows, 16, 3584] (top-16
 // fold in k order, topk_ids guard and Post-WHT signs optional) or moe_accum [rows, 3584] (already folded).
-// out_sum_f32 (optional, [rows, 3584]) receives the reduced FP32 sum. rows 1..16; d_active_rows as in the FP32 path.
+// out_sum_f32 (optional, [rows, 3584]) receives the reduced FP32 sum. rows 1..COMM_V5_MS_BF16W_MAX_ROWS (16, or 100
+// with KIMI_TURBO_CMS_WIDE=1); d_active_rows as in the FP32 path.
 void kimi_comm_v5_ar_bf16w_routed_norm_quant_fused(
     const CommV5DevMem* mem,
     const float* moe_partials,

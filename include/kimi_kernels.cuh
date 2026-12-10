@@ -607,6 +607,36 @@ void launch_moe_group_dispatch_wide(
     uint32_t m,                      // 1..KIMI_MOE_WIDE_ROWS
     cudaStream_t stream);
 
+// Opt-in --turbo Foveated-EDV for batched steps (compile time, make EXTRA_CXXFLAGS=-DKIMI_TURBO_BATCH_EDV=1, default
+// 0; only with --turbo and KIMI_TURBO_EDV_MAX_U > 0). Each armed stream's rows go through the C=1 filter of the
+// dispatch kernel on their own, the stream's root row as row 0 and its own unique-expert cap, so its picks come out
+// bit for bit as a C=1 verify of the same rows leaves them; the root rows stay full top-16.
+#ifndef KIMI_TURBO_BATCH_EDV
+#define KIMI_TURBO_BATCH_EDV 0
+#endif
+#if !(KIMI_TURBO_BATCH_EDV == 0 || KIMI_TURBO_BATCH_EDV == 1)
+#error "KIMI_TURBO_BATCH_EDV must be 0 or 1"
+#endif
+#if KIMI_TURBO_BATCH_EDV
+constexpr uint32_t KIMI_MOE_EDV_MAX_SEGS = KIMI_MOE_WIDE_ROWS / 2u;  // armed streams have >= 2 rows
+// Per-step device table of the armed streams (uploaded with the step, read by every MoE layer of it).
+struct MoeEdvSegments {
+    uint32_t n_seg;                                   // armed streams, <= KIMI_MOE_EDV_MAX_SEGS
+    uint32_t row_start[KIMI_MOE_EDV_MAX_SEGS];        // the stream's root row
+    uint32_t row_count[KIMI_MOE_EDV_MAX_SEGS];        // its rows, 2..KIMI_MAX_DECODE_M
+    // Per batch row: 1.0f at an armed root, the tree's path_prob at its draft rows, 0 elsewhere. The tail keeps the
+    // filter's 16-entry read of the last stream in bounds.
+    float    path_prob[KIMI_MOE_WIDE_ROWS + KIMI_MAX_DECODE_M];
+};
+
+// Rewrites the armed streams' picks in topk_ids / topk_gates ([rows, 16] over the step's rows) in place, exactly as
+// launch_moe_group_dispatch's EDV filter does for a C=1 verify; launch it before the (default) dispatch of the same
+// rows. max_segs (<= KIMI_MOE_EDV_MAX_SEGS) bounds the grid, one CTA per armed stream; CTAs past segs->n_seg exit.
+void launch_moe_edv_filter_segments(
+    uint32_t* topk_ids, float* topk_gates, const MoeEdvSegments* segs, uint32_t max_segs, uint32_t edv_max_u,
+    bool edv_renorm, bool pdl, cudaStream_t stream);
+#endif
+
 // Single-CTA Fused TP6 k1p5 FC1 (gate + up + situ_join + wht128 -> compact down_btab)
 // Weight blob per expert: [gate_k1p5(344064B) | up_k1p5(344064B) | down_k1p5(344064B) | f16_scales(24576B)],
 // or the CompactExpertScales layout (kimi_moe_compact_scales.h) when layout == MoeLayout::Compact. Both layouts

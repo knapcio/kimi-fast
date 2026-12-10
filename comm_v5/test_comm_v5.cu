@@ -4862,6 +4862,15 @@ static void t17_case(CommV5SimMesh* mesh, cudaStream_t* streams, const __nv_bflo
                 wire = m.ctl->split_pending_bytes[COMM_V5_SLOT_MOE_SHARED_AR];
             }
             CHECK_TRUE(wire == M * W * 2u, "Test 17 wire payload is not rows x 3584 x 2 B");
+#if KIMI_TURBO_CMS_WIDE
+            if (m.gpu_ctl) {  // the FP32 routed c_ms grid: max(rows, ceil(28 rows / 24)) CTAs, at most 16
+                uint32_t grid = 0u;
+                CHECK_CUDA(cudaMemcpy(&grid, &m.gpu_ctl->fused_grid[COMM_V5_SLOT_MOE_SHARED_AR], 4, cudaMemcpyDeviceToHost));
+                const uint32_t want = std::min<uint32_t>(std::max<uint32_t>(M, (M * 28u + 23u) / 24u), 16u);
+                CHECK_TRUE(grid == std::min<uint32_t>(want, m.max_wait_ctas ? m.max_wait_ctas : want),
+                           "Test 17 BF16-wire c_ms grid is not the FP32 routed c_ms grid");
+            }
+#endif
             std::vector<uint8_t> q(size_t(M) * W), sc(size_t(M) * S);
             std::vector<float> sum(size_t(M) * W);
             CHECK_CUDA(cudaMemcpy(q.data(), d_q[r], q.size(), cudaMemcpyDeviceToHost));
@@ -4921,19 +4930,28 @@ static void test_6rank_turbo_bf16_wire_cms() {
     __nv_bfloat16* d_nw = nullptr;
     CHECK_CUDA(cudaMalloc(&d_nw, 3584u * 2u));
     CHECK_CUDA(cudaMemcpy(d_nw, h_nw.data(), 3584u * 2u, cudaMemcpyHostToDevice));
+#if KIMI_TURBO_CMS_WIDE
+    // KIMI_TURBO_CMS_WIDE: one call covers a whole batched step (17..64 rows, the 100-row slot bound) on the FP32 c_ms
+    // grid; every row must still match the same per-row reference as a 16-row call.
+    const uint32_t cases[][2] = {{1u, 1u}, {6u, 6u}, {6u, 4u}, {8u, 8u}, {12u, 12u}, {16u, 16u}, {16u, 11u},
+                                 {17u, 17u}, {32u, 29u}, {48u, 48u}, {64u, 64u}, {64u, 37u},
+                                 {COMM_V5_MS_BF16W_MAX_ROWS, COMM_V5_MS_BF16W_MAX_ROWS}};
+#else
     const uint32_t cases[][2] = {{1u, 1u}, {6u, 6u}, {6u, 4u}, {8u, 8u}, {12u, 12u}, {16u, 16u}, {16u, 11u}};
+#endif
     uint32_t iter = 0u;
     for (int mode = 0; mode < 3; mode++) {
         for (const auto& c : cases) t17_case(mesh, streams, d_nw, c[0], c[1], iter++, mode);
     }
-    // Argument guards: rows 17, both or neither source.
+    // Argument guards: one row over the cap, both or neither source.
+    constexpr uint32_t over = COMM_V5_MS_BF16W_MAX_ROWS + 1u;
     CommV5DevMem m = kimi_comm_v5_sim_dev_mem(mesh, 0);
     float* d_dummy = nullptr;
     uint8_t* d_out = nullptr;
-    CHECK_CUDA(cudaMalloc(&d_dummy, 17u * 16u * 3584u * 4u));
-    CHECK_CUDA(cudaMalloc(&d_out, 17u * 3584u));
+    CHECK_CUDA(cudaMalloc(&d_dummy, size_t(over) * 16u * 3584u * 4u));
+    CHECK_CUDA(cudaMalloc(&d_out, size_t(over) * 3584u));
     const float* srcs[3][2] = {{d_dummy, nullptr}, {d_dummy, d_dummy}, {nullptr, nullptr}};
-    const uint32_t rows[3] = {17u, 4u, 4u};
+    const uint32_t rows[3] = {over, 4u, 4u};
     for (int i = 0; i < 3; i++) {
         kimi_comm_v5_ar_bf16w_routed_norm_quant_fused(&m, srcs[i][0], nullptr, nullptr, srcs[i][1], d_nw, d_out, d_out,
                                                       nullptr, rows[i], nullptr, COMM_V5_SLOT_MOE_SHARED_AR, nullptr, 0u,
@@ -4945,7 +4963,7 @@ static void test_6rank_turbo_bf16_wire_cms() {
                    "Test 17 sim_create failed");
         m = kimi_comm_v5_sim_dev_mem(mesh, 0);
     }
-    std::printf("  PASS: 17 rows=17 / both sources / no source -> COMM_V5_ERR_INVALID_ARG\n");
+    std::printf("  PASS: 17 rows=%u / both sources / no source -> COMM_V5_ERR_INVALID_ARG\n", over);
     CHECK_CUDA(cudaFree(d_dummy));
     CHECK_CUDA(cudaFree(d_out));
     CHECK_CUDA(cudaFree(d_nw));
