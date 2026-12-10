@@ -4210,6 +4210,7 @@ struct ThresholdShard {
     ThresholdBuffer<float> barrier, slab_scores;
     ThresholdBuffer<unsigned> reference;
     cudaStream_t stream = nullptr;
+    cudaEvent_t begin = nullptr, end = nullptr;
     ThresholdBuffer<__nv_bfloat16> keys;
     ThresholdBuffer<unsigned> pages, pos;
     ThresholdBuffer<float> scores;
