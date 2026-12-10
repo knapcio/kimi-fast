@@ -12,6 +12,16 @@
 // Every comparison is bitwise (memcmp). Also prints how many expert weight streams the
 // wide grouping needs compared with the per-tile grouping.
 #include "kimi_kernels.cuh"
+#include "../src/c1_residual_fusion.h"
+#if KIMI_C1_RESIDUAL_FUSED
+#include <array>
+#endif
+#if KIMI_MOE_DOWN_PIPELINED
+#include "../src/decode_pipeline.h"
+#include "comm_decode_v5.cuh"
+#include "kimi_z2b_mxfp8_cuda.h"
+#include <chrono>
+#endif
 #include <cuda_runtime.h>
 #include <cuda_fp16.h>
 #include <algorithm>
@@ -23,6 +33,27 @@
 #include <random>
 #include <string>
 #include <vector>
+
+#if KIMI_MOE_DOWN_PIPELINED
+static bool g_env_max_conn_set = false;
+static uint32_t g_env_max_connections = 0u;
+#if defined(__GNUC__)
+__attribute__((constructor))
+static void kimi_pipeline_sim_set_max_connections() {
+    if (const char* v = std::getenv("CUDA_DEVICE_MAX_CONNECTIONS")) {
+        g_env_max_conn_set = true;
+        char* end = nullptr;
+        const long parsed = std::strtol(v, &end, 10);
+        if (end && end != v && *end == '\0' && parsed > 0 && parsed <= 32) {
+            g_env_max_connections = static_cast<uint32_t>(parsed);
+        }
+    }
+    // Six simulated ranks use 18 streams (main + wire + side); widen the HW queue
+    // pool before primary context creation when unset.
+    setenv("CUDA_DEVICE_MAX_CONNECTIONS", "32", 0);
+}
+#endif
+#endif
 
 using namespace kimi;
 
@@ -200,7 +231,7 @@ struct MoeRig {
             launch_moe_group_dispatch(d_ids + off * KIMI_TOP_K, d_gates + off * KIMI_TOP_K, groups16, ng16,
                                       nullptr, mt, nullptr);
             launch_moe_tp6_k1p5_fc1_fused(x + size_t(off) * KIMI_ROUTED_HIDDEN, blobs, groups16, ng16,
-                                          mt * KIMI_TOP_K, btab16, nullptr);
+                                          mt * KIMI_TOP_K, btab16, nullptr, nullptr, MoeLayout::Full, part16, mt);
             launch_moe_tp6_k1p5_down_quadob(btab16, blobs, groups16, ng16, mt * KIMI_TOP_K,
                                             out_ref + size_t(off) * KIMI_ROUTED_HIDDEN, nullptr, part16,
                                             nullptr, mt, d_ids + off * KIMI_TOP_K, false);
@@ -211,7 +242,8 @@ struct MoeRig {
             tile_groups += ng;
         }
         launch_moe_group_dispatch_wide(d_ids, d_gates, groupsw, ngw, m, nullptr);
-        launch_moe_tp6_k1p5_fc1_fused(x, blobs, groupsw, ngw, m * KIMI_TOP_K, btabw, nullptr);
+        launch_moe_tp6_k1p5_fc1_fused(x, blobs, groupsw, ngw, m * KIMI_TOP_K, btabw, nullptr, nullptr, MoeLayout::Full,
+                                      partw, m);
         launch_moe_tp6_k1p5_down_quadob(btabw, blobs, groupsw, ngw, m * KIMI_TOP_K, outw, nullptr, partw,
                                         nullptr, m, d_ids, false);
         CK(cudaDeviceSynchronize());
@@ -332,9 +364,288 @@ void test_shared() {
         cudaFree(p);
 }
 
+#if KIMI_C1_RESIDUAL_FUSED
+enum class Collective { attention, dense, routed };
+enum class MeshMode { legacy, mixed, fused, interleaved };
+constexpr uint32_t rows_max = KIMI_MAX_DECODE_M;
+constexpr uint32_t H = KIMI_HIDDEN, W = KIMI_ROUTED_HIDDEN, ranks = KIMI_TP_RANKS;
+constexpr uint32_t prefetch_bytes = 4u << 20;
+// A period of three changes the input both across banks and on reuse of the same bank.
+constexpr unsigned input_count = 3;
+using References = std::array<std::vector<uint8_t>, input_count>;
+
+constexpr C1Fusion policies[] = {c1_fusion(true, false), kC1Fusion, c1_fusion(false, false)};
+
+struct CollectiveRank {
+    CommV5DevMem mem{};
+    cudaStream_t stream{};
+    cudaEvent_t finished{};
+    uint8_t* prefetch = dalloc<uint8_t>(prefetch_bytes);
+    __nv_bfloat16* input = dalloc<__nv_bfloat16>(rows_max * H);
+    __nv_bfloat16* prefix = dalloc<__nv_bfloat16>(rows_max * H);
+    __nv_bfloat16* delta = dalloc<__nv_bfloat16>(rows_max * H);
+    float* partials = dalloc<float>(rows_max * KIMI_TOP_K * W);
+    uint32_t* ids = dalloc<uint32_t>(rows_max * KIMI_TOP_K);
+    uint32_t* mask = dalloc<uint32_t>(W / 32);
+    float* fold = dalloc<float>(rows_max * W);
+    float* sum = dalloc<float>(rows_max * W);
+    uint8_t* quant = dalloc<uint8_t>(rows_max * W);
+    uint8_t* scales = dalloc<uint8_t>(rows_max * W / 32);
+
+    std::array<std::vector<__nv_bfloat16>, input_count> inputs;
+    std::array<std::vector<uint32_t>, input_count> picks;
+
+    void init(CommV5SimMesh* mesh, unsigned rank) {
+        mem = kimi_comm_v5_sim_dev_mem(mesh, rank);
+        // Use the serving grids. Six grids capped at 16 CTAs fit two resident blocks per GB10 SM.
+        mem.max_wait_ctas = 16;
+        CK(cudaEventCreateWithFlags(&finished, cudaEventDisableTiming));
+        CK(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking));
+        for (unsigned v = 0; v < input_count; ++v) {
+            inputs[v] = rand_bf16(rows_max * H);
+            picks[v].resize(rows_max * KIMI_TOP_K);
+            for (size_t i = 0; i < picks[v].size(); ++i)
+                picks[v][i] = (i + v + rank) % 7 == 0 ? UINT32_MAX : i % KIMI_EXPERTS;
+        }
+        std::vector<uint32_t> signs(W / 32);
+        for (auto& word : signs) word = rng();
+        upload(mask, signs);
+        std::vector<float> p(rows_max * KIMI_TOP_K * W);
+        std::uniform_real_distribution<float> dist(-1.f, 1.f);
+        for (float& x : p) x = dist(rng);
+        upload(partials, p);
+    }
+
+    void reset(Collective op, const __nv_bfloat16* initial, uint32_t rows, unsigned variant) {
+        if (op == Collective::routed) {
+            CK(cudaMemcpyAsync(ids, picks[variant].data(), rows * KIMI_TOP_K * sizeof(*ids), cudaMemcpyHostToDevice, stream));
+        } else {
+            CK(cudaMemcpyAsync(input, inputs[variant].data(), rows * H * sizeof(*input), cudaMemcpyHostToDevice, stream));
+        }
+        CK(cudaMemcpyAsync(prefix, initial, rows * H * sizeof(*prefix), cudaMemcpyDeviceToDevice, stream));
+        CK(cudaMemsetAsync(quant, 0xa5, rows * W, stream));
+        CK(cudaMemsetAsync(scales, 0x5a, rows * W / 32, stream));
+    }
+
+    void enqueue(Collective op, MeshMode mode, bool bf16_wire, uint32_t rows, const KimiStepState* state,
+                 const __nv_bfloat16* norm) {
+        const auto policy = policies[static_cast<unsigned>(mode)];
+        if (op != Collective::routed) {
+            const uint32_t slot = op == Collective::attention ? COMM_V5_SLOT_ATTN_AR : COMM_V5_SLOT_MOE_SHARED_AR;
+            const auto reduce = policy.residual ? c1_reduce_residual<true> : c1_reduce_residual<false>;
+            reduce(mem, input, prefix, delta, state, rows, slot, prefetch, prefetch_bytes, stream);
+            return;
+        }
+        const auto path = c1_routed_path(policy, bf16_wire, rows, true);
+        const bool expect_fold = mode == MeshMode::fused && rows <= 12;
+        const auto expected = bf16_wire ? (expect_fold ? C1RoutedPath::bf16_partials : C1RoutedPath::bf16_accum)
+                                        : (expect_fold ? C1RoutedPath::fp32_partials : C1RoutedPath::fp32_accum);
+        if (path != expected || c1_collective_folds(path) != expect_fold) {
+            std::fprintf(stderr, "wrong routed path M=%u mode=%u bf16=%d expected=%u got=%u\n",
+                         rows, unsigned(mode), bf16_wire, unsigned(expected), unsigned(path));
+            std::exit(1);
+        }
+        if (!c1_collective_folds(path)) {
+            launch_moe_reduce_topk16_f32(partials, ids, fold, state, rows, mask, rows * KIMI_TOP_K, stream);
+            CK(cudaPeekAtLastError());
+        }
+        c1_reduce_routed(path, mem, partials, ids, mask, fold, sum, norm, quant, scales, rows, state,
+                         prefetch, prefetch_bytes, stream, [] {});
+    }
+
+    std::vector<uint8_t> snapshot(Collective op, uint32_t rows) const {
+        if (op != Collective::routed) {
+            std::vector<uint8_t> result(rows * H * sizeof(*prefix));
+            CK(cudaMemcpy(result.data(), prefix, result.size(), cudaMemcpyDeviceToHost));
+            return result;
+        }
+        std::vector<uint8_t> result(rows * W + rows * W / 32);
+        CK(cudaMemcpy(result.data(), quant, rows * W, cudaMemcpyDeviceToHost));
+        CK(cudaMemcpy(result.data() + rows * W, scales, rows * W / 32, cudaMemcpyDeviceToHost));
+        return result;
+    }
+
+    ~CollectiveRank() {
+        for (void* p : std::initializer_list<void*>{input, prefix, delta, partials, ids, mask, fold, sum, quant, scales, prefetch})
+            CK(cudaFree(p));
+        CK(cudaEventDestroy(finished));
+        CK(cudaStreamDestroy(stream));
+    }
+};
+
+struct ResidualMeshTest {
+    CommV5SimMesh* mesh;
+    std::array<CollectiveRank, ranks> rank;
+    cudaEvent_t start{}, stop{}, fork{};
+    KimiStepState* state = dalloc<KimiStepState>(1);
+    __nv_bfloat16* initial = dalloc<__nv_bfloat16>(rows_max * H);
+    __nv_bfloat16* norm = dalloc<__nv_bfloat16>(W);
+
+    explicit ResidualMeshTest(CommV5SimMesh* mesh) : mesh(mesh) {
+        CK(cudaEventCreate(&start));
+        CK(cudaEventCreate(&stop));
+        CK(cudaEventCreateWithFlags(&fork, cudaEventDisableTiming));
+        upload(initial, rand_bf16(rows_max * H));
+        upload(norm, rand_bf16(W));
+        for (uint32_t r = 0; r < ranks; ++r) rank[r].init(mesh, r);
+        CK(cudaDeviceSynchronize());
+    }
+
+    cudaGraphExec_t capture(Collective op, uint32_t rows, bool bf16_wire, MeshMode mode) {
+        cudaStream_t root = rank[0].stream;
+        CK(cudaStreamBeginCapture(root, cudaStreamCaptureModeThreadLocal));
+        CK(cudaEventRecordWithFlags(start, root, cudaEventRecordExternal));
+        CK(cudaEventRecord(fork, root));
+        for (uint32_t r = 1; r < ranks; ++r) CK(cudaStreamWaitEvent(rank[r].stream, fork, 0));
+        for (uint32_t r = 0; r < ranks; ++r) {
+            rank[r].enqueue(op, mode == MeshMode::interleaved ? static_cast<MeshMode>(r % 3) : mode, bf16_wire, rows, state, norm);
+            if (r != 0) CK(cudaEventRecord(rank[r].finished, rank[r].stream));
+        }
+        for (uint32_t r = 1; r < ranks; ++r) CK(cudaStreamWaitEvent(root, rank[r].finished, 0));
+        CK(cudaEventRecordWithFlags(stop, root, cudaEventRecordExternal));
+        cudaGraph_t graph;
+        cudaGraphExec_t exec;
+        CK(cudaStreamEndCapture(root, &graph));
+        CK(cudaGraphInstantiate(&exec, graph, nullptr, nullptr, 0));
+        CK(cudaGraphDestroy(graph));
+        return exec;
+    }
+
+    double run(Collective op, uint32_t rows, bool bf16_wire, MeshMode mode, References& references) {
+        cudaGraphExec_t exec = capture(op, rows, bf16_wire, mode);
+        std::array<double, 15> samples{};
+        constexpr int warmups = 3;
+        const bool timed = mode != MeshMode::interleaved;
+        const int repeats = timed ? warmups + int(samples.size()) : 2 * int(input_count);
+        for (int i = 0; i < repeats; ++i) {
+            const unsigned v = i % input_count;
+            for (auto& peer : rank) peer.reset(op, initial, rows, v);
+            for (auto& peer : rank) CK(cudaStreamSynchronize(peer.stream));
+            CK(cudaGraphLaunch(exec, rank[0].stream));
+            CK(cudaStreamSynchronize(rank[0].stream));
+            if (timed && i >= warmups) {
+                float ms = 0;
+                CK(cudaEventElapsedTime(&ms, start, stop));
+                samples[i - warmups] = 1000.0 * ms;
+            }
+            for (uint32_t r = 0; r < ranks; ++r) {
+                if (kimi_comm_v5_sim_get_error(mesh, r) != COMM_V5_OK) {
+                    std::fprintf(stderr, "collective error M=%u mode=%u rank=%u\n", rows, unsigned(mode), r);
+                    std::exit(1);
+                }
+                auto got = rank[r].snapshot(op, rows);
+                if (mode == MeshMode::legacy && r == 0 && references[v].empty()) {
+                    if (std::find(references.begin(), references.end(), got) != references.end()) {
+                        std::fprintf(stderr, "indistinguishable legacy payloads op=%u M=%u input=%u\n", unsigned(op), rows, v);
+                        std::exit(1);
+                    }
+                    references[v] = got;
+                }
+                if (got != references[v]) {
+                    auto mismatch = std::mismatch(got.begin(), got.end(), references[v].begin());
+                    std::fprintf(stderr, "byte mismatch op=%u M=%u bf16=%d mode=%u rank=%u replay=%d byte=%zu\n",
+                                 unsigned(op), rows, bf16_wire, unsigned(mode), r, i, size_t(mismatch.first - got.begin()));
+                    std::exit(1);
+                }
+            }
+        }
+        CK(cudaGraphExecDestroy(exec));
+        std::sort(samples.begin(), samples.end());
+        return samples[samples.size() / 2];
+    }
+
+    void compare(Collective op, const char* name, uint32_t rows, uint32_t active, bool bf16_wire) {
+        References references;
+        double legacy = run(op, rows, bf16_wire, MeshMode::legacy, references);
+        double mixed = run(op, rows, bf16_wire, MeshMode::mixed, references);
+        double fused = run(op, rows, bf16_wire, MeshMode::fused, references);
+        run(op, rows, bf16_wire, MeshMode::interleaved, references);
+        std::printf("PASS %s M=%u active=%u diff_bytes=0 legacy_us=%.2f mixed_us=%.2f fused_us=%.2f\n",
+                    name, rows, active, legacy, mixed, fused);
+    }
+
+    void shape(uint32_t rows, uint32_t active) {
+        KimiStepState host{};
+        host.active_rows = active;
+        CK(cudaMemcpy(state, &host, sizeof(host), cudaMemcpyHostToDevice));
+        CK(cudaDeviceSynchronize());
+        compare(Collective::attention, "c_attn", rows, active, false);
+        compare(Collective::dense, "dense_c_ms", rows, active, false);
+        compare(Collective::routed, "moe_c_ms_fp32", rows, active, false);
+        compare(Collective::routed, "moe_c_ms_bf16", rows, active, true);
+    }
+
+    ~ResidualMeshTest() {
+        CK(cudaEventDestroy(start));
+        CK(cudaEventDestroy(stop));
+        CK(cudaEventDestroy(fork));
+        CK(cudaFree(state));
+        CK(cudaFree(initial));
+        CK(cudaFree(norm));
+    }
+};
+
+void test_c1_residual_fusion() {
+    CommV5SimMesh* mesh = nullptr;
+    if (kimi_comm_v5_sim_create(ranks, 256 * 1024, 0, COMM_V5_DEFAULT_SINGLE_RAIL, &mesh) != COMM_V5_OK) {
+        std::fprintf(stderr, "failed to create six-rank SimMesh\n");
+        std::exit(1);
+    }
+    {
+        ResidualMeshTest test(mesh);
+        for (uint32_t rows = 1; rows <= rows_max; ++rows) test.shape(rows, rows);
+        test.shape(6, 4);
+        test.shape(16, 11);
+    }
+    kimi_comm_v5_sim_destroy(mesh);
+}
+#endif
+
+#if KIMI_MOE_DOWN_PIPELINED
+#include "test_decode_pipeline.cuh"
+#endif
 }  // namespace
 
-int main() {
+int main(int argc, char** argv) {
+    const bool residual_only = argc == 2 && std::strcmp(argv[1], "--c1-residual") == 0;
+    const bool pipeline_eager = argc == 2 && std::strcmp(argv[1], "--pipeline-eager") == 0;
+    const bool pipeline_only = pipeline_eager || (argc == 2 && std::strcmp(argv[1], "--pipeline") == 0);
+    const bool unit = argc == 2 && std::strcmp(argv[1], "--unit") == 0;
+    if (argc != 1 && !residual_only && !pipeline_only && !unit) {
+        std::fprintf(stderr, "usage: %s [--c1-residual | --pipeline | --pipeline-eager | --unit]\n", argv[0]);
+        return 2;
+    }
+#if KIMI_C1_RESIDUAL_FUSED
+    if (!pipeline_only) {
+        test_c1_residual_fusion();
+        if (residual_only) return 0;
+    }
+#else
+    if (residual_only) {
+        std::fprintf(stderr, "--c1-residual requires a build with -DKIMI_C1_RESIDUAL_FUSED=1\n");
+        return 2;
+    }
+#endif
+#if KIMI_MOE_DOWN_PIPELINED
+    if (pipeline_eager && g_env_max_conn_set && (g_env_max_connections < 16u || g_env_max_connections > 32u)) {
+        std::fprintf(stderr, "--pipeline-eager requires CUDA_DEVICE_MAX_CONNECTIONS in 16..32 (got '%s')\n",
+                     std::getenv("CUDA_DEVICE_MAX_CONNECTIONS"));
+        return 2;
+    }
+    if (pipeline_only || unit) {
+        PipelineMesh mesh;
+        test_down_pipeline(mesh, pipeline_eager);
+        test_mla_pipeline(mesh, false, false, pipeline_eager);
+        test_mla_pipeline(mesh, true, false, pipeline_eager);
+        test_mla_pipeline(mesh, false, true, pipeline_eager);
+        if (pipeline_only) return g_fail ? 1 : 0;
+    }
+#else
+    if (pipeline_only) {
+        std::fprintf(stderr, "%s requires -DKIMI_MOE_DOWN_PIPELINED=1\n", argv[1]);
+        return 2;
+    }
+#endif
     std::printf("=== Wide single-weight-read parity (17..64 rows vs 16-row tiles) ===\n");
     for (bool v7 : {false, true}) {
         test_dense(KIMI_HIDDEN, {2048u, 2048u, 128u}, v7, "standard multi-seg");

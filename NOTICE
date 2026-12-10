@@ -8,7 +8,8 @@ repository. Users must obtain the required checkpoints directly from their
 upstream publishers and comply with each checkpoint's respective license:
 
 - Target checkpoint: https://huggingface.co/kindlingai/Kimi-K3.1-Pro-exlr8-k1p5
-- Speculative draft checkpoint: https://huggingface.co/Inferact/Kimi-K3.1-Pro-DSpark
+- Speculative draft checkpoint (recommended): https://huggingface.co/firecrab-io/Kimi-K3.1-Pro-DSpark-exlr8-k1p5
+- Speculative draft checkpoint (original): https://huggingface.co/Inferact/Kimi-K3.1-Pro-DSpark
 - Base model & tokenizer: Moonshot AI (Kimi-K3.1-Pro)
 
 Third-party Rust dependencies used by `front/` (`tokio`, `hyper`, `serde`,

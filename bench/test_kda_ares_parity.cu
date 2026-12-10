@@ -3,7 +3,11 @@
 //      pre-K-2a 64-CTA per-path kernel + separate o_norm launch (KdaTreeImpl::Paths64).
 //   2. 7-CTA cluster AttnRes (AttnResImpl::Auto) against the 448-thread kernel (Legacy). Auto
 //      selects the cluster only for <= 6 launched rows (42 CTAs, one wave on 48 SMs).
+//   3. Tree-DFS schedule forms (KIMI_KDA_LINEAR_FAST): the chain op list against the scheduler's
+//      on every topology, and the whole kernel with either form on every topology; then graph timing
+//      of both forms (median of 11 replays after 3 warm-ups) on chains and one branched tree.
 // Every comparison is byte-for-byte (0 ULP). Needs one GPU; no model weights.
+#include <algorithm>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -11,6 +15,13 @@
 #include <vector>
 #include <cuda_runtime.h>
 #include "kimi_kernels.cuh"
+#include "kimi_kda_tree.cuh"
+#include "../src/short_suffix.h"
+#if KIMI_SHORT_SUFFIX_DECODE_PASS && defined(KIMI_HAS_PREFILL_V7)
+#include "kda_wy_v7.cuh"
+#include <algorithm>
+#include <cmath>
+#endif
 
 using namespace kimi;
 
@@ -63,7 +74,19 @@ struct Dev {
         CK(cudaMemcpy(h.data(), p, count * sizeof(T), cudaMemcpyDeviceToHost));
         return h;
     }
+#if KIMI_SHORT_SUFFIX_DECODE_PASS && defined(KIMI_HAS_PREFILL_V7)
+    bool borrowed = false;
+    void relocate(void* dst, cudaStream_t st) {
+        CK(cudaMemcpyAsync(dst, p, n * sizeof(T), cudaMemcpyDeviceToDevice, st));
+        CK(cudaStreamSynchronize(st));
+        CK(cudaFree(p));
+        p = static_cast<T*>(dst);
+        borrowed = true;
+    }
+    ~Dev() { if (p && !borrowed) cudaFree(p); }
+#else
     ~Dev() { if (p) cudaFree(p); }
+#endif
 };
 
 template <typename T>
@@ -276,6 +299,217 @@ bool test_kda_parity(cudaStream_t st) {
 }
 
 // ------------------------------------------------------------------------------------------
+// Tree-DFS schedule forms (KIMI_KDA_LINEAR_FAST)
+// ------------------------------------------------------------------------------------------
+constexpr uint32_t OPS_REC = 1u + kda_detail::DFS_MAX_OPS;  // n_ops, ops
+
+// One warp: the scheduler's op list into out[0], the chain op list (when the vote finds a chain)
+// into out[OPS_REC]; out[2 * OPS_REC] = 1 for a chain. parents == nullptr is the explicit-M chain.
+__global__ void dfs_schedule_forms_kernel(const int32_t* parents, uint32_t M, uint32_t nslots, uint8_t* out) {
+    __shared__ kda_detail::DfsShared sm;
+    const uint32_t lane = threadIdx.x;
+    if (lane < M) {
+        const int32_t p = parents ? parents[lane] : (int32_t(lane) - 1);
+        sm.par[lane] = (p >= 0 && p < int32_t(lane)) ? p : -1;
+    }
+    __syncwarp();
+    if (lane == 0u) kda_detail::dfs_build_schedule(sm, M, nslots);
+    __syncwarp();
+    for (uint32_t i = lane; i < OPS_REC; i += 32u) out[i] = i ? sm.ops[i - 1u] : uint8_t(sm.n_ops);
+    __syncwarp();
+    for (uint32_t i = lane; i < kda_detail::DFS_MAX_OPS; i += 32u) sm.ops[i] = 0xEEu;
+    if (lane == 0u) sm.n_ops = 0xEEu;
+    __syncwarp();
+    const bool chain = kda_detail::dfs_is_chain(sm, M);
+    if (chain) kda_detail::dfs_emit_chain(sm, M);
+    __syncwarp();
+    for (uint32_t i = lane; i < OPS_REC; i += 32u) out[OPS_REC + i] = i ? sm.ops[i - 1u] : uint8_t(sm.n_ops);
+    if (lane == 0u) out[2u * OPS_REC] = chain ? 1u : 0u;
+}
+
+bool host_is_chain(const std::vector<int32_t>& par) {
+    for (size_t r = 1; r < par.size(); r++) {
+        if (par[r] != int32_t(r) - 1) return false;
+    }
+    return true;
+}
+
+// Every topology (and the explicit-M chains), 0 and 2 checkpoint slots: the vote finds exactly the
+// chains, and on a chain the two op lists are equal byte for byte.
+bool test_dfs_schedule_ops(cudaStream_t st) {
+    auto topo = kda_topologies();
+    for (uint32_t m = 2; m <= R; m++) {  // one broken link per chain position
+        for (uint32_t bad = 1; bad < m; bad++) {
+            std::vector<int32_t> p(m);
+            for (uint32_t r = 0; r < m; r++) p[r] = int32_t(r) - 1;
+            p[bad] = (bad >= 2u) ? int32_t(bad) - 2 : -1;
+            topo.push_back(p);
+        }
+    }
+    Dev<int32_t> par;
+    par.alloc(R);
+    Dev<uint8_t> out;
+    out.alloc(2u * OPS_REC + 1u);
+    uint32_t cases = 0, chains = 0;
+    for (size_t t = 0; t <= topo.size(); t++) {
+        const bool explicit_m = (t == topo.size());
+        for (uint32_t m = explicit_m ? 1u : uint32_t(topo[t].size()); m <= (explicit_m ? R : topo[t].size()); m++) {
+            std::vector<int32_t> p = explicit_m ? std::vector<int32_t>() : topo[t];
+            if (!explicit_m) {
+                std::vector<int32_t> padded(R, -1);
+                std::copy(p.begin(), p.end(), padded.begin());
+                par.up(padded, st);
+            }
+            for (uint32_t slots : {0u, 2u}) {
+                dfs_schedule_forms_kernel<<<1, 32, 0, st>>>(explicit_m ? nullptr : par.p, m, slots, out.p);
+                CK(cudaGetLastError());
+                CK(cudaStreamSynchronize(st));
+                const auto h = out.down(2u * OPS_REC + 1u);
+                const bool want_chain = explicit_m || host_is_chain(p);
+                const bool chain = h[2u * OPS_REC] != 0u;
+                const size_t n = 1u + h[0];
+                if (chain != want_chain || (chain && std::memcmp(h.data(), h.data() + OPS_REC, n) != 0)) {
+                    std::fprintf(stderr, "  [FAIL] DFS schedule forms: M=%u slots=%u chain=%d want=%d\n", m, slots,
+                                 int(chain), int(want_chain));
+                    return false;
+                }
+                cases++;
+                chains += chain ? 1u : 0u;
+            }
+        }
+    }
+    std::printf("  [PASS] DFS chain op list == scheduler op list: %u schedules (%u chains, the rest not taken)\n",
+                cases, chains);
+    return true;
+}
+
+template <uint32_t Sched>
+__global__ __launch_bounds__(128, 2)
+void dfs_form_kernel(kda_detail::KdaTreeIo io, kda_detail::KdaTreeOut out, const KimiStepState* __restrict__ d_state,
+                     uint32_t ck_slots, uint32_t* arrivals) {
+    extern __shared__ float4 form_ckpt[];
+    __shared__ kda_detail::DfsShared sm;
+    uint32_t M = d_state->active_rows;
+    if (M > KIMI_MAX_DECODE_M) M = KIMI_MAX_DECODE_M;
+    if (M == 0u) return;
+    io.parents = d_state->tree_parent;
+    kda_detail::tree_dfs_forward_with<Sched>(sm, reinterpret_cast<float*>(form_ckpt), ck_slots, io, M, blockIdx.x,
+                                             blockIdx.y);
+    kda_detail::tree_dfs_finish(sm, arrivals + blockIdx.y, io.y_f32, out, M, blockIdx.y);
+}
+
+// The production launch (launch_kda_tree_log_decode, Dfs48) with the schedule form `Sched`.
+template <uint32_t Sched>
+void launch_form(const KdaInputs& in, KdaOutputs& o, const KimiStepState* d_state, cudaStream_t st) {
+    const uint16_t* q = in.qkvg.p;
+    __nv_bfloat16* h = const_cast<__nv_bfloat16*>(bf(in.hist.p));
+    const kda_detail::KdaTreeIo io{
+        bf(q), bf(q + R * W), bf(q + 2u * R * W), bf(in.fb.p), bf(in.b.p), bf(in.conv_q.p), bf(in.conv_k.p),
+        bf(in.conv_v.p), in.dt_bias.p, in.a_log.p, h, h + 3u * W, h + 6u * W, in.state.p, o.log.p,
+        bf(o.conv_tree.p), o.y.p, nullptr};
+    const kda_detail::KdaTreeOut out{bf(q + 3u * R * W), bf(in.o_norm.p), bf(o.out.p), o.fp8.p, o.sc.p};
+    const uint32_t slots = kda_detail::dfs_checkpoint_slots(dfs_form_kernel<Sched>);
+    CK(launch_pdl(dim3(kda_detail::DFS_VSLICES, KIMI_HEADS_TP6), dim3(128u), kda_detail::dfs_smem_bytes(slots), st,
+                  dfs_form_kernel<Sched>, io, out, d_state, slots, o.arrivals.p));
+}
+
+// Whole kernel, scheduler form against chain form, on every topology.
+bool test_dfs_kernel_forms(cudaStream_t st) {
+    KdaInputs in;
+    in.init(0xF0F0ull, st);
+    KdaOutputs a, b;
+    a.alloc(st);
+    b.alloc(st);
+    KimiStepState* d_state = nullptr;
+    CK(cudaMalloc(&d_state, sizeof(KimiStepState)));
+    uint32_t cases = 0;
+    for (const auto& par : kda_topologies()) {
+        KimiStepState hs{};
+        hs.active_rows = uint32_t(par.size());
+        for (size_t r = 0; r < par.size(); r++) hs.tree_parent[r] = par[r];
+        CK(cudaMemcpyAsync(d_state, &hs, sizeof(hs), cudaMemcpyHostToDevice, st));
+        a.poison(st);
+        b.poison(st);
+        launch_form<kda_detail::DFS_SCHED_BUILD>(in, a, d_state, st);
+        launch_form<kda_detail::DFS_SCHED_LINEAR>(in, b, d_state, st);
+        CK(cudaStreamSynchronize(st));
+        if (!same_kda(a, b, hs.active_rows, "DFS schedule forms")) { cudaFree(d_state); return false; }
+        cases++;
+    }
+    cudaFree(d_state);
+    std::printf("  [PASS] Tree-DFS KDA, chain form == scheduler form: %u topologies (y, BF16, MXFP8, scales, log, conv)\n",
+                cases);
+    return true;
+}
+
+template <typename F>
+cudaGraphExec_t capture_100(cudaStream_t st, F&& body) {
+    cudaGraph_t g;
+    cudaGraphExec_t ge;
+    CK(cudaStreamBeginCapture(st, cudaStreamCaptureModeGlobal));
+    for (int i = 0; i < 100; i++) body();
+    CK(cudaStreamEndCapture(st, &g));
+    CK(cudaGraphInstantiate(&ge, g, 0));
+    CK(cudaGraphDestroy(g));
+    return ge;
+}
+
+float replay_us(cudaGraphExec_t ge, cudaStream_t st, cudaEvent_t a, cudaEvent_t b) {
+    CK(cudaEventRecord(a, st));
+    CK(cudaGraphLaunch(ge, st));
+    CK(cudaEventRecord(b, st));
+    CK(cudaEventSynchronize(b));
+    float ms = 0.0f;
+    CK(cudaEventElapsedTime(&ms, a, b));
+    return ms * 1000.0f / 100.0f;
+}
+
+// Per-launch time of each form: 100 launches per graph, 3 warm-up replays, median of 11 (forms
+// interleaved), on chains of 1..16 rows and the DSpark main chain + root sibling.
+void time_dfs_forms(cudaStream_t st) {
+    KdaInputs in;
+    in.init(0xABCDull, st);
+    KdaOutputs o;
+    o.alloc(st);
+    KimiStepState* d_state = nullptr;
+    CK(cudaMalloc(&d_state, sizeof(KimiStepState)));
+    cudaEvent_t ea, eb;
+    CK(cudaEventCreate(&ea));
+    CK(cudaEventCreate(&eb));
+    std::vector<std::vector<int32_t>> trees;
+    for (int32_t m = 1; m <= int32_t(R); m++) {
+        std::vector<int32_t> c(m);
+        for (int32_t r = 0; r < m; r++) c[r] = r - 1;
+        trees.push_back(c);
+    }
+    trees.push_back({-1, 0, 1, 2, 3, 0});
+    for (const auto& par : trees) {
+        KimiStepState hs{};
+        hs.active_rows = uint32_t(par.size());
+        for (size_t r = 0; r < par.size(); r++) hs.tree_parent[r] = par[r];
+        CK(cudaMemcpyAsync(d_state, &hs, sizeof(hs), cudaMemcpyHostToDevice, st));
+        CK(cudaStreamSynchronize(st));
+        cudaGraphExec_t gb = capture_100(st, [&] { launch_form<kda_detail::DFS_SCHED_BUILD>(in, o, d_state, st); });
+        cudaGraphExec_t gl = capture_100(st, [&] { launch_form<kda_detail::DFS_SCHED_LINEAR>(in, o, d_state, st); });
+        for (int i = 0; i < 3; i++) { replay_us(gb, st, ea, eb); replay_us(gl, st, ea, eb); }
+        std::vector<float> tb, tl;
+        for (int i = 0; i < 11; i++) { tb.push_back(replay_us(gb, st, ea, eb)); tl.push_back(replay_us(gl, st, ea, eb)); }
+        std::sort(tb.begin(), tb.end());
+        std::sort(tl.begin(), tl.end());
+        const float mb = tb[5], ml = tl[5];
+        std::printf("  [TIME] KDA DFS M=%2u %s: scheduler %7.2f us | chain form %7.2f us | %+.2f us/layer, x%u KDA "
+                    "layers = %+.3f ms/step\n",
+                    hs.active_rows, host_is_chain(par) ? "chain " : "branch", mb, ml, ml - mb, KIMI_NUM_KDA_LAYERS,
+                    (ml - mb) * KIMI_NUM_KDA_LAYERS / 1000.0f);
+        CK(cudaGraphExecDestroy(gb));
+        CK(cudaGraphExecDestroy(gl));
+    }
+    CK(cudaEventDestroy(ea));
+    CK(cudaEventDestroy(eb));
+    cudaFree(d_state);
+}
+
+// ------------------------------------------------------------------------------------------
 // AttnRes
 // ------------------------------------------------------------------------------------------
 constexpr uint32_t AR_ROWS = 64u;
@@ -434,9 +668,172 @@ void time_kernels(cudaStream_t st) {
     cudaFree(d_state);
 }
 
+#if KIMI_SHORT_SUFFIX_DECODE_PASS && defined(KIMI_HAS_PREFILL_V7)
+// Replay a suffix from the same nonzero prefix state on every trial. Reset copies are outside the timed interval.
+template<class Reset, class Pass>
+float suffix_median_us(Reset reset, Pass pass, cudaStream_t st) {
+    cudaEvent_t a, b;
+    CK(cudaEventCreate(&a));
+    CK(cudaEventCreate(&b));
+    float samples[15];
+    for (int i = -3; i < 15; ++i) {
+        reset();
+        CK(cudaEventRecord(a, st));
+        pass();
+        CK(cudaEventRecord(b, st));
+        CK(cudaEventSynchronize(b));
+        if (i >= 0) CK(cudaEventElapsedTime(&samples[i], a, b));
+    }
+    CK(cudaEventDestroy(a));
+    CK(cudaEventDestroy(b));
+    std::sort(samples, samples + 15);
+    return 1000.0f * samples[7];
+}
+
+struct SuffixLayer {
+    KdaInputs in, reference;
+    KdaOutputs out, expected;
+    Dev<float> root;
+    Dev<uint16_t> hist;
+    size_t init(uint32_t seed, cudaStream_t st) {
+        in.init(seed, st);
+        reference.init(seed, st);
+        out.alloc(st);
+        expected.alloc(st);
+        root.alloc(in.state.n);
+        hist.alloc(in.hist.n);
+        CK(cudaMemcpyAsync(root.p, in.state.p, root.n * sizeof(float), cudaMemcpyDeviceToDevice, st));
+        CK(cudaMemcpyAsync(hist.p, in.hist.p, hist.n * sizeof(uint16_t), cudaMemcpyDeviceToDevice, st));
+        const size_t log_bytes = out.log.n * sizeof(float), conv_bytes = in.hist.n * sizeof(uint16_t);
+        const size_t legacy = in.state.n * sizeof(float) + log_bytes + conv_bytes + out.conv_tree.n * sizeof(uint16_t);
+        return std::max(legacy, KIMI_MAX_VERIFY_ROWS * (log_bytes / R + conv_bytes / 3));
+    }
+    void bind(uint8_t* slab, cudaStream_t st) {
+        in.state.relocate(slab, st);
+        slab += in.state.n * sizeof(float);
+        out.log.relocate(slab, st);
+        slab += out.log.n * sizeof(float);
+        in.hist.relocate(slab, st);
+        out.conv_tree.relocate(slab + in.hist.n * sizeof(uint16_t), st);
+    }
+    void reset(KdaInputs& dst, cudaStream_t st) {
+        CK(cudaMemcpyAsync(dst.state.p, root.p, root.n * sizeof(float), cudaMemcpyDeviceToDevice, st));
+        CK(cudaMemcpyAsync(dst.hist.p, hist.p, hist.n * sizeof(uint16_t), cudaMemcpyDeviceToDevice, st));
+    }
+    void prefill(uint32_t m, kimi_v7::KdaWyScratch& wy, cudaStream_t st) {
+        auto* q = bf(in.qkvg.p);
+        auto* ch = bf(in.hist.p);
+        if (!kimi_v7::launch_kda_wy_prefill_v7(q, q + R*W, q + 2*R*W, q + 3*R*W, bf(in.fb.p), bf(in.b.p),
+                bf(in.conv_q.p), bf(in.conv_k.p), bf(in.conv_v.p), in.dt_bias.p, in.a_log.p, bf(in.o_norm.p),
+                ch, ch + 3*W, ch + 6*W, in.state.p, bf(out.out.p), out.fp8.p, out.sc.p, m, wy, st)) std::exit(2);
+    }
+};
+
+// WY and decode can round an output differently at a BF16 boundary.
+double suffix_output_error(const std::vector<uint16_t>& a, const std::vector<uint16_t>& b) {
+    auto expand = [](uint16_t bits) {
+        uint32_t word = uint32_t(bits) << 16;
+        float value;
+        std::memcpy(&value, &word, sizeof(value));
+        return double(value);
+    };
+    double error = 0, norm = 0;
+    for (size_t j = 0; j < a.size(); ++j) {
+        const double ref = expand(a[j]);
+        const double delta = ref - expand(b[j]);
+        error += delta * delta;
+        norm += ref * ref;
+    }
+    return std::sqrt(error / norm);
+}
+
+bool test_short_suffix_kda(cudaStream_t st) {
+    constexpr uint32_t layers = 2;
+    Dev<uint8_t> slab;
+    SuffixLayer layer[layers];
+    const size_t stride = layer[0].init(42, st);
+    layer[1].init(43, st);
+    slab.alloc(layers * stride);
+    for (uint32_t l = 0; l < layers; ++l) layer[l].bind(slab.p + l * stride, st);
+    Dev<KimiStepState> state;
+    state.alloc(1);
+    kimi_v7::KdaWyScratch wy;
+    if (!wy.alloc()) return false;
+    bool ok = true;
+    uint32_t tokens[R]{};
+    for (uint32_t m = 1u; m <= R; ++m) {
+        auto s = short_suffix_state(0u, tokens, m, 32768u);
+        s.accepted_count = m;
+        CK(cudaMemcpyAsync(state.p, &s, sizeof(s), cudaMemcpyHostToDevice, st));
+        auto reset = [&] { for (auto& l : layer) l.reset(l.in, st); };
+        const float pf_us = suffix_median_us(reset, [&] {
+            for (auto& l : layer) l.prefill(m, wy, st);
+        }, st);
+        std::vector<float> pf_state[layers];
+        std::vector<uint16_t> pf_out[layers];
+        bool pass = true;
+        for (uint32_t i = 0; i < layers; ++i) {
+            auto& l = layer[i];
+            pf_state[i] = l.in.state.down(l.root.n);
+            pf_out[i] = l.out.out.down(size_t(m) * W);
+            l.reset(l.reference, st);
+            launch_kda(l.reference, l.expected, state.p, m, KdaTreeImpl::Paths64, st);
+            CK(launch_kda_commit_log(l.expected.log.p, l.reference.state.p, state.p, st,
+                                     bf(l.expected.conv_tree.p), bf(l.reference.hist.p)));
+            CK(cudaStreamSynchronize(st));
+            pass &= same_buffer("prefill history", l.reference.hist, l.in.hist, l.hist.n);
+        }
+        const float dec_us = suffix_median_us(reset, [&] {
+            for (auto& l : layer) launch_kda(l.in, l.out, state.p, m, KdaTreeImpl::Dfs48, st);
+            auto& l = layer[0];
+            CK(launch_kda_commit_log_multi(l.out.log.p, l.in.state.p, bf(l.out.conv_tree.p),
+                                           bf(l.in.hist.p), stride, layers, state.p, st));
+        }, st);
+        double max_rel = 0, max_output_rel = 0;
+        size_t diff = 0;
+        for (uint32_t i = 0; i < layers; ++i) {
+            auto& l = layer[i];
+            pass &= same_kda(l.expected, l.out, m, "linear suffix");
+            pass &= same_buffer("committed root", l.reference.state, l.in.state, l.root.n);
+            pass &= same_buffer("committed history", l.reference.hist, l.in.hist, l.hist.n);
+            const double output_rel = suffix_output_error(pf_out[i], l.out.out.down(size_t(m) * W));
+            pass &= output_rel < 0.008;  // one BF16 rounding interval in relative L2
+            max_output_rel = std::max(max_output_rel, output_rel);
+            const auto got = l.in.state.down(l.root.n);
+            double err2 = 0, ref2 = 0;
+            for (size_t j = 0; j < got.size(); ++j) {
+                const float ref = pf_state[i][j];
+                diff += std::memcmp(&ref, &got[j], sizeof(float)) != 0;
+                const double err = double(ref) - got[j];
+                err2 += err * err;
+                ref2 += double(ref) * ref;
+            }
+            const double rel = std::sqrt(err2 / ref2);
+            pass &= rel < 1e-4;
+            max_rel = std::max(max_rel, rel);
+        }
+        std::printf("[suffix-kda] M=%u layers=%u prefill_us=%.2f decode_commit_us=%.2f "
+                    "state_words_differ=%zu state_rel_l2=%.3g out_rel_l2=%.3g %s\n",
+                    m, layers, pf_us, dec_us, diff, max_rel, max_output_rel,
+                    pass ? "PASS" : "FAIL");
+        ok &= pass;
+    }
+    wy.free();
+    return ok;
+}
+#endif
+
 }  // namespace
 
-int main() {
+int main(int argc, char** argv) {
+    const bool suffix = argc == 2 && std::strcmp(argv[1], "--short-suffix") == 0;
+    if (argc != 1 && !suffix) return 2;
+#if !KIMI_SHORT_SUFFIX_DECODE_PASS || !defined(KIMI_HAS_PREFILL_V7)
+    if (suffix) {
+        std::fputs("--short-suffix requires short suffix decode and prefill v7\n", stderr);
+        return 2;
+    }
+#endif
     cudaDeviceProp prop{};
     CK(cudaGetDeviceProperties(&prop, 0));
     std::printf("Device 0: %s (sm_%d%d, %d SMs)\n", prop.name, prop.major, prop.minor, prop.multiProcessorCount);
@@ -445,8 +842,18 @@ int main() {
     CK(cudaPeekAtLastError());
     cudaStream_t st;
     CK(cudaStreamCreateWithFlags(&st, cudaStreamNonBlocking));
-    if (!test_kda_parity(st) || !test_ares_parity(st)) return 1;
+#if KIMI_SHORT_SUFFIX_DECODE_PASS && defined(KIMI_HAS_PREFILL_V7)
+    if (suffix) {
+        const bool ok = test_short_suffix_kda(st);
+        CK(cudaStreamDestroy(st));
+        return ok ? 0 : 1;
+    }
+#endif
+    if (!test_kda_parity(st) || !test_dfs_schedule_ops(st) || !test_dfs_kernel_forms(st) || !test_ares_parity(st)) {
+        return 1;
+    }
     time_kernels(st);
+    time_dfs_forms(st);
     CK(cudaStreamDestroy(st));
     std::printf("\nALL WAVE K-2a PARITY TESTS PASSED!\n");
     return 0;

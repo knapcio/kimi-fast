@@ -249,6 +249,27 @@ void batched_kda_pointer_swap_kernel(
 // ============================================================================
 // 3. Zero-Spill KDA Slot Copy (only for explicit checkpoint clone if needed)
 // ============================================================================
+#if KIMI_REPL_HEAD_DEMOTE
+template<class T>
+__device__ __forceinline__ void copy_slab_range(T* dst, const T* src, uint64_t count) {
+    const uint64_t stride = uint64_t(gridDim.x) * blockDim.x;
+    for (uint64_t i = uint64_t(blockIdx.x) * blockDim.x + threadIdx.x; i < count; i += stride)
+        dst[i] = src[i];
+}
+
+struct PageSpan {
+    uint4* base;
+    uint64_t vectors;
+};
+
+__global__ __launch_bounds__(256, 4)
+void copy_head_page_kernel(PageSpan mla, PageSpan dsa, PageSpan bounds, uint32_t src, uint32_t dst) {
+    copy_slab_range(mla.base + dst * mla.vectors, mla.base + src * mla.vectors, mla.vectors);
+    copy_slab_range(dsa.base + dst * dsa.vectors, dsa.base + src * dsa.vectors, dsa.vectors);
+    copy_slab_range(bounds.base + dst * bounds.vectors, bounds.base + src * bounds.vectors, bounds.vectors);
+}
+#endif
+
 __global__ __launch_bounds__(256, 4)
 void batched_kda_slot_copy_kernel(
     float* __restrict__ dst_state,
@@ -258,6 +279,10 @@ void batched_kda_slot_copy_kernel(
     const __nv_bfloat16* __restrict__ src_conv,
     uint64_t conv_count)
 {
+#if KIMI_REPL_HEAD_DEMOTE
+    copy_slab_range(dst_state, src_state, state_count);
+    copy_slab_range(dst_conv, src_conv, conv_count);
+#else
     uint64_t idx = uint64_t(blockIdx.x) * blockDim.x + threadIdx.x;
     uint64_t stride = uint64_t(gridDim.x) * blockDim.x;
     for (uint64_t i = idx; i < state_count; i += stride) {
@@ -266,6 +291,7 @@ void batched_kda_slot_copy_kernel(
     for (uint64_t i = idx; i < conv_count; i += stride) {
         dst_conv[i] = src_conv[i];
     }
+#endif
 }
 
 // ============================================================================
@@ -404,6 +430,124 @@ void batched_mla_kv_write_fp8_kernel(
 //    64*C CTAs (4 V-column slices x 16 heads x C sequences): reads kda_state ONCE into
 //    s_cur[32] registers, supports in_slot == out_slot, writes kda_y_f32[B, 2048].
 // ============================================================================
+#if KIMI_KDA_DECODE_OPT
+__device__ __forceinline__ void batched_kda_splitv_opt_row(
+    uint32_t buf, uint32_t r, uint32_t k, uint32_t count,
+    uint32_t h, uint32_t tid, uint32_t warp, uint32_t lane,
+    uint32_t ch, uint32_t vcol, uint32_t kbase,
+    uint32_t out_slot, uint64_t state_slot_stride, uint64_t state_layer_stride, uint32_t layer,
+    float qv, float kv, float vv, float dtb, float a_exp,
+    const __nv_bfloat16* __restrict__ fb_raw,
+    const __nv_bfloat16* __restrict__ b_raw,
+    const uint32_t* __restrict__ row_in_slots,
+    const uint32_t* __restrict__ row_out_slots,
+    float* __restrict__ kda_state_slab,
+    float* __restrict__ kda_y_f32,
+    float (&s_cur)[32],
+    float (&sm_q)[2][SCHED_KDA_HEAD_DIM], float (&sm_k)[2][SCHED_KDA_HEAD_DIM],
+    float (&sm_v)[2][SCHED_KDA_HEAD_DIM], float (&sm_dec)[2][SCHED_KDA_HEAD_DIM],
+    float (&sm_red_q)[2][4], float (&sm_red_k)[2][4],
+    float (&sm_q_inv)[2], float (&sm_k_inv)[2],
+    float (&sm_part)[2][4][33], float (&sm_y)[2][4][33])
+{
+    float qsq = warp_sum_f32(qv * qv);
+    float ksq = warp_sum_f32(kv * kv);
+    if (lane == 0u) {
+        sm_red_q[buf][warp] = qsq;
+        sm_red_k[buf][warp] = ksq;
+    }
+    __syncthreads();
+    if (warp == 0u) {
+        float t = (lane < 4u) ? sm_red_q[buf][lane] : 0.0f;
+        t = warp_sum_f32(t);
+        if (lane == 0u) sm_q_inv[buf] = rsqrtf(t * (1.0f / 128.0f) + (KIMI_L2_EPS / 128.0f));
+    } else if (warp == 1u) {
+        float t = (lane < 4u) ? sm_red_k[buf][lane] : 0.0f;
+        t = warp_sum_f32(t);
+        if (lane == 0u) sm_k_inv[buf] = rsqrtf(t * (1.0f / 128.0f) + (KIMI_L2_EPS / 128.0f)) * INV_SQRT128;
+    }
+    __syncthreads();
+    float q_inv = sm_q_inv[buf];
+    float k_inv = sm_k_inv[buf];
+
+    float fb      = __bfloat162float(fb_raw[uint64_t(r) * KIMI_KDA_OUT_TP6 + ch]) + dtb;
+    float dec_log = (1.0f / (1.0f + expf(-(fb * a_exp)))) * KIMI_GATE_LB;
+    float rate    = 1.0f / (1.0f + expf(-__bfloat162float(b_raw[uint64_t(r) * SCHED_KDA_HEADS_TP6 + h])));
+
+    sm_q[buf][tid]   = qv * q_inv * (1.0f / 128.0f);
+    sm_k[buf][tid]   = kv * k_inv;
+    sm_v[buf][tid]   = vv;
+    sm_dec[buf][tid] = expf(dec_log);
+    __syncthreads();
+
+    const float4* dec4 = reinterpret_cast<const float4*>(&sm_dec[buf][kbase]);
+    const float4* k4   = reinterpret_cast<const float4*>(&sm_k[buf][kbase]);
+    const float4* q4   = reinterpret_cast<const float4*>(&sm_q[buf][kbase]);
+    float pred_part = 0.0f;
+#pragma unroll
+    for (uint32_t j = 0u; j < 8u; j++) {
+        const float4 dv4 = dec4[j];
+        const float4 kv4 = k4[j];
+        const float d0 = s_cur[j * 4u + 0u] * dv4.x;
+        const float d1 = s_cur[j * 4u + 1u] * dv4.y;
+        const float d2 = s_cur[j * 4u + 2u] * dv4.z;
+        const float d3 = s_cur[j * 4u + 3u] * dv4.w;
+        s_cur[j * 4u + 0u] = d0;
+        s_cur[j * 4u + 1u] = d1;
+        s_cur[j * 4u + 2u] = d2;
+        s_cur[j * 4u + 3u] = d3;
+        pred_part = fmaf(kv4.x, d0, pred_part);
+        pred_part = fmaf(kv4.y, d1, pred_part);
+        pred_part = fmaf(kv4.z, d2, pred_part);
+        pred_part = fmaf(kv4.w, d3, pred_part);
+    }
+    sm_part[buf][warp][lane] = pred_part;
+    __syncthreads();
+
+    float pred_v  = sm_part[buf][0][lane] + sm_part[buf][1][lane] +
+                    sm_part[buf][2][lane] + sm_part[buf][3][lane];
+    float delta_v = (sm_v[buf][vcol] - pred_v) * rate;
+
+    float y_part = 0.0f;
+    const bool skip_s_store =
+        (k + 1u < count) && (out_slot == row_in_slots[r + 1u]) && (out_slot == row_out_slots[r + 1u]);
+    float* s_out = kda_state_slab + uint64_t(out_slot) * state_slot_stride +
+                   uint64_t(layer) * state_layer_stride + uint64_t(h) * 16384u;
+#pragma unroll
+    for (uint32_t j = 0u; j < 8u; j++) {
+        const float4 kv4 = k4[j];
+        const float4 qv4 = q4[j];
+        const float n0 = fmaf(kv4.x, delta_v, s_cur[j * 4u + 0u]);
+        const float n1 = fmaf(kv4.y, delta_v, s_cur[j * 4u + 1u]);
+        const float n2 = fmaf(kv4.z, delta_v, s_cur[j * 4u + 2u]);
+        const float n3 = fmaf(kv4.w, delta_v, s_cur[j * 4u + 3u]);
+        s_cur[j * 4u + 0u] = n0;
+        s_cur[j * 4u + 1u] = n1;
+        s_cur[j * 4u + 2u] = n2;
+        s_cur[j * 4u + 3u] = n3;
+        if (!skip_s_store) {
+            const uint32_t kr0 = kbase + j * 4u;
+            s_out[(kr0 + 0u) * SCHED_KDA_HEAD_DIM + vcol] = n0;
+            s_out[(kr0 + 1u) * SCHED_KDA_HEAD_DIM + vcol] = n1;
+            s_out[(kr0 + 2u) * SCHED_KDA_HEAD_DIM + vcol] = n2;
+            s_out[(kr0 + 3u) * SCHED_KDA_HEAD_DIM + vcol] = n3;
+        }
+        y_part = fmaf(qv4.x, n0, y_part);
+        y_part = fmaf(qv4.y, n1, y_part);
+        y_part = fmaf(qv4.z, n2, y_part);
+        y_part = fmaf(qv4.w, n3, y_part);
+    }
+    sm_y[buf][warp][lane] = y_part;
+    __syncthreads();
+
+    if (warp == 0u) {
+        float y_val = sm_y[buf][0][lane] + sm_y[buf][1][lane] +
+                      sm_y[buf][2][lane] + sm_y[buf][3][lane];
+        kda_y_f32[uint64_t(r) * KIMI_KDA_OUT_TP6 + h * SCHED_KDA_HEAD_DIM + vcol] = y_val;
+    }
+}
+#endif
+
 __global__ __launch_bounds__(128, 2)
 void batched_kda_splitv_step_quant_kernel(
     const uint32_t* __restrict__ row_in_slots,
@@ -443,6 +587,24 @@ void batched_kda_splitv_step_quant_kernel(
     uint32_t vcol  = vs * 32u + lane;
     uint32_t kbase = warp * 32u;
 
+#if KIMI_KDA_DECODE_OPT
+    __shared__ alignas(128) float sm_q[2][SCHED_KDA_HEAD_DIM];
+    __shared__ alignas(128) float sm_k[2][SCHED_KDA_HEAD_DIM];
+    __shared__ alignas(128) float sm_v[2][SCHED_KDA_HEAD_DIM];
+    __shared__ alignas(128) float sm_dec[2][SCHED_KDA_HEAD_DIM];
+    __shared__ float sm_red_q[2][4];
+    __shared__ float sm_red_k[2][4];
+    __shared__ float sm_q_inv[2];
+    __shared__ float sm_k_inv[2];
+    __shared__ float sm_part[2][4][33];
+    __shared__ float sm_y[2][4][33];
+    __shared__ int32_t sm_par[16];
+
+    float cq[4], ck[4], cv[4];
+    kimi::kda_detail::dfs_opt_load_bf16x4(conv_q + uint64_t(ch) * 4u, cq[0], cq[1], cq[2], cq[3]);
+    kimi::kda_detail::dfs_opt_load_bf16x4(conv_k + uint64_t(ch) * 4u, ck[0], ck[1], ck[2], ck[3]);
+    kimi::kda_detail::dfs_opt_load_bf16x4(conv_v + uint64_t(ch) * 4u, cv[0], cv[1], cv[2], cv[3]);
+#else
     __shared__ float sm_q[SCHED_KDA_HEAD_DIM];
     __shared__ float sm_k[SCHED_KDA_HEAD_DIM];
     __shared__ float sm_v[SCHED_KDA_HEAD_DIM];
@@ -462,6 +624,7 @@ void batched_kda_splitv_step_quant_kernel(
         ck[w] = __bfloat162float(conv_k[uint64_t(ch) * 4u + w]);
         cv[w] = __bfloat162float(conv_v[uint64_t(ch) * 4u + w]);
     }
+#endif
     float dtb   = dt_bias[ch];
     float a_exp = expf(a_log[h]);
 
@@ -591,6 +754,14 @@ void batched_kda_splitv_step_quant_kernel(
             c_out[8u * KIMI_KDA_OUT_TP6 + ch] = rv_b;
         }
 
+#if KIMI_KDA_DECODE_OPT
+        batched_kda_splitv_opt_row(
+            k & 1u, r, k, count, h, tid, warp, lane, ch, vcol, kbase,
+            out_slot, state_slot_stride, state_layer_stride, layer,
+            qv, kv, vv, dtb, a_exp, fb_raw, b_raw, row_in_slots, row_out_slots,
+            kda_state_slab, kda_y_f32, s_cur,
+            sm_q, sm_k, sm_v, sm_dec, sm_red_q, sm_red_k, sm_q_inv, sm_k_inv, sm_part, sm_y);
+#else
         float qsq = warp_sum_f32(qv * qv);
         float ksq = warp_sum_f32(kv * kv);
         if (lane == 0u) {
@@ -656,6 +827,7 @@ void batched_kda_splitv_step_quant_kernel(
             kda_y_f32[uint64_t(r) * KIMI_KDA_OUT_TP6 + h * SCHED_KDA_HEAD_DIM + vcol] = y_val;
         }
         __syncthreads();
+#endif
     }
 }
 
@@ -1099,6 +1271,38 @@ static SchedStatus launch_batched_kda_step_quant_mode(
 // value slice of each head applies o_norm * sigmoid(g) -> BF16 + MXFP8 for the whole head
 // without spinning or requiring the slices to be co-resident. Steps of at most
 // KIMI_MAX_DECODE_M rows (the graphed decode path) use this kernel.
+#if KIMI_KDA_DECODE_OPT
+__global__ __launch_bounds__(256, 2)
+void batch_tree_forward(const uint32_t* roots, const uint32_t* ids, const int32_t* parents,
+                        const uint32_t* starts, const uint32_t* counts, uint32_t layers, uint32_t layer,
+                        const __nv_bfloat16* q, const __nv_bfloat16* k, const __nv_bfloat16* v,
+                        const __nv_bfloat16* fb, const __nv_bfloat16* b,
+                        const __nv_bfloat16* cq, const __nv_bfloat16* ck, const __nv_bfloat16* cv,
+                        const float* dt, const float* a, const float* states, const __nv_bfloat16* hist,
+                        float* logs, __nv_bfloat16* histories, float* y, uint32_t* arrivals,
+                        const __nv_bfloat16* g, const __nv_bfloat16* o_norm, __nv_bfloat16* out,
+                        uint8_t* fp8, uint8_t* scales, uint32_t ck_slots) {
+    extern __shared__ float4 tree_ckpt[];
+    __shared__ kimi::kda_detail::DfsOptShared sm;
+    const uint32_t si = blockIdx.z, r = starts[si];
+    const uint32_t count = counts[si] < KIMI_MAX_DECODE_M ? counts[si] : KIMI_MAX_DECODE_M;
+    if (!count) return;
+    const uint64_t root = uint64_t(roots[ids[si]]) * layers + layer;
+    const uint32_t off = r * KIMI_KDA_OUT_TP6;
+    const auto* c = hist + root * SCHED_KDA_CONV_ELEMS;
+    const kimi::kda_detail::KdaTreeIo io{
+        q + off, k + off, v + off, fb + off, b + r * KIMI_HEADS_TP6, cq, ck, cv, dt, a,
+        c, c + 3u * KIMI_KDA_OUT_TP6, c + 6u * KIMI_KDA_OUT_TP6,
+        states + root * SCHED_KDA_STATE_FLOATS, logs + r * KIMI_HEADS_TP6 * kimi::KIMI_KDA_LOG_STRIDE,
+        histories + r * SCHED_KDA_CONV_ELEMS, y + off, parents + r};
+    kimi::kda_detail::tree_dfs_opt_forward(sm, reinterpret_cast<float*>(tree_ckpt), ck_slots, io, count,
+                                           blockIdx.x, blockIdx.y);
+    const kimi::kda_detail::KdaTreeOut o{g + off, o_norm, out + off, fp8 ? fp8 + off : nullptr,
+                                         scales ? scales + r * (KIMI_KDA_OUT_TP6 / 32u) : nullptr};
+    kimi::kda_detail::tree_dfs_opt_finish(sm, arrivals + ids[si] * SCHED_KDA_HEADS_TP6 + blockIdx.y,
+                                          y + off, o, count, blockIdx.y);
+}
+#else
 __global__ __launch_bounds__(128, 2)
 void batch_tree_forward(const uint32_t* roots, const uint32_t* ids, const int32_t* parents,
                         const uint32_t* starts, const uint32_t* counts, uint32_t layers, uint32_t layer,
@@ -1129,6 +1333,7 @@ void batch_tree_forward(const uint32_t* roots, const uint32_t* ids, const int32_
     kimi::kda_detail::tree_dfs_finish(sm, arrivals + ids[si] * SCHED_KDA_HEADS_TP6 + blockIdx.y,
                                       y + off, o, count, blockIdx.y);
 }
+#endif
 
 // Wide verify steps (17..64 rows): 4 value slices x 16 heads x num_seqs CTAs. A linear
 // copy longer than KIMI_MAX_DECODE_M carries its 32-column state across 16-row SMEM
@@ -1207,6 +1412,26 @@ void commit_tree_logs(std::conditional_t<Wide, SchedKdaLogBatchWide, SchedKdaLog
     uint32_t vcol  = vs * 32u + lane;
     uint32_t kbase = warp * 32u;
 
+#if KIMI_KDA_DECODE_OPT
+    __shared__ kimi::kda_detail::KdaCommitOptShared sm;
+
+    const float* s_ptr = in_state + uint64_t(h) * 16384u;
+    float s_cur[32];
+#pragma unroll
+    for (uint32_t i = 0u; i < 32u; i++) {
+        s_cur[i] = s_ptr[(kbase + i) * KIMI_HEAD_DIM + vcol];
+    }
+
+    auto remaining = static_cast<std::conditional_t<Wide, uint64_t, uint32_t>>(item.row_mask);
+    uint32_t step = 0u;
+    while (remaining) {
+        uint32_t node = (Wide ? __ffsll(remaining) : __ffs(uint32_t(remaining))) - 1u;
+        remaining &= remaining - 1u;
+        const float* lp = kda_tree_log + (uint64_t(node) * KIMI_HEADS_TP6 + h) * kimi::KIMI_KDA_LOG_STRIDE;
+        kimi::kda_detail::kda_commit_opt_step(sm, step & 1u, lp, s_cur, tid, warp, lane, vcol);
+        step++;
+    }
+#else
     __shared__ float sm_k[KIMI_HEAD_DIM];
     __shared__ float sm_v[KIMI_HEAD_DIM];
     __shared__ float sm_dec[KIMI_HEAD_DIM];
@@ -1250,6 +1475,7 @@ void commit_tree_logs(std::conditional_t<Wide, SchedKdaLogBatchWide, SchedKdaLog
         }
         __syncthreads();
     }
+#endif
 
 #pragma unroll
     for (uint32_t i = 0u; i < 32u; i++) {
@@ -1291,6 +1517,19 @@ void commit_tree_logs(std::conditional_t<Wide, SchedKdaLogBatchWide, SchedKdaLog
 }
 
 }  // namespace
+
+#if KIMI_REPL_HEAD_DEMOTE
+bool SchedEngine::copy_head_page(uint32_t src, uint32_t dst) {
+    static_assert(SCHED_PAGE_TOKENS % sizeof(uint4) == 0 && sizeof(CtxV6PageBounds) % sizeof(uint4) == 0);
+    if (src >= gpu_kv_pages_allocated || dst >= gpu_kv_pages_allocated) return false;
+    auto span = [](void* base, uint64_t bytes) { return PageSpan{static_cast<uint4*>(base), bytes / sizeof(uint4)}; };
+    void* mla = d_mla_kv_slab ? static_cast<void*>(d_mla_kv_slab) : static_cast<void*>(d_mla_kv_slab_fp8);
+    copy_head_page_kernel<<<192, 256>>>(span(mla, physical_plan.local_mla_page_bytes),
+        span(d_dsa_kv_slab, physical_plan.local_dsa_page_bytes), span(d_kv_page_bounds, physical_plan.local_bounds_page_bytes),
+        src, dst);
+    return cudaGetLastError() == cudaSuccess;
+}
+#endif
 
 SchedStatus kimi::sched::launch_accepted_kv(SchedEngine* eng, const SchedStagedKv& kv,
                                           const AcceptedKvRows& rows, uint32_t count, cudaStream_t stream) {
@@ -1553,7 +1792,8 @@ SchedStatus sched_v7_launch_batched_kda_tree_log(
     if (total_rows <= KIMI_MAX_DECODE_M) {
         const uint32_t ck_slots = batch_tree_ckpt_slots(num_seqs);
         dim3 g1(kimi::kda_detail::DFS_VSLICES, SCHED_KDA_HEADS_TP6, num_seqs);
-        batch_tree_forward<<<g1, 128, kimi::kda_detail::dfs_smem_bytes(ck_slots), stream>>>(
+        constexpr uint32_t kBatchDfsThreads = KIMI_KDA_DECODE_OPT ? 256u : 128u;
+        batch_tree_forward<<<g1, kBatchDfsThreads, kimi::kda_detail::dfs_smem_bytes(ck_slots), stream>>>(
             eng->arena.d_seq_kda_roots, ids, parents, d_seq_starts, d_seq_counts,
             eng->cfg.num_kda_layers, layer,
             q_raw, k_raw, v_raw, fb_raw, b_raw,
@@ -1749,3 +1989,10 @@ SchedStatus sched_v7_launch_batched_kda_step_quant_linear(
 }
 
 }  // extern "C"
+
+#if KIMI_KDA_LINEAR_FAST_CHECK
+namespace kimi {
+// Check build: this translation unit's linear-schedule counters (kimi_kda_tree_dfs.cuh).
+bool kda_linear_check_read_batched(unsigned long long* out) { return kda_detail::dfs_linear_check_read(out); }
+}  // namespace kimi
+#endif

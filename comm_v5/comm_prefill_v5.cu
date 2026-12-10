@@ -3,6 +3,7 @@
 // with atomic per-slot phase claims and independent 64-bit seqs.
 #include "../sched_v7/sched_page.h"
 #include "kimi_comm_v5.h"
+#include "router_rows.h"
 #include "comm_prefill_v5.cuh"
 #include "comm_ptx_v5.cuh"
 #include "../include/kimi_postwht_pack.cuh"
@@ -4393,3 +4394,113 @@ int kimi_comm_v5_router_owner_merge(
 }
 
 }  // extern "C"
+
+#if KIMI_PREFILL_SKIP_PLACEHOLDER_ROWS
+namespace kimi_comm_v5 {
+
+__device__ __forceinline__ uint32_t compact_down_stride(uint32_t cols) {
+    return (cols * 2u + 7u) & ~7u;
+}
+
+__global__ __launch_bounds__(256, 2)
+void compact_router_send_kernel(CommV5DevMem mem, CommV5DownRouterDesc desc,
+                                const __nv_bfloat16* down, const CommV5RouterCand* cands,
+                                uint32_t rows, uint32_t slot, RouterRowLayout layout) {
+    constexpr uint32_t k = COMM_V5_ROUTER_TOP_K;
+    const uint32_t cols = desc.down_cols[mem.rank];
+    const uint32_t stride = compact_down_stride(cols);
+    const auto& ranges = layout.region[mem.rank];
+    const uint32_t owned = ranges[0].count + ranges[1].count;
+    const uint64_t bytes = uint64_t(rows) * stride + uint64_t(owned) * k * sizeof(*cands);
+    if (bytes > mem.prefill_peer_bytes) {
+        if (!blockIdx.x && !threadIdx.x) set_gpu_err(mem, COMM_V5_ERR_GPU_OVERFLOW);
+        return;
+    }
+    uint64_t gen = 0;
+    if (!prefill_claim_and_gate_send(mem, slot, gen)) return;
+    auto* buf = mem.prefill_send + (uint64_t(slot) * COMM_V5_MAX_RANKS + mem.rank) * mem.prefill_peer_bytes;
+    auto* packed = reinterpret_cast<CommV5RouterCand*>(buf + uint64_t(rows) * stride);
+    const uint32_t tid = threadIdx.x;
+    for (uint32_t row = blockIdx.x; row < rows; row += gridDim.x) {
+        if (cols) copy_bytes_cta(buf + uint64_t(row) * stride,
+                                 reinterpret_cast<const uint8_t*>(down + uint64_t(row) * cols), cols * 2u, tid);
+        int p = router_packed_row(ranges, row);
+        if (p >= 0 && tid < k) packed[p * k + tid] = cands[row * k + tid];
+    }
+    __syncthreads();
+    const uint32_t gslot = COMM_V5_DECODE_GSLOTS + slot * 2u + 1u;
+    const uint64_t tag = layout.tag ^ make_prefill_layout_tag(COMM_V5_OP_ALLGATHER_BULK, rows, desc.total_down_cols, k);
+    prefill_publish_work_last_cta(mem, slot, gslot, gslot, COMM_V5_OP_ALLGATHER_BULK,
+                                  rows, desc.total_down_cols, k, uint32_t(bytes), desc.total_down_cols, k, tag,
+                                  PF_PHASE_GATHER_SENT, gen, false, 0u, 0ull);
+}
+
+__global__ __launch_bounds__(256, 2)
+void compact_router_wait_kernel(CommV5DevMem mem, CommV5DownRouterDesc desc, __nv_bfloat16* down,
+                                float* gates, uint32_t* ids, uint32_t rows, uint32_t slot, RouterRowLayout layout) {
+    constexpr uint32_t k = COMM_V5_ROUTER_TOP_K;
+    if (!claim_prefill_phase(mem, slot, PF_PHASE_GATHER_SENT, PF_PHASE_GA_CLAIM, rows, desc.total_down_cols, k)) return;
+    const uint32_t gslot = COMM_V5_DECODE_GSLOTS + slot * 2u + 1u;
+    const uint64_t tag = layout.tag ^ make_prefill_layout_tag(COMM_V5_OP_ALLGATHER_BULK, rows, desc.total_down_cols, k);
+    if (!multi_cta_wait_peers(mem, gslot, mem.ctl->prefill_pending_seq[slot], tag, mem.active_rails, nullptr, 0u)) return;
+
+    __shared__ CommV5RouterCand candidates[COMM_V5_MAX_RANKS * k];
+    __shared__ SortCandV5 top[48];
+    const uint32_t tid = threadIdx.x;
+    const float scale = desc.route_scale != 0.0f ? desc.route_scale : 1.0f;
+    const uint32_t r = tid / 32u, lane = tid % 32u;
+    for (uint32_t row = blockIdx.x; row < rows; row += gridDim.x) {
+        // One warp per sender copies its down columns and restores its rank-major candidate slots.
+        if (r < mem.ranks) {
+            const uint8_t* buf = r == mem.rank
+                ? mem.prefill_send + (uint64_t(slot) * COMM_V5_MAX_RANKS + r) * mem.prefill_peer_bytes
+                : mem.prefill_recv + (uint64_t(slot * 2u + 1u) * COMM_V5_MAX_RANKS + r) * mem.prefill_peer_bytes;
+            const uint32_t cols = desc.down_cols[r];
+            const uint32_t stride = compact_down_stride(cols);
+            auto* dst = down + uint64_t(row) * desc.total_down_cols + desc.down_offs[r];
+            const auto* src = reinterpret_cast<const __nv_bfloat16*>(buf + uint64_t(row) * stride);
+            if (((reinterpret_cast<uintptr_t>(dst) | reinterpret_cast<uintptr_t>(src)) & 15u) == 0u &&
+                (cols % 8u) == 0u) {
+                for (uint32_t i = lane; i < cols / 8u; i += 32u)
+                    reinterpret_cast<uint4*>(dst)[i] = reinterpret_cast<const uint4*>(src)[i];
+            } else {
+                for (uint32_t i = lane; i < cols; i += 32u) dst[i] = src[i];
+            }
+            if (lane < k) {
+                int p = router_packed_row(layout.region[r], row);
+                const auto* packed = reinterpret_cast<const CommV5RouterCand*>(buf + uint64_t(rows) * stride);
+                candidates[r * k + lane] = p < 0 ? CommV5RouterCand{-INFINITY, 0.0f, 0xffffffffu} : packed[p * k + lane];
+            }
+        }
+        __syncthreads();
+        block_bitonic_merge_topk(candidates, top, mem.ranks * k, k, scale, row, nullptr, nullptr, gates, ids, tid);
+        __syncthreads();
+    }
+    prefill_finish_phase_idle(mem, slot, gslot, tid);
+}
+
+void compact_router_send(const CommV5DevMem& mem, const CommV5DownRouterDesc& desc,
+                         const __nv_bfloat16* down, const CommV5RouterCand* cands,
+                         uint32_t rows, uint32_t slot, RouterRowLayout layout, cudaStream_t stream) {
+    if (!compact_router_width_supported(desc)) {
+        host_record_err(&mem, COMM_V5_ERR_INVALID_ARG);
+        return;
+    }
+    cudaError_t pre = cudaPeekAtLastError();
+    compact_router_send_kernel<<<prefill_grid(&mem, rows), 256, 0, stream>>>(mem, desc, down, cands, rows, slot, layout);
+    prefill_check_cuda_err(&mem, pre);
+}
+
+void compact_router_wait(const CommV5DevMem& mem, const CommV5DownRouterDesc& desc,
+                         __nv_bfloat16* down, float* gates, uint32_t* ids,
+                         uint32_t rows, uint32_t slot, RouterRowLayout layout, cudaStream_t stream) {
+    if (!compact_router_width_supported(desc)) {
+        host_record_err(&mem, COMM_V5_ERR_INVALID_ARG);
+        return;
+    }
+    cudaError_t pre = cudaPeekAtLastError();
+    compact_router_wait_kernel<<<prefill_grid(&mem, rows), 256, 0, stream>>>(mem, desc, down, gates, ids, rows, slot, layout);
+    prefill_check_cuda_err(&mem, pre);
+}
+}  // namespace kimi_comm_v5
+#endif

@@ -2,6 +2,9 @@
 // Zero OS page-cache bloat, folds layer signs.in/signs.out into native F16 scales,
 // transposes down item128 [kb][ob] -> [ob][kb] into contiguous [E, gate|up|down|f16_scales]!
 #include "../include/kimi_loader.h"
+#if KIMI_DSPARK_FC_W6A8
+#include "../dspark_tree/dspark_kernels.cuh"
+#endif
 #include "../kernels_v5/kda_mla_v5.cuh"
 
 #include <cuda.h>
@@ -114,7 +117,13 @@ bool LoadedDSpark::compact_head(uint32_t row0, uint32_t rows) {
     }
     const void* src[8] = {w_fc + uint64_t(row0) * kFcIn, s_fc + uint64_t(row0) * (kFcIn / 32u), hidden_norm,
                           final_norm, conf_w, conf_b, markov_w1, markov_w2};
-    const uint64_t len[8] = {uint64_t(rows) * kFcIn, uint64_t(rows) * (kFcIn / 32u), kHidden * 2u, kHidden * 2u,
+#if KIMI_DSPARK_FC_W6A8
+    if ((row0 & 7u) != 0u || (rows & 7u) != 0u) return false;  // whole 8-row W6 tile groups
+    constexpr uint64_t kFcRowBytes = kFcIn / 4u * 3u;
+#else
+    constexpr uint64_t kFcRowBytes = kFcIn;
+#endif
+    const uint64_t len[8] = {uint64_t(rows) * kFcRowBytes, uint64_t(rows) * (kFcIn / 32u), kHidden * 2u, kHidden * 2u,
                              conf_w ? 7680u * 2u : 0u, conf_b ? 2u : 0u, kMarkovBytes, kMarkovBytes};
     uint64_t off[8], total = 0ull;
     for (int i = 0; i < 8; i++) {
@@ -128,9 +137,25 @@ bool LoadedDSpark::compact_head(uint32_t row0, uint32_t rows) {
     }
     auto* base = static_cast<uint8_t*>(arena);
     bool ok = true;
+#if KIMI_DSPARK_FC_W6A8
+    // w_fc / s_fc: MXFP8 rows -> W6 tiles + scales in the arena; the other tensors are copied below.
+    uint32_t* d_bad = nullptr;
+    ok = cudaMalloc(reinterpret_cast<void**>(&d_bad), sizeof(uint32_t)) == cudaSuccess &&
+         cudaMemset(d_bad, 0, sizeof(uint32_t)) == cudaSuccess &&
+         kimi::dspark::launch_dspark_quant_w6(static_cast<const uint8_t*>(src[0]), static_cast<const uint8_t*>(src[1]),
+                                              base + off[0], base + off[1], rows, uint32_t(kFcIn), d_bad, nullptr);
+    uint32_t bad = 1u;
+    ok = ok && cudaDeviceSynchronize() == cudaSuccess &&
+         cudaMemcpy(&bad, d_bad, sizeof(bad), cudaMemcpyDeviceToHost) == cudaSuccess && bad == 0u;
+    if (d_bad) cudaFree(d_bad);
+    for (int i = 2; i < 8 && ok; i++) {
+        if (len[i]) ok = cudaMemcpy(base + off[i], src[i], len[i], cudaMemcpyDefault) == cudaSuccess;
+    }
+#else
     for (int i = 0; i < 8 && ok; i++) {
         if (len[i]) ok = cudaMemcpy(base + off[i], src[i], len[i], cudaMemcpyDefault) == cudaSuccess;
     }
+#endif
     // Device-to-device cudaMemcpy may return before the copy finished: drain it before the sources are released.
     ok = (cudaDeviceSynchronize() == cudaSuccess) && ok;
     if (!ok) {
@@ -149,6 +174,9 @@ bool LoadedDSpark::compact_head(uint32_t row0, uint32_t rows) {
     markov_w2   = bf(7);
     fc_row0 = row0;
     fc_rows = rows;
+#if KIMI_DSPARK_FC_W6A8
+    fc_w6 = true;
+#endif
     head_dev = arena;
     head_dev_bytes = total;
     return true;
@@ -162,6 +190,9 @@ void LoadedDSpark::free() {
     head_dev_bytes = 0ull;
     fc_row0 = 0u;
     fc_rows = 7168u;
+#if KIMI_DSPARK_FC_W6A8
+    fc_w6 = false;
+#endif
     loaded = false;
 }
 

@@ -1,7 +1,11 @@
 // kimi_comm_v5_ext.cu — 0-Spill Kimi Collectives on comm_v5's Exact Parity/Epoch/Slot Protocol
 #include "../sched_v7/sched_page.h"
 #include <cstdlib>
+#include "longctx_collectives.cuh"
 #include "../include/kimi_comm_v5_ext.h"
+#if KIMI_DSPARK_SHORTLIST_MERGE
+#include "dspark_shortlist.cuh"
+#endif
 #include "../include/kimi_kernels.cuh"
 #include "../include/kimi_ptx.cuh"
 #include "../comm_v5/comm_ptx_v5.cuh"
@@ -694,6 +698,9 @@ void kimi_comm_v5_shortlist_merge_kernel(
     float* __restrict__ short_vals,
     float* __restrict__ short_lse,
     uint32_t M_blk,
+#if KIMI_DSPARK_SHORTLIST_MERGE_CHECK
+    shortlist::CheckCounters* check,
+#endif
     uint32_t slot)
 {
     if (M_blk == 0u) return;
@@ -702,8 +709,10 @@ void kimi_comm_v5_shortlist_merge_kernel(
         if (blockIdx.x == 0u && tid == 0u) set_gpu_err(mem, COMM_V5_ERR_GPU_OVERFLOW);
         return;
     }
+#if !KIMI_DSPARK_SHORTLIST_MERGE
     uint32_t warp  = tid >> 5u;
     uint32_t lane  = tid & 31u;
+#endif
     uint32_t bytes = M_blk * EXT_SHORT_ROW_BYTES;
     uint64_t tag   = ext_layout_tag(3u, bytes);
     uint64_t wait_seq = 0ull;
@@ -781,6 +790,25 @@ void kimi_comm_v5_shortlist_merge_kernel(
         return;
     }
 
+#if KIMI_DSPARK_SHORTLIST_MERGE
+    for (uint32_t r = blockIdx.x; r < M_blk; r += gridDim.x) {
+        const shortlist::RankRows rows{mem, slot, wait_seq, r};
+        if (tid == 0u) short_lse[r] = shortlist::global_lse<COMM_V5_MAX_RANKS>(rows, mem.ranks);
+        const auto winner = shortlist::merge_sorted(rows, mem.ranks);
+#if KIMI_DSPARK_SHORTLIST_MERGE_CHECK
+        const auto ref = shortlist::winner_search<COMM_V5_MAX_RANKS>(rows, mem.ranks);
+        const int bad = __syncthreads_count(winner.id != ref.id ||
+                                            __float_as_uint(winner.score) != __float_as_uint(ref.score));
+        if (tid == 0) {
+            atomicAdd(&check->rows, 1ull);
+            atomicAdd(&check->mismatches, static_cast<unsigned long long>(bad));
+        }
+#endif
+        short_ids[uint64_t(r) * EXT_SHORT_K + tid]  = winner.id;
+        short_vals[uint64_t(r) * EXT_SHORT_K + tid] = winner.score;
+        __syncthreads();
+    }
+#else
     const uint8_t* send_dst = decode_send_ptr(mem, slot, wait_seq);
     const uint32_t parity   = static_cast<uint32_t>(wait_seq & 1ull);
     __shared__ float    sm_wv[8];
@@ -866,6 +894,7 @@ void kimi_comm_v5_shortlist_merge_kernel(
         short_vals[uint64_t(r) * EXT_SHORT_K + tid] = sm_out_vals[tid];
         __syncthreads();
     }
+#endif
     ext_end_slot_multi(mem, slot, wait_seq, tid);
 }
 
@@ -1012,6 +1041,9 @@ void kimi_comm_v5_mla_partial_ag_kernel(
 // 6. 6-Way Sharded DSA Top-2048 AllGather Kernel (0 spills, <= 384 KiB for M=16!)
 //    Layout per row in decode_send/recv: [keep_k float scores | keep_k u32 pos | keep_k u32 slots | u32 cnt | 12B pad]
 // ============================================================================
+#if KIMI_LONGCTX_CTRL_SLIM
+template<bool Compact = false>
+#endif
 __global__ __launch_bounds__(256, 2)
 void kimi_comm_v5_dsa_topk_ag_kernel(
     CommV5DevMem mem,
@@ -1026,18 +1058,28 @@ void kimi_comm_v5_dsa_topk_ag_kernel(
     uint32_t* __restrict__ out_rank_pos,
     uint32_t* __restrict__ out_rank_slots,
     uint32_t* __restrict__ out_rank_counts,
-    uint32_t slot)
+    uint32_t slot
+#if KIMI_LONGCTX_CTRL_SLIM
+    , const CtxV6BatchDsaSeqDesc* desc = nullptr
+#endif
+    )
 {
     if (M == 0u || keep_k == 0u) return;
     const uint32_t tid        = threadIdx.x;
     const uint32_t eff_send_k = (send_k == 0u || send_k > keep_k) ? keep_k : send_k;
-    const uint32_t row_bytes  = (eff_send_k * 12u + 16u) & ~15u;
+#if KIMI_LONGCTX_CTRL_SLIM
+    static_assert(CTX_V6_STAGED_BIT == 0x80000000u && CTX_V6_INVALID_SLOT == 0xffffffffu);
+    constexpr uint32_t key_bytes = Compact ? 8u : 12u;
+#else
+    constexpr uint32_t key_bytes = 12u;
+#endif
+    const uint32_t row_bytes  = (eff_send_k * key_bytes + 16u) & ~15u;
     const uint32_t bytes      = M * row_bytes;
     if (bytes > COMM_V5_DECODE_SLOT_BYTES) {
         if (blockIdx.x == 0u && tid == 0u) set_gpu_err(mem, COMM_V5_ERR_GPU_OVERFLOW);
         return;
     }
-    const uint64_t tag = ext_layout_tag(6u, bytes);
+    const uint64_t tag = ext_layout_tag(key_bytes == 8u ? 18u : 6u, bytes);
     uint64_t wait_seq  = 0ull;
     __shared__ uint64_t sm_idx;
     __shared__ uint64_t sm_seq;
@@ -1063,17 +1105,22 @@ void kimi_comm_v5_dsa_topk_ag_kernel(
         uint8_t* rp = send_dst + uint64_t(r) * row_bytes;
         float*    ds = reinterpret_cast<float*>(rp);
         uint32_t* dp = reinterpret_cast<uint32_t*>(rp + uint64_t(eff_send_k) * 4u);
-        uint32_t* dl = reinterpret_cast<uint32_t*>(rp + uint64_t(eff_send_k) * 8u);
+        uint32_t* dl = reinterpret_cast<uint32_t*>(rp + uint64_t(eff_send_k) * (key_bytes - 4u));
         uint32_t  cnt = local_counts[r];
         if (cnt > eff_send_k) cnt = eff_send_k;
         const uint64_t off = uint64_t(r) * keep_k;
         for (uint32_t i = tid; i < eff_send_k; i += 256u) {
             ds[i] = (i < cnt) ? local_scores[off + i] : -1e38f;
-            dp[i] = (i < cnt) ? local_pos[off + i]    : 0xFFFFFFFFu;
+#if KIMI_LONGCTX_CTRL_SLIM
+            if constexpr (!Compact)
+#endif
+            {
+                dp[i] = (i < cnt) ? local_pos[off + i] : 0xFFFFFFFFu;
+            }
             dl[i] = (i < cnt) ? local_slots[off + i]  : 0xFFFFFFFFu;
         }
         if (tid == 0u) {
-            *reinterpret_cast<uint32_t*>(rp + uint64_t(eff_send_k) * 12u) = cnt;
+            *reinterpret_cast<uint32_t*>(rp + uint64_t(eff_send_k) * key_bytes) = cnt;
         }
     }
 
@@ -1144,12 +1191,20 @@ void kimi_comm_v5_dsa_topk_ag_kernel(
             const uint8_t* rp      = base_rk + uint64_t(r) * row_bytes;
             const float*    ss = reinterpret_cast<const float*>(rp);
             const uint32_t* sp = reinterpret_cast<const uint32_t*>(rp + uint64_t(eff_send_k) * 4u);
-            const uint32_t* sl = reinterpret_cast<const uint32_t*>(rp + uint64_t(eff_send_k) * 8u);
-            const uint32_t  cnt = *reinterpret_cast<const uint32_t*>(rp + uint64_t(eff_send_k) * 12u);
+            const uint32_t* sl = reinterpret_cast<const uint32_t*>(rp + uint64_t(eff_send_k) * (key_bytes - 4u));
+            const uint32_t  cnt = *reinterpret_cast<const uint32_t*>(rp + uint64_t(eff_send_k) * key_bytes);
             const uint64_t dst_off = (uint64_t(r) * mem.ranks + rk) * keep_k;
             for (uint32_t i = tid; i < eff_send_k; i += 256u) {
                 out_rank_scores[dst_off + i] = ss[i];
-                out_rank_pos[dst_off + i]    = sp[i];
+#if KIMI_LONGCTX_CTRL_SLIM
+                if constexpr (Compact) {
+                    out_rank_pos[dst_off + i] = longctx::position(
+                        sl[i], desc->committed_kv_len, desc->d_node_depths, desc->staged_count);
+                } else
+#endif
+                {
+                    out_rank_pos[dst_off + i] = sp[i];
+                }
                 out_rank_slots[dst_off + i]  = sl[i];
             }
             if (tid == 0u) {
@@ -1473,6 +1528,22 @@ void launch_comm_v5_dsa_topk_allgather_capped(
         M, keep_k, eff_send_k, d_out_rank_scores, d_out_rank_pos, d_out_rank_slots, d_out_rank_counts, slot);
 }
 
+#if KIMI_LONGCTX_CTRL_SLIM
+void longctx::gather_dsa(const CommV5DevMem& mem, const float* scores, const uint32_t* pos, const uint32_t* slots,
+                         const uint32_t* counts, uint32_t rows, uint32_t keep, uint32_t send, DsaOutput out,
+                         const CtxV6BatchDsaSeqDesc* desc, cudaStream_t st) {
+    if (!desc) {
+        launch_comm_v5_dsa_topk_allgather_capped(mem, scores, pos, slots, counts, rows, keep, send,
+            out.scores, out.pos, out.slots, out.counts, COMM_V5_SLOT_AUX, st);
+        return;
+    }
+    const uint32_t cap = (mem.max_wait_ctas && mem.max_wait_ctas < 8u) ? mem.max_wait_ctas : 8u;
+    kimi_comm_v5_dsa_topk_ag_kernel<true><<<(rows < cap ? rows : cap), 256, 0, st>>>(
+        mem, scores, nullptr, slots, counts, rows, keep, send, out.scores, out.pos, out.slots, out.counts,
+        COMM_V5_SLOT_AUX, desc);
+}
+#endif
+
 void launch_comm_v5_dsa_topk_allgather(
     const CommV5DevMem& mem,
     const float* d_local_scores,
@@ -1544,14 +1615,22 @@ void launch_comm_v5_argmax_f64_allgather(
 
 void launch_comm_v5_shortlist_merge(
     const CommV5DevMem& mem, uint32_t* d_short_ids, float* d_short_vals,
-    float* d_short_lse, uint32_t M_blk, uint32_t slot, cudaStream_t stream)
+    float* d_short_lse, uint32_t M_blk, uint32_t slot,
+#if KIMI_DSPARK_SHORTLIST_MERGE_CHECK
+    shortlist::CheckCounters* check,
+#endif
+    cudaStream_t stream)
 {
     if (M_blk == 0u || slot >= COMM_V5_DECODE_SLOTS) return;
     uint32_t grid = M_blk;
     if (mem.max_wait_ctas > 0u && grid > mem.max_wait_ctas) grid = mem.max_wait_ctas;
     if (grid < 1u) grid = 1u;
     kimi_comm_v5_shortlist_merge_kernel<<<grid, 256, 0, stream>>>(
-        mem, d_short_ids, d_short_vals, d_short_lse, M_blk, slot);
+        mem, d_short_ids, d_short_vals, d_short_lse, M_blk,
+#if KIMI_DSPARK_SHORTLIST_MERGE_CHECK
+        check,
+#endif
+        slot);
 }
 
 void launch_comm_v5_logprobs_allgather(

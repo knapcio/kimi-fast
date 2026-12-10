@@ -24,6 +24,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <type_traits>
+#include "mla_local_mirror.h"  // KIMI_MLA_LOCAL_MIRROR (default 1) is read below
 
 // Compile-time switch, on by default. make EXTRA_CXXFLAGS=-DKIMI_REMOTE_KV_CACHE=0 builds the C=1 sharded pass without
 // the cache (every step gathers the whole union). Builds with and without it refuse to start together
@@ -649,9 +650,11 @@ struct Ticket {
 
     void next_epoch() { epoch = (epoch == 0xFFFFFFFFu) ? 1u : epoch + 1u; }
 
+    bool continues(uint32_t s, uint64_t gen) const { return valid && sid == s && work_gen == gen; }
+
     // Start of a C=1 decode step, before the step touches anything.
     void begin_step(uint32_t s, uint64_t gen) {
-        if (!(valid && sid == s && work_gen == gen)) {
+        if (!continues(s, gen)) {
             next_epoch();
             sid = s;
         }
@@ -671,6 +674,11 @@ struct Ticket {
         }
         return epoch;
     }
+
+#if KIMI_MLA_LOCAL_MIRROR
+    // A peer may already be filling while this rank is still preparing its pass.
+    void arm_stop() { launched = true; }
+#endif
 
     void pass_launched() {
         pass_ran = open;
@@ -696,12 +704,31 @@ struct Ticket {
     }
 };
 
+// A partial-only build needs the post-launch failure fence without a cache epoch.
+struct LaunchFence {
+    bool launched = false;
+    void begin_step(uint32_t, uint64_t) { launched = false; }
+    bool end_step(bool ok, uint64_t) {
+        const bool stop = launched && !ok;
+        launched = false;
+        return stop;
+    }
+};
+
+#if KIMI_MLA_LOCAL_MIRROR
+// The local MLA mirror (mla_local_mirror.h) keys its contents on the ticket's sequence and work generation.
+using C1PassState = Ticket;
+#else
+using C1PassState = std::conditional_t<kEnabled, Ticket, LaunchFence>;
+#endif
+
 // Ends the ticket's step on every path out of a C=1 decode step (a failure or an exception leaves it invalid) and
 // calls `stop(ctx)` when the step failed after its sharded pass was launched.
+template<typename State>
 class TicketStep {
 public:
     using StopFn = void (*)(void*);
-    TicketStep(Ticket& t, uint32_t sid, const uint64_t* gen, StopFn stop, void* ctx)
+    TicketStep(State& t, uint32_t sid, const uint64_t* gen, StopFn stop, void* ctx)
         : t_(t), gen_(gen), stop_(stop), ctx_(ctx) {
         t_.begin_step(sid, *gen_);
     }
@@ -717,7 +744,7 @@ private:
         done_ = true;
         if (t_.end_step(ok, *gen_) && stop_ != nullptr) stop_(ctx_);
     }
-    Ticket&         t_;
+    State&          t_;
     const uint64_t* gen_;
     StopFn          stop_;
     void*           ctx_;

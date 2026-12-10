@@ -10,6 +10,16 @@
 #include <stddef.h>
 #include <stdint.h>
 #include "../include/kimi_fast.h"
+#include "dspark_step_variants.h"
+#include "../include/kimi_dspark_tip.h"
+
+// Reserve a one-pass C=1 verify row for the main depth-2 token's runner-up.
+#ifndef KIMI_TREE_D2_SIBLING
+#define KIMI_TREE_D2_SIBLING 0
+#endif
+#if KIMI_TREE_D2_SIBLING != 0 && KIMI_TREE_D2_SIBLING != 1
+#error "KIMI_TREE_D2_SIBLING must be 0 or 1"
+#endif
 
 #ifdef __cplusplus
 extern "C" {
@@ -85,6 +95,79 @@ extern "C" {
 #define DSPARK_WARM_MARGIN_B4        -2.23f
 #endif
 #define DSPARK_WARM_HEAD_SLOPE       1.0f    // warm-start shared slope for logit(p) alone
+
+// C=1 greedy drafting can continue a high-confidence top-1 chain into a second block.
+#ifndef KIMI_TREE_DEEP_CHAIN
+#define KIMI_TREE_DEEP_CHAIN 0
+#endif
+#if KIMI_TREE_DEEP_CHAIN
+#ifndef KIMI_TREE_DEEP_CHAIN_MAX_ROWS
+#define KIMI_TREE_DEEP_CHAIN_MAX_ROWS 16
+#endif
+#ifndef KIMI_TREE_DEEP_CHAIN_MAX_DEPTH
+#define KIMI_TREE_DEEP_CHAIN_MAX_DEPTH 12
+#endif
+#ifndef KIMI_TREE_DEEP_CHAIN_CONT_Q
+#define KIMI_TREE_DEEP_CHAIN_CONT_Q 0.80f
+#endif
+// IRLS indexes the *parent*: surviving three edges buys a prediction for edge four.
+// b = logit(mean(short,long conditional acceptance)) - slope * median observed feature.
+// Parent depths 3,4,5 use (.794+.646)/2, (.745+.782)/2, (.942+.789)/2.
+// At 6+ extrapolate the last measured rate, with the observed depth-six feature median.
+#ifndef KIMI_TREE_DEEP_CHAIN_B3
+#define KIMI_TREE_DEEP_CHAIN_B3 (0.944462f - DSPARK_WARM_MARGIN_SLOPE * 2.65199f)
+#endif
+#ifndef KIMI_TREE_DEEP_CHAIN_B4
+#define KIMI_TREE_DEEP_CHAIN_B4 (1.171965f - DSPARK_WARM_MARGIN_SLOPE * 2.78669f)
+#endif
+#ifndef KIMI_TREE_DEEP_CHAIN_B5
+#define KIMI_TREE_DEEP_CHAIN_B5 (1.861743f - DSPARK_WARM_MARGIN_SLOPE * 3.79376f)
+#endif
+#ifndef KIMI_TREE_DEEP_CHAIN_B6
+#define KIMI_TREE_DEEP_CHAIN_B6 (1.861743f - DSPARK_WARM_MARGIN_SLOPE * 6.140395f)
+#endif
+#ifdef __cplusplus
+static_assert(KIMI_TREE_DEEP_CHAIN_MAX_ROWS >= 1 && KIMI_TREE_DEEP_CHAIN_MAX_ROWS <= KIMI_MAX_DECODE_M,
+              "deep verification must fit the short decode buffers");
+static_assert(KIMI_TREE_DEEP_CHAIN_MAX_DEPTH >= 1 && KIMI_TREE_DEEP_CHAIN_MAX_DEPTH <= 2 * DSPARK_BLOCK_SIZE,
+              "one initial block and at most one continuation");
+static_assert(KIMI_TREE_DEEP_CHAIN_CONT_Q >= 0 && KIMI_TREE_DEEP_CHAIN_CONT_Q <= 1, "invalid survival probability");
+#endif
+#endif
+
+// Lossless-mode short-prompt warm prior (compile time, `-DKIMI_IRLS_SHORT_PRIOR=0|1`, default 1). 1: a per-sequence estimator whose
+// prompt has at most DSPARK_WARM_SHORT_PROMPT_TOKENS tokens (the full prompt, including a prefix-cache hit) starts
+// from the prior below; longer prompts and the DSpark context's own estimator keep the prior above. The prior is
+// chosen once, when the sequence is created. Short prompts accept deeper drafts than long contexts at the same
+// feature, so the long-context prior underestimates them. Changes draft trees and verify widths: every rank must
+// build the same values (StartupDigest dspark_irls_variant and the short-prior record).
+#ifndef KIMI_IRLS_SHORT_PRIOR
+#define KIMI_IRLS_SHORT_PRIOR 1
+#endif
+// Build-time overridable for calibration A/Bs like the intercepts (all ranks must use the same value).
+#ifndef DSPARK_WARM_SHORT_PROMPT_TOKENS
+#define DSPARK_WARM_SHORT_PROMPT_TOKENS 16384u
+#endif
+#ifndef DSPARK_WARM_MARGIN_SHORT_SLOPE
+#define DSPARK_WARM_MARGIN_SHORT_SLOPE  0.769f
+#endif
+#ifndef DSPARK_WARM_MARGIN_SHORT_B0
+#define DSPARK_WARM_MARGIN_SHORT_B0     -1.503f
+#define DSPARK_WARM_MARGIN_SHORT_B1     -1.582f
+#define DSPARK_WARM_MARGIN_SHORT_B2     -1.533f
+#define DSPARK_WARM_MARGIN_SHORT_B3     -1.730f
+#define DSPARK_WARM_MARGIN_SHORT_B4     -1.854f
+#endif
+// Lossless-mode early first refit (compile time, `-DKIMI_IRLS_FIRST_REFIT=<steps>`, default 24, 0 = none): an estimator refits for the
+// first time after this many of its own observed steps, then every refit interval after that refit. A step counts
+// only if it produced an observation, and the early refit also waits for DSPARK_IRLS_FIRST_REFIT_MIN_OBS
+// observations (one per fitted parameter), so it never solves from fewer. Valid values: 0, or
+// DSPARK_IRLS_FIRST_REFIT_MIN_OBS .. DSPARK_IRLS_REFIT_INTERVAL - 1. Changes draft trees and verify widths
+// (StartupDigest dspark_irls_variant).
+#ifndef KIMI_IRLS_FIRST_REFIT
+#define KIMI_IRLS_FIRST_REFIT 24
+#endif
+#define DSPARK_IRLS_FIRST_REFIT_MIN_OBS (DSPARK_IRLS_NUM_BINS + 1u)  // 1 shared slope + 5 intercepts
 
 // ============================================================================
 // Lossless Verification Modes (all mathematically KL = 0.0)
@@ -191,6 +274,11 @@ typedef struct DSparkWeightsRef {
     // KIMI_FAST_ERR_INVALID_ARG otherwise); a projection that cannot run sharded then fails instead of reading the
     // missing rows. Bit-identical to the full tensor (the sharded path reads only these rows). 0 = all 7168 rows.
     uint32_t               fc_rows_sliced;
+#if KIMI_DSPARK_FC_W6A8
+    // 1 = w_fc / s_fc are draft-only W6 tiles [rows/8][local_fc_in/64][384 B] + UE8M0 [rows][local_fc_in/32]
+    // (launch_dspark_quant_w6 of the MXFP8 rows); requires fc_rows_sliced. 0 = L1 MXFP8.
+    uint32_t               fc_w6;
+#endif
 } DSparkWeightsRef;
 
 typedef struct DSparkAcceptanceEstimator DSparkAcceptanceEstimator;
@@ -248,6 +336,7 @@ struct DSparkAcceptanceEstimator {
     uint32_t warm_started;                        // 1 if initialized with warm prior
     uint32_t with_margin;                         // 1 if feature includes 2 * log1p(margin)
     uint32_t total_observations;                  // Cumulative observed parent decisions
+    uint32_t first_refit;                         // Steps before an early first refit (0 = none; KIMI_IRLS_FIRST_REFIT)
 };
 
 typedef struct DSparkBatchSeqReq {
@@ -295,9 +384,38 @@ void dspark_tree_reset(DSparkTreeCtx* ctx);
 // Sets the earliest valid KV position (inclusive) in DSpark's sliding-window ring buffer.
 // Allows lossless speculative drafting after a prefix-cache hit without reading stale KV below min_pos.
 void dspark_tree_set_kv_min_pos(DSparkTreeCtx* ctx, uint32_t min_pos);
+#if KIMI_DSPARK_CTX_WITH_TIP
+// Reserve once at boot. Save the resident suffix ending at the exact radix node;
+// previous starts at the matched ancestor and advances on publication. Protect
+// incoming if another sequence is about to restore that node.
+KimiFastStatus dspark_tree_reserve_tips(DSparkTreeCtx* ctx);
+KimiFastStatus dspark_tree_save_tip(DSparkTreeCtx* ctx, uint64_t* previous, uint64_t node,
+                                    uint32_t end, uint64_t incoming, cudaStream_t stream);
+// After reset and set_kv_min_pos(end), a miss leaves the suffix-only floor in place.
+KimiFastStatus dspark_tree_restore_tip(DSparkTreeCtx* ctx, uint64_t node, uint32_t end, cudaStream_t stream);
+uint32_t dspark_tree_has_tip(const DSparkTreeCtx* ctx, uint64_t node, uint32_t end);
+void dspark_tree_rewind_tip_range(DSparkTreeCtx* ctx, uint32_t pos);
+#endif
 
 // Frees all GPU & pinned host resources owned by ctx (does NOT free attached weights).
 void dspark_tree_free(DSparkTreeCtx* ctx);
+
+// Step-variant bits of dspark_tree_set_step_variants.
+#define DSPARK_STEP_KV_ONE_CALL 1u
+#define DSPARK_STEP_GQA_TILED   2u
+#define DSPARK_STEP_EPILOGUE    4u
+#if KIMI_DSPARK_STEP_VARIANTS
+// Single-GPU A/B hooks of the compiled-in step variants (dspark_step_variants.h). A context starts with every
+// compiled-in variant on; clearing a bit runs the original path for that stage. Changing the mask drops the cached
+// draft graphs.
+void dspark_tree_set_step_variants(DSparkTreeCtx* ctx, uint32_t mask);
+// Copies the last C=1 step's first `rows` draft rows to host (synchronizes `stream`): BF16 local logits
+// [rows, local_vocab], shortlist ids / base logits [rows, 256], full-vocab LSE [rows], base confidence [rows]
+// (any pointer may be null).
+KimiFastStatus dspark_tree_read_step_outputs(DSparkTreeCtx* ctx, uint32_t rows, uint16_t* logits,
+                                             uint32_t* short_ids, float* short_vals, float* short_lse,
+                                             float* base_conf, cudaStream_t stream);
+#endif
 
 // Returns a default DSparkDraftConfig (B=12, W=4, D=7, beam_passes=1, greedy).
 DSparkDraftConfig dspark_tree_default_config(void);
@@ -378,6 +496,22 @@ void dspark_tree_fc_kslice_state(
     uint32_t tap_idx,
     cudaStream_t stream);
 
+#if KIMI_DSPARK_FC_W6A8
+// dspark_tree_fc_kslice_state on draft-only W6 w_fc rows (DSparkWeightsRef::fc_w6 layout, row stride 26880 B).
+void dspark_tree_fc_w6_kslice_state(
+    const uint8_t* xq,
+    const uint8_t* xs,
+    const uint8_t* w6_fc_slice,
+    const uint8_t* s_fc_slice,
+    float* acc_f32,
+    __nv_bfloat16* out_bf16,
+    const KimiStepState* d_state,
+    uint32_t max_m,
+    uint32_t N_rows,
+    uint32_t tap_idx,
+    cudaStream_t stream);
+#endif
+
 // Ingests pre-projected context states [num_taps, 7168] BF16 directly into DSpark's
 // 5-layer sliding-window KV cache (skipping taps5_quant, w_fc, and fc_allgather).
 KimiFastStatus dspark_tree_ingest_ctx_bf16(
@@ -420,14 +554,31 @@ typedef struct DSparkEstimatorBuildPrior {
     uint32_t refit_interval;
     float    warm_counts;
     float    warm_curvature;
+    uint32_t first_refit;                     // KIMI_IRLS_FIRST_REFIT (0 = none)
+    uint32_t short_prior;                     // KIMI_IRLS_SHORT_PRIOR (the short-prompt fields below apply only if 1)
+    uint32_t short_prompt_tokens;             // DSPARK_WARM_SHORT_PROMPT_TOKENS
+    float    short_margin_slope;
+    float    short_margin_intercepts[DSPARK_IRLS_NUM_BINS];
 } DSparkEstimatorBuildPrior;
 void dspark_acceptance_estimator_build_prior(DSparkEstimatorBuildPrior* out);
+
+// 1 if a sequence with a prompt of prompt_tokens tokens starts from the short-prompt prior when it is enabled.
+static inline uint32_t dspark_warm_prior_is_short(uint32_t prompt_tokens, uint32_t short_prior_enabled) {
+    return (short_prior_enabled != 0u && prompt_tokens <= DSPARK_WARM_SHORT_PROMPT_TOKENS) ? 1u : 0u;
+}
 
 // Initializes the 6-parameter acceptance estimator (warm_start=1 seeds calibrated prior + Fisher curvature).
 void dspark_acceptance_estimator_init(
     DSparkAcceptanceEstimator* est,
     uint32_t warm_start,
     uint32_t with_margin);
+
+// Initializes the warm-started margin estimator of a sequence whose prompt has prompt_tokens tokens: the short-prompt
+// prior when this library is built with KIMI_IRLS_SHORT_PRIOR=1 and dspark_warm_prior_is_short() holds, otherwise
+// exactly dspark_acceptance_estimator_init(est, 1, 1).
+void dspark_acceptance_estimator_init_for_prompt(
+    DSparkAcceptanceEstimator* est,
+    uint32_t prompt_tokens);
 
 // Predicts calibrated P(accept top1 | feature, depth) = sigmoid(slope * feature + intercepts[min(depth, 4)]).
 float dspark_acceptance_estimator_predict(
@@ -457,7 +608,9 @@ uint32_t dspark_acceptance_estimator_observe_tree(
     uint32_t bonus_token,
     uint32_t sam_node_mask);
 
-// Marks the end of one decode step and triggers refit when steps_since_refit >= refit_interval.
+// Marks the end of one decode step and triggers refit when steps_since_refit >= refit_interval, or, before the first
+// refit, when steps_since_refit >= first_refit (if 0 < first_refit < refit_interval) and the estimator holds at least
+// DSPARK_IRLS_FIRST_REFIT_MIN_OBS observations.
 uint32_t dspark_acceptance_estimator_step_end(DSparkAcceptanceEstimator* est);
 
 // One verified step of one estimator: observe_tree, then step_end if the step produced an observation.
@@ -595,6 +748,10 @@ namespace kimi {
 struct LoadedDSpark;
 }
 namespace kimi::dspark {
+// Turbo uses the long prior and the regular refit interval at every prompt length.
+void init_estimator(DSparkAcceptanceEstimator* est, uint32_t warm_start, uint32_t with_margin, bool turbo);
+void init_estimator_for_prompt(DSparkAcceptanceEstimator* est, uint32_t prompt_tokens, bool turbo);
+void enable_margin_irls(DSparkTreeCtx* ctx, uint32_t enable, uint32_t warm_start, bool turbo);
 void fill_weights_from_loaded(
     const kimi::LoadedDSpark& loaded,
     const __nv_bfloat16* embed_tokens,

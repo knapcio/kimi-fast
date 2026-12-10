@@ -5,6 +5,7 @@
 #include <cuda_runtime.h>
 #include <stdint.h>
 #include "kimi_dspark_tree.h"
+#include "../include/kimi_w6a8_reg80.cuh"
 
 namespace kimi::dspark {
 
@@ -34,6 +35,11 @@ void launch_dspark_taps5_quant(
     uint32_t tap_col_offset,
     uint32_t total_k,
     cudaStream_t stream);
+
+#if KIMI_W6A8_REG80
+void launch_dspark_w6_reference(const uint8_t* xq, const uint8_t* xs, const Mxfp8Seg* segs, uint32_t num_segs,
+                                uint32_t M, uint32_t K, cudaStream_t stream, const uint32_t* M_dev = nullptr);
+#endif
 
 // 2. Standalone BF16 -> MXFP8 act_quant for arbitrary [M, K] (K multiple of 32)
 void launch_dspark_act_quant(
@@ -189,6 +195,58 @@ void launch_dspark_gqa_causal_quant(
     const uint32_t* ctx_kv_len_dev = nullptr,
     const uint32_t* ctx_kv_min_dev = nullptr);
 
+#if KIMI_DSPARK_GQA_TILED
+// 8b. Tiled form of launch_dspark_gqa_causal_quant (dspark_step_kernels.cu, KIMI_DSPARK_GQA_TILED): =1 bit-identical,
+//     =2 window split into fixed key ranges. The split form needs `partials` (dspark_gqa_tiled_partial_floats) and
+//     zeroed `counters` (dspark_gqa_tiled_counter_count, left zeroed by every launch); =1 takes nullptr for both.
+size_t dspark_gqa_tiled_partial_floats(uint32_t max_rows, uint32_t q_heads);
+size_t dspark_gqa_tiled_counter_count(uint32_t max_rows, uint32_t q_heads);
+void launch_dspark_gqa_tiled_quant(
+    const __nv_bfloat16* q, const __nv_bfloat16* k_blk, const __nv_bfloat16* v_blk,
+    const __nv_bfloat16* k_ctx_cache, const __nv_bfloat16* v_ctx_cache,
+    const uint32_t* blk_positions,
+    uint32_t ctx_kv_len, uint32_t cache_cap,
+    uint32_t num_branches, uint32_t branch_len,
+    uint32_t q_heads, uint32_t kv_heads,
+    uint8_t* out_q, uint8_t* out_s, cudaStream_t stream, uint32_t ctx_kv_min,
+    const uint32_t* ctx_kv_len_dev, const uint32_t* ctx_kv_min_dev,
+    float* partials, uint32_t* counters);
+#endif
+
+#if KIMI_DSPARK_EPILOGUE_FUSED
+// 6c. x += delta (BF16), then RMSNorm(x) -> optional BF16 out_bf16 + MXFP8 out_q / out_s (KIMI_DSPARK_EPILOGUE_FUSED):
+//     bit-identical to launch_dspark_add_residual followed by launch_dspark_rmsnorm_quant. D even.
+void launch_dspark_add_rmsnorm_quant(
+    __nv_bfloat16* x,
+    const __nv_bfloat16* delta,
+    const __nv_bfloat16* norm_w,
+    __nv_bfloat16* out_bf16,
+    uint8_t* out_q,
+    uint8_t* out_s,
+    uint32_t M,
+    uint32_t D,
+    cudaStream_t stream);
+#endif
+
+#if KIMI_DSPARK_FC_W6A8
+// 5c. launch_dspark_mxfp8_gemv_kslice on draft-only W6 w_fc tiles (launch_dspark_quant_w6 layout over K_full).
+void launch_dspark_w6a8_gemv_kslice(
+    const uint8_t* xq,
+    const uint8_t* xs,
+    const uint8_t* w6_fc_slice,
+    const uint8_t* s_fc_slice,
+    float* acc_f32,
+    __nv_bfloat16* out_bf16,
+    const KimiStepState* d_state,
+    uint32_t max_m,
+    uint32_t N_rows,
+    uint32_t K_slice,
+    uint32_t K_full,
+    uint32_t k_off,
+    uint32_t mode,
+    cudaStream_t stream);
+#endif
+
 // 9. Exact 2-stage Warp-Parallel Top-256 Shortlist + Full-Vocab LogSumExp over [M, local_vocab]
 void launch_dspark_vocab_top256(
     const __nv_bfloat16* logits,   // [M, local_vocab]
@@ -268,6 +326,9 @@ struct GpuTreeBuildParams {
     float    root_margin;
     float    root_feature;
     float    root_cal_prob;
+#if KIMI_TREE_D2_SIBLING
+    uint32_t* reserve_d2_sibling;  // Optional private C=1 output: reserved token + 1, or zero.
+#endif
 };
 static_assert((sizeof(GpuTreeBuildParams) & 3u) == 0u, "GpuTreeBuildParams must be 4-byte multiple");
 

@@ -11,17 +11,35 @@
 // without erasing curvature. Strictly deterministic and lossless (KL = 0.0: target verifies every draft).
 #include "kimi_dspark_tree.h"
 #include "dspark_margin_math.cuh"
+#include "deep_chain.hpp"
 
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <type_traits>
 
 namespace {
 
 constexpr float kWarmMarginIntercepts[DSPARK_IRLS_NUM_BINS] = {
     DSPARK_WARM_MARGIN_B0, DSPARK_WARM_MARGIN_B1, DSPARK_WARM_MARGIN_B2, DSPARK_WARM_MARGIN_B3, DSPARK_WARM_MARGIN_B4
 };
+
+constexpr float kWarmMarginShortIntercepts[DSPARK_IRLS_NUM_BINS] = {
+    DSPARK_WARM_MARGIN_SHORT_B0, DSPARK_WARM_MARGIN_SHORT_B1, DSPARK_WARM_MARGIN_SHORT_B2,
+    DSPARK_WARM_MARGIN_SHORT_B3, DSPARK_WARM_MARGIN_SHORT_B4
+};
+
+constexpr auto kRawShortPrior = (KIMI_IRLS_SHORT_PRIOR);
+static_assert(std::is_integral<decltype(kRawShortPrior)>::value && (kRawShortPrior == 0 || kRawShortPrior == 1),
+              "KIMI_IRLS_SHORT_PRIOR must be the integer constant 0 or 1");
+constexpr auto kRawFirstRefit = (KIMI_IRLS_FIRST_REFIT);
+static_assert(std::is_integral<decltype(kRawFirstRefit)>::value &&
+                  (kRawFirstRefit == 0 || (kRawFirstRefit >= int64_t(DSPARK_IRLS_FIRST_REFIT_MIN_OBS) &&
+                                           kRawFirstRefit < int64_t(DSPARK_IRLS_REFIT_INTERVAL))),
+              "KIMI_IRLS_FIRST_REFIT must be 0 or within DSPARK_IRLS_FIRST_REFIT_MIN_OBS .. DSPARK_IRLS_REFIT_INTERVAL - 1");
+constexpr uint32_t kShortPrior = uint32_t(kRawShortPrior);
+constexpr uint32_t kFirstRefit = uint32_t(kRawFirstRefit);
 
 constexpr float kWarmHeadIntercepts[DSPARK_IRLS_NUM_BINS] = {
     -0.52f, -0.64f, -0.96f, -0.85f, -0.74f
@@ -31,9 +49,9 @@ inline uint32_t depth_to_bin(uint32_t depth) {
     return (depth < DSPARK_IRLS_NUM_BINS) ? depth : (DSPARK_IRLS_NUM_BINS - 1u);
 }
 
-inline void accumulate_obs_f64(DSparkAcceptanceEstimator* est, uint32_t depth,
+template<class Fit>
+inline void accumulate_obs_f64(Fit* est, uint32_t bin,
                                double feature, double pred_f64, uint32_t accepted) {
-    const uint32_t bin = depth_to_bin(depth);
     const double f = std::min(std::max(feature, -double(DSPARK_MAX_LOG_ODDS)), double(DSPARK_MAX_LOG_ODDS));
     const double p = std::min(std::max(pred_f64, 1e-12), 1.0 - 1e-12);
     const double y = accepted ? 1.0 : 0.0;
@@ -49,74 +67,11 @@ inline void accumulate_obs_f64(DSparkAcceptanceEstimator* est, uint32_t depth,
     est->total_observations++;
 }
 
-}  // namespace
-
-extern "C" {
-
-void dspark_acceptance_estimator_build_prior(DSparkEstimatorBuildPrior* out) {
-    if (!out) return;
-    out->margin_slope = DSPARK_WARM_MARGIN_SLOPE;
-    for (uint32_t k = 0u; k < DSPARK_IRLS_NUM_BINS; k++) out->margin_intercepts[k] = kWarmMarginIntercepts[k];
-    out->refit_interval = DSPARK_IRLS_REFIT_INTERVAL;
-    out->warm_counts    = DSPARK_IRLS_WARM_COUNTS;
-    out->warm_curvature = DSPARK_IRLS_WARM_CURVATURE;
-}
-
-void dspark_acceptance_estimator_init(
-    DSparkAcceptanceEstimator* est,
-    uint32_t warm_start,
-    uint32_t with_margin)
-{
-    if (!est) return;
-    std::memset(est, 0, sizeof(*est));
-    est->refit_interval = DSPARK_IRLS_REFIT_INTERVAL;
-    est->warm_started   = warm_start ? 1u : 0u;
-    est->with_margin    = with_margin ? 1u : 0u;
-
-    if (warm_start) {
-        est->slope = with_margin ? DSPARK_WARM_MARGIN_SLOPE : DSPARK_WARM_HEAD_SLOPE;
-        const float* priors = with_margin ? kWarmMarginIntercepts : kWarmHeadIntercepts;
-        const float a_prior = (DSPARK_IRLS_WARM_CURVATURE * 4.0f) / float(DSPARK_IRLS_NUM_BINS);
-        for (uint32_t k = 0u; k < DSPARK_IRLS_NUM_BINS; k++) {
-            est->intercepts[k] = priors[k];
-            est->info[k][0]    = a_prior;
-            est->info[k][1]    = 0.0f;
-            est->info[k][2]    = DSPARK_IRLS_WARM_CURVATURE;
-            est->grad[k][0]    = 0.0f;
-            est->grad[k][1]    = 0.0f;
-            est->counts[k]     = DSPARK_IRLS_WARM_COUNTS;
-        }
-    } else {
-        est->slope = DSPARK_WARM_HEAD_SLOPE;
-    }
-}
-
-float dspark_acceptance_estimator_predict(
-    const DSparkAcceptanceEstimator* est,
-    float feature,
-    uint32_t depth)
-{
-    if (!est || !std::isfinite(feature)) return 0.5f;
-    const float f = std::min(std::max(feature, -DSPARK_MAX_LOG_ODDS), DSPARK_MAX_LOG_ODDS);
-    return dspark_irls_predict_raw(f, depth, est->slope, est->intercepts);
-}
-
-void dspark_acceptance_estimator_accumulate_obs(
-    DSparkAcceptanceEstimator* est,
-    uint32_t depth,
-    float feature,
-    float pred,
-    uint32_t accepted)
-{
-    if (!est || !std::isfinite(feature) || !std::isfinite(pred)) return;
-    if (!(pred >= 0.0f && pred <= 1.0f)) return;
-    accumulate_obs_f64(est, depth, double(feature), double(pred), accepted);
-}
-
-uint32_t dspark_acceptance_estimator_refit(DSparkAcceptanceEstimator* est) {
+template<class Fit>
+uint32_t refit(Fit* est) {
     if (!est) return 0u;
 
-    constexpr uint32_t K = DSPARK_IRLS_NUM_BINS;
+    constexpr uint32_t K = sizeof(est->intercepts) / sizeof(float);
     const double l2      = double(DSPARK_IRLS_L2);
     const double damping = double(DSPARK_IRLS_DAMPING);
     const double max_stp = double(DSPARK_IRLS_MAX_STEP);
@@ -190,6 +145,103 @@ uint32_t dspark_acceptance_estimator_refit(DSparkAcceptanceEstimator* est) {
     return 1u;
 }
 
+}  // namespace
+
+void dspark_acceptance_estimator_build_prior(DSparkEstimatorBuildPrior* out) {
+    if (!out) return;
+    out->margin_slope = DSPARK_WARM_MARGIN_SLOPE;
+    for (uint32_t k = 0u; k < DSPARK_IRLS_NUM_BINS; k++) out->margin_intercepts[k] = kWarmMarginIntercepts[k];
+    out->refit_interval = DSPARK_IRLS_REFIT_INTERVAL;
+    out->warm_counts    = DSPARK_IRLS_WARM_COUNTS;
+    out->warm_curvature = DSPARK_IRLS_WARM_CURVATURE;
+    out->first_refit    = kFirstRefit;
+    out->short_prior    = kShortPrior;
+    out->short_prompt_tokens = DSPARK_WARM_SHORT_PROMPT_TOKENS;
+    out->short_margin_slope  = DSPARK_WARM_MARGIN_SHORT_SLOPE;
+    for (uint32_t k = 0u; k < DSPARK_IRLS_NUM_BINS; k++) out->short_margin_intercepts[k] = kWarmMarginShortIntercepts[k];
+}
+
+void kimi::dspark::init_estimator(
+    DSparkAcceptanceEstimator* est,
+    uint32_t warm_start,
+    uint32_t with_margin,
+    bool turbo)
+{
+    if (!est) return;
+    std::memset(est, 0, sizeof(*est));
+    est->refit_interval = DSPARK_IRLS_REFIT_INTERVAL;
+    est->first_refit    = turbo ? 0u : kFirstRefit;
+    est->warm_started   = warm_start ? 1u : 0u;
+    est->with_margin    = with_margin ? 1u : 0u;
+
+    if (warm_start) {
+        est->slope = with_margin ? DSPARK_WARM_MARGIN_SLOPE : DSPARK_WARM_HEAD_SLOPE;
+        const float* priors = with_margin ? kWarmMarginIntercepts : kWarmHeadIntercepts;
+        const float a_prior = (DSPARK_IRLS_WARM_CURVATURE * 4.0f) / float(DSPARK_IRLS_NUM_BINS);
+        for (uint32_t k = 0u; k < DSPARK_IRLS_NUM_BINS; k++) {
+            est->intercepts[k] = priors[k];
+            est->info[k][0]    = a_prior;
+            est->info[k][1]    = 0.0f;
+            est->info[k][2]    = DSPARK_IRLS_WARM_CURVATURE;
+            est->grad[k][0]    = 0.0f;
+            est->grad[k][1]    = 0.0f;
+            est->counts[k]     = DSPARK_IRLS_WARM_COUNTS;
+        }
+    } else {
+        est->slope = DSPARK_WARM_HEAD_SLOPE;
+    }
+}
+
+void kimi::dspark::init_estimator_for_prompt(DSparkAcceptanceEstimator* est, uint32_t prompt_tokens, bool turbo) {
+    init_estimator(est, 1u, 1u, turbo);
+    if (!est || !dspark_warm_prior_is_short(prompt_tokens, !turbo && kShortPrior)) return;
+    est->slope = DSPARK_WARM_MARGIN_SHORT_SLOPE;
+    for (uint32_t k = 0u; k < DSPARK_IRLS_NUM_BINS; k++) est->intercepts[k] = kWarmMarginShortIntercepts[k];
+}
+
+extern "C" {
+
+void dspark_acceptance_estimator_init(
+    DSparkAcceptanceEstimator* est,
+    uint32_t warm_start,
+    uint32_t with_margin)
+{
+    kimi::dspark::init_estimator(est, warm_start, with_margin, false);
+}
+
+void dspark_acceptance_estimator_init_for_prompt(
+    DSparkAcceptanceEstimator* est,
+    uint32_t prompt_tokens)
+{
+    kimi::dspark::init_estimator_for_prompt(est, prompt_tokens, false);
+}
+
+float dspark_acceptance_estimator_predict(
+    const DSparkAcceptanceEstimator* est,
+    float feature,
+    uint32_t depth)
+{
+    if (!est || !std::isfinite(feature)) return 0.5f;
+    const float f = std::min(std::max(feature, -DSPARK_MAX_LOG_ODDS), DSPARK_MAX_LOG_ODDS);
+    return dspark_irls_predict_raw(f, depth, est->slope, est->intercepts);
+}
+
+void dspark_acceptance_estimator_accumulate_obs(
+    DSparkAcceptanceEstimator* est,
+    uint32_t depth,
+    float feature,
+    float pred,
+    uint32_t accepted)
+{
+    if (!est || !std::isfinite(feature) || !std::isfinite(pred)) return;
+    if (!(pred >= 0.0f && pred <= 1.0f)) return;
+    accumulate_obs_f64(est, depth_to_bin(depth), double(feature), double(pred), accepted);
+}
+
+uint32_t dspark_acceptance_estimator_refit(DSparkAcceptanceEstimator* est) {
+    return refit(est);
+}
+
 uint32_t dspark_acceptance_estimator_observe_tree(
     DSparkAcceptanceEstimator* est,
     const DSparkDraftTree* tree,
@@ -232,7 +284,7 @@ uint32_t dspark_acceptance_estimator_observe_tree(
         const double f64 = std::min(std::max(double(feat), -double(DSPARK_MAX_LOG_ODDS)), double(DSPARK_MAX_LOG_ODDS));
         const double z64 = double(est->slope) * f64 + double(est->intercepts[bin]);
         const double p64 = 1.0 / (1.0 + std::exp(-z64));
-        accumulate_obs_f64(est, tree->depths[p], f64, p64, accepted);
+        accumulate_obs_f64(est, bin, f64, p64, accepted);
         observed++;
 #if DSPARK_IRLS_OBS_LOG
         if (obs_len > 0 && size_t(obs_len) < sizeof(obs_buf)) {
@@ -251,7 +303,10 @@ uint32_t dspark_acceptance_estimator_step_end(DSparkAcceptanceEstimator* est) {
     if (!est) return 0u;
     const uint32_t interval = (est->refit_interval > 0u) ? est->refit_interval : DSPARK_IRLS_REFIT_INTERVAL;
     est->steps_since_refit++;
-    if (est->steps_since_refit < interval) return 0u;
+    const bool early = est->refits == 0u && est->first_refit > 0u && est->first_refit < interval &&
+                       est->steps_since_refit >= est->first_refit &&
+                       est->total_observations >= DSPARK_IRLS_FIRST_REFIT_MIN_OBS;
+    if (!early && est->steps_since_refit < interval) return 0u;
     return dspark_acceptance_estimator_refit(est);
 }
 
@@ -271,3 +326,51 @@ uint32_t dspark_acceptance_estimator_observe_step(
 }
 
 }  // extern "C"
+
+#if KIMI_TREE_DEEP_CHAIN
+namespace kimi::dspark {
+void deep_build_prior(float (&prior)[4]) {
+    const float values[] = {KIMI_TREE_DEEP_CHAIN_B3, KIMI_TREE_DEEP_CHAIN_B4,
+                            KIMI_TREE_DEEP_CHAIN_B5, KIMI_TREE_DEEP_CHAIN_B6};
+    std::copy_n(values, 4, prior);
+}
+
+void init_deep_fit(DeepFit& fit, uint32_t prompt_tokens) {
+    DSparkAcceptanceEstimator seed{};
+    dspark_acceptance_estimator_init_for_prompt(&seed, prompt_tokens);
+    fit = {};
+    fit.slope = seed.slope;
+    fit.first_refit = seed.first_refit;
+    fit.refit_interval = seed.refit_interval;
+    std::copy_n(seed.intercepts, 3, fit.intercepts);
+    float prior[4];
+    deep_build_prior(prior);
+    std::copy_n(prior, 4, fit.intercepts + 3);
+    for (unsigned i = 0; i < 7; ++i) {
+        fit.counts[i] = DSPARK_IRLS_WARM_COUNTS;
+        fit.info[i][0] = DSPARK_IRLS_WARM_CURVATURE * 4.f / 7.f;
+        fit.info[i][2] = DSPARK_IRLS_WARM_CURVATURE;
+    }
+}
+
+void observe_deep_step(DeepFit& fit, const DSparkDraftTree& tree, const uint32_t* tokens,
+                       const uint32_t* path, uint32_t n, uint32_t bonus, uint32_t sam_mask) {
+    const auto before = fit.total_observations;
+    for (unsigned i = 0; i <= n && i < DSPARK_MAX_TREE_NODES; ++i) {
+        const auto p = path[i];
+        if (p >= tree.num_nodes || p >= DSPARK_MAX_TREE_NODES || !dspark_on_top1_chain(tree, p)) break;
+        if ((sam_mask >> p & 1u) || !(tree.parent_cal_prob[p] > 0.f && tree.parent_cal_prob[p] <= 1.f) ||
+            tree.parent_top1_tok[p] >= DSPARK_VOCAB || !std::isfinite(tree.parent_feature[p])) continue;
+        const unsigned bin = std::min(tree.depths[p], 6u);
+        const double f = tree.parent_feature[p];
+        const double q = 1. / (1. + std::exp(-(fit.slope * f + fit.intercepts[bin])));
+        accumulate_obs_f64(&fit, bin, f, q, (i < n ? tokens[i] : bonus) == tree.parent_top1_tok[p]);
+    }
+    if (fit.total_observations == before) return;
+    ++fit.steps_since_refit;
+    if (fit.steps_since_refit >= fit.refit_interval ||
+        (!fit.refits && fit.first_refit && fit.steps_since_refit >= fit.first_refit &&
+         fit.total_observations >= DSPARK_IRLS_FIRST_REFIT_MIN_OBS)) refit(&fit);
+}
+}  // namespace kimi::dspark
+#endif

@@ -6,6 +6,7 @@
 //   4. Fast trellis_k2 (K2=4, BOOK_PMUL1X_F16) Shared MLP (FFN_TP6 = 1024, >= 220 GB/s!)
 //   5. Prefill TP6 k1p5 MoE (bm = 64 WITH PF_WT_DB = true!)
 #include "kimi_kernels.cuh"
+#include "moe_fc1_btab.cuh"
 #include "kimi_ptx.cuh"
 #include <cstdlib>
 
@@ -33,6 +34,11 @@ static constexpr uint32_t SC_DOWN_SV = 3584u + 512u + 3584u + 512u + 512u;
 // PDL on fc1_2c/down_opt above 28 waves prevents GigaThread from starving stream_side shared_k2 while
 // keeping full PDL on M=1..6 MoE and on all attention/dense/post-reduce chains at every M.
 static constexpr uint32_t KIMI_PDL_MAX_MOE_WAVES = 28u;
+// Build switch KIMI_MOE_FC1_DBUF (default 0): the 2-chunk decode FC1 double-buffers its B tables (same arithmetic,
+// fewer barriers; kimi_moe_tp6_k1p5_fc1_2c_kernel).
+#ifndef KIMI_MOE_FC1_DBUF
+#define KIMI_MOE_FC1_DBUF 0
+#endif
 static constexpr uint32_t KIMI_PDL_MAX_MOE_TASKS = KIMI_PDL_MAX_MOE_WAVES * 48u;
 
 // Cooperatively load one 64-tile block of K2=3 (3072 B = 192 x 16B) or K2=4 (4096 B = 256 x 16B)
@@ -117,6 +123,48 @@ __device__ __forceinline__ void moe_dec_prewht_warp(
     *reinterpret_cast<float4*>(x_wht + uint64_t(tok) * KIMI_ROUTED_HIDDEN + col) = make_float4(v[0], v[1], v[2], v[3]);
 }
 
+#if KIMI_TURBO_FC1_BTAB || defined(KIMI_FC1_BTAB_AB_TEST)
+__device__ __forceinline__ void moe_dec_wht_values(uint2 xv, const uint32_t* signs, uint32_t kb, float v[4])
+{
+    const __nv_bfloat162* x2 = reinterpret_cast<const __nv_bfloat162*>(&xv);
+    v[0] = __bfloat162float(x2[0].x); v[1] = __bfloat162float(x2[0].y);
+    v[2] = __bfloat162float(x2[1].x); v[3] = __bfloat162float(x2[1].y);
+    apply_sign_mask128(v, signs, kb);
+    wht128(v, INV_SQRT128);
+}
+
+// Pre-packs one (tok, kb) block of WHT128(x * signs.in) / sqrt(128) as m16n8k16 FP16 B-fragments into the first half
+// of wht->x_wht (28,672 u32s) and writes a per-block range flag into the second half. Any block with overflow, NaN/Inf,
+// or non-zero subnormal (< 2^-14) stores the original BF16 x_latent and marks fp32=1 so FC1 replays FP32 scaling.
+__device__ __forceinline__ void moe_dec_pack_warp(
+    const __nv_bfloat16* __restrict__ x, const uint32_t* __restrict__ signs,
+    float* __restrict__ scratch, uint32_t wid, uint32_t rows)
+{
+    if (wid >= rows * 28u) return;
+    const uint32_t lane = threadIdx.x & 31u;
+    const uint2 xv = __ldg(reinterpret_cast<const uint2*>(x + uint64_t(wid) * 128u) + lane);
+    float v[4];
+    moe_dec_wht_values(xv, signs, wid % 28u, v);
+    bool unsafe = false;
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        const float a = fabsf(v[i]);
+        unsafe |= !(a <= 65504.0f) || (a != 0.0f && a < 0x1p-14f);
+    }
+    const uint32_t fp32 = __any_sync(0xFFFFFFFFu, unsafe) ? 1u : 0u;
+    uint32_t* words = reinterpret_cast<uint32_t*>(scratch);
+    if (lane == 0u) words[KIMI_MAX_DECODE_M * KIMI_ROUTED_HIDDEN / 2u + wid] = fp32;
+    uint32_t* dst = words + uint64_t(wid) * 64u;
+    if (fp32 != 0u) {
+        reinterpret_cast<uint2*>(dst)[lane] = xv;
+    } else {
+        const uint32_t off = (lane >> 2u) * 8u + (lane & 1u) * 4u + ((lane & 3u) >> 1u);
+        dst[off]      = f32x2_to_f16x2(v[0], v[1]);
+        dst[off + 2u] = f32x2_to_f16x2(v[2], v[3]);
+    }
+}
+#endif
+
 // ============================================================================
 // 1a. Opt-in --turbo Foveated-EDV expert filter (C=1 speculative verify only; called by the EDV instantiation
 //     of the dispatch kernel, never in default mode). One pick (row r = tid / 16, slot k = tid % 16) per thread.
@@ -139,6 +187,9 @@ static constexpr uint32_t MOE_EDV_KEPT    = 1u << 17;  // s_info: candidate that
 // Dispatch kernel edv_ctrl flag (above every valid cap): keep the sanitized draft-row gates, no renormalization.
 static constexpr uint32_t MOE_EDV_CTRL_KEEP_GATES = 1u << 31;
 
+// Inst only separates the shared scratch of different kernels (each instantiation has its own static arrays, so a
+// kernel that is the only user keeps them kernel-local); the code is the same for every Inst.
+template <uint32_t Inst = 0u>
 __device__ __forceinline__ void moe_edv_filter(
     uint32_t tid, uint32_t M, const float* __restrict__ path_prob, uint32_t max_u, bool renorm,
     uint32_t* __restrict__ topk_ids, float* __restrict__ topk_gates, uint32_t& e, float& g)
@@ -248,7 +299,11 @@ __device__ __forceinline__ void moe_edv_filter(
     }
 }
 
+#if KIMI_TURBO_FC1_BTAB || defined(KIMI_FC1_BTAB_AB_TEST)
+template <bool SortExperts, bool Edv, bool Pack = false>
+#else
 template <bool SortExperts, bool Edv>
+#endif
 __global__ __launch_bounds__(256, 2)
 void kimi_moe_group_dispatch_kernel(
     const uint32_t* __restrict__ topk_ids,
@@ -268,6 +323,11 @@ void kimi_moe_group_dispatch_kernel(
     if (M > KIMI_MAX_DECODE_M) M = KIMI_MAX_DECODE_M;
     pdl_wait();
     if (blockIdx.x != 0u) {
+#if KIMI_TURBO_FC1_BTAB || defined(KIMI_FC1_BTAB_AB_TEST)
+        if constexpr (Pack) {
+            moe_dec_pack_warp(x_latent, sign_in_mask, x_wht, (blockIdx.x - 1u) * 8u + (tid >> 5u), M);
+        } else
+#endif
         moe_dec_prewht_warp(x_latent, sign_in_mask, x_wht, (blockIdx.x - 1u) * 8u + (tid >> 5u), M);
         pdl_launch_dependents();
         return;
@@ -418,6 +478,83 @@ void launch_moe_group_dispatch(
                      static_cast<const float*>(nullptr), 0u);
 }
 
+#if KIMI_TURBO_FC1_BTAB || defined(KIMI_FC1_BTAB_AB_TEST)
+void launch_moe_group_dispatch(
+    const uint32_t* topk_ids, const float* topk_gates,
+    ActiveExpertGroup* groups, uint32_t* d_num_groups,
+    const KimiStepState* d_state, uint32_t explicit_m, cudaStream_t stream,
+    MoeFc1Mode mode, const __nv_bfloat16* x_latent,
+    const float* edv_path_prob, uint32_t edv_max_u, bool edv_renorm)
+{
+    const MoeDecodeWht* wht = mode.wht;
+    if (!mode.packed_fc1 || !moe_dec_prewht_on(wht) || x_latent == nullptr) {
+        launch_moe_group_dispatch(topk_ids, topk_gates, groups, d_num_groups, d_state, explicit_m, stream,
+                                  wht, x_latent, edv_path_prob, edv_max_u, edv_renorm);
+        return;
+    }
+    const uint32_t rows = (explicit_m > 0u && explicit_m < KIMI_MAX_DECODE_M) ? explicit_m : KIMI_MAX_DECODE_M;
+    const uint32_t grid = 1u + (rows * 28u + 7u) / 8u;
+    const bool edv = edv_path_prob != nullptr && edv_max_u > 0u && d_state != nullptr && rows >= 2u;
+    const uint32_t ctrl = edv
+        ? ((edv_max_u < MOE_EDV_CTRL_KEEP_GATES ? edv_max_u : MOE_EDV_CTRL_KEEP_GATES - 1u) |
+           (edv_renorm ? 0u : MOE_EDV_CTRL_KEEP_GATES))
+        : 0u;
+    (void)launch_pdl(dim3(grid), dim3(256u), 0u, stream,
+                     edv ? kimi_moe_group_dispatch_kernel<true, true, true>
+                         : kimi_moe_group_dispatch_kernel<true, false, true>,
+                     topk_ids, topk_gates, groups, d_num_groups, d_state, explicit_m, x_latent,
+                     wht->sign_in_mask, wht->x_wht,
+                     edv ? edv_path_prob : static_cast<const float*>(nullptr), ctrl);
+}
+#endif
+
+#if KIMI_TURBO_BATCH_EDV
+// ============================================================================
+// 1a'. --turbo Foveated-EDV for batched steps: one 256-thread CTA per armed stream runs moe_edv_filter on that
+//      stream's picks alone. Thread t holds the stream's pick t (row t / 16 of the stream, slot t % 16), exactly the
+//      thread layout the dispatch kernel gives a C=1 verify of the same rows (rows are 16-aligned, so every half-warp
+//      row sum and pin butterfly sees the same lanes), with the same cap, path_prob and renormalization: the
+//      rewritten picks equal that verify's bit for bit. The root row (row 0 of the stream) is never touched. Streams
+//      are disjoint row ranges, so CTAs write disjoint picks.
+// ============================================================================
+__global__ __launch_bounds__(256)
+void kimi_moe_edv_filter_segments_kernel(uint32_t* __restrict__ topk_ids, float* __restrict__ topk_gates,
+                                         const MoeEdvSegments* __restrict__ segs, uint32_t edv_ctrl)
+{
+    pdl_wait();
+    pdl_launch_dependents();  // the dispatch's pdl_wait still waits for this grid to finish
+    const uint32_t s = blockIdx.x;
+    if (s >= segs->n_seg) return;
+    const uint32_t r0 = segs->row_start[s];
+    const uint32_t m  = segs->row_count[s];
+    if (m < 2u || m > KIMI_MAX_DECODE_M || r0 + m > KIMI_MOE_WIDE_ROWS || segs->path_prob[r0] != 1.0f) return;
+    const uint32_t tid = threadIdx.x;
+    uint32_t* ids = topk_ids + r0 * KIMI_TOP_K;
+    float* gates  = topk_gates + r0 * KIMI_TOP_K;
+    uint32_t e = MOE_EDV_DROPPED;
+    float g = 0.0f;
+    if (tid < m * KIMI_TOP_K) {
+        e = ids[tid];
+        g = gates[tid];
+    }
+    moe_edv_filter<1u>(tid, m, segs->path_prob + r0, edv_ctrl & ~MOE_EDV_CTRL_KEEP_GATES,
+                       (edv_ctrl & MOE_EDV_CTRL_KEEP_GATES) == 0u, ids, gates, e, g);
+}
+
+void launch_moe_edv_filter_segments(
+    uint32_t* topk_ids, float* topk_gates, const MoeEdvSegments* segs, uint32_t max_segs, uint32_t edv_max_u,
+    bool edv_renorm, bool pdl, cudaStream_t stream)
+{
+    if (topk_ids == nullptr || topk_gates == nullptr || segs == nullptr || max_segs == 0u || edv_max_u == 0u) return;
+    const uint32_t grid = (max_segs < KIMI_MOE_EDV_MAX_SEGS) ? max_segs : KIMI_MOE_EDV_MAX_SEGS;
+    // Same control word as launch_moe_group_dispatch.
+    const uint32_t ctrl = (edv_max_u < MOE_EDV_CTRL_KEEP_GATES ? edv_max_u : MOE_EDV_CTRL_KEEP_GATES - 1u) |
+                          (edv_renorm ? 0u : MOE_EDV_CTRL_KEEP_GATES);
+    (void)launch_pdl_if(pdl, dim3(grid), dim3(256u), 0u, stream, kimi_moe_edv_filter_segments_kernel,
+                        topk_ids, topk_gates, segs, ctrl);
+}
+#endif
+
 // One thread per (expert, 128-block): block b0 (signed) of gate_su / up_su / down_sv, the value every
 // verified expert block equals up to the layer sign vector. Padding halves are zeroed. A compact expert
 // stores exactly these block values.
@@ -544,11 +681,134 @@ void kimi_moe_group_dispatch_wide_kernel(
     if (tid == 0u) *d_num_groups = sm_ng;
 }
 
+#if KIMI_WIDE_DECODE_FAST
+__global__ __launch_bounds__(256)
+void kimi_moe_dec_prewht_rows_kernel(const __nv_bfloat16* __restrict__ x_latent,
+                                     const uint32_t* __restrict__ sign_in_mask,
+                                     float* __restrict__ x_wht, uint32_t m)
+{
+    moe_dec_prewht_warp(x_latent, sign_in_mask, x_wht, blockIdx.x * 8u + (threadIdx.x >> 5u), m);
+}
+
+void launch_moe_dec_prewht_rows(const __nv_bfloat16* x_latent, const MoeDecodeWht* wht,
+                                uint32_t m, cudaStream_t stream)
+{
+    if (!moe_dec_prewht_on(wht) || x_latent == nullptr || m == 0u) return;
+    if (m > KIMI_MOE_XWHT_ROWS) m = KIMI_MOE_XWHT_ROWS;
+    kimi_moe_dec_prewht_rows_kernel<<<(m * 28u + 7u) / 8u, 256u, 0u, stream>>>(
+        x_latent, wht->sign_in_mask, wht->x_wht, m);
+}
+
+// Fused single-launch wide dispatch + Pre-WHT: CTA 0 sorts picks into groups while CTAs 1..N run
+// moe_dec_prewht_warp (32 warps/CTA) in parallel across the remaining SMs (1 wave at M=48).
+__global__ __launch_bounds__(1024, 1)
+void kimi_moe_group_dispatch_wide_prewht_kernel(
+    const uint32_t* __restrict__ topk_ids,
+    const float* __restrict__ topk_gates,
+    ActiveExpertGroup* __restrict__ groups,
+    uint32_t* __restrict__ d_num_groups,
+    uint32_t M,
+    const __nv_bfloat16* __restrict__ x_latent,
+    const uint32_t* __restrict__ sign_in_mask,
+    float* __restrict__ x_wht)
+{
+    if (M > KIMI_MOE_WIDE_ROWS) M = KIMI_MOE_WIDE_ROWS;
+    if (blockIdx.x > 0u) {
+        moe_dec_prewht_warp(x_latent, sign_in_mask, x_wht,
+                            (blockIdx.x - 1u) * 32u + (threadIdx.x >> 5u), M);
+        return;
+    }
+    constexpr uint32_t MAX_SUB = KIMI_MOE_WIDE_ROWS / 8u;
+    const uint32_t tid  = threadIdx.x;
+    const uint32_t warp = tid >> 5u;
+    const uint32_t lane = tid & 31u;
+    const uint32_t total_picks = M * KIMI_TOP_K;
+
+    __shared__ uint32_t sm_cnt[KIMI_EXPERTS];
+    __shared__ uint16_t sm_base[KIMI_EXPERTS];
+    __shared__ uint32_t sm_chunk[32];
+    __shared__ uint32_t sm_ng;
+
+    for (uint32_t e = tid; e < KIMI_EXPERTS; e += blockDim.x) sm_cnt[e] = 0u;
+    __syncthreads();
+
+    uint32_t e = 0xFFFFFFFFu, pos = 0xFFFFFFFFu;
+    float g = 0.0f;
+    if (tid < total_picks) {
+        e = topk_ids[tid];
+        g = topk_gates[tid];
+        if (e < KIMI_EXPERTS) pos = atomicAdd(&sm_cnt[e], 1u);
+    }
+    __syncthreads();
+
+    if (warp < KIMI_EXPERTS / 32u) {
+        const uint32_t ee  = warp * 32u + lane;
+        const uint32_t nge = min((sm_cnt[ee] + 7u) >> 3u, MAX_SUB);
+        uint32_t inc = nge;
+#pragma unroll
+        for (uint32_t o = 1u; o < 32u; o <<= 1u) {
+            uint32_t v = __shfl_up_sync(0xFFFFFFFFu, inc, o);
+            if (lane >= o) inc += v;
+        }
+        sm_base[ee] = static_cast<uint16_t>(inc - nge);
+        if (lane == 31u) sm_chunk[warp] = inc;
+    }
+    __syncthreads();
+    if (warp == 0u) {
+        const uint32_t cv = (lane < KIMI_EXPERTS / 32u) ? sm_chunk[lane] : 0u;
+        uint32_t inc = cv;
+#pragma unroll
+        for (uint32_t o = 1u; o < 32u; o <<= 1u) {
+            uint32_t v = __shfl_up_sync(0xFFFFFFFFu, inc, o);
+            if (lane >= o) inc += v;
+        }
+        __syncwarp();
+        if (lane < KIMI_EXPERTS / 32u) sm_chunk[lane] = inc - cv;
+        if (lane == 31u) sm_ng = inc;
+    }
+    __syncthreads();
+    if (warp < KIMI_EXPERTS / 32u) {
+        const uint32_t ee   = warp * 32u + lane;
+        const uint32_t cnt  = sm_cnt[ee];
+        const uint32_t base = sm_chunk[warp] + sm_base[ee];
+        sm_base[ee] = static_cast<uint16_t>(base);
+        const uint32_t nge = min((cnt + 7u) >> 3u, MAX_SUB);
+        for (uint32_t q = 0u; q < nge; q++) {
+            groups[base + q].expert_id = ee;
+            groups[base + q].nr        = min(cnt - 8u * q, 8u);
+        }
+    }
+    __syncthreads();
+
+    if (pos < 8u * MAX_SUB && e < KIMI_EXPERTS) {
+        const uint32_t gidx = uint32_t(sm_base[e]) + (pos >> 3u);
+        const uint32_t lp   = pos & 7u;
+        groups[gidx].row_ids[lp] = tid >> 4u;
+        groups[gidx].gates[lp]   = g;
+        groups[gidx].k_slots[lp] = static_cast<uint8_t>(tid & 15u);
+    }
+    if (tid == 0u) *d_num_groups = sm_ng;
+}
+#endif
+
 void launch_moe_group_dispatch_wide(
     const uint32_t* topk_ids, const float* topk_gates,
     ActiveExpertGroup* groups, uint32_t* d_num_groups,
-    uint32_t m, cudaStream_t stream)
+    uint32_t m, cudaStream_t stream,
+    const MoeDecodeWht* wht, const __nv_bfloat16* x_latent)
 {
+#if KIMI_WIDE_DECODE_FAST
+    if (m > 0u && moe_dec_prewht_on(wht) && x_latent != nullptr) {
+        const uint32_t mc = min(m, KIMI_MOE_WIDE_ROWS);
+        const uint32_t n_wht_ctas = (mc * 28u + 31u) / 32u;
+        kimi_moe_group_dispatch_wide_prewht_kernel<<<1u + n_wht_ctas, KIMI_MOE_WIDE_ROWS * KIMI_TOP_K, 0, stream>>>(
+            topk_ids, topk_gates, groups, d_num_groups, mc, x_latent, wht->sign_in_mask, wht->x_wht);
+        return;
+    }
+#else
+    (void)wht;
+    (void)x_latent;
+#endif
     kimi_moe_group_dispatch_wide_kernel<<<1, KIMI_MOE_WIDE_ROWS * KIMI_TOP_K, 0, stream>>>(
         topk_ids, topk_gates, groups, d_num_groups, m);
 }
@@ -624,6 +884,19 @@ __device__ __forceinline__ void fc1_prep_row(
     }
 }
 
+#if KIMI_MOE_DOWN_Q1417
+// Zero the Q14.17 Down accumulator words of rows [0, rows) of the partials slab (the following Down launch adds
+// into them). Runs after pdl_wait, so the previous layer's consumer of the slab has finished.
+__device__ __forceinline__ void moe_dec_q1417_clear(float* __restrict__ slab, uint32_t rows) {
+    constexpr uint32_t V4 = MOE_DEC_Q_CLEAR_WORDS / 4u;
+    const uint32_t n = rows * V4;
+    for (uint32_t i = blockIdx.x * blockDim.x + threadIdx.x; i < n; i += gridDim.x * blockDim.x) {
+        const uint32_t r = i / V4;
+        reinterpret_cast<int4*>(slab + uint64_t(r) * MOE_DEC_Q_ROW_WORDS)[i - r * V4] = make_int4(0, 0, 0, 0);
+    }
+}
+#endif
+
 template <bool PREWHT, bool COMPACT>
 __global__ __launch_bounds__(256, 4)
 void kimi_moe_tp6_k1p5_fc1_fused_kernel(
@@ -633,9 +906,16 @@ void kimi_moe_tp6_k1p5_fc1_fused_kernel(
     const uint32_t* __restrict__ d_num_groups,
     uint32_t* __restrict__ down_btab,             // [max_groups, 4, 512]
     const float* __restrict__ x_wht,              // Pre-WHT only: [M, 3584] FP32
-    const __half* __restrict__ mags)              // Pre-WHT only: [896, MOE_DEC_MAG_STRIDE]
+    const __half* __restrict__ mags               // Pre-WHT only: [896, MOE_DEC_MAG_STRIDE]
+#if KIMI_MOE_DOWN_Q1417
+    , float* __restrict__ q_slab, uint32_t q_rows // partials slab whose Q14.17 words this launch clears, or nullptr
+#endif
+    )
 {
     pdl_wait();
+#if KIMI_MOE_DOWN_Q1417
+    if (q_slab != nullptr) moe_dec_q1417_clear(q_slab, q_rows);
+#endif
     uint32_t ng = *d_num_groups;
     uint32_t total_tasks = ng * 4u;
     if (total_tasks == 0u) return;
@@ -818,9 +1098,16 @@ void kimi_moe_tp6_k1p5_fc1_2c_kernel(
     const uint32_t* __restrict__ d_num_groups,
     uint32_t* __restrict__ down_btab,             // [max_groups, 4, 512]
     const float* __restrict__ x_wht,              // Pre-WHT only: [M, 3584] FP32
-    const __half* __restrict__ mags)              // Pre-WHT only: [896, MOE_DEC_MAG_STRIDE]
+    const __half* __restrict__ mags               // Pre-WHT only: [896, MOE_DEC_MAG_STRIDE]
+#if KIMI_MOE_DOWN_Q1417
+    , float* __restrict__ q_slab, uint32_t q_rows // partials slab whose Q14.17 words this launch clears, or nullptr
+#endif
+    )
 {
     if constexpr (USE_PDL) pdl_wait();
+#if KIMI_MOE_DOWN_Q1417
+    if (q_slab != nullptr) moe_dec_q1417_clear(q_slab, q_rows);
+#endif
     uint32_t ng = *d_num_groups;
     uint32_t total_tasks = ng * 2u;
     if (total_tasks == 0u) return;
@@ -832,8 +1119,15 @@ void kimi_moe_tp6_k1p5_fc1_2c_kernel(
     if constexpr (COMPACT && !PREWHT) moe_cs_stage_in_mask(moe_blobs, tid);  // ordered by the first barrier
 
     __shared__ uint32_t sm_rids[8];
+#if KIMI_MOE_FC1_DBUF
+    // Two B tables per operand (+4 KB): block kb uses table kb & 1. Epilogue staging uses table 0.
+    __shared__ alignas(16) uint32_t sm_btab_g2[2][512];
+    __shared__ alignas(16) uint32_t sm_btab_u2[2][512];
+    uint32_t* const sm_btab_g = sm_btab_g2[0];
+#else
     __shared__ alignas(16) uint32_t sm_btab_g[512];
     __shared__ alignas(16) uint32_t sm_btab_u[512];
+#endif
     __shared__ union {
         struct {
             alignas(16) uint32_t wg[2][768];
@@ -887,6 +1181,47 @@ void kimi_moe_tp6_k1p5_fc1_2c_kernel(
         load_64tile_k3_rot(gw0, tid,    pol, rg);
         load_64tile_k3_rot(uw0, rtid_u, pol, ru);
 
+#if KIMI_MOE_FC1_DBUF
+        // Same loads, B values and MMA chain as below, with the B tables double-buffered. The barrier at the end of
+        // a block only kept the next block's B-table writes away from this block's readers: with block kb + 1 on
+        // the other table, its writers pass two barriers (after every reader of table kb & 1 is done with block
+        // kb - 1) before table kb & 1 is written again for block kb + 2. The weight tiles keep their two barriers
+        // per block. One barrier after the last block orders the epilogue's union writes after the last MMA.
+        // 2 * 28 + 1 = 57 barriers per task instead of 84.
+        for (uint32_t kb = 0u; kb < 28u; kb++) {
+            uint32_t* const btg = sm_btab_g2[kb & 1u];
+            uint32_t* const btu = sm_btab_u2[kb & 1u];
+            if (j < nr) {
+                float vg[4], vu[4];
+                fc1_prep_row<PREWHT, COMPACT>(vg, vu, x_latent, x_wht, sm_rids[j], kb, lane, sc, mgu);
+                store_bfrag(btg, j, lane, vg);
+                store_bfrag(btu, j, lane, vu);
+            } else if (kb < 2u) {
+                float z[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+                store_bfrag(btg, j, lane, z);
+                store_bfrag(btu, j, lane, z);
+            }
+            store_64tile_k3_rot(rg, tid,    sm.k.wg[0]);
+            store_64tile_k3_rot(ru, rtid_u, sm.k.wu[0]);
+            __syncthreads();
+
+            load_64tile_k3_rot(gw1 + uint64_t(kb) * 3072u, tid,    pol, rg);
+            load_64tile_k3_rot(uw1 + uint64_t(kb) * 3072u, rtid_u, pol, ru);
+            blk_mma_pmul1x<3u>(sm.k.wg[0], btg, j, lane, wm, ag0);
+            blk_mma_pmul1x<3u>(sm.k.wu[0], btu, j, lane, wm, au0);
+            store_64tile_k3_rot(rg, tid,    sm.k.wg[1]);
+            store_64tile_k3_rot(ru, rtid_u, sm.k.wu[1]);
+            __syncthreads();
+
+            if (kb + 1u < 28u) {
+                load_64tile_k3_rot(gw0 + uint64_t(kb + 1u) * 3072u, tid,    pol, rg);
+                load_64tile_k3_rot(uw0 + uint64_t(kb + 1u) * 3072u, rtid_u, pol, ru);
+            }
+            blk_mma_pmul1x<3u>(sm.k.wg[1], btg, j, lane, wm, ag1);
+            blk_mma_pmul1x<3u>(sm.k.wu[1], btu, j, lane, wm, au1);
+        }
+        __syncthreads();
+#else
         for (uint32_t kb = 0u; kb < 28u; kb++) {
             if (j < nr) {
                 float vg[4], vu[4];
@@ -918,6 +1253,7 @@ void kimi_moe_tp6_k1p5_fc1_2c_kernel(
             blk_mma_pmul1x<3u>(sm.k.wu[1], sm_btab_u, j, lane, wm, au1);
             __syncthreads();
         }
+#endif
 
         auto ep = [&](uint32_t c, const float ag[4], const float au[4]) {
             uint32_t col_o = (j << 4u) + (lane >> 2u);
@@ -978,11 +1314,300 @@ void kimi_moe_tp6_k1p5_fc1_2c_kernel(
     }
 }
 
-template <bool COMPACT>
+#if KIMI_TURBO_FC1_BTAB || defined(KIMI_FC1_BTAB_AB_TEST)
+// ============================================================================
+// 2c. --turbo Algebraic FP16 B-Table 2-Chunk Persistent FC1 (KIMI_TURBO_FC1_BTAB)
+//     Reads pre-packed FP16 B-table once per (row, kb) into double-buffered sm.b[2][512],
+//     overlaps per-warp cp.async weight loads with MMA across c=0/1 and kb=0..27 (28 CTA
+//     barriers/task), and scales each kb tile's FP32 accumulator by m_gate / m_up once per tile.
+//     Out-of-range / subnormal blocks replay exact FP32 WHT + expert scaling (Mixed=true).
+// ============================================================================
+__device__ __forceinline__ void fc1_btab_epilogue(
+    uint32_t c, const float ag[4], const float au[4], uint32_t nr, uint32_t j, uint32_t lane,
+    const __half* gate_sv, const __half* up_sv, const __half* down_su, float sm_g[8][132],
+    float sm_u[8][132], uint32_t* sm_btab, uint32_t* down_btab, uint32_t slot)
+{
+    const uint32_t col_o = (j << 4u) + (lane >> 2u);
+    const uint32_t r2    = (lane & 3u) << 1u;
+    if (r2 < nr) {
+        sm_g[r2][col_o]      = ag[0] * MUL1_SCALE;
+        sm_g[r2][col_o + 8u] = ag[2] * MUL1_SCALE;
+        sm_u[r2][col_o]      = au[0] * MUL1_SCALE;
+        sm_u[r2][col_o + 8u] = au[2] * MUL1_SCALE;
+    }
+    if (r2 + 1u < nr) {
+        sm_g[r2 + 1u][col_o]      = ag[1] * MUL1_SCALE;
+        sm_g[r2 + 1u][col_o + 8u] = ag[3] * MUL1_SCALE;
+        sm_u[r2 + 1u][col_o]      = au[1] * MUL1_SCALE;
+        sm_u[r2 + 1u][col_o + 8u] = au[3] * MUL1_SCALE;
+    }
+    __syncthreads();
+    if (j < nr) {
+        const uint32_t base = (c << 7u) + (lane << 2u);
+        const float4 gf = *reinterpret_cast<const float4*>(&sm_g[j][lane << 2u]);
+        const float4 uf = *reinterpret_cast<const float4*>(&sm_u[j][lane << 2u]);
+        float gv[4] = {gf.x, gf.y, gf.z, gf.w};
+        float uv[4] = {uf.x, uf.y, uf.z, uf.w};
+        wht128(gv, INV_SQRT128);
+        wht128(uv, INV_SQRT128);
+        const uint2 gsv2 = __ldg(reinterpret_cast<const uint2*>(gate_sv + base));
+        const uint2 usv2 = __ldg(reinterpret_cast<const uint2*>(up_sv   + base));
+        const uint2 dsu2 = __ldg(reinterpret_cast<const uint2*>(down_su + base));
+        const __half2* gsv = reinterpret_cast<const __half2*>(&gsv2);
+        const __half2* usv = reinterpret_cast<const __half2*>(&usv2);
+        const __half2* dsu = reinterpret_cast<const __half2*>(&dsu2);
+        float a[4];
+        a[0] = situ_join_f32(gv[0] * __half2float(gsv[0].x), uv[0] * __half2float(usv[0].x),
+                             KIMI_SITU_BETA, KIMI_SITU_LIN_BETA) * __half2float(dsu[0].x);
+        a[1] = situ_join_f32(gv[1] * __half2float(gsv[0].y), uv[1] * __half2float(usv[0].y),
+                             KIMI_SITU_BETA, KIMI_SITU_LIN_BETA) * __half2float(dsu[0].y);
+        a[2] = situ_join_f32(gv[2] * __half2float(gsv[1].x), uv[2] * __half2float(usv[1].x),
+                             KIMI_SITU_BETA, KIMI_SITU_LIN_BETA) * __half2float(dsu[1].x);
+        a[3] = situ_join_f32(gv[3] * __half2float(gsv[1].y), uv[3] * __half2float(usv[1].y),
+                             KIMI_SITU_BETA, KIMI_SITU_LIN_BETA) * __half2float(dsu[1].y);
+        wht128(a, INV_SQRT128);
+        store_bfrag(sm_btab, j, lane, a);
+    }
+    __syncthreads();
+    if ((lane >> 2u) < nr) {
+        uint32_t* dst = down_btab + (uint64_t(slot) * 4u + c) * 512u;
+        const uint32_t off = j * 64u + (lane << 1u);
+        *reinterpret_cast<uint2*>(&dst[off]) = *reinterpret_cast<const uint2*>(&sm_btab[off]);
+    }
+}
+
+__device__ __forceinline__ void fc1_cp_async_warp_weights(
+    uint32_t* words, const uint8_t* src, uint32_t j, uint32_t lane)
+{
+    if (lane < 24u) {
+        const uint32_t u   = lane / 3u;
+        const uint32_t vec = lane - 3u * u;
+        cp_async16(reinterpret_cast<uint4*>(words) + lane,
+                   src + ((u * 8u + j) * 3u + vec) * 16u);
+    }
+}
+
+template <bool Mixed>
+__device__ __forceinline__ void fc1_scaled_tile(
+    const uint32_t* weights, const uint32_t* btab, uint32_t lane, const WordMap& wm,
+    float scale, uint32_t fp32_pair, float acc[4])
+{
+    float tile[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    if constexpr (Mixed) {
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            if (fp32_pair & (1u << (i & 1))) tile[i] = acc[i];
+        }
+    }
+#pragma unroll
+    for (uint32_t u = 0u; u < 8u; ++u) {
+        uint32_t fa[4];
+        decode_tile_pmul1x_f16<3u>(weights + u * 12u, wm, fa);
+        const uint2 b = *reinterpret_cast<const uint2*>(btab + u * 64u + (lane << 1u));
+        uint32_t fb[2] = {b.x, b.y};
+        mma_m16n8k16_f16(tile, fa, fb);
+    }
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        acc[i] = (Mixed && (fp32_pair & (1u << (i & 1)))) ? tile[i] : fmaf(scale, tile[i], acc[i]);
+    }
+}
+
+struct Fc1BtabShared {
+    alignas(16) uint32_t b[2][512];         // 4,096 B
+    alignas(16) uint32_t gate[2][8][96];    // 6,144 B (double-buffered per-warp cp.async weights)
+    alignas(16) uint32_t up[2][8][96];      // 6,144 B -> Total 16,384 B
+};
+
+template <bool Mixed>
+__device__ __forceinline__ void fc1_btab_chunks(
+    const uint32_t* packed, const uint32_t* signs, const uint8_t* chunk, const __half2* mgu, uint32_t nr, uint32_t rid,
+    uint32_t j, uint32_t lane, uint32_t row_mask, const WordMap& wm, Fc1BtabShared& sm,
+    float ag[2][4], float au[2][4])
+{
+    const uint32_t b_off = (lane >> 2u) * 64u + j * 8u + (lane & 3u) * 2u;
+
+    // Prologue: prefetch (kb=0, c=0) weights into buffer 0.
+    fc1_cp_async_warp_weights(sm.gate[0][j], chunk + OFF_GATE_CODES, j, lane);
+    fc1_cp_async_warp_weights(sm.up[0][j],   chunk + OFF_UP_CODES,   j, lane);
+    cp_async_commit();
+
+    for (uint32_t kb = 0u; kb < 28u; ++kb) {
+        uint32_t fp32_rows = 0u;
+        if constexpr (Mixed) fp32_rows = __ballot_sync(0xFFFFFFFFu, row_mask & (1u << kb));
+        const uint32_t fp32_pair = (fp32_rows >> ((lane & 3u) * 2u)) & 3u;
+        uint32_t* const gate_b = sm.b[Mixed ? 0u : (kb & 1u)];
+        uint32_t* const up_b   = Mixed ? sm.b[1] : gate_b;
+        const uint2* row = reinterpret_cast<const uint2*>(packed + (uint64_t(rid) * 28u + kb) * 64u);
+        const float2 m   = __half22float2(__ldg(mgu + kb));
+
+        if (Mixed && (fp32_rows & (1u << j))) {
+            float vg[4], vu[4];
+            moe_dec_wht_values(__ldg(row + lane), signs, kb, vg);
+#pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                vu[i] = vg[i] * m.y;
+                vg[i] *= m.x;
+            }
+            store_bfrag(gate_b, j, lane, vg);
+            store_bfrag(up_b, j, lane, vu);
+        } else if (j < nr || kb < 2u) {
+            const uint2 v = (j < nr) ? __ldg(row + lane) : make_uint2(0u, 0u);
+            *reinterpret_cast<uint2*>(gate_b + b_off) = v;
+            if constexpr (Mixed) *reinterpret_cast<uint2*>(up_b + b_off) = v;
+        }
+        __syncthreads();  // all eight B rows visible; previous kb's buf 1 reads complete
+
+        // c = 0: wait for buf 0, prefetch (kb, c=1) into buf 1, compute c=0 MMA.
+        cp_async_wait<0>();
+        __syncwarp();
+        const uint8_t* blk1 = chunk + (28u + kb) * 3072u;
+        fc1_cp_async_warp_weights(sm.gate[1][j], blk1 + OFF_GATE_CODES, j, lane);
+        fc1_cp_async_warp_weights(sm.up[1][j],   blk1 + OFF_UP_CODES,   j, lane);
+        cp_async_commit();
+        fc1_scaled_tile<Mixed>(sm.gate[0][j], gate_b, lane, wm, m.x, fp32_pair, ag[0]);
+        fc1_scaled_tile<Mixed>(sm.up[0][j],   up_b,   lane, wm, m.y, fp32_pair, au[0]);
+
+        // c = 1: wait for buf 1 (buf 0 is now free), prefetch (kb+1, c=0) into buf 0, compute c=1 MMA.
+        cp_async_wait<0>();
+        __syncwarp();
+        if (kb + 1u < 28u) {
+            const uint8_t* blk_next = chunk + (kb + 1u) * 3072u;
+            fc1_cp_async_warp_weights(sm.gate[0][j], blk_next + OFF_GATE_CODES, j, lane);
+            fc1_cp_async_warp_weights(sm.up[0][j],   blk_next + OFF_UP_CODES,   j, lane);
+            cp_async_commit();
+        }
+        fc1_scaled_tile<Mixed>(sm.gate[1][j], gate_b, lane, wm, m.x, fp32_pair, ag[1]);
+        fc1_scaled_tile<Mixed>(sm.up[1][j],   up_b,   lane, wm, m.y, fp32_pair, au[1]);
+
+        if constexpr (Mixed) __syncthreads();
+    }
+}
+
+template <bool COMPACT, bool USE_PDL>
+__global__ __maxnreg__(56)
+void kimi_moe_fc1_btab_kernel(
+    const uint32_t* __restrict__ packed,
+    const uint32_t* __restrict__ signs,
+    const uint8_t* __restrict__ moe_blobs,
+    const ActiveExpertGroup* __restrict__ groups,
+    const uint32_t* __restrict__ d_num_groups,
+    uint32_t* __restrict__ down_btab,
+    const __half* __restrict__ mags
+#if KIMI_MOE_DOWN_Q1417
+    , float* __restrict__ q_slab, uint32_t q_rows
+#endif
+    )
+{
+    using LY = MoeBlobLayout<COMPACT>;
+    if constexpr (USE_PDL) pdl_wait();
+#if KIMI_MOE_DOWN_Q1417
+    if (q_slab != nullptr) moe_dec_q1417_clear(q_slab, q_rows);
+#endif
+    const uint32_t tasks = *d_num_groups * 2u;
+    if (tasks == 0u) return;
+
+    __shared__ uint32_t row_masks[8];
+    const uint32_t j = threadIdx.x >> 5u, lane = threadIdx.x & 31u;
+    const WordMap wm = map_word_pair<3u>(lane);
+    __shared__ union {
+        Fc1BtabShared k;
+        struct {
+            alignas(16) float g[8][132], u[8][132];
+            alignas(16) uint32_t out[512];
+        } ep;
+    } sm;
+
+    for (uint32_t task = blockIdx.x; task < tasks; task += gridDim.x) {
+        const uint32_t slot = task >> 1u, c0 = (task & 1u) * 2u;
+        const ActiveExpertGroup& grp = groups[slot];
+        const uint32_t nr = grp.nr, eid = grp.expert_id;
+        const uint32_t rid = (j < nr) ? grp.row_ids[j] : 0u;
+        const uint8_t* blob  = moe_blobs + uint64_t(eid) * LY::STRIDE;
+        const uint8_t* chunk = blob + uint64_t(c0) * 28u * 3072u;
+        const __half2* mgu   = reinterpret_cast<const __half2*>(mags + uint64_t(eid) * MOE_DEC_MAG_STRIDE);
+
+        float ag[2][4] = {}, au[2][4] = {};
+        const uint32_t* formats = packed + KIMI_MAX_DECODE_M * KIMI_ROUTED_HIDDEN / 2u;
+        const uint32_t mask = __ballot_sync(0xFFFFFFFFu, j < nr && lane < 28u && formats[rid * 28u + lane] != 0u);
+        if (lane == 0u) row_masks[j] = mask;
+        if (__syncthreads_or(mask != 0u)) {
+            const uint32_t row_mask = (lane < nr) ? row_masks[lane] : 0u;
+            fc1_btab_chunks<true>(packed, signs, chunk, mgu, nr, rid, j, lane, row_mask, wm, sm.k, ag, au);
+        } else {
+            fc1_btab_chunks<false>(packed, signs, chunk, mgu, nr, rid, j, lane, 0u, wm, sm.k, ag, au);
+        }
+        __syncthreads();  // release sm.k union to epilogue
+
+        const __half* sc = reinterpret_cast<const __half*>(blob + OFF_SCALES_F16);
+#pragma unroll
+        for (int c = 0; c < 2; ++c) {
+            if constexpr (USE_PDL) {
+                if (c == 1 && task + gridDim.x >= tasks) pdl_launch_dependents();
+            }
+            fc1_btab_epilogue(c0 + c, ag[c], au[c], nr, j, lane, sc + LY::GATE_SV, sc + LY::UP_SV,
+                              sc + LY::DOWN_SU, sm.ep.g, sm.ep.u, sm.ep.out, down_btab, slot);
+            if (c == 0 || task + gridDim.x < tasks) __syncthreads();
+        }
+    }
+}
+
+template <bool COMPACT, typename... Q>
+static void moe_fc1_btab_launch(
+    const MoeDecodeWht& mode, const uint8_t* blobs, const ActiveExpertGroup* groups,
+    const uint32_t* ng, uint32_t max_groups, uint32_t* out, cudaStream_t stream, Q... q)
+{
+    const dim3 grid(min(max_groups * 2u, 192u));
+    const bool pdl = max_groups * 14u <= KIMI_PDL_MAX_MOE_TASKS;
+    (void)launch_pdl_if(pdl, grid, dim3(256u), 0u, stream,
+                        pdl ? kimi_moe_fc1_btab_kernel<COMPACT, true> : kimi_moe_fc1_btab_kernel<COMPACT, false>,
+                        reinterpret_cast<const uint32_t*>(mode.x_wht), mode.sign_in_mask, blobs,
+                        groups, ng, out, mode.mags, q...);
+}
+
+void launch_moe_tp6_k1p5_fc1_fused(
+    const __nv_bfloat16* x, const uint8_t* blobs, const ActiveExpertGroup* groups, const uint32_t* ng,
+    uint32_t max_groups, uint32_t* out, cudaStream_t stream, MoeFc1Mode mode, MoeLayout layout,
+    float* moe_partials, uint32_t partial_rows)
+{
+    if (!mode.packed_fc1 || !moe_dec_prewht_on(mode.wht)) {
+        launch_moe_tp6_k1p5_fc1_fused(x, blobs, groups, ng, max_groups, out, stream, mode.wht, layout,
+                                      moe_partials, partial_rows);
+        return;
+    }
+#if !KIMI_MOE_DOWN_Q1417
+    (void)moe_partials;
+    (void)partial_rows;
+#endif
+    auto run = [&](auto... q) {
+        if (layout == MoeLayout::Compact) {
+            moe_fc1_btab_launch<true>(*mode.wht, blobs, groups, ng, max_groups, out, stream, q...);
+        } else {
+            moe_fc1_btab_launch<false>(*mode.wht, blobs, groups, ng, max_groups, out, stream, q...);
+        }
+    };
+#if KIMI_MOE_DOWN_Q1417
+    if (max_groups == 0u) {
+        if (moe_partials != nullptr && partial_rows > 0u) {
+            (void)cudaMemset2DAsync(moe_partials, MOE_DEC_Q_ROW_WORDS * 4u, 0, MOE_DEC_Q_CLEAR_WORDS * 4u,
+                                    partial_rows, stream);
+        }
+        return;
+    }
+    run(moe_partials, moe_partials != nullptr ? partial_rows : 0u);
+#else
+    if (max_groups == 0u) return;
+    run();
+#endif
+}
+#endif  // KIMI_TURBO_FC1_BTAB || defined(KIMI_FC1_BTAB_AB_TEST)
+
+// `q...` is empty, or (KIMI_MOE_DOWN_Q1417 builds) the partials slab and row count whose Q14.17 words FC1 clears.
+template <bool COMPACT, typename... Q>
 static void moe_fc1_fused_launch(
     const __nv_bfloat16* x_latent, const uint8_t* moe_blobs, const ActiveExpertGroup* groups,
     const uint32_t* d_num_groups, uint32_t max_groups, uint32_t* down_btab, cudaStream_t stream,
-    bool pre, const float* x_wht, const __half* mags)
+    bool pre, const float* x_wht, const __half* mags, Q... q)
 {
     // Phase 2a B1: kimi_moe_tp6_k1p5_fc1_2c_kernel is 1D persistent over [0..ng*2),
     // with no upper bound on ng; removing `&& max_groups <= 96u` fixes the B=7..16 cliff.
@@ -993,20 +1618,20 @@ static void moe_fc1_fused_launch(
             (void)launch_pdl(grid, dim3(256u), 0u, stream,
                              pre ? kimi_moe_tp6_k1p5_fc1_2c_kernel<true, COMPACT, true>
                                  : kimi_moe_tp6_k1p5_fc1_2c_kernel<false, COMPACT, true>,
-                             x_latent, moe_blobs, groups, d_num_groups, down_btab, x_wht, mags);
+                             x_latent, moe_blobs, groups, d_num_groups, down_btab, x_wht, mags, q...);
         } else if (pre) {
             kimi_moe_tp6_k1p5_fc1_2c_kernel<true, COMPACT, false><<<grid, 256u, 0u, stream>>>(
-                x_latent, moe_blobs, groups, d_num_groups, down_btab, x_wht, mags);
+                x_latent, moe_blobs, groups, d_num_groups, down_btab, x_wht, mags, q...);
         } else {
             kimi_moe_tp6_k1p5_fc1_2c_kernel<false, COMPACT, false><<<grid, 256u, 0u, stream>>>(
-                x_latent, moe_blobs, groups, d_num_groups, down_btab, x_wht, mags);
+                x_latent, moe_blobs, groups, d_num_groups, down_btab, x_wht, mags, q...);
         }
         return;
     }
     (void)launch_pdl(dim3(min(max_groups * 4u, 192u)), dim3(256u), 0u, stream,
                      pre ? kimi_moe_tp6_k1p5_fc1_fused_kernel<true, COMPACT>
                          : kimi_moe_tp6_k1p5_fc1_fused_kernel<false, COMPACT>,
-                     x_latent, moe_blobs, groups, d_num_groups, down_btab, x_wht, mags);
+                     x_latent, moe_blobs, groups, d_num_groups, down_btab, x_wht, mags, q...);
 }
 
 void launch_moe_tp6_k1p5_fc1_fused(
@@ -1018,19 +1643,40 @@ void launch_moe_tp6_k1p5_fc1_fused(
     uint32_t* down_btab,
     cudaStream_t stream,
     const MoeDecodeWht* wht,
-    MoeLayout layout)
+    MoeLayout layout,
+    float* moe_partials,
+    uint32_t partial_rows)
 {
-    if (max_groups == 0u) return;
+#if !KIMI_MOE_DOWN_Q1417
+    (void)moe_partials;
+    (void)partial_rows;
+#endif
     const bool pre      = moe_dec_prewht_on(wht);
     const float* x_wht  = pre ? wht->x_wht : nullptr;
     const __half* mags  = pre ? wht->mags : nullptr;
-    if (layout == MoeLayout::Compact) {
-        moe_fc1_fused_launch<true>(x_latent, moe_blobs, groups, d_num_groups, max_groups, down_btab, stream,
-                                   pre, x_wht, mags);
-    } else {
-        moe_fc1_fused_launch<false>(x_latent, moe_blobs, groups, d_num_groups, max_groups, down_btab, stream,
-                                    pre, x_wht, mags);
+    auto run = [&](auto... q) {
+        if (layout == MoeLayout::Compact) {
+            moe_fc1_fused_launch<true>(x_latent, moe_blobs, groups, d_num_groups, max_groups, down_btab, stream,
+                                       pre, x_wht, mags, q...);
+        } else {
+            moe_fc1_fused_launch<false>(x_latent, moe_blobs, groups, d_num_groups, max_groups, down_btab, stream,
+                                        pre, x_wht, mags, q...);
+        }
+    };
+#if KIMI_MOE_DOWN_Q1417
+    if (max_groups == 0u) {
+        // No FC1 launch: clear the accumulators here so the consumer of an empty Down still reads zeros.
+        if (moe_partials != nullptr && partial_rows > 0u) {
+            (void)cudaMemset2DAsync(moe_partials, MOE_DEC_Q_ROW_WORDS * 4u, 0, MOE_DEC_Q_CLEAR_WORDS * 4u,
+                                    partial_rows, stream);
+        }
+        return;
     }
+    run(moe_partials, moe_partials != nullptr ? partial_rows : 0u);
+#else
+    if (max_groups == 0u) return;
+    run();
+#endif
 }
 
 // ============================================================================
@@ -1041,7 +1687,19 @@ void launch_moe_tp6_k1p5_fc1_fused(
 // ============================================================================
 // POSTWHT (deterministic partials only): the epilogue writes g * m_e[ob] * y (no wht128, no down_sv read);
 // the k-sum consumer applies signs.out * WHT128 once per row and 128-column block.
+// Q14 (KIMI_MOE_DOWN_Q1417 builds): out_buf is the same partials slab, but each pick's values are added into its
+// row's integer accumulators (moe_dec_q1417_add) instead of being stored in the pick's top-k slot.
+// INDEXED / HALF (KIMI_MOE_DOWN_PIPELINED builds): the group list is d_num_groups[1..] (count in d_num_groups[0]) /
+// only the 7 chunks of column half HALF run.
+#if KIMI_MOE_DOWN_Q1417 && KIMI_MOE_DOWN_PIPELINED
+template <bool NONDET, bool POSTWHT, bool COMPACT, bool USE_PDL, bool Q14, bool INDEXED = false, int HALF = -1>
+#elif KIMI_MOE_DOWN_Q1417
+template <bool NONDET, bool POSTWHT, bool COMPACT, bool USE_PDL, bool Q14>
+#elif KIMI_MOE_DOWN_PIPELINED
+template <bool NONDET, bool POSTWHT, bool COMPACT, bool USE_PDL, bool INDEXED = false, int HALF = -1>
+#else
 template <bool NONDET, bool POSTWHT, bool COMPACT, bool USE_PDL>
+#endif
 __global__ __maxnreg__(56)
 void kimi_moe_tp6_k1p5_down_opt_kernel(
     const uint32_t* __restrict__ down_btab,
@@ -1051,9 +1709,20 @@ void kimi_moe_tp6_k1p5_down_opt_kernel(
     float* __restrict__ out_buf,
     const __half* __restrict__ mags)              // POSTWHT only: [896, MOE_DEC_MAG_STRIDE]
 {
+#if !KIMI_MOE_DOWN_Q1417
+    constexpr bool Q14 = false;
+#endif
     static_assert(!(NONDET && POSTWHT), "Post-WHT Down needs the deterministic partial buffer");
+    static_assert(!(NONDET && Q14), "Q14.17 accumulation replaces the deterministic partial buffer");
+    // The Q14.17 Post-WHT epilogue takes the raw MMA sums and applies gate * (m_e[ob] * MUL1_SCALE), the prefill v7
+    // Down scatter's addend; every other form stages acc * MUL1_SCALE.
+    constexpr float kOutScale = (Q14 && POSTWHT) ? 1.0f : MUL1_SCALE;
     constexpr uint32_t OB_PER_CTA = 2u;
+#if KIMI_MOE_DOWN_PIPELINED
+    constexpr uint32_t CHUNKS = HALF < 0 ? 14u : 7u;
+#else
     constexpr uint32_t CHUNKS     = 14u;  // 28 / 2 = 14 -> 256 cols/chunk * 14 = 3584!
+#endif
     if constexpr (USE_PDL) pdl_wait();
     uint32_t ng = *d_num_groups;
     uint32_t total_tasks = ng * CHUNKS;
@@ -1078,6 +1747,10 @@ void kimi_moe_tp6_k1p5_down_opt_kernel(
     if (blockIdx.x >= total_tasks) return;
     uint32_t slot = blockIdx.x / CHUNKS;
     uint32_t qob  = blockIdx.x - slot * CHUNKS;
+#if KIMI_MOE_DOWN_PIPELINED
+    if constexpr (HALF == 1) qob += CHUNKS;
+    if constexpr (INDEXED) slot = d_num_groups[1u + slot];
+#endif
     const ActiveExpertGroup* grp_cur = &groups[slot];
     const uint8_t* wbase = moe_blobs + uint64_t(grp_cur->expert_id) * MoeBlobLayout<COMPACT>::STRIDE
                          + OFF_DOWN_CODES + uint64_t(qob * OB_PER_CTA) * 4u * 3072u;
@@ -1128,6 +1801,10 @@ void kimi_moe_tp6_k1p5_down_opt_kernel(
         if (has_nxt) {
             nxt_slot = nxt_task / CHUNKS;
             nxt_qob  = nxt_task - nxt_slot * CHUNKS;
+#if KIMI_MOE_DOWN_PIPELINED
+            if constexpr (HALF == 1) nxt_qob += CHUNKS;
+            if constexpr (INDEXED) nxt_slot = d_num_groups[1u + nxt_slot];
+#endif
             grp_nxt  = &groups[nxt_slot];
             nxt_wbase = moe_blobs + uint64_t(grp_nxt->expert_id) * MoeBlobLayout<COMPACT>::STRIDE
                       + OFF_DOWN_CODES + uint64_t(nxt_qob * OB_PER_CTA) * 4u * 3072u;
@@ -1139,6 +1816,42 @@ void kimi_moe_tp6_k1p5_down_opt_kernel(
         auto run_epilogue = [&](uint32_t ob) {
             if (j_live) {
                 uint32_t base = (ob << 7u) + (lane << 2u);
+#if KIMI_MOE_DOWN_Q1417
+                if constexpr (Q14) {
+                    int32_t* row_q = reinterpret_cast<int32_t*>(out_buf) + uint64_t(my_rid) * MOE_DEC_Q_ROW_WORDS;
+                    float v[4];
+                    if constexpr (POSTWHT) {
+                        // Lane l takes columns l + 32 i, so each red.add instruction covers one 128 B line.
+                        const float s = my_gate * (__half2float(__ldg(mag_d + ob)) * MUL1_SCALE);
+#pragma unroll
+                        for (uint32_t i = 0u; i < 4u; i++) v[i] = sm_out[j][lane + 32u * i] * s;
+                        moe_dec_q1417_add(row_q, ob, (ob << 7u) + lane, 32u, v);
+                    } else {
+                        const float4 f = *reinterpret_cast<const float4*>(&sm_out[j][lane << 2u]);
+                        v[0] = f.x; v[1] = f.y; v[2] = f.z; v[3] = f.w;
+                        wht128(v, INV_SQRT128);
+                        uint2 dsv2;
+                        if constexpr (COMPACT) {
+                            dsv2 = moe_cs_scale4(moe_blobs, sc_d, MOE_CS_DOWN_SV, base);
+                        } else {
+                            dsv2 = __ldg(reinterpret_cast<const uint2*>(down_sv + base));
+                        }
+                        const __half2* dsv = reinterpret_cast<const __half2*>(&dsv2);
+                        v[0] = v[0] * __half2float(dsv[0].x) * my_gate;
+                        v[1] = v[1] * __half2float(dsv[0].y) * my_gate;
+                        v[2] = v[2] * __half2float(dsv[1].x) * my_gate;
+                        v[3] = v[3] * __half2float(dsv[1].y) * my_gate;
+                        // Back through this warp's own sm_out row (only this warp reads it, and every lane has
+                        // read its float4 before the WHT shuffles) into the line-per-instruction column order.
+                        *reinterpret_cast<float4*>(&sm_out[j][lane << 2u]) = make_float4(v[0], v[1], v[2], v[3]);
+                        __syncwarp();
+#pragma unroll
+                        for (uint32_t i = 0u; i < 4u; i++) v[i] = sm_out[j][lane + 32u * i];
+                        moe_dec_q1417_add(row_q, ob, (ob << 7u) + lane, 32u, v);
+                    }
+                    return;
+                }
+#endif
                 float4 f = *reinterpret_cast<const float4*>(&sm_out[j][lane << 2u]);
                 if constexpr (POSTWHT) {
                     const float gm = my_gate * __half2float(__ldg(mag_d + ob));
@@ -1196,12 +1909,12 @@ void kimi_moe_tp6_k1p5_down_opt_kernel(
             blk_mma_pmul1x<3u>(sm_wt[1], sm_btab[3], j, lane, wm, acc);
             store_64tile_k3_rot(rw0, tid, sm_wt[0]);  // ob1,kb=0 -> sm_wt[0]
             if (r2 < nr) {
-                sm_out[r2][col_o]      = acc[0] * MUL1_SCALE;
-                sm_out[r2][col_o + 8u] = acc[2] * MUL1_SCALE;
+                sm_out[r2][col_o]      = acc[0] * kOutScale;
+                sm_out[r2][col_o + 8u] = acc[2] * kOutScale;
             }
             if (r2 + 1u < nr) {
-                sm_out[r2 + 1u][col_o]      = acc[1] * MUL1_SCALE;
-                sm_out[r2 + 1u][col_o + 8u] = acc[3] * MUL1_SCALE;
+                sm_out[r2 + 1u][col_o]      = acc[1] * kOutScale;
+                sm_out[r2 + 1u][col_o + 8u] = acc[3] * kOutScale;
             }
             __syncthreads();
             run_epilogue(ob0);
@@ -1228,12 +1941,12 @@ void kimi_moe_tp6_k1p5_down_opt_kernel(
             if (has_nxt) load_64tile_k3_rot(nxt_wbase + 3072u, tid, pol, rw1);
             blk_mma_pmul1x<3u>(sm_wt[1], sm_btab[3], j, lane, wm, acc);
             if (r2 < nr) {
-                sm_out[r2][col_o]      = acc[0] * MUL1_SCALE;
-                sm_out[r2][col_o + 8u] = acc[2] * MUL1_SCALE;
+                sm_out[r2][col_o]      = acc[0] * kOutScale;
+                sm_out[r2][col_o + 8u] = acc[2] * kOutScale;
             }
             if (r2 + 1u < nr) {
-                sm_out[r2 + 1u][col_o]      = acc[1] * MUL1_SCALE;
-                sm_out[r2 + 1u][col_o + 8u] = acc[3] * MUL1_SCALE;
+                sm_out[r2 + 1u][col_o]      = acc[1] * kOutScale;
+                sm_out[r2 + 1u][col_o + 8u] = acc[3] * kOutScale;
             }
             __syncthreads();
             if constexpr (USE_PDL) {
@@ -1251,6 +1964,9 @@ void kimi_moe_tp6_k1p5_down_opt_kernel(
 
 // sign_out_mask != nullptr: partials are Post-WHT Down pre-transform values; each warp owns one 128-column
 // block (col = 256 * blockIdx.x + 128 * warp + 4 * lane) and finalizes it with signs.out * WHT128.
+#if KIMI_C1_SHORT_UNFUSED
+template<bool PadWireRows>
+#endif
 __global__ __launch_bounds__(64, 8)
 void kimi_moe_reduce_topk16_f32_kernel(
     const float* __restrict__ partials,          // [M, 16, 3584]
@@ -1262,6 +1978,17 @@ void kimi_moe_reduce_topk16_f32_kernel(
 {
     uint32_t M = d_state ? d_state->active_rows : explicit_m;
     uint32_t row = blockIdx.y;
+#if KIMI_C1_SHORT_UNFUSED
+    if constexpr (PadWireRows) {
+        if (row >= M) {
+            // Each CTA covers exactly 256 columns. Mirror the fused collective's inactive wire rows.
+            pdl_wait();
+            reinterpret_cast<float4*>(out_accum)[uint64_t(row) * (KIMI_ROUTED_HIDDEN / 4u) +
+                                                  blockIdx.x * 64u + threadIdx.x] = make_float4(0.f, 0.f, 0.f, 0.f);
+            return;
+        }
+    }
+#endif
     if (row >= M) return;
     uint32_t col = (blockIdx.x * 64u + threadIdx.x) * 4u;
     if (col >= KIMI_ROUTED_HIDDEN) return;
@@ -1286,6 +2013,191 @@ void kimi_moe_reduce_topk16_f32_kernel(
     *reinterpret_cast<float4*>(out_accum + uint64_t(row) * KIMI_ROUTED_HIDDEN + col) = acc;
 }
 
+#if KIMI_MOE_DOWN_Q1417
+// Q14.17 form of the reduce above: one read of the row's accumulators per column (moe_dec_q1417_fold), same grid.
+__global__ __launch_bounds__(64, 8)
+void kimi_moe_reduce_q1417_kernel(
+    const float* __restrict__ partials,          // [M, 16, 3584] slab holding the Q14.17 row accumulators
+    float* __restrict__ out_accum,               // [M, 3584]
+    const KimiStepState* __restrict__ d_state,
+    uint32_t explicit_m,
+    const uint32_t* __restrict__ sign_out_mask)
+{
+    const uint32_t M   = d_state ? d_state->active_rows : explicit_m;
+    const uint32_t row = blockIdx.y;
+    if (row >= M) return;
+    const uint32_t col = (blockIdx.x * 64u + threadIdx.x) * 4u;
+    pdl_wait();
+    pdl_launch_dependents();
+    const float4 v = moe_dec_q1417_fold(partials + uint64_t(row) * MOE_DEC_Q_ROW_WORDS, col >> 7u, sign_out_mask);
+    *reinterpret_cast<float4*>(out_accum + uint64_t(row) * KIMI_ROUTED_HIDDEN + col) = v;
+}
+#endif
+
+#if KIMI_C1_SHORT_UNFUSED && KIMI_MOE_DOWN_Q1417
+// Short unfused C=1 fold of Q14.17 builds (launch_short_routed_fold): the reduce above for active rows and zeros for
+// the launch's padded rows, which is what the fused routed c_ms puts on the wire for inactive rows.
+__global__ __launch_bounds__(64, 8)
+void kimi_moe_reduce_q1417_padded_kernel(
+    const float* __restrict__ partials,          // [M, 16, 3584] slab holding the Q14.17 row accumulators
+    float* __restrict__ out_accum,               // [rows, 3584]
+    const KimiStepState* __restrict__ d_state,
+    uint32_t explicit_m,
+    const uint32_t* __restrict__ sign_out_mask)
+{
+    const uint32_t M   = d_state ? d_state->active_rows : explicit_m;
+    const uint32_t row = blockIdx.y;
+    const uint32_t col = (blockIdx.x * 64u + threadIdx.x) * 4u;
+    if (row >= M) {
+        pdl_wait();
+        *reinterpret_cast<float4*>(out_accum + uint64_t(row) * KIMI_ROUTED_HIDDEN + col) =
+            make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+        return;
+    }
+    pdl_wait();
+    pdl_launch_dependents();
+    const float4 v = moe_dec_q1417_fold(partials + uint64_t(row) * MOE_DEC_Q_ROW_WORDS, col >> 7u, sign_out_mask);
+    *reinterpret_cast<float4*>(out_accum + uint64_t(row) * KIMI_ROUTED_HIDDEN + col) = v;
+}
+#endif
+
+#if KIMI_MOE_DOWN_PIPELINED && KIMI_MOE_DOWN_Q1417
+// One-row pipeline fold (launch_down_half_fold) of Q14.17 builds: the reduce above over the 1792 columns from col0, a
+// multiple of 128, so lane l still owns column 4 * l of its 128-column block as moe_dec_q1417_fold expects.
+__global__ __launch_bounds__(64, 8)
+void kimi_moe_reduce_q1417_cols_kernel(
+    const float* __restrict__ partials,          // [M, 16, 3584] slab holding the Q14.17 row accumulators
+    float* __restrict__ out_accum,               // [M, 3584]
+    const KimiStepState* __restrict__ d_state,
+    uint32_t explicit_m,
+    const uint32_t* __restrict__ sign_out_mask,
+    uint32_t col0)
+{
+    const uint32_t M   = d_state ? d_state->active_rows : explicit_m;
+    const uint32_t row = blockIdx.y;
+    if (row >= M) return;
+    const uint32_t col = col0 + (blockIdx.x * 64u + threadIdx.x) * 4u;
+    pdl_wait();
+    pdl_launch_dependents();
+    const float4 v = moe_dec_q1417_fold(partials + uint64_t(row) * MOE_DEC_Q_ROW_WORDS, col >> 7u, sign_out_mask);
+    *reinterpret_cast<float4*>(out_accum + uint64_t(row) * KIMI_ROUTED_HIDDEN + col) = v;
+}
+#endif
+
+#if KIMI_MOE_DOWN_PIPELINED
+// Template arguments of the pipeline's Down and fold launches: the Q14 flag of KIMI_MOE_DOWN_Q1417 builds (the slab
+// always holds the Q14.17 accumulators there) and the non-padded reduce of KIMI_C1_SHORT_UNFUSED builds.
+#if KIMI_MOE_DOWN_Q1417
+#define KIMI_PIPE_Q14 true,
+#else
+#define KIMI_PIPE_Q14
+#endif
+#if KIMI_C1_SHORT_UNFUSED
+#define KIMI_PIPE_REDUCE kimi_moe_reduce_topk16_f32_kernel<false>
+#else
+#define KIMI_PIPE_REDUCE kimi_moe_reduce_topk16_f32_kernel
+#endif
+#endif
+
+#if KIMI_MOE_DOWN_PIPELINED
+// One warp classifies 32 groups. A group that straddles the boundary writes both
+// halves in the first launch, so every group still streams its weights exactly once.
+__global__ void partition_down_groups(const ActiveExpertGroup* groups, const uint32_t* ng,
+                                      DownPiece* pieces, const KimiStepState* state, uint32_t rows) {
+    const uint32_t cut = (rows + 1u) / 2u;
+    const uint32_t active = state ? state->active_rows : rows;
+    const uint32_t lane = threadIdx.x & 31u;
+    uint32_t counts[2] = {};
+    for (uint32_t base = 0; base < *ng; base += blockDim.x) {
+        const uint32_t g = base + threadIdx.x;
+        bool first = false;
+        if (g < *ng) {
+            for (uint32_t j = 0; j < groups[g].nr; ++j) first |= groups[g].row_ids[j] < cut;
+        }
+        for (uint32_t p = 0; p < 2; ++p) {
+            const bool take = g < *ng && (first == (p == 0));
+            const uint32_t mask = __ballot_sync(0xffffffffu, take);
+            const uint32_t start = counts[p];
+            counts[p] += __popc(mask);
+            if (take) pieces[p].slots[1u + start + __popc(mask & ((1u << lane) - 1u))] = g;
+        }
+    }
+    __syncthreads();
+    if (threadIdx.x < 2) {
+        pieces[threadIdx.x].slots[0] = counts[threadIdx.x];
+        pieces[threadIdx.x].state.active_rows = threadIdx.x ? active - min(active, cut) : min(active, cut);
+    }
+}
+
+void launch_down_partition(const DownInputs& d, DownPiece* pieces, const KimiStepState* state,
+                           uint32_t rows, cudaStream_t st) {
+    partition_down_groups<<<1, 32, 0, st>>>(d.groups, d.ng, pieces, state, rows);
+}
+
+template<bool COMPACT, bool POST>
+static void indexed_down(const DownInputs& d, const DownPiece* piece, cudaStream_t st) {
+    kimi_moe_tp6_k1p5_down_opt_kernel<false, POST, COMPACT, false, KIMI_PIPE_Q14 true>
+        <<<min(192u, 14u * d.max_groups), 256, 0, st>>>(
+            d.btab, d.blobs, d.groups, piece->slots, d.partials, POST ? d.wht->mags : nullptr);
+}
+
+void launch_down_piece(const DownInputs& d, const DownPiece* piece, cudaStream_t st) {
+    const bool post = moe_dec_postwht_mask(d.wht) != nullptr;
+    if (d.layout == MoeLayout::Compact) {
+        if (post) indexed_down<true, true>(d, piece, st);
+        else indexed_down<true, false>(d, piece, st);
+    } else {
+        if (post) indexed_down<false, true>(d, piece, st);
+        else indexed_down<false, false>(d, piece, st);
+    }
+}
+
+template<bool COMPACT, bool POST>
+static void down_half(const DownInputs& d, uint32_t half, cudaStream_t st) {
+    const uint32_t grid = min(192u, 7u * d.max_groups);
+    const __half* mags = POST ? d.wht->mags : nullptr;
+    if (half == 0u)
+        kimi_moe_tp6_k1p5_down_opt_kernel<false, POST, COMPACT, false, KIMI_PIPE_Q14 false, 0><<<grid, 256, 0, st>>>(
+            d.btab, d.blobs, d.groups, d.ng, d.partials, mags);
+    else
+        kimi_moe_tp6_k1p5_down_opt_kernel<false, POST, COMPACT, false, KIMI_PIPE_Q14 false, 1><<<grid, 256, 0, st>>>(
+            d.btab, d.blobs, d.groups, d.ng, d.partials, mags);
+}
+
+void launch_down_half_fold(const DownInputs& d, uint32_t half, float* accum,
+                           const KimiStepState* state, cudaStream_t st) {
+    const uint32_t* mask = moe_dec_postwht_mask(d.wht);
+    if (d.layout == MoeLayout::Compact) {
+        if (mask) down_half<true, true>(d, half, st);
+        else down_half<true, false>(d, half, st);
+    } else {
+        if (mask) down_half<false, true>(d, half, st);
+        else down_half<false, false>(d, half, st);
+    }
+    const uint32_t col = half * (KIMI_ROUTED_HIDDEN / 2u);
+#if KIMI_MOE_DOWN_Q1417
+    kimi_moe_reduce_q1417_cols_kernel<<<7, 64, 0, st>>>(d.partials, accum, state, 1u, mask, col);
+#else
+    KIMI_PIPE_REDUCE<<<7, 64, 0, st>>>(
+        d.partials + col, d.ids, accum + col, state, 1u, mask ? mask + col / 32u : nullptr);
+#endif
+}
+
+void launch_down_piece_fold(const DownInputs& d, const DownPiece* piece, uint32_t off,
+                            uint32_t rows, float* accum, cudaStream_t st) {
+#if KIMI_MOE_DOWN_Q1417
+    // The row stride of the Q14.17 accumulators equals the slab's (MOE_DEC_Q_ROW_WORDS = KIMI_TOP_K * 3584).
+    kimi_moe_reduce_q1417_kernel<<<dim3(KIMI_ROUTED_HIDDEN / 256u, rows), 64, 0, st>>>(
+        d.partials + off * MOE_DEC_Q_ROW_WORDS, accum + off * KIMI_ROUTED_HIDDEN, &piece->state, rows,
+        moe_dec_postwht_mask(d.wht));
+#else
+    KIMI_PIPE_REDUCE<<<dim3(KIMI_ROUTED_HIDDEN / 256u, rows), 64, 0, st>>>(
+        d.partials + off * KIMI_TOP_K * KIMI_ROUTED_HIDDEN, d.ids + off * KIMI_TOP_K,
+        accum + off * KIMI_ROUTED_HIDDEN, &piece->state, rows, moe_dec_postwht_mask(d.wht));
+#endif
+}
+#endif
+
 // Launch with the PDL attribute when use_pdl, else as a plain stream-ordered launch.
 template <typename... ExpTypes, typename... ActTypes>
 static void moe_launch_opt_pdl(bool use_pdl, dim3 grid, dim3 block, cudaStream_t stream,
@@ -1300,11 +2212,21 @@ static void moe_launch_opt_pdl(bool use_pdl, dim3 grid, dim3 block, cudaStream_t
 
 // Down kernels with USE_PDL = true wait on griddepcontrol and trigger after their last task; the flag must
 // match the launch, so each variant is picked by use_pdl.
-template <bool NONDET, bool POSTWHT, bool COMPACT>
+template <bool NONDET, bool POSTWHT, bool COMPACT, bool Q14 = false>
 static void moe_down_opt_launch(bool use_pdl, uint32_t grid, cudaStream_t stream, const uint32_t* down_btab,
                                 const uint8_t* moe_blobs, const ActiveExpertGroup* groups,
                                 const uint32_t* d_num_groups, float* out, const __half* mags)
 {
+#if KIMI_MOE_DOWN_Q1417
+    if (use_pdl) {
+        (void)launch_pdl(dim3(grid), dim3(256u), 0u, stream,
+                         kimi_moe_tp6_k1p5_down_opt_kernel<NONDET, POSTWHT, COMPACT, true, Q14>,
+                         down_btab, moe_blobs, groups, d_num_groups, out, mags);
+    } else {
+        kimi_moe_tp6_k1p5_down_opt_kernel<NONDET, POSTWHT, COMPACT, false, Q14><<<grid, 256u, 0u, stream>>>(
+            down_btab, moe_blobs, groups, d_num_groups, out, mags);
+    }
+#else
     if (use_pdl) {
         (void)launch_pdl(dim3(grid), dim3(256u), 0u, stream,
                          kimi_moe_tp6_k1p5_down_opt_kernel<NONDET, POSTWHT, COMPACT, true>,
@@ -1313,14 +2235,29 @@ static void moe_down_opt_launch(bool use_pdl, uint32_t grid, cudaStream_t stream
         kimi_moe_tp6_k1p5_down_opt_kernel<NONDET, POSTWHT, COMPACT, false><<<grid, 256u, 0u, stream>>>(
             down_btab, moe_blobs, groups, d_num_groups, out, mags);
     }
+#endif
 }
 
 template <bool COMPACT>
 static void moe_down_quadob_launch(
     const uint32_t* down_btab, const uint8_t* moe_blobs, const ActiveExpertGroup* groups,
     const uint32_t* d_num_groups, uint32_t grid, float* out, cudaStream_t stream, float* moe_partials,
-    const __half* postwht_mags, bool use_pdl)
+    const __half* postwht_mags, bool use_pdl, bool q14)
 {
+#if KIMI_MOE_DOWN_Q1417
+    if (moe_partials != nullptr && q14) {
+        if (postwht_mags != nullptr) {
+            moe_down_opt_launch<false, true, COMPACT, true>(use_pdl, grid, stream, down_btab, moe_blobs, groups,
+                                                            d_num_groups, moe_partials, postwht_mags);
+        } else {
+            moe_down_opt_launch<false, false, COMPACT, true>(use_pdl, grid, stream, down_btab, moe_blobs, groups,
+                                                             d_num_groups, moe_partials, nullptr);
+        }
+        return;
+    }
+#else
+    (void)q14;
+#endif
     if (moe_partials != nullptr) {
         if (postwht_mags != nullptr) {
             moe_down_opt_launch<false, true, COMPACT>(use_pdl, grid, stream, down_btab, moe_blobs, groups,
@@ -1334,6 +2271,95 @@ static void moe_down_quadob_launch(
     moe_down_opt_launch<true, false, COMPACT>(use_pdl, grid, stream, down_btab, moe_blobs, groups, d_num_groups,
                                               out, nullptr);
 }
+
+void launch_moe_reduce_topk16_f32(const float* partials, const uint32_t* ids, float* accum,
+                                 const KimiStepState* state, uint32_t rows, const uint32_t* mask,
+                                 uint32_t max_groups, cudaStream_t stream) {
+    const uint32_t grid_m = rows > 0u ? rows : KIMI_MAX_DECODE_M;
+    const dim3 grid(KIMI_ROUTED_HIDDEN / 256u, grid_m);  // 14 x M
+    moe_launch_opt_pdl(max_groups * 14u <= KIMI_PDL_MAX_MOE_TASKS, grid, dim3(64u), stream,
+#if KIMI_C1_SHORT_UNFUSED
+                       kimi_moe_reduce_topk16_f32_kernel<false>,
+#else
+                       kimi_moe_reduce_topk16_f32_kernel,
+#endif
+                       partials, ids, accum, state, rows, mask);
+}
+
+static void moe_down_quadob_impl(
+    const uint32_t* down_btab, const uint8_t* moe_blobs, const ActiveExpertGroup* groups,
+    const uint32_t* d_num_groups, uint32_t max_groups, float* out_accum, cudaStream_t stream, float* moe_partials,
+    const KimiStepState* d_state, uint32_t explicit_m, const uint32_t* topk_ids, bool skip_reduce,
+    const MoeDecodeWht* wht, MoeLayout layout, bool q14)
+{
+    if (max_groups == 0u) return;
+    uint32_t grid = min(max_groups * 14u, 192u);
+    const bool use_pdl = (max_groups * 14u <= KIMI_PDL_MAX_MOE_TASKS);
+    const uint32_t* so = (moe_partials != nullptr) ? moe_dec_postwht_mask(wht) : nullptr;
+    const __half* pw_mags = (so != nullptr) ? wht->mags : nullptr;
+    if (layout == MoeLayout::Compact) {
+        moe_down_quadob_launch<true>(down_btab, moe_blobs, groups, d_num_groups, grid, out_accum, stream,
+                                     moe_partials, pw_mags, use_pdl, q14);
+    } else {
+        moe_down_quadob_launch<false>(down_btab, moe_blobs, groups, d_num_groups, grid, out_accum, stream,
+                                      moe_partials, pw_mags, use_pdl, q14);
+    }
+    if (moe_partials != nullptr && !skip_reduce) {
+#if KIMI_MOE_DOWN_Q1417
+        if (q14) {
+            uint32_t grid_m = (explicit_m > 0u) ? explicit_m : KIMI_MAX_DECODE_M;
+            dim3 rgrid(KIMI_ROUTED_HIDDEN / 256u, grid_m);  // 14 x M
+            moe_launch_opt_pdl(use_pdl, rgrid, dim3(64u), stream, kimi_moe_reduce_q1417_kernel,
+                               moe_partials, out_accum, d_state, explicit_m, so);
+            return;
+        }
+#endif
+        launch_moe_reduce_topk16_f32(moe_partials, topk_ids, out_accum, d_state, explicit_m, so, max_groups, stream);
+    }
+}
+
+#if KIMI_C1_SHORT_UNFUSED_CHECK
+static __global__ void compare_short_routed(const uint8_t* ref, const uint8_t* quant, const uint8_t* scales,
+                                            const KimiStepState* state, uint32_t rows, unsigned long long* counts) {
+    const uint32_t row = blockIdx.x;
+    if (row >= (state ? state->active_rows : rows)) return;
+    const uint32_t lane = threadIdx.x;
+    unsigned bad = 0;
+    for (unsigned c = lane; c < KIMI_ROUTED_HIDDEN; c += blockDim.x) {
+        unsigned i = row * KIMI_ROUTED_HIDDEN + c;
+        bad += quant[i] != ref[i];
+    }
+    if (lane < KIMI_ROUTED_HIDDEN / 32u) {
+        unsigned i = row * (KIMI_ROUTED_HIDDEN / 32u) + lane;
+        bad += scales[i] != ref[kShortRefScaleOffset + i];
+    }
+    if (bad) atomicAdd(counts + 1, static_cast<unsigned long long>(bad));
+    if (lane == 0) atomicAdd(counts, static_cast<unsigned long long>(KIMI_ROUTED_HIDDEN + KIMI_ROUTED_HIDDEN / 32u));
+}
+
+void launch_compare_short_routed(const uint8_t* ref, const uint8_t* quant, const uint8_t* scales,
+                                 const KimiStepState* state, uint32_t rows, unsigned long long* counts,
+                                 cudaStream_t stream) {
+    compare_short_routed<<<rows, 256, 0, stream>>>(ref, quant, scales, state, rows, counts);
+}
+#endif
+
+#if KIMI_C1_SHORT_UNFUSED
+void launch_short_routed_fold(const float* partials, const uint32_t* ids, float* out, const KimiStepState* state,
+                              uint32_t rows, uint32_t max_groups, const uint32_t* signs, cudaStream_t stream) {
+    static_assert(KIMI_ROUTED_HIDDEN % 256u == 0u);
+#if KIMI_MOE_DOWN_Q1417
+    // The slab holds per-row Q14.17 accumulators: the fused collective reads them with moe_dec_q1417_fold, not the
+    // 16 FP32 slots, so the standalone fold does the same (topk_ids is not read, as in the fused form).
+    (void)ids;
+    moe_launch_opt_pdl(max_groups * 14u <= KIMI_PDL_MAX_MOE_TASKS, dim3(KIMI_ROUTED_HIDDEN / 256u, rows),
+                       dim3(64u), stream, kimi_moe_reduce_q1417_padded_kernel, partials, out, state, rows, signs);
+#else
+    moe_launch_opt_pdl(max_groups * 14u <= KIMI_PDL_MAX_MOE_TASKS, dim3(KIMI_ROUTED_HIDDEN / 256u, rows),
+                       dim3(64u), stream, kimi_moe_reduce_topk16_f32_kernel<true>, partials, ids, out, state, rows, signs);
+#endif
+}
+#endif
 
 void launch_moe_tp6_k1p5_down_quadob(
     const uint32_t* down_btab,
@@ -1351,25 +2377,21 @@ void launch_moe_tp6_k1p5_down_quadob(
     const MoeDecodeWht* wht,
     MoeLayout layout)
 {
-    if (max_groups == 0u) return;
-    uint32_t grid = min(max_groups * 14u, 192u);
-    const bool use_pdl = (max_groups * 14u <= KIMI_PDL_MAX_MOE_TASKS);
-    const uint32_t* so = (moe_partials != nullptr) ? moe_dec_postwht_mask(wht) : nullptr;
-    const __half* pw_mags = (so != nullptr) ? wht->mags : nullptr;
-    if (layout == MoeLayout::Compact) {
-        moe_down_quadob_launch<true>(down_btab, moe_blobs, groups, d_num_groups, grid, out_accum, stream,
-                                     moe_partials, pw_mags, use_pdl);
-    } else {
-        moe_down_quadob_launch<false>(down_btab, moe_blobs, groups, d_num_groups, grid, out_accum, stream,
-                                      moe_partials, pw_mags, use_pdl);
-    }
-    if (moe_partials != nullptr && !skip_reduce) {
-        uint32_t grid_m = (explicit_m > 0u) ? explicit_m : KIMI_MAX_DECODE_M;
-        dim3 rgrid(KIMI_ROUTED_HIDDEN / 256u, grid_m);  // 14 x M
-        moe_launch_opt_pdl(use_pdl, rgrid, dim3(64u), stream, kimi_moe_reduce_topk16_f32_kernel,
-                           moe_partials, topk_ids, out_accum, d_state, explicit_m, so);
-    }
+    moe_down_quadob_impl(down_btab, moe_blobs, groups, d_num_groups, max_groups, out_accum, stream, moe_partials,
+                         d_state, explicit_m, topk_ids, skip_reduce, wht, layout, KIMI_MOE_DOWN_Q1417 != 0);
 }
+
+#if KIMI_MOE_DOWN_Q1417
+void launch_moe_tp6_k1p5_down_quadob_f32ref(
+    const uint32_t* down_btab, const uint8_t* moe_blobs, const ActiveExpertGroup* groups,
+    const uint32_t* d_num_groups, uint32_t max_groups, float* out_accum, cudaStream_t stream, float* moe_partials,
+    const KimiStepState* d_state, uint32_t explicit_m, const uint32_t* topk_ids, const MoeDecodeWht* wht,
+    MoeLayout layout, bool skip_reduce)
+{
+    moe_down_quadob_impl(down_btab, moe_blobs, groups, d_num_groups, max_groups, out_accum, stream, moe_partials,
+                         d_state, explicit_m, topk_ids, skip_reduce, wht, layout, false);
+}
+#endif
 
 // ============================================================================
 // 4. Fast trellis_k2 (K2 = 4, BOOK_PMUL1X_F16) Shared MLP (FFN_TP6 = 1024, H = 7168)

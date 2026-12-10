@@ -2,8 +2,12 @@
 // Delta-Rule + O-Norm * Sigmoid(G) + MXFP8 act_quant) and Fused MLA-DSA Tree Attention.
 #include "kimi_kda_tree.cuh"
 #include "kimi_ptx.cuh"
+#include "kimi_mla_smem.cuh"
+#include "kimi_mla_key_tiles.cuh"
+#include "kimi_mla_tc.cuh"
 #include <atomic>
 #include <cstdint>
+#include <float.h>
 #include <math.h>
 
 namespace kimi {
@@ -601,6 +605,28 @@ void kimi_kda_commit_log_kernel(
     uint32_t vcol  = vs * 32u + lane;
     uint32_t kbase = warp * 32u;
 
+#if KIMI_KDA_DECODE_OPT
+    __shared__ kda_detail::KdaCommitOptShared sm;
+    float* s_ptr = kda_committed_state + uint64_t(h) * 16384u;
+    float s_cur[32];
+#pragma unroll
+    for (uint32_t i = 0u; i < 32u; i++) {
+        s_cur[i] = s_ptr[(kbase + i) * KIMI_HEAD_DIM + vcol];
+    }
+
+    if (cnt > KIMI_MAX_DECODE_M) cnt = KIMI_MAX_DECODE_M;
+    for (uint32_t step = 0u; step < cnt; step++) {
+        uint32_t node = d_state->accepted_path[step];
+        if (node >= KIMI_MAX_DECODE_M) break;
+        const float* lp = kda_tree_log + (uint64_t(node) * KIMI_HEADS_TP6 + h) * KIMI_KDA_LOG_STRIDE;
+        kda_detail::kda_commit_opt_step(sm, step & 1u, lp, s_cur, tid, warp, lane, vcol);
+    }
+
+#pragma unroll
+    for (uint32_t i = 0u; i < 32u; i++) {
+        s_ptr[(kbase + i) * KIMI_HEAD_DIM + vcol] = s_cur[i];
+    }
+#else
     __shared__ float sm_k[KIMI_HEAD_DIM];
     __shared__ float sm_v[KIMI_HEAD_DIM];
     __shared__ float sm_dec[KIMI_HEAD_DIM];
@@ -649,6 +675,7 @@ void kimi_kda_commit_log_kernel(
     for (uint32_t i = 0u; i < 32u; i++) {
         s_ptr[(kbase + i) * KIMI_HEAD_DIM + vcol] = s_cur[i];
     }
+#endif
 
     if (vs == 0u && conv_tree && conv_committed) {
         uint32_t leaf = d_state->accepted_path[cnt - 1u];
@@ -665,6 +692,23 @@ void kimi_kda_commit_log_kernel(
 
 // Wave K-2a: 48-CTA depth-first Tree-KDA with the o_norm epilogue fused into the last-arriving
 // value slice of each head. Each workspace owns its self-resetting arrival counters.
+#if KIMI_KDA_DECODE_OPT
+__global__ __launch_bounds__(256, 2)
+void kimi_kda_tree_dfs_decode_kernel(kda_detail::KdaTreeIo io, kda_detail::KdaTreeOut out,
+                                     const KimiStepState* __restrict__ d_state,
+                                     uint32_t explicit_m, uint32_t ck_slots, uint32_t* arrivals)
+{
+    extern __shared__ float4 kda_dfs_ckpt[];
+    __shared__ kda_detail::DfsOptShared sm;
+    uint32_t M = d_state ? d_state->active_rows : explicit_m;
+    if (M > KIMI_MAX_DECODE_M) M = KIMI_MAX_DECODE_M;
+    if (M == 0u) return;
+    if (d_state) io.parents = d_state->tree_parent;
+    kda_detail::tree_dfs_opt_forward(sm, reinterpret_cast<float*>(kda_dfs_ckpt), ck_slots, io, M,
+                                     blockIdx.x, blockIdx.y);
+    kda_detail::tree_dfs_opt_finish(sm, arrivals + blockIdx.y, io.y_f32, out, M, blockIdx.y);
+}
+#else
 __global__ __launch_bounds__(128, 2)
 void kimi_kda_tree_dfs_decode_kernel(kda_detail::KdaTreeIo io, kda_detail::KdaTreeOut out,
                                      const KimiStepState* __restrict__ d_state,
@@ -680,6 +724,7 @@ void kimi_kda_tree_dfs_decode_kernel(kda_detail::KdaTreeIo io, kda_detail::KdaTr
                                  blockIdx.x, blockIdx.y);
     kda_detail::tree_dfs_finish(sm, arrivals + blockIdx.y, io.y_f32, out, M, blockIdx.y);
 }
+#endif
 
 void launch_kda_tree_log_decode(
     const __nv_bfloat16* q_raw, const __nv_bfloat16* k_raw,
@@ -720,7 +765,8 @@ void launch_kda_tree_log_decode(
     const uint32_t slots = (impl == KdaTreeImpl::Dfs48)
         ? kda_detail::dfs_checkpoint_slots(kimi_kda_tree_dfs_decode_kernel) : 0u;
     dim3 g(kda_detail::DFS_VSLICES, KIMI_HEADS_TP6);
-    (void)launch_pdl(g, dim3(128u), kda_detail::dfs_smem_bytes(slots), stream,
+    constexpr uint32_t kDfsThreads = KIMI_KDA_DECODE_OPT ? 256u : 128u;
+    (void)launch_pdl(g, dim3(kDfsThreads), kda_detail::dfs_smem_bytes(slots), stream,
                      kimi_kda_tree_dfs_decode_kernel,
                      io, out, d_state, explicit_m, slots, scratch.arrivals);
 }
@@ -761,6 +807,28 @@ void kimi_kda_commit_log_multi_kernel(
     uint32_t vcol  = vs * 32u + lane;
     uint32_t kbase = warp * 32u;
 
+#if KIMI_KDA_DECODE_OPT
+    __shared__ kda_detail::KdaCommitOptShared sm;
+
+    float* s_ptr = kda_committed_state + uint64_t(h) * 16384u;
+    float s_cur[32];
+#pragma unroll
+    for (uint32_t i = 0u; i < 32u; i++) {
+        s_cur[i] = s_ptr[(kbase + i) * KIMI_HEAD_DIM + vcol];
+    }
+
+    for (uint32_t step = 0u; step < cnt; step++) {
+        uint32_t node = d_state->accepted_path[step];
+        if (node >= KIMI_MAX_DECODE_M) break;
+        const float* lp = kda_tree_log + (uint64_t(node) * KIMI_HEADS_TP6 + h) * KIMI_KDA_LOG_STRIDE;
+        kda_detail::kda_commit_opt_step(sm, step & 1u, lp, s_cur, tid, warp, lane, vcol);
+    }
+
+#pragma unroll
+    for (uint32_t i = 0u; i < 32u; i++) {
+        s_ptr[(kbase + i) * KIMI_HEAD_DIM + vcol] = s_cur[i];
+    }
+#else
     __shared__ float sm_k[KIMI_HEAD_DIM];
     __shared__ float sm_v[KIMI_HEAD_DIM];
     __shared__ float sm_dec[KIMI_HEAD_DIM];
@@ -808,6 +876,7 @@ void kimi_kda_commit_log_multi_kernel(
     for (uint32_t i = 0u; i < 32u; i++) {
         s_ptr[(kbase + i) * KIMI_HEAD_DIM + vcol] = s_cur[i];
     }
+#endif
 
     if (vs == 0u && conv_tree && conv_committed) {
         uint32_t leaf = d_state->accepted_path[cnt - 1u];
@@ -924,6 +993,7 @@ void launch_dsa_indexer_score_topk(
 // Each CTA reads 1/8th of the KV keys ONCE into SMEM (576 floats = 2304 B) and scores ALL 16 heads!
 static constexpr uint32_t MLA_SPLITS = 8u;
 
+template <bool PadLatent, bool Tiled>
 __global__ __launch_bounds__(256, 2)
 void kimi_mla_shared_kv_splitk_kernel(
     const __nv_bfloat16* __restrict__ q_nope,   // [M, 16, 512]
@@ -955,7 +1025,8 @@ void kimi_mla_shared_kv_splitk_kernel(
 
     constexpr float SCALE = 0.07216878364870323f;  // 1 / sqrt(128 + 64)
 
-    __shared__ float sm_k_lat[KIMI_KV_LATENT];
+    using Lat = MlaLatSmem<PadLatent>;
+    __shared__ float sm_k_lat[Lat::FLOATS];
     __shared__ float sm_k_rope[KIMI_ROPE_DIM];
     __shared__ uint8_t sm_anc[KIMI_MAX_DECODE_M];
     __shared__ uint32_t sm_n_anc;
@@ -995,8 +1066,13 @@ void kimi_mla_shared_kv_splitk_kernel(
     q1_rp[0] = __bfloat162float(r1.x); q1_rp[1] = __bfloat162float(r1.y);
 
     float acc0[16] = {}, acc1[16] = {};
+#if KIMI_LONE_DECODER_FAST_PATH
+    float m0 = -INFINITY, l0 = 0.0f;
+    float m1 = -INFINITY, l1 = 0.0f;
+#else
     float m0 = -1e30f, l0 = 0.0f;
     float m1 = -1e30f, l1 = 0.0f;
+#endif
 
     uint32_t n_comm     = topk_idx ? min(committed_len, keep_k) : committed_len;
     uint32_t n_anc      = sm_n_anc;
@@ -1008,8 +1084,8 @@ void kimi_mla_shared_kv_splitk_kernel(
 
     auto attend_one_kv = [&](const __nv_bfloat16* kv) {
         __nv_bfloat162 lv = *reinterpret_cast<const __nv_bfloat162*>(kv + tid * 2u);
-        sm_k_lat[tid * 2u]      = __bfloat162float(lv.x);
-        sm_k_lat[tid * 2u + 1u] = __bfloat162float(lv.y);
+        sm_k_lat[Lat::store_idx(tid)]      = __bfloat162float(lv.x);
+        sm_k_lat[Lat::store_idx(tid) + 1u] = __bfloat162float(lv.y);
         if (tid < 32u) {
             __nv_bfloat162 rv = *reinterpret_cast<const __nv_bfloat162*>(kv + KIMI_KV_LATENT + tid * 2u);
             sm_k_rope[tid * 2u]      = __bfloat162float(rv.x);
@@ -1022,7 +1098,7 @@ void kimi_mla_shared_kv_splitk_kernel(
         float d1 = fmaf(q1_rp[0], sm_k_rope[lane * 2u], q1_rp[1] * sm_k_rope[lane * 2u + 1u]);
 #pragma unroll
         for (int i = 0; i < 16; i++) {
-            float k = sm_k_lat[lane * 16u + i];
+            float k = sm_k_lat[lane * Lat::PITCH + i];
             kv_reg[i] = k;
             d0 = fmaf(q0_lat[i], k, d0);
             d1 = fmaf(q1_lat[i], k, d1);
@@ -1030,8 +1106,13 @@ void kimi_mla_shared_kv_splitk_kernel(
         d0 = warp_sum_f32(d0) * SCALE;
         d1 = warp_sum_f32(d1) * SCALE;
 
+#if KIMI_LONE_DECODER_FAST_PATH
+        float nm0 = fmaxf(m0, d0), a0 = l0 > 0.0f ? expf(m0 - nm0) : 0.0f, p0 = expf(d0 - nm0);
+        float nm1 = fmaxf(m1, d1), a1 = l1 > 0.0f ? expf(m1 - nm1) : 0.0f, p1 = expf(d1 - nm1);
+#else
         float nm0 = fmaxf(m0, d0), a0 = expf(m0 - nm0), p0 = expf(d0 - nm0);
         float nm1 = fmaxf(m1, d1), a1 = expf(m1 - nm1), p1 = expf(d1 - nm1);
+#endif
 #pragma unroll
         for (int i = 0; i < 16; i++) {
             acc0[i] = fmaf(p0, kv_reg[i], acc0[i] * a0);
@@ -1044,7 +1125,20 @@ void kimi_mla_shared_kv_splitk_kernel(
 
     // Exact depth-invariant split-K order: committed [0..n_comm) then tree ancestors [0..n_anc),
     // so every token at logical position P sees identical split boundaries across M=1 and any SpecTree!
-    for (uint32_t ki = k0; ki < k1; ki++) {
+    if constexpr (Tiled) {
+        __shared__ mla_key_tiles::Smem sm_tiles;
+        auto resolve = [&](uint32_t ki) -> const __nv_bfloat16* {
+            if (ki < n_comm) {
+                uint32_t k_pos = topk_idx ? topk_idx[uint64_t(row) * keep_k + ki] : ki;
+                return kv_cache + uint64_t(k_pos) * (KIMI_KV_LATENT + KIMI_ROPE_DIM);
+            }
+            return tree_kv + uint64_t(sm_anc[ki - n_comm]) * (KIMI_KV_LATENT + KIMI_ROPE_DIM);
+        };
+        mla_key_tiles::attend<false>(sm_tiles, k0, k1, resolve, SCALE, q0_lat, q1_lat, q0_rp, q1_rp,
+                                     acc0, acc1, m0, l0, m1, l1);
+    }
+    // One key per barrier pair (the tiled build skips this loop).
+    for (uint32_t ki = k0; !Tiled && ki < k1; ki++) {
         if (ki < n_comm) {
             uint32_t k_pos = topk_idx ? topk_idx[uint64_t(row) * keep_k + ki] : ki;
             attend_one_kv(kv_cache + uint64_t(k_pos) * (KIMI_KV_LATENT + KIMI_ROPE_DIM));
@@ -1081,6 +1175,85 @@ void kimi_mla_shared_kv_splitk_kernel(
     }
 }
 
+#if KIMI_TURBO_MLA_TC || defined(KIMI_MLA_TC_AB_TEST)
+__global__ __launch_bounds__(256, 2)
+void kimi_mla_shared_kv_splitk_tc_kernel(
+    const __nv_bfloat16* __restrict__ q_nope,
+    const __nv_bfloat16* __restrict__ q_rope,
+    const __nv_bfloat16* __restrict__ kv_cache,
+    const uint32_t* __restrict__ topk_idx,
+    uint32_t explicit_kv_len,
+    uint32_t keep_k,
+    __nv_bfloat16* __restrict__ out_latent,
+    float* __restrict__ partial_acc,
+    float* __restrict__ partial_ml,
+    const KimiStepState* __restrict__ d_state,
+    uint32_t explicit_m,
+    const __nv_bfloat16* __restrict__ tree_kv)
+{
+    uint32_t M   = d_state ? d_state->active_rows : explicit_m;
+    uint32_t row = blockIdx.y;
+    uint32_t sp  = blockIdx.x;
+    if (row >= M) return;
+
+    uint32_t committed_len = d_state ? (tree_kv ? d_state->kv_len : (d_state->kv_len + row + 1u))
+                                     : explicit_kv_len;
+    if (!tree_kv && committed_len == 0u) committed_len = 1u;
+
+    constexpr float SCALE = 0.07216878364870323f;
+    __shared__ mla_tc::Smem sm_tc;
+    __shared__ uint8_t sm_anc[KIMI_MAX_DECODE_M];
+    __shared__ uint32_t sm_n_anc;
+
+    if (threadIdx.x == 0u) {
+        uint32_t na = 0u;
+        if (tree_kv != nullptr) {
+            uint32_t amask = d_state ? d_state->ancestor_mask[row] : ((1u << (row + 1u)) - 1u);
+            uint32_t m_lim = (M < KIMI_MAX_DECODE_M) ? M : KIMI_MAX_DECODE_M;
+            for (uint32_t j = 0u; j < m_lim; j++) {
+                if ((amask >> j) & 1u) sm_anc[na++] = static_cast<uint8_t>(j);
+            }
+        }
+        sm_n_anc = na;
+    }
+    __syncthreads();
+
+    uint32_t q_frag[5][4];
+    mla_tc::load_q_frags(q_frag,
+                         q_nope + uint64_t(row) * KIMI_HEADS_TP6 * KIMI_KV_LATENT,
+                         q_rope + uint64_t(row) * KIMI_HEADS_TP6 * KIMI_ROPE_DIM);
+
+    float acc[8][4] = {};
+    float m = -1e30f, l = 0.0f;
+
+    uint32_t n_comm     = topk_idx ? min(committed_len, keep_k) : committed_len;
+    uint32_t n_anc      = sm_n_anc;
+    uint32_t total_keys = n_comm + n_anc;
+    uint32_t splits     = gridDim.x;
+    uint32_t k_per      = (total_keys + splits - 1u) / splits;
+    uint32_t k0         = sp * k_per;
+    uint32_t k1         = min(total_keys, k0 + k_per);
+
+    auto resolve = [&](uint32_t ki) -> const __nv_bfloat16* {
+        if (ki < n_comm) {
+            uint32_t k_pos = topk_idx ? topk_idx[uint64_t(row) * keep_k + ki] : ki;
+            return kv_cache + uint64_t(k_pos) * (KIMI_KV_LATENT + KIMI_ROPE_DIM);
+        }
+        return tree_kv + uint64_t(sm_anc[ki - n_comm]) * (KIMI_KV_LATENT + KIMI_ROPE_DIM);
+    };
+    mla_tc::attend<false>(sm_tc, k0, k1, resolve, SCALE, q_frag, acc, m, l);
+    pdl_launch_dependents();
+
+    const bool normalize = (splits == 1u || !partial_acc || !partial_ml);
+    if (normalize && sp != 0u) return;
+    mla_tc::store_output(
+        sm_tc, acc, m, l, normalize,
+        out_latent  ? (out_latent  + uint64_t(row) * KIMI_HEADS_TP6 * KIMI_KV_LATENT) : nullptr,
+        partial_acc ? (partial_acc + (uint64_t(row) * splits + sp) * KIMI_HEADS_TP6 * KIMI_KV_LATENT) : nullptr,
+        partial_ml  ? (partial_ml  + (uint64_t(row) * splits + sp) * KIMI_HEADS_TP6 * 2u) : nullptr);
+}
+#endif  // KIMI_TURBO_MLA_TC || KIMI_MLA_TC_AB_TEST
+
 // FlashDecoding Split-K LogSumExp Merge across 8 splits in FP32
 __global__ __launch_bounds__(256, 4)
 void kimi_mla_splitk_merge_kernel(
@@ -1099,11 +1272,19 @@ void kimi_mla_splitk_merge_kernel(
     pdl_launch_dependents();
     uint32_t tid = threadIdx.x;  // 256 threads x 2 dims = 512 latent!
 
+#if KIMI_LONE_DECODER_FAST_PATH
+    float g_m = -FLT_MAX;
+    for (uint32_t s = 0u; s < splits; s++) {
+        uint64_t i = ((uint64_t(row) * splits + s) * KIMI_HEADS_TP6 + h) * 2u;
+        if (partial_ml[i + 1u] > 0.0f) g_m = fmaxf(g_m, partial_ml[i]);
+    }
+#else
     float g_m = -1e30f;
     for (uint32_t s = 0u; s < splits; s++) {
         float ms = partial_ml[((uint64_t(row) * splits + s) * KIMI_HEADS_TP6 + h) * 2u];
         g_m = fmaxf(g_m, ms);
     }
+#endif
     float g_l = 0.0f, v0 = 0.0f, v1 = 0.0f;
     for (uint32_t s = 0u; s < splits; s++) {
         uint64_t ml_i = ((uint64_t(row) * splits + s) * KIMI_HEADS_TP6 + h) * 2u;
@@ -1457,7 +1638,9 @@ void launch_mla_dsa_decode(
     dim3 grid(splits, grid_m);
     // Keep split-K attention on a plain launch so 48-CTA grids (M=6, 1 CTA/SM) never spill into a second wave
     // behind a still-draining predecessor; it still triggers mla_splitk_merge_kernel late via pdl_launch_dependents().
-    kimi_mla_shared_kv_splitk_kernel<<<grid, 256, 0, stream>>>(
+    auto kernel = KIMI_MLA_KEY_KERNEL(kimi_mla_shared_kv_splitk_kernel,
+        mla_key_tiles::aligned_rows(kv_cache, 0, tree_kv));
+    kernel<<<grid, 256, 0, stream>>>(
         q_nope, q_rope, kv_cache, topk_idx, kv_len, keep_k,
         out_latent, partial_acc, partial_ml, d_state, explicit_m, tree_kv);
     if (splits > 1u) {
@@ -1466,6 +1649,31 @@ void launch_mla_dsa_decode(
                             partial_acc, partial_ml, splits, out_latent, d_state, explicit_m);
     }
 }
+
+#if KIMI_TURBO_MLA_TC
+void launch_mla_dsa_decode_tc(
+    const __nv_bfloat16* q_nope, const __nv_bfloat16* q_rope,
+    const __nv_bfloat16* kv_cache, const __nv_bfloat16* g_raw,
+    const uint32_t* topk_idx, uint32_t kv_len, uint32_t keep_k,
+    __nv_bfloat16* out_latent, const KimiStepState* d_state,
+    uint32_t explicit_m, cudaStream_t stream,
+    float* partial_acc, float* partial_ml,
+    const __nv_bfloat16* tree_kv)
+{
+    (void)g_raw;
+    uint32_t grid_m = (explicit_m > 0u) ? explicit_m : KIMI_MAX_DECODE_M;
+    uint32_t splits = (kv_len <= 256u || !partial_acc || !partial_ml) ? 1u : MLA_SPLITS;
+    dim3 grid(splits, grid_m);
+    kimi_mla_shared_kv_splitk_tc_kernel<<<grid, 256, 0, stream>>>(
+        q_nope, q_rope, kv_cache, topk_idx, kv_len, keep_k,
+        out_latent, partial_acc, partial_ml, d_state, explicit_m, tree_kv);
+    if (splits > 1u) {
+        dim3 mg(KIMI_HEADS_TP6, grid_m);
+        (void)launch_pdl_if(grid_m <= KIMI_MAX_DECODE_M, mg, dim3(256u), 0u, stream, kimi_mla_splitk_merge_kernel,
+                            partial_acc, partial_ml, splits, out_latent, d_state, explicit_m);
+    }
+}
+#endif
 
 void launch_rms_norm_quant(
     const __nv_bfloat16* x_in, const __nv_bfloat16* norm_w,
@@ -1750,6 +1958,7 @@ void launch_dsa_k_norm_append(
 }
 
 // Fast causal MLA prefill for start_pos + M <= 2048 (1 CTA/row, 8 warps = 16 heads sharing SMEM KV!)
+template <bool PadLatent, bool Tiled>
 __global__ __launch_bounds__(256, 2)
 void kimi_mla_prefill_causal_kernel(
     const __nv_bfloat16* __restrict__ q_nope,
@@ -1768,7 +1977,8 @@ void kimi_mla_prefill_causal_kernel(
     uint32_t lane = tid & 31u;
     constexpr float SCALE = 0.07216878364870323f;
 
-    __shared__ float sm_k_lat[KIMI_KV_LATENT];
+    using Lat = MlaLatSmem<PadLatent>;
+    __shared__ float sm_k_lat[Lat::FLOATS];
     __shared__ float sm_k_rope[KIMI_ROPE_DIM];
 
     float q0_lat[16], q1_lat[16], q0_rp[2], q1_rp[2];
@@ -1792,11 +2002,20 @@ void kimi_mla_prefill_causal_kernel(
     float acc0[16] = {}, acc1[16] = {};
     float m0 = -1e30f, l0 = 0.0f, m1 = -1e30f, l1 = 0.0f;
 
-    for (uint32_t k_pos = 0u; k_pos < kv_end; k_pos++) {
+    if constexpr (Tiled) {
+        __shared__ mla_key_tiles::Smem sm_tiles;
+        auto resolve = [&](uint32_t k_pos) -> const __nv_bfloat16* {
+            return kv_cache + uint64_t(k_pos) * (KIMI_KV_LATENT + KIMI_ROPE_DIM);
+        };
+        mla_key_tiles::attend<false>(sm_tiles, 0u, kv_end, resolve, SCALE, q0_lat, q1_lat, q0_rp, q1_rp,
+                                     acc0, acc1, m0, l0, m1, l1);
+    }
+    // One key per barrier pair (the tiled build skips this loop).
+    for (uint32_t k_pos = 0u; !Tiled && k_pos < kv_end; k_pos++) {
         const __nv_bfloat16* kv = kv_cache + uint64_t(k_pos) * (KIMI_KV_LATENT + KIMI_ROPE_DIM);
         __nv_bfloat162 lv = *reinterpret_cast<const __nv_bfloat162*>(kv + tid * 2u);
-        sm_k_lat[tid * 2u]      = __bfloat162float(lv.x);
-        sm_k_lat[tid * 2u + 1u] = __bfloat162float(lv.y);
+        sm_k_lat[Lat::store_idx(tid)]      = __bfloat162float(lv.x);
+        sm_k_lat[Lat::store_idx(tid) + 1u] = __bfloat162float(lv.y);
         if (tid < 32u) {
             __nv_bfloat162 rv = *reinterpret_cast<const __nv_bfloat162*>(kv + KIMI_KV_LATENT + tid * 2u);
             sm_k_rope[tid * 2u]      = __bfloat162float(rv.x);
@@ -1809,7 +2028,7 @@ void kimi_mla_prefill_causal_kernel(
         float d1 = fmaf(q1_rp[0], sm_k_rope[lane * 2u], q1_rp[1] * sm_k_rope[lane * 2u + 1u]);
 #pragma unroll
         for (int i = 0; i < 16; i++) {
-            float k = sm_k_lat[lane * 16u + i];
+            float k = sm_k_lat[lane * Lat::PITCH + i];
             kv_reg[i] = k;
             d0 = fmaf(q0_lat[i], k, d0);
             d1 = fmaf(q1_lat[i], k, d1);
@@ -1846,9 +2065,60 @@ void launch_mla_prefill_causal(
     __nv_bfloat16* out_latent, cudaStream_t stream)
 {
     if (M == 0u) return;
-    kimi_mla_prefill_causal_kernel<<<M, 256, 0, stream>>>(
+    auto kernel = KIMI_MLA_KEY_KERNEL(kimi_mla_prefill_causal_kernel,
+        mla_key_tiles::aligned_rows(kv_cache));
+    kernel<<<M, 256, 0, stream>>>(
         q_nope, q_rope, kv_cache, start_pos, M, out_latent);
 }
+
+#if KIMI_TURBO_MLA_TC || defined(KIMI_MLA_TC_AB_TEST)
+__global__ __launch_bounds__(256, 2)
+void kimi_mla_prefill_causal_tc_kernel(
+    const __nv_bfloat16* __restrict__ q_nope,
+    const __nv_bfloat16* __restrict__ q_rope,
+    const __nv_bfloat16* __restrict__ kv_cache,
+    uint32_t start_pos,
+    uint32_t M,
+    __nv_bfloat16* __restrict__ out_latent)
+{
+    uint32_t row = blockIdx.x;
+    if (row >= M) return;
+    uint32_t kv_end = start_pos + row + 1u;
+
+    constexpr float SCALE = 0.07216878364870323f;
+    __shared__ mla_tc::Smem sm_tc;
+
+    uint32_t q_frag[5][4];
+    mla_tc::load_q_frags(q_frag,
+                         q_nope + uint64_t(row) * KIMI_HEADS_TP6 * KIMI_KV_LATENT,
+                         q_rope + uint64_t(row) * KIMI_HEADS_TP6 * KIMI_ROPE_DIM);
+
+    float acc[8][4] = {};
+    float m = -1e30f, l = 0.0f;
+
+    auto resolve = [&](uint32_t k_pos) -> const __nv_bfloat16* {
+        return kv_cache + uint64_t(k_pos) * (KIMI_KV_LATENT + KIMI_ROPE_DIM);
+    };
+    mla_tc::attend<false>(sm_tc, 0u, kv_end, resolve, SCALE, q_frag, acc, m, l);
+
+    mla_tc::store_output(
+        sm_tc, acc, m, l, true,
+        out_latent + uint64_t(row) * KIMI_HEADS_TP6 * KIMI_KV_LATENT,
+        nullptr, nullptr);
+}
+#endif  // KIMI_TURBO_MLA_TC || KIMI_MLA_TC_AB_TEST
+
+#if KIMI_TURBO_MLA_TC
+void launch_mla_prefill_causal_tc(
+    const __nv_bfloat16* q_nope, const __nv_bfloat16* q_rope,
+    const __nv_bfloat16* kv_cache, uint32_t start_pos, uint32_t M,
+    __nv_bfloat16* out_latent, cudaStream_t stream)
+{
+    if (M == 0u) return;
+    kimi_mla_prefill_causal_tc_kernel<<<M, 256, 0, stream>>>(
+        q_nope, q_rope, kv_cache, start_pos, M, out_latent);
+}
+#endif
 
 void launch_mla_unabsorb_v_coalesced_state(
     const __nv_bfloat16* out_latent, const __nv_bfloat162* wuv_packed,
@@ -2647,5 +2917,10 @@ void launch_broadcast_shared_kv_with_staged(
         d_shared_committed_kv, committed_kv_len, d_stage_mla, M, keep_k,
         d_out_gathered_kv, d_out_counts);
 }
+
+#if KIMI_KDA_LINEAR_FAST_CHECK
+// Check build: this translation unit's linear-schedule counters (kimi_kda_tree_dfs.cuh).
+bool kda_linear_check_read_decode(unsigned long long* out) { return kda_detail::dfs_linear_check_read(out); }
+#endif
 
 }  // namespace kimi

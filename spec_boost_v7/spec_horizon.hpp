@@ -29,6 +29,7 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <cmath>
 #include <cstring>
 
 // Compile-time cost model for A/B builds, e.g. make EXTRA_CXXFLAGS="-DKIMI_HORIZON_STEP_MS=84.6
@@ -46,6 +47,11 @@
 #endif
 #ifndef KIMI_HORIZON_TURBO_ROW_MS
 #define KIMI_HORIZON_TURBO_ROW_MS 4.05f
+#endif
+
+// Let exact-row DSpark verifies drop below three rows on weak root proposals.
+#ifndef KIMI_HORIZON_CONF_FLOOR
+#define KIMI_HORIZON_CONF_FLOOR 0
 #endif
 
 namespace kimi::spec_boost {
@@ -112,11 +118,17 @@ struct SpecHorizonPolicy {
 
 // Actual GPU rows launched for `m` active verify rows. Static graphs round up to {1,4,6,8,10,12,16};
 // dynamic ctx_v6 DSA launches the exact row count `m`.
-inline uint32_t spec_horizon_launch_rows(uint32_t m, bool static_buckets) {
+constexpr uint32_t spec_horizon_launch_rows(uint32_t m, bool static_buckets) {
     if (!static_buckets || m <= 1u) return m;
     if (m <= 4u) return 4u;
     if (m <= 12u) return (m + 1u) & ~1u;
     return 16u;
+}
+
+inline float spec_horizon_step_cost(uint32_t rows, const SpecHorizonPolicy& p) {
+    const auto launched = spec_horizon_launch_rows(rows, p.static_buckets);
+    const auto reference = spec_horizon_launch_rows(p.default_rows, p.static_buckets);
+    return p.step_ms + (float(launched) - float(reference)) * p.row_ms;
 }
 
 inline bool spec_horizon_valid_prob(float p) { return p >= 0.0f && p <= 1.0f; }  // NaN -> false
@@ -156,7 +168,26 @@ inline uint32_t spec_horizon_row_cap(uint32_t budget_B, uint32_t kv_len, uint32_
     return cap;
 }
 
+#if KIMI_HORIZON_CONF_FLOOR
+// The pass-1/2 root p1 is the largest direct child's conditional probability before SAM fusion.
+// SAM bypass trees use zero passes. A speculative static root uses the four-row tree graph.
+inline bool spec_horizon_weak_root(const DSparkDraftTree& t) {
+    if (!t.beam_passes_used) return false;
+    bool found = false;
+    for (uint32_t i = 1u; i < std::min(t.num_nodes, DSPARK_MAX_TREE_NODES); ++i) {
+        if (t.parents[i] != 0) continue;
+        const float q = t.draft_prob[i];
+        if (!(q >= 0.0f && q < 0.30f)) return false;
+        found = true;
+    }
+    return found;
+}
+#endif
+
 // Number of verify rows (>= 1, <= row_cap) for draft tree t.
+#if KIMI_HORIZON_CONF_FLOOR
+template<bool use_conf_floor = true>
+#endif
 inline uint32_t spec_horizon_rows(const DSparkDraftTree& t, bool has_confidence, uint32_t row_cap,
                                   const SpecHorizonPolicy& p = SpecHorizonPolicy{}) {
     const uint32_t cap = std::max(1u, std::min(row_cap, DSPARK_MAX_TREE_NODES));
@@ -172,28 +203,32 @@ inline uint32_t spec_horizon_rows(const DSparkDraftTree& t, bool has_confidence,
         tok[known + 1u] = tok[known] + t.path_prob[known];
         ++known;
     }
-    const auto step_ms = [&p](uint32_t m) {
-        const uint32_t lm = spec_horizon_launch_rows(m, p.static_buckets);
-        const uint32_t ldef = spec_horizon_launch_rows(p.default_rows, p.static_buckets);
-        return p.step_ms + (float(lm) - float(ldef)) * p.row_ms;
-    };
-
     const bool low_conf = t.step_conf[0] < p.low_conf;
     const uint32_t base = low_conf ? p.low_conf_rows : p.default_rows;
     const uint32_t start_m = std::min(base, cap);
+    uint32_t price_from = start_m;
+    uint32_t floor_rows = p.min_rows;
+#if KIMI_HORIZON_CONF_FLOOR
+    if (use_conf_floor && !p.static_buckets && spec_horizon_weak_root(t)) {
+        floor_rows = 1u;
+        // Price the entire available tree even when the drafter exhausted a short chain.
+        // A missing probability inside the tree still prevents pricing its unknown suffix.
+        if (known == t.num_nodes) price_from = std::min(start_m, known);
+    }
+#endif
 
     // Early exit: drop a weak suffix (every dropped row < exit_path_p) only when moving to a
     // smaller launch shape improves modeled throughput tok[cand] / T(launch_rows(cand)).
     // On static graph buckets {4,6,8,10,12}, M=5 shares the M=6 graph (0 ms saved) and M=3 shares
     // the M=4 graph, so single-row trims inside a bucket never beat keeping the full bucket.
     uint32_t best_m = start_m;
-    if (start_m <= known) {
-        float best_tok = tok[start_m];
-        float best_cost = step_ms(start_m);
-        for (uint32_t cand = start_m; cand > p.min_rows; --cand) {
+    if (price_from <= known) {
+        float best_tok = tok[price_from];
+        float best_cost = spec_horizon_step_cost(price_from, p);
+        for (uint32_t cand = price_from; cand > floor_rows; --cand) {
             if (!(t.path_prob[cand - 1u] < p.exit_path_p)) break;
             const uint32_t next_m = cand - 1u;
-            const float next_cost = step_ms(next_m);
+            const float next_cost = spec_horizon_step_cost(next_m, p);
             // Strictly require smaller launch cost (no dropping tokens for zero saved ms) and
             // tok[next_m] / next_cost >= best_tok / best_cost.
             if (next_cost < best_cost && tok[next_m] * best_cost >= best_tok * next_cost) {
@@ -218,17 +253,18 @@ inline uint32_t spec_horizon_rows(const DSparkDraftTree& t, bool has_confidence,
     }
     uint32_t rows = p.default_rows;
     float tokens = tok[std::min(rows, known)];
-    float cost = step_ms(rows);
+    float cost = spec_horizon_step_cost(rows, p);
     while (rows < ext_lim) {
-        const uint32_t end = std::min(rows + 2u, ext_lim);
+        const uint32_t next = rows + 2u;
+        const uint32_t end = std::min(next, ext_lim);
         if (end > known) break;  // An invalid probability inside the step: stop here.
         float gain = 0.0f, best = 0.0f;
         for (uint32_t i = rows; i < end; ++i) {
             gain += t.path_prob[i];
             best = std::max(best, t.path_prob[i]);
         }
-        const uint32_t next_rows = p.static_buckets ? std::min(rows + 2u, cap) : end;
-        const float next_cost = step_ms(next_rows);
+        const uint32_t next_rows = p.static_buckets ? std::min(next, cap) : end;
+        const float next_cost = spec_horizon_step_cost(next_rows, p);
         const float delta_cost = next_cost - cost;
         if (best < p.deep_floor_p || gain * cost <= tokens * delta_cost) break;
         rows = next_rows;
@@ -237,5 +273,53 @@ inline uint32_t spec_horizon_rows(const DSparkDraftTree& t, bool has_confidence,
     }
     return clamp(rows);
 }
+
+#if KIMI_TREE_DEEP_CHAIN
+// Budget 5 ms, the upper ordinary one-pass median (including collectives and readback). The forecast
+// uses the geometric mean conditional survival of the observed first block.
+constexpr float kContinuationDraftMs = 5.f;
+constexpr uint32_t kStaticContinuationRows = KIMI_ROUTED_FUSE_MAX_ROWS;
+static_assert(spec_horizon_launch_rows(kStaticContinuationRows, true) <= KIMI_ROUTED_FUSE_MAX_ROWS,
+              "last fused static graph bucket");
+inline uint32_t spec_horizon_continuation(const DSparkDraftTree& ordinary, const DSparkDraftTree& chain,
+                                          uint32_t block, bool static_buckets, float extra_ms = 0.f) {
+    SpecHorizonPolicy p{};
+    p.static_buckets = static_buckets;
+    const auto cap = std::min(chain.num_nodes, static_buckets ? kStaticContinuationRows :
+                                                        uint32_t(DSPARK_MAX_TREE_NODES));
+    float best_tokens = 1.f, tokens = 1.f;
+    float best_cost = spec_horizon_step_cost(ordinary.num_nodes, p);
+    for (unsigned i = 1; i < ordinary.num_nodes; ++i) {
+        if (!spec_horizon_valid_prob(ordinary.path_prob[i])) return 0u;
+        best_tokens += ordinary.path_prob[i];
+    }
+    unsigned keep = 0;
+    for (unsigned i = 1; i < cap;) {
+        const auto rows = std::min(cap, spec_horizon_launch_rows(i + 1u, static_buckets));
+        float best_edge = 0.f;
+        for (; i < rows; ++i) {
+            if (!spec_horizon_valid_prob(chain.path_prob[i])) return keep;
+            tokens += chain.path_prob[i];
+            if (i > block) best_edge = std::max(best_edge, chain.path_prob[i]);
+        }
+        if (rows <= block + 1u || best_edge < p.deep_floor_p) continue;
+        const float cost = spec_horizon_step_cost(rows, p) + extra_ms;
+        if (tokens * best_cost <= best_tokens * cost) continue;
+        keep = rows;
+        best_tokens = tokens;
+        best_cost = cost;
+    }
+    return keep;
+}
+
+inline bool continuation_pays(const DSparkDraftTree& ordinary, DSparkDraftTree prefix,
+                              uint32_t depth, bool static_buckets) {
+    const uint32_t block = prefix.num_nodes - 1u;
+    const float q = std::pow(prefix.path_prob[block], 1.f / float(block));
+    for (unsigned i = block + 1; i <= depth; ++i) prefix.path_prob[i] = prefix.path_prob[i - 1] * q;
+    prefix.num_nodes = depth + 1u;
+    return spec_horizon_continuation(ordinary, prefix, block, static_buckets, kContinuationDraftMs) != 0u;
+}
+#endif
 
 }  // namespace kimi::spec_boost

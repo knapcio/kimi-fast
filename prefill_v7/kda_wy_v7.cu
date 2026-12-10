@@ -4,6 +4,18 @@
 #include "kda_wy_v7.cuh"
 #include "../include/kimi_ptx.cuh"
 #include <math.h>
+#if KIMI_PREFILL_KDA_L2
+#include <algorithm>
+#endif
+#if KIMI_PREFILL_KDA_L2_CHECK
+#include <cstdio>
+#endif
+
+#ifndef KIMI_PREFILL_KDA_SMEM_OPT
+#define KIMI_PREFILL_KDA_SMEM_OPT 1
+#endif
+static_assert((KIMI_PREFILL_KDA_SMEM_OPT) == 0 || (KIMI_PREFILL_KDA_SMEM_OPT) == 1,
+              "KIMI_PREFILL_KDA_SMEM_OPT must be 0 or 1");
 
 namespace kimi_v7 {
 
@@ -41,6 +53,67 @@ void KdaWyScratch::free() {
     fr(q_prep); fr(k_prep); fr(v_prep); fr(g_log); fr(rate_prep);
     fr(w_buf); fr(u_buf); fr(p_buf); fr(k_dec); fr(q_dec); fr(exp_g63); fr(y_tmp);
 }
+
+#if KIMI_PREFILL_KDA_L2_CHECK
+static constexpr size_t state_elems = KIMI_HEADS_TP6 * KIMI_HEAD_DIM * KIMI_HEAD_DIM;
+static constexpr size_t hist_elems = 9u * KIMI_KDA_OUT_TP6;
+
+static constexpr size_t counter_bytes = sizeof(float4);  // The inter64 state uses float4 loads and stores.
+
+size_t KdaWyCheck::bytes(uint32_t rows) {
+    return counter_bytes + (1 + KDA_WY_MAX_CKPTS) * (state_elems * 4 + hist_elems * 2)
+         + size_t(rows) * KIMI_KDA_OUT_TP6 * 3 + size_t(rows) * (KIMI_KDA_OUT_TP6 / 32);
+}
+
+bool KdaWyCheck::alloc(uint32_t rows, uint32_t rank_id) {
+    free();
+    if (cudaMalloc(&diff, bytes(rows)) != cudaSuccess) return false;
+    rank = rank_id;
+    state = reinterpret_cast<float*>(reinterpret_cast<uint8_t*>(diff) + counter_bytes);
+    hist = reinterpret_cast<__nv_bfloat16*>(state + (1 + KDA_WY_MAX_CKPTS) * state_elems);
+    for (uint32_t i = 0; i < KDA_WY_MAX_CKPTS; ++i) {
+        ck.state[i] = state + (1 + i) * state_elems;
+        ck.conv[i] = hist + (1 + i) * hist_elems;
+    }
+    out = hist + (1 + KDA_WY_MAX_CKPTS) * hist_elems;
+    fp8 = reinterpret_cast<uint8_t*>(out + size_t(rows) * KIMI_KDA_OUT_TP6);
+    scales = fp8 + size_t(rows) * KIMI_KDA_OUT_TP6;
+    return cudaMemset(diff, 0, sizeof(*diff)) == cudaSuccess && cudaDeviceSynchronize() == cudaSuccess;
+}
+
+static __global__ void count_wy_diff(const uint8_t* a, const uint8_t* b, size_t n,
+                                     unsigned long long* total) {
+    unsigned count = 0;
+    for (size_t i = blockIdx.x * blockDim.x + threadIdx.x; i < n; i += gridDim.x * blockDim.x)
+        count += a[i] != b[i];
+    for (int delta = 16; delta; delta /= 2)
+        count += __shfl_down_sync(0xffffffffu, count, delta);
+    if ((threadIdx.x & 31u) == 0 && count) atomicAdd(total, (unsigned long long)count);
+}
+
+bool KdaWyCheck::compare(const void* ref, const void* got, size_t n, cudaStream_t stream) {
+    count_wy_diff<<<128, 256, 0, stream>>>(static_cast<const uint8_t*>(ref),
+        static_cast<const uint8_t*>(got), n, diff);
+    return cudaGetLastError() == cudaSuccess;
+}
+
+bool KdaWyCheck::report(const char* phase) const {
+    unsigned long long count = 0;
+    bool ok = cudaMemcpy(&count, diff, sizeof(count), cudaMemcpyDeviceToHost) == cudaSuccess;
+    if (rank == 0 || count || !ok)
+        std::fprintf(stderr, "[kda-l2-check] rank=%u %s steps=%llu byte_mismatches=%llu read_ok=%d\n",
+                     rank, phase, steps, count, int(ok));
+    return ok;
+}
+
+void KdaWyCheck::free() {
+    if (diff) {
+        if (steps) report("teardown");
+        cudaFree(diff);
+    }
+    *this = {};
+}
+#endif
 
 namespace {
 
@@ -289,6 +362,11 @@ struct alignas(128) WyIntraSmem {
 };
 static_assert(sizeof(WyIntraSmem) <= 98304u, "WyIntraSmem must fit inside GB10 99 KB opt-in SMEM");
 
+// With KIMI_PREFILL_KDA_SMEM_OPT=1 the library launches kda_wy_intra_chunk_opt_kernel instead; this kernel stays for
+// the A/B instances (test_kda_ab_inst.cu), so its unused-function warning is suppressed in that build only.
+#if KIMI_PREFILL_KDA_SMEM_OPT
+#pragma nv_diag_suppress 177
+#endif
 __global__ __launch_bounds__(256, 1)
 void kda_wy_intra_chunk_kernel(
     const float* __restrict__ q_prep,
@@ -764,6 +842,11 @@ void kda_wy_intra_chunk_kernel(
         }
     }
 }
+
+#if KIMI_PREFILL_KDA_SMEM_OPT
+#pragma nv_diag_default 177
+#include "kda_wy_intra_exact_opt.cuh"
+#endif
 
 // ============================================================================
 // Step 2: 4-Way Value-Column Sliced Pre-Split FP16 SMEM-Resident Inter-Chunk State!
@@ -1630,6 +1713,10 @@ void kda_wy_final_y_kernel(
     }
 }
 
+#if KIMI_TURBO_KDA_FP16 || defined(KIMI_KDA_FP16_AB_TEST)
+#include "kda_wy_fp16.cuh"
+#endif
+
 static bool ensure_smem_optin(const void* kernel, size_t bytes) {
     cudaFuncAttributes attr{};
     if (cudaFuncGetAttributes(&attr, kernel) != cudaSuccess) return false;
@@ -1642,9 +1729,15 @@ static bool ensure_smem_optin(const void* kernel, size_t bytes) {
 }
 
 static bool ensure_kda_wy_smem_attrs(bool use_inter48) {
+#if KIMI_PREFILL_KDA_SMEM_OPT
+    if (!ensure_smem_optin(reinterpret_cast<const void*>(kda_wy_intra_chunk_opt_kernel), sizeof(WyIntraSmemOpt))) {
+        return false;
+    }
+#else
     if (!ensure_smem_optin(reinterpret_cast<const void*>(kda_wy_intra_chunk_kernel), sizeof(WyIntraSmem))) {
         return false;
     }
+#endif
     if (use_inter48) {
         return ensure_smem_optin(reinterpret_cast<const void*>(kda_wy_inter_chunk_state_48cta_kernel), sizeof(WyInterSmem48));
     }
@@ -1653,28 +1746,58 @@ static bool ensure_kda_wy_smem_attrs(bool use_inter48) {
 
 }  // namespace
 
+uint32_t kda_wy_v7_turbo_fp16_variant() {
+    return (KIMI_TURBO_KDA_FP16 != 0) ? 1u : 0u;
+}
+
 bool launch_kda_wy_recurrence_only_v7(
     const float* q_prep, const float* k_prep, const float* v_prep,
     const float* g_log, const float* rate_prep,
     float* kda_state, float* y_out,
     uint32_t M, KdaWyScratch& sc, cudaStream_t stream,
-    int inter48_override)
+    int inter48_override, uint32_t turbo_fp16)
 {
     if (M == 0u || !q_prep || !k_prep || !v_prep || !g_log || !rate_prep || !kda_state || !y_out || !sc.w_buf)
         return false;
+    if (turbo_fp16 != 0u && turbo_fp16 != uint32_t(KIMI_TURBO_KDA_FP16)) return false;
     const bool want_inter48 = inter48_override != 0;
     const bool use_inter48  = want_inter48 && (KIMI_HEADS_TP6 == 16u) && (KIMI_HEAD_DIM == 128u);
-    if (!ensure_kda_wy_smem_attrs(use_inter48)) return false;
+    if (turbo_fp16 == 0u && !ensure_kda_wy_smem_attrs(use_inter48)) return false;
 
     for (uint32_t off = 0u; off < M; off += KDA_WY_MAX_SUB) {
         uint32_t M_sub = (off + KDA_WY_MAX_SUB <= M) ? KDA_WY_MAX_SUB : (M - off);
         uint32_t n_chk = (M_sub + KDA_WY_CHUNK - 1u) / KDA_WY_CHUNK;
         uint64_t row_off = uint64_t(off) * KIMI_KDA_OUT_TP6;
 
+#if KIMI_TURBO_KDA_FP16
+        if (turbo_fp16 != 0u) {
+            kda_wy_intra_fp16_kernel<<<dim3(n_chk, KIMI_HEADS_TP6), 256, 0, stream>>>(
+                q_prep + row_off, k_prep + row_off, v_prep + row_off,
+                g_log + row_off, rate_prep + uint64_t(off) * KIMI_HEADS_TP6,
+                sc.w_buf, sc.u_buf, sc.p_buf, sc.k_dec, sc.q_dec, sc.exp_g63, M_sub, n_chk);
+            if (cudaGetLastError() != cudaSuccess) return false;
+            kda_wy_inter_chunk_state_48cta_fp16_kernel<<<dim3(3u, KIMI_HEADS_TP6), 256, 0, stream>>>(
+                sc.w_buf, sc.u_buf, sc.k_dec, sc.q_dec, sc.exp_g63,
+                kda_state, y_out + row_off, M_sub, n_chk);
+            if (cudaGetLastError() != cudaSuccess) return false;
+            kda_wy_final_y_fp16_kernel<false><<<dim3(n_chk, KIMI_HEADS_TP6), 256, 0, stream>>>(
+                sc.p_buf, sc.u_buf, y_out + row_off,
+                nullptr, nullptr, nullptr, nullptr, nullptr, M_sub, n_chk);
+            if (cudaGetLastError() != cudaSuccess) return false;
+            continue;
+        }
+#endif
+#if KIMI_PREFILL_KDA_SMEM_OPT
+        kda_wy_intra_chunk_opt_kernel<<<dim3(n_chk, KIMI_HEADS_TP6), 256, sizeof(WyIntraSmemOpt), stream>>>(
+            q_prep + row_off, k_prep + row_off, v_prep + row_off,
+            g_log + row_off, rate_prep + uint64_t(off) * KIMI_HEADS_TP6,
+            sc.w_buf, sc.u_buf, sc.p_buf, sc.k_dec, sc.q_dec, sc.exp_g63, M_sub, n_chk);
+#else
         kda_wy_intra_chunk_kernel<<<dim3(n_chk, KIMI_HEADS_TP6), 256, sizeof(WyIntraSmem), stream>>>(
             q_prep + row_off, k_prep + row_off, v_prep + row_off,
             g_log + row_off, rate_prep + uint64_t(off) * KIMI_HEADS_TP6,
             sc.w_buf, sc.u_buf, sc.p_buf, sc.k_dec, sc.q_dec, sc.exp_g63, M_sub, n_chk);
+#endif
         if (cudaGetLastError() != cudaSuccess) return false;
 
         if (use_inter48) {
@@ -1745,19 +1868,45 @@ bool launch_kda_wy_prefill_v7(
     __nv_bfloat16* conv_hist_q, __nv_bfloat16* conv_hist_k, __nv_bfloat16* conv_hist_v,
     float* kda_state,
     __nv_bfloat16* out_bf16, uint8_t* out_fp8, uint8_t* out_fp8_scales,
-    uint32_t M, KdaWyScratch& sc, cudaStream_t stream,
-    int inter48_override, const KdaWyCheckpoints* ckpts)
+    uint32_t M,
+#if KIMI_PREFILL_KDA_L2
+    KdaWyScratch& storage,
+#else
+    KdaWyScratch& sc,
+#endif
+    cudaStream_t stream,
+    int inter48_override, const KdaWyCheckpoints* ckpts, uint32_t turbo_fp16
+#if KIMI_PREFILL_KDA_L2
+    , KdaWyRange range
+#endif
+    )
 {
+#if KIMI_PREFILL_KDA_L2
+    // Intra finishes reading normalized Q before inter writes Y on the same stream.
+    // Reuse its cache lines in the smaller slabs. Keep the 384-row reference layout.
+    KdaWyScratch sc = storage;
+    if (inter48_override != 0 && range.slab < KDA_WY_MAX_SUB) sc.y_tmp = sc.q_prep;
+#endif
     if (M == 0u || !sc.q_prep || !sc.w_buf || !kda_wy_ckpts_valid(ckpts, M)) return false;
+    if (turbo_fp16 != 0u && turbo_fp16 != uint32_t(KIMI_TURBO_KDA_FP16)) return false;
     const bool want_inter48 = inter48_override != 0;
     const bool use_inter48  = want_inter48 && (KIMI_HEADS_TP6 == 16u) && (KIMI_HEAD_DIM == 128u);
-    if (!ensure_kda_wy_smem_attrs(use_inter48)) return false;
+    if (turbo_fp16 == 0u && !ensure_kda_wy_smem_attrs(use_inter48)) return false;
 
     const uint32_t n_ckpt = ckpts ? ckpts->n : 0u;
     uint32_t next_ckpt = 0u;
+#if KIMI_PREFILL_KDA_L2
+    const uint32_t stop = range.end ? range.end : M;
+    const uint32_t slab = use_inter48 ? range.slab : KDA_WY_MAX_SUB;
+    if (!kda_wy_range_valid(range, M, use_inter48, ckpts)) return false;
+    while (next_ckpt < n_ckpt && ckpts->rows[next_ckpt] <= range.begin) ++next_ckpt;
+    for (uint32_t off = range.begin, M_sub = 0; off < stop; off += M_sub) {
+        uint32_t end = off + std::min(slab, stop - off);
+#else
     for (uint32_t off = 0u, M_sub = 0u; off < M; off += M_sub) {
         // A slab ends at KDA_WY_MAX_SUB rows, at the call end, or at the next interior checkpoint.
         uint32_t end = (off + KDA_WY_MAX_SUB <= M) ? off + KDA_WY_MAX_SUB : M;
+#endif
         if (next_ckpt < n_ckpt && ckpts->rows[next_ckpt] < end) end = ckpts->rows[next_ckpt];
         M_sub = end - off;
         uint32_t n_chk = (M_sub + KDA_WY_CHUNK - 1u) / KDA_WY_CHUNK;
@@ -1772,30 +1921,58 @@ bool launch_kda_wy_prefill_v7(
             sc.q_prep, sc.k_prep, sc.v_prep, sc.g_log, sc.rate_prep, off, M_sub);
         if (cudaGetLastError() != cudaSuccess) return false;
 
-        kda_wy_intra_chunk_kernel<<<dim3(n_chk, KIMI_HEADS_TP6), 256, sizeof(WyIntraSmem), stream>>>(
-            sc.q_prep, sc.k_prep, sc.v_prep, sc.g_log, sc.rate_prep,
-            sc.w_buf, sc.u_buf, sc.p_buf, sc.k_dec, sc.q_dec, sc.exp_g63, M_sub, n_chk);
-        if (cudaGetLastError() != cudaSuccess) return false;
+#if KIMI_TURBO_KDA_FP16
+        if (turbo_fp16 != 0u) {
+            kda_wy_intra_fp16_kernel<<<dim3(n_chk, KIMI_HEADS_TP6), 256, 0, stream>>>(
+                sc.q_prep, sc.k_prep, sc.v_prep, sc.g_log, sc.rate_prep,
+                sc.w_buf, sc.u_buf, sc.p_buf, sc.k_dec, sc.q_dec, sc.exp_g63, M_sub, n_chk);
+            if (cudaGetLastError() != cudaSuccess) return false;
+            kda_wy_inter_chunk_state_48cta_fp16_kernel<<<dim3(3u, KIMI_HEADS_TP6), 256, 0, stream>>>(
+                sc.w_buf, sc.u_buf, sc.k_dec, sc.q_dec, sc.exp_g63,
+                kda_state, sc.y_tmp, M_sub, n_chk);
+            if (cudaGetLastError() != cudaSuccess) return false;
+            kda_wy_final_y_fp16_kernel<true><<<dim3(n_chk, KIMI_HEADS_TP6), 256, 0, stream>>>(
+                sc.p_buf, sc.u_buf, sc.y_tmp,
+                g_raw + row_off, o_norm,
+                out_bf16 ? (out_bf16 + row_off) : nullptr,
+                out_fp8 ? (out_fp8 + row_off) : nullptr,
+                out_fp8_scales ? (out_fp8_scales + uint64_t(off) * (KIMI_KDA_OUT_TP6 / 32u)) : nullptr,
+                M_sub, n_chk);
+            if (cudaGetLastError() != cudaSuccess) return false;
+        } else
+#endif
+        {
+#if KIMI_PREFILL_KDA_SMEM_OPT
+            kda_wy_intra_chunk_opt_kernel<<<dim3(n_chk, KIMI_HEADS_TP6), 256, sizeof(WyIntraSmemOpt), stream>>>(
+                sc.q_prep, sc.k_prep, sc.v_prep, sc.g_log, sc.rate_prep,
+                sc.w_buf, sc.u_buf, sc.p_buf, sc.k_dec, sc.q_dec, sc.exp_g63, M_sub, n_chk);
+#else
+            kda_wy_intra_chunk_kernel<<<dim3(n_chk, KIMI_HEADS_TP6), 256, sizeof(WyIntraSmem), stream>>>(
+                sc.q_prep, sc.k_prep, sc.v_prep, sc.g_log, sc.rate_prep,
+                sc.w_buf, sc.u_buf, sc.p_buf, sc.k_dec, sc.q_dec, sc.exp_g63, M_sub, n_chk);
+#endif
+            if (cudaGetLastError() != cudaSuccess) return false;
 
-        if (use_inter48) {
-            kda_wy_inter_chunk_state_48cta_kernel<<<dim3(3u, KIMI_HEADS_TP6), 256, sizeof(WyInterSmem48), stream>>>(
-                sc.w_buf, sc.u_buf, sc.k_dec, sc.q_dec, sc.exp_g63,
-                kda_state, sc.y_tmp, M_sub, n_chk);
-        } else {
-            kda_wy_inter_chunk_state_kernel<<<dim3(4u, KIMI_HEADS_TP6), 128, sizeof(WyInterSmem), stream>>>(
-                sc.w_buf, sc.u_buf, sc.k_dec, sc.q_dec, sc.exp_g63,
-                kda_state, sc.y_tmp, M_sub, n_chk);
+            if (use_inter48) {
+                kda_wy_inter_chunk_state_48cta_kernel<<<dim3(3u, KIMI_HEADS_TP6), 256, sizeof(WyInterSmem48), stream>>>(
+                    sc.w_buf, sc.u_buf, sc.k_dec, sc.q_dec, sc.exp_g63,
+                    kda_state, sc.y_tmp, M_sub, n_chk);
+            } else {
+                kda_wy_inter_chunk_state_kernel<<<dim3(4u, KIMI_HEADS_TP6), 128, sizeof(WyInterSmem), stream>>>(
+                    sc.w_buf, sc.u_buf, sc.k_dec, sc.q_dec, sc.exp_g63,
+                    kda_state, sc.y_tmp, M_sub, n_chk);
+            }
+            if (cudaGetLastError() != cudaSuccess) return false;
+
+            kda_wy_final_y_kernel<true><<<dim3(n_chk, KIMI_HEADS_TP6), 256, 0, stream>>>(
+                sc.p_buf, sc.u_buf, sc.y_tmp,
+                g_raw + row_off, o_norm,
+                out_bf16 ? (out_bf16 + row_off) : nullptr,
+                out_fp8 ? (out_fp8 + row_off) : nullptr,
+                out_fp8_scales ? (out_fp8_scales + uint64_t(off) * (KIMI_KDA_OUT_TP6 / 32u)) : nullptr,
+                M_sub, n_chk);
+            if (cudaGetLastError() != cudaSuccess) return false;
         }
-        if (cudaGetLastError() != cudaSuccess) return false;
-
-        kda_wy_final_y_kernel<true><<<dim3(n_chk, KIMI_HEADS_TP6), 256, 0, stream>>>(
-            sc.p_buf, sc.u_buf, sc.y_tmp,
-            g_raw + row_off, o_norm,
-            out_bf16 ? (out_bf16 + row_off) : nullptr,
-            out_fp8 ? (out_fp8 + row_off) : nullptr,
-            out_fp8_scales ? (out_fp8_scales + uint64_t(off) * (KIMI_KDA_OUT_TP6 / 32u)) : nullptr,
-            M_sub, n_chk);
-        if (cudaGetLastError() != cudaSuccess) return false;
 
         if (next_ckpt < n_ckpt && end == ckpts->rows[next_ckpt]) {
             if (!kda_wy_emit_ckpt(*ckpts, next_ckpt, kda_state, q_raw, k_raw, v_raw,
@@ -1806,6 +1983,9 @@ bool launch_kda_wy_prefill_v7(
         }
     }
 
+#if KIMI_PREFILL_KDA_L2
+    if (stop < M) return true;
+#endif
     kda_wy_update_conv_hist_kernel<<<KIMI_KDA_OUT_TP6 / 256u, 256, 0, stream>>>(
         q_raw, k_raw, v_raw, conv_hist_q, conv_hist_k, conv_hist_v, M);
     return cudaGetLastError() == cudaSuccess;

@@ -80,6 +80,10 @@ private:
     std::vector<int32_t>  adj_head_;
     std::vector<AdjNode>  adj_pool_;
     std::vector<uint32_t> rebuild_buf_;  // Recent half kept by rebuild_recent_half (reserved: appends never allocate)
+    // Edge slots filled since the last reset (reserved), so a reset after a short history empties only those slots
+    // instead of sweeping the whole table; the same state as a full fill.
+    std::vector<uint32_t> used_slots_;
+    bool                  used_slots_overflow_ = false;
 };
 
 }  // namespace kimi::spec_boost

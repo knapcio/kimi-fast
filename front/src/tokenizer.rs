@@ -1,9 +1,21 @@
+use crate::chat::encoding::{ChatCache, PromptError, encode_full};
+use crate::chat::{ChatMessage, END_OF_MSG, OPEN, RenderOptions, RenderedPrompt, ReservedMarkers};
 use std::path::Path;
 use tokenizers::Decoder;
 use tokenizers::decoders::DecoderWrapper;
 
+/// Front-only message rendering and token ID reuse, disabled by default.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum IncrementalTokenize {
+    Off,
+    On,
+    Check,
+}
+
 pub struct KimiTokenizer {
     inner: tokenizers::Tokenizer,
+    reserved: ReservedMarkers,
+    chat_cache: Option<ChatCache>,
     stop_ids: Vec<u32>,
     special_ids: Vec<u32>,
 }
@@ -11,6 +23,10 @@ pub struct KimiTokenizer {
 impl KimiTokenizer {
     /// Opens `tokenizer.json` or `tokenizer-compat/tokenizer.json` from `dir`.
     pub fn open_dir(dir: &Path) -> Result<Self, String> {
+        Self::open_dir_with_mode(dir, IncrementalTokenize::Off)
+    }
+
+    pub fn open_dir_with_mode(dir: &Path, mode: IncrementalTokenize) -> Result<Self, String> {
         let fast = dir.join("tokenizer.json");
         let path = if fast.is_file() {
             fast
@@ -18,15 +34,36 @@ impl KimiTokenizer {
             let compat = dir.join("tokenizer-compat").join("tokenizer.json");
             if compat.is_file() { compat } else { fast }
         };
-        let inner = tokenizers::Tokenizer::from_file(&path)
+        if mode == IncrementalTokenize::Off {
+            return tokenizers::Tokenizer::from_file(&path)
+                .map(Self::from_tokenizer)
+                .map_err(|e| format!("failed to open {}: {e}", path.display()));
+        }
+        let bytes = std::fs::read(&path)
             .map_err(|e| format!("failed to open {}: {e}", path.display()))?;
-        Ok(Self::from_tokenizer(inner))
+        Self::from_bytes_with_mode(&bytes, mode)
+            .map_err(|e| format!("failed to open {}: {e}", path.display()))
     }
 
     pub fn from_bytes(bytes: &[u8]) -> Result<Self, String> {
+        Self::from_bytes_with_mode(bytes, IncrementalTokenize::Off)
+    }
+
+    pub(crate) fn from_bytes_with_mode(
+        bytes: &[u8],
+        mode: IncrementalTokenize,
+    ) -> Result<Self, String> {
         let inner = tokenizers::Tokenizer::from_bytes(bytes)
             .map_err(|e| format!("failed to parse tokenizer json: {e}"))?;
-        Ok(Self::from_tokenizer(inner))
+        let mut tok = Self::from_tokenizer(inner);
+        if mode != IncrementalTokenize::Off {
+            if consistent_added_tokens(bytes) && tok.can_encode_frames() {
+                tok.chat_cache = Some(ChatCache::new(mode == IncrementalTokenize::Check));
+            } else {
+                eprintln!("kimi-serve: tokenizer requires whole-prompt encoding");
+            }
+        }
+        Ok(tok)
     }
 
     fn from_tokenizer(inner: tokenizers::Tokenizer) -> Self {
@@ -51,10 +88,58 @@ impl KimiTokenizer {
             .collect();
         special_ids.sort_unstable();
         Self {
+            reserved: ReservedMarkers::new(Self::marker_strings(&inner)),
+            chat_cache: None,
             inner,
             stop_ids,
             special_ids,
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn reused_message_ids(&self) -> Option<usize> {
+        self.chat_cache.as_ref().map(ChatCache::reused_message_ids)
+    }
+
+    pub(crate) fn chat_prompt(
+        &self,
+        messages: &[ChatMessage],
+        opts: RenderOptions<'_>,
+    ) -> Result<(RenderedPrompt, Vec<u32>), PromptError> {
+        let opts = RenderOptions {
+            reserved: Some(&self.reserved),
+            ..opts
+        };
+        match &self.chat_cache {
+            Some(cache) => cache.encode(self, messages, &opts),
+            None => encode_full(self, messages, &opts),
+        }
+    }
+
+    /// Every frame starts with OPEN. The tokenizer extracts this literal before normalization,
+    /// so independent encodes see the same splits if no longer literal can straddle the join.
+    fn can_encode_frames(&self) -> bool {
+        use tokenizers::models::ModelWrapper;
+        let tok = &self.inner;
+        let added = tok.get_added_tokens_decoder();
+        let literal = |marker| {
+            added.values().any(|a| {
+                a.content == marker && !a.normalized && !a.single_word && !a.lstrip && !a.rstrip
+            })
+        };
+        literal(OPEN)
+            && literal(END_OF_MSG)
+            && !added.values().any(|a| {
+                !a.normalized
+                    && (a.content.contains("><")
+                        || (a.content != OPEN && a.content.starts_with(OPEN)))
+            })
+            && !tok.get_encode_special_tokens()
+            && tok.get_truncation().is_none()
+            && tok.get_padding().is_none()
+            && matches!(tok.get_model(), ModelWrapper::BPE(bpe) if bpe.dropout.unwrap_or(0.0) == 0.0)
+            && tok.get_pre_tokenizer().is_none_or(split_local)
+            && tok.get_post_processor().is_none_or(preserves_single_ids)
     }
 
     pub fn encode(&self, text: &str) -> Result<Vec<u32>, String> {
@@ -103,8 +188,11 @@ impl KimiTokenizer {
     /// Added-token strings that look like markup (no whitespace, at least one ASCII punctuation
     /// character). Each of them encodes to its own control token wherever it appears in text.
     pub fn reserved_markers(&self) -> Vec<String> {
-        let mut out: Vec<String> = self
-            .inner
+        Self::marker_strings(&self.inner)
+    }
+
+    fn marker_strings(inner: &tokenizers::Tokenizer) -> Vec<String> {
+        let mut out: Vec<String> = inner
             .get_added_tokens_decoder()
             .into_values()
             .map(|tok| tok.content)
@@ -117,6 +205,61 @@ impl KimiTokenizer {
         out.sort_unstable();
         out.dedup();
         out
+    }
+}
+
+// The matcher can retain an earlier declaration after the decoder map replaces it.
+// Inspect the original declarations, skipping the large model vocabulary.
+fn consistent_added_tokens(bytes: &[u8]) -> bool {
+    #[derive(serde::Deserialize, PartialEq)]
+    struct Declaration {
+        id: u32,
+        #[serde(flatten)]
+        token: tokenizers::AddedToken,
+    }
+    #[derive(serde::Deserialize)]
+    struct Config {
+        added_tokens: Vec<Declaration>,
+    }
+    let Ok(config) = serde_json::from_slice::<Config>(bytes) else {
+        return false;
+    };
+    let mut seen = std::collections::HashMap::new();
+    config.added_tokens.iter().all(|d| {
+        seen.insert(d.token.content.as_str(), d)
+            .is_none_or(|previous| previous == d)
+    })
+}
+
+fn split_local(pre: &tokenizers::PreTokenizerWrapper) -> bool {
+    use tokenizers::PreTokenizerWrapper::*;
+    match pre {
+        Sequence(seq) => seq.as_ref().iter().all(split_local),
+        ByteLevel(_) | Split(_) | Whitespace(_) | WhitespaceSplit(_) => true,
+        _ => false,
+    }
+}
+
+// Encoding uses add_special_tokens=false. A single-sequence template must keep exactly
+// one copy of sequence A. Offset trimming and type IDs do not affect prompt IDs.
+fn preserves_single_ids(post: &tokenizers::PostProcessorWrapper) -> bool {
+    use tokenizers::PostProcessorWrapper::*;
+    match post {
+        ByteLevel(_) | Bert(_) | Roberta(_) => true,
+        Sequence(seq) => seq.as_ref().iter().all(preserves_single_ids),
+        Template(t) => {
+            let Ok(value) = serde_json::to_value(t) else {
+                return false;
+            };
+            let Some(pieces) = value["single"].as_array() else {
+                return false;
+            };
+            pieces
+                .iter()
+                .filter_map(|p| p.get("Sequence"))
+                .map(|s| s["id"].as_str())
+                .eq([Some("A")])
+        }
     }
 }
 

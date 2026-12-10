@@ -21,6 +21,12 @@
 //      c. Cold-L2 latency of dispatch + FC1 + Down + reduce per layer and projected x92 ms/step, and its growth
 //         per extra verified row from M = 6 to 12 (full top-16 vs capped). 2a-2c launch each M with its production
 //         static C=1 bucket bound (max_m = M); part 1 keeps the generic 16-row graph bound and explicit M.
+//   3. KIMI_TURBO_BATCH_EDV builds: batched steps of S = 2, 4, 8 streams x 2, 4, 8 rows (launch_moe_edv_filter_segments,
+//      then the 16-row dispatch for B <= 16 or the wide dispatch for B = 17..64): every armed stream's root row is
+//      bit-identical to the unfiltered step, its draft rows (picks and MoE output) equal a C=1 EDV verify of that
+//      stream alone, unarmed streams are untouched. With a pack: the same checks on real layers at cap 36, draft-row
+//      rel_L2 vs the unfiltered step (information only), and cold-L2 latency of the batched MoE layer call (filter +
+//      dispatch + FC1 + Down + fold, median of 9 after 3 warm-ups) unfiltered vs filtered, and of the filter alone.
 //   The outputs are this rank's TP6 slice of the routed MoE sum (the other ranks hold the other column slices).
 #include "kimi_kernels.cuh"
 #include "kimi_moe_decode_wht.h"
@@ -181,7 +187,7 @@ void run_moe(const Bufs& b, const MoeDecodeWht* w, uint32_t M, bool graph_style,
     } else {
         launch_moe_group_dispatch(b.ids, b.gates, b.groups, b.ng, b.state, em, b.st, w, b.x);
     }
-    launch_moe_tp6_k1p5_fc1_fused(b.x, b.blob, b.groups, b.ng, mg, b.btab, b.st, w);
+    launch_moe_tp6_k1p5_fc1_fused(b.x, b.blob, b.groups, b.ng, mg, b.btab, b.st, w, MoeLayout::Full, b.partials, em);
     launch_moe_tp6_k1p5_down_quadob(b.btab, b.blob, b.groups, b.ng, mg, b.out, b.st, b.partials, b.state, em, b.ids,
                                     false, w);
     CK(cudaGetLastError());
@@ -845,6 +851,301 @@ void report_sweep(const std::vector<SweepM>& sw, const float* pp, uint32_t n_lay
     }
 }
 
+#if KIMI_TURBO_BATCH_EDV
+// ---------------------------------------------------------------- Section 3: batched steps (KIMI_TURBO_BATCH_EDV)
+// A batched step of S streams x rc rows (stream s = rows [s * rc, (s + 1) * rc), its root first), launched as the engine
+// does: launch_moe_edv_filter_segments, then the default dispatch of every row: the 16-row dispatch with the tree-step
+// graph bound (8 / 10 / 12 / 16) and Pre/Post-WHT when B <= 16, the wide 17..64-row dispatch (no WHT) above.
+constexpr uint32_t BMAX = KIMI_MOE_WIDE_ROWS;
+
+struct BBufs {
+    __nv_bfloat16* x = nullptr;   // [64, W]
+    __nv_bfloat16* xs = nullptr;  // [16, W]: one stream's rows for its C=1 reference
+    uint32_t* ids = nullptr;
+    float* gates = nullptr;
+    ActiveExpertGroup* groups = nullptr;
+    uint32_t* ng = nullptr;
+    uint32_t* btab = nullptr;
+    float* partials = nullptr;
+    float* out = nullptr;
+    KimiStepState* state = nullptr;
+    MoeEdvSegments* segs = nullptr;
+};
+BBufs g_bb;
+
+struct BatchCase {
+    uint32_t S = 0u, rc = 0u, B = 0u;
+    uint32_t bound = 0u;  // 16-row dispatch launch bound (the engine's tree-step b_cap), 0 = wide dispatch
+    std::vector<uint32_t> ids;
+    std::vector<float> g;
+    MoeEdvSegments segs{};
+    std::vector<uint8_t> armed;
+};
+
+struct BatchOut {
+    std::vector<float> out;
+    std::vector<uint32_t> ids;
+    std::vector<float> g;
+};
+
+// Streams with a bit set in disarm_mask stay out of the table (copy drafts / prefill in the engine).
+BatchCase make_batch_case(std::mt19937& rng, uint32_t S, uint32_t rc, bool pool, float rho, uint32_t disarm_mask) {
+    BatchCase c;
+    c.S = S;
+    c.rc = rc;
+    c.B = S * rc;
+    c.bound = (c.B <= MAXM) ? (c.B <= 8u ? 8u : c.B <= 10u ? 10u : c.B <= 12u ? 12u : 16u) : 0u;
+    c.ids.assign(size_t(BMAX) * K, DROP);
+    c.g.assign(size_t(BMAX) * K, 0.0f);
+    c.armed.assign(S, 0u);
+    for (uint32_t s = 0; s < S; s++) {
+        const Routing R = pool ? make_pool_routing(rng, 120u) : make_ctx_routing(rng, rc, rho);
+        const uint32_t r0 = s * rc;
+        std::copy(R.ids.begin(), R.ids.begin() + rc * K, c.ids.begin() + r0 * K);
+        std::copy(R.g.begin(), R.g.begin() + rc * K, c.g.begin() + r0 * K);
+        if (((disarm_mask >> s) & 1u) != 0u || rc < 2u) continue;
+        c.segs.row_start[c.segs.n_seg] = r0;
+        c.segs.row_count[c.segs.n_seg] = rc;
+        c.segs.n_seg++;
+        c.segs.path_prob[r0] = 1.0f;
+        for (uint32_t k = 1; k < rc; k++) c.segs.path_prob[r0 + k] = c.segs.path_prob[r0 + k - 1u] * 0.75f;
+        c.armed[s] = 1u;
+    }
+    return c;
+}
+
+void upload_batch(const BatchCase& c, cudaStream_t st) {
+    CK(cudaMemcpyAsync(g_bb.ids, c.ids.data(), size_t(BMAX) * K * 4u, cudaMemcpyHostToDevice, st));
+    CK(cudaMemcpyAsync(g_bb.gates, c.g.data(), size_t(BMAX) * K * 4u, cudaMemcpyHostToDevice, st));
+    KimiStepState s{};
+    s.active_rows = c.B;
+    s.flags = 2u;
+    CK(cudaMemcpyAsync(g_bb.state, &s, sizeof(s), cudaMemcpyHostToDevice, st));
+    CK(cudaMemcpyAsync(g_bb.segs, &c.segs, sizeof(MoeEdvSegments), cudaMemcpyHostToDevice, st));
+}
+
+// Filter (edv) + dispatch + FC1 + Down + top-16 fold of the whole step, as record_moe_experts / record_routed_wide.
+void launch_batch(const uint8_t* blob, const MoeDecodeWht* w, const BatchCase& c, bool edv, uint32_t cap, bool renorm,
+                  cudaStream_t st) {
+    const uint32_t b_grid = c.bound ? c.bound : c.B;
+    if (edv) launch_moe_edv_filter_segments(g_bb.ids, g_bb.gates, g_bb.segs, b_grid / 2u, cap, renorm, c.bound != 0u, st);
+    if (c.bound) {
+        const uint32_t mg = std::min<uint32_t>(256u, c.bound * K);
+        launch_moe_group_dispatch(g_bb.ids, g_bb.gates, g_bb.groups, g_bb.ng, g_bb.state, c.bound, st, w, g_bb.x);
+        launch_moe_tp6_k1p5_fc1_fused(g_bb.x, blob, g_bb.groups, g_bb.ng, mg, g_bb.btab, st, w);
+        launch_moe_tp6_k1p5_down_quadob(g_bb.btab, blob, g_bb.groups, g_bb.ng, mg, g_bb.out, st, g_bb.partials,
+                                        g_bb.state, c.bound, g_bb.ids, false, w);
+    } else {
+        const uint32_t mg = c.B * K;
+        launch_moe_group_dispatch_wide(g_bb.ids, g_bb.gates, g_bb.groups, g_bb.ng, c.B, st);
+        launch_moe_tp6_k1p5_fc1_fused(g_bb.x, blob, g_bb.groups, g_bb.ng, mg, g_bb.btab, st, nullptr);
+        launch_moe_tp6_k1p5_down_quadob(g_bb.btab, blob, g_bb.groups, g_bb.ng, mg, g_bb.out, st, g_bb.partials,
+                                        nullptr, c.B, g_bb.ids, false, nullptr);
+    }
+    CK(cudaGetLastError());
+}
+
+BatchOut run_batch(const Bufs& b, const MoeDecodeWht* w, const BatchCase& c, bool edv, uint32_t cap, bool renorm) {
+    upload_batch(c, b.st);
+    CK(cudaMemsetAsync(g_bb.out, 0xFF, size_t(BMAX) * W * 4u, b.st));  // NaN canary
+    launch_batch(b.blob, w, c, edv, cap, renorm, b.st);
+    CK(cudaStreamSynchronize(b.st));
+    BatchOut o;
+    o.out.resize(size_t(c.B) * W);
+    o.ids.resize(size_t(c.B) * K);
+    o.g.resize(size_t(c.B) * K);
+    CK(cudaMemcpy(o.out.data(), g_bb.out, o.out.size() * 4u, cudaMemcpyDeviceToHost));
+    CK(cudaMemcpy(o.ids.data(), g_bb.ids, o.ids.size() * 4u, cudaMemcpyDeviceToHost));
+    CK(cudaMemcpy(o.g.data(), g_bb.gates, o.g.size() * 4u, cudaMemcpyDeviceToHost));
+    return o;
+}
+
+// Stream s alone as a C=1 tree verify (launch_moe_group_dispatch with the EDV filter, M = rc, root = row 0), with the
+// batched step's MoE kernel configuration (Pre/Post-WHT only on the 16-row path).
+Result run_stream_c1(const Bufs& b, const MoeDecodeWht* w, const BatchCase& c, uint32_t s, uint32_t cap, bool renorm) {
+    const uint32_t r0 = s * c.rc;
+    Routing R;
+    R.ids.assign(NP, DROP);
+    R.g.assign(NP, 0.0f);
+    std::copy(c.ids.begin() + r0 * K, c.ids.begin() + (r0 + c.rc) * K, R.ids.begin());
+    std::copy(c.g.begin() + r0 * K, c.g.begin() + (r0 + c.rc) * K, R.g.begin());
+    float pp[MAXM] = {};
+    for (uint32_t k = 0; k < c.rc; k++) pp[k] = c.segs.path_prob[r0 + k];
+    pp[0] = 1.0f;
+    CK(cudaMemcpy(g_bb.xs, g_bb.x + size_t(r0) * W, size_t(c.rc) * W * 2u, cudaMemcpyDeviceToDevice));
+    Bufs bs = b;
+    bs.x = g_bb.xs;
+    return run_get(bs, c.bound ? w : nullptr, R, c.rc, pp, true, false, Mode::Edv, cap, renorm, c.rc);
+}
+
+uint32_t unique_rows(const std::vector<uint32_t>& ids, uint32_t rows) {
+    std::vector<uint8_t> seen(E, 0);
+    uint32_t u = 0;
+    for (uint32_t t = 0; t < rows * K; t++) if (ids[t] < E && !seen[ids[t]]) { seen[ids[t]] = 1; u++; }
+    return u;
+}
+
+struct BatchCheck {
+    uint32_t root_bad = 0u, draft_pick_bad = 0u, draft_out_bad = 0u, unarmed_bad = 0u, nonfinite = 0u;
+    uint32_t u_exact = 0u, u_edv = 0u;
+    double rel_sum = 0.0, rel_max = 0.0;
+    uint32_t rel_n = 0u;
+};
+
+// Root rows 0-ULP vs the exact step, armed draft rows (picks and MoE output) 0-ULP vs each stream's C=1 EDV
+// reference, unarmed streams 0-ULP vs exact; draft-row rel_L2 vs exact for information.
+BatchCheck check_batch(const Bufs& b, const MoeDecodeWht* w, const BatchCase& c, uint32_t cap, bool renorm) {
+    BatchCheck k;
+    const BatchOut ex = run_batch(b, w, c, false, cap, renorm);
+    const BatchOut ed = run_batch(b, w, c, true, cap, renorm);
+    k.u_exact = unique_rows(ex.ids, c.B);
+    k.u_edv = unique_rows(ed.ids, c.B);
+    for (float v : ed.out) k.nonfinite += std::isfinite(v) ? 0u : 1u;
+    for (uint32_t s = 0; s < c.S; s++) {
+        const uint32_t r0 = s * c.rc;
+        if (!c.armed[s]) {
+            for (uint32_t r = r0; r < r0 + c.rc; r++) {
+                bool same = row_bits_equal(ex.out, ed.out, r);
+                for (uint32_t j = 0; j < K; j++) {
+                    same = same && ed.ids[r * K + j] == c.ids[r * K + j] && fbits(ed.g[r * K + j]) == fbits(c.g[r * K + j]);
+                }
+                k.unarmed_bad += same ? 0u : 1u;
+            }
+            continue;
+        }
+        bool root_same = row_bits_equal(ex.out, ed.out, r0);
+        for (uint32_t j = 0; j < K; j++) {
+            root_same = root_same && ed.ids[r0 * K + j] == c.ids[r0 * K + j] &&
+                        fbits(ed.g[r0 * K + j]) == fbits(c.g[r0 * K + j]);
+        }
+        k.root_bad += root_same ? 0u : 1u;
+        const Result ref = run_stream_c1(b, w, c, s, cap, renorm);
+        for (uint32_t q = 1; q < c.rc; q++) {
+            const uint32_t r = r0 + q;
+            bool picks = true;
+            for (uint32_t j = 0; j < K; j++) {
+                picks = picks && ed.ids[r * K + j] == ref.ids[q * K + j] && fbits(ed.g[r * K + j]) == fbits(ref.g[q * K + j]);
+            }
+            k.draft_pick_bad += picks ? 0u : 1u;
+            k.draft_out_bad += (std::memcmp(ed.out.data() + size_t(r) * W, ref.out.data() + size_t(q) * W, W * 4u) == 0)
+                                   ? 0u : 1u;
+            double rel = 0.0, cv = 0.0;
+            bool fin = false;
+            row_metrics(ex.out, ed.out, r, rel, cv, fin);
+            k.rel_sum += rel;
+            k.rel_max = std::max(k.rel_max, rel);
+            k.rel_n++;
+        }
+    }
+    return k;
+}
+
+constexpr uint32_t kBatchS[] = {2u, 4u, 8u};
+constexpr uint32_t kBatchRc[] = {2u, 4u, 8u};
+
+void batch_suite(const Bufs& b, const MoeDecodeWht* w, std::mt19937& rng) {
+    uint32_t n_cases = 0u, n_pruned = 0u;
+    for (uint32_t S : kBatchS) {
+        for (uint32_t rc : kBatchRc) {
+            for (uint32_t variant = 0u; variant < 6u; variant++) {
+                const uint32_t cap = (variant % 3u == 0u) ? 1u : (variant % 3u == 1u) ? 24u : 36u;
+                const bool renorm = variant < 3u;
+                const uint32_t disarm = (variant == 2u) ? 2u : 0u;  // stream 1 unarmed (a copy / prefill slice)
+                const BatchCase c = make_batch_case(rng, S, rc, (variant & 1u) != 0u, 0.85f, disarm);
+                const BatchCheck k = check_batch(b, w, c, cap, renorm);
+                n_cases++;
+                n_pruned += (k.u_edv < k.u_exact) ? 1u : 0u;
+                EXPECT(k.root_bad == 0u && k.draft_pick_bad == 0u && k.draft_out_bad == 0u && k.unarmed_bad == 0u &&
+                       k.nonfinite == 0u,
+                       "S=%u rc=%u cap=%u renorm=%d: roots %u, draft picks %u, draft outputs %u, unarmed rows %u differ; "
+                       "%u non-finite", S, rc, cap, int(renorm), k.root_bad, k.draft_pick_bad, k.draft_out_bad,
+                       k.unarmed_bad, k.nonfinite);
+            }
+        }
+    }
+    std::printf("  batched steps (S = 2, 4, 8 x 2, 4, 8 rows; %u cases, %u pruned): root rows 0-ULP vs exact, draft "
+                "rows == C=1 EDV of each stream (picks and output), unarmed streams 0-ULP\n", n_cases, n_pruned);
+}
+
+// Real-pack batched sweep: S x rc at the default cap 36 (renormalized), cold-L2 median of 9 after 3 warm-ups.
+struct BatchAcc {
+    uint32_t S = 0u, rc = 0u, n = 0u, bad = 0u;
+    double u_exact = 0.0, u_edv = 0.0, rel_sum = 0.0, rel_max = 0.0;
+    uint32_t rel_n = 0u;
+    std::vector<float> t_exact, t_edv, t_filter;
+};
+std::vector<BatchAcc> g_batch_acc;
+
+float time_batch(const Bufs& b, const MoeDecodeWht* w, const BatchCase& c, bool edv, bool filter_only, cudaEvent_t e0,
+                 cudaEvent_t e1) {
+    const uint64_t flush_n = FLUSH_BYTES / 16u;
+    std::vector<float> t;
+    for (uint32_t it = 0; it < 12u; it++) {
+        upload_batch(c, b.st);
+        if (!filter_only) l2_flush_kernel<<<192, 256, 0, b.st>>>(b.flush, flush_n, b.sink);
+        CK(cudaEventRecord(e0, b.st));
+        if (filter_only) {
+            launch_moe_edv_filter_segments(g_bb.ids, g_bb.gates, g_bb.segs, (c.bound ? c.bound : c.B) / 2u, 36u, true,
+                                           c.bound != 0u, b.st);
+        } else {
+            launch_batch(b.blob, w, c, edv, 36u, true, b.st);
+        }
+        CK(cudaEventRecord(e1, b.st));
+        CK(cudaEventSynchronize(e1));
+        float ms = 0.0f;
+        CK(cudaEventElapsedTime(&ms, e0, e1));
+        if (it >= 3u) t.push_back(1000.0f * ms);
+    }
+    return median(t);
+}
+
+void batch_real_layer(const Bufs& b, const MoeDecodeWht* w, float rho, std::mt19937& rng, cudaEvent_t e0,
+                      cudaEvent_t e1) {
+    if (g_batch_acc.empty()) {
+        for (uint32_t S : kBatchS) {
+            for (uint32_t rc : kBatchRc) {
+                BatchAcc a;
+                a.S = S;
+                a.rc = rc;
+                g_batch_acc.push_back(a);
+            }
+        }
+    }
+    for (BatchAcc& a : g_batch_acc) {
+        for (uint32_t i = 0; i < 4u; i++) {
+            const BatchCase c = make_batch_case(rng, a.S, a.rc, false, rho, 0u);
+            const BatchCheck k = check_batch(b, w, c, 36u, true);
+            a.bad += k.root_bad + k.draft_pick_bad + k.draft_out_bad + k.unarmed_bad + k.nonfinite;
+            a.u_exact += k.u_exact;
+            a.u_edv += k.u_edv;
+            a.rel_sum += k.rel_sum;
+            a.rel_n += k.rel_n;
+            a.rel_max = std::max(a.rel_max, k.rel_max);
+            a.n++;
+            if (i == 0u) {
+                a.t_exact.push_back(time_batch(b, w, c, false, false, e0, e1));
+                a.t_edv.push_back(time_batch(b, w, c, true, false, e0, e1));
+                a.t_filter.push_back(time_batch(b, w, c, true, true, e0, e1));
+            }
+        }
+    }
+}
+
+void report_batch_real(uint32_t n_layers) {
+    std::printf("\n  [batched --turbo EDV, cap 36 per stream, renormalized] %u layers x 4 contexts; per layer: cold-L2 "
+                "filter + dispatch + FC1 + Down + fold, median of 9 after 3 warm-ups (median over layers)\n", n_layers);
+    std::printf("  %-9s %4s %7s %7s %10s %10s %9s %9s %10s %9s %9s %6s\n", "S x rows", "B", "U full", "U edv",
+                "full us", "edv us", "delta us", "ms x92", "filter us", "relL2", "worst", "0-ULP");
+    for (const BatchAcc& a : g_batch_acc) {
+        const float tf = median(a.t_exact), te = median(a.t_edv), tk = median(a.t_filter);
+        std::printf("  %2u x %-4u %4u %7.1f %7.1f %10.1f %10.1f %+9.1f %+9.2f %10.2f %9.4f %9.4f %6s\n", a.S, a.rc,
+                    a.S * a.rc, a.u_exact / a.n, a.u_edv / a.n, tf, te, te - tf, (te - tf) * 92.0f / 1000.0f, tk,
+                    a.rel_n ? a.rel_sum / a.rel_n : 0.0, a.rel_max, a.bad ? "FAIL" : "ok");
+        EXPECT(a.bad == 0u, "real batched S=%u rc=%u: %u rows differ from the exact / C=1 EDV references", a.S, a.rc, a.bad);
+    }
+}
+#endif
+
 void real_pack_suite(const char* path, const Bufs& b) {
     const int fd = ::open(path, O_RDONLY);
     EXPECT(fd >= 0, "cannot open %s", path);
@@ -912,6 +1213,9 @@ void real_pack_suite(const char* path, const Bufs& b) {
             sweep_timing(b, w, pp, s, e0, e1);
         }
         dispatch_timing(b, w, sw[0].ctx[0], pp, e0, e1, t_disp);
+#if KIMI_TURBO_BATCH_EDV
+        batch_real_layer(b, w, rho, rng, e0, e1);
+#endif
         uint32_t bad = 0u, runs = 0u;
         for (const SweepM& s : sw) { bad += s.row0_bad; runs += s.row0_runs; }
         bad -= bad_before;
@@ -925,6 +1229,9 @@ void real_pack_suite(const char* path, const Bufs& b) {
         report_sweep(sw, pp, n_layers);
         std::printf("\n  dispatch kernel alone (hot, M=6): default %.2f us, EDV cap 36 renorm %.2f us, no-renorm %.2f us\n",
                     median(t_disp[0]), median(t_disp[1]), median(t_disp[2]));
+#if KIMI_TURBO_BATCH_EDV
+        report_batch_real(n_layers);
+#endif
     }
     CK(cudaEventDestroy(e0)); CK(cudaEventDestroy(e1));
     CK(cudaFreeHost(stage));
@@ -953,6 +1260,19 @@ int main(int argc, char** argv) {
     CK(cudaMalloc(&b.flush, FLUSH_BYTES));
     CK(cudaMemset(b.flush, 0x5A, FLUSH_BYTES));
     CK(cudaMalloc(&b.sink, 4u));
+#if KIMI_TURBO_BATCH_EDV
+    CK(cudaMalloc(&g_bb.x, size_t(BMAX) * W * 2u));
+    CK(cudaMalloc(&g_bb.xs, size_t(MAXM) * W * 2u));
+    CK(cudaMalloc(&g_bb.ids, size_t(BMAX) * K * 4u));
+    CK(cudaMalloc(&g_bb.gates, size_t(BMAX) * K * 4u));
+    CK(cudaMalloc(&g_bb.groups, size_t(KIMI_MOE_WIDE_MAX_GROUPS) * sizeof(ActiveExpertGroup)));
+    CK(cudaMalloc(&g_bb.ng, 4u));
+    CK(cudaMalloc(&g_bb.btab, size_t(KIMI_MOE_WIDE_MAX_GROUPS) * 4u * 512u * 4u));
+    CK(cudaMalloc(&g_bb.partials, size_t(BMAX) * K * W * 4u));
+    CK(cudaMalloc(&g_bb.out, size_t(BMAX) * W * 4u));
+    CK(cudaMalloc(&g_bb.state, sizeof(KimiStepState)));
+    CK(cudaMalloc(&g_bb.segs, sizeof(MoeEdvSegments)));
+#endif
 
     const std::vector<uint16_t> sc = make_scales(rng);
     fill_codes_kernel<<<1024, 256>>>(b.blob);
@@ -964,6 +1284,11 @@ int main(int argc, char** argv) {
         std::normal_distribution<float> nd(0.0f, 1.0f);
         for (auto& v : hx) { const float f = nd(rng); uint32_t u; std::memcpy(&u, &f, 4); v = uint16_t((u + 0x7FFFu + ((u >> 16) & 1u)) >> 16); }
         CK(cudaMemcpy(b.x, hx.data(), hx.size() * 2u, cudaMemcpyHostToDevice));
+#if KIMI_TURBO_BATCH_EDV
+        std::vector<uint16_t> hb(size_t(BMAX) * W);
+        for (auto& v : hb) { const float f = nd(rng); uint32_t u; std::memcpy(&u, &f, 4); v = uint16_t((u + 0x7FFFu + ((u >> 16) & 1u)) >> 16); }
+        CK(cudaMemcpy(g_bb.x, hb.data(), hb.size() * 2u, cudaMemcpyHostToDevice));
+#endif
     }
     CK(cudaDeviceSynchronize());
 
@@ -975,6 +1300,9 @@ int main(int argc, char** argv) {
         std::printf(" %s\n", w ? "Pre/Post-WHT factored (live config):" : "baseline per-expert WHT:");
         exactness_suite(b, w, rng);
         edge_suite(b, w, rng);
+#if KIMI_TURBO_BATCH_EDV
+        batch_suite(b, w, rng);
+#endif
     }
     t.release();
     if (argc > 1) {
@@ -985,6 +1313,11 @@ int main(int argc, char** argv) {
     cudaFree(b.blob); cudaFree(b.x); cudaFree(b.ids); cudaFree(b.gates); cudaFree(b.groups); cudaFree(b.ng);
     cudaFree(b.btab); cudaFree(b.partials); cudaFree(b.out); cudaFree(b.state); cudaFree(b.pp); cudaFree(b.flush);
     cudaFree(b.sink);
+#if KIMI_TURBO_BATCH_EDV
+    cudaFree(g_bb.x); cudaFree(g_bb.xs); cudaFree(g_bb.ids); cudaFree(g_bb.gates); cudaFree(g_bb.groups);
+    cudaFree(g_bb.ng); cudaFree(g_bb.btab); cudaFree(g_bb.partials); cudaFree(g_bb.out); cudaFree(g_bb.state);
+    cudaFree(g_bb.segs);
+#endif
     cudaStreamDestroy(b.st);
     std::printf("%s (%d failure(s))\n", g_fail ? "FAILED" : "ALL PASSED", g_fail);
     return g_fail ? 1 : 0;

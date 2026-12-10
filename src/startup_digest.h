@@ -5,12 +5,23 @@
 // Any build-time or run-time setting that changes which collectives run, their order, or a decision every rank must
 // take identically has to appear here exactly: as a named field or a fixed bit, never as a hash that can collide.
 // The NVMe prefix-cache fingerprint hashes a canonicalised copy of the first kStartupDigestFingerprintBytes bytes
-// (the KIMIV807 layout) so settings that never change stored prefill state keep existing disk entries valid.
+// (the KIMIV807 layout) so settings that never change stored prefill state keep existing disk entries valid; builds
+// with KIMI_SHORT_SUFFIX_DECODE_PASS also hash the effective per-layer MoE WHT masks (startup_digest_fingerprint_bytes).
+#include "../include/kimi_prefill_dynk.h"
+#include "../prefill_v7/moe_down_plan.h"
+#include "profile_schedule.h"
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
 #include <type_traits>
+
+// Exchange TP query heads and merge owner-local FP32 MLA partials in narrow C=1 sharded decode.
+#ifndef KIMI_MLA_RANK_PARTIAL_LSE
+#define KIMI_MLA_RANK_PARTIAL_LSE 0
+#endif
+static_assert(KIMI_MLA_RANK_PARTIAL_LSE == 0 || KIMI_MLA_RANK_PARTIAL_LSE == 1,
+              "KIMI_MLA_RANK_PARTIAL_LSE must be 0 or 1");
 
 namespace kimi {
 
@@ -29,7 +40,7 @@ struct StartupDigest {
     uint32_t spec_depth_D;
     uint32_t spec_beam_passes;  // startup_digest_spec_passes()
     uint32_t dspark_nvfp4;
-    uint32_t dspark_dinkelbach;
+    uint32_t dspark_dinkelbach;  // always 0; the NVMe fingerprint copy carries kStartupSwitchFingerprintMask in it
     uint32_t sam_enabled;
     uint32_t sam_bypass;
     uint32_t sam_ready;
@@ -51,7 +62,8 @@ struct StartupDigest {
     int32_t  decode_split_shared;
     uint32_t batch_digest_interval;
     uint32_t batch_spec_cfg;
-    // ---- Fields below are compared at startup but never enter the NVMe fingerprint. ----
+    // ---- Fields below the hashed prefix are compared at startup. startup_digest_fingerprint_input projects the ----
+    // ---- arithmetic-changing switch bits among them into the canonical prefix of the fingerprint copy.       ----
     // C=1 verify-horizon cost model (spec_horizon.hpp), exact IEEE-754 bit patterns.
     uint32_t horizon_step_ms_bits;
     uint32_t horizon_row_ms_bits;
@@ -71,8 +83,19 @@ struct StartupDigest {
     uint32_t dspark_irls_refit_interval;
     uint32_t dspark_irls_warm_counts_bits;
     uint32_t dspark_irls_warm_curvature_bits;
-    uint32_t reserved_zero;  // always 0; keeps the size a multiple of 8 so the struct has no padding
+    // Estimator variants (startup_digest_irls_variant): bits 0..15 the early first refit KIMI_IRLS_FIRST_REFIT, bit 16
+    // the short-prompt prior KIMI_IRLS_SHORT_PRIOR, whose exact values follow in a StartupDigestShortPrior exchange.
+    // 0 in a build without them (the word was reserved and always 0).
+    uint32_t dspark_irls_variant;
+    uint32_t switch_flags;   // Package build switches (kStartupSwitch*); 0 in a build without them.
+    uint32_t profile_every;  // periodic eager decode cadence (KIMI_FAST_PROFILE_EVERY); zero for normal replay and the
+                             // legacy one-shot; outside the NVMe fingerprint
 };
+
+// Only periodic samples change follower launches. The legacy one-shot is local to rank zero.
+inline void startup_digest_set_profile(StartupDigest& d, const ProfileSchedule* schedule) {
+    d.profile_every = schedule ? schedule->every : 0u;
+}
 
 // config_flags bits.
 constexpr uint32_t kStartupConfigEnableDspark = 1u << 0;  // KimiFastConfig.enable_dspark != 0
@@ -84,21 +107,218 @@ constexpr uint32_t kStartupConfigRemoteKvCacheCorrupt = 1u << 3;  // KIMI_REMOTE
 // Test build that redoes merged C=1 prefill passes with the chunk plan (KIMI_PREFILL_ONE_PASS_FORCE_REDO > 0): it runs
 // other passes and collectives, but publishes the chunk plan's states, so it stays out of the NVMe fingerprint.
 constexpr uint32_t kStartupConfigOnePassForceRedo = 1u << 4;
+// --turbo build switches (set only with --turbo, so default-mode ranks of either build still agree). Both stay out of
+// the NVMe fingerprint: KIMI_TURBO_CMS_WIDE changes only the BF16-wire c_ms call shape (same output bits), and a
+// sequence that commits a draft row filtered by KIMI_TURBO_BATCH_EDV stops publishing (sched_v7_seq_disable_prefix_
+// publish) before that commit, so every published block is still computed exactly.
+constexpr uint32_t kStartupConfigTurboCmsWide  = 1u << 5;  // KIMI_TURBO_CMS_WIDE=1 with the BF16-wire c_ms
+constexpr uint32_t kStartupConfigTurboBatchEdv = 1u << 6;  // KIMI_TURBO_BATCH_EDV=1 with the EDV filter on
 constexpr uint32_t kStartupConfigOnePassForceRedoShift = 16u;  // bits 16..31: its period N (1..65535)
+// Build switch KIMI_MOE_DOWN_Q1417: decode MoE Down sums in Q14.17 fixed point instead of FP32 partials. It changes
+// every MoE layer's decode output and so the committed KV / KDA states, so it also enters the NVMe fingerprint (as
+// sched_ready bit kStartupFingerprintMoeDownQ1417Bit of the fingerprint copy; no live sched_ready field uses it:
+// live bits 28 / 29 are the DSpark step variants, masked out of the copy).
+constexpr uint32_t kStartupConfigMoeDownQ1417 = 1u << 7;
+constexpr uint32_t kStartupFingerprintMoeDownQ1417Bit = 30u;
+static_assert(kStartupFingerprintMoeDownQ1417Bit != 28u && kStartupFingerprintMoeDownQ1417Bit != 29u,
+              "the Q14.17 fingerprint bit must not alias a live sched_ready bit");
+// Bits 8..10: KIMI_TURBO_PREFILL_FP8 as compiled into the linked prefill library (lossy --turbo routed-MoE FC1), with
+// or without --turbo. Its effective state (non-zero only with --turbo) is use_prefill_v7 bits 22..23, which the NVMe
+// fingerprint keeps.
+constexpr uint32_t kStartupConfigTurboPrefillFp8Shift = 8u;
+constexpr uint32_t kStartupConfigTurboPrefillFp8Mask  = 7u << kStartupConfigTurboPrefillFp8Shift;
+// use_prefill_v7 bits 22..23: the routed-MoE FC1 variant the prefill runs (--turbo only, 0 = exact).
+constexpr uint32_t kStartupPrefillTurboFp8Shift = 22u;
+constexpr uint32_t kStartupPrefillTurboFp8Mask  = 3u << kStartupPrefillTurboFp8Shift;
+// --turbo switches of package p151-turbo. Each has a config_flags bit (compiled in; set with or without --turbo, so
+// ranks built with different switch sets refuse to start together; config_flags is not in the NVMe fingerprint) and
+// an effective-state bit (non-zero only with --turbo) that the NVMe fingerprint keeps, so --turbo blocks computed with
+// one switch set never key the entries of another set, and default-mode blocks stay shared with the all-off build.
+// KIMI_TURBO_PREFILL_DYNK sets its config_flags bit only when effective (with --turbo); the fingerprint copy carries
+// it in use_prefill_v7 bit kStartupFingerprintTurboPrefillDynkBit (no live use_prefill_v7 bit uses it).
+//   KIMI_TURBO_MLA_TC     config_flags 11, sched_ready 1      tensor-core MLA attention (all seven kernels)
+//   KIMI_TURBO_DSA_TC     config_flags 12, sched_ready 16     tensor-core strided DSA scoring
+//   KIMI_TURBO_KDA_FP16   config_flags 13, use_prefill_v7 24  single-pass FP16 KDA WY prefill
+//   KIMI_TURBO_FC1_BTAB   config_flags 14, sched_ready 31     algebraic FP16 B-table decode MoE FC1
+//   KIMI_TURBO_PREFILL_DYNK config_flags 15 (effective only), fingerprint use_prefill_v7 bit 3: dynamic experts per
+//                         token in prefill
+constexpr uint32_t kStartupConfigTurboMlaTc       = 1u << 11u;
+constexpr uint32_t kStartupSchedTurboMlaTc        = 1u << 1u;
+constexpr uint32_t kStartupConfigTurboDsaTc       = 1u << 12u;
+constexpr uint32_t kStartupSchedTurboDsaTc        = 1u << 16u;
+constexpr uint32_t kStartupConfigTurboKdaFp16     = 1u << 13u;
+constexpr uint32_t kStartupPrefillTurboKdaFp16    = 1u << 24u;
+constexpr uint32_t kStartupConfigTurboFc1Btab     = 1u << 14u;
+constexpr uint32_t kStartupSchedTurboFc1Btab      = 1u << 31u;
+constexpr uint32_t kStartupConfigTurboPrefillDynK = 1u << 15u;
+constexpr uint32_t kStartupFingerprintTurboPrefillDynkBit = 3u;
+constexpr uint32_t startup_prefill_dynk_flag(bool turbo) {
+    return ((KIMI_TURBO_PREFILL_DYNK) && turbo) ? kStartupConfigTurboPrefillDynK : 0u;
+}
+
+// Every config_flags switch has its own bit.
+constexpr uint32_t kStartupConfigSwitchBits[] = {
+    kStartupConfigEnableDspark, kStartupConfigRemoteKvCache, kStartupConfigRemoteKvCacheCheck,
+    kStartupConfigRemoteKvCacheCorrupt, kStartupConfigOnePassForceRedo, kStartupConfigTurboCmsWide,
+    kStartupConfigTurboBatchEdv, kStartupConfigMoeDownQ1417, kStartupConfigTurboPrefillFp8Mask,
+    kStartupConfigTurboMlaTc, kStartupConfigTurboDsaTc, kStartupConfigTurboKdaFp16, kStartupConfigTurboFc1Btab,
+    kStartupConfigTurboPrefillDynK, 0xFFFFu << kStartupConfigOnePassForceRedoShift};
+constexpr bool startup_bits_disjoint(const uint32_t* bits, size_t n) {
+    uint32_t seen = 0u;
+    for (size_t i = 0; i < n; i++) {
+        if ((seen & bits[i]) != 0u) return false;
+        seen |= bits[i];
+    }
+    return true;
+}
+static_assert(startup_bits_disjoint(kStartupConfigSwitchBits,
+                                    sizeof(kStartupConfigSwitchBits) / sizeof(kStartupConfigSwitchBits[0])),
+              "two config_flags switches share a bit");
+// The --turbo effective bits must not alias a live bit of their fields (the host test checks the full tables).
+static_assert(((kStartupSchedTurboMlaTc | kStartupSchedTurboDsaTc | kStartupSchedTurboFc1Btab) &
+               ((1u << 0) | (1u << 2) | (0xFFu << 3) | (0x1Fu << 11) | (0x1Fu << 17) | (0xFFu << 22) |
+                (1u << kStartupFingerprintMoeDownQ1417Bit))) == 0u,
+              "a --turbo sched_ready bit aliases a live or fingerprint-only sched_ready bit");
+static_assert(((kStartupPrefillTurboKdaFp16 | (1u << kStartupFingerprintTurboPrefillDynkBit)) &
+               ((1u << 0) | (1u << 1) | (7u << 5) | (0xFFu << 8) | (0x1Fu << 16) | (1u << 21) |
+                kStartupPrefillTurboFp8Mask | (15u << 25) | (1u << 30) | (1u << 31))) == 0u,
+              "a --turbo use_prefill_v7 bit aliases a live use_prefill_v7 bit");
+static_assert((kStartupPrefillTurboKdaFp16 & (1u << kStartupFingerprintTurboPrefillDynkBit)) == 0u,
+              "KIMI_TURBO_KDA_FP16 and KIMI_TURBO_PREFILL_DYNK share a use_prefill_v7 bit");
+// use_prefill_v7 bit 4: KIMI_WIDE_DECODE_FAST compiled in (17..64-row batched steps run the decode forms with factored
+// Pre/Post-WHT MoE and single-pass Z2B). Other arithmetic for those steps' rows, so ranks must agree and the NVMe
+// fingerprint keeps the bit (it is not masked in startup_digest_fingerprint_input). A live use_prefill_v7 bit, not a
+// config_flags bit: config_flags bits 0..15 are all taken by the p151 packages (bits 16..31 hold the redo period),
+// and use_prefill_v7 bits 2, 3 and 24 are taken by their switches.
+constexpr uint32_t kStartupPrefillWideDecodeFast = 1u << 4;
+static_assert((kStartupPrefillWideDecodeFast &
+               (1u | (1u << 1) | (7u << 5) | (0xFFu << 8) | (0x3Fu << 16) | kStartupPrefillTurboFp8Mask |
+                (15u << 25) | (1u << 29) | (1u << 30) | (1u << 31) | (1u << 2) | (1u << 3) | (1u << 24))) == 0u,
+              "the KIMI_WIDE_DECODE_FAST use_prefill_v7 bit aliases a live, masked or reserved bit");
+// use_prefill_v7 bit 2, KIMI_PREFILL_ALPHA_ON_WEIGHTS active (--turbo, prefill v7, pre-WHT FC1): other FC1 arithmetic,
+// so it is compared at startup and stays inside the NVMe fingerprint.
+constexpr uint32_t kStartupPrefillAlphaOnWeights = 1u << 2;
+
+constexpr bool prefill_alpha_active(bool turbo, bool prefill_v7, bool prewht_fc1) {
+    return turbo && prefill_v7 && prewht_fc1;
+}
+
+inline void startup_digest_prefill_alpha(StartupDigest& d, bool scale_block_accum) {
+    if (scale_block_accum) d.use_prefill_v7 |= kStartupPrefillAlphaOnWeights;
+}
+static_assert((kStartupPrefillAlphaOnWeights & (kStartupPrefillWideDecodeFast | kStartupPrefillTurboKdaFp16 |
+                                                (1u << kStartupFingerprintTurboPrefillDynkBit))) == 0u,
+              "the KIMI_PREFILL_ALPHA_ON_WEIGHTS use_prefill_v7 bit aliases another switch");
+static_assert((kStartupConfigTurboPrefillFp8Mask & (kStartupConfigTurboCmsWide | kStartupConfigTurboBatchEdv |
+                                                    kStartupConfigMoeDownQ1417 | (0xFFFFu << kStartupConfigOnePassForceRedoShift))) == 0u,
+              "config_flags bits of KIMI_TURBO_PREFILL_FP8 overlap other switches");
+// switch_flags: build switches of the v1.5.1 packages that did not fit config_flags (bits 0..15 taken, bits 16..31 the
+// redo period) or whose use_prefill_v7 bit another package already used. Compared at startup like config_flags; a bit
+// in kStartupSwitchFingerprintMask changes stored KV / KDA state, so startup_digest_fingerprint_input copies it to the
+// same bit of the fingerprint copy's dspark_dinkelbach word (always 0 in the live digest); every other bit is
+// startup-only. 0 in a build with all of these switches off, which keeps the all-off NVMe fingerprint.
+//   bit 0  KIMI_C1_SHORT_UNFUSED_CHECK    second routed collective on the same slot (wire only)
+//   bit 1  KIMI_MLA_LOCAL_MIRROR          other AUX collective sequence; rows read byte-identical (wire only)
+//   bit 2  KIMI_MLA_LOCAL_MIRROR_CHECK    the mirror's reference read (wire only)
+//   bit 3  KIMI_MOE_DOWN_PIPELINED        two-piece routed collective and MLA input all-gather (wire only)
+//   bit 4  KIMI_MOE_DOWN_PIPELINED_CHECK  also runs the reference c_ms (wire only)
+//   bit 5  KIMI_MLA_RANK_PARTIAL_LSE      per-rank partial MLA merged by log-sum-exp (other arithmetic: fingerprint)
+constexpr uint32_t kStartupSwitchShortUnfusedCheck   = 1u << 0;
+constexpr uint32_t kStartupSwitchMlaMirror           = 1u << 1;
+constexpr uint32_t kStartupSwitchMlaMirrorCheck      = 1u << 2;
+constexpr uint32_t kStartupSwitchDecodePipeline      = 1u << 3;
+constexpr uint32_t kStartupSwitchDecodePipelineCheck = 1u << 4;
+constexpr uint32_t kStartupSwitchMlaRankPartialLse   = 1u << 5;
+// Package p151-prefill:
+//   bit 6  KIMI_PACKED_PREFILL                    paired expert pass and its control votes; the published states are
+//                                                 those of separate prefills (fallback replay): startup-only
+//   bit 7  KIMI_PREFILL_DOWN_TWO_PASS             mid-size Down as two column-sliced RS messages (bit-exact)
+//   bit 8  KIMI_PREFILL_DOWN_TWO_PASS_CHECK       one more vote per chunk
+//   bit 9  KIMI_PREFILL_SKIP_PLACEHOLDER_ROWS     compact replicated router-row wire format (bit-exact)
+//   bit 10 KIMI_PREFILL_SKIP_PLACEHOLDER_ROWS_CHECK its dense replay
+//   bit 11 KIMI_SHORT_SUFFIX_DECODE_PASS          C=1 sharded suffixes of 1..16 tokens run as decode passes, so
+//                                                 published prefill state carries decode arithmetic: fingerprint, and
+//                                                 the hashed layout also covers the effective WHT masks
+constexpr uint32_t kStartupSwitchPackedPrefill       = 1u << 6;
+constexpr uint32_t kStartupSwitchDownTwoPass         = 1u << 7;
+constexpr uint32_t kStartupSwitchDownCheck           = 1u << 8;
+constexpr uint32_t kStartupSwitchCompactRouterRows   = 1u << 9;
+constexpr uint32_t kStartupSwitchRouterRowsCheck     = 1u << 10;
+constexpr uint32_t kStartupSwitchShortSuffixDecode   = 1u << 11;
+// Package p151-serving:
+//   bit 12 KIMI_PARTIAL_TIP_CACHE                 separates the RAM-only tip policy from ordinary builds and from caches
+//                                                 that admitted tip-derived shards: fingerprint
+constexpr uint32_t kStartupSwitchPartialTip          = 1u << 12;
+// Package p151-heur:
+//   bit 13 KIMI_LONE_DECODER_FAST_PATH            the static C=1 MLA uses the paged kernel's softmax sentinel, so stored
+//                                                 decode state can differ: fingerprint
+constexpr uint32_t kStartupSwitchLoneDecoder         = 1u << 13;
+// work/a151-near-tail-ckpt:
+//   bit 14 KIMI_PREFILL_NEAR_TAIL_CKPT            the near-tail cut from two full pages on changes the rows sharing a
+//                                                 chunk-wide MoE fallback, also at checkpoints common to both policies:
+//                                                 fingerprint
+constexpr uint32_t kStartupSwitchNearTailCkpt        = 1u << 14;
+constexpr uint32_t kStartupSwitchFingerprintMask     = kStartupSwitchMlaRankPartialLse | kStartupSwitchShortSuffixDecode |
+                                                       kStartupSwitchPartialTip | kStartupSwitchLoneDecoder |
+                                                       kStartupSwitchNearTailCkpt;
+
+constexpr uint32_t startup_router_row_flags(bool compact, bool check) {
+    return (compact ? kStartupSwitchCompactRouterRows : 0u) | (check ? kStartupSwitchRouterRowsCheck : 0u);
+}
+constexpr uint32_t startup_down_switch_flags(kimi_v7::DownBuild mode) {
+    return (mode != kimi_v7::DownBuild::Single ? kStartupSwitchDownTwoPass : 0u) |
+           (mode == kimi_v7::DownBuild::Checked ? kStartupSwitchDownCheck : 0u);
+}
+// Every switch_flags switch has its own bit.
+constexpr uint32_t kStartupSwitchBits[] = {
+    kStartupSwitchShortUnfusedCheck, kStartupSwitchMlaMirror, kStartupSwitchMlaMirrorCheck,
+    kStartupSwitchDecodePipeline, kStartupSwitchDecodePipelineCheck, kStartupSwitchMlaRankPartialLse,
+    kStartupSwitchPackedPrefill, kStartupSwitchDownTwoPass, kStartupSwitchDownCheck, kStartupSwitchCompactRouterRows,
+    kStartupSwitchRouterRowsCheck, kStartupSwitchShortSuffixDecode, kStartupSwitchPartialTip, kStartupSwitchLoneDecoder,
+    kStartupSwitchNearTailCkpt};
+static_assert(startup_bits_disjoint(kStartupSwitchBits, sizeof(kStartupSwitchBits) / sizeof(kStartupSwitchBits[0])),
+              "two switch_flags switches share a bit");
+
+// dspark_irls_variant bits.
+constexpr uint32_t kStartupIrlsFirstRefitMask = 0xFFFFu;   // KIMI_IRLS_FIRST_REFIT (steps; 0 = none)
+constexpr uint32_t kStartupIrlsShortPrior     = 1u << 16;  // KIMI_IRLS_SHORT_PRIOR=1
+
+constexpr uint32_t startup_digest_irls_variant(uint32_t first_refit, uint32_t short_prior, bool turbo = false) {
+    if (turbo) return 0u;
+    return (first_refit & kStartupIrlsFirstRefitMask) | (short_prior != 0u ? kStartupIrlsShortPrior : 0u);
+}
 
 constexpr size_t kStartupDigestFingerprintBytes = offsetof(StartupDigest, horizon_step_ms_bits);
 static_assert(kStartupDigestFingerprintBytes == 136u, "the NVMe fingerprint covers exactly the KIMIV807 layout");
 static_assert(offsetof(StartupDigest, spec_beam_passes) == 40u && offsetof(StartupDigest, spec_dyn_m8_bits) == 120u &&
                   offsetof(StartupDigest, batch_spec_cfg) == 132u,
               "pre-existing StartupDigest fields keep their offsets");
-static_assert(sizeof(StartupDigest) == 232u, "StartupDigest wire size is 232 bytes");
+static_assert(sizeof(StartupDigest) == 240u, "StartupDigest wire size is 240 bytes");
 static_assert(std::is_trivially_copyable<StartupDigest>::value && std::is_standard_layout<StartupDigest>::value,
               "StartupDigest is sent and compared as raw bytes");
 static_assert(std::has_unique_object_representations<StartupDigest>::value,
               "StartupDigest must have no padding bytes (memcmp compares every byte)");
 
-static constexpr uint64_t KIMI_V8_DIGEST_MAGIC  = 0x4B494D4956383138ull;  // "KIMIV818" (wire handshake)
+// Short-prompt warm prior of the margin estimator (kimi_dspark_tree.h, KIMI_IRLS_SHORT_PRIOR=1). Sent by rank 0 and
+// compared byte for byte right after an agreed StartupDigest whose dspark_irls_variant has kStartupIrlsShortPrior, so
+// every rank has already agreed that the record follows; builds without the short prior never send it. Exact
+// IEEE-754 bit patterns, like the default prior in StartupDigest.
+struct StartupDigestShortPrior {
+    uint64_t magic;                // KIMI_SHORT_PRIOR_DIGEST_MAGIC
+    uint32_t short_prompt_tokens;  // DSPARK_WARM_SHORT_PROMPT_TOKENS: prompts up to this length use the record
+    uint32_t slope_bits;
+    uint32_t intercept_bits[kStartupDigestPriorBins];
+    uint32_t reserved_zero;        // always 0; keeps the size a multiple of 8 so the struct has no padding
+};
+static_assert(sizeof(StartupDigestShortPrior) == 40u, "StartupDigestShortPrior wire size is 40 bytes");
+static_assert(std::is_trivially_copyable<StartupDigestShortPrior>::value &&
+                  std::is_standard_layout<StartupDigestShortPrior>::value &&
+                  std::has_unique_object_representations<StartupDigestShortPrior>::value,
+              "StartupDigestShortPrior is sent and compared as raw bytes without padding");
+
+static constexpr uint64_t KIMI_V8_DIGEST_MAGIC  = 0x4B494D4956383139ull;  // "KIMIV819" (wire handshake)
 static constexpr uint64_t KIMI_V8_NVME_FP_MAGIC = 0x4B494D4956383037ull;  // "KIMIV807" (persistent L2 cache compat)
+static constexpr uint64_t KIMI_SHORT_PRIOR_DIGEST_MAGIC = 0x4B494D4953503031ull;  // "KIMISP01"
 
 // spec_beam_passes: the one-pass default (pass-2 band fixed to [0, 1000]) keeps its historical value 1. Every other
 // combination stores the pass count in bits 0..7, the pass-2 root band [LO, HI] permille in bits 8..17 and 18..27
@@ -124,24 +344,36 @@ struct StartupDigestCacheKey {
     uint32_t kda_slab_slots;  // historical default slot count; 0 keeps the digest value (explicit KIMI_FAST_KDA_SLOTS)
 };
 
-// Canonical copy of `d` whose first kStartupDigestFingerprintBytes bytes are the NVMe fingerprint input. Masks off
+// Canonical NVMe fingerprint input, hashed up to startup_digest_fingerprint_bytes(d). Masks off
 // 0-ULP scheduling-only knobs (concurrent-prefill + Wave D HGRP16 / WAIT_1CTA / S1_OVERLAP / 2STAGE_MIN_KV + Wave
 // E1-A/B MOE_RS_OVERLAP / MOE_DOWN_OB_STEP / SH_W_BATCH4 + Wave F bit 11 BOOT_REPACK_V7 + sched_ready bits 17..18
 // shared direct-row owner / DSA owner merge + bits 19..20 replicated shared K2 / router schedule + bit 21 MoE Down RS
 // pass plan) and keeps the persistent magic at KIMIV807 so upgrades and 0-ULP toggles preserve the on-disk L2 cache.
 // Retains bit 28 (absorbed sparse MLA), sharded_kv bits 18..28 (SH_TMP_MLA_CAP), and sched_ready bits 12..14 (KDA
 // inter48, MoE pre-WHT FC1 and post-WHT Down) because they can alter arithmetic/state. sched_ready bit 24 (draft-only
-// W6A8 DSpark layers) is masked: the draft format never changes the KV cache. Bit 25 (--turbo EDV without draft-row
+// W6A8 DSpark layers) is masked: the draft format never changes the KV cache; so are bits 28 / 29 (split-window draft
+// attention, W6 w_fc: dspark_step_variants.h). Bit 25 (--turbo EDV without draft-row
 // gate renormalization) is kept: it changes committed draft rows. Bit 26 (--turbo EDV-aware verify horizon) is masked
 // like the other horizon knobs (spec_dyn_m): it only changes how many rows are verified, and a request that commits
 // an EDV-filtered draft row never publishes. Bit 27 (--turbo BF16-wire c_ms) is kept: it changes every MoE layer's
 // output. The draft pass count and pass-2 band only change draft trees (the target verifies every row), so
 // spec_beam_passes takes the one-pass value. use_prefill_v7 bit 1 (one-pass C=1 prefill plan) is masked: it publishes
-// the chunk plan's KV and KDA states. Every field after the KIMIV807 layout is zeroed and not hashed.
+// the chunk plan's KV and KDA states; use_prefill_v7 bits 22..23 (--turbo lossy routed-MoE FC1 in prefill,
+// KIMI_TURBO_PREFILL_FP8) are kept: they change every prefilled KV block and KDA state, so such blocks never key the
+// entries of a build without them, or the reverse. config_flags bit 7 (KIMI_MOE_DOWN_Q1417) is carried into sched_ready bit 30 of
+// the copy: other decode MoE arithmetic. switch_flags bits in kStartupSwitchFingerprintMask are carried into the same
+// bits of dspark_dinkelbach of the copy. Every other field after the KIMIV807 layout is zeroed and not hashed,
+// except in decode-tail builds (switch_flags bit 11, KIMI_SHORT_SUFFIX_DECODE_PASS): their hashed layout extends to the
+// effective WHT masks.
 inline StartupDigest startup_digest_fingerprint_input(const StartupDigest& d, const StartupDigestCacheKey& k) {
     StartupDigest fp = d;
     fp.magic          = KIMI_V8_NVME_FP_MAGIC;
     fp.use_prefill_v7 &= ~((1u << 1u) | (1u << 26u) | (1u << 27u) | (1u << 29u) | (1u << 30u) | (1u << 31u));
+    // --turbo KIMI_TURBO_PREFILL_DYNK (config_flags bit 15, effective only): other prefilled blocks before the
+    // protected tail, so the fingerprint copy carries it in use_prefill_v7 bit 3.
+    if ((d.config_flags & kStartupConfigTurboPrefillDynK) != 0u) {
+        fp.use_prefill_v7 |= 1u << kStartupFingerprintTurboPrefillDynkBit;
+    }
     fp.dspark_loaded  &= 1u;  // preserves the H-2 fingerprint for the same environment overrides
     fp.kv_pool_tokens = k.kv_pool_tokens;
     fp.spec_budget_B  = k.spec_budget_B;
@@ -152,12 +384,27 @@ inline StartupDigest startup_digest_fingerprint_input(const StartupDigest& d, co
     fp.spec_dyn_m     &= 1u;
     fp.opt_flags      &= ~(1u << 10u);  // per-sequence SAM drafting in batched steps: draft-only
     fp.sharded_kv     &= (1u | (0x7FFu << 18u));
-    fp.sched_ready    &= (1u | (0xFFu << 3u) | (1u << 12u) | (1u << 13u) | (1u << 14u) | (1u << 15u) |
-                          (3u << 22u) | (1u << 25u) | (1u << 27u));
+    fp.sched_ready    &= (1u | kStartupSchedTurboMlaTc | (0xFFu << 3u) | (1u << 12u) | (1u << 13u) | (1u << 14u) |
+                          (1u << 15u) | kStartupSchedTurboDsaTc | (3u << 22u) | (1u << 25u) | (1u << 27u) |
+                          kStartupSchedTurboFc1Btab);
+    if ((d.config_flags & kStartupConfigMoeDownQ1417) != 0u) fp.sched_ready |= 1u << kStartupFingerprintMoeDownQ1417Bit;
+    // Package switches that change stored state (kStartupSwitchFingerprintMask): same bit of dspark_dinkelbach, which
+    // is always 0 in the live digest.
+    fp.dspark_dinkelbach |= d.switch_flags & kStartupSwitchFingerprintMask;
     if (k.kda_slab_slots != 0u) fp.kda_slab_slots = k.kda_slab_slots;
     std::memset(reinterpret_cast<unsigned char*>(&fp) + kStartupDigestFingerprintBytes, 0,
                 sizeof(fp) - kStartupDigestFingerprintBytes);
+    if (d.switch_flags & kStartupSwitchShortSuffixDecode) {
+        std::memcpy(fp.moe_wht_in_layers, d.moe_wht_in_layers, sizeof(fp.moe_wht_in_layers));
+        std::memcpy(fp.moe_wht_out_layers, d.moe_wht_out_layers, sizeof(fp.moe_wht_out_layers));
+    }
     return fp;
+}
+
+// Decode tails publish state computed with the effective per-layer sign masks.
+inline size_t startup_digest_fingerprint_bytes(const StartupDigest& d) {
+    return (d.switch_flags & kStartupSwitchShortSuffixDecode) != 0u
+        ? offsetof(StartupDigest, dspark_warm_margin_slope_bits) : kStartupDigestFingerprintBytes;
 }
 
 // KV pool size (tokens) that the NVMe fingerprint records on a boot whose RAM plan clipped the pool: the pool the
@@ -205,17 +452,28 @@ inline constexpr StartupDigestField kStartupDigestFields[] = {
     KIMI_STARTUP_DIGEST_FIELD(moe_wht_out_layers),  KIMI_STARTUP_DIGEST_FIELD(dspark_warm_margin_slope_bits),
     KIMI_STARTUP_DIGEST_FIELD(dspark_warm_margin_intercept_bits), KIMI_STARTUP_DIGEST_FIELD(dspark_irls_refit_interval),
     KIMI_STARTUP_DIGEST_FIELD(dspark_irls_warm_counts_bits), KIMI_STARTUP_DIGEST_FIELD(dspark_irls_warm_curvature_bits),
-    KIMI_STARTUP_DIGEST_FIELD(reserved_zero),
+    KIMI_STARTUP_DIGEST_FIELD(dspark_irls_variant), KIMI_STARTUP_DIGEST_FIELD(switch_flags),
+    KIMI_STARTUP_DIGEST_FIELD(profile_every),
 };
 #undef KIMI_STARTUP_DIGEST_FIELD
+#define KIMI_SHORT_PRIOR_FIELD(f)                                                       \
+    StartupDigestField{#f, uint32_t(offsetof(StartupDigestShortPrior, f)),             \
+                       uint32_t(sizeof(StartupDigestShortPrior::f))}
+inline constexpr StartupDigestField kStartupShortPriorFields[] = {
+    KIMI_SHORT_PRIOR_FIELD(magic),          KIMI_SHORT_PRIOR_FIELD(short_prompt_tokens),
+    KIMI_SHORT_PRIOR_FIELD(slope_bits),     KIMI_SHORT_PRIOR_FIELD(intercept_bits),
+    KIMI_SHORT_PRIOR_FIELD(reserved_zero),
+};
+#undef KIMI_SHORT_PRIOR_FIELD
 
-// Prints one line per differing field (array fields per word) and returns how many fields differ.
-inline uint32_t startup_digest_print_diff(FILE* out, const char* prefix, const StartupDigest& local,
-                                          const StartupDigest& r0) {
-    const auto* a = reinterpret_cast<const unsigned char*>(&local);
-    const auto* b = reinterpret_cast<const unsigned char*>(&r0);
+// Prints one line per differing field of a field table (array fields per word) and returns how many fields differ.
+template <size_t NFields>
+inline uint32_t startup_record_print_diff(FILE* out, const char* prefix, const void* local, const void* r0,
+                                          const StartupDigestField (&fields)[NFields]) {
+    const auto* a = static_cast<const unsigned char*>(local);
+    const auto* b = static_cast<const unsigned char*>(r0);
     uint32_t n_diff = 0u;
-    for (const StartupDigestField& f : kStartupDigestFields) {
+    for (const StartupDigestField& f : fields) {
         if (std::memcmp(a + f.offset, b + f.offset, f.size) == 0) continue;
         n_diff++;
         if (f.size == 8u) {
@@ -239,6 +497,16 @@ inline uint32_t startup_digest_print_diff(FILE* out, const char* prefix, const S
         }
     }
     return n_diff;
+}
+
+inline uint32_t startup_digest_print_diff(FILE* out, const char* prefix, const StartupDigest& local,
+                                          const StartupDigest& r0) {
+    return startup_record_print_diff(out, prefix, &local, &r0, kStartupDigestFields);
+}
+
+inline uint32_t startup_short_prior_print_diff(FILE* out, const char* prefix, const StartupDigestShortPrior& local,
+                                               const StartupDigestShortPrior& r0) {
+    return startup_record_print_diff(out, prefix, &local, &r0, kStartupShortPriorFields);
 }
 
 }  // namespace kimi

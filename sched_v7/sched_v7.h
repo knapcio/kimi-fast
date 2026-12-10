@@ -6,6 +6,8 @@
 // Zero-conflict standalone library: sched_v7/libkimi_sched_v7.a
 #pragma once
 
+#include "cold_prefix.h"
+#include "sched_policy_version.h"
 #include "sched_page.h"
 #include "../include/kimi_fast.h"
 #include "../ctx_v6/kimi_ctx_v6.h"
@@ -56,7 +58,9 @@ extern "C" {
 #ifndef KIMI_WIDE_COPY_GATE
 #define KIMI_WIDE_COPY_GATE 1
 #endif
-#define SCHED_V7_DECISION_POLICY_VERSION ((KIMI_WIDE_COPY_GATE) ? 8u : 9u)
+// Build switches (and the run-time KV admission cap) that change proposals or scheduling decisions add one bit each
+// above bit 7, so a build with all of them off keeps 8 / 9: SCHED_V7_DECISION_POLICY_VERSION is defined in
+// sched_policy_version.h (included above, outside the C linkage block), with the one switch table of all packages.
 //
 // One prefill pass per follow-up turn (compile time, `-DKIMI_PREFILL_ONE_PASS=0|1`, default 1; prefill_plan.h).
 // 1: once the rest of a sharded-path prompt fits in one chunk it runs as one forward pass, with the KDA checkpoints of
@@ -84,7 +88,8 @@ typedef enum SchedStatus {
     SCHED_ERR_CUDA        = -3,
     SCHED_ERR_ADMISSION   = -10,  // Explicit memory admission rejection (never OOMs GB10!)
     SCHED_ERR_NOT_FOUND   = -11,
-    SCHED_ERR_STATE       = -12
+    SCHED_ERR_STATE       = -12,
+    SCHED_ERR_KV_CAP      = -15   // The requested lifetime KV budget cannot be guaranteed (= KIMI_BATCH_ERR_KV_CAP)
 } SchedStatus;
 
 typedef enum SchedKvPrecision {
@@ -134,6 +139,7 @@ typedef struct SchedConfig {
     uint64_t model_precision_id;   // Exact model+precision fingerprint for prefix cache isolation
     uint32_t tree_log_decode;      // Caller consumes row logs and commits the accepted path
     uint32_t repl_kv_pages;        // Additional replicated physical pages per sharded rank
+    uint32_t admission_context;    // Serving KV cap context in tokens (zero disables the cap)
 } SchedConfig;
 
 typedef struct SchedMemUsage {
@@ -239,7 +245,7 @@ typedef struct SchedSeqCommitReq {
 // Prefix-cache lookup result
 typedef struct SchedPrefixMatch {
     uint32_t matched_blocks;     // Number of exact 256-token blocks matched
-    uint32_t matched_tokens;     // matched_blocks * 256
+    uint32_t matched_tokens;     // Full-block tokens plus the restored partial tip, if any
     uint32_t kda_ckpt_slot;      // Exact KDA+conv checkpoint slot at matched_tokens (or INVALID if 0)
     uint64_t cache_node_id;      // Internal radix node id of deepest matched block
 } SchedPrefixMatch;
@@ -266,6 +272,9 @@ typedef struct SchedEngine SchedEngine;
 // ============================================================================
 // 1. Engine & Ownership Lifecycle
 // ============================================================================
+// SCHED_V7_DECISION_POLICY_VERSION of the linked scheduler, with SCHED_V7_POLICY_BIT_KV_ADMISSION_CAP added when the
+// run-time KV admission cap is on (kv_admission_cap != 0).
+uint32_t sched_v7_decision_policy_version(uint32_t kv_admission_cap);
 SchedConfig sched_v7_default_config(uint32_t kv_precision);
 SchedStatus sched_v7_compute_physical_plan(const SchedConfig* cfg, SchedPhysicalPlan* out_plan);
 SchedStatus sched_v7_init(const SchedConfig* cfg, SchedEngine** out_eng);
@@ -288,6 +297,11 @@ uint64_t    sched_v7_kda_slot_bytes(uint32_t num_kda_layers);
 // 2. Sequence Lifecycle, Admission Control & Independent Philox4x32 RNG
 // ============================================================================
 
+#if KIMI_TURBO_PREFILL_DYNK
+// Set once on an empty scheduler, before the first acquire or restore.
+void sched_v7_enable_dynk_prefill(SchedEngine* eng);
+#endif
+
 // Admits a new sequence (with optional exact prefix-tree cache lookup!).
 // Returns SCHED_ERR_ADMISSION cleanly if memory admission cannot be satisfied even after LRU eviction.
 SchedStatus sched_v7_seq_create(
@@ -300,11 +314,32 @@ SchedStatus sched_v7_seq_create(
     uint32_t* out_seq_id,
     SchedPrefixMatch* out_prefix_match);
 
+// For an admitted prompt, prefill emits the first output before decode consumes another KV position.
+static inline uint32_t sched_v7_serving_max_tokens(uint32_t prompt_len, uint32_t requested, uint32_t context_limit) {
+    return requested ? requested : context_limit - prompt_len + 1u;
+}
+
+// Read-only at the serving acquire fence. Zero output limit charges KV through the engine's enforced context limit.
+SchedStatus sched_v7_check_acquire_capacity(SchedEngine* eng, const uint32_t* prompt,
+                                            uint32_t prompt_len, uint32_t max_tokens, uint32_t enable_prefix_cache);
+// Can an optional strict-owner restore occupy this many shards while incumbents keep their budgets?
+// prepare_restore checks the individual owner buckets.
+uint32_t sched_v7_restore_capacity_fits(SchedEngine* eng, uint32_t pages);
+
 // Cancels/finishes a sequence, immediately releasing its KV page refs and retiring its KDA root slot
 // safely at the current GPU epoch (zero leaks, zero in-flight reader corruption!).
 // If the retirement event cannot be created or recorded, waits for `stream` instead. Any other non-OK result
 // (a failed wait, a host allocation failure while queueing the retirements) means nothing was released.
 SchedStatus sched_v7_seq_release(SchedEngine* eng, uint32_t seq_id, cudaStream_t stream);
+#if KIMI_PARTIAL_TIP_CACHE
+uint32_t sched_v7_seq_tip_derived(const SchedEngine* eng, uint32_t sid);
+// Returns the usable RAM match in tokens, its deepest full checkpoint, and a compatible disk search limit.
+uint32_t sched_v7_probe_restore(SchedEngine* eng, const uint32_t* tokens, uint32_t len,
+                                uint32_t* full_blocks, uint32_t* disk_limit);
+// A serving caller with a live KDA mirror must flush it before requesting tip publication.
+uint32_t sched_v7_seq_can_cache_tip(const SchedEngine* eng, uint32_t seq_id);
+SchedStatus sched_v7_seq_release_with_tip(SchedEngine* eng, uint32_t seq_id, cudaStream_t stream);
+#endif
 
 // Inspects a sequence's immutable metadata snapshot.
 SchedStatus sched_v7_seq_info(const SchedEngine* eng, uint32_t seq_id, SchedSeqInfo* out_info);
@@ -469,6 +504,12 @@ uint32_t    sched_v7_seq_can_inplace_kda(const SchedEngine* eng, uint32_t seq_id
 // Returns count of currently cached 256-token prefix blocks.
 uint32_t    sched_v7_prefix_cache_num_blocks(const SchedEngine* eng);
 
+#if KIMI_COALESCE_COLD_PREFIX
+// Called after rank-agreed restore. A waiter requests a snapshot on the matching producer.
+uint32_t sched_v7_cold_boundary(const SchedEngine* eng, uint32_t sid);
+uint32_t sched_v7_cold_prefix_producer(SchedEngine* eng, const uint32_t* prompt, uint32_t count);
+#endif
+
 // Probes L1 RAM prefix cache WITHOUT pinning, mutating LRU ticks, or allocating;
 // returns deepest matched block count ending on a valid exact KDA checkpoint.
 uint32_t    sched_v7_prefix_cache_probe_blocks(
@@ -528,6 +569,10 @@ const SchedRowDesc* sched_v7_get_arena_rows_dev(const SchedEngine* eng);
 // Returns device pointer to a sequence's logical->physical KV page table [max_seq_pages].
 const uint32_t* sched_v7_get_seq_page_table_dev(const SchedEngine* eng, uint32_t seq_id);
 // Returns host copy of a sequence's logical->physical page IDs.
+#if KIMI_DSA_PERSIST_BOUNDS
+void sched_v7_prefix_bound_ids(const SchedEngine* eng, uint32_t sid, uint32_t full_prefix,
+                               uint64_t* ids, uint32_t pages);
+#endif
 SchedStatus    sched_v7_get_seq_pages_host(const SchedEngine* eng, uint32_t seq_id,
                                            uint32_t* out_pages, uint32_t max_pages, uint32_t* out_n);
 
@@ -697,6 +742,13 @@ SchedStatus sched_v7_c1_prepare_prefill_pass(SchedEngine* eng, uint32_t seq_id, 
                                              uint32_t* out_pages_before, cudaStream_t stream);
 void sched_v7_c1_unprepare_prefill_pass(SchedEngine* eng, uint32_t seq_id, uint32_t pages_before,
                                         const uint32_t* ckpt_slots, uint32_t n_ckpt);
+#if KIMI_PREFILL_SUPERCHUNK
+uint64_t sched_v7_prefix_reservation_bytes(uint32_t pages);
+SchedStatus sched_v7_reserve_prefill_prefix(SchedEngine* eng);
+void sched_v7_release_prefill_prefix(SchedEngine* eng);
+SchedStatus sched_v7_stage_prefill_prefix(SchedEngine* eng, uint32_t seq_id, uint32_t end);
+void sched_v7_discard_staged_prefix(SchedEngine* eng);
+#endif
 SchedStatus sched_v7_c1_finalize_prefill_ckpt(SchedEngine* eng, uint32_t seq_id, uint32_t count, uint32_t ckpt_slot);
 void sched_v7_c1_release_kda_ckpts(SchedEngine* eng, const uint32_t* slots, uint32_t n);
 

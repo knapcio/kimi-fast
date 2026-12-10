@@ -2474,6 +2474,13 @@ void ar_f32_routed_norm_quant_fused_kernel(
         const uint32_t blk = u - row * ROUTED_BLKS;
         const uint32_t c4  = blk * 32u + lane;
         float4 acc = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+#if KIMI_MOE_DOWN_Q1417
+        // The slab holds the row's Q14.17 accumulators (kimi_ptx.cuh): one read per column, no top-16 fold.
+        (void)NUM_EXPERTS;
+        if (row < act_rows) {
+            acc = kimi::moe_dec_q1417_fold(moe_partials + uint64_t(row) * (TOP_K * ROUTED_W), blk, postwht_sign_mask);
+        }
+#else
         if (row < act_rows) {
             const uint32_t id     = (topk_ids != nullptr && lane < TOP_K) ? topk_ids[uint64_t(row) * TOP_K + lane] : 0u;
             const uint32_t kvalid = __ballot_sync(0xFFFFFFFFu, lane < TOP_K && id < NUM_EXPERTS);
@@ -2491,6 +2498,7 @@ void ar_f32_routed_norm_quant_fused_kernel(
                 acc = make_float4(pv[0], pv[1], pv[2], pv[3]);
             }
         }
+#endif
         dst4_base[uint64_t(row) * ROUTED_W4 + c4] = acc;
     }
 
@@ -2810,7 +2818,8 @@ void ar_bf16w_routed_norm_quant_fused_kernel(
     const uint32_t warp = tid >> 5u;
     const uint32_t lane = tid & 31u;
 
-    if (rows == 0u || rows > 16u || slot >= COMM_V5_DECODE_SLOTS || (moe_partials == nullptr) == (moe_accum == nullptr)) {
+    if (rows == 0u || rows > COMM_V5_MS_BF16W_MAX_ROWS || slot >= COMM_V5_DECODE_SLOTS ||
+        (moe_partials == nullptr) == (moe_accum == nullptr)) {
         if (blockIdx.x == 0u && tid == 0u) set_gpu_err(mem, COMM_V5_ERR_INVALID_ARG);
         return;
     }
@@ -2820,7 +2829,9 @@ void ar_bf16w_routed_norm_quant_fused_kernel(
 
     uint64_t wait_seq = 0ull, ring_idx = 0ull;
     uint64_t tr_enter = 0ull, tr_credit = 0ull, tr_doorbell = 0ull, tr_first_rx = 0ull, tr_last_rx = 0ull;
+#if !KIMI_TURBO_CMS_WIDE
     __shared__ uint8_t sm_kvalid[TOP_K];
+#endif
     __shared__ float   sm_red[8];
     if (!bf16w_claim_slot(mem, slot, bytes, single_stage, wait_seq, ring_idx, tr_enter, tr_credit)) return;
 
@@ -2829,23 +2840,78 @@ void ar_bf16w_routed_norm_quant_fused_kernel(
     uint8_t* dst            = decode_send_ptr(mem, slot, wait_seq);
     uint2* dst4_base        = reinterpret_cast<uint2*>(dst);
 
+#if KIMI_TURBO_CMS_WIDE
+    // Stage: one warp per (row, 128-column block) unit over the whole grid, as the FP32 kernel, so the grid can exceed
+    // the row count. Each column is the same FP32 value as in the row-per-CTA form (top-16 fold in k = 0..15 order
+    // over the valid slots, optional Post-WHT signs of its block, or the accumulator) rounded to BF16 (RN).
+    constexpr uint32_t ROUTED_BLKS = ROUTED_W4 / 32u;  // 28 warp units (128 columns) per row
+    for (uint32_t u = blockIdx.x * 8u + warp; u < rows * ROUTED_BLKS; u += gridDim.x * 8u) {
+        const uint32_t row = u / ROUTED_BLKS;
+        const uint32_t blk = u - row * ROUTED_BLKS;
+        const uint32_t c4  = blk * 32u + lane;
+        float4 acc = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+        if (row < act_rows) {
+            if (moe_partials != nullptr) {
+#if KIMI_MOE_DOWN_Q1417
+                // The slab holds the row's Q14.17 accumulators (kimi_ptx.cuh): one read per column, no top-16 fold,
+                // the same value as the row-per-CTA form below.
+                (void)NUM_EXPERTS;
+                acc = kimi::moe_dec_q1417_fold(moe_partials + uint64_t(row) * (TOP_K * ROUTED_W), blk, postwht_sign_mask);
+#else
+                const uint32_t id     = (topk_ids != nullptr && lane < TOP_K) ? topk_ids[uint64_t(row) * TOP_K + lane] : 0u;
+                const uint32_t kvalid = __ballot_sync(0xFFFFFFFFu, lane < TOP_K && id < NUM_EXPERTS);
+                const float4* part4   = reinterpret_cast<const float4*>(moe_partials + uint64_t(row) * (TOP_K * ROUTED_W)) + c4;
+#pragma unroll
+                for (uint32_t k = 0u; k < TOP_K; k++) {
+                    if (((kvalid >> k) & 1u) != 0u) {
+                        float4 v = part4[uint64_t(k) * ROUTED_W4];
+                        acc.x += v.x; acc.y += v.y; acc.z += v.z; acc.w += v.w;
+                    }
+                }
+                if (postwht_sign_mask != nullptr) {
+                    float pv[4] = {acc.x, acc.y, acc.z, acc.w};
+                    kimi::postwht_signs128(pv, postwht_sign_mask, blk);
+                    acc = make_float4(pv[0], pv[1], pv[2], pv[3]);
+                }
+#endif
+            } else {
+                acc = reinterpret_cast<const float4*>(moe_accum + uint64_t(row) * ROUTED_W)[c4];
+            }
+            dst4_base[uint64_t(row) * ROUTED_W4 + c4] =
+                make_uint2(f32x2_to_bf16x2_bits(acc.x, acc.y), f32x2_to_bf16x2_bits(acc.z, acc.w));
+        } else {
+            dst4_base[uint64_t(row) * ROUTED_W4 + c4] = make_uint2(0u, 0u);
+        }
+    }
+#else
     // Stage: FP32 row (top-16 fold in k = 0..15 order, or the accumulator) -> BF16 RN, 4 columns per uint2.
     // Post-WHT partials: each warp owns one whole 128-column block per c4 iteration (warp-uniform trip count).
     for (uint32_t row = blockIdx.x; row < rows; row += gridDim.x) {
         uint2* dst_row4 = dst4_base + uint64_t(row) * ROUTED_W4;
         if (row < act_rows) {
+#if KIMI_MOE_DOWN_Q1417
+            // The slab holds the row's Q14.17 accumulators (kimi_ptx.cuh): one read per column, no top-16 fold.
+            (void)NUM_EXPERTS;
+            const float* q_row = moe_partials ? moe_partials + uint64_t(row) * (TOP_K * ROUTED_W) : nullptr;
+#else
             if (moe_partials != nullptr) {
                 if (tid < TOP_K) {
                     sm_kvalid[tid] = (!topk_ids || topk_ids[uint64_t(row) * TOP_K + tid] < NUM_EXPERTS) ? 1u : 0u;
                 }
                 __syncthreads();
             }
+#endif
             const float4* part_row4 = moe_partials ? reinterpret_cast<const float4*>(
                 moe_partials + uint64_t(row) * (TOP_K * ROUTED_W)) : nullptr;
             const float4* acc_row4  = moe_accum ? reinterpret_cast<const float4*>(
                 moe_accum + uint64_t(row) * ROUTED_W) : nullptr;
             for (uint32_t c4 = tid; c4 < ROUTED_W4; c4 += 256u) {
                 float4 acc = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+#if KIMI_MOE_DOWN_Q1417
+                if (q_row != nullptr) {
+                    acc = kimi::moe_dec_q1417_fold(q_row, c4 >> 5u, postwht_sign_mask);
+                } else
+#endif
                 if (part_row4 != nullptr) {
 #pragma unroll
                     for (uint32_t k = 0u; k < TOP_K; k++) {
@@ -2869,6 +2935,7 @@ void ar_bf16w_routed_norm_quant_fused_kernel(
         }
         if (row + gridDim.x < rows) __syncthreads();
     }
+#endif
 
     if (!fused_stage_barrier(mem, gslot, tid)) return;
 
@@ -3279,12 +3346,20 @@ void kimi_comm_v5_ar_bf16w_routed_norm_quant_fused(
 {
     if (!mem || !mem->ctl) return;
     if ((moe_partials == nullptr) == (moe_accum == nullptr) || !norm_w || !out_q || !out_s ||
-        rows == 0u || rows > 16u || slot >= COMM_V5_DECODE_SLOTS) {
+        rows == 0u || rows > COMM_V5_MS_BF16W_MAX_ROWS || slot >= COMM_V5_DECODE_SLOTS) {
         kimi_comm_v5::host_record_err(mem, COMM_V5_ERR_INVALID_ARG);
         return;
     }
+#if KIMI_TURBO_CMS_WIDE
+    // The FP32 routed c_ms grid: max(rows, ~3 stage units per warp), capped at DECODE_MS_WIDE_CTAS when the follower
+    // handshakes live in gpu_ctl (else decode_cta_cap) and at max_wait_ctas (the SM count: every CTA must be resident).
+    static_assert(COMM_V5_MS_BF16W_MAX_ROWS * 3584u * 2u <= COMM_V5_DECODE_SLOT_BYTES,
+                  "a BF16-wire c_ms call must fit one decode slot");
+    const uint32_t grid = routed_norm_quant_grid(mem, rows);
+#else
     uint32_t cap  = decode_cta_cap(mem);
     uint32_t grid = (rows > cap) ? cap : rows;
+#endif
     cudaError_t pre = cudaPeekAtLastError();
     kimi_comm_v5::ar_bf16w_routed_norm_quant_fused_kernel<<<grid, 256, 0, stream>>>(
         *mem, moe_partials, topk_ids, postwht_sign_mask, moe_accum, norm_w, out_q, out_s, out_sum_f32,

@@ -108,13 +108,14 @@ bool launch_repack_mxfp8_multi_v7(
 // Multi-segment swizzled 3-stage cp.async repacked MXFP8 GEMM (auto-dispatches 128x256 or 128x128)
 // 0-ULP bit-exact vs standalone launch_dense_mxfp8_prefill_v7 for all M >= 1, N % 8 == 0, K % 64 == 0!
 bool launch_dense_mxfp8_multi_v7(
-    const uint8_t* xq,
-    const uint8_t* xs,
-    const Mxfp8MultiSeg* segs,
-    uint32_t num_segs,
-    uint32_t M,
-    uint32_t K,
-    cudaStream_t stream = nullptr);
+    const uint8_t* xq, const uint8_t* xs, const Mxfp8MultiSeg* segs, uint32_t num_segs,
+    uint32_t M, uint32_t K, cudaStream_t stream = nullptr);
+#if KIMI_PREFILL_DOWN_OWNER_ROWS
+// Use the common TP launch geometry while predicating accesses on the local M.
+bool launch_dense_mxfp8_multi_v7(
+    const uint8_t* xq, const uint8_t* xs, const Mxfp8MultiSeg* segs, uint32_t num_segs,
+    uint32_t M, uint32_t K, cudaStream_t stream, uint32_t grid_rows);
+#endif
 
 // Zero-Duplicate L1-Direct 3-stage cp.async XOR-swizzled MXFP8 Prefill GEMM!
 // Reads EXISTING L1-tiled w_l1[N/8][K/64][8][64] & row-major ws_rm[N][K/32] directly

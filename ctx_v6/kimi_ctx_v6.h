@@ -7,6 +7,7 @@
 #pragma once
 
 #include "../include/kimi_fast.h"
+#include "../include/kimi_turbo_tc.h"
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
 #include <stdint.h>
@@ -150,6 +151,14 @@ typedef struct CtxV6MlaScratch {
     float*   d_partial_acc;      // [max_m, CTX_V6_MAX_SPLITS, 16, 512]
     float*   d_partial_ml;       // [max_m, CTX_V6_MAX_SPLITS, 16, 2]
 } CtxV6MlaScratch;
+
+// A BF16 output batch uses eight splits when it fits the scratch or has enough keys to
+// justify chunking. Gathered waves inherit this choice from the full paged batch.
+static inline CtxV6MlaScratch* ctx_v6_batched_latent_scratch(
+    CtxV6MlaScratch* scratch, uint32_t batch_rows, uint32_t max_eff_keys) {
+    return scratch && scratch->max_m && (scratch->max_m >= batch_rows || max_eff_keys >= 2048u)
+               ? scratch : NULL;
+}
 
 // Diagnostic statistics from a certified DSA pruning run
 typedef struct CtxV6DsaStats {
@@ -463,6 +472,19 @@ KimiFastStatus ctx_v6_tree_mla_attend_partial_batched(
     float* d_out_ml,                             // [total_rows, 16, 2]   FP32 OR nullptr when d_out_latent != nullptr
     cudaStream_t stream);
 
+// Host guarantee for key bases embedded in device descriptors. The engine's aligned slabs
+// contain whole 576-BF16 rows. The paged launcher checks its separate layer base and stride.
+typedef enum CtxV6DescKeyAlignment {
+    CTX_V6_DESC_KEYS_UNCHECKED,
+    CTX_V6_DESC_KEYS_ALIGNED16
+} CtxV6DescKeyAlignment;
+
+KimiFastStatus ctx_v6_tree_mla_attend_partial_batched_with_layout(
+    CtxV6DescKeyAlignment alignment, const __nv_bfloat16* d_mla_layer_base, uint64_t kv_page_stride_elems,
+    const CtxV6BatchSeqMlaDesc* d_seq_descs, const uint32_t* d_row_seq_map, uint32_t num_seqs,
+    uint32_t total_rows, uint32_t max_eff_keys, CtxV6MlaScratch* scratch, const __nv_bfloat16* d_q_abs,
+    const __nv_bfloat16* d_q_pe, __nv_bfloat16* d_out_latent, float* d_out_acc, float* d_out_ml, cudaStream_t stream);
+
 typedef enum CtxV6GatheredMode {
     CTX_V6_GATH_SHARED_PLUS_STAGED = 0, // d_kv_base[0..committed_kv_len-1] + d_stage_mla (causal or d_ancestor_mask)
     CTX_V6_GATH_PER_ROW            = 1, // direct d_kv_base[r_in_seq, 0..cnt-1, 576]
@@ -496,6 +518,106 @@ KimiFastStatus ctx_v6_mla_attend_gathered_batched(
     const __nv_bfloat16* d_q_pe,                 // [total_rows, 16, 64]  BF16
     __nv_bfloat16* d_out_latent,                 // [total_rows, 16, 512] BF16
     cudaStream_t stream);
+
+KimiFastStatus ctx_v6_mla_attend_gathered_batched_with_layout(
+    CtxV6DescKeyAlignment alignment, const CtxV6BatchGatheredSeqDesc* d_seq_descs, const uint32_t* d_row_seq_map,
+    uint32_t num_seqs, uint32_t total_rows, uint32_t max_eff_keys, CtxV6MlaScratch* scratch,
+    const __nv_bfloat16* d_q_abs, const __nv_bfloat16* d_q_pe, __nv_bfloat16* d_out_latent, cudaStream_t stream);
+
+// Returns 1 if libkimi_ctx_v6.a was compiled with KIMI_TURBO_MLA_TC=1, else 0.
+uint32_t ctx_v6_mla_tc_compiled(void);
+
+#if defined(KIMI_TURBO_MLA_TC) && KIMI_TURBO_MLA_TC
+KimiFastStatus ctx_v6_tree_mla_attend_tc(
+    const CtxV6LayerPool* pool,
+    CtxV6MlaScratch* scratch,
+    const __nv_bfloat16* d_q_abs,
+    const __nv_bfloat16* d_q_pe,
+    const uint32_t* d_ancestor_mask,
+    const uint32_t* d_topk_slots,
+    const uint32_t* d_topk_counts,
+    uint32_t keep_k,
+    uint32_t M,
+    __nv_bfloat16* d_out_latent,
+    cudaStream_t stream);
+
+KimiFastStatus ctx_v6_mla_attend_gathered_tc(
+    CtxV6MlaScratch* scratch,
+    const __nv_bfloat16* d_q_abs,
+    const __nv_bfloat16* d_q_pe,
+    const __nv_bfloat16* d_gathered_kv,
+    const uint32_t* d_counts,
+    uint32_t keep_k,
+    uint32_t M,
+    __nv_bfloat16* d_out_latent,
+    cudaStream_t stream);
+
+KimiFastStatus ctx_v6_tree_mla_attend_partial_tc(
+    const CtxV6LayerPool* pool,
+    CtxV6MlaScratch* scratch,
+    const __nv_bfloat16* d_q_abs,
+    const __nv_bfloat16* d_q_pe,
+    const uint32_t* d_ancestor_mask,
+    const uint32_t* d_topk_slots,
+    const uint32_t* d_topk_counts,
+    uint32_t keep_k,
+    uint32_t M,
+    uint32_t include_staged,
+    float* d_out_acc,
+    float* d_out_ml,
+    cudaStream_t stream);
+
+KimiFastStatus ctx_v6_tree_mla_attend_partial_strided_tc(
+    const __nv_bfloat16* d_mla_layer_base,
+    uint64_t kv_page_stride_elems,
+    const uint32_t* d_local_page_table,
+    uint32_t max_logical_pages,
+    const uint32_t* d_owned_logical_pages,
+    uint32_t num_owned_pages,
+    uint32_t committed_kv_len,
+    const __nv_bfloat16* d_stage_mla,
+    uint32_t staged_mla_count,
+    CtxV6MlaScratch* scratch,
+    const __nv_bfloat16* d_q_abs,
+    const __nv_bfloat16* d_q_pe,
+    const uint32_t* d_ancestor_mask,
+    const uint32_t* d_topk_slots,
+    const uint32_t* d_topk_counts,
+    uint32_t keep_k,
+    uint32_t M,
+    uint32_t include_staged,
+    float* d_out_acc,
+    float* d_out_ml,
+    cudaStream_t stream);
+
+KimiFastStatus ctx_v6_tree_mla_attend_partial_batched_tc(
+    const __nv_bfloat16* d_mla_layer_base,
+    uint64_t kv_page_stride_elems,
+    const CtxV6BatchSeqMlaDesc* d_seq_descs,
+    const uint32_t* d_row_seq_map,
+    uint32_t num_seqs,
+    uint32_t total_rows,
+    uint32_t max_eff_keys,
+    CtxV6MlaScratch* scratch,
+    const __nv_bfloat16* d_q_abs,
+    const __nv_bfloat16* d_q_pe,
+    __nv_bfloat16* d_out_latent,
+    float* d_out_acc,
+    float* d_out_ml,
+    cudaStream_t stream);
+
+KimiFastStatus ctx_v6_mla_attend_gathered_batched_tc(
+    const CtxV6BatchGatheredSeqDesc* d_seq_descs,
+    const uint32_t* d_row_seq_map,
+    uint32_t num_seqs,
+    uint32_t total_rows,
+    uint32_t max_eff_keys,
+    CtxV6MlaScratch* scratch,
+    const __nv_bfloat16* d_q_abs,
+    const __nv_bfloat16* d_q_pe,
+    __nv_bfloat16* d_out_latent,
+    cudaStream_t stream);
+#endif
 
 // ============================================================================
 // 6. Strided Single-Sequence & Multi-Sequence Batched DSA Top-2048 Selector
@@ -573,6 +695,67 @@ KimiFastStatus ctx_v6_dsa_select_topk_strided_batched(
     float*    d_out_scores,                      // [total_rows, keep_k]
     uint32_t* d_out_counts,                      // [total_rows]
     cudaStream_t stream);
+
+// Returns 1 if libkimi_ctx_v6.a was compiled with KIMI_TURBO_DSA_TC=1, else 0.
+uint32_t ctx_v6_dsa_tc_compiled(void);
+
+#if defined(KIMI_TURBO_DSA_TC) && KIMI_TURBO_DSA_TC
+KimiFastStatus ctx_v6_dsa_select_topk_strided_tc(
+    const __nv_bfloat16* d_dsa_layer_base,
+    uint64_t dsa_page_stride_elems,
+    uint32_t max_local_pages,
+    const uint32_t* d_local_page_table,
+    uint32_t max_logical_pages,
+    const uint32_t* d_owned_logical_pages,
+    uint32_t num_owned_pages,
+    uint32_t committed_kv_len,
+    const __nv_bfloat16* d_stage_dsa,
+    uint32_t staged_count,
+    uint32_t include_staged,
+    const __nv_bfloat16* d_q_idx,
+    const __nv_bfloat16* d_head_w_bf16,
+    const float*         d_head_w_f32,
+    const uint32_t*      d_ancestor_mask,
+    const uint32_t*      d_node_depths,
+    uint32_t M,
+    uint32_t keep_k,
+    float*    d_scr_scores,
+    uint32_t* d_scr_pos,
+    uint32_t* d_scr_slots,
+    uint32_t  max_keys_cap,
+    uint32_t* d_scr_hist,
+    uint32_t* d_scr_meta,
+    uint32_t* d_out_slots,
+    uint32_t* d_out_pos,
+    float*    d_out_scores,
+    uint32_t* d_out_counts,
+    cudaStream_t stream);
+
+KimiFastStatus ctx_v6_dsa_select_topk_strided_batched_tc(
+    const __nv_bfloat16* d_dsa_layer_base,
+    uint64_t dsa_page_stride_elems,
+    uint32_t max_local_pages,
+    const CtxV6BatchDsaSeqDesc* d_seq_descs,
+    const uint32_t* d_row_seq_map,
+    uint32_t num_seqs,
+    uint32_t total_rows,
+    uint32_t max_blks,
+    const __nv_bfloat16* d_q_idx,
+    const __nv_bfloat16* d_head_w_bf16,
+    const float*         d_head_w_f32,
+    uint32_t keep_k,
+    float*    d_scr_scores,
+    uint32_t* d_scr_pos,
+    uint32_t* d_scr_slots,
+    uint32_t  max_keys_cap,
+    uint32_t* d_scr_hist,
+    uint32_t* d_scr_meta,
+    uint32_t* d_out_slots,
+    uint32_t* d_out_pos,
+    float*    d_out_scores,
+    uint32_t* d_out_counts,
+    cudaStream_t stream);
+#endif
 
 #ifdef __cplusplus
 }

@@ -33,7 +33,7 @@ bool MoeDecodeWhtTable::build(const uint8_t* const*, uint32_t, bool, bool, cudaS
 namespace {
 
 constexpr size_t kMetaAlign  = 256u;
-constexpr size_t kXWhtBytes  = size_t(KIMI_MAX_DECODE_M) * KIMI_ROUTED_HIDDEN * sizeof(float);
+constexpr size_t kXWhtBytes  = size_t(KIMI_MOE_XWHT_ROWS) * KIMI_ROUTED_HIDDEN * sizeof(float);
 constexpr size_t kLayerMagsB = size_t(KIMI_EXPERTS) * MOE_DEC_MAG_STRIDE * sizeof(__half);
 
 size_t meta_bytes(uint32_t num_layers) {

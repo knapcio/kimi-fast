@@ -2,6 +2,11 @@
 // Target: Kimi-K3.1-Pro (2.8T, exlr8-k1p5) + DSpark on 6x NVIDIA DGX Spark (GB10 sm_121a)
 #pragma once
 
+// Route a short C=1 sharded prompt tail through the target's linear decode tree.
+#ifndef KIMI_SHORT_SUFFIX_DECODE_PASS
+#define KIMI_SHORT_SUFFIX_DECODE_PASS 0
+#endif
+
 #include <stddef.h>
 #include <stdint.h>
 
@@ -51,6 +56,7 @@ extern "C" {
 #define KIMI_MAX_BANK        8u
 #define KIMI_VOCAB           163840u
 #define KIMI_MAX_DECODE_M    16u
+#define KIMI_ROUTED_FUSE_MAX_ROWS 12u
 #define KIMI_MAX_VERIFY_ROWS 64u  // Batched target rows, including anchors
 #define KIMI_RDMA_QUARTERS   4u     // 7168 / 4 = 1792 cols per quarter
 
@@ -159,6 +165,7 @@ KimiFastStatus kimi_fast_init(const KimiFastConfig* cfg, KimiFastHandle** out_ha
 typedef struct KimiFastInitOptions {
     uint32_t struct_size;   // sizeof(KimiFastInitOptions)
     uint32_t enable_turbo;  // 1 = opt-in LOSSY W4A8/W6A8 dense decode weights (--turbo; build profile); 0 = MXFP8
+    uint32_t kv_admission_cap;  // 1 = guarantee serving KV budgets at acquire, default 0
 } KimiFastInitOptions;
 
 // kimi_fast_init plus explicit options. kimi_fast_init(cfg, out) behaves exactly like
@@ -176,6 +183,13 @@ KimiFastStatus kimi_fast_step_verify(KimiFastHandle* h, const KimiStepState* hos
 KimiFastStatus kimi_fast_prefill_chunk(KimiFastHandle* h, uint32_t seq_id, const uint32_t* tokens,
                                        uint32_t num_tokens, uint32_t start_pos,
                                        uint32_t* out_next_token);
+
+#if KIMI_TURBO_PREFILL_DYNK
+// Like kimi_fast_prefill_chunk, with the number of prompt tokens from start_pos through the final chunk.
+KimiFastStatus kimi_fast_prefill_chunk_remaining(KimiFastHandle* h, uint32_t seq_id, const uint32_t* tokens,
+                                                uint32_t num_tokens, uint32_t start_pos, uint32_t prompt_remaining,
+                                                uint32_t* out_next_token);
+#endif
 
 // Commits the accepted branch of Tree-KDA / Conv / MLA KV state on device.
 KimiFastStatus kimi_fast_commit(KimiFastHandle* h, uint32_t seq_id,

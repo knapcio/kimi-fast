@@ -5,13 +5,142 @@ Everything here was measured end to end on the same cluster, with the same weigh
 | | |
 |---|---|
 | **Cluster** | 6× NVIDIA DGX Spark (Blackwell GB10, `sm_121a`), dual-rail 200G ConnectX-7 RoCE via MikroTik CRS812 |
-| **Weights** | `kindlingai/Kimi-K3.1-Pro-exlr8-k1p5` + `Inferact/Kimi-K3.1-Pro-DSpark` |
+| **Weights** | `kindlingai/Kimi-K3.1-Pro-exlr8-k1p5` + `firecrab-io/Kimi-K3.1-Pro-DSpark-exlr8-k1p5` (`v1.5.1`) or `Inferact/Kimi-K3.1-Pro-DSpark` (`v1.5.0` and earlier) |
 | **Tools** | [`knapcio/speedbench`](https://github.com/knapcio/speedbench) `0.3.0` (commit `e95a638`), [`scripts/probe_steady_state.py`](../scripts/probe_steady_state.py), and [`kindlingai/realmark`](https://github.com/kindlingai/realmark) (`ripal-v19`, commit `957f600`; see [realmark.md](realmark.md)) |
-| **Version** | **`kimi-fast v1.5.0`**, measured on commit **`33ae757`** (one `libkimi_fast.so` and one `kimi-serve` staged to all 6 nodes, sha256 verified) |
+| **Version** | **`kimi-fast v1.5.1`**, measured on commit **`9527655`** (one `libkimi_fast.so` built with a plain `make` and one `kimi-serve` staged to all 6 nodes, sha256 verified) |
+| **`v1.5.0` columns** | In the `v1.5.1` tables: the previous build (`v1.5.0`), measured on `2026-12-10` in the `v1.5.1` release pass. In sections 1 to 4: the archived `results/kimi_fast_v150_*.json` (commit `33ae757`) |
 | **Serving profile** | `1M` native context / `2M` exact 6-way sharded BF16 KV (`--max-model-len 1048576 --kv-cache-tokens 2097152 --max-batch-rows 4096 --spec-len 8`), `pack_v6` `O_DIRECT` VMM boot, the reference environment of [running.md, sections 12 to 14](running.md#12-reference-environment), zero `KIMI_*` overrides |
 | **`v1.4.0` columns** | From the archived `results/kimi_fast_v140_*.json` (commit `362bee1`) |
 
+## At a glance (`v1.5.1`)
+
+| | Default | `--turbo` *(lossy)* |
+|---|---:|---:|
+| One stream, `speedbench quick` median / geomean | **35.21 / 35.63 tok/s** (`v1.4.0`: `32.90 / 32.85`) | **44.03 / 44.43 tok/s** (`v1.4.0`: `41.02 / 40.11`) |
+| First token, median | **479.5 ms** | **487.7 ms** |
+| Steady-state decode `C=1 / C=16` | **40.9 / 97.2 tok/s** | **46.8 / 108.6 tok/s** |
+| One-stream step at `128K` context | **87.0 ms** | not run |
+| Cold prefill at `32K` | **907.0** | **917.9 tok/s** |
+| RealMark lane 1 (`16` agentic tasks) | **`940.8`, `33.9 tok/s`, `492.1 s`, `16/16`** | **970.9, 41.1 tok/s, 473.4 s, 16/16, 100% match** |
+| Free unified RAM post-boot (`MemAvailable`) | **5,846–7,177 MiB per rank** | **5,683-6,863 MiB per rank** |
+| Cluster start to healthy | **about 21–25 s** | **about 23 s** |
+
+All numbers were measured on `2026-12-10`: `v1.5.1` with the k1p5-tuned drafter, `v1.5.0` and `v1.4.0` with the
+original drafter. Where a `v1.4.0` number exists the tables compare with it; otherwise they compare with the previous
+build (`v1.5.0`), measured the same day.
+
+## Method notes (`v1.5.1`)
+
+- **Load metric.** The concurrency figure of this release is the steady-state decode of
+  [`scripts/probe_steady_state.py`](../scripts/probe_steady_state.py) (section 2A): all streams decode together and the
+  window leaves out ramp-up and tail. The `speedbench load` figure (`block_tok_s`, section 2B) divides the tokens of a
+  `60 s` window by its wall time. Its last requests run with fewer streams than the level while the window waits for
+  them, and how long that tail lasts depends on when the last requests arrived and how long they decode, so the figure
+  moves between runs of the same build: in development, four runs of one build at `16` streams spread over
+  `66.2–69.7 tok/s`, and four runs of another over `72.3–75.1 tok/s`. `speedbench load` is still run and archived, but
+  release-to-release comparisons of load use the steady-state probe. No `v1.4.0` probe was run with this release, and
+  the `v1.4.0` load figures (`30.2 / 36.4 / 47.2 / 64.1 / 67.5 tok/s` at `1 / 2 / 4 / 8 / 16` streams) are not
+  comparable with it, so the steady-state table compares with `v1.5.0`.
+- **Long-context step.** The one-stream step time at `2.3K..128K` context is the median verify step of one stream
+  decoding after a prompt of that length, measured with a context sweep (three 256-token completions per context at T=0). Tokens per step depend on the text, so the
+  step time, not tok/s, is compared.
+- **Drafter.** `v1.5.1` was measured with the recommended drafter `firecrab-io/Kimi-K3.1-Pro-DSpark-exlr8-k1p5`
+  (commit `bc80f50`), packed into the rank files ([running.md](running.md#choose-the-drafter)); `v1.5.0` and `v1.4.0`
+  with `Inferact/Kimi-K3.1-Pro-DSpark`. Drafter and engine changes both move the one-stream figures.
+- **Copy task.** One stream is asked to repeat a passage verbatim; it exercises copy drafting and wide verification.
+
+## `v1.5.1` results
+
+### Against `v1.4.0`
+
+| | `v1.4.0` | **`v1.5.1`** | Diff |
+|---|---:|---:|---:|
+| `speedbench quick` median, default | 32.90 | **35.21** | `+7.0%` |
+| `speedbench quick` geomean, default | 32.85 | **35.63** | `+8.5%` |
+| `speedbench quick` first token, median | 479.2 ms | **479.5 ms** | `+0.1%` |
+| `speedbench quick` median, `--turbo` | 41.02 | **44.03** | `+7.3%` |
+| `speedbench quick` geomean, `--turbo` | 40.11 | **44.43** | `+10.8%` |
+| Cold prefill at `32K` (`speedbench longctx`) | 875.7 tok/s | **907.0** | +3.6% |
+| Decode after a cold `32K` prompt | 21.2 tok/s | **31.5 tok/s** | +48.6% |
+
+`speedbench quick` per category (median tok/s; `30` prompts + `2` sentinels, `160` tok, thinking on, `T=0`):
+
+| Category | Prompts | `v1.4.0` | **`v1.5.1`** | Diff | `v1.4.0 --turbo` | **`v1.5.1 --turbo`** | Diff |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| Prose | 8 | 32.69 | **33.53** | `+2.6%` | 39.62 | **41.21** | `+4.0%` |
+| Code | 6 | 33.03 | **36.08** | `+9.2%` | 41.62 | **47.51** | `+14.2%` |
+| Structured | 4 | 37.10 | **43.83** | `+18.1%` | 43.48 | **48.09** | `+10.6%` |
+| Agentic | 4 | 39.00 | **39.90** | `+2.3%` | 46.02 | **49.12** | `+6.7%` |
+| Multilingual | 4 | 31.82 | **34.59** | `+8.7%` | 36.91 | **39.14** | `+6.0%` |
+| Long context | 4 | 27.90 | **31.45** | `+12.7%` | 30.13 | **39.87** | `+32.3%` |
+| **Overall** | **30** | **32.90** | **35.21** | **`+7.0%`** | **41.02** | **44.03** | **`+7.3%`** |
+
+- First token, median (all / long context): default `479.5 / 632.7 ms` (`v1.4.0`: `479.2 / 632.7 ms`), `--turbo`
+  `487.7 / 634.6 ms` (`v1.4.0 --turbo`: `474.6 / 625.5 ms`).
+- Quality guard `30/30` in both modes, `2/2` identical-text sentinels in both modes.
+- The previous build (`v1.5.0`), measured the same day, gave `33.32 tok/s` (default) and `41.06 tok/s` (`--turbo`)
+  median.
+
+### Against the previous build (`v1.5.0`), measured the same day
+
+| | `v1.5.0`, same day | **`v1.5.1`** | Diff |
+|---|---:|---:|---:|
+| `probe_steady_state` `C=1` | 36.9 | **40.9** | `+10.8%` |
+| `probe_steady_state` `C=2` | 53.1 | **55.6** | `+4.7%` |
+| `probe_steady_state` `C=4` | 67.3 | **68.8** | `+2.2%` |
+| `probe_steady_state` `C=8` | 87.4 | **89.1** | `+1.9%` |
+| `probe_steady_state` `C=16` | 95.2 | **97.2** | `+2.1%` |
+| RealMark lane 1 score | 854.3 | **940.8** | `+10.1%` |
+| RealMark lane 1 decode | 29.7 tok/s | **33.9 tok/s** | `+14.1%` |
+| RealMark lane 1 wall time | 552.5 s | **492.1 s** | `-10.9%` |
+| One-stream step at `2.3K` | 87.6 ms | **80.4 ms** | -8.2% |
+| One-stream step at `16K` | 94.3 ms | **83.9 ms** | -11.0% |
+| One-stream step at `64K` | 96.5 ms | **86.4 ms** | -10.5% |
+| One-stream step at `128K` | 97.7 ms | **87.0 ms** | -11.0% |
+| Copy task | 89.5-93.4 tok/s | **95.1-100.8 tok/s** | +7% |
+| Needle retrieval | 5/5 at 31.9K and 126.9K tokens | **5/5 at 31.9K and 126.9K tokens** | |
+| `MemAvailable` after boot, rank 0 | 6,353 MiB | **5,846 MiB** | `-507 MiB` |
+| `MemAvailable` after boot, ranks 1 to 5 | 7,405–7,709 MiB | **6,901–7,177 MiB** | |
+
+- Steady state: tok/s in total, `256` tokens per stream, no thinking, `T=0`.
+- RealMark lane 1: `16` agentic tasks with contexts up to `105K` tokens, `16/16` tasks and `100%` match for both
+  builds.
+- **Quality:** default mode is lossless. With the same drafter, default-mode outputs at `T=0` are identical to the
+  previous build (`v1.5.0`) on `30/30` prompts of the quick set.
+- **Memory:** `v1.5.1` per rank after boot, default mode: `5,846 / 6,970 / 6,901 / 6,984 / 7,177 / 6,938 MiB`. Rank 0
+  is close to the engine's memory floor.
+- **Raw JSON:** `results/kimi_fast_v151_*.json` (section 6).
+
+### Measured during development (`2026-12-10`, same cluster, each change against a build without it)
+
+| Change | Metric | Without | **With** |
+|---|---|---:|---:|
+| Lossless decode kernels (MLA, DSA, union, KDA chain, drafter, prefill Down) | one-stream step at `2.3K` / `32K` / `128K` | `87.2 / 94.8 / 97.5 ms` | **`81.3 / 88.0 / 89.4 ms`** |
+| | copy task | `87–93 tok/s` | **`98.5–101.3 tok/s`** |
+| Exact KDA decode / prefill kernels, fused residual epilogues | `speedbench quick` | | **`+1.5%` to `+2.5%`** |
+| Local MLA mirror | one-stream step at `16K` | `88.0 ms` | **`83.5 ms`** |
+| Short-prompt prior up to `16,384` tokens | `speedbench quick` | | **`+1.7%`** |
+| First refit after `24` steps, on top of the short-prompt prior | `speedbench quick` | | **`+0.6%`** |
+| k1p5-tuned drafter | RealMark lane 1 decode / score / time | `32.1 tok/s` / `910.4` / `512.1 s` | **`33.0 tok/s` / `926.1` / `501.5 s`** |
+| `--turbo` tensor-core MLA / DSA, FP16 prefill KDA | `speedbench quick` `--turbo` | `41.68 tok/s` | **`42.62 tok/s`** |
+| Wide steps on the decode path (opt-in, not in the default build) | steady state at `2` streams | `53.1 tok/s` | `44.7–46.3 tok/s` |
+| | load at `16` streams / time to first token under load | | `+5%` / about `-20%` |
+
+Outputs were identical (`30/30`) for every default-mode change. Under `--turbo` the needle test found the needle `5/5`
+at `25K` and `98K` tokens with answers identical to the previous `--turbo`, RealMark matched `100%` at `38.9 tok/s`, and
+cold prefill at `32K` ran at `927 tok/s`.
+
+Not adopted: wide steps on the decode path (`KIMI_WIDE_DECODE_FAST`, opt-in: fewer tokens per step at `2`, `4` and `8`
+streams), the prefill super-chunk package (`844` vs `900 tok/s` cold prefill at `32K`), the heuristics package as a
+whole (RealMark `-0.6%`), and dynamic expert pruning in `--turbo` prefill (no prefill gain at its threshold). In
+`--turbo` the estimator keeps the long-prompt prior and the regular refit interval: with the lossy expert filter on
+deeper draft rows, the short-prompt prior ended one of `30` quality-guard answers early.
+
+---
+
 ## At a glance (`v1.5.0`)
+
+Sections 1 to 4 below are the `v1.5.0` measurement against `v1.4.0`.
 
 | | Default | `--turbo` *(lossy)* |
 |---|---:|---:|
@@ -492,10 +621,14 @@ decode path, two runs)
 
 ## 6. Archived Raw JSONs (`results/`)
 
-Complete raw `speedbench` JSON outputs from `v1.5.0`, `v1.4.0`, `v1.3.0`, `v1.2.0`, `v1.1.0`, `v1.0.0`, and earlier development checkpoints are retained under [`results/`](../results/):
+Complete raw `speedbench` JSON outputs from `v1.5.1`, `v1.5.0`, `v1.4.0`, `v1.3.0`, `v1.2.0`, `v1.1.0`, `v1.0.0`, and earlier development checkpoints are retained under [`results/`](../results/):
 
 | File | Suite | Build | Summary |
 |---|---|---|---|
+| [`kimi_fast_v151_quick.json`](../results/kimi_fast_v151_quick.json) | `quick` (`C=1`) | **`v1.5.1`** (`9527655`) | `35.21` med / `35.63` geo tok/s (`+7.0%` vs `v1.4.0`), `479.5 ms` TTFT, `30/30` guard, `2/2` sentinels |
+| [`kimi_fast_v151_turbo_quick.json`](../results/kimi_fast_v151_turbo_quick.json) | `quick` (`C=1`, `--turbo`) | **`v1.5.1 --turbo`** (`9527655`) | `44.03` med / `44.43` geo tok/s (`+7.3%` vs `v1.4.0 --turbo`), `487.7 ms` TTFT, `30/30` guard, `2/2` sentinels |
+| [`kimi_fast_v151_steady_state.json`](../results/kimi_fast_v151_steady_state.json) | `steady_state` (`C=1..16`, `256` tok) | **`v1.5.1`** (`9527655`) | `40.9 / 55.6 / 68.8 / 89.1 / 97.2` tok/s steady-state |
+| [`kimi_fast_v151_longctx.json`](../results/kimi_fast_v151_longctx.json) | `longctx` (`4K..128K`) | **`v1.5.1`** (`9527655`) | `907.0` tok/s cold at `32K` |
 | [`kimi_fast_v150_quick.json`](../results/kimi_fast_v150_quick.json) | `quick` (`C=1`) | **`v1.5.0`** (`33ae757`) | `33.25` med / `33.50` geo tok/s (`+1.1%`), `480.3 ms` TTFT, `30/30` guard, `2/2` sentinels (`0.301%` drift) |
 | [`kimi_fast_v150_turbo_quick.json`](../results/kimi_fast_v150_turbo_quick.json) | `quick` (`C=1`, `--turbo`) | **`v1.5.0 --turbo`** (`33ae757`) | `41.06` med / `40.83` geo tok/s (`+0.1%` vs `v1.4.0 --turbo`), `480.0 ms` TTFT, `30/30` guard, `2/2` sentinels (`0.069%` drift) |
 | [`kimi_fast_v150_steady_state.json`](../results/kimi_fast_v150_steady_state.json) | `steady_state` (`C=1..16`, `256` tok) | **`v1.5.0`** (`33ae757`) | `36.7 / 53.5 / 67.2 / 87.3 / 95.3` tok/s steady-state (`5/5` valid) |
@@ -540,19 +673,20 @@ Complete raw `speedbench` JSON outputs from `v1.5.0`, `v1.4.0`, `v1.3.0`, `v1.2.
 
 ---
 
-## 7. Reproduce the `v1.5.0` runs
+## 7. Reproduce the `v1.5.1` runs
 
 **What to set up first** (all in [running.md](running.md)):
 
 - The same unified environment on all 6 nodes: `6.17.0-1032-nvidia`, NVIDIA driver `595.91.07` (Canonical-signed open
   modules), `2200 MHz` GPU clock cap, headless boot, and `rtprio 99` so the `comm_v5` proxy runs at `SCHED_FIFO` `50`
   (sections 12 to 14).
-- The pinned weights, with both checksum commands passing (section 2).
-- The `v1.5.0` build on all 6 nodes, with matching SHA-256 (section 3). All end-to-end numbers were measured on
-  `33ae757`; the commits after it change documentation and the archived results only (see
-  [About the measured commit](#at-a-glance-v150)).
-- A packed `rank{r}.kimi` on every node that passes `kimi_pack_v6 --verify ... --verify-tensors` (section 2).
-  Without it the engine keeps plain MXFP8 (no Z2B), which is not what we measured.
+- The pinned weights, with the checksum commands passing (section 2), and the recommended drafter
+  `firecrab-io/Kimi-K3.1-Pro-DSpark-exlr8-k1p5`.
+- The `v1.5.1` build (plain `make`) on all 6 nodes, with matching SHA-256 (section 3). All end-to-end numbers were
+  measured on `9527655`; the commits after it change documentation and the archived results only.
+- A packed `rank{r}.kimi` with the recommended drafter on every node that passes
+  `kimi_pack_v6 --verify ... --verify-tensors`, selected with `KIMI_FAST_PACK_DIR` (section 2, "Choose the drafter").
+  Without a pack the engine keeps plain MXFP8 (no Z2B), which is not what we measured.
 - `scripts/cluster_6x.sh` and `scripts/probe_steady_state.py` from this repository, and `speedbench` at commit `e95a638`
   (section 5).
 
@@ -565,7 +699,7 @@ Run the suites on rank 0's node (or through the tunnel), from the `speedbench` c
 
 ```bash
 cd ~/speedbench
-LABEL=kimi_fast_v150          # kimi_fast_v150_turbo for the --turbo boot
+LABEL=kimi_fast_v151          # kimi_fast_v151_turbo for the --turbo boot
 URL=http://127.0.0.1:8199
 
 # 1. Steady-state concurrent decode, C=1..16. Exit status 1 means a stream failed: rerun on a fresh boot.
@@ -576,7 +710,7 @@ python3 ~/kimi-fast/scripts/probe_steady_state.py --url "$URL" \
 python3 -m speedbench run --url "$URL" --mode quick --label "$LABEL" \
   --metrics --quality-guard --out /tmp/${LABEL}_quick.json
 
-# 3. Mixed-arrival load, C=1..16, 60 s per level
+# 3. Mixed-arrival load, C=1..16, 60 s per level (archived; see "Method notes (v1.5.1)" before comparing it)
 python3 -m speedbench load --url "$URL" --conc 1,2,4,8,16 --duration 60 --max-tokens 256 \
   --label "$LABEL" --metrics --out /tmp/${LABEL}_load.json
 

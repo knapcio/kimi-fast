@@ -18,7 +18,9 @@
 #include "sched_internal.h"
 
 #include <algorithm>
+#include <chrono>
 #include <cstdio>
+#include <cstring>
 #include <deque>
 #include <map>
 #include <memory>
@@ -42,14 +44,16 @@ constexpr uint32_t kWorld = 6u;
 
 using EnginePtr = std::unique_ptr<SchedEngine, decltype(&sched_v7_free)>;
 
-EnginePtr make_engine(uint32_t repl_pages, uint32_t rank = 0u) {
+EnginePtr make_engine(uint32_t repl_pages, uint32_t rank = 0u, uint32_t shards = 8192, bool device = false,
+                      bool cap = false, uint32_t max_pages = 1024) {
     SchedConfig cfg = sched_v7_default_config(SCHED_KV_BF16_EXACT);
     cfg.world_size = kWorld;
     cfg.rank = rank;
-    cfg.allocate_gpu_slabs = 0;
-    cfg.kv_phys_pages = 8192;
+    cfg.allocate_gpu_slabs = device;
+    cfg.kv_phys_pages = shards;
     cfg.repl_kv_pages = repl_pages;
-    cfg.max_seq_pages = 1024;
+    cfg.max_seq_pages = max_pages;
+    cfg.admission_context = cap ? max_pages * kPage : 0;
     cfg.num_kda_layers = 1;
     cfg.num_mla_layers = 1;
     SchedEngine* raw = nullptr;
@@ -79,11 +83,11 @@ uint32_t head_count(const SchedEngine* e, uint32_t sid) {
 
 // Acquires `prompt` (prefix cache on) and prefills it in one C=1 step, registering its completed blocks. Returns the
 // sequence id, or SCHED_INVALID_SEQ.
-uint32_t run_prefill(SchedEngine* e, const std::vector<uint32_t>& prompt) {
+uint32_t run_prefill(SchedEngine* e, const std::vector<uint32_t>& prompt, uint32_t outputs = 64) {
     const uint32_t n = uint32_t(prompt.size());
     uint32_t sid = SCHED_INVALID_SEQ;
     SchedPrefixMatch pm{};
-    if (sched_v7_seq_create(e, prompt.data(), n, 64u, 0, 1u, &sid, &pm) != SCHED_OK) return SCHED_INVALID_SEQ;
+    if (sched_v7_seq_create(e, prompt.data(), n, outputs, 0, 1u, &sid, &pm) != SCHED_OK) return SCHED_INVALID_SEQ;
     const uint32_t pos = e->seqs[sid].prefill_done;
     if (pos < n) {
         uint32_t slot = SCHED_INVALID_SLOT, need = 0;
@@ -237,6 +241,16 @@ void test_shared_entry_kept() {
     CHECK(e->seqs[b].prefix_cached_tokens == 3u * kPage);
     CHECK(std::equal(a_pages.begin(), a_pages.end(), e->seqs[b].kv_pages.begin()));
     CHECK(repl_heads(e.get(), b) == 4u && e->kv_pool.repl_free.size() == 4u);
+#if KIMI_DSA_PERSIST_BOUNDS
+    uint64_t ids[4]{};
+    sched_v7_prefix_bound_ids(e.get(), b, 3u, ids, 4u);
+    for (unsigned i = 0; i < 3u; ++i) CHECK(ids[i] && ids[i] == e->seqs[b].pinned_prefix_nodes[i]);
+    CHECK(ids[3] == 0u);
+    std::swap(e->seqs[b].kv_pages[0], e->seqs[b].kv_pages[1]);
+    sched_v7_prefix_bound_ids(e.get(), b, 2u, ids, 4u);
+    CHECK(ids[0] == 0u && ids[1] == 0u && ids[2] == 0u && ids[3] == 0u);
+    std::swap(e->seqs[b].kv_pages[0], e->seqs[b].kv_pages[1]);
+#endif
     // d is cached and unshared; s stays live: the pool is empty.
     const uint32_t d = run_prefill(e.get(), make_prompt(2u * kPage, 502u));
     release(e.get(), d);
@@ -261,6 +275,165 @@ void test_shared_entry_kept() {
                 "fallbacks\n", a_pages.size(), (unsigned long long)fallbacks(e.get()));
 }
 
+#if KIMI_REPL_HEAD_DEMOTE
+void test_shared_demotion() {
+    for (uint32_t rank = 0; rank < kWorld; ++rank) {
+        auto e = make_engine(8u, rank);
+        auto prompt = make_prompt(7u * kPage, 600u);
+        uint32_t sid = run_prefill(e.get(), prompt);
+        CHECK(sid != SCHED_INVALID_SEQ && grow(e.get(), sid, 2u * kPage, 601u));
+        prompt.push_back(1);
+        uint32_t hit = run_prefill(e.get(), prompt);
+        CHECK(hit != SCHED_INVALID_SEQ);
+        const auto nodes = e->seqs[sid].pinned_prefix_nodes;
+        const auto pages = e->seqs[sid].kv_pages;
+        CHECK(nodes.size() == 9u && e->seqs[hit].prefix_cached_blocks == 7u);
+        CHECK(sched_v7_seq_release(e.get(), sid, 0) == SCHED_OK);
+        sched_v7_reclaim_retired_slots(e.get(), e->current_epoch - 1u);
+        CHECK(e->kv_pool.repl_free.empty());
+        sched_v7_reclaim_retired_slots(e.get(), e->current_epoch);
+        for (unsigned i = 0; i < 7; ++i) {
+            CHECK(e->prefix_cache.nodes.at(nodes[i])->kv_phys_page == pages[i]);
+            CHECK(e->seqs[hit].kv_pages[i] == pages[i]);
+        }
+        CHECK(e->kv_pool.repl_free.size() == 1u);
+        release(e.get(), hit);
+        CHECK(e->kv_pool.repl_free.size() == 8u);
+        for (unsigned i = 0; i < 9; ++i) {
+            const uint32_t gp = e->prefix_cache.nodes.at(nodes[i])->kv_phys_page;
+            CHECK(!is_repl(gp) && gp % kWorld == i % kWorld);
+            CHECK(e->kv_pool.refcount[gp] == 1u && e->kv_pool.in_prefix_cache[gp]);
+        }
+        hit = run_prefill(e.get(), prompt);
+        CHECK(e->seqs[hit].prefix_cached_blocks == 7u && !e->seqs[hit].all_pages_replicated);
+        CHECK(pool_consistent(e.get()));
+    }
+}
+
+void test_demotion_owner_retry() {
+    auto e = make_engine(8u);
+    const uint32_t sid = run_prefill(e.get(), make_prompt(7u * kPage, 610u));
+    CHECK(sid != SCHED_INVALID_SEQ && grow(e.get(), sid, 2u * kPage, 611u));
+    const auto nodes = e->seqs[sid].pinned_prefix_nodes;
+    const auto pages = e->seqs[sid].kv_pages;
+    std::vector<uint32_t> held;
+    while (e->kv_pool.free_count_for_owner(0)) held.push_back(e->kv_pool.alloc_page_for_owner(0, true));
+    release(e.get(), sid);
+    CHECK(e->kv_pool.repl_free.size() == 6u && e->prefix_cache.nodes.size() == 9u);
+    for (uint32_t lp : {0u, 6u}) CHECK(e->prefix_cache.nodes.at(nodes[lp])->kv_phys_page == pages[lp]);
+    for (uint32_t gp : held) e->kv_pool.release_immediate(gp);
+    release(e.get(), run_prefill(e.get(), make_prompt(1u, 612u)));
+    CHECK(e->kv_pool.repl_free.size() == 8u && pool_consistent(e.get()));
+    for (uint32_t lp : {0u, 6u}) {
+        const auto gp = e->prefix_cache.nodes.at(nodes[lp])->kv_phys_page;
+        CHECK(!is_repl(gp) && gp % kWorld == 0u);
+    }
+}
+
+void test_overlapping_release_epochs() {
+    auto e = make_engine(8);
+    auto sid = run_prefill(e.get(), make_prompt(7 * kPage, 617));
+    CHECK(sid != SCHED_INVALID_SEQ && grow(e.get(), sid, 2 * kPage, 618));
+    auto other = run_prefill(e.get(), make_prompt(1, 619));
+    CHECK(sched_v7_seq_release(e.get(), sid, nullptr) == SCHED_OK);
+    const auto epoch = e->current_epoch;
+    CHECK(sched_v7_seq_release(e.get(), other, nullptr) == SCHED_OK && e->current_epoch == epoch + 1);
+    sched_v7_reclaim_retired_slots(e.get(), epoch - 1);
+    CHECK(e->kv_pool.repl_free.empty());
+    sched_v7_reclaim_retired_slots(e.get(), epoch);
+    CHECK(e->kv_pool.repl_free.size() == 8 && e->seqs[other].state == SCHED_SEQ_RETIRED);
+}
+
+void test_noncanonical_hit(uint32_t block) {
+    auto e = make_engine(0);
+    auto& pool = e->kv_pool;
+    auto prompt = make_prompt(9 * kPage, 623);
+    if (block) release(e.get(), run_prefill(e.get(), {prompt.begin(), prompt.begin() + block * kPage}));
+    std::vector<uint32_t> held;
+    while (pool.free_count_for_owner(block)) held.push_back(pool.alloc_page_for_owner(block, true));
+    const auto end = (block + 1) * kPage;
+    auto sid = run_prefill(e.get(), {prompt.begin(), prompt.begin() + end});
+    CHECK(sid != SCHED_INVALID_SEQ);
+    if (sid == SCHED_INVALID_SEQ) return;
+    CHECK(e->seqs[sid].kv_pages[block] % kWorld == block + 1);
+    release(e.get(), sid);
+    CHECK(sched_v7_prefix_cache_probe_blocks(e.get(), prompt.data(), end + 1) == block + 1);
+    CHECK(sched_v7_prefix_cache_probe_blocks(e.get(), prompt.data(), prompt.size()) == block);
+    CHECK(run_prefill(e.get(), prompt) == SCHED_INVALID_SEQ);
+    if (!block) CHECK(run_prefill(e.get(), make_prompt(9 * kPage, 628)) == SCHED_INVALID_SEQ);
+    uint32_t page, slot;
+    CHECK(sched_v7_prefix_cache_prepare_restore(e.get(), block, block + 1, &page, &slot) == SCHED_ERR_ADMISSION);
+    CHECK(e->prefix_cache.nodes.size() == block + 1);
+    for (auto gp : held) pool.release_immediate(gp);
+    sid = run_prefill(e.get(), prompt);
+    CHECK(sid != SCHED_INVALID_SEQ);
+    if (sid == SCHED_INVALID_SEQ) return;
+    CHECK(e->seqs[sid].prefix_cached_tokens == block * kPage && e->seqs[sid].kv_pages[block] % kWorld == block);
+}
+
+void test_mixed_branch_eviction(bool restore) {
+    auto e = make_engine(2);
+    auto& pool = e->kv_pool;
+    const auto prompt = make_prompt(2 * kPage, 624);
+    // Keep both replicas live while publishing the sharded parent.
+    auto occupied = run_prefill(e.get(), make_prompt(kPage + 1, 625));
+    auto sid = run_prefill(e.get(), {prompt.begin(), prompt.begin() + kPage});
+    CHECK(sid != SCHED_INVALID_SEQ);
+    if (sid == SCHED_INVALID_SEQ) return;
+    const auto parent_page = e->seqs[sid].kv_pages[0];
+    CHECK(!is_repl(parent_page) && parent_page % kWorld == 0);
+    release(e.get(), sid);
+    release(e.get(), occupied);
+    sid = run_prefill(e.get(), prompt);
+    CHECK(e->seqs[sid].kv_pages[0] == parent_page && is_repl(e->seqs[sid].kv_pages[1]));
+    release(e.get(), sid);
+    auto unrelated = make_prompt(kPage, 626);
+    release(e.get(), run_prefill(e.get(), unrelated));
+    std::vector<uint32_t> held;
+    while (pool.free_count_for_owner(0)) held.push_back(pool.alloc_page_for_owner(0, true));
+    uint32_t page, slot;
+    if (restore) {
+        auto rc = sched_v7_prefix_cache_prepare_restore(e.get(), 0, 1, &page, &slot);
+        CHECK(rc == SCHED_OK);
+        if (rc != SCHED_OK) return;
+        CHECK(page == parent_page);
+        sched_v7_prefix_cache_abort_restore(e.get(), 1, &page, slot);
+    } else {
+        auto long_prompt = make_prompt(9 * kPage, 627);
+        CHECK(sched_v7_seq_create(e.get(), long_prompt.data(), long_prompt.size(), 0, 0, 1, &sid, nullptr) == SCHED_OK);
+        CHECK(e->seqs[sid].kv_pages[0] == parent_page);
+    }
+    unrelated.push_back(1);
+    CHECK(sched_v7_prefix_cache_probe_blocks(e.get(), unrelated.data(), unrelated.size()) == 1);
+    for (auto gp : held) pool.release_immediate(gp);
+}
+
+void test_owner_shortage() {
+    auto e = make_engine(8u);
+    release(e.get(), run_prefill(e.get(), make_prompt(2u * kPage, 620u)));
+    auto& pool = e->kv_pool;
+    std::vector<uint32_t> held;
+    while (pool.free_count_for_owner(0)) held.push_back(pool.alloc_page_for_owner(0, true));
+    auto long_prompt = make_prompt(9u * kPage, 621u);
+    // Acquire can take page zero, but the remaining head range needs another page on owner zero.
+    pool.release_immediate(held.back());
+    held.pop_back();
+    uint32_t sid, slot, need;
+    CHECK(sched_v7_seq_create(e.get(), long_prompt.data(), long_prompt.size(), 0, 0, 1, &sid, nullptr) == SCHED_OK);
+    CHECK(sched_v7_c1_prepare_step(e.get(), sid, 8u * kPage, 1u, 1u, &slot, &need, 0) == SCHED_ERR_ADMISSION);
+    CHECK(e->seqs[sid].kv_pages.size() == 1u && e->prefix_cache.nodes.size() == 2u);
+    release(e.get(), sid);
+    held.push_back(pool.alloc_page_for_owner(0, true));
+    CHECK(run_prefill(e.get(), long_prompt) == SCHED_INVALID_SEQ);
+    CHECK(e->prefix_cache.nodes.size() == 2u && pool.repl_free.size() == 6u);
+    for (uint32_t r = 1; r < kWorld; ++r)
+        while (pool.free_count_for_owner(r)) held.push_back(pool.alloc_page_for_owner(r, true));
+    CHECK(!e->ensure_admission(1u, 0u));
+    CHECK(e->prefix_cache.nodes.size() == 2u && pool.repl_free.size() == 6u);
+    for (uint32_t gp : held) pool.release_immediate(gp);
+    CHECK(run_prefill(e.get(), long_prompt) != SCHED_INVALID_SEQ);
+}
+#else
 // (c) A cached 10-page conversation (8 replicated head pages from a 2,048-token prompt, then 2 sharded pages generated)
 // is not evicted to obtain replicated pages: the new head pages fall back to sharded. Once total pressure has evicted its sharded tail, its last head page is a
 // replicated leaf like any other and can be evicted.
@@ -326,6 +499,8 @@ void test_lru_exposes_replica() {
     std::printf("  total-room eviction exposes a replicated leaf: head pages replicated=%u, evictions %llu\n",
                 repl_heads(raw, s), (unsigned long long)evictions(raw));
 }
+
+#endif
 
 // (f) A prompt longer than 2,048 tokens takes its head pages from the sharded owner buckets: the replicated pool is
 // untouched, and they count as long-prompt head pages, not as a shortage.
@@ -445,7 +620,7 @@ Snapshot snapshot(const SchedEngine* e) {
     for (const auto& kv : e->prefix_cache.nodes) {
         const auto& n = *kv.second;
         s.nodes[kv.first] = std::make_tuple(n.parent_id, n.kv_phys_page, n.kda_ckpt_slot, n.pin_count, n.lru_tick,
-                                            n.children);
+                                            std::vector<uint64_t>(n.children.begin(), n.children.end()));
     }
     for (const auto& q : e->seqs) {
         s.seq_pages.push_back(q.kv_pages);
@@ -581,13 +756,334 @@ void test_heap_matches_reference() {
                 "took parents exposed during the call\n", cases, max_k, parents_exposed);
 }
 
+SchedStatus check_budget(SchedEngine* e, const std::vector<uint32_t>& p, uint32_t outputs) {
+    return sched_v7_check_acquire_capacity(e, p.data(), uint32_t(p.size()), outputs, 1);
+}
+
+// A full accepted linear verify opens its next page in the same commit path as a serving batch.
+bool commit_verify(SchedEngine* e, uint32_t sid, uint32_t accepted) {
+    constexpr uint32_t width = SCHED_MAX_TREE_PER_SEQ;
+    uint32_t counts[SCHED_MAX_SEQS]{};
+    counts[sid] = width;
+    BatchedStepDescriptor batch{};
+    if (sched_v7_build_batch_active(e, &sid, 1, counts, nullptr, nullptr, 1, 0.7f, &batch, 0) != SCHED_OK ||
+        batch.num_rows != width) return false;
+    SchedSeqCommitReq cm{};
+    cm.seq_id = sid;
+    cm.accepted_count = accepted;
+    for (uint32_t r = 0; r < accepted; ++r) {
+        cm.accepted_rows[r] = r;
+        cm.accepted_tokens[r] = batch.rows[r].token_id;
+    }
+    cm.winning_kda_slot = batch.rows[accepted - 1].kda_out_slot;
+    return sched_v7_commit_batch(e, &batch, &cm, 1, 1, 0) == SCHED_OK;
+}
+
+// A checkpoint exists only at the two-block tip. Replaying the aligned prompt misses the tip,
+// recomputes both pages, then pins both canonical pages as well. Only one shard remains for decode.
+void test_republished_page_budget(uint32_t rank, bool device) {
+    auto e = make_engine(0, rank, 5, device, true);
+    CHECK(e);
+    if (!e) return;
+    auto p = make_prompt(2 * kPage, 17);
+    auto short_prompt = make_prompt(1, 21);
+    CHECK(check_budget(e.get(), p, 64) == SCHED_OK);
+    auto sid = run_prefill(e.get(), p);
+    CHECK(sid != SCHED_INVALID_SEQ);
+    if (sid == SCHED_INVALID_SEQ) return;
+    const auto canonical = e->seqs[sid].kv_pages;
+    release(e.get(), sid);
+
+    CHECK(check_budget(e.get(), p, 64) == SCHED_OK);
+    CHECK(sched_v7_seq_create(e.get(), p.data(), p.size(), 64, 0, 1, &sid, nullptr) == SCHED_OK);
+    uint32_t slot = SCHED_INVALID_SLOT, need = 0;
+    CHECK(sched_v7_c1_prepare_step(e.get(), sid, p.size(), 1, 1, &slot, &need, 0) == SCHED_OK);
+    CHECK(e->seqs[sid].kv_pages.size() == 2 && e->seqs[sid].kv_pages != canonical);
+    const auto before = snapshot(e.get());
+    CHECK(check_budget(e.get(), short_prompt, 1) == SCHED_ERR_KV_CAP);
+    uint32_t restore_page, restore_slot;
+    CHECK(sched_v7_prefix_cache_prepare_restore(e.get(), 0, 1, &restore_page, &restore_slot) == SCHED_ERR_ADMISSION);
+    CHECK(snapshot(e.get()) == before);
+    CHECK(sched_v7_c1_finalize_step(e.get(), sid, nullptr, p.size(), 1, 1, slot, 0) == SCHED_OK);
+    CHECK(check_budget(e.get(), short_prompt, 1) == SCHED_ERR_KV_CAP);
+    CHECK(commit_verify(e.get(), sid, SCHED_MAX_TREE_PER_SEQ));  // last shard
+    sched_v7_reclaim_retired_slots(e.get(), sched_v7_current_epoch(e.get()));
+    CHECK(commit_verify(e.get(), sid, 1));                     // short acceptance
+    CHECK(grow(e.get(), sid, 63 - SCHED_MAX_TREE_PER_SEQ - 1, 22));
+    CHECK(e->kv_pool.free_count() == 0);
+    CHECK(sched_v7_seq_release(e.get(), sid, 0) == SCHED_OK);
+    CHECK(check_budget(e.get(), short_prompt, 1) == SCHED_ERR_KV_CAP);
+    sched_v7_reclaim_retired_slots(e.get(), sched_v7_current_epoch(e.get()));
+    CHECK(check_budget(e.get(), short_prompt, 1) == SCHED_OK);
+}
+
+// Credit an actual shared hit, including an attached replica. Restore always needs shards.
+void test_shared_page_budget(uint32_t rank, bool device) {
+    auto e = make_engine(1, rank, 3, device, true);
+    CHECK(e);
+    if (!e) return;
+    auto p = make_prompt(2 * kPage, 31);
+    auto sid = run_prefill(e.get(), p);
+    CHECK(sid != SCHED_INVALID_SEQ);
+    if (sid == SCHED_INVALID_SEQ) return;
+    auto pages = e->seqs[sid].kv_pages;
+    p.push_back(42);
+    auto other = make_prompt(p.size(), 32);
+    CHECK(check_budget(e.get(), other, 64) == SCHED_ERR_KV_CAP);
+    CHECK(check_budget(e.get(), p, 64) == SCHED_OK);
+    CHECK(sched_v7_restore_capacity_fits(e.get(), 1));
+    CHECK(!sched_v7_restore_capacity_fits(e.get(), 2));
+    uint32_t reserved = SCHED_INVALID_SLOT, slot = SCHED_INVALID_SLOT;
+    // Aggregate room for one block, but owner one holds a live shard, so a strict restore there misses.
+    CHECK(sched_v7_prefix_cache_prepare_restore(e.get(), 1, 2, &reserved, &slot) == SCHED_ERR_ADMISSION);
+    CHECK(sched_v7_prefix_cache_prepare_restore(e.get(), 0, 1, &reserved, &slot) == SCHED_OK);
+    sched_v7_prefix_cache_abort_restore(e.get(), 1, &reserved, slot);
+    const uint32_t peer = run_prefill(e.get(), p);
+    CHECK(peer != SCHED_INVALID_SEQ);
+    if (peer == SCHED_INVALID_SEQ) return;
+    CHECK(std::equal(pages.begin(), pages.end(), e->seqs[peer].kv_pages.begin()));
+    CHECK(grow(e.get(), peer, 63, 33));
+    CHECK(grow(e.get(), sid, 63, 34));
+    release(e.get(), peer);
+    release(e.get(), sid);
+    CHECK(check_budget(e.get(), p, UINT32_MAX) == SCHED_ERR_KV_CAP);
+    CHECK(check_budget(e.get(), p, 0) == SCHED_ERR_KV_CAP);
+    // Exact 256-token end and one token beyond, including one genuinely free head replica.
+    auto fresh = make_engine(1, rank, 3, device, true);
+    CHECK(fresh);
+    if (!fresh) return;
+    fresh->cfg.admission_context = 4 * kPage;
+    CHECK(check_budget(fresh.get(), p, 0) == SCHED_OK);
+    ++fresh->cfg.admission_context;
+    CHECK(check_budget(fresh.get(), p, 0) == SCHED_ERR_KV_CAP);
+    CHECK(check_budget(fresh.get(), p, 4 * kPage - p.size() + 1) == SCHED_OK);
+    CHECK(check_budget(fresh.get(), p, 4 * kPage - p.size() + 2) == SCHED_ERR_KV_CAP);
+}
+
+void test_restore_then_refuse(uint32_t rank, bool device) {
+    auto e = make_engine(0, rank, 4, device, true);
+    CHECK(e);
+    if (!e) return;
+    auto p = make_prompt(kPage, 80);
+    auto sid = run_prefill(e.get(), p);
+    CHECK(sid != SCHED_INVALID_SEQ);
+    if (sid == SCHED_INVALID_SEQ) return;
+    auto restored = make_prompt(2 * kPage + 1, 81);
+    uint32_t pages[2]{SCHED_INVALID_SLOT, SCHED_INVALID_SLOT}, slot = SCHED_INVALID_SLOT;
+    // The incumbent holds owner zero. A restore beginning at zero misses despite two shards of headroom.
+    CHECK(sched_v7_restore_capacity_fits(e.get(), 2));
+    CHECK(sched_v7_prefix_cache_prepare_restore(e.get(), 0, 2, pages, &slot) == SCHED_ERR_ADMISSION);
+    // Restore blocks one and two under its published ancestor instead.
+    restored.resize(3 * kPage + 1);
+    std::copy(p.begin(), p.end(), restored.begin());
+    CHECK(sched_v7_prefix_cache_prepare_restore(e.get(), 1, 3, pages, &slot) == SCHED_OK);
+    CHECK(sched_v7_prefix_cache_commit_restore(e.get(), restored.data(), 1, 3, pages, slot) == SCHED_OK);
+    CHECK(check_budget(e.get(), restored, 64) == SCHED_ERR_KV_CAP);
+    CHECK(commit_verify(e.get(), sid, SCHED_MAX_TREE_PER_SEQ));
+    CHECK(grow(e.get(), sid, 63 - SCHED_MAX_TREE_PER_SEQ, 82));
+    release(e.get(), sid);
+    // An unrelated request can now fund a multi-page prefill by evicting the cold chain.
+    auto other = make_prompt(4 * kPage - 64, 83);
+    CHECK(check_budget(e.get(), other, 64) == SCHED_OK);
+    sid = run_prefill(e.get(), other);
+    CHECK(sid != SCHED_INVALID_SEQ);
+    if (sid != SCHED_INVALID_SEQ) {
+        CHECK(grow(e.get(), sid, 63, 84));
+        release(e.get(), sid);
+    }
+}
+
+void test_replica_fallback_budget(uint32_t rank, bool device) {
+    auto e = make_engine(1, rank, 10, device, true);
+    CHECK(e);
+    if (!e) return;
+    auto cached = run_prefill(e.get(), make_prompt(kPage, 91));
+    CHECK(cached != SCHED_INVALID_SEQ);
+    if (cached == SCHED_INVALID_SEQ) return;
+    release(e.get(), cached);
+    // A long prompt allocates all nine logical pages sharded. Its decoder must still open page nine.
+    auto long_prompt = make_prompt(9 * kPage, 92);
+    CHECK(check_budget(e.get(), long_prompt, 64) == SCHED_OK);
+    auto sid = run_prefill(e.get(), long_prompt);
+    CHECK(sid != SCHED_INVALID_SEQ);
+    if (sid == SCHED_INVALID_SEQ) return;
+    CHECK(e->kv_pool.repl_free.empty() && e->kv_pool.free_count() == 1);
+    const auto peer = run_prefill(e.get(), make_prompt(1, 93), 1);
+    CHECK(peer != SCHED_INVALID_SEQ);
+    if (peer == SCHED_INVALID_SEQ) return;
+    CHECK(repl_heads(e.get(), peer) == 1 && e->kv_pool.free_count() == 1);
+    CHECK(commit_verify(e.get(), sid, SCHED_MAX_TREE_PER_SEQ));
+    CHECK(grow(e.get(), sid, 63 - SCHED_MAX_TREE_PER_SEQ, 94));
+    release(e.get(), peer);
+    release(e.get(), sid);
+}
+
+void test_known_pin_union(uint32_t rank, bool device) {
+    auto e = make_engine(0, rank, 5, device, true);
+    CHECK(e);
+    if (!e) return;
+    auto p = make_prompt(kPage, 10);
+    for (uint32_t seed : {10u, 11u, 12u}) {
+        auto sid = run_prefill(e.get(), make_prompt(kPage, seed), 1);
+        CHECK(sid != SCHED_INVALID_SEQ);
+        if (sid == SCHED_INVALID_SEQ) return;
+        release(e.get(), sid);
+    }
+    uint32_t ids[2];
+    for (auto& sid : ids) {
+        auto st = sched_v7_seq_create(e.get(), p.data(), kPage, 64, 0, 1, &sid, nullptr);
+        CHECK(st == SCHED_OK);
+        if (st != SCHED_OK) return;
+    }
+    for (auto sid : ids) {
+        uint32_t slot, need;
+        CHECK(sched_v7_c1_prepare_step(e.get(), sid, kPage, 1, 1, &slot, &need, 0) == SCHED_OK);
+        CHECK(sched_v7_c1_finalize_step(e.get(), sid, nullptr, kPage, 1, 1, slot, 0) == SCHED_OK);
+        CHECK(grow(e.get(), sid, 63, 13));
+    }
+    CHECK(e->kv_pool.free_count() == 0);
+}
+
+void test_leaf_budget(uint32_t rank, bool device) {
+    auto e = make_engine(0, rank, 4, device, true);
+    CHECK(e);
+    if (!e) return;
+    const auto cold = run_prefill(e.get(), make_prompt(kPage, 20), 1);
+    CHECK(cold != SCHED_INVALID_SEQ);
+    if (cold == SCHED_INVALID_SEQ) return;
+    release(e.get(), cold);
+    auto sid = run_prefill(e.get(), make_prompt(kPage, 21), kPage + 2);
+    CHECK(sid != SCHED_INVALID_SEQ);
+    if (sid == SCHED_INVALID_SEQ) return;
+    CHECK(run_prefill(e.get(), make_prompt(1, 22), 1) != SCHED_INVALID_SEQ);
+    CHECK(grow(e.get(), sid, kPage + 1, 23));
+    CHECK(e->kv_pool.free_count() == 0);
+}
+
+void test_unknown_pin(uint32_t rank, bool device) {
+    auto e = make_engine(0, rank, 2, device, true);
+    CHECK(e);
+    if (!e) return;
+    auto p = make_prompt(kPage, 26);
+    auto cached = run_prefill(e.get(), p, 1);
+    CHECK(cached != SCHED_INVALID_SEQ);
+    if (cached == SCHED_INVALID_SEQ) return;
+    release(e.get(), cached);
+    std::vector<uint32_t> prefix{p[0]};
+    for (bool matches : {true, false}) {
+        if (!matches) ++prefix[0];
+        auto sid = run_prefill(e.get(), prefix, kPage);
+        CHECK(sid != SCHED_INVALID_SEQ);
+        if (sid == SCHED_INVALID_SEQ) return;
+        CHECK(check_budget(e.get(), make_prompt(1, 27), 1) == (matches ? SCHED_ERR_KV_CAP : SCHED_OK));
+        release(e.get(), sid);
+    }
+}
+
+void test_context_budget(uint32_t rank, bool device) {
+    auto e = make_engine(0, rank, 1, device, true, 1);
+    CHECK(e);
+    if (!e) return;
+    auto p = make_prompt(kPage, 30);
+    uint32_t sid;
+    CHECK(sched_v7_seq_create(e.get(), p.data(), kPage, 2, 0, 1, &sid, nullptr) == SCHED_ERR_KV_CAP);
+    CHECK(sched_v7_seq_create(e.get(), p.data(), kPage, UINT32_MAX, 0, 1, &sid, nullptr) == SCHED_ERR_KV_CAP);
+    for (uint32_t outputs : {1u, 0u}) {
+        auto st = sched_v7_seq_create(e.get(), p.data(), kPage, outputs, 0, 1, &sid, nullptr);
+        CHECK(st == SCHED_OK);
+        if (st != SCHED_OK) return;
+        CHECK(e->seqs[sid].max_new_tokens == 1);
+        release(e.get(), sid);
+    }
+}
+
+// Time acquire with identical live slots, prompts and free lists. Compare page placement after every sample.
+void time_budget(uint32_t lanes, uint32_t len, bool device) {
+    auto old = make_engine(64, 0, 8192, device);
+    auto cap = make_engine(64, 0, 8192, device, true);
+    CHECK(old && cap);
+    if (!old || !cap) return;
+    const bool overload = lanes == 16;
+    constexpr uint32_t outputs = 2048;
+    double samples[2][15]{};
+    for (uint32_t lane = 0; lane < lanes; ++lane) {
+        const bool timed = lane + 1 == lanes;
+        const auto prompt = make_prompt(len, 97 + lane);
+        for (int i = 0; i < (timed ? 18 : 1); ++i) {
+            uint32_t sid[2]{};
+            for (int v = 0; v < 2; ++v) {
+                auto* e = v ? cap.get() : old.get();
+                CHECK(sched_v7_reserve_prompt_tokens(e, len) == SCHED_OK);
+                auto start = std::chrono::steady_clock::now();
+                auto st = sched_v7_seq_create(e, prompt.data(), len, outputs, 0, 1, &sid[v], nullptr);
+                const auto expected = v && overload && timed ? SCHED_ERR_KV_CAP : SCHED_OK;
+                CHECK(st == expected);
+                if (st != expected) return;
+                if (device) CHECK(cudaStreamSynchronize(0) == cudaSuccess);
+                if (i >= 3) samples[v][i - 3] =
+                    std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - start).count();
+            }
+            if (!overload || !timed) CHECK(sid[0] == sid[1] && snapshot(old.get()) == snapshot(cap.get()));
+            if (timed) {
+                release(old.get(), sid[0]);
+                if (!overload) release(cap.get(), sid[1]);
+            } else {
+                for (auto* engine : {old.get(), cap.get()}) {
+                    uint32_t slot, need;
+                    CHECK(sched_v7_c1_prepare_step(engine, sid[0], len, 1, 1, &slot, &need, 0) == SCHED_OK);
+                    CHECK(sched_v7_c1_finalize_step(engine, sid[0], nullptr, len, 1, 1, slot, 0) == SCHED_OK);
+                }
+            }
+        }
+    }
+    for (auto& sample : samples) std::sort(sample, sample + 15);
+    std::printf("kv-acquire lanes=%u prompt=%u outputs=%u capped=%s baseline_us=%.2f capped_us=%.2f\n",
+                lanes, len, outputs, overload ? "refused" : "admitted", samples[0][7], samples[1][7]);
+}
+
+int run_admission_tests(bool device) {
+    for (uint32_t r = 0; r < kWorld; ++r) {
+        test_republished_page_budget(r, device);
+        test_shared_page_budget(r, device);
+        test_known_pin_union(r, device);
+        test_leaf_budget(r, device);
+        test_context_budget(r, device);
+        test_unknown_pin(r, device);
+        test_restore_then_refuse(r, device);
+        test_replica_fallback_budget(r, device);
+    }
+    time_budget(1, 256, device);
+    time_budget(4, 100 * 1024, device);
+    time_budget(16, 128 * 1024, device);
+    if (g_failures) return 1;
+    std::puts("KV admission tests passed");
+    return 0;
+}
+
 }  // namespace
 
-int main() {
+int main(int argc, char** argv) {
+    if (argc == 2 && std::strcmp(argv[1], "--kv-admission") == 0) return run_admission_tests(false);
+    if (argc == 2 && std::strcmp(argv[1], "--kv-admission-gpu") == 0) return run_admission_tests(true);
+    if (argc != 1) return 2;
+    CHECK(sched_v7_decision_policy_version(0u) == SCHED_V7_DECISION_POLICY_VERSION);
+    CHECK(sched_v7_decision_policy_version(1u) ==
+          SCHED_V7_DECISION_POLICY_VERSION + SCHED_V7_POLICY_BIT_KV_ADMISSION_CAP);
     test_short_requests_window();
     test_shared_entry_kept();
+#if KIMI_REPL_HEAD_DEMOTE
+    test_shared_demotion();
+    test_demotion_owner_retry();
+    test_owner_shortage();
+    test_overlapping_release_epochs();
+    test_noncanonical_hit(0);
+    test_noncanonical_hit(1);
+    test_mixed_branch_eviction(false);
+    test_mixed_branch_eviction(true);
+#else
     test_long_entry_not_evicted();
     test_lru_exposes_replica();
+#endif
     test_long_prompt_sharded_heads();
     test_benchmark_rounds();
     test_short_hit_then_grows();

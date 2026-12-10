@@ -7,6 +7,18 @@
 #include <stdint.h>
 #include "kimi_fast.h"
 #include "kimi_moe_layout.cuh"
+#include "kimi_turbo_tc.h"
+
+// Short single-sequence FP32 decode can stage its top-16 fold before the routed all-reduce.
+#ifndef KIMI_C1_SHORT_UNFUSED
+#define KIMI_C1_SHORT_UNFUSED 1
+#endif
+#ifndef KIMI_C1_SHORT_UNFUSED_CHECK
+#define KIMI_C1_SHORT_UNFUSED_CHECK 0
+#endif
+static_assert(KIMI_C1_SHORT_UNFUSED == 0 || KIMI_C1_SHORT_UNFUSED == 1);
+static_assert(KIMI_C1_SHORT_UNFUSED_CHECK == 0 ||
+              (KIMI_C1_SHORT_UNFUSED_CHECK == 1 && KIMI_C1_SHORT_UNFUSED == 1));
 
 struct CommV5DevMem;
 
@@ -442,6 +454,24 @@ void launch_mla_dsa_decode(
     float* partial_ml  = nullptr,
     const __nv_bfloat16* tree_kv = nullptr);  // optional [16, 576] node-staged tree KV!
 
+#if defined(KIMI_TURBO_MLA_TC) && KIMI_TURBO_MLA_TC
+void launch_mla_dsa_decode_tc(
+    const __nv_bfloat16* q_nope,
+    const __nv_bfloat16* q_rope,
+    const __nv_bfloat16* kv_cache,
+    const __nv_bfloat16* g_raw,
+    const uint32_t* topk_idx,
+    uint32_t kv_len,
+    uint32_t keep_k,
+    __nv_bfloat16* out_latent,
+    const KimiStepState* d_state,
+    uint32_t explicit_m,
+    cudaStream_t stream,
+    float* partial_acc = nullptr,
+    float* partial_ml  = nullptr,
+    const __nv_bfloat16* tree_kv = nullptr);
+#endif
+
 void launch_rms_norm_quant(
     const __nv_bfloat16* x_in, const __nv_bfloat16* norm_w,
     __nv_bfloat16* out_bf16, uint8_t* out_q, uint8_t* out_s,
@@ -486,6 +516,17 @@ void launch_mla_prefill_causal(
     uint32_t M,
     __nv_bfloat16* out_latent,            // [M, 16, 512]
     cudaStream_t stream);
+
+#if defined(KIMI_TURBO_MLA_TC) && KIMI_TURBO_MLA_TC
+void launch_mla_prefill_causal_tc(
+    const __nv_bfloat16* q_nope,
+    const __nv_bfloat16* q_rope,
+    const __nv_bfloat16* kv_cache,
+    uint32_t start_pos,
+    uint32_t M,
+    __nv_bfloat16* out_latent,
+    cudaStream_t stream);
+#endif
 
 void launch_mla_commit_kv_path(
     const __nv_bfloat16* tree_kv,
@@ -592,10 +633,26 @@ void launch_moe_group_dispatch(
 void launch_moe_decode_extract_mags(const uint8_t* moe_blobs, __half* mags, cudaStream_t stream,
                                     MoeLayout layout = MoeLayout::Full);
 
+// Lossless wide-decode acceleration (compile time, opt-in, default 0; make EXTRA_CXXFLAGS=-DKIMI_WIDE_DECODE_FAST=1).
+// For 17..64-row decode/verify steps:
+//   1. Fused single-launch wide dispatch + Pre-WHT (CTA 0 dispatches groups while CTAs 1..N run moe_dec_prewht_warp
+//      in parallel) + factored Pre-WHT FC1 / Post-WHT Down / Post-WHT routed c_ms (matches narrow <= 16-row bits).
+//   2. Single-pass multi-tile (ks=4) Z2B dense decode for small-N segments (sum_n <= 768) instead of 2-4x serial ks=8.
+//   3. Batched mixed/wide steps (17..64 rows) use decode GEMV + wide factored MoE instead of prefill fallback.
+// Changes wide-step MoE arithmetic to match narrow factored MoE, so it sets StartupDigest use_prefill_v7 bit 4,
+// which the NVMe fingerprint keeps.
+#ifndef KIMI_WIDE_DECODE_FAST
+#define KIMI_WIDE_DECODE_FAST 0
+#endif
+#if !(KIMI_WIDE_DECODE_FAST == 0 || KIMI_WIDE_DECODE_FAST == 1)
+#error "KIMI_WIDE_DECODE_FAST must be 0 or 1"
+#endif
+
 // Wide verification (17..64 rows): one expert grouping for all rows, so an expert's
 // weights stream once per 8 picking rows, not once per 16-row tile. Partials use global
 // rows: [M, 16, 3584].
 constexpr uint32_t KIMI_MOE_WIDE_ROWS       = KIMI_MAX_VERIFY_ROWS;
+constexpr uint32_t KIMI_MOE_XWHT_ROWS       = KIMI_WIDE_DECODE_FAST ? KIMI_MOE_WIDE_ROWS : KIMI_MAX_DECODE_M;
 constexpr uint32_t KIMI_MOE_WIDE_MAX_GROUPS = KIMI_MOE_WIDE_ROWS * KIMI_TOP_K;  // one per pick at most
 constexpr uint64_t KIMI_SHARED_WIDE_PART_FLOATS = (KIMI_MOE_WIDE_ROWS / 8u) * 7ull * 16384ull;
 constexpr uint64_t KIMI_SHARED_WIDE_BTAB_WORDS  = (KIMI_MOE_WIDE_ROWS / 8u) * 8ull * 512ull;
@@ -605,7 +662,48 @@ void launch_moe_group_dispatch_wide(
     ActiveExpertGroup* groups,       // [KIMI_MOE_WIDE_MAX_GROUPS]
     uint32_t* d_num_groups,          // [1]
     uint32_t m,                      // 1..KIMI_MOE_WIDE_ROWS
+    cudaStream_t stream,
+    const MoeDecodeWht* wht = nullptr,         // optional Pre-WHT metadata (fused into extra CTAs when KIMI_WIDE_DECODE_FAST=1)
+    const __nv_bfloat16* x_latent = nullptr);  // [M, 3584] required when wht != nullptr
+
+#if KIMI_WIDE_DECODE_FAST
+// Separate Pre-WHT launch for 1..KIMI_MOE_WIDE_ROWS (matches narrow moe_dec_prewht_warp; exposed for A/B comparison).
+void launch_moe_dec_prewht_rows(
+    const __nv_bfloat16* x_latent,   // [M, 3584]
+    const MoeDecodeWht* wht,
+    uint32_t m,
     cudaStream_t stream);
+#endif
+
+// --turbo Foveated-EDV for batched steps (compile time, default 1, make EXTRA_CXXFLAGS=-DKIMI_TURBO_BATCH_EDV=0 turns
+// it off; only with --turbo and KIMI_TURBO_EDV_MAX_U > 0). Each armed stream's rows go through the C=1 filter of the
+// dispatch kernel on their own, the stream's root row as row 0 and its own unique-expert cap, so its picks come out
+// bit for bit as a C=1 verify of the same rows leaves them; the root rows stay full top-16.
+#ifndef KIMI_TURBO_BATCH_EDV
+#define KIMI_TURBO_BATCH_EDV 1
+#endif
+#if !(KIMI_TURBO_BATCH_EDV == 0 || KIMI_TURBO_BATCH_EDV == 1)
+#error "KIMI_TURBO_BATCH_EDV must be 0 or 1"
+#endif
+#if KIMI_TURBO_BATCH_EDV
+constexpr uint32_t KIMI_MOE_EDV_MAX_SEGS = KIMI_MOE_WIDE_ROWS / 2u;  // armed streams have >= 2 rows
+// Per-step device table of the armed streams (uploaded with the step, read by every MoE layer of it).
+struct MoeEdvSegments {
+    uint32_t n_seg;                                   // armed streams, <= KIMI_MOE_EDV_MAX_SEGS
+    uint32_t row_start[KIMI_MOE_EDV_MAX_SEGS];        // the stream's root row
+    uint32_t row_count[KIMI_MOE_EDV_MAX_SEGS];        // its rows, 2..KIMI_MAX_DECODE_M
+    // Per batch row: 1.0f at an armed root, the tree's path_prob at its draft rows, 0 elsewhere. The tail keeps the
+    // filter's 16-entry read of the last stream in bounds.
+    float    path_prob[KIMI_MOE_WIDE_ROWS + KIMI_MAX_DECODE_M];
+};
+
+// Rewrites the armed streams' picks in topk_ids / topk_gates ([rows, 16] over the step's rows) in place, exactly as
+// launch_moe_group_dispatch's EDV filter does for a C=1 verify; launch it before the (default) dispatch of the same
+// rows. max_segs (<= KIMI_MOE_EDV_MAX_SEGS) bounds the grid, one CTA per armed stream; CTAs past segs->n_seg exit.
+void launch_moe_edv_filter_segments(
+    uint32_t* topk_ids, float* topk_gates, const MoeEdvSegments* segs, uint32_t max_segs, uint32_t edv_max_u,
+    bool edv_renorm, bool pdl, cudaStream_t stream);
+#endif
 
 // Single-CTA Fused TP6 k1p5 FC1 (gate + up + situ_join + wht128 -> compact down_btab)
 // Weight blob per expert: [gate_k1p5(344064B) | up_k1p5(344064B) | down_k1p5(344064B) | f16_scales(24576B)],
@@ -620,7 +718,22 @@ void launch_moe_tp6_k1p5_fc1_fused(
     uint32_t* down_btab,             // [max_groups, 4, 512] compact f16 B-fragments
     cudaStream_t stream,
     const MoeDecodeWht* wht = nullptr,   // Pre-WHT when moe_dec_prewht_on(wht) (x_wht from dispatch)
-    MoeLayout layout = MoeLayout::Full);
+    MoeLayout layout = MoeLayout::Full,
+    float* moe_partials = nullptr,   // KIMI_MOE_DOWN_Q1417 builds: the partials slab the following Down launch
+    uint32_t partial_rows = 0u);     // accumulates into; rows [0, partial_rows) are cleared (ignored otherwise)
+
+#if KIMI_C1_SHORT_UNFUSED_CHECK
+constexpr uint32_t kShortRefScaleOffset = 12u * KIMI_ROUTED_HIDDEN;
+constexpr uint32_t kShortRefBytes = kShortRefScaleOffset + kShortRefScaleOffset / 32u;
+void launch_compare_short_routed(const uint8_t* ref, const uint8_t* quant, const uint8_t* scales,
+                                 const KimiStepState* state, uint32_t rows, unsigned long long* counts,
+                                 cudaStream_t stream);
+#endif
+
+#if KIMI_C1_SHORT_UNFUSED
+void launch_short_routed_fold(const float* partials, const uint32_t* ids, float* out, const KimiStepState* state,
+                              uint32_t rows, uint32_t max_groups, const uint32_t* signs, cudaStream_t stream);
+#endif
 
 // QUAD-ob (4 output blocks = 512 cols/CTA) TP6 k1p5 Down with L2::evict_first
 // When moe_partials != nullptr ([M, 16, 3584] L2-resident), writes non-atomic float4 partials
@@ -628,6 +741,9 @@ void launch_moe_tp6_k1p5_fc1_fused(
 // With moe_partials and moe_dec_postwht_mask(wht) != nullptr the partials are PRE-WHT
 // (g * m_e[ob] * y); the reduce (or, with skip_reduce, the consumer of moe_partials) must apply
 // signs.out * WHT128 per 128-column block after the k-sum.
+// KIMI_MOE_DOWN_Q1417 builds: moe_partials instead holds per-row Q14.17 accumulators (kimi_ptx.cuh), which the
+// FC1 launch before this one must have cleared (its moe_partials / partial_rows arguments); the reduce and every
+// consumer read them with moe_dec_q1417_fold.
 void launch_moe_tp6_k1p5_down_quadob(
     const uint32_t* down_btab,       // [max_groups, 4, 512]
     const uint8_t* moe_blobs,        // [896 * KIMI_EXPERT_STRIDE_BYTES] contiguous
@@ -643,6 +759,56 @@ void launch_moe_tp6_k1p5_down_quadob(
     bool skip_reduce = false,
     const MoeDecodeWht* wht = nullptr,
     MoeLayout layout = MoeLayout::Full);
+
+#if KIMI_MOE_DOWN_Q1417
+// KIMI_MOE_DOWN_Q1417 builds, tests only: the default build's Down + top-16 reduce (FP32 partials in each pick's
+// slot, k-ordered FP32 fold), as the reference the Q14.17 form is compared with.
+void launch_moe_tp6_k1p5_down_quadob_f32ref(
+    const uint32_t* down_btab, const uint8_t* moe_blobs, const ActiveExpertGroup* groups,
+    const uint32_t* d_num_groups, uint32_t max_groups, float* out_accum, cudaStream_t stream, float* moe_partials,
+    const KimiStepState* d_state, uint32_t explicit_m, const uint32_t* topk_ids, const MoeDecodeWht* wht,
+    MoeLayout layout, bool skip_reduce);
+#endif
+// The default build's top-16 FP32 fold of the Down partials (the reduce launch_moe_tp6_k1p5_down_quadob runs unless
+// skip_reduce), for callers that fold the partials themselves.
+void launch_moe_reduce_topk16_f32(const float* partials, const uint32_t* ids, float* accum,
+                                 const KimiStepState* state, uint32_t rows, const uint32_t* mask,
+                                 uint32_t max_groups, cudaStream_t stream);
+
+// Partition deterministic Down groups by their earliest output row, then reduce each ready row range.
+#ifndef KIMI_MOE_DOWN_PIPELINED
+#define KIMI_MOE_DOWN_PIPELINED 0
+#endif
+#ifndef KIMI_MOE_DOWN_PIPELINED_CHECK
+#define KIMI_MOE_DOWN_PIPELINED_CHECK 0
+#endif
+static_assert(!KIMI_MOE_DOWN_PIPELINED_CHECK || KIMI_MOE_DOWN_PIPELINED, "pipeline check requires pipeline");
+// With KIMI_MOE_DOWN_PIPELINED the short single-sequence path runs inside the pipeline (its unfused form), where the
+// short-path check has no fused reference to compare with; KIMI_MOE_DOWN_PIPELINED_CHECK checks that combination.
+static_assert(!(KIMI_C1_SHORT_UNFUSED_CHECK && KIMI_MOE_DOWN_PIPELINED),
+              "KIMI_C1_SHORT_UNFUSED_CHECK does not cover KIMI_MOE_DOWN_PIPELINED builds: use KIMI_MOE_DOWN_PIPELINED_CHECK");
+
+#if KIMI_MOE_DOWN_PIPELINED
+struct DownPiece {
+    uint32_t slots[1u + KIMI_MOE_WIDE_MAX_GROUPS];  // count, followed by original FC1 group indices
+    KimiStepState state;                            // only active_rows is consumed
+};
+struct DownInputs {
+    const uint32_t* btab;
+    const uint8_t* blobs;
+    const ActiveExpertGroup* groups;
+    const uint32_t* ng;
+    uint32_t max_groups;
+    float* partials;
+    const uint32_t* ids;
+    const MoeDecodeWht* wht;
+    MoeLayout layout;
+};
+void launch_down_partition(const DownInputs&, DownPiece*, const KimiStepState*, uint32_t rows, cudaStream_t);
+void launch_down_piece(const DownInputs&, const DownPiece*, cudaStream_t);
+void launch_down_half_fold(const DownInputs&, uint32_t half, float*, const KimiStepState*, cudaStream_t);
+void launch_down_piece_fold(const DownInputs&, const DownPiece*, uint32_t off, uint32_t rows, float*, cudaStream_t);
+#endif
 
 // Fast trellis_k2 (K2=4) Shared MLP (FFN_TP6 = 1024, HIDDEN = 7168, supports M=1..16!)
 void launch_shared_k2_mlp(

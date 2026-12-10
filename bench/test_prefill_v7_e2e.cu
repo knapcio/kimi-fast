@@ -613,6 +613,18 @@ static bool run_suite1_unit_kernels(const kimi::LoadedLayer& L1, const kimi::Loa
     return all_ok;
 }
 
+static KimiFastStatus run_two_layer_chunk(kimi_prefill_v7::PrefillV7Workspace& ws,
+                                          const kimi_prefill_v7::PrefillV7RunArgs& args, const uint32_t* tokens) {
+#if KIMI_TURBO_PREFILL_DYNK
+    if (kimi_prefill_v7::exec_prefill_chunk_v7(ws, args, tokens, 64u, 0u, false, false,
+                                               nullptr, 4096u) != KIMI_FAST_ERR_INVALID_ARG) {
+        std::fprintf(stderr, "v7 accepted more eligible rows than input rows\n");
+        return KIMI_FAST_ERR_CUDA;
+    }
+#endif
+    return kimi_prefill_v7::exec_prefill_chunk_v7(ws, args, tokens, 64u, 0u, false, false, nullptr);
+}
+
 int main(int argc, char** argv) {
     std::string model_dir = "/path/to/models/Kimi-K3.1-Pro-exlr8-k1p5";
     for (int i = 1; i < argc; i++) {
@@ -772,7 +784,7 @@ int main(int argc, char** argv) {
         rargs.out_final_hidden = d_v7_hid;
 
         // First: 2-layer (L0 Dense+KDA + L1 KDA+MoE+SharedK2) M=64 vs 64x M=1 sequential (v7 M=1)
-        KimiFastStatus rc = kimi_prefill_v7::exec_prefill_chunk_v7(ws, rargs, toks64.data(), 64u, 0u, false, false, nullptr);
+        KimiFastStatus rc = run_two_layer_chunk(ws, rargs, toks64.data());
         if (rc != KIMI_FAST_OK) { std::fprintf(stderr, "exec_prefill_chunk_v7 2L failed (%d)\n", int(rc)); return 1; }
         kimi_prefill_v7::PrefillV7RunArgs rargs_seq = rargs;
         rargs_seq.kda_states = ref_ks.data();

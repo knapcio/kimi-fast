@@ -16,6 +16,22 @@
 #include <utility>
 #include <vector>
 
+#if KIMI_PREFILL_SUPERCHUNK
+#include <cstdlib>
+#include <new>
+static bool count_allocations = false;
+static size_t step_allocations = 0;
+static size_t fail_nth_allocation = 0;
+void* operator new(size_t n) {
+    if (count_allocations) ++step_allocations;
+    if (fail_nth_allocation && --fail_nth_allocation == 0) throw std::bad_alloc();
+    if (void* p = std::malloc(n ? n : 1)) return p;
+    throw std::bad_alloc();
+}
+void operator delete(void* p) noexcept { std::free(p); }
+void operator delete(void* p, size_t) noexcept { std::free(p); }
+#endif
+
 static int g_failures = 0;
 
 #define CHECK(cond)                                                                \
@@ -35,18 +51,22 @@ constexpr SchedV7C1MergeLimits kLimits = {2048u, 16384u, 262144u};
 
 using EnginePtr = std::unique_ptr<SchedEngine, decltype(&sched_v7_free)>;
 
-EnginePtr make_engine(uint32_t kda_slots) {
+EnginePtr make_engine(uint32_t kda_slots, uint32_t world = 1u, uint32_t rank = 0u) {
     SchedConfig cfg = sched_v7_default_config(SCHED_KV_BF16_EXACT);
-    cfg.world_size = 1;
+    cfg.world_size = world;
+    cfg.rank = rank;
     cfg.allocate_gpu_slabs = 0;
     cfg.kv_phys_pages = 2048;
-    cfg.repl_kv_pages = 0;
+    cfg.repl_kv_pages = world > 1u ? 8u : 0u;
     cfg.max_seq_pages = 1024;
     cfg.num_kda_layers = 1;
     cfg.num_mla_layers = 1;
     cfg.kda_slab_slots = kda_slots;
     SchedEngine* raw = nullptr;
     if (sched_v7_init(&cfg, &raw) != SCHED_OK) raw = nullptr;
+#if KIMI_PREFILL_SUPERCHUNK
+    if (raw && sched_v7_reserve_prefill_prefix(raw) != SCHED_OK) { sched_v7_free(raw); raw = nullptr; }
+#endif
     return EnginePtr(raw, sched_v7_free);
 }
 
@@ -60,6 +80,7 @@ struct RunResult {
     bool done = false;
     uint32_t passes = 0;
     uint32_t merged = 0;
+    uint32_t max_pass = 0;
     std::vector<std::pair<uint32_t, bool>> chain;  // (block index, has KDA checkpoint), root first
     uint32_t kda_used = 0;
     uint32_t kv_used = 0;
@@ -70,6 +91,9 @@ bool chunk_step(SchedEngine* e, uint32_t sid, uint32_t pos, uint32_t len) {
     uint32_t slot = SCHED_INVALID_SLOT, need = 0;
     if (sched_v7_c1_prepare_step(e, sid, pos + len, 1u, 1u, &slot, &need, 0) != SCHED_OK) return false;
     const uint32_t reg = ((pos + len) % kPage == 0u) ? 1u : 0u;
+#if KIMI_PREFILL_SUPERCHUNK
+    sched_v7_reclaim_retired_slots(e, sched_v7_current_epoch(e));
+#endif
     return sched_v7_c1_finalize_step(e, sid, nullptr, len, 1u, reg, slot, 0) == SCHED_OK;
 }
 
@@ -77,16 +101,48 @@ bool chunk_step(SchedEngine* e, uint32_t sid, uint32_t pos, uint32_t len) {
 // then the rest of the pass as a chunk. Returns the pass length taken, 0 on a rejection.
 uint32_t one_pass_step(SchedEngine* e, uint32_t sid, uint32_t pos, const SchedV7C1PrefillPass& pass, RunResult& r) {
     if (pass.n_ckpt == 0u) return chunk_step(e, sid, pos, pass.len) ? pass.len : 0u;
+#if KIMI_PREFILL_SUPERCHUNK
+    struct StagedPrefix {
+        SchedEngine* e;
+        bool active;
+        ~StagedPrefix() {
+            if (active) {
+                count_allocations = false;
+                CHECK(step_allocations == 0u);
+                sched_v7_discard_staged_prefix(e);
+            }
+        }
+    } stage{e, pass.len > kMaxChunk};
+    step_allocations = 0;
+    count_allocations = stage.active;
+#endif
     uint32_t slot = SCHED_INVALID_SLOT, need = 0, merged = 0, pages_before = 0;
     uint32_t slots[SCHED_V7_C1_MAX_KDA_CKPTS] = {};
     if (sched_v7_c1_prepare_prefill_pass(e, sid, pos + pass.chunk, pos + pass.len, pass.n_ckpt, &slot, &need, slots,
                                          &merged, &pages_before, 0) != SCHED_OK) {
         return 0u;
     }
+#if KIMI_PREFILL_SUPERCHUNK
+    sched_v7_reclaim_retired_slots(e, sched_v7_current_epoch(e));
+#endif
     if (merged == 0u) {
         const uint32_t reg = ((pos + pass.chunk) % kPage == 0u) ? 1u : 0u;
         return sched_v7_c1_finalize_step(e, sid, nullptr, pass.chunk, 1u, reg, slot, 0) == SCHED_OK ? pass.chunk : 0u;
     }
+#if KIMI_PREFILL_SUPERCHUNK
+    if (stage.active) {
+        CHECK(sched_v7_stage_prefill_prefix(e, sid, 0) == SCHED_ERR_INVALID_ARG);
+        const auto count = e->prefix_cache.nodes.size();
+        const auto next = e->prefix_cache.next_node_id;
+        if (sched_v7_stage_prefill_prefix(e, sid, pos + pass.len) != SCHED_OK) return 0u;
+        // A rejected pass must expose no new nodes before the normal plan retries it.
+        sched_v7_discard_staged_prefix(e);
+        CHECK(e->prefix_cache.nodes.size() == count && e->prefix_cache.next_node_id == next);
+        if (sched_v7_stage_prefill_prefix(e, sid, pos + pass.len) != SCHED_OK) return 0u;
+        CHECK(sched_v7_c1_finalize_step(e, sid, nullptr, pass.len + kPage, 1u, 1u, slot, 0) != SCHED_OK);
+        CHECK(e->seqs[sid].committed_pos == pos);
+    }
+#endif
     r.merged++;
     uint32_t at = pos;
     for (uint32_t i = 0; i < pass.n_ckpt; i++) {
@@ -112,7 +168,8 @@ void read_chain(SchedEngine* e, uint32_t sid, RunResult& r) {
 }
 
 // Prefills `prompt` (hit from the prefix cache when one exists) with the chunk plan or the one-pass plan.
-RunResult prefill(SchedEngine* e, const std::vector<uint32_t>& prompt, bool one_pass, uint32_t* out_sid = nullptr) {
+RunResult prefill(SchedEngine* e, const std::vector<uint32_t>& prompt, bool one_pass, uint32_t* out_sid = nullptr,
+                  [[maybe_unused]] bool super = false, uint32_t kv_cap = kKvCap) {
     RunResult r;
     const uint32_t n = uint32_t(prompt.size());
     uint32_t sid = 0;
@@ -121,16 +178,21 @@ RunResult prefill(SchedEngine* e, const std::vector<uint32_t>& prompt, bool one_
     const uint32_t origin = e->seqs[sid].prefill_done;
     uint32_t pos = origin;
     while (pos < n && r.passes < 1000u) {
-        const bool replicated = (origin == 0u && pos < kKvCap) || n <= 2048u;
-        const uint32_t limit = replicated ? (n < kKvCap ? n : kKvCap) : n;
+        const bool replicated = (origin == 0u && pos < kv_cap) || n <= 2048u;
+        const uint32_t limit = replicated ? std::min(n, kv_cap) : n;
         uint32_t len = 0;
         if (replicated || !one_pass) {
             len = sched_v7_c1_prefill_chunk(pos, n, limit, kMaxChunk, replicated);
             len = chunk_step(e, sid, pos, len) ? len : 0u;
         } else {
-            len = one_pass_step(e, sid, pos, sched_v7_c1_prefill_pass(pos, n, n, kMaxChunk, false, &kLimits), r);
+            auto pass = sched_v7_c1_prefill_pass(pos, n, n, kMaxChunk, false, &kLimits);
+#if KIMI_PREFILL_SUPERCHUNK
+            if (super) pass = sched_v7_c1_superchunk(pass, pos, n, kMaxChunk, kLimits);
+#endif
+            len = one_pass_step(e, sid, pos, pass, r);
         }
         if (len == 0u) break;
+        r.max_pass = std::max(r.max_pass, len);
         pos += len;
         r.passes++;
     }
@@ -152,7 +214,7 @@ bool same_outcome(const RunResult& a, const RunResult& b) {
 void test_tight_pools() {
     struct Pool { uint32_t total, hogs; };
     const Pool pools[] = {{2u, 1u}, {2u, 0u}, {3u, 0u}};
-    const uint32_t lengths[] = {33000u, 32868u, 40000u, 24700u};
+    const uint32_t lengths[] = {33000u, 32868u, 40000u, 24700u, 3872u};
     for (const Pool& pool : pools) {
         for (uint32_t n : lengths) {
             auto a = make_engine(pool.total), b = make_engine(pool.total);
@@ -208,6 +270,58 @@ void test_follow_ups() {
                     size_t(std::count_if(new_r.chain.begin(), new_r.chain.end(),
                                          [](const std::pair<uint32_t, bool>& c) { return c.second; })),
                     same_outcome(old_r, new_r) ? 1 : 0);
+    }
+}
+
+void test_concurrent_near_tail() {
+    auto e = make_engine(22u);
+    CHECK(e != nullptr);
+    if (!e) return;
+    auto prompt = make_prompt(3872u, 13u);
+    const uint32_t n = uint32_t(prompt.size());
+    uint32_t sid = 0u;
+    SchedPrefixMatch pm{};
+    CHECK(sched_v7_seq_create(e.get(), prompt.data(), n, 64u, 0, 1u, &sid, &pm) == SCHED_OK);
+    std::vector<uint32_t> ends;
+    for (uint32_t pos = 0u; pos < n;) {
+        const uint32_t len = sched_v7_concurrent_prefill_chunk(pos, n, 2048u);
+        if (!len || !chunk_step(e.get(), sid, pos, len)) {
+            CHECK(false);
+            return;
+        }
+        pos += len;
+        ends.push_back(pos);
+    }
+    CHECK(ends == (KIMI_PREFILL_NEAR_TAIL_CKPT ? std::vector<uint32_t>{2048u, 3584u, 3840u, n}
+                                               : std::vector<uint32_t>{2048u, 3840u, n}));
+    CHECK(sched_v7_seq_release(e.get(), sid, 0) == SCHED_OK);
+    for (auto it = prompt.end() - 40; it != prompt.end(); ++it) ++*it;
+    CHECK(sched_v7_seq_create(e.get(), prompt.data(), n, 64u, 0, 1u, &sid, &pm) == SCHED_OK);
+    CHECK(pm.matched_tokens == (KIMI_PREFILL_NEAR_TAIL_CKPT ? 3584u : 2048u));
+    CHECK(sched_v7_seq_release(e.get(), sid, 0) == SCHED_OK);
+}
+
+// A single live sequence leaves four working slots in a pool of 22. Fill all 18 cache slots
+// with unrelated documents, then replay each newest document with its last 40 tokens changed.
+void test_near_tail_slot_budget() {
+    auto e = make_engine(22u);
+    CHECK(e != nullptr);
+    if (!e) return;
+    for (uint32_t doc = 0; doc < 20u; ++doc) {
+        auto prompt = make_prompt(3872u, doc);
+        uint32_t sid = 0;
+        const RunResult r = prefill(e.get(), prompt, true, &sid, false, 4096u);
+        CHECK(r.done);
+        CHECK(sched_v7_seq_release(e.get(), sid, 0) == SCHED_OK);
+        sched_v7_reclaim_retired_slots(e.get(), sched_v7_current_epoch(e.get()));
+        const uint32_t per_doc = KIMI_PREFILL_NEAR_TAIL_CKPT ? 2u : 1u;
+        CHECK(e->kda_pool.used_slots == std::min(18u, (doc + 1u) * per_doc));
+        for (auto it = prompt.end() - 40; it != prompt.end(); ++it) ++*it;
+        SchedPrefixMatch pm{};
+        CHECK(sched_v7_seq_create(e.get(), prompt.data(), uint32_t(prompt.size()), 64u, 0, 1u, &sid, &pm) == SCHED_OK);
+        CHECK(pm.matched_tokens == (KIMI_PREFILL_NEAR_TAIL_CKPT ? 3584u : 0u));
+        CHECK(sched_v7_seq_release(e.get(), sid, 0) == SCHED_OK);
+        sched_v7_reclaim_retired_slots(e.get(), sched_v7_current_epoch(e.get()));
     }
 }
 
@@ -324,9 +438,243 @@ void test_shrink_equals_chunk_prepare() {
     }
 }
 
+#if KIMI_PREFILL_SUPERCHUNK
+void test_reservation_failure() {
+    auto e = make_engine(12u);
+    CHECK(e);
+    if (!e) return;
+    sched_v7_release_prefill_prefix(e.get());
+    fail_nth_allocation = 80;
+    CHECK(sched_v7_reserve_prefill_prefix(e.get()) == SCHED_ERR_OOM);
+    fail_nth_allocation = 0;
+    sched_v7_release_prefill_prefix(e.get());
+    const auto run = prefill(e.get(), make_prompt(18000u, 153u), true);
+    CHECK(run.done && run.max_pass <= kMaxChunk && !run.chain.empty());
+}
+
+void test_staged_interval() {
+    auto e = make_engine(12u);
+    CHECK(e);
+    if (!e) return;
+    uint32_t sid[2], slot[2], need;
+    for (unsigned i = 0; i < 2; ++i) {
+        const auto tokens = make_prompt(2 * kPage, i);
+        SchedPrefixMatch pm{};
+        CHECK(sched_v7_seq_create(e.get(), tokens.data(), 2 * kPage, 1, 0, 0, &sid[i], &pm) == SCHED_OK);
+        CHECK(sched_v7_c1_prepare_step(e.get(), sid[i], 2 * kPage, 1, 1, &slot[i], &need, 0) == SCHED_OK);
+    }
+    CHECK(sched_v7_stage_prefill_prefix(e.get(), sid[0], 0) == SCHED_ERR_INVALID_ARG);
+    CHECK(sched_v7_stage_prefill_prefix(e.get(), sid[0], kPage) == SCHED_OK);
+    auto finalize = [&](unsigned i, uint32_t count) {
+        return sched_v7_c1_finalize_step(e.get(), sid[i], nullptr, count, 1, 1, slot[i], 0);
+    };
+    CHECK(finalize(1, kPage) == SCHED_ERR_STATE && finalize(0, 2 * kPage) == SCHED_ERR_STATE);
+    CHECK(e->seqs[sid[0]].committed_pos == 0 && e->seqs[sid[1]].committed_pos == 0);
+    CHECK(e->prefix_cache.nodes.empty() && e->prefix_cache.next_node_id == 1);
+    CHECK(finalize(0, kPage) == SCHED_OK);
+    sched_v7_discard_staged_prefix(e.get());
+    CHECK(finalize(1, kPage) == SCHED_OK);
+}
+#endif
+
+#if KIMI_PARTIAL_TIP_CACHE
+void test_partial_tips() {
+    auto owner = make_engine(16);
+    auto* e = owner.get();
+    CHECK(e);
+    if (!e) return;
+    sched_v7_set_lockstep_reclaim(e, 1u);
+    auto reclaim = [&] { sched_v7_reclaim_retired_slots(e, sched_v7_current_epoch(e)); };
+    auto acquire = [&](const std::vector<uint32_t>& tokens, uint32_t len, uint32_t hit) {
+        uint32_t sid = SCHED_INVALID_SEQ;
+        SchedPrefixMatch pm{};
+        CHECK(sched_v7_seq_create(e, tokens.data(), len, 16, 1, 1, &sid, &pm) == SCHED_OK);
+        CHECK(pm.matched_tokens == hit && pm.matched_blocks == hit / kPage);
+        return sid;
+    };
+    auto release = [&](uint32_t sid) { CHECK(sched_v7_seq_release(e, sid, nullptr) == SCHED_OK); reclaim(); };
+    auto tokens = make_prompt(530, 123);
+    const uint32_t seed = acquire(tokens, 510, 0);
+    CHECK(chunk_step(e, seed, 0, 256) && chunk_step(e, seed, 256, 254));
+    // Reserve across a boundary for speculation, then commit a single decode input.
+    uint32_t slot = SCHED_INVALID_SLOT, sync = 0;
+    CHECK(sched_v7_c1_prepare_step(e, seed, 516, 0, 1, &slot, &sync, nullptr) == SCHED_OK);
+    CHECK(sched_v7_c1_finalize_step(e, seed, tokens.data() + 510, 1, 0, 0, slot, nullptr) == SCHED_OK);
+    const auto src = e->seqs[seed].kv_pages[1];
+    const auto root = e->seqs[seed].kda_root_slot;
+    CHECK(sched_v7_seq_release_with_tip(e, seed, nullptr) == SCHED_OK);
+    // The device release event hasn't been explicitly reclaimed on any rank.
+    release(acquire(tokens, 512, 256));
+    release(acquire(tokens, 511, 256));  // exact prompt still needs a logit
+    tokens[510] ^= 1u;
+    release(acquire(tokens, 512, 256));
+    tokens[510] ^= 1u;
+    tokens[0] ^= 1u;
+    release(acquire(tokens, 512, 0));
+    tokens[0] ^= 1u;
+    const auto a = acquire(tokens, 513, 511);
+    const auto b = acquire(tokens, 530, 511);
+    CHECK(e->seqs[a].kv_pages.back() != src && e->seqs[b].kv_pages.back() != src);
+    CHECK(e->seqs[a].kv_pages.back() != e->seqs[b].kv_pages.back());
+    CHECK(e->seqs[a].kda_root_slot == root && e->seqs[b].kda_root_slot == root);
+    CHECK(chunk_step(e, a, 511, 1) && chunk_step(e, a, 512, 1));
+    CHECK(e->seqs[a].kda_root_slot != root && e->seqs[b].kda_root_slot == root);
+    CHECK(sched_v7_seq_tip_derived(e, a));
+    release(a);
+    release(b);
+    uint32_t full = 0, disk_limit = 2;
+    CHECK(sched_v7_probe_restore(e, tokens.data(), 514, &full, &disk_limit) == 512);
+    CHECK(full == 2 && disk_limit == 1);  // disk may not extend the RAM-only second page
+    const auto descendant = acquire(tokens, 514, 512);
+    CHECK(sched_v7_seq_tip_derived(e, descendant));
+    release(descendant);  // full checkpoint beats the shorter tip
+
+    auto publish = [&](uint32_t n, uint32_t hit, bool taint) {
+        const auto sid = acquire(tokens, n, hit);
+        CHECK(chunk_step(e, sid, hit, n - hit));
+        if (taint) CHECK(sched_v7_seq_disable_prefix_publish(e, sid) == SCHED_OK);
+        CHECK(sched_v7_seq_release_with_tip(e, sid, nullptr) == SCHED_OK);
+        reclaim();
+    };
+    publish(1, 0, false);
+    publish(3, 1, false);
+    publish(5, 3, false);
+    publish(7, 5, true);
+    release(acquire(tokens, 8, 5));
+    release(acquire(tokens, 2, 1));  // refresh the shortest root tip
+    publish(9, 5, false);  // evicts the older 511-token tip
+    publish(10, 9, false); // evicts the 3-token tip
+    release(acquire(tokens, 4, 1));
+    release(acquire(tokens, 8, 5));
+    // Fill the KDA slab. The exclusive, fenced 5-token tip transfers its references without a copy.
+    std::vector<uint32_t> held;
+    while (!e->kda_pool.free_list.empty()) held.push_back(e->kda_pool.alloc_slot());
+    const uint32_t used = e->kv_pool.used_pages;
+    const auto handoff = acquire(tokens, 8, 5);
+    CHECK(e->kv_pool.used_pages == used && e->kda_pool.refcount[e->seqs[handoff].kda_root_slot] == 1u);
+    CHECK(e->kda_pool.in_prefix_cache[e->seqs[handoff].kda_root_slot] == 0u);
+    release(handoff);
+    for (auto slot_id : held) e->kda_pool.release_immediate(slot_id);
+    release(acquire(tokens, 8, 1));
+    CHECK(sched_v7_prefix_cache_evict_lru(e, UINT64_MAX) > 0);
+    CHECK(e->kda_pool.used_slots == 0 && e->kv_pool.used_pages == 0 && e->prefix_cache.nodes.empty());
+
+    // A KV-only parent supplies the full page while the partial tip supplies the recurrent snapshot.
+    owner = make_engine(2);
+    e = owner.get();
+    CHECK(e);
+    if (!e) return;
+    const auto kv_only = acquire(tokens, 511, 0);
+    CHECK(chunk_step(e, kv_only, 0, 256) && chunk_step(e, kv_only, 256, 255));
+    CHECK(sched_v7_seq_release_with_tip(e, kv_only, nullptr) == SCHED_OK);
+    reclaim();
+    const auto held_slot = e->kda_pool.alloc_slot();
+    CHECK(held_slot != SCHED_INVALID_SLOT && e->kda_pool.free_list.empty());
+    disk_limit = 2;
+    CHECK(sched_v7_probe_restore(e, tokens.data(), 513, &full, &disk_limit) == 511);
+    CHECK(full == 0 && disk_limit == 2);  // only disk block 2 could improve the exclusive handoff
+    release(acquire(tokens, 513, 511));
+    e->kda_pool.release_immediate(held_slot);
+}
+
+void test_tip_registration_collision() {
+    auto e = make_engine(24);
+    CHECK(e);
+    if (!e) return;
+    auto tokens = make_prompt(770, 353);
+    SchedPrefixMatch pm{};
+    uint32_t sid = SCHED_INVALID_SEQ;
+    auto start = [&](uint32_t len, uint32_t hit) {
+        return sched_v7_seq_create(e.get(), tokens.data(), len, 16, 1, 1, &sid, &pm) == SCHED_OK &&
+               pm.matched_tokens == hit;
+    };
+    auto release = [&]() {
+        CHECK(sched_v7_seq_release_with_tip(e.get(), sid, nullptr) == SCHED_OK);
+        sched_v7_reclaim_retired_slots(e.get(), sched_v7_current_epoch(e.get()));
+    };
+    CHECK(start(768, 0) && chunk_step(e.get(), sid, 0, 256) && chunk_step(e.get(), sid, 256, 512));
+    release();  // 512 is KV-only
+    CHECK(start(383, 256) && chunk_step(e.get(), sid, 256, 127));
+    release();
+    CHECK(start(639, 383) && chunk_step(e.get(), sid, 383, 129) && chunk_step(e.get(), sid, 512, 127));
+    CHECK(!sched_v7_seq_prefix_publish_allowed(e.get(), sid));
+    release();
+    CHECK(start(640, 383));  // neither a 512 checkpoint nor a 639 tip was attached to the older page
+    release();
+}
+
+void test_concurrent_tip_crossing() {
+    auto e = make_engine(16);
+    CHECK(e);
+    if (!e) return;
+    const auto tokens = make_prompt(640, 511);
+    uint32_t sid = SCHED_INVALID_SEQ;
+    SchedPrefixMatch pm{};
+    for (const uint32_t len : {511u, 639u, 640u}) {
+        CHECK(sched_v7_seq_create(e.get(), tokens.data(), len, 16, 1, 1, &sid, &pm) == SCHED_OK);
+        const uint32_t expected = len == 511 ? 0u : (len == 639 ? 511u : 639u);
+        CHECK(pm.matched_tokens == expected);
+        for (uint32_t pos = pm.matched_tokens; pos < len;) {
+            const uint32_t chunk = sched_v7_concurrent_prefill_chunk(pos, len, 2048);
+            CHECK(chunk && chunk <= len - pos);
+            if (!chunk || !chunk_step(e.get(), sid, pos, chunk)) { CHECK(false); return; }
+            pos += chunk;
+        }
+        CHECK(sched_v7_seq_release_with_tip(e.get(), sid, nullptr) == SCHED_OK);
+        sched_v7_reclaim_retired_slots(e.get(), sched_v7_current_epoch(e.get()));
+    }
+}
+
+void test_long_tip_destination() {
+    const auto tokens = make_prompt(2050, 177);
+    for (uint32_t rank = 0; rank < 6; ++rank) {
+        auto e = make_engine(16, 6, rank);
+        CHECK(e);
+        if (!e) return;
+        uint32_t sid = SCHED_INVALID_SEQ;
+        SchedPrefixMatch pm{};
+        CHECK(sched_v7_seq_create(e.get(), tokens.data(), 255, 16, 1, 1, &sid, &pm) == SCHED_OK);
+        CHECK(chunk_step(e.get(), sid, 0, 255));
+        CHECK(e->seqs[sid].kv_pages[0] & SCHED_PAGE_REPL_BIT);
+        CHECK(sched_v7_seq_release_with_tip(e.get(), sid, nullptr) == SCHED_OK);
+        sched_v7_reclaim_retired_slots(e.get(), sched_v7_current_epoch(e.get()));
+        const auto free_repl = e->kv_pool.repl_free.size();
+        CHECK(sched_v7_seq_create(e.get(), tokens.data(), 2050, 16, 1, 1, &sid, &pm) == SCHED_OK);
+        CHECK(pm.matched_tokens == 255 && e->kv_pool.repl_free.size() == free_repl);
+        CHECK(!(e->seqs[sid].kv_pages[0] & SCHED_PAGE_REPL_BIT));
+        CHECK(e->seqs[sid].kv_pages[0] % 6u == 0u);
+        CHECK(sched_v7_seq_release(e.get(), sid, nullptr) == SCHED_OK);
+    }
+}
+
+#endif
+
 }  // namespace
 
 int main() {
+#if KIMI_PREFILL_SUPERCHUNK
+    test_reservation_failure();
+    test_staged_interval();
+    for (auto slots : {12u, 32u}) {
+        auto a = make_engine(slots), b = make_engine(slots);
+        if (!a || !b) return 1;
+        const auto prompt = make_prompt(180000u, 153u);
+        const auto ref = prefill(a.get(), prompt, true), wide = prefill(b.get(), prompt, true, nullptr, true);
+        std::printf("  superchunk: slots=%u done=%d/%d passes=%u/%u kda=%u/%u kv=%u/%u blocks=%zu/%zu\n",
+                    slots, ref.done, wide.done, ref.passes, wide.passes, ref.kda_used, wide.kda_used,
+                    ref.kv_used, wide.kv_used, ref.chain.size(), wide.chain.size());
+        CHECK(ref.max_pass <= kMaxChunk && wide.max_pass > kMaxChunk);
+        CHECK(wide.done && same_outcome(ref, wide) && wide.passes < ref.passes);
+    }
+#endif
+#if KIMI_PARTIAL_TIP_CACHE
+    test_partial_tips();
+    test_tip_registration_collision();
+    test_long_tip_destination();
+    test_concurrent_tip_crossing();
+#endif
+    test_concurrent_near_tail();
+    test_near_tail_slot_budget();
     test_tight_pools();
     test_follow_ups();
     test_unprepare();

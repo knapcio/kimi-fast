@@ -871,7 +871,8 @@ SchedStatus sched_v7_commit_staged_batch(
     CommitPlan plans[SCHED_MAX_SEQS] = {};
     bool seen_commit[SCHED_MAX_SEQS] = {};
     bool checkpoint_needs_sync = false;
-    uint32_t total_new_kv_pages = 0u, head_pages = 0u;
+    uint32_t total_new_kv_pages = 0u;
+    kimi::sched::HeadDemand head_pages = 0u;
 
     for (uint32_t ci = 0u; ci < num_commits; ci++) {
         const auto& cm = commits[ci];
@@ -1087,12 +1088,8 @@ SchedStatus sched_v7_commit_staged_batch(
     return SCHED_OK;
 }
 
-SchedStatus sched_v7_prepare_writable_kda_root(
-    SchedEngine* eng,
-    uint32_t seq_id,
-    uint32_t* out_writable_slot,
-    cudaStream_t stream)
-{
+static SchedStatus prepare_writable_root(SchedEngine* eng, uint32_t seq_id, uint32_t* out_writable_slot,
+                                         cudaStream_t stream, [[maybe_unused]] bool wait_for_swap) {
     if (!eng || !out_writable_slot || seq_id >= eng->cfg.max_seqs) return SCHED_ERR_INVALID_ARG;
     if (eng->fault != SCHED_OK) return SCHED_ERR_CUDA;  // sched_v7_fault_status
     auto& seq = eng->seqs[seq_id];
@@ -1119,6 +1116,12 @@ SchedStatus sched_v7_prepare_writable_kda_root(
             return cst;
         }
         SchedStatus sst = sched_v7_launch_pointer_swap_commit(eng, &seq_id, &ns, 1u, stream);
+#if KIMI_PREFILL_SUPERCHUNK
+        // A wide prepare can complete its single root swap here without allocating a queued epoch event.
+        if (wait_for_swap && sst == SCHED_OK)
+            sst = cudaStreamSynchronize(stream) == cudaSuccess ? SCHED_OK : SCHED_ERR_CUDA;
+        else
+#endif
         if (sst == SCHED_OK) sst = eng->record_epoch_event(rep, stream);
         if (sst != SCHED_OK) {
             // A submitted swap may already point at ns. Keep it allocated if rollback fails.
@@ -1136,6 +1139,11 @@ SchedStatus sched_v7_prepare_writable_kda_root(
     eng->kda_pool.release_safe(old_root, rep, false);
     *out_writable_slot = ns;
     return SCHED_OK;
+}
+
+SchedStatus sched_v7_prepare_writable_kda_root(SchedEngine* eng, uint32_t seq_id, uint32_t* out_writable_slot,
+                                              cudaStream_t stream) {
+    return prepare_writable_root(eng, seq_id, out_writable_slot, stream, false);
 }
 
 SchedStatus sched_v7_fast_c1_commit(
@@ -1284,12 +1292,16 @@ SchedStatus sched_v7_c1_prepare_step(
     uint32_t cur_pages    = static_cast<uint32_t>(seq.kv_pages.size());
     uint32_t new_kv_pages = (need_pages > cur_pages) ? (need_pages - cur_pages) : 0u;
 
+#if KIMI_PREFILL_SUPERCHUNK
+    uint32_t reserved_pages[16384u / SCHED_PAGE_TOKENS];
+#else
     uint32_t reserved_pages[16];
+#endif
     std::vector<uint32_t> reserved_heap;
     uint32_t* rp_ptr = reserved_pages;
     if (new_kv_pages > 0u) {
         if (!eng->ensure_admission(new_kv_pages, 0u, kimi::sched::repl_head_pages(seq, cur_pages, new_kv_pages))) return SCHED_ERR_ADMISSION;
-        if (new_kv_pages > 16u) {
+        if (new_kv_pages > sizeof(reserved_pages) / sizeof(*reserved_pages)) {
             reserved_heap.resize(new_kv_pages);
             rp_ptr = reserved_heap.data();
         }
@@ -1314,7 +1326,12 @@ SchedStatus sched_v7_c1_prepare_step(
     uint32_t sync_slot = seq.kda_root_slot;
     uint32_t need_sync = 0u;
     if (prepare_writable_kda != 0u) {
+#if KIMI_PREFILL_SUPERCHUNK
+        const bool wide = is_prefill && eng->prefix_cache.reserve.capacity && target_end_pos - seq.committed_pos > 4096u;
+        SchedStatus wst = prepare_writable_root(eng, seq_id, &sync_slot, stream, wide);
+#else
         SchedStatus wst = sched_v7_prepare_writable_kda_root(eng, seq_id, &sync_slot, stream);
+#endif
         if (wst != SCHED_OK) {
             for (uint32_t i = 0u; i < new_kv_pages; i++) eng->kv_pool.release_immediate(rp_ptr[i], false);
             return wst;
@@ -1364,6 +1381,9 @@ SchedStatus sched_v7_c1_finalize_step(
     }
 
     uint32_t end_pos    = seq.committed_pos + count;
+#if KIMI_PREFILL_SUPERCHUNK
+    if (!kimi::sched::prefix_can_finalize(eng, seq, end_pos)) return SCHED_ERR_STATE;
+#endif
     if (!is_prefill && !reserve_tokens(seq, end_pos)) return SCHED_ERR_OOM;
     uint32_t need_pages = (end_pos + SCHED_PAGE_TOKENS - 1u) >> SCHED_PAGE_SHIFT;
     if (need_pages > seq.kv_pages.size()) return SCHED_ERR_STATE;
@@ -1432,7 +1452,11 @@ SchedStatus sched_v7_c1_prepare_prefill_pass(SchedEngine* eng, uint32_t seq_id, 
     auto& seq = eng->seqs[seq_id];
     *out_pages_before = static_cast<uint32_t>(seq.kv_pages.size());
     eng->reclaim_all(eng->completed_epoch);
-    const bool merge = n_ckpt > 0u && pass_end > chunk_end && seq.state == SCHED_SEQ_PREFILL &&
+    const bool merge = n_ckpt > 0u &&
+#if !KIMI_COALESCE_COLD_PREFIX
+                       pass_end > chunk_end &&
+#endif
+                       seq.state == SCHED_SEQ_PREFILL &&
                        seq.kda_root_slot < eng->kda_pool.total_slots && c1_merged_pass_fits(eng, seq, pass_end, n_ckpt);
     if (!merge) {
         return sched_v7_c1_prepare_step(eng, seq_id, chunk_end, 1u, 1u, out_kda_sync_slot, out_need_kda_sync, stream);
@@ -1454,6 +1478,9 @@ SchedStatus sched_v7_c1_prepare_prefill_pass(SchedEngine* eng, uint32_t seq_id, 
 void sched_v7_c1_unprepare_prefill_pass(SchedEngine* eng, uint32_t seq_id, uint32_t pages_before,
                                         const uint32_t* ckpt_slots, uint32_t n_ckpt) {
     if (!eng || seq_id >= eng->cfg.max_seqs) return;
+#if KIMI_PREFILL_SUPERCHUNK
+    if (eng->prefix_cache.staged_seq == seq_id) sched_v7_discard_staged_prefix(eng);
+#endif
     // Reverse allocation order: each pool's free list ends exactly as before the allocations.
     if (ckpt_slots) {
         for (uint32_t i = n_ckpt; i > 0u; i--) eng->kda_pool.release_immediate(ckpt_slots[i - 1u], false);
@@ -1478,6 +1505,9 @@ SchedStatus sched_v7_c1_finalize_prefill_ckpt(SchedEngine* eng, uint32_t seq_id,
         return SCHED_ERR_STATE;
     }
     const uint32_t end_pos = seq.committed_pos + count;
+#if KIMI_PREFILL_SUPERCHUNK
+    if (!kimi::sched::prefix_can_finalize(eng, seq, end_pos)) return SCHED_ERR_STATE;
+#endif
     if ((end_pos & (SCHED_PAGE_TOKENS - 1u)) != 0u ||
         ((end_pos + SCHED_PAGE_TOKENS - 1u) >> SCHED_PAGE_SHIFT) > seq.kv_pages.size() ||
         ckpt_slot >= eng->kda_pool.total_slots || ckpt_slot == seq.kda_root_slot ||

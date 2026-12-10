@@ -89,7 +89,7 @@ static bool check_gate_table() {
     using kimi::spec_boost::CopyBet;
     using kimi::spec_boost::copy_gate_min_match;
     using kimi::spec_boost::copy_gate_rows;
-    bool ok = copy_gate_min_match == 16u;
+    bool ok = copy_gate_min_match == uint32_t(KIMI_WIDE_COPY_MIN_MATCH);
     for (auto source : {CopyBet::index, CopyBet::sam}) {
         for (uint32_t match : {0u, 8u, 15u, 16u, 17u, 64u}) {
             for (uint32_t rows : {0u, 17u, 64u}) {

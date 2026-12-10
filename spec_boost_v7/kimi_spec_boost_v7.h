@@ -148,6 +148,19 @@ KimiFastStatus sam_grace_fuse_tree(const SamGraceCtx* ctx,
                                    KimiStepState* out_step_state,
                                    SamFuseStats* out_stats);
 
+// sam_grace_fuse_tree with a floor on the skeleton branch: a structural match over a window shorter than
+// skeleton_min_window tokens proposes nothing (0: every window, i.e. sam_grace_fuse_tree). The exact-token branches
+// and the tail stitch are unchanged.
+KimiFastStatus sam_grace_fuse_tree_skeleton_floor(const SamGraceCtx* ctx,
+                                                  const uint32_t* history_tail,
+                                                  uint32_t tail_len,
+                                                  uint32_t budget_B,
+                                                  uint32_t greedy_flag,
+                                                  DSparkDraftTree* in_out_tree,
+                                                  KimiStepState* out_step_state,
+                                                  SamFuseStats* out_stats,
+                                                  uint32_t skeleton_min_window);
+
 // Feeds back verified acceptance of SAM-proposed tokens to adapt L_min / bypass confidence.
 void sam_grace_observe(SamGraceCtx* ctx, uint32_t sam_proposed, uint32_t sam_accepted);
 

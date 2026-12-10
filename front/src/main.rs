@@ -80,7 +80,7 @@ fn run() -> Result<(), String> {
 
     let lib = KimiFastLib::load(args.lib.as_deref())?;
     let world_size = args.world_size();
-    let engine = FastEngine::open_with_turbo(
+    let engine = FastEngine::open_with_options(
         lib,
         &InitParams {
             rank: args.rank,
@@ -97,6 +97,7 @@ fn run() -> Result<(), String> {
             tree_budget: args.tree_budget,
         },
         args.enable_turbo,
+        args.kv_admission_cap,
     )?;
 
     if args.rank > 0 {
@@ -107,7 +108,7 @@ fn run() -> Result<(), String> {
         return engine.run_follower();
     }
 
-    let tokenizer = KimiTokenizer::open_dir(&args.model)?;
+    let tokenizer = KimiTokenizer::open_dir_with_mode(&args.model, args.incremental_tokenize)?;
     let state = Arc::new(AppState::new(
         args.model_id.clone(),
         args.max_model_len,

@@ -71,4 +71,15 @@ DSPARK_HD float dspark_irls_predict_raw(float feature, uint32_t depth,
     return p;
 }
 
+#if KIMI_TREE_DEEP_CHAIN
+DSPARK_HD bool dspark_on_top1_chain(const DSparkDraftTree& tree, uint32_t node) {
+    while (node) {
+        const uint32_t parent = uint32_t(tree.parents[node]);
+        if (parent >= node || tree.parent_top1_tok[parent] != tree.tokens[node]) return false;
+        node = parent;
+    }
+    return true;
+}
+#endif
+
 #undef DSPARK_HD

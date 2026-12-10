@@ -35,6 +35,7 @@
 #include <math.h>
 #include <stdint.h>
 #include "kimi_turbo.cuh"
+#include "kimi_w6a8_reg80.cuh"
 
 namespace kimi {
 
@@ -216,5 +217,11 @@ const char* turbo_w6a8_gemv_cfg_name(int cfg);
 int  turbo_w6a8_gemv_cfg_wk(int cfg);
 // Config index launch_w6a8_gemv_multi picks for cfg < 0 (total N over the segments, K, rows; d_state -> 16).
 int  turbo_w6a8_gemv_default_cfg(uint32_t total_n, uint32_t K, uint32_t m);
+
+#if KIMI_W6A8_REG80
+// Single-chunk entry for timing the original one-tile pipeline.
+cudaError_t turbo_w6_reference_chunk(const uint8_t* xq, const uint8_t* xs, const W6Seg* segs, uint32_t num_segs,
+                                     uint32_t K, const KimiStepState* state, uint32_t m, cudaStream_t stream, int cfg);
+#endif
 
 }  // namespace kimi
