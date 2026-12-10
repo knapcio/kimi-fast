@@ -11,12 +11,16 @@
 //   9. Fused MoE Down finalize + ReduceScatter staging: 6-rank fold parity
 //  10. One prefill pass with interior KDA checkpoints == consecutive passes (KDA, routed MoE, dense MXFP8);
 //      not in the default set: `test_prefill_v7 <model_dir> 10` runs it alone
+//  11-13. Build-time MoE switches KIMI_PREFILL_TILE_REUSE (11), KIMI_PREFILL_DOWN_TRANSPOSED (12), both (13):
+//      byte equality with both switches at 0 on all six TP shards, and paired timing; not in the default set:
+//      `test_prefill_v7 <model_dir> 11|12|13|ab` (ab = all three, loading the shards once)
 #include "dense_mxfp8_v7.cuh"
 #include "kda_wy_v7.cuh"
 #include "dsa_tc_prefill_v7.cuh"
 #include "flash_mla_unabsorbed_v7.cuh"
 #include "shared_k2_prefill_v7.cuh"
 #include "moe_prefill_v7.cuh"
+#include "test_moe_ab.cuh"
 #include "../include/kimi_postwht_pack.cuh"
 
 #include "../include/kimi_kernels.cuh"
@@ -4179,6 +4183,445 @@ static bool test_one_pass_ckpt_v7(const kimi::LoadedLayer& l1, cudaStream_t stre
     return ok;
 }
 
+
+// ============================================================================
+// TESTS 11-13: build-time MoE switches, every setting in one process (test_moe_ab.cu, one namespace per setting)
+//   11: KIMI_PREFILL_TILE_REUSE=1      (moe_ab_reuse) vs both switches at 0 (moe_ab_off)
+//   12: KIMI_PREFILL_DOWN_TRANSPOSED=1 (moe_ab_rowt)  vs moe_ab_off
+//   13: both switches at 1             (moe_ab_both)  vs moe_ab_off: the stacked A/B
+//   Bytes, real layer 1, production options (pre-/post-WHT, cached sign meta), each case twice: the standalone
+//   finalize and the fused-pack route of the ReduceScatter overlap. Compared, all must be 0 differing bytes:
+//   the layer output, the whole FC1 output (down_pre_btab), the per-pass Q14.17 slices and the sign_out_ok each
+//   pass's consumer sees (fused route), and the fallback trace.
+//   - rank 0: chunks 1, 255, 256, 257, 1170, 4096 and the merged one-pass shapes of test 10 (286, 903, 1277,
+//     1500, 612), uniform / skewed / Zipf(0.8) routes;
+//   - fallbacks (each case must show its fallback in the trace): a gate-5000 row (post-WHT fallback, test 10),
+//     a row overflowing FP16 after the pre-WHT (pre-WHT fallback, test 6), down_sv blocks 22-23 at +-65504 in
+//     every expert (post-WHT clip in the last passes, test 6), on all six TP shards;
+//   - ranks 1-5: test 9's per-rank routes and gates; rank 0 in the compact expert-scale layout.
+//   Time, rank 0, M = 4096, each route: FC1 stage (call start -> FC1 launched: grouping, pre-WHT, FC1), Down
+//   stage (-> call end: all Down passes with their finalize) and the whole call. The two settings alternate,
+//   3 warm-up pairs, then 9 timed pairs: medians and the paired deltas. GO = 0 differing bytes everywhere and
+//   the stage the switch changes faster in all 9 pairs.
+// ============================================================================
+constexpr uint32_t AB_MAX_M   = 4096u;
+constexpr uint32_t AB_OVF_ROW = 200u;
+constexpr uint32_t AB_EXT_ROWS = 6500u;
+
+enum class AbRoute : uint32_t { Uniform = 0u, Skewed = 1u, Zipf = 2u, Rank = 3u };
+static const char* ab_route_name(AbRoute r) {
+    static const char* kN[4] = {"uniform", "skewed", "zipf", "rank"};
+    return kN[uint32_t(r)];
+}
+
+// Uniform / skewed: test 6's patterns. Zipf: 16 distinct experts per row, p(i) ~ 1 / (i + 1)^0.8 over a fixed
+// expert permutation. Rank: test 9's per-rank skewed routes and gates. `fb_row` < M gets gate 5000 on every slot.
+static void ab_routes(AbRoute kind, uint32_t M, uint32_t rank, uint32_t fb_row, std::vector<uint32_t>& ids,
+                      std::vector<float>& g) {
+    ids.assign(size_t(M) * KIMI_TOP_K, 0u);
+    g.assign(size_t(M) * KIMI_TOP_K, 0.0f);
+    std::vector<double> cdf;
+    std::vector<uint32_t> perm;
+    std::mt19937 rng(1000u);
+    if (kind == AbRoute::Zipf) {
+        perm.resize(KIMI_EXPERTS);
+        for (uint32_t e = 0; e < KIMI_EXPERTS; e++) perm[e] = e;
+        std::mt19937 prng(7u);
+        std::shuffle(perm.begin(), perm.end(), prng);
+        double acc = 0.0;
+        for (uint32_t i = 0; i < KIMI_EXPERTS; i++) cdf.push_back(acc += 1.0 / std::pow(double(i + 1u), 0.8));
+    }
+    for (uint32_t r = 0; r < M; r++) {
+        uint32_t k = 0;
+        while (k < KIMI_TOP_K) {
+            uint32_t e = 0;
+            if (kind == AbRoute::Uniform) {
+                e = (r * 37u + k * 53u) % KIMI_EXPERTS;
+            } else if (kind == AbRoute::Skewed) {
+                e = (k < 11u) ? ((r * 13u + k * 17u) % 200u) : ((r * 37u + k * 53u) % KIMI_EXPERTS);
+            } else if (kind == AbRoute::Rank) {
+                e = (k < 11u) ? ((r * 13u + k * 17u + rank * 29u) % 200u)
+                              : ((r * 37u + k * 53u + rank * 101u) % KIMI_EXPERTS);
+            } else {
+                std::uniform_real_distribution<double> u01(0.0, cdf.back());
+                const size_t i = size_t(std::lower_bound(cdf.begin(), cdf.end(), u01(rng)) - cdf.begin());
+                e = perm[std::min<size_t>(i, KIMI_EXPERTS - 1u)];
+                bool dup = false;
+                for (uint32_t q = 0; q < k; q++) dup |= (ids[size_t(r) * 16u + q] == e);
+                if (dup) continue;
+            }
+            const float scale = (kind == AbRoute::Rank) ? 1.0f + 0.25f * float(rank) : 1.0f;
+            const float base  = (0.03f + 0.005f * float(k)) * scale;
+            ids[size_t(r) * 16u + k] = e;
+            g[size_t(r) * 16u + k] = (r == fb_row) ? 5000.0f : base;
+            k++;
+        }
+    }
+}
+
+__global__ __launch_bounds__(256)
+void ab_diff_bytes_kernel(const uint32_t* __restrict__ a, const uint32_t* __restrict__ b, size_t n_words,
+                          unsigned long long* cnt) {
+    unsigned long long local = 0ull;
+    for (size_t i = size_t(blockIdx.x) * 256u + threadIdx.x; i < n_words; i += size_t(gridDim.x) * 256u) {
+        const uint32_t x = a[i] ^ b[i];
+        local += ((x & 0x000000FFu) != 0u) + ((x & 0x0000FF00u) != 0u) + ((x & 0x00FF0000u) != 0u) +
+                 ((x & 0xFF000000u) != 0u);
+    }
+    for (int o = 16; o > 0; o >>= 1) local += __shfl_down_sync(0xFFFFFFFFu, local, o);
+    if ((threadIdx.x & 31u) == 0u && local != 0ull) atomicAdd(cnt, local);
+}
+
+struct AbCtx {
+    MoeAbApi v[4];                           // off, reuse, rowt, both
+    std::vector<kimi::LoadedLayer> shards;   // TP ranks 0..5 of layer 1 ([0] = shallow view of the caller's)
+    uint8_t* compact = nullptr;              // rank 0 blobs, compact expert-scale layout
+    uint8_t* clip    = nullptr;              // one rank's full blobs, down_sv blocks 22-23 at +-65504
+    kimi_v7::MoeV7SignMeta* meta = nullptr;  // [7]: ranks 0-5, then rank 0 compact
+    __nv_bfloat16* lat = nullptr;
+    __nv_bfloat16* lat_ovf = nullptr;        // lat with row AB_OVF_ROW overflowing FP16 after the pre-WHT
+    uint32_t* ids = nullptr;
+    float* gates = nullptr;
+    float* ext = nullptr;
+    float* out[2] = {};
+    int32_t* q14[2] = {};
+    uint32_t* pass_ok[2] = {};
+    uint32_t* trace[2] = {};
+    unsigned long long* cnt = nullptr;
+    cudaStream_t st = nullptr;
+};
+
+static uint64_t ab_diff(AbCtx& c, const void* a, const void* b, size_t bytes) {
+    CHECK_CUDA(cudaMemsetAsync(c.cnt, 0, sizeof(unsigned long long), c.st));
+    ab_diff_bytes_kernel<<<192, 256, 0, c.st>>>(static_cast<const uint32_t*>(a), static_cast<const uint32_t*>(b),
+                                                bytes / 4u, c.cnt);
+    CHECK_CUDA(cudaGetLastError());
+    unsigned long long h = 0ull;
+    CHECK_CUDA(cudaMemcpyAsync(&h, c.cnt, sizeof(h), cudaMemcpyDeviceToHost, c.st));
+    CHECK_CUDA(cudaStreamSynchronize(c.st));
+    return h;
+}
+
+// Copies `rank`'s blobs into c.clip and raises down_sv blocks 22-23 of every expert to +-65504 (signs kept, so
+// the sign verification still certifies the post-WHT path and the Down pass of those blocks must clip).
+static void ab_make_clip(AbCtx& c, uint32_t rank) {
+    const size_t total = size_t(KIMI_EXPERTS) * KIMI_EXPERT_STRIDE_BYTES;
+    CHECK_CUDA(cudaMemcpy(c.clip, c.shards[rank].moe_tp6_buf.ptr, total, cudaMemcpyDefault));
+    const size_t off   = size_t(3u * KIMI_EXPERT_CODES_BYTES) + (kimi::moe_cs::kFullDownSv + 22u * 128u) * 2u;
+    const size_t width = 2u * 128u * sizeof(uint16_t);
+    std::vector<uint16_t> h(size_t(KIMI_EXPERTS) * 256u);
+    CHECK_CUDA(cudaMemcpy2D(h.data(), width, c.clip + off, KIMI_EXPERT_STRIDE_BYTES, width, KIMI_EXPERTS,
+                            cudaMemcpyDeviceToHost));
+    for (uint16_t& x : h) x = static_cast<uint16_t>((x & 0x8000u) | 0x7BFFu);
+    CHECK_CUDA(cudaMemcpy2D(c.clip + off, KIMI_EXPERT_STRIDE_BYTES, h.data(), width, width, KIMI_EXPERTS,
+                            cudaMemcpyHostToDevice));
+}
+
+struct AbCase {
+    const char* what;
+    uint32_t rank;
+    uint32_t M;
+    AbRoute  route;
+    uint32_t layout;  // 0 full, 1 compact (rank 0), 2 clip blobs (c.clip, sign meta verified in the call)
+    uint32_t fb_row;  // gate-5000 row, UINT32_MAX for none
+    bool     ovf;     // latents with the pre-WHT overflow row
+    uint32_t expect;  // fallback the trace must show: 0 none, 1 pre-WHT, 2 post-WHT
+};
+
+// One setting, one case, one route (fused = fused-pack); outputs land in slot `s`.
+static bool ab_launch(AbCtx& c, const MoeAbApi& api, const AbCase& k, uint32_t s, bool fused) {
+    const size_t n = size_t(k.M) * KIMI_ROUTED_HIDDEN;
+    CHECK_CUDA(cudaMemsetAsync(api.down_pre_btab(), 0, api.down_pre_btab_bytes(), c.st));
+    CHECK_CUDA(cudaMemsetAsync(c.out[s], s ? 0xA5 : 0x7F, n * 4u, c.st));
+    CHECK_CUDA(cudaMemsetAsync(c.q14[s], s ? 0x5A : 0x3C, n * 4u, c.st));
+    CHECK_CUDA(cudaMemsetAsync(c.pass_ok[s], 0xFF, 28u * 4u, c.st));
+    CHECK_CUDA(cudaMemsetAsync(c.trace[s], 0xEE, 4u * 4u, c.st));
+    MoeAbCall call{};
+    call.x        = k.ovf ? c.lat_ovf : c.lat;
+    call.ids      = c.ids;
+    call.gates    = c.gates;
+    call.blobs    = (k.layout == 1u) ? c.compact
+                  : (k.layout == 2u) ? c.clip : static_cast<const uint8_t*>(c.shards[k.rank].moe_tp6_buf.ptr);
+    call.compact  = (k.layout == 1u);
+    call.out      = c.out[s];
+    call.M        = k.M;
+    call.ext      = c.ext;
+    call.ext_rows = AB_EXT_ROWS;
+    const uint32_t meta_idx = (k.layout == 1u) ? 6u : k.rank;
+    call.cached_meta = (k.layout == 2u) ? nullptr : static_cast<const void*>(c.meta + meta_idx);
+    call.sign_trace  = c.trace[s];
+    if (fused) {
+        call.q14     = c.q14[s];
+        call.pass_ok = c.pass_ok[s];
+    }
+    const bool ok = api.run(call, c.st);
+    CHECK_CUDA(cudaStreamSynchronize(c.st));
+    return ok;
+}
+
+// Runs `a` and `b` on one case (standalone and fused); returns the differing bytes, -1 on a launch failure or
+// when the trace does not show the fallback the case is built to trigger.
+static int64_t ab_case(AbCtx& c, const MoeAbApi& a, const MoeAbApi& b, const AbCase& k, const char* tag) {
+    std::vector<uint32_t> ids;
+    std::vector<float> g;
+    ab_routes(k.route, k.M, k.rank, k.fb_row, ids, g);
+    CHECK_CUDA(cudaMemcpy(c.ids, ids.data(), ids.size() * 4u, cudaMemcpyHostToDevice));
+    CHECK_CUDA(cudaMemcpy(c.gates, g.data(), g.size() * 4u, cudaMemcpyHostToDevice));
+    const size_t n = size_t(k.M) * KIMI_ROUTED_HIDDEN;
+    int64_t total = 0;
+    bool valid = true;
+    uint64_t d[2][5] = {};
+    for (uint32_t fused = 0u; fused < 2u; fused++) {
+        const bool ok_a = ab_launch(c, a, k, 0u, fused != 0u);
+        const bool ok_b = ab_launch(c, b, k, 1u, fused != 0u);
+        uint64_t* dd = d[fused];
+        dd[0] = ab_diff(c, c.out[0], c.out[1], n * 4u);
+        dd[1] = ab_diff(c, a.down_pre_btab(), b.down_pre_btab(), a.down_pre_btab_bytes());
+        dd[2] = fused ? ab_diff(c, c.q14[0], c.q14[1], n * 4u) : 0u;
+        dd[3] = fused ? ab_diff(c, c.pass_ok[0], c.pass_ok[1], 28u * 4u) : 0u;
+        dd[4] = ab_diff(c, c.trace[0], c.trace[1], 16u);
+        uint32_t tr[4] = {};
+        CHECK_CUDA(cudaMemcpy(tr, c.trace[0], sizeof(tr), cudaMemcpyDeviceToHost));
+        const uint32_t fired = ((tr[0] != 0u && tr[2] == 0u) ? 1u : 0u) | ((tr[1] != 0u && tr[3] == 0u) ? 2u : 0u);
+        valid &= ok_a && ok_b && (k.expect == 0u ? fired == 0u : (fired & (1u << (k.expect - 1u))) != 0u);
+        for (uint64_t x : d[fused]) total += int64_t(x);
+    }
+    printf("  [%s %-22s r%u %-8s M=%4u %s] bytes diff: out=%llu/%llu btab=%llu/%llu q14=%llu flags=%llu "
+           "trace=%llu/%llu%s\n", tag, k.what, k.rank, ab_route_name(k.route), k.M,
+           k.layout == 1u ? "compact" : (k.layout == 2u ? "clip   " : "full   "),
+           (unsigned long long)d[0][0], (unsigned long long)d[1][0], (unsigned long long)d[0][1],
+           (unsigned long long)d[1][1], (unsigned long long)d[1][2], (unsigned long long)d[1][3],
+           (unsigned long long)d[0][4], (unsigned long long)d[1][4],
+           valid ? "" : "  INVALID (launch failed or the expected fallback did not fire)");
+    return valid ? total : -1;
+}
+
+// The byte cases of one comparison; returns the summed differing bytes (-1 if any case was invalid).
+static int64_t ab_bytes_all(AbCtx& c, const MoeAbApi& a, const MoeAbApi& b, const char* tag) {
+    std::vector<AbCase> cases;
+    const uint32_t ms[11] = {1u, 255u, 256u, 257u, 1170u, 4096u, 286u, 903u, 1277u, 1500u, 612u};
+    for (uint32_t M : ms) {
+        for (AbRoute r : {AbRoute::Uniform, AbRoute::Skewed, AbRoute::Zipf}) {
+            cases.push_back({M < 4096u && M != 1170u && M > 257u ? "one-pass shape" : "chunk", 0u, M, r, 0u,
+                             UINT32_MAX, false, 0u});
+        }
+    }
+    cases.push_back({"gate-5000 row", 0u, 903u, AbRoute::Skewed, 0u, 512u + 256u + 7u, false, 2u});
+    cases.push_back({"gate-5000 row", 0u, 4096u, AbRoute::Uniform, 0u, 4000u, false, 2u});
+    cases.push_back({"pre-WHT overflow row", 0u, 257u, AbRoute::Skewed, 0u, UINT32_MAX, true, 1u});
+    cases.push_back({"pre-WHT overflow row", 0u, 4096u, AbRoute::Zipf, 0u, UINT32_MAX, true, 1u});
+    for (uint32_t M : {1u, 257u, 1170u, 4096u}) {
+        cases.push_back({"compact layout", 0u, M, AbRoute::Skewed, 1u, UINT32_MAX, false, 0u});
+    }
+    cases.push_back({"compact gate-5000 row", 0u, 4096u, AbRoute::Skewed, 1u, 4000u, false, 2u});
+    for (uint32_t r = 1u; r < 6u; r++) {
+        cases.push_back({"TP shard", r, 1170u, AbRoute::Rank, 0u, UINT32_MAX, false, 0u});
+        cases.push_back({"TP shard", r, 4096u, AbRoute::Rank, 0u, UINT32_MAX, false, 0u});
+        cases.push_back({"TP shard", r, 4096u, AbRoute::Uniform, 0u, UINT32_MAX, false, 0u});
+    }
+    int64_t total = 0;
+    bool valid = true;
+    for (const AbCase& k : cases) {
+        const int64_t d = ab_case(c, a, b, k, tag);
+        valid &= (d >= 0);
+        total += (d > 0) ? d : 0;
+    }
+    // Late post-WHT clip (blocks 22-23 of every expert) on every TP shard's own blobs.
+    for (uint32_t r = 0u; r < 6u; r++) {
+        ab_make_clip(c, r);
+        for (uint32_t M : {512u, 4096u}) {
+            const AbCase k{"down_sv 22-23 clip", r, M, r == 0u ? AbRoute::Skewed : AbRoute::Rank, 2u, UINT32_MAX,
+                           false, 2u};
+            const int64_t d = ab_case(c, a, b, k, tag);
+            valid &= (d >= 0);
+            total += (d > 0) ? d : 0;
+        }
+    }
+    return valid ? total : -1;
+}
+
+static float ab_median(std::vector<float> v) {
+    std::sort(v.begin(), v.end());
+    return v[v.size() / 2u];
+}
+
+// Paired timing of `a` (reference) and `b` at M = 4096 on rank 0; `stage` 0 = FC1, 1 = Down: the stage the switch
+// changes. Returns true when b is faster than a in all 9 pairs of that stage.
+static bool ab_time(AbCtx& c, const MoeAbApi& a, const MoeAbApi& b, AbRoute route, uint32_t stage, const char* tag) {
+    const uint32_t M = AB_MAX_M;
+    std::vector<uint32_t> ids;
+    std::vector<float> g;
+    ab_routes(route, M, 0u, UINT32_MAX, ids, g);
+    CHECK_CUDA(cudaMemcpy(c.ids, ids.data(), ids.size() * 4u, cudaMemcpyHostToDevice));
+    CHECK_CUDA(cudaMemcpy(c.gates, g.data(), g.size() * 4u, cudaMemcpyHostToDevice));
+    cudaEvent_t e0, ef, e1;
+    CHECK_CUDA(cudaEventCreate(&e0));
+    CHECK_CUDA(cudaEventCreate(&ef));
+    CHECK_CUDA(cudaEventCreate(&e1));
+    std::vector<float> t[2][3];  // [setting][fc1, down, whole]
+    const MoeAbApi* arms[2] = {&a, &b};
+    for (uint32_t rep = 0u; rep < 12u; rep++) {
+        for (uint32_t i = 0u; i < 2u; i++) {
+            const uint32_t s = (rep & 1u) ? 1u - i : i;  // alternate which setting runs first
+            MoeAbCall call{};
+            call.x = c.lat; call.ids = c.ids; call.gates = c.gates;
+            call.blobs = static_cast<const uint8_t*>(c.shards[0].moe_tp6_buf.ptr);
+            call.out = c.out[s]; call.M = M; call.ext = c.ext; call.ext_rows = AB_EXT_ROWS;
+            call.cached_meta = c.meta; call.ev_fc1 = ef;
+            CHECK_CUDA(cudaEventRecord(e0, c.st));
+            const bool ok = arms[s]->run(call, c.st);
+            CHECK_CUDA(cudaEventRecord(e1, c.st));
+            CHECK_CUDA(cudaEventSynchronize(e1));
+            if (!ok) { fprintf(stderr, "  [FAIL] %s launch failed\n", arms[s]->name); return false; }
+            float f = 0.0f, d = 0.0f;
+            CHECK_CUDA(cudaEventElapsedTime(&f, e0, ef));
+            CHECK_CUDA(cudaEventElapsedTime(&d, ef, e1));
+            if (rep >= 3u) { t[s][0].push_back(f); t[s][1].push_back(d); t[s][2].push_back(f + d); }
+        }
+    }
+    CHECK_CUDA(cudaEventDestroy(e0));
+    CHECK_CUDA(cudaEventDestroy(ef));
+    CHECK_CUDA(cudaEventDestroy(e1));
+    static const char* kStage[3] = {"FC1 stage ", "Down stage", "whole call"};
+    bool go = false;
+    for (uint32_t q = 0u; q < 3u; q++) {
+        std::vector<float> dl;
+        uint32_t faster = 0u;
+        for (size_t i = 0; i < t[0][q].size(); i++) {
+            dl.push_back(t[1][q][i] - t[0][q][i]);
+            faster += (dl.back() < 0.0f) ? 1u : 0u;
+        }
+        const float ma = ab_median(t[0][q]), mb = ab_median(t[1][q]), md = ab_median(dl);
+        const auto mm = std::minmax_element(dl.begin(), dl.end());
+        printf("  [%s Time %-7s M=4096] %s %s=%.3f %s=%.3f ms | paired delta median %+.4f ms (%+.4f..%+.4f), "
+               "faster in %u/%zu | x92 layers: %+.1f ms per 4K chunk\n", tag, ab_route_name(route), kStage[q],
+               a.name, ma, b.name, mb, md, *mm.first, *mm.second, faster, dl.size(), md * float(KIMI_NUM_MOE_LAYERS));
+        if (q == stage) go = (faster == dl.size());
+    }
+    return go;
+}
+
+// Loads ranks 1-5 of layer 1, builds the compact rank-0 layer, the sign metas and the shared buffers.
+static bool ab_setup(AbCtx& c, const std::string& model_dir, const kimi::LoadedLayer& l1, cudaStream_t stream) {
+    namespace cs = kimi::moe_cs;
+    c.st = stream;
+    c.v[0] = moe_ab_off::moe_ab_api();
+    c.v[1] = moe_ab_reuse::moe_ab_api();
+    c.v[2] = moe_ab_rowt::moe_ab_api();
+    c.v[3] = moe_ab_both::moe_ab_api();
+    for (const MoeAbApi& v : c.v) {
+        if (!v.alloc()) return false;
+    }
+    c.shards.resize(6);
+    c.shards[0] = l1;
+    for (uint32_t r = 1u; r < 6u; r++) {
+        kimi::Exlr8Loader ld(model_dir, r, 6u);
+        if (!ld.load_layer(1u, c.shards[r], /*load_moe=*/true) || !c.shards[r].moe_tp6_buf.ptr) {
+            fprintf(stderr, "  ERROR: failed to load TP rank %u of layer 1\n", r);
+            return false;
+        }
+    }
+    const size_t n_max = size_t(AB_MAX_M) * KIMI_ROUTED_HIDDEN;
+    CHECK_CUDA(cudaMalloc(&c.meta, 7u * sizeof(kimi_v7::MoeV7SignMeta)));
+    CHECK_CUDA(cudaMalloc(&c.clip, size_t(KIMI_EXPERTS) * KIMI_EXPERT_STRIDE_BYTES));
+    CHECK_CUDA(cudaMalloc(&c.compact, cs::kCompactLayerBytes));
+    CHECK_CUDA(cudaMalloc(&c.lat, n_max * 2u));
+    CHECK_CUDA(cudaMalloc(&c.lat_ovf, n_max * 2u));
+    CHECK_CUDA(cudaMalloc(&c.ids, size_t(AB_MAX_M) * KIMI_TOP_K * 4u));
+    CHECK_CUDA(cudaMalloc(&c.gates, size_t(AB_MAX_M) * KIMI_TOP_K * 4u));
+    CHECK_CUDA(cudaMalloc(&c.ext, size_t(AB_EXT_ROWS) * KIMI_ROUTED_HIDDEN * 4u));
+    CHECK_CUDA(cudaMalloc(&c.cnt, sizeof(unsigned long long)));
+    for (uint32_t s = 0u; s < 2u; s++) {
+        CHECK_CUDA(cudaMalloc(&c.out[s], n_max * 4u));
+        CHECK_CUDA(cudaMalloc(&c.q14[s], n_max * 4u));
+        CHECK_CUDA(cudaMalloc(&c.pass_ok[s], 28u * 4u));
+        CHECK_CUDA(cudaMalloc(&c.trace[s], 4u * 4u));
+    }
+    for (uint32_t r = 0u; r < 6u; r++) {
+        if (!kimi_v7::launch_moe_v7_verify_signs(static_cast<const uint8_t*>(c.shards[r].moe_tp6_buf.ptr),
+                                                 c.meta + r, true, true, stream)) return false;
+    }
+    {
+        std::vector<uint8_t> full(cs::kFullLayerBytes), comp(cs::kCompactLayerBytes);
+        CHECK_CUDA(cudaMemcpy(full.data(), l1.moe_tp6_buf.ptr, full.size(), cudaMemcpyDefault));
+        std::string err;
+        const uint32_t threads = std::max(1u, std::thread::hardware_concurrency());
+        if (!cs::compact_layer(full.data(), comp.data(), &err, nullptr, threads)) {
+            fprintf(stderr, "  ERROR: rank 0 layer 1 is not compact-eligible: %s\n", err.c_str());
+            return false;
+        }
+        CHECK_CUDA(cudaMemcpy(c.compact, comp.data(), comp.size(), cudaMemcpyHostToDevice));
+    }
+    if (!kimi_v7::launch_moe_v7_verify_signs(c.compact, c.meta + 6, true, true, stream, kimi::MoeLayout::Compact)) {
+        return false;
+    }
+    std::vector<__nv_bfloat16> h_lat(n_max);
+    fill_rand_bf16(h_lat, 11001u, 0.25f);
+    CHECK_CUDA(cudaMemcpy(c.lat, h_lat.data(), n_max * 2u, cudaMemcpyHostToDevice));
+    kimi_v7::MoeV7SignMeta h_meta{};
+    CHECK_CUDA(cudaMemcpy(&h_meta, c.meta, sizeof(h_meta), cudaMemcpyDeviceToHost));
+    for (uint32_t col = 0u; col < 128u; col++) {
+        const bool neg = ((h_meta.sign_in_mask[col >> 5u] >> (col & 31u)) & 1u) != 0u;
+        h_lat[size_t(AB_OVF_ROW) * KIMI_ROUTED_HIDDEN + col] = __float2bfloat16_rn(neg ? -8192.0f : 8192.0f);
+    }
+    CHECK_CUDA(cudaMemcpy(c.lat_ovf, h_lat.data(), n_max * 2u, cudaMemcpyHostToDevice));
+    CHECK_CUDA(cudaStreamSynchronize(stream));
+    return h_meta.sign_in_ok == 1u && h_meta.sign_out_ok == 1u;
+}
+
+static void ab_teardown(AbCtx& c) {
+    for (const MoeAbApi& v : c.v) {
+        if (v.free) v.free();
+    }
+    for (uint32_t r = 1u; r < c.shards.size(); r++) {
+        c.shards[r].dense_buf.free();
+        c.shards[r].moe_tp6_buf.free();
+        c.shards[r].shared_k2_buf.free();
+    }
+    cudaFree(c.meta); cudaFree(c.clip); cudaFree(c.compact); cudaFree(c.lat); cudaFree(c.lat_ovf);
+    cudaFree(c.ids); cudaFree(c.gates); cudaFree(c.ext); cudaFree(c.cnt);
+    for (uint32_t s = 0u; s < 2u; s++) {
+        cudaFree(c.out[s]); cudaFree(c.q14[s]); cudaFree(c.pass_ok[s]); cudaFree(c.trace[s]);
+    }
+}
+
+// One switch (or both): byte equality against moe_ab_off, then paired timing on the three routes.
+static bool test_moe_switch_ab(AbCtx& c, uint32_t id, uint32_t arm, uint32_t stage, const char* what) {
+    printf("\n===========================================================================\n");
+    printf("[%u] %s: %s vs %s (real layer 1, six TP shards)\n", id, what, c.v[arm].name, c.v[0].name);
+    printf("===========================================================================\n");
+    char tag[8];
+    snprintf(tag, sizeof(tag), "%u", id);
+    const int64_t bytes = ab_bytes_all(c, c.v[0], c.v[arm], tag);
+    bool faster = true;
+    for (AbRoute r : {AbRoute::Uniform, AbRoute::Skewed, AbRoute::Zipf}) {
+        faster &= ab_time(c, c.v[0], c.v[arm], r, stage, tag);
+    }
+    const bool exact = (bytes == 0);
+    static const char* kStage[3] = {"FC1 stage", "Down stage", "whole call"};
+    printf("  [%u] bytes: %s (%lld differing) | %s faster in every pair on all routes: %s -> %s\n", id,
+           exact ? "IDENTICAL" : (bytes < 0 ? "INVALID" : "DIFFERENT"), (long long)(bytes < 0 ? 0 : bytes),
+           kStage[stage], faster ? "yes" : "no", (exact && faster) ? "GO" : (exact ? "EXACT, NOT FASTER" : "FAIL"));
+    return exact;
+}
+
+// `which`: "11", "12", "13" or "ab" (all three).
+static bool run_moe_switch_tests(const std::string& which, const std::string& model_dir, const kimi::LoadedLayer& l1,
+                                 cudaStream_t stream) {
+    AbCtx c{};
+    bool ok = ab_setup(c, model_dir, l1, stream);
+    if (!ok) fprintf(stderr, "  [FAIL] tests 11-13 setup failed\n");
+    const bool all = (which == "ab");
+    bool ok11 = true, ok12 = true, ok13 = true;
+    if (ok && (all || which == "11")) ok11 = test_moe_switch_ab(c, 11u, 1u, 0u, "KIMI_PREFILL_TILE_REUSE=1");
+    if (ok && (all || which == "12")) ok12 = test_moe_switch_ab(c, 12u, 2u, 1u, "KIMI_PREFILL_DOWN_TRANSPOSED=1");
+    if (ok && (all || which == "13")) ok13 = test_moe_switch_ab(c, 13u, 3u, 2u, "both switches (stacked)");
+    ab_teardown(c);
+    printf("\nSUMMARY: [11] tile_reuse=%s  [12] down_transposed=%s  [13] stacked=%s (byte equality; speed above)\n",
+           ok && ok11 ? "PASS" : "FAIL", ok && ok12 ? "PASS" : "FAIL", ok && ok13 ? "PASS" : "FAIL");
+    return ok && ok11 && ok12 && ok13;
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -4207,6 +4650,14 @@ int main(int argc, char** argv) {
 
     cudaStream_t stream = nullptr;
     CHECK_CUDA(cudaStreamCreate(&stream));
+
+    // `test_prefill_v7 <model_dir> 11|12|13|ab` runs only the build-time switch tests.
+    if (argc > 2 && (std::string(argv[2]) == "11" || std::string(argv[2]) == "12" || std::string(argv[2]) == "13" ||
+                     std::string(argv[2]) == "ab")) {
+        const bool ok_ab = run_moe_switch_tests(argv[2], model_dir, l1, stream);
+        CHECK_CUDA(cudaStreamDestroy(stream));
+        return ok_ab ? 0 : 1;
+    }
 
     // `test_prefill_v7 <model_dir> 10` runs only test 10.
     if (argc > 2 && std::string(argv[2]) == "10") {

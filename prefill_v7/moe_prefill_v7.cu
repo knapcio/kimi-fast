@@ -5,6 +5,19 @@
 #include "../include/kimi_moe_layout.cuh"
 #include <cstddef>
 
+// Build-time prefill switches (Makefile EXTRA_CXXFLAGS). Both change only how the same values are moved, so the
+// outputs are byte-identical with either setting; at 0 the kernels compile exactly as without them.
+//   KIMI_PREFILL_TILE_REUSE=1      pre-WHT BM=80 FC1: each Gate / Up half scales the landed x_wht tile by its alpha
+//                                  once per kb into SMEM; both output-block passes read the scaled tile.
+//   KIMI_PREFILL_DOWN_TRANSPOSED=1 post-WHT BM=80 Down: Q14.17 updates are transposed in SMEM so each red.add
+//                                  instruction covers one 128 B token-row segment instead of four rows.
+#ifndef KIMI_PREFILL_TILE_REUSE
+#define KIMI_PREFILL_TILE_REUSE 0
+#endif
+#ifndef KIMI_PREFILL_DOWN_TRANSPOSED
+#define KIMI_PREFILL_DOWN_TRANSPOSED 0
+#endif
+
 
 namespace kimi_v7 {
 
@@ -278,7 +291,9 @@ __device__ __forceinline__ void pf_mma_k1p5_gt10_dispatch(
     }
 }
 
-template <uint32_t NT, uint32_t CAP>
+// SCALE = false: the tile already holds x_wht * alpha (KIMI_PREFILL_TILE_REUSE), so the fragments go to the MMA as
+// loaded. ldmatrix only moves 16-bit values, so a fragment of the scaled tile has the bits of the scaled fragment.
+template <uint32_t NT, uint32_t CAP, bool SCALE = true>
 __device__ __forceinline__ void pf_mma_k1p5_prewht_sub(
     const uint32_t* wtiles, const uint4* sm_b_u4, uint32_t alpha_h2, uint32_t j, uint32_t lane,
     const kimi::WordMap& wm, float acc[CAP][4])
@@ -286,6 +301,7 @@ __device__ __forceinline__ void pf_mma_k1p5_prewht_sub(
     const uint32_t ld_r = lane & 7u;
     const uint32_t ld_m = (lane >> 3u) & 1u;
     const uint32_t ld_t = lane >> 4u;
+    if constexpr (!SCALE) (void)alpha_h2;
     uint32_t fa_cur[4];
     pf_decode_tile_k1p5(wtiles + j * 12u, wm, fa_cur);
 #pragma unroll
@@ -299,19 +315,25 @@ __device__ __forceinline__ void pf_mma_k1p5_prewht_sub(
         for (uint32_t ti = 0u; ti + 1u < NT; ti += 2u) {
             uint32_t fb0[2], fb1[2];
             ldmatrix_x4_b16(fb0[0], fb0[1], fb1[0], fb1[1], b_u4 + (ti << 7u));
-            fb0[0] = mul_f16x2(fb0[0], alpha_h2);
-            fb0[1] = mul_f16x2(fb0[1], alpha_h2);
+            if constexpr (SCALE) {
+                fb0[0] = mul_f16x2(fb0[0], alpha_h2);
+                fb0[1] = mul_f16x2(fb0[1], alpha_h2);
+            }
             kimi::mma_m16n8k16_f16(acc[ti], fa_cur, fb0);
-            fb1[0] = mul_f16x2(fb1[0], alpha_h2);
-            fb1[1] = mul_f16x2(fb1[1], alpha_h2);
+            if constexpr (SCALE) {
+                fb1[0] = mul_f16x2(fb1[0], alpha_h2);
+                fb1[1] = mul_f16x2(fb1[1], alpha_h2);
+            }
             kimi::mma_m16n8k16_f16(acc[ti + 1u], fa_cur, fb1);
         }
         if constexpr ((NT & 1u) != 0u) {
             constexpr uint32_t ti_last = NT - 1u;
             uint32_t fb[2];
             ldmatrix_x2_b16(fb[0], fb[1], b_u2 + (ti_last << 7u));
-            fb[0] = mul_f16x2(fb[0], alpha_h2);
-            fb[1] = mul_f16x2(fb[1], alpha_h2);
+            if constexpr (SCALE) {
+                fb[0] = mul_f16x2(fb[0], alpha_h2);
+                fb[1] = mul_f16x2(fb[1], alpha_h2);
+            }
             kimi::mma_m16n8k16_f16(acc[ti_last], fa_cur, fb);
         }
         if (u + 1u < 8u) {
@@ -321,22 +343,22 @@ __device__ __forceinline__ void pf_mma_k1p5_prewht_sub(
     }
 }
 
-template <uint32_t CAP>
+template <uint32_t CAP, bool SCALE = true>
 __device__ __forceinline__ void pf_mma_k1p5_prewht_dispatch(
     uint32_t ati, const uint32_t* wtiles, const uint4* sm_b_u4, uint32_t alpha_h2, uint32_t j, uint32_t lane,
     const kimi::WordMap& wm, float acc[CAP][4])
 {
     switch (ati) {
-        case 1u: pf_mma_k1p5_prewht_sub<1u, CAP>(wtiles, sm_b_u4, alpha_h2, j, lane, wm, acc); break;
-        case 2u: pf_mma_k1p5_prewht_sub<2u, CAP>(wtiles, sm_b_u4, alpha_h2, j, lane, wm, acc); break;
-        case 3u: pf_mma_k1p5_prewht_sub<3u, CAP>(wtiles, sm_b_u4, alpha_h2, j, lane, wm, acc); break;
-        case 4u: pf_mma_k1p5_prewht_sub<4u, CAP>(wtiles, sm_b_u4, alpha_h2, j, lane, wm, acc); break;
-        case 5u: pf_mma_k1p5_prewht_sub<5u, CAP>(wtiles, sm_b_u4, alpha_h2, j, lane, wm, acc); break;
-        case 6u: pf_mma_k1p5_prewht_sub<6u, CAP>(wtiles, sm_b_u4, alpha_h2, j, lane, wm, acc); break;
-        case 7u: pf_mma_k1p5_prewht_sub<7u, CAP>(wtiles, sm_b_u4, alpha_h2, j, lane, wm, acc); break;
-        case 8u: pf_mma_k1p5_prewht_sub<8u, CAP>(wtiles, sm_b_u4, alpha_h2, j, lane, wm, acc); break;
-        case 9u: pf_mma_k1p5_prewht_sub<9u, CAP>(wtiles, sm_b_u4, alpha_h2, j, lane, wm, acc); break;
-        default: pf_mma_k1p5_prewht_sub<10u, CAP>(wtiles, sm_b_u4, alpha_h2, j, lane, wm, acc); break;
+        case 1u: pf_mma_k1p5_prewht_sub<1u, CAP, SCALE>(wtiles, sm_b_u4, alpha_h2, j, lane, wm, acc); break;
+        case 2u: pf_mma_k1p5_prewht_sub<2u, CAP, SCALE>(wtiles, sm_b_u4, alpha_h2, j, lane, wm, acc); break;
+        case 3u: pf_mma_k1p5_prewht_sub<3u, CAP, SCALE>(wtiles, sm_b_u4, alpha_h2, j, lane, wm, acc); break;
+        case 4u: pf_mma_k1p5_prewht_sub<4u, CAP, SCALE>(wtiles, sm_b_u4, alpha_h2, j, lane, wm, acc); break;
+        case 5u: pf_mma_k1p5_prewht_sub<5u, CAP, SCALE>(wtiles, sm_b_u4, alpha_h2, j, lane, wm, acc); break;
+        case 6u: pf_mma_k1p5_prewht_sub<6u, CAP, SCALE>(wtiles, sm_b_u4, alpha_h2, j, lane, wm, acc); break;
+        case 7u: pf_mma_k1p5_prewht_sub<7u, CAP, SCALE>(wtiles, sm_b_u4, alpha_h2, j, lane, wm, acc); break;
+        case 8u: pf_mma_k1p5_prewht_sub<8u, CAP, SCALE>(wtiles, sm_b_u4, alpha_h2, j, lane, wm, acc); break;
+        case 9u: pf_mma_k1p5_prewht_sub<9u, CAP, SCALE>(wtiles, sm_b_u4, alpha_h2, j, lane, wm, acc); break;
+        default: pf_mma_k1p5_prewht_sub<10u, CAP, SCALE>(wtiles, sm_b_u4, alpha_h2, j, lane, wm, acc); break;
     }
 }
 
@@ -1068,6 +1090,9 @@ struct alignas(16) MoeFc1PreWhtBm80Smem {
         struct {
             uint4    b[2][80u * 16u];    // 40,960 B (double-buffered XOR-swizzled FP16, shared by Gate & Up!)
             uint32_t w[2][2][768];       // 12,288 B -> Total k = 53,248 B
+#if KIMI_PREFILL_TILE_REUSE
+            uint4    s[2][80u * 16u];    // 40,960 B b[cur] * alpha, Gate in s[cur] and Up in s[cur ^ 1], same layout
+#endif
         } k;
         struct {
             float    og[5u * 8u * 132u]; // 21,120 B (bank-conflict-free stride 132!)
@@ -1078,7 +1103,11 @@ struct alignas(16) MoeFc1PreWhtBm80Smem {
     uint32_t toks[80u];                  //    320 B
     uint32_t work;                       //      4 B -> Total = 53,584 B <= 101,376 B
 };
+#if KIMI_PREFILL_TILE_REUSE
+static_assert(sizeof(MoeFc1PreWhtBm80Smem) == 94544u,  "MoeFc1PreWhtBm80Smem must be 94,544 B (with the scaled tiles)");
+#else
 static_assert(sizeof(MoeFc1PreWhtBm80Smem) == 53584u,  "MoeFc1PreWhtBm80Smem must be 53,584 B");
+#endif
 static_assert(sizeof(MoeFc1PreWhtBm80Smem) <= 101376u, "MoeFc1PreWhtBm80Smem must fit <= 101,376 B SM121a opt-in SMEM");
 
 // Stage 2B: Wave-3 512-Thread 4xC BM=40 Shared-X Fused FC1 (0 B spills, 128 regs)
@@ -1569,15 +1598,53 @@ void moe_v7_fc1_2xc_prewht_bm80_kernel(
                 const uint16_t a_bits   = pf_load_su_b0<COMPACT>(sc_p, su_p, is_up, kb);
                 const uint32_t alpha_h2 = (uint32_t(a_bits) << 16u) | uint32_t(a_bits);
 
+#if KIMI_PREFILL_TILE_REUSE
+                // Full layout: this half's rows [0, ati * 8) of b[cur] times alpha into s[is_up ^ cur], once per kb,
+                // element by element with the mul.rn.f16x2 of the per-fragment path. Gate and Up swap the two
+                // buffers every kb, so the tile address changes with kb like b[cur] (an invariant address lets the
+                // compiler keep every ldmatrix address live across the loop, which spills). s[is_up ^ cur] was last
+                // read by the other half in kb - 1, before the CTA barrier that ended it. The compact layout keeps
+                // the per-fragment scaling: its instantiation spills with the scaled tile.
+                if constexpr (!COMPACT) {
+                    const uint2* src = reinterpret_cast<const uint2*>(sm.k.b[cur]);
+                    uint2* dst = reinterpret_cast<uint2*>(sm.k.s[is_up ^ cur]);
+#pragma unroll 1
+                    for (uint32_t i = l_in; i < 2u * pad_u4; i += 256u) {
+                        uint2 v = src[i];
+                        v.x = mul_f16x2(v.x, alpha_h2);
+                        v.y = mul_f16x2(v.y, alpha_h2);
+                        dst[i] = v;
+                    }
+                    half_cta_sync(is_up);
+                }
+#endif
                 if (l_in < 192u) rw = ld_wc(wc1 + uint64_t(kb) * 3072u + uint64_t(l_in) * 16u);
+#if KIMI_PREFILL_TILE_REUSE
+                if constexpr (!COMPACT) {
+                    pf_mma_k1p5_prewht_dispatch<10u, false>(ati, sm.k.w[0][is_up], sm.k.s[is_up ^ cur], alpha_h2, j,
+                                                            lane, wm, acc0);
+                } else {
+                    pf_mma_k1p5_prewht_dispatch<10u>(ati, sm.k.w[0][is_up], sm.k.b[cur], alpha_h2, j, lane, wm, acc0);
+                }
+#else
                 pf_mma_k1p5_prewht_dispatch<10u>(ati, sm.k.w[0][is_up], sm.k.b[cur], alpha_h2, j, lane, wm, acc0);
+#endif
                 if (l_in < 192u) reinterpret_cast<uint4*>(sm.k.w[1][is_up])[l_in] = rw;
                 half_cta_sync(is_up);
 
                 if (kb + 1u < 28u && l_in < 192u) {
                     rw = ld_wc(wc0 + uint64_t(kb + 1u) * 3072u + uint64_t(l_in) * 16u);
                 }
+#if KIMI_PREFILL_TILE_REUSE
+                if constexpr (!COMPACT) {
+                    pf_mma_k1p5_prewht_dispatch<10u, false>(ati, sm.k.w[1][is_up], sm.k.s[is_up ^ cur], alpha_h2, j,
+                                                            lane, wm, acc1);
+                } else {
+                    pf_mma_k1p5_prewht_dispatch<10u>(ati, sm.k.w[1][is_up], sm.k.b[cur], alpha_h2, j, lane, wm, acc1);
+                }
+#else
                 pf_mma_k1p5_prewht_dispatch<10u>(ati, sm.k.w[1][is_up], sm.k.b[cur], alpha_h2, j, lane, wm, acc1);
+#endif
                 if (kb + 1u < 28u) {
                     if (l_in < 192u) reinterpret_cast<uint4*>(sm.k.w[0][is_up])[l_in] = rw;
                     kimi::cp_async_wait<0>();
@@ -1627,8 +1694,16 @@ struct alignas(16) MoeDownPostWht512Smem {
     float    gates[80u];        //    320 B
     uint32_t toks[80u];         //    320 B
     uint32_t work;              //      4 B -> Total = 94,864 B <= 101,376 B (sm.u.out 16,896 B deleted!)
+#if KIMI_PREFILL_DOWN_TRANSPOSED
+    int32_t  rowt[2][4][136];   //  4,352 B per half: 4 token rows x 128 columns of Q14.17 (stride 136: no bank
+                                //          conflicts on the column-pair writes) -> Total = 99,216 B
+#endif
 };
+#if KIMI_PREFILL_DOWN_TRANSPOSED
+static_assert(sizeof(MoeDownPostWht512Smem) == 99216u,  "MoeDownPostWht512Smem must be 99,216 B (with the row stage)");
+#else
 static_assert(sizeof(MoeDownPostWht512Smem) == 94864u,  "MoeDownPostWht512Smem must be 94,864 B");
+#endif
 static_assert(sizeof(MoeDownPostWht512Smem) <= 101376u, "MoeDownPostWht512Smem must fit <= 101,376 B SM121a opt-in SMEM");
 
 // ati <= 10 sweep of moe_v7_down_bm128_fused_smem_btab_kernel: all 4 kb of down_pre_btab stay SMEM-resident for
@@ -2127,8 +2202,6 @@ void moe_v7_down_bm80_2ob_512_kernel(
             }
 
             const float d_sv0_mul1 = __half2float(pf_load_down_sv_b0<COMPACT>(blob, dsv_p, ob)) * kimi::MUL1_SCALE;
-            const uint32_t gcol0   = (ob << 7u) + col0;
-            const uint32_t gcol1   = (ob << 7u) + col1;
 
             auto check_q14 = [&](float v) -> int32_t {
                 if (!isfinite(v) || fabsf(v) > Q14_17_MAX_PER_EXPERT) {
@@ -2137,6 +2210,41 @@ void moe_v7_down_bm80_2ob_512_kernel(
                 }
                 return f32_to_q14_17(v);
             };
+#if KIMI_PREFILL_DOWN_TRANSPOSED
+            // Rows (ti << 3) + 2 q + par of sub-tile ti (q = lane & 3): par 0 holds a[0] / a[2] at col0 / col1,
+            // par 1 holds a[1] / a[3]. Per parity, the 8 warps of the half write their Q14.17 values of 4 rows x
+            // 16 columns into the stage, then warp j adds stage row j / 2, columns (j & 1) * 64 .. + 63, as two
+            // 32-lane red.add rows. Same values, same clip predicate, same number of updates; integer adds make
+            // the order irrelevant.
+            int32_t (*const stage)[136] = sm.rowt[half];
+            const uint32_t q    = lane & 3u;
+            const uint32_t srow = j >> 1u;
+            const uint32_t scol = (j & 1u) << 6u;
+            auto scatter_sub = [&](uint32_t ti, const float a[4]) {
+#pragma unroll
+                for (uint32_t par = 0u; par < 2u; par++) {
+                    const uint32_t r = (ti << 3u) + r2 + par;
+                    int32_t v0 = 0, v1 = 0;
+                    if (r < nr) {
+                        const float s = sm.gates[r] * d_sv0_mul1;
+                        v0 = check_q14(a[par] * s);
+                        v1 = check_q14(a[2u + par] * s);
+                    }
+                    stage[q][col0] = v0;
+                    stage[q][col1] = v1;
+                    half_cta_sync(half);
+                    const uint32_t rr = (ti << 3u) + (srow << 1u) + par;
+                    if (rr < nr) {
+                        int32_t* row = out_i32 + uint64_t(sm.toks[rr]) * KIMI_ROUTED_HIDDEN + (ob << 7u) + scol;
+                        red_add_s32(row + lane, stage[srow][scol + lane]);
+                        red_add_s32(row + 32u + lane, stage[srow][scol + 32u + lane]);
+                    }
+                    half_cta_sync(half);
+                }
+            };
+#else
+            const uint32_t gcol0   = (ob << 7u) + col0;
+            const uint32_t gcol1   = (ob << 7u) + col1;
             auto scatter_sub = [&](uint32_t ti, const float a[4]) {
                 const uint32_t r_even = (ti << 3u) + r2;
                 const uint32_t r_odd  = r_even + 1u;
@@ -2153,6 +2261,7 @@ void moe_v7_down_bm80_2ob_512_kernel(
                     red_add_s32(row1 + gcol1, check_q14(a[3] * s1));
                 }
             };
+#endif
 
 #pragma unroll
             for (uint32_t ti = 0u; ti < 8u; ti++) {
