@@ -649,9 +649,11 @@ struct Ticket {
 
     void next_epoch() { epoch = (epoch == 0xFFFFFFFFu) ? 1u : epoch + 1u; }
 
+    bool continues(uint32_t s, uint64_t gen) const { return valid && sid == s && work_gen == gen; }
+
     // Start of a C=1 decode step, before the step touches anything.
     void begin_step(uint32_t s, uint64_t gen) {
-        if (!(valid && sid == s && work_gen == gen)) {
+        if (!continues(s, gen)) {
             next_epoch();
             sid = s;
         }
@@ -671,6 +673,11 @@ struct Ticket {
         }
         return epoch;
     }
+
+#if KIMI_MLA_LOCAL_MIRROR
+    // A peer may already be filling while this rank is still preparing its pass.
+    void arm_stop() { launched = true; }
+#endif
 
     void pass_launched() {
         pass_ran = open;

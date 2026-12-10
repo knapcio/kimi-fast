@@ -21,6 +21,8 @@ LDFLAGS   := -L$(CUDA_LIB) -lcuda -libverbs -lpthread -lgomp
 #   Add -DKIMI_LONGCTX_CTRL_SLIM_CHECK=1 on every rank to replay the original DSA and KV gathers and report
 #        [longctx-check] cumulative mismatches after the first pass, every 64 passes and on sequence release
 #        when all ranks can reserve the reference rows within the RAM ceiling.
+#   make EXTRA_CXXFLAGS=-DKIMI_MLA_LOCAL_MIRROR=1   (default 0; C=1 sharded MLA, 432 MiB/rank for 8K–16K)
+#        Add -DKIMI_MLA_LOCAL_MIRROR_CHECK=1 to check descriptors, selections and accepted rows against canonical owners.
 #   make EXTRA_CXXFLAGS=-DKIMI_REMOTE_KV_CACHE=0    (C=1 sharded pass without the remote-KV cache. Default 1: each rank
 #        keeps the KV rows gathered by earlier steps in a 6,144-row pool per MLA layer (+174 MB) and gathers only the
 #        missing rows; bit-identical outputs, other collective payloads, so StartupDigest config_flags bit 1;
@@ -207,7 +209,7 @@ SUB_EXTRA = EXTRA_CXXFLAGS="$(EXTRA_CXXFLAGS)"
 
 src/engine_api.o src/engine_batch.o src/engine_decode.o src/engine_prefill.o: spec_boost_v7/copy_index.hpp spec_boost_v7/seq_irls.hpp \
 	spec_boost_v7/c1_draft_prime.hpp spec_boost_v7/session_history.hpp spec_boost_v7/seq_sam.hpp src/engine_state.h \
-	src/startup_digest.h src/remote_kv_cache.h src/uu_bitmap.h src/longctx_ctrl.h
+	src/startup_digest.h src/remote_kv_cache.h src/uu_bitmap.h src/longctx_ctrl.h src/mla_local_mirror.h
 $(CU_SRCS:.cu=.o): include/kimi_dspark_shortlist.h
 src/kimi_comm_v5_ext.o: src/dspark_shortlist.cuh
 src/engine_api.o: spec_boost_v7/spec_horizon.hpp dspark_tree/dspark_passes.h
@@ -306,7 +308,7 @@ build/test_decode_moe_wht: bench/test_decode_moe_wht.cu src/kernels_moe_trellis.
 build/test_edv_moe: bench/test_edv_moe.cu src/kernels_moe_trellis.o src/moe_decode_wht.o $(PREFILL_V7_LIB) | build
 	$(NVCC) $(NVCCFLAGS) bench/test_edv_moe.cu src/kernels_moe_trellis.o src/moe_decode_wht.o $(PREFILL_V7_LIB) $(LDFLAGS) -o $@
 
-build/test_v8_batch: bench/test_v8_batch.cu bench/longctx_collectives_test.cuh $(LIB_OBJS) $(ALL_LIBS) | build
+build/test_v8_batch: bench/test_v8_batch.cu bench/longctx_collectives_test.cuh bench/test_mla_local_mirror.cuh $(LIB_OBJS) $(ALL_LIBS) | build
 	$(NVCC) $(NVCCFLAGS) bench/test_v8_batch.cu $(LIB_OBJS) $(ALL_LIBS) $(LDFLAGS) -o $@
 
 # Opt-in --turbo W4A8: quantizer/expansion/GEMV/GEMM exactness, accuracy vs BF16 and cold-L2 speed vs MXFP8.
@@ -535,7 +537,7 @@ build/host/test_wide_copy: spec_boost_v7/test_wide_copy.cpp spec_boost_v7/copy_i
 	$(CXX) $(HOST_TEST_CXXFLAGS) spec_boost_v7/test_wide_copy.cpp $(SAM_HOST_SRCS) -o $@
 
 # C=1 remote-KV cache: the device plan's steps run on the host for every thread, against a scheduler / gather model.
-build/host/test_remote_kv_cache: bench/test_remote_kv_cache_host.cpp src/remote_kv_cache.h src/longctx_ctrl.h build/remote_kv_host_flags.stamp | build
+build/host/test_remote_kv_cache: bench/test_remote_kv_cache_host.cpp src/remote_kv_cache.h src/longctx_ctrl.h src/mla_local_mirror.h build/remote_kv_host_flags.stamp | build
 	mkdir -p $(@D)
 	$(CXX) -O2 -std=c++17 -Wall -Wextra $(EXTRA_CXXFLAGS) -Isrc bench/test_remote_kv_cache_host.cpp -o $@
 

@@ -13,6 +13,7 @@
 #include "remote_kv_cache.h"
 #include "uu_bitmap.h"
 #include "longctx_ctrl.h"
+#include "mla_local_mirror.h"
 #include "kimi_turbo.cuh"
 #include "kimi_dspark_tree.h"
 #include "kimi_spec_boost_v7.h"
@@ -536,6 +537,15 @@ struct BatchExecArena {
     uint32_t* d_tap_src_row       = nullptr;      // [16]
     uint32_t* d_tap_dst_slot      = nullptr;      // [16]
     uint32_t* d_tap_dst_pos       = nullptr;      // [16]
+#if KIMI_MLA_LOCAL_MIRROR
+    bool mirror_wanted = false;
+    __nv_bfloat16* mirror = nullptr;
+    uint32_t mirror_len = 0u;
+#if KIMI_MLA_LOCAL_MIRROR_CHECK
+    unsigned long long* mirror_counts = nullptr;
+    uint64_t mirror_passes = 0;
+#endif
+#endif
 #if KIMI_REMOTE_KV_CACHE
     // C=1 sharded pass KV cache: pool rows follow the unique rows in gathered_kv, state block after the above.
     // rkv_wanted is set by the engine before alloc (a sharded multi-rank mesh, where the C=1 sharded pass runs).
@@ -673,6 +683,9 @@ void launch_c1_commit_staged_kv_to_sched(
     const uint32_t* accepted_path, const uint32_t* seq_page_table,
     uint32_t start_pos, uint32_t count, uint32_t num_mla_layers,
     uint32_t world_size, uint32_t rank, uint32_t max_local_pages,
+#if KIMI_MLA_LOCAL_MIRROR
+    __nv_bfloat16* mirror,
+#endif
     __nv_bfloat16* mla_slab, __nv_bfloat16* dsa_slab, cudaStream_t st);
 
 // Interior KDA checkpoints of one C=1 prefill pass (sched_v7_c1_prefill_pass, sched_v7/prefill_plan.h): after `rows[i]`
@@ -780,7 +793,7 @@ struct KimiEngine {
     // C=1 decode, wide and isolated copies, the concurrent prefill slice, decode bursts and batched steps. These run
     // in lockstep, so whether the stamp moved since a run paused is the same on every rank.
     uint64_t c1_work_gen = 0u;
-#if KIMI_REMOTE_KV_CACHE
+#if KIMI_REMOTE_KV_CACHE || KIMI_MLA_LOCAL_MIRROR
     // C=1 sharded pass KV cache: continues only across consecutive C=1 decode steps of one sequence with no other
     // writer of the working state in between (remote_kv_cache.h).
     rkv::Ticket rkv_ticket;
@@ -1469,6 +1482,28 @@ struct KimiEngine {
     uint32_t sched_v7_max_seqs_bound() const {
         return std::min<uint32_t>(SCHED_MAX_SEQS, std::max<uint32_t>(max_concurrency * 2u, 16u));
     }
+#if KIMI_MLA_LOCAL_MIRROR
+    rkv::TicketStep begin_mirror_step(uint32_t sid, rkv::TicketStep::StopFn stop) {
+        if (!rkv_ticket.continues(sid, c1_work_gen)) batch_arena.mirror_len = 0;
+        return rkv::TicketStep(rkv_ticket, sid, &c1_work_gen, stop, this);
+    }
+    bool mirror_active(uint32_t sid, uint32_t rows) const {
+        return batch_arena.mirror_wanted && mla_mirror::in_window(rows) && rkv_ticket.open && rkv_ticket.sid == sid;
+    }
+    KimiFastStatus prepare_mirror(uint32_t rows);
+    cudaError_t append_copy_mirror(uint32_t pos, uint32_t count, uint32_t layers, cudaStream_t st);
+    void patch_copy_wave(uint32_t layer, uint32_t first, uint32_t n, uint32_t total, bool direct);
+    KimiFastStatus attend_copy_mirror(uint32_t layer, uint32_t rows, const __nv_bfloat16* base,
+                                     uint64_t stride, uint32_t max_pages, uint32_t owner_bound);
+#if KIMI_MLA_LOCAL_MIRROR_CHECK
+    cudaError_t check_mirror_append(const uint32_t* pages, uint32_t start, uint32_t count, cudaStream_t st);
+    void check_mirror_selection(uint32_t layer, uint32_t first, uint32_t rows, cudaStream_t st);
+#endif
+    void reserve_mirror_host_state();
+    uint32_t plan_mirror_fill(const uint32_t* pages, uint32_t rows, cudaStream_t st);
+    void fill_mirror_layer(const __nv_bfloat16* base, uint64_t stride, uint32_t max_pages,
+                           uint32_t layer, uint32_t peak, cudaStream_t st);
+#endif
     void launch_uu_and_compact_kv(
         const __nv_bfloat16* mla_base, uint64_t page_stride, uint32_t max_local_pages,
         uint32_t r0, uint32_t n_rows, uint32_t row_base,
@@ -1507,6 +1542,9 @@ struct KimiEngine {
     // after the first step, every 64 steps, on every new mismatch and when `force` is set. Fails (and stops the
     // mesh) when the counters cannot be read.
     KimiFastStatus decode_check_report(const char* why, bool force);
+#endif
+#if KIMI_MLA_LOCAL_MIRROR_CHECK
+    KimiFastStatus mirror_report(bool release);
 #endif
     bool sync_kda_slot_to_engine(uint32_t slot, cudaStream_t st);
     bool sync_engine_to_kda_slot(uint32_t slot, cudaStream_t st);

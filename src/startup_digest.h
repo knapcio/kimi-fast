@@ -96,6 +96,10 @@ static_assert(kStartupFingerprintMoeDownQ1417Bit != 28u && kStartupFingerprintMo
 // The short-path check build (KIMI_C1_SHORT_UNFUSED_CHECK) runs a second routed collective on the same slot. Wire
 // sequence only, so it stays out of the NVMe fingerprint.
 constexpr uint32_t kStartupConfigShortUnfusedCheck = 1u << 5;
+// KIMI_MLA_LOCAL_MIRROR (+ _CHECK): mirror and reference builds issue different AUX collective sequences; the rows read
+// are byte-identical, so the NVMe fingerprint does not see them.
+constexpr uint32_t kStartupConfigMlaMirror = 1u << 6;
+constexpr uint32_t kStartupConfigMlaMirrorCheck = 1u << 8;
 
 constexpr size_t kStartupDigestFingerprintBytes = offsetof(StartupDigest, horizon_step_ms_bits);
 static_assert(kStartupDigestFingerprintBytes == 136u, "the NVMe fingerprint covers exactly the KIMIV807 layout");

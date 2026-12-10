@@ -301,6 +301,10 @@ void test_fingerprint_invariance() {
          }},
         {"enable_dspark off", [](StartupDigest& d) { d.config_flags &= ~kimi::kStartupConfigEnableDspark; }},
         {"short unfused shadow collective", [](StartupDigest& d) { d.config_flags |= kimi::kStartupConfigShortUnfusedCheck; }},
+        {"MLA mirror", [](StartupDigest& d) { d.config_flags |= kimi::kStartupConfigMlaMirror; }},
+        {"MLA mirror check", [](StartupDigest& d) {
+             d.config_flags |= kimi::kStartupConfigMlaMirror | kimi::kStartupConfigMlaMirrorCheck;
+         }},
         {"remote KV cache off", [](StartupDigest& d) { d.config_flags &= ~kimi::kStartupConfigRemoteKvCache; }},
         {"remote KV cache check", [](StartupDigest& d) {
              d.config_flags |= kimi::kStartupConfigRemoteKvCache | kimi::kStartupConfigRemoteKvCacheCheck;

@@ -1093,6 +1093,9 @@ static int test_wide_verify() {
 #if KIMI_LONGCTX_CTRL_SLIM
 #include "longctx_collectives_test.cuh"
 #endif
+#if KIMI_MLA_LOCAL_MIRROR
+#include "test_mla_local_mirror.cuh"
+#endif
 
 int main(int argc, char** argv) {
     if (argc == 2 && std::strcmp(argv[1], "--longctx-ctrl") == 0) {
@@ -1101,6 +1104,14 @@ int main(int argc, char** argv) {
 #else
         std::fprintf(stderr, "--longctx-ctrl requires a build with -DKIMI_LONGCTX_CTRL_SLIM=1\n");
         return 2;
+#endif
+    }
+    if (argc == 2 && std::strcmp(argv[1], "--mla-mirror") == 0) {
+#if KIMI_MLA_LOCAL_MIRROR
+        return mirror_test::test();
+#else
+        std::fprintf(stderr, "--mla-mirror requires -DKIMI_MLA_LOCAL_MIRROR=1\n");
+        return 1;
 #endif
     }
     if (argc == 2 && std::strcmp(argv[1], "--wide") == 0) return test_wide_verify();

@@ -15,6 +15,7 @@
 // Build: make build/host/test_remote_kv_cache (g++, no CUDA).
 #include "remote_kv_cache.h"
 #include "longctx_ctrl.h"
+#include "mla_local_mirror.h"
 
 #include <algorithm>
 #include <cstdio>
@@ -660,6 +661,15 @@ void test_ticket() {
           "rank-local post-pass failure: tickets differ (%d/%d) and only a mesh stop (%u) keeps them apart",
           int(r0.valid), int(r1.valid), stop0);
 
+#if KIMI_MLA_LOCAL_MIRROR
+    {
+        TicketStep step(t, 4u, &gen, count_stop, &stops);
+        t.arm_stop();
+        step.finish(false);  // metadata upload failed before pass_launched
+    }
+    CHECK(stops == 3u && !t.valid, "cold-fill preparation failure must stop peers");
+#endif
+
     Ticket w;
     w.epoch = 0xFFFFFFFFu;
     w.next_epoch();
@@ -680,6 +690,47 @@ void test_script_family(const char* name) {
     }
     std::printf("  %s: %u steps, %llu attention entries identical to today's rows, %u epoch changes, %u identity layers\n",
                 name, steps, (unsigned long long)entries, flushes, ident);
+}
+
+void test_mirror_plan() {
+    namespace mirror = kimi::mla_mirror;
+    CHECK(!mirror::in_window(8191) && mirror::in_window(8192) && mirror::in_window(16384) &&
+          !mirror::in_window(16385), "mirror window");
+    CHECK(mirror::bytes(0u) == 0u &&
+          mirror::bytes(24u) == (432ull << 20u) + (KIMI_MLA_LOCAL_MIRROR_CHECK ? 256u : 0u),
+          "mirror arena size");
+    uint32_t valid = 8192;
+    CHECK(mirror::append_slice(valid, 8192, 1) && mirror::append_slice(valid, 8193, 5) && valid == 8198,
+          "split accepted path");
+    CHECK(!mirror::append_slice(valid, 8199, 1) && !valid && !mirror::append_slice(valid, 0, 1),
+          "discontinuous or cold append");
+    valid = 16382;
+    CHECK(mirror::append_slice(valid, 16382, 2) && valid == 16384 &&
+          mirror::append_slice(valid, 16384, 1) && !valid, "capacity crossing");
+    auto owner = [](uint32_t gp, uint32_t lp, uint32_t world) { return ((gp & (1u << 30)) ? lp : gp) % world; };
+    for (uint32_t n : {8192u, 8193u, 12289u, 16383u, 16384u}) {
+        for (bool skew : {false, true}) {
+            uint32_t table[64]{};
+            for (uint32_t p = 0; p < 64; ++p)
+                table[p] = skew ? 5u : ((p % 3 == 0) ? (1u << 30 | 7u) : p % 17u);
+            mirror::FillPlan plan{};
+            plan.build(table, n, 6, owner);
+            uint32_t cursor = 0, peak = 0;
+            for (uint32_t r = 0; r < 6; ++r) {
+                uint32_t base = cursor;
+                CHECK(plan.offsets[r] == cursor, "owner offset");
+                for (uint32_t pos = 0; pos < n; ++pos) {
+                    const uint32_t p = pos / 256u;
+                    if (owner(table[p], p, 6) != r) continue;
+                    CHECK(plan.gp[p] == table[p] && plan.packed[p] + pos % 256u == cursor, "packed row");
+                    ++cursor;
+                }
+                CHECK(plan.counts[r] == cursor - base, "owner count");
+                peak = std::max(peak, cursor - base);
+            }
+            CHECK(cursor == n && plan.peak == peak && plan.pages == (n + 255u) / 256u, "fill bounds");
+        }
+    }
 }
 
 }  // namespace
@@ -717,6 +768,7 @@ int main() {
     std::printf("[TEST] six-rank format agreement and DSA position reconstruction\n");
     test_longctx_ctrl();
 #endif
+    test_mirror_plan();
     std::printf("[TEST] ticket rules\n");
     test_ticket();
     std::printf("[TEST] plan versus the sequential policy reference\n");

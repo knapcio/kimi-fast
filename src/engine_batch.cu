@@ -86,6 +86,13 @@ static void reserve_batch_graphs(KimiEngine& e) {
     e.batch_graphs.reserve(KIMI_C1_GRAPH_CACHE_CAP + KIMI_BATCH_GRAPH_CACHE_CAP);
 }
 
+#if KIMI_MLA_LOCAL_MIRROR
+void KimiEngine::reserve_mirror_host_state() {
+    reserve_batch_graphs(*this);
+    batch_arena.tmp_pages_buf.reserve(mla_mirror::capacity / SCHED_PAGE_TOKENS + 2u);
+}
+#endif
+
 // Frees room for one more graph of the capturing path's kind (C1 or batched; legacy: any kind) by evicting the
 // least recently used entries. Every rank sees the same key/invalidation sequence and therefore the same ticks,
 // so every rank evicts the same entries.
@@ -279,6 +286,9 @@ void patch_c1_sharded_descs_kernel(
     __nv_bfloat16* const* __restrict__ stage_mla_ptrs,
     const uint32_t* __restrict__ d_ancestor_mask,
     const uint32_t* __restrict__ d_node_depths,
+#if KIMI_MLA_LOCAL_MIRROR
+    const __nv_bfloat16* mirror, const uint32_t* slots, const uint32_t* counts, const KimiStepState* state,
+#endif
     uint32_t num_mla_layers)
 {
     uint32_t ml = threadIdx.x;
@@ -287,6 +297,14 @@ void patch_c1_sharded_descs_kernel(
     dsa_descs[idx].d_stage_dsa      = stage_dsa_ptrs[ml];
     dsa_descs[idx].d_ancestor_mask  = d_ancestor_mask;
     dsa_descs[idx].d_node_depths    = d_node_depths;
+#if KIMI_MLA_LOCAL_MIRROR
+    if (mirror) {
+        gath_descs[idx].d_kv_base = mirror + ml * mla_mirror::layer_elems;
+        gath_descs[idx].d_topk_slots = slots;
+        gath_descs[idx].d_topk_counts = counts;
+        gath_descs[idx].committed_kv_len = state->kv_len;
+    }
+#endif
     gath_descs[idx].d_stage_mla     = stage_mla_ptrs[ml];
 }
 
@@ -297,9 +315,21 @@ void patch_batch_gath_subslice_kernel(
     const uint32_t* __restrict__ topk_slots,
     const uint32_t* __restrict__ topk_counts,
     uint32_t slice_row_count,
-    uint32_t full_staged_count)
+    uint32_t full_staged_count
+#if KIMI_MLA_LOCAL_MIRROR
+    , const __nv_bfloat16* mirror_base = nullptr, const BatchStepGpuMeta* meta = nullptr
+#endif
+    )
 {
     if (threadIdx.x == 0u) {
+#if KIMI_MLA_LOCAL_MIRROR
+        if (mirror_base) {
+            gath_desc->d_kv_base = mirror_base;
+            gath_desc->committed_kv_len = meta->prev_pos[0];
+            full_staged_count = meta->row_count[0];
+            slice_row_count = min(slice_row_count, full_staged_count);
+        }
+#endif
         gath_desc->d_topk_slots     = topk_slots;
         gath_desc->d_topk_counts    = topk_counts;
         gath_desc->row_start        = 0u;
@@ -470,6 +500,9 @@ void c1_commit_staged_kv_to_sched_kernel(
     uint32_t world_size,
     uint32_t rank,
     uint32_t max_local_pages,
+#if KIMI_MLA_LOCAL_MIRROR
+    __nv_bfloat16* __restrict__ mirror,
+#endif
     __nv_bfloat16* __restrict__ mla_slab,
     __nv_bfloat16* __restrict__ dsa_slab)
 {
@@ -477,6 +510,16 @@ void c1_commit_staged_kv_to_sched_kernel(
     uint32_t ml = blockIdx.y;
     if (k >= count || ml >= num_mla_layers) return;
     uint32_t pos = start_pos + k;
+#if KIMI_MLA_LOCAL_MIRROR
+    if (mirror && pos < mla_mirror::capacity && threadIdx.x < 72u) {
+        const uint32_t src = accepted_path[k];
+        if (src < KIMI_MAX_DECODE_M) {
+            auto* dst = mirror + ml * mla_mirror::layer_elems + uint64_t(pos) * mla_mirror::width;
+            reinterpret_cast<uint4*>(dst)[threadIdx.x] =
+                reinterpret_cast<const uint4*>(stage_mla_ptrs[ml] + uint64_t(src) * mla_mirror::width)[threadIdx.x];
+        }
+    }
+#endif
     uint32_t lp  = pos >> SCHED_PAGE_SHIFT;
     uint32_t off = pos & (SCHED_PAGE_TOKENS - 1u);
     uint32_t gp  = seq_page_table[lp];
@@ -1334,11 +1377,9 @@ void comm_v5_compact_kv_ag_aux_kernel(
     shkv_comm::shkv_end_slot_multi(mem, slot, wait_seq, tid);
 }
 
-#if KIMI_REMOTE_KV_CACHE
-// Remote-KV cache build only (remote_kv_cache.h): the AUX gather above for a miss list, with one difference: owner
-// rk's row j lands at out_unique_kv row out_rows[owner_offs[rk] + c0 + j] (its planned pool row) instead of row
-// owner_offs[rk] + c0 + j. The index load does not depend on the row it copies. It is a separate kernel so that the
-// default build's kernel compiles exactly as before; a protocol change to one must be made to both.
+#if KIMI_REMOTE_KV_CACHE || KIMI_MLA_LOCAL_MIRROR
+// Indexed AUX gather. The owner's packed row i lands at out_rows[i], which selects a row-cache slot
+// for a miss or the logical position for a mirror fill. The wire protocol matches the compact gather.
 __global__ __launch_bounds__(256, 2)
 void comm_v5_compact_kv_ag_aux_rows_kernel(
     CommV5DevMem mem,
@@ -1729,11 +1770,18 @@ void launch_c1_commit_staged_kv_to_sched(
     const uint32_t* accepted_path, const uint32_t* seq_page_table,
     uint32_t start_pos, uint32_t count, uint32_t num_mla_layers,
     uint32_t world_size, uint32_t rank, uint32_t max_local_pages,
+#if KIMI_MLA_LOCAL_MIRROR
+    __nv_bfloat16* mirror,
+#endif
     __nv_bfloat16* mla_slab, __nv_bfloat16* dsa_slab, cudaStream_t st)
 {
     c1_commit_staged_kv_to_sched_kernel<<<dim3(count, num_mla_layers), 256, 0, st>>>(
         stage_mla_ptrs, stage_dsa_ptrs, accepted_path, seq_page_table,
-        start_pos, count, num_mla_layers, world_size, rank, max_local_pages, mla_slab, dsa_slab);
+        start_pos, count, num_mla_layers, world_size, rank, max_local_pages,
+#if KIMI_MLA_LOCAL_MIRROR
+        mirror,
+#endif
+        mla_slab, dsa_slab);
 }
 
 static_assert(BatchExecArena::MAX_B <= KIMI_MOE_WIDE_ROWS, "wide MoE scratch must cover every batch row");
@@ -1839,6 +1887,10 @@ bool BatchExecArena::alloc(uint32_t ws_ranks, uint32_t n_mla, uint32_t max_seq_p
     add(3ull * SCHED_MAX_BATCH_ROWS * 4ull);
 #if KIMI_REMOTE_KV_CACHE
     add(rkv::ArenaView::state_bytes(rkv_layers));
+#endif
+#if KIMI_MLA_LOCAL_MIRROR
+    const size_t mirror_bytes = (!storage && mirror_wanted) ? mla_mirror::bytes(num_mla) : 0u;
+    if (mirror_bytes) add(mirror_bytes);
 #endif
     total += 4096ull;
 
@@ -1987,6 +2039,18 @@ bool BatchExecArena::alloc(uint32_t ws_ranks, uint32_t n_mla, uint32_t max_seq_p
         return false;
     }
 #endif
+#if KIMI_MLA_LOCAL_MIRROR
+    if (mirror_bytes) {
+        mirror = static_cast<__nv_bfloat16*>(bump(mirror_bytes));
+#if KIMI_MLA_LOCAL_MIRROR_CHECK
+        mirror_counts = reinterpret_cast<unsigned long long*>(mirror + num_mla * mla_mirror::layer_elems);
+        if (cudaMemsetAsync(mirror_counts, 0, 2 * sizeof(*mirror_counts), stream) != cudaSuccess) {
+            free();
+            return false;
+        }
+#endif
+    }
+#endif
     // Zero KDA split-V scratch, g_raw & shared_f32 once so padded bucket rows never read uninitialized floats.
     // Borrowed storage passes its working stream so the zeroing is ordered with every later use.
     if (cudaMemsetAsync(kda_y_f32,  0, M * 2048ull * 4ull, stream) != cudaSuccess ||
@@ -2092,6 +2156,14 @@ void BatchExecArena::free() {
 #if KIMI_LONGCTX_CTRL_SLIM_CHECK
     free_ctrl_check();
 #endif
+#if KIMI_MLA_LOCAL_MIRROR
+    mirror = nullptr;
+    mirror_len = 0u;
+#if KIMI_MLA_LOCAL_MIRROR_CHECK
+    mirror_counts = nullptr;
+    mirror_passes = 0;
+#endif
+#endif
     initialized = false;
 }
 
@@ -2110,6 +2182,10 @@ bool KimiEngine::ensure_batch_arena_ready(bool need_moe_sc) {
         batch_arena.uu_bm_local_pages = plan.gpu_kv_pages_allocated;
         batch_arena.uu_bm_repl_base   = plan.local_phys_pages;
     }
+#endif
+#if KIMI_MLA_LOCAL_MIRROR
+    batch_arena.mirror_wanted = sharded_kv && rdma_enabled && cfg.world_size > 1u && comm_mem.loopback_mode == 0u &&
+                                max_context_tokens > mla_mirror::first_length && !ctx_pools.empty();
 #endif
     if (!batch_arena.alloc(cfg.world_size, uint32_t(ctx_pools.size()), enforced_pages,
                            need_moe_sc)) {
@@ -2157,7 +2233,7 @@ static void launch_compact_kv_rounds(
     const uint32_t per_rk_est = std::max<uint32_t>(1u, (upper_keys_bound + kv_world - 1u) / kv_world);
     const uint32_t grid = std::min<uint32_t>(cap, per_rk_est);
     for (uint32_t c0 = 0u; c0 < upper_keys_bound; c0 += AUX_CAP) {
-#if KIMI_REMOTE_KV_CACHE
+#if KIMI_REMOTE_KV_CACHE || KIMI_MLA_LOCAL_MIRROR
         if (out_rows != nullptr) {
             comm_v5_compact_kv_ag_aux_rows_kernel<<<grid, 256, 0, st>>>(
                 mem, mla_base, page_stride, max_local_pages,
@@ -2904,6 +2980,207 @@ void uu_overlap_probe_shutdown(uint32_t rank) {
 // Full-speed C=1 Long-Context (>2K) Dynamic Forward Pass directly over 6-way sharded sched_v7 KV!
 // Includes Fast-30 92-layer MoE/Comm overlap + 4 MiB L2 prefetch, tight DSA/compact-KV bounds,
 // optional skip of redundant ctrl sync when caller pre-validated scratch, and bucketed CUDA Graph!
+#if KIMI_MLA_LOCAL_MIRROR
+static_assert(mla_mirror::page_size == SCHED_PAGE_TOKENS);
+static_assert(mla_mirror::capacity <= CTX_V6_MAX_TREE_M * KIMI_IDX_KEEP);
+__global__ void mirror_fill_keys(mla_mirror::FillPlan plan, uint32_t rows, uint32_t world, uint64_t* keys,
+                                 uint32_t* dst, uint32_t* offs, uint32_t* counts, uint32_t* meta) {
+    const uint32_t page = blockIdx.x, off = threadIdx.x;
+    if (page == 0 && off < 8u) {
+        offs[off] = plan.offsets[off];
+        counts[off] = plan.counts[off];
+        if (off == 0) meta[0] = rows;
+        if (off == 1) meta[1] = plan.peak;
+    }
+    const uint32_t pos = page * mla_mirror::page_size + off;
+    if (pos >= rows) return;
+    const uint32_t packed = plan.packed[page] + off;
+    const uint32_t gp = plan.gp[page];
+    keys[packed] = (uint64_t(sched_page_owner(gp, page, world)) << 40u) | (uint64_t(gp) << 8u) | off;
+    dst[packed] = pos;
+}
+// The index and row buffers are dead until the next DSA selection. All layers share one fill plan.
+uint32_t KimiEngine::plan_mirror_fill(const uint32_t* pages, uint32_t rows, cudaStream_t st) {
+    mla_mirror::FillPlan plan{};
+    plan.build(pages, rows, cfg.world_size, sched_page_owner);
+    auto& ba = batch_arena;
+    mirror_fill_keys<<<plan.pages, mla_mirror::page_size, 0, st>>>(
+        plan, rows, cfg.world_size, ba.uu_unique_keys, ba.uu_remap_slots, ba.uu_owner_offs, ba.uu_owner_cnts, ba.uu_meta);
+    return plan.peak;
+}
+
+void KimiEngine::fill_mirror_layer(const __nv_bfloat16* base, uint64_t stride, uint32_t max_pages,
+                                   uint32_t layer, uint32_t peak, cudaStream_t st) {
+    auto& ba = batch_arena;
+    launch_compact_kv_rounds(comm_mem, base, stride, max_pages, ba.uu_unique_keys, ba.uu_owner_offs,
+                             ba.uu_owner_cnts, ba.uu_meta, ba.uu_remap_slots, peak, cfg.world_size, 0u,
+                             ba.mirror + layer * mla_mirror::layer_elems, st);
+}
+
+KimiFastStatus KimiEngine::prepare_mirror(uint32_t rows) {
+    auto& ba = batch_arena;
+    if (!ba.mirror) return KIMI_FAST_ERR_CUDA;
+    rkv_ticket.pass_launched();
+    if (ba.mirror_len == rows) return KIMI_FAST_OK;
+    const uint32_t peak = plan_mirror_fill(ba.tmp_pages_buf.data(), rows, stream_main);
+    const uint32_t max_pages = sched_v7_get_gpu_kv_pages_allocated(sched);
+    for (uint32_t l = 0; l < ctx_pools.size(); ++l) {
+        const __nv_bfloat16* base = nullptr;
+        uint64_t stride = 0;
+        if (sched_v7_get_mla_layer_view(sched, l, &base, &stride) != SCHED_OK) return KIMI_FAST_ERR_CUDA;
+        fill_mirror_layer(base, stride, max_pages, l, peak, stream_main);
+    }
+    ba.mirror_len = rows;
+    return cudaGetLastError() == cudaSuccess ? KIMI_FAST_OK : KIMI_FAST_ERR_CUDA;
+}
+
+// Isolated copy verification commits a prefix of a single chain starting at batch row zero.
+cudaError_t KimiEngine::append_copy_mirror(uint32_t pos, uint32_t count, uint32_t layers, cudaStream_t st) {
+    auto& ba = batch_arena;
+    if (!mla_mirror::append_slice(ba.mirror_len, pos, count)) return cudaErrorInvalidValue;
+    if (!ba.mirror_len) return cudaSuccess;  // the accepted prefix has left the window
+    const size_t row_bytes = mla_mirror::width * sizeof(__nv_bfloat16);
+    return cudaMemcpy2DAsync(ba.mirror + size_t(pos) * mla_mirror::width, mla_mirror::capacity * row_bytes,
+                             ba.stage_mla, BatchExecArena::MAX_B * row_bytes,
+                             count * row_bytes, layers,
+                             cudaMemcpyDeviceToDevice, st);
+}
+#endif
+
+#if KIMI_MLA_LOCAL_MIRROR_CHECK
+// A commit has at most 64 rows. Give each owner its own fixed slice of the existing key scratch.
+__global__ void mirror_append_keys(const uint32_t* pages, uint32_t start, uint32_t count, uint32_t world,
+                                   uint64_t* keys, uint32_t* dst, uint32_t* offs, uint32_t* counts, uint32_t* meta) {
+    uint32_t owned[8]{}, peak = 0;
+    for (uint32_t k = 0; k < count; ++k) {
+        const uint32_t pos = start + k, lp = pos / SCHED_PAGE_TOKENS, gp = pages[lp];
+        const uint32_t r = sched_page_owner(gp, lp, world);
+        const uint32_t index = r * count + owned[r]++;
+        keys[index] = (uint64_t(r) << 40u) | (uint64_t(gp) << 8u) | (pos % SCHED_PAGE_TOKENS);
+        dst[index] = k;
+        peak = max(peak, owned[r]);
+    }
+    for (uint32_t r = 0; r < world; ++r) {
+        offs[r] = r * count;
+        counts[r] = owned[r];
+    }
+    meta[0] = count;
+    meta[1] = peak;
+}
+
+__global__ void mirror_compare_append(const uint32_t* rows, const uint32_t* canonical, unsigned long long* totals) {
+    constexpr uint32_t words = mla_mirror::width / 2u;
+    bool bad = false;
+    for (uint32_t j = threadIdx.x; j < words; j += blockDim.x) {
+        const uint32_t index = blockIdx.x * words + j;
+        bad |= rows[index] != canonical[index];
+    }
+    const int mismatch = __syncthreads_or(bad);
+    if (!threadIdx.x) {
+        atomicAdd(totals, 1ull);
+        if (mismatch) atomicAdd(totals + 1, 1ull);
+    }
+}
+
+// Read the scheduler slab after the accepted writes, including rows DSA never selects again.
+cudaError_t KimiEngine::check_mirror_append(const uint32_t* pages, uint32_t start, uint32_t count, cudaStream_t st) {
+    auto& ba = batch_arena;
+    if (!pages || !count || count > BatchExecArena::MAX_B) return cudaErrorInvalidValue;
+    mirror_append_keys<<<1, 1, 0, st>>>(pages, start, count, cfg.world_size, ba.uu_unique_keys, ba.uu_remap_slots,
+                                       ba.uu_owner_offs, ba.uu_owner_cnts, ba.uu_meta);
+    const uint32_t max_pages = sched_v7_get_gpu_kv_pages_allocated(sched);
+    for (uint32_t l = 0; l < ctx_pools.size(); ++l) {
+        const __nv_bfloat16* base = nullptr;
+        uint64_t stride = 0;
+        if (sched_v7_get_mla_layer_view(sched, l, &base, &stride) != SCHED_OK) return cudaErrorInvalidValue;
+        launch_compact_kv_rounds(comm_mem, base, stride, max_pages, ba.uu_unique_keys, ba.uu_owner_offs, ba.uu_owner_cnts,
+                                 ba.uu_meta, ba.uu_remap_slots, count, cfg.world_size, 0u, ba.gathered_kv, st);
+        const auto* rows = ba.mirror + l * mla_mirror::layer_elems + uint64_t(start) * mla_mirror::width;
+        mirror_compare_append<<<count, 128, 0, st>>>(reinterpret_cast<const uint32_t*>(rows),
+                              reinterpret_cast<const uint32_t*>(ba.gathered_kv), ba.mirror_counts);
+    }
+    return cudaGetLastError();
+}
+
+// One warp per selected entry. Staged and invalid slots refer to the same descriptor storage on both paths.
+__global__ void mirror_compare(const CtxV6BatchGatheredSeqDesc* desc, const uint32_t* remap,
+                               const uint32_t* counts, const uint32_t* meta, const __nv_bfloat16* gathered,
+                               const __nv_bfloat16* expected_base, const uint32_t* slots, const uint32_t* selected_counts,
+                               const BatchStepGpuMeta* step, uint32_t first, unsigned long long* totals) {
+    if (first + blockIdx.y >= step->row_count[0]) return;
+    if (desc->d_kv_base != expected_base || desc->d_topk_slots != slots ||
+        desc->d_topk_counts != selected_counts || desc->committed_kv_len != step->prev_pos[0]) {
+        if (!blockIdx.x && !threadIdx.x) {
+            atomicAdd(totals, 1ull);
+            atomicAdd(totals + 1, 1ull);
+        }
+        return;
+    }
+    const uint32_t row = blockIdx.y, lane = threadIdx.x % 32u;
+    const uint32_t k = blockIdx.x * 8u + threadIdx.x / 32u;
+    const bool direct_live = k < desc->d_topk_counts[row], ref_live = k < counts[row];
+    if (!direct_live && !ref_live) return;
+    const uint32_t i = row * KIMI_IDX_KEEP + k;
+    const uint32_t slot = direct_live ? desc->d_topk_slots[i] : CTX_V6_INVALID_SLOT;
+    const uint32_t ref = ref_live ? remap[i] : CTX_V6_INVALID_SLOT;
+    bool bad = direct_live != ref_live;
+    if (slot & CTX_V6_STAGED_BIT) bad |= slot != ref;
+    else if (slot >= desc->committed_kv_len || ref >= meta[0]) bad = true;
+    else {
+        const auto* a = reinterpret_cast<const uint32_t*>(desc->d_kv_base + uint64_t(slot) * 576u);
+        const auto* b = reinterpret_cast<const uint32_t*>(gathered + uint64_t(ref) * 576u);
+        for (uint32_t j = lane; j < 288u; j += 32u) bad |= a[j] != b[j];
+    }
+    const bool mismatch = __any_sync(0xffffffffu, bad);
+    if (!lane) {
+        atomicAdd(totals, 1ull);
+        if (mismatch) atomicAdd(totals + 1, 1ull);
+    }
+}
+void KimiEngine::check_mirror_selection(uint32_t layer, uint32_t first, uint32_t rows, cudaStream_t st) {
+    auto& ba = batch_arena;
+    const size_t offset = size_t(first) * KIMI_IDX_KEEP;
+    mirror_compare<<<dim3(KIMI_IDX_KEEP / 8u, rows), 256, 0, st>>>(
+        ba.d_batch_gath_descs + layer * SCHED_MAX_SEQS, ba.uu_remap_slots + offset, ba.uu_row_out_cnts + first,
+        ba.uu_meta, ba.gathered_kv, ba.mirror + layer * mla_mirror::layer_elems,
+        ba.dsa_glb_slots + offset, ba.dsa_glb_counts + first, ba.d_step_meta, first, ba.mirror_counts);
+}
+#endif
+
+#if KIMI_MLA_LOCAL_MIRROR
+void KimiEngine::patch_copy_wave(uint32_t layer, uint32_t first, uint32_t n, uint32_t total, bool direct) {
+    auto& ba = batch_arena;
+    const auto* slots = direct ? ba.dsa_glb_slots : ba.uu_remap_slots;
+    const auto* counts = direct ? ba.dsa_glb_counts : ba.uu_row_out_cnts;
+    patch_batch_gath_subslice_kernel<<<1, 32, 0, stream_main>>>(ba.d_batch_gath_descs + layer * SCHED_MAX_SEQS,
+        slots + size_t(first) * KIMI_IDX_KEEP, counts + first, n, total,
+        direct ? ba.mirror + layer * mla_mirror::layer_elems : nullptr, ba.d_step_meta);
+}
+
+// Keep the original sub-slice width, staged row numbers and split-K scratch of the batched verifier.
+KimiFastStatus KimiEngine::attend_copy_mirror(uint32_t layer, uint32_t rows, const __nv_bfloat16* base,
+                                             uint64_t stride, uint32_t max_pages, uint32_t owner_bound) {
+    auto& ba = batch_arena;
+    auto* desc = ba.d_batch_gath_descs + layer * SCHED_MAX_SEQS;
+    for (uint32_t first = 0; first < rows; first += CTX_V6_MAX_TREE_M) {
+        const uint32_t n = std::min(rows - first, uint32_t(CTX_V6_MAX_TREE_M));
+        patch_copy_wave(layer, first, n, rows, true);
+#if KIMI_MLA_LOCAL_MIRROR_CHECK
+        launch_uu_and_compact_kv(base, stride, max_pages, first, n, first,
+                                 ba.dsa_glb_slots + size_t(first) * KIMI_IDX_KEEP, ba.dsa_glb_counts + first,
+                                 ba.d_kda_st, std::min(n * KIMI_IDX_KEEP, owner_bound), false, ba.gathered_kv, stream_main);
+        check_mirror_selection(layer, first, n, stream_main);
+#endif
+        const size_t head_offset = size_t(first) * KIMI_HEADS_TP6;
+        auto rc = ctx_v6_mla_attend_gathered_batched(desc, ba.d_row_seq_map + first, 1u, n, KIMI_IDX_KEEP,
+                  &mla_scratch, ba.mla_q_abs + head_offset * 512u, ba.mla_q_pe + head_offset * 64u,
+                  ba.mla_out + head_offset * 512u, stream_main);
+        if (rc != KIMI_FAST_OK) return rc;
+    }
+    return KIMI_FAST_OK;
+}
+#endif
+
 namespace {
 #if KIMI_LONGCTX_CTRL_SLIM_CHECK
 __global__ void ctrl_check_keys(longctx::DsaOutput out, longctx::DsaOutput ref, uint32_t send,
@@ -2970,6 +3247,9 @@ struct C1ShardedPass {
     const bool rkv_on = (ba.rkv.layers >= n_mla_total && n_mla_total > 0u);  // this arena holds the KV cache pool
 #endif
 
+#if KIMI_MLA_LOCAL_MIRROR
+    bool mirror_on = false;
+#endif
     KimiFastStatus prepare() {
         if (!dsa_slab) return KIMI_FAST_ERR_INVALID_ARG;
 
@@ -3237,7 +3517,14 @@ struct C1ShardedPass {
             rc = launch_union_kv(mla_base, page_stride, mla_idx, own_upper_arg, in_graph);
             if (rc != KIMI_FAST_OK) return rc;
 #if KIMI_LONGCTX_CTRL_SLIM_CHECK
-            if (e.longctx_mode & longctx::check_bit) check_gather(mla_base, page_stride, mla_idx, own_upper_arg);
+            // Inside the KIMI_MLA_LOCAL_MIRROR window no KV gather runs, so only the DSA records are checked there.
+#if KIMI_MLA_LOCAL_MIRROR
+            const bool kv_gathered = !mirror_on;
+#else
+            constexpr bool kv_gathered = true;
+#endif
+            if ((e.longctx_mode & longctx::check_bit) && kv_gathered)
+                check_gather(mla_base, page_stride, mla_idx, own_upper_arg);
 #endif
 #if KIMI_UU_OVERLAP_PROBE
             uu_probe_copy(ba, kv_rank, mla_idx, M, st);
@@ -3295,6 +3582,20 @@ struct C1ShardedPass {
     // Union of the rows' selections and the gather of its KV rows; with the KV cache only the misses travel.
     KimiFastStatus launch_union_kv(const __nv_bfloat16* mla_base, uint64_t page_stride, uint32_t mla_idx,
                                    uint32_t own_upper, bool in_graph) {
+#if KIMI_MLA_LOCAL_MIRROR
+        if (mirror_on) {
+#if KIMI_MLA_LOCAL_MIRROR_CHECK
+            e.launch_uu_and_compact_kv(mla_base, page_stride, max_local_kv_pages, 0u, M, 0u, ba.dsa_glb_slots,
+                                       ba.dsa_glb_counts, nullptr, own_upper, in_graph, ba.gathered_kv, st);
+            e.check_mirror_selection(mla_idx, 0u, M, st);
+#elif KIMI_UU_OVERLAP_PROBE
+            e.launch_uu_union(0u, M, 0u, ba.dsa_glb_slots, ba.dsa_glb_counts, nullptr, st, nullptr);
+#endif
+#if !KIMI_REMOTE_KV_CACHE_CHECK
+            return KIMI_FAST_OK;
+#endif
+        }
+#endif
 #if KIMI_REMOTE_KV_CACHE
         if (rkv_on) {
             return (e.launch_uu_delta_kv(mla_base, page_stride, max_local_kv_pages, M, ba.dsa_glb_slots,
@@ -3342,7 +3643,11 @@ struct C1ShardedPass {
         patch_c1_sharded_descs_kernel<<<1, 32, 0, st>>>(
             ba.d_batch_dsa_descs, ba.d_batch_gath_descs,
             e.d_ctx_stage_dsa_ptrs, e.d_ctx_stage_mla_ptrs,
-            &e.d_state->ancestor_mask[0], e.d_node_depths, n_mla_total);
+            &e.d_state->ancestor_mask[0], e.d_node_depths,
+#if KIMI_MLA_LOCAL_MIRROR
+            mirror_on ? ba.mirror : nullptr, ba.dsa_glb_slots, ba.dsa_glb_counts, e.d_state,
+#endif
+            n_mla_total);
 
         if (e.embed_buf.ptr) {
             launch_embed_gather(static_cast<const __nv_bfloat16*>(e.embed_buf.ptr),
@@ -3553,6 +3858,14 @@ struct C1ShardedPass {
             if (rkv_on) key.flags_bits |= 1u << 12u;  // the graph runs the KV cache kernels
 #endif
 
+#if KIMI_MLA_LOCAL_MIRROR
+            if (mirror_on) {
+                key.flags_bits |= 1u << 13u;
+#if !KIMI_MLA_LOCAL_MIRROR_CHECK && !KIMI_REMOTE_KV_CACHE_CHECK
+                key.max_own_bkt = 0u;
+#endif
+            }
+#endif
             KimiEngine::BatchDecodeGraphEntry* launch_match = nullptr;
             for (auto& ge : e.batch_graphs) {
                 if (ge.key == key) { launch_match = &ge; break; }
@@ -3643,6 +3956,43 @@ struct C1ShardedPass {
 
 };
 }  // namespace
+
+#if KIMI_MLA_LOCAL_MIRROR_CHECK
+KimiFastStatus KimiEngine::mirror_report(bool release) {
+    auto& ba = batch_arena;
+    if (!ba.mirror_wanted) return KIMI_FAST_OK;
+    // A side-stream append audit shares the AUX slot with the next forward.
+    if (!wait_pending_side_commit(stream_main, true)) {
+        if (comm) kimi_comm_v5_inject_error(comm, COMM_V5_ERR_STOPPED);
+        return KIMI_FAST_ERR_CUDA;
+    }
+    if (!release) {
+        ++ba.mirror_passes;
+        if (ba.mirror_passes != 1 && ba.mirror_passes % rkv::kCheckReportEvery != 0) return KIMI_FAST_OK;
+    }
+    // Each rank supplies its own two words, leaving all other words neutral for bitwise AND.
+    unsigned long long local[KIMI_TP_RANKS][2], all[KIMI_TP_RANKS][2];
+    std::memset(local, 0xff, sizeof(local));
+    if (cudaStreamSynchronize(stream_main) != cudaSuccess ||
+        cudaMemcpy(local[cfg.rank], ba.mirror_counts, sizeof(local[0]), cudaMemcpyDeviceToHost) != cudaSuccess) {
+        if (comm) kimi_comm_v5_inject_error(comm, COMM_V5_ERR_STOPPED);
+        return KIMI_FAST_ERR_CUDA;
+    }
+    // In-process ranks have independent counters and no host control transport.
+    if (!has_ctrl) return local[cfg.rank][1] ? KIMI_FAST_ERR_CUDA : KIMI_FAST_OK;
+    if (!kimi_comm_v5_ctrl_allreduce_and_bytes(comm, reinterpret_cast<const uint8_t*>(local),
+                                               reinterpret_cast<uint8_t*>(all), sizeof(all))) return KIMI_FAST_ERR_RDMA;
+    unsigned long long entries = 0, bad = 0;
+    for (uint32_t r = 0; r < cfg.world_size; ++r) {
+        entries += all[r][0];
+        bad += all[r][1];
+    }
+    if (cfg.rank == 0) std::fprintf(stderr, "[mla-mirror-check] %s passes=%llu entries=%llu mismatches=%llu\n",
+                                    release ? "release" : "pass", (unsigned long long)ba.mirror_passes, entries, bad);
+    if (bad && comm) kimi_comm_v5_inject_error(comm, COMM_V5_ERR_STOPPED);
+    return bad ? KIMI_FAST_ERR_CUDA : KIMI_FAST_OK;
+}
+#endif
 
 #if KIMI_REMOTE_KV_CACHE_CHECK
 // Check build: waits for the stream and prints the cumulative counters after the first pass, every kCheckReportEvery
@@ -3778,8 +4128,16 @@ KimiFastStatus run_dynamic_ctx_v6_sharded_pass_ex(
 #if KIMI_UU_OVERLAP_PROBE
     uu_probe_reserve(eng->cfg.rank, uint32_t(eng->ctx_pools.size()));
 #endif
+#if KIMI_MLA_LOCAL_MIRROR
+    pass.mirror_on = eng->mirror_active(sid, eff_state.kv_len);
+    if (!pass.mirror_on) eng->batch_arena.mirror_len = 0u;
+#endif
     auto rc = pass.prepare();
     if (rc != KIMI_FAST_OK) return rc;
+#if KIMI_MLA_LOCAL_MIRROR
+    if (pass.mirror_on) rc = eng->prepare_mirror(eff_state.kv_len);
+    if (rc != KIMI_FAST_OK) return rc;
+#endif
     rc = pass.launch();
 #if KIMI_LONGCTX_CTRL_SLIM_CHECK
     if (rc == KIMI_FAST_OK) rc = eng->ctrl_check_report(false);
@@ -3859,6 +4217,9 @@ struct BatchStep {
     uint32_t copy_count[SCHED_MAX_SEQS]{};
     uint32_t copy_tokens[SCHED_MAX_BATCH_ROWS]{};
     bool copy_step{};
+#if KIMI_MLA_LOCAL_MIRROR
+    bool copy_mirror{};
+#endif
     uint32_t n_dec = 0u, n_pf = 0u;
     bool batch_spec_ready{};
     DSparkDraftTree batch_trees[DSPARK_MULTI_KV_SLOTS] = {};
@@ -4841,6 +5202,9 @@ struct BatchStep {
     }
 
     int32_t launch_forward() {
+#if KIMI_MLA_LOCAL_MIRROR
+        copy_mirror = S == 1u && copy_count[active_seqs[0]] && engine.mirror_active(active_seqs[0], seq_prev_pos[0]);
+#endif
         graph_hit = false;
         KimiEngine::BatchDecodeGraphEntry* launch_match = nullptr;
         KimiEngine::BatchDecodeGraphEntry  cold_entry{};
@@ -4875,6 +5239,14 @@ struct BatchStep {
 #if KIMI_C1_SHORT_UNFUSED
             // For a cached all-decode plan these are already key dimensions: S, row bucket and any_dsa.
             key.flags_bits |= uint32_t(short_decode()) << 7u;
+#endif
+#if KIMI_MLA_LOCAL_MIRROR
+            if (copy_mirror) {
+                key.flags_bits |= 1u << 13u;
+#if !KIMI_MLA_LOCAL_MIRROR_CHECK
+                key.max_own_bkt = 0u;
+#endif
+            }
 #endif
             for (auto& e : engine.batch_graphs) {
                 if (e.key == key) { launch_match = &e; break; }
@@ -4940,6 +5312,12 @@ struct BatchStep {
             note_synced_dsa_scr(&ba, batch_dsa_need_cap, std::min(b_cap, CTX_V6_MAX_TREE_M));
         }
 
+#if KIMI_MLA_LOCAL_MIRROR
+        if (copy_mirror && engine.prepare_mirror(seq_prev_pos[0]) != KIMI_FAST_OK) {
+            if (has_cold_entry && cold_entry.exec) cudaGraphExecDestroy(cold_entry.exec);
+            return fail_fast_closed(KIMI_BATCH_ERR_CUDA, "copy_mirror_fill");
+        }
+#endif
         if (graph_eligible) {
             if (launch_match) {
                 launch_match->last_use = ++engine.batch_graph_tick;
@@ -5150,6 +5528,17 @@ struct BatchStep {
             const SchedStatus ast = sched_v7_abandon_batch(engine.sched, &batch, commit_stream);
             if (ast != SCHED_OK && !commit_oom) cst = ast;
         }
+#if KIMI_MLA_LOCAL_MIRROR
+        if (copy_mirror && cst == SCHED_OK &&
+            engine.append_copy_mirror(seq_prev_pos[0], result.commits[0].accepted_count, n_mla_total,
+                                      commit_stream) != cudaSuccess) cst = SCHED_ERR_CUDA;
+#if KIMI_MLA_LOCAL_MIRROR_CHECK
+        if (copy_mirror && cst == SCHED_OK && ba.mirror_len &&
+            engine.check_mirror_append(sched_v7_get_seq_page_table_dev(engine.sched, active_seqs[0]),
+                                       seq_prev_pos[0], result.commits[0].accepted_count, commit_stream) != cudaSuccess)
+            cst = SCHED_ERR_CUDA;
+#endif
+#endif
         if (batch.tree_log_decode && !engine.finish_side_commit())
             return fail_fast_closed(KIMI_BATCH_ERR_CUDA);
         if (cst == SCHED_ERR_CUDA) return fail_fast_closed(KIMI_BATCH_ERR_CUDA, "sched_commit_cuda");
@@ -5779,6 +6168,13 @@ struct BatchStep::Recorder {
                 }
             }
 
+#if KIMI_MLA_LOCAL_MIRROR
+            if (step.copy_mirror) {
+                const auto rc = engine.attend_copy_mirror(mla_idx, B_grid, mla_base, page_stride,
+                                                          step.max_local_kv_pages, max_own_bkt_arg);
+                if (rc != KIMI_FAST_OK) return fail_body("mla_copy_mirror", l, int32_t(rc));
+            } else
+#endif
             if (in_graph) {
                 // All-decode graph guarantees B_grid <= 16 -> 1 single UU wave with tight max_own_bkt!
                 engine.launch_uu_and_compact_kv(
@@ -6424,6 +6820,9 @@ int32_t KimiEngine::exec_batched_forward_v8(const uint32_t* active_seqs, uint32_
     BatchCommit result{};
     rc = step.verify_and_commit(result);
     if (rc != KIMI_BATCH_OK) return rc;
+#if KIMI_MLA_LOCAL_MIRROR_CHECK
+    if (step.copy_mirror && mirror_report(false) != KIMI_FAST_OK) return KIMI_BATCH_ERR_CUDA;
+#endif
     rc = step.copy_accepted_taps(result);
     if (rc != KIMI_BATCH_OK) return rc;
     return step.publish_results(result);
