@@ -48,7 +48,9 @@ decision-policy version (`7` in the default build). A `v1.4.0` rank and a `v1.5.
 so do two `v1.5.0` builds that differ in any decision-changing setting; the rejecting rank logs every differing field
 by name instead of a bare mismatch. Upgrade all 6 ranks and `kimi-serve` together. The `KIMIV807` NVMe prefix-cache
 key and the default build's fingerprint input are unchanged (pinned by `bench/test_startup_digest_host`), so an
-existing `--nvme-cache-dir` stays valid, and existing `pack_v6` files keep working. Three launch details that
+existing `--nvme-cache-dir` stays valid, and existing `pack_v6` files keep working. The remote-KV row cache reserves
+about `174 MB` more per rank at boot; the pool size the NVMe fingerprint records leaves that reservation out, so the
+fingerprint does not change even when the RAM plan clips the KV pool. Three launch details that
 `v1.4.0` tolerated now stop a rank or a request: a `rank{r}.kimi` that is present but fails to load or validate fails
 `init` instead of falling back to the safetensors; `--verbs` needs exactly two `<dev>[:<gid>]` entries; and a request
 whose `model` is not the served id (`--model-id`, default: the model directory name) gets `404`.
@@ -64,7 +66,7 @@ whose `model` is not the served id (`--model-id`, default: the model directory n
   index contents. The batch arena that wide copies run on is reserved at boot, so whether a copy runs wide no longer
   depends on earlier traffic either.
 - **Measured:** two `speedbench quick` runs in the same boot at `T=0` gave identical outputs on `30/30` prompts; the
-  previous release gave `25/30`.
+  `main` before these changes (`v1.4.0` plus front and packing fixes) gave `25/30`.
 - **What is guaranteed, and what is not ([docs/quality.md](docs/quality.md#4-reproducibility)):** at `T=0`, a request
   that runs alone from admission to its last token gives the same tokens on the same build when it finds the same
   prefix-cache state (no hit, or a hit of the same length, `usage.prompt_tokens_details.cached_tokens`, on blocks the
@@ -97,12 +99,23 @@ whose `model` is not the served id (`--model-id`, default: the model directory n
   Measured on six ranks, same build with the gate on and off: an agent benchmark lane (`RealMark`, `C=1`, `105K`
   context) decoded at **`28.2`** vs `25.8 tok/s` (**`+9.3%`**, `16/16`, `100%` match in both), `speedbench quick`
   median **`33.12`** vs `31.60 tok/s`, and a verbatim-copy task was unchanged (`88-93 tok/s`).
-- **Verify-horizon cost model re-measured (`spec_boost_v7/spec_horizon.hpp`):** the `C=1` horizon now prices a step
-  at `84.6 ms` for six rows plus `5.39 ms` per row (was `94.6` / `7.0 ms`, carried over from `v1.2.0`); the survival
-  gates scale with the cost ratio (`0.861`: exit `0.103`, path entry `0.301`, floor `0.189`). The `--turbo` pair
-  (`75.3` / `4.05 ms`) is unchanged. Only which draft rows are verified changes. Same harness, six ranks, 30-prompt
-  `quick` set: median `32.59` against `31.65 tok/s` on an earlier build of this release, and `32.66` against `32.06` /
-  `31.81 tok/s` on the release candidate; `+0.6%` to `+3.9%` across `0.7K..32K` context.
+- **Remote-KV row cache (`src/remote_kv_cache.h`):** above `2,048` tokens of context a single-sequence step gathers,
+  for each of the `24` sparse-attention (MLA) layers, the KV rows its verify rows selected from the ranks that own
+  them. Consecutive steps select mostly the same rows (`79%` overlap measured), so each rank now keeps the rows it
+  gathered in a fixed pool per layer and fetches only the missing ones: `85.3` to `16.9 MB` on the wire per rank per
+  step. The attention reads the same rows in the same order, so outputs are bit-identical. All ranks split hits and
+  misses with the same device plan and agree on when the cache may be continued; any other step, a failed step or a
+  release of the sequence starts it empty. It reserves about `174 MB` per rank at boot. Measured on six ranks, same
+  boot conditions, same build with the cache on and off, one stream, `256` generated tokens, median step time:
+
+  | Context | `2.3K` | `6.5K` | `16K` | `32K` | `64K` | `128K` |
+  |---|---:|---:|---:|---:|---:|---:|
+  | Cache off | `93.8 ms` | `97.4 ms` | `100.9 ms` | `100.7 ms` | `102.8 ms` | `103.4 ms` |
+  | **Cache on** | **`87.5 ms`** | **`90.0 ms`** | **`93.8 ms`** | **`94.8 ms`** | **`96.3 ms`** | **`97.3 ms`** |
+
+  Steps were `5.9%` to `7.6%` shorter and the token sequences were identical. A check build that recomputes every
+  gathered row independently found `0` differing rows in `125` million across long-context, overlapped and copy
+  workloads, and detects injected faults. `-DKIMI_REMOTE_KV_CACHE=0` builds without it.
 - **Long-context graph cache (`src/engine_batch.cu`):** above `2K` context a `C=1` step runs through a CUDA graph keyed
   on its exact row count. The cache held three graphs shared with the batched path, while one decode uses seven to
   ten widths, so a width change recaptured all `93` layers mid-decode. The `C=1` cache now holds `16` graphs and the
@@ -113,7 +126,9 @@ whose `model` is not the served id (`--model-id`, default: the model directory n
   its own SAM / skeleton-SAM continuation where it scores higher than the DSpark rows it replaces (the row budget is
   unchanged). A return to `C=1` appends only the tokens committed since, instead of re-ingesting the whole history.
   After a prefix-cache hit the cached prefix is ingested on a helper thread during the first prefill pass, so copy
-  drafting works from the first decode step.
+  drafting works from the first decode step. Measured on six ranks, same build with the feature on and off: a
+  verbatim-copy task with two streams ran at `78.4` / `76.6` against `70.2` / `68.4 tok/s` aggregate (`+12%`); four
+  streams were unchanged (about `70-71 tok/s`) and a prose load showed no measurable change.
 - **Committed-only session history:** the `C=1` SAM history holds exactly the committed tokens. Before, a query whose
   history ended with a token equal to the pending root (newlines, brackets) ran one token short.
 - **KDA checkpoints where conversations branch (`sched_v7/prefix_cache.cpp`):** under slot pressure, reclaim used to
@@ -186,18 +201,19 @@ whose `model` is not the served id (`--model-id`, default: the model directory n
 
 ### Build-Time Experiments (Off by Default)
 
-- `-DKIMI_REMOTE_KV_CACHE=1`: experimental per-layer cache of remote KV rows on the `C=1` sharded pass (`+174 MB` per
-  rank); off by default. `_CHECK=1` / `_CHECK=2` add a byte-for-byte cross-check and a positive control.
 - `-DKIMI_PREFILL_ONE_PASS=1`: experimental one prefill pass per follow-up turn with the KDA checkpoints taken inside
   the pass; off by default.
 - `-DKIMI_SPEC_PASSES=2`: experimental second drafter pass, optionally limited to a root-probability band; off by
   default (one pass).
 - `-DKIMI_C1_FUSION_LEGACY=0`: experimental fused all-reduce forms on the `C=1` sharded pass; off by default.
+- `-DKIMI_HORIZON_STEP_MS=<ms> -DKIMI_HORIZON_ROW_MS=<ms>` (and the `KIMI_HORIZON_TURBO_*` pair): the `C=1`
+  verify-horizon cost model as a build flag for experiments; the defaults are unchanged.
+- `-DKIMI_REMOTE_KV_CACHE_CHECK=1`: debug build of the remote-KV row cache that gathers every row a second time and
+  compares; `=2` adds a positive control.
 - Switches that restore the `v1.4.0` behaviour of one change each, for A/B runs: `KIMI_IRLS_PER_SEQ=0`,
   `KIMI_GRAPH_CACHE_LEGACY=1`, `KIMI_C1_RESUME_DRAFT=0`, `KIMI_SAM_COMMITTED_HISTORY=0`, `KIMI_BATCH_SAM_DRAFT=0`,
-  `KIMI_WIDE_COPY_GATE=0` and the `KIMI_HORIZON_*` cost pair (`94.6` / `7.0` for the `v1.4.0` model). Builds that
-  differ in one of these, or in one of the experiments above other than the fused all-reduce forms, refuse to start
-  together. Measurement builds: `-DKIMI_SPEC_STEP_LOG=N` (step log,
+  `KIMI_WIDE_COPY_GATE=0` and `KIMI_REMOTE_KV_CACHE=0`. Builds that differ in one of these, or in one of the
+  experiments above other than the fused all-reduce forms, refuse to start together. Measurement builds: `-DKIMI_SPEC_STEP_LOG=N` (step log,
   [docs/internals.md](docs/internals.md#step-log)), `-DKIMI_BATCH_OVERDRAFT_LOG=1`, `-DDSPARK_IRLS_OBS_LOG=1`.
 
 ### Tests, Gates and Tooling

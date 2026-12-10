@@ -13,6 +13,7 @@ This page is the reference for what the two modes do under the hood. If you only
 - [Startup agreement](#startup-agreement)
 - [Per-sequence drafter state](#per-sequence-drafter-state)
 - [Prefill in chunks and the prefill slice](#prefill-in-chunks-and-the-prefill-slice)
+- [Remote-KV row cache](#remote-kv-row-cache)
 - [Step log](#step-log)
 
 ---
@@ -249,9 +250,8 @@ After the cut:
 
 With the filter on, the `C=1` horizon uses `spec_horizon_turbo_edv_policy()`. It prices extra rows at the `--turbo`
 cost (`75.3 ms` at `M=6` plus `4.05 ms` per row, fitted on the `v1.3.0 --turbo` `quick` run) instead of the default
-`84.6 ms` / `5.39 ms` ([Verify-horizon cost model](#verify-horizon-cost-model)). Its early-exit, path-entry and
-extension-floor survival gates are the reference gates scaled by `(4.05 / 75.3) / (7.0 / 94.6) = 0.727`, against
-`0.861` for the default model.
+`94.6 ms` / `7.0 ms`. It scales the early-exit, path-entry and extension-floor survival gates by the same ratio
+(`0.727`).
 
 - It never verifies fewer rows than the default policy (`0` of `200,000` random trees in `test_spec_horizon_host`).
 - It still stops at `M=12` and at the remaining context / `max_tokens`. The DSpark builder already drafts up to `12`
@@ -438,28 +438,24 @@ Four lossless mechanisms added in `v1.4.0` (all active by default, zero new `KIM
 ## Verify-horizon cost model
 
 **In short:** the `C=1` verify horizon (`spec_boost_v7/spec_horizon.hpp`) chooses how many rows of the draft tree the
-target verifies by maximizing modeled tokens per millisecond. The cost it uses is the measured step time.
+target verifies by maximizing modeled tokens per millisecond. The cost model is a build setting.
 
 - The modeled step time for `m` rows is `step_ms + (launch_rows(m) - launch_rows(6)) * row_ms`, where `launch_rows`
   rounds up to the static graph buckets `{1, 4, 6, 8, 10, 12, 16}` below `2,048` tokens of context and is the
   exact row count above.
-- Default `step_ms = 84.6`, `row_ms = 5.39`: a least-squares fit of step time on verified rows over the short
-  `speedbench quick` prompts on six ranks (`52.3 + 5.39 ms` per row, `84.6 ms` at six rows). `v1.2.0` to `v1.4.0` used
-  `94.6` / `7.0`.
-- The early-exit, path-entry and extension-floor survival gates were tuned at the `v1.2.0` ratio `7.0 / 94.6`
-  (`0.12` / `0.35` / `0.22`). They are scaled by the ratio of the built model to that one: `0.861` in the default
-  build, so `0.103` / `0.301` / `0.189`.
-- `--turbo` with Foveated-EDV uses its own pair, `75.3` / `4.05 ms` ([Verify horizon](#verify-horizon)).
+- Defaults: `step_ms = 94.6`, `row_ms = 7.0` (the step at six rows and the cost of each further row, carried over from
+  `v1.2.0`), with the early-exit, path-entry and extension-floor survival gates `0.12` / `0.35` / `0.22`. `--turbo`
+  with Foveated-EDV uses its own pair, `75.3` / `4.05 ms` ([Verify horizon](#verify-horizon)).
+- The four constants are build flags for experiments (`make EXTRA_CXXFLAGS="-DKIMI_HORIZON_STEP_MS=...
+  -DKIMI_HORIZON_ROW_MS=..."`, and `KIMI_HORIZON_TURBO_STEP_MS` / `_ROW_MS`). With another pair the survival gates
+  scale by the ratio of its `row_ms / step_ms` to `7.0 / 94.6`.
 - Only the set of verified draft rows changes with the cost model; the target verifies every row it is given.
-- The four constants are build flags (`make EXTRA_CXXFLAGS="-DKIMI_HORIZON_STEP_MS=... -DKIMI_HORIZON_ROW_MS=..."`, and
-  `KIMI_HORIZON_TURBO_STEP_MS` / `_ROW_MS`) for A/B runs. Their exact bit patterns are part of the startup agreement,
-  so builds with different values refuse to start together.
-- `spec_boost_v7/test_spec_horizon_host` pins the decision table of the default model and of the `v1.4.0` model
-  (`94.6` / `7.0`) on the same code, and checks that only the ratio `row_ms / step_ms` matters.
+- The exact bit patterns of the four constants are part of the startup agreement, so builds with different values
+  refuse to start together, and the rejecting rank names `horizon_step_ms_bits` and `horizon_row_ms_bits`
+  ([Startup agreement](#startup-agreement)).
+- `spec_boost_v7/test_spec_horizon_host` pins the default model's decision table and checks that only the ratio
+  `row_ms / step_ms` matters; `make test-host-horizon-variant` builds the host tests with another pair.
   `./test_spec_horizon_host --table STEP_MS ROW_MS` prints how another pair would change the choices.
-- Measured on six ranks with the 30-prompt `quick` set, same harness: median `32.59` against `31.65 tok/s` with the old
-  pair on an earlier build of this release, and `32.66` against `32.06` / `31.81 tok/s` on the release candidate;
-  `+0.6%` to `+3.9%` across `0.7K..32K` context.
 
 ---
 
@@ -514,8 +510,8 @@ when the stored KV and KDA formats are unchanged:
 
 The rejecting rank prints `Startup config digest MISMATCH vs rank 0, differing fields:` and then one line per field
 (array fields per word) with the local and rank-0 values, for example
-`horizon_step_ms_bits: local=0x42bd3333 (1119695667) r0=0x42a93333 (1118384947)` between a build with the `v1.4.0` horizon model and
-a default build. Rank 0 logs the rejection and every rank stops.
+`horizon_step_ms_bits: local=0x42a93333 (1118384947) r0=0x42bd3333 (1119695667)` when the rejecting rank was built
+with `-DKIMI_HORIZON_STEP_MS=84.6` and rank 0 with the default. Rank 0 logs the rejection and every rank stops.
 
 ---
 
@@ -577,6 +573,76 @@ that runs alone drafts the same way whatever the server handled before it.
 - Measured on six ranks: a cold `2.9K`-token prompt sent `20 s` into a cold `92K`-token prefill got its first token
   after `14.9 s`; a request sent right after a client abandoned a cold `92K`-token prefill started within `3.8 s`; a
   `/health_generate` probe during the long prefill answered `200` in `9.2 s`.
+
+---
+
+## Remote-KV row cache
+
+**In short:** on the long-context single-sequence path each rank keeps the KV rows it gathered from other ranks in
+the previous step and fetches only the rows it does not have yet (`src/remote_kv_cache.h`). Outputs are
+bit-identical; steps are shorter.
+
+### What is cached
+
+- Above `2,048` tokens of context a `C=1` step runs the sharded pass: for each of the `24` sparse-attention (MLA)
+  layers, the verify rows select committed keys, and the union of those keys is gathered from the ranks that own their
+  KV rows (`576` BF16 values, `1,152 B` per row).
+- Each rank keeps the rows it gathered in a fixed pool of `6,144` rows per layer. A row stays in the slot it was
+  gathered into until it leaves the cache. A step keeps the rows its union still selects, gathers only the missing
+  ones into free slots, and the attention reads every row of the union in the same order through a remap.
+- A union larger than the pool takes the old path for that layer (the whole union is gathered) and empties the
+  layer's cache.
+
+### Why it helps
+
+Consecutive steps select mostly the same rows. On `1,764` steps at `2.3K..64K` context, `79%` of a step's union was
+already in the previous step's union. Counted the way the gather sends it (rounds padded to the busiest owner), that
+takes the traffic from `85.3` to `16.9 MB` per rank per step.
+
+Measured on six ranks, same boot conditions, same build with the cache on and off, one stream, `256` generated
+tokens, median step time:
+
+| Context | `2.3K` | `6.5K` | `16K` | `32K` | `64K` | `128K` |
+|---|---:|---:|---:|---:|---:|---:|
+| Cache off | `93.8 ms` | `97.4 ms` | `100.9 ms` | `100.7 ms` | `102.8 ms` | `103.4 ms` |
+| Cache on | `87.5 ms` | `90.0 ms` | `93.8 ms` | `94.8 ms` | `96.3 ms` | `97.3 ms` |
+
+The token sequences were identical.
+
+### How the ranks stay in agreement
+
+- **The plan.** One CTA per layer splits the union into hits and misses from inputs that are identical on every rank
+  (the union, the layer's cache state and the epoch), with no rank-local input and no order-dependent atomics, so the
+  split and the slot of every row are the same everywhere. `bench/test_remote_kv_cache_host.cpp` runs the same steps
+  on the host.
+- **The ticket.** A host-side ticket decides, identically on every rank, whether a step may continue the cached
+  state. It may only if it is a `C=1` decode step of the sequence the state was built for, and the single-sequence
+  working-state stamp (`c1_work_gen`) has not moved since that sequence's previous successful step that ran the
+  sharded pass. Every step starts with the ticket invalid and makes it valid only when it succeeds. A failure after
+  the pass was launched stops the mesh, so no later step can plan from tickets that differ between ranks.
+- **What empties it.** Any step that may not continue moves the epoch, and a layer whose state carries another epoch
+  is read as empty: a step of another sequence, a batched step, a prefill chunk or any other writer of the working
+  state, a failed step, and the release of the sequence (its layer headers are cleared too). The rows behind a key
+  never change while the sequence lives, and the cache never outlives the sequence, so a reused page can never serve
+  an old row.
+
+### Cost, switches and checks
+
+- **Memory:** about `174 MB` per rank (`24 x 6,144` rows of `1,152 B` plus the plan state), reserved in the batch
+  arena at boot on a multi-rank mesh and counted in the RAM plan. The KV-pool size that enters the NVMe fingerprint
+  leaves this reservation out, so the fingerprint is the same with and without the cache.
+- **Build without it:** `make EXTRA_CXXFLAGS=-DKIMI_REMOTE_KV_CACHE=0`. The setting is StartupDigest `config_flags`
+  bit `1`, so builds with and without the cache refuse to start together.
+- **Check build:** `-DKIMI_REMOTE_KV_CACHE_CHECK=1` also gathers the whole union the old way into separate scratch and
+  compares every union row and every attention input entry with it on the device (`config_flags` bit `2`; slow). It
+  prints a `[rkv-check]` line after the first pass, every `64` passes, whenever a mismatch count changes and at
+  release, with `passes`, `layer_plans`, `entries`, `entry_mismatches`, `rows`, `row_mismatches`, `hit_rows`,
+  `gathered_rows` (and their share of the union rows), `identity_layers` (layers that took the old path) and
+  `injected`, plus the layer, row and key of the first differing row. A pass whose counters cannot be read fails the
+  step and stops the mesh. `=2` also flips one bit of an attention input row every `64` layer plans as a positive
+  control, which the check must report (`config_flags` bit `3`).
+- **Validation:** the check build found `0` differing rows in `125` million across long-context, overlapped and copy
+  workloads, and detects injected faults.
 
 ---
 

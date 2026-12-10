@@ -397,7 +397,9 @@ mixed `v1.4.0` / `v1.5.0` cluster fails closed at the startup handshake. Two `v1
 decision-changing build flags fail the same way. The rejecting rank logs `Startup config digest MISMATCH vs rank 0,
 differing fields:` followed by one line per field. The on-disk NVMe prefix cache key stays `KIMIV807` and the default
 build's fingerprint is unchanged, so an existing `--nvme-cache-dir` stays valid. Existing `pack_v6` files keep working
-without repacking.
+without repacking. The remote-KV row cache ([internals.md](internals.md#remote-kv-row-cache)) reserves about `174 MB`
+more per rank at boot; the NVMe fingerprint leaves that reservation out, so the cache directory stays valid even when
+the RAM plan clips the KV pool.
 
 1. Stop all 6 ranks.
 2. Put the same `v1.5.0` `libkimi_fast.so` and `kimi-serve` on every node.
@@ -613,6 +615,11 @@ On NVIDIA GB10, the Linux page cache and GPU memory share the same 128 GB LPDDR5
 
 These figures include the prefill replicas (`+3.30 GiB`/rank) and `92/92` decode MoE sign factoring
 (`15.39 MiB`/rank).
+
+**Remote-KV row cache.** The default build reserves about `174 MB` per rank at boot for the cache of gathered remote
+KV rows on the long-context single-sequence path ([internals.md](internals.md#remote-kv-row-cache)). The free-RAM
+figures above were measured before it existed. `make EXTRA_CXXFLAGS=-DKIMI_REMOTE_KV_CACHE=0` builds without it; all
+6 ranks must use the same setting.
 
 **Prefill replicas.** To speed up prompt reading, each rank keeps a copy of its peers' `shared_k2` and router shards
 when every rank has room.

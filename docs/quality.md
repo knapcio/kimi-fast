@@ -36,6 +36,7 @@ Within the engine's precision contract above, the following optimizations preser
    - Per-64-token-sub-page box + ball certificates (8-bit codes inside the page box, each verified against the exact device decode) give a strict FP32 upper bound on each sub-page's maximum DSA score. A sub-page is pruned only when its upper bound is strictly below the exact 2048th score of an already-scored seed set.
    - Verified **`0/2048` diffs** on every row (`M = 1/6/8`, with and without staged ancestors) against exhaustive FP32 top-2048 over the same scores. The regimes were page-topic keys (`90.6%` pruned at `1M`), temporal topic segments (`87.6%`), real layer-3 weight projections, shuffled random worst-case keys (`0%`), 1-ULP adversarial near-ties and all-equal ties, at `8K`, `64K`, `262K` (+partial pages) and `1M` 6-way sharded (ranks 0/3/5).
    - An independent CPU check confirms that every committed key lies inside its decoded box and ball. Incremental ingest/commit bounds match a full rebuild bit-for-bit.
+   - The remote-KV row cache of the long-context single-sequence path (`src/remote_kv_cache.h`) only changes which KV rows travel over the network: the attention reads the same rows in the same order. Its check build (`-DKIMI_REMOTE_KV_CACHE_CHECK=1`), which gathers every row a second time and compares, found `0` differing rows in `125` million across long-context, overlapped and copy workloads, and reports deliberately injected faults (`=2`).
    - 6-way split-KV FP32 log-sum-exp merge distinguishes empty shards (`l = 0, m = -inf`) from corrupted shards and propagates `NaN` rather than silently masking faults.
 3. **Continuous Batching, Deterministic TP6 Reclaim & Radix Prefix-Tree Cache (`sched_v7/`):**
    - Interleaved `C = 1..16` heterogeneous batches (mixing chunked prefill and branching decode with mid-flight cancellations) match isolated single-sequence runs on the same kernel path with `0` bit-diffs across KDA state, conv state, MLA KV pages, and Philox RNG state.
@@ -89,7 +90,7 @@ published. Its draft trees, verify widths and step boundaries then depend only o
 estimator and the copy index belong to the sequence, the copy index is a pure function of the committed tokens, and
 whether a copy is verified as one wide step depends only on those tokens
 ([internals.md](internals.md#per-sequence-drafter-state)). Measured on six ranks: two `speedbench quick` runs
-(`30` prompts, `T = 0`) in the same boot gave identical outputs on `30/30` prompts (`v1.4.0`: `25/30`).
+(`30` prompts, `T = 0`) in the same boot gave identical outputs on `30/30` prompts (`main` before `v1.5.0`: `25/30`).
 
 **Not guaranteed.**
 
