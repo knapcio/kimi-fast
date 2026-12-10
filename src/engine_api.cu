@@ -88,6 +88,9 @@ KimiEngine::~KimiEngine() {
     if (d_out_tokens) cudaFree(d_out_tokens);
     if (h_pinned_edv_path_prob) cudaFreeHost(h_pinned_edv_path_prob);
     if (d_edv_path_prob) cudaFree(d_edv_path_prob);
+#if KIMI_TURBO_BATCH_EDV
+    if (d_edv_segs) cudaFree(d_edv_segs);
+#endif
     if (h_pinned_state) cudaFreeHost(h_pinned_state);
     if (d_state) cudaFree(d_state);
     if (act_dev_ptr) cudaFree(act_dev_ptr);
@@ -750,7 +753,27 @@ struct EngineInit {
                              "row 0 exact; EDV-aware C=1 verify horizon; requests that commit a filtered draft row "
                              "skip the prefix caches\n", edv_max_u, eng->edv_renorm ? "renormalized" : "not renormalized");
             }
+#if KIMI_TURBO_BATCH_EDV
+            // Batched-step table of armed streams (zeroed: no stream armed until a batched step uploads one).
+            if (cudaMalloc(&eng->d_edv_segs, sizeof(kimi::MoeEdvSegments)) != cudaSuccess ||
+                cudaMemset(eng->d_edv_segs, 0, sizeof(kimi::MoeEdvSegments)) != cudaSuccess) {
+                std::fprintf(stderr, "[kimi_fast r%u] --turbo batched Foveated-EDV table allocation failed\n", cfg->rank);
+                delete eng;
+                return KIMI_FAST_ERR_OOM;
+            }
+            if (cfg->rank == 0u) {
+                std::fprintf(stderr, "[turbo r0] batched Foveated-EDV ON (KIMI_TURBO_BATCH_EDV=1): each drafted stream "
+                             "of a batched step gets the C=1 filter on its own rows (cap %u per stream), root rows exact\n",
+                             edv_max_u);
+            }
+#endif
         }
+#if KIMI_TURBO_CMS_WIDE
+        if (cfg->rank == 0u) {
+            std::fprintf(stderr, "[turbo r0] BF16-wire c_ms wide (KIMI_TURBO_CMS_WIDE=1): up to %u rows per call on the "
+                         "FP32 routed c_ms grid\n", COMM_V5_MS_BF16W_MAX_ROWS);
+        }
+#endif
         return KIMI_FAST_OK;
     }
 
@@ -1238,6 +1261,14 @@ struct EngineInit {
             local_d.config_flags |= kimi::kStartupConfigOnePassForceRedo |
                                     (uint32_t(KIMI_PREFILL_ONE_PASS_FORCE_REDO) << kimi::kStartupConfigOnePassForceRedoShift);
         }
+#if KIMI_TURBO_CMS_WIDE
+        // --turbo BF16-wire c_ms call shape (rows per call, grid): other collectives, same output bits.
+        if (eng->cms_bf16) local_d.config_flags |= kimi::kStartupConfigTurboCmsWide;
+#endif
+#if KIMI_TURBO_BATCH_EDV
+        // --turbo batched Foveated-EDV: other draft-row outputs and a per-layer filter launch in batched steps.
+        if (eng->turbo && eng->edv_max_u > 0u) local_d.config_flags |= kimi::kStartupConfigTurboBatchEdv;
+#endif
         const kimi::MoeDecodeWhtTable& wht = eng->moe_dec_wht;
         const uint32_t nl = std::min<uint32_t>(eng->num_layers, KIMI_NUM_LAYERS);
         for (uint32_t l = 0u; l < nl; l++) {

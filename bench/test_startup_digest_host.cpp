@@ -308,6 +308,8 @@ void test_fingerprint_invariance() {
              d.config_flags |= kimi::kStartupConfigRemoteKvCache | kimi::kStartupConfigRemoteKvCacheCheck |
                                kimi::kStartupConfigRemoteKvCacheCorrupt;
          }},
+        {"--turbo BF16-wire c_ms wide", [](StartupDigest& d) { d.config_flags |= kimi::kStartupConfigTurboCmsWide; }},
+        {"--turbo batched EDV", [](StartupDigest& d) { d.config_flags |= kimi::kStartupConfigTurboBatchEdv; }},
         {"layer 7 unfactored", [](StartupDigest& d) {
              d.moe_wht_in_layers[0] &= ~(1u << 7u);
              d.moe_wht_out_layers[0] &= ~(1u << 7u);

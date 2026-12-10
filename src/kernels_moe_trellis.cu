@@ -144,6 +144,9 @@ static constexpr uint32_t MOE_EDV_KEPT    = 1u << 17;  // s_info: candidate that
 // Dispatch kernel edv_ctrl flag (above every valid cap): keep the sanitized draft-row gates, no renormalization.
 static constexpr uint32_t MOE_EDV_CTRL_KEEP_GATES = 1u << 31;
 
+// Inst only separates the shared scratch of different kernels (each instantiation has its own static arrays, so a
+// kernel that is the only user keeps them kernel-local); the code is the same for every Inst.
+template <uint32_t Inst = 0u>
 __device__ __forceinline__ void moe_edv_filter(
     uint32_t tid, uint32_t M, const float* __restrict__ path_prob, uint32_t max_u, bool renorm,
     uint32_t* __restrict__ topk_ids, float* __restrict__ topk_gates, uint32_t& e, float& g)
@@ -422,6 +425,53 @@ void launch_moe_group_dispatch(
                      pre ? wht->x_wht : static_cast<float*>(nullptr),
                      static_cast<const float*>(nullptr), 0u);
 }
+
+#if KIMI_TURBO_BATCH_EDV
+// ============================================================================
+// 1a'. --turbo Foveated-EDV for batched steps: one 256-thread CTA per armed stream runs moe_edv_filter on that
+//      stream's picks alone. Thread t holds the stream's pick t (row t / 16 of the stream, slot t % 16), exactly the
+//      thread layout the dispatch kernel gives a C=1 verify of the same rows (rows are 16-aligned, so every half-warp
+//      row sum and pin butterfly sees the same lanes), with the same cap, path_prob and renormalization: the
+//      rewritten picks equal that verify's bit for bit. The root row (row 0 of the stream) is never touched. Streams
+//      are disjoint row ranges, so CTAs write disjoint picks.
+// ============================================================================
+__global__ __launch_bounds__(256)
+void kimi_moe_edv_filter_segments_kernel(uint32_t* __restrict__ topk_ids, float* __restrict__ topk_gates,
+                                         const MoeEdvSegments* __restrict__ segs, uint32_t edv_ctrl)
+{
+    pdl_wait();
+    pdl_launch_dependents();  // the dispatch's pdl_wait still waits for this grid to finish
+    const uint32_t s = blockIdx.x;
+    if (s >= segs->n_seg) return;
+    const uint32_t r0 = segs->row_start[s];
+    const uint32_t m  = segs->row_count[s];
+    if (m < 2u || m > KIMI_MAX_DECODE_M || r0 + m > KIMI_MOE_WIDE_ROWS || segs->path_prob[r0] != 1.0f) return;
+    const uint32_t tid = threadIdx.x;
+    uint32_t* ids = topk_ids + r0 * KIMI_TOP_K;
+    float* gates  = topk_gates + r0 * KIMI_TOP_K;
+    uint32_t e = MOE_EDV_DROPPED;
+    float g = 0.0f;
+    if (tid < m * KIMI_TOP_K) {
+        e = ids[tid];
+        g = gates[tid];
+    }
+    moe_edv_filter<1u>(tid, m, segs->path_prob + r0, edv_ctrl & ~MOE_EDV_CTRL_KEEP_GATES,
+                       (edv_ctrl & MOE_EDV_CTRL_KEEP_GATES) == 0u, ids, gates, e, g);
+}
+
+void launch_moe_edv_filter_segments(
+    uint32_t* topk_ids, float* topk_gates, const MoeEdvSegments* segs, uint32_t max_segs, uint32_t edv_max_u,
+    bool edv_renorm, bool pdl, cudaStream_t stream)
+{
+    if (topk_ids == nullptr || topk_gates == nullptr || segs == nullptr || max_segs == 0u || edv_max_u == 0u) return;
+    const uint32_t grid = (max_segs < KIMI_MOE_EDV_MAX_SEGS) ? max_segs : KIMI_MOE_EDV_MAX_SEGS;
+    // Same control word as launch_moe_group_dispatch.
+    const uint32_t ctrl = (edv_max_u < MOE_EDV_CTRL_KEEP_GATES ? edv_max_u : MOE_EDV_CTRL_KEEP_GATES - 1u) |
+                          (edv_renorm ? 0u : MOE_EDV_CTRL_KEEP_GATES);
+    (void)launch_pdl_if(pdl, dim3(grid), dim3(256u), 0u, stream, kimi_moe_edv_filter_segments_kernel,
+                        topk_ids, topk_gates, segs, ctrl);
+}
+#endif
 
 // One thread per (expert, 128-block): block b0 (signed) of gate_su / up_su / down_sv, the value every
 // verified expert block equals up to the layer sign vector. Padding halves are zeroed. A compact expert

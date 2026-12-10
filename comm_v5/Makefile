@@ -11,9 +11,13 @@ NVCCFLAGS := -O3 -std=c++17 -gencode arch=$(ARCH),code=$(CODE) -I. --expt-relaxe
              --ptxas-options=-v -Xcompiler -fPIC -Xcompiler -Wall -Xcompiler -Wextra -lineinfo
 CXXFLAGS  := -O3 -std=c++17 -I. -I$(CUDA_HOME)/include -fPIC -Wall -Wextra
 LDFLAGS   := -L$(CUDA_HOME)/lib64 -L$(CUDA_HOME)/lib64/stubs -lcuda -libverbs -lpthread
-
 # Build switches shared with libkimi_fast (passed by the top-level Makefile: -DKIMI_MOE_DOWN_Q1417=1 selects the
 # Q14.17 routed c_ms fold). A change of EXTRA_CXXFLAGS rebuilds the CUDA objects (build/extra_cxxflags.stamp).
+# EXTRA_CXXFLAGS reach the CUDA objects and the test, e.g. the --turbo BF16-wire c_ms limits:
+#   make EXTRA_CXXFLAGS=-DKIMI_TURBO_CMS_WIDE=1  (up to 100 BF16 rows per call on the FP32 routed c_ms grid; default 0:
+#        16 rows on min(rows, 4) CTAs; kimi_comm_v5.h)
+# The top-level build passes its own EXTRA_CXXFLAGS and always recurses here; the flag stamp is rewritten whenever the
+# flags differ from the last build, so the objects are rebuilt exactly on a flag change.
 EXTRA_CXXFLAGS ?=
 NVCCFLAGS += $(EXTRA_CXXFLAGS)
 FLAGS_STAMP := build/extra_cxxflags.stamp

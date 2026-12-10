@@ -364,6 +364,9 @@ struct BatchHostStaging {
     uint32_t tap_dst_slot[SCHED_MAX_BATCH_ROWS];
     uint32_t tap_dst_pos[SCHED_MAX_BATCH_ROWS];
     BatchReadback readback;
+#if KIMI_TURBO_BATCH_EDV
+    MoeEdvSegments edv_segs;  // --turbo batched EDV table of the step (BatchStep::stage_edv_segments)
+#endif
 };
 
 static inline uint32_t dsa_blks_bucket(uint32_t blks) {
@@ -937,6 +940,11 @@ struct KimiEngine {
     float*         h_pinned_edv_path_prob = nullptr;
     uint32_t       edv_max_u = 0u;
     bool           edv_renorm = true;  // kimi::turbo_edv_renorm() of this build (meaningful only with edv_max_u > 0)
+#if KIMI_TURBO_BATCH_EDV
+    // --turbo batched Foveated-EDV (null without --turbo or with KIMI_TURBO_EDV_MAX_U=0): the armed streams of the
+    // current batched step, uploaded with its step metadata; every MoE layer of the step filters them.
+    MoeEdvSegments* d_edv_segs = nullptr;
+#endif
     // --turbo only: the routed c_ms AllReduce (COMM_V5_SLOT_MOE_SHARED_AR) sends BF16 instead of FP32
     // (kimi_comm_v5_ar_bf16w_routed_norm_quant_fused); false keeps the default FP32 wire and kernels.
     bool           cms_bf16 = false;
