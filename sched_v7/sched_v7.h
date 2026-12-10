@@ -56,7 +56,18 @@ extern "C" {
 #ifndef KIMI_WIDE_COPY_GATE
 #define KIMI_WIDE_COPY_GATE 1
 #endif
+// Route a selected singleton decoder through C=1 while other sequences are resident.
+#ifndef KIMI_LONE_DECODER_FAST_PATH
+#define KIMI_LONE_DECODER_FAST_PATH 0
+#endif
+#if KIMI_LONE_DECODER_FAST_PATH != 0 && KIMI_LONE_DECODER_FAST_PATH != 1
+#error "KIMI_LONE_DECODER_FAST_PATH must be 0 or 1"
+#endif
+#if KIMI_LONE_DECODER_FAST_PATH
+#define SCHED_V7_DECISION_POLICY_VERSION ((KIMI_WIDE_COPY_GATE) ? 114u : 115u)
+#else
 #define SCHED_V7_DECISION_POLICY_VERSION ((KIMI_WIDE_COPY_GATE) ? 8u : 9u)
+#endif
 //
 // One prefill pass per follow-up turn (compile time, `-DKIMI_PREFILL_ONE_PASS=0|1`, default 1; prefill_plan.h).
 // 1: once the rest of a sharded-path prompt fits in one chunk it runs as one forward pass, with the KDA checkpoints of

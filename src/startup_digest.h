@@ -51,7 +51,7 @@ struct StartupDigest {
     int32_t  decode_split_shared;
     uint32_t batch_digest_interval;
     uint32_t batch_spec_cfg;
-    // ---- Fields below are compared at startup but never enter the NVMe fingerprint. ----
+    // ---- Fields below are outside the hashed layout. The canonicalizer encodes arithmetic flags above. ----
     // C=1 verify-horizon cost model (spec_horizon.hpp), exact IEEE-754 bit patterns.
     uint32_t horizon_step_ms_bits;
     uint32_t horizon_row_ms_bits;
@@ -84,6 +84,7 @@ constexpr uint32_t kStartupConfigRemoteKvCacheCorrupt = 1u << 3;  // KIMI_REMOTE
 // Test build that redoes merged C=1 prefill passes with the chunk plan (KIMI_PREFILL_ONE_PASS_FORCE_REDO > 0): it runs
 // other passes and collectives, but publishes the chunk plan's states, so it stays out of the NVMe fingerprint.
 constexpr uint32_t kStartupConfigOnePassForceRedo = 1u << 4;
+constexpr uint32_t kStartupConfigLoneDecoder = 1u << 5;  // Static MLA uses the paged kernel's softmax sentinel.
 constexpr uint32_t kStartupConfigOnePassForceRedoShift = 16u;  // bits 16..31: its period N (1..65535)
 
 constexpr size_t kStartupDigestFingerprintBytes = offsetof(StartupDigest, horizon_step_ms_bits);
@@ -150,6 +151,7 @@ inline StartupDigest startup_digest_fingerprint_input(const StartupDigest& d, co
     fp.spec_dyn_m8_bits = 0x3f800000u;
     fp.batch_spec_cfg = (fp.batch_spec_cfg & ~0xFFFFu) | (k.max_decode_m << 8u) | 6u;
     fp.spec_dyn_m     &= 1u;
+    if (d.config_flags & kStartupConfigLoneDecoder) fp.spec_dyn_m |= 2u;  // Stored decode state can differ.
     fp.opt_flags      &= ~(1u << 10u);  // per-sequence SAM drafting in batched steps: draft-only
     fp.sharded_kv     &= (1u | (0x7FFu << 18u));
     fp.sched_ready    &= (1u | (0xFFu << 3u) | (1u << 12u) | (1u << 13u) | (1u << 14u) | (1u << 15u) |

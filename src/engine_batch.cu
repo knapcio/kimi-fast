@@ -136,11 +136,13 @@ static void log_graph_capture(const KimiEngine& e, const char* which, const Kimi
                  (unsigned long long)s.replays, free_s);
 }
 
+#if !KIMI_LONE_DECODER_FAST_PATH
 // Rank-uniform synced DSA scratch watermark keyed by BatchExecArena*.
 // Updated ONLY at cross-rank lockstep agreement points so det_need_ctrl_sync,
 // graph-cache invalidation, and BatchGraphKey stay strictly identical across all ranks.
 static std::mutex g_synced_dsa_scr_mu;
 static std::unordered_map<const BatchExecArena*, std::pair<uint32_t, uint32_t>> g_synced_dsa_scr_map;
+#endif
 
 uint32_t aligned_dsa_scr_cap(uint32_t need_keys) {
     uint32_t cap = std::max<uint32_t>(4096u, need_keys);
@@ -152,6 +154,19 @@ uint32_t aligned_dsa_scr_rows(uint32_t need_rows) {
     return std::min<uint32_t>(rows, BatchExecArena::MAX_B);
 }
 
+#if KIMI_LONE_DECODER_FAST_PATH
+uint32_t get_synced_dsa_scr_cap(const BatchExecArena* ba) { return ba->synced_keys; }
+uint32_t get_synced_dsa_scr_rows(const BatchExecArena* ba) { return ba->synced_rows; }
+
+void note_synced_dsa_scr(const BatchExecArena* ba, uint32_t need_keys, uint32_t need_rows) {
+    ba->synced_keys = std::max(ba->synced_keys, aligned_dsa_scr_cap(need_keys));
+    ba->synced_rows = std::max(ba->synced_rows, aligned_dsa_scr_rows(need_rows));
+}
+
+void reset_synced_dsa_scr(const BatchExecArena* ba) {
+    ba->synced_keys = ba->synced_rows = 0u;
+}
+#else
 uint32_t get_synced_dsa_scr_cap(const BatchExecArena* ba) {
     std::lock_guard<std::mutex> lk(g_synced_dsa_scr_mu);
     auto it = g_synced_dsa_scr_map.find(ba);
@@ -177,6 +192,7 @@ void reset_synced_dsa_scr(const BatchExecArena* ba) {
     std::lock_guard<std::mutex> lk(g_synced_dsa_scr_mu);
     g_synced_dsa_scr_map.erase(ba);
 }
+#endif
 
 // Extended comm_v5_ext launchers (defined in src/kimi_comm_v5_ext.cu)
 void launch_comm_v5_up_allgather_add_residual_f32_pf(
@@ -2345,6 +2361,15 @@ bool KimiEngine::ensure_batch_arena_ready(bool need_moe_sc) {
     }
     if (need_moe_sc && !batch_arena.ensure_moe_sc()) return false;
     if (!batch_arena_ptrs_bound && sched) {
+#if KIMI_LONE_DECODER_FAST_PATH
+        // The boot arena vote covers host storage needed on a cold C=1 mirror or graph switch.
+        try {
+            batch_arena.tmp_pages_buf.resize(size_t(enforced_pages) + 2u);
+            reserve_batch_graphs(*this);
+        } catch (const std::bad_alloc&) {
+            return false;
+        }
+#endif
         auto& hs = *batch_arena.h_staging;
         for (uint32_t s = 0u; s < SCHED_MAX_SEQS; s++) {
             hs.sched_pt_ptrs[s] = (s < sched_v7_max_seqs_bound())
@@ -2739,11 +2764,20 @@ bool KimiEngine::sync_sched_pages_to_ctx_pools_sharded(uint32_t seq_id, uint32_t
         ba.h_staging->meta.n_lp[0] = n_lp;
         const uint32_t* gpages_ptr = ba.d_gpages;
         uint32_t zero = 0u, one = 1u;
+#if KIMI_LONE_DECODER_FAST_PATH
+        if (cudaMemcpyAsync(ba.uu_seq_gpages_ptrs, &gpages_ptr, sizeof(const uint32_t*), cudaMemcpyHostToDevice, st) != cudaSuccess ||
+            cudaMemcpyAsync(ba.uu_seq_n_gp, &n_lp, sizeof(uint32_t), cudaMemcpyHostToDevice, st) != cudaSuccess ||
+            cudaMemcpyAsync(ba.uu_row_seq, &zero, sizeof(uint32_t), cudaMemcpyHostToDevice, st) != cudaSuccess ||
+            cudaMemcpyAsync(ba.uu_row_mode, &one, sizeof(uint32_t), cudaMemcpyHostToDevice, st) != cudaSuccess ||
+            cudaMemcpyAsync(ba.uu_row_comm, &num_tokens, sizeof(uint32_t), cudaMemcpyHostToDevice, st) != cudaSuccess)
+            return false;
+#else
         cudaMemcpyAsync(ba.uu_seq_gpages_ptrs, &gpages_ptr, sizeof(const uint32_t*), cudaMemcpyHostToDevice, st);
         cudaMemcpyAsync(ba.uu_seq_n_gp, &n_lp, sizeof(uint32_t), cudaMemcpyHostToDevice, st);
         cudaMemcpyAsync(ba.uu_row_seq, &zero, sizeof(uint32_t), cudaMemcpyHostToDevice, st);
         cudaMemcpyAsync(ba.uu_row_mode, &one, sizeof(uint32_t), cudaMemcpyHostToDevice, st);
         cudaMemcpyAsync(ba.uu_row_comm, &num_tokens, sizeof(uint32_t), cudaMemcpyHostToDevice, st);
+#endif
         if (!ba.mark_h2d_dma(st)) return false;
 
         build_c1_sharded_page_tables_kernel<<<1, 256, 0, st>>>(
@@ -2820,6 +2854,9 @@ bool KimiEngine::sync_sched_pages_to_ctx_pools(uint32_t seq_id, uint32_t num_tok
         c1_copy_sched_pages_to_ctx_kernel<<<dim3(gx, uint32_t(n_mla)), 256, 0, st>>>(
             mla_slab, dsa_slab, sched_pt, num_tokens, uint32_t(n_mla), max_lp,
             d_ctx_mla_ptrs, d_ctx_dsa_ptrs);
+#if KIMI_LONE_DECODER_FAST_PATH
+        if (cudaGetLastError() != cudaSuccess) return false;
+#endif
     } else {
         uint32_t need_pages = (num_tokens + SCHED_PAGE_TOKENS - 1u) >> SCHED_PAGE_SHIFT;
         std::vector<uint32_t> pages(need_pages + 4u);

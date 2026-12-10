@@ -19,6 +19,7 @@
 #include <memory>
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -1090,7 +1091,401 @@ static int test_wide_verify() {
     return 0;
 }
 
+#if KIMI_LONE_DECODER_FAST_PATH
+// One staged key in an eight-way split leaves seven empty partials. Each head sees
+// the same finite score (about -2e30) and must reproduce the key's unit latent value.
+static bool lone_mla_extreme(kimi::KimiEngine& e) {
+    constexpr uint32_t width = KIMI_HEADS_TP6 * KIMI_KV_LATENT;
+    const auto one = __float2bfloat16_rn(1.0f);
+    std::vector<__nv_bfloat16> q(width, __float2bfloat16_rn(-2e30f / (512.0f * 0.07216878365f)));
+    std::vector<__nv_bfloat16> kv(CTX_V6_MLA_DIM, one);
+    auto& ba = e.batch_arena;
+    auto* key = ba.stage_mla;
+    KimiStepState step{};
+    step.active_rows = step.ancestor_mask[0] = 1u;
+    CtxV6BatchSeqMlaDesc desc{};
+    desc.d_stage_mla = key;
+    desc.row_count = desc.staged_mla_count = desc.include_staged = 1u;
+    if (cudaDeviceSynchronize() != cudaSuccess ||
+        cudaMemcpy(e.mla_q_nope, q.data(), width * sizeof(one), cudaMemcpyHostToDevice) != cudaSuccess ||
+        cudaMemset(e.mla_q_rope, 0, KIMI_HEADS_TP6 * KIMI_ROPE_DIM * sizeof(one)) != cudaSuccess ||
+        cudaMemcpy(key, kv.data(), kv.size() * sizeof(one), cudaMemcpyHostToDevice) != cudaSuccess ||
+        cudaMemcpy(e.d_state, &step, sizeof(step), cudaMemcpyHostToDevice) != cudaSuccess ||
+        cudaMemcpy(ba.d_batch_mla_descs, &desc, sizeof(desc), cudaMemcpyHostToDevice) != cudaSuccess ||
+        cudaMemset(ba.d_row_seq_map, 0, sizeof(uint32_t)) != cudaSuccess) return false;
+
+    std::vector<__nv_bfloat16> baseline(width), actual(width), expected(width, one);
+    if (ctx_v6_tree_mla_attend_partial_batched(nullptr, 0, ba.d_batch_mla_descs, ba.d_row_seq_map, 1, 1,
+            1, &e.mla_scratch, e.mla_q_nope, e.mla_q_rope, e.mla_out_lat, nullptr, nullptr, 0) != KIMI_FAST_OK ||
+        cudaMemcpy(baseline.data(), e.mla_out_lat, width * sizeof(one), cudaMemcpyDeviceToHost) != cudaSuccess ||
+        std::memcmp(baseline.data(), expected.data(), width * sizeof(one))) return false;
+    for (uint32_t cap : {1u, 2048u}) {
+        if (cudaMemset(e.mla_out_lat, 0, width * sizeof(one)) != cudaSuccess) return false;
+        kimi::launch_mla_dsa_decode(e.mla_q_nope, e.mla_q_rope, nullptr, nullptr, nullptr, cap, 0,
+            e.mla_out_lat, e.d_state, 1, 0, e.mla_part_acc, e.mla_part_ml, key);
+        if (cudaGetLastError() != cudaSuccess ||
+            cudaMemcpy(actual.data(), e.mla_out_lat, width * sizeof(one), cudaMemcpyDeviceToHost) != cudaSuccess ||
+            std::memcmp(actual.data(), baseline.data(), width * sizeof(one))) return false;
+    }
+    return true;
+}
+
+// Both lanes start from the same batched prefill. Keep both resident while one runs
+// to its token limit. Include the mirror flush a subsequent prefill slice would need.
+struct LoneDecodeSample {
+    uint32_t tokens[KIMI_MAX_DECODE_M]{};
+    KimiTokenLogprob logprobs[KIMI_MAX_DECODE_M]{};
+    std::vector<uint16_t> logits;
+    uint32_t drafted = 0, accepted = 0;
+    uint32_t steps = 0;
+    double us = 0;
+};
+
+static bool time_lone_decode(KimiFastHandle* h, uint32_t sid, uint32_t peer, bool fast,
+                             uint32_t pos, uint32_t count, LoneDecodeSample& sample) {
+    auto& e = *h->eng;
+    SchedSeqInfo before{}, after{};
+    if (!count || count > KIMI_MAX_DECODE_M || sched_v7_seq_info(e.sched, peer, &before) != SCHED_OK ||
+        cudaDeviceSynchronize() != cudaSuccess)
+        return false;
+    const auto start = std::chrono::steady_clock::now();
+    uint32_t emitted = 0;
+    bool saw_c1 = false;
+    while (emitted < count) {
+        KimiBatchSeqResult r{};
+        const uint32_t to_page = SCHED_PAGE_TOKENS - (pos + emitted) % SCHED_PAGE_TOKENS;
+        const bool expect_c1 = fast && count - emitted < to_page;
+        const auto* seq_storage = e.batch_seqs[sid].last_logprobs.data();
+        const auto* engine_storage = e.last_step_logprobs.data();
+        int rc = fast ? kimi_fast_batch_step(h, &sid, 1, &r) : e.exec_batched_forward_v8(&sid, 1, &r);
+        if (rc || r.status || r.seq_id != sid || !r.num_tokens || r.num_tokens > count - emitted ||
+            r.kv_pos != pos + emitted + r.num_tokens || (e.c1_mirror_seq_id == sid) != expect_c1)
+            return false;
+        saw_c1 |= e.c1_mirror_seq_id == sid;
+        std::copy_n(r.tokens, r.num_tokens, sample.tokens + emitted);
+        if (e.batch_seqs[sid].top_logprobs) {
+            if (expect_c1 && (e.last_step_logprobs.data() != seq_storage ||
+                              e.batch_seqs[sid].last_logprobs.data() != engine_storage)) return false;
+            uint32_t n = 0;
+            if (kimi_fast_seq_step_logprobs(h, sid, sample.logprobs + emitted, r.num_tokens, &n) ||
+                n != r.num_tokens) return false;
+        }
+        emitted += r.num_tokens;
+        if (bool(r.flags & KIMI_BATCH_RES_FINISHED) != (emitted == count)) return false;
+        sample.drafted += r.drafted_tokens;
+        sample.accepted += r.accepted_draft_tokens;
+        ++sample.steps;
+    }
+    if (fast && (!saw_c1 || e.flush_c1_mirror_to_sched(e.stream_main) != KIMI_BATCH_OK)) return false;
+    if (cudaDeviceSynchronize() != cudaSuccess) return false;
+    sample.us = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - start).count();
+    if (count == 1) {
+        sample.logits.resize(e.vocab_count);
+        if (cudaMemcpy(sample.logits.data(), e.logits_local, e.vocab_count * sizeof(uint16_t),
+                       cudaMemcpyDeviceToHost) != cudaSuccess) return false;
+    }
+    return sched_v7_seq_info(e.sched, peer, &after) == SCHED_OK && before.committed_pos == after.committed_pos &&
+           before.kda_root_slot == after.kda_root_slot && before.kda_root_gen == after.kda_root_gen;
+}
+
+static bool same_device_bytes(const void* a, const void* b, size_t bytes) {
+    std::vector<uint8_t> left(bytes), right(bytes);
+    return cudaMemcpy(left.data(), a, bytes, cudaMemcpyDeviceToHost) == cudaSuccess &&
+           cudaMemcpy(right.data(), b, bytes, cudaMemcpyDeviceToHost) == cudaSuccess && left == right;
+}
+
+// Compare the entire committed KDA / convolution roots and every newly committed MLA / DSA row.
+static bool lone_decode_state_equal(kimi::KimiEngine& e, const uint32_t (&ids)[2], uint32_t pos, uint32_t end) {
+    SchedSeqInfo info[2]{};
+    std::vector<uint32_t> pages[2];
+    for (unsigned i = 0; i < 2; ++i) {
+        uint32_t n = 0;
+        if (sched_v7_seq_info(e.sched, ids[i], &info[i]) != SCHED_OK || info[i].committed_pos != end ||
+            info[i].kda_root_slot == SCHED_INVALID_SLOT) return false;
+        pages[i].resize(info[i].num_kv_pages);
+        if (sched_v7_get_seq_pages_host(e.sched, ids[i], pages[i].data(), info[i].num_kv_pages, &n) != SCHED_OK ||
+            n < (end + SCHED_PAGE_TOKENS - 1) / SCHED_PAGE_TOKENS) return false;
+    }
+    auto same_root = [&](auto* slab, size_t stride) {
+        return slab && same_device_bytes(slab + info[0].kda_root_slot * stride, slab + info[1].kda_root_slot * stride,
+                                         stride * sizeof(*slab));
+    };
+    if (!same_root(sched_v7_get_kda_state_slab(e.sched), e.kda_states.size() * SCHED_KDA_STATE_FLOATS) ||
+        !same_root(sched_v7_get_kda_conv_slab(e.sched), e.kda_states.size() * SCHED_KDA_CONV_ELEMS)) return false;
+    while (pos < end) {
+        const uint32_t lp = pos / SCHED_PAGE_TOKENS, off = pos % SCHED_PAGE_TOKENS;
+        const uint32_t rows = std::min(end - pos, SCHED_PAGE_TOKENS - off);
+        const uint32_t world = e.sharded_kv ? e.cfg.world_size : 1u;
+        if (world > 1u && (!(pages[0][lp] & SCHED_PAGE_REPL_BIT) || !(pages[1][lp] & SCHED_PAGE_REPL_BIT)))
+            return false;
+        for (size_t layer = 0; layer < e.ctx_pools.size(); ++layer) {
+            auto row = [&](unsigned i) {
+                return (sched_page_local_index(pages[i][lp], world) * e.ctx_pools.size() + layer) * SCHED_PAGE_TOKENS + off;
+            };
+            auto same_kv = [&](const __nv_bfloat16* slab, size_t width) {
+                return slab && same_device_bytes(slab + row(0) * width, slab + row(1) * width,
+                                                 rows * width * sizeof(*slab));
+            };
+            if (!same_kv(sched_v7_get_mla_kv_slab(e.sched), 576u) ||
+                !same_kv(sched_v7_get_dsa_kv_slab(e.sched), KIMI_IDX_DIM)) return false;
+        }
+        pos += rows;
+    }
+    return true;
+}
+
+static bool lone_decode_shape(KimiFastHandle* h, uint32_t length, float temp, uint32_t count, bool& all_match) {
+    std::vector<uint32_t> prompt(length);
+    for (uint32_t i = 0; i < length; ++i) prompt[i] = 1000u + (23u * i + length) % 40000u;
+    double times[2][15]{};
+    uint32_t steps[2]{};
+    uint32_t drafted[2]{}, accepted[2]{};
+    bool parity = true;
+    for (unsigned trial = 0; trial < 18; ++trial) {
+        uint32_t ids[2]{}, hit = 0;
+        for (auto& sid : ids)
+            if (kimi_fast_seq_acquire(h, prompt.data(), length, 42, temp, 1, count + 1, &sid, &hit)) return false;
+        for (uint32_t i = 0; ; ++i) {
+            KimiBatchSeqResult r[2]{};
+            if (i >= length || kimi_fast_batch_step(h, ids, 2, r) || r[0].status || r[1].status ||
+                r[0].kv_pos != r[1].kv_pos || r[0].num_tokens != r[1].num_tokens) return false;
+            if (r[0].num_tokens) {
+                if (r[0].kv_pos != length || r[0].num_tokens != 1 || r[0].tokens[0] != r[1].tokens[0]) return false;
+                break;
+            }
+        }
+        if (temp > 0) {
+            for (auto sid : ids) if (kimi_fast_seq_set_logprobs(h, sid, 3u)) return false;
+        }
+        LoneDecodeSample samples[2]{};
+        for (unsigned k = 0; k < 2; ++k) {
+            const unsigned lane = (trial + k) % 2;
+            if (!time_lone_decode(h, ids[lane], ids[1 - lane], lane == 1, length, count, samples[lane])) return false;
+            if (trial >= 3) {
+                times[lane][trial - 3] = samples[lane].us;
+                steps[lane] += samples[lane].steps;
+                drafted[lane] += samples[lane].drafted;
+                accepted[lane] += samples[lane].accepted;
+            }
+        }
+        const bool tokens = std::equal(samples[0].tokens, samples[0].tokens + count, samples[1].tokens);
+        const bool logits = samples[0].logits == samples[1].logits;
+        const bool lp = !temp || std::memcmp(samples[0].logprobs, samples[1].logprobs,
+                                             count * sizeof(KimiTokenLogprob)) == 0;
+        const bool state = lone_decode_state_equal(*h->eng, ids, length, length + count);
+        if (parity && !(tokens && logits && lp && state)) {
+            std::fprintf(stderr, "ctx=%u trial=%u parity tokens=%d logits=%d logprobs=%d state=%d\n",
+                         length, trial, int(tokens), int(logits), int(lp), int(state));
+            parity = false;
+        }
+        for (auto sid : ids) if (kimi_fast_seq_release(h, sid)) return false;
+    }
+    if (length == 32 && (!drafted[0] || !accepted[0] || !drafted[1] || !accepted[1])) {
+        std::fprintf(stderr, "Missing speculative coverage: drafted=%u/%u accepted=%u/%u\n",
+                     drafted[0], drafted[1], accepted[0], accepted[1]);
+        parity = false;
+    }
+    for (auto& t : times) std::sort(t, t + 15);
+    std::printf("%s ctx=%u T=%.2f tokens=%u batch_us=%.1f c1_us=%.1f steps_per_run=%.2f/%.2f\n",
+                parity ? "PASS" : "FAIL", length, temp, count, times[0][7], times[1][7],
+                steps[0] / 15., steps[1] / 15.);
+    all_match &= parity;
+    return true;
+}
+
+// Pin the decoder's page checkpoint in a second request. Its first C=1 commit
+// must already own a different writeback slot while the mirror is still live.
+static bool lone_shared_root(KimiFastHandle* h) {
+    auto& e = *h->eng;
+    std::vector<uint32_t> prompt(SCHED_PAGE_TOKENS + 1u);
+    for (size_t i = 0; i < prompt.size(); ++i) prompt[i] = 33000u + i;
+    uint32_t sid, peer, hit;
+    if (kimi_fast_seq_acquire(h, prompt.data(), SCHED_PAGE_TOKENS, 42, 0, 1, 2, &sid, &hit) || hit) return false;
+    KimiBatchSeqResult r{};
+    if (kimi_fast_batch_step(h, &sid, 1, &r) || r.status || r.num_tokens != 1 ||
+        kimi_fast_seq_acquire(h, prompt.data(), prompt.size(), 42, 0, 1, 2, &peer, &hit) ||
+        hit != SCHED_PAGE_TOKENS) return false;
+    SchedSeqInfo old{}, pinned{}, live{};
+    if (sched_v7_seq_info(e.sched, sid, &old) || sched_v7_seq_info(e.sched, peer, &pinned) ||
+        old.kda_root_slot != pinned.kda_root_slot ||
+        kimi_fast_batch_step(h, &sid, 1, &r) || r.status || r.num_tokens != 1 ||
+        e.c1_mirror_seq_id != sid || sched_v7_seq_info(e.sched, sid, &live) ||
+        sched_v7_seq_info(e.sched, peer, &pinned) || live.kda_root_slot == old.kda_root_slot ||
+        pinned.kda_root_slot != old.kda_root_slot || pinned.kda_root_gen != old.kda_root_gen) return false;
+    if (kimi_fast_batch_step(h, &peer, 1, &r) || r.status || r.num_tokens != 1) return false;
+    return !kimi_fast_seq_release(h, sid) && !kimi_fast_seq_release(h, peer);
+}
+
+static bool lone_wide_transition(KimiFastHandle* h) {
+    auto& e = *h->eng;
+    uint32_t sid, peer, hit;
+    std::vector<uint32_t> prompt(160);
+    for (uint32_t i = 0; i < prompt.size(); ++i) prompt[i] = 2000u + i;
+    if (kimi_fast_seq_acquire(h, prompt.data(), prompt.size(), 42, 0, 1, 128, &sid, &hit) ||
+        kimi_fast_seq_acquire(h, prompt.data(), 3, 42, 0, 1, 8, &peer, &hit)) return false;
+    KimiBatchSeqResult r{};
+    do {
+        if (kimi_fast_batch_step(h, &sid, 1, &r) || r.status) return false;
+    } while (r.flags & KIMI_BATCH_RES_PREFILLING);
+    if (kimi_fast_batch_step(h, &sid, 1, &r) || r.status || !r.num_tokens || e.c1_mirror_seq_id != sid) return false;
+
+    // Seed only proposal history. Keep the live suffix, root and target state from the real narrow step.
+    auto& history = e.batch_seqs[sid].all_tokens;
+    const std::vector<uint32_t> suffix(history.end() - 24, history.end());
+    for (uint32_t start : {0u, 40u, 80u}) {
+        for (size_t j = 0; j < suffix.size(); ++j)
+            history[start + j] = start == 40u ? suffix[j] : (suffix[j] ^ 2048u);
+    }
+    auto* sam = e.c1_sam();
+    if (!sam) return false;
+    sam_grace_reset_session(sam);
+    if (sam_grace_ingest_session(sam, history.data(), history.size() - 1) != KIMI_FAST_OK) return false;
+    kimi::spec_boost::CopyIndex index;
+    uint32_t copy[63], match = 0, src = 0;
+    if (index.propose(history, 64, src) ||
+        sam_grace_wide_copy(sam, history.data(), history.size(), copy, 63, 1, &match) < 16 || match < 16)
+        return false;
+    uint32_t tail[1][KIMI_BATCH_TAIL_TOKENS]{};
+    if (kimi_fast_batch_step_wide(h, &sid, 1, &r, tail) || r.status || !r.num_tokens ||
+        e.batch_seqs[sid].copy_count || e.c1_mirror_seq_id != sid) return false;
+    return !kimi_fast_seq_release(h, sid) && !kimi_fast_seq_release(h, peer);
+}
+
+// Two decoder peers force the reference burst through batched verification. Dropping the
+// extra peer from the request selects the C=1 burst while the same long prompt is sliced.
+struct MeshHandoff {
+    std::vector<uint32_t> decoder, prefill;
+    uint32_t decoder_pos = 0, prefill_pos = 0;
+};
+
+static bool run_mesh_handoff(KimiFastHandle* h, uint32_t decoder, uint32_t prefill, uint32_t extra,
+                             bool lone, MeshHandoff& output) {
+    auto& e = *h->eng;
+    uint32_t ids[] = {decoder, prefill, extra};
+    const uint32_t burst = e.conc_pf_dec_burst;
+    // Two 256-token prefill slices with one full burst between them, then one joint decode.
+    for (uint32_t i = 0; i < burst + 3u; ++i) {
+        KimiBatchSeqResult r[3]{};
+        if (kimi_fast_batch_step(h, ids, lone ? 2 : 3, r)) return false;
+        const bool decoding = i > 0 && i <= burst;
+        const bool final_slice = i == burst + 1u;
+        const bool joint = i == burst + 2u;
+        if (r[0].status || r[1].status || (!lone && r[2].status) ||
+            r[0].seq_id != decoder || r[1].seq_id != prefill ||
+            r[0].num_tokens != uint32_t(decoding || joint) || r[1].num_tokens != uint32_t(final_slice || joint) ||
+            (e.c1_mirror_seq_id == decoder) != (lone && decoding)) return false;
+        if (!joint && r[1].kv_pos != (final_slice ? 512u : 256u)) return false;
+        if (r[0].num_tokens) output.decoder.push_back(r[0].tokens[0]);
+        if (r[1].num_tokens) output.prefill.push_back(r[1].tokens[0]);
+        output.decoder_pos = r[0].kv_pos;
+        output.prefill_pos = r[1].kv_pos;
+    }
+    return true;
+}
+
+static bool check_mesh_handoff(KimiFastHandle* h) {
+    uint32_t dec[3], pf[2], hit;
+    const uint32_t micro[] = {1000, 1001, 1002, 1003};
+    std::vector<uint32_t> prompt(512);
+    for (size_t i = 0; i < prompt.size(); ++i) prompt[i] = 8192u + i;
+    for (auto& id : dec)
+        if (kimi_fast_seq_acquire(h, micro, 4, 42, 0, 1, 32, &id, &hit) || hit) return false;
+    for (auto& id : pf)
+        if (kimi_fast_seq_acquire(h, prompt.data(), prompt.size(), 42, 0, 1, 32, &id, &hit) || hit) return false;
+    KimiBatchSeqResult first[3]{};
+    if (kimi_fast_batch_step(h, dec, 3, first)) return false;
+    for (auto& r : first)
+        if (r.status || r.kv_pos != 4 || r.num_tokens != 1 || r.tokens[0] != first[0].tokens[0]) return false;
+    MeshHandoff reference, actual;
+    if (!run_mesh_handoff(h, dec[0], pf[0], dec[2], false, reference) ||
+        !run_mesh_handoff(h, dec[1], pf[1], dec[2], true, actual)) return false;
+    return reference.decoder == actual.decoder && reference.prefill == actual.prefill &&
+           reference.decoder_pos == actual.decoder_pos && reference.prefill_pos == actual.prefill_pos &&
+           !kimi_fast_seq_release(h, dec[2]);
+}
+
+// Each follower retains its scheduler state after the public command loop drains at shutdown.
+static bool mesh_state_equal(kimi::KimiEngine& e) {
+    if (e.active_seq_count() != 4u || cudaDeviceSynchronize() != cudaSuccess) return false;
+    for (uint32_t length : {4u, 512u}) {
+        uint32_t ids[2], n = 0;
+        for (const auto& m : e.batch_seqs) {
+            if (m.active && m.prompt_tokens.size() == length) {
+                if (n == 2) return false;
+                ids[n++] = m.seq_id;
+            }
+        }
+        const uint32_t end = length + (length == 4u ? e.conc_pf_dec_burst + 1u : 1u);
+        if (n != 2 || e.batch_seqs[ids[0]].all_tokens != e.batch_seqs[ids[1]].all_tokens ||
+            !lone_decode_state_equal(e, ids, 0, end)) return false;
+    }
+    return true;
+}
+
+static int test_lone_mesh(const char* rank_arg, const char* peers, const char* devices) {
+    if (std::strlen(rank_arg) != 1 || rank_arg[0] < '0' || rank_arg[0] > '5') return 2;
+    setenv("KIMI_FAST_SHARDED_KV", "1", 1);
+    setenv("KIMI_FAST_KV_POOL_TOKENS", "8192", 1);
+    setenv("KIMI_FAST_PF_V7_CHUNK_M", "256", 1);
+    KimiFastConfig cfg{};
+    cfg.pack_path = get_model_dir();
+    cfg.world_size = 6;
+    cfg.rank = uint32_t(rank_arg[0] - '0');
+    cfg.peers = peers;
+    cfg.rdma_devs = devices;
+    cfg.max_context = 8192;
+    KimiFastHandle* raw = nullptr;
+    if (kimi_fast_init(&cfg, &raw) != KIMI_FAST_OK) return 1;
+    std::unique_ptr<KimiFastHandle, decltype(&kimi_fast_free)> h(raw, kimi_fast_free);
+    if (!raw->eng->has_ctrl || !raw->eng->sharded_kv || !raw->eng->use_prefill_v7) return 1;
+    const bool ran = cfg.rank ? kimi_fast_run_follower(raw) == KIMI_FAST_OK : check_mesh_handoff(raw);
+    const bool ok = ran && mesh_state_equal(*raw->eng);
+    std::printf("%s six-rank decoder/prefill handoff rank=%u\n", ok ? "PASS" : "FAIL", cfg.rank);
+    return ok ? 0 : 1;
+}
+
+static int test_lone_decoder() {
+    KimiFastConfig cfg{};
+    cfg.pack_path = get_model_dir();
+    cfg.world_size = 1;
+    cfg.max_context = 8192;
+    cfg.enable_dspark = 1;
+    KimiFastHandle* raw = nullptr;
+    if (kimi_fast_init(&cfg, &raw) != KIMI_FAST_OK) return 1;
+    std::unique_ptr<KimiFastHandle, decltype(&kimi_fast_free)> h(raw, kimi_fast_free);
+    if (!raw->eng->has_dspark_ctx() || raw->eng->kda_states.empty() || raw->eng->ctx_pools.empty()) return 1;
+    for (auto layer : raw->eng->dspark.tap_layers) {
+        if (layer > raw->eng->num_layers) {
+            std::fprintf(stderr, "Missing DSpark tap layer %u. Run with KIMI_FAST_LAYERS=93.\n", layer);
+            return 1;
+        }
+    }
+    if (!lone_mla_extreme(*raw->eng)) { std::fputs("FAIL extreme MLA\n", stderr); return 1; }
+    if (!lone_shared_root(raw)) { std::fputs("FAIL shared checkpoint writeback\n", stderr); return 1; }
+    if (!lone_wide_transition(raw)) { std::fputs("FAIL narrow-to-wide transition\n", stderr); return 1; }
+    bool all_match = true;
+    for (uint32_t length : {8u, 32u, 254u, 2046u, 2305u}) {
+        uint32_t count = length == 8u ? 1u : (length == 32u ? 16u : 4u);
+        if (!lone_decode_shape(raw, length, length == 254u ? 0.8f : 0.0f, count, all_match)) {
+            std::fprintf(stderr, "FAIL lone decode ctx=%u\n", length);
+            return 1;
+        }
+    }
+    return all_match ? 0 : 1;
+}
+#endif
+
 int main(int argc, char** argv) {
+    if (argc >= 2 && std::strcmp(argv[1], "--lone-decoder") == 0) {
+#if KIMI_LONE_DECODER_FAST_PATH
+        if (argc == 2) return test_lone_decoder();
+        if (argc == 5) return test_lone_mesh(argv[2], argv[3], argv[4]);
+        std::fputs("Usage: --lone-decoder [rank peers rdma-devices]\n", stderr);
+#else
+        std::fputs("--lone-decoder requires KIMI_LONE_DECODER_FAST_PATH=1\n", stderr);
+#endif
+        return 2;
+    }
     if (argc == 2 && std::strcmp(argv[1], "--wide") == 0) return test_wide_verify();
     setvbuf(stdout, nullptr, _IONBF, 0);
     printf("=== libkimi_fast.so v8 Continuous Batching + Prefix Cache + 1M-3M Sharded KV Gate ===\n");

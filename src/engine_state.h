@@ -314,6 +314,9 @@ struct BatchSeqMeta {
     // Proposal and gate verdict at copy_history_len (rank 0; the step log prints it). Derived from all_tokens like
     // copy_count, so nothing here needs carrying across the C=1 / batched paths.
     spec_boost::CopyBet copy_bet{};
+#if KIMI_LONE_DECODER_FAST_PATH
+    uint32_t lone_writeback_pos = UINT32_MAX;  // Position with a private root after a multi-resident C=1 commit.
+#endif
     bool resume_c1 = false;
     bool     projected_taps = false;
     int32_t  dspark_slot        = -1;   // -1 = unallocated; 0..DSPARK_MULTI_KV_SLOTS-1
@@ -374,6 +377,9 @@ struct BatchExecArena {
     bool     h2d_dma_pending = false;
     void*    dev_ptr     = nullptr;
     void*    dsa_scr_ptr = nullptr;
+#if KIMI_LONE_DECODER_FAST_PATH
+    mutable uint32_t synced_keys = 0u, synced_rows = 0u;  // Watermarks published at rank agreement.
+#endif
     uint32_t dsa_scr_cap = 0u;
     uint32_t dsa_scr_rows = 0u;
     uint32_t max_lpt_pages = 0u;
@@ -859,10 +865,18 @@ struct KimiEngine {
                 m.copy_bet.match = spec_boost::copy_back_match(m.all_tokens.data(), m.copy_history_len, src,
                                                                spec_boost::CopyIndex::max_rows);
             } else {
-                // The session is read only when it is this sequence's (the C=1 mirror); otherwise only the (empty)
-                // corpus is, so no other sequence's index is touched.
+#if KIMI_LONE_DECODER_FAST_PATH
+                // With peers, retain the shared batch policy (index and corpus). In isolation a
+                // caught-up sequence index can supply the session independently of the last verifier.
+                auto* session_sam = active_seq_count() == 1u
+                    ? spec_boost::seq_sam_c1_query(seq_sams, sid, m.in_decode, m.all_tokens.size()) : nullptr;
+                const bool own = session_sam != nullptr;
+                const auto* source = own ? session_sam : sam_ctx;
+#else
                 const bool own = c1_mirror_seq_id == sid;
-                const uint32_t n = sam_grace_wide_copy(own ? c1_sam() : sam_ctx, m.all_tokens.data(),
+                const auto* source = own ? c1_sam() : sam_ctx;
+#endif
+                const uint32_t n = sam_grace_wide_copy(source, m.all_tokens.data(),
                                                       m.copy_history_len, m.copy_tokens, SCHED_MAX_BATCH_ROWS - 1u, own,
                                                       &m.copy_bet.match);
                 if (n) m.copy_bet = {n + 1u, m.copy_bet.match, spec_boost::CopyBet::sam, false};
