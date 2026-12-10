@@ -53,14 +53,14 @@ extern "C" {
 #endif
 #define SCHED_V7_DECISION_POLICY_VERSION ((KIMI_WIDE_COPY_GATE) ? 7u : 6u)
 //
-// One prefill pass per follow-up turn (compile time, `-DKIMI_PREFILL_ONE_PASS=0|1`, default 0; prefill_plan.h).
+// One prefill pass per follow-up turn (compile time, `-DKIMI_PREFILL_ONE_PASS=0|1`, default 1; prefill_plan.h).
 // 1: once the rest of a sharded-path prompt fits in one chunk it runs as one forward pass, with the KDA checkpoints of
 // the chunks it replaces taken inside the pass; same checkpoint positions, and a pass in which a row-coupled fallback
 // ran is redone with the chunk plan, so every published state equals the chunk plan's. Only the engine reads it; it
 // changes which collectives run, so ranks agree on it through StartupDigest.use_prefill_v7 bit 1, not through this
 // version (which stays a plain counter for the scheduler's own decisions).
 #ifndef KIMI_PREFILL_ONE_PASS
-#define KIMI_PREFILL_ONE_PASS 0
+#define KIMI_PREFILL_ONE_PASS 1
 #endif
 #if KIMI_PREFILL_ONE_PASS != 0 && KIMI_PREFILL_ONE_PASS != 1
 #error "KIMI_PREFILL_ONE_PASS must be 0 or 1"
