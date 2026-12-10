@@ -2950,7 +2950,7 @@ mod tests {
                         top_p: 1.0, top_logprobs: None,
                     },
                     cancel: Arc::new(AtomicBool::new(false)), tx, priority: false, hold: None,
-                    gate: None, bypassed: 0,
+                    gate: None, prefix_wait: None, bypassed: 0,
                 }, rx)
             };
             let (large, mut refused) = request(512);
