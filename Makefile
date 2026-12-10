@@ -287,7 +287,8 @@ build/test_edv_moe: bench/test_edv_moe.cu src/kernels_moe_trellis.o src/moe_deco
 	$(NVCC) $(NVCCFLAGS) bench/test_edv_moe.cu src/kernels_moe_trellis.o src/moe_decode_wht.o $(PREFILL_V7_LIB) $(LDFLAGS) -o $@
 
 ifneq ($(filter -DKIMI_BATCH_DRAFT_TRIM=1,$(EXTRA_CXXFLAGS)),)
-TRIM_TEST_LDFLAGS := -Xlinker --wrap=sam_grace_fuse_tree -Xlinker --wrap=sam_grace_observe_path
+TRIM_TEST_LDFLAGS := -Xlinker --wrap=sam_grace_fuse_tree -Xlinker --wrap=sam_grace_fuse_tree_skeleton_floor \
+                     -Xlinker --wrap=sam_grace_observe_path
 endif
 build/test_v8_batch: bench/test_v8_batch.cu $(LIB_OBJS) $(ALL_LIBS) | build
 	$(NVCC) $(NVCCFLAGS) bench/test_v8_batch.cu $(LIB_OBJS) $(ALL_LIBS) $(LDFLAGS) $(TRIM_TEST_LDFLAGS) -o $@

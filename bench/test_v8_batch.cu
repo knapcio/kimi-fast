@@ -1088,7 +1088,12 @@ static TrimProbe* find_trim_probe(const SamGraceCtx* ctx) {
 }
 
 extern "C" decltype(sam_grace_fuse_tree) __real_sam_grace_fuse_tree;
+extern "C" decltype(sam_grace_fuse_tree_skeleton_floor) __real_sam_grace_fuse_tree_skeleton_floor;
 extern "C" decltype(sam_grace_observe_path) __real_sam_grace_observe_path;
+
+// Batched fusion calls sam_grace_fuse_tree_skeleton_floor (spec_boost_v7/seq_sam.hpp), the C=1 path
+// sam_grace_fuse_tree: both are substituted for the probed contexts.
+static KimiFastStatus fake_trim_fusion(TrimProbe* p, DSparkDraftTree* tree, SamFuseStats* stats);
 
 extern "C" KimiFastStatus __wrap_sam_grace_fuse_tree(const SamGraceCtx* ctx, const uint32_t* history,
         uint32_t len, uint32_t budget, uint32_t greedy, DSparkDraftTree* tree, KimiStepState* state,
@@ -1096,6 +1101,20 @@ extern "C" KimiFastStatus __wrap_sam_grace_fuse_tree(const SamGraceCtx* ctx, con
     auto* p = find_trim_probe(ctx);
     if (!p || budget != 3 || !stats)
         return __real_sam_grace_fuse_tree(ctx, history, len, budget, greedy, tree, state, stats);
+    return fake_trim_fusion(p, tree, stats);
+}
+
+extern "C" KimiFastStatus __wrap_sam_grace_fuse_tree_skeleton_floor(const SamGraceCtx* ctx,
+        const uint32_t* history, uint32_t len, uint32_t budget, uint32_t greedy, DSparkDraftTree* tree,
+        KimiStepState* state, SamFuseStats* stats, uint32_t skeleton_min_window) {
+    auto* p = find_trim_probe(ctx);
+    if (!p || budget != 3 || !stats)
+        return __real_sam_grace_fuse_tree_skeleton_floor(ctx, history, len, budget, greedy, tree, state, stats,
+                                                         skeleton_min_window);
+    return fake_trim_fusion(p, tree, stats);
+}
+
+static KimiFastStatus fake_trim_fusion(TrimProbe* p, DSparkDraftTree* tree, SamFuseStats* stats) {
     tree->num_nodes = 3;
     for (uint32_t j = 1; j <= 2; ++j) {
         tree->tokens[j] = 1000 + 3 * p->sid + j;
