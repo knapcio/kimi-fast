@@ -1497,16 +1497,14 @@ __device__ __forceinline__ void spectree_pop_next_expand(
         fr.used[best] = 1u;
         int32_t par  = fr.par[best];
         uint32_t tok = fr.tok[best];
+#if KIMI_TREE_D2_SIBLING
         uint32_t dep = fr.dep[best];
         uint32_t br  = fr.br[best];
         uint32_t idx;
-#if KIMI_TREE_D2_SIBLING
         // A reserved child still competes for expansion at its original priority.
         if (fr.d2_row && (uint32_t(best) == fr.d2_slot || uint32_t(best) + 1u == fr.d2_slot)) {
             idx = fr.d2_row - (uint32_t(best) != fr.d2_slot);
-        } else
-#endif
-        {
+        } else {
             if (child_cnt[par] >= W_eff) continue;
             bool dup = false;
             for (uint32_t j = 1u; j < tree.num_nodes; j++) {
@@ -1524,6 +1522,27 @@ __device__ __forceinline__ void spectree_pop_next_expand(
             tree.expected_accepted += bp;
             child_cnt[par]++;
         }
+#else
+        if (child_cnt[par] >= W_eff) continue;
+        bool dup = false;
+        for (uint32_t j = 1u; j < tree.num_nodes; j++) {
+            if (tree.parents[j] == par && tree.tokens[j] == tok) { dup = true; break; }
+        }
+        if (dup) continue;
+
+        uint32_t idx = tree.num_nodes++;
+        uint32_t dep = fr.dep[best];
+        uint32_t br  = fr.br[best];
+        tree.tokens[idx]        = tok;
+        tree.parents[idx]       = par;
+        tree.depths[idx]        = dep;
+        tree.ancestor_mask[idx] = (1u << idx) | tree.ancestor_mask[par];
+        tree.draft_prob[idx]    = fr.cond[best];
+        tree.path_prob[idx]     = bp;
+        tree.expected_accepted += bp;
+        child_cnt[par]++;
+
+#endif
         if (dep < D && tree.num_nodes < B) {
             exp.step      = params.ran_beam2 ? (br * params.block_size + dep) : dep;
             exp.par_tok   = tok;
