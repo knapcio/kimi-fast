@@ -8,7 +8,7 @@
 There is no framework underneath: a C++/CUDA engine, raw RDMA networking and a small Rust server that speaks the
 OpenAI API.
 
-**Current version: v1.4.0** ·
+**Current version: v1.5.0** ·
 [Changelog](CHANGELOG.md) · [Benchmarks](docs/benchmarks.md) · [RealMark](docs/realmark.md) · [Running it](docs/running.md) ·
 [Architecture](docs/architecture.md) · [Quality](docs/quality.md) · [Credits](CREDITS.md)
 
@@ -19,6 +19,9 @@ OpenAI API.
 - Prompts are read at **810–880 tok/s**, and a follow-up turn on a cached 128K prompt starts in about **1 s**
 - **1M tokens** of context per request (`2M` shared BF16 KV pool) with **~8 GiB** free RAM per Spark
 - OpenAI-compatible API with streaming, reasoning and tool calls
+- A long prompt is read in chunks, so short requests, cancellations and health checks are served while it runs
+- Reproducible greedy output for a request that runs alone, under the conditions in
+  [docs/quality.md](docs/quality.md#4-reproducibility)
 - The whole cluster boots in **16–19 s**
 
 ## 🎛️ Two modes

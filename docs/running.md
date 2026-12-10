@@ -19,7 +19,7 @@ walk through that. Everything after is reference.
 14. [System settings](#14-system-settings)
 
 For what the modes do under the hood, see [internals.md](internals.md). To repeat our numbers, also match
-sections 12 to 14 and follow [benchmarks.md, section 7](benchmarks.md#7-reproduce-the-v130-runs).
+sections 12 to 14 and follow [benchmarks.md, section 7](benchmarks.md#7-reproduce-the-v140-runs).
 
 ---
 
@@ -363,7 +363,7 @@ Ranks 1 to 5 are followers and bind **no HTTP port**. Rank 0 serves the HTTP/SSE
 PEERS="192.0.2.11:29500,192.0.2.12:29500,192.0.2.13:29500,192.0.2.14:29500,192.0.2.15:29500,192.0.2.16:29500"
 VERBS="rocep1s0f0:3,roceP2p1s0f0:3"
 
-# Recommended v1.4.0 launch profile
+# Recommended v1.5.0 launch profile
 RANK=0
 ./front/target/release/kimi-serve \
   --model ~/models/Kimi-K3.1-Pro-exlr8-k1p5 \
@@ -389,17 +389,29 @@ RANK=0
 - **Bigger pool (opt-in):** use `--kv-cache-tokens 2621440` on all 6 ranks for a 2.5M-token pool. A request is still
   capped at 1M.
 
-### Upgrading from `v1.3.0` to `v1.4.0`
+### Upgrading from `v1.4.0` to `v1.5.0`
 
-Upgrade all 6 ranks together. `v1.4.0` changes the wide-step collective layout and HBM credit path, so it bumps the
-`StartupDigest` wire magic from `KIMIV816` to `KIMIV817` and a mixed `v1.3.0` / `v1.4.0` cluster fails closed at the
-startup handshake. `--turbo` builds also set `sched_ready` bits `26` and `27` (and bit `25` when built with
-`KIMI_TURBO_EDV_RENORM=0`). The on-disk NVMe prefix cache key stays `KIMIV807` in default mode, and existing full
-`pack_v6` files keep working without repacking.
+Upgrade all 6 ranks together. `v1.5.0` changes the startup agreement: the `StartupDigest` wire magic goes from
+`KIMIV817` to `KIMIV818`, the digest grows to `232` bytes and carries the scheduler's decision-policy version, so a
+mixed `v1.4.0` / `v1.5.0` cluster fails closed at the startup handshake. Two `v1.5.0` builds made with different
+decision-changing build flags fail the same way. The rejecting rank logs `Startup config digest MISMATCH vs rank 0,
+differing fields:` followed by one line per field. The on-disk NVMe prefix cache key stays `KIMIV807` and the default
+build's fingerprint is unchanged, so an existing `--nvme-cache-dir` stays valid. Existing `pack_v6` files keep working
+without repacking.
 
 1. Stop all 6 ranks.
-2. Put the same `v1.4.0` `libkimi_fast.so` and `kimi-serve` on every node.
+2. Put the same `v1.5.0` `libkimi_fast.so` and `kimi-serve` on every node.
 3. Start them together.
+
+Four changes can affect an existing setup:
+
+- A `rank{r}.kimi` that is present but does not load or validate now stops that rank instead of falling back to the
+  safetensors ([section 2](#pack-the-weights-for-a-fast-boot)).
+- `--verbs` needs exactly two `<dev>[:<gid>]` entries ([section 4](#peers-and-rdma-devices)).
+- Clients must send the served model id or omit `model`; any other name gets `404`
+  ([section 10](#10-api-behavior-notes)).
+- The meaning of `usage.step_stats.steps` changed: it now counts root-only decode steps and no longer counts the
+  prefill token, so tokens per step computed from it are not comparable with `v1.4.0`.
 
 ---
 
@@ -444,6 +456,9 @@ How probes share the engine with real traffic:
   `200 {"status":"busy","detail":...,"elapsed_ms":...,"timeout_ms":...}`: the engine is healthy and making progress.
   If no batch step completed while it waited, it reports `503`.
 - In single-stream mode the probe waits for the engine like any other request.
+- A long prompt does not hold the engine for its whole prefill: in batched mode the engine returns to the scheduler
+  after every prefill chunk, so a probe (or any other request) sent during a long prefill is admitted between two
+  chunks.
 
 What happens on a timeout:
 
@@ -491,7 +506,7 @@ python3 ~/kimi-fast-tools/scripts/probe_steady_state.py --url http://127.0.0.1:8
 ```
 
 Our own results and the method are in [benchmarks.md](benchmarks.md). The exact order and commands we ran on each
-boot are in [benchmarks.md, section 7](benchmarks.md#7-reproduce-the-v130-runs).
+boot are in [benchmarks.md, section 7](benchmarks.md#7-reproduce-the-v140-runs).
 
 ---
 
@@ -502,7 +517,7 @@ boot are in [benchmarks.md, section 7](benchmarks.md#7-reproduce-the-v130-runs).
 | Output contract | lossless: `0`-ULP vs MXFP8, `KL = 0` | lossy dense weights, BF16-wire `c_ms`, lossy `C=1` draft rows |
 | Dense decode weights | Z2B-MXFP8 (`490` tensors, lossless; up to `1968 MiB` in GB10 display carve-out) | profile `2`: `W4A8` KDA `qkvg` (`69`), `W6A8` other `400` + `lm_head` |
 | MoE in `C=1` tree verify | full top-16 per row | Foveated-EDV, `<= 36` unique experts per layer, row 0 exact |
-| DSpark drafter | draft-only `W6A8` layers + compact `w_fc` head + Top-2 margin IRLS | same + EDV-aware verify horizon |
+| DSpark drafter | draft-only `W6A8` layers + compact `w_fc` head + per-sequence Top-2 margin IRLS | same + EDV-aware verify horizon |
 | Prefix caches | every request publishes | requests that commit a filtered draft row stop publishing |
 | `speedbench quick` (6× Spark, `v1.4.0`) | `32.90` tok/s, `80.89 ms`/step, TTFT `479.2 ms` | `41.02` tok/s, `67.13 ms`/step, TTFT `474.6 ms` |
 | Free RAM per node after boot | `7.80–8.28 GiB` | `7.45–7.79 GiB` |
@@ -640,14 +655,22 @@ settings are clamped by the engine's unified-RAM guard.
 
 - `temperature` defaults to `0.0` (deterministic greedy). Sampling uses counter-based `Philox4x32`; a request with
   `temperature > 0` and no `seed` gets a fresh random seed, so pass `seed` for reproducible samples.
-- Unknown `model` IDs return HTTP `404`.
+- `model` must be the served id (`--model-id`, default: the model directory name, as listed by `/v1/models`) or be
+  omitted. Any other name returns HTTP `404` (`model not found: ...`).
 - Invalid sampling parameters, or prompts exceeding `--max-model-len`, return HTTP `400`. `temperature > 0` is
   rejected with `400` in single-stream mode (`KIMI_SERVE_SINGLE_STREAM=1`), which decodes greedily.
 - `stop` accepts at most `16` strings of at most `1024` bytes each (`400` otherwise).
 - A request head must arrive within `30 s` (this also closes idle keep-alive connections) and the request body within
   `60 s` (`408` otherwise). Neither limit applies while a response is being generated or streamed.
 - A connection is closed when the client accepts no response bytes for `60 s` while a response write is waiting.
+  Closing it cancels the generation behind it.
 - Queue overload (`max_in_flight=64`) is rejected with HTTP `503` before prompt tokenization.
+- Tool calls sent back in a request may carry at most `1024` arguments and `4 MiB` of arguments each, and `16 MiB` of
+  arguments in all. A rendered prompt of more than `32` bytes per token of `--max-model-len` is rejected before it is
+  tokenized. All of these return HTTP `400`.
+- When the KV pool or the KDA slots cannot take the next step of every running request, the step is retried after a
+  release or a short backoff instead of failing the streams. A request that cannot make progress even when it is
+  stepped alone ends with an error; the others continue.
 - If a rank cannot allocate a request's host buffers in the check that runs before any rank creates the sequence,
   every rank rejects that request: HTTP `503` (`overloaded`) without streaming, an error event with streaming, and
   the engine stays healthy. A host allocation failure after that point (in scheduler sequence creation or while
@@ -657,6 +680,7 @@ settings are clamped by the engine's unified-RAM guard.
 **Not supported**
 
 - `response_format` and `tool_choice` constraints are not enforced.
+- `logprobs` on `/v1/completions` returns HTTP `400`. Use `/v1/chat/completions` with `logprobs=true`.
 - This engine is text-only: a chat message whose `content` array holds an `image_url` part, or any part type
   other than `text`, is rejected with HTTP `400`.
 
@@ -691,6 +715,61 @@ A call counts as unclosed when:
 
 If generation is cut inside a later call's opening tag or header, that call is omitted (its name is unknown), but
 the set is still treated as incomplete. Clients never see `tool_calls` for an incomplete set of calls.
+
+**Keeping prefix-cache hits on follow-up turns**
+
+A follow-up turn reuses the cached prefix only up to the first token where the re-rendered conversation differs from
+what the server generated. To keep the whole previous turn cached:
+
+- Send earlier assistant messages back unchanged: `content`, `reasoning_content` and `tool_calls`. With thinking on,
+  a message without `reasoning_content` renders an empty reasoning block, so the hit stops where that reasoning began
+  and the rest of the conversation is read again.
+- Send `tool_calls[].function.arguments` back as the string the server returned. The server keeps the order of the
+  arguments and the text of each value when it renders them, so they tokenize to what it generated. A client that
+  re-serializes the arguments (other key order, other number spelling, other whitespace) loses the hit from the first
+  difference.
+- The `REQ` line below shows whether this works for your client.
+
+**Long prompts and other requests**
+
+A long prompt is prefilled in chunks, and the engine returns to the scheduler between chunks. Requests that arrive
+meanwhile are admitted and a client that disconnects is cancelled without waiting for the prefill to finish. When
+several requests are prefilling, the next chunk goes to the one with the fewest prompt tokens left; a request that has
+seen `8` chunks go to others gets the next one. So a short follow-up is not stuck behind a long cold prompt, and the
+long prompt itself takes longer while it shares the engine.
+
+**Reproducibility**
+
+At `temperature = 0`, a request that runs alone gives the same tokens on the same build when it finds the same
+prefix-cache state. Concurrency and the prefix cache can still change the output; the full statement is in
+[quality.md](quality.md#4-reproducibility).
+
+### The `REQ` log line
+
+Rank 0's `kimi-serve` writes one line to stderr for every generation request whose body was parsed, including
+rejected and failed ones. It carries no prompt text:
+
+```text
+REQ id=chatcmpl-7 prompt=1000 cached=768 fresh=232 expected_fresh=40 completion=4 render_tokenize_ms=3.0 ttft_ms=... total_ms=... finish=stop status=200 active=1
+```
+
+| Field | Meaning |
+|---|---|
+| `id` | The response id |
+| `prompt` | Prompt tokens |
+| `cached` | Prompt tokens served from the prefix cache |
+| `fresh` | `prompt - cached`: tokens that were prefilled |
+| `expected_fresh` | Tokens of the messages after the last assistant message, generation prompt included: what a follow-up turn should have to prefill |
+| `completion` | Generated tokens |
+| `render_tokenize_ms` | Time to render the chat template and tokenize the prompt (text completions: tokenize) |
+| `ttft_ms` | Time to the first generated token |
+| `total_ms` | Time until the request ended |
+| `finish` | The finish reason, or `rejected` (turned away before admission), `error` (failed after admission), `aborted` (the client went away) |
+| `status` | The HTTP status |
+| `active` | Sequences running when the request was admitted |
+
+Values that are not known are `na`. On a follow-up turn, `fresh` far above `expected_fresh` means the previous answer
+was not served from the prefix cache (see above).
 
 ---
 

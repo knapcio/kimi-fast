@@ -9,6 +9,11 @@ This page is the reference for what the two modes do under the hood. If you only
 - [Wide verification (17 to 64 rows)](#wide-verification-17-to-64-rows)
 - [CompactExpertScales MoE layout](#compactexpertscales-moe-layout)
 - [v1.4.0 lossless runtime paths](#v140-lossless-runtime-paths)
+- [Verify-horizon cost model](#verify-horizon-cost-model)
+- [Startup agreement](#startup-agreement)
+- [Per-sequence drafter state](#per-sequence-drafter-state)
+- [Prefill in chunks and the prefill slice](#prefill-in-chunks-and-the-prefill-slice)
+- [Step log](#step-log)
 
 ---
 
@@ -244,8 +249,9 @@ After the cut:
 
 With the filter on, the `C=1` horizon uses `spec_horizon_turbo_edv_policy()`. It prices extra rows at the `--turbo`
 cost (`75.3 ms` at `M=6` plus `4.05 ms` per row, fitted on the `v1.3.0 --turbo` `quick` run) instead of the default
-`94.6 ms` / `7.0 ms`. It scales the early-exit, path-entry and extension-floor survival gates by the same ratio
-(`0.727`).
+`84.6 ms` / `5.39 ms` ([Verify-horizon cost model](#verify-horizon-cost-model)). Its early-exit, path-entry and
+extension-floor survival gates are the reference gates scaled by `(4.05 / 75.3) / (7.0 / 94.6) = 0.727`, against
+`0.861` for the default model.
 
 - It never verifies fewer rows than the default policy (`0` of `200,000` random trees in `test_spec_horizon_host`).
 - It still stops at `M=12` and at the remaining context / `max_tokens`. The DSpark builder already drafts up to `12`
@@ -324,7 +330,7 @@ The C batch API supports up to 64 target rows per step.
 
 | Streams | Rows per step | Path |
 |---|---|---|
-| `C=1` | `B=17..64` on an observed copy continuation (wide copy) | wide single-read, through the page, context and generation limits |
+| `C=1` | `B=17..64` on an observed copy continuation (wide copy), once the committed text has followed the copy's source for `16` tokens | wide single-read, through the page, context and generation limits |
 | `C=2..8` | up to 16 in total, up to eight per stream (draft rows waterfilled) | graphed decode path |
 | `C=9..16` | three per stream (`B <= 48`) | wide single-read |
 
@@ -421,16 +427,171 @@ Four lossless mechanisms added in `v1.4.0` (all active by default, zero new `KIM
   collectives and per-node priority captured graphs (`cudaGraphInstantiateFlagUseNodePriority`).
 - **DSpark Top-2 margin + 6-param Newton-IRLS (`dspark_tree/dspark_margin_irls.cpp`):** extracts the drafter's Top-2
   logit margin and fits an online commit-gated 6-parameter damped Newton-IRLS acceptance model to calibrate the adaptive
-  `C=1` verify horizon without changing target verification exactness. Each sequence owns its estimator: it starts from
-  the warm prior at acquire (also after a prefix-cache hit) and learns only from that sequence's verified steps, so the
-  draft trees, verify widths and step boundaries of a request served alone no longer depend on earlier requests
-  through the estimator. The batch arena that `C=1` wide copies run on is allocated at boot, so whether a copy runs
-  wide does not depend on earlier requests either. Two inputs still do. After a prefix-cache hit the drafter has no
-  taps for the cached part of the prompt (they are not stored), so it drafts differently from a cold run of the same
-  prompt: reproducibility holds between runs with the same hit length, reported per request as
-  `usage.prompt_tokens_details.cached_tokens` (omitted when `0`). And when the KV pool cannot reserve a full step, the
-  `C=1` verify cap is lowered for that step (down to one row).
-  `make EXTRA_CXXFLAGS=-DKIMI_IRLS_PER_SEQ=0` builds the previous single engine-wide estimator (speed A/B only).
+  `C=1` verify horizon without changing target verification exactness. Since `v1.5.0` each sequence owns its
+  estimator ([Per-sequence drafter state](#per-sequence-drafter-state)).
 - `build/test_compact_expert_scales rank5.kimi`: `5303` checks, `0` failures, covering decode at `M = 1, 6, 16`, wide
   verify, prefill v7 including both fail-closed fallbacks, and v5 `prefill_full`. Its synthetic part runs in
   `make test-unit`.
+
+---
+
+## Verify-horizon cost model
+
+**In short:** the `C=1` verify horizon (`spec_boost_v7/spec_horizon.hpp`) chooses how many rows of the draft tree the
+target verifies by maximizing modeled tokens per millisecond. The cost it uses is the measured step time.
+
+- The modeled step time for `m` rows is `step_ms + (launch_rows(m) - launch_rows(6)) * row_ms`, where `launch_rows`
+  rounds up to the static graph buckets `{1, 4, 6, 8, 10, 12, 16}` below `2,048` tokens of context and is the
+  exact row count above.
+- Default `step_ms = 84.6`, `row_ms = 5.39`: a least-squares fit of step time on verified rows over the short
+  `speedbench quick` prompts on six ranks (`52.3 + 5.39 ms` per row, `84.6 ms` at six rows). `v1.2.0` to `v1.4.0` used
+  `94.6` / `7.0`.
+- The early-exit, path-entry and extension-floor survival gates were tuned at the `v1.2.0` ratio `7.0 / 94.6`
+  (`0.12` / `0.35` / `0.22`). They are scaled by the ratio of the built model to that one: `0.861` in the default
+  build, so `0.103` / `0.301` / `0.189`.
+- `--turbo` with Foveated-EDV uses its own pair, `75.3` / `4.05 ms` ([Verify horizon](#verify-horizon)).
+- Only the set of verified draft rows changes with the cost model; the target verifies every row it is given.
+- The four constants are build flags (`make EXTRA_CXXFLAGS="-DKIMI_HORIZON_STEP_MS=... -DKIMI_HORIZON_ROW_MS=..."`, and
+  `KIMI_HORIZON_TURBO_STEP_MS` / `_ROW_MS`) for A/B runs. Their exact bit patterns are part of the startup agreement,
+  so builds with different values refuse to start together.
+- `spec_boost_v7/test_spec_horizon_host` pins the decision table of the default model and of the `v1.4.0` model
+  (`94.6` / `7.0`) on the same code, and checks that only the ratio `row_ms / step_ms` matters.
+  `./test_spec_horizon_host --table STEP_MS ROW_MS` prints how another pair would change the choices.
+- Measured on six ranks with the 30-prompt `quick` set, same harness: median `32.59` against `31.65 tok/s` with the old
+  pair on an earlier build of this release, and `32.66` against `32.06` / `31.81 tok/s` on the release candidate;
+  `+0.6%` to `+3.9%` across `0.7K..32K` context.
+
+---
+
+## Startup agreement
+
+**In short:** at boot every follower receives rank 0's `StartupDigest` (`src/startup_digest.h`) and refuses to serve
+unless all `232` bytes are equal. Every build-time or run-time setting that changes which collectives run, their
+order, or a decision every rank must take identically is in it as a named field or a fixed bit, never as a hash.
+
+### Layout
+
+| Bytes | Content | In the NVMe fingerprint |
+|---|---|---|
+| `0..7` | Wire magic `KIMIV818` | replaced by `KIMIV807` |
+| `8..135` | The `32` fields of the `KIMIV807` layout, at their old offsets (world size, layers, drafter and SAM settings, sampling, prefill, scheduler and KV settings, decode flags) | yes, canonicalised |
+| `136..151` | Horizon cost model: exact IEEE-754 bits of `step_ms`, `row_ms` and the `--turbo` pair | no |
+| `152..155` | Scheduler decision-policy version | no |
+| `156..163` | Logical per-request context limit and the scheduler's page-table limit per sequence | no |
+| `164..167` | Configured switches (`config_flags`) | no |
+| `168..191` | Per-layer bitmaps of the decode MoE tables (Pre-WHT FC1, Post-WHT Down) | no |
+| `192..227` | Drafter estimator prior: slope, five intercepts, refit interval, prior counts and curvature | no |
+| `228..231` | Reserved, always `0` (keeps the struct free of padding) | no |
+
+- The NVMe fingerprint hashes a canonical copy of the first `136` bytes, with decode-only and scheduling-only knobs
+  masked, so settings that never change stored prefill state keep existing disk entries valid. The default build's
+  fingerprint input is pinned byte for byte by `bench/test_startup_digest_host`.
+- Bits added in `v1.5.0`: `spec_dyn_m` bit `26` (per-sequence estimator), `27` (acquire protocol), `28` (graph-cache
+  policy), `29` (`C=1` drafting resumes after a shared step), `30` (boot batch-arena vote), `31` (committed-only SAM
+  history); `opt_flags` bit `10` (copy drafting in batched steps); `use_prefill_v7` bit `1` (one-pass follow-up
+  prefill); `config_flags` bit `0` (drafter enabled in the configuration), bits `1..3` (remote-KV cache, its check build
+  and positive control). `spec_beam_passes` holds the drafter pass count and the pass-2 band so that every legal
+  combination has its own value.
+- A failed decode MoE table build fails `init`; it can no longer leave one rank on other expert arithmetic.
+
+### Decision-policy version
+
+`SCHED_V7_DECISION_POLICY_VERSION` (`sched_v7/sched_v7.h`) changes whenever the scheduler or the engine takes a
+different decision for the same inputs (eviction, checkpoint reclaim, prefill slices, which verify shapes run), even
+when the stored KV and KDA formats are unchanged:
+
+| Version | Change |
+|---|---|
+| `1` | KDA reclaim spares branch checkpoints on its first pass |
+| `2` | Admission that only lacks a KDA root detaches a cache-owned checkpoint instead of evicting KV leaves |
+| `3` | A registration whose last block already has a checkpoint detaches none in a full cache |
+| `4` | Prefill slice by shortest remaining prompt with aging; a `C=1` prefill returns after every page-aligned chunk |
+| `5` | After a prefix-cache hit the copy index holds the cached prefix from the first decode step |
+| `6` | The copy index is a pure function of the committed tokens |
+| `7` | Wide-copy gate (`KIMI_WIDE_COPY_GATE=1`, the default; a build with the gate off stays at `6`) |
+
+### When ranks disagree
+
+The rejecting rank prints `Startup config digest MISMATCH vs rank 0, differing fields:` and then one line per field
+(array fields per word) with the local and rank-0 values, for example
+`horizon_step_ms_bits: local=0x42bd3333 (1119695667) r0=0x42a93333 (1118384947)` between a build with the `v1.4.0` horizon model and
+a default build. Rank 0 logs the rejection and every rank stops.
+
+---
+
+## Per-sequence drafter state
+
+**In short:** everything that decides a request's draft trees and verify widths belongs to that request, so a request
+that runs alone drafts the same way whatever the server handled before it.
+
+- **Acceptance estimator.** Each sequence owns a Top-2 margin Newton-IRLS estimator, reset to the built-in prior at
+  acquire (also after a prefix-cache hit) and fed only by its own verified steps, at `C=1` and in batched steps. The
+  prior (slope `0.67`, intercepts `-1.41 / -1.79 / -2.25 / -2.25 / -2.23`, refit every `100` steps) decides the widths
+  until the first refit, so a short answer drafts on the prior alone. The prior is part of the startup agreement and
+  can be set at build time (`DSPARK_WARM_MARGIN_*`, `DSPARK_IRLS_*`). `-DKIMI_IRLS_PER_SEQ=0` builds the old
+  engine-wide estimator for A/B runs.
+- **Copy index.** Each sequence owns a SAM and a skeleton SAM over its committed tokens only
+  (`spec_boost_v7/seq_sam.hpp`, `spec_boost_v7/session_history.hpp`); every query appends the pending root explicitly.
+  The skeleton is ingested token by token with rebuilds at absolute positions, so the index is a pure function of the
+  committed tokens: a cold run and a run after a prefix-cache hit query identical contents. After a hit the cached
+  prefix is ingested on a helper thread while the first prefill pass runs (the history takes every cached token, the
+  SAM tables the last `16,384`), and every access to the index waits for that job first. The `C=1` path and batched
+  steps use the same index; a return to `C=1` appends only the tokens committed since, at most `512` per step, with
+  queries held until the index has caught up.
+- **Drafting after a shared step.** A step shared with another request used to drop the `C=1` drafter for the rest of
+  the decode. On the first step back the drafter now restarts with an empty context at the committed position and
+  refills from the sequence's own accepted taps (`spec_boost_v7/c1_draft_prime.hpp`).
+- **Wide-copy gate.** A copy proposal longer than `16` rows becomes one wide `17..64`-row verify step only once the
+  committed tail has followed the copy's source for `copy_gate_min_match = 16` tokens (index copies: the text before
+  the source; SAM copies: the match length). Until then the step stays narrow and the next step asks again. The gate
+  reads the committed tokens only, so it needs no state of its own (`spec_boost_v7/copy_index.hpp`). The batch arena
+  wide steps run on is reserved at boot, so whether a copy runs wide does not depend on earlier traffic.
+- **What still differs between runs:** the drafter keeps no taps for a cached prefix, so after a prefix-cache hit it
+  drafts differently from a cold run of the same prompt; and when the KV pool cannot reserve a full step, the `C=1`
+  verify cap is lowered for that step (down to one row). See [quality.md](quality.md#4-reproducibility) for what this
+  means for outputs.
+
+---
+
+## Prefill in chunks and the prefill slice
+
+**In short:** no request holds the engine for a whole long prompt.
+
+- **A lone prefill yields.** The single-sequence prefill (`exec_batch_c1_fast_prefill`) returns to the scheduler after
+  every chunk that ends on a page boundary, with the sequence still prefilling. The chunk plan is a pure function of
+  the position, the prompt length and the engine's chunk bounds (`sched_v7/prefill_plan.h`), so an undisturbed prompt
+  runs exactly the chunks, kernels and prefix-cache publication points it ran before. Each call ends with one status
+  exchange after writeback and finalize on every rank.
+- **The working-state stamp.** Between two calls the single-sequence working state (KDA and conv scratch, context
+  pools, the `C=1` drafter context and SAM session, pending drafter taps) still holds what the sequence's own chunks
+  left. Every function that writes that state first moves a stamp (`c1_work_gen`); a paused prefill continues without
+  a restore only when the stamp is the one it left. These writers run in lockstep, so the decision is the same on
+  every rank. A start inside a page (after another path advanced the sequence by a few tokens) ends its chunk at a page
+  boundary, so every completed block is still published.
+- **The slice rule.** With several sequences prefilling, one at a time gets a slice (one chunk of its prompt) with
+  decode steps of the others in between. The choice is a pure function (`sched_v7/prefill_pick.h`): a sequence that
+  has watched `8` slices go to others is overdue and the one that waited longest goes first; otherwise the one with the
+  fewest remaining prompt tokens goes first; ties go to the lower sequence id. The caller's order does not matter. A
+  candidate refused before the forward pass (no pages or KDA root) is skipped for this step and ranks last for the
+  next `8` served slices.
+- Measured on six ranks: a cold `2.9K`-token prompt sent `20 s` into a cold `92K`-token prefill got its first token
+  after `14.9 s`; a request sent right after a client abandoned a cold `92K`-token prefill started within `3.8 s`; a
+  `/health_generate` probe during the long prefill answered `200` in `9.2 s`.
+
+---
+
+## Step log
+
+Builds with `make EXTRA_CXXFLAGS=-DKIMI_SPEC_STEP_LOG=N` print a trace of the first `N` speculative steps on rank 0's
+stderr, for offline analysis of drafting and verify widths. The default build (`0`) compiles none of it.
+
+| Line | Written for |
+|---|---|
+| `P2STEP` | Each `C=1` step: probabilities, launched rows, accepted length, draft time |
+| `P2TREE` | The verified `C=1` draft tree of that step |
+| `P2BSTEP` | Each batched step: rows launched, graph bucket and mode, timings, the row allocation's inputs and result per stream |
+| `P2BTREE` | Each stream's drafted tree in a batched step, with its probabilities and the accepted path |
+| `P2WIDE` | Each wide-copy decision, executed or held by the gate, with its route |
+| `P2IRLS` | The estimator a sequence drafts with, whenever it has refitted |
+| `P2BOD` | With `-DKIMI_BATCH_OVERDRAFT_LOG=1` as well: every drafted stream drafted to its row cap after the verified trees are final (one more draft call per step; the verify batch is unchanged) |
+| `P2OBS` | With `-DDSPARK_IRLS_OBS_LOG=1` (independent of the step log, printed by every rank): the observations fed to the estimator per verified step |

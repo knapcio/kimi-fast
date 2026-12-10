@@ -35,6 +35,183 @@ All notable milestones for `kimi-fast` are recorded here. Component measurements
 
 ---
 
+## v1.5.0 (2026-12-10)
+
+In this release a request's draft trees and verify widths no longer depend on the traffic the server handled before
+it, a long prompt no longer blocks every other request, and recoverable failures end one request instead of stopping
+the cluster. Default-mode outputs stay lossless. `0` new `KIMI_*` env vars (still `39`); every new switch is a
+compile-time flag, and all of them default to the behaviour described here.
+
+**Upgrade requirement:** `v1.5.0` changes the startup agreement. The `StartupDigest` wire magic goes from `KIMIV817`
+to `KIMIV818`, the digest grows from `136` to `232` bytes (`src/startup_digest.h`) and it now carries a scheduler
+decision-policy version (`7` in the default build). A `v1.4.0` rank and a `v1.5.0` rank refuse to start together, and
+so do two `v1.5.0` builds that differ in any decision-changing setting; the rejecting rank logs every differing field
+by name instead of a bare mismatch. Upgrade all 6 ranks and `kimi-serve` together. The `KIMIV807` NVMe prefix-cache
+key and the default build's fingerprint input are unchanged (pinned by `bench/test_startup_digest_host`), so an
+existing `--nvme-cache-dir` stays valid, and existing `pack_v6` files keep working. Three launch details that
+`v1.4.0` tolerated now stop a rank or a request: a `rank{r}.kimi` that is present but fails to load or validate fails
+`init` instead of falling back to the safetensors; `--verbs` needs exactly two `<dev>[:<gid>]` entries; and a request
+whose `model` is not the served id (`--model-id`, default: the model directory name) gets `404`.
+
+### Reproducibility
+
+- **Per-sequence drafter state (`dspark_tree/`, `spec_boost_v7/seq_sam.hpp`):** the acceptance estimator behind the
+  `C=1` verify horizon was engine-wide. Every request fed it and it was never reset, so a request's draft trees,
+  verify widths and step boundaries depended on what the server had served before. Each sequence now owns its
+  estimator, started from the built-in prior at acquire (also after a prefix-cache hit) and fed only by its own
+  verified steps. Each sequence also owns its copy index (SAM and skeleton SAM over its committed tokens only), and
+  that index is a pure function of those tokens: a cold run and a run after a prefix-cache hit draft from identical
+  index contents. The batch arena that wide copies run on is reserved at boot, so whether a copy runs wide no longer
+  depends on earlier traffic either.
+- **Measured:** two `speedbench quick` runs in the same boot at `T=0` gave identical outputs on `30/30` prompts; the
+  previous release gave `25/30`.
+- **What is guaranteed, and what is not ([docs/quality.md](docs/quality.md#4-reproducibility)):** at `T=0`, a request
+  that runs alone from admission to its last token gives the same tokens on the same build when it finds the same
+  prefix-cache state (no hit, or a hit of the same length, `usage.prompt_tokens_details.cached_tokens`, on blocks the
+  same earlier request published). Outputs can still depend on concurrency, because a step shared with other requests
+  runs batched kernels whose rounding depends on the batch (steps of more than `16` rows, for example, use different
+  MoE kernels), and on the prefix cache, because a hit restores state that earlier requests computed in their own
+  prefill chunks and leaves the drafter without context for the cached part.
+
+### Engine Changes
+
+- **Drafting resumes after a shared step (`spec_boost_v7/c1_draft_prime.hpp`):** every step shared with another
+  request dropped the single-sequence drafter, and only a wide copy restored it, so a long answer overlapped by one
+  other request (a client's title request, a `/health_generate` probe) decoded one token per step until it finished.
+  The drafter now restarts at the committed position on the first step back. A `1,500`-token answer overlapped by one
+  short request used to fall from `~32` to `19 tok/s`; it now runs at `32.7 tok/s`.
+- **Prefill fairness (`sched_v7/prefill_plan.h`, `sched_v7/prefill_pick.h`):** a lone sequence prefilled its whole
+  prompt inside one engine call (about three minutes for a cold `143K`-token prompt), so nothing could be admitted or
+  cancelled meanwhile. It now returns to the scheduler after every page-aligned chunk; the chunk plan, kernels and
+  prefix-cache publication points of an undisturbed prompt are unchanged. Between several prefilling sequences the
+  next slice goes to the shortest remaining prompt, a prompt that has watched `8` slices go elsewhere goes first, and
+  ties go to the lower sequence id, independent of arrival order. A paused prefill resumes only if no other path
+  touched the single-sequence working state in between. Measured: a cold `2.9K`-token prompt sent `20 s` into a cold
+  `92K`-token prefill got its first token after `14.9 s`; a request sent right after a client abandoned a cold
+  `92K`-token prefill started within `3.8 s`; a `/health_generate` probe during a long prefill answered `200` in
+  `9.2 s`.
+- **Wide-copy gate (`spec_boost_v7/copy_index.hpp`):** a copy is verified as one wide `17..64`-row step only once the
+  committed text has followed its source for `16` tokens; until then the step stays narrow and asks again next step.
+  Repeated tool-call markup used to trigger wide bets that diverged a few tokens later: on a recorded agent run the
+  old rule spent about a tenth of decode time on copy bets that failed. The gate depends on the committed tokens only.
+- **Verify-horizon cost model re-measured (`spec_boost_v7/spec_horizon.hpp`):** the `C=1` horizon now prices a step
+  at `84.6 ms` for six rows plus `5.39 ms` per row (was `94.6` / `7.0 ms`, carried over from `v1.2.0`); the survival
+  gates scale with the cost ratio (`0.861`: exit `0.103`, path entry `0.301`, floor `0.189`). The `--turbo` pair
+  (`75.3` / `4.05 ms`) is unchanged. Only which draft rows are verified changes. Same harness, six ranks, 30-prompt
+  `quick` set: median `32.59` against `31.65 tok/s` on an earlier build of this release, and `32.66` against `32.06` /
+  `31.81 tok/s` on the release candidate; `+0.6%` to `+3.9%` across `0.7K..32K` context.
+- **Long-context graph cache (`src/engine_batch.cu`):** above `2K` context a `C=1` step runs through a CUDA graph keyed
+  on its exact row count. The cache held three graphs shared with the batched path, while one decode uses seven to
+  ten widths, so a width change recaptured all `93` layers mid-decode. The `C=1` cache now holds `16` graphs and the
+  batched cache `4`, counted separately. In a context sweep the captures fell from `188` to `11`, worth about `1 ms`
+  per step above `2K` context. `/metrics` reports `kimi_fast:graph_captures_total` and
+  `kimi_fast:graph_replays_total` per cache.
+- **Copy drafting in batched steps (`spec_boost_v7/seq_sam.hpp`):** at `C=2..16` each stream's drafted rows can hold
+  its own SAM / skeleton-SAM continuation where it scores higher than the DSpark rows it replaces (the row budget is
+  unchanged). A return to `C=1` appends only the tokens committed since, instead of re-ingesting the whole history.
+  After a prefix-cache hit the cached prefix is ingested on a helper thread during the first prefill pass, so copy
+  drafting works from the first decode step.
+- **Committed-only session history:** the `C=1` SAM history holds exactly the committed tokens. Before, a query whose
+  history ended with a token equal to the pending root (newlines, brackets) ran one token short.
+- **KDA checkpoints where conversations branch (`sched_v7/prefix_cache.cpp`):** under slot pressure, reclaim used to
+  thin the checkpoint where several conversations diverge early, so a follow-up on the shared history could
+  re-prefill it. Thinning now skips branch checkpoints and takes them only when nothing else is left, and a reclaim
+  never frees fewer slots than the previous policy.
+
+### API and Front Changes
+
+- **Model name:** a `model` other than the served id returns `404` (`model not found: ...`); an omitted `model`
+  selects the served one.
+- **`/v1/completions`:** `logprobs` returns `400`; use `/v1/chat/completions` with `logprobs=true`.
+- **Re-sent tool calls render as generated:** tool-call arguments keep their key order and the literal text of their
+  values when an assistant message is sent back, so the previous turn tokenizes to the tokens the server generated and
+  the prefix cache covers it. Before, argument keys were re-sorted and the cache hit stopped at the first argument
+  whenever the keys were not alphabetical. Non-string argument values are returned as the model wrote them.
+- **Request text cannot form template markers:** every string rendered from a request (message content of every
+  role, system included, reasoning, tool names, arguments and definitions) is escaped against the template's
+  structural markers, also when a message's text is split across several content parts.
+- **Limits:** at most `1024` arguments and `4 MiB` of arguments per tool call, `16 MiB` of arguments per request, and a
+  rendered prompt of more than `32` bytes per token of the context limit is turned away before tokenization (all
+  `400`). `stop` takes at most `16` strings of at most `1024` bytes.
+- **Connections:** a request head must arrive within `30 s` (also the idle keep-alive limit) and the body within
+  `60 s` (`408`); a connection whose client accepts no response bytes for `60 s` is closed and its generation
+  cancelled.
+- **Sampling:** `temperature > 0` without a `seed` draws a fresh seed per request; an explicit seed, including `0`,
+  and greedy requests are unchanged. Single-stream mode (`KIMI_SERVE_SINGLE_STREAM=1`) rejects `temperature > 0` with
+  `400` instead of decoding greedily.
+- **Content parts:** an `image_url` part or any part type other than `text` returns `400` instead of being dropped or
+  replaced by a bare placeholder.
+- **`usage.step_stats.steps`** now counts root-only decode steps and no longer counts the prefill token. Tokens per
+  step computed from it are not comparable with earlier releases; tok/s is unaffected.
+- **`REQ` log line:** one stderr line per generation request with `id`, `prompt`, `cached`, `fresh`, `expected_fresh`,
+  `completion`, `render_tokenize_ms`, `ttft_ms`, `total_ms`, `finish`, `status` and `active`. It carries no prompt
+  text. `fresh` far above `expected_fresh` means the previous answer was not served from the prefix cache
+  ([docs/running.md](docs/running.md#the-req-log-line)).
+- **`/health_generate`:** a probe that finds no free slot within its timeout answers `200` with `"status":"busy"` when
+  batch steps completed meanwhile, and `503` only when none did.
+- **Streaming:** text stays exact when a token ends inside a UTF-8 character; before, the rest of such a response
+  could be dropped.
+
+### Robustness
+
+- **Recoverable rejections stay recoverable:** a step that every rank rejects for admission before the forward pass
+  no longer closes the control mesh; every rank returns the rejection with the sequences unchanged, and the front
+  retries it after a release or a backoff. A request that cannot make progress even when stepped alone is ended with
+  an error. An admission failure after the forward pass still stops the cluster, and is no longer reported as
+  retryable.
+- **Acquire-time allocation failures are agreed:** if any rank cannot allocate a new request's host buffers, every
+  rank drops that acquire before creating state and the request gets `503`; the engine stays healthy.
+- **Release is agreed by all ranks:** rank 0 never reports a release a follower did not complete, and a failed
+  release is fatal on every rank instead of leaving rank 0 with a sequence the followers have freed.
+- **Scheduler faults stop consistently:** an event error in epoch reclaim or an allocation failure in the KDA reclaim
+  scan sets a sticky fault that every cross-rank agreement turns into the same stop on all ranks.
+- **The startup agreement covers every decision-changing setting:** exact horizon cost floats (they were a 32-bit hash
+  with colliding inputs), the second-drafter-pass band, the scheduler decision-policy version, the configured drafter
+  flag, the logical context limit, the estimator prior, the per-layer MoE decode tables and the graph-cache policy. A
+  failed MoE decode-table build fails `init` instead of silently using other expert arithmetic on one rank, and the
+  drafter library reports the settings it was built with.
+- **Fail-closed front:** engine results are checked before use (sequence ids, token counts, accepted versus drafted
+  tokens, logprob token identity); terminal events stay pending while a request's channel is full, so a sequence is
+  never released without its request being told; a scheduler thread that exits marks the engine unhealthy.
+- **Transport:** a decode collective asked for more rows than it supports records an overflow instead of leaving the
+  previous step's output; each RoCE rail uses its own GID index and an all-zero GID fails startup; the transport hello
+  also compares the receive offsets; control sockets use TCP keepalive (`30 s` idle, `10 s` interval, `3` probes), so
+  followers notice within about a minute when rank 0's host vanishes, instead of holding their GPU memory for about
+  two hours.
+- **Packing:** `kimi_pack_v6` writes a staged file and renames it over `--out` only after it is complete and synced,
+  so a failed re-pack leaves the previous file intact.
+
+### Build-Time Experiments (Off by Default)
+
+- `-DKIMI_REMOTE_KV_CACHE=1`: experimental per-layer cache of remote KV rows on the `C=1` sharded pass (`+174 MB` per
+  rank); off by default. `_CHECK=1` / `_CHECK=2` add a byte-for-byte cross-check and a positive control.
+- `-DKIMI_PREFILL_ONE_PASS=1`: experimental one prefill pass per follow-up turn with the KDA checkpoints taken inside
+  the pass; off by default.
+- `-DKIMI_SPEC_PASSES=2`: experimental second drafter pass, optionally limited to a root-probability band; off by
+  default (one pass).
+- `-DKIMI_C1_FUSION_LEGACY=0`: experimental fused all-reduce forms on the `C=1` sharded pass; off by default.
+- Switches that restore the `v1.4.0` behaviour of one change each, for A/B runs: `KIMI_IRLS_PER_SEQ=0`,
+  `KIMI_GRAPH_CACHE_LEGACY=1`, `KIMI_C1_RESUME_DRAFT=0`, `KIMI_SAM_COMMITTED_HISTORY=0`, `KIMI_BATCH_SAM_DRAFT=0`,
+  `KIMI_WIDE_COPY_GATE=0` and the `KIMI_HORIZON_*` cost pair (`94.6` / `7.0` for the `v1.4.0` model). Builds that
+  differ in one of these, or in one of the experiments above other than the fused all-reduce forms, refuse to start
+  together. Measurement builds: `-DKIMI_SPEC_STEP_LOG=N` (step log,
+  [docs/internals.md](docs/internals.md#step-log)), `-DKIMI_BATCH_OVERDRAFT_LOG=1`, `-DDSPARK_IRLS_OBS_LOG=1`.
+
+### Tests, Gates and Tooling
+
+- **`make gate`** (`scripts/run_gate.sh`) judges each stage from its JSON result (`scripts/check_gate_result.py`); a
+  missing quality result fails the gate.
+- **`check_invariants` / `make check`:** a stream with an error frame, without `[DONE]` or a `finish_reason`, or with no
+  output fails the check that sent it, instead of passing as an empty completion with a matching hash. The draft-off
+  comparison refuses identical arms (or reports `NOT RUN`) and requires drafting in the ON arm and none in the OFF arm;
+  the exact-prefix check requires a whole-block hit inside the prompt; the summary names every skipped check and why;
+  `make check REQUIRE_GOLDEN=1` fails when the golden file is missing.
+- **`make test-host`** runs every host-only test (no GPU, no CUDA toolkit), including the scheduler's prefill-plan and
+  slice-choice tests and a build with a non-default horizon cost model. CI also runs the drafter host tests, that
+  horizon variant and the script self-tests. `build/test_v8_batch --wide` compiles again and is built by
+  `make test-unit-build`; the spill check fails when its log holds no records.
+- **`docs/realmark.md`:** the `v1.4.0` RealMark cards are drawn as SVG (`scripts/card_to_svg.py`).
+
 ## v1.4.0 (2026-12-09)
 
 Every end-to-end number below was measured on our unified 6× DGX Spark cluster (`6.17.0-1032-nvidia`, Canonical-signed
@@ -120,7 +297,7 @@ unchanged in default mode, and existing full `pack_v6` files keep working.
   fail on any missing or different file.
 - **Pinned build and tools:** build `v1.3.0`; `speedbench` `0.3.0` at `e95a638`; packing and `--verify` are now
   required steps for repeating the benchmarks. The full per-boot protocol is in
-  [docs/benchmarks.md, section 7](docs/benchmarks.md#7-reproduce-the-v130-runs).
+  [docs/benchmarks.md, section 7](docs/benchmarks.md#7-reproduce-the-v140-runs).
 - **`scripts/cluster_6x.sh`:** `start [--turbo]`, `stop`, `status` and `logs` for the 6 ranks over SSH, with
   pre-flight checks, safe pid handling, a readiness deadline, cleanup of a failed start and `--dry-run`.
 - **`scripts/probe_steady_state.py`:** the steady-state concurrency probe behind the `probe_steady_state` tables,
