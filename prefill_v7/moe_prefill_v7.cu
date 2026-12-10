@@ -2955,6 +2955,9 @@ void moe_v7_down_bm80_2ob_512_kernel(
 }
 
 #if KIMI_PREFILL_DOWN_LOCAL_AGG
+// With KIMI_PREFILL_DOWN_TRANSPOSED also on, this kernel replaces the dual-OB Down whose scatter that switch rewrites
+// (local aggregation takes precedence; both are byte-identical to the release). KIMI_PREFILL_DOWN_TWO_PASS split
+// passes and super-chunk calls (KIMI_PREFILL_SUPERCHUNK) keep the dual-OB kernel (moe_prefill_v7_run, run_super).
 // Stage 3E (KIMI_PREFILL_DOWN_LOCAL_AGG=1): Zero-Global-Atomic OB-Partitioned Local-Aggregated BM=80 Down.
 // Grid: (n_shards, ob_cnt) <= 48 CTAs (256 threads / 8 warps each). Every CTA owns a private [M, 128] int32
 // Q14.17 accumulator shard and a 512 B SMEM touched-token bitmap (zero DRAM zeroing; first touch is a pure

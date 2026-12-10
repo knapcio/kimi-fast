@@ -138,6 +138,22 @@ STACK151_SIEVED_FLAGS   := -DKIMI_MLA_SMEM_PITCH17=1 -DKIMI_MLA_KEY_TILES=1 -DKI
 #   make EXTRA_CXXFLAGS=-DKIMI_PACKED_PREFILL=1     (serve two greedy partial-page tails with one routed MoE pass per
 #        layer, fresh or after a 16K..32K aligned cache hit; default 0; StartupDigest config_flags bit 11 and
 #        decision-policy bit; up to 1544 MiB/rank; test_prefill_v7 test 22, build/test_packed_serving)
+# Package p151-prefill (single quotes: make, not the shell, expands the variables):
+#   make 'EXTRA_CXXFLAGS=$(P151_PREFILL_FLAGS)' build/libkimi_fast.so                              (byte-identical arm)
+#   make 'EXTRA_CXXFLAGS=$(P151_PREFILL_FLAGS) $(P151_PREFILL_ARITH_FLAGS)' build/libkimi_fast.so  (all switches)
+# P151_PREFILL_FLAGS: the base stack's KIMI_PREFILL_GROUP_PARALLEL and KIMI_PREFILL_DOWN_TRANSPOSED (not
+# KIMI_PREFILL_TILE_REUSE) and the package's bit-exact switches. Combined behaviour: KIMI_PREFILL_DOWN_LOCAL_AGG
+# replaces the dual-OB post-WHT Down that KIMI_PREFILL_DOWN_TRANSPOSED rewrites (local aggregation wins), except the
+# KIMI_PREFILL_DOWN_TWO_PASS split passes (512..1170 rows), which keep the dual-OB kernel; super-chunk MoE calls
+# (KIMI_PREFILL_SUPERCHUNK, M > 4096) keep the single-CTA grouping and the dual-OB Down.
+# P151_PREFILL_ARITH_FLAGS: the package's switches that change arithmetic (StartupDigest + NVMe fingerprint bits);
+# KIMI_PREFILL_ALPHA_ON_WEIGHTS acts only with --turbo and refuses KIMI_PREFILL_TILE_REUSE (#error).
+P151_PREFILL_FLAGS       := -DKIMI_PREFILL_GROUP_PARALLEL=1 -DKIMI_PREFILL_DOWN_TRANSPOSED=1 \
+                            -DKIMI_PREFILL_DOWN_LOCAL_AGG=1 -DKIMI_PREFILL_DOWN_OWNER_ROWS=1 \
+                            -DKIMI_PREFILL_SKIP_PLACEHOLDER_ROWS=1 -DKIMI_PREFILL_DOWN_TWO_PASS=1 \
+                            -DKIMI_PREFILL_SUPERCHUNK=1 -DKIMI_DSA_PERSIST_BOUNDS=1 -DKIMI_PREFILL_KDA_L2=1 \
+                            -DKIMI_PACKED_PREFILL=1
+P151_PREFILL_ARITH_FLAGS := -DKIMI_SHORT_SUFFIX_DECODE_PASS=1 -DKIMI_PREFILL_ALPHA_ON_WEIGHTS=1
 # A change of EXTRA_CXXFLAGS rebuilds the objects (build/extra_cxxflags.stamp).
 EXTRA_CXXFLAGS ?=
 # $(call kimi_switch_on,NAME) is 1 when EXTRA_CXXFLAGS turns switch NAME on: the last -DNAME, -DNAME=<v> or -UNAME
@@ -250,7 +266,7 @@ SUB_EXTRA = EXTRA_CXXFLAGS="$(EXTRA_CXXFLAGS)"
 
 src/engine_api.o src/engine_batch.o src/engine_decode.o src/engine_prefill.o: spec_boost_v7/copy_index.hpp spec_boost_v7/seq_irls.hpp \
 	spec_boost_v7/c1_draft_prime.hpp spec_boost_v7/session_history.hpp spec_boost_v7/seq_sam.hpp src/engine_state.h \
-	src/startup_digest.h src/short_suffix.h src/remote_kv_cache.h src/uu_bitmap.h
+	src/startup_digest.h src/short_suffix.h src/remote_kv_cache.h src/uu_bitmap.h sched_v7/sched_policy_version.h
 src/engine_api.o: src/engine_ctrl.h sched_v7/sched_internal.h sched_v7/packed_roots.h sched_v7/prefill_plan.h spec_boost_v7/spec_horizon.hpp dspark_tree/dspark_passes.h
 src/engine_batch.o: src/uu_overlap_probe.h src/uu_union.cuh
 src/kimi_prefill_v7_bridge.o: src/moe_rs_overlap.cuh sched_v7/prefill_plan.h prefill_v7/dsa_pack_shard.cuh
@@ -389,8 +405,8 @@ build/test_prefill_down_owner_host: bench/test_prefill_down_owner_host.cpp src/p
 	$(CXX) -O2 -std=c++17 -Wall -Wextra $(EXTRA_CXXFLAGS) -Ispec_boost_v7/host_stubs $< -o $@
 
 # StartupDigest layout, pass-band / horizon encodings and the pinned default NVMe fingerprint input (no GPU).
-build/test_startup_digest_host: prefill_v7/moe_down_plan.h bench/test_startup_digest_host.cpp src/startup_digest.h nvme_cache_v8/nvme_cache.cpp nvme_cache_v8/kimi_nvme_cache.h | build
-	$(CXX) -O2 -std=c++17 -Wall -Wextra -Isrc -Invme_cache_v8 bench/test_startup_digest_host.cpp nvme_cache_v8/nvme_cache.cpp -lpthread -o $@
+build/test_startup_digest_host: prefill_v7/moe_down_plan.h sched_v7/sched_policy_version.h bench/test_startup_digest_host.cpp src/startup_digest.h nvme_cache_v8/nvme_cache.cpp nvme_cache_v8/kimi_nvme_cache.h $(FLAGS_STAMP) | build
+	$(CXX) -O2 -std=c++17 -Wall -Wextra -Isrc -Invme_cache_v8 $(EXTRA_CXXFLAGS) bench/test_startup_digest_host.cpp nvme_cache_v8/nvme_cache.cpp -lpthread -o $@
 
 build/test_gb10_carveout: bench/test_gb10_carveout.cu src/gb10_carveout.h src/gb10_carveout.o | build
 	$(NVCC) $(NVCCFLAGS) bench/test_gb10_carveout.cu src/gb10_carveout.o $(LDFLAGS) -o $@
@@ -477,7 +493,8 @@ test-unit-build: build/test_gumbel_golden build/test_kda_ares_parity build/test_
 	$(MAKE) -C ctx_v6 CUDA_HOME="$(CUDA_HOME)" NVCC="$(NVCC)" CUDA_LIB="$(CUDA_LIB)" $(SUB_EXTRA) test_ctx_v6
 	$(MAKE) -C dspark_tree CUDA_HOME="$(CUDA_HOME)" NVCC="$(NVCC)" $(SUB_EXTRA) test_dspark_tree
 ifneq ($(KIMI_PREFILL_V7),0)
-	$(MAKE) -C prefill_v7 CUDA_HOME="$(CUDA_HOME)" NVCC="$(NVCC)" $(SUB_EXTRA) $(PREFILL_TEST_ENGINE) build/test_prefill_v7
+	$(MAKE) -C prefill_v7 CUDA_HOME="$(CUDA_HOME)" NVCC="$(NVCC)" $(SUB_EXTRA) $(PREFILL_TEST_ENGINE) build/test_prefill_v7 \
+		$(if $(call kimi_switch_on,KIMI_PREFILL_DOWN_LOCAL_AGG),build/test_down_local_agg_ab)
 	$(MAKE) build/test_decode_moe_wht
 	$(MAKE) build/test_edv_moe
 	$(MAKE) build/test_compact_expert_scales

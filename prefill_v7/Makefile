@@ -77,9 +77,11 @@ build/moe_ab_lagg.o:  AB_FLAGS := -DKIMI_MOE_AB_NS=moe_ab_lagg  -DKIMI_PREFILL_T
 $(MOE_AB_OBJS): build/moe_ab_%.o: test_moe_ab.cu test_moe_ab.cuh moe_prefill_v7.cu moe_prefill_v7.cuh moe_down_plan.h moe_prewht_mma.cuh ../include/kimi_fast.h ../include/kimi_ptx.cuh $(MOE_LAYOUT_HDRS) | build
 	$(NVCC) $(NVCCFLAGS_AB) $(AB_FLAGS) -c $< -o $@
 
-build/test_down_local_agg_ab: test_down_local_agg_ab.cu test_moe_ab.cuh moe_prefill_v7.cuh build/moe_ab_rowt.o build/moe_ab_lagg.o | build
+# Standalone A/B of KIMI_PREFILL_DOWN_LOCAL_AGG (its two moe_prefill_v7 copies pin their switches; the test program
+# gets this build's EXTRA_CXXFLAGS); ../Makefile test-unit-build builds it when the switch is on.
+build/test_down_local_agg_ab: test_down_local_agg_ab.cu test_moe_ab.cuh moe_prefill_v7.cuh build/moe_ab_rowt.o build/moe_ab_lagg.o $(FLAGS_STAMP) | build
 	$(NVCC) -O3 -std=c++17 -gencode arch=$(ARCH),code=$(CODE) -I. -I../include -I../kernels_v5 --expt-relaxed-constexpr \
-		-Xcompiler "-Wall -Wextra" test_down_local_agg_ab.cu build/moe_ab_rowt.o build/moe_ab_lagg.o $(LDFLAGS) -o $@
+		-Xcompiler "-Wall -Wextra" $(EXTRA_CXXFLAGS) test_down_local_agg_ab.cu build/moe_ab_rowt.o build/moe_ab_lagg.o $(LDFLAGS) -o $@
 
 build/dsa_tc_prefill_v7.o: ../sched_v7/sched_page.h
 

@@ -12,12 +12,16 @@
 //      KIMIV807 input of the previous layout), and pass count / band, horizon model and every startup-only field leave
 //      it unchanged; the Q14.17 decode MoE Down build switch (config_flags bit 7) changes it.
 //   5. Mismatch report: names exactly the differing fields.
+//   6. Switch bit table: every build switch with a StartupDigest bit has its own bit (no overlap with another switch
+//      or with a bit the default build sets), its NVMe-fingerprint property, the all-off helpers leave the default
+//      bytes unchanged, and every combination of the scheduling switches has its own decision-policy version.
 //
 // Build: make build/test_startup_digest_host (no CUDA toolkit required).
 #include "startup_digest.h"
 #include "../prefill_v7/moe_down_plan.h"
 #include "remote_kv_cache.h"
 #include "kimi_nvme_cache.h"
+#include "../sched_v7/sched_policy_version.h"
 
 #include <cmath>
 #include <cstdint>
@@ -531,7 +535,93 @@ void test_mismatch_report() {
 
 }  // namespace
 
+// Every build switch that sets a StartupDigest bit (base stack and package p151-prefill). in_fp: the bit enters the
+// NVMe fingerprint (the copy keeps it, or carries it elsewhere).
+struct SwitchBit {
+    const char* name;
+    uint32_t StartupDigest::*field;
+    const char* field_name;
+    uint32_t bit;
+    bool in_fp;
+};
+
+void test_switch_bit_table() {
+    std::printf("[TEST] Switch bit table: one bit per switch, fingerprint property, all-off bytes, policy versions\n");
+    const SwitchBit table[] = {
+        {"enable_dspark (config)", &StartupDigest::config_flags, "config_flags", 0u, false},
+        {"KIMI_REMOTE_KV_CACHE", &StartupDigest::config_flags, "config_flags", 1u, false},
+        {"KIMI_REMOTE_KV_CACHE_CHECK", &StartupDigest::config_flags, "config_flags", 2u, false},
+        {"KIMI_REMOTE_KV_CACHE_CHECK=2", &StartupDigest::config_flags, "config_flags", 3u, false},
+        {"KIMI_PREFILL_ONE_PASS_FORCE_REDO", &StartupDigest::config_flags, "config_flags", 4u, false},
+        {"KIMI_MOE_DOWN_Q1417", &StartupDigest::config_flags, "config_flags", 7u, true},
+        {"KIMI_PACKED_PREFILL", &StartupDigest::config_flags, "config_flags", 11u, false},
+        {"KIMI_PREFILL_DOWN_TWO_PASS_CHECK", &StartupDigest::config_flags, "config_flags", 12u, false},
+        {"KIMI_PREFILL_DOWN_TWO_PASS", &StartupDigest::config_flags, "config_flags", 13u, false},
+        {"KIMI_PREFILL_SKIP_PLACEHOLDER_ROWS_CHECK", &StartupDigest::config_flags, "config_flags", 14u, false},
+        {"KIMI_PREFILL_SKIP_PLACEHOLDER_ROWS", &StartupDigest::config_flags, "config_flags", 15u, false},
+        {"KIMI_PREFILL_ALPHA_ON_WEIGHTS (--turbo)", &StartupDigest::use_prefill_v7, "use_prefill_v7", 2u, true},
+        {"KIMI_SHORT_SUFFIX_DECODE_PASS", &StartupDigest::use_prefill_v7, "use_prefill_v7", 3u, true},
+    };
+    // The constants the engine uses are the bits of the table.
+    CHECK(kimi::kStartupConfigPackedPrefill == 1u << 11 && kimi::kStartupConfigDownCheck == 1u << 12 &&
+              kimi::kStartupConfigDownTwoPass == 1u << 13 && kimi::kStartupConfigRouterRowsCheck == 1u << 14 &&
+              kimi::kStartupConfigCompactRouterRows == 1u << 15 && kimi::kStartupPrefillAlphaOnWeights == 1u << 2 &&
+              kimi::kStartupPrefillShortSuffixDecode == 1u << 3 && kimi::kStartupConfigMoeDownQ1417 == 1u << 7,
+          "switch constants differ from the bit table");
+    // Bits the default build sets (startup and fingerprint) and the force-redo period (config_flags 16..31).
+    const StartupDigest def = default_build_digest();
+    const uint32_t config_reserved = 0xFFFF0000u | def.config_flags;
+    const uint32_t v7_reserved = def.use_prefill_v7 | (0xFFu << 8) | (1u << 1) | (7u << 22);  // peer MiB, one-pass, --turbo FP8
+    std::printf("  %-42s %-15s %4s %s\n", "switch", "field", "bit", "NVMe fingerprint");
+    for (size_t i = 0; i < sizeof(table) / sizeof(table[0]); i++) {
+        const SwitchBit& e = table[i];
+        std::printf("  %-42s %-15s %4u %s\n", e.name, e.field_name, e.bit, e.in_fp ? "yes" : "no");
+        for (size_t j = 0; j < i; j++) {
+            CHECK(table[j].field != e.field || table[j].bit != e.bit, "%s and %s share %s bit %u", table[j].name,
+                  e.name, e.field_name, e.bit);
+        }
+        const bool base = i < 6u;
+        if (!base && e.field == &StartupDigest::config_flags) {
+            CHECK((config_reserved & (1u << e.bit)) == 0u, "%s: config_flags bit %u is set by default or force-redo",
+                  e.name, e.bit);
+        }
+        if (e.field == &StartupDigest::use_prefill_v7) {
+            CHECK((v7_reserved & (1u << e.bit)) == 0u, "%s: use_prefill_v7 bit %u is already used", e.name, e.bit);
+        }
+        StartupDigest d = def;
+        d.*e.field ^= 1u << e.bit;
+        CHECK(std::memcmp(&d, &def, sizeof(d)) != 0, "%s: no startup difference", e.name);
+        CHECK(same_fingerprint_input(d, def) == !e.in_fp, "%s: NVMe fingerprint property", e.name);
+    }
+    // All switches off: the helpers leave the default bytes as they were.
+    CHECK(kimi::startup_dspark_down_flags(true, kimi_v7::DownBuild::Single) == kimi::kStartupConfigEnableDspark &&
+              kimi::startup_dspark_down_flags(false, kimi_v7::DownBuild::Single) == 0u,
+          "two-pass Down helper sets bits with the switch off");
+    CHECK(kimi::startup_router_row_flags(false, false) == 0u, "router-row helper sets bits with the switch off");
+    StartupDigest alpha_off = def;
+    kimi::startup_digest_prefill_alpha(alpha_off, false);
+    CHECK(std::memcmp(&alpha_off, &def, sizeof(def)) == 0, "inactive alpha changes the digest");
+    // Decision-policy versions: all-off 8 / 9; every switch combination distinct; the build's value is the formula's.
+    uint32_t versions[16];
+    for (uint32_t m = 0u; m < 16u; m++) {
+        versions[m] = sched_v7_decision_policy_version((m & 1u) != 0u, (m & 2u) != 0u, (m & 4u) != 0u, (m & 8u) != 0u);
+        for (uint32_t k = 0u; k < m; k++) {
+            CHECK(versions[k] != versions[m], "policy settings %u and %u share version %u", k, m, versions[m]);
+        }
+    }
+    CHECK(versions[1] == 8u && versions[0] == 9u, "all-off policy versions %u / %u, want 8 / 9", versions[1],
+          versions[0]);
+    CHECK(SCHED_V7_DECISION_POLICY_VERSION ==
+              sched_v7_decision_policy_version(KIMI_WIDE_COPY_GATE != 0, SCHED_V7_POLICY_SHORT_SUFFIX != 0u,
+                                               SCHED_V7_POLICY_SUPERCHUNK != 0u, SCHED_V7_POLICY_PACKED_PREFILL != 0u),
+          "SCHED_V7_DECISION_POLICY_VERSION differs from the formula");
+    std::printf("  decision policy: base 8 (wide-copy gate on) / 9 (off) | bit 9 KIMI_SHORT_SUFFIX_DECODE_PASS | bit 10 "
+                "KIMI_PREFILL_SUPERCHUNK | bit 11 KIMI_PACKED_PREFILL; this build: %u\n",
+                unsigned(SCHED_V7_DECISION_POLICY_VERSION));
+}
+
 int main() {
+    test_switch_bit_table();
     test_down_two_pass();
     test_layout();
     test_pass_band_encoding();
