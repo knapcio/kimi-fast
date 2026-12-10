@@ -65,6 +65,9 @@ extern "C" {
 //           when every root child is weak (spec_boost_v7/spec_horizon.hpp).
 //   bit 11: KIMI_DSPARK_CTX_WITH_TIP=1 (default in include/kimi_dspark_tip.h), a C=1 prefix hit restores the drafter's
 //           KV window saved with the radix tip (dspark_tree/tip_window.hpp), which changes the draft trees after a hit.
+//   bit 12: KIMI_LONE_DECODER_FAST_PATH=1, a lone decoder with resident peers (or a decode-only burst of one) runs
+//           the C=1 path instead of the batched one, which changes the scheduling decisions every rank takes (its
+//           arithmetic difference is StartupDigest config_flags bit 5).
 //   bits 16..23: KIMI_WIDE_COPY_MIN_MATCH when it is not 16 (spec_boost_v7/copy_index.hpp, 8..64): the wide-copy
 //           gate's threshold.
 #ifndef KIMI_WIDE_COPY_GATE
@@ -91,9 +94,16 @@ extern "C" {
 #if KIMI_HORIZON_CONF_FLOOR != 0 && KIMI_HORIZON_CONF_FLOOR != 1
 #error "KIMI_HORIZON_CONF_FLOOR must be 0 or 1"
 #endif
+#ifndef KIMI_LONE_DECODER_FAST_PATH
+#define KIMI_LONE_DECODER_FAST_PATH 0
+#endif
+#if KIMI_LONE_DECODER_FAST_PATH != 0 && KIMI_LONE_DECODER_FAST_PATH != 1
+#error "KIMI_LONE_DECODER_FAST_PATH must be 0 or 1"
+#endif
 #define SCHED_V7_POLICY_SWITCH_BITS \
     (((KIMI_BATCH_SAM_SKELETON_FLOOR) ? (1u << 8) : 0u) | ((KIMI_BATCH_DRAFT_TRIM) ? (1u << 9) : 0u) | \
      ((KIMI_HORIZON_CONF_FLOOR) ? (1u << 10) : 0u) | ((KIMI_DSPARK_CTX_WITH_TIP) ? (1u << 11) : 0u) | \
+     ((KIMI_LONE_DECODER_FAST_PATH) ? (1u << 12) : 0u) | \
      ((KIMI_WIDE_COPY_MIN_MATCH) == 16 ? 0u : ((unsigned)(KIMI_WIDE_COPY_MIN_MATCH) & 0xFFu) << 16))
 #define SCHED_V7_DECISION_POLICY_VERSION (((KIMI_WIDE_COPY_GATE) ? 8u : 9u) + SCHED_V7_POLICY_SWITCH_BITS)
 //

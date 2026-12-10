@@ -98,6 +98,9 @@ LDFLAGS   := -L$(CUDA_LIB) -lcuda -libverbs -lpthread -lgomp
 #        16-token window; default 0 = every window; spec_boost_v7/seq_sam.hpp; decision-policy bit, sched_v7/sched_v7.h)
 #   make EXTRA_CXXFLAGS=-DKIMI_DSPARK_CTX_WITH_TIP=1 (keep four RAM radix tips' C=1 DSpark KV windows and restore one on
 #        a prefix hit; default 0; include/kimi_dspark_tip.h, dspark_tree/tip_window.hpp; decision-policy bit)
+#   make EXTRA_CXXFLAGS=-DKIMI_LONE_DECODER_FAST_PATH=1 (use C=1 for a lone decoder with resident peers,
+#        including decode bursts between prefill slices; default 0; turbo, wide copies, and possible page
+#        checkpoints keep their batch route. Uses batched MLA softmax bounds and a separate NVMe cache key.)
 # Stack s151 (single quotes: make, not the shell, expands the variables):
 #   make 'EXTRA_CXXFLAGS=$(STACK151_LOSSLESS_FLAGS)' build/libkimi_fast.so
 #   make 'EXTRA_CXXFLAGS=$(STACK151_SIEVED_FLAGS)' build/libkimi_fast.so
@@ -205,7 +208,7 @@ SUB_EXTRA = EXTRA_CXXFLAGS="$(EXTRA_CXXFLAGS)"
 src/engine_api.o src/engine_batch.o src/engine_decode.o src/engine_prefill.o: spec_boost_v7/copy_index.hpp spec_boost_v7/seq_irls.hpp \
 	spec_boost_v7/c1_draft_prime.hpp spec_boost_v7/session_history.hpp spec_boost_v7/seq_sam.hpp src/engine_state.h \
 	src/startup_digest.h src/remote_kv_cache.h src/uu_bitmap.h
-src/engine_api.o: sched_v7/draft_tip.hpp sched_v7/sched_internal.h dspark_tree/tip_window.hpp spec_boost_v7/spec_horizon.hpp dspark_tree/dspark_passes.h
+src/engine_api.o: sched_v7/prefill_pick.h sched_v7/draft_tip.hpp sched_v7/sched_internal.h dspark_tree/tip_window.hpp spec_boost_v7/spec_horizon.hpp dspark_tree/dspark_passes.h
 src/engine_batch.o: src/uu_overlap_probe.h src/uu_union.cuh
 
 # Always recurses: dspark_tree keeps its own flag stamp, so an archive built standalone with other EXTRA_CXXFLAGS is

@@ -325,6 +325,9 @@ void test_fingerprint_invariance() {
         CHECK(same_fingerprint_input(d, base) && fingerprint_crc(d) == kDefaultFingerprintCrc,
               "%s: variant changes the NVMe fingerprint", v.name);
     }
+    StartupDigest lone = base;
+    lone.config_flags |= kimi::kStartupConfigLoneDecoder;
+    CHECK(!same_fingerprint_input(lone, base), "static MLA softmax change must separate cached state");
     // Arithmetic that changes stored prefill state still separates fingerprints.
     StartupDigest no_prewht = base;
     no_prewht.sched_ready &= ~(1u << 13u);
