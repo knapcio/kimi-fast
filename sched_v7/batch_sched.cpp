@@ -391,7 +391,7 @@ static SchedStatus reserve_single_decode_page(SchedEngine* eng, kimi::sched::Seq
     if (need_pages > eng->cfg.max_seq_pages) return SCHED_ERR_ADMISSION;
     if (need_pages > cur_pages) {
         uint32_t need_kv = need_pages - cur_pages;
-        if (!eng->ensure_admission(need_kv, 0u, eng->kv_pool.head_pages(cur_pages, need_kv))) return SCHED_ERR_ADMISSION;
+        if (!eng->ensure_admission(need_kv, 0u, kimi::sched::repl_head_pages(seq, cur_pages, need_kv))) return SCHED_ERR_ADMISSION;
         uint32_t reserved[4] = {};
         std::vector<uint32_t> reserved_heap;
         uint32_t* rp = (need_kv <= 4u) ? reserved : nullptr;
@@ -402,7 +402,7 @@ static SchedStatus reserve_single_decode_page(SchedEngine* eng, kimi::sched::Seq
         bool alloc_ok = true;
         uint32_t got_kv = 0u;
         for (uint32_t k = 0u; k < need_kv; k++) {
-            uint32_t p = eng->kv_pool.alloc_page_for_logical(cur_pages + k);
+            uint32_t p = kimi::sched::alloc_seq_page(eng->kv_pool, seq, cur_pages + k);
             if (p == SCHED_INVALID_SLOT) {
                 alloc_ok = false;
                 break;
@@ -485,6 +485,7 @@ SchedStatus build_batch_impl(
 {
     if (!eng || !out_batch) return SCHED_ERR_INVALID_ARG;
     std::memset(out_batch, 0, sizeof(*out_batch));
+    if (eng->fault != SCHED_OK) return SCHED_ERR_CUDA;  // sched_v7_fault_status
 
     // Poll GPU completion events & reclaim any retired KV/KDA/seq slots whose GPU epoch finished
     eng->reclaim_all(eng->completed_epoch);
@@ -674,10 +675,10 @@ SchedStatus build_batch_impl(
         uint32_t lp = seq.prefill_done >> SCHED_PAGE_SHIFT;
         uint32_t need_kv = (lp >= seq.kv_pages.size()) ? 1u : 0u;
         uint32_t need_kda = can_inplace_pf_kda ? 0u : 1u;
-        if (!eng->ensure_admission(need_kv, need_kda, eng->kv_pool.head_pages(lp, need_kv))) continue;
+        if (!eng->ensure_admission(need_kv, need_kda, kimi::sched::repl_head_pages(seq, lp, need_kv))) continue;
 
         if (need_kv) {
-            uint32_t p = eng->kv_pool.alloc_page_for_logical(static_cast<uint32_t>(seq.kv_pages.size()));
+            uint32_t p = kimi::sched::alloc_seq_page(eng->kv_pool, seq, static_cast<uint32_t>(seq.kv_pages.size()));
             if (p == SCHED_INVALID_SLOT) continue;
             if (eng->cfg.allocate_gpu_slabs && seq.kv_pages.size() < eng->cfg.max_seq_pages) {
                 if (cudaMemcpyAsync(seq.d_page_table + seq.kv_pages.size(), &p,
@@ -998,7 +999,7 @@ SchedStatus sched_v7_commit_staged_batch(
             if (need_pages > cur_pages) {
                 pl.new_kv_pages = need_pages - cur_pages;
                 total_new_kv_pages += pl.new_kv_pages;
-                head_pages += eng->kv_pool.head_pages(cur_pages, pl.new_kv_pages);
+                head_pages += kimi::sched::repl_head_pages(seq, cur_pages, pl.new_kv_pages);
             }
         }
         pl.promotes_kda = true;
@@ -1024,7 +1025,7 @@ SchedStatus sched_v7_commit_staged_batch(
             if (pl.new_kv_pages == 0u) continue;
             uint32_t base_blk = static_cast<uint32_t>(eng->seqs[pl.seq_id].kv_pages.size());
             for (uint32_t k = 0u; k < pl.new_kv_pages; k++) {
-                uint32_t p = eng->kv_pool.alloc_page_for_logical(base_blk + k);
+                uint32_t p = kimi::sched::alloc_seq_page(eng->kv_pool, eng->seqs[pl.seq_id], base_blk + k);
                 if (p == SCHED_INVALID_SLOT) {
                     for (uint32_t r = 0u; r < reserved_count; r++) eng->kv_pool.release_immediate(reserved_pages[r], false);
                     return SCHED_ERR_ADMISSION;
@@ -1093,6 +1094,7 @@ SchedStatus sched_v7_prepare_writable_kda_root(
     cudaStream_t stream)
 {
     if (!eng || !out_writable_slot || seq_id >= eng->cfg.max_seqs) return SCHED_ERR_INVALID_ARG;
+    if (eng->fault != SCHED_OK) return SCHED_ERR_CUDA;  // sched_v7_fault_status
     auto& seq = eng->seqs[seq_id];
     if (seq.state == SCHED_SEQ_FREE || seq.state == SCHED_SEQ_RETIRED ||
         seq.kda_root_slot == SCHED_INVALID_SLOT ||
@@ -1176,13 +1178,13 @@ SchedStatus sched_v7_fast_c1_commit(
     std::vector<uint32_t> reserved_heap;
     uint32_t* rp_ptr = reserved_pages;
     if (new_kv_pages > 0u) {
-        if (!eng->ensure_admission(new_kv_pages, 0u, eng->kv_pool.head_pages(cur_pages, new_kv_pages))) return SCHED_ERR_ADMISSION;
+        if (!eng->ensure_admission(new_kv_pages, 0u, kimi::sched::repl_head_pages(seq, cur_pages, new_kv_pages))) return SCHED_ERR_ADMISSION;
         if (new_kv_pages > 16u) {
             reserved_heap.resize(new_kv_pages);
             rp_ptr = reserved_heap.data();
         }
         for (uint32_t i = 0u; i < new_kv_pages; i++) {
-            uint32_t p = eng->kv_pool.alloc_page_for_logical(cur_pages + i);
+            uint32_t p = kimi::sched::alloc_seq_page(eng->kv_pool, seq, cur_pages + i);
             if (p == SCHED_INVALID_SLOT) {
                 for (uint32_t j = 0u; j < i; j++) eng->kv_pool.release_immediate(rp_ptr[j], false);
                 return SCHED_ERR_ADMISSION;
@@ -1256,6 +1258,7 @@ SchedStatus sched_v7_c1_prepare_step(
     cudaStream_t stream)
 {
     if (!eng || seq_id >= eng->cfg.max_seqs) return SCHED_ERR_INVALID_ARG;
+    if (eng->fault != SCHED_OK) return SCHED_ERR_CUDA;  // sched_v7_fault_status
     eng->reclaim_all(eng->completed_epoch);
 
     auto& seq = eng->seqs[seq_id];
@@ -1285,13 +1288,13 @@ SchedStatus sched_v7_c1_prepare_step(
     std::vector<uint32_t> reserved_heap;
     uint32_t* rp_ptr = reserved_pages;
     if (new_kv_pages > 0u) {
-        if (!eng->ensure_admission(new_kv_pages, 0u, eng->kv_pool.head_pages(cur_pages, new_kv_pages))) return SCHED_ERR_ADMISSION;
+        if (!eng->ensure_admission(new_kv_pages, 0u, kimi::sched::repl_head_pages(seq, cur_pages, new_kv_pages))) return SCHED_ERR_ADMISSION;
         if (new_kv_pages > 16u) {
             reserved_heap.resize(new_kv_pages);
             rp_ptr = reserved_heap.data();
         }
         for (uint32_t i = 0u; i < new_kv_pages; i++) {
-            uint32_t p = eng->kv_pool.alloc_page_for_logical(cur_pages + i);
+            uint32_t p = kimi::sched::alloc_seq_page(eng->kv_pool, seq, cur_pages + i);
             if (p == SCHED_INVALID_SLOT) {
                 for (uint32_t j = 0u; j < i; j++) eng->kv_pool.release_immediate(rp_ptr[j], false);
                 return SCHED_ERR_ADMISSION;
@@ -1396,6 +1399,106 @@ SchedStatus sched_v7_c1_finalize_step(
         kimi::sched::prefix_cache_register_completed_blocks(eng, seq, kda_sync_slot);
     }
     return SCHED_OK;
+}
+
+// A merged pass is admitted only if its extra pages and checkpoint slots are free now: KV pages up to `pass_end`,
+// `n_ckpt` checkpoint slots and a copy-on-write root if the root is shared, all without reclaiming a prefix-cache
+// entry, so it never takes more than the chunk plan would at this moment plus what is idle. That holds for the engine's
+// merged passes, which start at token 2048 or later (SchedV7C1MergeLimits::min_start), so they take no head page. A
+// merge with head pages beyond the free replicated pool would make its prepare evict cached replicated leaves
+// (ensure_admission), which an unprepare does not restore.
+static bool c1_merged_pass_fits(SchedEngine* eng, const kimi::sched::SequenceState& seq, uint32_t pass_end,
+                                uint32_t n_ckpt) {
+    const uint32_t need_pages = (pass_end + SCHED_PAGE_TOKENS - 1u) >> SCHED_PAGE_SHIFT;
+    if (need_pages > eng->cfg.max_seq_pages) return false;
+    const uint32_t cur_pages = static_cast<uint32_t>(seq.kv_pages.size());
+    const uint32_t new_pages = (need_pages > cur_pages) ? (need_pages - cur_pages) : 0u;
+    const bool root_private = eng->kda_pool.in_prefix_cache[seq.kda_root_slot] == 0u &&
+                              eng->kda_pool.refcount[seq.kda_root_slot] == 1u;
+    return eng->admission_fits(new_pages, n_ckpt + (root_private ? 0u : 1u),
+                               kimi::sched::repl_head_pages(seq, cur_pages, new_pages));
+}
+
+SchedStatus sched_v7_c1_prepare_prefill_pass(SchedEngine* eng, uint32_t seq_id, uint32_t chunk_end, uint32_t pass_end,
+                                             uint32_t n_ckpt, uint32_t* out_kda_sync_slot, uint32_t* out_need_kda_sync,
+                                             uint32_t* out_ckpt_slots, uint32_t* out_merged,
+                                             uint32_t* out_pages_before, cudaStream_t stream) {
+    if (!eng || seq_id >= eng->cfg.max_seqs || !out_ckpt_slots || !out_merged || !out_pages_before ||
+        n_ckpt > SCHED_V7_C1_MAX_KDA_CKPTS || pass_end < chunk_end) {
+        return SCHED_ERR_INVALID_ARG;
+    }
+    if (eng->fault != SCHED_OK) return SCHED_ERR_CUDA;  // sched_v7_fault_status
+    *out_merged = 0u;
+    auto& seq = eng->seqs[seq_id];
+    *out_pages_before = static_cast<uint32_t>(seq.kv_pages.size());
+    eng->reclaim_all(eng->completed_epoch);
+    const bool merge = n_ckpt > 0u && pass_end > chunk_end && seq.state == SCHED_SEQ_PREFILL &&
+                       seq.kda_root_slot < eng->kda_pool.total_slots && c1_merged_pass_fits(eng, seq, pass_end, n_ckpt);
+    if (!merge) {
+        return sched_v7_c1_prepare_step(eng, seq_id, chunk_end, 1u, 1u, out_kda_sync_slot, out_need_kda_sync, stream);
+    }
+    const SchedStatus st = sched_v7_c1_prepare_step(eng, seq_id, pass_end, 1u, 1u, out_kda_sync_slot,
+                                                    out_need_kda_sync, stream);
+    if (st != SCHED_OK) return st;  // prepare_step returned its own pages
+    for (uint32_t i = 0u; i < n_ckpt; i++) {
+        out_ckpt_slots[i] = eng->kda_pool.alloc_slot();
+        if (out_ckpt_slots[i] == SCHED_INVALID_SLOT) {  // not reached: the slots were free above
+            sched_v7_c1_unprepare_prefill_pass(eng, seq_id, *out_pages_before, out_ckpt_slots, i);
+            return SCHED_ERR_ADMISSION;
+        }
+    }
+    *out_merged = 1u;
+    return SCHED_OK;
+}
+
+void sched_v7_c1_unprepare_prefill_pass(SchedEngine* eng, uint32_t seq_id, uint32_t pages_before,
+                                        const uint32_t* ckpt_slots, uint32_t n_ckpt) {
+    if (!eng || seq_id >= eng->cfg.max_seqs) return;
+    // Reverse allocation order: each pool's free list ends exactly as before the allocations.
+    if (ckpt_slots) {
+        for (uint32_t i = n_ckpt; i > 0u; i--) eng->kda_pool.release_immediate(ckpt_slots[i - 1u], false);
+    }
+    auto& seq = eng->seqs[seq_id];
+    // The pages were reserved by this prepare and are not read again (never written, or written by a forward that has
+    // finished and is discarded): they return to the pool at once, last allocated first.
+    while (seq.kv_pages.size() > pages_before) {
+        eng->kv_pool.release_immediate(seq.kv_pages.back(), false);
+        seq.kv_pages.pop_back();
+    }
+    seq.all_pages_replicated = true;
+    for (uint32_t p : seq.kv_pages) seq.all_pages_replicated &= (p & SCHED_PAGE_REPL_BIT) != 0u;
+    if (seq.d_page_table_synced > pages_before) seq.d_page_table_synced = pages_before;
+}
+
+SchedStatus sched_v7_c1_finalize_prefill_ckpt(SchedEngine* eng, uint32_t seq_id, uint32_t count, uint32_t ckpt_slot) {
+    if (!eng || count == 0u || seq_id >= eng->cfg.max_seqs) return SCHED_ERR_INVALID_ARG;
+    auto& seq = eng->seqs[seq_id];
+    if (seq.state != SCHED_SEQ_PREFILL || seq.committed_pos != seq.prefill_done ||
+        count >= seq.prompt_len - seq.prefill_done || !seq.pending_spec_kda_slots.empty()) {
+        return SCHED_ERR_STATE;
+    }
+    const uint32_t end_pos = seq.committed_pos + count;
+    if ((end_pos & (SCHED_PAGE_TOKENS - 1u)) != 0u ||
+        ((end_pos + SCHED_PAGE_TOKENS - 1u) >> SCHED_PAGE_SHIFT) > seq.kv_pages.size() ||
+        ckpt_slot >= eng->kda_pool.total_slots || ckpt_slot == seq.kda_root_slot ||
+        eng->kda_pool.refcount[ckpt_slot] == 0u || eng->kda_pool.in_prefix_cache[ckpt_slot] != 0u) {
+        return SCHED_ERR_STATE;
+    }
+    const uint32_t old_blocks = seq.committed_pos >> SCHED_PAGE_SHIFT;
+    seq.prefill_done  += count;
+    seq.committed_pos += count;
+    if ((seq.committed_pos >> SCHED_PAGE_SHIFT) > old_blocks) {
+        kimi::sched::prefix_cache_register_completed_blocks(eng, seq, ckpt_slot);
+    }
+    return SCHED_OK;
+}
+
+// The GPU no longer touches these slots (never launched, or the stream was synchronized after the forward), so the
+// pass's reference goes without a retirement epoch. A registered slot keeps the prefix cache's reference; an
+// unregistered one (KV-only block, a block that already had a checkpoint) returns to the free list.
+void sched_v7_c1_release_kda_ckpts(SchedEngine* eng, const uint32_t* slots, uint32_t n) {
+    if (!eng || !slots) return;
+    for (uint32_t i = n; i > 0u; i--) eng->kda_pool.release_immediate(slots[i - 1u], false);
 }
 
 }  // extern "C"

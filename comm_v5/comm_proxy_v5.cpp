@@ -504,6 +504,18 @@ ibv_context* open_hca_by_name(const char* name) {
     return ctx;
 }
 
+int rail_gid_idx(const CommV5Config* cfg, uint32_t rail) {
+    const int rail0 = (cfg->gid_idx >= 0) ? cfg->gid_idx : 3;
+    return (rail == 1u && (cfg->gid_idx1_set != 0u || cfg->gid_idx1 > 0)) ? cfg->gid_idx1 : rail0;
+}
+
+bool gid_is_zero(const ibv_gid& gid) {
+    for (uint8_t b : gid.raw) {
+        if (b != 0u) return false;
+    }
+    return true;
+}
+
 bool transition_qp_init_rtr_rts(ibv_qp* qp, uint32_t port_num, int gid_idx,
                                 uint32_t remote_qpn, const ibv_gid& remote_gid) {
     ibv_qp_attr attr{};
@@ -635,6 +647,41 @@ struct QpExchangeMsgV5 {
 };
 
 static constexpr uint64_t COMM_V5_MAGIC = 0x4B494D49434D5636ull;  // "KIMICMV6"
+
+// Whether a peer's bootstrap hello describes the same transport geometry as this rank's own hello (`local`).
+// Remote write offsets are computed from the local compile-time slot geometry (COMM_V5_DECODE_SLOT_BYTES, slot,
+// parity and rank counts, prefill geometry), and every region offset up to the control block derives from it, so
+// equal offsets mean an equal layout: a build with another slot size fails the bootstrap instead of writing at wrong
+// offsets inside the peer's region.
+static bool qp_hello_matches(const QpExchangeMsgV5& m, const QpExchangeMsgV5& local, uint32_t self_rank,
+                             uint32_t expected_rank) {
+    const bool layout_ok = (m.decode_recv_off == local.decode_recv_off &&
+                            m.prefill_recv_off == local.prefill_recv_off &&
+                            m.flags_off == local.flags_off);
+    const bool ok = (m.magic == COMM_V5_MAGIC &&
+                     m.rank == expected_rank &&
+                     m.world == local.world &&
+                     m.active_rails == local.active_rails &&
+                     m.prefill_peer_bytes == local.prefill_peer_bytes &&
+                     m.prefill_slots == local.prefill_slots &&
+                     m.single_rail_thresh == local.single_rail_thresh &&
+                     m.initial_seq == local.initial_seq &&
+                     layout_ok);
+    if (!ok) {
+        std::fprintf(stderr,
+            "[comm_v5 r%u] Bootstrap geometry mismatch vs peer rank=%u: "
+            "prefill_peer_bytes=%u(local=%u) prefill_slots=%u(local=%u) rails=%u(local=%u) "
+            "decode_recv_off=%llu(local=%llu) prefill_recv_off=%llu(local=%llu) flags_off=%llu(local=%llu)\n",
+            self_rank, expected_rank,
+            m.prefill_peer_bytes, local.prefill_peer_bytes,
+            m.prefill_slots, local.prefill_slots,
+            m.active_rails, local.active_rails,
+            (unsigned long long)m.decode_recv_off, (unsigned long long)local.decode_recv_off,
+            (unsigned long long)m.prefill_recv_off, (unsigned long long)local.prefill_recv_off,
+            (unsigned long long)m.flags_off, (unsigned long long)local.flags_off);
+    }
+    return ok;
+}
 
 void set_socket_timeouts(int fd, int sec) {
     if (fd < 0) return;
@@ -1615,13 +1662,13 @@ struct CommV5Handle {
 };
 
 bool init_ibv_rails(CommV5Handle* h, const char* const devs[COMM_V5_RAILS], uint32_t active_rails,
-                    uint32_t rank, uint32_t world, int gid_idx, QpExchangeMsgV5& my_msg) {
+                    uint32_t rank, uint32_t world, const int gid_idx[COMM_V5_RAILS], QpExchangeMsgV5& my_msg) {
     const uint64_t cq_calc = uint64_t(h->max_send_wr) * uint64_t(COMM_V5_MAX_RANKS) * 2ull;
     const int cq_depth = static_cast<int>(std::min<uint64_t>(std::max<uint64_t>(256ull, cq_calc), 65536ull));
     for (uint32_t r = 0; r < active_rails; r++) {
         auto* rc = new RailCtx();
         h->rails[r] = rc;
-        rc->gid_idx = gid_idx;
+        rc->gid_idx = gid_idx[r];
         rc->ctx     = open_hca_by_name(devs[r]);
         if (!rc->ctx) {
             std::fprintf(stderr, "[comm_v5] Failed to open HCA %s\n", devs[r]);
@@ -1668,8 +1715,13 @@ bool init_ibv_rails(CommV5Handle* h, const char* const devs[COMM_V5_RAILS], uint
         }
         rc->mr = ibv_reg_mr(rc->raw_pd, h->region.ptr, h->region.alloc_bytes,
                             IBV_ACCESS_LOCAL_WRITE | IBV_ACCESS_REMOTE_WRITE | IBV_ACCESS_REMOTE_READ);
-        if (!rc->mr || ibv_query_gid(rc->ctx, 1, gid_idx, &rc->local_gid) != 0) {
-            std::fprintf(stderr, "[comm_v5] Failed mr/gid on %s (gid=%d)\n", devs[r], gid_idx);
+        if (!rc->mr || ibv_query_gid(rc->ctx, 1, rc->gid_idx, &rc->local_gid) != 0) {
+            std::fprintf(stderr, "[comm_v5] Failed mr/gid on %s (gid=%d)\n", devs[r], rc->gid_idx);
+            return false;
+        }
+        if (gid_is_zero(rc->local_gid)) {
+            std::fprintf(stderr, "[comm_v5] GID index %d on %s is empty (all-zero GID); "
+                                 "pick a populated RoCE v2 index (show_gids)\n", rc->gid_idx, devs[r]);
             return false;
         }
         my_msg.rkey[r] = rc->mr->rkey;
@@ -1710,14 +1762,14 @@ bool init_ibv_rails(CommV5Handle* h, const char* const devs[COMM_V5_RAILS], uint
 }
 
 bool connect_peer_qps(CommV5Handle* h, const std::vector<QpExchangeMsgV5>& all_msgs,
-                      uint32_t active_rails, uint32_t rank, uint32_t world, int gid_idx, uint64_t epoch) {
+                      uint32_t active_rails, uint32_t rank, uint32_t world, uint64_t epoch) {
     for (uint32_t r = 0; r < active_rails; r++) {
         RailCtx* rc = h->rails[r];
         for (uint32_t p = 0; p < world; p++) {
             if (p == rank) continue;
             ibv_gid pgid{};
             std::memcpy(pgid.raw, all_msgs[p].gid[r], 16);
-            if (!transition_qp_init_rtr_rts(rc->qps[p], 1, gid_idx, all_msgs[p].qpn[r][rank], pgid)) {
+            if (!transition_qp_init_rtr_rts(rc->qps[p], 1, rc->gid_idx, all_msgs[p].qpn[r][rank], pgid)) {
                 return false;
             }
             rc->remote_rkey[p]             = all_msgs[p].rkey[r];
@@ -1822,7 +1874,7 @@ CommV5Status kimi_comm_v5_init(const CommV5Config* cfg, CommV5Handle** out_handl
             (cfg->dev0 && cfg->dev0[0]) ? cfg->dev0 : "rocep1s0f0",
             (cfg->dev1 && cfg->dev1[0]) ? cfg->dev1 : "roceP2p1s0f0"
         };
-        const int gid_idx = (cfg->gid_idx >= 0) ? cfg->gid_idx : 3;
+        const int gid_idx[COMM_V5_RAILS] = {rail_gid_idx(cfg, 0u), rail_gid_idx(cfg, 1u)};
 
         QpExchangeMsgV5 my_msg{};
         my_msg.magic              = COMM_V5_MAGIC;
@@ -1857,7 +1909,7 @@ CommV5Status kimi_comm_v5_init(const CommV5Config* cfg, CommV5Handle** out_handl
             for (uint32_t r = 0; r < active_rails; r++) {
                 RailCtx* rc = h->rails[r];
                 for (uint32_t p = 1; p < world; p++) {
-                    if (!transition_qp_init_rtr_rts(rc->qps[p], 1, gid_idx, rc->qps[p]->qp_num, rc->local_gid)) {
+                    if (!transition_qp_init_rtr_rts(rc->qps[p], 1, rc->gid_idx, rc->qps[p]->qp_num, rc->local_gid)) {
                         std::fprintf(stderr, "[comm_v5] Loopback QP RTS failed rail=%u peer=%u\n", r, p);
                         h->teardown();
                         delete h;
@@ -1901,24 +1953,7 @@ CommV5Status kimi_comm_v5_init(const CommV5Config* cfg, CommV5Handle** out_handl
             const auto boot_dl = std::chrono::steady_clock::now() + std::chrono::seconds(30);
 
             auto msg_matches_local = [&](const QpExchangeMsgV5& m, uint32_t expected_rank) -> bool {
-                const bool ok = (m.magic == COMM_V5_MAGIC &&
-                                 m.rank == expected_rank &&
-                                 m.world == world &&
-                                 m.active_rails == active_rails &&
-                                 m.prefill_peer_bytes == h->layout.prefill_peer_bytes &&
-                                 m.prefill_slots == COMM_V5_PREFILL_SLOTS &&
-                                 m.single_rail_thresh == single_thresh &&
-                                 m.initial_seq == cfg->initial_seq);
-                if (!ok) {
-                    std::fprintf(stderr,
-                        "[comm_v5 r%u] Bootstrap geometry mismatch vs peer rank=%u: "
-                        "prefill_peer_bytes=%u(local=%u) prefill_slots=%u(local=%u) rails=%u(local=%u)\n",
-                        rank, expected_rank,
-                        m.prefill_peer_bytes, h->layout.prefill_peer_bytes,
-                        m.prefill_slots, COMM_V5_PREFILL_SLOTS,
-                        m.active_rails, active_rails);
-                }
-                return ok;
+                return qp_hello_matches(m, my_msg, rank, expected_rank);
             };
 
             if (rank == 0) {
@@ -2033,7 +2068,7 @@ CommV5Status kimi_comm_v5_init(const CommV5Config* cfg, CommV5Handle** out_handl
                                     single_thresh, timeout_ns, active_rails, is_loopback, h->cuda_dev);
             h->dev.gpu_ctl = gctl;
             const bool ctrl_ok = init_control_state(h->dev, epoch, cfg->initial_seq, h->cuda_dev);
-            const bool qp_ok   = ctrl_ok && connect_peer_qps(h, all_msgs, active_rails, rank, world, gid_idx, epoch);
+            const bool qp_ok   = ctrl_ok && connect_peer_qps(h, all_msgs, active_rails, rank, world, epoch);
             if (!complete_ready_go_handshake(h, rank, world, qp_ok, bguard.srv_fd, bguard.peer_fds, boot_dl)) {
                 h->teardown();
                 delete h;
@@ -2085,6 +2120,13 @@ CommV5Status kimi_comm_v5_get_error(const CommV5Handle* handle) {
 void kimi_comm_v5_inject_error(CommV5Handle* handle, CommV5Status err_code) {
     if (!handle || !handle->dev.ctl || err_code == COMM_V5_OK) return;
     handle->record_err(err_code);
+}
+
+void kimi_comm_v5_close_ctrl(CommV5Handle* handle) {
+    if (!handle) return;
+    for (int& cfd : handle->ctrl_fds) {
+        if (cfd >= 0) { ::close(cfd); cfd = -1; }
+    }
 }
 
 CommV5Status kimi_comm_v5_set_initial_seq(CommV5Handle* handle, uint64_t start_seq) {
@@ -2234,21 +2276,18 @@ int kimi_comm_v5_ctrl_allreduce_and_bytes(
             return 0;
         }
         std::memmove(global_out, local_in, len);
-        std::vector<uint8_t> peer_buf;
-        try {
-            peer_buf.resize(len);
-        } catch (...) {
-            for (int& cfd : handle->ctrl_fds) { if (cfd >= 0) { ::close(cfd); cfd = -1; } }
-            if (!ctl_has_fault(handle->dev.ctl)) handle->record_err(COMM_V5_ERR_ALLOC);
-            return 0;
-        }
+        // Fixed stack chunk: the acquire fence votes through here when the host is out of memory.
+        uint8_t peer_buf[512];
         for (int& fd : handle->ctrl_fds) {
-            if (fd < 0 || !tcp_recv_all(fd, peer_buf.data(), len, deadline, handle->dev.ctl)) {
-                for (int& cfd : handle->ctrl_fds) { if (cfd >= 0) { ::close(cfd); cfd = -1; } }
-                if (!ctl_has_fault(handle->dev.ctl)) handle->record_err(COMM_V5_ERR_TCP_BOOTSTRAP);
-                return 0;
+            for (size_t off = 0u; off < len; off += sizeof(peer_buf)) {
+                const size_t n = std::min(len - off, sizeof(peer_buf));
+                if (fd < 0 || !tcp_recv_all(fd, peer_buf, n, deadline, handle->dev.ctl)) {
+                    for (int& cfd : handle->ctrl_fds) { if (cfd >= 0) { ::close(cfd); cfd = -1; } }
+                    if (!ctl_has_fault(handle->dev.ctl)) handle->record_err(COMM_V5_ERR_TCP_BOOTSTRAP);
+                    return 0;
+                }
+                for (size_t i = 0u; i < n; i++) global_out[off + i] &= peer_buf[i];
             }
-            for (size_t i = 0u; i < len; i++) global_out[i] &= peer_buf[i];
         }
         return kimi_comm_v5_bcast_ctrl(handle, global_out, len);
     } else {

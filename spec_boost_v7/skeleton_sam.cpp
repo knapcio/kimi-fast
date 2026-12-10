@@ -45,6 +45,7 @@ SkeletonSam::SkeletonSam(uint32_t max_tokens, uint32_t vocab)
     slots_.assign(cap, Slot{0ull, 0u, 0u});
     hist_.reserve(max_tokens_);
     prev_.reserve(max_tokens_);
+    rebase_buf_.reserve(max_tokens_ / 2u);
     last_pos_.assign(vocab_, NONE);
     count_.assign(vocab_, 0u);
     struct_.assign(vocab_, 0u);
@@ -52,7 +53,7 @@ SkeletonSam::SkeletonSam(uint32_t max_tokens, uint32_t vocab)
 }
 
 size_t SkeletonSam::memory_bytes() const {
-    return hist_.capacity() * 4u + prev_.capacity() * 4u + last_pos_.capacity() * 4u +
+    return hist_.capacity() * 4u + prev_.capacity() * 4u + rebase_buf_.capacity() * 4u + last_pos_.capacity() * 4u +
            count_.capacity() * 4u + struct_.capacity() + override_.capacity() +
            slots_.capacity() * sizeof(Slot);
 }
@@ -152,12 +153,12 @@ void SkeletonSam::rebuild() {
 void SkeletonSam::rebase_keep_recent_half() {
     const uint32_t n = static_cast<uint32_t>(hist_.size());
     const uint32_t keep = n / 2u;
-    std::vector<uint32_t> tail(hist_.end() - keep, hist_.end());
+    rebase_buf_.assign(hist_.end() - keep, hist_.end());  // within the reserved capacity
     hist_.clear();
     prev_.clear();
     std::fill(last_pos_.begin(), last_pos_.end(), NONE);
     std::fill(count_.begin(), count_.end(), 0u);
-    for (uint32_t t : tail) push_token(t);
+    for (uint32_t t : rebase_buf_) push_token(t);
 }
 
 void SkeletonSam::append(uint32_t token) {
@@ -197,6 +198,42 @@ void SkeletonSam::append_batch(const uint32_t* tokens, uint32_t count) {
         push_token(tokens[i]);
     }
     rebuild();
+}
+
+void SkeletonSam::seed(const uint32_t* tokens, uint32_t n) {
+    reset();
+    if (!tokens || n == 0u) return;
+    const uint32_t half = max_tokens_ / 2u;
+    if (n <= max_tokens_) {
+        for (uint32_t i = 0u; i < n; i++) append(tokens[i]);
+        return;
+    }
+    const uint32_t last_rebase = max_tokens_ + half * ((n - 1u - max_tokens_) / half);
+    for (uint32_t i = last_rebase - half; i <= last_rebase; i++) push_token(tokens[i]);
+    rebuild();
+    for (uint32_t i = last_rebase + 1u; i < n; i++) append(tokens[i]);
+}
+
+uint64_t SkeletonSam::digest() const {
+    uint64_t h = 1469598103934665603ull;
+    auto mix = [&](uint64_t v) {
+        h ^= v;
+        h *= 1099511628211ull;
+    };
+    mix(hist_.size());
+    for (uint32_t t : hist_) mix(t);
+    for (uint32_t p : prev_) mix(p);
+    for (uint32_t p : last_pos_) mix(p);
+    for (uint32_t c : count_) mix(c);
+    for (uint8_t c : struct_) mix(c);
+    for (uint8_t c : override_) mix(c);
+    for (const Slot& s : slots_) {
+        mix(s.key);
+        mix(s.end_pos);
+        mix(s.window);
+    }
+    mix(next_epoch_);
+    return h;
 }
 
 void SkeletonSam::set_class_override(const uint8_t* classes, uint32_t n) {

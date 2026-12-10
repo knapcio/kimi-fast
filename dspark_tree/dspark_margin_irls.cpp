@@ -14,12 +14,13 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdio>
 #include <cstring>
 
 namespace {
 
 constexpr float kWarmMarginIntercepts[DSPARK_IRLS_NUM_BINS] = {
-    -1.41f, -1.79f, -2.25f, -2.25f, -2.23f
+    DSPARK_WARM_MARGIN_B0, DSPARK_WARM_MARGIN_B1, DSPARK_WARM_MARGIN_B2, DSPARK_WARM_MARGIN_B3, DSPARK_WARM_MARGIN_B4
 };
 
 constexpr float kWarmHeadIntercepts[DSPARK_IRLS_NUM_BINS] = {
@@ -51,6 +52,15 @@ inline void accumulate_obs_f64(DSparkAcceptanceEstimator* est, uint32_t depth,
 }  // namespace
 
 extern "C" {
+
+void dspark_acceptance_estimator_build_prior(DSparkEstimatorBuildPrior* out) {
+    if (!out) return;
+    out->margin_slope = DSPARK_WARM_MARGIN_SLOPE;
+    for (uint32_t k = 0u; k < DSPARK_IRLS_NUM_BINS; k++) out->margin_intercepts[k] = kWarmMarginIntercepts[k];
+    out->refit_interval = DSPARK_IRLS_REFIT_INTERVAL;
+    out->warm_counts    = DSPARK_IRLS_WARM_COUNTS;
+    out->warm_curvature = DSPARK_IRLS_WARM_CURVATURE;
+}
 
 void dspark_acceptance_estimator_init(
     DSparkAcceptanceEstimator* est,
@@ -196,6 +206,13 @@ uint32_t dspark_acceptance_estimator_observe_tree(
 
     const uint32_t path_len = std::min(n_draft + 1u, DSPARK_MAX_TREE_NODES);
     uint32_t observed = 0u;
+#if DSPARK_IRLS_OBS_LOG
+    // One line per verified step with every observation fed to the estimator (depth:feature:accepted), preceded
+    // by the estimator's observation count before the step (0 marks a freshly reset estimator), for offline
+    // replay of prior and refit-interval variants.
+    char obs_buf[768];
+    int obs_len = std::snprintf(obs_buf, sizeof(obs_buf), "P2OBS obs0=%u", est->total_observations);
+#endif
     for (uint32_t k = 0u; k < path_len; k++) {
         const uint32_t p = acc_path[k];
         if (p >= tree->num_nodes || p >= DSPARK_MAX_TREE_NODES) break;
@@ -217,7 +234,16 @@ uint32_t dspark_acceptance_estimator_observe_tree(
         const double p64 = 1.0 / (1.0 + std::exp(-z64));
         accumulate_obs_f64(est, tree->depths[p], f64, p64, accepted);
         observed++;
+#if DSPARK_IRLS_OBS_LOG
+        if (obs_len > 0 && size_t(obs_len) < sizeof(obs_buf)) {
+            obs_len += std::snprintf(obs_buf + obs_len, sizeof(obs_buf) - size_t(obs_len), " %u:%.6g:%u",
+                                     tree->depths[p], f64, accepted);
+        }
+#endif
     }
+#if DSPARK_IRLS_OBS_LOG
+    std::fprintf(stderr, "%s\n", obs_buf);
+#endif
     return observed;
 }
 
@@ -227,6 +253,21 @@ uint32_t dspark_acceptance_estimator_step_end(DSparkAcceptanceEstimator* est) {
     est->steps_since_refit++;
     if (est->steps_since_refit < interval) return 0u;
     return dspark_acceptance_estimator_refit(est);
+}
+
+uint32_t dspark_acceptance_estimator_observe_step(
+    DSparkAcceptanceEstimator* est,
+    const DSparkDraftTree* tree,
+    const uint32_t* acc_draft,
+    const uint32_t* acc_path,
+    uint32_t n_draft,
+    uint32_t bonus_token,
+    uint32_t sam_node_mask)
+{
+    const uint32_t observed = dspark_acceptance_estimator_observe_tree(
+        est, tree, acc_draft, acc_path, n_draft, bonus_token, sam_node_mask);
+    if (observed > 0u) dspark_acceptance_estimator_step_end(est);
+    return observed;
 }
 
 }  // extern "C"

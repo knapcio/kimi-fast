@@ -279,10 +279,10 @@ void kimi_comm_v5_up_ag_residual_kernel(
     uint32_t prefetch_bytes)
 {
     uint32_t M = d_state ? d_state->active_rows : explicit_m;
-    if (M == 0u || M > 256u) return;
+    if (M == 0u) return;
     uint32_t tid = threadIdx.x;
     uint32_t bytes = M * EXT_UP_ROW_BYTES;
-    if (bytes > COMM_V5_DECODE_SLOT_BYTES || up_count > 1216u) {
+    if (M > 256u || bytes > COMM_V5_DECODE_SLOT_BYTES || up_count > 1216u) {
         if (blockIdx.x == 0u && tid == 0u) set_gpu_err(mem, COMM_V5_ERR_GPU_OVERFLOW);
         return;
     }
@@ -580,8 +580,12 @@ void kimi_comm_v5_argmax_f64_ag_kernel(
     uint32_t slot)
 {
     uint32_t M = d_state ? d_state->active_rows : explicit_m;
-    if (M == 0u || M > KIMI_MAX_DECODE_M) return;
+    if (M == 0u) return;
     uint32_t tid = threadIdx.x;
+    if (M > KIMI_MAX_DECODE_M) {
+        if (blockIdx.x == 0u && tid == 0u) set_gpu_err(mem, COMM_V5_ERR_GPU_OVERFLOW);
+        return;
+    }
     uint32_t bytes = M * uint32_t(sizeof(ArgmaxPairF64Wire));
 
     __shared__ uint64_t sm_idx, sm_seq;
@@ -629,8 +633,12 @@ void kimi_comm_v5_argmax_ag_kernel(
     uint32_t slot)
 {
     uint32_t M = d_state ? d_state->active_rows : explicit_m;
-    if (M == 0u || M > KIMI_MAX_DECODE_M) return;
+    if (M == 0u) return;
     uint32_t tid = threadIdx.x;
+    if (M > KIMI_MAX_DECODE_M) {
+        if (blockIdx.x == 0u && tid == 0u) set_gpu_err(mem, COMM_V5_ERR_GPU_OVERFLOW);
+        return;
+    }
     uint32_t bytes = M * uint32_t(sizeof(ArgmaxPair));
 
     __shared__ uint64_t sm_idx, sm_seq;
@@ -664,6 +672,10 @@ void kimi_comm_v5_argmax_ag_kernel(
                 best_id = p.id;
             }
         }
+        // kimi_vocab_local_argmax_kernel starts every shard at (-1e30, id 0) and a NaN never replaces it, so a row
+        // with no logit above -1e30 on any rank (all NaN, say) arrives here as token 0. Every rank merges the same
+        // pairs, so all of them fail the step together instead of emitting it.
+        if (!(best_v > -1e30f)) set_gpu_err(mem, COMM_V5_ERR_INVALID_ARG);
         out_global_id[tid] = (best_id == 0xFFFFFFFFu) ? 0u : best_id;
     }
     ext_end_slot(mem, slot, sm_seq, tid);
@@ -684,8 +696,12 @@ void kimi_comm_v5_shortlist_merge_kernel(
     uint32_t M_blk,
     uint32_t slot)
 {
-    if (M_blk == 0u || M_blk > KIMI_MAX_DECODE_M) return;
+    if (M_blk == 0u) return;
     uint32_t tid   = threadIdx.x;
+    if (M_blk > KIMI_MAX_DECODE_M) {
+        if (blockIdx.x == 0u && tid == 0u) set_gpu_err(mem, COMM_V5_ERR_GPU_OVERFLOW);
+        return;
+    }
     uint32_t warp  = tid >> 5u;
     uint32_t lane  = tid & 31u;
     uint32_t bytes = M_blk * EXT_SHORT_ROW_BYTES;
@@ -874,10 +890,10 @@ void kimi_comm_v5_mla_partial_ag_kernel(
     uint32_t row_off,
     uint32_t slot)
 {
-    if (M_chunk == 0u || M_chunk > 16u) return;
+    if (M_chunk == 0u) return;
     uint32_t tid   = threadIdx.x;
     uint32_t bytes = M_chunk * EXT_MLA_ROW_BYTES;
-    if (bytes > COMM_V5_DECODE_SLOT_BYTES) {
+    if (M_chunk > 16u || bytes > COMM_V5_DECODE_SLOT_BYTES) {
         if (blockIdx.x == 0u && tid == 0u) set_gpu_err(mem, COMM_V5_ERR_GPU_OVERFLOW);
         return;
     }
@@ -1329,11 +1345,11 @@ void kimi_comm_v5_logprobs_ag_kernel(
     uint32_t num_rows,
     uint32_t slot)
 {
-    if (num_rows == 0u || num_rows > KIMI_MAX_DECODE_M) return;
+    if (num_rows == 0u) return;
     const uint32_t tid      = threadIdx.x;
     const uint32_t bytes    = num_rows * EXT_LOGPROB_SHARD_BYTES;
     const uint32_t total_u4 = num_rows * EXT_LOGPROB_SHARD_U4;
-    if (bytes > COMM_V5_DECODE_SLOT_BYTES) {
+    if (num_rows > KIMI_MAX_DECODE_M || bytes > COMM_V5_DECODE_SLOT_BYTES) {
         if (tid == 0u) set_gpu_err(mem, COMM_V5_ERR_GPU_OVERFLOW);
         return;
     }
@@ -1542,7 +1558,7 @@ void launch_comm_v5_logprobs_allgather(
     const CommV5DevMem& mem, const void* d_local_shards, void* d_out_all_shards,
     uint32_t num_rows, uint32_t slot, cudaStream_t stream)
 {
-    if (num_rows == 0u || num_rows > KIMI_MAX_DECODE_M || slot >= COMM_V5_DECODE_SLOTS || !d_local_shards) return;
+    if (num_rows == 0u || slot >= COMM_V5_DECODE_SLOTS || !d_local_shards) return;
     kimi_comm_v5_logprobs_ag_kernel<<<1, 256, 0, stream>>>(
         mem, static_cast<const uint4*>(d_local_shards), static_cast<uint4*>(d_out_all_shards),
         num_rows, slot);

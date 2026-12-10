@@ -16,7 +16,7 @@ LDFLAGS   := -L$(CUDA_LIB) -lcudart -lpthread
 
 OBJS      := seq_pool.o prefix_cache.o batch_sched.o batched_kda_swap.o
 
-.PHONY: all lib test clean
+.PHONY: all lib test test_host clean
 
 all: lib test
 
@@ -48,5 +48,31 @@ $(CTX_LIB): ../ctx_v6/kimi_ctx_v6.h ../ctx_v6/dsa_indexer.cu ../ctx_v6/tree_mla_
 test_sched_v7: test_sched_v7.cu libkimi_sched_v7.a $(CTX_LIB)
 	$(NVCC) $(NVCCFLAGS) test_sched_v7.cu libkimi_sched_v7.a $(CTX_LIB) $(LDFLAGS) -o $@
 
+# Host-only unit tests of the concurrent prefill slice choice (prefill_pick.h) and the C=1 prefill chunk plan
+# (prefill_plan.h); they need no CUDA toolkit.
+HOST_CXX      ?= $(CXX)
+HOST_CXXFLAGS := -O2 -std=c++17 -I. -Wall -Wextra -Werror
+
+test_prefill_pick_host: test_prefill_pick_host.cpp prefill_pick.h
+	$(HOST_CXX) $(HOST_CXXFLAGS) $< -o $@
+
+test_prefill_plan_host: test_prefill_plan_host.cpp prefill_plan.h
+	$(HOST_CXX) $(HOST_CXXFLAGS) $< -o $@
+
+# Scheduler test of the one-pass prefill plan on the metadata-only scheduler: needs the CUDA toolkit (headers,
+# cudart) but no GPU.
+test_onepass_sched_host: test_onepass_sched_host.cpp prefill_plan.h libkimi_sched_v7.a
+	$(CXX) $(CXXFLAGS) $< libkimi_sched_v7.a $(LDFLAGS) -o $@
+
+# Scheduler test of replicated head pages (eviction of cached replicated leaves at admission) on the metadata-only
+# scheduler: needs the CUDA toolkit (headers, cudart) but no GPU.
+test_repl_head_sched_host: test_repl_head_sched_host.cpp libkimi_sched_v7.a
+	$(CXX) $(CXXFLAGS) $< libkimi_sched_v7.a $(LDFLAGS) -o $@
+
+test_host: test_prefill_pick_host test_prefill_plan_host
+	./test_prefill_pick_host
+	./test_prefill_plan_host
+
 clean:
-	rm -f $(OBJS) libkimi_sched_v7.a test_sched_v7
+	rm -f $(OBJS) libkimi_sched_v7.a test_sched_v7 test_prefill_pick_host test_prefill_plan_host test_onepass_sched_host \
+	      test_repl_head_sched_host

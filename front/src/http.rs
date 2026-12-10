@@ -1,5 +1,8 @@
-use crate::chat::{ChatMessage, RenderOptions, render_kimi_k3};
-use crate::ffi::{BatchEvent, BatchGenParams, FastEngine, SpecStats, TokenLogprob};
+use crate::chat::{ChatMessage, RenderOptions, ReservedMarkers, render_kimi_k3};
+use crate::ffi::{
+    BatchEvent, BatchGenParams, CAPACITY_REJECTED, FastEngine, HOST_OOM_REJECTED, SpecStats,
+    TokenLogprob,
+};
 use crate::metrics::Metrics;
 use crate::parser::{
     ByteSpanQueue, ParseEvent, ResponseParser, ToolCallAccumulator, TrackedParseEvent,
@@ -17,6 +20,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::VecDeque;
 use std::convert::Infallible;
+use std::fmt;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -29,11 +33,21 @@ pub type RespBody = BoxBody<Bytes, Infallible>;
 
 /// Maximum HTTP request body size accepted by the server (32 MiB).
 pub const MAX_REQUEST_BODY_BYTES: usize = 32 * 1024 * 1024;
+/// Bytes per token of the context limit a prompt may take before it is tokenized. Real text
+/// averages about 5 bytes per token; a longer prompt is turned away without tokenizing it.
+pub const MAX_PROMPT_BYTES_PER_TOKEN: usize = 32;
+
+/// Largest prompt text, in bytes, worth tokenizing for a context of `max_ctx` tokens.
+fn max_prompt_bytes(max_ctx: usize) -> usize {
+    max_ctx.saturating_mul(MAX_PROMPT_BYTES_PER_TOKEN)
+}
 /// Time allowed to receive a complete request head. It also bounds how long an idle
 /// keep-alive connection waits for its next request.
 pub const HEADER_READ_TIMEOUT: Duration = Duration::from_secs(30);
 /// Time allowed to receive a complete request body (a 32 MiB body needs about 0.6 MB/s).
 pub const REQUEST_BODY_TIMEOUT: Duration = Duration::from_secs(60);
+/// Time a pending response write may wait without the client accepting a single byte.
+pub const WRITE_PROGRESS_TIMEOUT: Duration = Duration::from_secs(60);
 /// Limits on the `stop` parameter; the stop matcher scans every stop string per decoded token.
 pub const MAX_STOP_SEQUENCES: usize = 16;
 pub const MAX_STOP_SEQUENCE_BYTES: usize = 1024;
@@ -56,6 +70,8 @@ pub struct AppState {
     pub engine: FastEngine,
     pub tokenizer: KimiTokenizer,
     pub metrics: Metrics,
+    /// Markers neutralized in request data when a chat prompt is rendered.
+    reserved: ReservedMarkers,
     max_in_flight: usize,
     in_flight_permits: Arc<Semaphore>,
     infer_permits: Arc<Semaphore>,
@@ -97,16 +113,20 @@ impl AppState {
             1
         };
         let prefix_counters = engine.prefix_counters();
+        let graph_counters = engine.graph_counters();
+        let reserved = ReservedMarkers::new(tokenizer.reserved_markers());
         Self {
             model_id,
             max_model_len: effective_max_model_len,
             created,
             engine,
             tokenizer,
+            reserved,
             metrics: Metrics::with_engine_counters(
                 effective_kv_pool,
                 u64::from(max_c),
                 prefix_counters,
+                graph_counters,
             ),
             max_in_flight,
             in_flight_permits: Arc::new(Semaphore::new(max_in_flight)),
@@ -131,6 +151,11 @@ impl AppState {
         HEALTH_GENERATE_MAX_CONCURRENT - self.health_probe_permits.available_permits()
     }
 
+    /// Whether `model` names the served model: its `/v1/models` id.
+    fn serves_model(&self, model: &str) -> bool {
+        model == self.model_id
+    }
+
     fn next_id(&self, prefix: &str) -> String {
         let n = self.next_req_id.fetch_add(1, Ordering::Relaxed);
         format!("{prefix}-{n}")
@@ -152,6 +177,215 @@ impl Drop for RequestGuard {
     fn drop(&mut self) {
         self.state.metrics.end_request();
     }
+}
+
+/// One `REQ` line on stderr per generation request whose body was parsed, written when the
+/// last handle to it drops; it carries no prompt text.
+///
+/// `finish` is the response's finish reason, `rejected` (turned away before admission, with the
+/// HTTP status), `error` (failed after admission) or `aborted` (the client went away).
+/// `render_tokenize_ms` is the time spent rendering the chat template and tokenizing the prompt
+/// (text completions: tokenizing). `fresh` is prompt minus cached tokens; `expected_fresh` is
+/// the token count of the messages after the last assistant message, generation prompt
+/// included, counted after the request ends; `fresh` far above it means the previous answer was
+/// not served from the prefix cache. Unknown values are `na`.
+struct ReqLog {
+    id: String,
+    started: Instant,
+    state: std::sync::Mutex<ReqLogState>,
+}
+
+struct ReqLogState {
+    prompt: usize,
+    render: Option<Duration>,
+    /// Text counted for `expected_fresh`, with the state that owns the tokenizer.
+    new_turn: Option<(String, Arc<AppState>)>,
+    cached: usize,
+    active: Option<usize>,
+    first_token: Option<Instant>,
+    completion: usize,
+    finish: &'static str,
+    status: u16,
+}
+
+/// Longest new-turn text counted for `expected_fresh`; longer ones are logged as `na`.
+const EXPECTED_FRESH_MAX_BYTES: usize = 64 << 10;
+
+/// Whether a new-turn text is counted for `expected_fresh`: counting must stay cheap.
+fn countable_new_turn(text: &str) -> bool {
+    !text.is_empty() && text.len() <= EXPECTED_FRESH_MAX_BYTES
+}
+
+/// The values of one `REQ` line.
+struct ReqLine {
+    id: String,
+    prompt: usize,
+    cached: usize,
+    completion: usize,
+    render_ms: Option<f64>,
+    ttft_ms: Option<f64>,
+    total_ms: f64,
+    finish: &'static str,
+    status: u16,
+    active: Option<usize>,
+}
+
+impl ReqLine {
+    fn format(&self, expected_fresh: Option<usize>) -> String {
+        fn opt<T: fmt::Display>(v: Option<T>) -> String {
+            v.map_or_else(|| "na".to_string(), |v| v.to_string())
+        }
+        format!(
+            "REQ id={} prompt={} cached={} fresh={} expected_fresh={} completion={} render_tokenize_ms={} ttft_ms={} total_ms={:.1} finish={} status={} active={}",
+            self.id,
+            self.prompt,
+            self.cached,
+            self.prompt.saturating_sub(self.cached),
+            opt(expected_fresh),
+            self.completion,
+            opt(self.render_ms.map(|v| format!("{v:.1}"))),
+            opt(self.ttft_ms.map(|v| format!("{v:.1}"))),
+            self.total_ms,
+            self.finish,
+            self.status,
+            opt(self.active),
+        )
+    }
+}
+
+impl ReqLog {
+    fn new(id: &str, started: Instant) -> Arc<Self> {
+        Arc::new(Self {
+            id: id.to_string(),
+            started,
+            state: std::sync::Mutex::new(ReqLogState {
+                prompt: 0,
+                render: None,
+                new_turn: None,
+                cached: 0,
+                active: None,
+                first_token: None,
+                completion: 0,
+                finish: "aborted",
+                status: 200,
+            }),
+        })
+    }
+
+    fn with_state(&self, f: impl FnOnce(&mut ReqLogState)) {
+        if let Ok(mut st) = self.state.lock() {
+            f(&mut st);
+        }
+    }
+
+    /// The prompt is ready: its token count, the time it took, and the new-turn text (counted
+    /// only when the request ends, and only if it is non-empty and at most
+    /// `EXPECTED_FRESH_MAX_BYTES`).
+    fn prompt(&self, prompt: usize, render: Duration, new_turn: Option<(&str, &Arc<AppState>)>) {
+        let new_turn = new_turn
+            .filter(|(text, _)| countable_new_turn(text))
+            .map(|(text, state)| (text.to_string(), state.clone()));
+        self.with_state(|st| {
+            st.prompt = prompt;
+            st.render = Some(render);
+            st.new_turn = new_turn;
+        });
+    }
+
+    /// Generation started on the single-stream path, where a request runs alone.
+    fn single_stream_admitted(&self) {
+        self.with_state(|st| st.active = Some(1));
+    }
+
+    /// Records what a scheduler event tells about the request.
+    fn observe(&self, ev: &BatchEvent) {
+        match ev {
+            BatchEvent::Admitted {
+                prefix_hit_tokens,
+                active,
+            } => self.with_state(|st| {
+                st.cached = *prefix_hit_tokens as usize;
+                st.active = Some(*active);
+            }),
+            BatchEvent::Tokens { tokens, .. } if !tokens.is_empty() => self.token(tokens.len()),
+            _ => {}
+        }
+    }
+
+    /// `n` generated tokens arrived.
+    fn token(&self, n: usize) {
+        self.with_state(|st| {
+            st.first_token.get_or_insert_with(Instant::now);
+            st.completion += n;
+        });
+    }
+
+    /// The response is complete: its completion token count and finish reason.
+    fn finish(&self, completion: usize, finish: &'static str) {
+        self.with_state(|st| {
+            st.completion = completion;
+            st.finish = finish;
+        });
+    }
+
+    /// The request failed with `status` (200 once a stream has started): `rejected` if it was
+    /// never admitted, else `error`. Tokens counted so far are kept.
+    fn fail(&self, status: StatusCode) {
+        self.with_state(|st| {
+            st.finish = if st.active.is_some() { "error" } else { "rejected" };
+            st.status = status.as_u16();
+        });
+    }
+
+    fn snapshot(&self) -> Option<(ReqLine, Option<(String, Arc<AppState>)>)> {
+        let mut st = self.state.lock().ok()?;
+        let ms = |d: Duration| d.as_secs_f64() * 1000.0;
+        let line = ReqLine {
+            id: self.id.clone(),
+            prompt: st.prompt,
+            cached: st.cached,
+            completion: st.completion,
+            render_ms: st.render.map(ms),
+            ttft_ms: st.first_token.map(|t| ms(t - self.started)),
+            total_ms: ms(self.started.elapsed()),
+            finish: st.finish,
+            status: st.status,
+            active: st.active,
+        };
+        Some((line, st.new_turn.take()))
+    }
+
+    #[cfg(test)]
+    fn line(&self, expected_fresh: Option<usize>) -> String {
+        self.snapshot().map(|(l, _)| l.format(expected_fresh)).unwrap_or_default()
+    }
+}
+
+impl Drop for ReqLog {
+    fn drop(&mut self) {
+        let Some((line, new_turn)) = self.snapshot() else {
+            return;
+        };
+        let Some((text, state)) = new_turn else {
+            eprintln!("{}", line.format(None));
+            return;
+        };
+        // The request is over; count the new turn off the async workers.
+        let write = move || {
+            let n = state.tokenizer.encode(&text).ok().map(|ids| ids.len());
+            eprintln!("{}", line.format(n));
+        };
+        match tokio::runtime::Handle::try_current() {
+            Ok(rt) => drop(rt.spawn_blocking(write)),
+            Err(_) => write(),
+        }
+    }
+}
+
+/// Logs a request turned away before admission and returns its error response.
+fn rejected(log: &ReqLog, resp: Response<RespBody>) -> Response<RespBody> {
+    log.fail(resp.status());
+    resp
 }
 
 struct CancelGuard {
@@ -218,17 +452,48 @@ impl StopSpec {
 }
 
 /// Validates the request fields shared by both completion endpoints; returns the stop strings.
+/// A `model` other than the served one is `404`, like `GET /v1/models/{id}`; an omitted `model`
+/// selects the served one. Invalid parameters are `400`.
 fn validate_common(
     sampling: &SamplingParams,
     max_tokens: Option<usize>,
     stop: Option<StopSpec>,
+    model: Option<&str>,
     state: &AppState,
-) -> Result<Vec<String>, String> {
-    sampling.validate(state.engine.caps.supports_t_gt_0)?;
-    if max_tokens == Some(0) {
-        return Err("max_tokens must be >= 1".into());
+) -> Result<Vec<String>, Response<RespBody>> {
+    if let Some(m) = model
+        && !state.serves_model(m)
+    {
+        return Err(err_resp(
+            StatusCode::NOT_FOUND,
+            format!("model not found: {m}; this server serves {}", state.model_id),
+        ));
     }
-    Ok(stop.map(StopSpec::into_vec).transpose()?.unwrap_or_default())
+    let bad = |e: String| err_resp(StatusCode::BAD_REQUEST, e);
+    sampling.validate(state.engine.caps.supports_t_gt_0).map_err(bad)?;
+    if max_tokens == Some(0) {
+        return Err(bad("max_tokens must be >= 1".into()));
+    }
+    Ok(stop.map(StopSpec::into_vec).transpose().map_err(bad)?.unwrap_or_default())
+}
+
+/// Parses and validates a `/v1/completions` body; returns the request and its stop strings.
+fn parse_completion_req(
+    body: &[u8],
+    state: &AppState,
+) -> Result<(CompletionReq, Vec<String>), Response<RespBody>> {
+    let mut req: CompletionReq = serde_json::from_slice(body)
+        .map_err(|e| err_resp(StatusCode::BAD_REQUEST, format!("invalid JSON: {e}")))?;
+    // Any value but null/false asks for logprobs (`0` still asks for the sampled token's).
+    if !matches!(req.logprobs, None | Some(Value::Null | Value::Bool(false))) {
+        return Err(err_resp(
+            StatusCode::BAD_REQUEST,
+            "logprobs is not supported on /v1/completions; use /v1/chat/completions with logprobs=true",
+        ));
+    }
+    let stop = req.stop.take();
+    let stops = validate_common(&req.sampling, req.max_tokens, stop, req.model.as_deref(), state)?;
+    Ok((req, stops))
 }
 
 #[derive(Deserialize, Default)]
@@ -509,6 +774,8 @@ struct CompletionReq {
     stop: Option<StopSpec>,
     #[serde(default)]
     echo: bool,
+    #[serde(default)]
+    logprobs: Option<Value>,
     #[serde(flatten)]
     sampling: SamplingParams,
 }
@@ -538,6 +805,22 @@ struct Usage {
     step_stats: Option<StepStats>,
 }
 
+/// Counts one batched step of a request in its statistics and in the server metrics. Only
+/// decode steps count, drafted or not; the step that completes the prefill does not.
+fn record_decode_step(
+    metrics: &Metrics,
+    stats: &mut SpecStats,
+    decode_step: bool,
+    drafted: u64,
+    accepted: u64,
+) {
+    if decode_step {
+        stats.record(drafted, accepted);
+        metrics.record_spec_step(drafted, accepted);
+    }
+}
+
+/// `step_stats` reports every decode step; `speculative` appears only when tokens were drafted.
 fn make_usage(
     prompt: usize,
     completion: usize,
@@ -550,7 +833,7 @@ fn make_usage(
         draft_tokens: stats.drafted,
         accepted_tokens: stats.accepted,
     });
-    let speculative = (include_spec && stats.steps > 0).then_some(stats);
+    let speculative = (include_spec && stats.drafted > 0).then_some(stats);
     let prompt_tokens_details =
         (cached_tokens > 0).then_some(PromptTokensDetails { cached_tokens });
     Usage {
@@ -586,6 +869,15 @@ fn error_type_for_status(status: StatusCode) -> &'static str {
         StatusCode::SERVICE_UNAVAILABLE => "overloaded",
         s if s.is_server_error() => "server_error",
         _ => "invalid_request_error",
+    }
+}
+
+/// A request the engine rejected without harming its state is retryable (503); anything else is 500.
+fn engine_error_status(err: &str) -> StatusCode {
+    if err == HOST_OOM_REJECTED || err == CAPACITY_REJECTED {
+        StatusCode::SERVICE_UNAVAILABLE
+    } else {
+        StatusCode::INTERNAL_SERVER_ERROR
     }
 }
 
@@ -706,6 +998,13 @@ impl StopFilter {
         self.finish_inner(true)
     }
 
+    /// Releases a held stop-sequence prefix when output switches to another channel: content on
+    /// the other side of a reasoning or tool-call span is not adjacent to it, so the two parts
+    /// cannot form one stop sequence.
+    fn flush_held(&mut self, tracked: bool) -> (String, Vec<usize>) {
+        self.finish_inner(tracked)
+    }
+
     fn finish_inner(&mut self, tracked: bool) -> (String, Vec<usize>) {
         if self.matched || self.pending.is_empty() {
             self.pending.clear();
@@ -784,13 +1083,16 @@ async fn acquire_infer_permit_or_closed(
     }
 }
 
-/// Per-connection time limits. None of them applies while a response is being generated.
+/// Per-connection time limits. None of them applies while a response is being generated; the
+/// write limit applies only while response bytes are waiting for the client to accept them.
 #[derive(Clone, Copy, Debug)]
 pub struct ConnTimeouts {
     /// See [`HEADER_READ_TIMEOUT`].
     pub header_read: Duration,
     /// See [`REQUEST_BODY_TIMEOUT`].
     pub body_read: Duration,
+    /// See [`WRITE_PROGRESS_TIMEOUT`].
+    pub write_progress: Duration,
 }
 
 impl Default for ConnTimeouts {
@@ -798,6 +1100,113 @@ impl Default for ConnTimeouts {
         Self {
             header_read: HEADER_READ_TIMEOUT,
             body_read: REQUEST_BODY_TIMEOUT,
+            write_progress: WRITE_PROGRESS_TIMEOUT,
+        }
+    }
+}
+
+/// Since when a socket write has been waiting with no byte accepted, shared between a
+/// connection's IO and its watchdog.
+struct WriteProgress {
+    base: Instant,
+    /// Milliseconds after `base` at which the current wait began; `u64::MAX` when no write waits.
+    blocked_since_ms: AtomicU64,
+}
+
+impl WriteProgress {
+    fn new() -> Self {
+        Self {
+            base: Instant::now(),
+            blocked_since_ms: AtomicU64::new(u64::MAX),
+        }
+    }
+
+    fn record(&self, res: &Poll<std::io::Result<usize>>) {
+        match res {
+            Poll::Pending => {
+                let now = self.base.elapsed().as_millis() as u64;
+                let _ = self.blocked_since_ms.compare_exchange(
+                    u64::MAX,
+                    now,
+                    Ordering::Relaxed,
+                    Ordering::Relaxed,
+                );
+            }
+            Poll::Ready(Ok(n)) if *n > 0 => self.blocked_since_ms.store(u64::MAX, Ordering::Relaxed),
+            Poll::Ready(_) => {}
+        }
+    }
+
+    fn blocked_for(&self) -> Option<Duration> {
+        let since = self.blocked_since_ms.load(Ordering::Relaxed);
+        (since != u64::MAX).then(|| {
+            Duration::from_millis((self.base.elapsed().as_millis() as u64).saturating_sub(since))
+        })
+    }
+}
+
+/// Socket wrapper that records write progress for the connection watchdog.
+struct ProgressIo<T> {
+    inner: T,
+    progress: Arc<WriteProgress>,
+}
+
+impl<T: tokio::io::AsyncRead + Unpin> tokio::io::AsyncRead for ProgressIo<T> {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.inner).poll_read(cx, buf)
+    }
+}
+
+impl<T: tokio::io::AsyncWrite + Unpin> tokio::io::AsyncWrite for ProgressIo<T> {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<std::io::Result<usize>> {
+        let res = Pin::new(&mut self.inner).poll_write(cx, buf);
+        self.progress.record(&res);
+        res
+    }
+
+    fn poll_write_vectored(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        bufs: &[std::io::IoSlice<'_>],
+    ) -> Poll<std::io::Result<usize>> {
+        let res = Pin::new(&mut self.inner).poll_write_vectored(cx, bufs);
+        self.progress.record(&res);
+        res
+    }
+
+    fn is_write_vectored(&self) -> bool {
+        self.inner.is_write_vectored()
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.inner).poll_shutdown(cx)
+    }
+}
+
+/// Completes once a write has waited `limit` without progress. A connection with nothing to
+/// write, such as one whose response is still being generated, never stalls.
+async fn write_stalled(progress: &WriteProgress, limit: Duration) {
+    let period = (limit / 4).clamp(Duration::from_millis(10), Duration::from_secs(1));
+    loop {
+        tokio::time::sleep(period).await;
+        if progress.blocked_for().is_some_and(|d| d >= limit) {
+            eprintln!(
+                "kimi-serve: closing connection: the client accepted no response bytes for {:.1} s",
+                limit.as_secs_f32()
+            );
+            return;
         }
     }
 }
@@ -815,13 +1224,26 @@ pub async fn serve_connection(
     builder
         .timer(TokioTimer::new())
         .header_read_timeout(timeouts.header_read);
-    let conn = builder.serve_connection(TokioIo::new(stream), svc);
+    let progress = Arc::new(WriteProgress::new());
+    let io = ProgressIo {
+        inner: stream,
+        progress: progress.clone(),
+    };
+    let conn = builder.serve_connection(TokioIo::new(io), svc);
     tokio::pin!(conn);
+    // Returning drops the connection, its socket and the response body, which cancels the
+    // generation behind it.
+    let stall = write_stalled(&progress, timeouts.write_progress);
+    tokio::pin!(stall);
     let res = tokio::select! {
         res = &mut conn => res,
+        () = &mut stall => return,
         _ = shutdown.changed() => {
             conn.as_mut().graceful_shutdown();
-            conn.await
+            tokio::select! {
+                res = &mut conn => res,
+                () = &mut stall => return,
+            }
         }
     };
     // A header timeout is the normal end of an idle keep-alive connection.
@@ -960,7 +1382,7 @@ async fn dispatch_inner(
         ),
         (Method::GET, p) if p.starts_with("/v1/models/") => {
             let id = &p["/v1/models/".len()..];
-            if id == state.model_id {
+            if state.serves_model(id) {
                 json_resp(
                     StatusCode::OK,
                     json!({
@@ -1024,8 +1446,9 @@ fn health_probe_prompt(tok: &KimiTokenizer) -> Result<Vec<u32>, String> {
 /// cannot accumulate behind a stalled native call. The probe never blocks `/health`.
 ///
 /// In batched mode a probe that timed out before it got a sequence slot answers `200` with
-/// `"status": "busy"` if the scheduler completed batch steps while the probe waited: every slot
-/// is taken by a generation that is still making progress.
+/// `"status": "busy"` if the scheduler completed batch steps while the probe waited (every slot
+/// is taken by a generation that is still making progress), or if the engine is deferring
+/// steps for lack of capacity (it answers, and admits nothing until capacity frees up).
 async fn handle_health_generate(query: &str, state: Arc<AppState>) -> Response<RespBody> {
     let timeout = match parse_health_timeout(query) {
         Ok(t) => t,
@@ -1043,10 +1466,17 @@ async fn handle_health_generate(query: &str, state: Arc<AppState>) -> Response<R
             Ok(res) => res,
             Err(_) => {
                 let steps = state.engine.batch_steps() - steps_before;
-                if steps > 0 && !admitted.load(Ordering::Acquire) {
-                    let detail = format!(
-                        "no free sequence slot within {timeout_ms} ms; the engine completed {steps} batch steps meanwhile"
-                    );
+                let deferred = state.engine.steps_deferred();
+                if (steps > 0 || deferred) && !admitted.load(Ordering::Acquire) {
+                    let detail = if deferred {
+                        format!(
+                            "not admitted within {timeout_ms} ms; the engine is deferring batch steps for lack of capacity"
+                        )
+                    } else {
+                        format!(
+                            "no free sequence slot within {timeout_ms} ms; the engine completed {steps} batch steps meanwhile"
+                        )
+                    };
                     return json_resp(
                         StatusCode::OK,
                         json!({
@@ -1159,13 +1589,22 @@ async fn handle_chat(
     state: Arc<AppState>,
     in_flight_permit: Option<OwnedSemaphorePermit>,
 ) -> Response<RespBody> {
+    let started = Instant::now();
     let req: ChatCompletionReq = match serde_json::from_slice(body) {
         Ok(r) => r,
         Err(e) => return err_resp(StatusCode::BAD_REQUEST, format!("invalid JSON: {e}")),
     };
-    let stops = match validate_common(&req.sampling, req.max_tokens, req.stop, &state) {
+    let req_id = state.next_id("chatcmpl");
+    let log = ReqLog::new(&req_id, started);
+    let stops = match validate_common(
+        &req.sampling,
+        req.max_tokens,
+        req.stop,
+        req.model.as_deref(),
+        &state,
+    ) {
         Ok(s) => s,
-        Err(e) => return err_resp(StatusCode::BAD_REQUEST, e),
+        Err(resp) => return rejected(&log, resp),
     };
     let top_logprobs = match resolve_chat_logprobs(
         req.logprobs,
@@ -1173,19 +1612,22 @@ async fn handle_chat(
         state.engine.caps.supports_logprobs,
     ) {
         Ok(v) => v,
-        Err(e) => return err_resp(StatusCode::BAD_REQUEST, e),
+        Err(e) => return rejected(&log, err_resp(StatusCode::BAD_REQUEST, e)),
     };
     if let Some(ref ft) = req.forced_tokens {
         if ft.is_empty() {
-            return err_resp(StatusCode::BAD_REQUEST, "forced_tokens must not be empty");
+            let resp = err_resp(StatusCode::BAD_REQUEST, "forced_tokens must not be empty");
+            return rejected(&log, resp);
         }
         if req.stream || state.engine.supports_batching() {
-            return err_resp(
+            let resp = err_resp(
                 StatusCode::BAD_REQUEST,
                 "forced_tokens requires non-streaming single-stream mode (KIMI_SERVE_SINGLE_STREAM=1)",
             );
+            return rejected(&log, resp);
         }
     }
+    let max_ctx = state.max_model_len as usize;
     let think = req
         .enable_thinking
         .or(req.chat_template_kwargs.enable_thinking);
@@ -1194,31 +1636,39 @@ async fn handle_chat(
         .as_deref()
         .or(req.chat_template_kwargs.reasoning_effort.as_deref())
         .or(req.chat_template_kwargs.thinking_effort.as_deref());
+    let render_started = Instant::now();
     let rendered = match render_kimi_k3(
         &req.messages,
         &RenderOptions {
             think,
             reasoning_effort: effort,
             tools: &req.tools,
+            reserved: Some(&state.reserved),
+            max_bytes: Some(max_prompt_bytes(max_ctx)),
         },
     ) {
         Ok(r) => r,
-        Err(e) => return err_resp(StatusCode::BAD_REQUEST, e),
+        Err(e) => return rejected(&log, err_resp(StatusCode::BAD_REQUEST, e)),
     };
     let prompt_ids = match state.tokenizer.encode(&rendered.text) {
         Ok(ids) => ids,
-        Err(e) => return err_resp(StatusCode::INTERNAL_SERVER_ERROR, e),
+        Err(e) => return rejected(&log, err_resp(StatusCode::INTERNAL_SERVER_ERROR, e)),
     };
     let prompt_len = prompt_ids.len();
-    let max_ctx = state.max_model_len as usize;
+    // The new turn starts at a message tag, where tokenization splits anyway, so its token
+    // count is the tail of the prompt's. A first turn has no earlier answer to compare with.
+    let new_turn = (rendered.new_turn_offset > 0)
+        .then(|| (&rendered.text[rendered.new_turn_offset..], &state));
+    log.prompt(prompt_len, render_started.elapsed(), new_turn);
     if prompt_len == 0 {
-        return err_resp(StatusCode::BAD_REQUEST, "prompt must not be empty");
+        return rejected(&log, err_resp(StatusCode::BAD_REQUEST, "prompt must not be empty"));
     }
     if prompt_len >= max_ctx {
-        return err_resp(
+        let resp = err_resp(
             StatusCode::BAD_REQUEST,
             format!("prompt length ({prompt_len} tokens) exceeds max_model_len ({max_ctx})"),
         );
+        return rejected(&log, resp);
     }
     let max_tokens = req.max_tokens.unwrap_or(2048).min(max_ctx - prompt_len);
     let forced_tokens = req.forced_tokens;
@@ -1227,8 +1677,7 @@ async fn handle_chat(
     } else {
         stops
     };
-    let model_name = req.model.unwrap_or_else(|| state.model_id.clone());
-    let req_id = state.next_id("chatcmpl");
+    let model_name = state.model_id.clone();
     let created = state.created;
     let (seed, temperature, top_p) = req.sampling.resolved();
 
@@ -1261,6 +1710,7 @@ async fn handle_chat(
                     top_p,
                     top_logprobs,
                     tx,
+                    log,
                 )
                 .await;
             });
@@ -1287,6 +1737,7 @@ async fn handle_chat(
                         include_usage,
                         top_logprobs,
                         tx,
+                        &log,
                     );
                 })
                 .await;
@@ -1302,7 +1753,7 @@ async fn handle_chat(
     }
 
     let Ok(permit) = state.infer_permits.clone().acquire_owned().await else {
-        return err_resp(StatusCode::SERVICE_UNAVAILABLE, "server shutting down");
+        return rejected(&log, err_resp(StatusCode::SERVICE_UNAVAILABLE, "server shutting down"));
     };
     let cancel = Arc::new(AtomicBool::new(false));
     let _cancel_guard = CancelGuard::new(cancel.clone(), state.clone());
@@ -1320,10 +1771,12 @@ async fn handle_chat(
             top_p,
             top_logprobs,
             cancel,
+            &log,
         )
         .await)
     } else {
         let st = state.clone();
+        let log = log.clone();
         tokio::task::spawn_blocking(move || {
             let _permit = permit;
             let _guard = RequestGuard::start(st.clone());
@@ -1336,6 +1789,7 @@ async fn handle_chat(
                 top_logprobs,
                 forced_tokens.as_deref(),
                 &cancel,
+                &log,
             )
         })
         .await
@@ -1355,6 +1809,7 @@ async fn handle_chat(
         })) => {
             let has_calls = !calls.is_empty();
             let finish_reason = chat_finish_reason(has_calls, calls.has_incomplete(), hit_stop);
+            log.finish(completion_tokens, finish_reason);
             let include_spec = stats.steps > 0;
             let usage = make_usage(
                 prompt_len,
@@ -1393,8 +1848,8 @@ async fn handle_chat(
                 }),
             )
         }
-        Ok(Err(e)) => err_resp(StatusCode::INTERNAL_SERVER_ERROR, e),
-        Err(e) => err_resp(StatusCode::INTERNAL_SERVER_ERROR, e),
+        Ok(Err(e)) => rejected(&log, err_resp(engine_error_status(&e), e)),
+        Err(e) => rejected(&log, err_resp(StatusCode::INTERNAL_SERVER_ERROR, e)),
     }
 }
 
@@ -1605,9 +2060,49 @@ impl<'a> ChatOutputPipeline<'a> {
             let ids = std::mem::take(&mut self.pending_dec_ids);
             self.parser.push_tracked(piece, ids, &mut self.events);
             self.drain_tracked(out);
+            self.retire_logprobs();
         } else {
             self.parser.push(piece, &mut self.legacy_events);
             self.drain_legacy(out);
+        }
+    }
+
+    /// Drops logprob records of tokens that can no longer be emitted as content: their bytes
+    /// were consumed as reasoning or markup, or already delivered. What remains is bounded by
+    /// the tokens still buffered by the decoder, parser and stop filter.
+    fn retire_logprobs(&mut self) {
+        let live = [
+            self.pending_dec_ids.first().copied(),
+            self.parser.first_pending_token(),
+            self.stop_filter.spans.first_id(),
+        ]
+        .into_iter()
+        .flatten()
+        .min()
+        .unwrap_or(self.next_seq);
+        while self.pending_lps.front().is_some_and(|&(seq, _)| seq < live) {
+            self.pending_lps.pop_front();
+        }
+    }
+
+    /// Emits a stop-sequence prefix held back from earlier content before an event of another
+    /// channel, so that content keeps its order and is not joined with later content.
+    fn flush_held_content(&mut self, out: &mut Vec<TrackedChatEvent>) {
+        let (text, ids) = self.stop_filter.flush_held(self.collect_lps);
+        if !text.is_empty() {
+            let logprobs = self.take_entries(&ids);
+            out.push(TrackedChatEvent::Content { text, logprobs });
+        }
+    }
+
+    /// `flush_held_content` for the path without logprobs.
+    fn flush_held_plain(stop_filter: &mut StopFilter, out: &mut Vec<TrackedChatEvent>) {
+        let (text, _) = stop_filter.flush_held(false);
+        if !text.is_empty() {
+            out.push(TrackedChatEvent::Content {
+                text,
+                logprobs: Vec::new(),
+            });
         }
     }
 
@@ -1615,6 +2110,7 @@ impl<'a> ChatOutputPipeline<'a> {
         for ev in self.legacy_events.drain(..) {
             match ev {
                 ParseEvent::Reasoning(r) if !r.is_empty() => {
+                    Self::flush_held_plain(&mut self.stop_filter, out);
                     out.push(TrackedChatEvent::Reasoning(r));
                 }
                 ParseEvent::Content(c) if !c.is_empty() => {
@@ -1630,7 +2126,10 @@ impl<'a> ChatOutputPipeline<'a> {
                     }
                 }
                 ParseEvent::Reasoning(_) | ParseEvent::Content(_) => {}
-                tool => out.extend(TrackedChatEvent::from_tool_event(tool)),
+                tool => {
+                    Self::flush_held_plain(&mut self.stop_filter, out);
+                    out.extend(TrackedChatEvent::from_tool_event(tool));
+                }
             }
         }
         if self.stop_filter.matched() {
@@ -1649,6 +2148,7 @@ impl<'a> ChatOutputPipeline<'a> {
             );
             match tev.event {
                 ParseEvent::Reasoning(r) if !r.is_empty() => {
+                    self.flush_held_content(out);
                     out.push(TrackedChatEvent::Reasoning(r));
                 }
                 ParseEvent::Content(c) if !c.is_empty() => {
@@ -1665,7 +2165,10 @@ impl<'a> ChatOutputPipeline<'a> {
                     }
                 }
                 ParseEvent::Reasoning(_) | ParseEvent::Content(_) => {}
-                tool => out.extend(TrackedChatEvent::from_tool_event(tool)),
+                tool => {
+                    self.flush_held_content(out);
+                    out.extend(TrackedChatEvent::from_tool_event(tool));
+                }
             }
         }
         self.events.clear();
@@ -1791,7 +2294,9 @@ fn run_chat_stream(
     include_usage: bool,
     top_logprobs: Option<usize>,
     tx: mpsc::Sender<Bytes>,
+    log: &ReqLog,
 ) {
+    log.single_stream_admitted();
     let prompt_len = prompt_ids.len();
     state.metrics.record_prompt_tokens(prompt_len as u64);
     let role_chunk = make_chat_sse_chunk(
@@ -1821,6 +2326,7 @@ fn run_chat_stream(
         || tx.is_closed(),
         |d, a| state.metrics.record_spec_step(d, a),
         |step_tokens, step_lps| {
+            log.token(step_tokens.len());
             let mut ready = Vec::new();
             for (idx, &tok) in step_tokens.iter().enumerate() {
                 generated_local += 1;
@@ -1865,6 +2371,7 @@ fn run_chat_stream(
     match result {
         Ok((_engine_tokens, hit_stop, stats)) => {
             let finish_reason = tool_calls.finish_reason(hit_stop || pipeline.stop_matched());
+            log.finish(generated_local, finish_reason);
             let done_chunk = json!({
                 "id": req_id,
                 "object": "chat.completion.chunk",
@@ -1897,6 +2404,7 @@ fn run_chat_stream(
             let _ = send_sse(&tx, Bytes::from_static(b"data: [DONE]\n\n"));
         }
         Err(e) => {
+            log.fail(StatusCode::OK);
             let err_chunk = json!({ "error": { "message": e } });
             let _ = send_sse(&tx, sse_frame(&err_chunk));
             let _ = send_sse(&tx, Bytes::from_static(b"data: [DONE]\n\n"));
@@ -1932,6 +2440,7 @@ async fn run_chat_stream_batched(
     top_p: f32,
     top_logprobs: Option<usize>,
     tx: mpsc::Sender<Bytes>,
+    log: Arc<ReqLog>,
 ) {
     let prompt_len = prompt_ids.len();
     state.metrics.record_prompt_tokens(prompt_len as u64);
@@ -1965,6 +2474,7 @@ async fn run_chat_stream_batched(
         Ok(r) => r,
         Err(e) => {
             drop(permit);
+            log.fail(StatusCode::OK);
             let err_chunk = json!({ "error": { "message": e } });
             let _ = send_sse_async(&tx, sse_frame(&err_chunk)).await;
             let _ = send_sse_async(&tx, Bytes::from_static(b"data: [DONE]\n\n")).await;
@@ -1998,8 +2508,9 @@ async fn run_chat_stream_batched(
             }
         };
 
+        log.observe(&ev);
         match ev {
-            BatchEvent::Admitted { prefix_hit_tokens } => {
+            BatchEvent::Admitted { prefix_hit_tokens, .. } => {
                 cached_tokens = prefix_hit_tokens as usize;
             }
             BatchEvent::Tokens {
@@ -2007,14 +2518,9 @@ async fn run_chat_stream_batched(
                 logprobs,
                 drafted,
                 accepted,
+                decode_step,
             } => {
-                if drafted > 0 {
-                    stats_local.record(drafted, accepted);
-                    state.metrics.record_spec_step(drafted, accepted);
-                } else if !tokens.is_empty() {
-                    let acc_extra = tokens.len().saturating_sub(1) as u64;
-                    state.metrics.record_spec_step(0, acc_extra);
-                }
+                record_decode_step(&state.metrics, &mut stats_local, decode_step, drafted, accepted);
                 let mut ready = Vec::new();
                 for (idx, tok) in tokens.into_iter().enumerate() {
                     generated_local += 1;
@@ -2079,6 +2585,7 @@ async fn run_chat_stream_batched(
     match final_res {
         Ok((completion_tokens, hit_stop, stats)) => {
             let finish_reason = tool_calls.finish_reason(hit_stop || pipeline.stop_matched());
+            log.finish(completion_tokens, finish_reason);
             let done_chunk = json!({
                 "id": req_id,
                 "object": "chat.completion.chunk",
@@ -2117,6 +2624,7 @@ async fn run_chat_stream_batched(
             let _ = send_sse_async(&tx, Bytes::from_static(b"data: [DONE]\n\n")).await;
         }
         Err(e) => {
+            log.fail(StatusCode::OK);
             let err_chunk = json!({ "error": { "message": e, "type": "server_error" } });
             let _ = send_sse_async(&tx, sse_frame(&err_chunk)).await;
             let _ = send_sse_async(&tx, Bytes::from_static(b"data: [DONE]\n\n")).await;
@@ -2136,6 +2644,7 @@ async fn run_chat_sync_batched(
     top_p: f32,
     top_logprobs: Option<usize>,
     cancel: Arc<AtomicBool>,
+    log: &ReqLog,
 ) -> Result<ChatResult, String> {
     state.metrics.record_prompt_tokens(prompt_ids.len() as u64);
     let mut rx = state.engine.submit_batch(
@@ -2162,6 +2671,7 @@ async fn run_chat_sync_batched(
             cancel.store(true, Ordering::Release);
             state.engine.notify_cancel();
         },
+        Some(log),
     )
     .await
 }
@@ -2174,6 +2684,7 @@ async fn collect_batch_chat_events(
     stops: &[String],
     collect_logprobs: bool,
     on_cancel: impl Fn(),
+    log: Option<&ReqLog>,
 ) -> Result<ChatResult, String> {
     let mut pipeline = ChatOutputPipeline::new(
         tokenizer,
@@ -2193,8 +2704,11 @@ async fn collect_batch_chat_events(
     let mut finished = false;
 
     while let Some(ev) = rx.recv().await {
+        if let Some(log) = log {
+            log.observe(&ev);
+        }
         match ev {
-            BatchEvent::Admitted { prefix_hit_tokens } => {
+            BatchEvent::Admitted { prefix_hit_tokens, .. } => {
                 cached_tokens = prefix_hit_tokens as usize;
             }
             BatchEvent::Tokens {
@@ -2202,14 +2716,9 @@ async fn collect_batch_chat_events(
                 logprobs,
                 drafted,
                 accepted,
+                decode_step,
             } => {
-                if drafted > 0 {
-                    stats.record(drafted, accepted);
-                    metrics.record_spec_step(drafted, accepted);
-                } else if !tokens.is_empty() {
-                    let acc_extra = tokens.len().saturating_sub(1) as u64;
-                    metrics.record_spec_step(0, acc_extra);
-                }
+                record_decode_step(metrics, &mut stats, decode_step, drafted, accepted);
                 for (idx, tok) in tokens.into_iter().enumerate() {
                     generated += 1;
                     metrics.record_generation_tokens(1);
@@ -2282,7 +2791,9 @@ fn run_chat_sync(
     top_logprobs: Option<usize>,
     forced_tokens: Option<&[u32]>,
     cancel: &AtomicBool,
+    log: &ReqLog,
 ) -> Result<ChatResult, String> {
+    log.single_stream_admitted();
     let mut pipeline = ChatOutputPipeline::new(
         &state.tokenizer,
         starts_thinking,
@@ -2307,6 +2818,7 @@ fn run_chat_sync(
         || cancel.load(Ordering::Acquire),
         |d, a| state.metrics.record_spec_step(d, a),
         |step_tokens, step_lps| {
+            log.token(step_tokens.len());
             let mut cont = true;
             for (idx, &tok) in step_tokens.iter().enumerate() {
                 generated_local += 1;
@@ -2357,52 +2869,70 @@ fn run_chat_sync(
     })
 }
 
+/// One `text_completion` SSE chunk carrying `text`.
+fn text_chunk(
+    req_id: &str,
+    created: u64,
+    model_name: &str,
+    text: impl Into<Value>,
+    finish_reason: Option<&str>,
+) -> Value {
+    json!({
+        "id": req_id,
+        "object": "text_completion",
+        "created": created,
+        "model": model_name,
+        "choices": [{ "index": 0, "text": text.into(), "finish_reason": finish_reason }],
+    })
+}
+
 async fn handle_completion(
     body: &[u8],
     state: Arc<AppState>,
     in_flight_permit: Option<OwnedSemaphorePermit>,
 ) -> Response<RespBody> {
-    let req: CompletionReq = match serde_json::from_slice(body) {
-        Ok(r) => r,
-        Err(e) => return err_resp(StatusCode::BAD_REQUEST, format!("invalid JSON: {e}")),
-    };
-    let stops = match validate_common(&req.sampling, req.max_tokens, req.stop, &state) {
-        Ok(s) => s,
-        Err(e) => return err_resp(StatusCode::BAD_REQUEST, e),
+    let started = Instant::now();
+    let req_id = state.next_id("cmpl");
+    let log = ReqLog::new(&req_id, started);
+    let (req, stops) = match parse_completion_req(body, &state) {
+        Ok(v) => v,
+        Err(resp) => return rejected(&log, resp),
     };
     let prompt_text = match req.prompt {
         CompletionPrompt::Text(s) => s,
         CompletionPrompt::List(mut v) => {
             if v.len() > 1 {
-                return err_resp(
-                    StatusCode::BAD_REQUEST,
-                    format!(
-                        "batch prompt arrays with {} items are not supported yet; pass a single prompt",
-                        v.len()
-                    ),
+                let msg = format!(
+                    "batch prompt arrays with {} items are not supported yet; pass a single prompt",
+                    v.len()
                 );
+                return rejected(&log, err_resp(StatusCode::BAD_REQUEST, msg));
             }
             v.pop().unwrap_or_default()
         }
     };
+    let max_ctx = state.max_model_len as usize;
+    if prompt_text.len() > max_prompt_bytes(max_ctx) {
+        let msg = format!("prompt of {} bytes exceeds max_model_len ({max_ctx})", prompt_text.len());
+        return rejected(&log, err_resp(StatusCode::BAD_REQUEST, msg));
+    }
+    let tokenize_started = Instant::now();
     let prompt_ids = match state.tokenizer.encode(&prompt_text) {
         Ok(ids) => ids,
-        Err(e) => return err_resp(StatusCode::INTERNAL_SERVER_ERROR, e),
+        Err(e) => return rejected(&log, err_resp(StatusCode::INTERNAL_SERVER_ERROR, e)),
     };
     let prompt_len = prompt_ids.len();
-    let max_ctx = state.max_model_len as usize;
-    if prompt_len == 0 {
-        return err_resp(StatusCode::BAD_REQUEST, "prompt must not be empty");
-    }
-    if prompt_len >= max_ctx {
-        return err_resp(
-            StatusCode::BAD_REQUEST,
-            format!("prompt length ({prompt_len} tokens) exceeds max_model_len ({max_ctx})"),
-        );
+    log.prompt(prompt_len, tokenize_started.elapsed(), None);
+    if prompt_len == 0 || prompt_len >= max_ctx {
+        let msg = if prompt_len == 0 {
+            "prompt must not be empty".to_string()
+        } else {
+            format!("prompt length ({prompt_len} tokens) exceeds max_model_len ({max_ctx})")
+        };
+        return rejected(&log, err_resp(StatusCode::BAD_REQUEST, msg));
     }
     let max_tokens = req.max_tokens.unwrap_or(256).min(max_ctx - prompt_len);
-    let model_name = req.model.unwrap_or_else(|| state.model_id.clone());
-    let req_id = state.next_id("cmpl");
+    let model_name = state.model_id.clone();
     let created = state.created;
     let (seed, temperature, top_p) = req.sampling.resolved();
 
@@ -2424,13 +2954,7 @@ async fn handle_completion(
                 if let Some(et) = echo_text
                     && !et.is_empty()
                 {
-                    let chunk = json!({
-                        "id": req_id,
-                        "object": "text_completion",
-                        "created": created,
-                        "model": model_name,
-                        "choices": [{ "index": 0, "text": et, "finish_reason": Value::Null }],
-                    });
+                    let chunk = text_chunk(&req_id, created, &model_name, et, None);
                     if !send_sse_async(&tx, sse_frame(&chunk)).await {
                         drop(permit);
                         return;
@@ -2453,6 +2977,7 @@ async fn handle_completion(
                     Ok(r) => r,
                     Err(e) => {
                         drop(permit);
+                        log.fail(StatusCode::OK);
                         let _ =
                             send_sse_async(&tx, sse_frame(&json!({ "error": { "message": e } })))
                                 .await;
@@ -2483,8 +3008,9 @@ async fn handle_completion(
                             None => break,
                         }
                     };
+                    log.observe(&ev);
                     match ev {
-                        BatchEvent::Admitted { prefix_hit_tokens } => {
+                        BatchEvent::Admitted { prefix_hit_tokens, .. } => {
                             cached_tokens = prefix_hit_tokens as usize;
                         }
                         BatchEvent::Tokens {
@@ -2492,14 +3018,9 @@ async fn handle_completion(
                             logprobs: _,
                             drafted,
                             accepted,
+                            decode_step,
                         } => {
-                            if drafted > 0 {
-                                stats_local.record(drafted, accepted);
-                                st.metrics.record_spec_step(drafted, accepted);
-                            } else if !tokens.is_empty() {
-                                let acc_extra = tokens.len().saturating_sub(1) as u64;
-                                st.metrics.record_spec_step(0, acc_extra);
-                            }
+                            record_decode_step(&st.metrics, &mut stats_local, decode_step, drafted, accepted);
                             let mut emit_buf = String::new();
                             for tok in tokens {
                                 generated_local += 1;
@@ -2513,13 +3034,7 @@ async fn handle_completion(
                                 }
                             }
                             if !emit_buf.is_empty() {
-                                let chunk = json!({
-                                    "id": req_id,
-                                    "object": "text_completion",
-                                    "created": created,
-                                    "model": model_name,
-                                    "choices": [{ "index": 0, "text": emit_buf, "finish_reason": Value::Null }],
-                                });
+                                let chunk = text_chunk(&req_id, created, &model_name, emit_buf, None);
                                 if !send_sse_async(&tx, sse_frame(&chunk)).await {
                                     cancel.store(true, Ordering::Release);
                                     st.engine.notify_cancel();
@@ -2560,13 +3075,7 @@ async fn handle_completion(
                 if !tail.is_empty() && !stop_filter.matched() {
                     let emit = stop_filter.push(&tail);
                     if !emit.is_empty() {
-                        let chunk = json!({
-                            "id": req_id,
-                            "object": "text_completion",
-                            "created": created,
-                            "model": model_name,
-                            "choices": [{ "index": 0, "text": emit, "finish_reason": Value::Null }],
-                        });
+                        let chunk = text_chunk(&req_id, created, &model_name, emit, None);
                         if !send_sse_async(&tx, sse_frame(&chunk)).await {
                             return;
                         }
@@ -2574,13 +3083,7 @@ async fn handle_completion(
                 }
                 let rem = stop_filter.finish();
                 if !rem.is_empty() {
-                    let chunk = json!({
-                        "id": req_id,
-                        "object": "text_completion",
-                        "created": created,
-                        "model": model_name,
-                        "choices": [{ "index": 0, "text": rem, "finish_reason": Value::Null }],
-                    });
+                    let chunk = text_chunk(&req_id, created, &model_name, rem, None);
                     if !send_sse_async(&tx, sse_frame(&chunk)).await {
                         return;
                     }
@@ -2592,13 +3095,8 @@ async fn handle_completion(
                         } else {
                             "length"
                         };
-                        let done = json!({
-                            "id": req_id,
-                            "object": "text_completion",
-                            "created": created,
-                            "model": model_name,
-                            "choices": [{ "index": 0, "text": "", "finish_reason": finish_reason }],
-                        });
+                        log.finish(completion_tokens, finish_reason);
+                        let done = text_chunk(&req_id, created, &model_name, "", Some(finish_reason));
                         if !send_sse_async(&tx, sse_frame(&done)).await {
                             return;
                         }
@@ -2626,6 +3124,7 @@ async fn handle_completion(
                         let _ = send_sse_async(&tx, Bytes::from_static(b"data: [DONE]\n\n")).await;
                     }
                     Err(e) => {
+                        log.fail(StatusCode::OK);
                         let _ = send_sse_async(
                             &tx,
                             sse_frame(&json!({ "error": { "message": e, "type": "server_error" } })),
@@ -2644,19 +3143,14 @@ async fn handle_completion(
                     return;
                 };
                 let _ = tokio::task::spawn_blocking(move || {
+                    log.single_stream_admitted();
                     let _guard = RequestGuard::start(st.clone());
                     st.metrics.record_prompt_tokens(prompt_len as u64);
                     let emit_text = |text: String| -> bool {
                         if text.is_empty() {
                             return true;
                         }
-                        let chunk = json!({
-                            "id": req_id,
-                            "object": "text_completion",
-                            "created": created,
-                            "model": model_name,
-                            "choices": [{ "index": 0, "text": text, "finish_reason": Value::Null }],
-                        });
+                        let chunk = text_chunk(&req_id, created, &model_name, text, None);
                         send_sse(&tx, sse_frame(&chunk))
                     };
                     if let Some(et) = echo_text
@@ -2676,6 +3170,7 @@ async fn handle_completion(
                         || tx.is_closed(),
                         |d, a| st.metrics.record_spec_step(d, a),
                         |step_tokens| {
+                            log.token(step_tokens.len());
                             let mut emit_buf = String::new();
                             for &tok in step_tokens {
                                 generated_local += 1;
@@ -2720,13 +3215,8 @@ async fn handle_completion(
                             } else {
                                 "length"
                             };
-                            let done = json!({
-                                "id": req_id,
-                                "object": "text_completion",
-                                "created": created,
-                                "model": model_name,
-                                "choices": [{ "index": 0, "text": "", "finish_reason": finish_reason }],
-                            });
+                            log.finish(generated_local, finish_reason);
+                            let done = text_chunk(&req_id, created, &model_name, "", Some(finish_reason));
                             if !send_sse(&tx, sse_frame(&done)) {
                                 return;
                             }
@@ -2749,6 +3239,7 @@ async fn handle_completion(
                             let _ = send_sse(&tx, Bytes::from_static(b"data: [DONE]\n\n"));
                         }
                         Err(e) => {
+                            log.fail(StatusCode::OK);
                             let _ = send_sse(&tx, sse_frame(&json!({ "error": { "message": e } })));
                             let _ = send_sse(&tx, Bytes::from_static(b"data: [DONE]\n\n"));
                         }
@@ -2767,7 +3258,7 @@ async fn handle_completion(
     }
 
     let Ok(permit) = state.infer_permits.clone().acquire_owned().await else {
-        return err_resp(StatusCode::SERVICE_UNAVAILABLE, "server shutting down");
+        return rejected(&log, err_resp(StatusCode::SERVICE_UNAVAILABLE, "server shutting down"));
     };
     let cancel = Arc::new(AtomicBool::new(false));
     let _cancel_guard = CancelGuard::new(cancel.clone(), state.clone());
@@ -2805,8 +3296,9 @@ async fn handle_completion(
             let mut stats = SpecStats::default();
             let mut finished = false;
             while let Some(ev) = rx_b.recv().await {
+                log.observe(&ev);
                 match ev {
-                    BatchEvent::Admitted { prefix_hit_tokens } => {
+                    BatchEvent::Admitted { prefix_hit_tokens, .. } => {
                         cached_tokens = prefix_hit_tokens as usize;
                     }
                     BatchEvent::Tokens {
@@ -2814,14 +3306,9 @@ async fn handle_completion(
                         logprobs: _,
                         drafted,
                         accepted,
+                        decode_step,
                     } => {
-                        if drafted > 0 {
-                            stats.record(drafted, accepted);
-                            state.metrics.record_spec_step(drafted, accepted);
-                        } else if !tokens.is_empty() {
-                            let acc_extra = tokens.len().saturating_sub(1) as u64;
-                            state.metrics.record_spec_step(0, acc_extra);
-                        }
+                        record_decode_step(&state.metrics, &mut stats, decode_step, drafted, accepted);
                         for tok in tokens {
                             generated += 1;
                             state.metrics.record_generation_tokens(1);
@@ -2876,7 +3363,9 @@ async fn handle_completion(
         .await
     } else {
         let st = state.clone();
+        let log = log.clone();
         match tokio::task::spawn_blocking(move || {
+            log.single_stream_admitted();
             let _permit = permit;
             let _guard = RequestGuard::start(st.clone());
             st.metrics.record_prompt_tokens(prompt_len as u64);
@@ -2891,6 +3380,7 @@ async fn handle_completion(
                 || cancel.load(Ordering::Acquire),
                 |d, a| st.metrics.record_spec_step(d, a),
                 |step_tokens| {
+                    log.token(step_tokens.len());
                     for &tok in step_tokens {
                         generated_local += 1;
                         st.metrics.record_generation_tokens(1);
@@ -2934,6 +3424,7 @@ async fn handle_completion(
             stats,
         }) => {
             let finish_reason = if hit_stop { "stop" } else { "length" };
+            log.finish(completion_tokens, finish_reason);
             let include_spec = stats.steps > 0;
             let usage = make_usage(
                 prompt_len,
@@ -2958,7 +3449,7 @@ async fn handle_completion(
                 }),
             )
         }
-        Err(e) => err_resp(StatusCode::INTERNAL_SERVER_ERROR, e),
+        Err(e) => rejected(&log, err_resp(engine_error_status(&e), e)),
     }
 }
 
@@ -3063,6 +3554,195 @@ mod tests {
         assert_eq!(lps[1].bytes.as_deref(), Some(&[0xC3u8][..]));
         assert_eq!(lps[2].token, "\u{FFFD}");
         assert_eq!(lps[2].bytes.as_deref(), Some(&[0xA9u8][..]));
+    }
+
+    /// Byte-level tokenizer with XTML markers, a few words and one tool-call header piece.
+    fn pipeline_tokenizer() -> KimiTokenizer {
+        let added: Vec<Value> = ["<|open|>", "<|close|>", "<|sep|>", "<|end_of_msg|>"]
+            .iter()
+            .enumerate()
+            .map(|(i, c)| {
+                json!({"id": i, "content": c, "single_word": false, "lstrip": false,
+                       "rstrip": false, "normalized": false, "special": i == 3})
+            })
+            .collect();
+        let tok_json = json!({
+            "version": "1.0", "truncation": null, "padding": null, "added_tokens": added,
+            "normalizer": null,
+            "pre_tokenizer": {"type": "ByteLevel", "add_prefix_space": false, "trim_offsets": true, "use_regex": false},
+            "post_processor": null,
+            "decoder": {"type": "ByteLevel", "add_prefix_space": false, "trim_offsets": true, "use_regex": false},
+            "model": {"type": "WordLevel", "unk_token": "<unk>", "vocab": {
+                "<|open|>": 0, "<|close|>": 1, "<|sep|>": 2, "<|end_of_msg|>": 3, "<unk>": 4,
+                "plan": 10, "think": 11, "response": 12, "caf": 13, "tools": 16, "call": 17,
+                "ST": 18, "OP": 19, "\u{0120}tool=\"f\"\u{0120}index=\"1\"": 20
+            }}
+        });
+        KimiTokenizer::from_bytes(&serde_json::to_vec(&tok_json).unwrap()).unwrap()
+    }
+
+    /// Token ids of a reply that closes its response with `ST`, makes one tool call, then
+    /// continues with `OP` caf.
+    const CONTENT_TOOL_CONTENT: [u32; 30] = [
+        10, 1, 11, 2, // plan </think>
+        0, 12, 2, 13, 18, 1, 12, 2, // <response> caf ST </response>
+        0, 16, 2, 0, 17, 20, 2, 1, 17, 2, 1, 16, 2, // tools: call f, closed
+        0, 12, 2, 19, 13, // <response> OP caf
+    ];
+
+    fn logprob_for(i: usize, t: u32) -> TokenLogprob {
+        TokenLogprob {
+            token_id: t,
+            logprob: -0.01 * (i as f32 + 1.0),
+            top_alternatives: vec![(t, -0.01 * (i as f32 + 1.0))],
+        }
+    }
+
+    #[test]
+    fn held_stop_prefix_does_not_join_content_across_a_tool_call_or_reasoning() {
+        let tok = pipeline_tokenizer();
+        for lps in [false, true] {
+            let mut pipe = ChatOutputPipeline::new(&tok, true, vec!["STOP".into()], lps);
+            let mut evs = Vec::new();
+            for (i, &t) in CONTENT_TOOL_CONTENT.iter().enumerate() {
+                assert!(pipe.push_token(t, Some(&logprob_for(i, t)), &mut evs), "lps={lps}");
+            }
+            pipe.finish(&mut evs);
+            assert!(!pipe.stop_matched(), "lps={lps}");
+            // The held `ST` is emitted before the tool call, not merged with the later `OP`.
+            let order: Vec<&str> = evs
+                .iter()
+                .map(|e| match e {
+                    TrackedChatEvent::Reasoning(_) => "r",
+                    TrackedChatEvent::Content { .. } => "c",
+                    _ => "t",
+                })
+                .collect();
+            let first_tool = order.iter().position(|k| *k == "t").unwrap();
+            let (mut r, mut c, mut calls, mut out_lps) =
+                (String::new(), String::new(), ToolCallAccumulator::default(), Some(Vec::new()));
+            let before_tool: String = evs[..first_tool]
+                .iter()
+                .filter_map(|e| match e {
+                    TrackedChatEvent::Content { text, .. } => Some(text.as_str()),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(before_tool, "cafST", "lps={lps}");
+            absorb_tracked_events(&mut evs, &mut r, &mut c, &mut calls, &mut out_lps);
+            assert_eq!((r.as_str(), c.as_str()), ("plan", "cafSTOPcaf"), "lps={lps}");
+            assert_eq!(calls.into_calls().len(), 1);
+            if lps {
+                let toks: Vec<String> = out_lps.unwrap().into_iter().map(|e| e.token).collect();
+                assert_eq!(toks, ["caf", "ST", "OP", "caf"]);
+            }
+        }
+
+        // The same holds across a reasoning span, and a stop inside one channel still matches.
+        let toks = [13u32, 18, 0, 11, 2, 10, 1, 11, 2, 0, 12, 2, 19, 13];
+        let mut pipe = ChatOutputPipeline::new(&tok, false, vec!["STOP".into()], false);
+        let mut evs = Vec::new();
+        for &t in &toks {
+            pipe.push_token(t, None, &mut evs);
+        }
+        pipe.finish(&mut evs);
+        let (mut r, mut c, mut calls, mut none) =
+            (String::new(), String::new(), ToolCallAccumulator::default(), None);
+        absorb_tracked_events(&mut evs, &mut r, &mut c, &mut calls, &mut none);
+        assert_eq!((r.as_str(), c.as_str(), pipe.stop_matched()), ("plan", "cafSTOPcaf", false));
+        let mut pipe = ChatOutputPipeline::new(&tok, false, vec!["STOP".into()], false);
+        let mut evs = Vec::new();
+        for &t in &[13u32, 18, 19, 13] {
+            if !pipe.push_token(t, None, &mut evs) {
+                break;
+            }
+        }
+        assert!(pipe.stop_matched());
+    }
+
+    #[test]
+    fn logprob_records_of_reasoning_and_markup_are_retired_while_streaming() {
+        let tok = pipeline_tokenizer();
+        let reasoning_tokens = 5000usize;
+        let mut toks: Vec<u32> = vec![10; reasoning_tokens];
+        toks.extend_from_slice(&CONTENT_TOOL_CONTENT[1..]);
+        let mut pipe = ChatOutputPipeline::new(&tok, true, Vec::new(), true);
+        let mut evs = Vec::new();
+        let mut max_pending = 0usize;
+        for (i, &t) in toks.iter().enumerate() {
+            assert!(pipe.push_token(t, Some(&logprob_for(i, t)), &mut evs));
+            max_pending = max_pending.max(pipe.pending_lps.len());
+        }
+        pipe.finish(&mut evs);
+        assert!(max_pending <= 4, "records retained: {max_pending}");
+
+        let (mut r, mut c, mut calls, mut out_lps) =
+            (String::new(), String::new(), ToolCallAccumulator::default(), Some(Vec::new()));
+        absorb_tracked_events(&mut evs, &mut r, &mut c, &mut calls, &mut out_lps);
+        assert_eq!(r.len(), 4 * reasoning_tokens);
+        assert_eq!(c, "cafSTOPcaf");
+        // Content logprobs are exactly the records of the visible content tokens, in order.
+        let content_at: Vec<usize> = toks
+            .iter()
+            .enumerate()
+            .filter(|&(i, &t)| i >= reasoning_tokens && [13u32, 18, 19].contains(&t))
+            .map(|(i, _)| i)
+            .collect();
+        let got = out_lps.unwrap();
+        assert_eq!(got.len(), content_at.len());
+        for (entry, &i) in got.iter().zip(&content_at) {
+            let want = build_chat_logprob_entry(&tok, &logprob_for(i, toks[i]));
+            assert_eq!(serde_json::to_value(entry).unwrap(), serde_json::to_value(&want).unwrap());
+        }
+    }
+
+    #[test]
+    fn request_log_line_reports_cache_use_and_timings() {
+        let started = Instant::now() - Duration::from_millis(50);
+        let log = ReqLog::new("chatcmpl-7", started);
+        log.prompt(1000, Duration::from_millis(3), None);
+        log.observe(&BatchEvent::Admitted {
+            prefix_hit_tokens: 768,
+            active: 2,
+        });
+        for n in [1usize, 3] {
+            log.observe(&BatchEvent::Tokens {
+                tokens: vec![1; n],
+                logprobs: vec![],
+                drafted: 0,
+                accepted: 0,
+                decode_step: false,
+            });
+        }
+        let line = log.line(Some(40));
+        assert!(line.starts_with("REQ id=chatcmpl-7 prompt=1000 cached=768 fresh=232 expected_fresh=40 completion=4 render_tokenize_ms=3.0 ttft_ms="), "{line}");
+        assert!(line.ends_with(" finish=aborted status=200 active=2"), "{line}");
+        let ttft: f64 = line.split(" ttft_ms=").nth(1).unwrap().split(' ').next().unwrap().parse().unwrap();
+        assert!(ttft >= 50.0, "{line}");
+        log.finish(3, "tool_calls");
+        assert!(log.line(None).contains(" completion=3 ") && log.line(None).contains(" finish=tool_calls "));
+        // A failure after admission is an error and keeps the tokens counted so far.
+        log.fail(StatusCode::OK);
+        assert!(log.line(None).contains(" completion=3 ") && log.line(None).contains(" finish=error status=200 "));
+
+        // Turned away before admission: the HTTP status, nothing unknown made up.
+        let log = ReqLog::new("cmpl-1", Instant::now());
+        log.fail(StatusCode::BAD_REQUEST);
+        let line = log.line(None);
+        assert!(line.contains(" prompt=0 ") && line.contains(" expected_fresh=na "), "{line}");
+        assert!(line.contains(" render_tokenize_ms=na ttft_ms=na "), "{line}");
+        assert!(line.ends_with(" finish=rejected status=400 active=na"), "{line}");
+        let log = ReqLog::new("cmpl-2", Instant::now());
+        log.single_stream_admitted();
+        assert!(log.line(None).ends_with(" active=1"));
+    }
+
+    #[test]
+    fn expected_fresh_counts_only_a_short_new_turn() {
+        assert!(countable_new_turn("<|open|>message role=\"user\"<|sep|>more"));
+        assert!(!countable_new_turn(""));
+        assert!(countable_new_turn(&"x".repeat(EXPECTED_FRESH_MAX_BYTES)));
+        assert!(!countable_new_turn(&"x".repeat(EXPECTED_FRESH_MAX_BYTES + 1)));
     }
 
     #[test]
@@ -3204,11 +3884,12 @@ mod tests {
             logprobs: vec![],
             drafted: 0,
             accepted: 0,
+            decode_step: false,
         })
         .await
         .unwrap();
         drop(tx);
-        let res = collect_batch_chat_events(&tok, &metrics, &mut rx, false, &[], false, || {}).await;
+        let res = collect_batch_chat_events(&tok, &metrics, &mut rx, false, &[], false, || {}, None).await;
         assert!(res.is_err(), "truncated channel without Done must error");
 
         // Channel sends explicit Done -> succeeds.
@@ -3218,6 +3899,7 @@ mod tests {
             logprobs: vec![],
             drafted: 0,
             accepted: 0,
+            decode_step: false,
         })
         .await
         .unwrap();
@@ -3230,11 +3912,66 @@ mod tests {
         .await
         .unwrap();
         drop(tx2);
-        let ok = collect_batch_chat_events(&tok, &metrics, &mut rx2, false, &[], false, || {})
+        let ok = collect_batch_chat_events(&tok, &metrics, &mut rx2, false, &[], false, || {}, None)
             .await
             .unwrap();
         assert_eq!(ok.content, "hello");
         assert!(ok.hit_stop);
+    }
+
+    #[tokio::test]
+    async fn step_metrics_count_the_same_decode_steps_as_usage() {
+        let tok = pipeline_tokenizer();
+        let metrics = Metrics::new(1024);
+        let (tx, mut rx) = mpsc::channel(8);
+        let mut done_stats = SpecStats::default();
+        // Prefill token, a drafted step, a root-only step, a drafted step.
+        for (tokens, drafted, accepted, decode_step) in [
+            (vec![13u32], 0u64, 0u64, false),
+            (vec![13, 13, 13], 4, 2, true),
+            (vec![13], 0, 0, true),
+            (vec![13, 13], 2, 1, true),
+        ] {
+            if decode_step {
+                done_stats.record(drafted, accepted);
+            }
+            tx.send(BatchEvent::Tokens {
+                tokens,
+                logprobs: vec![],
+                drafted,
+                accepted,
+                decode_step,
+            })
+            .await
+            .unwrap();
+        }
+        tx.send(BatchEvent::Done {
+            generated: 7,
+            hit_stop: true,
+            prefix_hit_tokens: 0,
+            stats: done_stats,
+        })
+        .await
+        .unwrap();
+        let res = collect_batch_chat_events(&tok, &metrics, &mut rx, false, &[], false, || {}, None)
+            .await
+            .unwrap();
+        let usage = serde_json::to_value(make_usage(10, res.completion_tokens, 0, res.stats, true)).unwrap();
+        assert_eq!(usage["step_stats"], json!({"steps": 3, "draft_tokens": 6, "accepted_tokens": 3}));
+        let prom = metrics.render_prometheus();
+        for line in [
+            "tessera:spec_verify_steps_total 3",
+            "tessera:spec_draft_tokens_total 6",
+            "tessera:spec_accepted_tokens_total 3",
+        ] {
+            assert!(prom.contains(line), "missing {line}:\n{prom}");
+        }
+        // Without drafting, usage still reports the decode steps but no `speculative` block.
+        let mut plain = SpecStats::default();
+        plain.record(0, 0);
+        let usage = serde_json::to_value(make_usage(10, 2, 0, plain, true)).unwrap();
+        assert_eq!(usage["step_stats"]["steps"], 1);
+        assert!(usage.get("speculative").is_none());
     }
 
     #[tokio::test]

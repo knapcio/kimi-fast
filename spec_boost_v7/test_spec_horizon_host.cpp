@@ -6,17 +6,30 @@
 //   2. SAM feedback: the acceptance EMA counts only committed rows that SAM introduced.
 //   3. Adaptive horizon: low-confidence early exit, path-gated deep extension, legacy equivalence
 //      of the confidence-gated path, and strict clamping to the remaining context / max_tokens.
+//   4. Cost model: the default decision table is unchanged (golden fingerprint) and only row_ms / step_ms matters.
 //
 // Build: make -C spec_boost_v7 test_spec_horizon_host                (CUDA headers from CUDA_HOME)
 //        make -C spec_boost_v7 test_spec_horizon_host HOST_STUBS=1   (no CUDA toolkit required)
+// test_spec_horizon_host always tests the frozen default model (built without EXTRA_CXXFLAGS).
+// test_spec_horizon_selected_host is the same source built with EXTRA_CXXFLAGS and KIMI_HORIZON_TEST_SELECTED_MODEL=1:
+// it checks the cost model selected for the engine (startup bits, policies, ratio invariance) and runs the
+// default-width tests only when that model is the default one.
+// Offline decision table for another cost model (no tests run):
+//        ./test_spec_horizon_host --table STEP_MS ROW_MS [TURBO_STEP_MS TURBO_ROW_MS]
 #include "kimi_spec_boost_v7.h"
 #include "spec_horizon.hpp"
+
+#ifndef KIMI_HORIZON_TEST_SELECTED_MODEL
+#define KIMI_HORIZON_TEST_SELECTED_MODEL 0
+#endif
 
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <limits>
+#include <string>
 #include <vector>
 
 namespace {
@@ -34,6 +47,7 @@ int g_fail = 0;
     } while (0)
 
 using kimi::spec_boost::SpecHorizonPolicy;
+using kimi::spec_boost::spec_horizon_policy_for_cost;
 using kimi::spec_boost::spec_horizon_row_cap;
 using kimi::spec_boost::spec_horizon_rows;
 using kimi::spec_boost::spec_horizon_turbo_edv_policy;
@@ -530,17 +544,264 @@ void test_horizon_turbo_edv() {
     std::printf("  EDV profile: %u / 200000 random (tree, cap, bucket mode) cases verify more rows, 0 fewer\n", more);
 }
 
+// ---------------------------------------------------------------------------------------------
+// 4. Cost model: decision table fingerprint and offline tables.
+// ---------------------------------------------------------------------------------------------
+struct HorizonCase {
+    DSparkDraftTree tree;
+    uint32_t cap;
+};
+
+// Deterministic corpus: geometric chains (path_prob[i] = a^i) at four confidence levels and eight row caps, plus
+// 20k random trees drawn like the legacy-equivalence test.
+std::vector<HorizonCase> horizon_corpus() {
+    std::vector<HorizonCase> cases;
+    uint64_t s = 0x2545F4914F6CDD1Dull;
+    const auto r = [&s]() {
+        s ^= s << 13; s ^= s >> 7; s ^= s << 17;
+        return float(s >> 40) * (1.0f / float(1u << 24));
+    };
+    for (uint32_t ai = 0u; ai < 40u; ai++) {
+        std::vector<float> paths(16u, 1.0f);
+        for (uint32_t i = 1u; i < 16u; i++) paths[i] = paths[i - 1u] * (0.20f + 0.02f * float(ai));
+        for (float c : {0.2f, 0.5f, 0.75f, 0.95f}) {
+            for (uint32_t cap : {16u, 12u, 8u, 7u, 6u, 5u, 4u, 3u}) {
+                cases.push_back({tree_from_paths(paths, c, c, c), cap});
+            }
+        }
+    }
+    for (uint32_t it = 0u; it < 20000u; it++) {
+        const uint32_t n = 1u + uint32_t(r() * 15.99f);
+        std::vector<float> paths(n);
+        paths[0] = 1.0f;
+        float p = 1.0f;
+        for (uint32_t i = 1u; i < n; i++) {
+            p *= 0.45f + 0.55f * r();
+            paths[i] = p;
+        }
+        if (r() < 0.3f) std::sort(paths.begin() + 1, paths.end(), [](float a, float b) { return a > b; });
+        const float c0 = r(), c1 = 0.5f + 0.5f * r(), c2 = 0.5f + 0.5f * r();
+        const uint32_t cap = 1u + uint32_t(r() * 15.99f);
+        cases.push_back({tree_from_paths(paths, c0, c1, c2), cap});
+    }
+    return cases;
+}
+
+// FNV-1a over every chosen width: default and --turbo EDV policies, static buckets and exact (dynamic DSA) rows.
+uint64_t horizon_fingerprint(const std::vector<HorizonCase>& cases, const SpecHorizonPolicy& def,
+                             const SpecHorizonPolicy& edv) {
+    uint64_t h = 0xcbf29ce484222325ull;
+    for (const auto& c : cases) {
+        for (const SpecHorizonPolicy* base : {&def, &edv}) {
+            for (bool static_buckets : {true, false}) {
+                SpecHorizonPolicy p = *base;
+                p.static_buckets = static_buckets;
+                h ^= uint64_t(spec_horizon_rows(c.tree, true, c.cap, p));
+                h *= 0x100000001b3ull;
+            }
+        }
+    }
+    return h;
+}
+
+// Decision table of the v1.4 default build (step 94.6 / row 7.0, --turbo 75.3 / 4.05), recorded before the cost
+// constants became compile-time parameters.
+constexpr uint64_t kHorizonGoldenFingerprint = 0x68f336560c09cf19ull;
+
+void test_horizon_cost_model() {
+    std::printf("[TEST] Horizon: default cost model decision table and ratio invariance\n");
+    using namespace kimi::spec_boost;
+    CHECK(spec_horizon_cost_is_default(), "frozen default test built with a non-default cost model");
+    CHECK(kHorizonGateScale == 1.0f, "default gate scale %.9g", double(kHorizonGateScale));
+    const SpecHorizonCostBits bits = spec_horizon_cost_bits();
+    CHECK(bits.step_ms == 0x42bd3333u && bits.row_ms == 0x40e00000u && bits.turbo_step_ms == 0x4296999au &&
+              bits.turbo_row_ms == 0x4081999au,
+          "default startup cost bits 0x%08x 0x%08x 0x%08x 0x%08x", bits.step_ms, bits.row_ms, bits.turbo_step_ms,
+          bits.turbo_row_ms);
+    const SpecHorizonPolicy def{};
+    const SpecHorizonPolicy rebuilt = spec_horizon_policy_for_cost(94.6f, 7.0f);
+    CHECK(rebuilt.exit_path_p == def.exit_path_p && rebuilt.deep_entry_p == def.deep_entry_p &&
+          rebuilt.deep_floor_p == def.deep_floor_p, "policy_for_cost(default pair) differs from the default");
+
+    const auto cases = horizon_corpus();
+    const uint64_t fp = horizon_fingerprint(cases, def, spec_horizon_turbo_edv_policy());
+    CHECK(fp == kHorizonGoldenFingerprint, "decision table fingerprint 0x%016llx, golden 0x%016llx",
+          (unsigned long long)fp, (unsigned long long)kHorizonGoldenFingerprint);
+    // Scaling both costs by a power of two is exact in float: identical decisions show that only the ratio matters.
+    for (float k : {0.5f, 2.0f}) {
+        const uint64_t fk = horizon_fingerprint(cases, spec_horizon_policy_for_cost(94.6f * k, 7.0f * k),
+                                                spec_horizon_policy_for_cost(75.3f * k, 4.05f * k));
+        CHECK(fk == fp, "costs x%.1f change the decision table", double(k));
+    }
+}
+
+uint32_t float_bits(float v) {
+    uint32_t b = 0u;
+    std::memcpy(&b, &v, sizeof(b));
+    return b;
+}
+
+// The cost model this binary was built with (the flag-stamped build passes EXTRA_CXXFLAGS, so it is the model the
+// engine objects use): the startup bits are exactly the selected constants, the default and --turbo policies run
+// those costs with gates scaled from them, and only the row / step ratio matters.
+void test_horizon_selected_model() {
+    using namespace kimi::spec_boost;
+    std::printf("[TEST] Horizon: selected cost model step %.9g / row %.9g, --turbo step %.9g / row %.9g (%s)\n",
+                double(kHorizonStepMs), double(kHorizonRowMs), double(kHorizonTurboStepMs),
+                double(kHorizonTurboRowMs), spec_horizon_cost_is_default() ? "default" : "variant");
+    const SpecHorizonCostBits bits = spec_horizon_cost_bits();
+    CHECK(bits.step_ms == float_bits(float(KIMI_HORIZON_STEP_MS)) && bits.row_ms == float_bits(float(KIMI_HORIZON_ROW_MS)) &&
+              bits.turbo_step_ms == float_bits(float(KIMI_HORIZON_TURBO_STEP_MS)) &&
+              bits.turbo_row_ms == float_bits(float(KIMI_HORIZON_TURBO_ROW_MS)),
+          "startup cost bits do not match the KIMI_HORIZON_* constants of this build");
+    const bool default_bits = bits.step_ms == float_bits(94.6f) && bits.row_ms == float_bits(7.0f) &&
+                              bits.turbo_step_ms == float_bits(75.3f) && bits.turbo_row_ms == float_bits(4.05f);
+    CHECK(default_bits == spec_horizon_cost_is_default(), "startup bits and the default-model test disagree");
+
+    const SpecHorizonPolicy def{};
+    const SpecHorizonPolicy want = spec_horizon_policy_for_cost(kHorizonStepMs, kHorizonRowMs);
+    CHECK(def.step_ms == kHorizonStepMs && def.row_ms == kHorizonRowMs, "default policy costs %.9g / %.9g",
+          double(def.step_ms), double(def.row_ms));
+    CHECK(def.exit_path_p == want.exit_path_p && def.deep_entry_p == want.deep_entry_p &&
+              def.deep_floor_p == want.deep_floor_p,
+          "default policy gates %.9g/%.9g/%.9g, expected %.9g/%.9g/%.9g", double(def.exit_path_p),
+          double(def.deep_entry_p), double(def.deep_floor_p), double(want.exit_path_p), double(want.deep_entry_p),
+          double(want.deep_floor_p));
+    const SpecHorizonPolicy edv = spec_horizon_turbo_edv_policy();
+    CHECK(edv.step_ms == kHorizonTurboStepMs && edv.row_ms == kHorizonTurboRowMs, "--turbo policy costs %.9g / %.9g",
+          double(edv.step_ms), double(edv.row_ms));
+
+    const auto cases = horizon_corpus();
+    const uint64_t fp = horizon_fingerprint(cases, def, edv);
+    for (float k : {0.5f, 2.0f}) {
+        const uint64_t fk = horizon_fingerprint(cases, spec_horizon_policy_for_cost(kHorizonStepMs * k, kHorizonRowMs * k),
+                                                spec_horizon_policy_for_cost(kHorizonTurboStepMs * k,
+                                                                             kHorizonTurboRowMs * k));
+        CHECK(fk == fp, "selected costs x%.1f change the decision table", double(k));
+    }
+    if (spec_horizon_cost_is_default()) {
+        CHECK(fp == kHorizonGoldenFingerprint, "default decision table fingerprint 0x%016llx, golden 0x%016llx",
+              (unsigned long long)fp, (unsigned long long)kHorizonGoldenFingerprint);
+    } else {
+        std::printf("   decision table fingerprint 0x%016llx (default model 0x%016llx)\n", (unsigned long long)fp,
+                    (unsigned long long)kHorizonGoldenFingerprint);
+    }
+}
+
+// "a>b" when the candidate picks b rows where the baseline picks a, "a" when both agree.
+std::string horizon_cell(uint32_t a, uint32_t b) {
+    char buf[16];
+    if (a == b) std::snprintf(buf, sizeof(buf), "%u", a);
+    else std::snprintf(buf, sizeof(buf), "%u>%u", a, b);
+    return buf;
+}
+
+void print_horizon_table(const char* name, const SpecHorizonPolicy& base, const SpecHorizonPolicy& cand,
+                         const std::vector<HorizonCase>& cases) {
+    std::printf("\n== %s: baseline step %.2f / row %.2f (row/step %.4f) -> candidate step %.2f / row %.2f "
+                "(row/step %.4f)\n", name, double(base.step_ms), double(base.row_ms),
+                double(base.row_ms / base.step_ms), double(cand.step_ms), double(cand.row_ms),
+                double(cand.row_ms / cand.step_ms));
+    std::printf("   gates exit/entry/floor %.3f/%.3f/%.3f -> %.3f/%.3f/%.3f\n", double(base.exit_path_p),
+                double(base.deep_entry_p), double(base.deep_floor_p), double(cand.exit_path_p),
+                double(cand.deep_entry_p), double(cand.deep_floor_p));
+    std::printf("   chain path_prob[i] = a^i, 16 rows, row cap 16; columns static (<=2K) | exact rows (>2K)\n");
+    std::printf("   %5s | %-22s | %-22s | %-22s\n", "a", "conf 0.30 (low)", "conf 0.75 (path gate)",
+                "conf 0.95 (conf gate)");
+    for (float a : {0.40f, 0.50f, 0.60f, 0.65f, 0.70f, 0.75f, 0.80f, 0.85f, 0.90f, 0.95f}) {
+        std::vector<float> paths(16u, 1.0f);
+        for (uint32_t i = 1u; i < 16u; i++) paths[i] = paths[i - 1u] * a;
+        std::printf("   %5.2f", double(a));
+        for (float c : {0.30f, 0.75f, 0.95f}) {
+            const auto t = tree_from_paths(paths, c, c, c);
+            std::string cell;
+            for (bool static_buckets : {true, false}) {
+                SpecHorizonPolicy b = base, k = cand;
+                b.static_buckets = k.static_buckets = static_buckets;
+                cell += horizon_cell(spec_horizon_rows(t, true, 16u, b), spec_horizon_rows(t, true, 16u, k));
+                if (static_buckets) cell += " | ";
+            }
+            std::printf(" | %-22s", cell.c_str());
+        }
+        std::printf("\n");
+    }
+    SpecHorizonPolicy fixed_gates = cand;  // candidate costs with the baseline gates
+    fixed_gates.exit_path_p = base.exit_path_p;
+    fixed_gates.deep_entry_p = base.deep_entry_p;
+    fixed_gates.deep_floor_p = base.deep_floor_p;
+    for (bool static_buckets : {true, false}) {
+        for (const SpecHorizonPolicy* k : {&cand, static_cast<const SpecHorizonPolicy*>(&fixed_gates)}) {
+            uint64_t sb = 0u, sk = 0u, more = 0u, fewer = 0u, n = 0u;
+            uint64_t moves[17][17] = {};
+            for (const auto& c : cases) {
+                SpecHorizonPolicy b = base, kk = *k;
+                b.static_buckets = kk.static_buckets = static_buckets;
+                const uint32_t mb = spec_horizon_rows(c.tree, true, c.cap, b);
+                const uint32_t mk = spec_horizon_rows(c.tree, true, c.cap, kk);
+                sb += mb; sk += mk; n++;
+                more += (mk > mb) ? 1u : 0u;
+                fewer += (mk < mb) ? 1u : 0u;
+                moves[std::min(mb, 16u)][std::min(mk, 16u)]++;
+            }
+            std::printf("   corpus %zu cases, %-11s %-20s: mean M %.3f -> %.3f, more %.1f%%, fewer %.1f%%:",
+                        cases.size(), static_buckets ? "static" : "exact rows",
+                        k == &cand ? "(build: gates scaled)" : "(gates fixed)", double(sb) / double(n),
+                        double(sk) / double(n), 100.0 * double(more) / double(n), 100.0 * double(fewer) / double(n));
+            for (uint32_t i = 0u; i <= 16u; i++) {
+                for (uint32_t j = 0u; j <= 16u; j++) {
+                    if (i != j && moves[i][j]) std::printf(" %u>%u %.2f%%", i, j, 100.0 * double(moves[i][j]) / double(n));
+                }
+            }
+            std::printf("\n");
+        }
+    }
+}
+
+int run_table(int argc, char** argv) {
+    if (argc != 4 && argc != 6) {
+        std::printf("usage: %s --table STEP_MS ROW_MS [TURBO_STEP_MS TURBO_ROW_MS]\n", argv[0]);
+        return 2;
+    }
+    const auto cases = horizon_corpus();
+    const float step = std::strtof(argv[2], nullptr), row = std::strtof(argv[3], nullptr);
+    if (!kimi::spec_boost::spec_horizon_cost_sane(step, row)) {
+        std::printf("cost pair %.3f / %.3f out of range\n", double(step), double(row));
+        return 2;
+    }
+    print_horizon_table("default", SpecHorizonPolicy{}, spec_horizon_policy_for_cost(step, row), cases);
+    if (argc == 6) {
+        const float ts = std::strtof(argv[4], nullptr), tr = std::strtof(argv[5], nullptr);
+        if (!kimi::spec_boost::spec_horizon_cost_sane(ts, tr)) {
+            std::printf("turbo cost pair %.3f / %.3f out of range\n", double(ts), double(tr));
+            return 2;
+        }
+        print_horizon_table("--turbo EDV", spec_horizon_turbo_edv_policy(), spec_horizon_policy_for_cost(ts, tr),
+                            cases);
+    }
+    return 0;
+}
+
 }  // namespace
 
-int main() {
+int main(int argc, char** argv) {
+    if (argc > 1 && std::strcmp(argv[1], "--table") == 0) return run_table(argc, argv);
     test_sam_parent_boost_rescores_descendants();
     test_sam_bypass_mask();
     test_sam_path_attribution();
-    test_horizon_early_exit();
-    test_horizon_deep_extend();
-    test_horizon_caps();
-    test_horizon_legacy_equivalence();
-    test_horizon_turbo_edv();
+    test_horizon_selected_model();
+    // The remaining horizon tests encode the default model's widths. The frozen build always runs them (and fails on a
+    // non-default model); the flag-stamped build runs them only when the selected model is the default.
+    const bool default_model_tests =
+        !KIMI_HORIZON_TEST_SELECTED_MODEL || kimi::spec_boost::spec_horizon_cost_is_default();
+    if (!default_model_tests) std::printf("[SKIP] default-model horizon width tests (variant cost model)\n");
+    if (default_model_tests) {
+        test_horizon_early_exit();
+        test_horizon_deep_extend();
+        test_horizon_caps();
+        test_horizon_legacy_equivalence();
+        test_horizon_turbo_edv();
+        test_horizon_cost_model();
+    }
     if (g_fail) {
         std::printf("test_spec_horizon_host: %d check(s) FAILED\n", g_fail);
         return 1;

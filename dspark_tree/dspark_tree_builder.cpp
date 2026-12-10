@@ -3,6 +3,7 @@
 #include "kimi_dspark_tree.h"
 #include "dspark_kernels.cuh"
 #include "dspark_margin_math.cuh"
+#include "dspark_passes.h"
 #include "../include/kimi_loader.h"
 
 #include <algorithm>
@@ -118,6 +119,14 @@ static constexpr uint32_t MAX_TAP_CHUNK           = 64u;
 static constexpr uint32_t MAX_BLK_ROWS            = DSPARK_MAX_TREE_NODES;  // 16 (supports 2*7 = 14)
 static constexpr uint32_t MAX_BATCH_DSPARK_ROWS   = MAX_BLK_ROWS;           // 16
 static constexpr uint32_t MAX_MK_QUERIES          = 32u;
+
+// dspark_passes.h: with two passes, pass 1 replays the single-pass graph and its tree stands unless pass 2 runs.
+static constexpr bool kPass1Graph = KIMI_SPEC_PASSES == 2;
+
+static inline bool pass2_root_in_band(float root_top1) {
+    return !KIMI_SPEC_PASS2_BANDED ||
+           (root_top1 >= KIMI_SPEC_PASS2_BAND_LO * 1e-3f && root_top1 <= KIMI_SPEC_PASS2_BAND_HI * 1e-3f);
+}
 
 }  // namespace
 
@@ -281,16 +290,18 @@ static KimiFastStatus check_draft(const DSparkTreeCtx* ctx, KimiFastStatus statu
     return ctx->w.check_draft_status ? ctx->w.check_draft_status(ctx->w.agree_batch_launch_user, status) : status;
 }
 
-static void fill_margin_irls_params(const DSparkTreeCtx* ctx, kimi::dspark::GpuTreeBuildParams& gp) {
+static void fill_margin_irls_params(const DSparkTreeCtx* ctx, const DSparkAcceptanceEstimator* est,
+                                    kimi::dspark::GpuTreeBuildParams& gp) {
     gp.root_top1_tok = 0xFFFFFFFFu;
     gp.root_margin   = 0.0f;
     gp.root_feature  = 0.0f;
     gp.root_cal_prob = -1.0f;
     if (ctx && ctx->margin_irls_enabled && gp.use_conf && !(gp.gumbel_temp > 0.0f)) {
+        const DSparkAcceptanceEstimator& e = est ? *est : ctx->acceptance_est;
         gp.use_margin_irls = 1u;
-        gp.irls_slope      = ctx->acceptance_est.slope;
+        gp.irls_slope      = e.slope;
         for (uint32_t k = 0u; k < DSPARK_IRLS_NUM_BINS; k++) {
-            gp.irls_intercepts[k] = ctx->acceptance_est.intercepts[k];
+            gp.irls_intercepts[k] = e.intercepts[k];
         }
     } else {
         gp.use_margin_irls = 0u;
@@ -545,20 +556,23 @@ static KimiFastStatus eval_markov_queries(
     if (nq == 0u) return KIMI_FAST_OK;
     if (nq > MAX_MK_QUERIES) return KIMI_FAST_ERR_INVALID_ARG;
     std::memcpy(ctx->h_mk_q, queries, nq * sizeof(MarkovQuery));
-    cudaMemcpyAsync(ctx->d_mk_q, ctx->h_mk_q, nq * sizeof(MarkovQuery),
-                    cudaMemcpyHostToDevice, stream);
-    launch_dspark_markov_shortlist_batch(
-        ctx->d_mk_q, nq,
-        ctx->d_short_ids, ctx->d_short_vals,
-        ctx->w.markov_w1, ctx->w.markov_w2,
-        ctx->w.conf_w, ctx->w.conf_w ? ctx->d_base_conf : nullptr,
-        ctx->d_mk_ids, ctx->d_mk_logits, ctx->d_mk_probs, ctx->d_mk_conf, stream);
-    cudaMemcpyAsync(ctx->h_mk_ids,    ctx->d_mk_ids,    nq * DSPARK_TOPK_PER_PARENT * sizeof(uint32_t), cudaMemcpyDeviceToHost, stream);
-    cudaMemcpyAsync(ctx->h_mk_logits, ctx->d_mk_logits, nq * DSPARK_TOPK_PER_PARENT * sizeof(float),    cudaMemcpyDeviceToHost, stream);
-    cudaMemcpyAsync(ctx->h_mk_probs,  ctx->d_mk_probs,  nq * DSPARK_TOPK_PER_PARENT * sizeof(float),    cudaMemcpyDeviceToHost, stream);
-    cudaMemcpyAsync(ctx->h_mk_conf,   ctx->d_mk_conf,   nq * sizeof(float),                            cudaMemcpyDeviceToHost, stream);
-    cudaError_t err = cudaStreamSynchronize(stream);
-    return (err == cudaSuccess) ? KIMI_FAST_OK : KIMI_FAST_ERR_CUDA;
+    // Every submission is checked: a failed copy with a successful sync would leave stale host scores behind.
+    cudaError_t err = cudaMemcpyAsync(ctx->d_mk_q, ctx->h_mk_q, nq * sizeof(MarkovQuery),
+                                      cudaMemcpyHostToDevice, stream);
+    if (err == cudaSuccess) {
+        launch_dspark_markov_shortlist_batch(
+            ctx->d_mk_q, nq,
+            ctx->d_short_ids, ctx->d_short_vals,
+            ctx->w.markov_w1, ctx->w.markov_w2,
+            ctx->w.conf_w, ctx->w.conf_w ? ctx->d_base_conf : nullptr,
+            ctx->d_mk_ids, ctx->d_mk_logits, ctx->d_mk_probs, ctx->d_mk_conf, stream);
+    }
+    if (err == cudaSuccess) err = cudaMemcpyAsync(ctx->h_mk_ids,    ctx->d_mk_ids,    nq * DSPARK_TOPK_PER_PARENT * sizeof(uint32_t), cudaMemcpyDeviceToHost, stream);
+    if (err == cudaSuccess) err = cudaMemcpyAsync(ctx->h_mk_logits, ctx->d_mk_logits, nq * DSPARK_TOPK_PER_PARENT * sizeof(float),    cudaMemcpyDeviceToHost, stream);
+    if (err == cudaSuccess) err = cudaMemcpyAsync(ctx->h_mk_probs,  ctx->d_mk_probs,  nq * DSPARK_TOPK_PER_PARENT * sizeof(float),    cudaMemcpyDeviceToHost, stream);
+    if (err == cudaSuccess) err = cudaMemcpyAsync(ctx->h_mk_conf,   ctx->d_mk_conf,   nq * sizeof(float),                            cudaMemcpyDeviceToHost, stream);
+    const cudaError_t sync = cudaStreamSynchronize(stream);
+    return (err == cudaSuccess && sync == cudaSuccess) ? KIMI_FAST_OK : KIMI_FAST_ERR_CUDA;
 }
 
 static inline bool is_sharded_fc_active(const DSparkTreeCtx* ctx, uint32_t rows) {
@@ -692,11 +706,11 @@ static KimiFastStatus draft_step_impl(
         gp.gumbel_seed_lo = static_cast<uint32_t>(cfg.seed);
         gp.gumbel_seed_hi = static_cast<uint32_t>(cfg.seed >> 32u);
     }
-    fill_margin_irls_params(ctx, gp);
+    fill_margin_irls_params(ctx, cfg.acceptance_est, gp);
 
     const bool want_beam2 = cfg.beam_passes >= 2u && B >= 6u && D >= 2u && W >= 2u && active_M >= 2u;
 
-    const bool single_pass = !want_beam2 && num_new_taps <= max_chunk;
+    const bool single_pass = (kPass1Graph || !want_beam2) && num_new_taps <= max_chunk;
     DSparkDraftTree tree{};
     if (do_time) cudaEventRecord(ctx->ev[0], stream);
 
@@ -844,7 +858,7 @@ static KimiFastStatus draft_step_impl(
             gp.seed_cal[k] = cal0[k];
         }
 
-        uint32_t want_f = std::min(std::max(cfg.beam_forks, 2u), DSPARK_MAX_BEAM_FORKS);
+        uint32_t want_f = pass2_root_in_band(cal0[0]) ? std::min(std::max(cfg.beam_forks, 2u), DSPARK_MAX_BEAM_FORKS) : 0u;
         for (uint32_t k = 0u; k < want_f && k < DSPARK_TOPK_PER_PARENT; k++) {
             if (ctx->h_mk_ids[k] < ctx->w.full_vocab && cal0[k] >= 0.05f) {
                 gp.beam_forks[gp.num_forks++] = ctx->h_mk_ids[k];
@@ -873,7 +887,7 @@ static KimiFastStatus draft_step_impl(
         }
     }
 
-    if (!single_pass) {
+    if (!single_pass || (kPass1Graph && gp.ran_beam2)) {
         // T > 0: couple draft ranking with the target's own Philox Gumbel draw (draft-only, lossless).
         launch_dspark_coupled_gumbel_shortlist(
             gp, gp.ran_beam2 ? (gp.num_forks * active_M) : active_M,
@@ -966,6 +980,13 @@ DSparkDraftConfig dspark_tree_default_config(void) {
     c.step_pos       = 0ull;
     c.adaptive       = 1u;
     return c;
+}
+
+void dspark_tree_build_config(uint32_t* out_passes, uint32_t* out_band_lo, uint32_t* out_band_hi) {
+    // The same macros kPass1Graph and pass2_root_in_band use in this translation unit.
+    if (out_passes) *out_passes = uint32_t(KIMI_SPEC_PASSES);
+    if (out_band_lo) *out_band_lo = uint32_t(KIMI_SPEC_PASS2_BAND_LO);
+    if (out_band_hi) *out_band_hi = uint32_t(KIMI_SPEC_PASS2_BAND_HI);
 }
 
 // Requantizes the five layers' MXFP8 GEMM weights to draft-only W6 tiles in one context-owned arena and copies the
@@ -1378,6 +1399,28 @@ uint32_t dspark_tree_step_irls(DSparkTreeCtx* ctx)
     return dspark_acceptance_estimator_step_end(&ctx->acceptance_est);
 }
 
+uint32_t dspark_tree_observe_step(
+    DSparkTreeCtx* ctx,
+    DSparkAcceptanceEstimator* est,
+    const DSparkDraftTree* tree,
+    const uint32_t* acc_draft,
+    const uint32_t* acc_path,
+    uint32_t n_draft,
+    uint32_t bonus_token,
+    uint32_t sam_node_mask)
+{
+    if (!ctx || !ctx->margin_irls_enabled) return 0u;
+    return dspark_acceptance_estimator_observe_step(
+        est ? est : &ctx->acceptance_est, tree, acc_draft, acc_path, n_draft, bonus_token, sam_node_mask);
+}
+
+void dspark_tree_reset_acceptance_estimator(DSparkTreeCtx* ctx)
+{
+    if (!ctx) return;
+    dspark_acceptance_estimator_init(&ctx->acceptance_est, ctx->acceptance_est.warm_started,
+                                     ctx->acceptance_est.with_margin);
+}
+
 KimiFastStatus dspark_tree_init_multi_slots(
     DSparkTreeCtx* ctx, uint32_t num_slots, uint32_t slot_kv_window)
 {
@@ -1688,7 +1731,7 @@ static KimiFastStatus prepare_batch_drafts(
             gp.gumbel_seed_lo = static_cast<uint32_t>(r.seed);
             gp.gumbel_seed_hi = static_cast<uint32_t>(r.seed >> 32u);
         }
-        fill_margin_irls_params(ctx, gp);
+        fill_margin_irls_params(ctx, r.acceptance_est, gp);
     }
 
     hm.total_tap_rows = total_tap_rows;

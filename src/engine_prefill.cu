@@ -1100,7 +1100,9 @@ struct ShardedPrefillStep {
     uint32_t* out_next_token;
     uint32_t top_logprobs;
     bool capture_dspark, sh_use_v7;
+    const PrefillKdaCkpts* kda_ckpts;  // nullable: interior KDA checkpoints of this pass (v7 path only)
     const uint32_t* seq_pages{};
+    bool agreed{};  // every rank passed prepare()'s status agreement
     cudaStream_t st = engine.stream_main;
     PrefillWorkspace& pf = engine.pf_ws;
     BatchExecArena& ba = engine.batch_arena;
@@ -1421,27 +1423,74 @@ struct ShardedPrefillStep {
             if (prep_rc == KIMI_BATCH_ERR_CUDA) return KIMI_FAST_ERR_CUDA;
             return KIMI_FAST_ERR_RDMA;
         }
+        agreed = true;
         if (pf_need_keys_cap > 0u) {
             note_synced_dsa_scr(&ba, pf_need_keys_cap, pf_wave_req_used);
         }
         seq_pages = ba.tmp_pages_buf.data();
 
-        // Flush any pending DSpark tap & mirror prompt history into SAM / session_tokens ONLY for C=1!
+        // Flush any pending DSpark tap & mirror prompt history into the SAM session history ONLY for C=1!
         if (capture_dspark) {
             if (engine.has_dspark_ctx() && engine.pending_dspark_taps > 0u) {
                 uint32_t flush_pos = (start_pos >= engine.pending_dspark_taps) ? (start_pos - engine.pending_dspark_taps) : 0u;
                 KimiFastStatus frc = engine.flush_pending_dspark_taps(flush_pos, st);
                 if (frc != KIMI_FAST_OK) return frc;
             }
-            engine.session_tokens.insert(engine.session_tokens.end(), tokens, tokens + M);
-            if (engine.sam_ctx) {
-                sam_grace_ingest_session(engine.sam_ctx, tokens, M);
-            }
+            if (!engine.c1_has_seq_sam()) engine.session.append(engine.sam_ctx, tokens, M);
         }
         return KIMI_FAST_OK;
     }
 
 #ifdef KIMI_HAS_PREFILL_V7
+    // Each interior checkpoint's destination: its scheduler KDA slot (all KDA layers, the slab's slot layout).
+    void set_kda_ckpt_args(kimi_prefill_v7::PrefillV7RunArgs& pargs) const {
+        static_assert(PrefillKdaCkpts::kMax == kimi_prefill_v7::PrefillV7RunArgs::kKdaCkptMax &&
+                          kimi_prefill_v7::PrefillV7RunArgs::kKdaCkptStateFloats == SCHED_KDA_STATE_FLOATS &&
+                          kimi_prefill_v7::PrefillV7RunArgs::kKdaCkptConvElems == SCHED_KDA_CONV_ELEMS,
+                      "interior KDA checkpoints use the scheduler's KDA slot layout");
+        if (!kda_ckpts || kda_ckpts->n == 0u) return;
+        float* st_slab = sched_v7_get_kda_state_slab(engine.sched);
+        __nv_bfloat16* cv_slab = sched_v7_get_kda_conv_slab(engine.sched);
+        const uint64_t nk = engine.kda_states.size();
+        pargs.kda_ckpt_count = kda_ckpts->n;
+        // The pass is kept only if no row-coupled fallback ran in it: trace the MoE fallback flags and the MLA paths.
+        engine.pf_row_coupled = 0u;
+        pargs.out_row_coupled = &engine.pf_row_coupled;
+        if (engine.pf_v7_ws.moe_sign_trace &&
+            cudaMemsetAsync(engine.pf_v7_ws.moe_sign_trace, 0, size_t(KIMI_NUM_LAYERS) * 4u * sizeof(uint32_t),
+                            st) == cudaSuccess) {
+            pargs.moe_sign_trace = engine.pf_v7_ws.moe_sign_trace;
+        } else {
+            engine.pf_row_coupled = 1u;  // untraced: counts as coupled, so the pass is redone
+        }
+        for (uint32_t i = 0u; i < kda_ckpts->n; i++) {
+            pargs.kda_ckpt_rows[i]  = kda_ckpts->rows[i];
+            pargs.kda_ckpt_state[i] = st_slab ? st_slab + uint64_t(kda_ckpts->slots[i]) * nk * SCHED_KDA_STATE_FLOATS
+                                              : nullptr;
+            pargs.kda_ckpt_conv[i]  = cv_slab ? cv_slab + uint64_t(kda_ckpts->slots[i]) * nk * SCHED_KDA_CONV_ELEMS
+                                              : nullptr;
+        }
+    }
+
+    // A final pass with logprobs ends with rank 0's logprob finalizer and its status exchange. Every rank that passed
+    // prepare()'s agreement takes part, whatever its own outcome since (a failed rank brings its failure into the same
+    // exchange), so all ranks run the same control rounds and a local failure becomes an agreed stop.
+    KimiFastStatus finish_logprob_head(KimiFastStatus rc) {
+        const bool lp_head = agreed && is_last_chunk && need_head && engine.w_lm_head && engine.final_norm &&
+                             top_logprobs > 0u;
+        if (!lp_head) return rc;
+        if (rc != KIMI_FAST_OK) {
+            if (engine.has_ctrl) (void)engine.sync_ctrl_status(int32_t(rc));
+            return rc;
+        }
+        uint32_t tok_pred = engine.h_pinned_tokens[0];
+        const KimiFastStatus flp =
+            engine.finalize_logprobs_synced(1u, &top_logprobs, &tok_pred, &engine.last_step_logprobs);
+        if (flp != KIMI_FAST_OK) return flp;
+        if (out_next_token) *out_next_token = tok_pred;
+        return KIMI_FAST_OK;
+    }
+
     KimiFastStatus run_v7() {
         ShardedMlaV7Ctx mla_ctx{};
         mla_ctx.eng                = &engine;
@@ -1508,6 +1557,7 @@ struct ShardedPrefillStep {
         pargs.opt_kda_inter48       = engine.opt_kda_inter48 ? 1 : 0;
         pargs.opt_moe_prewht_fc1    = engine.opt_moe_prewht_fc1 ? 1 : 0;
         pargs.opt_moe_postwht_4pass = engine.opt_moe_postwht_4pass ? 1 : 0;
+        set_kda_ckpt_args(pargs);
 
         const bool do_head = (is_last_chunk && need_head && engine.w_lm_head && engine.final_norm);
         KimiFastStatus rc = kimi_prefill_v7::exec_prefill_chunk_v7(
@@ -1585,12 +1635,8 @@ struct ShardedPrefillStep {
             }
             if (cudaStreamSynchronize(st) != cudaSuccess) return KIMI_FAST_ERR_CUDA;
             if (engine.comm && kimi_comm_v5_get_error(engine.comm) != COMM_V5_OK) return KIMI_FAST_ERR_RDMA;
-            if (extract_lp) {
-                uint32_t tok_pred = engine.h_pinned_tokens[0];
-                KimiFastStatus flp = engine.finalize_logprobs_synced(1u, &top_logprobs, &tok_pred, &engine.last_step_logprobs);
-                if (flp != KIMI_FAST_OK) return flp;
-            }
-            if (out_next_token) *out_next_token = engine.h_pinned_tokens[0];
+            // With logprobs, finish_logprob_head() runs the finalizer and writes the token on every rank.
+            if (!extract_lp && out_next_token) *out_next_token = engine.h_pinned_tokens[0];
         } else if (do_dspark_taps) {
             if (cudaStreamSynchronize(st) != cudaSuccess) return KIMI_FAST_ERR_CUDA;
             if (engine.comm && kimi_comm_v5_get_error(engine.comm) != COMM_V5_OK) return KIMI_FAST_ERR_RDMA;
@@ -2016,23 +2062,29 @@ KimiFastStatus KimiEngine::exec_prefill_sharded_v8(uint32_t sid, const uint32_t*
                                                    uint32_t start_pos, bool is_last_chunk,
                                                    bool need_head, uint32_t* out_next_token,
                                                    uint32_t top_logprobs,
-                                                   bool capture_dspark) {
+                                                   bool capture_dspark,
+                                                   const PrefillKdaCkpts* kda_ckpts) {
+    touch_c1_work();
 #ifdef KIMI_HAS_PREFILL_V7
     const bool sh_use_v7 = use_prefill_v7;
 #else
     const bool sh_use_v7 = false;
 #endif
     const uint32_t max_sh_m = sh_use_v7 ? pf_v7_chunk_m : 256u;
-    if (!sched || !rdma_enabled || ctx_pools.empty() || M == 0u || M > max_sh_m) {
+    if (!sched || !rdma_enabled || ctx_pools.empty() || M == 0u || M > max_sh_m ||
+        (kda_ckpts && kda_ckpts->n > 0u && (!sh_use_v7 || kda_ckpts->n > PrefillKdaCkpts::kMax))) {
         return KIMI_FAST_ERR_INVALID_ARG;
     }
     ShardedPrefillStep step{*this, sid, tokens, M, start_pos, is_last_chunk, need_head,
-                            out_next_token, top_logprobs, capture_dspark, sh_use_v7};
+                            out_next_token, top_logprobs, capture_dspark, sh_use_v7, kda_ckpts};
     auto rc = step.prepare();
-    if (rc != KIMI_FAST_OK) return rc;
 #ifdef KIMI_HAS_PREFILL_V7
-    if (sh_use_v7) return step.run_v7();
+    if (sh_use_v7) {
+        if (rc == KIMI_FAST_OK) rc = step.run_v7();
+        return step.finish_logprob_head(rc);
+    }
 #endif
+    if (rc != KIMI_FAST_OK) return rc;
     return step.run_legacy();
 }
 

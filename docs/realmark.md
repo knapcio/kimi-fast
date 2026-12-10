@@ -1,5 +1,8 @@
 # RealMark (`v1.4.0`)
 
+**These cards are the `v1.4.0` measurement. RealMark was not re-run for `v1.5.0`**, so no `v1.5.0` RealMark score
+exists yet; the `v1.5.0` end-to-end numbers are in [benchmarks.md](benchmarks.md).
+
 Long-context agentic quality and multi-lane throughput measured with
 [`kindlingai/realmark`](https://github.com/kindlingai/realmark) (`ripal-v19`, commit `957f600`) on the unified
 6× NVIDIA DGX Spark cluster (`kimi-fast v1.4.0`, commit `a1d725d` / `libkimi_fast.so` `966d70c`,

@@ -1696,6 +1696,46 @@ bool launch_kda_wy_recurrence_only_v7(
     return true;
 }
 
+// Interior checkpoints are ascending and strictly inside the call, each with both destinations.
+static bool kda_wy_ckpts_valid(const KdaWyCheckpoints* ck, uint32_t M) {
+    if (!ck) return true;
+    if (ck->n > KDA_WY_MAX_CKPTS) return false;
+    for (uint32_t i = 0u; i < ck->n; i++) {
+        if (ck->rows[i] == 0u || ck->rows[i] >= M || (i > 0u && ck->rows[i] <= ck->rows[i - 1u]) ||
+            !ck->state[i] || !ck->conv[i]) {
+            return false;
+        }
+    }
+    return true;
+}
+
+// Checkpoint `i` after the slab that ends at row ck.rows[i]: the state the next slab starts from, and the conv history
+// a call over the first ck.rows[i] rows would leave. Rows below 3 take the incoming history, copied first.
+static bool kda_wy_emit_ckpt(const KdaWyCheckpoints& ck, uint32_t i, const float* kda_state,
+                             const __nv_bfloat16* q_raw, const __nv_bfloat16* k_raw, const __nv_bfloat16* v_raw,
+                             const __nv_bfloat16* hist_q, const __nv_bfloat16* hist_k, const __nv_bfloat16* hist_v,
+                             cudaStream_t stream) {
+    constexpr size_t kStateBytes = size_t(KIMI_HEADS_TP6) * KIMI_HEAD_DIM * KIMI_HEAD_DIM * sizeof(float);
+    constexpr size_t kHistElems  = 3u * size_t(KIMI_KDA_OUT_TP6);
+    __nv_bfloat16* dq = ck.conv[i];
+    __nv_bfloat16* dk = dq + kHistElems;
+    __nv_bfloat16* dv = dk + kHistElems;
+    if (cudaMemcpyAsync(ck.state[i], kda_state, kStateBytes, cudaMemcpyDeviceToDevice, stream) != cudaSuccess) {
+        return false;
+    }
+    if (ck.rows[i] < 3u) {
+        const size_t hb = kHistElems * sizeof(__nv_bfloat16);
+        if (cudaMemcpyAsync(dq, hist_q, hb, cudaMemcpyDeviceToDevice, stream) != cudaSuccess ||
+            cudaMemcpyAsync(dk, hist_k, hb, cudaMemcpyDeviceToDevice, stream) != cudaSuccess ||
+            cudaMemcpyAsync(dv, hist_v, hb, cudaMemcpyDeviceToDevice, stream) != cudaSuccess) {
+            return false;
+        }
+    }
+    kda_wy_update_conv_hist_kernel<<<KIMI_KDA_OUT_TP6 / 256u, 256, 0, stream>>>(
+        q_raw, k_raw, v_raw, dq, dk, dv, ck.rows[i]);
+    return cudaGetLastError() == cudaSuccess;
+}
+
 bool launch_kda_wy_prefill_v7(
     const __nv_bfloat16* q_raw, const __nv_bfloat16* k_raw,
     const __nv_bfloat16* v_raw, const __nv_bfloat16* g_raw,
@@ -1706,15 +1746,20 @@ bool launch_kda_wy_prefill_v7(
     float* kda_state,
     __nv_bfloat16* out_bf16, uint8_t* out_fp8, uint8_t* out_fp8_scales,
     uint32_t M, KdaWyScratch& sc, cudaStream_t stream,
-    int inter48_override)
+    int inter48_override, const KdaWyCheckpoints* ckpts)
 {
-    if (M == 0u || !sc.q_prep || !sc.w_buf) return false;
+    if (M == 0u || !sc.q_prep || !sc.w_buf || !kda_wy_ckpts_valid(ckpts, M)) return false;
     const bool want_inter48 = inter48_override != 0;
     const bool use_inter48  = want_inter48 && (KIMI_HEADS_TP6 == 16u) && (KIMI_HEAD_DIM == 128u);
     if (!ensure_kda_wy_smem_attrs(use_inter48)) return false;
 
-    for (uint32_t off = 0u; off < M; off += KDA_WY_MAX_SUB) {
-        uint32_t M_sub = (off + KDA_WY_MAX_SUB <= M) ? KDA_WY_MAX_SUB : (M - off);
+    const uint32_t n_ckpt = ckpts ? ckpts->n : 0u;
+    uint32_t next_ckpt = 0u;
+    for (uint32_t off = 0u, M_sub = 0u; off < M; off += M_sub) {
+        // A slab ends at KDA_WY_MAX_SUB rows, at the call end, or at the next interior checkpoint.
+        uint32_t end = (off + KDA_WY_MAX_SUB <= M) ? off + KDA_WY_MAX_SUB : M;
+        if (next_ckpt < n_ckpt && ckpts->rows[next_ckpt] < end) end = ckpts->rows[next_ckpt];
+        M_sub = end - off;
         uint32_t n_chk = (M_sub + KDA_WY_CHUNK - 1u) / KDA_WY_CHUNK;
         uint64_t row_off = uint64_t(off) * KIMI_KDA_OUT_TP6;
 
@@ -1751,6 +1796,14 @@ bool launch_kda_wy_prefill_v7(
             out_fp8_scales ? (out_fp8_scales + uint64_t(off) * (KIMI_KDA_OUT_TP6 / 32u)) : nullptr,
             M_sub, n_chk);
         if (cudaGetLastError() != cudaSuccess) return false;
+
+        if (next_ckpt < n_ckpt && end == ckpts->rows[next_ckpt]) {
+            if (!kda_wy_emit_ckpt(*ckpts, next_ckpt, kda_state, q_raw, k_raw, v_raw,
+                                  conv_hist_q, conv_hist_k, conv_hist_v, stream)) {
+                return false;
+            }
+            next_ckpt++;
+        }
     }
 
     kda_wy_update_conv_hist_kernel<<<KIMI_KDA_OUT_TP6 / 256u, 256, 0, stream>>>(

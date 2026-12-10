@@ -18,15 +18,29 @@ else
 HOST_CXXFLAGS := -O2 -std=c++17 -I. -I../include -I../dspark_tree -I$(CUDA_HOME)/include -Wall -Wextra
 endif
 
+# The top-level build passes its EXTRA_CXXFLAGS (e.g. -DKIMI_HORIZON_STEP_MS=84.6). test_spec_horizon_host stays the
+# frozen default-model regression (no EXTRA_CXXFLAGS); test_spec_horizon_selected_host is built with them. Its one flag
+# stamp lives here and is rewritten whenever the flags differ from its last build, standalone or from the top level,
+# so the binary always matches the flags of the latest invocation.
+EXTRA_CXXFLAGS ?=
+FLAGS_STAMP    := extra_cxxflags.stamp
+
 HDRS := kimi_spec_boost_v7.h ../include/kimi_fast.h ../dspark_tree/kimi_dspark_tree.h
 OBJS := sam_grace.o skeleton_sam.o draft_rls.o spec_coupled.o dspark_online_ttt.o
 WAVE_L2_HOST_SRCS := test_wave_l2_host.cpp sam_grace.cpp skeleton_sam.cpp draft_rls.cpp spec_coupled.cpp \
                      ../dspark_tree/dspark_verify_host.cpp
 HORIZON_HOST_SRCS := test_spec_horizon_host.cpp sam_grace.cpp skeleton_sam.cpp
+HISTORY_HOST_SRCS := test_sam_history_host.cpp sam_grace.cpp skeleton_sam.cpp
+BATCH_SAM_HOST_SRCS := test_batch_sam_host.cpp sam_grace.cpp skeleton_sam.cpp
 
-.PHONY: all clean test test_host
+.PHONY: all clean test test_host FORCE
 
-all: libkimi_spec_boost_v7.a test_spec_boost_v7 test_wave_l2_host test_spec_horizon_host
+all: libkimi_spec_boost_v7.a test_spec_boost_v7 test_wave_l2_host test_spec_horizon_host \
+     test_spec_horizon_selected_host test_c1_prime_host test_sam_history_host test_batch_sam_host
+
+FORCE:
+$(FLAGS_STAMP): FORCE
+	@printf '%s\n' '$(EXTRA_CXXFLAGS)' | cmp -s - $@ || printf '%s\n' '$(EXTRA_CXXFLAGS)' > $@
 
 sam_grace.o: sam_grace.cpp sam_grace.hpp skeleton_sam.hpp $(HDRS)
 	$(CXX) $(CXXFLAGS) -c $< -o $@
@@ -55,18 +69,42 @@ test_wave_l2_host: $(WAVE_L2_HOST_SRCS) skeleton_sam.hpp $(HDRS)
 test_spec_horizon_host: $(HORIZON_HOST_SRCS) spec_horizon.hpp sam_grace.hpp skeleton_sam.hpp $(HDRS)
 	$(CXX) $(HOST_CXXFLAGS) $(HORIZON_HOST_SRCS) -o $@
 
+test_spec_horizon_selected_host: $(HORIZON_HOST_SRCS) spec_horizon.hpp sam_grace.hpp skeleton_sam.hpp $(HDRS) $(FLAGS_STAMP)
+	$(CXX) $(HOST_CXXFLAGS) $(EXTRA_CXXFLAGS) -DKIMI_HORIZON_TEST_SELECTED_MODEL=1 $(HORIZON_HOST_SRCS) -o $@
+
+test_c1_prime_host: test_c1_prime_host.cpp c1_draft_prime.hpp
+	$(CXX) $(HOST_CXXFLAGS) test_c1_prime_host.cpp -o $@
+
+test_sam_history_host: $(HISTORY_HOST_SRCS) session_history.hpp sam_grace.hpp skeleton_sam.hpp $(HDRS)
+	$(CXX) $(HOST_CXXFLAGS) $(HISTORY_HOST_SRCS) -o $@
+
+test_batch_sam_host: $(BATCH_SAM_HOST_SRCS) seq_sam.hpp session_history.hpp sam_grace.hpp skeleton_sam.hpp $(HDRS)
+	$(CXX) $(HOST_CXXFLAGS) $(BATCH_SAM_HOST_SRCS) -o $@
+
 test_wide_copy: test_wide_copy.cpp copy_index.hpp sam_grace.o skeleton_sam.o
 	$(CXX) $(CXXFLAGS) test_wide_copy.cpp sam_grace.o skeleton_sam.o -o $@
 
-test: test_wide_copy test_spec_boost_v7 test_wave_l2_host test_spec_horizon_host
+test: test_wide_copy test_spec_boost_v7 test_wave_l2_host test_spec_horizon_host test_spec_horizon_selected_host \
+      test_c1_prime_host test_sam_history_host test_batch_sam_host
 	./test_wide_copy
 	./test_wave_l2_host
 	./test_spec_horizon_host
+	./test_spec_horizon_selected_host
+	./test_c1_prime_host
+	./test_sam_history_host
+	./test_batch_sam_host
 	./test_spec_boost_v7
 
-test_host: test_wave_l2_host test_spec_horizon_host
+test_host: test_wave_l2_host test_spec_horizon_host test_spec_horizon_selected_host test_c1_prime_host \
+           test_sam_history_host test_batch_sam_host
 	./test_wave_l2_host
 	./test_spec_horizon_host
+	./test_spec_horizon_selected_host
+	./test_c1_prime_host
+	./test_sam_history_host
+	./test_batch_sam_host
 
 clean:
-	rm -f $(OBJS) libkimi_spec_boost_v7.a test_spec_boost_v7 test_wave_l2_host test_spec_horizon_host test_wide_copy
+	rm -f $(OBJS) libkimi_spec_boost_v7.a test_spec_boost_v7 test_wave_l2_host test_spec_horizon_host test_wide_copy \
+	      test_spec_horizon_selected_host test_c1_prime_host test_sam_history_host test_batch_sam_host \
+	      extra_cxxflags.stamp

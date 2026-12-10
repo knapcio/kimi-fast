@@ -42,6 +42,11 @@ extern "C" {
 #define KIMI_BATCH_ERR_ADMISSION    (-10)  // Transient KV/slot admission backpressure
 #define KIMI_BATCH_ERR_NOT_FOUND    (-11)  // Unknown or already-released seq_id
 #define KIMI_BATCH_ERR_STATE        (-12)  // Invalid sequence lifecycle state
+#define KIMI_BATCH_ERR_HOST_OOM     (-13)  // A rank could not allocate host memory for this request;
+                                           // every rank rejected it before creating any state.
+                                           // Added without an ABI version bump: a front must treat it
+                                           // as a per-request rejection (not fatal), so deploy the
+                                           // front and this library together.
 
 // Opaque native engine handle (matches include/kimi_fast.h)
 typedef struct KimiFastHandle KimiFastHandle;
@@ -76,8 +81,15 @@ typedef struct KimiBatchSeqResult {
     uint32_t flags;                               // KIMI_BATCH_RES_* bitmask
     int32_t  status;                              // 0 = OK, < 0 = per-sequence error
     uint32_t reserved0;
-    uint64_t reserved[4];                         // Explicit padding to 128 bytes
+    uint64_t graph_stats[4];                      // KIMI_BATCH_GSTAT_* (0 from older libraries)
 } KimiBatchSeqResult;
+
+// KimiBatchSeqResult::graph_stats: cumulative decode CUDA-graph cache counters of the stepping rank, the same in every
+// result of a successful step. Observability only.
+#define KIMI_BATCH_GSTAT_C1_CAPTURES    0u  // C=1 sharded (> 2048 keys) pass: graphs captured
+#define KIMI_BATCH_GSTAT_C1_REPLAYS     1u  // C=1 sharded pass: cached graphs replayed
+#define KIMI_BATCH_GSTAT_BATCH_CAPTURES 2u  // batched decode body: graphs captured
+#define KIMI_BATCH_GSTAT_BATCH_REPLAYS  3u  // batched decode body: cached graphs replayed
 
 #ifndef KIMI_TOKEN_LOGPROB_DEFINED
 #define KIMI_TOKEN_LOGPROB_DEFINED
@@ -113,7 +125,9 @@ int32_t kimi_fast_query_caps(KimiFastHandle* h, KimiFastCaps* out_caps);
 
 // Admits a new sequence into sched_v7, querying the exact 256-token Radix Prefix-Tree Cache.
 // Returns KIMI_BATCH_OK (0) on success, KIMI_BATCH_ERR_ADMISSION (-10) under temporary KV/slot
-// backpressure (caller may retry after active sequences finish), or < 0 on hard error.
+// backpressure (caller may retry after active sequences finish), KIMI_BATCH_ERR_HOST_OOM (-13)
+// when some rank could not allocate this request's host buffers (the request is rejected on every
+// rank and the engine stays usable), or < 0 on hard error.
 int32_t kimi_fast_seq_acquire(
     KimiFastHandle* h,
     const uint32_t* prompt_tokens,

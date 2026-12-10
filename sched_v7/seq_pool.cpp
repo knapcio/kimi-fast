@@ -115,6 +115,8 @@ uint32_t SchedEngine::reclaim_explicit(uint64_t requested_epoch) {
         if (pe.epoch <= capped_req && cudaEventSynchronize(pe.event) == cudaSuccess) {
             cudaEventDestroy(pe.event);
         } else {
+            // A failed wait is an error, not unfinished work: this rank would keep retired what its peers reuse.
+            if (pe.epoch <= capped_req) note_fault(SCHED_ERR_CUDA);
             if (pe.epoch < min_pending) min_pending = pe.epoch;
             pending_events.push_back(pe);
         }
@@ -155,27 +157,40 @@ SchedStatus SchedEngine::record_epoch_event(uint64_t epoch, cudaStream_t stream)
     return SCHED_OK;
 }
 
+bool SchedEngine::admission_fits(uint32_t need_kv_pages, uint32_t need_kda_slots, uint32_t head_pages) const {
+    const uint32_t free_repl = static_cast<uint32_t>(kv_pool.repl_free.size());
+    const uint32_t use_repl = std::min(head_pages, free_repl);
+    if (need_kv_pages - use_repl > kv_pool.free_count() - free_repl) return false;
+    if (kda_pool.free_list.size() < need_kda_slots) return false;
+    uint64_t base = add_u64_sat(
+        add_u64_sat(cfg.resident_weights_bytes, physical_plan.effective_arena_bytes),
+        cfg.reserve_bytes);
+    if (base > cfg.usable_mem_bytes) return false;
+    uint64_t kv_b  = mul_u64_sat(need_kv_pages, kv_page_bytes);
+    kv_b = add_u64_sat(kv_b, used_kv_bytes());
+    kv_b = add_u64_sat(kv_b, use_repl *
+                              (physical_plan.local_total_page_bytes - kv_page_bytes));
+    uint64_t kda_b = mul_u64_sat(uint64_t(kda_pool.used_slots) + need_kda_slots, kda_slot_bytes);
+    return add_u64_sat(kv_b, kda_b) <= (cfg.usable_mem_bytes - base);
+}
+
 bool SchedEngine::ensure_admission(uint32_t need_kv_pages, uint32_t need_kda_slots, uint32_t head_pages) {
     // 1) Poll GPU completion events & reclaim any completed KV/KDA/seq retirements
     reclaim_all(completed_epoch);
 
-    auto fits = [&]() -> bool {
-        const uint32_t free_repl = static_cast<uint32_t>(kv_pool.repl_free.size());
-        const uint32_t use_repl = std::min(head_pages, free_repl);
-        if (need_kv_pages - use_repl > kv_pool.free_count() - free_repl) return false;
-        if (kda_pool.free_list.size() < need_kda_slots) return false;
-        uint64_t base = add_u64_sat(
-            add_u64_sat(cfg.resident_weights_bytes, physical_plan.effective_arena_bytes),
-            cfg.reserve_bytes);
-        if (base > cfg.usable_mem_bytes) return false;
-        uint64_t kv_b  = mul_u64_sat(need_kv_pages, kv_page_bytes);
-        kv_b = add_u64_sat(kv_b, used_kv_bytes());
-        kv_b = add_u64_sat(kv_b, use_repl *
-                                  (physical_plan.local_total_page_bytes - kv_page_bytes));
-        uint64_t kda_b = mul_u64_sat(uint64_t(kda_pool.used_slots) + need_kda_slots, kda_slot_bytes);
-        return add_u64_sat(kv_b, kda_b) <= (cfg.usable_mem_bytes - base);
+    // A sequence whose pages are all replicated keeps a batch on the local attention path, so a head page takes a
+    // replicated page whenever evicting cached replicated leaves that nothing else references can free one. Leaves
+    // holding sharded pages are never evicted for this; without an eligible leaf the head page falls back to sharded.
+    // Runs again after every LRU eviction below: evicting a sharded tail for total room can leave its replicated
+    // parent an eligible leaf.
+    auto top_up_replicas = [&]() {
+        if (repl_head_evict && head_pages > kv_pool.repl_free.size()) {
+            kimi::sched::prefix_cache_evict_repl_leaves(this, head_pages);
+        }
     };
+    auto fits = [&]() -> bool { return admission_fits(need_kv_pages, need_kda_slots, head_pages); };
 
+    top_up_replicas();
     if (fits()) return true;
 
     // 2) Evict unreferenced LRU prefix-cache leaf blocks one by one until admission succeeds!
@@ -183,8 +198,96 @@ bool SchedEngine::ensure_admission(uint32_t need_kv_pages, uint32_t need_kda_slo
         uint64_t freed = sched_v7_prefix_cache_evict_lru(this, 1ull);
         reclaim_all(completed_epoch);
         if (freed == 0ull) break;
+        top_up_replicas();
     }
     return fits();
+}
+
+// The ids of `drops` whose reference count reaches zero when each occurrence drops one reference, in the order
+// release_safe queues them (at the occurrence that drops the last one). Allocates; changes nothing.
+template <class RefOf>
+static std::vector<uint32_t> last_reference_order(const std::vector<uint32_t>& drops, RefOf ref_of) {
+    std::vector<uint32_t> ids(drops);
+    std::sort(ids.begin(), ids.end());
+    std::vector<uint32_t> seen(ids.size(), 0u);
+    std::vector<uint32_t> out;
+    out.reserve(drops.size());
+    for (uint32_t id : drops) {
+        const size_t k = size_t(std::lower_bound(ids.begin(), ids.end(), id) - ids.begin());
+        const uint32_t ref = ref_of(id);
+        if (ref != 0u && ++seen[k] == ref) out.push_back(id);
+    }
+    return out;
+}
+
+// The retirement half of sched_v7_seq_release. Every retirement-queue entry is pushed first (the only step that
+// can fail; undone on failure), then the references are dropped without queueing, so a host allocation failure
+// returns SCHED_ERR_OOM with the sequence, its root, pages and prefix pins untouched.
+static SchedStatus release_retire(SchedEngine* eng, kimi::sched::SequenceState& seq, uint64_t retire_ep) {
+    auto& kda = eng->kda_pool;
+    auto& kv  = eng->kv_pool;
+    size_t kda_queued = 0u, kv_queued = 0u;
+    try {
+        std::vector<uint32_t> kda_drops;
+        kda_drops.reserve(seq.pending_spec_kda_slots.size() + 1u);
+        for (uint32_t s : seq.pending_spec_kda_slots) {
+            if (s != seq.kda_root_slot) kda_drops.push_back(s);
+        }
+        if (seq.kda_root_slot != SCHED_INVALID_SLOT) kda_drops.push_back(seq.kda_root_slot);
+        const std::vector<uint32_t> kda_last = last_reference_order(
+            kda_drops, [&](uint32_t s) { return s < kda.total_slots ? kda.refcount[s] : 0u; });
+        const std::vector<uint32_t> kv_last = last_reference_order(seq.kv_pages, [&](uint32_t p) {
+            const uint32_t i = kv.index(p);
+            return i < kv.total_pages ? kv.refcount[i] : 0u;
+        });
+        for (uint32_t s : kda_last) {
+            kda.retired.push_back(kimi::sched::RetiredKdaSlot{s, std::max(kda.last_gpu_use_epoch[s], retire_ep)});
+            kda_queued++;
+        }
+        for (uint32_t p : kv_last) {
+            kv.retired.push_back(kimi::sched::RetiredKvPage{p, retire_ep});
+            kv_queued++;
+        }
+    } catch (const std::bad_alloc&) {
+        for (; kda_queued > 0u; kda_queued--) kda.retired.pop_back();
+        for (; kv_queued > 0u; kv_queued--) kv.retired.pop_back();
+        return SCHED_ERR_OOM;
+    }
+
+    // 1) Retire any pending speculative KDA slots safely behind retire_ep
+    for (uint32_t s : seq.pending_spec_kda_slots) {
+        if (s != seq.kda_root_slot) kda.release_safe(s, retire_ep, false, false);
+    }
+    seq.pending_spec_kda_slots.clear();
+    seq.pending_spec_kda_gens.clear();
+
+    // 2) Retire committed KDA root slot safely behind retire_ep
+    if (seq.kda_root_slot != SCHED_INVALID_SLOT) {
+        kda.release_safe(seq.kda_root_slot, retire_ep, false, false);
+        seq.kda_root_slot = SCHED_INVALID_SLOT;
+        seq.kda_root_gen = 0ull;
+    }
+
+    // 3) Unpin prefix-cache nodes (stamping last_use_epoch = retire_ep!) &
+    //    retire ALL sequence KV pages safely behind retire_ep!
+    kimi::sched::prefix_cache_unpin_seq(eng, seq, retire_ep);
+    for (uint32_t p : seq.kv_pages) {
+        kv.release_safe(p, retire_ep, false, false);
+    }
+    seq.kv_pages.clear();
+    seq.tokens.clear();
+    seq.d_page_table_synced = 0u;
+    seq.committed_pos = 0u;
+    seq.prefill_done = 0u;
+    seq.prompt_len = 0u;
+    seq.generated_tokens = 0u;
+    seq.all_pages_replicated = true;
+    seq.sharded_heads = false;
+    seq.prefix_cached_tokens = 0u;
+    seq.no_prefix_publish = false;
+    seq.retire_epoch = retire_ep;
+    seq.state = SCHED_SEQ_RETIRED;
+    return SCHED_OK;
 }
 
 extern "C" {
@@ -225,6 +328,9 @@ SchedStatus sched_v7_compute_physical_plan(const SchedConfig* cfg, SchedPhysical
     std::memset(out, 0, sizeof(*out));
     out->world_size = world;
     out->local_phys_pages = 1u + (cfg->kv_phys_pages - 1u) / world;
+    // The cap trims replica pages only (sched_v7_init gives the pool that many): the pool hands out every sharded
+    // page, so a cap below them would leave pages with no slab behind them.
+    if (cfg->gpu_kv_pages_cap > 0u && cfg->gpu_kv_pages_cap < out->local_phys_pages) return SCHED_ERR_INVALID_ARG;
     out->gpu_kv_pages_allocated = out->local_phys_pages + (world > 1u ? cfg->repl_kv_pages : 0u);
     if (cfg->gpu_kv_pages_cap > 0u)
         out->gpu_kv_pages_allocated = std::min(out->gpu_kv_pages_allocated, cfg->gpu_kv_pages_cap);
@@ -330,12 +436,26 @@ SchedStatus sched_v7_init(const SchedConfig* cfg, SchedEngine** out_eng) {
     eng->physical_plan  = plan;
     eng->kv_page_bytes  = plan.kv_page_bytes_per_logical;
     eng->kda_slot_bytes = plan.kda_slot_bytes;
-    eng->kv_pool.init(cfg->kv_phys_pages, plan.world_size, eng->cfg.repl_kv_pages);
-    eng->kda_pool.init(cfg->kda_slab_slots);
-    eng->seqs.resize(cfg->max_seqs);
-    for (uint32_t i = 0; i < cfg->max_seqs; i++) {
-        eng->seqs[i].seq_id = i;
-        eng->seqs[i].state  = SCHED_SEQ_FREE;
+    try {
+        eng->kv_pool.init(cfg->kv_phys_pages, plan.world_size, eng->cfg.repl_kv_pages);
+        eng->kda_pool.init(cfg->kda_slab_slots);
+        eng->seqs.resize(cfg->max_seqs);
+        for (uint32_t i = 0; i < cfg->max_seqs; i++) {
+            eng->seqs[i].seq_id = i;
+            eng->seqs[i].state  = SCHED_SEQ_FREE;
+            // Full capacity up front: sequence creation and page growth then never allocate.
+            eng->seqs[i].kv_pages.reserve(cfg->max_seq_pages);
+            eng->seqs[i].pinned_prefix_nodes.reserve(cfg->max_seq_pages);
+        }
+        eng->prefix_cache.match_scratch.reserve(cfg->max_seq_pages);
+        eng->prefix_cache.reclaim_scan.reserve(eng->kv_pool.total_pages);
+        eng->prefix_cache.repl_heap.reserve(eng->kv_pool.total_pages);
+    } catch (const std::bad_alloc&) {
+        // Free the partly built host containers (nothing is on the GPU yet) and rethrow: callers treat
+        // SCHED_ERR_OOM as a recoverable device-memory shortfall, while a host allocation failure must
+        // abort the caller's initialisation as it always has.
+        sched_v7_free(eng);
+        throw;
     }
 
     // Allocate shared ExecutionArena + exact mode-matched GPU slabs if requested
@@ -488,6 +608,13 @@ void sched_v7_get_mem_usage(const SchedEngine* eng, SchedMemUsage* out) {
     }
 }
 
+void sched_v7_get_repl_head_stats(const SchedEngine* eng, uint64_t* out_evictions, uint64_t* out_sharded_heads,
+                                  uint64_t* out_long_prompt) {
+    if (out_evictions) *out_evictions = eng ? eng->repl_head_evictions : 0u;
+    if (out_sharded_heads) *out_sharded_heads = eng ? eng->kv_pool.head_sharded_fallbacks : 0u;
+    if (out_long_prompt) *out_long_prompt = eng ? eng->kv_pool.head_long_prompt : 0u;
+}
+
 SchedStatus sched_v7_seq_create(
     SchedEngine* eng,
     const uint32_t* prompt_tokens,
@@ -502,6 +629,7 @@ SchedStatus sched_v7_seq_create(
         return SCHED_ERR_INVALID_ARG;
     }
     if (out_prefix_match) std::memset(out_prefix_match, 0, sizeof(*out_prefix_match));
+    if (eng->fault != SCHED_OK) return SCHED_ERR_CUDA;
 
     // Poll GPU completion events & reclaim any completed retired sequence/KV/KDA slots first
     eng->reclaim_all(eng->completed_epoch);
@@ -518,11 +646,16 @@ SchedStatus sched_v7_seq_create(
     if (sid == SCHED_INVALID_SEQ) return SCHED_ERR_ADMISSION;
 
     auto& seq = eng->seqs[sid];
+    // Take the storage sched_v7_reserve_prompt_tokens set aside when this slot's own is too small.
+    if (seq.tokens.capacity() < prompt_len && eng->prompt_stage.capacity() >= prompt_len) {
+        seq.tokens.swap(eng->prompt_stage);
+    }
     seq.tokens.assign(prompt_tokens, prompt_tokens + prompt_len);
     seq.prompt_len = prompt_len;
     seq.max_new_tokens = max_new_tokens;
     seq.generated_tokens = 0u;
     seq.all_pages_replicated = true;
+    seq.sharded_heads = prompt_len > kimi::sched::kHeadPages * SCHED_PAGE_TOKENS;
     seq.kv_pages.clear();
     seq.d_page_table_synced = 0u;
     seq.rng_seed = rng_seed;
@@ -551,8 +684,11 @@ SchedStatus sched_v7_seq_create(
     uint32_t uncached_prompt = prompt_len - pm.matched_tokens;
     uint32_t need_init_pages = (uncached_prompt > 0u) ? 1u : 0u;
 
+    // Short of a KDA slot only: detach a cache-owned checkpoint (its KV pages stay cached) before
+    // ensure_admission would evict whole LRU leaves, as the decode planner does.
+    if (need_fresh_kda && eng->kda_pool.free_list.empty()) sched_v7_prefix_cache_reclaim_kda_slots(eng, 1u);
     if (!eng->ensure_admission(need_init_pages, need_fresh_kda ? 1u : 0u,
-                               eng->kv_pool.head_pages(pm.matched_blocks, need_init_pages))) {
+                               kimi::sched::repl_head_pages(seq, pm.matched_blocks, need_init_pages))) {
         // Roll back any pinned prefix pages cleanly (never exposed to GPU!)
         kimi::sched::prefix_cache_unpin_seq(eng, seq, eng->completed_epoch);
         for (uint32_t p : seq.kv_pages) eng->kv_pool.release_immediate(p, false);
@@ -597,7 +733,7 @@ SchedStatus sched_v7_seq_create(
 
     // Allocate initial page for uncached tokens if needed (owner-pinned to logical block index)
     if (need_init_pages > 0u) {
-        uint32_t p = eng->kv_pool.alloc_page_for_logical(static_cast<uint32_t>(seq.kv_pages.size()));
+        uint32_t p = kimi::sched::alloc_seq_page(eng->kv_pool, seq, static_cast<uint32_t>(seq.kv_pages.size()));
         if (p == SCHED_INVALID_SLOT) {
             eng->kda_pool.release_safe(seq.kda_root_slot, eng->current_epoch, false);
             kimi::sched::prefix_cache_unpin_seq(eng, seq, eng->completed_epoch);
@@ -672,44 +808,14 @@ SchedStatus sched_v7_seq_release(SchedEngine* eng, uint32_t seq_id, cudaStream_t
     // BEFORE releasing ANY KDA slots, KV pages, or sequence slot (d_page_table)!
     // Neither KV pages, KDA slots, nor seq_id can be reused until `stream` completes!
     uint64_t retire_ep = eng->current_epoch + 1ull;
-    if (eng->cfg.allocate_gpu_slabs) {
-        SchedStatus est = eng->record_epoch_event(retire_ep, stream);
-        if (est != SCHED_OK) return est;
+    if (eng->cfg.allocate_gpu_slabs && eng->record_epoch_event(retire_ep, stream) != SCHED_OK) {
+        // No event for retire_ep: the stream is complete once this returns, so nothing pending reads what is
+        // retired below and reclaim may pass retire_ep (every rank advances its fence at the same explicit calls).
+        if (cudaStreamSynchronize(stream) != cudaSuccess) return SCHED_ERR_CUDA;
     }
+    const SchedStatus rst = release_retire(eng, seq, retire_ep);
+    if (rst != SCHED_OK) return rst;  // nothing retired
     eng->current_epoch = retire_ep;
-
-    // 1) Retire any pending speculative KDA slots safely behind retire_ep
-    for (uint32_t s : seq.pending_spec_kda_slots) {
-        if (s != seq.kda_root_slot) eng->kda_pool.release_safe(s, retire_ep, false);
-    }
-    seq.pending_spec_kda_slots.clear();
-    seq.pending_spec_kda_gens.clear();
-
-    // 2) Retire committed KDA root slot safely behind retire_ep
-    if (seq.kda_root_slot != SCHED_INVALID_SLOT) {
-        eng->kda_pool.release_safe(seq.kda_root_slot, retire_ep, false);
-        seq.kda_root_slot = SCHED_INVALID_SLOT;
-        seq.kda_root_gen = 0ull;
-    }
-
-    // 3) Unpin prefix-cache nodes (stamping last_use_epoch = retire_ep!) &
-    //    retire ALL sequence KV pages safely behind retire_ep!
-    kimi::sched::prefix_cache_unpin_seq(eng, seq, retire_ep);
-    for (uint32_t p : seq.kv_pages) {
-        eng->kv_pool.release_safe(p, retire_ep, false);
-    }
-    seq.kv_pages.clear();
-    seq.tokens.clear();
-    seq.d_page_table_synced = 0u;
-    seq.committed_pos = 0u;
-    seq.prefill_done = 0u;
-    seq.prompt_len = 0u;
-    seq.generated_tokens = 0u;
-    seq.all_pages_replicated = true;
-    seq.prefix_cached_tokens = 0u;
-    seq.no_prefix_publish = false;
-    seq.retire_epoch = retire_ep;
-    seq.state = SCHED_SEQ_RETIRED;
     return SCHED_OK;
 }
 
@@ -750,6 +856,33 @@ SchedStatus sched_v7_seq_info(const SchedEngine* eng, uint32_t seq_id, SchedSeqI
 uint32_t sched_v7_reclaim_retired_slots(SchedEngine* eng, uint64_t completed_epoch) {
     if (!eng) return 0u;
     return eng->reclaim_explicit(completed_epoch);
+}
+
+SchedStatus sched_v7_fault_status(const SchedEngine* eng) {
+    return eng ? eng->fault : SCHED_ERR_INVALID_ARG;
+}
+
+SchedStatus sched_v7_reserve_prompt_tokens(SchedEngine* eng, uint32_t prompt_len) {
+    if (!eng) return SCHED_ERR_INVALID_ARG;
+    if (eng->prompt_stage.capacity() >= prompt_len) return SCHED_OK;
+    // sched_v7_seq_create takes the lowest free slot after its reclaim: the lowest free slot now, or a retired one
+    // below it. Stage only when one of those lacks room for the prompt.
+    bool short_slot = false;
+    for (const auto& s : eng->seqs) {
+        if (s.state != SCHED_SEQ_FREE && s.state != SCHED_SEQ_RETIRED) continue;
+        if (s.tokens.capacity() < prompt_len) {
+            short_slot = true;
+            break;
+        }
+        if (s.state == SCHED_SEQ_FREE) break;
+    }
+    if (!short_slot) return SCHED_OK;
+    try {
+        eng->prompt_stage.reserve(prompt_len);
+    } catch (const std::bad_alloc&) {
+        return SCHED_ERR_OOM;
+    }
+    return SCHED_OK;
 }
 
 uint64_t sched_v7_current_epoch(const SchedEngine* eng) {

@@ -9,6 +9,13 @@ This page is the reference for what the two modes do under the hood. If you only
 - [Wide verification (17 to 64 rows)](#wide-verification-17-to-64-rows)
 - [CompactExpertScales MoE layout](#compactexpertscales-moe-layout)
 - [v1.4.0 lossless runtime paths](#v140-lossless-runtime-paths)
+- [Verify-horizon cost model](#verify-horizon-cost-model)
+- [Startup agreement](#startup-agreement)
+- [Per-sequence drafter state](#per-sequence-drafter-state)
+- [Prefill in chunks and the prefill slice](#prefill-in-chunks-and-the-prefill-slice)
+- [Remote-KV row cache](#remote-kv-row-cache)
+- [Replicated head pages](#replicated-head-pages)
+- [Step log](#step-log)
 
 ---
 
@@ -324,12 +331,18 @@ The C batch API supports up to 64 target rows per step.
 
 | Streams | Rows per step | Path |
 |---|---|---|
-| `C=1` | `B=17..64` on an observed copy continuation (wide copy) | wide single-read, through the page, context and generation limits |
+| `C=1` | `B=17..64` on an observed copy continuation (wide copy), once the committed text has followed the copy's source for `16` tokens | wide single-read, through the page, context and generation limits |
 | `C=2..8` | up to 16 in total, up to eight per stream (draft rows waterfilled) | graphed decode path |
 | `C=9..16` | three per stream (`B <= 48`) | wide single-read |
 
 - At `C=8`, four rows per stream measured `71.03 tok/s`, against `80.54 tok/s` at `B=16`.
 - Each logprob-enabled stream contributes a single target row to a mixed batch.
+- At `C=2..16` each stream's drafted rows also hold its own SAM / skeleton-SAM continuation where it scores higher
+  than the DSpark rows it replaces (the `C=1` fusion, at the rows the waterfill allotted, never more). Every scheduler
+  sequence owns that index (`spec_boost_v7/seq_sam.hpp`, committed tokens only); the `C=1` path uses the same one, so
+  a return to `C=1` appends only the tokens committed since, instead of re-ingesting the whole history.
+  `make EXTRA_CXXFLAGS=-DKIMI_BATCH_SAM_DRAFT=0` restores DSpark-only batched rows and the rebuilt `C=1` session
+  (speed A/B only; the builds differ in StartupDigest `opt_flags` bit 10 and do not boot together).
 - The frontend loads `kimi_fast_batch_step_wide` when available. C callers using it supply a 48-token tail per result
   in addition to the 16 inline tokens.
 
@@ -415,7 +428,340 @@ Four lossless mechanisms added in `v1.4.0` (all active by default, zero new `KIM
   collectives and per-node priority captured graphs (`cudaGraphInstantiateFlagUseNodePriority`).
 - **DSpark Top-2 margin + 6-param Newton-IRLS (`dspark_tree/dspark_margin_irls.cpp`):** extracts the drafter's Top-2
   logit margin and fits an online commit-gated 6-parameter damped Newton-IRLS acceptance model to calibrate the adaptive
-  `C=1` verify horizon without changing target verification exactness.
+  `C=1` verify horizon without changing target verification exactness. Since `v1.5.0` each sequence owns its
+  estimator ([Per-sequence drafter state](#per-sequence-drafter-state)).
 - `build/test_compact_expert_scales rank5.kimi`: `5303` checks, `0` failures, covering decode at `M = 1, 6, 16`, wide
   verify, prefill v7 including both fail-closed fallbacks, and v5 `prefill_full`. Its synthetic part runs in
   `make test-unit`.
+
+---
+
+## Verify-horizon cost model
+
+**In short:** the `C=1` verify horizon (`spec_boost_v7/spec_horizon.hpp`) chooses how many rows of the draft tree the
+target verifies by maximizing modeled tokens per millisecond. The cost model is a build setting.
+
+- The modeled step time for `m` rows is `step_ms + (launch_rows(m) - launch_rows(6)) * row_ms`, where `launch_rows`
+  rounds up to the static graph buckets `{1, 4, 6, 8, 10, 12, 16}` below `2,048` tokens of context and is the
+  exact row count above.
+- Defaults: `step_ms = 94.6`, `row_ms = 7.0` (the step at six rows and the cost of each further row, carried over from
+  `v1.2.0`), with the early-exit, path-entry and extension-floor survival gates `0.12` / `0.35` / `0.22`. `--turbo`
+  with Foveated-EDV uses its own pair, `75.3` / `4.05 ms` ([Verify horizon](#verify-horizon)).
+- The four constants are build flags for experiments (`make EXTRA_CXXFLAGS="-DKIMI_HORIZON_STEP_MS=...
+  -DKIMI_HORIZON_ROW_MS=..."`, and `KIMI_HORIZON_TURBO_STEP_MS` / `_ROW_MS`). With another pair the survival gates
+  scale by the ratio of its `row_ms / step_ms` to `7.0 / 94.6`.
+- Only the set of verified draft rows changes with the cost model; the target verifies every row it is given.
+- The exact bit patterns of the four constants are part of the startup agreement, so builds with different values
+  refuse to start together, and the rejecting rank names `horizon_step_ms_bits` and `horizon_row_ms_bits`
+  ([Startup agreement](#startup-agreement)).
+- `spec_boost_v7/test_spec_horizon_host` pins the default model's decision table and checks that only the ratio
+  `row_ms / step_ms` matters; `make test-host-horizon-variant` builds the host tests with another pair.
+  `./test_spec_horizon_host --table STEP_MS ROW_MS` prints how another pair would change the choices.
+
+---
+
+## Startup agreement
+
+**In short:** at boot every follower receives rank 0's `StartupDigest` (`src/startup_digest.h`) and refuses to serve
+unless all `232` bytes are equal. Every build-time or run-time setting that changes which collectives run, their
+order, or a decision every rank must take identically is in it as a named field or a fixed bit, never as a hash.
+
+### Layout
+
+| Bytes | Content | In the NVMe fingerprint |
+|---|---|---|
+| `0..7` | Wire magic `KIMIV818` | replaced by `KIMIV807` |
+| `8..135` | The `32` fields of the `KIMIV807` layout, at their old offsets (world size, layers, drafter and SAM settings, sampling, prefill, scheduler and KV settings, decode flags) | yes, canonicalised |
+| `136..151` | Horizon cost model: exact IEEE-754 bits of `step_ms`, `row_ms` and the `--turbo` pair | no |
+| `152..155` | Scheduler decision-policy version | no |
+| `156..163` | Logical per-request context limit and the scheduler's page-table limit per sequence | no |
+| `164..167` | Configured switches (`config_flags`) | no |
+| `168..191` | Per-layer bitmaps of the decode MoE tables (Pre-WHT FC1, Post-WHT Down) | no |
+| `192..227` | Drafter estimator prior: slope, five intercepts, refit interval, prior counts and curvature | no |
+| `228..231` | Reserved, always `0` (keeps the struct free of padding) | no |
+
+- The NVMe fingerprint hashes a canonical copy of the first `136` bytes, with decode-only and scheduling-only knobs
+  masked, so settings that never change stored prefill state keep existing disk entries valid. The default build's
+  fingerprint input is pinned byte for byte by `bench/test_startup_digest_host`.
+- Bits added in `v1.5.0`: `spec_dyn_m` bit `26` (per-sequence estimator), `27` (acquire protocol), `28` (graph-cache
+  policy), `29` (`C=1` drafting resumes after a shared step), `30` (boot batch-arena vote), `31` (committed-only SAM
+  history); `opt_flags` bit `10` (copy drafting in batched steps); `use_prefill_v7` bit `1` (one pass per follow-up
+  turn, set by default); `config_flags` bit `0` (drafter enabled in the configuration), bits `1..3` (remote-KV cache,
+  set by default, its check build and positive control), bit `4` with the period in bits `16..31` (the test-only
+  forced redo of merged prefill passes). `spec_beam_passes` holds the drafter pass count and the pass-2 band so that every legal
+  combination has its own value.
+- A failed decode MoE table build fails `init`; it can no longer leave one rank on other expert arithmetic.
+
+### Decision-policy version
+
+`SCHED_V7_DECISION_POLICY_VERSION` (`sched_v7/sched_v7.h`) changes whenever the scheduler or the engine takes a
+different decision for the same inputs (eviction, checkpoint reclaim, prefill slices, which verify shapes run), even
+when the stored KV and KDA formats are unchanged:
+
+| Version | Change |
+|---|---|
+| `1` | KDA reclaim spares branch checkpoints on its first pass |
+| `2` | Admission that only lacks a KDA root detaches a cache-owned checkpoint instead of evicting KV leaves |
+| `3` | A registration whose last block already has a checkpoint detaches none in a full cache |
+| `4` | Prefill slice by shortest remaining prompt with aging; a `C=1` prefill returns after every page-aligned chunk |
+| `5` | After a prefix-cache hit the copy index holds the cached prefix from the first decode step |
+| `6` | The copy index is a pure function of the committed tokens |
+| `7` | Wide-copy gate (`KIMI_WIDE_COPY_GATE=1`) |
+| `8` | Replicated head pages: admission evicts old all-replicated cache leaves when the replicated pool is short, and a prompt longer than `2,048` tokens takes sharded head pages ([Replicated head pages](#replicated-head-pages)). The default build |
+| `9` | The same as `8` with the wide-copy gate off (`KIMI_WIDE_COPY_GATE=0`) |
+
+### When ranks disagree
+
+The rejecting rank prints `Startup config digest MISMATCH vs rank 0, differing fields:` and then one line per field
+(array fields per word) with the local and rank-0 values, for example
+`horizon_step_ms_bits: local=0x42a93333 (1118384947) r0=0x42bd3333 (1119695667)` when the rejecting rank was built
+with `-DKIMI_HORIZON_STEP_MS=84.6` and rank 0 with the default. Rank 0 logs the rejection and every rank stops.
+
+---
+
+## Per-sequence drafter state
+
+**In short:** everything that decides a request's draft trees and verify widths belongs to that request, so a request
+that runs alone drafts the same way whatever the server handled before it.
+
+- **Acceptance estimator.** Each sequence owns a Top-2 margin Newton-IRLS estimator, reset to the built-in prior at
+  acquire (also after a prefix-cache hit) and fed only by its own verified steps, at `C=1` and in batched steps. The
+  prior (slope `0.67`, intercepts `-1.41 / -1.79 / -2.25 / -2.25 / -2.23`, refit every `100` steps) decides the widths
+  until the first refit, so a short answer drafts on the prior alone. The prior is part of the startup agreement and
+  can be set at build time (`DSPARK_WARM_MARGIN_*`, `DSPARK_IRLS_*`). `-DKIMI_IRLS_PER_SEQ=0` builds the old
+  engine-wide estimator for A/B runs.
+- **Copy index.** Each sequence owns a SAM and a skeleton SAM over its committed tokens only
+  (`spec_boost_v7/seq_sam.hpp`, `spec_boost_v7/session_history.hpp`); every query appends the pending root explicitly.
+  The skeleton is ingested token by token with rebuilds at absolute positions, so the index is a pure function of the
+  committed tokens: a cold run and a run after a prefix-cache hit query identical contents. After a hit the cached
+  prefix is ingested on a helper thread while the first prefill pass runs (the history takes every cached token, the
+  SAM tables the last `16,384`), and every access to the index waits for that job first. The `C=1` path and batched
+  steps use the same index; a return to `C=1` appends only the tokens committed since, at most `512` per step, with
+  queries held until the index has caught up.
+- **Drafting after a shared step.** A step shared with another request used to drop the `C=1` drafter for the rest of
+  the decode. On the first step back the drafter now restarts with an empty context at the committed position and
+  refills from the sequence's own accepted taps (`spec_boost_v7/c1_draft_prime.hpp`).
+- **Wide-copy gate.** A copy proposal longer than `16` rows becomes one wide `17..64`-row verify step only once the
+  committed tail has followed the copy's source for `copy_gate_min_match = 16` tokens (index copies: the text before
+  the source; SAM copies: the match length). Until then the step stays narrow and the next step asks again. The gate
+  reads the committed tokens only, so it needs no state of its own (`spec_boost_v7/copy_index.hpp`). The batch arena
+  wide steps run on is reserved at boot, so whether a copy runs wide does not depend on earlier traffic.
+- **What still differs between runs:** the drafter keeps no taps for a cached prefix, so after a prefix-cache hit it
+  drafts differently from a cold run of the same prompt; and when the KV pool cannot reserve a full step, the `C=1`
+  verify cap is lowered for that step (down to one row). See [quality.md](quality.md#4-reproducibility) for what this
+  means for outputs.
+
+---
+
+## Prefill in chunks and the prefill slice
+
+**In short:** no request holds the engine for a whole long prompt, and the fresh tokens of a follow-up turn run as one
+forward pass.
+
+- **A lone prefill yields.** The single-sequence prefill (`exec_batch_c1_fast_prefill`) returns to the scheduler after
+  every chunk that ends on a page boundary, with the sequence still prefilling. The chunk plan is a pure function of
+  the position, the prompt length and the engine's chunk bounds (`sched_v7/prefill_plan.h`), so an undisturbed prompt
+  runs exactly the chunks, kernels and prefix-cache publication points it ran before. Each call ends with one status
+  exchange after writeback and finalize on every rank.
+- **The working-state stamp.** Between two calls the single-sequence working state (KDA and conv scratch, context
+  pools, the `C=1` drafter context and SAM session, pending drafter taps) still holds what the sequence's own chunks
+  left. Every function that writes that state first moves a stamp (`c1_work_gen`); a paused prefill continues without
+  a restore only when the stamp is the one it left. These writers run in lockstep, so the decision is the same on
+  every rank. A start inside a page (after another path advanced the sequence by a few tokens) ends its chunk at a page
+  boundary, so every completed block is still published.
+- **The slice rule.** With several sequences prefilling, one at a time gets a slice (one chunk of its prompt) with
+  decode steps of the others in between. The choice is a pure function (`sched_v7/prefill_pick.h`): a sequence that
+  has watched `8` slices go to others is overdue and the one that waited longest goes first; otherwise the one with the
+  fewest remaining prompt tokens goes first; ties go to the lower sequence id. The caller's order does not matter. A
+  candidate refused before the forward pass (no pages or KDA root) is skipped for this step and ranks last for the
+  next `8` served slices.
+- Measured on six ranks: a cold `2.9K`-token prompt sent `20 s` into a cold `92K`-token prefill got its first token
+  after `12.4 s`; a request sent right after a client abandoned a cold `92K`-token prefill started within `3.8 s`; a
+  `/health_generate` probe during the long prefill answered `200` in `9.2 s`.
+
+### One pass per follow-up turn
+
+The chunk plan ends a pass wherever a KDA checkpoint is needed, so a follow-up turn behind a prefix-cache hit ran as
+two or three passes (the page-aligned body, for prompts of `32K` tokens or more a separate page before the last one,
+and the tail). A pass of fewer than about `320` tokens costs about one full read of the expert weights. By default
+(`KIMI_PREFILL_ONE_PASS=1`) those chunks run as one forward pass (`sched_v7_c1_prefill_pass`).
+
+- **When it applies.** Only a single-sequence prefill on the sharded path (prefill_v7, not `--turbo`), and only once
+  the rest of the prompt fits in one chunk. The pass must start at or above `2,048` tokens (below that rows attend
+  densely), end within the sharded workspace's selected-key capacity, and not cross the switch from one-stage to
+  two-stage sharded attention, so every chunk it replaces would have taken the same attention path. It carries at most
+  `3` interior checkpoints, each on a page boundary. After one redo in a run, the rest of that run takes the chunk
+  plan. Everywhere else the pass is the plan's chunk.
+- **Checkpoints inside the pass.** Where a chunk of the plan would have ended, the KDA kernel ends a slab, copies the
+  recurrent state and conv history into a checkpoint slot, and the completed blocks up to that point are registered
+  with that slot, so the checkpoint positions and the registered blocks are those of the chunk plan. The kernel keeps
+  FP32 state across a slab end, so the split changes no bits.
+- **Agreed before the forward.** The merge is taken only if the scheduler can hold the extra checkpoint slots and pages
+  without evicting or rejecting anything; otherwise the pass is the plan's chunk. Whether each rank took the merge
+  rides on the existing prepare vote, and a rank that merged alone shrinks back to the plan's chunk.
+- **Checked after the forward.** Each MoE layer records in a trace whether its chunk-wide fallback fired, and each MLA
+  layer whether it took a row-coupled path. All ranks then vote once on the forward's status and on whether the pass
+  stayed row-local. Nothing of the pass is published before that vote.
+- **The redo.** If any rank saw a row-coupled event, every rank redoes the pass with the chunk plan from its start,
+  so every state that is published is the one the chunk plan publishes:
+  - the KDA state and conv history are restored from the root slot (copied there before the forward);
+  - the checkpoint slots and the pages past the plan's first chunk are released in reverse allocation order, so the
+    pools are exactly as the chunk plan's first pass leaves them;
+  - the logprobs of the discarded head are cleared (the chunk plan's last pass makes its own);
+  - the drafter keeps its window: the chunk plan's passes ingest the same tap positions again, and only the last row
+    the merged pass held back for the first draft step is dropped.
+- **Startup agreement.** The setting changes which forward passes and votes run, so it is `use_prefill_v7` bit `1` of
+  the startup digest, set in the default build; builds with and without it refuse to start together. The NVMe
+  fingerprint masks the bit, because the published states are the chunk plan's. `-DKIMI_PREFILL_ONE_PASS=0` builds
+  the chunk plan for every pass.
+- **Test switch.** `-DKIMI_PREFILL_ONE_PASS_FORCE_REDO=N` (test builds only) treats every `N`-th merged pass as
+  row-coupled on every rank, so the redo can be compared with the chunk plan on real traffic; rank 0 logs each forced
+  redo (`[one-pass] forced redo`) and the total at shutdown. It is `config_flags` bit `4`, with the period in bits
+  `16..31`.
+- Measured on six ranks, same build with the switch on and off, one request at a time, time to first token after a
+  cache hit: `31K` cached with `381` / `1,015` / `2,117` / `4,123` fresh tokens `1.30 / 2.05 / 3.53 / 5.50 s` with the
+  chunk plan, `0.91 / 1.62 / 2.78 / 5.16 s` with one pass; `78K` cached with `522` / `1,116` / `2,218` / `4,224` fresh
+  tokens `2.10 / 2.97 / 4.24 / 6.54 s` against `1.30 / 2.00 / 3.31 / 6.08 s`. Below about `200` fresh tokens nothing
+  changes. A `28`-request follow-up workload gave identical text and `cached_tokens` on `28/28` requests with the switch
+  on and off.
+
+---
+
+## Remote-KV row cache
+
+**In short:** on the long-context single-sequence path each rank keeps the KV rows it gathered from other ranks in
+the previous step and fetches only the rows it does not have yet (`src/remote_kv_cache.h`). Outputs are
+bit-identical; steps are shorter.
+
+### What is cached
+
+- Above `2,048` tokens of context a `C=1` step runs the sharded pass: for each of the `24` sparse-attention (MLA)
+  layers, the verify rows select committed keys, and the union of those keys is gathered from the ranks that own their
+  KV rows (`576` BF16 values, `1,152 B` per row).
+- Each rank keeps the rows it gathered in a fixed pool of `6,144` rows per layer. A row stays in the slot it was
+  gathered into until it leaves the cache. A step keeps the rows its union still selects, gathers only the missing
+  ones into free slots, and the attention reads every row of the union in the same order through a remap.
+- A union larger than the pool takes the old path for that layer (the whole union is gathered) and empties the
+  layer's cache.
+
+### Why it helps
+
+Consecutive steps select mostly the same rows. On `1,764` steps at `2.3K..64K` context, `79%` of a step's union was
+already in the previous step's union. Counted the way the gather sends it (rounds padded to the busiest owner), that
+takes the traffic from `85.3` to `16.9 MB` per rank per step.
+
+Measured on six ranks, same boot conditions, same build with the cache on and off, one stream, `256` generated
+tokens, median step time:
+
+| Context | `2.3K` | `6.5K` | `16K` | `32K` | `64K` | `128K` |
+|---|---:|---:|---:|---:|---:|---:|
+| Cache off | `93.8 ms` | `97.4 ms` | `100.9 ms` | `100.7 ms` | `102.8 ms` | `103.4 ms` |
+| Cache on | `87.5 ms` | `90.0 ms` | `93.8 ms` | `94.8 ms` | `96.3 ms` | `97.3 ms` |
+
+The token sequences were identical.
+
+### How the ranks stay in agreement
+
+- **The plan.** One CTA per layer splits the union into hits and misses from inputs that are identical on every rank
+  (the union, the layer's cache state and the epoch), with no rank-local input and no order-dependent atomics, so the
+  split and the slot of every row are the same everywhere. `bench/test_remote_kv_cache_host.cpp` runs the same steps
+  on the host.
+- **The ticket.** A host-side ticket decides, identically on every rank, whether a step may continue the cached
+  state. It may only if it is a `C=1` decode step of the sequence the state was built for, and the single-sequence
+  working-state stamp (`c1_work_gen`) has not moved since that sequence's previous successful step that ran the
+  sharded pass. Every step starts with the ticket invalid and makes it valid only when it succeeds. A failure after
+  the pass was launched stops the mesh, so no later step can plan from tickets that differ between ranks.
+- **What empties it.** Any step that may not continue moves the epoch, and a layer whose state carries another epoch
+  is read as empty: a step of another sequence, a batched step, a prefill chunk or any other writer of the working
+  state, a failed step, and the release of the sequence (its layer headers are cleared too). The rows behind a key
+  never change while the sequence lives, and the cache never outlives the sequence, so a reused page can never serve
+  an old row.
+
+### Cost, switches and checks
+
+- **Memory:** about `174 MB` per rank (`24 x 6,144` rows of `1,152 B` plus the plan state), reserved in the batch
+  arena at boot on a multi-rank mesh and counted in the RAM plan. The KV-pool size that enters the NVMe fingerprint
+  leaves this reservation out, so the fingerprint is the same with and without the cache.
+- **Build without it:** `make EXTRA_CXXFLAGS=-DKIMI_REMOTE_KV_CACHE=0`. The setting is StartupDigest `config_flags`
+  bit `1`, so builds with and without the cache refuse to start together.
+- **Check build:** `-DKIMI_REMOTE_KV_CACHE_CHECK=1` also gathers the whole union the old way into separate scratch and
+  compares every union row and every attention input entry with it on the device (`config_flags` bit `2`; slow). It
+  prints a `[rkv-check]` line after the first pass, every `64` passes, whenever a mismatch count changes and at
+  release, with `passes`, `layer_plans`, `entries`, `entry_mismatches`, `rows`, `row_mismatches`, `hit_rows`,
+  `gathered_rows` (and their share of the union rows), `identity_layers` (layers that took the old path) and
+  `injected`, plus the layer, row and key of the first differing row. A pass whose counters cannot be read fails the
+  step and stops the mesh. `=2` also flips one bit of an attention input row every `64` layer plans as a positive
+  control, which the check must report (`config_flags` bit `3`).
+- **Validation:** the check build found `0` differing rows in `125` million across long-context, overlapped and copy
+  workloads, and detects injected faults.
+
+---
+
+## Replicated head pages
+
+**In short:** the replicated page pool is kept for the short sequences that can use it, so many short requests no
+longer push every later batch onto the slower sharded attention path.
+
+### Why head pages are replicated
+
+- A sequence's first `2,048` tokens (its first `8` pages of `256` tokens) live on KV pages replicated on every rank
+  while the `64`-page replicated pool has free pages; later pages are sharded across the ranks.
+- A batch whose sequences are all on replicated pages runs attention locally on every rank. One sequence with
+  sharded head pages makes the whole batched step take the sharded path.
+
+### What went wrong
+
+Finished requests left their replicated head pages in the prefix cache, and the cache was trimmed only when the whole
+KV pool ran short. After about `32` short requests the replicated pool was full of cached pages, every later sequence
+got sharded head pages, and every batched step took the sharded path until the process restarted (also in `v1.4.0`).
+Measured on the same process before and after the pool ran out: `63.5 → 59.2 tok/s` at `8` streams and
+`64.1 → 60.6 tok/s` at `16` (`speedbench load`).
+
+### What the scheduler does now
+
+- **Eviction for head pages.** When a head page is needed and the replicated pool is short, admission evicts the
+  oldest prefix-cache leaves whose page is replicated, unpinned and referenced only by the cache, as many as needed.
+  It never evicts an entry with sharded pages or a page that a live sequence shares; with nothing eligible the page is
+  sharded and counted. Victims come from one pass over the cache, ordered by recency and node id (the same order on
+  every rank), and the eviction runs again after every ordinary LRU eviction, so a replicated parent exposed by
+  evicting its sharded tail is used. An eviction queues its retirements before it changes anything, so a failed
+  allocation leaves the cache untouched and sets the scheduler fault.
+- **Long prompts take sharded head pages.** A sequence whose prompt is known at acquire to exceed `2,048` tokens runs
+  the sparse attention path and never reads replicated head pages locally, so it gets sharded head pages (pages shared
+  from a cache hit keep their kind). Once cached, its pages would otherwise sit in the replicated pool as interior
+  nodes that this eviction never takes.
+- **Counters.** Rank 0 logs `replicated head pages: cache evictions=N sharded head pages=M long-prompt head pages=K`
+  whenever a counter changes. `sharded head pages` counts head pages that had to be sharded for lack of replicated
+  pages, including pages restored from the NVMe cache.
+- Scheduler decision-policy version `8` (`9` with the wide-copy gate off). `sched_v7/test_repl_head_sched_host.cpp`
+  runs the scheduler in metadata-only mode on the host: short requests, eviction order against a reference scan, and
+  rank-identical results after a mixed load.
+
+### Measured
+
+`speedbench load --conc 8,16` three times in a row in one boot of the release build: `63.9 / 63.9 / 63.8 tok/s` at
+`8` streams and `66.8 / 66.5 / 66.8 tok/s` at `16`.
+
+### Known limit
+
+A conversation that starts under `2,048` tokens and later grows past it keeps its `8` replicated head pages while it
+stays cached, so many such cached conversations can still use up the replicated pool; `sharded head pages` in the log
+line shows it. Requests that start above `2,048` tokens, such as typical agent sessions, are not affected.
+
+---
+
+## Step log
+
+Builds with `make EXTRA_CXXFLAGS=-DKIMI_SPEC_STEP_LOG=N` print a trace of the first `N` speculative steps on rank 0's
+stderr, for offline analysis of drafting and verify widths. The default build (`0`) compiles none of it.
+
+| Line | Written for |
+|---|---|
+| `P2STEP` | Each `C=1` step: probabilities, launched rows, accepted length, draft time |
+| `P2TREE` | The verified `C=1` draft tree of that step |
+| `P2BSTEP` | Each batched step: rows launched, graph bucket and mode, timings, the row allocation's inputs and result per stream |
+| `P2BTREE` | Each stream's drafted tree in a batched step, with its probabilities and the accepted path |
+| `P2WIDE` | Each wide-copy decision, executed or held by the gate, with its route |
+| `P2IRLS` | The estimator a sequence drafts with, whenever it has refitted |
+| `P2BOD` | With `-DKIMI_BATCH_OVERDRAFT_LOG=1` as well: every drafted stream drafted to its row cap after the verified trees are final (one more draft call per step; the verify batch is unchanged) |
+| `P2OBS` | With `-DDSPARK_IRLS_OBS_LOG=1` (independent of the step log, printed by every rank): the observations fed to the estimator per verified step |

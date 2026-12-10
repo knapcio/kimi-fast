@@ -3947,7 +3947,8 @@ static void test_6rank_postwht_scatter() {
 // ============================================================================
 // Test 14: 6-Rank BF16 add-residual AllReduce at wide verify row counts. The batch engine
 //          reduces up to 50 rows of 7168 (one BF16 decode slot) in a single call with
-//          d_active_rows == nullptr. Checked against the CPU rank-order FP32 sum.
+//          d_active_rows == nullptr; the decode passes use 1..16 rows with d_active_rows. Checked
+//          against the CPU rank-order FP32 sum (the unfused all-reduce + add_residual arithmetic).
 // ============================================================================
 // SimMesh dev-mem view: max_ctas != 0 overrides the per-rank CTA cap (sim default 4), and
 // g_sim_no_gpu_ctl drops gpu_ctl so launchers and kernels take the HOST_NUMA fallback (grids stay at
@@ -3962,9 +3963,16 @@ static CommV5DevMem sim_mem(const CommV5SimMesh* mesh, int r, uint32_t max_ctas)
 
 // One 6-rank add-residual all-reduce case. max_ctas != 0 overrides the per-rank CTA cap
 // (the sim default is 4), so wider c_attn grids are checked against the same CPU sum.
-static void ar_bf16_resid_case(CommV5SimMesh* mesh, cudaStream_t* streams, uint32_t M, uint32_t max_ctas) {
+// with_active passes d_active_rows == M (row stride H), the decode-pass call shape.
+static void ar_bf16_resid_case(CommV5SimMesh* mesh, cudaStream_t* streams, uint32_t M, uint32_t max_ctas,
+                               bool with_active = false) {
     constexpr uint32_t H = 7168u;
     const uint32_t N = M * H;
+    uint32_t* d_act = nullptr;
+    if (with_active) {
+        CHECK_CUDA(cudaMalloc(&d_act, 4));
+        CHECK_CUDA(cudaMemcpy(d_act, &M, 4, cudaMemcpyHostToDevice));
+    }
     std::vector<uint16_t> hin[6], hres[6];
     __nv_bfloat16 *d_in[6], *d_res[6];
     for (uint32_t r = 0; r < 6u; r++) {
@@ -3991,7 +3999,7 @@ static void ar_bf16_resid_case(CommV5SimMesh* mesh, cudaStream_t* streams, uint3
     for (uint32_t iter = 0; iter < 2u; iter++) {
         for (int r = 0; r < 6; r++) {
             CommV5DevMem m = sim_mem(mesh, r, max_ctas);
-            kimi_comm_v5_ar_bf16_fused_add_residual(&m, d_in[r], d_res[r], N, H, nullptr,
+            kimi_comm_v5_ar_bf16_fused_add_residual(&m, d_in[r], d_res[r], N, H, d_act,
                                                     COMM_V5_SLOT_ATTN_AR, nullptr, 0, streams[r]);
         }
         for (int r = 0; r < 6; r++) CHECK_CUDA(cudaStreamSynchronize(streams[r]));
@@ -4006,15 +4014,19 @@ static void ar_bf16_resid_case(CommV5SimMesh* mesh, cudaStream_t* streams, uint3
         }
     }
     for (int r = 0; r < 6; r++) { CHECK_CUDA(cudaFree(d_in[r])); CHECK_CUDA(cudaFree(d_res[r])); }
+    if (d_act) CHECK_CUDA(cudaFree(d_act));
 }
 
 static void test_6rank_ar_bf16_wide_rows() {
-    std::printf("\n[Test 14] 6-Rank BF16 add-residual AllReduce at 17..50 rows (one call)...\n");
+    std::printf("\n[Test 14] 6-Rank BF16 add-residual AllReduce at 1..16 and 17..50 rows (one call)...\n");
     CommV5SimMesh* mesh = nullptr;
     CHECK_TRUE(kimi_comm_v5_sim_create(6, 256 * 1024, 0, COMM_V5_DEFAULT_SINGLE_RAIL, &mesh) == COMM_V5_OK,
                "sim_create(6) failed for Test 14");
     cudaStream_t streams[6];
     check_nonblocking_streams(streams, 6);
+    // The C1 sharded decode pass: M = 1..16 verify rows with d_active_rows == M.
+    for (uint32_t M = 1u; M <= 16u; M++) ar_bf16_resid_case(mesh, streams, M, 0u, true);
+    std::printf("  PASS: M=1..16 with d_active_rows — 2 parities, 0-byte diff vs CPU rank-order sum!\n");
     for (uint32_t M : {17u, 32u, 48u, 50u}) {
         ar_bf16_resid_case(mesh, streams, M, 0u);
         std::printf("  PASS: M=%2u (%u B payload) — 2 parities, 0-byte diff vs CPU rank-order sum!\n", M, M * 7168u * 2u);
@@ -4178,7 +4190,9 @@ static void test_6rank_moe_decode_postwht_fused() {
     __nv_bfloat16* d_nw = nullptr;
     CHECK_CUDA(cudaMalloc(&d_nw, 3584u * 2u));
     CHECK_CUDA(cudaMemcpy(d_nw, h_nw.data(), 3584u * 2u, cudaMemcpyHostToDevice));
-    const uint32_t cases[][2] = {{1u, 1u}, {6u, 6u}, {6u, 4u}, {10u, 10u}, {12u, 12u}, {16u, 16u}, {16u, 11u}};
+    const uint32_t cases[][2] = {{1u, 1u}, {2u, 2u}, {3u, 3u}, {4u, 4u}, {5u, 5u}, {6u, 6u}, {6u, 4u},
+                                 {7u, 7u}, {8u, 8u}, {9u, 9u}, {10u, 10u}, {11u, 11u}, {12u, 12u},
+                                 {13u, 13u}, {14u, 14u}, {15u, 15u}, {16u, 16u}, {16u, 11u}};
     uint32_t iter = 0u;
     for (const auto& c : cases) t15_case(mesh, streams, d_nw, c[0], c[1], iter++);
     CHECK_CUDA(cudaFree(d_nw));

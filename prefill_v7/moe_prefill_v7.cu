@@ -3,6 +3,7 @@
 #include "moe_prefill_v7.cuh"
 #include "../include/kimi_ptx.cuh"
 #include "../include/kimi_moe_layout.cuh"
+#include <cstddef>
 
 
 namespace kimi_v7 {
@@ -2329,7 +2330,7 @@ bool launch_moe_v7_verify_signs(
     if (layout == kimi::MoeLayout::Compact) {
         moe_v7_compact_sign_meta_kernel<<<1, 256, 0, stream>>>(
             moe_blobs, d_out_meta, check_in ? 1u : 0u, check_out ? 1u : 0u);
-        return cudaGetLastError() == cudaSuccess;
+        return cudaPeekAtLastError() == cudaSuccess;  // a launch error stays pending for the caller to report
     }
     moe_v7_init_sign_meta_kernel<<<1, 128, 0, stream>>>(
         d_out_meta, check_in ? 1u : 0u, check_out ? 1u : 0u);
@@ -2338,13 +2339,23 @@ bool launch_moe_v7_verify_signs(
         moe_v7_extract_verify_signs_kernel<<<sign_blocks, 256, 0, stream>>>(
             moe_blobs, d_out_meta, check_in ? 1u : 0u, check_out ? 1u : 0u);
     }
-    return cudaGetLastError() == cudaSuccess;
+    return cudaPeekAtLastError() == cudaSuccess;  // a launch error stays pending for the caller to report
 }
 
 uint32_t moe_prefill_v7_query_down_ob_step(uint32_t M, int* out_scatter_mode, int postwht_override) {
     if (out_scatter_mode) *out_scatter_mode = 3;
     if (M == 0u || M > MOE_V7_MAX_M) return 0u;
     return select_moe_down_ob_step(M, postwht_override != 0);
+}
+
+// Copies a launch's (sign_in_ok, sign_out_ok) into `trace` (nullable) on the stream: once after the flags are set up
+// and once after the last Down pass, so a cleared flag shows a fallback that fired in this launch.
+static bool trace_sign_flags(uint32_t* trace, const MoeV7SignMeta* sign_meta, cudaStream_t stream) {
+    static_assert(offsetof(MoeV7SignMeta, sign_out_ok) == offsetof(MoeV7SignMeta, sign_in_ok) + sizeof(uint32_t),
+                  "sign_in_ok and sign_out_ok are adjacent");
+    if (!trace || !sign_meta) return true;
+    return cudaMemcpyAsync(trace, &sign_meta->sign_in_ok, 2u * sizeof(uint32_t), cudaMemcpyDeviceToDevice,
+                           stream) == cudaSuccess;
 }
 
 template <bool COMPACT>
@@ -2362,7 +2373,8 @@ static bool moe_prefill_v7_run(
     const MoeDownPassCallbacks* pass_cb,
     int prewht_override,
     int postwht_override,
-    const MoeV7SignMeta* cached_sign_meta)
+    const MoeV7SignMeta* cached_sign_meta,
+    uint32_t* sign_trace)
 {
     constexpr kimi::MoeLayout kLayout = COMPACT ? kimi::MoeLayout::Compact : kimi::MoeLayout::Full;
     if (M == 0u || M > MOE_V7_MAX_M || !x_latent || !topk_ids || !topk_gates || !moe_blobs || !out_accum ||
@@ -2437,6 +2449,7 @@ static bool moe_prefill_v7_run(
                 return false;
             }
         }
+        if (!trace_sign_flags(sign_trace, sign_meta, stream)) return false;
     }
 
     uint32_t fc1_blocks = (M < 64u) ? 24u : 48u;
@@ -2531,6 +2544,7 @@ static bool moe_prefill_v7_run(
             pass_cb->on_pass_done(pass_cb->user, pass, pass_sched.n_passes, ob0, ob_cnt, stream);
         }
     }
+    if (sign_meta && !trace_sign_flags(sign_trace ? sign_trace + 2u : nullptr, sign_meta, stream)) return false;
 
     return cudaGetLastError() == cudaSuccess;
 }
@@ -2550,16 +2564,17 @@ bool launch_moe_prefill_v7(
     int prewht_override,
     int postwht_override,
     const MoeV7SignMeta* cached_sign_meta,
-    kimi::MoeLayout layout)
+    kimi::MoeLayout layout,
+    uint32_t* sign_trace)
 {
     if (layout == kimi::MoeLayout::Compact) {
         return moe_prefill_v7_run<true>(x_latent, topk_ids, topk_gates, moe_blobs, out_accum, M, sc, stream,
                                         ext_tile_out, ext_tile_out_cap_rows, pass_cb, prewht_override,
-                                        postwht_override, cached_sign_meta);
+                                        postwht_override, cached_sign_meta, sign_trace);
     }
     return moe_prefill_v7_run<false>(x_latent, topk_ids, topk_gates, moe_blobs, out_accum, M, sc, stream,
                                      ext_tile_out, ext_tile_out_cap_rows, pass_cb, prewht_override,
-                                     postwht_override, cached_sign_meta);
+                                     postwht_override, cached_sign_meta, sign_trace);
 }
 
 }  // namespace kimi_v7

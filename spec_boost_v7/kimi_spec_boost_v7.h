@@ -49,6 +49,10 @@ typedef struct SamGraceConfig {
     uint32_t enable_bypass;       // 1 = allow zero-GPU-cost SAM bypass on strong matches
     uint32_t enable_tail_stitch;  // 1 = stretch DSpark leaf with exact suffix tail
     uint32_t enable_tree_fusion;  // 1 = inject top-2 SAM branches into DSpark SpecTree PQ
+    // 1 = history_tail (try_bypass / fuse_tree) never contains the root: the query is always tail + root, so a
+    // tail that ends in a token equal to the root is real history. 0 (default) = append the root unless the tail
+    // already ends with it.
+    uint32_t history_excludes_root;
 } SamGraceConfig;
 
 typedef struct SamBranch {
@@ -81,11 +85,21 @@ typedef struct SamGraceCtx SamGraceCtx;
 SamGraceConfig sam_grace_default_config(void);
 
 KimiFastStatus sam_grace_init(const SamGraceConfig* cfg, SamGraceCtx** out_ctx);
+// A context for one sequence's session only: no corpus table is reserved and queries never read a corpus.
+KimiFastStatus sam_grace_init_session(const SamGraceConfig* cfg, SamGraceCtx** out_ctx);
 void           sam_grace_reset_session(SamGraceCtx* ctx);
 void           sam_grace_free(SamGraceCtx* ctx);
 
 // Appends committed tokens to per-session SAM (O(1) amortized, <0.5 us/tok on Grace).
 KimiFastStatus sam_grace_ingest_session(SamGraceCtx* ctx, const uint32_t* tokens, uint32_t count);
+
+// Resets the session and builds the state that ingesting tokens[0, n) token by token would reach (same SAM window,
+// same skeleton window, classes and rebuild phase), reading at most the last 32768 tokens. For session-only
+// contexts, whose ingest is canonical: a prefix handed over in one piece then equals any ingest of it.
+KimiFastStatus sam_grace_seed_session(SamGraceCtx* ctx, const uint32_t* tokens, uint32_t n);
+
+// Hash of everything a session query reads (exact SAM, skeleton, acceptance EMA): equal hashes, equal proposals.
+uint64_t sam_grace_session_digest(const SamGraceCtx* ctx);
 
 // Appends shared cross-turn corpus tokens (e.g. repo files / system prompt).
 KimiFastStatus sam_grace_ingest_corpus(SamGraceCtx* ctx, const uint32_t* tokens, uint32_t count);
@@ -94,9 +108,11 @@ KimiFastStatus sam_grace_ingest_corpus(SamGraceCtx* ctx, const uint32_t* tokens,
 // decide locally must not consult a corpus that only some ranks ingested.
 void sam_grace_set_session_only(SamGraceCtx* ctx, uint32_t session_only);
 
-// Copy up to 63 observed successors of a high-confidence suffix into caller storage.
+// Copy up to 63 observed successors of a high-confidence suffix into caller storage. When match_len is not null it
+// receives the matched suffix length of the returned copy (0 when nothing is copied). The match_len parameter was
+// added with the wide-copy gate (decision policy 6): callers built against the six-argument version must be rebuilt.
 uint32_t sam_grace_wide_copy(const SamGraceCtx* ctx, const uint32_t* tail, uint32_t length,
-                             uint32_t* tokens, uint32_t capacity, uint32_t use_session);
+                             uint32_t* tokens, uint32_t capacity, uint32_t use_session, uint32_t* match_len);
 
 // Queries session SAM (and optional corpus SAM) for top-2 suffix continuation branches.
 KimiFastStatus sam_grace_query(const SamGraceCtx* ctx,

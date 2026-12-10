@@ -7,7 +7,6 @@
 #include <cmath>
 #include <cstring>
 #include <new>
-#include <queue>
 #include <vector>
 
 namespace kimi::spec_boost {
@@ -44,6 +43,7 @@ CompactSam::CompactSam(uint32_t max_tokens)
     edges_.assign(cap_edges, EdgeSlot{EMPTY_EDGE, -1});
     adj_head_.reserve(max_tokens_ * 2u + 2u);
     adj_pool_.reserve(max_tokens_ * 3u + 16u);
+    rebuild_buf_.reserve(max_tokens_ / 2u);
     reset();
 }
 
@@ -65,6 +65,7 @@ void CompactSam::reset() {
 
 size_t CompactSam::memory_bytes() const {
     return history_.capacity() * sizeof(uint32_t)
+         + rebuild_buf_.capacity() * sizeof(uint32_t)
          + states_.capacity() * sizeof(State)
          + edges_.capacity() * sizeof(EdgeSlot)
          + adj_head_.capacity() * sizeof(int32_t)
@@ -131,9 +132,9 @@ void CompactSam::record_occ(uint32_t state, uint32_t pos) {
 void CompactSam::rebuild_recent_half() {
     uint32_t keep_n = max_tokens_ / 2u;
     if (history_.size() <= keep_n) return;
-    std::vector<uint32_t> saved(history_.end() - keep_n, history_.end());
+    rebuild_buf_.assign(history_.end() - keep_n, history_.end());  // within the reserved capacity
     reset();
-    for (uint32_t t : saved) append(t);
+    for (uint32_t t : rebuild_buf_) append(t);
 }
 
 void CompactSam::append(uint32_t token) {
@@ -191,6 +192,50 @@ void CompactSam::append(uint32_t token) {
     }
 
     last_ = cur;
+}
+
+void CompactSam::seed(const uint32_t* tokens, uint32_t n) {
+    reset();
+    if (!tokens || n == 0u) return;
+    const uint32_t half = max_tokens_ / 2u;
+    uint32_t start = 0u;
+    if (n > max_tokens_) {
+        const uint32_t last_rebuild = max_tokens_ + half * ((n - 1u - max_tokens_) / half);
+        start = last_rebuild - half;
+    }
+    for (uint32_t i = start; i < n; ++i) append(tokens[i]);
+}
+
+uint64_t CompactSam::digest() const {
+    uint64_t h = 1469598103934665603ull;
+    auto mix = [&](uint64_t v) {
+        h ^= v;
+        h *= 1099511628211ull;
+    };
+    mix(history_.size());
+    for (uint32_t t : history_) mix(t);
+    mix(states_.size());
+    for (const State& st : states_) {
+        mix(uint32_t(st.link));
+        mix(st.len);
+        mix(st.freq);
+        mix(st.occ_count);
+        for (uint32_t p : st.occ_pos) mix(p);
+    }
+    for (const EdgeSlot& e : edges_) {
+        mix(e.key);
+        mix(uint32_t(e.next));
+    }
+    mix(adj_head_.size());
+    for (int32_t a : adj_head_) mix(uint32_t(a));
+    mix(adj_pool_.size());
+    for (const AdjNode& a : adj_pool_) {
+        mix(a.tok);
+        mix(uint32_t(a.next_state));
+        mix(uint32_t(a.next_adj));
+    }
+    mix(uint32_t(last_));
+    return h;
 }
 
 void CompactSam::append_batch(const uint32_t* tokens, uint32_t count) {
@@ -331,13 +376,16 @@ struct SamGraceCtx {
     kimi::spec_boost::SkeletonSam skeleton;  // Identifier-agnostic session copy index
     bool session_only = false;  // Ignore the corpus for locally replicated decisions
     float ema_sam_acc = 0.75f;  // Online empirical acceptance EMA of SAM proposals
+    // Session-only (per-sequence) contexts ingest the skeleton token by token, so their state is a pure function of
+    // the committed tokens whatever the ingest slices (bulk skeleton ingest rebuilds at the end of every call).
+    bool canonical = false;
     uint64_t total_sam_proposed = 0ull;
     uint64_t total_sam_accepted = 0ull;
 
-    explicit SamGraceCtx(const SamGraceConfig& c)
+    SamGraceCtx(const SamGraceConfig& c, uint32_t corpus_tokens)
         : cfg(c),
           session(c.max_tokens),
-          corpus(c.max_tokens),
+          corpus(corpus_tokens),
           skeleton(std::min<uint32_t>(c.max_tokens, 8192u)) {}
 };
 
@@ -346,6 +394,16 @@ namespace {
 static inline float elapsed_us(std::chrono::steady_clock::time_point t0) {
     auto dt = std::chrono::steady_clock::now() - t0;
     return std::chrono::duration<float, std::micro>(dt).count();
+}
+
+// Query suffix ending at the root: up to 64 history tokens, then the root (see history_excludes_root).
+static uint32_t root_query(const SamGraceConfig& cfg, const uint32_t* tail, uint32_t tail_len, uint32_t root,
+                           uint32_t buf[65]) {
+    const uint32_t copy_n = (tail && tail_len) ? std::min(tail_len, 64u) : 0u;
+    if (copy_n > 0u) std::memcpy(buf, tail + (tail_len - copy_n), copy_n * sizeof(uint32_t));
+    uint32_t qlen = copy_n;
+    if (cfg.history_excludes_root || qlen == 0u || buf[qlen - 1u] != root) buf[qlen++] = root;
+    return qlen;
 }
 
 // Re-normalizes ancestor_mask, depths, and expected_accepted on a topologically sorted tree.
@@ -377,11 +435,26 @@ struct PoolNode {
     uint8_t  from_sam;   // 0 = DSpark, 1 = SAM branch, 2 = SAM tail stitch
 };
 
+// Fixed-capacity candidate pool: fusion and bypass never allocate. The largest pool is a fused tree: the root,
+// up to 15 DSpark nodes, two SAM branches and a skeleton branch of at most 15 tokens each, and a tail stitch of at
+// most 15 tokens.
+struct NodePool {
+    static constexpr uint32_t kCap =
+        DSPARK_MAX_TREE_NODES + (SPEC_BOOST_SAM_MAX_BRANCHES + 2u) * SPEC_BOOST_SAM_MAX_CHAIN;
+    PoolNode node[kCap];
+    uint32_t count = 0u;
+
+    size_t size() const { return count; }
+    PoolNode& operator[](size_t i) { return node[i]; }
+    const PoolNode& operator[](size_t i) const { return node[i]; }
+    void push_back(const PoolNode& n) { node[count++] = n; }
+};
+
 // Re-derives path_prob for every descendant of pool[root] after root's draft_prob changed.
 // Pool order is topological (a node is appended only after its parent), so one forward sweep
 // that follows "parent was refreshed" reaches every descendant exactly once.
-static void refresh_descendant_path_probs(std::vector<PoolNode>& pool, size_t root) {
-    std::vector<uint8_t> dirty(pool.size(), 0u);
+static void refresh_descendant_path_probs(NodePool& pool, size_t root) {
+    uint8_t dirty[NodePool::kCap] = {};
     dirty[root] = 1u;
     for (size_t j = root + 1u; j < pool.size(); ++j) {
         const int32_t p = pool[j].parent;
@@ -392,7 +465,8 @@ static void refresh_descendant_path_probs(std::vector<PoolNode>& pool, size_t ro
     }
 }
 
-static int32_t find_or_add_pool(std::vector<PoolNode>& pool,
+// -1 when the pool is full (unreachable within NodePool::kCap): the caller stops that chain.
+static int32_t find_or_add_pool(NodePool& pool,
                                 int32_t parent,
                                 uint32_t token,
                                 float draft_prob,
@@ -415,6 +489,7 @@ static int32_t find_or_add_pool(std::vector<PoolNode>& pool,
             return static_cast<int32_t>(i);
         }
     }
+    if (parent < 0 || pool.size() >= NodePool::kCap) return -1;
     PoolNode n{};
     n.token = token;
     n.parent = parent;
@@ -428,7 +503,7 @@ static int32_t find_or_add_pool(std::vector<PoolNode>& pool,
 }
 
 // Best-First PQ selection from pool into DSparkDraftTree (budget_B <= 16, strict topological order).
-static void select_best_first_tree(const std::vector<PoolNode>& pool,
+static void select_best_first_tree(const NodePool& pool,
                                    uint32_t budget_B,
                                    DSparkDraftTree& out,
                                    uint32_t& out_sam_added,
@@ -437,11 +512,14 @@ static void select_best_first_tree(const std::vector<PoolNode>& pool,
     uint32_t B = std::min(std::max(budget_B, 1u), DSPARK_MAX_TREE_NODES);
     const size_t N = pool.size();
 
-    // Build adjacency list of pool children.
-    std::vector<std::vector<int32_t>> children(N);
-    for (size_t i = 1; i < N; ++i) {
+    // Children of each pool node as linked lists in pool order (the PQ order is a total order, so the order in
+    // which children are pushed does not change the selection).
+    int32_t first_child[NodePool::kCap], next_sibling[NodePool::kCap];
+    for (size_t i = 0; i < N; ++i) first_child[i] = next_sibling[i] = -1;
+    for (size_t i = N; i-- > 1;) {
         if (pool[i].parent >= 0 && static_cast<size_t>(pool[i].parent) < N) {
-            children[pool[i].parent].push_back(static_cast<int32_t>(i));
+            next_sibling[i] = first_child[pool[i].parent];
+            first_child[pool[i].parent] = static_cast<int32_t>(i);
         }
     }
 
@@ -454,8 +532,15 @@ static void select_best_first_tree(const std::vector<PoolNode>& pool,
         }
     };
 
-    std::vector<int32_t> pool_to_tree(N, -1);
-    std::priority_queue<PqItem> pq;
+    // Max-heap on a fixed array: every node is pushed at most once (after its parent is selected).
+    int32_t pool_to_tree[NodePool::kCap];
+    for (size_t i = 0; i < N; ++i) pool_to_tree[i] = -1;
+    PqItem heap[NodePool::kCap];
+    uint32_t heap_n = 0u;
+    auto push = [&](int32_t ch) {
+        heap[heap_n++] = PqItem{pool[ch].path_prob, ch};
+        std::push_heap(heap, heap + heap_n);
+    };
 
     out.num_nodes = 1u;
     out.tokens[0] = pool[0].token;
@@ -466,17 +551,15 @@ static void select_best_first_tree(const std::vector<PoolNode>& pool,
     out.path_prob[0] = 1.0f;
     pool_to_tree[0] = 0;
 
-    for (int32_t ch : children[0]) {
-        pq.push(PqItem{pool[ch].path_prob, ch});
-    }
+    for (int32_t ch = first_child[0]; ch >= 0; ch = next_sibling[ch]) push(ch);
 
     out_sam_added = 0u;
     out_stitched = 0u;
     out_sam_mask = 0u;
 
-    while (out.num_nodes < B && !pq.empty()) {
-        PqItem top = pq.top();
-        pq.pop();
+    while (out.num_nodes < B && heap_n > 0u) {
+        std::pop_heap(heap, heap + heap_n);
+        PqItem top = heap[--heap_n];
         int32_t pi = top.pool_idx;
         if (pool_to_tree[pi] != -1) continue;
         int32_t p_tree = pool_to_tree[pool[pi].parent];
@@ -491,9 +574,7 @@ static void select_best_first_tree(const std::vector<PoolNode>& pool,
         else if (pool[pi].from_sam == 2u) out_stitched++;
         if (pool[pi].from_sam != 0u) out_sam_mask |= (1u << idx);
 
-        for (int32_t ch : children[pi]) {
-            pq.push(PqItem{pool[ch].path_prob, ch});
-        }
+        for (int32_t ch = first_child[pi]; ch >= 0; ch = next_sibling[ch]) push(ch);
     }
 
     finalize_tree_metadata(out);
@@ -519,7 +600,7 @@ SamGraceConfig sam_grace_default_config(void) {
     return c;
 }
 
-KimiFastStatus sam_grace_init(const SamGraceConfig* cfg, SamGraceCtx** out_ctx) {
+static KimiFastStatus sam_grace_create(const SamGraceConfig* cfg, bool session_only, SamGraceCtx** out_ctx) {
     if (!out_ctx) return KIMI_FAST_ERR_INVALID_ARG;
     *out_ctx = nullptr;
     SamGraceConfig c = cfg ? *cfg : sam_grace_default_config();
@@ -531,10 +612,21 @@ KimiFastStatus sam_grace_init(const SamGraceConfig* cfg, SamGraceCtx** out_ctx) 
     if (c.sam_prior_scale <= 0.0f || c.sam_prior_scale > 0.99f) {
         c.sam_prior_scale = 0.92f;
     }
-    auto* ctx = new (std::nothrow) SamGraceCtx(c);
+    // The corpus SAM of a session-only context is never filled: keep it at the minimum size.
+    auto* ctx = new (std::nothrow) SamGraceCtx(c, session_only ? 0u : c.max_tokens);
     if (!ctx) return KIMI_FAST_ERR_OOM;
+    ctx->session_only = session_only;
+    ctx->canonical = session_only;
     *out_ctx = ctx;
     return KIMI_FAST_OK;
+}
+
+KimiFastStatus sam_grace_init(const SamGraceConfig* cfg, SamGraceCtx** out_ctx) {
+    return sam_grace_create(cfg, false, out_ctx);
+}
+
+KimiFastStatus sam_grace_init_session(const SamGraceConfig* cfg, SamGraceCtx** out_ctx) {
+    return sam_grace_create(cfg, true, out_ctx);
 }
 
 void sam_grace_reset_session(SamGraceCtx* ctx) {
@@ -553,8 +645,28 @@ void sam_grace_free(SamGraceCtx* ctx) {
 KimiFastStatus sam_grace_ingest_session(SamGraceCtx* ctx, const uint32_t* tokens, uint32_t count) {
     if (!ctx || (!tokens && count > 0u)) return KIMI_FAST_ERR_INVALID_ARG;
     ctx->session.append_batch(tokens, count);
-    ctx->skeleton.append_batch(tokens, count);
+    if (ctx->canonical) {
+        for (uint32_t i = 0u; i < count; ++i) ctx->skeleton.append(tokens[i]);
+    } else {
+        ctx->skeleton.append_batch(tokens, count);
+    }
     return KIMI_FAST_OK;
+}
+
+KimiFastStatus sam_grace_seed_session(SamGraceCtx* ctx, const uint32_t* tokens, uint32_t n) {
+    if (!ctx || (!tokens && n > 0u)) return KIMI_FAST_ERR_INVALID_ARG;
+    sam_grace_reset_session(ctx);
+    ctx->session.seed(tokens, n);
+    ctx->skeleton.seed(tokens, n);
+    return KIMI_FAST_OK;
+}
+
+uint64_t sam_grace_session_digest(const SamGraceCtx* ctx) {
+    if (!ctx) return 0u;
+    uint32_t ema_bits = 0u;
+    std::memcpy(&ema_bits, &ctx->ema_sam_acc, sizeof(ema_bits));
+    return ctx->session.digest() ^ (ctx->skeleton.digest() * 0x9E3779B97F4A7C15ull) ^
+           (uint64_t(ema_bits) << 1u) ^ uint64_t(ctx->session_only ? 1u : 0u);
 }
 
 KimiFastStatus sam_grace_ingest_corpus(SamGraceCtx* ctx, const uint32_t* tokens, uint32_t count) {
@@ -568,7 +680,8 @@ void sam_grace_set_session_only(SamGraceCtx* ctx, uint32_t session_only) {
 }
 
 uint32_t sam_grace_wide_copy(const SamGraceCtx* ctx, const uint32_t* tail, uint32_t length,
-                             uint32_t* tokens, uint32_t capacity, uint32_t use_session) {
+                             uint32_t* tokens, uint32_t capacity, uint32_t use_session, uint32_t* match_len) {
+    if (match_len) *match_len = 0u;
     if (!ctx || !ctx->cfg.enable_bypass || !tokens || capacity < 16u) return 0u;
     capacity = std::min(capacity, 63u);
     SamQueryResult matched{};
@@ -580,6 +693,7 @@ uint32_t sam_grace_wide_copy(const SamGraceCtx* ctx, const uint32_t* tail, uint3
     };
     if (use_session) query(ctx->session, ctx->cfg.sam_prior_scale);
     if (!count) query(ctx->corpus, ctx->cfg.sam_prior_scale * 0.95f);
+    if (count && match_len) *match_len = matched.best_match_len;
     return count;
 }
 
@@ -675,16 +789,8 @@ KimiFastStatus sam_grace_try_bypass(const SamGraceCtx* ctx,
         return KIMI_FAST_OK;
     }
 
-    // Build suffix ending at root_token (avoid duplicating if tail already ends with root_token).
     uint32_t buf[65];
-    uint32_t copy_n = std::min(tail_len, 64u);
-    if (copy_n > 0u && history_tail) {
-        std::memcpy(buf, history_tail + (tail_len - copy_n), copy_n * sizeof(uint32_t));
-    }
-    uint32_t qlen = copy_n;
-    if (qlen == 0u || buf[qlen - 1u] != root_token) {
-        buf[qlen++] = root_token;
-    }
+    const uint32_t qlen = root_query(ctx->cfg, history_tail, tail_len, root_token, buf);
 
     SamQueryResult qr{};
     KimiFastStatus st = sam_grace_query(ctx, buf, qlen, &qr);
@@ -707,8 +813,7 @@ KimiFastStatus sam_grace_try_bypass(const SamGraceCtx* ctx,
     }
 
     uint32_t B = std::min(std::max(budget_B, 2u), DSPARK_MAX_TREE_NODES);
-    std::vector<PoolNode> pool;
-    pool.reserve(32u);
+    NodePool pool;
     pool.push_back(PoolNode{root_token, -1, 0u, 1.0f, 1.0f, 0u});
 
     for (uint32_t b = 0u; b < qr.num_branches; ++b) {
@@ -721,6 +826,7 @@ KimiFastStatus sam_grace_try_bypass(const SamGraceCtx* ctx,
                          ? br.prob
                          : std::max(0.35f, br.prob * std::pow(0.95f, float(k)));
             parent = find_or_add_pool(pool, parent, br.tokens[k], step_p, 1u);
+            if (parent < 0) break;
         }
     }
 
@@ -767,10 +873,9 @@ KimiFastStatus sam_grace_fuse_tree(const SamGraceCtx* ctx,
     uint32_t B = std::min(std::max(budget_B, 1u), DSPARK_MAX_TREE_NODES);
 
     // 1) Seed candidate pool with all existing DSpark tree nodes (deduped).
-    std::vector<PoolNode> pool;
-    pool.reserve(64u);
+    NodePool pool;
     pool.push_back(PoolNode{in_out_tree->tokens[0], -1, 0u, 1.0f, 1.0f, 0u});
-    std::vector<int32_t> orig_to_pool(in_out_tree->num_nodes, 0);
+    int32_t orig_to_pool[DSPARK_MAX_TREE_NODES] = {};
     for (uint32_t i = 1u; i < in_out_tree->num_nodes; ++i) {
         int32_t p = in_out_tree->parents[i];
         if (p < 0 || static_cast<uint32_t>(p) >= i) return KIMI_FAST_ERR_INVALID_ARG;
@@ -779,16 +884,8 @@ KimiFastStatus sam_grace_fuse_tree(const SamGraceCtx* ctx,
                                            in_out_tree->draft_prob[i], 0u);
     }
 
-    // Build suffix buffer ending at root_token.
     uint32_t root_buf[65];
-    uint32_t copy_n = std::min(tail_len, 64u);
-    if (copy_n > 0u && history_tail) {
-        std::memcpy(root_buf, history_tail + (tail_len - copy_n), copy_n * sizeof(uint32_t));
-    }
-    uint32_t root_qlen = copy_n;
-    if (root_qlen == 0u || root_buf[root_qlen - 1u] != in_out_tree->tokens[0]) {
-        root_buf[root_qlen++] = in_out_tree->tokens[0];
-    }
+    const uint32_t root_qlen = root_query(ctx->cfg, history_tail, tail_len, in_out_tree->tokens[0], root_buf);
 
     uint32_t best_match_len = 0u;
 
@@ -807,6 +904,7 @@ KimiFastStatus sam_grace_fuse_tree(const SamGraceCtx* ctx,
                                  ? br.prob
                                  : std::max(0.30f, br.prob * std::pow(0.94f, float(k)));
                     parent = find_or_add_pool(pool, parent, br.tokens[k], step_p, 1u);
+                    if (parent < 0) break;
                 }
             }
         }
@@ -821,6 +919,7 @@ KimiFastStatus sam_grace_fuse_tree(const SamGraceCtx* ctx,
             for (uint32_t k = 0u; k < max_d; ++k) {
                 const float step_p = (k == 0u) ? base_p : std::max(0.30f, base_p * std::pow(0.94f, float(k)));
                 parent = find_or_add_pool(pool, parent, sk.tokens[k], step_p, 1u);
+                if (parent < 0) break;
             }
         }
     }
@@ -828,7 +927,7 @@ KimiFastStatus sam_grace_fuse_tree(const SamGraceCtx* ctx,
     // 3) Leaf Tail-Stitching: stretch the highest-probability DSpark leaf past depth 7!
     if (ctx->cfg.enable_tail_stitch && in_out_tree->num_nodes >= 2u) {
         // Find leaf with highest path_prob among deepest/strongest nodes in original DSpark tree.
-        std::vector<uint8_t> has_child(in_out_tree->num_nodes, 0u);
+        uint8_t has_child[DSPARK_MAX_TREE_NODES] = {};
         for (uint32_t i = 1u; i < in_out_tree->num_nodes; ++i) {
             has_child[in_out_tree->parents[i]] = 1u;
         }
@@ -871,6 +970,7 @@ KimiFastStatus sam_grace_fuse_tree(const SamGraceCtx* ctx,
                                  ? br.prob
                                  : std::max(0.35f, br.prob * std::pow(0.95f, float(k)));
                     parent = find_or_add_pool(pool, parent, br.tokens[k], step_p, 2u);
+                    if (parent < 0) break;
                 }
             }
         }

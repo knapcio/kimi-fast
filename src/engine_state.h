@@ -9,10 +9,16 @@
 #include "kimi_pack_bridge.h"
 #include "turbo_boot.h"
 #include "z2b_boot.h"
+#include "startup_digest.h"
+#include "remote_kv_cache.h"
 #include "kimi_turbo.cuh"
 #include "kimi_dspark_tree.h"
 #include "kimi_spec_boost_v7.h"
+#include "../spec_boost_v7/c1_draft_prime.hpp"
 #include "../spec_boost_v7/copy_index.hpp"
+#include "../spec_boost_v7/seq_irls.hpp"
+#include "../spec_boost_v7/seq_sam.hpp"
+#include "../spec_boost_v7/session_history.hpp"
 #include "../kernels_v5/kda_mla_v5.cuh"
 #include "../kernels_v5/moe_prefill_full.cuh"
 #include "../ctx_v6/kimi_ctx_v6.h"
@@ -34,6 +40,7 @@
 #include <iterator>
 #include <new>
 #include <string>
+#include <type_traits>
 #include <vector>
 
 namespace kimi {
@@ -70,49 +77,105 @@ static constexpr uint32_t SHARDED_PF_2STAGE_MIN_KV = 16384u;
 // tree and its collectives are rank-replicated): StartupDigest sched_ready bit 24, masked from the NVMe fingerprint.
 static constexpr bool KIMI_DSPARK_DRAFT_W6A8 = true;
 
+// Scope of the DSpark margin-IRLS acceptance estimator (compile time, `-DKIMI_IRLS_PER_SEQ=0|1`, default 1).
+// 1: every scheduler sequence owns an estimator that starts from the warm prior at acquire and learns only from its
+// own verified steps, so a C=1 request's draft trees, verify widths and step boundaries depend only on its own tokens.
+// 0: one estimator in the DSpark context is fed by every request (and refit once per batch step at C>1).
+// Drafting only; StartupDigest spec_dyn_m bit 26, masked from the NVMe fingerprint.
+#ifndef KIMI_IRLS_PER_SEQ
+#define KIMI_IRLS_PER_SEQ 1
+#endif
+constexpr auto kRawIrlsPerSeq = (KIMI_IRLS_PER_SEQ);
+static_assert(std::is_integral<std::remove_cv_t<decltype(kRawIrlsPerSeq)>>::value &&
+                  !std::is_same<std::remove_cv_t<decltype(kRawIrlsPerSeq)>, bool>::value &&
+                  (kRawIrlsPerSeq == 0 || kRawIrlsPerSeq == 1),
+              "KIMI_IRLS_PER_SEQ must be the integer constant 0 or 1");
+static constexpr bool kIrlsPerSeq = kRawIrlsPerSeq != 0;
+
+// C=1 drafting after a sequence was not alone (compile time, `-DKIMI_C1_RESUME_DRAFT=0|1`, default 1). 1: when a
+// sequence returns to the C=1 fast path, its drafter context restarts empty at the committed position and DSpark
+// drafting continues. 0: it restarts only after a C=1 wide copy, otherwise the sequence decodes one token per step
+// for the rest of the request. Changes verify widths, so StartupDigest spec_dyn_m bit 29 (masked from the NVMe
+// fingerprint).
+#ifndef KIMI_C1_RESUME_DRAFT
+#define KIMI_C1_RESUME_DRAFT 1
+#endif
+constexpr auto kRawC1ResumeDraft = (KIMI_C1_RESUME_DRAFT);
+static_assert(std::is_integral<std::remove_cv_t<decltype(kRawC1ResumeDraft)>>::value &&
+                  !std::is_same<std::remove_cv_t<decltype(kRawC1ResumeDraft)>, bool>::value &&
+                  (kRawC1ResumeDraft == 0 || kRawC1ResumeDraft == 1),
+              "KIMI_C1_RESUME_DRAFT must be the integer constant 0 or 1");
+static constexpr bool kC1ResumeDraft = kRawC1ResumeDraft != 0;
+
+// C=1 SAM history convention (compile time, `-DKIMI_SAM_COMMITTED_HISTORY=0|1`, default 1). 1: the session history
+// holds exactly the committed tokens (spec_boost_v7/session_history.hpp); one-row steps append their root, a return
+// to C=1 rebuilds without the pending root, and SAM queries always append the root. 0: the older history (the
+// rebuild ingests the pending root, one-row steps append nothing, queries skip a root equal to the last token).
+// Changes draft proposals, so StartupDigest spec_dyn_m bit 31 (masked from the NVMe fingerprint).
+#ifndef KIMI_SAM_COMMITTED_HISTORY
+#define KIMI_SAM_COMMITTED_HISTORY 1
+#endif
+constexpr auto kRawSamCommittedHistory = (KIMI_SAM_COMMITTED_HISTORY);
+static_assert(std::is_integral<std::remove_cv_t<decltype(kRawSamCommittedHistory)>>::value &&
+                  !std::is_same<std::remove_cv_t<decltype(kRawSamCommittedHistory)>, bool>::value &&
+                  (kRawSamCommittedHistory == 0 || kRawSamCommittedHistory == 1),
+              "KIMI_SAM_COMMITTED_HISTORY must be the integer constant 0 or 1");
+static constexpr bool kSamCommittedHistory = kRawSamCommittedHistory != 0;
+
+// Per-sequence SAM copy drafting (compile time, `-DKIMI_BATCH_SAM_DRAFT=0|1`, default 1; spec_boost_v7/seq_sam.hpp).
+// 1: every scheduler sequence owns a SAM / skeleton-SAM index of its committed tokens. Batched steps (C=2..16) fuse
+// its continuation into the sequence's DSpark tree with the C=1 scoring at the rows the step allotted it, and the
+// C=1 path reads and feeds the same index, so a return to C=1 no longer rebuilds the session from the whole history.
+// 0: batched steps draft DSpark rows only and the C=1 path keeps one engine session, rebuilt at every switch. Needs
+// the committed-only history (KIMI_SAM_COMMITTED_HISTORY=1); otherwise off. Changes draft trees and therefore
+// verify rows, so StartupDigest opt_flags bit 10 (masked from the NVMe fingerprint).
+#ifndef KIMI_BATCH_SAM_DRAFT
+#define KIMI_BATCH_SAM_DRAFT 1
+#endif
+constexpr auto kRawBatchSamDraft = (KIMI_BATCH_SAM_DRAFT);
+static_assert(std::is_integral<std::remove_cv_t<decltype(kRawBatchSamDraft)>>::value &&
+                  !std::is_same<std::remove_cv_t<decltype(kRawBatchSamDraft)>, bool>::value &&
+                  (kRawBatchSamDraft == 0 || kRawBatchSamDraft == 1),
+              "KIMI_BATCH_SAM_DRAFT must be the integer constant 0 or 1");
+static constexpr bool kBatchSamDraft = kRawBatchSamDraft != 0 && kSamCommittedHistory;
+
+// Wide-copy gate (compile time, `-DKIMI_WIDE_COPY_GATE=0|1`, default in sched_v7/sched_v7.h): 1 verifies a copy as
+// a wide 17..64-row step only once the committed tail follows its source for spec_boost::copy_gate_min_match tokens
+// (spec_boost_v7/copy_index.hpp); 0 bets on every proposal as before. Changes the verify shapes every rank executes,
+// so SCHED_V7_DECISION_POLICY_VERSION differs between the settings.
+constexpr auto kRawWideCopyGate = (KIMI_WIDE_COPY_GATE);
+static_assert(std::is_integral<std::remove_cv_t<decltype(kRawWideCopyGate)>>::value &&
+                  !std::is_same<std::remove_cv_t<decltype(kRawWideCopyGate)>, bool>::value &&
+                  (kRawWideCopyGate == 0 || kRawWideCopyGate == 1),
+              "KIMI_WIDE_COPY_GATE must be the integer constant 0 or 1");
+static constexpr bool kWideCopyGate = kRawWideCopyGate != 0;
+
+// Checks of the per-sequence SAM wiring at the engine call sites (`-DKIMI_SEQ_SAM_CHECKS=1`; default 0 compiles them
+// out): fusion only on an index that holds exactly the committed tokens, SAM masks only on rows of the tree, the
+// bound C=1 index belongs to the sequence being stepped.
+#ifndef KIMI_SEQ_SAM_CHECKS
+#define KIMI_SEQ_SAM_CHECKS 0
+#endif
+#if KIMI_SEQ_SAM_CHECKS
+#define KIMI_SEQ_SAM_CHECK(cond)                                                                       \
+    do {                                                                                               \
+        if (!(cond)) {                                                                                 \
+            std::fprintf(stderr, "[kimi_fast] per-sequence SAM check failed: %s (%s:%d)\n", #cond,     \
+                         __FILE__, __LINE__);                                                          \
+            std::abort();                                                                              \
+        }                                                                                              \
+    } while (0)
+#else
+#define KIMI_SEQ_SAM_CHECK(cond) do { (void)sizeof(cond); } while (0)
+#endif
+
 // TP6 DSpark fc row split of the sharded projection + fc_allgather: ranks 0..1 own 1216 rows, ranks 2..5 own 1184.
 inline uint32_t dspark_fc_tp6_offset(uint32_t rank) { return (rank < 2u) ? rank * 1216u : 2432u + (rank - 2u) * 1184u; }
 inline uint32_t dspark_fc_tp6_count(uint32_t rank) { return (rank < 2u) ? 1216u : 1184u; }
 
-// Startup cross-rank handshake digest (prevents silent collective desync across 6 Sparks!)
-struct StartupDigest {
-    uint64_t magic;
-    uint32_t world_size;
-    uint32_t num_layers;
-    uint32_t tp6_sharded_moe_dense;
-    uint32_t dspark_loaded;  // Bits 0..2: loaded, confidence weight, confidence bias.
-    uint32_t max_context;
-    uint32_t spec_budget_B;
-    uint32_t spec_width_W;
-    uint32_t spec_depth_D;
-    uint32_t spec_beam_passes;
-    uint32_t dspark_nvfp4;
-    uint32_t dspark_dinkelbach;
-    uint32_t sam_enabled;
-    uint32_t sam_bypass;
-    uint32_t sam_ready;
-    uint32_t temp_bits;
-    uint32_t seed_lo;
-    uint32_t seed_hi;
-    uint32_t use_prefill_v7;
-    uint32_t sched_ready;
-    uint32_t max_concurrency;
-    uint32_t sharded_kv;
-    uint32_t kv_pool_tokens;
-    uint32_t debug_bcast_tree;
-    uint32_t opt_flags;
-    uint32_t pf_v7_chunk_m;
-    uint32_t kda_slab_slots;
-    uint32_t spec_dyn_m;
-    uint32_t spec_dyn_m4_bits;
-    uint32_t spec_dyn_m8_bits;
-    int32_t  decode_split_shared;
-    uint32_t batch_digest_interval;
-    uint32_t batch_spec_cfg;
-};
-static_assert(sizeof(StartupDigest) == 136u, "StartupDigest wire size must remain 136 bytes");
-static constexpr uint64_t KIMI_V8_DIGEST_MAGIC  = 0x4B494D4956383137ull;  // "KIMIV817" (wire handshake)
-static constexpr uint64_t KIMI_V8_NVME_FP_MAGIC = 0x4B494D4956383037ull;  // "KIMIV807" (persistent L2 cache compat)
+// Startup cross-rank handshake digest and NVMe fingerprint input: StartupDigest in startup_digest.h.
+static_assert(KIMI_NUM_LAYERS <= 32u * kStartupDigestLayerWords, "StartupDigest per-layer bitmaps are too small");
+
 // Captured decode graphs fork work onto the high-priority stream_side. With flags = 0 a graph runs every node at
 // the priority of its launch stream (stream_main) and ignores the per-node priorities recorded at capture.
 // Scheduling only; outputs are unchanged.
@@ -217,7 +280,7 @@ struct BatchStepGpuMeta {
     uint32_t b_cap;
     uint32_t s_cap;
     uint32_t has_tree_spec;
-    uint32_t _pad_f2;
+    uint32_t c1_kv_epoch;  // C=1 sharded pass with KIMI_REMOTE_KV_CACHE: cache epoch (remote_kv_cache.h), else 0
 };
 
 
@@ -232,6 +295,11 @@ struct BatchSeqMeta {
     uint32_t              generated = 0u;
     uint32_t              prefix_hit_tokens = 0u;
     uint32_t              prefill_pos = 0u;
+    // Concurrent prefill slices granted to other sequences since this sequence's last prefill slice (identical on
+    // every rank; sched_v7/prefill_pick.h).
+    uint32_t              pf_waited = 0u;
+    // Served concurrent prefill slices left before a refused prefill candidate ranks with the others again.
+    uint32_t              pf_deferred = 0u;
     uint32_t              nvme_spilled_blocks = 0u;
     uint32_t              next_input_token = 0u;
     uint32_t              top_logprobs = 0u;
@@ -243,6 +311,9 @@ struct BatchSeqMeta {
     spec_boost::CopyIndex copy_index;
     uint32_t copy_tokens[KIMI_MAX_VERIFY_ROWS - 1u]{};
     uint32_t copy_history_len = 0, copy_count = 0;
+    // Proposal and gate verdict at copy_history_len (rank 0; the step log prints it). Derived from all_tokens like
+    // copy_count, so nothing here needs carrying across the C=1 / batched paths.
+    spec_boost::CopyBet copy_bet{};
     bool resume_c1 = false;
     bool     projected_taps = false;
     int32_t  dspark_slot        = -1;   // -1 = unallocated; 0..DSPARK_MULTI_KV_SLOTS-1
@@ -444,7 +515,13 @@ struct BatchExecArena {
     uint32_t* d_tap_src_row       = nullptr;      // [16]
     uint32_t* d_tap_dst_slot      = nullptr;      // [16]
     uint32_t* d_tap_dst_pos       = nullptr;      // [16]
-    void*          dspark_taps_ptr = nullptr;     // Lazy 5.47 MiB slab (0 B when KIMI_FAST_BATCH_SPEC=0)
+#if KIMI_REMOTE_KV_CACHE
+    // C=1 sharded pass KV cache: pool rows follow the unique rows in gathered_kv, state block after the above.
+    // rkv_wanted is set by the engine before alloc (a sharded multi-rank mesh, where the C=1 sharded pass runs).
+    rkv::ArenaView rkv;
+    bool           rkv_wanted = false;
+#endif
+    void*          dspark_taps_ptr = nullptr;     // 13.1 MiB slab, reserved at startup (0 B when KIMI_FAST_BATCH_SPEC=0)
     __nv_bfloat16* dspark_taps     = nullptr;     // [5, 16, 7168] BF16 (1.09 MiB)
     __nv_bfloat16* dspark_acc_taps = nullptr;     // [8, 5, 8, 7168] BF16 (4.38 MiB)
 
@@ -570,6 +647,29 @@ void launch_c1_commit_staged_kv_to_sched(
     uint32_t world_size, uint32_t rank, uint32_t max_local_pages,
     __nv_bfloat16* mla_slab, __nv_bfloat16* dsa_slab, cudaStream_t st);
 
+// Interior KDA checkpoints of one C=1 prefill pass (sched_v7_c1_prefill_pass, sched_v7/prefill_plan.h): after `rows[i]`
+// rows of the pass, the recurrent state and conv history of every KDA layer are copied into scheduler KDA slot
+// `slots[i]`, reserved before the pass on every rank.
+struct PrefillKdaCkpts {
+    static constexpr uint32_t kMax = 3u;
+    uint32_t n = 0u;
+    uint32_t rows[kMax]  = {};
+    uint32_t slots[kMax] = {};
+};
+
+// Test only (`-DKIMI_PREFILL_ONE_PASS_FORCE_REDO=N`, default 0 = compiled out; needs KIMI_PREFILL_ONE_PASS=1): every
+// N-th merged C=1 prefill pass counts as row-coupled on every rank, so the engine redoes it with the chunk plan. The
+// count is of merged passes, which run in lockstep, so all ranks force the same passes. Rank 0 logs each forced redo
+// and the total at kimi_fast_free. StartupDigest config_flags bit 4 and N in bits 16..31.
+#ifndef KIMI_PREFILL_ONE_PASS_FORCE_REDO
+#define KIMI_PREFILL_ONE_PASS_FORCE_REDO 0
+#endif
+static_assert(KIMI_PREFILL_ONE_PASS_FORCE_REDO >= 0 && KIMI_PREFILL_ONE_PASS_FORCE_REDO <= 65535,
+              "KIMI_PREFILL_ONE_PASS_FORCE_REDO must be 0 or a period N in 1..65535 (StartupDigest config_flags)");
+#if KIMI_PREFILL_ONE_PASS_FORCE_REDO && !KIMI_PREFILL_ONE_PASS
+#error "KIMI_PREFILL_ONE_PASS_FORCE_REDO needs KIMI_PREFILL_ONE_PASS=1"
+#endif
+
 struct KimiEngine {
     KimiFastConfig cfg{};
     uint32_t num_layers = KIMI_NUM_LAYERS;
@@ -613,20 +713,68 @@ struct KimiEngine {
     static constexpr uint32_t conc_pf_dec_burst = 4u;
     uint32_t conc_pf_dec_budget   = 0u;     // Lockstep decode-burst counter across all ranks
     uint32_t conc_pf_short_rr     = 0u;     // Lockstep round-robin cursor for short-tail peers
+    // A C=1 prefill returns to the caller after every page-aligned chunk. Between two such calls the engine-owned
+    // single-sequence working state (KDA/conv scratch, ctx_pools, the C=1 DSpark context and SAM session, pending
+    // drafter taps) still holds exactly what the sequence's own earlier chunks left, so the next call continues the
+    // same run: same chunk plan, same kernels, no state restore. The record is identical on every rank (set and
+    // cleared only by lockstep operations): every batch step clears it on entry and only a C=1 prefill of `sid` that
+    // returns before the end of the prompt (or with an agreed pre-forward rejection) sets it again; releasing `sid`
+    // clears it. Admitting another sequence leaves it alone: acquire touches scheduler pools and the new sequence's
+    // tables only.
+    // The run does not rely on those clears alone: it also records the working-state stamp (c1_work_gen) it left, and
+    // continues only if the stamp is unchanged, i.e. no writer of that state ran on this rank since it paused.
+    struct C1PrefillRun {
+        uint32_t sid        = SCHED_INVALID_SEQ;
+        uint32_t origin_pos = 0u;  // prefill position at which the run's first call started
+        uint32_t max_chunk  = 0u;  // chunk bound fixed at that first call
+        uint64_t work_gen   = 0u;  // c1_work_gen after the run's last write
+        bool     no_merge   = false;  // a merged pass of this run was redone: the rest takes the chunk plan
+    };
+    C1PrefillRun c1_pf_run;
+    // MLA layers of the last pass with interior KDA checkpoints that ran a row-coupled path (PrefillV7RunArgs::
+    // out_row_coupled); reset by that pass.
+    uint32_t pf_row_coupled = 0u;
+    // Scheduler replicated head-page counters last seen by the rank-0 release log, and the number of changes seen.
+    uint64_t repl_logged_evictions = 0u;
+    uint64_t repl_logged_fallbacks = 0u;
+    uint64_t repl_logged_long      = 0u;
+    uint64_t repl_log_changes      = 0u;
+#if KIMI_PREFILL_ONE_PASS_FORCE_REDO
+    uint64_t pf_merged_passes = 0u;   // merged passes voted on so far (lockstep on every rank)
+    uint64_t pf_forced_redos  = 0u;   // of those, forced to count as row-coupled
+    uint32_t pf_vote_sid      = 0u;   // sequence and length of the merged pass being voted on (for the log)
+    uint32_t pf_vote_len      = 0u;
+#endif
+    // Stamp of the single-sequence working state. Every function that writes it calls touch_c1_work() first: the
+    // forwards (exec_prefill_local, exec_verify_local, exec_commit_local, exec_prefill_sharded_v8,
+    // exec_batched_forward_v8) and the restores (sync_kda_slot_to_engine, sync_sched_pages_to_ctx_pools,
+    // reset_dspark_ctx). That covers the single-session API (prefill / verify / commit, on rank 0 and on followers),
+    // C=1 decode, wide and isolated copies, the concurrent prefill slice, decode bursts and batched steps. These run
+    // in lockstep, so whether the stamp moved since a run paused is the same on every rank.
+    uint64_t c1_work_gen = 0u;
+#if KIMI_REMOTE_KV_CACHE
+    // C=1 sharded pass KV cache: continues only across consecutive C=1 decode steps of one sequence with no other
+    // writer of the working state in between (remote_kv_cache.h).
+    rkv::Ticket rkv_ticket;
+#endif
+    void touch_c1_work() {
+        ++c1_work_gen;
+        c1_pf_run = C1PrefillRun{};
+    }
 
     // v8 Continuous Batching (C=1..16) + 1M-3M 6-Way Sharded BF16 KV + 256-Tok Radix Prefix Cache!
     SchedEngine*   sched = nullptr;
     BatchExecArena batch_arena;
     bool           batch_arena_ptrs_bound = false;
     BatchSeqMeta   batch_seqs[SCHED_MAX_SEQS];
+    spec_boost::SeqIrlsTable<SCHED_MAX_SEQS> irls_table;  // Used only with kIrlsPerSeq
     uint32_t       max_concurrency      = KIMI_BATCH_MAX_CONCURRENCY;
     uint32_t       kv_pool_tokens       = 262144u;
     uint32_t       max_context_tokens   = 262144u;
     uint32_t       max_seq_pages        = 1024u;
     bool           sharded_kv           = false;
     uint32_t       c1_mirror_seq_id     = SCHED_INVALID_SEQ;
-    uint32_t       dspark_primed_seq_id = SCHED_INVALID_SEQ;
-    uint32_t       dspark_primed_kv_len = 0u;
+    spec_boost::C1DraftPrime c1_prime;
     uint64_t       batch_step_seq       = 0ull;
 
     // Opt-in L2 NVMe Prefix-Tree Block Cache (disabled unless KIMI_FAST_NVME_CACHE_DIR is set)
@@ -665,6 +813,14 @@ struct KimiEngine {
     };
     std::vector<BatchDecodeGraphEntry> batch_graphs;
     uint64_t batch_graph_tick = 0ull;
+    // Rank-local observability only: no cache, sync or launch decision reads these.
+    struct GraphCacheStats {
+        uint64_t captures   = 0ull;
+        uint64_t replays    = 0ull;
+        uint64_t capture_us = 0ull;  // host time in stream capture + instantiate
+    };
+    GraphCacheStats c1_graph_stats;     // C1ShardedPass (C=1, > 2048 keys)
+    GraphCacheStats batch_graph_stats;  // batched decode body
 
     void invalidate_batch_decode_graphs() {
         for (auto& e : batch_graphs) {
@@ -674,10 +830,7 @@ struct KimiEngine {
         batch_graphs.clear();
     }
 
-    void invalidate_dspark_prime() {
-        dspark_primed_seq_id = SCHED_INVALID_SEQ;
-        dspark_primed_kv_len = 0u;
-    }
+    void invalidate_dspark_prime() { c1_prime.invalidate(); }
 
     size_t wide_kda_extra_per_layer = 0u;
     bool wide_results = false;
@@ -698,14 +851,24 @@ struct KimiEngine {
         if (m.copy_history_len != m.all_tokens.size()) {
             uint32_t src = 0;
             m.copy_history_len = uint32_t(m.all_tokens.size());
-            m.copy_count = m.copy_index.propose(m.all_tokens, SCHED_MAX_BATCH_ROWS, src);
-            if (m.copy_count) {
-                std::copy_n(m.all_tokens.data() + src, m.copy_count - 1, m.copy_tokens);
+            m.copy_bet = {};
+            m.copy_bet.rows = m.copy_index.propose(m.all_tokens, SCHED_MAX_BATCH_ROWS, src);
+            if (m.copy_bet.rows) {
+                std::copy_n(m.all_tokens.data() + src, m.copy_bet.rows - 1, m.copy_tokens);
+                m.copy_bet.source = spec_boost::CopyBet::index;
+                m.copy_bet.match = spec_boost::copy_back_match(m.all_tokens.data(), m.copy_history_len, src,
+                                                               spec_boost::CopyIndex::max_rows);
             } else {
-                const uint32_t n = sam_grace_wide_copy(sam_ctx, m.all_tokens.data(), m.copy_history_len,
-                                                      m.copy_tokens, SCHED_MAX_BATCH_ROWS - 1u, c1_mirror_seq_id == sid);
-                if (n) m.copy_count = n + 1u;
+                // The session is read only when it is this sequence's (the C=1 mirror); otherwise only the (empty)
+                // corpus is, so no other sequence's index is touched.
+                const bool own = c1_mirror_seq_id == sid;
+                const uint32_t n = sam_grace_wide_copy(own ? c1_sam() : sam_ctx, m.all_tokens.data(),
+                                                      m.copy_history_len, m.copy_tokens, SCHED_MAX_BATCH_ROWS - 1u, own,
+                                                      &m.copy_bet.match);
+                if (n) m.copy_bet = {n + 1u, m.copy_bet.match, spec_boost::CopyBet::sam, false};
             }
+            // A held index proposal does not fall back to SAM: the step stays narrow.
+            m.copy_count = spec_boost::copy_gate_rows(m.copy_bet, kWideCopyGate);
         }
         return std::min(limit, m.copy_count);
     }
@@ -780,6 +943,8 @@ struct KimiEngine {
     KimiLogprobShard*  h_pinned_lp_shards = nullptr;
     uint32_t           single_top_logprobs = 0u;
     std::vector<KimiTokenLogprob> last_step_logprobs;
+    // Follower command payload buffer, reserved before the final startup vote (kimi_fast_run_follower).
+    std::vector<uint32_t> follower_tok_buf;
 
     float**         d_eng_kda_ptrs = nullptr;
     __nv_bfloat16** d_eng_conv_ptrs = nullptr;
@@ -806,11 +971,19 @@ struct KimiEngine {
     SamGraceCtx*          sam_ctx = nullptr;
     bool                  sam_enabled = true;
     bool                  sam_bypass_enabled = true;
-    std::vector<uint32_t> session_tokens;
+    spec_boost::SessionHistory session{kSamCommittedHistory};
+    // kBatchSamDraft: one index per scheduler sequence (batched drafting and the C=1 path); c1_sam_sid is the
+    // sequence whose index the C=1 path reads and feeds, SCHED_INVALID_SEQ for the engine session above.
+    spec_boost::SeqSamTable<SCHED_MAX_SEQS> seq_sams;
+    uint32_t              c1_sam_sid = SCHED_INVALID_SEQ;
+    spec_boost::SeqSamObs pending_c1_sam{};  // C=1 SAM observation, fed at the step's scheduler commit
     DSparkDraftTree       prev_draft_tree{};
     bool                  has_prev_draft_tree = false;
+    // Margin-IRLS estimator the current C=1 draft reads and its verify feeds (null = the DSpark context's own).
+    DSparkAcceptanceEstimator* c1_irls = nullptr;
     struct PendingC1IrlsObs {
         bool            valid = false;
+        DSparkAcceptanceEstimator* est = nullptr;
         DSparkDraftTree tree{};
         uint32_t        acc_draft[KIMI_MAX_DECODE_M] = {};
         uint32_t        acc_path[KIMI_MAX_DECODE_M]  = {};
@@ -828,6 +1001,67 @@ struct KimiEngine {
     }
     uint32_t dspark_tap_layer(uint32_t ti) const { return dspark.tap_layers[ti]; }
     uint32_t dspark_budget_B() const { return dspark_cfg.budget_B; }
+    DSparkAcceptanceEstimator* seq_irls(uint32_t sid) { return irls_table.select(kIrlsPerSeq, true, sid); }
+
+    // The bound sequence's own index (kBatchSamDraft), or null for the engine session. Joins its prefix ingest.
+    spec_boost::SeqSam* c1_seq_sam() { return seq_sams.get(c1_sam_sid); }
+    // Whether the bound sequence has its own index, without waiting for its prefix ingest (the C=1 writers of the
+    // engine session only need to know they are not in use; a prefill pass must not wait for the ingest).
+    bool c1_has_seq_sam() const { return seq_sams.attached(c1_sam_sid); }
+    // The SAM context the C=1 path queries (bypass, fusion, wide-copy fallback). A sequence's own index is queried
+    // only while it holds exactly the committed tokens (all_tokens minus the pending root); during a catch-up the
+    // C=1 path drafts without SAM. Both sides of the test are identical on every rank.
+    SamGraceCtx* c1_sam() {
+        if (!c1_has_seq_sam()) return sam_ctx;
+        const auto& m = batch_seqs[c1_sam_sid];
+        return spec_boost::seq_sam_c1_query(seq_sams, c1_sam_sid, m.in_decode, m.all_tokens.size());
+    }
+    spec_boost::SessionHistory& c1_history() {
+        auto* s = c1_seq_sam();
+        return s ? s->history : session;
+    }
+    // Scheduler sequence `sid` enters the C=1 path: from now on it queries the sequence's own index. False (the
+    // engine session stays in use) when the sequence has none.
+    bool bind_seq_sam(uint32_t sid) {
+        c1_sam_sid = seq_sams.attached(sid) ? sid : SCHED_INVALID_SEQ;
+        return c1_sam_sid != SCHED_INVALID_SEQ;
+    }
+    // A C=1 prefill that starts at m.prefill_pos > 0 (prefix hit, or entry mid-prefill): the engine session is
+    // re-ingested from the prompt prefix; a sequence's own index got its cached prefix at acquire (helper thread) and
+    // the rest at the prefill commits.
+    void c1_sam_prompt_prefix(const BatchSeqMeta& m) {
+        if (c1_has_seq_sam()) return;
+        session.reset(sam_ctx);
+        session.append(sam_ctx, m.prompt_tokens.data(), m.prefill_pos);
+    }
+    // A prefill chunk of `m` was finalized by the scheduler: advance the prefill position and catch the sequence's
+    // own index up (at most kSeqSamPrefillTokens per chunk, against seconds of GPU work). The first call joins the
+    // prefix ingest queued at acquire, which ran during the pass.
+    void prefill_chunk_committed(BatchSeqMeta& m, uint32_t chunk) {
+        m.prefill_pos += chunk;
+        if (auto* s = seq_sams.get(m.seq_id)) s->sync(m.prompt_tokens, m.prefill_pos, spec_boost::kSeqSamPrefillTokens);
+    }
+    // A C=1 decode step of `sid` committed in the scheduler and all_tokens holds its tokens: feed the staged SAM
+    // observation and ingest the new tokens plus one C=1 slice of any older lag.
+    void c1_step_committed(uint32_t sid) {
+        auto* s = seq_sams.get(sid);
+        KIMI_SEQ_SAM_CHECK(!s || c1_sam_sid == sid);
+        KIMI_SEQ_SAM_CHECK(!pending_c1_sam.valid || spec_boost::sam_mask_in_tree(pending_c1_sam.mask,
+                                                                                 pending_c1_sam.num_nodes));
+        if (s) spec_boost::seq_sam_c1_commit(*s, pending_c1_sam, batch_seqs[sid].all_tokens,
+                                             uint32_t(batch_seqs[sid].all_tokens.size() - 1u));
+        pending_c1_sam.valid = false;
+    }
+    // The highest position the sequence can commit (spec_boost::seq_committed_bound): the SAM history holds at most
+    // this many tokens and all_tokens one more, both reserved at acquire.
+    uint32_t seq_token_bound(uint32_t n_prompt) const {
+        return spec_boost::seq_committed_bound(n_prompt, max_seq_pages, SCHED_PAGE_TOKENS);
+    }
+    uint32_t active_seq_count() const {
+        uint32_t n = 0u;
+        for (const auto& m : batch_seqs) n += m.active ? 1u : 0u;
+        return n;
+    }
 
     // Event-gated H2D staging (waits before overwriting ANY pinned H2D buffer: state, depths, abs_pos!)
     bool wait_h2d_pinned() {
@@ -916,7 +1150,10 @@ struct KimiEngine {
 
     // Called on every C=1 session start / prefix switch.
     void reset_dspark_ctx() {
+        touch_c1_work();
         if (dspark_ctx) dspark_tree_reset(dspark_ctx);
+        // Scheduler sequences carry their own estimator; the context's serves single-session API callers.
+        if (dspark_ctx && kIrlsPerSeq) dspark_tree_reset_acceptance_estimator(dspark_ctx);
         pending_dspark_taps = 0u;
         pending_dspark_ctx_preproj = false;
         last_verify_tap_preproj = false;
@@ -1130,7 +1367,7 @@ struct KimiEngine {
     void post_attn_prefetch(const LoadedLayer& L, uint32_t pf_cap, const void*& p, uint32_t& bytes) const;
     void record_moe_ffn_tail(const LoadedLayer& L, uint32_t l, cudaStream_t st, uint32_t rows, uint32_t max_groups,
                              __nv_bfloat16* prefix_ptr, const void* pf_next_attn, uint32_t pf_next_attn_b,
-                             ProfileAcc* prof, cudaEvent_t& e_cur);
+                             ProfileAcc* prof, cudaEvent_t& e_cur, bool allow_routed_fuse = true);
     void record_pass(cudaStream_t st, uint32_t max_m, uint32_t max_groups,
                      bool inplace_kda, bool tree_mla, bool with_head,
                      ProfileAcc* prof = nullptr, bool with_greedy_argmax = true);
@@ -1170,7 +1407,8 @@ struct KimiEngine {
                                            uint32_t start_pos, bool is_last_chunk,
                                            bool need_head, uint32_t* out_next_token,
                                            uint32_t top_logprobs = 0u,
-                                           bool capture_dspark = true);
+                                           bool capture_dspark = true,
+                                           const PrefillKdaCkpts* kda_ckpts = nullptr);
 
     // Continuous batching, sched_v7 sync & sharded KV decode (src/engine_batch.cu)
     bool ensure_batch_arena_ready(bool need_moe_sc = false);
@@ -1185,13 +1423,37 @@ struct KimiEngine {
         uint32_t upper_keys_bound, bool in_graph,
         __nv_bfloat16* out_unique_kv, cudaStream_t st,
         const uint32_t* d_ancestor_mask = nullptr);
+    void launch_uu_union(
+        uint32_t r0, uint32_t n_rows, uint32_t row_base,
+        const uint32_t* d_in_slots, const uint32_t* d_in_counts,
+        const uint32_t* d_seq_row_starts, cudaStream_t st,
+        const uint32_t* d_ancestor_mask);
+#if KIMI_REMOTE_KV_CACHE
+    // C=1 sharded pass: union, cache plan, gather of the misses into the pool and remap translation (one MLA layer).
+    cudaError_t launch_uu_delta_kv(
+        const __nv_bfloat16* mla_base, uint64_t page_stride, uint32_t max_local_pages,
+        uint32_t n_rows, const uint32_t* d_in_slots, const uint32_t* d_in_counts,
+        uint32_t upper_keys_bound, uint32_t mla_idx, cudaStream_t st);
+#endif
+#if KIMI_REMOTE_KV_CACHE_CHECK
+    // Check build: waits for the stream and prints the device check counters (src/engine_batch.cu). Fails (and
+    // stops the mesh) when the counters cannot be read.
+    KimiFastStatus rkv_check_report(const char* why, bool force);
+#endif
     bool sync_kda_slot_to_engine(uint32_t slot, cudaStream_t st);
     bool sync_engine_to_kda_slot(uint32_t slot, cudaStream_t st);
     bool sync_sched_pages_to_ctx_pools_sharded(uint32_t seq_id, uint32_t num_tokens, cudaStream_t st);
     bool sync_sched_pages_to_ctx_pools(uint32_t seq_id, uint32_t num_tokens, cudaStream_t st);
     bool sync_ctx_pools_range_to_sched(uint32_t seq_id, uint32_t start_pos, uint32_t count, cudaStream_t st);
     int32_t flush_c1_mirror_to_sched(cudaStream_t st);
-    int32_t sync_ctrl_status(int32_t local_status);
+    int32_t sync_ctrl_status(int32_t local_status, bool admission_recoverable = false);
+    // A sticky scheduler fault (sched_v7_fault_status) turns a local OK or ADMISSION into KIMI_BATCH_ERR_CUDA. Every
+    // runtime cross-rank agreement passes its local status through this, so none can succeed on a rank whose
+    // scheduler state may differ from its peers'.
+    int32_t with_sched_fault(int32_t rc) const {
+        const bool soft = (rc == KIMI_BATCH_OK || rc == KIMI_BATCH_ERR_ADMISSION);
+        return (soft && sched && sched_v7_fault_status(sched) != SCHED_OK) ? int32_t(KIMI_BATCH_ERR_CUDA) : rc;
+    }
     KimiFastStatus run_dynamic_ctx_v6_sharded_pass(uint32_t sid, const KimiStepState& eff_state, bool with_head);
     int32_t exec_batched_forward_v8(const uint32_t* active_seqs, uint32_t n_active,
                                     KimiBatchSeqResult* out_results);

@@ -1383,6 +1383,13 @@ bool PrefillV7Workspace::alloc_scratches(uint32_t mla_hgrp, size_t est_moe_sign_
         return false;
     }
 
+    // Required, not optional: whether a pass may merge (one-pass C=1 prefill) depends on it, and every rank must
+    // decide that alike, so a rank without it fails the workspace (an agreed failure) instead of planning alone.
+    if (cudaMalloc(&moe_sign_trace, size_t(KIMI_NUM_LAYERS) * 4u * sizeof(uint32_t)) != cudaSuccess) {
+        moe_sign_trace = nullptr;
+        free();
+        return false;
+    }
     if (cudaMalloc(&moe_sign_cache, est_moe_sign_bytes) == cudaSuccess) {
         moe_sign_cache_bytes = est_moe_sign_bytes;
     } else {
@@ -1432,6 +1439,7 @@ void PrefillV7Workspace::free() {
     sp_sc_buf   = nullptr;
     moe_sc.free();
     if (moe_sign_cache) { cudaFree(moe_sign_cache); moe_sign_cache = nullptr; }
+    if (moe_sign_trace) { cudaFree(moe_sign_trace); moe_sign_trace = nullptr; }
     moe_sign_cache_bytes = 0u;
     std::memset(moe_sign_cache_blobs, 0, sizeof(moe_sign_cache_blobs));
     std::memset(moe_sign_cache_mask,  0, sizeof(moe_sign_cache_mask));
@@ -2487,6 +2495,10 @@ struct PrefillChunk {
     PrefillV7Profile* prof{};
     const char* prof_mla_path{};
     uint32_t prof_mla_slabs{};
+    // MLA layers that ran a path whose result for a row can depend on the other rows of the chunk (the sharded
+    // callback path, union-tiled unabsorbed attention, selected-key MLA with its slab fallback); reported through
+    // args.out_row_coupled.
+    uint32_t row_coupled_paths{};
     uint64_t prof_mla_u_sum{};
     uint32_t prof_mla_u_cnt{};
     double dummy_ms{};
@@ -2505,6 +2517,10 @@ struct PrefillChunk {
             return KIMI_FAST_ERR_INVALID_ARG;
         }
         if (M == 0u || M > ws.cfg.max_chunk_m) return KIMI_FAST_ERR_INVALID_ARG;
+        if (args.kda_ckpt_count > PrefillV7RunArgs::kKdaCkptMax ||
+            (args.moe_sign_trace && args.num_layers > KIMI_NUM_LAYERS)) {
+            return KIMI_FAST_ERR_INVALID_ARG;
+        }
 
         // 64-bit overflow-safe position & capacity check
         sharded_mla = (args.sharded_mla_fn != nullptr);
@@ -3617,6 +3633,7 @@ struct PrefillChunk {
             }
         } else {
             prof_mla_path = "2s_full_unabs";
+            row_coupled_paths++;
             uint32_t worst_mask_words = (tile.sub_tot_kv + 63u) >> 6u;
             if (worst_mask_words == 0u) worst_mask_words = 1u;
             uint32_t mla_slab = static_cast<uint32_t>(ws.su_sc.max_mask_u64 / size_t(worst_mask_words));
@@ -3683,6 +3700,7 @@ struct PrefillChunk {
         init_mla_slab = (init_mla_slab / 64u) * 64u;
 
         prof_mla_path = tile.use_absorbed_sparse ? "2s_sel_abs" : "2s_sel_unabs";
+        row_coupled_paths++;
         uint32_t cur_slab_m = init_mla_slab;
         bool need_cb_fallback = (stage2_active_cap == 0u);
         for (uint32_t q0 = 0u; !need_cb_fallback && q0 < tile.sub_m; ) {
@@ -4145,6 +4163,7 @@ struct PrefillChunk {
                 }
             } else {
                 prof_mla_path = use_sharded_bulk ? "1s_unabs" : "loc_unabs";
+                row_coupled_paths++;
                 uint32_t worst_mask_words = (tile.sub_tot_kv + 63u) >> 6u;
                 if (worst_mask_words == 0u) worst_mask_words = 1u;
                 uint32_t mla_slab = static_cast<uint32_t>(ws.su_sc.max_mask_u64 / size_t(worst_mask_words));
@@ -4188,6 +4207,21 @@ struct PrefillChunk {
         return KIMI_FAST_OK;
     }
 
+    // KDA layer `kda_idx`'s share of the chunk's interior checkpoints: its layer in every checkpoint slot.
+    kimi_v7::KdaWyCheckpoints layer_kda_ckpts(uint32_t kda_idx) const {
+        static_assert(PrefillV7RunArgs::kKdaCkptMax == kimi_v7::KDA_WY_MAX_CKPTS, "one KDA checkpoint table size");
+        kimi_v7::KdaWyCheckpoints ck{};
+        ck.n = args.kda_ckpt_count;
+        for (uint32_t i = 0u; i < ck.n; i++) {
+            ck.rows[i]  = args.kda_ckpt_rows[i];
+            ck.state[i] = args.kda_ckpt_state[i]
+                ? args.kda_ckpt_state[i] + uint64_t(kda_idx) * PrefillV7RunArgs::kKdaCkptStateFloats : nullptr;
+            ck.conv[i]  = args.kda_ckpt_conv[i]
+                ? args.kda_ckpt_conv[i] + uint64_t(kda_idx) * PrefillV7RunArgs::kKdaCkptConvElems : nullptr;
+        }
+        return ck;
+    }
+
     KimiFastStatus run_attn_core(const kimi::LoadedLayer& L, uint32_t l, uint32_t sub_m,
                                  uint32_t kv_start_pos, uint32_t kda_idx, uint32_t mla_idx) {
         const uint32_t sub_tot_kv = kv_start_pos + sub_m;
@@ -4198,13 +4232,14 @@ struct PrefillChunk {
                 return KIMI_FAST_ERR_INVALID_ARG;
             }
             __nv_bfloat16* ch = args.conv_hist[kda_idx];
+            const kimi_v7::KdaWyCheckpoints ckpts = layer_kda_ckpts(kda_idx);
             tmr->record(prof ? prof->ms_kda_core : dummy_ms, [&]() {
                 ok = kimi_v7::launch_kda_wy_prefill_v7(
                     ws.q_raw, ws.k_raw, ws.v_raw, ws.g_raw, ws.fb_out, ws.b_out,
                     L.conv_q, L.conv_k, L.conv_v, L.dt_bias, L.a_log, L.o_norm,
                     ch, ch + 3u * 2048u, ch + 6u * 2048u,
                     args.kda_states[kda_idx], ws.attn_out, ws.attn_fp8, ws.attn_sc,
-                    sub_m, ws.kda_sc, st, kda_inter48_ovr);
+                    sub_m, ws.kda_sc, st, kda_inter48_ovr, ckpts.n > 0u ? &ckpts : nullptr);
             });
             if (!ok) return fail_cuda("kda_wy", l);
             return KIMI_FAST_OK;
@@ -4228,6 +4263,7 @@ struct PrefillChunk {
             return run_two_stage_mla(tile);
         } else if (sharded_mla && !use_sharded_bulk) {
             prof_mla_path = "sh_cb";
+            row_coupled_paths++;
             KimiFastStatus sh_st = KIMI_FAST_OK;
             tmr->record(prof ? prof->ms_mla_flash : dummy_ms, [&]() {
                 sh_st = args.sharded_mla_fn(
@@ -5353,7 +5389,8 @@ struct PrefillChunk {
                     ws.moe_f32, M, ws.moe_sc, st,
                     moe_tile_ptr, moe_tile_rows,
                     use_moe_rs_overlap ? &ov_cb : nullptr,
-                    moe_prewht_ovr, moe_postwht_ovr, sign_meta_ptr, L.moe_layout);
+                    moe_prewht_ovr, moe_postwht_ovr, sign_meta_ptr, L.moe_layout,
+                    args.moe_sign_trace ? args.moe_sign_trace + uint64_t(l) * 4u : nullptr);
             } else {
                 ok = (cudaMemsetAsync(ws.moe_f32, 0, uint64_t(M) * KIMI_ROUTED_HIDDEN * 4ull, st) == cudaSuccess);
             }
@@ -5716,6 +5753,7 @@ KimiFastStatus exec_prefill_chunk_v7(
     rc = chunk.gather_embeddings();
     if (rc != KIMI_FAST_OK) return rc;
     rc = chunk.run_layers();
+    if (args.out_row_coupled) *args.out_row_coupled += chunk.row_coupled_paths;
     if (rc != KIMI_FAST_OK) return rc;
     bool copied_next_tok = false;
     uint32_t* h_otok_used = nullptr;

@@ -3,7 +3,7 @@
 
 use http::{Method, StatusCode};
 use http_body_util::BodyExt;
-use kimi_serve::ffi::{FastEngine, InitParams, KimiFastLib};
+use kimi_serve::ffi::{BatchEvent, BatchGenParams, FastEngine, InitParams, KimiFastLib};
 use kimi_serve::http::{
     AppState, ConnTimeouts, HEALTH_GENERATE_MAX_CONCURRENT, MAX_STOP_SEQUENCE_BYTES,
     MAX_STOP_SEQUENCES, dispatch, serve_connection,
@@ -13,6 +13,7 @@ use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 const OPEN: &[u8] = b"<|open|>";
@@ -57,7 +58,7 @@ fn default_script_pieces() -> Vec<&'static [u8]> {
     ]
 }
 
-const CALL0_ARGS: &str = r#"{"city":"Łódź \"Old Town\"","days":3,"opts":{"unit":"C"}}"#;
+const CALL0_ARGS: &str = r#"{"city":"Łódź \"Old Town\"","days":3,"opts":{"unit": "C"}}"#;
 const CALL1_ARGS: &str = r#"{"q": "a<|close|>json<|sep|>b", "n": [1, 2]}"#;
 
 /// GPT-2 byte-to-unicode table used by the ByteLevel decoder.
@@ -146,10 +147,25 @@ fn c_array(ids: &[u32]) -> String {
 
 /// Batched mock. Behaviour is controlled by `<pack_path>/mock_mode`, read on every acquire:
 /// `ok` (default), `hang` (sequence never produces tokens), `error` (non-fatal acquire
-/// failure), `fatal` (fatal device error that latches the engine unhealthy). In `block` mode
+/// failure), `fatal` (fatal device error that latches the engine unhealthy), `hostoom` (agreed
+/// per-request host allocation rejection). In `block` mode
 /// `kimi_fast_batch_step` itself does not return until the mode changes (a stalled native
-/// call). `<pack_path>/max_conc` (optional) sets the advertised slot count, and every
-/// successful acquire appends its `max_tokens` to `<pack_path>/acquire_log`.
+/// call). In `badid` mode every step result carries a sequence id that was not submitted. In
+/// `releasefail` mode a release retires the sequence and then reports an error (so a retry
+/// finds nothing); in `releaseonce` mode the first release fails without retiring anything.
+/// `<pack_path>/max_conc` (optional) sets the advertised slot count, every successful acquire
+/// appends its `max_tokens` to `<pack_path>/acquire_log`, and with `<pack_path>/admit_limit`
+/// an acquire of a longer prompt is rejected with `KIMI_BATCH_ERR_ADMISSION` while any
+/// sequence is live. `calls` in the stats counts every acquire call. While
+/// `<pack_path>/reject_steps` holds N > 0, a batch step does nothing and returns
+/// `KIMI_BATCH_ERR_ADMISSION`, decrementing N unless it is 1000000 or more; `rejects` counts
+/// them and `release_calls` counts every release call. A step is also rejected that way while
+/// it includes the slot named in `<pack_path>/reject_seq`, or has more sequences than
+/// `<pack_path>/reject_batch_over`. `<pack_path>/step_ms` sets how long a step takes (default
+/// 2 ms); `step_calls` counts step calls as they start. In `stepfault` mode a step returns
+/// `KIMI_BATCH_ERR_STATE`. `<pack_path>/long_prefill_steps` (optional) sets how many steps a prompt
+/// of 1024 or more tokens spends prefilling (default 1), each returning no token, as the engine's
+/// chunked prefill does.
 const MOCK_BATCH_SRC: &str = r#"
 #define _POSIX_C_SOURCE 200809L
 #include "kimi_fast_batch.h"
@@ -173,7 +189,8 @@ typedef struct {
     uint32_t rank;
     char dir[512];
     Slot slots[KIMI_BATCH_MAX_CONCURRENCY];
-    uint32_t acquires, releases;
+    uint32_t acquires, releases, calls, rejects, release_calls, step_calls;
+    int release_failed;
 } MockHandle;
 
 static const uint32_t SCRIPT_DEFAULT[] = { @DEFAULT_SCRIPT@ };
@@ -183,11 +200,27 @@ static void write_stats(const MockHandle* h) {
     char path[600];
     uint32_t live = 0;
     for (uint32_t i = 0; i < KIMI_BATCH_MAX_CONCURRENCY; i++) live += h->slots[i].active ? 1u : 0u;
+    char tmp[620];
     snprintf(path, sizeof(path), "%s/stats.txt", h->dir);
-    FILE* f = fopen(path, "w");
+    snprintf(tmp, sizeof(tmp), "%s.tmp", path);
+    FILE* f = fopen(tmp, "w");
     if (!f) return;
-    fprintf(f, "live=%u\nacquires=%u\nreleases=%u\n", live, h->acquires, h->releases);
+    fprintf(f, "live=%u\nacquires=%u\nreleases=%u\ncalls=%u\nrejects=%u\nrelease_calls=%u\nstep_calls=%u\n",
+            live, h->acquires, h->releases, h->calls, h->rejects, h->release_calls, h->step_calls);
     fclose(f);
+    rename(tmp, path);
+}
+
+/// Reads an unsigned number from `<dir>/<name>`; `dflt` when the file is absent.
+static unsigned read_num(const MockHandle* h, const char* name, unsigned dflt) {
+    char path[600];
+    unsigned v = dflt;
+    snprintf(path, sizeof(path), "%s/%s", h->dir, name);
+    FILE* f = fopen(path, "r");
+    if (!f) return dflt;
+    if (fscanf(f, "%u", &v) != 1) v = dflt;
+    fclose(f);
+    return v;
 }
 
 static void read_mode(const MockHandle* h, char* out, size_t cap) {
@@ -255,6 +288,22 @@ int32_t kimi_fast_seq_acquire(KimiFastHandle* handle, const uint32_t* prompt, ui
     read_mode(h, mode, sizeof(mode));
     if (strncmp(mode, "error", 5) == 0) return KIMI_BATCH_ERR_STATE;
     if (strncmp(mode, "fatal", 5) == 0) return KIMI_BATCH_ERR_CUDA;
+    if (strncmp(mode, "hostoom", 7) == 0) return KIMI_BATCH_ERR_HOST_OOM;
+    h->calls++;
+    write_stats(h);
+    {
+        char path[600];
+        unsigned limit = 0u;
+        int live = 0;
+        snprintf(path, sizeof(path), "%s/admit_limit", h->dir);
+        FILE* f = fopen(path, "r");
+        if (f) {
+            if (fscanf(f, "%u", &limit) != 1) limit = 0u;
+            fclose(f);
+            for (uint32_t i = 0; i < KIMI_BATCH_MAX_CONCURRENCY; i++) live |= h->slots[i].active;
+            if (limit > 0u && n_prompt > limit && live) return KIMI_BATCH_ERR_ADMISSION;
+        }
+    }
     uint32_t slot = KIMI_BATCH_MAX_CONCURRENCY;
     for (uint32_t i = 0; i < KIMI_BATCH_MAX_CONCURRENCY; i++) {
         if (!h->slots[i].active) { slot = i; break; }
@@ -264,7 +313,7 @@ int32_t kimi_fast_seq_acquire(KimiFastHandle* handle, const uint32_t* prompt, ui
     memset(s, 0, sizeof(*s));
     s->active = 1;
     s->hang = strncmp(mode, "hang", 4) == 0;
-    s->prefill_rem = 1u;
+    s->prefill_rem = n_prompt >= 1024u ? read_num(h, "long_prefill_steps", 1u) : 1u;
     if (seed == @TOOL_SEED@ull) {
         s->script = SCRIPT_TOOLS;
         s->script_len = (uint32_t)(sizeof(SCRIPT_TOOLS) / sizeof(SCRIPT_TOOLS[0]));
@@ -289,18 +338,57 @@ int32_t kimi_fast_batch_step(KimiFastHandle* handle, const uint32_t* seqs, uint3
                              KimiBatchSeqResult* out) {
     MockHandle* h = (MockHandle*)handle;
     if (!h || !seqs || !out || n_active == 0u || n_active > KIMI_BATCH_MAX_CONCURRENCY) return KIMI_BATCH_ERR_INVALID_ARG;
+    h->step_calls++;
+    write_stats(h);
     struct timespec ts = { 0, 2000000L };
-    nanosleep(&ts, NULL);
+    unsigned step_ms = read_num(h, "step_ms", 2u);
+    struct timespec step_ts = { (time_t)(step_ms / 1000u), (long)(step_ms % 1000u) * 1000000L };
+    nanosleep(&step_ts, NULL);
+    {
+        unsigned bad = read_num(h, "reject_seq", 1000000u);
+        unsigned over = read_num(h, "reject_batch_over", 1000000u);
+        int reject = n_active > over;
+        for (uint32_t i = 0; i < n_active; i++) reject |= seqs[i] == bad;
+        if (reject) {
+            h->rejects++;
+            write_stats(h);
+            return KIMI_BATCH_ERR_ADMISSION;
+        }
+    }
+    {
+        char path[600];
+        unsigned left = 0u;
+        snprintf(path, sizeof(path), "%s/reject_steps", h->dir);
+        FILE* f = fopen(path, "r");
+        if (f) {
+            if (fscanf(f, "%u", &left) != 1) left = 0u;
+            fclose(f);
+        }
+        if (left > 0u) {
+            if (left < 1000000u) {
+                f = fopen(path, "w");
+                if (f) { fprintf(f, "%u", left - 1u); fclose(f); }
+            }
+            h->rejects++;
+            write_stats(h);
+            return KIMI_BATCH_ERR_ADMISSION;
+        }
+    }
+    char mode[32];
     for (;;) {
-        char mode[32];
         read_mode(h, mode, sizeof(mode));
         if (strncmp(mode, "block", 5) != 0) break;
         nanosleep(&ts, NULL);
     }
+    if (strncmp(mode, "stepfault", 9) == 0) return KIMI_BATCH_ERR_STATE;
     for (uint32_t i = 0; i < n_active; i++) {
         KimiBatchSeqResult* r = &out[i];
         memset(r, 0, sizeof(*r));
         r->seq_id = seqs[i];
+        if (strncmp(mode, "badid", 5) == 0) {
+            r->seq_id = seqs[i] + 1000u;
+            continue;
+        }
         if (seqs[i] >= KIMI_BATCH_MAX_CONCURRENCY || !h->slots[seqs[i]].active) {
             r->status = KIMI_BATCH_ERR_NOT_FOUND;
             continue;
@@ -323,16 +411,27 @@ int32_t kimi_fast_batch_step(KimiFastHandle* handle, const uint32_t* seqs, uint3
 int32_t kimi_fast_seq_release(KimiFastHandle* handle, uint32_t seq_id) {
     MockHandle* h = (MockHandle*)handle;
     if (!h || seq_id >= KIMI_BATCH_MAX_CONCURRENCY) return KIMI_BATCH_ERR_INVALID_ARG;
+    h->release_calls++;
+    write_stats(h);
     if (!h->slots[seq_id].active) return KIMI_BATCH_ERR_NOT_FOUND;
+    char mode[32];
+    read_mode(h, mode, sizeof(mode));
+    if (strncmp(mode, "releaseonce", 11) == 0 && !h->release_failed) {
+        h->release_failed = 1;
+        return KIMI_BATCH_ERR_STATE;
+    }
     h->slots[seq_id].active = 0;
     h->releases++;
     write_stats(h);
-    return KIMI_BATCH_OK;
+    return strncmp(mode, "releasefail", 11) == 0 ? KIMI_BATCH_ERR_STATE : KIMI_BATCH_OK;
 }
 "#;
 
 /// Single-stream mock. `<pack_path>/mock_mode`: `ok`, `slow` (prefill sleeps 600 ms),
-/// or `fatal` (prefill fails with a sticky device error).
+/// or `fatal` (prefill fails with a sticky device error). `<pack_path>/boot_temp` (optional)
+/// sets the temperature the engine starts with; while it is above zero the prefill samples
+/// `<|end_of_msg|>` instead of the greedy first token. `kimi_fast_set_sampling` changes it and
+/// counts its calls in `<pack_path>/sampling_calls`.
 const MOCK_SINGLE_SRC: &str = r#"
 #define _POSIX_C_SOURCE 200809L
 #include <stdint.h>
@@ -347,14 +446,33 @@ typedef struct {
     const char* pack_path; const char* rdma_devs; const char* peers;
 } KimiFastConfig;
 
-typedef struct { uint32_t rank; char dir[512]; } MockHandle;
+typedef struct { uint32_t rank; char dir[512]; float temp; unsigned sampling_calls; } MockHandle;
 
 int kimi_fast_init(const KimiFastConfig* cfg, void** out_handle) {
     MockHandle* h = (MockHandle*)calloc(1, sizeof(MockHandle));
     if (!h) return -2;
     h->rank = cfg->rank;
     snprintf(h->dir, sizeof(h->dir), "%s", cfg->pack_path ? cfg->pack_path : ".");
+    char path[600];
+    snprintf(path, sizeof(path), "%s/boot_temp", h->dir);
+    FILE* f = fopen(path, "r");
+    if (f) {
+        if (fscanf(f, "%f", &h->temp) != 1) h->temp = 0.0f;
+        fclose(f);
+    }
     *out_handle = h;
+    return 0;
+}
+
+int kimi_fast_set_sampling(void* handle, float temperature, uint64_t seed) {
+    (void)seed;
+    MockHandle* h = (MockHandle*)handle;
+    h->temp = temperature;
+    h->sampling_calls++;
+    char path[600];
+    snprintf(path, sizeof(path), "%s/sampling_calls", h->dir);
+    FILE* f = fopen(path, "w");
+    if (f) { fprintf(f, "%u", h->sampling_calls); fclose(f); }
     return 0;
 }
 
@@ -371,7 +489,7 @@ int kimi_fast_prefill_chunk(void* handle, uint32_t seq_id, const uint32_t* token
         struct timespec ts = { 0, 600000000L };
         nanosleep(&ts, NULL);
     }
-    *out_next_token = @FIRST_TOKEN@u;
+    *out_next_token = h->temp > 0.0f ? 3u : @FIRST_TOKEN@u;
     return 0;
 }
 
@@ -1041,6 +1159,59 @@ async fn stop_parameter_count_and_length_are_bounded() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+#[tokio::test]
+async fn host_oom_acquire_rejects_one_request_and_keeps_the_engine_healthy() {
+    let (dir, state) = batched_state("host_oom");
+    let chat = json!({"messages": [{"role": "user", "content": "Hi"}]});
+    set_mode(&dir, "hostoom");
+    for _ in 0..2 {
+        let (st, body) = post_chat(&state, &chat).await;
+        assert_eq!(st, StatusCode::SERVICE_UNAVAILABLE, "{body}");
+        let v: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(v["error"]["type"], "overloaded", "{v}");
+        let raw = serde_json::to_vec(&json!({"prompt": "Hi"})).unwrap();
+        let resp = dispatch(Method::POST, "/v1/completions", &raw, state.clone()).await;
+        assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+    }
+    assert_eq!(get(&state, "/health").await.0, StatusCode::OK);
+    assert_eq!(stat(&dir, "acquires"), 0, "no sequence was acquired");
+
+    set_mode(&dir, "ok");
+    let (st, body) = post_chat(&state, &chat).await;
+    assert_eq!(st, StatusCode::OK, "{body}");
+    wait_for_no_live_slots(&dir).await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn image_and_unknown_content_parts_are_rejected() {
+    let (dir, state) = batched_state("media_parts");
+    let image = json!({"type": "image_url", "image_url": {"url": "data:image/png;base64,AAAA"}});
+    let audio = json!({"type": "input_audio", "input_audio": {"data": "AAAA", "format": "wav"}});
+    for (part, needle) in [(image, "text-only"), (audio, "unsupported content part")] {
+        for stream in [false, true] {
+            let req = json!({
+                "messages": [{"role": "user", "content": [{"type": "text", "text": "Describe"}, part]}],
+                "stream": stream,
+            });
+            let (st, body) = post_chat(&state, &req).await;
+            assert_eq!(st, StatusCode::BAD_REQUEST, "{body}");
+            let v: Value = serde_json::from_str(&body).unwrap();
+            let msg = v["error"]["message"].as_str().unwrap();
+            assert!(msg.contains(needle), "{msg}");
+        }
+    }
+    let (st, body) = post_chat(
+        &state,
+        &json!({"messages": [{"role": "user", "content": [{"type": "text", "text": "Hi"}]}]}),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{body}");
+    assert_eq!(stat(&dir, "acquires"), 1);
+    wait_for_no_live_slots(&dir).await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 async fn write_all(stream: &tokio::net::TcpStream, mut data: &[u8]) {
     while !data.is_empty() {
         stream.writable().await.unwrap();
@@ -1112,6 +1283,7 @@ async fn connection_timeouts_close_stalled_clients_but_not_long_responses() {
     let timeouts = ConnTimeouts {
         header_read: Duration::from_millis(300),
         body_read: Duration::from_millis(300),
+        write_progress: Duration::from_millis(300),
     };
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
@@ -1225,5 +1397,693 @@ async fn health_generate_reports_busy_when_every_slot_is_taken_but_the_engine_st
     wait_for_no_live_slots(&dir).await;
     let (st, v) = get(&state, "/health_generate").await;
     assert_eq!((st, v["status"].as_str()), (StatusCode::OK, Some("ok")), "{v}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Submits a long prompt (`long_prefill_steps` applies) straight to the batch scheduler.
+fn submit_long(
+    state: &Arc<AppState>,
+    cancel: Arc<AtomicBool>,
+) -> tokio::sync::mpsc::Receiver<BatchEvent> {
+    let params = BatchGenParams {
+        prompt: vec![20; 4096],
+        max_tokens: 64,
+        stop_ids: Vec::new(),
+        seed: 0,
+        temperature: 0.0,
+        top_p: 1.0,
+        top_logprobs: None,
+    };
+    state.engine.submit_batch(params, cancel).unwrap()
+}
+
+/// Waits until the scheduler has run `n` more steps while `live` sequences were held.
+async fn wait_for_steps(dir: &Path, live: u32, n: u32) {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while stat(dir, "live") != live {
+        assert!(Instant::now() < deadline, "expected {live} live sequences");
+        tokio::time::sleep(Duration::from_millis(2)).await;
+    }
+    let start = stat(dir, "step_calls");
+    while stat(dir, "step_calls") < start + n {
+        assert!(Instant::now() < deadline, "the scheduler stopped stepping");
+        tokio::time::sleep(Duration::from_millis(2)).await;
+    }
+}
+
+/// A long prompt prefilled alone returns from the engine after every chunk with no token. Between
+/// chunks the scheduler answers a health probe, admits and completes a second request, and
+/// honours a cancellation of the prefilling request; an uncancelled one still finishes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn single_sequence_prefill_admits_probes_and_cancels_between_chunks() {
+    let (dir, state) = batched_state("prefill_between_chunks");
+    std::fs::write(dir.join("step_ms"), "10").unwrap();
+    std::fs::write(dir.join("long_prefill_steps"), "60").unwrap();
+
+    // A long prefill runs alone, one chunk per step, without producing a token.
+    let cancel_a = Arc::new(AtomicBool::new(false));
+    let mut rx_a = submit_long(&state, cancel_a.clone());
+    assert!(matches!(rx_a.recv().await, Some(BatchEvent::Admitted { .. })));
+    wait_for_steps(&dir, 1, 3).await;
+    assert!(rx_a.try_recv().is_err(), "no token before the prefill ends");
+
+    // A probe and a short request are served while it is still prefilling.
+    let t0 = Instant::now();
+    let (st, v) = get(&state, "/health_generate?timeout_ms=2000").await;
+    assert_eq!((st, v["status"].as_str()), (StatusCode::OK, Some("ok")), "{v}");
+    let chat = json!({"messages": [{"role": "user", "content": "Hi"}], "max_tokens": 8});
+    let (st, body) = post_chat(&state, &chat).await;
+    assert_eq!(st, StatusCode::OK, "{body}");
+    assert!(t0.elapsed() < Duration::from_millis(500), "served behind the prefill");
+    wait_for_steps(&dir, 1, 1).await;
+    assert!(rx_a.try_recv().is_err(), "the long request is still prefilling");
+
+    // Left alone, the long request completes normally.
+    let mut tokens = 0usize;
+    let done = tokio::time::timeout(Duration::from_secs(10), async {
+        while let Some(ev) = rx_a.recv().await {
+            match ev {
+                BatchEvent::Tokens { tokens: t, .. } => tokens += t.len(),
+                BatchEvent::Done { generated, .. } => return generated,
+                other => panic!("unexpected event {other:?}"),
+            }
+        }
+        panic!("stream closed without Done");
+    })
+    .await
+    .unwrap();
+    assert!(done > 0 && done == tokens);
+    wait_for_no_live_slots(&dir).await;
+
+    // A cancellation lands between chunks: the prefilling sequence is released at once.
+    std::fs::write(dir.join("long_prefill_steps"), "1000000").unwrap();
+    let cancel_b = Arc::new(AtomicBool::new(false));
+    let mut rx_b = submit_long(&state, cancel_b.clone());
+    assert!(matches!(rx_b.recv().await, Some(BatchEvent::Admitted { .. })));
+    wait_for_steps(&dir, 1, 3).await;
+    let t0 = Instant::now();
+    cancel_b.store(true, Ordering::Release);
+    state.engine.notify_cancel();
+    wait_for_no_live_slots(&dir).await;
+    assert!(t0.elapsed() < Duration::from_millis(500));
+    let closed = tokio::time::timeout(Duration::from_secs(2), rx_b.recv()).await.unwrap();
+    assert!(closed.is_none(), "a cancelled request gets no further events");
+    assert!(state.engine.is_healthy());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Serves exactly one connection on a listener with a small send buffer; the returned task
+/// finishes when the server is done with that connection.
+async fn serve_one_connection(
+    state: &Arc<AppState>,
+    timeouts: ConnTimeouts,
+) -> (std::net::SocketAddr, tokio::task::JoinHandle<()>) {
+    let sock = tokio::net::TcpSocket::new_v4().unwrap();
+    sock.set_send_buffer_size(65_536).unwrap();
+    sock.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+    let listener = sock.listen(4).unwrap();
+    let addr = listener.local_addr().unwrap();
+    let state = state.clone();
+    let task = tokio::spawn(async move {
+        let (stream, _) = listener.accept().await.unwrap();
+        let (_shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+        serve_connection(stream, state, timeouts, shutdown_rx).await;
+    });
+    (addr, task)
+}
+
+/// Sends a completion whose echoed prompt makes a response of more than `len` bytes.
+async fn request_large_response(addr: std::net::SocketAddr, len: usize) -> tokio::net::TcpStream {
+    let sock = tokio::net::TcpSocket::new_v4().unwrap();
+    sock.set_recv_buffer_size(65_536).unwrap();
+    let conn = sock.connect(addr).await.unwrap();
+    let body = serde_json::to_string(&json!({"prompt": "a".repeat(len), "echo": true, "max_tokens": 1}))
+        .unwrap();
+    let req = format!(
+        "POST /v1/completions HTTP/1.1\r\nHost: t\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+        body.len()
+    );
+    write_all(&conn, req.as_bytes()).await;
+    conn
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn write_progress_deadline_drops_stalled_readers_but_not_slow_ones() {
+    const LEN: usize = 1 << 20;
+    let (dir, state) = batched_state("write_stall");
+    let timeouts = ConnTimeouts {
+        header_read: Duration::from_secs(10),
+        body_read: Duration::from_secs(10),
+        write_progress: Duration::from_millis(300),
+    };
+
+    // The client reads the response head, then stops reading but keeps the socket open.
+    let (addr, server) = serve_one_connection(&state, timeouts).await;
+    let conn = request_large_response(addr, LEN).await;
+    let mut head = Vec::new();
+    let mut chunk = [0u8; 16_384];
+    while !head.windows(4).any(|w| w == b"\r\n\r\n") {
+        let n = read_some(&conn, &mut chunk).await;
+        assert!(n > 0, "no response head");
+        head.extend_from_slice(&chunk[..n]);
+    }
+    assert!(head.starts_with(b"HTTP/1.1 200"), "{}", String::from_utf8_lossy(&head));
+    let stalled_at = Instant::now();
+    tokio::time::timeout(Duration::from_secs(5), server)
+        .await
+        .expect("a stalled reader must lose its connection")
+        .unwrap();
+    assert!(stalled_at.elapsed() >= Duration::from_millis(250));
+    let rest = read_until_closed(&conn, Duration::from_secs(5)).await;
+    assert!(head.len() + rest.len() < LEN, "the whole response was buffered: the test proves nothing");
+    assert_eq!(state.requests_in_flight(), 0);
+
+    // A client that keeps reading, with pauses shorter than the deadline, gets everything even
+    // though the transfer takes longer than the deadline.
+    let (addr, server) = serve_one_connection(&state, timeouts).await;
+    let conn = request_large_response(addr, LEN).await;
+    let started = Instant::now();
+    let mut got = Vec::new();
+    loop {
+        let n = read_some(&conn, &mut chunk).await;
+        if n == 0 {
+            break;
+        }
+        got.extend_from_slice(&chunk[..n]);
+        if got.ends_with(b"}") && got.windows(4).any(|w| w == b"\r\n\r\n") {
+            let text = String::from_utf8_lossy(&got);
+            let (head, body) = text.split_once("\r\n\r\n").unwrap();
+            let len = head
+                .to_ascii_lowercase()
+                .lines()
+                .find_map(|l| l.strip_prefix("content-length: ")?.trim().parse::<usize>().ok())
+                .unwrap();
+            if body.len() >= len {
+                break;
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(started.elapsed() > Duration::from_millis(300), "transfer too fast to test the deadline");
+    let text = String::from_utf8_lossy(&got);
+    let body: Value = serde_json::from_str(text.split_once("\r\n\r\n").unwrap().1).unwrap();
+    assert!(body["choices"][0]["text"].as_str().unwrap().len() >= LEN);
+    drop(conn);
+    tokio::time::timeout(Duration::from_secs(5), server).await.unwrap().unwrap();
+
+    wait_for_no_live_slots(&dir).await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn completions_serve_only_the_loaded_model_and_name_it() {
+    let (dir, state) = batched_state("model_names");
+    let post = |path: &'static str, body: Value| {
+        let state = state.clone();
+        async move {
+            let raw = serde_json::to_vec(&body).unwrap();
+            let resp = dispatch(Method::POST, path, &raw, state).await;
+            let status = resp.status();
+            let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+            (status, String::from_utf8(bytes.to_vec()).unwrap())
+        }
+    };
+    let chat = |model: Option<&str>, stream: bool| {
+        let mut v = json!({"messages": [{"role": "user", "content": "Hi"}], "stream": stream});
+        if let Some(m) = model {
+            v["model"] = json!(m);
+        }
+        v
+    };
+    let text = |model: Option<&str>, stream: bool| {
+        let mut v = json!({"prompt": "Hi", "max_tokens": 4, "stream": stream});
+        if let Some(m) = model {
+            v["model"] = json!(m);
+        }
+        v
+    };
+    for stream in [false, true] {
+        for (path, body) in [
+            ("/v1/chat/completions", chat(Some("gpt-4o"), stream)),
+            ("/v1/completions", text(Some("gpt-4o"), stream)),
+        ] {
+            let (st, body) = post(path, body).await;
+            assert_eq!(st, StatusCode::NOT_FOUND, "{path}: {body}");
+            assert!(body.contains("model not found: gpt-4o"), "{body}");
+        }
+        for model in [None, Some("kimi-k3.1-pro")] {
+            for (path, body) in [
+                ("/v1/chat/completions", chat(model, stream)),
+                ("/v1/completions", text(model, stream)),
+            ] {
+                let (st, body) = post(path, body).await;
+                assert_eq!(st, StatusCode::OK, "{path}: {body}");
+                let first = body.strip_prefix("data: ").unwrap_or(&body);
+                let first = first.split("\n\n").next().unwrap();
+                let v: Value = serde_json::from_str(first).unwrap();
+                assert_eq!(v["model"], "kimi-k3.1-pro", "{path}: {body}");
+            }
+        }
+    }
+    let (st, _) = get(&state, "/v1/models/gpt-4o").await;
+    assert_eq!(st, StatusCode::NOT_FOUND);
+
+    // Text-completion logprobs are not implemented: asking for them is a 400, not ignored.
+    for lp in [json!(0), json!(5), json!(true)] {
+        let (st, body) = post("/v1/completions", json!({"prompt": "Hi", "logprobs": lp})).await;
+        assert_eq!(st, StatusCode::BAD_REQUEST, "logprobs={lp}: {body}");
+        assert!(body.contains("logprobs is not supported on /v1/completions"), "{body}");
+    }
+    for lp in [Value::Null, json!(false)] {
+        let (st, body) = post("/v1/completions", json!({"prompt": "Hi", "logprobs": lp})).await;
+        assert_eq!(st, StatusCode::OK, "logprobs={lp}: {body}");
+    }
+    wait_for_no_live_slots(&dir).await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Reads an SSE response; once the first delta arrives, runs `after_first` (to change the
+/// mock's behaviour mid-generation), then reads the rest.
+async fn stream_chat_with(
+    state: &Arc<AppState>,
+    body: &Value,
+    after_first: impl FnOnce(),
+) -> String {
+    let raw = serde_json::to_vec(body).unwrap();
+    let resp = dispatch(Method::POST, "/v1/chat/completions", &raw, state.clone()).await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let mut body = resp.into_body();
+    let mut out = Vec::new();
+    let mut hook = Some(after_first);
+    while let Some(frame) = body.frame().await {
+        let data = frame.unwrap().into_data().unwrap();
+        out.extend_from_slice(&data);
+        if out.windows(7).any(|w| w == b"\"delta\"") && String::from_utf8_lossy(&out).matches("data: ").count() >= 2 {
+            if let Some(f) = hook.take() {
+                f();
+            }
+        }
+    }
+    String::from_utf8(out).unwrap()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn rejected_batch_steps_are_retried_without_failing_the_stream() {
+    let (dir, state) = batched_state("step_reject_retry");
+    let (st, baseline_sync) = post_chat(&state, &tool_request(false, 512)).await;
+    assert_eq!(st, StatusCode::OK);
+    let baseline = summarize_sse(&post_chat(&state, &tool_request(true, 512)).await.1);
+
+    // Two rejected steps in the middle of a stream: same output, engine healthy.
+    let reject = dir.join("reject_steps");
+    let sse = stream_chat_with(&state, &tool_request(true, 512), || {
+        std::fs::write(&reject, "2").unwrap();
+    })
+    .await;
+    let stream = summarize_sse(&sse);
+    assert_eq!(stat(&dir, "rejects"), 2);
+    assert_eq!(
+        (&stream.reasoning, &stream.content, &stream.finish_reason),
+        (&baseline.reasoning, &baseline.content, &baseline.finish_reason)
+    );
+    assert_eq!(stream.calls, baseline.calls);
+    assert_parity(&stream, &baseline_sync);
+    std::fs::write(&reject, "2").unwrap();
+    let (st, sync) = post_chat(&state, &tool_request(false, 512)).await;
+    assert_eq!(st, StatusCode::OK);
+    let (got, want): (Value, Value) =
+        (serde_json::from_str(&sync).unwrap(), serde_json::from_str(&baseline_sync).unwrap());
+    assert_eq!((&got["choices"], &got["usage"]), (&want["choices"], &want["usage"]));
+    assert_eq!(stat(&dir, "rejects"), 4);
+    assert_eq!(get(&state, "/health").await.0, StatusCode::OK);
+    wait_for_no_live_slots(&dir).await;
+    assert_eq!(stat(&dir, "release_calls"), stat(&dir, "releases"));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn persistently_rejected_steps_end_the_request_cleanly() {
+    let (dir, state) = batched_state("step_reject_forever");
+    let reject = dir.join("reject_steps");
+    let chat = json!({"messages": [{"role": "user", "content": "Hi"}], "stream": false});
+
+    // Rejected from the first step: no output, so a retryable 503 (an error event when streamed).
+    std::fs::write(&reject, "1000000").unwrap();
+    let started = Instant::now();
+    let (st, body) = post_chat(&state, &chat).await;
+    assert_eq!(st, StatusCode::SERVICE_UNAVAILABLE, "{body}");
+    assert!(body.contains("no capacity to continue"), "{body}");
+    let rejects = stat(&dir, "rejects");
+    assert!((3..=8).contains(&rejects), "rejected steps must back off, not spin: {rejects}");
+    assert!(started.elapsed() < Duration::from_secs(5));
+    let mut streamed = chat.clone();
+    streamed["stream"] = json!(true);
+    let (st, sse) = post_chat(&state, &streamed).await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(sse.contains("no capacity to continue") && sse.ends_with("data: [DONE]\n\n"), "{sse}");
+
+    // Rejected after output was produced: the stream ends with finish_reason "length".
+    std::fs::remove_file(&reject).unwrap();
+    let sse = stream_chat_with(&state, &tool_request(true, 512), || {
+        std::fs::write(&reject, "1000000").unwrap();
+    })
+    .await;
+    let stream = summarize_sse(&sse);
+    assert_eq!(stream.finish_reason.as_deref(), Some("length"), "{sse}");
+
+    // Every sequence was released exactly once and the engine still serves requests.
+    std::fs::remove_file(&reject).unwrap();
+    assert_eq!(get(&state, "/health").await.0, StatusCode::OK);
+    let (st, body) = post_chat(&state, &chat).await;
+    assert_eq!(st, StatusCode::OK, "{body}");
+    wait_for_no_live_slots(&dir).await;
+    assert_eq!(stat(&dir, "release_calls"), stat(&dir, "acquires"));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn failed_release_then_not_found_marks_the_engine_unhealthy() {
+    let (dir, state) = batched_state("release_fault");
+    let chat = json!({"messages": [{"role": "user", "content": "Hi"}]});
+    // A release that fails once and then succeeds leaves the engine healthy.
+    set_mode(&dir, "releaseonce");
+    let (st, body) = post_chat(&state, &chat).await;
+    assert_eq!(st, StatusCode::OK, "{body}");
+    wait_for_no_live_slots(&dir).await;
+    assert_eq!(get(&state, "/health").await.0, StatusCode::OK);
+
+    // A release that retires the sequence and still reports an error: the retry finds nothing.
+    // That is not a clean release, and nothing is released again after it.
+    set_mode(&dir, "releasefail");
+    let (st, body) = post_chat(&state, &chat).await;
+    assert_eq!(st, StatusCode::OK, "{body}");
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while get(&state, "/health").await.0 != StatusCode::SERVICE_UNAVAILABLE {
+        assert!(Instant::now() < deadline, "engine stayed healthy");
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    let calls = stat(&dir, "release_calls");
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(stat(&dir, "release_calls"), calls, "a failed release must not be retried in a loop");
+    let (st, _) = post_chat(&state, &chat).await;
+    assert_eq!(st, StatusCode::INTERNAL_SERVER_ERROR);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn batch_results_for_sequences_never_submitted_fail_closed() {
+    let (dir, state) = batched_state("bad_seq_id");
+    set_mode(&dir, "badid");
+    let (st, body) = post_chat(&state, &json!({"messages": [{"role": "user", "content": "Hi"}]})).await;
+    assert_eq!(st, StatusCode::INTERNAL_SERVER_ERROR, "{body}");
+    assert!(body.contains("was not submitted"), "{body}");
+    assert_eq!(get(&state, "/health").await.0, StatusCode::SERVICE_UNAVAILABLE);
+    wait_for_no_live_slots(&dir).await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn admission_waits_for_capacity_without_resending_the_prompt_every_step() {
+    let (dir, state) = batched_state("admission_gate");
+    let completion = |prompt: String| {
+        let state = state.clone();
+        async move {
+            let raw = serde_json::to_vec(&json!({"prompt": prompt, "max_tokens": 4})).unwrap();
+            let resp = dispatch(Method::POST, "/v1/completions", &raw, state).await;
+            let status = resp.status();
+            let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+            (status, String::from_utf8(bytes.to_vec()).unwrap())
+        }
+    };
+    // A holds a slot and keeps the engine stepping without finishing.
+    set_mode(&dir, "hang");
+    let a = tokio::spawn({
+        let state = state.clone();
+        async move { post_chat(&state, &json!({"messages": [{"role": "user", "content": "Hi"}]})).await }
+    });
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while stat(&dir, "live") != 1 {
+        assert!(Instant::now() < deadline, "A was not admitted");
+        tokio::time::sleep(Duration::from_millis(2)).await;
+    }
+    set_mode(&dir, "ok");
+    // Prompts longer than 16 tokens do not fit while a sequence is live.
+    std::fs::write(dir.join("admit_limit"), "16").unwrap();
+    let b = tokio::spawn(completion("x ".repeat(200)));
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    let attempts = stat(&dir, "calls") - 1;
+    assert!(
+        (1..=6).contains(&attempts),
+        "a rejected request must wait for capacity, not retry every step: {attempts} attempts"
+    );
+    // A short request behind it is admitted meanwhile.
+    let (st, body) = tokio::time::timeout(Duration::from_secs(5), completion("x".into()))
+        .await
+        .expect("a request that fits must not wait behind a blocked one");
+    assert_eq!(st, StatusCode::OK, "{body}");
+    assert!(!b.is_finished());
+    // Once A goes away, B is admitted.
+    a.abort();
+    let (st, body) = tokio::time::timeout(Duration::from_secs(5), b).await.unwrap().unwrap();
+    assert_eq!(st, StatusCode::OK, "{body}");
+    wait_for_no_live_slots(&dir).await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn single_stream_requests_are_greedy_whatever_the_boot_temperature() {
+    let dir = temp_dir("single_greedy");
+    let vocab = build_vocab();
+    let first = vocab.id(b"Hello");
+    let lib = compile(
+        &dir,
+        "mock_single_greedy",
+        &MOCK_SINGLE_SRC.replace("@FIRST_TOKEN@", &first.to_string()),
+    );
+    std::fs::write(dir.join("boot_temp"), "0.7").unwrap();
+    let state = open_state(&dir, &lib, vocab);
+    assert!(!state.engine.supports_batching());
+    for _ in 0..2 {
+        let raw = serde_json::to_vec(&json!({"prompt": "Hi", "temperature": 0, "max_tokens": 4})).unwrap();
+        let resp = dispatch(Method::POST, "/v1/completions", &raw, state.clone()).await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+        let v: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(v["choices"][0]["text"], "Hello", "{v}");
+    }
+    let calls = std::fs::read_to_string(dir.join("sampling_calls")).unwrap();
+    assert_eq!(calls.trim(), "1", "greedy mode is set once, not per request");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn single_stream_context_is_the_native_single_stream_limit() {
+    let dir = temp_dir("single_ctx");
+    let vocab = build_vocab();
+    let first = vocab.id(b"Hello");
+    let lib = compile(
+        &dir,
+        "mock_single_ctx",
+        &MOCK_SINGLE_SRC.replace("@FIRST_TOKEN@", &first.to_string()),
+    );
+    let engine = FastEngine::open(
+        KimiFastLib::load(Some(&lib)).unwrap(),
+        &InitParams {
+            rank: 0,
+            world_size: 6,
+            max_context: 1_048_576,
+            max_batch_rows: 1536,
+            enable_ec_mxfp8: false,
+            enable_dspark: false,
+            enable_l2_prefetch: false,
+            pack_path: &dir,
+            rdma_devs: "",
+            peers: "",
+            spec_len: 1,
+            tree_budget: None,
+        },
+    )
+    .unwrap();
+    let state = Arc::new(AppState::new("kimi-k3.1-pro".into(), 1_048_576, 1_048_576, engine, vocab.tokenizer));
+    let (_, models) = get(&state, "/v1/models").await;
+    assert_eq!(models["data"][0]["max_model_len"], 4096);
+    let long = serde_json::to_vec(&json!({"prompt": "x ".repeat(5000), "max_tokens": 4})).unwrap();
+    let resp = dispatch(Method::POST, "/v1/completions", &long, state.clone()).await;
+    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+    let short = serde_json::to_vec(&json!({"prompt": "Hi", "max_tokens": 4})).unwrap();
+    let resp = dispatch(Method::POST, "/v1/completions", &short, state.clone()).await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Starts a streamed chat request; the receiver fires once its first delta has arrived.
+fn spawn_stream(
+    state: &Arc<AppState>,
+    body: Value,
+) -> (tokio::task::JoinHandle<String>, tokio::sync::oneshot::Receiver<()>) {
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    let state = state.clone();
+    let task = tokio::spawn(async move {
+        stream_chat_with(&state, &body, move || {
+            let _ = tx.send(());
+        })
+        .await
+    });
+    (task, rx)
+}
+
+async fn wait_for_stat(dir: &Path, key: &str, at_least: u32) {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while stat(dir, key) == u32::MAX || stat(dir, key) < at_least {
+        assert!(Instant::now() < deadline, "{key} never reached {at_least}");
+        tokio::time::sleep(Duration::from_millis(1)).await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_step_that_fails_after_the_forward_is_fatal_at_once() {
+    let (dir, state) = batched_state("step_fault");
+    let mode_dir = dir.clone();
+    let sse = stream_chat_with(&state, &tool_request(true, 512), move || {
+        set_mode(&mode_dir, "stepfault");
+    })
+    .await;
+    assert!(sse.contains("kimi_fast_batch_step failed: -12"), "{sse}");
+    assert!(sse.ends_with("data: [DONE]\n\n"));
+    assert_eq!(get(&state, "/health").await.0, StatusCode::SERVICE_UNAVAILABLE);
+    wait_for_no_live_slots(&dir).await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn cancelling_the_last_sequence_during_step_backoff_admits_the_queued_request() {
+    let (dir, state) = batched_state("backoff_cancel");
+    let reject = dir.join("reject_seq");
+    std::fs::write(&reject, "0").unwrap();
+    let chat = json!({"messages": [{"role": "user", "content": "Hi"}]});
+    let a = tokio::spawn({
+        let state = state.clone();
+        let chat = chat.clone();
+        async move { post_chat(&state, &chat).await }
+    });
+    wait_for_stat(&dir, "rejects", 2).await;
+    // Queued while steps are rejected: nothing is admitted meanwhile.
+    let b = tokio::spawn({
+        let state = state.clone();
+        async move {
+            let raw = serde_json::to_vec(&json!({"prompt": "Hi", "max_tokens": 4})).unwrap();
+            let resp = dispatch(Method::POST, "/v1/completions", &raw, state).await;
+            let status = resp.status();
+            let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+            (status, String::from_utf8(bytes.to_vec()).unwrap())
+        }
+    });
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    assert!(!b.is_finished());
+    assert_eq!(stat(&dir, "calls"), 1, "no admission attempt while steps are rejected");
+    a.abort();
+    std::fs::remove_file(&reject).unwrap();
+    let (st, body) = tokio::time::timeout(Duration::from_secs(5), b).await.unwrap().unwrap();
+    assert_eq!(st, StatusCode::OK, "{body}");
+    assert_eq!(stat(&dir, "calls"), 2, "the queued request reached the engine");
+    wait_for_no_live_slots(&dir).await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn cancellation_during_a_rejected_step_is_not_held_by_the_backoff() {
+    let (dir, state) = batched_state("cancel_in_call");
+    std::fs::write(dir.join("step_ms"), "150").unwrap();
+    std::fs::write(dir.join("reject_seq"), "0").unwrap();
+    let a = tokio::spawn({
+        let state = state.clone();
+        async move { post_chat(&state, &json!({"messages": [{"role": "user", "content": "Hi"}]})).await }
+    });
+    // After three rejections the next one is followed by a 400 ms backoff.
+    wait_for_stat(&dir, "rejects", 3).await;
+    let calls = stat(&dir, "step_calls");
+    wait_for_stat(&dir, "step_calls", calls + 1).await;
+    // Cancel while the native call that will return the rejection is running.
+    let cancelled_at = Instant::now();
+    a.abort();
+    wait_for_no_live_slots(&dir).await;
+    let waited = cancelled_at.elapsed();
+    assert!(waited < Duration::from_millis(380), "release waited for the backoff: {waited:?}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_probe_during_step_backoff_reports_busy() {
+    let (dir, state) = batched_state("probe_backoff");
+    let reject = dir.join("reject_seq");
+    std::fs::write(&reject, "0").unwrap();
+    let a = tokio::spawn({
+        let state = state.clone();
+        async move { post_chat(&state, &json!({"messages": [{"role": "user", "content": "Hi"}]})).await }
+    });
+    wait_for_stat(&dir, "rejects", 1).await;
+    let (st, v) = get(&state, "/health_generate?timeout_ms=200").await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+    assert_eq!(v["status"], "busy", "{v}");
+    a.abort();
+    std::fs::remove_file(&reject).unwrap();
+    wait_for_probes_drained(&state).await;
+    wait_for_no_live_slots(&dir).await;
+    let (st, v) = get(&state, "/health_generate").await;
+    assert_eq!((st, v["status"].as_str()), (StatusCode::OK, Some("ok")), "{v}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn persistent_rejection_ends_the_sequence_that_cannot_run_alone() {
+    let (dir, state) = batched_state("shed_culprit");
+    std::fs::write(dir.join("step_ms"), "20").unwrap();
+    // A starts first and has more output when B joins; A is the one the engine cannot run.
+    let (a, a_started) = spawn_stream(&state, tool_request(true, 512));
+    a_started.await.unwrap();
+    let (b, b_started) = spawn_stream(&state, tool_request(true, 512));
+    b_started.await.unwrap();
+    std::fs::write(dir.join("reject_seq"), "0").unwrap();
+    let a = summarize_sse(&a.await.unwrap());
+    let b = summarize_sse(&b.await.unwrap());
+    assert_eq!(a.finish_reason.as_deref(), Some("length"));
+    assert_eq!(b.finish_reason.as_deref(), Some("tool_calls"));
+    assert_eq!(b.calls.len(), 2);
+    assert_eq!((b.calls[0].arguments.as_str(), b.calls[1].arguments.as_str()), (CALL0_ARGS, CALL1_ARGS));
+    std::fs::remove_file(dir.join("reject_seq")).unwrap();
+    assert_eq!(get(&state, "/health").await.0, StatusCode::OK);
+    wait_for_no_live_slots(&dir).await;
+    assert_eq!(stat(&dir, "release_calls"), stat(&dir, "acquires"));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn sequences_that_only_run_alone_all_finish_and_none_is_shed() {
+    let (dir, state) = batched_state("solo_only");
+    std::fs::write(dir.join("step_ms"), "5").unwrap();
+    let (a, a_started) = spawn_stream(&state, tool_request(true, 512));
+    a_started.await.unwrap();
+    // From now on the engine runs at most one sequence per step.
+    std::fs::write(dir.join("reject_batch_over"), "1").unwrap();
+    let (b, _) = spawn_stream(&state, tool_request(true, 512));
+    let mut shorts = Vec::new();
+    for _ in 0..2 {
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let state = state.clone();
+        shorts.push(tokio::spawn(async move {
+            post_chat(&state, &json!({"messages": [{"role": "user", "content": "Hi"}], "max_tokens": 8})).await
+        }));
+    }
+    for long in [a, b] {
+        let s = summarize_sse(&tokio::time::timeout(Duration::from_secs(30), long).await.unwrap().unwrap());
+        assert_eq!(s.finish_reason.as_deref(), Some("tool_calls"));
+        assert_eq!((s.calls[0].arguments.as_str(), s.calls[1].arguments.as_str()), (CALL0_ARGS, CALL1_ARGS));
+    }
+    for short in shorts {
+        let (st, body) = short.await.unwrap();
+        assert_eq!(st, StatusCode::OK, "{body}");
+    }
+    assert!(stat(&dir, "rejects") > 0, "the batch-size limit was never hit");
+    wait_for_no_live_slots(&dir).await;
     let _ = std::fs::remove_dir_all(&dir);
 }

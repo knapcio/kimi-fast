@@ -8,6 +8,7 @@
 #include <deque>
 #include <memory>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 namespace kimi::sched {
@@ -48,7 +49,37 @@ struct PrefixNode {
     uint32_t pin_count = 0;      // Live sequences holding this block or descendants
     uint64_t lru_tick = 0;
     uint64_t last_use_epoch = 0; // Highest GPU epoch that may still read kv_phys_page / kda_ckpt_slot
+    uint32_t scan_idx = 0;       // Position in PrefixTreeCache::reclaim_scan.order while that scan is valid
     std::vector<uint64_t> children;
+};
+
+// Per-reclaim view of the radix tree (prefix_cache.cpp scan_tree). The topology (order, depth, parent_idx) is kept
+// between reclaims: an added node is appended, an evicted node clears `valid`.
+struct KdaReclaimScan {
+    bool                     valid = false;
+    std::vector<uint64_t>    roots;
+    std::vector<PrefixNode*> order;            // parents before children
+    std::vector<uint32_t>    depth;
+    std::vector<uint32_t>    parent_idx;
+    std::vector<uint32_t>    prev_ckpt_depth;  // depth of the deepest checkpointed proper ancestor (0 = none)
+    std::vector<uint32_t>    ckpt_anc;         // its index in `order`
+    std::vector<uint32_t>    next_ckpt;        // depth of the first checkpoint below (forks: the farthest one)
+    std::vector<uint32_t>    below;            // number of checkpoints below
+    std::vector<uint8_t>     branch;           // branch checkpoint marks
+    uint32_t                 fork_ckpt = SCHED_INVALID_SLOT;  // branch checkpoint of the fork being registered
+
+    // A tree holds at most one node per KV page, so reserving that many keeps every later scan allocation-free.
+    void reserve(size_t n) {
+        roots.reserve(n);
+        order.reserve(n);
+        depth.reserve(n);
+        parent_idx.reserve(n);
+        prev_ckpt_depth.reserve(n);
+        ckpt_anc.reserve(n);
+        next_ckpt.reserve(n);
+        below.reserve(n);
+        branch.reserve(n);
+    }
 };
 
 struct PrefixTreeCache {
@@ -59,12 +90,22 @@ struct PrefixTreeCache {
     std::unordered_map<uint64_t, std::unique_ptr<PrefixNode>> nodes;
     // Bucket map handles theoretical 128-bit hash collisions via exact 256-token memcmp!
     std::unordered_map<PrefixBlockKey, std::vector<uint64_t>, PrefixBlockKeyHash> index;
+    // Lookup scratch, reserved to max_seq_pages at init so a lookup never allocates.
+    std::vector<PrefixNode*> match_scratch;
+    KdaReclaimScan reclaim_scan;
+    // Replicated-leaf eviction heap of (lru_tick, node id), reserved to the page count at init (one node per page).
+    std::vector<std::pair<uint64_t, uint64_t>> repl_heap;
 };
 
 // ============================================================================
 // Refcounted Shared Global KV Page Pool (4M BF16 / 7M FP8-MLA + BF16-DSA!)
 // Epoch-safe retirement mirrors KdaSlabPool so GPU kernels NEVER read freed pages!
 // ============================================================================
+// A sequence's first kHeadPages logical pages (its first 2,048 tokens) are its head pages: taken from the replicated
+// pool while it has pages, so that a sequence no longer than that has every page on every rank and batches made only
+// of such sequences run attention locally.
+constexpr uint32_t kHeadPages = 8u;
+
 struct RetiredKvPage {
     uint32_t page;
     uint64_t retire_epoch;
@@ -86,6 +127,11 @@ struct KvPagePool {
     std::vector<uint32_t> repl_free;
     uint32_t sharded_pages = 0;
     uint32_t repl_base = 0;
+    // Head pages (logical page < 8) allocated sharded although the world has replicated pages: by
+    // alloc_page_for_logical because the replicated pool was empty, or by an NVMe restore (sharded pages only).
+    uint64_t head_sharded_fallbacks = 0;
+    // Head pages allocated sharded by design for a sequence whose prompt exceeds kHeadPages pages (sharded_heads).
+    uint64_t head_long_prompt = 0;
 
     uint32_t index(uint32_t page) const {
         if (page < sharded_pages) return page;
@@ -103,6 +149,8 @@ struct KvPagePool {
         for (uint32_t i = replicas; i > 0u; --i)
             repl_free.push_back(SCHED_PAGE_REPL_BIT | (repl_base + i - 1u));
         total_pages = n + replicas;
+        head_sharded_fallbacks = 0;
+        head_long_prompt = 0;
         used_pages = 0;
         prefix_only_pages = 0;
         world_size = (ws > 0u) ? ws : 1u;
@@ -164,7 +212,12 @@ struct KvPagePool {
     }
 
     uint32_t alloc_page_for_logical(uint32_t lp) {
-        if (lp >= 8u || repl_free.empty()) return alloc_page_for_owner(lp);
+        if (lp >= 8u) return alloc_page_for_owner(lp);
+        if (repl_free.empty()) {
+            const uint32_t p = alloc_page_for_owner(lp);
+            if (p != SCHED_INVALID_SLOT && total_pages > sharded_pages) ++head_sharded_fallbacks;
+            return p;
+        }
         uint32_t page = repl_free.back();
         repl_free.pop_back();
         refcount[index(page)] = 1u;
@@ -208,12 +261,13 @@ struct KvPagePool {
 
     // Epoch-safe release: queues into retired with `retire_epoch` when refcount hits 0
     // so in-flight GPU work reading `p` NEVER gets overwritten until GPU completion!
-    void release_safe(uint32_t page, uint64_t retire_epoch, bool from_prefix = false) {
+    // queue = false: the caller has already queued that entry (sched_v7_seq_release queues before it mutates).
+    void release_safe(uint32_t page, uint64_t retire_epoch, bool from_prefix = false, bool queue = true) {
         uint32_t p = index(page);
         if (p >= total_pages || refcount[p] == 0u) return;
         if (from_prefix) in_prefix_cache[p] = 0u;
         refcount[p]--;
-        if (refcount[p] == 0u) {
+        if (refcount[p] == 0u && queue) {
             retired.push_back(RetiredKvPage{page, retire_epoch});
         }
     }
@@ -308,7 +362,8 @@ struct KdaSlabPool {
     // Generation-safe release: ALWAYS records latest GPU-use epoch (even when refcount stays > 0,
     // e.g. COW dropping a seq ref while prefix cache still owns the slot!), and queues into retired
     // when refcount hits 0 so in-flight GPU kernels NEVER get overwritten before completed_epoch!
-    void release_safe(uint32_t s, uint64_t retire_epoch, bool from_prefix = false) {
+    // queue = false: the caller has already queued that entry (sched_v7_seq_release queues before it mutates).
+    void release_safe(uint32_t s, uint64_t retire_epoch, bool from_prefix = false, bool queue = true) {
         if (s >= total_slots || refcount[s] == 0u) return;
         if (retire_epoch > last_gpu_use_epoch[s]) {
             last_gpu_use_epoch[s] = retire_epoch;
@@ -317,7 +372,7 @@ struct KdaSlabPool {
         refcount[s]--;
         if (refcount[s] == 0u) {
             generation[s]++;
-            retired.push_back(RetiredKdaSlot{s, last_gpu_use_epoch[s]});
+            if (queue) retired.push_back(RetiredKdaSlot{s, last_gpu_use_epoch[s]});
         }
     }
 
@@ -368,6 +423,12 @@ struct SequenceState {
         kv_pages.push_back(page);
         all_pages_replicated &= (page & SCHED_PAGE_REPL_BIT) != 0u;
     }
+    // Set at creation when the prompt is longer than kHeadPages pages: such a sequence is never all-replicated, so it
+    // runs the sharded attention path, which gathers every page from its canonical owner (replicas included) and
+    // gains nothing from a replicated head page. Its head pages still to be allocated then come from the sharded
+    // owner buckets, leaving the replicated pool to short sequences. Pages shared from a prefix-cache hit keep their
+    // kind; a sequence that grows past kHeadPages pages later keeps the replicated pages it has.
+    bool sharded_heads = false;
     uint32_t* d_page_table = nullptr;  // Stable device buffer [max_seq_pages]
     uint32_t  d_page_table_synced = 0; // How many entries uploaded to d_page_table
 
@@ -390,6 +451,19 @@ struct SequenceState {
     // Epoch at which a released sequence slot may safely transition SCHED_SEQ_RETIRED -> SCHED_SEQ_FREE
     uint64_t retire_epoch = 0ull;
 };
+
+// Head pages among the sequence's logical pages [first, first + count) that it takes from the replicated pool.
+inline uint32_t repl_head_pages(const SequenceState& seq, uint32_t first, uint32_t count) {
+    return seq.sharded_heads ? 0u : KvPagePool::head_pages(first, count);
+}
+
+// Allocates the page for logical page `lp` of `seq`: a sharded_heads sequence's head pages from the owner buckets.
+inline uint32_t alloc_seq_page(KvPagePool& pool, const SequenceState& seq, uint32_t lp) {
+    if (!seq.sharded_heads || lp >= kHeadPages) return pool.alloc_page_for_logical(lp);
+    const uint32_t p = pool.alloc_page_for_owner(lp);
+    if (p != SCHED_INVALID_SLOT && pool.total_pages > pool.sharded_pages) ++pool.head_long_prompt;
+    return p;
+}
 
 struct PendingEpochEvent {
     uint64_t    epoch = 0ull;
@@ -431,9 +505,35 @@ bool prefix_cache_reclaim_interior_kda(
     SchedEngine* eng,
     const SequenceState* cur_seq,
     uint32_t exclude_slot = SCHED_INVALID_SLOT,
-    uint64_t* out_victim_node_id = nullptr);
+    uint64_t* out_victim_node_id = nullptr,
+    bool spare_branches = false);
+// Detaches one KDA checkpoint that the cache alone owns: interior thinning without branch checkpoints (cur_seq's tip
+// and two newest checkpoints protected), then the oldest unpinned checkpoint, then interior thinning with branch
+// checkpoints last, then the unpinned checkpoints held back so far. `fork_parent` is a node about to get another
+// child (0 = none); its checkpoint is held back from the unpinned tier. With `need_free_slot` the slot must be free
+// at once, so a checkpoint still read by GPU work is taken only when nothing else is left. False (nothing
+// detached) also when the scan cannot be allocated; that case sets the sticky scheduler fault.
+bool prefix_cache_reclaim_one_kda(
+    SchedEngine* eng,
+    const SequenceState* cur_seq,
+    uint32_t exclude_slot,
+    uint64_t fork_parent,
+    bool need_free_slot);
 void prefix_cache_register_completed_blocks(
     SchedEngine* eng, SequenceState& seq, uint32_t kda_slot_at_block_end);
+// Removes the unpinned leaf `victim_id` from the tree and its hash index and drops the cache's references to its KV
+// page and KDA checkpoint, retired behind the node's last GPU use: if that epoch has completed, the caller's next
+// reclaim returns them to their free lists; otherwise in-flight GPU work keeps them until it completes. False when
+// the node does not exist, or when queueing a retirement failed (host allocation; nothing changed, sticky fault set).
+bool prefix_cache_evict_leaf(SchedEngine* eng, uint64_t victim_id);
+// An unpinned leaf with no GPU use after `safe_ep` whose KV page is replicated and referenced by the cache alone, so
+// its eviction returns that page to the replicated pool at once.
+bool prefix_cache_repl_leaf_evictable(const SchedEngine* eng, const PrefixNode* nd, uint64_t safe_ep);
+// Evicts eligible leaves (prefix_cache_repl_leaf_evictable) oldest first (lru_tick, then node id) until `want_free`
+// replicated pages are free or none is left, and returns how many it evicted. A leaf holding a sharded page is never
+// taken, so a cached prefix longer than the 8 head pages keeps its head pages (they are interior nodes) until its
+// sharded tail is evicted under total memory pressure.
+uint32_t prefix_cache_evict_repl_leaves(SchedEngine* eng, uint32_t want_free);
 
 }  // namespace kimi::sched
 
@@ -449,6 +549,10 @@ struct SchedEngine {
     uint32_t          lockstep_reclaim = 0u;
     uint64_t          current_epoch = 1;
     uint64_t          completed_epoch = 0;
+    // Admission evicts cached replicated leaves to give head pages a replicated page (ensure_admission). Off only
+    // in host tests that reproduce the allocation without that eviction.
+    bool              repl_head_evict = true;
+    uint64_t          repl_head_evictions = 0;  // leaves evicted for that purpose
 
     kimi::sched::KvPagePool      kv_pool;
     kimi::sched::KdaSlabPool     kda_pool;
@@ -456,6 +560,16 @@ struct SchedEngine {
     kimi::sched::ExecutionArena  arena;
     std::vector<kimi::sched::SequenceState> seqs;
     std::deque<kimi::sched::PendingEpochEvent> pending_events;
+    // Sticky fault: an error that may have left this rank's pools or cache different from the other ranks' (a failed
+    // epoch-event wait, a host allocation failure in a reclaim scan). Once set, the entry points that start a step or
+    // a sequence return SCHED_ERR_CUDA, which the engine's existing status votes turn into a fatal outcome.
+    SchedStatus fault = SCHED_OK;
+    void note_fault(SchedStatus st) {
+        if (fault == SCHED_OK) fault = st;
+    }
+    // Prompt token storage reserved by sched_v7_reserve_prompt_tokens before the engine's acquire vote and handed to
+    // the slot sched_v7_seq_create picks, so creating a sequence does not allocate for its prompt.
+    std::vector<uint32_t> prompt_stage;
 
     // Real GPU slabs (allocated when cfg.allocate_gpu_slabs != 0, matching physical_plan!)
     uint32_t         gpu_kv_pages_allocated = 0;
@@ -480,4 +594,6 @@ struct SchedEngine {
     }
 
     bool ensure_admission(uint32_t need_kv_pages, uint32_t need_kda_slots, uint32_t head_pages = 0u);
+    // The admission inequality as it stands, without reclaiming or evicting anything.
+    bool admission_fits(uint32_t need_kv_pages, uint32_t need_kda_slots, uint32_t head_pages = 0u) const;
 };

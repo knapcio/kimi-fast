@@ -28,14 +28,15 @@ Chunked prefill (`prefill_v7/`) and single-step decode use the same precision co
 Within the engine's precision contract above, the following optimizations preserve the engine's own target distribution and state:
 
 1. **Speculative Verification (Lossless Target-Equivalent Decode):**
-   - **Greedy (`T = 0`):** exact argmax verification along the accepted draft tree path (token-identical to no-draft decode).
-   - **Stochastic (`T > 0`, `top_p`):** exact sharded FP64 `Philox4x32` Gumbel-Max coupled sampling (inlined in `src/kernels_extra_dspark.cu`, token-identical to sequential target decode; verified `500/500` bit-exact against sequential target decode and against a CPU FP64 golden reference) and SpecInfer residual rejection sampling (distribution-equivalent to target decode; verified `KL = 0.000002`, `TVD = 0.00067` over `200,000` trials).
+   - **Greedy (`T = 0`):** exact argmax verification along the accepted draft tree path (token-identical to no-draft decode). Verify steps of more than `16` rows (wide copies at `C=1`, `C=9..16` batches) run the routed MoE on other kernels than steps of up to `16` rows (`src/engine_batch.cu`), so a token decided in such a step can differ from no-draft decode where its top two logits are nearly tied.
+   - **Stochastic (`T > 0`, `top_p`):** exact sharded FP64 `Philox4x32` Gumbel-Max coupled sampling (inlined in `src/kernels_extra_dspark.cu`, token-identical to sequential target decode). `dspark_tree/test_dspark_tree` checks the host tree verifier `500/500` bit-exact against one-node runs of the same verifier, and compares it with an independently written sequential sampler (temperature, `top_k`, `top_p`, Philox checked against the Random123 known-answer vectors). `bench/test_gumbel_golden` checks the GPU sampler against a CPU FP64 golden reference. The other stochastic verifier is SpecInfer residual rejection sampling (distribution-equivalent to target decode; verified `KL = 0.000002`, `TVD = 0.00067` over `200,000` trials).
    - Both `DSpark` Markov `SpecTree` candidates and `spec_boost_v7` Suffix-Automaton (SAM) drafts affect only which candidate tokens are proposed, never the target distribution of emitted tokens.
    - Verified on live 6× Spark: `DRAFT=1` (`B=6, W=4, COMMIT_OVERLAP=1`) matches `DRAFT=0` identically (see Section 3 for exact verified prompt and token counts).
 2. **Certified DSA Sub-Page Pruning & Sharded MLA (`ctx_v6/`):**
    - Per-64-token-sub-page box + ball certificates (8-bit codes inside the page box, each verified against the exact device decode) give a strict FP32 upper bound on each sub-page's maximum DSA score. A sub-page is pruned only when its upper bound is strictly below the exact 2048th score of an already-scored seed set.
    - Verified **`0/2048` diffs** on every row (`M = 1/6/8`, with and without staged ancestors) against exhaustive FP32 top-2048 over the same scores. The regimes were page-topic keys (`90.6%` pruned at `1M`), temporal topic segments (`87.6%`), real layer-3 weight projections, shuffled random worst-case keys (`0%`), 1-ULP adversarial near-ties and all-equal ties, at `8K`, `64K`, `262K` (+partial pages) and `1M` 6-way sharded (ranks 0/3/5).
    - An independent CPU check confirms that every committed key lies inside its decoded box and ball. Incremental ingest/commit bounds match a full rebuild bit-for-bit.
+   - The remote-KV row cache of the long-context single-sequence path (`src/remote_kv_cache.h`) only changes which KV rows travel over the network: the attention reads the same rows in the same order. Its check build (`-DKIMI_REMOTE_KV_CACHE_CHECK=1`), which gathers every row a second time and compares, found `0` differing rows in `125` million across long-context, overlapped and copy workloads, and reports deliberately injected faults (`=2`).
    - 6-way split-KV FP32 log-sum-exp merge distinguishes empty shards (`l = 0, m = -inf`) from corrupted shards and propagates `NaN` rather than silently masking faults.
 3. **Continuous Batching, Deterministic TP6 Reclaim & Radix Prefix-Tree Cache (`sched_v7/`):**
    - Interleaved `C = 1..16` heterogeneous batches (mixing chunked prefill and branching decode with mid-flight cancellations) match isolated single-sequence runs on the same kernel path with `0` bit-diffs across KDA state, conv state, MLA KV pages, and Philox RNG state.
@@ -73,5 +74,41 @@ Measured directly on the 6× DGX Spark cluster (separate from the `results/` `sp
 | **Real Layer-3 DSA + MLA Parity** | Real `Kimi-K3.1-Pro-exlr8-k1p5` weights on GB10 | `2048/2048` exact top-K match (`max_score_err = 3.81e-6`), incremental bounds bit-exact | `ctx_v6/test_ctx_v6` |
 | **1M Sharded Top-2048 + Tree MLA** | 6-way sharded `1,048,576`-token pool + 12-node branching SpecTree | `2048/2048` bit-exact (`0` diffs), dense tree `0` bit-diffs, strided slab bit-exact, `NaN` propagation verified | `ctx_v6/test_ctx_v6` |
 | **Batched KDA + Prefix Cache + Soak** | 8-session interleaved batch, 4-agent 4K prefix cache, 32K single-seq 16-slot soak, 100-cycle soak | `0` bit-diffs across KDA/conv/MLA/Philox (same kernel path), `0` stalls, `0` leaked pages/slots | `sched_v7/test_sched_v7` |
-| **DSpark + Speculative Verifiers** | Real `DSpark` + `exlr8-vocab` weights on GB10 | Top-256 Top-1 `dz = 0.0000`, Gumbel-Max `500/500` bit-exact vs sequential target, SpecInfer `KL = 0.000002` | `dspark_tree/test_dspark_tree` |
-| **Standalone Frontend (`kimi-serve 1.0.0`)** | Rust `clippy -D warnings`, XTML parser, C17/C++17 ABI, `C=8` concurrent HTTP/SSE, independent `--max-model-len` cap, overload `503`, terminal-event validation, Prometheus `/metrics` | **`28 / 28` PASS** (`24` lib + `1` bin + `3` mock-FFI), `0` warnings | `cargo test --locked` (`front/`) |
+| **DSpark + Speculative Verifiers** | Real `DSpark` + `exlr8-vocab` weights on GB10 | Top-256 Top-1 `dz = 0.0000`, Gumbel-Max `500/500` bit-exact vs one-node runs of the same verifier, SpecInfer `KL = 0.000002` | `dspark_tree/test_dspark_tree` |
+| **Standalone Frontend (`kimi-serve 1.0.0`)** | XTML parser and renderer, C17/C++17 ABI, `C=8` concurrent HTTP/SSE, independent `--max-model-len` cap, overload `503`, terminal-event validation, Prometheus `/metrics`, tool-call render round trips | **`125 / 125` PASS** (`88` library + `1` binary + `28` + `4` + `4` integration: health and tool streams, mock FFI, render round trip) | `cargo test --locked` (`front/`) |
+
+---
+
+## 4. Reproducibility
+
+What the output of a `T = 0` request depends on, in the default (lossless) mode.
+
+**Guaranteed.** A request that runs alone from admission to its last token (no other request shares any of its
+steps) gives the same tokens on the same build and serving profile when it finds the same prefix-cache state: no
+hit, or a hit of the same length (`usage.prompt_tokens_details.cached_tokens`) on blocks the same earlier request
+published. Its draft trees, verify widths and step boundaries then depend only on its own tokens: the acceptance
+estimator and the copy index belong to the sequence, the copy index is a pure function of the committed tokens, and
+whether a copy is verified as one wide step depends only on those tokens
+([internals.md](internals.md#per-sequence-drafter-state)). Measured on six ranks: two `speedbench quick` runs
+(`30` prompts, `T = 0`) in the same boot gave identical outputs on `30/30` prompts (`main` before `v1.5.0`: `25/30`).
+
+**Not guaranteed.**
+
+- **Concurrency.** When other requests share a step, the step runs batched kernels whose rounding can depend on the
+  number of rows and on the other sequences in it; for example, steps of more than `16` rows run the routed MoE on
+  other kernels than steps of up to `16` rows. A request's output can change with the traffic running beside it.
+- **The prefix cache.** A hit restores KV pages and a KDA checkpoint that earlier requests computed in their own
+  prefill chunks (a prompt prefilled alone and one prefilled beside others are split at different points), and one
+  hit can combine pages from one request with a checkpoint from another. Chunked prefill is not bit-identical across
+  chunk sizes (section 1), so a run after a hit can differ from a cold run, and from a run whose cached prefix another
+  request published. The drafter also keeps no context for a cached prefix, so its trees and step shapes differ from
+  a cold run. Running a follow-up turn's fresh tokens as one pass adds no difference: its published states and outputs
+  are the chunk plan's ([internals.md](internals.md#one-pass-per-follow-up-turn)).
+- **Another build or drafting policy.** Drafting only proposes rows, but a row verified in a wide step (`17..64`
+  rows, used for long copies) runs the routed MoE on other kernels than the same row in a narrow step, and near-ties
+  can resolve differently. Two builds that differed only in when a copy is verified wide gave different `T = 0`
+  output on `11` of `30` `speedbench quick` prompts, while each build repeated its own output on `30/30`. So
+  outputs are reproducible for a build, not across builds whose drafting differs.
+- **Pool pressure.** When the KV pool cannot reserve a full step, the `C=1` verify cap is lowered for that step.
+- **Sampling.** With `temperature > 0`, a request without `seed` draws a fresh seed, so repeated requests sample
+  differently by design.

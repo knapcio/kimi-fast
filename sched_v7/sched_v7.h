@@ -30,6 +30,47 @@ extern "C" {
 #define SCHED_INVALID_SLOT        0xFFFFFFFFu
 #define SCHED_INVALID_SEQ         0xFFFFFFFFu
 
+// Version of the scheduler's cross-rank decision policies. Every rank runs its own scheduler and must take the same
+// admission, eviction, KDA checkpoint reclaim and chunk-planning decisions for the same inputs (they decide prefix-hit
+// lengths, page placement and which collectives run), so the engine compares this value at startup and ranks with
+// different values refuse to start together. Bump it whenever any of those decisions changes for the same inputs,
+// even if the stored KV / KDA format is unchanged. 1: KDA reclaim spares branch checkpoints on its first pass.
+// 2: an admission that only lacks a KDA root detaches a cache-owned checkpoint instead of evicting KV leaves.
+// 3: a registration whose last block already has a checkpoint (or is not registered) detaches none in a full cache.
+// 4: the concurrent prefill slice goes to the shortest remaining prompt with aging, falling back past refused
+//    candidates (prefill_pick.h); a C=1 prefill returns to the caller after every page-aligned chunk with one status
+//    vote per call, and an unaligned C=1 start stops at a page boundary (prefill_plan.h). Taken by the engine.
+// 5: after a prefix-cache hit the per-sequence copy index holds the cached prefix from the first decode step (it
+//    used to catch up over many steps), which changes the draft trees every rank verifies. Taken by the engine.
+// 6: the per-sequence copy index is a pure function of the committed tokens (token-by-token skeleton ingest, seeds
+//    at the absolute rebuild phase), so cold and warm runs of a request propose the same drafts. Taken by the engine.
+// 7: wide-copy gate (KIMI_WIDE_COPY_GATE=1): a copy becomes a wide 17..64-row verify step only once the committed
+//    tail follows its source for 16 tokens (spec_boost_v7/copy_index.hpp), which changes the verify shapes every
+//    rank executes. A build with the gate off keeps 6, so the two settings refuse to start together. Taken by the
+//    engine.
+// 8: a head page (logical page < 8) that finds the replicated pool short evicts the oldest unpinned prefix-cache
+//    leaves whose replicated page only the cache references (SchedEngine::ensure_admission), so cached short requests
+//    no longer keep later sequences on sharded head pages; a sequence whose prompt exceeds 2,048 tokens takes its head
+//    pages from the sharded pool (it runs the sharded attention path anyway), so cached long conversations do not hold
+//    replicated pages. 9: the same with the wide-copy gate off (not 7, which the gate-on build without these uses).
+#ifndef KIMI_WIDE_COPY_GATE
+#define KIMI_WIDE_COPY_GATE 1
+#endif
+#define SCHED_V7_DECISION_POLICY_VERSION ((KIMI_WIDE_COPY_GATE) ? 8u : 9u)
+//
+// One prefill pass per follow-up turn (compile time, `-DKIMI_PREFILL_ONE_PASS=0|1`, default 1; prefill_plan.h).
+// 1: once the rest of a sharded-path prompt fits in one chunk it runs as one forward pass, with the KDA checkpoints of
+// the chunks it replaces taken inside the pass; same checkpoint positions, and a pass in which a row-coupled fallback
+// ran is redone with the chunk plan, so every published state equals the chunk plan's. Only the engine reads it; it
+// changes which collectives run, so ranks agree on it through StartupDigest.use_prefill_v7 bit 1, not through this
+// version (which stays a plain counter for the scheduler's own decisions).
+#ifndef KIMI_PREFILL_ONE_PASS
+#define KIMI_PREFILL_ONE_PASS 1
+#endif
+#if KIMI_PREFILL_ONE_PASS != 0 && KIMI_PREFILL_ONE_PASS != 1
+#error "KIMI_PREFILL_ONE_PASS must be 0 or 1"
+#endif
+
 // KDA per-layer TP6 tensor sizes (matches kimi_fast.h & kernels_kda_mla.cu)
 #define SCHED_KDA_HEADS_TP6       KIMI_HEADS_TP6      // 16
 #define SCHED_KDA_HEAD_DIM        KIMI_HEAD_DIM       // 128
@@ -81,7 +122,8 @@ typedef struct SchedConfig {
     // Virtual accounting mode: if 1, allocates small GPU slab for active test pages while enforcing
     // full production byte accounting (4M BF16 / 7M FP8) in the Admission Controller!
     uint32_t allocate_gpu_slabs;   // 1 = allocate real GPU memory for slabs, 0 = metadata-only soak
-    uint32_t gpu_kv_pages_cap;     // Max local GPU KV pages, sharded first then replicated (0 = uncapped)
+    uint32_t gpu_kv_pages_cap;     // Max local GPU KV pages, sharded first then replicated (0 = uncapped); a cap
+                                   // below the local sharded pages is rejected (SCHED_ERR_INVALID_ARG)
 
     // Explicit Admission Controller budget (bytes per rank):
     //   W_resident + S_arena + sum(S_seq) + S_prefix + S_reserve <= M_usable
@@ -229,6 +271,13 @@ SchedStatus sched_v7_compute_physical_plan(const SchedConfig* cfg, SchedPhysical
 SchedStatus sched_v7_init(const SchedConfig* cfg, SchedEngine** out_eng);
 void        sched_v7_free(SchedEngine* eng);
 void        sched_v7_get_mem_usage(const SchedEngine* eng, SchedMemUsage* out_usage);
+// Replicated head-page counters, O(1), lockstep state (equal on every rank), all 0 without a replicated pool:
+//   out_evictions:     prefix-cache leaves evicted to give a head page (logical page < 8) a replicated page;
+//   out_sharded_heads: head pages allocated sharded by a shortage: the replicated pool was empty, or an NVMe restore
+//                      (which restores sharded pages only);
+//   out_long_prompt:   head pages allocated sharded by design for a sequence whose prompt exceeds 2,048 tokens.
+void        sched_v7_get_repl_head_stats(const SchedEngine* eng, uint64_t* out_evictions, uint64_t* out_sharded_heads,
+                                         uint64_t* out_long_prompt);
 void        sched_v7_get_physical_plan(const SchedEngine* eng, SchedPhysicalPlan* out_plan);
 
 // Computes per-page byte footprint for 24 MLA layers (sharded across world_size).
@@ -253,6 +302,8 @@ SchedStatus sched_v7_seq_create(
 
 // Cancels/finishes a sequence, immediately releasing its KV page refs and retiring its KDA root slot
 // safely at the current GPU epoch (zero leaks, zero in-flight reader corruption!).
+// If the retirement event cannot be created or recorded, waits for `stream` instead. Any other non-OK result
+// (a failed wait, a host allocation failure while queueing the retirements) means nothing was released.
 SchedStatus sched_v7_seq_release(SchedEngine* eng, uint32_t seq_id, cudaStream_t stream);
 
 // Inspects a sequence's immutable metadata snapshot.
@@ -272,7 +323,19 @@ SchedStatus sched_v7_seq_disable_prefix_publish(SchedEngine* eng, uint32_t seq_i
 uint32_t    sched_v7_seq_prefix_publish_allowed(const SchedEngine* eng, uint32_t seq_id);
 
 // Advances GPU completion fence and reclaims all retired KDA slots with retire_epoch <= completed_epoch.
+// In lockstep reclaim mode a failed wait on an epoch event sets the sticky fault (sched_v7_fault_status).
 uint32_t    sched_v7_reclaim_retired_slots(SchedEngine* eng, uint64_t completed_epoch);
+
+// SCHED_OK, or the first error that may have left this rank's scheduler state different from its peers' (a failed
+// epoch-event wait in lockstep reclaim, a host allocation failure in a prefix-cache reclaim scan).
+// Sticky: afterwards sched_v7_seq_create, sched_v7_c1_prepare_step, sched_v7_build_batch[_active] and
+// sched_v7_prepare_writable_kda_root return SCHED_ERR_CUDA. The engine must treat it as fatal on every rank.
+SchedStatus sched_v7_fault_status(const SchedEngine* eng);
+
+// Reserves scheduler-owned storage for a prompt of `prompt_len` tokens (SCHED_ERR_OOM on host allocation failure,
+// nothing changed) unless the slot the next sched_v7_seq_create will take already has room. That creation then
+// allocates nothing for the prompt, so a caller can reserve before a cross-rank vote and create after it.
+SchedStatus sched_v7_reserve_prompt_tokens(SchedEngine* eng, uint32_t prompt_len);
 uint64_t    sched_v7_current_epoch(const SchedEngine* eng);
 
 // Independent per-sequence 10-round Philox4x32 RNG (bit-exact match to dspark_tree & Tessera!).
@@ -393,7 +456,10 @@ SchedStatus sched_v7_commit_batch(
 uint64_t    sched_v7_prefix_cache_evict_lru(SchedEngine* eng, uint64_t target_free_bytes);
 
 // Deterministically reclaims up to `target_slots` exclusively-owned KDA checkpoints from the prefix
-// cache (unpinned nodes first, then interior hierarchical thinning) while keeping KV pages intact.
+// cache while keeping KV pages intact: interior hierarchical thinning first, then the oldest unpinned
+// checkpoints, then branch checkpoints (the deepest checkpoint at or above a node with >= 2 children), and only
+// then the remaining unpinned checkpoints: one whose slot GPU work may still read (it frees once that work
+// completes) or one whose detach would leave a pinned checkpoint in that state without a descendant.
 // Returns the number of KDA checkpoint slots released/retired.
 uint32_t    sched_v7_prefix_cache_reclaim_kda_slots(SchedEngine* eng, uint32_t target_slots);
 
@@ -604,6 +670,35 @@ SchedStatus sched_v7_c1_finalize_step(
     uint32_t register_prefix_block,
     uint32_t kda_sync_slot,
     cudaStream_t stream);
+
+// Interior KDA checkpoints of one merged C=1 prefill pass (sched_v7/prefill_plan.h, KIMI_PREFILL_ONE_PASS):
+//   1) `sched_v7_c1_prepare_prefill_pass` in place of sched_v7_c1_prepare_step: if the pass's extra KV pages (to
+//      `pass_end`), its `n_ckpt` checkpoint slots and a copy-on-write root are all free now, without reclaiming any
+//      prefix-cache entry, it prepares the step to `pass_end` and allocates the slots (`*out_merged` = 1);
+//      otherwise it prepares the step to `chunk_end` exactly as sched_v7_c1_prepare_step does (`*out_merged` = 0),
+//      so the merge never needs more than the chunk plan at that moment. The decision reads only pool state, which
+//      is identical on every rank. `*out_pages_before` is the page count before the call.
+//   2) `sched_v7_c1_unprepare_prefill_pass`: shrinks a merged prepare: the slots and the pages beyond `pages_before`
+//      return to their pools in reverse allocation order, so the pools are exactly as if only the first
+//      `pages_before` pages had been prepared. Used for a prepare not agreed by every rank (back to the pages before
+//      it), a merge not taken by every rank and a redone pass (back to the plan's first chunk). The root's
+//      copy-on-write stays (same state, private slot), as the chunk's own prepare makes it.
+//   3) `sched_v7_c1_finalize_prefill_ckpt`, after the pass was agreed, once per checkpoint in order: advances the
+//      prefill by `count` tokens to the checkpoint's page boundary and registers the completed blocks with
+//      `ckpt_slot` as their KDA checkpoint (what sched_v7_c1_finalize_step does there with the root). The pass then
+//      finalizes its last part with sched_v7_c1_finalize_step as before.
+//   4) `sched_v7_c1_release_kda_ckpts`: drops the pass's reference to each slot (the prefix cache keeps its own on
+//      a registered one; any other returns to the free list), after its finalize or when the pass did not get there.
+//      The forward that wrote the slots, if it ran, has been synchronized.
+#define SCHED_V7_C1_MAX_KDA_CKPTS 3u
+SchedStatus sched_v7_c1_prepare_prefill_pass(SchedEngine* eng, uint32_t seq_id, uint32_t chunk_end, uint32_t pass_end,
+                                             uint32_t n_ckpt, uint32_t* out_kda_sync_slot, uint32_t* out_need_kda_sync,
+                                             uint32_t* out_ckpt_slots, uint32_t* out_merged,
+                                             uint32_t* out_pages_before, cudaStream_t stream);
+void sched_v7_c1_unprepare_prefill_pass(SchedEngine* eng, uint32_t seq_id, uint32_t pages_before,
+                                        const uint32_t* ckpt_slots, uint32_t n_ckpt);
+SchedStatus sched_v7_c1_finalize_prefill_ckpt(SchedEngine* eng, uint32_t seq_id, uint32_t count, uint32_t ckpt_slot);
+void sched_v7_c1_release_kda_ckpts(SchedEngine* eng, const uint32_t* slots, uint32_t n);
 
 // Narrow commit descriptor for steps of at most 16 rows. Its 256-byte layout is
 // part of the existing scheduler ABI and must not change.

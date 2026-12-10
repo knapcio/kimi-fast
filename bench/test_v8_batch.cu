@@ -899,7 +899,14 @@ static int test_v8_5_sharded_kv_and_rdma_partial_merge() {
     return ok5 ? 0 : 1;
 }
 
+// Engine wrapper of the C=1 adaptive horizon (spec_boost_v7/spec_horizon.hpp) on the static graph buckets with the
+// default cost model. `kNoCap` is the largest tree the engine verifies, so only the policy limits the rows;
+// the row_cap cases check that the caller's cap (tree budget, remaining context, max_tokens) always wins.
 static bool test_c1_verify_budget() {
+    constexpr uint32_t kNoCap = DSPARK_MAX_TREE_NODES;
+    const auto budget = [](const DSparkDraftTree& t, bool conf, uint32_t row_cap) {
+        return kimi::KimiEngine::choose_verify_budget(t, conf, row_cap);
+    };
     DSparkDraftTree tree{};
     tree.num_nodes = 12;
     std::fill_n(tree.step_conf, 3, 0.97f);
@@ -909,16 +916,26 @@ static bool test_c1_verify_budget() {
     std::fill_n(tree.path_prob + 6, 6, 0.18f);
     for (uint32_t cap : {6u, 8u, 10u, 12u}) {
         std::fill(tree.path_prob + 6, tree.path_prob + cap, 0.60f);
-        if (kimi::KimiEngine::choose_verify_budget(tree, true) != cap) return false;
+        if (budget(tree, true, kNoCap) != cap) return false;
+        if (budget(tree, true, 8u) != std::min(cap, 8u)) return false;
     }
+    if (budget(tree, true, 1u) != 1u) return false;
     tree.num_nodes = 7;
-    if (kimi::KimiEngine::choose_verify_budget(tree, true) != 6) return false;
+    if (budget(tree, true, kNoCap) != 6) return false;
     tree.num_nodes = 12;
-    if (kimi::KimiEngine::choose_verify_budget(tree, false) != 6) return false;
+    if (budget(tree, false, kNoCap) != 6) return false;
+    // Without a confidence head the default row count still respects a smaller cap.
+    if (budget(tree, false, 4u) != 4) return false;
     std::fill_n(tree.step_conf, 3, 0.90f);
-    if (kimi::KimiEngine::choose_verify_budget(tree, true) != 6) return false;
+    // Confidence product 0.729 is below deep_conf, but path_prob[5] = 0.90 >= deep_entry_p opens the extension.
+    if (budget(tree, true, kNoCap) != 12) return false;
+    // Both gates closed (path_prob[5] below deep_entry_p and above exit_path_p): the default 6 rows.
+    const float keep = tree.path_prob[5];
+    tree.path_prob[5] = 0.30f;
+    if (budget(tree, true, kNoCap) != 6) return false;
+    tree.path_prob[5] = keep;
     tree.step_conf[0] = 0.30f;
-    return kimi::KimiEngine::choose_verify_budget(tree, true) == 4;
+    return budget(tree, true, kNoCap) == 4;
 }
 
 // Replay the production head on the retained target banks and compare every

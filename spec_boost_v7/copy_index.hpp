@@ -19,6 +19,41 @@ inline uint32_t copy_row_limit(uint32_t pos, uint32_t context, uint32_t limit, u
     return limit;
 }
 
+// Tokens the live tail shares with the text that precedes a copy source: the length of the common suffix of
+// history[0, n) and history[0, src), counted up to `cap`. A source CopyIndex::propose() returns shares at least its
+// eight index tokens.
+inline uint32_t copy_back_match(const uint32_t* history, uint32_t n, uint32_t src, uint32_t cap) {
+    uint32_t k = 0;
+    while (k < cap && k < src && history[n - 1 - k] == history[src - 1 - k]) ++k;
+    return k;
+}
+
+// Gate for wide copy bets (compile time, KIMI_WIDE_COPY_GATE). A copy longer than 16 rows is verified by one wide
+// batched step that is not graph-replayed: at 73-105K context it costs about 100 ms + 8.6 ms per row, a 64-row bet
+// as much as six narrow steps, so it pays only when most of it is accepted. The bare match is a poor predictor:
+// tool-call markup that repeats in every turn matches the index and diverges 3-9 tokens later. A bet is placed only
+// once the committed tail has followed its source for at least copy_gate_min_match tokens; until then the step stays
+// narrow, and the next step asks again with a longer match if the target kept copying. Index copies measure the
+// match against their source (copy_back_match), SAM fallback copies use the SAM's longest-suffix length.
+// The decision is a function of the committed tokens alone, so it needs no state of its own: rank 0 decides and
+// broadcasts the bet as before.
+constexpr uint32_t copy_gate_min_match = 16;
+
+// One root position's copy proposal and the gate's verdict on it (kept for the step log).
+struct CopyBet {
+    enum Source : uint8_t { none = 0, index = 1, sam = 2 };
+    uint32_t rows = 0;      // rows the proposal would verify (root included), before the gate; 0 = no proposal
+    uint32_t match = 0;     // tokens the tail shares with the source (index: back match, SAM: match length)
+    Source   source = none;
+    bool     held = false;  // the gate kept this proposal narrow
+};
+
+// Rows to verify for `bet` (0 = an ordinary narrow step). Records the verdict in `bet`.
+inline uint32_t copy_gate_rows(CopyBet& bet, bool gate_on) {
+    bet.held = gate_on && bet.rows && bet.match < copy_gate_min_match;
+    return bet.held ? 0u : bet.rows;
+}
+
 class CopyIndex {
 public:
     static constexpr uint32_t max_rows = 64;

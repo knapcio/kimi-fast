@@ -99,6 +99,25 @@ impl KimiTokenizer {
     pub fn stop_ids(&self) -> &[u32] {
         &self.stop_ids
     }
+
+    /// Added-token strings that look like markup (no whitespace, at least one ASCII punctuation
+    /// character). Each of them encodes to its own control token wherever it appears in text.
+    pub fn reserved_markers(&self) -> Vec<String> {
+        let mut out: Vec<String> = self
+            .inner
+            .get_added_tokens_decoder()
+            .into_values()
+            .map(|tok| tok.content)
+            .filter(|c| {
+                !c.is_empty()
+                    && !c.chars().any(char::is_whitespace)
+                    && c.chars().any(|ch| ch.is_ascii_punctuation())
+            })
+            .collect();
+        out.sort_unstable();
+        out.dedup();
+        out
+    }
 }
 
 fn gpt2_char_to_byte(c: char) -> Option<u8> {
