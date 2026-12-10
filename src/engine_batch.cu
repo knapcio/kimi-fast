@@ -3079,6 +3079,11 @@ struct C1ShardedPass {
     const KimiStepState& eff_state;
     bool with_head;
     bool scratch_already_synced;
+#if KIMI_SHORT_SUFFIX_DECODE_PASS
+    bool short_suffix = false;
+#else
+    static constexpr bool short_suffix = false;
+#endif
     BatchExecArena& ba = e.batch_arena;
     cudaStream_t st = e.stream_main;
     const uint32_t M = eff_state.active_rows;
@@ -3094,7 +3099,7 @@ struct C1ShardedPass {
     uint32_t peak_own_toks    = 0u;
     const bool     is_gumbel   = (e.sampling_temp > 0.0f);
     const uint32_t pf_cap      = DECODE_L2_PREFETCH_BYTES;
-    const bool     opt_tap_ov  = e.dspark_tap_overlap_active_for_pass(with_head);
+    const bool     opt_tap_ov  = !short_suffix && e.dspark_tap_overlap_active_for_pass(with_head);
     const bool     fc_sharded  = opt_tap_ov && e.dspark_fc_tp6_sharded();
     const uint32_t fc_off  = fc_sharded ? dspark_fc_tp6_offset(e.cfg.rank) : 0u;
     const uint32_t fc_cnt  = fc_sharded ? dspark_fc_tp6_count(e.cfg.rank) : KIMI_HIDDEN;
@@ -3205,8 +3210,7 @@ struct C1ShardedPass {
                 if (e.batch_arena.dsa_scr_ptr == nullptr ||
                     e.batch_arena.dsa_scr_cap < need_keys_cap ||
                     e.batch_arena.dsa_scr_rows < M ||
-                    prev_synced_cap < need_keys_cap ||
-                    prev_synced_rows < M) {
+                    (!short_suffix && (prev_synced_cap < need_keys_cap || prev_synced_rows < M))) {
                     std::fprintf(stderr,
                                  "[kimi_fast r%u] run_dynamic_ctx_v6_sharded_pass: unsynced DSA scratch on fast path "
                                  "(need=%u/%u local=%u/%u synced=%u/%u)\n",
@@ -3613,6 +3617,12 @@ struct C1ShardedPass {
         dsa_send_k = dsa_send_k_bucket(dsa_send_k_raw);
         const uint32_t tight_own_upper = std::min<uint32_t>(
             M * KIMI_IDX_KEEP, std::max<uint32_t>(1u, peak_own_toks));
+#if KIMI_SHORT_SUFFIX_DECODE_PASS
+        if (short_suffix) {
+            const auto rc = record(false, dsa_blks_eager, tight_own_upper);
+            return rc == KIMI_FAST_OK ? launched() : rc;
+        }
+#endif
         const uint32_t max_own_bkt     = c1_own_keys_bucket(tight_own_upper);
         {
             KimiEngine::BatchGraphKey key{};
@@ -3764,6 +3774,26 @@ KimiFastStatus KimiEngine::rkv_check_report(const char* why, bool force) {
     std::fprintf(stderr, "\n");
     last_bad = bad;
     return KIMI_FAST_OK;
+}
+#endif
+
+#if KIMI_SHORT_SUFFIX_DECODE_PASS
+KimiFastStatus run_short_suffix_pass(KimiEngine& e, const KimiStepState& state, bool with_head) {
+    C1ShardedPass pass{e, state.seq_id, state, with_head, true, true};
+    auto rc = e.wait_pending_side_commit(e.stream_main) ? KIMI_FAST_OK : KIMI_FAST_ERR_CUDA;
+    if (rc == KIMI_FAST_OK && e.pending_dspark_taps) {
+        rc = e.pending_dspark_taps <= state.kv_len
+            ? e.flush_pending_dspark_taps(state.kv_len - e.pending_dspark_taps, e.stream_main)
+            : KIMI_FAST_ERR_INVALID_ARG;
+    }
+    if (rc == KIMI_FAST_OK) rc = e.upload_step_state(state) ? pass.prepare() : KIMI_FAST_ERR_CUDA;
+    if (rc != KIMI_FAST_OK && e.comm) kimi_comm_v5_inject_error(e.comm, COMM_V5_ERR_STOPPED);
+    if (e.has_ctrl) rc = static_cast<KimiFastStatus>(e.sync_ctrl_status(rc));
+    if (rc == KIMI_FAST_OK) rc = pass.launch();
+#if KIMI_REMOTE_KV_CACHE_CHECK
+    if (rc == KIMI_FAST_OK) rc = e.rkv_check_report("suffix", false);
+#endif
+    return rc;
 }
 #endif
 

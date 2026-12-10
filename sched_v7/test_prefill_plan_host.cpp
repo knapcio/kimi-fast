@@ -3,7 +3,9 @@
 // The one-pass plan (sched_v7_c1_prefill_pass) registers the same page boundaries in fewer passes, takes one pass for
 // a follow-up whose suffix fits in one chunk, and keeps a cold prompt's chunks up to its last pass.
 #include "prefill_plan.h"
+#include "../src/short_suffix.h"
 
+#include <algorithm>
 #include <cstdio>
 #include <vector>
 
@@ -269,7 +271,48 @@ static void test_one_pass_limits() {
     }
 }
 
+static void test_short_suffix() {
+    for (auto limits : {&kEngineLimits, static_cast<const SchedV7C1MergeLimits*>(nullptr)}) {
+        for (auto pos : {32768u, 33024u}) {
+            auto pass = sched_v7_c1_prefill_pass(pos, 33032u, 33032u, 1536u, false, limits);
+            const auto rows = kimi::plan_short_suffix(pass, false, pos, 33032u);
+            CHECK(pass.n_ckpt == 0u && pass.len == (pos == 32768u ? 256u : 8u));
+            CHECK(rows == (pos == 32768u ? 0u : 8u));
+        }
+    }
+    // A longer merge still coalesces complete pages. Refusal or redo reaches the same decode tail.
+    for (bool admit : {true, false}) {
+        uint32_t pos = 32768u;
+        constexpr uint32_t end = 33288u;
+        while (pos < end) {
+            auto pass = sched_v7_c1_prefill_pass(pos, end, end, 1536u, false, &kEngineLimits);
+            const auto rows = kimi::plan_short_suffix(pass, false, pos, end);
+            if (pos == 32768u) CHECK(pass.n_ckpt == 1 && pass.len == 512 && pass.chunk == 256);
+            CHECK(rows == (pos == end - 8 ? 8u : 0u));
+            pos += admit ? pass.len : pass.chunk;
+        }
+        CHECK(pos == end);
+    }
+    uint32_t tokens[KIMI_MAX_DECODE_M];
+    for (uint32_t i = 0; i < KIMI_MAX_DECODE_M; ++i) tokens[i] = 1000u + 13u * i;
+    for (uint32_t pos = 32768u; pos < 32768u + kPage; ++pos) {
+        for (uint32_t tail = 0; tail <= 17u; ++tail) {
+            CHECK(kimi::short_suffix_rows(true, pos, pos + tail, kPage) == 0u);
+            const auto m = kimi::short_suffix_rows(false, pos, pos + tail, kPage);
+            CHECK(m == (tail > 16u ? 0u : std::min(tail, kPage - pos % kPage)));
+            if (!m) continue;
+            const auto s = kimi::short_suffix_state(3u, tokens, m, pos);
+            CHECK(s.seq_id == 3u && s.kv_len == pos && s.active_rows == m);
+            for (uint32_t r = 0; r < m; ++r) {
+                CHECK(s.tokens[r] == tokens[r] && s.positions[r] == pos + r && s.accepted_path[r] == r);
+                CHECK(s.tree_parent[r] == int32_t(r) - 1 && s.ancestor_mask[r] == (1u << (r + 1u)) - 1u);
+            }
+        }
+    }
+}
+
 int main() {
+    test_short_suffix();
     test_aligned_starts_unchanged();
     test_unaligned_restarts_register_every_block();
     test_review_example();

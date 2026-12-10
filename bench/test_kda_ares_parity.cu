@@ -11,6 +11,12 @@
 #include <vector>
 #include <cuda_runtime.h>
 #include "kimi_kernels.cuh"
+#include "../src/short_suffix.h"
+#if KIMI_SHORT_SUFFIX_DECODE_PASS && defined(KIMI_HAS_PREFILL_V7)
+#include "kda_wy_v7.cuh"
+#include <algorithm>
+#include <cmath>
+#endif
 
 using namespace kimi;
 
@@ -63,7 +69,19 @@ struct Dev {
         CK(cudaMemcpy(h.data(), p, count * sizeof(T), cudaMemcpyDeviceToHost));
         return h;
     }
+#if KIMI_SHORT_SUFFIX_DECODE_PASS && defined(KIMI_HAS_PREFILL_V7)
+    bool borrowed = false;
+    void relocate(void* dst, cudaStream_t st) {
+        CK(cudaMemcpyAsync(dst, p, n * sizeof(T), cudaMemcpyDeviceToDevice, st));
+        CK(cudaStreamSynchronize(st));
+        CK(cudaFree(p));
+        p = static_cast<T*>(dst);
+        borrowed = true;
+    }
+    ~Dev() { if (p && !borrowed) cudaFree(p); }
+#else
     ~Dev() { if (p) cudaFree(p); }
+#endif
 };
 
 template <typename T>
@@ -434,9 +452,172 @@ void time_kernels(cudaStream_t st) {
     cudaFree(d_state);
 }
 
+#if KIMI_SHORT_SUFFIX_DECODE_PASS && defined(KIMI_HAS_PREFILL_V7)
+// Replay a suffix from the same nonzero prefix state on every trial. Reset copies are outside the timed interval.
+template<class Reset, class Pass>
+float suffix_median_us(Reset reset, Pass pass, cudaStream_t st) {
+    cudaEvent_t a, b;
+    CK(cudaEventCreate(&a));
+    CK(cudaEventCreate(&b));
+    float samples[15];
+    for (int i = -3; i < 15; ++i) {
+        reset();
+        CK(cudaEventRecord(a, st));
+        pass();
+        CK(cudaEventRecord(b, st));
+        CK(cudaEventSynchronize(b));
+        if (i >= 0) CK(cudaEventElapsedTime(&samples[i], a, b));
+    }
+    CK(cudaEventDestroy(a));
+    CK(cudaEventDestroy(b));
+    std::sort(samples, samples + 15);
+    return 1000.0f * samples[7];
+}
+
+struct SuffixLayer {
+    KdaInputs in, reference;
+    KdaOutputs out, expected;
+    Dev<float> root;
+    Dev<uint16_t> hist;
+    size_t init(uint32_t seed, cudaStream_t st) {
+        in.init(seed, st);
+        reference.init(seed, st);
+        out.alloc(st);
+        expected.alloc(st);
+        root.alloc(in.state.n);
+        hist.alloc(in.hist.n);
+        CK(cudaMemcpyAsync(root.p, in.state.p, root.n * sizeof(float), cudaMemcpyDeviceToDevice, st));
+        CK(cudaMemcpyAsync(hist.p, in.hist.p, hist.n * sizeof(uint16_t), cudaMemcpyDeviceToDevice, st));
+        const size_t log_bytes = out.log.n * sizeof(float), conv_bytes = in.hist.n * sizeof(uint16_t);
+        const size_t legacy = in.state.n * sizeof(float) + log_bytes + conv_bytes + out.conv_tree.n * sizeof(uint16_t);
+        return std::max(legacy, KIMI_MAX_VERIFY_ROWS * (log_bytes / R + conv_bytes / 3));
+    }
+    void bind(uint8_t* slab, cudaStream_t st) {
+        in.state.relocate(slab, st);
+        slab += in.state.n * sizeof(float);
+        out.log.relocate(slab, st);
+        slab += out.log.n * sizeof(float);
+        in.hist.relocate(slab, st);
+        out.conv_tree.relocate(slab + in.hist.n * sizeof(uint16_t), st);
+    }
+    void reset(KdaInputs& dst, cudaStream_t st) {
+        CK(cudaMemcpyAsync(dst.state.p, root.p, root.n * sizeof(float), cudaMemcpyDeviceToDevice, st));
+        CK(cudaMemcpyAsync(dst.hist.p, hist.p, hist.n * sizeof(uint16_t), cudaMemcpyDeviceToDevice, st));
+    }
+    void prefill(uint32_t m, kimi_v7::KdaWyScratch& wy, cudaStream_t st) {
+        auto* q = bf(in.qkvg.p);
+        auto* ch = bf(in.hist.p);
+        if (!kimi_v7::launch_kda_wy_prefill_v7(q, q + R*W, q + 2*R*W, q + 3*R*W, bf(in.fb.p), bf(in.b.p),
+                bf(in.conv_q.p), bf(in.conv_k.p), bf(in.conv_v.p), in.dt_bias.p, in.a_log.p, bf(in.o_norm.p),
+                ch, ch + 3*W, ch + 6*W, in.state.p, bf(out.out.p), out.fp8.p, out.sc.p, m, wy, st)) std::exit(2);
+    }
+};
+
+// WY and decode can round an output differently at a BF16 boundary.
+double suffix_output_error(const std::vector<uint16_t>& a, const std::vector<uint16_t>& b) {
+    auto expand = [](uint16_t bits) {
+        uint32_t word = uint32_t(bits) << 16;
+        float value;
+        std::memcpy(&value, &word, sizeof(value));
+        return double(value);
+    };
+    double error = 0, norm = 0;
+    for (size_t j = 0; j < a.size(); ++j) {
+        const double ref = expand(a[j]);
+        const double delta = ref - expand(b[j]);
+        error += delta * delta;
+        norm += ref * ref;
+    }
+    return std::sqrt(error / norm);
+}
+
+bool test_short_suffix_kda(cudaStream_t st) {
+    constexpr uint32_t layers = 2;
+    Dev<uint8_t> slab;
+    SuffixLayer layer[layers];
+    const size_t stride = layer[0].init(42, st);
+    layer[1].init(43, st);
+    slab.alloc(layers * stride);
+    for (uint32_t l = 0; l < layers; ++l) layer[l].bind(slab.p + l * stride, st);
+    Dev<KimiStepState> state;
+    state.alloc(1);
+    kimi_v7::KdaWyScratch wy;
+    if (!wy.alloc()) return false;
+    bool ok = true;
+    uint32_t tokens[R]{};
+    for (uint32_t m = 1u; m <= R; ++m) {
+        auto s = short_suffix_state(0u, tokens, m, 32768u);
+        s.accepted_count = m;
+        CK(cudaMemcpyAsync(state.p, &s, sizeof(s), cudaMemcpyHostToDevice, st));
+        auto reset = [&] { for (auto& l : layer) l.reset(l.in, st); };
+        const float pf_us = suffix_median_us(reset, [&] {
+            for (auto& l : layer) l.prefill(m, wy, st);
+        }, st);
+        std::vector<float> pf_state[layers];
+        std::vector<uint16_t> pf_out[layers];
+        bool pass = true;
+        for (uint32_t i = 0; i < layers; ++i) {
+            auto& l = layer[i];
+            pf_state[i] = l.in.state.down(l.root.n);
+            pf_out[i] = l.out.out.down(size_t(m) * W);
+            l.reset(l.reference, st);
+            launch_kda(l.reference, l.expected, state.p, m, KdaTreeImpl::Paths64, st);
+            CK(launch_kda_commit_log(l.expected.log.p, l.reference.state.p, state.p, st,
+                                     bf(l.expected.conv_tree.p), bf(l.reference.hist.p)));
+            CK(cudaStreamSynchronize(st));
+            pass &= same_buffer("prefill history", l.reference.hist, l.in.hist, l.hist.n);
+        }
+        const float dec_us = suffix_median_us(reset, [&] {
+            for (auto& l : layer) launch_kda(l.in, l.out, state.p, m, KdaTreeImpl::Dfs48, st);
+            auto& l = layer[0];
+            CK(launch_kda_commit_log_multi(l.out.log.p, l.in.state.p, bf(l.out.conv_tree.p),
+                                           bf(l.in.hist.p), stride, layers, state.p, st));
+        }, st);
+        double max_rel = 0, max_output_rel = 0;
+        size_t diff = 0;
+        for (uint32_t i = 0; i < layers; ++i) {
+            auto& l = layer[i];
+            pass &= same_kda(l.expected, l.out, m, "linear suffix");
+            pass &= same_buffer("committed root", l.reference.state, l.in.state, l.root.n);
+            pass &= same_buffer("committed history", l.reference.hist, l.in.hist, l.hist.n);
+            const double output_rel = suffix_output_error(pf_out[i], l.out.out.down(size_t(m) * W));
+            pass &= output_rel < 0.008;  // one BF16 rounding interval in relative L2
+            max_output_rel = std::max(max_output_rel, output_rel);
+            const auto got = l.in.state.down(l.root.n);
+            double err2 = 0, ref2 = 0;
+            for (size_t j = 0; j < got.size(); ++j) {
+                const float ref = pf_state[i][j];
+                diff += std::memcmp(&ref, &got[j], sizeof(float)) != 0;
+                const double err = double(ref) - got[j];
+                err2 += err * err;
+                ref2 += double(ref) * ref;
+            }
+            const double rel = std::sqrt(err2 / ref2);
+            pass &= rel < 1e-4;
+            max_rel = std::max(max_rel, rel);
+        }
+        std::printf("[suffix-kda] M=%u layers=%u prefill_us=%.2f decode_commit_us=%.2f "
+                    "state_words_differ=%zu state_rel_l2=%.3g out_rel_l2=%.3g %s\n",
+                    m, layers, pf_us, dec_us, diff, max_rel, max_output_rel,
+                    pass ? "PASS" : "FAIL");
+        ok &= pass;
+    }
+    wy.free();
+    return ok;
+}
+#endif
+
 }  // namespace
 
-int main() {
+int main(int argc, char** argv) {
+    const bool suffix = argc == 2 && std::strcmp(argv[1], "--short-suffix") == 0;
+    if (argc != 1 && !suffix) return 2;
+#if !KIMI_SHORT_SUFFIX_DECODE_PASS || !defined(KIMI_HAS_PREFILL_V7)
+    if (suffix) {
+        std::fputs("--short-suffix requires short suffix decode and prefill v7\n", stderr);
+        return 2;
+    }
+#endif
     cudaDeviceProp prop{};
     CK(cudaGetDeviceProperties(&prop, 0));
     std::printf("Device 0: %s (sm_%d%d, %d SMs)\n", prop.name, prop.major, prop.minor, prop.multiProcessorCount);
@@ -445,6 +626,13 @@ int main() {
     CK(cudaPeekAtLastError());
     cudaStream_t st;
     CK(cudaStreamCreateWithFlags(&st, cudaStreamNonBlocking));
+#if KIMI_SHORT_SUFFIX_DECODE_PASS && defined(KIMI_HAS_PREFILL_V7)
+    if (suffix) {
+        const bool ok = test_short_suffix_kda(st);
+        CK(cudaStreamDestroy(st));
+        return ok ? 0 : 1;
+    }
+#endif
     if (!test_kda_parity(st) || !test_ares_parity(st)) return 1;
     time_kernels(st);
     CK(cudaStreamDestroy(st));
