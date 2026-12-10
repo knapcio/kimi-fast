@@ -10,6 +10,7 @@ This page is the reference for what the two modes do under the hood. If you only
 - [CompactExpertScales MoE layout](#compactexpertscales-moe-layout)
 - [v1.4.0 lossless runtime paths](#v140-lossless-runtime-paths)
 - [Verify-horizon cost model](#verify-horizon-cost-model)
+- [Default build switches](#default-build-switches)
 - [Startup agreement](#startup-agreement)
 - [Per-sequence drafter state](#per-sequence-drafter-state)
 - [Prefill in chunks and the prefill slice](#prefill-in-chunks-and-the-prefill-slice)
@@ -315,7 +316,10 @@ tile.
 - Each dense, shared-expert and LM-head weight is read once per layer.
 - Each routed expert is streamed once per group of up to 8 picking rows.
 - Dense projections and the LM head apply each weight tile to every 16-row activation tile in the same CTA.
-- Routed MoE groups all rows' top-16 picks in one table.
+- Routed MoE groups all rows' top-16 picks in one table. Since `v1.5.1` (`KIMI_WIDE_DECODE_FAST`, on by default) the
+  grouping and the Pre-WHT run in one launch and the experts use the factored Pre-/Post-WHT forms of the narrow path,
+  so each row gets the arithmetic it would get in a step of up to 16 rows; small dense segments run a single-pass
+  Z2B kernel, and mixed batched steps of more than 16 rows use these decode forms instead of the prefill fallback.
 - The shared expert MLP applies each weight tile to every 8-row group.
 - The `down_proj` / router and `up_proj` all-gathers run once per layer for all rows.
 - The attention and dense-FFN BF16 all-reduce runs once up to 50 rows and as two balanced pieces above that.
@@ -460,17 +464,56 @@ target verifies by maximizing modeled tokens per millisecond. The cost model is 
 
 ---
 
+## Default build switches
+
+**In short:** the kernels and settings measured for `v1.5.1` are compile-time switches that default to `1` in their
+own headers, so a plain `make` builds the measured configuration. Each one is turned off with `-D<NAME>=0`;
+`kimi_switches.mk` lists them (`KIMI_DEFAULT_ON_SWITCHES`), and `make 'EXTRA_CXXFLAGS=$(KIMI_ALL_OFF_FLAGS)'` turns all
+of them off, which is the `v1.5.0` configuration. Every other switch of the `v1.5.1` packages defaults to `0`. Where
+each switch is agreed between the ranks: [v151-switches.md](v151-switches.md); the Makefile describes every switch.
+
+| Switch | Default (`1`) | Same bytes as `0` | Agreed by |
+|---|---|---|---|
+| `KIMI_MLA_SMEM_PITCH17` | MLA attention stages the key latent at a padded `20`-float pitch (`include/kimi_mla_smem.cuh`) | yes | — |
+| `KIMI_MLA_KEY_TILES` | MLA attention stages `16` keys per barrier pair with double-buffered `cp.async`, only for 16-byte aligned key rows (`include/kimi_mla_key_tiles.cuh`) | yes | — |
+| `KIMI_DSA_KEY_REGS`, `KIMI_DSA_SCORE_TREE` | strided DSA scorer: keys in registers, `64` keys per step with each reduction node added once (`ctx_v6/dsa_indexer.cu`) | yes | — |
+| `KIMI_UNION_BITMAP` | long-context key union by bitmap and popcount compaction, `+2.2 MB` per rank; falls back to the sorted union if the bitmap cannot be allocated (`src/uu_bitmap.h`) | yes | readiness vote on setup failure |
+| `KIMI_KDA_LINEAR_FAST` | a linear-chain verify tree gets its KDA op list from one warp vote (`include/kimi_kda_tree_dfs.cuh`) | yes | — |
+| `KIMI_KDA_DECODE_OPT` | `256`-thread split-chain decode KDA and commit log (`include/kimi_kda_tree_dfs_opt.cuh`) | yes | — |
+| `KIMI_PREFILL_KDA_SMEM_OPT` | prefill KDA intra-chunk kernel in `48 KiB`, two blocks per SM (`prefill_v7/kda_wy_v7.cu`) | yes | — |
+| `KIMI_PREFILL_DOWN_TRANSPOSED` | prefill MoE Down writes fixed-point updates as `128 B` token-row segments (`prefill_v7/moe_prefill_v7.cu`) | yes | — |
+| `KIMI_DSPARK_KV_ONE_CALL`, `KIMI_DSPARK_GQA_TILED=1`, `KIMI_DSPARK_EPILOGUE_FUSED` | drafter step: context K/V in the block's projection call, tiled window attention, fused residual add and norm (`dspark_tree/dspark_step_variants.h`) | yes | — |
+| `KIMI_C1_RESIDUAL_FUSED` | one-stream sharded pass fuses the attention and dense-FFN residual adds into the all-reduce epilogues (`src/c1_residual_fusion.h`) | yes | — |
+| `KIMI_C1_SHORT_UNFUSED` | short one-stream FP32 steps (up to `12` rows, `2,048` tokens) fold the top-16 experts before the all-reduce (`include/kimi_kernels.cuh`) | yes | — |
+| `KIMI_DSPARK_SHORTLIST_MERGE` | the drafter merges the ranks' sorted shortlists after the all-gather (`include/kimi_dspark_shortlist.h`) | yes | — |
+| `KIMI_DSA_GLOBAL_THRESHOLD` | sharded DSA prefill selects in two stages with a certified seed floor (`prefill_v7/dsa_threshold.h`) | yes | readiness vote |
+| `KIMI_LONGCTX_CTRL_SLIM` | one-stream sharded DSA sends scores and slots; the KV gather uses at most two rounds and one tail launch (`src/longctx_ctrl.h`) | yes | readiness vote |
+| `KIMI_MLA_LOCAL_MIRROR` | each rank mirrors the committed MLA rows of one `8K–16K` sequence, `432 MiB` per rank (`src/mla_local_mirror.h`) | yes | `switch_flags` bit `1` |
+| `KIMI_WIDE_DECODE_FAST` | steps of `17..64` rows use the narrow path's factored MoE, single-pass Z2B and decode forms (`include/kimi_kernels.cuh`) | no: wide rows get the narrow path's arithmetic | `use_prefill_v7` bit `4`, NVMe key |
+| `KIMI_IRLS_SHORT_PRIOR`, `DSPARK_WARM_SHORT_PROMPT_TOKENS=16384`, `DSPARK_WARM_MARGIN_SHORT_*` | prompts of up to `16,384` tokens start from the short-prompt prior fitted to the k1p5-tuned drafter (`dspark_tree/kimi_dspark_tree.h`) | draft trees change, verified output does not | `dspark_irls_variant` bit `16`, `KIMISP01` record |
+| `KIMI_IRLS_FIRST_REFIT=24` | the estimator refits first after `24` observed steps, then every `100` | draft trees change, verified output does not | `dspark_irls_variant` bits `0..15` |
+| `KIMI_TURBO_MLA_TC`, `KIMI_TURBO_DSA_TC` | `--turbo` only: tensor-core MLA attention; tensor-core DSA scoring up to `65,536` local keys (`include/kimi_turbo_tc.h`) | default mode unchanged | `config_flags` bits `11` / `12`, effective `sched_ready` bits `1` / `16` |
+| `KIMI_TURBO_KDA_FP16` | `--turbo` only: single-pass FP16 KDA prefill (`prefill_v7/kda_wy_v7.cuh`) | default mode unchanged | `config_flags` bit `13`, effective `use_prefill_v7` bit `24` |
+| `KIMI_TURBO_PREFILL_FP8` | `--turbo` only: FP8 routed-MoE FC1 in prefill (`prefill_v7/moe_prefill_v7.cu`) | default mode unchanged | `config_flags` bits `8..10`, effective `use_prefill_v7` bits `22..23` |
+| `KIMI_TURBO_CMS_WIDE`, `KIMI_TURBO_BATCH_EDV` | `--turbo` only: one wide BF16-wire `c_ms` call; Foveated-EDV in batched steps | default mode unchanged | `config_flags` bits `5` / `6` with `--turbo` |
+
+The `--turbo` tensor-core defaults live in `include/kimi_turbo_tc.h` because the kernels, their declarations and the
+engine's dispatch all read them. The device code of a plain build equals that of the library the release was measured
+with (same `cuobjdump -sass` up to the path hash in anonymous-namespace names).
+
+---
+
 ## Startup agreement
 
 **In short:** at boot every follower receives rank 0's `StartupDigest` (`src/startup_digest.h`) and refuses to serve
-unless all `232` bytes are equal. Every build-time or run-time setting that changes which collectives run, their
+unless all `240` bytes are equal. Every build-time or run-time setting that changes which collectives run, their
 order, or a decision every rank must take identically is in it as a named field or a fixed bit, never as a hash.
 
 ### Layout
 
 | Bytes | Content | In the NVMe fingerprint |
 |---|---|---|
-| `0..7` | Wire magic `KIMIV818` | replaced by `KIMIV807` |
+| `0..7` | Wire magic `KIMIV819` | replaced by `KIMIV807` |
 | `8..135` | The `32` fields of the `KIMIV807` layout, at their old offsets (world size, layers, drafter and SAM settings, sampling, prefill, scheduler and KV settings, decode flags) | yes, canonicalised |
 | `136..151` | Horizon cost model: exact IEEE-754 bits of `step_ms`, `row_ms` and the `--turbo` pair | no |
 | `152..155` | Scheduler decision-policy version | no |
@@ -478,11 +521,18 @@ order, or a decision every rank must take identically is in it as a named field 
 | `164..167` | Configured switches (`config_flags`) | no |
 | `168..191` | Per-layer bitmaps of the decode MoE tables (Pre-WHT FC1, Post-WHT Down) | no |
 | `192..227` | Drafter estimator prior: slope, five intercepts, refit interval, prior counts and curvature | no |
-| `228..231` | Reserved, always `0` (keeps the struct free of padding) | no |
+| `228..231` | Estimator variant: first-refit step count (bits `0..15`) and the short-prompt prior (bit `16`) | no |
+| `232..235` | Build switches of the `v1.5.1` packages (`switch_flags`) | only the bits that change stored state |
+| `236..239` | Periodic profiling cadence (`KIMI_FAST_PROFILE_EVERY`, `0` without it) | no |
 
 - The NVMe fingerprint hashes a canonical copy of the first `136` bytes, with decode-only and scheduling-only knobs
-  masked, so settings that never change stored prefill state keep existing disk entries valid. The default build's
-  fingerprint input is pinned byte for byte by `bench/test_startup_digest_host`.
+  masked, so settings that never change stored prefill state keep existing disk entries valid. The fingerprint inputs
+  of the default build and of the build with every default switch off are pinned byte for byte by
+  `bench/test_startup_digest_host`. They differ in `use_prefill_v7` bit `4` (the wide-step arithmetic of
+  `KIMI_WIDE_DECODE_FAST`), so `v1.5.1` does not read entries written by `v1.5.0`.
+- A build with the short-prompt prior sends its prior values in a `40`-byte `KIMISP01` record right after the digest,
+  compared the same way.
+- Every bit added in `v1.5.1`, its switch and whether it enters the NVMe fingerprint: [v151-switches.md](v151-switches.md).
 - Bits added in `v1.5.0`: `spec_dyn_m` bit `26` (per-sequence estimator), `27` (acquire protocol), `28` (graph-cache
   policy), `29` (`C=1` drafting resumes after a shared step), `30` (boot batch-arena vote), `31` (committed-only SAM
   history); `opt_flags` bit `10` (copy drafting in batched steps); `use_prefill_v7` bit `1` (one pass per follow-up

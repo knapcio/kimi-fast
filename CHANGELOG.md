@@ -4,6 +4,7 @@ All notable milestones for `kimi-fast` are recorded here. Component measurements
 
 | Release | Date | Cold Boot (6× Spark) | 6× Spark `speedbench` (`ALL` med / geo) | Highlights |
 |---|---|---:|---:|---|
+| [v1.5.1](#v151-2026-12-10) | 2026-12-10 | `TBD-boot-v151` cluster to healthy (`TBD-boot-turbo-v151` `--turbo`) | **`TBD-quick-v151` / `TBD-quick-geo-v151`** *(opt-in `--turbo`: **`TBD-turbo-quick-v151` / `TBD-turbo-quick-geo-v151`**)* | Faster lossless decode kernels as the default build (MLA key tiles and padded pitch, DSA key registers and score tree, union bitmap, KDA linear chain and exact decode / prefill KDA kernels, drafter K/V in one call, tiled drafter attention, fused epilogues; long-context step `87.2 → 81.3 ms` at `2.3K`, `97.5 → 89.4 ms` at `128K`), wide `17..64`-row steps on the factored decode path (`C=16` load `66.2–69.7 → 72.3–75.1 tok/s`), local MLA mirror for `8K–16K` contexts, short-prompt estimator prior up to `16,384` tokens, recommended k1p5-tuned public drafter (RealMark lane `32.1 → 33.0 tok/s`), `--turbo` tensor-core MLA / DSA and FP16 prefill KDA; startup agreement `KIMIV819` |
 | [v1.5.0](#v150-2026-12-10) | 2026-12-10 | `18–19 s` cluster to healthy (`15 s` `--turbo`) | **`33.25` / `33.50`** *(opt-in `--turbo`: **`41.06` / `40.83`**)* | Per-sequence drafter state (same-boot `T=0` A/A `30/30`), prefill that yields between chunks with shortest-remaining-first slices, one prefill pass per follow-up turn (first token after a cache hit `2.10 → 1.30 s` at `78K` cached + `522` fresh), remote-KV row cache (`5.9–7.6%` shorter long-context steps), wide-copy gate, replicated head pages kept for short requests, agreed recoverable failures, exact startup agreement (`KIMIV818`); steady `C=1..16` `36.7 / 53.5 / 67.2 / 87.3 / 95.3 tok/s`, load `C=16` `65.88 tok/s`, long-context decode `24.0 / 24.5 / 23.7 tok/s` at `32K / 64K / 128K`; `--turbo` `41.06 tok/s` `quick`, load `C=16` `71.43 tok/s`; `30/30` guard in both modes, `0/6` rank errors |
 | [v1.4.0](#v140-2026-12-09) | 2026-12-09 | `18–19 s` cluster to healthy (`16 s` `--turbo`) | **`32.90` / `32.85`** *(opt-in `--turbo`: **`41.02` / `40.11`**)* | Lossless `sm_121a` PDL on `M <= 16` graphed decode, HBM `comm_v5` control/credits + wider decode collectives (`c_ms` `16` CTAs / `50` rows, `c_attn` `12` CTAs, `c_aux` `25` rows), GB10 display carve-out arenas (`~11.2 GiB` cluster RAM reclaimed, `7.80–8.28 GiB`/node free), per-node priority captured graphs, DSpark Top-2 margin damped Newton-IRLS acceptance estimator, optional `CompactExpertScales` packs (`-1.63 GiB`/rank); `80.89 ms`/step (`-8.61 ms`, `+11.6%` lossless `quick`, faster than `v1.2.0 --turbo`), steady `C=1..16` `37.0 / 52.0 / 63.9 / 88.1 / 96.0 tok/s`, load `C=16` `67.48 tok/s` (`+8.9%`); `--turbo` wide W4A8/W6A8 verify + BF16-wire `c_ms` + EDV-aware horizon + `cudaMalloc` arenas (`41.02 tok/s` `quick`, `67.13 ms`/step, `97.7 tok/s` steady `C=16`, `72.30 tok/s` load `C=16`, `+27.2%`); `30/30` guard in both modes, `0/6` rank errors, `0` RoCE retrans |
 | [v1.3.0](#v130-2026-12-09) | 2026-12-09 | `20.8 s` cluster to healthy (`19.4 s` `--turbo`) | **`29.47` / `29.88`** *(opt-in `--turbo`: **`35.23` / `35.23`**)* | Lossless Z2B-MXFP8 dense decode weights (`490` tensors, `0`-ULP), on-chip prefill rebuild of compressed weights, draft-only `W6A8` DSpark layers (`-0.45 ms`/step), DSpark `w_fc` head compaction (`+550 MiB`/rank), adaptive `C=1` verify horizon, certified 64-token sub-page DSA pruning; `89.50 ms`/step (`-6.19 ms`), median TTFT `494.5 ms` (`-15.7 ms`), `128K` prefill within `0.3%` of `v1.2.0`, `speedbench load` ahead of `v1.2.0` at all `5` levels, steady-state `C=1..16` `-0.5%` to `+6.9%`, MemAvailable `6.66–7.55 GiB`/node; `--turbo` HYBRID `W4A8` / `W6A8` + Foveated-EDV MoE (`71.6 ms`/step at `C=1`); `30/30` guard in both modes, `0/6` rank errors |
@@ -35,6 +36,152 @@ All notable milestones for `kimi-fast` are recorded here. Component measurements
 | **`kimi-fast` `v1.4.0 --turbo`** *(opt-in, lossy)* | **`16 s`** | **`41.02` / `40.11`** | **`39.62`** | **`41.62`** | **`46.02`** | **`43.48`** | **`474.6 ms` / `625.5 ms`** | **`30/30`** (`1/2` sent.) | [`kimi_fast_v140_turbo_quick.json`](results/kimi_fast_v140_turbo_quick.json) |
 | **`kimi-fast` `v1.5.0`** | **`18–19 s`** | **`33.25` / `33.50`** | `31.31` | **`33.62`** | `36.44` | **`39.94`** | `480.3 ms` / `633.3 ms` | **`30/30`** (`2/2` sent.) | [`kimi_fast_v150_quick.json`](results/kimi_fast_v150_quick.json) |
 | **`kimi-fast` `v1.5.0 --turbo`** *(opt-in, lossy)* | **`15 s`** | **`41.06` / `40.83`** | `38.13` | **`42.45`** | `45.11` | **`47.62`** | `480.0 ms` / **`624.3 ms`** | **`30/30`** (`2/2` sent.) | [`kimi_fast_v150_turbo_quick.json`](results/kimi_fast_v150_turbo_quick.json) |
+| **`kimi-fast` `v1.5.1`** | **`TBD-boot-v151`** | **`TBD-quick-v151` / `TBD-quick-geo-v151`** | `TBD-quick-prose-v151` | `TBD-quick-code-v151` | `TBD-quick-agentic-v151` | `TBD-quick-structured-v151` | `TBD-ttft-v151` / `TBD-ttft-longctx-v151` | `TBD-guard` | [`kimi_fast_v151_quick.json`](results/kimi_fast_v151_quick.json) |
+| **`kimi-fast` `v1.5.1 --turbo`** *(opt-in, lossy)* | **`TBD-boot-turbo-v151`** | **`TBD-turbo-quick-v151` / `TBD-turbo-quick-geo-v151`** | `TBD-turbo-quick-prose-v151` | `TBD-turbo-quick-code-v151` | `TBD-turbo-quick-agentic-v151` | `TBD-turbo-quick-structured-v151` | `TBD-turbo-ttft-v151` / `TBD-turbo-ttft-longctx-v151` | `30/30` | [`kimi_fast_v151_turbo_quick.json`](results/kimi_fast_v151_turbo_quick.json) |
+
+---
+
+## v1.5.1 (2026-12-10)
+
+This release makes a set of faster kernels the default build. Most of them compute the same bytes as the `v1.5.0`
+kernels; the wide-step kernels change the arithmetic of rows in steps of `17..64` rows so that it equals the narrow
+path. The engine also supports and recommends a public drafter tuned for the `exlr8-k1p5` target, and `--turbo` gains
+tensor-core attention and an FP16 prefill KDA kernel. `1` new `KIMI_*` env var (`KIMI_FAST_PROFILE_EVERY`, now `40`).
+Every other change is a compile-time switch: the switches listed below are on by default and each one is turned off
+with `-D<NAME>=0`; every other switch of the `v1.5.1` packages stays off ([docs/v151-switches.md](docs/v151-switches.md)).
+
+Every end-to-end number in "End-to-End Results" below was measured on the same 6× DGX Spark cluster as `v1.5.0`, from
+commit `TBD-commit`. The numbers quoted with individual changes were measured on the same cluster on `2026-12-10`
+during development, each against a build without that change. Raw JSON: `results/kimi_fast_v151_*.json`; full tables:
+[docs/benchmarks.md](docs/benchmarks.md).
+
+**Upgrade requirement:** `v1.5.1` changes the startup agreement. The `StartupDigest` wire magic goes from `KIMIV818` to
+`KIMIV819` and the digest grows from `232` to `240` bytes: the reserved word now carries the estimator variant, and two
+new words carry the build switches of the `v1.5.1` packages and the profiling cadence. A build with the short-prompt
+prior also exchanges its prior values (`KIMISP01` record) right after the digest. A `v1.5.0` rank and a `v1.5.1` rank
+refuse to start together; upgrade all 6 ranks and `kimi-serve` together. **Prefix-cache entries on disk written by
+`v1.5.0` are not reused:** the `KIMIV807` key layout is unchanged, but the default build's fingerprint input now
+includes the wide-step arithmetic (`use_prefill_v7` bit `4`), and `--turbo` adds the bits of its tensor-core and FP16
+kernels, so `v1.5.1` computes other keys than `v1.5.0` in both modes. Delete the old entries of an
+`--nvme-cache-dir` to free the space. A build with every new default switch off (`make
+'EXTRA_CXXFLAGS=$(KIMI_ALL_OFF_FLAGS)'`) keeps the `v1.5.0` key. Existing `pack_v6` files keep working; switching to the
+recommended drafter needs a re-pack (see below). The local MLA mirror reserves `432 MiB` per rank and the union bitmap
+about `2.2 MB`; post-boot `MemAvailable` is `TBD-memavail-v151` per node.
+
+### End-to-End Results (6× DGX Spark, `TBD-commit`, vs `v1.5.0`)
+
+| | `v1.5.0` | **`v1.5.1`** |
+|---|---:|---:|
+| `speedbench quick` median, default | `TBD-quick-v150` | **`TBD-quick-v151`** |
+| `probe_steady_state` `C=1` | `TBD-ss-c1-v150` | **`TBD-ss-c1-v151`** |
+| `probe_steady_state` `C=2` | `TBD-ss-c2-v150` | **`TBD-ss-c2-v151`** |
+| `probe_steady_state` `C=4` | `TBD-ss-c4-v150` | **`TBD-ss-c4-v151`** |
+| `probe_steady_state` `C=8` | `TBD-ss-c8-v150` | **`TBD-ss-c8-v151`** |
+| `probe_steady_state` `C=16` | `TBD-ss-c16-v150` | **`TBD-ss-c16-v151`** |
+| One-stream step at `2.3K` context | `TBD-step-2k3-v150` | **`TBD-step-2k3-v151`** |
+| One-stream step at `16K` context | `TBD-step-16k-v150` | **`TBD-step-16k-v151`** |
+| One-stream step at `64K` context | `TBD-step-64k-v150` | **`TBD-step-64k-v151`** |
+| One-stream step at `128K` context | `TBD-step-128k-v150` | **`TBD-step-128k-v151`** |
+| Cold prefill at `32K` | `TBD-prefill-32k-v150` | **`TBD-prefill-32k-v151`** |
+| RealMark | `TBD-realmark-v150` | **`TBD-realmark-v151`** |
+| Copy task (verbatim copy, one stream) | `TBD-copy-v150` | **`TBD-copy-v151`** |
+| `speedbench quick` median, `--turbo` | `TBD-turbo-quick-v150` | **`TBD-turbo-quick-v151`** |
+
+- Steady-state decode (`probe_steady_state`) is the load metric of this release. The `speedbench load` figure
+  (`block_tok_s` over a `60 s` window) ends with a tail in which the last requests run with fewer streams than the
+  level, and that tail moves the figure between runs ([docs/benchmarks.md](docs/benchmarks.md#method-notes-v151)).
+- Quality guard: `TBD-guard` (default), `30/30` (`--turbo`).
+
+### Engine Changes (Default Mode)
+
+- **Lossless decode kernels (on by default):** the absorbed MLA attention kernels stage `16` keys per barrier pair with
+  double-buffered copies (`KIMI_MLA_KEY_TILES`) at a padded shared-memory pitch free of bank conflicts
+  (`KIMI_MLA_SMEM_PITCH17`); the strided DSA scorer keeps each thread's keys in registers (`KIMI_DSA_KEY_REGS`) and
+  adds each node of its reduction tree once (`KIMI_DSA_SCORE_TREE`); the long-context key union is built with a bitmap
+  instead of sort and merge (`KIMI_UNION_BITMAP`); a linear-chain verify tree gets its KDA op list from one warp vote
+  (`KIMI_KDA_LINEAR_FAST`); the drafter writes the new context rows' K/V in the block's own projection call
+  (`KIMI_DSPARK_KV_ONE_CALL`), runs its window attention on shared-memory tiles (`KIMI_DSPARK_GQA_TILED=1`) and fuses
+  the residual add with the next norm (`KIMI_DSPARK_EPILOGUE_FUSED`); the prefill MoE Down writes its fixed-point
+  updates as whole token-row segments (`KIMI_PREFILL_DOWN_TRANSPOSED`). Every one of them computes the same bytes as
+  the kernel it replaces. Measured on six ranks, one stream, median step at long context: `87.2 → 81.3 ms` at `2.3K`,
+  `94.8 → 88.0 ms` at `32K`, `97.5 → 89.4 ms` at `128K`; a verbatim-copy task went from `87–93` to
+  `98.5–101.3 tok/s`. Outputs were identical on `30/30` `speedbench quick` prompts.
+- **Exact KDA and residual kernels (kernels by Neon):** the decode KDA kernels and the commit log run in a
+  `256`-thread split-chain form with aligned slices and double-buffered barriers (`KIMI_KDA_DECODE_OPT`); the prefill
+  KDA intra-chunk kernel uses `48 KiB` of shared memory, so two blocks fit on an SM (`KIMI_PREFILL_KDA_SMEM_OPT`); the
+  one-stream sharded pass fuses the attention and dense-FFN residual adds into the all-reduce epilogues
+  (`KIMI_C1_RESIDUAL_FUSED`). All three give the same bytes. One stream, `speedbench quick`: `+1.5%` to `+2.5%`,
+  outputs identical on `30/30` prompts.
+- **Wide steps on the decode path (by Neon, `KIMI_WIDE_DECODE_FAST`):** steps of `17..64` rows run the factored
+  Pre-/Post-WHT MoE of the narrow path with a fused dispatch, a single-pass Z2B kernel for small segments, and the
+  decode forms for mixed batched steps of more than `16` rows instead of the prefill fallback. Load at `16` streams:
+  `66.2–69.7 → 72.3–75.1 tok/s` over four runs each, and the time to first token under load went down (for example
+  `11.8 → 3.6–8.7 s` at `16` streams). The arithmetic of a row in a wide step now equals the narrow path. That is
+  other arithmetic than `v1.5.0`'s wide steps: `3/30` `T=0` outputs of the quick set differ from `v1.5.0`, with a
+  relative difference per projection of `7e-5` to `1.4e-4`. Quality guard: `TBD-guard`. The switch is part of the
+  startup agreement and of the NVMe key.
+- **Long-context one-stream path:** for contexts of `8,192..16,384` tokens each rank keeps a local mirror of the
+  committed MLA rows, so the sharded pass reads them without a gather (`KIMI_MLA_LOCAL_MIRROR`, `432 MiB` per rank;
+  step `88.0 → 83.5 ms` at `16K`); the sharded DSA sends scores and slots and the KV gather uses fewer rounds
+  (`KIMI_LONGCTX_CTRL_SLIM`, agreed in the startup readiness vote); the drafter merges the ranks' sorted shortlists
+  instead of searching for the winner (`KIMI_DSPARK_SHORTLIST_MERGE`). Outputs are identical. Two more byte-identical
+  switches of the same package are on: the standalone fold of short single-sequence steps (`KIMI_C1_SHORT_UNFUSED`)
+  and the two-stage sharded DSA prefill selection (`KIMI_DSA_GLOBAL_THRESHOLD`, agreed in the readiness vote).
+- **Estimator (`dspark_tree/kimi_dspark_tree.h`):** a sequence whose prompt has at most `16,384` tokens starts from a
+  short-prompt prior with constants fitted to the k1p5-tuned drafter (`KIMI_IRLS_SHORT_PRIOR`), and every estimator
+  refits for the first time after `24` observed steps instead of `100` (`KIMI_IRLS_FIRST_REFIT=24`). `speedbench
+  quick`: `+1.7%` and `+0.6%`; RealMark unchanged. Draft trees and verify widths change, the target
+  still verifies every row.
+
+### Drafter
+
+- **Public drafter `firecrab-io/Kimi-K3.1-Pro-DSpark-exlr8-k1p5`** (a quantization-aware fine-tune of
+  `Inferact/Kimi-K3.1-Pro-DSpark` for the `exlr8-k1p5` target, by firecrab-io) is supported and recommended. It is a
+  drop-in replacement for the stock drafter: same tensors, same format. RealMark lane 1: decode `32.1 → 33.0 tok/s`,
+  score `910.4 → 926.1`, time `512.1 → 501.5 s`.
+- **Switching drafters needs a re-pack.** A packed boot loads the drafter from the rank's pack file, so `--draft` alone
+  does not change the drafter of a packed boot. Pack the new drafter with `kimi_pack_v6 --dspark <dir>` into a pack
+  directory and point `KIMI_FAST_PACK_DIR` at it ([docs/running.md](docs/running.md#choose-the-drafter)).
+
+### `--turbo` Changes
+
+- **Tensor-core MLA attention, tensor-core DSA scoring and FP16 prefill KDA (kernels by Neon):** with `--turbo` the
+  seven MLA attention kernels run `Q·Kᵀ` and `P·V` on BF16 tensor cores (`KIMI_TURBO_MLA_TC`), the strided DSA scorer
+  runs on tensor cores up to `65,536` local keys per rank and keeps the exact scorer above (`KIMI_TURBO_DSA_TC`), and
+  the KDA prefill runs single-pass FP16 MMA instead of the three-pass split-FP16 form (`KIMI_TURBO_KDA_FP16`). Also
+  built in: one wide BF16-wire `c_ms` call per step (`KIMI_TURBO_CMS_WIDE`), Foveated-EDV in batched steps
+  (`KIMI_TURBO_BATCH_EDV`) and the FP8 routed-MoE FC1 in prefill (`KIMI_TURBO_PREFILL_FP8`). Default mode does not use
+  any of them. `speedbench quick` `--turbo`: `41.68 → 42.62 tok/s`, quality guard `30/30`; needle retrieval `5/5` at
+  `25K` and `98K` tokens with answers identical to the previous `--turbo`; RealMark `100%` match at `38.9 tok/s`; cold
+  prefill at `32K` `927 tok/s`.
+
+### Fixes From Review
+
+- `KIMI_UNION_BITMAP`: a rank whose bitmap allocation fails falls back to the sorted union and no longer leaves the
+  allocation error in the thread's CUDA state; other setup failures enter the startup readiness vote.
+- `KIMI_MLA_KEY_TILES`: the tiled MLA kernel is selected only when the key rows are 16-byte aligned; other pools keep
+  the original kernel.
+
+### Build, Tests and Tooling
+
+- **Default build:** a plain `make` builds the configuration that was measured. The switch defaults live in their own
+  headers; `kimi_switches.mk` lists them (`KIMI_DEFAULT_ON_SWITCHES`) and `KIMI_ALL_OFF_FLAGS` turns all of them off.
+  The device code of a plain build equals the measured release candidate's.
+- **Periodic step profiling:** `KIMI_FAST_PROFILE=1 KIMI_FAST_PROFILE_EVERY=N` on every rank samples every `N`-th
+  decode step on the one-stream, batched and wide paths ([docs/internals.md](docs/internals.md#step-log)). The cadence
+  is part of the startup agreement.
+- **Tests:** `bench/test_startup_digest_host` pins the wire bytes, NVMe fingerprint input and short-prompt prior record
+  of the `v1.5.1` default build next to the all-off build; `dspark_tree/test_irls_host` checks the `16,384`-token limit,
+  and its variant build is the `v1.5.0` estimator.
+
+### Known Limits and Not Included
+
+- The prefill package (super-chunks) was measured slower (`844` vs `900 tok/s` cold prefill at `32K`) and stays off.
+- The heuristics package (confidence floor, tip window, lone decoder, batch trims) was not adopted as a whole
+  (RealMark `-0.6%`); only its estimator settings are on.
+- Dynamic expert pruning in `--turbo` prefill (`KIMI_TURBO_PREFILL_DYNK`) passes the quality guard but gives no
+  prefill gain at its threshold and stays off.
+- The local MLA mirror covers contexts of `8K` to `16K` tokens only.
 
 ---
 

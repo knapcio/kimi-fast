@@ -19,7 +19,7 @@ walk through that. Everything after is reference.
 14. [System settings](#14-system-settings)
 
 For what the modes do under the hood, see [internals.md](internals.md). To repeat our numbers, also match
-sections 12 to 14 and follow [benchmarks.md, section 7](benchmarks.md#7-reproduce-the-v150-runs).
+sections 12 to 14 and follow [benchmarks.md, section 7](benchmarks.md#7-reproduce-the-v151-runs).
 
 ---
 
@@ -72,7 +72,8 @@ Our numbers were measured on these exact revisions:
 | Repository | Revision | Size | Checked by |
 |---|---|---|---|
 | [`kindlingai/Kimi-K3.1-Pro-exlr8-k1p5`](https://huggingface.co/kindlingai/Kimi-K3.1-Pro-exlr8-k1p5) | `84b2e312cd722750104c1730ec89d468ef56760b` (2026-12-05) | `757` files, `605,138,989,304` bytes | the in-repo `SHA256SUMS` (`753` entries) |
-| [`Inferact/Kimi-K3.1-Pro-DSpark`](https://huggingface.co/Inferact/Kimi-K3.1-Pro-DSpark) | `50f5a10c9385fb9a225c534dda8f7a1f5ae87110` (2026-11-20) | `6` files, `4,959,973,895` bytes | the SHA-256 of `model.safetensors` below |
+| [`firecrab-io/Kimi-K3.1-Pro-DSpark-exlr8-k1p5`](https://huggingface.co/firecrab-io/Kimi-K3.1-Pro-DSpark-exlr8-k1p5) (recommended drafter) | `TBD-drafter-revision` | `6` files, `TBD-drafter-bytes` bytes | the SHA-256 of `model.safetensors` below |
+| [`Inferact/Kimi-K3.1-Pro-DSpark`](https://huggingface.co/Inferact/Kimi-K3.1-Pro-DSpark) (original drafter) | `50f5a10c9385fb9a225c534dda8f7a1f5ae87110` (2026-11-20) | `6` files, `4,959,973,895` bytes | the SHA-256 of `model.safetensors` below |
 
 The later target revision `d288406` (2026-12-07) changes only `README.md`; every weight file is the same.
 
@@ -92,6 +93,11 @@ hf download kindlingai/Kimi-K3.1-Pro-exlr8-k1p5 \
   --revision 84b2e312cd722750104c1730ec89d468ef56760b \
   --local-dir ~/models/Kimi-K3.1-Pro-exlr8-k1p5
 
+hf download firecrab-io/Kimi-K3.1-Pro-DSpark-exlr8-k1p5 \
+  --revision TBD-drafter-revision \
+  --local-dir ~/models/Kimi-K3.1-Pro-DSpark-exlr8-k1p5
+
+# Optional: the original drafter, for comparison
 hf download Inferact/Kimi-K3.1-Pro-DSpark \
   --revision 50f5a10c9385fb9a225c534dda8f7a1f5ae87110 \
   --local-dir ~/models/Kimi-K3.1-Pro-DSpark
@@ -117,6 +123,10 @@ echo "OK: all 753 SHA256SUMS entries match" || { echo "target checkpoint check F
 **Drafter.** Only the weight file is pinned by hash:
 
 ```bash
+cd ~/models/Kimi-K3.1-Pro-DSpark-exlr8-k1p5 &&
+echo "TBD-drafter-sha256  model.safetensors" | sha256sum -c
+
+# the original drafter, if you downloaded it
 cd ~/models/Kimi-K3.1-Pro-DSpark &&
 echo "83a4f35d3a68fe69275b548a0658f687b5bddaf48f8201f999ef81b538f1fb5f  model.safetensors" | sha256sum -c
 ```
@@ -144,7 +154,7 @@ mkdir -p ~/models/kimi-pack-v6
 RANK=0
 ~/bin/kimi_pack_v6 \
   --model ~/models/Kimi-K3.1-Pro-exlr8-k1p5 \
-  --dspark ~/models/Kimi-K3.1-Pro-DSpark \
+  --dspark ~/models/Kimi-K3.1-Pro-DSpark-exlr8-k1p5 \
   --out ~/models/kimi-pack-v6/rank${RANK}.kimi \
   --rank "${RANK}"
 
@@ -183,6 +193,40 @@ exists. Anything at that path counts as this rank's pack, including a directory 
 [`scripts/cluster_6x.sh`](#scripted-start-and-stop) checks for the files the same way before it starts anything.
 Re-run `kimi_pack_v6` and `--verify` whenever you replace the source weights.
 
+### Choose the drafter
+
+Two public drafters work with this engine, and they are drop-in replacements for each other (same tensors, same
+format):
+
+- **[`firecrab-io/Kimi-K3.1-Pro-DSpark-exlr8-k1p5`](https://huggingface.co/firecrab-io/Kimi-K3.1-Pro-DSpark-exlr8-k1p5)**
+  (recommended): Inferact's DSpark fine-tuned by firecrab-io on completions of the `exlr8-k1p5` target. Against the
+  original on the same build it decoded a RealMark lane at `33.0` instead of `32.1 tok/s` (score `926.1` vs `910.4`).
+- [`Inferact/Kimi-K3.1-Pro-DSpark`](https://huggingface.co/Inferact/Kimi-K3.1-Pro-DSpark): the original drafter.
+
+**A packed boot takes the drafter from the pack files.** `kimi_pack_v6 --dspark <dir>` writes the drafter into every
+`rank{r}.kimi`, and a rank that boots from a pack uses that copy. `--draft` (and `KIMI_FAST_DSPARK`) only decides the
+drafter of a boot without packs. To switch drafters on a packed cluster, pack into a new directory and point the
+engine at it:
+
+```bash
+mkdir -p ~/models/kimi-pack-v6-k1p5d
+RANK=0   # 0 through 5, once on each node
+~/bin/kimi_pack_v6 \
+  --model ~/models/Kimi-K3.1-Pro-exlr8-k1p5 \
+  --dspark ~/models/Kimi-K3.1-Pro-DSpark-exlr8-k1p5 \
+  --out ~/models/kimi-pack-v6-k1p5d/rank${RANK}.kimi \
+  --rank "${RANK}"
+~/bin/kimi_pack_v6 --verify ~/models/kimi-pack-v6-k1p5d/rank${RANK}.kimi --verify-tensors
+
+# On every rank, before kimi-serve starts (an absolute path; the engine does not expand ~):
+export KIMI_FAST_PACK_DIR=/home/$USER/models/kimi-pack-v6-k1p5d
+```
+
+With `scripts/cluster_6x.sh` put `CLUSTER_ENV=(KIMI_FAST_PACK_DIR=/home/<user>/models/kimi-pack-v6-k1p5d)` in the
+config file. Pass the same drafter directory to `--draft` (`CLUSTER_DRAFT_DIR`), so that a boot without packs uses the
+same drafter. A re-pack took about `115 s` per rank on our nodes. In the default mode the target verifies every draft
+token, so the choice of drafter changes speed, not output.
+
 ### Optional: CompactExpertScales packs
 
 A CompactExpertScales pack is about `1.63 GiB` smaller per rank, and the engine keeps that much more RAM free. Outputs
@@ -219,10 +263,10 @@ Build on one ARM64 DGX Spark. Set `CUDA_HOME=/path/to/cuda` if your CUDA Toolkit
 ```bash
 git clone https://github.com/knapcio/kimi-fast.git ~/kimi-fast-src
 cd ~/kimi-fast-src
-git checkout v1.5.0
+git checkout v1.5.1
 export PATH=/usr/local/cuda/bin:$HOME/.cargo/bin:$PATH
 
-# Core CUDA/C++ engine (build/libkimi_fast.so)
+# Core CUDA/C++ engine (build/libkimi_fast.so); a plain make builds the measured configuration
 make -j$(nproc)
 
 # Rust OpenAI server (front/target/release/kimi-serve; requires Rust >= 1.88)
@@ -247,8 +291,11 @@ done
 
 ### Which commit was measured
 
-- The `v1.5.0` numbers were measured on commit `33ae757`. Build the `v1.5.0` tag.
-- The commits between `33ae757` and the tag change documentation and the archived results only.
+- The `v1.5.1` numbers were measured on commit `TBD-commit`. Build the `v1.5.1` tag with a plain `make`.
+- The commits between `TBD-commit` and the tag change documentation and the archived results only.
+- The build switches that were measured are on by default in their own headers; nothing has to be passed to `make`.
+  `make 'EXTRA_CXXFLAGS=$(KIMI_ALL_OFF_FLAGS)'` builds the `v1.5.0` configuration of the same switches for A/B
+  runs ([internals.md](internals.md#default-build-switches)). All 6 ranks must use the same build.
 
 ### Helper scripts
 
@@ -257,8 +304,8 @@ build. The commands in this guide run them from a checkout at `~/kimi-fast-tools
 `cluster_6x.sh` from and on rank 0's node:
 
 ```bash
-git -C ~/kimi-fast-src worktree add ~/kimi-fast-tools v1.5.0                    # next to the build checkout
-git clone --branch v1.5.0 https://github.com/knapcio/kimi-fast.git ~/kimi-fast-tools  # anywhere else
+git -C ~/kimi-fast-src worktree add ~/kimi-fast-tools v1.5.1                    # next to the build checkout
+git clone --branch v1.5.1 https://github.com/knapcio/kimi-fast.git ~/kimi-fast-tools  # anywhere else
 ```
 
 ---
@@ -300,8 +347,10 @@ CLUSTER_VERBS="rocep1s0f0:3,roceP2p1s0f0:3"
 CLUSTER_SERVE_BIN="~/kimi-fast/kimi-serve"
 CLUSTER_LIB="~/kimi-fast/libkimi_fast.so"
 CLUSTER_MODEL_DIR="~/models/Kimi-K3.1-Pro-exlr8-k1p5"
-CLUSTER_DRAFT_DIR="~/models/Kimi-K3.1-Pro-DSpark"
-# Our runs set neither of these:
+CLUSTER_DRAFT_DIR="~/models/Kimi-K3.1-Pro-DSpark-exlr8-k1p5"
+# Packs with the recommended drafter in their own directory (section 2, "Choose the drafter"):
+# CLUSTER_ENV=(KIMI_FAST_PACK_DIR=/home/<user>/models/kimi-pack-v6-k1p5d)
+# Our runs set none of these:
 # CLUSTER_ENV=(KIMI_FAST_TIMING=1)
 # CLUSTER_EXTRA_ARGS=(--nvme-cache-dir /var/cache/kimi-nvme)
 CONF
@@ -319,7 +368,7 @@ scripts/cluster_6x.sh --config ~/kimi-cluster.conf start --turbo     # opt-in lo
 ```
 
 The API stays on rank 0's loopback. From another machine, use `ssh -L 8199:127.0.0.1:8199 node-0`.
-Our packed `v1.5.0` runs were healthy `18–19 s` (default) and `15 s` (`--turbo`) after `start`.
+Our packed `v1.5.1` runs were healthy `TBD-boot-v151` (default) and `TBD-boot-turbo-v151` (`--turbo`) after `start`.
 
 **Before it starts anything**, `start` checks all 6 nodes. Nothing starts if a check fails:
 
@@ -360,11 +409,11 @@ Ranks 1 to 5 are followers and bind **no HTTP port**. Rank 0 serves the HTTP/SSE
 PEERS="192.0.2.11:29500,192.0.2.12:29500,192.0.2.13:29500,192.0.2.14:29500,192.0.2.15:29500,192.0.2.16:29500"
 VERBS="rocep1s0f0:3,roceP2p1s0f0:3"
 
-# Recommended v1.5.0 launch profile
+# Recommended v1.5.1 launch profile
 RANK=0
 ./front/target/release/kimi-serve \
   --model ~/models/Kimi-K3.1-Pro-exlr8-k1p5 \
-  --draft ~/models/Kimi-K3.1-Pro-DSpark \
+  --draft ~/models/Kimi-K3.1-Pro-DSpark-exlr8-k1p5 \
   --lib ./build/libkimi_fast.so \
   --host 127.0.0.1 --port 8199 \
   --rank "${RANK}" --peers "$PEERS" --verbs "$VERBS" \
@@ -386,43 +435,28 @@ RANK=0
 - **Bigger pool (opt-in):** use `--kv-cache-tokens 2621440` on all 6 ranks for a 2.5M-token pool. A request is still
   capped at 1M.
 
-### Upgrading from `v1.4.0` to `v1.5.0`
+### Upgrading from `v1.5.0` to `v1.5.1`
 
-Upgrade all 6 ranks together. `v1.5.0` changes the startup agreement: the `StartupDigest` wire magic goes from
-`KIMIV817` to `KIMIV818`, the digest grows to `232` bytes and carries the scheduler's decision-policy version, so a
-mixed `v1.4.0` / `v1.5.0` cluster fails closed at the startup handshake. Two `v1.5.0` builds made with different
-decision-changing build flags fail the same way. The rejecting rank logs `Startup config digest MISMATCH vs rank 0,
-differing fields:` followed by one line per field. The on-disk NVMe prefix cache key stays `KIMIV807` and the default
-build's fingerprint is unchanged, so an existing `--nvme-cache-dir` stays valid. Existing `pack_v6` files keep working
-without repacking. The remote-KV row cache ([internals.md](internals.md#remote-kv-row-cache)) reserves about `174 MB`
-more per rank at boot; the NVMe fingerprint leaves that reservation out, so the cache directory stays valid even when
-the RAM plan clips the KV pool.
+Upgrade all 6 ranks together. `v1.5.1` changes the startup agreement: the `StartupDigest` wire magic goes from
+`KIMIV818` to `KIMIV819` and the digest grows to `240` bytes, so a mixed `v1.5.0` / `v1.5.1` cluster fails closed at
+the startup handshake. Two `v1.5.1` builds made with different decision-changing build flags fail the same way, and
+the rejecting rank names the differing fields.
 
 1. Stop all 6 ranks.
-2. Put the same `v1.5.0` `libkimi_fast.so` and `kimi-serve` on every node.
-3. Start them together.
+2. Put the same `v1.5.1` `libkimi_fast.so` and `kimi-serve` on every node.
+3. Optional, recommended: download the k1p5-tuned drafter and re-pack with it
+   ([section 2](#choose-the-drafter)). Existing `pack_v6` files keep working without repacking.
+4. Start them together.
 
-Four changes can affect an existing setup:
+Three changes can affect an existing setup:
 
-- A `rank{r}.kimi` that is present but does not load or validate now stops that rank instead of falling back to the
-  safetensors ([section 2](#pack-the-weights-for-a-fast-boot)).
-- `--verbs` needs exactly two `<dev>[:<gid>]` entries ([section 4](#peers-and-rdma-devices)).
-- Clients must send the served model id or omit `model`; any other name gets `404`
-  ([section 10](#10-api-behavior-notes)).
-- The meaning of `usage.step_stats.steps` changed: it now counts root-only decode steps and no longer counts the
-  prefill token, so tokens per step computed from it are not comparable with `v1.4.0`.
-
-Follow-up turns behind a prefix-cache hit get their first token sooner: their fresh tokens now run as one forward pass
-instead of one per chunk ([internals.md](internals.md#one-pass-per-follow-up-turn)). There is nothing to configure,
-and the outputs are those of the previous prefill plan.
-
-Many short requests no longer slow down later batches. In `v1.4.0`, finished short requests kept the replicated KV
-pages of their first `2,048` tokens in the prefix cache, so after about `32` of them every new sequence got sharded
-head pages and batched steps stayed on the slower sharded path until a restart. Admission now evicts such cache
-entries when the replicated pool runs short, and prompts longer than `2,048` tokens take sharded head pages from the
-start ([internals.md](internals.md#replicated-head-pages)). Rank 0 logs
-`replicated head pages: cache evictions=N sharded head pages=M long-prompt head pages=K` whenever a counter changes;
-a growing `sharded head pages` count means the replicated pool is still running out (see the known limit there).
+- **NVMe prompt cache:** entries written by `v1.5.0` are not read by `v1.5.1`. The default build's wide steps now use
+  the arithmetic of the narrow path, which is part of the cache key, and `--turbo` adds its tensor-core and FP16
+  kernels to the key. Delete the old entries (`rm -rf /var/cache/kimi-nvme/*` on every node) to free the space.
+- **Memory:** the default build reserves `432 MiB` per rank for the local MLA mirror of `8K–16K` contexts
+  ([section 8](#8-memory-rules-on-gb10)).
+- **Outputs:** default mode stays lossless, but a row verified in a step of `17..64` rows now uses the arithmetic of
+  the narrow path. A few `T=0` outputs differ from `v1.5.0` (`3/30` of the `speedbench quick` set).
 
 ---
 
@@ -517,7 +551,7 @@ python3 ~/kimi-fast-tools/scripts/probe_steady_state.py --url http://127.0.0.1:8
 ```
 
 Our own results and the method are in [benchmarks.md](benchmarks.md). The exact order and commands we ran on each
-boot are in [benchmarks.md, section 7](benchmarks.md#7-reproduce-the-v150-runs).
+boot are in [benchmarks.md, section 7](benchmarks.md#7-reproduce-the-v151-runs).
 
 ---
 
@@ -530,14 +564,15 @@ boot are in [benchmarks.md, section 7](benchmarks.md#7-reproduce-the-v150-runs).
 | MoE in `C=1` tree verify | full top-16 per row | Foveated-EDV, `<= 36` unique experts per layer, row 0 exact |
 | DSpark drafter | draft-only `W6A8` layers + compact `w_fc` head + per-sequence Top-2 margin IRLS | same + EDV-aware verify horizon |
 | Prefix caches | every request publishes | requests that commit a filtered draft row stop publishing |
-| `speedbench quick` (6× Spark, `v1.5.0`) | `33.25` tok/s, `79.06 ms`/step, TTFT `480.3 ms` | `41.06` tok/s, `64.99 ms`/step, TTFT `480.0 ms` |
-| Free RAM per node after boot | `6.79–7.46 GiB` | `6.69–7.24 GiB` |
+| Attention in prefill and decode | exact kernels | MLA on BF16 tensor cores; DSA scoring on tensor cores up to `65,536` local keys per rank |
+| `speedbench quick` (6× Spark, `v1.5.1`) | `TBD-quick-v151` tok/s, TTFT `TBD-ttft-v151` | `TBD-turbo-quick-v151` tok/s, TTFT `TBD-turbo-ttft-v151` |
+| Free RAM per node after boot | `TBD-memavail-v151` | `TBD-memavail-turbo-v151` |
 
 Where these numbers come from:
 
-- `speedbench quick`: `results/kimi_fast_v150_quick.json` and `results/kimi_fast_v150_turbo_quick.json`.
-- Free RAM after boot (`MemAvailable`), cluster time-to-healthy and the `0/6` rank error counts: the live 6-node
-  boot and run logs of the `v1.5.0` (`33ae757`) benchmark runs. They are not stored in the `speedbench` JSON files.
+- `speedbench quick`: `results/kimi_fast_v151_quick.json` and `results/kimi_fast_v151_turbo_quick.json`.
+- Free RAM after boot (`MemAvailable`), cluster time-to-healthy and the rank error counts: the live 6-node boot and
+  run logs of the `v1.5.1` (`TBD-commit`) benchmark runs. They are not stored in the `speedbench` JSON files.
 - Every protocol is described in [benchmarks.md](benchmarks.md).
 
 ### Default mode
@@ -614,16 +649,20 @@ On NVIDIA GB10, the Linux page cache and GPU memory share the same 128 GB LPDDR5
 - **Never** launch the cluster while a large checkpoint download, `rsync` or `tar` is running.
 - Keep a per-node `MemAvailable` watchdog floor (`>= 1.5–3.5 GiB`) so no Spark hits the kernel OOM killer.
 
-**What to expect after boot** with the recommended `v1.5.0` profile
-(`--max-model-len 1048576 --kv-cache-tokens 2097152 --max-batch-rows 4096 --spec-len 8`, 6× Spark, `33ae757`):
+**What to expect after boot** with the recommended `v1.5.1` profile
+(`--max-model-len 1048576 --kv-cache-tokens 2097152 --max-batch-rows 4096 --spec-len 8`, 6× Spark, `TBD-commit`):
 
 | Mode | Free unified RAM per node |
 |---|---|
-| Default | **`6.79–7.46 GiB`** |
-| `--turbo` | **`6.69–7.24 GiB`** |
+| Default | **`TBD-memavail-v151`** |
+| `--turbo` | **`TBD-memavail-turbo-v151`** |
 
 These figures include the prefill replicas (`+3.30 GiB`/rank) and `92/92` decode MoE sign factoring
 (`15.39 MiB`/rank).
+
+**Local MLA mirror.** The default build reserves `432 MiB` per rank for a local copy of the committed MLA rows of a
+single sequence whose context is `8,192` to `16,384` tokens ([internals.md](internals.md#default-build-switches)).
+`make EXTRA_CXXFLAGS=-DKIMI_MLA_LOCAL_MIRROR=0` builds without it; all 6 ranks must use the same setting.
 
 **Remote-KV row cache.** The default build reserves about `174 MB` per rank at boot for the cache of gathered remote
 KV rows on the long-context single-sequence path ([internals.md](internals.md#remote-kv-row-cache)). The free-RAM
@@ -797,8 +836,8 @@ The defaults below apply when the variable is unset. Set engine configuration co
 |---|---|---|
 | `KIMI_FAST_LIB` | Library search path | Selects the engine shared library when `--lib` is omitted. |
 | `KIMI_FAST_PEERS` | Empty | Supplies the rank-ordered peer list for `kimi-serve` when `--peers` is omitted. |
-| `KIMI_FAST_PACK_DIR` | Auto-discover | Searches for rank shards in the model directory and its sibling `kimi-pack-v6`. Set to `off`, `none`, or `0` to disable packed loading. A rank whose pack file exists but fails to load or validate does not start (no safetensors fallback). |
-| `KIMI_FAST_DSPARK` | Unset | Supplies the drafter weights path. The frontend also sets it from `--draft`. |
+| `KIMI_FAST_PACK_DIR` | Auto-discover | Searches for rank shards in the model directory and its sibling `kimi-pack-v6`. Set to `off`, `none`, or `0` to disable packed loading. A rank whose pack file exists but fails to load or validate does not start (no safetensors fallback). A packed rank takes the drafter from its pack file ([section 2](#choose-the-drafter)). |
+| `KIMI_FAST_DSPARK` | Unset | Supplies the drafter weights path for a boot without packs. The frontend also sets it from `--draft`. |
 | `KIMI_FAST_LOAD_THREADS` | 8 | Sets the number of parallel safetensors loader threads (1–16). |
 | `KIMI_FAST_LAYERS` | 93 | Limits the number of target layers for partial-model runs. |
 | `KIMI_SERVE_SINGLE_STREAM` | Off | Set to `1` to force the frontend to use single-stream execution. |
@@ -841,10 +880,10 @@ kernel test.
 
 ## 12. Reference environment
 
-Every published `v1.5.0` and `v1.4.0` number in [benchmarks.md](benchmarks.md) comes from this unified 6-node
-cluster. We read the versions below on `2026-12-09` (earlier `v1.3.0` runs used mixed `580.173` / `580.178` / `595.99`
-drivers and `6.17.0-1031` / `1032` kernels without `SCHED_FIFO`); the `v1.5.0` runs on `2026-12-10` used the same nodes,
-and their results files record the `6.17.0-1032-nvidia` kernel.
+Every published `v1.5.1`, `v1.5.0` and `v1.4.0` number in [benchmarks.md](benchmarks.md) comes from this unified
+6-node cluster. We read the versions below on `2026-12-09` (earlier `v1.3.0` runs used mixed `580.173` / `580.178` / `595.99`
+drivers and `6.17.0-1031` / `1032` kernels without `SCHED_FIFO`); the `v1.5.0` and `v1.5.1` runs on `2026-12-10` used the
+same nodes, and the `v1.5.0` results files record the `6.17.0-1032-nvidia` kernel.
 
 | Component | What all 6 nodes ran | Check with |
 |---|---|---|
@@ -986,7 +1025,7 @@ What each one does, and what changes without it:
 - **Persistence mode.** Without it the driver can tear down GPU state when no process holds it. The first CUDA start
   gets slower and the clock cap is lost.
 - **Headless boot.** A desktop session takes memory from the same 128 GB pool and uses GPU time. Even with the
-  GB10 display carve-out freeing about `11 GiB` cluster-wide (`6.79–7.46 GiB` free per node in `v1.5.0`), a desktop can
+  GB10 display carve-out freeing about `11 GiB` cluster-wide (`TBD-memavail-v151` free per node in `v1.5.1`), a desktop can
   still contend for GPU time or push a node toward the watchdog floor. Switch with
   `sudo systemctl set-default multi-user.target` and reboot.
 - **`memlock`.** RDMA memory registration counts against it for normal users. With a small limit, registering the
