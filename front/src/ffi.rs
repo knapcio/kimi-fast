@@ -3563,7 +3563,7 @@ mod tests {
                 0
             }
             let lib = KimiFastLib { prefill_remaining: Some(record), ..mock_lib(resolve_present) };
-            let engine = open(lib, true).unwrap();
+            let engine = open(lib, true, false).unwrap();
             engine.generate_tokens(&vec![1; 3072], 1, &[], |_, _| {}, |_| true).unwrap();
             CHUNKS.with(|v| assert_eq!(*v.borrow(), [(0, 1536, 3072), (1536, 1536, 1536)]));
         }
