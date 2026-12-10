@@ -34,7 +34,8 @@ libkimi_ctx_v6.a: $(OBJS)
 dsa_indexer.o: dsa_indexer.cu ctx_v6_bounds.cuh kimi_ctx_v6.h ../include/kimi_fast.h $(FLAGS_STAMP)
 	$(NVCC) $(NVCCFLAGS) -c $< -o $@
 
-tree_mla_paged.o: tree_mla_paged.cu ctx_v6_bounds.cuh kimi_ctx_v6.h ../include/kimi_fast.h ../include/kimi_mla_smem.cuh $(FLAGS_STAMP)
+tree_mla_paged.o: tree_mla_paged.cu ctx_v6_bounds.cuh kimi_ctx_v6.h ../include/kimi_fast.h ../include/kimi_mla_smem.cuh \
+                  ../include/kimi_mla_key_tiles.cuh $(FLAGS_STAMP)
 	$(NVCC) $(NVCCFLAGS) -c $< -o $@
 
 test: test_ctx_v6
@@ -47,9 +48,10 @@ bench_ctx_v6_prune: bench_ctx_v6_prune.cu libkimi_ctx_v6.a
 test_ctx_v6: test_ctx_v6.cu libkimi_ctx_v6.a
 	$(NVCC) $(NVCCFLAGS) -Xcompiler -fopenmp test_ctx_v6.cu libkimi_ctx_v6.a $(LDFLAGS) -o $@
 
-# Both layouts of the gathered MLA kernel and of the strided DSA scorer in one binary (compiles the two kernel
+# Every variant of the MLA attention kernels and of the strided DSA scorer in one binary (compiles the kernel
 # sources itself, independent of EXTRA_CXXFLAGS): bit-equality and per-launch timing at serving shapes.
-test_ctx_v6_smem_ab: test_ctx_v6_smem_ab.cu dsa_indexer.cu tree_mla_paged.cu ctx_v6_bounds.cuh kimi_ctx_v6.h ../include/kimi_fast.h
+test_ctx_v6_smem_ab: test_ctx_v6_smem_ab.cu dsa_indexer.cu tree_mla_paged.cu ../src/kernels_kda_mla.cu ctx_v6_bounds.cuh \
+                     kimi_ctx_v6.h ../include/kimi_fast.h ../include/kimi_mla_smem.cuh ../include/kimi_mla_key_tiles.cuh
 	$(NVCC) $(NVCCFLAGS) test_ctx_v6_smem_ab.cu $(LDFLAGS) -o $@
 
 clean:

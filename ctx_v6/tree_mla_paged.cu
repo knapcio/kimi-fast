@@ -5,6 +5,7 @@
 #include "kimi_ctx_v6.h"
 #include "ctx_v6_bounds.cuh"
 #include "../include/kimi_mla_smem.cuh"
+#include "../include/kimi_mla_key_tiles.cuh"
 
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
@@ -124,7 +125,7 @@ void mla_ingest_committed_kernel(
 //      - Sparse DSA Top-K mode (topk_slots != nullptr): committed paged + STAGED_BIT nodes
 //      - Dense Tree-Causal mode (topk_slots == nullptr): committed [0..kv_len) + ancestor_mask[row]
 // ============================================================================
-template <bool PadLatent>
+template <bool PadLatent, bool Tiled>
 __global__ __launch_bounds__(256, 2)
 void mla_tree_paged_splitk_kernel(
     const __nv_bfloat16* __restrict__ q_abs,        // [M, 16, 512]
@@ -211,7 +212,47 @@ void mla_tree_paged_splitk_kernel(
     uint32_t k0 = sp * k_per;
     uint32_t k1 = (k0 + k_per < n_keys) ? (k0 + k_per) : n_keys;
 
-    for (uint32_t ki = k0; ki < k1; ki++) {
+    if constexpr (Tiled) {
+        // Same key order and skips as the loop below, 16 keys per barrier pair.
+        auto resolve = [&](uint32_t ki) -> const __nv_bfloat16* {
+            const __nv_bfloat16* kv = nullptr;
+            if (topk_slots != nullptr) {
+                uint32_t slot = topk_slots[uint64_t(row) * keep_k + ki];
+                if (slot == CTX_V6_INVALID_SLOT) return nullptr;
+                if (slot & CTX_V6_STAGED_BIT) {
+                    uint32_t snode = slot & 0x7FFFFFFFu;
+                    if (!stage_mla || snode >= staged_mla_count || snode >= CTX_V6_MAX_TREE_M) return nullptr;
+                    kv = stage_mla + uint64_t(snode) * CTX_V6_MLA_DIM;
+                } else {
+                    if (slot >= committed_kv_len) return nullptr;
+                    uint32_t lp = slot >> CTX_V6_PAGE_SHIFT;
+                    if (lp >= max_logical_pages) return nullptr;
+                    uint32_t phys = page_table[lp];
+                    if (phys == CTX_V6_INVALID_SLOT) return nullptr;
+                    uint32_t off = slot & CTX_V6_PAGE_MASK;
+                    kv = mla_pages + uint64_t(phys) * kv_page_stride_elems + uint64_t(off) * CTX_V6_MLA_DIM;
+                }
+            } else {
+                if (ki < committed_kv_len) {
+                    uint32_t lp = ki >> CTX_V6_PAGE_SHIFT;
+                    if (lp >= max_logical_pages) return nullptr;
+                    uint32_t phys = page_table[lp];
+                    if (phys == CTX_V6_INVALID_SLOT) return nullptr;
+                    uint32_t off = ki & CTX_V6_PAGE_MASK;
+                    kv = mla_pages + uint64_t(phys) * kv_page_stride_elems + uint64_t(off) * CTX_V6_MLA_DIM;
+                } else {
+                    uint32_t snode = sm_anc[ki - committed_kv_len];
+                    if (!stage_mla || snode >= staged_mla_count || snode >= CTX_V6_MAX_TREE_M) return nullptr;
+                    kv = stage_mla + uint64_t(snode) * CTX_V6_MLA_DIM;
+                }
+            }
+            return kv;
+        };
+        __shared__ mla_key_tiles::Smem sm_tiles;
+        mla_key_tiles::attend<true>(sm_tiles, k0, k1, resolve, SCALE, q0_lat, q1_lat, q0_pe, q1_pe,
+                                    acc0, acc1, m0, l0, m1, l1);
+    }
+    for (uint32_t ki = k0; !Tiled && ki < k1; ki++) {
         const __nv_bfloat16* kv = nullptr;
         if (topk_slots != nullptr) {
             uint32_t slot = topk_slots[uint64_t(row) * keep_k + ki];
@@ -313,7 +354,7 @@ void mla_tree_paged_splitk_kernel(
 // ============================================================================
 // 4. Contiguous Gathered-KV Split-K MLA Attention (for 6-Way Sharded 1M Mode!)
 // ============================================================================
-template <bool PadLatent>
+template <bool PadLatent, bool Tiled>
 __global__ __launch_bounds__(256, 2)
 void mla_gathered_splitk_kernel(
     const __nv_bfloat16* __restrict__ q_abs,        // [M, 16, 512]
@@ -375,7 +416,17 @@ void mla_gathered_splitk_kernel(
     uint32_t k1 = (k0 + k_per < n_keys) ? (k0 + k_per) : n_keys;
 
     const __nv_bfloat16* row_kv = gathered_kv + uint64_t(row) * keep_k * CTX_V6_MLA_DIM;
-    for (uint32_t ki = k0; ki < k1; ki++) {
+    if constexpr (Tiled) {
+        // Same key order and skips as the loop below, 16 keys per barrier pair.
+        auto resolve = [&](uint32_t ki) -> const __nv_bfloat16* {
+            const __nv_bfloat16* kv = row_kv + uint64_t(ki) * CTX_V6_MLA_DIM;
+            return kv;
+        };
+        __shared__ mla_key_tiles::Smem sm_tiles;
+        mla_key_tiles::attend<true>(sm_tiles, k0, k1, resolve, SCALE, q0_lat, q1_lat, q0_pe, q1_pe,
+                                    acc0, acc1, m0, l0, m1, l1);
+    }
+    for (uint32_t ki = k0; !Tiled && ki < k1; ki++) {
         const __nv_bfloat16* kv = row_kv + uint64_t(ki) * CTX_V6_MLA_DIM;
         __nv_bfloat162 lv = *reinterpret_cast<const __nv_bfloat162*>(kv + tid * 2u);
         sm_k_lat[Lat::store_idx(tid)]      = __bfloat162float(lv.x);
@@ -757,7 +808,7 @@ void mla_gather_selected_kv_kernel(
 //    Supports BOTH CtxV6LayerPool AND zero-copy strided sched_v7 slabs + arbitrary
 //    rank-local page tables! Strict bounds on count<=keep_k, committed_kv_len, staged_mla_count.
 // ============================================================================
-template <bool PadLatent>
+template <bool PadLatent, bool Tiled>
 __global__ __launch_bounds__(256, 2)
 void mla_tree_paged_local_partial_splitk_kernel(
     const __nv_bfloat16* __restrict__ q_abs,        // [M, 16, 512]
@@ -851,7 +902,52 @@ void mla_tree_paged_local_partial_splitk_kernel(
     uint32_t k0 = sp * k_per;
     uint32_t k1 = (k0 + k_per < n_keys) ? (k0 + k_per) : n_keys;
 
-    for (uint32_t ki = k0; ki < k1; ki++) {
+    if constexpr (Tiled) {
+        // Same key order and skips as the loop below, 16 keys per barrier pair.
+        auto resolve = [&](uint32_t ki) -> const __nv_bfloat16* {
+            const __nv_bfloat16* kv = nullptr;
+            if (topk_slots != nullptr) {
+                uint32_t slot = topk_slots[uint64_t(row) * keep_k + ki];
+                if (slot == CTX_V6_INVALID_SLOT) return nullptr;
+                if (slot & CTX_V6_STAGED_BIT) {
+                    if (!include_staged || !stage_mla) return nullptr;
+                    uint32_t snode = slot & 0x7FFFFFFFu;
+                    if (snode >= staged_mla_count || snode >= CTX_V6_MAX_TREE_M) return nullptr;
+                    kv = stage_mla + uint64_t(snode) * CTX_V6_MLA_DIM;
+                } else {
+                    if (slot >= committed_kv_len) return nullptr;
+                    uint32_t lp = slot >> CTX_V6_PAGE_SHIFT;
+                    if (lp >= max_logical_pages) return nullptr;
+                    uint32_t phys = page_table[lp];
+                    if (phys == CTX_V6_INVALID_SLOT) return nullptr;  // Owned by another rank
+                    uint32_t off = slot & CTX_V6_PAGE_MASK;
+                    kv = mla_pages + uint64_t(phys) * kv_page_stride_elems + uint64_t(off) * CTX_V6_MLA_DIM;
+                }
+            } else {
+                if (ki < local_comm_slots) {
+                    uint32_t oidx = ki >> CTX_V6_PAGE_SHIFT;
+                    uint32_t off  = ki & CTX_V6_PAGE_MASK;
+                    uint32_t lp   = owned_pages[oidx];
+                    if (lp >= max_logical_pages) return nullptr;
+                    uint32_t logical_pos = (lp << CTX_V6_PAGE_SHIFT) | off;
+                    if (logical_pos >= committed_kv_len) return nullptr;
+                    // P0 #4: Look up arbitrary rank-local physical page via page_table[lp]!
+                    uint32_t phys = page_table[lp];
+                    if (phys == CTX_V6_INVALID_SLOT) return nullptr;
+                    kv = mla_pages + uint64_t(phys) * kv_page_stride_elems + uint64_t(off) * CTX_V6_MLA_DIM;
+                } else {
+                    uint32_t snode = sm_anc[ki - local_comm_slots];
+                    if (!stage_mla || snode >= staged_mla_count || snode >= CTX_V6_MAX_TREE_M) return nullptr;
+                    kv = stage_mla + uint64_t(snode) * CTX_V6_MLA_DIM;
+                }
+            }
+            return kv;
+        };
+        __shared__ mla_key_tiles::Smem sm_tiles;
+        mla_key_tiles::attend<true>(sm_tiles, k0, k1, resolve, SCALE, q0_lat, q1_lat, q0_pe, q1_pe,
+                                    acc0, acc1, m0, l0, m1, l1);
+    }
+    for (uint32_t ki = k0; !Tiled && ki < k1; ki++) {
         const __nv_bfloat16* kv = nullptr;
         if (topk_slots != nullptr) {
             uint32_t slot = topk_slots[uint64_t(row) * keep_k + ki];
@@ -1068,7 +1164,7 @@ void mla_sharded_merge_f32_kernel(
 // 10. Multi-Sequence Batched Paged & Gathered/Unique-Indexed MLA Attention
 //     Eliminates per-sequence host descriptor uploads & 24*C kernel launches!
 // ============================================================================
-template <bool PadLatent>
+template <bool PadLatent, bool Tiled>
 __global__ __launch_bounds__(256, 2)
 void mla_tree_paged_batched_splitk_kernel(
     const __nv_bfloat16* __restrict__ q_abs,        // [total_rows, 16, 512]
@@ -1193,7 +1289,54 @@ void mla_tree_paged_batched_splitk_kernel(
     uint32_t k0 = sp * k_per;
     uint32_t k1 = (k0 + k_per < n_keys) ? (k0 + k_per) : n_keys;
 
-    for (uint32_t ki = k0; ki < k1; ki++) {
+    if constexpr (Tiled) {
+        // Same key order and skips as the loop below, 16 keys per barrier pair.
+        auto resolve = [&](uint32_t ki) -> const __nv_bfloat16* {
+            const __nv_bfloat16* kv = nullptr;
+            if (sm_desc.d_topk_slots != nullptr) {
+                uint32_t slot = sm_desc.d_topk_slots[uint64_t(r_in_seq) * sm_desc.keep_k + ki];
+                if (slot == CTX_V6_INVALID_SLOT) return nullptr;
+                if (slot & CTX_V6_STAGED_BIT) {
+                    if (!sm_desc.include_staged || !sm_desc.d_stage_mla) return nullptr;
+                    uint32_t snode = slot & 0x7FFFFFFFu;
+                    if (snode >= sm_desc.staged_mla_count) return nullptr;
+                    kv = sm_desc.d_stage_mla + uint64_t(snode) * CTX_V6_MLA_DIM;
+                } else {
+                    if (!mla_pages || !sm_desc.d_local_page_table || slot >= sm_desc.committed_kv_len) return nullptr;
+                    uint32_t lp = slot >> CTX_V6_PAGE_SHIFT;
+                    if (lp >= sm_desc.max_logical_pages) return nullptr;
+                    uint32_t phys = sm_desc.d_local_page_table[lp];
+                    if (phys == CTX_V6_INVALID_SLOT) return nullptr;
+                    uint32_t off = slot & CTX_V6_PAGE_MASK;
+                    kv = mla_pages + uint64_t(phys) * kv_page_stride_elems + uint64_t(off) * CTX_V6_MLA_DIM;
+                }
+            } else {
+                if (ki < local_comm_slots) {
+                    if (!mla_pages || !sm_desc.d_local_page_table) return nullptr;
+                    uint32_t oidx = ki >> CTX_V6_PAGE_SHIFT;
+                    uint32_t off  = ki & CTX_V6_PAGE_MASK;
+                    uint32_t lp   = (sm_desc.d_owned_logical_pages != nullptr)
+                                        ? sm_desc.d_owned_logical_pages[oidx]
+                                        : oidx;
+                    if (lp >= sm_desc.max_logical_pages) return nullptr;
+                    uint32_t logical_pos = (lp << CTX_V6_PAGE_SHIFT) | off;
+                    if (logical_pos >= sm_desc.committed_kv_len) return nullptr;
+                    uint32_t phys = sm_desc.d_local_page_table[lp];
+                    if (phys == CTX_V6_INVALID_SLOT) return nullptr;
+                    kv = mla_pages + uint64_t(phys) * kv_page_stride_elems + uint64_t(off) * CTX_V6_MLA_DIM;
+                } else {
+                    uint32_t snode = sm_causal_staged ? (ki - local_comm_slots) : sm_anc[ki - local_comm_slots];
+                    if (!sm_desc.d_stage_mla || snode >= sm_desc.staged_mla_count) return nullptr;
+                    kv = sm_desc.d_stage_mla + uint64_t(snode) * CTX_V6_MLA_DIM;
+                }
+            }
+            return kv;
+        };
+        __shared__ mla_key_tiles::Smem sm_tiles;
+        mla_key_tiles::attend<true>(sm_tiles, k0, k1, resolve, SCALE, q0_lat, q1_lat, q0_pe, q1_pe,
+                                    acc0, acc1, m0, l0, m1, l1);
+    }
+    for (uint32_t ki = k0; !Tiled && ki < k1; ki++) {
         const __nv_bfloat16* kv = nullptr;
         if (sm_desc.d_topk_slots != nullptr) {
             uint32_t slot = sm_desc.d_topk_slots[uint64_t(r_in_seq) * sm_desc.keep_k + ki];
@@ -1298,7 +1441,7 @@ void mla_tree_paged_batched_splitk_kernel(
     }
 }
 
-template <bool PadLatent>
+template <bool PadLatent, bool Tiled>
 __global__ __launch_bounds__(256, 2)
 void mla_gathered_batched_splitk_kernel(
     const __nv_bfloat16* __restrict__ q_abs,        // [total_rows, 16, 512]
@@ -1405,7 +1548,42 @@ void mla_gathered_batched_splitk_kernel(
     uint32_t k0 = sp * k_per;
     uint32_t k1 = (k0 + k_per < n_keys) ? (k0 + k_per) : n_keys;
 
-    for (uint32_t ki = k0; ki < k1; ki++) {
+    if constexpr (Tiled) {
+        // Same key order and skips as the loop below, 16 keys per barrier pair.
+        auto resolve = [&](uint32_t ki) -> const __nv_bfloat16* {
+            const __nv_bfloat16* kv = nullptr;
+            if (sm_desc.mode == CTX_V6_GATH_SHARED_PLUS_STAGED) {
+                uint32_t comm_n = (sm_desc.d_kv_base != nullptr) ? sm_desc.committed_kv_len : 0u;
+                if (ki < comm_n) {
+                    kv = sm_desc.d_kv_base + uint64_t(ki) * CTX_V6_MLA_DIM;
+                } else {
+                    uint32_t snode = sm_causal_staged ? (ki - comm_n) : sm_anc[ki - comm_n];
+                    if (!sm_desc.d_stage_mla || snode >= sm_desc.staged_mla_count) return nullptr;
+                    kv = sm_desc.d_stage_mla + uint64_t(snode) * CTX_V6_MLA_DIM;
+                }
+            } else if (sm_desc.mode == CTX_V6_GATH_PER_ROW) {
+                if (!sm_desc.d_kv_base) return nullptr;
+                kv = sm_desc.d_kv_base + (uint64_t(r_in_seq) * sm_desc.keep_k + ki) * CTX_V6_MLA_DIM;
+            } else {
+                if (!sm_desc.d_topk_slots) return nullptr;
+                uint32_t slot = sm_desc.d_topk_slots[uint64_t(r_in_seq) * sm_desc.keep_k + ki];
+                if (slot == CTX_V6_INVALID_SLOT) return nullptr;
+                if (slot & CTX_V6_STAGED_BIT) {
+                    uint32_t snode = slot & 0x7FFFFFFFu;
+                    if (!sm_desc.d_stage_mla || snode >= sm_desc.staged_mla_count) return nullptr;
+                    kv = sm_desc.d_stage_mla + uint64_t(snode) * CTX_V6_MLA_DIM;
+                } else {
+                    if (!sm_desc.d_kv_base || slot >= sm_desc.committed_kv_len) return nullptr;
+                    kv = sm_desc.d_kv_base + uint64_t(slot) * CTX_V6_MLA_DIM;
+                }
+            }
+            return kv;
+        };
+        __shared__ mla_key_tiles::Smem sm_tiles;
+        mla_key_tiles::attend<true>(sm_tiles, k0, k1, resolve, SCALE, q0_lat, q1_lat, q0_pe, q1_pe,
+                                    acc0, acc1, m0, l0, m1, l1);
+    }
+    for (uint32_t ki = k0; !Tiled && ki < k1; ki++) {
         const __nv_bfloat16* kv = nullptr;
         if (sm_desc.mode == CTX_V6_GATH_SHARED_PLUS_STAGED) {
             uint32_t comm_n = (sm_desc.d_kv_base != nullptr) ? sm_desc.committed_kv_len : 0u;
@@ -1599,7 +1777,7 @@ KimiFastStatus ctx_v6_tree_mla_attend(
     uint32_t splits = (scratch && scratch->max_m >= M) ? choose_dynamic_splits(eff_keys, M) : 1u;
 
     dim3 g(splits, M);
-    mla_tree_paged_splitk_kernel<KIMI_MLA_LAT_PAD><<<g, 256, 0, stream>>>(
+    mla_tree_paged_splitk_kernel<KIMI_MLA_LAT_PAD, KIMI_MLA_TILED><<<g, 256, 0, stream>>>(
         d_q_abs, d_q_pe,
         pool->d_mla_pages, stride, pool->d_page_table, pool->max_logical_pages,
         pool->d_stage_mla, pool->staged_mla_count, pool->committed_kv_len,
@@ -1639,7 +1817,7 @@ KimiFastStatus ctx_v6_mla_attend_gathered(
     uint32_t splits = (scratch && scratch->max_m >= M) ? choose_dynamic_splits(keep_k, M) : 1u;
 
     dim3 g(splits, M);
-    mla_gathered_splitk_kernel<KIMI_MLA_LAT_PAD><<<g, 256, 0, stream>>>(
+    mla_gathered_splitk_kernel<KIMI_MLA_LAT_PAD, KIMI_MLA_TILED><<<g, 256, 0, stream>>>(
         d_q_abs, d_q_pe, d_gathered_kv, d_counts, keep_k, M,
         d_out_latent,
         scratch ? scratch->d_partial_acc : nullptr,
@@ -1913,7 +2091,7 @@ KimiFastStatus ctx_v6_tree_mla_attend_partial_strided(
     uint32_t splits = (scratch && scratch->max_m >= M) ? choose_dynamic_splits(eff_keys, M) : 1u;
 
     dim3 g(splits, M);
-    mla_tree_paged_local_partial_splitk_kernel<KIMI_MLA_LAT_PAD><<<g, 256, 0, stream>>>(
+    mla_tree_paged_local_partial_splitk_kernel<KIMI_MLA_LAT_PAD, KIMI_MLA_TILED><<<g, 256, 0, stream>>>(
         d_q_abs, d_q_pe,
         d_mla_layer_base, stride, d_local_page_table, d_owned_logical_pages,
         num_owned_pages, max_logical_pages,
@@ -2025,7 +2203,7 @@ KimiFastStatus ctx_v6_tree_mla_attend_partial_batched(
         for (uint32_t r0 = 0u; r0 < total_rows; r0 += chunk_m) {
             uint32_t rc = (total_rows - r0 < chunk_m) ? (total_rows - r0) : chunk_m;
             dim3 g(splits, rc);
-            mla_tree_paged_batched_splitk_kernel<KIMI_MLA_LAT_PAD><<<g, 256, 0, stream>>>(
+            mla_tree_paged_batched_splitk_kernel<KIMI_MLA_LAT_PAD, KIMI_MLA_TILED><<<g, 256, 0, stream>>>(
                 d_q_abs, d_q_pe, d_mla_layer_base, stride,
                 d_seq_descs, d_row_seq_map, num_seqs, total_rows, r0,
                 d_out_latent, scratch->d_partial_acc, scratch->d_partial_ml);
@@ -2042,7 +2220,7 @@ KimiFastStatus ctx_v6_tree_mla_attend_partial_batched(
     float* p_acc = (splits == 1u) ? d_out_acc : scratch->d_partial_acc;
     float* p_ml  = (splits == 1u) ? d_out_ml  : scratch->d_partial_ml;
     dim3 g(splits, total_rows);
-    mla_tree_paged_batched_splitk_kernel<KIMI_MLA_LAT_PAD><<<g, 256, 0, stream>>>(
+    mla_tree_paged_batched_splitk_kernel<KIMI_MLA_LAT_PAD, KIMI_MLA_TILED><<<g, 256, 0, stream>>>(
         d_q_abs, d_q_pe, d_mla_layer_base, stride,
         d_seq_descs, d_row_seq_map, num_seqs, total_rows, 0u,
         d_out_latent, p_acc, p_ml);
@@ -2087,7 +2265,7 @@ KimiFastStatus ctx_v6_mla_attend_gathered_batched(
                           : 1u;
 
     dim3 g(splits, total_rows);
-    mla_gathered_batched_splitk_kernel<KIMI_MLA_LAT_PAD><<<g, 256, 0, stream>>>(
+    mla_gathered_batched_splitk_kernel<KIMI_MLA_LAT_PAD, KIMI_MLA_TILED><<<g, 256, 0, stream>>>(
         d_q_abs, d_q_pe, d_seq_descs, d_row_seq_map, num_seqs, total_rows,
         d_out_latent,
         scratch ? scratch->d_partial_acc : nullptr,

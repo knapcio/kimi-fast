@@ -47,7 +47,13 @@ LDFLAGS   := -L$(CUDA_LIB) -lcuda -libverbs -lpthread -lgomp
 #        pitch; bit-identical outputs, no config_flags bit; include/kimi_mla_smem.cuh)
 #   make EXTRA_CXXFLAGS=-DKIMI_DSA_KEY_REGS=1       (strided DSA scorer keeps each thread's key fragment in registers,
 #        no shared key tile and no per-tile barriers; default 0; bit-identical scores, no config_flags bit;
-#        ctx_v6/dsa_indexer.cu). A/B of both: make -C ctx_v6 test_ctx_v6_smem_ab && ./ctx_v6/test_ctx_v6_smem_ab
+#        ctx_v6/dsa_indexer.cu)
+#   make EXTRA_CXXFLAGS=-DKIMI_MLA_KEY_TILES=1      (the same seven MLA attention kernels stage 16 keys per barrier pair
+#        with double-buffered 16-byte cp.async copies and skip the softmax rescale while the running maximum is
+#        unchanged; default 0 = one key per barrier pair; bit-identical outputs, no config_flags bit;
+#        include/kimi_mla_key_tiles.cuh)
+#   A/B of each switch against the default build: make -C ctx_v6 test_ctx_v6_smem_ab &&
+#        ./ctx_v6/test_ctx_v6_smem_ab 15 [all|pitch|tiles|dsa]
 # A change of EXTRA_CXXFLAGS rebuilds the objects (build/extra_cxxflags.stamp).
 EXTRA_CXXFLAGS ?=
 NVCCFLAGS += $(EXTRA_CXXFLAGS)
@@ -147,7 +153,8 @@ $(V5K_LIB): kernels_v5/kda_mla_v5.cu kernels_v5/kda_mla_v5.cuh kernels_v5/moe_pr
 	$(MAKE) -C kernels_v5 CUDA_HOME="$(CUDA_HOME)" NVCC="$(NVCC)" build/libkimi_v5_kernels.a
 
 # Always recurses: ctx_v6 keeps its own flag stamp, so the kernel layout switches in EXTRA_CXXFLAGS reach its objects.
-$(CTX_LIB): FORCE ctx_v6/kimi_ctx_v6.h ctx_v6/ctx_v6_bounds.cuh ctx_v6/dsa_indexer.cu ctx_v6/tree_mla_paged.cu include/kimi_mla_smem.cuh
+$(CTX_LIB): FORCE ctx_v6/kimi_ctx_v6.h ctx_v6/ctx_v6_bounds.cuh ctx_v6/dsa_indexer.cu ctx_v6/tree_mla_paged.cu include/kimi_mla_smem.cuh \
+	include/kimi_mla_key_tiles.cuh
 	$(MAKE) -C ctx_v6 CUDA_HOME="$(CUDA_HOME)" NVCC="$(NVCC)" CUDA_LIB="$(CUDA_LIB)" EXTRA_CXXFLAGS="$(EXTRA_CXXFLAGS)" libkimi_ctx_v6.a
 
 $(COMM_LIB): sched_v7/sched_page.h comm_v5/kimi_comm_v5.h comm_v5/comm_ptx_v5.cuh comm_v5/comm_prefill_v5.cuh comm_v5/comm_proxy_v5.cpp comm_v5/comm_decode_v5.cu comm_v5/comm_prefill_v5.cu include/kimi_ptx.cuh include/kimi_postwht_pack.cuh
@@ -167,7 +174,7 @@ $(PREFILL_V7_LIB): $(wildcard prefill_v7/*.cu prefill_v7/*.h prefill_v7/*.cuh) i
 	$(MAKE) -C prefill_v7 CUDA_HOME="$(CUDA_HOME)" NVCC="$(NVCC)" build/libkimi_prefill_v7.a
 endif
 
-src/kernels_kda_mla.o: include/kimi_kda_tree.cuh include/kimi_kda_tree_dfs.cuh include/kimi_mla_smem.cuh
+src/kernels_kda_mla.o: include/kimi_kda_tree.cuh include/kimi_kda_tree_dfs.cuh include/kimi_mla_smem.cuh include/kimi_mla_key_tiles.cuh
 src/kimi_loader.o: kernels_v5/kda_mla_v5.cuh
 
 Z2B_HDRS := include/kimi_z2b_mxfp8.h include/kimi_z2b_mxfp8_cuda.h include/kimi_z2b_hooks.cuh include/kimi_l1_gemm_fused.cuh src/gb10_carveout.h src/z2b_boot.h src/dense_slab_plan.h

@@ -3,6 +3,7 @@
 #include "kimi_kda_tree.cuh"
 #include "kimi_ptx.cuh"
 #include "kimi_mla_smem.cuh"
+#include "kimi_mla_key_tiles.cuh"
 #include <atomic>
 #include <cstdint>
 #include <math.h>
@@ -925,7 +926,7 @@ void launch_dsa_indexer_score_topk(
 // Each CTA reads 1/8th of the KV keys ONCE into SMEM (576 floats = 2304 B) and scores ALL 16 heads!
 static constexpr uint32_t MLA_SPLITS = 8u;
 
-template <bool PadLatent>
+template <bool PadLatent, bool Tiled>
 __global__ __launch_bounds__(256, 2)
 void kimi_mla_shared_kv_splitk_kernel(
     const __nv_bfloat16* __restrict__ q_nope,   // [M, 16, 512]
@@ -1047,7 +1048,20 @@ void kimi_mla_shared_kv_splitk_kernel(
 
     // Exact depth-invariant split-K order: committed [0..n_comm) then tree ancestors [0..n_anc),
     // so every token at logical position P sees identical split boundaries across M=1 and any SpecTree!
-    for (uint32_t ki = k0; ki < k1; ki++) {
+    if constexpr (Tiled) {
+        __shared__ mla_key_tiles::Smem sm_tiles;
+        auto resolve = [&](uint32_t ki) -> const __nv_bfloat16* {
+            if (ki < n_comm) {
+                uint32_t k_pos = topk_idx ? topk_idx[uint64_t(row) * keep_k + ki] : ki;
+                return kv_cache + uint64_t(k_pos) * (KIMI_KV_LATENT + KIMI_ROPE_DIM);
+            }
+            return tree_kv + uint64_t(sm_anc[ki - n_comm]) * (KIMI_KV_LATENT + KIMI_ROPE_DIM);
+        };
+        mla_key_tiles::attend<false>(sm_tiles, k0, k1, resolve, SCALE, q0_lat, q1_lat, q0_rp, q1_rp,
+                                     acc0, acc1, m0, l0, m1, l1);
+    }
+    // One key per barrier pair (the tiled build skips this loop).
+    for (uint32_t ki = k0; !Tiled && ki < k1; ki++) {
         if (ki < n_comm) {
             uint32_t k_pos = topk_idx ? topk_idx[uint64_t(row) * keep_k + ki] : ki;
             attend_one_kv(kv_cache + uint64_t(k_pos) * (KIMI_KV_LATENT + KIMI_ROPE_DIM));
@@ -1460,7 +1474,7 @@ void launch_mla_dsa_decode(
     dim3 grid(splits, grid_m);
     // Keep split-K attention on a plain launch so 48-CTA grids (M=6, 1 CTA/SM) never spill into a second wave
     // behind a still-draining predecessor; it still triggers mla_splitk_merge_kernel late via pdl_launch_dependents().
-    kimi_mla_shared_kv_splitk_kernel<KIMI_MLA_LAT_PAD><<<grid, 256, 0, stream>>>(
+    kimi_mla_shared_kv_splitk_kernel<KIMI_MLA_LAT_PAD, KIMI_MLA_TILED><<<grid, 256, 0, stream>>>(
         q_nope, q_rope, kv_cache, topk_idx, kv_len, keep_k,
         out_latent, partial_acc, partial_ml, d_state, explicit_m, tree_kv);
     if (splits > 1u) {
@@ -1753,7 +1767,7 @@ void launch_dsa_k_norm_append(
 }
 
 // Fast causal MLA prefill for start_pos + M <= 2048 (1 CTA/row, 8 warps = 16 heads sharing SMEM KV!)
-template <bool PadLatent>
+template <bool PadLatent, bool Tiled>
 __global__ __launch_bounds__(256, 2)
 void kimi_mla_prefill_causal_kernel(
     const __nv_bfloat16* __restrict__ q_nope,
@@ -1797,7 +1811,16 @@ void kimi_mla_prefill_causal_kernel(
     float acc0[16] = {}, acc1[16] = {};
     float m0 = -1e30f, l0 = 0.0f, m1 = -1e30f, l1 = 0.0f;
 
-    for (uint32_t k_pos = 0u; k_pos < kv_end; k_pos++) {
+    if constexpr (Tiled) {
+        __shared__ mla_key_tiles::Smem sm_tiles;
+        auto resolve = [&](uint32_t k_pos) -> const __nv_bfloat16* {
+            return kv_cache + uint64_t(k_pos) * (KIMI_KV_LATENT + KIMI_ROPE_DIM);
+        };
+        mla_key_tiles::attend<false>(sm_tiles, 0u, kv_end, resolve, SCALE, q0_lat, q1_lat, q0_rp, q1_rp,
+                                     acc0, acc1, m0, l0, m1, l1);
+    }
+    // One key per barrier pair (the tiled build skips this loop).
+    for (uint32_t k_pos = 0u; !Tiled && k_pos < kv_end; k_pos++) {
         const __nv_bfloat16* kv = kv_cache + uint64_t(k_pos) * (KIMI_KV_LATENT + KIMI_ROPE_DIM);
         __nv_bfloat162 lv = *reinterpret_cast<const __nv_bfloat162*>(kv + tid * 2u);
         sm_k_lat[Lat::store_idx(tid)]      = __bfloat162float(lv.x);
@@ -1851,7 +1874,7 @@ void launch_mla_prefill_causal(
     __nv_bfloat16* out_latent, cudaStream_t stream)
 {
     if (M == 0u) return;
-    kimi_mla_prefill_causal_kernel<KIMI_MLA_LAT_PAD><<<M, 256, 0, stream>>>(
+    kimi_mla_prefill_causal_kernel<KIMI_MLA_LAT_PAD, KIMI_MLA_TILED><<<M, 256, 0, stream>>>(
         q_nope, q_rope, kv_cache, start_pos, M, out_latent);
 }
 
