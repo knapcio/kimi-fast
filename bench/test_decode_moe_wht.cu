@@ -15,8 +15,10 @@
 //      bound on one Down addend is computed from its scales; sampled layers add their FC1 digests (7) and, in a
 //      KIMI_MOE_DOWN_Q1417 build, the Q14.17 vs FP32 comparison (8d). Runs last.
 //   7. FC1 B-table digests for M = 1..16 (fused and 2-chunk FC1, factored and baseline): --fc1-dump FILE writes
-//      them, --fc1-check FILE requires byte-identical tables (e.g. KIMI_MOE_FC1_DBUF=1 against a default build);
-//      FC1 timing per M.
+//      them, --fc1-check FILE requires byte-identical FC1 outputs (e.g. KIMI_MOE_FC1_DBUF=1 against a default
+//      build). Each digest covers every row's FC1 output per expert in row order, not the raw buffer: the dispatch
+//      ranks one expert's picks with a shared-memory atomic, so a row's slot inside its group can change from run to
+//      run. FC1 timing per M.
 //   8. KIMI_MOE_DOWN_Q1417 builds: accumulator semantics against a host model (both lanes, the clamp, non-finite
 //      addends, two schedules); identical accumulator words under other Down grids, a permuted group table and a
 //      split launch; error against the FP32 form; Down and Down + reduce timing at M = 1, 6, 12, 16, 48, 64.
@@ -371,14 +373,29 @@ void timing_suite(const Bufs& b, const MoeDecodeWht* w, std::mt19937& rng) {
 
 
 // ---- Section 7: FC1 B tables across builds (KIMI_MOE_FC1_DBUF) and FC1 timing ----
-// The digest covers the whole B-table buffer (canary-filled first), so it also checks which words FC1 writes.
+// The digest of one FC1 launch must not depend on where the dispatch put each row. The dispatch ranks the picks of
+// one expert with a shared-memory atomic (kimi_moe_group_dispatch_kernel: pos = atomicAdd(&sm_cnt[e], 1)), so for
+// M >= 3 (picks from several warps) which group of an expert a row lands in and its slot inside the group can
+// differ between two runs of the same binary; FC1 computes each row's output from that row alone and every
+// consumer finds it again through row_ids, so the order never changes a result, but it moves the row's words in
+// the buffer. The digest therefore hashes, per expert in ascending id, the expert's rows in ascending row order with
+// each row's 4 x 64 output words (its B fragments in the four 128-column blocks), together with ng and the group
+// count per expert. It reads only the B tables (not the partials slab that a KIMI_MOE_DOWN_Q1417 FC1 also clears),
+// so builds with and without that switch give the same lines. Every word outside the live rows of the first ng
+// slots must keep the canary (FC1 writes nothing else); a stray word fails the test and enters the digest.
 uint64_t fnv64(const void* p, size_t n, uint64_t h = 0xCBF29CE484222325ull) {
     const uint8_t* c = static_cast<const uint8_t*>(p);
     for (size_t i = 0; i < n; i++) { h ^= c[i]; h *= 0x100000001B3ull; }
     return h;
 }
 
-constexpr size_t BTAB_BYTES = 256u * 4u * 512u * 4u;
+constexpr size_t   BTAB_BYTES  = 256u * 4u * 512u * 4u;
+constexpr uint32_t BTAB_CANARY = 0xA5A5A5A5u;
+
+struct Fc1RowOut {
+    uint32_t expert, row;
+    uint32_t w[4][64];  // [128-column block c][B-fragment word: ks * 8 + i]
+};
 
 uint64_t fc1_digest(const Bufs& b, const MoeDecodeWht* w, uint32_t M, uint32_t mg) {
     CK(cudaMemsetAsync(b.btab, 0xA5, BTAB_BYTES, b.st));
@@ -386,9 +403,54 @@ uint64_t fc1_digest(const Bufs& b, const MoeDecodeWht* w, uint32_t M, uint32_t m
     launch_moe_tp6_k1p5_fc1_fused(b.x, b.blob, b.groups, b.ng, mg, b.btab, b.st, w, MoeLayout::Full, b.partials, M);
     CK(cudaGetLastError());
     CK(cudaStreamSynchronize(b.st));
-    std::vector<uint8_t> h(BTAB_BYTES);
-    CK(cudaMemcpy(h.data(), b.btab, h.size(), cudaMemcpyDeviceToHost));
-    return fnv64(h.data(), h.size());
+    std::vector<uint32_t> h(BTAB_BYTES / 4u);
+    CK(cudaMemcpy(h.data(), b.btab, BTAB_BYTES, cudaMemcpyDeviceToHost));
+    uint32_t ng = 0u;
+    CK(cudaMemcpy(&ng, b.ng, 4u, cudaMemcpyDeviceToHost));
+    EXPECT(ng <= mg, "M=%u mg=%u: %u groups", M, mg, ng);
+    ng = std::min(ng, 256u);
+    std::vector<ActiveExpertGroup> grp(ng);
+    if (ng > 0u) CK(cudaMemcpy(grp.data(), b.groups, ng * sizeof(ActiveExpertGroup), cudaMemcpyDeviceToHost));
+    std::vector<uint8_t> live(h.size(), 0u);
+    std::vector<Fc1RowOut> rows;
+    std::vector<uint32_t> groups_of(E, 0u);
+    bool bad_group = false;
+    for (uint32_t s = 0; s < ng; s++) {
+        const ActiveExpertGroup& g = grp[s];
+        if (g.expert_id >= E || g.nr == 0u || g.nr > 8u) { bad_group = true; continue; }
+        groups_of[g.expert_id]++;
+        for (uint32_t t = 0; t < g.nr; t++) {
+            Fc1RowOut o{};
+            o.expert = g.expert_id;
+            o.row    = g.row_ids[t];
+            for (uint32_t c = 0; c < 4u; c++) {
+                for (uint32_t ks = 0; ks < 8u; ks++) {
+                    for (uint32_t i = 0; i < 8u; i++) {
+                        const size_t idx = (size_t(s) * 4u + c) * 512u + ks * 64u + t * 8u + i;
+                        o.w[c][ks * 8u + i] = h[idx];
+                        live[idx] = 1u;
+                    }
+                }
+            }
+            rows.push_back(o);
+        }
+    }
+    std::sort(rows.begin(), rows.end(), [](const Fc1RowOut& a, const Fc1RowOut& c) {
+        return a.expert != c.expert ? a.expert < c.expert : a.row < c.row;
+    });
+    uint64_t stray = 0u;
+    for (size_t i = 0; i < h.size(); i++) stray += (!live[i] && h[i] != BTAB_CANARY) ? 1u : 0u;
+    EXPECT(!bad_group, "M=%u mg=%u: a group with an invalid expert or row count", M, mg);
+    EXPECT(stray == 0u, "M=%u mg=%u: FC1 wrote %llu words outside the live rows", M, mg, (unsigned long long)stray);
+    uint64_t d = fnv64(&ng, sizeof(ng));
+    d = fnv64(&stray, sizeof(stray), d);
+    for (uint32_t e = 0; e < E; e++) {
+        if (groups_of[e] == 0u) continue;
+        const uint32_t eg[2] = {e, groups_of[e]};
+        d = fnv64(eg, sizeof(eg), d);
+    }
+    for (const Fc1RowOut& o : rows) d = fnv64(&o, sizeof(o), d);
+    return d;
 }
 
 // M = 1..16, natural group bound (M * 16: fused FC1 for M <= 2) and 256 (2-chunk FC1 at every M), factored and
