@@ -280,7 +280,12 @@ __device__ __forceinline__ void attend(
             const uint32_t c = qidx % ROW_CHUNKS;
             const __nv_bfloat16* src = rows[k];
             if (src != nullptr) {
-                cp_async_16(&dst[k][swizzle_chunk(k, c)], src + c * 8u);
+                if ((reinterpret_cast<uintptr_t>(src) & 15u) == 0u) {
+                    cp_async_16(&dst[k][swizzle_chunk(k, c)], src + c * 8u);
+                } else {
+                    const uint32_t* p32 = reinterpret_cast<const uint32_t*>(src + c * 8u);
+                    dst[k][swizzle_chunk(k, c)] = make_uint4(p32[0], p32[1], p32[2], p32[3]);
+                }
             } else {
                 dst[k][swizzle_chunk(k, c)] = make_uint4(0u, 0u, 0u, 0u);
             }

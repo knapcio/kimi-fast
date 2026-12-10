@@ -301,20 +301,28 @@ void run_gathered_batched(uint32_t runs, L2Flusher& fl, Summary& sum) {
         auto* d_qp    = reinterpret_cast<const __nv_bfloat16*>(a.upload(h_qp));
         auto* d_out0  = a.alloc<__nv_bfloat16>(size_t(sp.rows) * 16u * 512u);
         auto* d_out1  = a.alloc<__nv_bfloat16>(size_t(sp.rows) * 16u * 512u);
-        auto* d_pacc  = a.alloc<float>(size_t(sp.rows) * sp.splits * 16u * 512u);
-        auto* d_pml   = a.alloc<float>(size_t(sp.rows) * sp.splits * 16u * 2u);
+        auto* d_pacc0 = a.alloc<float>(size_t(sp.rows) * sp.splits * 16u * 512u);
+        auto* d_pml0  = a.alloc<float>(size_t(sp.rows) * sp.splits * 16u * 2u);
+        auto* d_pacc1 = a.alloc<float>(size_t(sp.rows) * sp.splits * 16u * 512u);
+        auto* d_pml1  = a.alloc<float>(size_t(sp.rows) * sp.splits * 16u * 2u);
+        CK(cudaMemset(d_pacc0, 0x7F, size_t(sp.rows) * sp.splits * 16u * 512u * 4u));
+        CK(cudaMemset(d_pml0,  0x7F, size_t(sp.rows) * sp.splits * 16u * 2u * 4u));
+        CK(cudaMemset(d_pacc1, 0xFF, size_t(sp.rows) * sp.splits * 16u * 512u * 4u));
+        CK(cudaMemset(d_pml1,  0xFF, size_t(sp.rows) * sp.splits * 16u * 2u * 4u));
 
         auto run_v = [&](int v, __nv_bfloat16* dst) {
             dim3 g(sp.splits, sp.rows);
+            float* pa = v ? d_pacc1 : d_pacc0;
+            float* pm = v ? d_pml1  : d_pml0;
             if (v == 0) {
                 ab_mla::mla_gathered_batched_splitk_kernel<false, true><<<g, 256>>>(
-                    d_qa, d_qp, d_descs, d_rmap, 1u, sp.rows, dst, d_pacc, d_pml);
+                    d_qa, d_qp, d_descs, d_rmap, 1u, sp.rows, dst, pa, pm);
             } else {
                 ab_mla::mla_gathered_batched_splitk_tc_kernel<<<g, 256>>>(
-                    d_qa, d_qp, d_descs, d_rmap, 1u, sp.rows, dst, d_pacc, d_pml);
+                    d_qa, d_qp, d_descs, d_rmap, 1u, sp.rows, dst, pa, pm);
             }
             if (sp.splits > 1u) {
-                ab_mla::mla_splitk_merge_kernel<<<dim3(16u, sp.rows), 256>>>(d_pacc, d_pml, sp.splits, sp.rows, dst);
+                ab_mla::mla_splitk_merge_kernel<<<dim3(16u, sp.rows), 256>>>(pa, pm, sp.splits, sp.rows, dst);
             }
         };
         run_v(0, d_out0);
@@ -329,10 +337,10 @@ void run_gathered_batched(uint32_t runs, L2Flusher& fl, Summary& sum) {
             dim3 g(sp.splits, sp.rows);
             if (v == 0) {
                 ab_mla::mla_gathered_batched_splitk_kernel<false, true><<<g, 256>>>(
-                    d_qa, d_qp, d_descs, d_rmap, 1u, sp.rows, d_out0, d_pacc, d_pml);
+                    d_qa, d_qp, d_descs, d_rmap, 1u, sp.rows, d_out0, d_pacc0, d_pml0);
             } else {
                 ab_mla::mla_gathered_batched_splitk_tc_kernel<<<g, 256>>>(
-                    d_qa, d_qp, d_descs, d_rmap, 1u, sp.rows, d_out1, d_pacc, d_pml);
+                    d_qa, d_qp, d_descs, d_rmap, 1u, sp.rows, d_out1, d_pacc1, d_pml1);
             }
         };
         Stats warm[2], cold[2];
@@ -367,22 +375,30 @@ void run_paged_and_static(uint32_t runs, L2Flusher& fl, Summary& sum) {
         auto* d_amask = a.upload(amask);
         auto* d_out0  = a.alloc<__nv_bfloat16>(size_t(M) * 16u * 512u);
         auto* d_out1  = a.alloc<__nv_bfloat16>(size_t(M) * 16u * 512u);
-        auto* d_pacc  = a.alloc<float>(size_t(M) * splits * 16u * 512u);
-        auto* d_pml   = a.alloc<float>(size_t(M) * splits * 16u * 2u);
+        auto* d_pacc0 = a.alloc<float>(size_t(M) * splits * 16u * 512u);
+        auto* d_pml0  = a.alloc<float>(size_t(M) * splits * 16u * 2u);
+        auto* d_pacc1 = a.alloc<float>(size_t(M) * splits * 16u * 512u);
+        auto* d_pml1  = a.alloc<float>(size_t(M) * splits * 16u * 2u);
+        CK(cudaMemset(d_pacc0, 0x7F, size_t(M) * splits * 16u * 512u * 4u));
+        CK(cudaMemset(d_pml0,  0x7F, size_t(M) * splits * 16u * 2u * 4u));
+        CK(cudaMemset(d_pacc1, 0xFF, size_t(M) * splits * 16u * 512u * 4u));
+        CK(cudaMemset(d_pml1,  0xFF, size_t(M) * splits * 16u * 2u * 4u));
         const uint64_t stride = uint64_t(CTX_V6_PAGE_TOKENS) * CTX_V6_MLA_DIM;
 
         auto run_v = [&](int v, __nv_bfloat16* dst) {
             dim3 g(splits, M);
+            float* pa = v ? d_pacc1 : d_pacc0;
+            float* pm = v ? d_pml1  : d_pml0;
             if (v == 0) {
                 ab_mla::mla_tree_paged_splitk_kernel<false, true><<<g, 256>>>(
                     d_qa, d_qp, d_pages, stride, d_pt, n_pages, d_stage, M, kv_len,
-                    d_amask, nullptr, nullptr, 0u, M, dst, d_pacc, d_pml);
+                    d_amask, nullptr, nullptr, 0u, M, dst, pa, pm);
             } else {
                 ab_mla::mla_tree_paged_splitk_tc_kernel<<<g, 256>>>(
                     d_qa, d_qp, d_pages, stride, d_pt, n_pages, d_stage, M, kv_len,
-                    d_amask, nullptr, nullptr, 0u, M, dst, d_pacc, d_pml);
+                    d_amask, nullptr, nullptr, 0u, M, dst, pa, pm);
             }
-            ab_mla::mla_splitk_merge_kernel<<<dim3(16u, M), 256>>>(d_pacc, d_pml, splits, M, dst);
+            ab_mla::mla_splitk_merge_kernel<<<dim3(16u, M), 256>>>(pa, pm, splits, M, dst);
         };
         run_v(0, d_out0); run_v(1, d_out1); CK(cudaDeviceSynchronize());
         std::vector<uint16_t> o0(size_t(M) * 16u * 512u), o1(o0.size());
@@ -394,11 +410,11 @@ void run_paged_and_static(uint32_t runs, L2Flusher& fl, Summary& sum) {
             if (v == 0) {
                 ab_mla::mla_tree_paged_splitk_kernel<false, true><<<g, 256>>>(
                     d_qa, d_qp, d_pages, stride, d_pt, n_pages, d_stage, M, kv_len,
-                    d_amask, nullptr, nullptr, 0u, M, d_out0, d_pacc, d_pml);
+                    d_amask, nullptr, nullptr, 0u, M, d_out0, d_pacc0, d_pml0);
             } else {
                 ab_mla::mla_tree_paged_splitk_tc_kernel<<<g, 256>>>(
                     d_qa, d_qp, d_pages, stride, d_pt, n_pages, d_stage, M, kv_len,
-                    d_amask, nullptr, nullptr, 0u, M, d_out1, d_pacc, d_pml);
+                    d_amask, nullptr, nullptr, 0u, M, d_out1, d_pacc1, d_pml1);
             }
         };
         Stats warm[2], cold[2];
@@ -425,8 +441,14 @@ void run_paged_and_static(uint32_t runs, L2Flusher& fl, Summary& sum) {
         auto* d_pages = reinterpret_cast<const __nv_bfloat16*>(a.upload(h_pages));
         auto* d_pt    = a.upload(pt);
         auto* d_owned = a.upload(owned);
-        auto* d_pacc  = a.alloc<float>(size_t(M) * splits * 16u * 512u);
-        auto* d_pml   = a.alloc<float>(size_t(M) * splits * 16u * 2u);
+        auto* d_pacc0 = a.alloc<float>(size_t(M) * splits * 16u * 512u);
+        auto* d_pml0  = a.alloc<float>(size_t(M) * splits * 16u * 2u);
+        auto* d_pacc1 = a.alloc<float>(size_t(M) * splits * 16u * 512u);
+        auto* d_pml1  = a.alloc<float>(size_t(M) * splits * 16u * 2u);
+        CK(cudaMemset(d_pacc0, 0x7F, size_t(M) * splits * 16u * 512u * 4u));
+        CK(cudaMemset(d_pml0,  0x7F, size_t(M) * splits * 16u * 2u * 4u));
+        CK(cudaMemset(d_pacc1, 0xFF, size_t(M) * splits * 16u * 512u * 4u));
+        CK(cudaMemset(d_pml1,  0xFF, size_t(M) * splits * 16u * 2u * 4u));
         auto* d_acc0  = a.alloc<float>(size_t(M) * 16u * 512u);
         auto* d_ml0   = a.alloc<float>(size_t(M) * 16u * 2u);
         auto* d_acc1  = a.alloc<float>(size_t(M) * 16u * 512u);
@@ -435,32 +457,78 @@ void run_paged_and_static(uint32_t runs, L2Flusher& fl, Summary& sum) {
 
         auto run_v = [&](int v, float* oacc, float* oml) {
             dim3 g(splits, M);
+            float* pa = v ? d_pacc1 : d_pacc0;
+            float* pm = v ? d_pml1  : d_pml0;
             if (v == 0) {
                 ab_mla::mla_tree_paged_local_partial_splitk_kernel<false, true><<<g, 256>>>(
                     d_qa, d_qp, d_pages, stride, d_pt, d_owned, uint32_t(owned.size()), n_pages,
-                    nullptr, 0u, kv_len, 0u, nullptr, nullptr, nullptr, 0u, M, d_pacc, d_pml);
+                    nullptr, 0u, kv_len, 0u, nullptr, nullptr, nullptr, 0u, M, pa, pm);
             } else {
                 ab_mla::mla_tree_paged_local_partial_splitk_tc_kernel<<<g, 256>>>(
                     d_qa, d_qp, d_pages, stride, d_pt, d_owned, uint32_t(owned.size()), n_pages,
-                    nullptr, 0u, kv_len, 0u, nullptr, nullptr, nullptr, 0u, M, d_pacc, d_pml);
+                    nullptr, 0u, kv_len, 0u, nullptr, nullptr, nullptr, 0u, M, pa, pm);
             }
-            ab_mla::mla_splitk_merge_to_f32_kernel<<<dim3(16u, M), 256>>>(d_pacc, d_pml, splits, M, oacc, oml);
+            ab_mla::mla_splitk_merge_to_f32_kernel<<<dim3(16u, M), 256>>>(pa, pm, splits, M, oacc, oml);
         };
         run_v(0, d_acc0, d_ml0); run_v(1, d_acc1, d_ml1); CK(cudaDeviceSynchronize());
         std::vector<float> a0(size_t(M) * 16u * 512u), a1(a0.size());
+        std::vector<float> ml0(size_t(M) * 16u * 2u), ml1(ml0.size());
         CK(cudaMemcpy(a0.data(), d_acc0, a0.size() * 4u, cudaMemcpyDeviceToHost));
         CK(cudaMemcpy(a1.data(), d_acc1, a1.size() * 4u, cudaMemcpyDeviceToHost));
+        CK(cudaMemcpy(ml0.data(), d_ml0, ml0.size() * 4u, cudaMemcpyDeviceToHost));
+        CK(cudaMemcpy(ml1.data(), d_ml1, ml1.size() * 4u, cudaMemcpyDeviceToHost));
         ErrMetrics err = compare_f32(a0, a1);
+        ErrMetrics err_ml = compare_f32(ml0, ml1);
+        err.nonfinite += err_ml.nonfinite;
+        err.rel_l2 = std::max(err.rel_l2, err_ml.rel_l2);
+        err.max_abs = std::max(err.max_abs, err_ml.max_abs);
+        // Also verify a genuinely empty local shard (0 owned pages, 0 staged) satisfies acc=0, m=-INF, l=0,
+        // and merges cleanly with the nonempty shard via mla_sharded_merge_f32_kernel.
+        {
+            auto* d_eacc = a.alloc<float>(size_t(M) * 16u * 512u);
+            auto* d_eml  = a.alloc<float>(size_t(M) * 16u * 2u);
+            CK(cudaMemset(d_eacc, 0x7F, size_t(M) * 16u * 512u * 4u));
+            CK(cudaMemset(d_eml,  0x7F, size_t(M) * 16u * 2u * 4u));
+            ab_mla::mla_tree_paged_local_partial_splitk_tc_kernel<<<dim3(1u, M), 256>>>(
+                d_qa, d_qp, d_pages, stride, d_pt, nullptr, 0u, n_pages,
+                nullptr, 0u, kv_len, 0u, nullptr, nullptr, nullptr, 0u, M, d_eacc, d_eml);
+            CK(cudaDeviceSynchronize());
+            std::vector<float> ea(size_t(M) * 16u * 512u), em(size_t(M) * 16u * 2u);
+            CK(cudaMemcpy(ea.data(), d_eacc, ea.size() * 4u, cudaMemcpyDeviceToHost));
+            CK(cudaMemcpy(em.data(), d_eml,  em.size() * 4u, cudaMemcpyDeviceToHost));
+            for (float v : ea) if (v != 0.0f) err.nonfinite++;
+            for (size_t i = 0; i < em.size(); i += 2u) {
+                if (!(std::isinf(em[i]) && em[i] < 0.0f) || em[i + 1u] != 0.0f) err.nonfinite++;
+            }
+            // Merge 2 ranks (empty + nonempty) and compare against 1-rank normalized output.
+            auto* d_racc = a.alloc<float>(2u * size_t(M) * 16u * 512u);
+            auto* d_rml  = a.alloc<float>(2u * size_t(M) * 16u * 2u);
+            auto* d_m0   = a.alloc<__nv_bfloat16>(size_t(M) * 16u * 512u);
+            auto* d_m1   = a.alloc<__nv_bfloat16>(size_t(M) * 16u * 512u);
+            CK(cudaMemcpy(d_racc, d_eacc, ea.size() * 4u, cudaMemcpyDeviceToDevice));
+            CK(cudaMemcpy(d_racc + ea.size(), d_acc1, ea.size() * 4u, cudaMemcpyDeviceToDevice));
+            CK(cudaMemcpy(d_rml, d_eml, em.size() * 4u, cudaMemcpyDeviceToDevice));
+            CK(cudaMemcpy(d_rml + em.size(), d_ml1, em.size() * 4u, cudaMemcpyDeviceToDevice));
+            ab_mla::mla_sharded_merge_f32_kernel<<<dim3(16u, M), 256>>>(d_racc, d_rml, 2u, M, 0u, d_m1);
+            ab_mla::mla_sharded_merge_f32_kernel<<<dim3(16u, M), 256>>>(d_acc0, d_ml0, 1u, M, 0u, d_m0);
+            CK(cudaDeviceSynchronize());
+            std::vector<uint16_t> hm0(ea.size()), hm1(ea.size());
+            CK(cudaMemcpy(hm0.data(), d_m0, hm0.size() * 2u, cudaMemcpyDeviceToHost));
+            CK(cudaMemcpy(hm1.data(), d_m1, hm1.size() * 2u, cudaMemcpyDeviceToHost));
+            ErrMetrics emrg = compare_bf16(hm0, hm1);
+            err.nonfinite += emrg.nonfinite;
+            err.rel_l2 = std::max(err.rel_l2, emrg.rel_l2);
+        }
         auto launch_only = [&](int v) {
             dim3 g(splits, M);
             if (v == 0) {
                 ab_mla::mla_tree_paged_local_partial_splitk_kernel<false, true><<<g, 256>>>(
                     d_qa, d_qp, d_pages, stride, d_pt, d_owned, uint32_t(owned.size()), n_pages,
-                    nullptr, 0u, kv_len, 0u, nullptr, nullptr, nullptr, 0u, M, d_pacc, d_pml);
+                    nullptr, 0u, kv_len, 0u, nullptr, nullptr, nullptr, 0u, M, d_pacc0, d_pml0);
             } else {
                 ab_mla::mla_tree_paged_local_partial_splitk_tc_kernel<<<g, 256>>>(
                     d_qa, d_qp, d_pages, stride, d_pt, d_owned, uint32_t(owned.size()), n_pages,
-                    nullptr, 0u, kv_len, 0u, nullptr, nullptr, nullptr, 0u, M, d_pacc, d_pml);
+                    nullptr, 0u, kv_len, 0u, nullptr, nullptr, nullptr, 0u, M, d_pacc1, d_pml1);
             }
         };
         Stats warm[2], cold[2];
@@ -505,20 +573,28 @@ void run_paged_and_static(uint32_t runs, L2Flusher& fl, Summary& sum) {
         auto* d_qp    = reinterpret_cast<const __nv_bfloat16*>(a.upload(h_qp));
         auto* d_out0  = a.alloc<__nv_bfloat16>(size_t(total_rows) * 16u * 512u);
         auto* d_out1  = a.alloc<__nv_bfloat16>(size_t(total_rows) * 16u * 512u);
-        auto* d_pacc  = a.alloc<float>(size_t(total_rows) * splits * 16u * 512u);
-        auto* d_pml   = a.alloc<float>(size_t(total_rows) * splits * 16u * 2u);
+        auto* d_pacc0 = a.alloc<float>(size_t(total_rows) * splits * 16u * 512u);
+        auto* d_pml0  = a.alloc<float>(size_t(total_rows) * splits * 16u * 2u);
+        auto* d_pacc1 = a.alloc<float>(size_t(total_rows) * splits * 16u * 512u);
+        auto* d_pml1  = a.alloc<float>(size_t(total_rows) * splits * 16u * 2u);
+        CK(cudaMemset(d_pacc0, 0x7F, size_t(total_rows) * splits * 16u * 512u * 4u));
+        CK(cudaMemset(d_pml0,  0x7F, size_t(total_rows) * splits * 16u * 2u * 4u));
+        CK(cudaMemset(d_pacc1, 0xFF, size_t(total_rows) * splits * 16u * 512u * 4u));
+        CK(cudaMemset(d_pml1,  0xFF, size_t(total_rows) * splits * 16u * 2u * 4u));
         const uint64_t stride = uint64_t(CTX_V6_PAGE_TOKENS) * CTX_V6_MLA_DIM;
 
         auto run_v = [&](int v, __nv_bfloat16* dst) {
             dim3 g(splits, total_rows);
+            float* pa = v ? d_pacc1 : d_pacc0;
+            float* pm = v ? d_pml1  : d_pml0;
             if (v == 0) {
                 ab_mla::mla_tree_paged_batched_splitk_kernel<false, true><<<g, 256>>>(
-                    d_qa, d_qp, d_pages, stride, d_descs, d_rmap, S, total_rows, 0u, dst, d_pacc, d_pml);
+                    d_qa, d_qp, d_pages, stride, d_descs, d_rmap, S, total_rows, 0u, dst, pa, pm);
             } else {
                 ab_mla::mla_tree_paged_batched_splitk_tc_kernel<<<g, 256>>>(
-                    d_qa, d_qp, d_pages, stride, d_descs, d_rmap, S, total_rows, 0u, dst, d_pacc, d_pml);
+                    d_qa, d_qp, d_pages, stride, d_descs, d_rmap, S, total_rows, 0u, dst, pa, pm);
             }
-            ab_mla::mla_splitk_merge_kernel<<<dim3(16u, total_rows), 256>>>(d_pacc, d_pml, splits, total_rows, dst);
+            ab_mla::mla_splitk_merge_kernel<<<dim3(16u, total_rows), 256>>>(pa, pm, splits, total_rows, dst);
         };
         run_v(0, d_out0); run_v(1, d_out1); CK(cudaDeviceSynchronize());
         std::vector<uint16_t> o0(size_t(total_rows) * 16u * 512u), o1(o0.size());
@@ -529,10 +605,10 @@ void run_paged_and_static(uint32_t runs, L2Flusher& fl, Summary& sum) {
             dim3 g(splits, total_rows);
             if (v == 0) {
                 ab_mla::mla_tree_paged_batched_splitk_kernel<false, true><<<g, 256>>>(
-                    d_qa, d_qp, d_pages, stride, d_descs, d_rmap, S, total_rows, 0u, d_out0, d_pacc, d_pml);
+                    d_qa, d_qp, d_pages, stride, d_descs, d_rmap, S, total_rows, 0u, d_out0, d_pacc0, d_pml0);
             } else {
                 ab_mla::mla_tree_paged_batched_splitk_tc_kernel<<<g, 256>>>(
-                    d_qa, d_qp, d_pages, stride, d_descs, d_rmap, S, total_rows, 0u, d_out1, d_pacc, d_pml);
+                    d_qa, d_qp, d_pages, stride, d_descs, d_rmap, S, total_rows, 0u, d_out1, d_pacc1, d_pml1);
             }
         };
         Stats warm[2], cold[2];
@@ -553,21 +629,29 @@ void run_paged_and_static(uint32_t runs, L2Flusher& fl, Summary& sum) {
         auto* d_qp   = reinterpret_cast<const __nv_bfloat16*>(a.upload(h_qp));
         auto* d_kv   = reinterpret_cast<const __nv_bfloat16*>(a.upload(h_kv));
         auto* d_cnt  = a.upload(counts);
-        auto* d_out0 = a.alloc<__nv_bfloat16>(size_t(M) * 16u * 512u);
-        auto* d_out1 = a.alloc<__nv_bfloat16>(size_t(M) * 16u * 512u);
-        auto* d_pacc = a.alloc<float>(size_t(M) * splits * 16u * 512u);
-        auto* d_pml  = a.alloc<float>(size_t(M) * splits * 16u * 2u);
+        auto* d_out0  = a.alloc<__nv_bfloat16>(size_t(M) * 16u * 512u);
+        auto* d_out1  = a.alloc<__nv_bfloat16>(size_t(M) * 16u * 512u);
+        auto* d_pacc0 = a.alloc<float>(size_t(M) * splits * 16u * 512u);
+        auto* d_pml0  = a.alloc<float>(size_t(M) * splits * 16u * 2u);
+        auto* d_pacc1 = a.alloc<float>(size_t(M) * splits * 16u * 512u);
+        auto* d_pml1  = a.alloc<float>(size_t(M) * splits * 16u * 2u);
+        CK(cudaMemset(d_pacc0, 0x7F, size_t(M) * splits * 16u * 512u * 4u));
+        CK(cudaMemset(d_pml0,  0x7F, size_t(M) * splits * 16u * 2u * 4u));
+        CK(cudaMemset(d_pacc1, 0xFF, size_t(M) * splits * 16u * 512u * 4u));
+        CK(cudaMemset(d_pml1,  0xFF, size_t(M) * splits * 16u * 2u * 4u));
 
         auto run_v = [&](int v, __nv_bfloat16* dst) {
             dim3 g(splits, M);
+            float* pa = v ? d_pacc1 : d_pacc0;
+            float* pm = v ? d_pml1  : d_pml0;
             if (v == 0) {
                 ab_mla::mla_gathered_splitk_kernel<false, true><<<g, 256>>>(
-                    d_qa, d_qp, d_kv, d_cnt, keep_k, M, dst, d_pacc, d_pml);
+                    d_qa, d_qp, d_kv, d_cnt, keep_k, M, dst, pa, pm);
             } else {
                 ab_mla::mla_gathered_splitk_tc_kernel<<<g, 256>>>(
-                    d_qa, d_qp, d_kv, d_cnt, keep_k, M, dst, d_pacc, d_pml);
+                    d_qa, d_qp, d_kv, d_cnt, keep_k, M, dst, pa, pm);
             }
-            ab_mla::mla_splitk_merge_kernel<<<dim3(16u, M), 256>>>(d_pacc, d_pml, splits, M, dst);
+            ab_mla::mla_splitk_merge_kernel<<<dim3(16u, M), 256>>>(pa, pm, splits, M, dst);
         };
         run_v(0, d_out0); run_v(1, d_out1); CK(cudaDeviceSynchronize());
         std::vector<uint16_t> o0(size_t(M) * 16u * 512u), o1(o0.size());
@@ -578,10 +662,10 @@ void run_paged_and_static(uint32_t runs, L2Flusher& fl, Summary& sum) {
             dim3 g(splits, M);
             if (v == 0) {
                 ab_mla::mla_gathered_splitk_kernel<false, true><<<g, 256>>>(
-                    d_qa, d_qp, d_kv, d_cnt, keep_k, M, d_out0, d_pacc, d_pml);
+                    d_qa, d_qp, d_kv, d_cnt, keep_k, M, d_out0, d_pacc0, d_pml0);
             } else {
                 ab_mla::mla_gathered_splitk_tc_kernel<<<g, 256>>>(
-                    d_qa, d_qp, d_kv, d_cnt, keep_k, M, d_out1, d_pacc, d_pml);
+                    d_qa, d_qp, d_kv, d_cnt, keep_k, M, d_out1, d_pacc1, d_pml1);
             }
         };
         Stats warm[2], cold[2];
@@ -602,21 +686,29 @@ void run_paged_and_static(uint32_t runs, L2Flusher& fl, Summary& sum) {
         auto* d_qp   = reinterpret_cast<const __nv_bfloat16*>(a.upload(h_qp));
         auto* d_kv   = reinterpret_cast<const __nv_bfloat16*>(a.upload(h_kv));
         auto* d_tree = reinterpret_cast<const __nv_bfloat16*>(a.upload(h_tree));
-        auto* d_out0 = a.alloc<__nv_bfloat16>(size_t(M) * 16u * 512u);
-        auto* d_out1 = a.alloc<__nv_bfloat16>(size_t(M) * 16u * 512u);
-        auto* d_pacc = a.alloc<float>(size_t(M) * splits * 16u * 512u);
-        auto* d_pml  = a.alloc<float>(size_t(M) * splits * 16u * 2u);
+        auto* d_out0  = a.alloc<__nv_bfloat16>(size_t(M) * 16u * 512u);
+        auto* d_out1  = a.alloc<__nv_bfloat16>(size_t(M) * 16u * 512u);
+        auto* d_pacc0 = a.alloc<float>(size_t(M) * splits * 16u * 512u);
+        auto* d_pml0  = a.alloc<float>(size_t(M) * splits * 16u * 2u);
+        auto* d_pacc1 = a.alloc<float>(size_t(M) * splits * 16u * 512u);
+        auto* d_pml1  = a.alloc<float>(size_t(M) * splits * 16u * 2u);
+        CK(cudaMemset(d_pacc0, 0x7F, size_t(M) * splits * 16u * 512u * 4u));
+        CK(cudaMemset(d_pml0,  0x7F, size_t(M) * splits * 16u * 2u * 4u));
+        CK(cudaMemset(d_pacc1, 0xFF, size_t(M) * splits * 16u * 512u * 4u));
+        CK(cudaMemset(d_pml1,  0xFF, size_t(M) * splits * 16u * 2u * 4u));
 
         auto run_v = [&](int v, __nv_bfloat16* dst) {
             dim3 g(splits, M);
+            float* pa = v ? d_pacc1 : d_pacc0;
+            float* pm = v ? d_pml1  : d_pml0;
             if (v == 0) {
                 kimi::kimi_mla_shared_kv_splitk_kernel<false, true><<<g, 256>>>(
-                    d_qa, d_qp, d_kv, nullptr, kv_len, kv_len, dst, d_pacc, d_pml, nullptr, M, d_tree);
+                    d_qa, d_qp, d_kv, nullptr, kv_len, kv_len, dst, pa, pm, nullptr, M, d_tree);
             } else {
                 kimi::kimi_mla_shared_kv_splitk_tc_kernel<<<g, 256>>>(
-                    d_qa, d_qp, d_kv, nullptr, kv_len, kv_len, dst, d_pacc, d_pml, nullptr, M, d_tree);
+                    d_qa, d_qp, d_kv, nullptr, kv_len, kv_len, dst, pa, pm, nullptr, M, d_tree);
             }
-            kimi::kimi_mla_splitk_merge_kernel<<<dim3(16u, M), 256>>>(d_pacc, d_pml, splits, dst, nullptr, M);
+            kimi::kimi_mla_splitk_merge_kernel<<<dim3(16u, M), 256>>>(pa, pm, splits, dst, nullptr, M);
         };
         run_v(0, d_out0); run_v(1, d_out1); CK(cudaDeviceSynchronize());
         std::vector<uint16_t> o0(size_t(M) * 16u * 512u), o1(o0.size());
@@ -627,10 +719,10 @@ void run_paged_and_static(uint32_t runs, L2Flusher& fl, Summary& sum) {
             dim3 g(splits, M);
             if (v == 0) {
                 kimi::kimi_mla_shared_kv_splitk_kernel<false, true><<<g, 256>>>(
-                    d_qa, d_qp, d_kv, nullptr, kv_len, kv_len, d_out0, d_pacc, d_pml, nullptr, M, d_tree);
+                    d_qa, d_qp, d_kv, nullptr, kv_len, kv_len, d_out0, d_pacc0, d_pml0, nullptr, M, d_tree);
             } else {
                 kimi::kimi_mla_shared_kv_splitk_tc_kernel<<<g, 256>>>(
-                    d_qa, d_qp, d_kv, nullptr, kv_len, kv_len, d_out1, d_pacc, d_pml, nullptr, M, d_tree);
+                    d_qa, d_qp, d_kv, nullptr, kv_len, kv_len, d_out1, d_pacc1, d_pml1, nullptr, M, d_tree);
             }
         };
         Stats warm[2], cold[2];
