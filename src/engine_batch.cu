@@ -3056,6 +3056,17 @@ struct C1ShardedPass {
             CtxV6BatchDsaSeqDesc* d_dd = ba.d_batch_dsa_descs + uint64_t(mla_idx) * SCHED_MAX_SEQS;
             CtxV6BatchGatheredSeqDesc* d_gd = ba.d_batch_gath_descs + uint64_t(mla_idx) * SCHED_MAX_SEQS;
 
+#if defined(KIMI_TURBO_DSA_TC) && KIMI_TURBO_DSA_TC
+            if (e.turbo_dsa_tc()) {
+                rc = ctx_v6_dsa_select_topk_strided_batched_tc(
+                    dsa_layer_base, dsa_page_stride, max_local_kv_pages,
+                    d_dd, ba.d_row_seq_map, 1u, M, dsa_blks_arg,
+                    e.dsa_q_out, e.dsa_w_out, nullptr, KIMI_IDX_KEEP,
+                    ba.dsa_scr_scores, ba.dsa_scr_pos, ba.dsa_scr_slots, ba.dsa_scr_cap,
+                    ba.dsa_hist, ba.dsa_meta,
+                    ba.dsa_loc_slots, ba.dsa_loc_pos, ba.dsa_loc_scores, ba.dsa_loc_counts, st);
+            } else
+#endif
             rc = ctx_v6_dsa_select_topk_strided_batched(
                 dsa_layer_base, dsa_page_stride, max_local_kv_pages,
                 d_dd, ba.d_row_seq_map, 1u, M, dsa_blks_arg,
@@ -5535,7 +5546,19 @@ struct BatchStep::Recorder {
 
         if (step.all_pages_replicated || !engine.sharded_kv || !engine.rdma_enabled) {
             if (layer_has_dsa) {
-                KimiFastStatus dsa_st = ctx_v6_dsa_select_topk_strided_batched(
+                KimiFastStatus dsa_st =
+#if defined(KIMI_TURBO_DSA_TC) && KIMI_TURBO_DSA_TC
+                    engine.turbo_dsa_tc()
+                        ? ctx_v6_dsa_select_topk_strided_batched_tc(
+                              dsa_layer_base, dsa_page_stride, step.max_local_kv_pages,
+                              d_dd, ba.d_row_seq_map, S_grid, B_grid, blks_arg,
+                              ba.dsa_q, ba.dsa_w, nullptr, KIMI_IDX_KEEP,
+                              ba.dsa_scr_scores, ba.dsa_scr_pos, ba.dsa_scr_slots, ba.dsa_scr_cap,
+                              ba.dsa_hist, ba.dsa_meta,
+                              ba.dsa_loc_slots, ba.dsa_loc_pos, ba.dsa_loc_scores, ba.dsa_loc_counts, st)
+                        :
+#endif
+                    ctx_v6_dsa_select_topk_strided_batched(
                         dsa_layer_base, dsa_page_stride, step.max_local_kv_pages,
                         d_dd, ba.d_row_seq_map, S_grid, B_grid, blks_arg,
                         ba.dsa_q, ba.dsa_w, nullptr, KIMI_IDX_KEEP,
@@ -5568,7 +5591,19 @@ struct BatchStep::Recorder {
             }
         } else {
             if (layer_has_dsa) {
-                KimiFastStatus dsa_st = ctx_v6_dsa_select_topk_strided_batched(
+                KimiFastStatus dsa_st =
+#if defined(KIMI_TURBO_DSA_TC) && KIMI_TURBO_DSA_TC
+                    engine.turbo_dsa_tc()
+                        ? ctx_v6_dsa_select_topk_strided_batched_tc(
+                              dsa_layer_base, dsa_page_stride, step.max_local_kv_pages,
+                              d_dd, ba.d_row_seq_map, S_grid, B_grid, blks_arg,
+                              ba.dsa_q, ba.dsa_w, nullptr, KIMI_IDX_KEEP,
+                              ba.dsa_scr_scores, ba.dsa_scr_pos, ba.dsa_scr_slots, ba.dsa_scr_cap,
+                              ba.dsa_hist, ba.dsa_meta,
+                              ba.dsa_loc_slots, ba.dsa_loc_pos, ba.dsa_loc_scores, ba.dsa_loc_counts, st)
+                        :
+#endif
+                    ctx_v6_dsa_select_topk_strided_batched(
                         dsa_layer_base, dsa_page_stride, step.max_local_kv_pages,
                         d_dd, ba.d_row_seq_map, S_grid, B_grid, blks_arg,
                         ba.dsa_q, ba.dsa_w, nullptr, KIMI_IDX_KEEP,

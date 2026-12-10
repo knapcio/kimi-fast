@@ -101,6 +101,10 @@ LDFLAGS   := -L$(CUDA_LIB) -lcuda -libverbs -lpthread -lgomp
 #        cores (mma_m16n8k16_bf16) over double-buffered 16-key SMEM tiles across all 7 MLA kernels in
 #        ctx_v6/tree_mla_paged.cu and src/kernels_kda_mla.cu; default 0 = not compiled; StartupDigest config_flags
 #        bit 11, sched_ready bit 1 in the NVMe fingerprint; include/kimi_mla_tc.cuh, ctx_v6/test_ctx_v6_mla_tc_ab)
+#   make EXTRA_CXXFLAGS=-DKIMI_TURBO_DSA_TC=1       (--turbo only, lossy: strided DSA scoring on BF16 tensor cores
+#        (mma_m16n8k16_bf16), 64 keys/step double-buffered per 256-key page; default 0 = not compiled; StartupDigest
+#        config_flags bit 12, sched_ready bit 16 in the NVMe fingerprint; ctx_v6/dsa_indexer.cu,
+#        ctx_v6/test_ctx_v6_dsa_tc_ab)
 # Stack s151 (single quotes: make, not the shell, expands the variables):
 #   make 'EXTRA_CXXFLAGS=$(STACK151_LOSSLESS_FLAGS)' build/libkimi_fast.so
 #   make 'EXTRA_CXXFLAGS=$(STACK151_SIEVED_FLAGS)' build/libkimi_fast.so

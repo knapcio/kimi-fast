@@ -1037,6 +1037,14 @@ struct KimiEngine {
         return false;
 #endif
     }
+    // --turbo Tensor-Core DSA scoring (KIMI_TURBO_DSA_TC): active only when compiled in and running with --turbo.
+    bool turbo_dsa_tc() const {
+#if defined(KIMI_TURBO_DSA_TC) && KIMI_TURBO_DSA_TC
+        return turbo && (ctx_v6_dsa_tc_compiled() != 0u);
+#else
+        return false;
+#endif
+    }
     bool has_dspark_ctx() const { return dspark_ctx != nullptr; }
     // The DSpark fc projection runs TP6 row-sharded (each rank its fc rows + fc_allgather).
     bool dspark_fc_tp6_sharded() const {
