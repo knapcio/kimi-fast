@@ -315,7 +315,35 @@ static void test_superchunks() {
 }
 #endif
 
+#if KIMI_DSA_PERSIST_BOUNDS
+static void test_selected_waves() {
+    CHECK(sched_v7_gather_selected(4096u, 1048576u, 4096u, false));
+    CHECK(sched_v7_gather_selected(4097u, 8192u, 4097u, false));
+    CHECK(!sched_v7_gather_selected(4097u, 1048576u, 4096u, false));
+    CHECK(!sched_v7_gather_selected(0u, 65536u, 32768u));
+    CHECK(sched_v7_gather_selected(32768u, 65537u, 32768u));
+    CHECK(!sched_v7_gather_selected(32769u, 65537u, 65536u));
+    CHECK(!sched_v7_gather_selected(32768u, 65537u, 32767u));
+    constexpr uint32_t peer = 1152u * 256u;
+    CHECK(sched_v7_selected_wave_bound(0u, 6u, 2u, peer) == 0u);
+    CHECK(sched_v7_selected_wave_bound(256u, 6u, 2u, peer) == 256u);
+    CHECK(sched_v7_selected_wave_bound(257u, 6u, 2u, peer) == 0u);
+    CHECK(sched_v7_selected_wave_bound(1537u, 6u, 2u, peer) == 512u);
+    CHECK(sched_v7_selected_wave_bound(1537u, 6u, 1u, peer) == 0u);
+    CHECK(sched_v7_selected_wave_bound(65536u, 2u, 256u, 0xffffffffu) == 0u);
+    for (uint32_t a = 1u; a <= 512u; a += 7u) {
+        for (uint32_t b = 0u; b <= 512u; b += 5u) {
+            uint32_t bound = sched_v7_selected_wave_bound(a + b, 2u, 2u, peer);
+            if (bound) CHECK((bound - 1u) / 256u == ((a > b ? a : b) - 1u) / 256u);
+        }
+    }
+}
+#endif
+
 int main() {
+#if KIMI_DSA_PERSIST_BOUNDS
+    test_selected_waves();
+#endif
     test_aligned_starts_unchanged();
     test_unaligned_restarts_register_every_block();
     test_review_example();

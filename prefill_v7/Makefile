@@ -81,6 +81,8 @@ build/test_down_local_agg_ab: test_down_local_agg_ab.cu test_moe_ab.cuh moe_pref
 	$(NVCC) -O3 -std=c++17 -gencode arch=$(ARCH),code=$(CODE) -I. -I../include -I../kernels_v5 --expt-relaxed-constexpr \
 		-Xcompiler "-Wall -Wextra" test_down_local_agg_ab.cu build/moe_ab_rowt.o build/moe_ab_lagg.o $(LDFLAGS) -o $@
 
+build/dsa_tc_prefill_v7.o: ../sched_v7/sched_page.h
+
 build/libkimi_prefill_v7.a: $(V7_OBJS) | build
 	$(AR) rcs $@ $(V7_OBJS)
 
@@ -117,6 +119,16 @@ MESH_TEST_OBJS += build/ref_extra_dspark.o
 MESH_TEST_DEPS += ../src/moe_rs_overlap.cuh
 NEED_MESH := 1
 endif
+# KIMI_DSA_PERSIST_BOUNDS: test 20 runs the production bridge's stage-2 DSA gather on a single-GPU mesh.
+ifeq ($(call kimi_switch_on,KIMI_DSA_PERSIST_BOUNDS),1)
+MESH_TEST_DEPS += dsa_pack_shard.cuh ../src/kimi_prefill_v7_bridge.h
+NEED_BRIDGE := 1
+NEED_MESH := 1
+endif
+# One copy of the production bridge (test_down_owner.o includes it, with the replica TU, when that switch is on).
+ifeq ($(NEED_BRIDGE)$(call kimi_switch_on,KIMI_PREFILL_DOWN_OWNER_ROWS),1)
+MESH_TEST_OBJS += build/test_bridge.o
+endif
 ifeq ($(NEED_MESH),1)
 MESH_TEST_OBJS += build/ref_attnres_router.o
 MESH_TEST_LIBS += ../comm_v5/build/libkimi_comm_v5.a -libverbs
@@ -126,8 +138,13 @@ MESH_TEST_DEPS += ../comm_v5/build/libkimi_comm_v5.a
 ../comm_v5/build/libkimi_comm_v5.a: FORCE
 	$(MAKE) -C ../comm_v5 CUDA_HOME="$(CUDA_HOME)" NVCC="$(NVCC)" EXTRA_CXXFLAGS="$(EXTRA_CXXFLAGS)" build/libkimi_comm_v5.a
 
+# These two compile engine translation units (../src), which the engine build compiles without -Wextra.
+ENGINE_TU_FLAGS := -Xcompiler=-ffunction-sections,-fdata-sections,-Wno-unused-parameter
 build/test_down_owner.o: test_down_owner.cu $(FLAGS_STAMP) | build
-	$(NVCC) $(NVCCFLAGS) -Xcompiler=-ffunction-sections,-fdata-sections -MMD -MF $(@:.o=.d) -MT $@ -c $< -o $@
+	$(NVCC) $(NVCCFLAGS) $(ENGINE_TU_FLAGS) -MMD -MF $(@:.o=.d) -MT $@ -c $< -o $@
+
+build/test_bridge.o: ../src/kimi_prefill_v7_bridge.cu $(FLAGS_STAMP) | build
+	$(NVCC) $(NVCCFLAGS) $(ENGINE_TU_FLAGS) -MMD -MF $(@:.o=.d) -MT $@ -c $< -o $@
 
 build/ref_attnres_router.o build/ref_extra_dspark.o: build/ref_%.o: ../src/kernels_%.cu $(REF_HDRS) $(FLAGS_STAMP) | build
 	$(NVCC) $(NVCCFLAGS) -MMD -MF $(@:.o=.d) -MT $@ -c $< -o $@

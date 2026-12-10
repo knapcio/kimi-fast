@@ -316,6 +316,10 @@ typedef KimiFastStatus (*ShardedBulkCommitFn)(
     cudaStream_t stream);
 
 struct ShardedBulkKvArgs {
+#if KIMI_DSA_PERSIST_BOUNDS
+    kimi_v7::DsaBoundPool* bounds{};
+    uint32_t local_pages{}, last_lp{};
+#endif
     ShardedBulkLayerViewFn layer_view_fn     = nullptr;
     ShardedBulkCommitFn    commit_fn         = nullptr;
     void*                  user              = nullptr;
@@ -436,6 +440,13 @@ struct PrefillV7RunArgs {
     uint32_t*                    moe_sign_trace               = nullptr;
     uint32_t*                    out_row_coupled              = nullptr;
 };
+
+#if KIMI_DSA_PERSIST_BOUNDS
+// Runs the absorbed second stage on an already merged tile for single-GPU mesh parity tests.
+KimiFastStatus test_absorbed_stage2(PrefillV7Workspace& ws, const PrefillV7RunArgs& args,
+                                    const __nv_bfloat16* pages, uint64_t stride, uint32_t rows,
+                                    uint32_t prefix, bool full_reference);
+#endif
 
 // Executes one full prefill chunk of M tokens (1 <= M <= ws.cfg.max_chunk_m) across all args.num_layers!
 KimiFastStatus exec_prefill_chunk_v7(
