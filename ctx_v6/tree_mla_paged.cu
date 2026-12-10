@@ -4,6 +4,7 @@
 // Target: NVIDIA GB10 (sm_121a), 0 register spills / 0 stack frame.
 #include "kimi_ctx_v6.h"
 #include "ctx_v6_bounds.cuh"
+#include "../include/kimi_mla_smem.cuh"
 
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
@@ -11,21 +12,7 @@
 #include <math.h>
 #include <cstring>
 
-// 1 = the gathered MLA kernel stages the key latent with a padded shared-memory row pitch (see
-// MLA_LAT_PITCH_PADDED). Same values, same FMA order, bit-identical outputs; default 0.
-#ifndef KIMI_MLA_SMEM_PITCH17
-#define KIMI_MLA_SMEM_PITCH17 0
-#endif
-
 namespace {
-
-// Row pitch (in floats) of the padded shared latent: lane l owns floats [16l, 16l + 16) of the 512-float
-// latent and reads them as four 16-byte loads at word l * pitch + 4j. A 16-byte load is served in four
-// phases of 8 lanes. With pitch 16 the 8 lanes of a phase start at banks 0 and 16 only, so 4 lanes share each
-// bank group: 4 wavefronts per phase, 16 per load instead of 4. Pitch 20 keeps the 16-byte alignment and the
-// 8 lanes start at banks 0, 20, 8, 28, 16, 4, 24, 12, which covers all 32 banks once. An odd pitch would also
-// spread the banks but breaks the alignment and turns each 16-byte load into four 4-byte loads.
-constexpr uint32_t MLA_LAT_PITCH_PADDED = 20u;
 
 __device__ __forceinline__ float warp_sum_f32(float v) {
 #pragma unroll
@@ -137,6 +124,7 @@ void mla_ingest_committed_kernel(
 //      - Sparse DSA Top-K mode (topk_slots != nullptr): committed paged + STAGED_BIT nodes
 //      - Dense Tree-Causal mode (topk_slots == nullptr): committed [0..kv_len) + ancestor_mask[row]
 // ============================================================================
+template <bool PadLatent>
 __global__ __launch_bounds__(256, 2)
 void mla_tree_paged_splitk_kernel(
     const __nv_bfloat16* __restrict__ q_abs,        // [M, 16, 512]
@@ -168,7 +156,8 @@ void mla_tree_paged_splitk_kernel(
 
     constexpr float SCALE = 0.07216878364870323f;  // 1 / sqrt(128 + 64)
 
-    __shared__ float sm_k_lat[KIMI_KV_LATENT];
+    using Lat = MlaLatSmem<PadLatent>;
+    __shared__ float sm_k_lat[Lat::FLOATS];
     __shared__ float sm_k_pe[KIMI_ROPE_DIM];
     __shared__ uint32_t sm_anc[CTX_V6_MAX_TREE_M];
     __shared__ uint32_t sm_n_anc;
@@ -257,8 +246,8 @@ void mla_tree_paged_splitk_kernel(
 
         // Coalesced load of 576 BF16 into SMEM (256 threads x bf16x2 = 512 + 32 threads x bf16x2 = 64)
         __nv_bfloat162 lv = *reinterpret_cast<const __nv_bfloat162*>(kv + tid * 2u);
-        sm_k_lat[tid * 2u]      = __bfloat162float(lv.x);
-        sm_k_lat[tid * 2u + 1u] = __bfloat162float(lv.y);
+        sm_k_lat[Lat::store_idx(tid)]      = __bfloat162float(lv.x);
+        sm_k_lat[Lat::store_idx(tid) + 1u] = __bfloat162float(lv.y);
         if (tid < 32u) {
             __nv_bfloat162 rv = *reinterpret_cast<const __nv_bfloat162*>(kv + KIMI_KV_LATENT + tid * 2u);
             sm_k_pe[tid * 2u]      = __bfloat162float(rv.x);
@@ -270,7 +259,7 @@ void mla_tree_paged_splitk_kernel(
         float d1 = fmaf(q1_pe[0], sm_k_pe[lane * 2u], q1_pe[1] * sm_k_pe[lane * 2u + 1u]);
 #pragma unroll
         for (int i = 0; i < 16; i++) {
-            float kv_i = sm_k_lat[lane * 16u + i];
+            float kv_i = sm_k_lat[lane * Lat::PITCH + i];
             d0 = fmaf(q0_lat[i], kv_i, d0);
             d1 = fmaf(q1_lat[i], kv_i, d1);
         }
@@ -286,7 +275,7 @@ void mla_tree_paged_splitk_kernel(
 
 #pragma unroll
         for (int i = 0; i < 16; i++) {
-            float kv_i = sm_k_lat[lane * 16u + i];
+            float kv_i = sm_k_lat[lane * Lat::PITCH + i];
             acc0[i] = fmaf(p0, kv_i, acc0[i] * a0);
             acc1[i] = fmaf(p1, kv_i, acc1[i] * a1);
         }
@@ -324,6 +313,7 @@ void mla_tree_paged_splitk_kernel(
 // ============================================================================
 // 4. Contiguous Gathered-KV Split-K MLA Attention (for 6-Way Sharded 1M Mode!)
 // ============================================================================
+template <bool PadLatent>
 __global__ __launch_bounds__(256, 2)
 void mla_gathered_splitk_kernel(
     const __nv_bfloat16* __restrict__ q_abs,        // [M, 16, 512]
@@ -346,7 +336,8 @@ void mla_gathered_splitk_kernel(
     uint32_t lane = tid & 31u;
     constexpr float SCALE = 0.07216878364870323f;
 
-    __shared__ float sm_k_lat[KIMI_KV_LATENT];
+    using Lat = MlaLatSmem<PadLatent>;
+    __shared__ float sm_k_lat[Lat::FLOATS];
     __shared__ float sm_k_pe[KIMI_ROPE_DIM];
 
     uint32_t h0 = warp * 2u;
@@ -387,8 +378,8 @@ void mla_gathered_splitk_kernel(
     for (uint32_t ki = k0; ki < k1; ki++) {
         const __nv_bfloat16* kv = row_kv + uint64_t(ki) * CTX_V6_MLA_DIM;
         __nv_bfloat162 lv = *reinterpret_cast<const __nv_bfloat162*>(kv + tid * 2u);
-        sm_k_lat[tid * 2u]      = __bfloat162float(lv.x);
-        sm_k_lat[tid * 2u + 1u] = __bfloat162float(lv.y);
+        sm_k_lat[Lat::store_idx(tid)]      = __bfloat162float(lv.x);
+        sm_k_lat[Lat::store_idx(tid) + 1u] = __bfloat162float(lv.y);
         if (tid < 32u) {
             __nv_bfloat162 rv = *reinterpret_cast<const __nv_bfloat162*>(kv + KIMI_KV_LATENT + tid * 2u);
             sm_k_pe[tid * 2u]      = __bfloat162float(rv.x);
@@ -400,7 +391,7 @@ void mla_gathered_splitk_kernel(
         float d1 = fmaf(q1_pe[0], sm_k_pe[lane * 2u], q1_pe[1] * sm_k_pe[lane * 2u + 1u]);
 #pragma unroll
         for (int i = 0; i < 16; i++) {
-            float kv_i = sm_k_lat[lane * 16u + i];
+            float kv_i = sm_k_lat[lane * Lat::PITCH + i];
             d0 = fmaf(q0_lat[i], kv_i, d0);
             d1 = fmaf(q1_lat[i], kv_i, d1);
         }
@@ -416,7 +407,7 @@ void mla_gathered_splitk_kernel(
 
 #pragma unroll
         for (int i = 0; i < 16; i++) {
-            float kv_i = sm_k_lat[lane * 16u + i];
+            float kv_i = sm_k_lat[lane * Lat::PITCH + i];
             acc0[i] = fmaf(p0, kv_i, acc0[i] * a0);
             acc1[i] = fmaf(p1, kv_i, acc1[i] * a1);
         }
@@ -766,6 +757,7 @@ void mla_gather_selected_kv_kernel(
 //    Supports BOTH CtxV6LayerPool AND zero-copy strided sched_v7 slabs + arbitrary
 //    rank-local page tables! Strict bounds on count<=keep_k, committed_kv_len, staged_mla_count.
 // ============================================================================
+template <bool PadLatent>
 __global__ __launch_bounds__(256, 2)
 void mla_tree_paged_local_partial_splitk_kernel(
     const __nv_bfloat16* __restrict__ q_abs,        // [M, 16, 512]
@@ -798,7 +790,8 @@ void mla_tree_paged_local_partial_splitk_kernel(
     uint32_t lane = tid & 31u;   // 0..31 -> 16 dims of 512 + 2 dims of 64
     constexpr float SCALE = 0.07216878364870323f;
 
-    __shared__ float sm_k_lat[KIMI_KV_LATENT];
+    using Lat = MlaLatSmem<PadLatent>;
+    __shared__ float sm_k_lat[Lat::FLOATS];
     __shared__ float sm_k_pe[KIMI_ROPE_DIM];
     __shared__ uint32_t sm_anc[CTX_V6_MAX_TREE_M];
     __shared__ uint32_t sm_n_anc;
@@ -897,8 +890,8 @@ void mla_tree_paged_local_partial_splitk_kernel(
         }
 
         __nv_bfloat162 lv = *reinterpret_cast<const __nv_bfloat162*>(kv + tid * 2u);
-        sm_k_lat[tid * 2u]      = __bfloat162float(lv.x);
-        sm_k_lat[tid * 2u + 1u] = __bfloat162float(lv.y);
+        sm_k_lat[Lat::store_idx(tid)]      = __bfloat162float(lv.x);
+        sm_k_lat[Lat::store_idx(tid) + 1u] = __bfloat162float(lv.y);
         if (tid < 32u) {
             __nv_bfloat162 rv = *reinterpret_cast<const __nv_bfloat162*>(kv + KIMI_KV_LATENT + tid * 2u);
             sm_k_pe[tid * 2u]      = __bfloat162float(rv.x);
@@ -910,7 +903,7 @@ void mla_tree_paged_local_partial_splitk_kernel(
         float d1 = fmaf(q1_pe[0], sm_k_pe[lane * 2u], q1_pe[1] * sm_k_pe[lane * 2u + 1u]);
 #pragma unroll
         for (int i = 0; i < 16; i++) {
-            float kv_i = sm_k_lat[lane * 16u + i];
+            float kv_i = sm_k_lat[lane * Lat::PITCH + i];
             d0 = fmaf(q0_lat[i], kv_i, d0);
             d1 = fmaf(q1_lat[i], kv_i, d1);
         }
@@ -926,7 +919,7 @@ void mla_tree_paged_local_partial_splitk_kernel(
 
 #pragma unroll
         for (int i = 0; i < 16; i++) {
-            float kv_i = sm_k_lat[lane * 16u + i];
+            float kv_i = sm_k_lat[lane * Lat::PITCH + i];
             acc0[i] = fmaf(p0, kv_i, acc0[i] * a0);
             acc1[i] = fmaf(p1, kv_i, acc1[i] * a1);
         }
@@ -1075,6 +1068,7 @@ void mla_sharded_merge_f32_kernel(
 // 10. Multi-Sequence Batched Paged & Gathered/Unique-Indexed MLA Attention
 //     Eliminates per-sequence host descriptor uploads & 24*C kernel launches!
 // ============================================================================
+template <bool PadLatent>
 __global__ __launch_bounds__(256, 2)
 void mla_tree_paged_batched_splitk_kernel(
     const __nv_bfloat16* __restrict__ q_abs,        // [total_rows, 16, 512]
@@ -1102,7 +1096,8 @@ void mla_tree_paged_batched_splitk_kernel(
     constexpr float SCALE = 0.07216878364870323f;
 
     __shared__ CtxV6BatchSeqMlaDesc sm_desc;
-    __shared__ float sm_k_lat[KIMI_KV_LATENT];
+    using Lat = MlaLatSmem<PadLatent>;
+    __shared__ float sm_k_lat[Lat::FLOATS];
     __shared__ float sm_k_pe[KIMI_ROPE_DIM];
     __shared__ uint32_t sm_anc[CTX_V6_MAX_TREE_M];
     __shared__ uint32_t sm_n_anc;
@@ -1239,8 +1234,8 @@ void mla_tree_paged_batched_splitk_kernel(
         }
 
         __nv_bfloat162 lv = *reinterpret_cast<const __nv_bfloat162*>(kv + tid * 2u);
-        sm_k_lat[tid * 2u]      = __bfloat162float(lv.x);
-        sm_k_lat[tid * 2u + 1u] = __bfloat162float(lv.y);
+        sm_k_lat[Lat::store_idx(tid)]      = __bfloat162float(lv.x);
+        sm_k_lat[Lat::store_idx(tid) + 1u] = __bfloat162float(lv.y);
         if (tid < 32u) {
             __nv_bfloat162 rv = *reinterpret_cast<const __nv_bfloat162*>(kv + KIMI_KV_LATENT + tid * 2u);
             sm_k_pe[tid * 2u]      = __bfloat162float(rv.x);
@@ -1252,7 +1247,7 @@ void mla_tree_paged_batched_splitk_kernel(
         float d1 = fmaf(q1_pe[0], sm_k_pe[lane * 2u], q1_pe[1] * sm_k_pe[lane * 2u + 1u]);
 #pragma unroll
         for (int i = 0; i < 16; i++) {
-            float kv_i = sm_k_lat[lane * 16u + i];
+            float kv_i = sm_k_lat[lane * Lat::PITCH + i];
             d0 = fmaf(q0_lat[i], kv_i, d0);
             d1 = fmaf(q1_lat[i], kv_i, d1);
         }
@@ -1268,7 +1263,7 @@ void mla_tree_paged_batched_splitk_kernel(
 
 #pragma unroll
         for (int i = 0; i < 16; i++) {
-            float kv_i = sm_k_lat[lane * 16u + i];
+            float kv_i = sm_k_lat[lane * Lat::PITCH + i];
             acc0[i] = fmaf(p0, kv_i, acc0[i] * a0);
             acc1[i] = fmaf(p1, kv_i, acc1[i] * a1);
         }
@@ -1325,11 +1320,10 @@ void mla_gathered_batched_splitk_kernel(
     uint32_t warp = tid >> 5u;
     uint32_t lane = tid & 31u;
     constexpr float SCALE = 0.07216878364870323f;
-    constexpr uint32_t LAT_PITCH = PadLatent ? MLA_LAT_PITCH_PADDED : 16u;
-    static_assert(KIMI_KV_LATENT == 32u * 16u, "one 16-float latent slice per lane");
 
     __shared__ CtxV6BatchGatheredSeqDesc sm_desc;
-    __shared__ float sm_k_lat[PadLatent ? 32u * MLA_LAT_PITCH_PADDED : KIMI_KV_LATENT];
+    using Lat = MlaLatSmem<PadLatent>;
+    __shared__ float sm_k_lat[Lat::FLOATS];
     __shared__ float sm_k_pe[KIMI_ROPE_DIM];
     __shared__ uint32_t sm_anc[CTX_V6_MAX_TREE_M];
     __shared__ uint32_t sm_n_anc;
@@ -1440,10 +1434,8 @@ void mla_gathered_batched_splitk_kernel(
         }
 
         __nv_bfloat162 lv = *reinterpret_cast<const __nv_bfloat162*>(kv + tid * 2u);
-        // Latent floats 2tid and 2tid + 1 belong to lane slice tid / 8.
-        const uint32_t lat_st = PadLatent ? ((tid >> 3u) * LAT_PITCH + ((tid * 2u) & 15u)) : tid * 2u;
-        sm_k_lat[lat_st]      = __bfloat162float(lv.x);
-        sm_k_lat[lat_st + 1u] = __bfloat162float(lv.y);
+        sm_k_lat[Lat::store_idx(tid)]      = __bfloat162float(lv.x);
+        sm_k_lat[Lat::store_idx(tid) + 1u] = __bfloat162float(lv.y);
         if (tid < 32u) {
             __nv_bfloat162 rv = *reinterpret_cast<const __nv_bfloat162*>(kv + KIMI_KV_LATENT + tid * 2u);
             sm_k_pe[tid * 2u]      = __bfloat162float(rv.x);
@@ -1455,7 +1447,7 @@ void mla_gathered_batched_splitk_kernel(
         float d1 = fmaf(q1_pe[0], sm_k_pe[lane * 2u], q1_pe[1] * sm_k_pe[lane * 2u + 1u]);
 #pragma unroll
         for (int i = 0; i < 16; i++) {
-            float kv_i = sm_k_lat[lane * LAT_PITCH + i];
+            float kv_i = sm_k_lat[lane * Lat::PITCH + i];
             d0 = fmaf(q0_lat[i], kv_i, d0);
             d1 = fmaf(q1_lat[i], kv_i, d1);
         }
@@ -1471,7 +1463,7 @@ void mla_gathered_batched_splitk_kernel(
 
 #pragma unroll
         for (int i = 0; i < 16; i++) {
-            float kv_i = sm_k_lat[lane * LAT_PITCH + i];
+            float kv_i = sm_k_lat[lane * Lat::PITCH + i];
             acc0[i] = fmaf(p0, kv_i, acc0[i] * a0);
             acc1[i] = fmaf(p1, kv_i, acc1[i] * a1);
         }
@@ -1607,7 +1599,7 @@ KimiFastStatus ctx_v6_tree_mla_attend(
     uint32_t splits = (scratch && scratch->max_m >= M) ? choose_dynamic_splits(eff_keys, M) : 1u;
 
     dim3 g(splits, M);
-    mla_tree_paged_splitk_kernel<<<g, 256, 0, stream>>>(
+    mla_tree_paged_splitk_kernel<KIMI_MLA_LAT_PAD><<<g, 256, 0, stream>>>(
         d_q_abs, d_q_pe,
         pool->d_mla_pages, stride, pool->d_page_table, pool->max_logical_pages,
         pool->d_stage_mla, pool->staged_mla_count, pool->committed_kv_len,
@@ -1647,7 +1639,7 @@ KimiFastStatus ctx_v6_mla_attend_gathered(
     uint32_t splits = (scratch && scratch->max_m >= M) ? choose_dynamic_splits(keep_k, M) : 1u;
 
     dim3 g(splits, M);
-    mla_gathered_splitk_kernel<<<g, 256, 0, stream>>>(
+    mla_gathered_splitk_kernel<KIMI_MLA_LAT_PAD><<<g, 256, 0, stream>>>(
         d_q_abs, d_q_pe, d_gathered_kv, d_counts, keep_k, M,
         d_out_latent,
         scratch ? scratch->d_partial_acc : nullptr,
@@ -1921,7 +1913,7 @@ KimiFastStatus ctx_v6_tree_mla_attend_partial_strided(
     uint32_t splits = (scratch && scratch->max_m >= M) ? choose_dynamic_splits(eff_keys, M) : 1u;
 
     dim3 g(splits, M);
-    mla_tree_paged_local_partial_splitk_kernel<<<g, 256, 0, stream>>>(
+    mla_tree_paged_local_partial_splitk_kernel<KIMI_MLA_LAT_PAD><<<g, 256, 0, stream>>>(
         d_q_abs, d_q_pe,
         d_mla_layer_base, stride, d_local_page_table, d_owned_logical_pages,
         num_owned_pages, max_logical_pages,
@@ -2033,7 +2025,7 @@ KimiFastStatus ctx_v6_tree_mla_attend_partial_batched(
         for (uint32_t r0 = 0u; r0 < total_rows; r0 += chunk_m) {
             uint32_t rc = (total_rows - r0 < chunk_m) ? (total_rows - r0) : chunk_m;
             dim3 g(splits, rc);
-            mla_tree_paged_batched_splitk_kernel<<<g, 256, 0, stream>>>(
+            mla_tree_paged_batched_splitk_kernel<KIMI_MLA_LAT_PAD><<<g, 256, 0, stream>>>(
                 d_q_abs, d_q_pe, d_mla_layer_base, stride,
                 d_seq_descs, d_row_seq_map, num_seqs, total_rows, r0,
                 d_out_latent, scratch->d_partial_acc, scratch->d_partial_ml);
@@ -2050,7 +2042,7 @@ KimiFastStatus ctx_v6_tree_mla_attend_partial_batched(
     float* p_acc = (splits == 1u) ? d_out_acc : scratch->d_partial_acc;
     float* p_ml  = (splits == 1u) ? d_out_ml  : scratch->d_partial_ml;
     dim3 g(splits, total_rows);
-    mla_tree_paged_batched_splitk_kernel<<<g, 256, 0, stream>>>(
+    mla_tree_paged_batched_splitk_kernel<KIMI_MLA_LAT_PAD><<<g, 256, 0, stream>>>(
         d_q_abs, d_q_pe, d_mla_layer_base, stride,
         d_seq_descs, d_row_seq_map, num_seqs, total_rows, 0u,
         d_out_latent, p_acc, p_ml);
@@ -2095,7 +2087,7 @@ KimiFastStatus ctx_v6_mla_attend_gathered_batched(
                           : 1u;
 
     dim3 g(splits, total_rows);
-    mla_gathered_batched_splitk_kernel<(KIMI_MLA_SMEM_PITCH17 != 0)><<<g, 256, 0, stream>>>(
+    mla_gathered_batched_splitk_kernel<KIMI_MLA_LAT_PAD><<<g, 256, 0, stream>>>(
         d_q_abs, d_q_pe, d_seq_descs, d_row_seq_map, num_seqs, total_rows,
         d_out_latent,
         scratch ? scratch->d_partial_acc : nullptr,

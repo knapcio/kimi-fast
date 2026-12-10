@@ -41,9 +41,10 @@ LDFLAGS   := -L$(CUDA_LIB) -lcuda -libverbs -lpthread -lgomp
 #        pass is redone with the chunk plan; outputs must equal the chunk-plan build; default 0 = compiled out)
 #   make EXTRA_CXXFLAGS=-DKIMI_WIDE_COPY_GATE=0     (wide 17..64-row copy verify: 0 = bet on every proposal; default 1 =
 #        only once the tail follows the source for 16 tokens; spec_boost_v7/copy_index.hpp; decision policy 6 vs 7)
-#   make EXTRA_CXXFLAGS=-DKIMI_MLA_SMEM_PITCH17=1   (gathered MLA attention stages the key latent at a padded 20-float
-#        shared row pitch, free of bank conflicts for its 16-byte reads; default 0 = 16-float pitch; bit-identical
-#        outputs, no config_flags bit; ctx_v6/tree_mla_paged.cu)
+#   make EXTRA_CXXFLAGS=-DKIMI_MLA_SMEM_PITCH17=1   (absorbed MLA attention kernels stage the key latent at a padded
+#        20-float shared row pitch, free of bank conflicts for their 16-byte reads: the five ctx_v6/tree_mla_paged.cu
+#        kernels plus the static decode and causal prefill kernels of src/kernels_kda_mla.cu; default 0 = 16-float
+#        pitch; bit-identical outputs, no config_flags bit; include/kimi_mla_smem.cuh)
 #   make EXTRA_CXXFLAGS=-DKIMI_DSA_KEY_REGS=1       (strided DSA scorer keeps each thread's key fragment in registers,
 #        no shared key tile and no per-tile barriers; default 0; bit-identical scores, no config_flags bit;
 #        ctx_v6/dsa_indexer.cu). A/B of both: make -C ctx_v6 test_ctx_v6_smem_ab && ./ctx_v6/test_ctx_v6_smem_ab
@@ -146,7 +147,7 @@ $(V5K_LIB): kernels_v5/kda_mla_v5.cu kernels_v5/kda_mla_v5.cuh kernels_v5/moe_pr
 	$(MAKE) -C kernels_v5 CUDA_HOME="$(CUDA_HOME)" NVCC="$(NVCC)" build/libkimi_v5_kernels.a
 
 # Always recurses: ctx_v6 keeps its own flag stamp, so the kernel layout switches in EXTRA_CXXFLAGS reach its objects.
-$(CTX_LIB): FORCE ctx_v6/kimi_ctx_v6.h ctx_v6/ctx_v6_bounds.cuh ctx_v6/dsa_indexer.cu ctx_v6/tree_mla_paged.cu
+$(CTX_LIB): FORCE ctx_v6/kimi_ctx_v6.h ctx_v6/ctx_v6_bounds.cuh ctx_v6/dsa_indexer.cu ctx_v6/tree_mla_paged.cu include/kimi_mla_smem.cuh
 	$(MAKE) -C ctx_v6 CUDA_HOME="$(CUDA_HOME)" NVCC="$(NVCC)" CUDA_LIB="$(CUDA_LIB)" EXTRA_CXXFLAGS="$(EXTRA_CXXFLAGS)" libkimi_ctx_v6.a
 
 $(COMM_LIB): sched_v7/sched_page.h comm_v5/kimi_comm_v5.h comm_v5/comm_ptx_v5.cuh comm_v5/comm_prefill_v5.cuh comm_v5/comm_proxy_v5.cpp comm_v5/comm_decode_v5.cu comm_v5/comm_prefill_v5.cu include/kimi_ptx.cuh include/kimi_postwht_pack.cuh
@@ -166,7 +167,7 @@ $(PREFILL_V7_LIB): $(wildcard prefill_v7/*.cu prefill_v7/*.h prefill_v7/*.cuh) i
 	$(MAKE) -C prefill_v7 CUDA_HOME="$(CUDA_HOME)" NVCC="$(NVCC)" build/libkimi_prefill_v7.a
 endif
 
-src/kernels_kda_mla.o: include/kimi_kda_tree.cuh include/kimi_kda_tree_dfs.cuh
+src/kernels_kda_mla.o: include/kimi_kda_tree.cuh include/kimi_kda_tree_dfs.cuh include/kimi_mla_smem.cuh
 src/kimi_loader.o: kernels_v5/kda_mla_v5.cuh
 
 Z2B_HDRS := include/kimi_z2b_mxfp8.h include/kimi_z2b_mxfp8_cuda.h include/kimi_z2b_hooks.cuh include/kimi_l1_gemm_fused.cuh src/gb10_carveout.h src/z2b_boot.h src/dense_slab_plan.h

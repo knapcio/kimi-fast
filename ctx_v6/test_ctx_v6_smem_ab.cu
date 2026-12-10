@@ -1,7 +1,9 @@
-// test_ctx_v6_smem_ab.cu — one-GPU A/B of two compile-time kernel layouts in ctx_v6:
-//   mla  : mla_gathered_batched_splitk_kernel<false> (16-float latent pitch) vs <true> (padded pitch)
-//   dsa  : dsa_strided_batched_score_kernel<true, false> (shared key tile) vs <true, true> (key in registers)
-// Both kernel sources are compiled into this binary, so both variants of each kernel run in one process on the
+// test_ctx_v6_smem_ab.cu — one-GPU A/B of two compile-time kernel layouts:
+//   KIMI_MLA_SMEM_PITCH17: every absorbed MLA attention kernel, <false> (16-float latent pitch) vs <true> (padded
+//          pitch, include/kimi_mla_smem.cuh): the five kernels of ctx_v6/tree_mla_paged.cu and the static decode
+//          and causal prefill kernels of src/kernels_kda_mla.cu
+//   KIMI_DSA_KEY_REGS: dsa_strided_batched_score_kernel<true, false> (shared key tile) vs <true, true> (registers)
+// The kernel sources are compiled into this binary, so both variants of each kernel run in one process on the
 // same inputs. For every serving shape the program checks that the two variants write identical bytes and
 // reports the per-launch time of each (median of interleaved runs, warm and cold L2). Synthetic inputs; no
 // model weights are needed. Exit code 0 only when every shape matches bit for bit.
@@ -9,6 +11,7 @@
 // Usage: ./test_ctx_v6_smem_ab [runs (default 15)]
 #include "kimi_ctx_v6.h"
 #include "ctx_v6_bounds.cuh"
+#include "kimi_mla_smem.cuh"
 
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
@@ -19,7 +22,11 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <functional>
+#include <string>
 #include <vector>
+
+#include "../src/kernels_kda_mla.cu"
 
 // Each source keeps its helpers in an anonymous namespace; the outer namespaces keep the two sets apart.
 namespace ab_mla {
@@ -128,12 +135,12 @@ void report(const char* tag, const char* shape, uint64_t diff, const Stats warm[
     auto line = [&](const char* l2, const Stats s[2]) {
         const float spread = std::max(s[0].p75 - s[0].p25, s[1].p75 - s[1].p25);
         const bool win = (s[0].med - s[1].med) > spread;
-        std::printf("  %-4s %-44s %s off %8.2f us [%7.2f..%7.2f]  on %8.2f us [%7.2f..%7.2f]  delta %+6.2f%%  %s\n",
+        std::printf("  %-8s %-46s %s off %8.2f us [%7.2f..%7.2f]  on %8.2f us [%7.2f..%7.2f]  delta %+6.2f%%  %s\n",
                     tag, shape, l2, s[0].med, s[0].p25, s[0].p75, s[1].med, s[1].p25, s[1].p75,
                     100.0 * (s[1].med - s[0].med) / std::max(s[0].med, 1e-3f), win ? "faster" : "not-faster");
         return win;
     };
-    std::printf("  %-4s %-44s diff_bytes=%llu\n", tag, shape, (unsigned long long)diff);
+    std::printf("  %-8s %-46s diff_bytes=%llu\n", tag, shape, (unsigned long long)diff);
     const bool w = line("warm", warm);
     const bool c = line("cold", cold);
     v.diff_bytes += diff;
@@ -284,8 +291,8 @@ std::vector<uint8_t> mla_run_bytes(const MlaBuffers& b, int variant) {
 }
 
 void run_mla(uint32_t runs, L2Flusher& fl, Verdict& v) {
-    std::printf("\n[mla] gathered MLA attention, 16-float pitch (off) vs %u-float pitch (on)\n",
-                ab_mla::MLA_LAT_PITCH_PADDED);
+    std::printf("\n[mla] ctx_v6 mla_gathered_batched_splitk_kernel, 16-float pitch (off) vs %u-float pitch (on)\n",
+                MlaLatSmem<true>::PITCH);
     const uint32_t U = CTX_V6_GATH_UNIQUE_INDEXED, S = CTX_V6_GATH_SHARED_PLUS_STAGED;
     std::vector<MlaCase> cases = {
         {"C=1 rows=1  keys=2048 (DSA)",           U, {{1u, 2048u}}},
@@ -312,7 +319,7 @@ void run_mla(uint32_t runs, L2Flusher& fl, Verdict& v) {
         auto launch = [&](int var) { mla_launch_attn(b, var); };
         time_ab(launch, runs, false, fl, warm);
         time_ab(launch, runs, true, fl, cold);
-        report("mla", c.name, diff, warm, cold, v);
+        report("ctx-gb", c.name, diff, warm, cold, v);
     }
 }
 
@@ -484,6 +491,466 @@ void run_dsa(uint32_t runs, L2Flusher& fl, Verdict& v) {
     }
 }
 
+// ---------------------------------------------------------------------------------------------------------
+// The other absorbed MLA attention kernels: same latent staging, other key sources
+// ---------------------------------------------------------------------------------------------------------
+struct DevArena {
+    std::vector<void*> ptrs;
+    template <typename T>
+    T* up(const std::vector<T>& h) { T* d = dev_upload(h); ptrs.push_back(d); return d; }
+    template <typename T>
+    T* alloc(size_t n) {
+        T* d = nullptr;
+        CK(cudaMalloc(&d, std::max<size_t>(n, 1u) * sizeof(T)));
+        ptrs.push_back(d);
+        return d;
+    }
+    __nv_bfloat16* bf16(size_t n, Rng& rng, float a) {
+        std::vector<uint16_t> h(n);
+        fill_bf16(h, rng, a);
+        return reinterpret_cast<__nv_bfloat16*>(up(h));
+    }
+    ~DevArena() { for (void* p : ptrs) cudaFree(p); }
+};
+
+struct AbCase {
+    std::string name;
+    std::function<void(int)> timed;               // attention launch(es) of one variant
+    std::function<void(int)> full;                // complete attend of one variant (attention + split merge)
+    std::vector<std::pair<void*, size_t>> outs;   // every buffer the attend writes
+};
+
+void run_ab_case(const char* tag, const AbCase& c, uint32_t runs, L2Flusher& fl, Verdict& v) {
+    std::vector<uint8_t> h[2];
+    for (int var = 0; var < 2; var++) {
+        for (const auto& o : c.outs) CK(cudaMemset(o.first, 0xA5, o.second));
+        c.full(var);
+        CK(cudaDeviceSynchronize());
+        CK(cudaGetLastError());
+        for (const auto& o : c.outs) {
+            const size_t off = h[var].size();
+            h[var].resize(off + o.second);
+            CK(cudaMemcpy(h[var].data() + off, o.first, o.second, cudaMemcpyDeviceToHost));
+        }
+    }
+    const uint64_t diff = count_diff_bytes(h[0].data(), h[1].data(), h[0].size());
+    Stats warm[2], cold[2];
+    time_ab(c.timed, runs, false, fl, warm);
+    time_ab(c.timed, runs, true, fl, cold);
+    report(tag, c.name.c_str(), diff, warm, cold, v);
+}
+
+// Tree node r hangs under node (r - 1) / 2; its mask holds itself and every ancestor.
+std::vector<uint32_t> tree_masks(uint32_t rows) {
+    std::vector<uint32_t> m(rows, 0u);
+    for (uint32_t r = 0u; r < rows; r++) {
+        for (uint32_t n = r;; n = (n - 1u) / 2u) { m[r] |= 1u << n; if (n == 0u) break; }
+    }
+    return m;
+}
+
+struct RowsIn {
+    __nv_bfloat16 *q_abs = nullptr, *q_pe = nullptr, *stage = nullptr;
+    uint32_t* d_mask = nullptr;   // nullptr = causal staged rows
+    std::vector<uint32_t> mask;
+};
+
+RowsIn make_rows(DevArena& a, Rng& rng, uint32_t rows, bool tree) {
+    RowsIn r;
+    r.q_abs = a.bf16(size_t(rows) * 16u * 512u, rng, 0.25f);
+    r.q_pe = a.bf16(size_t(rows) * 16u * 64u, rng, 0.25f);
+    r.stage = a.bf16(size_t(std::max(rows, CTX_V6_MAX_TREE_M)) * CTX_V6_MLA_DIM, rng, 0.25f);
+    if (tree) {
+        r.mask = tree_masks(rows);
+        r.d_mask = a.up(r.mask);
+    }
+    return r;
+}
+
+// Logical top-k slots per row: ascending committed positions spread over the context with jitter, one invalid
+// slot, then the row's staged ancestors (tree mask, or causal 0..r).
+uint32_t* make_topk_slots(DevArena& a, Rng& rng, uint32_t rows, uint32_t keep_k, uint32_t kv_len,
+                          const std::vector<uint32_t>& mask, uint32_t** d_counts) {
+    std::vector<uint32_t> slots(size_t(rows) * keep_k, CTX_V6_INVALID_SLOT), counts(rows, keep_k);
+    for (uint32_t r = 0u; r < rows; r++) {
+        std::vector<uint32_t> anc;
+        for (uint32_t j = 0u; j < rows && j < 32u; j++) {
+            if (mask.empty() ? (j <= r) : (((mask[r] >> j) & 1u) != 0u)) anc.push_back(j);
+        }
+        const uint32_t n_comm = keep_k - uint32_t(anc.size());
+        std::vector<uint32_t> pos(n_comm);
+        for (uint32_t k = 0u; k < n_comm; k++) {
+            const uint64_t base = uint64_t(k) * kv_len / n_comm;
+            pos[k] = uint32_t(std::min<uint64_t>(base + rng.next() % 4u, kv_len - 1u));
+        }
+        std::sort(pos.begin(), pos.end());
+        pos[n_comm / 2u] = CTX_V6_INVALID_SLOT;
+        uint32_t* row = slots.data() + size_t(r) * keep_k;
+        for (uint32_t k = 0u; k < n_comm; k++) row[k] = pos[k];
+        for (size_t j = 0; j < anc.size(); j++) row[n_comm + j] = CTX_V6_STAGED_BIT | anc[j];
+    }
+    *d_counts = a.up(counts);
+    return a.up(slots);
+}
+
+// Committed KV pages of several sequences in one slab of physical pages (2 layers per page slot, layer 1 used),
+// page tables over shuffled physical pages; with world > 1 only the pages of `rank` exist locally.
+constexpr uint64_t MLA_PAGE_ELEMS = uint64_t(CTX_V6_PAGE_TOKENS) * CTX_V6_MLA_DIM;
+constexpr uint64_t MLA_SLAB_STRIDE = 2u * MLA_PAGE_ELEMS;
+
+struct PagedSeq { uint32_t* d_lpt = nullptr; uint32_t n_lp = 0u; uint32_t* d_own = nullptr; uint32_t n_own = 0u; };
+
+struct PagedSlab {
+    const __nv_bfloat16* base = nullptr;
+    uint32_t n_phys = 0u;
+    std::vector<PagedSeq> seqs;
+};
+
+PagedSlab make_slab(DevArena& a, Rng& rng, const std::vector<uint32_t>& kv_lens, uint32_t world, uint32_t rank) {
+    PagedSlab s;
+    std::vector<std::vector<uint32_t>> lpts, owns;
+    for (uint32_t kv : kv_lens) {
+        const uint32_t n_lp = (kv + CTX_V6_PAGE_TOKENS - 1u) / CTX_V6_PAGE_TOKENS;
+        std::vector<uint32_t> own;
+        for (uint32_t lp = rank; lp < n_lp; lp += world) own.push_back(lp);
+        lpts.emplace_back(std::max(n_lp, 1u), CTX_V6_INVALID_SLOT);
+        owns.push_back(own);
+        s.n_phys += uint32_t(own.size());
+    }
+    std::vector<uint32_t> perm(std::max(s.n_phys, 1u));
+    for (uint32_t i = 0u; i < perm.size(); i++) perm[i] = i;
+    for (uint32_t i = uint32_t(perm.size()); i > 1u; i--) std::swap(perm[i - 1u], perm[rng.next() % i]);
+    std::vector<uint16_t> slab(size_t(std::max(s.n_phys, 1u)) * MLA_SLAB_STRIDE, 0u);
+    uint32_t next = 0u;
+    for (size_t si = 0; si < kv_lens.size(); si++) {
+        for (uint32_t lp : owns[si]) {
+            const uint32_t phys = perm[next++];
+            lpts[si][lp] = phys;
+            uint16_t* page = slab.data() + uint64_t(phys) * MLA_SLAB_STRIDE + MLA_PAGE_ELEMS;
+            for (uint64_t i = 0; i < MLA_PAGE_ELEMS; i++) page[i] = f32_to_bf16(rng.uniform_signed(0.25f));
+        }
+        PagedSeq q;
+        q.d_lpt = a.up(lpts[si]);
+        q.n_lp = uint32_t(lpts[si].size());
+        q.d_own = a.up(owns[si]);
+        q.n_own = uint32_t(owns[si].size());
+        s.seqs.push_back(q);
+    }
+    s.base = reinterpret_cast<const __nv_bfloat16*>(a.up(slab)) + MLA_PAGE_ELEMS;
+    return s;
+}
+
+struct SplitOut {
+    __nv_bfloat16* out = nullptr;
+    float *pacc = nullptr, *pml = nullptr;
+    std::vector<std::pair<void*, size_t>> outs;
+};
+
+SplitOut make_split_out(DevArena& a, uint32_t rows, uint32_t splits) {
+    SplitOut o;
+    const size_t n_out = size_t(rows) * 16u * 512u, n_acc = size_t(rows) * splits * 16u * 512u;
+    const size_t n_ml = size_t(rows) * splits * 16u * 2u;
+    o.out = a.alloc<__nv_bfloat16>(n_out);
+    o.pacc = a.alloc<float>(n_acc);
+    o.pml = a.alloc<float>(n_ml);
+    o.outs = {{o.out, n_out * 2u}, {o.pacc, n_acc * 4u}, {o.pml, n_ml * 4u}};
+    return o;
+}
+
+// src/kernels_kda_mla.cu kimi_mla_shared_kv_splitk_kernel: static C=1 decode (kv_len + rows <= 2048), contiguous
+// committed KV plus node-staged rows, 8 splits as launch_mla_dsa_decode uses with the 2048-entry KV capacity.
+AbCase case_src_decode(DevArena& a, Rng& rng, uint32_t rows, uint32_t kv_len, bool staged) {
+    RowsIn r = make_rows(a, rng, rows, false);
+    const __nv_bfloat16* kv = a.bf16(size_t(kv_len) * CTX_V6_MLA_DIM, rng, 0.25f);
+    const __nv_bfloat16* tree = staged ? r.stage : nullptr;
+    const uint32_t splits = 8u;
+    SplitOut o = make_split_out(a, rows, splits);
+    AbCase c;
+    c.name = "rows=" + std::to_string(rows) + " kv=" + std::to_string(kv_len) + (staged ? " staged" : "");
+    c.timed = [=](int v) {
+        if (v == 0) {
+            kimi::kimi_mla_shared_kv_splitk_kernel<false><<<dim3(splits, rows), 256>>>(
+                r.q_abs, r.q_pe, kv, nullptr, kv_len, KIMI_IDX_KEEP, o.out, o.pacc, o.pml, nullptr, rows, tree);
+        } else {
+            kimi::kimi_mla_shared_kv_splitk_kernel<true><<<dim3(splits, rows), 256>>>(
+                r.q_abs, r.q_pe, kv, nullptr, kv_len, KIMI_IDX_KEEP, o.out, o.pacc, o.pml, nullptr, rows, tree);
+        }
+    };
+    auto timed = c.timed;
+    c.full = [=](int v) {
+        timed(v);
+        kimi::kimi_mla_splitk_merge_kernel<<<dim3(KIMI_HEADS_TP6, rows), 256>>>(o.pacc, o.pml, splits, o.out, nullptr, rows);
+    };
+    c.outs = o.outs;
+    return c;
+}
+
+// src/kernels_kda_mla.cu kimi_mla_prefill_causal_kernel: prefill chunk with start_pos + rows <= 2048.
+AbCase case_src_prefill(DevArena& a, Rng& rng, uint32_t start_pos, uint32_t rows) {
+    RowsIn r = make_rows(a, rng, rows, false);
+    const __nv_bfloat16* kv = a.bf16(size_t(start_pos + rows) * CTX_V6_MLA_DIM, rng, 0.25f);
+    __nv_bfloat16* out = a.alloc<__nv_bfloat16>(size_t(rows) * 16u * 512u);
+    AbCase c;
+    c.name = "start=" + std::to_string(start_pos) + " rows=" + std::to_string(rows);
+    c.timed = [=](int v) {
+        if (v == 0) kimi::kimi_mla_prefill_causal_kernel<false><<<rows, 256>>>(r.q_abs, r.q_pe, kv, start_pos, rows, out);
+        else        kimi::kimi_mla_prefill_causal_kernel<true><<<rows, 256>>>(r.q_abs, r.q_pe, kv, start_pos, rows, out);
+    };
+    c.full = c.timed;
+    c.outs = {{out, size_t(rows) * 16u * 512u * 2u}};
+    return c;
+}
+
+// ctx_v6 mla_tree_paged_splitk_kernel (ctx_v6_tree_mla_attend): dense causal attend up to 2048 keys or a
+// top-2048 slot list; split count as in the wrapper.
+AbCase case_ctx_tree(DevArena& a, Rng& rng, uint32_t rows, uint32_t kv_len, bool tree, bool topk) {
+    RowsIn r = make_rows(a, rng, rows, tree);
+    PagedSlab s = make_slab(a, rng, {kv_len}, 1u, 0u);
+    const PagedSeq ps = s.seqs[0];
+    uint32_t *d_slots = nullptr, *d_counts = nullptr;
+    if (topk) d_slots = make_topk_slots(a, rng, rows, KIMI_IDX_KEEP, kv_len, r.mask, &d_counts);
+    const uint32_t splits = ab_mla::choose_dynamic_splits(topk ? KIMI_IDX_KEEP : kv_len + rows, rows);
+    SplitOut o = make_split_out(a, rows, splits);
+    AbCase c;
+    c.name = "rows=" + std::to_string(rows) + " kv=" + std::to_string(kv_len) + (tree ? " tree" : " causal") +
+             (topk ? " top-2048" : " dense");
+    c.timed = [=](int v) {
+        dim3 g(splits, rows);
+        if (v == 0) {
+            ab_mla::mla_tree_paged_splitk_kernel<false><<<g, 256>>>(
+                r.q_abs, r.q_pe, s.base, MLA_SLAB_STRIDE, ps.d_lpt, ps.n_lp, r.stage, rows, kv_len, r.d_mask,
+                d_slots, d_counts, KIMI_IDX_KEEP, rows, o.out, o.pacc, o.pml);
+        } else {
+            ab_mla::mla_tree_paged_splitk_kernel<true><<<g, 256>>>(
+                r.q_abs, r.q_pe, s.base, MLA_SLAB_STRIDE, ps.d_lpt, ps.n_lp, r.stage, rows, kv_len, r.d_mask,
+                d_slots, d_counts, KIMI_IDX_KEEP, rows, o.out, o.pacc, o.pml);
+        }
+    };
+    auto timed = c.timed;
+    c.full = [=](int v) {
+        timed(v);
+        if (splits > 1u) {
+            ab_mla::mla_splitk_merge_kernel<<<dim3(KIMI_HEADS_TP6, rows), 256>>>(o.pacc, o.pml, splits, rows, o.out);
+        }
+    };
+    c.outs = o.outs;
+    return c;
+}
+
+// ctx_v6 mla_gathered_splitk_kernel (ctx_v6_mla_attend_gathered): per-row gathered KV rows.
+AbCase case_ctx_gathered(DevArena& a, Rng& rng, uint32_t rows, uint32_t keep_k, uint32_t count) {
+    RowsIn r = make_rows(a, rng, rows, false);
+    const __nv_bfloat16* g_kv = a.bf16(size_t(rows) * keep_k * CTX_V6_MLA_DIM, rng, 0.25f);
+    std::vector<uint32_t> counts(rows);
+    for (uint32_t i = 0u; i < rows; i++) counts[i] = (i & 1u) ? keep_k : count;
+    const uint32_t* d_counts = a.up(counts);
+    const uint32_t splits = ab_mla::choose_dynamic_splits(keep_k, rows);
+    SplitOut o = make_split_out(a, rows, splits);
+    AbCase c;
+    c.name = "rows=" + std::to_string(rows) + " keys=" + std::to_string(keep_k) + "/" + std::to_string(count);
+    c.timed = [=](int v) {
+        dim3 g(splits, rows);
+        if (v == 0) ab_mla::mla_gathered_splitk_kernel<false><<<g, 256>>>(r.q_abs, r.q_pe, g_kv, d_counts, keep_k, rows, o.out, o.pacc, o.pml);
+        else        ab_mla::mla_gathered_splitk_kernel<true><<<g, 256>>>(r.q_abs, r.q_pe, g_kv, d_counts, keep_k, rows, o.out, o.pacc, o.pml);
+    };
+    auto timed = c.timed;
+    c.full = [=](int v) {
+        timed(v);
+        if (splits > 1u) {
+            ab_mla::mla_splitk_merge_kernel<<<dim3(KIMI_HEADS_TP6, rows), 256>>>(o.pacc, o.pml, splits, rows, o.out);
+        }
+    };
+    c.outs = o.outs;
+    return c;
+}
+
+// ctx_v6 mla_tree_paged_local_partial_splitk_kernel (ctx_v6_tree_mla_attend_partial): rank 0 of 6, owned pages
+// plus staged rows, or a global top-2048 list of which only the owned pages resolve; FP32 partial outputs.
+AbCase case_ctx_partial(DevArena& a, Rng& rng, uint32_t rows, uint32_t kv_len, bool topk) {
+    RowsIn r = make_rows(a, rng, rows, true);
+    PagedSlab s = make_slab(a, rng, {kv_len}, 6u, 0u);
+    const PagedSeq ps = s.seqs[0];
+    uint32_t *d_slots = nullptr, *d_counts = nullptr;
+    if (topk) d_slots = make_topk_slots(a, rng, rows, KIMI_IDX_KEEP, kv_len, r.mask, &d_counts);
+    const uint32_t eff = topk ? KIMI_IDX_KEEP : ps.n_own * CTX_V6_PAGE_TOKENS + rows;
+    const uint32_t splits = ab_mla::choose_dynamic_splits(eff, rows);
+    SplitOut o = make_split_out(a, rows, splits);
+    float* oacc = a.alloc<float>(size_t(rows) * 16u * 512u);
+    float* oml = a.alloc<float>(size_t(rows) * 16u * 2u);
+    float* kacc = (splits == 1u) ? oacc : o.pacc;
+    float* kml = (splits == 1u) ? oml : o.pml;
+    AbCase c;
+    c.name = "rows=" + std::to_string(rows) + " kv=" + std::to_string(kv_len) + " rank 0/6" +
+             (topk ? " top-2048" : " owned pages");
+    c.timed = [=](int v) {
+        dim3 g(splits, rows);
+        if (v == 0) {
+            ab_mla::mla_tree_paged_local_partial_splitk_kernel<false><<<g, 256>>>(
+                r.q_abs, r.q_pe, s.base, MLA_SLAB_STRIDE, ps.d_lpt, ps.d_own, ps.n_own, ps.n_lp, r.stage, rows,
+                kv_len, 1u, r.d_mask, d_slots, d_counts, KIMI_IDX_KEEP, rows, kacc, kml);
+        } else {
+            ab_mla::mla_tree_paged_local_partial_splitk_kernel<true><<<g, 256>>>(
+                r.q_abs, r.q_pe, s.base, MLA_SLAB_STRIDE, ps.d_lpt, ps.d_own, ps.n_own, ps.n_lp, r.stage, rows,
+                kv_len, 1u, r.d_mask, d_slots, d_counts, KIMI_IDX_KEEP, rows, kacc, kml);
+        }
+    };
+    auto timed = c.timed;
+    c.full = [=](int v) {
+        timed(v);
+        if (splits > 1u) {
+            ab_mla::mla_splitk_merge_to_f32_kernel<<<dim3(KIMI_HEADS_TP6, rows), 256>>>(
+                o.pacc, o.pml, splits, rows, oacc, oml);
+        }
+    };
+    c.outs = o.outs;
+    c.outs.push_back({oacc, size_t(rows) * 16u * 512u * 4u});
+    c.outs.push_back({oml, size_t(rows) * 16u * 2u * 4u});
+    return c;
+}
+
+struct BatSeq { uint32_t rows; uint32_t kv_len; bool tree; bool topk; };
+
+// ctx_v6 mla_tree_paged_batched_splitk_kernel (ctx_v6_tree_mla_attend_partial_batched with a BF16 output):
+// replicated pages, split / chunk plan as in the wrapper with the engine's CTX_V6_MAX_M-row scratch.
+AbCase case_ctx_batched(DevArena& a, Rng& rng, const char* name, const std::vector<BatSeq>& seqs) {
+    std::vector<uint32_t> kvs;
+    for (const BatSeq& q : seqs) kvs.push_back(q.kv_len);
+    PagedSlab s = make_slab(a, rng, kvs, 1u, 0u);
+    std::vector<CtxV6BatchSeqMlaDesc> descs;
+    std::vector<uint32_t> rmap;
+    uint32_t total = 0u, max_eff = 0u;
+    for (size_t si = 0; si < seqs.size(); si++) {
+        const BatSeq& q = seqs[si];
+        RowsIn r = make_rows(a, rng, q.rows, q.tree);
+        CtxV6BatchSeqMlaDesc d{};
+        d.d_local_page_table = s.seqs[si].d_lpt;
+        d.d_stage_mla = r.stage;
+        d.d_ancestor_mask = r.d_mask;
+        if (q.topk) {
+            uint32_t* d_counts = nullptr;
+            d.d_topk_slots = make_topk_slots(a, rng, q.rows, KIMI_IDX_KEEP, q.kv_len, r.mask, &d_counts);
+            d.d_topk_counts = d_counts;
+        }
+        d.row_start = total;
+        d.row_count = q.rows;
+        d.max_logical_pages = s.seqs[si].n_lp;
+        d.committed_kv_len = q.kv_len;
+        d.staged_mla_count = q.rows;
+        d.include_staged = 1u;
+        d.keep_k = KIMI_IDX_KEEP;
+        descs.push_back(d);
+        for (uint32_t i = 0u; i < q.rows; i++) rmap.push_back(uint32_t(si));
+        total += q.rows;
+        max_eff = std::max(max_eff, q.topk ? KIMI_IDX_KEEP : q.kv_len + q.rows);
+    }
+    const CtxV6BatchSeqMlaDesc* d_descs = a.up(descs);
+    const uint32_t* d_rmap = a.up(rmap);
+    const uint32_t num_seqs = uint32_t(descs.size());
+    const __nv_bfloat16* q_abs = a.bf16(size_t(total) * 16u * 512u, rng, 0.25f);
+    const __nv_bfloat16* q_pe = a.bf16(size_t(total) * 16u * 64u, rng, 0.25f);
+    const uint32_t max_m = CTX_V6_MAX_M;
+    const bool chunked_8 = (max_m >= total || max_eff >= 2048u);
+    const uint32_t splits = chunked_8 ? 8u : ((max_m >= total) ? ab_mla::choose_dynamic_splits(max_eff, total) : 1u);
+    const uint32_t chunk = (splits > 1u && total > max_m) ? max_m : total;
+    SplitOut o = make_split_out(a, chunk, splits);
+    __nv_bfloat16* out = a.alloc<__nv_bfloat16>(size_t(total) * 16u * 512u);
+    auto attn = [=](int v, uint32_t r0, uint32_t rc) {
+        dim3 g(splits, rc);
+        if (v == 0) {
+            ab_mla::mla_tree_paged_batched_splitk_kernel<false><<<g, 256>>>(
+                q_abs, q_pe, s.base, MLA_SLAB_STRIDE, d_descs, d_rmap, num_seqs, total, r0, out, o.pacc, o.pml);
+        } else {
+            ab_mla::mla_tree_paged_batched_splitk_kernel<true><<<g, 256>>>(
+                q_abs, q_pe, s.base, MLA_SLAB_STRIDE, d_descs, d_rmap, num_seqs, total, r0, out, o.pacc, o.pml);
+        }
+    };
+    AbCase c;
+    c.name = std::string(name) + " (" + std::to_string(splits) + " splits" +
+             (chunk < total ? ", 16-row chunks" : "") + ")";
+    c.timed = [=](int v) {
+        for (uint32_t r0 = 0u; r0 < total; r0 += chunk) attn(v, r0, std::min(chunk, total - r0));
+    };
+    c.full = [=](int v) {
+        for (uint32_t r0 = 0u; r0 < total; r0 += chunk) {
+            const uint32_t rc = std::min(chunk, total - r0);
+            attn(v, r0, rc);
+            if (splits > 1u) {
+                ab_mla::mla_splitk_merge_kernel<<<dim3(KIMI_HEADS_TP6, rc), 256>>>(
+                    o.pacc, o.pml, splits, rc, out + size_t(r0) * 16u * 512u);
+            }
+        }
+    };
+    c.outs = o.outs;
+    c.outs.push_back({out, size_t(total) * 16u * 512u * 2u});
+    return c;
+}
+
+struct Family { const char* tag; Verdict v; };
+
+void run_mla_family(Family& f, const char* title, uint32_t runs, L2Flusher& fl,
+                    const std::function<void(DevArena&, Rng&, std::vector<AbCase>&)>& build) {
+    std::printf("\n[%s] %s, 16-float pitch (off) vs %u-float pitch (on)\n", f.tag, title, MlaLatSmem<true>::PITCH);
+    DevArena a;
+    Rng rng(0xA11Au + uint64_t(f.tag[0]) * 131u + uint64_t(f.tag[4]));
+    std::vector<AbCase> cases;
+    build(a, rng, cases);
+    for (const AbCase& c : cases) run_ab_case(f.tag, c, runs, fl, f.v);
+}
+
+void run_other_mla(uint32_t runs, L2Flusher& fl, std::vector<Family>& fams) {
+    fams.push_back({"src-dec", {}});
+    run_mla_family(fams.back(), "src kimi_mla_shared_kv_splitk_kernel (static decode)", runs, fl,
+                   [](DevArena& a, Rng& rng, std::vector<AbCase>& cs) {
+        cs.push_back(case_src_decode(a, rng, 1u, 300u, false));
+        cs.push_back(case_src_decode(a, rng, 1u, 2000u, false));
+        cs.push_back(case_src_decode(a, rng, 4u, 1000u, true));
+        cs.push_back(case_src_decode(a, rng, 6u, 600u, true));
+        cs.push_back(case_src_decode(a, rng, 6u, 2000u, true));
+        cs.push_back(case_src_decode(a, rng, 16u, 1500u, true));
+    });
+    fams.push_back({"src-pf", {}});
+    run_mla_family(fams.back(), "src kimi_mla_prefill_causal_kernel", runs, fl,
+                   [](DevArena& a, Rng& rng, std::vector<AbCase>& cs) {
+        cs.push_back(case_src_prefill(a, rng, 0u, 512u));
+        cs.push_back(case_src_prefill(a, rng, 1536u, 512u));
+        cs.push_back(case_src_prefill(a, rng, 0u, 2048u));
+    });
+    fams.push_back({"ctx-bat", {}});
+    run_mla_family(fams.back(), "ctx_v6 mla_tree_paged_batched_splitk_kernel (replicated pages)", runs, fl,
+                   [](DevArena& a, Rng& rng, std::vector<AbCase>& cs) {
+        cs.push_back(case_ctx_batched(a, rng, "C=1 rows=1  kv=1500", {{1u, 1500u, false, false}}));
+        cs.push_back(case_ctx_batched(a, rng, "C=1 rows=6  kv=600 tree", {{6u, 600u, true, false}}));
+        cs.push_back(case_ctx_batched(a, rng, "C=1 rows=6  kv=1900 tree", {{6u, 1900u, true, false}}));
+        cs.push_back(case_ctx_batched(a, rng, "C=1 rows=16 kv=1500 tree", {{16u, 1500u, true, false}}));
+        cs.push_back(case_ctx_batched(a, rng, "C=4 4x4 kv=300,900,1500,2000",
+                                      {{4u, 300u, true, false}, {4u, 900u, true, false},
+                                       {4u, 1500u, true, false}, {4u, 2000u, true, false}}));
+        cs.push_back(case_ctx_batched(a, rng, "C=1 rows=6  kv=30000 top-2048", {{6u, 30000u, true, true}}));
+        cs.push_back(case_ctx_batched(a, rng, "wide rows=32 kv=1500", {{32u, 1500u, false, false}}));
+        cs.push_back(case_ctx_batched(a, rng, "wide rows=64 kv=2100", {{64u, 2100u, false, false}}));
+    });
+    fams.push_back({"ctx-tree", {}});
+    run_mla_family(fams.back(), "ctx_v6 mla_tree_paged_splitk_kernel", runs, fl,
+                   [](DevArena& a, Rng& rng, std::vector<AbCase>& cs) {
+        cs.push_back(case_ctx_tree(a, rng, 6u, 1800u, true, false));
+        cs.push_back(case_ctx_tree(a, rng, 16u, 1024u, false, false));
+        cs.push_back(case_ctx_tree(a, rng, 6u, 40000u, true, true));
+        cs.push_back(case_ctx_tree(a, rng, 16u, 40000u, false, true));
+    });
+    fams.push_back({"ctx-part", {}});
+    run_mla_family(fams.back(), "ctx_v6 mla_tree_paged_local_partial_splitk_kernel", runs, fl,
+                   [](DevArena& a, Rng& rng, std::vector<AbCase>& cs) {
+        cs.push_back(case_ctx_partial(a, rng, 6u, 12000u, false));
+        cs.push_back(case_ctx_partial(a, rng, 6u, 100000u, true));
+    });
+    fams.push_back({"ctx-gath", {}});
+    run_mla_family(fams.back(), "ctx_v6 mla_gathered_splitk_kernel", runs, fl,
+                   [](DevArena& a, Rng& rng, std::vector<AbCase>& cs) {
+        cs.push_back(case_ctx_gathered(a, rng, 6u, 2048u, 1500u));
+        cs.push_back(case_ctx_gathered(a, rng, 16u, 2048u, 2048u));
+    });
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -496,17 +963,24 @@ int main(int argc, char** argv) {
                 "larger than the larger IQR.\n");
     L2Flusher fl;
     fl.init();
-    Verdict vm, vd;
-    run_mla(runs, fl, vm);
-    run_dsa(runs, fl, vd);
-    std::printf("\nSUMMARY mla: diff_bytes=%llu, faster in %u/%u shape x L2 cells\n",
-                (unsigned long long)vm.diff_bytes, vm.faster, vm.shapes);
-    std::printf("SUMMARY dsa: diff_bytes=%llu, faster in %u/%u shape x L2 cells\n",
-                (unsigned long long)vd.diff_bytes, vd.faster, vd.shapes);
-    if (vm.diff_bytes != 0u || vd.diff_bytes != 0u) {
+    std::vector<Family> fams;
+    fams.reserve(8u);
+    fams.push_back({"ctx-gb", {}});
+    run_mla(runs, fl, fams.back().v);
+    run_other_mla(runs, fl, fams);
+    fams.push_back({"dsa", {}});
+    run_dsa(runs, fl, fams.back().v);
+    std::printf("\n");
+    uint64_t total_diff = 0u;
+    for (const Family& f : fams) {
+        std::printf("SUMMARY %-8s diff_bytes=%llu, faster in %u/%u shape x L2 cells\n",
+                    f.tag, (unsigned long long)f.v.diff_bytes, f.v.faster, f.v.shapes);
+        total_diff += f.v.diff_bytes;
+    }
+    if (total_diff != 0u) {
         std::printf("FAIL: the variants are not bit-identical\n");
         return 1;
     }
-    std::printf("PASS: both variants bit-identical on every shape\n");
+    std::printf("PASS: both variants of every kernel bit-identical on every shape\n");
     return 0;
 }

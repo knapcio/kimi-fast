@@ -34,7 +34,7 @@ libkimi_ctx_v6.a: $(OBJS)
 dsa_indexer.o: dsa_indexer.cu ctx_v6_bounds.cuh kimi_ctx_v6.h ../include/kimi_fast.h $(FLAGS_STAMP)
 	$(NVCC) $(NVCCFLAGS) -c $< -o $@
 
-tree_mla_paged.o: tree_mla_paged.cu ctx_v6_bounds.cuh kimi_ctx_v6.h ../include/kimi_fast.h $(FLAGS_STAMP)
+tree_mla_paged.o: tree_mla_paged.cu ctx_v6_bounds.cuh kimi_ctx_v6.h ../include/kimi_fast.h ../include/kimi_mla_smem.cuh $(FLAGS_STAMP)
 	$(NVCC) $(NVCCFLAGS) -c $< -o $@
 
 test: test_ctx_v6

@@ -2,6 +2,7 @@
 // Delta-Rule + O-Norm * Sigmoid(G) + MXFP8 act_quant) and Fused MLA-DSA Tree Attention.
 #include "kimi_kda_tree.cuh"
 #include "kimi_ptx.cuh"
+#include "kimi_mla_smem.cuh"
 #include <atomic>
 #include <cstdint>
 #include <math.h>
@@ -924,6 +925,7 @@ void launch_dsa_indexer_score_topk(
 // Each CTA reads 1/8th of the KV keys ONCE into SMEM (576 floats = 2304 B) and scores ALL 16 heads!
 static constexpr uint32_t MLA_SPLITS = 8u;
 
+template <bool PadLatent>
 __global__ __launch_bounds__(256, 2)
 void kimi_mla_shared_kv_splitk_kernel(
     const __nv_bfloat16* __restrict__ q_nope,   // [M, 16, 512]
@@ -955,7 +957,8 @@ void kimi_mla_shared_kv_splitk_kernel(
 
     constexpr float SCALE = 0.07216878364870323f;  // 1 / sqrt(128 + 64)
 
-    __shared__ float sm_k_lat[KIMI_KV_LATENT];
+    using Lat = MlaLatSmem<PadLatent>;
+    __shared__ float sm_k_lat[Lat::FLOATS];
     __shared__ float sm_k_rope[KIMI_ROPE_DIM];
     __shared__ uint8_t sm_anc[KIMI_MAX_DECODE_M];
     __shared__ uint32_t sm_n_anc;
@@ -1008,8 +1011,8 @@ void kimi_mla_shared_kv_splitk_kernel(
 
     auto attend_one_kv = [&](const __nv_bfloat16* kv) {
         __nv_bfloat162 lv = *reinterpret_cast<const __nv_bfloat162*>(kv + tid * 2u);
-        sm_k_lat[tid * 2u]      = __bfloat162float(lv.x);
-        sm_k_lat[tid * 2u + 1u] = __bfloat162float(lv.y);
+        sm_k_lat[Lat::store_idx(tid)]      = __bfloat162float(lv.x);
+        sm_k_lat[Lat::store_idx(tid) + 1u] = __bfloat162float(lv.y);
         if (tid < 32u) {
             __nv_bfloat162 rv = *reinterpret_cast<const __nv_bfloat162*>(kv + KIMI_KV_LATENT + tid * 2u);
             sm_k_rope[tid * 2u]      = __bfloat162float(rv.x);
@@ -1022,7 +1025,7 @@ void kimi_mla_shared_kv_splitk_kernel(
         float d1 = fmaf(q1_rp[0], sm_k_rope[lane * 2u], q1_rp[1] * sm_k_rope[lane * 2u + 1u]);
 #pragma unroll
         for (int i = 0; i < 16; i++) {
-            float k = sm_k_lat[lane * 16u + i];
+            float k = sm_k_lat[lane * Lat::PITCH + i];
             kv_reg[i] = k;
             d0 = fmaf(q0_lat[i], k, d0);
             d1 = fmaf(q1_lat[i], k, d1);
@@ -1457,7 +1460,7 @@ void launch_mla_dsa_decode(
     dim3 grid(splits, grid_m);
     // Keep split-K attention on a plain launch so 48-CTA grids (M=6, 1 CTA/SM) never spill into a second wave
     // behind a still-draining predecessor; it still triggers mla_splitk_merge_kernel late via pdl_launch_dependents().
-    kimi_mla_shared_kv_splitk_kernel<<<grid, 256, 0, stream>>>(
+    kimi_mla_shared_kv_splitk_kernel<KIMI_MLA_LAT_PAD><<<grid, 256, 0, stream>>>(
         q_nope, q_rope, kv_cache, topk_idx, kv_len, keep_k,
         out_latent, partial_acc, partial_ml, d_state, explicit_m, tree_kv);
     if (splits > 1u) {
@@ -1750,6 +1753,7 @@ void launch_dsa_k_norm_append(
 }
 
 // Fast causal MLA prefill for start_pos + M <= 2048 (1 CTA/row, 8 warps = 16 heads sharing SMEM KV!)
+template <bool PadLatent>
 __global__ __launch_bounds__(256, 2)
 void kimi_mla_prefill_causal_kernel(
     const __nv_bfloat16* __restrict__ q_nope,
@@ -1768,7 +1772,8 @@ void kimi_mla_prefill_causal_kernel(
     uint32_t lane = tid & 31u;
     constexpr float SCALE = 0.07216878364870323f;
 
-    __shared__ float sm_k_lat[KIMI_KV_LATENT];
+    using Lat = MlaLatSmem<PadLatent>;
+    __shared__ float sm_k_lat[Lat::FLOATS];
     __shared__ float sm_k_rope[KIMI_ROPE_DIM];
 
     float q0_lat[16], q1_lat[16], q0_rp[2], q1_rp[2];
@@ -1795,8 +1800,8 @@ void kimi_mla_prefill_causal_kernel(
     for (uint32_t k_pos = 0u; k_pos < kv_end; k_pos++) {
         const __nv_bfloat16* kv = kv_cache + uint64_t(k_pos) * (KIMI_KV_LATENT + KIMI_ROPE_DIM);
         __nv_bfloat162 lv = *reinterpret_cast<const __nv_bfloat162*>(kv + tid * 2u);
-        sm_k_lat[tid * 2u]      = __bfloat162float(lv.x);
-        sm_k_lat[tid * 2u + 1u] = __bfloat162float(lv.y);
+        sm_k_lat[Lat::store_idx(tid)]      = __bfloat162float(lv.x);
+        sm_k_lat[Lat::store_idx(tid) + 1u] = __bfloat162float(lv.y);
         if (tid < 32u) {
             __nv_bfloat162 rv = *reinterpret_cast<const __nv_bfloat162*>(kv + KIMI_KV_LATENT + tid * 2u);
             sm_k_rope[tid * 2u]      = __bfloat162float(rv.x);
@@ -1809,7 +1814,7 @@ void kimi_mla_prefill_causal_kernel(
         float d1 = fmaf(q1_rp[0], sm_k_rope[lane * 2u], q1_rp[1] * sm_k_rope[lane * 2u + 1u]);
 #pragma unroll
         for (int i = 0; i < 16; i++) {
-            float k = sm_k_lat[lane * 16u + i];
+            float k = sm_k_lat[lane * Lat::PITCH + i];
             kv_reg[i] = k;
             d0 = fmaf(q0_lat[i], k, d0);
             d1 = fmaf(q1_lat[i], k, d1);
@@ -1846,7 +1851,7 @@ void launch_mla_prefill_causal(
     __nv_bfloat16* out_latent, cudaStream_t stream)
 {
     if (M == 0u) return;
-    kimi_mla_prefill_causal_kernel<<<M, 256, 0, stream>>>(
+    kimi_mla_prefill_causal_kernel<KIMI_MLA_LAT_PAD><<<M, 256, 0, stream>>>(
         q_nope, q_rope, kv_cache, start_pos, M, out_latent);
 }
 
