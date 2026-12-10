@@ -1225,6 +1225,10 @@ struct EngineInit {
         // Configured switches whose effective state is compared elsewhere: enable_dspark gates C=1 drafting and the
         // wide-copy dispatch (copy_rows) even on ranks without a loaded drafter.
         local_d.config_flags = (cfg->enable_dspark != 0u) ? kimi::kStartupConfigEnableDspark : 0u;
+#if defined(KIMI_HAS_PREFILL_V7) && KIMI_PREFILL_SKIP_PLACEHOLDER_ROWS
+        local_d.config_flags |= kimi::startup_router_row_flags(KIMI_PREFILL_SKIP_PLACEHOLDER_ROWS,
+                                                               KIMI_PREFILL_SKIP_PLACEHOLDER_ROWS_CHECK);
+#endif
         // Build switches that change the C=1 sharded pass's KV gather payloads (remote_kv_cache.h).
         if (kimi::rkv::kEnabled) local_d.config_flags |= kimi::kStartupConfigRemoteKvCache;
         if (kimi::rkv::kCheck) local_d.config_flags |= kimi::kStartupConfigRemoteKvCacheCheck;
@@ -5202,6 +5206,9 @@ int32_t exec_batch_release_local(kimi::KimiEngine* eng, uint32_t seq_id) {
 #if defined(KIMI_HAS_PREFILL_V7) && KIMI_PREFILL_DOWN_OWNER_ROWS_CHECK
     const auto report = eng->pf_replicas.report_down(eng->comm, eng->cfg.rank, true);
     if (report != KIMI_FAST_OK) return report == KIMI_FAST_ERR_RDMA ? KIMI_BATCH_ERR_RDMA : KIMI_BATCH_ERR_CUDA;
+#endif
+#if defined(KIMI_HAS_PREFILL_V7) && KIMI_PREFILL_SKIP_PLACEHOLDER_ROWS_CHECK
+    if (!eng->pf_v7_ws.report_router_check(eng->cfg.rank, true)) return KIMI_BATCH_ERR_CUDA;
 #endif
 #if KIMI_REMOTE_KV_CACHE_CHECK
     if (eng->rkv_check_report("release", true) != KIMI_FAST_OK) return KIMI_BATCH_ERR_CUDA;

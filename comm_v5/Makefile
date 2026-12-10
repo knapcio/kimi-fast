@@ -39,7 +39,7 @@ build/comm_proxy_v5.o: comm_proxy_v5.cpp kimi_comm_v5.h | build
 build/comm_decode_v5.o: comm_decode_v5.cu comm_decode_v5.cuh kimi_comm_v5.h comm_ptx_v5.cuh ../include/kimi_ptx.cuh $(FLAGS_STAMP) | build
 	$(NVCC) $(NVCCFLAGS) -c $< -o $@
 
-build/comm_prefill_v5.o: comm_prefill_v5.cu comm_prefill_v5.cuh ../sched_v7/sched_page.h kimi_comm_v5.h comm_ptx_v5.cuh ../include/kimi_ptx.cuh ../include/kimi_postwht_pack.cuh $(FLAGS_STAMP) | build
+build/comm_prefill_v5.o: comm_prefill_v5.cu router_rows.h comm_prefill_v5.cuh ../sched_v7/sched_page.h kimi_comm_v5.h comm_ptx_v5.cuh ../include/kimi_ptx.cuh ../include/kimi_postwht_pack.cuh $(FLAGS_STAMP) | build
 	$(NVCC) $(NVCCFLAGS) -c $< -o $@
 
 $(TARGET_LIB): $(LIB_OBJS) | build

@@ -395,6 +395,18 @@ void test_default_vs_variant_builds() {
     expect_startup_only_diff("remote KV cache off", no_rkv, rkv_fields, 1u);
 }
 
+void test_router_row_modes() {
+    const StartupDigest dense = default_build_digest();
+    CHECK(kimi::startup_router_row_flags(false, false) == 0u, "dense router changed default startup flags");
+    StartupDigest compact = dense, checked = dense;
+    compact.config_flags |= kimi::startup_router_row_flags(true, false);
+    checked.config_flags |= kimi::startup_router_row_flags(true, true);
+    const char* fields[] = {"config_flags"};
+    expect_startup_only_diff("compact router", compact, fields, 1u);
+    expect_startup_only_diff("checked compact router", checked, fields, 1u);
+    CHECK(std::memcmp(&compact, &checked, sizeof(compact)) != 0, "compact and checked router modes agree");
+}
+
 // The KV pool the fingerprint records on a RAM-clipped boot ignores the C=1 KV cache arena (transport only): the same
 // boot with KIMI_REMOTE_KV_CACHE 0 and 1 keys the same NVMe entries, clipped or not.
 void test_cache_pool_tokens_transport_only() {
@@ -454,6 +466,7 @@ int main() {
     test_fingerprint_invariance();
     test_cache_pool_tokens_transport_only();
     test_default_vs_variant_builds();
+    test_router_row_modes();
     test_mismatch_report();
     if (g_fail) {
         std::printf("test_startup_digest_host: %d check(s) FAILED\n", g_fail);

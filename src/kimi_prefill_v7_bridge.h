@@ -17,7 +17,7 @@
 #include "../include/kimi_kernels.cuh"
 #include "../include/kimi_loader.h"
 #include "../ctx_v6/kimi_ctx_v6.h"
-#include "../comm_v5/kimi_comm_v5.h"
+#include "../comm_v5/router_rows.h"
 #include "../kernels_v5/moe_prefill_full.cuh"
 #include "../prefill_v7/dense_mxfp8_v7.cuh"
 #include "../prefill_v7/kda_wy_v7.cuh"
@@ -144,6 +144,17 @@ KimiFastStatus build_prefill_replicas(CommV5Handle* comm, const CommV5DevMem* me
 struct PrefillV7Workspace {
     bool            initialized = false;
     PrefillV7Config cfg{};
+#if KIMI_PREFILL_SKIP_PLACEHOLDER_ROWS_CHECK
+    struct RouterCheck {
+        float mesh_digits[2];
+        uint32_t local_bad;
+    };
+    RouterCheck* router_check = nullptr;
+    unsigned long long router_gathers = 0;
+    unsigned long long router_bad_words = 0;
+    unsigned long long router_chunks = 0;
+    bool report_router_check(uint32_t rank, bool release);
+#endif
     void*           dev_arena   = nullptr;
     size_t          arena_bytes = 0u;
     uint32_t        bank_rows_cap     = 0u;    // Rows allocated per bank[0..8] (ceil(M_max/world) when seq_parallel_bank)

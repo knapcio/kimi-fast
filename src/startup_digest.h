@@ -93,6 +93,14 @@ constexpr uint32_t kStartupConfigMoeDownQ1417 = 1u << 7;
 constexpr uint32_t kStartupFingerprintMoeDownQ1417Bit = 30u;
 static_assert(kStartupFingerprintMoeDownQ1417Bit != 28u && kStartupFingerprintMoeDownQ1417Bit != 29u,
               "the Q14.17 fingerprint bit must not alias a live sched_ready bit");
+// Replicated prefill router wire format (KIMI_PREFILL_SKIP_PLACEHOLDER_ROWS) and its optional dense replay
+// (KIMI_PREFILL_SKIP_PLACEHOLDER_ROWS_CHECK). Both affect collective agreement; bit-exact, so not in the NVMe fingerprint.
+constexpr uint32_t kStartupConfigCompactRouterRows = 1u << 15;
+constexpr uint32_t kStartupConfigRouterRowsCheck   = 1u << 14;
+
+constexpr uint32_t startup_router_row_flags(bool compact, bool check) {
+    return (compact ? kStartupConfigCompactRouterRows : 0u) | (check ? kStartupConfigRouterRowsCheck : 0u);
+}
 
 constexpr size_t kStartupDigestFingerprintBytes = offsetof(StartupDigest, horizon_step_ms_bits);
 static_assert(kStartupDigestFingerprintBytes == 136u, "the NVMe fingerprint covers exactly the KIMIV807 layout");
