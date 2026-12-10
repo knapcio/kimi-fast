@@ -2190,8 +2190,7 @@ KimiFastStatus ctx_v6_tree_mla_attend_partial_batched(
     uint64_t stride = kv_page_stride_elems
                           ? kv_page_stride_elems
                           : (uint64_t(CTX_V6_PAGE_TOKENS) * CTX_V6_MLA_DIM);
-    const bool chunked_8 = (d_out_latent != nullptr && scratch != nullptr && scratch->max_m > 0u &&
-                            (scratch->max_m >= total_rows || max_eff_keys >= 2048u));
+    const bool chunked_8 = d_out_latent && ctx_v6_batched_latent_scratch(scratch, total_rows, max_eff_keys);
     uint32_t splits = chunked_8
                           ? 8u
                           : ((scratch && scratch->max_m >= total_rows)

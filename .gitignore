@@ -15,6 +15,7 @@ dspark_tree/test_coupled_gumbel_gpu
 dspark_tree/test_irls_host
 dspark_tree/test_build_config
 dspark_tree/extra_cxxflags.stamp
+sched_v7/extra_cxxflags.stamp
 nvme_cache_v8/test_nvme_cache
 pack_v6/kimi_pack_v6
 pack_v6/test_pack_v6

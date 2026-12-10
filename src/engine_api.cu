@@ -1218,7 +1218,7 @@ struct EngineInit {
         local_d.horizon_row_ms_bits        = hb.row_ms;
         local_d.horizon_turbo_step_ms_bits = hb.turbo_step_ms;
         local_d.horizon_turbo_row_ms_bits  = hb.turbo_row_ms;
-        local_d.sched_policy_version       = SCHED_V7_DECISION_POLICY_VERSION;
+        local_d.sched_policy_version       = sched_v7_decision_policy_version();
         // Request validation and copy limits use the logical limit; the page table bounds every sequence.
         local_d.max_context_tokens         = eng->max_context_tokens;
         local_d.max_seq_pages              = eng->max_seq_pages;
