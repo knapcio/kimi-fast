@@ -11,6 +11,9 @@
 //   - Verified quiescence teardown: stop -> cudaSetDevice+Sync -> join -> destroy QPs/MR -> unmap VMM
 //   - In-process 6-rank SimMeshV5 with snapshotted ordered delayed delivery
 #include "kimi_comm_v5.h"
+#if KIMI_PREFILL_SUPERCHUNK
+#include "prefill_reservation.h"
+#endif
 
 #include <arpa/inet.h>
 #include <cuda.h>
@@ -1827,7 +1830,8 @@ bool complete_ready_go_handshake(CommV5Handle* h, uint32_t rank, uint32_t world,
 // ============================================================================
 extern "C" {
 
-CommV5Status kimi_comm_v5_init(const CommV5Config* cfg, CommV5Handle** out_handle) {
+static CommV5Status init_transport(const CommV5Config* cfg, CommV5Handle** out_handle,
+                                   [[maybe_unused]] uint32_t local_mib, [[maybe_unused]] uint32_t* mesh_mib) {
     if (!cfg || !out_handle || cfg->world_size < 2u || cfg->world_size > COMM_V5_MAX_RANKS) {
         return COMM_V5_ERR_INVALID_ARG;
     }
@@ -1948,6 +1952,10 @@ CommV5Status kimi_comm_v5_init(const CommV5Config* cfg, CommV5Handle** out_handl
             const in_addr      r0_addr = peer_addrs[0];
 
             std::vector<QpExchangeMsgV5> all_msgs(world);
+#if KIMI_PREFILL_SUPERCHUNK
+            // No rank opens a QP to itself. Ordinary peers send zero in this cell.
+            my_msg.qpn[0][rank] = local_mib;
+#endif
             all_msgs[rank] = my_msg;
             BootstrapFdsGuard bguard;
             const auto boot_dl = std::chrono::steady_clock::now() + std::chrono::seconds(30);
@@ -2063,6 +2071,9 @@ CommV5Status kimi_comm_v5_init(const CommV5Config* cfg, CommV5Handle** out_handl
                 epoch = all_msgs[0].epoch;
             }
 
+#if KIMI_PREFILL_SUPERCHUNK
+            if (mesh_mib) *mesh_mib = kimi::comm::prefill_reservation_mib(all_msgs);
+#endif
             // Initialize control block & receive flags BEFORE transitioning QPs to RTS or sending GO!
             h->dev = h->layout.bind(static_cast<uint8_t*>(h->region.ptr), rank, world, epoch,
                                     single_thresh, timeout_ns, active_rails, is_loopback, h->cuda_dev);
@@ -2101,6 +2112,19 @@ CommV5Status kimi_comm_v5_init(const CommV5Config* cfg, CommV5Handle** out_handl
         return COMM_V5_ERR_ALLOC;
     }
 }
+
+CommV5Status kimi_comm_v5_init(const CommV5Config* cfg, CommV5Handle** out_handle) {
+    return init_transport(cfg, out_handle, 0, nullptr);
+}
+
+#if KIMI_PREFILL_SUPERCHUNK
+CommV5Status kimi_comm_v5_init_prefill_reservation(const CommV5Config* cfg, CommV5Handle** out_handle,
+                                                   uint32_t local_mib, uint32_t* mesh_mib) {
+    if (!mesh_mib) return COMM_V5_ERR_INVALID_ARG;
+    *mesh_mib = 0;
+    return init_transport(cfg, out_handle, local_mib, mesh_mib);
+}
+#endif
 
 void kimi_comm_v5_shutdown(CommV5Handle* handle) {
     if (!handle) return;

@@ -4,7 +4,8 @@
 #include "../include/kimi_ptx.cuh"
 #include "../include/kimi_moe_layout.cuh"
 #include <cstddef>
-#if KIMI_PREFILL_GROUP_PARALLEL_CHECK || (KIMI_PREFILL_DOWN_TWO_PASS && KIMI_PREFILL_DOWN_TWO_PASS_CHECK)
+#if KIMI_PREFILL_GROUP_PARALLEL_CHECK || (KIMI_PREFILL_DOWN_TWO_PASS && KIMI_PREFILL_DOWN_TWO_PASS_CHECK) || \
+    KIMI_PREFILL_SUPERCHUNK_CHECK
 #include <cstdio>
 #endif
 
@@ -96,6 +97,48 @@ static bool group_scratch_alloc(MoeV7Scratch& s) {
 }
 #endif
 
+#if KIMI_PREFILL_SUPERCHUNK
+namespace {
+constexpr uint32_t kSuperPairs = MOE_V7_SUPER_M * KIMI_TOP_K;
+// Each input flag class adds at most one partial tile and subtile per expert.
+constexpr uint32_t kClassTiles = kSuperPairs / 80u + KIMI_EXPERTS;
+constexpr uint32_t kSuperSubStride = (kSuperPairs / 8u + 2u * KIMI_EXPERTS) * 512u;
+struct SuperStorage {
+    MoeV7SignMeta meta;
+    uint32_t counts[8], counters[36];
+    uint32_t sorted_tok[kSuperPairs];
+    float sorted_gate[kSuperPairs];
+    MoeV7Tile fc1[2u * kClassTiles], down[2u * kClassTiles];
+    alignas(16) uint32_t btab[4ull * kSuperSubStride];
+#if KIMI_PREFILL_SUPERCHUNK_CHECK
+    alignas(16) float reference[size_t(MOE_V7_MAX_M) * KIMI_ROUTED_HIDDEN];
+    unsigned long long mismatches;
+    uint32_t reference_trace[4], actual_trace[4];
+#endif
+};
+} // namespace
+
+#if KIMI_PREFILL_SUPERCHUNK_CHECK
+void MoeV7Scratch::finish_super_step(bool matched) {
+    ++super_steps;
+    bad_steps += !matched;
+    reported_diffs = super_diffs;
+    if (check_rank == 0u && (super_steps == 1 || super_steps % 64 == 0 || !matched))
+        std::fprintf(stderr, "[superchunk-check] steps=%llu calls=%llu local_mismatches=%llu failed_steps=%llu\n",
+                     super_steps, super_checks, super_diffs, bad_steps);
+}
+#endif
+
+size_t MoeV7Scratch::super_bytes() { return sizeof(SuperStorage); }
+
+bool MoeV7Scratch::reserve_super() {
+    if (super_storage) return true;
+    if (cudaMalloc(&super_storage, super_bytes()) != cudaSuccess) return false;
+    total_bytes += super_bytes();
+    return true;
+}
+#endif
+
 size_t MoeV7Scratch::calc_total_bytes(bool alloc_tile_out, uint32_t sb_rows) {
     size_t meta = size_t(MOE_V7_MAX_PAIRS) * (2ull * sizeof(uint32_t) + sizeof(float))
                 + size_t(MOE_V7_MAX_TILES) * sizeof(MoeV7Tile)
@@ -168,6 +211,15 @@ bool MoeV7Scratch::alloc(bool alloc_tile_out, uint32_t sb_rows) {
 
 void MoeV7Scratch::free() {
     auto sf = [](auto*& p) { if (p) { cudaFree(p); p = nullptr; } };
+#if KIMI_PREFILL_SUPERCHUNK
+#if KIMI_PREFILL_SUPERCHUNK_CHECK
+    if (super_storage && check_rank == 0u)
+        std::fprintf(stderr, "[superchunk-check] release steps=%llu calls=%llu local_mismatches=%llu failed_steps=%llu\n",
+                     super_steps, super_checks, super_diffs, bad_steps);
+    super_steps = super_checks = super_diffs = reported_diffs = bad_steps = 0;
+#endif
+    sf(super_storage);
+#endif
     sf(sorted_tok);
     sf(sorted_gate);
     sf(pair_loc);
@@ -506,13 +558,29 @@ void moe_v7_group_hybrid_kernel(
     uint32_t fc1_l2_share,
     uint32_t* __restrict__ d_work_ctrs,
     uint32_t work_ctrs_to_clear,
-    uint32_t M)
+    uint32_t M
+#if KIMI_PREFILL_SUPERCHUNK
+    , const MoeV7SignMeta* slice_meta = nullptr, const uint32_t* previous = nullptr
+#endif
+    )
 {
     uint32_t tid         = threadIdx.x;
     uint32_t warp        = tid >> 5u;
     uint32_t lane        = tid & 31u;
     uint32_t total_pairs = M * KIMI_TOP_K;
 
+#if KIMI_PREFILL_SUPERCHUNK
+    uint32_t active = ~0u;
+    if (slice_meta) {
+        const uint32_t all = (1u << (M / MOE_V7_MAX_M)) - 1u;
+        active = (previous ? ~slice_meta->sign_in_ok : slice_meta->sign_in_ok) & all;
+        // The first group clears the counters, including when it has no rows.
+        if (previous && !active) {
+            if (tid == 0u) { d_counts[0] = 0u; d_counts[1] = previous[1]; }
+            return;
+        }
+    }
+#endif
     __shared__ uint32_t sm_wcnt[8][KIMI_EXPERTS];
     __shared__ uint32_t sm_cnt[KIMI_EXPERTS];
     __shared__ uint32_t sm_off[KIMI_EXPERTS];
@@ -528,6 +596,9 @@ void moe_v7_group_hybrid_kernel(
     uint32_t lo   = min(total_pairs, warp * span);
     uint32_t hi   = min(total_pairs, lo + span);
     for (uint32_t p = lo + lane; p < hi; p += 32u) {
+#if KIMI_PREFILL_SUPERCHUNK
+        if (slice_meta && !(active & (1u << (p / MOE_V7_MAX_PAIRS)))) continue;
+#endif
         uint32_t e = topk_ids[p];
         if (e < KIMI_EXPERTS) atomicAdd(&sm_wcnt[warp][e], 1u);
     }
@@ -547,6 +618,9 @@ void moe_v7_group_hybrid_kernel(
 
     if (tid == 0u) {
         uint32_t pair_cur = 0u, t32_cur = 0u, t128_cur = 0u, sub_cur = 0u;
+#if KIMI_PREFILL_SUPERCHUNK
+        if (previous) { t128_cur = previous[1]; pair_cur = previous[2]; sub_cur = previous[3]; }
+#endif
         uint32_t sb_idx = 0u, sb_p0 = 0u, sb_t0 = 0u, sb_sub0 = 0u;
         for (uint32_t e = 0u; e < KIMI_EXPERTS; e++) {
             uint32_t c = sm_cnt[e];
@@ -579,6 +653,9 @@ void moe_v7_group_hybrid_kernel(
         d_counts[0] = t32_cur;
         d_counts[1] = t128_cur;
         d_counts[2] = sb_idx;
+#if KIMI_PREFILL_SUPERCHUNK
+        if (slice_meta) { d_counts[2] = pair_cur; d_counts[3] = sub_cur; }
+#endif
     }
     __syncthreads();
 
@@ -609,6 +686,9 @@ void moe_v7_group_hybrid_kernel(
     __syncthreads();
 
     for (uint32_t p = lo + lane; p < hi; p += 32u) {
+#if KIMI_PREFILL_SUPERCHUNK
+        if (slice_meta && !(active & (1u << (p / MOE_V7_MAX_PAIRS)))) continue;
+#endif
         uint32_t e = topk_ids[p];
         if (e < KIMI_EXPERTS) {
             uint32_t pos = sm_off[e] + atomicAdd(&sm_wcnt[warp][e], 1u);
@@ -1254,9 +1334,20 @@ void moe_v7_pre_wht128_kernel(
     const __nv_bfloat16* __restrict__ x_latent,
     MoeV7SignMeta* __restrict__ meta,
     __half* __restrict__ x_wht_f16,
-    uint32_t M)
+    uint32_t M
+#if KIMI_PREFILL_SUPERCHUNK
+    , bool sliced = false
+#endif
+    )
 {
+#if KIMI_PREFILL_SUPERCHUNK
+    // Each CTA covers eight (row, kb) warps. 4096 * 28 is divisible by eight.
+    const uint32_t slice_bit = sliced ? 1u << (blockIdx.x * 8u / (MOE_V7_MAX_M * 28u)) : 1u;
+    // A wide warp still transforms all its lanes if another warp has already cleared its bit.
+    if (!sliced && meta->sign_in_ok == 0u) return;
+#else
     if (meta->sign_in_ok == 0u) return;
+#endif
 
     const uint32_t wid = (blockIdx.x * 256u + threadIdx.x) >> 5u;
     if (wid >= M * 28u) return;
@@ -1286,7 +1377,11 @@ void moe_v7_pre_wht128_kernel(
     if (!all_finite || absmax > 32768.0f || (absmax * max_sc) > 65504.0f ||
         (absmax > 0.0f && absmax < 1e-3f)) {
         if (lane == 0u) {
+#if KIMI_PREFILL_SUPERCHUNK
+            atomicAnd(&meta->sign_in_ok, ~slice_bit);
+#else
             atomicExch(&meta->sign_in_ok, 0u);
+#endif
         }
         return;
     }
@@ -2358,9 +2453,18 @@ void moe_v7_down_bm128_fused_smem_btab_kernel(
     uint32_t ob_cnt,
     float* __restrict__ out_f32,
     uint32_t* __restrict__ d_work_ctr,
-    const uint32_t* __restrict__ run_only_if_zero = nullptr)
+    const uint32_t* __restrict__ run_only_if_zero = nullptr
+#if KIMI_PREFILL_SUPERCHUNK
+    , uint32_t slice_mask = 0u
+#endif
+    )
 {
+#if KIMI_PREFILL_SUPERCHUNK
+    const uint32_t keep = run_only_if_zero ? *run_only_if_zero : 0u;
+    if (slice_mask ? keep == slice_mask : keep != 0u) return;
+#else
     if (run_only_if_zero != nullptr && *run_only_if_zero != 0u) return;
+#endif
 
     static_assert(SCATTER_MODE == 3 && PREFETCH_OPT && ENABLE_2XOB);
     constexpr uint32_t OUT_SUBS = 4u;
@@ -2378,6 +2482,9 @@ void moe_v7_down_bm128_fused_smem_btab_kernel(
     const uint32_t tot_tiles = d_counts[1];
 
     auto scatter_4 = [&](uint32_t tok, uint32_t col_base, const float yv[4], const float sc[4], float gw) {
+#if KIMI_PREFILL_SUPERCHUNK
+        if (slice_mask && (keep & (1u << (tok / MOE_V7_MAX_M)))) return;
+#endif
         int32_t* dst = reinterpret_cast<int32_t*>(out_f32) + uint64_t(tok) * KIMI_ROUTED_HIDDEN + col_base;
         red_add_s32(dst + 0, f32_to_q14_17(yv[0] * sc[0] * gw));
         red_add_s32(dst + 1, f32_to_q14_17(yv[1] * sc[1] * gw));
@@ -2655,6 +2762,9 @@ void moe_v7_down_bm80_2ob_512_kernel(
 #if KIMI_PREFILL_DOWN_TWO_PASS
     , uint32_t* __restrict__ deferred = nullptr
 #endif
+#if KIMI_PREFILL_SUPERCHUNK
+    , bool sliced = false
+#endif
     )
 {
     // Another CTA of this kernel may clear sign_out_ok on clip/NaN at any time: sample it ONCE per CTA (coherent
@@ -2681,6 +2791,9 @@ void moe_v7_down_bm80_2ob_512_kernel(
     const kimi::WordMap wm = kimi::map_word_pair<3u>(lane);
     const uint32_t tot_tiles = d_counts[1];
     int32_t* const out_i32   = reinterpret_cast<int32_t*>(out_f32);
+#if KIMI_PREFILL_SUPERCHUNK
+    uint32_t clipped_slices = 0u;
+#endif
     bool clipped_local       = false;
 
     while (true) {
@@ -2773,8 +2886,12 @@ void moe_v7_down_bm80_2ob_512_kernel(
 
             const float d_sv0_mul1 = __half2float(pf_load_down_sv_b0<COMPACT>(blob, dsv_p, ob)) * kimi::MUL1_SCALE;
 
-            auto check_q14 = [&](float v) -> int32_t {
+            auto check_q14 = [&](float v, uint32_t row) -> int32_t {
                 if (!isfinite(v) || fabsf(v) > Q14_17_MAX_PER_EXPERT) {
+#if KIMI_PREFILL_SUPERCHUNK
+                    if (sliced) clipped_slices |= 1u << (sm.toks[row] / MOE_V7_MAX_M);
+                    else
+#endif
                     clipped_local = true;
                     return 0;
                 }
@@ -2797,8 +2914,8 @@ void moe_v7_down_bm80_2ob_512_kernel(
                     int32_t v0 = 0, v1 = 0;
                     if (r < nr) {
                         const float s = sm.gates[r] * d_sv0_mul1;
-                        v0 = check_q14(a[par] * s);
-                        v1 = check_q14(a[2u + par] * s);
+                        v0 = check_q14(a[par] * s, r);
+                        v1 = check_q14(a[2u + par] * s, r);
                     }
                     stage[q][col0] = v0;
                     stage[q][col1] = v1;
@@ -2821,14 +2938,14 @@ void moe_v7_down_bm80_2ob_512_kernel(
                 if (r_even < nr) {
                     const float s0 = sm.gates[r_even] * d_sv0_mul1;
                     int32_t* row0  = out_i32 + uint64_t(sm.toks[r_even]) * KIMI_ROUTED_HIDDEN;
-                    red_add_s32(row0 + gcol0, check_q14(a[0] * s0));
-                    red_add_s32(row0 + gcol1, check_q14(a[2] * s0));
+                    red_add_s32(row0 + gcol0, check_q14(a[0] * s0, r_even));
+                    red_add_s32(row0 + gcol1, check_q14(a[2] * s0, r_even));
                 }
                 if (r_odd < nr) {
                     const float s1 = sm.gates[r_odd] * d_sv0_mul1;
                     int32_t* row1  = out_i32 + uint64_t(sm.toks[r_odd]) * KIMI_ROUTED_HIDDEN;
-                    red_add_s32(row1 + gcol0, check_q14(a[1] * s1));
-                    red_add_s32(row1 + gcol1, check_q14(a[3] * s1));
+                    red_add_s32(row1 + gcol0, check_q14(a[1] * s1, r_odd));
+                    red_add_s32(row1 + gcol1, check_q14(a[3] * s1, r_odd));
                 }
             };
 #endif
@@ -2851,6 +2968,13 @@ void moe_v7_down_bm80_2ob_512_kernel(
         __syncthreads();
     }
 
+#if KIMI_PREFILL_SUPERCHUNK
+    if (sliced) {
+        const uint32_t bits = __reduce_or_sync(0xffffffffu, clipped_slices);
+        if (lane == 0u && bits) atomicAnd(&meta->sign_out_ok, ~bits);
+        return;
+    }
+#endif
     if (__any_sync(0xFFFFFFFFu, clipped_local)) {
         if (lane == 0u) {
             atomicExch(&meta->sign_out_ok, 0u);
@@ -3116,8 +3240,15 @@ void moe_v7_i32_to_f32_inplace_kernel(
     uint32_t M,
     uint32_t ob0,
     uint32_t ob_cnt,
-    const uint32_t* __restrict__ run_only_if_zero = nullptr)
+    const uint32_t* __restrict__ run_only_if_zero = nullptr
+#if KIMI_PREFILL_SUPERCHUNK
+    , bool sliced = false
+#endif
+    )
 {
+#if KIMI_PREFILL_SUPERCHUNK
+    if (!sliced)
+#endif
     if (run_only_if_zero != nullptr && *run_only_if_zero != 0u) return;
 
     const uint32_t cols4  = ob_cnt << 5u;
@@ -3126,6 +3257,9 @@ void moe_v7_i32_to_f32_inplace_kernel(
     if (idx >= tot_v4) return;
 
     const uint32_t tok = idx / cols4;
+#if KIMI_PREFILL_SUPERCHUNK
+    if (sliced && (*run_only_if_zero & (1u << (tok / MOE_V7_MAX_M)))) return;
+#endif
     const uint32_t c4  = idx - tok * cols4;
     float* ptr = out_f32 + uint64_t(tok) * KIMI_ROUTED_HIDDEN + (ob0 << 7u) + (c4 << 2u);
     const int4 q = *reinterpret_cast<const int4*>(ptr);
@@ -3147,7 +3281,11 @@ void moe_v7_i32_to_f32_wht_kernel(
     uint32_t M,
     uint32_t ob0,
     uint32_t ob_cnt,
-    uint32_t wipe_only)
+    uint32_t wipe_only
+#if KIMI_PREFILL_SUPERCHUNK
+    , bool sliced = false
+#endif
+    )
 {
     const uint32_t wid = (blockIdx.x * 256u + threadIdx.x) >> 5u;
     if (wid >= M * ob_cnt) return;
@@ -3157,7 +3295,12 @@ void moe_v7_i32_to_f32_wht_kernel(
     const uint32_t lane = threadIdx.x & 31u;
 
     float* ptr = out_f32 + uint64_t(tok) * KIMI_ROUTED_HIDDEN + (ob << 7u) + (lane << 2u);
+#if KIMI_PREFILL_SUPERCHUNK
+    const uint32_t bit = sliced ? 1u << (tok / MOE_V7_MAX_M) : 1u;
+    if (!(meta->sign_out_ok & bit)) {
+#else
     if (meta->sign_out_ok == 0u) {
+#endif
         // Fail-closed wipe: clear any partial dirty writes from down_bm80_2ob_512 before baseline fallback runs.
         st_cs_f4(ptr, make_float4(0.0f, 0.0f, 0.0f, 0.0f));
         return;
@@ -3701,6 +3844,107 @@ static bool moe_prefill_v7_run(
     return cudaGetLastError() == cudaSuccess;
 }
 
+#if KIMI_PREFILL_SUPERCHUNK
+namespace {
+__global__ void expand_slice_flags(MoeV7SignMeta* meta, uint32_t all) {
+    meta->sign_in_ok = meta->sign_in_ok ? all : 0u;
+    meta->sign_out_ok = meta->sign_out_ok ? all : 0u;
+}
+
+template <bool COMPACT>
+bool run_super(const __nv_bfloat16* x, const uint32_t* ids, const float* gates, const uint8_t* blobs,
+               float* out, uint32_t m, SuperStorage& w, cudaStream_t st, const MoeV7SignMeta* cached,
+               uint32_t* trace) {
+    constexpr auto layout = COMPACT ? kimi::MoeLayout::Compact : kimi::MoeLayout::Full;
+    if (cached) {
+        if (cudaMemcpyAsync(&w.meta, cached, sizeof(w.meta), cudaMemcpyDeviceToDevice, st) != cudaSuccess)
+            return false;
+    } else if (!launch_moe_v7_verify_signs(blobs, &w.meta, true, true, st, layout)) return false;
+    const uint32_t all = (1u << (m / MOE_V7_MAX_M)) - 1u;
+    expand_slice_flags<<<1, 1, 0, st>>>(&w.meta, all);
+    if (!trace_sign_flags(trace, &w.meta, st)) return false;
+    auto* transformed = reinterpret_cast<__half*>(out);
+    moe_v7_pre_wht128_kernel<<<m * 28u / 8u, 256, 0, st>>>(x, &w.meta, transformed, m, true);
+
+    // Pack separately by input arithmetic. Both lists share the Down tiles, sorted
+    // pairs and btab, with the second group appending at the first group's ends.
+    for (uint32_t group = 0; group < 2; ++group) {
+        moe_v7_group_hybrid_kernel<<<1, 256, 0, st>>>(
+            ids, gates, w.sorted_tok, w.sorted_gate, nullptr, w.fc1 + group * kClassTiles, w.down,
+            nullptr, w.counts + group * 4, 0, 80, 80, 1, w.counters, group ? 0u : 36u, m,
+            &w.meta, group ? w.counts : nullptr);
+    }
+    const size_t fast = sizeof(MoeFc1PreWhtBm80Smem), fb = sizeof(MoeFc1Bm80Smem);
+    const size_t down = sizeof(MoeDownPostWht512Smem), down_fb = sizeof(MoeDownSmemBtab4);
+    if (!ensure_moe_smem_optin(reinterpret_cast<const void*>(moe_v7_fc1_2xc_prewht_bm80_kernel<COMPACT>), fast) ||
+        !ensure_moe_smem_optin(reinterpret_cast<const void*>(moe_v7_fc1_2xc_shx_bm80_kernel<COMPACT>), fb) ||
+        !ensure_moe_smem_optin(reinterpret_cast<const void*>(moe_v7_down_bm80_2ob_512_kernel<COMPACT>), down) ||
+        !ensure_moe_smem_optin(reinterpret_cast<const void*>(moe_v7_down_bm128_fused_smem_btab_kernel<3,true,true,COMPACT>),
+                               down_fb)) return false;
+    moe_v7_fc1_2xc_prewht_bm80_kernel<COMPACT><<<48, 512, fast, st>>>(
+        transformed, &w.meta, blobs, w.sorted_tok, w.fc1, w.counts, w.counters, w.btab, kSuperSubStride);
+    moe_v7_fc1_2xc_shx_bm80_kernel<COMPACT><<<48, 512, fb, st>>>(
+        x, blobs, w.sorted_tok, w.fc1 + kClassTiles, w.counts + 4, w.counters + 1, w.btab, kSuperSubStride);
+    MoeDownPassSchedule plan{};
+    if (!build_down_pass_schedule(select_moe_down_ob_step(MOE_V7_MAX_M, true), true, MOE_DOWN_PLAN_AUTO, plan))
+        return false;
+    for (uint32_t pass = 0; pass < plan.n_passes; ++pass) {
+        const uint32_t ob = plan.ob0[pass], n = plan.ob_cnt[pass], blocks = m * n / 8u;
+        moe_v7_zero_slice_kernel<<<blocks, 256, 0, st>>>(out, m, ob, n);
+        moe_v7_down_bm80_2ob_512_kernel<COMPACT><<<48, 512, down, st>>>(
+            w.btab, kSuperSubStride, blobs, &w.meta, w.sorted_tok, w.sorted_gate, w.down, w.counts + 4,
+            ob, n, out, w.counters + 2 + pass,
+#if KIMI_PREFILL_DOWN_TWO_PASS
+            nullptr,
+#endif
+            true);
+        moe_v7_i32_to_f32_wht_kernel<<<blocks, 256, 0, st>>>(out, &w.meta, m, ob, n, 0u, true);
+        moe_v7_down_bm128_fused_smem_btab_kernel<3,true,true,COMPACT><<<48, 256, down_fb, st>>>(
+            w.btab, kSuperSubStride, blobs, w.sorted_tok, w.sorted_gate, w.down, w.counts + 4, ob, n,
+            out, w.counters + 32 + pass, &w.meta.sign_out_ok, all);
+        moe_v7_i32_to_f32_inplace_kernel<<<blocks, 256, 0, st>>>(out, m, ob, n, &w.meta.sign_out_ok, true);
+    }
+    return trace_sign_flags(trace ? trace + 2 : nullptr, &w.meta, st) && cudaGetLastError() == cudaSuccess;
+}
+
+#if KIMI_PREFILL_SUPERCHUNK_CHECK
+__global__ void compare_super_slice(const uint32_t* actual, const uint32_t* reference, uint32_t n,
+                                    const uint32_t* trace, const uint32_t* ref_trace,
+                                    uint32_t slice, unsigned long long* diffs) {
+    uint32_t bad = 0;
+    for (uint32_t i = blockIdx.x * blockDim.x + threadIdx.x; i < n; i += gridDim.x * blockDim.x)
+        bad += actual[i] != reference[i];
+    if (blockIdx.x == 0 && threadIdx.x < 4)
+        bad += ((trace[threadIdx.x] >> slice) & 1u) != ref_trace[threadIdx.x];
+    bad = __reduce_add_sync(0xffffffffu, bad);
+    if ((threadIdx.x & 31u) == 0u && bad) atomicAdd(diffs, static_cast<unsigned long long>(bad));
+}
+
+static bool check_super(const __nv_bfloat16* x, const uint32_t* ids, const float* gates, const uint8_t* blobs,
+                        float* out, uint32_t m, MoeV7Scratch& sc, cudaStream_t st, float* ext, uint32_t cap,
+                        const MoeV7SignMeta* cached, kimi::MoeLayout layout, const uint32_t* trace) {
+    auto& w = *static_cast<SuperStorage*>(sc.super_storage);
+    if (cudaMemsetAsync(&w.mismatches, 0, sizeof(w.mismatches), st) != cudaSuccess) return false;
+    for (uint32_t r = 0; r < m; r += MOE_V7_MAX_M) {
+        const size_t off = size_t(r) * KIMI_ROUTED_HIDDEN;
+        if (!launch_moe_prefill_v7(x + off, ids + r * KIMI_TOP_K, gates + r * KIMI_TOP_K, blobs,
+                                   w.reference, MOE_V7_MAX_M, sc, st, ext, cap, nullptr, 1, 1, cached,
+                                   layout, w.reference_trace)) return false;
+        compare_super_slice<<<128, 256, 0, st>>>(reinterpret_cast<uint32_t*>(out + off),
+            reinterpret_cast<uint32_t*>(w.reference), MOE_V7_MAX_M * KIMI_ROUTED_HIDDEN,
+            trace, w.reference_trace, r / MOE_V7_MAX_M, &w.mismatches);
+    }
+    unsigned long long bad = 0;
+    if (cudaMemcpyAsync(&bad, &w.mismatches, sizeof(bad), cudaMemcpyDeviceToHost, st) != cudaSuccess ||
+        cudaStreamSynchronize(st) != cudaSuccess) return false;
+    sc.super_diffs += bad;
+    ++sc.super_checks;
+    return true;
+}
+#endif
+} // namespace
+#endif
+
 bool launch_moe_prefill_v7(
     const __nv_bfloat16* x_latent,
     const uint32_t* topk_ids,
@@ -3719,6 +3963,29 @@ bool launch_moe_prefill_v7(
     kimi::MoeLayout layout,
     uint32_t* sign_trace)
 {
+#if KIMI_PREFILL_SUPERCHUNK
+    if (M > MOE_V7_MAX_M) {
+        if (M > MOE_V7_SUPER_M || M % MOE_V7_MAX_M || !sc.super_storage || pass_cb ||
+            !prewht_override || !postwht_override || !x_latent || !topk_ids || !topk_gates ||
+            !moe_blobs || !out_accum) return false;
+        const uintptr_t x = reinterpret_cast<uintptr_t>(x_latent), o = reinterpret_cast<uintptr_t>(out_accum);
+        if ((o & 15u) || (x < o + size_t(M) * KIMI_ROUTED_HIDDEN * sizeof(float) &&
+                           o < x + size_t(M) * KIMI_ROUTED_HIDDEN * sizeof(__nv_bfloat16))) return false;
+        auto& w = *static_cast<SuperStorage*>(sc.super_storage);
+#if KIMI_PREFILL_SUPERCHUNK_CHECK
+        if (!sign_trace) sign_trace = w.actual_trace;
+#endif
+        const auto run = layout == kimi::MoeLayout::Compact ? run_super<true> : run_super<false>;
+        if (!run(x_latent, topk_ids, topk_gates, moe_blobs, out_accum, M, w, stream, cached_sign_meta,
+                 sign_trace)) return false;
+#if KIMI_PREFILL_SUPERCHUNK_CHECK
+        return check_super(x_latent, topk_ids, topk_gates, moe_blobs, out_accum, M, sc, stream,
+                           ext_tile_out, ext_tile_out_cap_rows, cached_sign_meta, layout, sign_trace);
+#else
+        return true;
+#endif
+    }
+#endif
     if (layout == kimi::MoeLayout::Compact) {
         return moe_prefill_v7_run<true>(x_latent, topk_ids, topk_gates, moe_blobs, out_accum, M, sc, stream,
                                         ext_tile_out, ext_tile_out_cap_rows, pass_cb, prewht_override,

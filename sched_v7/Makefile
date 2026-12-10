@@ -14,11 +14,12 @@ NVCCFLAGS := -O3 -std=c++17 $(ARCH) -I. -I../include -I../ctx_v6 --expt-relaxed-
 CXXFLAGS  := -O3 -std=c++17 -I. -I../include -I../ctx_v6 -I$(CUDA_INC) -fPIC -Wall -Wextra
 LDFLAGS   := -L$(CUDA_LIB) -lcudart -lpthread
 
-# The top-level EXTRA_CXXFLAGS reach the CUDA objects: the Tree-DFS schedule switches (-DKIMI_KDA_LINEAR_FAST*,
-# ../include/kimi_kda_tree_dfs.cuh) change batched_kda_swap.o. The stamp is rewritten only when the flags differ from
-# the last build, so batched_kda_swap.o rebuilds exactly then.
+# The top-level EXTRA_CXXFLAGS reach every object and test: the Tree-DFS schedule switches (-DKIMI_KDA_LINEAR_FAST*,
+# ../include/kimi_kda_tree_dfs.cuh) change batched_kda_swap.o, the prefill scheduler switches the C++ objects. The
+# stamp is rewritten only when the flags differ from the last build, so the objects rebuild exactly then.
 EXTRA_CXXFLAGS ?=
 NVCCFLAGS += $(EXTRA_CXXFLAGS)
+CXXFLAGS  += $(EXTRA_CXXFLAGS)
 FLAGS_STAMP := extra_cxxflags.stamp
 
 OBJS      := seq_pool.o prefix_cache.o batch_sched.o batched_kda_swap.o
@@ -28,6 +29,9 @@ OBJS      := seq_pool.o prefix_cache.o batch_sched.o batched_kda_swap.o
 $(FLAGS_STAMP): FORCE
 	@printf '%s\n' '$(EXTRA_CXXFLAGS)' | cmp -s - $@ || printf '%s\n' '$(EXTRA_CXXFLAGS)' > $@
 FORCE:
+
+.DEFAULT_GOAL := all
+$(OBJS): $(FLAGS_STAMP)
 
 all: lib test
 
@@ -56,7 +60,7 @@ CTX_LIB   := ../ctx_v6/libkimi_ctx_v6.a
 $(CTX_LIB): ../ctx_v6/kimi_ctx_v6.h ../ctx_v6/dsa_indexer.cu ../ctx_v6/tree_mla_paged.cu
 	$(MAKE) -C ../ctx_v6 CUDA_HOME="$(CUDA_HOME)" NVCC="$(NVCC)" CUDA_LIB="$(CUDA_LIB)" EXTRA_CXXFLAGS="$(EXTRA_CXXFLAGS)" libkimi_ctx_v6.a
 
-test_sched_v7: test_sched_v7.cu libkimi_sched_v7.a $(CTX_LIB)
+test_sched_v7: test_sched_v7.cu libkimi_sched_v7.a $(CTX_LIB) $(FLAGS_STAMP)
 	$(NVCC) $(NVCCFLAGS) test_sched_v7.cu libkimi_sched_v7.a $(CTX_LIB) $(LDFLAGS) -o $@
 
 # Host-only unit tests of the concurrent prefill slice choice (prefill_pick.h) and the C=1 prefill chunk plan
@@ -64,20 +68,20 @@ test_sched_v7: test_sched_v7.cu libkimi_sched_v7.a $(CTX_LIB)
 HOST_CXX      ?= $(CXX)
 HOST_CXXFLAGS := -O2 -std=c++17 -I. -Wall -Wextra -Werror
 
-test_prefill_pick_host: test_prefill_pick_host.cpp prefill_pick.h
-	$(HOST_CXX) $(HOST_CXXFLAGS) $< -o $@
+test_prefill_pick_host: test_prefill_pick_host.cpp prefill_pick.h $(FLAGS_STAMP)
+	$(HOST_CXX) $(HOST_CXXFLAGS) $(EXTRA_CXXFLAGS) $< -o $@
 
-test_prefill_plan_host: test_prefill_plan_host.cpp prefill_plan.h
-	$(HOST_CXX) $(HOST_CXXFLAGS) $< -o $@
+test_prefill_plan_host: test_prefill_plan_host.cpp prefill_plan.h ../comm_v5/prefill_reservation.h $(FLAGS_STAMP)
+	$(HOST_CXX) $(HOST_CXXFLAGS) $(EXTRA_CXXFLAGS) $< -o $@
 
 # Scheduler test of the one-pass prefill plan on the metadata-only scheduler: needs the CUDA toolkit (headers,
 # cudart) but no GPU.
-test_onepass_sched_host: test_onepass_sched_host.cpp prefill_plan.h libkimi_sched_v7.a
+test_onepass_sched_host: test_onepass_sched_host.cpp prefill_plan.h libkimi_sched_v7.a $(FLAGS_STAMP)
 	$(CXX) $(CXXFLAGS) $< libkimi_sched_v7.a $(LDFLAGS) -o $@
 
 # Scheduler test of replicated head pages (eviction of cached replicated leaves at admission) on the metadata-only
 # scheduler: needs the CUDA toolkit (headers, cudart) but no GPU.
-test_repl_head_sched_host: test_repl_head_sched_host.cpp libkimi_sched_v7.a
+test_repl_head_sched_host: test_repl_head_sched_host.cpp libkimi_sched_v7.a $(FLAGS_STAMP)
 	$(CXX) $(CXXFLAGS) $< libkimi_sched_v7.a $(LDFLAGS) -o $@
 
 test_host: test_prefill_pick_host test_prefill_plan_host

@@ -118,6 +118,11 @@ STACK151_SIEVED_FLAGS   := -DKIMI_MLA_SMEM_PITCH17=1 -DKIMI_MLA_KEY_TILES=1 -DKI
 #        default 0. Bit-exact; ranks agree on the ReduceScatter wire layout (config_flags bit 13, the check build
 #        also bit 12), outside the NVMe fingerprint; test_prefill_v7 test 18)
 #   Add -DKIMI_PREFILL_DOWN_TWO_PASS_CHECK=1 to compare both Down schedules and report [down-check] counters.
+#   make EXTRA_CXXFLAGS=-DKIMI_PREFILL_SUPERCHUNK=1 (default 0: combine 2..4 complete 4096-row sharded C=1
+#        chunks on a common attention path; reserve the largest mesh workspace before sizing the KV pool;
+#        test_prefill_v7 test 19, build/test_superchunk_tp6)
+#   Add -DKIMI_PREFILL_SUPERCHUNK_CHECK=1 for per-layer comparison to the individual 4K MoEs. Rank 0 reports
+#        [superchunk-check] on the first and every 64th wide step, on a mismatch and at release.
 # A change of EXTRA_CXXFLAGS rebuilds the objects (build/extra_cxxflags.stamp).
 EXTRA_CXXFLAGS ?=
 # $(call kimi_switch_on,NAME) is 1 when EXTRA_CXXFLAGS turns switch NAME on: the last -DNAME, -DNAME=<v> or -UNAME
@@ -173,8 +178,14 @@ ALL_LIBS         := $(DSPARK_LIB) $(SPEC_BOOST_LIB) $(V5K_LIB) $(CTX_LIB) $(COMM
 
 ifneq ($(KIMI_PREFILL_V7),0)
 CU_SRCS        += src/kimi_prefill_v7_bridge.cu src/kimi_prefill_v7_replica.cu
+# Test programs that exist only with their switch on (built by test-unit-build).
+SWITCH_TEST_BINS :=
 ifeq ($(call kimi_switch_on,KIMI_PREFILL_DOWN_OWNER_ROWS),1)
 OWNER_HOST := build/test_prefill_down_owner_host
+SWITCH_TEST_BINS += $(OWNER_HOST)
+endif
+ifeq ($(call kimi_switch_on,KIMI_PREFILL_SUPERCHUNK),1)
+SWITCH_TEST_BINS += build/test_superchunk_tp6
 endif
 PREFILL_V7_LIB := prefill_v7/build/libkimi_prefill_v7.a
 ALL_LIBS       += $(PREFILL_V7_LIB)
@@ -218,7 +229,7 @@ SUB_EXTRA = EXTRA_CXXFLAGS="$(EXTRA_CXXFLAGS)"
 src/engine_api.o src/engine_batch.o src/engine_decode.o src/engine_prefill.o: spec_boost_v7/copy_index.hpp spec_boost_v7/seq_irls.hpp \
 	spec_boost_v7/c1_draft_prime.hpp spec_boost_v7/session_history.hpp spec_boost_v7/seq_sam.hpp src/engine_state.h \
 	src/startup_digest.h src/remote_kv_cache.h src/uu_bitmap.h
-src/engine_api.o: spec_boost_v7/spec_horizon.hpp dspark_tree/dspark_passes.h
+src/engine_api.o: sched_v7/prefill_plan.h spec_boost_v7/spec_horizon.hpp dspark_tree/dspark_passes.h
 src/engine_batch.o: src/uu_overlap_probe.h src/uu_union.cuh
 src/kimi_prefill_v7_bridge.o: src/moe_rs_overlap.cuh
 
@@ -300,6 +311,9 @@ build/test_decode_moe_wht: bench/test_decode_moe_wht.cu src/kernels_moe_trellis.
 # renorm on / off, at verify widths M = 6..12 on real layers.
 build/test_edv_moe: bench/test_edv_moe.cu src/kernels_moe_trellis.o src/moe_decode_wht.o $(PREFILL_V7_LIB) | build
 	$(NVCC) $(NVCCFLAGS) bench/test_edv_moe.cu src/kernels_moe_trellis.o src/moe_decode_wht.o $(PREFILL_V7_LIB) $(LDFLAGS) -o $@
+
+build/test_superchunk_tp6: bench/test_superchunk_tp6.cu sched_v7/sched_internal.h $(LIB_OBJS) $(ALL_LIBS) | build
+	$(NVCC) $(NVCCFLAGS) $< $(LIB_OBJS) $(ALL_LIBS) $(LDFLAGS) -o $@
 
 build/test_v8_batch: bench/test_v8_batch.cu $(LIB_OBJS) $(ALL_LIBS) | build
 	$(NVCC) $(NVCCFLAGS) bench/test_v8_batch.cu $(LIB_OBJS) $(ALL_LIBS) $(LDFLAGS) -o $@
@@ -407,7 +421,7 @@ CHECK_CMD = python3 scripts/check_invariants.py \
 test-unit-build: build/test_gumbel_golden build/test_kda_ares_parity build/test_uu_union build/test_wide_single_read build/test_turbo_nvfp4 \
 		build/probe_turbo_w6a8_layout build/test_turbo_w6a8 \
 		build/test_z2b_mxfp8_codec_host build/test_z2b_mxfp8_parity build/test_gb10_carveout build/test_v8_batch \
-		build/test_startup_digest_host $(OWNER_HOST) $(FLAGS_STAMP)
+		build/test_startup_digest_host $(SWITCH_TEST_BINS) $(FLAGS_STAMP)
 	$(MAKE) -C comm_v5 CUDA_HOME="$(CUDA_HOME)" check-c17
 	$(MAKE) -C spec_boost_v7 CUDA_HOME="$(CUDA_HOME)" NVCC="$(NVCC)" test_spec_boost_v7 test_wave_l2_host test_wide_copy test_spec_horizon_host \
 		test_c1_prime_host test_sam_history_host test_batch_sam_host
@@ -490,6 +504,9 @@ test-unit: test-unit-build
 		else \
 			echo ""; echo "[SKIP] prefill_v7/build/test_prefill_v7 (MODEL_DIR weights not found at $(MODEL_DIR))"; \
 			add_row "  [SKIP] prefill_v7/build/test_prefill_v7 (MODEL_DIR weights unavailable)"; \
+		fi; \
+		if [ "$(call kimi_switch_on,KIMI_PREFILL_SUPERCHUNK)" = "1" ]; then \
+			run_step "prefill_v7 superchunk" ./prefill_v7/build/test_prefill_v7 "$(MODEL_DIR)" 19; \
 		fi; \
 	else \
 		echo ""; echo "[SKIP] prefill_v7/build/test_prefill_v7 (KIMI_PREFILL_V7=0)"; \

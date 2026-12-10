@@ -125,3 +125,26 @@ static inline SchedV7C1PrefillPass sched_v7_c1_prefill_pass(uint32_t pos, uint32
     }
     return merged;
 }
+
+#if KIMI_PREFILL_SUPERCHUNK
+// Extend an eligible 4K sharded pass with whole chunks from the original schedule.
+// All intermediate ends remain checkpoints. The short near-tail chunks continue
+// through the ordinary one-pass planner.
+static inline SchedV7C1PrefillPass sched_v7_c1_superchunk(SchedV7C1PrefillPass pass, uint32_t pos,
+                                                          uint32_t n_prompt, uint32_t chunk_m,
+                                                          const SchedV7C1MergeLimits& lim) {
+    if (chunk_m != 4096u || pass.len != chunk_m || pass.n_ckpt || pos < lim.min_start ||
+        pos % SCHED_V7_PLAN_PAGE_TOKENS != 0u) return pass;
+    const uint32_t first_end = pos + chunk_m;
+    const uint32_t limit = first_end <= lim.path_split && lim.path_split < lim.max_end
+                               ? lim.path_split : lim.max_end;
+    uint32_t end = first_end;
+    while (pass.n_ckpt < SCHED_V7_PLAN_MAX_CKPTS && end < limit && limit - end >= chunk_m &&
+           end < n_prompt && sched_v7_c1_prefill_chunk(end, n_prompt, n_prompt, chunk_m, false) == chunk_m) {
+        pass.ckpt[pass.n_ckpt++] = end;
+        pass.len += chunk_m;
+        end += chunk_m;
+    }
+    return pass;
+}
+#endif

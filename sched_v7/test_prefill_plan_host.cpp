@@ -3,6 +3,10 @@
 // The one-pass plan (sched_v7_c1_prefill_pass) registers the same page boundaries in fewer passes, takes one pass for
 // a follow-up whose suffix fits in one chunk, and keeps a cold prompt's chunks up to its last pass.
 #include "prefill_plan.h"
+#if KIMI_PREFILL_SUPERCHUNK
+#include "../comm_v5/prefill_reservation.h"
+#include <array>
+#endif
 
 #include <cstdio>
 #include <vector>
@@ -269,6 +273,48 @@ static void test_one_pass_limits() {
     }
 }
 
+#if KIMI_PREFILL_SUPERCHUNK
+static void test_prefill_reservation() {
+    struct Hello { uint32_t qpn[2][6]; };
+    std::array<Hello, 6> peers{};
+    for (auto& peer : peers) for (auto& rail : peer.qpn) for (auto& qp : rail) qp = 12345;
+    for (size_t r = 0; r < peers.size(); ++r) peers[r].qpn[0][r] = 3000;
+    CHECK(kimi::comm::prefill_reservation_mib(peers) == 3000);
+    for (size_t r = 0; r < peers.size(); ++r) {
+        peers[r].qpn[0][r] = 3224;
+        CHECK(kimi::comm::prefill_reservation_mib(peers) == 3224);
+        peers[r].qpn[0][r] = 0;
+        CHECK(kimi::comm::prefill_reservation_mib(peers) == 0);
+        peers[r].qpn[0][r] = 3000;
+    }
+}
+
+static void test_superchunks() {
+    unsigned covered = 0;
+    for (uint32_t pos : {0u, 2047u, 2048u, 4096u, 12288u, 20480u, 32001u, 253952u}) {
+        for (uint32_t left = 1u; left <= 24576u; ++left) {
+            const uint32_t n = pos + left;
+            auto p = sched_v7_c1_prefill_pass(pos, n, n, 4096u, false, &kEngineLimits);
+            auto w = sched_v7_c1_superchunk(p, pos, n, 4096u, kEngineLimits);
+            CHECK(sched_v7_c1_superchunk(p, pos, n, 1536u, kEngineLimits).len == p.len);
+            if (w.len == p.len) continue;
+            CHECK(w.n_ckpt <= 3u && w.n_ckpt > 0u && w.len == (1u + w.n_ckpt) * 4096u);
+            covered |= 1u << w.n_ckpt;
+            CHECK(pos >= kEngineLimits.min_start && pos + w.len <= kEngineLimits.max_end);
+            CHECK(pos + p.chunk > kEngineLimits.path_split || pos + w.len <= kEngineLimits.path_split);
+            for (uint32_t i = 0; i <= w.n_ckpt; ++i) {
+                const uint32_t at = pos + i * 4096u;
+                CHECK(sched_v7_c1_prefill_chunk(at, n, n, 4096u, false) == 4096u);
+                if (i) CHECK(w.ckpt[i - 1u] == at);
+            }
+        }
+    }
+    CHECK(covered == 14u);
+    auto p = sched_v7_c1_prefill_pass(20480u, 50000u, 50000u, 4096u, false, nullptr);
+    CHECK(sched_v7_c1_superchunk(p, 20480u, 50000u, 4096u, kEngineLimits).len == 16384u);
+}
+#endif
+
 int main() {
     test_aligned_starts_unchanged();
     test_unaligned_restarts_register_every_block();
@@ -277,6 +323,10 @@ int main() {
     test_one_pass_follow_ups();
     test_one_pass_cold_prompts();
     test_one_pass_limits();
+#if KIMI_PREFILL_SUPERCHUNK
+    test_prefill_reservation();
+    test_superchunks();
+#endif
     if (g_failures != 0) {
         std::fprintf(stderr, "test_prefill_plan_host: %d failure(s)\n", g_failures);
         return 1;

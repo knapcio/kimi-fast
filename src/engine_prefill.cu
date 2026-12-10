@@ -222,6 +222,12 @@ bool KimiEngine::ensure_pf_v7_ws() {
     pcfg.need_dspark_taps      = has_dspark_loaded();
     pcfg.world_size            = cfg.world_size;
     pcfg.sharded_kv_bulk_tmp   = sharded_kv;
+#if KIMI_PREFILL_SUPERCHUNK
+    pcfg.superchunk = pf_super_enabled;
+#if KIMI_PREFILL_SUPERCHUNK_CHECK
+    pf_v7_ws.moe_sc.check_rank = cfg.rank;
+#endif
+#endif
     return pf_v7_ws.alloc(pcfg);
 }
 
@@ -1125,8 +1131,15 @@ struct ShardedPrefillStep {
     bool use_bulk_kv = false;
     kimi_prefill_v7::ShardedBulkKvArgs bulk_kv{};
     uint32_t h_rank_cnts[COMM_V5_MAX_RANKS] = {};
+#if KIMI_PREFILL_SUPERCHUNK
+    std::vector<uint32_t>& h_rank_lps_vec = engine.pf_super_lps;
+    std::vector<uint32_t>& v_sr = engine.pf_super_sr;
+    std::vector<uint32_t>& v_pg = engine.pf_super_pg;
+    std::vector<uint32_t>& v_off = engine.pf_super_off;
+#else
     std::vector<uint32_t> h_rank_lps_vec;
     std::vector<uint32_t> v_sr, v_pg, v_off;
+#endif
 #endif
     uint32_t pf_sr[256] = {}, pf_pg[256] = {}, pf_off[256] = {};
 
@@ -1455,6 +1468,9 @@ struct ShardedPrefillStep {
         pargs.kda_ckpt_count = kda_ckpts->n;
         // The pass is kept only if no row-coupled fallback ran in it: trace the MoE fallback flags and the MLA paths.
         engine.pf_row_coupled = 0u;
+#if KIMI_PREFILL_SUPERCHUNK
+        engine.pf_segmented_flags = M > kimi_v7::MOE_V7_MAX_M;
+#endif
         pargs.out_row_coupled = &engine.pf_row_coupled;
         if (engine.pf_v7_ws.moe_sign_trace &&
             cudaMemsetAsync(engine.pf_v7_ws.moe_sign_trace, 0, size_t(KIMI_NUM_LAYERS) * 4u * sizeof(uint32_t),
@@ -2070,7 +2086,13 @@ KimiFastStatus KimiEngine::exec_prefill_sharded_v8(uint32_t sid, const uint32_t*
 #else
     const bool sh_use_v7 = false;
 #endif
-    const uint32_t max_sh_m = sh_use_v7 ? pf_v7_chunk_m : 256u;
+    uint32_t max_sh_m = sh_use_v7 ? pf_v7_chunk_m : 256u;
+#if defined(KIMI_HAS_PREFILL_V7) && KIMI_PREFILL_SUPERCHUNK
+    if (pf_super_enabled && M > max_sh_m && kda_ckpts && M <= kimi_v7::MOE_V7_SUPER_M &&
+        M % kimi_v7::MOE_V7_MAX_M == 0u && kda_ckpts->n + 1u == M / kimi_v7::MOE_V7_MAX_M) {
+        max_sh_m = M;
+    }
+#endif
     if (!sched || !rdma_enabled || ctx_pools.empty() || M == 0u || M > max_sh_m ||
         (kda_ckpts && kda_ckpts->n > 0u && (!sh_use_v7 || kda_ckpts->n > PrefillKdaCkpts::kMax))) {
         return KIMI_FAST_ERR_INVALID_ARG;

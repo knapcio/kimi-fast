@@ -13,9 +13,10 @@ CXXFLAGS  := -O3 -std=c++17 -I. -I$(CUDA_HOME)/include -fPIC -Wall -Wextra
 LDFLAGS   := -L$(CUDA_HOME)/lib64 -L$(CUDA_HOME)/lib64/stubs -lcuda -libverbs -lpthread
 
 # Build switches shared with libkimi_fast (passed by the top-level Makefile: -DKIMI_MOE_DOWN_Q1417=1 selects the
-# Q14.17 routed c_ms fold). A change of EXTRA_CXXFLAGS rebuilds the CUDA objects (build/extra_cxxflags.stamp).
+# Q14.17 routed c_ms fold). A change of EXTRA_CXXFLAGS rebuilds every object (build/extra_cxxflags.stamp).
 EXTRA_CXXFLAGS ?=
 NVCCFLAGS += $(EXTRA_CXXFLAGS)
+CXXFLAGS  += $(EXTRA_CXXFLAGS)
 FLAGS_STAMP := build/extra_cxxflags.stamp
 
 LIB_OBJS   := build/comm_proxy_v5.o build/comm_decode_v5.o build/comm_prefill_v5.o
@@ -33,7 +34,7 @@ $(FLAGS_STAMP): FORCE | build
 	@printf '%s\n' '$(EXTRA_CXXFLAGS)' | cmp -s - $@ || printf '%s\n' '$(EXTRA_CXXFLAGS)' > $@
 FORCE:
 
-build/comm_proxy_v5.o: comm_proxy_v5.cpp kimi_comm_v5.h | build
+build/comm_proxy_v5.o: comm_proxy_v5.cpp kimi_comm_v5.h prefill_reservation.h $(FLAGS_STAMP) | build
 	$(HOST_CXX) $(CXXFLAGS) -c $< -o $@
 
 build/comm_decode_v5.o: comm_decode_v5.cu comm_decode_v5.cuh kimi_comm_v5.h comm_ptx_v5.cuh ../include/kimi_ptx.cuh $(FLAGS_STAMP) | build

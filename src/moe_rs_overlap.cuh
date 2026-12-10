@@ -70,6 +70,12 @@ struct MoeRsOverlapState {
     bool                side_has_comm = true;
     // Set by pack_postwht: the Down accumulator still holds Q14.17 and is finalized straight into staging.
     const kimi_v7::MoeV7SignMeta* postwht = nullptr;
+#if KIMI_PREFILL_SUPERCHUNK_CHECK
+    // Test hook (KIMI_PREFILL_SUPERCHUNK_CHECK): sees the reduced owner rows in finish() before routed normalization.
+    using ReducedFn = void (*)(void*, const float* owner_rows, uint32_t rows, cudaStream_t);
+    void*               reduced_ctx  = nullptr;
+    ReducedFn           reduced_fn   = nullptr;
+#endif
 
     void send_slice(uint32_t col0, uint32_t cols, uint32_t slot, cudaStream_t cst) const {
         if (postwht) {
@@ -203,6 +209,9 @@ struct MoeRsOverlapState {
         *sc_live_mask = (1u << prev_slot) |
                        (has_prev2 ? (1u << prev2_slot) : 0u);
         *ga_live_mask = 0u;
+#if KIMI_PREFILL_SUPERCHUNK_CHECK
+        if (reduced_fn) reduced_fn(reduced_ctx, owner_rt, my_rt_rows, st);
+#endif
         if (my_rt_rows > 0u) {
             kimi::launch_routed_norm_quant(
                 owner_rt, norm, owner_fp8, owner_sc,

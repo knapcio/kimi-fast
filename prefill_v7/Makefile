@@ -140,7 +140,10 @@ build/test_prefill_v7: test_prefill_v7.cu test_moe_ab.cuh dense_mxfp8_v7.cuh kda
 		test_prefill_v7.cu $(MESH_TEST_OBJS) build/libkimi_prefill_v7.a $(MOE_AB_OBJS) $(REF_CU_OBJS) $(REF_CPP_OBJS) $(MESH_TEST_LIBS) $(LDFLAGS) -o $@
 
 test: build/test_prefill_v7
-	./build/test_prefill_v7
+	./build/test_prefill_v7 $(if $(MODEL_DIR),"$(MODEL_DIR)")
+ifeq ($(call kimi_switch_on,KIMI_PREFILL_SUPERCHUNK),1)
+	./build/test_prefill_v7 "$(or $(MODEL_DIR),/path/to/models/Kimi-K3.1-Pro-exlr8-k1p5)" 19
+endif
 
 clean:
 	rm -rf build
