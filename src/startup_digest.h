@@ -6,6 +6,7 @@
 // take identically has to appear here exactly: as a named field or a fixed bit, never as a hash that can collide.
 // The NVMe prefix-cache fingerprint hashes a canonicalised copy of the first kStartupDigestFingerprintBytes bytes
 // (the KIMIV807 layout) so settings that never change stored prefill state keep existing disk entries valid.
+#include "../include/kimi_prefill_dynk.h"
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
@@ -51,7 +52,7 @@ struct StartupDigest {
     int32_t  decode_split_shared;
     uint32_t batch_digest_interval;
     uint32_t batch_spec_cfg;
-    // ---- Fields below are compared at startup but never enter the NVMe fingerprint. ----
+    // ---- Fields below the hashed prefix are compared at startup. ----
     // C=1 verify-horizon cost model (spec_horizon.hpp), exact IEEE-754 bit patterns.
     uint32_t horizon_step_ms_bits;
     uint32_t horizon_row_ms_bits;
@@ -107,34 +108,61 @@ constexpr uint32_t kStartupConfigTurboPrefillFp8Mask  = 7u << kStartupConfigTurb
 // use_prefill_v7 bits 22..23: the routed-MoE FC1 variant the prefill runs (--turbo only, 0 = exact).
 constexpr uint32_t kStartupPrefillTurboFp8Shift = 22u;
 constexpr uint32_t kStartupPrefillTurboFp8Mask  = 3u << kStartupPrefillTurboFp8Shift;
-// --turbo Tensor-Core MLA attention (KIMI_TURBO_MLA_TC): compiled switch in config_flags bit 11 (startup-only
-// without --turbo); effective --turbo state in sched_ready bit 1 (kept in the NVMe fingerprint so cached KV/KDA
-// blocks never mix across builds).
-constexpr uint32_t kStartupConfigTurboMlaTc = 1u << 11u;
-constexpr uint32_t kStartupSchedTurboMlaTc  = 1u << 1u;
-// --turbo Tensor-Core DSA scoring (KIMI_TURBO_DSA_TC): compiled switch in config_flags bit 12 (startup-only
-// without --turbo); effective --turbo state in sched_ready bit 16 (kept in the NVMe fingerprint because top-k
-// selections can differ under BF16 tensor cores, changing committed KV/KDA states).
-constexpr uint32_t kStartupConfigTurboDsaTc = 1u << 12u;
-constexpr uint32_t kStartupSchedTurboDsaTc  = 1u << 16u;
-// --turbo single-pass FP16 KDA prefill (KIMI_TURBO_KDA_FP16): compiled switch in config_flags bit 13 (startup-only
-// without --turbo); effective --turbo state in use_prefill_v7 bit 24 (kept in the NVMe fingerprint so cached
-// KDA/KV states never mix across builds).
-constexpr uint32_t kStartupConfigTurboKdaFp16  = 1u << 13u;
-constexpr uint32_t kStartupPrefillTurboKdaFp16 = 1u << 24u;
-static_assert((kStartupConfigTurboPrefillFp8Mask & (kStartupConfigTurboCmsWide | kStartupConfigTurboBatchEdv |
-                                                    kStartupConfigMoeDownQ1417 | kStartupConfigTurboMlaTc |
-// --turbo algebraic FP16 B-table decode MoE FC1 (KIMI_TURBO_FC1_BTAB): compiled switch in config_flags bit 14
-// (startup-only without --turbo); effective --turbo state in sched_ready bit 31 (kept in the NVMe fingerprint so
-// cached KV/KDA blocks never mix across builds).
-constexpr uint32_t kStartupConfigTurboFc1Btab = 1u << 14u;
-constexpr uint32_t kStartupSchedTurboFc1Btab  = 1u << 31u;
-static_assert((kStartupConfigTurboPrefillFp8Mask & (kStartupConfigTurboCmsWide | kStartupConfigTurboBatchEdv |
-                                                    kStartupConfigMoeDownQ1417 | kStartupConfigTurboMlaTc |
-                                                    kStartupConfigTurboDsaTc | kStartupConfigTurboKdaFp16 |
-                                                    kStartupConfigTurboFc1Btab |
-                                                    (0xFFFFu << kStartupConfigOnePassForceRedoShift))) == 0u,
-              "config_flags bits of KIMI_TURBO_PREFILL_FP8 overlap other switches");
+// --turbo switches of package p151-turbo. Each has a config_flags bit (compiled in; set with or without --turbo, so
+// ranks built with different switch sets refuse to start together; config_flags is not in the NVMe fingerprint) and
+// an effective-state bit (non-zero only with --turbo) that the NVMe fingerprint keeps, so --turbo blocks computed with
+// one switch set never key the entries of another set, and default-mode blocks stay shared with the all-off build.
+// KIMI_TURBO_PREFILL_DYNK sets its config_flags bit only when effective (with --turbo); the fingerprint copy carries
+// it in use_prefill_v7 bit kStartupFingerprintTurboPrefillDynkBit (no live use_prefill_v7 bit uses it).
+//   KIMI_TURBO_MLA_TC     config_flags 11, sched_ready 1      tensor-core MLA attention (all seven kernels)
+//   KIMI_TURBO_DSA_TC     config_flags 12, sched_ready 16     tensor-core strided DSA scoring
+//   KIMI_TURBO_KDA_FP16   config_flags 13, use_prefill_v7 24  single-pass FP16 KDA WY prefill
+//   KIMI_TURBO_FC1_BTAB   config_flags 14, sched_ready 31     algebraic FP16 B-table decode MoE FC1
+//   KIMI_TURBO_PREFILL_DYNK config_flags 15 (effective only), fingerprint use_prefill_v7 bit 3: dynamic experts per
+//                         token in prefill
+constexpr uint32_t kStartupConfigTurboMlaTc       = 1u << 11u;
+constexpr uint32_t kStartupSchedTurboMlaTc        = 1u << 1u;
+constexpr uint32_t kStartupConfigTurboDsaTc       = 1u << 12u;
+constexpr uint32_t kStartupSchedTurboDsaTc        = 1u << 16u;
+constexpr uint32_t kStartupConfigTurboKdaFp16     = 1u << 13u;
+constexpr uint32_t kStartupPrefillTurboKdaFp16    = 1u << 24u;
+constexpr uint32_t kStartupConfigTurboFc1Btab     = 1u << 14u;
+constexpr uint32_t kStartupSchedTurboFc1Btab      = 1u << 31u;
+constexpr uint32_t kStartupConfigTurboPrefillDynK = 1u << 15u;
+constexpr uint32_t kStartupFingerprintTurboPrefillDynkBit = 3u;
+constexpr uint32_t startup_prefill_dynk_flag(bool turbo) {
+    return ((KIMI_TURBO_PREFILL_DYNK) && turbo) ? kStartupConfigTurboPrefillDynK : 0u;
+}
+
+// Every config_flags switch has its own bit.
+constexpr uint32_t kStartupConfigSwitchBits[] = {
+    kStartupConfigEnableDspark, kStartupConfigRemoteKvCache, kStartupConfigRemoteKvCacheCheck,
+    kStartupConfigRemoteKvCacheCorrupt, kStartupConfigOnePassForceRedo, kStartupConfigTurboCmsWide,
+    kStartupConfigTurboBatchEdv, kStartupConfigMoeDownQ1417, kStartupConfigTurboPrefillFp8Mask,
+    kStartupConfigTurboMlaTc, kStartupConfigTurboDsaTc, kStartupConfigTurboKdaFp16, kStartupConfigTurboFc1Btab,
+    kStartupConfigTurboPrefillDynK, 0xFFFFu << kStartupConfigOnePassForceRedoShift};
+constexpr bool startup_bits_disjoint(const uint32_t* bits, size_t n) {
+    uint32_t seen = 0u;
+    for (size_t i = 0; i < n; i++) {
+        if ((seen & bits[i]) != 0u) return false;
+        seen |= bits[i];
+    }
+    return true;
+}
+static_assert(startup_bits_disjoint(kStartupConfigSwitchBits,
+                                    sizeof(kStartupConfigSwitchBits) / sizeof(kStartupConfigSwitchBits[0])),
+              "two config_flags switches share a bit");
+// The --turbo effective bits must not alias a live bit of their fields (the host test checks the full tables).
+static_assert(((kStartupSchedTurboMlaTc | kStartupSchedTurboDsaTc | kStartupSchedTurboFc1Btab) &
+               ((1u << 0) | (1u << 2) | (0xFFu << 3) | (0x1Fu << 11) | (0x1Fu << 17) | (0xFFu << 22) |
+                (1u << kStartupFingerprintMoeDownQ1417Bit))) == 0u,
+              "a --turbo sched_ready bit aliases a live or fingerprint-only sched_ready bit");
+static_assert(((kStartupPrefillTurboKdaFp16 | (1u << kStartupFingerprintTurboPrefillDynkBit)) &
+               ((1u << 0) | (1u << 1) | (7u << 5) | (0xFFu << 8) | (0x1Fu << 16) | (1u << 21) |
+                kStartupPrefillTurboFp8Mask | (15u << 25) | (1u << 30) | (1u << 31))) == 0u,
+              "a --turbo use_prefill_v7 bit aliases a live use_prefill_v7 bit");
+static_assert((kStartupPrefillTurboKdaFp16 & (1u << kStartupFingerprintTurboPrefillDynkBit)) == 0u,
+              "KIMI_TURBO_KDA_FP16 and KIMI_TURBO_PREFILL_DYNK share a use_prefill_v7 bit");
 
 constexpr size_t kStartupDigestFingerprintBytes = offsetof(StartupDigest, horizon_step_ms_bits);
 static_assert(kStartupDigestFingerprintBytes == 136u, "the NVMe fingerprint covers exactly the KIMIV807 layout");
@@ -196,6 +224,11 @@ inline StartupDigest startup_digest_fingerprint_input(const StartupDigest& d, co
     StartupDigest fp = d;
     fp.magic          = KIMI_V8_NVME_FP_MAGIC;
     fp.use_prefill_v7 &= ~((1u << 1u) | (1u << 26u) | (1u << 27u) | (1u << 29u) | (1u << 30u) | (1u << 31u));
+    // --turbo KIMI_TURBO_PREFILL_DYNK (config_flags bit 15, effective only): other prefilled blocks before the
+    // protected tail, so the fingerprint copy carries it in use_prefill_v7 bit 3.
+    if ((d.config_flags & kStartupConfigTurboPrefillDynK) != 0u) {
+        fp.use_prefill_v7 |= 1u << kStartupFingerprintTurboPrefillDynkBit;
+    }
     fp.dspark_loaded  &= 1u;  // preserves the H-2 fingerprint for the same environment overrides
     fp.kv_pool_tokens = k.kv_pool_tokens;
     fp.spec_budget_B  = k.spec_budget_B;

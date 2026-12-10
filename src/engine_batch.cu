@@ -1,5 +1,6 @@
 // engine_batch.cu — Continuous batching, sched_v7 sync, sharded KV & Unique-Union compact RDMA
 #include "engine_state.h"
+#include "../include/kimi_prefill_dynk.cuh"
 #include "../comm_v5/comm_decode_v5.cuh"
 
 #include <cuda.h>
@@ -5828,6 +5829,23 @@ struct BatchStep::Recorder {
         return true;
     }
 
+#if KIMI_TURBO_PREFILL_DYNK
+    bool filter_prefill_sequences(uint32_t layer) {
+        if (!engine.turbo || !step.n_pf || !prefill_dynk::eligible_layer(layer)) return true;
+        for (uint32_t i = 0; i < step.S; ++i) {
+            const auto& seq = step.batch.seqs[i];
+            const uint32_t prompt_len = uint32_t(engine.batch_seqs[seq.seq_id].prompt_tokens.size());
+            const uint32_t rows = prefill_dynk::sequence_rows(seq.is_prefill, seq.row_count,
+                                                               step.seq_prev_pos[i], prompt_len);
+            if (!rows) continue;
+            const uint32_t offset = seq.row_start * KIMI_TOP_K;
+            if (!prefill_dynk::filter(ba.readback->router_ids + offset, ba.topk_gates + offset, rows, layer, st))
+                return fail_body("dynk_prefill", layer, int32_t(KIMI_BATCH_ERR_CUDA));
+        }
+        return true;
+    }
+#endif
+
     bool record_moe_dispatch(const LoadedLayer& L, uint32_t l) {
         if (engine.tp6_sharded_moe_dense) {
             // Phase 2a B2: Overlap local router Top-16 on stream_side with down_proj on stream_main!
@@ -5863,7 +5881,11 @@ struct BatchStep::Recorder {
                 return fail_body("down_proj_gemm", l, int32_t(KIMI_BATCH_ERR_CUDA));
             }
         }
+#if KIMI_TURBO_PREFILL_DYNK
+        return filter_prefill_sequences(l);
+#else
         return true;
+#endif
     }
 
     // 17..64 verify rows. Every row's top-16 picks are grouped once, so an active expert

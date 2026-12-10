@@ -13,6 +13,7 @@
 #pragma once
 
 #include "../include/kimi_fast.h"
+#include "../include/kimi_prefill_dynk.h"
 #include "../include/kimi_kernels.cuh"
 #include "../include/kimi_loader.h"
 #include "../ctx_v6/kimi_ctx_v6.h"
@@ -406,5 +407,11 @@ KimiFastStatus exec_prefill_chunk_v7(
     bool is_last_chunk,
     bool need_head,
     uint32_t* out_next_token);
+
+#if KIMI_TURBO_PREFILL_DYNK
+KimiFastStatus exec_prefill_chunk_v7(
+    PrefillV7Workspace& ws, const PrefillV7RunArgs& args, const uint32_t* h_tokens, uint32_t M,
+    uint32_t start_pos, bool is_last_chunk, bool need_head, uint32_t* out_next_token, uint32_t dynk_rows);
+#endif
 
 }  // namespace kimi_prefill_v7

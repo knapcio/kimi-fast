@@ -113,6 +113,11 @@ LDFLAGS   := -L$(CUDA_LIB) -lcuda -libverbs -lpthread -lgomp
 #        once per layer and scales each kb tile's FP32 accumulator by m_gate / m_up, with cp.async weight overlap;
 #        default 0 = not compiled; StartupDigest config_flags bit 14, sched_ready bit 31 in the NVMe fingerprint;
 #        src/moe_fc1_btab.cuh, src/kernels_moe_trellis.cu, build/test_fc1_btab_ab)
+#   make EXTRA_CXXFLAGS=-DKIMI_TURBO_PREFILL_DYNK=1 (--turbo only, lossy: prefill MoE on layers 9..84 before the final
+#        256 prompt positions keeps 4 or 8 experts carrying >= 7/8 of the gate mass, else 16, renormalized; prefix cache
+#        and NVMe share only blocks before that tail; default 0 = not compiled; StartupDigest config_flags bit 15 (with
+#        --turbo), use_prefill_v7 bit 3 of the NVMe fingerprint copy; include/kimi_prefill_dynk.h,
+#        test_prefill_v7 test 16)
 # Stack s151 (single quotes: make, not the shell, expands the variables):
 #   make 'EXTRA_CXXFLAGS=$(STACK151_LOSSLESS_FLAGS)' build/libkimi_fast.so
 #   make 'EXTRA_CXXFLAGS=$(STACK151_SIEVED_FLAGS)' build/libkimi_fast.so
@@ -132,6 +137,12 @@ STACK151_SIEVED_FLAGS   := -DKIMI_MLA_SMEM_PITCH17=1 -DKIMI_MLA_KEY_TILES=1 -DKI
                            -DKIMI_DSPARK_GQA_TILED=1 -DKIMI_DSPARK_EPILOGUE_FUSED=1 -DKIMI_PREFILL_DOWN_TRANSPOSED=1
 # STACK151_TURBO_FLAGS: the --turbo switches of the stack (active only with --turbo; lossy or startup-agreement bits).
 STACK151_TURBO_FLAGS    := -DKIMI_TURBO_CMS_WIDE=1 -DKIMI_TURBO_BATCH_EDV=1 -DKIMI_TURBO_PREFILL_FP8=1
+# P151_TURBO_FLAGS: every --turbo switch (the stack's and package p151-turbo's). Without --turbo the engine takes the
+# default launches of a build without them; KIMI_TURBO_PREFILL_DYNK composes with KIMI_TURBO_PREFILL_FP8 (fewer pairs,
+# FP8 FC1 on the rest) and KIMI_TURBO_FC1_BTAB with KIMI_TURBO_BATCH_EDV / KIMI_MOE_FC1_DBUF / KIMI_MOE_DOWN_Q1417.
+#   make 'EXTRA_CXXFLAGS=$(STACK151_SIEVED_FLAGS) $(P151_TURBO_FLAGS)' build/libkimi_fast.so
+P151_TURBO_FLAGS        := $(STACK151_TURBO_FLAGS) -DKIMI_TURBO_MLA_TC=1 -DKIMI_TURBO_DSA_TC=1 -DKIMI_TURBO_KDA_FP16=1 \
+                           -DKIMI_TURBO_FC1_BTAB=1 -DKIMI_TURBO_PREFILL_DYNK=1
 # A change of EXTRA_CXXFLAGS rebuilds the objects (build/extra_cxxflags.stamp).
 EXTRA_CXXFLAGS ?=
 NVCCFLAGS += $(EXTRA_CXXFLAGS)
@@ -222,7 +233,10 @@ SUB_EXTRA = EXTRA_CXXFLAGS="$(EXTRA_CXXFLAGS)"
 
 src/engine_api.o src/engine_batch.o src/engine_decode.o src/engine_prefill.o: spec_boost_v7/copy_index.hpp spec_boost_v7/seq_irls.hpp \
 	spec_boost_v7/c1_draft_prime.hpp spec_boost_v7/session_history.hpp spec_boost_v7/seq_sam.hpp src/engine_state.h \
-	src/startup_digest.h src/remote_kv_cache.h src/uu_bitmap.h
+	src/startup_digest.h src/remote_kv_cache.h src/uu_bitmap.h include/kimi_prefill_dynk.h
+src/kimi_prefill_v7_bridge.o src/kimi_prefill_v7_replica.o: include/kimi_prefill_dynk.h
+src/engine_prefill.o src/kimi_prefill_v7_bridge.o: src/prefill_moe_dispatch.cuh
+src/engine_batch.o src/engine_prefill.o src/kimi_prefill_v7_bridge.o: include/kimi_prefill_dynk.cuh
 src/engine_api.o: spec_boost_v7/spec_horizon.hpp dspark_tree/dspark_passes.h
 src/engine_batch.o: src/uu_overlap_probe.h src/uu_union.cuh
 
@@ -252,7 +266,7 @@ $(PACK_LIB): pack_v6/kimi_pack_v6.h pack_v6/kimi_packer_v6.cpp pack_v6/kimi_fast
 	$(MAKE) -C pack_v6 CUDA_HOME="$(CUDA_HOME)" NVCC="$(NVCC)" CUDA_INC="$(CUDA_INC)" CUDA_LIB="$(CUDA_LIB)" libkimi_pack_v6.a
 
 # The Tree-DFS schedule switches also reach the batched Tree-KDA in sched_v7, which keeps its own flag stamp.
-$(SCHED_LIB): FORCE include/kimi_ptx.cuh include/kimi_fast.h include/kimi_kda_tree.cuh include/kimi_kda_tree_dfs.cuh include/kimi_kernels.cuh sched_v7/sched_page.h sched_v7/sched_v7.h sched_v7/sched_internal.h sched_v7/seq_pool.cpp sched_v7/prefix_cache.cpp sched_v7/batch_sched.cpp sched_v7/batched_kda_swap.cu
+$(SCHED_LIB): FORCE include/kimi_prefill_dynk.h include/kimi_ptx.cuh include/kimi_fast.h include/kimi_kda_tree.cuh include/kimi_kda_tree_dfs.cuh include/kimi_kernels.cuh sched_v7/sched_page.h sched_v7/sched_v7.h sched_v7/sched_internal.h sched_v7/seq_pool.cpp sched_v7/prefix_cache.cpp sched_v7/batch_sched.cpp sched_v7/batched_kda_swap.cu
 	$(MAKE) -C sched_v7 CUDA_HOME="$(CUDA_HOME)" NVCC="$(NVCC)" CUDA_INC="$(CUDA_INC)" CUDA_LIB="$(CUDA_LIB)" $(SUB_EXTRA) libkimi_sched_v7.a
 
 $(NVME_CACHE_LIB): nvme_cache_v8/kimi_nvme_cache.h nvme_cache_v8/nvme_cache.cpp
@@ -300,7 +314,7 @@ build/test_compact_expert_scales: bench/test_compact_expert_scales.cu $(LIB_OBJS
 build/test_decode_moe_wht: bench/test_decode_moe_wht.cu src/kernels_moe_trellis.o src/moe_decode_wht.o $(PREFILL_V7_LIB) $(COMM_LIB) | build
 	$(NVCC) $(NVCCFLAGS) bench/test_decode_moe_wht.cu src/kernels_moe_trellis.o src/moe_decode_wht.o $(PREFILL_V7_LIB) $(COMM_LIB) $(LDFLAGS) -o $@
 
-build/test_fc1_btab_ab: bench/test_fc1_btab_ab.cu src/kernels_moe_trellis.cu src/moe_fc1_btab.cuh src/moe_decode_wht.o $(PREFILL_V7_LIB) | build
+build/test_fc1_btab_ab: bench/test_fc1_btab_ab.cu src/kernels_moe_trellis.cu src/moe_fc1_btab.cuh src/moe_decode_wht.o $(PREFILL_V7_LIB) $(FLAGS_STAMP) | build
 	$(NVCC) $(NVCCFLAGS) -Isrc bench/test_fc1_btab_ab.cu src/moe_decode_wht.o $(PREFILL_V7_LIB) $(LDFLAGS) -o $@
 
 # Opt-in --turbo Foveated-EDV MoE filter: host-reference exactness (renorm on / off), row 0 0-ULP, disarm parity; with
@@ -336,8 +350,8 @@ build/test_z2b_engine_wire: bench/test_z2b_engine_wire.cu $(Z2B_HDRS) $(LIB_OBJS
 	$(NVCC) $(NVCCFLAGS) -Ipack_v6 bench/test_z2b_engine_wire.cu $(LIB_OBJS) $(ALL_LIBS) $(LDFLAGS) -o $@
 
 # StartupDigest layout, pass-band / horizon encodings and the pinned default NVMe fingerprint input (no GPU).
-build/test_startup_digest_host: bench/test_startup_digest_host.cpp src/startup_digest.h nvme_cache_v8/nvme_cache.cpp nvme_cache_v8/kimi_nvme_cache.h | build
-	$(CXX) -O2 -std=c++17 -Wall -Wextra -Isrc -Invme_cache_v8 bench/test_startup_digest_host.cpp nvme_cache_v8/nvme_cache.cpp -lpthread -o $@
+build/test_startup_digest_host: bench/test_startup_digest_host.cpp src/startup_digest.h include/kimi_prefill_dynk.h $(FLAGS_STAMP) nvme_cache_v8/nvme_cache.cpp nvme_cache_v8/kimi_nvme_cache.h | build
+	$(CXX) -O2 -std=c++17 -Wall -Wextra $(EXTRA_CXXFLAGS) -Isrc -Invme_cache_v8 bench/test_startup_digest_host.cpp nvme_cache_v8/nvme_cache.cpp -lpthread -o $@
 
 build/test_gb10_carveout: bench/test_gb10_carveout.cu src/gb10_carveout.h src/gb10_carveout.o | build
 	$(NVCC) $(NVCCFLAGS) bench/test_gb10_carveout.cu src/gb10_carveout.o $(LDFLAGS) -o $@

@@ -3,6 +3,7 @@
 // keyed by (parent_id, 128-bit block hash, exact 256-token memcmp, model_precision_id),
 // with LRU eviction of unreferenced leaf blocks under explicit memory pressure!
 #include "sched_internal.h"
+#include "../include/kimi_prefill_dynk.h"
 
 #include <algorithm>
 #include <cstring>
@@ -11,6 +12,12 @@
 #include <memory>
 #include <new>
 #include <tuple>
+
+#if KIMI_TURBO_PREFILL_DYNK
+void sched_v7_enable_dynk_prefill(SchedEngine* eng) {
+    eng->dynk_prefill = true;
+}
+#endif
 
 namespace kimi::sched {
 
@@ -63,6 +70,9 @@ SchedPrefixMatch prefix_cache_lookup_and_pin(
     // 1 token OR match full blocks up to (prompt_len - 1) / 256 so the final prompt token always
     // executes to produce the first next-token logit cleanly (matching standard LM serving)!
     uint32_t max_blocks = (prompt_len > 1u) ? ((prompt_len - 1u) >> SCHED_PAGE_SHIFT) : 0u;
+#if KIMI_TURBO_PREFILL_DYNK
+    max_blocks = std::min(max_blocks, prefill_dynk::cache_limit(eng->dynk_prefill, prompt_len) >> SCHED_PAGE_SHIFT);
+#endif
     uint64_t cur_parent = 0ull;
     uint64_t tick = ++eng->prefix_cache.tick;
 
@@ -542,6 +552,9 @@ void prefix_cache_register_completed_blocks(
     // sched_v7_seq_disable_prefix_publish (--turbo Foveated-EDV draft rows committed): the sequence's KV pages and
     // KDA checkpoints from here on depend on its own draft tree, so they are never published as an exact prefix.
     if (seq.no_prefix_publish) return;
+#if KIMI_TURBO_PREFILL_DYNK
+    if (seq.committed_pos > prefill_dynk::cache_limit(eng->dynk_prefill, seq.prompt_len)) return;
+#endif
 
     uint32_t completed_blocks = seq.committed_pos >> SCHED_PAGE_SHIFT;
     if (completed_blocks <= seq.prefix_cached_blocks) return;

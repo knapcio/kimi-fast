@@ -1,6 +1,7 @@
 // kimi_prefill_v7_bridge.cu — Complete High-Throughput M <= 4096 Prefill Engine Bridge
 #include "../sched_v7/sched_page.h"
 #include "kimi_prefill_v7_bridge.h"
+#include "prefill_moe_dispatch.cuh"
 #include "../include/kimi_comm_v5_ext.h"
 #include "../comm_v5/comm_prefill_v5.cuh"
 #include "../comm_v5/comm_ptx_v5.cuh"
@@ -2426,6 +2427,9 @@ struct PrefillChunk {
     bool is_last_chunk;
     bool need_head;
     uint32_t* out_next_token;
+#if KIMI_TURBO_PREFILL_DYNK
+    uint32_t dynk_rows{};
+#endif
     PrefillCollectives collectives{ws, args};
 
     bool sharded_mla{};
@@ -2516,6 +2520,9 @@ struct PrefillChunk {
         if (!ws.initialized || !args.layers || args.num_layers == 0u || !args.embed_table || !h_tokens) {
             return KIMI_FAST_ERR_INVALID_ARG;
         }
+#if KIMI_TURBO_PREFILL_DYNK
+        if (dynk_rows > M) return KIMI_FAST_ERR_INVALID_ARG;
+#endif
         if (M == 0u || M > ws.cfg.max_chunk_m) return KIMI_FAST_ERR_INVALID_ARG;
         if (args.kda_ckpt_count > PrefillV7RunArgs::kKdaCkptMax ||
             (args.moe_sign_trace && args.num_layers > KIMI_NUM_LAYERS)) {
@@ -5384,6 +5391,9 @@ struct PrefillChunk {
         tmr->record(prof ? prof->ms_moe_k1p5 : dummy_ms, [&]() {
             if (L.moe_tp6_buf.ptr) {
                 ok = kimi_v7::launch_moe_prefill_v7(
+#if KIMI_TURBO_PREFILL_DYNK
+                    l, dynk_rows,
+#endif
                     ws.down_lat, ws.topk_ids, ws.topk_gates,
                     static_cast<const uint8_t*>(L.moe_tp6_buf.ptr),
                     ws.moe_f32, M, ws.moe_sc, st,
@@ -5743,7 +5753,19 @@ KimiFastStatus exec_prefill_chunk_v7(
                                      bool need_head,
                                      uint32_t* out_next_token)
 {
+#if KIMI_TURBO_PREFILL_DYNK
+    return exec_prefill_chunk_v7(ws, args, h_tokens, M, start_pos, is_last_chunk, need_head, out_next_token, 0u);
+}
+
+KimiFastStatus exec_prefill_chunk_v7(
+    PrefillV7Workspace& ws, const PrefillV7RunArgs& args, const uint32_t* h_tokens, uint32_t M,
+    uint32_t start_pos, bool is_last_chunk, bool need_head, uint32_t* out_next_token, uint32_t dynk_rows)
+{
+#endif
     PrefillChunk chunk{ws, args, h_tokens, M, start_pos, is_last_chunk, need_head, out_next_token};
+#if KIMI_TURBO_PREFILL_DYNK
+    chunk.dynk_rows = dynk_rows;
+#endif
     (void)kimi::attn_res_take_launch_error();  // drop errors latched before this chunk
     auto rc = chunk.validate_chunk();
     if (rc != KIMI_FAST_OK) return rc;

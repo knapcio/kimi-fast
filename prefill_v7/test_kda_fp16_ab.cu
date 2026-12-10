@@ -9,6 +9,7 @@
 //
 // Build & run:
 //   make -C prefill_v7 build/test_kda_fp16_ab && ./prefill_v7/build/test_kda_fp16_ab [runs (default 15)]
+#undef KIMI_TURBO_KDA_FP16  // the A/B always compiles the FP16 arm, whatever EXTRA_CXXFLAGS says
 #define KIMI_TURBO_KDA_FP16 1
 #define KIMI_KDA_FP16_AB_TEST 1
 

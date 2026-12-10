@@ -10,6 +10,7 @@
 //
 // Build & run:
 //   make build/test_fc1_btab_ab && ./build/test_fc1_btab_ab [runs (default 15)]
+#undef KIMI_TURBO_FC1_BTAB  // the A/B always compiles the B-table arm, whatever EXTRA_CXXFLAGS says
 #define KIMI_TURBO_FC1_BTAB 1
 #define KIMI_FC1_BTAB_AB_TEST 1
 

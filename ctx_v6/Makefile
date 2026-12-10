@@ -56,11 +56,11 @@ test_ctx_v6_smem_ab: test_ctx_v6_smem_ab.cu dsa_indexer.cu tree_mla_paged.cu ../
 
 test_ctx_v6_mla_tc_ab: test_ctx_v6_mla_tc_ab.cu tree_mla_paged.cu ../src/kernels_kda_mla.cu ctx_v6_bounds.cuh \
                        kimi_ctx_v6.h ../include/kimi_fast.h ../include/kimi_mla_smem.cuh \
-                       ../include/kimi_mla_key_tiles.cuh ../include/kimi_mla_tc.cuh ../include/kimi_ptx.cuh
+                       ../include/kimi_mla_key_tiles.cuh ../include/kimi_mla_tc.cuh ../include/kimi_ptx.cuh $(FLAGS_STAMP)
 	$(NVCC) $(NVCCFLAGS) test_ctx_v6_mla_tc_ab.cu $(LDFLAGS) -o $@
 
 test_ctx_v6_dsa_tc_ab: test_ctx_v6_dsa_tc_ab.cu dsa_indexer.cu ctx_v6_bounds.cuh kimi_ctx_v6.h ../include/kimi_fast.h \
-                       ../include/kimi_ptx.cuh
+                       ../include/kimi_ptx.cuh $(FLAGS_STAMP)
 	$(NVCC) $(NVCCFLAGS) test_ctx_v6_dsa_tc_ab.cu $(LDFLAGS) -o $@
 
 clean:

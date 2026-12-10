@@ -28,6 +28,7 @@
 #include <cstring>
 #include <string>
 #include <utility>
+#include <vector>
 
 namespace {
 
@@ -275,6 +276,41 @@ void test_fingerprint_pinned() {
     CHECK(zero, "startup-only fields survive in the fingerprint copy");
     CHECK(fingerprint_crc(d) == kDefaultFingerprintCrc, "default fingerprint crc 0x%08x, pinned 0x%08x",
           fingerprint_crc(d), kDefaultFingerprintCrc);
+}
+
+void test_turbo_prefill_dynk() {
+    std::printf("[TEST] --turbo dynamic experts per token in prefill: agreement bit, NVMe fingerprint, eligibility\n");
+    using namespace kimi::prefill_dynk;
+    const bool enabled = KIMI_TURBO_PREFILL_DYNK != 0;
+    const StartupDigest base = default_build_digest();
+    StartupDigest plain = base;
+    plain.config_flags |= kimi::startup_prefill_dynk_flag(false);
+    CHECK(!std::memcmp(&base, &plain, sizeof(base)), "default-mode agreement bytes changed");
+    StartupDigest turbo = base;
+    turbo.sched_ready |= 1u << 15;
+    StartupDigest variant = turbo;
+    variant.config_flags |= kimi::startup_prefill_dynk_flag(true);
+    CHECK((variant.config_flags ^ turbo.config_flags) == (enabled ? kimi::kStartupConfigTurboPrefillDynK : 0u),
+          "incorrect turbo agreement bit");
+    CHECK(same_fingerprint_input(turbo, variant) == !enabled &&
+          (fingerprint_crc(turbo) != fingerprint_crc(variant)) == enabled, "incorrect turbo cache key");
+    CHECK(!eligible_rows(false, 4096u, 8192u) && !eligible_rows(true, 256u, 256u) &&
+          eligible_rows(true, 256u, 257u) == (enabled ? 1u : 0u) &&
+          eligible_rows(true, 4096u, 4113u) == (enabled ? 3857u : 0u) &&
+          eligible_rows(true, 1024u, 8192u) == (enabled ? 1024u : 0u), "incorrect eligible prefix");
+    CHECK(sequence_rows(true, 64u, 3808u, 4096u) == (enabled ? 32u : 0u) &&
+          !sequence_rows(false, 8u, 64u, 4096u) && !sequence_rows(true, 8u, 4096u, 3072u),
+          "incorrect mixed prefill/decode eligibility");
+    CHECK(cache_limit(true, 4097u) == (enabled ? 3841u : UINT32_MAX) &&
+          cache_limit(true, 8192u) == (enabled ? 7936u : UINT32_MAX) &&
+          cache_limit(true, 256u) == (enabled ? 0u : UINT32_MAX) &&
+          cache_limit(false, 4097u) == UINT32_MAX, "incorrect prefix cache limit");
+    CHECK(!eligible_layer(8u) && eligible_layer(9u) && eligible_layer(84u) && !eligible_layer(85u),
+          "incorrect edge layer guard");
+    const float lower = std::nextafter(0.875f, 0.0f);
+    CHECK(keep_count(0.875f, 1.0f, 1.0f) == 4u && keep_count(lower, 0.875f, 1.0f) == 8u &&
+          keep_count(0.5f, lower, 1.0f) == 16u && keep_count(0.0f, 0.0f, 0.0f) == 16u,
+          "incorrect retained mass boundary");
 }
 
 void test_fingerprint_invariance() {
@@ -557,6 +593,7 @@ void test_switch_bit_table() {
         {"KIMI_TURBO_DSA_TC compiled", 0, kimi::kStartupConfigTurboDsaTc, 0},
         {"KIMI_TURBO_KDA_FP16 compiled", 0, kimi::kStartupConfigTurboKdaFp16, 0},
         {"KIMI_TURBO_FC1_BTAB compiled", 0, kimi::kStartupConfigTurboFc1Btab, 0},
+        {"KIMI_TURBO_PREFILL_DYNK effective", 0, kimi::kStartupConfigTurboPrefillDynK, 1},
         {"sched_ready fixed (sched, batch budget, repack, KDA inter48, MoE WHT)", 1,
          1u | (1u << 2) | (1u << 11) | (1u << 12) | (1u << 13) | (1u << 14), -1},
         {"KIMI_TURBO_MLA_TC effective", 1, kimi::kStartupSchedTurboMlaTc, 1},
@@ -579,6 +616,7 @@ void test_switch_bit_table() {
         {"KIMI_PREFILL_ONE_PASS", 2, 1u << 1, 0},
         {"KIMI_TURBO_PREFILL_FP8 effective", 2, kimi::kStartupPrefillTurboFp8Mask, 1},
         {"KIMI_TURBO_KDA_FP16 effective", 2, kimi::kStartupPrefillTurboKdaFp16, 1},
+        {"KIMI_TURBO_PREFILL_DYNK (fingerprint copy only)", 2, 1u << kimi::kStartupFingerprintTurboPrefillDynkBit, -1},
     };
     constexpr size_t n = sizeof(table) / sizeof(table[0]);
     for (size_t i = 0; i < n; i++) {
@@ -604,6 +642,53 @@ void test_switch_bit_table() {
     CHECK((base.sched_ready & (1u << kimi::kStartupFingerprintMoeDownQ1417Bit)) == 0u &&
               (fq.sched_ready & (1u << kimi::kStartupFingerprintMoeDownQ1417Bit)) != 0u,
           "Q14.17 fingerprint bit");
+    // Likewise KIMI_TURBO_PREFILL_DYNK reaches use_prefill_v7 bit 3 only in the fingerprint copy.
+    StartupDigest dk = base;
+    dk.config_flags |= kimi::kStartupConfigTurboPrefillDynK;
+    const StartupDigest fdk = kimi::startup_digest_fingerprint_input(dk, default_cache_key());
+    const StartupDigest fb  = kimi::startup_digest_fingerprint_input(base, default_cache_key());
+    CHECK((base.use_prefill_v7 & (1u << kimi::kStartupFingerprintTurboPrefillDynkBit)) == 0u &&
+              (fb.use_prefill_v7 & (1u << kimi::kStartupFingerprintTurboPrefillDynkBit)) == 0u &&
+              (fdk.use_prefill_v7 & (1u << kimi::kStartupFingerprintTurboPrefillDynkBit)) != 0u,
+          "KIMI_TURBO_PREFILL_DYNK fingerprint bit");
+}
+
+// Package p151-turbo: every switch compiled in but no --turbo keeps the default NVMe fingerprint (the default path is
+// the all-off path), and under --turbo every subset of the five switches keys its own NVMe entries.
+void test_p151_turbo_switch_sets() {
+    std::printf("[TEST] p151-turbo switch sets: default mode shares the fingerprint, --turbo subsets never do\n");
+    const StartupDigest def = default_build_digest();
+    StartupDigest built = def;
+    built.config_flags |= kimi::kStartupConfigTurboMlaTc | kimi::kStartupConfigTurboDsaTc |
+                          kimi::kStartupConfigTurboKdaFp16 | kimi::kStartupConfigTurboFc1Btab;
+    CHECK(same_fingerprint_input(built, def), "compiled switches without --turbo change the NVMe fingerprint");
+    struct Eff { uint32_t config, sched, prefill; };
+    const Eff eff[] = {
+        {kimi::kStartupConfigTurboMlaTc, kimi::kStartupSchedTurboMlaTc, 0u},
+        {kimi::kStartupConfigTurboDsaTc, kimi::kStartupSchedTurboDsaTc, 0u},
+        {kimi::kStartupConfigTurboKdaFp16, 0u, kimi::kStartupPrefillTurboKdaFp16},
+        {kimi::kStartupConfigTurboFc1Btab, kimi::kStartupSchedTurboFc1Btab, 0u},
+        {kimi::kStartupConfigTurboPrefillDynK, 0u, 0u},
+    };
+    constexpr uint32_t n = sizeof(eff) / sizeof(eff[0]);
+    std::vector<uint32_t> crcs;
+    for (uint32_t set = 0u; set < (1u << n); set++) {
+        StartupDigest d = def;
+        d.sched_ready |= (1u << 15) | (2u << 22);  // --turbo, HYBRID profile
+        for (uint32_t i = 0u; i < n; i++) {
+            if ((set & (1u << i)) == 0u) continue;
+            d.config_flags |= eff[i].config;
+            d.sched_ready |= eff[i].sched;
+            d.use_prefill_v7 |= eff[i].prefill;
+        }
+        crcs.push_back(fingerprint_crc(d));
+        CHECK(!same_fingerprint_input(d, def), "--turbo set 0x%02x shares NVMe entries with the default build", set);
+    }
+    for (uint32_t a = 0u; a < crcs.size(); a++) {
+        for (uint32_t b = a + 1u; b < crcs.size(); b++) {
+            CHECK(crcs[a] != crcs[b], "--turbo sets 0x%02x and 0x%02x share an NVMe fingerprint", a, b);
+        }
+    }
 }
 
 // The KV pool the fingerprint records on a RAM-clipped boot ignores the C=1 KV cache arena (transport only): the same
@@ -662,6 +747,7 @@ int main() {
     test_horizon_collision();
     test_dspark_prior();
     test_fingerprint_pinned();
+    test_turbo_prefill_dynk();
     test_fingerprint_invariance();
     test_cache_pool_tokens_transport_only();
     test_default_vs_variant_builds();
@@ -671,6 +757,7 @@ int main() {
     test_turbo_kda_fp16();
     test_turbo_fc1_btab();
     test_switch_bit_table();
+    test_p151_turbo_switch_sets();
     test_mismatch_report();
     if (g_fail) {
         std::printf("test_startup_digest_host: %d check(s) FAILED\n", g_fail);

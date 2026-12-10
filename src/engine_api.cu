@@ -1083,6 +1083,9 @@ struct EngineInit {
                              cfg->rank, sc.kv_phys_pages, sc.kda_slab_slots, sc.world_size);
                 eng->sched = nullptr;
             } else {
+#if KIMI_TURBO_PREFILL_DYNK
+                if (eng->turbo) sched_v7_enable_dynk_prefill(eng->sched);
+#endif
                 sched_v7_set_inplace_non_speculative(eng->sched, 1u);
                 sched_v7_set_lockstep_reclaim(eng->sched, eng->has_ctrl ? 1u : 0u);
             }
@@ -1239,7 +1242,7 @@ struct EngineInit {
         return exchange_startup_digest();
     }
 
-    // Startup-only fields after the KIMIV807 layout (startup_digest.h); none of them enters the NVMe fingerprint.
+    // Agreement fields after the KIMIV807 prefix (startup_digest.h).
     void fill_digest_extension() {
         // Compile-time horizon cost model (KIMI_HORIZON_*): ranks must pick the same verify widths. spec_horizon.hpp is
         // header-only and this translation unit is the only one in the library that instantiates it
@@ -1256,6 +1259,9 @@ struct EngineInit {
         // Configured switches whose effective state is compared elsewhere: enable_dspark gates C=1 drafting and the
         // wide-copy dispatch (copy_rows) even on ranks without a loaded drafter.
         local_d.config_flags = (cfg->enable_dspark != 0u) ? kimi::kStartupConfigEnableDspark : 0u;
+#if KIMI_TURBO_PREFILL_DYNK
+        local_d.config_flags |= kimi::startup_prefill_dynk_flag(eng->turbo != nullptr);
+#endif
         // Build switches that change the C=1 sharded pass's KV gather payloads (remote_kv_cache.h).
         if (kimi::rkv::kEnabled) local_d.config_flags |= kimi::kStartupConfigRemoteKvCache;
         if (kimi::rkv::kCheck) local_d.config_flags |= kimi::kStartupConfigRemoteKvCacheCheck;
@@ -1783,6 +1789,9 @@ enum CtrlOp : uint32_t {
     CTRL_BATCH_RELEASE      = 8u,
     CTRL_SET_LOGPROBS       = 9u,
     CTRL_BATCH_SET_LOGPROBS = 10u,
+#if KIMI_TURBO_PREFILL_DYNK
+    CTRL_PREFILL_REMAINING  = 11u,
+#endif
 };
 
 struct CtrlCmd {
@@ -2845,9 +2854,25 @@ KimiFastStatus exec_verify_local(kimi::KimiEngine* eng, const KimiStepState* hos
     return KIMI_FAST_OK;
 }
 
+static bool use_chunk_prefill(const kimi::KimiEngine* eng, uint32_t rows
+#if KIMI_TURBO_PREFILL_DYNK
+                              , uint32_t prompt_remaining
+#endif
+                              ) {
+    bool bulk = rows > 8u;
+#if KIMI_TURBO_PREFILL_DYNK
+    bulk |= kimi::prefill_dynk::eligible_rows(eng->turbo != nullptr, rows, prompt_remaining) != 0u;
+#endif
+    return bulk && !(eng->rdma_enabled && eng->comm_mem.loopback_mode != 0u);
+}
+
 KimiFastStatus exec_prefill_local(kimi::KimiEngine* eng, uint32_t seq_id, const uint32_t* tokens,
                                   uint32_t num_tokens, uint32_t start_pos, uint32_t* out_next_token,
-                                  uint32_t top_logprobs = 0u) {
+                                  uint32_t top_logprobs
+#if KIMI_TURBO_PREFILL_DYNK
+                                  , uint32_t prompt_remaining
+#endif
+                                  ) {
     eng->touch_c1_work();
     if (eng->cfg.rank == 0u) eng->last_step_logprobs.clear();
     if (!eng->graphs_captured) {
@@ -2891,7 +2916,11 @@ KimiFastStatus exec_prefill_local(kimi::KimiEngine* eng, uint32_t seq_id, const 
 
     // Use blazing-fast v7/v5 Chunked Prefill for all real prompts (> 8 tokens)
     // whenever not in loopback mode (comm_v5 prefill owner-reduce requires real mesh or world=1)!
-    bool can_chunk_prefill = (num_tokens > 8u && !(eng->rdma_enabled && eng->comm_mem.loopback_mode != 0u));
+    const bool can_chunk_prefill = use_chunk_prefill(eng, num_tokens
+#if KIMI_TURBO_PREFILL_DYNK
+                                                    , prompt_remaining
+#endif
+                                                    );
 #ifdef KIMI_HAS_PREFILL_V7
     if (can_chunk_prefill && eng->use_prefill_v7) {
         auto tp0 = eng->timing_on ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
@@ -2899,6 +2928,9 @@ KimiFastStatus exec_prefill_local(kimi::KimiEngine* eng, uint32_t seq_id, const 
         bool need_head = (out_next_token != nullptr || eng->rdma_enabled || top_logprobs > 0u);
         KimiFastStatus pv7_rc = eng->exec_prefill_v7_all(tokens, num_tokens, start_pos, need_head,
                                                          out_next_token ? &pv7_next : nullptr,
+#if KIMI_TURBO_PREFILL_DYNK
+                                                         prompt_remaining,
+#endif
                                                          top_logprobs);
         if (pv7_rc != KIMI_FAST_OK) return pv7_rc;
         if (eng->timing_on && eng->cfg.rank == 0u) {
@@ -2921,7 +2953,11 @@ KimiFastStatus exec_prefill_local(kimi::KimiEngine* eng, uint32_t seq_id, const 
             bool need_head = is_last && (out_next_token != nullptr || eng->rdma_enabled || top_logprobs > 0u);
             KimiFastStatus rc = run_ares_checked([&] {
                 return eng->exec_prefill_chunk_v5(tokens + off, m, pos, is_last, need_head,
-                                                  is_last ? &last_pred : nullptr, is_last ? top_logprobs : 0u);
+                                                  is_last ? &last_pred : nullptr,
+#if KIMI_TURBO_PREFILL_DYNK
+                                                  kimi::prefill_dynk::eligible_rows(eng->turbo != nullptr, m, prompt_remaining - off),
+#endif
+                                                  is_last ? top_logprobs : 0u);
             });
             if (rc != KIMI_FAST_OK) return rc;
             pos += m;
@@ -3057,6 +3093,9 @@ void spill_prefill_blocks_to_nvme(
     if (sched_v7_seq_prefix_publish_allowed(eng->sched, sid) == 0u) return;
     const uint32_t n_prompt = uint32_t(m.prompt_tokens.size());
     if (n_prompt < eng->nvme_min_prompt_toks) return;
+#if KIMI_TURBO_PREFILL_DYNK
+    if (end_pos > kimi::prefill_dynk::cache_limit(eng->turbo != nullptr, n_prompt)) return;
+#endif
     if ((end_pos & (SCHED_PAGE_TOKENS - 1u)) != 0u) return;
     const uint32_t new_blocks = end_pos >> SCHED_PAGE_SHIFT;
     if (new_blocks <= m.nvme_spilled_blocks ||
@@ -3157,8 +3196,13 @@ int32_t exec_batch_acquire_local(
 {
     if (!eng || !eng->sched) return KIMI_BATCH_ERR_STATE;
     const bool nvme_probe = eng->nvme_cache && n_prompt >= eng->nvme_min_prompt_toks;
+    uint32_t probe_len = n_prompt;
+#if KIMI_TURBO_PREFILL_DYNK
+    // Both probes leave one token beyond their deepest candidate checkpoint.
+    if (eng->turbo) probe_len = kimi::prefill_dynk::cache_limit(true, n_prompt) + 1u;
+#endif
     const uint32_t max_blks = nvme_probe
-        ? std::min<uint32_t>((n_prompt - 1u) >> SCHED_PAGE_SHIFT, eng->max_seq_pages) : 0u;
+        ? std::min<uint32_t>((probe_len - 1u) >> SCHED_PAGE_SHIFT, eng->max_seq_pages) : 0u;
     const size_t bm_bytes = (max_blks + 7u) >> 3u;
     // Host buffers are allocated before any rank creates state, so a failed allocation is agreed in
     // the fence below instead of leaving a sequence or a restore reservation held on the other ranks.
@@ -3192,11 +3236,11 @@ int32_t exec_batch_acquire_local(
 
     // Opt-in 6-rank lockstep L2 NVMe prefix restore into L1 RAM radix cache
     if (nvme_probe) {
-        const uint32_t l1_blks  = sched_v7_prefix_cache_probe_blocks(eng->sched, prompt_tokens, n_prompt);
+        const uint32_t l1_blks  = sched_v7_prefix_cache_probe_blocks(eng->sched, prompt_tokens, probe_len);
         if (max_blks > l1_blks) {
             uint32_t local_tot = 0u;
             nvme_cache_probe_prefix(
-                eng->nvme_cache, prompt_tokens, n_prompt, 0ull,
+                eng->nvme_cache, prompt_tokens, probe_len, 0ull,
                 &local_tot, has_kda.data(), max_blks);
             for (uint32_t b = l1_blks; b < local_tot && b < max_blks; b++) {
                 if (has_kda[b]) local_bm[b >> 3u] |= uint8_t(1u << (b & 7u));
@@ -3524,9 +3568,17 @@ int32_t c1_map_sched_err(SchedStatus st) {
 }
 
 // Workspace of a replicated-path C=1 chunk, agreed on every rank before any reservation.
-int32_t c1_ensure_replicated_ws(kimi::KimiEngine* eng, uint32_t chunk) {
+int32_t c1_ensure_replicated_ws(kimi::KimiEngine* eng, uint32_t chunk
+#if KIMI_TURBO_PREFILL_DYNK
+                                , uint32_t prompt_remaining
+#endif
+                                ) {
     int32_t ws_rc = KIMI_BATCH_OK;
-    if (chunk > 8u && !(eng->rdma_enabled && eng->comm_mem.loopback_mode != 0u)) {
+    if (use_chunk_prefill(eng, chunk
+#if KIMI_TURBO_PREFILL_DYNK
+                          , prompt_remaining
+#endif
+                          )) {
 #ifdef KIMI_HAS_PREFILL_V7
         if (eng->use_prefill_v7) {
             if (!eng->ensure_pf_v7_ws()) ws_rc = KIMI_BATCH_ERR_OOM;
@@ -3965,7 +4017,11 @@ int32_t exec_batch_c1_fast_prefill(kimi::KimiEngine* eng, uint32_t sid, const ki
 
         // P0 #4: Pre-ensure workspace (and batch_arena + DSA scratch on the sharded path) + cross-rank agreement
         // BEFORE scheduler reserve/forward!
-        const int32_t ws_rc = can_ctx_pf ? c1_ensure_replicated_ws(eng, pass.len)
+        const int32_t ws_rc = can_ctx_pf ? c1_ensure_replicated_ws(eng, pass.len
+#if KIMI_TURBO_PREFILL_DYNK
+                                                                , n_prompt - m.prefill_pos
+#endif
+                                                                )
                                          : c1_ensure_sharded_ws(eng, m.prefill_pos + pass.len, sh_use_v7);
         if (ws_rc != KIMI_BATCH_OK || !sync_retired_if_ctrl()) {
             eng->c1_pf_run = kimi::KimiEngine::C1PrefillRun{};
@@ -4006,7 +4062,11 @@ int32_t exec_batch_c1_fast_prefill(kimi::KimiEngine* eng, uint32_t sid, const ki
         const uint32_t* toks = m.prompt_tokens.data() + m.prefill_pos;
         KimiFastStatus frc = can_ctx_pf
             ? exec_prefill_local(eng, sid, toks, chunk, m.prefill_pos,
-                                 is_final ? &tok0 : nullptr, is_final ? m.top_logprobs : 0u)
+                                 is_final ? &tok0 : nullptr, is_final ? m.top_logprobs : 0u
+#if KIMI_TURBO_PREFILL_DYNK
+                                 , n_prompt - m.prefill_pos
+#endif
+                                 )
             : eng->exec_prefill_sharded_v8(sid, toks, chunk, m.prefill_pos, is_final, is_final,
                                            is_final ? &tok0 : nullptr, is_final ? m.top_logprobs : 0u,
                                            true, (held.ck.n > 0u) ? &held.ck : nullptr);
@@ -5390,6 +5450,16 @@ KimiFastStatus kimi_fast_step_verify(KimiFastHandle* h, const KimiStepState* hos
 KimiFastStatus kimi_fast_prefill_chunk(KimiFastHandle* h, uint32_t seq_id, const uint32_t* tokens,
                                        uint32_t num_tokens, uint32_t start_pos,
                                        uint32_t* out_next_token) {
+#if KIMI_TURBO_PREFILL_DYNK
+    return kimi_fast_prefill_chunk_remaining(h, seq_id, tokens, num_tokens, start_pos, num_tokens, out_next_token);
+}
+
+KimiFastStatus kimi_fast_prefill_chunk_remaining(KimiFastHandle* h, uint32_t seq_id, const uint32_t* tokens,
+                                                uint32_t num_tokens, uint32_t start_pos, uint32_t prompt_remaining,
+                                                uint32_t* out_next_token) {
+    if (prompt_remaining < num_tokens || uint64_t(start_pos) + prompt_remaining > UINT32_MAX)
+        return KIMI_FAST_ERR_INVALID_ARG;
+#endif
     try {
     if (!h || !h->eng || !tokens || num_tokens == 0) return KIMI_FAST_ERR_INVALID_ARG;
     auto* eng = h->eng;
@@ -5401,13 +5471,24 @@ KimiFastStatus kimi_fast_prefill_chunk(KimiFastHandle* h, uint32_t seq_id, const
     }
     if (eng->cfg.rank == 0 && eng->has_ctrl) {
         CtrlCmd cmd{CTRL_PREFILL, seq_id, num_tokens, start_pos};
+#if KIMI_TURBO_PREFILL_DYNK
+        if (eng->turbo && prompt_remaining != num_tokens) cmd.op = CTRL_PREFILL_REMAINING;
+#endif
         if (kimi_comm_v5_bcast_ctrl(eng->comm, &cmd, sizeof(cmd)) == 0 ||
+#if KIMI_TURBO_PREFILL_DYNK
+            (cmd.op == CTRL_PREFILL_REMAINING &&
+             !kimi_comm_v5_bcast_ctrl(eng->comm, &prompt_remaining, sizeof(prompt_remaining))) ||
+#endif
             kimi_comm_v5_bcast_ctrl(eng->comm, tokens, uint64_t(num_tokens) * sizeof(uint32_t)) == 0) {
             return KIMI_FAST_ERR_RDMA;
         }
     }
     eng->c1_sam_sid = SCHED_INVALID_SEQ;
-    return exec_prefill_local(eng, seq_id, tokens, num_tokens, start_pos, out_next_token, eng->single_top_logprobs);
+    return exec_prefill_local(eng, seq_id, tokens, num_tokens, start_pos, out_next_token, eng->single_top_logprobs
+#if KIMI_TURBO_PREFILL_DYNK
+                              , prompt_remaining
+#endif
+                              );
     } catch (const std::bad_alloc&) {
         std::fprintf(stderr, "[kimi_fast] C++ std::bad_alloc in kimi_fast_prefill_chunk\n");
         return single_stream_exception_status(h, KIMI_FAST_ERR_OOM);
@@ -5487,15 +5568,30 @@ KimiFastStatus kimi_fast_run_follower(KimiFastHandle* h) {
         // all subsequent payload reads use bounded kimi_comm_v5_recv_ctrl() (30s deadline).
         if (kimi_comm_v5_recv_ctrl_idle(eng->comm, &cmd, sizeof(cmd)) == 0) return KIMI_FAST_ERR_RDMA;
         if (cmd.op == CTRL_SHUTDOWN) break;
-        if (cmd.op == CTRL_PREFILL) {
+        if (cmd.op == CTRL_PREFILL
+#if KIMI_TURBO_PREFILL_DYNK
+            || cmd.op == CTRL_PREFILL_REMAINING
+#endif
+        ) {
             if (cmd.count == 0 || cmd.count > kFollowerPrefillMaxTokens) return KIMI_FAST_ERR_INVALID_ARG;
+#if KIMI_TURBO_PREFILL_DYNK
+            uint32_t prompt_remaining = cmd.count;
+            if (cmd.op == CTRL_PREFILL_REMAINING &&
+                !kimi_comm_v5_recv_ctrl(eng->comm, &prompt_remaining, sizeof(prompt_remaining))) return KIMI_FAST_ERR_RDMA;
+            if (prompt_remaining < cmd.count || uint64_t(cmd.start_pos) + prompt_remaining > UINT32_MAX)
+                return KIMI_FAST_ERR_INVALID_ARG;
+#endif
             tok_buf.resize(cmd.count);
             if (kimi_comm_v5_recv_ctrl(eng->comm, tok_buf.data(), uint64_t(cmd.count) * sizeof(uint32_t)) == 0) {
                 return KIMI_FAST_ERR_RDMA;
             }
             eng->c1_sam_sid = SCHED_INVALID_SEQ;
             KimiFastStatus prc = exec_prefill_local(eng, cmd.seq_id, tok_buf.data(), cmd.count, cmd.start_pos, nullptr,
-                                                    eng->single_top_logprobs);
+                                                    eng->single_top_logprobs
+#if KIMI_TURBO_PREFILL_DYNK
+                                                    , prompt_remaining
+#endif
+                                                    );
             if (prc != KIMI_FAST_OK) {
                 std::fprintf(stderr, "[kimi_fast r%u] follower CTRL_PREFILL failed: prc=%d (seq=%u cnt=%u start=%u)\n",
                              eng->cfg.rank, int(prc), cmd.seq_id, cmd.count, cmd.start_pos);
