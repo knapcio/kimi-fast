@@ -2759,7 +2759,11 @@ KimiFastStatus exec_verify_local(kimi::KimiEngine* eng, const KimiStepState* hos
 
 KimiFastStatus exec_prefill_local(kimi::KimiEngine* eng, uint32_t seq_id, const uint32_t* tokens,
                                   uint32_t num_tokens, uint32_t start_pos, uint32_t* out_next_token,
-                                  uint32_t top_logprobs = 0u) {
+                                  uint32_t top_logprobs = 0u
+#if KIMI_COALESCE_COLD_PREFIX
+                                  , const kimi::PrefillKdaCkpts* ckpts = nullptr
+#endif
+                                  ) {
     eng->touch_c1_work();
     if (eng->cfg.rank == 0u) eng->last_step_logprobs.clear();
     if (!eng->graphs_captured) {
@@ -2811,7 +2815,11 @@ KimiFastStatus exec_prefill_local(kimi::KimiEngine* eng, uint32_t seq_id, const 
         bool need_head = (out_next_token != nullptr || eng->rdma_enabled || top_logprobs > 0u);
         KimiFastStatus pv7_rc = eng->exec_prefill_v7_all(tokens, num_tokens, start_pos, need_head,
                                                          out_next_token ? &pv7_next : nullptr,
-                                                         top_logprobs);
+                                                         top_logprobs
+#if KIMI_COALESCE_COLD_PREFIX
+                                                         , ckpts
+#endif
+                                                         );
         if (pv7_rc != KIMI_FAST_OK) return pv7_rc;
         if (eng->timing_on && eng->cfg.rank == 0u) {
             double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tp0).count();
@@ -3097,6 +3105,9 @@ int32_t exec_batch_acquire_local(
     // Reclaim before the fence (the stream is idle once `ready`), so a scheduler fault it raises fails the fence on
     // every rank instead of reaching the restore votes or sequence creation.
     if (ready && reclaim) sched_v7_reclaim_retired_slots(eng->sched, sched_v7_current_epoch(eng->sched));
+#if KIMI_COALESCE_COLD_PREFIX
+    ready = ready && (!eng->comm || kimi_comm_v5_get_error(eng->comm) == COMM_V5_OK);
+#endif
     ready = ready && eng->with_sched_fault(KIMI_BATCH_OK) == KIMI_BATCH_OK;
     // Agree before entering either prefix restore or the acquire digest.
     int32_t fence_rc = agree_acquire_fence(eng, ready, host_ok);
@@ -3240,10 +3251,19 @@ int32_t exec_batch_acquire_local(
 
     uint32_t sid = SCHED_INVALID_SEQ;
     SchedPrefixMatch pm{};
-    SchedStatus st = sched_v7_seq_create(
-        eng->sched, prompt_tokens, n_prompt, max_tokens, seed, 1u, &sid, &pm);
-    int32_t local_rc = (st == SCHED_OK) ? KIMI_BATCH_OK
-                     : ((st == SCHED_ERR_ADMISSION) ? KIMI_BATCH_ERR_ADMISSION : int32_t(st));
+    int32_t local_rc;
+#if KIMI_COALESCE_COLD_PREFIX
+    const uint32_t producer = sched_v7_cold_prefix_producer(eng->sched, prompt_tokens, n_prompt);
+    if (producer != SCHED_INVALID_SEQ) {
+        local_rc = KIMI_BATCH_ERR_PREFIX_WAIT;
+    } else
+#endif
+    {
+        const SchedStatus st = sched_v7_seq_create(
+            eng->sched, prompt_tokens, n_prompt, max_tokens, seed, 1u, &sid, &pm);
+        local_rc = (st == SCHED_OK) ? KIMI_BATCH_OK
+                 : ((st == SCHED_ERR_ADMISSION) ? KIMI_BATCH_ERR_ADMISSION : int32_t(st));
+    }
     local_rc = eng->with_sched_fault(local_rc);
     // sched_v7_seq_create zeros a fresh kda_root_slot on stream 0; sync stream 0 before the
     // non-blocking eng->stream_main reads the slot, and before the digest so a failure is agreed.
@@ -3265,6 +3285,12 @@ int32_t exec_batch_acquire_local(
             (local_rc == KIMI_BATCH_OK) ? pm.matched_tokens : 0u,
             0u
         };
+#if KIMI_COALESCE_COLD_PREFIX
+        if (local_rc == KIMI_BATCH_ERR_PREFIX_WAIT) {
+            local_ad.seq_id = producer;
+            local_ad.reserved = sched_v7_cold_boundary(eng->sched, producer);
+        }
+#endif
         if (eng->cfg.rank == 0u) {
             if (kimi_comm_v5_bcast_ctrl(eng->comm, &local_ad, sizeof(local_ad)) == 0 ||
                 kimi_comm_v5_ctrl_ack(eng->comm, 0u) == 0) {
@@ -3282,6 +3308,9 @@ int32_t exec_batch_acquire_local(
             }
         }
     }
+#if KIMI_COALESCE_COLD_PREFIX
+    if (local_rc == KIMI_BATCH_ERR_PREFIX_WAIT && out_seq_id) *out_seq_id = producer;
+#endif
     if (local_rc != KIMI_BATCH_OK) return local_rc;
 
     auto& m = eng->batch_seqs[sid];
@@ -3459,13 +3488,11 @@ int32_t c1_ensure_sharded_ws(kimi::KimiEngine* eng, uint32_t end_pos, bool sh_us
     uint32_t pre_pf_need_cap = 0u;
     const uint32_t n_lp_e = (end_pos + SCHED_PAGE_TOKENS - 1u) >> SCHED_PAGE_SHIFT;
     bool ws_ok = false;
-#ifdef KIMI_HAS_PREFILL_V7
     if (sh_use_v7) {
+#ifdef KIMI_HAS_PREFILL_V7
         ws_ok = eng->ensure_pf_v7_ws();
-    } else
 #endif
-    {
-        (void)sh_use_v7;
+    } else {
         ws_ok = eng->pf_ws.alloc(eng->has_dspark_loaded(), 256u);
     }
     if (!ws_ok || !eng->ensure_batch_arena_ready(false)) {
@@ -3685,7 +3712,8 @@ void c1_force_redo_count(kimi::KimiEngine* eng, bool forced) {
 
 // One AND vote over every rank's {forward, stream and comm OK} and {pass row-local}, before anything of the merged
 // pass is published. Returns the agreed failure, or OK with `row_local_all`.
-int32_t c1_merged_pass_vote(kimi::KimiEngine* eng, KimiFastStatus frc, bool& row_local_all) {
+int32_t c1_merged_pass_vote(kimi::KimiEngine* eng, KimiFastStatus frc, bool& row_local_all,
+                            bool merged = true) {
     int32_t local = (frc == KIMI_FAST_OK) ? KIMI_BATCH_OK : int32_t(frc);
     if (local == KIMI_BATCH_OK &&
         (cudaGetLastError() != cudaSuccess || cudaStreamSynchronize(eng->stream_main) != cudaSuccess)) {
@@ -3696,9 +3724,10 @@ int32_t c1_merged_pass_vote(kimi::KimiEngine* eng, KimiFastStatus frc, bool& row
     }
     bool read_ok = true;
 #if KIMI_PREFILL_ONE_PASS_FORCE_REDO
-    const bool forced = c1_force_redo_due(eng);
+    const bool forced = merged && c1_force_redo_due(eng);
     const bool row_local = (local == KIMI_BATCH_OK) && c1_merged_pass_row_local(eng, read_ok) && !forced;
 #else
+    (void)merged;
     const bool row_local = (local == KIMI_BATCH_OK) && c1_merged_pass_row_local(eng, read_ok);
 #endif
     if (!read_ok) local = KIMI_BATCH_ERR_CUDA;
@@ -3710,7 +3739,7 @@ int32_t c1_merged_pass_vote(kimi::KimiEngine* eng, KimiFastStatus frc, bool& row
     if ((global_b & 1u) == 0u) return (local != KIMI_BATCH_OK) ? local : KIMI_BATCH_ERR_STATE;
     row_local_all = (global_b & 2u) != 0u;
 #if KIMI_PREFILL_ONE_PASS_FORCE_REDO
-    c1_force_redo_count(eng, forced);
+    if (merged) c1_force_redo_count(eng, forced);
 #endif
     return KIMI_BATCH_OK;
 }
@@ -3775,6 +3804,46 @@ int32_t c1_commit_merged_pass(kimi::KimiEngine* eng, kimi::BatchSeqMeta& m, Kimi
     if (crc != KIMI_BATCH_OK) return crc;
     return c1_prefill_commit_chunk(eng, held.sid, m, len - (m.prefill_pos - start), reg_prefix, kda_sync_slot, false);
 }
+
+#if KIMI_COALESCE_COLD_PREFIX
+// A page-aligned boundary also ends a complete 64-row WY tile. Preserve the chunk plan's
+// checkpoints when the producer was already going to run a merged pass.
+bool c1_add_cold_checkpoint(const kimi::KimiEngine* eng, uint32_t sid, uint32_t pos, SchedV7C1PrefillPass& pass) {
+    const uint32_t target = sched_v7_cold_boundary(eng->sched, sid);
+    if (target <= pos || target >= pos + pass.len || (target - pos) % SCHED_PAGE_TOKENS != 0u) return false;
+    auto* const end = pass.ckpt + pass.n_ckpt;
+    auto* const at = std::lower_bound(pass.ckpt, end, target);
+    if (at != end && *at == target) return false;
+    if (pass.n_ckpt == SCHED_V7_PLAN_MAX_CKPTS) return false;
+    std::copy_backward(at, end, end + 1);
+    *at = target;
+    ++pass.n_ckpt;
+    return true;
+}
+
+// Capture inside the ordinary v7 pass, keeping the producer's forward shape. A pass that ran
+// a row-coupled fallback still commits its normal result, discarding the speculative snapshot.
+int32_t c1_commit_cold_snapshot(kimi::KimiEngine* eng, kimi::BatchSeqMeta& m, KimiFastStatus frc,
+                                uint32_t len, uint32_t reg, uint32_t root, C1MergedPass& held, bool replicated) {
+    const uint32_t count = held.ck.rows[0];
+    if (frc == KIMI_FAST_OK && replicated &&
+        !eng->sync_ctx_pools_range_to_sched(held.sid, m.prefill_pos, len, eng->stream_main)) {
+        frc = KIMI_FAST_ERR_CUDA;
+    }
+    bool exact = false;
+    const int32_t rc = c1_merged_pass_vote(eng, frc, exact, false);
+    if (rc != KIMI_BATCH_OK) return rc;
+    if (exact) {
+        const SchedStatus st = sched_v7_c1_finalize_prefill_ckpt(eng->sched, held.sid, count, held.ck.slots[0]);
+        if (st != SCHED_OK) return c1_map_sched_err(st);
+        m.prefill_pos += count;
+        len -= count;
+    }
+    held.release();
+    // The full replicated KV range was copied before the vote.
+    return c1_prefill_commit_chunk(eng, held.sid, m, len, reg, root, false);
+}
+#endif
 
 // End of a C=1 prefill call after its last chunk. One status agreement over that chunk's forward, KV and KDA
 // writeback, synchronization and finalize on every rank (sync_ctrl_status: rank 0 broadcasts its status, every follower
@@ -3883,6 +3952,12 @@ int32_t exec_batch_c1_fast_prefill(kimi::KimiEngine* eng, uint32_t sid, const ki
             eng->c1_pf_run = kimi::KimiEngine::C1PrefillRun{};
             return (ws_rc != KIMI_BATCH_OK) ? ws_rc : KIMI_BATCH_ERR_CUDA;
         }
+#if KIMI_COALESCE_COLD_PREFIX && defined(KIMI_HAS_PREFILL_V7)
+        const bool snapshot = sh_use_v7 && !eng->turbo && eng->graphs_captured &&
+            !(eng->rdma_enabled && eng->comm_mem.loopback_mode) && eng->pf_v7_ws.initialized &&
+            pass.len <= eng->pf_v7_ws.cfg.max_chunk_m && c1_add_cold_checkpoint(eng, sid, m.prefill_pos, pass) &&
+            pass.len == pass.chunk;
+#endif
         uint32_t kda_sync_slot = SCHED_INVALID_SLOT;
         uint32_t need_kda_sync = 0u;
         C1MergedPass held{eng, sid};
@@ -3914,16 +3989,32 @@ int32_t exec_batch_c1_fast_prefill(kimi::KimiEngine* eng, uint32_t sid, const ki
         const uint32_t reg_prefix = ((end_pos & (SCHED_PAGE_TOKENS - 1u)) == 0u) ? 1u : 0u;
 
         // A merged pass keeps the KDA state at its start in its writable root, in case it has to be redone.
-        const bool snap_ok = (held.ck.n == 0u) || eng->sync_engine_to_kda_slot(kda_sync_slot, eng->stream_main);
+        const bool snap_ok = held.ck.n == 0u ||
+#if KIMI_COALESCE_COLD_PREFIX && defined(KIMI_HAS_PREFILL_V7)
+                             snapshot ||
+#endif
+                             eng->sync_engine_to_kda_slot(kda_sync_slot, eng->stream_main);
         const uint32_t* toks = m.prompt_tokens.data() + m.prefill_pos;
+#if KIMI_COALESCE_COLD_PREFIX
+        m.c1_prefill_rows += chunk;
+#endif
         KimiFastStatus frc = can_ctx_pf
             ? exec_prefill_local(eng, sid, toks, chunk, m.prefill_pos,
-                                 is_final ? &tok0 : nullptr, is_final ? m.top_logprobs : 0u)
+                                 is_final ? &tok0 : nullptr, is_final ? m.top_logprobs : 0u
+#if KIMI_COALESCE_COLD_PREFIX
+                                 , held.ck.n ? &held.ck : nullptr
+#endif
+                                 )
             : eng->exec_prefill_sharded_v8(sid, toks, chunk, m.prefill_pos, is_final, is_final,
                                            is_final ? &tok0 : nullptr, is_final ? m.top_logprobs : 0u,
                                            true, (held.ck.n > 0u) ? &held.ck : nullptr);
         if (!snap_ok && frc == KIMI_FAST_OK) frc = KIMI_FAST_ERR_CUDA;
         bool redo = false;
+#if KIMI_COALESCE_COLD_PREFIX && defined(KIMI_HAS_PREFILL_V7)
+        if (held.ck.n && snapshot) {
+            crc = c1_commit_cold_snapshot(eng, m, frc, chunk, reg_prefix, kda_sync_slot, held, can_ctx_pf);
+        } else
+#endif
         if (held.ck.n > 0u) {
             crc = c1_commit_merged_pass(eng, m, frc, chunk, pass.chunk, reg_prefix, kda_sync_slot, held, redo);
         } else {
@@ -4646,49 +4737,18 @@ int32_t exec_batch_conc_pf_v7_chunk(
     const uint32_t reg_prefix = ((end_pos & (SCHED_PAGE_TOKENS - 1u)) == 0u) ? 1u : 0u;
 
     // 3. Pre-ensure pf_v7_ws, batch_arena, and DSA scratch (synced across all 6 ranks!).
-    {
-        int32_t ws_rc = KIMI_BATCH_OK;
-        uint32_t pre_pf_need_cap = 0u;
-        const uint32_t n_lp_e = (end_pos + SCHED_PAGE_TOKENS - 1u) >> SCHED_PAGE_SHIFT;
-        bool ws_ok = false;
-#ifdef KIMI_HAS_PREFILL_V7
-        ws_ok = eng->ensure_pf_v7_ws();
-#endif
-        if (!ws_ok || !eng->ensure_batch_arena_ready(false)) {
-            ws_rc = KIMI_BATCH_ERR_OOM;
-        } else if (n_lp_e > eng->batch_arena.max_lpt_pages) {
-            ws_rc = KIMI_BATCH_ERR_INVALID_ARG;
-        } else {
-            const uint32_t kv_w = eng->cfg.world_size;
-            const uint32_t est_own = (kv_w > 1u) ? ((n_lp_e + kv_w - 1u) / kv_w + 3u) : n_lp_e;
-            const uint32_t blks_bkt = kimi::dsa_blks_bucket(est_own + 1u);
-            pre_pf_need_cap = blks_bkt * SCHED_PAGE_TOKENS;
-            const uint32_t prev_synced_cap  = kimi::get_synced_dsa_scr_cap(&eng->batch_arena);
-            const uint32_t prev_synced_rows = kimi::get_synced_dsa_scr_rows(&eng->batch_arena);
-            if (eng->batch_arena.needs_dsa_score_scratch_realloc(pre_pf_need_cap, CTX_V6_MAX_TREE_M) ||
-                pre_pf_need_cap > prev_synced_cap ||
-                CTX_V6_MAX_TREE_M > prev_synced_rows) {
-                eng->invalidate_batch_decode_graphs();
-            }
-            if (!eng->batch_arena.ensure_dsa_score_scratch(pre_pf_need_cap, CTX_V6_MAX_TREE_M, nullptr, eng->stream_main)) {
-                ws_rc = KIMI_BATCH_ERR_OOM;
-            }
-        }
-        if (eng->has_ctrl) ws_rc = eng->sync_ctrl_status(ws_rc);
-        if (ws_rc != KIMI_BATCH_OK) {
-            eng->invalidate_batch_decode_graphs();
-            kimi::reset_synced_dsa_scr(&eng->batch_arena);
-            return ws_rc;
-        }
-        if (pre_pf_need_cap > 0u) {
-            kimi::note_synced_dsa_scr(&eng->batch_arena, pre_pf_need_cap, CTX_V6_MAX_TREE_M);
-        }
-    }
+    const int32_t ws_rc = c1_ensure_sharded_ws(eng, end_pos, true);
+    if (ws_rc != KIMI_BATCH_OK) return ws_rc;
 
     // 4 & 5a. Reclaim retired slots (if ctrl), prepare KV pages + writable KDA root for sid_pf,
     //         and unconditionally load sid_pf's KDA state into engine scratch (zeroed on pos==0,
     //         exact state on pos>0). Uses agree_recoverable_status so unanimous SCHED_ERR_ADMISSION
     //         returns cleanly WITHOUT closing control sockets!
+#if KIMI_COALESCE_COLD_PREFIX
+    C1MergedPass held{eng, sid_pf};
+    SchedV7C1PrefillPass pass{chunk, chunk, 0u, {0u}};
+    const bool snapshot = !eng->turbo && c1_add_cold_checkpoint(eng, sid_pf, m.prefill_pos, pass);
+#endif
     uint32_t kda_sync_slot = SCHED_INVALID_SLOT;
     uint32_t need_kda_sync = 0u;
     {
@@ -4709,6 +4769,10 @@ int32_t exec_batch_conc_pf_v7_chunk(
         if (prep_rc == KIMI_BATCH_OK) {
             SchedStatus pst = SCHED_OK;
             try {
+#if KIMI_COALESCE_COLD_PREFIX
+                if (snapshot) pst = c1_prepare_merged_pass(eng, pass, m.prefill_pos, held, &kda_sync_slot, &need_kda_sync);
+                else
+#endif
                 pst = sched_v7_c1_prepare_step(
                     eng->sched, sid_pf, end_pos, 1u, 1u,
                     &kda_sync_slot, &need_kda_sync, eng->stream_main);
@@ -4724,6 +4788,13 @@ int32_t exec_batch_conc_pf_v7_chunk(
                 prep_rc = KIMI_BATCH_ERR_CUDA;
             }
         }
+#if KIMI_COALESCE_COLD_PREFIX
+        if (snapshot) {
+            bool all = false;
+            prep_rc = agree_merged_prepare(eng, prep_rc, held.ck.n > 0u, all);
+            if (!all) held.release();
+        } else
+#endif
         prep_rc = agree_recoverable_status(eng, prep_rc);
         if (prep_rc != KIMI_BATCH_OK) return prep_rc;
     }
@@ -4737,11 +4808,22 @@ int32_t exec_batch_conc_pf_v7_chunk(
         src = eng->exec_prefill_sharded_v8(
             sid_pf, m.prompt_tokens.data() + m.prefill_pos, chunk, m.prefill_pos,
             is_final, is_final, is_final ? &tok0 : nullptr, is_final ? m.top_logprobs : 0u,
-            /*capture_dspark=*/false);
+            /*capture_dspark=*/false
+#if KIMI_COALESCE_COLD_PREFIX
+            , held.ck.n ? &held.ck : nullptr
+#endif
+            );
     }
 
     // 6a. Confirm forward pass succeeded globally on all 6 ranks BEFORE mutating kda_sync_slot or finalizing!
     int32_t fwd_rc = (src == KIMI_FAST_OK) ? KIMI_BATCH_OK : int32_t(src);
+#if KIMI_COALESCE_COLD_PREFIX
+    if (held.ck.n) {
+        bool exact = false;
+        fwd_rc = c1_merged_pass_vote(eng, src, exact, false);
+        if (!exact) held.release();
+    } else
+#endif
     if (fwd_rc == KIMI_BATCH_OK) {
         if (cudaGetLastError() != cudaSuccess ||
             cudaStreamSynchronize(eng->stream_main) != cudaSuccess) {
@@ -4779,8 +4861,16 @@ int32_t exec_batch_conc_pf_v7_chunk(
     sched_v7_reclaim_retired_slots(eng->sched, sched_v7_current_epoch(eng->sched));
     SchedStatus fst = SCHED_OK;
     try {
-        fst = sched_v7_c1_finalize_step(
-            eng->sched, sid_pf, nullptr, chunk, 1u, reg_prefix, kda_sync_slot, eng->stream_main);
+        uint32_t remaining = chunk;
+#if KIMI_COALESCE_COLD_PREFIX
+        if (held.ck.n) {
+            fst = sched_v7_c1_finalize_prefill_ckpt(eng->sched, sid_pf, held.ck.rows[0], held.ck.slots[0]);
+            remaining -= held.ck.rows[0];
+        }
+        if (fst == SCHED_OK)
+#endif
+            fst = sched_v7_c1_finalize_step(
+                eng->sched, sid_pf, nullptr, remaining, 1u, reg_prefix, kda_sync_slot, eng->stream_main);
     } catch (const std::bad_alloc&) {
         fst = SCHED_ERR_OOM;
     }
@@ -5466,6 +5556,9 @@ KimiFastStatus kimi_fast_run_follower(KimiFastHandle* h) {
             int32_t arc = exec_batch_acquire_local(eng, tok_buf.data(), hdr.n_prompt,
                                                    hdr.seed, hdr.temp, hdr.top_p, hdr.max_tokens,
                                                    nullptr, nullptr);
+#if KIMI_COALESCE_COLD_PREFIX
+            if (arc == KIMI_BATCH_ERR_PREFIX_WAIT) continue;
+#endif
             if (arc != KIMI_BATCH_OK && arc != KIMI_BATCH_ERR_ADMISSION && arc != KIMI_BATCH_ERR_HOST_OOM) {
                 std::fprintf(stderr, "[kimi_fast r%u] follower CTRL_BATCH_ACQUIRE failed: arc=%d (n_prompt=%u max_tokens=%u)\n",
                              eng->cfg.rank, arc, hdr.n_prompt, hdr.max_tokens);

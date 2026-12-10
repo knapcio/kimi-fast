@@ -1090,7 +1090,100 @@ static int test_wide_verify() {
     return 0;
 }
 
+#if KIMI_COALESCE_COLD_PREFIX
+struct PrefixRun {
+    std::vector<KimiTokenLogprob> tokens[2];
+    uint64_t rows[2]{};
+};
+
+static bool read_prefix_step(KimiFastHandle* h, uint32_t sid, std::vector<KimiTokenLogprob>& tokens) {
+    KimiBatchSeqResult r{};
+    if (kimi_fast_batch_step(h, &sid, 1u, &r) || r.status || r.seq_id != sid ||
+        r.num_tokens > KIMI_BATCH_MAX_STEP_TOKENS) return false;
+    KimiTokenLogprob lp[KIMI_BATCH_MAX_STEP_TOKENS]{};
+    uint32_t n = 0;
+    if (kimi_fast_seq_step_logprobs(h, sid, lp, KIMI_BATCH_MAX_STEP_TOKENS, &n) || n != r.num_tokens) return false;
+    for (uint32_t j = 0; j < n; ++j) {
+        if (lp[j].token_id != r.tokens[j] || lp[j].top_k != 4u || !std::isfinite(lp[j].logprob)) return false;
+        tokens.push_back(lp[j]);
+    }
+    return true;
+}
+
+static bool run_cold_prefix_engine(uint32_t leader_len, bool overlap, PrefixRun& run) {
+    KimiFastConfig cfg{};
+    cfg.pack_path = get_model_dir();
+    cfg.world_size = 1u;
+    cfg.max_context = 1024u;
+    KimiFastHandle* h = nullptr;
+    if (kimi_fast_init(&cfg, &h) != KIMI_FAST_OK || !h) return false;
+    std::unique_ptr<KimiFastHandle, decltype(&kimi_fast_free)> owner(h, kimi_fast_free);
+    if (!h->eng->graphs_captured || !h->eng->use_prefill_v7) return false;
+    std::vector<uint32_t> leader(leader_len);
+    for (uint32_t i = 0; i < leader_len; ++i) leader[i] = 1000u + (i * 73u + 17u) % 40000u;
+    auto follower = leader;
+    if (leader_len == 256u) follower.resize(265u, 42u);
+    constexpr uint32_t samples = 3u;
+    auto acquire = [&](const std::vector<uint32_t>& prompt, uint32_t& sid, uint32_t& hit) {
+        return kimi_fast_seq_acquire(h, prompt.data(), uint32_t(prompt.size()), 42u, 0.0f, 1.0f, samples, &sid, &hit);
+    };
+
+    for (unsigned seq = 0; seq < 2; ++seq) {
+        const auto& prompt = seq ? follower : leader;
+        uint32_t sid, hit;
+        const uint32_t expected_hit = seq && (overlap || leader_len == 256u) ? 256u : 0u;
+        if (acquire(prompt, sid, hit) || hit != expected_hit || kimi_fast_seq_set_logprobs(h, sid, 4u)) return false;
+        for (unsigned step = 0; step < samples + 4 && run.tokens[seq].size() < samples; ++step) {
+            if (overlap && seq == 0) {
+                uint32_t producer = SCHED_INVALID_SEQ, unused_hit;
+                if (acquire(follower, producer, unused_hit) != KIMI_BATCH_ERR_PREFIX_WAIT || producer != sid)
+                    return false;
+            }
+            if (!read_prefix_step(h, sid, run.tokens[seq])) return false;
+            // Exercise the full 512-row producer launch, including its first sample.
+            if (seq == 0 && step == 0 && run.tokens[0].empty()) return false;
+        }
+        run.rows[seq] = h->eng->batch_seqs[sid].c1_prefill_rows;
+        if (run.rows[seq] != prompt.size() - expected_hit || run.tokens[seq].size() != samples ||
+            kimi_fast_seq_release(h, sid)) return false;
+    }
+    return true;
+}
+
+static bool test_cold_prefix_engine() {
+    unsetenv("KIMI_FAST_NVME_CACHE_DIR");
+    setenv("KIMI_FAST_LAYERS", "4", 1);
+    setenv("KIMI_FAST_PF_V7_CHUNK_M", "512", 1);
+    setenv("KIMI_FAST_PREFILL_V7", "1", 1);
+    for (uint32_t len : {512u, 256u}) {
+        PrefixRun serial, coalesced;
+        if (!run_cold_prefix_engine(len, false, serial) || !run_cold_prefix_engine(len, true, coalesced)) {
+            std::fprintf(stderr, "[cold-prefix] admission, forward row count or sampling failed for leader=%u\n", len);
+            return false;
+        }
+        for (unsigned seq = 0; seq < 2; ++seq) {
+            for (size_t j = 0; j < serial.tokens[seq].size(); ++j) {
+                const auto& a = serial.tokens[seq][j];
+                const auto& b = coalesced.tokens[seq][j];
+                if (a.token_id != b.token_id || std::memcmp(&a.logprob, &b.logprob, sizeof(float)) ||
+                    std::memcmp(a.top_token_ids, b.top_token_ids, a.top_k * sizeof(uint32_t)) ||
+                    std::memcmp(a.top_logprobs, b.top_logprobs, a.top_k * sizeof(float))) {
+                    std::fprintf(stderr, "[cold-prefix] output mismatch leader=%u seq=%u sample=%zu\n", len, seq, j);
+                    return false;
+                }
+            }
+        }
+        std::printf("[cold-prefix] leader=%u follower_rows=%llu serial_rows=%llu token_logprob_diffs=0\n", len,
+                    (unsigned long long)coalesced.rows[1], (unsigned long long)serial.rows[1]);
+    }
+    return true;
+}
+#endif
+
 int main(int argc, char** argv) {
+#if KIMI_COALESCE_COLD_PREFIX
+    if (argc == 2 && std::strcmp(argv[1], "--cold-prefix") == 0) return test_cold_prefix_engine() ? 0 : 1;
+#endif
     if (argc == 2 && std::strcmp(argv[1], "--wide") == 0) return test_wide_verify();
     setvbuf(stdout, nullptr, _IONBF, 0);
     printf("=== libkimi_fast.so v8 Continuous Batching + Prefix Cache + 1M-3M Sharded KV Gate ===\n");

@@ -407,6 +407,9 @@ struct SequenceState {
     std::vector<uint32_t> tokens;      // Full token history (prompt + generated)
     uint32_t prompt_len = 0;
     uint32_t prefill_done = 0;
+#if KIMI_COALESCE_COLD_PREFIX
+    uint32_t cold_boundary = 0;  // next requested interior snapshot
+#endif
     uint32_t committed_pos = 0;
     uint32_t max_new_tokens = 0;
     uint32_t generated_tokens = 0;

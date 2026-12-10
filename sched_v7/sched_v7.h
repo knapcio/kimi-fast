@@ -6,6 +6,7 @@
 // Zero-conflict standalone library: sched_v7/libkimi_sched_v7.a
 #pragma once
 
+#include "cold_prefix.h"
 #include "sched_page.h"
 #include "../include/kimi_fast.h"
 #include "../ctx_v6/kimi_ctx_v6.h"
@@ -56,7 +57,12 @@ extern "C" {
 #ifndef KIMI_WIDE_COPY_GATE
 #define KIMI_WIDE_COPY_GATE 1
 #endif
+#if KIMI_COALESCE_COLD_PREFIX
+// Acquire deferral and requested interior KDA checkpoints are collective decisions.
+#define SCHED_V7_DECISION_POLICY_VERSION ((KIMI_WIDE_COPY_GATE) ? 112u : 113u)
+#else
 #define SCHED_V7_DECISION_POLICY_VERSION ((KIMI_WIDE_COPY_GATE) ? 8u : 9u)
+#endif
 //
 // One prefill pass per follow-up turn (compile time, `-DKIMI_PREFILL_ONE_PASS=0|1`, default 1; prefill_plan.h).
 // 1: once the rest of a sharded-path prompt fits in one chunk it runs as one forward pass, with the KDA checkpoints of
@@ -468,6 +474,12 @@ uint32_t    sched_v7_seq_can_inplace_kda(const SchedEngine* eng, uint32_t seq_id
 
 // Returns count of currently cached 256-token prefix blocks.
 uint32_t    sched_v7_prefix_cache_num_blocks(const SchedEngine* eng);
+
+#if KIMI_COALESCE_COLD_PREFIX
+// Called after rank-agreed restore. A waiter requests a snapshot on the matching producer.
+uint32_t sched_v7_cold_boundary(const SchedEngine* eng, uint32_t sid);
+uint32_t sched_v7_cold_prefix_producer(SchedEngine* eng, const uint32_t* prompt, uint32_t count);
+#endif
 
 // Probes L1 RAM prefix cache WITHOUT pinning, mutating LRU ticks, or allocating;
 // returns deepest matched block count ending on a valid exact KDA checkpoint.

@@ -12,6 +12,9 @@ ARCH      := -gencode arch=compute_121a,code=sm_121a
 NVCCFLAGS := -O3 -std=c++17 $(ARCH) -I. -I../include -I../ctx_v6 --expt-relaxed-constexpr \
              --ptxas-options=-v -Xcompiler -fPIC -lineinfo
 CXXFLAGS  := -O3 -std=c++17 -I. -I../include -I../ctx_v6 -I$(CUDA_INC) -fPIC -Wall -Wextra
+COALESCE_FLAGS := $(filter -DKIMI_COALESCE_COLD_PREFIX%,$(EXTRA_CXXFLAGS))
+CXXFLAGS += $(COALESCE_FLAGS)
+NVCCFLAGS += $(COALESCE_FLAGS)
 LDFLAGS   := -L$(CUDA_LIB) -lcudart -lpthread
 
 OBJS      := seq_pool.o prefix_cache.o batch_sched.o batched_kda_swap.o
@@ -19,6 +22,13 @@ OBJS      := seq_pool.o prefix_cache.o batch_sched.o batched_kda_swap.o
 .PHONY: all lib test test_host clean
 
 all: lib test
+
+.PHONY: FORCE
+FORCE:
+coalesce_flags.stamp: FORCE
+	@printf '%s\n' '$(COALESCE_FLAGS)' | cmp -s - $@ || printf '%s\n' '$(COALESCE_FLAGS)' > $@
+
+$(OBJS) test_sched_v7: coalesce_flags.stamp cold_prefix.h
 
 lib: libkimi_sched_v7.a
 
@@ -53,8 +63,8 @@ test_sched_v7: test_sched_v7.cu libkimi_sched_v7.a $(CTX_LIB)
 HOST_CXX      ?= $(CXX)
 HOST_CXXFLAGS := -O2 -std=c++17 -I. -Wall -Wextra -Werror
 
-test_prefill_pick_host: test_prefill_pick_host.cpp prefill_pick.h
-	$(HOST_CXX) $(HOST_CXXFLAGS) $< -o $@
+test_prefill_pick_host: test_prefill_pick_host.cpp prefill_pick.h cold_prefix.h coalesce_flags.stamp
+	$(HOST_CXX) $(HOST_CXXFLAGS) $(COALESCE_FLAGS) $< -o $@
 
 test_prefill_plan_host: test_prefill_plan_host.cpp prefill_plan.h
 	$(HOST_CXX) $(HOST_CXXFLAGS) $< -o $@
@@ -74,5 +84,5 @@ test_host: test_prefill_pick_host test_prefill_plan_host
 	./test_prefill_plan_host
 
 clean:
-	rm -f $(OBJS) libkimi_sched_v7.a test_sched_v7 test_prefill_pick_host test_prefill_plan_host test_onepass_sched_host \
+	rm -f coalesce_flags.stamp $(OBJS) libkimi_sched_v7.a test_sched_v7 test_prefill_pick_host test_prefill_plan_host test_onepass_sched_host \
 	      test_repl_head_sched_host

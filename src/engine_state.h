@@ -295,6 +295,9 @@ struct BatchSeqMeta {
     uint32_t              generated = 0u;
     uint32_t              prefix_hit_tokens = 0u;
     uint32_t              prefill_pos = 0u;
+#if KIMI_COALESCE_COLD_PREFIX
+    uint64_t              c1_prefill_rows = 0u;  // rows dispatched, including any redone pass
+#endif
     // Concurrent prefill slices granted to other sequences since this sequence's last prefill slice (identical on
     // every rank; sched_v7/prefill_pick.h).
     uint32_t              pf_waited = 0u;
@@ -1396,7 +1399,11 @@ struct KimiEngine {
     bool ensure_pf_v7_ws();
     KimiFastStatus exec_prefill_v7_all(const uint32_t* tokens, uint32_t num_tokens, uint32_t start_pos,
                                        bool need_head_last, uint32_t* out_next_token,
-                                       uint32_t top_logprobs = 0u);
+                                       uint32_t top_logprobs = 0u
+#if KIMI_COALESCE_COLD_PREFIX
+                                       , const PrefillKdaCkpts* ckpts = nullptr
+#endif
+                                       );
     KimiFastStatus exec_prefill_chunk_v5(const uint32_t* tokens, uint32_t M, uint32_t start_pos,
                                          bool is_last_chunk, bool need_head, uint32_t* out_next_token,
                                          uint32_t top_logprobs = 0u);
@@ -1451,7 +1458,11 @@ struct KimiEngine {
     // runtime cross-rank agreement passes its local status through this, so none can succeed on a rank whose
     // scheduler state may differ from its peers'.
     int32_t with_sched_fault(int32_t rc) const {
-        const bool soft = (rc == KIMI_BATCH_OK || rc == KIMI_BATCH_ERR_ADMISSION);
+        const bool soft = (rc == KIMI_BATCH_OK || rc == KIMI_BATCH_ERR_ADMISSION
+#if KIMI_COALESCE_COLD_PREFIX
+                           || rc == KIMI_BATCH_ERR_PREFIX_WAIT
+#endif
+                           );
         return (soft && sched && sched_v7_fault_status(sched) != SCHED_OK) ? int32_t(KIMI_BATCH_ERR_CUDA) : rc;
     }
     KimiFastStatus run_dynamic_ctx_v6_sharded_pass(uint32_t sid, const KimiStepState& eff_state, bool with_head);

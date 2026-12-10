@@ -652,6 +652,9 @@ SchedStatus sched_v7_seq_create(
     }
     seq.tokens.assign(prompt_tokens, prompt_tokens + prompt_len);
     seq.prompt_len = prompt_len;
+#if KIMI_COALESCE_COLD_PREFIX
+    seq.cold_boundary = 0u;
+#endif
     seq.max_new_tokens = max_new_tokens;
     seq.generated_tokens = 0u;
     seq.all_pages_replicated = true;

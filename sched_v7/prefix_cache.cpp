@@ -769,6 +769,33 @@ uint32_t sched_v7_prefix_cache_probe_blocks(
     return deepest_kda_blocks;
 }
 
+#if KIMI_COALESCE_COLD_PREFIX
+uint32_t sched_v7_cold_prefix_producer(SchedEngine* eng, const uint32_t* prompt, uint32_t count) {
+    if (!eng || !prompt || count <= SCHED_PAGE_TOKENS) return SCHED_INVALID_SEQ;
+    uint32_t warm = UINT32_MAX;
+    for (auto& seq : eng->seqs) {
+        if ((seq.state != SCHED_SEQ_PREFILL && seq.state != SCHED_SEQ_DECODE) || seq.no_prefix_publish) continue;
+        const uint32_t shared = kimi::sched::shared_boundary(prompt, count, seq.tokens.data(),
+                                                             seq.prompt_len, SCHED_PAGE_TOKENS);
+        if (!shared) continue;
+        if (warm == UINT32_MAX) warm = sched_v7_prefix_cache_probe_blocks(eng, prompt, count) * SCHED_PAGE_TOKENS;
+        if (warm > shared) continue;
+        if (shared > seq.prefill_done && shared > warm) {
+            if (seq.cold_boundary <= seq.prefill_done || shared < seq.cold_boundary) seq.cold_boundary = shared;
+            return seq.seq_id;
+        }
+        // Keep the producer on its serial decode path even after the snapshot is visible.
+        if (kimi::sched::needs_serial_release(shared, warm, seq.cold_boundary, seq.prefill_done,
+                                             seq.prefix_cached_tokens)) return seq.seq_id;
+    }
+    return SCHED_INVALID_SEQ;
+}
+
+uint32_t sched_v7_cold_boundary(const SchedEngine* eng, uint32_t sid) {
+    return eng && sid < eng->seqs.size() ? eng->seqs[sid].cold_boundary : 0u;
+}
+#endif
+
 SchedStatus sched_v7_prefix_cache_prepare_restore(
     SchedEngine* eng,
     uint32_t start_block,
