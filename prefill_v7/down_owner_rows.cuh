@@ -42,7 +42,7 @@ static __global__ void pack(const __nv_bfloat16* segments, uint32_t owner_rows, 
 }
 
 static __global__ void unpack(const __nv_bfloat16* wire, __nv_bfloat16* latent, uint32_t* ids, float* gates,
-                              unsigned long long* counts) {
+                              [[maybe_unused]] unsigned long long* counts) {
     const uint32_t row = blockIdx.x;
     const uint32_t t = threadIdx.x;
     const auto* src = reinterpret_cast<const uint32_t*>(wire + size_t(row) * wire_cols);

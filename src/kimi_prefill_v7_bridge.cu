@@ -1562,6 +1562,12 @@ static_assert(sizeof(kimi::RouterCand) == sizeof(CommV5RouterCand) &&
               offsetof(kimi::RouterCand, id) == offsetof(CommV5RouterCand, id),
               "router candidates are reinterpreted as the comm_v5 wire record");
 
+// Test 17 shares a device between all TP ranks. Its simulated receivers need every
+// producer in the send window to make progress before they start polling.
+#ifndef KIMI_PREFILL_SIM_SENDS_READY
+#define KIMI_PREFILL_SIM_SENDS_READY(stream) ((void)0)
+#endif
+
 struct PrefillCollectives {
     PrefillV7Workspace& ws;
     const PrefillV7RunArgs& args;
@@ -1604,6 +1610,7 @@ struct PrefillCollectives {
         uint32_t sb = 0u;
         (void)collect_clean_slots(sc_live_mask, 1u, &sb);
         kimi_comm_v5_prefill_scatter_send_f32(args.comm_mem, ws.d_fb_amax_val, 1u, 1u, sb, cst);
+        KIMI_PREFILL_SIM_SENDS_READY(cst);
         kimi_comm_v5_prefill_owner_reduce_only_f32(
             args.comm_mem, (args.comm_mem->rank == 0u) ? ws.d_fb_amax_val : nullptr, 1u, 1u, sb, cst);
         sc_live_mask = (1u << sb);
@@ -1757,6 +1764,7 @@ struct PrefillCollectives {
                     reinterpret_cast<const CommV5RouterCand*>(ws.r_cands + uint64_t(cr0) * KIMI_TOP_K),
                     crm, sl_arr[j], cst);
             }
+            KIMI_PREFILL_SIM_SENDS_READY(cst);
             for (uint32_t j = 0u; j < w; j++) {
                 const uint32_t cr0 = (c_idx + j) * cs;
                 const uint32_t crm = std::min<uint32_t>(cs, rows - cr0);
@@ -2094,6 +2102,7 @@ struct PrefillCollectives {
                 kimi_comm_v5_prefill_sp_ag_mxfp8_send(
                     args.comm_mem, owner_fp8, owner_sc, rows, cols, (w_idx + j) * sc_cap, sc_cap, sl_arr[j], cst);
             }
+            KIMI_PREFILL_SIM_SENDS_READY(cst);
             for (uint32_t j = 0u; j < w; j++) {
                 kimi_comm_v5_prefill_sp_ag_mxfp8_wait(
                     args.comm_mem, out_fp8, out_sc, rows, cols, (w_idx + j) * sc_cap, sc_cap, sl_arr[j], cst);
@@ -2133,6 +2142,7 @@ struct PrefillCollectives {
                     wire_mxfp8 ? owner_sc_opt : nullptr,
                     rows, cols, (w_idx + j) * sc_cap, sc_cap, sl_arr[j], cst);
             }
+            KIMI_PREFILL_SIM_SENDS_READY(cst);
             for (uint32_t j = 0u; j < w; j++) {
                 if (rx_quant) {
                     kimi_comm_v5_prefill_sp_ag_bf16_quant_wait(
@@ -4928,6 +4938,11 @@ struct PrefillChunk {
                                      ws.sp_sc_buf + size_t(packed_begin) * (KIMI_HIDDEN / 32),
                                      ws.norm_fp8 + size_t(begin) * KIMI_HIDDEN,
                                      ws.norm_sc + size_t(begin) * (KIMI_HIDDEN / 32), region, KIMI_HIDDEN, stream);
+#else
+        (void)packed_begin;
+        (void)begin;
+        (void)region;
+        (void)stream;
 #endif
     }
 #endif

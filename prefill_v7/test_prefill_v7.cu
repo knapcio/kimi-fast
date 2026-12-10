@@ -7640,6 +7640,15 @@ int main(int argc, char** argv) {
     }
     if (argc <= 2 && !test20()) return 1;
 #endif
+#if KIMI_PREFILL_DOWN_OWNER_ROWS
+    // Test 17: six main streams, six side streams and the timing stream share this one CUDA context.
+    // A polling collective must be able to make progress independently of its peer producers.
+    const bool owner_test = argc == 3 && std::string(argv[2]) == "17";
+    if (owner_test && setenv("CUDA_DEVICE_MAX_CONNECTIONS", "32", 1) != 0) {
+        std::perror("CUDA_DEVICE_MAX_CONNECTIONS");
+        return 1;
+    }
+#endif
 
     cudaDeviceProp prop{};
     CHECK_CUDA(cudaGetDeviceProperties(&prop, 0));
@@ -7672,8 +7681,10 @@ int main(int argc, char** argv) {
         return ok15 ? 0 : 1;
     }
 #if KIMI_PREFILL_DOWN_OWNER_ROWS
-    if (argc > 2 && std::string(argv[2]) == "17") {
-        return test_owner_down(model_dir) ? 0 : 1;
+    if (owner_test) {
+        const bool ok = test_owner_down(model_dir);
+        std::printf("SUMMARY: [17] owner_down=%s\n", ok ? "PASS" : "FAIL");
+        return ok ? 0 : 1;
     }
 #endif
 
