@@ -734,6 +734,10 @@ struct KimiEngine {
     // MLA layers of the last pass with interior KDA checkpoints that ran a row-coupled path (PrefillV7RunArgs::
     // out_row_coupled); reset by that pass.
     uint32_t pf_row_coupled = 0u;
+    // Scheduler replicated head-page counters last seen by the rank-0 release log, and the number of changes seen.
+    uint64_t repl_logged_evictions = 0u;
+    uint64_t repl_logged_fallbacks = 0u;
+    uint64_t repl_log_changes      = 0u;
 #if KIMI_PREFILL_ONE_PASS_FORCE_REDO
     uint64_t pf_merged_passes = 0u;   // merged passes voted on so far (lockstep on every rank)
     uint64_t pf_forced_redos  = 0u;   // of those, forced to count as row-coupled

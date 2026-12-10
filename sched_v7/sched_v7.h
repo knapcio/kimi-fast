@@ -48,10 +48,14 @@ extern "C" {
 //    tail follows its source for 16 tokens (spec_boost_v7/copy_index.hpp), which changes the verify shapes every
 //    rank executes. A build with the gate off keeps 6, so the two settings refuse to start together. Taken by the
 //    engine.
+// 8: a head page (logical page < 8) that finds the replicated pool short evicts the oldest unpinned prefix-cache
+//    leaves whose replicated page only the cache references (SchedEngine::ensure_admission), so cached short requests
+//    no longer keep later sequences on sharded head pages. 9: the same with the wide-copy gate off (not 7, which the
+//    gate-on build without this eviction uses).
 #ifndef KIMI_WIDE_COPY_GATE
 #define KIMI_WIDE_COPY_GATE 1
 #endif
-#define SCHED_V7_DECISION_POLICY_VERSION ((KIMI_WIDE_COPY_GATE) ? 7u : 6u)
+#define SCHED_V7_DECISION_POLICY_VERSION ((KIMI_WIDE_COPY_GATE) ? 8u : 9u)
 //
 // One prefill pass per follow-up turn (compile time, `-DKIMI_PREFILL_ONE_PASS=0|1`, default 1; prefill_plan.h).
 // 1: once the rest of a sharded-path prompt fits in one chunk it runs as one forward pass, with the KDA checkpoints of
@@ -150,6 +154,8 @@ typedef struct SchedMemUsage {
     uint32_t queued_seqs;
     uint32_t kv_pages_retired_pending;
     uint32_t seqs_retired_pending;
+    uint64_t repl_head_evictions;  // prefix-cache leaves evicted to give a head page a replicated page
+    uint64_t repl_head_fallbacks;  // head pages (logical page < 8) allocated sharded: the replicated pool was empty
 } SchedMemUsage;
 
 // Unified physical allocation plan & memory-ceiling ledger

@@ -178,6 +178,13 @@ bool SchedEngine::ensure_admission(uint32_t need_kv_pages, uint32_t need_kda_slo
     // 1) Poll GPU completion events & reclaim any completed KV/KDA/seq retirements
     reclaim_all(completed_epoch);
 
+    // A sequence whose pages are all replicated keeps a batch on the local attention path, so a head page takes a
+    // replicated page whenever evicting cached replicated leaves that nothing else references can free one. Leaves
+    // holding sharded pages are never evicted for this; without an eligible leaf the head page falls back to sharded.
+    if (repl_head_evict && head_pages > kv_pool.repl_free.size()) {
+        kimi::sched::prefix_cache_evict_repl_leaves(this, head_pages);
+    }
+
     auto fits = [&]() -> bool { return admission_fits(need_kv_pages, need_kda_slots, head_pages); };
 
     if (fits()) return true;
@@ -564,6 +571,8 @@ void sched_v7_get_mem_usage(const SchedEngine* eng, SchedMemUsage* out) {
     out->kda_slots_used         = eng->kda_pool.used_slots;
     out->kda_slots_retired_pending = static_cast<uint32_t>(eng->kda_pool.retired.size());
     out->kv_pages_retired_pending  = static_cast<uint32_t>(eng->kv_pool.retired.size());
+    out->repl_head_evictions       = eng->repl_head_evictions;
+    out->repl_head_fallbacks       = eng->kv_pool.head_sharded_fallbacks;
 
     uint64_t prefix_kv_bytes = 0u;
     for (uint32_t p = 0u; p < eng->kv_pool.total_pages; p++) {

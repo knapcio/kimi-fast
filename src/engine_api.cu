@@ -5200,6 +5200,23 @@ int32_t exec_batch_release_local(kimi::KimiEngine* eng, uint32_t seq_id) {
     return (sched_v7_fault_status(eng->sched) == SCHED_OK) ? KIMI_BATCH_OK : KIMI_BATCH_ERR_CUDA;
 }
 
+// Rank 0, after a release: the scheduler's replicated head-page counters (lockstep state, equal on every rank) when
+// they changed. A new sharded fallback is always logged; otherwise the first 16 changes, then every 64th.
+void log_repl_head_pages(kimi::KimiEngine* eng) {
+    SchedMemUsage u{};
+    sched_v7_get_mem_usage(eng->sched, &u);
+    if (u.repl_head_evictions == eng->repl_logged_evictions && u.repl_head_fallbacks == eng->repl_logged_fallbacks) {
+        return;
+    }
+    const bool new_fallback = u.repl_head_fallbacks != eng->repl_logged_fallbacks;
+    eng->repl_logged_evictions = u.repl_head_evictions;
+    eng->repl_logged_fallbacks = u.repl_head_fallbacks;
+    const uint64_t n = ++eng->repl_log_changes;
+    if (!new_fallback && n > 16u && n % 64u != 0u) return;
+    std::fprintf(stderr, "[kimi_fast r0] replicated head pages: cache evictions=%llu sharded fallbacks=%llu\n",
+                 (unsigned long long)u.repl_head_evictions, (unsigned long long)u.repl_head_fallbacks);
+}
+
 }  // namespace
 
 static int32_t acquire_exception_status(KimiFastHandle* h, int32_t local_rc);
@@ -5693,6 +5710,7 @@ int32_t kimi_fast_seq_release(KimiFastHandle* h, uint32_t seq_id) {
         std::fprintf(stderr, "[kimi_fast r%u] seq_release(%u) failed: rc=%d\n", eng->cfg.rank, seq_id, rrc);
         return acquire_exception_status(h, rrc);
     }
+    if (eng->cfg.rank == 0u) log_repl_head_pages(eng);
     return KIMI_BATCH_OK;
     } catch (const std::bad_alloc&) {
         std::fprintf(stderr, "[kimi_fast] C++ std::bad_alloc in kimi_fast_seq_release\n");

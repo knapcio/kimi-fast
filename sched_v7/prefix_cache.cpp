@@ -371,6 +371,72 @@ bool tip_takes_new_ckpt(const SchedEngine* eng, const SequenceState& seq, uint32
 
 }  // namespace
 
+// Removes the unpinned leaf `victim_id` from the tree and its hash index and drops the cache's references to its KV
+// page and KDA checkpoint, retired behind the node's last GPU use: if that epoch has completed, the caller's next
+// reclaim returns them to their free lists; otherwise in-flight GPU work keeps them until it completes.
+static bool evict_leaf(SchedEngine* eng, uint64_t victim_id) {
+    auto it = eng->prefix_cache.nodes.find(victim_id);
+    if (it == eng->prefix_cache.nodes.end()) return false;
+    auto victim = std::move(it->second);
+    eng->prefix_cache.nodes.erase(it);
+    eng->prefix_cache.reclaim_scan.valid = false;
+
+    // Detach from parent's children list
+    if (victim->parent_id != 0ull) {
+        auto pit = eng->prefix_cache.nodes.find(victim->parent_id);
+        if (pit != eng->prefix_cache.nodes.end()) {
+            auto& ch = pit->second->children;
+            ch.erase(std::remove(ch.begin(), ch.end(), victim_id), ch.end());
+        }
+    }
+
+    // Remove from hash index
+    auto iit = eng->prefix_cache.index.find(victim->key);
+    if (iit != eng->prefix_cache.index.end()) {
+        auto& vec = iit->second;
+        vec.erase(std::remove(vec.begin(), vec.end(), victim_id), vec.end());
+        if (vec.empty()) eng->prefix_cache.index.erase(iit);
+    }
+
+    if (victim->kv_phys_page != SCHED_INVALID_SLOT) {
+        eng->kv_pool.release_safe(victim->kv_phys_page, victim->last_use_epoch, true);
+    }
+    if (victim->kda_ckpt_slot != SCHED_INVALID_SLOT) {
+        eng->kda_pool.release_safe(victim->kda_ckpt_slot, victim->last_use_epoch, true);
+    }
+    return true;
+}
+
+uint32_t prefix_cache_evict_repl_leaves(SchedEngine* eng, uint32_t want_free) {
+    if (!eng) return 0u;
+    KvPagePool& pool = eng->kv_pool;
+    uint32_t evicted = 0u;
+    while (pool.repl_free.size() < want_free) {
+        // In lockstep_reclaim mode safe_ep == completed_epoch, so every rank sees the same eligible leaves.
+        const uint64_t safe_ep = eng->safe_reclaim_epoch(eng->completed_epoch);
+        const PrefixNode* victim = nullptr;
+        for (const auto& kv : eng->prefix_cache.nodes) {
+            const PrefixNode* nd = kv.second.get();
+            if (nd->pin_count != 0u || !nd->children.empty() || nd->last_use_epoch > safe_ep) continue;
+            const uint32_t page = nd->kv_phys_page;
+            if (page == SCHED_INVALID_SLOT || (page & SCHED_PAGE_REPL_BIT) == 0u) continue;
+            const uint32_t i = pool.index(page);
+            if (i >= pool.total_pages || pool.refcount[i] != 1u) continue;
+            if (!victim || std::tie(nd->lru_tick, nd->node_id) < std::tie(victim->lru_tick, victim->node_id)) {
+                victim = nd;
+            }
+        }
+        if (!victim) break;
+        const size_t free_before = pool.repl_free.size();
+        if (!evict_leaf(eng, victim->node_id)) break;
+        eng->reclaim_all(eng->completed_epoch);
+        ++evicted;
+        ++eng->repl_head_evictions;
+        if (pool.repl_free.size() <= free_before) break;  // not reached: the page had no pending GPU use
+    }
+    return evicted;
+}
+
 bool prefix_cache_reclaim_interior_kda(
     SchedEngine* eng,
     const SequenceState* cur_seq,
@@ -595,40 +661,9 @@ uint64_t sched_v7_prefix_cache_evict_lru(SchedEngine* eng, uint64_t target_free_
         uint64_t victim_id = (victim_ready != 0ull) ? victim_ready : victim_any;
         if (victim_id == 0ull) break;  // No evictable unpinned leaves left
 
-        auto it = eng->prefix_cache.nodes.find(victim_id);
-        if (it == eng->prefix_cache.nodes.end()) break;
-        auto victim = std::move(it->second);
-        eng->prefix_cache.nodes.erase(it);
-        eng->prefix_cache.reclaim_scan.valid = false;
-
-        // Detach from parent's children list
-        if (victim->parent_id != 0ull) {
-            auto pit = eng->prefix_cache.nodes.find(victim->parent_id);
-            if (pit != eng->prefix_cache.nodes.end()) {
-                auto& ch = pit->second->children;
-                ch.erase(std::remove(ch.begin(), ch.end(), victim_id), ch.end());
-            }
-        }
-
-        // Remove from hash index
-        auto iit = eng->prefix_cache.index.find(victim->key);
-        if (iit != eng->prefix_cache.index.end()) {
-            auto& vec = iit->second;
-            vec.erase(std::remove(vec.begin(), vec.end(), victim_id), vec.end());
-            if (vec.empty()) eng->prefix_cache.index.erase(iit);
-        }
-
-        // P0 #13: Retire BOTH KV page and KDA checkpoint slot behind victim->last_use_epoch!
-        // If victim->last_use_epoch <= safe_ep, reclaim_all immediately returns them to free_list;
-        // if GPU stream work from last_use_epoch is still active, they remain safely protected!
         uint64_t kv_before = eng->used_kv_bytes();
         uint32_t kda_before = eng->kda_pool.used_slots;
-        if (victim->kv_phys_page != SCHED_INVALID_SLOT) {
-            eng->kv_pool.release_safe(victim->kv_phys_page, victim->last_use_epoch, true);
-        }
-        if (victim->kda_ckpt_slot != SCHED_INVALID_SLOT) {
-            eng->kda_pool.release_safe(victim->kda_ckpt_slot, victim->last_use_epoch, true);
-        }
+        if (!kimi::sched::evict_leaf(eng, victim_id)) break;
         eng->reclaim_all(eng->completed_epoch);
 
         uint64_t freed_this = (kv_before - eng->used_kv_bytes()) +

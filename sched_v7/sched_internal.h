@@ -119,6 +119,8 @@ struct KvPagePool {
     std::vector<uint32_t> repl_free;
     uint32_t sharded_pages = 0;
     uint32_t repl_base = 0;
+    // Head pages (logical page < 8) handed out sharded because the replicated pool was empty.
+    uint64_t head_sharded_fallbacks = 0;
 
     uint32_t index(uint32_t page) const {
         if (page < sharded_pages) return page;
@@ -136,6 +138,7 @@ struct KvPagePool {
         for (uint32_t i = replicas; i > 0u; --i)
             repl_free.push_back(SCHED_PAGE_REPL_BIT | (repl_base + i - 1u));
         total_pages = n + replicas;
+        head_sharded_fallbacks = 0;
         used_pages = 0;
         prefix_only_pages = 0;
         world_size = (ws > 0u) ? ws : 1u;
@@ -197,7 +200,12 @@ struct KvPagePool {
     }
 
     uint32_t alloc_page_for_logical(uint32_t lp) {
-        if (lp >= 8u || repl_free.empty()) return alloc_page_for_owner(lp);
+        if (lp >= 8u) return alloc_page_for_owner(lp);
+        if (repl_free.empty()) {
+            const uint32_t p = alloc_page_for_owner(lp);
+            if (p != SCHED_INVALID_SLOT && total_pages > sharded_pages) ++head_sharded_fallbacks;
+            return p;
+        }
         uint32_t page = repl_free.back();
         repl_free.pop_back();
         refcount[index(page)] = 1u;
@@ -482,6 +490,12 @@ bool prefix_cache_reclaim_one_kda(
     bool need_free_slot);
 void prefix_cache_register_completed_blocks(
     SchedEngine* eng, SequenceState& seq, uint32_t kda_slot_at_block_end);
+// Evicts prefix-cache leaves until `want_free` replicated pages are free or no eligible leaf is left, and returns
+// how many it evicted. Eligible: an unpinned leaf with no pending GPU use whose KV page is replicated and referenced
+// by the cache alone, so its eviction returns that page to the replicated pool at once. Oldest first (lru_tick, then
+// node id). A leaf holding a sharded page is never taken, so a cached prefix longer than the 8 head pages keeps its
+// head pages (they are interior nodes) until its sharded tail is evicted under total memory pressure.
+uint32_t prefix_cache_evict_repl_leaves(SchedEngine* eng, uint32_t want_free);
 
 }  // namespace kimi::sched
 
@@ -497,6 +511,10 @@ struct SchedEngine {
     uint32_t          lockstep_reclaim = 0u;
     uint64_t          current_epoch = 1;
     uint64_t          completed_epoch = 0;
+    // Admission evicts cached replicated leaves to give head pages a replicated page (ensure_admission). Off only
+    // in host tests that reproduce the allocation without that eviction.
+    bool              repl_head_evict = true;
+    uint64_t          repl_head_evictions = 0;  // leaves evicted for that purpose
 
     kimi::sched::KvPagePool      kv_pool;
     kimi::sched::KdaSlabPool     kda_pool;
