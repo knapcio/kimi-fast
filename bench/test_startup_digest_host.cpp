@@ -284,6 +284,8 @@ void test_fingerprint_invariance() {
         {"2 passes, band [0,1000]", [](StartupDigest& d) { d.spec_beam_passes = kimi::startup_digest_spec_passes(2u, 0u, 1000u); }},
         {"2 passes, band [0,0]", [](StartupDigest& d) { d.spec_beam_passes = kimi::startup_digest_spec_passes(2u, 0u, 0u); }},
         {"2 passes, band [150,700]", [](StartupDigest& d) { d.spec_beam_passes = kimi::startup_digest_spec_passes(2u, 150u, 700u); }},
+        {"split-window draft attention", [](StartupDigest& d) { d.sched_ready |= 1u << 28; }},
+        {"W6 draft w_fc", [](StartupDigest& d) { d.sched_ready |= 1u << 29; }},
         {"horizon 84.6 / 5.39", [](StartupDigest& d) {
              d.horizon_step_ms_bits = fbits(84.6f);
              d.horizon_row_ms_bits = fbits(5.39f);

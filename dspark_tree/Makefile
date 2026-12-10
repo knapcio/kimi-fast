@@ -14,6 +14,13 @@ CXXFLAGS  := -O3 -std=c++17 -I. -I../include -I../spec_boost_v7 -I$(CUDA_HOME)/i
 EXTRA_CXXFLAGS ?=
 FLAGS_STAMP    := extra_cxxflags.stamp
 CXXFLAGS  += $(EXTRA_CXXFLAGS)
+# DSpark step variants (dspark_step_variants.h, all default 0) also reach the CUDA objects:
+#   -DKIMI_DSPARK_KV_ONE_CALL=1    context K/V rows in the block's fused Q/K/V GEMV (bit-identical)
+#   -DKIMI_DSPARK_GQA_TILED=1|2    tiled window attention: 1 bit-identical, 2 split window (draft arithmetic changes)
+#   -DKIMI_DSPARK_EPILOGUE_FUSED=1 TP residual add + next RMSNorm/quant in one kernel (bit-identical)
+#   -DKIMI_DSPARK_FC_W6A8=1        W6 w_fc for the TP6-compacted head (draft arithmetic changes)
+DSPARK_STEP_DEFS := $(filter -DKIMI_DSPARK_%,$(EXTRA_CXXFLAGS))
+NVCCFLAGS += $(DSPARK_STEP_DEFS)
 LDFLAGS   := -L$(CUDA_HOME)/lib64 -lcudart -lpthread -lgomp
 
 # Host-only unit tests: HOST_STUBS=1 builds without a CUDA toolkit (header stand-ins from spec_boost_v7).
@@ -25,8 +32,10 @@ HOST_CXXFLAGS := -O2 -std=c++17 -I. -I../include -I../spec_boost_v7 -I$(CUDA_HOM
 endif
 
 OBJS            := dspark_kernels.o dspark_w6_quant.o dspark_tree_builder.o dspark_verify_host.o dspark_margin_irls.o
+# The step-variant kernels exist only in builds that pass a KIMI_DSPARK_* step switch.
+OBJS            += $(if $(DSPARK_STEP_DEFS),dspark_step_kernels.o)
 SPEC_BOOST_LIB  := ../spec_boost_v7/libkimi_spec_boost_v7.a
-SPEC_BOOST_DEPS := kimi_dspark_tree.h ../include/kimi_fast.h \
+SPEC_BOOST_DEPS := kimi_dspark_tree.h dspark_step_variants.h ../include/kimi_fast.h \
                    ../spec_boost_v7/kimi_spec_boost_v7.h \
                    ../spec_boost_v7/sam_grace.hpp ../spec_boost_v7/sam_grace.cpp \
                    ../spec_boost_v7/skeleton_sam.hpp ../spec_boost_v7/skeleton_sam.cpp \
@@ -43,14 +52,18 @@ $(FLAGS_STAMP): FORCE
 	@printf '%s\n' '$(EXTRA_CXXFLAGS)' | cmp -s - $@ || printf '%s\n' '$(EXTRA_CXXFLAGS)' > $@
 
 dspark_kernels.o: dspark_kernels.cu dspark_kernels.cuh dspark_margin_math.cuh kimi_dspark_tree.h ../include/kimi_fast.h ../include/kimi_ptx.cuh \
-                 ../include/kimi_turbo.cuh ../include/kimi_turbo_w6a8.cuh
+                 ../include/kimi_turbo.cuh ../include/kimi_turbo_w6a8.cuh dspark_step_variants.h $(FLAGS_STAMP)
 	$(NVCC) $(NVCCFLAGS) -c $< -o $@
 
 dspark_w6_quant.o: dspark_w6_quant.cu dspark_kernels.cuh kimi_dspark_tree.h ../include/kimi_fast.h \
-                  ../include/kimi_turbo.cuh ../include/kimi_turbo_w6a8.cuh
+                  ../include/kimi_turbo.cuh ../include/kimi_turbo_w6a8.cuh dspark_step_variants.h $(FLAGS_STAMP)
 	$(NVCC) $(NVCCFLAGS) -c $< -o $@
 
-dspark_tree_builder.o: dspark_tree_builder.cpp kimi_dspark_tree.h dspark_kernels.cuh dspark_margin_math.cuh dspark_passes.h ../include/kimi_fast.h ../include/kimi_loader.h ../spec_boost_v7/kimi_spec_boost_v7.h $(FLAGS_STAMP)
+dspark_step_kernels.o: dspark_step_kernels.cu dspark_kernels.cuh kimi_dspark_tree.h dspark_step_variants.h \
+                      ../include/kimi_fast.h ../include/kimi_ptx.cuh ../include/kimi_turbo_w6a8.cuh $(FLAGS_STAMP)
+	$(NVCC) $(NVCCFLAGS) -c $< -o $@
+
+dspark_tree_builder.o: dspark_tree_builder.cpp kimi_dspark_tree.h dspark_step_variants.h dspark_kernels.cuh dspark_margin_math.cuh dspark_passes.h ../include/kimi_fast.h ../include/kimi_loader.h ../spec_boost_v7/kimi_spec_boost_v7.h $(FLAGS_STAMP)
 	$(CXX) $(CXXFLAGS) -c $< -o $@
 
 dspark_verify_host.o: dspark_verify_host.cpp kimi_dspark_tree.h ../include/kimi_fast.h $(FLAGS_STAMP)
@@ -59,7 +72,8 @@ dspark_verify_host.o: dspark_verify_host.cpp kimi_dspark_tree.h ../include/kimi_
 dspark_margin_irls.o: dspark_margin_irls.cpp kimi_dspark_tree.h dspark_margin_math.cuh ../include/kimi_fast.h $(FLAGS_STAMP)
 	$(CXX) $(CXXFLAGS) -c $< -o $@
 
-libdspark_tree.a: $(OBJS)
+libdspark_tree.a: $(OBJS) $(FLAGS_STAMP)
+	rm -f $@
 	ar rcs $@ $(OBJS)
 
 $(SPEC_BOOST_LIB): $(SPEC_BOOST_DEPS)
@@ -68,11 +82,11 @@ $(SPEC_BOOST_LIB): $(SPEC_BOOST_DEPS)
 target_head_test.o: ../src/kernels_dense_fp8.cu ../include/kimi_kernels.cuh ../include/kimi_ptx.cuh ../include/kimi_turbo.cuh ../include/kimi_z2b_hooks.cuh ../comm_v5/comm_ptx_v5.cuh
 	$(NVCC) $(NVCCFLAGS) -c $< -o $@
 
-test_dspark_tree: target_head_test.o test_dspark_tree.cu $(OBJS) $(SPEC_BOOST_LIB) kimi_dspark_tree.h dspark_kernels.cuh dspark_margin_math.cuh ../spec_boost_v7/spec_horizon.hpp
+test_dspark_tree: target_head_test.o test_dspark_tree.cu $(OBJS) $(SPEC_BOOST_LIB) kimi_dspark_tree.h dspark_kernels.cuh dspark_margin_math.cuh ../spec_boost_v7/spec_horizon.hpp $(FLAGS_STAMP)
 	$(NVCC) $(NVCCFLAGS) -Xcompiler -fopenmp test_dspark_tree.cu target_head_test.o $(OBJS) $(SPEC_BOOST_LIB) $(LDFLAGS) -o $@
 
 # Weight-free GPU check of the coupled Gumbel-Max shortlist kernel (C=1 and batched launchers).
-test_coupled_gumbel_gpu: test_coupled_gumbel_gpu.cu dspark_kernels.o dspark_verify_host.o dspark_kernels.cuh kimi_dspark_tree.h
+test_coupled_gumbel_gpu: test_coupled_gumbel_gpu.cu dspark_kernels.o dspark_verify_host.o dspark_kernels.cuh kimi_dspark_tree.h $(FLAGS_STAMP)
 	$(NVCC) $(NVCCFLAGS) test_coupled_gumbel_gpu.cu dspark_kernels.o dspark_verify_host.o $(LDFLAGS) -o $@
 
 # The build configuration the library reports (dspark_tree_build_config, dspark_acceptance_estimator_build_prior)
@@ -95,5 +109,5 @@ test_host: test_irls_host
 	./test_irls_host
 
 clean:
-	rm -f target_head_test.o $(OBJS) libdspark_tree.a test_dspark_tree test_coupled_gumbel_gpu test_irls_host \
+	rm -f target_head_test.o $(OBJS) dspark_step_kernels.o libdspark_tree.a test_dspark_tree test_coupled_gumbel_gpu test_irls_host \
 	      test_build_config $(FLAGS_STAMP)

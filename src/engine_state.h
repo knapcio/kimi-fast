@@ -173,6 +173,16 @@ static constexpr bool kWideCopyGate = kRawWideCopyGate != 0;
 // TP6 DSpark fc row split of the sharded projection + fc_allgather: ranks 0..1 own 1216 rows, ranks 2..5 own 1184.
 inline uint32_t dspark_fc_tp6_offset(uint32_t rank) { return (rank < 2u) ? rank * 1216u : 2432u + (rank - 2u) * 1184u; }
 inline uint32_t dspark_fc_tp6_count(uint32_t rank) { return (rank < 2u) ? 1216u : 1184u; }
+// The w_fc k-slice tap projection for the head's stored format (draft-only W6 tiles after a KIMI_DSPARK_FC_W6A8
+// compact_head, MXFP8 otherwise).
+inline auto dspark_fc_kslice_fn(const LoadedDSpark& d) {
+#if KIMI_DSPARK_FC_W6A8
+    return d.fc_w6 ? &dspark_tree_fc_w6_kslice_state : &dspark_tree_fc_kslice_state;
+#else
+    (void)d;
+    return &dspark_tree_fc_kslice_state;
+#endif
+}
 
 // Startup cross-rank handshake digest and NVMe fingerprint input: StartupDigest in startup_digest.h.
 static_assert(KIMI_NUM_LAYERS <= 32u * kStartupDigestLayerWords, "StartupDigest per-layer bitmaps are too small");

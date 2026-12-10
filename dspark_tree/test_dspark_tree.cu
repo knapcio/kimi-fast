@@ -22,6 +22,8 @@
 #include <unistd.h>
 
 #include <algorithm>
+#include <chrono>
+#include <iterator>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -2125,6 +2127,366 @@ static bool test_batched_dspark_slots(const DSparkWeightsRef& w) {
 
 }  // namespace
 
+#if KIMI_DSPARK_STEP_VARIANTS
+// ============================================================================
+// Step-variant A/B (`test_dspark_tree <dspark> <vocab> ab`, builds with a KIMI_DSPARK_* step switch): one binary runs
+// the original step (variant mask 0, MXFP8 w_fc) and each compiled-in variant on the TP6 rank-0 slice geometry
+// (18 Q / 3 KV heads, inter 2432, w_fc rows [0, 1216), vocab shard 27312, W6A8 layers, graph-safe callbacks; the
+// all-reduce is the identity on one GPU). Bit-identical variants must reproduce every tree, logit, shortlist, LSE
+// and confidence byte; draft-arithmetic variants report how often the proposals differ. Then a whole draft step is
+// timed per variant (median of 15 after 3 warm-ups).
+// ============================================================================
+namespace step_ab {
+
+constexpr uint32_t kFcRows = 1216u, kVocab = 27312u;
+
+struct StepOut {
+    DSparkDraftTree tree{};
+    uint32_t rows = 0u;
+    std::vector<uint16_t> logits;
+    std::vector<uint32_t> ids;
+    std::vector<float> vals, lse, conf;
+};
+
+struct Variant {
+    const char* name;
+    uint32_t mask;
+    bool fc_w6;
+    bool exact;
+};
+
+static int identity_allreduce(void*, __nv_bfloat16*, uint32_t, uint32_t, cudaStream_t) { return 0; }
+static KimiFastStatus agree_keep(void*, KimiFastStatus status, uint8_t*) { return status; }
+static KimiFastStatus check_keep(void*, KimiFastStatus status) { return status; }
+
+static float bf(uint16_t v) { return bf16_to_f32_cpu(v); }
+
+struct Rig {
+    DSparkWeightsRef base{};
+    const uint8_t* w6_fc = nullptr;
+    const uint8_t* s6_fc = nullptr;
+    const __nv_bfloat16* embed = nullptr;
+
+    DSparkTreeCtx* make(const Variant& v, uint32_t block) const {
+        DSparkWeightsRef w = base;
+        w.block_size = block;
+#if KIMI_DSPARK_FC_W6A8
+        if (v.fc_w6) {
+            w.w_fc = w6_fc;
+            w.s_fc = s6_fc;
+            w.fc_rows_sliced = 1u;
+            w.fc_w6 = 1u;
+        }
+#endif
+        DSparkTreeCtx* c = nullptr;
+        if (dspark_tree_init(&w, DSPARK_SLIDING_WINDOW, &c) != KIMI_FAST_OK) return nullptr;
+        dspark_tree_set_step_variants(c, v.mask);
+        return c;
+    }
+    // Taps of position p: five real embedding rows (taps k at rows 1000 + 977 k + p, wrapped in the vocabulary).
+    void taps(uint32_t p, const __nv_bfloat16* out[DSPARK_NUM_TAPS]) const {
+        for (uint32_t k = 0; k < DSPARK_NUM_TAPS; k++) {
+            out[k] = embed + uint64_t((1000u + 977u * k + p) % (DSPARK_VOCAB - 64u)) * DSPARK_HIDDEN;
+        }
+    }
+};
+
+// Context lengths at the first draft step of each scenario: 1, 100, 2047, 2048 and a wrapped window.
+constexpr uint32_t kScenarios[] = {1u, 100u, 2047u, 2048u, 2600u};
+
+// Ingests positions [0, L - 1), then drafts with 1, 2, 3, 4, 5 new context rows (the 4-row step runs the 2-pass
+// beam tree, 14 rows); steps alternate between in-step w_fc projection (5 tap pointers) and pre-projected rows.
+static bool run_sequence(const Rig& rig, DSparkTreeCtx* c, cudaStream_t st, const uint32_t* lens, size_t n_lens,
+                         std::vector<StepOut>& out) {
+    for (size_t sc = 0; sc < n_lens; sc++) {
+        dspark_tree_reset(c);
+        uint32_t pos = lens[sc] - 1u;
+        if (pos > 0u) {
+            const __nv_bfloat16* t5[DSPARK_NUM_TAPS];
+            rig.taps(0u, t5);
+            if (dspark_tree_ingest_taps_5ptrs(c, t5, pos, 0u, st) != KIMI_FAST_OK) return false;
+        }
+        for (uint32_t n = 1u; n <= 5u; n++) {
+            const uint32_t p0 = pos;
+            pos += n;
+            auto cfg = dspark_tree_default_config();
+            cfg.beam_passes = (n == 4u) ? 2u : 1u;
+            StepOut o{};
+            KimiFastStatus rc;
+            if (n & 1u) {
+                const __nv_bfloat16* t5[DSPARK_NUM_TAPS];
+                rig.taps(p0, t5);
+                rc = dspark_tree_draft_step_5ptrs(c, t5, n, pos, 4096u + 17u * pos, &cfg, nullptr, &o.tree, nullptr, st);
+            } else {
+                const __nv_bfloat16* rows = rig.embed + uint64_t(20000u + p0) * DSPARK_HIDDEN;
+                rc = dspark_tree_draft_step_ctx_bf16(c, rows, n, pos, 4096u + 17u * pos, &cfg, nullptr, &o.tree,
+                                                      nullptr, st);
+            }
+            if (rc != KIMI_FAST_OK) return false;
+            const uint32_t block = rig.base.block_size;
+            o.rows = (o.tree.beam_passes_used >= 2u) ? 2u * block : block;
+            o.logits.resize(size_t(o.rows) * kVocab);
+            o.ids.resize(size_t(o.rows) * DSPARK_SHORTLIST_K);
+            o.vals.resize(size_t(o.rows) * DSPARK_SHORTLIST_K);
+            o.lse.resize(o.rows);
+            o.conf.resize(o.rows);
+            if (dspark_tree_read_step_outputs(c, o.rows, o.logits.data(), o.ids.data(), o.vals.data(), o.lse.data(),
+                                              o.conf.data(), st) != KIMI_FAST_OK) {
+                return false;
+            }
+            out.push_back(std::move(o));
+        }
+    }
+    return true;
+}
+
+struct Diff {
+    uint32_t steps = 0, same_steps = 0, same_trees = 0, rows = 0, top1 = 0, top4 = 0;
+    double max_dlogit = 0.0;
+};
+
+static Diff compare(const std::vector<StepOut>& a, const std::vector<StepOut>& b) {
+    Diff d{};
+    for (size_t i = 0; i < a.size() && i < b.size(); i++) {
+        const StepOut& x = a[i];
+        const StepOut& y = b[i];
+        d.steps++;
+        const bool tree_same = !std::memcmp(&x.tree, &y.tree, sizeof(x.tree));
+        d.same_trees += tree_same;
+        const bool same = tree_same && x.rows == y.rows && x.logits == y.logits && x.ids == y.ids &&
+                          !std::memcmp(x.vals.data(), y.vals.data(), x.vals.size() * sizeof(float)) &&
+                          !std::memcmp(x.lse.data(), y.lse.data(), x.lse.size() * sizeof(float)) &&
+                          !std::memcmp(x.conf.data(), y.conf.data(), x.conf.size() * sizeof(float));
+        d.same_steps += same;
+        const uint32_t rows = std::min(x.rows, y.rows);
+        for (uint32_t r = 0; r < rows; r++) {
+            d.rows++;
+            const uint32_t* ix = x.ids.data() + size_t(r) * DSPARK_SHORTLIST_K;
+            const uint32_t* iy = y.ids.data() + size_t(r) * DSPARK_SHORTLIST_K;
+            d.top1 += ix[0] != iy[0];
+            bool top4_same = true;
+            for (uint32_t k = 0; k < 4u; k++) top4_same &= std::find(iy, iy + 4, ix[k]) != iy + 4;
+            d.top4 += !top4_same;
+            for (uint32_t v = 0; v < kVocab; v++) {
+                const double dl = std::fabs(double(bf(x.logits[size_t(r) * kVocab + v])) -
+                                            double(bf(y.logits[size_t(r) * kVocab + v])));
+                if (dl > d.max_dlogit) d.max_dlogit = dl;
+            }
+        }
+    }
+    return d;
+}
+
+// Median wall time of a whole C=1 draft step (2 pre-projected context rows, CUDA graph replay, tree readback)
+// at context length `ctx_len`, 3 warm-ups + 15 timed steps.
+static double median_step_ms(const Rig& rig, DSparkTreeCtx* c, cudaStream_t st, uint32_t ctx_len) {
+    dspark_tree_reset(c);
+    const __nv_bfloat16* t5[DSPARK_NUM_TAPS];
+    rig.taps(0u, t5);
+    if (dspark_tree_ingest_taps_5ptrs(c, t5, ctx_len, 0u, st) != KIMI_FAST_OK) return -1.0;
+    if (cudaStreamSynchronize(st) != cudaSuccess) return -1.0;
+    std::vector<double> ms;
+    uint32_t pos = ctx_len;
+    for (int it = 0; it < 18; it++) {
+        auto cfg = dspark_tree_default_config();
+        DSparkDraftTree tree{};
+        const __nv_bfloat16* rows = rig.embed + uint64_t(30000u + pos) * DSPARK_HIDDEN;
+        pos += 2u;
+        const auto t0 = std::chrono::steady_clock::now();
+        if (dspark_tree_draft_step_ctx_bf16(c, rows, 2u, pos, 777u + pos, &cfg, nullptr, &tree, nullptr, st) !=
+            KIMI_FAST_OK) {
+            return -1.0;
+        }
+        const auto t1 = std::chrono::steady_clock::now();
+        if (it >= 3) ms.push_back(std::chrono::duration<double, std::milli>(t1 - t0).count());
+    }
+    std::sort(ms.begin(), ms.end());
+    return ms[ms.size() / 2];
+}
+
+#if KIMI_DSPARK_FC_W6A8
+// The engine's five-tap k-slice w_fc projection on W6 rows must equal the MXFP8 k-slice kernel on the exactly
+// expanded W6 weights (0-ULP: same fragments, scales and split-K order); then the median of 15 (after 3 warm-ups)
+// of the five launches, 7 rows, MXFP8 rows vs W6 rows.
+static bool fc_kslice_check(const Rig& rig, cudaStream_t st) {
+    using namespace kimi::dspark;
+    constexpr uint32_t M = 7u;
+    DeviceArray<uint8_t> xq(size_t(M) * DSPARK_HIDDEN), xs(size_t(M) * DSPARK_HIDDEN / 32u);
+    DeviceArray<float> acc(size_t(M) * kFcRows);
+    DeviceArray<__nv_bfloat16> out(size_t(M) * kFcRows), out_x(size_t(M) * kFcRows);
+    DeviceArray<uint8_t> w8x(size_t(kFcRows) * DSPARK_TAP_CONCAT);
+    std::vector<uint8_t> h6(size_t(kFcRows) * DSPARK_TAP_CONCAT / 4u * 3u), hx;
+    bool ok = w8x.p && cudaMemcpy(h6.data(), rig.w6_fc, h6.size(), cudaMemcpyDeviceToHost) == cudaSuccess;
+    if (ok) expand_w6_host(h6, kFcRows, DSPARK_TAP_CONCAT, hx);
+    ok = ok && cudaMemcpy(w8x.p, hx.data(), hx.size(), cudaMemcpyHostToDevice) == cudaSuccess;
+    launch_dspark_act_quant(rig.embed + 5000u * DSPARK_HIDDEN, xq.p, xs.p, M, DSPARK_HIDDEN, st);
+    for (uint32_t ti = 0; ok && ti < DSPARK_NUM_TAPS; ti++) {
+        dspark_tree_fc_w6_kslice_state(xq.p, xs.p, rig.w6_fc, rig.s6_fc, acc.p, out.p, nullptr, M, kFcRows, ti, st);
+    }
+    for (uint32_t ti = 0; ok && ti < DSPARK_NUM_TAPS; ti++) {
+        dspark_tree_fc_kslice_state(xq.p, xs.p, w8x.p, rig.s6_fc, acc.p, out_x.p, nullptr, M, kFcRows, ti, st);
+    }
+    std::vector<uint16_t> a(size_t(M) * kFcRows), b(size_t(M) * kFcRows);
+    ok = ok && cudaStreamSynchronize(st) == cudaSuccess &&
+         cudaMemcpy(a.data(), out.p, a.size() * 2u, cudaMemcpyDeviceToHost) == cudaSuccess &&
+         cudaMemcpy(b.data(), out_x.p, b.size() * 2u, cudaMemcpyDeviceToHost) == cudaSuccess;
+    size_t mism = 0;
+    for (size_t i = 0; ok && i < a.size(); i++) mism += a[i] != b[i];
+    std::printf("  [AB] w_fc k-slice W6 vs MXFP8 on the expanded W6 rows: %zu BF16 diffs -> %s\n", mism,
+                ok && mism == 0 ? "PASS" : "FAIL");
+    ok = ok && mism == 0;
+    cudaEvent_t e0{}, e1{};
+    cudaEventCreate(&e0);
+    cudaEventCreate(&e1);
+    double med[2] = {};
+    for (int v = 0; v < 2; v++) {
+        std::vector<float> t;
+        for (int it = 0; it < 18; it++) {
+            cudaEventRecord(e0, st);
+            for (uint32_t ti = 0; ti < DSPARK_NUM_TAPS; ti++) {
+                if (v == 0) {
+                    dspark_tree_fc_kslice_state(xq.p, xs.p, rig.base.w_fc, rig.base.s_fc, acc.p, out.p, nullptr, M,
+                                                kFcRows, ti, st);
+                } else {
+                    dspark_tree_fc_w6_kslice_state(xq.p, xs.p, rig.w6_fc, rig.s6_fc, acc.p, out.p, nullptr, M,
+                                                   kFcRows, ti, st);
+                }
+            }
+            cudaEventRecord(e1, st);
+            cudaEventSynchronize(e1);
+            float ms = 0.f;
+            cudaEventElapsedTime(&ms, e0, e1);
+            if (it >= 3) t.push_back(ms);
+        }
+        std::sort(t.begin(), t.end());
+        med[v] = t[t.size() / 2];
+    }
+    cudaEventDestroy(e0);
+    cudaEventDestroy(e1);
+    std::printf("  [AB-TIME] w_fc k-slice (5 taps, 7 rows, rows [0, %u)): MXFP8 %.3f ms -> W6 %.3f ms\n", kFcRows,
+                med[0], med[1]);
+    return ok;
+}
+#endif
+
+}  // namespace step_ab
+
+static bool test_step_variants_ab(const DSparkWeightsRef& w) {
+    using namespace step_ab;
+    std::printf("\n=== [AB] DSpark step variants (KV_ONE_CALL=%d GQA_TILED=%d EPILOGUE_FUSED=%d FC_W6A8=%d) ===\n",
+                KIMI_DSPARK_KV_ONE_CALL, KIMI_DSPARK_GQA_TILED, KIMI_DSPARK_EPILOGUE_FUSED, KIMI_DSPARK_FC_W6A8);
+    cudaStream_t st = nullptr;
+    if (cudaStreamCreateWithFlags(&st, cudaStreamNonBlocking) != cudaSuccess) return false;
+    Rig rig{};
+    rig.embed = w.embed_tokens;
+    rig.base = w;
+    rig.base.local_q_heads = 18u;
+    rig.base.local_kv_heads = 3u;
+    rig.base.local_inter = 2432u;
+    rig.base.local_vocab = kVocab;
+    rig.base.draft_w6a8_layers = 1u;
+    rig.base.fc_out_offset = 0u;
+    rig.base.fc_out_count = kFcRows;
+    rig.base.fc_allgather_fn = &mock_sharded_fc_allgather;
+    rig.base.allreduce_fn = &identity_allreduce;
+    rig.base.shortlist_merge_fn = nullptr;
+    rig.base.callbacks_graph_safe = 1u;
+    rig.base.agree_batch_launch = &agree_keep;
+    rig.base.check_draft_status = &check_keep;
+    bool ok = true;
+#if KIMI_DSPARK_FC_W6A8
+    DeviceArray<uint8_t> w6(size_t(kFcRows) * DSPARK_TAP_CONCAT / 4u * 3u), s6(size_t(kFcRows) * DSPARK_TAP_CONCAT / 32u);
+    DeviceArray<uint32_t> bad(1);
+    uint32_t h_bad = 1u;
+    ok = w6.p && s6.p && bad.p && cudaMemset(bad.p, 0, 4) == cudaSuccess &&
+         kimi::dspark::launch_dspark_quant_w6(w.w_fc, w.s_fc, w6.p, s6.p, kFcRows, DSPARK_TAP_CONCAT, bad.p, st) &&
+         cudaStreamSynchronize(st) == cudaSuccess &&
+         cudaMemcpy(&h_bad, bad.p, 4, cudaMemcpyDeviceToHost) == cudaSuccess && h_bad == 0u;
+    rig.w6_fc = w6.p;
+    rig.s6_fc = s6.p;
+#endif
+    std::vector<Variant> variants;
+#if KIMI_DSPARK_KV_ONE_CALL
+    variants.push_back({"kv_one_call", DSPARK_STEP_KV_ONE_CALL, false, true});
+#endif
+#if KIMI_DSPARK_GQA_TILED
+    variants.push_back({KIMI_DSPARK_GQA_TILED == 2 ? "gqa_split" : "gqa_tiled", DSPARK_STEP_GQA_TILED, false,
+                        KIMI_DSPARK_GQA_TILED == 1});
+#endif
+#if KIMI_DSPARK_EPILOGUE_FUSED
+    variants.push_back({"epilogue_fused", DSPARK_STEP_EPILOGUE, false, true});
+#endif
+#if KIMI_DSPARK_FC_W6A8
+    variants.push_back({"fc_w6a8", 0u, true, false});
+#endif
+    const uint32_t all_mask = DSPARK_STEP_KV_ONE_CALL | DSPARK_STEP_GQA_TILED | DSPARK_STEP_EPILOGUE;
+    if (variants.size() > 1u) {
+        variants.push_back({"all", all_mask, KIMI_DSPARK_FC_W6A8 != 0,
+                            KIMI_DSPARK_GQA_TILED != 2 && KIMI_DSPARK_FC_W6A8 == 0});
+    }
+    const Variant base_v{"base", 0u, false, true};
+
+    // Exactness / proposal differences: block size 7 over every scenario, block sizes 1..6 at 100 and 2600.
+    for (uint32_t block = 7u; ok && block >= 1u; block--) {
+        rig.base.block_size = block;
+        const uint32_t short_lens[] = {100u, 2600u};
+        const uint32_t* lens = (block == 7u) ? kScenarios : short_lens;
+        const size_t n_lens = (block == 7u) ? std::size(kScenarios) : std::size(short_lens);
+        std::vector<StepOut> ref;
+        DSparkTreeCtx* c0 = rig.make(base_v, block);
+        ok = c0 && run_sequence(rig, c0, st, lens, n_lens, ref);
+        dspark_tree_free(c0);
+        for (const Variant& v : variants) {
+            if (!ok) break;
+            std::vector<StepOut> got;
+            DSparkTreeCtx* c = rig.make(v, block);
+            ok = c && run_sequence(rig, c, st, lens, n_lens, got);
+            dspark_tree_free(c);
+            const Diff d = compare(ref, got);
+            if (v.exact) {
+                const bool pass = ok && d.steps == ref.size() && d.same_steps == d.steps;
+                std::printf("  [AB] block %u %-15s bit-identical: %u/%u steps (trees, logits, shortlists, LSE, conf) "
+                            "-> %s\n", block, v.name, d.same_steps, d.steps, pass ? "PASS" : "FAIL");
+                ok = ok && pass;
+            } else {
+                std::printf("  [AB] block %u %-15s proposal change (information): rows %u, top-1 differs %u (%.2f%%), "
+                            "top-4 set differs %u (%.2f%%), max |dlogit| %.4f, trees differ %u/%u\n", block, v.name,
+                            d.rows, d.top1, 100.0 * d.top1 / std::max(1u, d.rows), d.top4,
+                            100.0 * d.top4 / std::max(1u, d.rows), d.max_dlogit, d.steps - d.same_trees, d.steps);
+            }
+        }
+    }
+    rig.base.block_size = DSPARK_BLOCK_SIZE;
+
+    // Whole draft step timing: short context (128) and a full wrapped window (2600).
+    for (uint32_t len : {128u, 2600u}) {
+        if (!ok) break;
+        DSparkTreeCtx* c0 = rig.make(base_v, DSPARK_BLOCK_SIZE);
+        const double t0 = c0 ? median_step_ms(rig, c0, st, len) : -1.0;
+        dspark_tree_free(c0);
+        std::printf("  [AB-TIME] ctx %4u %-15s %.3f ms\n", len, "base", t0);
+        for (const Variant& v : variants) {
+            DSparkTreeCtx* c = rig.make(v, DSPARK_BLOCK_SIZE);
+            const double t = c ? median_step_ms(rig, c, st, len) : -1.0;
+            dspark_tree_free(c);
+            std::printf("  [AB-TIME] ctx %4u %-15s %.3f ms (%+.3f ms)\n", len, v.name, t, t - t0);
+            ok = ok && t > 0.0;
+        }
+    }
+#if KIMI_DSPARK_FC_W6A8
+    ok = ok && fc_kslice_check(rig, st);
+#endif
+    cudaStreamDestroy(st);
+    std::printf("=== [AB] %s ===\n", ok ? "PASS" : "FAIL");
+    return ok;
+}
+#else
+static bool test_step_variants_ab(const DSparkWeightsRef&) {
+    std::fprintf(stderr, "ERROR: the step-variant A/B needs a build with a KIMI_DSPARK_* step switch\n");
+    return false;
+}
+#endif  // KIMI_DSPARK_STEP_VARIANTS
+
 int main(int argc, char** argv) {
     const char* dspark_path = (argc > 1) ? argv[1] : "/path/to/models/Kimi-K3.1-Pro-DSpark/model.safetensors";
     const char* vocab_path  = (argc > 2) ? argv[2] : "/path/to/models/Kimi-K3.1-Pro-exlr8-k1p5/dense/exlr8-vocab.safetensors";
@@ -2221,11 +2583,11 @@ int main(int argc, char** argv) {
     w.embed_tokens = embed;
     w.lm_head_w = lm_w;
     w.lm_head_s = lm_s;
-
     if (!ok) {
         std::fprintf(stderr, "ERROR: Weight loading failed!\n");
         return 1;
     }
+    if (argc > 3 && !std::strcmp(argv[3], "ab")) return test_step_variants_ab(w) ? 0 : 1;
 
     // Create DSparkTreeCtx
     DSparkTreeCtx* ctx = nullptr;
