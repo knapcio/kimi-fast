@@ -1706,6 +1706,15 @@ static void moe_down_quadob_launch(
                                               out, nullptr);
 }
 
+void launch_moe_reduce_topk16_f32(const float* partials, const uint32_t* ids, float* accum,
+                                 const KimiStepState* state, uint32_t rows, const uint32_t* mask,
+                                 uint32_t max_groups, cudaStream_t stream) {
+    const uint32_t grid_m = rows > 0u ? rows : KIMI_MAX_DECODE_M;
+    const dim3 grid(KIMI_ROUTED_HIDDEN / 256u, grid_m);  // 14 x M
+    moe_launch_opt_pdl(max_groups * 14u <= KIMI_PDL_MAX_MOE_TASKS, grid, dim3(64u), stream,
+                       kimi_moe_reduce_topk16_f32_kernel, partials, ids, accum, state, rows, mask);
+}
+
 static void moe_down_quadob_impl(
     const uint32_t* down_btab, const uint8_t* moe_blobs, const ActiveExpertGroup* groups,
     const uint32_t* d_num_groups, uint32_t max_groups, float* out_accum, cudaStream_t stream, float* moe_partials,
@@ -1725,17 +1734,16 @@ static void moe_down_quadob_impl(
                                       moe_partials, pw_mags, use_pdl, q14);
     }
     if (moe_partials != nullptr && !skip_reduce) {
-        uint32_t grid_m = (explicit_m > 0u) ? explicit_m : KIMI_MAX_DECODE_M;
-        dim3 rgrid(KIMI_ROUTED_HIDDEN / 256u, grid_m);  // 14 x M
 #if KIMI_MOE_DOWN_Q1417
         if (q14) {
+            uint32_t grid_m = (explicit_m > 0u) ? explicit_m : KIMI_MAX_DECODE_M;
+            dim3 rgrid(KIMI_ROUTED_HIDDEN / 256u, grid_m);  // 14 x M
             moe_launch_opt_pdl(use_pdl, rgrid, dim3(64u), stream, kimi_moe_reduce_q1417_kernel,
                                moe_partials, out_accum, d_state, explicit_m, so);
             return;
         }
 #endif
-        moe_launch_opt_pdl(use_pdl, rgrid, dim3(64u), stream, kimi_moe_reduce_topk16_f32_kernel,
-                           moe_partials, topk_ids, out_accum, d_state, explicit_m, so);
+        launch_moe_reduce_topk16_f32(moe_partials, topk_ids, out_accum, d_state, explicit_m, so, max_groups, stream);
     }
 }
 

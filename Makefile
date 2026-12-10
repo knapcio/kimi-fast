@@ -27,6 +27,9 @@ LDFLAGS   := -L$(CUDA_LIB) -lcuda -libverbs -lpthread -lgomp
 #   make EXTRA_CXXFLAGS="-DKIMI_HORIZON_STEP_MS=84.6 -DKIMI_HORIZON_ROW_MS=5.39" (C=1 horizon cost model, also
 #        KIMI_HORIZON_TURBO_STEP_MS / _ROW_MS; STEP_MS = step at 6 rows; spec_boost_v7/spec_horizon.hpp)
 #   make EXTRA_CXXFLAGS=-DKIMI_C1_FUSION_LEGACY=0   (C1 sharded pass: 0 = fused c_attn residual / routed c_ms; default 1 = unfused)
+#   make EXTRA_CXXFLAGS=-DKIMI_C1_RESIDUAL_FUSED=1 (C1 sharded pass: fuse c_attn and dense residuals only,
+#        overriding KIMI_C1_FUSION_LEGACY; default 0. Add -DKIMI_C1_RESIDUAL_FUSED_CHECK=1 to report local
+#        mismatch counts on rank 0 and affected ranks after the first pass, every 64 passes and on release.)
 #   make EXTRA_CXXFLAGS=-DKIMI_SPEC_PASSES=2        (C=1 draft passes, default 1; pass-2 root band: dspark_passes.h)
 #   make EXTRA_CXXFLAGS="-DKIMI_DSPARK_KV_ONE_CALL=1 -DKIMI_DSPARK_GQA_TILED=1 -DKIMI_DSPARK_EPILOGUE_FUSED=1"
 #                                                  (DSpark step variants, each default 0, bit-identical drafts;
@@ -218,7 +221,7 @@ SUB_EXTRA = EXTRA_CXXFLAGS="$(EXTRA_CXXFLAGS)"
 
 src/engine_api.o src/engine_batch.o src/engine_decode.o src/engine_prefill.o: spec_boost_v7/copy_index.hpp spec_boost_v7/seq_irls.hpp \
 	spec_boost_v7/c1_draft_prime.hpp spec_boost_v7/session_history.hpp spec_boost_v7/seq_sam.hpp src/engine_state.h \
-	src/startup_digest.h src/remote_kv_cache.h src/uu_bitmap.h
+	src/startup_digest.h src/remote_kv_cache.h src/uu_bitmap.h src/c1_residual_fusion.h
 src/engine_api.o: spec_boost_v7/spec_horizon.hpp dspark_tree/dspark_passes.h
 src/engine_batch.o: src/uu_overlap_probe.h src/uu_union.cuh
 
@@ -332,6 +335,17 @@ build/test_z2b_engine_wire: bench/test_z2b_engine_wire.cu $(Z2B_HDRS) $(LIB_OBJS
 build/test_startup_digest_host: bench/test_startup_digest_host.cpp src/startup_digest.h nvme_cache_v8/nvme_cache.cpp nvme_cache_v8/kimi_nvme_cache.h | build
 	$(CXX) -O2 -std=c++17 -Wall -Wextra -Isrc -Invme_cache_v8 bench/test_startup_digest_host.cpp nvme_cache_v8/nvme_cache.cpp -lpthread -o $@
 
+# Check the selected build and the complete C1 policy matrix independently of the pinned digest.
+.PHONY: test-host-c1-fusion
+test-host-c1-fusion: bench/test_c1_fusion_config_host.cpp src/c1_residual_fusion.h
+	$(CXX) -std=c++17 -Isrc -fsyntax-only $<
+	$(CXX) -std=c++17 -Isrc $(EXTRA_CXXFLAGS) -fsyntax-only $<
+	@set -e; for legacy in 0 1; do for residual in 0 1; do \
+		for check in $$(seq 0 $$residual); do \
+			$(CXX) -std=c++17 -Isrc -DKIMI_C1_FUSION_LEGACY=$$legacy -DKIMI_C1_RESIDUAL_FUSED=$$residual \
+				-DKIMI_C1_RESIDUAL_FUSED_CHECK=$$check -fsyntax-only $<; \
+		done; done; done
+
 build/test_gb10_carveout: bench/test_gb10_carveout.cu src/gb10_carveout.h src/gb10_carveout.o | build
 	$(NVCC) $(NVCCFLAGS) bench/test_gb10_carveout.cu src/gb10_carveout.o $(LDFLAGS) -o $@
 
@@ -372,7 +386,7 @@ z2b-spill-check: build/z2b_ptxas.log
 	fi; \
 	echo "[PASS] Z2B kernels ($$n_entry entry functions): 0 B stack frame, 0 B spills, 0 warnings"
 
-build/test_wide_single_read: bench/test_wide_single_read.cu $(LIB_OBJS) $(ALL_LIBS) | build
+build/test_wide_single_read: bench/test_wide_single_read.cu src/c1_residual_fusion.h $(LIB_OBJS) $(ALL_LIBS) $(FLAGS_STAMP) | build
 	$(NVCC) $(NVCCFLAGS) bench/test_wide_single_read.cu $(LIB_OBJS) $(ALL_LIBS) $(LDFLAGS) -o $@
 
 build/test_wide_decode_ab: bench/test_wide_decode_ab.cu $(LIB_OBJS) $(ALL_LIBS) $(FLAGS_STAMP) | build
@@ -410,7 +424,7 @@ CHECK_CMD = python3 scripts/check_invariants.py \
 test-unit-build: build/test_gumbel_golden build/test_kda_ares_parity build/test_uu_union build/test_wide_single_read build/test_turbo_nvfp4 \
 		build/probe_turbo_w6a8_layout build/test_turbo_w6a8 \
 		build/test_z2b_mxfp8_codec_host build/test_z2b_mxfp8_parity build/test_gb10_carveout build/test_v8_batch \
-		build/test_startup_digest_host build/test_kda_decode_ab $(FLAGS_STAMP)
+		build/test_startup_digest_host test-host-c1-fusion build/test_kda_decode_ab $(FLAGS_STAMP)
 ifneq ($(findstring -DKIMI_WIDE_DECODE_FAST=1,$(EXTRA_CXXFLAGS)),)
 	$(MAKE) build/test_wide_decode_ab
 endif
@@ -550,7 +564,7 @@ test-host-horizon-variant: | build
 	done
 	@echo "[NOT RUN] test_spec_horizon_host with $(HORIZON_VARIANT_FLAGS): built only (default-model goldens)"
 
-test-host: build/test_z2b_mxfp8_codec_host build/host/test_wide_copy build/host/test_remote_kv_cache
+test-host: test-host-c1-fusion build/test_z2b_mxfp8_codec_host build/host/test_wide_copy build/host/test_remote_kv_cache
 	$(MAKE) -C spec_boost_v7 test_host HOST_STUBS=1
 	$(MAKE) -C dspark_tree test_host HOST_STUBS=1
 	$(MAKE) -C sched_v7 test_host

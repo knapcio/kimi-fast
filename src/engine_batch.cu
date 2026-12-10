@@ -33,20 +33,6 @@ static_assert(kRawUuOverlapProbe == 0 || kRawUuOverlapProbe == 1, "KIMI_UU_OVERL
 #if KIMI_UU_OVERLAP_PROBE
 #include "uu_overlap_probe.h"
 #endif
-// Compile-time A/B of the C1 sharded-pass collective fusions. The default (1) keeps the separate add-residual launch
-// after the c_attn / dense c_ms all-reduces and the unfused routed c_ms chain (top-16 reduce, all-reduce, routed
-// norm/quant); make EXTRA_CXXFLAGS=-DKIMI_C1_FUSION_LEGACY=0 selects the fused forms (278 fewer launches per step).
-// Measured on six ranks at 2.3K-64K context the fused forms are 1.1-1.6 ms per step slower, so they are off. Both
-// builds issue the same collectives with the same bytes and produce the same bits, so they may share a cluster.
-#ifndef KIMI_C1_FUSION_LEGACY
-#define KIMI_C1_FUSION_LEGACY 1
-#endif
-constexpr auto kRawC1FusionLegacy = (KIMI_C1_FUSION_LEGACY);
-using RawC1FusionLegacyType = std::remove_cv_t<decltype(kRawC1FusionLegacy)>;
-static_assert(std::is_integral<RawC1FusionLegacyType>::value && !std::is_same<RawC1FusionLegacyType, bool>::value,
-              "KIMI_C1_FUSION_LEGACY must be the integer constant 0 or 1");
-static_assert(kRawC1FusionLegacy == 0 || kRawC1FusionLegacy == 1, "KIMI_C1_FUSION_LEGACY must be 0 or 1");
-
 // Rank-0 batched step log under -DKIMI_SPEC_STEP_LOG=N (shared budget with the C=1 log in engine_api.cu): one P2BSTEP
 // line per batched decode step and one P2BTREE line per decoding stream (measure/ scripts). Default 0 = off.
 #ifndef KIMI_SPEC_STEP_LOG
@@ -2784,6 +2770,30 @@ void uu_overlap_probe_shutdown(uint32_t rank) {
 // Includes Fast-30 92-layer MoE/Comm overlap + 4 MiB L2 prefetch, tight DSA/compact-KV bounds,
 // optional skip of redundant ctrl sync when caller pre-validated scratch, and bucketed CUDA Graph!
 namespace {
+#if KIMI_C1_RESIDUAL_FUSED_CHECK
+// The next use of this slot on main follows the check. Peers must finish that next
+// exchange before they can send again into this parity bank.
+__global__ void residual_check_sum_kernel(CommV5DevMem mem, uint32_t slot, __nv_bfloat16* sum) {
+    const uint32_t i = blockIdx.x * blockDim.x + threadIdx.x;
+    const uint64_t seq = *kimi_comm_v5::ptr_decode_slot_seq(mem, slot);
+    float acc = 0.0f;
+    for (uint32_t r = 0; r < mem.ranks; ++r) {
+        const uint8_t* src = r == mem.rank ? kimi_comm_v5::decode_send_ptr(mem, slot, seq)
+                                           : shkv_comm::shkv_recv_ptr(mem, slot, seq & 1u, r);
+        acc += __bfloat162float(reinterpret_cast<const __nv_bfloat16*>(src)[i]);
+    }
+    sum[i] = __float2bfloat16_rn(acc);
+}
+
+__global__ void residual_check_compare_kernel(const __nv_bfloat16* got, const __nv_bfloat16* ref,
+                                               unsigned long long* mismatches) {
+    const uint32_t i = blockIdx.x * blockDim.x + threadIdx.x;
+    const unsigned int bad = __ballot_sync(0xffffffffu, __bfloat16_as_ushort(got[i]) != __bfloat16_as_ushort(ref[i]));
+    if ((threadIdx.x & 31u) == 0u && bad) atomicAdd(mismatches, static_cast<unsigned long long>(__popc(bad)));
+}
+static_assert(KIMI_HIDDEN % 256u == 0u);
+#endif
+
 struct C1ShardedPass {
     KimiEngine& e;
     uint32_t sid;
@@ -3117,13 +3127,19 @@ struct C1ShardedPass {
 
     // BF16 all-reduce of proj_out added into the residual prefix (c_attn and the dense-FFN c_ms).
     void reduce_residual(__nv_bfloat16* prefix_ptr, uint32_t slot, const void* pf, uint32_t pf_b) {
-        if (kRawC1FusionLegacy != 0) {
-            kimi_comm_v5_ar_bf16_fused(&e.comm_mem, e.proj_out, e.ar_out, M * KIMI_HIDDEN, slot, pf, pf_b, st);
-            launch_add_residual_bf16(prefix_ptr, e.ar_out, nullptr, KIMI_HIDDEN, e.d_state, M, st);
-            return;
-        }
-        kimi_comm_v5_ar_bf16_fused_add_residual(&e.comm_mem, e.proj_out, prefix_ptr, M * KIMI_HIDDEN, KIMI_HIDDEN,
-                                                e.d_state ? &e.d_state->active_rows : nullptr, slot, pf, pf_b, st);
+#if KIMI_C1_RESIDUAL_FUSED_CHECK
+        latch_launch_error(cudaMemcpyAsync(ba.ar_out, prefix_ptr, size_t(M) * KIMI_HIDDEN * sizeof(*prefix_ptr),
+                                           cudaMemcpyDeviceToDevice, st));
+#endif
+        c1_reduce_residual<kC1Fusion.residual>(e.comm_mem, e.proj_out, prefix_ptr, e.ar_out,
+                                               e.d_state, M, slot, pf, pf_b, st);
+#if KIMI_C1_RESIDUAL_FUSED_CHECK
+        const uint32_t blocks = M * (KIMI_HIDDEN / 256u);
+        residual_check_sum_kernel<<<blocks, 256, 0, st>>>(e.comm_mem, slot, e.ar_out);
+        launch_add_residual_bf16(ba.ar_out, e.ar_out, nullptr, KIMI_HIDDEN, e.d_state, M, st);
+        residual_check_compare_kernel<<<blocks, 256, 0, st>>>(prefix_ptr, ba.ar_out, e.residual_mismatches);
+        latch_launch_error(cudaPeekAtLastError());
+#endif
     }
 
     KimiFastStatus record(bool in_graph, uint32_t dsa_blks_arg, uint32_t own_upper_arg) {
@@ -3226,11 +3242,10 @@ struct C1ShardedPass {
                     launch_mxfp8_gemv_multi(e.norm_fp8, e.norm_sc, &dp_seg, 1u, KIMI_HIDDEN, e.d_state, M, nullptr, st, e.weights_v7_repacked);
                 }
 
-                // Shared k2 overlap, routed MoE, c_ms and c_up exactly as on the static path. The legacy build keeps
-                // the unfused routed c_ms chain at every row count.
+                // Only full fusion lets the routed collective fold the top-16 partials.
                 cudaEvent_t e_none = nullptr;
                 e.record_moe_ffn_tail(L, l, st, M, max_groups, prefix_ptr, pf_next_attn, pf_next_attn_b, nullptr,
-                                      e_none, kRawC1FusionLegacy == 0);
+                                      e_none, kC1Fusion);
             }
 
             if (e.has_dspark_loaded()) {
@@ -3532,6 +3547,25 @@ KimiFastStatus KimiEngine::decode_check_report(const char* why, bool force) {
 }
 #endif
 
+#if KIMI_C1_RESIDUAL_FUSED_CHECK
+KimiFastStatus KimiEngine::residual_check_report(bool release) {
+    if (!release) ++residual_check_passes;
+    if (!release && residual_check_passes != 1 && residual_check_passes % 64 != 0) return KIMI_FAST_OK;
+    if (cudaMemcpyAsync(h_residual_mismatches, residual_mismatches, sizeof(*h_residual_mismatches),
+                        cudaMemcpyDeviceToHost, stream_main) != cudaSuccess ||
+        cudaStreamSynchronize(stream_main) != cudaSuccess) {
+        if (has_ctrl && comm) kimi_comm_v5_inject_error(comm, COMM_V5_ERR_STOPPED);
+        return KIMI_FAST_ERR_CUDA;
+    }
+    const auto bad = *h_residual_mismatches;
+    if (cfg.rank == 0u || bad != 0) {
+        std::fprintf(stderr, "[residual-check] r%u %s passes=%llu mismatches=%llu\n",
+                     cfg.rank, release ? "release" : "pass", residual_check_passes, bad);
+    }
+    return KIMI_FAST_OK;
+}
+#endif
+
 KimiFastStatus run_dynamic_ctx_v6_sharded_pass_ex(
     KimiEngine* eng, uint32_t sid, const KimiStepState& eff_state, bool with_head,
     bool scratch_already_synced)
@@ -3546,6 +3580,9 @@ KimiFastStatus run_dynamic_ctx_v6_sharded_pass_ex(
     auto rc = pass.prepare();
     if (rc != KIMI_FAST_OK) return rc;
     rc = pass.launch();
+#if KIMI_C1_RESIDUAL_FUSED_CHECK
+    if (rc == KIMI_FAST_OK) rc = eng->residual_check_report(false);
+#endif
 #if KIMI_UU_OVERLAP_PROBE
     if (rc == KIMI_FAST_OK) uu_probe_observe(*eng, sid, eff_state, eng->stream_main);
 #endif

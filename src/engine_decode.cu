@@ -61,11 +61,10 @@ void KimiEngine::post_attn_prefetch(const LoadedLayer& L, uint32_t pf_cap, const
 // Shared-expert fork + routed MoE (dispatch, FC1, Down) + MoE/shared AllReduce + up_proj + residual for one
 // MoE layer of a decode pass. Called by record_pass (graph capture, optional profiling), run_dynamic_ctx_v6_pass
 // and the C1 sharded pass (prof == nullptr); `rows` is the launch row bound, active rows come from d_state.
-// allow_routed_fuse == false keeps the unfused routed c_ms chain (reduce -> AR -> norm/quant) at every row count.
 void KimiEngine::record_moe_ffn_tail(const LoadedLayer& L, uint32_t l, cudaStream_t st, uint32_t rows,
                                      uint32_t max_groups, __nv_bfloat16* prefix_ptr, const void* pf_next_attn,
                                      uint32_t pf_next_attn_b, ProfileAcc* prof, cudaEvent_t& e_cur,
-                                     bool allow_routed_fuse) {
+                                     C1Fusion policy) {
     auto mk = [&](cudaStream_t s) -> cudaEvent_t { return prof ? prof->mark(s) : nullptr; };
     auto ad = [&](cudaEvent_t a, cudaEvent_t b, ProfileAcc::Bucket bk, bool side = false) {
         if (prof && a && b) prof->add(a, b, bk, side);
@@ -76,11 +75,8 @@ void KimiEngine::record_moe_ffn_tail(const LoadedLayer& L, uint32_t l, cudaStrea
     const bool use_sh_ov = (tp6_sharded_moe_dense && rdma_enabled &&
                             opt_decode_split_shared >= 0 && L.shared_gate_k2 != nullptr &&
                             uint64_t(rows) * KIMI_HIDDEN * 4ull <= COMM_V5_DECODE_SLOT_BYTES);
-    // Fused top-16 reduce + routed AR + norm + quant up to 12 rows (static M=10/12 tree steps
-    // included): bit-identical to reduce -> plain AR -> norm/quant, two launches fewer per layer.
-    const bool use_ar_routed_fuse = (use_sh_ov && allow_routed_fuse &&
-                                     L.moe_tp6_buf.ptr != nullptr && moe_partials != nullptr &&
-                                     rows >= 1u && rows <= 12u);
+    const auto routed_path = c1_routed_path(policy, cms_bf16, rows,
+        use_sh_ov && L.moe_tp6_buf.ptr != nullptr && moe_partials != nullptr);
 
     // Fork Shared k2 AFTER c_dr so it overlaps 100% inside MoE (33.3 ms >> 7.2 ms) with ZERO c_dr preemption!
     cudaEventRecord(ev_split, st);
@@ -110,7 +106,7 @@ void KimiEngine::record_moe_ffn_tail(const LoadedLayer& L, uint32_t l, cudaStrea
         launch_moe_tp6_k1p5_down_quadob(
             down_btab, static_cast<const uint8_t*>(L.moe_tp6_buf.ptr),
             moe_groups, d_num_groups, max_groups, moe_accum, st,
-            moe_partials, d_state, rows, topk_ids, use_ar_routed_fuse, moe_wht, L.moe_layout);
+            moe_partials, d_state, rows, topk_ids, c1_collective_folds(routed_path), moe_wht, L.moe_layout);
     } else {
         cudaMemsetAsync(moe_accum, 0, uint64_t(rows) * KIMI_ROUTED_HIDDEN * 4ull, st);
     }
@@ -122,31 +118,13 @@ void KimiEngine::record_moe_ffn_tail(const LoadedLayer& L, uint32_t l, cudaStrea
     turbo_l2_prefetch_target(pf_up, pf_up_b);
 
     if (use_sh_ov) {
-        if (cms_bf16) {
-            // --turbo BF16-wire c_ms: top-16 fold (partials) or folded accumulator -> BF16 AllReduce (FP32 rank-order
-            // sum) + routed RMSNorm + MXFP8 quant, one kernel for every row count.
-            kimi_comm_v5_ar_bf16w_routed_norm_quant_fused(
-                &comm_mem, use_ar_routed_fuse ? moe_partials : nullptr, use_ar_routed_fuse ? topk_ids : nullptr,
-                use_ar_routed_fuse ? moe_dec_postwht_mask(moe_wht) : nullptr, use_ar_routed_fuse ? nullptr : moe_accum,
-                L.routed_norm, routed_fp8, routed_sc, nullptr, rows, d_state ? &d_state->active_rows : nullptr,
-                COMM_V5_SLOT_MOE_SHARED_AR, pf_up_b ? pf_up : nullptr, pf_up_b, st);
-            { cudaEvent_t e_nxt = mk(st); ad(e_cur, e_nxt, ProfileAcc::B_COMM_MS); e_cur = e_nxt; }
-        } else if (use_ar_routed_fuse) {
-            // Fused topk16 partial reduce + 3584-col FP32 AllReduce + routed RMSNorm + MXFP8 quant!
-            kimi_comm_v5_ar_f32_routed_norm_quant_fused_postwht(
-                &comm_mem, moe_partials, topk_ids, moe_dec_postwht_mask(moe_wht),
-                L.routed_norm, routed_fp8, routed_sc,
-                rows, d_state ? &d_state->active_rows : nullptr,
-                COMM_V5_SLOT_MOE_SHARED_AR, pf_up_b ? pf_up : nullptr, pf_up_b, st);
-            { cudaEvent_t e_nxt = mk(st); ad(e_cur, e_nxt, ProfileAcc::B_COMM_MS); e_cur = e_nxt; }
-        } else {
-            // Routed-only 3584-col FP32 AllReduce (3x smaller payload, no pack_moe_shared_f32!)
-            kimi_comm_v5_ar_f32_plain_fused(
-                &comm_mem, moe_accum, ms_pack_ar_f32, rows * KIMI_ROUTED_HIDDEN,
-                COMM_V5_SLOT_MOE_SHARED_AR, pf_up_b ? pf_up : nullptr, pf_up_b, st);
-            { cudaEvent_t e_nxt = mk(st); ad(e_cur, e_nxt, ProfileAcc::B_COMM_MS); e_cur = e_nxt; }
-            launch_routed_norm_quant(ms_pack_ar_f32, L.routed_norm, routed_fp8, routed_sc, d_state, rows, st);
-        }
+        c1_reduce_routed(routed_path, comm_mem, moe_partials, topk_ids, moe_dec_postwht_mask(moe_wht),
+                         moe_accum, ms_pack_ar_f32, L.routed_norm, routed_fp8, routed_sc, rows, d_state,
+                         pf_up_b ? pf_up : nullptr, pf_up_b, st, [&] {
+            cudaEvent_t e_nxt = mk(st);
+            ad(e_cur, e_nxt, ProfileAcc::B_COMM_MS);
+            e_cur = e_nxt;
+        });
         Fp8Seg up_seg = {L.w_up_proj, L.s_up_proj, up_local, L.up_count};
         launch_mxfp8_gemv_multi(routed_fp8, routed_sc, &up_seg, 1u, KIMI_ROUTED_HIDDEN, d_state, rows, nullptr, st, weights_v7_repacked);
         { cudaEvent_t e_nxt = mk(st); ad(e_cur, e_nxt, ProfileAcc::B_UP_PROJ); e_cur = e_nxt; }

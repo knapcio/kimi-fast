@@ -715,6 +715,11 @@ void launch_moe_tp6_k1p5_down_quadob_f32ref(
     const KimiStepState* d_state, uint32_t explicit_m, const uint32_t* topk_ids, const MoeDecodeWht* wht,
     MoeLayout layout, bool skip_reduce);
 #endif
+// The default build's top-16 FP32 fold of the Down partials (the reduce launch_moe_tp6_k1p5_down_quadob runs unless
+// skip_reduce), for callers that fold the partials themselves.
+void launch_moe_reduce_topk16_f32(const float* partials, const uint32_t* ids, float* accum,
+                                 const KimiStepState* state, uint32_t rows, const uint32_t* mask,
+                                 uint32_t max_groups, cudaStream_t stream);
 
 // Fast trellis_k2 (K2=4) Shared MLP (FFN_TP6 = 1024, HIDDEN = 7168, supports M=1..16!)
 void launch_shared_k2_mlp(
