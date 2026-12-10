@@ -25,6 +25,14 @@ void checked(cudaError_t status) {
     require(status == cudaSuccess, cudaGetErrorString(status));
 }
 
+void check_comm(const CommV5SimMesh* sim, uint32_t rank) {
+    const auto rc = kimi_comm_v5_sim_get_error(sim, rank);
+    if (rc != COMM_V5_OK) {
+        std::fprintf(stderr, "[11] rank %u communication failed (status=%d)\n", rank, int(rc));
+        std::exit(1);
+    }
+}
+
 template<class Fn> void each_rank(Fn fn) {
     std::array<std::thread, ranks> workers;
     for (uint32_t r = 0; r < ranks; ++r) workers[r] = std::thread([&, r] { checked(cudaSetDevice(0)); fn(r); });
@@ -71,7 +79,7 @@ struct Rank {
         ws.replicas = &replicas;
     }
 
-    void stage(bool v7, RankBarrier& allocated) {
+    void stage(bool v7, RankBarrier& boundary, const CommV5SimMesh* sim) {
         if (v7) {
             require(packed.alloc(weights.down_count, hidden) &&
                     kimi_v7::launch_repack_mxfp8_v7(weights.w_down_proj, weights.s_down_proj, packed, main),
@@ -90,11 +98,32 @@ struct Rank {
         require(gather.allocate() == KIMI_FAST_OK, "allocate replica and staging buffers");
         require((gather.rows_per_rank + gather.wave_rows - 1) / gather.wave_rows <= COMM_V5_PREFILL_SLOTS - 1,
                 "one layer must fit before the control-plane slot retirement");
-        allocated.wait();
-        require(gather.gather_layer(0) == KIMI_FAST_OK, "stage and gather layer");
+        gather.stage_own_blob(0);
+        require(gather.local_ok, "stage local shared and router weights");
+        require(gather.stage_down(weights), "stage local Down weights");
+        // All six ranks share one device. Complete every producer before a polling wait can
+        // occupy its CUDA connection. These barriers are outside the timed layer schedule.
+        for (uint32_t off = 0; off < gather.rows_per_rank; off += gather.wave_rows) {
+            gather.send_wave(off);
+            checked(cudaStreamSynchronize(main));
+            boundary.wait();
+            gather.wait_wave(off);
+        }
         checked(cudaStreamSynchronize(main));
-        allocated.wait();
-        require(gather.local_ok && gather.headers_ok() && gather.free_stage() == KIMI_FAST_OK, "verify staged shards");
+        boundary.wait();
+        check_comm(sim, mem.rank);
+        gather.store_shards(0);
+        checked(cudaStreamSynchronize(main));
+        require(gather.local_ok, "copy received shards and headers");
+        if (!gather.headers_ok()) {
+            for (uint32_t peer = 0; peer < ranks; ++peer) {
+                const auto& h = gather.hdr_recv[peer];
+                std::fprintf(stderr, "[11] receiver=%u peer=%u magic=%08x layer=%u rank=%u off=%u count=%u\n",
+                             mem.rank, peer, h.magic, h.layer, h.rank, h.router_off, h.router_cnt);
+            }
+            require(false, "verify received router headers");
+        }
+        require(gather.free_stage() == KIMI_FAST_OK, "free replica staging buffers");
         gather.bind_pointers();
         replicas.ranks = ranks;
         replicas.shared = replicas.router = replicas.down = true;
@@ -118,7 +147,11 @@ struct Rank {
         c.bank_cnt = 1;
         for (uint32_t bank = 0; bank <= c.bank_cnt; ++bank) {
             for (auto& x : input) x = __float2bfloat16((int(rng() % 8191) - 4095) / 2048.0f);
-            if (rows) checked(cudaMemcpy(ws.bank[bank], input.data(), input.size() * sizeof(input[0]), cudaMemcpyDefault));
+            if (rows) {
+                checked(cudaMemcpyAsync(ws.bank[bank], input.data(), input.size() * sizeof(input[0]),
+                                        cudaMemcpyHostToDevice, main));
+                checked(cudaStreamSynchronize(main));
+            }
         }
     }
 
@@ -260,8 +293,8 @@ struct Mesh {
         checked(cudaEventCreate(&start));
     }
 
-    void check_comm() {
-        for (uint32_t r = 0; r < ranks; ++r) require(kimi_comm_v5_sim_get_error(sim, r) == COMM_V5_OK, "mesh status");
+    void check_ranks() {
+        for (uint32_t r = 0; r < ranks; ++r) check_comm(sim, r);
     }
 
     // One common start, one end event per receiver. No host synchronization between collective waves.
@@ -286,7 +319,7 @@ struct Mesh {
                 boundary.wait();
             }
         });
-        check_comm();
+        check_ranks();
         std::sort(samples, samples + 15);
         return 1000 * samples[7];
     }
@@ -307,7 +340,7 @@ struct Mesh {
         for (int owner = 0; owner <= 1; ++owner) {
             for (auto& r : rank) r.arm(owner);
             each_rank([&](uint32_t r) { rank[r].run(); });
-            check_comm();
+            check_ranks();
             if (!owner) reference.read(rank[0]);
             compare_receivers(reference, diffs);
             total[owner] = schedule_us();
@@ -336,8 +369,7 @@ bool test_owner_down(const std::string& model_dir) {
     mesh.init(model_dir);
     for (bool v7 : {false, true}) {
         RankBarrier stage_barrier;
-        each_rank([&](uint32_t r) { mesh.rank[r].stage(v7, stage_barrier); });
-        mesh.check_comm();
+        each_rank([&](uint32_t r) { mesh.rank[r].stage(v7, stage_barrier, mesh.sim); });
         for (uint32_t M : {1u, 2u, 5u, 6u, 7u, 31u, 128u, 255u, 256u, 257u, 511u, 512u, 1001u,
                            1535u, 1536u, 2048u, 4095u, 4096u}) {
             if (!mesh.shape(M, false) || (M >= 512 && !mesh.shape(M, true))) return false;

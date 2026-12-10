@@ -4461,6 +4461,11 @@ struct PrefillChunk {
                                      ws.sp_sc_buf + size_t(packed_begin) * (KIMI_HIDDEN / 32),
                                      ws.norm_fp8 + size_t(begin) * KIMI_HIDDEN,
                                      ws.norm_sc + size_t(begin) * (KIMI_HIDDEN / 32), region, KIMI_HIDDEN, stream);
+#else
+        (void)packed_begin;
+        (void)begin;
+        (void)region;
+        (void)stream;
 #endif
     }
 #endif

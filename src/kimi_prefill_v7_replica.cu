@@ -172,28 +172,20 @@ struct RepGather {
     }
 #endif
 
-    // One layer: all-gather the blobs (every rank issues the identical collective sequence, even after a
-    // local CUDA API failure, so no peer can hang), then keep the five peer blobs.
-    KimiFastStatus gather_layer(uint32_t i) {
-        constexpr uint32_t W = COMM_V5_PREFILL_SLOTS - 1u;
-        const uint32_t total_rows = rk * rows_per_rank;
-        const uint32_t cols = uint32_t(REP_ROW_BYTES / 2u);
-        stage_own_blob(i);
-#if KIMI_PREFILL_DOWN_OWNER_ROWS
-        if (layout.down) local_ok &= stage_down(layers[layout.indices[i]]);
-#endif
-        for (uint32_t off = 0u; off < rows_per_rank; off += wave_rows) {
-            if (slot == W) {
-                const KimiFastStatus rc = barrier();
-                if (rc != KIMI_FAST_OK) return rc;
-                slot = 0u;
-            }
-            kimi_comm_v5_prefill_sp_ag_bf16_send(mem, reinterpret_cast<const comm_v5_bf16_t*>(stage_src),
-                                                 nullptr, nullptr, total_rows, cols, off, wave_rows, slot, st);
-            kimi_comm_v5_prefill_sp_ag_bf16_wait(mem, reinterpret_cast<comm_v5_bf16_t*>(stage_dst),
-                                                 nullptr, nullptr, total_rows, cols, off, wave_rows, slot, st);
-            slot++;
-        }
+    void send_wave(uint32_t off) {
+        kimi_comm_v5_prefill_sp_ag_bf16_send(mem, reinterpret_cast<const comm_v5_bf16_t*>(stage_src),
+                                             nullptr, nullptr, rk * rows_per_rank, REP_ROW_BYTES / 2u,
+                                             off, wave_rows, slot, st);
+    }
+
+    void wait_wave(uint32_t off) {
+        kimi_comm_v5_prefill_sp_ag_bf16_wait(mem, reinterpret_cast<comm_v5_bf16_t*>(stage_dst),
+                                             nullptr, nullptr, rk * rows_per_rank, REP_ROW_BYTES / 2u,
+                                             off, wave_rows, slot, st);
+        ++slot;
+    }
+
+    void store_shards(uint32_t i) {
         for (uint32_t r = 0u; r < rk; r++) {
             const uint8_t* src = stage_dst + size_t(r) * blob;
             if (with_router) {
@@ -204,6 +196,24 @@ struct RepGather {
                 local_ok &= cudaMemcpyAsync(peer_slot(i, r), src, blob, cudaMemcpyDefault, st) == cudaSuccess;
             }
         }
+    }
+
+    // Every rank issues the same collectives even after a local copy failure.
+    KimiFastStatus gather_layer(uint32_t i) {
+        stage_own_blob(i);
+#if KIMI_PREFILL_DOWN_OWNER_ROWS
+        if (layout.down) local_ok &= stage_down(layers[layout.indices[i]]);
+#endif
+        for (uint32_t off = 0u; off < rows_per_rank; off += wave_rows) {
+            if (slot == COMM_V5_PREFILL_SLOTS - 1u) {
+                const KimiFastStatus rc = barrier();
+                if (rc != KIMI_FAST_OK) return rc;
+                slot = 0u;
+            }
+            send_wave(off);
+            wait_wave(off);
+        }
+        store_shards(i);
         return KIMI_FAST_OK;
     }
 
