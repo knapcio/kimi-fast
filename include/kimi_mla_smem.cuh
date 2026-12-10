@@ -12,9 +12,9 @@
 
 #include <stdint.h>
 
-// 1 = padded 20-float pitch, 0 = dense 16-float pitch (default).
+// 1 = padded 20-float pitch (default since v1.5.1), 0 = dense 16-float pitch.
 #ifndef KIMI_MLA_SMEM_PITCH17
-#define KIMI_MLA_SMEM_PITCH17 0
+#define KIMI_MLA_SMEM_PITCH17 1
 #endif
 
 constexpr bool KIMI_MLA_LAT_PAD = (KIMI_MLA_SMEM_PITCH17 != 0);

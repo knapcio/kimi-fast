@@ -135,37 +135,37 @@ static_assert(KIMI_TREE_DEEP_CHAIN_CONT_Q >= 0 && KIMI_TREE_DEEP_CHAIN_CONT_Q <=
 #endif
 #endif
 
-// Short-prompt warm prior (compile time, `-DKIMI_IRLS_SHORT_PRIOR=0|1`, default 0). 1: a per-sequence estimator whose
+// Short-prompt warm prior (compile time, `-DKIMI_IRLS_SHORT_PRIOR=0|1`, default 1). 1: a per-sequence estimator whose
 // prompt has at most DSPARK_WARM_SHORT_PROMPT_TOKENS tokens (the full prompt, including a prefix-cache hit) starts
 // from the prior below; longer prompts and the DSpark context's own estimator keep the prior above. The prior is
 // chosen once, when the sequence is created. Short prompts accept deeper drafts than long contexts at the same
 // feature, so the long-context prior underestimates them. Changes draft trees and verify widths: every rank must
 // build the same values (StartupDigest dspark_irls_variant and the short-prior record).
 #ifndef KIMI_IRLS_SHORT_PRIOR
-#define KIMI_IRLS_SHORT_PRIOR 0
+#define KIMI_IRLS_SHORT_PRIOR 1
 #endif
 // Build-time overridable for calibration A/Bs like the intercepts (all ranks must use the same value).
 #ifndef DSPARK_WARM_SHORT_PROMPT_TOKENS
-#define DSPARK_WARM_SHORT_PROMPT_TOKENS 2048u
+#define DSPARK_WARM_SHORT_PROMPT_TOKENS 16384u
 #endif
 #ifndef DSPARK_WARM_MARGIN_SHORT_SLOPE
-#define DSPARK_WARM_MARGIN_SHORT_SLOPE  0.67f
+#define DSPARK_WARM_MARGIN_SHORT_SLOPE  0.769f
 #endif
 #ifndef DSPARK_WARM_MARGIN_SHORT_B0
-#define DSPARK_WARM_MARGIN_SHORT_B0     -1.30f
-#define DSPARK_WARM_MARGIN_SHORT_B1     -1.20f
-#define DSPARK_WARM_MARGIN_SHORT_B2     -1.18f
-#define DSPARK_WARM_MARGIN_SHORT_B3     -0.95f
-#define DSPARK_WARM_MARGIN_SHORT_B4     -1.71f
+#define DSPARK_WARM_MARGIN_SHORT_B0     -1.503f
+#define DSPARK_WARM_MARGIN_SHORT_B1     -1.582f
+#define DSPARK_WARM_MARGIN_SHORT_B2     -1.533f
+#define DSPARK_WARM_MARGIN_SHORT_B3     -1.730f
+#define DSPARK_WARM_MARGIN_SHORT_B4     -1.854f
 #endif
-// Early first refit (compile time, `-DKIMI_IRLS_FIRST_REFIT=<steps>`, default 0 = none): an estimator refits for the
+// Early first refit (compile time, `-DKIMI_IRLS_FIRST_REFIT=<steps>`, default 24, 0 = none): an estimator refits for the
 // first time after this many of its own observed steps, then every refit interval after that refit. A step counts
 // only if it produced an observation, and the early refit also waits for DSPARK_IRLS_FIRST_REFIT_MIN_OBS
 // observations (one per fitted parameter), so it never solves from fewer. Valid values: 0, or
 // DSPARK_IRLS_FIRST_REFIT_MIN_OBS .. DSPARK_IRLS_REFIT_INTERVAL - 1. Changes draft trees and verify widths
 // (StartupDigest dspark_irls_variant).
 #ifndef KIMI_IRLS_FIRST_REFIT
-#define KIMI_IRLS_FIRST_REFIT 0
+#define KIMI_IRLS_FIRST_REFIT 24
 #endif
 #define DSPARK_IRLS_FIRST_REFIT_MIN_OBS (DSPARK_IRLS_NUM_BINS + 1u)  // 1 shared slope + 5 intercepts
 

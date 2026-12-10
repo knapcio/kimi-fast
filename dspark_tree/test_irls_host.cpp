@@ -12,19 +12,21 @@
 //   4. A request shorter than one refit interval runs entirely on the warm prior.
 //   5. The engine's estimator table (spec_boost_v7/seq_irls.hpp): scheduler sequences get their own slot, acquire
 //      resets a reused slot to the prior, and only single-session callers or the engine-wide build get null.
-//   6. Prior selection by prompt length: 2,048 prompt tokens select the short-prompt prior and 2,049 the default one
-//      in a KIMI_IRLS_SHORT_PRIOR=1 build; without it every prompt starts from exactly the default prior.
+//   6. Prior selection by prompt length: up to DSPARK_WARM_SHORT_PROMPT_TOKENS (16,384 in the default build) prompt
+//      tokens select the short-prompt prior and one token more the default one in a KIMI_IRLS_SHORT_PRIOR=1 build (the
+//      default); without it every prompt starts from exactly the default prior.
 //   7. Early first refit: it runs after exactly `first_refit` observed steps, then every refit interval; steps without
 //      an observation do not count; it waits for DSPARK_IRLS_FIRST_REFIT_MIN_OBS observations; a value outside
-//      (0, refit interval) keeps the regular schedule; the default build has none.
+//      (0, refit interval) keeps the regular schedule; the default build refits first after 24 steps.
 //   8. Early-refit stability (the bounds of test_dspark_tree 1d-2): a single confident outlier moves b0 by at most 0.05
 //      and the slope by at most 0.10; with the minimum observation count every parameter stays finite, in bounds and
 //      within the trust region, and bins without observations keep their intercepts; alternating regimes swing b0
 //      by less than 0.25 per refit; on a stationary stream the early refit moves every observed bin toward the truth
 //      without overshooting it.
 //
-// Checks 1 and 4 follow the build's refit schedule, so the same source also runs as the variant build
-// (`-DKIMI_IRLS_SHORT_PRIOR=1 -DKIMI_IRLS_FIRST_REFIT=24`, test_irls_host_variant).
+// Checks 1 and 4 follow the build's refit schedule, so the same source also runs as the variant build without the
+// short-prompt prior and the early first refit (`-DKIMI_IRLS_SHORT_PRIOR=0 -DKIMI_IRLS_FIRST_REFIT=0`, the v1.5.0
+// estimator, test_irls_host_variant).
 //
 // Build: make -C dspark_tree test_irls_host                (CUDA headers from CUDA_HOME)
 //        make -C dspark_tree test_irls_host HOST_STUBS=1   (no CUDA toolkit required)
@@ -332,21 +334,24 @@ void test_engine_table() {
 }
 
 void test_prior_selection() {
-    std::printf("[6] prior selection by prompt length (KIMI_IRLS_SHORT_PRIOR=%u)\n", uint32_t(KIMI_IRLS_SHORT_PRIOR));
-    CHECK(dspark_warm_prior_is_short(2048u, 1u) == 1u && dspark_warm_prior_is_short(1u, 1u) == 1u,
-          "a 2,048-token prompt must select the short prior");
-    CHECK(dspark_warm_prior_is_short(2049u, 1u) == 0u, "a 2,049-token prompt must keep the default prior");
-    CHECK(dspark_warm_prior_is_short(2048u, 0u) == 0u, "the short prior applies only when enabled");
-    CHECK(DSPARK_WARM_SHORT_PROMPT_TOKENS == 2048u, "short prompt limit %u", DSPARK_WARM_SHORT_PROMPT_TOKENS);
+    constexpr uint32_t kLimit = DSPARK_WARM_SHORT_PROMPT_TOKENS;
+    std::printf("[6] prior selection by prompt length (KIMI_IRLS_SHORT_PRIOR=%u, limit %u tokens)\n",
+                uint32_t(KIMI_IRLS_SHORT_PRIOR), kLimit);
+    CHECK(kLimit == 16384u, "short prompt limit %u, default 16,384", kLimit);
+    CHECK(dspark_warm_prior_is_short(kLimit, 1u) == 1u && dspark_warm_prior_is_short(1u, 1u) == 1u,
+          "a prompt of %u tokens must select the short prior", kLimit);
+    CHECK(dspark_warm_prior_is_short(kLimit + 1u, 1u) == 0u, "a prompt of %u tokens must keep the default prior",
+          kLimit + 1u);
+    CHECK(dspark_warm_prior_is_short(kLimit, 0u) == 0u, "the short prior applies only when enabled");
 
     DSparkAcceptanceEstimator warm{};
     dspark_acceptance_estimator_init(&warm, 1u, 1u);
-    const DSparkAcceptanceEstimator at2048 = kimi::spec_boost::margin_irls_prior_for_prompt(2048u);
-    const DSparkAcceptanceEstimator at2049 = kimi::spec_boost::margin_irls_prior_for_prompt(2049u);
-    CHECK(same(at2049, warm), "a 2,049-token prompt does not start from the default prior");
+    const DSparkAcceptanceEstimator at_limit = kimi::spec_boost::margin_irls_prior_for_prompt(kLimit);
+    const DSparkAcceptanceEstimator above = kimi::spec_boost::margin_irls_prior_for_prompt(kLimit + 1u);
+    CHECK(same(above, warm), "a prompt of %u tokens does not start from the default prior", kLimit + 1u);
     CHECK(same(kimi::spec_boost::margin_irls_prior_for_prompt(1048576u), warm), "a long prompt left the default prior");
     if (KIMI_IRLS_SHORT_PRIOR == 0) {
-        CHECK(same(at2048, warm), "default build: a short prompt must start from exactly the default prior");
+        CHECK(same(at_limit, warm), "build without the short prior: a short prompt must start from exactly the default prior");
     } else {
         const float b[DSPARK_IRLS_NUM_BINS] = {DSPARK_WARM_MARGIN_SHORT_B0, DSPARK_WARM_MARGIN_SHORT_B1,
                                                DSPARK_WARM_MARGIN_SHORT_B2, DSPARK_WARM_MARGIN_SHORT_B3,
@@ -354,21 +359,21 @@ void test_prior_selection() {
         DSparkAcceptanceEstimator want = warm;  // same curvature, counts and schedule; other starting point
         want.slope = DSPARK_WARM_MARGIN_SHORT_SLOPE;
         for (uint32_t k = 0u; k < DSPARK_IRLS_NUM_BINS; k++) want.intercepts[k] = b[k];
-        CHECK(same(at2048, want), "a 2,048-token prompt does not start from the short prior");
-        CHECK(!same(at2048, at2049), "the short and the default prior are equal, so selection proves nothing");
+        CHECK(same(at_limit, want), "a prompt of %u tokens does not start from the short prior", kLimit);
+        CHECK(!same(at_limit, above), "the short and the default prior are equal, so selection proves nothing");
     }
     // The table seeds a slot from the prompt length of each acquire, whatever the slot held before.
     kimi::spec_boost::SeqIrlsTable<4u> table;
-    table.reset(1u, 2048u);
-    CHECK(same(*table.select(true, true, 1u), at2048), "acquire with 2,048 tokens seeds another prior");
-    table.reset(1u, 2049u);
-    CHECK(same(*table.select(true, true, 1u), at2049), "acquire with 2,049 tokens seeds another prior");
-    table.reset(1u, 2048u);
-    CHECK(same(*table.select(true, true, 1u), at2048), "a slot keeps the prior of its previous occupant");
+    table.reset(1u, kLimit);
+    CHECK(same(*table.select(true, true, 1u), at_limit), "acquire with %u tokens seeds another prior", kLimit);
+    table.reset(1u, kLimit + 1u);
+    CHECK(same(*table.select(true, true, 1u), above), "acquire with %u tokens seeds another prior", kLimit + 1u);
+    table.reset(1u, kLimit);
+    CHECK(same(*table.select(true, true, 1u), at_limit), "a slot keeps the prior of its previous occupant");
     CHECK(same(*table.select(true, true, 0u), warm), "resetting slot 1 touched slot 0");
 
     // Same request, same prompt length: identical steps and estimator bits.
-    DSparkAcceptanceEstimator r1 = at2048, r2 = kimi::spec_boost::margin_irls_prior_for_prompt(2048u);
+    DSparkAcceptanceEstimator r1 = at_limit, r2 = kimi::spec_boost::margin_irls_prior_for_prompt(kLimit);
     CHECK(run_request(kTarget, r1) == run_request(kTarget, r2) && same(r1, r2),
           "the same request from the same prompt length is not reproducible");
 }

@@ -22,13 +22,13 @@
 // pair for all nodes instead of five barriers per node, with every reduction kept in the same
 // lane/warp order as tree_forward.
 //
-// Linear chains (KIMI_KDA_LINEAR_FAST=1, default 0): when every row's parent is the previous row,
+// Linear chains (KIMI_KDA_LINEAR_FAST=1, the default): when every row's parent is the previous row,
 // warp 0 detects it with one vote and writes the op list the scheduler produces for a chain
 // (EMIT 0, ..., EMIT M-1) instead of running the scheduler. Same ops, so the same bits.
 // KIMI_KDA_LINEAR_FAST_CHECK=1 (requires the switch) also runs the scheduler on chains and counts
 // differing op lists ("[kda-linear-check]" lines, src/engine_batch.cu).
 #ifndef KIMI_KDA_LINEAR_FAST
-#define KIMI_KDA_LINEAR_FAST 0
+#define KIMI_KDA_LINEAR_FAST 1
 #endif
 #ifndef KIMI_KDA_LINEAR_FAST_CHECK
 #define KIMI_KDA_LINEAR_FAST_CHECK 0

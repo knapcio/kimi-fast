@@ -15,10 +15,8 @@
 //   - 3 CTA barriers per 16-key tile, overlapping the next tile's cp.async across all of Q*K^T, softmax, and P*V.
 #pragma once
 
-// 1 = compile Tensor-Core --turbo MLA kernels, 0 = compiled out (default, byte-identical ptxas to base).
-#ifndef KIMI_TURBO_MLA_TC
-#define KIMI_TURBO_MLA_TC 0
-#endif
+// 1 = compile Tensor-Core --turbo MLA kernels (default), 0 = compiled out (byte-identical ptxas to the exact kernels).
+#include "kimi_turbo_tc.h"
 
 #if KIMI_TURBO_MLA_TC || defined(KIMI_MLA_TC_AB_TEST)
 

@@ -4,7 +4,7 @@
 
 // Use disjoint 256-key seed groups to certify the global top-2048 pruning floor.
 #ifndef KIMI_DSA_GLOBAL_THRESHOLD
-#define KIMI_DSA_GLOBAL_THRESHOLD 0
+#define KIMI_DSA_GLOBAL_THRESHOLD 1
 #endif
 // Compare globally merged positions with the local-floor selector during serving.
 #ifndef KIMI_DSA_GLOBAL_THRESHOLD_CHECK

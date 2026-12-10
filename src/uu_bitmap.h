@@ -19,10 +19,10 @@
 #include <cstdint>
 #include <cuda_runtime.h>
 
-// Compile-time switch, default 0: make EXTRA_CXXFLAGS=-DKIMI_UNION_BITMAP=1 builds the union with the bitmap. Same
+// Compile-time switch, default 1: make EXTRA_CXXFLAGS=-DKIMI_UNION_BITMAP=0 builds the sorted union instead. Same
 // bytes, same collectives, so builds with and without it may share a cluster.
 #ifndef KIMI_UNION_BITMAP
-#define KIMI_UNION_BITMAP 0
+#define KIMI_UNION_BITMAP 1
 #endif
 // Debug cross-check (requires the switch): every union is also built the default way into separate arrays and
 // compared on the device; "[ubm-check]" lines on stderr.

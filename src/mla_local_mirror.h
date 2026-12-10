@@ -3,7 +3,7 @@
 
 // Replicate the committed MLA rows of a single 8K–16K sharded decode sequence.
 #ifndef KIMI_MLA_LOCAL_MIRROR
-#define KIMI_MLA_LOCAL_MIRROR 0
+#define KIMI_MLA_LOCAL_MIRROR 1
 #endif
 // Gather selected rows independently and compare their bytes with the direct attention inputs.
 #ifndef KIMI_MLA_LOCAL_MIRROR_CHECK

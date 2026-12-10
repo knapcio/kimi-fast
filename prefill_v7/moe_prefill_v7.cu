@@ -14,13 +14,13 @@
 // outputs are byte-identical with either setting; at 0 the kernels compile exactly as without them.
 //   KIMI_PREFILL_TILE_REUSE=1      pre-WHT BM=80 FC1: each Gate / Up half scales the landed x_wht tile by its alpha
 //                                  once per kb into SMEM; both output-block passes read the scaled tile.
-//   KIMI_PREFILL_DOWN_TRANSPOSED=1 post-WHT BM=80 Down: Q14.17 updates are transposed in SMEM so each red.add
+//   KIMI_PREFILL_DOWN_TRANSPOSED=1 post-WHT BM=80 Down (default 1): Q14.17 updates transposed in SMEM so each red.add
 //                                  instruction covers one 128 B token-row segment instead of four rows.
 #ifndef KIMI_PREFILL_TILE_REUSE
 #define KIMI_PREFILL_TILE_REUSE 0
 #endif
 #ifndef KIMI_PREFILL_DOWN_TRANSPOSED
-#define KIMI_PREFILL_DOWN_TRANSPOSED 0
+#define KIMI_PREFILL_DOWN_TRANSPOSED 1
 #endif
 // KIMI_PREFILL_ALPHA_ON_WEIGHTS (--turbo: alpha on the FP32 K-block partial) and KIMI_PREFILL_TILE_REUSE (alpha on the
 // SMEM tile once per kb) replace the same alpha step of the pre-WHT FC1 differently; they are not combined.
@@ -28,10 +28,10 @@
 #error "KIMI_PREFILL_TILE_REUSE=1 and KIMI_PREFILL_ALPHA_ON_WEIGHTS=1 cannot both be on (both rewrite the pre-WHT FC1 alpha step)"
 #endif
 
-// Lossy --turbo routed-MoE FC1 (build switch; 0 compiles none of it). 1 = Gate/Up on kind::mxf8f6f4 E4M3 x E4M3 with
+// Lossy --turbo routed-MoE FC1 (build switch, default 1; 0 compiles none of it). 1 = Gate/Up on kind::mxf8f6f4 E4M3 x E4M3 with
 // MXFP8 activations. Selected per launch by launch_moe_prefill_v7's turbo_fp8 argument.
 #ifndef KIMI_TURBO_PREFILL_FP8
-#define KIMI_TURBO_PREFILL_FP8 0
+#define KIMI_TURBO_PREFILL_FP8 1
 #endif
 #if KIMI_TURBO_PREFILL_FP8 != 0 && KIMI_TURBO_PREFILL_FP8 != 1
 #error "KIMI_TURBO_PREFILL_FP8 must be 0 or 1"

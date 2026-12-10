@@ -12,7 +12,7 @@
 #endif
 
 #ifndef KIMI_PREFILL_KDA_SMEM_OPT
-#define KIMI_PREFILL_KDA_SMEM_OPT 0
+#define KIMI_PREFILL_KDA_SMEM_OPT 1
 #endif
 static_assert((KIMI_PREFILL_KDA_SMEM_OPT) == 0 || (KIMI_PREFILL_KDA_SMEM_OPT) == 1,
               "KIMI_PREFILL_KDA_SMEM_OPT must be 0 or 1");

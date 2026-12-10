@@ -15,23 +15,21 @@
 
 // 1 = the strided DSA scorer keeps each thread's 16-byte key fragment in registers instead of staging the
 // 16-key tile in shared memory between two barriers. Same values, same FMA order, bit-identical scores;
-// default 0.
+// default 1 (since v1.5.1).
 #ifndef KIMI_DSA_KEY_REGS
-#define KIMI_DSA_KEY_REGS 0
+#define KIMI_DSA_KEY_REGS 1
 #endif
 
 // 1 = the strided DSA scorer scores 64 keys per step with the half-warp reduce-scatter of
 // score_keys_to_smem (each node of the xor-8/4/2/1 butterfly tree is added once, by one lane, instead of by all
 // 16) and FP32 Q in shared memory; one thread per key then accumulates the heads in order. Same products, same
-// addition tree, same head order: bit-identical scores; default 0. Includes the effect of KIMI_DSA_KEY_REGS.
+// addition tree, same head order: bit-identical scores; default 1. Includes the effect of KIMI_DSA_KEY_REGS.
 #ifndef KIMI_DSA_SCORE_TREE
-#define KIMI_DSA_SCORE_TREE 0
+#define KIMI_DSA_SCORE_TREE 1
 #endif
 
-// 1 = compile --turbo Tensor-Core BF16 m16n8k16 strided DSA scorer, 0 = compiled out (default, identical ptxas).
-#ifndef KIMI_TURBO_DSA_TC
-#define KIMI_TURBO_DSA_TC 0
-#endif
+// 1 = compile --turbo Tensor-Core BF16 m16n8k16 strided DSA scorer (default), 0 = compiled out (identical ptxas).
+#include "../include/kimi_turbo_tc.h"
 // Largest local key count (this rank's pages x 256) scored by the tensor-core kernel; the A/B test lifts the limit
 // so that it keeps timing the kernel itself at every size.
 #ifndef KIMI_TURBO_DSA_TC_MAX_LOCAL_KEYS

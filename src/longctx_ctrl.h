@@ -3,7 +3,7 @@
 
 // C=1 sharded decode uses score/slot DSA records and a single-CTA loop for late KV rounds.
 #ifndef KIMI_LONGCTX_CTRL_SLIM
-#define KIMI_LONGCTX_CTRL_SLIM 0
+#define KIMI_LONGCTX_CTRL_SLIM 1
 #endif
 // Replay the original collectives and compare their outputs in the C=1 pass.
 #ifndef KIMI_LONGCTX_CTRL_SLIM_CHECK

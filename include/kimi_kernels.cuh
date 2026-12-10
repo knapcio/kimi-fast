@@ -7,10 +7,11 @@
 #include <stdint.h>
 #include "kimi_fast.h"
 #include "kimi_moe_layout.cuh"
+#include "kimi_turbo_tc.h"
 
 // Short single-sequence FP32 decode can stage its top-16 fold before the routed all-reduce.
 #ifndef KIMI_C1_SHORT_UNFUSED
-#define KIMI_C1_SHORT_UNFUSED 0
+#define KIMI_C1_SHORT_UNFUSED 1
 #endif
 #ifndef KIMI_C1_SHORT_UNFUSED_CHECK
 #define KIMI_C1_SHORT_UNFUSED_CHECK 0
@@ -632,7 +633,7 @@ void launch_moe_group_dispatch(
 void launch_moe_decode_extract_mags(const uint8_t* moe_blobs, __half* mags, cudaStream_t stream,
                                     MoeLayout layout = MoeLayout::Full);
 
-// Opt-in lossless wide-decode acceleration (compile time, make EXTRA_CXXFLAGS=-DKIMI_WIDE_DECODE_FAST=1, default 0).
+// Lossless wide-decode acceleration (compile time, default 1; make EXTRA_CXXFLAGS=-DKIMI_WIDE_DECODE_FAST=0 turns it off).
 // For 17..64-row decode/verify steps:
 //   1. Fused single-launch wide dispatch + Pre-WHT (CTA 0 dispatches groups while CTAs 1..N run moe_dec_prewht_warp
 //      in parallel) + factored Pre-WHT FC1 / Post-WHT Down / Post-WHT routed c_ms (matches narrow <= 16-row bits).
@@ -641,7 +642,7 @@ void launch_moe_decode_extract_mags(const uint8_t* moe_blobs, __half* mags, cuda
 // Changes wide-step MoE arithmetic to match narrow factored MoE, so it sets StartupDigest use_prefill_v7 bit 4,
 // which the NVMe fingerprint keeps.
 #ifndef KIMI_WIDE_DECODE_FAST
-#define KIMI_WIDE_DECODE_FAST 0
+#define KIMI_WIDE_DECODE_FAST 1
 #endif
 #if !(KIMI_WIDE_DECODE_FAST == 0 || KIMI_WIDE_DECODE_FAST == 1)
 #error "KIMI_WIDE_DECODE_FAST must be 0 or 1"
@@ -674,12 +675,12 @@ void launch_moe_dec_prewht_rows(
     cudaStream_t stream);
 #endif
 
-// Opt-in --turbo Foveated-EDV for batched steps (compile time, make EXTRA_CXXFLAGS=-DKIMI_TURBO_BATCH_EDV=1, default
-// 0; only with --turbo and KIMI_TURBO_EDV_MAX_U > 0). Each armed stream's rows go through the C=1 filter of the
+// --turbo Foveated-EDV for batched steps (compile time, default 1, make EXTRA_CXXFLAGS=-DKIMI_TURBO_BATCH_EDV=0 turns
+// it off; only with --turbo and KIMI_TURBO_EDV_MAX_U > 0). Each armed stream's rows go through the C=1 filter of the
 // dispatch kernel on their own, the stream's root row as row 0 and its own unique-expert cap, so its picks come out
 // bit for bit as a C=1 verify of the same rows leaves them; the root rows stay full top-16.
 #ifndef KIMI_TURBO_BATCH_EDV
-#define KIMI_TURBO_BATCH_EDV 0
+#define KIMI_TURBO_BATCH_EDV 1
 #endif
 #if !(KIMI_TURBO_BATCH_EDV == 0 || KIMI_TURBO_BATCH_EDV == 1)
 #error "KIMI_TURBO_BATCH_EDV must be 0 or 1"

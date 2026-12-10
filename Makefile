@@ -12,7 +12,10 @@ LINKARCH  := -gencode arch=$(ARCH),code=$(CODE)
 CXXFLAGS  := -O3 -std=c++17 -Iinclude -Idspark_tree -Ispec_boost_v7 -Ikernels_v5 -Ictx_v6 -Icomm_v5 -Isched_v7 -Invme_cache_v8 -Ipack_v6 -I$(CUDA_INC) -fPIC -Wall -Wextra
 LDFLAGS   := -L$(CUDA_LIB) -lcuda -libverbs -lpthread -lgomp
 
-# Extra compiler flags for every libkimi_fast object and test binary, e.g. the --turbo weight profile A/B:
+# Extra compiler flags for every libkimi_fast object and test binary, e.g. the --turbo weight profile A/B.
+# Since v1.5.1 the switches of KIMI_DEFAULT_ON_SWITCHES (kimi_switches.mk) default to 1 in their own headers, so a
+# plain `make` builds the measured release configuration; each one is turned off with -D<NAME>=0, all of them with
+# make 'EXTRA_CXXFLAGS=$(KIMI_ALL_OFF_FLAGS)' (the v1.5.0 configuration). Their entries below give the =0 form.
 #   make EXTRA_CXXFLAGS=-DKIMI_TURBO_PROFILE=1     (0 = W4, 1 = W6, 2 = HYBRID W4 qkvg + W6 rest; default 2)
 #   make EXTRA_CXXFLAGS=-DKIMI_W6A8_REG80=1        (bit-exact narrow W6 GEMV in DSpark and turbo, default 0; no
 #        StartupDigest bit)
@@ -20,12 +23,12 @@ LDFLAGS   := -L$(CUDA_LIB) -lcuda -libverbs -lpthread -lgomp
 #        log local counters on the first step, every 64 steps and at release.
 #   make EXTRA_CXXFLAGS=-DKIMI_GRAPH_CACHE_LEGACY=1 (decode graph cache: 1 = old shared 3/4-entry LRU; default 0)
 #   make EXTRA_CXXFLAGS=-DKIMI_UU_OVERLAP_PROBE=1   (measurement: rank-0 "[i1ovl]" union-overlap log; default 0)
-#   make EXTRA_CXXFLAGS=-DKIMI_LONGCTX_CTRL_SLIM=1 (default 0. C=1 sharded DSA sends scores and slots. KV uses up
+#   make EXTRA_CXXFLAGS=-DKIMI_LONGCTX_CTRL_SLIM=0 (default 1. C=1 sharded DSA sends scores and slots. KV uses up
 #        to two ordinary AUX rounds and one tail launch. The startup readiness vote selects the common wire format.)
 #   Add -DKIMI_LONGCTX_CTRL_SLIM_CHECK=1 on every rank to replay the original DSA and KV gathers and report
 #        [longctx-check] cumulative mismatches after the first pass, every 64 passes and on sequence release
 #        when all ranks can reserve the reference rows within the RAM ceiling.
-#   make EXTRA_CXXFLAGS=-DKIMI_MLA_LOCAL_MIRROR=1   (default 0; C=1 sharded MLA, 432 MiB/rank for 8K–16K)
+#   make EXTRA_CXXFLAGS=-DKIMI_MLA_LOCAL_MIRROR=0   (default 1; C=1 sharded MLA, 432 MiB/rank for 8K–16K)
 #        Add -DKIMI_MLA_LOCAL_MIRROR_CHECK=1 to check descriptors, selections and accepted rows against canonical owners.
 #   make EXTRA_CXXFLAGS=-DKIMI_MLA_RANK_PARTIAL_LSE=1 (TP6 sharded C=1, 1..16-row long-context decode: each rank attends
 #        over the selected keys it owns for every query head (BF16 queries exchanged) and the FP32 partials are merged by
@@ -47,21 +50,21 @@ LDFLAGS   := -L$(CUDA_LIB) -lcuda -libverbs -lpthread -lgomp
 #   make EXTRA_CXXFLAGS=-DKIMI_HORIZON_CONF_FLOOR=1 (dynamic C=1 verify can trim to one row for root p1 < 0.30, default 0)
 #   make EXTRA_CXXFLAGS="-DKIMI_HORIZON_STEP_MS=84.6 -DKIMI_HORIZON_ROW_MS=5.39" (C=1 horizon cost model, also
 #        KIMI_HORIZON_TURBO_STEP_MS / _ROW_MS; STEP_MS = step at 6 rows; spec_boost_v7/spec_horizon.hpp)
-#   make EXTRA_CXXFLAGS=-DKIMI_C1_SHORT_UNFUSED=1  (C1 FP32 decode up to 12 rows and 2048 tokens: standalone fold, AR, norm; default 0)
+#   make EXTRA_CXXFLAGS=-DKIMI_C1_SHORT_UNFUSED=0  (C1 FP32 decode up to 12 rows and 2048 tokens: standalone fold, AR, norm; default 1)
 #   Add -DKIMI_C1_SHORT_UNFUSED_CHECK=1 for a second fused AR and cumulative byte comparison (StartupDigest switch_flags
 #        bit 0; refused together with KIMI_MOE_DOWN_PIPELINED, whose check is KIMI_MOE_DOWN_PIPELINED_CHECK).
 #   make EXTRA_CXXFLAGS=-DKIMI_C1_FUSION_LEGACY=0   (C1 sharded pass: 0 = fused c_attn residual / routed c_ms; default 1 = unfused)
-#   make EXTRA_CXXFLAGS=-DKIMI_C1_RESIDUAL_FUSED=1 (C1 sharded pass: fuse c_attn and dense residuals only,
-#        overriding KIMI_C1_FUSION_LEGACY; default 0. Add -DKIMI_C1_RESIDUAL_FUSED_CHECK=1 to report local
+#   make EXTRA_CXXFLAGS=-DKIMI_C1_RESIDUAL_FUSED=0 (C1 sharded pass: fuse c_attn and dense residuals only,
+#        overriding KIMI_C1_FUSION_LEGACY; default 1. Add -DKIMI_C1_RESIDUAL_FUSED_CHECK=1 to report local
 #        mismatch counts on rank 0 and affected ranks after the first pass, every 64 passes and on release.)
-#   make EXTRA_CXXFLAGS=-DKIMI_DSPARK_SHORTLIST_MERGE=1 (merge sorted rank lists after the DSpark allgather, default 0)
+#   make EXTRA_CXXFLAGS=-DKIMI_DSPARK_SHORTLIST_MERGE=0 (merge sorted rank lists after the DSpark allgather, default 1)
 #        Add -DKIMI_DSPARK_SHORTLIST_MERGE_CHECK=1 to check all ranks on step 1, every 64 steps and at release. Rank 0 reports counts; a mismatch faults the mesh.
 #   make EXTRA_CXXFLAGS=-DKIMI_TREE_DEEP_CHAIN=1    (greedy C=1 depth priors and main-chain continuation, default off;
 #        KIMI_TREE_DEEP_CHAIN_MAX_DEPTH / _MAX_ROWS / _CONT_Q default 12 / 16 / 0.80, _B3.._B6 in kimi_dspark_tree.h; static verifies cap at 12 and wide-copy-eligible sequences retain ordinary routing;
 #        decision-policy bit 14; ranks also exchange the limits and priors at startup)
 #   make EXTRA_CXXFLAGS=-DKIMI_SPEC_PASSES=2        (C=1 draft passes, default 1; pass-2 root band: dspark_passes.h)
-#   make EXTRA_CXXFLAGS="-DKIMI_DSPARK_KV_ONE_CALL=1 -DKIMI_DSPARK_GQA_TILED=1 -DKIMI_DSPARK_EPILOGUE_FUSED=1"
-#                                                  (DSpark step variants, each default 0, bit-identical drafts;
+#   make EXTRA_CXXFLAGS="-DKIMI_DSPARK_KV_ONE_CALL=0 -DKIMI_DSPARK_GQA_TILED=0 -DKIMI_DSPARK_EPILOGUE_FUSED=0"
+#                                                  (DSpark step variants, each default 1, bit-identical drafts;
 #                                                  -DKIMI_DSPARK_GQA_TILED=2 split-window attention and
 #                                                  -DKIMI_DSPARK_FC_W6A8=1 W6 w_fc change the draft arithmetic and
 #                                                  StartupDigest sched_ready bits 28 / 29: dspark_step_variants.h)
@@ -89,44 +92,44 @@ LDFLAGS   := -L$(CUDA_LIB) -lcuda -libverbs -lpthread -lgomp
 #        pass is redone with the chunk plan; outputs must equal the chunk-plan build; default 0 = compiled out)
 #   make EXTRA_CXXFLAGS=-DKIMI_WIDE_COPY_GATE=0     (wide 17..64-row copy verify: 0 = bet on every proposal; default 1 =
 #        only once the tail follows the source for 16 tokens; spec_boost_v7/copy_index.hpp; decision-policy base 8 vs 9)
-#   make EXTRA_CXXFLAGS=-DKIMI_MLA_SMEM_PITCH17=1   (absorbed MLA attention kernels stage the key latent at a padded
+#   make EXTRA_CXXFLAGS=-DKIMI_MLA_SMEM_PITCH17=0   (absorbed MLA attention kernels stage the key latent at a padded
 #        20-float shared row pitch, free of bank conflicts for their 16-byte reads: the five ctx_v6/tree_mla_paged.cu
-#        kernels plus the static decode and causal prefill kernels of src/kernels_kda_mla.cu; default 0 = 16-float
+#        kernels plus the static decode and causal prefill kernels of src/kernels_kda_mla.cu; default 1; 0 = 16-float
 #        pitch; bit-identical outputs, no config_flags bit; include/kimi_mla_smem.cuh)
-#   make EXTRA_CXXFLAGS=-DKIMI_DSA_KEY_REGS=1       (strided DSA scorer keeps each thread's key fragment in registers,
-#        no shared key tile and no per-tile barriers; default 0; bit-identical scores, no config_flags bit;
+#   make EXTRA_CXXFLAGS=-DKIMI_DSA_KEY_REGS=0       (strided DSA scorer keeps each thread's key fragment in registers,
+#        no shared key tile and no per-tile barriers; default 1; bit-identical scores, no config_flags bit;
 #        ctx_v6/dsa_indexer.cu)
-#   make EXTRA_CXXFLAGS=-DKIMI_MLA_KEY_TILES=1      (the same seven MLA attention kernels stage 16 keys per barrier pair
+#   make EXTRA_CXXFLAGS=-DKIMI_MLA_KEY_TILES=0      (the same seven MLA attention kernels stage 16 keys per barrier pair
 #        with double-buffered 16-byte cp.async copies and skip the softmax rescale while the running maximum is
-#        unchanged; default 0 = one key per barrier pair; bit-identical outputs, no config_flags bit;
+#        unchanged; default 1; 0 = one key per barrier pair; bit-identical outputs, no config_flags bit;
 #        include/kimi_mla_key_tiles.cuh)
-#   make EXTRA_CXXFLAGS=-DKIMI_DSA_SCORE_TREE=1     (strided DSA scorer scores 64 keys per step: FP32 Q in shared memory and
+#   make EXTRA_CXXFLAGS=-DKIMI_DSA_SCORE_TREE=0     (strided DSA scorer scores 64 keys per step: FP32 Q in shared memory and
 #        a half-warp reduce-scatter that adds every node of the 16-lane butterfly tree once instead of 16 times;
-#        default 0; bit-identical scores, no config_flags bit; supersedes KIMI_DSA_KEY_REGS in that kernel;
+#        default 1; bit-identical scores, no config_flags bit; supersedes KIMI_DSA_KEY_REGS in that kernel;
 #        ctx_v6/dsa_indexer.cu)
 #   A/B of each switch against the default build: make -C ctx_v6 test_ctx_v6_smem_ab &&
 #        ./ctx_v6/test_ctx_v6_smem_ab 15 [all|pitch|tiles|tiles-stride|dsa|tree]
-#   make EXTRA_CXXFLAGS=-DKIMI_UNION_BITMAP=1       (committed-key union of the long-context MLA layers: bitmap over the
+#   make EXTRA_CXXFLAGS=-DKIMI_UNION_BITMAP=0       (committed-key union of the long-context MLA layers: bitmap over the
 #        KV pool's key space + popcount-prefix compaction, 3 launches, instead of sort / merge / one-CTA dedup; byte-identical
-#        union, remap and owner partition, so no startup-agreement bit; +2.2 MB per rank; default 0; src/uu_bitmap.h,
+#        union, remap and owner partition, so no startup-agreement bit; +2.2 MB per rank; default 1; src/uu_bitmap.h,
 #        src/uu_union.cuh, build/test_uu_union)
-#   make EXTRA_CXXFLAGS="-DKIMI_UNION_BITMAP=1 -DKIMI_UNION_BITMAP_CHECK=1" (debug: every union is also built the
+#   make EXTRA_CXXFLAGS=-DKIMI_UNION_BITMAP_CHECK=1 (debug: every union is also built the
 #        default way and compared on the device, "[ubm-check]" lines on stderr; a step fails if its counters cannot be read)
-#   make EXTRA_CXXFLAGS=-DKIMI_KDA_LINEAR_FAST=1    (Tree-DFS KDA: a linear-chain verify tree gets its op list from one
-#        warp vote instead of the one-thread scheduler; same op list, same bits, no startup-agreement bit; default 0;
+#   make EXTRA_CXXFLAGS=-DKIMI_KDA_LINEAR_FAST=0    (Tree-DFS KDA: a linear-chain verify tree gets its op list from one
+#        warp vote instead of the one-thread scheduler; same op list, same bits, no startup-agreement bit; default 1;
 #        include/kimi_kda_tree_dfs.cuh, also passed to sched_v7; build/test_kda_ares_parity)
-#   make EXTRA_CXXFLAGS="-DKIMI_KDA_LINEAR_FAST=1 -DKIMI_KDA_LINEAR_FAST_CHECK=1" (debug: chains also run the
+#   make EXTRA_CXXFLAGS=-DKIMI_KDA_LINEAR_FAST_CHECK=1 (debug: chains also run the
 #        scheduler and compare the op lists on the device, "[kda-linear-check]" lines on stderr)
-#   make EXTRA_CXXFLAGS=-DKIMI_KDA_DECODE_OPT=1     (exact 0-ULP decode KDA: 256-thread Split-Chain 48-CTA Tree-DFS
+#   make EXTRA_CXXFLAGS=-DKIMI_KDA_DECODE_OPT=0     (exact 0-ULP decode KDA: 256-thread Split-Chain 48-CTA Tree-DFS
 #        with 48/48/32 aligned slices, float4 LDS.128, double-buffered barriers, 2x parallel Phase 1 + o_norm, and
-#        double-buffered full-unroll commit-log/split-V; byte-identical, no StartupDigest bit; default 0;
+#        double-buffered full-unroll commit-log/split-V; byte-identical, no StartupDigest bit; default 1;
 #        include/kimi_kda_tree_dfs_opt.cuh, build/test_kda_decode_ab)
 #   make EXTRA_CXXFLAGS=-DKIMI_MOE_FC1_DBUF=1       (decode MoE 2-chunk FC1 with double-buffered B tables: 57 instead of
 #        84 barriers per task, +4 KB shared memory per CTA, bit-identical outputs; default 0)
-#   make EXTRA_CXXFLAGS=-DKIMI_WIDE_DECODE_FAST=1   (lossless 17..64-row wide decode: fused Dispatch+Pre-WHT + factored
+#   make EXTRA_CXXFLAGS=-DKIMI_WIDE_DECODE_FAST=0   (lossless 17..64-row wide decode: fused Dispatch+Pre-WHT + factored
 #        Pre/Post-WHT MoE matching narrow <=16-row bits, single-pass ks=4 Z2B multi-tile for small-N segments, and
 #        decode forms for wide batched steps; StartupDigest use_prefill_v7 bit 4, kept by the NVMe fingerprint;
-#        default 0; build/test_wide_decode_ab)
+#        default 1; build/test_wide_decode_ab)
 #   make EXTRA_CXXFLAGS=-DKIMI_MOE_DOWN_Q1417=1     (decode MoE Down adds each pick into per-row Q14.17 accumulators, the
 #        prefill Down scatter's fixed point, instead of FP32 partials per top-k slot; the top-16 reduce and the routed
 #        c_ms read one value per column. Other arithmetic: StartupDigest config_flags bit 7 and the NVMe fingerprint;
@@ -136,33 +139,34 @@ LDFLAGS   := -L$(CUDA_LIB) -lcuda -libverbs -lpthread -lgomp
 #        list differs, which no consumer reads), so no StartupDigest bit; default 0; prefill_v7/moe_prefill_v7.cuh.
 #        Add -DKIMI_PREFILL_GROUP_PARALLEL_CHECK=1 for the debug build that also runs the single-CTA kernel on every
 #        launch and checks both forms on the device, order-free: "[group-check]" lines on stderr)
-#   make EXTRA_CXXFLAGS="-DKIMI_PREFILL_TILE_REUSE=1 -DKIMI_PREFILL_DOWN_TRANSPOSED=1" (prefill MoE: FC1 scales the
+#   make EXTRA_CXXFLAGS="-DKIMI_PREFILL_TILE_REUSE=1 -DKIMI_PREFILL_DOWN_TRANSPOSED=0" (prefill MoE: FC1 scales the
 #        x_wht tile once per kb in SMEM / Down issues Q14.17 updates as 128 B token-row segments; byte-identical
-#        outputs, so no StartupDigest bit; default 0 each; prefill_v7/Makefile, test_prefill_v7 tests 12-14)
-#   make EXTRA_CXXFLAGS=-DKIMI_PREFILL_KDA_SMEM_OPT=1 (exact 0-ULP prefill KDA intra-chunk kernel with 49,152 B SMEM
+#        outputs, so no StartupDigest bit; default 0 / 1; prefill_v7/Makefile, test_prefill_v7 tests 12-14)
+#   make EXTRA_CXXFLAGS=-DKIMI_PREFILL_KDA_SMEM_OPT=0 (exact 0-ULP prefill KDA intra-chunk kernel with 49,152 B SMEM
 #        instead of 93,440 B so 2 CTAs/SM fit instead of 1; stages G in CTA-private w_dst and removes bk_reg[32];
-#        byte-identical outputs, no StartupDigest bit; default 0; prefill_v7/kda_wy_intra_exact_opt.cuh,
+#        byte-identical outputs, no StartupDigest bit; default 1; prefill_v7/kda_wy_intra_exact_opt.cuh,
 #        prefill_v7/build/test_kda_prefill_exact_ab)
-#   make EXTRA_CXXFLAGS=-DKIMI_TURBO_CMS_WIDE=1     (--turbo BF16-wire routed c_ms: one call of up to 100 rows on the
-#        FP32 routed c_ms grid instead of 16-row calls on min(rows, 4) CTAs; same output bits; default 0;
+#   make EXTRA_CXXFLAGS=-DKIMI_TURBO_CMS_WIDE=0     (--turbo BF16-wire routed c_ms: one call of up to 100 rows on the
+#        FP32 routed c_ms grid instead of 16-row calls on min(rows, 4) CTAs; same output bits; default 1;
 #        comm_v5/kimi_comm_v5.h; StartupDigest config_flags bit 5)
-#   make EXTRA_CXXFLAGS=-DKIMI_TURBO_BATCH_EDV=1    (--turbo Foveated-EDV in batched steps: every drafted stream's rows
-#        get the C=1 filter on their own, root rows exact; lossy draft rows; default 0; kernels_moe_trellis.cu;
+#   make EXTRA_CXXFLAGS=-DKIMI_TURBO_BATCH_EDV=0    (--turbo Foveated-EDV in batched steps: every drafted stream's rows
+#        get the C=1 filter on their own, root rows exact; lossy draft rows; default 1; kernels_moe_trellis.cu;
 #        StartupDigest config_flags bit 6)
-#   make EXTRA_CXXFLAGS=-DKIMI_TURBO_PREFILL_FP8=1  (--turbo only, lossy: prefill routed-MoE FC1 on E4M3 tensor cores,
-#        MXFP8 activations x E4M3 weights; default 0 = not compiled, every mode exact as before; StartupDigest
+#   make EXTRA_CXXFLAGS=-DKIMI_TURBO_PREFILL_FP8=0  (--turbo only, lossy: prefill routed-MoE FC1 on E4M3 tensor cores,
+#        MXFP8 activations x E4M3 weights; default 1; 0 = not compiled; default mode is exact either way; StartupDigest
 #        config_flags bits 8..10, use_prefill_v7 bits 22..23 in the NVMe fingerprint)
-#   make EXTRA_CXXFLAGS=-DKIMI_TURBO_MLA_TC=1       (--turbo only, lossy: absorbed MLA Q*K^T and P*V on BF16 tensor
+#   make EXTRA_CXXFLAGS=-DKIMI_TURBO_MLA_TC=0       (--turbo only, lossy: absorbed MLA Q*K^T and P*V on BF16 tensor
 #        cores (mma_m16n8k16_bf16) over double-buffered 16-key SMEM tiles across all 7 MLA kernels in
-#        ctx_v6/tree_mla_paged.cu and src/kernels_kda_mla.cu; default 0 = not compiled; StartupDigest config_flags
-#        bit 11, sched_ready bit 1 in the NVMe fingerprint; include/kimi_mla_tc.cuh, ctx_v6/test_ctx_v6_mla_tc_ab)
-#   make EXTRA_CXXFLAGS=-DKIMI_TURBO_DSA_TC=1       (--turbo only, lossy: strided DSA scoring on BF16 tensor cores
-#        (mma_m16n8k16_bf16), 64 keys/step double-buffered per 256-key page; default 0 = not compiled; StartupDigest
-#        config_flags bit 12, sched_ready bit 16 in the NVMe fingerprint; ctx_v6/dsa_indexer.cu,
+#        ctx_v6/tree_mla_paged.cu and src/kernels_kda_mla.cu; default 1; 0 = not compiled; StartupDigest config_flags
+#        bit 11, sched_ready bit 1 in the NVMe fingerprint; include/kimi_turbo_tc.h, include/kimi_mla_tc.cuh,
+#        ctx_v6/test_ctx_v6_mla_tc_ab)
+#   make EXTRA_CXXFLAGS=-DKIMI_TURBO_DSA_TC=0       (--turbo only, lossy: strided DSA scoring on BF16 tensor cores
+#        (mma_m16n8k16_bf16), 64 keys/step double-buffered per 256-key page; default 1; 0 = not compiled; StartupDigest
+#        config_flags bit 12, sched_ready bit 16 in the NVMe fingerprint; include/kimi_turbo_tc.h, ctx_v6/dsa_indexer.cu,
 #        ctx_v6/test_ctx_v6_dsa_tc_ab)
-#   make EXTRA_CXXFLAGS=-DKIMI_TURBO_KDA_FP16=1     (--turbo only, lossy: single-pass FP16 MMA in KDA WY prefill
+#   make EXTRA_CXXFLAGS=-DKIMI_TURBO_KDA_FP16=0     (--turbo only, lossy: single-pass FP16 MMA in KDA WY prefill
 #        (intra-chunk, 48-CTA inter-chunk with FP32 register state, and final Y) instead of 3-pass split-FP16;
-#        default 0 = not compiled; StartupDigest config_flags bit 13, use_prefill_v7 bit 24 in the NVMe fingerprint;
+#        default 1; 0 = not compiled; StartupDigest config_flags bit 13, use_prefill_v7 bit 24 in the NVMe fingerprint;
 #        prefill_v7/kda_wy_v7.cu, prefill_v7/kda_wy_fp16.cuh, prefill_v7/build/test_kda_fp16_ab)
 #   make EXTRA_CXXFLAGS=-DKIMI_TURBO_FC1_BTAB=1     (--turbo only, lossy: decode MoE FC1 pre-packs WHT128 FP16 B-table
 #        once per layer and scales each kb tile's FP32 accumulator by m_gate / m_up, with cp.async weight overlap;
@@ -173,8 +177,8 @@ LDFLAGS   := -L$(CUDA_LIB) -lcuda -libverbs -lpthread -lgomp
 #        and NVMe share only blocks before that tail; default 0 = not compiled; StartupDigest config_flags bit 15 (with
 #        --turbo), use_prefill_v7 bit 3 of the NVMe fingerprint copy; include/kimi_prefill_dynk.h,
 #        test_prefill_v7 test 16)
-#   make EXTRA_CXXFLAGS=-DKIMI_DSA_GLOBAL_THRESHOLD=1 (two-stage sharded DSA prefill: certified seed floor and compact
-#        top-k exchange; byte-identical selection, default 0; mixed builds use their common startup capabilities;
+#   make EXTRA_CXXFLAGS=-DKIMI_DSA_GLOBAL_THRESHOLD=0 (two-stage sharded DSA prefill: certified seed floor and compact
+#        top-k exchange; byte-identical selection, default 1; mixed builds use their common startup capabilities;
 #        prefill_v7/dsa_threshold.h, test_prefill_v7 24. Add -DKIMI_DSA_GLOBAL_THRESHOLD_CHECK=1 for rank-0 totals of
 #        merged-position mismatches across all ranks every 64 checked prefill steps and on sequence release)
 #   make EXTRA_CXXFLAGS=-DKIMI_MOE_DOWN_PIPELINED=1 (decode routed Down in two pieces whose c_ms starts while the second
@@ -186,10 +190,11 @@ LDFLAGS   := -L$(CUDA_LIB) -lcuda -libverbs -lpthread -lgomp
 #        shard accumulators with a 512 B SMEM touched-token bitmap and coalesced shard-reduce + fused WHT — zero
 #        global red.add atomics; byte-identical outputs, so no StartupDigest bit; default 0; prefill_v7/moe_prefill_v7.cu,
 #        prefill_v7/build/test_down_local_agg_ab, test_prefill_v7 test 25)
-#   make EXTRA_CXXFLAGS=-DKIMI_IRLS_SHORT_PRIOR=1   (acceptance estimator: a sequence whose prompt has at most 2,048
-#        tokens starts from the short-prompt prior DSPARK_WARM_MARGIN_SHORT_*; default 0; dspark_tree/kimi_dspark_tree.h)
-#   make EXTRA_CXXFLAGS=-DKIMI_IRLS_FIRST_REFIT=24  (acceptance estimator: first refit after 24 observed steps, then every
-#        100; default 0 = first refit after 100; both switches are part of the startup agreement)
+#   make EXTRA_CXXFLAGS=-DKIMI_IRLS_SHORT_PRIOR=0   (acceptance estimator: a sequence whose prompt has at most
+#        DSPARK_WARM_SHORT_PROMPT_TOKENS (default 16,384) tokens starts from the short-prompt prior
+#        DSPARK_WARM_MARGIN_SHORT_* (fitted to the k1p5-tuned drafter); default 1; dspark_tree/kimi_dspark_tree.h)
+#   make EXTRA_CXXFLAGS=-DKIMI_IRLS_FIRST_REFIT=0   (acceptance estimator: first refit after this many observed steps,
+#        then every 100; default 24; 0 = first refit after 100; both switches are part of the startup agreement)
 #   make EXTRA_CXXFLAGS=-DKIMI_BATCH_SAM_SKELETON_FLOOR=1  (batched copy drafting takes skeleton matches only over the
 #        16-token window; default 0 = every window; spec_boost_v7/seq_sam.hpp; decision-policy bit 8,
 #        sched_v7/sched_policy_version.h)
@@ -199,6 +204,10 @@ LDFLAGS   := -L$(CUDA_LIB) -lcuda -libverbs -lpthread -lgomp
 #        including decode bursts between prefill slices; default 0; turbo, wide copies, and possible page
 #        checkpoints keep their batch route. Uses batched MLA softmax bounds and a separate NVMe cache key: StartupDigest
 #        switch_flags bit 13; decision-policy bit 12)
+# The package variables below name the switch sets the v1.5.1 packages were measured with. The switches of
+# STACK151_SIEVED_FLAGS, P151_EXACT2_FLAGS and STACK151_TURBO_FLAGS, five of P151_LONGCTX_FLAGS (not
+# KIMI_MOE_DOWN_PIPELINED), KIMI_TURBO_MLA_TC / _DSA_TC / _KDA_FP16 and the estimator settings of P151_HEUR_FLAGS
+# (KIMI_IRLS_SHORT_PRIOR, KIMI_IRLS_FIRST_REFIT=24) are the default build now, so passing them changes nothing.
 # Stack s151 (single quotes: make, not the shell, expands the variables):
 #   make 'EXTRA_CXXFLAGS=$(STACK151_LOSSLESS_FLAGS)' build/libkimi_fast.so
 #   make 'EXTRA_CXXFLAGS=$(STACK151_SIEVED_FLAGS)' build/libkimi_fast.so
@@ -312,12 +321,9 @@ P151_HEUR_FLAGS := -DKIMI_IRLS_SHORT_PRIOR=1 -DKIMI_IRLS_FIRST_REFIT=24 -DKIMI_B
                    -DKIMI_LONE_DECODER_FAST_PATH=1
 # A change of EXTRA_CXXFLAGS rebuilds the objects (build/extra_cxxflags.stamp).
 EXTRA_CXXFLAGS ?=
-# $(call kimi_switch_on,NAME) is 1 when EXTRA_CXXFLAGS turns switch NAME on: the last -DNAME, -DNAME=<v> or -UNAME
-# wins (also spelled "-D NAME=<v>"), and on means -DNAME or -DNAME=1. Used only to add switch-specific test targets.
-kimi_empty :=
-kimi_space := $(kimi_empty) $(kimi_empty)
-kimi_flag_words = $(subst -U$(kimi_space),-U,$(subst -D$(kimi_space),-D,$(strip $(EXTRA_CXXFLAGS))))
-kimi_switch_on = $(if $(filter -D$(1) -D$(1)=1,$(lastword $(filter -D$(1) -D$(1)=% -U$(1),$(kimi_flag_words)))),1)
+# $(call kimi_switch_on,NAME) is 1 when switch NAME is on in this build, from EXTRA_CXXFLAGS and the switch's default
+# (KIMI_DEFAULT_ON_SWITCHES): kimi_switches.mk. Used only to add switch-specific test targets.
+include kimi_switches.mk
 NVCCFLAGS += $(EXTRA_CXXFLAGS)
 CXXFLAGS  += $(EXTRA_CXXFLAGS)
 FLAGS_STAMP := build/extra_cxxflags.stamp
@@ -450,7 +456,7 @@ $(V5K_LIB): kernels_v5/kda_mla_v5.cu kernels_v5/kda_mla_v5.cuh kernels_v5/moe_pr
 
 # Always recurses: ctx_v6 keeps its own flag stamp, so the kernel layout switches in EXTRA_CXXFLAGS reach its objects.
 $(CTX_LIB): FORCE ctx_v6/kimi_ctx_v6.h ctx_v6/ctx_v6_bounds.cuh ctx_v6/dsa_indexer.cu ctx_v6/tree_mla_paged.cu include/kimi_mla_smem.cuh \
-	include/kimi_mla_key_tiles.cuh include/kimi_mla_tc.cuh
+	include/kimi_mla_key_tiles.cuh include/kimi_mla_tc.cuh include/kimi_turbo_tc.h
 	$(MAKE) -C ctx_v6 CUDA_HOME="$(CUDA_HOME)" NVCC="$(NVCC)" CUDA_LIB="$(CUDA_LIB)" $(SUB_EXTRA) libkimi_ctx_v6.a
 
 # The routed c_ms fold reads the decode MoE Down accumulators, so comm_v5 is built with the same
@@ -475,7 +481,7 @@ $(PREFILL_V7_LIB): FORCE $(wildcard prefill_v7/*.cu prefill_v7/*.h prefill_v7/*.
 	$(MAKE) -C prefill_v7 CUDA_HOME="$(CUDA_HOME)" NVCC="$(NVCC)" $(SUB_EXTRA) build/libkimi_prefill_v7.a
 endif
 
-src/kernels_kda_mla.o: include/kimi_kda_tree.cuh include/kimi_kda_tree_dfs.cuh include/kimi_kda_tree_dfs_opt.cuh include/kimi_mla_smem.cuh include/kimi_mla_key_tiles.cuh include/kimi_mla_tc.cuh
+src/kernels_kda_mla.o: include/kimi_kda_tree.cuh include/kimi_kda_tree_dfs.cuh include/kimi_kda_tree_dfs_opt.cuh include/kimi_mla_smem.cuh include/kimi_mla_key_tiles.cuh include/kimi_mla_tc.cuh include/kimi_turbo_tc.h
 src/engine_decode.o: src/decode_pipeline.cuh
 src/engine_decode.o src/engine_batch.o src/engine_api.o src/engine_prefill.o: src/decode_pipeline.h src/decode_pipeline_layout.h
 src/kimi_loader.o: kernels_v5/kda_mla_v5.cuh
@@ -484,7 +490,7 @@ Z2B_HDRS := include/kimi_z2b_mxfp8.h include/kimi_z2b_mxfp8_cuda.h include/kimi_
 
 src/engine_batch.o: dspark_tree/batch_draft_trim.h
 
-src/%.o: src/%.cu include/kimi_w6a8_reg80.cuh dspark_tree/deep_chain.hpp include/kimi_dspark_tip.h comm_v5/router_rows.h sched_v7/sched_page.h src/engine_state.h src/moe_fc1_btab.cuh src/turbo_boot.h include/kimi_turbo.cuh include/kimi_turbo_w6a8.cuh $(Z2B_HDRS) src/kimi_prefill_v7_bridge.h src/prefill_down_owner.h include/kimi_fast.h include/kimi_fast_batch.h include/kimi_ptx.cuh include/kimi_kernels.cuh include/kimi_moe_layout.cuh include/kimi_moe_compact_scales.h include/kimi_moe_decode_wht.h include/kimi_loader.h include/kimi_comm_v5_ext.h include/kimi_pack_bridge.h kernels_v5/kda_mla_v5.cuh kernels_v5/moe_prefill_full.cuh ctx_v6/kimi_ctx_v6.h dspark_tree/kimi_dspark_tree.h spec_boost_v7/kimi_spec_boost_v7.h comm_v5/kimi_comm_v5.h comm_v5/comm_ptx_v5.cuh comm_v5/comm_decode_v5.cuh comm_v5/comm_prefill_v5.cuh sched_v7/sched_v7.h sched_v7/sched_policy_version.h sched_v7/cold_prefix.h nvme_cache_v8/kimi_nvme_cache.h dspark_tree/dspark_step_variants.h $(wildcard prefill_v7/*.cuh) prefill_v7/dsa_threshold.h prefill_v7/moe_down_plan.h $(FLAGS_STAMP)
+src/%.o: src/%.cu include/kimi_turbo_tc.h include/kimi_w6a8_reg80.cuh dspark_tree/deep_chain.hpp include/kimi_dspark_tip.h comm_v5/router_rows.h sched_v7/sched_page.h src/engine_state.h src/moe_fc1_btab.cuh src/turbo_boot.h include/kimi_turbo.cuh include/kimi_turbo_w6a8.cuh $(Z2B_HDRS) src/kimi_prefill_v7_bridge.h src/prefill_down_owner.h include/kimi_fast.h include/kimi_fast_batch.h include/kimi_ptx.cuh include/kimi_kernels.cuh include/kimi_moe_layout.cuh include/kimi_moe_compact_scales.h include/kimi_moe_decode_wht.h include/kimi_loader.h include/kimi_comm_v5_ext.h include/kimi_pack_bridge.h kernels_v5/kda_mla_v5.cuh kernels_v5/moe_prefill_full.cuh ctx_v6/kimi_ctx_v6.h dspark_tree/kimi_dspark_tree.h spec_boost_v7/kimi_spec_boost_v7.h comm_v5/kimi_comm_v5.h comm_v5/comm_ptx_v5.cuh comm_v5/comm_decode_v5.cuh comm_v5/comm_prefill_v5.cuh sched_v7/sched_v7.h sched_v7/sched_policy_version.h sched_v7/cold_prefix.h nvme_cache_v8/kimi_nvme_cache.h dspark_tree/dspark_step_variants.h $(wildcard prefill_v7/*.cuh) prefill_v7/dsa_threshold.h prefill_v7/moe_down_plan.h $(FLAGS_STAMP)
 	$(NVCC) $(NVCCFLAGS) -c $< -o $@
 
 src/%.o: src/%.cpp src/gb10_carveout.h include/kimi_fast.h include/kimi_loader.h include/kimi_pack_bridge.h include/kimi_z2b_mxfp8.h include/kimi_moe_compact_scales.h pack_v6/kimi_pack_v6.h $(FLAGS_STAMP)
@@ -687,7 +693,7 @@ test-unit-build: build/test_gumbel_golden build/test_kda_ares_parity build/test_
 		build/probe_turbo_w6a8_layout build/test_turbo_w6a8 \
 		build/test_z2b_mxfp8_codec_host build/test_z2b_mxfp8_parity build/test_gb10_carveout build/test_v8_batch \
 		build/test_startup_digest_host test-host-c1-fusion build/test_kda_decode_ab $(SWITCH_TEST_BINS) $(FLAGS_STAMP)
-ifneq ($(findstring -DKIMI_WIDE_DECODE_FAST=1,$(EXTRA_CXXFLAGS)),)
+ifeq ($(call kimi_switch_on,KIMI_WIDE_DECODE_FAST),1)
 	$(MAKE) build/test_wide_decode_ab
 endif
 	$(MAKE) -C comm_v5 CUDA_HOME="$(CUDA_HOME)" check-c17

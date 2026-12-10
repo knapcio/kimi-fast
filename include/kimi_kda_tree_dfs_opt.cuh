@@ -2,7 +2,7 @@
 // kimi_kda_tree_dfs_opt.cuh — Exact (0-ULP) optimized 48-CTA Tree-DFS KDA & commit kernels.
 // Included at the end of kimi_kda_tree_dfs.cuh.
 //
-// Build switch: -DKIMI_KDA_DECODE_OPT=1 (default 0 = unchanged baseline kernels, identical ptxas).
+// Build switch: KIMI_KDA_DECODE_OPT (default 1; -DKIMI_KDA_DECODE_OPT=0 = the baseline kernels, identical ptxas).
 // Bit-for-bit identical (0 ULP) to Dfs48 / Paths64 / commit_log, so no StartupDigest or NVMe
 // fingerprint bit is needed.
 //
@@ -25,7 +25,7 @@
 //      from #pragma unroll 4), double-buffered SMEM (3 -> 2 barriers/step), and float4 LDS.128.
 
 #ifndef KIMI_KDA_DECODE_OPT
-#define KIMI_KDA_DECODE_OPT 0
+#define KIMI_KDA_DECODE_OPT 1
 #endif
 static_assert((KIMI_KDA_DECODE_OPT) == 0 || (KIMI_KDA_DECODE_OPT) == 1,
               "KIMI_KDA_DECODE_OPT must be 0 or 1");

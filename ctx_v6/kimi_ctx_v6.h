@@ -7,6 +7,7 @@
 #pragma once
 
 #include "../include/kimi_fast.h"
+#include "../include/kimi_turbo_tc.h"
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
 #include <stdint.h>

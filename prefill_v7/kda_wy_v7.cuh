@@ -15,9 +15,9 @@
 #include <cstdint>
 #include <cstddef>
 
-// 1 = compile --turbo single-pass FP16 KDA WY prefill kernels, 0 = compiled out (default, identical ptxas).
+// 1 = compile --turbo single-pass FP16 KDA WY prefill kernels (default), 0 = compiled out (identical ptxas).
 #ifndef KIMI_TURBO_KDA_FP16
-#define KIMI_TURBO_KDA_FP16 0
+#define KIMI_TURBO_KDA_FP16 1
 #endif
 #if KIMI_TURBO_KDA_FP16 != 0 && KIMI_TURBO_KDA_FP16 != 1
 #error "KIMI_TURBO_KDA_FP16 must be 0 or 1"

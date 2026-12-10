@@ -107,12 +107,9 @@ build/ref_v5_kda_mla.o: ../kernels_v5/kda_mla_v5.cu ../kernels_v5/kda_mla_v5.cuh
 build/ref_loader.o: ../src/kimi_loader.cpp $(REF_HDRS) | build
 	$(CXX) $(CXXFLAGS) $(EXTRA_CXXFLAGS) -ffunction-sections -fdata-sections -c $< -o $@
 
-# Switch-specific test objects of build/test_prefill_v7 (only when EXTRA_CXXFLAGS turns the switch on, so the
-# default test binary is unchanged). $(call kimi_switch_on,NAME): see ../Makefile.
-kimi_empty :=
-kimi_space := $(kimi_empty) $(kimi_empty)
-kimi_flag_words = $(subst -U$(kimi_space),-U,$(subst -D$(kimi_space),-D,$(strip $(EXTRA_CXXFLAGS))))
-kimi_switch_on = $(if $(filter -D$(1) -D$(1)=1,$(lastword $(filter -D$(1) -D$(1)=% -U$(1),$(kimi_flag_words)))),1)
+# Switch-specific test objects of build/test_prefill_v7 (only when the switch is on in this build, from
+# EXTRA_CXXFLAGS or its default). $(call kimi_switch_on,NAME): ../kimi_switches.mk.
+include ../kimi_switches.mk
 MESH_TEST_OBJS :=
 MESH_TEST_LIBS :=
 MESH_TEST_DEPS :=

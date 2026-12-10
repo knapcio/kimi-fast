@@ -5,7 +5,7 @@ constexpr bool full_requested = true;
 constexpr bool full_requested = false;
 #endif
 
-#if KIMI_C1_RESIDUAL_FUSED
+#if !defined(KIMI_C1_RESIDUAL_FUSED) || KIMI_C1_RESIDUAL_FUSED  // the header default is 1
 constexpr bool residual_only_requested = true;
 #else
 constexpr bool residual_only_requested = false;

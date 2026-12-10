@@ -8,7 +8,7 @@
 
 // Select only the attention and dense-FFN residual epilogues for C=1 sharded decode.
 #ifndef KIMI_C1_RESIDUAL_FUSED
-#define KIMI_C1_RESIDUAL_FUSED 0
+#define KIMI_C1_RESIDUAL_FUSED 1
 #endif
 // Check the local residual against a standalone add from the same wire payload.
 #ifndef KIMI_C1_RESIDUAL_FUSED_CHECK

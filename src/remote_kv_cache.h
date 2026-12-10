@@ -24,6 +24,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <type_traits>
+#include "mla_local_mirror.h"  // KIMI_MLA_LOCAL_MIRROR (default 1) is read below
 
 // Compile-time switch, on by default. make EXTRA_CXXFLAGS=-DKIMI_REMOTE_KV_CACHE=0 builds the C=1 sharded pass without
 // the cache (every step gathers the whole union). Builds with and without it refuse to start together

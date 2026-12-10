@@ -21,9 +21,9 @@
 #include <math.h>
 #include <stdint.h>
 
-// 1 = tiled key loop in the MLA attention kernels, 0 = one key per barrier pair (default).
+// 1 = tiled key loop in the MLA attention kernels (default since v1.5.1), 0 = one key per barrier pair.
 #ifndef KIMI_MLA_KEY_TILES
-#define KIMI_MLA_KEY_TILES 0
+#define KIMI_MLA_KEY_TILES 1
 #endif
 
 constexpr bool KIMI_MLA_TILED = (KIMI_MLA_KEY_TILES != 0);

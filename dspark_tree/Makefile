@@ -16,15 +16,14 @@ EXTRA_CXXFLAGS ?=
 FLAGS_STAMP    := extra_cxxflags.stamp
 CXXFLAGS  += $(EXTRA_CXXFLAGS)
 NVCCFLAGS += $(EXTRA_CXXFLAGS)
-# DSpark step variants (dspark_step_variants.h, all default 0); dspark_step_kernels.o is built only with one of them:
-#   -DKIMI_DSPARK_KV_ONE_CALL=1    context K/V rows in the block's fused Q/K/V GEMV (bit-identical)
-#   -DKIMI_DSPARK_GQA_TILED=1|2    tiled window attention: 1 bit-identical, 2 split window (draft arithmetic changes)
-#   -DKIMI_DSPARK_EPILOGUE_FUSED=1 TP residual add + next RMSNorm/quant in one kernel (bit-identical)
-#   -DKIMI_DSPARK_FC_W6A8=1        W6 w_fc for the TP6-compacted head (draft arithmetic changes)
+# DSpark step variants (dspark_step_variants.h); their kernels are in dspark_step_kernels.cu:
+#   KIMI_DSPARK_KV_ONE_CALL=1      context K/V rows in the block's fused Q/K/V GEMV (bit-identical; default 1)
+#   KIMI_DSPARK_GQA_TILED=1|2      tiled window attention: 1 bit-identical (default), 2 split window (draft arithmetic
+#                                  changes)
+#   KIMI_DSPARK_EPILOGUE_FUSED=1   TP residual add + next RMSNorm/quant in one kernel (bit-identical; default 1)
+#   -DKIMI_DSPARK_FC_W6A8=1        W6 w_fc for the TP6-compacted head (draft arithmetic changes; default 0)
 # Every CUDA object and test program of this directory gets the full EXTRA_CXXFLAGS (one flag set for the whole
-# build); the step-variant translation unit is linked only when one of the step switches above is set.
-DSPARK_STEP_DEFS := $(filter -DKIMI_DSPARK_KV_ONE_CALL% -DKIMI_DSPARK_GQA_TILED% -DKIMI_DSPARK_EPILOGUE_FUSED% \
-                             -DKIMI_DSPARK_FC_W6A8%,$(EXTRA_CXXFLAGS))
+# build); dspark_step_kernels.o is always linked (with every variant at 0 it holds no kernels).
 LDFLAGS   := -L$(CUDA_HOME)/lib64 -lcudart -lpthread -lgomp
 
 # Host-only unit tests: HOST_STUBS=1 builds without a CUDA toolkit (header stand-ins from spec_boost_v7).
@@ -38,8 +37,7 @@ endif
 HOST_CXXFLAGS += $(EXTRA_CXXFLAGS)
 
 OBJS            := dspark_kernels.o dspark_w6_quant.o dspark_tree_builder.o dspark_verify_host.o dspark_margin_irls.o
-# The step-variant kernels exist only in builds that pass a KIMI_DSPARK_* step switch.
-OBJS            += $(if $(DSPARK_STEP_DEFS),dspark_step_kernels.o)
+OBJS            += dspark_step_kernels.o
 SPEC_BOOST_LIB  := ../spec_boost_v7/libkimi_spec_boost_v7.a
 SPEC_BOOST_DEPS := kimi_dspark_tree.h dspark_step_variants.h ../include/kimi_fast.h \
                    ../spec_boost_v7/kimi_spec_boost_v7.h \
@@ -130,8 +128,9 @@ IRLS_HOST_DEPS := test_irls_host.cpp deep_chain.hpp dspark_margin_irls.cpp kimi_
 test_irls_host: $(IRLS_HOST_DEPS) $(FLAGS_STAMP)
 	$(CXX) $(HOST_CXXFLAGS) test_irls_host.cpp dspark_margin_irls.cpp -o $@
 
-# The same checks with the short-prompt prior and an early first refit compiled in (kimi_dspark_tree.h).
-IRLS_VARIANT_FLAGS ?= -DKIMI_IRLS_SHORT_PRIOR=1 -DKIMI_IRLS_FIRST_REFIT=24
+# The same checks without the short-prompt prior and the early first refit (both default on since v1.5.1,
+# kimi_dspark_tree.h): the v1.5.0 estimator.
+IRLS_VARIANT_FLAGS ?= -DKIMI_IRLS_SHORT_PRIOR=0 -DKIMI_IRLS_FIRST_REFIT=0
 test_irls_host_variant: $(IRLS_HOST_DEPS) FORCE
 	$(CXX) $(HOST_CXXFLAGS) $(IRLS_VARIANT_FLAGS) test_irls_host.cpp dspark_margin_irls.cpp -o $@
 

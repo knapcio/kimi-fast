@@ -1,9 +1,9 @@
 #pragma once
 #include <stdint.h>
 
-// Merge the sorted DSpark rank shortlists after their allgather. Default to the winner search.
+// Merge the sorted DSpark rank shortlists after their allgather (default 1); 0 = the winner search.
 #ifndef KIMI_DSPARK_SHORTLIST_MERGE
-#define KIMI_DSPARK_SHORTLIST_MERGE 0
+#define KIMI_DSPARK_SHORTLIST_MERGE 1
 #endif
 #ifndef KIMI_DSPARK_SHORTLIST_MERGE_CHECK
 #define KIMI_DSPARK_SHORTLIST_MERGE_CHECK 0

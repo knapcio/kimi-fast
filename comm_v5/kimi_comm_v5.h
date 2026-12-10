@@ -58,12 +58,12 @@ extern "C" {
 // c_aux stages all six owner slices, [rows, 7168] FP32 (25 rows).
 #define COMM_V5_MS_ROUTED_SLOT_ROWS  (COMM_V5_DECODE_SLOT_BYTES / (3584u * 4u))
 #define COMM_V5_AUX_SHARED_SLOT_ROWS (COMM_V5_DECODE_SLOT_BYTES / (7168u * 4u))
-// Opt-in --turbo BF16-wire routed c_ms limits (compile time, make EXTRA_CXXFLAGS=-DKIMI_TURBO_CMS_WIDE=1, default 0).
+// --turbo BF16-wire routed c_ms limits (compile time, default 1; make EXTRA_CXXFLAGS=-DKIMI_TURBO_CMS_WIDE=0 for 0).
 // 0: at most 16 rows per call on min(rows, 4) CTAs. 1: up to one decode slot of BF16 rows (100: the payload bound the
 // proxy enforces, bytes <= COMM_V5_DECODE_SLOT_BYTES, and the size of each peer's receive bank) on the FP32 routed
 // c_ms grid; every output byte is the same for any rows per call and any grid.
 #ifndef KIMI_TURBO_CMS_WIDE
-#define KIMI_TURBO_CMS_WIDE 0
+#define KIMI_TURBO_CMS_WIDE 1
 #endif
 #if !(KIMI_TURBO_CMS_WIDE == 0 || KIMI_TURBO_CMS_WIDE == 1)
 #error "KIMI_TURBO_CMS_WIDE must be 0 or 1"

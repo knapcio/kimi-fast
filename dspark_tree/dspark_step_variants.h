@@ -1,4 +1,4 @@
-// dspark_step_variants.h — Compile-time variants of the DSpark draft step (stacked speed A/B builds, default 0).
+// dspark_step_variants.h — Compile-time variants of the DSpark draft step (the three bit-identical ones default to 1).
 //
 // `-DKIMI_DSPARK_KV_ONE_CALL=1`: the newly committed context rows ride in the block rows' fused Q/K/V GEMV (rows
 // [M_blk, M_blk + num_ctx) of one launch) whenever both fit one 16-row tile, so w_k / w_v stream once per layer.
@@ -20,13 +20,13 @@
 #pragma once
 
 #ifndef KIMI_DSPARK_KV_ONE_CALL
-#define KIMI_DSPARK_KV_ONE_CALL 0
+#define KIMI_DSPARK_KV_ONE_CALL 1
 #endif
 #ifndef KIMI_DSPARK_GQA_TILED
-#define KIMI_DSPARK_GQA_TILED 0
+#define KIMI_DSPARK_GQA_TILED 1
 #endif
 #ifndef KIMI_DSPARK_EPILOGUE_FUSED
-#define KIMI_DSPARK_EPILOGUE_FUSED 0
+#define KIMI_DSPARK_EPILOGUE_FUSED 1
 #endif
 #ifndef KIMI_DSPARK_FC_W6A8
 #define KIMI_DSPARK_FC_W6A8 0
