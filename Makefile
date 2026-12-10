@@ -41,6 +41,9 @@ LDFLAGS   := -L$(CUDA_LIB) -lcuda -libverbs -lpthread -lgomp
 #        pass is redone with the chunk plan; outputs must equal the chunk-plan build; default 0 = compiled out)
 #   make EXTRA_CXXFLAGS=-DKIMI_WIDE_COPY_GATE=0     (wide 17..64-row copy verify: 0 = bet on every proposal; default 1 =
 #        only once the tail follows the source for 16 tokens; spec_boost_v7/copy_index.hpp; decision policy 6 vs 7)
+#   make EXTRA_CXXFLAGS=-DKIMI_PREFILL_SKIP_PLACEHOLDER_ROWS=1 (replicated prefill router sends only owner candidates,
+#        bit-exact, default 0, startup config_flags bit 5). Add -DKIMI_PREFILL_SKIP_PLACEHOLDER_ROWS_CHECK=1
+#        for dense replay and mismatch counts (startup bit 6). Both modes preserve the NVMe fingerprint.
 # A change of EXTRA_CXXFLAGS rebuilds the objects (build/extra_cxxflags.stamp).
 EXTRA_CXXFLAGS ?=
 NVCCFLAGS += $(EXTRA_CXXFLAGS)
@@ -142,8 +145,8 @@ $(V5K_LIB): kernels_v5/kda_mla_v5.cu kernels_v5/kda_mla_v5.cuh kernels_v5/moe_pr
 $(CTX_LIB): ctx_v6/kimi_ctx_v6.h ctx_v6/ctx_v6_bounds.cuh ctx_v6/dsa_indexer.cu ctx_v6/tree_mla_paged.cu
 	$(MAKE) -C ctx_v6 CUDA_HOME="$(CUDA_HOME)" NVCC="$(NVCC)" CUDA_LIB="$(CUDA_LIB)" libkimi_ctx_v6.a
 
-$(COMM_LIB): sched_v7/sched_page.h comm_v5/kimi_comm_v5.h comm_v5/comm_ptx_v5.cuh comm_v5/comm_prefill_v5.cuh comm_v5/comm_proxy_v5.cpp comm_v5/comm_decode_v5.cu comm_v5/comm_prefill_v5.cu include/kimi_ptx.cuh include/kimi_postwht_pack.cuh
-	$(MAKE) -C comm_v5 build/libkimi_comm_v5.a
+$(COMM_LIB): FORCE comm_v5/router_rows.h sched_v7/sched_page.h comm_v5/kimi_comm_v5.h comm_v5/comm_ptx_v5.cuh comm_v5/comm_prefill_v5.cuh comm_v5/comm_proxy_v5.cpp comm_v5/comm_decode_v5.cu comm_v5/comm_prefill_v5.cu include/kimi_ptx.cuh include/kimi_postwht_pack.cuh
+	$(MAKE) -C comm_v5 EXTRA_CXXFLAGS="$(EXTRA_CXXFLAGS)" build/libkimi_comm_v5.a
 
 $(PACK_LIB): pack_v6/kimi_pack_v6.h pack_v6/kimi_packer_v6.cpp pack_v6/kimi_fast_load_v6.cpp pack_v6/kimi_pack_compact.cpp include/kimi_moe_compact_scales.h
 	$(MAKE) -C pack_v6 CUDA_HOME="$(CUDA_HOME)" NVCC="$(NVCC)" CUDA_INC="$(CUDA_INC)" CUDA_LIB="$(CUDA_LIB)" libkimi_pack_v6.a
@@ -164,7 +167,7 @@ src/kimi_loader.o: kernels_v5/kda_mla_v5.cuh
 
 Z2B_HDRS := include/kimi_z2b_mxfp8.h include/kimi_z2b_mxfp8_cuda.h include/kimi_z2b_hooks.cuh include/kimi_l1_gemm_fused.cuh src/gb10_carveout.h src/z2b_boot.h src/dense_slab_plan.h
 
-src/%.o: src/%.cu sched_v7/sched_page.h src/engine_state.h src/turbo_boot.h include/kimi_turbo.cuh include/kimi_turbo_w6a8.cuh $(Z2B_HDRS) src/kimi_prefill_v7_bridge.h include/kimi_fast.h include/kimi_fast_batch.h include/kimi_ptx.cuh include/kimi_kernels.cuh include/kimi_moe_layout.cuh include/kimi_moe_compact_scales.h include/kimi_moe_decode_wht.h include/kimi_loader.h include/kimi_comm_v5_ext.h include/kimi_pack_bridge.h kernels_v5/kda_mla_v5.cuh kernels_v5/moe_prefill_full.cuh ctx_v6/kimi_ctx_v6.h dspark_tree/kimi_dspark_tree.h spec_boost_v7/kimi_spec_boost_v7.h comm_v5/kimi_comm_v5.h comm_v5/comm_ptx_v5.cuh comm_v5/comm_decode_v5.cuh comm_v5/comm_prefill_v5.cuh sched_v7/sched_v7.h nvme_cache_v8/kimi_nvme_cache.h $(wildcard prefill_v7/*.cuh) $(FLAGS_STAMP)
+src/%.o: src/%.cu comm_v5/router_rows.h sched_v7/sched_page.h src/engine_state.h src/turbo_boot.h include/kimi_turbo.cuh include/kimi_turbo_w6a8.cuh $(Z2B_HDRS) src/kimi_prefill_v7_bridge.h include/kimi_fast.h include/kimi_fast_batch.h include/kimi_ptx.cuh include/kimi_kernels.cuh include/kimi_moe_layout.cuh include/kimi_moe_compact_scales.h include/kimi_moe_decode_wht.h include/kimi_loader.h include/kimi_comm_v5_ext.h include/kimi_pack_bridge.h kernels_v5/kda_mla_v5.cuh kernels_v5/moe_prefill_full.cuh ctx_v6/kimi_ctx_v6.h dspark_tree/kimi_dspark_tree.h spec_boost_v7/kimi_spec_boost_v7.h comm_v5/kimi_comm_v5.h comm_v5/comm_ptx_v5.cuh comm_v5/comm_decode_v5.cuh comm_v5/comm_prefill_v5.cuh sched_v7/sched_v7.h nvme_cache_v8/kimi_nvme_cache.h $(wildcard prefill_v7/*.cuh) $(FLAGS_STAMP)
 	$(NVCC) $(NVCCFLAGS) -c $< -o $@
 
 src/%.o: src/%.cpp src/gb10_carveout.h include/kimi_fast.h include/kimi_loader.h include/kimi_pack_bridge.h include/kimi_z2b_mxfp8.h include/kimi_moe_compact_scales.h pack_v6/kimi_pack_v6.h $(FLAGS_STAMP)
@@ -403,6 +406,10 @@ HORIZON_VARIANT_FLAGS ?= -DKIMI_HORIZON_STEP_MS=84.6 -DKIMI_HORIZON_ROW_MS=5.39
 HOST_VARIANT_DIR      := build/host-horizon-variant
 SAM_HOST_SRCS         := spec_boost_v7/sam_grace.cpp spec_boost_v7/skeleton_sam.cpp
 
+build/host/test_router_rows: comm_v5/test_router_rows_host.cpp comm_v5/router_rows.h comm_v5/kimi_comm_v5.h | build
+	mkdir -p $(@D)
+	$(CXX) $(HOST_TEST_CXXFLAGS) -DKIMI_PREFILL_SKIP_PLACEHOLDER_ROWS=1 $< -o $@
+
 build/host/test_wide_copy: spec_boost_v7/test_wide_copy.cpp spec_boost_v7/copy_index.hpp $(SAM_HOST_SRCS) | build
 	mkdir -p $(@D)
 	$(CXX) $(HOST_TEST_CXXFLAGS) spec_boost_v7/test_wide_copy.cpp $(SAM_HOST_SRCS) -o $@
@@ -433,13 +440,14 @@ test-host-horizon-variant: | build
 	done
 	@echo "[NOT RUN] test_spec_horizon_host with $(HORIZON_VARIANT_FLAGS): built only (default-model goldens)"
 
-test-host: build/test_z2b_mxfp8_codec_host build/host/test_wide_copy build/host/test_remote_kv_cache
+test-host: build/host/test_router_rows build/test_z2b_mxfp8_codec_host build/host/test_wide_copy build/host/test_remote_kv_cache
 	$(MAKE) -C spec_boost_v7 test_host HOST_STUBS=1
 	$(MAKE) -C dspark_tree test_host HOST_STUBS=1
 	$(MAKE) -C sched_v7 test_host
 	$(MAKE) -C nvme_cache_v8 test
 	./build/test_z2b_mxfp8_codec_host
 	./build/host/test_wide_copy
+	./build/host/test_router_rows
 	./build/host/test_remote_kv_cache
 	$(MAKE) test-host-horizon-variant
 	python3 scripts/check_invariants.py --self-test

@@ -1276,6 +1276,11 @@ bool PrefillV7Workspace::alloc(const PrefillV7Config& c) {
     uint8_t* base = static_cast<uint8_t*>(dev_arena);
     auto ptr_at = [&](size_t o) -> void* { return base + o; };
 
+#if KIMI_PREFILL_SKIP_PLACEHOLDER_ROWS_CHECK
+    // The aligned arena tail is outside all live activation and weight-staging ranges.
+    static_assert(sizeof(RouterCheck) <= 4096);
+    router_check = static_cast<RouterCheck*>(ptr_at(align256(union_end)));
+#endif
     size_t attn_dense_end = align256(std::max(std::max(u_kda, u_mla), std::max(u_ar, u_dense)));
     if (union_end > attn_dense_end) {
         w_stage_attn       = base + attn_dense_end;
@@ -1427,7 +1432,45 @@ bool PrefillV7Workspace::alloc_scratches(uint32_t mla_hgrp, size_t est_moe_sign_
     return true;
 }
 
+#if KIMI_PREFILL_SKIP_PLACEHOLDER_ROWS_CHECK
+bool PrefillV7Workspace::report_router_check(uint32_t rank, bool release) {
+    if (!release) ++router_chunks;
+    if (rank != 0u || !router_check) return true;
+    unsigned long long bad = 0;
+    if (!release) {
+        float digits[2]{};
+        if (cudaMemcpy(digits, router_check->mesh_digits, sizeof(digits), cudaMemcpyDeviceToHost) != cudaSuccess) return false;
+        bad = static_cast<unsigned long long>(digits[0]) + (static_cast<unsigned long long>(digits[1]) << 16);
+        router_bad_words += bad;
+    }
+    if (release || router_chunks == 1 || router_chunks % 64 == 0 || bad != 0) {
+        std::fprintf(stderr, "[router-rows-check] %s chunks=%llu gathers=%llu mismatched_words=%llu\n",
+                     release ? "release" : "prefill", router_chunks, router_gathers, router_bad_words);
+    }
+    return true;
+}
+
+// The chunk retirement reduce sums each 16-bit digit exactly in FP32 across all six ranks.
+__global__ void router_check_digits(PrefillV7Workspace::RouterCheck* check) {
+    unsigned i = threadIdx.x;
+    check->mesh_digits[i] = float((check->local_bad >> (16u * i)) & 0xffffu);
+}
+
+__global__ void compare_router_words(const uint32_t* ref, const uint32_t* got,
+                                     uint32_t words, uint32_t* bad) {
+    for (uint32_t i = blockIdx.x * blockDim.x + threadIdx.x; i < words; i += gridDim.x * blockDim.x) {
+        if (ref[i] != got[i]) atomicAdd(bad, 1u);
+    }
+}
+#endif
+
 void PrefillV7Workspace::free() {
+#if KIMI_PREFILL_SKIP_PLACEHOLDER_ROWS_CHECK
+    router_check = nullptr;
+    router_gathers = 0;
+    router_bad_words = 0;
+    router_chunks = 0;
+#endif
     if (dev_arena) { cudaFree(dev_arena); dev_arena = nullptr; }
     arena_bytes = 0u;
     bank_rows_cap = 0u;
@@ -1661,9 +1704,33 @@ struct PrefillCollectives {
         pf_slot_cur  = (sl_arr[(n_chunks <= w0) ? (n_chunks - 1u) : ((n_chunks - 1u) % w0)] + 1u) & PF_SLOT_MASK;
     }
 
+#if KIMI_PREFILL_SKIP_PLACEHOLDER_ROWS
+    void comm_replica_dr_ag_rows(uint32_t rows, uint32_t split, uint32_t cols, cudaStream_t st) {
+        comm_dr_ag_rows(rows, cols, st, split);
+#if KIMI_PREFILL_SKIP_PLACEHOLDER_ROWS_CHECK
+        // moe_f32 is dead until the routed FFN, and has room for down (BF16) plus IDs and gates.
+        static_assert(KIMI_ROUTED_HIDDEN / 2 + 2 * KIMI_TOP_K <= KIMI_ROUTED_HIDDEN);
+        auto* down = reinterpret_cast<uint32_t*>(ws.moe_f32);
+        auto* gates = down + rows * (KIMI_ROUTED_HIDDEN / 2);
+        auto* ids = gates + rows * KIMI_TOP_K;
+        ++ws.router_gathers;
+        comm_dr_ag_rows(rows, cols, st, 0u, true);
+        compare_router_words<<<64, 256, 0, st>>>(down, reinterpret_cast<const uint32_t*>(ws.down_lat),
+                                                 rows * (KIMI_ROUTED_HIDDEN / 2), &ws.router_check->local_bad);
+        compare_router_words<<<64, 256, 0, st>>>(gates, reinterpret_cast<const uint32_t*>(ws.topk_gates),
+                                                 rows * KIMI_TOP_K, &ws.router_check->local_bad);
+        compare_router_words<<<64, 256, 0, st>>>(ids, ws.topk_ids, rows * KIMI_TOP_K, &ws.router_check->local_bad);
+#endif
+    }
+#endif
+
     // High-throughput Bulk down_proj + Router AG: starts immediately on available clean phase-1 slots
     // (>= 1 guaranteed by popcount(ga_live_mask) <= PF_W_MAX); completion of wait proves all prior slots dead!
-    void comm_dr_ag_rows(uint32_t rows, uint32_t down_cols_me, cudaStream_t cst) {
+    void comm_dr_ag_rows(uint32_t rows, uint32_t down_cols_me, cudaStream_t cst
+#if KIMI_PREFILL_SKIP_PLACEHOLDER_ROWS
+                         , uint32_t router_split = 0u, [[maybe_unused]] bool reference_wait = false
+#endif
+    ) {
         uint32_t max_d_rb = 0u;
         for (uint32_t rk = 0u; rk < args.comm_mem->ranks; rk++) {
             uint32_t db = ((args.dr_desc->down_cols[rk] * 2u + 7u) & ~7u) +
@@ -1685,6 +1752,16 @@ struct PrefillCollectives {
             for (uint32_t j = 0u; j < w; j++) {
                 const uint32_t cr0 = (c_idx + j) * cs;
                 const uint32_t crm = std::min<uint32_t>(cs, rows - cr0);
+#if KIMI_PREFILL_SKIP_PLACEHOLDER_ROWS
+                if (router_split) {
+                    auto layout = kimi_comm_v5::router_row_layout(sp_ranks, rows, router_split, cr0, crm);
+                    kimi_comm_v5::compact_router_send(*args.comm_mem, *args.dr_desc,
+                        ws.down_loc + uint64_t(cr0) * down_cols_me,
+                        reinterpret_cast<const CommV5RouterCand*>(ws.r_cands + uint64_t(cr0) * KIMI_TOP_K),
+                        crm, sl_arr[j], layout, cst);
+                    continue;
+                }
+#endif
                 kimi_comm_v5_prefill_bulk_ag_down_router_send(
                     args.comm_mem, args.dr_desc,
                     ws.down_loc + uint64_t(cr0) * down_cols_me,
@@ -1694,6 +1771,25 @@ struct PrefillCollectives {
             for (uint32_t j = 0u; j < w; j++) {
                 const uint32_t cr0 = (c_idx + j) * cs;
                 const uint32_t crm = std::min<uint32_t>(cs, rows - cr0);
+#if KIMI_PREFILL_SKIP_PLACEHOLDER_ROWS
+                if (router_split) {
+                    auto layout = kimi_comm_v5::router_row_layout(sp_ranks, rows, router_split, cr0, crm);
+                    kimi_comm_v5::compact_router_wait(*args.comm_mem, *args.dr_desc,
+                        ws.down_lat + uint64_t(cr0) * KIMI_ROUTED_HIDDEN, ws.topk_gates + uint64_t(cr0) * KIMI_TOP_K,
+                        ws.topk_ids + uint64_t(cr0) * KIMI_TOP_K, crm, sl_arr[j], layout, cst);
+                    continue;
+                }
+#if KIMI_PREFILL_SKIP_PLACEHOLDER_ROWS_CHECK
+                if (reference_wait) {
+                    auto* gates = ws.moe_f32 + rows * (KIMI_ROUTED_HIDDEN / 2);
+                    auto* ids = reinterpret_cast<uint32_t*>(gates + rows * KIMI_TOP_K);
+                    kimi_comm_v5_prefill_bulk_ag_down_router_wait(args.comm_mem, args.dr_desc,
+                        reinterpret_cast<__nv_bfloat16*>(ws.moe_f32) + uint64_t(cr0) * KIMI_ROUTED_HIDDEN,
+                        nullptr, nullptr, gates + cr0 * KIMI_TOP_K, ids + cr0 * KIMI_TOP_K, crm, sl_arr[j], cst);
+                    continue;
+                }
+#endif
+#endif
                 kimi_comm_v5_prefill_bulk_ag_down_router_wait(
                     args.comm_mem, args.dr_desc,
                     ws.down_lat + uint64_t(cr0) * KIMI_ROUTED_HIDDEN,
@@ -2875,7 +2971,7 @@ struct PrefillChunk {
 
     // Router for one row region (full M or one ping-pong half): every TP shard's candidates on the owner rows,
     // then the owner merge writes the region's [region_rows, 16] candidate rows (sentinels outside the owner
-    // rows) that the unchanged down/router all-gather distributes and merges.
+    // rows) for the down/router all-gather.
     bool run_router_replica(const PrefillReplicaLayer& R, const __nv_bfloat16* x_own, uint32_t own_rows,
                             uint32_t own_off, uint32_t region_rows, kimi::RouterCand* out_cands,
                             float* scr, cudaStream_t cst) {
@@ -3026,6 +3122,12 @@ struct PrefillChunk {
     }
 
     KimiFastStatus gather_embeddings() {
+#if KIMI_PREFILL_SKIP_PLACEHOLDER_ROWS_CHECK
+        static_assert(uint64_t(kimi_v7::MOE_V7_MAX_M) * KIMI_NUM_LAYERS *
+                      (KIMI_ROUTED_HIDDEN / 2 + 2 * KIMI_TOP_K) <= UINT32_MAX);
+        if (rdma && cudaMemsetAsync(ws.router_check, 0, sizeof(*ws.router_check), st) != cudaSuccess)
+            return fail_cuda("router_check_reset", 0);
+#endif
         // 1. Copy prompt tokens to device and gather embeddings into ws.bank[0]
         if (cudaMemcpyAsync(ws.d_toks, h_tokens, size_t(M) * sizeof(uint32_t), cudaMemcpyHostToDevice, st) != cudaSuccess) {
             drain_all();
@@ -4956,6 +5058,9 @@ struct PrefillChunk {
 
                 if (rdma) {
                     tmr->record(prof ? prof->ms_comm : dummy_ms, [&]() {
+#if KIMI_PREFILL_SKIP_PLACEHOLDER_ROWS
+                        if (rrt) return collectives.comm_replica_dr_ag_rows(M, pp_M0, L.down_count, st);
+#endif
                         collectives.comm_dr_ag_rows(M, L.down_count, st);
                     });
                 }
@@ -5040,6 +5145,9 @@ struct PrefillChunk {
 
                 if (rdma) {
                     tmr->record(prof ? prof->ms_comm : dummy_ms, [&]() {
+#if KIMI_PREFILL_SKIP_PLACEHOLDER_ROWS
+                        if (rrt) return collectives.comm_replica_dr_ag_rows(M, M, L.down_count, st);
+#endif
                         collectives.comm_dr_ag_rows(M, L.down_count, st);
                     });
                 }
@@ -5670,9 +5778,17 @@ struct PrefillChunk {
                 if ((collectives.sc_live_mask & (1u << PF_W_MAX)) != 0u) {
                     collectives.fire_pf_barrier(st);
                 }
+#if KIMI_PREFILL_SKIP_PLACEHOLDER_ROWS_CHECK
+                router_check_digits<<<1, 2, 0, st>>>(ws.router_check);
+                float* payload = ws.router_check->mesh_digits;
+                kimi_comm_v5_prefill_scatter_send_f32(args.comm_mem, payload, 1u, 2u, PF_W_MAX, st);
+                kimi_comm_v5_prefill_owner_reduce_only_f32(
+                    args.comm_mem, (args.comm_mem->rank == 0u) ? payload : nullptr, 1u, 2u, PF_W_MAX, st);
+#else
                 kimi_comm_v5_prefill_scatter_send_f32(args.comm_mem, ws.d_fb_amax_val, 1u, 1u, PF_W_MAX, st);
                 kimi_comm_v5_prefill_owner_reduce_only_f32(
                     args.comm_mem, (args.comm_mem->rank == 0u) ? ws.d_fb_amax_val : nullptr, 1u, 1u, PF_W_MAX, st);
+#endif
                 collectives.sc_live_mask = (1u << PF_W_MAX);
                 collectives.ga_live_mask = 0u;
                 collectives.pf_slot_cur  = 0u;
@@ -5699,6 +5815,9 @@ struct PrefillChunk {
             }
         }
 
+#if KIMI_PREFILL_SKIP_PLACEHOLDER_ROWS_CHECK
+        if (rdma && !ws.report_router_check(args.comm_mem->rank, false)) return fail_cuda("router_check", args.num_layers);
+#endif
         const double total_prof_ms = tmr->collect_all_ms();
 
         if (print_env_prof) {

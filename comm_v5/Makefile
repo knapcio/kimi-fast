@@ -29,14 +29,18 @@ build/comm_proxy_v5.o: comm_proxy_v5.cpp kimi_comm_v5.h | build
 build/comm_decode_v5.o: comm_decode_v5.cu comm_decode_v5.cuh kimi_comm_v5.h comm_ptx_v5.cuh ../include/kimi_ptx.cuh | build
 	$(NVCC) $(NVCCFLAGS) -c $< -o $@
 
-build/comm_prefill_v5.o: comm_prefill_v5.cu comm_prefill_v5.cuh ../sched_v7/sched_page.h kimi_comm_v5.h comm_ptx_v5.cuh ../include/kimi_ptx.cuh ../include/kimi_postwht_pack.cuh | build
-	$(NVCC) $(NVCCFLAGS) -c $< -o $@
+.PHONY: FORCE
+build/extra_cxxflags.stamp: FORCE | build
+	@printf '%s\n' '$(EXTRA_CXXFLAGS)' | cmp -s - $@ || printf '%s\n' '$(EXTRA_CXXFLAGS)' > $@
+
+build/comm_prefill_v5.o: comm_prefill_v5.cu router_rows.h build/extra_cxxflags.stamp comm_prefill_v5.cuh ../sched_v7/sched_page.h kimi_comm_v5.h comm_ptx_v5.cuh ../include/kimi_ptx.cuh ../include/kimi_postwht_pack.cuh | build
+	$(NVCC) $(NVCCFLAGS) $(EXTRA_CXXFLAGS) -c $< -o $@
 
 $(TARGET_LIB): $(LIB_OBJS) | build
 	$(AR) rcs $@ $(LIB_OBJS)
 
 $(TARGET_TST): test_comm_v5.cu $(TARGET_LIB) kimi_comm_v5.h comm_ptx_v5.cuh comm_prefill_v5.cuh ../include/kimi_ptx.cuh | build
-	$(NVCC) $(NVCCFLAGS) test_comm_v5.cu $(TARGET_LIB) $(LDFLAGS) -o $@
+	$(NVCC) $(NVCCFLAGS) $(EXTRA_CXXFLAGS) test_comm_v5.cu $(TARGET_LIB) $(LDFLAGS) -o $@
 
 check-c17: kimi_comm_v5.h comm_prefill_v5.cuh
 	printf '#include "kimi_comm_v5.h"\n' | $(HOST_CC) -std=c17 -Wall -Wextra -Werror -I. -I$(CUDA_HOME)/include -x c -fsyntax-only -

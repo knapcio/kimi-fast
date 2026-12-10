@@ -85,6 +85,13 @@ constexpr uint32_t kStartupConfigRemoteKvCacheCorrupt = 1u << 3;  // KIMI_REMOTE
 // other passes and collectives, but publishes the chunk plan's states, so it stays out of the NVMe fingerprint.
 constexpr uint32_t kStartupConfigOnePassForceRedo = 1u << 4;
 constexpr uint32_t kStartupConfigOnePassForceRedoShift = 16u;  // bits 16..31: its period N (1..65535)
+// Replicated prefill router wire format and optional dense replay. Both affect collective agreement.
+constexpr uint32_t kStartupConfigCompactRouterRows = 1u << 5;
+constexpr uint32_t kStartupConfigRouterRowsCheck   = 1u << 6;
+
+constexpr uint32_t startup_router_row_flags(bool compact, bool check) {
+    return (compact ? kStartupConfigCompactRouterRows : 0u) | (check ? kStartupConfigRouterRowsCheck : 0u);
+}
 
 constexpr size_t kStartupDigestFingerprintBytes = offsetof(StartupDigest, horizon_step_ms_bits);
 static_assert(kStartupDigestFingerprintBytes == 136u, "the NVMe fingerprint covers exactly the KIMIV807 layout");
