@@ -129,6 +129,13 @@ bool launch_moe_prefill_v7(
     kimi::MoeLayout layout = kimi::MoeLayout::Full,  // bit-identical results for both layouts
     // Optional [4] device trace of the chunk-wide fallback flags: (sign_in_ok, sign_out_ok) after setup, then after
     // the last Down pass. A flag set in [0..1] and clear in [2..3] means its fallback fired for this launch.
-    uint32_t* sign_trace = nullptr);
+    uint32_t* sign_trace = nullptr,
+    // Lossy --turbo FC1 (0 = exact). A non-zero value must equal moe_prefill_v7_turbo_fp8_variant(), otherwise the
+    // launch fails. It replaces the pre-WHT FC1 only: Down, the input-sign fallback (exact FC1 for the whole chunk)
+    // and the Down clip fallback are unchanged, and every row's output still depends on that row alone.
+    uint32_t turbo_fp8 = 0u);
+
+// KIMI_TURBO_PREFILL_FP8 as this library was compiled (0 = no lossy FC1 compiled in).
+uint32_t moe_prefill_v7_turbo_fp8_variant();
 
 }  // namespace kimi_v7

@@ -11,6 +11,8 @@
 //   4. NVMe fingerprint: the canonical input of a default production build is pinned byte for byte (it equals the
 //      KIMIV807 input of the previous layout), and pass count / band, horizon model and every startup-only field leave
 //      it unchanged.
+//   4b. --turbo FP8 routed-MoE prefill: the compiled switch is a startup-only difference without --turbo; with
+//      --turbo its effective bits give NVMe entries of their own.
 //   5. Mismatch report: names exactly the differing fields.
 //
 // Build: make build/test_startup_digest_host (no CUDA toolkit required).
@@ -373,6 +375,40 @@ void test_default_vs_variant_builds() {
     expect_startup_only_diff("remote KV cache off", no_rkv, rkv_fields, 1u);
 }
 
+// Lossy --turbo routed-MoE FC1 in prefill (KIMI_TURBO_PREFILL_FP8): a build with it refuses to start next to a build
+// without it (config_flags), but without --turbo both key the same NVMe entries. With --turbo the effective bits
+// (sched_ready 28..29) separate its NVMe entries from those of --turbo without it and from default-mode entries.
+void test_turbo_prefill_fp8() {
+    std::printf("[TEST] --turbo FP8 routed-MoE prefill: startup agreement and NVMe fingerprint\n");
+    const StartupDigest def = default_build_digest();
+    CHECK((def.config_flags & kimi::kStartupConfigTurboPrefillFp8Mask) == 0u &&
+              (def.sched_ready & kimi::kStartupSchedTurboPrefillFp8Mask) == 0u,
+          "the default build sets the FP8 prefill bits");
+    const uint32_t other_cfg = kimi::kStartupConfigEnableDspark | kimi::kStartupConfigRemoteKvCache |
+                               kimi::kStartupConfigRemoteKvCacheCheck | kimi::kStartupConfigRemoteKvCacheCorrupt |
+                               kimi::kStartupConfigOnePassForceRedo |
+                               (0xFFFFu << kimi::kStartupConfigOnePassForceRedoShift);
+    CHECK((kimi::kStartupConfigTurboPrefillFp8Mask & other_cfg) == 0u,
+          "config_flags FP8 prefill bits overlap other switches");
+    StartupDigest built = def;
+    built.config_flags |= 1u << kimi::kStartupConfigTurboPrefillFp8Shift;
+    const char* cfg_fields[] = {"config_flags"};
+    expect_startup_only_diff("FP8 prefill compiled, no --turbo", built, cfg_fields, 1u);
+
+    StartupDigest turbo = def;  // --turbo, profile 2, EDV cap 36, BF16-wire c_ms, EDV-aware horizon
+    turbo.sched_ready |= (1u << 15) | (2u << 22) | (36u << 3) | (1u << 26) | (1u << 27);
+    CHECK((turbo.sched_ready & kimi::kStartupSchedTurboPrefillFp8Mask) == 0u,
+          "--turbo bits overlap the FP8 prefill bits");
+    StartupDigest turbo_fp8 = turbo;
+    turbo_fp8.config_flags |= 1u << kimi::kStartupConfigTurboPrefillFp8Shift;
+    turbo_fp8.sched_ready |= 1u << kimi::kStartupSchedTurboPrefillFp8Shift;
+    CHECK(std::memcmp(&turbo_fp8, &turbo, sizeof(turbo)) != 0, "--turbo FP8 prefill keeps the --turbo digest");
+    CHECK(!same_fingerprint_input(turbo_fp8, turbo) && fingerprint_crc(turbo_fp8) != fingerprint_crc(turbo),
+          "--turbo FP8 prefill shares NVMe entries with --turbo without it");
+    CHECK(!same_fingerprint_input(turbo_fp8, def), "--turbo FP8 prefill shares NVMe entries with the default build");
+    CHECK(!same_fingerprint_input(turbo, def), "--turbo shares NVMe entries with the default build");
+}
+
 // The KV pool the fingerprint records on a RAM-clipped boot ignores the C=1 KV cache arena (transport only): the same
 // boot with KIMI_REMOTE_KV_CACHE 0 and 1 keys the same NVMe entries, clipped or not.
 void test_cache_pool_tokens_transport_only() {
@@ -432,6 +468,7 @@ int main() {
     test_fingerprint_invariance();
     test_cache_pool_tokens_transport_only();
     test_default_vs_variant_builds();
+    test_turbo_prefill_fp8();
     test_mismatch_report();
     if (g_fail) {
         std::printf("test_startup_digest_host: %d check(s) FAILED\n", g_fail);

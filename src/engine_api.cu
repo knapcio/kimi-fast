@@ -1141,6 +1141,9 @@ struct EngineInit {
                                   ((eng->turbo && eng->edv_max_u > 0u) ? (1u << 26) : 0u) |
                                   // --turbo BF16-wire c_ms (routed MoE AllReduce, kimi_comm_v5_ar_bf16w_*)
                                   (eng->cms_bf16 ? (1u << 27) : 0u) |
+                                  // --turbo lossy routed-MoE FC1 in prefill (KIMI_TURBO_PREFILL_FP8); 0 without --turbo
+                                  ((eng->turbo_prefill_fp8() << kimi::kStartupSchedTurboPrefillFp8Shift) &
+                                   kimi::kStartupSchedTurboPrefillFp8Mask) |
                                   // startup-only: draft-only W6A8 DSpark layers (no KV / output change)
                                   (kimi::KIMI_DSPARK_DRAFT_W6A8 ? (1u << 24) : 0u) |
                                   pf_wire_cut_bits;
@@ -1222,6 +1225,13 @@ struct EngineInit {
             local_d.config_flags |= kimi::kStartupConfigOnePassForceRedo |
                                     (uint32_t(KIMI_PREFILL_ONE_PASS_FORCE_REDO) << kimi::kStartupConfigOnePassForceRedoShift);
         }
+#ifdef KIMI_HAS_PREFILL_V7
+        // Lossy --turbo routed-MoE FC1 compiled into the prefill library (KIMI_TURBO_PREFILL_FP8), with or without
+        // --turbo: ranks built with different variants refuse to start together.
+        const uint32_t pf_fp8_built = kimi_v7::moe_prefill_v7_turbo_fp8_variant();
+        local_d.config_flags |= (pf_fp8_built << kimi::kStartupConfigTurboPrefillFp8Shift) &
+                                kimi::kStartupConfigTurboPrefillFp8Mask;
+#endif
         const kimi::MoeDecodeWhtTable& wht = eng->moe_dec_wht;
         const uint32_t nl = std::min<uint32_t>(eng->num_layers, KIMI_NUM_LAYERS);
         for (uint32_t l = 0u; l < nl; l++) {

@@ -85,6 +85,14 @@ constexpr uint32_t kStartupConfigRemoteKvCacheCorrupt = 1u << 3;  // KIMI_REMOTE
 // other passes and collectives, but publishes the chunk plan's states, so it stays out of the NVMe fingerprint.
 constexpr uint32_t kStartupConfigOnePassForceRedo = 1u << 4;
 constexpr uint32_t kStartupConfigOnePassForceRedoShift = 16u;  // bits 16..31: its period N (1..65535)
+// Bits 5..7: KIMI_TURBO_PREFILL_FP8 as compiled into the linked prefill library (lossy --turbo routed-MoE FC1), with or
+// without --turbo. Its effective state (non-zero only with --turbo) is sched_ready bits 28..29, which the NVMe
+// fingerprint keeps.
+constexpr uint32_t kStartupConfigTurboPrefillFp8Shift = 5u;
+constexpr uint32_t kStartupConfigTurboPrefillFp8Mask  = 7u << kStartupConfigTurboPrefillFp8Shift;
+// sched_ready bits 28..29: the routed-MoE FC1 variant the prefill runs (--turbo only, 0 = exact).
+constexpr uint32_t kStartupSchedTurboPrefillFp8Shift = 28u;
+constexpr uint32_t kStartupSchedTurboPrefillFp8Mask  = 3u << kStartupSchedTurboPrefillFp8Shift;
 
 constexpr size_t kStartupDigestFingerprintBytes = offsetof(StartupDigest, horizon_step_ms_bits);
 static_assert(kStartupDigestFingerprintBytes == 136u, "the NVMe fingerprint covers exactly the KIMIV807 layout");
@@ -135,7 +143,9 @@ struct StartupDigestCacheKey {
 // gate renormalization) is kept: it changes committed draft rows. Bit 26 (--turbo EDV-aware verify horizon) is masked
 // like the other horizon knobs (spec_dyn_m): it only changes how many rows are verified, and a request that commits
 // an EDV-filtered draft row never publishes. Bit 27 (--turbo BF16-wire c_ms) is kept: it changes every MoE layer's
-// output. The draft pass count and pass-2 band only change draft trees (the target verifies every row), so
+// output. Bits 28..29 (--turbo lossy routed-MoE FC1 in prefill, KIMI_TURBO_PREFILL_FP8) are kept: they change every
+// prefilled KV block and KDA state, so such blocks never key the entries of a build without them, or the reverse.
+// The draft pass count and pass-2 band only change draft trees (the target verifies every row), so
 // spec_beam_passes takes the one-pass value. use_prefill_v7 bit 1 (one-pass C=1 prefill plan) is masked: it publishes
 // the chunk plan's KV and KDA states. Every field after the KIMIV807 layout is zeroed and not hashed.
 inline StartupDigest startup_digest_fingerprint_input(const StartupDigest& d, const StartupDigestCacheKey& k) {
@@ -153,7 +163,7 @@ inline StartupDigest startup_digest_fingerprint_input(const StartupDigest& d, co
     fp.opt_flags      &= ~(1u << 10u);  // per-sequence SAM drafting in batched steps: draft-only
     fp.sharded_kv     &= (1u | (0x7FFu << 18u));
     fp.sched_ready    &= (1u | (0xFFu << 3u) | (1u << 12u) | (1u << 13u) | (1u << 14u) | (1u << 15u) |
-                          (3u << 22u) | (1u << 25u) | (1u << 27u));
+                          (3u << 22u) | (1u << 25u) | (1u << 27u) | kStartupSchedTurboPrefillFp8Mask);
     if (k.kda_slab_slots != 0u) fp.kda_slab_slots = k.kda_slab_slots;
     std::memset(reinterpret_cast<unsigned char*>(&fp) + kStartupDigestFingerprintBytes, 0,
                 sizeof(fp) - kStartupDigestFingerprintBytes);

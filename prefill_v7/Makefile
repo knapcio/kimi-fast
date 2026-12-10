@@ -12,6 +12,12 @@ NVCCFLAGS := -O3 -std=c++17 -gencode arch=$(ARCH),code=$(CODE) -I. -I../include 
 CXXFLAGS  := -O3 -std=c++17 -I. -I../include -I$(CUDA_HOME)/include -fPIC -Wall -Wextra
 LDFLAGS   := -L$(CUDA_HOME)/lib64 -L$(CUDA_HOME)/lib64/stubs -L$(CUDA_HOME)/lib -L$(CUDA_HOME)/lib/stubs -lcuda -lpthread
 
+# EXTRA_CXXFLAGS reach every library object, e.g. -DKIMI_TURBO_PREFILL_FP8=1 (lossy --turbo routed-MoE FC1,
+# moe_prefill_v7.cu; the top-level Makefile forwards only this define). A change rebuilds the objects.
+EXTRA_CXXFLAGS ?=
+NVCCFLAGS += $(EXTRA_CXXFLAGS)
+FLAGS_STAMP := build/extra_cxxflags.stamp
+
 V7_SRCS := \
 	dense_mxfp8_v7.cu \
 	kda_wy_v7.cu \
@@ -32,16 +38,21 @@ REF_CPP_OBJS := build/ref_loader.o
 
 REF_HDRS := ../include/kimi_fast.h ../include/kimi_ptx.cuh ../include/kimi_kernels.cuh ../include/kimi_loader.h ../include/kimi_turbo.cuh ../include/kimi_z2b_hooks.cuh
 
-.PHONY: all clean test
+.PHONY: all clean test FORCE
 
 all: build/libkimi_prefill_v7.a build/test_prefill_v7
 
 build:
 	mkdir -p build
 
+# Rewritten only when EXTRA_CXXFLAGS differs from the last build.
+$(FLAGS_STAMP): FORCE | build
+	@printf '%s\n' '$(EXTRA_CXXFLAGS)' | cmp -s - $@ || printf '%s\n' '$(EXTRA_CXXFLAGS)' > $@
+FORCE:
+
 MOE_LAYOUT_HDRS := ../include/kimi_moe_layout.cuh ../include/kimi_moe_compact_scales.h
 
-build/%.o: %.cu %.cuh ../include/kimi_fast.h ../include/kimi_ptx.cuh ../include/kimi_kernels.cuh ../include/kimi_turbo.cuh ../include/kimi_z2b_hooks.cuh $(MOE_LAYOUT_HDRS) | build
+build/%.o: %.cu %.cuh ../include/kimi_fast.h ../include/kimi_ptx.cuh ../include/kimi_kernels.cuh ../include/kimi_turbo.cuh ../include/kimi_z2b_hooks.cuh $(MOE_LAYOUT_HDRS) $(FLAGS_STAMP) | build
 	$(NVCC) $(NVCCFLAGS) -c $< -o $@
 
 build/libkimi_prefill_v7.a: $(V7_OBJS) | build
