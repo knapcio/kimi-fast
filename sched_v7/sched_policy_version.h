@@ -19,6 +19,8 @@
 //                                              the C=1 path (its arithmetic difference: StartupDigest switch_flags)
 //   bit 13      KIMI_TREE_D2_SIBLING           C=1 verify trees reserve a calibrated depth-2 runner-up
 //                                              (dspark_tree/d2_sibling.h)
+//   bit 14      KIMI_TREE_DEEP_CHAIN           greedy C=1 trees take conditional depth priors and may continue the main
+//                                              chain past the drafter block (dspark_tree/deep_chain.hpp)
 //   bit 15      KIMI_SHORT_SUFFIX_DECODE_PASS  C=1 sharded tails of 1..16 tokens run as decode passes (chunk planning)
 //   bits 16..23 KIMI_WIDE_COPY_MIN_MATCH       when it is not 16 (8..64, spec_boost_v7/copy_index.hpp): the wide-copy
 //                                              gate's threshold
@@ -91,6 +93,12 @@
 #if KIMI_TREE_D2_SIBLING != 0 && KIMI_TREE_D2_SIBLING != 1
 #error "KIMI_TREE_D2_SIBLING must be 0 or 1"
 #endif
+#ifndef KIMI_TREE_DEEP_CHAIN
+#define KIMI_TREE_DEEP_CHAIN 0
+#endif
+#if KIMI_TREE_DEEP_CHAIN != 0 && KIMI_TREE_DEEP_CHAIN != 1
+#error "KIMI_TREE_DEEP_CHAIN must be 0 or 1"
+#endif
 
 #define SCHED_V7_POLICY_BIT_SKELETON_FLOOR       (1u << 8)
 #define SCHED_V7_POLICY_BIT_DRAFT_TRIM           (1u << 9)
@@ -98,6 +106,7 @@
 #define SCHED_V7_POLICY_BIT_CTX_WITH_TIP         (1u << 11)
 #define SCHED_V7_POLICY_BIT_LONE_DECODER         (1u << 12)
 #define SCHED_V7_POLICY_BIT_TREE_D2_SIBLING      (1u << 13)
+#define SCHED_V7_POLICY_BIT_TREE_DEEP_CHAIN      (1u << 14)
 #define SCHED_V7_POLICY_BIT_SHORT_SUFFIX         (1u << 15)
 #define SCHED_V7_POLICY_MIN_MATCH_SHIFT          16u
 #define SCHED_V7_POLICY_MIN_MATCH_MASK           (0xFFu << SCHED_V7_POLICY_MIN_MATCH_SHIFT)
@@ -120,6 +129,7 @@
      ((KIMI_DSPARK_CTX_WITH_TIP) ? SCHED_V7_POLICY_BIT_CTX_WITH_TIP : 0u) |                                           \
      ((KIMI_LONE_DECODER_FAST_PATH) ? SCHED_V7_POLICY_BIT_LONE_DECODER : 0u) |                                        \
      ((KIMI_TREE_D2_SIBLING) ? SCHED_V7_POLICY_BIT_TREE_D2_SIBLING : 0u) |                                            \
+     ((KIMI_TREE_DEEP_CHAIN) ? SCHED_V7_POLICY_BIT_TREE_DEEP_CHAIN : 0u) |                                            \
      ((KIMI_SHORT_SUFFIX_DECODE_PASS) ? SCHED_V7_POLICY_BIT_SHORT_SUFFIX : 0u) |                                      \
      SCHED_V7_POLICY_MIN_MATCH_BITS(KIMI_WIDE_COPY_MIN_MATCH) |                                                       \
      ((KIMI_PREFILL_SUPERCHUNK) ? SCHED_V7_POLICY_BIT_SUPERCHUNK : 0u) |                                              \
@@ -138,7 +148,7 @@
 constexpr uint32_t kSchedV7PolicySwitchBitTable[] = {
     SCHED_V7_POLICY_BIT_SKELETON_FLOOR,   SCHED_V7_POLICY_BIT_DRAFT_TRIM,           SCHED_V7_POLICY_BIT_CONF_FLOOR,
     SCHED_V7_POLICY_BIT_CTX_WITH_TIP,     SCHED_V7_POLICY_BIT_LONE_DECODER,         SCHED_V7_POLICY_BIT_TREE_D2_SIBLING,
-    SCHED_V7_POLICY_BIT_SHORT_SUFFIX,
+    SCHED_V7_POLICY_BIT_TREE_DEEP_CHAIN,  SCHED_V7_POLICY_BIT_SHORT_SUFFIX,
     SCHED_V7_POLICY_BIT_SUPERCHUNK,       SCHED_V7_POLICY_BIT_PACKED_PREFILL,       SCHED_V7_POLICY_BIT_REPL_HEAD_DEMOTE,
     SCHED_V7_POLICY_BIT_PARTIAL_TIP_CACHE, SCHED_V7_POLICY_BIT_COALESCE_COLD_PREFIX, SCHED_V7_POLICY_BIT_KV_ADMISSION_CAP,
 };

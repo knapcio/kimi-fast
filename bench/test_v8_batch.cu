@@ -2629,6 +2629,272 @@ static bool test_native_kv_admission() {
            !kimi_fast_seq_release(raw, peer) && !kimi_fast_seq_release(raw, b);
 }
 
+// Save the ordinary scheduler trace in a switch-off build and compare it in the enabled build.
+// Each request uses the wide-result ABI. Seed a corpus continuation after three decode steps
+// to force a real narrow -> wide -> narrow transition with the same target state in both runs.
+static bool serving_chain_trace(KimiFastHandle* h, FILE* trace, unsigned limit, unsigned prompt_size) {
+    auto& e = *h->eng;
+    std::vector<uint32_t> prompt(prompt_size);
+    for (unsigned i = 0; i < prompt_size; ++i) prompt[i] = 1000u + i + limit;
+    uint32_t sid, hit;
+    if (kimi_fast_seq_acquire(h, prompt.data(), prompt.size(), 42, 0, 1, limit, &sid, &hit)) return false;
+    bool saw_wide = false;
+    unsigned generated = 0, steps = 0;
+#if KIMI_TREE_DEEP_CHAIN
+    bool boundaries_aligned = true;
+#endif
+    while (generated < limit && steps < limit + 8) {
+        const auto& seq = e.batch_seqs[sid];
+        if (steps == 4 && limit > KIMI_MAX_DECODE_M) {
+            const auto& hist = seq.all_tokens;
+            std::vector<uint32_t> corpus(hist.end() - 64, hist.end());
+            for (unsigned i = 0; i < 24; ++i) corpus.push_back(9000u + i);
+            auto* source = e.c1_sam();
+            if (!source || sam_grace_ingest_corpus(source, corpus.data(), corpus.size()) != KIMI_FAST_OK)
+                return false;
+        }
+        // Pin both fits in the high-survival regime, including the last 16 output positions.
+        DSparkAcceptanceEstimator est{};
+        dspark_acceptance_estimator_init(&est, 1, 1);
+        est.slope = .01f;
+        for (unsigned d = 0; d < DSPARK_IRLS_NUM_BINS; ++d) est.intercepts[d] = 5.f + .35f * d;
+        if (auto* per_seq = e.seq_irls(sid)) *per_seq = est;
+        else dspark_tree_set_acceptance_estimator(e.dspark_ctx, &est, 1);
+#if KIMI_TREE_DEEP_CHAIN
+        auto& fit = e.deep_fits[kimi::kIrlsPerSeq ? sid : SCHED_MAX_SEQS];
+        fit.slope = est.slope;
+        for (unsigned d = 0; d < 7; ++d) fit.intercepts[d] = 5.f + .35f * d;
+#endif
+        KimiBatchSeqResult r{};
+        uint32_t tail[1][KIMI_BATCH_TAIL_TOKENS]{};
+        if (kimi_fast_batch_step_wide(h, &sid, 1, &r, tail) || r.status) return false;
+        ++steps;
+        if (!r.num_tokens) continue;
+        const unsigned rows = r.drafted_tokens + 1u;
+        saw_wide |= rows > KIMI_MAX_DECODE_M;
+        if (r.num_tokens > limit - generated) return false;
+        std::printf("scheduler limit=%u offset=%u rows=%u accepted=%u\n", limit, generated, rows, r.num_tokens);
+        for (unsigned i = 0; i < r.num_tokens; ++i) {
+            const auto token = i < KIMI_BATCH_MAX_STEP_TOKENS ? r.tokens[i] : tail[0][i - KIMI_BATCH_MAX_STEP_TOKENS];
+            const unsigned boundary_rows = i ? 0u : rows;
+#if KIMI_TREE_DEEP_CHAIN
+            unsigned old_token, old_rows;
+            if (std::fscanf(trace, "%u%u", &old_token, &old_rows) != 2 || old_token != token) return false;
+            if (!i) std::printf("reference offset=%u old_rows=%u new_rows=%u\n", generated, old_rows, rows);
+            if (old_rows != boundary_rows) {
+                if (limit - generated > KIMI_MAX_DECODE_M || (boundaries_aligned && !e.deep_verify)) return false;
+                boundaries_aligned = false;
+            }
+#else
+            if (std::fprintf(trace, "%u %u\n", token, boundary_rows) < 0) return false;
+#endif
+        }
+        generated += r.num_tokens;
+    }
+    return generated == limit && (limit <= KIMI_MAX_DECODE_M || saw_wide) && !kimi_fast_seq_release(h, sid);
+}
+
+static int test_chain_serving(const char* trace_path) {
+    KimiFastConfig cfg{};
+    cfg.pack_path = get_model_dir();
+    cfg.world_size = cfg.enable_dspark = 1u;
+    cfg.max_context = 4096u;
+    KimiFastHandle* raw = nullptr;
+    if (kimi_fast_init(&cfg, &raw) != KIMI_FAST_OK || !raw) return 1;
+    std::unique_ptr<KimiFastHandle, decltype(&kimi_fast_free)> h(raw, kimi_fast_free);
+    auto& e = *raw->eng;
+    if (!e.sam_ctx || !e.dspark_ctx || !e.dspark.conf_b || !e.dspark.conf_w || !e.w_lm_head ||
+        !e.final_norm || !e.graphs_captured || e.dspark_cfg.width_W != 4u || !e.dspark_taps ||
+        cudaMemsetAsync(e.dspark_taps, 0, 5ull * KIMI_MAX_DECODE_M * KIMI_HIDDEN * sizeof(__nv_bfloat16),
+                        e.stream_main) != cudaSuccess) return 1;
+    std::unique_ptr<FILE, decltype(&std::fclose)> trace(std::fopen(trace_path, KIMI_TREE_DEEP_CHAIN ? "r" : "w"),
+                                                         std::fclose);
+    if (!trace || !serving_chain_trace(raw, trace.get(), 64, 128) ||
+        !serving_chain_trace(raw, trace.get(), 16, 2560)) return 1;
+    if (KIMI_TREE_DEEP_CHAIN) {
+        unsigned extra;
+        return std::fscanf(trace.get(), "%u", &extra) == EOF && !std::ferror(trace.get()) ? 0 : 1;
+    }
+    return std::fflush(trace.get()) == 0 ? 0 : 1;
+}
+
+#if KIMI_TREE_DEEP_CHAIN
+struct ChainRun {
+    std::vector<uint32_t> tokens;
+    std::vector<uint32_t> rows;
+    uint32_t expected_first_rows{}, first_depth{};
+    double us[15]{};
+    uint32_t rows_min = KIMI_MAX_DECODE_M, rows_max = 0, depth_max = 0;
+};
+
+// One handle and a fresh prefill for each arm. The single-stream verify API commits its exact accepted path.
+static bool run_chain_steps(KimiFastHandle* h, const std::vector<uint32_t>& prompt, bool deep, bool high,
+                            size_t compare_tokens, ChainRun& run) {
+    auto& e = *h->eng;
+    e.deep_rows = deep ? KIMI_TREE_DEEP_CHAIN_MAX_ROWS : 0u;
+    uint32_t kv = uint32_t(prompt.size()), root = 0;
+    if (kimi_fast_prefill_chunk(h, 0u, prompt.data(), kv, 0u, &root) != KIMI_FAST_OK || root >= KIMI_VOCAB)
+        return false;
+    DSparkAcceptanceEstimator est{};
+    dspark_acceptance_estimator_init(&est, 1u, 1u);
+    auto& fit = e.deep_fits[SCHED_MAX_SEQS];
+    kimi::dspark::init_deep_fit(fit, UINT32_MAX);
+    fit.first_refit = 0;
+    fit.refit_interval = 10000;
+    fit.slope = est.slope = .01f;
+    for (unsigned d = 0; d < 7; ++d) {
+        fit.intercepts[d] = (high ? 5.f : -5.f) + .35f * d;
+        if (d < DSPARK_IRLS_NUM_BINS) est.intercepts[d] = fit.intercepts[d];
+    }
+    est.first_refit = 0;
+    est.refit_interval = 10000u;
+    dspark_tree_set_acceptance_estimator(e.dspark_ctx, &est, 1u);
+    run.tokens.reserve(20 * KIMI_MAX_DECODE_M);
+    run.tokens.push_back(root);
+    uint32_t checked_depths = 0u;
+    for (unsigned it = 0; it < 18 || run.tokens.size() < compare_tokens; ++it) {
+        KimiStepState step{};
+        step.active_rows = step.ancestor_mask[0] = step.flags = 1u;
+        step.kv_len = step.positions[0] = kv;
+        step.tree_parent[0] = -1;
+        step.tokens[0] = root;
+        uint32_t emitted[KIMI_MAX_DECODE_M], count = 0;
+        const auto start = std::chrono::steady_clock::now();
+        if (kimi_fast_step_verify(h, &step, emitted, &count) != KIMI_FAST_OK ||
+            cudaStreamSynchronize(e.stream_main) != cudaSuccess || !count || count > KIMI_MAX_DECODE_M) return false;
+        if (it >= 3 && it < 18) run.us[it - 3] = std::chrono::duration<double, std::micro>(
+            std::chrono::steady_clock::now() - start).count();
+        const auto& tree = e.prev_draft_tree;
+        if (!e.has_prev_draft_tree || !tree.beam_passes_used || tree.root_kv_len != kv ||
+            tree.num_nodes < count || tree.num_nodes > KIMI_MAX_DECODE_M) return false;
+        run.rows.push_back(tree.num_nodes);
+        if (!it) run.first_depth = *std::max_element(tree.depths, tree.depths + tree.num_nodes);
+        if (deep && e.deep_verify && !(checked_depths & (1u << tree.num_nodes))) {
+            if (!kimi::dspark::check_suffix(e.dspark_ctx, fit, tree, e.stream_main)) {
+                std::fprintf(stderr, "Suffix prediction mismatch at kv=%u rows=%u\n", kv, tree.num_nodes);
+                return false;
+            }
+            checked_depths |= 1u << tree.num_nodes;
+        }
+        if (!deep && !it) {
+            // Price a reference suffix at this anchor with the configured caps. The ordinary high-
+            // confidence fixture retains all seven top-1 edges at serving width.
+            using namespace kimi::spec_boost;
+            const unsigned block = e.dspark.block_size ? e.dspark.block_size : DSPARK_BLOCK_SIZE;
+            const bool buckets = kv < KIMI_IDX_KEEP;
+            const unsigned cap = std::min(uint32_t(KIMI_TREE_DEEP_CHAIN_MAX_ROWS),
+                                          buckets ? uint32_t(KIMI_ROUTED_FUSE_MAX_ROWS) : KIMI_MAX_DECODE_M);
+            const unsigned depth = std::min({cap - 1u, e.deep_depth, 2u * block});
+            DSparkDraftTree reference{};
+            run.expected_first_rows = tree.num_nodes;
+            const bool qualifies = kimi::dspark::deep_chain_prefix(tree, block, fit, e.deep_survival, reference);
+            float min_survival = 1.f;
+            for (unsigned d = 0; d < block; ++d)
+                min_survival *= dspark_irls_predict_raw(-DSPARK_MAX_LOG_ODDS, 0, fit.slope,
+                                                        &fit.intercepts[std::min(d, 6u)]);
+            if (high && spec_horizon_cost_is_default() && depth > block && e.deep_survival <= min_survival &&
+                !qualifies) return false;
+            if (depth > block && qualifies && continuation_pays(tree, reference, depth, buckets)) {
+                if (kimi::dspark::continue_chain(e.dspark_ctx, fit, depth, reference, e.stream_main) != KIMI_FAST_OK ||
+                    reference.num_nodes != depth + 1u ||
+                    !kimi::dspark::check_suffix(e.dspark_ctx, fit, reference, e.stream_main)) return false;
+                const auto keep = spec_horizon_continuation(tree, reference, block, buckets);
+                if (keep) run.expected_first_rows = keep;
+            }
+        }
+        run.rows_min = std::min(run.rows_min, tree.num_nodes);
+        run.rows_max = std::max(run.rows_max, tree.num_nodes);
+        run.depth_max = std::max(run.depth_max, *std::max_element(tree.depths, tree.depths + tree.num_nodes));
+        for (unsigned i = 0; i < count; ++i) if (emitted[i] >= KIMI_VOCAB) return false;
+        run.tokens.insert(run.tokens.end(), emitted, emitted + count);
+        root = emitted[count - 1];
+        kv += count;
+    }
+    std::sort(run.us, run.us + 15);
+    return true;
+}
+
+// Replay known greedy tokens as a proposal to exercise a full deep commit even if the learned draft misses at root.
+static bool check_full_chain_commit(KimiFastHandle* h, const std::vector<uint32_t>& prompt,
+                                    const std::vector<uint32_t>& greedy, uint32_t rows) {
+    uint32_t root = 0, pos = uint32_t(prompt.size());
+    if (greedy.size() < rows + 3u || kimi_fast_prefill_chunk(h, 0u, prompt.data(), pos, 0u, &root) != KIMI_FAST_OK ||
+        root != greedy[0]) return false;
+    uint32_t offset = 0;
+    for (uint32_t count : {rows, 2u}) {
+        KimiStepState step{};
+        step.active_rows = count;
+        step.kv_len = pos + offset;
+        step.flags = 3u;
+        uint32_t path[KIMI_MAX_DECODE_M], out[KIMI_MAX_DECODE_M], n = 0;
+        for (unsigned i = 0; i < count; ++i) {
+            path[i] = i;
+            step.tree_parent[i] = int32_t(i) - 1;
+            step.ancestor_mask[i] = (2u << i) - 1u;
+            step.tokens[i] = greedy[offset + i];
+            step.positions[i] = step.kv_len + i;
+        }
+        if (kimi_fast_step_verify(h, &step, out, &n) != KIMI_FAST_OK || n != count ||
+            !std::equal(out, out + n, greedy.begin() + offset + 1u) ||
+            kimi_fast_commit(h, 0u, path, count) != KIMI_FAST_OK) return false;
+        offset += count;
+    }
+    return true;
+}
+
+static int test_deep_chain() {
+    if (setenv("KIMI_FAST_SAM", "0", 1) != 0) return 1;
+    KimiFastConfig cfg{};
+    cfg.pack_path = get_model_dir();
+    cfg.world_size = cfg.enable_dspark = 1u;
+    cfg.max_context = 4096u;
+    KimiFastHandle* raw = nullptr;
+    if (kimi_fast_init(&cfg, &raw) != KIMI_FAST_OK || !raw) return 1;
+    std::unique_ptr<KimiFastHandle, decltype(&kimi_fast_free)> h(raw, kimi_fast_free);
+    auto& e = *raw->eng;
+    if (!e.graphs_captured || !e.dspark_ctx || !e.dspark.conf_b || !e.dspark.conf_w || !e.w_lm_head ||
+        !e.final_norm || e.ctx_pools.empty() || e.sampling_temp != 0.f) return 1;
+    if (e.dspark_cfg.width_W != 4u) return 1;
+    e.dspark_cfg.depth_D = DSPARK_BLOCK_SIZE;
+    e.dspark_cfg.budget_B = 12u;
+    // A reduced-layer test target has no decode outputs for taps above its last layer.
+    if (cudaMemsetAsync(e.dspark_taps, 0, 5ull * KIMI_MAX_DECODE_M * KIMI_HIDDEN * sizeof(__nv_bfloat16),
+                        e.stream_main) != cudaSuccess) return 1;
+    for (unsigned kv : {64u, 2560u}) {
+        std::vector<uint32_t> prompt(kv);
+        for (unsigned i = 0; i < kv; ++i) prompt[i] = 1000u + (257u * i) % 25000u;
+        for (bool high : {false, true}) {
+            ChainRun old, extended;
+            if (!run_chain_steps(raw, prompt, true, high, 0, extended) ||
+                !run_chain_steps(raw, prompt, false, high, extended.tokens.size(), old)) return 1;
+            const bool equal = std::equal(extended.tokens.begin(), extended.tokens.end(), old.tokens.begin());
+            const bool extended_first = old.expected_first_rows > DSPARK_BLOCK_SIZE + 1 && high &&
+                                        old.expected_first_rows != old.rows.front();
+            if (extended.rows.front() != old.expected_first_rows ||
+                (extended_first && extended.first_depth + 1 != old.expected_first_rows)) {
+                std::fprintf(stderr, "kv=%u first verify has %u rows at depth %u, expected %u rows\n",
+                             kv, extended.rows.front(), extended.first_depth, old.expected_first_rows);
+                return 1;
+            }
+            std::printf("kv=%u confidence=%s old_rows=%u..%u new_rows=%u..%u depth=%u old_us=%.1f new_us=%.1f "
+                        "tokens=%zu equal=%u\n", kv, high ? "high" : "low", old.rows_min, old.rows_max,
+                        extended.rows_min, extended.rows_max, extended.depth_max, old.us[7], extended.us[7],
+                        extended.tokens.size(), unsigned(equal));
+            if (high && !check_full_chain_commit(raw, prompt, old.tokens, extended.rows_max)) {
+                std::fprintf(stderr, "Full chain commit or successor mismatch at kv=%u rows=%u\n", kv, extended.rows_max);
+                return 1;
+            }
+            const bool disabled = e.deep_depth <= DSPARK_BLOCK_SIZE ||
+                                  KIMI_TREE_DEEP_CHAIN_MAX_ROWS <= DSPARK_BLOCK_SIZE + 1u;
+            if (!equal || ((!high || disabled) &&
+                (extended.rows.size() > old.rows.size() ||
+                 !std::equal(extended.rows.begin(), extended.rows.end(), old.rows.begin())))) return 1;
+        }
+    }
+    return 0;
+}
+#endif
+
 int main(int argc, char** argv) {
     if (argc == 2 && std::strcmp(argv[1], "--d2-sibling") == 0) {
 #if KIMI_TREE_D2_SIBLING
@@ -2638,6 +2904,10 @@ int main(int argc, char** argv) {
         return 1;
 #endif
     }
+    if (argc == 3 && std::strcmp(argv[1], "--deep-chain-serving") == 0) return test_chain_serving(argv[2]);
+#if KIMI_TREE_DEEP_CHAIN
+    if (argc == 2 && std::strcmp(argv[1], "--deep-chain") == 0) return test_deep_chain();
+#endif
 #if KIMI_BATCH_DRAFT_TRIM
     if (argc == 2 && std::strcmp(argv[1], "--batch-trim") == 0) return test_wide_verify(true);
 #endif

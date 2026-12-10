@@ -96,6 +96,45 @@ extern "C" {
 #endif
 #define DSPARK_WARM_HEAD_SLOPE       1.0f    // warm-start shared slope for logit(p) alone
 
+// C=1 greedy drafting can continue a high-confidence top-1 chain into a second block.
+#ifndef KIMI_TREE_DEEP_CHAIN
+#define KIMI_TREE_DEEP_CHAIN 0
+#endif
+#if KIMI_TREE_DEEP_CHAIN
+#ifndef KIMI_TREE_DEEP_CHAIN_MAX_ROWS
+#define KIMI_TREE_DEEP_CHAIN_MAX_ROWS 16
+#endif
+#ifndef KIMI_TREE_DEEP_CHAIN_MAX_DEPTH
+#define KIMI_TREE_DEEP_CHAIN_MAX_DEPTH 12
+#endif
+#ifndef KIMI_TREE_DEEP_CHAIN_CONT_Q
+#define KIMI_TREE_DEEP_CHAIN_CONT_Q 0.80f
+#endif
+// IRLS indexes the *parent*: surviving three edges buys a prediction for edge four.
+// b = logit(mean(short,long conditional acceptance)) - slope * median observed feature.
+// Parent depths 3,4,5 use (.794+.646)/2, (.745+.782)/2, (.942+.789)/2.
+// At 6+ extrapolate the last measured rate, with the observed depth-six feature median.
+#ifndef KIMI_TREE_DEEP_CHAIN_B3
+#define KIMI_TREE_DEEP_CHAIN_B3 (0.944462f - DSPARK_WARM_MARGIN_SLOPE * 2.65199f)
+#endif
+#ifndef KIMI_TREE_DEEP_CHAIN_B4
+#define KIMI_TREE_DEEP_CHAIN_B4 (1.171965f - DSPARK_WARM_MARGIN_SLOPE * 2.78669f)
+#endif
+#ifndef KIMI_TREE_DEEP_CHAIN_B5
+#define KIMI_TREE_DEEP_CHAIN_B5 (1.861743f - DSPARK_WARM_MARGIN_SLOPE * 3.79376f)
+#endif
+#ifndef KIMI_TREE_DEEP_CHAIN_B6
+#define KIMI_TREE_DEEP_CHAIN_B6 (1.861743f - DSPARK_WARM_MARGIN_SLOPE * 6.140395f)
+#endif
+#ifdef __cplusplus
+static_assert(KIMI_TREE_DEEP_CHAIN_MAX_ROWS >= 1 && KIMI_TREE_DEEP_CHAIN_MAX_ROWS <= KIMI_MAX_DECODE_M,
+              "deep verification must fit the short decode buffers");
+static_assert(KIMI_TREE_DEEP_CHAIN_MAX_DEPTH >= 1 && KIMI_TREE_DEEP_CHAIN_MAX_DEPTH <= 2 * DSPARK_BLOCK_SIZE,
+              "one initial block and at most one continuation");
+static_assert(KIMI_TREE_DEEP_CHAIN_CONT_Q >= 0 && KIMI_TREE_DEEP_CHAIN_CONT_Q <= 1, "invalid survival probability");
+#endif
+#endif
+
 // Short-prompt warm prior (compile time, `-DKIMI_IRLS_SHORT_PRIOR=0|1`, default 0). 1: a per-sequence estimator whose
 // prompt has at most DSPARK_WARM_SHORT_PROMPT_TOKENS tokens (the full prompt, including a prefix-cache hit) starts
 // from the prior below; longer prompts and the DSpark context's own estimator keep the prior above. The prior is

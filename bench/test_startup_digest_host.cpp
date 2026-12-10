@@ -1103,6 +1103,7 @@ static void test_switch_bits() {
         ((KIMI_BATCH_SAM_SKELETON_FLOOR) ? (1u << 8) : 0u) | ((KIMI_BATCH_DRAFT_TRIM) ? (1u << 9) : 0u) |
         ((KIMI_HORIZON_CONF_FLOOR) ? (1u << 10) : 0u) | ((KIMI_DSPARK_CTX_WITH_TIP) ? (1u << 11) : 0u) |
         ((KIMI_LONE_DECODER_FAST_PATH) ? (1u << 12) : 0u) | ((KIMI_TREE_D2_SIBLING) ? (1u << 13) : 0u) |
+        ((KIMI_TREE_DEEP_CHAIN) ? (1u << 14) : 0u) |
         ((KIMI_SHORT_SUFFIX_DECODE_PASS) ? (1u << 15) : 0u) |
         ((KIMI_WIDE_COPY_MIN_MATCH) == 16 ? 0u : (uint32_t(KIMI_WIDE_COPY_MIN_MATCH) << 16)) |
         ((KIMI_PREFILL_SUPERCHUNK) ? (1u << 24) : 0u) | ((KIMI_PACKED_PREFILL) ? (1u << 25) : 0u) |

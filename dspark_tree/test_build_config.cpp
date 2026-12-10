@@ -11,6 +11,7 @@
 #include "kimi_dspark_tree.h"
 #include "dspark_passes.h"
 #include "d2_sibling.h"
+#include "deep_chain.hpp"
 
 #include <cstdint>
 #include <cstdio>
@@ -106,10 +107,23 @@ void test_prior() {
 }  // namespace
 
 int main() {
-    uint32_t expected[4], linked[4];
-    kimi::dspark::d2_build_config(expected);
-    dspark_tree_d2_build_config(linked);
-    CHECK(!std::memcmp(expected, linked, sizeof(expected)), "linked kernel has different depth-2 settings");
+    {
+        uint32_t expected[4], linked[4];
+        kimi::dspark::d2_build_config(expected);
+        dspark_tree_d2_build_config(linked);
+        CHECK(!std::memcmp(expected, linked, sizeof(expected)), "linked kernel has different depth-2 settings");
+    }
+#if KIMI_TREE_DEEP_CHAIN
+    uint32_t rows, depth;
+    float survival, prior[4];
+    kimi::dspark::deep_builder_limits(rows, depth, survival);
+    kimi::dspark::deep_build_prior(prior);
+    CHECK(rows == KIMI_TREE_DEEP_CHAIN_MAX_ROWS && depth == KIMI_TREE_DEEP_CHAIN_MAX_DEPTH &&
+          same_bits(survival, KIMI_TREE_DEEP_CHAIN_CONT_Q), "linked continuation limits differ");
+    const float expected[] = {KIMI_TREE_DEEP_CHAIN_B3, KIMI_TREE_DEEP_CHAIN_B4,
+                              KIMI_TREE_DEEP_CHAIN_B5, KIMI_TREE_DEEP_CHAIN_B6};
+    CHECK(std::memcmp(expected, prior, sizeof(prior)) == 0, "linked continuation prior differs");
+#endif
     test_passes();
     test_prior();
     if (g_fail) {

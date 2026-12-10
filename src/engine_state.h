@@ -20,6 +20,9 @@
 #include "mla_local_mirror.h"
 #include "kimi_turbo.cuh"
 #include "kimi_dspark_tree.h"
+#if KIMI_TREE_DEEP_CHAIN
+#include "../dspark_tree/deep_chain.hpp"
+#endif
 #include "kimi_spec_boost_v7.h"
 #include "../spec_boost_v7/c1_draft_prime.hpp"
 #include "../spec_boost_v7/copy_index.hpp"
@@ -1155,6 +1158,22 @@ struct KimiEngine {
     std::vector<LoadedLayer> layers;
     LoadedDSpark           dspark;
     DSparkTreeCtx*         dspark_ctx = nullptr;
+#if KIMI_TREE_DEEP_CHAIN
+    uint32_t deep_rows{}, deep_depth{};
+    float deep_survival{};
+    dspark::DeepFit deep_fits[SCHED_MAX_SEQS + 1]{};
+    dspark::DeepFit* deep_fit = nullptr;
+    bool deep_verify = false;
+
+    bool deep_allowed(bool scheduled, uint32_t sid) const {
+        if (!deep_rows || sampling_temp != 0.f || turbo) return false;
+        if (!scheduled || !sam_enabled || !sam_bypass_enabled) return true;
+        // A future wide copy can change the routed-MoE arithmetic. Preserve its step boundaries
+        // until the remaining output limit makes every subsequent wide launch impossible.
+        const auto& seq = batch_seqs[sid];
+        return kIrlsPerSeq && seq.max_tokens && seq.max_tokens - std::min(seq.max_tokens, seq.generated) <= KIMI_MAX_DECODE_M;
+    }
+#endif
     DSparkDraftConfig      dspark_cfg{};
     uint32_t               pending_dspark_taps = 0;
     bool                   pending_dspark_ctx_preproj = false;
@@ -1392,6 +1411,9 @@ struct KimiEngine {
         if (dspark_ctx) dspark_tree_reset(dspark_ctx);
         // Scheduler sequences carry their own estimator; the context's serves single-session API callers.
         if (dspark_ctx && kIrlsPerSeq) dspark_tree_reset_acceptance_estimator(dspark_ctx);
+#if KIMI_TREE_DEEP_CHAIN
+        if (kIrlsPerSeq) dspark::init_deep_fit(deep_fits[SCHED_MAX_SEQS], UINT32_MAX);
+#endif
         pending_dspark_taps = 0u;
         pending_dspark_ctx_preproj = false;
         last_verify_tap_preproj = false;
@@ -1588,6 +1610,10 @@ struct KimiEngine {
         cudaGraphExec_t exec = nullptr;
     };
     static constexpr uint32_t verify_caps[] = {1, 4, 6, 8, 10, 12, 16};
+#if KIMI_TREE_DEEP_CHAIN
+    static_assert(verify_caps[std::size(verify_caps) - 2u] == KIMI_ROUTED_FUSE_MAX_ROWS,
+                  "the last fused static bucket must match routed reduce/AR/norm dispatch");
+#endif
     StaticGraph verify_graphs[2][std::size(verify_caps)]{};
     static size_t verify_bucket(uint32_t rows, bool inplace) {
         if (inplace) return 0;

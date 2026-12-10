@@ -819,11 +819,14 @@ bool KimiEngine::capture_one(cudaGraph_t& g, cudaGraphExec_t& ge, uint32_t max_m
     return ok;
 }
 
+// c1_routed_path (src/c1_residual_fusion.h, also built by host tests without kimi_fast.h) folds up to 12 rows.
+static_assert(KIMI_ROUTED_FUSE_MAX_ROWS == 12u, "routed fuse row limit differs from c1_routed_path");
+
 // A bucket has one cache miss and one readiness vote, including on mixed release builds.
 bool KimiEngine::capture_verify_bucket(StaticGraph& slot, uint32_t cap, bool inplace, bool gumbel) {
     if (!capture_one(slot.graph, slot.exec, cap, cap * KIMI_TOP_K, inplace, !inplace, true, !gumbel)) return false;
 #if KIMI_C1_SHORT_UNFUSED
-    if (cap <= 12u && !cms_bf16)
+    if (cap <= KIMI_ROUTED_FUSE_MAX_ROWS && !cms_bf16)
         return capture_one(slot.graph, slot.short_exec, cap, cap * KIMI_TOP_K, inplace, !inplace, true, !gumbel, true);
 #endif
     return true;
@@ -832,6 +835,17 @@ bool KimiEngine::capture_verify_bucket(StaticGraph& slot, uint32_t cap, bool inp
 bool KimiEngine::capture_graphs() {
     if (graphs_captured) return true;
     if (!capture_verify_bucket(verify_graphs[0][0], 1u, true, false)) return false;
+#if KIMI_TREE_DEEP_CHAIN
+    if (dspark_ctx && !turbo && dspark_cfg.depth_D >= dspark.block_size) {
+        const auto cap = std::min({deep_rows, deep_depth + 1u, 2u * dspark.block_size + 1u,
+                                   uint32_t(KIMI_ROUTED_FUSE_MAX_ROWS)});
+        for (auto rows = dspark.block_size + 2u; rows <= cap; ++rows) {
+            const auto idx = verify_bucket(rows, false);
+            auto& slot = verify_graphs[0][idx];
+            if (!slot.exec && !capture_verify_bucket(slot, verify_caps[idx], false, false)) return false;
+        }
+    }
+#endif
     graphs_captured = true;
     return true;
 }
