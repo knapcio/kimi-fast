@@ -94,6 +94,9 @@ whose `model` is not the served id (`--model-id`, default: the model directory n
   committed text has followed its source for `16` tokens; until then the step stays narrow and asks again next step.
   Repeated tool-call markup used to trigger wide bets that diverged a few tokens later: on a recorded agent run the
   old rule spent about a tenth of decode time on copy bets that failed. The gate depends on the committed tokens only.
+  Measured on six ranks, same build with the gate on and off: an agent benchmark lane (`RealMark`, `C=1`, `105K`
+  context) decoded at **`28.2`** vs `25.8 tok/s` (**`+9.3%`**, `16/16`, `100%` match in both), `speedbench quick`
+  median **`33.12`** vs `31.60 tok/s`, and a verbatim-copy task was unchanged (`88-93 tok/s`).
 - **Verify-horizon cost model re-measured (`spec_boost_v7/spec_horizon.hpp`):** the `C=1` horizon now prices a step
   at `84.6 ms` for six rows plus `5.39 ms` per row (was `94.6` / `7.0 ms`, carried over from `v1.2.0`); the survival
   gates scale with the cost ratio (`0.861`: exit `0.103`, path entry `0.301`, floor `0.189`). The `--turbo` pair

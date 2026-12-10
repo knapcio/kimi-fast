@@ -102,6 +102,11 @@ whether a copy is verified as one wide step depends only on those tokens
   chunk sizes (section 1), so a run after a hit can differ from a cold run, and from a run whose cached prefix another
   request published. The drafter also keeps no context for a cached prefix, so its trees and step shapes differ from
   a cold run.
+- **Another build or drafting policy.** Drafting only proposes rows, but a row verified in a wide step (`17..64`
+  rows, used for long copies) runs the routed MoE on other kernels than the same row in a narrow step, and near-ties
+  can resolve differently. Two builds that differed only in when a copy is verified wide gave different `T = 0`
+  output on `11` of `30` `speedbench quick` prompts, while each build repeated its own output on `30/30`. So
+  outputs are reproducible for a build, not across builds whose drafting differs.
 - **Pool pressure.** When the KV pool cannot reserve a full step, the `C=1` verify cap is lowered for that step.
 - **Sampling.** With `temperature > 0`, a request without `seed` draws a fresh seed, so repeated requests sample
   differently by design.
