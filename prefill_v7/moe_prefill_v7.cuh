@@ -19,6 +19,28 @@
 #include <cuda_runtime.h>
 #include <cstddef>
 #include <cstdint>
+#include <type_traits>
+
+// Compile-time switch, off by default. make EXTRA_CXXFLAGS=-DKIMI_PREFILL_GROUP_PARALLEL=1 groups the chunk's
+// (row, slot) pairs by expert with three multi-CTA kernels (count, scan, scatter) instead of the single-CTA
+// moe_v7_group_hybrid_kernel. Every output is byte-identical (pair lists in ascending pair order within each expert,
+// tiles, super-batches, counts), so ranks built with and without it produce the same bytes.
+// KIMI_PREFILL_GROUP_PARALLEL_CHECK=1 (requires the switch) also runs the single-CTA kernel into separate buffers on
+// every launch and compares all outputs on the device; "[group-check]" lines on stderr.
+#ifndef KIMI_PREFILL_GROUP_PARALLEL
+#define KIMI_PREFILL_GROUP_PARALLEL 0
+#endif
+#ifndef KIMI_PREFILL_GROUP_PARALLEL_CHECK
+#define KIMI_PREFILL_GROUP_PARALLEL_CHECK 0
+#endif
+static_assert(std::is_integral<std::remove_cv_t<decltype(KIMI_PREFILL_GROUP_PARALLEL)>>::value &&
+                  (KIMI_PREFILL_GROUP_PARALLEL == 0 || KIMI_PREFILL_GROUP_PARALLEL == 1),
+              "KIMI_PREFILL_GROUP_PARALLEL must be the integer constant 0 or 1");
+static_assert(std::is_integral<std::remove_cv_t<decltype(KIMI_PREFILL_GROUP_PARALLEL_CHECK)>>::value &&
+                  (KIMI_PREFILL_GROUP_PARALLEL_CHECK == 0 || KIMI_PREFILL_GROUP_PARALLEL_CHECK == 1),
+              "KIMI_PREFILL_GROUP_PARALLEL_CHECK must be the integer constant 0 or 1");
+static_assert(KIMI_PREFILL_GROUP_PARALLEL_CHECK == 0 || KIMI_PREFILL_GROUP_PARALLEL == 1,
+              "KIMI_PREFILL_GROUP_PARALLEL_CHECK requires KIMI_PREFILL_GROUP_PARALLEL=1");
 
 namespace kimi_v7 {
 
@@ -61,6 +83,19 @@ struct MoeV7Scratch {
     uint32_t*    d_work_ctrs   = nullptr;  // [2048]
     uint32_t*    down_pre_btab = nullptr;  // [4, 9216, 512] uint32 (72.0 MiB)
     float*       tile_out      = nullptr;  // optional [sb_rows, 512] FP32 (0 B when bridge passes ws.ms_in_f32!)
+#if KIMI_PREFILL_GROUP_PARALLEL
+    uint32_t*    group_part    = nullptr;  // [32, 896] per-CTA expert counts, then each CTA's first list slot
+#endif
+#if KIMI_PREFILL_GROUP_PARALLEL_CHECK
+    // Outputs of the single-CTA reference grouping, compared with the multi-CTA outputs on every launch.
+    uint32_t*    ref_sorted_tok  = nullptr;  // [65536]
+    float*       ref_sorted_gate = nullptr;  // [65536]
+    uint32_t*    ref_pair_loc    = nullptr;  // [65536]
+    MoeV7Tile*   ref_tiles_dn    = nullptr;  // [2944] Down tiles (BM=128 or BM=80)
+    MoeV7Tile*   ref_tiles_fc1   = nullptr;  // [2944]
+    MoeV7SbDesc* ref_sbs         = nullptr;  // [1408]
+    uint32_t*    ref_num_tiles   = nullptr;  // [4]
+#endif
     uint32_t     tile_out_rows = 0u;
     size_t       total_bytes   = 0u;
 
@@ -130,5 +165,30 @@ bool launch_moe_prefill_v7(
     // Optional [4] device trace of the chunk-wide fallback flags: (sign_in_ok, sign_out_ok) after setup, then after
     // the last Down pass. A flag set in [0..1] and clear in [2..3] means its fallback fired for this launch.
     uint32_t* sign_trace = nullptr);
+
+#if KIMI_PREFILL_GROUP_PARALLEL
+enum MoeV7GroupForm : uint32_t {
+    MOE_V7_GROUP_SERIAL   = 0u,  // single-CTA moe_v7_group_hybrid_kernel
+    MOE_V7_GROUP_PARALLEL = 1u,  // count / scan / scatter kernels (the default of this build)
+};
+
+// Test hook: the grouping form launch_moe_prefill_v7 uses from the next launch on (process-wide; set it while no
+// launch is being issued on another thread). The check build always runs both forms.
+void moe_v7_set_group_form(MoeV7GroupForm form);
+
+// Test hook: only the grouping stage of launch_moe_prefill_v7, with the arguments that call derives from the same
+// M / ext_tile_out_cap_rows / overrides (x_latent and out_accum not aliased, no pass callbacks), in `form`.
+// Writes sc.sorted_tok, sorted_gate, pair_loc, tiles, tiles_fc1, sbs, d_num_tiles and clears the work counters.
+bool launch_moe_v7_group_only(const uint32_t* topk_ids, const float* topk_gates, uint32_t M, MoeV7Scratch& sc,
+                              uint32_t ext_tile_out_cap_rows, int prewht_override, int postwht_override,
+                              MoeV7GroupForm form, cudaStream_t stream);
+#endif
+
+#if KIMI_PREFILL_GROUP_PARALLEL_CHECK
+// Check build: waits for `stream`, then prints the cumulative comparison counters after the first call, every 64
+// calls, whenever the mismatch count changed, and when `force` is set (one "[group-check]" line). Returns false when
+// the counters cannot be read.
+bool moe_v7_group_check_report(uint32_t rank, const char* why, bool force, cudaStream_t stream);
+#endif
 
 }  // namespace kimi_v7

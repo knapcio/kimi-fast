@@ -10,6 +10,12 @@ CODE      ?= sm_121a
 NVCCFLAGS := -O3 -std=c++17 -gencode arch=$(ARCH),code=$(CODE) -I. -I../include -I../kernels_v5 \
              --expt-relaxed-constexpr --ptxas-options=-v -Xcompiler "-fPIC -Wall -Wextra" -lineinfo
 CXXFLAGS  := -O3 -std=c++17 -I. -I../include -I$(CUDA_HOME)/include -fPIC -Wall -Wextra
+# Extra flags for every object and the test binary (e.g. -DKIMI_PREFILL_GROUP_PARALLEL=1, see ../Makefile); a change
+# rebuilds them (build/extra_cxxflags.stamp).
+EXTRA_CXXFLAGS ?=
+NVCCFLAGS += $(EXTRA_CXXFLAGS)
+CXXFLAGS  += $(EXTRA_CXXFLAGS)
+FLAGS_STAMP := build/extra_cxxflags.stamp
 LDFLAGS   := -L$(CUDA_HOME)/lib64 -L$(CUDA_HOME)/lib64/stubs -L$(CUDA_HOME)/lib -L$(CUDA_HOME)/lib/stubs -lcuda -lpthread
 
 V7_SRCS := \
@@ -32,16 +38,20 @@ REF_CPP_OBJS := build/ref_loader.o
 
 REF_HDRS := ../include/kimi_fast.h ../include/kimi_ptx.cuh ../include/kimi_kernels.cuh ../include/kimi_loader.h ../include/kimi_turbo.cuh ../include/kimi_z2b_hooks.cuh
 
-.PHONY: all clean test
+.PHONY: all clean test FORCE
 
 all: build/libkimi_prefill_v7.a build/test_prefill_v7
 
 build:
 	mkdir -p build
 
+$(FLAGS_STAMP): FORCE | build
+	@printf '%s\n' '$(EXTRA_CXXFLAGS)' | cmp -s - $@ || printf '%s\n' '$(EXTRA_CXXFLAGS)' > $@
+FORCE:
+
 MOE_LAYOUT_HDRS := ../include/kimi_moe_layout.cuh ../include/kimi_moe_compact_scales.h
 
-build/%.o: %.cu %.cuh ../include/kimi_fast.h ../include/kimi_ptx.cuh ../include/kimi_kernels.cuh ../include/kimi_turbo.cuh ../include/kimi_z2b_hooks.cuh $(MOE_LAYOUT_HDRS) | build
+build/%.o: %.cu %.cuh ../include/kimi_fast.h ../include/kimi_ptx.cuh ../include/kimi_kernels.cuh ../include/kimi_turbo.cuh ../include/kimi_z2b_hooks.cuh $(MOE_LAYOUT_HDRS) $(FLAGS_STAMP) | build
 	$(NVCC) $(NVCCFLAGS) -c $< -o $@
 
 build/libkimi_prefill_v7.a: $(V7_OBJS) | build
@@ -60,9 +70,9 @@ build/ref_loader.o: ../src/kimi_loader.cpp $(REF_HDRS) | build
 	$(CXX) $(CXXFLAGS) -ffunction-sections -fdata-sections -c $< -o $@
 
 build/test_prefill_v7: test_prefill_v7.cu dense_mxfp8_v7.cuh kda_wy_v7.cuh dsa_tc_prefill_v7.cuh flash_mla_unabsorbed_v7.cuh ../include/kimi_postwht_pack.cuh \
-                       build/libkimi_prefill_v7.a $(REF_CU_OBJS) $(REF_CPP_OBJS) | build
+                       build/libkimi_prefill_v7.a $(REF_CU_OBJS) $(REF_CPP_OBJS) $(FLAGS_STAMP) | build
 	$(NVCC) -O3 -std=c++17 -gencode arch=$(ARCH),code=$(CODE) -I. -I../include -I../kernels_v5 --expt-relaxed-constexpr \
-		-Xcompiler "-Wall -Wextra" -Xlinker --gc-sections \
+		-Xcompiler "-Wall -Wextra" -Xlinker --gc-sections $(EXTRA_CXXFLAGS) \
 		test_prefill_v7.cu build/libkimi_prefill_v7.a $(REF_CU_OBJS) $(REF_CPP_OBJS) $(LDFLAGS) -o $@
 
 test: build/test_prefill_v7

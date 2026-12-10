@@ -4,6 +4,9 @@
 #include "../include/kimi_ptx.cuh"
 #include "../include/kimi_moe_layout.cuh"
 #include <cstddef>
+#if KIMI_PREFILL_GROUP_PARALLEL_CHECK
+#include <cstdio>
+#endif
 
 
 namespace kimi_v7 {
@@ -31,6 +34,52 @@ static constexpr uint64_t L2_ACC_F32_BUDGET     = 8ull * 1024ull * 1024ull;  // 
 static constexpr uint64_t L2_POSTWHT_F32_BUDGET = 16ull * 1024ull * 1024ull; // 16 MiB slice (max ob_cnt=8 at M=4096 <= 24 MiB GB10 L2)
 static constexpr uint32_t MOE_V7_SIGN_META_SUB  = 9215u;                     // Reserved tail subtile in down_pre_btab slice 0 (max active subtiles <= 8976 < 9215 -> 0 B extra VRAM!)
 
+#if KIMI_PREFILL_GROUP_PARALLEL
+// Multi-CTA grouping: CTA b owns pairs [b * 2048, (b + 1) * 2048) (128 rows); each of its 8 warps owns 256
+// consecutive pairs, 8 per lane.
+static constexpr uint32_t GROUP_CTA_PAIRS  = 2048u;
+static constexpr uint32_t GROUP_THREADS    = 256u;
+static constexpr uint32_t GROUP_WARPS      = GROUP_THREADS / 32u;
+static constexpr uint32_t GROUP_WARP_PAIRS = GROUP_CTA_PAIRS / GROUP_WARPS;  // 256
+static constexpr uint32_t GROUP_LANE_PAIRS = GROUP_WARP_PAIRS / 32u;         // 8
+static constexpr uint32_t GROUP_MAX_CTAS   = MOE_V7_MAX_PAIRS / GROUP_CTA_PAIRS;  // 32
+static constexpr uint32_t GROUP_SCAN_WARPS = KIMI_EXPERTS / 32u;             // 28: one scan thread per expert
+static_assert(MOE_V7_MAX_PAIRS % GROUP_CTA_PAIRS == 0u && GROUP_CTA_PAIRS % KIMI_TOP_K == 0u, "whole rows per CTA");
+static_assert(KIMI_EXPERTS % 32u == 0u && GROUP_SCAN_WARPS <= 32u, "one scan thread per expert, at most 32 warps");
+static constexpr size_t GROUP_PART_WORDS = size_t(GROUP_MAX_CTAS) * KIMI_EXPERTS;
+#endif
+#if KIMI_PREFILL_GROUP_PARALLEL_CHECK
+static constexpr uint32_t GROUP_REF_TILES = MOE_V7_MAX_TILES_32;  // >= BM=80 Down tiles (65536 / 80 + 896)
+#endif
+
+#if KIMI_PREFILL_GROUP_PARALLEL
+static size_t group_scratch_bytes() {
+    size_t b = GROUP_PART_WORDS * sizeof(uint32_t);
+#if KIMI_PREFILL_GROUP_PARALLEL_CHECK
+    b += size_t(MOE_V7_MAX_PAIRS) * (2ull * sizeof(uint32_t) + sizeof(float)) +
+         2ull * GROUP_REF_TILES * sizeof(MoeV7Tile) + size_t(MOE_V7_MAX_TILES) * sizeof(MoeV7SbDesc) +
+         4ull * sizeof(uint32_t);
+#endif
+    return b;
+}
+
+static bool group_scratch_alloc(MoeV7Scratch& s) {
+    if (cudaMalloc(&s.group_part, GROUP_PART_WORDS * sizeof(uint32_t)) != cudaSuccess) return false;
+#if KIMI_PREFILL_GROUP_PARALLEL_CHECK
+    if (cudaMalloc(&s.ref_sorted_tok,  MOE_V7_MAX_PAIRS * sizeof(uint32_t))      != cudaSuccess ||
+        cudaMalloc(&s.ref_sorted_gate, MOE_V7_MAX_PAIRS * sizeof(float))         != cudaSuccess ||
+        cudaMalloc(&s.ref_pair_loc,    MOE_V7_MAX_PAIRS * sizeof(uint32_t))      != cudaSuccess ||
+        cudaMalloc(&s.ref_tiles_dn,    GROUP_REF_TILES * sizeof(MoeV7Tile))      != cudaSuccess ||
+        cudaMalloc(&s.ref_tiles_fc1,   GROUP_REF_TILES * sizeof(MoeV7Tile))      != cudaSuccess ||
+        cudaMalloc(&s.ref_sbs,         MOE_V7_MAX_TILES * sizeof(MoeV7SbDesc))   != cudaSuccess ||
+        cudaMalloc(&s.ref_num_tiles,   4ull * sizeof(uint32_t))                  != cudaSuccess) {
+        return false;
+    }
+#endif
+    return true;
+}
+#endif
+
 size_t MoeV7Scratch::calc_total_bytes(bool alloc_tile_out, uint32_t sb_rows) {
     size_t meta = size_t(MOE_V7_MAX_PAIRS) * (2ull * sizeof(uint32_t) + sizeof(float))
                 + size_t(MOE_V7_MAX_TILES) * sizeof(MoeV7Tile)
@@ -39,7 +88,11 @@ size_t MoeV7Scratch::calc_total_bytes(bool alloc_tile_out, uint32_t sb_rows) {
                 + (4ull + size_t(MAX_WORK_CTRS)) * sizeof(uint32_t);
     size_t dnb  = 4ull * size_t(MOE_V7_SUB_STRIDE_U32) * sizeof(uint32_t);
     size_t tout = alloc_tile_out ? (size_t(sb_rows) * 512ull * sizeof(float)) : 0ull;
+#if KIMI_PREFILL_GROUP_PARALLEL
+    return meta + dnb + tout + group_scratch_bytes();
+#else
     return meta + dnb + tout;
+#endif
 }
 
 bool MoeV7Scratch::alloc(bool alloc_tile_out, uint32_t sb_rows) {
@@ -61,6 +114,12 @@ bool MoeV7Scratch::alloc(bool alloc_tile_out, uint32_t sb_rows) {
         free();
         return false;
     }
+#if KIMI_PREFILL_GROUP_PARALLEL
+    if (!group_scratch_alloc(*this)) {
+        free();
+        return false;
+    }
+#endif
     tile_out_rows = alloc_tile_out ? sb_rows : 0u;
     total_bytes   = calc_total_bytes(alloc_tile_out, sb_rows);
     return true;
@@ -78,6 +137,18 @@ void MoeV7Scratch::free() {
     sf(d_work_ctrs);
     sf(down_pre_btab);
     sf(tile_out);
+#if KIMI_PREFILL_GROUP_PARALLEL
+    sf(group_part);
+#endif
+#if KIMI_PREFILL_GROUP_PARALLEL_CHECK
+    sf(ref_sorted_tok);
+    sf(ref_sorted_gate);
+    sf(ref_pair_loc);
+    sf(ref_tiles_dn);
+    sf(ref_tiles_fc1);
+    sf(ref_sbs);
+    sf(ref_num_tiles);
+#endif
     tile_out_rows = 0u;
     total_bytes   = 0u;
 }
@@ -473,6 +544,323 @@ void moe_v7_group_hybrid_kernel(
         }
     }
 }
+
+#if KIMI_PREFILL_GROUP_PARALLEL
+// Multi-CTA grouping, byte-identical to moe_v7_group_hybrid_kernel. Within one expert the pairs are listed in
+// ascending pair index p = row * 16 + slot: CTA b's pairs precede CTA b + 1's (column prefix over CTAs), warp w's
+// precede warp w + 1's (prefix over warps), a lane's 8 pairs are visited in order, and the lanes of one visit are
+// ranked by lane index with __match_any_sync (no atomic decides an order).
+
+// First pair of a lane of CTA `cta`; the lane's 8 pairs are 32 apart inside its warp's 256.
+__device__ __forceinline__ uint32_t group_first_pair(uint32_t cta, uint32_t warp, uint32_t lane) {
+    return cta * GROUP_CTA_PAIRS + warp * GROUP_WARP_PAIRS + lane;
+}
+
+// Stage 1A-1: per-CTA expert counts -> part[cta][e]; also clears the work counters as the single-CTA kernel does.
+__global__ __launch_bounds__(GROUP_THREADS)
+void moe_v7_group_count_kernel(
+    const uint32_t* __restrict__ topk_ids,
+    uint32_t* __restrict__ part,
+    uint32_t* __restrict__ d_work_ctrs,
+    uint32_t work_ctrs_to_clear,
+    uint32_t total_pairs)
+{
+    __shared__ uint32_t sm_cnt[KIMI_EXPERTS];
+    const uint32_t tid = threadIdx.x;
+    for (uint32_t e = tid; e < KIMI_EXPERTS; e += GROUP_THREADS) sm_cnt[e] = 0u;
+    for (uint32_t i = blockIdx.x * GROUP_THREADS + tid; i < work_ctrs_to_clear; i += gridDim.x * GROUP_THREADS) {
+        d_work_ctrs[i] = 0u;
+    }
+    const uint32_t p0 = group_first_pair(blockIdx.x, tid >> 5u, tid & 31u);
+    uint32_t ids[GROUP_LANE_PAIRS];
+#pragma unroll
+    for (uint32_t i = 0u; i < GROUP_LANE_PAIRS; i++) {
+        const uint32_t p = p0 + i * 32u;
+        ids[i] = (p < total_pairs) ? topk_ids[p] : 0xFFFFFFFFu;
+    }
+    __syncthreads();
+#pragma unroll
+    for (uint32_t i = 0u; i < GROUP_LANE_PAIRS; i++) {
+        if (ids[i] < KIMI_EXPERTS) atomicAdd(&sm_cnt[ids[i]], 1u);
+    }
+    __syncthreads();
+    for (uint32_t e = tid; e < KIMI_EXPERTS; e += GROUP_THREADS) part[blockIdx.x * KIMI_EXPERTS + e] = sm_cnt[e];
+}
+
+__device__ __forceinline__ void group_add4(uint4& a, const uint4& b) {
+    a.x += b.x; a.y += b.y; a.z += b.z; a.w += b.w;
+}
+
+// Inclusive scan of (pairs, FC1 tiles, Down tiles, Down subtiles) over the 896 experts (one thread each), in
+// expert order. Returns the thread's inclusive value; `total` gets the sum over all experts.
+__device__ __forceinline__ uint4 group_block_scan(uint4 v, uint4* sm_wsum, uint4& total) {
+    const uint32_t lane = threadIdx.x & 31u, warp = threadIdx.x >> 5u;
+#pragma unroll
+    for (uint32_t d = 1u; d < 32u; d <<= 1u) {
+        uint4 n;
+        n.x = __shfl_up_sync(0xFFFFFFFFu, v.x, d);
+        n.y = __shfl_up_sync(0xFFFFFFFFu, v.y, d);
+        n.z = __shfl_up_sync(0xFFFFFFFFu, v.z, d);
+        n.w = __shfl_up_sync(0xFFFFFFFFu, v.w, d);
+        if (lane >= d) group_add4(v, n);
+    }
+    if (lane == 31u) sm_wsum[warp] = v;
+    __syncthreads();
+    if (warp == 0u) {
+        uint4 w = (lane < GROUP_SCAN_WARPS) ? sm_wsum[lane] : make_uint4(0u, 0u, 0u, 0u);
+#pragma unroll
+        for (uint32_t d = 1u; d < 32u; d <<= 1u) {
+            uint4 n;
+            n.x = __shfl_up_sync(0xFFFFFFFFu, w.x, d);
+            n.y = __shfl_up_sync(0xFFFFFFFFu, w.y, d);
+            n.z = __shfl_up_sync(0xFFFFFFFFu, w.z, d);
+            n.w = __shfl_up_sync(0xFFFFFFFFu, w.w, d);
+            if (lane >= d) group_add4(w, n);
+        }
+        if (lane < GROUP_SCAN_WARPS) sm_wsum[lane] = w;
+    }
+    __syncthreads();
+    if (warp > 0u) group_add4(v, sm_wsum[warp - 1u]);
+    total = sm_wsum[GROUP_SCAN_WARPS - 1u];
+    return v;
+}
+
+// Stage 1A-2 (one CTA, thread e = expert e): expert totals and offsets, FC1 / Down tiles and counts exactly as the
+// single-CTA walk emits them; part[cta][e] becomes the first list slot of CTA cta's pairs of expert e. The
+// super-batch walk (only when d_sbs != nullptr) stays sequential on thread 0.
+__global__ __launch_bounds__(KIMI_EXPERTS, 1)
+void moe_v7_group_scan_kernel(
+    uint32_t* __restrict__ part,
+    uint32_t n_ctas,
+    MoeV7Tile* __restrict__ tiles32,
+    MoeV7Tile* __restrict__ tiles128,
+    MoeV7SbDesc* __restrict__ d_sbs,
+    uint32_t* __restrict__ d_counts,
+    uint32_t sb_cap_rows,
+    uint32_t fc1_bm,
+    uint32_t down_bm,
+    uint32_t fc1_l2_share)
+{
+    __shared__ uint4    sm_wsum[GROUP_SCAN_WARPS];
+    __shared__ uint32_t sm_cnt[KIMI_EXPERTS];
+    __shared__ uint32_t sm_off[KIMI_EXPERTS];
+    __shared__ uint32_t sm_t128[KIMI_EXPERTS];
+    __shared__ uint32_t sm_sub[KIMI_EXPERTS];
+    const uint32_t e = threadIdx.x;
+
+    uint32_t v[GROUP_MAX_CTAS];
+#pragma unroll
+    for (uint32_t b = 0u; b < GROUP_MAX_CTAS; b++) v[b] = (b < n_ctas) ? part[b * KIMI_EXPERTS + e] : 0u;
+    uint32_t c = 0u;
+#pragma unroll
+    for (uint32_t b = 0u; b < GROUP_MAX_CTAS; b++) c += v[b];
+
+    // Down subtiles of the expert: sum over its Down tiles of ceil(rows / 8), as the walk adds them tile by tile.
+    const uint32_t n_full = c / down_bm;
+    const uint32_t rem    = c - n_full * down_bm;
+    const uint4 mine = make_uint4(c, (c + fc1_bm - 1u) / fc1_bm, (c + down_bm - 1u) / down_bm,
+                                  n_full * ((down_bm + 7u) >> 3u) + ((rem + 7u) >> 3u));
+    uint4 total;
+    uint4 ex = group_block_scan(mine, sm_wsum, total);
+    ex.x -= mine.x; ex.y -= mine.y; ex.z -= mine.z; ex.w -= mine.w;
+
+    uint32_t run = ex.x;
+#pragma unroll
+    for (uint32_t b = 0u; b < GROUP_MAX_CTAS; b++) {
+        if (b < n_ctas) part[b * KIMI_EXPERTS + e] = run;
+        run += v[b];
+    }
+
+    if (c > 0u) {
+        const uint32_t fc1_sub = fc1_bm >> 3u;
+        const uint32_t dn_sub  = down_bm >> 3u;
+        for (uint32_t k = 0u; k < mine.y; k++) {
+            const uint32_t so = k * fc1_bm;
+            const uint32_t nr = min(fc1_bm, c - so);
+            const uint32_t e_tagged = e | ((fc1_l2_share != 0u && (k + 1u < mine.y)) ? FC1_L2_KEEP_BIT : 0u);
+            tiles32[ex.y + k] = {e_tagged, ex.x + so, nr, ex.w + k * fc1_sub};
+        }
+        for (uint32_t k = 0u; k < mine.z; k++) {
+            const uint32_t so = k * down_bm;
+            const uint32_t nr = min(down_bm, c - so);
+            tiles128[ex.z + k] = {e, ex.x + so, nr, ex.w + k * dn_sub};
+        }
+    }
+    if (e == KIMI_EXPERTS - 1u) {
+        d_counts[0] = total.y;
+        d_counts[1] = total.z;
+    }
+
+    if (d_sbs == nullptr) {
+        if (e == 0u) d_counts[2] = 0u;
+        return;
+    }
+    sm_cnt[e]  = c;
+    sm_off[e]  = ex.x;
+    sm_t128[e] = ex.z;
+    sm_sub[e]  = ex.w;
+    __syncthreads();
+    if (e != 0u) return;
+    uint32_t sb_idx = 0u, sb_p0 = 0u, sb_t0 = 0u, sb_sub0 = 0u;
+    for (uint32_t x = 0u; x < KIMI_EXPERTS; x++) {
+        const uint32_t cx = sm_cnt[x];
+        if (cx == 0u) continue;
+        const uint32_t pair_cur = sm_off[x];
+        uint32_t t128_cur = sm_t128[x];
+        uint32_t sub_cur  = sm_sub[x];
+        const uint32_t nt_dn = (cx + down_bm - 1u) / down_bm;
+        for (uint32_t k = 0u; k < nt_dn; k++) {
+            const uint32_t nr    = min(down_bm, cx - k * down_bm);
+            const uint32_t p_end = pair_cur + k * down_bm + nr;
+            if (t128_cur > sb_t0 && (p_end - sb_p0) > sb_cap_rows) {
+                d_sbs[sb_idx++] = {sb_t0, t128_cur, sb_p0, pair_cur + k * down_bm, sb_sub0, sub_cur};
+                sb_t0   = t128_cur;
+                sb_p0   = pair_cur + k * down_bm;
+                sb_sub0 = sub_cur;
+            }
+            sub_cur += (nr + 7u) >> 3u;
+            t128_cur++;
+        }
+    }
+    if (total.z > sb_t0) d_sbs[sb_idx++] = {sb_t0, total.z, sb_p0, total.x, sb_sub0, total.w};
+    d_counts[2] = sb_idx;
+}
+
+// Stage 1A-3: scatter. Per expert, warp w of CTA b starts at part[b][e] plus the pairs of warps 0..w-1; a visit's
+// lanes with the same expert take consecutive slots in lane order, so the list stays in ascending pair order.
+__global__ __launch_bounds__(GROUP_THREADS)
+void moe_v7_group_scatter_kernel(
+    const uint32_t* __restrict__ topk_ids,
+    const float* __restrict__ topk_gates,
+    const uint32_t* __restrict__ part,
+    uint32_t* __restrict__ sorted_tok,
+    float* __restrict__ sorted_gate,
+    uint32_t* __restrict__ pair_loc,
+    uint32_t total_pairs)
+{
+    __shared__ uint32_t sm_slot[GROUP_WARPS][KIMI_EXPERTS];
+    const uint32_t tid = threadIdx.x, warp = tid >> 5u, lane = tid & 31u;
+    for (uint32_t i = tid; i < GROUP_WARPS * KIMI_EXPERTS; i += GROUP_THREADS) (&sm_slot[0][0])[i] = 0u;
+    const uint32_t p0 = group_first_pair(blockIdx.x, warp, lane);
+    uint32_t ids[GROUP_LANE_PAIRS];
+    float    gates[GROUP_LANE_PAIRS];
+#pragma unroll
+    for (uint32_t i = 0u; i < GROUP_LANE_PAIRS; i++) {
+        const uint32_t p = p0 + i * 32u;
+        ids[i]   = (p < total_pairs) ? topk_ids[p] : 0xFFFFFFFFu;
+        gates[i] = (p < total_pairs) ? topk_gates[p] : 0.0f;
+    }
+    __syncthreads();
+#pragma unroll
+    for (uint32_t i = 0u; i < GROUP_LANE_PAIRS; i++) {
+        if (ids[i] < KIMI_EXPERTS) atomicAdd(&sm_slot[warp][ids[i]], 1u);
+    }
+    __syncthreads();
+    for (uint32_t e = tid; e < KIMI_EXPERTS; e += GROUP_THREADS) {
+        uint32_t run = part[blockIdx.x * KIMI_EXPERTS + e];
+#pragma unroll
+        for (uint32_t w = 0u; w < GROUP_WARPS; w++) {
+            const uint32_t c = sm_slot[w][e];
+            sm_slot[w][e] = run;
+            run += c;
+        }
+    }
+    __syncthreads();
+
+    const uint32_t lanes_below = (1u << lane) - 1u;
+#pragma unroll
+    for (uint32_t i = 0u; i < GROUP_LANE_PAIRS; i++) {
+        const uint32_t p     = p0 + i * 32u;
+        const uint32_t e     = ids[i];
+        const bool     valid = e < KIMI_EXPERTS;
+        const uint32_t peers = __match_any_sync(0xFFFFFFFFu, e);
+        const uint32_t base  = valid ? sm_slot[warp][e] : 0u;
+        __syncwarp();
+        if (valid && (peers >> lane) == 1u) sm_slot[warp][e] = base + __popc(peers);  // highest lane of the group
+        __syncwarp();
+        if (valid) {
+            const uint32_t pos = base + __popc(peers & lanes_below);
+            sorted_tok[pos]  = p / KIMI_TOP_K;
+            sorted_gate[pos] = gates[i];
+            if (pair_loc != nullptr) pair_loc[p] = pos;
+        } else if (pair_loc != nullptr && p < total_pairs) {
+            pair_loc[p] = 0xFFFFFFFFu;
+        }
+    }
+}
+#endif  // KIMI_PREFILL_GROUP_PARALLEL
+
+#if KIMI_PREFILL_GROUP_PARALLEL_CHECK
+struct GroupCheckCounters {
+    unsigned long long calls;       // grouping launches compared
+    unsigned long long words;       // 32-bit output words compared
+    unsigned long long bad_words;   // words that differ
+    unsigned long long bad_calls;   // launches with at least one differing word
+    uint32_t           first_field; // first differing launch: output, word index, M
+    uint32_t           first_index;
+    uint32_t           first_m;
+    uint32_t           pad;
+};
+__device__ GroupCheckCounters g_group_check;
+
+enum : uint32_t {
+    GROUP_FIELD_COUNTS = 0u, GROUP_FIELD_FC1_TILES, GROUP_FIELD_DOWN_TILES, GROUP_FIELD_SBS,
+    GROUP_FIELD_SORTED_TOK, GROUP_FIELD_SORTED_GATE, GROUP_FIELD_PAIR_LOC, GROUP_FIELD_N
+};
+
+struct GroupCheckArgs {
+    const uint32_t* a[GROUP_FIELD_N];  // reference (single-CTA) outputs
+    const uint32_t* b[GROUP_FIELD_N];  // multi-CTA outputs
+    const MoeV7Tile* ref_tiles_dn;     // bounds the pair lists
+    uint32_t total_pairs;
+    uint32_t M;
+};
+
+static constexpr uint32_t GROUP_CHECK_THREADS = 1024u;
+
+// Compares every output word of the two forms; the compared ranges come from the reference counts.
+__global__ __launch_bounds__(GROUP_CHECK_THREADS, 1)
+void moe_v7_group_check_kernel(GroupCheckArgs g)
+{
+    __shared__ uint32_t sm_bad, sm_first;
+    const uint32_t tid = threadIdx.x;
+    if (tid == 0u) { sm_bad = 0u; sm_first = 0xFFFFFFFFu; }
+    __syncthreads();
+    const uint32_t* cnt = g.a[GROUP_FIELD_COUNTS];
+    const uint32_t n_dn = cnt[1];
+    const uint32_t n_pairs = (n_dn > 0u) ? (g.ref_tiles_dn[n_dn - 1u].start_off + g.ref_tiles_dn[n_dn - 1u].nr) : 0u;
+    uint32_t n[GROUP_FIELD_N];
+    n[GROUP_FIELD_COUNTS]      = 3u;
+    n[GROUP_FIELD_FC1_TILES]   = cnt[0] * 4u;
+    n[GROUP_FIELD_DOWN_TILES]  = n_dn * 4u;
+    n[GROUP_FIELD_SBS]         = (g.a[GROUP_FIELD_SBS] != nullptr) ? cnt[2] * 6u : 0u;
+    n[GROUP_FIELD_SORTED_TOK]  = n_pairs;
+    n[GROUP_FIELD_SORTED_GATE] = n_pairs;
+    n[GROUP_FIELD_PAIR_LOC]    = (g.a[GROUP_FIELD_PAIR_LOC] != nullptr) ? g.total_pairs : 0u;
+    uint32_t words = 0u;
+#pragma unroll
+    for (uint32_t f = 0u; f < GROUP_FIELD_N; f++) {
+        words += n[f];
+        for (uint32_t i = tid; i < n[f]; i += GROUP_CHECK_THREADS) {
+            if (g.a[f][i] != g.b[f][i]) {
+                atomicAdd(&sm_bad, 1u);
+                atomicMin(&sm_first, (f << 24u) | min(i, 0xFFFFFFu));
+            }
+        }
+    }
+    __syncthreads();
+    if (tid != 0u) return;
+    atomicAdd(&g_group_check.calls, 1ull);
+    atomicAdd(&g_group_check.words, (unsigned long long)words);
+    if (sm_bad == 0u) return;
+    atomicAdd(&g_group_check.bad_words, (unsigned long long)sm_bad);
+    if (atomicAdd(&g_group_check.bad_calls, 1ull) == 0ull) {
+        g_group_check.first_field = sm_first >> 24u;
+        g_group_check.first_index = sm_first & 0xFFFFFFu;
+        g_group_check.first_m     = g.M;
+    }
+}
+#endif  // KIMI_PREFILL_GROUP_PARALLEL_CHECK
 
 // Stage 1C-0: Initialize MoeV7SignMeta deterministically before sign extraction & verification
 __global__ __launch_bounds__(128, 1)
@@ -2316,6 +2704,85 @@ static bool build_down_pass_schedule(uint32_t ob_step, bool allow_8, uint32_t pl
     return true;
 }
 
+#if KIMI_PREFILL_GROUP_PARALLEL
+// Inputs and outputs of the grouping stage, as moe_prefill_v7_run passes them to moe_v7_group_hybrid_kernel.
+struct GroupStageArgs {
+    const uint32_t* topk_ids;
+    const float*    topk_gates;
+    uint32_t*       sorted_tok;
+    float*          sorted_gate;
+    uint32_t*       pair_loc;    // nullable
+    MoeV7Tile*      tiles32;
+    MoeV7Tile*      tiles_down;
+    MoeV7SbDesc*    sbs;         // nullable
+    uint32_t*       counts;
+    uint32_t        sb_cap_rows;
+    uint32_t        fc1_bm;
+    uint32_t        down_bm;
+    uint32_t        fc1_l2_share;
+    uint32_t*       work_ctrs;
+    uint32_t        work_ctrs_to_clear;
+    uint32_t        M;
+};
+
+MoeV7GroupForm g_group_form = MOE_V7_GROUP_PARALLEL;
+
+void launch_group_serial(const GroupStageArgs& g, cudaStream_t stream) {
+    moe_v7_group_hybrid_kernel<<<1, 256, 0, stream>>>(
+        g.topk_ids, g.topk_gates, g.sorted_tok, g.sorted_gate, g.pair_loc,
+        g.tiles32, g.tiles_down, g.sbs, g.counts,
+        g.sb_cap_rows, g.fc1_bm, g.down_bm, g.fc1_l2_share, g.work_ctrs, g.work_ctrs_to_clear, g.M);
+}
+
+void launch_group_parallel(const GroupStageArgs& g, uint32_t* part, cudaStream_t stream) {
+    const uint32_t total  = g.M * KIMI_TOP_K;
+    const uint32_t n_ctas = (total + GROUP_CTA_PAIRS - 1u) / GROUP_CTA_PAIRS;
+    moe_v7_group_count_kernel<<<n_ctas, GROUP_THREADS, 0, stream>>>(
+        g.topk_ids, part, g.work_ctrs, g.work_ctrs_to_clear, total);
+    moe_v7_group_scan_kernel<<<1, KIMI_EXPERTS, 0, stream>>>(
+        part, n_ctas, g.tiles32, g.tiles_down, g.sbs, g.counts, g.sb_cap_rows, g.fc1_bm, g.down_bm, g.fc1_l2_share);
+    moe_v7_group_scatter_kernel<<<n_ctas, GROUP_THREADS, 0, stream>>>(
+        g.topk_ids, g.topk_gates, part, g.sorted_tok, g.sorted_gate, g.pair_loc, total);
+}
+
+// The grouping stage of one launch. The check build runs the single-CTA form into the reference buffers first, then
+// the multi-CTA form into the live buffers (which the rest of the launch reads), then compares them.
+void launch_group_stage(const GroupStageArgs& g, MoeV7Scratch& sc, cudaStream_t stream) {
+#if KIMI_PREFILL_GROUP_PARALLEL_CHECK
+    GroupStageArgs r = g;
+    r.sorted_tok  = sc.ref_sorted_tok;
+    r.sorted_gate = sc.ref_sorted_gate;
+    r.pair_loc    = g.pair_loc ? sc.ref_pair_loc : nullptr;
+    r.tiles32     = sc.ref_tiles_fc1;
+    r.tiles_down  = sc.ref_tiles_dn;
+    r.sbs         = g.sbs ? sc.ref_sbs : nullptr;
+    r.counts      = sc.ref_num_tiles;
+    launch_group_serial(r, stream);
+    launch_group_parallel(g, sc.group_part, stream);
+    GroupCheckArgs c{};
+    const uint32_t* ra[GROUP_FIELD_N] = {
+        r.counts, reinterpret_cast<const uint32_t*>(r.tiles32), reinterpret_cast<const uint32_t*>(r.tiles_down),
+        reinterpret_cast<const uint32_t*>(r.sbs), r.sorted_tok, reinterpret_cast<const uint32_t*>(r.sorted_gate),
+        r.pair_loc};
+    const uint32_t* gb[GROUP_FIELD_N] = {
+        g.counts, reinterpret_cast<const uint32_t*>(g.tiles32), reinterpret_cast<const uint32_t*>(g.tiles_down),
+        reinterpret_cast<const uint32_t*>(g.sbs), g.sorted_tok, reinterpret_cast<const uint32_t*>(g.sorted_gate),
+        g.pair_loc};
+    for (uint32_t f = 0u; f < GROUP_FIELD_N; f++) { c.a[f] = ra[f]; c.b[f] = gb[f]; }
+    c.ref_tiles_dn = r.tiles_down;
+    c.total_pairs  = g.M * KIMI_TOP_K;
+    c.M            = g.M;
+    moe_v7_group_check_kernel<<<1, GROUP_CHECK_THREADS, 0, stream>>>(c);
+#else
+    if (g_group_form == MOE_V7_GROUP_SERIAL) {
+        launch_group_serial(g, stream);
+    } else {
+        launch_group_parallel(g, sc.group_part, stream);
+    }
+#endif
+}
+#endif  // KIMI_PREFILL_GROUP_PARALLEL
+
 }  // namespace
 
 bool launch_moe_v7_verify_signs(
@@ -2433,10 +2900,18 @@ static bool moe_prefill_v7_run(
     uint32_t*    pair_loc_p = use_postwht_4pass ? nullptr : sc.pair_loc;
     MoeV7SbDesc* sbs_p      = use_postwht_4pass ? nullptr : sc.sbs;
 
+#if KIMI_PREFILL_GROUP_PARALLEL
+    if (!sc.group_part) return false;
+    launch_group_stage({topk_ids, topk_gates, sc.sorted_tok, sc.sorted_gate, pair_loc_p,
+                        sc.tiles_fc1, tiles_down, sbs_p, sc.d_num_tiles,
+                        sb_cap_512, fc1_bm, down_bm, fc1_l2_share, sc.d_work_ctrs, work_ctrs_needed, M},
+                       sc, stream);
+#else
     moe_v7_group_hybrid_kernel<<<1, 256, 0, stream>>>(
         topk_ids, topk_gates, sc.sorted_tok, sc.sorted_gate, pair_loc_p,
         sc.tiles_fc1, tiles_down, sbs_p, sc.d_num_tiles,
         sb_cap_512, fc1_bm, down_bm, fc1_l2_share, sc.d_work_ctrs, work_ctrs_needed, M);
+#endif
     if (use_prewht_fc1 || use_postwht_4pass) {
         if (cached_sign_meta != nullptr) {
             if (cudaMemcpyAsync(sign_meta, cached_sign_meta, sizeof(MoeV7SignMeta),
@@ -2576,5 +3051,82 @@ bool launch_moe_prefill_v7(
                                      ext_tile_out, ext_tile_out_cap_rows, pass_cb, prewht_override,
                                      postwht_override, cached_sign_meta, sign_trace);
 }
+
+#if KIMI_PREFILL_GROUP_PARALLEL
+void moe_v7_set_group_form(MoeV7GroupForm form) {
+    g_group_form = form;
+}
+
+bool launch_moe_v7_group_only(const uint32_t* topk_ids, const float* topk_gates, uint32_t M, MoeV7Scratch& sc,
+                              uint32_t ext_tile_out_cap_rows, int prewht_override, int postwht_override,
+                              MoeV7GroupForm form, cudaStream_t stream)
+{
+    if (M == 0u || M > MOE_V7_MAX_M || !topk_ids || !topk_gates || !sc.sorted_tok || !sc.sorted_gate ||
+        !sc.pair_loc || !sc.tiles || !sc.tiles_fc1 || !sc.sbs || !sc.d_num_tiles || !sc.d_work_ctrs ||
+        !sc.group_part) {
+        return false;
+    }
+    const bool use_ext = uint64_t(ext_tile_out_cap_rows) * 7ull >= uint64_t(MOE_V7_BM);
+    const uint64_t cap_rows_512 = use_ext ? uint64_t(ext_tile_out_cap_rows) * 7ull : uint64_t(sc.tile_out_rows);
+    if ((!use_ext && !sc.tile_out) || cap_rows_512 < uint64_t(MOE_V7_BM)) return false;
+    const bool use_postwht_4pass = postwht_override != 0;
+    MoeDownPassSchedule pass_sched{};
+    if (!build_down_pass_schedule(select_moe_down_ob_step(M, use_postwht_4pass), use_postwht_4pass,
+                                  MOE_DOWN_PLAN_AUTO, pass_sched)) {
+        return false;
+    }
+    const bool use_prewht_fc1 = prewht_override != 0;
+    GroupStageArgs g{};
+    g.topk_ids           = topk_ids;
+    g.topk_gates         = topk_gates;
+    g.sorted_tok         = sc.sorted_tok;
+    g.sorted_gate        = sc.sorted_gate;
+    g.pair_loc           = use_postwht_4pass ? nullptr : sc.pair_loc;
+    g.tiles32            = sc.tiles_fc1;
+    g.tiles_down         = use_postwht_4pass ? reinterpret_cast<MoeV7Tile*>(sc.pair_loc) : sc.tiles;
+    g.sbs                = use_postwht_4pass ? nullptr : sc.sbs;
+    g.counts             = sc.d_num_tiles;
+    g.sb_cap_rows        = static_cast<uint32_t>(cap_rows_512 < uint64_t(L2_SB_MAX_CAP) ? cap_rows_512
+                                                                                        : uint64_t(L2_SB_MAX_CAP));
+    g.fc1_bm             = use_prewht_fc1 ? 80u : select_moe_fc1_bm(M);
+    g.down_bm            = use_postwht_4pass ? 80u : MOE_V7_BM;
+    g.fc1_l2_share       = 1u;
+    g.work_ctrs          = sc.d_work_ctrs;
+    g.work_ctrs_to_clear = use_postwht_4pass ? 32u + pass_sched.n_passes : 1u + pass_sched.n_passes;
+    g.M                  = M;
+    if (form == MOE_V7_GROUP_SERIAL) {
+        launch_group_serial(g, stream);
+    } else {
+        launch_group_parallel(g, sc.group_part, stream);
+    }
+    return cudaPeekAtLastError() == cudaSuccess;
+}
+#endif
+
+#if KIMI_PREFILL_GROUP_PARALLEL_CHECK
+bool moe_v7_group_check_report(uint32_t rank, const char* why, bool force, cudaStream_t stream) {
+    static constexpr unsigned long long kReportEvery = 64ull;
+    static unsigned long long reports = 0ull, last_bad = ~0ull;
+    static const char* const kField[GROUP_FIELD_N] = {
+        "counts", "fc1_tiles", "down_tiles", "super_batches", "sorted_tok", "sorted_gate", "pair_loc"};
+    GroupCheckCounters h{};
+    if (cudaStreamSynchronize(stream) != cudaSuccess ||
+        cudaMemcpyFromSymbol(&h, g_group_check, sizeof(h)) != cudaSuccess) {
+        std::fprintf(stderr, "[group-check] r%u %s: counters unavailable\n", rank, why);
+        return false;
+    }
+    if (!force) reports++;
+    if (!force && reports != 1ull && h.bad_words == last_bad && (reports % kReportEvery) != 0ull) return true;
+    std::fprintf(stderr, "[group-check] r%u %s chunks=%llu calls=%llu words=%llu mismatch_words=%llu "
+                 "mismatch_calls=%llu", rank, why, reports, h.calls, h.words, h.bad_words, h.bad_calls);
+    if (h.bad_calls != 0ull) {
+        std::fprintf(stderr, " first: field=%s index=%u M=%u",
+                     h.first_field < GROUP_FIELD_N ? kField[h.first_field] : "?", h.first_index, h.first_m);
+    }
+    std::fprintf(stderr, "\n");
+    last_bad = h.bad_words;
+    return true;
+}
+#endif
 
 }  // namespace kimi_v7

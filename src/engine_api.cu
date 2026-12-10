@@ -5182,6 +5182,11 @@ int32_t exec_batch_release_local(kimi::KimiEngine* eng, uint32_t seq_id) {
 #if KIMI_UNION_BITMAP_CHECK || KIMI_KDA_LINEAR_FAST_CHECK
     if (eng->decode_check_report("release", true) != KIMI_FAST_OK) return KIMI_BATCH_ERR_CUDA;
 #endif
+#if defined(KIMI_HAS_PREFILL_V7) && KIMI_PREFILL_GROUP_PARALLEL_CHECK
+    if (!kimi_v7::moe_v7_group_check_report(eng->cfg.rank, "release", true, eng->stream_main)) {
+        return KIMI_BATCH_ERR_CUDA;
+    }
+#endif
     if (seq_id >= SCHED_MAX_SEQS || !eng->batch_seqs[seq_id].active) return KIMI_BATCH_ERR_NOT_FOUND;
 #if KIMI_UU_OVERLAP_PROBE
     kimi::uu_overlap_probe_release(eng->cfg.rank, seq_id);
