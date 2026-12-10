@@ -1,6 +1,7 @@
 // moe_prefill_v7.cu — Zero-Host-Sync Wave-2 Fused FC1 + BM=128 Double-Buffered L2 Down & Scatter
 // 100% Bit-Exact Deterministic Ascending-Expert Trellis k1p5 MoE Prefill (sm_121a, 0 B spills, M = 1..4096!)
 #include "moe_prefill_v7.cuh"
+#include "moe_prewht_mma.cuh"
 #include "../include/kimi_ptx.cuh"
 #include "../include/kimi_moe_layout.cuh"
 #include <cstddef>
@@ -20,6 +21,11 @@
 #endif
 #ifndef KIMI_PREFILL_DOWN_TRANSPOSED
 #define KIMI_PREFILL_DOWN_TRANSPOSED 0
+#endif
+// KIMI_PREFILL_ALPHA_ON_WEIGHTS (--turbo: alpha on the FP32 K-block partial) and KIMI_PREFILL_TILE_REUSE (alpha on the
+// SMEM tile once per kb) replace the same alpha step of the pre-WHT FC1 differently; they are not combined.
+#if KIMI_PREFILL_TILE_REUSE && KIMI_PREFILL_ALPHA_ON_WEIGHTS
+#error "KIMI_PREFILL_TILE_REUSE=1 and KIMI_PREFILL_ALPHA_ON_WEIGHTS=1 cannot both be on (both rewrite the pre-WHT FC1 alpha step)"
 #endif
 
 
@@ -296,24 +302,6 @@ __device__ __forceinline__ int32_t f32_to_q14_17(float v) {
     return isnan(v) ? 0 : q;
 }
 
-__device__ __forceinline__ uint32_t pf_bfe_u32(uint32_t src, uint32_t pos, uint32_t len) {
-    uint32_t out;
-    asm("bfe.u32 %0, %1, %2, %3;" : "=r"(out) : "r"(src), "r"(pos), "r"(len));
-    return out;
-}
-
-__device__ __forceinline__ void pf_decode_tile_k1p5(
-    const uint32_t* tw, const kimi::WordMap& wm, uint32_t frag[4])
-{
-    uint32_t a = tw[wm.i0];
-    uint32_t b = tw[wm.i1];
-    uint32_t hi = kimi::shf_l(b, a, wm.sh);
-    frag[0] = kimi::decode_pmul1x_f16_int_f16x2(hi >> 12u);
-    frag[2] = kimi::decode_pmul1x_f16_int_f16x2(pf_bfe_u32(hi, 9u, 20u));
-    frag[1] = kimi::decode_pmul1x_f16_int_f16x2(pf_bfe_u32(hi, 6u, 20u));
-    frag[3] = kimi::decode_pmul1x_f16_int_f16x2(pf_bfe_u32(hi, 3u, 20u));
-}
-
 __device__ __forceinline__ void half_cta_sync(uint32_t is_up) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
     // Unaligned PTX barrier: Gate (warps 0..7, bar 1) and Up (warps 8..15, bar 2) arrive independently on divergent branches.
@@ -322,36 +310,6 @@ __device__ __forceinline__ void half_cta_sync(uint32_t is_up) {
 #else
     (void)is_up;
     __syncthreads();
-#endif
-}
-
-__device__ __forceinline__ void ldmatrix_x2_b16(uint32_t& r0, uint32_t& r1, const void* smem_ptr) {
-    uint32_t addr = static_cast<uint32_t>(__cvta_generic_to_shared(smem_ptr));
-    asm volatile("ldmatrix.sync.aligned.m8n8.x2.shared.b16 {%0, %1}, [%2];"
-                 : "=r"(r0), "=r"(r1) : "r"(addr) : "memory");
-}
-
-__device__ __forceinline__ void ldmatrix_x4_b16(
-    uint32_t& r0, uint32_t& r1, uint32_t& r2, uint32_t& r3, const void* smem_ptr)
-{
-    uint32_t addr = static_cast<uint32_t>(__cvta_generic_to_shared(smem_ptr));
-    asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0, %1, %2, %3}, [%4];"
-                 : "=r"(r0), "=r"(r1), "=r"(r2), "=r"(r3) : "r"(addr) : "memory");
-}
-
-__device__ __forceinline__ uint32_t mul_f16x2(uint32_t a, uint32_t b) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 530
-    uint32_t out;
-    asm("mul.rn.f16x2 %0, %1, %2;" : "=r"(out) : "r"(a), "r"(b));
-    return out;
-#else
-    const __half2 ha = __halves2half2(__ushort_as_half(static_cast<unsigned short>(a & 0xFFFFu)),
-                                      __ushort_as_half(static_cast<unsigned short>(a >> 16u)));
-    const __half2 hb = __halves2half2(__ushort_as_half(static_cast<unsigned short>(b & 0xFFFFu)),
-                                      __ushort_as_half(static_cast<unsigned short>(b >> 16u)));
-    const __half2 hc = __hmul2(ha, hb);
-    return static_cast<uint32_t>(__half_as_ushort(__low2half(hc))) |
-           (static_cast<uint32_t>(__half_as_ushort(__high2half(hc))) << 16u);
 #endif
 }
 
@@ -468,6 +426,7 @@ __device__ __forceinline__ void pf_mma_k1p5_gt10_dispatch(
     }
 }
 
+#if !KIMI_PREFILL_ALPHA_ON_WEIGHTS
 // SCALE = false: the tile already holds x_wht * alpha (KIMI_PREFILL_TILE_REUSE), so the fragments go to the MMA as
 // loaded. ldmatrix only moves 16-bit values, so a fragment of the scaled tile has the bits of the scaled fragment.
 template <uint32_t NT, uint32_t CAP, bool SCALE = true>
@@ -538,6 +497,7 @@ __device__ __forceinline__ void pf_mma_k1p5_prewht_dispatch(
         default: pf_mma_k1p5_prewht_sub<10u, CAP, SCALE>(wtiles, sm_b_u4, alpha_h2, j, lane, wm, acc); break;
     }
 }
+#endif  // !KIMI_PREFILL_ALPHA_ON_WEIGHTS (moe_prewht_mma.cuh has the switch-on forms)
 
 // Stage 1A: Deterministic 8-Warp Grouping -> subtile-aligned FC1 + BM=128/80 Down + L2 Super-Batches
 // Zero host syncs, zero D2H copies! Clears exactly the needed persistent work counters in parallel.
@@ -2109,10 +2069,14 @@ __device__ __forceinline__ void pf_fc1_flush_sub_132_5(
     __syncthreads();
 }
 
-// Stage 2D: 512-Thread 2xC BM=80 Pre-WHT ldmatrix FC1 (53,584 B SMEM, <=124 regs, 0 B spills!)
-// Reads pre-WHT'd FP16 activations via cp.async16 into ONE XOR-swizzled sm.k.b[2][80][128] shared by Gate & Up,
-// loads B-fragments directly with ldmatrix.x4/x2.b16, and applies per-kb scalar alpha = gate_su/up_su[kb*128+0] via __hmul2.
+// Stage 2D: 512-Thread 2xC BM=80 Pre-WHT ldmatrix FC1 (53,584 B SMEM)
+// Reads pre-WHT'd FP16 activations via cp.async16 into ONE XOR-swizzled sm.k.b[2][80][128] shared by Gate & Up.
+// Per-kb scalar alpha = gate_su/up_su[kb*128+0] scales the loaded B fragments or the FP32 block partial.
+#if KIMI_PREFILL_ALPHA_ON_WEIGHTS
+template <bool COMPACT, bool SCALE_BLOCK = false>
+#else
 template <bool COMPACT>
+#endif
 __global__ __launch_bounds__(512, 1)
 void moe_v7_fc1_2xc_prewht_bm80_kernel(
     const __half* __restrict__ x_wht_f16,
@@ -2232,6 +2196,9 @@ void moe_v7_fc1_2xc_prewht_bm80_kernel(
                 }
 #endif
                 if (l_in < 192u) rw = ld_wc(wc1 + uint64_t(kb) * 3072u + uint64_t(l_in) * 16u);
+#if KIMI_PREFILL_ALPHA_ON_WEIGHTS
+                pf_mma_k1p5_prewht_dispatch<SCALE_BLOCK>(ati, sm.k.w[0][is_up], sm.k.b[cur], alpha_h2, j, lane, wm, acc0);
+#else
 #if KIMI_PREFILL_TILE_REUSE
                 if constexpr (!COMPACT) {
                     pf_mma_k1p5_prewht_dispatch<10u, false>(ati, sm.k.w[0][is_up], sm.k.s[is_up ^ cur], alpha_h2, j,
@@ -2242,12 +2209,16 @@ void moe_v7_fc1_2xc_prewht_bm80_kernel(
 #else
                 pf_mma_k1p5_prewht_dispatch<10u>(ati, sm.k.w[0][is_up], sm.k.b[cur], alpha_h2, j, lane, wm, acc0);
 #endif
+#endif
                 if (l_in < 192u) reinterpret_cast<uint4*>(sm.k.w[1][is_up])[l_in] = rw;
                 half_cta_sync(is_up);
 
                 if (kb + 1u < 28u && l_in < 192u) {
                     rw = ld_wc(wc0 + uint64_t(kb + 1u) * 3072u + uint64_t(l_in) * 16u);
                 }
+#if KIMI_PREFILL_ALPHA_ON_WEIGHTS
+                pf_mma_k1p5_prewht_dispatch<SCALE_BLOCK>(ati, sm.k.w[1][is_up], sm.k.b[cur], alpha_h2, j, lane, wm, acc1);
+#else
 #if KIMI_PREFILL_TILE_REUSE
                 if constexpr (!COMPACT) {
                     pf_mma_k1p5_prewht_dispatch<10u, false>(ati, sm.k.w[1][is_up], sm.k.s[is_up ^ cur], alpha_h2, j,
@@ -2257,6 +2228,7 @@ void moe_v7_fc1_2xc_prewht_bm80_kernel(
                 }
 #else
                 pf_mma_k1p5_prewht_dispatch<10u>(ati, sm.k.w[1][is_up], sm.k.b[cur], alpha_h2, j, lane, wm, acc1);
+#endif
 #endif
                 if (kb + 1u < 28u) {
                     if (l_in < 192u) reinterpret_cast<uint4*>(sm.k.w[0][is_up])[l_in] = rw;
@@ -3675,16 +3647,31 @@ static bool moe_prefill_v7_run(
     if (use_prewht_fc1) {
         constexpr size_t smem_pre = sizeof(MoeFc1PreWhtBm80Smem);
         constexpr size_t smem_fb  = sizeof(MoeFc1Bm80Smem);
-        if (!ensure_moe_smem_optin(reinterpret_cast<const void*>(moe_v7_fc1_2xc_prewht_bm80_kernel<COMPACT>), smem_pre) ||
+        const void* pre_kernel = reinterpret_cast<const void*>(moe_v7_fc1_2xc_prewht_bm80_kernel<COMPACT>);
+#if KIMI_PREFILL_ALPHA_ON_WEIGHTS
+        if (sc.scale_block_accum) {
+            pre_kernel = reinterpret_cast<const void*>(moe_v7_fc1_2xc_prewht_bm80_kernel<COMPACT, true>);
+        }
+#endif
+        if (!ensure_moe_smem_optin(pre_kernel, smem_pre) ||
             !ensure_moe_smem_optin(reinterpret_cast<const void*>(moe_v7_fc1_2xc_shx_bm80_kernel<COMPACT>), smem_fb)) {
             return false;
         }
         __half* x_wht_f16 = reinterpret_cast<__half*>(out_accum);
         const uint32_t pre_blocks = (M * 28u + 7u) >> 3u;
         moe_v7_pre_wht128_kernel<<<pre_blocks, 256, 0, stream>>>(x_latent, sign_meta, x_wht_f16, M);
-        moe_v7_fc1_2xc_prewht_bm80_kernel<COMPACT><<<fc1_blocks, 512, smem_pre, stream>>>(
-            x_wht_f16, sign_meta, moe_blobs, sc.sorted_tok, sc.tiles_fc1, sc.d_num_tiles,
-            sc.d_work_ctrs, sc.down_pre_btab, MOE_V7_SUB_STRIDE_U32);
+#if KIMI_PREFILL_ALPHA_ON_WEIGHTS
+        if (sc.scale_block_accum) {
+            moe_v7_fc1_2xc_prewht_bm80_kernel<COMPACT, true><<<fc1_blocks, 512, smem_pre, stream>>>(
+                x_wht_f16, sign_meta, moe_blobs, sc.sorted_tok, sc.tiles_fc1, sc.d_num_tiles,
+                sc.d_work_ctrs, sc.down_pre_btab, MOE_V7_SUB_STRIDE_U32);
+        } else
+#endif
+        {
+            moe_v7_fc1_2xc_prewht_bm80_kernel<COMPACT><<<fc1_blocks, 512, smem_pre, stream>>>(
+                x_wht_f16, sign_meta, moe_blobs, sc.sorted_tok, sc.tiles_fc1, sc.d_num_tiles,
+                sc.d_work_ctrs, sc.down_pre_btab, MOE_V7_SUB_STRIDE_U32);
+        }
         // Zero-host-sync fail-closed fallback (exits on instruction 1 when sign_in_ok != 0):
         moe_v7_fc1_2xc_shx_bm80_kernel<COMPACT><<<fc1_blocks, 512, smem_fb, stream>>>(
             x_latent, moe_blobs, sc.sorted_tok, sc.tiles_fc1, sc.d_num_tiles,

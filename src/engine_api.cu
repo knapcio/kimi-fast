@@ -585,6 +585,10 @@ struct EngineInit {
         eng->opt_kda_inter48 = true;
         eng->opt_moe_prewht_fc1 = true;
         eng->opt_moe_postwht_4pass = true;
+#if KIMI_PREFILL_ALPHA_ON_WEIGHTS
+        eng->pf_v7_ws.moe_sc.scale_block_accum =
+            kimi::prefill_alpha_active(enable_turbo != 0u, eng->use_prefill_v7, eng->opt_moe_prewht_fc1);
+#endif
 #endif
         kimi::set_mla_multirow_enabled(true);
 
@@ -1335,6 +1339,9 @@ struct EngineInit {
 #endif
 #if defined(KIMI_HAS_PREFILL_V7) && KIMI_PACKED_PREFILL
         local_d.config_flags |= kimi::kStartupConfigPackedPrefill;
+#endif
+#if defined(KIMI_HAS_PREFILL_V7) && KIMI_PREFILL_ALPHA_ON_WEIGHTS
+        kimi::startup_digest_prefill_alpha(local_d, eng->pf_v7_ws.moe_sc.scale_block_accum);
 #endif
         // Build switches that change the C=1 sharded pass's KV gather payloads (remote_kv_cache.h).
         if (kimi::rkv::kEnabled) local_d.config_flags |= kimi::kStartupConfigRemoteKvCache;

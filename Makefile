@@ -43,7 +43,9 @@ LDFLAGS   := -L$(CUDA_LIB) -lcuda -libverbs -lpthread -lgomp
 #   make EXTRA_CXXFLAGS=-DKIMI_SHORT_SUFFIX_DECODE_PASS=1 (C=1 sharded suffixes of 1..16 tokens use decode
 #        arithmetic, split at page boundaries; StartupDigest use_prefill_v7 bit 3 (a distinct NVMe fingerprint) and
 #        decision-policy bit 9; default 0; build/test_kda_ares_parity --short-suffix, build/test_v8_batch --short-suffix-mesh)
-#   make EXTRA_CXXFLAGS=-DKIMI_PREFILL_ONE_PASS=0   (one C=1 prefill pass per follow-up turn, KDA checkpoints taken
+#   make EXTRA_CXXFLAGS=-DKIMI_PREFILL_ALPHA_ON_WEIGHTS=1 (--turbo only, other arithmetic: the pre-WHT MoE FC1 scales
+#        each FP32 K-block partial by alpha instead of the FP16 token fragments; StartupDigest use_prefill_v7 bit 2,
+#        inside the NVMe fingerprint; default 0; not with KIMI_PREFILL_TILE_REUSE (#error); test_prefill_v7 test 23)#   make EXTRA_CXXFLAGS=-DKIMI_PREFILL_ONE_PASS=0   (one C=1 prefill pass per follow-up turn, KDA checkpoints taken
 #        inside the pass: 0 = the chunk plan for every pass; default 1; sched_v7/prefill_plan.h)
 #   make EXTRA_CXXFLAGS=-DKIMI_PREFILL_ONE_PASS_FORCE_REDO=1 (test only: every N-th merged
 #        pass is redone with the chunk plan; outputs must equal the chunk-plan build; default 0 = compiled out)
@@ -236,7 +238,7 @@ build:
 
 # Rewritten only when EXTRA_CXXFLAGS differs from the last build, so objects rebuild exactly on a flag change.
 $(FLAGS_STAMP): FORCE | build
-	@printf '%s\n' '$(EXTRA_CXXFLAGS)' | cmp -s - $@ || printf '%s\n' '$(EXTRA_CXXFLAGS)' > $@
+	@printf '%s\n' "$$EXTRA_CXXFLAGS" | cmp -s - $@ || printf '%s\n' "$$EXTRA_CXXFLAGS" > $@
 FORCE:
 
 # Sub-builds with build switches (dspark_tree, ctx_v6, comm_v5, sched_v7, prefill_v7) all work the same way: the

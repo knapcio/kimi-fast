@@ -121,6 +121,18 @@ constexpr uint32_t startup_dspark_down_flags(bool dspark, kimi_v7::DownBuild mod
            (mode == kimi_v7::DownBuild::Checked ? kStartupConfigDownCheck : 0u);
 }
 
+// use_prefill_v7 bit 2, KIMI_PREFILL_ALPHA_ON_WEIGHTS active (--turbo, prefill v7, pre-WHT FC1): other FC1 arithmetic,
+// so it is compared at startup and stays inside the NVMe fingerprint.
+constexpr uint32_t kStartupPrefillAlphaOnWeights = 1u << 2;
+
+constexpr bool prefill_alpha_active(bool turbo, bool prefill_v7, bool prewht_fc1) {
+    return turbo && prefill_v7 && prewht_fc1;
+}
+
+inline void startup_digest_prefill_alpha(StartupDigest& d, bool scale_block_accum) {
+    if (scale_block_accum) d.use_prefill_v7 |= kStartupPrefillAlphaOnWeights;
+}
+
 constexpr size_t kStartupDigestFingerprintBytes = offsetof(StartupDigest, horizon_step_ms_bits);
 static_assert(kStartupDigestFingerprintBytes == 136u, "the NVMe fingerprint covers exactly the KIMIV807 layout");
 static_assert(offsetof(StartupDigest, spec_beam_passes) == 40u && offsetof(StartupDigest, spec_dyn_m8_bits) == 120u &&

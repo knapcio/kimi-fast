@@ -67,6 +67,11 @@ static_assert(std::is_integral<std::remove_cv_t<decltype(KIMI_PREFILL_DOWN_LOCAL
 static_assert(!KIMI_PREFILL_SUPERCHUNK_CHECK || KIMI_PREFILL_SUPERCHUNK,
               "super-chunk checking requires super-chunks");
 
+// In --turbo pre-WHT FC1, scale each FP32 K-block partial after its eight MMAs.
+#ifndef KIMI_PREFILL_ALPHA_ON_WEIGHTS
+#define KIMI_PREFILL_ALPHA_ON_WEIGHTS 0
+#endif
+
 namespace kimi_v7 {
 
 static constexpr uint32_t MOE_V7_BM              = 128u;
@@ -148,6 +153,9 @@ struct MoeV7Scratch {
     uint32_t*    ref_mark        = nullptr;  // [65536 + 4] claim bits of the list check, then one launch's results
 #endif
     uint32_t     tile_out_rows = 0u;
+#if KIMI_PREFILL_ALPHA_ON_WEIGHTS
+    bool scale_block_accum = false;  // Engine arithmetic mode, retained across scratch allocation.
+#endif
     size_t       total_bytes   = 0u;
 
 #if KIMI_PREFILL_DOWN_TWO_PASS && KIMI_PREFILL_DOWN_TWO_PASS_CHECK

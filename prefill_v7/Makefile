@@ -62,7 +62,7 @@ $(FLAGS_STAMP): FORCE | build
 FORCE:
 
 MOE_LAYOUT_HDRS := ../include/kimi_moe_layout.cuh ../include/kimi_moe_compact_scales.h
-build/moe_prefill_v7.o build/test_prefill_v7: moe_down_plan.h
+build/moe_prefill_v7.o build/test_prefill_v7: moe_down_plan.h moe_prewht_mma.cuh
 
 build/%.o: %.cu %.cuh ../include/kimi_fast.h ../include/kimi_ptx.cuh ../include/kimi_kernels.cuh ../include/kimi_turbo.cuh ../include/kimi_z2b_hooks.cuh $(MOE_LAYOUT_HDRS) $(FLAGS_STAMP) | build
 	$(NVCC) $(NVCCFLAGS) -c $< -o $@
@@ -74,7 +74,7 @@ build/moe_ab_reuse.o: AB_FLAGS := -DKIMI_MOE_AB_NS=moe_ab_reuse -DKIMI_PREFILL_T
 build/moe_ab_rowt.o:  AB_FLAGS := -DKIMI_MOE_AB_NS=moe_ab_rowt  -DKIMI_PREFILL_TILE_REUSE=0 -DKIMI_PREFILL_DOWN_TRANSPOSED=1 -DKIMI_PREFILL_DOWN_LOCAL_AGG=0
 build/moe_ab_both.o:  AB_FLAGS := -DKIMI_MOE_AB_NS=moe_ab_both  -DKIMI_PREFILL_TILE_REUSE=1 -DKIMI_PREFILL_DOWN_TRANSPOSED=1 -DKIMI_PREFILL_DOWN_LOCAL_AGG=0
 build/moe_ab_lagg.o:  AB_FLAGS := -DKIMI_MOE_AB_NS=moe_ab_lagg  -DKIMI_PREFILL_TILE_REUSE=0 -DKIMI_PREFILL_DOWN_TRANSPOSED=0 -DKIMI_PREFILL_DOWN_LOCAL_AGG=1
-$(MOE_AB_OBJS): build/moe_ab_%.o: test_moe_ab.cu test_moe_ab.cuh moe_prefill_v7.cu moe_prefill_v7.cuh moe_down_plan.h ../include/kimi_fast.h ../include/kimi_ptx.cuh $(MOE_LAYOUT_HDRS) | build
+$(MOE_AB_OBJS): build/moe_ab_%.o: test_moe_ab.cu test_moe_ab.cuh moe_prefill_v7.cu moe_prefill_v7.cuh moe_down_plan.h moe_prewht_mma.cuh ../include/kimi_fast.h ../include/kimi_ptx.cuh $(MOE_LAYOUT_HDRS) | build
 	$(NVCC) $(NVCCFLAGS_AB) $(AB_FLAGS) -c $< -o $@
 
 build/test_down_local_agg_ab: test_down_local_agg_ab.cu test_moe_ab.cuh moe_prefill_v7.cuh build/moe_ab_rowt.o build/moe_ab_lagg.o | build
@@ -87,16 +87,16 @@ build/libkimi_prefill_v7.a: $(V7_OBJS) | build
 	$(AR) rcs $@ $(V7_OBJS)
 
 build/ref_dense_fp8.o: ../src/kernels_dense_fp8.cu $(REF_HDRS) | build
-	$(NVCC) -O3 -std=c++17 -gencode arch=$(ARCH),code=$(CODE) -I../include --expt-relaxed-constexpr -Xcompiler -fPIC -c $< -o $@
+	$(NVCC) -O3 -std=c++17 -gencode arch=$(ARCH),code=$(CODE) -I../include --expt-relaxed-constexpr -Xcompiler -fPIC $(EXTRA_CXXFLAGS) -c $< -o $@
 
 build/ref_kda_mla.o: ../src/kernels_kda_mla.cu $(REF_HDRS) | build
-	$(NVCC) -O3 -std=c++17 -gencode arch=$(ARCH),code=$(CODE) -I../include --expt-relaxed-constexpr -Xcompiler -fPIC -c $< -o $@
+	$(NVCC) -O3 -std=c++17 -gencode arch=$(ARCH),code=$(CODE) -I../include --expt-relaxed-constexpr -Xcompiler -fPIC $(EXTRA_CXXFLAGS) -c $< -o $@
 
 build/ref_v5_kda_mla.o: ../kernels_v5/kda_mla_v5.cu ../kernels_v5/kda_mla_v5.cuh $(REF_HDRS) | build
-	$(NVCC) -O3 -std=c++17 -gencode arch=$(ARCH),code=$(CODE) -I../include -I../kernels_v5 --expt-relaxed-constexpr -Xcompiler -fPIC -c $< -o $@
+	$(NVCC) -O3 -std=c++17 -gencode arch=$(ARCH),code=$(CODE) -I../include -I../kernels_v5 --expt-relaxed-constexpr -Xcompiler -fPIC $(EXTRA_CXXFLAGS) -c $< -o $@
 
 build/ref_loader.o: ../src/kimi_loader.cpp $(REF_HDRS) | build
-	$(CXX) $(CXXFLAGS) -ffunction-sections -fdata-sections -c $< -o $@
+	$(CXX) $(CXXFLAGS) $(EXTRA_CXXFLAGS) -ffunction-sections -fdata-sections -c $< -o $@
 
 # Switch-specific test objects of build/test_prefill_v7 (only when EXTRA_CXXFLAGS turns the switch on, so the
 # default test binary is unchanged). $(call kimi_switch_on,NAME): see ../Makefile.

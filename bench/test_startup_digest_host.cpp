@@ -295,6 +295,34 @@ void test_fingerprint_pinned() {
           fingerprint_crc(d), kDefaultFingerprintCrc);
 }
 
+void test_prefill_alpha_digest() {
+    std::printf("[TEST] Turbo prefill FC1 arithmetic separates wire and NVMe keys\n");
+    const StartupDigest base = default_build_digest();
+    for (bool turbo : {false, true}) {
+        for (bool v7 : {false, true}) {
+            for (bool prewht : {false, true}) {
+                if (turbo && v7 && prewht) continue;
+                StartupDigest legacy = base;
+                if (turbo) legacy.sched_ready |= 1u << 15;
+                if (!v7) legacy.use_prefill_v7 &= ~1u;
+                if (!prewht) legacy.sched_ready &= ~(1u << 13);
+                StartupDigest off = legacy;
+                kimi::startup_digest_prefill_alpha(off, kimi::prefill_alpha_active(turbo, v7, prewht));
+                CHECK(std::memcmp(&off, &legacy, sizeof(off)) == 0 && fingerprint_crc(off) == fingerprint_crc(legacy),
+                      "inactive alpha changes agreement or NVMe key (turbo=%d v7=%d prewht=%d)", turbo, v7, prewht);
+            }
+        }
+    }
+    StartupDigest turbo = base;
+    turbo.sched_ready |= 1u << 15;
+    StartupDigest on = turbo;
+    kimi::startup_digest_prefill_alpha(on, kimi::prefill_alpha_active(true, true, true));
+    CHECK(on.config_flags == turbo.config_flags, "alpha changes config_flags");
+    CHECK((on.use_prefill_v7 ^ turbo.use_prefill_v7) == (1u << 2), "missing alpha arithmetic bit");
+    CHECK(!same_fingerprint_input(turbo, on) && fingerprint_crc(turbo) != fingerprint_crc(on),
+          "old and new turbo arithmetic share an NVMe key");
+}
+
 void test_fingerprint_invariance() {
     std::printf("[TEST] NVMe fingerprint ignores decode-only and startup-only settings\n");
     const StartupDigest base = default_build_digest();
@@ -512,6 +540,7 @@ int main() {
     test_fingerprint_pinned();
     test_short_suffix_fingerprint();
     test_fingerprint_invariance();
+    test_prefill_alpha_digest();
     test_cache_pool_tokens_transport_only();
     test_default_vs_variant_builds();
     test_router_row_modes();
