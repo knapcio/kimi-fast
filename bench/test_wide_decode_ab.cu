@@ -298,7 +298,9 @@ bool run_moe_section(int runs, L2Flusher& fl, cudaStream_t st) {
             CK(cudaMemsetAsync(d_o1, 0xAA, size_t(M) * KIMI_ROUTED_HIDDEN * 4u, st));
             CK(cudaMemsetAsync(d_o2, 0xFF, size_t(M) * KIMI_ROUTED_HIDDEN * 4u, st));
             run_arm(0, d_o0);
+            CK(cudaMemsetAsync(wht->x_wht, 0xFF, size_t(M) * KIMI_ROUTED_HIDDEN * sizeof(float), st));
             run_arm(1, d_o1);
+            CK(cudaMemsetAsync(wht->x_wht, 0x7F, size_t(M) * KIMI_ROUTED_HIDDEN * sizeof(float), st));
             run_arm(2, d_o2);
             CK(cudaStreamSynchronize(st));
 
@@ -408,28 +410,49 @@ bool run_dense_section(int runs, L2Flusher& fl, cudaStream_t st) {
                 };
                 time_arms<2>(fn, runs, false, fl, st, warm);
                 time_arms<2>(fn, runs, true, fl, st, cold);
-                std::printf("  Z2B %-15s M=%2u | warm ks8_ser %6.1f  ks4_1p %6.1f (%+5.1f%%) | cold ks8_ser %6.1f  ks4_1p %6.1f (%+5.1f%%) %s\n",
+                const char* tag = (M <= KIMI_MAX_DECODE_M) ? "ks8_ctrl" : "ks4_1p";
+                std::printf("  Z2B %-15s M=%2u | warm ks8_ser %6.1f  %-8s %6.1f (%+5.1f%%) | cold ks8_ser %6.1f  %-8s %6.1f (%+5.1f%%) %s\n",
                             sh.name, M,
-                            warm[0].med, warm[1].med, 100.0 * (warm[1].med - warm[0].med) / std::max(warm[0].med, 1e-3f),
-                            cold[0].med, cold[1].med, 100.0 * (cold[1].med - cold[0].med) / std::max(cold[0].med, 1e-3f),
+                            warm[0].med, tag, warm[1].med, 100.0 * (warm[1].med - warm[0].med) / std::max(warm[0].med, 1e-3f),
+                            cold[0].med, tag, cold[1].med, 100.0 * (cold[1].med - cold[0].med) / std::max(cold[0].med, 1e-3f),
                             ok ? "OK" : "FAIL");
             }
             z2b_free_device_tensor(zdev);
         }
 
-        // MXFP8 GEMV multi-tile vs Prefill GEMM crossover
+        // MXFP8 wide GEMV (0-ULP vs consecutive <=16-row narrow GEMVs) vs Prefill GEMM timing & numerical check
+        uint16_t* d_ref_narrow = nullptr;
+        CK(cudaMalloc(&d_ref_narrow, size_t(MAX_M) * sh.N * 2u));
         for (uint32_t M : {16u, 32u, 48u, 64u}) {
             Fp8Seg seg{d_w, d_ws, reinterpret_cast<__nv_bfloat16*>(d_o0), sh.N};
             CK(cudaMemsetAsync(d_o0, 0x7F, size_t(M) * sh.N * 2u, st));
             CK(cudaMemsetAsync(d_o1, 0xFF, size_t(M) * sh.N * 2u, st));
+            CK(cudaMemsetAsync(d_ref_narrow, 0xAA, size_t(M) * sh.N * 2u, st));
             bool ok = launch_mxfp8_gemv_multi(d_xq, d_xs, &seg, 1u, sh.K, nullptr, M, nullptr, st, false) &&
                       launch_mxfp8_prefill_gemm(d_xq, d_xs, d_w, d_ws, reinterpret_cast<__nv_bfloat16*>(d_o1),
                                                 M, sh.N, sh.K, st, false);
+            for (uint32_t r0 = 0u; r0 < M; r0 += KIMI_MAX_DECODE_M) {
+                uint32_t rm = std::min(KIMI_MAX_DECODE_M, M - r0);
+                Fp8Seg nseg{d_w, d_ws, reinterpret_cast<__nv_bfloat16*>(d_ref_narrow + size_t(r0) * sh.N), sh.N};
+                ok &= launch_mxfp8_gemv_multi(d_xq + size_t(r0) * sh.K, d_xs + size_t(r0) * (sh.K >> 5u),
+                                              &nseg, 1u, sh.K, nullptr, rm, nullptr, st, false);
+            }
             CK(cudaStreamSynchronize(st));
-            std::vector<uint16_t> ho0(size_t(M) * sh.N), ho1(size_t(M) * sh.N);
+            std::vector<uint16_t> ho0(size_t(M) * sh.N), ho1(size_t(M) * sh.N), href(size_t(M) * sh.N);
             CK(cudaMemcpy(ho0.data(), d_o0, ho0.size() * 2u, cudaMemcpyDeviceToHost));
             CK(cudaMemcpy(ho1.data(), d_o1, ho1.size() * 2u, cudaMemcpyDeviceToHost));
-            ok &= bytes_equal("MXFP8 GEMV vs Prefill GEMM", ho0, ho1);
+            CK(cudaMemcpy(href.data(), d_ref_narrow, href.size() * 2u, cudaMemcpyDeviceToHost));
+            ok &= bytes_equal("wide MXFP8 GEMV vs narrow <=16 GEMV", href, ho0);
+            std::vector<float> f0(ho0.size()), f1(ho1.size());
+            for (size_t i = 0; i < ho0.size(); i++) {
+                __nv_bfloat16 b0, b1;
+                std::memcpy(&b0, &ho0[i], 2u);
+                std::memcpy(&b1, &ho1[i], 2u);
+                f0[i] = __bfloat162float(b0);
+                f1[i] = __bfloat162float(b1);
+            }
+            Err epf = compare_f32(f0, f1);
+            ok &= (epf.nonfin == 0u && epf.rel_l2 < 1e-2);
             all_ok &= ok;
 
             Stats warm[2], cold[2];
@@ -440,12 +463,13 @@ bool run_dense_section(int runs, L2Flusher& fl, cudaStream_t st) {
             };
             time_arms<2>(fn, runs, false, fl, st, warm);
             time_arms<2>(fn, runs, true, fl, st, cold);
-            std::printf("  FP8 %-15s M=%2u | warm gemv %6.1f  pf_gemm %6.1f (%+5.1f%%) | cold gemv %6.1f  pf_gemm %6.1f (%+5.1f%%) %s\n",
-                        sh.name, M,
+            std::printf("  FP8 %-15s M=%2u | pf_rel=%.2e | warm gemv %6.1f  pf_gemm %6.1f (%+5.1f%%) | cold gemv %6.1f  pf_gemm %6.1f (%+5.1f%%) %s\n",
+                        sh.name, M, epf.rel_l2,
                         warm[0].med, warm[1].med, 100.0 * (warm[1].med - warm[0].med) / std::max(warm[0].med, 1e-3f),
                         cold[0].med, cold[1].med, 100.0 * (cold[1].med - cold[0].med) / std::max(cold[0].med, 1e-3f),
                         ok ? "OK" : "FAIL");
         }
+        cudaFree(d_ref_narrow);
 
         cudaFree(d_xq); cudaFree(d_xs); cudaFree(d_w); cudaFree(d_ws);
         cudaFree(d_o0); cudaFree(d_o1);
