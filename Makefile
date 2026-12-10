@@ -142,7 +142,9 @@ STACK151_TURBO_FLAGS    := -DKIMI_TURBO_CMS_WIDE=1 -DKIMI_TURBO_BATCH_EDV=1 -DKI
 # FP8 FC1 on the rest) and KIMI_TURBO_FC1_BTAB with KIMI_TURBO_BATCH_EDV / KIMI_MOE_FC1_DBUF / KIMI_MOE_DOWN_Q1417.
 #   make 'EXTRA_CXXFLAGS=$(STACK151_SIEVED_FLAGS) $(P151_TURBO_FLAGS)' build/libkimi_fast.so
 P151_TURBO_FLAGS        := $(STACK151_TURBO_FLAGS) -DKIMI_TURBO_MLA_TC=1 -DKIMI_TURBO_DSA_TC=1 -DKIMI_TURBO_KDA_FP16=1 \
-                           -DKIMI_TURBO_FC1_BTAB=1 -DKIMI_TURBO_PREFILL_DYNK=1
+                           -DKIMI_TURBO_PREFILL_DYNK=1
+# KIMI_TURBO_FC1_BTAB is out of the list: on one GB10 its test failed 4 cases and the kernel ran about 65 % slower
+# than the exact FC1 (523 -> 879 us at M=16), so it is not built into the package.
 # A change of EXTRA_CXXFLAGS rebuilds the objects (build/extra_cxxflags.stamp).
 EXTRA_CXXFLAGS ?=
 NVCCFLAGS += $(EXTRA_CXXFLAGS)

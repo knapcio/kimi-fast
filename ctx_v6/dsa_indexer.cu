@@ -32,6 +32,15 @@
 #ifndef KIMI_TURBO_DSA_TC
 #define KIMI_TURBO_DSA_TC 0
 #endif
+// Largest local key count (this rank's pages x 256) scored by the tensor-core kernel; the A/B test lifts the limit
+// so that it keeps timing the kernel itself at every size.
+#ifndef KIMI_TURBO_DSA_TC_MAX_LOCAL_KEYS
+#ifdef KIMI_DSA_TC_AB_TEST
+#define KIMI_TURBO_DSA_TC_MAX_LOCAL_KEYS 0xffffffffu
+#else
+#define KIMI_TURBO_DSA_TC_MAX_LOCAL_KEYS 65536u
+#endif
+#endif
 
 #if KIMI_TURBO_DSA_TC || defined(KIMI_DSA_TC_AB_TEST)
 #include "../include/kimi_ptx.cuh"
@@ -2628,16 +2637,22 @@ static KimiFastStatus launch_dsa_strided_pipeline(
     if (max_blks > cap_blks) return KIMI_FAST_ERR_OOM;
 
     dim3 g_score(max_blks, total_rows);
+    bool use_tc = false;
 #if KIMI_TURBO_DSA_TC
+    // The tensor-core scorer runs 128 threads x 2 blocks per SM (8 warps; 41 KB of shared memory per block) against
+    // the tree scorer's 16 warps, so once the local keys leave L2 it no longer hides the DRAM latency: measured on
+    // one GB10 with 6 rows, 32,768 local keys -26..-41 %, 131,072 local keys +16..+18 %. Above the limit the
+    // bit-exact tree scorer runs. The count is this rank's keys (max_blks pages), about a sixth of the context.
     if constexpr (TensorCore) {
-        dsa_strided_tc_score_kernel<Batched><<<g_score, 128, 0, stream>>>(
+        use_tc = uint64_t(max_blks) * CTX_V6_PAGE_TOKENS <= uint64_t(KIMI_TURBO_DSA_TC_MAX_LOCAL_KEYS);
+        if (use_tc) dsa_strided_tc_score_kernel<Batched><<<g_score, 128, 0, stream>>>(
             d_dsa_layer_base, dsa_page_stride_elems, max_local_pages,
             d_seq_descs, d_row_seq_map, num_seqs, single_desc,
             d_q_idx, d_head_w_bf16, d_head_w_f32,
             total_rows, max_keys_cap, d_scr_scores, d_scr_pos, d_scr_slots);
-    } else
+    }
 #endif
-    dsa_strided_batched_score_kernel<Batched, (KIMI_DSA_KEY_REGS != 0), (KIMI_DSA_SCORE_TREE != 0)>
+    if (!use_tc) dsa_strided_batched_score_kernel<Batched, (KIMI_DSA_KEY_REGS != 0), (KIMI_DSA_SCORE_TREE != 0)>
         <<<g_score, 256, 0, stream>>>(
         d_dsa_layer_base, dsa_page_stride_elems, max_local_pages,
         d_seq_descs, d_row_seq_map, num_seqs, single_desc,

@@ -402,6 +402,9 @@ int main(int argc, char** argv) {
     Rng rng(303);
     const DsaCase cases[] = {
         {"rows=6  kv=32768  (ref 40 us)",   {{6u, 32768u, true, true}}},
+        {"rows=6  kv=49152",                {{6u, 49152u, true, true}}},
+        {"rows=6  kv=65536",                {{6u, 65536u, true, true}}},
+        {"rows=6  kv=98304",                {{6u, 98304u, true, true}}},
         {"rows=6  kv=131072 (ref 115 us)",  {{6u, 131072u, true, true}}},
         {"rows=16 kv=32768",                {{16u, 32768u, true, false}}},
         {"C=4 4x4 mixed + dead page + tail", {{4u, 4096u, true, true, true}, {4u, 16421u, true, false, false},
