@@ -1841,15 +1841,27 @@ struct KimiEngine {
     cudaError_t check_mirror_append(const uint32_t* pages, uint32_t start, uint32_t count, cudaStream_t st);
     void check_mirror_selection(uint32_t layer, uint32_t first, uint32_t rows, cudaStream_t st);
 #endif
+    uint64_t mirror_reservation_bytes() const {
+        if (!sharded_kv || !rdma_enabled || comm_mem.loopback_mode != 0u || cfg.world_size <= 1u ||
+            max_context_tokens <= mla_mirror::first_length) return 0u;
+#if KIMI_MLA_RANK_PARTIAL_LSE
+        if (cfg.world_size == KIMI_TP_RANKS) return 0u;
+#endif
+        return mla_mirror::bytes(uint32_t(ctx_pools.size()));
+    }
     void reserve_mirror_host_state();
-    uint32_t plan_mirror_fill(const uint32_t* pages, uint32_t rows, cudaStream_t st);
+    uint32_t plan_mirror_fill(uint32_t first, uint32_t rows, cudaStream_t st);
     void fill_mirror_layer(const __nv_bfloat16* base, uint64_t stride, uint32_t max_pages,
                            uint32_t layer, uint32_t peak, cudaStream_t st);
 #endif
     KimiFastStatus attend_wide_gathered_mla(const __nv_bfloat16* pages, uint64_t stride,
         uint32_t local_pages, CtxV6BatchGatheredSeqDesc* descs, uint32_t seq, uint32_t seqs,
         uint32_t first_row, uint32_t rows, uint32_t committed, uint32_t peak_tokens, bool dsa, cudaStream_t st,
-        CtxV6MlaScratch* scratch);
+        CtxV6MlaScratch* scratch
+#if KIMI_MLA_LOCAL_MIRROR
+        , uint32_t copy_sid = SCHED_INVALID_SEQ, uint32_t layer = 0u, uint32_t mirror_bound = 0u
+#endif
+        );
     KimiFastStatus attend_c1_selected_mla(const __nv_bfloat16* pages, uint64_t stride, uint32_t layer,
                                          uint32_t rows, cudaStream_t st);
     void build_c1_sharded_descs(const uint32_t* ancestor_mask, uint32_t layers, cudaStream_t st

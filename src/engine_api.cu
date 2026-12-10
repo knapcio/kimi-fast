@@ -1179,6 +1179,9 @@ struct EngineInit {
             sc.usable_mem_bytes       = 128ull << 30;
             sc.model_precision_id     = 0x4B33314B315035ull ^ uint64_t(eng->num_layers);
 
+#if KIMI_MLA_LOCAL_MIRROR
+            const uint64_t mirror_bytes = eng->mirror_reservation_bytes();
+#endif
             // Node RAM OOM guard (default 116 GiB ceiling on 128 GB DGX Spark):
             // computes exact sched_v7 slab + weights + peak prefill/batch lazy workspaces!
             SchedPhysicalPlan plan{};
@@ -1278,8 +1281,7 @@ struct EngineInit {
                                    )
                     ? kimi::rkv::ArenaView::arena_bytes(uint32_t(eng->ctx_pools.size())) : 0ull;
 #if KIMI_MLA_LOCAL_MIRROR
-                if (sc.world_size > 1u && eng->max_context_tokens > kimi::mla_mirror::first_length)
-                    est_rkv += kimi::mla_mirror::bytes(uint32_t(eng->ctx_pools.size()));
+                est_rkv += mirror_bytes;
 #endif
                 const uint64_t est_transport =
 #if defined(KIMI_HAS_PREFILL_V7) && KIMI_PACKED_PREFILL
@@ -1315,9 +1317,14 @@ struct EngineInit {
                                       est_legacy + est_batch + est_pipe + plan.kda_slab_bytes + plan.arena_and_tables_bytes +
                                       sc.repl_kv_pages * plan.local_total_page_bytes;
                 const uint64_t per_local_page = plan.local_total_page_bytes;
+#if KIMI_MLA_LOCAL_MIRROR
+                const uint64_t min_local_pages = kimi::mla_mirror::min_local_kv_pages(
+                    mirror_bytes ? kimi::mla_mirror::first_length : 0u, sc.world_size);
+#elif defined(KIMI_HAS_PREFILL_V7) && KIMI_PREFILL_SUPERCHUNK
+                const uint64_t min_local_pages = (16u + sc.world_size - 1u) / sc.world_size;
+#endif
 #if defined(KIMI_HAS_PREFILL_V7) && KIMI_PREFILL_SUPERCHUNK
                 uint64_t super_growth = uint64_t(mesh_super_mib) << 20;
-                const uint64_t min_local_pages = (16u + sc.world_size - 1u) / sc.world_size;
                 const bool fits = est_total + super_growth <= NODE_RAM_CEILING ||
                     (!env_pool_toks && per_local_page &&
                      base_fixed + super_growth + min_local_pages * per_local_page <= NODE_RAM_CEILING);
@@ -1332,6 +1339,16 @@ struct EngineInit {
                 ram_plan_lazy    = est_graphs + est_pf_v7 + est_pf_ws + est_batch + draft_growth;
                 ram_plan_ceiling = NODE_RAM_CEILING;
                 if (est_total > NODE_RAM_CEILING) {
+#if KIMI_MLA_LOCAL_MIRROR
+                    // Fixed reservations survive automatic KV pool sizing. Leave enough pages to enter the window.
+                    if (mirror_bytes && (env_pool_toks || !per_local_page ||
+                        base_fixed + min_local_pages * per_local_page > NODE_RAM_CEILING)) {
+                        std::fprintf(stderr, "[kimi_fast r%u] RAM plan cannot fit %.3f MiB MLA mirror and KV pool\n",
+                                     cfg->rank, double(mirror_bytes) / (1u << 20));
+                        delete eng;
+                        return KIMI_FAST_ERR_OOM;
+                    }
+#endif
                     if (env_pool_toks > 0ull || base_fixed >= NODE_RAM_CEILING || per_local_page == 0ull) {
                         std::fprintf(stderr, "[kimi_fast r%u] Pool OOM guard triggered: est_total=%.2f GiB > %llu GiB "
                                      "(kv_pool=%u, sharded=%d, world=%u, kda_slots=%u)\n",
@@ -1372,6 +1389,14 @@ struct EngineInit {
 #endif
 #if defined(KIMI_HAS_PREFILL_V7) && KIMI_DSA_PERSIST_BOUNDS
             plan_optional_bounds(sc.world_size);
+#endif
+#if KIMI_MLA_LOCAL_MIRROR
+            if (mirror_bytes && !ram_plan_ok) {
+                std::fprintf(stderr, "[kimi_fast r%u] no memory plan for %.3f MiB MLA mirror\n",
+                             cfg->rank, double(mirror_bytes) / (1u << 20));
+                delete eng;
+                return KIMI_FAST_ERR_OOM;
+            }
 #endif
             sc.admission_context = eng->kv_admission_cap ? eng->max_context_tokens : 0u;
             if (sched_v7_init(&sc, &eng->sched) != SCHED_OK) {
@@ -1414,7 +1439,7 @@ struct EngineInit {
             // every legal combination distinct.
             local_d.spec_beam_passes      = kimi::startup_digest_spec_passes(lib_passes, lib_band_lo, lib_band_hi);
             local_d.dspark_nvfp4          = dspark_2pass_c0_bits;
-            local_d.dspark_dinkelbach     = 0u;
+            local_d.mla_mirror_window     = 0u;
             local_d.sam_enabled           = eng->sam_enabled ? 1u : 0u;
             local_d.sam_bypass            = eng->sam_bypass_enabled ? 1u : 0u;
             local_d.sam_ready             = (eng->sam_ctx != nullptr) ? 1u : 0u;
@@ -1597,6 +1622,8 @@ struct EngineInit {
 #endif
         // Build switches that change the C=1 sharded pass's KV gather payloads (remote_kv_cache.h).
 #if KIMI_MLA_LOCAL_MIRROR
+        local_d.mla_mirror_window = kimi::startup_digest_mirror_window(kimi::mla_mirror::first_length,
+                                                                      kimi::mla_mirror::capacity);
         local_d.switch_flags |= kimi::kStartupSwitchMlaMirror;
         if (KIMI_MLA_LOCAL_MIRROR_CHECK) local_d.switch_flags |= kimi::kStartupSwitchMlaMirrorCheck;
 #endif
@@ -2209,8 +2236,8 @@ struct EngineInit {
             }
             if (host_ok) eng->session.reserve(session_cap);
 #if KIMI_MLA_LOCAL_MIRROR
-            if (host_ok && reserve_arena && eng->sharded_kv && eng->max_context_tokens > kimi::mla_mirror::first_length)
-                eng->reserve_mirror_host_state();
+            if (eng->mirror_reservation_bytes() && !reserve_arena) host_ok = false;
+            if (host_ok && reserve_arena && eng->sharded_kv) eng->reserve_mirror_host_state();
 #endif
 #if KIMI_LONE_DECODER_FAST_PATH
             if (host_ok && eng->cfg.rank == 0u) {
@@ -2310,6 +2337,14 @@ struct EngineInit {
         if ((!(all_ready & kDsaBoundsVote) || !(all_ready & kDsaBoundsCheckVote)) && eng->use_prefill_v7 && eng->sharded_kv)
             std::fprintf(stderr, "[dsa-bounds-check r%u] verification disabled by startup vote\n", cfg->rank);
 #endif
+#endif
+#if KIMI_MLA_LOCAL_MIRROR
+        if (!cfg->rank && eng->mirror_reservation_bytes()) {
+            std::fprintf(stderr, "[mla-mirror] %s %.3f MiB/rank for %u..%u committed tokens\n",
+                         all_ready & 1u ? "reserved" : "failed to reserve arena including",
+                         double(eng->mirror_reservation_bytes()) / (1u << 20),
+                         kimi::mla_mirror::first_length, kimi::mla_mirror::capacity);
+        }
 #endif
         if (!(all_ready & 1u)) {
             std::fprintf(stderr, "[kimi_fast r%u] batch arena reservation failed\n", cfg->rank);

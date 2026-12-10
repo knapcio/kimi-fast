@@ -40,7 +40,7 @@ struct StartupDigest {
     uint32_t spec_depth_D;
     uint32_t spec_beam_passes;  // startup_digest_spec_passes()
     uint32_t dspark_nvfp4;
-    uint32_t dspark_dinkelbach;  // always 0; the NVMe fingerprint copy carries kStartupSwitchFingerprintMask in it
+    uint32_t mla_mirror_window;  // startup_digest_mirror_window(), zero when disabled (former Dinkelbach word)
     uint32_t sam_enabled;
     uint32_t sam_bypass;
     uint32_t sam_ready;
@@ -91,6 +91,12 @@ struct StartupDigest {
     uint32_t profile_every;  // periodic eager decode cadence (KIMI_FAST_PROFILE_EVERY); zero for normal replay and the
                              // legacy one-shot; outside the NVMe fingerprint
 };
+
+// The low 18 bits hold the exact first length (including 2049 and 131072).
+// The upper bits hold capacity in 256-row pages. Zero retains the original 8K..16K mirror handshake.
+constexpr uint32_t startup_digest_mirror_window(uint32_t first, uint32_t capacity) {
+    return first == 8192u && capacity == 16384u ? 0u : first | ((capacity / 256u) << 18u);
+}
 
 // Only periodic samples change follower launches. The legacy one-shot is local to rank zero.
 inline void startup_digest_set_profile(StartupDigest& d, const ProfileSchedule* schedule) {
@@ -215,7 +221,7 @@ static_assert((kStartupConfigTurboPrefillFp8Mask & (kStartupConfigTurboCmsWide |
 // switch_flags: build switches of the v1.5.1 packages that did not fit config_flags (bits 0..15 taken, bits 16..31 the
 // redo period) or whose use_prefill_v7 bit another package already used. Compared at startup like config_flags; a bit
 // in kStartupSwitchFingerprintMask changes stored KV / KDA state, so startup_digest_fingerprint_input copies it to the
-// same bit of the fingerprint copy's dspark_dinkelbach word (always 0 in the live digest); every other bit is
+// same bit of the fingerprint copy's mla_mirror_window word; every other bit is
 // startup-only. 0 in a build with all of these switches off, which keeps the all-off NVMe fingerprint.
 //   bit 0  KIMI_C1_SHORT_UNFUSED_CHECK    second routed collective on the same slot (wire only)
 //   bit 1  KIMI_MLA_LOCAL_MIRROR          other AUX collective sequence; rows read byte-identical (wire only)
@@ -361,7 +367,7 @@ struct StartupDigestCacheKey {
 // KIMI_TURBO_PREFILL_FP8) are kept: they change every prefilled KV block and KDA state, so such blocks never key the
 // entries of a build without them, or the reverse. config_flags bit 7 (KIMI_MOE_DOWN_Q1417) is carried into sched_ready bit 30 of
 // the copy: other decode MoE arithmetic. switch_flags bits in kStartupSwitchFingerprintMask are carried into the same
-// bits of dspark_dinkelbach of the copy. Every other field after the KIMIV807 layout is zeroed and not hashed,
+// bits of mla_mirror_window of the copy. Every other field after the KIMIV807 layout is zeroed and not hashed,
 // except in decode-tail builds (switch_flags bit 11, KIMI_SHORT_SUFFIX_DECODE_PASS): their hashed layout extends to the
 // effective WHT masks.
 inline StartupDigest startup_digest_fingerprint_input(const StartupDigest& d, const StartupDigestCacheKey& k) {
@@ -387,9 +393,8 @@ inline StartupDigest startup_digest_fingerprint_input(const StartupDigest& d, co
                           (1u << 15u) | kStartupSchedTurboDsaTc | (3u << 22u) | (1u << 25u) | (1u << 27u) |
                           kStartupSchedTurboFc1Btab);
     if ((d.config_flags & kStartupConfigMoeDownQ1417) != 0u) fp.sched_ready |= 1u << kStartupFingerprintMoeDownQ1417Bit;
-    // Package switches that change stored state (kStartupSwitchFingerprintMask): same bit of dspark_dinkelbach, which
-    // is always 0 in the live digest.
-    fp.dspark_dinkelbach |= d.switch_flags & kStartupSwitchFingerprintMask;
+    // Replace the transport-only window with the historical arithmetic switch mask.
+    fp.mla_mirror_window = d.switch_flags & kStartupSwitchFingerprintMask;
     if (k.kda_slab_slots != 0u) fp.kda_slab_slots = k.kda_slab_slots;
     std::memset(reinterpret_cast<unsigned char*>(&fp) + kStartupDigestFingerprintBytes, 0,
                 sizeof(fp) - kStartupDigestFingerprintBytes);
@@ -432,7 +437,7 @@ inline constexpr StartupDigestField kStartupDigestFields[] = {
     KIMI_STARTUP_DIGEST_FIELD(dspark_loaded),       KIMI_STARTUP_DIGEST_FIELD(max_context),
     KIMI_STARTUP_DIGEST_FIELD(spec_budget_B),       KIMI_STARTUP_DIGEST_FIELD(spec_width_W),
     KIMI_STARTUP_DIGEST_FIELD(spec_depth_D),        KIMI_STARTUP_DIGEST_FIELD(spec_beam_passes),
-    KIMI_STARTUP_DIGEST_FIELD(dspark_nvfp4),        KIMI_STARTUP_DIGEST_FIELD(dspark_dinkelbach),
+    KIMI_STARTUP_DIGEST_FIELD(dspark_nvfp4),        KIMI_STARTUP_DIGEST_FIELD(mla_mirror_window),
     KIMI_STARTUP_DIGEST_FIELD(sam_enabled),         KIMI_STARTUP_DIGEST_FIELD(sam_bypass),
     KIMI_STARTUP_DIGEST_FIELD(sam_ready),           KIMI_STARTUP_DIGEST_FIELD(temp_bits),
     KIMI_STARTUP_DIGEST_FIELD(seed_lo),             KIMI_STARTUP_DIGEST_FIELD(seed_hi),

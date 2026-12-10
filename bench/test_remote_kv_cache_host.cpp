@@ -708,41 +708,48 @@ void test_script_family(const char* name) {
 
 void test_mirror_plan() {
     namespace mirror = kimi::mla_mirror;
-    CHECK(!mirror::in_window(8191) && mirror::in_window(8192) && mirror::in_window(16384) &&
-          !mirror::in_window(16385), "mirror window");
+    const uint32_t first = mirror::first_length, cap = mirror::capacity;
+    static_assert(mirror::min_local_kv_pages(65536u, 6u) == 43u);
+    static_assert(mirror::min_local_kv_pages(0u, 6u) == 3u);
+    CHECK(!mirror::in_window(first - 1) && mirror::in_window(first) && mirror::in_window(cap) &&
+          !mirror::in_window(cap + 1), "mirror window");
     CHECK(mirror::bytes(0u) == 0u &&
-          mirror::bytes(24u) == (432ull << 20u) + (KIMI_MLA_LOCAL_MIRROR_CHECK ? 256u : 0u),
+          mirror::bytes(24u) == (432ull << 20u) * cap / 16384u + (KIMI_MLA_LOCAL_MIRROR_CHECK ? 256u : 0u),
           "mirror arena size");
-    uint32_t valid = 8192;
-    CHECK(mirror::append_slice(valid, 8192, 1) && mirror::append_slice(valid, 8193, 5) && valid == 8198,
+    uint32_t valid = cap - 8;
+    CHECK(mirror::append_slice(valid, cap - 8, 1) && mirror::append_slice(valid, cap - 7, 5) && valid == cap - 2,
           "split accepted path");
-    CHECK(!mirror::append_slice(valid, 8199, 1) && !valid && !mirror::append_slice(valid, 0, 1),
+    CHECK(!mirror::append_slice(valid, cap - 1, 1) && !valid && !mirror::append_slice(valid, 0, 1),
           "discontinuous or cold append");
-    valid = 16382;
-    CHECK(mirror::append_slice(valid, 16382, 2) && valid == 16384 &&
-          mirror::append_slice(valid, 16384, 1) && !valid, "capacity crossing");
+    valid = cap - 2;
+    CHECK(mirror::append_slice(valid, cap - 2, 2) && valid == cap &&
+          mirror::append_slice(valid, cap, 1) && !valid, "capacity crossing");
     auto owner = [](uint32_t gp, uint32_t lp, uint32_t world) { return ((gp & (1u << 30)) ? lp : gp) % world; };
-    for (uint32_t n : {8192u, 8193u, 12289u, 16383u, 16384u}) {
-        for (bool skew : {false, true}) {
-            uint32_t table[64]{};
-            for (uint32_t p = 0; p < 64; ++p)
-                table[p] = skew ? 5u : ((p % 3 == 0) ? (1u << 30 | 7u) : p % 17u);
-            mirror::FillPlan plan{};
-            plan.build(table, n, 6, owner);
-            uint32_t cursor = 0, peak = 0;
-            for (uint32_t r = 0; r < 6; ++r) {
-                uint32_t base = cursor;
-                CHECK(plan.offsets[r] == cursor, "owner offset");
-                for (uint32_t pos = 0; pos < n; ++pos) {
-                    const uint32_t p = pos / 256u;
-                    if (owner(table[p], p, 6) != r) continue;
-                    CHECK(plan.gp[p] == table[p] && plan.packed[p] + pos % 256u == cursor, "packed row");
-                    ++cursor;
+    for (bool skew : {false, true}) {
+        uint32_t table[mirror::capacity / mirror::page_size];
+        for (uint32_t p = 0; p < cap / mirror::page_size; ++p)
+            table[p] = skew ? 5u : ((p % 3 == 0) ? (1u << 30 | 7u) : p % 17u);
+        for (uint32_t n : {first, std::min(cap, 32769u), cap - 1, cap}) {
+            for (uint32_t start = 0; start < n; start += mirror::chunk_rows) {
+                const uint32_t count = std::min(n - start, mirror::chunk_rows);
+                mirror::FillPlan plan{};
+                plan.build(table, start / 256, count, 6, owner);
+                uint32_t cursor = 0, peak = 0;
+                for (uint32_t r = 0; r < 6; ++r) {
+                    const uint32_t base = cursor;
+                    CHECK(plan.offsets[r] == cursor, "owner offset");
+                    for (uint32_t pos = start; pos < start + count; ++pos) {
+                        const uint32_t p = pos / 256, local = (pos - start) / 256;
+                        if (owner(table[p], p, 6) != r) continue;
+                        CHECK(plan.gp[local] == table[p] && plan.packed[local] + pos % 256 == cursor, "packed row");
+                        ++cursor;
+                    }
+                    CHECK(plan.counts[r] == cursor - base, "owner count");
+                    peak = std::max(peak, cursor - base);
                 }
-                CHECK(plan.counts[r] == cursor - base, "owner count");
-                peak = std::max(peak, cursor - base);
+                CHECK(cursor == count && plan.peak == peak && plan.first_page == start / 256 &&
+                      plan.pages == (count + 255) / 256, "fill bounds");
             }
-            CHECK(cursor == n && plan.peak == peak && plan.pages == (n + 255u) / 256u, "fill bounds");
         }
     }
 }

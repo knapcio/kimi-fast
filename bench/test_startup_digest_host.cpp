@@ -26,6 +26,10 @@
 //      fingerprint, and every decision-policy switch has its own bit, so any two settings give different versions.
 //
 // Build: make build/test_startup_digest_host (no CUDA toolkit required).
+#if !defined(KIMI_MLA_MIRROR_FIRST_TOKENS) && !defined(KIMI_MLA_MIRROR_CAPACITY_TOKENS)
+#define TEST_DEFAULT_MIRROR_WINDOW
+#endif
+#include "mla_local_mirror.h"
 #include "startup_digest.h"
 #include "decode_pipeline_layout.h"
 #include "../prefill_v7/moe_down_plan.h"
@@ -77,7 +81,7 @@ StartupDigest default_build_digest(kimi_v7::DownBuild down = kimi_v7::DownBuild:
     d.spec_depth_D = 7u;
     d.spec_beam_passes = kimi::startup_digest_spec_passes(1u, 0u, 1000u);
     d.dspark_nvfp4 = fbits(0.45f);
-    d.dspark_dinkelbach = 0u;
+    d.mla_mirror_window = 0u;
     d.sam_enabled = 1u;
     d.sam_bypass = 1u;
     d.sam_ready = 1u;
@@ -204,7 +208,7 @@ void test_layout() {
     // The KIMIV807 / KIMIV817 layout: magic, then 32 consecutive 32-bit fields.
     const char* legacy[] = {"world_size",       "num_layers",       "tp6_sharded_moe_dense", "dspark_loaded",
                             "max_context",      "spec_budget_B",    "spec_width_W",          "spec_depth_D",
-                            "spec_beam_passes", "dspark_nvfp4",     "dspark_dinkelbach",     "sam_enabled",
+                            "spec_beam_passes", "dspark_nvfp4",     "mla_mirror_window",     "sam_enabled",
                             "sam_bypass",       "sam_ready",        "temp_bits",             "seed_lo",
                             "seed_hi",          "use_prefill_v7",   "sched_ready",           "max_concurrency",
                             "sharded_kv",       "kv_pool_tokens",   "debug_bcast_tree",      "opt_flags",
@@ -228,6 +232,31 @@ bool decode_passes(uint32_t v, uint32_t& passes, uint32_t& lo, uint32_t& hi) {
     if (((v >> 28u) & 1u) == 0u || (v >> 29u) != 0u) return false;
     passes = v & 0xFFu, lo = (v >> 8u) & 0x3FFu, hi = (v >> 18u) & 0x3FFu;
     return true;
+}
+
+void test_mirror_window() {
+    const auto off = default_build_digest();
+#ifdef TEST_DEFAULT_MIRROR_WINDOW
+    namespace mirror = kimi::mla_mirror;
+    static_assert(mirror::first_length == 8192u && mirror::capacity == 16384u, "legacy mirror window");
+    static_assert(kimi::startup_digest_mirror_window(mirror::first_length, mirror::capacity) == 0u,
+                  "legacy mirror handshake");
+#if !KIMI_MLA_LOCAL_MIRROR_CHECK
+    static_assert(mirror::bytes(24u) == (432ull << 20), "legacy mirror reservation");
+#endif
+#endif
+    for (uint32_t cap = 16384; cap <= 131072; cap += 256) {
+        for (uint32_t first = 2049; first <= cap; first = (first / 256 + 1) * 256) {
+            auto on = off;
+            on.switch_flags |= kimi::kStartupSwitchMlaMirror;
+            on.mla_mirror_window = kimi::startup_digest_mirror_window(first, cap);
+            const uint32_t encoded_first = on.mla_mirror_window ? on.mla_mirror_window & 0x3ffffu : 8192u;
+            const uint32_t encoded_cap = on.mla_mirror_window ? (on.mla_mirror_window >> 18u) * 256u : 16384u;
+            CHECK(encoded_first == first && encoded_cap == cap,
+                  "wire window %u..%u", first, cap);
+            CHECK(same_fingerprint_input(off, on), "mirror window changed cache key");
+        }
+    }
 }
 
 void test_profile_schedule() {
@@ -576,7 +605,7 @@ void test_switch_flags_bits() {
     }
     CHECK((kimi::kStartupSwitchFingerprintMask & ~seen) == 0u, "fingerprint mask names an unassigned bit");
     const StartupDigest def = default_build_digest();
-    CHECK(def.switch_flags == 0u && def.dspark_dinkelbach == 0u, "all-off switch_flags 0x%08x", def.switch_flags);
+    CHECK(def.switch_flags == 0u && def.mla_mirror_window == 0u, "all-off switch_flags 0x%08x", def.switch_flags);
     CHECK(fingerprint_crc(def) == kDefaultFingerprintCrc, "all-off fingerprint moved");
     std::vector<uint32_t> crcs = {fingerprint_crc(def)};
     StartupDigest q1417 = def;
@@ -594,7 +623,7 @@ void test_switch_flags_bits() {
         if (!fp) continue;
         const StartupDigest got = kimi::startup_digest_fingerprint_input(d, default_cache_key());
         StartupDigest want = kimi::startup_digest_fingerprint_input(def, default_cache_key());
-        want.dspark_dinkelbach |= b;
+        want.mla_mirror_window |= b;
         if (b == kimi::kStartupSwitchShortSuffixDecode) {
             // The short-suffix build also hashes the effective per-layer WHT masks (startup_digest_fingerprint_bytes).
             std::memcpy(want.moe_wht_in_layers, d.moe_wht_in_layers, sizeof(want.moe_wht_in_layers));
@@ -1161,6 +1190,7 @@ int main() {
     test_down_two_pass();
     test_layout();
     test_profile_schedule();
+    test_mirror_window();
     test_pass_band_encoding();
     test_horizon_collision();
     test_dspark_prior();

@@ -23,6 +23,7 @@ fingerprint (yes = stored KV / KDA state differs).
 | | 8..10 | `KIMI_TURBO_PREFILL_FP8` | compiled | no (effective: use_prefill_v7 22..23) |
 | | 11 / 12 / 13 / 14 | `KIMI_TURBO_MLA_TC` / `_DSA_TC` / `_KDA_FP16` / `_FC1_BTAB` | compiled | no (effective bits below) |
 | | 15 | `KIMI_TURBO_PREFILL_DYNK` | effective | yes (copy: use_prefill_v7 3) |
+| mla_mirror_window (48) | 0..17 / 18..31 | `KIMI_MLA_MIRROR_FIRST_TOKENS` / `KIMI_MLA_MIRROR_CAPACITY_TOKENS` | compiled | no |
 | use_prefill_v7 | 2 | `KIMI_PREFILL_ALPHA_ON_WEIGHTS` | effective | yes |
 | | 4 | `KIMI_WIDE_DECODE_FAST` | compiled | yes |
 | | 22..23 | `KIMI_TURBO_PREFILL_FP8` | effective | yes |
@@ -43,8 +44,11 @@ fingerprint (yes = stored KV / KDA state differs).
 | | 15..31 | free | | |
 | profile_every (236) | all | `KIMI_FAST_PROFILE_EVERY` cadence (run time) | effective | no |
 
-Fingerprinted switch_flags bits enter the fingerprint copy in the same bit of `dspark_dinkelbach` (0 in every live
-digest). Switches without a digest bit are byte-identical (the sieved stack, `KIMI_KDA_DECODE_OPT`,
+The live `mla_mirror_window` word at byte 48 is zero with the mirror off or with the default 8192–16384 window.
+For a custom window, bits 0..17 hold the first length in tokens and bits 18..31 hold capacity in 256-token pages.
+The NVMe fingerprint copy replaces this word with `switch_flags & kStartupSwitchFingerprintMask`.
+
+Switches without a digest bit are byte-identical (the sieved stack, `KIMI_KDA_DECODE_OPT`,
 `KIMI_PREFILL_KDA_SMEM_OPT`, `KIMI_C1_RESIDUAL_FUSED`, `KIMI_DSPARK_SHORTLIST_MERGE`, `KIMI_PREFILL_GROUP_PARALLEL`,
 `KIMI_PREFILL_DOWN_LOCAL_AGG`, `KIMI_PREFILL_DOWN_OWNER_ROWS`, `KIMI_PREFILL_SUPERCHUNK`, `KIMI_PREFILL_KDA_L2`,
 `KIMI_W6A8_REG80`, `KIMI_TREE_*` and the other policy switches below) or negotiate in the readiness vote.
