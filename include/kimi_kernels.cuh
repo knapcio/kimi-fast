@@ -8,6 +8,17 @@
 #include "kimi_fast.h"
 #include "kimi_moe_layout.cuh"
 
+// Short single-sequence FP32 decode can stage its top-16 fold before the routed all-reduce.
+#ifndef KIMI_C1_SHORT_UNFUSED
+#define KIMI_C1_SHORT_UNFUSED 0
+#endif
+#ifndef KIMI_C1_SHORT_UNFUSED_CHECK
+#define KIMI_C1_SHORT_UNFUSED_CHECK 0
+#endif
+static_assert(KIMI_C1_SHORT_UNFUSED == 0 || KIMI_C1_SHORT_UNFUSED == 1);
+static_assert(KIMI_C1_SHORT_UNFUSED_CHECK == 0 ||
+              (KIMI_C1_SHORT_UNFUSED_CHECK == 1 && KIMI_C1_SHORT_UNFUSED == 1));
+
 struct CommV5DevMem;
 
 namespace kimi {
@@ -621,6 +632,19 @@ void launch_moe_tp6_k1p5_fc1_fused(
     cudaStream_t stream,
     const MoeDecodeWht* wht = nullptr,   // Pre-WHT when moe_dec_prewht_on(wht) (x_wht from dispatch)
     MoeLayout layout = MoeLayout::Full);
+
+#if KIMI_C1_SHORT_UNFUSED_CHECK
+constexpr uint32_t kShortRefScaleOffset = 12u * KIMI_ROUTED_HIDDEN;
+constexpr uint32_t kShortRefBytes = kShortRefScaleOffset + kShortRefScaleOffset / 32u;
+void launch_compare_short_routed(const uint8_t* ref, const uint8_t* quant, const uint8_t* scales,
+                                 const KimiStepState* state, uint32_t rows, unsigned long long* counts,
+                                 cudaStream_t stream);
+#endif
+
+#if KIMI_C1_SHORT_UNFUSED
+void launch_short_routed_fold(const float* partials, const uint32_t* ids, float* out, const KimiStepState* state,
+                              uint32_t rows, uint32_t max_groups, const uint32_t* signs, cudaStream_t stream);
+#endif
 
 // QUAD-ob (4 output blocks = 512 cols/CTA) TP6 k1p5 Down with L2::evict_first
 // When moe_partials != nullptr ([M, 16, 3584] L2-resident), writes non-atomic float4 partials

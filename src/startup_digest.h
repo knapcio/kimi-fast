@@ -85,6 +85,8 @@ constexpr uint32_t kStartupConfigRemoteKvCacheCorrupt = 1u << 3;  // KIMI_REMOTE
 // other passes and collectives, but publishes the chunk plan's states, so it stays out of the NVMe fingerprint.
 constexpr uint32_t kStartupConfigOnePassForceRedo = 1u << 4;
 constexpr uint32_t kStartupConfigOnePassForceRedoShift = 16u;  // bits 16..31: its period N (1..65535)
+// The short-path check runs a second routed collective on the same slot.
+constexpr uint32_t kStartupConfigShortUnfusedCheck = 1u << 5;
 
 constexpr size_t kStartupDigestFingerprintBytes = offsetof(StartupDigest, horizon_step_ms_bits);
 static_assert(kStartupDigestFingerprintBytes == 136u, "the NVMe fingerprint covers exactly the KIMIV807 layout");

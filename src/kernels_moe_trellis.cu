@@ -1251,6 +1251,9 @@ void kimi_moe_tp6_k1p5_down_opt_kernel(
 
 // sign_out_mask != nullptr: partials are Post-WHT Down pre-transform values; each warp owns one 128-column
 // block (col = 256 * blockIdx.x + 128 * warp + 4 * lane) and finalizes it with signs.out * WHT128.
+#if KIMI_C1_SHORT_UNFUSED
+template<bool PadWireRows>
+#endif
 __global__ __launch_bounds__(64, 8)
 void kimi_moe_reduce_topk16_f32_kernel(
     const float* __restrict__ partials,          // [M, 16, 3584]
@@ -1262,6 +1265,17 @@ void kimi_moe_reduce_topk16_f32_kernel(
 {
     uint32_t M = d_state ? d_state->active_rows : explicit_m;
     uint32_t row = blockIdx.y;
+#if KIMI_C1_SHORT_UNFUSED
+    if constexpr (PadWireRows) {
+        if (row >= M) {
+            // Each CTA covers exactly 256 columns. Mirror the fused collective's inactive wire rows.
+            pdl_wait();
+            reinterpret_cast<float4*>(out_accum)[uint64_t(row) * (KIMI_ROUTED_HIDDEN / 4u) +
+                                                  blockIdx.x * 64u + threadIdx.x] = make_float4(0.f, 0.f, 0.f, 0.f);
+            return;
+        }
+    }
+#endif
     if (row >= M) return;
     uint32_t col = (blockIdx.x * 64u + threadIdx.x) * 4u;
     if (col >= KIMI_ROUTED_HIDDEN) return;
@@ -1335,6 +1349,41 @@ static void moe_down_quadob_launch(
                                               out, nullptr);
 }
 
+#if KIMI_C1_SHORT_UNFUSED_CHECK
+static __global__ void compare_short_routed(const uint8_t* ref, const uint8_t* quant, const uint8_t* scales,
+                                            const KimiStepState* state, uint32_t rows, unsigned long long* counts) {
+    const uint32_t row = blockIdx.x;
+    if (row >= (state ? state->active_rows : rows)) return;
+    const uint32_t lane = threadIdx.x;
+    unsigned bad = 0;
+    for (unsigned c = lane; c < KIMI_ROUTED_HIDDEN; c += blockDim.x) {
+        unsigned i = row * KIMI_ROUTED_HIDDEN + c;
+        bad += quant[i] != ref[i];
+    }
+    if (lane < KIMI_ROUTED_HIDDEN / 32u) {
+        unsigned i = row * (KIMI_ROUTED_HIDDEN / 32u) + lane;
+        bad += scales[i] != ref[kShortRefScaleOffset + i];
+    }
+    if (bad) atomicAdd(counts + 1, static_cast<unsigned long long>(bad));
+    if (lane == 0) atomicAdd(counts, static_cast<unsigned long long>(KIMI_ROUTED_HIDDEN + KIMI_ROUTED_HIDDEN / 32u));
+}
+
+void launch_compare_short_routed(const uint8_t* ref, const uint8_t* quant, const uint8_t* scales,
+                                 const KimiStepState* state, uint32_t rows, unsigned long long* counts,
+                                 cudaStream_t stream) {
+    compare_short_routed<<<rows, 256, 0, stream>>>(ref, quant, scales, state, rows, counts);
+}
+#endif
+
+#if KIMI_C1_SHORT_UNFUSED
+void launch_short_routed_fold(const float* partials, const uint32_t* ids, float* out, const KimiStepState* state,
+                              uint32_t rows, uint32_t max_groups, const uint32_t* signs, cudaStream_t stream) {
+    static_assert(KIMI_ROUTED_HIDDEN % 256u == 0u);
+    moe_launch_opt_pdl(max_groups * 14u <= KIMI_PDL_MAX_MOE_TASKS, dim3(KIMI_ROUTED_HIDDEN / 256u, rows),
+                       dim3(64u), stream, kimi_moe_reduce_topk16_f32_kernel<true>, partials, ids, out, state, rows, signs);
+}
+#endif
+
 void launch_moe_tp6_k1p5_down_quadob(
     const uint32_t* down_btab,
     const uint8_t* moe_blobs,
@@ -1366,7 +1415,12 @@ void launch_moe_tp6_k1p5_down_quadob(
     if (moe_partials != nullptr && !skip_reduce) {
         uint32_t grid_m = (explicit_m > 0u) ? explicit_m : KIMI_MAX_DECODE_M;
         dim3 rgrid(KIMI_ROUTED_HIDDEN / 256u, grid_m);  // 14 x M
-        moe_launch_opt_pdl(use_pdl, rgrid, dim3(64u), stream, kimi_moe_reduce_topk16_f32_kernel,
+        moe_launch_opt_pdl(use_pdl, rgrid, dim3(64u), stream,
+#if KIMI_C1_SHORT_UNFUSED
+                           kimi_moe_reduce_topk16_f32_kernel<false>,
+#else
+                           kimi_moe_reduce_topk16_f32_kernel,
+#endif
                            moe_partials, topk_ids, out_accum, d_state, explicit_m, so);
     }
 }
