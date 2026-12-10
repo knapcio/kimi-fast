@@ -92,6 +92,30 @@ whose `model` is not the served id (`--model-id`, default: the model directory n
   `92K`-token prefill got its first token after `14.9 s`; a request sent right after a client abandoned a cold
   `92K`-token prefill started within `3.8 s`; a `/health_generate` probe during a long prefill answered `200` in
   `9.2 s`.
+- **One prefill pass per follow-up turn (`sched_v7/prefill_plan.h`):** behind a prefix-cache hit the fresh tokens of a
+  turn ran as one forward pass per chunk of the plan (the body, a separate page before the last one for prompts of
+  `32K` tokens or more, and the tail), and a pass of fewer than about `320` tokens costs about one full read of the
+  expert weights. They now run as one forward pass, with the KDA checkpoints taken inside it at the positions where the
+  chunks ended, so the published states and the outputs equal the chunk plan's. A pass in which a row-coupled
+  fallback ran (the routed MoE's chunk-wide fallback, or a row-coupled attention path) is detected by a vote of all
+  ranks and redone with the chunk plan. Measured on six ranks, same build
+  with the switch on and off, one request at a time, time to first token after a cache hit:
+
+  | Cached | Fresh tokens | Chunk plan | **One pass** |
+  |---|---:|---:|---:|
+  | `31K` | `381` | `1.30 s` | **`0.91 s`** |
+  | `31K` | `1,015` | `2.05 s` | **`1.62 s`** |
+  | `31K` | `2,117` | `3.53 s` | **`2.78 s`** |
+  | `31K` | `4,123` | `5.50 s` | **`5.16 s`** |
+  | `78K` | `522` | `2.10 s` | **`1.30 s`** |
+  | `78K` | `1,116` | `2.97 s` | **`2.00 s`** |
+  | `78K` | `2,218` | `4.24 s` | **`3.31 s`** |
+  | `78K` | `4,224` | `6.54 s` | **`6.08 s`** |
+
+  Below about `200` fresh tokens nothing changes. A `28`-request follow-up workload (single-turn prompts extended by
+  `40` to `2,000` fresh words behind `3K` to `34K` cached tokens, and a seven-turn conversation) gave identical text
+  and identical `cached_tokens` on `28/28` requests with the switch on and off. `-DKIMI_PREFILL_ONE_PASS=0` builds the
+  chunk plan for every pass; builds with and without refuse to start together.
 - **Wide-copy gate (`spec_boost_v7/copy_index.hpp`):** a copy is verified as one wide `17..64`-row step only once the
   committed text has followed its source for `16` tokens; until then the step stays narrow and asks again next step.
   Repeated tool-call markup used to trigger wide bets that diverged a few tokens later: on a recorded agent run the
@@ -198,11 +222,11 @@ whose `model` is not the served id (`--model-id`, default: the model directory n
   two hours.
 - **Packing:** `kimi_pack_v6` writes a staged file and renames it over `--out` only after it is complete and synced,
   so a failed re-pack leaves the previous file intact.
+- **Prefill with logprobs:** the logprob head's status exchange runs on every rank that passed the prepare agreement,
+  so a rank-local failure in the final prefill pass of a request with logprobs is an agreed stop.
 
 ### Build-Time Experiments (Off by Default)
 
-- `-DKIMI_PREFILL_ONE_PASS=1`: experimental one prefill pass per follow-up turn with the KDA checkpoints taken inside
-  the pass; off by default.
 - `-DKIMI_SPEC_PASSES=2`: experimental second drafter pass, optionally limited to a root-probability band; off by
   default (one pass).
 - `-DKIMI_C1_FUSION_LEGACY=0`: experimental fused all-reduce forms on the `C=1` sharded pass; off by default.
@@ -210,10 +234,13 @@ whose `model` is not the served id (`--model-id`, default: the model directory n
   verify-horizon cost model as a build flag for experiments; the defaults are unchanged.
 - `-DKIMI_REMOTE_KV_CACHE_CHECK=1`: debug build of the remote-KV row cache that gathers every row a second time and
   compares; `=2` adds a positive control.
+- `-DKIMI_PREFILL_ONE_PASS_FORCE_REDO=N`: test builds only; every `N`-th merged prefill pass is redone with the chunk
+  plan.
 - Switches that restore the `v1.4.0` behaviour of one change each, for A/B runs: `KIMI_IRLS_PER_SEQ=0`,
   `KIMI_GRAPH_CACHE_LEGACY=1`, `KIMI_C1_RESUME_DRAFT=0`, `KIMI_SAM_COMMITTED_HISTORY=0`, `KIMI_BATCH_SAM_DRAFT=0`,
-  `KIMI_WIDE_COPY_GATE=0` and `KIMI_REMOTE_KV_CACHE=0`. Builds that differ in one of these, or in one of the
-  experiments above other than the fused all-reduce forms, refuse to start together. Measurement builds: `-DKIMI_SPEC_STEP_LOG=N` (step log,
+  `KIMI_WIDE_COPY_GATE=0`, `KIMI_REMOTE_KV_CACHE=0` and `KIMI_PREFILL_ONE_PASS=0` (the previous prefill plan).
+  Builds that differ in one of these, or in one of the experiments above other than the fused all-reduce forms,
+  refuse to start together. Measurement builds: `-DKIMI_SPEC_STEP_LOG=N` (step log,
   [docs/internals.md](docs/internals.md#step-log)), `-DKIMI_BATCH_OVERDRAFT_LOG=1`, `-DDSPARK_IRLS_OBS_LOG=1`.
 
 ### Tests, Gates and Tooling

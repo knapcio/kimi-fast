@@ -484,9 +484,10 @@ order, or a decision every rank must take identically is in it as a named field 
   fingerprint input is pinned byte for byte by `bench/test_startup_digest_host`.
 - Bits added in `v1.5.0`: `spec_dyn_m` bit `26` (per-sequence estimator), `27` (acquire protocol), `28` (graph-cache
   policy), `29` (`C=1` drafting resumes after a shared step), `30` (boot batch-arena vote), `31` (committed-only SAM
-  history); `opt_flags` bit `10` (copy drafting in batched steps); `use_prefill_v7` bit `1` (one-pass follow-up
-  prefill); `config_flags` bit `0` (drafter enabled in the configuration), bits `1..3` (remote-KV cache, its check build
-  and positive control). `spec_beam_passes` holds the drafter pass count and the pass-2 band so that every legal
+  history); `opt_flags` bit `10` (copy drafting in batched steps); `use_prefill_v7` bit `1` (one pass per follow-up
+  turn, set by default); `config_flags` bit `0` (drafter enabled in the configuration), bits `1..3` (remote-KV cache,
+  set by default, its check build and positive control), bit `4` with the period in bits `16..31` (the test-only
+  forced redo of merged prefill passes). `spec_beam_passes` holds the drafter pass count and the pass-2 band so that every legal
   combination has its own value.
 - A failed decode MoE table build fails `init`; it can no longer leave one rank on other expert arithmetic.
 
@@ -551,7 +552,8 @@ that runs alone drafts the same way whatever the server handled before it.
 
 ## Prefill in chunks and the prefill slice
 
-**In short:** no request holds the engine for a whole long prompt.
+**In short:** no request holds the engine for a whole long prompt, and the fresh tokens of a follow-up turn run as one
+forward pass.
 
 - **A lone prefill yields.** The single-sequence prefill (`exec_batch_c1_fast_prefill`) returns to the scheduler after
   every chunk that ends on a page boundary, with the sequence still prefilling. The chunk plan is a pure function of
@@ -573,6 +575,52 @@ that runs alone drafts the same way whatever the server handled before it.
 - Measured on six ranks: a cold `2.9K`-token prompt sent `20 s` into a cold `92K`-token prefill got its first token
   after `14.9 s`; a request sent right after a client abandoned a cold `92K`-token prefill started within `3.8 s`; a
   `/health_generate` probe during the long prefill answered `200` in `9.2 s`.
+
+### One pass per follow-up turn
+
+The chunk plan ends a pass wherever a KDA checkpoint is needed, so a follow-up turn behind a prefix-cache hit ran as
+two or three passes (the page-aligned body, for prompts of `32K` tokens or more a separate page before the last one,
+and the tail). A pass of fewer than about `320` tokens costs about one full read of the expert weights. By default
+(`KIMI_PREFILL_ONE_PASS=1`) those chunks run as one forward pass (`sched_v7_c1_prefill_pass`).
+
+- **When it applies.** Only a single-sequence prefill on the sharded path (prefill_v7, not `--turbo`), and only once
+  the rest of the prompt fits in one chunk. The pass must start at or above `2,048` tokens (below that rows attend
+  densely), end within the sharded workspace's selected-key capacity, and not cross the switch from one-stage to
+  two-stage sharded attention, so every chunk it replaces would have taken the same attention path. It carries at most
+  `3` interior checkpoints, each on a page boundary. After one redo in a run, the rest of that run takes the chunk
+  plan. Everywhere else the pass is the plan's chunk.
+- **Checkpoints inside the pass.** Where a chunk of the plan would have ended, the KDA kernel ends a slab, copies the
+  recurrent state and conv history into a checkpoint slot, and the completed blocks up to that point are registered
+  with that slot, so the checkpoint positions and the registered blocks are those of the chunk plan. The kernel keeps
+  FP32 state across a slab end, so the split changes no bits.
+- **Agreed before the forward.** The merge is taken only if the scheduler can hold the extra checkpoint slots and pages
+  without evicting or rejecting anything; otherwise the pass is the plan's chunk. Whether each rank took the merge
+  rides on the existing prepare vote, and a rank that merged alone shrinks back to the plan's chunk.
+- **Checked after the forward.** Each MoE layer records in a trace whether its chunk-wide fallback fired, and each MLA
+  layer whether it took a row-coupled path. All ranks then vote once on the forward's status and on whether the pass
+  stayed row-local. Nothing of the pass is published before that vote.
+- **The redo.** If any rank saw a row-coupled event, every rank redoes the pass with the chunk plan from its start,
+  so every state that is published is the one the chunk plan publishes:
+  - the KDA state and conv history are restored from the root slot (copied there before the forward);
+  - the checkpoint slots and the pages past the plan's first chunk are released in reverse allocation order, so the
+    pools are exactly as the chunk plan's first pass leaves them;
+  - the logprobs of the discarded head are cleared (the chunk plan's last pass makes its own);
+  - the drafter keeps its window: the chunk plan's passes ingest the same tap positions again, and only the last row
+    the merged pass held back for the first draft step is dropped.
+- **Startup agreement.** The setting changes which forward passes and votes run, so it is `use_prefill_v7` bit `1` of
+  the startup digest, set in the default build; builds with and without it refuse to start together. The NVMe
+  fingerprint masks the bit, because the published states are the chunk plan's. `-DKIMI_PREFILL_ONE_PASS=0` builds
+  the chunk plan for every pass.
+- **Test switch.** `-DKIMI_PREFILL_ONE_PASS_FORCE_REDO=N` (test builds only) treats every `N`-th merged pass as
+  row-coupled on every rank, so the redo can be compared with the chunk plan on real traffic; rank 0 logs each forced
+  redo (`[one-pass] forced redo`) and the total at shutdown. It is `config_flags` bit `4`, with the period in bits
+  `16..31`.
+- Measured on six ranks, same build with the switch on and off, one request at a time, time to first token after a
+  cache hit: `31K` cached with `381` / `1,015` / `2,117` / `4,123` fresh tokens `1.30 / 2.05 / 3.53 / 5.50 s` with the
+  chunk plan, `0.91 / 1.62 / 2.78 / 5.16 s` with one pass; `78K` cached with `522` / `1,116` / `2,218` / `4,224` fresh
+  tokens `2.10 / 2.97 / 4.24 / 6.54 s` against `1.30 / 2.00 / 3.31 / 6.08 s`. Below about `200` fresh tokens nothing
+  changes. A `28`-request follow-up workload gave identical text and `cached_tokens` on `28/28` requests with the switch
+  on and off.
 
 ---
 

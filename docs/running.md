@@ -415,6 +415,10 @@ Four changes can affect an existing setup:
 - The meaning of `usage.step_stats.steps` changed: it now counts root-only decode steps and no longer counts the
   prefill token, so tokens per step computed from it are not comparable with `v1.4.0`.
 
+Follow-up turns behind a prefix-cache hit get their first token sooner: their fresh tokens now run as one forward pass
+instead of one per chunk ([internals.md](internals.md#one-pass-per-follow-up-turn)). There is nothing to configure,
+and the outputs are those of the previous prefill plan.
+
 ---
 
 ## 5. Check and benchmark

@@ -102,7 +102,8 @@ whether a copy is verified as one wide step depends only on those tokens
   hit can combine pages from one request with a checkpoint from another. Chunked prefill is not bit-identical across
   chunk sizes (section 1), so a run after a hit can differ from a cold run, and from a run whose cached prefix another
   request published. The drafter also keeps no context for a cached prefix, so its trees and step shapes differ from
-  a cold run.
+  a cold run. Running a follow-up turn's fresh tokens as one pass adds no difference: its published states and outputs
+  are the chunk plan's ([internals.md](internals.md#one-pass-per-follow-up-turn)).
 - **Another build or drafting policy.** Drafting only proposes rows, but a row verified in a wide step (`17..64`
   rows, used for long copies) runs the routed MoE on other kernels than the same row in a narrow step, and near-ties
   can resolve differently. Two builds that differed only in when a copy is verified wide gave different `T = 0`
