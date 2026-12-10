@@ -114,7 +114,11 @@ STACK151_SIEVED_FLAGS   := -DKIMI_MLA_SMEM_PITCH17=1 -DKIMI_MLA_KEY_TILES=1 -DKI
 #        producer release; default 0; policy bit 2; sched_v7/cold_prefix.h)
 #   kimi-serve --kv-admission-cap (run time, every rank; KimiFastInitOptions.kv_admission_cap): acquire refuses a
 #        request whose lifetime KV budget cannot be guaranteed (HTTP 503); default off; policy bit 3
+#   kimi-serve --incremental-tokenize off|on|check (run time, front only): chat follow-ups reuse the rendered text and
+#        token IDs of earlier messages (bounded cache); check also encodes the full prompt and asserts equal IDs;
+#        default off
 #   make 'EXTRA_CXXFLAGS=$(P151_SERVING_FLAGS)' build/libkimi_fast.so
+#   The A/B's ON arm also runs every rank's kimi-serve with --kv-admission-cap and --incremental-tokenize on.
 P151_SERVING_FLAGS := -DKIMI_REPL_HEAD_DEMOTE=1 -DKIMI_PARTIAL_TIP_CACHE=1 -DKIMI_COALESCE_COLD_PREFIX=1
 # A change of EXTRA_CXXFLAGS rebuilds the objects (build/extra_cxxflags.stamp).
 EXTRA_CXXFLAGS ?=

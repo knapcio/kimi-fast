@@ -1,4 +1,5 @@
-use crate::chat::{ChatMessage, RenderOptions, ReservedMarkers, render_kimi_k3};
+use crate::chat::encoding::PromptError;
+use crate::chat::{ChatMessage, RenderOptions, render_kimi_k3};
 use crate::ffi::{
     BatchEvent, BatchGenParams, CAPACITY_REJECTED, FastEngine, HOST_OOM_REJECTED, KV_CAP_REJECTED, SpecStats,
     TokenLogprob,
@@ -70,8 +71,6 @@ pub struct AppState {
     pub engine: FastEngine,
     pub tokenizer: KimiTokenizer,
     pub metrics: Metrics,
-    /// Markers neutralized in request data when a chat prompt is rendered.
-    reserved: ReservedMarkers,
     max_in_flight: usize,
     in_flight_permits: Arc<Semaphore>,
     infer_permits: Arc<Semaphore>,
@@ -114,14 +113,12 @@ impl AppState {
         };
         let prefix_counters = engine.prefix_counters();
         let graph_counters = engine.graph_counters();
-        let reserved = ReservedMarkers::new(tokenizer.reserved_markers());
         Self {
             model_id,
             max_model_len: effective_max_model_len,
             created,
             engine,
             tokenizer,
-            reserved,
             metrics: Metrics::with_engine_counters(
                 effective_kv_pool,
                 u64::from(max_c),
@@ -1652,22 +1649,21 @@ async fn handle_chat(
         .or(req.chat_template_kwargs.reasoning_effort.as_deref())
         .or(req.chat_template_kwargs.thinking_effort.as_deref());
     let render_started = Instant::now();
-    let rendered = match render_kimi_k3(
+    let (rendered, prompt_ids) = match state.tokenizer.chat_prompt(
         &req.messages,
-        &RenderOptions {
+        RenderOptions {
             think,
             reasoning_effort: effort,
             tools: &req.tools,
-            reserved: Some(&state.reserved),
             max_bytes: Some(max_prompt_bytes(max_ctx)),
+            ..Default::default()
         },
     ) {
-        Ok(r) => r,
-        Err(e) => return rejected(&log, err_resp(StatusCode::BAD_REQUEST, e)),
-    };
-    let prompt_ids = match state.tokenizer.encode(&rendered.text) {
-        Ok(ids) => ids,
-        Err(e) => return rejected(&log, err_resp(StatusCode::INTERNAL_SERVER_ERROR, e)),
+        Ok(result) => result,
+        Err(PromptError::Render(e)) => return rejected(&log, err_resp(StatusCode::BAD_REQUEST, e)),
+        Err(PromptError::Tokenize(e)) => {
+            return rejected(&log, err_resp(StatusCode::INTERNAL_SERVER_ERROR, e));
+        }
     };
     let prompt_len = prompt_ids.len();
     // The new turn starts at a message tag, where tokenization splits anyway, so its token

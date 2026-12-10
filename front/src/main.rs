@@ -108,7 +108,7 @@ fn run() -> Result<(), String> {
         return engine.run_follower();
     }
 
-    let tokenizer = KimiTokenizer::open_dir(&args.model)?;
+    let tokenizer = KimiTokenizer::open_dir_with_mode(&args.model, args.incremental_tokenize)?;
     let state = Arc::new(AppState::new(
         args.model_id.clone(),
         args.max_model_len,

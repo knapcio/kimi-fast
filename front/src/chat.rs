@@ -1,11 +1,13 @@
 use crate::tool_args::{
     self, Arguments, MAX_CALL_ARGUMENT_BYTES, MAX_CALL_ARGUMENTS, MAX_REQUEST_ARGUMENT_BYTES,
 };
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::sync::OnceLock;
+
+pub(crate) mod encoding;
 
 pub const OPEN: &str = "<|open|>";
 pub const CLOSE: &str = "<|close|>";
@@ -15,7 +17,7 @@ pub const END_OF_MSG: &str = "<|end_of_msg|>";
 /// Character inserted into a reserved marker found in request data so that it no longer matches.
 const MARKER_BREAK: char = '\u{200b}';
 
-#[derive(Clone, Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct ToolCall {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub id: Option<String>,
@@ -28,21 +30,21 @@ fn default_function_kind() -> String {
     String::from("function")
 }
 
-#[derive(Clone, Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct FunctionCall {
     pub name: String,
     /// Read so that the order of the arguments and the text of their values survive.
     pub arguments: Arguments,
 }
 
-#[derive(Clone, Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(untagged)]
 pub enum MessageContent {
     Text(String),
     Parts(Vec<ContentPart>),
 }
 
-#[derive(Clone, Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(tag = "type")]
 pub enum ContentPart {
     #[serde(rename = "text")]
@@ -53,7 +55,7 @@ pub enum ContentPart {
     Other,
 }
 
-#[derive(Clone, Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct ChatMessage {
     pub role: String,
     #[serde(default)]
@@ -315,6 +317,10 @@ impl ArgumentBudget {
                 "tool call arguments exceed the {MAX_CALL_ARGUMENT_BYTES}-byte limit of one call"
             ));
         }
+        self.charge_total(bytes)
+    }
+
+    fn charge_total(&mut self, bytes: usize) -> Result<(), String> {
         self.0 = self.0.checked_sub(bytes).ok_or_else(|| {
             format!("tool call arguments exceed {MAX_REQUEST_ARGUMENT_BYTES} bytes in one request")
         })?;
@@ -503,6 +509,135 @@ pub fn render_kimi_k3(
     messages: &[ChatMessage],
     options: &RenderOptions<'_>,
 ) -> Result<RenderedPrompt, String> {
+    render_with(messages, options, |out, frame, markers, budget| {
+        frame.render(out, markers, budget)
+    })
+}
+
+#[derive(Serialize)]
+enum Frame<'a> {
+    Preamble {
+        tools: &'a [Value],
+        effort: Option<&'a str>,
+    },
+    // The resolved tool header can depend on later results in the same turn.
+    Message {
+        message: &'a ChatMessage,
+        tool: Option<(&'a str, usize)>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        thinking: Option<bool>,
+    },
+    Generation {
+        thinking: bool,
+    },
+}
+
+impl Frame<'_> {
+    fn render(
+        &self,
+        out: &mut String,
+        m: &ReservedMarkers,
+        budget: &mut ArgumentBudget,
+    ) -> Result<(), String> {
+        match *self {
+            Frame::Preamble { tools, effort } => render_preamble(out, m, tools, effort),
+            Frame::Message {
+                message,
+                tool,
+                thinking,
+            } => render_message(out, m, budget, message, tool, thinking.unwrap_or(false))?,
+            Frame::Generation { thinking } => {
+                open_tag(out, m, "message", &[("role", "assistant")]);
+                open_tag(out, m, if thinking { "think" } else { "response" }, &[]);
+            }
+        }
+        Ok(())
+    }
+}
+
+fn render_message(
+    out: &mut String,
+    m: &ReservedMarkers,
+    budget: &mut ArgumentBudget,
+    msg: &ChatMessage,
+    tool: Option<(&str, usize)>,
+    thinking: bool,
+) -> Result<(), String> {
+    let role = if msg.role == "developer" {
+        "system"
+    } else {
+        &msg.role
+    };
+    if let Some((tool, index)) = tool {
+        open_tag(
+            out,
+            m,
+            "message",
+            &[
+                ("role", "tool"),
+                ("tool", tool),
+                ("index", &index.to_string()),
+            ],
+        );
+    } else if let Some(name) = msg.name.as_deref().filter(|s| !s.is_empty()) {
+        open_tag(out, m, "message", &[("role", role), ("name", name)]);
+    } else {
+        open_tag(out, m, "message", &[("role", role)]);
+    }
+    if role == "assistant" {
+        render_assistant(out, m, msg, thinking, budget)?;
+    } else {
+        render_content(out, m, msg)?;
+    }
+    close_tag(out, "message");
+    out.push_str(END_OF_MSG);
+    Ok(())
+}
+
+fn render_preamble(out: &mut String, m: &ReservedMarkers, tools: &[Value], effort: Option<&str>) {
+    if !tools.is_empty() {
+        let mut sorted = Value::Array(tools.to_vec());
+        sort_json(&mut sorted);
+        open_tag(
+            out,
+            m,
+            "message",
+            &[("role", "system"), ("type", "tool-declare")],
+        );
+        out.push_str(
+            "# Tools\nHere are the available tools, described in JSONSchema.\n\n```json\n",
+        );
+        out.push_str(&m.sanitize(&serde_json::to_string(&sorted).unwrap_or_default()));
+        out.push_str("\n```");
+        close_tag(out, "message");
+        out.push_str(END_OF_MSG);
+    }
+
+    if let Some(level) = effort {
+        open_tag(
+            out,
+            m,
+            "message",
+            &[("role", "system"), ("type", "thinking-effort")],
+        );
+        out.push_str("`thinking_effort` guides on how much to think in your thinking channel (not including the response channel), supported values include `low`, `medium`, `high`, and `max`.\nNow the system is invoked with `thinking_effort=");
+        out.push_str(level);
+        out.push_str("`.");
+        close_tag(out, "message");
+        out.push_str(END_OF_MSG);
+    }
+}
+
+fn render_with(
+    messages: &[ChatMessage],
+    options: &RenderOptions<'_>,
+    mut append: impl FnMut(
+        &mut String,
+        &Frame<'_>,
+        &ReservedMarkers,
+        &mut ArgumentBudget,
+    ) -> Result<(), String>,
+) -> Result<RenderedPrompt, String> {
     if messages.is_empty() {
         return Err("messages must not be empty".into());
     }
@@ -531,40 +666,10 @@ pub fn render_kimi_k3(
         None
     };
 
-    let m = options.reserved.unwrap_or_else(|| ReservedMarkers::structural());
+    let m = options
+        .reserved
+        .unwrap_or_else(|| ReservedMarkers::structural());
     let mut out = String::new();
-    if !options.tools.is_empty() {
-        let mut sorted = Value::Array(options.tools.to_vec());
-        sort_json(&mut sorted);
-        open_tag(
-            &mut out,
-            m,
-            "message",
-            &[("role", "system"), ("type", "tool-declare")],
-        );
-        out.push_str(
-            "# Tools\nHere are the available tools, described in JSONSchema.\n\n```json\n",
-        );
-        out.push_str(&m.sanitize(&serde_json::to_string(&sorted).unwrap_or_default()));
-        out.push_str("\n```");
-        close_tag(&mut out, "message");
-        out.push_str(END_OF_MSG);
-    }
-
-    if let Some(level) = thinking_effort {
-        open_tag(
-            &mut out,
-            m,
-            "message",
-            &[("role", "system"), ("type", "thinking-effort")],
-        );
-        out.push_str("`thinking_effort` guides on how much to think in your thinking channel (not including the response channel), supported values include `low`, `medium`, `high`, and `max`.\nNow the system is invoked with `thinking_effort=");
-        out.push_str(level);
-        out.push_str("`.");
-        close_tag(&mut out, "message");
-        out.push_str(END_OF_MSG);
-    }
-
     let max_bytes = options.max_bytes.unwrap_or(usize::MAX);
     let too_large = |len: usize| -> Result<(), String> {
         if len > max_bytes {
@@ -574,78 +679,56 @@ pub fn render_kimi_k3(
         }
         Ok(())
     };
-    too_large(out.len())?;
     let mut budget = ArgumentBudget(MAX_REQUEST_ARGUMENT_BYTES);
+    if !options.tools.is_empty() || thinking_effort.is_some() {
+        append(
+            &mut out,
+            &Frame::Preamble {
+                tools: options.tools,
+                effort: thinking_effort,
+            },
+            m,
+            &mut budget,
+        )?;
+    }
+    too_large(out.len())?;
     let ordered = ordered_messages(messages);
     let last_assistant = ordered.iter().rposition(|(m, _)| m.role == "assistant");
     let mut new_turn_offset = 0usize;
     let mut last_calls: Option<&[ToolCall]> = None;
     let mut tool_index = 0usize;
     for (msg_idx, (msg, matched_tool)) in ordered.into_iter().enumerate() {
-        let role = match msg.role.as_str() {
-            "developer" => "system",
-            other => other,
-        };
-        let name = msg.name.as_deref().filter(|s| !s.is_empty());
-        match role {
-            "user" | "system" => {
-                let mut attrs = vec![("role", role)];
-                if let Some(n) = name {
-                    attrs.push(("name", n));
-                }
-                open_tag(&mut out, m, "message", &attrs);
-                render_content(&mut out, m, msg)?;
-                close_tag(&mut out, "message");
-                out.push_str(END_OF_MSG);
-            }
+        let tool = match msg.role.as_str() {
+            "user" | "system" | "developer" => None,
             "tool" => {
                 tool_index += 1;
                 let (matched_name, call_index) = matched_tool.unzip();
-                let tool_name = matched_name
-                    .or(name)
-                    .or_else(|| {
-                        last_calls
-                            .and_then(|cs| cs.get(tool_index - 1))
-                            .map(|c| c.function.name.as_str())
-                    })
-                    .ok_or_else(|| {
-                        String::from(
-                            "tool message requires `name` or a matching preceding assistant tool_call",
-                        )
-                    })?;
-                let idx = call_index.flatten().unwrap_or(tool_index).to_string();
-                open_tag(
-                    &mut out,
-                    m,
-                    "message",
-                    &[("role", "tool"), ("tool", tool_name), ("index", &idx)],
-                );
-                render_content(&mut out, m, msg)?;
-                close_tag(&mut out, "message");
-                out.push_str(END_OF_MSG);
+                let name = matched_name
+                    .or_else(|| msg.name.as_deref().filter(|s| !s.is_empty()))
+                    .or_else(|| last_calls.and_then(|cs| cs.get(tool_index - 1)).map(|c| c.function.name.as_str()))
+                    .ok_or_else(|| String::from("tool message requires `name` or a matching preceding assistant tool_call"))?;
+                Some((name, call_index.flatten().unwrap_or(tool_index)))
             }
             "assistant" => {
-                last_calls = msg.tool_calls.as_deref().filter(|c| !c.is_empty());
+                last_calls = msg.tool_calls.as_deref();
                 tool_index = 0;
-                let mut attrs = vec![("role", "assistant")];
-                if let Some(n) = name {
-                    attrs.push(("name", n));
-                }
-                open_tag(&mut out, m, "message", &attrs);
-                render_assistant(&mut out, m, msg, thinking, &mut budget)?;
-                close_tag(&mut out, "message");
-                out.push_str(END_OF_MSG);
-                if Some(msg_idx) == last_assistant {
-                    new_turn_offset = out.len();
-                }
+                None
             }
             other => return Err(format!("unknown message role {other:?} at index {msg_idx}")),
+        };
+        let frame = Frame::Message {
+            message: msg,
+            tool,
+            thinking: (msg.role == "assistant").then_some(thinking),
+        };
+        append(&mut out, &frame, m, &mut budget)?;
+        if Some(msg_idx) == last_assistant {
+            new_turn_offset = out.len();
         }
         too_large(out.len())?;
     }
 
-    open_tag(&mut out, m, "message", &[("role", "assistant")]);
-    open_tag(&mut out, m, if thinking { "think" } else { "response" }, &[]);
+    append(&mut out, &Frame::Generation { thinking }, m, &mut budget)?;
 
     Ok(RenderedPrompt {
         text: out,

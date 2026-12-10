@@ -18,7 +18,7 @@ pub const MAX_CALL_ARGUMENT_BYTES: usize = 4 << 20;
 pub const MAX_REQUEST_ARGUMENT_BYTES: usize = 16 << 20;
 
 /// `function.arguments` as sent.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, serde::Serialize)]
 pub enum Arguments {
     /// A JSON string.
     Text(String),
@@ -30,7 +30,7 @@ pub enum Arguments {
 }
 
 /// A JSON value whose objects keep their members in document order.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, serde::Serialize)]
 pub enum OrderedJson {
     Null,
     Bool(bool),
