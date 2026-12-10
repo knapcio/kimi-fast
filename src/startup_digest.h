@@ -86,6 +86,20 @@ constexpr uint32_t kStartupConfigRemoteKvCacheCorrupt = 1u << 3;  // KIMI_REMOTE
 constexpr uint32_t kStartupConfigOnePassForceRedo = 1u << 4;
 constexpr uint32_t kStartupConfigOnePassForceRedoShift = 16u;  // bits 16..31: its period N (1..65535)
 
+constexpr uint32_t kStartupConfigPrefillAlphaOnWeights = 1u << 5;
+constexpr uint32_t kStartupPrefillAlphaOnWeights = 1u << 2;  // use_prefill_v7, inside the NVMe fingerprint
+
+constexpr bool prefill_alpha_active(bool turbo, bool prefill_v7, bool prewht_fc1) {
+    return turbo && prefill_v7 && prewht_fc1;
+}
+
+inline void startup_digest_prefill_alpha(StartupDigest& d, bool scale_block_accum) {
+    if (scale_block_accum) {
+        d.config_flags |= kStartupConfigPrefillAlphaOnWeights;
+        d.use_prefill_v7 |= kStartupPrefillAlphaOnWeights;
+    }
+}
+
 constexpr size_t kStartupDigestFingerprintBytes = offsetof(StartupDigest, horizon_step_ms_bits);
 static_assert(kStartupDigestFingerprintBytes == 136u, "the NVMe fingerprint covers exactly the KIMIV807 layout");
 static_assert(offsetof(StartupDigest, spec_beam_passes) == 40u && offsetof(StartupDigest, spec_dyn_m8_bits) == 120u &&

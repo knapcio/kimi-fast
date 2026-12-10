@@ -35,6 +35,7 @@ LDFLAGS   := -L$(CUDA_LIB) -lcuda -libverbs -lpthread -lgomp
 #        batch, one more draft call per step; default 0)
 #   make EXTRA_CXXFLAGS=-DKIMI_BATCH_SAM_DRAFT=0    (per-sequence SAM copy drafting in batched steps: 0 = DSpark rows
 #        only and one C=1 session rebuilt at every switch; default 1; spec_boost_v7/seq_sam.hpp)
+#   make EXTRA_CXXFLAGS=-DKIMI_PREFILL_ALPHA_ON_WEIGHTS=1 (turbo pre-WHT MoE FC1 scales FP32 K-block partials; default 0)
 #   make EXTRA_CXXFLAGS=-DKIMI_PREFILL_ONE_PASS=0   (one C=1 prefill pass per follow-up turn, KDA checkpoints taken
 #        inside the pass: 0 = the chunk plan for every pass; default 1; sched_v7/prefill_plan.h)
 #   make EXTRA_CXXFLAGS=-DKIMI_PREFILL_ONE_PASS_FORCE_REDO=1 (test only: every N-th merged
@@ -42,7 +43,7 @@ LDFLAGS   := -L$(CUDA_LIB) -lcuda -libverbs -lpthread -lgomp
 #   make EXTRA_CXXFLAGS=-DKIMI_WIDE_COPY_GATE=0     (wide 17..64-row copy verify: 0 = bet on every proposal; default 1 =
 #        only once the tail follows the source for 16 tokens; spec_boost_v7/copy_index.hpp; decision policy 6 vs 7)
 # A change of EXTRA_CXXFLAGS rebuilds the objects (build/extra_cxxflags.stamp).
-EXTRA_CXXFLAGS ?=
+export EXTRA_CXXFLAGS ?=
 NVCCFLAGS += $(EXTRA_CXXFLAGS)
 CXXFLAGS  += $(EXTRA_CXXFLAGS)
 FLAGS_STAMP := build/extra_cxxflags.stamp
@@ -119,7 +120,7 @@ build:
 
 # Rewritten only when EXTRA_CXXFLAGS differs from the last build, so objects rebuild exactly on a flag change.
 $(FLAGS_STAMP): FORCE | build
-	@printf '%s\n' '$(EXTRA_CXXFLAGS)' | cmp -s - $@ || printf '%s\n' '$(EXTRA_CXXFLAGS)' > $@
+	@printf '%s\n' "$$EXTRA_CXXFLAGS" | cmp -s - $@ || printf '%s\n' "$$EXTRA_CXXFLAGS" > $@
 FORCE:
 
 src/engine_api.o src/engine_batch.o src/engine_decode.o src/engine_prefill.o: spec_boost_v7/copy_index.hpp spec_boost_v7/seq_irls.hpp \
@@ -155,7 +156,7 @@ $(NVME_CACHE_LIB): nvme_cache_v8/kimi_nvme_cache.h nvme_cache_v8/nvme_cache.cpp
 	$(MAKE) -C nvme_cache_v8 libkimi_nvme_cache_v8.a
 
 ifneq ($(KIMI_PREFILL_V7),0)
-$(PREFILL_V7_LIB): $(wildcard prefill_v7/*.cu prefill_v7/*.h prefill_v7/*.cuh) include/kimi_fast.h include/kimi_ptx.cuh include/kimi_turbo.cuh include/kimi_z2b_hooks.cuh include/kimi_moe_layout.cuh include/kimi_moe_compact_scales.h
+$(PREFILL_V7_LIB): FORCE $(wildcard prefill_v7/*.cu prefill_v7/*.h prefill_v7/*.cuh) include/kimi_fast.h include/kimi_ptx.cuh include/kimi_turbo.cuh include/kimi_z2b_hooks.cuh include/kimi_moe_layout.cuh include/kimi_moe_compact_scales.h
 	$(MAKE) -C prefill_v7 CUDA_HOME="$(CUDA_HOME)" NVCC="$(NVCC)" build/libkimi_prefill_v7.a
 endif
 

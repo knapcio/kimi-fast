@@ -11,12 +11,16 @@
 //   9. Fused MoE Down finalize + ReduceScatter staging: 6-rank fold parity
 //  10. One prefill pass with interior KDA checkpoints == consecutive passes (KDA, routed MoE, dense MXFP8);
 //      not in the default set: `test_prefill_v7 <model_dir> 10` runs it alone
+//  11. Turbo pre-WHT FC1 block scaling (when enabled), including full/compact layout parity
 #include "dense_mxfp8_v7.cuh"
 #include "kda_wy_v7.cuh"
 #include "dsa_tc_prefill_v7.cuh"
 #include "flash_mla_unabsorbed_v7.cuh"
 #include "shared_k2_prefill_v7.cuh"
 #include "moe_prefill_v7.cuh"
+#if KIMI_PREFILL_ALPHA_ON_WEIGHTS
+#include "moe_prewht_mma.cuh"
+#endif
 #include "../include/kimi_postwht_pack.cuh"
 
 #include "../include/kimi_kernels.cuh"
@@ -4179,6 +4183,205 @@ static bool test_one_pass_ckpt_v7(const kimi::LoadedLayer& l1, cudaStream_t stre
     return ok;
 }
 
+#if KIMI_PREFILL_ALPHA_ON_WEIGHTS
+// Each warp uses the FC1 staging layout for 8*nt rows, each with x=1+2^-10 in
+// column zero. A zero Trellis tile has w=-510 everywhere, so each MMA output
+// contains just one exact product before the block scale.
+template <bool SCALE_BLOCK>
+__global__ void t11_alpha_witness_kernel(uint32_t* mismatches) {
+    __shared__ uint32_t weights[8u * 8u * 12u];
+    __shared__ uint4 tokens[80u * 16u];
+    const uint32_t lane = threadIdx.x;
+    const uint32_t nt = blockIdx.x + 1u;
+    for (uint32_t i = lane; i < 8u * 8u * 12u; i += 32u) weights[i] = 0u;
+    for (uint32_t i = lane; i < nt * 128u; i += 32u) {
+        const uint32_t row = i / 16u, col = i % 16u;
+        tokens[row * 16u + (col ^ (row & 7u))] = make_uint4(col == 0u ? 0x3c01u : 0u, 0u, 0u, 0u);
+    }
+    __syncthreads();
+    const uint32_t alpha_h2 = blockIdx.y ? 0xbc01bc01u : 0x3c013c01u;
+    float acc[10][4]{};
+    kimi_v7::pf_mma_k1p5_prewht_dispatch<SCALE_BLOCK>(
+        nt, weights, tokens, alpha_h2, 0u, lane, kimi::map_word_pair<3u>(lane), acc);
+    constexpr float positive_alpha_result = SCALE_BLOCK ? -510.99658203125f : -510.99609375f;
+    const float expected = blockIdx.y ? -positive_alpha_result : positive_alpha_result;
+    bool mismatch = false;
+    for (uint32_t ti = 0; ti < nt; ++ti) {
+        for (int i = 0; i < 4; ++i) mismatch |= acc[ti][i] != expected;
+    }
+    const int count = __syncthreads_count(mismatch);
+    if (lane == 0u) mismatches[blockIdx.y * 10u + blockIdx.x] = count;
+}
+
+static bool t11_alpha_witness(cudaStream_t stream) {
+    uint32_t* counts = nullptr;
+    CHECK_CUDA(cudaMalloc(&counts, 40u * sizeof(uint32_t)));
+    CHECK_CUDA(cudaMemsetAsync(counts, 0xff, 40u * sizeof(uint32_t), stream));
+    t11_alpha_witness_kernel<false><<<dim3(10, 2), 32, 0, stream>>>(counts);
+    CHECK_CUDA(cudaGetLastError());
+    t11_alpha_witness_kernel<true><<<dim3(10, 2), 32, 0, stream>>>(counts + 20u);
+    CHECK_CUDA(cudaGetLastError());
+    CHECK_CUDA(cudaStreamSynchronize(stream));
+    const auto host = t10_d2h(counts, 40u);
+    CHECK_CUDA(cudaFree(counts));
+    bool ok = true;
+    for (uint32_t i = 0; i < 10u; ++i) {
+        const bool match = (host[i] | host[i + 10u] | host[i + 20u] | host[i + 30u]) == 0u;
+        printf("  [11] signed alpha witness NT=%u %s\n", i + 1u, match ? "PASS" : "FAIL");
+        ok &= match;
+    }
+    // Moving the scale to the FP16 weight gives a third result for the same input.
+    const float x = 1.0f + 1.0f / 1024.0f;
+    const float weight = __half2float(__float2half_rn(-510.0f * x)) * x;
+    return ok && weight == -510.99853515625f;
+}
+
+struct T11Weights {
+    const uint8_t* blobs;
+    kimi::MoeLayout layout;
+    const kimi_v7::MoeV7SignMeta* meta;
+};
+
+struct T11Events {
+    cudaEvent_t start{}, fc1{}, done{};
+    static void after_fc1(void* user, cudaStream_t stream) {
+        CHECK_CUDA(cudaEventRecord(static_cast<T11Events*>(user)->fc1, stream));
+    }
+};
+
+static bool t11_moe_shape(const MoeTestBufs& b, const T11Weights& full, const T11Weights& compact,
+                          uint32_t* trace, uint32_t M, uint32_t groups, bool fallback) {
+    // Each group routes to 16 distinct experts. One group puts every row in the same 16 experts.
+    std::vector<uint32_t> ids(size_t(M) * KIMI_TOP_K);
+    std::vector<float> gates(ids.size());
+    for (uint32_t r = 0; r < M; ++r) {
+        const uint32_t group = r % groups;
+        for (uint32_t k = 0; k < KIMI_TOP_K; ++k) {
+            ids[size_t(r) * KIMI_TOP_K + k] = group * KIMI_TOP_K + k;
+            gates[size_t(r) * KIMI_TOP_K + k] = 0.03f + 0.005f * float(k);
+        }
+    }
+    CHECK_CUDA(cudaMemcpy(b.d_tids, ids.data(), ids.size() * sizeof(uint32_t), cudaMemcpyHostToDevice));
+    CHECK_CUDA(cudaMemcpy(b.d_tg, gates.data(), gates.size() * sizeof(float), cudaMemcpyHostToDevice));
+
+    T11Events ev{};
+    CHECK_CUDA(cudaEventCreate(&ev.start));
+    CHECK_CUDA(cudaEventCreate(&ev.fc1));
+    CHECK_CUDA(cudaEventCreate(&ev.done));
+    kimi_v7::MoeDownPassCallbacks cb{};
+    cb.on_fc1_done = T11Events::after_fc1;
+    cb.user = &ev;
+    auto run = [&](int arm, const T11Weights& w, uint32_t* sign_trace) {
+        b.sc_ext->scale_block_accum = arm != 0;
+        bool ok = kimi_v7::launch_moe_prefill_v7(b.d_lat, b.d_tids, b.d_tg, w.blobs, arm ? b.d_out2 : b.d_out1,
+            M, *b.sc_ext, b.stream, nullptr, 0u, &cb, 1, 1, w.meta, w.layout, sign_trace);
+        CHECK_CUDA(ok ? cudaSuccess : cudaErrorUnknown);
+    };
+    float fc1[2][15]{}, total[2][15]{};
+    for (int rep = 0; rep < 18; ++rep) {
+        for (int order = 0; order < 2; ++order) {
+            const int arm = (rep + order) % 2;
+            CHECK_CUDA(cudaEventRecord(ev.start, b.stream));
+            run(arm, full, nullptr);
+            CHECK_CUDA(cudaEventRecord(ev.done, b.stream));
+            CHECK_CUDA(cudaEventSynchronize(ev.done));
+            if (rep >= 3) {
+                CHECK_CUDA(cudaEventElapsedTime(&fc1[arm][rep - 3], ev.start, ev.fc1));
+                CHECK_CUDA(cudaEventElapsedTime(&total[arm][rep - 3], ev.start, ev.done));
+            }
+        }
+    }
+    const size_t n = size_t(M) * KIMI_ROUTED_HIDDEN;
+    bool flags_ok = true;
+    auto checked_run = [&](int arm, const T11Weights& w, int poison) {
+        const size_t scratch_bytes = 4ull * kimi_v7::MOE_V7_SUB_STRIDE_U32 * sizeof(uint32_t);
+        CHECK_CUDA(cudaMemsetAsync(b.sc_ext->down_pre_btab, poison, scratch_bytes, b.stream));
+        run(arm, w, trace);
+        CHECK_CUDA(cudaStreamSynchronize(b.stream));
+        const auto flags = t10_d2h(trace, 4);
+        flags_ok &= flags[0] == 1u && flags[2] == (fallback ? 0u : 1u);
+        return t10_d2h(arm ? b.d_out2 : b.d_out1, n);
+    };
+    const auto baseline = checked_run(0, full, 0x00);
+    const auto block = checked_run(1, full, 0x3c);
+    const uint64_t repeat = t10_bytes_diff(checked_run(1, full, 0xbc).data(), block.data(), n * sizeof(float));
+    const uint64_t layout_diff = t10_bytes_diff(checked_run(1, compact, 0x40).data(), block.data(), n * sizeof(float));
+    const uint64_t diff = t10_bytes_diff(baseline.data(), block.data(), n * sizeof(float));
+    const ErrStats err = compare_f32(baseline.data(), block.data(), n);
+    for (int arm = 0; arm < 2; ++arm) {
+        std::sort(fc1[arm], fc1[arm] + 15);
+        std::sort(total[arm], total[arm] + 15);
+    }
+    // The FC1 interval includes grouping, cached sign setup, pre-WHT and the guarded fallback launch.
+    const bool ok = flags_ok && !err.nonfin && err.rel_l2 < 0.01 && repeat == 0 && layout_diff == 0 &&
+                    (fallback ? diff == 0 : diff != 0);
+    printf("  [11] M=%u experts=%u fallback=%d fc1_phase_us(token/block)=%.2f/%.2f moe_us(token/block)=%.2f/%.2f "
+           "diff_bytes=%llu rel_l2=%.4g repeat_diff_bytes=%llu compact_diff_bytes=%llu flags_ok=%d %s\n",
+           M, groups * KIMI_TOP_K, int(fallback), 1000.f * fc1[0][7], 1000.f * fc1[1][7],
+           1000.f * total[0][7], 1000.f * total[1][7], (unsigned long long)diff, err.rel_l2,
+           (unsigned long long)repeat, (unsigned long long)layout_diff, int(flags_ok), ok ? "PASS" : "FAIL");
+    CHECK_CUDA(cudaEventDestroy(ev.start));
+    CHECK_CUDA(cudaEventDestroy(ev.fc1));
+    CHECK_CUDA(cudaEventDestroy(ev.done));
+    return ok;
+}
+
+static bool test_prefill_alpha_v7(const kimi::LoadedLayer& l1, cudaStream_t stream) {
+    constexpr uint32_t max_m = 4096u;
+    MoeTestBufs b{};
+    kimi_v7::MoeV7Scratch sc{};
+    b.blobs = static_cast<const uint8_t*>(l1.moe_tp6_buf.ptr);
+    b.sc_ext = &sc;
+    b.stream = stream;
+    kimi::HostNumaBuf compact_buf{};
+    CHECK_CUDA(compact_buf.alloc_cuda(kimi::moe_cs::kCompactLayerBytes));
+    auto* compact_blobs = static_cast<uint8_t*>(compact_buf.ptr);
+    std::string err;
+    if (!kimi::moe_cs::compact_layer(b.blobs, compact_blobs, &err)) {
+        fprintf(stderr, "  [11] layer compaction failed: %s\n", err.c_str());
+        compact_buf.free();
+        return false;
+    }
+    kimi_v7::MoeV7SignMeta* meta = nullptr;
+    uint32_t* trace = nullptr;
+    const size_t n = size_t(max_m) * KIMI_ROUTED_HIDDEN;
+    CHECK_CUDA(sc.alloc() ? cudaSuccess : cudaErrorUnknown);
+    CHECK_CUDA(cudaMalloc(&meta, 2u * sizeof(*meta)));
+    CHECK_CUDA(cudaMalloc(&trace, 4u * sizeof(uint32_t)));
+    CHECK_CUDA(cudaMalloc(&b.d_lat, n * sizeof(__nv_bfloat16)));
+    CHECK_CUDA(cudaMalloc(&b.d_tids, size_t(max_m) * KIMI_TOP_K * sizeof(uint32_t)));
+    CHECK_CUDA(cudaMalloc(&b.d_tg, size_t(max_m) * KIMI_TOP_K * sizeof(float)));
+    CHECK_CUDA(cudaMalloc(&b.d_out1, n * sizeof(float)));
+    CHECK_CUDA(cudaMalloc(&b.d_out2, n * sizeof(float)));
+    std::vector<__nv_bfloat16> latents(n);
+    fill_rand_bf16(latents, 6001u, 0.25f);
+    CHECK_CUDA(cudaMemcpy(b.d_lat, latents.data(), n * sizeof(__nv_bfloat16), cudaMemcpyHostToDevice));
+    const T11Weights full{b.blobs, kimi::MoeLayout::Full, meta};
+    const T11Weights compact{compact_blobs, kimi::MoeLayout::Compact, meta + 1};
+    CHECK_CUDA(kimi_v7::launch_moe_v7_verify_signs(full.blobs, meta, true, true, stream, full.layout)
+               ? cudaSuccess : cudaErrorUnknown);
+    CHECK_CUDA(kimi_v7::launch_moe_v7_verify_signs(compact.blobs, meta + 1, true, true, stream, compact.layout)
+               ? cudaSuccess : cudaErrorUnknown);
+    bool ok = t11_alpha_witness(stream);
+    for (uint32_t M : {1u, 9u, 17u, 25u, 33u, 41u, 49u, 57u, 65u, 73u, 80u, 512u, 2048u, 4096u}) {
+        const uint32_t groups = M <= 80u ? 1u : KIMI_EXPERTS / KIMI_TOP_K;
+        ok &= t11_moe_shape(b, full, compact, trace, M, groups, false);
+    }
+    // 512 rows per expert exercises successive BM80 tiles and the final 32-row tail.
+    ok &= t11_moe_shape(b, full, compact, trace, max_m, 8u, false);
+    // Force the existing tiny nonzero pre-WHT block fallback in both arms.
+    std::fill_n(latents.begin(), 128u, __float2bfloat16_rn(1e-6f));
+    CHECK_CUDA(cudaMemcpy(b.d_lat, latents.data(), 128u * sizeof(__nv_bfloat16), cudaMemcpyHostToDevice));
+    ok &= t11_moe_shape(b, full, compact, trace, 19u, 1u, true);
+    compact_buf.free();
+    sc.free();
+    cudaFree(meta); cudaFree(trace); cudaFree(b.d_lat); cudaFree(b.d_tids); cudaFree(b.d_tg);
+    cudaFree(b.d_out1); cudaFree(b.d_out2);
+    printf("  [11] prefill_alpha %s\n", ok ? "PASS" : "FAIL");
+    return ok;
+}
+#endif
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -4208,6 +4411,14 @@ int main(int argc, char** argv) {
     cudaStream_t stream = nullptr;
     CHECK_CUDA(cudaStreamCreate(&stream));
 
+#if KIMI_PREFILL_ALPHA_ON_WEIGHTS
+    if (argc > 2 && std::string(argv[2]) == "11") {
+        const bool ok = test_prefill_alpha_v7(l1, stream);
+        CHECK_CUDA(cudaStreamDestroy(stream));
+        return ok ? 0 : 1;
+    }
+#endif
+
     // `test_prefill_v7 <model_dir> 10` runs only test 10.
     if (argc > 2 && std::string(argv[2]) == "10") {
         const bool ok10 = test_one_pass_ckpt_v7(l1, stream);
@@ -4225,6 +4436,11 @@ int main(int argc, char** argv) {
     bool ok7 = test_dsa_owner_merge_v7(stream);
     bool ok8 = test_replicated_shared_router_v7(model_dir, l1, stream);
     bool ok9 = test_moe_rs_fused_v7(l1, stream);
+    bool ok = ok1 && ok2 && ok3 && ok4 && ok5 && ok6 && ok7 && ok8 && ok9;
+#if KIMI_PREFILL_ALPHA_ON_WEIGHTS
+    const bool ok11 = test_prefill_alpha_v7(l1, stream);
+    ok &= ok11;
+#endif
 
     CHECK_CUDA(cudaStreamDestroy(stream));
 
@@ -4234,6 +4450,9 @@ int main(int argc, char** argv) {
            ok1 ? "PASS" : "FAIL", ok2 ? "PASS" : "FAIL", ok3 ? "PASS" : "FAIL",
            ok4 ? "PASS" : "FAIL", ok5 ? "PASS" : "FAIL", ok6 ? "PASS" : "FAIL", ok7 ? "PASS" : "FAIL",
            ok8 ? "PASS" : "FAIL", ok9 ? "PASS" : "FAIL");
+#if KIMI_PREFILL_ALPHA_ON_WEIGHTS
+    printf("         [11] prefill_alpha=%s\n", ok11 ? "PASS" : "FAIL");
+#endif
     printf("===========================================================================\n");
-    return (ok1 && ok2 && ok3 && ok4 && ok5 && ok6 && ok7 && ok8 && ok9) ? 0 : 1;
+    return ok ? 0 : 1;
 }

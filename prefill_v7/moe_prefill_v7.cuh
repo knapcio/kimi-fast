@@ -20,6 +20,11 @@
 #include <cstddef>
 #include <cstdint>
 
+// In --turbo pre-WHT FC1, scale each FP32 K-block partial after its eight MMAs.
+#ifndef KIMI_PREFILL_ALPHA_ON_WEIGHTS
+#define KIMI_PREFILL_ALPHA_ON_WEIGHTS 0
+#endif
+
 namespace kimi_v7 {
 
 static constexpr uint32_t MOE_V7_BM              = 128u;
@@ -62,6 +67,9 @@ struct MoeV7Scratch {
     uint32_t*    down_pre_btab = nullptr;  // [4, 9216, 512] uint32 (72.0 MiB)
     float*       tile_out      = nullptr;  // optional [sb_rows, 512] FP32 (0 B when bridge passes ws.ms_in_f32!)
     uint32_t     tile_out_rows = 0u;
+#if KIMI_PREFILL_ALPHA_ON_WEIGHTS
+    bool scale_block_accum = false;  // Engine arithmetic mode, retained across scratch allocation.
+#endif
     size_t       total_bytes   = 0u;
 
     static size_t calc_total_bytes(bool alloc_tile_out = true, uint32_t sb_rows = MOE_V7_DEFAULT_SB_ROWS);
