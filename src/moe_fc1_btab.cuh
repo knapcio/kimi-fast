@@ -12,8 +12,10 @@
 
 namespace kimi {
 
+// Used at every decode launch width (M = 1..16) so root-row arithmetic is width-invariant and prefix-cacheable
+// under StartupDigest sched_ready bit 31.
 constexpr bool moe_fc1_uses_packed(bool turbo, bool verified, uint32_t max_groups) {
-    return turbo && verified && max_groups > 32u;
+    return turbo && verified && max_groups > 0u;
 }
 
 }  // namespace kimi

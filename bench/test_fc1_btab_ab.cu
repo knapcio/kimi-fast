@@ -105,10 +105,11 @@ Err compare_f32(const std::vector<float>& ref, const std::vector<float>& got) {
     return e;
 }
 
-void make_synth_blobs(std::vector<uint8_t>& h_blobs) {
+void make_synth_blobs(std::vector<uint8_t>& h_blobs, std::vector<uint16_t>& in_sign) {
     h_blobs.assign(size_t(KIMI_EXPERTS) * KIMI_EXPERT_STRIDE_BYTES, 0u);
     std::mt19937 rng(505u);
-    std::vector<uint16_t> in_sign(KIMI_ROUTED_HIDDEN), out_sign(KIMI_ROUTED_HIDDEN);
+    in_sign.resize(KIMI_ROUTED_HIDDEN);
+    std::vector<uint16_t> out_sign(KIMI_ROUTED_HIDDEN);
     for (uint32_t c = 0u; c < KIMI_ROUTED_HIDDEN; c++) {
         in_sign[c]  = (rng() & 1u) ? 0x8000u : 0u;
         out_sign[c] = (rng() & 1u) ? 0x8000u : 0u;
@@ -136,18 +137,14 @@ void make_synth_blobs(std::vector<uint8_t>& h_blobs) {
         const uint16_t ef_in  = (e & 1u) ? 0x8000u : 0u;
         const uint16_t ef_out = ((e >> 1u) & 1u) ? 0x8000u : 0u;
         for (uint32_t c = 0u; c < KIMI_ROUTED_HIDDEN; c++) {
-            sc[0u * KIMI_ROUTED_HIDDEN + c] = mag_g | (in_sign[c] ^ ef_in);
-            sc[1u * KIMI_ROUTED_HIDDEN + c] = mag_u | (in_sign[c] ^ ef_in);
+            sc[kimi::moe_cs::kFullGateSu + c] = mag_g | (in_sign[c] ^ ef_in);
+            sc[kimi::moe_cs::kFullUpSu   + c] = mag_u | (in_sign[c] ^ ef_in);
+            sc[kimi::moe_cs::kFullDownSv + c] = mag_d | (out_sign[c] ^ ef_out);
         }
-        const size_t off_gsv = 2ull * KIMI_ROUTED_HIDDEN;
         for (uint32_t c = 0u; c < 512u; c++) {
-            sc[off_gsv + c]         = mag_v;
-            sc[off_gsv + 512u + c]  = mag_v;
-            sc[off_gsv + 1024u + c] = mag_v;
-        }
-        const size_t off_dsv = off_gsv + 1536ull;
-        for (uint32_t c = 0u; c < KIMI_ROUTED_HIDDEN; c++) {
-            sc[off_dsv + c] = mag_d | (out_sign[c] ^ ef_out);
+            sc[kimi::moe_cs::kFullGateSv + c] = mag_v;
+            sc[kimi::moe_cs::kFullUpSv   + c] = mag_v;
+            sc[kimi::moe_cs::kFullDownSu + c] = mag_v;
         }
     }
 }
@@ -177,7 +174,8 @@ int main(int argc, char** argv) {
     occ_line("fc1_btab<Compact, PDL>",       kimi::kimi_moe_fc1_btab_kernel<true, true>);
 
     std::vector<uint8_t> h_full, h_comp(kimi::moe_cs::kCompactLayerBytes);
-    make_synth_blobs(h_full);
+    std::vector<uint16_t> in_sign;
+    make_synth_blobs(h_full, in_sign);
     std::string cerr;
     if (!kimi::moe_cs::compact_layer(h_full.data(), h_comp.data(), &cerr, nullptr, 4u)) {
         std::fprintf(stderr, "compact_layer failed: %s\n", cerr.c_str());
@@ -197,6 +195,12 @@ int main(int argc, char** argv) {
         std::fprintf(stderr, "MoeDecodeWhtTable::build failed\n");
         return 2;
     }
+    for (uint32_t li = 0u; li < 2u; li++) {
+        if (!kimi::moe_dec_prewht_on(wht_tbl.get(li))) {
+            std::fprintf(stderr, "FAIL: layer %u did not certify Pre-WHT input signs\n", li);
+            return 2;
+        }
+    }
 
     constexpr uint32_t MAX_M = KIMI_MAX_DECODE_M;
     constexpr uint32_t MAX_G = MAX_M * KIMI_TOP_K;
@@ -208,10 +212,15 @@ int main(int argc, char** argv) {
         std::memcpy(&v, &b, 2u);
     }
     std::vector<uint16_t> h_x_mixed = h_x;
-    // Inject FP16 overflow (>65504 after WHT) on row 1, kb=0 and FP16 subnormal (2^-16) on row 2, kb=3.
+    // Construct sign-aligned overflow on row 1, kb=0 (WHT128(12000 * ones) / sqrt(128) = 135,764 > 65,504)
+    // and sign-aligned subnormal on row 2, kb=3 (WHT128 -> non-zero < 2^-14).
+    const uint16_t s0_ref = in_sign[0];
+    const uint16_t s3_ref = in_sign[3u * 128u];
     for (uint32_t c = 0u; c < 128u; c++) {
-        __nv_bfloat16 hi = __float2bfloat16_rn(12000.0f);
-        __nv_bfloat16 lo = __float2bfloat16_rn(0x1p-16f);
+        const float hi_v = ((in_sign[c] ^ s0_ref) != 0u) ? -12000.0f : 12000.0f;
+        const float lo_v = ((in_sign[3u * 128u + c] ^ s3_ref) != 0u) ? -0x1p-18f : 0x1p-18f;
+        __nv_bfloat16 hi = __float2bfloat16_rn(hi_v);
+        __nv_bfloat16 lo = __float2bfloat16_rn(lo_v);
         std::memcpy(&h_x_mixed[size_t(1u) * KIMI_ROUTED_HIDDEN + c], &hi, 2u);
         std::memcpy(&h_x_mixed[size_t(2u) * KIMI_ROUTED_HIDDEN + 3u * 128u + c], &lo, 2u);
     }
@@ -228,7 +237,7 @@ int main(int argc, char** argv) {
     }
 
     __nv_bfloat16 *d_x = nullptr, *d_x_mixed = nullptr;
-    uint32_t *d_ids = nullptr, *d_ng = nullptr, *d_btab = nullptr;
+    uint32_t *d_ids = nullptr, *d_ng = nullptr, *d_btab0 = nullptr, *d_btab1 = nullptr;
     float *d_gates = nullptr, *d_part = nullptr, *d_out0 = nullptr, *d_out1 = nullptr;
     kimi::ActiveExpertGroup* d_grp = nullptr;
     CK(cudaMalloc(&d_x, h_x.size() * 2u));
@@ -237,7 +246,9 @@ int main(int argc, char** argv) {
     CK(cudaMalloc(&d_gates, h_gates.size() * 4u));
     CK(cudaMalloc(&d_grp, size_t(MAX_G) * sizeof(kimi::ActiveExpertGroup)));
     CK(cudaMalloc(&d_ng, sizeof(uint32_t)));
-    CK(cudaMalloc(&d_btab, size_t(MAX_G) * 4u * 512u * sizeof(uint32_t)));
+    const size_t btab_bytes = size_t(MAX_G) * 4u * 512u * sizeof(uint32_t);
+    CK(cudaMalloc(&d_btab0, btab_bytes));
+    CK(cudaMalloc(&d_btab1, btab_bytes));
     CK(cudaMalloc(&d_part, size_t(MAX_M) * KIMI_TOP_K * KIMI_ROUTED_HIDDEN * sizeof(float)));
     CK(cudaMalloc(&d_out0, size_t(MAX_M) * KIMI_ROUTED_HIDDEN * sizeof(float)));
     CK(cudaMalloc(&d_out1, size_t(MAX_M) * KIMI_ROUTED_HIDDEN * sizeof(float)));
@@ -251,6 +262,7 @@ int main(int argc, char** argv) {
 
     struct Case { const char* name; uint32_t M; uint32_t li; bool mixed; };
     const Case cases[] = {
+        {"Full    M=1  normal",        1u, 0u, false},
         {"Full    M=4  normal",        4u, 0u, false},
         {"Full    M=6  normal",        6u, 0u, false},
         {"Full    M=8  normal",        8u, 0u, false},
@@ -258,6 +270,7 @@ int main(int argc, char** argv) {
         {"Full    M=16 normal",       16u, 0u, false},
         {"Full    M=6  mixed-ovf/sub", 6u, 0u, true},
         {"Compact M=6  normal",        6u, 1u, false},
+        {"Compact M=6  mixed-ovf/sub", 6u, 1u, true},
         {"Compact M=16 normal",       16u, 1u, false},
     };
 
@@ -269,32 +282,85 @@ int main(int argc, char** argv) {
         const __nv_bfloat16* xptr = c.mixed ? d_x_mixed : d_x;
         const uint32_t max_g = c.M * KIMI_TOP_K;
 
-        auto run_full = [&](int v, float* out) {
-            const kimi::MoeFc1Mode mode = kimi::moe_dec_fc1_mode(wht, v != 0, max_g);
-            kimi::launch_moe_group_dispatch(d_ids, d_gates, d_grp, d_ng, nullptr, c.M, 0, mode, xptr);
-            kimi::launch_moe_tp6_k1p5_fc1_fused(xptr, blob, d_grp, d_ng, max_g, d_btab, 0, mode, layout, d_part, c.M);
-            kimi::launch_moe_tp6_k1p5_down_quadob(d_btab, blob, d_grp, d_ng, max_g, out, 0, d_part, nullptr, c.M,
-                                                  d_ids, false, wht, layout);
-        };
+        const kimi::MoeFc1Mode mode_ref = kimi::moe_dec_fc1_mode(wht, false, max_g);
+        const kimi::MoeFc1Mode mode_new = kimi::moe_dec_fc1_mode(wht, true, max_g);
+        if (mode_ref.packed_fc1 || !mode_new.packed_fc1) {
+            std::fprintf(stderr, "FAIL: %s did not select exact vs packed_fc1\n", c.name);
+            return 1;
+        }
+
+        CK(cudaMemset(d_btab0, 0x7F, btab_bytes));
+        CK(cudaMemset(d_btab1, 0xFF, btab_bytes));
         CK(cudaMemset(d_out0, 0, size_t(c.M) * KIMI_ROUTED_HIDDEN * 4u));
         CK(cudaMemset(d_out1, 0, size_t(c.M) * KIMI_ROUTED_HIDDEN * 4u));
-        run_full(0, d_out0);
-        run_full(1, d_out1);
+
+        kimi::launch_moe_group_dispatch(d_ids, d_gates, d_grp, d_ng, nullptr, c.M, 0, mode_ref, xptr);
+        kimi::launch_moe_tp6_k1p5_fc1_fused(xptr, blob, d_grp, d_ng, max_g, d_btab0, 0, mode_ref, layout, d_part, c.M);
+        kimi::launch_moe_tp6_k1p5_down_quadob(d_btab0, blob, d_grp, d_ng, max_g, d_out0, 0, d_part, nullptr, c.M,
+                                              d_ids, false, wht, layout);
+
+        kimi::launch_moe_group_dispatch(d_ids, d_gates, d_grp, d_ng, nullptr, c.M, 0, mode_new, xptr);
+        kimi::launch_moe_tp6_k1p5_fc1_fused(xptr, blob, d_grp, d_ng, max_g, d_btab1, 0, mode_new, layout, d_part, c.M);
+        kimi::launch_moe_tp6_k1p5_down_quadob(d_btab1, blob, d_grp, d_ng, max_g, d_out1, 0, d_part, nullptr, c.M,
+                                              d_ids, false, wht, layout);
         CK(cudaDeviceSynchronize());
+
+        bool flags_ok = true;
+        if (c.mixed) {
+            std::vector<uint32_t> fmts(size_t(c.M) * 28u);
+            const uint32_t* d_fmts = reinterpret_cast<const uint32_t*>(wht->x_wht) +
+                                     KIMI_MAX_DECODE_M * KIMI_ROUTED_HIDDEN / 2u;
+            CK(cudaMemcpy(fmts.data(), d_fmts, fmts.size() * 4u, cudaMemcpyDeviceToHost));
+            flags_ok = (fmts[1u * 28u + 0u] == 1u) && (fmts[2u * 28u + 3u] == 1u);
+        }
+
+        // Compare active down_btab FP16 fragments directly (isolates FC1 before Down).
+        uint32_t ng_h = 0u;
+        CK(cudaMemcpy(&ng_h, d_ng, sizeof(uint32_t), cudaMemcpyDeviceToHost));
+        std::vector<kimi::ActiveExpertGroup> h_grp(ng_h);
+        if (ng_h > 0u) CK(cudaMemcpy(h_grp.data(), d_grp, ng_h * sizeof(kimi::ActiveExpertGroup), cudaMemcpyDeviceToHost));
+        std::vector<uint32_t> hb0(size_t(ng_h) * 4u * 512u), hb1(hb0.size());
+        if (ng_h > 0u) {
+            CK(cudaMemcpy(hb0.data(), d_btab0, hb0.size() * 4u, cudaMemcpyDeviceToHost));
+            CK(cudaMemcpy(hb1.data(), d_btab1, hb1.size() * 4u, cudaMemcpyDeviceToHost));
+        }
+        std::vector<float> fb0, fb1;
+        for (uint32_t slot = 0u; slot < ng_h; slot++) {
+            const uint32_t nr = h_grp[slot].nr;
+            for (uint32_t ch = 0u; ch < 4u; ch++) {
+                const uint32_t* p0 = hb0.data() + (size_t(slot) * 4u + ch) * 512u;
+                const uint32_t* p1 = hb1.data() + (size_t(slot) * 4u + ch) * 512u;
+                for (uint32_t ks = 0u; ks < 8u; ks++) {
+                    for (uint32_t r = 0u; r < nr; r++) {
+                        for (uint32_t w = 0u; w < 8u; w++) {
+                            const uint32_t idx = ks * 64u + r * 8u + w;
+                            __half2 a, b;
+                            std::memcpy(&a, &p0[idx], 4u);
+                            std::memcpy(&b, &p1[idx], 4u);
+                            fb0.push_back(__half2float(a.x)); fb0.push_back(__half2float(a.y));
+                            fb1.push_back(__half2float(b.x)); fb1.push_back(__half2float(b.y));
+                        }
+                    }
+                }
+            }
+        }
+        Err e_btab = compare_f32(fb0, fb1);
 
         std::vector<float> o0(size_t(c.M) * KIMI_ROUTED_HIDDEN), o1(o0.size());
         CK(cudaMemcpy(o0.data(), d_out0, o0.size() * 4u, cudaMemcpyDeviceToHost));
         CK(cudaMemcpy(o1.data(), d_out1, o1.size() * 4u, cudaMemcpyDeviceToHost));
         Err err = compare_f32(o0, o1);
-        const bool ok = (err.nonfin == 0u && err.rel_l2 <= 0.02);
+        const bool ok = flags_ok && (err.nonfin == 0u && e_btab.nonfin == 0u &&
+                                     err.rel_l2 <= 0.02 && e_btab.rel_l2 <= 0.02);
         if (!ok) fails++;
-        std::printf("  %-26s rel_l2=%.5f max_abs=%.5f cos=%.6f nonfin=%llu %s\n",
-                    c.name, err.rel_l2, err.max_abs, err.cos_sim, (unsigned long long)err.nonfin, ok ? "OK" : "FAIL");
+        std::printf("  %-26s btab_rel=%.5f | out rel_l2=%.5f max_abs=%.5f cos=%.6f flags=%d %s\n",
+                    c.name, e_btab.rel_l2, err.rel_l2, err.max_abs, err.cos_sim, flags_ok ? 1 : 0, ok ? "OK" : "FAIL");
 
         auto launch_fc1 = [&](int v) {
-            const kimi::MoeFc1Mode mode = kimi::moe_dec_fc1_mode(wht, v != 0, max_g);
+            const kimi::MoeFc1Mode mode = v ? mode_new : mode_ref;
+            uint32_t* bt = v ? d_btab1 : d_btab0;
             kimi::launch_moe_group_dispatch(d_ids, d_gates, d_grp, d_ng, nullptr, c.M, 0, mode, xptr);
-            kimi::launch_moe_tp6_k1p5_fc1_fused(xptr, blob, d_grp, d_ng, max_g, d_btab, 0, mode, layout, d_part, c.M);
+            kimi::launch_moe_tp6_k1p5_fc1_fused(xptr, blob, d_grp, d_ng, max_g, bt, 0, mode, layout, d_part, c.M);
         };
         Stats warm[2], cold[2];
         time_ab(launch_fc1, runs, false, fl, warm);
@@ -310,7 +376,7 @@ int main(int argc, char** argv) {
     wht_tbl.release();
     cudaFree(d_full); cudaFree(d_comp); cudaFree(d_x); cudaFree(d_x_mixed);
     cudaFree(d_ids); cudaFree(d_gates); cudaFree(d_grp); cudaFree(d_ng);
-    cudaFree(d_btab); cudaFree(d_part); cudaFree(d_out0); cudaFree(d_out1);
+    cudaFree(d_btab0); cudaFree(d_btab1); cudaFree(d_part); cudaFree(d_out0); cudaFree(d_out1);
     std::printf("\nSUMMARY KIMI_TURBO_FC1_BTAB: %s (%u failed)\n", fails == 0u ? "PASS" : "FAIL", fails);
     return (fails == 0u) ? 0 : 1;
 }
