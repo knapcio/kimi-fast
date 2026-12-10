@@ -47,7 +47,7 @@ void ab_dfs_base_kernel(kda_detail::KdaTreeIo io, kda_detail::KdaTreeOut out,
     if (M > KIMI_MAX_DECODE_M) M = KIMI_MAX_DECODE_M;
     if (M == 0u) return;
     if (d_state) io.parents = d_state->tree_parent;
-    kda_detail::tree_dfs_forward_with<kda_detail::DFS_SCHED_LINEAR>(
+    kda_detail::tree_dfs_forward(
         sm, reinterpret_cast<float*>(ck), ck_slots, io, M, blockIdx.x, blockIdx.y);
     kda_detail::tree_dfs_finish(sm, arrivals + blockIdx.y, io.y_f32, out, M, blockIdx.y);
 }
@@ -63,7 +63,7 @@ void ab_dfs_opt_kernel(kda_detail::KdaTreeIo io, kda_detail::KdaTreeOut out,
     if (M > KIMI_MAX_DECODE_M) M = KIMI_MAX_DECODE_M;
     if (M == 0u) return;
     if (d_state) io.parents = d_state->tree_parent;
-    kda_detail::tree_dfs_opt_forward_with<kda_detail::DFS_SCHED_LINEAR>(
+    kda_detail::tree_dfs_opt_forward(
         sm, reinterpret_cast<float*>(ck), ck_slots, io, M, blockIdx.x, blockIdx.y);
     kda_detail::tree_dfs_opt_finish(sm, arrivals + blockIdx.y, io.y_f32, out, M, blockIdx.y);
 }
@@ -74,7 +74,8 @@ void ab_commit_base_kernel(const float* __restrict__ logs0, float* __restrict__ 
                            const __nv_bfloat16* __restrict__ conv_tree0,
                            __nv_bfloat16* __restrict__ conv_out0,
                            uint64_t log_stride_bytes, uint64_t state_stride_bytes,
-                           uint64_t conv_stride_bytes, uint32_t num_layers,
+                           uint64_t conv_tree_stride_bytes, uint64_t conv_out_stride_bytes,
+                           uint32_t num_layers,
                            const KimiStepState* __restrict__ d_state) {
     const uint32_t layer = blockIdx.z;
     if (layer >= num_layers) return;
@@ -83,8 +84,8 @@ void ab_commit_base_kernel(const float* __restrict__ logs0, float* __restrict__ 
     if (cnt > KIMI_MAX_DECODE_M) cnt = KIMI_MAX_DECODE_M;
     const float* logp = reinterpret_cast<const float*>(reinterpret_cast<const uint8_t*>(logs0) + uint64_t(layer) * log_stride_bytes);
     float* stp = reinterpret_cast<float*>(reinterpret_cast<uint8_t*>(states0) + uint64_t(layer) * state_stride_bytes);
-    const __nv_bfloat16* ct = reinterpret_cast<const __nv_bfloat16*>(reinterpret_cast<const uint8_t*>(conv_tree0) + uint64_t(layer) * conv_stride_bytes);
-    __nv_bfloat16* co = reinterpret_cast<__nv_bfloat16*>(reinterpret_cast<uint8_t*>(conv_out0) + uint64_t(layer) * conv_stride_bytes);
+    const __nv_bfloat16* ct = reinterpret_cast<const __nv_bfloat16*>(reinterpret_cast<const uint8_t*>(conv_tree0) + uint64_t(layer) * conv_tree_stride_bytes);
+    __nv_bfloat16* co = reinterpret_cast<__nv_bfloat16*>(reinterpret_cast<uint8_t*>(conv_out0) + uint64_t(layer) * conv_out_stride_bytes);
 
     const uint32_t vs = blockIdx.x, h = blockIdx.y, tid = threadIdx.x;
     const uint32_t warp = tid >> 5u, lane = tid & 31u;
@@ -137,7 +138,8 @@ void ab_commit_opt_kernel(const float* __restrict__ logs0, float* __restrict__ s
                           const __nv_bfloat16* __restrict__ conv_tree0,
                           __nv_bfloat16* __restrict__ conv_out0,
                           uint64_t log_stride_bytes, uint64_t state_stride_bytes,
-                          uint64_t conv_stride_bytes, uint32_t num_layers,
+                          uint64_t conv_tree_stride_bytes, uint64_t conv_out_stride_bytes,
+                          uint32_t num_layers,
                           const KimiStepState* __restrict__ d_state) {
     const uint32_t layer = blockIdx.z;
     if (layer >= num_layers) return;
@@ -146,8 +148,8 @@ void ab_commit_opt_kernel(const float* __restrict__ logs0, float* __restrict__ s
     if (cnt > KIMI_MAX_DECODE_M) cnt = KIMI_MAX_DECODE_M;
     const float* logp = reinterpret_cast<const float*>(reinterpret_cast<const uint8_t*>(logs0) + uint64_t(layer) * log_stride_bytes);
     float* stp = reinterpret_cast<float*>(reinterpret_cast<uint8_t*>(states0) + uint64_t(layer) * state_stride_bytes);
-    const __nv_bfloat16* ct = reinterpret_cast<const __nv_bfloat16*>(reinterpret_cast<const uint8_t*>(conv_tree0) + uint64_t(layer) * conv_stride_bytes);
-    __nv_bfloat16* co = reinterpret_cast<__nv_bfloat16*>(reinterpret_cast<uint8_t*>(conv_out0) + uint64_t(layer) * conv_stride_bytes);
+    const __nv_bfloat16* ct = reinterpret_cast<const __nv_bfloat16*>(reinterpret_cast<const uint8_t*>(conv_tree0) + uint64_t(layer) * conv_tree_stride_bytes);
+    __nv_bfloat16* co = reinterpret_cast<__nv_bfloat16*>(reinterpret_cast<uint8_t*>(conv_out0) + uint64_t(layer) * conv_out_stride_bytes);
 
     const uint32_t vs = blockIdx.x, h = blockIdx.y, tid = threadIdx.x;
     const uint32_t warp = tid >> 5u, lane = tid & 31u;
@@ -249,12 +251,28 @@ bool same_buf(const char* name, const Dev<T>& ref, const Dev<T>& got, size_t cou
     return true;
 }
 
+__global__ void l2_flush_readonly_kernel(const uint4* __restrict__ buf, size_t n_u4, uint32_t* __restrict__ sink) {
+    uint32_t acc = 0u;
+    const size_t stride = size_t(gridDim.x) * blockDim.x;
+    for (size_t i = size_t(blockIdx.x) * blockDim.x + threadIdx.x; i < n_u4; i += stride) {
+        const uint4 v = buf[i];
+        acc ^= v.x ^ v.y ^ v.z ^ v.w;
+    }
+    if (acc == 0xDEADBEEFu) *sink = acc;
+}
+
 struct L2Flusher {
-    uint32_t* buf = nullptr;
-    size_t bytes = 96ull * 1024ull * 1024ull;
-    void init() { CK(cudaMalloc(&buf, bytes)); CK(cudaMemset(buf, 0x5A, bytes)); }
-    void flush(cudaStream_t st) { CK(cudaMemsetAsync(buf, 0xA5, bytes, st)); }
-    ~L2Flusher() { if (buf) cudaFree(buf); }
+    uint4* buf = nullptr;
+    uint32_t* sink = nullptr;
+    size_t n_u4 = (96ull * 1024ull * 1024ull) / sizeof(uint4);
+    void init() {
+        CK(cudaMalloc(&buf, n_u4 * sizeof(uint4)));
+        CK(cudaMalloc(&sink, sizeof(uint32_t)));
+        CK(cudaMemset(buf, 0x5A, n_u4 * sizeof(uint4)));
+        CK(cudaMemset(sink, 0, sizeof(uint32_t)));
+    }
+    void flush(cudaStream_t st) { l2_flush_readonly_kernel<<<256, 256, 0, st>>>(buf, n_u4, sink); }
+    ~L2Flusher() { if (buf) cudaFree(buf); if (sink) cudaFree(sink); }
 };
 
 struct Stats { float med, p25, p75; };
@@ -447,12 +465,13 @@ int main(int argc, char** argv) {
     CK(cudaMemcpyAsync(st1.p, st_init.p, st_init.n * 4u, cudaMemcpyDeviceToDevice, st));
     co0.poison(st); co1.poison(st);
     dim3 cg(4u, KIMI_HEADS_TP6, KDA_LAYERS);
+    const size_t conv_out_l = 9u * W;
     ab_commit_base_kernel<<<cg, 128, 0, st>>>(
         logs_all.p, st0.p, bf(ct_all.p), bf(co0.p),
-        log_l * 4u, state_l * 4u, conv_l * 2u, KDA_LAYERS, d_state);
+        log_l * 4u, state_l * 4u, conv_l * 2u, conv_out_l * 2u, KDA_LAYERS, d_state);
     ab_commit_opt_kernel<<<cg, 128, 0, st>>>(
         logs_all.p, st1.p, bf(ct_all.p), bf(co1.p),
-        log_l * 4u, state_l * 4u, conv_l * 2u, KDA_LAYERS, d_state);
+        log_l * 4u, state_l * 4u, conv_l * 2u, conv_out_l * 2u, KDA_LAYERS, d_state);
     CK(cudaStreamSynchronize(st));
     if (!same_buf("commit state", st0, st1, st0.n) || !same_buf("commit conv", co0, co1, co0.n)) {
         std::fprintf(stderr, "FAIL commit-log parity\n");
@@ -519,7 +538,9 @@ int main(int argc, char** argv) {
             CK(cudaStreamBeginCapture(st, cudaStreamCaptureModeGlobal));
             for (uint32_t l = 0u; l < KDA_LAYERS; l++) {
                 auto io = make_io(v ? o1 : o0);
-                io.state = st_init.p + size_t(l) * state_l;
+                io.state          = st_init.p + size_t(l) * state_l;
+                io.tree_log       = logs_all.p + size_t(l) * log_l;
+                io.conv_tree_hist = bf(ct_all.p + size_t(l) * conv_l);
                 if (v == 0) {
                     ab_dfs_base_kernel<<<grid, 128, kda_detail::dfs_smem_bytes(slots_base), st>>>(
                         io, make_out(o0), d_state, R, slots_base, o0.arr.p);
@@ -550,11 +571,11 @@ int main(int argc, char** argv) {
         if (v == 0) {
             ab_commit_base_kernel<<<cg, 128, 0, st>>>(
                 logs_all.p, st0.p, bf(ct_all.p), bf(co0.p),
-                log_l * 4u, state_l * 4u, conv_l * 2u, KDA_LAYERS, d_state);
+                log_l * 4u, state_l * 4u, conv_l * 2u, conv_out_l * 2u, KDA_LAYERS, d_state);
         } else {
             ab_commit_opt_kernel<<<cg, 128, 0, st>>>(
                 logs_all.p, st1.p, bf(ct_all.p), bf(co1.p),
-                log_l * 4u, state_l * 4u, conv_l * 2u, KDA_LAYERS, d_state);
+                log_l * 4u, state_l * 4u, conv_l * 2u, conv_out_l * 2u, KDA_LAYERS, d_state);
         }
     }, runs, false, fl, st, cs);
     std::printf("\n69-layer commit-log (cnt=4): base %.2f ms  opt %.2f ms  delta %+6.2f%%\n",

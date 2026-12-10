@@ -373,7 +373,7 @@ build/test_gumbel_golden: bench/test_gumbel_golden.cu src/kernels_extra_dspark.o
 build/test_kda_ares_parity: bench/test_kda_ares_parity.cu src/kernels_kda_mla.o src/kernels_attnres_router.o include/kimi_kda_tree.cuh include/kimi_kda_tree_dfs.cuh include/kimi_kda_tree_dfs_opt.cuh $(FLAGS_STAMP) | build
 	$(NVCC) $(NVCCFLAGS) bench/test_kda_ares_parity.cu src/kernels_kda_mla.o src/kernels_attnres_router.o $(LDFLAGS) -o $@
 
-build/test_kda_decode_ab: bench/test_kda_decode_ab.cu include/kimi_kda_tree.cuh include/kimi_kda_tree_dfs.cuh include/kimi_kda_tree_dfs_opt.cuh include/kimi_kernels.cuh include/kimi_ptx.cuh $(FLAGS_STAMP) | build
+build/test_kda_decode_ab: bench/test_kda_decode_ab.cu include/kimi_fast.h include/kimi_kda_tree.cuh include/kimi_kda_tree_dfs.cuh include/kimi_kda_tree_dfs_opt.cuh include/kimi_kernels.cuh include/kimi_ptx.cuh $(FLAGS_STAMP) | build
 	$(NVCC) $(NVCCFLAGS) bench/test_kda_decode_ab.cu $(LDFLAGS) -o $@
 
 # Committed-key union, bitmap form against the default form: byte equality on randomized / degenerate / batched

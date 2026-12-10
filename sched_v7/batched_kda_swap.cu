@@ -404,6 +404,124 @@ void batched_mla_kv_write_fp8_kernel(
 //    64*C CTAs (4 V-column slices x 16 heads x C sequences): reads kda_state ONCE into
 //    s_cur[32] registers, supports in_slot == out_slot, writes kda_y_f32[B, 2048].
 // ============================================================================
+#if KIMI_KDA_DECODE_OPT
+__device__ __forceinline__ void batched_kda_splitv_opt_row(
+    uint32_t buf, uint32_t r, uint32_t k, uint32_t count,
+    uint32_t h, uint32_t tid, uint32_t warp, uint32_t lane,
+    uint32_t ch, uint32_t vcol, uint32_t kbase,
+    uint32_t out_slot, uint64_t state_slot_stride, uint64_t state_layer_stride, uint32_t layer,
+    float qv, float kv, float vv, float dtb, float a_exp,
+    const __nv_bfloat16* __restrict__ fb_raw,
+    const __nv_bfloat16* __restrict__ b_raw,
+    const uint32_t* __restrict__ row_in_slots,
+    const uint32_t* __restrict__ row_out_slots,
+    float* __restrict__ kda_state_slab,
+    float* __restrict__ kda_y_f32,
+    float (&s_cur)[32],
+    float (&sm_q)[2][SCHED_KDA_HEAD_DIM], float (&sm_k)[2][SCHED_KDA_HEAD_DIM],
+    float (&sm_v)[2][SCHED_KDA_HEAD_DIM], float (&sm_dec)[2][SCHED_KDA_HEAD_DIM],
+    float (&sm_red_q)[2][4], float (&sm_red_k)[2][4],
+    float (&sm_q_inv)[2], float (&sm_k_inv)[2],
+    float (&sm_part)[2][4][33], float (&sm_y)[2][4][33])
+{
+    float qsq = warp_sum_f32(qv * qv);
+    float ksq = warp_sum_f32(kv * kv);
+    if (lane == 0u) {
+        sm_red_q[buf][warp] = qsq;
+        sm_red_k[buf][warp] = ksq;
+    }
+    __syncthreads();
+    if (warp == 0u) {
+        float t = (lane < 4u) ? sm_red_q[buf][lane] : 0.0f;
+        t = warp_sum_f32(t);
+        if (lane == 0u) sm_q_inv[buf] = rsqrtf(t * (1.0f / 128.0f) + (KIMI_L2_EPS / 128.0f));
+    } else if (warp == 1u) {
+        float t = (lane < 4u) ? sm_red_k[buf][lane] : 0.0f;
+        t = warp_sum_f32(t);
+        if (lane == 0u) sm_k_inv[buf] = rsqrtf(t * (1.0f / 128.0f) + (KIMI_L2_EPS / 128.0f)) * INV_SQRT128;
+    }
+    __syncthreads();
+    float q_inv = sm_q_inv[buf];
+    float k_inv = sm_k_inv[buf];
+
+    float fb      = __bfloat162float(fb_raw[uint64_t(r) * KIMI_KDA_OUT_TP6 + ch]) + dtb;
+    float dec_log = (1.0f / (1.0f + expf(-(fb * a_exp)))) * KIMI_GATE_LB;
+    float rate    = 1.0f / (1.0f + expf(-__bfloat162float(b_raw[uint64_t(r) * SCHED_KDA_HEADS_TP6 + h])));
+
+    sm_q[buf][tid]   = qv * q_inv * (1.0f / 128.0f);
+    sm_k[buf][tid]   = kv * k_inv;
+    sm_v[buf][tid]   = vv;
+    sm_dec[buf][tid] = expf(dec_log);
+    __syncthreads();
+
+    const float4* dec4 = reinterpret_cast<const float4*>(&sm_dec[buf][kbase]);
+    const float4* k4   = reinterpret_cast<const float4*>(&sm_k[buf][kbase]);
+    const float4* q4   = reinterpret_cast<const float4*>(&sm_q[buf][kbase]);
+    float pred_part = 0.0f;
+#pragma unroll
+    for (uint32_t j = 0u; j < 8u; j++) {
+        const float4 dv4 = dec4[j];
+        const float4 kv4 = k4[j];
+        const float d0 = s_cur[j * 4u + 0u] * dv4.x;
+        const float d1 = s_cur[j * 4u + 1u] * dv4.y;
+        const float d2 = s_cur[j * 4u + 2u] * dv4.z;
+        const float d3 = s_cur[j * 4u + 3u] * dv4.w;
+        s_cur[j * 4u + 0u] = d0;
+        s_cur[j * 4u + 1u] = d1;
+        s_cur[j * 4u + 2u] = d2;
+        s_cur[j * 4u + 3u] = d3;
+        pred_part = fmaf(kv4.x, d0, pred_part);
+        pred_part = fmaf(kv4.y, d1, pred_part);
+        pred_part = fmaf(kv4.z, d2, pred_part);
+        pred_part = fmaf(kv4.w, d3, pred_part);
+    }
+    sm_part[buf][warp][lane] = pred_part;
+    __syncthreads();
+
+    float pred_v  = sm_part[buf][0][lane] + sm_part[buf][1][lane] +
+                    sm_part[buf][2][lane] + sm_part[buf][3][lane];
+    float delta_v = (sm_v[buf][vcol] - pred_v) * rate;
+
+    float y_part = 0.0f;
+    const bool skip_s_store =
+        (k + 1u < count) && (out_slot == row_in_slots[r + 1u]) && (out_slot == row_out_slots[r + 1u]);
+    float* s_out = kda_state_slab + uint64_t(out_slot) * state_slot_stride +
+                   uint64_t(layer) * state_layer_stride + uint64_t(h) * 16384u;
+#pragma unroll
+    for (uint32_t j = 0u; j < 8u; j++) {
+        const float4 kv4 = k4[j];
+        const float4 qv4 = q4[j];
+        const float n0 = fmaf(kv4.x, delta_v, s_cur[j * 4u + 0u]);
+        const float n1 = fmaf(kv4.y, delta_v, s_cur[j * 4u + 1u]);
+        const float n2 = fmaf(kv4.z, delta_v, s_cur[j * 4u + 2u]);
+        const float n3 = fmaf(kv4.w, delta_v, s_cur[j * 4u + 3u]);
+        s_cur[j * 4u + 0u] = n0;
+        s_cur[j * 4u + 1u] = n1;
+        s_cur[j * 4u + 2u] = n2;
+        s_cur[j * 4u + 3u] = n3;
+        if (!skip_s_store) {
+            const uint32_t kr0 = kbase + j * 4u;
+            s_out[(kr0 + 0u) * SCHED_KDA_HEAD_DIM + vcol] = n0;
+            s_out[(kr0 + 1u) * SCHED_KDA_HEAD_DIM + vcol] = n1;
+            s_out[(kr0 + 2u) * SCHED_KDA_HEAD_DIM + vcol] = n2;
+            s_out[(kr0 + 3u) * SCHED_KDA_HEAD_DIM + vcol] = n3;
+        }
+        y_part = fmaf(qv4.x, n0, y_part);
+        y_part = fmaf(qv4.y, n1, y_part);
+        y_part = fmaf(qv4.z, n2, y_part);
+        y_part = fmaf(qv4.w, n3, y_part);
+    }
+    sm_y[buf][warp][lane] = y_part;
+    __syncthreads();
+
+    if (warp == 0u) {
+        float y_val = sm_y[buf][0][lane] + sm_y[buf][1][lane] +
+                      sm_y[buf][2][lane] + sm_y[buf][3][lane];
+        kda_y_f32[uint64_t(r) * KIMI_KDA_OUT_TP6 + h * SCHED_KDA_HEAD_DIM + vcol] = y_val;
+    }
+}
+#endif
+
 __global__ __launch_bounds__(128, 2)
 void batched_kda_splitv_step_quant_kernel(
     const uint32_t* __restrict__ row_in_slots,
@@ -611,102 +729,12 @@ void batched_kda_splitv_step_quant_kernel(
         }
 
 #if KIMI_KDA_DECODE_OPT
-        const uint32_t buf = k & 1u;
-        float qsq = warp_sum_f32(qv * qv);
-        float ksq = warp_sum_f32(kv * kv);
-        if (lane == 0u) {
-            sm_red_q[buf][warp] = qsq;
-            sm_red_k[buf][warp] = ksq;
-        }
-        __syncthreads();
-        if (warp == 0u) {
-            float t = (lane < 4u) ? sm_red_q[buf][lane] : 0.0f;
-            t = warp_sum_f32(t);
-            if (lane == 0u) sm_q_inv[buf] = rsqrtf(t * (1.0f / 128.0f) + (KIMI_L2_EPS / 128.0f));
-        } else if (warp == 1u) {
-            float t = (lane < 4u) ? sm_red_k[buf][lane] : 0.0f;
-            t = warp_sum_f32(t);
-            if (lane == 0u) sm_k_inv[buf] = rsqrtf(t * (1.0f / 128.0f) + (KIMI_L2_EPS / 128.0f)) * INV_SQRT128;
-        }
-        __syncthreads();
-        float q_inv = sm_q_inv[buf];
-        float k_inv = sm_k_inv[buf];
-
-        float fb      = __bfloat162float(fb_raw[uint64_t(r) * KIMI_KDA_OUT_TP6 + ch]) + dtb;
-        float dec_log = (1.0f / (1.0f + expf(-(fb * a_exp)))) * KIMI_GATE_LB;
-        float rate    = 1.0f / (1.0f + expf(-__bfloat162float(b_raw[uint64_t(r) * SCHED_KDA_HEADS_TP6 + h])));
-
-        sm_q[buf][tid]   = qv * q_inv * (1.0f / 128.0f);
-        sm_k[buf][tid]   = kv * k_inv;
-        sm_v[buf][tid]   = vv;
-        sm_dec[buf][tid] = expf(dec_log);
-        __syncthreads();
-
-        const float4* dec4 = reinterpret_cast<const float4*>(&sm_dec[buf][kbase]);
-        const float4* k4   = reinterpret_cast<const float4*>(&sm_k[buf][kbase]);
-        const float4* q4   = reinterpret_cast<const float4*>(&sm_q[buf][kbase]);
-        float pred_part = 0.0f;
-#pragma unroll
-        for (uint32_t j = 0u; j < 8u; j++) {
-            const float4 dv4 = dec4[j];
-            const float4 kv4 = k4[j];
-            const float d0 = s_cur[j * 4u + 0u] * dv4.x;
-            const float d1 = s_cur[j * 4u + 1u] * dv4.y;
-            const float d2 = s_cur[j * 4u + 2u] * dv4.z;
-            const float d3 = s_cur[j * 4u + 3u] * dv4.w;
-            s_cur[j * 4u + 0u] = d0;
-            s_cur[j * 4u + 1u] = d1;
-            s_cur[j * 4u + 2u] = d2;
-            s_cur[j * 4u + 3u] = d3;
-            pred_part = fmaf(kv4.x, d0, pred_part);
-            pred_part = fmaf(kv4.y, d1, pred_part);
-            pred_part = fmaf(kv4.z, d2, pred_part);
-            pred_part = fmaf(kv4.w, d3, pred_part);
-        }
-        sm_part[buf][warp][lane] = pred_part;
-        __syncthreads();
-
-        float pred_v  = sm_part[buf][0][lane] + sm_part[buf][1][lane] +
-                        sm_part[buf][2][lane] + sm_part[buf][3][lane];
-        float delta_v = (sm_v[buf][vcol] - pred_v) * rate;
-
-        float y_part = 0.0f;
-        const bool skip_s_store =
-            (k + 1u < count) && (out_slot == row_in_slots[r + 1u]) && (out_slot == row_out_slots[r + 1u]);
-        float* s_out = kda_state_slab + uint64_t(out_slot) * state_slot_stride +
-                       uint64_t(layer) * state_layer_stride + uint64_t(h) * 16384u;
-#pragma unroll
-        for (uint32_t j = 0u; j < 8u; j++) {
-            const float4 kv4 = k4[j];
-            const float4 qv4 = q4[j];
-            const float n0 = fmaf(kv4.x, delta_v, s_cur[j * 4u + 0u]);
-            const float n1 = fmaf(kv4.y, delta_v, s_cur[j * 4u + 1u]);
-            const float n2 = fmaf(kv4.z, delta_v, s_cur[j * 4u + 2u]);
-            const float n3 = fmaf(kv4.w, delta_v, s_cur[j * 4u + 3u]);
-            s_cur[j * 4u + 0u] = n0;
-            s_cur[j * 4u + 1u] = n1;
-            s_cur[j * 4u + 2u] = n2;
-            s_cur[j * 4u + 3u] = n3;
-            if (!skip_s_store) {
-                const uint32_t kr0 = kbase + j * 4u;
-                s_out[(kr0 + 0u) * SCHED_KDA_HEAD_DIM + vcol] = n0;
-                s_out[(kr0 + 1u) * SCHED_KDA_HEAD_DIM + vcol] = n1;
-                s_out[(kr0 + 2u) * SCHED_KDA_HEAD_DIM + vcol] = n2;
-                s_out[(kr0 + 3u) * SCHED_KDA_HEAD_DIM + vcol] = n3;
-            }
-            y_part = fmaf(qv4.x, n0, y_part);
-            y_part = fmaf(qv4.y, n1, y_part);
-            y_part = fmaf(qv4.z, n2, y_part);
-            y_part = fmaf(qv4.w, n3, y_part);
-        }
-        sm_y[buf][warp][lane] = y_part;
-        __syncthreads();
-
-        if (warp == 0u) {
-            float y_val = sm_y[buf][0][lane] + sm_y[buf][1][lane] +
-                          sm_y[buf][2][lane] + sm_y[buf][3][lane];
-            kda_y_f32[uint64_t(r) * KIMI_KDA_OUT_TP6 + h * SCHED_KDA_HEAD_DIM + vcol] = y_val;
-        }
+        batched_kda_splitv_opt_row(
+            k & 1u, r, k, count, h, tid, warp, lane, ch, vcol, kbase,
+            out_slot, state_slot_stride, state_layer_stride, layer,
+            qv, kv, vv, dtb, a_exp, fb_raw, b_raw, row_in_slots, row_out_slots,
+            kda_state_slab, kda_y_f32, s_cur,
+            sm_q, sm_k, sm_v, sm_dec, sm_red_q, sm_red_k, sm_q_inv, sm_k_inv, sm_part, sm_y);
 #else
         float qsq = warp_sum_f32(qv * qv);
         float ksq = warp_sum_f32(kv * kv);
