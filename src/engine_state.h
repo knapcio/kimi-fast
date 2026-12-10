@@ -3,6 +3,7 @@
 #include "kimi_fast.h"
 #include "kimi_fast_batch.h"
 #include "kimi_kernels.cuh"
+#include "decode_pipeline.h"
 #include "kimi_moe_decode_wht.h"
 #include "kimi_loader.h"
 #include "kimi_comm_v5_ext.h"
@@ -567,7 +568,11 @@ struct ProfileAcc {
     enum Bucket : uint32_t {
         B_EMBED = 0, B_ATTN_RES, B_KDA_DENSE, B_KDA_CORE, B_MLA_DENSE, B_MLA_ATTN,
         B_O_PROJ, B_COMM_ATTN, B_DENSE_FFN, B_RTR_DOWN, B_COMM_DR, B_MOE,
-        B_COMM_MS, B_UP_PROJ, B_COMM_UP, B_LM_HEAD, B_OTHER, B_COUNT
+        B_COMM_MS, B_UP_PROJ, B_COMM_UP, B_LM_HEAD, B_OTHER,
+#if KIMI_MOE_DOWN_PIPELINED
+        B_DOWN_CMS,
+#endif
+        B_COUNT
     };
     struct Span { cudaEvent_t a; cudaEvent_t b; Bucket bucket; };
     std::vector<cudaEvent_t> pool;
@@ -600,11 +605,18 @@ struct ProfileAcc {
         for (uint32_t i = 0; i < B_COUNT; i++) tot += ms[i];
         std::fprintf(stderr,
             "[kimi_fast r%u v7 profile M=%u(cap=%u)] sum=%.2f ms | ares=%.2f kda_d=%.2f kda=%.2f mla_d=%.2f mla=%.2f o=%.2f c_attn=%.2f | "
-            "rtr_dn=%.2f c_dr=%.2f moe=%.2f (sh_side=%.2f) c_ms=%.2f up=%.2f c_up=%.2f dffn=%.2f | lm=%.2f emb=%.2f oth=%.2f\n",
+            "rtr_dn=%.2f c_dr=%.2f moe=%.2f (sh_side=%.2f) c_ms=%.2f "
+#if KIMI_MOE_DOWN_PIPELINED
+            "down+c_ms_wall=%.2f "
+#endif
+            "up=%.2f c_up=%.2f dffn=%.2f | lm=%.2f emb=%.2f oth=%.2f\n",
             rank, active_m, max_m, tot,
             ms[B_ATTN_RES], ms[B_KDA_DENSE], ms[B_KDA_CORE], ms[B_MLA_DENSE], ms[B_MLA_ATTN],
             ms[B_O_PROJ], ms[B_COMM_ATTN],
             ms[B_RTR_DOWN], ms[B_COMM_DR], ms[B_MOE], side_ms, ms[B_COMM_MS],
+#if KIMI_MOE_DOWN_PIPELINED
+            ms[B_DOWN_CMS],
+#endif
             ms[B_UP_PROJ], ms[B_COMM_UP], ms[B_DENSE_FFN],
             ms[B_LM_HEAD], ms[B_EMBED], ms[B_OTHER]);
         for (auto e : pool) cudaEventDestroy(e);
@@ -891,6 +903,39 @@ struct KimiEngine {
         slot = -1;
     }
 
+#if KIMI_MOE_DOWN_PIPELINED
+    DecodePipeline pipeline;
+#if KIMI_MOE_DOWN_PIPELINED_CHECK
+    bool report_pipeline(bool release, bool local_ok = true) {
+        if (pipeline.report(cfg.rank, cfg.world_size, has_ctrl ? comm : nullptr, stream_main, release, local_ok)) return true;
+        if (has_ctrl && comm) {
+            kimi_comm_v5_inject_error(comm, COMM_V5_ERR_STOPPED);
+            kimi_comm_v5_close_ctrl(comm);
+        }
+        return false;
+    }
+#endif
+    bool pipeline_failure(bool in_graph) {
+        latch_launch_error(cudaErrorLaunchFailure);
+        if (!in_graph) {
+            if (comm) {
+                kimi_comm_v5_inject_error(comm, COMM_V5_ERR_STOPPED);
+                kimi_comm_v5_close_ctrl(comm);
+            }
+            cudaStreamSynchronize(pipeline.wire);
+        }
+        return false;
+    }
+    bool mla_input(const uint8_t* x, const uint8_t* xs, const Fp8Seg* segs, uint32_t n,
+                   const KimiStepState* state, uint32_t rows, cudaStream_t st, bool in_graph) {
+        bool ok;
+        if (tp6_sharded_moe_dense && !turbo && comm_mem.prefill_peer_bytes >= rows * MlaInputShard::max_packet_cols * 2u)
+            ok = pipeline.mla(comm_mem, x, xs, segs, n, state, rows, st, weights_v7_repacked);
+        else
+            ok = launch_mxfp8_gemv_multi(x, xs, segs, n, KIMI_HIDDEN, state, rows, nullptr, st, weights_v7_repacked);
+        return ok || pipeline_failure(in_graph);
+    }
+#endif
     cudaStream_t stream_main  = nullptr;
     cudaStream_t stream_side  = nullptr;
     cudaEvent_t  ev_split     = nullptr;
@@ -1365,9 +1410,15 @@ struct KimiEngine {
     // their W4 / W6 tiles (turbo_l2_prefetch_target); bytes == 0 means no prefetch.
     void next_attn_prefetch(uint32_t l, bool with_head, uint32_t pf_cap, const void*& p, uint32_t& bytes) const;
     void post_attn_prefetch(const LoadedLayer& L, uint32_t pf_cap, const void*& p, uint32_t& bytes) const;
+#if KIMI_MOE_DOWN_PIPELINED
+    bool record_moe_ffn_tail(const LoadedLayer& L, uint32_t l, cudaStream_t st, uint32_t rows, uint32_t max_groups,
+                             __nv_bfloat16* prefix_ptr, const void* pf_next_attn, uint32_t pf_next_attn_b,
+                             ProfileAcc* prof, cudaEvent_t& e_cur, bool allow_routed_fuse = true, bool in_graph = false);
+#else
     void record_moe_ffn_tail(const LoadedLayer& L, uint32_t l, cudaStream_t st, uint32_t rows, uint32_t max_groups,
                              __nv_bfloat16* prefix_ptr, const void* pf_next_attn, uint32_t pf_next_attn_b,
                              ProfileAcc* prof, cudaEvent_t& e_cur, bool allow_routed_fuse = true);
+#endif
     void record_pass(cudaStream_t st, uint32_t max_m, uint32_t max_groups,
                      bool inplace_kda, bool tree_mla, bool with_head,
                      ProfileAcc* prof = nullptr, bool with_greedy_argmax = true);

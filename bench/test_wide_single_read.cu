@@ -12,6 +12,12 @@
 // Every comparison is bitwise (memcmp). Also prints how many expert weight streams the
 // wide grouping needs compared with the per-tile grouping.
 #include "kimi_kernels.cuh"
+#if KIMI_MOE_DOWN_PIPELINED
+#include "../src/decode_pipeline.h"
+#include "comm_decode_v5.cuh"
+#include "kimi_z2b_mxfp8_cuda.h"
+#include <chrono>
+#endif
 #include <cuda_runtime.h>
 #include <cuda_fp16.h>
 #include <algorithm>
@@ -332,9 +338,28 @@ void test_shared() {
         cudaFree(p);
 }
 
+#if KIMI_MOE_DOWN_PIPELINED
+#include "test_decode_pipeline.cuh"
+#endif
 }  // namespace
 
-int main() {
+int main(int argc, char** argv) {
+    const bool pipeline_only = argc == 2 && std::strcmp(argv[1], "--pipeline") == 0;
+#if KIMI_MOE_DOWN_PIPELINED
+    if (pipeline_only || (argc == 2 && std::strcmp(argv[1], "--unit") == 0)) {
+        PipelineMesh mesh;
+        test_down_pipeline(mesh);
+        test_mla_pipeline(mesh, false, false);
+        test_mla_pipeline(mesh, true, false);
+        test_mla_pipeline(mesh, false, true);
+        if (pipeline_only) return g_fail ? 1 : 0;
+    }
+#else
+    if (pipeline_only) {
+        std::fprintf(stderr, "--pipeline requires -DKIMI_MOE_DOWN_PIPELINED=1\n");
+        return 2;
+    }
+#endif
     std::printf("=== Wide single-weight-read parity (17..64 rows vs 16-row tiles) ===\n");
     for (bool v7 : {false, true}) {
         test_dense(KIMI_HIDDEN, {2048u, 2048u, 128u}, v7, "standard multi-seg");

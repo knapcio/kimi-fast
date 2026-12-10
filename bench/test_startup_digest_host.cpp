@@ -15,6 +15,7 @@
 //
 // Build: make build/test_startup_digest_host (no CUDA toolkit required).
 #include "startup_digest.h"
+#include "decode_pipeline_layout.h"
 #include "remote_kv_cache.h"
 #include "kimi_nvme_cache.h"
 
@@ -298,6 +299,8 @@ void test_fingerprint_invariance() {
              d.max_seq_pages = 4096u;
          }},
         {"enable_dspark off", [](StartupDigest& d) { d.config_flags &= ~kimi::kStartupConfigEnableDspark; }},
+        {"decode pipeline", [](StartupDigest& d) { d.config_flags |= kimi::kStartupConfigDecodePipeline; }},
+        {"decode pipeline check", [](StartupDigest& d) { d.config_flags |= kimi::kStartupConfigDecodePipelineCheck; }},
         {"remote KV cache off", [](StartupDigest& d) { d.config_flags &= ~kimi::kStartupConfigRemoteKvCache; }},
         {"remote KV cache check", [](StartupDigest& d) {
              d.config_flags |= kimi::kStartupConfigRemoteKvCache | kimi::kStartupConfigRemoteKvCacheCheck;
@@ -423,7 +426,48 @@ void test_mismatch_report() {
 
 }  // namespace
 
+static void test_pipeline_wire_layout() {
+    for (bool v7 : {false, true}) {
+        unsigned owners[576]{};
+        for (uint32_t r = 0; r < 6; ++r) {
+            const auto part = kimi::MlaInputShard::for_rank(r, v7);
+            CHECK(part.packet_cols == kimi::MlaInputShard::for_rank(0, v7).packet_cols,
+                  "MLA gather payload differs on rank %u", r);
+            CHECK(part.kv_begin + part.kv_cols <= 576u && part.qa_cols + part.kv_cols <= part.packet_cols,
+                  "MLA shard exceeds weights or packet");
+            CHECK(part.copy_begin + part.copy_count <= part.kv_cols, "MLA ownership exceeds GEMV output");
+            CHECK(!v7 || part.kv_begin % 128u == 0u, "V7 shard must start on a panel");
+            for (uint32_t i = 0; i < part.copy_count; ++i) {
+                const uint32_t col = part.kv_begin + part.copy_begin + i;
+                if (col < 576u) ++owners[col];
+            }
+        }
+        for (unsigned count : owners) CHECK(count == 1, "MLA output column needs exactly one owner");
+    }
+}
+
+static void test_pipeline_check_vote() {
+    kimi::PipelineCheckVote votes[6]{};
+    for (auto& v : votes) v.valid = 1;
+    unsigned long long totals[3]{};
+    CHECK(kimi::PipelineCheckVote::summarize(votes, 6, totals), "clean mesh rejected");
+    for (auto& v : votes) {
+        v.valid = 0;
+        CHECK(!kimi::PipelineCheckVote::summarize(votes, 6, totals), "failed rank accepted");
+        v.valid = 1;
+        for (unsigned i = 0; i < 3; ++i) {
+            unsigned long long mismatch_totals[3]{};
+            v.mismatches[i] = 7;
+            CHECK(!kimi::PipelineCheckVote::summarize(votes, 6, mismatch_totals), "parity mismatch accepted");
+            CHECK(mismatch_totals[i] == 7, "incorrect mismatch total");
+            v.mismatches[i] = 0;
+        }
+    }
+}
+
 int main() {
+    test_pipeline_wire_layout();
+    test_pipeline_check_vote();
     test_layout();
     test_pass_band_encoding();
     test_horizon_collision();

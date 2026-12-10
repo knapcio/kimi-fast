@@ -75,6 +75,9 @@ struct StartupDigest {
 };
 
 // config_flags bits.
+// The two-piece routed collective and MLA all-gather change the wire sequence only.
+constexpr uint32_t kStartupConfigDecodePipeline = 1u << 5;
+constexpr uint32_t kStartupConfigDecodePipelineCheck = 1u << 6;  // reference c_ms also runs
 constexpr uint32_t kStartupConfigEnableDspark = 1u << 0;  // KimiFastConfig.enable_dspark != 0
 // Build switches of the C=1 sharded pass's KV cache (src/remote_kv_cache.h): they change the KV gather's payloads (the
 // check build also runs a second gather per layer), never the arithmetic, so they stay out of the NVMe fingerprint.
