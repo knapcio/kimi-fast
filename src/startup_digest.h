@@ -1,4 +1,6 @@
 #pragma once
+
+#include "../prefill_v7/moe_down_plan.h"
 // startup_digest.h — Cross-rank startup agreement record and its NVMe prefix-cache fingerprint (host-only, no CUDA).
 //
 // Every follower receives rank 0's StartupDigest at boot and refuses to serve unless all bytes are equal (memcmp).
@@ -100,6 +102,17 @@ constexpr uint32_t kStartupConfigRouterRowsCheck   = 1u << 14;
 
 constexpr uint32_t startup_router_row_flags(bool compact, bool check) {
     return (compact ? kStartupConfigCompactRouterRows : 0u) | (check ? kStartupConfigRouterRowsCheck : 0u);
+}
+
+// Mid-size Down uses two column-sliced RS messages in place of one full-width scatter (KIMI_PREFILL_DOWN_TWO_PASS;
+// KIMI_PREFILL_DOWN_TWO_PASS_CHECK adds a vote per chunk). Bit-exact, so not in the NVMe fingerprint.
+constexpr uint32_t kStartupConfigDownTwoPass = 1u << 13;
+constexpr uint32_t kStartupConfigDownCheck = 1u << 12;
+
+constexpr uint32_t startup_dspark_down_flags(bool dspark, kimi_v7::DownBuild mode) {
+    return (dspark ? kStartupConfigEnableDspark : 0u) |
+           (mode != kimi_v7::DownBuild::Single ? kStartupConfigDownTwoPass : 0u) |
+           (mode == kimi_v7::DownBuild::Checked ? kStartupConfigDownCheck : 0u);
 }
 
 constexpr size_t kStartupDigestFingerprintBytes = offsetof(StartupDigest, horizon_step_ms_bits);

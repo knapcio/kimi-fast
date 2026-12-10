@@ -945,7 +945,12 @@ struct EngineInit {
                 const uint64_t est_graphs  = (eng->num_layers >= 64u)
                     ? (1100ull << 20) : (128ull << 20);
                 const bool sh_bulk_tmp = eng->sharded_kv;
-                uint64_t est_pf_v7_extra = 0ull;
+#if defined(KIMI_HAS_PREFILL_V7) && KIMI_PREFILL_DOWN_TWO_PASS && KIMI_PREFILL_DOWN_TWO_PASS_CHECK
+                const uint64_t est_down_check = eng->use_prefill_v7 ? kimi_v7::MoeV7Scratch::down_check_bytes : 0ull;
+#else
+                constexpr uint64_t est_down_check = 0ull;
+#endif
+                uint64_t est_pf_v7_extra = est_down_check;
 #ifdef KIMI_HAS_PREFILL_V7
                 if (sh_bulk_tmp) {
                     const uint32_t eff_mla_cap = std::min<uint32_t>(
@@ -1043,7 +1048,7 @@ struct EngineInit {
                     // Reproduce H-2 admission for the disk key, including TP page rounding.
                     // The live pool and startup agreement still use the full draft (and KV cache) reservation.
                     cache_pool_tokens = kimi::startup_digest_cache_pool_tokens(
-                        cache_pool_tokens, NODE_RAM_CEILING, est_total, base_fixed, draft_growth, est_rkv,
+                        cache_pool_tokens, NODE_RAM_CEILING, est_total, base_fixed, draft_growth, est_rkv + est_down_check,
                         per_local_page, sc.world_size, SCHED_PAGE_TOKENS);
                     sc.kv_phys_pages    = max_fit_pages;
                     eng->kv_pool_tokens = max_fit_pages * SCHED_PAGE_TOKENS;
@@ -1224,7 +1229,12 @@ struct EngineInit {
         local_d.max_seq_pages              = eng->max_seq_pages;
         // Configured switches whose effective state is compared elsewhere: enable_dspark gates C=1 drafting and the
         // wide-copy dispatch (copy_rows) even on ranks without a loaded drafter.
-        local_d.config_flags = (cfg->enable_dspark != 0u) ? kimi::kStartupConfigEnableDspark : 0u;
+#ifdef KIMI_HAS_PREFILL_V7
+        constexpr auto down_mode = kimi_v7::kDownBuild;
+#else
+        constexpr auto down_mode = kimi_v7::DownBuild::Single;
+#endif
+        local_d.config_flags = kimi::startup_dspark_down_flags(cfg->enable_dspark != 0u, down_mode);
 #if defined(KIMI_HAS_PREFILL_V7) && KIMI_PREFILL_SKIP_PLACEHOLDER_ROWS
         local_d.config_flags |= kimi::startup_router_row_flags(KIMI_PREFILL_SKIP_PLACEHOLDER_ROWS,
                                                                KIMI_PREFILL_SKIP_PLACEHOLDER_ROWS_CHECK);
@@ -1637,6 +1647,9 @@ struct EngineInit {
         }
         uint8_t ready = (host_ok && (!reserve_arena || (eng->ensure_batch_arena_ready(false) &&
                                                         reserve_batch_draft()))) ? 1u : 0u;
+#if defined(KIMI_HAS_PREFILL_V7) && KIMI_PREFILL_DOWN_TWO_PASS && KIMI_PREFILL_DOWN_TWO_PASS_CHECK
+        if (ready && eng->use_prefill_v7) ready = eng->ensure_pf_v7_ws() ? 1u : 0u;
+#endif
         uint8_t all_ready = ready;
         if (eng->has_ctrl && !kimi_comm_v5_ctrl_allreduce_and_bytes(eng->comm, &ready, &all_ready, 1u)) {
             delete eng;
@@ -1663,6 +1676,13 @@ static KimiFastStatus kimi_fast_init_impl(const KimiFastConfig* cfg, uint32_t en
             cfg->rank >= cfg->world_size) {
             return KIMI_FAST_ERR_INVALID_ARG;
         }
+#ifdef KIMI_HAS_PREFILL_V7
+        // Check before constructing the engine: checked scratch has extra members.
+        if (kimi_v7::linked_down_build() != kimi_v7::kDownBuild) {
+            std::fprintf(stderr, "[kimi_fast r%u] incompatible prefill archive Down configuration\n", cfg->rank);
+            return KIMI_FAST_ERR_INVALID_ARG;
+        }
+#endif
         eng = new (std::nothrow) kimi::KimiEngine();
         if (!eng) return KIMI_FAST_ERR_OOM;
         eng->cfg = *cfg;
@@ -5220,6 +5240,10 @@ int32_t exec_batch_release_local(kimi::KimiEngine* eng, uint32_t seq_id) {
     if (!kimi_v7::moe_v7_group_check_report(eng->cfg.rank, "release", true, eng->stream_main)) {
         return KIMI_BATCH_ERR_CUDA;
     }
+
+#endif
+#if defined(KIMI_HAS_PREFILL_V7) && KIMI_PREFILL_DOWN_TWO_PASS && KIMI_PREFILL_DOWN_TWO_PASS_CHECK
+    if (!eng->pf_v7_ws.moe_sc.report_down_check(eng->cfg.rank, true)) return KIMI_BATCH_ERR_CUDA;
 #endif
     if (seq_id >= SCHED_MAX_SEQS || !eng->batch_seqs[seq_id].active) return KIMI_BATCH_ERR_NOT_FOUND;
 #if KIMI_UU_OVERLAP_PROBE

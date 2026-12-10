@@ -2,6 +2,7 @@
 #include "../sched_v7/sched_page.h"
 #include "kimi_prefill_v7_bridge.h"
 #include "../prefill_v7/down_owner_rows.cuh"
+#include "moe_rs_overlap.cuh"
 #include "../include/kimi_comm_v5_ext.h"
 #include "../comm_v5/comm_prefill_v5.cuh"
 #include "../comm_v5/comm_ptx_v5.cuh"
@@ -848,140 +849,6 @@ struct StageTimer {
     }
 };
 
-struct MoeRsOverlapState {
-    using CollectFn = uint32_t (*)(void*, uint32_t, uint32_t, uint32_t*);
-    using BarrierFn = void (*)(void*, cudaStream_t);
-
-    const CommV5DevMem* comm_mem     = nullptr;
-    const float*        moe_f32      = nullptr;
-    float*              owner_rt     = nullptr;
-    uint32_t            M            = 0u;
-    uint32_t            my_rt_rows   = 0u;
-    cudaEvent_t         ev_join      = nullptr;
-    bool*               side_pending = nullptr;
-    uint32_t*           pf_slot_cur  = nullptr;
-    uint32_t*           sc_live_mask = nullptr;
-    uint32_t*           ga_live_mask = nullptr;
-    void*               collect_ctx  = nullptr;
-    CollectFn           collect_fn   = nullptr;
-    void*               barrier_ctx  = nullptr;
-    BarrierFn           barrier_fn   = nullptr;
-    uint32_t            prev_slot    = 0u;
-    uint32_t            prev_col0    = 0u;
-    uint32_t            prev_slice_c = 0u;
-    bool                has_prev     = false;
-    uint32_t            prev2_slot   = 0u;
-    bool                has_prev2    = false;
-    cudaError_t         join_err     = cudaSuccess;
-    // The side stream carries a shared reduction collective. When it only computes (row-owner shared K2
-    // replica or a non-overlapped shared K2), its join stays at the post-MoE point that first needs it.
-    bool                side_has_comm = true;
-    // Set by pack_postwht: the Down accumulator still holds Q14.17 and is finalized straight into staging.
-    const kimi_v7::MoeV7SignMeta* postwht = nullptr;
-
-    void send_slice(uint32_t col0, uint32_t cols, uint32_t slot, cudaStream_t cst) const {
-        if (postwht) {
-            // moe_f32 is dead after this pack (the owner reduce reads staging only; every later user of the
-            // region writes it first), so its consumed lines are dropped from L2 instead of written back.
-            kimi_comm_v5_prefill_postwht_scatter_send(comm_mem, moe_f32, &postwht->sign_out_ok,
-                                                      postwht->sign_out_mask, M, KIMI_ROUTED_HIDDEN,
-                                                      col0, cols, 1u, slot, cst);
-        } else {
-            kimi_comm_v5_prefill_row_col_scatter_send_f32(comm_mem, moe_f32, M, KIMI_ROUTED_HIDDEN,
-                                                          col0, cols, slot, cst);
-        }
-    }
-
-    static void pack_postwht(void* user, uint32_t pass, uint32_t n_passes, uint32_t ob0, uint32_t ob_cnt,
-                             const kimi_v7::MoeV7SignMeta* meta, cudaStream_t cst) {
-        static_cast<MoeRsOverlapState*>(user)->postwht = meta;
-        on_pass_done(user, pass, n_passes, ob0, ob_cnt, cst);
-    }
-
-    static void on_pass_done(void* user, uint32_t pass, uint32_t /*n_passes*/,
-                             uint32_t ob0, uint32_t ob_cnt, cudaStream_t cst) {
-        auto* s = static_cast<MoeRsOverlapState*>(user);
-        if (s->join_err != cudaSuccess) return;
-
-        constexpr uint32_t kSlotMask = COMM_V5_PREFILL_SLOTS - 1u;
-        const uint32_t col0          = ob0 * 128u;
-        const uint32_t slice_cols    = ob_cnt * 128u;
-
-        if (pass == 0u) {
-            // Drain a side stream that holds shared_col_reduce right before Send(0), after Down(0) completes,
-            // giving shared_col_reduce an entire extra Down pass of overlap. Compute-only side work keeps
-            // running under Down(1..n-1) and is joined after the MoE call.
-            if (*(s->side_pending) && s->side_has_comm) {
-                cudaError_t ce = cudaStreamWaitEvent(cst, s->ev_join, 0);
-                if (ce != cudaSuccess) {
-                    s->join_err = ce;
-                    return;
-                }
-                *(s->side_pending) = false;
-            }
-            uint32_t cur_slot = 0u;
-            if (s->collect_fn(s->collect_ctx, *(s->sc_live_mask), 1u, &cur_slot) == 0u) {
-                s->barrier_fn(s->barrier_ctx, cst);
-                (void)s->collect_fn(s->collect_ctx, *(s->sc_live_mask), 1u, &cur_slot);
-            }
-            s->send_slice(col0, slice_cols, cur_slot, cst);
-            *(s->sc_live_mask) |= (1u << cur_slot);
-            *(s->pf_slot_cur)   = (cur_slot + 1u) & kSlotMask;
-
-            s->prev_slot    = cur_slot;
-            s->prev_col0    = col0;
-            s->prev_slice_c = slice_cols;
-            s->has_prev     = true;
-            s->prev2_slot   = 0u;
-            s->has_prev2    = false;
-            return;
-        }
-
-        // 3-slot retirement window: acquire a clean slot and post Send(pass) FIRST so the NIC stays busy
-        // during Wait(pass - 1), then complete owner_reduce(pass - 1). Because peers post Send(p - 1)
-        // BEFORE Wait(p - 2), completing Wait(p - 1) proves retirement of everything prior to p - 2,
-        // leaving at most 3 slots potentially live: {prev2_slot, prev_slot, cur_slot}.
-        uint32_t cur_slot = 0u;
-        if (s->collect_fn(s->collect_ctx, *(s->sc_live_mask), 1u, &cur_slot) > 0u) {
-            s->send_slice(col0, slice_cols, cur_slot, cst);
-            *(s->sc_live_mask) |= (1u << cur_slot);
-            *(s->pf_slot_cur)   = (cur_slot + 1u) & kSlotMask;
-
-            kimi_comm_v5_prefill_row_col_owner_reduce_f32(
-                s->comm_mem,
-                s->my_rt_rows ? s->owner_rt : nullptr,
-                s->M, KIMI_ROUTED_HIDDEN,
-                s->prev_col0, s->prev_slice_c,
-                s->prev_slot, cst);
-            *(s->sc_live_mask) = (1u << s->prev_slot) | (1u << cur_slot) |
-                                 (s->has_prev2 ? (1u << s->prev2_slot) : 0u);
-            *(s->ga_live_mask) = 0u;
-        } else {
-            // Safe fallback if all 8 slots were live at pass == 1 (shared_col_reduce filled 7 + pass 0 took 1):
-            // retire prior slots via owner_reduce(pass - 1) first so >= 6 clean slots open without a barrier.
-            kimi_comm_v5_prefill_row_col_owner_reduce_f32(
-                s->comm_mem,
-                s->my_rt_rows ? s->owner_rt : nullptr,
-                s->M, KIMI_ROUTED_HIDDEN,
-                s->prev_col0, s->prev_slice_c,
-                s->prev_slot, cst);
-            *(s->sc_live_mask) = (1u << s->prev_slot) |
-                                 (s->has_prev2 ? (1u << s->prev2_slot) : 0u);
-            *(s->ga_live_mask) = 0u;
-            (void)s->collect_fn(s->collect_ctx, *(s->sc_live_mask), 1u, &cur_slot);
-            s->send_slice(col0, slice_cols, cur_slot, cst);
-            *(s->sc_live_mask) |= (1u << cur_slot);
-            *(s->pf_slot_cur)   = (cur_slot + 1u) & kSlotMask;
-        }
-
-        s->prev2_slot   = s->prev_slot;
-        s->has_prev2    = true;
-        s->prev_slot    = cur_slot;
-        s->prev_col0    = col0;
-        s->prev_slice_c = slice_cols;
-        s->has_prev     = true;
-    }
-};
 
 }  // namespace
 
@@ -1135,6 +1002,9 @@ bool PrefillV7Workspace::alloc(const PrefillV7Config& c) {
     constexpr size_t BUDGET_CAP_BYTES = 1536ull * 1024ull * 1024ull;  // 1.50 GiB default ceiling
     const size_t init_s1_alt_bytes = want_s1_ov ? (size_t(cfg.dsa_slab_m) * KIMI_IDX_KEEP * sizeof(float)) : 0ull;
     const size_t budget_cap = BUDGET_CAP_BYTES
+#if KIMI_PREFILL_DOWN_TWO_PASS && KIMI_PREFILL_DOWN_TWO_PASS_CHECK
+        + kimi_v7::MoeV7Scratch::down_check_bytes  // diagnostic storage is admitted separately at startup
+#endif
         + init_s1_alt_bytes
         + ((req_sh_mla > 262144u) ? (size_t(req_sh_mla - 262144u) * 576ull * sizeof(__nv_bfloat16)) : 0ull)
         + ((req_sh_dsa > 81920u)  ? (size_t(req_sh_dsa - 81920u)  * KIMI_IDX_DIM * sizeof(__nv_bfloat16)) : 0ull);
@@ -1624,14 +1494,7 @@ struct PrefillCollectives {
     }
 
     uint32_t collect_clean_slots(uint32_t forbid_mask, uint32_t want, uint32_t* out_slots) {
-        uint32_t got = 0u;
-        for (uint32_t off = 0u; off < COMM_V5_PREFILL_SLOTS && got < want; off++) {
-            uint32_t cand = (pf_slot_cur + off) & PF_SLOT_MASK;
-            if ((forbid_mask & (1u << cand)) == 0u) {
-                out_slots[got++] = cand;
-            }
-        }
-        return got;
+        return collect_prefill_slots(pf_slot_cur, forbid_mask, want, out_slots);
     }
 
     // Full 6-rank scatter barrier using a guaranteed-clean phase-0 slot (popcount(sc_live_mask) <= PF_W_MAX).
@@ -5589,23 +5452,8 @@ struct PrefillChunk {
             ov_state.my_rt_rows   = moe_rs_my_rows;
             ov_state.ev_join      = args.ev_join;
             ov_state.side_pending = &side_pending;
-            ov_state.pf_slot_cur  = &collectives.pf_slot_cur;
-            ov_state.sc_live_mask = &collectives.sc_live_mask;
-            ov_state.ga_live_mask = &collectives.ga_live_mask;
-            ov_state.collect_ctx  = &collectives;
-            ov_state.collect_fn   = [](void* p, uint32_t forbid, uint32_t want, uint32_t* out) -> uint32_t {
-                return static_cast<PrefillCollectives*>(p)->collect_clean_slots(forbid, want, out);
-            };
-            ov_state.barrier_ctx  = &collectives;
-            ov_state.barrier_fn   = [](void* p, cudaStream_t cst) {
-                static_cast<PrefillCollectives*>(p)->fire_pf_barrier(cst);
-            };
             ov_state.side_has_comm = sh_comm_overlapped;
-            ov_cb.on_fc1_done      = nullptr;
-            ov_cb.on_pass_done     = &MoeRsOverlapState::on_pass_done;
-            ov_cb.pack_postwht     = &MoeRsOverlapState::pack_postwht;
-            ov_cb.user             = &ov_state;
-            ov_cb.ob_step_override = moe_rs_ob_step;
+            ov_cb = ov_state.callbacks(collectives, moe_rs_ob_step);
         }
 
         const kimi_v7::MoeV7SignMeta* sign_meta_ptr = nullptr;
@@ -5669,37 +5517,8 @@ struct PrefillChunk {
         } else if (has_split_slab && (opt_split_sh || opt_routed_norm)) {
             tmr->record(prof ? prof->ms_comm : dummy_ms, [&]() {
                 if (use_moe_rs_overlap) {
-                    kimi_comm_v5_prefill_row_col_owner_reduce_f32(
-                        args.comm_mem,
-                        moe_rs_my_rows ? owner_rt : nullptr,
-                        M, KIMI_ROUTED_HIDDEN,
-                        ov_state.prev_col0, ov_state.prev_slice_c,
-                        ov_state.prev_slot, st);
-                    collectives.sc_live_mask = (1u << ov_state.prev_slot) |
-                                   (ov_state.has_prev2 ? (1u << ov_state.prev2_slot) : 0u);
-                    collectives.ga_live_mask = 0u;
-                    if (moe_rs_my_rows > 0u) {
-                        kimi::launch_routed_norm_quant(
-                            owner_rt, L.routed_norm, owner_fp8, owner_sc,
-                            nullptr, moe_rs_my_rows, st);
-                    }
-                    uint32_t ag_slot = 0u;
-                    if (collectives.collect_clean_slots(collectives.ga_live_mask, 1u, &ag_slot) == 0u) {
-                        collectives.fire_pf_barrier(st);
-                        (void)collectives.collect_clean_slots(collectives.ga_live_mask, 1u, &ag_slot);
-                    }
-                    kimi_comm_v5_prefill_sp_ag_mxfp8_send(
-                        args.comm_mem,
-                        moe_rs_my_rows ? owner_fp8 : nullptr,
-                        moe_rs_my_rows ? owner_sc  : nullptr,
-                        M, KIMI_ROUTED_HIDDEN, 0u, moe_rs_max_o_rows, ag_slot, st);
-                    kimi_comm_v5_prefill_sp_ag_mxfp8_wait(
-                        args.comm_mem,
-                        ws.routed_fp8, ws.routed_sc,
-                        M, KIMI_ROUTED_HIDDEN, 0u, moe_rs_max_o_rows, ag_slot, st);
-                    collectives.sc_live_mask = 0u;
-                    collectives.ga_live_mask = (1u << ag_slot);
-                    collectives.pf_slot_cur  = (ag_slot + 1u) & PF_SLOT_MASK;
+                    ov_state.finish(L.routed_norm, owner_fp8, owner_sc, ws.routed_fp8, ws.routed_sc,
+                                    moe_rs_max_o_rows, st);
                 } else if (opt_routed_norm) {
                     collectives.comm_routed_norm_mxfp8(ws.moe_f32, ws.routed_fp8, ws.routed_sc, M,
                                            owner_rt, owner_fp8, owner_sc, rt_orows, L.routed_norm, st);
@@ -5910,6 +5729,22 @@ struct PrefillChunk {
     }
 
     KimiFastStatus retire_slots_and_commit(bool copied_next_tok, uint32_t* h_otok_used) {
+#if KIMI_PREFILL_DOWN_TWO_PASS && KIMI_PREFILL_DOWN_TWO_PASS_CHECK
+        const bool check_down = kimi_v7::moe_down_two_pass_rows(M);
+        if (check_down) {
+            const bool local_ok = cudaStreamSynchronize(st) == cudaSuccess &&
+                ws.moe_sc.report_down_check(rdma ? args.comm_mem->rank : 0u, false);
+            if (rdma) {
+                // AllReduce before slot retirement, including callers with device memory only.
+                vote_down_check(collectives, args.comm_mem, ws.moe_sc.down_reference, local_ok, st);
+                if (cudaMemcpyAsync(ws.h_act_cnts_pinned, ws.moe_sc.down_reference, sizeof(float),
+                                    cudaMemcpyDeviceToHost, st) != cudaSuccess)
+                    return fail_cuda("down_check_vote", args.num_layers);
+            } else if (!local_ok) {
+                return KIMI_FAST_ERR_CUDA;
+            }
+        }
+#endif
         // Cross-chunk RDMA slot retirement: exec_prefill_chunk_v7 resets (pf_slot_cur, sc_live_mask, ga_live_mask)
         // to 0 on entry, so retire all live phase-0/phase-1 slots on slot PF_W_MAX (7) before local sync.
         // Because the next chunk's first wave only allocates slots in [0..PF_W_MAX-1], slot PF_W_MAX cannot
@@ -5965,6 +5800,15 @@ struct PrefillChunk {
 
 #if KIMI_PREFILL_SKIP_PLACEHOLDER_ROWS_CHECK
         if (rdma && !ws.report_router_check(args.comm_mem->rank, false)) return fail_cuda("router_check", args.num_layers);
+#endif
+#if KIMI_PREFILL_DOWN_TWO_PASS && KIMI_PREFILL_DOWN_TWO_PASS_CHECK
+        if (check_down && rdma && ws.h_act_cnts_pinned[0] != 0u) {
+            float failed_ranks;
+            std::memcpy(&failed_ranks, ws.h_act_cnts_pinned, sizeof(float));
+            if (args.comm_mem->rank == 0u)
+                std::fprintf(stderr, "[down-check] chunk rejected by %.0f ranks\n", failed_ranks);
+            return KIMI_FAST_ERR_CUDA;
+        }
 #endif
         const double total_prof_ms = tmr->collect_all_ms();
 

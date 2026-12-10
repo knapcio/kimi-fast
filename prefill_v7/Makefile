@@ -62,6 +62,7 @@ $(FLAGS_STAMP): FORCE | build
 FORCE:
 
 MOE_LAYOUT_HDRS := ../include/kimi_moe_layout.cuh ../include/kimi_moe_compact_scales.h
+build/moe_prefill_v7.o build/test_prefill_v7: moe_down_plan.h
 
 build/%.o: %.cu %.cuh ../include/kimi_fast.h ../include/kimi_ptx.cuh ../include/kimi_kernels.cuh ../include/kimi_turbo.cuh ../include/kimi_z2b_hooks.cuh $(MOE_LAYOUT_HDRS) $(FLAGS_STAMP) | build
 	$(NVCC) $(NVCCFLAGS) -c $< -o $@
@@ -73,7 +74,7 @@ build/moe_ab_reuse.o: AB_FLAGS := -DKIMI_MOE_AB_NS=moe_ab_reuse -DKIMI_PREFILL_T
 build/moe_ab_rowt.o:  AB_FLAGS := -DKIMI_MOE_AB_NS=moe_ab_rowt  -DKIMI_PREFILL_TILE_REUSE=0 -DKIMI_PREFILL_DOWN_TRANSPOSED=1 -DKIMI_PREFILL_DOWN_LOCAL_AGG=0
 build/moe_ab_both.o:  AB_FLAGS := -DKIMI_MOE_AB_NS=moe_ab_both  -DKIMI_PREFILL_TILE_REUSE=1 -DKIMI_PREFILL_DOWN_TRANSPOSED=1 -DKIMI_PREFILL_DOWN_LOCAL_AGG=0
 build/moe_ab_lagg.o:  AB_FLAGS := -DKIMI_MOE_AB_NS=moe_ab_lagg  -DKIMI_PREFILL_TILE_REUSE=0 -DKIMI_PREFILL_DOWN_TRANSPOSED=0 -DKIMI_PREFILL_DOWN_LOCAL_AGG=1
-$(MOE_AB_OBJS): build/moe_ab_%.o: test_moe_ab.cu test_moe_ab.cuh moe_prefill_v7.cu moe_prefill_v7.cuh ../include/kimi_fast.h ../include/kimi_ptx.cuh $(MOE_LAYOUT_HDRS) | build
+$(MOE_AB_OBJS): build/moe_ab_%.o: test_moe_ab.cu test_moe_ab.cuh moe_prefill_v7.cu moe_prefill_v7.cuh moe_down_plan.h ../include/kimi_fast.h ../include/kimi_ptx.cuh $(MOE_LAYOUT_HDRS) | build
 	$(NVCC) $(NVCCFLAGS_AB) $(AB_FLAGS) -c $< -o $@
 
 build/test_down_local_agg_ab: test_down_local_agg_ab.cu test_moe_ab.cuh moe_prefill_v7.cuh build/moe_ab_rowt.o build/moe_ab_lagg.o | build
@@ -110,6 +111,12 @@ MESH_TEST_OBJS += build/test_down_owner.o
 MESH_TEST_DEPS += down_owner_rows.cuh ../src/prefill_down_owner.h
 NEED_MESH := 1
 endif
+# KIMI_PREFILL_DOWN_TWO_PASS: test 18 runs the production ReduceScatter overlap (../src/moe_rs_overlap.cuh) on a mesh.
+ifeq ($(call kimi_switch_on,KIMI_PREFILL_DOWN_TWO_PASS),1)
+MESH_TEST_OBJS += build/ref_extra_dspark.o
+MESH_TEST_DEPS += ../src/moe_rs_overlap.cuh
+NEED_MESH := 1
+endif
 ifeq ($(NEED_MESH),1)
 MESH_TEST_OBJS += build/ref_attnres_router.o
 MESH_TEST_LIBS += ../comm_v5/build/libkimi_comm_v5.a -libverbs
@@ -122,7 +129,7 @@ MESH_TEST_DEPS += ../comm_v5/build/libkimi_comm_v5.a
 build/test_down_owner.o: test_down_owner.cu $(FLAGS_STAMP) | build
 	$(NVCC) $(NVCCFLAGS) -Xcompiler=-ffunction-sections,-fdata-sections -MMD -MF $(@:.o=.d) -MT $@ -c $< -o $@
 
-build/ref_attnres_router.o: ../src/kernels_attnres_router.cu $(FLAGS_STAMP) | build
+build/ref_attnres_router.o build/ref_extra_dspark.o: build/ref_%.o: ../src/kernels_%.cu $(REF_HDRS) $(FLAGS_STAMP) | build
 	$(NVCC) $(NVCCFLAGS) -MMD -MF $(@:.o=.d) -MT $@ -c $< -o $@
 endif
 

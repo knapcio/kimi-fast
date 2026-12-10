@@ -12,6 +12,7 @@
 //      output-block passes. BM=128 SMEM-resident Down handles the sign fallback.
 #pragma once
 
+#include "moe_down_plan.h"
 #include "../include/kimi_fast.h"
 #include "../include/kimi_moe_compact_scales.h"
 #include <cuda_bf16.h>
@@ -69,6 +70,11 @@ static constexpr uint32_t MOE_V7_WORK_CTRS       = 2048u;
 static constexpr uint32_t MOE_V7_BATCH_TILES     = 12u;                                               // kept for header compatibility
 static constexpr uint32_t MOE_V7_DEFAULT_SB_ROWS = 8192u;                                             // [8192, 512] FP32 = 16 MiB standalone buffer (fits M=4096 ob_step=4 Q31.32 acc_i64 in L2)
 
+#if KIMI_PREFILL_DOWN_TWO_PASS
+// One word per BM80 tile after the normal and debug Down launch counters.
+static constexpr uint32_t MOE_V7_DEFERRED_TILE_OFFSET = 64u;
+#endif
+
 struct MoeV7Tile {
     uint32_t expert_id;
     uint32_t start_off;
@@ -118,6 +124,16 @@ struct MoeV7Scratch {
     uint32_t     tile_out_rows = 0u;
     size_t       total_bytes   = 0u;
 
+#if KIMI_PREFILL_DOWN_TWO_PASS && KIMI_PREFILL_DOWN_TWO_PASS_CHECK
+    static constexpr size_t down_reference_bytes = size_t(kDownSinglePassRows) * KIMI_ROUTED_HIDDEN * sizeof(float);
+    static constexpr size_t down_check_bytes = down_reference_bytes + 2u * sizeof(unsigned long long);
+    float* down_reference = nullptr;  // [kDownSinglePassRows, KIMI_ROUTED_HIDDEN]
+    unsigned long long* down_mismatches = nullptr;  // [2]: FP32 outputs, slice fallback flags
+    uint64_t down_values_checked = 0u;
+    uint64_t down_check_steps = 0u;
+    bool report_down_check(uint32_t rank, bool release);
+#endif
+
     static size_t calc_total_bytes(bool alloc_tile_out = true, uint32_t sb_rows = MOE_V7_DEFAULT_SB_ROWS);
     bool alloc(bool alloc_tile_out = true, uint32_t sb_rows = MOE_V7_DEFAULT_SB_ROWS);
     void free();
@@ -133,8 +149,8 @@ struct alignas(16) MoeV7SignMeta {
 };
 static_assert(sizeof(MoeV7SignMeta) <= 2048u, "MoeV7SignMeta fits 1 reserved subtile");
 
-// Post-WHT Down output-block pass plans (ob_step 8, i.e. M > 2340). All plans are bit-identical: Down accumulates
-// integer Q14.17 with red.add and finalizes per 128-column block, so only the pass boundaries move.
+// Post-WHT Down output-block plans for ob_step 8 (M > 2340). Each block sums integer Q14.17
+// independently. A clip changes the arithmetic for its entire pass and all subsequent passes.
 enum MoeDownPlan : uint32_t {
     MOE_DOWN_PLAN_AUTO    = 0u,  // {8, 8, 8, 4}: smallest last pass, so the exposed ReduceScatter tail is 4 blocks
     MOE_DOWN_PLAN_8866    = 1u,  // {8, 8, 6, 6}: previous schedule (A/B reference)
@@ -154,6 +170,11 @@ struct MoeDownPassCallbacks {
     void (*pack_postwht)(void* user, uint32_t pass, uint32_t n_passes, uint32_t ob0, uint32_t ob_cnt,
                          const MoeV7SignMeta* meta, cudaStream_t stream) = nullptr;
     bool     zero_whole_accum = false;  // A/B reference only: one full memset instead of per-pass L2-resident slices
+#if KIMI_PREFILL_DOWN_TWO_PASS
+    // At 512..1170 rows AUTO and explicit width 14 share the full-width clipping decision.
+    // Other partial widths require opting into the historical per-pass arithmetic.
+    bool legacy_per_pass_clipping = false;
+#endif
 };
 
 // Full layout: bitwise sign verification of the layer's expert scales. Compact layout (kimi_moe_compact_scales.h):

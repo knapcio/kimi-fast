@@ -15,6 +15,7 @@
 //
 // Build: make build/test_startup_digest_host (no CUDA toolkit required).
 #include "startup_digest.h"
+#include "../prefill_v7/moe_down_plan.h"
 #include "remote_kv_cache.h"
 #include "kimi_nvme_cache.h"
 
@@ -46,7 +47,7 @@ uint32_t fbits(float v) { return kimi::startup_digest_float_bits(v); }
 // Production default build: 6 ranks, 93 layers, sharded 2M KV pool, prefill v7, DSpark with confidence head, SAM on,
 // T = 0, seed 42, C <= 16, NVMe cache on, MXFP8 + Z2B weights (no --turbo, no v7 repack). Field values as the engine
 // computes them in agree_startup_digest / fill_digest_extension.
-StartupDigest default_build_digest() {
+StartupDigest default_build_digest(kimi_v7::DownBuild down = kimi_v7::DownBuild::Single) {
     StartupDigest d{};
     d.magic = kimi::KIMI_V8_DIGEST_MAGIC;
     d.world_size = 6u;
@@ -91,7 +92,7 @@ StartupDigest default_build_digest() {
     d.sched_policy_version = 1u;
     d.max_context_tokens = 2097152u;
     d.max_seq_pages = 8192u;
-    d.config_flags = kimi::kStartupConfigEnableDspark | kimi::kStartupConfigRemoteKvCache;
+    d.config_flags = kimi::startup_dspark_down_flags(true, down) | kimi::kStartupConfigRemoteKvCache;
     for (uint32_t l = 1u; l < 93u; l++) {  // layer 0 is dense; MoE layers 1..92 all factored
         d.moe_wht_in_layers[l >> 5u] |= 1u << (l & 31u);
         d.moe_wht_out_layers[l >> 5u] |= 1u << (l & 31u);
@@ -145,6 +146,27 @@ bool same_fingerprint_input(const StartupDigest& a, const StartupDigest& b) {
     const StartupDigest fa = kimi::startup_digest_fingerprint_input(a, default_cache_key());
     const StartupDigest fb = kimi::startup_digest_fingerprint_input(b, default_cache_key());
     return std::memcmp(&fa, &fb, sizeof(StartupDigest)) == 0;
+}
+
+void test_down_two_pass() {
+    for (uint32_t m = 1u; m <= 4096u; ++m) {
+        const uint32_t old_step = m <= 1170u ? 28u : (m <= 2340u ? 14u : 8u);
+        CHECK(kimi_v7::postwht_down_ob_step(m, false) == old_step, "legacy step at M=%u", m);
+        const uint32_t step = kimi_v7::postwht_down_ob_step(m, true);
+        CHECK(step == ((m >= 512u && m <= 1170u) ? 14u : old_step), "split step at M=%u", m);
+        if (step != old_step) {
+            CHECK(((m + 5u) / 6u) * step * 128u * 4u <= (4u << 20u), "peer slot at M=%u", m);
+        }
+    }
+    const auto old = default_build_digest();
+    const auto split = default_build_digest(kimi_v7::DownBuild::Split);
+    const auto checked = default_build_digest(kimi_v7::DownBuild::Checked);
+    CHECK((old.config_flags ^ split.config_flags) == kimi::kStartupConfigDownTwoPass &&
+          std::memcmp(&old, &split, sizeof(old)) && same_fingerprint_input(old, split),
+          "Down wire schedule must differ only at startup");
+    CHECK((split.config_flags ^ checked.config_flags) == kimi::kStartupConfigDownCheck &&
+          std::memcmp(&split, &checked, sizeof(split)) && same_fingerprint_input(split, checked),
+          "Down check vote must differ only at startup");
 }
 
 void test_layout() {
@@ -458,6 +480,7 @@ void test_mismatch_report() {
 }  // namespace
 
 int main() {
+    test_down_two_pass();
     test_layout();
     test_pass_band_encoding();
     test_horizon_collision();
