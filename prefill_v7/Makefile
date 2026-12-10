@@ -128,9 +128,13 @@ MESH_TEST_OBJS += build/ref_extra_dspark.o
 MESH_TEST_DEPS += ../src/moe_rs_overlap.cuh
 NEED_MESH := 1
 endif
-# KIMI_DSA_PERSIST_BOUNDS: test 20 runs the production bridge's stage-2 DSA gather on a single-GPU mesh.
+# KIMI_DSA_PERSIST_BOUNDS: test 20 scores paged keys (dsa_pack_shard.cuh); with the opt-in KIMI_DSA_ADAPTIVE_STAGE2 it
+# also runs the production bridge's adaptive stage-2 DSA gather on a single-GPU mesh.
 ifeq ($(call kimi_switch_on,KIMI_DSA_PERSIST_BOUNDS),1)
-MESH_TEST_DEPS += dsa_pack_shard.cuh ../src/kimi_prefill_v7_bridge.h
+MESH_TEST_DEPS += dsa_pack_shard.cuh
+endif
+ifeq ($(call kimi_switch_on,KIMI_DSA_ADAPTIVE_STAGE2),1)
+MESH_TEST_DEPS += ../src/kimi_prefill_v7_bridge.h
 NEED_BRIDGE := 1
 NEED_MESH := 1
 endif

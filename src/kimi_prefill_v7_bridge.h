@@ -494,7 +494,7 @@ KimiFastStatus replay_dsa_stage(PrefillV7Workspace& ws, const PrefillV7RunArgs& 
                                 unsigned rows, unsigned first_pos, const __nv_bfloat16* keys,
                                 unsigned local_keys, const unsigned* pages, bool global_floor);
 #endif
-#if KIMI_DSA_PERSIST_BOUNDS
+#if KIMI_DSA_PERSIST_BOUNDS && KIMI_DSA_ADAPTIVE_STAGE2
 // Runs the absorbed second stage on an already merged tile for single-GPU mesh parity tests.
 KimiFastStatus test_absorbed_stage2(PrefillV7Workspace& ws, const PrefillV7RunArgs& args,
                                     const __nv_bfloat16* pages, uint64_t stride, uint32_t rows,

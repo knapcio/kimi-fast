@@ -243,9 +243,9 @@ P151_LONGCTX_ARITH_FLAGS := -DKIMI_MLA_RANK_PARTIAL_LSE=1
 #   Add -DKIMI_PREFILL_SUPERCHUNK_CHECK=1 for per-layer comparison to the individual 4K MoEs. Rank 0 reports
 #        [superchunk-check] on the first and every 64th wide step, on a mismatch and at release.
 #   make EXTRA_CXXFLAGS=-DKIMI_DSA_PERSIST_BOUNDS=1 (sharded prefill: paged TC scoring and cached 64-key bounds;
-#        default 0. The boot readiness vote enables adaptive selected-key gathers on supporting meshes.
-#        Add -DKIMI_DSA_PERSIST_BOUNDS_CHECK=1 to compare score/position pairs and adaptive MLA output bytes;
-#        test_prefill_v7 test 20)
+#        default 0. Adaptive Stage-2 selected-key gather is opt-in via -DKIMI_DSA_ADAPTIVE_STAGE2=1 (default 0; the
+#        boot readiness vote enables it on supporting meshes). Add -DKIMI_DSA_PERSIST_BOUNDS_CHECK=1 to compare
+#        score/position pairs and optional adaptive MLA output bytes; test_prefill_v7 test 20)
 #   make EXTRA_CXXFLAGS=-DKIMI_PREFILL_KDA_L2=1 (192-row inter48 WY slabs and chunk-aligned KDA half overlap, default 0;
 #        test_prefill_v7 test 21, which links the engine objects: build/libkimi_engine_test.a)
 #   Add -DKIMI_PREFILL_KDA_L2_CHECK=1 for a 384-row reference replay and periodic/release byte counts on rank 0 and on any rank with mismatches.

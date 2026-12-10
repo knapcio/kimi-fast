@@ -525,13 +525,14 @@ static uint32_t lone_scratch_keys(uint32_t pages, uint32_t world, uint32_t physi
 #if defined(KIMI_HAS_PREFILL_V7) && KIMI_DSA_PERSIST_BOUNDS
 // Readiness-vote bits of KIMI_DSA_PERSIST_BOUNDS (bit 0 is the vote itself; bits 1..4 belong to
 // KIMI_DSA_GLOBAL_THRESHOLD and KIMI_LONGCTX_CTRL_SLIM).
-constexpr uint8_t kDsaBoundsVote = 32u, kDsaBoundsCheckVote = 64u;
+// Bit 7: KIMI_DSA_ADAPTIVE_STAGE2 (opt-in adaptive Stage-2 selected-key gather; the paged bounds run without it).
+constexpr uint8_t kDsaBoundsVote = 32u, kDsaBoundsCheckVote = 64u, kDsaAdaptiveVote = 128u;
 #if KIMI_DSA_GLOBAL_THRESHOLD
-static_assert(((kDsaBoundsVote | kDsaBoundsCheckVote) & (1u | kimi_v7::dsa_threshold_bit | kimi_v7::dsa_check_bit)) == 0u,
+static_assert(((kDsaBoundsVote | kDsaBoundsCheckVote | kDsaAdaptiveVote) & (1u | kimi_v7::dsa_threshold_bit | kimi_v7::dsa_check_bit)) == 0u,
               "readiness vote capability bits must be disjoint");
 #endif
 #if KIMI_LONGCTX_CTRL_SLIM
-static_assert(((kDsaBoundsVote | kDsaBoundsCheckVote) & (kimi::longctx::slim_bit | kimi::longctx::check_bit)) == 0u,
+static_assert(((kDsaBoundsVote | kDsaBoundsCheckVote | kDsaAdaptiveVote) & (kimi::longctx::slim_bit | kimi::longctx::check_bit)) == 0u,
               "readiness vote capability bits must be disjoint");
 #endif
 #endif
@@ -1052,8 +1053,9 @@ struct EngineInit {
 
     void plan_optional_bounds(uint32_t world) {
         if (!eng->use_prefill_v7 || !eng->sharded_kv || !eng->has_ctrl) return;
+        const uint32_t check_rows = KIMI_DSA_ADAPTIVE_STAGE2 ? eng->pf_v7_chunk_m : 0u;
         const size_t bytes = kimi_v7::DsaBoundPool::reservation_bytes(bound_page_capacity(),
-            KIMI_NUM_MLA_LAYERS, 1024u, world, eng->pf_v7_chunk_m);
+            KIMI_NUM_MLA_LAYERS, 1024u, world, check_rows);
         bounds_fit = ram_plan_ok && bytes <= ram_plan_ceiling - ram_plan_total;
         if (bounds_fit) {
             ram_plan_total += bytes;
@@ -2111,9 +2113,9 @@ struct EngineInit {
                                                         reserve_batch_draft()))) ? 1u : 0u;
         // The one-byte readiness vote (AND over ranks) also carries optional transport capabilities, one bit each:
         // bit 0 ready, bits 1 / 2 KIMI_DSA_GLOBAL_THRESHOLD (+ _CHECK), bits 3 / 4 KIMI_LONGCTX_CTRL_SLIM (+ _CHECK),
-        // bits 5 / 6 KIMI_DSA_PERSIST_BOUNDS (bounds pool reserved, + _CHECK). ready_vote rebuilds the byte from bit 0,
-        // so it runs before the bits that are ORed in; every later reservation clears the whole byte on failure and
-        // leaves it unchanged on success, so no step drops another switch's capability bits.
+        // bits 5 / 6 / 7 KIMI_DSA_PERSIST_BOUNDS (bounds pool reserved, + _CHECK, + KIMI_DSA_ADAPTIVE_STAGE2). ready_vote
+        // rebuilds the byte from bit 0, so it runs before the bits that are ORed in; every later reservation clears the
+        // whole byte on failure and leaves it unchanged on success, so no step drops another switch's capability bits.
 #if KIMI_LONGCTX_CTRL_SLIM
         const bool mesh = reserve_arena && eng->sharded_kv && eng->has_ctrl && cfg->world_size > 1u;
         bool check = false;
@@ -2155,10 +2157,12 @@ struct EngineInit {
 #endif
 #if defined(KIMI_HAS_PREFILL_V7) && KIMI_DSA_PERSIST_BOUNDS
         if (ready && bounds_fit && reserve_arena) {
+            const uint32_t check_rows = KIMI_DSA_ADAPTIVE_STAGE2 ? eng->pf_v7_chunk_m : 0u;
             const cudaError_t rc = eng->pf_bounds.emplace().reserve(bound_page_capacity(), KIMI_NUM_MLA_LAYERS,
-                                                                   1024u, eng->cfg.world_size, eng->pf_v7_chunk_m);
+                                                                   1024u, eng->cfg.world_size, check_rows);
             if (rc == cudaSuccess) {
-                ready |= kDsaBoundsVote | (KIMI_DSA_PERSIST_BOUNDS_CHECK ? kDsaBoundsCheckVote : 0u);
+                ready |= kDsaBoundsVote | (KIMI_DSA_PERSIST_BOUNDS_CHECK ? kDsaBoundsCheckVote : 0u) |
+                         (KIMI_DSA_ADAPTIVE_STAGE2 ? kDsaAdaptiveVote : 0u);
             } else {
                 // Memory for bounds is optional. Preserve the mandatory arena vote (and the other bits) on OOM.
                 const cudaError_t pending = cudaGetLastError();
@@ -2185,13 +2189,13 @@ struct EngineInit {
         }
 #if defined(KIMI_HAS_PREFILL_V7) && KIMI_DSA_PERSIST_BOUNDS
         if (all_ready & kDsaBoundsVote) {
-            eng->pf_bounds->selected_gather = true;
+            eng->pf_bounds->selected_gather = (all_ready & kDsaAdaptiveVote) != 0u;
             eng->pf_bounds->check_enabled = (all_ready & kDsaBoundsCheckVote) != 0u;
         } else {
             eng->pf_bounds.reset();
         }
 #if KIMI_DSA_PERSIST_BOUNDS_CHECK
-        if (!(all_ready & kDsaBoundsCheckVote) && eng->use_prefill_v7 && eng->sharded_kv)
+        if ((!(all_ready & kDsaBoundsVote) || !(all_ready & kDsaBoundsCheckVote)) && eng->use_prefill_v7 && eng->sharded_kv)
             std::fprintf(stderr, "[dsa-bounds-check r%u] verification disabled by startup vote\n", cfg->rank);
 #endif
 #endif

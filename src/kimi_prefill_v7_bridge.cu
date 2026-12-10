@@ -275,6 +275,7 @@ __global__ void pf_compare_dsa(const uint32_t* pos, const float* scores, const u
         atomicAdd(diff, 1ull);
 }
 
+#if KIMI_DSA_ADAPTIVE_STAGE2
 __global__ void pf_compare_mla(const __nv_bfloat16* out, const uint8_t* q, const uint8_t* scales,
                                const uint8_t* saved, size_t elems, unsigned long long* diff) {
     size_t i = blockIdx.x * blockDim.x + threadIdx.x;
@@ -282,6 +283,7 @@ __global__ void pf_compare_mla(const __nv_bfloat16* out, const uint8_t* q, const
                       q[i] != saved[elems * 2u + i] ||
                       (i < elems / 32u && scales[i] != saved[elems * 3u + i]))) atomicAdd(diff, 1ull);
 }
+#endif
 #endif
 
 // Stage 1: Pipelined ALLGATHER_BULK of local Top-K (score_f32, global_pos_u32) pairs (op_tag = 0x5Cu)
@@ -1996,7 +1998,7 @@ struct PrefillCollectives {
 
     void comm_up_ag_residual(uint32_t rows, uint32_t up_cols_me,
                              __nv_bfloat16* dst_prefix_base,
-                             const float* owner_sh_f32_opt, const float* ms_full_f32_opt,
+                             const float* owner_sh_f32_opt, const float* /*ms_full_f32_opt*/,
                              cudaStream_t cst) {
         uint32_t max_c = 0u;
         for (uint32_t r = 0u; r < args.comm_mem->ranks; r++) {
@@ -4205,7 +4207,7 @@ struct PrefillChunk {
         if (!sched_v7_gather_selected(active, tile.sub_tot_kv, selected_capacity(world), full_fits))
             return baseline();
         auto rc = run_selected_mla(tile, base, stride, world, sb, active);
-#if KIMI_DSA_PERSIST_BOUNDS_CHECK
+#if KIMI_DSA_PERSIST_BOUNDS_CHECK && KIMI_DSA_ADAPTIVE_STAGE2
         if (rc == KIMI_FAST_OK && sb.bounds->check_enabled) {
             // Stage-one reference pairs are dead. One position row (8192 B) holds all 6208 output bytes.
             const size_t elems = size_t(tile.sub_m) * KIMI_KDA_OUT_TP6;
@@ -6439,7 +6441,7 @@ KimiFastStatus replay_dsa_stage(PrefillV7Workspace& ws, const PrefillV7RunArgs& 
 }
 #endif
 
-#if KIMI_DSA_PERSIST_BOUNDS
+#if KIMI_DSA_PERSIST_BOUNDS && KIMI_DSA_ADAPTIVE_STAGE2
 KimiFastStatus test_absorbed_stage2(PrefillV7Workspace& ws, const PrefillV7RunArgs& args,
                                     const __nv_bfloat16* pages, uint64_t stride, uint32_t rows,
                                     uint32_t prefix, bool full_reference) {

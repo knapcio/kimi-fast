@@ -49,7 +49,9 @@
 #include "dsa_tc_prefill_v7.cuh"
 #if KIMI_DSA_PERSIST_BOUNDS
 #include "dsa_pack_shard.cuh"
+#if KIMI_DSA_ADAPTIVE_STAGE2
 #include "../src/kimi_prefill_v7_bridge.h"
+#endif
 #endif
 #include "flash_mla_unabsorbed_v7.cuh"
 #include "shared_k2_prefill_v7.cuh"
@@ -5784,6 +5786,7 @@ static float t20_median_us(cudaStream_t st, Fn&& run) {
     return samples[7];
 }
 
+#if KIMI_DSA_ADAPTIVE_STAGE2
 // Each rank owns its physical pages and all writable bridge scratch. Inputs common to
 // the simulated ranks can share device storage because they stay read-only.
 enum class MeshGather { Full, TileUnion, SlabUnions };
@@ -5901,9 +5904,10 @@ static bool test_mla_mesh_shape(uint32_t distinct, uint32_t candidate_cap, MeshG
             CHECK_CUDA(cudaStreamSynchronize(rank.args.stream_main));
             const uint32_t expected = reference || expected_path == MeshGather::Full ? full_waves : selected_waves;
             const uint64_t posted = sequence(rank.mem) - before;
-            if (posted != expected || kimi_comm_v5_sim_get_error(mesh, r) != COMM_V5_OK) {
-                fprintf(stderr, "[20] rank %u expected %u gather waves, posted %llu\n",
-                        r, expected, (unsigned long long)posted);
+            const CommV5Status err = kimi_comm_v5_sim_get_error(mesh, r);
+            if (posted != expected || err != COMM_V5_OK) {
+                fprintf(stderr, "[20] rank %u expected %u gather waves, posted %llu (err=%d)\n",
+                        r, expected, (unsigned long long)posted, int(err));
                 std::exit(1);
             }
         });
@@ -5940,6 +5944,7 @@ static bool test_mla_mesh_shape(uint32_t distinct, uint32_t candidate_cap, MeshG
     kimi_comm_v5_sim_destroy(mesh);
     return diff == 0;
 }
+#endif
 
 static bool test_paged_dsa(uint32_t m, uint32_t keys, bool ties, cudaStream_t st, bool split_waves = false) {
     using namespace kimi_v7;
@@ -6102,10 +6107,12 @@ static bool test20() {
     ok &= test_paged_dsa(257u, 43691u, false, nullptr);
     ok &= test_paged_dsa(1024u, 174763u, false, nullptr);
     ok &= test_paged_dsa(128u, 24576u, false, nullptr, true);
+#if KIMI_DSA_ADAPTIVE_STAGE2
     ok &= test_mla_mesh_shape(8192u, 16384u, MeshGather::TileUnion);
     ok &= test_mla_mesh_shape(8193u, 16384u, MeshGather::Full);
     ok &= test_mla_mesh_shape(4096u, 4096u, MeshGather::TileUnion);
     ok &= test_mla_mesh_shape(8192u, 4096u, MeshGather::SlabUnions);
+#endif
     return ok;
 }
 #endif
@@ -7651,7 +7658,7 @@ int main(int argc, char** argv) {
     cudaStream_t stream = nullptr;
     CHECK_CUDA(cudaStreamCreate(&stream));
 
-    // `test_prefill_v7 <model_dir> 12|13|14|16|ab` runs only the build-time switch tests.
+    // `test_prefill_v7 <model_dir> 12|13|14|25|ab` runs only the build-time switch tests.
     if (argc > 2 && (std::string(argv[2]) == "12" || std::string(argv[2]) == "13" || std::string(argv[2]) == "14" ||
                      std::string(argv[2]) == "25" || std::string(argv[2]) == "ab")) {
         const bool ok_ab = run_moe_switch_tests(argv[2], model_dir, l1, stream);
@@ -7671,6 +7678,7 @@ int main(int argc, char** argv) {
         printf("\n[16] not built: rebuild with EXTRA_CXXFLAGS=-DKIMI_TURBO_PREFILL_DYNK=1\n");
         CHECK_CUDA(cudaStreamDestroy(stream));
         return 1;
+    }
 #endif
 #if KIMI_PREFILL_DOWN_TWO_PASS
     if (argc > 2 && (std::string(argv[2]) == "18" || std::string(argv[2]) == "18-all")) {
