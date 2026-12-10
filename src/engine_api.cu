@@ -1140,6 +1140,8 @@ struct EngineInit {
                 // --turbo lossy routed-MoE FC1 in prefill (KIMI_TURBO_PREFILL_FP8); 0 without --turbo. Other prefill
                 // arithmetic, so the NVMe fingerprint keeps these bits.
                 ((eng->turbo_prefill_fp8() << kimi::kStartupPrefillTurboFp8Shift) & kimi::kStartupPrefillTurboFp8Mask) |
+                // --turbo single-pass FP16 KDA WY prefill (KIMI_TURBO_KDA_FP16); 0 without --turbo.
+                (eng->turbo_kda_fp16() ? kimi::kStartupPrefillTurboKdaFp16 : 0u) |
                 ((pf_peer_mb & 0xFFu) << 8) |
                 (1u << 16) | (3u << 17) |        // SMEM btab and Q14.17 scatter mode
                 (7u << 19) |                     // ping-pong, grouped GEMM, fused routed AR
@@ -1280,6 +1282,9 @@ struct EngineInit {
         const uint32_t pf_fp8_built = kimi_v7::moe_prefill_v7_turbo_fp8_variant();
         local_d.config_flags |= (pf_fp8_built << kimi::kStartupConfigTurboPrefillFp8Shift) &
                                 kimi::kStartupConfigTurboPrefillFp8Mask;
+        if (kimi_v7::kda_wy_v7_turbo_fp16_variant() != 0u) {
+            local_d.config_flags |= kimi::kStartupConfigTurboKdaFp16;
+        }
 #endif
         if (ctx_v6_mla_tc_compiled() != 0u
 #if defined(KIMI_TURBO_MLA_TC) && KIMI_TURBO_MLA_TC

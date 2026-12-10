@@ -16,8 +16,8 @@ NVCCFLAGS := -O3 -std=c++17 -gencode arch=$(ARCH),code=$(CODE) -I. -I../include 
 #   KIMI_PREFILL_DOWN_TRANSPOSED=1 post-WHT BM=80 MoE Down issues each Q14.17 red.add row as one 128 B token-row
 #                                  segment via a 4,352 B SMEM stage per half; default 0
 # Both are byte-identical to 0 (moe_prefill_v7.cu). test_prefill_v7 tests 12-14 build every setting themselves.
-# Extra flags for every object and the test binary (e.g. -DKIMI_PREFILL_GROUP_PARALLEL=1, or -DKIMI_TURBO_PREFILL_FP8=1:
-# lossy --turbo routed-MoE FC1, moe_prefill_v7.cu; see ../Makefile); a change
+# Extra flags for every object and the test binary (e.g. -DKIMI_PREFILL_GROUP_PARALLEL=1, -DKIMI_TURBO_PREFILL_FP8=1,
+# or -DKIMI_TURBO_KDA_FP16=1: single-pass FP16 --turbo KDA WY prefill, kda_wy_v7.cu; see ../Makefile); a change
 # rebuilds them (build/extra_cxxflags.stamp).
 EXTRA_CXXFLAGS ?=
 NVCCFLAGS_AB := $(NVCCFLAGS)
@@ -64,6 +64,8 @@ MOE_LAYOUT_HDRS := ../include/kimi_moe_layout.cuh ../include/kimi_moe_compact_sc
 build/%.o: %.cu %.cuh ../include/kimi_fast.h ../include/kimi_ptx.cuh ../include/kimi_kernels.cuh ../include/kimi_turbo.cuh ../include/kimi_z2b_hooks.cuh $(MOE_LAYOUT_HDRS) $(FLAGS_STAMP) | build
 	$(NVCC) $(NVCCFLAGS) -c $< -o $@
 
+build/kda_wy_v7.o: kda_wy_fp16.cuh
+
 # moe_prefill_v7.cu once per switch setting, each in its own namespace (test_moe_ab.cu), for tests 12-14.
 MOE_AB_OBJS := build/moe_ab_off.o build/moe_ab_reuse.o build/moe_ab_rowt.o build/moe_ab_both.o
 build/moe_ab_off.o:   AB_FLAGS := -DKIMI_MOE_AB_NS=moe_ab_off   -DKIMI_PREFILL_TILE_REUSE=0 -DKIMI_PREFILL_DOWN_TRANSPOSED=0
@@ -93,6 +95,10 @@ build/test_prefill_v7: test_prefill_v7.cu test_moe_ab.cuh dense_mxfp8_v7.cuh kda
 	$(NVCC) -O3 -std=c++17 -gencode arch=$(ARCH),code=$(CODE) -I. -I../include -I../kernels_v5 --expt-relaxed-constexpr \
 		-Xcompiler "-Wall -Wextra" -Xlinker --gc-sections $(EXTRA_CXXFLAGS) \
 		test_prefill_v7.cu build/libkimi_prefill_v7.a $(MOE_AB_OBJS) $(REF_CU_OBJS) $(REF_CPP_OBJS) $(LDFLAGS) -o $@
+
+build/test_kda_fp16_ab: test_kda_fp16_ab.cu kda_wy_v7.cu kda_wy_v7.cuh kda_wy_fp16.cuh ../include/kimi_fast.h ../include/kimi_ptx.cuh | build
+	$(NVCC) -O3 -std=c++17 -gencode arch=$(ARCH),code=$(CODE) -I. -I../include --expt-relaxed-constexpr \
+		-Xcompiler "-Wall -Wextra" test_kda_fp16_ab.cu $(LDFLAGS) -o $@
 
 test: build/test_prefill_v7
 	./build/test_prefill_v7

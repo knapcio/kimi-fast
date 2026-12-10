@@ -117,9 +117,14 @@ constexpr uint32_t kStartupSchedTurboMlaTc  = 1u << 1u;
 // selections can differ under BF16 tensor cores, changing committed KV/KDA states).
 constexpr uint32_t kStartupConfigTurboDsaTc = 1u << 12u;
 constexpr uint32_t kStartupSchedTurboDsaTc  = 1u << 16u;
+// --turbo single-pass FP16 KDA prefill (KIMI_TURBO_KDA_FP16): compiled switch in config_flags bit 13 (startup-only
+// without --turbo); effective --turbo state in use_prefill_v7 bit 24 (kept in the NVMe fingerprint so cached
+// KDA/KV states never mix across builds).
+constexpr uint32_t kStartupConfigTurboKdaFp16  = 1u << 13u;
+constexpr uint32_t kStartupPrefillTurboKdaFp16 = 1u << 24u;
 static_assert((kStartupConfigTurboPrefillFp8Mask & (kStartupConfigTurboCmsWide | kStartupConfigTurboBatchEdv |
                                                     kStartupConfigMoeDownQ1417 | kStartupConfigTurboMlaTc |
-                                                    kStartupConfigTurboDsaTc |
+                                                    kStartupConfigTurboDsaTc | kStartupConfigTurboKdaFp16 |
                                                     (0xFFFFu << kStartupConfigOnePassForceRedoShift))) == 0u,
               "config_flags bits of KIMI_TURBO_PREFILL_FP8 overlap other switches");
 

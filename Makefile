@@ -105,6 +105,10 @@ LDFLAGS   := -L$(CUDA_LIB) -lcuda -libverbs -lpthread -lgomp
 #        (mma_m16n8k16_bf16), 64 keys/step double-buffered per 256-key page; default 0 = not compiled; StartupDigest
 #        config_flags bit 12, sched_ready bit 16 in the NVMe fingerprint; ctx_v6/dsa_indexer.cu,
 #        ctx_v6/test_ctx_v6_dsa_tc_ab)
+#   make EXTRA_CXXFLAGS=-DKIMI_TURBO_KDA_FP16=1     (--turbo only, lossy: single-pass FP16 MMA in KDA WY prefill
+#        (intra-chunk, 48-CTA inter-chunk with FP32 register state, and final Y) instead of 3-pass split-FP16;
+#        default 0 = not compiled; StartupDigest config_flags bit 13, use_prefill_v7 bit 24 in the NVMe fingerprint;
+#        prefill_v7/kda_wy_v7.cu, prefill_v7/kda_wy_fp16.cuh, prefill_v7/build/test_kda_fp16_ab)
 # Stack s151 (single quotes: make, not the shell, expands the variables):
 #   make 'EXTRA_CXXFLAGS=$(STACK151_LOSSLESS_FLAGS)' build/libkimi_fast.so
 #   make 'EXTRA_CXXFLAGS=$(STACK151_SIEVED_FLAGS)' build/libkimi_fast.so
