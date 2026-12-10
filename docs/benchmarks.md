@@ -8,20 +8,26 @@ Everything here was measured end to end on the same cluster, with the same weigh
 | **Weights** | `kindlingai/Kimi-K3.1-Pro-exlr8-k1p5` + `firecrab-io/Kimi-K3.1-Pro-DSpark-exlr8-k1p5` (`v1.5.1`) or `Inferact/Kimi-K3.1-Pro-DSpark` (`v1.5.0` and earlier) |
 | **Tools** | [`knapcio/speedbench`](https://github.com/knapcio/speedbench) `0.3.0` (commit `e95a638`), [`scripts/probe_steady_state.py`](../scripts/probe_steady_state.py), and [`kindlingai/realmark`](https://github.com/kindlingai/realmark) (`ripal-v19`, commit `957f600`; see [realmark.md](realmark.md)) |
 | **Version** | **`kimi-fast v1.5.1`**, measured on commit **`TBD-commit`** (one `libkimi_fast.so` built with a plain `make` and one `kimi-serve` staged to all 6 nodes, sha256 verified) |
-| **`v1.5.0` columns** | From the archived `results/kimi_fast_v150_*.json` (commit `33ae757`) unless the release pass re-measured them |
+| **`v1.5.0` columns** | In the `v1.5.1` tables: the previous build (`v1.5.0`), measured on `2026-12-10` in the `v1.5.1` release pass. In sections 1 to 4: the archived `results/kimi_fast_v150_*.json` (commit `33ae757`) |
 | **Serving profile** | `1M` native context / `2M` exact 6-way sharded BF16 KV (`--max-model-len 1048576 --kv-cache-tokens 2097152 --max-batch-rows 4096 --spec-len 8`), `pack_v6` `O_DIRECT` VMM boot, the reference environment of [running.md, sections 12 to 14](running.md#12-reference-environment), zero `KIMI_*` overrides |
-| **`v1.4.0` columns** | From the archived `results/kimi_fast_v140_*.json` (commit `362bee1`), in the `v1.5.0` tables of sections 1 to 4 |
+| **`v1.4.0` columns** | From the archived `results/kimi_fast_v140_*.json` (commit `362bee1`) |
 
 ## At a glance (`v1.5.1`)
 
 | | Default | `--turbo` *(lossy)* |
 |---|---:|---:|
-| One stream, `speedbench quick` median | **TBD-quick-v151 tok/s** | **TBD-turbo-quick-v151 tok/s** |
-| First token, median | **TBD-ttft-v151** | **TBD-turbo-ttft-v151** |
-| Steady-state decode `C=1 / C=16` | **TBD-ss-c1-v151 / TBD-ss-c16-v151 tok/s** | **TBD-turbo-ss-c1-v151 / TBD-turbo-ss-c16-v151 tok/s** |
+| One stream, `speedbench quick` median / geomean | **35.21 / 35.63 tok/s** (`v1.4.0`: `32.90 / 32.85`) | **44.03 / 44.43 tok/s** (`v1.4.0`: `41.02 / 40.11`) |
+| First token, median | **479.5 ms** | **487.7 ms** |
+| Steady-state decode `C=1 / C=16` | **40.9 / 97.2 tok/s** | **TBD-turbo-ss-c1-v151 / TBD-turbo-ss-c16-v151 tok/s** |
 | One-stream step at `128K` context | **TBD-step-128k-v151** | not run |
-| Cold prefill at `32K` | **TBD-prefill-32k-v151 tok/s** | `927 tok/s` (development build) |
-| Free unified RAM post-boot (`MemAvailable`) | **TBD-memavail-v151** | **TBD-memavail-turbo-v151** |
+| Cold prefill at `32K` | **TBD-prefill-32k-v151** | **TBD-turbo-prefill-32k-v151** |
+| RealMark lane 1 (`16` agentic tasks) | **`940.8`, `33.9 tok/s`, `492.1 s`, `16/16`** | **TBD-turbo-realmark-v151** |
+| Free unified RAM post-boot (`MemAvailable`) | **5,846–7,177 MiB per rank** | **TBD-memavail-turbo-v151** |
+| Cluster start to healthy | **about 21–25 s** | **TBD-boot-turbo-v151** |
+
+All numbers were measured on `2026-12-10`: `v1.5.1` with the k1p5-tuned drafter, `v1.5.0` and `v1.4.0` with the
+original drafter. Where a `v1.4.0` number exists the tables compare with it; otherwise they compare with the previous
+build (`v1.5.0`), measured the same day.
 
 ## Method notes (`v1.5.1`)
 
@@ -31,39 +37,78 @@ Everything here was measured end to end on the same cluster, with the same weigh
   `60 s` window by its wall time. Its last requests run with fewer streams than the level while the window waits for
   them, and how long that tail lasts depends on when the last requests arrived and how long they decode, so the figure
   moves between runs of the same build: in development, four runs of one build at `16` streams spread over
-  `66.2–69.7 tok/s`, and four runs of another over `72.3–75.1 tok/s`. `speedbench load` is still run and archived, but release-to-release comparisons
-  of load use the steady-state probe.
+  `66.2–69.7 tok/s`, and four runs of another over `72.3–75.1 tok/s`. `speedbench load` is still run and archived, but
+  release-to-release comparisons of load use the steady-state probe. No `v1.4.0` probe was run with this release, and
+  the `v1.4.0` load figures (`30.2 / 36.4 / 47.2 / 64.1 / 67.5 tok/s` at `1 / 2 / 4 / 8 / 16` streams) are not
+  comparable with it, so the steady-state table compares with `v1.5.0`.
 - **Long-context step.** The one-stream step time at `2.3K..128K` context is the median verify step of one stream
   decoding after a prompt of that length, measured with TBD-step-method. Tokens per step depend on the text, so the
   step time, not tok/s, is compared.
-- **Drafter.** `v1.5.1` was measured with the recommended drafter `firecrab-io/Kimi-K3.1-Pro-DSpark-exlr8-k1p5`, packed
-  into the rank files ([running.md](running.md#choose-the-drafter)); `v1.5.0` with `Inferact/Kimi-K3.1-Pro-DSpark`.
-  Drafter and engine changes both move the one-stream figures.
+- **Drafter.** `v1.5.1` was measured with the recommended drafter `firecrab-io/Kimi-K3.1-Pro-DSpark-exlr8-k1p5`
+  (commit `bc80f50`), packed into the rank files ([running.md](running.md#choose-the-drafter)); `v1.5.0` and `v1.4.0`
+  with `Inferact/Kimi-K3.1-Pro-DSpark`. Drafter and engine changes both move the one-stream figures.
 - **Copy task.** One stream is asked to repeat a passage verbatim; it exercises copy drafting and wide verification.
 
-## `v1.5.1` vs `v1.5.0`
+## `v1.5.1` results
 
-| | `v1.5.0` | **`v1.5.1`** | Diff |
+### Against `v1.4.0`
+
+| | `v1.4.0` | **`v1.5.1`** | Diff |
 |---|---:|---:|---:|
-| `speedbench quick` median, default | TBD-quick-v150 | **TBD-quick-v151** | TBD-quick-diff |
-| `probe_steady_state` `C=1` | TBD-ss-c1-v150 | **TBD-ss-c1-v151** | TBD-ss-c1-diff |
-| `probe_steady_state` `C=2` | TBD-ss-c2-v150 | **TBD-ss-c2-v151** | TBD-ss-c2-diff |
-| `probe_steady_state` `C=4` | TBD-ss-c4-v150 | **TBD-ss-c4-v151** | TBD-ss-c4-diff |
-| `probe_steady_state` `C=8` | TBD-ss-c8-v150 | **TBD-ss-c8-v151** | TBD-ss-c8-diff |
-| `probe_steady_state` `C=16` | TBD-ss-c16-v150 | **TBD-ss-c16-v151** | TBD-ss-c16-diff |
+| `speedbench quick` median, default | 32.90 | **35.21** | `+7.0%` |
+| `speedbench quick` geomean, default | 32.85 | **35.63** | `+8.5%` |
+| `speedbench quick` first token, median | 479.2 ms | **479.5 ms** | `+0.1%` |
+| `speedbench quick` median, `--turbo` | 41.02 | **44.03** | `+7.3%` |
+| `speedbench quick` geomean, `--turbo` | 40.11 | **44.43** | `+10.8%` |
+| Cold prefill at `32K` (`speedbench longctx`) | 875.7 tok/s | **TBD-prefill-32k-v151** | TBD-prefill-32k-diff |
+| Decode after a cold `32K` prompt | 21.2 tok/s | **TBD-decode-32k-v151** | TBD-decode-32k-diff |
+
+`speedbench quick` per category (median tok/s; `30` prompts + `2` sentinels, `160` tok, thinking on, `T=0`):
+
+| Category | Prompts | `v1.4.0` | **`v1.5.1`** | Diff | `v1.4.0 --turbo` | **`v1.5.1 --turbo`** | Diff |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| Prose | 8 | 32.69 | **33.53** | `+2.6%` | 39.62 | **41.21** | `+4.0%` |
+| Code | 6 | 33.03 | **36.08** | `+9.2%` | 41.62 | **47.51** | `+14.2%` |
+| Structured | 4 | 37.10 | **43.83** | `+18.1%` | 43.48 | **48.09** | `+10.6%` |
+| Agentic | 4 | 39.00 | **39.90** | `+2.3%` | 46.02 | **49.12** | `+6.7%` |
+| Multilingual | 4 | 31.82 | **34.59** | `+8.7%` | 36.91 | **39.14** | `+6.0%` |
+| Long context | 4 | 27.90 | **31.45** | `+12.7%` | 30.13 | **39.87** | `+32.3%` |
+| **Overall** | **30** | **32.90** | **35.21** | **`+7.0%`** | **41.02** | **44.03** | **`+7.3%`** |
+
+- First token, median (all / long context): default `479.5 / 632.7 ms` (`v1.4.0`: `479.2 / 632.7 ms`), `--turbo`
+  `487.7 / 634.6 ms` (`v1.4.0 --turbo`: `474.6 / 625.5 ms`).
+- Quality guard `30/30` in both modes, `2/2` identical-text sentinels in both modes.
+- The previous build (`v1.5.0`), measured the same day, gave `33.32 tok/s` (default) and `41.06 tok/s` (`--turbo`)
+  median.
+
+### Against the previous build (`v1.5.0`), measured the same day
+
+| | `v1.5.0`, same day | **`v1.5.1`** | Diff |
+|---|---:|---:|---:|
+| `probe_steady_state` `C=1` | 36.9 | **40.9** | `+10.8%` |
+| `probe_steady_state` `C=2` | 53.1 | **55.6** | `+4.7%` |
+| `probe_steady_state` `C=4` | 67.3 | **68.8** | `+2.2%` |
+| `probe_steady_state` `C=8` | 87.4 | **89.1** | `+1.9%` |
+| `probe_steady_state` `C=16` | 95.2 | **97.2** | `+2.1%` |
+| RealMark lane 1 score | 854.3 | **940.8** | `+10.1%` |
+| RealMark lane 1 decode | 29.7 tok/s | **33.9 tok/s** | `+14.1%` |
+| RealMark lane 1 wall time | 552.5 s | **492.1 s** | `-10.9%` |
 | One-stream step at `2.3K` | TBD-step-2k3-v150 | **TBD-step-2k3-v151** | TBD-step-2k3-diff |
 | One-stream step at `16K` | TBD-step-16k-v150 | **TBD-step-16k-v151** | TBD-step-16k-diff |
 | One-stream step at `64K` | TBD-step-64k-v150 | **TBD-step-64k-v151** | TBD-step-64k-diff |
 | One-stream step at `128K` | TBD-step-128k-v150 | **TBD-step-128k-v151** | TBD-step-128k-diff |
-| Cold prefill at `32K` | TBD-prefill-32k-v150 | **TBD-prefill-32k-v151** | TBD-prefill-32k-diff |
-| RealMark | TBD-realmark-v150 | **TBD-realmark-v151** | TBD-realmark-diff |
 | Copy task | TBD-copy-v150 | **TBD-copy-v151** | TBD-copy-diff |
-| `speedbench quick` median, `--turbo` | TBD-turbo-quick-v150 | **TBD-turbo-quick-v151** | TBD-turbo-quick-diff |
+| Needle retrieval | TBD-needle-v150 | **TBD-needle-v151** | |
+| `MemAvailable` after boot, rank 0 | 6,353 MiB | **5,846 MiB** | `-507 MiB` |
+| `MemAvailable` after boot, ranks 1 to 5 | 7,405–7,709 MiB | **6,901–7,177 MiB** | |
 
-- **Quality:** `speedbench` quality guard `TBD-guard` (default), `30/30` (`--turbo`, development build). Default mode is
-  lossless; `3/30` `T=0` outputs of the quick set differ from `v1.5.0` because rows verified in steps of `17..64` rows
-  now use the narrow path's arithmetic (relative difference per projection `7e-5` to `1.4e-4`;
-  [internals.md](internals.md#default-build-switches)).
+- Steady state: tok/s in total, `256` tokens per stream, no thinking, `T=0`.
+- RealMark lane 1: `16` agentic tasks with contexts up to `105K` tokens, `16/16` tasks and `100%` match for both
+  builds.
+- **Quality:** default mode is lossless. With the same drafter, default-mode outputs at `T=0` are identical to the
+  previous build (`v1.5.0`) on `30/30` prompts of the quick set.
+- **Memory:** `v1.5.1` per rank after boot, default mode: `5,846 / 6,970 / 6,901 / 6,984 / 7,177 / 6,938 MiB`. Rank 0
+  is close to the engine's memory floor.
 - **Raw JSON:** `results/kimi_fast_v151_*.json` (section 6).
 
 ### Measured during development (`2026-12-10`, same cluster, each change against a build without it)
@@ -73,19 +118,23 @@ Everything here was measured end to end on the same cluster, with the same weigh
 | Lossless decode kernels (MLA, DSA, union, KDA chain, drafter, prefill Down) | one-stream step at `2.3K` / `32K` / `128K` | `87.2 / 94.8 / 97.5 ms` | **`81.3 / 88.0 / 89.4 ms`** |
 | | copy task | `87–93 tok/s` | **`98.5–101.3 tok/s`** |
 | Exact KDA decode / prefill kernels, fused residual epilogues | `speedbench quick` | | **`+1.5%` to `+2.5%`** |
-| Wide steps on the decode path | `speedbench load` at `16` streams, four runs each | `66.2–69.7 tok/s` | **`72.3–75.1 tok/s`** |
-| | first token under load at `16` streams | `11.8 s` | **`3.6–8.7 s`** |
 | Local MLA mirror | one-stream step at `16K` | `88.0 ms` | **`83.5 ms`** |
-| Short-prompt prior and first refit after `24` steps | `speedbench quick` | | **`+1.7%`, `+0.6%`** |
+| Short-prompt prior up to `16,384` tokens | `speedbench quick` | | **`+1.7%`** |
+| First refit after `24` steps, on top of the short-prompt prior | `speedbench quick` | | **`+0.6%`** |
 | k1p5-tuned drafter | RealMark lane 1 decode / score / time | `32.1 tok/s` / `910.4` / `512.1 s` | **`33.0 tok/s` / `926.1` / `501.5 s`** |
 | `--turbo` tensor-core MLA / DSA, FP16 prefill KDA | `speedbench quick` `--turbo` | `41.68 tok/s` | **`42.62 tok/s`** |
+| Wide steps on the decode path (opt-in, not in the default build) | steady state at `2` streams | `53.1 tok/s` | `44.7–46.3 tok/s` |
+| | load at `16` streams / time to first token under load | | `+5%` / about `-20%` |
 
-Outputs were identical (`30/30`) for every default-mode change except the wide steps. Under `--turbo` the needle test
-found the needle `5/5` at `25K` and `98K` tokens with answers identical to the previous `--turbo`, RealMark matched
-`100%` at `38.9 tok/s`, and cold prefill at `32K` ran at `927 tok/s`.
+Outputs were identical (`30/30`) for every default-mode change. Under `--turbo` the needle test found the needle `5/5`
+at `25K` and `98K` tokens with answers identical to the previous `--turbo`, RealMark matched `100%` at `38.9 tok/s`, and
+cold prefill at `32K` ran at `927 tok/s`.
 
-Not adopted: the prefill super-chunk package (`844` vs `900 tok/s` cold prefill at `32K`), the heuristics package as a
-whole (RealMark `-0.6%`), and dynamic expert pruning in `--turbo` prefill (no prefill gain at its threshold).
+Not adopted: wide steps on the decode path (`KIMI_WIDE_DECODE_FAST`, opt-in: fewer tokens per step at `2`, `4` and `8`
+streams), the prefill super-chunk package (`844` vs `900 tok/s` cold prefill at `32K`), the heuristics package as a
+whole (RealMark `-0.6%`), and dynamic expert pruning in `--turbo` prefill (no prefill gain at its threshold). In
+`--turbo` the estimator keeps the long-prompt prior and the regular refit interval: with the lossy expert filter on
+deeper draft rows, the short-prompt prior ended one of `30` quality-guard answers early.
 
 ---
 
@@ -576,9 +625,9 @@ Complete raw `speedbench` JSON outputs from `v1.5.1`, `v1.5.0`, `v1.4.0`, `v1.3.
 
 | File | Suite | Build | Summary |
 |---|---|---|---|
-| [`kimi_fast_v151_quick.json`](../results/kimi_fast_v151_quick.json) | `quick` (`C=1`) | **`v1.5.1`** (`TBD-commit`) | `TBD-quick-v151` med / `TBD-quick-geo-v151` geo tok/s, `TBD-ttft-v151` TTFT, `TBD-guard` guard |
-| [`kimi_fast_v151_turbo_quick.json`](../results/kimi_fast_v151_turbo_quick.json) | `quick` (`C=1`, `--turbo`) | **`v1.5.1 --turbo`** (`TBD-commit`) | `TBD-turbo-quick-v151` med / `TBD-turbo-quick-geo-v151` geo tok/s, `TBD-turbo-ttft-v151` TTFT |
-| [`kimi_fast_v151_steady_state.json`](../results/kimi_fast_v151_steady_state.json) | `steady_state` (`C=1..16`, `256` tok) | **`v1.5.1`** (`TBD-commit`) | `TBD-ss-c1-v151 / TBD-ss-c2-v151 / TBD-ss-c4-v151 / TBD-ss-c8-v151 / TBD-ss-c16-v151` tok/s steady-state |
+| [`kimi_fast_v151_quick.json`](../results/kimi_fast_v151_quick.json) | `quick` (`C=1`) | **`v1.5.1`** (`TBD-commit`) | `35.21` med / `35.63` geo tok/s (`+7.0%` vs `v1.4.0`), `479.5 ms` TTFT, `30/30` guard, `2/2` sentinels |
+| [`kimi_fast_v151_turbo_quick.json`](../results/kimi_fast_v151_turbo_quick.json) | `quick` (`C=1`, `--turbo`) | **`v1.5.1 --turbo`** (`TBD-commit`) | `44.03` med / `44.43` geo tok/s (`+7.3%` vs `v1.4.0 --turbo`), `487.7 ms` TTFT, `30/30` guard, `2/2` sentinels |
+| [`kimi_fast_v151_steady_state.json`](../results/kimi_fast_v151_steady_state.json) | `steady_state` (`C=1..16`, `256` tok) | **`v1.5.1`** (`TBD-commit`) | `40.9 / 55.6 / 68.8 / 89.1 / 97.2` tok/s steady-state |
 | [`kimi_fast_v151_longctx.json`](../results/kimi_fast_v151_longctx.json) | `longctx` (`4K..128K`) | **`v1.5.1`** (`TBD-commit`) | `TBD-prefill-32k-v151` tok/s cold at `32K` |
 | [`kimi_fast_v150_quick.json`](../results/kimi_fast_v150_quick.json) | `quick` (`C=1`) | **`v1.5.0`** (`33ae757`) | `33.25` med / `33.50` geo tok/s (`+1.1%`), `480.3 ms` TTFT, `30/30` guard, `2/2` sentinels (`0.301%` drift) |
 | [`kimi_fast_v150_turbo_quick.json`](../results/kimi_fast_v150_turbo_quick.json) | `quick` (`C=1`, `--turbo`) | **`v1.5.0 --turbo`** (`33ae757`) | `41.06` med / `40.83` geo tok/s (`+0.1%` vs `v1.4.0 --turbo`), `480.0 ms` TTFT, `30/30` guard, `2/2` sentinels (`0.069%` drift) |

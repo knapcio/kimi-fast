@@ -1,13 +1,13 @@
 # kimi-fast ⚡
 
-**Run Kimi-K3.1-Pro, a 2.8-trillion-parameter model, on six NVIDIA DGX Sparks at TBD-quick-v151 tokens per second (TBD-turbo-quick-v151 tok/s with `--turbo`).**
+**Run Kimi-K3.1-Pro, a 2.8-trillion-parameter model, on six NVIDIA DGX Sparks at 35.2 tokens per second (44.0 tok/s with `--turbo`).**
 
 `kimi-fast` is an inference engine written from scratch for one model on one setup:
 [Kimi-K3.1-Pro (`exlr8-k1p5`)](https://huggingface.co/kindlingai/Kimi-K3.1-Pro-exlr8-k1p5) with a public DSpark
 drafter, on 6× DGX Spark linked by 200G RoCE. The recommended drafter is
 [`firecrab-io/Kimi-K3.1-Pro-DSpark-exlr8-k1p5`](https://huggingface.co/firecrab-io/Kimi-K3.1-Pro-DSpark-exlr8-k1p5),
-a version of [Inferact's DSpark](https://huggingface.co/Inferact/Kimi-K3.1-Pro-DSpark) tuned for this checkpoint; the
-original drafter works too.
+a version of [Inferact's DSpark](https://huggingface.co/Inferact/Kimi-K3.1-Pro-DSpark) tuned for this checkpoint by
+firecrab-io; the original drafter works too.
 There is no framework underneath: a C++/CUDA engine, raw RDMA networking and a small Rust server that speaks the
 OpenAI API.
 
@@ -17,17 +17,17 @@ OpenAI API.
 
 ## ✨ What you get
 
-- **TBD-quick-v151 tok/s** lossless on a single stream with thinking on (**TBD-turbo-quick-v151 tok/s** with
-  `--turbo`), first token in **TBD-ttft-v151**
-- **TBD-ss-c16-v151 tok/s** steady-state decode in total when 16 requests run at once
+- **35.2 tok/s** lossless on a single stream with thinking on (**44.0 tok/s** with `--turbo`), first token in
+  **0.48 s**
+- **97.2 tok/s** steady-state decode in total when 16 requests run at once
 - Prompts are read at about **TBD-prefill-32k-v151 tok/s** (32K tokens), and a follow-up turn on a cached 128K prompt
   starts in about **1 s**
-- **1M tokens** of context per request (`2M` shared BF16 KV pool) with **TBD-memavail-v151** free RAM per Spark
+- **1M tokens** of context per request (`2M` shared BF16 KV pool) with **5.7–7.0 GiB** free RAM per Spark
 - OpenAI-compatible API with streaming, reasoning and tool calls
 - A long prompt is read in chunks, so short requests, cancellations and health checks are served while it runs
 - Reproducible greedy output for a request that runs alone, under the conditions in
   [docs/quality.md](docs/quality.md#4-reproducibility)
-- The whole cluster boots in **TBD-boot-v151** (**TBD-boot-turbo-v151** with `--turbo`)
+- The whole cluster boots in about **21–25 s** (**TBD-boot-turbo-v151** with `--turbo`)
 
 ## 🎛️ Two modes
 
@@ -35,15 +35,16 @@ OpenAI API.
 |---|---|---|
 | **What it does** | Runs the model as is | Stores part of the weights in 4 and 6 bits, skips minor experts on draft tokens, uses BF16 wire for MoE all-reduce, runs attention on tensor cores and the prompt's KDA layers in FP16 |
 | **Output** | Unchanged | Can differ from the default mode |
-| **Speed, one stream** | TBD-quick-v151 tok/s | TBD-turbo-quick-v151 tok/s |
-| **Speed, 16 streams (steady state)** | TBD-ss-c16-v151 tok/s | TBD-turbo-ss-c16-v151 tok/s |
+| **Speed, one stream** | 35.2 tok/s | 44.0 tok/s |
+| **Speed, 16 streams (steady state)** | 97.2 tok/s | TBD-turbo-ss-c16-v151 tok/s |
 
 **Default** never changes what the model would say. Draft tokens are always checked by the full model, and the
 compressed weights decode to exactly the same bytes. The precision the engine runs at is written down in the
 [precision contract](docs/quality.md).
 
-**`--turbo`** is opt-in and lossy. It passes the 30-question `speedbench` guard, finds the needle in `5/5` retrieval
-tests at 25K and 98K tokens, and matched `100%` of a long-context agentic [RealMark](docs/realmark.md) lane. That is
+**`--turbo`** is opt-in and lossy. It passes the 30-question `speedbench` guard, finds the needle in `TBD-turbo-needle-v151`
+retrieval tests at 25K and 98K tokens, and matched `TBD-turbo-realmark-v151` of a long-context agentic
+[RealMark](docs/realmark.md) lane. That is
 not a full benchmark suite, so try it on your own tasks before you rely on it.
 
 ## 📊 Numbers
@@ -59,8 +60,8 @@ Median tok/s over 30 prompts, thinking on, 160 tokens each.
 
 | | **all** | first token |
 |---|---:|---:|
-| **Default** | **TBD-quick-v151** | TBD-ttft-v151 |
-| **`--turbo`** *(lossy)* | **TBD-turbo-quick-v151** | TBD-turbo-ttft-v151 |
+| **Default** | **35.21** | 0.48 s |
+| **`--turbo`** *(lossy)* | **44.03** | 0.49 s |
 
 ### Many streams
 
@@ -69,7 +70,7 @@ run.
 
 | streams | 1 | 2 | 4 | 8 | 16 |
 |---|---:|---:|---:|---:|---:|
-| **Default** | TBD-ss-c1-v151 | TBD-ss-c2-v151 | TBD-ss-c4-v151 | TBD-ss-c8-v151 | TBD-ss-c16-v151 |
+| **Default** | 40.9 | 55.6 | 68.8 | 89.1 | 97.2 |
 
 ### Long prompts
 
@@ -158,5 +159,5 @@ their upstream licenses.
 
 This engine stands on other people's work: **Kimi-K3.1-Pro** by Moonshot AI, the **`exlr8-k1p5`** checkpoint by
 Kindling AI & Tessera, the **DSpark** drafter by Inferact & Red Hat AI Speculators, and its **`exlr8-k1p5`-tuned
-version** by firecrab-io. Several kernels of the default mode and of `--turbo` were written by **Neon**. The full list
+version** by firecrab-io (`@nakotobuse` on X). Several kernels of the default mode and of `--turbo` were written by **Neon**. The full list
 is in [CREDITS.md](CREDITS.md) and [NOTICE](NOTICE).

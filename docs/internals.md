@@ -316,10 +316,12 @@ tile.
 - Each dense, shared-expert and LM-head weight is read once per layer.
 - Each routed expert is streamed once per group of up to 8 picking rows.
 - Dense projections and the LM head apply each weight tile to every 16-row activation tile in the same CTA.
-- Routed MoE groups all rows' top-16 picks in one table. Since `v1.5.1` (`KIMI_WIDE_DECODE_FAST`, on by default) the
-  grouping and the Pre-WHT run in one launch and the experts use the factored Pre-/Post-WHT forms of the narrow path,
-  so each row gets the arithmetic it would get in a step of up to 16 rows; small dense segments run a single-pass
-  Z2B kernel, and mixed batched steps of more than 16 rows use these decode forms instead of the prefill fallback.
+- Routed MoE groups all rows' top-16 picks in one table. A build with the opt-in switch `KIMI_WIDE_DECODE_FAST`
+  (off by default) runs the grouping and the Pre-WHT in one launch and the experts in the factored Pre-/Post-WHT forms
+  of the narrow path, so each row gets the arithmetic it would get in a step of up to 16 rows; small dense segments
+  run a single-pass Z2B kernel, and mixed batched steps of more than 16 rows use these decode forms instead of the
+  prefill fallback. It is off because tokens per step fell at 2, 4 and 8 streams (steady state at 2 streams
+  `53.1 → 44.7–46.3 tok/s`), although 16 streams gained `5%`.
 - The shared expert MLP applies each weight tile to every 8-row group.
 - The `down_proj` / router and `up_proj` all-gathers run once per layer for all rows.
 - The attention and dense-FFN BF16 all-reduce runs once up to 50 rows and as two balanced pieces above that.
@@ -466,7 +468,7 @@ target verifies by maximizing modeled tokens per millisecond. The cost model is 
 
 ## Default build switches
 
-**In short:** the kernels and settings measured for `v1.5.1` are compile-time switches that default to `1` in their
+**In short:** the kernels and settings of the `v1.5.1` release configuration are compile-time switches that default to `1` in their
 own headers, so a plain `make` builds the measured configuration. Each one is turned off with `-D<NAME>=0`;
 `kimi_switches.mk` lists them (`KIMI_DEFAULT_ON_SWITCHES`), and `make 'EXTRA_CXXFLAGS=$(KIMI_ALL_OFF_FLAGS)'` turns all
 of them off, which is the `v1.5.0` configuration. Every other switch of the `v1.5.1` packages defaults to `0`. Where
@@ -489,13 +491,19 @@ each switch is agreed between the ranks: [v151-switches.md](v151-switches.md); t
 | `KIMI_DSA_GLOBAL_THRESHOLD` | sharded DSA prefill selects in two stages with a certified seed floor (`prefill_v7/dsa_threshold.h`) | yes | readiness vote |
 | `KIMI_LONGCTX_CTRL_SLIM` | one-stream sharded DSA sends scores and slots; the KV gather uses at most two rounds and one tail launch (`src/longctx_ctrl.h`) | yes | readiness vote |
 | `KIMI_MLA_LOCAL_MIRROR` | each rank mirrors the committed MLA rows of one `8K–16K` sequence, `432 MiB` per rank (`src/mla_local_mirror.h`) | yes | `switch_flags` bit `1` |
-| `KIMI_WIDE_DECODE_FAST` | steps of `17..64` rows use the narrow path's factored MoE, single-pass Z2B and decode forms (`include/kimi_kernels.cuh`) | no: wide rows get the narrow path's arithmetic | `use_prefill_v7` bit `4`, NVMe key |
-| `KIMI_IRLS_SHORT_PRIOR`, `DSPARK_WARM_SHORT_PROMPT_TOKENS=16384`, `DSPARK_WARM_MARGIN_SHORT_*` | prompts of up to `16,384` tokens start from the short-prompt prior fitted to the k1p5-tuned drafter (`dspark_tree/kimi_dspark_tree.h`) | draft trees change, verified output does not | `dspark_irls_variant` bit `16`, `KIMISP01` record |
-| `KIMI_IRLS_FIRST_REFIT=24` | the estimator refits first after `24` observed steps, then every `100` | draft trees change, verified output does not | `dspark_irls_variant` bits `0..15` |
+| `KIMI_IRLS_SHORT_PRIOR`, `DSPARK_WARM_SHORT_PROMPT_TOKENS=16384`, `DSPARK_WARM_MARGIN_SHORT_*` | default mode only: prompts of up to `16,384` tokens start from the short-prompt prior fitted to the k1p5-tuned drafter (`dspark_tree/kimi_dspark_tree.h`) | draft trees change, verified output does not | `dspark_irls_variant` bit `16`, `KIMISP01` record |
+| `KIMI_IRLS_FIRST_REFIT=24` | default mode only: the estimator refits first after `24` observed steps, then every `100` | draft trees change, verified output does not | `dspark_irls_variant` bits `0..15` |
 | `KIMI_TURBO_MLA_TC`, `KIMI_TURBO_DSA_TC` | `--turbo` only: tensor-core MLA attention; tensor-core DSA scoring up to `65,536` local keys (`include/kimi_turbo_tc.h`) | default mode unchanged | `config_flags` bits `11` / `12`, effective `sched_ready` bits `1` / `16` |
 | `KIMI_TURBO_KDA_FP16` | `--turbo` only: single-pass FP16 KDA prefill (`prefill_v7/kda_wy_v7.cuh`) | default mode unchanged | `config_flags` bit `13`, effective `use_prefill_v7` bit `24` |
 | `KIMI_TURBO_PREFILL_FP8` | `--turbo` only: FP8 routed-MoE FC1 in prefill (`prefill_v7/moe_prefill_v7.cu`) | default mode unchanged | `config_flags` bits `8..10`, effective `use_prefill_v7` bits `22..23` |
 | `KIMI_TURBO_CMS_WIDE`, `KIMI_TURBO_BATCH_EDV` | `--turbo` only: one wide BF16-wire `c_ms` call; Foveated-EDV in batched steps | default mode unchanged | `config_flags` bits `5` / `6` with `--turbo` |
+
+`KIMI_WIDE_DECODE_FAST` (wide steps of `17..64` rows on the narrow path's arithmetic, see
+[How a wide step works](#how-a-wide-step-works)) is an opt-in switch that defaults to `0` and is not in
+`KIMI_DEFAULT_ON_SWITCHES`. Built with `-DKIMI_WIDE_DECODE_FAST=1`, it sets `use_prefill_v7` bit `4`, which the startup
+agreement and the NVMe key keep. With `--turbo` the estimator keeps the long-prompt prior and the regular refit
+interval: with the lossy expert filter on deeper draft rows, the short-prompt prior ended one of `30` quality-guard
+answers early.
 
 The `--turbo` tensor-core defaults live in `include/kimi_turbo_tc.h` because the kernels, their declarations and the
 engine's dispatch all read them. The device code of a plain build equals that of the library the release was measured
@@ -528,8 +536,9 @@ order, or a decision every rank must take identically is in it as a named field 
 - The NVMe fingerprint hashes a canonical copy of the first `136` bytes, with decode-only and scheduling-only knobs
   masked, so settings that never change stored prefill state keep existing disk entries valid. The fingerprint inputs
   of the default build and of the build with every default switch off are pinned byte for byte by
-  `bench/test_startup_digest_host`. They differ in `use_prefill_v7` bit `4` (the wide-step arithmetic of
-  `KIMI_WIDE_DECODE_FAST`), so `v1.5.1` does not read entries written by `v1.5.0`.
+  `bench/test_startup_digest_host`. In default mode they are equal, so `v1.5.1` reads entries written by `v1.4.0` and
+  `v1.5.0`. With `--turbo` the effective bits of the tensor-core and FP16 kernels give other keys, and so does the
+  opt-in `KIMI_WIDE_DECODE_FAST` (`use_prefill_v7` bit `4`).
 - A build with the short-prompt prior sends its prior values in a `40`-byte `KIMISP01` record right after the digest,
   compared the same way.
 - Every bit added in `v1.5.1`, its switch and whether it enters the NVMe fingerprint: [v151-switches.md](v151-switches.md).

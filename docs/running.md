@@ -72,7 +72,7 @@ Our numbers were measured on these exact revisions:
 | Repository | Revision | Size | Checked by |
 |---|---|---|---|
 | [`kindlingai/Kimi-K3.1-Pro-exlr8-k1p5`](https://huggingface.co/kindlingai/Kimi-K3.1-Pro-exlr8-k1p5) | `84b2e312cd722750104c1730ec89d468ef56760b` (2026-12-05) | `757` files, `605,138,989,304` bytes | the in-repo `SHA256SUMS` (`753` entries) |
-| [`firecrab-io/Kimi-K3.1-Pro-DSpark-exlr8-k1p5`](https://huggingface.co/firecrab-io/Kimi-K3.1-Pro-DSpark-exlr8-k1p5) (recommended drafter) | `TBD-drafter-revision` | `6` files, `TBD-drafter-bytes` bytes | the SHA-256 of `model.safetensors` below |
+| [`firecrab-io/Kimi-K3.1-Pro-DSpark-exlr8-k1p5`](https://huggingface.co/firecrab-io/Kimi-K3.1-Pro-DSpark-exlr8-k1p5) (recommended drafter) | `bc80f50e01b19c61a1d625f1ebdaaadeab2e5920` (2026-12-10) | `6` files, `4,959,978,195` bytes (`model.safetensors`: `4,959,959,778`) | the SHA-256 of `model.safetensors` below |
 | [`Inferact/Kimi-K3.1-Pro-DSpark`](https://huggingface.co/Inferact/Kimi-K3.1-Pro-DSpark) (original drafter) | `50f5a10c9385fb9a225c534dda8f7a1f5ae87110` (2026-11-20) | `6` files, `4,959,973,895` bytes | the SHA-256 of `model.safetensors` below |
 
 The later target revision `d288406` (2026-12-07) changes only `README.md`; every weight file is the same.
@@ -94,7 +94,7 @@ hf download kindlingai/Kimi-K3.1-Pro-exlr8-k1p5 \
   --local-dir ~/models/Kimi-K3.1-Pro-exlr8-k1p5
 
 hf download firecrab-io/Kimi-K3.1-Pro-DSpark-exlr8-k1p5 \
-  --revision TBD-drafter-revision \
+  --revision bc80f50e01b19c61a1d625f1ebdaaadeab2e5920 \
   --local-dir ~/models/Kimi-K3.1-Pro-DSpark-exlr8-k1p5
 
 # Optional: the original drafter, for comparison
@@ -124,7 +124,7 @@ echo "OK: all 753 SHA256SUMS entries match" || { echo "target checkpoint check F
 
 ```bash
 cd ~/models/Kimi-K3.1-Pro-DSpark-exlr8-k1p5 &&
-echo "TBD-drafter-sha256  model.safetensors" | sha256sum -c
+echo "e625cbaa5e77233196205e3541ba7e2d83ec56fa7210b0d9831b13402c498cff  model.safetensors" | sha256sum -c
 
 # the original drafter, if you downloaded it
 cd ~/models/Kimi-K3.1-Pro-DSpark &&
@@ -199,8 +199,9 @@ Two public drafters work with this engine, and they are drop-in replacements for
 format):
 
 - **[`firecrab-io/Kimi-K3.1-Pro-DSpark-exlr8-k1p5`](https://huggingface.co/firecrab-io/Kimi-K3.1-Pro-DSpark-exlr8-k1p5)**
-  (recommended): Inferact's DSpark fine-tuned by firecrab-io on completions of the `exlr8-k1p5` target. Against the
-  original on the same build it decoded a RealMark lane at `33.0` instead of `32.1 tok/s` (score `926.1` vs `910.4`).
+  (recommended): Inferact's DSpark fine-tuned by firecrab-io (`@nakotobuse` on X) on completions of the `exlr8-k1p5`
+  target. Against the original on the same build it decoded a RealMark lane at `33.0` instead of `32.1 tok/s` (score
+  `926.1` vs `910.4`).
 - [`Inferact/Kimi-K3.1-Pro-DSpark`](https://huggingface.co/Inferact/Kimi-K3.1-Pro-DSpark): the original drafter.
 
 **A packed boot takes the drafter from the pack files.** `kimi_pack_v6 --dspark <dir>` writes the drafter into every
@@ -293,7 +294,8 @@ done
 
 - The `v1.5.1` numbers were measured on commit `TBD-commit`. Build the `v1.5.1` tag with a plain `make`.
 - The commits between `TBD-commit` and the tag change documentation and the archived results only.
-- The build switches that were measured are on by default in their own headers; nothing has to be passed to `make`.
+- The build switches of the release configuration are on by default in their own headers; nothing has to be passed
+  to `make`. The opt-in `KIMI_WIDE_DECODE_FAST` is off by default and was off in the release measurement.
   `make 'EXTRA_CXXFLAGS=$(KIMI_ALL_OFF_FLAGS)'` builds the `v1.5.0` configuration of the same switches for A/B
   runs ([internals.md](internals.md#default-build-switches)). All 6 ranks must use the same build.
 
@@ -368,7 +370,7 @@ scripts/cluster_6x.sh --config ~/kimi-cluster.conf start --turbo     # opt-in lo
 ```
 
 The API stays on rank 0's loopback. From another machine, use `ssh -L 8199:127.0.0.1:8199 node-0`.
-Our packed `v1.5.1` runs were healthy `TBD-boot-v151` (default) and `TBD-boot-turbo-v151` (`--turbo`) after `start`.
+Our packed `v1.5.1` runs were healthy about `21–25 s` (default) and `TBD-boot-turbo-v151` (`--turbo`) after `start`.
 
 **Before it starts anything**, `start` checks all 6 nodes. Nothing starts if a check fails:
 
@@ -435,12 +437,13 @@ RANK=0
 - **Bigger pool (opt-in):** use `--kv-cache-tokens 2621440` on all 6 ranks for a 2.5M-token pool. A request is still
   capped at 1M.
 
-### Upgrading from `v1.5.0` to `v1.5.1`
+### Upgrading from `v1.4.0` or `v1.5.0` to `v1.5.1`
 
-Upgrade all 6 ranks together. `v1.5.1` changes the startup agreement: the `StartupDigest` wire magic goes from
-`KIMIV818` to `KIMIV819` and the digest grows to `240` bytes, so a mixed `v1.5.0` / `v1.5.1` cluster fails closed at
-the startup handshake. Two `v1.5.1` builds made with different decision-changing build flags fail the same way, and
-the rejecting rank names the differing fields.
+Upgrade all 6 ranks together. `v1.5.1` changes the startup agreement: the `StartupDigest` wire magic is `KIMIV819`
+(`v1.4.0`: `KIMIV817`, `v1.5.0`: `KIMIV818`) and the digest is `240` bytes, so a cluster that mixes `v1.5.1` with an
+older release fails closed at the startup handshake. Two `v1.5.1` builds made with different decision-changing build
+flags fail the same way, and the rejecting rank logs `Startup config digest MISMATCH vs rank 0, differing fields:`
+followed by one line per field.
 
 1. Stop all 6 ranks.
 2. Put the same `v1.5.1` `libkimi_fast.so` and `kimi-serve` on every node.
@@ -448,15 +451,27 @@ the rejecting rank names the differing fields.
    ([section 2](#choose-the-drafter)). Existing `pack_v6` files keep working without repacking.
 4. Start them together.
 
-Three changes can affect an existing setup:
+These changes can affect an existing setup:
 
-- **NVMe prompt cache:** entries written by `v1.5.0` are not read by `v1.5.1`. The default build's wide steps now use
-  the arithmetic of the narrow path, which is part of the cache key, and `--turbo` adds its tensor-core and FP16
-  kernels to the key. Delete the old entries (`rm -rf /var/cache/kimi-nvme/*` on every node) to free the space.
+- **NVMe prompt cache:** in default mode the cache key is the same as in `v1.4.0` and `v1.5.0`, so an existing
+  `--nvme-cache-dir` stays valid. With `--turbo` the key includes the new tensor-core and FP16 kernels, so `--turbo`
+  entries written by an older release are not read; delete them to free the space.
 - **Memory:** the default build reserves `432 MiB` per rank for the local MLA mirror of `8K–16K` contexts
-  ([section 8](#8-memory-rules-on-gb10)).
-- **Outputs:** default mode stays lossless, but a row verified in a step of `17..64` rows now uses the arithmetic of
-  the narrow path. A few `T=0` outputs differ from `v1.5.0` (`3/30` of the `speedbench quick` set).
+  ([section 8](#8-memory-rules-on-gb10)). Rank 0 had `5,846 MiB` available after boot in our runs, close to the
+  engine's memory floor.
+- **Outputs:** default mode stays lossless. With the same drafter, `T=0` outputs are identical to `v1.5.0`.
+
+From `v1.4.0` only (these came with `v1.5.0`):
+
+- A `rank{r}.kimi` that is present but does not load or validate now stops that rank instead of falling back to the
+  safetensors ([section 2](#pack-the-weights-for-a-fast-boot)).
+- `--verbs` needs exactly two `<dev>[:<gid>]` entries ([section 4](#peers-and-rdma-devices)).
+- Clients must send the served model id or omit `model`; any other name gets `404`
+  ([section 10](#10-api-behavior-notes)).
+- The meaning of `usage.step_stats.steps` changed: it now counts root-only decode steps and no longer counts the
+  prefill token, so tokens per step computed from it are not comparable with `v1.4.0`.
+- The remote-KV row cache ([internals.md](internals.md#remote-kv-row-cache)) reserves about `174 MB` more per rank at
+  boot.
 
 ---
 
@@ -565,8 +580,8 @@ boot are in [benchmarks.md, section 7](benchmarks.md#7-reproduce-the-v151-runs).
 | DSpark drafter | draft-only `W6A8` layers + compact `w_fc` head + per-sequence Top-2 margin IRLS | same + EDV-aware verify horizon |
 | Prefix caches | every request publishes | requests that commit a filtered draft row stop publishing |
 | Attention in prefill and decode | exact kernels | MLA on BF16 tensor cores; DSA scoring on tensor cores up to `65,536` local keys per rank |
-| `speedbench quick` (6× Spark, `v1.5.1`) | `TBD-quick-v151` tok/s, TTFT `TBD-ttft-v151` | `TBD-turbo-quick-v151` tok/s, TTFT `TBD-turbo-ttft-v151` |
-| Free RAM per node after boot | `TBD-memavail-v151` | `TBD-memavail-turbo-v151` |
+| `speedbench quick` (6× Spark, `v1.5.1`) | `35.21` tok/s, TTFT `479.5 ms` | `44.03` tok/s, TTFT `487.7 ms` |
+| Free RAM per node after boot | `5,846–7,177 MiB` (rank 0 lowest) | `TBD-memavail-turbo-v151` |
 
 Where these numbers come from:
 
@@ -654,7 +669,7 @@ On NVIDIA GB10, the Linux page cache and GPU memory share the same 128 GB LPDDR5
 
 | Mode | Free unified RAM per node |
 |---|---|
-| Default | **`TBD-memavail-v151`** |
+| Default | **`5,846–7,177 MiB`** (rank 0: `5,846`; ranks 1 to 5: `6,901–7,177`) |
 | `--turbo` | **`TBD-memavail-turbo-v151`** |
 
 These figures include the prefill replicas (`+3.30 GiB`/rank) and `92/92` decode MoE sign factoring
@@ -1025,7 +1040,7 @@ What each one does, and what changes without it:
 - **Persistence mode.** Without it the driver can tear down GPU state when no process holds it. The first CUDA start
   gets slower and the clock cap is lost.
 - **Headless boot.** A desktop session takes memory from the same 128 GB pool and uses GPU time. Even with the
-  GB10 display carve-out freeing about `11 GiB` cluster-wide (`TBD-memavail-v151` free per node in `v1.5.1`), a desktop can
+  GB10 display carve-out freeing about `11 GiB` cluster-wide (`5.7–7.0 GiB` free per node in `v1.5.1`), a desktop can
   still contend for GPU time or push a node toward the watchdog floor. Switch with
   `sudo systemctl set-default multi-user.target` and reboot.
 - **`memlock`.** RDMA memory registration counts against it for normal users. With a small limit, registering the

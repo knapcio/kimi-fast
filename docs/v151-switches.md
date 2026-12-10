@@ -1,17 +1,17 @@
 # v1.5.1 switches: startup agreement and decision policy
 
-Every build switch of the `v1.5.1` packages is in the tree. The measured ones default to 1 (`KIMI_DEFAULT_ON_SWITCHES`
-in `kimi_switches.mk`, described in [internals.md](internals.md#default-build-switches)); every other one defaults to
-0. `make 'EXTRA_CXXFLAGS=$(KIMI_ALL_OFF_FLAGS)'` builds with all of them off, which is the `v1.5.0` configuration.
+Every build switch of the `v1.5.1` packages is in the tree. The ones in the release configuration default to 1
+(`KIMI_DEFAULT_ON_SWITCHES` in `kimi_switches.mk`, described in [internals.md](internals.md#default-build-switches));
+every other one defaults to 0, including the measured but opt-in `KIMI_WIDE_DECODE_FAST`. `make 'EXTRA_CXXFLAGS=$(KIMI_ALL_OFF_FLAGS)'` builds with all of them off, which is the `v1.5.0` configuration.
 This file lists where each switch is agreed between the six ranks.
 
 ## StartupDigest (`src/startup_digest.h`)
 
 Layout `KIMIV819`, 240 bytes, compared byte for byte at startup (rank 0 broadcasts, every follower acks). The NVMe
 prefix-cache key hashes a canonical copy of the first 136 bytes (`KIMIV807` layout, unchanged). Pinned by
-`bench/test_startup_digest_host`: the default build's fingerprint `0x44986f72` (it has `use_prefill_v7` bit 4,
-`KIMI_WIDE_DECODE_FAST`) and wire bytes crc `0x825892d4`; a build with every switch off keeps the `v1.5.0` fingerprint
-`0x06a76a15`. Columns: **compiled** bits are set whenever the switch is built in;
+`bench/test_startup_digest_host`: the default build's wire bytes crc `0xac174627`; its fingerprint is the `v1.5.0`
+one, `0x06a76a15`, the same as a build with every switch off (the opt-in `KIMI_WIDE_DECODE_FAST`, `use_prefill_v7`
+bit 4, and `--turbo` give other fingerprints). Columns: **compiled** bits are set whenever the switch is built in;
 **effective** bits only when it acts (for example with `--turbo`); **NVMe** says whether the bit changes the
 fingerprint (yes = stored KV / KDA state differs).
 
