@@ -101,6 +101,11 @@ struct PrefixTreeCache {
 // Refcounted Shared Global KV Page Pool (4M BF16 / 7M FP8-MLA + BF16-DSA!)
 // Epoch-safe retirement mirrors KdaSlabPool so GPU kernels NEVER read freed pages!
 // ============================================================================
+// A sequence's first kHeadPages logical pages (its first 2,048 tokens) are its head pages: taken from the replicated
+// pool while it has pages, so that a sequence no longer than that has every page on every rank and batches made only
+// of such sequences run attention locally.
+constexpr uint32_t kHeadPages = 8u;
+
 struct RetiredKvPage {
     uint32_t page;
     uint64_t retire_epoch;
@@ -125,6 +130,8 @@ struct KvPagePool {
     // Head pages (logical page < 8) allocated sharded although the world has replicated pages: by
     // alloc_page_for_logical because the replicated pool was empty, or by an NVMe restore (sharded pages only).
     uint64_t head_sharded_fallbacks = 0;
+    // Head pages allocated sharded by design for a sequence whose prompt exceeds kHeadPages pages (sharded_heads).
+    uint64_t head_long_prompt = 0;
 
     uint32_t index(uint32_t page) const {
         if (page < sharded_pages) return page;
@@ -143,6 +150,7 @@ struct KvPagePool {
             repl_free.push_back(SCHED_PAGE_REPL_BIT | (repl_base + i - 1u));
         total_pages = n + replicas;
         head_sharded_fallbacks = 0;
+        head_long_prompt = 0;
         used_pages = 0;
         prefix_only_pages = 0;
         world_size = (ws > 0u) ? ws : 1u;
@@ -415,6 +423,12 @@ struct SequenceState {
         kv_pages.push_back(page);
         all_pages_replicated &= (page & SCHED_PAGE_REPL_BIT) != 0u;
     }
+    // Set at creation when the prompt is longer than kHeadPages pages: such a sequence is never all-replicated, so it
+    // runs the sharded attention path, which gathers every page from its canonical owner (replicas included) and
+    // gains nothing from a replicated head page. Its head pages still to be allocated then come from the sharded
+    // owner buckets, leaving the replicated pool to short sequences. Pages shared from a prefix-cache hit keep their
+    // kind; a sequence that grows past kHeadPages pages later keeps the replicated pages it has.
+    bool sharded_heads = false;
     uint32_t* d_page_table = nullptr;  // Stable device buffer [max_seq_pages]
     uint32_t  d_page_table_synced = 0; // How many entries uploaded to d_page_table
 
@@ -437,6 +451,19 @@ struct SequenceState {
     // Epoch at which a released sequence slot may safely transition SCHED_SEQ_RETIRED -> SCHED_SEQ_FREE
     uint64_t retire_epoch = 0ull;
 };
+
+// Head pages among the sequence's logical pages [first, first + count) that it takes from the replicated pool.
+inline uint32_t repl_head_pages(const SequenceState& seq, uint32_t first, uint32_t count) {
+    return seq.sharded_heads ? 0u : KvPagePool::head_pages(first, count);
+}
+
+// Allocates the page for logical page `lp` of `seq`: a sharded_heads sequence's head pages from the owner buckets.
+inline uint32_t alloc_seq_page(KvPagePool& pool, const SequenceState& seq, uint32_t lp) {
+    if (!seq.sharded_heads || lp >= kHeadPages) return pool.alloc_page_for_logical(lp);
+    const uint32_t p = pool.alloc_page_for_owner(lp);
+    if (p != SCHED_INVALID_SLOT && pool.total_pages > pool.sharded_pages) ++pool.head_long_prompt;
+    return p;
+}
 
 struct PendingEpochEvent {
     uint64_t    epoch = 0ull;

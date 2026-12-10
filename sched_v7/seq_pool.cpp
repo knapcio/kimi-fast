@@ -282,6 +282,7 @@ static SchedStatus release_retire(SchedEngine* eng, kimi::sched::SequenceState& 
     seq.prompt_len = 0u;
     seq.generated_tokens = 0u;
     seq.all_pages_replicated = true;
+    seq.sharded_heads = false;
     seq.prefix_cached_tokens = 0u;
     seq.no_prefix_publish = false;
     seq.retire_epoch = retire_ep;
@@ -607,9 +608,11 @@ void sched_v7_get_mem_usage(const SchedEngine* eng, SchedMemUsage* out) {
     }
 }
 
-void sched_v7_get_repl_head_stats(const SchedEngine* eng, uint64_t* out_evictions, uint64_t* out_sharded_heads) {
+void sched_v7_get_repl_head_stats(const SchedEngine* eng, uint64_t* out_evictions, uint64_t* out_sharded_heads,
+                                  uint64_t* out_long_prompt) {
     if (out_evictions) *out_evictions = eng ? eng->repl_head_evictions : 0u;
     if (out_sharded_heads) *out_sharded_heads = eng ? eng->kv_pool.head_sharded_fallbacks : 0u;
+    if (out_long_prompt) *out_long_prompt = eng ? eng->kv_pool.head_long_prompt : 0u;
 }
 
 SchedStatus sched_v7_seq_create(
@@ -652,6 +655,7 @@ SchedStatus sched_v7_seq_create(
     seq.max_new_tokens = max_new_tokens;
     seq.generated_tokens = 0u;
     seq.all_pages_replicated = true;
+    seq.sharded_heads = prompt_len > kimi::sched::kHeadPages * SCHED_PAGE_TOKENS;
     seq.kv_pages.clear();
     seq.d_page_table_synced = 0u;
     seq.rng_seed = rng_seed;
@@ -684,7 +688,7 @@ SchedStatus sched_v7_seq_create(
     // ensure_admission would evict whole LRU leaves, as the decode planner does.
     if (need_fresh_kda && eng->kda_pool.free_list.empty()) sched_v7_prefix_cache_reclaim_kda_slots(eng, 1u);
     if (!eng->ensure_admission(need_init_pages, need_fresh_kda ? 1u : 0u,
-                               eng->kv_pool.head_pages(pm.matched_blocks, need_init_pages))) {
+                               kimi::sched::repl_head_pages(seq, pm.matched_blocks, need_init_pages))) {
         // Roll back any pinned prefix pages cleanly (never exposed to GPU!)
         kimi::sched::prefix_cache_unpin_seq(eng, seq, eng->completed_epoch);
         for (uint32_t p : seq.kv_pages) eng->kv_pool.release_immediate(p, false);
@@ -729,7 +733,7 @@ SchedStatus sched_v7_seq_create(
 
     // Allocate initial page for uncached tokens if needed (owner-pinned to logical block index)
     if (need_init_pages > 0u) {
-        uint32_t p = eng->kv_pool.alloc_page_for_logical(static_cast<uint32_t>(seq.kv_pages.size()));
+        uint32_t p = kimi::sched::alloc_seq_page(eng->kv_pool, seq, static_cast<uint32_t>(seq.kv_pages.size()));
         if (p == SCHED_INVALID_SLOT) {
             eng->kda_pool.release_safe(seq.kda_root_slot, eng->current_epoch, false);
             kimi::sched::prefix_cache_unpin_seq(eng, seq, eng->completed_epoch);

@@ -50,8 +50,9 @@ extern "C" {
 //    engine.
 // 8: a head page (logical page < 8) that finds the replicated pool short evicts the oldest unpinned prefix-cache
 //    leaves whose replicated page only the cache references (SchedEngine::ensure_admission), so cached short requests
-//    no longer keep later sequences on sharded head pages. 9: the same with the wide-copy gate off (not 7, which the
-//    gate-on build without this eviction uses).
+//    no longer keep later sequences on sharded head pages; a sequence whose prompt exceeds 2,048 tokens takes its head
+//    pages from the sharded pool (it runs the sharded attention path anyway), so cached long conversations do not hold
+//    replicated pages. 9: the same with the wide-copy gate off (not 7, which the gate-on build without these uses).
 #ifndef KIMI_WIDE_COPY_GATE
 #define KIMI_WIDE_COPY_GATE 1
 #endif
@@ -270,10 +271,13 @@ SchedStatus sched_v7_compute_physical_plan(const SchedConfig* cfg, SchedPhysical
 SchedStatus sched_v7_init(const SchedConfig* cfg, SchedEngine** out_eng);
 void        sched_v7_free(SchedEngine* eng);
 void        sched_v7_get_mem_usage(const SchedEngine* eng, SchedMemUsage* out_usage);
-// Replicated head-page counters, O(1): prefix-cache leaves evicted to give a head page (logical page < 8) a replicated
-// page, and head pages allocated sharded while the world has a replicated pool (by the allocator because the pool was
-// empty, or by an NVMe restore, which restores sharded pages only). Lockstep state: equal on every rank.
-void        sched_v7_get_repl_head_stats(const SchedEngine* eng, uint64_t* out_evictions, uint64_t* out_sharded_heads);
+// Replicated head-page counters, O(1), lockstep state (equal on every rank), all 0 without a replicated pool:
+//   out_evictions:     prefix-cache leaves evicted to give a head page (logical page < 8) a replicated page;
+//   out_sharded_heads: head pages allocated sharded by a shortage: the replicated pool was empty, or an NVMe restore
+//                      (which restores sharded pages only);
+//   out_long_prompt:   head pages allocated sharded by design for a sequence whose prompt exceeds 2,048 tokens.
+void        sched_v7_get_repl_head_stats(const SchedEngine* eng, uint64_t* out_evictions, uint64_t* out_sharded_heads,
+                                         uint64_t* out_long_prompt);
 void        sched_v7_get_physical_plan(const SchedEngine* eng, SchedPhysicalPlan* out_plan);
 
 // Computes per-page byte footprint for 24 MLA layers (sharded across world_size).

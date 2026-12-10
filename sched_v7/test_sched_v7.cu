@@ -2357,10 +2357,15 @@ static bool test_replicated_pages() {
         if (sched_v7_init(&cfg, &raw) != SCHED_OK) return false;
         std::unique_ptr<SchedEngine, decltype(&sched_v7_free)> engine(raw, sched_v7_free);
         sched_v7_set_lockstep_reclaim(raw, 1);
+        // A prompt longer than 8 pages would take sharded head pages: prefill the 8 head pages, then generate the
+        // ninth, so the sequence holds 8 replicated pages and one sharded page.
+        constexpr uint32_t head = 8 * SCHED_PAGE_TOKENS;
         uint32_t sid, slot, needed;
-        if (sched_v7_seq_create(raw, prompt.data(), prompt.size(), 1, 0, 1, &sid, nullptr) != SCHED_OK ||
-            sched_v7_c1_prepare_step(raw, sid, prompt.size(), 1, 1, &slot, &needed, 0) != SCHED_OK ||
-            sched_v7_c1_finalize_step(raw, sid, nullptr, prompt.size(), 1, 1, slot, 0) != SCHED_OK)
+        if (sched_v7_seq_create(raw, prompt.data(), head, SCHED_PAGE_TOKENS, 0, 1, &sid, nullptr) != SCHED_OK ||
+            sched_v7_c1_prepare_step(raw, sid, head, 1, 1, &slot, &needed, 0) != SCHED_OK ||
+            sched_v7_c1_finalize_step(raw, sid, nullptr, head, 1, 1, slot, 0) != SCHED_OK ||
+            sched_v7_c1_prepare_step(raw, sid, prompt.size(), 0, 1, &slot, &needed, 0) != SCHED_OK ||
+            sched_v7_c1_finalize_step(raw, sid, prompt.data() + head, prompt.size() - head, 0, 1, slot, 0) != SCHED_OK)
             return false;
         const auto pages = raw->seqs[sid].kv_pages;
         auto& pool = raw->kv_pool;

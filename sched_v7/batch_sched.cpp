@@ -391,7 +391,7 @@ static SchedStatus reserve_single_decode_page(SchedEngine* eng, kimi::sched::Seq
     if (need_pages > eng->cfg.max_seq_pages) return SCHED_ERR_ADMISSION;
     if (need_pages > cur_pages) {
         uint32_t need_kv = need_pages - cur_pages;
-        if (!eng->ensure_admission(need_kv, 0u, eng->kv_pool.head_pages(cur_pages, need_kv))) return SCHED_ERR_ADMISSION;
+        if (!eng->ensure_admission(need_kv, 0u, kimi::sched::repl_head_pages(seq, cur_pages, need_kv))) return SCHED_ERR_ADMISSION;
         uint32_t reserved[4] = {};
         std::vector<uint32_t> reserved_heap;
         uint32_t* rp = (need_kv <= 4u) ? reserved : nullptr;
@@ -402,7 +402,7 @@ static SchedStatus reserve_single_decode_page(SchedEngine* eng, kimi::sched::Seq
         bool alloc_ok = true;
         uint32_t got_kv = 0u;
         for (uint32_t k = 0u; k < need_kv; k++) {
-            uint32_t p = eng->kv_pool.alloc_page_for_logical(cur_pages + k);
+            uint32_t p = kimi::sched::alloc_seq_page(eng->kv_pool, seq, cur_pages + k);
             if (p == SCHED_INVALID_SLOT) {
                 alloc_ok = false;
                 break;
@@ -675,10 +675,10 @@ SchedStatus build_batch_impl(
         uint32_t lp = seq.prefill_done >> SCHED_PAGE_SHIFT;
         uint32_t need_kv = (lp >= seq.kv_pages.size()) ? 1u : 0u;
         uint32_t need_kda = can_inplace_pf_kda ? 0u : 1u;
-        if (!eng->ensure_admission(need_kv, need_kda, eng->kv_pool.head_pages(lp, need_kv))) continue;
+        if (!eng->ensure_admission(need_kv, need_kda, kimi::sched::repl_head_pages(seq, lp, need_kv))) continue;
 
         if (need_kv) {
-            uint32_t p = eng->kv_pool.alloc_page_for_logical(static_cast<uint32_t>(seq.kv_pages.size()));
+            uint32_t p = kimi::sched::alloc_seq_page(eng->kv_pool, seq, static_cast<uint32_t>(seq.kv_pages.size()));
             if (p == SCHED_INVALID_SLOT) continue;
             if (eng->cfg.allocate_gpu_slabs && seq.kv_pages.size() < eng->cfg.max_seq_pages) {
                 if (cudaMemcpyAsync(seq.d_page_table + seq.kv_pages.size(), &p,
@@ -999,7 +999,7 @@ SchedStatus sched_v7_commit_staged_batch(
             if (need_pages > cur_pages) {
                 pl.new_kv_pages = need_pages - cur_pages;
                 total_new_kv_pages += pl.new_kv_pages;
-                head_pages += eng->kv_pool.head_pages(cur_pages, pl.new_kv_pages);
+                head_pages += kimi::sched::repl_head_pages(seq, cur_pages, pl.new_kv_pages);
             }
         }
         pl.promotes_kda = true;
@@ -1025,7 +1025,7 @@ SchedStatus sched_v7_commit_staged_batch(
             if (pl.new_kv_pages == 0u) continue;
             uint32_t base_blk = static_cast<uint32_t>(eng->seqs[pl.seq_id].kv_pages.size());
             for (uint32_t k = 0u; k < pl.new_kv_pages; k++) {
-                uint32_t p = eng->kv_pool.alloc_page_for_logical(base_blk + k);
+                uint32_t p = kimi::sched::alloc_seq_page(eng->kv_pool, eng->seqs[pl.seq_id], base_blk + k);
                 if (p == SCHED_INVALID_SLOT) {
                     for (uint32_t r = 0u; r < reserved_count; r++) eng->kv_pool.release_immediate(reserved_pages[r], false);
                     return SCHED_ERR_ADMISSION;
@@ -1178,13 +1178,13 @@ SchedStatus sched_v7_fast_c1_commit(
     std::vector<uint32_t> reserved_heap;
     uint32_t* rp_ptr = reserved_pages;
     if (new_kv_pages > 0u) {
-        if (!eng->ensure_admission(new_kv_pages, 0u, eng->kv_pool.head_pages(cur_pages, new_kv_pages))) return SCHED_ERR_ADMISSION;
+        if (!eng->ensure_admission(new_kv_pages, 0u, kimi::sched::repl_head_pages(seq, cur_pages, new_kv_pages))) return SCHED_ERR_ADMISSION;
         if (new_kv_pages > 16u) {
             reserved_heap.resize(new_kv_pages);
             rp_ptr = reserved_heap.data();
         }
         for (uint32_t i = 0u; i < new_kv_pages; i++) {
-            uint32_t p = eng->kv_pool.alloc_page_for_logical(cur_pages + i);
+            uint32_t p = kimi::sched::alloc_seq_page(eng->kv_pool, seq, cur_pages + i);
             if (p == SCHED_INVALID_SLOT) {
                 for (uint32_t j = 0u; j < i; j++) eng->kv_pool.release_immediate(rp_ptr[j], false);
                 return SCHED_ERR_ADMISSION;
@@ -1288,13 +1288,13 @@ SchedStatus sched_v7_c1_prepare_step(
     std::vector<uint32_t> reserved_heap;
     uint32_t* rp_ptr = reserved_pages;
     if (new_kv_pages > 0u) {
-        if (!eng->ensure_admission(new_kv_pages, 0u, eng->kv_pool.head_pages(cur_pages, new_kv_pages))) return SCHED_ERR_ADMISSION;
+        if (!eng->ensure_admission(new_kv_pages, 0u, kimi::sched::repl_head_pages(seq, cur_pages, new_kv_pages))) return SCHED_ERR_ADMISSION;
         if (new_kv_pages > 16u) {
             reserved_heap.resize(new_kv_pages);
             rp_ptr = reserved_heap.data();
         }
         for (uint32_t i = 0u; i < new_kv_pages; i++) {
-            uint32_t p = eng->kv_pool.alloc_page_for_logical(cur_pages + i);
+            uint32_t p = kimi::sched::alloc_seq_page(eng->kv_pool, seq, cur_pages + i);
             if (p == SCHED_INVALID_SLOT) {
                 for (uint32_t j = 0u; j < i; j++) eng->kv_pool.release_immediate(rp_ptr[j], false);
                 return SCHED_ERR_ADMISSION;
@@ -1416,7 +1416,7 @@ static bool c1_merged_pass_fits(SchedEngine* eng, const kimi::sched::SequenceSta
     const bool root_private = eng->kda_pool.in_prefix_cache[seq.kda_root_slot] == 0u &&
                               eng->kda_pool.refcount[seq.kda_root_slot] == 1u;
     return eng->admission_fits(new_pages, n_ckpt + (root_private ? 0u : 1u),
-                               eng->kv_pool.head_pages(cur_pages, new_pages));
+                               kimi::sched::repl_head_pages(seq, cur_pages, new_pages));
 }
 
 SchedStatus sched_v7_c1_prepare_prefill_pass(SchedEngine* eng, uint32_t seq_id, uint32_t chunk_end, uint32_t pass_end,

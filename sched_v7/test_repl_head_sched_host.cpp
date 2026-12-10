@@ -9,6 +9,9 @@
 //     until total memory pressure has evicted its sharded tail;
 //   - when total room evicts a cached prefix's sharded tail, its replicated parent is evicted for the head page in the
 //     same admission;
+//   - a prompt longer than 2,048 tokens takes sharded head pages and leaves the replicated pool untouched; the
+//     benchmark pattern (two long prompts, then 40 short requests at 16 live, three rounds) never runs short; a hit on
+//     a cached short conversation that then grows keeps its replicated pages;
 //   - two schedulers of different ranks fed the same calls end with identical pools, caches and page tables;
 //   - the single-pass eviction picks the same victims in the same order as a fresh scan before every victim.
 #include "sched_v7.h"
@@ -91,6 +94,34 @@ uint32_t run_prefill(SchedEngine* e, const std::vector<uint32_t>& prompt) {
     return sid;
 }
 
+// Prefills `prompt` as the engine publishes it: the page-aligned part registered, the unaligned rest not.
+uint32_t run_prefill_published(SchedEngine* e, const std::vector<uint32_t>& prompt) {
+    const uint32_t n = uint32_t(prompt.size());
+    uint32_t sid = SCHED_INVALID_SEQ;
+    SchedPrefixMatch pm{};
+    if (sched_v7_seq_create(e, prompt.data(), n, 64u, 0, 1u, &sid, &pm) != SCHED_OK) return SCHED_INVALID_SEQ;
+    uint32_t pos = e->seqs[sid].prefill_done;
+    const uint32_t aligned = n / kPage * kPage;
+    for (uint32_t end : {aligned, n}) {
+        if (end <= pos) continue;
+        uint32_t slot = SCHED_INVALID_SLOT, need = 0;
+        if (sched_v7_c1_prepare_step(e, sid, end, 1u, 1u, &slot, &need, 0) != SCHED_OK) return SCHED_INVALID_SEQ;
+        const uint32_t reg = (end % kPage == 0u) ? 1u : 0u;
+        if (sched_v7_c1_finalize_step(e, sid, nullptr, end - pos, 1u, reg, slot, 0) != SCHED_OK) return SCHED_INVALID_SEQ;
+        pos = end;
+    }
+    return sid;
+}
+
+// Generates `n` tokens on a decoding sequence in one C=1 step, registering the blocks it completes.
+bool grow(SchedEngine* e, uint32_t sid, uint32_t n, uint32_t seed) {
+    const uint32_t end = e->seqs[sid].committed_pos + n;
+    const std::vector<uint32_t> toks = make_prompt(n, seed);
+    uint32_t slot = SCHED_INVALID_SLOT, need = 0;
+    if (sched_v7_c1_prepare_step(e, sid, end, 0u, 1u, &slot, &need, 0) != SCHED_OK) return false;
+    return sched_v7_c1_finalize_step(e, sid, toks.data(), n, 0u, (end % kPage == 0u) ? 1u : 0u, slot, 0) == SCHED_OK;
+}
+
 void release(SchedEngine* e, uint32_t sid) {
     CHECK(sched_v7_seq_release(e, sid, 0) == SCHED_OK);
     sched_v7_reclaim_retired_slots(e, sched_v7_current_epoch(e));
@@ -98,13 +129,19 @@ void release(SchedEngine* e, uint32_t sid) {
 
 uint64_t evictions(const SchedEngine* e) {
     uint64_t n = 0;
-    sched_v7_get_repl_head_stats(e, &n, nullptr);
+    sched_v7_get_repl_head_stats(e, &n, nullptr, nullptr);
     return n;
 }
 
 uint64_t fallbacks(const SchedEngine* e) {
     uint64_t n = 0;
-    sched_v7_get_repl_head_stats(e, nullptr, &n);
+    sched_v7_get_repl_head_stats(e, nullptr, &n, nullptr);
+    return n;
+}
+
+uint64_t long_prompt_heads(const SchedEngine* e) {
+    uint64_t n = 0;
+    sched_v7_get_repl_head_stats(e, nullptr, nullptr, &n);
     return n;
 }
 
@@ -224,16 +261,16 @@ void test_shared_entry_kept() {
                 "fallbacks\n", a_pages.size(), (unsigned long long)fallbacks(e.get()));
 }
 
-// (c) A cached 10-page conversation (8 replicated head pages, 2 sharded) is not evicted to obtain replicated pages:
-// the new head pages fall back to sharded. Once total pressure has evicted its sharded tail, its last head page is a
+// (c) A cached 10-page conversation (8 replicated head pages from a 2,048-token prompt, then 2 sharded pages generated)
+// is not evicted to obtain replicated pages: the new head pages fall back to sharded. Once total pressure has evicted its sharded tail, its last head page is a
 // replicated leaf like any other and can be evicted.
 void test_long_entry_not_evicted() {
     auto e = make_engine(8u);
     CHECK(e != nullptr);
     if (!e) return;
-    const uint32_t l = run_prefill(e.get(), make_prompt(10u * kPage, 600u));
-    CHECK(l != SCHED_INVALID_SEQ);
-    CHECK(repl_heads(e.get(), l) == 8u && !e->seqs[l].all_pages_replicated);
+    const uint32_t l = run_prefill(e.get(), make_prompt(8u * kPage, 600u));
+    CHECK(l != SCHED_INVALID_SEQ && grow(e.get(), l, 2u * kPage, 610u));
+    CHECK(repl_heads(e.get(), l) == 8u && !e->seqs[l].all_pages_replicated && e->seqs[l].kv_pages.size() == 10u);
     const std::vector<uint32_t> l_pages = e->seqs[l].kv_pages;
     release(e.get(), l);
     CHECK(e->kv_pool.repl_free.empty() && sched_v7_prefix_cache_num_blocks(e.get()) == 10u);
@@ -255,7 +292,7 @@ void test_long_entry_not_evicted() {
                 (unsigned long long)fallbacks(e.get()));
 }
 
-// (c2) Total room first evicts the oldest leaf, the sharded tail of a cached 9-page prefix; that leaves the prefix's
+// (c2) Total room first evicts the oldest leaf, the sharded tail of a cached 9-page conversation; that leaves the prefix's
 // last replicated page an eligible leaf, and the same admission evicts it for the head page instead of handing out a
 // sharded page.
 void test_lru_exposes_replica() {
@@ -272,20 +309,110 @@ void test_lru_exposes_replica() {
     if (!raw) return;
     EnginePtr e(raw, sched_v7_free);
     sched_v7_set_lockstep_reclaim(raw, 1u);
-    const uint32_t l = run_prefill(raw, make_prompt(9u * kPage, 650u));
-    CHECK(l != SCHED_INVALID_SEQ && repl_heads(raw, l) == 8u);
+    const uint32_t l = run_prefill(raw, make_prompt(8u * kPage, 650u));
+    CHECK(l != SCHED_INVALID_SEQ && grow(raw, l, kPage, 660u));
+    CHECK(repl_heads(raw, l) == 8u && raw->seqs[l].kv_pages.size() == 9u);
     release(raw, l);
-    // A live 11-page sequence takes the other 11 sharded pages (its heads fall back: nothing replicated is eligible).
+    // A live 11-page sequence takes the other 11 sharded pages (a long prompt: sharded head pages by design).
     const uint32_t hog = run_prefill(raw, make_prompt(11u * kPage, 651u));
-    CHECK(hog != SCHED_INVALID_SEQ && repl_heads(raw, hog) == 0u && fallbacks(raw) == 8u);
+    CHECK(hog != SCHED_INVALID_SEQ && repl_heads(raw, hog) == 0u && fallbacks(raw) == 0u);
+    CHECK(long_prompt_heads(raw) == 8u);
     CHECK(raw->kv_pool.free_count() == 0u);
     const uint32_t s = run_prefill(raw, make_prompt(2u * kPage, 652u));
     CHECK(s != SCHED_INVALID_SEQ && repl_heads(raw, s) == 2u);
-    CHECK(evictions(raw) == 2u && fallbacks(raw) == 8u);
+    CHECK(evictions(raw) == 2u && fallbacks(raw) == 0u);
     CHECK(sched_v7_prefix_cache_num_blocks(raw) == 6u + 11u + 2u);  // l's first 6, hog's 11, s's 2
     CHECK(pool_consistent(raw));
     std::printf("  total-room eviction exposes a replicated leaf: head pages replicated=%u, evictions %llu\n",
                 repl_heads(raw, s), (unsigned long long)evictions(raw));
+}
+
+// (f) A prompt longer than 2,048 tokens takes its head pages from the sharded owner buckets: the replicated pool is
+// untouched, and they count as long-prompt head pages, not as a shortage.
+void test_long_prompt_sharded_heads() {
+    auto e = make_engine(64u);
+    CHECK(e != nullptr);
+    if (!e) return;
+    const std::vector<uint32_t> repl0 = e->kv_pool.repl_free;
+    const uint32_t l = run_prefill_published(e.get(), make_prompt(3000u, 1100u));
+    CHECK(l != SCHED_INVALID_SEQ);
+    const auto& pages = e->seqs[l].kv_pages;
+    CHECK(pages.size() == 12u && repl_heads(e.get(), l) == 0u);
+    for (uint32_t lp = 0; lp < pages.size(); lp++) CHECK(!is_repl(pages[lp]) && pages[lp] % kWorld == lp % kWorld);
+    CHECK(e->kv_pool.repl_free == repl0);
+    CHECK(long_prompt_heads(e.get()) == 8u && fallbacks(e.get()) == 0u && evictions(e.get()) == 0u);
+    // A 2,048-token prompt is still replicated whole.
+    const uint32_t s = run_prefill_published(e.get(), make_prompt(8u * kPage, 1101u));
+    CHECK(s != SCHED_INVALID_SEQ && repl_heads(e.get(), s) == 8u && e->seqs[s].all_pages_replicated);
+    CHECK(long_prompt_heads(e.get()) == 8u && e->kv_pool.repl_free.size() == 56u);
+    CHECK(pool_consistent(e.get()));
+    std::printf("  3,000-token prompt: 12 sharded pages, replicated pool untouched (%zu free), long-prompt head pages "
+                "%llu\n", repl0.size(), (unsigned long long)long_prompt_heads(e.get()));
+}
+
+// (g) The benchmark pattern, three rounds of: two long prompts (3,462 and 9,716 tokens) published to the cache and
+// released, then 40 short requests with 16 live. The long conversations hold no replicated page, so the short
+// sequences always get replicated head pages and nothing falls back for a shortage.
+void test_benchmark_rounds() {
+    auto e = make_engine(64u);
+    CHECK(e != nullptr);
+    if (!e) return;
+    uint32_t short_total = 0, short_repl = 0;
+    for (uint32_t round = 0; round < 3; round++) {
+        for (uint32_t n : {3462u, 9716u}) {
+            const uint32_t l = run_prefill_published(e.get(), make_prompt(n, 1200u + n + 7u * round));  // new priming prompts each round
+            CHECK(l != SCHED_INVALID_SEQ);
+            if (l == SCHED_INVALID_SEQ) return;
+            CHECK(repl_heads(e.get(), l) == 0u);
+            release(e.get(), l);
+        }
+        const WindowResult r = run_window(e.get(), 40u, 2u * kPage, 16u, 1300u);
+        CHECK(r.requests == 40u && r.fully_replicated == 40u);
+        short_total += r.requests;
+        short_repl += r.fully_replicated;
+        // Cached replicated pages belong to short entries only.
+        for (const auto& kv : e->prefix_cache.nodes) {
+            const auto& nd = *kv.second;
+            if (is_repl(nd.kv_phys_page)) CHECK(nd.parent_id == 0u || nd.children.empty());
+        }
+    }
+    CHECK(fallbacks(e.get()) == 0u);
+    CHECK(long_prompt_heads(e.get()) == 3u * 2u * 8u);
+    CHECK(pool_consistent(e.get()));
+    std::printf("  benchmark pattern, 3 rounds: %u of %u short requests replicated, shortage fallbacks %llu, "
+                "evictions %llu, long-prompt head pages %llu\n", short_repl, short_total,
+                (unsigned long long)fallbacks(e.get()), (unsigned long long)evictions(e.get()),
+                (unsigned long long)long_prompt_heads(e.get()));
+}
+
+// (h) A follow-up on a cached short conversation shares its replicated pages and takes replicated pages for its new
+// head pages; generated past 2,048 tokens it continues on sharded pages and keeps the replicated ones it has.
+void test_short_hit_then_grows() {
+    auto e = make_engine(64u);
+    CHECK(e != nullptr);
+    if (!e) return;
+    const std::vector<uint32_t> hist = make_prompt(3u * kPage, 1400u);
+    const uint32_t a = run_prefill(e.get(), hist);
+    CHECK(a != SCHED_INVALID_SEQ);
+    const std::vector<uint32_t> a_pages = e->seqs[a].kv_pages;
+    release(e.get(), a);
+    std::vector<uint32_t> turn = hist;
+    const std::vector<uint32_t> tail = make_prompt(300u, 1401u);
+    turn.insert(turn.end(), tail.begin(), tail.end());
+    const uint32_t b = run_prefill(e.get(), turn);
+    CHECK(b != SCHED_INVALID_SEQ && e->seqs[b].prefix_cached_tokens == 3u * kPage);
+    CHECK(std::equal(a_pages.begin(), a_pages.end(), e->seqs[b].kv_pages.begin()));
+    CHECK(e->seqs[b].kv_pages.size() == 5u && repl_heads(e.get(), b) == 5u && e->seqs[b].all_pages_replicated);
+    CHECK(grow(e.get(), b, 3u * kPage, 1402u));  // to 3 * 256 + 300 + 768 = 1,836 tokens: 8 pages
+    CHECK(e->seqs[b].kv_pages.size() == 8u && repl_heads(e.get(), b) == 8u && e->seqs[b].all_pages_replicated);
+    CHECK(grow(e.get(), b, kPage, 1403u));  // past 2,048: page 8 is sharded, the head pages stay
+    CHECK(e->seqs[b].kv_pages.size() == 9u && repl_heads(e.get(), b) == 8u && !e->seqs[b].all_pages_replicated);
+    CHECK(!is_repl(e->seqs[b].kv_pages[8]));
+    for (uint32_t p : a_pages) CHECK(e->kv_pool.refcount[e->kv_pool.index(p)] == 2u);  // cache + b
+    CHECK(fallbacks(e.get()) == 0u && long_prompt_heads(e.get()) == 0u);
+    release(e.get(), b);
+    CHECK(pool_consistent(e.get()));
+    std::printf("  hit on a cached short conversation, grown to 9 pages: 8 replicated head pages kept, page 8 sharded\n");
 }
 
 // Everything the scheduler decides from: pools, retirement queue, cache nodes, sequences and counters.
@@ -461,6 +588,9 @@ int main() {
     test_shared_entry_kept();
     test_long_entry_not_evicted();
     test_lru_exposes_replica();
+    test_long_prompt_sharded_heads();
+    test_benchmark_rounds();
+    test_short_hit_then_grows();
     test_rank_determinism();
     test_heap_matches_reference();
     if (g_failures != 0) {

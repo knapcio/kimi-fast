@@ -737,6 +737,7 @@ struct KimiEngine {
     // Scheduler replicated head-page counters last seen by the rank-0 release log, and the number of changes seen.
     uint64_t repl_logged_evictions = 0u;
     uint64_t repl_logged_fallbacks = 0u;
+    uint64_t repl_logged_long      = 0u;
     uint64_t repl_log_changes      = 0u;
 #if KIMI_PREFILL_ONE_PASS_FORCE_REDO
     uint64_t pf_merged_passes = 0u;   // merged passes voted on so far (lockstep on every rank)

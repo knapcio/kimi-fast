@@ -5201,18 +5201,23 @@ int32_t exec_batch_release_local(kimi::KimiEngine* eng, uint32_t seq_id) {
 }
 
 // Rank 0, after a release: the scheduler's replicated head-page counters (lockstep state, equal on every rank) when
-// they changed. A new sharded head page is always logged; otherwise the first 16 changes, then every 64th.
+// they changed. A new shortage-sharded head page is always logged; otherwise the first 16 changes, then every 64th.
 void log_repl_head_pages(kimi::KimiEngine* eng) {
-    uint64_t evictions = 0u, sharded = 0u;
-    sched_v7_get_repl_head_stats(eng->sched, &evictions, &sharded);
-    if (evictions == eng->repl_logged_evictions && sharded == eng->repl_logged_fallbacks) return;
+    uint64_t evictions = 0u, sharded = 0u, long_prompt = 0u;
+    sched_v7_get_repl_head_stats(eng->sched, &evictions, &sharded, &long_prompt);
+    if (evictions == eng->repl_logged_evictions && sharded == eng->repl_logged_fallbacks &&
+        long_prompt == eng->repl_logged_long) {
+        return;
+    }
     const bool new_sharded = sharded != eng->repl_logged_fallbacks;
     eng->repl_logged_evictions = evictions;
     eng->repl_logged_fallbacks = sharded;
+    eng->repl_logged_long      = long_prompt;
     const uint64_t n = ++eng->repl_log_changes;
     if (!new_sharded && n > 16u && n % 64u != 0u) return;
-    std::fprintf(stderr, "[kimi_fast r0] replicated head pages: cache evictions=%llu sharded head pages=%llu\n",
-                 (unsigned long long)evictions, (unsigned long long)sharded);
+    std::fprintf(stderr, "[kimi_fast r0] replicated head pages: cache evictions=%llu sharded head pages=%llu "
+                 "long-prompt head pages=%llu\n",
+                 (unsigned long long)evictions, (unsigned long long)sharded, (unsigned long long)long_prompt);
 }
 
 }  // namespace
