@@ -213,7 +213,7 @@ Live 6× Spark concurrent `C=2` workload pairing a short `title` request with a 
 | `128K` | 143,668 | `811.8 → 813.6` | `+0.2%` | `176.98 → 176.58 s` | `1.29 → 1.06 s` |
 
 ‡ The cached TTFT is the mean of the two repeats, as the file reports it. In this run one of the two `4K` cached
-repeats missed the prefix cache (`4.34 s`, no cached tokens); the other hit (`4,352` cached tokens) and took `0.66 s`.
+repeats missed the prefix cache (`4.34 s`, no cached tokens); the other hit (`4,352` cached tokens) and took `0.66 s`. The miss is a boundary case, not a fault: a cold prompt under `32K` tokens keeps one checkpoint, at its last full `256`-token page; this prompt ended `32` tokens past a page boundary and the repeat (same document, another question) diverged earlier than that, so the page holding the checkpoint did not match.
 The other ten cached repeats hit.
 
 Decode after the long prompt (`256` tok, `2` reps × cold + cached = `4` decodes per context):

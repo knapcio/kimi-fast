@@ -98,7 +98,7 @@ whose `model` is not the served id (`--model-id`, default: the model directory n
 - **`speedbench longctx`** (`4K..128K`, `2` reps, default mode): cold prefill `879.1 / 914.3 / 876.0 / 895.2 / 871.8 /
   813.6` tok/s (`v1.4.0`: `842.7 / 876.7 / 856.0 / 875.7 / 862.6 / 811.8`; `128K`: `176.58 s` cold). Cached TTFT
   `0.63 / 0.66 / 0.56 / 0.98 / 1.06 s` at `8K..128K`. At `4K` the file reports `2.50 s`: one of the two cached
-  repeats missed the prefix cache (`4.34 s`, no cached tokens); the other hit (`4,352` cached tokens, `0.66 s`).
+  repeats missed the prefix cache (`4.34 s`, no cached tokens); the other hit (`4,352` cached tokens, `0.66 s`). The miss is a boundary case, not a fault: a cold prompt under `32K` tokens keeps one checkpoint, at its last full `256`-token page; this prompt ended `32` tokens past a page boundary and the repeat (same document, another question) diverged earlier than that, so the page holding the checkpoint did not match.
   Decode after the long prompt: `24.0 / 24.5 / 23.7 tok/s` at `32K / 64K / 128K` (`v1.4.0`: `21.2 / 22.6 / 22.8`).
   The tool draws new prompt text for every run, so tokens per step differ between runs; the step times it reports
   (`99.6 / 103.5 / 107.0 ms`) come from `usage.step_stats.steps` and are not comparable with `v1.4.0` either.
