@@ -465,6 +465,7 @@ void test_switch_bit_table() {
         {"KIMI_TURBO_BATCH_EDV", 0, kimi::kStartupConfigTurboBatchEdv, 0},
         {"KIMI_MOE_DOWN_Q1417", 0, kimi::kStartupConfigMoeDownQ1417, 1},
         {"KIMI_TURBO_PREFILL_FP8 compiled", 0, kimi::kStartupConfigTurboPrefillFp8Mask, 0},
+        {"KIMI_WIDE_DECODE_FAST", 0, kimi::kStartupConfigWideDecodeFast, 1},
         {"sched_ready fixed (sched, batch budget, repack, KDA inter48, MoE WHT)", 1,
          1u | (1u << 2) | (1u << 11) | (1u << 12) | (1u << 13) | (1u << 14), -1},
         {"--turbo", 1, 1u << 15, 1},
@@ -482,6 +483,7 @@ void test_switch_bit_table() {
          1u | (1u << 31) | (7u << 5) | (0xFFu << 8) | (1u << 16) | (3u << 17) | (7u << 19) | (15u << 25) | (1u << 30),
          -1},
         {"KIMI_PREFILL_ONE_PASS", 2, 1u << 1, 0},
+        {"KIMI_WIDE_DECODE_FAST (fingerprint copy only)", 2, 1u << kimi::kStartupFingerprintWideDecodeFastBit, -1},
         {"KIMI_TURBO_PREFILL_FP8 effective", 2, kimi::kStartupPrefillTurboFp8Mask, 1},
     };
     constexpr size_t n = sizeof(table) / sizeof(table[0]);

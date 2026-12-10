@@ -4549,7 +4549,7 @@ struct BatchStep {
             b_cap * KIMI_IDX_KEEP, std::max<uint32_t>(peak_batch_own_toks, 1u));
         max_own_bkt = (engine.sharded_kv && engine.rdma_enabled) ? own_keys_bucket(max_own_upper) : 0u;
 
-        if (prep_rc == KIMI_BATCH_OK && !use_decode_gemv && !batch.tree_log_decode && !ba.ensure_moe_sc()) {
+        if (prep_rc == KIMI_BATCH_OK && !use_decode_gemv && !batch.tree_log_decode && !KIMI_WIDE_DECODE_FAST && !ba.ensure_moe_sc()) {
             prep_rc = KIMI_BATCH_ERR_OOM;
         }
         dsa_need_realloc = false;
@@ -5380,7 +5380,7 @@ struct BatchStep::Recorder {
 
     bool run_fp8(const uint8_t* aq, const uint8_t* as, const uint8_t* w, const uint8_t* s,
                  __nv_bfloat16* out, uint32_t N, uint32_t K) {
-        if (step.use_decode_gemv || step.batch.tree_log_decode) {
+        if (step.use_decode_gemv || step.batch.tree_log_decode || (KIMI_WIDE_DECODE_FAST != 0)) {
             Fp8Seg seg = {w, s, out, N};
             return launch_mxfp8_gemv_multi(aq, as, &seg, 1u, K, d_bs, B_grid, nullptr, st, engine.weights_v7_repacked);
         }
@@ -5407,7 +5407,7 @@ struct BatchStep::Recorder {
     }
 
     bool record_kda(const LoadedLayer& L, uint32_t l) {
-        if (step.use_decode_gemv || step.batch.tree_log_decode) {
+        if (step.use_decode_gemv || step.batch.tree_log_decode || (KIMI_WIDE_DECODE_FAST != 0)) {
             Fp8Seg segs[6] = {
                 {L.w_qkvg,                     L.s_qkvg,                     ba.q_raw,  2048u},
                 {L.w_qkvg + 2048ull * 7168ull, L.s_qkvg + 2048ull * 224ull,  ba.k_raw,  2048u},
@@ -5463,7 +5463,7 @@ struct BatchStep::Recorder {
 
     bool record_mla(const LoadedLayer& L, uint32_t l) {
         const bool layer_has_dsa = (step.any_seq_needs_dsa && L.w_idx_wq != nullptr && L.w_idx_w != nullptr && step.dsa_slab != nullptr);
-        if (step.use_decode_gemv || step.batch.tree_log_decode) {
+        if (step.use_decode_gemv || step.batch.tree_log_decode || (KIMI_WIDE_DECODE_FAST != 0)) {
             Fp8Seg m_in[4] = {
                 {L.w_qa, L.s_qa, ba.mla_qa, 1536u},
                 {L.w_kva, L.s_kva, ba.mla_kva, 576u},
@@ -5489,7 +5489,7 @@ struct BatchStep::Recorder {
             }
         }
         launch_rms_norm_quant(ba.mla_qa, L.q_norm, nullptr, ba.mla_qr_fp8, ba.mla_qr_sc, 1536u, d_bs, B_grid, st);
-        if ((step.use_decode_gemv || step.batch.tree_log_decode) && layer_has_dsa) {
+        if ((step.use_decode_gemv || step.batch.tree_log_decode || (KIMI_WIDE_DECODE_FAST != 0)) && layer_has_dsa) {
             Fp8Seg q_segs[2] = {
                 {L.w_qb,     L.s_qb,     ba.mla_qb, 3072u},
                 {L.w_idx_wq, L.s_idx_wq, ba.dsa_q,  4096u},
@@ -5791,7 +5791,7 @@ struct BatchStep::Recorder {
     // routed all-reduce runs once up to B=50 and in balanced pieces above; the --turbo
     // BF16 wire keeps balanced pieces of at most 16 rows. Each row's bytes do not depend
     // on the piece split.
-    void record_routed_wide(const LoadedLayer& L, bool fuse_routed) {
+    void record_routed_wide(const LoadedLayer& L, bool fuse_routed, const MoeDecodeWht* moe_wht = nullptr) {
         const uint32_t max_g = B_grid * KIMI_TOP_K;
         const uint8_t* blobs = static_cast<const uint8_t*>(L.moe_tp6_buf.ptr);
 #if KIMI_TURBO_BATCH_EDV
@@ -5800,11 +5800,15 @@ struct BatchStep::Recorder {
                                            engine.edv_max_u, engine.edv_renorm, false, st);
         }
 #endif
-        launch_moe_group_dispatch_wide(ba.readback->router_ids, ba.topk_gates, ba.wide_groups, ba.wide_num_groups, B_grid, st);
+#if !KIMI_WIDE_DECODE_FAST
+        moe_wht = nullptr;
+#endif
+        launch_moe_group_dispatch_wide(ba.readback->router_ids, ba.topk_gates, ba.wide_groups, ba.wide_num_groups,
+                                       B_grid, st, moe_wht, ba.down_lat);
         launch_moe_tp6_k1p5_fc1_fused(ba.down_lat, blobs, ba.wide_groups, ba.wide_num_groups, max_g, ba.wide_btab, st,
-            nullptr, L.moe_layout, ba.wide_partials, B_grid);
+            moe_wht, L.moe_layout, ba.wide_partials, B_grid);
         launch_moe_tp6_k1p5_down_quadob(ba.wide_btab, blobs, ba.wide_groups, ba.wide_num_groups, max_g,
-            ba.moe_f32, st, ba.wide_partials, nullptr, B_grid, ba.readback->router_ids, fuse_routed, nullptr,
+            ba.moe_f32, st, ba.wide_partials, nullptr, B_grid, ba.readback->router_ids, fuse_routed, moe_wht,
             L.moe_layout);
         if (!fuse_routed) return;
         // The --turbo BF16 wire (routed_ms_fused with engine.cms_bf16) takes at most COMM_V5_MS_BF16W_MAX_ROWS rows
@@ -5815,22 +5819,23 @@ struct BatchStep::Recorder {
         const uint32_t slot_rows = engine.cms_bf16 ? KIMI_MAX_DECODE_M : COMM_V5_MS_ROUTED_SLOT_ROWS;
 #endif
         const uint32_t step_rows = balanced_piece_rows(B_grid, slot_rows);
+        const uint32_t* postwht_mask = moe_dec_postwht_mask(moe_wht);
         for (uint32_t off = 0; off < B_grid; off += step_rows) {
             routed_ms_fused(L.routed_norm, ba.wide_partials + uint64_t(off) * KIMI_TOP_K * KIMI_ROUTED_HIDDEN,
-                            ba.readback->router_ids + off * KIMI_TOP_K, nullptr, off,
+                            ba.readback->router_ids + off * KIMI_TOP_K, postwht_mask, off,
                             std::min(step_rows, B_grid - off), nullptr, nullptr, 0u);
         }
     }
 
     bool record_moe_experts(const LoadedLayer& L, uint32_t l, __nv_bfloat16* prefix_ptr) {
-        const bool shared_overlap = (step.use_decode_gemv || step.batch.tree_log_decode) && engine.rdma_enabled && engine.tp6_sharded_moe_dense &&
+        const bool wide_decode_forms = step.use_decode_gemv || step.batch.tree_log_decode || (KIMI_WIDE_DECODE_FAST != 0);
+        const bool shared_overlap = wide_decode_forms && engine.rdma_enabled && engine.tp6_sharded_moe_dense &&
             engine.cfg.world_size == 6u && engine.comm_mem.loopback_mode == 0u &&
             L.shared_gate_k2;
         const bool fuse_routed = shared_overlap && L.moe_tp6_buf.ptr && engine.moe_partials;
-        const bool wide = step.batch.tree_log_decode && B_grid > KIMI_MAX_DECODE_M;
-        // Decode-GEMV only (B <= 16, one 16-row piece): the bm=64 prefill MoE and the wide
-        // 17..64 single-read path have no Post-WHT form and stay on the baseline kernels.
-        const MoeDecodeWht* moe_wht = (step.use_decode_gemv && !wide) ? engine.moe_dec_wht.get(l) : nullptr;
+        const bool wide = (step.batch.tree_log_decode || (KIMI_WIDE_DECODE_FAST != 0)) && B_grid > KIMI_MAX_DECODE_M;
+        const MoeDecodeWht* moe_wht = ((step.use_decode_gemv && !wide) || (KIMI_WIDE_DECODE_FAST != 0 && wide))
+                                          ? engine.moe_dec_wht.get(l) : nullptr;
         if (cudaEventRecord(engine.ev_split, st) != cudaSuccess ||
             cudaStreamWaitEvent(engine.stream_side, engine.ev_split, 0) != cudaSuccess) {
             return fail_body("sh_ev_split", l, int32_t(KIMI_BATCH_ERR_CUDA));
@@ -5867,8 +5872,8 @@ struct BatchStep::Recorder {
         bool moe_pf_ok = true;
         if (L.moe_tp6_buf.ptr) {
             if (wide) {
-                record_routed_wide(L, fuse_routed);
-            } else if (step.use_decode_gemv || step.batch.tree_log_decode) {
+                record_routed_wide(L, fuse_routed, moe_wht);
+            } else if (wide_decode_forms) {
                 // The prefill scatter accumulates fixed point. Verification uses
                 // the decode FP32 top-k fold, reusing the 16-row partials slab.
 #if KIMI_TURBO_BATCH_EDV

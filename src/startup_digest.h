@@ -104,6 +104,10 @@ static_assert(kStartupFingerprintMoeDownQ1417Bit != 28u && kStartupFingerprintMo
 // fingerprint keeps.
 constexpr uint32_t kStartupConfigTurboPrefillFp8Shift = 8u;
 constexpr uint32_t kStartupConfigTurboPrefillFp8Mask  = 7u << kStartupConfigTurboPrefillFp8Shift;
+// Bit 15: KIMI_WIDE_DECODE_FAST (wide 17..64-row decode uses factored Pre/Post-WHT MoE + single-pass Z2B wide).
+// Changes wide-step MoE arithmetic to match narrow <= 16-row bits, so it enters use_prefill_v7 bit 2 in the NVMe fingerprint.
+constexpr uint32_t kStartupConfigWideDecodeFast = 1u << 15;
+constexpr uint32_t kStartupFingerprintWideDecodeFastBit = 2u;
 // use_prefill_v7 bits 22..23: the routed-MoE FC1 variant the prefill runs (--turbo only, 0 = exact).
 constexpr uint32_t kStartupPrefillTurboFp8Shift = 22u;
 constexpr uint32_t kStartupPrefillTurboFp8Mask  = 3u << kStartupPrefillTurboFp8Shift;
@@ -184,6 +188,9 @@ inline StartupDigest startup_digest_fingerprint_input(const StartupDigest& d, co
     fp.sched_ready    &= (1u | (0xFFu << 3u) | (1u << 12u) | (1u << 13u) | (1u << 14u) | (1u << 15u) |
                           (3u << 22u) | (1u << 25u) | (1u << 27u));
     if ((d.config_flags & kStartupConfigMoeDownQ1417) != 0u) fp.sched_ready |= 1u << kStartupFingerprintMoeDownQ1417Bit;
+    if ((d.config_flags & kStartupConfigWideDecodeFast) != 0u) {
+        fp.use_prefill_v7 |= 1u << kStartupFingerprintWideDecodeFastBit;
+    }
     if (k.kda_slab_slots != 0u) fp.kda_slab_slots = k.kda_slab_slots;
     std::memset(reinterpret_cast<unsigned char*>(&fp) + kStartupDigestFingerprintBytes, 0,
                 sizeof(fp) - kStartupDigestFingerprintBytes);

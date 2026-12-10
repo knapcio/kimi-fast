@@ -1021,8 +1021,23 @@ bool launch_z2b_mxfp8_gemv_multi(
     for (uint32_t off = 0u; off < num_segs; off += Z2B_GEMV_MAX_SEGS) {
         const uint32_t n = min(num_segs - off, Z2B_GEMV_MAX_SEGS);
         const Z2bGemvPlan pl = force ? *force : z2b_gemv_plan(segs + off, n, K);
-        if (!d_state && explicit_m > KIMI_MAX_DECODE_M) launch_z2b_wide(pl, xq, xs, segs + off, n, K, explicit_m, stream);
-        else launch_z2b_plan(pl, xq, xs, segs + off, n, K, d_state, explicit_m, stream);
+        if (!d_state && explicit_m > KIMI_MAX_DECODE_M) {
+#if KIMI_WIDE_DECODE_FAST
+            // Single-pass multi-tile decode for small-N wide steps (w_kva, w_fa, w_b, w_idx_wk, w_idx_w):
+            // ks=4 decodes weights once for all 2..4 row tiles instead of 2-4x serial ks=8 launches (0-ULP).
+            Z2bGemvPlan pl_wide = pl;
+            if (!force && pl_wide.ks == 8u) {
+                pl_wide.ks = 4u;
+                pl_wide.reg = true;
+                pl_wide.reg = z2b_gemv_plan_ok(pl_wide, segs + off, n, K);
+            }
+            launch_z2b_wide(pl_wide, xq, xs, segs + off, n, K, explicit_m, stream);
+#else
+            launch_z2b_wide(pl, xq, xs, segs + off, n, K, explicit_m, stream);
+#endif
+        } else {
+            launch_z2b_plan(pl, xq, xs, segs + off, n, K, d_state, explicit_m, stream);
+        }
     }
     return true;
 }
