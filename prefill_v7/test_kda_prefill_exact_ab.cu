@@ -28,8 +28,6 @@
 
 namespace {
 
-using namespace kimi_v7;
-
 constexpr uint32_t W = KIMI_KDA_OUT_TP6;
 
 struct Rng {
@@ -188,18 +186,18 @@ int main(int argc, char** argv) {
     fill_f32(a_log, KIMI_HEADS_TP6, rng, -1.0f, 1.0f, st);
     fill_f32(state_init, size_t(KIMI_HEADS_TP6) * 16384u, rng, -0.2f, 0.2f, st);
 
-    KdaWyScratch sc0{}, sc1{};
+    KdaAbScratch sc0{}, sc1{};
     if (!off_ops.alloc_sc(sc0) || !opt_ops.alloc_sc(sc1)) {
-        std::fprintf(stderr, "FAIL: KdaWyScratch::alloc failed\n");
+        std::fprintf(stderr, "FAIL: KdaAbScratch::alloc failed\n");
         return 2;
     }
 
     auto bf  = [](const uint16_t* p) { return reinterpret_cast<const __nv_bfloat16*>(p); };
     auto bfm = [](uint16_t* p) { return reinterpret_cast<__nv_bfloat16*>(p); };
 
-    // 1. Isolated intra-chunk 0-ULP parity (strictly within KDA_WY_MAX_SUB = 384)
-    for (uint32_t M_sub : {17u, 64u, 193u, 256u, KDA_WY_MAX_SUB}) {
-        const uint32_t n_chk = (M_sub + KDA_WY_CHUNK - 1u) / KDA_WY_CHUNK;
+    // 1. Isolated intra-chunk 0-ULP parity (strictly within KDA_AB_MAX_SUB = 384)
+    for (uint32_t M_sub : {17u, 64u, 193u, 256u, KDA_AB_MAX_SUB}) {
+        const uint32_t n_chk = (M_sub + KDA_AB_CHUNK - 1u) / KDA_AB_CHUNK;
         const size_t n_tok = size_t(n_chk) * KIMI_HEADS_TP6 * 64u * 128u;
         const size_t n_p   = size_t(n_chk) * KIMI_HEADS_TP6 * 64u * 64u;
         const size_t n_eg  = size_t(n_chk) * KIMI_HEADS_TP6 * 128u;
@@ -252,7 +250,7 @@ int main(int argc, char** argv) {
     hist0.alloc(9ull * W); hist1.alloc(9ull * W);
     st0.alloc(state_init.n); st1.alloc(state_init.n);
 
-    for (uint32_t M : {193u, KDA_WY_MAX_SUB, 1024u, 2048u}) {
+    for (uint32_t M : {193u, KDA_AB_MAX_SUB, 1024u, 2048u}) {
         CK(cudaMemcpyAsync(st0.p, state_init.p, state_init.n * 4u, cudaMemcpyDeviceToDevice, st));
         CK(cudaMemcpyAsync(st1.p, state_init.p, state_init.n * 4u, cudaMemcpyDeviceToDevice, st));
         CK(cudaMemcpyAsync(hist0.p, hist_init.p, hist_init.n * 2u, cudaMemcpyDeviceToDevice, st));
@@ -292,7 +290,7 @@ int main(int argc, char** argv) {
     fl.init();
 
     std::printf("\nIsolated intra-chunk A/B (base 93 KB 1-CTA/SM vs opt 48 KB 2-CTA/SM):\n");
-    for (uint32_t M_sub : {128u, 256u, KDA_WY_MAX_SUB}) {
+    for (uint32_t M_sub : {128u, 256u, KDA_AB_MAX_SUB}) {
         if (!off_ops.run_prep_and_intra(bf(q_raw.p), bf(k_raw.p), bf(v_raw.p), bf(fb_raw.p), bf(b_raw.p),
                                         bf(cq.p), bf(ck.p), bf(cv.p), dt_bias.p, a_log.p,
                                         bf(hist_init.p), bf(hist_init.p + 3u * W), bf(hist_init.p + 6u * W),
@@ -328,7 +326,7 @@ int main(int argc, char** argv) {
     }
 
     std::printf("\nProduction launch_kda_wy_prefill_v7 E2E A/B (multi-slab):\n");
-    for (uint32_t M : {KDA_WY_MAX_SUB, 1024u, 2048u}) {
+    for (uint32_t M : {KDA_AB_MAX_SUB, 1024u, 2048u}) {
         auto launch_e2e = [&](int v) {
             const KdaPrefillAbOps& ops = v ? opt_ops : off_ops;
             bool ok = ops.run_prefill_e2e(

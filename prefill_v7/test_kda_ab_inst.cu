@@ -7,7 +7,8 @@
 #error "KIMI_KDA_AB_NS must name the namespace of this copy"
 #endif
 
-// Re-route kda_wy_v7.cu's definitions into KIMI_KDA_AB_NS while preserving kimi_v7::KdaWyScratch layout.
+// Re-route kda_wy_v7.cuh and kda_wy_v7.cu definitions into KIMI_KDA_AB_NS (test_kda_ab_inst.cuh
+// intentionally did not include kda_wy_v7.cuh).
 #define kimi_v7 KIMI_KDA_AB_NS
 #include "kda_wy_v7.cu"
 #undef kimi_v7
@@ -15,14 +16,40 @@
 namespace KIMI_KDA_AB_NS {
 namespace {
 
-static_assert(sizeof(KdaWyScratch) == sizeof(::kimi_v7::KdaWyScratch), "KdaWyScratch layout match");
+static_assert(KDA_WY_CHUNK == KDA_AB_CHUNK, "chunk size mismatch");
+static_assert(KDA_WY_MAX_SUB == KDA_AB_MAX_SUB, "max sub mismatch");
+static_assert(sizeof(KdaWyScratch) == sizeof(KdaAbScratch), "scratch layout mismatch");
 
-KdaWyScratch& as_local(::kimi_v7::KdaWyScratch& sc) {
-    return *reinterpret_cast<KdaWyScratch*>(&sc);
+KdaWyScratch to_local(const KdaAbScratch& s) {
+    KdaWyScratch out{};
+    out.q_prep = s.q_prep; out.k_prep = s.k_prep; out.v_prep = s.v_prep;
+    out.g_log = s.g_log; out.rate_prep = s.rate_prep;
+    out.w_buf = s.w_buf; out.u_buf = s.u_buf; out.p_buf = s.p_buf;
+    out.k_dec = s.k_dec; out.q_dec = s.q_dec; out.exp_g63 = s.exp_g63;
+    out.y_tmp = s.y_tmp;
+    return out;
 }
 
-bool alloc_sc_impl(::kimi_v7::KdaWyScratch& sc) { return as_local(sc).alloc(); }
-void free_sc_impl(::kimi_v7::KdaWyScratch& sc)  { as_local(sc).free(); }
+void from_local(const KdaWyScratch& s, KdaAbScratch& out) {
+    out.q_prep = s.q_prep; out.k_prep = s.k_prep; out.v_prep = s.v_prep;
+    out.g_log = s.g_log; out.rate_prep = s.rate_prep;
+    out.w_buf = s.w_buf; out.u_buf = s.u_buf; out.p_buf = s.p_buf;
+    out.k_dec = s.k_dec; out.q_dec = s.q_dec; out.exp_g63 = s.exp_g63;
+    out.y_tmp = s.y_tmp;
+}
+
+bool alloc_sc_impl(KdaAbScratch& sc) {
+    KdaWyScratch tmp = to_local(sc);
+    const bool ok = tmp.alloc();
+    from_local(tmp, sc);
+    return ok;
+}
+
+void free_sc_impl(KdaAbScratch& sc) {
+    KdaWyScratch tmp = to_local(sc);
+    tmp.free();
+    from_local(tmp, sc);
+}
 
 bool report_and_init_impl() {
     if (!ensure_kda_wy_smem_attrs(true)) return false;
@@ -50,7 +77,7 @@ bool run_prep_and_intra_impl(
     const __nv_bfloat16* conv_q, const __nv_bfloat16* conv_k, const __nv_bfloat16* conv_v,
     const float* dt_bias, const float* a_log,
     const __nv_bfloat16* hist_q, const __nv_bfloat16* hist_k, const __nv_bfloat16* hist_v,
-    ::kimi_v7::KdaWyScratch& sc, uint32_t M_sub, bool do_prep, cudaStream_t st)
+    KdaAbScratch& sc, uint32_t M_sub, bool do_prep, cudaStream_t st)
 {
     if (M_sub == 0u || M_sub > KDA_WY_MAX_SUB) return false;
     const uint32_t n_chk = (M_sub + KDA_WY_CHUNK - 1u) / KDA_WY_CHUNK;
@@ -83,13 +110,14 @@ bool run_prefill_e2e_impl(
     const float* dt_bias, const float* a_log, const __nv_bfloat16* o_norm,
     __nv_bfloat16* hist_q, __nv_bfloat16* hist_k, __nv_bfloat16* hist_v,
     float* kda_state, __nv_bfloat16* out_bf16, uint8_t* out_fp8, uint8_t* out_sc,
-    uint32_t M, ::kimi_v7::KdaWyScratch& sc, cudaStream_t st)
+    uint32_t M, KdaAbScratch& sc, cudaStream_t st)
 {
+    KdaWyScratch tmp = to_local(sc);
     return launch_kda_wy_prefill_v7(
         q_raw, k_raw, v_raw, g_raw, fb_raw, b_raw,
         conv_q, conv_k, conv_v, dt_bias, a_log, o_norm,
         hist_q, hist_k, hist_v, kda_state,
-        out_bf16, out_fp8, out_sc, M, as_local(sc), st, 1, nullptr);
+        out_bf16, out_fp8, out_sc, M, tmp, st, 1, nullptr);
 }
 
 }  // namespace
