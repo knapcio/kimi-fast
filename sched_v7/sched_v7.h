@@ -56,7 +56,12 @@ extern "C" {
 #ifndef KIMI_WIDE_COPY_GATE
 #define KIMI_WIDE_COPY_GATE 1
 #endif
-#define SCHED_V7_DECISION_POLICY_VERSION ((KIMI_WIDE_COPY_GATE) ? 8u : 9u)
+#ifndef KIMI_WIDE_COPY_MIN_MATCH
+#define KIMI_WIDE_COPY_MIN_MATCH 16
+#endif
+// A gate threshold other than 16 (spec_boost_v7/copy_index.hpp) is its own policy: 200 + the threshold.
+#define SCHED_V7_DECISION_POLICY_VERSION \
+    ((KIMI_WIDE_COPY_GATE) ? ((KIMI_WIDE_COPY_MIN_MATCH) == 16 ? 8u : 200u + (KIMI_WIDE_COPY_MIN_MATCH)) : 9u)
 //
 // One prefill pass per follow-up turn (compile time, `-DKIMI_PREFILL_ONE_PASS=0|1`, default 1; prefill_plan.h).
 // 1: once the rest of a sharded-path prompt fits in one chunk it runs as one forward pass, with the KDA checkpoints of
