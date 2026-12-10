@@ -2878,8 +2878,7 @@ namespace {
 static bool test_device_verifiers() {
     cudaDeviceProp prop{};
     cudaGetDeviceProperties(&prop, 0);
-    std::printf("Device 0: %s (sm_%d%d, %d SMs, %.1f GB)
-",
+    std::printf("Device 0: %s (sm_%d%d, %d SMs, %.1f GB)\n",
                 prop.name, prop.major, prop.minor, prop.multiProcessorCount,
                 double(prop.totalGlobalMem) / double(1ull << 30));
 
@@ -2896,8 +2895,7 @@ static bool valid_weight_args(int argc, char** argv, bool& tip_weights) {
 #endif
     const bool ab = argc == 4 && !std::strcmp(argv[3], "ab");
     if ((argc > 3 && !tip_weights && !ab) || (argc > 1 && argv[1][0] == '-') || (argc > 2 && argv[2][0] == '-')) {
-        std::fprintf(stderr, "Unsupported test arguments or feature disabled in this build
-");
+        std::fprintf(stderr, "Unsupported test arguments or feature disabled in this build\n");
         return false;
     }
     return true;
@@ -2905,13 +2903,11 @@ static bool valid_weight_args(int argc, char** argv, bool& tip_weights) {
 
 static bool open_test_weights(MiniSt& ds, MiniSt& vocab, const char* ds_path, const char* vocab_path) {
     if (!ds.open(ds_path)) {
-        std::fprintf(stderr, "ERROR: Cannot open %s
-", ds_path);
+        std::fprintf(stderr, "ERROR: Cannot open %s\n", ds_path);
         return false;
     }
     if (!vocab.open(vocab_path)) {
-        std::fprintf(stderr, "ERROR: Cannot open %s
-", vocab_path);
+        std::fprintf(stderr, "ERROR: Cannot open %s\n", vocab_path);
         ds.close();
         return false;
     }
@@ -2935,9 +2931,7 @@ int main(int argc, char** argv) {
     if (!test_device_verifiers()) return 1;
 
     // 2. Load REAL Kimi-K3.1-Pro-DSpark + exlr8-vocab weights
-    std::printf("
-=== [TEST 2] Real Kimi-K3.1-Pro-DSpark Weight Load & GPU vs CPU Parity ===
-");
+    std::printf("\n=== [TEST 2] Real Kimi-K3.1-Pro-DSpark Weight Load & GPU vs CPU Parity ===\n");
     MiniSt sf_ds, sf_voc;
     if (!open_test_weights(sf_ds, sf_voc, dspark_path, vocab_path)) return 1;
 
