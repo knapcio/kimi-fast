@@ -304,6 +304,11 @@ struct BatchSeqMeta {
     uint32_t              next_input_token = 0u;
     uint32_t              top_logprobs = 0u;
     bool                  in_decode = false;
+#if KIMI_PARTIAL_TIP_CACHE
+    // A mirrored commit makes the scheduler snapshot stale until its writeback succeeds.
+    uint64_t              tip_mirror_gen = 0;
+    bool                  tip_root_current = true;
+#endif
     std::vector<uint32_t> prompt_tokens;
     std::vector<uint32_t> all_tokens;
     std::vector<KimiTokenLogprob> last_logprobs;
@@ -1044,6 +1049,10 @@ struct KimiEngine {
     // A C=1 decode step of `sid` committed in the scheduler and all_tokens holds its tokens: feed the staged SAM
     // observation and ingest the new tokens plus one C=1 slice of any older lag.
     void c1_step_committed(uint32_t sid) {
+#if KIMI_PARTIAL_TIP_CACHE
+        batch_seqs[sid].tip_mirror_gen = c1_work_gen;
+        batch_seqs[sid].tip_root_current = false;
+#endif
         auto* s = seq_sams.get(sid);
         KIMI_SEQ_SAM_CHECK(!s || c1_sam_sid == sid);
         KIMI_SEQ_SAM_CHECK(!pending_c1_sam.valid || spec_boost::sam_mask_in_tree(pending_c1_sam.mask,

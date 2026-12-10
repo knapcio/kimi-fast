@@ -284,6 +284,9 @@ static SchedStatus release_retire(SchedEngine* eng, kimi::sched::SequenceState& 
     seq.all_pages_replicated = true;
     seq.sharded_heads = false;
     seq.prefix_cached_tokens = 0u;
+#if KIMI_PARTIAL_TIP_CACHE
+    seq.tip_derived = false;
+#endif
     seq.no_prefix_publish = false;
     seq.retire_epoch = retire_ep;
     seq.state = SCHED_SEQ_RETIRED;
@@ -663,6 +666,9 @@ SchedStatus sched_v7_seq_create(
     seq.prefix_tip_node = 0ull;
     seq.prefix_cached_blocks = 0u;
     seq.prefix_cached_tokens = 0u;
+#if KIMI_PARTIAL_TIP_CACHE
+    seq.tip_derived = false;
+#endif
     seq.no_prefix_publish = false;
     seq.pinned_prefix_nodes.clear();
     seq.pending_spec_kda_slots.clear();
@@ -674,20 +680,26 @@ SchedStatus sched_v7_seq_create(
     // 1) Optional Exact Prefix-Tree Cache Lookup (zero-copy KV pages + exact KDA checkpoint!)
     SchedPrefixMatch pm{};
     pm.kda_ckpt_slot = SCHED_INVALID_SLOT;
-    if (enable_prefix_cache && prompt_len >= SCHED_PAGE_TOKENS) {
+    constexpr uint32_t min_lookup = KIMI_PARTIAL_TIP_CACHE ? 2u : SCHED_PAGE_TOKENS;
+    if (enable_prefix_cache && prompt_len >= min_lookup) {
         pm = kimi::sched::prefix_cache_lookup_and_pin(eng, seq, prompt_tokens, prompt_len);
     }
 
+#if KIMI_PARTIAL_TIP_CACHE
+    if (eng->fault != SCHED_OK) return eng->fault;
+#endif
     // 2) Admission check for 1 KDA root slot (if no prefix KDA checkpoint was matched)
     //    plus 1 initial KV page if we have uncached tokens beyond matched_tokens!
     bool need_fresh_kda = (pm.kda_ckpt_slot == SCHED_INVALID_SLOT);
     uint32_t uncached_prompt = prompt_len - pm.matched_tokens;
-    uint32_t need_init_pages = (uncached_prompt > 0u) ? 1u : 0u;
+    const bool partial_hit = KIMI_PARTIAL_TIP_CACHE && pm.matched_tokens % SCHED_PAGE_TOKENS != 0u;
+    uint32_t need_init_pages = (uncached_prompt > 0u && !partial_hit) ? 1u : 0u;
 
     // Short of a KDA slot only: detach a cache-owned checkpoint (its KV pages stay cached) before
     // ensure_admission would evict whole LRU leaves, as the decode planner does.
     if (need_fresh_kda && eng->kda_pool.free_list.empty()) sched_v7_prefix_cache_reclaim_kda_slots(eng, 1u);
-    if (!eng->ensure_admission(need_init_pages, need_fresh_kda ? 1u : 0u,
+    if (!partial_hit &&
+        !eng->ensure_admission(need_init_pages, need_fresh_kda ? 1u : 0u,
                                kimi::sched::repl_head_pages(seq, pm.matched_blocks, need_init_pages))) {
         // Roll back any pinned prefix pages cleanly (never exposed to GPU!)
         kimi::sched::prefix_cache_unpin_seq(eng, seq, eng->completed_epoch);
@@ -700,7 +712,9 @@ SchedStatus sched_v7_seq_create(
 
     // 3) Bind KDA root slot (zero-copy retain of prefix checkpoint OR freshly zeroed slot!)
     if (!need_fresh_kda) {
-        eng->kda_pool.retain(pm.kda_ckpt_slot, false);
+        // A tip handed off under pressure already transferred its cache reference to this sequence.
+        if (!KIMI_PARTIAL_TIP_CACHE || seq.kda_root_slot == SCHED_INVALID_SLOT)
+            eng->kda_pool.retain(pm.kda_ckpt_slot, false);
         seq.kda_root_slot = pm.kda_ckpt_slot;
         seq.kda_root_gen  = eng->kda_pool.generation[pm.kda_ckpt_slot];
     } else {

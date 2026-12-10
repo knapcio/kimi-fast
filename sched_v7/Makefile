@@ -14,11 +14,24 @@ NVCCFLAGS := -O3 -std=c++17 $(ARCH) -I. -I../include -I../ctx_v6 --expt-relaxed-
 CXXFLAGS  := -O3 -std=c++17 -I. -I../include -I../ctx_v6 -I$(CUDA_INC) -fPIC -Wall -Wextra
 LDFLAGS   := -L$(CUDA_LIB) -lcudart -lpthread
 
+CXXFLAGS += $(EXTRA_CXXFLAGS)
+NVCCFLAGS += $(EXTRA_CXXFLAGS)
+
 OBJS      := seq_pool.o prefix_cache.o batch_sched.o batched_kda_swap.o
 
 .PHONY: all lib test test_host clean
 
 all: lib test
+
+.PHONY: FORCE
+FORCE:
+build/tip_flags: FORCE | build
+	@printf '%s\n' '$(EXTRA_CXXFLAGS)' | cmp -s - $@ || printf '%s\n' '$(EXTRA_CXXFLAGS)' > $@
+
+build:
+	mkdir -p $@
+
+$(OBJS): build/tip_flags
 
 lib: libkimi_sched_v7.a
 
@@ -74,5 +87,5 @@ test_host: test_prefill_pick_host test_prefill_plan_host
 	./test_prefill_plan_host
 
 clean:
-	rm -f $(OBJS) libkimi_sched_v7.a test_sched_v7 test_prefill_pick_host test_prefill_plan_host test_onepass_sched_host \
+	rm -f build/tip_flags $(OBJS) libkimi_sched_v7.a test_sched_v7 test_prefill_pick_host test_prefill_plan_host test_onepass_sched_host \
 	      test_repl_head_sched_host
