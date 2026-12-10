@@ -26,6 +26,7 @@ LDFLAGS   := -L$(CUDA_HOME)/lib64 -lcudart -lpthread -lgomp
 # Host-only unit tests: HOST_STUBS=1 builds without a CUDA toolkit (header stand-ins from spec_boost_v7).
 HOST_STUBS ?= 0
 ifeq ($(HOST_STUBS),1)
+TIP_HOST_QUALIFIERS := -D__host__= -D__device__=
 HOST_CXXFLAGS := -O2 -std=c++17 -I../spec_boost_v7/host_stubs -I. -I../include -I../spec_boost_v7 -Wall -Wextra
 else
 HOST_CXXFLAGS := -O2 -std=c++17 -I. -I../include -I../spec_boost_v7 -I$(CUDA_HOME)/include -Wall -Wextra
@@ -63,7 +64,7 @@ dspark_step_kernels.o: dspark_step_kernels.cu dspark_kernels.cuh kimi_dspark_tre
                       ../include/kimi_fast.h ../include/kimi_ptx.cuh ../include/kimi_turbo_w6a8.cuh $(FLAGS_STAMP)
 	$(NVCC) $(NVCCFLAGS) -c $< -o $@
 
-dspark_tree_builder.o: dspark_tree_builder.cpp kimi_dspark_tree.h dspark_step_variants.h dspark_kernels.cuh dspark_margin_math.cuh dspark_passes.h ../include/kimi_fast.h ../include/kimi_loader.h ../spec_boost_v7/kimi_spec_boost_v7.h $(FLAGS_STAMP)
+dspark_tree_builder.o: dspark_tree_builder.cpp tip_window.hpp tip_window_copy.hpp ../include/kimi_dspark_tip.h kimi_dspark_tree.h dspark_step_variants.h dspark_kernels.cuh dspark_margin_math.cuh dspark_passes.h ../include/kimi_fast.h ../include/kimi_loader.h ../spec_boost_v7/kimi_spec_boost_v7.h $(FLAGS_STAMP)
 	$(CXX) $(CXXFLAGS) -c $< -o $@
 
 dspark_verify_host.o: dspark_verify_host.cpp kimi_dspark_tree.h ../include/kimi_fast.h $(FLAGS_STAMP)
@@ -102,7 +103,7 @@ endif
 target_head_test.o: ../src/kernels_dense_fp8.cu ../include/kimi_kernels.cuh ../include/kimi_ptx.cuh ../include/kimi_turbo.cuh ../include/kimi_z2b_hooks.cuh ../comm_v5/comm_ptx_v5.cuh
 	$(NVCC) $(NVCCFLAGS) -c $< -o $@
 
-test_dspark_tree: target_head_test.o $(TRIM_OBJS) $(TRIM_SCHED) test_dspark_tree.cu $(OBJS) $(SPEC_BOOST_LIB) kimi_dspark_tree.h dspark_kernels.cuh dspark_margin_math.cuh batch_draft_trim.h ../spec_boost_v7/spec_horizon.hpp $(FLAGS_STAMP)
+test_dspark_tree: tip_window.hpp tip_window_copy.hpp target_head_test.o $(TRIM_OBJS) $(TRIM_SCHED) test_dspark_tree.cu $(OBJS) $(SPEC_BOOST_LIB) kimi_dspark_tree.h dspark_kernels.cuh dspark_margin_math.cuh batch_draft_trim.h ../spec_boost_v7/spec_horizon.hpp $(FLAGS_STAMP)
 	$(NVCC) $(NVCCFLAGS) -Xcompiler -fopenmp test_dspark_tree.cu target_head_test.o $(TRIM_OBJS) $(TRIM_SCHED) $(OBJS) $(SPEC_BOOST_LIB) $(LDFLAGS) $(TRIM_LIBS) -o $@
 
 # Weight-free GPU check of the coupled Gumbel-Max shortlist kernel (C=1 and batched launchers).
@@ -137,12 +138,16 @@ endif
 test_batch_trim_host: test_batch_trim_host.cpp batch_draft_trim.h kimi_dspark_tree.h ../sched_v7/sched_v7.h ../sched_v7/sched_page.h
 	$(CXX) $(HOST_CXXFLAGS) $(if $(filter 1,$(HOST_STUBS)),-D__host__= -D__device__=) $< -o $@
 
-test_host: test_irls_host test_irls_host_variant test_batch_trim_host
+test_tip_window_host: test_tip_window_host.cpp tip_window.hpp ../sched_v7/draft_tip.hpp ../sched_v7/sched_internal.h ../sched_v7/sched_v7.h ../include/kimi_dspark_tip.h
+	$(CXX) $(HOST_CXXFLAGS) $(TIP_HOST_QUALIFIERS) -DKIMI_DSPARK_CTX_WITH_TIP=1 $< -o $@
+
+test_host: test_irls_host test_irls_host_variant test_batch_trim_host test_tip_window_host
 	./test_batch_trim_host
 	./test_irls_host
 	./test_irls_host_variant
+	./test_tip_window_host
 
 clean:
 	rm -f target_head_test.o trim_attnres.o trim_z2b_kernels.o trim_z2b_registry.o trim_z2b_codec.o $(OBJS) dspark_step_kernels.o \
 	      libdspark_tree.a test_dspark_tree test_coupled_gumbel_gpu test_irls_host test_irls_host_variant test_build_config \
-	      test_batch_trim_host $(FLAGS_STAMP)
+	      test_batch_trim_host test_tip_window_host $(FLAGS_STAMP)

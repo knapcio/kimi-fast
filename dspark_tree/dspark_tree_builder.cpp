@@ -4,6 +4,9 @@
 #include "dspark_kernels.cuh"
 #include "dspark_margin_math.cuh"
 #include "dspark_passes.h"
+#if KIMI_DSPARK_CTX_WITH_TIP
+#include "tip_window_copy.hpp"
+#endif
 #include "../include/kimi_loader.h"
 
 #include <algorithm>
@@ -153,6 +156,22 @@ struct DSparkTreeCtx {
     __nv_bfloat16* d_k_cache[DSPARK_NUM_LAYERS] = {};
     __nv_bfloat16* d_v_cache[DSPARK_NUM_LAYERS] = {};
 
+#if KIMI_DSPARK_CTX_WITH_TIP
+    kimi::dspark::TipDirectory tip_directory;
+    kimi::dspark::TipRange resident;
+    __nv_bfloat16* tip_storage = nullptr;
+    size_t tip_elems() const { return size_t(2 * DSPARK_NUM_LAYERS) * DSPARK_SLIDING_WINDOW * kv_dim; }
+#endif
+
+    void record_ingest(uint32_t start, uint32_t end) {
+#if KIMI_DSPARK_CTX_WITH_TIP
+        resident.wrote(start, end, max_kv_len);
+#else
+        (void)start;
+#endif
+        kv_committed = end;
+    }
+
     // Device scratch buffers
     uint8_t*       d_tap_q = nullptr;       // [MAX_TAP_CHUNK, fc_in]
     uint8_t*       d_tap_s = nullptr;       // [MAX_TAP_CHUNK, fc_in/32]
@@ -259,6 +278,9 @@ struct DSparkTreeCtx {
     };
     GraphCache single_graphs, batch_graphs;
     void release() {
+#if KIMI_DSPARK_CTX_WITH_TIP
+        if (tip_storage) cudaFree(tip_storage);
+#endif
         single_graphs.clear();
         batch_graphs.clear();
         for (uint32_t l = 0; l < DSPARK_NUM_LAYERS; l++) {
@@ -755,7 +777,7 @@ KimiFastStatus dspark_tree_ingest_taps_5ptrs(
         }
         done += chunk;
     }
-    ctx->kv_committed = start_pos + num_taps;
+    ctx->record_ingest(start_pos, start_pos + num_taps);
     return KIMI_FAST_OK;
 }
 
@@ -1012,7 +1034,7 @@ static KimiFastStatus draft_step_impl(
     st = read_single_draft_tree(ctx, stream, do_time);
     if (st != KIMI_FAST_OK) return st;
 
-    ctx->kv_committed = kv_len;
+    ctx->record_ingest(ctx_pos0, kv_len);
     tree = *ctx->h_out_tree;
     if (do_time) {
         float t_fc = 0.f, t_layers = 0.f, t_lm = 0.f, t_short = 0.f, t_rest = 0.f, t_tot = 0.f;
@@ -1338,6 +1360,9 @@ KimiFastStatus dspark_tree_init(
 
 void dspark_tree_reset(DSparkTreeCtx* ctx) {
     if (!ctx) return;
+#if KIMI_DSPARK_CTX_WITH_TIP
+    ctx->resident = {};
+#endif
     ctx->kv_committed = 0u;
     ctx->kv_min_pos   = 0u;
 }
@@ -1346,6 +1371,60 @@ void dspark_tree_set_kv_min_pos(DSparkTreeCtx* ctx, uint32_t min_pos) {
     if (!ctx) return;
     ctx->kv_min_pos = min_pos;
 }
+
+#if KIMI_DSPARK_CTX_WITH_TIP
+KimiFastStatus dspark_tree_reserve_tips(DSparkTreeCtx* ctx) {
+    if (!ctx || ctx->max_kv_len < DSPARK_SLIDING_WINDOW) return KIMI_FAST_ERR_INVALID_ARG;
+    if (ctx->tip_storage) return KIMI_FAST_OK;
+    size_t bytes = ctx->tip_directory.slots * ctx->tip_elems() * sizeof(*ctx->tip_storage);
+    return cudaMalloc(reinterpret_cast<void**>(&ctx->tip_storage), bytes) == cudaSuccess ? KIMI_FAST_OK : KIMI_FAST_ERR_OOM;
+}
+
+uint32_t dspark_tree_has_tip(const DSparkTreeCtx* ctx, uint64_t node, uint32_t end) {
+    return ctx && ctx->tip_directory.find(node, end) >= 0;
+}
+
+void dspark_tree_rewind_tip_range(DSparkTreeCtx* ctx, uint32_t pos) {
+    if (ctx) ctx->resident.wrote(pos, pos, ctx->max_kv_len);
+}
+
+KimiFastStatus dspark_tree_save_tip(DSparkTreeCtx* ctx, uint64_t* previous, uint64_t node,
+                                    uint32_t end, uint64_t incoming, cudaStream_t stream) {
+    if (!ctx || !ctx->tip_storage || !previous) return KIMI_FAST_ERR_INVALID_ARG;
+    auto rows = ctx->resident.at(end, DSPARK_SLIDING_WINDOW);
+    rows.first = std::max(rows.first, ctx->kv_min_pos);
+    const int slot = ctx->tip_directory.destination(node, rows, *previous, incoming);
+    if (slot >= 0) {
+        ctx->tip_directory.entries[slot] = {};
+        auto rc = kimi::dspark::copy_tip_planes(ctx->d_k_cache, ctx->d_v_cache, ctx->max_kv_len, ctx->kv_dim,
+            rows, ctx->tip_storage + size_t(slot) * ctx->tip_elems(), false, stream);
+        if (rc != cudaSuccess) return KIMI_FAST_ERR_CUDA;
+    }
+    // The stream also holds any final tap projections. Publish only after all
+    // writes to this snapshot have completed successfully.
+    if (cudaGetLastError() != cudaSuccess || cudaStreamSynchronize(stream) != cudaSuccess)
+        return KIMI_FAST_ERR_CUDA;
+    if (slot >= 0) {
+        ctx->tip_directory.entries[slot] = {node, rows};
+        *previous = node;
+    }
+    return KIMI_FAST_OK;
+}
+
+KimiFastStatus dspark_tree_restore_tip(DSparkTreeCtx* ctx, uint64_t node, uint32_t end, cudaStream_t stream) {
+    if (!ctx) return KIMI_FAST_ERR_INVALID_ARG;
+    int slot = ctx->tip_directory.find(node, end);
+    if (slot < 0) return KIMI_FAST_OK;
+    auto rows = ctx->tip_directory.entries[slot].rows;
+    auto rc = kimi::dspark::copy_tip_planes(ctx->d_k_cache, ctx->d_v_cache, ctx->max_kv_len, ctx->kv_dim,
+        rows, ctx->tip_storage + size_t(slot) * ctx->tip_elems(), true, stream);
+    if (rc != cudaSuccess || cudaStreamSynchronize(stream) != cudaSuccess) return KIMI_FAST_ERR_CUDA;
+    ctx->resident = rows;
+    ctx->kv_min_pos = rows.first;
+    ctx->kv_committed = end;
+    return KIMI_FAST_OK;
+}
+#endif
 
 void dspark_tree_free(DSparkTreeCtx* ctx) {
     if (!ctx) return;
@@ -1510,7 +1589,7 @@ KimiFastStatus dspark_tree_ingest_ctx_bf16(
         }
         done += chunk;
     }
-    ctx->kv_committed = start_pos + num_taps;
+    ctx->record_ingest(start_pos, start_pos + num_taps);
     return KIMI_FAST_OK;
 }
 

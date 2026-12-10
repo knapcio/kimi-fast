@@ -7,6 +7,7 @@
 #pragma once
 
 #include "sched_page.h"
+#include "../include/kimi_dspark_tip.h"
 #include "../include/kimi_fast.h"
 #include "../ctx_v6/kimi_ctx_v6.h"
 #include <cuda_bf16.h>
@@ -62,6 +63,8 @@ extern "C" {
 //           (dspark_tree/batch_draft_trim.h), which changes the rows every rank verifies.
 //   bit 10: KIMI_HORIZON_CONF_FLOOR=1, the dynamic C=1 verify horizon may go below three rows (down to the root)
 //           when every root child is weak (spec_boost_v7/spec_horizon.hpp).
+//   bit 11: KIMI_DSPARK_CTX_WITH_TIP=1 (default in include/kimi_dspark_tip.h), a C=1 prefix hit restores the drafter's
+//           KV window saved with the radix tip (dspark_tree/tip_window.hpp), which changes the draft trees after a hit.
 //   bits 16..23: KIMI_WIDE_COPY_MIN_MATCH when it is not 16 (spec_boost_v7/copy_index.hpp, 8..64): the wide-copy
 //           gate's threshold.
 #ifndef KIMI_WIDE_COPY_GATE
@@ -90,7 +93,7 @@ extern "C" {
 #endif
 #define SCHED_V7_POLICY_SWITCH_BITS \
     (((KIMI_BATCH_SAM_SKELETON_FLOOR) ? (1u << 8) : 0u) | ((KIMI_BATCH_DRAFT_TRIM) ? (1u << 9) : 0u) | \
-     ((KIMI_HORIZON_CONF_FLOOR) ? (1u << 10) : 0u) | \
+     ((KIMI_HORIZON_CONF_FLOOR) ? (1u << 10) : 0u) | ((KIMI_DSPARK_CTX_WITH_TIP) ? (1u << 11) : 0u) | \
      ((KIMI_WIDE_COPY_MIN_MATCH) == 16 ? 0u : ((unsigned)(KIMI_WIDE_COPY_MIN_MATCH) & 0xFFu) << 16))
 #define SCHED_V7_DECISION_POLICY_VERSION (((KIMI_WIDE_COPY_GATE) ? 8u : 9u) + SCHED_V7_POLICY_SWITCH_BITS)
 //

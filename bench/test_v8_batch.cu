@@ -1422,6 +1422,69 @@ static int test_conf_floor_tp6(const char* rank, const char* peers, const char* 
 }
 #endif
 
+#if KIMI_DSPARK_CTX_WITH_TIP
+// Run through the batch ABI so the pending boundary row, release hook, radix
+// match and first draft exercise the same state transitions as serving.
+static bool tip_prefill(KimiFastHandle* h, const std::vector<uint32_t>& tokens,
+                        uint32_t expected_hit, uint32_t& sid) {
+    uint32_t hit = 0;
+    if (kimi_fast_seq_acquire(h, tokens.data(), uint32_t(tokens.size()), 42, 0.f, 1.f, 16, &sid, &hit) ||
+        hit != expected_hit) return false;
+    KimiBatchSeqResult res{};
+    for (size_t step = 0; step <= tokens.size() / SCHED_PAGE_TOKENS + 1; ++step) {
+        if (kimi_fast_batch_step(h, &sid, 1, &res) || res.status) return false;
+        if (res.num_tokens) return res.num_tokens == 1 && res.kv_pos == tokens.size();
+    }
+    return false;
+}
+
+static bool tip_first_tree(const KimiFastConfig& cfg, bool warm, DSparkDraftTree& tree) {
+    KimiFastHandle* raw = nullptr;
+    if (kimi_fast_init(&cfg, &raw) != KIMI_FAST_OK || !raw) return false;
+    std::unique_ptr<KimiFastHandle, decltype(&kimi_fast_free)> handle(raw, kimi_fast_free);
+    auto& eng = *raw->eng;
+    if (!eng.dspark_ctx || !eng.use_prefill_v7) return false;
+    constexpr uint32_t tip = SCHED_PAGE_TOKENS;
+    std::vector<uint32_t> prompt(tip + 300);
+    for (size_t i = 0; i < prompt.size(); ++i) prompt[i] = 1000 + i;
+    uint32_t sid;
+    if (warm) {
+        std::vector<uint32_t> prefix(prompt.begin(), prompt.begin() + tip);
+        if (!tip_prefill(raw, prefix, 0, sid) || eng.pending_dspark_taps != 1 ||
+            kimi_fast_seq_release(raw, sid)) return false;
+        const uint64_t node = eng.batch_seqs[sid].previous_draft_tip;
+        if (!dspark_tree_has_tip(eng.dspark_ctx, node, tip)) return false;
+        std::vector<uint32_t> other(DSPARK_SLIDING_WINDOW + SCHED_PAGE_TOKENS);
+        for (size_t i = 0; i < other.size(); ++i) other[i] = 12000 + i;
+        if (!tip_prefill(raw, other, 0, sid) || kimi_fast_seq_release(raw, sid)) return false;
+    }
+    if (!tip_prefill(raw, prompt, warm ? tip : 0, sid) || eng.pending_dspark_taps != 1) return false;
+    KimiBatchSeqResult res{};
+    if (kimi_fast_batch_step(raw, &sid, 1, &res) || res.status || !res.drafted_tokens ||
+        !eng.has_prev_draft_tree || eng.prev_draft_tree.root_kv_len != prompt.size()) return false;
+    tree = eng.prev_draft_tree;
+    return kimi_fast_seq_release(raw, sid) == KIMI_BATCH_OK;
+}
+
+static int test_tip_release_reacquire() {
+    static_assert(kimi::KIMI_DSPARK_DRAFT_W6A8);
+    setenv("KIMI_FAST_LAYERS", "4", 1);
+    setenv("KIMI_FAST_PREFILL_V7", "1", 1);
+    setenv("KIMI_FAST_PF_V7_CHUNK_M", "256", 1);
+    setenv("KIMI_FAST_SAM", "0", 1);
+    KimiFastConfig cfg{};
+    cfg.pack_path = get_model_dir();
+    cfg.world_size = 1;
+    cfg.max_context = 2560;
+    cfg.enable_dspark = 1;
+    DSparkDraftTree cold{}, warm{};
+    const bool ok = tip_first_tree(cfg, false, cold) && tip_first_tree(cfg, true, warm) &&
+                    !std::memcmp(&cold, &warm, sizeof(cold));
+    std::printf("[tip-serving] W6A8 release, ring overwrite, radix hit, first draft %s\n", ok ? "PASS" : "FAIL");
+    return ok ? 0 : 1;
+}
+#endif
+
 int main(int argc, char** argv) {
 #if KIMI_BATCH_DRAFT_TRIM
     if (argc == 2 && std::strcmp(argv[1], "--batch-trim") == 0) return test_wide_verify(true);
@@ -1438,6 +1501,10 @@ int main(int argc, char** argv) {
         return 1;
     }
     if (argc == 2 && std::strcmp(argv[1], "--wide") == 0) return test_wide_verify();
+#if KIMI_DSPARK_CTX_WITH_TIP
+    if (argc == 2 && !std::strcmp(argv[1], "--tip-window")) return test_tip_release_reacquire();
+#endif
+    if (argc != 1) { std::fprintf(stderr, "Unsupported test argument\n"); return 2; }
     setvbuf(stdout, nullptr, _IONBF, 0);
     printf("=== libkimi_fast.so v8 Continuous Batching + Prefix Cache + 1M-3M Sharded KV Gate ===\n");
     if (!test_c1_verify_budget()) { std::fprintf(stderr, "Single-stream verify budget failed\n"); return 1; }
