@@ -2062,13 +2062,12 @@ struct EngineInit {
         }
 
         if (auto zrc = enable_z2b_lm_head(); zrc != KIMI_FAST_OK) return zrc;
-#if KIMI_TREE_DEEP_CHAIN
         int32_t captured = eng->capture_graphs() ? KIMI_BATCH_OK : KIMI_BATCH_ERR_CUDA;
+#if KIMI_TREE_DEEP_CHAIN
+        // The continuation buckets make capture depend on the agreed depth: every rank fails or none does.
         if (eng->has_ctrl) captured = eng->sync_ctrl_status(captured);
-        if (captured != KIMI_BATCH_OK) {
-#else
-        if (!eng->capture_graphs()) {
 #endif
+        if (captured != KIMI_BATCH_OK) {
             delete eng;
             return KIMI_FAST_ERR_CUDA;
         }

@@ -90,8 +90,8 @@ PACKED_HOST_FLAGS := $(if $(filter -DKIMI_PACKED_PREFILL=1,$(EXTRA_CXXFLAGS)),-I
 test_prefill_plan_host: test_prefill_plan_host.cpp prefill_plan.h ../comm_v5/prefill_reservation.h ../src/packed_prefill.h ../src/short_suffix.h ../include/kimi_fast.h packed_roots.h $(FLAGS_STAMP)
 	$(HOST_CXX) $(HOST_CXXFLAGS) $(PACKED_HOST_FLAGS) $< -o $@
 
-test_prefill_plan_near_tail_host: test_prefill_plan_host.cpp prefill_plan.h
-	$(HOST_CXX) $(HOST_CXXFLAGS) -DKIMI_PREFILL_NEAR_TAIL_CKPT=1 $< -o $@
+test_prefill_plan_near_tail_host: test_prefill_plan_host.cpp prefill_plan.h ../comm_v5/prefill_reservation.h ../src/packed_prefill.h ../src/short_suffix.h ../include/kimi_fast.h packed_roots.h $(FLAGS_STAMP)
+	$(HOST_CXX) $(HOST_CXXFLAGS) $(PACKED_HOST_FLAGS) -DKIMI_PREFILL_NEAR_TAIL_CKPT=1 $< -o $@
 
 # Scheduler test of the one-pass prefill plan on the metadata-only scheduler: needs the CUDA toolkit (headers,
 # cudart) but no GPU.
