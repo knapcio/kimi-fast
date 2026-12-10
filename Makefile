@@ -26,6 +26,8 @@ LDFLAGS   := -L$(CUDA_LIB) -lcuda -libverbs -lpthread -lgomp
 #        that flips one bit of an attention input row every 64 layer plans, which must be reported; bit 3)
 #   make EXTRA_CXXFLAGS="-DKIMI_HORIZON_STEP_MS=84.6 -DKIMI_HORIZON_ROW_MS=5.39" (C=1 horizon cost model, also
 #        KIMI_HORIZON_TURBO_STEP_MS / _ROW_MS; STEP_MS = step at 6 rows; spec_boost_v7/spec_horizon.hpp)
+#   make EXTRA_CXXFLAGS=-DKIMI_C1_SHORT_UNFUSED=1  (C1 FP32 decode up to 12 rows and 2048 tokens: standalone fold, AR, norm; default 0)
+#   Add -DKIMI_C1_SHORT_UNFUSED_CHECK=1 for a second fused AR and cumulative byte comparison (debug agreement bit 5).
 #   make EXTRA_CXXFLAGS=-DKIMI_C1_FUSION_LEGACY=0   (C1 sharded pass: 0 = fused c_attn residual / routed c_ms; default 1 = unfused)
 #   make EXTRA_CXXFLAGS=-DKIMI_SPEC_PASSES=2        (C=1 draft passes, default 1; pass-2 root band: dspark_passes.h)
 #   make EXTRA_CXXFLAGS="-DKIMI_DSPARK_KV_ONE_CALL=1 -DKIMI_DSPARK_GQA_TILED=1 -DKIMI_DSPARK_EPILOGUE_FUSED=1"
@@ -268,8 +270,11 @@ build/kimi_pack_compact: pack_v6/kimi_pack_compact_main.cpp $(PACK_LIB) | build
 build/test_compact_expert_scales: bench/test_compact_expert_scales.cu $(LIB_OBJS) $(ALL_LIBS) | build
 	$(NVCC) $(NVCCFLAGS) bench/test_compact_expert_scales.cu $(LIB_OBJS) $(ALL_LIBS) $(LDFLAGS) -o $@
 
-build/test_decode_moe_wht: bench/test_decode_moe_wht.cu src/kernels_moe_trellis.o src/moe_decode_wht.o $(PREFILL_V7_LIB) $(COMM_LIB) | build
-	$(NVCC) $(NVCCFLAGS) bench/test_decode_moe_wht.cu src/kernels_moe_trellis.o src/moe_decode_wht.o $(PREFILL_V7_LIB) $(COMM_LIB) $(LDFLAGS) -o $@
+# The short unfused C=1 parity test (--short-unfused) also needs the routed norm / quant and comm_v5 objects.
+SHORT_FOLD_TEST_DEPS := src/kernels_extra_dspark.o src/kernels_attnres_router.o $(COMM_LIB)
+src/engine_api.o src/engine_batch.o src/engine_decode.o build/test_decode_moe_wht: src/short_routed.cuh
+build/test_decode_moe_wht: bench/test_decode_moe_wht.cu src/kernels_moe_trellis.o src/moe_decode_wht.o $(PREFILL_V7_LIB) $(SHORT_FOLD_TEST_DEPS) | build
+	$(NVCC) $(NVCCFLAGS) bench/test_decode_moe_wht.cu src/kernels_moe_trellis.o src/moe_decode_wht.o $(PREFILL_V7_LIB) $(SHORT_FOLD_TEST_DEPS) $(LDFLAGS) -o $@
 
 # Opt-in --turbo Foveated-EDV MoE filter: host-reference exactness (renorm on / off), row 0 0-ULP, disarm parity; with
 # a pack argument (build/test_edv_moe rankR.kimi) also draft-row quality and cold-L2 MoE latency for U_keep 24..36,
@@ -390,9 +395,9 @@ test-unit-build: build/test_gumbel_golden build/test_kda_ares_parity build/test_
 	$(MAKE) -C nvme_cache_v8 test_nvme_cache
 	$(MAKE) -C ctx_v6 CUDA_HOME="$(CUDA_HOME)" NVCC="$(NVCC)" CUDA_LIB="$(CUDA_LIB)" $(SUB_EXTRA) test_ctx_v6
 	$(MAKE) -C dspark_tree CUDA_HOME="$(CUDA_HOME)" NVCC="$(NVCC)" $(SUB_EXTRA) test_dspark_tree
+	$(MAKE) build/test_decode_moe_wht
 ifneq ($(KIMI_PREFILL_V7),0)
 	$(MAKE) -C prefill_v7 CUDA_HOME="$(CUDA_HOME)" NVCC="$(NVCC)" $(SUB_EXTRA) build/test_prefill_v7
-	$(MAKE) build/test_decode_moe_wht
 	$(MAKE) build/test_edv_moe
 	$(MAKE) build/test_compact_expert_scales
 endif
@@ -451,6 +456,12 @@ test-unit: test-unit-build
 		echo ""; echo "[SKIP] dspark_tree/test_dspark_tree (DRAFT_DIR or MODEL_DIR vocab weights not found)"; \
 		add_row "  [SKIP] dspark_tree/test_dspark_tree (DRAFT_DIR/MODEL_DIR weights unavailable)"; \
 	fi; \
+	if ./build/test_decode_moe_wht --short-unfused; then \
+		add_row "  [PASS] short routed parity"; \
+	else \
+		rc=$$?; [ "$$rc" = 77 ] || exit "$$rc"; \
+		add_row "  [SKIP] short routed parity (switch disabled)"; \
+	fi; \
 	if [ "$(KIMI_PREFILL_V7)" != "0" ]; then \
 		run_step "build/test_decode_moe_wht" ./build/test_decode_moe_wht; \
 		run_step "build/test_edv_moe" ./build/test_edv_moe; \
@@ -485,6 +496,10 @@ HORIZON_VARIANT_FLAGS ?= -DKIMI_HORIZON_STEP_MS=84.6 -DKIMI_HORIZON_ROW_MS=5.39
 HOST_VARIANT_DIR      := build/host-horizon-variant
 SAM_HOST_SRCS         := spec_boost_v7/sam_grace.cpp spec_boost_v7/skeleton_sam.cpp
 
+build/host/test_short_routed: bench/test_short_routed_host.cpp src/short_routed.cuh include/kimi_fast.h | build
+	mkdir -p $(@D)
+	$(CXX) $(HOST_TEST_CXXFLAGS) -Isrc $< -o $@
+
 build/host/test_wide_copy: spec_boost_v7/test_wide_copy.cpp spec_boost_v7/copy_index.hpp $(SAM_HOST_SRCS) | build
 	mkdir -p $(@D)
 	$(CXX) $(HOST_TEST_CXXFLAGS) spec_boost_v7/test_wide_copy.cpp $(SAM_HOST_SRCS) -o $@
@@ -515,12 +530,13 @@ test-host-horizon-variant: | build
 	done
 	@echo "[NOT RUN] test_spec_horizon_host with $(HORIZON_VARIANT_FLAGS): built only (default-model goldens)"
 
-test-host: build/test_z2b_mxfp8_codec_host build/host/test_wide_copy build/host/test_remote_kv_cache
+test-host: build/host/test_short_routed build/test_z2b_mxfp8_codec_host build/host/test_wide_copy build/host/test_remote_kv_cache
 	$(MAKE) -C spec_boost_v7 test_host HOST_STUBS=1
 	$(MAKE) -C dspark_tree test_host HOST_STUBS=1
 	$(MAKE) -C sched_v7 test_host
 	$(MAKE) -C nvme_cache_v8 test
 	./build/test_z2b_mxfp8_codec_host
+	./build/host/test_short_routed
 	./build/host/test_wide_copy
 	./build/host/test_remote_kv_cache
 	$(MAKE) test-host-horizon-variant

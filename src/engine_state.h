@@ -813,7 +813,7 @@ struct KimiEngine {
         uint32_t max_own_bkt  = 0u;
         uint32_t dsa_scr_cap  = 0u;
         uint32_t dsa_scr_rows = 0u;
-        uint32_t flags_bits   = 0u;  // bit0=kda_splitv, bit1=rtr_overlap, bit2=bucket_b, bit3..4=decode_split_shared, bit5=tree_spec, bit6=capture_taps, bit9=tree_log_decode
+        uint32_t flags_bits   = 0u;  // bit0=kda_splitv, bit1=rtr_overlap, bit2=bucket_b, bit3..4=decode_split_shared, bit5=tree_spec, bit6=capture_taps, bit7=short routed decode, bit9=tree_log_decode
         bool operator==(const BatchGraphKey& o) const {
             return all_pages_replicated == o.all_pages_replicated &&
                    s_cap == o.s_cap && b_cap == o.b_cap && any_dsa == o.any_dsa &&
@@ -1340,6 +1340,9 @@ struct KimiEngine {
 
     // Cached Static CUDA Graphs (for kv_len + M <= 2048!) + Lazy T>0 Gumbel Graphs (1 LM-head collective!)
     struct StaticGraph {
+#if KIMI_C1_SHORT_UNFUSED
+        cudaGraphExec_t short_exec = nullptr;
+#endif
         cudaGraph_t graph = nullptr;
         cudaGraphExec_t exec = nullptr;
     };
@@ -1385,10 +1388,21 @@ struct KimiEngine {
     void post_attn_prefetch(const LoadedLayer& L, uint32_t pf_cap, const void*& p, uint32_t& bytes) const;
     void record_moe_ffn_tail(const LoadedLayer& L, uint32_t l, cudaStream_t st, uint32_t rows, uint32_t max_groups,
                              __nv_bfloat16* prefix_ptr, const void* pf_next_attn, uint32_t pf_next_attn_b,
-                             ProfileAcc* prof, cudaEvent_t& e_cur, bool allow_routed_fuse = true);
+                             ProfileAcc* prof, cudaEvent_t& e_cur, bool allow_routed_fuse = true
+#if KIMI_C1_SHORT_UNFUSED
+                             , bool short_decode = false
+#endif
+                             );
+#if KIMI_C1_SHORT_UNFUSED_CHECK
+    uint8_t* short_ref = nullptr;  // [12, 3584] quantized bytes followed by [12, 112] scales
+    unsigned long long* short_counts = nullptr;  // bytes checked, differing bytes
+    unsigned long long short_last_bytes = 0;
+    unsigned long long short_steps = 0;
+    bool short_check_report(bool release, bool launched = true);
+#endif
     void record_pass(cudaStream_t st, uint32_t max_m, uint32_t max_groups,
                      bool inplace_kda, bool tree_mla, bool with_head,
-                     ProfileAcc* prof = nullptr, bool with_greedy_argmax = true);
+                     ProfileAcc* prof = nullptr, bool with_greedy_argmax = true, bool short_decode = false);
     KimiFastStatus apply_gumbel_sampling_if_needed(const uint64_t* abs_positions, uint32_t M, cudaStream_t st);
     KimiFastStatus enqueue_extract_logprobs(
         const uint32_t* row_indices, const uint32_t* d_winners, uint32_t count, uint32_t top_k, cudaStream_t st);
@@ -1402,12 +1416,13 @@ struct KimiEngine {
     KimiFastStatus finalize_logprobs_synced(
         uint32_t count, const uint32_t* row_top_ks, const uint32_t* chosen_tokens,
         std::vector<KimiTokenLogprob>* out_vec);
-    KimiFastStatus run_profiled_pass(uint32_t active_m, bool inplace_kda, bool tree_mla, bool with_greedy_argmax);
+    KimiFastStatus run_profiled_pass(uint32_t active_m, bool inplace_kda, bool tree_mla, bool with_greedy_argmax, bool short_decode = false);
     bool capture_one(cudaGraph_t& g, cudaGraphExec_t& ge, uint32_t max_m, uint32_t max_groups,
-                     bool inplace_kda, bool tree_mla, bool with_head, bool with_greedy_argmax = true);
+                     bool inplace_kda, bool tree_mla, bool with_head, bool with_greedy_argmax = true, bool short_decode = false);
+    bool capture_verify_bucket(StaticGraph& slot, uint32_t cap, bool inplace, bool gumbel);
     bool capture_graphs();
     bool ensure_prefill_graph_synced();
-    bool ensure_static_graph_synced(uint32_t active_rows, bool inplace_m1, bool is_gumbel, cudaGraphExec_t* out_ge);
+    bool ensure_static_graph_synced(uint32_t active_rows, bool inplace_m1, bool is_gumbel, cudaGraphExec_t* out_ge, bool short_decode = false);
     KimiFastStatus run_dynamic_ctx_v6_pass(const KimiStepState& eff_state, bool with_head);
 
     // Chunked & sharded prefill (src/engine_prefill.cu)

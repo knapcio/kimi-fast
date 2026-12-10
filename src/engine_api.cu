@@ -1,5 +1,6 @@
 // engine_api.cu — KimiEngine lifecycle/allocation, single-stream/batch dispatch & C ABI entrypoints
 #include "engine_state.h"
+#include "short_routed.cuh"
 #include "spec_horizon.hpp"
 #include "dspark_passes.h"
 #include "../sched_v7/prefill_pick.h"
@@ -60,6 +61,9 @@ KimiEngine::~KimiEngine() {
     if (comm) { kimi_comm_v5_shutdown(comm); comm = nullptr; }
     for (auto& mode : verify_graphs) {
         for (auto& slot : mode) {
+#if KIMI_C1_SHORT_UNFUSED
+            if (slot.short_exec) cudaGraphExecDestroy(slot.short_exec);
+#endif
             if (slot.exec) cudaGraphExecDestroy(slot.exec);
             if (slot.graph) cudaGraphDestroy(slot.graph);
         }
@@ -255,6 +259,11 @@ bool KimiEngine::alloc_activations_and_state(uint32_t max_ctx_tokens) {
     d_lp_local_shards  = static_cast<KimiLogprobShard*>(bump(KIMI_MAX_DECODE_M * sizeof(KimiLogprobShard)));
     d_lp_all_shards    = static_cast<KimiLogprobShard*>(bump(KIMI_TP_RANKS * KIMI_MAX_DECODE_M * sizeof(KimiLogprobShard)));
     if (!d_gumbel_pairs_f64 || !d_lp_all_shards) return false;
+#if KIMI_C1_SHORT_UNFUSED_CHECK
+    short_ref = static_cast<uint8_t*>(bump(kShortRefBytes));
+    short_counts = static_cast<unsigned long long*>(bump(2 * sizeof(*short_counts)));
+    if (!short_ref || !short_counts) return false;
+#endif
 
     // GPU-local KDA state arena (69 KDA layers, v7 Log-Structured Tree-KDA saves 1.05 GiB/rank!) + zero-copy ctx_v6 pools!
     uint32_t n_kda = 0, n_mla = 0;
@@ -1233,6 +1242,9 @@ struct EngineInit {
         // fingerprint separates it (startup_digest_fingerprint_input).
 #if KIMI_MOE_DOWN_Q1417
         local_d.config_flags |= kimi::kStartupConfigMoeDownQ1417;
+#endif
+#if KIMI_C1_SHORT_UNFUSED_CHECK
+        local_d.config_flags |= kimi::kStartupConfigShortUnfusedCheck;
 #endif
         if (KIMI_PREFILL_ONE_PASS_FORCE_REDO) {
             local_d.config_flags |= kimi::kStartupConfigOnePassForceRedo |
@@ -2586,21 +2598,25 @@ KimiFastStatus exec_verify_local(kimi::KimiEngine* eng, const KimiStepState* hos
             eng->has_pending_tree_commit = true;
         } else {
             cudaGraphExec_t ge = nullptr;
-            if (!eng->ensure_static_graph_synced(eff_state.active_rows, use_m1_inplace, is_gumbel, &ge)) {
+            const bool short_decode = KIMI_C1_SHORT_UNFUSED &&
+                kimi::short_decode_shape(1u, false, eff_state.active_rows, eff_state.kv_len);
+            if (!eng->ensure_static_graph_synced(eff_state.active_rows, use_m1_inplace, is_gumbel, &ge, short_decode)) {
                 return KIMI_FAST_ERR_CUDA;
             }
             bool do_profile = (eng->profile_on && !eng->profile_done && eng->cfg.rank == 0u &&
                                eng->profile_step_cnt == 3u);
             if (eng->profile_on && !eng->profile_done && eng->cfg.rank == 0u) eng->profile_step_cnt++;
+            KimiFastStatus launch_rc = KIMI_FAST_OK;
             if (do_profile) {
-                KimiFastStatus prc = eng->run_profiled_pass(eff_state.active_rows, use_m1_inplace, !use_m1_inplace, !is_gumbel);
+                launch_rc = eng->run_profiled_pass(eff_state.active_rows, use_m1_inplace, !use_m1_inplace, !is_gumbel, short_decode);
                 eng->profile_done = true;
-                if (prc != KIMI_FAST_OK) return prc;
-            } else {
-                if (cudaGraphLaunch(ge, eng->stream_main) != cudaSuccess) {
-                    return KIMI_FAST_ERR_CUDA;
-                }
+            } else if (cudaGraphLaunch(ge, eng->stream_main) != cudaSuccess) {
+                launch_rc = KIMI_FAST_ERR_CUDA;
             }
+#if KIMI_C1_SHORT_UNFUSED_CHECK
+            if (short_decode && !eng->short_check_report(false, launch_rc == KIMI_FAST_OK)) return KIMI_FAST_ERR_CUDA;
+#endif
+            if (launch_rc != KIMI_FAST_OK) return launch_rc;
             eng->last_verify_tap_preproj = eng->dspark_tap_overlap_active_for_pass(true);
             if (use_m1_inplace) {
                 for (size_t i = 0; i < eng->ctx_pools.size(); i++) {
@@ -5175,6 +5191,9 @@ int32_t exec_batch_release_local(kimi::KimiEngine* eng, uint32_t seq_id) {
     if (!eng || !eng->sched) return KIMI_BATCH_ERR_STATE;
 #if KIMI_REMOTE_KV_CACHE
     eng->rkv_ticket.release(seq_id);  // its pages and its id may come back with other rows
+#endif
+#if KIMI_C1_SHORT_UNFUSED_CHECK
+    if (!eng->short_check_report(true)) return KIMI_BATCH_ERR_CUDA;
 #endif
 #if KIMI_REMOTE_KV_CACHE_CHECK
     if (eng->rkv_check_report("release", true) != KIMI_FAST_OK) return KIMI_BATCH_ERR_CUDA;

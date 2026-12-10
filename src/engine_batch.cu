@@ -1,5 +1,6 @@
 // engine_batch.cu — Continuous batching, sched_v7 sync, sharded KV & Unique-Union compact RDMA
 #include "engine_state.h"
+#include "short_routed.cuh"
 #include "../comm_v5/comm_decode_v5.cuh"
 
 #include <cuda.h>
@@ -3659,6 +3660,11 @@ struct BatchStep {
     uint32_t lp_cnt{};
     uint32_t lp_max_k{};
 
+#if KIMI_C1_SHORT_UNFUSED
+    bool short_decode() const {
+        return short_decode_shape(S, batch.seqs[0].is_prefill, B, seq_prev_pos[0]);
+    }
+#endif
     bool use_decode_gemv{};
     bool capture_taps{};
     bool all_decode{};
@@ -4629,6 +4635,10 @@ struct BatchStep {
                                (has_tree_spec ? (1u << 5u) : 0u) |
                                (capture_taps  ? (1u << 6u) : 0u);
 
+#if KIMI_C1_SHORT_UNFUSED
+            // For a cached all-decode plan these are already key dimensions: S, row bucket and any_dsa.
+            key.flags_bits |= uint32_t(short_decode()) << 7u;
+#endif
             for (auto& e : engine.batch_graphs) {
                 if (e.key == key) { launch_match = &e; break; }
             }
@@ -4731,6 +4741,11 @@ struct BatchStep {
             }
         }
 
+#if KIMI_C1_SHORT_UNFUSED_CHECK
+        if (short_decode()) {
+            if (!engine.short_check_report(false)) return fail_fast_closed(KIMI_BATCH_ERR_CUDA, "short_check");
+        } else
+#endif
         if (cudaStreamSynchronize(st) != cudaSuccess) return fail_fast_closed(KIMI_BATCH_ERR_CUDA, "post_fwd_sync");
         if (engine.comm && kimi_comm_v5_get_error(engine.comm) != COMM_V5_OK) return KIMI_BATCH_ERR_RDMA;
         // Stream is synchronized: deterministically drain all completed prior-step GPU epoch events
@@ -5836,9 +5851,20 @@ struct BatchStep::Recorder {
             uint32_t pf_bytes = std::min(DECODE_L2_PREFETCH_BYTES, L.up_count * KIMI_ROUTED_HIDDEN);
             turbo_l2_prefetch_target(pf_upw, pf_bytes);
             if (fuse_routed && step.use_decode_gemv) {
+#if KIMI_C1_SHORT_UNFUSED
+                RoutedPartials routed{engine.comm_mem, engine.moe_partials, ba.readback->router_ids, moe_wht,
+                                      ba.moe_f32, ba.ms_ar_f32, L.routed_norm, ba.routed_fp8, ba.routed_sc,
+                                      d_bs, B_grid, st};
+#if KIMI_C1_SHORT_UNFUSED_CHECK
+                routed.ref = engine.short_ref;
+                routed.counts = engine.short_counts;
+#endif
+                routed.launch(step.short_decode(), engine.cms_bf16, pf_upw, pf_bytes);
+#else
                 routed_ms_fused(L.routed_norm, engine.moe_partials, ba.readback->router_ids,
                                 moe_dec_postwht_mask(moe_wht), 0u, B_grid, d_bs ? &d_bs->active_rows : nullptr,
                                 pf_upw, pf_bytes);
+#endif
             } else if (!fuse_routed) {
                 // Only without TP6 MoE blobs (the routed output is a memset 0): stays on the FP32 wire in every mode.
                 for (uint32_t off = 0; off < B_grid; off += KIMI_MAX_DECODE_M)

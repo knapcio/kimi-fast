@@ -93,6 +93,9 @@ constexpr uint32_t kStartupConfigMoeDownQ1417 = 1u << 7;
 constexpr uint32_t kStartupFingerprintMoeDownQ1417Bit = 30u;
 static_assert(kStartupFingerprintMoeDownQ1417Bit != 28u && kStartupFingerprintMoeDownQ1417Bit != 29u,
               "the Q14.17 fingerprint bit must not alias a live sched_ready bit");
+// The short-path check build (KIMI_C1_SHORT_UNFUSED_CHECK) runs a second routed collective on the same slot. Wire
+// sequence only, so it stays out of the NVMe fingerprint.
+constexpr uint32_t kStartupConfigShortUnfusedCheck = 1u << 5;
 
 constexpr size_t kStartupDigestFingerprintBytes = offsetof(StartupDigest, horizon_step_ms_bits);
 static_assert(kStartupDigestFingerprintBytes == 136u, "the NVMe fingerprint covers exactly the KIMIV807 layout");

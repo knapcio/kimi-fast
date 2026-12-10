@@ -32,6 +32,11 @@
 #include "kimi_comm_v5.h"
 #include "comm_decode_v5.cuh"
 
+#if KIMI_C1_SHORT_UNFUSED
+#include "../src/short_routed.cuh"
+#include <chrono>
+#include <limits>
+#endif
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
 
@@ -1342,9 +1347,291 @@ void real_pack_suite(const char* path, const Bufs& b, std::mt19937& rng, std::ve
     ::close(fd);
 }
 
+#if KIMI_C1_SHORT_UNFUSED
+constexpr uint32_t scales_per_row = W / 32u;
+constexpr uint32_t short_rows = 12u;
+constexpr uint32_t routed_slot = COMM_V5_SLOT_MOE_SHARED_AR;
+
+struct RoutedRank {
+    CommV5DevMem mem;
+    cudaStream_t stream;
+    float *partials, *fold, *sum;
+    uint32_t *ids, *signs;
+    uint8_t* output;
+};
+
+void init_routed_rank(RoutedRank& b, CommV5SimMesh* mesh, unsigned rank) {
+    b.mem = kimi_comm_v5_sim_dev_mem(mesh, rank);
+    CK(cudaStreamCreateWithFlags(&b.stream, cudaStreamNonBlocking));
+    std::mt19937 rng(1857u + rank);
+    std::vector<uint32_t> ids(short_rows * K), signs(scales_per_row);
+    std::vector<float> partials(ids.size() * W);
+    for (auto& mask : signs) mask = rng();
+    for (size_t i = 0; i < ids.size(); ++i) {
+        ids[i] = (i % 7 == 0) ? E : rng() % E;
+        for (unsigned c = 0; c < W; ++c) {
+            partials[i * W + c] = ids[i] == E ? std::numeric_limits<float>::quiet_NaN() :
+                std::ldexp(float(int(rng() % 65536u) - 32768), -int(5u + rng() % 22u));
+        }
+    }
+#if KIMI_MOE_DOWN_Q1417
+    // Q14.17 builds: each row's slab holds the Down accumulators (fine lanes, escape lanes and per-block flags), which
+    // the fused collective and the standalone fold both read with moe_dec_q1417_fold; the other words stay poison.
+    for (uint32_t row = 0; row < short_rows; ++row) {
+        float* base = partials.data() + size_t(row) * K * W;
+        for (unsigned c = 0; c < W; ++c) {
+            const int32_t fine = int32_t(rng() % (1u << 22)) - (1 << 21);
+            const int32_t esc  = (rng() % 4u == 0u) ? int32_t(rng() % 129u) - 64 : 0;
+            std::memcpy(base + c, &fine, sizeof(fine));
+            std::memcpy(base + MOE_DEC_Q_ESC_OFF + c, &esc, sizeof(esc));
+        }
+        for (unsigned blk = 0; blk < W / 128u; ++blk) {
+            const uint32_t flag = rng() % 2u;
+            std::memcpy(base + MOE_DEC_Q_FLAG_OFF + blk, &flag, sizeof(flag));
+        }
+    }
+#endif
+    CK(cudaMalloc(&b.partials, partials.size() * sizeof(float)));
+    CK(cudaMalloc(&b.fold, short_rows * W * sizeof(float)));
+    CK(cudaMalloc(&b.sum, short_rows * W * sizeof(float)));
+    CK(cudaMalloc(&b.ids, ids.size() * sizeof(uint32_t)));
+    CK(cudaMalloc(&b.signs, signs.size() * sizeof(uint32_t)));
+    CK(cudaMalloc(&b.output, short_rows * (W + scales_per_row)));
+    CK(cudaMemcpy(b.partials, partials.data(), partials.size() * sizeof(float), cudaMemcpyHostToDevice));
+    CK(cudaMemcpy(b.ids, ids.data(), ids.size() * sizeof(uint32_t), cudaMemcpyHostToDevice));
+    CK(cudaMemcpy(b.signs, signs.data(), signs.size() * sizeof(uint32_t), cudaMemcpyHostToDevice));
+}
+
+enum class FoldMode { fused, unfused, mixed };
+
+struct RoutedCase {
+    RoutedRank (&ranks)[6];
+    CommV5SimMesh* mesh;
+    const __nv_bfloat16* norm;
+    KimiStepState* state;
+
+    cudaGraphExec_t graphs[6][2]{};
+
+    RoutedPartials inputs(const RoutedRank& b, uint32_t rows, const MoeDecodeWht* wht, bool explicit_rows) const {
+        return {b.mem, b.partials, b.ids, wht, b.fold, b.sum, norm, b.output, b.output + rows * W,
+                explicit_rows ? nullptr : state, rows, b.stream};
+    }
+
+    cudaGraph_t capture(const RoutedRank& b, uint32_t rows, bool wht, bool reference,
+                        bool short_decode, bool turbo = false, bool explicit_rows = false) const {
+        MoeDecodeWht layer{};
+        layer.sign_out_mask = wht ? b.signs : nullptr;
+        // The fold only tests magnitude-table presence; its input is already Down partials.
+        layer.mags = reinterpret_cast<const __half*>(b.fold);
+        auto routed = inputs(b, rows, &layer, explicit_rows);
+        const auto* active = routed.state ? &routed.state->active_rows : nullptr;
+        CK(cudaStreamBeginCapture(b.stream, cudaStreamCaptureModeThreadLocal));
+        if (!reference) {
+            routed.launch(short_decode, turbo, nullptr, 0u);
+        } else if (turbo) {
+            kimi_comm_v5_ar_bf16w_routed_norm_quant_fused(&b.mem, b.partials, b.ids, layer.sign_out_mask,
+                nullptr, norm, b.output, routed.scales, nullptr, rows, active, routed_slot, nullptr, 0, b.stream);
+        } else {
+            kimi_comm_v5_ar_f32_routed_norm_quant_fused_postwht(&b.mem, b.partials, b.ids, layer.sign_out_mask,
+                norm, b.output, routed.scales, rows, active, routed_slot, nullptr, 0, b.stream);
+        }
+        cudaGraph_t graph;
+        CK(cudaStreamEndCapture(b.stream, &graph));
+        return graph;
+    }
+
+    // Identify the actual fused kernel in a captured graph, including the BF16-wire variant.
+    static void* single_kernel(cudaGraph_t graph) {
+        size_t count = 0;
+        CK(cudaGraphGetNodes(graph, nullptr, &count));
+        if (count != 1) return nullptr;
+        cudaGraphNode_t node;
+        CK(cudaGraphGetNodes(graph, &node, &count));
+        cudaKernelNodeParams params{};
+        CK(cudaGraphKernelNodeGetParams(node, &params));
+        return params.func;
+    }
+
+    void check_selection() const {
+        struct Case { uint32_t seqs, committed, rows; bool prefill, turbo; unsigned launches; };
+        for (Case c : {Case{1, 0, 4, true, false, 1}, Case{1, 2032, 1, false, false, 3},
+                       Case{1, 2036, 12, false, false, 3}, Case{1, 2037, 12, false, false, 1},
+                       Case{1, 2042, 6, false, true, 1}, Case{2, 4, 6, false, false, 1}}) {
+            const bool select = short_decode_shape(c.seqs, c.prefill, c.rows, c.committed);
+            cudaGraph_t graph = capture(ranks[0], c.rows, true, false, select, c.turbo);
+            size_t count = 0;
+            CK(cudaGraphGetNodes(graph, nullptr, &count));
+            EXPECT(count == c.launches, "unexpected routed launch count");
+            if (c.launches == 1) {
+                cudaGraph_t ref = capture(ranks[0], c.rows, true, true, false, c.turbo);
+                EXPECT(single_kernel(ref) && single_kernel(ref) == single_kernel(graph), "wrong fused wire kernel");
+                CK(cudaGraphDestroy(ref));
+            }
+            CK(cudaGraphDestroy(graph));
+        }
+    }
+
+    void capture_pair(uint32_t rows, uint32_t active, bool wht, bool explicit_rows) {
+        for (unsigned r = 0; r < 6; ++r) {
+            for (unsigned variant = 0; variant < 2; ++variant) {
+                // Capture at the inclusive context boundary with the serving launch bucket.
+                auto graph = capture(ranks[r], rows, wht, variant == 0,
+                                     short_decode_shape(1u, false, active, KIMI_IDX_KEEP - active), false, explicit_rows);
+                size_t count = 0;
+                CK(cudaGraphGetNodes(graph, nullptr, &count));
+                EXPECT(count == (variant == 0 ? 1u : 3u), "unexpected routed launch count");
+                CK(cudaGraphInstantiate(&graphs[r][variant], graph, nullptr, nullptr, 0));
+                CK(cudaGraphDestroy(graph));
+            }
+        }
+    }
+
+    static uint64_t slot_sequence(const CommV5DevMem& mem) {
+        if (!mem.credit_fast || !mem.gpu_ctl) return mem.ctl->decode_slot_seq[routed_slot];
+        uint64_t seq;
+        CK(cudaMemcpy(&seq, &mem.gpu_ctl->decode_slot_seq[routed_slot], sizeof(seq), cudaMemcpyDeviceToHost));
+        return seq;
+    }
+
+    static uint8_t* wire_bank(const CommV5DevMem& mem, uint64_t seq) {
+        return mem.decode_send + (COMM_V5_DECODE_SLOTS + routed_slot * COMM_V5_DECODE_PARITIES +
+                                  (seq & 1u)) * COMM_V5_DECODE_SLOT_BYTES;
+    }
+
+    double run(FoldMode mode) {
+        auto start = std::chrono::steady_clock::now();
+        for (unsigned r = 0; r < 6; ++r) {
+            const bool unfused = mode == FoldMode::unfused || (mode == FoldMode::mixed && r % 2 == 1);
+            CK(cudaGraphLaunch(graphs[r][unfused], ranks[r].stream));
+        }
+        CK(cudaGetLastError());
+        CK(cudaDeviceSynchronize());
+        double us = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - start).count();
+        for (unsigned r = 0; r < 6; ++r) {
+            if (kimi_comm_v5_sim_get_error(mesh, r) != COMM_V5_OK) {
+                std::fprintf(stderr, "routed collective failed on rank %u\n", r);
+                std::exit(2);
+            }
+        }
+        return us;
+    }
+
+    void check(uint32_t rows, uint32_t active, bool wht, bool explicit_rows = false) {
+        const size_t out_bytes = rows * (W + scales_per_row);
+        const size_t wire_bytes = rows * W * sizeof(float);
+        std::vector<uint8_t> reference[6];
+        size_t bad = 0;
+        CK(cudaMemcpy(&state->active_rows, &active, sizeof(active), cudaMemcpyHostToDevice));
+        capture_pair(rows, active, wht, explicit_rows);
+        for (FoldMode mode : {FoldMode::fused, FoldMode::unfused, FoldMode::mixed}) {
+            uint64_t next[6];
+            for (unsigned r = 0; r < 6; ++r) {
+                const auto& b = ranks[r];
+                next[r] = slot_sequence(b.mem) + 1;
+                EXPECT(next[r] == next[0], "routed slot sequences diverged");
+                auto* bank = wire_bank(b.mem, next[r]);
+                if (mode == FoldMode::fused) {
+                    CK(cudaMemset(bank, 0x7f, wire_bytes));
+                } else {
+                    std::vector<uint8_t> poison(reference[r].begin() + out_bytes, reference[r].end());
+                    for (auto& byte : poison) byte ^= 0xffu;
+                    CK(cudaMemcpy(bank, poison.data(), wire_bytes, cudaMemcpyHostToDevice));
+                }
+                CK(cudaMemset(b.output, 0xa5, out_bytes));
+                CK(cudaMemset(b.fold, 0xff, wire_bytes));
+            }
+            CK(cudaDeviceSynchronize());
+            run(mode);
+            for (unsigned r = 0; r < 6; ++r) {
+                const auto& b = ranks[r];
+                std::vector<uint8_t> bytes(out_bytes + wire_bytes);
+                CK(cudaMemcpy(bytes.data(), b.output, out_bytes, cudaMemcpyDeviceToHost));
+                EXPECT(slot_sequence(b.mem) == next[r], "routed slot did not advance exactly once");
+                CK(cudaMemcpy(bytes.data() + out_bytes, wire_bank(b.mem, next[r]),
+                              wire_bytes, cudaMemcpyDeviceToHost));
+                if (mode == FoldMode::fused) {
+                    reference[r] = bytes;
+                    for (size_t i = 0; i < out_bytes; ++i) bad += bytes[i] != reference[0][i];
+                    for (size_t i = active * W; i < rows * W; ++i) bad += bytes[i] != 0xa5;
+                    for (size_t i = rows * W + active * scales_per_row; i < out_bytes; ++i) bad += bytes[i] != 0xa5;
+                    for (size_t i = out_bytes + active * W * sizeof(float); i < bytes.size(); ++i) bad += bytes[i] != 0;
+                } else {
+                    for (size_t i = 0; i < bytes.size(); ++i) bad += bytes[i] != reference[r][i];
+                }
+            }
+        }
+        std::vector<double> fused, unfused;
+        for (int i = 0; i < 18; ++i) {
+            double f = run(FoldMode::fused);
+            double u = run(FoldMode::unfused);
+            if (i >= 3) { fused.push_back(f); unfused.push_back(u); }
+        }
+        std::sort(fused.begin(), fused.end());
+        std::sort(unfused.begin(), unfused.end());
+        std::printf("rows=%u active=%u post_wht=%d explicit_rows=%d mismatches=%zu fused_us=%.2f unfused_us=%.2f\n",
+                    rows, active, int(wht), int(explicit_rows), bad, fused[7], unfused[7]);
+        EXPECT(bad == 0, "short routed parity failed");
+        for (auto& pair : graphs) {
+            for (auto exec : pair) CK(cudaGraphExecDestroy(exec));
+        }
+    }
+};
+
+int test_short_unfused() {
+    CommV5SimMesh* mesh = nullptr;
+    if (kimi_comm_v5_sim_create(6, 256u * 1024u, 0, COMM_V5_DEFAULT_SINGLE_RAIL, &mesh) != COMM_V5_OK) {
+        std::fprintf(stderr, "cannot create six-rank SimMesh\n");
+        return 2;
+    }
+    RoutedRank ranks[6]{};
+    int device, sms;
+    CK(cudaGetDevice(&device));
+    CK(cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, device));
+    for (unsigned r = 0; r < 6; ++r) {
+        init_routed_rank(ranks[r], mesh, r);
+        // The fused kernel admits two waiting CTAs per SM (six 16-CTA grids on GB10).
+        ranks[r].mem.max_wait_ctas = std::min(16, std::max(1, 2 * sms / 6));
+    }
+    std::vector<__nv_bfloat16> weights(W);
+    for (unsigned c = 0; c < W; ++c) weights[c] = __float2bfloat16_rn(0.7f + 0.008f * float(c % 101u));
+    __nv_bfloat16* norm;
+    KimiStepState* state;
+    CK(cudaMalloc(&norm, W * sizeof(*norm)));
+    CK(cudaMalloc(&state, sizeof(*state)));
+    CK(cudaMemcpy(norm, weights.data(), W * sizeof(*norm), cudaMemcpyHostToDevice));
+    RoutedCase bench{ranks, mesh, norm, state};
+    bench.check_selection();
+    for (bool wht : {false, true}) {
+        for (uint32_t m = 1; m <= short_rows; ++m) bench.check(m, m, wht, true);
+        bench.check(1u, 1u, wht);
+        uint32_t first = 1u;
+        for (uint32_t rows : {4u, 6u, 8u, 10u, 12u}) {
+            for (uint32_t active = rows == 8u ? 1u : first; active <= rows; ++active) bench.check(rows, active, wht);
+            first = rows + 1;
+        }
+    }
+    for (auto& b : ranks) {
+        CK(cudaFree(b.partials)); CK(cudaFree(b.ids)); CK(cudaFree(b.signs));
+        CK(cudaFree(b.fold)); CK(cudaFree(b.sum)); CK(cudaFree(b.output));
+        CK(cudaStreamDestroy(b.stream));
+    }
+    CK(cudaFree(norm)); CK(cudaFree(state));
+    kimi_comm_v5_sim_destroy(mesh);
+    return g_fail != 0;
+}
+#endif
+
 }  // namespace
 
 int main(int argc, char** argv) {
+    if (argc == 2 && std::strcmp(argv[1], "--short-unfused") == 0) {
+#if KIMI_C1_SHORT_UNFUSED
+        return test_short_unfused();
+#else
+        std::puts("[SKIP] short routed parity (KIMI_C1_SHORT_UNFUSED=0)");
+        return 77;
+#endif
+    }
     const char* pack_path = nullptr;
     const char* dump_path = nullptr;
     const char* check_path = nullptr;
