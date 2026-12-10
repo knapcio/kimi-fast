@@ -169,7 +169,9 @@ bool packed_test_replay(PackedWorkspace& ws, const kimi::LoadedLayer& layer, cud
         fill_rand_bf16(lat, 10201u, 0.25f);
         std::fill(gates.begin(), gates.end(), 0.1f);
         if (mode == 1) std::fill_n(lat.begin() + (a - 1) * width, width, __float2bfloat16(1e-5f));
-        if (mode == 2) std::fill_n(gates.begin() + (a + 3) * KIMI_TOP_K, KIMI_TOP_K, 5000.0f);
+        // The post-WHT guard checks the weighted contribution. An infinite gate
+        // makes it nonfinite even for a zero activation, independent of the weights.
+        if (mode == 2) std::fill_n(gates.begin() + (a + 3) * KIMI_TOP_K, KIMI_TOP_K, INFINITY);
         CHECK_CUDA(cudaMemcpy(ws.down_lat, lat.data(), lat.size() * 2, cudaMemcpyHostToDevice));
         CHECK_CUDA(cudaMemcpy(ws.topk_gates, gates.data(), gates.size() * 4, cudaMemcpyHostToDevice));
         for (uint32_t r : {0u, a}) {
