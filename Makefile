@@ -81,9 +81,10 @@ LDFLAGS   := -L$(CUDA_LIB) -lcuda -libverbs -lpthread -lgomp
 #        c_ms read one value per column. Other arithmetic: StartupDigest config_flags bit 7 and the NVMe fingerprint;
 #        comm_v5 is rebuilt with it; default 0)
 #   make EXTRA_CXXFLAGS=-DKIMI_PREFILL_GROUP_PARALLEL=1 (routed MoE prefill: group the chunk's pairs by expert with three
-#        multi-CTA kernels instead of one CTA; byte-identical outputs, so no StartupDigest bit; default 0;
-#        prefill_v7/moe_prefill_v7.cuh. Add -DKIMI_PREFILL_GROUP_PARALLEL_CHECK=1 for the debug build that also runs the
-#        single-CTA kernel on every launch and compares all outputs on the device: "[group-check]" lines on stderr)
+#        multi-CTA kernels instead of one CTA; byte-identical layer outputs (only the row order inside an expert's
+#        list differs, which no consumer reads), so no StartupDigest bit; default 0; prefill_v7/moe_prefill_v7.cuh.
+#        Add -DKIMI_PREFILL_GROUP_PARALLEL_CHECK=1 for the debug build that also runs the single-CTA kernel on every
+#        launch and checks both forms on the device, order-free: "[group-check]" lines on stderr)
 #   make EXTRA_CXXFLAGS="-DKIMI_PREFILL_TILE_REUSE=1 -DKIMI_PREFILL_DOWN_TRANSPOSED=1" (prefill MoE: FC1 scales the
 #        x_wht tile once per kb in SMEM / Down issues Q14.17 updates as 128 B token-row segments; byte-identical
 #        outputs, so no StartupDigest bit; default 0 each; prefill_v7/Makefile, test_prefill_v7 tests 12-14)

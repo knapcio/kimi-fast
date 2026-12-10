@@ -63,6 +63,7 @@ static constexpr size_t GROUP_PART_WORDS = size_t(GROUP_MAX_CTAS) * KIMI_EXPERTS
 #endif
 #if KIMI_PREFILL_GROUP_PARALLEL_CHECK
 static constexpr uint32_t GROUP_REF_TILES = MOE_V7_MAX_TILES_32;  // >= BM=80 Down tiles (65536 / 80 + 896)
+static constexpr size_t   GROUP_MARK_WORDS = size_t(MOE_V7_MAX_PAIRS) + 4u;  // claim bits + one launch's results
 #endif
 
 #if KIMI_PREFILL_GROUP_PARALLEL
@@ -71,7 +72,7 @@ static size_t group_scratch_bytes() {
 #if KIMI_PREFILL_GROUP_PARALLEL_CHECK
     b += size_t(MOE_V7_MAX_PAIRS) * (2ull * sizeof(uint32_t) + sizeof(float)) +
          2ull * GROUP_REF_TILES * sizeof(MoeV7Tile) + size_t(MOE_V7_MAX_TILES) * sizeof(MoeV7SbDesc) +
-         4ull * sizeof(uint32_t);
+         4ull * sizeof(uint32_t) + GROUP_MARK_WORDS * sizeof(uint32_t);
 #endif
     return b;
 }
@@ -85,7 +86,8 @@ static bool group_scratch_alloc(MoeV7Scratch& s) {
         cudaMalloc(&s.ref_tiles_dn,    GROUP_REF_TILES * sizeof(MoeV7Tile))      != cudaSuccess ||
         cudaMalloc(&s.ref_tiles_fc1,   GROUP_REF_TILES * sizeof(MoeV7Tile))      != cudaSuccess ||
         cudaMalloc(&s.ref_sbs,         MOE_V7_MAX_TILES * sizeof(MoeV7SbDesc))   != cudaSuccess ||
-        cudaMalloc(&s.ref_num_tiles,   4ull * sizeof(uint32_t))                  != cudaSuccess) {
+        cudaMalloc(&s.ref_num_tiles,   4ull * sizeof(uint32_t))                  != cudaSuccess ||
+        cudaMalloc(&s.ref_mark,        GROUP_MARK_WORDS * sizeof(uint32_t))      != cudaSuccess) {
         return false;
     }
 #endif
@@ -161,6 +163,7 @@ void MoeV7Scratch::free() {
     sf(ref_tiles_fc1);
     sf(ref_sbs);
     sf(ref_num_tiles);
+    sf(ref_mark);
 #endif
     tile_out_rows = 0u;
     total_bytes   = 0u;
@@ -568,7 +571,8 @@ void moe_v7_group_hybrid_kernel(
 }
 
 #if KIMI_PREFILL_GROUP_PARALLEL
-// Multi-CTA grouping, byte-identical to moe_v7_group_hybrid_kernel. Within one expert the pairs are listed in
+// Multi-CTA grouping: the same counts, tiles, super-batches and per-expert pair sets as moe_v7_group_hybrid_kernel.
+// Within one expert the pairs are listed in
 // ascending pair index p = row * 16 + slot: CTA b's pairs precede CTA b + 1's (column prefix over CTAs), warp w's
 // precede warp w + 1's (prefix over warps), a lane's 8 pairs are visited in order, and the lanes of one visit are
 // ranked by lane index with __match_any_sync (no atomic decides an order).
@@ -813,12 +817,18 @@ void moe_v7_group_scatter_kernel(
 #endif  // KIMI_PREFILL_GROUP_PARALLEL
 
 #if KIMI_PREFILL_GROUP_PARALLEL_CHECK
+// Check build. Order-free metadata (counts, FC1 / Down tiles, super-batches) must be byte-equal between the two
+// forms. The order of pairs inside one expert's list is not compared: the single-CTA kernel ranks the lanes of one
+// visit with a shared-memory atomic, and no consumer depends on that order. Instead each form's lists must hold
+// exactly the expert's (row, gate) pairs (a permutation, checked by claiming every pair once) and each form's
+// pair_loc must send every pair to a slot of its own list that holds it.
 struct GroupCheckCounters {
-    unsigned long long calls;       // grouping launches compared
-    unsigned long long words;       // 32-bit output words compared
-    unsigned long long bad_words;   // words that differ
-    unsigned long long bad_calls;   // launches with at least one differing word
-    uint32_t           first_field; // first differing launch: output, word index, M
+    unsigned long long calls;        // grouping launches checked
+    unsigned long long words;        // 32-bit words checked
+    unsigned long long bad_words;    // words that fail a check
+    unsigned long long bad_calls;    // launches with at least one failing word
+    unsigned long long order_words;  // information: list words that differ only by the order inside an expert
+    uint32_t           first_field;  // first failing launch: field | form << 3, word index, M
     uint32_t           first_index;
     uint32_t           first_m;
     uint32_t           pad;
@@ -829,57 +839,126 @@ enum : uint32_t {
     GROUP_FIELD_COUNTS = 0u, GROUP_FIELD_FC1_TILES, GROUP_FIELD_DOWN_TILES, GROUP_FIELD_SBS,
     GROUP_FIELD_SORTED_TOK, GROUP_FIELD_SORTED_GATE, GROUP_FIELD_PAIR_LOC, GROUP_FIELD_N
 };
+static constexpr uint32_t GROUP_FIELD_META_N = GROUP_FIELD_SORTED_TOK;  // fields compared byte for byte
 
 struct GroupCheckArgs {
-    const uint32_t* a[GROUP_FIELD_N];  // reference (single-CTA) outputs
+    const uint32_t* a[GROUP_FIELD_N];  // single-CTA outputs
     const uint32_t* b[GROUP_FIELD_N];  // multi-CTA outputs
-    const MoeV7Tile* ref_tiles_dn;     // bounds the pair lists
-    uint32_t total_pairs;
-    uint32_t M;
+    const MoeV7Tile* ref_tiles_dn;     // slot -> expert, and the number of listed pairs
+    const uint32_t*  topk_ids;
+    const uint32_t*  topk_gate_bits;
+    uint32_t*        mark;             // [65536] claim bits, zero before the launch
+    uint32_t*        launch;           // [3] this launch: failing words, first failure, order-only words
+    uint32_t         total_pairs;
+    uint32_t         M;
 };
 
-static constexpr uint32_t GROUP_CHECK_THREADS = 1024u;
+static constexpr uint32_t GROUP_CHECK_CTAS    = 32u;
+static constexpr uint32_t GROUP_CHECK_THREADS = 256u;
 
-// Compares every output word of the two forms; the compared ranges come from the reference counts.
-__global__ __launch_bounds__(GROUP_CHECK_THREADS, 1)
+// Expert of list slot s: the Down tile whose rows contain it (tiles are in slot order).
+__device__ __forceinline__ uint32_t group_slot_expert(const MoeV7Tile* t, uint32_t n, uint32_t s) {
+    uint32_t lo = 0u, hi = n;
+    while (hi - lo > 1u) {
+        const uint32_t mid = (lo + hi) >> 1u;
+        if (t[mid].start_off <= s) lo = mid; else hi = mid;
+    }
+    return t[lo].expert_id;
+}
+
+__device__ __forceinline__ uint32_t group_check_n_pairs(const GroupCheckArgs& g) {
+    const uint32_t n_dn = g.a[GROUP_FIELD_COUNTS][1];
+    return (n_dn > 0u) ? (g.ref_tiles_dn[n_dn - 1u].start_off + g.ref_tiles_dn[n_dn - 1u].nr) : 0u;
+}
+
+__global__ __launch_bounds__(GROUP_CHECK_THREADS)
 void moe_v7_group_check_kernel(GroupCheckArgs g)
 {
-    __shared__ uint32_t sm_bad, sm_first;
-    const uint32_t tid = threadIdx.x;
-    if (tid == 0u) { sm_bad = 0u; sm_first = 0xFFFFFFFFu; }
-    __syncthreads();
-    const uint32_t* cnt = g.a[GROUP_FIELD_COUNTS];
-    const uint32_t n_dn = cnt[1];
-    const uint32_t n_pairs = (n_dn > 0u) ? (g.ref_tiles_dn[n_dn - 1u].start_off + g.ref_tiles_dn[n_dn - 1u].nr) : 0u;
-    uint32_t n[GROUP_FIELD_N];
-    n[GROUP_FIELD_COUNTS]      = 3u;
-    n[GROUP_FIELD_FC1_TILES]   = cnt[0] * 4u;
-    n[GROUP_FIELD_DOWN_TILES]  = n_dn * 4u;
-    n[GROUP_FIELD_SBS]         = (g.a[GROUP_FIELD_SBS] != nullptr) ? cnt[2] * 6u : 0u;
-    n[GROUP_FIELD_SORTED_TOK]  = n_pairs;
-    n[GROUP_FIELD_SORTED_GATE] = n_pairs;
-    n[GROUP_FIELD_PAIR_LOC]    = (g.a[GROUP_FIELD_PAIR_LOC] != nullptr) ? g.total_pairs : 0u;
-    uint32_t words = 0u;
+    const uint32_t gtid   = blockIdx.x * GROUP_CHECK_THREADS + threadIdx.x;
+    const uint32_t stride = gridDim.x * GROUP_CHECK_THREADS;
+    const uint32_t* cnt   = g.a[GROUP_FIELD_COUNTS];
+    const uint32_t n_dn   = cnt[1];
+    const uint32_t n_pairs = group_check_n_pairs(g);
+    uint32_t bad = 0u, first = 0xFFFFFFFFu, order = 0u;
+    auto fail = [&](uint32_t code, uint32_t i) {
+        bad++;
+        first = min(first, (code << 24u) | min(i, 0xFFFFFFu));
+    };
+
+    uint32_t n[GROUP_FIELD_META_N];
+    n[GROUP_FIELD_COUNTS]     = 3u;
+    n[GROUP_FIELD_FC1_TILES]  = cnt[0] * 4u;
+    n[GROUP_FIELD_DOWN_TILES] = n_dn * 4u;
+    n[GROUP_FIELD_SBS]        = (g.a[GROUP_FIELD_SBS] != nullptr) ? cnt[2] * 6u : 0u;
 #pragma unroll
-    for (uint32_t f = 0u; f < GROUP_FIELD_N; f++) {
-        words += n[f];
-        for (uint32_t i = tid; i < n[f]; i += GROUP_CHECK_THREADS) {
-            if (g.a[f][i] != g.b[f][i]) {
-                atomicAdd(&sm_bad, 1u);
-                atomicMin(&sm_first, (f << 24u) | min(i, 0xFFFFFFu));
-            }
+    for (uint32_t f = 0u; f < GROUP_FIELD_META_N; f++) {
+        for (uint32_t i = gtid; i < n[f]; i += stride) {
+            if (g.a[f][i] != g.b[f][i]) fail(f, i);
         }
     }
-    __syncthreads();
-    if (tid != 0u) return;
+
+#pragma unroll
+    for (uint32_t form = 0u; form < 2u; form++) {
+        const uint32_t* tok  = form ? g.b[GROUP_FIELD_SORTED_TOK] : g.a[GROUP_FIELD_SORTED_TOK];
+        const uint32_t* gate = form ? g.b[GROUP_FIELD_SORTED_GATE] : g.a[GROUP_FIELD_SORTED_GATE];
+        const uint32_t* loc  = form ? g.b[GROUP_FIELD_PAIR_LOC] : g.a[GROUP_FIELD_PAIR_LOC];
+        const uint32_t claim = 1u << form;
+        for (uint32_t s = gtid; s < n_pairs; s += stride) {
+            const uint32_t e = group_slot_expert(g.ref_tiles_dn, n_dn, s);
+            const uint32_t r = tok[s];
+            bool found = false;
+            for (uint32_t k = 0u; k < KIMI_TOP_K && r < g.M && !found; k++) {
+                const uint32_t p = r * KIMI_TOP_K + k;
+                if (g.topk_ids[p] == e && g.topk_gate_bits[p] == gate[s]) {
+                    found = (atomicOr(&g.mark[p], claim) & claim) == 0u;
+                }
+            }
+            if (!found) fail(GROUP_FIELD_SORTED_TOK | (form << 3u), s);
+            if (form == 0u && (g.a[GROUP_FIELD_SORTED_TOK][s] != g.b[GROUP_FIELD_SORTED_TOK][s] ||
+                               g.a[GROUP_FIELD_SORTED_GATE][s] != g.b[GROUP_FIELD_SORTED_GATE][s])) {
+                order++;
+            }
+        }
+        if (loc == nullptr) continue;
+        const uint32_t slot_claim = 4u << form;
+        for (uint32_t p = gtid; p < g.total_pairs; p += stride) {
+            const uint32_t e = g.topk_ids[p];
+            const uint32_t v = loc[p];
+            bool ok;
+            if (e >= KIMI_EXPERTS) {
+                ok = (v == 0xFFFFFFFFu);
+            } else {
+                ok = v < n_pairs && tok[v] == p / KIMI_TOP_K && gate[v] == g.topk_gate_bits[p] &&
+                     group_slot_expert(g.ref_tiles_dn, n_dn, v) == e &&
+                     (atomicOr(&g.mark[v], slot_claim) & slot_claim) == 0u;
+            }
+            if (!ok) fail(GROUP_FIELD_PAIR_LOC | (form << 3u), p);
+        }
+    }
+
+    if (gtid == 0u) {
+        const uint32_t words = 3u + n[GROUP_FIELD_FC1_TILES] + n[GROUP_FIELD_DOWN_TILES] + n[GROUP_FIELD_SBS] +
+                               4u * n_pairs + ((g.a[GROUP_FIELD_PAIR_LOC] != nullptr) ? 2u * g.total_pairs : 0u);
+        atomicAdd(&g_group_check.words, (unsigned long long)words);
+    }
+    if (bad != 0u) {
+        atomicAdd(&g.launch[0], bad);
+        atomicMin(&g.launch[1], first);
+    }
+    if (order != 0u) atomicAdd(&g.launch[2], order);
+}
+
+// Folds one launch's results into the cumulative counters.
+__global__ void moe_v7_group_check_fold_kernel(const uint32_t* __restrict__ launch, uint32_t M)
+{
     atomicAdd(&g_group_check.calls, 1ull);
-    atomicAdd(&g_group_check.words, (unsigned long long)words);
-    if (sm_bad == 0u) return;
-    atomicAdd(&g_group_check.bad_words, (unsigned long long)sm_bad);
+    atomicAdd(&g_group_check.order_words, (unsigned long long)launch[2]);
+    if (launch[0] == 0u) return;
+    atomicAdd(&g_group_check.bad_words, (unsigned long long)launch[0]);
     if (atomicAdd(&g_group_check.bad_calls, 1ull) == 0ull) {
-        g_group_check.first_field = sm_first >> 24u;
-        g_group_check.first_index = sm_first & 0xFFFFFFu;
-        g_group_check.first_m     = g.M;
+        g_group_check.first_field = launch[1] >> 24u;
+        g_group_check.first_index = launch[1] & 0xFFFFFFu;
+        g_group_check.first_m     = M;
     }
 }
 #endif  // KIMI_PREFILL_GROUP_PARALLEL_CHECK
@@ -2878,10 +2957,17 @@ void launch_group_stage(const GroupStageArgs& g, MoeV7Scratch& sc, cudaStream_t 
         reinterpret_cast<const uint32_t*>(g.sbs), g.sorted_tok, reinterpret_cast<const uint32_t*>(g.sorted_gate),
         g.pair_loc};
     for (uint32_t f = 0u; f < GROUP_FIELD_N; f++) { c.a[f] = ra[f]; c.b[f] = gb[f]; }
-    c.ref_tiles_dn = r.tiles_down;
-    c.total_pairs  = g.M * KIMI_TOP_K;
-    c.M            = g.M;
-    moe_v7_group_check_kernel<<<1, GROUP_CHECK_THREADS, 0, stream>>>(c);
+    c.ref_tiles_dn   = r.tiles_down;
+    c.topk_ids       = g.topk_ids;
+    c.topk_gate_bits = reinterpret_cast<const uint32_t*>(g.topk_gates);
+    c.mark           = sc.ref_mark;
+    c.launch         = sc.ref_mark + MOE_V7_MAX_PAIRS;
+    c.total_pairs    = g.M * KIMI_TOP_K;
+    c.M              = g.M;
+    cudaMemsetAsync(sc.ref_mark, 0, GROUP_MARK_WORDS * sizeof(uint32_t), stream);
+    cudaMemsetAsync(c.launch + 1, 0xFF, sizeof(uint32_t), stream);
+    moe_v7_group_check_kernel<<<GROUP_CHECK_CTAS, GROUP_CHECK_THREADS, 0, stream>>>(c);
+    moe_v7_group_check_fold_kernel<<<1, 1, 0, stream>>>(c.launch, g.M);
 #else
     if (g_group_form == MOE_V7_GROUP_SERIAL) {
         launch_group_serial(g, stream);
@@ -3217,7 +3303,7 @@ bool moe_v7_group_check_report(uint32_t rank, const char* why, bool force, cudaS
     static constexpr unsigned long long kReportEvery = 64ull;
     static unsigned long long reports = 0ull, last_bad = ~0ull;
     static const char* const kField[GROUP_FIELD_N] = {
-        "counts", "fc1_tiles", "down_tiles", "super_batches", "sorted_tok", "sorted_gate", "pair_loc"};
+        "counts", "fc1_tiles", "down_tiles", "super_batches", "lists", "gates", "pair_loc"};
     GroupCheckCounters h{};
     if (cudaStreamSynchronize(stream) != cudaSuccess ||
         cudaMemcpyFromSymbol(&h, g_group_check, sizeof(h)) != cudaSuccess) {
@@ -3227,10 +3313,12 @@ bool moe_v7_group_check_report(uint32_t rank, const char* why, bool force, cudaS
     if (!force) reports++;
     if (!force && reports != 1ull && h.bad_words == last_bad && (reports % kReportEvery) != 0ull) return true;
     std::fprintf(stderr, "[group-check] r%u %s chunks=%llu calls=%llu words=%llu mismatch_words=%llu "
-                 "mismatch_calls=%llu", rank, why, reports, h.calls, h.words, h.bad_words, h.bad_calls);
+                 "mismatch_calls=%llu order_only_words=%llu", rank, why, reports, h.calls, h.words, h.bad_words,
+                 h.bad_calls, h.order_words);
     if (h.bad_calls != 0ull) {
-        std::fprintf(stderr, " first: field=%s index=%u M=%u",
-                     h.first_field < GROUP_FIELD_N ? kField[h.first_field] : "?", h.first_index, h.first_m);
+        const uint32_t f = h.first_field & 7u;
+        std::fprintf(stderr, " first: field=%s form=%s index=%u M=%u", f < GROUP_FIELD_N ? kField[f] : "?",
+                     (h.first_field >> 3u) ? "multi-CTA" : "single-CTA", h.first_index, h.first_m);
     }
     std::fprintf(stderr, "\n");
     last_bad = h.bad_words;
