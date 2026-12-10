@@ -1090,7 +1090,19 @@ static int test_wide_verify() {
     return 0;
 }
 
+#if KIMI_MLA_RANK_PARTIAL_LSE
+#include "test_rank_partial_lse.cuh"
+#endif
+
 int main(int argc, char** argv) {
+    if (argc == 2 && std::strcmp(argv[1], "--rank-partial-lse") == 0) {
+#if KIMI_MLA_RANK_PARTIAL_LSE
+        return lse_test::run();
+#else
+        std::fputs("--rank-partial-lse requires -DKIMI_MLA_RANK_PARTIAL_LSE=1\n", stderr);
+        return 2;
+#endif
+    }
     if (argc == 2 && std::strcmp(argv[1], "--wide") == 0) return test_wide_verify();
     setvbuf(stdout, nullptr, _IONBF, 0);
     printf("=== libkimi_fast.so v8 Continuous Batching + Prefix Cache + 1M-3M Sharded KV Gate ===\n");

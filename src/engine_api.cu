@@ -995,7 +995,11 @@ struct EngineInit {
                 const uint64_t draft_growth = draft_head_bytes + (est_batch_spec ? (1ull << 20) : 0ull);
                 // KIMI_REMOTE_KV_CACHE: the C=1 KV cache pool and state live in the batch arena of a sharded mesh
                 // (BatchExecArena::rkv_wanted).
-                const uint64_t est_rkv     = (kimi::rkv::kEnabled && sc.world_size > 1u)
+                const uint64_t est_rkv     = (kimi::rkv::kEnabled && sc.world_size > 1u
+#if KIMI_MLA_RANK_PARTIAL_LSE && !KIMI_REMOTE_KV_CACHE_CHECK
+                                              && sc.world_size != KIMI_TP_RANKS
+#endif
+                                             )
                     ? kimi::rkv::ArenaView::arena_bytes(uint32_t(eng->ctx_pools.size())) : 0ull;
                 const uint64_t est_batch   = ((eng->sharded_kv || eng->max_concurrency > 1u) ? (280ull << 20) : (150ull << 20)) +
                                              (128ull << 20) +
@@ -1197,7 +1201,7 @@ struct EngineInit {
         return exchange_startup_digest();
     }
 
-    // Startup-only fields after the KIMIV807 layout (startup_digest.h); none of them enters the NVMe fingerprint.
+    // Fields after the KIMIV807 layout. startup_digest_fingerprint_input projects arithmetic-changing config bits.
     void fill_digest_extension() {
         // Compile-time horizon cost model (KIMI_HORIZON_*): ranks must pick the same verify widths. spec_horizon.hpp is
         // header-only and this translation unit is the only one in the library that instantiates it
@@ -1213,15 +1217,8 @@ struct EngineInit {
         local_d.max_seq_pages              = eng->max_seq_pages;
         // Configured switches whose effective state is compared elsewhere: enable_dspark gates C=1 drafting and the
         // wide-copy dispatch (copy_rows) even on ranks without a loaded drafter.
-        local_d.config_flags = (cfg->enable_dspark != 0u) ? kimi::kStartupConfigEnableDspark : 0u;
-        // Build switches that change the C=1 sharded pass's KV gather payloads (remote_kv_cache.h).
-        if (kimi::rkv::kEnabled) local_d.config_flags |= kimi::kStartupConfigRemoteKvCache;
-        if (kimi::rkv::kCheck) local_d.config_flags |= kimi::kStartupConfigRemoteKvCacheCheck;
-        if (kimi::rkv::kCheckCorrupt) local_d.config_flags |= kimi::kStartupConfigRemoteKvCacheCorrupt;
-        if (KIMI_PREFILL_ONE_PASS_FORCE_REDO) {
-            local_d.config_flags |= kimi::kStartupConfigOnePassForceRedo |
-                                    (uint32_t(KIMI_PREFILL_ONE_PASS_FORCE_REDO) << kimi::kStartupConfigOnePassForceRedoShift);
-        }
+        local_d.config_flags = kimi::startup_config_flags(cfg->enable_dspark != 0u, kimi::rkv::kEnabled,
+            kimi::rkv::kCheck, kimi::rkv::kCheckCorrupt, KIMI_PREFILL_ONE_PASS_FORCE_REDO);
         const kimi::MoeDecodeWhtTable& wht = eng->moe_dec_wht;
         const uint32_t nl = std::min<uint32_t>(eng->num_layers, KIMI_NUM_LAYERS);
         for (uint32_t l = 0u; l < nl; l++) {
@@ -4531,10 +4528,10 @@ struct C1DecodeStep {
 // at most the C=1 mirror now holds this sequence's committed state, identically everywhere) and stays active. It may
 // be stepped again later, which repeats the reservation (it succeeds once pages or KDA slots are free), or released.
 // When the sequence has reached its context capacity the rejection repeats forever: release it.
-#if KIMI_REMOTE_KV_CACHE
+#if KIMI_REMOTE_KV_CACHE || KIMI_MLA_RANK_PARTIAL_LSE
 // A C=1 decode step that failed after its sharded pass was launched may have failed on this rank only: stop the mesh
-// (as fail_c1_post_verify does) so that no later step runs with KV cache tickets that differ between ranks.
-static void c1_rkv_stop_mesh(void* ctx) {
+// before peers can continue decoding.
+static void c1_stop_mesh(void* ctx) {
     auto* eng = static_cast<kimi::KimiEngine*>(ctx);
     if (eng->has_ctrl && eng->comm) kimi_comm_v5_inject_error(eng->comm, COMM_V5_ERR_STOPPED);
 }
@@ -4542,13 +4539,12 @@ static void c1_rkv_stop_mesh(void* ctx) {
 
 int32_t exec_batch_c1_fast_decode(kimi::KimiEngine* eng, uint32_t sid, KimiBatchSeqResult* out_res) {
     C1DecodeStep step{eng, sid, out_res};
-#if KIMI_REMOTE_KV_CACHE
-    // The sharded pass's KV cache continues only from this sequence's previous C=1 decode step (remote_kv_cache.h).
-    kimi::rkv::TicketStep rkv_step(eng->rkv_ticket, sid, &eng->c1_work_gen, c1_rkv_stop_mesh, eng);
+#if KIMI_REMOTE_KV_CACHE || KIMI_MLA_RANK_PARTIAL_LSE
+    kimi::rkv::TicketStep pass_step(eng->c1_pass_state, sid, &eng->c1_work_gen, c1_stop_mesh, eng);
     int32_t rc = step.prepare();
     if (rc == KIMI_BATCH_OK) rc = step.reserve();
     if (rc == KIMI_BATCH_OK) rc = step.verify_and_commit();
-    rkv_step.finish(rc == KIMI_BATCH_OK);
+    pass_step.finish(rc == KIMI_BATCH_OK);
     return rc;
 #else
     int32_t rc = step.prepare();
@@ -5152,7 +5148,7 @@ int32_t exec_batch_step_local(
 int32_t exec_batch_release_local(kimi::KimiEngine* eng, uint32_t seq_id) {
     if (!eng || !eng->sched) return KIMI_BATCH_ERR_STATE;
 #if KIMI_REMOTE_KV_CACHE
-    eng->rkv_ticket.release(seq_id);  // its pages and its id may come back with other rows
+    eng->c1_pass_state.release(seq_id);  // its pages and its id may come back with other rows
 #endif
 #if KIMI_REMOTE_KV_CACHE_CHECK
     if (eng->rkv_check_report("release", true) != KIMI_FAST_OK) return KIMI_BATCH_ERR_CUDA;

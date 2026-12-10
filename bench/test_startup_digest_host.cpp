@@ -367,6 +367,18 @@ void test_default_vs_variant_builds() {
           "84.6 / 5.39 bits 0x%08x 0x%08x", horizon.horizon_step_ms_bits, horizon.horizon_row_ms_bits);
     const char* horizon_fields[] = {"horizon_step_ms_bits", "horizon_row_ms_bits"};
     expect_startup_only_diff("horizon 84.6 / 5.39", horizon, horizon_fields, 2u);
+    StartupDigest build = def;
+    build.config_flags = kimi::startup_config_flags(true, kimi::rkv::kEnabled, kimi::rkv::kCheck,
+                                                   kimi::rkv::kCheckCorrupt, 0u);
+    StartupDigest expected = def;
+    expected.config_flags |= uint32_t(KIMI_MLA_RANK_PARTIAL_LSE) << 5;
+    CHECK(std::memcmp(&build, &expected, sizeof(build)) == 0, "unexpected startup agreement bytes");
+    const auto fp = kimi::startup_digest_fingerprint_input(build, default_cache_key());
+    auto expected_fp = kimi::startup_digest_fingerprint_input(def, default_cache_key());
+    expected_fp.sharded_kv |= uint32_t(KIMI_MLA_RANK_PARTIAL_LSE) << 1;
+    CHECK(std::memcmp(&fp, &expected_fp, sizeof(fp)) == 0, "unexpected fingerprint input bytes");
+    CHECK((fingerprint_crc(build) != kDefaultFingerprintCrc) == bool(KIMI_MLA_RANK_PARTIAL_LSE),
+          "unexpected partial MLA disk fingerprint");
     StartupDigest no_rkv = def;
     no_rkv.config_flags &= ~kimi::kStartupConfigRemoteKvCache;
     const char* rkv_fields[] = {"config_flags"};
