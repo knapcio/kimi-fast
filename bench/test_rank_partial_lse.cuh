@@ -302,7 +302,11 @@ void commit_parity(CommV5SimMesh* mesh, uint32_t layer) {
         checked(cudaMemcpy(before.data() + r * width, e.mla_out_lat + width, width * sizeof(after[0]),
                            cudaMemcpyDeviceToHost));
         kimi::launch_c1_commit_staged_kv_to_sched(e.d_ctx_stage_mla_ptrs, nullptr, e.batch_arena.d_kda_st,
-            g.page_table, tokens, 1u, layers, ranks, r, g.local_pages, g.slab, nullptr, e.stream_main);
+            g.page_table, tokens, 1u, layers, ranks, r, g.local_pages,
+#if KIMI_MLA_LOCAL_MIRROR
+            nullptr,  // no local MLA mirror in this replay
+#endif
+            g.slab, nullptr, e.stream_main);
         checked(cudaStreamSynchronize(e.stream_main));
         checked(cudaMemset(g.stage(layer), 0, CTX_V6_MLA_DIM * sizeof(__nv_bfloat16)));
         g.tables(r, 1u, tokens + 1u);
