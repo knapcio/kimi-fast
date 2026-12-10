@@ -815,6 +815,9 @@ SchedStatus sched_v7_seq_release(SchedEngine* eng, uint32_t seq_id, cudaStream_t
     }
     const SchedStatus rst = release_retire(eng, seq, retire_ep);
     if (rst != SCHED_OK) return rst;  // nothing retired
+#if KIMI_PREFILL_SUPERCHUNK
+    if (eng->prefix_cache.staged_seq == seq_id) sched_v7_discard_staged_prefix(eng);
+#endif
     eng->current_epoch = retire_ep;
     return SCHED_OK;
 }
@@ -960,6 +963,22 @@ const uint32_t* sched_v7_get_seq_page_table_dev(const SchedEngine* eng, uint32_t
     if (!eng || seq_id >= eng->cfg.max_seqs) return nullptr;
     return eng->seqs[seq_id].d_page_table;
 }
+#if KIMI_DSA_PERSIST_BOUNDS
+void sched_v7_prefix_bound_ids(const SchedEngine* eng, uint32_t sid, uint32_t full_prefix,
+                               uint64_t* ids, uint32_t pages) {
+    if (!ids) return;
+    std::fill_n(ids, pages, 0ull);
+    if (!eng || sid >= eng->cfg.max_seqs) return;
+    const auto& seq = eng->seqs[sid];
+    uint32_t end = std::min({pages, full_prefix, uint32_t(seq.pinned_prefix_nodes.size()),
+                             uint32_t(seq.kv_pages.size())});
+    for (uint32_t p = 0; p < end; ++p) {
+        auto it = eng->prefix_cache.nodes.find(seq.pinned_prefix_nodes[p]);
+        if (it != eng->prefix_cache.nodes.end() && it->second->kv_phys_page == seq.kv_pages[p])
+            ids[p] = it->second->node_id;
+    }
+}
+#endif
 SchedStatus sched_v7_get_seq_pages_host(const SchedEngine* eng, uint32_t seq_id,
                                         uint32_t* out_pages, uint32_t max_pages, uint32_t* out_n) {
     if (!eng || !out_pages || !out_n || seq_id >= eng->cfg.max_seqs) return SCHED_ERR_INVALID_ARG;

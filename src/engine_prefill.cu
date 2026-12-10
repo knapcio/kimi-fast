@@ -207,6 +207,32 @@ void PrefillWorkspace::free() {
 }
 
 #ifdef KIMI_HAS_PREFILL_V7
+#if KIMI_DSA_PERSIST_BOUNDS && KIMI_DSA_PERSIST_BOUNDS_CHECK
+bool KimiEngine::report_dsa_bounds(bool release) {
+    if (!pf_bounds || !pf_bounds->check_enabled) return true;
+    auto& pool = *pf_bounds;
+    if (!release && ++pool.steps % 64u) return true;
+    unsigned long long counters[COMM_V5_MAX_RANKS][2];
+    std::memset(counters, 0xff, sizeof(counters));
+    const bool read = cudaMemcpy(counters[cfg.rank], pool.mismatches, sizeof(counters[0]),
+                                 cudaMemcpyDeviceToHost) == cudaSuccess;
+    if (!read) counters[cfg.rank][0] = ~0ull;
+    // Each rank supplies its counters and leaves other slots as the identity of bitwise AND.
+    if (!kimi_comm_v5_ctrl_allreduce_and_bytes(comm, reinterpret_cast<const uint8_t*>(counters),
+            reinterpret_cast<uint8_t*>(counters), sizeof(counters))) return false;
+    unsigned long long pairs = 0ull, mla = 0ull;
+    for (uint32_t r = 0; r < cfg.world_size; ++r) {
+        if (counters[r][0] == ~0ull) return false;
+        pairs += counters[r][0];
+        mla += counters[r][1];
+    }
+    if (cfg.rank == 0u) std::fprintf(stderr,
+        "[dsa-bounds-check] %s steps=%llu ranks=%u pair_mismatches=%llu mla_mismatches=%llu\n",
+        release ? "release" : "periodic", (unsigned long long)pool.steps, cfg.world_size, pairs, mla);
+    return true;
+}
+#endif
+
 bool KimiEngine::ensure_pf_v7_ws() {
     pf_v7_ws.replicas = pf_replicas.shared ? &pf_replicas : nullptr;
     if (pf_v7_ws.initialized) return true;
@@ -221,10 +247,36 @@ bool KimiEngine::ensure_pf_v7_ws() {
     pcfg.rdma_enabled          = rdma_enabled;
     pcfg.tp6_sharded_moe_dense = tp6_sharded_moe_dense;
     pcfg.need_dspark_taps      = has_dspark_loaded();
+#if KIMI_PREFILL_KDA_L2_CHECK
+    pcfg.check_rank = cfg.rank;
+#endif
     pcfg.world_size            = cfg.world_size;
     pcfg.sharded_kv_bulk_tmp   = sharded_kv;
+#if KIMI_PREFILL_SUPERCHUNK
+    pcfg.superchunk = pf_super_enabled;
+#if KIMI_PREFILL_SUPERCHUNK_CHECK
+    pf_v7_ws.moe_sc.check_rank = cfg.rank;
+#endif
+#endif
     return pf_v7_ws.alloc(pcfg);
 }
+
+#if KIMI_PACKED_PREFILL
+bool KimiEngine::reserve_packed_prefill() {
+    if (!packed_prefill_enabled()) return true;
+    if (!ensure_pf_v7_ws()) return false;
+    auto config = pf_v7_ws.cfg;
+    // Keep the GEMM staging capacity, MLA head grouping, and replica schedule
+    // of a standalone pass. The second member has its own sharded KV staging.
+    config.max_kv_len = std::min(config.max_kv_len, kimi_prefill_v7::packed_context_cap);
+    config.need_dspark_taps = false;
+    if (!packed_pf_ws.alloc(config)) return false;
+    packed_pf_ws.replicas = pf_v7_ws.replicas;
+    return packed_pf_ws.cfg.dsa_slab_m == config.dsa_slab_m &&
+           packed_pf_ws.dsa_sc.wave_cap_keys == pf_v7_ws.dsa_sc.wave_cap_keys &&
+           packed_pf_ws.w_stage_attn_bytes == pf_v7_ws.w_stage_attn_bytes;
+}
+#endif
 
 // High-throughput v7 Chunked Prefill (M <= 4096) via kimi_prefill_v7::exec_prefill_chunk_v7!
 KimiFastStatus KimiEngine::exec_prefill_v7_all(const uint32_t* tokens, uint32_t num_tokens, uint32_t start_pos,
@@ -867,21 +919,6 @@ KimiFastStatus KimiEngine::finish_prefill_chunk_v5(uint32_t M, uint32_t start_po
 // v8 Continuous Batching (C=1..16) + 1M-3M 6-Way Sharded BF16 KV + Prefix Cache
 
 #ifdef KIMI_HAS_PREFILL_V7
-struct ShardedMlaV7Ctx {
-    KimiEngine*     eng;
-    const uint32_t* seq_pages;
-    uint32_t        kv_world;
-    uint32_t        kv_rank;
-    uint32_t        include_staged;
-    uint32_t        n_mla_total;
-    uint32_t        max_local_kv_pages;
-    uint32_t        wave_m;
-    __nv_bfloat16*  dsa_slab;
-    const uint32_t* d_sh_pf_sr;
-    const uint32_t* d_sh_pf_pg;
-    const uint32_t* d_sh_pf_off;
-};
-
 static KimiFastStatus sharded_mla_v7_cb(
     void* user,
     uint32_t mla_idx,
@@ -1178,6 +1215,49 @@ static KimiFastStatus sharded_bulk_commit_cb(
     }
     return (cudaGetLastError() == cudaSuccess) ? KIMI_FAST_OK : KIMI_FAST_ERR_CUDA;
 }
+#if KIMI_PACKED_PREFILL
+bool KimiEngine::bind_packed_bulk(uint32_t sid, uint32_t start, uint32_t rows, PackedPageMap& map,
+                                  kimi_prefill_v7::PrefillV7Workspace& ws, ShardedMlaV7Ctx& ctx,
+                                  kimi_prefill_v7::ShardedBulkKvArgs& bulk, kimi_prefill_v7::PrefillV7RunArgs& args) {
+    const uint32_t world = cfg.world_size;
+    if (world != KIMI_TP_RANKS || !ws.d_sh_bulk_rank_lps || !ws.d_sh_bulk_rank_cnts) return false;
+    const uint32_t local_cap = sched_v7_get_gpu_kv_pages_allocated(sched);
+    const uint32_t stride = map.partition(start, rows, [&](uint32_t gp, uint32_t lp) {
+        return gp == SCHED_INVALID_SLOT || sched_page_local_index(gp, world) >= local_cap
+            ? world : sched_page_owner(gp, lp, world);
+    });
+    if (!stride) return false;
+    auto upload = [&](uint32_t* dst, const uint32_t* src, uint32_t n) {
+        return cudaMemcpyAsync(dst, src, size_t(n) * sizeof(uint32_t), cudaMemcpyHostToDevice, stream_main) == cudaSuccess;
+    };
+    if (!upload(ws.d_sh_bulk_rank_lps, map.logical, world * stride) ||
+        !upload(ws.d_sh_bulk_rank_cnts, map.counts, world) || !upload(ws.d_sh_pf_sr, map.rows, rows) ||
+        !upload(ws.d_sh_pf_pg, map.dest, rows) || !upload(ws.d_sh_pf_off, map.offsets, rows)) return false;
+    ctx.eng = this;
+    ctx.kv_world = world;
+    ctx.kv_rank = cfg.rank;
+    ctx.max_local_kv_pages = sched_v7_get_gpu_kv_pages_allocated(sched);
+    ctx.n_mla_total = uint32_t(ctx_pools.size());
+    ctx.dsa_slab = sched_v7_get_dsa_kv_slab(sched);
+    ctx.d_sh_pf_sr = ws.d_sh_pf_sr;
+    ctx.d_sh_pf_pg = ws.d_sh_pf_pg;
+    ctx.d_sh_pf_off = ws.d_sh_pf_off;
+    bulk.user = &ctx;
+    bulk.layer_view_fn = sharded_bulk_layer_view_cb;
+    bulk.commit_fn = sharded_bulk_commit_cb;
+    bulk.seq_gpages_dev = sched_v7_get_seq_page_table_dev(sched, sid);
+    bulk.rank_lps_dev = ws.d_sh_bulk_rank_lps;
+    bulk.rank_own_cnts_dev = ws.d_sh_bulk_rank_cnts;
+    bulk.max_own_stride = bulk.max_own_pages = stride;
+    bulk.max_local_pages = ctx.max_local_kv_pages;
+    // The pair checks two-stage dispatch for every MLA layer before entering
+    // any forward. The callback's single-sequence batch arena is never used.
+    args.sharded_mla_fn = sharded_mla_v7_cb;
+    args.sharded_mla_user = &ctx;
+    args.sharded_bulk_kv = &bulk;
+    return bulk.seq_gpages_dev != nullptr;
+}
+#endif
 #endif
 
 // High-Speed Chunked Sharded Prefill Directly Over 6-Way Sharded sched_v7 KV!
@@ -1228,8 +1308,15 @@ struct ShardedPrefillStep {
     bool use_bulk_kv = false;
     kimi_prefill_v7::ShardedBulkKvArgs bulk_kv{};
     uint32_t h_rank_cnts[COMM_V5_MAX_RANKS] = {};
+#if KIMI_PREFILL_SUPERCHUNK
+    std::vector<uint32_t>& h_rank_lps_vec = engine.pf_super_lps;
+    std::vector<uint32_t>& v_sr = engine.pf_super_sr;
+    std::vector<uint32_t>& v_pg = engine.pf_super_pg;
+    std::vector<uint32_t>& v_off = engine.pf_super_off;
+#else
     std::vector<uint32_t> h_rank_lps_vec;
     std::vector<uint32_t> v_sr, v_pg, v_off;
+#endif
 #endif
     uint32_t pf_sr[256] = {}, pf_pg[256] = {}, pf_off[256] = {};
 
@@ -1367,6 +1454,29 @@ struct ShardedPrefillStep {
                         bulk_kv.max_own_stride    = lp_stride;
                         bulk_kv.max_own_pages     = max_own_pages;
                         bulk_kv.max_local_pages   = max_local_kv_pages;
+#if KIMI_DSA_PERSIST_BOUNDS
+                        if (engine.pf_bounds) {
+                            auto& pool = *engine.pf_bounds;
+                            if (n_lp > pool.pages) { prep_rc = KIMI_BATCH_ERR_INVALID_ARG; return; }
+                            // A rejected prepare may return before its table upload has drained.
+                            if (cudaEventSynchronize(pool.ids_uploaded) != cudaSuccess) {
+                                prep_rc = KIMI_BATCH_ERR_CUDA;
+                                return;
+                            }
+                            sched_v7_prefix_bound_ids(engine.sched, sid, start_pos / 256u, pool.host_nodes, n_lp);
+                            if (cudaMemcpyAsync(pool.nodes, pool.host_nodes, n_lp * sizeof(uint64_t),
+                                                cudaMemcpyHostToDevice, st) != cudaSuccess ||
+                                cudaEventRecord(pool.ids_uploaded, st) != cudaSuccess) {
+                                (void)cudaStreamSynchronize(st);
+                                prep_rc = KIMI_BATCH_ERR_CUDA;
+                                return;
+                            }
+                            bulk_kv.bounds = &pool;
+                            bulk_kv.local_pages = h_rank_cnts[kv_rank];
+                            if (bulk_kv.local_pages)
+                                bulk_kv.last_lp = h_rank_lps_vec[size_t(kv_rank) * lp_stride + bulk_kv.local_pages - 1u];
+                        }
+#endif
                         use_bulk_kv               = true;
                     }
                 }
@@ -1561,6 +1671,9 @@ struct ShardedPrefillStep {
         pargs.kda_ckpt_count = kda_ckpts->n;
         // The pass is kept only if no row-coupled fallback ran in it: trace the MoE fallback flags and the MLA paths.
         engine.pf_row_coupled = 0u;
+#if KIMI_PREFILL_SUPERCHUNK
+        engine.pf_segmented_flags = M > kimi_v7::MOE_V7_MAX_M;
+#endif
         pargs.out_row_coupled = &engine.pf_row_coupled;
         if (engine.pf_v7_ws.moe_sign_trace &&
             cudaMemsetAsync(engine.pf_v7_ws.moe_sign_trace, 0, size_t(KIMI_NUM_LAYERS) * 4u * sizeof(uint32_t),
@@ -2204,7 +2317,13 @@ KimiFastStatus KimiEngine::exec_prefill_sharded_v8(uint32_t sid, const uint32_t*
 #else
     const bool sh_use_v7 = false;
 #endif
-    const uint32_t max_sh_m = sh_use_v7 ? pf_v7_chunk_m : 256u;
+    uint32_t max_sh_m = sh_use_v7 ? pf_v7_chunk_m : 256u;
+#if defined(KIMI_HAS_PREFILL_V7) && KIMI_PREFILL_SUPERCHUNK
+    if (pf_super_enabled && M > max_sh_m && kda_ckpts && M <= kimi_v7::MOE_V7_SUPER_M &&
+        M % kimi_v7::MOE_V7_MAX_M == 0u && kda_ckpts->n + 1u == M / kimi_v7::MOE_V7_MAX_M) {
+        max_sh_m = M;
+    }
+#endif
     if (!sched || !rdma_enabled || ctx_pools.empty() || M == 0u || M > max_sh_m ||
         (kda_ckpts && kda_ckpts->n > 0u && (!sh_use_v7 || kda_ckpts->n > PrefillKdaCkpts::kMax))) {
         return KIMI_FAST_ERR_INVALID_ARG;
@@ -2215,7 +2334,11 @@ KimiFastStatus KimiEngine::exec_prefill_sharded_v8(uint32_t sid, const uint32_t*
 #ifdef KIMI_HAS_PREFILL_V7
     if (sh_use_v7) {
         if (rc == KIMI_FAST_OK) rc = step.run_v7();
-        return step.finish_logprob_head(rc);
+        rc = step.finish_logprob_head(rc);
+#if KIMI_DSA_PERSIST_BOUNDS && KIMI_DSA_PERSIST_BOUNDS_CHECK
+        if (!report_dsa_bounds(false)) return KIMI_FAST_ERR_CUDA;
+#endif
+        return rc;
     }
 #endif
     if (rc != KIMI_FAST_OK) return rc;

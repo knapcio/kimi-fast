@@ -3,6 +3,7 @@
 #include "kimi_comm_v5.h"
 #include "comm_decode_v5.cuh"
 #include "comm_prefill_v5.cuh"
+#include "router_rows.h"
 #include "comm_ptx_v5.cuh"
 #include "../include/kimi_ptx.cuh"
 
@@ -3595,6 +3596,171 @@ static CommV5RouterCand router_case_cand(uint32_t r, uint32_t row, uint32_t k) {
     return c;
 }
 
+#if KIMI_PREFILL_SKIP_PLACEHOLDER_ROWS
+// Exercise both wire formats with six SimMesh endpoints on a single GPU.
+struct RouterGatherRank {
+    CommV5DevMem mem;
+    cudaStream_t stream;
+    CommV5RouterCand* cands;
+    __nv_bfloat16* down;
+    uint32_t* output[2];  // BF16 down columns followed by gates and IDs
+};
+
+static bool router_test_owned(uint32_t rank, uint32_t row, uint32_t rows, uint32_t split) {
+    const uint32_t n = row < split ? split : rows - split;
+    const uint32_t base = row < split ? 0u : split;
+    const uint32_t begin = base + kimi_comm_v5_owner_row_begin(rank, n, 6);
+    return row >= begin && row - begin < kimi_comm_v5_owner_row_count(rank, n, 6);
+}
+
+static void router_test_inputs(RouterGatherRank& rank, uint32_t cols, uint32_t rows, uint32_t split) {
+    std::vector<uint16_t> down(size_t(cols) * rows);
+    std::vector<CommV5RouterCand> cands(size_t(rows) * 16, {-INFINITY, 0.0f, 0xffffffffu});
+    for (size_t i = 0; i < down.size(); ++i) down[i] = uint16_t(i * 193u + i / cols + rank.mem.rank);
+    for (uint32_t row = 0; row < rows; ++row) {
+        if (!router_test_owned(rank.mem.rank, row, rows, split)) continue;
+        for (uint32_t k = 0; k < 16; ++k)
+            cands[row * 16 + k] = router_case_cand(rank.mem.rank, row, k);
+    }
+    CHECK_CUDA(cudaMalloc(&rank.down, down.size() * sizeof(down[0])));
+    CHECK_CUDA(cudaMalloc(&rank.cands, cands.size() * sizeof(cands[0])));
+    CHECK_CUDA(cudaMemcpy(rank.down, down.data(), down.size() * sizeof(down[0]), cudaMemcpyHostToDevice));
+    CHECK_CUDA(cudaMemcpy(rank.cands, cands.data(), cands.size() * sizeof(cands[0]), cudaMemcpyHostToDevice));
+}
+
+static void router_test_run(RouterGatherRank (&ranks)[6], const CommV5DownRouterDesc& desc,
+                            uint32_t rows, uint32_t split, bool compact) {
+    for (uint32_t first = 0; first < rows; first += 2048) {
+        const uint32_t count = std::min(2048u, rows - first), slot = first / 2048;
+        auto layout = kimi_comm_v5::router_row_layout(6, rows, split, first, count);
+        for (auto& r : ranks) {
+            auto* d = r.down + first * desc.down_cols[r.mem.rank];
+            auto* c = r.cands + first * 16;
+            if (compact) kimi_comm_v5::compact_router_send(r.mem, desc, d, c, count, slot, layout, r.stream);
+            else kimi_comm_v5_prefill_bulk_ag_down_router_send(&r.mem, &desc, d, c, count, slot, r.stream);
+        }
+    }
+    // As in the bridge, queue all slice sends before the first wait in the wave.
+    for (uint32_t first = 0; first < rows; first += 2048) {
+        const uint32_t count = std::min(2048u, rows - first), slot = first / 2048;
+        auto layout = kimi_comm_v5::router_row_layout(6, rows, split, first, count);
+        for (auto& r : ranks) {
+            auto* out = r.output[compact];
+            auto* d = reinterpret_cast<__nv_bfloat16*>(out) + first * desc.total_down_cols;
+            auto* g = reinterpret_cast<float*>(out + rows * (desc.total_down_cols / 2)) + first * 16;
+            auto* ids = reinterpret_cast<uint32_t*>(g) + rows * 16;
+            if (compact) kimi_comm_v5::compact_router_wait(r.mem, desc, d, g, ids, count, slot, layout, r.stream);
+            else kimi_comm_v5_prefill_bulk_ag_down_router_wait(&r.mem, &desc, d, nullptr, nullptr, g, ids,
+                                                               count, slot, r.stream);
+        }
+    }
+    CHECK_CUDA(cudaDeviceSynchronize());
+}
+
+static void router_test_bytes(const RouterGatherRank& r, uint32_t cols, uint32_t rows, uint32_t split, bool compact) {
+    uint64_t tail = 0;
+    CHECK_CUDA(cudaMemcpy(&tail, &r.mem.gpu_ctl->work_tail, sizeof(tail), cudaMemcpyDeviceToHost));
+    uint32_t slices = (rows + 2047) / 2048;
+    for (uint32_t j = 0; j < slices; ++j) {
+        uint32_t count = std::min(2048u, rows - j * 2048), owned = 0;
+        for (uint32_t i = 0; i < count; ++i) owned += router_test_owned(r.mem.rank, j * 2048 + i, rows, split);
+        const auto& item = r.mem.ctl->ring[(tail - slices + j) % COMM_V5_RING_CAP];
+        CHECK_TRUE(item.slot == j && item.bytes == count * cols * 2 + (compact ? owned : count) * 192,
+                   "router gather published wrong payload length");
+    }
+}
+
+static void router_test_compare(const RouterGatherRank (&ranks)[6], size_t bytes) {
+    std::vector<uint8_t> dense(bytes), packed(bytes);
+    for (const auto& r : ranks) {
+        CHECK_CUDA(cudaMemcpy(dense.data(), r.output[0], bytes, cudaMemcpyDeviceToHost));
+        CHECK_CUDA(cudaMemcpy(packed.data(), r.output[1], bytes, cudaMemcpyDeviceToHost));
+        CHECK_TRUE(dense == packed, "router gather down/gates/IDs differ");
+    }
+}
+
+static void router_test_correctness(CommV5SimMesh* mesh, RouterGatherRank (&ranks)[6],
+                                    const CommV5DownRouterDesc& desc, uint32_t rows, uint32_t split, size_t bytes) {
+    for (bool compact : {false, true}) {
+        // SimMesh maps the wire buffers on the host. Each completed wave has consumed every payload.
+        for (auto& r : ranks) {
+            const auto& m = r.mem;
+            const size_t stride = m.prefill_peer_bytes;
+            for (uint32_t slot = 0; slot * 2048u < rows; ++slot) {
+                auto* send = m.prefill_send + (slot * COMM_V5_MAX_RANKS + m.rank) * stride;
+                auto* recv = m.prefill_recv + (slot * 2u + 1u) * COMM_V5_MAX_RANKS * stride;
+                std::memset(send, compact ? 0xa5 : 0x5a, stride);
+                std::memset(recv, compact ? 0xcc : 0x33, m.ranks * stride);
+            }
+        }
+        router_test_run(ranks, desc, rows, split, compact);
+        for (auto& r : ranks) {
+            CHECK_TRUE(kimi_comm_v5_sim_get_error(mesh, r.mem.rank) == COMM_V5_OK, "router gather transport error");
+            router_test_bytes(r, desc.down_cols[r.mem.rank], rows, split, compact);
+        }
+    }
+    router_test_compare(ranks, bytes);
+}
+
+static void router_test_shape(CommV5SimMesh* mesh, cudaStream_t* streams, uint32_t rows, uint32_t split) {
+    CommV5DownRouterDesc desc{};
+    desc.top_k = 16;
+    desc.route_scale = 1.0f;
+    RouterGatherRank ranks[6]{};
+    for (uint32_t r = 0; r < 6; ++r) {
+        desc.down_offs[r] = desc.total_down_cols;
+        desc.down_cols[r] = r < 4 ? 608 : 576;
+        desc.total_down_cols += desc.down_cols[r];
+        ranks[r].mem = kimi_comm_v5_sim_dev_mem(mesh, r);
+        ranks[r].stream = streams[r];
+        router_test_inputs(ranks[r], desc.down_cols[r], rows, split);
+    }
+    const size_t bytes = size_t(rows) * (desc.total_down_cols * 2 + 16 * 8);
+    for (auto& r : ranks) {
+        for (int p = 0; p < 2; ++p) {
+            CHECK_CUDA(cudaMalloc(&r.output[p], bytes));
+            CHECK_CUDA(cudaMemsetAsync(r.output[p], p ? 0xaa : 0x55, bytes, r.stream));
+        }
+    }
+    router_test_correctness(mesh, ranks, desc, rows, split, bytes);
+    double us[2][15]{};
+    for (int i = 0; i < 18; ++i) {
+        for (int j = 0; j < 2; ++j) {
+            const bool compact = (i + j) % 2;
+            auto start = std::chrono::steady_clock::now();
+            router_test_run(ranks, desc, rows, split, compact);
+            double t = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - start).count();
+            if (i >= 3) us[compact][i - 3] = t;
+            for (auto& r : ranks)
+                CHECK_TRUE(kimi_comm_v5_sim_get_error(mesh, r.mem.rank) == COMM_V5_OK, "router gather transport error");
+        }
+    }
+    router_test_compare(ranks, bytes);
+    for (auto& r : ranks) {
+        for (auto ptr : r.output) CHECK_CUDA(cudaFree(ptr));
+        CHECK_CUDA(cudaFree(r.down));
+        CHECK_CUDA(cudaFree(r.cands));
+    }
+    for (auto& v : us) std::sort(v, v + 15);
+    std::printf("PASS rows=%u split=%u dense_us=%.2f compact_us=%.2f mismatched_bytes=0\n",
+                rows, split, us[0][7], us[1][7]);
+}
+
+static void test_router_rows() {
+    CommV5SimMesh* mesh = nullptr;
+    CHECK_TRUE(kimi_comm_v5_sim_create(6, COMM_V5_DEFAULT_PREFILL_PEER, 0, COMM_V5_DEFAULT_SINGLE_RAIL, &mesh)
+               == COMM_V5_OK, "router gather SimMesh creation failed");
+    cudaStream_t streams[6];
+    check_nonblocking_streams(streams, 6);
+    for (auto n : {1u, 5u, 37u, 128u, 256u, 512u, 1024u, 1536u, 2048u, 2049u, 3072u, 4095u, 4096u}) {
+        router_test_shape(mesh, streams, n, n);
+        if (n >= 512) router_test_shape(mesh, streams, n, (n / 2) & ~255u);
+    }
+    for (auto st : streams) CHECK_CUDA(cudaStreamDestroy(st));
+    kimi_comm_v5_sim_destroy(mesh);
+}
+#endif
+
 static void wire_cut_router_owner_case(CommV5SimMesh* mesh, cudaStream_t* streams, uint32_t rows) {
     constexpr uint32_t K = 16u, R = 3584u;
     CommV5DownRouterDesc dr{};
@@ -5236,6 +5402,15 @@ static void bench_decode_grid(int argc, char** argv) {
 
 int main(int argc, char** argv) {
     for (int i = 1; i < argc; i++) {
+        if (std::strcmp(argv[i], "--router-rows") == 0) {
+#if KIMI_PREFILL_SKIP_PLACEHOLDER_ROWS
+            test_router_rows();
+            return 0;
+#else
+            std::fprintf(stderr, "--router-rows requires -DKIMI_PREFILL_SKIP_PLACEHOLDER_ROWS=1\n");
+            return EXIT_FAILURE;
+#endif
+        }
         if (std::strcmp(argv[i], "--bench-grid") == 0) {
             bench_decode_grid(argc, argv);
             return 0;

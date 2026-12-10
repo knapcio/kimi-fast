@@ -5,8 +5,10 @@
 // Any build-time or run-time setting that changes which collectives run, their order, or a decision every rank must
 // take identically has to appear here exactly: as a named field or a fixed bit, never as a hash that can collide.
 // The NVMe prefix-cache fingerprint hashes a canonicalised copy of the first kStartupDigestFingerprintBytes bytes
-// (the KIMIV807 layout) so settings that never change stored prefill state keep existing disk entries valid.
+// (the KIMIV807 layout) so settings that never change stored prefill state keep existing disk entries valid; builds
+// with KIMI_SHORT_SUFFIX_DECODE_PASS also hash the effective per-layer MoE WHT masks (startup_digest_fingerprint_bytes).
 #include "../include/kimi_prefill_dynk.h"
+#include "../prefill_v7/moe_down_plan.h"
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
@@ -183,6 +185,20 @@ static_assert((kStartupPrefillWideDecodeFast &
                (1u | (1u << 1) | (7u << 5) | (0xFFu << 8) | (0x3Fu << 16) | kStartupPrefillTurboFp8Mask |
                 (15u << 25) | (1u << 29) | (1u << 30) | (1u << 31) | (1u << 2) | (1u << 3) | (1u << 24))) == 0u,
               "the KIMI_WIDE_DECODE_FAST use_prefill_v7 bit aliases a live, masked or reserved bit");
+// use_prefill_v7 bit 2, KIMI_PREFILL_ALPHA_ON_WEIGHTS active (--turbo, prefill v7, pre-WHT FC1): other FC1 arithmetic,
+// so it is compared at startup and stays inside the NVMe fingerprint.
+constexpr uint32_t kStartupPrefillAlphaOnWeights = 1u << 2;
+
+constexpr bool prefill_alpha_active(bool turbo, bool prefill_v7, bool prewht_fc1) {
+    return turbo && prefill_v7 && prewht_fc1;
+}
+
+inline void startup_digest_prefill_alpha(StartupDigest& d, bool scale_block_accum) {
+    if (scale_block_accum) d.use_prefill_v7 |= kStartupPrefillAlphaOnWeights;
+}
+static_assert((kStartupPrefillAlphaOnWeights & (kStartupPrefillWideDecodeFast | kStartupPrefillTurboKdaFp16 |
+                                                (1u << kStartupFingerprintTurboPrefillDynkBit))) == 0u,
+              "the KIMI_PREFILL_ALPHA_ON_WEIGHTS use_prefill_v7 bit aliases another switch");
 static_assert((kStartupConfigTurboPrefillFp8Mask & (kStartupConfigTurboCmsWide | kStartupConfigTurboBatchEdv |
                                                     kStartupConfigMoeDownQ1417 | (0xFFFFu << kStartupConfigOnePassForceRedoShift))) == 0u,
               "config_flags bits of KIMI_TURBO_PREFILL_FP8 overlap other switches");
@@ -203,11 +219,37 @@ constexpr uint32_t kStartupSwitchMlaMirrorCheck      = 1u << 2;
 constexpr uint32_t kStartupSwitchDecodePipeline      = 1u << 3;
 constexpr uint32_t kStartupSwitchDecodePipelineCheck = 1u << 4;
 constexpr uint32_t kStartupSwitchMlaRankPartialLse   = 1u << 5;
-constexpr uint32_t kStartupSwitchFingerprintMask     = kStartupSwitchMlaRankPartialLse;
+// Package p151-prefill:
+//   bit 6  KIMI_PACKED_PREFILL                    paired expert pass and its control votes; the published states are
+//                                                 those of separate prefills (fallback replay): startup-only
+//   bit 7  KIMI_PREFILL_DOWN_TWO_PASS             mid-size Down as two column-sliced RS messages (bit-exact)
+//   bit 8  KIMI_PREFILL_DOWN_TWO_PASS_CHECK       one more vote per chunk
+//   bit 9  KIMI_PREFILL_SKIP_PLACEHOLDER_ROWS     compact replicated router-row wire format (bit-exact)
+//   bit 10 KIMI_PREFILL_SKIP_PLACEHOLDER_ROWS_CHECK its dense replay
+//   bit 11 KIMI_SHORT_SUFFIX_DECODE_PASS          C=1 sharded suffixes of 1..16 tokens run as decode passes, so
+//                                                 published prefill state carries decode arithmetic: fingerprint, and
+//                                                 the hashed layout also covers the effective WHT masks
+constexpr uint32_t kStartupSwitchPackedPrefill       = 1u << 6;
+constexpr uint32_t kStartupSwitchDownTwoPass         = 1u << 7;
+constexpr uint32_t kStartupSwitchDownCheck           = 1u << 8;
+constexpr uint32_t kStartupSwitchCompactRouterRows   = 1u << 9;
+constexpr uint32_t kStartupSwitchRouterRowsCheck     = 1u << 10;
+constexpr uint32_t kStartupSwitchShortSuffixDecode   = 1u << 11;
+constexpr uint32_t kStartupSwitchFingerprintMask     = kStartupSwitchMlaRankPartialLse | kStartupSwitchShortSuffixDecode;
+
+constexpr uint32_t startup_router_row_flags(bool compact, bool check) {
+    return (compact ? kStartupSwitchCompactRouterRows : 0u) | (check ? kStartupSwitchRouterRowsCheck : 0u);
+}
+constexpr uint32_t startup_down_switch_flags(kimi_v7::DownBuild mode) {
+    return (mode != kimi_v7::DownBuild::Single ? kStartupSwitchDownTwoPass : 0u) |
+           (mode == kimi_v7::DownBuild::Checked ? kStartupSwitchDownCheck : 0u);
+}
 // Every switch_flags switch has its own bit.
 constexpr uint32_t kStartupSwitchBits[] = {
     kStartupSwitchShortUnfusedCheck, kStartupSwitchMlaMirror, kStartupSwitchMlaMirrorCheck,
-    kStartupSwitchDecodePipeline, kStartupSwitchDecodePipelineCheck, kStartupSwitchMlaRankPartialLse};
+    kStartupSwitchDecodePipeline, kStartupSwitchDecodePipelineCheck, kStartupSwitchMlaRankPartialLse,
+    kStartupSwitchPackedPrefill, kStartupSwitchDownTwoPass, kStartupSwitchDownCheck, kStartupSwitchCompactRouterRows,
+    kStartupSwitchRouterRowsCheck, kStartupSwitchShortSuffixDecode};
 static_assert(startup_bits_disjoint(kStartupSwitchBits, sizeof(kStartupSwitchBits) / sizeof(kStartupSwitchBits[0])),
               "two switch_flags switches share a bit");
 
@@ -249,7 +291,7 @@ struct StartupDigestCacheKey {
     uint32_t kda_slab_slots;  // historical default slot count; 0 keeps the digest value (explicit KIMI_FAST_KDA_SLOTS)
 };
 
-// Canonical copy of `d` whose first kStartupDigestFingerprintBytes bytes are the NVMe fingerprint input. Masks off
+// Canonical NVMe fingerprint input, hashed up to startup_digest_fingerprint_bytes(d). Masks off
 // 0-ULP scheduling-only knobs (concurrent-prefill + Wave D HGRP16 / WAIT_1CTA / S1_OVERLAP / 2STAGE_MIN_KV + Wave
 // E1-A/B MOE_RS_OVERLAP / MOE_DOWN_OB_STEP / SH_W_BATCH4 + Wave F bit 11 BOOT_REPACK_V7 + sched_ready bits 17..18
 // shared direct-row owner / DSA owner merge + bits 19..20 replicated shared K2 / router schedule + bit 21 MoE Down RS
@@ -267,7 +309,9 @@ struct StartupDigestCacheKey {
 // KIMI_TURBO_PREFILL_FP8) are kept: they change every prefilled KV block and KDA state, so such blocks never key the
 // entries of a build without them, or the reverse. config_flags bit 7 (KIMI_MOE_DOWN_Q1417) is carried into sched_ready bit 30 of
 // the copy: other decode MoE arithmetic. switch_flags bits in kStartupSwitchFingerprintMask are carried into the same
-// bits of dspark_dinkelbach of the copy. Every other field after the KIMIV807 layout is zeroed and not hashed.
+// bits of dspark_dinkelbach of the copy. Every other field after the KIMIV807 layout is zeroed and not hashed,
+// except in decode-tail builds (switch_flags bit 11, KIMI_SHORT_SUFFIX_DECODE_PASS): their hashed layout extends to the
+// effective WHT masks.
 inline StartupDigest startup_digest_fingerprint_input(const StartupDigest& d, const StartupDigestCacheKey& k) {
     StartupDigest fp = d;
     fp.magic          = KIMI_V8_NVME_FP_MAGIC;
@@ -297,7 +341,17 @@ inline StartupDigest startup_digest_fingerprint_input(const StartupDigest& d, co
     if (k.kda_slab_slots != 0u) fp.kda_slab_slots = k.kda_slab_slots;
     std::memset(reinterpret_cast<unsigned char*>(&fp) + kStartupDigestFingerprintBytes, 0,
                 sizeof(fp) - kStartupDigestFingerprintBytes);
+    if (d.switch_flags & kStartupSwitchShortSuffixDecode) {
+        std::memcpy(fp.moe_wht_in_layers, d.moe_wht_in_layers, sizeof(fp.moe_wht_in_layers));
+        std::memcpy(fp.moe_wht_out_layers, d.moe_wht_out_layers, sizeof(fp.moe_wht_out_layers));
+    }
     return fp;
+}
+
+// Decode tails publish state computed with the effective per-layer sign masks.
+inline size_t startup_digest_fingerprint_bytes(const StartupDigest& d) {
+    return (d.switch_flags & kStartupSwitchShortSuffixDecode) != 0u
+        ? offsetof(StartupDigest, dspark_warm_margin_slope_bits) : kStartupDigestFingerprintBytes;
 }
 
 // KV pool size (tokens) that the NVMe fingerprint records on a boot whose RAM plan clipped the pool: the pool the

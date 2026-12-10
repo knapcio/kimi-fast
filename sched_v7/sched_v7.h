@@ -56,7 +56,8 @@ extern "C" {
 #ifndef KIMI_WIDE_COPY_GATE
 #define KIMI_WIDE_COPY_GATE 1
 #endif
-#define SCHED_V7_DECISION_POLICY_VERSION ((KIMI_WIDE_COPY_GATE) ? 8u : 9u)
+// Build switches that change prefill scheduling decisions add one bit each above bit 8 (sched_policy_version.h).
+#include "sched_policy_version.h"
 //
 // One prefill pass per follow-up turn (compile time, `-DKIMI_PREFILL_ONE_PASS=0|1`, default 1; prefill_plan.h).
 // 1: once the rest of a sharded-path prompt fits in one chunk it runs as one forward pass, with the KDA checkpoints of
@@ -533,6 +534,10 @@ const SchedRowDesc* sched_v7_get_arena_rows_dev(const SchedEngine* eng);
 // Returns device pointer to a sequence's logical->physical KV page table [max_seq_pages].
 const uint32_t* sched_v7_get_seq_page_table_dev(const SchedEngine* eng, uint32_t seq_id);
 // Returns host copy of a sequence's logical->physical page IDs.
+#if KIMI_DSA_PERSIST_BOUNDS
+void sched_v7_prefix_bound_ids(const SchedEngine* eng, uint32_t sid, uint32_t full_prefix,
+                               uint64_t* ids, uint32_t pages);
+#endif
 SchedStatus    sched_v7_get_seq_pages_host(const SchedEngine* eng, uint32_t seq_id,
                                            uint32_t* out_pages, uint32_t max_pages, uint32_t* out_n);
 
@@ -702,6 +707,13 @@ SchedStatus sched_v7_c1_prepare_prefill_pass(SchedEngine* eng, uint32_t seq_id, 
                                              uint32_t* out_pages_before, cudaStream_t stream);
 void sched_v7_c1_unprepare_prefill_pass(SchedEngine* eng, uint32_t seq_id, uint32_t pages_before,
                                         const uint32_t* ckpt_slots, uint32_t n_ckpt);
+#if KIMI_PREFILL_SUPERCHUNK
+uint64_t sched_v7_prefix_reservation_bytes(uint32_t pages);
+SchedStatus sched_v7_reserve_prefill_prefix(SchedEngine* eng);
+void sched_v7_release_prefill_prefix(SchedEngine* eng);
+SchedStatus sched_v7_stage_prefill_prefix(SchedEngine* eng, uint32_t seq_id, uint32_t end);
+void sched_v7_discard_staged_prefix(SchedEngine* eng);
+#endif
 SchedStatus sched_v7_c1_finalize_prefill_ckpt(SchedEngine* eng, uint32_t seq_id, uint32_t count, uint32_t ckpt_slot);
 void sched_v7_c1_release_kda_ckpts(SchedEngine* eng, const uint32_t* slots, uint32_t n);
 

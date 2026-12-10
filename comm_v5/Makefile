@@ -20,6 +20,7 @@ LDFLAGS   := -L$(CUDA_HOME)/lib64 -L$(CUDA_HOME)/lib64/stubs -lcuda -libverbs -l
 # flags differ from the last build, so the objects are rebuilt exactly on a flag change.
 EXTRA_CXXFLAGS ?=
 NVCCFLAGS += $(EXTRA_CXXFLAGS)
+CXXFLAGS  += $(EXTRA_CXXFLAGS)
 FLAGS_STAMP := build/extra_cxxflags.stamp
 
 LIB_OBJS   := build/comm_proxy_v5.o build/comm_decode_v5.o build/comm_prefill_v5.o
@@ -37,13 +38,13 @@ $(FLAGS_STAMP): FORCE | build
 	@printf '%s\n' '$(EXTRA_CXXFLAGS)' | cmp -s - $@ || printf '%s\n' '$(EXTRA_CXXFLAGS)' > $@
 FORCE:
 
-build/comm_proxy_v5.o: comm_proxy_v5.cpp kimi_comm_v5.h | build
+build/comm_proxy_v5.o: comm_proxy_v5.cpp kimi_comm_v5.h prefill_reservation.h $(FLAGS_STAMP) | build
 	$(HOST_CXX) $(CXXFLAGS) -c $< -o $@
 
 build/comm_decode_v5.o: comm_decode_v5.cu comm_decode_v5.cuh kimi_comm_v5.h comm_ptx_v5.cuh ../include/kimi_ptx.cuh $(FLAGS_STAMP) | build
 	$(NVCC) $(NVCCFLAGS) -c $< -o $@
 
-build/comm_prefill_v5.o: comm_prefill_v5.cu comm_prefill_v5.cuh ../sched_v7/sched_page.h kimi_comm_v5.h comm_ptx_v5.cuh ../include/kimi_ptx.cuh ../include/kimi_postwht_pack.cuh $(FLAGS_STAMP) | build
+build/comm_prefill_v5.o: comm_prefill_v5.cu router_rows.h comm_prefill_v5.cuh ../sched_v7/sched_page.h kimi_comm_v5.h comm_ptx_v5.cuh ../include/kimi_ptx.cuh ../include/kimi_postwht_pack.cuh $(FLAGS_STAMP) | build
 	$(NVCC) $(NVCCFLAGS) -c $< -o $@
 
 $(TARGET_LIB): $(LIB_OBJS) | build

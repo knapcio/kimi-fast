@@ -237,6 +237,16 @@ void test_shared_entry_kept() {
     CHECK(e->seqs[b].prefix_cached_tokens == 3u * kPage);
     CHECK(std::equal(a_pages.begin(), a_pages.end(), e->seqs[b].kv_pages.begin()));
     CHECK(repl_heads(e.get(), b) == 4u && e->kv_pool.repl_free.size() == 4u);
+#if KIMI_DSA_PERSIST_BOUNDS
+    uint64_t ids[4]{};
+    sched_v7_prefix_bound_ids(e.get(), b, 3u, ids, 4u);
+    for (unsigned i = 0; i < 3u; ++i) CHECK(ids[i] && ids[i] == e->seqs[b].pinned_prefix_nodes[i]);
+    CHECK(ids[3] == 0u);
+    std::swap(e->seqs[b].kv_pages[0], e->seqs[b].kv_pages[1]);
+    sched_v7_prefix_bound_ids(e.get(), b, 2u, ids, 4u);
+    CHECK(ids[0] == 0u && ids[1] == 0u && ids[2] == 0u && ids[3] == 0u);
+    std::swap(e->seqs[b].kv_pages[0], e->seqs[b].kv_pages[1]);
+#endif
     // d is cached and unshared; s stays live: the pool is empty.
     const uint32_t d = run_prefill(e.get(), make_prompt(2u * kPage, 502u));
     release(e.get(), d);
@@ -445,7 +455,7 @@ Snapshot snapshot(const SchedEngine* e) {
     for (const auto& kv : e->prefix_cache.nodes) {
         const auto& n = *kv.second;
         s.nodes[kv.first] = std::make_tuple(n.parent_id, n.kv_phys_page, n.kda_ckpt_slot, n.pin_count, n.lru_tick,
-                                            n.children);
+                                            std::vector<uint64_t>(n.children.begin(), n.children.end()));
     }
     for (const auto& q : e->seqs) {
         s.seq_pages.push_back(q.kv_pages);

@@ -34,6 +34,25 @@
 
 #include <stdint.h>
 
+#if KIMI_DSA_PERSIST_BOUNDS
+inline bool sched_v7_gather_selected(uint32_t active, uint32_t prefix, uint32_t capacity, bool full_fits = true) {
+    return active && active <= capacity && (!full_fits || active <= prefix / 2u);
+}
+
+// Returns an upper bound producing exactly the wire wave count, or zero to read the owner histogram.
+inline uint32_t sched_v7_selected_wave_bound(uint32_t active, uint32_t world, uint32_t owner_pages,
+                                             uint32_t peer_bytes) {
+    uint32_t cap = peer_bytes / 1152u;
+    if (cap > 65535u) cap = 65535u;
+    if (!active || !world || !cap || active > 0xfffffu) return 0u;
+    const uint32_t lower = 1u + (active - 1u) / world;
+    const uint32_t upper = uint64_t(owner_pages) * 256u < active ? owner_pages * 256u : active;
+    if (upper < lower || (lower - 1u) / cap != (upper - 1u) / cap) return 0u;
+    return upper;
+}
+#endif
+
+
 #define SCHED_V7_PLAN_PAGE_TOKENS 256u
 // Interior checkpoints a pass can carry: an unaligned start (first page boundary), the page-aligned body end, the
 // near-tail page and, without a tail, nothing more (the prompt end is the pass end).
@@ -125,3 +144,26 @@ static inline SchedV7C1PrefillPass sched_v7_c1_prefill_pass(uint32_t pos, uint32
     }
     return merged;
 }
+
+#if KIMI_PREFILL_SUPERCHUNK
+// Extend an eligible 4K sharded pass with whole chunks from the original schedule.
+// All intermediate ends remain checkpoints. The short near-tail chunks continue
+// through the ordinary one-pass planner.
+static inline SchedV7C1PrefillPass sched_v7_c1_superchunk(SchedV7C1PrefillPass pass, uint32_t pos,
+                                                          uint32_t n_prompt, uint32_t chunk_m,
+                                                          const SchedV7C1MergeLimits& lim) {
+    if (chunk_m != 4096u || pass.len != chunk_m || pass.n_ckpt || pos < lim.min_start ||
+        pos % SCHED_V7_PLAN_PAGE_TOKENS != 0u) return pass;
+    const uint32_t first_end = pos + chunk_m;
+    const uint32_t limit = first_end <= lim.path_split && lim.path_split < lim.max_end
+                               ? lim.path_split : lim.max_end;
+    uint32_t end = first_end;
+    while (pass.n_ckpt < SCHED_V7_PLAN_MAX_CKPTS && end < limit && limit - end >= chunk_m &&
+           end < n_prompt && sched_v7_c1_prefill_chunk(end, n_prompt, n_prompt, chunk_m, false) == chunk_m) {
+        pass.ckpt[pass.n_ckpt++] = end;
+        pass.len += chunk_m;
+        end += chunk_m;
+    }
+    return pass;
+}
+#endif

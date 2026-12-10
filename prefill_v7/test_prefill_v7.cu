@@ -16,23 +16,54 @@
 //      `test_prefill_v7 <model_dir> 11 [routes.u32]` runs it alone
 //  12-14. Build-time MoE switches KIMI_PREFILL_TILE_REUSE (12), KIMI_PREFILL_DOWN_TRANSPOSED (13), both (14):
 //      byte equality with both switches at 0 on all six TP shards, and paired timing; not in the default set:
-//      `test_prefill_v7 <model_dir> 12|13|14|ab` (ab = all three, loading the shards once)
+//      `test_prefill_v7 <model_dir> 12|13|14|25|ab` (ab = all four, loading the shards once)
 //  15. --turbo FP8 routed-MoE FC1 (KIMI_TURBO_PREFILL_FP8): error and timing on real layers, all six TP shards
 //      (information only), plus reproducibility, row-locality and the exact fallback; not in the default set:
 //      `test_prefill_v7 <model_dir> 15 [layer ...]` runs it alone (default layers 1 46 92)
 //  16. --turbo dynamic experts per token in prefill (KIMI_TURBO_PREFILL_DYNK=1 builds only): filtered routes equal an
 //      independent host filter through the v5 and v7 MoE dispatches, whole and split prompts; not in the default
 //      set: `test_prefill_v7 <model_dir> 16` runs it alone
+//  17. TP6 owner Down projection and gather on a single-GPU mesh (KIMI_PREFILL_DOWN_OWNER_ROWS=1 builds only):
+//      `test_prefill_v7 <model_dir> 17`
+//  18. One- vs two-pass post-WHT Down parity and timing (KIMI_PREFILL_DOWN_TWO_PASS=1 builds only):
+//      `test_prefill_v7 <model_dir> 18|18-all`
+//  19. Super-chunk MoE (2..4 full 4096-row slices in one call) vs consecutive 4K calls: byte equality and per-slice
+//      fallback flags (KIMI_PREFILL_SUPERCHUNK=1 builds only): `test_prefill_v7 <model_dir> 19`
+//  20. Persistent DSA bounds: paged TC scoring vs packed shards and the stage-2 MLA gathers on a single-GPU mesh
+//      (KIMI_DSA_PERSIST_BOUNDS=1 builds only; no model files): `test_prefill_v7 [<model_dir>] 20`; the default
+//      suite of such a build runs it first
+//  21. 192-row KDA WY slabs vs the 384-row schedule, and a whole 4096-row layer through the production bridge on a
+//      six-rank single-GPU mesh with the KDA half overlap (KIMI_PREFILL_KDA_L2=1 builds only): `test_prefill_v7 <model_dir> 21`
+//  22. Two packed prefill tails vs two standalone forwards (KDA, MLA, DSA, conv state, outputs, fallback replay;
+//      KIMI_PACKED_PREFILL=1 builds only): `test_prefill_v7 <model_dir> 22 [full]` (full = all 93 layers)
+//  23. --turbo pre-WHT FC1 block scaling (KIMI_PREFILL_ALPHA_ON_WEIGHTS=1 builds only; other arithmetic): signed alpha
+//      witness per width, repeat / poison / full-compact equality, timing; `test_prefill_v7 <model_dir> 23`, and in the
+//      default suite of such a build
+//  24. DSA global threshold replay of the serving bridge's stage one over six simulated ranks, weight-free
+//      (KIMI_DSA_GLOBAL_THRESHOLD=1 builds only): `test_prefill_v7 24`
+//  25. KIMI_PREFILL_DOWN_LOCAL_AGG (zero-atomic local-aggregation Down) against both switches at 0, same harness:
+//      `test_prefill_v7 <model_dir> 25` (also in `ab`); prefill_v7/build/test_down_local_agg_ab is the synthetic A/B
 #include "dense_mxfp8_v7.cuh"
+#include "../src/prefill_down_owner.h"
 #include "kda_wy_v7.cuh"
 #include "dsa_tc_prefill_v7.cuh"
+#if KIMI_DSA_PERSIST_BOUNDS
+#include "dsa_pack_shard.cuh"
+#include "../src/kimi_prefill_v7_bridge.h"
+#endif
 #include "flash_mla_unabsorbed_v7.cuh"
 #include "shared_k2_prefill_v7.cuh"
 #include "moe_prefill_v7.cuh"
+#if KIMI_PREFILL_ALPHA_ON_WEIGHTS
+#include "moe_prewht_mma.cuh"
+#endif
 #include "test_moe_ab.cuh"
 #include "../src/prefill_moe_dispatch.cuh"
+#if KIMI_PREFILL_DOWN_TWO_PASS
+#include "../src/moe_rs_overlap.cuh"
+#endif
 #include "../include/kimi_postwht_pack.cuh"
-#if KIMI_DSA_GLOBAL_THRESHOLD
+#if KIMI_PREFILL_KDA_L2 || KIMI_DSA_GLOBAL_THRESHOLD
 #include "../src/kimi_prefill_v7_bridge.h"
 #endif
 
@@ -53,6 +84,7 @@
 #include <random>
 #include <string>
 #include <thread>
+#include <type_traits>
 #include <vector>
 
 #define CHECK_CUDA(expr) do {                                                                 \
@@ -63,6 +95,10 @@
         std::exit(1);                                                                         \
     }                                                                                         \
 } while (0)
+
+#if KIMI_PREFILL_DOWN_OWNER_ROWS
+bool test_owner_down(const std::string& model_dir);
+#endif
 
 namespace {
 
@@ -3017,6 +3053,9 @@ static bool moe_f2_clip_blocks_22_23(const MoeTestBufs& b) {
     kimi_v7::MoeDownPassCallbacks cb_clip{}, cb_ref{};
     cb_clip.on_pass_done = cb_ref.on_pass_done = &PassLog::on_pass;
     cb_clip.ob_step_override = cb_ref.ob_step_override = 8u;
+#if KIMI_PREFILL_DOWN_TWO_PASS
+    cb_clip.legacy_per_pass_clipping = cb_ref.legacy_per_pass_clipping = true;
+#endif
     cb_clip.user = &log_clip;
     cb_ref.user  = &log_ref;
 
@@ -3740,6 +3779,9 @@ static bool t9_case(const MoeTestBufs& b, uint8_t* d_stage, float* d_fold_new, f
         t9_set_routing(b, M, r, impulse);
         kimi_v7::MoeDownPassCallbacks cb_ref{};
         cb_ref.ob_step_override = ob_override;
+#if KIMI_PREFILL_DOWN_TWO_PASS
+        cb_ref.legacy_per_pass_clipping = ob_override == 8u;
+#endif
         cb_ref.down_plan = plan;
         launch_ok &= kimi_v7::launch_moe_prefill_v7(b.d_lat, b.d_tids, b.d_tg, b.blobs, b.d_out1, M, *b.sc_ext,
                                                     b.stream, b.d_ext, 6500u, &cb_ref, 1, 1, nullptr);
@@ -3752,6 +3794,9 @@ static bool t9_case(const MoeTestBufs& b, uint8_t* d_stage, float* d_fold_new, f
         cb_old.on_pass_done = &T9Ctx::on_pass;
         cb_old.user = &old_ctx;
         cb_old.ob_step_override = ob_override;
+#if KIMI_PREFILL_DOWN_TWO_PASS
+        cb_old.legacy_per_pass_clipping = ob_override == 8u;
+#endif
         // Previous schedule; the sign-fallback case keeps the case plan so both paths flip to the fallback
         // in the same pass (blocks finalized before the flip keep the WHT result by design).
         cb_old.down_plan = impulse ? plan : uint32_t(kimi_v7::MOE_DOWN_PLAN_8866);
@@ -3763,6 +3808,9 @@ static bool t9_case(const MoeTestBufs& b, uint8_t* d_stage, float* d_fold_new, f
         cb_new.pack_postwht = &T9Ctx::on_pack;
         cb_new.user = &new_ctx;
         cb_new.ob_step_override = ob_override;
+#if KIMI_PREFILL_DOWN_TWO_PASS
+        cb_new.legacy_per_pass_clipping = ob_override == 8u;
+#endif
         cb_new.down_plan = plan;
         launch_ok &= kimi_v7::launch_moe_prefill_v7(b.d_lat, b.d_tids, b.d_tg, b.blobs, b.d_out2, M, *b.sc_ext,
                                                     b.stream, b.d_ext, 6500u, &cb_new, 1, 1, nullptr);
@@ -3938,38 +3986,41 @@ struct T10KdaRun {
 
 struct T10KdaInputs {
     __nv_bfloat16 *q = nullptr, *k = nullptr, *v = nullptr, *g = nullptr, *fb = nullptr, *b = nullptr;
+    void free() { cudaFree(q); cudaFree(k); cudaFree(v); cudaFree(g); cudaFree(fb); cudaFree(b); }
 };
 
 static bool t10_kda_call(const kimi::LoadedLayer& l1, const T10KdaInputs& in, T10KdaRun& run, uint32_t r0,
                          uint32_t rows, kimi_v7::KdaWyScratch& sc, cudaStream_t stream, int inter48,
-                         const kimi_v7::KdaWyCheckpoints* ck) {
+                         const kimi_v7::KdaWyCheckpoints* ck
+#if KIMI_PREFILL_KDA_L2
+                         , kimi_v7::KdaWyRange range = {}
+#endif
+                         ) {
     const size_t o = size_t(r0) * 2048u;
     return kimi_v7::launch_kda_wy_prefill_v7(
         in.q + o, in.k + o, in.v + o, in.g + o, in.fb + o, in.b + size_t(r0) * 16u,
         l1.conv_q, l1.conv_k, l1.conv_v, l1.dt_bias, l1.a_log, l1.o_norm,
         run.hist, run.hist + 3u * 2048u, run.hist + 6u * 2048u, run.state,
-        run.out + o, run.fq + o, run.fs + size_t(r0) * 64u, rows, sc, stream, inter48, ck);
+        run.out + o, run.fq + o, run.fs + size_t(r0) * 64u, rows, sc, stream, inter48, ck
+#if KIMI_PREFILL_KDA_L2
+        , range
+#endif
+        );
 }
 
-// One split on real Layer 1 KDA weights; returns true when every compared byte is equal.
-static bool t10_kda_case(const kimi::LoadedLayer& l1, const T10Split& sp, int inter48, kimi_v7::KdaWyScratch& sc,
-                         cudaStream_t stream) {
-    uint32_t M = 0u;
-    for (uint32_t p : sp.parts) M += p;
-    const size_t n_st = 16u * 128u * 128u, n_h = 9u * 2048u;
+static void t10_kda_inputs(uint32_t M, T10KdaInputs& in, std::vector<float>& h_s0,
+                           std::vector<__nv_bfloat16>& h_h0) {
     std::vector<__nv_bfloat16> h_q(size_t(M) * 2048u), h_k(h_q.size()), h_v(h_q.size()), h_g(h_q.size()),
-        h_fb(h_q.size()), h_b(size_t(M) * 16u), h_h0(n_h);
+        h_fb(h_q.size()), h_b(size_t(M) * 16u);
     fill_rand_bf16(h_q, 10001u + M, 0.3f);  fill_rand_bf16(h_k, 10002u + M, 0.3f);
     fill_rand_bf16(h_v, 10003u + M, 0.3f);  fill_rand_bf16(h_g, 10004u + M, 0.5f);
     fill_rand_bf16(h_fb, 10005u + M, 1.0f); fill_rand_bf16(h_b, 10006u + M, 0.5f);
     fill_rand_bf16(h_h0, 10007u, 0.2f);
-    std::vector<float> h_s0(n_st);
     {
         std::mt19937 rng(10008u + M);
         std::normal_distribution<float> nd(0.0f, 0.05f);
         for (auto& x : h_s0) x = nd(rng);
     }
-    T10KdaInputs in{};
     __nv_bfloat16** bufs[5] = {&in.q, &in.k, &in.v, &in.g, &in.fb};
     const std::vector<__nv_bfloat16>* srcs[5] = {&h_q, &h_k, &h_v, &h_g, &h_fb};
     for (int i = 0; i < 5; i++) {
@@ -3978,6 +4029,32 @@ static bool t10_kda_case(const kimi::LoadedLayer& l1, const T10Split& sp, int in
     }
     CHECK_CUDA(cudaMalloc(&in.b, h_b.size() * 2));
     CHECK_CUDA(cudaMemcpy(in.b, h_b.data(), h_b.size() * 2, cudaMemcpyHostToDevice));
+}
+
+static uint64_t t10_output_diff(const T10KdaRun& ref, const T10KdaRun& x, uint32_t rows) {
+    const size_t n = size_t(rows) * KIMI_KDA_OUT_TP6;
+    return t10_bytes_diff(t10_d2h(ref.out, n).data(), t10_d2h(x.out, n).data(), n * 2) +
+           t10_bytes_diff(t10_d2h(ref.fq, n).data(), t10_d2h(x.fq, n).data(), n) +
+           t10_bytes_diff(t10_d2h(ref.fs, n / 32).data(), t10_d2h(x.fs, n / 32).data(), n / 32);
+}
+
+static uint64_t t10_run_diff(const T10KdaRun& ref, const T10KdaRun& x, uint32_t M) {
+    constexpr size_t n_st = 16u * 128u * 128u, n_h = 9u * 2048u;
+    return t10_bytes_diff(t10_d2h(ref.state, n_st).data(), t10_d2h(x.state, n_st).data(), n_st * 4) +
+           t10_bytes_diff(t10_d2h(ref.hist, n_h).data(), t10_d2h(x.hist, n_h).data(), n_h * 2) +
+           t10_output_diff(ref, x, M);
+}
+
+// One split on real Layer 1 KDA weights; returns true when every compared byte is equal.
+static bool t10_kda_case(const kimi::LoadedLayer& l1, const T10Split& sp, int inter48, kimi_v7::KdaWyScratch& sc,
+                         cudaStream_t stream) {
+    uint32_t M = 0u;
+    for (uint32_t p : sp.parts) M += p;
+    const size_t n_st = 16u * 128u * 128u, n_h = 9u * 2048u;
+    std::vector<__nv_bfloat16> h_h0(n_h);
+    std::vector<float> h_s0(n_st);
+    T10KdaInputs in{};
+    t10_kda_inputs(M, in, h_s0, h_h0);
 
     T10KdaRun two{}, one{}, plain{};
     two.alloc(M, h_s0, h_h0); one.alloc(M, h_s0, h_h0); plain.alloc(M, h_s0, h_h0);
@@ -4008,25 +4085,14 @@ static bool t10_kda_case(const kimi::LoadedLayer& l1, const T10Split& sp, int in
         d_ck += t10_bytes_diff(snap_s[i].data(), t10_d2h(ck.state[i], n_st).data(), n_st * 4);
         d_ck += t10_bytes_diff(snap_h[i].data(), t10_d2h(ck.conv[i], n_h).data(), n_h * 2);
     }
-    auto run_diff = [&](const T10KdaRun& x) {
-        return t10_bytes_diff(t10_d2h(two.state, n_st).data(), t10_d2h(x.state, n_st).data(), n_st * 4) +
-               t10_bytes_diff(t10_d2h(two.hist, n_h).data(), t10_d2h(x.hist, n_h).data(), n_h * 2) +
-               t10_bytes_diff(t10_d2h(two.out, size_t(M) * 2048u).data(), t10_d2h(x.out, size_t(M) * 2048u).data(),
-                              size_t(M) * 2048u * 2) +
-               t10_bytes_diff(t10_d2h(two.fq, size_t(M) * 2048u).data(), t10_d2h(x.fq, size_t(M) * 2048u).data(),
-                              size_t(M) * 2048u) +
-               t10_bytes_diff(t10_d2h(two.fs, size_t(M) * 64u).data(), t10_d2h(x.fs, size_t(M) * 64u).data(),
-                              size_t(M) * 64u);
-    };
-    const uint64_t d_one = run_diff(one), d_plain = run_diff(plain);
+    const uint64_t d_one = t10_run_diff(two, one, M), d_plain = t10_run_diff(two, plain, M);
     printf("  [KDA %-16s M=%4u inter48=%d] checkpoint bytes diff=%llu | final state+conv+outputs diff=%llu "
            "| info: one call without forced slab ends diff=%llu\n", sp.name, M, inter48,
            (unsigned long long)d_ck, (unsigned long long)d_one, (unsigned long long)d_plain);
     ok &= (d_ck == 0ull && d_one == 0ull);
     for (uint32_t i = 0; i < ck.n; i++) { cudaFree(ck.state[i]); cudaFree(ck.conv[i]); }
     two.free(); one.free(); plain.free();
-    for (int i = 0; i < 5; i++) cudaFree(*bufs[i]);
-    cudaFree(in.b);
+    in.free();
     return ok;
 }
 
@@ -4724,14 +4790,14 @@ static bool test_group_parallel_v7(const kimi::LoadedLayer& l1, cudaStream_t str
 //   pass's consumer sees (fused route), and the fallback trace.
 //   - rank 0: chunks 1, 255, 256, 257, 1170, 4096 and the merged one-pass shapes of test 10 (286, 903, 1277,
 //     1500, 612), uniform / skewed / Zipf(0.8) routes;
-//   - fallbacks (each case must show its fallback in the trace): a gate-5000 row (post-WHT fallback, test 10),
+//   - fallbacks (each case must show its fallback in the trace): an infinite-gate row (post-WHT fallback),
 //     a row overflowing FP16 after the pre-WHT (pre-WHT fallback, test 6), down_sv blocks 22-23 at +-65504 in
 //     every expert (post-WHT clip in the last passes, test 6), on all six TP shards;
 //   - ranks 1-5: test 9's per-rank routes and gates; rank 0 in the compact expert-scale layout.
 //   Time, rank 0, M = 4096, each route: FC1 stage (call start -> FC1 launched: grouping, pre-WHT, FC1), Down
 //   stage (-> call end: all Down passes with their finalize) and the whole call. The two settings alternate,
-//   3 warm-up pairs, then 9 timed pairs: medians and the paired deltas. GO = 0 differing bytes everywhere and
-//   the stage the switch changes faster in all 9 pairs.
+//   3 warm-up pairs, then 9 timed pairs: medians and the paired deltas. PASS = 0 differing bytes everywhere; the
+//   timing is reported (pairs in which the changed stage is faster, per route and in total) and never fails the run.
 // ============================================================================
 constexpr uint32_t AB_MAX_M   = 4096u;
 constexpr uint32_t AB_OVF_ROW = 200u;
@@ -4744,7 +4810,9 @@ static const char* ab_route_name(AbRoute r) {
 }
 
 // Uniform / skewed: test 6's patterns. Zipf: 16 distinct experts per row, p(i) ~ 1 / (i + 1)^0.8 over a fixed
-// expert permutation. Rank: test 9's per-rank skewed routes and gates. `fb_row` < M gets gate 5000 on every slot.
+// expert permutation. Rank: test 9's per-rank skewed routes and gates. `fb_row` < M gets an infinite gate on every
+// slot: the post-WHT guard checks the weighted contribution (non-finite or |v| > 1023), and an infinite gate makes it
+// non-finite for any activation and weights (a gate of 5000 stays under the bound and does not trip it).
 static void ab_routes(AbRoute kind, uint32_t M, uint32_t rank, uint32_t fb_row, std::vector<uint32_t>& ids,
                       std::vector<float>& g) {
     ids.assign(size_t(M) * KIMI_TOP_K, 0u);
@@ -4782,7 +4850,7 @@ static void ab_routes(AbRoute kind, uint32_t M, uint32_t rank, uint32_t fb_row, 
             const float scale = (kind == AbRoute::Rank) ? 1.0f + 0.25f * float(rank) : 1.0f;
             const float base  = (0.03f + 0.005f * float(k)) * scale;
             ids[size_t(r) * 16u + k] = e;
-            g[size_t(r) * 16u + k] = (r == fb_row) ? 5000.0f : base;
+            g[size_t(r) * 16u + k] = (r == fb_row) ? INFINITY : base;
             k++;
         }
     }
@@ -4802,7 +4870,7 @@ void ab_diff_bytes_kernel(const uint32_t* __restrict__ a, const uint32_t* __rest
 }
 
 struct AbCtx {
-    MoeAbApi v[4];                           // off, reuse, rowt, both
+    MoeAbApi v[5];                           // off, reuse, rowt, both, lagg
     std::vector<kimi::LoadedLayer> shards;   // TP ranks 0..5 of layer 1 ([0] = shallow view of the caller's)
     uint8_t* compact = nullptr;              // rank 0 blobs, compact expert-scale layout
     uint8_t* clip    = nullptr;              // one rank's full blobs, down_sv blocks 22-23 at +-65504
@@ -4852,7 +4920,7 @@ struct AbCase {
     uint32_t M;
     AbRoute  route;
     uint32_t layout;  // 0 full, 1 compact (rank 0), 2 clip blobs (c.clip, sign meta verified in the call)
-    uint32_t fb_row;  // gate-5000 row, UINT32_MAX for none
+    uint32_t fb_row;  // infinite-gate row (post-WHT fallback), UINT32_MAX for none
     bool     ovf;     // latents with the pre-WHT overflow row
     uint32_t expect;  // fallback the trace must show: 0 none, 1 pre-WHT, 2 post-WHT
 };
@@ -4935,14 +5003,14 @@ static int64_t ab_bytes_all(AbCtx& c, const MoeAbApi& a, const MoeAbApi& b, cons
                              UINT32_MAX, false, 0u});
         }
     }
-    cases.push_back({"gate-5000 row", 0u, 903u, AbRoute::Skewed, 0u, 512u + 256u + 7u, false, 2u});
-    cases.push_back({"gate-5000 row", 0u, 4096u, AbRoute::Uniform, 0u, 4000u, false, 2u});
+    cases.push_back({"inf-gate row", 0u, 903u, AbRoute::Skewed, 0u, 512u + 256u + 7u, false, 2u});
+    cases.push_back({"inf-gate row", 0u, 4096u, AbRoute::Uniform, 0u, 4000u, false, 2u});
     cases.push_back({"pre-WHT overflow row", 0u, 257u, AbRoute::Skewed, 0u, UINT32_MAX, true, 1u});
     cases.push_back({"pre-WHT overflow row", 0u, 4096u, AbRoute::Zipf, 0u, UINT32_MAX, true, 1u});
     for (uint32_t M : {1u, 257u, 1170u, 4096u}) {
         cases.push_back({"compact layout", 0u, M, AbRoute::Skewed, 1u, UINT32_MAX, false, 0u});
     }
-    cases.push_back({"compact gate-5000 row", 0u, 4096u, AbRoute::Skewed, 1u, 4000u, false, 2u});
+    cases.push_back({"compact inf-gate row", 0u, 4096u, AbRoute::Skewed, 1u, 4000u, false, 2u});
     for (uint32_t r = 1u; r < 6u; r++) {
         cases.push_back({"TP shard", r, 1170u, AbRoute::Rank, 0u, UINT32_MAX, false, 0u});
         cases.push_back({"TP shard", r, 4096u, AbRoute::Rank, 0u, UINT32_MAX, false, 0u});
@@ -4975,8 +5043,10 @@ static float ab_median(std::vector<float> v) {
 }
 
 // Paired timing of `a` (reference) and `b` at M = 4096 on rank 0; `stage` 0 = FC1, 1 = Down: the stage the switch
-// changes. Returns true when b is faster than a in all 9 pairs of that stage.
-static bool ab_time(AbCtx& c, const MoeAbApi& a, const MoeAbApi& b, AbRoute route, uint32_t stage, const char* tag) {
+// changes. Adds the pairs of that stage in which b is faster to `faster_pairs` and the timed pairs to `pairs`; false only
+// on a launch failure.
+static bool ab_time(AbCtx& c, const MoeAbApi& a, const MoeAbApi& b, AbRoute route, uint32_t stage, const char* tag,
+                    uint32_t& faster_pairs, uint32_t& pairs) {
     const uint32_t M = AB_MAX_M;
     std::vector<uint32_t> ids;
     std::vector<float> g;
@@ -5012,7 +5082,6 @@ static bool ab_time(AbCtx& c, const MoeAbApi& a, const MoeAbApi& b, AbRoute rout
     CHECK_CUDA(cudaEventDestroy(ef));
     CHECK_CUDA(cudaEventDestroy(e1));
     static const char* kStage[3] = {"FC1 stage ", "Down stage", "whole call"};
-    bool go = false;
     for (uint32_t q = 0u; q < 3u; q++) {
         std::vector<float> dl;
         uint32_t faster = 0u;
@@ -5025,9 +5094,12 @@ static bool ab_time(AbCtx& c, const MoeAbApi& a, const MoeAbApi& b, AbRoute rout
         printf("  [%s Time %-7s M=4096] %s %s=%.3f %s=%.3f ms | paired delta median %+.4f ms (%+.4f..%+.4f), "
                "faster in %u/%zu | x92 layers: %+.1f ms per 4K chunk\n", tag, ab_route_name(route), kStage[q],
                a.name, ma, b.name, mb, md, *mm.first, *mm.second, faster, dl.size(), md * float(KIMI_NUM_MOE_LAYERS));
-        if (q == stage) go = (faster == dl.size());
+        if (q == stage) {
+            faster_pairs += faster;
+            pairs += uint32_t(dl.size());
+        }
     }
-    return go;
+    return true;
 }
 
 // Loads ranks 1-5 of layer 1, builds the compact rank-0 layer, the sign metas and the shared buffers.
@@ -5038,6 +5110,7 @@ static bool ab_setup(AbCtx& c, const std::string& model_dir, const kimi::LoadedL
     c.v[1] = moe_ab_reuse::moe_ab_api();
     c.v[2] = moe_ab_rowt::moe_ab_api();
     c.v[3] = moe_ab_both::moe_ab_api();
+    c.v[4] = moe_ab_lagg::moe_ab_api();
     for (const MoeAbApi& v : c.v) {
         if (!v.alloc()) return false;
     }
@@ -5122,33 +5195,1436 @@ static bool test_moe_switch_ab(AbCtx& c, uint32_t id, uint32_t arm, uint32_t sta
     char tag[8];
     snprintf(tag, sizeof(tag), "%u", id);
     const int64_t bytes = ab_bytes_all(c, c.v[0], c.v[arm], tag);
-    bool faster = true;
+    bool timed = true;
+    uint32_t faster = 0u, pairs = 0u;
     for (AbRoute r : {AbRoute::Uniform, AbRoute::Skewed, AbRoute::Zipf}) {
-        faster &= ab_time(c, c.v[0], c.v[arm], r, stage, tag);
+        timed &= ab_time(c, c.v[0], c.v[arm], r, stage, tag, faster, pairs);
     }
     const bool exact = (bytes == 0);
     static const char* kStage[3] = {"FC1 stage", "Down stage", "whole call"};
-    printf("  [%u] bytes: %s (%lld differing) | %s faster in every pair on all routes: %s -> %s\n", id,
+    // Byte equality decides; the speed is reported (medians and paired deltas per route above).
+    printf("  [%u] bytes: %s (%lld differing) | %s faster in %u/%u pairs over all routes%s -> %s\n", id,
            exact ? "IDENTICAL" : (bytes < 0 ? "INVALID" : "DIFFERENT"), (long long)(bytes < 0 ? 0 : bytes),
-           kStage[stage], faster ? "yes" : "no", (exact && faster) ? "GO" : (exact ? "EXACT, NOT FASTER" : "FAIL"));
-    return exact;
+           kStage[stage], faster, pairs, timed ? "" : " (a timed launch failed)",
+           (exact && timed) ? "PASS" : "FAIL");
+    return exact && timed;
 }
 
-// `which`: "12", "13", "14" or "ab" (all three).
+// `which`: "12", "13", "14", "25" or "ab" (all four).
 static bool run_moe_switch_tests(const std::string& which, const std::string& model_dir, const kimi::LoadedLayer& l1,
                                  cudaStream_t stream) {
     AbCtx c{};
     bool ok = ab_setup(c, model_dir, l1, stream);
-    if (!ok) fprintf(stderr, "  [FAIL] tests 12-14 setup failed\n");
+    if (!ok) fprintf(stderr, "  [FAIL] tests 12-14/25 setup failed\n");
     const bool all = (which == "ab");
-    bool ok12 = true, ok13 = true, ok14 = true;
-    if (ok && (all || which == "12")) ok12 = test_moe_switch_ab(c, 12u, 1u, 0u, "KIMI_PREFILL_TILE_REUSE=1");
-    if (ok && (all || which == "13")) ok13 = test_moe_switch_ab(c, 13u, 2u, 1u, "KIMI_PREFILL_DOWN_TRANSPOSED=1");
-    if (ok && (all || which == "14")) ok14 = test_moe_switch_ab(c, 14u, 3u, 2u, "both switches (stacked)");
+    const bool r12 = all || which == "12";
+    const bool r13 = all || which == "13";
+    const bool r14 = all || which == "14";
+    const bool r25 = all || which == "25";
+    bool ok12 = true, ok13 = true, ok14 = true, ok25 = true;
+    if (ok && r12) ok12 = test_moe_switch_ab(c, 12u, 1u, 0u, "KIMI_PREFILL_TILE_REUSE=1");
+    if (ok && r13) ok13 = test_moe_switch_ab(c, 13u, 2u, 1u, "KIMI_PREFILL_DOWN_TRANSPOSED=1");
+    if (ok && r14) ok14 = test_moe_switch_ab(c, 14u, 3u, 2u, "both switches (stacked)");
+    if (ok && r25) ok25 = test_moe_switch_ab(c, 25u, 4u, 1u, "KIMI_PREFILL_DOWN_LOCAL_AGG=1");
     ab_teardown(c);
-    printf("\nSUMMARY: [12] tile_reuse=%s  [13] down_transposed=%s  [14] stacked=%s (byte equality; speed above)\n",
-           ok && ok12 ? "PASS" : "FAIL", ok && ok13 ? "PASS" : "FAIL", ok && ok14 ? "PASS" : "FAIL");
-    return ok && ok12 && ok13 && ok14;
+    auto lbl = [&](bool ran, bool pass) { return !ran ? "SKIP" : ((ok && pass) ? "PASS" : "FAIL"); };
+    printf("\nSUMMARY: [12] tile_reuse=%s  [13] down_transposed=%s  [14] stacked=%s  [25] down_local_agg=%s (byte equality; speed above)\n",
+           lbl(r12, ok12), lbl(r13, ok13), lbl(r14, ok14), lbl(r25, ok25));
+    return ok && ok12 && ok13 && ok14 && ok25;
+}
+
+#if KIMI_PREFILL_DOWN_TWO_PASS
+// Test 18. Time from FC1 completion to the last Down finalize, excluding sign verification and FC1.
+struct DownTiming {
+    cudaEvent_t begin{}, end{};
+    uint32_t step{}, passes{};
+    bool schedule_ok = true;
+    static void start(void* ctx, cudaStream_t st) {
+        auto& t = *static_cast<DownTiming*>(ctx);
+        t.passes = 0u;
+        if (!KIMI_PREFILL_DOWN_TWO_PASS_CHECK) CHECK_CUDA(cudaEventRecord(t.begin, st));
+    }
+    static void finish(void* ctx, uint32_t pass, uint32_t count, uint32_t ob0, uint32_t width, cudaStream_t st) {
+        auto& t = *static_cast<DownTiming*>(ctx);
+        t.schedule_ok &= pass == t.passes && count == 28u / t.step && width == t.step && ob0 == pass * width;
+        ++t.passes;
+        if (!KIMI_PREFILL_DOWN_TWO_PASS_CHECK && pass + 1u == count) CHECK_CUDA(cudaEventRecord(t.end, st));
+    }
+};
+
+static bool t18_case(const MoeTestBufs& b, uint8_t* stage, uint32_t rows, kimi::MoeLayout layout,
+                     const kimi_v7::MoeV7SignMeta* meta, uint32_t* trace, const char* mode,
+                     uint32_t initial_sign, uint32_t final_sign) {
+    t9_set_routing(b, rows, 0u, false);
+    bool ok = true;
+    float samples[2][15]{};
+    DownTiming t{};
+    if (!KIMI_PREFILL_DOWN_TWO_PASS_CHECK) {
+        CHECK_CUDA(cudaEventCreate(&t.begin));
+        CHECK_CUDA(cudaEventCreate(&t.end));
+    }
+    kimi_v7::MoeDownPassCallbacks cb{};
+    cb.on_fc1_done = &DownTiming::start;
+    cb.on_pass_done = &DownTiming::finish;
+    cb.user = &t;
+    for (int iter = 0; iter < (KIMI_PREFILL_DOWN_TWO_PASS_CHECK ? 1 : 18); ++iter) {
+        for (int j = 0; j < 2; ++j) {
+            const int arm = (j + iter) % 2;
+            t.step = arm ? 14u : 28u;
+            cb.ob_step_override = arm ? kimi_v7::moe_prefill_v7_query_down_ob_step(rows, nullptr, 1) : 28u;
+            float* output = arm ? b.d_out2 : b.d_out1;
+            // Distinct poison exposes omitted writes, including outputs whose expected bits are zero.
+            CHECK_CUDA(cudaMemsetAsync(output, arm ? 0xa5 : 0x5a, size_t(rows) * KIMI_ROUTED_HIDDEN * 4u, b.stream));
+            CHECK_CUDA(kimi_v7::launch_moe_prefill_v7(b.d_lat, b.d_tids, b.d_tg, b.blobs, output, rows, *b.sc_ext,
+                b.stream, nullptr, 0u, &cb, 1, 1, meta, layout, trace + arm * 4u) ? cudaSuccess : cudaErrorUnknown);
+            CHECK_CUDA(cudaStreamSynchronize(b.stream));
+            ok &= t.schedule_ok && t.passes == 28u / t.step;
+            if (iter >= 3 && ok) CHECK_CUDA(cudaEventElapsedTime(&samples[arm][iter - 3], t.begin, t.end));
+        }
+    }
+    if (!KIMI_PREFILL_DOWN_TWO_PASS_CHECK) {
+        CHECK_CUDA(cudaEventDestroy(t.begin));
+        CHECK_CUDA(cudaEventDestroy(t.end));
+    }
+    const auto flags = t10_d2h(trace, 8u);
+    ok &= std::memcmp(flags.data(), flags.data() + 4, 4u * sizeof(uint32_t)) == 0 &&
+          flags[1] == initial_sign && flags[3] == final_sign;
+    const size_t n = size_t(rows) * KIMI_ROUTED_HIDDEN;
+    const auto ref = t10_d2h(b.d_out1, n);
+    const auto out = t10_d2h(b.d_out2, n);
+    const auto diff = t10_bytes_diff(ref.data(), out.data(), n * sizeof(float));
+
+    // Check exactly what a receiver sees, including negative zero, before its first FP32 addition.
+    T9Ctx ctx{stage, nullptr, b.d_out2, rows, 1u};
+    kimi_v7::MoeDownPassCallbacks pack{};
+    pack.user = &ctx;
+    pack.pack_postwht = &T9Ctx::on_pack;
+    CHECK_CUDA(cudaMemsetAsync(stage, 0x93, 2ull * T9_RANKS * T9_PEER, b.stream));
+    CHECK_CUDA(kimi_v7::launch_moe_prefill_v7(b.d_lat, b.d_tids, b.d_tg, b.blobs, b.d_out2, rows, *b.sc_ext,
+        b.stream, nullptr, 0u, &pack, 1, 1, meta, layout) ? cudaSuccess : cudaErrorUnknown);
+    CHECK_CUDA(cudaStreamSynchronize(b.stream));
+    std::vector<float> packed(n);
+    constexpr size_t width = 14u * 128u * sizeof(float);
+    for (uint32_t pass = 0; pass < 2; ++pass) {
+        for (uint32_t rank = 0; rank < T9_RANKS; ++rank) {
+            uint32_t r0, rc;
+            t9_owner_span(rank, rows, r0, rc);
+            CHECK_CUDA(cudaMemcpy2D(packed.data() + size_t(r0) * KIMI_ROUTED_HIDDEN + pass * 14u * 128u,
+                KIMI_ROUTED_HIDDEN * sizeof(float), ctx.slot(pass) + rank * T9_PEER, width, width, rc,
+                cudaMemcpyDeviceToHost));
+        }
+    }
+    const auto wire_diff = t10_bytes_diff(ref.data(), packed.data(), n * sizeof(float));
+    uint32_t deferred = 0u, tiles = 0u;
+    if (flags[3]) {
+        CHECK_CUDA(cudaMemcpy(&tiles, b.sc_ext->d_num_tiles + 1, sizeof(tiles), cudaMemcpyDeviceToHost));
+        auto flags_by_tile = t10_d2h(b.sc_ext->d_work_ctrs + kimi_v7::MOE_V7_DEFERRED_TILE_OFFSET, tiles);
+        deferred = static_cast<uint32_t>(std::count(flags_by_tile.begin(), flags_by_tile.end(), 1u));
+    }
+    if (initial_sign == 1u && final_sign == 0u) {
+        kimi_v7::MoeDownPassCallbacks per_pass{};
+        per_pass.ob_step_override = 14u;
+        per_pass.legacy_per_pass_clipping = true;
+        CHECK_CUDA(kimi_v7::launch_moe_prefill_v7(b.d_lat, b.d_tids, b.d_tg, b.blobs, b.d_out2, rows, *b.sc_ext,
+            b.stream, nullptr, 0u, &per_pass, 1, 1, meta, layout) ? cudaSuccess : cudaErrorUnknown);
+        CHECK_CUDA(cudaStreamSynchronize(b.stream));
+        ok &= t10_bytes_diff(ref.data(), t10_d2h(b.d_out2, n).data(), n * sizeof(float)) > 0;
+    }
+    for (auto& arm : samples) std::sort(arm, arm + 15);
+    ok &= diff == 0 && wire_diff == 0;
+    printf("[18] M=%u %s %s ", rows, layout == kimi::MoeLayout::Full ? "full" : "compact", mode);
+    if (!KIMI_PREFILL_DOWN_TWO_PASS_CHECK)
+        printf("one_us=%.2f two_us=%.2f ", samples[0][7] * 1000.f, samples[1][7] * 1000.f);
+    printf("diff_bytes=%llu packed_diff_bytes=%llu sign=%u->%u deferred_tiles=%u/%u %s\n",
+           (unsigned long long)diff, (unsigned long long)wire_diff,
+           flags[1], flags[3], deferred, tiles, ok ? "PASS" : "FAIL");
+    return ok;
+}
+
+// Each of 16 experts receives all 512 rows. Supply a constant, nonzero half at
+// the FC1/Down boundary so every BM80 tile has a known clipping bound.
+struct T18TileFixture {
+    const MoeTestBufs& b;
+    static constexpr uint32_t rows = 512u;
+    static constexpr uint32_t half_cols = KIMI_ROUTED_HIDDEN / 2u;
+
+    static void fill(void* ctx, cudaStream_t st) {
+        const auto& b = static_cast<T18TileFixture*>(ctx)->b;
+        constexpr size_t words = (rows / 8u) * KIMI_TOP_K * 512u;
+        for (uint32_t kb = 0; kb < 4u; ++kb)
+            CHECK_CUDA(cudaMemsetAsync(b.sc_ext->down_pre_btab + kb * kimi_v7::MOE_V7_SUB_STRIDE_U32,
+                                       0x38, words * sizeof(uint32_t), st));
+    }
+
+    static void snapshot(void* ctx, uint32_t pass, uint32_t, uint32_t, uint32_t,
+                         const kimi_v7::MoeV7SignMeta*, cudaStream_t st) {
+        const auto& b = static_cast<T18TileFixture*>(ctx)->b;
+        CHECK_CUDA(cudaMemcpyAsync(b.d_out1 + pass * half_cols, b.d_out2 + half_cols,
+                                   half_cols * sizeof(int32_t), cudaMemcpyDeviceToDevice, st));
+    }
+
+    bool run(bool mixed) {
+        std::vector<uint32_t> ids(rows * KIMI_TOP_K);
+        std::vector<float> gates(ids.size());
+        for (size_t i = 0; i < ids.size(); ++i) {
+            ids[i] = i % KIMI_TOP_K;
+            // FP16 0x3838, unit Down scales: the conservative bound is ~234 or ~1406.
+            gates[i] = mixed && (ids[i] & 1u) ? 0.75f : 0.125f;
+        }
+        CHECK_CUDA(cudaMemcpy(b.d_tids, ids.data(), ids.size() * 4u, cudaMemcpyHostToDevice));
+        CHECK_CUDA(cudaMemcpy(b.d_tg, gates.data(), gates.size() * 4u, cudaMemcpyHostToDevice));
+        kimi_v7::MoeDownPassCallbacks cb{};
+        cb.user = this;
+        cb.on_fc1_done = &fill;
+        auto launch = [&](float* out) {
+            CHECK_CUDA(kimi_v7::launch_moe_prefill_v7(b.d_lat, b.d_tids, b.d_tg, b.blobs, out, rows,
+                *b.sc_ext, b.stream, nullptr, 0u, &cb, 1, 1, nullptr, kimi::MoeLayout::Compact)
+                ? cudaSuccess : cudaErrorUnknown);
+            CHECK_CUDA(cudaStreamSynchronize(b.stream));
+        };
+        cb.ob_step_override = 28u;
+        launch(b.d_out1);
+        cb.ob_step_override = 14u;
+        launch(b.d_out2);
+        const size_t n = rows * KIMI_ROUTED_HIDDEN;
+        const auto diff = t10_bytes_diff(t10_d2h(b.d_out1, n).data(), t10_d2h(b.d_out2, n).data(), n * 4u);
+        cb.pack_postwht = &snapshot;
+        launch(b.d_out2);
+        const auto upper = t10_d2h(reinterpret_cast<int32_t*>(b.d_out1), 2u * half_cols);
+        bool early = false, late = false;
+        for (uint32_t c = 0; c < half_cols; ++c) {
+            early |= upper[c] != 0;
+            late |= upper[c] != upper[half_cols + c];
+        }
+        const uint32_t tiles = t10_d2h(b.sc_ext->d_num_tiles + 1, 1u)[0];
+        const auto flags = t10_d2h(b.sc_ext->d_work_ctrs + kimi_v7::MOE_V7_DEFERRED_TILE_OFFSET, tiles);
+        const uint32_t deferred = std::count(flags.begin(), flags.end(), 1u);
+        const bool ok = tiles == KIMI_TOP_K * 7u && deferred == (mixed ? tiles / 2u : tiles) &&
+                        early == mixed && late && diff == 0u;
+        printf("[18] %s deferred_tiles=%u/%u row0_early=%d row0_late=%d diff_bytes=%llu %s\n",
+               mixed ? "mixed" : "all-deferred", deferred, tiles, early, late, (unsigned long long)diff,
+               ok ? "PASS" : "FAIL");
+        return ok;
+    }
+};
+
+// Start near slot wrap with two scatter slots live from a preceding collective.
+struct T18MeshRank {
+    uint32_t pf_slot_cur = 6u, sc_live_mask = 0x41u, ga_live_mask = 0u;
+    CommV5DevMem mem{};
+    kimi_prefill_v7::MoeRsOverlapState overlap{};
+    kimi_v7::MoeV7Scratch scratch{};
+    MoeTestBufs buf{};
+    uint8_t *owner_q{}, *owner_s{}, *gather_q{}, *gather_s{};
+    bool side_pending = false;
+
+    uint32_t collect_clean_slots(uint32_t forbid, uint32_t want, uint32_t* out) const {
+        return kimi_prefill_v7::collect_prefill_slots(pf_slot_cur, forbid, want, out);
+    }
+    void fire_pf_barrier(cudaStream_t) { CHECK_CUDA(cudaErrorInvalidValue); }
+
+    void init(CommV5DevMem device, const MoeTestBufs& input, uint32_t rows) {
+        mem = device;
+        buf.blobs = input.blobs;
+        buf.d_lat = input.d_lat;
+        buf.sc_ext = &scratch;
+        CHECK_CUDA(cudaStreamCreateWithFlags(&buf.stream, cudaStreamNonBlocking));
+        CHECK_CUDA(scratch.alloc(true) ? cudaSuccess : cudaErrorMemoryAllocation);
+        CHECK_CUDA(cudaMalloc(&buf.d_tids, rows * KIMI_TOP_K * sizeof(uint32_t)));
+        CHECK_CUDA(cudaMalloc(&buf.d_tg, rows * KIMI_TOP_K * sizeof(float)));
+        t9_set_routing(buf, rows, mem.rank, false);
+        CHECK_CUDA(cudaStreamSynchronize(nullptr));  // finish pageable uploads before the nonblocking rank stream
+        overlap.M = rows;
+        overlap.comm_mem = &mem;
+        overlap.my_rt_rows = kimi_comm_v5_owner_row_count(mem.rank, rows, mem.ranks);
+        overlap.side_pending = &side_pending;
+        const size_t own = size_t(overlap.my_rt_rows) * KIMI_ROUTED_HIDDEN;
+        const size_t all = size_t(rows) * KIMI_ROUTED_HIDDEN;
+        CHECK_CUDA(cudaMalloc(&buf.d_out2, all * sizeof(float)));
+        overlap.moe_f32 = buf.d_out2;
+        CHECK_CUDA(cudaMalloc(&overlap.owner_rt, own * sizeof(float)));
+        CHECK_CUDA(cudaMalloc(&owner_q, own));
+        CHECK_CUDA(cudaMalloc(&owner_s, own / 32u));
+        CHECK_CUDA(cudaMalloc(&gather_q, all));
+        CHECK_CUDA(cudaMalloc(&gather_s, all / 32u));
+        CHECK_CUDA(cudaMemsetAsync(overlap.owner_rt, 0xff, own * sizeof(float), buf.stream));
+        CHECK_CUDA(cudaMemsetAsync(gather_q, 0xa5, all, buf.stream));
+        CHECK_CUDA(cudaMemsetAsync(gather_s, 0x5a, all / 32u, buf.stream));
+    }
+
+    void launch(kimi_v7::MoeDownPassCallbacks& cb) {
+        CHECK_CUDA(kimi_v7::launch_moe_prefill_v7(buf.d_lat, buf.d_tids, buf.d_tg, buf.blobs, buf.d_out2,
+            overlap.M, scratch, buf.stream, nullptr, 0u, &cb, 1, 1) ? cudaSuccess : cudaErrorUnknown);
+    }
+
+    void free() {
+        scratch.free();
+        cudaFree(buf.d_tids); cudaFree(buf.d_tg); cudaFree(buf.d_out2);
+        cudaFree(overlap.owner_rt); cudaFree(owner_q); cudaFree(owner_s);
+        cudaFree(gather_q); cudaFree(gather_s); cudaStreamDestroy(buf.stream);
+    }
+};
+
+static bool t18_mesh(const MoeTestBufs& b, const __nv_bfloat16* norm) {
+    constexpr uint32_t rows = 513u;
+    constexpr size_t n = rows * KIMI_ROUTED_HIDDEN;
+    CommV5SimMesh* mesh = nullptr;
+    CHECK_CUDA(kimi_comm_v5_sim_create(T9_RANKS, 2u << 20u, 0u, 0u, &mesh) == COMM_V5_OK
+               ? cudaSuccess : cudaErrorUnknown);
+    T18MeshRank ranks[T9_RANKS];
+    std::vector<float> sum(n, 0.f);
+    for (uint32_t r = 0; r < T9_RANKS; ++r) {
+        auto& rank = ranks[r];
+        rank.init(kimi_comm_v5_sim_dev_mem(mesh, r), b, rows);
+        kimi_v7::MoeDownPassCallbacks full{};
+        full.ob_step_override = 28u;
+        rank.launch(full);
+        CHECK_CUDA(cudaStreamSynchronize(rank.buf.stream));
+        const auto local = t10_d2h(rank.buf.d_out2, n);
+        for (size_t i = 0; i < n; ++i) sum[i] += local[i];
+    }
+    // Normalize the independent full-width sum in row order before checking every replica.
+    CHECK_CUDA(cudaMemcpy(b.d_out1, sum.data(), n * sizeof(float), cudaMemcpyHostToDevice));
+    auto* ref_q = reinterpret_cast<uint8_t*>(b.d_out2);
+    auto* ref_s = ref_q + n;
+    kimi::launch_routed_norm_quant(b.d_out1, norm, ref_q, ref_s, nullptr, rows, b.stream);
+    CHECK_CUDA(cudaStreamSynchronize(b.stream));
+    const auto expected_q = t10_d2h(ref_q, n);
+    const auto expected_s = t10_d2h(ref_s, n / 32u);
+    for (auto& rank : ranks) {
+        auto cb = rank.overlap.callbacks(rank, kimi_v7::moe_prefill_v7_query_down_ob_step(rows));
+        rank.launch(cb);
+        CHECK_CUDA(rank.overlap.join_err);
+        rank.overlap.finish(norm, rank.owner_q, rank.owner_s, rank.gather_q, rank.gather_s,
+                            kimi_comm_v5_owner_row_count(0u, rows, T9_RANKS), rank.buf.stream);
+    }
+    uint64_t owner_diff = 0, gather_diff = 0;
+    bool ok = true;
+    for (auto& rank : ranks) {
+        CHECK_CUDA(cudaStreamSynchronize(rank.buf.stream));
+        ok &= kimi_comm_v5_sim_get_error(mesh, rank.mem.rank) == COMM_V5_OK;
+        ok &= rank.overlap.has_prev2 && rank.overlap.prev2_slot == 7u && rank.overlap.prev_slot == 1u &&
+              rank.ga_live_mask == 4u && rank.pf_slot_cur == 3u;
+        const size_t offset = kimi_comm_v5_owner_row_begin(rank.mem.rank, rows, T9_RANKS) * KIMI_ROUTED_HIDDEN;
+        const size_t owned = rank.overlap.my_rt_rows * KIMI_ROUTED_HIDDEN;
+        owner_diff += t10_bytes_diff(sum.data() + offset, t10_d2h(rank.overlap.owner_rt, owned).data(), owned * 4u);
+        gather_diff += t10_bytes_diff(expected_q.data(), t10_d2h(rank.gather_q, n).data(), n);
+        gather_diff += t10_bytes_diff(expected_s.data(), t10_d2h(rank.gather_s, n / 32u).data(), n / 32u);
+#if KIMI_PREFILL_DOWN_TWO_PASS_CHECK
+        ok &= rank.scratch.report_down_check(rank.mem.rank, true);
+#endif
+    }
+#if KIMI_PREFILL_DOWN_TWO_PASS_CHECK
+    // A checker failure on rank 3 must be visible to all six chunk committers.
+    for (int bad_rank : {-1, 3}) {
+        for (auto& rank : ranks)
+            kimi_prefill_v7::vote_down_check(rank, &rank.mem, rank.scratch.down_reference,
+                                             int(rank.mem.rank) != bad_rank, rank.buf.stream);
+        for (auto& rank : ranks) {
+            CHECK_CUDA(cudaStreamSynchronize(rank.buf.stream));
+            ok &= t10_d2h(rank.scratch.down_reference, 1u)[0] == (bad_rank < 0 ? 0.f : 1.f);
+            ok &= kimi_comm_v5_sim_get_error(mesh, rank.mem.rank) == COMM_V5_OK;
+        }
+    }
+#endif
+    for (auto& rank : ranks) rank.free();
+    kimi_comm_v5_sim_destroy(mesh);
+    ok &= owner_diff == 0 && gather_diff == 0;
+    printf("[18] SimMesh M=%u owner_diff_bytes=%llu gathered_diff_bytes=%llu %s\n", rows,
+           (unsigned long long)owner_diff, (unsigned long long)gather_diff, ok ? "PASS" : "FAIL");
+    return ok;
+}
+
+static bool test_two_pass_down(const kimi::LoadedLayer& l1, cudaStream_t stream, bool exhaustive) {
+    using namespace kimi::moe_cs;
+    constexpr uint32_t rows = kimi_v7::kDownSinglePassRows;
+    MoeTestBufs b{};
+    kimi_v7::MoeV7Scratch sc{};
+    b.stream = stream;
+    b.sc_ext = &sc;
+    std::vector<__nv_bfloat16> lat(size_t(rows) * KIMI_ROUTED_HIDDEN);
+    fill_rand_bf16(lat, 6001u, 0.25f);
+    CHECK_CUDA(sc.alloc(true) ? cudaSuccess : cudaErrorUnknown);
+    CHECK_CUDA(cudaMalloc(&b.d_lat, lat.size() * 2u));
+    CHECK_CUDA(cudaMemcpy(b.d_lat, lat.data(), lat.size() * 2u, cudaMemcpyHostToDevice));
+    CHECK_CUDA(cudaMalloc(&b.d_tids, rows * KIMI_TOP_K * 4u));
+    CHECK_CUDA(cudaMalloc(&b.d_tg, rows * KIMI_TOP_K * 4u));
+    CHECK_CUDA(cudaMalloc(&b.d_out1, lat.size() * 4u));
+    CHECK_CUDA(cudaMalloc(&b.d_out2, lat.size() * 4u));
+    uint8_t* stage = nullptr;
+    uint32_t* trace = nullptr;
+    kimi_v7::MoeV7SignMeta* meta = nullptr;
+    CHECK_CUDA(cudaMalloc(&stage, 2ull * T9_RANKS * T9_PEER));
+    CHECK_CUDA(cudaMalloc(&trace, 8u * sizeof(uint32_t)));
+    CHECK_CUDA(cudaMalloc(&meta, sizeof(*meta)));
+    uint8_t* compact = nullptr;
+    CHECK_CUDA(cudaMalloc(&compact, kCompactLayerBytes));
+    {
+        const auto full = t10_d2h(static_cast<const uint8_t*>(l1.moe_tp6_buf.ptr), kFullLayerBytes);
+        std::vector<uint8_t> bytes(kCompactLayerBytes);
+        std::string err;
+        if (!compact_layer(full.data(), bytes.data(), &err)) {
+            fprintf(stderr, "[18] real layer compaction failed: %s\n", err.c_str());
+            std::exit(1);
+        }
+        CHECK_CUDA(cudaMemcpy(compact, bytes.data(), bytes.size(), cudaMemcpyHostToDevice));
+    }
+    bool ok = true;
+    for (auto layout : {kimi::MoeLayout::Full, kimi::MoeLayout::Compact}) {
+        b.blobs = layout == kimi::MoeLayout::Full ? static_cast<const uint8_t*>(l1.moe_tp6_buf.ptr) : compact;
+        CHECK_CUDA(kimi_v7::launch_moe_v7_verify_signs(b.blobs, meta, true, true, stream, layout)
+                   ? cudaSuccess : cudaErrorUnknown);
+        for (uint32_t m = 512u; m <= rows; ++m) {
+            if (exhaustive || m == 512u || m == 513u || m == 768u || m == 1024u || m >= rows - 1u)
+                ok &= t18_case(b, stage, m, layout, meta, trace, "normal", 1u, 1u);
+        }
+        CHECK_CUDA(cudaMemsetAsync(&meta->sign_out_ok, 0, sizeof(uint32_t), stream));
+        ok &= t18_case(b, stage, 512u, layout, meta, trace, "sign-fallback", 0u, 0u);
+    }
+    // Only the high half can newly clip. Change one compact block magnitude, preserving its sign mask.
+    std::vector<uint16_t> high(kExperts);
+    auto* scale = compact + kScalesOff + mag_down(22u) * sizeof(uint16_t);
+    CHECK_CUDA(cudaMemcpy2D(high.data(), 2u, scale, kCompactStride, 2u, kExperts, cudaMemcpyDeviceToHost));
+    for (auto& h : high) h = (h & 0x8000u) | 0x7bffu;
+    CHECK_CUDA(cudaMemcpy2D(scale, kCompactStride, high.data(), 2u, 2u, kExperts, cudaMemcpyHostToDevice));
+    ok &= t18_case(b, stage, 512u, kimi::MoeLayout::Compact, nullptr, trace, "late-clip", 1u, 0u);
+    std::vector<uint16_t> unit(28u * KIMI_TOP_K, 0x3c00u);
+    CHECK_CUDA(cudaMemcpy2D(compact + kScalesOff + mag_down(0u) * 2u, kCompactStride, unit.data(),
+                            56u, 56u, KIMI_TOP_K, cudaMemcpyHostToDevice));
+    T18TileFixture fixture{b};
+    ok &= fixture.run(false);
+    ok &= fixture.run(true);
+    b.blobs = static_cast<const uint8_t*>(l1.moe_tp6_buf.ptr);
+    ok &= t18_mesh(b, l1.routed_norm);
+#if KIMI_PREFILL_DOWN_TWO_PASS_CHECK
+    ok &= sc.report_down_check(0u, true);
+#endif
+    sc.free();
+    cudaFree(stage); cudaFree(trace); cudaFree(meta); cudaFree(compact);
+    cudaFree(b.d_lat); cudaFree(b.d_tids); cudaFree(b.d_tg); cudaFree(b.d_out1); cudaFree(b.d_out2);
+    return ok;
+}
+#endif
+
+
+#if KIMI_PREFILL_SUPERCHUNK
+struct T19PassTrace {
+    const kimi_v7::MoeV7SignMeta* meta;
+    uint32_t* flags;
+    static void record(void* ptr, uint32_t pass, uint32_t, uint32_t, uint32_t, cudaStream_t st) {
+        auto& t = *static_cast<T19PassTrace*>(ptr);
+        CHECK_CUDA(cudaMemcpyAsync(t.flags + pass, &t.meta->sign_out_ok, sizeof(uint32_t),
+                                   cudaMemcpyDeviceToDevice, st));
+    }
+};
+
+enum class T19Fault { Clean, Input, LateClip, Both, Unfactored };
+
+static bool t19_case(MoeTestBufs& b, kimi::MoeLayout layout, const kimi_v7::MoeV7SignMeta* cached,
+                     uint32_t* trace, uint32_t slices, T19Fault fault, const std::vector<__nv_bfloat16>& x) {
+    constexpr uint32_t rows = kimi_v7::MOE_V7_MAX_M;
+    constexpr size_t elems = size_t(rows) * KIMI_ROUTED_HIDDEN;
+    const uint32_t m = rows * slices, all = (1u << slices) - 1u;
+    const bool input_fault = fault == T19Fault::Input || fault == T19Fault::Both;
+    const bool down_fault = fault == T19Fault::LateClip || fault == T19Fault::Both;
+    const bool unfactored = fault == T19Fault::Unfactored;
+    std::vector<uint32_t> ids(size_t(m) * KIMI_TOP_K);
+    std::vector<float> gates(ids.size());
+    for (uint32_t r = 0; r < m; ++r) {
+        for (uint32_t k = 0; k < KIMI_TOP_K; ++k) {
+            const size_t p = size_t(r) * KIMI_TOP_K + k;
+            const bool clip_expert = down_fault && r >= m - rows && k == 0;
+            ids[p] = clip_expert ? 895u : (r * 37u + k * 53u) % (k < 8u ? 240u : 895u);
+            gates[p] = clip_expert ? 1.0f : 0.03f + 0.005f * float(k);
+        }
+    }
+    CHECK_CUDA(cudaMemcpyAsync(b.d_lat, x.data(), slices * elems * sizeof(x[0]), cudaMemcpyHostToDevice, b.stream));
+    // A nonzero, sub-threshold WHT block at the start of slice 1 trips only its FC1 guard.
+    __nv_bfloat16 tiny[128]{};
+    tiny[0] = __float2bfloat16_rn(0.0001f);
+    if (input_fault) CHECK_CUDA(cudaMemcpyAsync(b.d_lat + elems, tiny, sizeof(tiny), cudaMemcpyHostToDevice, b.stream));
+    CHECK_CUDA(cudaMemcpyAsync(b.d_tids, ids.data(), ids.size() * 4, cudaMemcpyHostToDevice, b.stream));
+    CHECK_CUDA(cudaMemcpyAsync(b.d_tg, gates.data(), gates.size() * 4, cudaMemcpyHostToDevice, b.stream));
+    CHECK_CUDA(cudaMemsetAsync(b.d_out1, 0x7f, slices * elems * 4, b.stream));
+    CHECK_CUDA(cudaMemsetAsync(b.d_out2, 0xa5, slices * elems * 4, b.stream));
+    auto launch = [&](bool wide, bool tracing) {
+        const uint32_t step = wide ? m : rows;
+        for (uint32_t r = 0; r < m; r += step) {
+            uint32_t* tr = wide ? trace : trace + 4 + 8 * (r / rows);
+            T19PassTrace log{reinterpret_cast<const kimi_v7::MoeV7SignMeta*>(
+                b.sc_ext->down_pre_btab + 9215ull * 512u), tr + 4};
+            kimi_v7::MoeDownPassCallbacks cb{};
+            cb.on_pass_done = T19PassTrace::record;
+            cb.user = &log;
+            const size_t off = size_t(r) * KIMI_ROUTED_HIDDEN;
+            if (!kimi_v7::launch_moe_prefill_v7(b.d_lat + off, b.d_tids + r * KIMI_TOP_K, b.d_tg + r * KIMI_TOP_K,
+                    b.blobs, (wide ? b.d_out2 : b.d_out1) + off, step, *b.sc_ext, b.stream, nullptr, 0,
+                    tracing && !wide ? &cb : nullptr, 1, 1, cached, layout, tracing ? tr : nullptr)) return false;
+        }
+        return true;
+    };
+    CHECK_CUDA(cudaMemsetAsync(trace, 0xa5, (4u + 8u * slices) * sizeof(uint32_t), b.stream));
+    if (!launch(false, true) || !launch(true, true)) return false;
+    CHECK_CUDA(cudaStreamSynchronize(b.stream));
+    const auto flags = t10_d2h(trace, 4 + 8 * slices);
+    const uint32_t initial = unfactored ? 0u : all;
+    bool ok = flags[0] == initial && flags[1] == initial && flags[2] == (input_fault ? all ^ 2u : initial) &&
+              flags[3] == (down_fault ? all ^ (1u << (slices - 1u)) : initial);
+    uint64_t diff = 0;
+    for (uint32_t i = 0; i < slices; ++i) {
+        const auto* ref = flags.data() + 4 + 8 * i;
+        for (uint32_t j = 0; j < 4; ++j) {
+            ok &= ref[j] == ((flags[j] >> i) & 1u);
+            ok &= ref[4 + j] == (unfactored || (down_fault && i + 1 == slices && j >= 2) ? 0u : 1u);
+        }
+        const auto original = t10_d2h(b.d_out1 + i * elems, elems);
+        const auto combined = t10_d2h(b.d_out2 + i * elems, elems);
+        diff += t10_bytes_diff(original.data(), combined.data(), elems * sizeof(float));
+    }
+    cudaEvent_t start, finish;
+    CHECK_CUDA(cudaEventCreate(&start));
+    CHECK_CUDA(cudaEventCreate(&finish));
+    float ms[2][15]{};
+    for (int rep = -3; rep < 15; ++rep) {
+        for (int order = 0; order < 2; ++order) {
+            const int arm = (rep + 3 + order) % 2;
+            CHECK_CUDA(cudaEventRecord(start, b.stream));
+            ok &= launch(arm == 1, false);
+            CHECK_CUDA(cudaEventRecord(finish, b.stream));
+            CHECK_CUDA(cudaEventSynchronize(finish));
+            if (rep >= 0) CHECK_CUDA(cudaEventElapsedTime(&ms[arm][rep], start, finish));
+        }
+    }
+    CHECK_CUDA(cudaEventDestroy(start));
+    CHECK_CUDA(cudaEventDestroy(finish));
+    for (auto& arm : ms) std::sort(arm, arm + 15);
+    const char* names[] = {"clean", "input_outlier", "late_clip", "outlier+late_clip", "unfactored"};
+    std::printf("[superchunk] M=%u layout=%s case=%s byte_diff=%llu flags=%s chunks_us=%.1f super_us=%.1f\n",
+                m, layout == kimi::MoeLayout::Full ? "full" : "compact", names[static_cast<unsigned>(fault)],
+                (unsigned long long)diff, ok ? "PASS" : "FAIL", ms[0][7] * 1000.f, ms[1][7] * 1000.f);
+    return ok && diff == 0;
+}
+
+static bool test_superchunk_v7(const kimi::LoadedLayer& l, cudaStream_t stream) {
+    namespace cs = kimi::moe_cs;
+    auto full = t10_d2h(static_cast<const uint8_t*>(l.moe_tp6_buf.ptr), cs::kFullLayerBytes);
+    const auto signs = cs::verify_layer_signs(full.data());
+    if (!signs.in_ok || !signs.out_ok) return false;
+    // Only the last slice routes to expert 895. Its blocks 22..23 force a pass-3 clip.
+    for (uint32_t c = 22u * 128; c < 24u * 128; ++c) {
+        const uint16_t scale = 0x7bffu | (((signs.sign_out_mask[c / 32] >> (c % 32)) & 1u) << 15);
+        const size_t off = 895ull * cs::kFullStride + cs::kScalesOff + (cs::kFullDownSv + c) * 2u;
+        std::memcpy(full.data() + off, &scale, sizeof(scale));
+    }
+    std::vector<uint8_t> compact(cs::kCompactLayerBytes);
+    std::string err;
+    if (!cs::compact_layer(full.data(), compact.data(), &err)) {
+        std::fprintf(stderr, "test 19 compact layer: %s\n", err.c_str());
+        return false;
+    }
+    constexpr size_t m = kimi_v7::MOE_V7_SUPER_M, n = m * KIMI_ROUTED_HIDDEN;
+    MoeTestBufs b{};
+    kimi_v7::MoeV7Scratch sc{};
+    b.stream = stream;
+    b.sc_ext = &sc;
+    CHECK_CUDA(sc.alloc() && sc.reserve_super() ? cudaSuccess : cudaErrorMemoryAllocation);
+    CHECK_CUDA(cudaMalloc(&b.d_lat, n * 2));
+    CHECK_CUDA(cudaMalloc(&b.d_out1, n * 4));
+    CHECK_CUDA(cudaMalloc(&b.d_out2, n * 4));
+    CHECK_CUDA(cudaMalloc(&b.d_tids, m * KIMI_TOP_K * 4));
+    CHECK_CUDA(cudaMalloc(&b.d_tg, m * KIMI_TOP_K * 4));
+    uint32_t* trace = nullptr;
+    uint8_t* blobs = nullptr;
+    kimi_v7::MoeV7SignMeta* meta = nullptr;
+    CHECK_CUDA(cudaMalloc(&blobs, full.size()));
+    CHECK_CUDA(cudaMalloc(&trace, (4u + 4u * 8u) * sizeof(uint32_t)));
+    CHECK_CUDA(cudaMalloc(&meta, sizeof(*meta)));
+    b.blobs = blobs;
+    std::vector<__nv_bfloat16> x(n);
+    fill_rand_bf16(x, 11001u, 0.25f);
+    bool ok = true;
+    for (auto layout : {kimi::MoeLayout::Full, kimi::MoeLayout::Compact}) {
+        const auto& src = layout == kimi::MoeLayout::Full ? full : compact;
+        CHECK_CUDA(cudaMemcpy(blobs, src.data(), src.size(), cudaMemcpyHostToDevice));
+        CHECK_CUDA(kimi_v7::launch_moe_v7_verify_signs(blobs, meta, true, true, stream, layout)
+                       ? cudaSuccess : cudaErrorUnknown);
+        for (uint32_t slices : {2u, 3u, 4u})
+            for (auto fault : {T19Fault::Clean, T19Fault::Both}) ok &= t19_case(b, layout, meta, trace, slices, fault, x);
+        for (auto fault : {T19Fault::Input, T19Fault::LateClip})
+            ok &= t19_case(b, layout, meta, trace, 2u, fault, x);
+        if (layout == kimi::MoeLayout::Full) {
+            // Exercise the arithmetic selected by a layer whose sign verification fails on both sides.
+            CHECK_CUDA(cudaMemsetAsync(&meta->sign_in_ok, 0, 2 * sizeof(uint32_t), stream));
+            ok &= t19_case(b, layout, meta, trace, 4u, T19Fault::Unfactored, x);
+        }
+    }
+    cudaFree(meta); cudaFree(blobs); cudaFree(trace);
+    cudaFree(b.d_lat); cudaFree(b.d_tids); cudaFree(b.d_tg); cudaFree(b.d_out1); cudaFree(b.d_out2);
+    sc.free();
+    return ok;
+}
+#endif
+
+#if KIMI_DSA_PERSIST_BOUNDS
+template<class T>
+static T* t20_device(size_t n) {
+    T* p = nullptr;
+    CHECK_CUDA(cudaMalloc(&p, n * sizeof(T)));
+    return p;
+}
+
+template<class Fn>
+static float t20_median_us(cudaStream_t st, Fn&& run) {
+    float samples[15];
+    for (int i = -3; i < 15; ++i) {
+        float ms = bench_ms(st, 0, 1, run);
+        if (i >= 0) samples[i] = ms * 1000.0f;
+    }
+    std::sort(samples, samples + 15);
+    return samples[7];
+}
+
+// Each rank owns its physical pages and all writable bridge scratch. Inputs common to
+// the simulated ranks can share device storage because they stay read-only.
+enum class MeshGather { Full, TileUnion, SlabUnions };
+
+static bool test_mla_mesh_shape(uint32_t distinct, uint32_t candidate_cap, MeshGather expected_path) {
+    using namespace kimi_prefill_v7;
+    constexpr uint32_t world = 6, rows = 4096, prefix = 16384, pages = prefix / 256u;
+    constexpr uint32_t peer_bytes = 576u * 1024u, keep = KIMI_IDX_KEEP;
+    constexpr size_t channels = size_t(rows) * KIMI_KDA_OUT_TP6;
+    constexpr size_t output_bytes = channels * 3u + channels / 32u;
+    constexpr uint64_t stride = 256ull * 576u;
+    CommV5SimMesh* mesh = nullptr;
+    CHECK_CUDA(kimi_comm_v5_sim_create(world, peer_bytes, 0, 0, &mesh) == COMM_V5_OK
+               ? cudaSuccess : cudaErrorUnknown);
+    std::vector<uint32_t> ids(pages), lps(world * pages), counts(world);
+    for (uint32_t lp = 0; lp < pages; ++lp) {
+        const uint32_t owner = lp % 3u ? 4u : (lp / 3u) % world;
+        ids[lp] = counts[owner] * world + owner;
+        lps[owner * pages + counts[owner]++] = lp;
+    }
+    // A nonidentity compact map spanning several owners and multiple wire waves.
+    auto position = [](uint32_t i) { return (i * 13u) % (prefix - rows); };
+    const bool separate_slabs = expected_path == MeshGather::SlabUnions;
+    const uint32_t slab_distinct = separate_slabs ? distinct / 2u : distinct;
+    std::vector<uint32_t> top(size_t(rows) * keep);
+    for (uint32_t row = 0; row < rows; ++row)
+        for (uint32_t j = 0; j < keep; ++j)
+            top[size_t(row) * keep + j] = position((row * 17u + j) % slab_distinct +
+                                                  (separate_slabs && row >= rows / 2u ? slab_distinct : 0u));
+
+    auto upload = [](const auto& h) {
+        using T = typename std::decay_t<decltype(h)>::value_type;
+        T* d = t20_device<T>(h.size());
+        CHECK_CUDA(cudaMemcpy(d, h.data(), h.size() * sizeof(T), cudaMemcpyHostToDevice));
+        return d;
+    };
+    auto random_device = [&](size_t n, uint32_t seed) {
+        std::vector<__nv_bfloat16> h(n);
+        fill_rand_bf16(h, seed, 0.125f);
+        return upload(h);
+    };
+    auto* positions = upload(top);
+    auto* device_ids = upload(ids);
+    auto* device_lps = upload(lps);
+    auto* device_counts = upload(counts);
+    auto* q = random_device(size_t(rows) * 3072u, 113u);
+    auto* gate = random_device(channels, 117u);
+    kimi::LoadedLayer layer{};
+    layer.kv_b_bf16 = random_device(16u * 256u * 512u, 119u);
+    kimi_v7::DsaBoundPool bounds{};
+    bounds.selected_gather = true;
+    ShardedBulkKvArgs sb{};
+    sb.bounds = &bounds;
+    sb.seq_gpages_dev = device_ids;
+    sb.rank_lps_dev = device_lps;
+    sb.rank_own_cnts_dev = device_counts;
+    sb.max_own_stride = pages;
+    sb.max_local_pages = sb.max_own_pages = *std::max_element(counts.begin(), counts.end());
+
+    struct Rank {
+        CommV5DevMem mem{};
+        PrefillV7Workspace ws{};
+        PrefillV7RunArgs args{};
+        __nv_bfloat16* physical{};
+        uint8_t* output{};
+        std::vector<uint8_t> reference;
+    };
+    Rank ranks[world];
+    for (uint32_t r = 0; r < world; ++r) {
+        auto& rank = ranks[r];
+        auto& ws = rank.ws;
+        rank.mem = kimi_comm_v5_sim_dev_mem(mesh, r);
+        rank.args.comm_mem = &rank.mem;
+        rank.args.layers = &layer;
+        rank.args.sharded_bulk_kv = &sb;
+        CHECK_CUDA(cudaStreamCreateWithFlags(&rank.args.stream_main, cudaStreamNonBlocking));
+        rank.physical = random_device(stride * counts[r], 121u + r);
+        ws.mla_qb = q;
+        ws.g_raw = gate;
+        ws.dsa_topk_pos = positions;
+        ws.sh_tmp_mla = t20_device<__nv_bfloat16>(size_t(prefix) * 576u);
+        ws.sh_tmp_dsa_cap = 4096u;
+        ws.sh_tmp_dsa = t20_device<__nv_bfloat16>(ws.sh_tmp_dsa_cap * KIMI_IDX_DIM);
+        ws.w_stage_attn_bytes = 2ull * 2048u * 16u * 512u * sizeof(__nv_bfloat16);
+        ws.w_stage_attn = t20_device<uint8_t>(ws.w_stage_attn_bytes);
+        CHECK_CUDA(cudaMallocHost(&ws.h_act_cnts_pinned, world * sizeof(uint32_t)));
+        CHECK_CUDA(ws.su_sc.alloc(prefix, 1u) ? cudaSuccess : cudaErrorUnknown);
+        rank.output = t20_device<uint8_t>(output_bytes);
+        ws.attn_out = reinterpret_cast<__nv_bfloat16*>(rank.output);
+        ws.attn_fp8 = rank.output + 2u * channels;
+        ws.attn_sc = rank.output + 3u * channels;
+        rank.reference.resize(output_bytes);
+    }
+    const uint32_t full_waves = (sb.max_own_pages + 1u) / 2u;  // two pages per peer payload
+    const uint32_t key_cap = peer_bytes / 1152u;
+    uint32_t selected_waves = 0u;
+    for (uint32_t base = 0; base < distinct; base += slab_distinct) {
+        uint32_t owner_counts[world]{};
+        for (uint32_t i = base; i < base + slab_distinct; ++i) ++owner_counts[ids[position(i) >> 8u] % world];
+        selected_waves += (*std::max_element(owner_counts, owner_counts + world) + key_cap - 1u) / key_cap;
+    }
+    auto sequence = [](const CommV5DevMem& mem) {
+        uint64_t sum = 0;
+        for (uint32_t slot = 0; slot < COMM_V5_PREFILL_SLOTS; ++slot) sum += mem.ctl->prefill_slot_seq[slot];
+        return sum;
+    };
+    auto run = [&](bool reference) {
+        std::thread workers[world];
+        for (uint32_t r = 0; r < world; ++r) workers[r] = std::thread([&, r] {
+            auto& rank = ranks[r];
+            rank.ws.sh_tmp_cap = reference ? prefix : candidate_cap;
+            const uint64_t before = sequence(rank.mem);
+            CHECK_CUDA(test_absorbed_stage2(rank.ws, rank.args, rank.physical, stride, rows, prefix, reference)
+                       == KIMI_FAST_OK ? cudaSuccess : cudaErrorUnknown);
+            CHECK_CUDA(cudaStreamSynchronize(rank.args.stream_main));
+            const uint32_t expected = reference || expected_path == MeshGather::Full ? full_waves : selected_waves;
+            const uint64_t posted = sequence(rank.mem) - before;
+            if (posted != expected || kimi_comm_v5_sim_get_error(mesh, r) != COMM_V5_OK) {
+                fprintf(stderr, "[20] rank %u expected %u gather waves, posted %llu\n",
+                        r, expected, (unsigned long long)posted);
+                std::exit(1);
+            }
+        });
+        for (auto& worker : workers) worker.join();
+    };
+    run(true);
+    std::vector<uint8_t> got(output_bytes);
+    for (auto& rank : ranks) {
+        CHECK_CUDA(cudaMemcpy(rank.reference.data(), rank.output, output_bytes, cudaMemcpyDeviceToHost));
+        std::transform(rank.reference.begin(), rank.reference.end(), got.begin(), [](uint8_t v) { return uint8_t(~v); });
+        CHECK_CUDA(cudaMemcpy(rank.output, got.data(), output_bytes, cudaMemcpyHostToDevice));
+        CHECK_CUDA(cudaMemset(rank.ws.sh_tmp_mla, 0xff, size_t(prefix) * 1152u));
+        CHECK_CUDA(cudaMemset(rank.ws.su_sc.d_pos_to_uidx, 0xff, prefix * sizeof(uint32_t)));
+    }
+    run(false);
+    size_t diff = 0;
+    for (auto& rank : ranks) {
+        CHECK_CUDA(cudaMemcpy(got.data(), rank.output, output_bytes, cudaMemcpyDeviceToHost));
+        for (size_t i = 0; i < got.size(); ++i) diff += got[i] != rank.reference[i];
+    }
+    float full_us = t20_median_us(nullptr, [&] { run(true); });
+    float adaptive_us = t20_median_us(nullptr, [&] { run(false); });
+    printf("[20] MLA SimMesh M=%u prefix=%u active=%u capacity=%u full_us=%.1f adaptive_us=%.1f mismatched_bytes=%zu\n",
+           rows, prefix, distinct, candidate_cap, full_us, adaptive_us, diff);
+    for (auto& rank : ranks) {
+        rank.ws.su_sc.free();
+        cudaFreeHost(rank.ws.h_act_cnts_pinned);
+        cudaFree(rank.ws.w_stage_attn); cudaFree(rank.ws.sh_tmp_mla); cudaFree(rank.ws.sh_tmp_dsa);
+        cudaFree(rank.output); cudaFree(rank.physical);
+        cudaStreamDestroy(rank.args.stream_main);
+    }
+    cudaFree(device_ids); cudaFree(device_lps); cudaFree(device_counts);
+    cudaFree(positions); cudaFree(q); cudaFree(gate); cudaFree(layer.kv_b_bf16);
+    kimi_comm_v5_sim_destroy(mesh);
+    return diff == 0;
+}
+
+static bool test_paged_dsa(uint32_t m, uint32_t keys, bool ties, cudaStream_t st, bool split_waves = false) {
+    using namespace kimi_v7;
+    const uint32_t pages = (keys + 255u) / 256u;
+    const uint32_t logical = pages * 6u;
+    constexpr uint32_t dim = DSA_V7_DIM, keep = DSA_V7_KEEP;
+    constexpr uint64_t stride = 2ull * 256u * dim;
+    const size_t pairs = size_t(m) * keep;
+    std::vector<uint32_t> lps(pages), gpages(logical, 0xffffffffu);
+    std::vector<__nv_bfloat16> hp(size_t(pages) * stride);
+    std::vector<__nv_bfloat16> hq(size_t(m) * DSA_V7_HEADS * dim);
+    std::vector<float> hw(size_t(m) * DSA_V7_HEADS);
+    for (size_t i = 0; i < hq.size(); ++i)
+        hq[i] = __float2bfloat16_rn(0.5f + float(i % 11u) / 32.0f);
+    for (size_t i = 0; i < hw.size(); ++i) hw[i] = i % 32u ? 0.125f : -0.5f;
+
+    if (split_waves) {
+        std::fill(hw.begin(), hw.end(), 1.0f);
+        for (size_t i = 0; i < hq.size(); ++i) {
+            uint32_t first = i < 64u * DSA_V7_HEADS * dim ? 0u : 2u;
+            hq[i] = __float2bfloat16_rn(i % dim == first || i % dim == first + 1u ? 1.0f : 0.0f);
+        }
+    }
+    auto* q = t20_device<__nv_bfloat16>(hq.size());
+    auto* w = t20_device<float>(hw.size());
+    auto* flat = t20_device<__nv_bfloat16>(size_t(keys) * dim);
+    auto* slab = t20_device<__nv_bfloat16>(hp.size());
+    auto* map = t20_device<uint32_t>(logical);
+    auto* owned = t20_device<uint32_t>(pages);
+    auto* bounds = t20_device<DsaPageBoundsV7>(pages);
+    auto* pos = t20_device<uint32_t>(pairs);
+    auto* scores = t20_device<float>(pairs);
+    auto* ref_pos = t20_device<uint32_t>(pairs);
+    auto* ref_scores = t20_device<float>(pairs);
+    DsaTcScratch sc{};
+    DsaBoundPool pool{};
+    // One extra local page exercises the uncached overflow of an imbalanced shard.
+    CHECK_CUDA(pool.reserve(logical - 6u, 1, m, 6u));
+    CHECK_CUDA(sc.alloc(m, keys, 32u) ? cudaSuccess : cudaErrorUnknown);
+    CHECK_CUDA(cudaMemcpy(q, hq.data(), hq.size() * 2u, cudaMemcpyHostToDevice));
+    CHECK_CUDA(cudaMemcpy(w, hw.data(), hw.size() * 4u, cudaMemcpyHostToDevice));
+    // Shift the first two pages closer together, leaving room for the tip inside the node table.
+    for (uint32_t p = 0; p < pages; ++p) {
+        lps[p] = p == 0u ? 0u : (p - 1u) * 6u + 1u;
+        uint32_t phys = pages - 1u - p;
+        gpages[lps[p]] = p == 0u ? (0x40000000u | phys) : phys * 6u;
+    }
+    CHECK_CUDA(cudaMemcpy(map, gpages.data(), logical * 4u, cudaMemcpyHostToDevice));
+    CHECK_CUDA(cudaMemcpy(owned, lps.data(), pages * 4u, cudaMemcpyHostToDevice));
+    std::fill_n(pool.host_nodes, pool.pages, 0ull);
+    const auto view = pool.layer(0, {map, stride, 6u, pages});
+    const uint32_t end = lps.back() * 256u + (keys - (pages - 1u) * 256u);
+    if (split_waves) {
+        DsaBoundPool small{};
+        CHECK_CUDA(small.reserve(pages - 1u, 1u, 64u, 6u));
+        sc.paged = small.layer(0, view.keys);
+        auto accepts = [&](uint32_t rows, uint32_t n) {
+            return launch_dsa_tc_pruned_topk_v7(q, w, slab, bounds, end - m, rows, n, keep,
+                                                1u, pos, scores, sc, nullptr, st, owned);
+        };
+        if (launch_dsa_sub_bounds(slab, owned, keys, sc.paged, st) ||
+            accepts(64u, keys) || accepts(128u, keys - 256u)) {
+            fprintf(stderr, "[20] accepted an undersized bounds workspace\n");
+            std::exit(1);
+        }
+        sc.paged = {};
+    }
+    auto run = [&](bool paged) {
+        sc.paged = paged ? view : DsaBoundLayer{};
+        if (!paged) {
+            uint32_t blocks = std::min(256u, (keys + 15u) / 16u);
+            kimi_prefill_v7::pf2_pack_local_dsa_shard_kernel<<<blocks, 256, 0, st>>>(
+                slab, stride, pages, 6u, map, owned, keys, flat);
+            CHECK_CUDA(cudaGetLastError());
+        }
+        bool prune = keys > 8192u;
+        bool ok = true;
+        if (prune) ok = paged ? launch_dsa_sub_bounds(slab, owned, keys, view, st)
+                              : launch_dsa_build_page_bounds_v7(flat, keys, bounds, st);
+        if (ok) ok = launch_dsa_tc_pruned_topk_v7(q, w, paged ? slab : flat, bounds, end - m,
+                    m, keys, keep, prune, paged ? pos : ref_pos, paged ? scores : ref_scores, sc, nullptr, st, owned);
+        CHECK_CUDA(ok ? cudaSuccess : cudaErrorUnknown);
+    };
+    std::vector<uint32_t> reference(2u * pairs), got(reference.size());
+    auto read = [&](std::vector<uint32_t>& v, uint32_t* p, float* s) {
+        CHECK_CUDA(cudaMemcpyAsync(v.data(), p, pairs * 4u, cudaMemcpyDeviceToHost, st));
+        CHECK_CUDA(cudaMemcpyAsync(v.data() + pairs, s, pairs * 4u, cudaMemcpyDeviceToHost, st));
+        CHECK_CUDA(cudaStreamSynchronize(st));
+    };
+    size_t diff = 0;
+    for (uint32_t pass = 0; pass < 3; ++pass) {
+        for (uint32_t p = 0; p < pages; ++p) {
+            uint32_t phys = pages - 1u - p;
+            const bool mutable_page = p + 2u >= pages;
+            const bool replaced = pass && (p == 1u || mutable_page);
+            pool.host_nodes[lps[p]] = mutable_page ? 0ull : (1ull + p + (replaced ? pages : 0u));
+            for (uint32_t t = p * 256u; t < std::min(keys, (p + 1u) * 256u); ++t) {
+                for (uint32_t d = 0; d < dim; ++d) {
+                    float x = replaced ? 8.0f : ties ? 0.0f :
+                        float(int((t / 64u) % 17u) - 8) * 0.125f + float((d + t) % 19u) / 512.0f;
+                    if (split_waves) {
+                        // Alternating coordinates give the first 16 pages loose bounds but low scores.
+                        // Both blocks must replace their seed winners; only the second keeps all pages.
+                        x = 0.0f;
+                        if (d < 4u) {
+                            if (p < 16u) x = (d + t) % 2u ? 4.0f : 0.0f;
+                            else if (d < 2u) x = p < 24u ? 3.0f : 0.0f;
+                            else x = 2.25f + float(p) / 128.0f;
+                        }
+                    }
+                    auto v = __float2bfloat16_rn(x);
+                    hp[size_t(phys) * stride + size_t(t % 256u) * dim + d] = v;
+                }
+            }
+        }
+        CHECK_CUDA(cudaMemcpy(pool.nodes, pool.host_nodes, pool.pages * 8u, cudaMemcpyHostToDevice));
+        CHECK_CUDA(cudaMemcpy(slab, hp.data(), hp.size() * 2u, cudaMemcpyHostToDevice));
+        run(false);
+        read(reference, ref_pos, ref_scores);
+        if (split_waves) {
+            // The seeded pages score 4 per head. Check the packed oracle needed a merge in both blocks.
+            for (uint32_t row : {0u, 64u}) {
+                float best;
+                std::memcpy(&best, &reference[pairs + size_t(row) * keep], sizeof(best));
+                if (!(best > 4.0f * DSA_V7_HEADS)) {
+                    fprintf(stderr, "[20] packed wave did not replace seed winners in row %u\n", row);
+                    ++diff;
+                }
+            }
+        }
+        std::transform(reference.begin(), reference.end(), got.begin(), [](uint32_t x) { return ~x; });
+        CHECK_CUDA(cudaMemcpy(pos, got.data(), pairs * 4u, cudaMemcpyHostToDevice));
+        CHECK_CUDA(cudaMemcpy(scores, got.data() + pairs, pairs * 4u, cudaMemcpyHostToDevice));
+        run(true);
+        read(got, pos, scores);
+        if (split_waves) {
+            uint32_t counts[2]{};
+            CHECK_CUDA(cudaMemcpy(counts, sc.d_surv_cnt, sizeof(counts), cudaMemcpyDeviceToHost));
+            const uint32_t wave = (sc.wave_cap_keys - keep) / 256u;
+            if (!(counts[0] > 0u && counts[0] <= wave && counts[1] > wave)) {
+                fprintf(stderr, "[20] unexpected survivor counts %u %u (wave %u)\n", counts[0], counts[1], wave);
+                ++diff;
+            }
+        }
+        for (size_t i = 0; i < got.size(); ++i) diff += reference[i] != got[i];
+    }
+    float legacy = t20_median_us(st, [&]() { run(false); });
+    float warm = t20_median_us(st, [&]() { run(true); });
+    printf("[20] M=%u local_keys=%u legacy_us=%.1f paged_warm_us=%.1f mismatched_words=%zu\n",
+           m, keys, legacy, warm, diff);
+    cudaFree(q); cudaFree(w); cudaFree(flat); cudaFree(slab); cudaFree(map); cudaFree(owned);
+    cudaFree(pos); cudaFree(scores); cudaFree(ref_pos); cudaFree(ref_scores); cudaFree(bounds); sc.free();
+    return !diff;
+}
+
+static bool test20() {
+    bool ok = test_paged_dsa(17u, 2731u, false, nullptr);
+    ok &= test_paged_dsa(1u, 10923u, true, nullptr);
+    ok &= test_paged_dsa(64u, 21845u, false, nullptr);
+    ok &= test_paged_dsa(257u, 43691u, false, nullptr);
+    ok &= test_paged_dsa(1024u, 174763u, false, nullptr);
+    ok &= test_paged_dsa(128u, 24576u, false, nullptr, true);
+    ok &= test_mla_mesh_shape(8192u, 16384u, MeshGather::TileUnion);
+    ok &= test_mla_mesh_shape(8193u, 16384u, MeshGather::Full);
+    ok &= test_mla_mesh_shape(4096u, 4096u, MeshGather::TileUnion);
+    ok &= test_mla_mesh_shape(8192u, 4096u, MeshGather::SlabUnions);
+    return ok;
+}
+#endif
+
+#if KIMI_PREFILL_KDA_L2
+static float t21_median(const kimi::LoadedLayer& l, const T10KdaInputs& in, T10KdaRun& run,
+                        const std::vector<float>& state, const std::vector<__nv_bfloat16>& hist,
+                        uint32_t rows, uint32_t cut, uint32_t slab, int inter48,
+                        kimi_v7::KdaWyCheckpoints& ck, kimi_v7::KdaWyScratch& sc, cudaStream_t stream,
+                        const T10KdaRun* reference, uint64_t& diff) {
+    cudaEvent_t begin, end;
+    CHECK_CUDA(cudaEventCreate(&begin));
+    CHECK_CUDA(cudaEventCreate(&end));
+    const int fill = reference ? 0x5a : 0xa5;
+    const size_t n = size_t(rows) * KIMI_KDA_OUT_TP6;
+    CHECK_CUDA(cudaMemsetAsync(run.out, fill, n * 2, stream));
+    CHECK_CUDA(cudaMemsetAsync(run.fq, fill, n, stream));
+    CHECK_CUDA(cudaMemsetAsync(run.fs, fill, n / 32, stream));
+    for (uint32_t j = 0; j < ck.n; ++j) {
+        CHECK_CUDA(cudaMemsetAsync(ck.state[j], fill, state.size() * 4, stream));
+        CHECK_CUDA(cudaMemsetAsync(ck.conv[j], fill, hist.size() * 2, stream));
+    }
+    float samples[15];
+    for (int i = -3; i < 15; ++i) {
+        CHECK_CUDA(cudaMemcpyAsync(run.state, state.data(), state.size() * 4, cudaMemcpyHostToDevice, stream));
+        CHECK_CUDA(cudaMemcpyAsync(run.hist, hist.data(), hist.size() * 2, cudaMemcpyHostToDevice, stream));
+        CHECK_CUDA(cudaEventRecord(begin, stream));
+        auto call = [&](uint32_t lo, uint32_t hi) {
+            CHECK_CUDA(t10_kda_call(l, in, run, 0, rows, sc, stream, inter48, &ck, {lo, hi, slab})
+                       ? cudaSuccess : cudaErrorUnknown);
+        };
+        call(0, cut ? cut : rows);
+        if (cut) {
+            if (i == -3 && reference) {
+                CHECK_CUDA(cudaStreamSynchronize(stream));
+                diff += t10_output_diff(*reference, run, cut);
+                diff += t10_bytes_diff(hist.data(), t10_d2h(run.hist, hist.size()).data(), hist.size() * 2);
+            }
+            call(cut, rows);
+        }
+        CHECK_CUDA(cudaEventRecord(end, stream));
+        CHECK_CUDA(cudaEventSynchronize(end));
+        if (i >= 0) CHECK_CUDA(cudaEventElapsedTime(samples + i, begin, end));
+    }
+    CHECK_CUDA(cudaEventDestroy(begin));
+    CHECK_CUDA(cudaEventDestroy(end));
+    std::sort(samples, samples + 15);
+    return samples[7] * 1000;
+}
+
+static bool t21_case(const kimi::LoadedLayer& l, uint32_t rows, int inter48,
+                     const std::vector<uint32_t>& checkpoints, kimi_v7::KdaWyScratch& sc, cudaStream_t stream) {
+    std::vector<float> state(16u * 128u * 128u);
+    std::vector<__nv_bfloat16> hist(9u * 2048u);
+    T10KdaInputs in{};
+    t10_kda_inputs(rows, in, state, hist);
+    T10KdaRun ref{}, got{};
+#if KIMI_PREFILL_KDA_L2_CHECK
+    kimi_v7::KdaWyCheck replay{};
+    CHECK_CUDA(replay.alloc(rows, 0) ? cudaSuccess : cudaErrorUnknown);
+    ref = {replay.state, replay.hist, replay.out, replay.fp8, replay.scales};
+#else
+    ref.alloc(rows, state, hist);
+#endif
+    got.alloc(rows, state, hist);
+    kimi_v7::KdaWyCheckpoints ck[2]{};
+    for (auto& table : ck) {
+        for (auto row : checkpoints) {
+            table.rows[table.n] = row;
+            CHECK_CUDA(cudaMalloc(&table.state[table.n], state.size() * 4));
+            CHECK_CUDA(cudaMalloc(&table.conv[table.n], hist.size() * 2));
+            ++table.n;
+        }
+    }
+
+    uint32_t half = rows >= 512 ? (rows / 2) & ~255u : 0;
+    if (!inter48 || !kimi_v7::kda_wy_cut_valid(half, ck[1].rows, ck[1].n)) half = 0;
+    uint64_t diff = 0;
+    const float ref_us = t21_median(l, in, ref, state, hist, rows, 0, 384, inter48, ck[0], sc, stream,
+                                    nullptr, diff);
+    float us[3];
+    uint32_t i = 0;
+    for (uint32_t slab : {128u, 192u, 256u}) {
+        us[i++] = t21_median(l, in, got, state, hist, rows, half, slab, inter48, ck[1], sc, stream, &ref, diff);
+        diff += t10_run_diff(ref, got, rows);
+        for (uint32_t j = 0; j < ck[0].n; ++j) {
+            diff += t10_bytes_diff(t10_d2h(ck[0].state[j], state.size()).data(),
+                                   t10_d2h(ck[1].state[j], state.size()).data(), state.size() * 4);
+            diff += t10_bytes_diff(t10_d2h(ck[0].conv[j], hist.size()).data(),
+                                   t10_d2h(ck[1].conv[j], hist.size()).data(), hist.size() * 2);
+        }
+    }
+    printf("[21] M=%u inter48=%d half=%u checkpoints=%u diff_bytes=%llu us384=%.2f us128=%.2f "
+           "us192=%.2f us256=%.2f\n", rows, inter48, half, ck[0].n, (unsigned long long)diff,
+           ref_us, us[0], us[1], us[2]);
+    for (auto& table : ck)
+        for (uint32_t j = 0; j < table.n; ++j) { cudaFree(table.state[j]); cudaFree(table.conv[j]); }
+#if KIMI_PREFILL_KDA_L2_CHECK
+    replay.free();
+#else
+    ref.free();
+#endif
+    got.free(); in.free();
+    return diff == 0;
+}
+
+// A full layer consumes both normalized halves in the dense FFN after the side-stream join.
+constexpr uint32_t t21_bridge_rows = 4096;
+using kimi_prefill_v7::PrefillV7RunArgs;
+
+struct T21BridgeRank {
+    kimi::LoadedLayer layer{};
+    kimi_prefill_v7::PrefillV7Workspace ws{};
+    kimi_prefill_v7::PrefillV7Profile profile{};
+    PrefillV7RunArgs args{};
+    CommV5DevMem mem{};
+    float* state = nullptr;
+    __nv_bfloat16* hist = nullptr;
+
+    bool init(const std::string& dir, CommV5SimMesh* mesh, uint32_t rank, const __nv_bfloat16* embed) {
+        mem = kimi_comm_v5_sim_dev_mem(mesh, rank);
+        kimi::Exlr8Loader loader(dir, rank, mem.ranks);
+        kimi_prefill_v7::PrefillV7Config cfg{};
+        cfg.max_chunk_m = cfg.max_kv_len = t21_bridge_rows;
+        cfg.rdma_enabled = true;
+        cfg.world_size = mem.ranks;
+#if KIMI_PREFILL_KDA_L2_CHECK
+        cfg.check_rank = rank;
+#endif
+        if (!loader.load_layer(0, layer, false) || !ws.alloc(cfg)) return false;
+        CHECK_CUDA(cudaMalloc(&state, PrefillV7RunArgs::kKdaCkptStateFloats * sizeof(*state)));
+        CHECK_CUDA(cudaMalloc(&hist, PrefillV7RunArgs::kKdaCkptConvElems * sizeof(*hist)));
+        CHECK_CUDA(cudaStreamCreateWithFlags(&args.stream_main, cudaStreamNonBlocking));
+        CHECK_CUDA(cudaStreamCreateWithFlags(&args.stream_side, cudaStreamNonBlocking));
+        CHECK_CUDA(cudaEventCreateWithFlags(&args.ev_split, cudaEventDisableTiming));
+        CHECK_CUDA(cudaEventCreateWithFlags(&args.ev_join, cudaEventDisableTiming));
+        args.layers = &layer;
+        args.num_layers = 1;
+        args.kda_states = &state;
+        args.conv_hist = &hist;
+        args.embed_table = embed;
+        args.comm_mem = &mem;
+        args.prof = &profile;
+        return true;
+    }
+
+    void reset(bool reference, int iteration) {
+        profile = {};
+        profile.enabled = (iteration == -3);
+        args.kda_wy_reference = reference;
+        if (iteration == -3 || iteration == 14)
+            CHECK_CUDA(cudaMemsetAsync(ws.dev_arena, reference ? 0x5a : 0xa5, ws.arena_bytes, args.stream_main));
+        CHECK_CUDA(cudaMemsetAsync(state, 0, PrefillV7RunArgs::kKdaCkptStateFloats * sizeof(*state), args.stream_main));
+        CHECK_CUDA(cudaMemsetAsync(hist, 0, PrefillV7RunArgs::kKdaCkptConvElems * sizeof(*hist), args.stream_main));
+    }
+
+    std::vector<uint8_t> snapshot() const {
+        constexpr size_t n = size_t(t21_bridge_rows) * KIMI_HIDDEN;
+        const size_t owned = 2 * kimi_comm_v5_owner_row_count(mem.rank, t21_bridge_rows / 2, mem.ranks);
+        std::vector<uint8_t> data;
+        auto append = [&](const void* src, size_t bytes) {
+            const size_t off = data.size();
+            data.resize(off + bytes);
+            CHECK_CUDA(cudaMemcpy(data.data() + off, src, bytes, cudaMemcpyDeviceToHost));
+        };
+        append(ws.norm_fp8, n);
+        append(ws.norm_sc, n / 32);
+        append(ws.bank[1], owned * KIMI_HIDDEN * sizeof(*hist));
+        append(state, PrefillV7RunArgs::kKdaCkptStateFloats * sizeof(*state));
+        append(hist, PrefillV7RunArgs::kKdaCkptConvElems * sizeof(*hist));
+        return data;
+    }
+
+    ~T21BridgeRank() {
+        ws.free();
+        cudaFree(state);
+        cudaFree(hist);
+        if (args.ev_split) cudaEventDestroy(args.ev_split);
+        if (args.ev_join) cudaEventDestroy(args.ev_join);
+        if (args.stream_side) cudaStreamDestroy(args.stream_side);
+        if (args.stream_main) cudaStreamDestroy(args.stream_main);
+        layer.dense_buf.free();
+    }
+};
+
+// Wall time covers all six concurrent layer calls, including the final stream joins.
+static bool t21_bridge_iteration(T21BridgeRank (&rank)[KIMI_TP_RANKS], const std::vector<uint32_t>& tokens,
+                                 bool reference, int iteration, double& us, uint32_t& split_layers) {
+    std::thread workers[KIMI_TP_RANKS];
+    KimiFastStatus status[KIMI_TP_RANKS]{};
+    for (auto& local : rank) local.reset(reference, iteration);
+    CHECK_CUDA(cudaDeviceSynchronize());
+    const auto start = std::chrono::steady_clock::now();
+    for (uint32_t r = 0; r < KIMI_TP_RANKS; ++r) {
+        workers[r] = std::thread([&, r]() {
+            CHECK_CUDA(cudaSetDevice(0));
+            status[r] = kimi_prefill_v7::exec_prefill_chunk_v7(rank[r].ws, rank[r].args,
+                tokens.data(), t21_bridge_rows, 0, true, false, nullptr);
+        });
+    }
+    for (auto& worker : workers) worker.join();
+    us = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - start).count();
+    for (uint32_t r = 0; r < KIMI_TP_RANKS; ++r) {
+        const auto splits = rank[r].profile.kda_split_layers;
+        if (status[r] != KIMI_FAST_OK || (iteration == -3 && splits != uint32_t(!reference))) {
+            // Comm fault words are negated CommV5Status values (8 = GPU poll timeout, 1 = invalid argument).
+            const CommV5CtlBlock* ctl = rank[r].mem.ctl;
+            std::fprintf(stderr, "[21] bridge rank=%u reference=%d iteration=%d status=%d split_layers=%u "
+                         "comm first_err=%llu err=%llu gpu_err=%llu\n",
+                         r, int(reference), iteration, int(status[r]), splits,
+                         ctl ? (unsigned long long)__atomic_load_n(&ctl->first_err, __ATOMIC_ACQUIRE) : 0ull,
+                         ctl ? (unsigned long long)__atomic_load_n(&ctl->err, __ATOMIC_ACQUIRE) : 0ull,
+                         ctl ? (unsigned long long)__atomic_load_n(&ctl->gpu_err, __ATOMIC_ACQUIRE) : 0ull);
+            return false;
+        }
+        if (iteration == -3) split_layers += splits;
+    }
+    return true;
+}
+
+static bool t21_bridge(const std::string& dir) {
+    constexpr uint32_t ranks = KIMI_TP_RANKS;
+    CommV5SimMesh* mesh = nullptr;
+    if (kimi_comm_v5_sim_create(ranks, COMM_V5_DEFAULT_PREFILL_PEER, 0, COMM_V5_DEFAULT_SINGLE_RAIL,
+                                &mesh) != COMM_V5_OK) {
+        std::fprintf(stderr, "[21] SimMesh allocation failed\n");
+        return false;
+    }
+    std::vector<__nv_bfloat16> embeddings(257u * KIMI_HIDDEN);
+    fill_rand_bf16(embeddings, 11011);
+    __nv_bfloat16* embed = nullptr;
+    CHECK_CUDA(cudaMalloc(&embed, embeddings.size() * sizeof(*embed)));
+    CHECK_CUDA(cudaMemcpy(embed, embeddings.data(), embeddings.size() * sizeof(*embed), cudaMemcpyHostToDevice));
+    std::vector<uint32_t> tokens(t21_bridge_rows);
+    for (uint32_t i = 0; i < t21_bridge_rows; ++i) tokens[i] = i % 257;
+
+    T21BridgeRank rank[ranks];
+    std::vector<uint8_t> reference[ranks];
+    bool ok = true;
+    for (uint32_t r = 0; r < ranks && ok; ++r) ok = rank[r].init(dir, mesh, r, embed);
+    uint64_t diff = 0;
+    uint32_t split_layers = 0;
+    double median_us[2]{};
+    for (int pass = 0; pass < 2 && ok; ++pass) {
+        double samples[15]{};
+        for (int i = -3; i < 15 && ok; ++i) {
+            double us = 0;
+            ok = t21_bridge_iteration(rank, tokens, pass == 0, i, us, split_layers);
+            if (i >= 0) samples[i] = us;
+            if (!ok || (i != -3 && i != 14)) continue;
+            for (uint32_t r = 0; r < ranks; ++r) {
+                auto data = rank[r].snapshot();
+                if (reference[r].empty()) reference[r].swap(data);
+                else diff += t10_bytes_diff(reference[r].data(), data.data(), data.size());
+#if KIMI_PREFILL_KDA_L2_CHECK
+                const auto& check = rank[r].ws.kda_check;
+                if (t10_d2h(check.diff, 1)[0] != 0) {
+                    check.report("bridge");
+                    ok = false;
+                }
+#endif
+            }
+        }
+        std::sort(samples, samples + 15);
+        median_us[pass] = samples[7];
+    }
+    cudaFree(embed);
+    kimi_comm_v5_sim_destroy(mesh);
+    std::printf("[21] bridge M=%u ranks=%u split_layers=%u diff_bytes=%llu sim_us384=%.2f sim_us192=%.2f %s\n",
+                t21_bridge_rows, ranks, split_layers, (unsigned long long)diff, median_us[0], median_us[1],
+                ok && diff == 0 ? "PASS" : "FAIL");
+    return ok && diff == 0;
+}
+
+static bool test_kda_l2(const kimi::LoadedLayer& l, cudaStream_t stream) {
+    kimi_v7::KdaWyScratch sc{};
+    CHECK_CUDA(sc.alloc() ? cudaSuccess : cudaErrorUnknown);
+    bool ok = true;
+    for (uint32_t m : {1u, 2u, 63u, 64u, 65u, 128u, 191u, 192u, 193u, 256u, 257u, 383u,
+                       384u, 385u, 512u, 1024u, 2048u, 2117u, 4096u})
+        ok &= t21_case(l, m, 1, {}, sc, stream);
+    ok &= t21_case(l, 903, 1, {2, 256, 512}, sc, stream);
+    ok &= t21_case(l, 1025, 1, {257, 800}, sc, stream);
+    ok &= t21_case(l, 903, 0, {256}, sc, stream);
+    sc.free();
+    return ok;
+}
+#endif
+
+#if KIMI_PREFILL_ALPHA_ON_WEIGHTS
+// Each warp uses the FC1 staging layout for 8*nt rows, each with x=1+2^-10 in
+// column zero. A zero Trellis tile has w=-510 everywhere, so each MMA output
+// contains just one exact product before the block scale.
+template <bool SCALE_BLOCK>
+__global__ void t23_alpha_witness_kernel(uint32_t* mismatches) {
+    __shared__ uint32_t weights[8u * 8u * 12u];
+    __shared__ uint4 tokens[80u * 16u];
+    const uint32_t lane = threadIdx.x;
+    const uint32_t nt = blockIdx.x + 1u;
+    for (uint32_t i = lane; i < 8u * 8u * 12u; i += 32u) weights[i] = 0u;
+    for (uint32_t i = lane; i < nt * 128u; i += 32u) {
+        const uint32_t row = i / 16u, col = i % 16u;
+        tokens[row * 16u + (col ^ (row & 7u))] = make_uint4(col == 0u ? 0x3c01u : 0u, 0u, 0u, 0u);
+    }
+    __syncthreads();
+    const uint32_t alpha_h2 = blockIdx.y ? 0xbc01bc01u : 0x3c013c01u;
+    float acc[10][4]{};
+    kimi_v7::pf_mma_k1p5_prewht_dispatch<SCALE_BLOCK>(
+        nt, weights, tokens, alpha_h2, 0u, lane, kimi::map_word_pair<3u>(lane), acc);
+    constexpr float positive_alpha_result = SCALE_BLOCK ? -510.99658203125f : -510.99609375f;
+    const float expected = blockIdx.y ? -positive_alpha_result : positive_alpha_result;
+    bool mismatch = false;
+    for (uint32_t ti = 0; ti < nt; ++ti) {
+        for (int i = 0; i < 4; ++i) mismatch |= acc[ti][i] != expected;
+    }
+    const int count = __syncthreads_count(mismatch);
+    if (lane == 0u) mismatches[blockIdx.y * 10u + blockIdx.x] = count;
+}
+
+static bool t23_alpha_witness(cudaStream_t stream) {
+    uint32_t* counts = nullptr;
+    CHECK_CUDA(cudaMalloc(&counts, 40u * sizeof(uint32_t)));
+    CHECK_CUDA(cudaMemsetAsync(counts, 0xff, 40u * sizeof(uint32_t), stream));
+    t23_alpha_witness_kernel<false><<<dim3(10, 2), 32, 0, stream>>>(counts);
+    CHECK_CUDA(cudaGetLastError());
+    t23_alpha_witness_kernel<true><<<dim3(10, 2), 32, 0, stream>>>(counts + 20u);
+    CHECK_CUDA(cudaGetLastError());
+    CHECK_CUDA(cudaStreamSynchronize(stream));
+    const auto host = t10_d2h(counts, 40u);
+    CHECK_CUDA(cudaFree(counts));
+    bool ok = true;
+    for (uint32_t i = 0; i < 10u; ++i) {
+        const bool match = (host[i] | host[i + 10u] | host[i + 20u] | host[i + 30u]) == 0u;
+        printf("  [23] signed alpha witness NT=%u %s\n", i + 1u, match ? "PASS" : "FAIL");
+        ok &= match;
+    }
+    // Moving the scale to the FP16 weight gives a third result for the same input.
+    const float x = 1.0f + 1.0f / 1024.0f;
+    const float weight = __half2float(__float2half_rn(-510.0f * x)) * x;
+    return ok && weight == -510.99853515625f;
+}
+
+struct T23Weights {
+    const uint8_t* blobs;
+    kimi::MoeLayout layout;
+    const kimi_v7::MoeV7SignMeta* meta;
+};
+
+struct T23Events {
+    cudaEvent_t start{}, fc1{}, done{};
+    static void after_fc1(void* user, cudaStream_t stream) {
+        CHECK_CUDA(cudaEventRecord(static_cast<T23Events*>(user)->fc1, stream));
+    }
+};
+
+static bool t23_moe_shape(const MoeTestBufs& b, const T23Weights& full, const T23Weights& compact,
+                          uint32_t* trace, uint32_t M, uint32_t groups, bool fallback) {
+    // Each group routes to 16 distinct experts. One group puts every row in the same 16 experts.
+    std::vector<uint32_t> ids(size_t(M) * KIMI_TOP_K);
+    std::vector<float> gates(ids.size());
+    for (uint32_t r = 0; r < M; ++r) {
+        const uint32_t group = r % groups;
+        for (uint32_t k = 0; k < KIMI_TOP_K; ++k) {
+            ids[size_t(r) * KIMI_TOP_K + k] = group * KIMI_TOP_K + k;
+            gates[size_t(r) * KIMI_TOP_K + k] = 0.03f + 0.005f * float(k);
+        }
+    }
+    CHECK_CUDA(cudaMemcpy(b.d_tids, ids.data(), ids.size() * sizeof(uint32_t), cudaMemcpyHostToDevice));
+    CHECK_CUDA(cudaMemcpy(b.d_tg, gates.data(), gates.size() * sizeof(float), cudaMemcpyHostToDevice));
+
+    T23Events ev{};
+    CHECK_CUDA(cudaEventCreate(&ev.start));
+    CHECK_CUDA(cudaEventCreate(&ev.fc1));
+    CHECK_CUDA(cudaEventCreate(&ev.done));
+    kimi_v7::MoeDownPassCallbacks cb{};
+    cb.on_fc1_done = T23Events::after_fc1;
+    cb.user = &ev;
+    auto run = [&](int arm, const T23Weights& w, uint32_t* sign_trace) {
+        b.sc_ext->scale_block_accum = arm != 0;
+        bool ok = kimi_v7::launch_moe_prefill_v7(b.d_lat, b.d_tids, b.d_tg, w.blobs, arm ? b.d_out2 : b.d_out1,
+            M, *b.sc_ext, b.stream, nullptr, 0u, &cb, 1, 1, w.meta, w.layout, sign_trace);
+        CHECK_CUDA(ok ? cudaSuccess : cudaErrorUnknown);
+    };
+    float fc1[2][15]{}, total[2][15]{};
+    for (int rep = 0; rep < 18; ++rep) {
+        for (int order = 0; order < 2; ++order) {
+            const int arm = (rep + order) % 2;
+            CHECK_CUDA(cudaEventRecord(ev.start, b.stream));
+            run(arm, full, nullptr);
+            CHECK_CUDA(cudaEventRecord(ev.done, b.stream));
+            CHECK_CUDA(cudaEventSynchronize(ev.done));
+            if (rep >= 3) {
+                CHECK_CUDA(cudaEventElapsedTime(&fc1[arm][rep - 3], ev.start, ev.fc1));
+                CHECK_CUDA(cudaEventElapsedTime(&total[arm][rep - 3], ev.start, ev.done));
+            }
+        }
+    }
+    const size_t n = size_t(M) * KIMI_ROUTED_HIDDEN;
+    bool flags_ok = true;
+    auto checked_run = [&](int arm, const T23Weights& w, int poison) {
+        const size_t scratch_bytes = 4ull * kimi_v7::MOE_V7_SUB_STRIDE_U32 * sizeof(uint32_t);
+        CHECK_CUDA(cudaMemsetAsync(b.sc_ext->down_pre_btab, poison, scratch_bytes, b.stream));
+        run(arm, w, trace);
+        CHECK_CUDA(cudaStreamSynchronize(b.stream));
+        const auto flags = t10_d2h(trace, 4);
+        flags_ok &= flags[0] == 1u && flags[2] == (fallback ? 0u : 1u);
+        return t10_d2h(arm ? b.d_out2 : b.d_out1, n);
+    };
+    const auto baseline = checked_run(0, full, 0x00);
+    const auto block = checked_run(1, full, 0x3c);
+    const uint64_t repeat = t10_bytes_diff(checked_run(1, full, 0xbc).data(), block.data(), n * sizeof(float));
+    const uint64_t layout_diff = t10_bytes_diff(checked_run(1, compact, 0x40).data(), block.data(), n * sizeof(float));
+    const uint64_t diff = t10_bytes_diff(baseline.data(), block.data(), n * sizeof(float));
+    const ErrStats err = compare_f32(baseline.data(), block.data(), n);
+    for (int arm = 0; arm < 2; ++arm) {
+        std::sort(fc1[arm], fc1[arm] + 15);
+        std::sort(total[arm], total[arm] + 15);
+    }
+    // The FC1 interval includes grouping, cached sign setup, pre-WHT and the guarded fallback launch.
+    const bool ok = flags_ok && !err.nonfin && err.rel_l2 < 0.01 && repeat == 0 && layout_diff == 0 &&
+                    (fallback ? diff == 0 : diff != 0);
+    printf("  [23] M=%u experts=%u fallback=%d fc1_phase_us(token/block)=%.2f/%.2f moe_us(token/block)=%.2f/%.2f "
+           "diff_bytes=%llu rel_l2=%.4g repeat_diff_bytes=%llu compact_diff_bytes=%llu flags_ok=%d %s\n",
+           M, groups * KIMI_TOP_K, int(fallback), 1000.f * fc1[0][7], 1000.f * fc1[1][7],
+           1000.f * total[0][7], 1000.f * total[1][7], (unsigned long long)diff, err.rel_l2,
+           (unsigned long long)repeat, (unsigned long long)layout_diff, int(flags_ok), ok ? "PASS" : "FAIL");
+    CHECK_CUDA(cudaEventDestroy(ev.start));
+    CHECK_CUDA(cudaEventDestroy(ev.fc1));
+    CHECK_CUDA(cudaEventDestroy(ev.done));
+    return ok;
+}
+
+static bool test_prefill_alpha_v7(const kimi::LoadedLayer& l1, cudaStream_t stream) {
+    constexpr uint32_t max_m = 4096u;
+    MoeTestBufs b{};
+    kimi_v7::MoeV7Scratch sc{};
+    b.blobs = static_cast<const uint8_t*>(l1.moe_tp6_buf.ptr);
+    b.sc_ext = &sc;
+    b.stream = stream;
+    kimi::HostNumaBuf compact_buf{};
+    CHECK_CUDA(compact_buf.alloc_cuda(kimi::moe_cs::kCompactLayerBytes));
+    auto* compact_blobs = static_cast<uint8_t*>(compact_buf.ptr);
+    std::string err;
+    if (!kimi::moe_cs::compact_layer(b.blobs, compact_blobs, &err)) {
+        fprintf(stderr, "  [23] layer compaction failed: %s\n", err.c_str());
+        compact_buf.free();
+        return false;
+    }
+    kimi_v7::MoeV7SignMeta* meta = nullptr;
+    uint32_t* trace = nullptr;
+    const size_t n = size_t(max_m) * KIMI_ROUTED_HIDDEN;
+    CHECK_CUDA(sc.alloc() ? cudaSuccess : cudaErrorUnknown);
+    CHECK_CUDA(cudaMalloc(&meta, 2u * sizeof(*meta)));
+    CHECK_CUDA(cudaMalloc(&trace, 4u * sizeof(uint32_t)));
+    CHECK_CUDA(cudaMalloc(&b.d_lat, n * sizeof(__nv_bfloat16)));
+    CHECK_CUDA(cudaMalloc(&b.d_tids, size_t(max_m) * KIMI_TOP_K * sizeof(uint32_t)));
+    CHECK_CUDA(cudaMalloc(&b.d_tg, size_t(max_m) * KIMI_TOP_K * sizeof(float)));
+    CHECK_CUDA(cudaMalloc(&b.d_out1, n * sizeof(float)));
+    CHECK_CUDA(cudaMalloc(&b.d_out2, n * sizeof(float)));
+    std::vector<__nv_bfloat16> latents(n);
+    fill_rand_bf16(latents, 6001u, 0.25f);
+    CHECK_CUDA(cudaMemcpy(b.d_lat, latents.data(), n * sizeof(__nv_bfloat16), cudaMemcpyHostToDevice));
+    const T23Weights full{b.blobs, kimi::MoeLayout::Full, meta};
+    const T23Weights compact{compact_blobs, kimi::MoeLayout::Compact, meta + 1};
+    CHECK_CUDA(kimi_v7::launch_moe_v7_verify_signs(full.blobs, meta, true, true, stream, full.layout)
+               ? cudaSuccess : cudaErrorUnknown);
+    CHECK_CUDA(kimi_v7::launch_moe_v7_verify_signs(compact.blobs, meta + 1, true, true, stream, compact.layout)
+               ? cudaSuccess : cudaErrorUnknown);
+    bool ok = t23_alpha_witness(stream);
+    for (uint32_t M : {1u, 9u, 17u, 25u, 33u, 41u, 49u, 57u, 65u, 73u, 80u, 512u, 2048u, 4096u}) {
+        const uint32_t groups = M <= 80u ? 1u : KIMI_EXPERTS / KIMI_TOP_K;
+        ok &= t23_moe_shape(b, full, compact, trace, M, groups, false);
+    }
+    // 512 rows per expert exercises successive BM80 tiles and the final 32-row tail.
+    ok &= t23_moe_shape(b, full, compact, trace, max_m, 8u, false);
+    // Force the existing tiny nonzero pre-WHT block fallback in both arms.
+    std::fill_n(latents.begin(), 128u, __float2bfloat16_rn(1e-6f));
+    CHECK_CUDA(cudaMemcpy(b.d_lat, latents.data(), 128u * sizeof(__nv_bfloat16), cudaMemcpyHostToDevice));
+    ok &= t23_moe_shape(b, full, compact, trace, 19u, 1u, true);
+    compact_buf.free();
+    sc.free();
+    cudaFree(meta); cudaFree(trace); cudaFree(b.d_lat); cudaFree(b.d_tids); cudaFree(b.d_tg);
+    cudaFree(b.d_out1); cudaFree(b.d_out2);
+    printf("  [23] prefill_alpha %s\n", ok ? "PASS" : "FAIL");
+    return ok;
+}
+#endif
+
+// Selectors this build can run; any other selector exits with status 2 before CUDA starts.
+static bool prefill_selector_known(int argc, char** argv) {
+    if (argc <= 2) return true;
+    const std::string s = argv[2];
+    if (s == "11") return argc <= 4;  // 11 [routes.u32]
+    if (s == "15") return true;       // 15 [layer ...]
+#if KIMI_PACKED_PREFILL
+    if (s == "22") return argc <= 3 || std::string(argv[3]) == "full";  // 22 [full]
+#endif
+    if (argc > 3) return false;
+    if (s == "10" || s == "12" || s == "13" || s == "14" || s == "25" || s == "ab") return true;
+    if (s == "16") return true;  // KIMI_TURBO_PREFILL_DYNK (reports "not built" without it)
+#if KIMI_PREFILL_DOWN_OWNER_ROWS
+    if (s == "17") return true;
+#endif
+#if KIMI_PREFILL_DOWN_TWO_PASS
+    if (s == "18" || s == "18-all") return true;
+#endif
+#if KIMI_PREFILL_SUPERCHUNK
+    if (s == "19") return true;
+#endif
+#if KIMI_DSA_PERSIST_BOUNDS
+    if (s == "20") return true;
+#endif
+#if KIMI_PREFILL_KDA_L2
+    if (s == "21") return true;
+#endif
+#if KIMI_PREFILL_ALPHA_ON_WEIGHTS
+    if (s == "23") return true;
+#endif
+    return false;
 }
 
 // ============================================================================
@@ -6069,6 +7545,10 @@ static bool test_global_threshold() {
 
 }  // namespace
 
+#if KIMI_PACKED_PREFILL
+#include "test_packed_prefill.cuh"
+#endif
+
 int main(int argc, char** argv) {
     // `test_prefill_v7 24` runs the weight-free DSA global threshold replay (KIMI_DSA_GLOBAL_THRESHOLD=1 builds).
     if (argc == 2 && std::string(argv[1]) == "--has-test-24") {
@@ -6080,6 +7560,35 @@ int main(int argc, char** argv) {
 #endif
     std::string model_dir = "/path/to/models/Kimi-K3.1-Pro-exlr8-k1p5";
     if (argc > 1) model_dir = argv[1];
+    if (!prefill_selector_known(argc, argv)) {
+        std::fprintf(stderr, "Unavailable prefill test selector: %s\n", argv[2]);
+        return 2;
+    }
+#if KIMI_PREFILL_KDA_L2
+    // Test 21's bridge part runs six spinning ranks on one GPU: it needs every kernel loaded before the first
+    // collective (lazy loading may wait for the device while a peer spins) and a hardware queue per stream (six ranks
+    // x main/side streams > the default 8 connections). Without both the first collective times out after 15 s
+    // and every rank returns KIMI_FAST_ERR_RDMA (-4). Set before the first CUDA call; values given by the caller win.
+    if (argc > 2 && std::strcmp(argv[2], "21") == 0) {
+        setenv("CUDA_MODULE_LOADING", "EAGER", 0);
+        setenv("CUDA_DEVICE_MAX_CONNECTIONS", "32", 0);
+        std::fprintf(stderr, "[21] CUDA_MODULE_LOADING=%s CUDA_DEVICE_MAX_CONNECTIONS=%s\n",
+                     std::getenv("CUDA_MODULE_LOADING"), std::getenv("CUDA_DEVICE_MAX_CONNECTIONS"));
+    }
+#endif
+#if KIMI_PACKED_PREFILL
+    if (argc > 2 && std::strcmp(argv[2], "22") == 0) {
+        return test_packed_prefill(model_dir, argc > 3 && std::strcmp(argv[3], "full") == 0) ? 0 : 1;
+    }
+#endif
+#if KIMI_DSA_PERSIST_BOUNDS
+    // Test 20 needs no model files: `test_prefill_v7 20` or `test_prefill_v7 <model_dir> 20`; the default suite of
+    // this build runs it first.
+    if ((argc == 2 && std::string(argv[1]) == "20") || (argc == 3 && std::string(argv[2]) == "20")) {
+        return test20() ? 0 : 1;
+    }
+    if (argc <= 2 && !test20()) return 1;
+#endif
 
     cudaDeviceProp prop{};
     CHECK_CUDA(cudaGetDeviceProperties(&prop, 0));
@@ -6111,8 +7620,26 @@ int main(int argc, char** argv) {
         printf("\nSUMMARY: [15] turbo_fp8_moe=%s\n", ok15 ? "PASS" : "FAIL");
         return ok15 ? 0 : 1;
     }
+#if KIMI_PREFILL_DOWN_OWNER_ROWS
+    if (argc > 2 && std::string(argv[2]) == "17") {
+        return test_owner_down(model_dir) ? 0 : 1;
+    }
+#endif
 
     kimi::Exlr8Loader loader(model_dir, /*rank=*/0u, /*world_size=*/6u);
+#if KIMI_PREFILL_KDA_L2
+    if (argc > 2 && std::string(argv[2]) == "21") {
+        kimi::LoadedLayer l1{};
+        if (!loader.load_layer(1u, l1, false)) return 1;
+        cudaStream_t stream{};
+        CHECK_CUDA(cudaStreamCreate(&stream));
+        const bool slabs_ok = test_kda_l2(l1, stream);
+        CHECK_CUDA(cudaStreamDestroy(stream));
+        l1.dense_buf.free();
+        const bool ok = t21_bridge(model_dir) && slabs_ok;
+        return ok ? 0 : 1;
+    }
+#endif
     kimi::LoadedLayer l1{}, l3{};
     printf("Loading real Layer 1 (KDA + QKV-G + o_proj + SharedK2 + MoE) & Layer 3 (MLA kv_b_bf16)...\n");
     if (!loader.load_layer(1u, l1, /*load_moe=*/true) ||
@@ -6124,9 +7651,9 @@ int main(int argc, char** argv) {
     cudaStream_t stream = nullptr;
     CHECK_CUDA(cudaStreamCreate(&stream));
 
-    // `test_prefill_v7 <model_dir> 12|13|14|ab` runs only the build-time switch tests.
+    // `test_prefill_v7 <model_dir> 12|13|14|16|ab` runs only the build-time switch tests.
     if (argc > 2 && (std::string(argv[2]) == "12" || std::string(argv[2]) == "13" || std::string(argv[2]) == "14" ||
-                     std::string(argv[2]) == "ab")) {
+                     std::string(argv[2]) == "25" || std::string(argv[2]) == "ab")) {
         const bool ok_ab = run_moe_switch_tests(argv[2], model_dir, l1, stream);
         CHECK_CUDA(cudaStreamDestroy(stream));
         return ok_ab ? 0 : 1;
@@ -6144,6 +7671,26 @@ int main(int argc, char** argv) {
         printf("\n[16] not built: rebuild with EXTRA_CXXFLAGS=-DKIMI_TURBO_PREFILL_DYNK=1\n");
         CHECK_CUDA(cudaStreamDestroy(stream));
         return 1;
+#endif
+#if KIMI_PREFILL_DOWN_TWO_PASS
+    if (argc > 2 && (std::string(argv[2]) == "18" || std::string(argv[2]) == "18-all")) {
+        const bool ok = test_two_pass_down(l1, stream, std::string(argv[2]) == "18-all");
+        CHECK_CUDA(cudaStreamDestroy(stream));
+        return ok ? 0 : 1;
+    }
+#endif
+#if KIMI_PREFILL_SUPERCHUNK
+    if (argc > 2 && std::string(argv[2]) == "19") {
+        const bool ok = test_superchunk_v7(l1, stream);
+        CHECK_CUDA(cudaStreamDestroy(stream));
+        return ok ? 0 : 1;
+    }
+#endif
+#if KIMI_PREFILL_ALPHA_ON_WEIGHTS
+    if (argc > 2 && std::string(argv[2]) == "23") {
+        const bool ok = test_prefill_alpha_v7(l1, stream);
+        CHECK_CUDA(cudaStreamDestroy(stream));
+        return ok ? 0 : 1;
     }
 #endif
     // `test_prefill_v7 <model_dir> 10` runs only test 10.
@@ -6175,6 +7722,11 @@ int main(int argc, char** argv) {
     bool ok7 = test_dsa_owner_merge_v7(stream);
     bool ok8 = test_replicated_shared_router_v7(model_dir, l1, stream);
     bool ok9 = test_moe_rs_fused_v7(l1, stream);
+    bool ok = ok1 && ok2 && ok3 && ok4 && ok5 && ok6 && ok7 && ok8 && ok9;
+#if KIMI_PREFILL_ALPHA_ON_WEIGHTS
+    const bool ok23 = test_prefill_alpha_v7(l1, stream);
+    ok &= ok23;
+#endif
 
     CHECK_CUDA(cudaStreamDestroy(stream));
 
@@ -6184,6 +7736,9 @@ int main(int argc, char** argv) {
            ok1 ? "PASS" : "FAIL", ok2 ? "PASS" : "FAIL", ok3 ? "PASS" : "FAIL",
            ok4 ? "PASS" : "FAIL", ok5 ? "PASS" : "FAIL", ok6 ? "PASS" : "FAIL", ok7 ? "PASS" : "FAIL",
            ok8 ? "PASS" : "FAIL", ok9 ? "PASS" : "FAIL");
+#if KIMI_PREFILL_ALPHA_ON_WEIGHTS
+    printf("         [23] prefill_alpha=%s\n", ok23 ? "PASS" : "FAIL");
+#endif
     printf("===========================================================================\n");
-    return (ok1 && ok2 && ok3 && ok4 && ok5 && ok6 && ok7 && ok8 && ok9) ? 0 : 1;
+    return ok ? 0 : 1;
 }

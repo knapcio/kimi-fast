@@ -18,12 +18,17 @@
 //   4d. switch_flags: every package switch outside config_flags has its own bit; the wire-only switches keep the
 //      fingerprint, the arithmetic ones (kStartupSwitchFingerprintMask) each move it, also together.
 //   5. Mismatch report: names exactly the differing fields.
+//   6. Switch bit table: every build switch with a StartupDigest bit has its own bit (no overlap with another switch
+//      or with a bit the default build sets), its NVMe-fingerprint property, the all-off helpers leave the default
+//      bytes unchanged, and every combination of the scheduling switches has its own decision-policy version.
 //
 // Build: make build/test_startup_digest_host (no CUDA toolkit required).
 #include "startup_digest.h"
 #include "decode_pipeline_layout.h"
+#include "../prefill_v7/moe_down_plan.h"
 #include "remote_kv_cache.h"
 #include "kimi_nvme_cache.h"
+#include "../sched_v7/sched_policy_version.h"
 
 #include <cmath>
 #include <cstdint>
@@ -54,7 +59,7 @@ uint32_t fbits(float v) { return kimi::startup_digest_float_bits(v); }
 // Production default build: 6 ranks, 93 layers, sharded 2M KV pool, prefill v7, DSpark with confidence head, SAM on,
 // T = 0, seed 42, C <= 16, NVMe cache on, MXFP8 + Z2B weights (no --turbo, no v7 repack). Field values as the engine
 // computes them in agree_startup_digest / fill_digest_extension.
-StartupDigest default_build_digest() {
+StartupDigest default_build_digest(kimi_v7::DownBuild down = kimi_v7::DownBuild::Single) {
     StartupDigest d{};
     d.magic = kimi::KIMI_V8_DIGEST_MAGIC;
     d.world_size = 6u;
@@ -100,6 +105,7 @@ StartupDigest default_build_digest() {
     d.max_context_tokens = 2097152u;
     d.max_seq_pages = 8192u;
     d.config_flags = kimi::kStartupConfigEnableDspark | kimi::kStartupConfigRemoteKvCache;
+    d.switch_flags = kimi::startup_down_switch_flags(down);
     for (uint32_t l = 1u; l < 93u; l++) {  // layer 0 is dense; MoE layers 1..92 all factored
         d.moe_wht_in_layers[l >> 5u] |= 1u << (l & 31u);
         d.moe_wht_out_layers[l >> 5u] |= 1u << (l & 31u);
@@ -146,13 +152,34 @@ constexpr uint32_t kDefaultFingerprintCrc = 0x06a76a15u;  // crc32c(fingerprint 
 
 uint32_t fingerprint_crc(const StartupDigest& d) {
     const StartupDigest fp = kimi::startup_digest_fingerprint_input(d, default_cache_key());
-    return nvme_cache_crc32c(&fp, kimi::kStartupDigestFingerprintBytes, 0x517CC1B7u);
+    return nvme_cache_crc32c(&fp, kimi::startup_digest_fingerprint_bytes(d), 0x517CC1B7u);
 }
 
 bool same_fingerprint_input(const StartupDigest& a, const StartupDigest& b) {
     const StartupDigest fa = kimi::startup_digest_fingerprint_input(a, default_cache_key());
     const StartupDigest fb = kimi::startup_digest_fingerprint_input(b, default_cache_key());
     return std::memcmp(&fa, &fb, sizeof(StartupDigest)) == 0;
+}
+
+void test_down_two_pass() {
+    for (uint32_t m = 1u; m <= 4096u; ++m) {
+        const uint32_t old_step = m <= 1170u ? 28u : (m <= 2340u ? 14u : 8u);
+        CHECK(kimi_v7::postwht_down_ob_step(m, false) == old_step, "legacy step at M=%u", m);
+        const uint32_t step = kimi_v7::postwht_down_ob_step(m, true);
+        CHECK(step == ((m >= 512u && m <= 1170u) ? 14u : old_step), "split step at M=%u", m);
+        if (step != old_step) {
+            CHECK(((m + 5u) / 6u) * step * 128u * 4u <= (4u << 20u), "peer slot at M=%u", m);
+        }
+    }
+    const auto old = default_build_digest();
+    const auto split = default_build_digest(kimi_v7::DownBuild::Split);
+    const auto checked = default_build_digest(kimi_v7::DownBuild::Checked);
+    CHECK((old.switch_flags ^ split.switch_flags) == kimi::kStartupSwitchDownTwoPass &&
+          std::memcmp(&old, &split, sizeof(old)) && same_fingerprint_input(old, split),
+          "Down wire schedule must differ only at startup");
+    CHECK((split.switch_flags ^ checked.switch_flags) == kimi::kStartupSwitchDownCheck &&
+          std::memcmp(&split, &checked, sizeof(split)) && same_fingerprint_input(split, checked),
+          "Down check vote must differ only at startup");
 }
 
 void test_layout() {
@@ -316,6 +343,34 @@ void test_turbo_prefill_dynk() {
           "incorrect retained mass boundary");
 }
 
+void test_prefill_alpha_digest() {
+    std::printf("[TEST] Turbo prefill FC1 arithmetic separates wire and NVMe keys\n");
+    const StartupDigest base = default_build_digest();
+    for (bool turbo : {false, true}) {
+        for (bool v7 : {false, true}) {
+            for (bool prewht : {false, true}) {
+                if (turbo && v7 && prewht) continue;
+                StartupDigest legacy = base;
+                if (turbo) legacy.sched_ready |= 1u << 15;
+                if (!v7) legacy.use_prefill_v7 &= ~1u;
+                if (!prewht) legacy.sched_ready &= ~(1u << 13);
+                StartupDigest off = legacy;
+                kimi::startup_digest_prefill_alpha(off, kimi::prefill_alpha_active(turbo, v7, prewht));
+                CHECK(std::memcmp(&off, &legacy, sizeof(off)) == 0 && fingerprint_crc(off) == fingerprint_crc(legacy),
+                      "inactive alpha changes agreement or NVMe key (turbo=%d v7=%d prewht=%d)", turbo, v7, prewht);
+            }
+        }
+    }
+    StartupDigest turbo = base;
+    turbo.sched_ready |= 1u << 15;
+    StartupDigest on = turbo;
+    kimi::startup_digest_prefill_alpha(on, kimi::prefill_alpha_active(true, true, true));
+    CHECK(on.config_flags == turbo.config_flags, "alpha changes config_flags");
+    CHECK((on.use_prefill_v7 ^ turbo.use_prefill_v7) == (1u << 2), "missing alpha arithmetic bit");
+    CHECK(!same_fingerprint_input(turbo, on) && fingerprint_crc(turbo) != fingerprint_crc(on),
+          "old and new turbo arithmetic share an NVMe key");
+}
+
 void test_fingerprint_invariance() {
     std::printf("[TEST] NVMe fingerprint ignores decode-only and startup-only settings\n");
     const StartupDigest base = default_build_digest();
@@ -350,6 +405,7 @@ void test_fingerprint_invariance() {
          }},
         {"decode pipeline", [](StartupDigest& d) { d.switch_flags |= kimi::kStartupSwitchDecodePipeline; }},
         {"decode pipeline check", [](StartupDigest& d) { d.switch_flags |= kimi::kStartupSwitchDecodePipelineCheck; }},
+        {"packed prefill on", [](StartupDigest& d) { d.switch_flags |= kimi::kStartupSwitchPackedPrefill; }},
         {"remote KV cache off", [](StartupDigest& d) { d.config_flags &= ~kimi::kStartupConfigRemoteKvCache; }},
         {"remote KV cache check", [](StartupDigest& d) {
              d.config_flags |= kimi::kStartupConfigRemoteKvCache | kimi::kStartupConfigRemoteKvCacheCheck;
@@ -409,6 +465,29 @@ std::string capture_diff(const StartupDigest& a, const StartupDigest& b, uint32_
     while (std::fgets(buf, sizeof(buf), f)) out += buf;
     std::fclose(f);
     return out;
+}
+
+void test_short_suffix_fingerprint() {
+    const auto off = default_build_digest();
+    auto on = off;
+    on.switch_flags |= kimi::kStartupSwitchShortSuffixDecode;
+    uint32_t n = 0u;
+    const auto diff = capture_diff(on, off, n);
+    CHECK(n == 1u && diff.find("  switch_flags:") != std::string::npos, "short suffix agreement: %s", diff.c_str());
+    CHECK(!same_fingerprint_input(on, off) && fingerprint_crc(on) != fingerprint_crc(off),
+          "short suffix shares the prefill cache namespace");
+    auto merge = on;
+    merge.use_prefill_v7 ^= 1u << 1;
+    merge.config_flags |= kimi::kStartupConfigOnePassForceRedo | (3u << kimi::kStartupConfigOnePassForceRedoShift);
+    CHECK(fingerprint_crc(merge) == fingerprint_crc(on), "merge admission or redo changes the tail fingerprint");
+    for (unsigned l : {0u, 32u, 92u}) {
+        auto changed = on;
+        changed.moe_wht_in_layers[l / 32] ^= 1u << (l % 32);
+        CHECK(fingerprint_crc(changed) != fingerprint_crc(on), "FC1 mask layer %u missing", l);
+        changed = on;
+        changed.moe_wht_out_layers[l / 32] ^= 1u << (l % 32);
+        CHECK(fingerprint_crc(changed) != fingerprint_crc(on), "Down mask layer %u missing", l);
+    }
 }
 
 // Two builds that differ only in one setting refuse to start together, the report names exactly the differing
@@ -758,6 +837,18 @@ void test_p151_turbo_switch_sets() {
     }
 }
 
+void test_router_row_modes() {
+    const StartupDigest dense = default_build_digest();
+    CHECK(kimi::startup_router_row_flags(false, false) == 0u, "dense router changed default startup flags");
+    StartupDigest compact = dense, checked = dense;
+    compact.switch_flags |= kimi::startup_router_row_flags(true, false);
+    checked.switch_flags |= kimi::startup_router_row_flags(true, true);
+    const char* fields[] = {"switch_flags"};
+    expect_startup_only_diff("compact router", compact, fields, 1u);
+    expect_startup_only_diff("checked compact router", checked, fields, 1u);
+    CHECK(std::memcmp(&compact, &checked, sizeof(compact)) != 0, "compact and checked router modes agree");
+}
+
 // The KV pool the fingerprint records on a RAM-clipped boot ignores the C=1 KV cache arena (transport only): the same
 // boot with KIMI_REMOTE_KV_CACHE 0 and 1 keys the same NVMe entries, clipped or not.
 void test_cache_pool_tokens_transport_only() {
@@ -850,13 +941,16 @@ static void test_pipeline_check_vote() {
 int main() {
     test_pipeline_wire_layout();
     test_pipeline_check_vote();
+    test_down_two_pass();
     test_layout();
     test_pass_band_encoding();
     test_horizon_collision();
     test_dspark_prior();
     test_fingerprint_pinned();
     test_turbo_prefill_dynk();
+    test_short_suffix_fingerprint();
     test_fingerprint_invariance();
+    test_prefill_alpha_digest();
     test_cache_pool_tokens_transport_only();
     test_default_vs_variant_builds();
     test_turbo_prefill_fp8();
@@ -867,6 +961,7 @@ int main() {
     test_switch_bit_table();
     test_p151_turbo_switch_sets();
     test_switch_flags_bits();
+    test_router_row_modes();
     test_mismatch_report();
     if (g_fail) {
         std::printf("test_startup_digest_host: %d check(s) FAILED\n", g_fail);

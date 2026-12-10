@@ -12,6 +12,7 @@
 #include "turbo_boot.h"
 #include "z2b_boot.h"
 #include "startup_digest.h"
+#include "short_suffix.h"
 #include "remote_kv_cache.h"
 #include "uu_bitmap.h"
 #include "c1_residual_fusion.h"
@@ -45,6 +46,7 @@
 #include <exception>
 #include <iterator>
 #include <new>
+#include <optional>
 #include <string>
 #include <type_traits>
 #include <vector>
@@ -735,6 +737,25 @@ static_assert(KIMI_PREFILL_ONE_PASS_FORCE_REDO >= 0 && KIMI_PREFILL_ONE_PASS_FOR
 #error "KIMI_PREFILL_ONE_PASS_FORCE_REDO needs KIMI_PREFILL_ONE_PASS=1"
 #endif
 
+#ifdef KIMI_HAS_PREFILL_V7
+struct KimiEngine;
+struct ShardedMlaV7Ctx {
+    KimiEngine*     eng;
+    const uint32_t* seq_pages;
+    uint32_t        kv_world;
+    uint32_t        kv_rank;
+    uint32_t        include_staged;
+    uint32_t        n_mla_total;
+    uint32_t        max_local_kv_pages;
+    uint32_t        wave_m;
+    __nv_bfloat16*  dsa_slab;
+    const uint32_t* d_sh_pf_sr;
+    const uint32_t* d_sh_pf_pg;
+    const uint32_t* d_sh_pf_off;
+};
+
+#endif
+
 struct KimiEngine {
     KimiFastConfig cfg{};
     uint32_t num_layers = KIMI_NUM_LAYERS;
@@ -799,6 +820,12 @@ struct KimiEngine {
     // MLA layers of the last pass with interior KDA checkpoints that ran a row-coupled path (PrefillV7RunArgs::
     // out_row_coupled); reset by that pass.
     uint32_t pf_row_coupled = 0u;
+#if defined(KIMI_HAS_PREFILL_V7) && KIMI_PREFILL_SUPERCHUNK
+    bool pf_super_enabled = false;
+    bool pf_segmented_flags = false;
+    // The row/page maps live through the sharded forward's asynchronous copies.
+    std::vector<uint32_t> pf_super_sr, pf_super_pg, pf_super_off, pf_super_lps;
+#endif
     // Scheduler replicated head-page counters last seen by the rank-0 release log, and the number of changes seen.
     uint64_t repl_logged_evictions = 0u;
     uint64_t repl_logged_fallbacks = 0u;
@@ -1475,7 +1502,28 @@ struct KimiEngine {
     // Lazy chunked-prefill workspaces (allocated on first prompt > 8 tokens!)
     PrefillWorkspace pf_ws;
 #ifdef KIMI_HAS_PREFILL_V7
+#if KIMI_DSA_PERSIST_BOUNDS
+    std::optional<kimi_v7::DsaBoundPool> pf_bounds;
+#if KIMI_DSA_PERSIST_BOUNDS_CHECK
+    bool report_dsa_bounds(bool release);
+#endif
+#endif
     kimi_prefill_v7::PrefillV7Workspace pf_v7_ws;
+#if KIMI_PACKED_PREFILL
+    kimi_prefill_v7::PrefillV7Workspace packed_pf_ws;
+    bool packed_prefill_enabled() const {
+        return !turbo && use_prefill_v7 && sharded_kv && rdma_enabled && tp6_sharded_moe_dense &&
+               max_concurrency >= 2u && cfg.world_size == 6u && comm_mem.loopback_mode == 0u &&
+               opt_moe_prewht_fc1 && opt_moe_postwht_4pass;
+    }
+    bool reserve_packed_prefill();
+    // Live through the async page-map uploads and the paired forward on main.
+    using PackedPageMap = kimi_prefill_v7::PackedPageMap<KIMI_TP_RANKS, SCHED_PAGE_TOKENS>;
+    PackedPageMap packed_maps[2];
+    bool bind_packed_bulk(uint32_t sid, uint32_t start, uint32_t rows, PackedPageMap& map,
+                          kimi_prefill_v7::PrefillV7Workspace& ws, ShardedMlaV7Ctx& ctx,
+                          kimi_prefill_v7::ShardedBulkKvArgs& bulk, kimi_prefill_v7::PrefillV7RunArgs& args);
+#endif
     kimi_prefill_v7::PrefillReplicaSet  pf_replicas;  // prefill-only replicated shared K2 / router shards
 #endif
 
@@ -1701,6 +1749,13 @@ struct KimiEngine {
     KimiFastStatus run_dynamic_ctx_v6_sharded_pass(uint32_t sid, const KimiStepState& eff_state, bool with_head);
     int32_t exec_batched_forward_v8(const uint32_t* active_seqs, uint32_t n_active,
                                     KimiBatchSeqResult* out_results);
+#if KIMI_SHORT_SUFFIX_DECODE_PASS
+    // Rank-local entry points for lockstep mesh tests that inspect each rank's device state between steps.
+    int32_t acquire_local(const uint32_t* tokens, uint32_t n, float temp, uint32_t max_tokens,
+                          uint32_t& sid, uint32_t& hit);
+    int32_t step_local(uint32_t sid, KimiBatchSeqResult& result);
+    int32_t release_local(uint32_t sid);
+#endif
 };
 
 }  // namespace kimi

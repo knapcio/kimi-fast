@@ -3,7 +3,17 @@
 // The one-pass plan (sched_v7_c1_prefill_pass) registers the same page boundaries in fewer passes, takes one pass for
 // a follow-up whose suffix fits in one chunk, and keeps a cold prompt's chunks up to its last pass.
 #include "prefill_plan.h"
+#if KIMI_PREFILL_SUPERCHUNK
+#include "../comm_v5/prefill_reservation.h"
+#include <array>
+#endif
+#include "../src/packed_prefill.h"
+#if KIMI_PACKED_PREFILL
+#include "packed_roots.h"
+#endif
+#include "../src/short_suffix.h"
 
+#include <algorithm>
 #include <cstdio>
 #include <vector>
 
@@ -269,7 +279,200 @@ static void test_one_pass_limits() {
     }
 }
 
+#if KIMI_PREFILL_SUPERCHUNK
+static void test_prefill_reservation() {
+    struct Hello { uint32_t qpn[2][6]; };
+    std::array<Hello, 6> peers{};
+    for (auto& peer : peers) for (auto& rail : peer.qpn) for (auto& qp : rail) qp = 12345;
+    for (size_t r = 0; r < peers.size(); ++r) peers[r].qpn[0][r] = 3000;
+    CHECK(kimi::comm::prefill_reservation_mib(peers) == 3000);
+    for (size_t r = 0; r < peers.size(); ++r) {
+        peers[r].qpn[0][r] = 3224;
+        CHECK(kimi::comm::prefill_reservation_mib(peers) == 3224);
+        peers[r].qpn[0][r] = 0;
+        CHECK(kimi::comm::prefill_reservation_mib(peers) == 0);
+        peers[r].qpn[0][r] = 3000;
+    }
+}
+
+static void test_superchunks() {
+    unsigned covered = 0;
+    for (uint32_t pos : {0u, 2047u, 2048u, 4096u, 12288u, 20480u, 32001u, 253952u}) {
+        for (uint32_t left = 1u; left <= 24576u; ++left) {
+            const uint32_t n = pos + left;
+            auto p = sched_v7_c1_prefill_pass(pos, n, n, 4096u, false, &kEngineLimits);
+            auto w = sched_v7_c1_superchunk(p, pos, n, 4096u, kEngineLimits);
+            CHECK(sched_v7_c1_superchunk(p, pos, n, 1536u, kEngineLimits).len == p.len);
+            if (w.len == p.len) continue;
+            CHECK(w.n_ckpt <= 3u && w.n_ckpt > 0u && w.len == (1u + w.n_ckpt) * 4096u);
+            covered |= 1u << w.n_ckpt;
+            CHECK(pos >= kEngineLimits.min_start && pos + w.len <= kEngineLimits.max_end);
+            CHECK(pos + p.chunk > kEngineLimits.path_split || pos + w.len <= kEngineLimits.path_split);
+            for (uint32_t i = 0; i <= w.n_ckpt; ++i) {
+                const uint32_t at = pos + i * 4096u;
+                CHECK(sched_v7_c1_prefill_chunk(at, n, n, 4096u, false) == 4096u);
+                if (i) CHECK(w.ckpt[i - 1u] == at);
+            }
+        }
+    }
+    CHECK(covered == 14u);
+    auto p = sched_v7_c1_prefill_pass(20480u, 50000u, 50000u, 4096u, false, nullptr);
+    CHECK(sched_v7_c1_superchunk(p, 20480u, 50000u, 4096u, kEngineLimits).len == 16384u);
+}
+#endif
+
+#if KIMI_DSA_PERSIST_BOUNDS
+static void test_selected_waves() {
+    CHECK(sched_v7_gather_selected(4096u, 1048576u, 4096u, false));
+    CHECK(sched_v7_gather_selected(4097u, 8192u, 4097u, false));
+    CHECK(!sched_v7_gather_selected(4097u, 1048576u, 4096u, false));
+    CHECK(!sched_v7_gather_selected(0u, 65536u, 32768u));
+    CHECK(sched_v7_gather_selected(32768u, 65537u, 32768u));
+    CHECK(!sched_v7_gather_selected(32769u, 65537u, 65536u));
+    CHECK(!sched_v7_gather_selected(32768u, 65537u, 32767u));
+    constexpr uint32_t peer = 1152u * 256u;
+    CHECK(sched_v7_selected_wave_bound(0u, 6u, 2u, peer) == 0u);
+    CHECK(sched_v7_selected_wave_bound(256u, 6u, 2u, peer) == 256u);
+    CHECK(sched_v7_selected_wave_bound(257u, 6u, 2u, peer) == 0u);
+    CHECK(sched_v7_selected_wave_bound(1537u, 6u, 2u, peer) == 512u);
+    CHECK(sched_v7_selected_wave_bound(1537u, 6u, 1u, peer) == 0u);
+    CHECK(sched_v7_selected_wave_bound(65536u, 2u, 256u, 0xffffffffu) == 0u);
+    for (uint32_t a = 1u; a <= 512u; a += 7u) {
+        for (uint32_t b = 0u; b <= 512u; b += 5u) {
+            uint32_t bound = sched_v7_selected_wave_bound(a + b, 2u, 2u, peer);
+            if (bound) CHECK((bound - 1u) / 256u == ((a > b ? a : b) - 1u) / 256u);
+        }
+    }
+}
+#endif
+
+#if KIMI_PACKED_PREFILL
+static void test_packed_roots() {
+    kimi::sched::KdaSlabPool pool;
+    pool.init(4);
+    uint32_t shared = pool.alloc_slot(), other = pool.alloc_slot();
+    pool.retain(shared, true);
+    pool.retain(shared);
+    uint32_t src[2] = {shared, shared}, dst[2]{}, clones;
+    auto plan = [&] { return kimi::sched::plan_packed_roots(pool, src, dst, clones); };
+    CHECK(plan() == SCHED_OK && clones == 2 && dst[0] == 2 && dst[1] == 3);
+    uint32_t held = pool.alloc_slot();
+    auto free = pool.free_list;
+    auto refs = pool.refcount;
+    CHECK(plan() == SCHED_ERR_ADMISSION && pool.free_list == free && pool.refcount == refs);
+    src[1] = other;
+    CHECK(plan() == SCHED_OK && clones == 1 && dst[0] == 3 && dst[1] == other);
+    src[0] = held;
+    CHECK(plan() == SCHED_OK && clones == 0 && dst[0] == held && dst[1] == other);
+}
+
+static void test_packed_page_map() {
+    kimi_prefill_v7::PackedPageMap<6, 256> map;
+    for (uint32_t i = 0; i < map.max_pages; ++i) map.pages[i] = 1001u + 19u * i;
+    auto owner = [](uint32_t page, uint32_t) { return page % 6u; };
+    for (uint32_t np : {128u, 65u, 1u}) {
+        const uint32_t start = (np - 1u) * 256u;
+        const uint32_t stride = map.partition(start, 255u, owner);
+        CHECK(stride == (np + 5u) / 6u);
+        uint32_t seen[6]{};
+        for (uint32_t lp = 0; lp < np; ++lp) {
+            const uint32_t rank = owner(map.pages[lp], lp);
+            CHECK(map.logical[rank * stride + seen[rank]++] == lp);
+        }
+        for (unsigned r = 0; r < 6; ++r) CHECK(map.counts[r] == seen[r]);
+        for (uint32_t i = 0; i < 255; ++i) {
+            CHECK(map.rows[i] == i && map.offsets[i] == i && map.dest[i] == map.pages[np - 1u]);
+        }
+    }
+    CHECK(map.partition(0, 0, owner) == 0);
+    CHECK(map.partition(32768, 1, owner) == 0);
+    CHECK(map.partition(0, 9, [](uint32_t, uint32_t) { return 6u; }) == 0);
+}
+
+static void test_packed_plan() {
+    using namespace kimi_prefill_v7;
+    CHECK(packed_pair_fits(1, 511, 512));
+    CHECK(packed_pair_fits(255, 255, 510));
+    CHECK(!packed_pair_fits(255, 255, 509));
+    CHECK(!packed_pair_fits(0, 9, 512));
+    CHECK(!packed_pair_fits(10, 0, 512));
+    CHECK(!packed_pair_fits(512, 10, 1024));
+    CHECK(!packed_pair_fits(10, UINT32_MAX, 512));
+    for (uint32_t n = 0; n <= 512; ++n) {
+        CHECK(packed_fresh_member(0, n, 256, 4096, 0, 0) == (n > 8 && n < 256));
+    }
+    CHECK(!packed_fresh_member(1, 9, 256, 4096, 0, 0));
+    CHECK(!packed_fresh_member(0, 9, 256, 8, 0, 0));
+    CHECK(!packed_fresh_member(0, 9, 256, 4096, 0.1f, 0));
+    CHECK(!packed_fresh_member(0, 9, 256, 4096, 0, 1));
+    CHECK(packed_cached_member(31744, 31744, 1, 256, 32768, 0, 0));
+    CHECK(packed_cached_member(32512, 32512, 255, 256, 32768, 0, 0));
+    CHECK(!packed_cached_member(31744, 31744, 256, 256, 32768, 0, 0));
+    CHECK(!packed_cached_member(31744, 31744, 25, 256, 31745, 0, 0));
+    CHECK(!packed_cached_member(31744, 30976, 25, 256, 32768, 0, 0));
+    CHECK(!packed_cached_member(31745, 31745, 25, 256, 32768, 0, 0));
+    CHECK(!packed_cached_member(16128, 16128, 25, 256, 32768, 0, 0));
+    CHECK(!packed_cached_member(32768, 32768, 1, 256, 65536, 0, 0));
+    CHECK(!packed_cached_member(UINT32_MAX, UINT32_MAX, 1, 256, UINT32_MAX, 0, 0));
+    for (uint32_t i = 0; i < 4; ++i) {
+        for (uint32_t j = 0; j < 4; ++j) {
+            uint32_t trace[4] = {i & 1u, i >> 1u, j & 1u, j >> 1u};
+            CHECK(packed_moe_needs_replay(trace) == ((i & ~j) != 0u));
+        }
+    }
+}
+#endif
+
+static void test_short_suffix() {
+    for (auto limits : {&kEngineLimits, static_cast<const SchedV7C1MergeLimits*>(nullptr)}) {
+        for (auto pos : {32768u, 33024u}) {
+            auto pass = sched_v7_c1_prefill_pass(pos, 33032u, 33032u, 1536u, false, limits);
+            const auto rows = kimi::plan_short_suffix(pass, false, pos, 33032u);
+            CHECK(pass.n_ckpt == 0u && pass.len == (pos == 32768u ? 256u : 8u));
+            CHECK(rows == (pos == 32768u ? 0u : 8u));
+        }
+    }
+    // A longer merge still coalesces complete pages. Refusal or redo reaches the same decode tail.
+    for (bool admit : {true, false}) {
+        uint32_t pos = 32768u;
+        constexpr uint32_t end = 33288u;
+        while (pos < end) {
+            auto pass = sched_v7_c1_prefill_pass(pos, end, end, 1536u, false, &kEngineLimits);
+            const auto rows = kimi::plan_short_suffix(pass, false, pos, end);
+            if (pos == 32768u) CHECK(pass.n_ckpt == 1 && pass.len == 512 && pass.chunk == 256);
+            CHECK(rows == (pos == end - 8 ? 8u : 0u));
+            pos += admit ? pass.len : pass.chunk;
+        }
+        CHECK(pos == end);
+    }
+    uint32_t tokens[KIMI_MAX_DECODE_M];
+    for (uint32_t i = 0; i < KIMI_MAX_DECODE_M; ++i) tokens[i] = 1000u + 13u * i;
+    for (uint32_t pos = 32768u; pos < 32768u + kPage; ++pos) {
+        for (uint32_t tail = 0; tail <= 17u; ++tail) {
+            CHECK(kimi::short_suffix_rows(true, pos, pos + tail, kPage) == 0u);
+            const auto m = kimi::short_suffix_rows(false, pos, pos + tail, kPage);
+            CHECK(m == (tail > 16u ? 0u : std::min(tail, kPage - pos % kPage)));
+            if (!m) continue;
+            const auto s = kimi::short_suffix_state(3u, tokens, m, pos);
+            CHECK(s.seq_id == 3u && s.kv_len == pos && s.active_rows == m);
+            for (uint32_t r = 0; r < m; ++r) {
+                CHECK(s.tokens[r] == tokens[r] && s.positions[r] == pos + r && s.accepted_path[r] == r);
+                CHECK(s.tree_parent[r] == int32_t(r) - 1 && s.ancestor_mask[r] == (1u << (r + 1u)) - 1u);
+            }
+        }
+    }
+}
+
 int main() {
+#if KIMI_DSA_PERSIST_BOUNDS
+    test_selected_waves();
+#endif
+#if KIMI_PACKED_PREFILL
+    test_packed_roots();
+    test_packed_plan();
+    test_packed_page_map();
+#endif
+    test_short_suffix();
     test_aligned_starts_unchanged();
     test_unaligned_restarts_register_every_block();
     test_review_example();
@@ -277,6 +480,10 @@ int main() {
     test_one_pass_follow_ups();
     test_one_pass_cold_prompts();
     test_one_pass_limits();
+#if KIMI_PREFILL_SUPERCHUNK
+    test_prefill_reservation();
+    test_superchunks();
+#endif
     if (g_failures != 0) {
         std::fprintf(stderr, "test_prefill_plan_host: %d failure(s)\n", g_failures);
         return 1;
