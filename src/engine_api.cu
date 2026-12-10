@@ -883,8 +883,9 @@ struct EngineInit {
 
     void plan_optional_bounds(uint32_t world) {
         if (!eng->use_prefill_v7 || !eng->sharded_kv || !eng->has_ctrl) return;
+        const uint32_t check_rows = KIMI_DSA_ADAPTIVE_STAGE2 ? eng->pf_v7_chunk_m : 0u;
         const size_t bytes = kimi_v7::DsaBoundPool::reservation_bytes(bound_page_capacity(),
-            KIMI_NUM_MLA_LAYERS, 1024u, world, eng->pf_v7_chunk_m);
+            KIMI_NUM_MLA_LAYERS, 1024u, world, check_rows);
         bounds_fit = ram_plan_ok && bytes <= ram_plan_ceiling - ram_plan_total;
         if (bounds_fit) {
             ram_plan_total += bytes;
@@ -1612,10 +1613,14 @@ struct EngineInit {
                                                         reserve_batch_draft()))) ? 1u : 0u;
 #if defined(KIMI_HAS_PREFILL_V7) && KIMI_DSA_PERSIST_BOUNDS
         if (ready && bounds_fit && reserve_arena) {
+            const uint32_t check_rows = KIMI_DSA_ADAPTIVE_STAGE2 ? eng->pf_v7_chunk_m : 0u;
             const cudaError_t rc = eng->pf_bounds.emplace().reserve(bound_page_capacity(), KIMI_NUM_MLA_LAYERS,
-                                                                   1024u, eng->cfg.world_size, eng->pf_v7_chunk_m);
+                                                                   1024u, eng->cfg.world_size, check_rows);
             if (rc == cudaSuccess) {
-                ready = KIMI_DSA_PERSIST_BOUNDS_CHECK ? 7u : 3u;
+                // Bit 0x10 (distinct from legacy bit 0x02) negotiates paged bounds separately from
+                // opt-in adaptive Stage-2 gather (bit 0x08), so older binaries that tied 0x02 to
+                // adaptive gather cleanly fall back to baseline when mixed with updated ranks.
+                ready = 1u | 0x10u | (KIMI_DSA_PERSIST_BOUNDS_CHECK ? 4u : 0u) | (KIMI_DSA_ADAPTIVE_STAGE2 ? 8u : 0u);
             } else {
                 // Memory for bounds is optional. Preserve the mandatory arena vote on OOM.
                 const cudaError_t pending = cudaGetLastError();
@@ -1630,14 +1635,14 @@ struct EngineInit {
             return KIMI_FAST_ERR_RDMA;
         }
 #if defined(KIMI_HAS_PREFILL_V7) && KIMI_DSA_PERSIST_BOUNDS
-        if (all_ready & 2u) {
-            eng->pf_bounds->selected_gather = true;
+        if (all_ready & 0x10u) {
+            eng->pf_bounds->selected_gather = (all_ready & 8u) != 0u;
             eng->pf_bounds->check_enabled = (all_ready & 4u) != 0u;
         } else {
             eng->pf_bounds.reset();
         }
 #if KIMI_DSA_PERSIST_BOUNDS_CHECK
-        if (!(all_ready & 4u) && eng->use_prefill_v7 && eng->sharded_kv)
+        if ((!(all_ready & 0x10u) || !(all_ready & 4u)) && eng->use_prefill_v7 && eng->sharded_kv)
             std::fprintf(stderr, "[dsa-bounds-check r%u] verification disabled by startup vote\n", cfg->rank);
 #endif
 #endif

@@ -15,8 +15,8 @@ LDFLAGS   := -L$(CUDA_LIB) -lcuda -libverbs -lpthread -lgomp
 # Extra compiler flags for every libkimi_fast object and test binary, e.g. the --turbo weight profile A/B:
 #   make EXTRA_CXXFLAGS=-DKIMI_TURBO_PROFILE=1     (0 = W4, 1 = W6, 2 = HYBRID W4 qkvg + W6 rest; default 2)
 #   make EXTRA_CXXFLAGS=-DKIMI_DSA_PERSIST_BOUNDS=1 (sharded prefill: paged TC scoring and cached 64-key bounds;
-#        default 0. The boot readiness vote enables adaptive selected-key gathers on supporting meshes.
-#        Add -DKIMI_DSA_PERSIST_BOUNDS_CHECK=1 to compare score/position pairs and adaptive MLA output bytes.)
+#        default 0. Adaptive Stage-2 selected-key gather is opt-in via -DKIMI_DSA_ADAPTIVE_STAGE2=1 (default 0).
+#        Add -DKIMI_DSA_PERSIST_BOUNDS_CHECK=1 to compare score/position pairs and optional adaptive MLA bytes.)
 #   make EXTRA_CXXFLAGS=-DKIMI_GRAPH_CACHE_LEGACY=1 (decode graph cache: 1 = old shared 3/4-entry LRU; default 0)
 #   make EXTRA_CXXFLAGS=-DKIMI_UU_OVERLAP_PROBE=1   (measurement: rank-0 "[i1ovl]" union-overlap log; default 0)
 #   make EXTRA_CXXFLAGS=-DKIMI_REMOTE_KV_CACHE=0    (C=1 sharded pass without the remote-KV cache. Default 1: each rank

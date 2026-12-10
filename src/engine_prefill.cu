@@ -225,9 +225,17 @@ bool KimiEngine::report_dsa_bounds(bool release) {
         pairs += counters[r][0];
         mla += counters[r][1];
     }
-    if (cfg.rank == 0u) std::fprintf(stderr,
-        "[dsa-bounds-check] %s steps=%llu ranks=%u pair_mismatches=%llu mla_mismatches=%llu\n",
-        release ? "release" : "periodic", (unsigned long long)pool.steps, cfg.world_size, pairs, mla);
+    if (cfg.rank == 0u) {
+        if (pool.selected_gather) {
+            std::fprintf(stderr,
+                "[dsa-bounds-check] %s steps=%llu ranks=%u pair_mismatches=%llu mla_mismatches=%llu\n",
+                release ? "release" : "periodic", (unsigned long long)pool.steps, cfg.world_size, pairs, mla);
+        } else {
+            std::fprintf(stderr,
+                "[dsa-bounds-check] %s steps=%llu ranks=%u pair_mismatches=%llu mla_check=disabled\n",
+                release ? "release" : "periodic", (unsigned long long)pool.steps, cfg.world_size, pairs);
+        }
+    }
     return true;
 }
 #endif

@@ -23,6 +23,13 @@
 #ifndef KIMI_DSA_PERSIST_BOUNDS_CHECK
 #define KIMI_DSA_PERSIST_BOUNDS_CHECK 0
 #endif
+// Opt-in adaptive Stage-2 selected-key gather (default 0: whole-tile union + sync
+// regressed absorbed Stage-2 MLA latency on single-GPU SimMesh).
+#ifndef KIMI_DSA_ADAPTIVE_STAGE2
+#define KIMI_DSA_ADAPTIVE_STAGE2 0
+#endif
+static_assert(!KIMI_DSA_ADAPTIVE_STAGE2 || KIMI_DSA_PERSIST_BOUNDS,
+              "KIMI_DSA_ADAPTIVE_STAGE2 requires KIMI_DSA_PERSIST_BOUNDS");
 
 namespace kimi_v7 {
 

@@ -62,10 +62,12 @@ build/ref_v5_kda_mla.o: ../kernels_v5/kda_mla_v5.cu ../kernels_v5/kda_mla_v5.cuh
 build/ref_loader.o: ../src/kimi_loader.cpp $(REF_HDRS) | build
 	$(CXX) $(CXXFLAGS) -ffunction-sections -fdata-sections -c $< -o $@
 
-DSA_FLAGS := $(filter -DKIMI_DSA_PERSIST_BOUNDS%,$(EXTRA_CXXFLAGS))
+DSA_FLAGS := $(filter -DKIMI_DSA_PERSIST_BOUNDS% -DKIMI_DSA_ADAPTIVE_STAGE2%,$(EXTRA_CXXFLAGS))
 ifneq ($(filter -DKIMI_DSA_PERSIST_BOUNDS=1 -DKIMI_DSA_PERSIST_BOUNDS,$(DSA_FLAGS)),)
 MODEL_DIR ?= $(HOME)/models/Kimi-K3.1-Pro-exlr8-k1p5
 TEST_ARGS := "$(MODEL_DIR)"
+endif
+ifneq ($(filter -DKIMI_DSA_ADAPTIVE_STAGE2=1 -DKIMI_DSA_ADAPTIVE_STAGE2,$(DSA_FLAGS)),)
 MESH_OBJ := build/stage2_bridge.o
 MESH_LIB := ../comm_v5/build/libkimi_comm_v5.a
 MESH_LDLIBS := -libverbs
