@@ -12,6 +12,13 @@
 #include <cstring>
 #include <type_traits>
 
+// Exchange TP query heads and merge owner-local FP32 MLA partials in narrow C=1 sharded decode.
+#ifndef KIMI_MLA_RANK_PARTIAL_LSE
+#define KIMI_MLA_RANK_PARTIAL_LSE 0
+#endif
+static_assert(KIMI_MLA_RANK_PARTIAL_LSE == 0 || KIMI_MLA_RANK_PARTIAL_LSE == 1,
+              "KIMI_MLA_RANK_PARTIAL_LSE must be 0 or 1");
+
 namespace kimi {
 
 constexpr uint32_t kStartupDigestLayerWords = 3u;  // per-layer bitmaps, 96 bits >= KIMI_NUM_LAYERS (93)
@@ -51,7 +58,7 @@ struct StartupDigest {
     int32_t  decode_split_shared;
     uint32_t batch_digest_interval;
     uint32_t batch_spec_cfg;
-    // ---- Fields below are compared at startup but never enter the NVMe fingerprint. ----
+    // ---- Startup extension. Arithmetic-changing config bits are projected into the canonical prefix. ----
     // C=1 verify-horizon cost model (spec_horizon.hpp), exact IEEE-754 bit patterns.
     uint32_t horizon_step_ms_bits;
     uint32_t horizon_row_ms_bits;
@@ -104,6 +111,26 @@ constexpr uint32_t kStartupConfigMlaMirrorCheck = 1u << 8;
 // input all-gather change the wire sequence only, so the NVMe fingerprint does not see them.
 constexpr uint32_t kStartupConfigDecodePipeline      = 1u << 9;
 constexpr uint32_t kStartupConfigDecodePipelineCheck = 1u << 10;
+// KIMI_MLA_RANK_PARTIAL_LSE: C=1 sharded MLA layers merge per-rank partial attention by log-sum-exp. Other arithmetic,
+// so it also enters the NVMe fingerprint (as sharded_kv bit kStartupFingerprintMlaRankPartialLseBit of the copy).
+constexpr uint32_t kStartupConfigMlaRankPartialLse = 1u << 11;
+constexpr uint32_t kStartupFingerprintMlaRankPartialLseBit = 1u;
+// Every build switch above has its own bit, below the redo period field.
+constexpr uint32_t kStartupConfigSwitchBits[] = {
+    kStartupConfigEnableDspark, kStartupConfigRemoteKvCache, kStartupConfigRemoteKvCacheCheck,
+    kStartupConfigRemoteKvCacheCorrupt, kStartupConfigOnePassForceRedo, kStartupConfigShortUnfusedCheck,
+    kStartupConfigMlaMirror, kStartupConfigMoeDownQ1417, kStartupConfigMlaMirrorCheck, kStartupConfigDecodePipeline,
+    kStartupConfigDecodePipelineCheck, kStartupConfigMlaRankPartialLse};
+constexpr bool startup_config_bits_distinct() {
+    uint32_t seen = 0u;
+    for (uint32_t b : kStartupConfigSwitchBits) {
+        if (b == 0u || (b & (b - 1u)) != 0u || (seen & b) != 0u || b >= (1u << kStartupConfigOnePassForceRedoShift))
+            return false;
+        seen |= b;
+    }
+    return true;
+}
+static_assert(startup_config_bits_distinct(), "every config_flags switch needs its own bit below the redo period");
 
 constexpr size_t kStartupDigestFingerprintBytes = offsetof(StartupDigest, horizon_step_ms_bits);
 static_assert(kStartupDigestFingerprintBytes == 136u, "the NVMe fingerprint covers exactly the KIMIV807 layout");
@@ -176,6 +203,9 @@ inline StartupDigest startup_digest_fingerprint_input(const StartupDigest& d, co
     fp.sched_ready    &= (1u | (0xFFu << 3u) | (1u << 12u) | (1u << 13u) | (1u << 14u) | (1u << 15u) |
                           (3u << 22u) | (1u << 25u) | (1u << 27u));
     if ((d.config_flags & kStartupConfigMoeDownQ1417) != 0u) fp.sched_ready |= 1u << kStartupFingerprintMoeDownQ1417Bit;
+    // KIMI_MLA_RANK_PARTIAL_LSE: other softmax reduction order in the C=1 sharded MLA layers. Bit 1 of sharded_kv is free
+    // after its canonicalisation above.
+    if ((d.config_flags & kStartupConfigMlaRankPartialLse) != 0u) fp.sharded_kv |= 1u << kStartupFingerprintMlaRankPartialLseBit;
     if (k.kda_slab_slots != 0u) fp.kda_slab_slots = k.kda_slab_slots;
     std::memset(reinterpret_cast<unsigned char*>(&fp) + kStartupDigestFingerprintBytes, 0,
                 sizeof(fp) - kStartupDigestFingerprintBytes);

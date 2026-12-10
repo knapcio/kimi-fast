@@ -1096,6 +1096,9 @@ static int test_wide_verify() {
 #if KIMI_MLA_LOCAL_MIRROR
 #include "test_mla_local_mirror.cuh"
 #endif
+#if KIMI_MLA_RANK_PARTIAL_LSE
+#include "test_rank_partial_lse.cuh"
+#endif
 
 int main(int argc, char** argv) {
     if (argc == 2 && std::strcmp(argv[1], "--longctx-ctrl") == 0) {
@@ -1107,11 +1110,23 @@ int main(int argc, char** argv) {
 #endif
     }
     if (argc == 2 && std::strcmp(argv[1], "--mla-mirror") == 0) {
-#if KIMI_MLA_LOCAL_MIRROR
+#if KIMI_MLA_LOCAL_MIRROR && KIMI_MLA_RANK_PARTIAL_LSE
+        // KIMI_MLA_RANK_PARTIAL_LSE takes precedence on the six-rank mesh: the mirror is not reserved there.
+        std::fprintf(stderr, "--mla-mirror requires a build without -DKIMI_MLA_RANK_PARTIAL_LSE=1\n");
+        return 2;
+#elif KIMI_MLA_LOCAL_MIRROR
         return mirror_test::test();
 #else
         std::fprintf(stderr, "--mla-mirror requires -DKIMI_MLA_LOCAL_MIRROR=1\n");
         return 1;
+#endif
+    }
+    if (argc == 2 && std::strcmp(argv[1], "--rank-partial-lse") == 0) {
+#if KIMI_MLA_RANK_PARTIAL_LSE
+        return lse_test::run();
+#else
+        std::fputs("--rank-partial-lse requires -DKIMI_MLA_RANK_PARTIAL_LSE=1\n", stderr);
+        return 2;
 #endif
     }
     if (argc == 2 && std::strcmp(argv[1], "--wide") == 0) return test_wide_verify();

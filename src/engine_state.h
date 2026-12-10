@@ -378,6 +378,13 @@ static inline uint32_t dsa_blks_bucket(uint32_t blks) {
     return (blks + 31u) & ~31u;
 }
 
+struct C1OwnerCounts {
+    uint32_t pages[8]{}, lengths[8]{};
+    uint32_t peak_pages{}, peak_tokens{};
+    uint32_t graph_bound(uint32_t rows) const;
+    void add(uint32_t gp, uint32_t lp, uint32_t tokens, uint32_t world);
+};
+
 // Lazily allocated continuous-batching GPU scratch (B <= 64 rows, lazy moe_sc saves 124.8 MiB!)
 struct BatchExecArena {
     static constexpr uint32_t MAX_B = SCHED_MAX_BATCH_ROWS;  // 64
@@ -805,10 +812,11 @@ struct KimiEngine {
     // C=1 decode, wide and isolated copies, the concurrent prefill slice, decode bursts and batched steps. These run
     // in lockstep, so whether the stamp moved since a run paused is the same on every rank.
     uint64_t c1_work_gen = 0u;
-#if KIMI_REMOTE_KV_CACHE || KIMI_MLA_LOCAL_MIRROR
-    // C=1 sharded pass KV cache: continues only across consecutive C=1 decode steps of one sequence with no other
-    // writer of the working state in between (remote_kv_cache.h).
-    rkv::Ticket rkv_ticket;
+#if KIMI_REMOTE_KV_CACHE || KIMI_MLA_LOCAL_MIRROR || KIMI_MLA_RANK_PARTIAL_LSE
+    // C=1 sharded pass state across consecutive C=1 decode steps of one sequence with no other writer of the working
+    // state in between (remote_kv_cache.h): the KV cache ticket (which also keys the KIMI_MLA_LOCAL_MIRROR contents),
+    // or only the post-launch failure fence of a KIMI_MLA_RANK_PARTIAL_LSE build without either.
+    rkv::C1PassState c1_pass_state;
 #endif
     void touch_c1_work() {
         ++c1_work_gen;
@@ -1538,12 +1546,14 @@ struct KimiEngine {
         return std::min<uint32_t>(SCHED_MAX_SEQS, std::max<uint32_t>(max_concurrency * 2u, 16u));
     }
 #if KIMI_MLA_LOCAL_MIRROR
-    rkv::TicketStep begin_mirror_step(uint32_t sid, rkv::TicketStep::StopFn stop) {
-        if (!rkv_ticket.continues(sid, c1_work_gen)) batch_arena.mirror_len = 0;
-        return rkv::TicketStep(rkv_ticket, sid, &c1_work_gen, stop, this);
+    rkv::TicketStep<rkv::C1PassState> begin_mirror_step(uint32_t sid,
+                                                        rkv::TicketStep<rkv::C1PassState>::StopFn stop) {
+        if (!c1_pass_state.continues(sid, c1_work_gen)) batch_arena.mirror_len = 0;
+        return rkv::TicketStep<rkv::C1PassState>(c1_pass_state, sid, &c1_work_gen, stop, this);
     }
     bool mirror_active(uint32_t sid, uint32_t rows) const {
-        return batch_arena.mirror_wanted && mla_mirror::in_window(rows) && rkv_ticket.open && rkv_ticket.sid == sid;
+        return batch_arena.mirror_wanted && mla_mirror::in_window(rows) && c1_pass_state.open &&
+               c1_pass_state.sid == sid;
     }
     KimiFastStatus prepare_mirror(uint32_t rows);
     cudaError_t append_copy_mirror(uint32_t pos, uint32_t count, uint32_t layers, cudaStream_t st);
@@ -1558,6 +1568,21 @@ struct KimiEngine {
     uint32_t plan_mirror_fill(const uint32_t* pages, uint32_t rows, cudaStream_t st);
     void fill_mirror_layer(const __nv_bfloat16* base, uint64_t stride, uint32_t max_pages,
                            uint32_t layer, uint32_t peak, cudaStream_t st);
+#endif
+    KimiFastStatus attend_wide_gathered_mla(const __nv_bfloat16* pages, uint64_t stride,
+        uint32_t local_pages, CtxV6BatchGatheredSeqDesc* descs, uint32_t seq, uint32_t seqs,
+        uint32_t first_row, uint32_t rows, uint32_t committed, uint32_t peak_tokens, bool dsa, cudaStream_t st);
+    KimiFastStatus attend_c1_selected_mla(const __nv_bfloat16* pages, uint64_t stride, uint32_t layer,
+                                         uint32_t rows, cudaStream_t st);
+    void build_c1_sharded_descs(const uint32_t* ancestor_mask, uint32_t layers, cudaStream_t st
+#if KIMI_MLA_LOCAL_MIRROR
+                                , const __nv_bfloat16* mirror = nullptr
+#endif
+                                );
+#if KIMI_MLA_RANK_PARTIAL_LSE
+    bool uses_rank_partial_lse(uint32_t rows) const;
+    KimiFastStatus launch_rank_partial_lse(const __nv_bfloat16* pages, uint64_t page_stride,
+                                          uint32_t mla_idx, uint32_t rows, cudaStream_t st);
 #endif
     void launch_uu_and_compact_kv(
         const __nv_bfloat16* mla_base, uint64_t page_stride, uint32_t max_local_pages,

@@ -11,6 +11,8 @@
 //   4. NVMe fingerprint: the canonical input of a default production build is pinned byte for byte (it equals the
 //      KIMIV807 input of the previous layout), and pass count / band, horizon model and every startup-only field leave
 //      it unchanged; the Q14.17 decode MoE Down build switch (config_flags bit 7) changes it.
+//   4b. config_flags: every build switch has its own bit; the wire-only switches keep the fingerprint, the Q14.17 Down
+//      and the partial-LSE MLA switches (bit 11, sharded_kv bit 1 of the copy) each move it, also together.
 //   5. Mismatch report: names exactly the differing fields.
 //
 // Build: make build/test_startup_digest_host (no CUDA toolkit required).
@@ -383,6 +385,50 @@ void expect_startup_only_diff(const char* what, const StartupDigest& other, cons
           "%s: changes the NVMe fingerprint", what);
 }
 
+// Every build switch has its own config_flags bit (below the redo period field), the all-off build keeps the pinned
+// bytes, the wire-only switches leave the NVMe fingerprint alone and the two arithmetic switches each move it to a
+// value of its own (also together).
+void test_config_switch_bits() {
+    std::printf("[TEST] config_flags: one bit per build switch, all-off bytes pinned, fingerprint per arithmetic\n");
+    uint32_t seen = 0u;
+    for (uint32_t b : kimi::kStartupConfigSwitchBits) {
+        CHECK(b != 0u && (b & (b - 1u)) == 0u, "switch value 0x%08x is not one bit", b);
+        CHECK((seen & b) == 0u, "two switches share config_flags bit 0x%08x", b);
+        CHECK(b < (1u << kimi::kStartupConfigOnePassForceRedoShift), "switch bit 0x%08x overlaps the redo period", b);
+        seen |= b;
+    }
+    const struct { uint32_t bit, index; } assigned[] = {
+        {kimi::kStartupConfigShortUnfusedCheck, 5u}, {kimi::kStartupConfigMlaMirror, 6u},
+        {kimi::kStartupConfigMoeDownQ1417, 7u},       {kimi::kStartupConfigMlaMirrorCheck, 8u},
+        {kimi::kStartupConfigDecodePipeline, 9u},     {kimi::kStartupConfigDecodePipelineCheck, 10u},
+        {kimi::kStartupConfigMlaRankPartialLse, 11u},
+    };
+    for (const auto& a : assigned) CHECK(a.bit == (1u << a.index), "switch bit 0x%08x, assigned %u", a.bit, a.index);
+    const StartupDigest def = default_build_digest();
+    CHECK(def.config_flags == (kimi::kStartupConfigEnableDspark | kimi::kStartupConfigRemoteKvCache),
+          "all-off config_flags 0x%08x", def.config_flags);
+    CHECK(fingerprint_crc(def) == kDefaultFingerprintCrc, "all-off fingerprint moved");
+    StartupDigest lse = def, q1417 = def, both = def;
+    lse.config_flags |= kimi::kStartupConfigMlaRankPartialLse;
+    q1417.config_flags |= kimi::kStartupConfigMoeDownQ1417;
+    both.config_flags |= kimi::kStartupConfigMlaRankPartialLse | kimi::kStartupConfigMoeDownQ1417;
+    const char* flag_field[] = {"config_flags"};
+    uint32_t n = 0u;
+    const std::string out = capture_diff(lse, def, n);
+    CHECK(n == 1u && out.find(std::string("[t]  ") + flag_field[0] + ":") != std::string::npos,
+          "KIMI_MLA_RANK_PARTIAL_LSE differs in other fields:\n%s", out.c_str());
+    const StartupDigest fl = kimi::startup_digest_fingerprint_input(lse, default_cache_key());
+    StartupDigest want = kimi::startup_digest_fingerprint_input(def, default_cache_key());
+    CHECK((want.sharded_kv & (1u << kimi::kStartupFingerprintMlaRankPartialLseBit)) == 0u,
+          "the partial-LSE fingerprint bit is set in the default fingerprint copy");
+    want.sharded_kv |= 1u << kimi::kStartupFingerprintMlaRankPartialLseBit;
+    CHECK(std::memcmp(&fl, &want, sizeof(fl)) == 0, "KIMI_MLA_RANK_PARTIAL_LSE fingerprint encoding");
+    const uint32_t crcs[4] = {fingerprint_crc(def), fingerprint_crc(lse), fingerprint_crc(q1417), fingerprint_crc(both)};
+    for (uint32_t i = 0u; i < 4u; i++) {
+        for (uint32_t j = 0u; j < i; j++) CHECK(crcs[i] != crcs[j], "arithmetic variants %u and %u share a fingerprint", i, j);
+    }
+}
+
 void test_default_vs_variant_builds() {
     std::printf("[TEST] Horizon 84.6 / 5.39 and remote-KV-cache-off builds against the default build\n");
     const StartupDigest def = default_build_digest();
@@ -503,6 +549,7 @@ int main() {
     test_fingerprint_invariance();
     test_cache_pool_tokens_transport_only();
     test_default_vs_variant_builds();
+    test_config_switch_bits();
     test_mismatch_report();
     if (g_fail) {
         std::printf("test_startup_digest_host: %d check(s) FAILED\n", g_fail);

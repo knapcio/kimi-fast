@@ -604,6 +604,20 @@ void test_check_model() {
 }
 
 // ---- Ticket rules alone. ----
+void test_partial_pass_failure() {
+    C1PassState state;
+    uint64_t gen = 0;
+    uint32_t stops = 0;
+    { TicketStep step(state, 1u, &gen, count_stop, &stops); step.finish(false); }
+    CHECK(stops == 0u, "failure before launch");
+    { TicketStep step(state, 1u, &gen, count_stop, &stops); state.launched = true; step.finish(true); }
+    CHECK(stops == 0u, "successful partial step");
+    { TicketStep step(state, 1u, &gen, count_stop, &stops); state.launched = true; step.finish(false); }
+    CHECK(stops == 1u, "readback failure after partial launch must stop the mesh");
+    { TicketStep step(state, 1u, &gen, count_stop, &stops); state.launched = true; }
+    CHECK(stops == 2u, "unwinding after partial launch must stop the mesh");
+}
+
 void test_ticket() {
     Ticket t;
     uint32_t stops = 0u;
@@ -771,6 +785,7 @@ int main() {
     test_mirror_plan();
     std::printf("[TEST] ticket rules\n");
     test_ticket();
+    test_partial_pass_failure();
     std::printf("[TEST] plan versus the sequential policy reference\n");
     test_reference<1u, 1024u>(11u);
     test_reference<2u, 1024u>(12u);

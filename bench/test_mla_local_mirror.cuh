@@ -219,7 +219,7 @@ struct Rank {
         require(sched_v7_c1_finalize_step(engine.sched, sid, tokens, count, 0, 0, SCHED_INVALID_SLOT, st) == SCHED_OK, "commit");
         checked(cudaStreamSynchronize(st));
         ticket.finish(true);
-        require(engine.rkv_ticket.continues(sid, engine.c1_work_gen) && ba.mirror_len == start + count,
+        require(engine.c1_pass_state.continues(sid, engine.c1_work_gen) && ba.mirror_len == start + count,
                 "next C1 step lost the accepted prefix");
     }
 
