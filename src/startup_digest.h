@@ -1,4 +1,6 @@
 #pragma once
+
+#include "../prefill_v7/moe_down_plan.h"
 // startup_digest.h — Cross-rank startup agreement record and its NVMe prefix-cache fingerprint (host-only, no CUDA).
 //
 // Every follower receives rank 0's StartupDigest at boot and refuses to serve unless all bytes are equal (memcmp).
@@ -85,6 +87,16 @@ constexpr uint32_t kStartupConfigRemoteKvCacheCorrupt = 1u << 3;  // KIMI_REMOTE
 // other passes and collectives, but publishes the chunk plan's states, so it stays out of the NVMe fingerprint.
 constexpr uint32_t kStartupConfigOnePassForceRedo = 1u << 4;
 constexpr uint32_t kStartupConfigOnePassForceRedoShift = 16u;  // bits 16..31: its period N (1..65535)
+
+// Mid-size Down uses two column-sliced RS messages in place of one full-width scatter.
+constexpr uint32_t kStartupConfigDownTwoPass = 1u << 5;
+constexpr uint32_t kStartupConfigDownCheck = 1u << 6;
+
+constexpr uint32_t startup_dspark_down_flags(bool dspark, kimi_v7::DownBuild mode) {
+    return (dspark ? kStartupConfigEnableDspark : 0u) |
+           (mode != kimi_v7::DownBuild::Single ? kStartupConfigDownTwoPass : 0u) |
+           (mode == kimi_v7::DownBuild::Checked ? kStartupConfigDownCheck : 0u);
+}
 
 constexpr size_t kStartupDigestFingerprintBytes = offsetof(StartupDigest, horizon_step_ms_bits);
 static_assert(kStartupDigestFingerprintBytes == 136u, "the NVMe fingerprint covers exactly the KIMIV807 layout");
