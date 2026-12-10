@@ -100,6 +100,10 @@ constexpr uint32_t kStartupConfigShortUnfusedCheck = 1u << 5;
 // are byte-identical, so the NVMe fingerprint does not see them.
 constexpr uint32_t kStartupConfigMlaMirror = 1u << 6;
 constexpr uint32_t kStartupConfigMlaMirrorCheck = 1u << 8;
+// KIMI_MOE_DOWN_PIPELINED (+ _CHECK, which also runs the reference c_ms): the two-piece routed collective and the MLA
+// input all-gather change the wire sequence only, so the NVMe fingerprint does not see them.
+constexpr uint32_t kStartupConfigDecodePipeline      = 1u << 9;
+constexpr uint32_t kStartupConfigDecodePipelineCheck = 1u << 10;
 
 constexpr size_t kStartupDigestFingerprintBytes = offsetof(StartupDigest, horizon_step_ms_bits);
 static_assert(kStartupDigestFingerprintBytes == 136u, "the NVMe fingerprint covers exactly the KIMIV807 layout");

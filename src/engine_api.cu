@@ -80,6 +80,9 @@ KimiEngine::~KimiEngine() {
         cudaFree(d_shortlist_check);
     }
 #endif
+#if KIMI_MOE_DOWN_PIPELINED
+    pipeline.free();
+#endif
     if (sam_ctx) { sam_grace_free(sam_ctx); sam_ctx = nullptr; }
     if (c1_graph_stats.captures + c1_graph_stats.replays + batch_graph_stats.captures + batch_graph_stats.replays > 0u) {
         std::fprintf(stderr,
@@ -520,6 +523,9 @@ struct EngineInit {
             cudaEventCreateWithFlags(&eng->ev_commit_done, cudaEventDisableTiming) != cudaSuccess ||
             cudaEventCreateWithFlags(&eng->ev_tap_split, cudaEventDisableTiming) != cudaSuccess ||
             cudaEventCreateWithFlags(&eng->ev_tap_join, cudaEventDisableTiming) != cudaSuccess ||
+#if KIMI_MOE_DOWN_PIPELINED
+            !eng->pipeline.init() ||
+#endif
             cudaEventCreate(&eng->ev_t0) != cudaSuccess ||
             cudaEventCreate(&eng->ev_t1) != cudaSuccess) {
             delete eng;
@@ -1069,11 +1075,18 @@ struct EngineInit {
                                                                        CTX_V6_MAX_TREE_M * KIMI_IDX_KEEP)
 #endif
                                              ;
+#if KIMI_MOE_DOWN_PIPELINED
+                // KIMI_MOE_DOWN_PIPELINED: the decode pipeline's resident scratch, transport only like the KV cache.
+                const uint64_t est_pipe = kimi::DecodePipeline::resident_bytes;
+#else
+                constexpr uint64_t est_pipe = 0ull;
+#endif
+                const uint64_t transport_bytes = est_rkv + est_pipe;
                 const uint64_t est_sched   = plan.mla_kv_slab_bytes + plan.dsa_kv_slab_bytes +
                                              plan.kda_slab_bytes + plan.arena_and_tables_bytes +
                                              uint64_t(plan.gpu_kv_pages_allocated) * plan.local_bounds_page_bytes;
                 const uint64_t est_total   = est_weights + draft_growth + est_graphs + est_pf_v7 + est_pf_ws +
-                                             est_legacy + est_batch + est_sched;
+                                             est_legacy + est_batch + est_pipe + est_sched;
                 const uint64_t ceiling_gib = std::max<uint32_t>(kimi::engine_env_u32("KIMI_FAST_NODE_RAM_CEILING_GIB", 116u), 16u);
                 const uint64_t NODE_RAM_CEILING = ceiling_gib << 30;
                 ram_plan_ok      = true;
@@ -1082,7 +1095,7 @@ struct EngineInit {
                 ram_plan_ceiling = NODE_RAM_CEILING;
                 if (est_total > NODE_RAM_CEILING) {
                     const uint64_t base_fixed = est_weights + draft_growth + est_graphs + est_pf_v7 + est_pf_ws +
-                                                est_legacy + est_batch +
+                                                est_legacy + est_batch + est_pipe +
                                                 plan.kda_slab_bytes + plan.arena_and_tables_bytes +
                                                 sc.repl_kv_pages * plan.local_total_page_bytes;
                     const uint64_t per_local_page = plan.local_total_page_bytes;
@@ -1104,7 +1117,7 @@ struct EngineInit {
                     // Reproduce H-2 admission for the disk key, including TP page rounding.
                     // The live pool and startup agreement still use the full draft (and KV cache) reservation.
                     cache_pool_tokens = kimi::startup_digest_cache_pool_tokens(
-                        cache_pool_tokens, NODE_RAM_CEILING, est_total, base_fixed, draft_growth, est_rkv,
+                        cache_pool_tokens, NODE_RAM_CEILING, est_total, base_fixed, draft_growth, transport_bytes,
                         per_local_page, sc.world_size, SCHED_PAGE_TOKENS);
                     sc.kv_phys_pages    = max_fit_pages;
                     eng->kv_pool_tokens = max_fit_pages * SCHED_PAGE_TOKENS;
@@ -1286,6 +1299,10 @@ struct EngineInit {
         // Configured switches whose effective state is compared elsewhere: enable_dspark gates C=1 drafting and the
         // wide-copy dispatch (copy_rows) even on ranks without a loaded drafter.
         local_d.config_flags = (cfg->enable_dspark != 0u) ? kimi::kStartupConfigEnableDspark : 0u;
+#if KIMI_MOE_DOWN_PIPELINED
+        local_d.config_flags |= kimi::kStartupConfigDecodePipeline;
+        if (KIMI_MOE_DOWN_PIPELINED_CHECK) local_d.config_flags |= kimi::kStartupConfigDecodePipelineCheck;
+#endif
         // Build switches that change the C=1 sharded pass's KV gather payloads (remote_kv_cache.h).
 #if KIMI_MLA_LOCAL_MIRROR
         local_d.config_flags |= kimi::kStartupConfigMlaMirror;
@@ -2528,12 +2545,22 @@ static KimiFastStatus run_ares_checked(Pass&& pass) {
 // A failed verify (including a latched AttnRes launch error) must not leave a commit pending:
 // drop the pending tree commit, staged rows and in-place marker so a later commit fails closed.
 template <bool SingleStep = false, class Pass>
-static KimiFastStatus run_verify_ares_checked(kimi::KimiEngine* eng, Pass&& pass) {
+static KimiFastStatus run_verify_ares_checked(kimi::KimiEngine* eng, Pass&& pass, bool verify_command = false) {
     KimiFastStatus rc = run_ares_checked(pass);
+#if !KIMI_MOE_DOWN_PIPELINED_CHECK
+    (void)verify_command;
+#endif
 #if KIMI_DSPARK_SHORTLIST_MERGE_CHECK
     // Batch verifies report once at the outer step boundary.
     if constexpr (SingleStep) {
         if (rc == KIMI_FAST_OK && eng->graphs_captured) rc = eng->shortlist_check_report(false);
+    }
+#endif
+#if KIMI_MOE_DOWN_PIPELINED_CHECK
+    if (verify_command) {
+        // report synchronizes the follower stream and votes once for every CTRL_VERIFY.
+        if (!eng->report_pipeline(false, rc == KIMI_FAST_OK) && rc == KIMI_FAST_OK)
+            rc = KIMI_FAST_ERR_CUDA;
     }
 #endif
     if (rc != KIMI_FAST_OK) {
@@ -5324,6 +5351,10 @@ int32_t exec_batch_step_local(
 // ownership state the others do not share.
 int32_t exec_batch_release_local(kimi::KimiEngine* eng, uint32_t seq_id) {
     if (!eng || !eng->sched) return KIMI_BATCH_ERR_STATE;
+#if KIMI_MOE_DOWN_PIPELINED_CHECK
+    if (!eng->report_pipeline(true))
+        return KIMI_BATCH_ERR_CUDA;
+#endif
 #if KIMI_DSPARK_SHORTLIST_MERGE_CHECK
     const auto check_rc = eng->shortlist_check_report(true);
     if (check_rc != KIMI_FAST_OK) return check_rc;
@@ -5456,7 +5487,7 @@ KimiFastStatus kimi_fast_step_verify(KimiFastHandle* h, const KimiStepState* hos
     double draft_ms = 0.0;
     KimiFastStatus rc = run_verify_ares_checked<true>(eng, [&] { return exec_verify_local(
         eng, host_state, out_accepted_tokens, out_num_accepted, &draft_ms,
-        nullptr, nullptr, true, false, nullptr, 0u, nullptr, eng->single_top_logprobs); });
+        nullptr, nullptr, true, false, nullptr, 0u, nullptr, eng->single_top_logprobs); }, true);
     if (eng->timing_on && eng->cfg.rank == 0 && rc == KIMI_FAST_OK) {
         auto t2 = std::chrono::steady_clock::now();
         float gpu_ms = 0.0f;
@@ -5567,6 +5598,11 @@ KimiFastStatus kimi_fast_commit(KimiFastHandle* h, uint32_t seq_id,
 // (all ranks agreed on it), so callers may retry it. An admission failure after the forward has stopped the
 // communicator instead; that step must not look retryable on any rank.
 static int32_t step_status_after_fault(kimi::KimiEngine* eng, int32_t rc) {
+#if KIMI_MOE_DOWN_PIPELINED_CHECK
+    if (!eng->report_pipeline(false, rc == KIMI_BATCH_OK || rc == KIMI_BATCH_ERR_ADMISSION)) {
+        return KIMI_BATCH_ERR_CUDA;
+    }
+#endif
 #if KIMI_DSPARK_SHORTLIST_MERGE_CHECK
     if (rc == KIMI_BATCH_OK) return eng->shortlist_check_report(false);
 #endif
@@ -5591,7 +5627,12 @@ KimiFastStatus kimi_fast_run_follower(KimiFastHandle* h) {
         // Only the top-level command header waits indefinitely while the cluster is idle;
         // all subsequent payload reads use bounded kimi_comm_v5_recv_ctrl() (30s deadline).
         if (kimi_comm_v5_recv_ctrl_idle(eng->comm, &cmd, sizeof(cmd)) == 0) return KIMI_FAST_ERR_RDMA;
-        if (cmd.op == CTRL_SHUTDOWN) break;
+        if (cmd.op == CTRL_SHUTDOWN) {
+#if KIMI_MOE_DOWN_PIPELINED_CHECK
+            if (!eng->report_pipeline(true)) return KIMI_FAST_ERR_CUDA;
+#endif
+            break;
+        }
         if (cmd.op == CTRL_PREFILL) {
             if (cmd.count == 0 || cmd.count > kFollowerPrefillMaxTokens) return KIMI_FAST_ERR_INVALID_ARG;
             tok_buf.resize(cmd.count);
@@ -5613,12 +5654,13 @@ KimiFastStatus kimi_fast_run_follower(KimiFastHandle* h) {
             KimiFastStatus vrc = run_verify_ares_checked<true>(eng, [&] {
                 return exec_verify_local(eng, &s, nullptr, nullptr, nullptr, nullptr, nullptr,
                                          true, false, nullptr, 0u, nullptr, eng->single_top_logprobs);
-            });
+            }, true);
             if (vrc != KIMI_FAST_OK) {
                 std::fprintf(stderr, "[kimi_fast r%u] follower CTRL_VERIFY failed: vrc=%d (rows=%u kv_len=%u)\n",
                              eng->cfg.rank, int(vrc), s.active_rows, s.kv_len);
                 return KIMI_FAST_ERR_CUDA;
             }
+#if !KIMI_MOE_DOWN_PIPELINED_CHECK
             cudaError_t se = cudaStreamSynchronize(eng->stream_main);
             if (se != cudaSuccess) {
                 std::fprintf(stderr, "[kimi_fast r%u] follower CTRL_VERIFY sync failed: %s (rows=%u kv_len=%u)\n",
@@ -5631,6 +5673,7 @@ KimiFastStatus kimi_fast_run_follower(KimiFastHandle* h) {
                              eng->cfg.rank, s.active_rows, s.kv_len);
                 return KIMI_FAST_ERR_RDMA;
             }
+#endif
         } else if (cmd.op == CTRL_COMMIT) {
             if (cmd.count == 0 || cmd.count > KIMI_MAX_DECODE_M) return KIMI_FAST_ERR_INVALID_ARG;
             uint32_t path[KIMI_MAX_DECODE_M] = {};
@@ -6088,7 +6131,11 @@ void kimi_fast_free(KimiFastHandle* h) {
 #endif
             if (eng->cfg.rank == 0 && eng->has_ctrl) {
                 CtrlCmd bye{CTRL_SHUTDOWN, 0u, 0u, 0u};
+#if KIMI_MOE_DOWN_PIPELINED_CHECK
+                if (kimi_comm_v5_bcast_ctrl(eng->comm, &bye, sizeof(bye))) (void)eng->report_pipeline(true);
+#else
                 kimi_comm_v5_bcast_ctrl(eng->comm, &bye, sizeof(bye));
+#endif
             }
             delete eng;
             h->eng = nullptr;

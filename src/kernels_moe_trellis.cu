@@ -1146,8 +1146,14 @@ void launch_moe_tp6_k1p5_fc1_fused(
 // the k-sum consumer applies signs.out * WHT128 once per row and 128-column block.
 // Q14 (KIMI_MOE_DOWN_Q1417 builds): out_buf is the same partials slab, but each pick's values are added into its
 // row's integer accumulators (moe_dec_q1417_add) instead of being stored in the pick's top-k slot.
-#if KIMI_MOE_DOWN_Q1417
+// INDEXED / HALF (KIMI_MOE_DOWN_PIPELINED builds): the group list is d_num_groups[1..] (count in d_num_groups[0]) /
+// only the 7 chunks of column half HALF run.
+#if KIMI_MOE_DOWN_Q1417 && KIMI_MOE_DOWN_PIPELINED
+template <bool NONDET, bool POSTWHT, bool COMPACT, bool USE_PDL, bool Q14, bool INDEXED = false, int HALF = -1>
+#elif KIMI_MOE_DOWN_Q1417
 template <bool NONDET, bool POSTWHT, bool COMPACT, bool USE_PDL, bool Q14>
+#elif KIMI_MOE_DOWN_PIPELINED
+template <bool NONDET, bool POSTWHT, bool COMPACT, bool USE_PDL, bool INDEXED = false, int HALF = -1>
 #else
 template <bool NONDET, bool POSTWHT, bool COMPACT, bool USE_PDL>
 #endif
@@ -1169,7 +1175,11 @@ void kimi_moe_tp6_k1p5_down_opt_kernel(
     // Down scatter's addend; every other form stages acc * MUL1_SCALE.
     constexpr float kOutScale = (Q14 && POSTWHT) ? 1.0f : MUL1_SCALE;
     constexpr uint32_t OB_PER_CTA = 2u;
+#if KIMI_MOE_DOWN_PIPELINED
+    constexpr uint32_t CHUNKS = HALF < 0 ? 14u : 7u;
+#else
     constexpr uint32_t CHUNKS     = 14u;  // 28 / 2 = 14 -> 256 cols/chunk * 14 = 3584!
+#endif
     if constexpr (USE_PDL) pdl_wait();
     uint32_t ng = *d_num_groups;
     uint32_t total_tasks = ng * CHUNKS;
@@ -1194,6 +1204,10 @@ void kimi_moe_tp6_k1p5_down_opt_kernel(
     if (blockIdx.x >= total_tasks) return;
     uint32_t slot = blockIdx.x / CHUNKS;
     uint32_t qob  = blockIdx.x - slot * CHUNKS;
+#if KIMI_MOE_DOWN_PIPELINED
+    if constexpr (HALF == 1) qob += CHUNKS;
+    if constexpr (INDEXED) slot = d_num_groups[1u + slot];
+#endif
     const ActiveExpertGroup* grp_cur = &groups[slot];
     const uint8_t* wbase = moe_blobs + uint64_t(grp_cur->expert_id) * MoeBlobLayout<COMPACT>::STRIDE
                          + OFF_DOWN_CODES + uint64_t(qob * OB_PER_CTA) * 4u * 3072u;
@@ -1244,6 +1258,10 @@ void kimi_moe_tp6_k1p5_down_opt_kernel(
         if (has_nxt) {
             nxt_slot = nxt_task / CHUNKS;
             nxt_qob  = nxt_task - nxt_slot * CHUNKS;
+#if KIMI_MOE_DOWN_PIPELINED
+            if constexpr (HALF == 1) nxt_qob += CHUNKS;
+            if constexpr (INDEXED) nxt_slot = d_num_groups[1u + nxt_slot];
+#endif
             grp_nxt  = &groups[nxt_slot];
             nxt_wbase = moe_blobs + uint64_t(grp_nxt->expert_id) * MoeBlobLayout<COMPACT>::STRIDE
                       + OFF_DOWN_CODES + uint64_t(nxt_qob * OB_PER_CTA) * 4u * 3072u;
@@ -1497,6 +1515,143 @@ void kimi_moe_reduce_q1417_padded_kernel(
     pdl_launch_dependents();
     const float4 v = moe_dec_q1417_fold(partials + uint64_t(row) * MOE_DEC_Q_ROW_WORDS, col >> 7u, sign_out_mask);
     *reinterpret_cast<float4*>(out_accum + uint64_t(row) * KIMI_ROUTED_HIDDEN + col) = v;
+}
+#endif
+
+#if KIMI_MOE_DOWN_PIPELINED && KIMI_MOE_DOWN_Q1417
+// One-row pipeline fold (launch_down_half_fold) of Q14.17 builds: the reduce above over the 1792 columns from col0, a
+// multiple of 128, so lane l still owns column 4 * l of its 128-column block as moe_dec_q1417_fold expects.
+__global__ __launch_bounds__(64, 8)
+void kimi_moe_reduce_q1417_cols_kernel(
+    const float* __restrict__ partials,          // [M, 16, 3584] slab holding the Q14.17 row accumulators
+    float* __restrict__ out_accum,               // [M, 3584]
+    const KimiStepState* __restrict__ d_state,
+    uint32_t explicit_m,
+    const uint32_t* __restrict__ sign_out_mask,
+    uint32_t col0)
+{
+    const uint32_t M   = d_state ? d_state->active_rows : explicit_m;
+    const uint32_t row = blockIdx.y;
+    if (row >= M) return;
+    const uint32_t col = col0 + (blockIdx.x * 64u + threadIdx.x) * 4u;
+    pdl_wait();
+    pdl_launch_dependents();
+    const float4 v = moe_dec_q1417_fold(partials + uint64_t(row) * MOE_DEC_Q_ROW_WORDS, col >> 7u, sign_out_mask);
+    *reinterpret_cast<float4*>(out_accum + uint64_t(row) * KIMI_ROUTED_HIDDEN + col) = v;
+}
+#endif
+
+#if KIMI_MOE_DOWN_PIPELINED
+// Template arguments of the pipeline's Down and fold launches: the Q14 flag of KIMI_MOE_DOWN_Q1417 builds (the slab
+// always holds the Q14.17 accumulators there) and the non-padded reduce of KIMI_C1_SHORT_UNFUSED builds.
+#if KIMI_MOE_DOWN_Q1417
+#define KIMI_PIPE_Q14 true,
+#else
+#define KIMI_PIPE_Q14
+#endif
+#if KIMI_C1_SHORT_UNFUSED
+#define KIMI_PIPE_REDUCE kimi_moe_reduce_topk16_f32_kernel<false>
+#else
+#define KIMI_PIPE_REDUCE kimi_moe_reduce_topk16_f32_kernel
+#endif
+#endif
+
+#if KIMI_MOE_DOWN_PIPELINED
+// One warp classifies 32 groups. A group that straddles the boundary writes both
+// halves in the first launch, so every group still streams its weights exactly once.
+__global__ void partition_down_groups(const ActiveExpertGroup* groups, const uint32_t* ng,
+                                      DownPiece* pieces, const KimiStepState* state, uint32_t rows) {
+    const uint32_t cut = (rows + 1u) / 2u;
+    const uint32_t active = state ? state->active_rows : rows;
+    const uint32_t lane = threadIdx.x & 31u;
+    uint32_t counts[2] = {};
+    for (uint32_t base = 0; base < *ng; base += blockDim.x) {
+        const uint32_t g = base + threadIdx.x;
+        bool first = false;
+        if (g < *ng) {
+            for (uint32_t j = 0; j < groups[g].nr; ++j) first |= groups[g].row_ids[j] < cut;
+        }
+        for (uint32_t p = 0; p < 2; ++p) {
+            const bool take = g < *ng && (first == (p == 0));
+            const uint32_t mask = __ballot_sync(0xffffffffu, take);
+            const uint32_t start = counts[p];
+            counts[p] += __popc(mask);
+            if (take) pieces[p].slots[1u + start + __popc(mask & ((1u << lane) - 1u))] = g;
+        }
+    }
+    __syncthreads();
+    if (threadIdx.x < 2) {
+        pieces[threadIdx.x].slots[0] = counts[threadIdx.x];
+        pieces[threadIdx.x].state.active_rows = threadIdx.x ? active - min(active, cut) : min(active, cut);
+    }
+}
+
+void launch_down_partition(const DownInputs& d, DownPiece* pieces, const KimiStepState* state,
+                           uint32_t rows, cudaStream_t st) {
+    partition_down_groups<<<1, 32, 0, st>>>(d.groups, d.ng, pieces, state, rows);
+}
+
+template<bool COMPACT, bool POST>
+static void indexed_down(const DownInputs& d, const DownPiece* piece, cudaStream_t st) {
+    kimi_moe_tp6_k1p5_down_opt_kernel<false, POST, COMPACT, false, KIMI_PIPE_Q14 true>
+        <<<min(192u, 14u * d.max_groups), 256, 0, st>>>(
+            d.btab, d.blobs, d.groups, piece->slots, d.partials, POST ? d.wht->mags : nullptr);
+}
+
+void launch_down_piece(const DownInputs& d, const DownPiece* piece, cudaStream_t st) {
+    const bool post = moe_dec_postwht_mask(d.wht) != nullptr;
+    if (d.layout == MoeLayout::Compact) {
+        if (post) indexed_down<true, true>(d, piece, st);
+        else indexed_down<true, false>(d, piece, st);
+    } else {
+        if (post) indexed_down<false, true>(d, piece, st);
+        else indexed_down<false, false>(d, piece, st);
+    }
+}
+
+template<bool COMPACT, bool POST>
+static void down_half(const DownInputs& d, uint32_t half, cudaStream_t st) {
+    const uint32_t grid = min(192u, 7u * d.max_groups);
+    const __half* mags = POST ? d.wht->mags : nullptr;
+    if (half == 0u)
+        kimi_moe_tp6_k1p5_down_opt_kernel<false, POST, COMPACT, false, KIMI_PIPE_Q14 false, 0><<<grid, 256, 0, st>>>(
+            d.btab, d.blobs, d.groups, d.ng, d.partials, mags);
+    else
+        kimi_moe_tp6_k1p5_down_opt_kernel<false, POST, COMPACT, false, KIMI_PIPE_Q14 false, 1><<<grid, 256, 0, st>>>(
+            d.btab, d.blobs, d.groups, d.ng, d.partials, mags);
+}
+
+void launch_down_half_fold(const DownInputs& d, uint32_t half, float* accum,
+                           const KimiStepState* state, cudaStream_t st) {
+    const uint32_t* mask = moe_dec_postwht_mask(d.wht);
+    if (d.layout == MoeLayout::Compact) {
+        if (mask) down_half<true, true>(d, half, st);
+        else down_half<true, false>(d, half, st);
+    } else {
+        if (mask) down_half<false, true>(d, half, st);
+        else down_half<false, false>(d, half, st);
+    }
+    const uint32_t col = half * (KIMI_ROUTED_HIDDEN / 2u);
+#if KIMI_MOE_DOWN_Q1417
+    kimi_moe_reduce_q1417_cols_kernel<<<7, 64, 0, st>>>(d.partials, accum, state, 1u, mask, col);
+#else
+    KIMI_PIPE_REDUCE<<<7, 64, 0, st>>>(
+        d.partials + col, d.ids, accum + col, state, 1u, mask ? mask + col / 32u : nullptr);
+#endif
+}
+
+void launch_down_piece_fold(const DownInputs& d, const DownPiece* piece, uint32_t off,
+                            uint32_t rows, float* accum, cudaStream_t st) {
+#if KIMI_MOE_DOWN_Q1417
+    // The row stride of the Q14.17 accumulators equals the slab's (MOE_DEC_Q_ROW_WORDS = KIMI_TOP_K * 3584).
+    kimi_moe_reduce_q1417_kernel<<<dim3(KIMI_ROUTED_HIDDEN / 256u, rows), 64, 0, st>>>(
+        d.partials + off * MOE_DEC_Q_ROW_WORDS, accum + off * KIMI_ROUTED_HIDDEN, &piece->state, rows,
+        moe_dec_postwht_mask(d.wht));
+#else
+    KIMI_PIPE_REDUCE<<<dim3(KIMI_ROUTED_HIDDEN / 256u, rows), 64, 0, st>>>(
+        d.partials + off * KIMI_TOP_K * KIMI_ROUTED_HIDDEN, d.ids + off * KIMI_TOP_K,
+        accum + off * KIMI_ROUTED_HIDDEN, &piece->state, rows, moe_dec_postwht_mask(d.wht));
+#endif
 }
 #endif
 

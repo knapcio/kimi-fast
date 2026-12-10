@@ -119,6 +119,11 @@ STACK151_SIEVED_FLAGS   := -DKIMI_MLA_SMEM_PITCH17=1 -DKIMI_MLA_KEY_TILES=1 -DKI
 #        top-k exchange; byte-identical selection, default 0; mixed builds use their common startup capabilities;
 #        prefill_v7/dsa_threshold.h, test_prefill_v7 15. Add -DKIMI_DSA_GLOBAL_THRESHOLD_CHECK=1 for rank-0 totals of
 #        merged-position mismatches across all ranks every 64 checked prefill steps and on sequence release)
+#   make EXTRA_CXXFLAGS=-DKIMI_MOE_DOWN_PIPELINED=1 (decode routed Down in two pieces whose c_ms starts while the second
+#        piece computes, and sharded MLA q_a / kv_a with a BF16 all-gather; byte-identical, default 0; with
+#        KIMI_MOE_DOWN_Q1417 the pieces add into the Q14.17 accumulators and fold them; with KIMI_C1_SHORT_UNFUSED the
+#        short single-sequence path uses the pipeline's unfused form; src/decode_pipeline.h, test_wide_single_read
+#        --pipeline. Add -DKIMI_MOE_DOWN_PIPELINED_CHECK=1 to compare Down partials, routed outputs and MLA BF16 words)
 # A change of EXTRA_CXXFLAGS rebuilds the objects (build/extra_cxxflags.stamp).
 EXTRA_CXXFLAGS ?=
 NVCCFLAGS += $(EXTRA_CXXFLAGS)
@@ -264,6 +269,8 @@ prefill_v7/build/test_prefill_v7: prefill_v7/test_prefill_v7.cu prefill_v7/test_
 endif
 
 src/kernels_kda_mla.o: include/kimi_kda_tree.cuh include/kimi_kda_tree_dfs.cuh include/kimi_mla_smem.cuh include/kimi_mla_key_tiles.cuh
+src/engine_decode.o: src/decode_pipeline.cuh
+src/engine_decode.o src/engine_batch.o src/engine_api.o src/engine_prefill.o: src/decode_pipeline.h src/decode_pipeline_layout.h
 src/kimi_loader.o: kernels_v5/kda_mla_v5.cuh
 
 Z2B_HDRS := include/kimi_z2b_mxfp8.h include/kimi_z2b_mxfp8_cuda.h include/kimi_z2b_hooks.cuh include/kimi_l1_gemm_fused.cuh src/gb10_carveout.h src/z2b_boot.h src/dense_slab_plan.h
@@ -335,7 +342,7 @@ build/test_z2b_engine_wire: bench/test_z2b_engine_wire.cu $(Z2B_HDRS) $(LIB_OBJS
 	$(NVCC) $(NVCCFLAGS) -Ipack_v6 bench/test_z2b_engine_wire.cu $(LIB_OBJS) $(ALL_LIBS) $(LDFLAGS) -o $@
 
 # StartupDigest layout, pass-band / horizon encodings and the pinned default NVMe fingerprint input (no GPU).
-build/test_startup_digest_host: bench/test_startup_digest_host.cpp src/startup_digest.h nvme_cache_v8/nvme_cache.cpp nvme_cache_v8/kimi_nvme_cache.h | build
+build/test_startup_digest_host: bench/test_startup_digest_host.cpp src/startup_digest.h src/decode_pipeline_layout.h nvme_cache_v8/nvme_cache.cpp nvme_cache_v8/kimi_nvme_cache.h | build
 	$(CXX) -O2 -std=c++17 -Wall -Wextra -Isrc -Invme_cache_v8 bench/test_startup_digest_host.cpp nvme_cache_v8/nvme_cache.cpp -lpthread -o $@
 
 build/test_gb10_carveout: bench/test_gb10_carveout.cu src/gb10_carveout.h src/gb10_carveout.o | build
@@ -378,7 +385,7 @@ z2b-spill-check: build/z2b_ptxas.log
 	fi; \
 	echo "[PASS] Z2B kernels ($$n_entry entry functions): 0 B stack frame, 0 B spills, 0 warnings"
 
-build/test_wide_single_read: bench/test_wide_single_read.cu $(LIB_OBJS) $(ALL_LIBS) | build
+build/test_wide_single_read: bench/test_wide_single_read.cu bench/test_decode_pipeline.cuh $(LIB_OBJS) $(ALL_LIBS) | build
 	$(NVCC) $(NVCCFLAGS) bench/test_wide_single_read.cu $(LIB_OBJS) $(ALL_LIBS) $(LDFLAGS) -o $@
 
 build/test_gumbel_golden: bench/test_gumbel_golden.cu src/kernels_extra_dspark.o src/kernels_attnres_router.o | build
@@ -455,7 +462,7 @@ test-unit: test-unit-build
 	run_step "build/test_gumbel_golden" ./build/test_gumbel_golden; \
 	run_step "build/test_kda_ares_parity" ./build/test_kda_ares_parity; \
 	run_step "build/test_uu_union" ./build/test_uu_union; \
-	run_step "build/test_wide_single_read" ./build/test_wide_single_read; \
+	run_step "build/test_wide_single_read" ./build/test_wide_single_read --unit; \
 	run_step "spec_boost_v7/test_wide_copy" ./spec_boost_v7/test_wide_copy; \
 	run_step "build/test_turbo_nvfp4" ./build/test_turbo_nvfp4 --model-dir "$(MODEL_DIR)" --iters 5; \
 	run_step "build/probe_turbo_w6a8_layout" ./build/probe_turbo_w6a8_layout; \

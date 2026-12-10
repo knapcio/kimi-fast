@@ -3463,7 +3463,11 @@ struct C1ShardedPass {
             mla_in[n_in++] = {L.w_g,   L.s_g,   e.qkvg_out,    2048u};
             if (L.w_idx_wk) mla_in[n_in++] = {L.w_idx_wk, L.s_idx_wk, e.dsa_k_out, 128u};
             if (L.w_idx_w)  mla_in[n_in++] = {L.w_idx_w,  L.s_idx_w,  e.dsa_w_out, 32u};
+#if KIMI_MOE_DOWN_PIPELINED
+            if (!e.mla_input(e.norm_fp8, e.norm_sc, mla_in, n_in, e.d_state, M, st, in_graph)) return KIMI_FAST_ERR_CUDA;
+#else
             launch_mxfp8_gemv_multi(e.norm_fp8, e.norm_sc, mla_in, n_in, KIMI_HIDDEN, e.d_state, M, nullptr, st, e.weights_v7_repacked);
+#endif
             launch_rms_norm_quant(e.mla_qa_out, L.q_norm, nullptr, e.mla_qr_fp8, e.mla_qr_sc, 1536u, e.d_state, M, st);
             Fp8Seg q_segs[2] = {
                 {L.w_qb,     L.s_qb,     e.mla_qb_out, 3072u},
@@ -3735,8 +3739,13 @@ struct C1ShardedPass {
                 // Shared k2 overlap, routed MoE, c_ms and c_up exactly as on the static path. The legacy build keeps
                 // the unfused routed c_ms chain at every row count.
                 cudaEvent_t e_none = nullptr;
+#if KIMI_MOE_DOWN_PIPELINED
+                if (!e.record_moe_ffn_tail(L, l, st, M, max_groups, prefix_ptr, pf_next_attn, pf_next_attn_b, nullptr,
+                                           e_none, kRawC1FusionLegacy == 0, in_graph)) return KIMI_FAST_ERR_CUDA;
+#else
                 e.record_moe_ffn_tail(L, l, st, M, max_groups, prefix_ptr, pf_next_attn, pf_next_attn_b, nullptr,
                                       e_none, kRawC1FusionLegacy == 0);
+#endif
             }
 
             if (e.has_dspark_loaded()) {
@@ -6045,7 +6054,12 @@ struct BatchStep::Recorder {
                 {L.w_g, L.s_g, ba.g_raw, 2048u},
                 {L.w_idx_wk, L.s_idx_wk, ba.dsa_k_raw, 128u},
             };
-            if (!launch_mxfp8_gemv_multi(ba.norm_fp8, ba.norm_sc, m_in, L.w_idx_wk ? 4u : 3u, KIMI_HIDDEN, d_bs, B_grid, nullptr, st, engine.weights_v7_repacked)) {
+#if KIMI_MOE_DOWN_PIPELINED
+            const bool projected = engine.mla_input(ba.norm_fp8, ba.norm_sc, m_in, L.w_idx_wk ? 4u : 3u, d_bs, B_grid, st, in_graph);
+#else
+            const bool projected = launch_mxfp8_gemv_multi(ba.norm_fp8, ba.norm_sc, m_in, L.w_idx_wk ? 4u : 3u, KIMI_HIDDEN, d_bs, B_grid, nullptr, st, engine.weights_v7_repacked);
+#endif
+            if (!projected) {
                 return fail_body("mla_in_gemv", l, int32_t(KIMI_BATCH_ERR_CUDA));
             }
             if (layer_has_dsa) {
@@ -6373,24 +6387,41 @@ struct BatchStep::Recorder {
     // routed all-reduce runs once up to B=50 and in balanced pieces above; the --turbo
     // BF16 wire keeps balanced pieces of at most 16 rows. Each row's bytes do not depend
     // on the piece split.
-    void record_routed_wide(const LoadedLayer& L, bool fuse_routed) {
+#if KIMI_MOE_DOWN_PIPELINED
+    bool record_routed_wide(const LoadedLayer& L, bool fuse_routed)
+#else
+    void record_routed_wide(const LoadedLayer& L, bool fuse_routed)
+#endif
+    {
         const uint32_t max_g = B_grid * KIMI_TOP_K;
         const uint8_t* blobs = static_cast<const uint8_t*>(L.moe_tp6_buf.ptr);
         launch_moe_group_dispatch_wide(ba.readback->router_ids, ba.topk_gates, ba.wide_groups, ba.wide_num_groups, B_grid, st);
         launch_moe_tp6_k1p5_fc1_fused(ba.down_lat, blobs, ba.wide_groups, ba.wide_num_groups, max_g, ba.wide_btab, st,
             nullptr, L.moe_layout, ba.wide_partials, B_grid);
+#if KIMI_MOE_DOWN_PIPELINED
+        if (fuse_routed && !engine.cms_bf16) {
+            DownInputs d{ba.wide_btab, blobs, ba.wide_groups, ba.wide_num_groups, max_g,
+                         ba.wide_partials, ba.readback->router_ids, nullptr, L.moe_layout};
+            return engine.pipeline.down(d, engine.comm_mem, nullptr, B_grid, L.routed_norm, ba.routed_fp8,
+                                 ba.routed_sc, nullptr, nullptr, true, nullptr, 0u, st) || engine.pipeline_failure(in_graph);
+        }
+#endif
         launch_moe_tp6_k1p5_down_quadob(ba.wide_btab, blobs, ba.wide_groups, ba.wide_num_groups, max_g,
             ba.moe_f32, st, ba.wide_partials, nullptr, B_grid, ba.readback->router_ids, fuse_routed, nullptr,
             L.moe_layout);
-        if (!fuse_routed) return;
-        // The --turbo BF16 wire (routed_ms_fused with engine.cms_bf16) takes at most 16 rows per call.
-        const uint32_t slot_rows = engine.cms_bf16 ? KIMI_MAX_DECODE_M : COMM_V5_MS_ROUTED_SLOT_ROWS;
-        const uint32_t step_rows = balanced_piece_rows(B_grid, slot_rows);
-        for (uint32_t off = 0; off < B_grid; off += step_rows) {
-            routed_ms_fused(L.routed_norm, ba.wide_partials + uint64_t(off) * KIMI_TOP_K * KIMI_ROUTED_HIDDEN,
-                            ba.readback->router_ids + off * KIMI_TOP_K, nullptr, off,
-                            std::min(step_rows, B_grid - off), nullptr, nullptr, 0u);
+        if (fuse_routed) {
+            // The --turbo BF16 wire (routed_ms_fused with engine.cms_bf16) takes at most 16 rows per call.
+            const uint32_t slot_rows = engine.cms_bf16 ? KIMI_MAX_DECODE_M : COMM_V5_MS_ROUTED_SLOT_ROWS;
+            const uint32_t step_rows = balanced_piece_rows(B_grid, slot_rows);
+            for (uint32_t off = 0; off < B_grid; off += step_rows) {
+                routed_ms_fused(L.routed_norm, ba.wide_partials + uint64_t(off) * KIMI_TOP_K * KIMI_ROUTED_HIDDEN,
+                                ba.readback->router_ids + off * KIMI_TOP_K, nullptr, off,
+                                std::min(step_rows, B_grid - off), nullptr, nullptr, 0u);
+            }
         }
+#if KIMI_MOE_DOWN_PIPELINED
+        return true;
+#endif
     }
 
     bool record_moe_experts(const LoadedLayer& L, uint32_t l, __nv_bfloat16* prefix_ptr) {
@@ -6438,7 +6469,11 @@ struct BatchStep::Recorder {
         bool moe_pf_ok = true;
         if (L.moe_tp6_buf.ptr) {
             if (wide) {
+#if KIMI_MOE_DOWN_PIPELINED
+                if (!record_routed_wide(L, fuse_routed)) return false;
+#else
                 record_routed_wide(L, fuse_routed);
+#endif
             } else if (step.use_decode_gemv || step.batch.tree_log_decode) {
                 // The prefill scatter accumulates fixed point. Verification uses
                 // the decode FP32 top-k fold, reusing the 16-row partials slab.
@@ -6453,6 +6488,28 @@ struct BatchStep::Recorder {
                         static_cast<const uint8_t*>(L.moe_tp6_buf.ptr), engine.moe_groups,
                         engine.d_num_groups, max_g, engine.down_btab, st, moe_wht, L.moe_layout,
                         engine.moe_partials, m);
+#if KIMI_MOE_DOWN_PIPELINED
+                    if (fuse_routed && !engine.cms_bf16) {
+                        DownInputs d{engine.down_btab, static_cast<const uint8_t*>(L.moe_tp6_buf.ptr),
+                                     engine.moe_groups, engine.d_num_groups, max_g, engine.moe_partials,
+                                     ids, moe_wht, L.moe_layout};
+                        const void* pf = L.w_up_proj;
+                        uint32_t bytes = std::min(DECODE_L2_PREFETCH_BYTES, L.up_count * KIMI_ROUTED_HIDDEN);
+                        turbo_l2_prefetch_target(pf, bytes);
+                        // KIMI_C1_SHORT_UNFUSED: the short single-sequence step takes the pipeline's unfused form.
+                        bool fused = true;
+#if KIMI_C1_SHORT_UNFUSED
+                        fused = !step.short_decode();
+#endif
+                        if (!engine.pipeline.down(d, engine.comm_mem, d_bs, m, L.routed_norm,
+                                             ba.routed_fp8 + off * KIMI_ROUTED_HIDDEN,
+                                             ba.routed_sc + off * (KIMI_ROUTED_HIDDEN / 32u),
+                                             ba.moe_f32 + off * KIMI_ROUTED_HIDDEN,
+                                             ba.ms_ar_f32 + off * KIMI_ROUTED_HIDDEN, fused, pf, bytes, st))
+                            return engine.pipeline_failure(in_graph);
+                        continue;
+                    }
+#endif
                     launch_moe_tp6_k1p5_down_quadob(engine.down_btab, static_cast<const uint8_t*>(L.moe_tp6_buf.ptr),
                         engine.moe_groups, engine.d_num_groups, max_g, ba.moe_f32 + off * KIMI_ROUTED_HIDDEN,
                         st, engine.moe_partials, d_bs, m, ids, fuse_routed, moe_wht, L.moe_layout);
@@ -6483,7 +6540,11 @@ struct BatchStep::Recorder {
             const void* pf_upw = L.w_up_proj;
             uint32_t pf_bytes = std::min(DECODE_L2_PREFETCH_BYTES, L.up_count * KIMI_ROUTED_HIDDEN);
             turbo_l2_prefetch_target(pf_upw, pf_bytes);
-            if (fuse_routed && step.use_decode_gemv) {
+            if (fuse_routed && step.use_decode_gemv
+#if KIMI_MOE_DOWN_PIPELINED
+                && engine.cms_bf16
+#endif
+            ) {
 #if KIMI_C1_SHORT_UNFUSED
                 RoutedPartials routed{engine.comm_mem, engine.moe_partials, ba.readback->router_ids, moe_wht,
                                       ba.moe_f32, ba.ms_ar_f32, L.routed_norm, ba.routed_fp8, ba.routed_sc,

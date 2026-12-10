@@ -3,6 +3,10 @@
 #include "short_routed.cuh"
 #include "../comm_v5/comm_decode_v5.cuh"
 
+#if KIMI_MOE_DOWN_PIPELINED
+#include "decode_pipeline.cuh"
+#endif
+
 namespace kimi {
 
 // Forward declaration for extended c_up launcher with L2 weight prefetch (defined in kimi_comm_v5_ext.cu)
@@ -94,14 +98,23 @@ bool KimiEngine::short_check_report(bool release, bool launched) {
 // MoE layer of a decode pass. Called by record_pass (graph capture, optional profiling), run_dynamic_ctx_v6_pass
 // and the C1 sharded pass (prof == nullptr); `rows` is the launch row bound, active rows come from d_state.
 // allow_routed_fuse == false keeps the unfused routed c_ms chain (reduce -> AR -> norm/quant) at every row count.
-void KimiEngine::record_moe_ffn_tail(const LoadedLayer& L, uint32_t l, cudaStream_t st, uint32_t rows,
-                                     uint32_t max_groups, __nv_bfloat16* prefix_ptr, const void* pf_next_attn,
-                                     uint32_t pf_next_attn_b, ProfileAcc* prof, cudaEvent_t& e_cur,
-                                     bool allow_routed_fuse
-#if KIMI_C1_SHORT_UNFUSED
-                                     , bool short_decode
+#if KIMI_MOE_DOWN_PIPELINED
+bool
+#else
+void
 #endif
-                                     ) {
+KimiEngine::record_moe_ffn_tail(const LoadedLayer& L, uint32_t l, cudaStream_t st, uint32_t rows,
+                                uint32_t max_groups, __nv_bfloat16* prefix_ptr, const void* pf_next_attn,
+                                uint32_t pf_next_attn_b, ProfileAcc* prof, cudaEvent_t& e_cur,
+                                bool allow_routed_fuse
+#if KIMI_MOE_DOWN_PIPELINED
+                                , bool in_graph
+#endif
+#if KIMI_C1_SHORT_UNFUSED
+                                , bool short_decode
+#endif
+                                )
+{
     auto mk = [&](cudaStream_t s) -> cudaEvent_t { return prof ? prof->mark(s) : nullptr; };
     auto ad = [&](cudaEvent_t a, cudaEvent_t b, ProfileAcc::Bucket bk, bool side = false) {
         if (prof && a && b) prof->add(a, b, bk, side);
@@ -117,6 +130,10 @@ void KimiEngine::record_moe_ffn_tail(const LoadedLayer& L, uint32_t l, cudaStrea
     const bool use_ar_routed_fuse = (use_sh_ov && allow_routed_fuse &&
                                      L.moe_tp6_buf.ptr != nullptr && moe_partials != nullptr &&
                                      rows >= 1u && rows <= 12u);
+
+#if KIMI_MOE_DOWN_PIPELINED
+    const bool pipe = use_sh_ov && !cms_bf16 && L.moe_tp6_buf.ptr && moe_partials;
+#endif
 
     // Fork Shared k2 AFTER c_dr so it overlaps 100% inside MoE (33.3 ms >> 7.2 ms) with ZERO c_dr preemption!
     cudaEventRecord(ev_split, st);
@@ -143,6 +160,9 @@ void KimiEngine::record_moe_ffn_tail(const LoadedLayer& L, uint32_t l, cudaStrea
         launch_moe_tp6_k1p5_fc1_fused(
             down_lat, static_cast<const uint8_t*>(L.moe_tp6_buf.ptr),
             moe_groups, d_num_groups, max_groups, down_btab, st, moe_wht, L.moe_layout, moe_partials, rows);
+#if KIMI_MOE_DOWN_PIPELINED
+        if (!pipe)
+#endif
         launch_moe_tp6_k1p5_down_quadob(
             down_btab, static_cast<const uint8_t*>(L.moe_tp6_buf.ptr),
             moe_groups, d_num_groups, max_groups, moe_accum, st,
@@ -158,6 +178,21 @@ void KimiEngine::record_moe_ffn_tail(const LoadedLayer& L, uint32_t l, cudaStrea
     turbo_l2_prefetch_target(pf_up, pf_up_b);
 
     if (use_sh_ov) {
+#if KIMI_MOE_DOWN_PIPELINED
+        if (pipe) {
+            DownInputs d{down_btab, static_cast<const uint8_t*>(L.moe_tp6_buf.ptr), moe_groups, d_num_groups,
+                         max_groups, moe_partials, topk_ids, moe_wht, L.moe_layout};
+            // KIMI_C1_SHORT_UNFUSED: the short single-sequence path takes the pipeline's unfused form (piece folds,
+            // plain AllReduce, engine RMSNorm / quant), the pipelined counterpart of the short path's standalone fold.
+            bool fused = use_ar_routed_fuse;
+#if KIMI_C1_SHORT_UNFUSED
+            fused = fused && !short_decode;
+#endif
+            if (!pipeline.down(d, comm_mem, d_state, rows, L.routed_norm, routed_fp8, routed_sc, moe_accum,
+                          ms_pack_ar_f32, fused, pf_up, pf_up_b, st)) return pipeline_failure(in_graph);
+            cudaEvent_t e_nxt = mk(st); ad(e_cur, e_nxt, ProfileAcc::B_DOWN_CMS); e_cur = e_nxt;
+        } else
+#endif
         if (cms_bf16 && (!KIMI_C1_SHORT_UNFUSED || !use_ar_routed_fuse)) {
             // --turbo BF16-wire c_ms: top-16 fold (partials) or folded accumulator -> BF16 AllReduce (FP32 rank-order
             // sum) + routed RMSNorm + MXFP8 quant, one kernel for every row count.
@@ -241,6 +276,9 @@ void KimiEngine::record_moe_ffn_tail(const LoadedLayer& L, uint32_t l, cudaStrea
             { cudaEvent_t e_nxt = mk(st); ad(e_cur, e_nxt, ProfileAcc::B_OTHER); e_cur = e_nxt; }
         }
     }
+#if KIMI_MOE_DOWN_PIPELINED
+    return true;
+#endif
 }
 
 // Record exact 93-layer forward pass into a static CUDA Graph (kv_len + M <= 2048)!
@@ -336,7 +374,11 @@ void KimiEngine::record_pass(cudaStream_t st, uint32_t max_m, uint32_t max_group
                 {L.w_idx_wk, L.s_idx_wk, dsa_k_out,   128u},
             };
             uint32_t n_in = (L.w_idx_wk != nullptr) ? 4u : 3u;
+#if KIMI_MOE_DOWN_PIPELINED
+            if (!mla_input(norm_fp8, norm_sc, mla_in_segs, n_in, d_state, max_m, st, prof == nullptr)) return;
+#else
             launch_mxfp8_gemv_multi(norm_fp8, norm_sc, mla_in_segs, n_in, KIMI_HIDDEN, d_state, max_m, nullptr, st, weights_v7_repacked);
+#endif
             launch_rms_norm_quant(mla_qa_out, L.q_norm, nullptr, mla_qr_fp8, mla_qr_sc, 1536u, d_state, max_m, st);
             Fp8Seg qb_seg = {L.w_qb, L.s_qb, mla_qb_out, 3072u};
             launch_mxfp8_gemv_multi(mla_qr_fp8, mla_qr_sc, &qb_seg, 1u, 1536u, d_state, max_m, nullptr, st, weights_v7_repacked);
@@ -447,11 +489,21 @@ void KimiEngine::record_pass(cudaStream_t st, uint32_t max_m, uint32_t max_group
                 { cudaEvent_t e_nxt = mk(st); ad(e_cur, e_nxt, ProfileAcc::B_RTR_DOWN); e_cur = e_nxt; }
             }
 
+#if KIMI_MOE_DOWN_PIPELINED
+            if (!record_moe_ffn_tail(L, l, st, max_m, max_groups, prefix_ptr,
+                                     pf_next_attn, pf_next_attn_b, prof, e_cur, true, prof == nullptr
+#if KIMI_C1_SHORT_UNFUSED
+                                     , short_decode
+#endif
+                                     ))
+                return;
+#else
             record_moe_ffn_tail(L, l, st, max_m, max_groups, prefix_ptr, pf_next_attn, pf_next_attn_b, prof, e_cur
 #if KIMI_C1_SHORT_UNFUSED
                                 , true, short_decode
 #endif
                                 );
+#endif
         }
 
         // Capture DSpark target taps at 1-based layers {76, 80, 84, 88, 92}
@@ -932,7 +984,11 @@ KimiFastStatus KimiEngine::run_dynamic_ctx_v6_pass(const KimiStepState& eff_stat
                 {L.w_idx_wk, L.s_idx_wk, dsa_k_out,   128u},
                 {L.w_idx_w,  L.s_idx_w,  dsa_w_out,   32u},
             };
+#if KIMI_MOE_DOWN_PIPELINED
+            if (!mla_input(norm_fp8, norm_sc, mla_in, 4u, d_state, M, st, false)) return KIMI_FAST_ERR_CUDA;
+#else
             launch_mxfp8_gemv_multi(norm_fp8, norm_sc, mla_in, 4u, KIMI_HIDDEN, d_state, M, nullptr, st, weights_v7_repacked);
+#endif
             if (L.w_idx_w) {
                 launch_mxfp8_gemv_multi(norm_fp8, norm_sc, &mla_in[4], 1u, KIMI_HIDDEN, d_state, M, nullptr, st, weights_v7_repacked);
             }
@@ -1037,7 +1093,13 @@ KimiFastStatus KimiEngine::run_dynamic_ctx_v6_pass(const KimiStepState& eff_stat
             }
 
             cudaEvent_t e_none = nullptr;
+#if KIMI_MOE_DOWN_PIPELINED
+            if (!record_moe_ffn_tail(L, l, st, M, max_groups, prefix_ptr,
+                                     pf_next_attn, pf_next_attn_b, nullptr, e_none))
+                return KIMI_FAST_ERR_CUDA;
+#else
             record_moe_ffn_tail(L, l, st, M, max_groups, prefix_ptr, pf_next_attn, pf_next_attn_b, nullptr, e_none);
+#endif
         }
 
         if (has_dspark_loaded()) {

@@ -683,6 +683,41 @@ void launch_moe_tp6_k1p5_down_quadob_f32ref(
     MoeLayout layout, bool skip_reduce);
 #endif
 
+// Partition deterministic Down groups by their earliest output row, then reduce each ready row range.
+#ifndef KIMI_MOE_DOWN_PIPELINED
+#define KIMI_MOE_DOWN_PIPELINED 0
+#endif
+#ifndef KIMI_MOE_DOWN_PIPELINED_CHECK
+#define KIMI_MOE_DOWN_PIPELINED_CHECK 0
+#endif
+static_assert(!KIMI_MOE_DOWN_PIPELINED_CHECK || KIMI_MOE_DOWN_PIPELINED, "pipeline check requires pipeline");
+// With KIMI_MOE_DOWN_PIPELINED the short single-sequence path runs inside the pipeline (its unfused form), where the
+// short-path check has no fused reference to compare with; KIMI_MOE_DOWN_PIPELINED_CHECK checks that combination.
+static_assert(!(KIMI_C1_SHORT_UNFUSED_CHECK && KIMI_MOE_DOWN_PIPELINED),
+              "KIMI_C1_SHORT_UNFUSED_CHECK does not cover KIMI_MOE_DOWN_PIPELINED builds: use KIMI_MOE_DOWN_PIPELINED_CHECK");
+
+#if KIMI_MOE_DOWN_PIPELINED
+struct DownPiece {
+    uint32_t slots[1u + KIMI_MOE_WIDE_MAX_GROUPS];  // count, followed by original FC1 group indices
+    KimiStepState state;                            // only active_rows is consumed
+};
+struct DownInputs {
+    const uint32_t* btab;
+    const uint8_t* blobs;
+    const ActiveExpertGroup* groups;
+    const uint32_t* ng;
+    uint32_t max_groups;
+    float* partials;
+    const uint32_t* ids;
+    const MoeDecodeWht* wht;
+    MoeLayout layout;
+};
+void launch_down_partition(const DownInputs&, DownPiece*, const KimiStepState*, uint32_t rows, cudaStream_t);
+void launch_down_piece(const DownInputs&, const DownPiece*, cudaStream_t);
+void launch_down_half_fold(const DownInputs&, uint32_t half, float*, const KimiStepState*, cudaStream_t);
+void launch_down_piece_fold(const DownInputs&, const DownPiece*, uint32_t off, uint32_t rows, float*, cudaStream_t);
+#endif
+
 // Fast trellis_k2 (K2=4) Shared MLP (FFN_TP6 = 1024, HIDDEN = 7168, supports M=1..16!)
 void launch_shared_k2_mlp(
     const __nv_bfloat16* x_ffn,      // [M, 7168]
