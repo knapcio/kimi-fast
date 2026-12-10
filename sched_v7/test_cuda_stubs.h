@@ -6,12 +6,14 @@
 constexpr int cudaSuccess = 0;
 constexpr int cudaEventDisableTiming = 2;
 constexpr int cudaMemcpyHostToDevice = 1;
+constexpr int cudaMemcpyDeviceToDevice = 3;
 
 inline int cudaMalloc(void**, size_t) { std::abort(); }
 inline int cudaFree(void*) { std::abort(); }
 inline int cudaMemset(void*, int, size_t) { std::abort(); }
 inline int cudaMemcpy(void*, const void*, size_t, int) { std::abort(); }
 inline int cudaMemcpyAsync(void*, const void*, size_t, int, cudaStream_t) { std::abort(); }
+inline int cudaMemcpy2DAsync(void*, size_t, const void*, size_t, size_t, size_t, int, cudaStream_t) { std::abort(); }
 inline int cudaStreamSynchronize(cudaStream_t) { std::abort(); }
 inline int cudaEventCreateWithFlags(cudaEvent_t*, unsigned) { std::abort(); }
 inline int cudaEventDestroy(cudaEvent_t) { std::abort(); }
@@ -31,3 +33,6 @@ namespace kimi::sched {
 inline SchedStatus launch_accepted_kv(SchedEngine*, const SchedStagedKv&, const AcceptedKvRows&, uint32_t,
                                       cudaStream_t) { std::abort(); }
 }
+#if KIMI_REPL_HEAD_DEMOTE
+inline bool SchedEngine::copy_head_page(uint32_t, uint32_t) { std::abort(); }
+#endif
