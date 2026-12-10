@@ -14,6 +14,7 @@
 //      rows on the same script (the checks above can see the failure they guard against).
 // Build: make build/host/test_remote_kv_cache (g++, no CUDA).
 #include "remote_kv_cache.h"
+#include "longctx_ctrl.h"
 
 #include <algorithm>
 #include <cstdio>
@@ -683,7 +684,39 @@ void test_script_family(const char* name) {
 
 }  // namespace
 
+#if KIMI_LONGCTX_CTRL_SLIM
+static void test_longctx_ctrl() {
+    using namespace kimi::longctx;
+    for (unsigned config = 0; config < 4096; ++config) {
+        uint8_t result = 0xff;
+        unsigned lowest = 3;
+        for (unsigned r = 0; r < 6; ++r) {
+            unsigned mode = (config >> (2 * r)) & 3u;
+            // 0 failed, 1 legacy succeeds, 2 compact, 3 compact + check.
+            result &= ready_vote(mode != 0, mode >= 2, mode == 3);
+            lowest = std::min(lowest, mode);
+        }
+        const unsigned expected[4] = {0u, 1u, 1u | slim_bit, 1u | slim_bit | check_bit};
+        CHECK(result == expected[lowest], "six-rank readiness mask %u: got %u", config, result);
+    }
+    const uint32_t depths[] = {0, 1, 1, 2};
+    for (uint32_t base : {2049u, 32768u, 131072u, 2097151u}) {
+        CHECK(position(base - 1, base, depths, 4) == base - 1, "committed position");
+        CHECK(position(0xffffffffu, base, depths, 4) == 0xffffffffu, "padding position");
+        CHECK(position(0x80000004u, base, depths, 4) == 0xffffffffu, "out-of-range staged position");
+        for (uint32_t j = 0; j < 4; ++j) {
+            CHECK(position(0x80000000u | j, base, depths, 4) == base + depths[j], "tree position");
+            CHECK(position(0x80000000u | j, base, nullptr, 4) == base + j, "linear position");
+        }
+    }
+}
+#endif
+
 int main() {
+#if KIMI_LONGCTX_CTRL_SLIM
+    std::printf("[TEST] six-rank format agreement and DSA position reconstruction\n");
+    test_longctx_ctrl();
+#endif
     std::printf("[TEST] ticket rules\n");
     test_ticket();
     std::printf("[TEST] plan versus the sequential policy reference\n");

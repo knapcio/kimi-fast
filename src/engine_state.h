@@ -12,6 +12,7 @@
 #include "startup_digest.h"
 #include "remote_kv_cache.h"
 #include "uu_bitmap.h"
+#include "longctx_ctrl.h"
 #include "kimi_turbo.cuh"
 #include "kimi_dspark_tree.h"
 #include "kimi_spec_boost_v7.h"
@@ -441,6 +442,15 @@ struct BatchExecArena {
     uint32_t*      dsa_loc_pos    = nullptr;      // [64, 2048]
     float*         dsa_loc_scores = nullptr;      // [64, 2048]
     uint32_t*      dsa_loc_counts = nullptr;      // [64]
+#if KIMI_LONGCTX_CTRL_SLIM_CHECK
+    static constexpr size_t ctrl_row_bytes = size_t(rkv::kUniqueRows) * rkv::kRowBytes;
+    static constexpr size_t ctrl_check_bytes = ctrl_row_bytes + sizeof(longctx::CheckCounts);
+    cudaError_t reserve_ctrl_check(cudaStream_t stream);
+    void free_ctrl_check();
+    __nv_bfloat16* ctrl_ref = nullptr;
+    longctx::CheckCounts* ctrl_counts = nullptr;
+    uint64_t ctrl_passes = 0;
+#endif
     uint32_t*      dsa_rk_slots   = nullptr;      // [64, world, 2048]
     uint32_t*      dsa_rk_pos     = nullptr;      // [64, world, 2048]
     float*         dsa_rk_scores  = nullptr;      // [64, world, 2048]
@@ -782,6 +792,9 @@ struct KimiEngine {
 
     // v8 Continuous Batching (C=1..16) + 1M-3M 6-Way Sharded BF16 KV + 256-Tok Radix Prefix Cache!
     SchedEngine*   sched = nullptr;
+#if KIMI_LONGCTX_CTRL_SLIM
+    uint8_t longctx_mode = 0u;  // common capabilities from the boot reservation vote
+#endif
     BatchExecArena batch_arena;
     bool           batch_arena_ptrs_bound = false;
     BatchSeqMeta   batch_seqs[SCHED_MAX_SEQS];
@@ -1449,6 +1462,9 @@ struct KimiEngine {
                                            const PrefillKdaCkpts* kda_ckpts = nullptr);
 
     // Continuous batching, sched_v7 sync & sharded KV decode (src/engine_batch.cu)
+#if KIMI_LONGCTX_CTRL_SLIM_CHECK
+    KimiFastStatus ctrl_check_report(bool release);
+#endif
     bool ensure_batch_arena_ready(bool need_moe_sc = false);
     uint32_t sched_v7_max_seqs_bound() const {
         return std::min<uint32_t>(SCHED_MAX_SEQS, std::max<uint32_t>(max_concurrency * 2u, 16u));

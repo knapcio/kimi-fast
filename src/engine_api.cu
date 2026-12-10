@@ -1405,6 +1405,9 @@ struct EngineInit {
                 return rc;
             }
         }
+#if KIMI_LONGCTX_CTRL_SLIM_CHECK
+        if (eng->pf_replicas.shared) ram_plan_total += need[eng->pf_replicas.router ? 0 : 1];
+#endif
         if (cfg->rank == 0u) {
             const int t = eng->pf_replicas.router ? 0 : 1;
             std::fprintf(stderr, "[kimi_fast r0] prefill replicas: shared_k2=%d router=%d (+%.2f GiB/rank; "
@@ -1671,12 +1674,34 @@ struct EngineInit {
         }
         uint8_t ready = (host_ok && (!reserve_arena || (eng->ensure_batch_arena_ready(false) &&
                                                         reserve_batch_draft()))) ? 1u : 0u;
+        // The one-byte readiness vote (AND over ranks) also carries optional transport capabilities, one bit each:
+        // bit 0 ready, bits 1 / 2 KIMI_DSA_GLOBAL_THRESHOLD (+ _CHECK), bits 3 / 4 KIMI_LONGCTX_CTRL_SLIM (+ _CHECK).
+        // ready_vote rebuilds the byte from bit 0, so it runs before the bits that are ORed in.
+#if KIMI_LONGCTX_CTRL_SLIM
+        const bool mesh = reserve_arena && eng->sharded_kv && eng->has_ctrl && cfg->world_size > 1u;
+        bool check = false;
+#if KIMI_LONGCTX_CTRL_SLIM_CHECK
+        if (ready && mesh && ram_plan_ok &&
+            ram_plan_total + kimi::BatchExecArena::ctrl_check_bytes <= ram_plan_ceiling) {
+            const cudaError_t rc = eng->batch_arena.reserve_ctrl_check(eng->stream_main);
+            check = rc == cudaSuccess;
+            if (rc == cudaErrorMemoryAllocation) (void)cudaGetLastError();
+            else if (!check) ready = 0u;
+        }
+#endif
+        ready = kimi::longctx::ready_vote(ready, mesh, check);
+#endif
 #if defined(KIMI_HAS_PREFILL_V7) && KIMI_DSA_GLOBAL_THRESHOLD
         // Legacy peers vote 1 on success. An allocation failure must always vote
         // zero, including capability bits. The wire transaction stays one byte.
         if (ready && eng->tp6_sharded_moe_dense && eng->use_prefill_v7 && eng->sharded_kv) {
             ready |= kimi_v7::dsa_threshold_vote;
         }
+#endif
+#if defined(KIMI_HAS_PREFILL_V7) && KIMI_DSA_GLOBAL_THRESHOLD && KIMI_LONGCTX_CTRL_SLIM
+        static_assert(((kimi_v7::dsa_threshold_bit | kimi_v7::dsa_check_bit) &
+                       (kimi::longctx::slim_bit | kimi::longctx::check_bit | 1u)) == 0u,
+                      "readiness vote capability bits must be disjoint");
 #endif
         uint8_t all_ready = ready;
         if (eng->has_ctrl && !kimi_comm_v5_ctrl_allreduce_and_bytes(eng->comm, &ready, &all_ready, 1u)) {
@@ -1690,6 +1715,12 @@ struct EngineInit {
         }
 #if defined(KIMI_HAS_PREFILL_V7) && KIMI_DSA_GLOBAL_THRESHOLD
         eng->pf_v7_ws.dsa_threshold_vote = all_ready;
+#endif
+#if KIMI_LONGCTX_CTRL_SLIM
+        eng->longctx_mode = all_ready;
+#if KIMI_LONGCTX_CTRL_SLIM_CHECK
+        if (!(all_ready & kimi::longctx::check_bit)) eng->batch_arena.free_ctrl_check();
+#endif
 #endif
         return KIMI_FAST_OK;
     }
@@ -5267,6 +5298,9 @@ int32_t exec_batch_release_local(kimi::KimiEngine* eng, uint32_t seq_id) {
 #if defined(KIMI_HAS_PREFILL_V7) && KIMI_DSA_GLOBAL_THRESHOLD_CHECK
     if (eng->cfg.rank == 0 && (eng->pf_v7_ws.dsa_threshold_vote & kimi_v7::dsa_check_bit))
         eng->pf_v7_ws.report_dsa_check("release");
+#endif
+#if KIMI_LONGCTX_CTRL_SLIM_CHECK
+    if (eng->ctrl_check_report(true) != KIMI_FAST_OK) return KIMI_BATCH_ERR_CUDA;
 #endif
 #if KIMI_REMOTE_KV_CACHE_CHECK
     if (eng->rkv_check_report("release", true) != KIMI_FAST_OK) return KIMI_BATCH_ERR_CUDA;
