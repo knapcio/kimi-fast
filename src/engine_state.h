@@ -670,6 +670,25 @@ static_assert(KIMI_PREFILL_ONE_PASS_FORCE_REDO >= 0 && KIMI_PREFILL_ONE_PASS_FOR
 #error "KIMI_PREFILL_ONE_PASS_FORCE_REDO needs KIMI_PREFILL_ONE_PASS=1"
 #endif
 
+#ifdef KIMI_HAS_PREFILL_V7
+struct KimiEngine;
+struct ShardedMlaV7Ctx {
+    KimiEngine*     eng;
+    const uint32_t* seq_pages;
+    uint32_t        kv_world;
+    uint32_t        kv_rank;
+    uint32_t        include_staged;
+    uint32_t        n_mla_total;
+    uint32_t        max_local_kv_pages;
+    uint32_t        wave_m;
+    __nv_bfloat16*  dsa_slab;
+    const uint32_t* d_sh_pf_sr;
+    const uint32_t* d_sh_pf_pg;
+    const uint32_t* d_sh_pf_off;
+};
+
+#endif
+
 struct KimiEngine {
     KimiFastConfig cfg{};
     uint32_t num_layers = KIMI_NUM_LAYERS;
@@ -1317,6 +1336,21 @@ struct KimiEngine {
     PrefillWorkspace pf_ws;
 #ifdef KIMI_HAS_PREFILL_V7
     kimi_prefill_v7::PrefillV7Workspace pf_v7_ws;
+#if KIMI_PACKED_PREFILL
+    kimi_prefill_v7::PrefillV7Workspace packed_pf_ws;
+    bool packed_prefill_enabled() const {
+        return !turbo && use_prefill_v7 && sharded_kv && rdma_enabled && tp6_sharded_moe_dense &&
+               max_concurrency >= 2u && cfg.world_size == 6u && comm_mem.loopback_mode == 0u &&
+               opt_moe_prewht_fc1 && opt_moe_postwht_4pass;
+    }
+    bool reserve_packed_prefill();
+    // Live through the async page-map uploads and the paired forward on main.
+    using PackedPageMap = kimi_prefill_v7::PackedPageMap<KIMI_TP_RANKS, SCHED_PAGE_TOKENS>;
+    PackedPageMap packed_maps[2];
+    bool bind_packed_bulk(uint32_t sid, uint32_t start, uint32_t rows, PackedPageMap& map,
+                          kimi_prefill_v7::PrefillV7Workspace& ws, ShardedMlaV7Ctx& ctx,
+                          kimi_prefill_v7::ShardedBulkKvArgs& bulk, kimi_prefill_v7::PrefillV7RunArgs& args);
+#endif
     kimi_prefill_v7::PrefillReplicaSet  pf_replicas;  // prefill-only replicated shared K2 / router shards
 #endif
 

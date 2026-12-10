@@ -4181,9 +4181,21 @@ static bool test_one_pass_ckpt_v7(const kimi::LoadedLayer& l1, cudaStream_t stre
 
 }  // namespace
 
+#if KIMI_PACKED_PREFILL
+#include "test_packed_prefill.cuh"
+#endif
+
 int main(int argc, char** argv) {
     std::string model_dir = "/path/to/models/Kimi-K3.1-Pro-exlr8-k1p5";
     if (argc > 1) model_dir = argv[1];
+    if (argc > 2 && std::strcmp(argv[2], "11") == 0) {
+#if KIMI_PACKED_PREFILL
+        return test_packed_prefill(model_dir, argc > 3 && std::strcmp(argv[3], "full") == 0) ? 0 : 1;
+#else
+        fprintf(stderr, "[11] packed prefill disabled\n");
+        return 1;
+#endif
+    }
 
     cudaDeviceProp prop{};
     CHECK_CUDA(cudaGetDeviceProperties(&prop, 0));
