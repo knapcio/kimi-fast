@@ -479,8 +479,9 @@ SchedStatus sched_v7_compute_physical_plan(const SchedConfig* cfg, SchedPhysical
     return SCHED_OK;
 }
 
-uint32_t sched_v7_decision_policy_version(void) {
-    return SCHED_V7_DECISION_POLICY_VERSION;
+uint32_t sched_v7_decision_policy_version(uint32_t kv_admission_cap) {
+    return SCHED_V7_DECISION_POLICY_VERSION_MASK(SCHED_V7_POLICY_SWITCH_MASK |
+                                                 (kv_admission_cap ? SCHED_V7_POLICY_KV_ADMISSION_CAP : 0u));
 }
 
 SchedConfig sched_v7_default_config(uint32_t kv_precision) {
@@ -547,6 +548,10 @@ SchedStatus sched_v7_init(const SchedConfig* cfg, SchedEngine** out_eng) {
             // Full capacity up front: sequence creation and page growth then never allocate.
             eng->seqs[i].kv_pages.reserve(cfg->max_seq_pages);
             eng->seqs[i].pinned_prefix_nodes.reserve(cfg->max_seq_pages);
+        }
+        if (cfg->admission_context) {
+            eng->prefix_cache.known_pins.resize(eng->kv_pool.sharded_pages);
+            eng->prefix_cache.pin_visits.reserve(eng->kv_pool.total_pages);
         }
         eng->prefix_cache.match_scratch.reserve(cfg->max_seq_pages);
         eng->prefix_cache.reclaim_scan.reserve(eng->kv_pool.total_pages);
@@ -736,8 +741,15 @@ SchedStatus sched_v7_seq_create(
     eng->reclaim_all(eng->completed_epoch);
 
     // Check max_seq_pages bound
-    uint32_t total_max_pages = (prompt_len + max_new_tokens + SCHED_PAGE_TOKENS - 1u) >> SCHED_PAGE_SHIFT;
-    if (total_max_pages > eng->cfg.max_seq_pages) return SCHED_ERR_ADMISSION;
+    if (eng->cfg.admission_context) {
+        const auto status = sched_v7_check_acquire_capacity(eng, prompt_tokens, prompt_len, max_new_tokens,
+                                                            enable_prefix_cache);
+        if (status != SCHED_OK) return status;
+        max_new_tokens = sched_v7_serving_max_tokens(prompt_len, max_new_tokens, eng->cfg.admission_context);
+    } else {
+        uint32_t total_max_pages = (prompt_len + max_new_tokens + SCHED_PAGE_TOKENS - 1u) >> SCHED_PAGE_SHIFT;
+        if (total_max_pages > eng->cfg.max_seq_pages) return SCHED_ERR_ADMISSION;
+    }
 
     // Find a FREE sequence slot (SCHED_SEQ_RETIRED slots stay unavailable until GPU completion!)
     uint32_t sid = SCHED_INVALID_SEQ;

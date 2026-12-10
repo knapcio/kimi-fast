@@ -73,7 +73,12 @@ extern "C" {
 // are collective decisions.
 #define SCHED_V7_POLICY_SWITCH_MASK (((KIMI_REPL_HEAD_DEMOTE) ? 1u : 0u) | ((KIMI_PARTIAL_TIP_CACHE) ? 2u : 0u) | \
                                      ((KIMI_COALESCE_COLD_PREFIX) ? 4u : 0u))
-#define SCHED_V7_DECISION_POLICY_VERSION (((KIMI_WIDE_COPY_GATE) ? 8u : 9u) + (SCHED_V7_POLICY_SWITCH_MASK << 8u))
+// Bit 3, the run-time KV admission cap (KimiFastInitOptions.kv_admission_cap, kimi-serve --kv-admission-cap; default
+// off): native acquire guarantees KV growth through the request budget, including restore peaks. The engine reports
+// sched_v7_decision_policy_version(cap), which adds this bit to the compiled mask.
+#define SCHED_V7_POLICY_KV_ADMISSION_CAP 8u
+#define SCHED_V7_DECISION_POLICY_VERSION_MASK(mask) (((KIMI_WIDE_COPY_GATE) ? 8u : 9u) + ((mask) << 8u))
+#define SCHED_V7_DECISION_POLICY_VERSION SCHED_V7_DECISION_POLICY_VERSION_MASK(SCHED_V7_POLICY_SWITCH_MASK)
 //
 // One prefill pass per follow-up turn (compile time, `-DKIMI_PREFILL_ONE_PASS=0|1`, default 1; prefill_plan.h).
 // 1: once the rest of a sharded-path prompt fits in one chunk it runs as one forward pass, with the KDA checkpoints of
@@ -101,7 +106,8 @@ typedef enum SchedStatus {
     SCHED_ERR_CUDA        = -3,
     SCHED_ERR_ADMISSION   = -10,  // Explicit memory admission rejection (never OOMs GB10!)
     SCHED_ERR_NOT_FOUND   = -11,
-    SCHED_ERR_STATE       = -12
+    SCHED_ERR_STATE       = -12,
+    SCHED_ERR_KV_CAP      = -15   // The requested lifetime KV budget cannot be guaranteed (= KIMI_BATCH_ERR_KV_CAP)
 } SchedStatus;
 
 typedef enum SchedKvPrecision {
@@ -151,6 +157,7 @@ typedef struct SchedConfig {
     uint64_t model_precision_id;   // Exact model+precision fingerprint for prefix cache isolation
     uint32_t tree_log_decode;      // Caller consumes row logs and commits the accepted path
     uint32_t repl_kv_pages;        // Additional replicated physical pages per sharded rank
+    uint32_t admission_context;    // Serving KV cap context in tokens (zero disables the cap)
 } SchedConfig;
 
 typedef struct SchedMemUsage {
@@ -283,7 +290,9 @@ typedef struct SchedEngine SchedEngine;
 // ============================================================================
 // 1. Engine & Ownership Lifecycle
 // ============================================================================
-uint32_t sched_v7_decision_policy_version(void);
+// SCHED_V7_DECISION_POLICY_VERSION of the linked scheduler, with SCHED_V7_POLICY_KV_ADMISSION_CAP added when the
+// run-time KV admission cap is on (kv_admission_cap != 0).
+uint32_t sched_v7_decision_policy_version(uint32_t kv_admission_cap);
 SchedConfig sched_v7_default_config(uint32_t kv_precision);
 SchedStatus sched_v7_compute_physical_plan(const SchedConfig* cfg, SchedPhysicalPlan* out_plan);
 SchedStatus sched_v7_init(const SchedConfig* cfg, SchedEngine** out_eng);
@@ -317,6 +326,18 @@ SchedStatus sched_v7_seq_create(
     uint32_t enable_prefix_cache,
     uint32_t* out_seq_id,
     SchedPrefixMatch* out_prefix_match);
+
+// For an admitted prompt, prefill emits the first output before decode consumes another KV position.
+static inline uint32_t sched_v7_serving_max_tokens(uint32_t prompt_len, uint32_t requested, uint32_t context_limit) {
+    return requested ? requested : context_limit - prompt_len + 1u;
+}
+
+// Read-only at the serving acquire fence. Zero output limit charges KV through the engine's enforced context limit.
+SchedStatus sched_v7_check_acquire_capacity(SchedEngine* eng, const uint32_t* prompt,
+                                            uint32_t prompt_len, uint32_t max_tokens, uint32_t enable_prefix_cache);
+// Can an optional strict-owner restore occupy this many shards while incumbents keep their budgets?
+// prepare_restore checks the individual owner buckets.
+uint32_t sched_v7_restore_capacity_fits(SchedEngine* eng, uint32_t pages);
 
 // Cancels/finishes a sequence, immediately releasing its KV page refs and retiring its KDA root slot
 // safely at the current GPU epoch (zero leaks, zero in-flight reader corruption!).

@@ -38,20 +38,14 @@ jobs:
           cargo test --locked
 
   host-spec-tests:
-    name: Host-only Lossless Draft Booster Tests (no CUDA)
+    name: Host tests (no CUDA)
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Build and run spec_boost_v7 host tests (CUDA header stand-ins)
-        run: make -C spec_boost_v7 test_host HOST_STUBS=1
-
-      - name: Build and run dspark_tree host tests (CUDA header stand-ins)
-        run: make -C dspark_tree test_host HOST_STUBS=1
-
-      - name: Build and run host tests with a non-default C=1 horizon cost model
-        run: make test-host-horizon-variant
+      - name: Build and run host tests
+        run: make test-host
 
   code-guards:
     name: Static Code-Health & Env-Var Guards

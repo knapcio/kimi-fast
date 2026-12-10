@@ -2783,9 +2783,10 @@ static bool test_head_demotion() {
 }
 #endif
 
-template<uint32_t rows>
+template<uint32_t rows, bool last_shard = false>
 static bool test_logged_branching_commit() {
-    constexpr uint32_t first = rows - 3, layers = 2, width = SCHED_KDA_HEADS_TP6 * 128;
+    constexpr uint32_t lanes = last_shard ? 1 : 2;
+    constexpr uint32_t first = last_shard ? rows : rows - 3, layers = 2, width = SCHED_KDA_HEADS_TP6 * 128;
     auto accepted = [](uint32_t seq, uint32_t k) {
         if (seq) return k ? first + 2u : first;
         return rows == 7u && k == 2u ? 3u : k;
@@ -2806,7 +2807,9 @@ static bool test_logged_branching_commit() {
     SchedConfig cfg = sched_v7_default_config(SCHED_KV_BF16_EXACT);
     cfg.tree_log_decode = 1;
     cfg.world_size = 1;
-    cfg.kv_phys_pages = 8;
+    cfg.kv_phys_pages = last_shard ? 3 : 8;
+    cfg.repl_kv_pages = 0;
+    cfg.admission_context = last_shard ? 2 * SCHED_PAGE_TOKENS : 0;
     cfg.max_seq_pages = 8;
     cfg.num_kda_layers = layers;
     cfg.num_mla_layers = 1;
@@ -2822,7 +2825,8 @@ static bool test_logged_branching_commit() {
     for (uint32_t i = 0; i < 2; ++i) {
         std::vector<uint32_t> prompt(i ? 1 : SCHED_PAGE_TOKENS, i + 41);
         uint32_t slot, needed;
-        if (sched_v7_seq_create(raw, prompt.data(), prompt.size(), 128, i, 1, &ids[i], nullptr) != SCHED_OK ||
+        const uint32_t outputs = last_shard ? (i ? 1 : rows + 1) : 128;
+        if (sched_v7_seq_create(raw, prompt.data(), prompt.size(), outputs, i, 1, &ids[i], nullptr) != SCHED_OK ||
             sched_v7_c1_prepare_step(raw, ids[i], prompt.size(), 1, 1, &slot, &needed, 0) != SCHED_OK ||
             sched_v7_c1_finalize_step(raw, ids[i], nullptr, prompt.size(), 1, 1, slot, 0) != SCHED_OK) return false;
         roots[i] = slot;
@@ -2840,14 +2844,14 @@ static bool test_logged_branching_commit() {
     BatchedStepDescriptor batch{};
     uint32_t counts[SCHED_MAX_SEQS] = {};
     counts[ids[0]] = first;
-    counts[ids[1]] = 3;
+    counts[ids[1]] = rows - first;
     const int32_t* trees[SCHED_MAX_SEQS] = {};
     trees[ids[0]] = rows == 7 ? parents : nullptr;
     trees[ids[1]] = parents + first;
     const uint32_t* candidates[SCHED_MAX_SEQS] = {};
     candidates[ids[0]] = tokens;
     candidates[ids[1]] = tokens + first;
-    if (sched_v7_build_batch_active(raw, ids, 2, counts, trees, candidates, 1, 0.7f, &batch, 0) != SCHED_OK ||
+    if (sched_v7_build_batch_active(raw, ids, lanes, counts, trees, candidates, 1, 0.7f, &batch, 0) != SCHED_OK ||
         !batch.tree_log_decode || batch.num_rows != rows || raw->kda_pool.used_slots != slots_before + 1)
         return false;
     uint32_t reference[rows];
@@ -2858,7 +2862,7 @@ static bool test_logged_branching_commit() {
     TestDeviceBuffer<uint32_t> meta(12);
     TestDeviceBuffer<int32_t> d_parents(rows);
     d_parents.upload(parents, rows);
-    uint32_t params[12] = {ids[0], ids[1], 0, first, first, 3, 0, 1};
+    uint32_t params[12] = {ids[0], ids[1], 0, first, first, rows - first, 0, 1};
     meta.upload(params, 12);
     TestDeviceBuffer<float> logs(layers * stride / 4), y(rows * width), ref_y(rows * width);
     TestDeviceBuffer<__nv_bfloat16> history(layers * stride / 2), ref_out(rows * width);
@@ -2868,7 +2872,7 @@ static bool test_logged_branching_commit() {
         SyntheticKdaLayerWeights w;
         w.init(2811 + l);
         if (sched_v7_launch_batched_kda_tree_log(raw, meta.data, d_parents.data, meta.data + 2, meta.data + 4,
-                2, rows, l, acts.d_q, acts.d_k, acts.d_v, acts.d_g, acts.d_fb, acts.d_b,
+                lanes, rows, l, acts.d_q, acts.d_k, acts.d_v, acts.d_g, acts.d_fb, acts.d_b,
                 w.d_conv_q, w.d_conv_k, w.d_conv_v, w.d_dt_bias, w.d_a_log, w.d_o_norm,
                 y.data, acts.d_out, fp8.data, scales.data, logs.data + l * stride / 4,
                 history.data + l * stride / 2, 0) != SCHED_OK) return false;
@@ -2897,10 +2901,10 @@ static bool test_logged_branching_commit() {
         read_device_bytes(state(roots[0]), state_elems * 4) != pinned_state ||
         read_device_bytes(conv(roots[0]), conv_elems * 2) != pinned_conv) return false;
     SchedSeqCommitReq commits[2]{};
-    for (uint32_t i = 0; i < 2; ++i) {
+    for (uint32_t i = 0; i < lanes; ++i) {
         auto& c = commits[i];
         c.seq_id = ids[i];
-        c.accepted_count = i ? 2u : first - 1u;
+        c.accepted_count = last_shard ? rows : (i ? 2u : first - 1u);
         for (uint32_t k = 0; k < c.accepted_count; ++k) {
             uint32_t r = accepted(i, k);
             c.accepted_rows[k] = r;
@@ -2916,9 +2920,12 @@ static bool test_logged_branching_commit() {
             return false;
     }
     const SchedStagedKv kv{mla.data, dsa.data, rows};
-    if (sched_v7_commit_staged_batch(raw, &batch, commits, 2, 1, &kv, logs.data, history.data, stride, 0) != SCHED_OK)
+    if (last_shard && raw->kv_pool.free_count() != 1) return false;
+    if (sched_v7_commit_staged_batch(raw, &batch, commits, lanes, 1, &kv, logs.data, history.data, stride, 0) != SCHED_OK)
         return false;
-    for (uint32_t i = 0; i < 2; ++i) {
+    if (last_shard && (raw->kv_pool.free_count() || raw->seqs[ids[0]].committed_pos != SCHED_PAGE_TOKENS + rows))
+        return false;
+    for (uint32_t i = 0; i < lanes; ++i) {
         // The first sequence opens a page at commit. The second appends to its existing page.
         const auto& seq = raw->seqs[ids[i]];
         for (uint32_t k = 0; k < commits[i].accepted_count; ++k) {
@@ -5816,6 +5823,11 @@ int main(int argc, char** argv) {
 #if KIMI_COALESCE_COLD_PREFIX
     if (argc == 2 && std::strcmp(argv[1], "--cold-prefix") == 0) return test_cold_prefix_pairs(true) ? 0 : 1;
 #endif
+    if (argc == 2 && std::strcmp(argv[1], "--kv-admission") == 0) {
+        const bool ok = test_logged_branching_commit<64, true>();
+        std::printf("64-row last-shard logged commit: %s\n", ok ? "PASS" : "FAIL");
+        return ok ? 0 : 1;
+    }
 #if KIMI_REPL_HEAD_DEMOTE
     if (!test_head_demotion()) return 1;
 #endif
@@ -5846,7 +5858,7 @@ int main(int argc, char** argv) {
     if (!test_wide_admission_rollback()) { std::fprintf(stderr, "Wide admission rollback failed\n"); return 1; }
     if (!test_logged_branching_commit<7>() || !test_logged_branching_commit<24>() ||
         !test_logged_branching_commit<32>() || !test_logged_branching_commit<48>() ||
-        !test_logged_branching_commit<64>()) { std::fprintf(stderr, "Batched KDA log parity failed\n"); return 1; }
+        !test_logged_branching_commit<64>() || !test_logged_branching_commit<64, true>()) { std::fprintf(stderr, "Batched KDA log parity failed\n"); return 1; }
     if (!test_8_session_interleaved_equivalence()) return 1;
     if (!test_atomic_batch_commit_validation()) return 1;
     if (!test_prefix_tree_cache_exactness()) return 1;

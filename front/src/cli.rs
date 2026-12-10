@@ -22,6 +22,7 @@ pub struct Args {
     /// Opt-in LOSSY W4A8 / W6A8 dense decode weights (`--turbo`; the mix is the library's compile-time
     /// KIMI_TURBO_PROFILE); every rank must use the same value.
     pub enable_turbo: bool,
+    pub kv_admission_cap: bool,
     pub nvme_cache_dir: Option<PathBuf>,
     pub nvme_cache_max_gib: u64,
 }
@@ -69,6 +70,7 @@ impl Args {
         let mut enable_ec_mxfp8 = false;
         let mut enable_l2_prefetch = true;
         let mut enable_turbo = false;
+        let mut kv_admission_cap = false;
         let mut nvme_cache_dir: Option<PathBuf> = None;
         let mut nvme_cache_max_gib: u64 = 200;
 
@@ -131,6 +133,7 @@ impl Args {
                 "--ec-mxfp8" => enable_ec_mxfp8 = true,
                 "--no-l2-prefetch" => enable_l2_prefetch = false,
                 "--turbo" => enable_turbo = true,
+                "--kv-admission-cap" => kv_admission_cap = true,
                 "--nvme-cache-dir" => nvme_cache_dir = Some(PathBuf::from(next(&mut i, arg)?)),
                 "--nvme-cache-max-gib" => {
                     let v = next(&mut i, arg)?;
@@ -183,6 +186,7 @@ impl Args {
             enable_ec_mxfp8,
             enable_l2_prefetch,
             enable_turbo,
+            kv_admission_cap,
             nvme_cache_dir,
             nvme_cache_max_gib,
         })))
@@ -220,6 +224,7 @@ fn usage() -> String {
         "  --tree-budget <n>         Optional DSpark tree budget\n",
         "  --ec-mxfp8                [DEPRECATED, no-op] Ignored; engine uses raw L1 MXFP8\n",
         "  --no-l2-prefetch          Disable RDMA-wait L2 prefetch\n",
+        "  --kv-admission-cap        Guarantee KV capacity through each admitted output budget (all ranks)\n",
         "  --turbo                   Opt-in LOSSY W4A8/W6A8 dense decode weights (library build profile;\n",
         "                            MXFP4/MXFP6 x MXFP8; pass on every rank)\n",
         "  --nvme-cache-dir <path>   Opt-in L2 NVMe prefix cache directory (0700; default: disabled)\n",
@@ -298,13 +303,16 @@ mod tests {
     fn turbo_is_off_by_default_and_opt_in() {
         let args = Args::parse_from(&["--model".into(), "/tmp/model".into()]).unwrap();
         assert!(!args.enable_turbo);
+        assert!(!args.kv_admission_cap);
         let args = Args::parse_from(&[
             "--model".into(),
             "/tmp/model".into(),
             "--turbo".into(),
+            "--kv-admission-cap".into(),
         ])
         .unwrap();
         assert!(args.enable_turbo);
+        assert!(args.kv_admission_cap);
         match Args::parse_from_outcome(&["--help".into()]) {
             Ok(ParseOutcome::Help(text)) => assert!(text.contains("--turbo")),
             other => panic!("expected Help outcome, got {other:?}"),

@@ -112,6 +112,8 @@ STACK151_SIEVED_FLAGS   := -DKIMI_MLA_SMEM_PITCH17=1 -DKIMI_MLA_KEY_TILES=1 -DKI
 #        policy bit 1; StartupDigest use_prefill_v7 bit 3, in the NVMe fingerprint)
 #   make EXTRA_CXXFLAGS=-DKIMI_COALESCE_COLD_PREFIX=1 (capture shared KDA boundaries and queue cold followers through
 #        producer release; default 0; policy bit 2; sched_v7/cold_prefix.h)
+#   kimi-serve --kv-admission-cap (run time, every rank; KimiFastInitOptions.kv_admission_cap): acquire refuses a
+#        request whose lifetime KV budget cannot be guaranteed (HTTP 503); default off; policy bit 3
 #   make 'EXTRA_CXXFLAGS=$(P151_SERVING_FLAGS)' build/libkimi_fast.so
 P151_SERVING_FLAGS := -DKIMI_REPL_HEAD_DEMOTE=1 -DKIMI_PARTIAL_TIP_CACHE=1 -DKIMI_COALESCE_COLD_PREFIX=1
 # A change of EXTRA_CXXFLAGS rebuilds the objects (build/extra_cxxflags.stamp).
@@ -533,7 +535,7 @@ test-host-horizon-variant: | build
 test-host: build/test_z2b_mxfp8_codec_host build/host/test_wide_copy build/host/test_remote_kv_cache
 	$(MAKE) -C spec_boost_v7 test_host HOST_STUBS=1
 	$(MAKE) -C dspark_tree test_host HOST_STUBS=1
-	$(MAKE) -C sched_v7 test_host
+	$(MAKE) -C sched_v7 test_host HOST_STUBS=1
 	$(MAKE) -C nvme_cache_v8 test
 	./build/test_z2b_mxfp8_codec_host
 	./build/host/test_wide_copy

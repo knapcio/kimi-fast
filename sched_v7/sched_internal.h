@@ -98,10 +98,19 @@ struct PartialTip {
 };
 #endif
 
+struct PinVisit {
+    const PrefixNode* node;
+    uint32_t remaining;
+    uint32_t pins;
+};
+
 struct PrefixTreeCache {
 #if KIMI_PARTIAL_TIP_CACHE
     PartialTip tips[4]{};
 #endif
+    // Admission scratch, sized at initialization for a full radix tree.
+    std::vector<uint8_t> known_pins;
+    std::vector<PinVisit> pin_visits;
     uint64_t next_node_id = 1;
     uint64_t tick = 0;
     uint64_t last_thinned_node_id = 0;

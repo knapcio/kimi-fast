@@ -6,7 +6,9 @@
 #include "../sched_v7/prefill_plan.h"
 
 static_assert(SCHED_V7_PLAN_PAGE_TOKENS == SCHED_PAGE_TOKENS, "prefill_plan.h assumes the scheduler page size");
+static_assert(int32_t(SCHED_ERR_KV_CAP) == KIMI_BATCH_ERR_KV_CAP, "acquire passes the KV-cap refusal through unchanged");
 
+#include <cstddef>
 #include <memory>
 
 // Rank-0 trace of the first N speculative steps for draft A/Bs (`-DKIMI_SPEC_STEP_LOG=N`, default 0 = off): C=1
@@ -1055,6 +1057,7 @@ struct EngineInit {
                     sc.max_seq_pages   = eng->max_seq_pages;
                 }
             }
+            sc.admission_context = eng->kv_admission_cap ? eng->max_context_tokens : 0u;
             if (sched_v7_init(&sc, &eng->sched) != SCHED_OK) {
                 std::fprintf(stderr, "[kimi_fast r%u] sched_v7_init failed (pages=%u, kda_slots=%u, world=%u); batch ABI disabled\n",
                              cfg->rank, sc.kv_phys_pages, sc.kda_slab_slots, sc.world_size);
@@ -1221,7 +1224,7 @@ struct EngineInit {
         local_d.horizon_row_ms_bits        = hb.row_ms;
         local_d.horizon_turbo_step_ms_bits = hb.turbo_step_ms;
         local_d.horizon_turbo_row_ms_bits  = hb.turbo_row_ms;
-        local_d.sched_policy_version       = sched_v7_decision_policy_version();
+        local_d.sched_policy_version       = sched_v7_decision_policy_version(eng->kv_admission_cap ? 1u : 0u);
         // Request validation and copy limits use the logical limit; the page table bounds every sequence.
         local_d.max_context_tokens         = eng->max_context_tokens;
         local_d.max_seq_pages              = eng->max_seq_pages;
@@ -1630,8 +1633,8 @@ struct EngineInit {
 }  // namespace
 
 // Shared body of kimi_fast_init and kimi_fast_init_v2. The engine never interprets KimiFastConfig padding;
-// every option outside its named fields arrives explicitly through `enable_turbo`.
-static KimiFastStatus kimi_fast_init_impl(const KimiFastConfig* cfg, uint32_t enable_turbo,
+// versioned options are validated before initialization.
+static KimiFastStatus kimi_fast_init_impl(const KimiFastConfig* cfg, uint32_t enable_turbo, bool kv_admission_cap,
                                           KimiFastHandle** out_handle) {
     kimi::KimiEngine* eng = nullptr;
     try {
@@ -1642,6 +1645,7 @@ static KimiFastStatus kimi_fast_init_impl(const KimiFastConfig* cfg, uint32_t en
         eng = new (std::nothrow) kimi::KimiEngine();
         if (!eng) return KIMI_FAST_ERR_OOM;
         eng->cfg = *cfg;
+        eng->kv_admission_cap = kv_admission_cap;
         EngineInit init{eng, cfg, enable_turbo};
         // Allocated before the final startup vote (reserve_copy_arena), which then also covers it.
         std::unique_ptr<KimiFastHandle> h(new (std::nothrow) KimiFastHandle{eng});
@@ -1693,18 +1697,22 @@ static KimiFastStatus kimi_fast_init_impl(const KimiFastConfig* cfg, uint32_t en
 extern "C" {
 
 KimiFastStatus kimi_fast_init(const KimiFastConfig* cfg, KimiFastHandle** out_handle) {
-    return kimi_fast_init_impl(cfg, 0u, out_handle);
+    return kimi_fast_init_impl(cfg, 0u, false, out_handle);
 }
 
 KimiFastStatus kimi_fast_init_v2(const KimiFastConfig* cfg, const KimiFastInitOptions* opts,
                                  KimiFastHandle** out_handle) {
-    if (!opts || opts->struct_size != sizeof(KimiFastInitOptions) || opts->enable_turbo > 1u) {
-        std::fprintf(stderr, "[kimi_fast] kimi_fast_init_v2: invalid options (struct_size=%u, expected %zu; "
-                     "enable_turbo=%u, expected 0 or 1)\n",
-                     opts ? opts->struct_size : 0u, sizeof(KimiFastInitOptions), opts ? opts->enable_turbo : 0u);
+    // The options struct without kv_admission_cap (the original layout) is accepted with the cap off.
+    const uint32_t cap = (opts && opts->struct_size == sizeof(KimiFastInitOptions)) ? opts->kv_admission_cap : 0u;
+    if (!opts || (opts->struct_size != offsetof(KimiFastInitOptions, kv_admission_cap) &&
+                  opts->struct_size != sizeof(KimiFastInitOptions)) || opts->enable_turbo > 1u || cap > 1u) {
+        std::fprintf(stderr, "[kimi_fast] kimi_fast_init_v2: invalid options (struct_size=%u, expected %zu or %zu; "
+                     "enable_turbo=%u, kv_admission_cap=%u, expected 0 or 1)\n",
+                     opts ? opts->struct_size : 0u, offsetof(KimiFastInitOptions, kv_admission_cap),
+                     sizeof(KimiFastInitOptions), opts ? opts->enable_turbo : 0u, cap);
         return KIMI_FAST_ERR_INVALID_ARG;
     }
-    return kimi_fast_init_impl(cfg, opts->enable_turbo, out_handle);
+    return kimi_fast_init_impl(cfg, opts->enable_turbo, cap != 0u, out_handle);
 }
 
 namespace {
@@ -3373,7 +3381,8 @@ int32_t exec_batch_acquire_local(
     m.temp              = temp;
     m.top_p             = top_p;
     m.seed              = seed;
-    m.max_tokens        = max_tokens;
+    m.max_tokens        = eng->kv_admission_cap
+        ? sched_v7_serving_max_tokens(n_prompt, max_tokens, eng->max_context_tokens) : max_tokens;
     m.generated         = 0u;
     m.prefix_hit_tokens = pm.matched_tokens;
     m.prefill_pos       = pm.matched_tokens;
@@ -5628,7 +5637,8 @@ KimiFastStatus kimi_fast_run_follower(KimiFastHandle* h) {
 #if KIMI_COALESCE_COLD_PREFIX
             if (arc == KIMI_BATCH_ERR_PREFIX_WAIT) continue;
 #endif
-            if (arc != KIMI_BATCH_OK && arc != KIMI_BATCH_ERR_ADMISSION && arc != KIMI_BATCH_ERR_HOST_OOM) {
+            if (arc != KIMI_BATCH_OK && arc != KIMI_BATCH_ERR_ADMISSION &&
+                arc != KIMI_BATCH_ERR_KV_CAP && arc != KIMI_BATCH_ERR_HOST_OOM) {
                 std::fprintf(stderr, "[kimi_fast r%u] follower CTRL_BATCH_ACQUIRE failed: arc=%d (n_prompt=%u max_tokens=%u)\n",
                              eng->cfg.rank, arc, hdr.n_prompt, hdr.max_tokens);
                 return KIMI_FAST_ERR_CUDA;
@@ -5804,6 +5814,10 @@ int32_t kimi_fast_batch_step_wide(
         uint32_t sid = active_seqs[i];
         if (sid >= SCHED_MAX_SEQS || !eng->batch_seqs[sid].active) {
             return KIMI_BATCH_ERR_NOT_FOUND;
+        }
+        // A finished handle still owns its pages until release. Reject before issuing CTRL_BATCH_STEP.
+        if (eng->kv_admission_cap && eng->batch_seqs[sid].generated >= eng->batch_seqs[sid].max_tokens) {
+            return KIMI_BATCH_ERR_STATE;
         }
         if (seen_seq[sid] != 0u) {
             return KIMI_BATCH_ERR_INVALID_ARG;
