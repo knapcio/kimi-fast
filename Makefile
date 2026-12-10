@@ -110,8 +110,10 @@ STACK151_SIEVED_FLAGS   := -DKIMI_MLA_SMEM_PITCH17=1 -DKIMI_MLA_KEY_TILES=1 -DKI
 #        policy bit 0)
 #   make EXTRA_CXXFLAGS=-DKIMI_PARTIAL_TIP_CACHE=1  (reuse released partial KV pages and KDA roots, four tips; default 0;
 #        policy bit 1; StartupDigest use_prefill_v7 bit 3, in the NVMe fingerprint)
+#   make EXTRA_CXXFLAGS=-DKIMI_COALESCE_COLD_PREFIX=1 (capture shared KDA boundaries and queue cold followers through
+#        producer release; default 0; policy bit 2; sched_v7/cold_prefix.h)
 #   make 'EXTRA_CXXFLAGS=$(P151_SERVING_FLAGS)' build/libkimi_fast.so
-P151_SERVING_FLAGS := -DKIMI_REPL_HEAD_DEMOTE=1 -DKIMI_PARTIAL_TIP_CACHE=1
+P151_SERVING_FLAGS := -DKIMI_REPL_HEAD_DEMOTE=1 -DKIMI_PARTIAL_TIP_CACHE=1 -DKIMI_COALESCE_COLD_PREFIX=1
 # A change of EXTRA_CXXFLAGS rebuilds the objects (build/extra_cxxflags.stamp).
 EXTRA_CXXFLAGS ?=
 NVCCFLAGS += $(EXTRA_CXXFLAGS)
@@ -203,7 +205,7 @@ SUB_EXTRA = EXTRA_CXXFLAGS="$(EXTRA_CXXFLAGS)"
 src/engine_api.o src/engine_batch.o src/engine_decode.o src/engine_prefill.o: spec_boost_v7/copy_index.hpp spec_boost_v7/seq_irls.hpp \
 	spec_boost_v7/c1_draft_prime.hpp spec_boost_v7/session_history.hpp spec_boost_v7/seq_sam.hpp src/engine_state.h \
 	src/startup_digest.h src/remote_kv_cache.h src/uu_bitmap.h
-src/engine_api.o: sched_v7/prefill_plan.h spec_boost_v7/spec_horizon.hpp dspark_tree/dspark_passes.h
+src/engine_api.o: sched_v7/prefill_plan.h sched_v7/cold_prefix.h spec_boost_v7/spec_horizon.hpp dspark_tree/dspark_passes.h
 src/engine_batch.o: src/uu_overlap_probe.h src/uu_union.cuh
 
 # Always recurses: dspark_tree keeps its own flag stamp, so an archive built standalone with other EXTRA_CXXFLAGS is
@@ -231,7 +233,7 @@ $(PACK_LIB): pack_v6/kimi_pack_v6.h pack_v6/kimi_packer_v6.cpp pack_v6/kimi_fast
 	$(MAKE) -C pack_v6 CUDA_HOME="$(CUDA_HOME)" NVCC="$(NVCC)" CUDA_INC="$(CUDA_INC)" CUDA_LIB="$(CUDA_LIB)" libkimi_pack_v6.a
 
 # The Tree-DFS schedule switches also reach the batched Tree-KDA in sched_v7, which keeps its own flag stamp.
-$(SCHED_LIB): FORCE include/kimi_ptx.cuh include/kimi_fast.h include/kimi_kda_tree.cuh include/kimi_kda_tree_dfs.cuh include/kimi_kernels.cuh sched_v7/sched_page.h sched_v7/sched_v7.h sched_v7/sched_internal.h sched_v7/seq_pool.cpp sched_v7/prefix_cache.cpp sched_v7/batch_sched.cpp sched_v7/batched_kda_swap.cu
+$(SCHED_LIB): FORCE sched_v7/cold_prefix.h include/kimi_ptx.cuh include/kimi_fast.h include/kimi_kda_tree.cuh include/kimi_kda_tree_dfs.cuh include/kimi_kernels.cuh sched_v7/sched_page.h sched_v7/sched_v7.h sched_v7/sched_internal.h sched_v7/seq_pool.cpp sched_v7/prefix_cache.cpp sched_v7/batch_sched.cpp sched_v7/batched_kda_swap.cu
 	$(MAKE) -C sched_v7 CUDA_HOME="$(CUDA_HOME)" NVCC="$(NVCC)" CUDA_INC="$(CUDA_INC)" CUDA_LIB="$(CUDA_LIB)" $(SUB_EXTRA) libkimi_sched_v7.a
 
 $(NVME_CACHE_LIB): nvme_cache_v8/kimi_nvme_cache.h nvme_cache_v8/nvme_cache.cpp
@@ -383,7 +385,8 @@ CHECK_CMD = python3 scripts/check_invariants.py \
 	$(if $(filter 1,$(REQUIRE_GOLDEN)),--require-golden,) \
 	$(CHECK_FLAGS)
 
-# build/test_v8_batch is built (not run: it needs model files) so its calls keep matching the engine's signatures.
+# build/test_v8_batch is built so its calls keep matching the engine's signatures; it runs (it needs model files) only
+# for the model-backed cold-prefix case of builds with KIMI_COALESCE_COLD_PREFIX.
 test-unit-build: build/test_gumbel_golden build/test_kda_ares_parity build/test_uu_union build/test_wide_single_read build/test_turbo_nvfp4 \
 		build/probe_turbo_w6a8_layout build/test_turbo_w6a8 \
 		build/test_z2b_mxfp8_codec_host build/test_z2b_mxfp8_parity build/test_gb10_carveout build/test_v8_batch \
@@ -449,6 +452,7 @@ test-unit: test-unit-build
 	run_step "sched_v7/test_repl_head_sched_host" ./sched_v7/test_repl_head_sched_host; \
 	run_step "sched_v7/test_onepass_sched_host" ./sched_v7/test_onepass_sched_host; \
 	run_step "sched_v7/test_sched_v7" ./sched_v7/test_sched_v7 $(if $(filter 1,$(REQUIRE_TAIL_PAGES)),--require-tail-pages,); \
+	$(if $(filter -DKIMI_COALESCE_COLD_PREFIX=1,$(EXTRA_CXXFLAGS)),run_step "engine cold prefix" env KIMI_FAST_MODEL="$(MODEL_DIR)" ./build/test_v8_batch --cold-prefix;) \
 	run_step "nvme_cache_v8/test_nvme_cache" ./nvme_cache_v8/test_nvme_cache; \
 	if [ -f "$(MODEL_DIR)/dense/exlr8-dense-003.safetensors" ]; then \
 		run_step "ctx_v6/test_ctx_v6" ./ctx_v6/test_ctx_v6 "$(MODEL_DIR)/dense/exlr8-dense-003.safetensors"; \

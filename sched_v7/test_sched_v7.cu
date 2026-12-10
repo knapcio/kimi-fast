@@ -747,6 +747,62 @@ static bool test_atomic_batch_commit_validation() {
 // ============================================================================
 // TEST 2: Exact Prefix-Tree Cache Hit (4K Shared Prefix, 4 Agents) vs Cold Prefill
 // ============================================================================
+#if KIMI_COALESCE_COLD_PREFIX
+static bool run_prefix_batch(SchedEngine* eng, BatchActs& acts, SyntheticKdaLayerWeights* lw,
+                             uint32_t kda_layers, uint32_t mla_layers, uint32_t insert_cache) {
+    BatchedStepDescriptor batch{};
+    if (sched_v7_build_batch(eng, nullptr, nullptr, nullptr, 64u, 0.7f, &batch, 0) != SCHED_OK) {
+        return false;
+    }
+    if (batch.num_rows == 0u) return false;
+    acts.fill_for_batch(batch);
+    for (uint32_t l = 0; l < kda_layers; l++) {
+        if (sched_v7_launch_batched_kda_layer(
+            eng, &batch, l, acts.d_q, acts.d_k, acts.d_v, acts.d_g,
+            acts.d_fb, acts.d_b, lw[l].d_conv_q, lw[l].d_conv_k, lw[l].d_conv_v,
+            lw[l].d_dt_bias, lw[l].d_a_log, lw[l].d_o_norm, acts.d_out, 0) != SCHED_OK) return false;
+    }
+    std::vector<uint32_t> kv_r, kv_p, kv_o;
+    std::vector<SchedSeqCommitReq> cms;
+    for (uint32_t si = 0; si < batch.num_seqs; si++) {
+        const auto& slc = batch.seqs[si];
+        SchedSeqCommitReq cm{};
+        cm.seq_id = slc.seq_id;
+        if (slc.is_prefill) {
+            cm.accepted_count = slc.row_count;
+            cm.winning_kda_slot = batch.rows[slc.row_start + slc.row_count - 1u].kda_out_slot;
+            for (uint32_t k = 0; k < slc.row_count; k++) {
+                uint32_t br = slc.row_start + k;
+                cm.accepted_rows[k]   = br;
+                cm.accepted_tokens[k] = batch.rows[br].token_id;
+                kv_r.push_back(br);
+                kv_p.push_back(batch.rows[br].kv_phys_page);
+                kv_o.push_back(batch.rows[br].kv_page_off);
+            }
+        } else {
+            // Already finished prefill: no-op commit so decode state stays at exact end of prompt!
+            cm.accepted_count = 0u;
+            cm.winning_kda_slot = SCHED_INVALID_SLOT;
+        }
+        cms.push_back(cm);
+    }
+    if (!kv_r.empty()) {
+        for (uint32_t ml = 0; ml < mla_layers; ml++) {
+            if (sched_v7_launch_batched_mla_kv_write(
+                    eng, ml, acts.d_mla_kv, kv_r.data(), kv_p.data(), kv_o.data(), uint32_t(kv_r.size()), 0)
+                != SCHED_OK) return false;
+        }
+    }
+    if (sched_v7_commit_batch(eng, &batch, cms.data(), uint32_t(cms.size()), insert_cache, 0) != SCHED_OK) {
+        return false;
+    }
+    if (cudaDeviceSynchronize() != cudaSuccess) return false;
+    sched_v7_reclaim_retired_slots(eng, batch.step_epoch);
+    return true;
+}
+
+#endif
+
 static bool test_prefix_tree_cache_exactness() {
     std::printf("\n=== [TEST 2] Exact Prefix-Tree Cache (4 Agents x 4K Shared Prefix) vs Cold Prefill ===\n");
     const uint32_t KDA_L = 2u;
@@ -5635,16 +5691,135 @@ bool test_partial_tip_gpu() {
 }  // namespace
 #endif
 
+#if KIMI_COALESCE_COLD_PREFIX
+struct PrefixPairShape {
+    uint32_t reusable, leader_tail, follower_tail;
+    bool identical;
+};
+
+enum class PrefixPairMode { eager, coalesced, serial };
+
+// In the first two modes both requests arrive before the first scheduler step. The eager run creates both
+// sequences immediately. The coalesced run retries admission at chunk boundaries.
+static bool run_prefix_pair(PrefixPairShape shape, PrefixPairMode mode, BatchActs& acts,
+                            SyntheticKdaLayerWeights& weights, double& elapsed,
+                            std::array<SeqGpuSnapshot, 2>* snapshots) {
+    const uint32_t shared = shape.reusable;
+    auto cfg = sched_v7_default_config(SCHED_KV_BF16_EXACT);
+    cfg.world_size = cfg.num_mla_layers = cfg.num_kda_layers = 1u;
+    cfg.max_seqs = 2u;
+    cfg.max_seq_pages = (shared + std::max(shape.leader_tail, shape.follower_tail)) / SCHED_PAGE_TOKENS + 2u;
+    cfg.kv_phys_pages = 2u * cfg.max_seq_pages;
+    cfg.kda_slab_slots = 64u;
+    SchedEngine* eng = nullptr;
+    if (sched_v7_init(&cfg, &eng) != SCHED_OK) return false;
+    std::unique_ptr<SchedEngine, decltype(&sched_v7_free)> owner(eng, sched_v7_free);
+    std::vector<uint32_t> leader(shared + shape.leader_tail), follower;
+    for (uint32_t i = 0; i < leader.size(); ++i) leader[i] = uint32_t(splitmix64(i) % 40000u);
+    follower = leader;
+    follower.resize(shared + shape.follower_tail, 42u);
+    if (!shape.identical) follower[shared] = 40001u;
+    uint32_t ids[2] = {SCHED_INVALID_SEQ, SCHED_INVALID_SEQ};
+    auto start = std::chrono::steady_clock::now();
+    if (sched_v7_seq_create(eng, leader.data(), leader.size(), 1u, 1u, 1u, &ids[0], nullptr) != SCHED_OK)
+        return false;
+    bool waited = false;
+    bool leader_released = false;
+    uint32_t steps = 0u;
+    for (; steps <= leader.size() + follower.size(); ++steps) {
+        if ((mode == PrefixPairMode::serial || (mode == PrefixPairMode::coalesced && waited)) &&
+            !leader_released && eng->seqs[ids[0]].state == SCHED_SEQ_DECODE) {
+            if (snapshots) (*snapshots)[0] = capture_seq_snapshot(eng, ids[0], 1u, 1u);
+            if (sched_v7_seq_release(eng, ids[0], 0) != SCHED_OK || cudaDeviceSynchronize() != cudaSuccess)
+                return false;
+            sched_v7_reclaim_retired_slots(eng, sched_v7_current_epoch(eng));
+            leader_released = true;
+        }
+        if (ids[1] == SCHED_INVALID_SEQ && (mode != PrefixPairMode::serial || leader_released)) {
+            if (mode == PrefixPairMode::coalesced &&
+                sched_v7_cold_prefix_producer(eng, follower.data(), follower.size()) != SCHED_INVALID_SEQ) {
+                waited = true;
+            } else {
+                SchedPrefixMatch pm{};
+                if (sched_v7_seq_create(eng, follower.data(), follower.size(), 1u, 2u, 1u, &ids[1], &pm)
+                    != SCHED_OK || pm.matched_tokens != (mode == PrefixPairMode::eager ? 0u : shared)) return false;
+            }
+        }
+        if (ids[1] != SCHED_INVALID_SEQ && (leader_released || eng->seqs[ids[0]].state == SCHED_SEQ_DECODE) &&
+            eng->seqs[ids[1]].state == SCHED_SEQ_DECODE) break;
+        if (!run_prefix_batch(eng, acts, &weights, 1u, 1u, 1u)) return false;
+    }
+    elapsed = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - start).count();
+    if (steps > leader.size() + follower.size() || waited != (mode == PrefixPairMode::coalesced && shared != 0u)) return false;
+    if (snapshots) {
+        for (unsigned i = leader_released ? 1u : 0u; i < 2; ++i) {
+            (*snapshots)[i] = capture_seq_snapshot(eng, ids[i], 1u, 1u);
+        }
+    }
+    return cudaGetLastError() == cudaSuccess;
+}
+
+static bool test_cold_prefix_pairs(bool timing) {
+    SyntheticKdaLayerWeights weights{};
+    BatchActs acts{};
+    weights.init(173u);
+    acts.init();
+    const PrefixPairShape shapes[] = {
+        {0u, 257u, 257u, false}, {256u, 17u, 33u, false}, {256u, 256u, 256u, true},
+        {1536u, 17u, 33u, false}, {4096u, 17u, 33u, false},
+    };
+    for (auto shape : shapes) {
+        std::array<double, 15> eager{}, coalesced{};
+        for (int run = -3; run < (timing ? 15 : -2); ++run) {
+            std::array<SeqGpuSnapshot, 2> old_state{}, new_state{};
+            double t0, t1;
+            if (!run_prefix_pair(shape, PrefixPairMode::eager, acts, weights, t0, run == -3 ? &old_state : nullptr) ||
+                !run_prefix_pair(shape, PrefixPairMode::coalesced, acts, weights, t1, run == -3 ? &new_state : nullptr)) return false;
+            if (run == -3) {
+                std::array<SeqGpuSnapshot, 2> serial{};
+                double unused;
+                if (!run_prefix_pair(shape, PrefixPairMode::serial, acts, weights, unused, &serial)) return false;
+                for (const auto* pair : {&old_state, &new_state}) {
+                    for (unsigned i = 0; i < 2; ++i) {
+                        if ((*pair)[i].kda_state_bits != serial[i].kda_state_bits ||
+                            (*pair)[i].kda_conv_bits != serial[i].kda_conv_bits ||
+                            (*pair)[i].mla_kv_bits != serial[i].mla_kv_bits) return false;
+                    }
+                }
+            }
+            if (run >= 0) { eager[run] = t0; coalesced[run] = t1; }
+        }
+        if (!timing) continue;
+        std::sort(eager.begin(), eager.end());
+        std::sort(coalesced.begin(), coalesced.end());
+        std::printf("[cold-prefix] prompts=%u,%u identical=%u skipped=%u eager_us=%.1f coalesced_us=%.1f state_diffs=0\n",
+                    shape.reusable + shape.leader_tail, shape.reusable + shape.follower_tail,
+                    unsigned(shape.identical), shape.reusable, eager[7], coalesced[7]);
+    }
+    acts.free();
+    weights.free();
+    return true;
+}
+#endif
+
 int main(int argc, char** argv) {
+    // Focused runs of one switch's GPU test; without an option every built test runs below.
 #if KIMI_REPL_HEAD_DEMOTE
     if (argc == 2 && std::strcmp(argv[1], "--head-demote") == 0) {
         bool skipped = false;
         return test_head_demotion() && kv64_run_case({"2M", 8192u, 1366u}, &skipped) && !skipped ? 0 : 1;
     }
-    if (!test_head_demotion()) return 1;
 #endif
 #if KIMI_PARTIAL_TIP_CACHE
     if (argc == 2 && std::strcmp(argv[1], "--partial-tip") == 0) return test_partial_tip_gpu() ? 0 : 1;
+#endif
+#if KIMI_COALESCE_COLD_PREFIX
+    if (argc == 2 && std::strcmp(argv[1], "--cold-prefix") == 0) return test_cold_prefix_pairs(true) ? 0 : 1;
+#endif
+#if KIMI_REPL_HEAD_DEMOTE
+    if (!test_head_demotion()) return 1;
+#endif
+#if KIMI_PARTIAL_TIP_CACHE
     if (!test_partial_tip_gpu()) return 1;
 #endif
     // --require-tail-pages: Test 6 must execute both pool sizes; a skip for lack of GPU memory fails.
@@ -5675,6 +5850,9 @@ int main(int argc, char** argv) {
     if (!test_8_session_interleaved_equivalence()) return 1;
     if (!test_atomic_batch_commit_validation()) return 1;
     if (!test_prefix_tree_cache_exactness()) return 1;
+#if KIMI_COALESCE_COLD_PREFIX
+    if (!test_cold_prefix_pairs(false)) return 1;
+#endif
     if (!test_physical_slabs_and_retirement()) return 1;
     if (!test_admission_and_stress_soak()) return 1;
     if (!test_inplace_kda_splitv_and_fast_c1_commit()) return 1;

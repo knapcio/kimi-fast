@@ -19,6 +19,7 @@ pub const KIMI_BATCH_ERR_NOT_FOUND: i32 = -11;
 /// A rank could not allocate host memory for one request; every rank rejected it before creating
 /// any state, so the engine stays healthy.
 pub const KIMI_BATCH_ERR_HOST_OOM: i32 = -13;
+const KIMI_BATCH_ERR_PREFIX_WAIT: i32 = -14;
 /// Error text for a request rejected with `KIMI_BATCH_ERR_HOST_OOM` (HTTP 503).
 pub const HOST_OOM_REJECTED: &str =
     "engine could not allocate host memory for this request; retry later";
@@ -782,6 +783,8 @@ struct PendingBatchReq {
     hold: Option<SubmitHold>,
     /// Set while the request waits for capacity after a rejected admission.
     gate: Option<AdmissionGate>,
+    /// Producer slot, prefill position and release count at the last prefix wait.
+    prefix_wait: Option<(u32, u32, u64)>,
     /// Later requests admitted ahead of this one while it waited for capacity.
     bypassed: u32,
 }
@@ -825,18 +828,24 @@ impl AdmissionGate {
 /// Chooses which request to try: `head` (the request due next) when it may be tried, else the
 /// first of the next `ADMISSION_LOOKAHEAD` requests that may, unless `head` has already been
 /// bypassed `MAX_ADMISSION_BYPASSES` times.
-fn choose_ready(len: usize, head: usize, ready: impl Fn(usize) -> bool, head_bypassed: u32) -> Option<usize> {
+fn choose_ready(
+    mut candidates: impl Iterator<Item = usize>,
+    ready: impl Fn(usize) -> bool,
+    head_bypassed: u32,
+) -> Option<usize> {
+    let head = candidates.next()?;
     if ready(head) {
         return Some(head);
     }
     if head_bypassed >= MAX_ADMISSION_BYPASSES {
         return None;
     }
-    (head + 1..len.min(head + 1 + ADMISSION_LOOKAHEAD)).find(|&i| ready(i))
+    candidates.take(ADMISSION_LOOKAHEAD).find(|&i| ready(i))
 }
 
 struct ActiveBatchSeq {
     seq_id: u32,
+    prefill_pos: u32,
     max_tokens: usize,
     stop_ids: Vec<u32>,
     top_logprobs: Option<usize>,
@@ -1023,6 +1032,7 @@ impl BatchScheduler {
             priority,
             hold,
             gate: None,
+            prefix_wait: None,
             bypassed: 0,
         };
         g.push(req);
@@ -1128,6 +1138,9 @@ fn route_step_result(
     if let Err(e) = check_step_result(res, tail.len()) {
         eprintln!("kimi-serve: {e}");
         return fail_seq(seq, e);
+    }
+    if !seq.emitted_any {
+        seq.prefill_pos = res.kv_pos;
     }
     let drafted = u64::from(res.drafted_tokens);
     let accepted_draft = u64::from(res.accepted_draft_tokens);
@@ -1268,14 +1281,19 @@ fn admit_pending(
     let force = active.is_empty();
     // 3. Admit pending requests up to `max_concurrency` (counting unreleased zombie slots!).
     while active.len() + zombie_releases.len() < max_concurrency {
-        let Some(head) = pick_admission(pending.iter().map(|r| r.priority), *consecutive_priority)
+        let eligible = pending.iter().enumerate().filter(|(_, req)| {
+            req.prefix_wait.is_none_or(|(sid, pos, at_release)| {
+                released != at_release || !active.iter().any(|s| s.seq_id == sid && s.prefill_pos == pos)
+            })
+        });
+        let Some(head_pos) = pick_admission(eligible.clone().map(|(_, r)| r.priority), *consecutive_priority)
         else {
             break;
         };
+        let Some((head, head_req)) = eligible.clone().nth(head_pos) else { break };
         let ready = |i: usize| force || pending[i].gate.is_none_or(|g| g.is_open(released, now));
-        let Some(idx) = choose_ready(pending.len(), head, ready, pending[head].bypassed) else {
-            break;
-        };
+        let indices = eligible.skip(head_pos).map(|(i, _)| i);
+        let Some(idx) = choose_ready(indices, ready, head_req.bypassed) else { break };
         let Some(mut req) = pending.remove(idx) else {
             break;
         };
@@ -1362,6 +1380,7 @@ fn admit_pending(
             };
             active.push(ActiveBatchSeq {
                 seq_id,
+                prefill_pos: prefix_hit,
                 max_tokens: req.params.max_tokens.max(1),
                 stop_ids: req.params.stop_ids,
                 top_logprobs: req.params.top_logprobs,
@@ -1374,6 +1393,12 @@ fn admit_pending(
                 undelivered_done: None,
                 _hold: req.hold,
             });
+        } else if rc == KIMI_BATCH_ERR_PREFIX_WAIT
+            && let Some(producer) = active.iter().find(|seq| seq.seq_id == seq_id)
+        {
+            req.prefix_wait = Some((seq_id, producer.prefill_pos, released));
+            req.gate = None;
+            pending.insert(idx, req);
         } else if rc == KIMI_BATCH_ERR_HOST_OOM {
             let _ = req.tx.try_send(BatchEvent::Error(HOST_OOM_REJECTED.into()));
         } else if active.is_empty() && rc == KIMI_BATCH_ERR_ADMISSION {
@@ -2864,6 +2889,7 @@ mod tests {
 
         fn finished_seq(tx: tokio_mpsc::Sender<BatchEvent>) -> (ActiveBatchSeq, bool) {
             let mut seq = ActiveBatchSeq {
+                prefill_pos: 0,
                 seq_id: 0,
                 max_tokens: 8,
                 stop_ids: Vec::new(),
@@ -2963,6 +2989,7 @@ mod tests {
                     priority: false,
                     hold: None,
                     gate: None,
+                    prefix_wait: None,
                     bypassed: 0,
                 });
                 waiting.push(Some((rx, cancel)));
@@ -3031,6 +3058,7 @@ mod tests {
 
         fn active_seq(tx: tokio_mpsc::Sender<BatchEvent>, top_logprobs: Option<usize>) -> ActiveBatchSeq {
             ActiveBatchSeq {
+                prefill_pos: 0,
                 seq_id: 3,
                 max_tokens: 64,
                 stop_ids: Vec::new(),
@@ -3160,6 +3188,77 @@ mod tests {
         }
 
         #[test]
+        fn follower_retries_acquire_and_reports_only_the_published_hit() {
+            #[derive(Default)]
+            struct Producer { calls: u32, published: bool }
+            unsafe extern "C" fn acquire(
+                h: *mut KimiFastHandle, _: *const u32, _: u32, seed: u64, _: f32, _: f32,
+                _: u32, sid: *mut u32, hit: *mut u32,
+            ) -> i32 {
+                let state = unsafe { &mut *h.cast::<Producer>() };
+                state.calls += 1;
+                if seed == 12 && !state.published {
+                    unsafe { *sid = 0 };
+                    return KIMI_BATCH_ERR_PREFIX_WAIT;
+                }
+                unsafe {
+                    *sid = (seed - 11) as u32;
+                    *hit = if seed == 12 { 256 } else { 0 };
+                }
+                0
+            }
+            let mut producer = Producer::default();
+            let lib = batch_capable_lib();
+            let vt = BatchVtable { seq_acquire: acquire, ..lib.batch.unwrap() };
+            let guard = HandleGuard {
+                lib, handle: (&raw mut producer).cast(), step_seq: 0,
+                last_single_top_logprobs: 0, greedy_sampling_set: false,
+            };
+            let mut pending = VecDeque::new();
+            let mut clients = Vec::new();
+            for seed in [11, 12, 13] {
+                let (tx, rx) = tokio_mpsc::channel(2);
+                pending.push_back(PendingBatchReq {
+                    params: BatchGenParams {
+                        prompt: vec![if seed == 13 { 2 } else { 1 }; 257], max_tokens: 1, stop_ids: vec![], seed,
+                        temperature: 0.0, top_p: 1.0, top_logprobs: None,
+                    },
+                    tx, cancel: Arc::new(AtomicBool::new(false)), priority: false,
+                    hold: None, gate: None, prefix_wait: None, bypassed: 0,
+                });
+                clients.push(rx);
+            }
+            let mut active = Vec::new();
+            let healthy = AtomicBool::new(true);
+            let counters = PrefixCacheCounters::default();
+            let mut consecutive = 0;
+            let mut admit = |active: &mut Vec<_>, pending: &mut VecDeque<_>| {
+                admit_pending(&guard, vt, 3, active, pending, &mut Vec::new(), &healthy, &counters,
+                              &|_, _| panic!("unexpected release"), &mut consecutive, 0);
+            };
+            admit(&mut active, &mut pending);
+            assert_eq!((producer.calls, active.len(), pending.len()), (3, 2, 1));
+            assert!(matches!(clients[0].try_recv(), Ok(BatchEvent::Admitted { prefix_hit_tokens: 0, .. })));
+            assert!(clients[1].try_recv().is_err());
+            assert!(matches!(clients[2].try_recv(), Ok(BatchEvent::Admitted { prefix_hit_tokens: 0, .. })));
+            admit(&mut active, &mut pending);
+            assert_eq!(producer.calls, 3);
+            active[1].prefill_pos = 256;
+            admit(&mut active, &mut pending);
+            assert_eq!(producer.calls, 3);
+            active[0].prefill_pos = 128;
+            admit(&mut active, &mut pending);
+            assert_eq!(producer.calls, 4);
+            producer.published = true;
+            active[0].prefill_pos = 256;
+            admit(&mut active, &mut pending);
+            assert_eq!((producer.calls, active.len(), pending.len()), (5, 3, 0));
+            assert!(matches!(clients[1].try_recv(), Ok(BatchEvent::Admitted { prefix_hit_tokens: 256, .. })));
+            assert_eq!(counters.tokens_total.load(Ordering::Relaxed), 256);
+            assert!(healthy.load(Ordering::Relaxed));
+        }
+
+        #[test]
         fn blocked_admissions_wait_for_a_release_or_backoff_and_are_bypassed_boundedly() {
             let now = Instant::now();
             let g1 = AdmissionGate::after_failure(None, 7, now);
@@ -3173,11 +3272,11 @@ mod tests {
             assert_eq!(g.retry_at - now, ADMISSION_RETRY_MAX, "backoff is bounded");
 
             let ready_set = |set: &'static [usize]| move |i: usize| set.contains(&i);
-            assert_eq!(choose_ready(5, 0, ready_set(&[0, 2]), 0), Some(0));
-            assert_eq!(choose_ready(5, 0, ready_set(&[2, 3]), 0), Some(2));
-            assert_eq!(choose_ready(9, 0, ready_set(&[ADMISSION_LOOKAHEAD + 1]), 0), None);
-            assert_eq!(choose_ready(5, 0, ready_set(&[2]), MAX_ADMISSION_BYPASSES), None);
-            assert_eq!(choose_ready(5, 1, ready_set(&[0, 3]), 0), Some(3), "only later entries");
+            assert_eq!(choose_ready(0..5, ready_set(&[0, 2]), 0), Some(0));
+            assert_eq!(choose_ready(0..5, ready_set(&[2, 3]), 0), Some(2));
+            assert_eq!(choose_ready(0..9, ready_set(&[ADMISSION_LOOKAHEAD + 1]), 0), None);
+            assert_eq!(choose_ready(0..5, ready_set(&[2]), MAX_ADMISSION_BYPASSES), None);
+            assert_eq!(choose_ready(1..5, ready_set(&[0, 3]), 0), Some(3), "only later entries");
         }
 
         #[test]

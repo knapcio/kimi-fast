@@ -33,6 +33,9 @@ FORCE:
 
 all: lib test
 
+# sched_v7.h includes cold_prefix.h.
+$(OBJS) test_sched_v7: cold_prefix.h
+
 lib: libkimi_sched_v7.a
 
 libkimi_sched_v7.a: $(OBJS)
@@ -66,7 +69,7 @@ test_sched_v7: test_sched_v7.cu libkimi_sched_v7.a $(CTX_LIB) $(FLAGS_STAMP)
 HOST_CXX      ?= $(CXX)
 HOST_CXXFLAGS := -O2 -std=c++17 -I. -Wall -Wextra -Werror $(EXTRA_CXXFLAGS)
 
-test_prefill_pick_host: test_prefill_pick_host.cpp prefill_pick.h $(FLAGS_STAMP)
+test_prefill_pick_host: test_prefill_pick_host.cpp prefill_pick.h cold_prefix.h $(FLAGS_STAMP)
 	$(HOST_CXX) $(HOST_CXXFLAGS) $< -o $@
 
 test_prefill_plan_host: test_prefill_plan_host.cpp prefill_plan.h $(FLAGS_STAMP)

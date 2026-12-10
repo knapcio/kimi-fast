@@ -47,6 +47,7 @@ extern "C" {
                                            // Added without an ABI version bump: a front must treat it
                                            // as a per-request rejection (not fatal), so deploy the
                                            // front and this library together.
+#define KIMI_BATCH_ERR_PREFIX_WAIT  (-14)  // Retry acquire after producer progress or release
 
 // Opaque native engine handle (matches include/kimi_fast.h)
 typedef struct KimiFastHandle KimiFastHandle;
@@ -125,7 +126,8 @@ int32_t kimi_fast_query_caps(KimiFastHandle* h, KimiFastCaps* out_caps);
 
 // Admits a new sequence into sched_v7, querying the exact 256-token Radix Prefix-Tree Cache.
 // Returns KIMI_BATCH_OK (0) on success, KIMI_BATCH_ERR_ADMISSION (-10) under temporary KV/slot
-// backpressure (caller may retry after active sequences finish), KIMI_BATCH_ERR_HOST_OOM (-13)
+// backpressure, KIMI_BATCH_ERR_PREFIX_WAIT (-14) while a matching producer is active (other prompts
+// may still be admitted, out_seq_id identifies the producer to watch), KIMI_BATCH_ERR_HOST_OOM (-13)
 // when some rank could not allocate this request's host buffers (the request is rejected on every
 // rank and the engine stays usable), or < 0 on hard error.
 int32_t kimi_fast_seq_acquire(

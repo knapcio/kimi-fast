@@ -294,6 +294,8 @@ void test_fingerprint_invariance() {
              d.horizon_turbo_step_ms_bits = fbits(69.4f);
              d.horizon_turbo_row_ms_bits = fbits(3.3f);
          }},
+        {"cold-prefix admission", [](StartupDigest& d) { d.sched_policy_version = 112u; }},
+        {"cold-prefix admission without wide copy gate", [](StartupDigest& d) { d.sched_policy_version = 113u; }},
         {"scheduler policy 2", [](StartupDigest& d) { d.sched_policy_version = 2u; }},
         {"logical context 1M", [](StartupDigest& d) {
              d.max_context_tokens = 1048576u;
