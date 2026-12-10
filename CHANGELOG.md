@@ -114,7 +114,8 @@ whose `model` is not the served id (`--model-id`, default: the model directory n
 
   Below about `200` fresh tokens nothing changes. A `28`-request follow-up workload (single-turn prompts extended by
   `40` to `2,000` fresh words behind `3K` to `34K` cached tokens, and a seven-turn conversation) gave identical text
-  and identical `cached_tokens` on `28/28` requests with the switch on and off. `-DKIMI_PREFILL_ONE_PASS=0` builds the
+  and identical `cached_tokens` on `28/28` requests with the switch on and off. A test build that redoes every merged pass
+  with the chunk plan (`24` redos in that workload) also matched the chunk plan on `28/28`. `-DKIMI_PREFILL_ONE_PASS=0` builds the
   chunk plan for every pass; builds with and without refuse to start together.
 - **Wide-copy gate (`spec_boost_v7/copy_index.hpp`):** a copy is verified as one wide `17..64`-row step only once the
   committed text has followed its source for `16` tokens; until then the step stays narrow and asks again next step.
