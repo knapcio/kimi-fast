@@ -17,7 +17,10 @@
 //  12-14. Build-time MoE switches KIMI_PREFILL_TILE_REUSE (12), KIMI_PREFILL_DOWN_TRANSPOSED (13), both (14):
 //      byte equality with both switches at 0 on all six TP shards, and paired timing; not in the default set:
 //      `test_prefill_v7 <model_dir> 12|13|14|ab` (ab = all three, loading the shards once)
+//  17. TP6 owner Down projection and gather on a single-GPU mesh (KIMI_PREFILL_DOWN_OWNER_ROWS=1 builds only):
+//      `test_prefill_v7 <model_dir> 17`
 #include "dense_mxfp8_v7.cuh"
+#include "../src/prefill_down_owner.h"
 #include "kda_wy_v7.cuh"
 #include "dsa_tc_prefill_v7.cuh"
 #include "flash_mla_unabsorbed_v7.cuh"
@@ -53,6 +56,10 @@
         std::exit(1);                                                                         \
     }                                                                                         \
 } while (0)
+
+#if KIMI_PREFILL_DOWN_OWNER_ROWS
+bool test_owner_down(const std::string& model_dir);
+#endif
 
 namespace {
 
@@ -5142,12 +5149,29 @@ static bool run_moe_switch_tests(const std::string& which, const std::string& mo
     return ok && ok12 && ok13 && ok14 && ok16;
 }
 
+// Selectors this build can run; any other selector exits with status 2 before CUDA starts.
+static bool prefill_selector_known(int argc, char** argv) {
+    if (argc <= 2) return true;
+    const std::string s = argv[2];
+    if (s == "11") return argc <= 4;  // 11 [routes.u32]
+    if (argc > 3) return false;
+    if (s == "10" || s == "12" || s == "13" || s == "14" || s == "16" || s == "ab") return true;
+#if KIMI_PREFILL_DOWN_OWNER_ROWS
+    if (s == "17") return true;
+#endif
+    return false;
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
     std::string model_dir = "/path/to/models/Kimi-K3.1-Pro-exlr8-k1p5";
     if (argc > 1) model_dir = argv[1];
 
+    if (!prefill_selector_known(argc, argv)) {
+        std::fprintf(stderr, "Unavailable prefill test selector: %s\n", argv[2]);
+        return 2;
+    }
     cudaDeviceProp prop{};
     CHECK_CUDA(cudaGetDeviceProperties(&prop, 0));
     int max_smem = 0;
@@ -5158,6 +5182,12 @@ int main(int argc, char** argv) {
            prop.name, prop.major, prop.minor, prop.multiProcessorCount, max_smem);
     printf("Model: %s\n", model_dir.c_str());
     printf("===========================================================================\n");
+
+#if KIMI_PREFILL_DOWN_OWNER_ROWS
+    if (argc > 2 && std::string(argv[2]) == "17") {
+        return test_owner_down(model_dir) ? 0 : 1;
+    }
+#endif
 
     kimi::Exlr8Loader loader(model_dir, /*rank=*/0u, /*world_size=*/6u);
     kimi::LoadedLayer l1{}, l3{};

@@ -1,6 +1,7 @@
 // kimi_prefill_v7_bridge.cu — Complete High-Throughput M <= 4096 Prefill Engine Bridge
 #include "../sched_v7/sched_page.h"
 #include "kimi_prefill_v7_bridge.h"
+#include "../prefill_v7/down_owner_rows.cuh"
 #include "../include/kimi_comm_v5_ext.h"
 #include "../comm_v5/comm_prefill_v5.cuh"
 #include "../comm_v5/comm_ptx_v5.cuh"
@@ -14,6 +15,30 @@
 #include <vector>
 
 namespace kimi_prefill_v7 {
+
+#if KIMI_PREFILL_DOWN_OWNER_ROWS_CHECK
+KimiFastStatus PrefillReplicaSet::report_down(CommV5Handle* comm, uint32_t rank, bool release, cudaError_t sync) const {
+    if (!down) return KIMI_FAST_OK;
+    if (!release && ++down_chunks != 1 && down_chunks % 64 != 0) return KIMI_FAST_OK;
+    owner_down::Report local, all;
+    local.ok = sync == cudaSuccess && cudaMemcpy(local.counts[rank], down_counts, sizeof(local.counts[rank]),
+                                                 cudaMemcpyDeviceToHost) == cudaSuccess;
+    if (!kimi_comm_v5_ctrl_allreduce_and_bytes(comm, reinterpret_cast<const uint8_t*>(&local),
+                                               reinterpret_cast<uint8_t*>(&all), sizeof(all))) return KIMI_FAST_ERR_RDMA;
+    if (!all.ok) {
+        if (rank == 0) std::fprintf(stderr, "[down-owner-check] r0 %s chunks=%llu counter readback failed\n",
+                                    release ? "release" : "prefill", (unsigned long long)down_chunks);
+        return KIMI_FAST_ERR_CUDA;
+    }
+    if (rank == 0) {
+        unsigned long long rows, mismatches;
+        all.totals(rows, mismatches);
+        std::fprintf(stderr, "[down-owner-check] r0 %s chunks=%llu receiver_rows=%llu word_mismatches=%llu\n",
+                     release ? "release" : "prefill", (unsigned long long)down_chunks, rows, mismatches);
+    }
+    return KIMI_FAST_OK;
+}
+#endif
 
 namespace {
 
@@ -2453,6 +2478,9 @@ struct PrefillChunk {
     bool use_shared_direct_row{};   // effective for this chunk (also needs the split ms_in_f32 slab)
     const PrefillReplicaSet* rep{};  // prefill-only replicated TP shards (nullptr when unused this chunk)
     bool use_shared_replica{};      // shared FFN computed on the row owner with every TP shard (no shared wire)
+#if KIMI_PREFILL_DOWN_OWNER_ROWS
+    bool owner_down_layer{};
+#endif
     bool use_router_replica{};      // router on the row owner too, so the MLP all-gather carries MXFP8 only
     uint32_t stage1_kv_cap{};
     bool opt_moe_prewht_fc1{};
@@ -2512,6 +2540,16 @@ struct PrefillChunk {
     bool               pp_next_preloaded = false;
     NextLayerProjCache pp_proj_cache{};
 
+    void bind_sp_buffers() {
+        collectives.sp_ranks = seq_sp ? args.comm_mem->ranks : 1u;
+        sp_rank = seq_sp ? args.comm_mem->rank  : 0u;
+        my_r0 = seq_sp ? kimi_comm_v5_owner_row_begin(sp_rank, M, collectives.sp_ranks) : 0u;
+        my_rows = seq_sp ? kimi_comm_v5_owner_row_count(sp_rank, M, collectives.sp_ranks) : M;
+        sp_bf16_tmp = ws.proj_out;
+        sp_fp8_tmp = reinterpret_cast<uint8_t*>(ws.ar_out);
+        sp_sc_tmp = sp_fp8_tmp + align256(size_t(ws.bank_rows_cap) * KIMI_HIDDEN);
+    }
+
     KimiFastStatus validate_chunk() {
         if (!ws.initialized || !args.layers || args.num_layers == 0u || !args.embed_table || !h_tokens) {
             return KIMI_FAST_ERR_INVALID_ARG;
@@ -2542,13 +2580,7 @@ struct PrefillChunk {
                 return KIMI_FAST_ERR_INVALID_ARG;
             }
         }
-        collectives.sp_ranks = seq_sp ? args.comm_mem->ranks : 1u;
-        sp_rank = seq_sp ? args.comm_mem->rank  : 0u;
-        my_r0 = seq_sp ? kimi_comm_v5_owner_row_begin(sp_rank, M, collectives.sp_ranks) : 0u;
-        my_rows = seq_sp ? kimi_comm_v5_owner_row_count(sp_rank, M, collectives.sp_ranks) : M;
-        sp_bf16_tmp = ws.proj_out;
-        sp_fp8_tmp = reinterpret_cast<uint8_t*>(ws.ar_out);
-        sp_sc_tmp = sp_fp8_tmp + align256(size_t(ws.bank_rows_cap) * KIMI_HIDDEN);
+        bind_sp_buffers();
         if (tp6_sharded && (!rdma || !args.dr_desc)) return KIMI_FAST_ERR_INVALID_ARG;
         if (tp6_sharded) {
             if (args.comm_mem->rank >= args.comm_mem->ranks ||
@@ -4344,6 +4376,95 @@ struct PrefillChunk {
         return KIMI_FAST_OK;
     }
 
+#if KIMI_PREFILL_DOWN_OWNER_ROWS
+    // The local shard is either already in v7 format or repacked into the existing 6 MiB FFN stage.
+    bool project_owner_down(const PrefillLayer& layer, uint32_t rows) {
+        const auto& L = layer.L;
+        kimi_v7::Mxfp8WeightV7 w[KIMI_TP_RANKS]{};
+        if (try_repack_single(L.w_down_proj, L.s_down_proj, L.down_count, KIMI_HIDDEN,
+                              ffn_stage_ptr, ffn_stage_cap, w[sp_rank], nullptr) != StageRepack::kReady) return false;
+        for (uint32_t r = 0; r < KIMI_TP_RANKS; ++r) {
+            if (r == sp_rank) continue;
+            auto* p = const_cast<uint8_t*>(rep->layers[layer.l].down_peer[r]);
+            w[r] = {owner_down::cols(r), KIMI_HIDDEN, reinterpret_cast<uint2*>(p),
+                    reinterpret_cast<uint16_t*>(p + owner_down::weight_bytes(r))};
+        }
+#if KIMI_PREFILL_DOWN_OWNER_ROWS_CHECK
+        // Match the original columns on all rows, including the unstaged kernel for short L1 inputs.
+        const uint32_t first = pingpong_active ? pp_M0 : M;
+        auto reference = [&](uint32_t begin, uint32_t count) {
+            if (count < 256u && !args.weights_v7_repacked) {
+                return run_mxfp8_gemm(ws.norm_fp8 + size_t(begin) * KIMI_HIDDEN,
+                    ws.norm_sc + size_t(begin) * (KIMI_HIDDEN / 32), L.w_down_proj, L.s_down_proj,
+                    ws.down_loc + size_t(begin) * L.down_count, count, L.down_count, KIMI_HIDDEN, nullptr, 0);
+            }
+            return kimi_v7::launch_dense_mxfp8_prefill_v7(ws.norm_fp8 + size_t(begin) * KIMI_HIDDEN,
+                ws.norm_sc + size_t(begin) * (KIMI_HIDDEN / 32), w[sp_rank],
+                ws.down_loc + size_t(begin) * L.down_count, count, st);
+        };
+        if (!reference(0, first) || (pingpong_active && !reference(first, pp_M1))) return false;
+#endif
+        return owner_down::project(w, ws.sp_fp8_buf, ws.sp_sc_buf, ws.down_lat, rows,
+            owner_down::max_rows(pingpong_active ? pp_M0 : M, pingpong_active ? pp_M1 : 0), st);
+    }
+
+    bool pack_owner_region(uint32_t begin, uint32_t owned_begin, uint32_t count,
+                           uint32_t packed_begin, uint32_t packed_rows) {
+        // The router and shared FFN use norm_bf16. One wire row fits in each unused SP BF16 row.
+        static_assert(owner_down::wire_cols <= KIMI_HIDDEN);
+        auto* send = ws.sp_bf16_buf;
+        const auto* winners = reinterpret_cast<const CommV5RouterCand*>(ws.r_cands) +
+                              size_t(begin + owned_begin) * KIMI_TOP_K;
+        const float rs = args.dr_desc->route_scale;
+        owner_down::pack<<<count, 256, 0, st>>>(ws.down_lat, packed_rows, packed_begin, winners,
+                                                rs == 0.0f ? 1.0f : rs, send);
+        return cudaGetLastError() == cudaSuccess;
+    }
+
+    bool gather_owner_region(uint32_t begin, uint32_t region, uint32_t owned_begin,
+                             uint32_t count, uint32_t packed_begin, uint32_t packed_rows) {
+        if (!pack_owner_region(begin, owned_begin, count, packed_begin, packed_rows)) return false;
+        // The attention output projection has finished on both streams. One wire row fits in its BF16 row.
+        collectives.comm_sp_ag_bf16(ws.sp_bf16_buf, nullptr, nullptr, ws.proj_out + size_t(begin) * owner_down::wire_cols,
+                                    nullptr, nullptr, region, owner_down::wire_cols, st);
+        return true;
+    }
+
+    KimiFastStatus finish_owner_down(const PrefillLayer& layer) {
+        const uint32_t rows = pingpong_active ? my_pp_rows : my_rows;
+        bool ok = true;
+        tmr->record(prof ? prof->ms_down_proj : dummy_ms, [&]() { ok = project_owner_down(layer, rows); });
+        if (!ok) return fail_cuda("project_owner_down", layer.l);
+        tmr->record(prof ? prof->ms_comm : dummy_ms, [&]() {
+            if (pingpong_active) {
+                ok = gather_owner_region(0, pp_M0, h0_r0, my_h0, 0, rows) &&
+                     gather_owner_region(pp_M0, pp_M1, h1_r0, my_h1, my_h0, rows);
+            } else {
+                ok = gather_owner_region(0, M, my_r0, rows, 0, rows);
+            }
+            if (!ok) return;
+            unsigned long long* counts = nullptr;
+#if KIMI_PREFILL_DOWN_OWNER_ROWS_CHECK
+            collectives.comm_dr_ag_rows(M, layer.L.down_count, st);
+            counts = rep->down_counts;
+#endif
+            owner_down::unpack<<<M, 256, 0, st>>>(ws.proj_out, ws.down_lat, ws.topk_ids, ws.topk_gates, counts);
+            ok = cudaGetLastError() == cudaSuccess;
+        });
+        return ok ? KIMI_FAST_OK : fail_cuda("gather_owner_down", layer.l);
+    }
+
+    // The two owner slices are adjacent in the SP buffers, even when their global ranges are disjoint.
+    void owner_norm_ready(uint32_t packed_begin, uint32_t begin, uint32_t region, cudaStream_t stream) {
+#if KIMI_PREFILL_DOWN_OWNER_ROWS_CHECK
+        collectives.comm_sp_ag_mxfp8(ws.sp_fp8_buf + size_t(packed_begin) * KIMI_HIDDEN,
+                                     ws.sp_sc_buf + size_t(packed_begin) * (KIMI_HIDDEN / 32),
+                                     ws.norm_fp8 + size_t(begin) * KIMI_HIDDEN,
+                                     ws.norm_sc + size_t(begin) * (KIMI_HIDDEN / 32), region, KIMI_HIDDEN, stream);
+#endif
+    }
+#endif
+
     // bf16_out (MLP norm only): row-local BF16 destination when the router and shared FFN run on the row
     // owner; nullptr keeps the BF16 rows in sp_bf16_tmp for the BF16+MXFP8 all-gather.
     void launch_pp_attn_res_norm_half(const kimi::LoadedLayer& layer_ref,
@@ -4363,8 +4484,13 @@ struct PrefillChunk {
             kimi::launch_attn_res_norm(
                 ap, layer_ref.mlp_res_norm, layer_ref.mlp_res_proj, layer_ref.post_attn_ln,
                 bf16_out ? bf16_out : sp_bf16_tmp,
+#if KIMI_PREFILL_DOWN_OWNER_ROWS
+                owner_down_layer ? ws.sp_fp8_buf + size_t(bank_row_off) * KIMI_HIDDEN : sp_fp8_tmp,
+                owner_down_layer ? ws.sp_sc_buf + size_t(bank_row_off) * (KIMI_HIDDEN / 32) : sp_sc_tmp,
+#else
                 sp_fp8_tmp,
                 sp_sc_tmp,
+#endif
                 nullptr, rows_half, cst);
         } else {
             kimi::launch_attn_res_norm(
@@ -4393,6 +4519,12 @@ struct PrefillChunk {
             });
             if (!ok_h0) return fail_cuda("router_tp6_h0", l);
 
+#if KIMI_PREFILL_DOWN_OWNER_ROWS
+            if (owner_down_layer) {
+                layer.pp_moe_h0_done = true;
+                return KIMI_FAST_OK;  // project both owner slices after H1 normalization and routing
+            }
+#endif
             const StageRepack dn_rp = (pp_M0 >= 256u && pp_M1 >= 256u)
                 ? try_repack_single(L.w_down_proj, L.s_down_proj, L.down_count, KIMI_HIDDEN,
                                     ffn_stage_ptr, ffn_stage_cap, layer.pp_wv7_dn, nullptr)
@@ -4447,9 +4579,54 @@ struct PrefillChunk {
         return KIMI_FAST_OK;
     }
 
+    bool normalize_pp_mlp_half(const PrefillLayer& layer, uint32_t half, bool rt_local) {
+        const uint32_t packed = half ? my_h0 : 0u;
+        const uint32_t begin = half ? pp_M0 : 0u;
+        const uint32_t region = half ? pp_M1 : pp_M0;
+        tmr->stream_record(st_side, prof ? prof->ms_attn_res : dummy_ms, [&]() {
+            launch_pp_attn_res_norm_half(layer.L, bank_cnt + 1u, packed, half ? my_h1 : my_h0, true,
+                                         st_side, rt_local ? own_x(true, half) : nullptr);
+        });
+        tmr->stream_record(st_side, prof ? prof->ms_comm : dummy_ms, [&]() {
+#if KIMI_PREFILL_DOWN_OWNER_ROWS
+            if (owner_down_layer) { owner_norm_ready(packed, begin, region, st_side); return; }
+#endif
+            const size_t elem = size_t(begin) * KIMI_HIDDEN;
+            if (!layer.L.is_dense_ffn && !rt_local) {
+                collectives.comm_sp_ag_bf16(sp_bf16_tmp, sp_fp8_tmp, sp_sc_tmp, ws.norm_bf16 + elem,
+                                            ws.norm_fp8 + elem, ws.norm_sc + elem / 32, region, KIMI_HIDDEN, st_side);
+            } else {
+                collectives.comm_sp_ag_mxfp8(sp_fp8_tmp, sp_sc_tmp, ws.norm_fp8 + elem, ws.norm_sc + elem / 32,
+                                             region, KIMI_HIDDEN, st_side);
+            }
+        });
+        return cudaEventRecord(half ? args.ev_join : ws.ev_pp_b, st_side) == cudaSuccess;
+    }
+
+    KimiFastStatus join_pp_mlp(PrefillLayer& layer) {
+        if (!layer.L.is_dense_ffn) {
+            const auto rc = route_first_half_moe(layer);
+            if (rc != KIMI_FAST_OK) return rc;
+        }
+        if (cudaStreamWaitEvent(st, args.ev_join, 0) != cudaSuccess) return fail_cuda("pp_w1_join", layer.l);
+        side_pending = false;
+        layer.pp_mlp_norm_ready = true;
+        return KIMI_FAST_OK;
+    }
+
+#if KIMI_PREFILL_DOWN_OWNER_ROWS
+    bool use_owner_down(const PrefillLayer& layer) const {
+        return rep && rep->down && rt_rep(layer.L, layer.l) &&
+               owner_down::all_have_rows(pingpong_active ? pp_M0 : M, pingpong_active ? pp_M1 : 0);
+    }
+#endif
+
     KimiFastStatus run_layer_attention(PrefillLayer& layer) {
         const auto& L = layer.L;
         const uint32_t l = layer.l;
+#if KIMI_PREFILL_DOWN_OWNER_ROWS
+        owner_down_layer = use_owner_down(layer);
+#endif
         const bool writes = ((l % KIMI_ATTN_RES_BLOCK) == 0u);
         const uint32_t prev_bank_cnt = bank_cnt;
         if (writes && bank_cnt < KIMI_MAX_BANK) {
@@ -4526,9 +4703,8 @@ struct PrefillChunk {
             if (!L.is_mla) kda_idx++; else mla_idx++;
 
             // Window 1 (all 93 layers): overlap o_proj(H0/H1) on st with rs_add + attn_res_norm_mlp + ag on st_side!
-            // Router and shared FFN on the row owner: the BF16 MLP input stays local, only MXFP8 is gathered.
-            const bool rt_local  = (rt_rep(L, l) != nullptr);
-            const bool need_bf16 = !L.is_dense_ffn && !rt_local;
+            // Router and shared FFN on the row owner keep the BF16 MLP input local.
+            const bool rt_local = rt_rep(L, l) != nullptr;
             kimi_v7::Mxfp8WeightV7 wv7_o{};
             const StageRepack o_rp = (pp_M0 >= 256u && pp_M1 >= 256u)
                 ? try_repack_single(L.w_o, L.s_o, KIMI_HIDDEN, 2048u,
@@ -4558,23 +4734,7 @@ struct PrefillChunk {
             tmr->stream_record(st_side, prof ? prof->ms_comm : dummy_ms, [&]() {
                 collectives.comm_sp_rs_add_bf16(ws.proj_out, layer.prefix_ptr, pp_M0, KIMI_HIDDEN, st_side);
             });
-            tmr->stream_record(st_side, prof ? prof->ms_attn_res : dummy_ms, [&]() {
-                launch_pp_attn_res_norm_half(L, bank_cnt + 1u, 0u, my_h0, true, st_side,
-                                             rt_local ? own_x(true, 0u) : nullptr);
-            });
-            tmr->stream_record(st_side, prof ? prof->ms_comm : dummy_ms, [&]() {
-                if (need_bf16) {
-                    collectives.comm_sp_ag_bf16(sp_bf16_tmp,
-                                    sp_fp8_tmp,
-                                    sp_sc_tmp,
-                                    ws.norm_bf16, ws.norm_fp8, ws.norm_sc, pp_M0, KIMI_HIDDEN, st_side);
-                } else {
-                    collectives.comm_sp_ag_mxfp8(sp_fp8_tmp, sp_sc_tmp, ws.norm_fp8, ws.norm_sc, pp_M0, KIMI_HIDDEN, st_side);
-                }
-            });
-            if (cudaEventRecord(ws.ev_pp_b, st_side) != cudaSuccess) {
-                return fail_cuda("pp_w1_ev_b", l);
-            }
+            if (!normalize_pp_mlp_half(layer, 0u, rt_local)) return fail_cuda("pp_mlp_norm_h0", l);
 
             // Step 3 (st, concurrent with Step 2!): o_proj(H1) -> ev_pp_c
             tmr->record(prof ? prof->ms_oproj : dummy_ms, [&]() {
@@ -4600,42 +4760,9 @@ struct PrefillChunk {
                                     layer.prefix_ptr  + uint64_t(my_h0) * KIMI_HIDDEN,
                                     pp_M1, KIMI_HIDDEN, st_side);
             });
-            tmr->stream_record(st_side, prof ? prof->ms_attn_res : dummy_ms, [&]() {
-                launch_pp_attn_res_norm_half(L, bank_cnt + 1u, my_h0, my_h1, true, st_side,
-                                             rt_local ? own_x(true, 1u) : nullptr);
-            });
-            tmr->stream_record(st_side, prof ? prof->ms_comm : dummy_ms, [&]() {
-                if (need_bf16) {
-                    collectives.comm_sp_ag_bf16(sp_bf16_tmp,
-                                    sp_fp8_tmp,
-                                    sp_sc_tmp,
-                                    ws.norm_bf16 + uint64_t(pp_M0) * KIMI_HIDDEN,
-                                    ws.norm_fp8  + uint64_t(pp_M0) * KIMI_HIDDEN,
-                                    ws.norm_sc   + uint64_t(pp_M0) * (KIMI_HIDDEN / 32u),
-                                    pp_M1, KIMI_HIDDEN, st_side);
-                } else {
-                    collectives.comm_sp_ag_mxfp8(sp_fp8_tmp, sp_sc_tmp,
-                                     ws.norm_fp8 + uint64_t(pp_M0) * KIMI_HIDDEN,
-                                     ws.norm_sc  + uint64_t(pp_M0) * (KIMI_HIDDEN / 32u),
-                                     pp_M1, KIMI_HIDDEN, st_side);
-                }
-            });
-            if (cudaEventRecord(args.ev_join, st_side) != cudaSuccess) {
-                return fail_cuda("pp_w1_ev_join", l);
-            }
+            if (!normalize_pp_mlp_half(layer, 1u, rt_local)) return fail_cuda("pp_mlp_norm_h1", l);
 
-            // Step 5 (st, waits ev_pp_b, concurrent with Step 4!): run MoE H0 (router + down_proj + shared_k2)!
-            if (!L.is_dense_ffn) {
-                auto rc = route_first_half_moe(layer);
-                if (rc != KIMI_FAST_OK) return rc;
-            }
-
-            // Wait Step 4 (ev_join): all H1 norm buffers ready AND st_side comm_v5 completely idle!
-            if (cudaStreamWaitEvent(st, args.ev_join, 0) != cudaSuccess) {
-                return fail_cuda("pp_w1_join", l);
-            }
-            side_pending = false;
-            layer.pp_mlp_norm_ready = true;
+            return join_pp_mlp(layer);
         } else {
             KimiFastStatus ast = run_attn_sub(L, l, 0u, M, start_pos, prev_bank_cnt, kda_idx, mla_idx);
             if (ast != KIMI_FAST_OK) return ast;
@@ -4676,12 +4803,20 @@ struct PrefillChunk {
                     kimi::launch_attn_res_norm(
                         ap_mlp, L.mlp_res_norm, L.mlp_res_proj, L.post_attn_ln,
                         bf16_out,
+#if KIMI_PREFILL_DOWN_OWNER_ROWS
+                        owner_down_layer ? ws.sp_fp8_buf : sp_fp8_tmp,
+                        owner_down_layer ? ws.sp_sc_buf : sp_sc_tmp,
+#else
                         sp_fp8_tmp,
                         sp_sc_tmp,
+#endif
                         nullptr, my_rows, st);
                 }
             });
             tmr->record(prof ? prof->ms_comm : dummy_ms, [&]() {
+#if KIMI_PREFILL_DOWN_OWNER_ROWS
+                if (owner_down_layer) { owner_norm_ready(0, 0, M, st); return; }
+#endif
                 if (need_bf16) {
                     collectives.comm_sp_ag_bf16(sp_bf16_tmp,
                                     sp_fp8_tmp,
@@ -4940,6 +5075,9 @@ struct PrefillChunk {
                               pp_M1, st);
                 });
                 if (!ok) return fail_cuda("router_tp6_h1", l);
+#if KIMI_PREFILL_DOWN_OWNER_ROWS
+                if (owner_down_layer) return finish_owner_down(layer);
+#endif
 
                 tmr->record(prof ? prof->ms_down_proj : dummy_ms, [&]() {
                     const uint8_t* n_f8_h1 = ws.norm_fp8 + uint64_t(pp_M0) * KIMI_HIDDEN;
@@ -5031,6 +5169,9 @@ struct PrefillChunk {
                               ws.r_cands, ws.r_scr, M, st);
                 });
                 if (!ok) return fail_cuda("router_tp6", l);
+#if KIMI_PREFILL_DOWN_OWNER_ROWS
+                if (owner_down_layer) return finish_owner_down(layer);
+#endif
 
                 tmr->record(prof ? prof->ms_down_proj : dummy_ms, [&]() {
                     ok = run_mxfp8_gemm(ws.norm_fp8, ws.norm_sc, L.w_down_proj, L.s_down_proj,
@@ -5681,7 +5822,14 @@ struct PrefillChunk {
 
         tmr->mark_end();
 
-        if (cudaStreamSynchronize(st) != cudaSuccess) {
+        const auto sync = cudaStreamSynchronize(st);
+#if KIMI_PREFILL_DOWN_OWNER_ROWS_CHECK
+        if (rep) {
+            const auto rc = rep->report_down(args.comm, sp_rank, false, sync);
+            if (rc != KIMI_FAST_OK) { drain_all(); return rc; }
+        }
+#endif
+        if (sync != cudaSuccess) {
             return fail_cuda(do_head ? "sync_head" : "sync_end", args.num_layers);
         }
 

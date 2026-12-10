@@ -12,6 +12,7 @@
 //   - Chunk size M <= 4096 amortizing 947 MB/layer 896-expert Trellis k1p5 MoE 4x!
 #pragma once
 
+#include "prefill_down_owner.h"
 #include "../include/kimi_fast.h"
 #include "../include/kimi_kernels.cuh"
 #include "../include/kimi_loader.h"
@@ -91,6 +92,9 @@ inline constexpr size_t   REP_RT_BLOB_BYTES  =
 static_assert(REP_SH_BLOB_BYTES % REP_ROW_BYTES == 0u, "shared K2 blob must be a whole number of gather rows");
 
 struct PrefillReplicaLayer {
+#if KIMI_PREFILL_DOWN_OWNER_ROWS
+    const uint8_t* down_peer[KIMI_TP_RANKS] = {};  // [v7 weights | v7 scales], local shard staged separately
+#endif
     const uint8_t*       shared_k2[COMM_V5_MAX_RANKS]   = {};  // per TP rank [gate|up|down|scales]
     const __nv_bfloat16* router_w[COMM_V5_MAX_RANKS]    = {};  // per TP rank [router_cnt, 7168]
     const float*         router_bias[COMM_V5_MAX_RANKS] = {};  // per TP rank [router_cnt]
@@ -99,6 +103,14 @@ struct PrefillReplicaLayer {
 };
 
 struct PrefillReplicaSet {
+#if KIMI_PREFILL_DOWN_OWNER_ROWS
+    bool down = false;
+#endif
+#if KIMI_PREFILL_DOWN_OWNER_ROWS_CHECK
+    unsigned long long* down_counts = nullptr;  // compared rows, differing words
+    mutable uint64_t down_chunks = 0;
+    KimiFastStatus report_down(CommV5Handle* comm, uint32_t rank, bool release, cudaError_t sync = cudaSuccess) const;
+#endif
     bool                shared = false;  // every MoE layer has all TP shards of shared_k2 (rank-uniform)
     bool                router = false;  // ... and of the router (implies shared)
     uint32_t            ranks  = 0u;
@@ -110,6 +122,10 @@ struct PrefillReplicaSet {
 
 // The layout is agreed before choosing a tier because the fallback also issues per-layer collectives.
 struct PrefillReplicaLayout {
+#if KIMI_PREFILL_DOWN_OWNER_ROWS
+    bool down = false;
+    bool weights_v7 = false;
+#endif
     uint32_t indices[KIMI_NUM_LAYERS]{};
     uint32_t count = 0;
 

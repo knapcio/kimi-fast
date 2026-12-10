@@ -95,11 +95,42 @@ build/ref_v5_kda_mla.o: ../kernels_v5/kda_mla_v5.cu ../kernels_v5/kda_mla_v5.cuh
 build/ref_loader.o: ../src/kimi_loader.cpp $(REF_HDRS) | build
 	$(CXX) $(CXXFLAGS) -ffunction-sections -fdata-sections -c $< -o $@
 
+# Switch-specific test objects of build/test_prefill_v7 (only when EXTRA_CXXFLAGS turns the switch on, so the
+# default test binary is unchanged). $(call kimi_switch_on,NAME): see ../Makefile.
+kimi_empty :=
+kimi_space := $(kimi_empty) $(kimi_empty)
+kimi_flag_words = $(subst -U$(kimi_space),-U,$(subst -D$(kimi_space),-D,$(strip $(EXTRA_CXXFLAGS))))
+kimi_switch_on = $(if $(filter -D$(1) -D$(1)=1,$(lastword $(filter -D$(1) -D$(1)=% -U$(1),$(kimi_flag_words)))),1)
+MESH_TEST_OBJS :=
+MESH_TEST_LIBS :=
+MESH_TEST_DEPS :=
+# KIMI_PREFILL_DOWN_OWNER_ROWS: test 17 runs the bridge-level owner Down (test_down_owner.cu) on a single-GPU mesh.
+ifeq ($(call kimi_switch_on,KIMI_PREFILL_DOWN_OWNER_ROWS),1)
+MESH_TEST_OBJS += build/test_down_owner.o
+MESH_TEST_DEPS += down_owner_rows.cuh ../src/prefill_down_owner.h
+NEED_MESH := 1
+endif
+ifeq ($(NEED_MESH),1)
+MESH_TEST_OBJS += build/ref_attnres_router.o
+MESH_TEST_LIBS += ../comm_v5/build/libkimi_comm_v5.a -libverbs
+MESH_TEST_DEPS += ../comm_v5/build/libkimi_comm_v5.a
+-include $(MESH_TEST_OBJS:.o=.d)
+
+../comm_v5/build/libkimi_comm_v5.a: FORCE
+	$(MAKE) -C ../comm_v5 CUDA_HOME="$(CUDA_HOME)" NVCC="$(NVCC)" EXTRA_CXXFLAGS="$(EXTRA_CXXFLAGS)" build/libkimi_comm_v5.a
+
+build/test_down_owner.o: test_down_owner.cu $(FLAGS_STAMP) | build
+	$(NVCC) $(NVCCFLAGS) -Xcompiler=-ffunction-sections,-fdata-sections -MMD -MF $(@:.o=.d) -MT $@ -c $< -o $@
+
+build/ref_attnres_router.o: ../src/kernels_attnres_router.cu $(FLAGS_STAMP) | build
+	$(NVCC) $(NVCCFLAGS) -MMD -MF $(@:.o=.d) -MT $@ -c $< -o $@
+endif
+
 build/test_prefill_v7: test_prefill_v7.cu test_moe_ab.cuh dense_mxfp8_v7.cuh kda_wy_v7.cuh dsa_tc_prefill_v7.cuh flash_mla_unabsorbed_v7.cuh ../include/kimi_postwht_pack.cuh \
-                       build/libkimi_prefill_v7.a $(MOE_AB_OBJS) $(REF_CU_OBJS) $(REF_CPP_OBJS) $(FLAGS_STAMP) | build
+                       build/libkimi_prefill_v7.a $(MOE_AB_OBJS) $(REF_CU_OBJS) $(REF_CPP_OBJS) $(MESH_TEST_OBJS) $(MESH_TEST_DEPS) $(FLAGS_STAMP) | build
 	$(NVCC) -O3 -std=c++17 -gencode arch=$(ARCH),code=$(CODE) -I. -I../include -I../kernels_v5 --expt-relaxed-constexpr \
 		-Xcompiler "-Wall -Wextra" -Xlinker --gc-sections $(EXTRA_CXXFLAGS) \
-		test_prefill_v7.cu build/libkimi_prefill_v7.a $(MOE_AB_OBJS) $(REF_CU_OBJS) $(REF_CPP_OBJS) $(LDFLAGS) -o $@
+		test_prefill_v7.cu $(MESH_TEST_OBJS) build/libkimi_prefill_v7.a $(MOE_AB_OBJS) $(REF_CU_OBJS) $(REF_CPP_OBJS) $(MESH_TEST_LIBS) $(LDFLAGS) -o $@
 
 test: build/test_prefill_v7
 	./build/test_prefill_v7

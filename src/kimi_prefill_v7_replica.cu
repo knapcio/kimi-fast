@@ -95,17 +95,37 @@ struct RepGather {
 
     RepGather(CommV5Handle* c, const CommV5DevMem* m, const kimi::LoadedLayer* ls, bool rt, cudaStream_t s,
               PrefillReplicaSet& o, const PrefillReplicaLayout& plan)
-        : comm(c), mem(m), layers(ls), with_router(rt), st(s), out(o), layout(plan) {}
+        : comm(c), mem(m), layers(ls), with_router(rt), st(s), out(o), layout(plan) {
+        rk            = m->ranks;
+        me            = m->rank;
+        blob          = rep_blob_bytes(rt);
+#if KIMI_PREFILL_DOWN_OWNER_ROWS
+        if (layout.down) blob += owner_down::padded_bytes;
+#endif
+        rows_per_rank = uint32_t(blob / REP_ROW_BYTES);
+        wave_rows     = std::min<uint32_t>(rows_per_rank, uint32_t(m->prefill_peer_bytes / REP_ROW_BYTES));
+    }
 
     KimiFastStatus allocate() {
         for (uint32_t i = 0; i < layout.count; ++i) {
             const auto& layer = layers[layout.indices[i]];
             if (!own_shared_contiguous(layer) || (with_router && !own_router_ok(layer))) return KIMI_FAST_ERR_FORMAT;
+#if KIMI_PREFILL_DOWN_OWNER_ROWS
+            if (layout.down && (!layer.w_down_proj || !layer.s_down_proj || layer.down_count != owner_down::cols(me) ||
+                                layer.down_offset != owner_down::offset(me))) return KIMI_FAST_ERR_FORMAT;
+#endif
         }
         if (!wave_rows || uint64_t(rk) * rows_per_rank > 0xFFFFull) return KIMI_FAST_ERR_RDMA;
         cudaError_t rc = out.buf.alloc_cuda(layout.peer_bytes(rk, with_router));
         if (rc == cudaSuccess) rc = cudaMalloc(&stage_src, blob);
         if (rc == cudaSuccess) rc = cudaMalloc(&stage_dst, size_t(rk) * blob);
+#if KIMI_PREFILL_DOWN_OWNER_ROWS_CHECK
+        if (rc == cudaSuccess && layout.down) {
+            out.down_counts = reinterpret_cast<unsigned long long*>(
+                static_cast<uint8_t*>(out.buf.ptr) + layout.count * (rk - 1u) * blob);
+            rc = cudaMemsetAsync(out.down_counts, 0, 2 * sizeof(unsigned long long), st);
+        }
+#endif
         return allocation_status(rc);
     }
 
@@ -135,6 +155,23 @@ struct RepGather {
                                     size_t(L.router_count) * sizeof(float), cudaMemcpyDefault, st) == cudaSuccess;
     }
 
+#if KIMI_PREFILL_DOWN_OWNER_ROWS
+    bool stage_down(const kimi::LoadedLayer& L) {
+        uint8_t* dst = stage_src + rep_blob_bytes(true);
+        const size_t wb = owner_down::weight_bytes(me);
+        // Every rank sends whole, equally sized gather rows, including the narrower shards' padding.
+        if (cudaMemsetAsync(dst + wb + wb / 32, 0, owner_down::padded_bytes - wb - wb / 32, st)
+            != cudaSuccess) return false;
+        if (layout.weights_v7) {
+            return cudaMemcpyAsync(dst, L.w_down_proj, wb, cudaMemcpyDefault, st) == cudaSuccess &&
+                   cudaMemcpyAsync(dst + wb, L.s_down_proj, wb / 32, cudaMemcpyDefault, st) == cudaSuccess;
+        }
+        kimi_v7::Mxfp8WeightV7 w{L.down_count, KIMI_HIDDEN, reinterpret_cast<uint2*>(dst),
+                                 reinterpret_cast<uint16_t*>(dst + wb)};
+        return kimi_v7::launch_repack_mxfp8_v7(L.w_down_proj, L.s_down_proj, w, st);
+    }
+#endif
+
     // One layer: all-gather the blobs (every rank issues the identical collective sequence, even after a
     // local CUDA API failure, so no peer can hang), then keep the five peer blobs.
     KimiFastStatus gather_layer(uint32_t i) {
@@ -142,6 +179,9 @@ struct RepGather {
         const uint32_t total_rows = rk * rows_per_rank;
         const uint32_t cols = uint32_t(REP_ROW_BYTES / 2u);
         stage_own_blob(i);
+#if KIMI_PREFILL_DOWN_OWNER_ROWS
+        if (layout.down) local_ok &= stage_down(layers[layout.indices[i]]);
+#endif
         for (uint32_t off = 0u; off < rows_per_rank; off += wave_rows) {
             if (slot == W) {
                 const KimiFastStatus rc = barrier();
@@ -191,6 +231,9 @@ struct RepGather {
             for (uint32_t r = 0u; r < rk; r++) {
                 const uint8_t* b = (r == me) ? L.shared_gate_k2 : peer_slot(uint32_t(i), r);
                 R.shared_k2[r] = b;
+#if KIMI_PREFILL_DOWN_OWNER_ROWS
+                if (layout.down && r != me) R.down_peer[r] = b + rep_blob_bytes(true);
+#endif
                 if (!with_router) continue;
                 const RepRouterHdr& h = hdr_recv[i * rk + r];
                 const uint8_t* rt = (r == me) ? nullptr : b + REP_SH_BLOB_BYTES + REP_RT_HDR_BYTES;
@@ -214,6 +257,13 @@ struct RepGather {
 
 bool PrefillReplicaSet::free() {
     const bool ok = buf.free();
+#if KIMI_PREFILL_DOWN_OWNER_ROWS
+    down = false;
+#endif
+#if KIMI_PREFILL_DOWN_OWNER_ROWS_CHECK
+    down_chunks = 0;
+    down_counts = nullptr;
+#endif
     shared = false;
     router = false;
     ranks  = 0u;
@@ -239,6 +289,15 @@ KimiFastStatus agree_prefill_replica_layout(CommV5Handle* comm, const kimi::Load
 
 uint64_t PrefillReplicaLayout::peer_bytes(uint32_t ranks, bool with_router) const {
     if (ranks < 2u || ranks > COMM_V5_MAX_RANKS) return 0;
+#if KIMI_PREFILL_DOWN_OWNER_ROWS
+    if (with_router && down) {
+        uint64_t payload = uint64_t(count) * (ranks - 1u) * (rep_blob_bytes(true) + owner_down::padded_bytes);
+#if KIMI_PREFILL_DOWN_OWNER_ROWS_CHECK
+        payload += 2 * sizeof(unsigned long long);
+#endif
+        return payload;
+    }
+#endif
     return uint64_t(count) * (ranks - 1u) * rep_blob_bytes(with_router);
 }
 
@@ -251,12 +310,10 @@ KimiFastStatus build_prefill_replicas(CommV5Handle* comm, const CommV5DevMem* me
         mem->ranks > COMM_V5_MAX_RANKS || mem->rank >= mem->ranks) {
         return KIMI_FAST_ERR_INVALID_ARG;
     }
+#if KIMI_PREFILL_DOWN_OWNER_ROWS
+    if (layout.down && (!with_router || mem->ranks != KIMI_TP_RANKS)) return KIMI_FAST_ERR_INVALID_ARG;
+#endif
     RepGather g(comm, mem, layers, with_router, st, out, layout);
-    g.rk            = mem->ranks;
-    g.me            = mem->rank;
-    g.blob          = rep_blob_bytes(with_router);
-    g.rows_per_rank = uint32_t(g.blob / REP_ROW_BYTES);
-    g.wave_rows     = std::min<uint32_t>(g.rows_per_rank, uint32_t(mem->prefill_peer_bytes / REP_ROW_BYTES));
 
     KimiFastStatus rc = agree_status(comm, g.allocate());
     for (uint32_t i = 0; rc == KIMI_FAST_OK && i < layout.count; ++i) {
@@ -278,6 +335,9 @@ KimiFastStatus build_prefill_replicas(CommV5Handle* comm, const CommV5DevMem* me
         return rc;
     }
     g.bind_pointers();
+#if KIMI_PREFILL_DOWN_OWNER_ROWS
+    out.down = layout.down;
+#endif
     out.ranks  = g.rk;
     out.shared = true;
     out.router = with_router;

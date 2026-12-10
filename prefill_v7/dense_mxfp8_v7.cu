@@ -1964,6 +1964,18 @@ bool launch_dense_mxfp8_multi_v7(
     const Mxfp8MultiSeg* segs, uint32_t num_segs,
     uint32_t M, uint32_t K, cudaStream_t stream)
 {
+#if KIMI_PREFILL_DOWN_OWNER_ROWS
+    return launch_dense_mxfp8_multi_v7(xq, xs, segs, num_segs, M, K, stream, M);
+}
+
+bool launch_dense_mxfp8_multi_v7(
+    const uint8_t* xq, const uint8_t* xs, const Mxfp8MultiSeg* segs, uint32_t num_segs,
+    uint32_t M, uint32_t K, cudaStream_t stream, uint32_t grid_rows)
+{
+    if (grid_rows < M) return false;
+#else
+    const uint32_t grid_rows = M;
+#endif
     if (M == 0u || K == 0u || (K & 63u) != 0u || !xq || !xs || !segs ||
         num_segs == 0u || num_segs > MXFP8_MULTI_MAX_SEGS) {
         return false;
@@ -1982,7 +1994,7 @@ bool launch_dense_mxfp8_multi_v7(
         if (segs[s].N > max_N) max_N = segs[s].N;
     }
 
-    const bool use_256 = (max_N > 128u && M >= 256u);
+    const bool use_256 = (max_N > 128u && grid_rows >= 256u);
     Mxfp8MultiParams params{};
     params.num_segs = num_segs;
     uint64_t total_grid_n64 = 0ull;
@@ -1999,7 +2011,7 @@ bool launch_dense_mxfp8_multi_v7(
     }
     if (total_grid_n64 == 0ull) return false;
 
-    const uint64_t grid_m64  = (uint64_t(M) + 127ull) >> 7u;
+    const uint64_t grid_m64  = (uint64_t(grid_rows) + 127ull) >> 7u;
     const uint64_t grid_tot  = grid_m64 * total_grid_n64;
     if (grid_m64 == 0ull || grid_m64 > 0x7FFFFFFFull || grid_tot == 0ull || grid_tot > 0x7FFFFFFFull) {
         return false;
