@@ -99,6 +99,17 @@ constexpr uint32_t kStartupConfigMoeDownQ1417 = 1u << 7;
 constexpr uint32_t kStartupFingerprintMoeDownQ1417Bit = 30u;
 static_assert(kStartupFingerprintMoeDownQ1417Bit != 28u && kStartupFingerprintMoeDownQ1417Bit != 29u,
               "the Q14.17 fingerprint bit must not alias a live sched_ready bit");
+// Bits 8..10: KIMI_TURBO_PREFILL_FP8 as compiled into the linked prefill library (lossy --turbo routed-MoE FC1), with
+// or without --turbo. Its effective state (non-zero only with --turbo) is use_prefill_v7 bits 22..23, which the NVMe
+// fingerprint keeps.
+constexpr uint32_t kStartupConfigTurboPrefillFp8Shift = 8u;
+constexpr uint32_t kStartupConfigTurboPrefillFp8Mask  = 7u << kStartupConfigTurboPrefillFp8Shift;
+// use_prefill_v7 bits 22..23: the routed-MoE FC1 variant the prefill runs (--turbo only, 0 = exact).
+constexpr uint32_t kStartupPrefillTurboFp8Shift = 22u;
+constexpr uint32_t kStartupPrefillTurboFp8Mask  = 3u << kStartupPrefillTurboFp8Shift;
+static_assert((kStartupConfigTurboPrefillFp8Mask & (kStartupConfigTurboCmsWide | kStartupConfigTurboBatchEdv |
+                                                    kStartupConfigMoeDownQ1417 | (0xFFFFu << kStartupConfigOnePassForceRedoShift))) == 0u,
+              "config_flags bits of KIMI_TURBO_PREFILL_FP8 overlap other switches");
 
 constexpr size_t kStartupDigestFingerprintBytes = offsetof(StartupDigest, horizon_step_ms_bits);
 static_assert(kStartupDigestFingerprintBytes == 136u, "the NVMe fingerprint covers exactly the KIMIV807 layout");
@@ -152,7 +163,9 @@ struct StartupDigestCacheKey {
 // an EDV-filtered draft row never publishes. Bit 27 (--turbo BF16-wire c_ms) is kept: it changes every MoE layer's
 // output. The draft pass count and pass-2 band only change draft trees (the target verifies every row), so
 // spec_beam_passes takes the one-pass value. use_prefill_v7 bit 1 (one-pass C=1 prefill plan) is masked: it publishes
-// the chunk plan's KV and KDA states. config_flags bit 7 (KIMI_MOE_DOWN_Q1417) is carried into sched_ready bit 30 of
+// the chunk plan's KV and KDA states; use_prefill_v7 bits 22..23 (--turbo lossy routed-MoE FC1 in prefill,
+// KIMI_TURBO_PREFILL_FP8) are kept: they change every prefilled KV block and KDA state, so such blocks never key the
+// entries of a build without them, or the reverse. config_flags bit 7 (KIMI_MOE_DOWN_Q1417) is carried into sched_ready bit 30 of
 // the copy: other decode MoE arithmetic. Every other field after the KIMIV807 layout is zeroed and not hashed.
 inline StartupDigest startup_digest_fingerprint_input(const StartupDigest& d, const StartupDigestCacheKey& k) {
     StartupDigest fp = d;

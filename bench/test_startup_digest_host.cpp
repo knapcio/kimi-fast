@@ -11,6 +11,10 @@
 //   4. NVMe fingerprint: the canonical input of a default production build is pinned byte for byte (it equals the
 //      KIMIV807 input of the previous layout), and pass count / band, horizon model and every startup-only field leave
 //      it unchanged; the Q14.17 decode MoE Down build switch (config_flags bit 7) changes it.
+//   4b. --turbo FP8 routed-MoE prefill: the compiled switch is a startup-only difference without --turbo; with
+//      --turbo its effective bits give NVMe entries of their own.
+//   4c. Bit table: every switch bit of config_flags, sched_ready and use_prefill_v7 is its own (no two switches share
+//      a bit) and keeps its fingerprint property.
 //   5. Mismatch report: names exactly the differing fields.
 //
 // Build: make build/test_startup_digest_host (no CUDA toolkit required).
@@ -397,6 +401,116 @@ void test_default_vs_variant_builds() {
     expect_startup_only_diff("remote KV cache off", no_rkv, rkv_fields, 1u);
 }
 
+// Lossy --turbo routed-MoE FC1 in prefill (KIMI_TURBO_PREFILL_FP8): a build with it refuses to start next to a build
+// without it (config_flags bits 8..10), but without --turbo both key the same NVMe entries. With --turbo the effective
+// bits (use_prefill_v7 bits 22..23) separate its NVMe entries from those of --turbo without it and from default-mode
+// entries.
+void test_turbo_prefill_fp8() {
+    std::printf("[TEST] --turbo FP8 routed-MoE prefill: startup agreement and NVMe fingerprint\n");
+    const StartupDigest def = default_build_digest();
+    CHECK((def.config_flags & kimi::kStartupConfigTurboPrefillFp8Mask) == 0u &&
+              (def.use_prefill_v7 & kimi::kStartupPrefillTurboFp8Mask) == 0u,
+          "the default build sets the FP8 prefill bits");
+    const uint32_t other_cfg = kimi::kStartupConfigEnableDspark | kimi::kStartupConfigRemoteKvCache |
+                               kimi::kStartupConfigRemoteKvCacheCheck | kimi::kStartupConfigRemoteKvCacheCorrupt |
+                               kimi::kStartupConfigOnePassForceRedo | kimi::kStartupConfigTurboCmsWide |
+                               kimi::kStartupConfigTurboBatchEdv | kimi::kStartupConfigMoeDownQ1417 |
+                               (0xFFFFu << kimi::kStartupConfigOnePassForceRedoShift);
+    CHECK((kimi::kStartupConfigTurboPrefillFp8Mask & other_cfg) == 0u,
+          "config_flags FP8 prefill bits overlap other switches");
+    StartupDigest built = def;
+    built.config_flags |= 1u << kimi::kStartupConfigTurboPrefillFp8Shift;
+    const char* cfg_fields[] = {"config_flags"};
+    expect_startup_only_diff("FP8 prefill compiled, no --turbo", built, cfg_fields, 1u);
+
+    StartupDigest turbo = def;  // --turbo, profile 2, EDV cap 36, BF16-wire c_ms, EDV-aware horizon
+    turbo.sched_ready |= (1u << 15) | (2u << 22) | (36u << 3) | (1u << 26) | (1u << 27);
+    CHECK((turbo.use_prefill_v7 & kimi::kStartupPrefillTurboFp8Mask) == 0u,
+          "default prefill bits overlap the FP8 prefill bits");
+    StartupDigest turbo_fp8 = turbo;
+    turbo_fp8.config_flags |= 1u << kimi::kStartupConfigTurboPrefillFp8Shift;
+    turbo_fp8.use_prefill_v7 |= 1u << kimi::kStartupPrefillTurboFp8Shift;
+    CHECK(std::memcmp(&turbo_fp8, &turbo, sizeof(turbo)) != 0, "--turbo FP8 prefill keeps the --turbo digest");
+    CHECK(!same_fingerprint_input(turbo_fp8, turbo) && fingerprint_crc(turbo_fp8) != fingerprint_crc(turbo),
+          "--turbo FP8 prefill shares NVMe entries with --turbo without it");
+    CHECK(!same_fingerprint_input(turbo_fp8, def), "--turbo FP8 prefill shares NVMe entries with the default build");
+    CHECK(!same_fingerprint_input(turbo, def), "--turbo shares NVMe entries with the default build");
+}
+
+// Every switch bit of config_flags, sched_ready and use_prefill_v7 (the fixed protocol bits of the default build
+// included) is its own: no two entries of one field share a bit. Each switch also keeps its NVMe fingerprint property:
+// `kept` entries change the fingerprint input, the others do not. sched_ready bit 30 is not a live bit: only the
+// fingerprint copy carries KIMI_MOE_DOWN_Q1417 there.
+struct SwitchBits {
+    const char* name;
+    int field;      // 0 config_flags, 1 sched_ready, 2 use_prefill_v7
+    uint32_t mask;  // every bit the switch can set
+    int kept;       // 1 = enters the NVMe fingerprint, 0 = startup-only, -1 = fixed protocol bits (not toggled here)
+};
+
+uint32_t& switch_field(StartupDigest& d, int f) {
+    return f == 0 ? d.config_flags : (f == 1 ? d.sched_ready : d.use_prefill_v7);
+}
+
+void test_switch_bit_table() {
+    std::printf("[TEST] StartupDigest bit table: every switch has its own bits and its fingerprint property
+");
+    const SwitchBits table[] = {
+        {"enable_dspark", 0, kimi::kStartupConfigEnableDspark, 0},
+        {"KIMI_REMOTE_KV_CACHE", 0, kimi::kStartupConfigRemoteKvCache, 0},
+        {"KIMI_REMOTE_KV_CACHE_CHECK", 0, kimi::kStartupConfigRemoteKvCacheCheck, 0},
+        {"KIMI_REMOTE_KV_CACHE_CHECK=2", 0, kimi::kStartupConfigRemoteKvCacheCorrupt, 0},
+        {"KIMI_PREFILL_ONE_PASS_FORCE_REDO", 0, kimi::kStartupConfigOnePassForceRedo, 0},
+        {"KIMI_PREFILL_ONE_PASS_FORCE_REDO period", 0, 0xFFFFu << kimi::kStartupConfigOnePassForceRedoShift, 0},
+        {"KIMI_TURBO_CMS_WIDE", 0, kimi::kStartupConfigTurboCmsWide, 0},
+        {"KIMI_TURBO_BATCH_EDV", 0, kimi::kStartupConfigTurboBatchEdv, 0},
+        {"KIMI_MOE_DOWN_Q1417", 0, kimi::kStartupConfigMoeDownQ1417, 1},
+        {"KIMI_TURBO_PREFILL_FP8 compiled", 0, kimi::kStartupConfigTurboPrefillFp8Mask, 0},
+        {"sched_ready fixed (sched, batch budget, repack, KDA inter48, MoE WHT)", 1,
+         1u | (1u << 2) | (1u << 11) | (1u << 12) | (1u << 13) | (1u << 14), -1},
+        {"--turbo", 1, 1u << 15, 1},
+        {"--turbo EDV cap", 1, 0xFFu << 3, 1},
+        {"prefill wire / replica / RS plan", 1, 0x1Fu << 17, 0},
+        {"--turbo weight profile", 1, 3u << 22, 1},
+        {"KIMI_DSPARK_DRAFT_W6A8", 1, 1u << 24, 0},
+        {"--turbo EDV without renormalization", 1, 1u << 25, 1},
+        {"--turbo EDV-aware horizon", 1, 1u << 26, 0},
+        {"--turbo BF16-wire c_ms", 1, 1u << 27, 1},
+        {"KIMI_DSPARK_GQA_TILED=2", 1, 1u << 28, 0},
+        {"KIMI_DSPARK_FC_W6A8", 1, 1u << 29, 0},
+        {"KIMI_MOE_DOWN_Q1417 (fingerprint copy only)", 1, 1u << kimi::kStartupFingerprintMoeDownQ1417Bit, -1},
+        {"use_prefill_v7 fixed (v7, RS overlap, Down / residual / ckpt, peer MB, scatter, schedules)", 2,
+         1u | (1u << 31) | (7u << 5) | (0xFFu << 8) | (1u << 16) | (3u << 17) | (7u << 19) | (15u << 25) | (1u << 30),
+         -1},
+        {"KIMI_PREFILL_ONE_PASS", 2, 1u << 1, 0},
+        {"KIMI_TURBO_PREFILL_FP8 effective", 2, kimi::kStartupPrefillTurboFp8Mask, 1},
+    };
+    constexpr size_t n = sizeof(table) / sizeof(table[0]);
+    for (size_t i = 0; i < n; i++) {
+        for (size_t j = i + 1; j < n; j++) {
+            CHECK(table[i].field != table[j].field || (table[i].mask & table[j].mask) == 0u,
+                  "%s and %s share bits 0x%08x", table[i].name, table[j].name, table[i].mask & table[j].mask);
+        }
+    }
+    const StartupDigest base = default_build_digest();
+    for (const SwitchBits& t : table) {
+        if (t.kept < 0) continue;
+        StartupDigest d = base;
+        const uint32_t low = t.mask & (~t.mask + 1u);  // lowest bit of the switch
+        switch_field(d, t.field) ^= low;
+        CHECK(std::memcmp(&d, &base, sizeof(d)) != 0, "%s: no startup digest change", t.name);
+        CHECK(same_fingerprint_input(d, base) == (t.kept == 0), "%s: NVMe fingerprint property (expected %s)", t.name,
+              t.kept ? "kept" : "startup-only");
+    }
+    // The Q14.17 switch is the only one that reaches sched_ready bit 30, and only in the fingerprint copy.
+    StartupDigest q = base;
+    q.config_flags |= kimi::kStartupConfigMoeDownQ1417;
+    const StartupDigest fq = kimi::startup_digest_fingerprint_input(q, default_cache_key());
+    CHECK((base.sched_ready & (1u << kimi::kStartupFingerprintMoeDownQ1417Bit)) == 0u &&
+              (fq.sched_ready & (1u << kimi::kStartupFingerprintMoeDownQ1417Bit)) != 0u,
+          "Q14.17 fingerprint bit");
+}
+
 // The KV pool the fingerprint records on a RAM-clipped boot ignores the C=1 KV cache arena (transport only): the same
 // boot with KIMI_REMOTE_KV_CACHE 0 and 1 keys the same NVMe entries, clipped or not.
 void test_cache_pool_tokens_transport_only() {
@@ -456,6 +570,8 @@ int main() {
     test_fingerprint_invariance();
     test_cache_pool_tokens_transport_only();
     test_default_vs_variant_builds();
+    test_turbo_prefill_fp8();
+    test_switch_bit_table();
     test_mismatch_report();
     if (g_fail) {
         std::printf("test_startup_digest_host: %d check(s) FAILED\n", g_fail);

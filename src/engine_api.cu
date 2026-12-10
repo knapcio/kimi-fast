@@ -1137,6 +1137,9 @@ struct EngineInit {
                 // ranks must agree. It publishes the chunk plan's states (a pass with a row-coupled fallback is
                 // redone), so the NVMe fingerprint masks it.
                 (KIMI_PREFILL_ONE_PASS ? (1u << 1) : 0u) |
+                // --turbo lossy routed-MoE FC1 in prefill (KIMI_TURBO_PREFILL_FP8); 0 without --turbo. Other prefill
+                // arithmetic, so the NVMe fingerprint keeps these bits.
+                ((eng->turbo_prefill_fp8() << kimi::kStartupPrefillTurboFp8Shift) & kimi::kStartupPrefillTurboFp8Mask) |
                 ((pf_peer_mb & 0xFFu) << 8) |
                 (1u << 16) | (3u << 17) |        // SMEM btab and Q14.17 scatter mode
                 (7u << 19) |                     // ping-pong, grouped GEMM, fused routed AR
@@ -1268,6 +1271,13 @@ struct EngineInit {
 #if KIMI_TURBO_BATCH_EDV
         // --turbo batched Foveated-EDV: other draft-row outputs and a per-layer filter launch in batched steps.
         if (eng->turbo && eng->edv_max_u > 0u) local_d.config_flags |= kimi::kStartupConfigTurboBatchEdv;
+#endif
+#ifdef KIMI_HAS_PREFILL_V7
+        // Lossy --turbo routed-MoE FC1 compiled into the prefill library (KIMI_TURBO_PREFILL_FP8), with or without
+        // --turbo: ranks built with different variants refuse to start together.
+        const uint32_t pf_fp8_built = kimi_v7::moe_prefill_v7_turbo_fp8_variant();
+        local_d.config_flags |= (pf_fp8_built << kimi::kStartupConfigTurboPrefillFp8Shift) &
+                                kimi::kStartupConfigTurboPrefillFp8Mask;
 #endif
         const kimi::MoeDecodeWhtTable& wht = eng->moe_dec_wht;
         const uint32_t nl = std::min<uint32_t>(eng->num_layers, KIMI_NUM_LAYERS);

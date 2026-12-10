@@ -1020,6 +1020,15 @@ struct KimiEngine {
     PendingC1IrlsObs      pending_c1_irls{};
 
     bool has_dspark_loaded() const { return dspark.loaded; }
+    // Routed-MoE FC1 variant of the prefill_v7 passes (kimi_v7::launch_moe_prefill_v7 turbo_fp8): the linked library's
+    // KIMI_TURBO_PREFILL_FP8 with --turbo, prefill_v7 and the pre-WHT FC1 it replaces; 0 (exact) otherwise.
+    uint32_t turbo_prefill_fp8() const {
+#ifdef KIMI_HAS_PREFILL_V7
+        return (turbo && use_prefill_v7 && opt_moe_prewht_fc1) ? kimi_v7::moe_prefill_v7_turbo_fp8_variant() : 0u;
+#else
+        return 0u;
+#endif
+    }
     bool has_dspark_ctx() const { return dspark_ctx != nullptr; }
     // The DSpark fc projection runs TP6 row-sharded (each rank its fc rows + fc_allgather).
     bool dspark_fc_tp6_sharded() const {

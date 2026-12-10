@@ -5390,7 +5390,7 @@ struct PrefillChunk {
                     moe_tile_ptr, moe_tile_rows,
                     use_moe_rs_overlap ? &ov_cb : nullptr,
                     moe_prewht_ovr, moe_postwht_ovr, sign_meta_ptr, L.moe_layout,
-                    args.moe_sign_trace ? args.moe_sign_trace + uint64_t(l) * 4u : nullptr);
+                    args.moe_sign_trace ? args.moe_sign_trace + uint64_t(l) * 4u : nullptr, args.moe_turbo_fp8);
             } else {
                 ok = (cudaMemsetAsync(ws.moe_f32, 0, uint64_t(M) * KIMI_ROUTED_HIDDEN * 4ull, st) == cudaSuccess);
             }

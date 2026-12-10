@@ -16,7 +16,8 @@ NVCCFLAGS := -O3 -std=c++17 -gencode arch=$(ARCH),code=$(CODE) -I. -I../include 
 #   KIMI_PREFILL_DOWN_TRANSPOSED=1 post-WHT BM=80 MoE Down issues each Q14.17 red.add row as one 128 B token-row
 #                                  segment via a 4,352 B SMEM stage per half; default 0
 # Both are byte-identical to 0 (moe_prefill_v7.cu). test_prefill_v7 tests 12-14 build every setting themselves.
-# Extra flags for every object and the test binary (e.g. -DKIMI_PREFILL_GROUP_PARALLEL=1, see ../Makefile); a change
+# Extra flags for every object and the test binary (e.g. -DKIMI_PREFILL_GROUP_PARALLEL=1, or -DKIMI_TURBO_PREFILL_FP8=1:
+# lossy --turbo routed-MoE FC1, moe_prefill_v7.cu; see ../Makefile); a change
 # rebuilds them (build/extra_cxxflags.stamp).
 EXTRA_CXXFLAGS ?=
 NVCCFLAGS_AB := $(NVCCFLAGS)

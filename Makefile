@@ -94,10 +94,14 @@ LDFLAGS   := -L$(CUDA_LIB) -lcuda -libverbs -lpthread -lgomp
 #   make EXTRA_CXXFLAGS=-DKIMI_TURBO_BATCH_EDV=1    (--turbo Foveated-EDV in batched steps: every drafted stream's rows
 #        get the C=1 filter on their own, root rows exact; lossy draft rows; default 0; kernels_moe_trellis.cu;
 #        StartupDigest config_flags bit 6)
+#   make EXTRA_CXXFLAGS=-DKIMI_TURBO_PREFILL_FP8=1  (--turbo only, lossy: prefill routed-MoE FC1 on E4M3 tensor cores,
+#        MXFP8 activations x E4M3 weights; default 0 = not compiled, every mode exact as before; StartupDigest
+#        config_flags bits 8..10, use_prefill_v7 bits 22..23 in the NVMe fingerprint)
 # Stack s151 (single quotes: make, not the shell, expands the variables):
 #   make 'EXTRA_CXXFLAGS=$(STACK151_LOSSLESS_FLAGS)' build/libkimi_fast.so
 #   make 'EXTRA_CXXFLAGS=$(STACK151_SIEVED_FLAGS)' build/libkimi_fast.so
 #   make 'EXTRA_CXXFLAGS=$(STACK151_SIEVED_FLAGS) -DKIMI_MOE_DOWN_Q1417=1' build/libkimi_fast.so
+#   make 'EXTRA_CXXFLAGS=$(STACK151_SIEVED_FLAGS) $(STACK151_TURBO_FLAGS)' build/libkimi_fast.so  (A/B under --turbo)
 # STACK151_LOSSLESS_FLAGS: the byte-identical switches of the stack (the LOSSLESS-ON A/B arm). KIMI_MOE_DOWN_Q1417,
 # KIMI_DSPARK_GQA_TILED=2 and KIMI_DSPARK_FC_W6A8 change arithmetic and are not in it; KIMI_PREFILL_TILE_REUSE is
 # byte-identical but was not faster in the single-GPU sieve, so it is left out (the code stays).
@@ -110,6 +114,8 @@ STACK151_LOSSLESS_FLAGS := -DKIMI_MLA_SMEM_PITCH17=1 -DKIMI_MLA_KEY_TILES=1 -DKI
 STACK151_SIEVED_FLAGS   := -DKIMI_MLA_SMEM_PITCH17=1 -DKIMI_MLA_KEY_TILES=1 -DKIMI_DSA_KEY_REGS=1 -DKIMI_DSA_SCORE_TREE=1 \
                            -DKIMI_UNION_BITMAP=1 -DKIMI_KDA_LINEAR_FAST=1 -DKIMI_DSPARK_KV_ONE_CALL=1 \
                            -DKIMI_DSPARK_GQA_TILED=1 -DKIMI_DSPARK_EPILOGUE_FUSED=1 -DKIMI_PREFILL_DOWN_TRANSPOSED=1
+# STACK151_TURBO_FLAGS: the --turbo switches of the stack (active only with --turbo; lossy or startup-agreement bits).
+STACK151_TURBO_FLAGS    := -DKIMI_TURBO_CMS_WIDE=1 -DKIMI_TURBO_BATCH_EDV=1 -DKIMI_TURBO_PREFILL_FP8=1
 # A change of EXTRA_CXXFLAGS rebuilds the objects (build/extra_cxxflags.stamp).
 EXTRA_CXXFLAGS ?=
 NVCCFLAGS += $(EXTRA_CXXFLAGS)

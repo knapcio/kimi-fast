@@ -17,6 +17,9 @@
 //  12-14. Build-time MoE switches KIMI_PREFILL_TILE_REUSE (12), KIMI_PREFILL_DOWN_TRANSPOSED (13), both (14):
 //      byte equality with both switches at 0 on all six TP shards, and paired timing; not in the default set:
 //      `test_prefill_v7 <model_dir> 12|13|14|ab` (ab = all three, loading the shards once)
+//  15. --turbo FP8 routed-MoE FC1 (KIMI_TURBO_PREFILL_FP8): error and timing on real layers, all six TP shards
+//      (information only), plus reproducibility, row-locality and the exact fallback; not in the default set:
+//      `test_prefill_v7 <model_dir> 15 [layer ...]` runs it alone (default layers 1 46 92)
 #include "dense_mxfp8_v7.cuh"
 #include "kda_wy_v7.cuh"
 #include "dsa_tc_prefill_v7.cuh"
@@ -5135,6 +5138,401 @@ static bool run_moe_switch_tests(const std::string& which, const std::string& mo
     return ok && ok12 && ok13 && ok14;
 }
 
+// ============================================================================
+// TEST 15: --turbo FP8 routed-MoE FC1 (KIMI_TURBO_PREFILL_FP8) on real layers, all six TP shards
+//   Upstream on real weights: hidden rows = embedding rows of Zipf(1) token ids over ids [0, 100000), RMSNorm *
+//   post_attn_ln, then each shard's MXFP8 down_proj (together the full 3584-column latent) and the full 896-expert
+//   router assembled from the six router shards (top-16). Every shard runs the exact and the FP8 launch at
+//   M = 512 / 2048 / 4096 with the production options (pre-/post-WHT, cached sign meta).
+//   Reported, not judged: rel L2 of each shard's partial and of the rank-ordered six-shard fold (the MoE output every
+//   rank receives after the reduce) against the exact form; on rank 0, median of 9 timed launches after 3 warm-ups of
+//   the FC1 stage (grouping, pre-WHT, activation quantisation, FC1), the Down stage and the whole call; the exact
+//   output hash (equal for builds with and without the switch).
+//   Checked: every launch succeeds; each shard's FP8 output is bitwise reproducible; one FP8 launch over the rows of
+//   [512,256,135] equals one launch per part (row-local, as merged passes need); an input outlier makes the FP8
+//   launch take the exact FC1 for the whole chunk (bit-identical to the exact launch) and the trace shows it. A build
+//   without the switch must reject an FP8 launch.
+// ============================================================================
+constexpr uint32_t T15_MAX_M = 4096u;
+constexpr uint32_t T15_RANKS = 6u;
+constexpr uint32_t T15_NM    = 3u;
+constexpr uint32_t T15_MS[T15_NM] = {512u, 2048u, 4096u};
+constexpr uint32_t T15_EXT_ROWS = 6500u;
+
+static uint64_t t15_fnv(const void* p, size_t n) {
+    const uint8_t* b = static_cast<const uint8_t*>(p);
+    uint64_t h = 1469598103934665603ull;
+    for (size_t i = 0; i < n; i++) { h ^= b[i]; h *= 1099511628211ull; }
+    return h;
+}
+
+// Zipf(1) ids over [0, 100000): a natural-text-like id skew without a tokenizer (BPE ids roughly follow frequency).
+static std::vector<uint32_t> t15_token_ids(uint32_t n, uint32_t seed) {
+    constexpr uint32_t V = 100000u;
+    std::vector<double> cdf(V);
+    double s = 0.0;
+    for (uint32_t i = 0; i < V; i++) { s += 1.0 / double(i + 1u); cdf[i] = s; }
+    std::mt19937 rng(seed);
+    std::uniform_real_distribution<double> u(0.0, s);
+    std::vector<uint32_t> ids(n);
+    for (auto& id : ids) id = uint32_t(std::lower_bound(cdf.begin(), cdf.end(), u(rng)) - cdf.begin());
+    return ids;
+}
+
+struct T15Ctx {
+    cudaStream_t stream = nullptr;
+    uint32_t variant = 0u;
+    __nv_bfloat16* d_xn = nullptr;   // [4096, 7168] normed hidden rows (later scratch latents)
+    uint8_t* d_xq = nullptr;         // [4096, 7168] MXFP8
+    uint8_t* d_xs = nullptr;         // [4096, 224]
+    __nv_bfloat16* d_tmp = nullptr;  // [4096, 608] one down_proj shard
+    __nv_bfloat16* d_lat = nullptr;  // [4096, 3584] latent
+    __nv_bfloat16* d_wr = nullptr;   // [896, 7168] full router
+    float* d_bias = nullptr;         // [896]
+    float* d_logits = nullptr;       // [4096, 896]
+    uint32_t* d_tids = nullptr;      // [4096, 16]
+    float* d_tg = nullptr;           // [4096, 16]
+    float* d_oe = nullptr;           // [4096, 3584] exact
+    float* d_of = nullptr;           // [4096, 3584] FP8
+    float* d_of2 = nullptr;          // [4096, 3584] FP8 repeat / per-part
+    float* d_ext = nullptr;          // [6500, 3584]
+    uint32_t* d_trace = nullptr;     // [4]
+    kimi_v7::MoeV7SignMeta* d_meta = nullptr;
+    kimi_v7::MoeV7Scratch sc{};
+
+    void alloc() {
+        const size_t big = size_t(T15_MAX_M) * KIMI_ROUTED_HIDDEN;
+        CHECK_CUDA(cudaMalloc(&d_xn, size_t(T15_MAX_M) * KIMI_HIDDEN * 2));
+        CHECK_CUDA(cudaMalloc(&d_xq, size_t(T15_MAX_M) * KIMI_HIDDEN));
+        CHECK_CUDA(cudaMalloc(&d_xs, size_t(T15_MAX_M) * (KIMI_HIDDEN / 32u)));
+        CHECK_CUDA(cudaMalloc(&d_tmp, size_t(T15_MAX_M) * 608u * 2));
+        CHECK_CUDA(cudaMalloc(&d_lat, big * 2));
+        CHECK_CUDA(cudaMalloc(&d_wr, size_t(KIMI_EXPERTS) * KIMI_HIDDEN * 2));
+        CHECK_CUDA(cudaMalloc(&d_bias, size_t(KIMI_EXPERTS) * 4));
+        CHECK_CUDA(cudaMalloc(&d_logits, size_t(T15_MAX_M) * KIMI_EXPERTS * 4));
+        CHECK_CUDA(cudaMalloc(&d_tids, size_t(T15_MAX_M) * KIMI_TOP_K * 4));
+        CHECK_CUDA(cudaMalloc(&d_tg, size_t(T15_MAX_M) * KIMI_TOP_K * 4));
+        CHECK_CUDA(cudaMalloc(&d_oe, big * 4));
+        CHECK_CUDA(cudaMalloc(&d_of, big * 4));
+        CHECK_CUDA(cudaMalloc(&d_of2, big * 4));
+        CHECK_CUDA(cudaMalloc(&d_ext, size_t(T15_EXT_ROWS) * KIMI_ROUTED_HIDDEN * 4));
+        CHECK_CUDA(cudaMalloc(&d_trace, 4u * sizeof(uint32_t)));
+        CHECK_CUDA(cudaMalloc(&d_meta, sizeof(kimi_v7::MoeV7SignMeta)));
+        CHECK_CUDA(sc.alloc(false) ? cudaSuccess : cudaErrorUnknown);
+    }
+    void free() {
+        cudaFree(d_xn); cudaFree(d_xq); cudaFree(d_xs); cudaFree(d_tmp); cudaFree(d_lat); cudaFree(d_wr);
+        cudaFree(d_bias); cudaFree(d_logits); cudaFree(d_tids); cudaFree(d_tg); cudaFree(d_oe); cudaFree(d_of);
+        cudaFree(d_of2); cudaFree(d_ext); cudaFree(d_trace); cudaFree(d_meta);
+        sc.free();
+    }
+};
+
+// Hidden rows of the test: embedding rows of Zipf token ids (rank 0's vocab load; the embedding is not sharded).
+static bool t15_hidden_rows(const std::string& model_dir, std::vector<float>& h) {
+    kimi::Exlr8Loader ld(model_dir, 0u, T15_RANKS);
+    kimi::HostNumaBuf eb{}, lb{};
+    uint8_t *lw = nullptr, *ls = nullptr;
+    __nv_bfloat16* fn = nullptr;
+    if (!ld.load_vocab(eb, lb, &lw, &ls, &fn) || eb.ptr == nullptr) return false;
+    const std::vector<uint32_t> ids = t15_token_ids(T15_MAX_M, 11011u);
+    std::vector<__nv_bfloat16> row(KIMI_HIDDEN);
+    h.assign(size_t(T15_MAX_M) * KIMI_HIDDEN, 0.0f);
+    const __nv_bfloat16* emb = static_cast<const __nv_bfloat16*>(eb.ptr);
+    for (uint32_t r = 0; r < T15_MAX_M; r++) {
+        CHECK_CUDA(cudaMemcpy(row.data(), emb + size_t(ids[r]) * KIMI_HIDDEN, KIMI_HIDDEN * 2, cudaMemcpyDefault));
+        for (uint32_t c = 0; c < KIMI_HIDDEN; c++) h[size_t(r) * KIMI_HIDDEN + c] = __bfloat162float(row[c]);
+    }
+    eb.free();
+    lb.free();
+    return true;
+}
+
+// Latent [4096, 3584] and routes of one layer from its six shards (see the test comment).
+static bool t15_upstream(T15Ctx& c, const std::vector<kimi::LoadedLayer>& sh, const std::vector<float>& h) {
+    if (!sh[0].post_attn_ln) return false;
+    std::vector<__nv_bfloat16> w(KIMI_HIDDEN), xn(size_t(T15_MAX_M) * KIMI_HIDDEN);
+    CHECK_CUDA(cudaMemcpy(w.data(), sh[0].post_attn_ln, KIMI_HIDDEN * 2, cudaMemcpyDefault));
+    for (uint32_t r = 0; r < T15_MAX_M; r++) {
+        const float* x = &h[size_t(r) * KIMI_HIDDEN];
+        double ss = 0.0;
+        for (uint32_t k = 0; k < KIMI_HIDDEN; k++) ss += double(x[k]) * double(x[k]);
+        const float inv = float(1.0 / std::sqrt(ss / double(KIMI_HIDDEN) + double(KIMI_RMS_EPS)));
+        for (uint32_t k = 0; k < KIMI_HIDDEN; k++) {
+            xn[size_t(r) * KIMI_HIDDEN + k] = __float2bfloat16_rn(x[k] * inv * __bfloat162float(w[k]));
+        }
+    }
+    CHECK_CUDA(cudaMemcpy(c.d_xn, xn.data(), xn.size() * 2, cudaMemcpyHostToDevice));
+    kimi::launch_act_quant_bf16_to_mxfp8(c.d_xn, c.d_xq, c.d_xs, T15_MAX_M, KIMI_HIDDEN, nullptr, c.stream);
+    bool ok = true;
+    for (uint32_t r = 0; r < T15_RANKS; r++) {
+        const kimi::LoadedLayer& L = sh[r];
+        if (!L.w_down_proj || !L.w_router || !L.router_bias || L.down_count > 608u ||
+            L.down_offset + L.down_count > KIMI_ROUTED_HIDDEN || L.router_offset + L.router_count > KIMI_EXPERTS) {
+            return false;
+        }
+        ok &= kimi::launch_mxfp8_prefill_gemm(c.d_xq, c.d_xs, L.w_down_proj, L.s_down_proj, c.d_tmp, T15_MAX_M,
+                                              L.down_count, KIMI_HIDDEN, c.stream);
+        CHECK_CUDA(cudaMemcpy2DAsync(c.d_lat + L.down_offset, KIMI_ROUTED_HIDDEN * 2, c.d_tmp, size_t(L.down_count) * 2,
+                                     size_t(L.down_count) * 2, T15_MAX_M, cudaMemcpyDeviceToDevice, c.stream));
+        CHECK_CUDA(cudaMemcpyAsync(c.d_wr + size_t(L.router_offset) * KIMI_HIDDEN, L.w_router,
+                                   size_t(L.router_count) * KIMI_HIDDEN * 2, cudaMemcpyDefault, c.stream));
+        CHECK_CUDA(cudaMemcpyAsync(c.d_bias + L.router_offset, L.router_bias, size_t(L.router_count) * 4,
+                                   cudaMemcpyDefault, c.stream));
+    }
+    ok &= kimi_v7::launch_router_bf16_tc_prefill_v7(c.d_xn, c.d_wr, c.d_bias, c.d_tids, c.d_tg, c.d_logits,
+                                                    T15_MAX_M, KIMI_EXPERTS, c.stream);
+    CHECK_CUDA(cudaStreamSynchronize(c.stream));
+    return ok;
+}
+
+static bool t15_launch(T15Ctx& c, const kimi::LoadedLayer& L, uint32_t M, float* out, uint32_t fp8,
+                       const kimi_v7::MoeDownPassCallbacks* cb = nullptr, const __nv_bfloat16* lat = nullptr,
+                       uint32_t row0 = 0u) {
+    return kimi_v7::launch_moe_prefill_v7(
+        (lat ? lat : c.d_lat) + size_t(row0) * KIMI_ROUTED_HIDDEN, c.d_tids + size_t(row0) * KIMI_TOP_K,
+        c.d_tg + size_t(row0) * KIMI_TOP_K, static_cast<const uint8_t*>(L.moe_tp6_buf.ptr),
+        out + size_t(row0) * KIMI_ROUTED_HIDDEN, M, c.sc, c.stream, c.d_ext,
+        T15_EXT_ROWS, cb, 1, 1, c.d_meta, L.moe_layout, c.d_trace, fp8);
+}
+
+// True when the last launch's trace shows a chunk-wide fallback (flag set after setup, clear at the end).
+static bool t15_fallback_fired(const T15Ctx& c) {
+    const std::vector<uint32_t> t = t10_d2h(c.d_trace, 4u);
+    return (t[0] != 0u && t[2] == 0u) || (t[1] != 0u && t[3] == 0u);
+}
+
+struct T15Times { float fc1 = 0.0f, down = 0.0f, whole = 0.0f; };
+
+static void t15_record_mid(void* user, cudaStream_t s) {
+    CHECK_CUDA(cudaEventRecord(*static_cast<cudaEvent_t*>(user), s));
+}
+
+// Medians of 9 launches after 3 warm-ups; the FC1 stage ends where the launch hands over to the Down passes.
+static T15Times t15_time(T15Ctx& c, const kimi::LoadedLayer& L, uint32_t M, uint32_t fp8, bool& ok) {
+    constexpr int kWarm = 3, kReps = 9;
+    std::vector<cudaEvent_t> ev(3u * (kWarm + kReps));
+    for (auto& e : ev) CHECK_CUDA(cudaEventCreate(&e));
+    kimi_v7::MoeDownPassCallbacks cb{};
+    cb.on_fc1_done = t15_record_mid;
+    bool launched = true;
+    for (int i = 0; i < kWarm + kReps; i++) {
+        cudaEvent_t* e = &ev[3u * i];
+        cb.user = &e[1];
+        CHECK_CUDA(cudaEventRecord(e[0], c.stream));
+        launched &= t15_launch(c, L, M, c.d_of2, fp8, &cb);
+        CHECK_CUDA(cudaEventRecord(e[2], c.stream));
+        if (!launched) break;
+    }
+    CHECK_CUDA(cudaStreamSynchronize(c.stream));
+    T15Times t{};
+    if (launched) {
+        std::vector<float> a, b, w;
+        for (int i = kWarm; i < kWarm + kReps; i++) {
+            float x = 0.0f, y = 0.0f, z = 0.0f;
+            CHECK_CUDA(cudaEventElapsedTime(&x, ev[3u * i], ev[3u * i + 1u]));
+            CHECK_CUDA(cudaEventElapsedTime(&y, ev[3u * i + 1u], ev[3u * i + 2u]));
+            CHECK_CUDA(cudaEventElapsedTime(&z, ev[3u * i], ev[3u * i + 2u]));
+            a.push_back(x); b.push_back(y); w.push_back(z);
+        }
+        for (auto* v : {&a, &b, &w}) std::sort(v->begin(), v->end());
+        t = {a[kReps / 2], b[kReps / 2], w[kReps / 2]};
+    }
+    for (auto& e : ev) cudaEventDestroy(e);
+    ok &= launched;
+    return t;
+}
+
+// One FP8 launch over the rows of [512,256,135] vs one launch per part (rank 0 shard). Returns differing rows.
+static uint64_t t15_row_local(T15Ctx& c, const kimi::LoadedLayer& L, bool& ok, bool& traced) {
+    const uint32_t parts[3] = {512u, 256u, 135u};
+    const uint32_t M = parts[0] + parts[1] + parts[2];
+    ok &= t15_launch(c, L, M, c.d_of, c.variant);
+    CHECK_CUDA(cudaStreamSynchronize(c.stream));
+    traced = t15_fallback_fired(c);
+    uint32_t r0 = 0u;
+    for (uint32_t p : parts) {
+        ok &= t15_launch(c, L, p, c.d_of2, c.variant, nullptr, nullptr, r0);
+        r0 += p;
+    }
+    CHECK_CUDA(cudaStreamSynchronize(c.stream));
+    const size_t n = size_t(M) * KIMI_ROUTED_HIDDEN;
+    const std::vector<float> a = t10_d2h(c.d_of, n), b = t10_d2h(c.d_of2, n);
+    uint64_t rows = 0ull;
+    for (uint32_t r = 0; r < M; r++) {
+        rows += (std::memcmp(&a[size_t(r) * KIMI_ROUTED_HIDDEN], &b[size_t(r) * KIMI_ROUTED_HIDDEN],
+                             KIMI_ROUTED_HIDDEN * 4) != 0) ? 1u : 0u;
+    }
+    return rows;
+}
+
+// Row 100 of a 512-row chunk gets a 128-column block of 60000: the pre-WHT range check fails, so the FP8 launch must
+// run the exact FC1 for the whole chunk. Returns true when both outputs are bit-identical and the trace shows it.
+static bool t15_outlier_fallback(T15Ctx& c, const kimi::LoadedLayer& L, bool& ok) {
+    constexpr uint32_t M = 512u;
+    __nv_bfloat16* lat = c.d_xn;  // free after the upstream
+    CHECK_CUDA(cudaMemcpy(lat, c.d_lat, size_t(M) * KIMI_ROUTED_HIDDEN * 2, cudaMemcpyDeviceToDevice));
+    std::vector<__nv_bfloat16> blk(128u, __float2bfloat16_rn(60000.0f));
+    CHECK_CUDA(cudaMemcpy(lat + size_t(100u) * KIMI_ROUTED_HIDDEN, blk.data(), 256u, cudaMemcpyHostToDevice));
+    ok &= t15_launch(c, L, M, c.d_oe, 0u, nullptr, lat);
+    ok &= t15_launch(c, L, M, c.d_of, c.variant, nullptr, lat);
+    CHECK_CUDA(cudaStreamSynchronize(c.stream));
+    const bool fired = t15_fallback_fired(c);
+    const size_t n = size_t(M) * KIMI_ROUTED_HIDDEN;
+    const bool same = std::memcmp(t10_d2h(c.d_oe, n).data(), t10_d2h(c.d_of, n).data(), n * 4) == 0;
+    printf("  [outlier row, M=%u] FP8 launch == exact launch: %s, fallback traced: %d\n", M, same ? "yes" : "NO",
+           fired ? 1 : 0);
+    return same && fired;
+}
+
+// Exact and FP8 partials of one shard at every M, folded into the running rank-ordered sums.
+struct T15Fold {
+    std::vector<float> e[T15_NM], f[T15_NM];
+    double rel_partial[T15_NM][T15_RANKS] = {};
+    uint32_t fallbacks_e[T15_NM] = {}, fallbacks_f[T15_NM] = {};
+    uint64_t hash_r0[T15_NM] = {};
+};
+
+static bool t15_shard(T15Ctx& c, const kimi::LoadedLayer& L, uint32_t r, T15Fold& fold, bool& repro_ok) {
+    bool ok = kimi_v7::launch_moe_v7_verify_signs(static_cast<const uint8_t*>(L.moe_tp6_buf.ptr), c.d_meta, true, true,
+                                                  c.stream, L.moe_layout);
+    for (uint32_t mi = 0; mi < T15_NM; mi++) {
+        const uint32_t M = T15_MS[mi];
+        const size_t n = size_t(M) * KIMI_ROUTED_HIDDEN;
+        ok &= t15_launch(c, L, M, c.d_oe, 0u);
+        CHECK_CUDA(cudaStreamSynchronize(c.stream));
+        fold.fallbacks_e[mi] += t15_fallback_fired(c) ? 1u : 0u;
+        const std::vector<float> pe = t10_d2h(c.d_oe, n);
+        if (r == 0u) fold.hash_r0[mi] = t15_fnv(pe.data(), n * 4);
+        std::vector<float>& fe = fold.e[mi];
+        if (r == 0u) fe.assign(n, 0.0f);
+        for (size_t i = 0; i < n; i++) fe[i] = fe[i] + pe[i];
+        if (c.variant == 0u) continue;
+        ok &= t15_launch(c, L, M, c.d_of, c.variant);
+        CHECK_CUDA(cudaStreamSynchronize(c.stream));
+        fold.fallbacks_f[mi] += t15_fallback_fired(c) ? 1u : 0u;
+        ok &= t15_launch(c, L, M, c.d_of2, c.variant);
+        CHECK_CUDA(cudaStreamSynchronize(c.stream));
+        const std::vector<float> pf = t10_d2h(c.d_of, n), pf2 = t10_d2h(c.d_of2, n);
+        repro_ok &= std::memcmp(pf.data(), pf2.data(), n * 4) == 0;
+        fold.rel_partial[mi][r] = compare_f32(pe.data(), pf.data(), n).rel_l2;
+        std::vector<float>& ff = fold.f[mi];
+        if (r == 0u) ff.assign(n, 0.0f);
+        for (size_t i = 0; i < n; i++) ff[i] = ff[i] + pf[i];
+    }
+    return ok;
+}
+
+static bool t15_layer(T15Ctx& c, const std::string& model_dir, uint32_t l, const std::vector<float>& h,
+                      bool first_layer) {
+    std::vector<kimi::LoadedLayer> sh(T15_RANKS);
+    bool ok = true;
+    for (uint32_t r = 0; r < T15_RANKS && ok; r++) {
+        kimi::Exlr8Loader ld(model_dir, r, T15_RANKS);
+        ok = ld.load_layer(l, sh[r], /*load_moe=*/true) && sh[r].moe_tp6_buf.ptr != nullptr;
+    }
+    if (!ok) fprintf(stderr, "  ERROR: failed to load the TP6 shards of layer %u\n", l);
+    if (ok && !t15_upstream(c, sh, h)) {
+        fprintf(stderr, "  ERROR: upstream (down_proj / router) of layer %u failed\n", l);
+        ok = false;
+    }
+    if (ok) {
+        T15Fold fold{};
+        bool repro_ok = true;
+        std::vector<kimi_v7::MoeV7SignMeta> metas(T15_RANKS);
+        for (uint32_t r = 0; r < T15_RANKS; r++) {
+            ok &= t15_shard(c, sh[r], r, fold, repro_ok);
+            CHECK_CUDA(cudaMemcpy(&metas[r], c.d_meta, sizeof(kimi_v7::MoeV7SignMeta), cudaMemcpyDeviceToHost));
+        }
+        bool masks_equal = true;
+        for (uint32_t r = 1; r < T15_RANKS; r++) {
+            masks_equal &= std::memcmp(metas[r].sign_in_mask, metas[0].sign_in_mask,
+                                       sizeof(metas[0].sign_in_mask)) == 0;
+        }
+        printf("  [L%u] input sign masks equal on all shards (identical E4M3 activations on every rank): %s\n", l,
+               masks_equal ? "yes" : "no");
+        for (uint32_t mi = 0; mi < T15_NM; mi++) {
+            const uint32_t M = T15_MS[mi];
+            printf("  [L%u M=%4u] exact hash r0=%016llx fold=%016llx | fallbacks (shards) exact=%u", l, M,
+                   (unsigned long long)fold.hash_r0[mi],
+                   (unsigned long long)t15_fnv(fold.e[mi].data(), fold.e[mi].size() * 4), fold.fallbacks_e[mi]);
+            if (c.variant != 0u) {
+                const ErrStats fs = compare_f32(fold.e[mi].data(), fold.f[mi].data(), fold.e[mi].size());
+                printf(" fp8=%u\n  [L%u M=%4u] FP8 rel_l2: six-shard fold %.3e (max_abs %.3e) | partials",
+                       fold.fallbacks_f[mi], l, M, fs.rel_l2, fs.max_abs);
+                for (uint32_t r = 0; r < T15_RANKS; r++) printf(" %.3e", fold.rel_partial[mi][r]);
+            }
+            printf("\n");
+        }
+        // Timing and the checks below run on rank 0's shard with its own cached sign meta.
+        ok &= kimi_v7::launch_moe_v7_verify_signs(static_cast<const uint8_t*>(sh[0].moe_tp6_buf.ptr), c.d_meta, true,
+                                                  true, c.stream, sh[0].moe_layout);
+        for (uint32_t mi = 0; mi < T15_NM; mi++) {
+            const uint32_t M = T15_MS[mi];
+            const T15Times te = t15_time(c, sh[0], M, 0u, ok);
+            printf("  [L%u M=%4u r0 time ms] exact fc1 %.3f down %.3f moe %.3f", l, M, te.fc1, te.down, te.whole);
+            if (c.variant != 0u) {
+                const T15Times tf = t15_time(c, sh[0], M, c.variant, ok);
+                const double per4k = double(tf.whole - te.whole) * 92.0 * (4096.0 / double(M));
+                printf(" | fp8 fc1 %.3f down %.3f moe %.3f | moe delta %+.3f ms = %+.1f ms per 4K tokens x 92 layers",
+                       tf.fc1, tf.down, tf.whole, tf.whole - te.whole, per4k);
+            }
+            printf("\n");
+        }
+        if (c.variant != 0u) {
+            printf("  [L%u] FP8 outputs bitwise reproducible on every shard: %s\n", l, repro_ok ? "yes" : "NO");
+            ok &= repro_ok;
+            if (first_layer) {
+                bool traced = true;
+                const uint64_t rows = t15_row_local(c, sh[0], ok, traced);
+                printf("  [L%u FP8 [512,256,135]] one launch vs per part differing rows=%llu, fallback traced=%d "
+                       "(expected 0, 0)\n", l, (unsigned long long)rows, traced ? 1 : 0);
+                ok &= rows == 0ull && !traced;
+                const bool fb_ok = t15_outlier_fallback(c, sh[0], ok);
+                ok &= fb_ok;
+            }
+        }
+    }
+    for (auto& L : sh) {
+        L.dense_buf.free();
+        L.moe_tp6_buf.free();
+        L.shared_k2_buf.free();
+    }
+    return ok;
+}
+
+static bool test_turbo_fp8_moe_v7(const std::string& model_dir, const std::vector<uint32_t>& layers,
+                                  cudaStream_t stream) {
+    printf("\n===========================================================================\n");
+    printf("[15] --turbo FP8 routed-MoE FC1 (KIMI_TURBO_PREFILL_FP8) on real layers, six TP shards\n");
+    printf("===========================================================================\n");
+    T15Ctx c{};
+    c.stream = stream;
+    c.variant = kimi_v7::moe_prefill_v7_turbo_fp8_variant();
+    printf("  library variant: KIMI_TURBO_PREFILL_FP8=%u%s\n", c.variant,
+           c.variant == 0u ? " (FP8 arms skipped; exact hashes and timing only)" : "");
+    std::vector<float> h;
+    if (!t15_hidden_rows(model_dir, h)) {
+        fprintf(stderr, "  ERROR: failed to load the embedding from %s\n", model_dir.c_str());
+        return false;
+    }
+    c.alloc();
+    bool ok = true;
+    if (c.variant == 0u) {
+        // The launch must refuse a variant the library was not built with (before it touches any buffer).
+        const uint8_t dummy_blob = 0u;
+        const bool rejected = !kimi_v7::launch_moe_prefill_v7(c.d_lat, c.d_tids, c.d_tg, &dummy_blob, c.d_oe, 1u,
+                                                              c.sc, stream, c.d_ext, T15_EXT_ROWS, nullptr, 1, 1,
+                                                              nullptr, kimi::MoeLayout::Full, nullptr, 1u);
+        printf("  FP8 launch on a library without it rejected: %s\n", rejected ? "yes" : "NO");
+        ok &= rejected;
+    }
+    for (size_t i = 0; i < layers.size(); i++) ok &= t15_layer(c, model_dir, layers[i], h, i == 0u);
+    c.free();
+    printf("  [15] verdict: %s (errors and timings are information only)\n", ok ? "PASS" : "FAIL");
+    return ok;
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -5151,6 +5549,26 @@ int main(int argc, char** argv) {
            prop.name, prop.major, prop.minor, prop.multiProcessorCount, max_smem);
     printf("Model: %s\n", model_dir.c_str());
     printf("===========================================================================\n");
+
+    // `test_prefill_v7 <model_dir> 15 [layer ...]` runs only test 15; it loads its own layers (all six shards).
+    if (argc > 2 && std::string(argv[2]) == "15") {
+        std::vector<uint32_t> layers;
+        for (int i = 3; i < argc; i++) {
+            const unsigned long v = std::strtoul(argv[i], nullptr, 10);
+            if (v < 1ul || v >= KIMI_NUM_LAYERS) {
+                fprintf(stderr, "ERROR: layer %s is not a routed-MoE layer (1..%u)\n", argv[i], KIMI_NUM_LAYERS - 1u);
+                return 1;
+            }
+            layers.push_back(uint32_t(v));
+        }
+        if (layers.empty()) layers = {1u, 46u, 92u};
+        cudaStream_t st15 = nullptr;
+        CHECK_CUDA(cudaStreamCreate(&st15));
+        const bool ok15 = test_turbo_fp8_moe_v7(model_dir, layers, st15);
+        CHECK_CUDA(cudaStreamDestroy(st15));
+        printf("\nSUMMARY: [15] turbo_fp8_moe=%s\n", ok15 ? "PASS" : "FAIL");
+        return ok15 ? 0 : 1;
+    }
 
     kimi::Exlr8Loader loader(model_dir, /*rank=*/0u, /*world_size=*/6u);
     kimi::LoadedLayer l1{}, l3{};

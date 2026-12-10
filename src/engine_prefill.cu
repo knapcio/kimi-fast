@@ -280,6 +280,7 @@ KimiFastStatus KimiEngine::exec_prefill_v7_all(const uint32_t* tokens, uint32_t 
     pargs.opt_kda_inter48       = opt_kda_inter48 ? 1 : 0;
     pargs.opt_moe_prewht_fc1    = opt_moe_prewht_fc1 ? 1 : 0;
     pargs.opt_moe_postwht_4pass = opt_moe_postwht_4pass ? 1 : 0;
+    pargs.moe_turbo_fp8         = turbo_prefill_fp8();
 
     uint32_t pos = start_pos;
     const uint32_t end_pos = start_pos + num_tokens;
@@ -1557,6 +1558,7 @@ struct ShardedPrefillStep {
         pargs.opt_kda_inter48       = engine.opt_kda_inter48 ? 1 : 0;
         pargs.opt_moe_prewht_fc1    = engine.opt_moe_prewht_fc1 ? 1 : 0;
         pargs.opt_moe_postwht_4pass = engine.opt_moe_postwht_4pass ? 1 : 0;
+        pargs.moe_turbo_fp8         = engine.turbo_prefill_fp8();
         set_kda_ckpt_args(pargs);
 
         const bool do_head = (is_last_chunk && need_head && engine.w_lm_head && engine.final_norm);
