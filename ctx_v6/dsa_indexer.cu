@@ -13,6 +13,13 @@
 #include <cstring>
 #include <vector>
 
+// 1 = the strided DSA scorer keeps each thread's 16-byte key fragment in registers instead of staging the
+// 16-key tile in shared memory between two barriers. Same values, same FMA order, bit-identical scores;
+// default 0.
+#ifndef KIMI_DSA_KEY_REGS
+#define KIMI_DSA_KEY_REGS 0
+#endif
+
 namespace {
 
 // ============================================================================
@@ -1432,7 +1439,7 @@ __host__ __device__ __forceinline__ uint32_t dsa_seq_staged_blks(const CtxV6Batc
         : 0u;
 }
 
-template <bool Batched>
+template <bool Batched, bool KeyRegs>
 __global__ __launch_bounds__(256, 2)
 void dsa_strided_batched_score_kernel(
     const __nv_bfloat16* __restrict__ dsa_layer_base,
@@ -1520,20 +1527,25 @@ void dsa_strided_batched_score_kernel(
 
         for (uint32_t t0 = 0u; t0 < CTX_V6_PAGE_TOKENS; t0 += 16u) {
             uint32_t k_in = t0 + k_local;
-            if (k_in < valid) {
-                const uint4* kp4 = reinterpret_cast<const uint4*>(
-                    page_ptr + uint64_t(t0) * CTX_V6_DSA_DIM);
-                smk4[tid] = __ldg(kp4 + tid);
-            } else {
-                smk4[tid] = make_uint4(0u, 0u, 0u, 0u);
+            if constexpr (!KeyRegs) {
+                if (k_in < valid) {
+                    const uint4* kp4 = reinterpret_cast<const uint4*>(
+                        page_ptr + uint64_t(t0) * CTX_V6_DSA_DIM);
+                    smk4[tid] = __ldg(kp4 + tid);
+                } else {
+                    smk4[tid] = make_uint4(0u, 0u, 0u, 0u);
+                }
+                __syncthreads();
             }
-            __syncthreads();
 
             uint32_t key_idx = blk * CTX_V6_PAGE_TOKENS + k_in;
             if (key_idx < max_keys_cap) {
                 uint64_t oi = row_out_base + key_idx;
                 if (k_in < valid) {
-                    uint4 kv4 = smk4[tid];
+                    // Thread tid only ever reads the 16 bytes it loaded itself (key tid / 16, chunk tid % 16).
+                    uint4 kv4 = KeyRegs
+                        ? __ldg(reinterpret_cast<const uint4*>(page_ptr + uint64_t(t0) * CTX_V6_DSA_DIM) + tid)
+                        : smk4[tid];
                     __nv_bfloat162 kb0 = *reinterpret_cast<const __nv_bfloat162*>(&kv4.x);
                     __nv_bfloat162 kb1 = *reinterpret_cast<const __nv_bfloat162*>(&kv4.y);
                     __nv_bfloat162 kb2 = *reinterpret_cast<const __nv_bfloat162*>(&kv4.z);
@@ -1573,7 +1585,7 @@ void dsa_strided_batched_score_kernel(
                     out_phys_slots[oi]  = CTX_V6_INVALID_SLOT;
                 }
             }
-            __syncthreads();
+            if constexpr (!KeyRegs) __syncthreads();
         }
     } else {
         uint32_t st_blk = blk - sm_desc.num_owned_pages;
@@ -1585,20 +1597,25 @@ void dsa_strided_batched_score_kernel(
                 ((sm_desc.d_ancestor_mask != nullptr)
                      ? ((k_in < 32u) && (((sm_mask >> k_in) & 1u) != 0u))
                      : (k_in <= sm_r_in_seq));
-            if (k_ok) {
-                const uint4* kp4 = reinterpret_cast<const uint4*>(
-                    sm_desc.d_stage_dsa + uint64_t(s0 + t0) * CTX_V6_DSA_DIM);
-                smk4[tid] = __ldg(kp4 + tid);
-            } else {
-                smk4[tid] = make_uint4(0u, 0u, 0u, 0u);
+            if constexpr (!KeyRegs) {
+                if (k_ok) {
+                    const uint4* kp4 = reinterpret_cast<const uint4*>(
+                        sm_desc.d_stage_dsa + uint64_t(s0 + t0) * CTX_V6_DSA_DIM);
+                    smk4[tid] = __ldg(kp4 + tid);
+                } else {
+                    smk4[tid] = make_uint4(0u, 0u, 0u, 0u);
+                }
+                __syncthreads();
             }
-            __syncthreads();
 
             uint32_t key_idx = blk * CTX_V6_PAGE_TOKENS + k_in_page;
             if (key_idx < max_keys_cap) {
                 uint64_t oi = row_out_base + key_idx;
                 if (k_ok) {
-                    uint4 kv4 = smk4[tid];
+                    uint4 kv4 = KeyRegs
+                        ? __ldg(reinterpret_cast<const uint4*>(
+                              sm_desc.d_stage_dsa + uint64_t(s0 + t0) * CTX_V6_DSA_DIM) + tid)
+                        : smk4[tid];
                     __nv_bfloat162 kb0 = *reinterpret_cast<const __nv_bfloat162*>(&kv4.x);
                     __nv_bfloat162 kb1 = *reinterpret_cast<const __nv_bfloat162*>(&kv4.y);
                     __nv_bfloat162 kb2 = *reinterpret_cast<const __nv_bfloat162*>(&kv4.z);
@@ -1638,7 +1655,7 @@ void dsa_strided_batched_score_kernel(
                     out_phys_slots[oi]  = CTX_V6_INVALID_SLOT;
                 }
             }
-            __syncthreads();
+            if constexpr (!KeyRegs) __syncthreads();
         }
     }
 }
@@ -2225,7 +2242,7 @@ static KimiFastStatus launch_dsa_strided_pipeline(
     if (max_blks > cap_blks) return KIMI_FAST_ERR_OOM;
 
     dim3 g_score(max_blks, total_rows);
-    dsa_strided_batched_score_kernel<Batched><<<g_score, 256, 0, stream>>>(
+    dsa_strided_batched_score_kernel<Batched, (KIMI_DSA_KEY_REGS != 0)><<<g_score, 256, 0, stream>>>(
         d_dsa_layer_base, dsa_page_stride_elems, max_local_pages,
         d_seq_descs, d_row_seq_map, num_seqs, single_desc,
         d_q_idx, d_head_w_bf16, d_head_w_f32,
