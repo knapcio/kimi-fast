@@ -24,6 +24,7 @@ LDFLAGS   := -L$(CUDA_LIB) -lcuda -libverbs -lpthread -lgomp
 #        separate scratch and compares every union row and attention input entry on the device, "[rkv-check]" lines on
 #        stderr, a step fails if its counters cannot be read; slow; config_flags bit 2. CHECK=2 adds a positive control
 #        that flips one bit of an attention input row every 64 layer plans, which must be reported; bit 3)
+#   make EXTRA_CXXFLAGS=-DKIMI_HORIZON_CONF_FLOOR=1 (dynamic C=1 verify can trim to one row for root p1 < 0.30, default 0)
 #   make EXTRA_CXXFLAGS="-DKIMI_HORIZON_STEP_MS=84.6 -DKIMI_HORIZON_ROW_MS=5.39" (C=1 horizon cost model, also
 #        KIMI_HORIZON_TURBO_STEP_MS / _ROW_MS; STEP_MS = step at 6 rows; spec_boost_v7/spec_horizon.hpp)
 #   make EXTRA_CXXFLAGS=-DKIMI_C1_FUSION_LEGACY=0   (C1 sharded pass: 0 = fused c_attn residual / routed c_ms; default 1 = unfused)

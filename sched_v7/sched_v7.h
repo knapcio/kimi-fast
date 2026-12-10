@@ -56,7 +56,12 @@ extern "C" {
 #ifndef KIMI_WIDE_COPY_GATE
 #define KIMI_WIDE_COPY_GATE 1
 #endif
+// Dynamic DSpark verify can trim to a single root row when every root child is weak.
+#if defined(KIMI_HORIZON_CONF_FLOOR) && KIMI_HORIZON_CONF_FLOOR
+#define SCHED_V7_DECISION_POLICY_VERSION ((KIMI_WIDE_COPY_GATE) ? 117u : 118u)
+#else
 #define SCHED_V7_DECISION_POLICY_VERSION ((KIMI_WIDE_COPY_GATE) ? 8u : 9u)
+#endif
 //
 // One prefill pass per follow-up turn (compile time, `-DKIMI_PREFILL_ONE_PASS=0|1`, default 1; prefill_plan.h).
 // 1: once the rest of a sharded-path prompt fits in one chunk it runs as one forward pass, with the KDA checkpoints of

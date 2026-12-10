@@ -48,6 +48,11 @@
 #define KIMI_HORIZON_TURBO_ROW_MS 4.05f
 #endif
 
+// Let exact-row DSpark verifies drop below three rows on weak root proposals.
+#ifndef KIMI_HORIZON_CONF_FLOOR
+#define KIMI_HORIZON_CONF_FLOOR 0
+#endif
+
 namespace kimi::spec_boost {
 
 constexpr float kHorizonStepMs      = float(KIMI_HORIZON_STEP_MS);
@@ -156,7 +161,26 @@ inline uint32_t spec_horizon_row_cap(uint32_t budget_B, uint32_t kv_len, uint32_
     return cap;
 }
 
+#if KIMI_HORIZON_CONF_FLOOR
+// The pass-1/2 root p1 is the largest direct child's conditional probability before SAM fusion.
+// SAM bypass trees use zero passes. A speculative static root uses the four-row tree graph.
+inline bool spec_horizon_weak_root(const DSparkDraftTree& t) {
+    if (!t.beam_passes_used) return false;
+    bool found = false;
+    for (uint32_t i = 1u; i < std::min(t.num_nodes, DSPARK_MAX_TREE_NODES); ++i) {
+        if (t.parents[i] != 0) continue;
+        const float q = t.draft_prob[i];
+        if (!(q >= 0.0f && q < 0.30f)) return false;
+        found = true;
+    }
+    return found;
+}
+#endif
+
 // Number of verify rows (>= 1, <= row_cap) for draft tree t.
+#if KIMI_HORIZON_CONF_FLOOR
+template<bool use_conf_floor = true>
+#endif
 inline uint32_t spec_horizon_rows(const DSparkDraftTree& t, bool has_confidence, uint32_t row_cap,
                                   const SpecHorizonPolicy& p = SpecHorizonPolicy{}) {
     const uint32_t cap = std::max(1u, std::min(row_cap, DSPARK_MAX_TREE_NODES));
@@ -181,16 +205,26 @@ inline uint32_t spec_horizon_rows(const DSparkDraftTree& t, bool has_confidence,
     const bool low_conf = t.step_conf[0] < p.low_conf;
     const uint32_t base = low_conf ? p.low_conf_rows : p.default_rows;
     const uint32_t start_m = std::min(base, cap);
+    uint32_t price_from = start_m;
+    uint32_t floor_rows = p.min_rows;
+#if KIMI_HORIZON_CONF_FLOOR
+    if (use_conf_floor && !p.static_buckets && spec_horizon_weak_root(t)) {
+        floor_rows = 1u;
+        // Price the entire available tree even when the drafter exhausted a short chain.
+        // A missing probability inside the tree still prevents pricing its unknown suffix.
+        if (known == t.num_nodes) price_from = std::min(start_m, known);
+    }
+#endif
 
     // Early exit: drop a weak suffix (every dropped row < exit_path_p) only when moving to a
     // smaller launch shape improves modeled throughput tok[cand] / T(launch_rows(cand)).
     // On static graph buckets {4,6,8,10,12}, M=5 shares the M=6 graph (0 ms saved) and M=3 shares
     // the M=4 graph, so single-row trims inside a bucket never beat keeping the full bucket.
     uint32_t best_m = start_m;
-    if (start_m <= known) {
-        float best_tok = tok[start_m];
-        float best_cost = step_ms(start_m);
-        for (uint32_t cand = start_m; cand > p.min_rows; --cand) {
+    if (price_from <= known) {
+        float best_tok = tok[price_from];
+        float best_cost = step_ms(price_from);
+        for (uint32_t cand = price_from; cand > floor_rows; --cand) {
             if (!(t.path_prob[cand - 1u] < p.exit_path_p)) break;
             const uint32_t next_m = cand - 1u;
             const float next_cost = step_ms(next_m);
