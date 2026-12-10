@@ -10,7 +10,7 @@
 //      differs from it in exactly config_flags, and both have the same NVMe fingerprint.
 //   4. NVMe fingerprint: the canonical input of a default production build is pinned byte for byte (it equals the
 //      KIMIV807 input of the previous layout), and pass count / band, horizon model and every startup-only field leave
-//      it unchanged.
+//      it unchanged; the Q14.17 decode MoE Down build switch (config_flags bit 7) changes it.
 //   5. Mismatch report: names exactly the differing fields.
 //
 // Build: make build/test_startup_digest_host (no CUDA toolkit required).
@@ -324,6 +324,26 @@ void test_fingerprint_invariance() {
     StartupDigest no_prewht = base;
     no_prewht.sched_ready &= ~(1u << 13u);
     CHECK(!same_fingerprint_input(no_prewht, base), "MoE pre-WHT FC1 (sched_ready bit 13) left the fingerprint");
+    // Decode MoE Down in Q14.17 (config_flags bit 7) changes committed states: its own fingerprint, and the
+    // fingerprint copy carries it as sched_ready bit 30 while every startup-only field stays zero.
+    StartupDigest q1417 = base;
+    q1417.config_flags |= kimi::kStartupConfigMoeDownQ1417;
+    CHECK(!same_fingerprint_input(q1417, base), "KIMI_MOE_DOWN_Q1417 (config_flags bit 7) left the fingerprint");
+    const StartupDigest fq = kimi::startup_digest_fingerprint_input(q1417, default_cache_key());
+    const StartupDigest fb = kimi::startup_digest_fingerprint_input(base, default_cache_key());
+    CHECK(fq.sched_ready == (fb.sched_ready | (1u << kimi::kStartupFingerprintMoeDownQ1417Bit)) &&
+              (fb.sched_ready & (1u << kimi::kStartupFingerprintMoeDownQ1417Bit)) == 0u && fq.config_flags == 0u,
+          "KIMI_MOE_DOWN_Q1417 fingerprint encoding");
+    CHECK(kimi::kStartupFingerprintMoeDownQ1417Bit == 30u, "KIMI_MOE_DOWN_Q1417 fingerprint bit %u, assigned 30",
+          kimi::kStartupFingerprintMoeDownQ1417Bit);
+    // The live DSpark step-variant bits (sched_ready 28 / 29) stay masked next to it and never alias it.
+    StartupDigest q1417_draft = q1417;
+    q1417_draft.sched_ready |= (1u << 28u) | (1u << 29u);
+    CHECK(std::memcmp(&q1417_draft, &q1417, sizeof(q1417)) != 0 && same_fingerprint_input(q1417_draft, q1417),
+          "DSpark step-variant bits change the Q14.17 fingerprint");
+    StartupDigest draft_only = base;
+    draft_only.sched_ready |= (1u << 28u) | (1u << 29u);
+    CHECK(!same_fingerprint_input(draft_only, q1417), "DSpark step-variant bits alias the Q14.17 fingerprint bit");
 }
 
 std::string capture_diff(const StartupDigest& a, const StartupDigest& b, uint32_t& n) {

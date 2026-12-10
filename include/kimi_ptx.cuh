@@ -339,6 +339,86 @@ __device__ __forceinline__ float4 finalize_down_q14(int4 q, const uint32_t* __re
     return make_float4(v[0], v[1], v[2], v[3]);
 }
 
+// ============================================================================
+// Decode MoE Down accumulated in Q14.17 (build switch KIMI_MOE_DOWN_Q1417, default 0)
+// ============================================================================
+// The decode Down kernel adds every pick's output straight into per-row integer accumulators instead of writing
+// one FP32 partial per (row, top-k slot); the consumer (top-16 reduce or the routed c_ms fold) converts each row
+// once. The accumulators live in the first three slots of each row of the [rows, 16, 3584] FP32 partials slab,
+// so the slab, its row stride and every caller's row offsets stay as they are; slots 3..15 are never touched.
+//   words [0, 3584)        Q14.17 lane: round(v * 2^17) of every addend with |v| <= 1023 (the prefill v7 Down
+//                          scatter's addend and rounding; 16 such addends cannot overflow int32)
+//   words [3584, 7168)     escape lane: round(v * 2^3) of every finite addend with |v| > 1023, clamped to
+//                          +/-(2^27 - 8) so 16 addends cannot overflow either
+//   words [7168, 7196)     one flag word per 128-column block: bit 0 escape lane used, bit 1 non-finite addend
+// Integer addition is associative, so a row's sum does not depend on the CTA schedule, the launch split or the
+// other rows of the step. The words of [0, MOE_DEC_Q_CLEAR_WORDS) must be zero before the Down launch (the FC1
+// launch clears them).
+#ifndef KIMI_MOE_DOWN_Q1417
+#define KIMI_MOE_DOWN_Q1417 0
+#endif
+#if KIMI_MOE_DOWN_Q1417
+static constexpr uint32_t MOE_DEC_Q_ROW_WORDS   = 16u * 3584u;     // row stride of the partials slab
+static constexpr uint32_t MOE_DEC_Q_ESC_OFF     = 3584u;
+static constexpr uint32_t MOE_DEC_Q_FLAG_OFF    = 2u * 3584u;
+static constexpr uint32_t MOE_DEC_Q_CLEAR_WORDS = 2u * 3584u + 32u;  // both lanes and the flags, whole int4s
+static constexpr float    MOE_DEC_Q_FINE_MAX    = 1023.0f;
+static constexpr float    MOE_DEC_Q_ESC_QMAX    = 134217720.0f;    // 2^27 - 8, exact in FP32
+
+__device__ __forceinline__ void red_add_s32_global(int32_t* p, int32_t v) {
+    asm volatile("red.global.add.s32 [%0], %1;" :: "l"(p), "r"(v) : "memory");
+}
+
+// One warp adds four addends per lane to row accumulator `row_q` at columns col0 + i * step (i = 0..3), all inside
+// the 128-column block `blk`. The whole warp must be converged.
+__device__ __forceinline__ void moe_dec_q1417_add(int32_t* __restrict__ row_q, uint32_t blk, uint32_t col0,
+                                                  uint32_t step, const float v[4]) {
+    bool esc = false, bad = false;
+#pragma unroll
+    for (uint32_t i = 0u; i < 4u; i++) {
+        const uint32_t col = col0 + i * step;
+        if (fabsf(v[i]) <= MOE_DEC_Q_FINE_MAX) {
+            red_add_s32_global(row_q + col, __float2int_rn(v[i] * 131072.0f));
+        } else if (isfinite(v[i])) {
+            const float s = fminf(fmaxf(v[i] * 8.0f, -MOE_DEC_Q_ESC_QMAX), MOE_DEC_Q_ESC_QMAX);
+            red_add_s32_global(row_q + MOE_DEC_Q_ESC_OFF + col, __float2int_rn(s));
+            esc = true;
+        } else {
+            bad = true;
+        }
+    }
+    const uint32_t f = (__any_sync(0xFFFFFFFFu, esc) ? 1u : 0u) | (__any_sync(0xFFFFFFFFu, bad) ? 2u : 0u);
+    if (f != 0u && (threadIdx.x & 31u) == 0u) {
+        atomicOr(reinterpret_cast<unsigned int*>(row_q + MOE_DEC_Q_FLAG_OFF + blk), f);
+    }
+}
+
+// Finalized FP32 values of columns 4l..4l+3 (lane l) of 128-column block `blk` of one row (`row_base` = the row's
+// start in the partials slab). Without escapes this is finalize_down_q14, the prefill finalizer: int -> float *
+// 2^-17, then with sign_mask the Post-WHT signs.out * WHT128 (an all-zero block stays +0.0f). An escaped block adds
+// the escape lane * 2^-3 to each column first; a block with a non-finite addend becomes NaN. Whole warp converged.
+__device__ __forceinline__ float4 moe_dec_q1417_fold(const float* __restrict__ row_base, uint32_t blk,
+                                                     const uint32_t* __restrict__ sign_mask) {
+    const int32_t* q   = reinterpret_cast<const int32_t*>(row_base);
+    const uint32_t c4  = (blk << 5u) + (threadIdx.x & 31u);
+    const uint32_t fl  = reinterpret_cast<const uint32_t*>(q + MOE_DEC_Q_FLAG_OFF)[blk];
+    const int4     qf  = reinterpret_cast<const int4*>(q)[c4];
+    if (fl == 0u) return finalize_down_q14(qf, sign_mask, blk);
+    const int4 qe = reinterpret_cast<const int4*>(q + MOE_DEC_Q_ESC_OFF)[c4];
+    constexpr float kInvQ14_17 = 1.0f / 131072.0f;
+    float v[4] = {__int2float_rn(qf.x) * kInvQ14_17 + __int2float_rn(qe.x) * 0.125f,
+                  __int2float_rn(qf.y) * kInvQ14_17 + __int2float_rn(qe.y) * 0.125f,
+                  __int2float_rn(qf.z) * kInvQ14_17 + __int2float_rn(qe.z) * 0.125f,
+                  __int2float_rn(qf.w) * kInvQ14_17 + __int2float_rn(qe.w) * 0.125f};
+    if ((fl & 2u) != 0u) {
+#pragma unroll
+        for (uint32_t i = 0u; i < 4u; i++) v[i] = __int_as_float(0x7FC00000);
+    }
+    if (sign_mask != nullptr) postwht_signs128(v, sign_mask, blk);
+    return make_float4(v[0], v[1], v[2], v[3]);
+}
+#endif  // KIMI_MOE_DOWN_Q1417
+
 // Drop one 128 B global line from L2 without writeback (PTX discard.global.L2, sm_80+). The line's contents
 // become indeterminate, so call it only on dead scratch whose next access is a full overwrite.
 __device__ __forceinline__ void discard_l2_line(const void* line_128b_aligned) {

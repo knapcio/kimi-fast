@@ -315,7 +315,7 @@ std::vector<float> download_out(const Dev& d, uint32_t M) {
 
 void run_decode_moe(const Dev& d, const uint8_t* blob, MoeLayout ly, const MoeDecodeWht* w, uint32_t M, uint32_t mg) {
     launch_moe_group_dispatch(d.ids, d.gates, d.groups, d.ng, nullptr, M, d.st, w, d.x);
-    launch_moe_tp6_k1p5_fc1_fused(d.x, blob, d.groups, d.ng, mg, d.btab, d.st, w, ly);
+    launch_moe_tp6_k1p5_fc1_fused(d.x, blob, d.groups, d.ng, mg, d.btab, d.st, w, ly, d.partials, M);
     launch_moe_tp6_k1p5_down_quadob(d.btab, blob, d.groups, d.ng, mg, d.out, d.st, d.partials, nullptr, M,
                                     d.ids, false, w, ly);
 }
@@ -345,7 +345,7 @@ std::vector<float> wide_out(const Dev& d, MoeLayout ly, uint32_t M) {
     const uint32_t mg = M * K;
     CK(cudaMemsetAsync(d.partials, 0, size_t(M) * K * W * 4u, d.st));
     launch_moe_group_dispatch_wide(d.ids, d.gates, d.groups, d.ng, M, d.st);
-    launch_moe_tp6_k1p5_fc1_fused(d.x, blob_of(d, ly), d.groups, d.ng, mg, d.btab, d.st, nullptr, ly);
+    launch_moe_tp6_k1p5_fc1_fused(d.x, blob_of(d, ly), d.groups, d.ng, mg, d.btab, d.st, nullptr, ly, d.partials, M);
     launch_moe_tp6_k1p5_down_quadob(d.btab, blob_of(d, ly), d.groups, d.ng, mg, d.out, d.st, d.partials, nullptr, M,
                                     d.ids, true, nullptr, ly);
     CK(cudaStreamSynchronize(d.st));

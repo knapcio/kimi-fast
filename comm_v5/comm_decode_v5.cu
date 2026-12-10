@@ -2474,6 +2474,13 @@ void ar_f32_routed_norm_quant_fused_kernel(
         const uint32_t blk = u - row * ROUTED_BLKS;
         const uint32_t c4  = blk * 32u + lane;
         float4 acc = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+#if KIMI_MOE_DOWN_Q1417
+        // The slab holds the row's Q14.17 accumulators (kimi_ptx.cuh): one read per column, no top-16 fold.
+        (void)NUM_EXPERTS;
+        if (row < act_rows) {
+            acc = kimi::moe_dec_q1417_fold(moe_partials + uint64_t(row) * (TOP_K * ROUTED_W), blk, postwht_sign_mask);
+        }
+#else
         if (row < act_rows) {
             const uint32_t id     = (topk_ids != nullptr && lane < TOP_K) ? topk_ids[uint64_t(row) * TOP_K + lane] : 0u;
             const uint32_t kvalid = __ballot_sync(0xFFFFFFFFu, lane < TOP_K && id < NUM_EXPERTS);
@@ -2491,6 +2498,7 @@ void ar_f32_routed_norm_quant_fused_kernel(
                 acc = make_float4(pv[0], pv[1], pv[2], pv[3]);
             }
         }
+#endif
         dst4_base[uint64_t(row) * ROUTED_W4 + c4] = acc;
     }
 
@@ -2834,18 +2842,29 @@ void ar_bf16w_routed_norm_quant_fused_kernel(
     for (uint32_t row = blockIdx.x; row < rows; row += gridDim.x) {
         uint2* dst_row4 = dst4_base + uint64_t(row) * ROUTED_W4;
         if (row < act_rows) {
+#if KIMI_MOE_DOWN_Q1417
+            // The slab holds the row's Q14.17 accumulators (kimi_ptx.cuh): one read per column, no top-16 fold.
+            (void)NUM_EXPERTS;
+            const float* q_row = moe_partials ? moe_partials + uint64_t(row) * (TOP_K * ROUTED_W) : nullptr;
+#else
             if (moe_partials != nullptr) {
                 if (tid < TOP_K) {
                     sm_kvalid[tid] = (!topk_ids || topk_ids[uint64_t(row) * TOP_K + tid] < NUM_EXPERTS) ? 1u : 0u;
                 }
                 __syncthreads();
             }
+#endif
             const float4* part_row4 = moe_partials ? reinterpret_cast<const float4*>(
                 moe_partials + uint64_t(row) * (TOP_K * ROUTED_W)) : nullptr;
             const float4* acc_row4  = moe_accum ? reinterpret_cast<const float4*>(
                 moe_accum + uint64_t(row) * ROUTED_W) : nullptr;
             for (uint32_t c4 = tid; c4 < ROUTED_W4; c4 += 256u) {
                 float4 acc = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+#if KIMI_MOE_DOWN_Q1417
+                if (q_row != nullptr) {
+                    acc = kimi::moe_dec_q1417_fold(q_row, c4 >> 5u, postwht_sign_mask);
+                } else
+#endif
                 if (part_row4 != nullptr) {
 #pragma unroll
                     for (uint32_t k = 0u; k < TOP_K; k++) {

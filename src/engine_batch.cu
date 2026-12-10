@@ -5730,7 +5730,7 @@ struct BatchStep::Recorder {
         const uint8_t* blobs = static_cast<const uint8_t*>(L.moe_tp6_buf.ptr);
         launch_moe_group_dispatch_wide(ba.readback->router_ids, ba.topk_gates, ba.wide_groups, ba.wide_num_groups, B_grid, st);
         launch_moe_tp6_k1p5_fc1_fused(ba.down_lat, blobs, ba.wide_groups, ba.wide_num_groups, max_g, ba.wide_btab, st,
-            nullptr, L.moe_layout);
+            nullptr, L.moe_layout, ba.wide_partials, B_grid);
         launch_moe_tp6_k1p5_down_quadob(ba.wide_btab, blobs, ba.wide_groups, ba.wide_num_groups, max_g,
             ba.moe_f32, st, ba.wide_partials, nullptr, B_grid, ba.readback->router_ids, fuse_routed, nullptr,
             L.moe_layout);
@@ -5803,7 +5803,8 @@ struct BatchStep::Recorder {
                         moe_wht, ba.down_lat + off * KIMI_ROUTED_HIDDEN);
                     launch_moe_tp6_k1p5_fc1_fused(ba.down_lat + off * KIMI_ROUTED_HIDDEN,
                         static_cast<const uint8_t*>(L.moe_tp6_buf.ptr), engine.moe_groups,
-                        engine.d_num_groups, max_g, engine.down_btab, st, moe_wht, L.moe_layout);
+                        engine.d_num_groups, max_g, engine.down_btab, st, moe_wht, L.moe_layout,
+                        engine.moe_partials, m);
                     launch_moe_tp6_k1p5_down_quadob(engine.down_btab, static_cast<const uint8_t*>(L.moe_tp6_buf.ptr),
                         engine.moe_groups, engine.d_num_groups, max_g, ba.moe_f32 + off * KIMI_ROUTED_HIDDEN,
                         st, engine.moe_partials, d_bs, m, ids, fuse_routed, moe_wht, L.moe_layout);

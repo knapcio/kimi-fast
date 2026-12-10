@@ -620,7 +620,9 @@ void launch_moe_tp6_k1p5_fc1_fused(
     uint32_t* down_btab,             // [max_groups, 4, 512] compact f16 B-fragments
     cudaStream_t stream,
     const MoeDecodeWht* wht = nullptr,   // Pre-WHT when moe_dec_prewht_on(wht) (x_wht from dispatch)
-    MoeLayout layout = MoeLayout::Full);
+    MoeLayout layout = MoeLayout::Full,
+    float* moe_partials = nullptr,   // KIMI_MOE_DOWN_Q1417 builds: the partials slab the following Down launch
+    uint32_t partial_rows = 0u);     // accumulates into; rows [0, partial_rows) are cleared (ignored otherwise)
 
 // QUAD-ob (4 output blocks = 512 cols/CTA) TP6 k1p5 Down with L2::evict_first
 // When moe_partials != nullptr ([M, 16, 3584] L2-resident), writes non-atomic float4 partials
@@ -628,6 +630,9 @@ void launch_moe_tp6_k1p5_fc1_fused(
 // With moe_partials and moe_dec_postwht_mask(wht) != nullptr the partials are PRE-WHT
 // (g * m_e[ob] * y); the reduce (or, with skip_reduce, the consumer of moe_partials) must apply
 // signs.out * WHT128 per 128-column block after the k-sum.
+// KIMI_MOE_DOWN_Q1417 builds: moe_partials instead holds per-row Q14.17 accumulators (kimi_ptx.cuh), which the
+// FC1 launch before this one must have cleared (its moe_partials / partial_rows arguments); the reduce and every
+// consumer read them with moe_dec_q1417_fold.
 void launch_moe_tp6_k1p5_down_quadob(
     const uint32_t* down_btab,       // [max_groups, 4, 512]
     const uint8_t* moe_blobs,        // [896 * KIMI_EXPERT_STRIDE_BYTES] contiguous
@@ -643,6 +648,16 @@ void launch_moe_tp6_k1p5_down_quadob(
     bool skip_reduce = false,
     const MoeDecodeWht* wht = nullptr,
     MoeLayout layout = MoeLayout::Full);
+
+#if KIMI_MOE_DOWN_Q1417
+// KIMI_MOE_DOWN_Q1417 builds, tests only: the default build's Down + top-16 reduce (FP32 partials in each pick's
+// slot, k-ordered FP32 fold), as the reference the Q14.17 form is compared with.
+void launch_moe_tp6_k1p5_down_quadob_f32ref(
+    const uint32_t* down_btab, const uint8_t* moe_blobs, const ActiveExpertGroup* groups,
+    const uint32_t* d_num_groups, uint32_t max_groups, float* out_accum, cudaStream_t stream, float* moe_partials,
+    const KimiStepState* d_state, uint32_t explicit_m, const uint32_t* topk_ids, const MoeDecodeWht* wht,
+    MoeLayout layout, bool skip_reduce);
+#endif
 
 // Fast trellis_k2 (K2=4) Shared MLP (FFN_TP6 = 1024, HIDDEN = 7168, supports M=1..16!)
 void launch_shared_k2_mlp(
