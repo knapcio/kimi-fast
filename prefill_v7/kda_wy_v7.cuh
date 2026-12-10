@@ -15,6 +15,11 @@
 #include <cstdint>
 #include <cstddef>
 
+// 1 = compile --turbo single-pass FP16 KDA WY prefill kernels, 0 = compiled out (default, identical ptxas).
+#ifndef KIMI_TURBO_KDA_FP16
+#define KIMI_TURBO_KDA_FP16 0
+#endif
+
 namespace kimi_v7 {
 
 static constexpr uint32_t KDA_WY_CHUNK   = 64u;
@@ -57,8 +62,12 @@ struct KdaWyCheckpoints {
     __nv_bfloat16* conv[KDA_WY_MAX_CKPTS]  = {};
 };
 
+// Returns 1 if libkimi_prefill_v7.a was compiled with KIMI_TURBO_KDA_FP16=1, else 0.
+uint32_t kda_wy_v7_turbo_fp16_variant();
+
 // Full KDA Prefill (Conv1d + SiLU + L2-RMS + Decay + Sub-Block WY TC Recurrence + O-Norm*Gate + MXFP8 Quant)
 // Matches kernels_v5/kda_mla_v5.cu within rel_err <= 1e-5 (typically ~2e-7) even at g in [-5, 0]!
+// turbo_fp16 = 1 selects single-pass FP16 MMA (--turbo only; requires KIMI_TURBO_KDA_FP16=1, fails closed otherwise).
 bool launch_kda_wy_prefill_v7(
     const __nv_bfloat16* q_raw,       // [M, 2048]
     const __nv_bfloat16* k_raw,       // [M, 2048]
@@ -83,7 +92,8 @@ bool launch_kda_wy_prefill_v7(
     KdaWyScratch& sc,
     cudaStream_t stream = nullptr,
     int inter48_override = -1,
-    const KdaWyCheckpoints* ckpts = nullptr);  // nullable: no interior checkpoint
+    const KdaWyCheckpoints* ckpts = nullptr,  // nullable: no interior checkpoint
+    uint32_t turbo_fp16 = 0u);
 
 // Direct recurrence-only entrypoint on pre-prepared (q, k, v, g_log, rate) for adversarial g in [-5, 0] testing!
 bool launch_kda_wy_recurrence_only_v7(
@@ -97,6 +107,7 @@ bool launch_kda_wy_recurrence_only_v7(
     uint32_t M,
     KdaWyScratch& sc,
     cudaStream_t stream = nullptr,
-    int inter48_override = -1);
+    int inter48_override = -1,
+    uint32_t turbo_fp16 = 0u);
 
 }  // namespace kimi_v7

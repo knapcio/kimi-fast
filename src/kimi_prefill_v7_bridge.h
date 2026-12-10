@@ -373,6 +373,8 @@ struct PrefillV7RunArgs {
     // --turbo only: lossy routed-MoE FC1 variant (kimi_v7::launch_moe_prefill_v7 turbo_fp8). 0 = exact; the engine
     // passes kimi_v7::moe_prefill_v7_turbo_fp8_variant() with --turbo and 0 otherwise.
     uint32_t                     moe_turbo_fp8         = 0u;
+    // --turbo only: single-pass FP16 KDA WY prefill (KIMI_TURBO_KDA_FP16). 0 = exact split-FP16.
+    uint32_t                     kda_turbo_fp16        = 0u;
 
     // Interior KDA checkpoints of this chunk (one-pass C=1 prefill plan, sched_v7/prefill_plan.h). After
     // kda_ckpt_rows[i] rows every KDA layer j copies its recurrent state to kda_ckpt_state[i] + j * kKdaCkptStateFloats

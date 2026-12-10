@@ -107,8 +107,14 @@ constexpr uint32_t kStartupConfigTurboPrefillFp8Mask  = 7u << kStartupConfigTurb
 // use_prefill_v7 bits 22..23: the routed-MoE FC1 variant the prefill runs (--turbo only, 0 = exact).
 constexpr uint32_t kStartupPrefillTurboFp8Shift = 22u;
 constexpr uint32_t kStartupPrefillTurboFp8Mask  = 3u << kStartupPrefillTurboFp8Shift;
+// --turbo single-pass FP16 KDA prefill (KIMI_TURBO_KDA_FP16): compiled switch in config_flags bit 13 (startup-only
+// without --turbo); effective --turbo state in use_prefill_v7 bit 24 (kept in the NVMe fingerprint so cached
+// KDA/KV states never mix across builds).
+constexpr uint32_t kStartupConfigTurboKdaFp16  = 1u << 13u;
+constexpr uint32_t kStartupPrefillTurboKdaFp16 = 1u << 24u;
 static_assert((kStartupConfigTurboPrefillFp8Mask & (kStartupConfigTurboCmsWide | kStartupConfigTurboBatchEdv |
-                                                    kStartupConfigMoeDownQ1417 | (0xFFFFu << kStartupConfigOnePassForceRedoShift))) == 0u,
+                                                    kStartupConfigMoeDownQ1417 | kStartupConfigTurboKdaFp16 |
+                                                    (0xFFFFu << kStartupConfigOnePassForceRedoShift))) == 0u,
               "config_flags bits of KIMI_TURBO_PREFILL_FP8 overlap other switches");
 
 constexpr size_t kStartupDigestFingerprintBytes = offsetof(StartupDigest, horizon_step_ms_bits);

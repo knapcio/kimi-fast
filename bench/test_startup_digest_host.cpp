@@ -437,6 +437,28 @@ void test_turbo_prefill_fp8() {
     CHECK(!same_fingerprint_input(turbo, def), "--turbo shares NVMe entries with the default build");
 }
 
+void test_turbo_kda_fp16() {
+    std::printf("[TEST] --turbo single-pass FP16 KDA prefill: startup agreement and NVMe fingerprint\n");
+    const StartupDigest def = default_build_digest();
+    CHECK((def.config_flags & kimi::kStartupConfigTurboKdaFp16) == 0u &&
+              (def.use_prefill_v7 & kimi::kStartupPrefillTurboKdaFp16) == 0u,
+          "the default build sets the KDA FP16 bits");
+    StartupDigest built = def;
+    built.config_flags |= kimi::kStartupConfigTurboKdaFp16;
+    const char* cfg_fields[] = {"config_flags"};
+    expect_startup_only_diff("KDA FP16 compiled, no --turbo", built, cfg_fields, 1u);
+
+    StartupDigest turbo = def;
+    turbo.sched_ready |= (1u << 15) | (2u << 22) | (36u << 3) | (1u << 26) | (1u << 27);
+    StartupDigest turbo_kda = turbo;
+    turbo_kda.config_flags   |= kimi::kStartupConfigTurboKdaFp16;
+    turbo_kda.use_prefill_v7 |= kimi::kStartupPrefillTurboKdaFp16;
+    CHECK(std::memcmp(&turbo_kda, &turbo, sizeof(turbo)) != 0, "--turbo KDA FP16 keeps the --turbo digest");
+    CHECK(!same_fingerprint_input(turbo_kda, turbo) && fingerprint_crc(turbo_kda) != fingerprint_crc(turbo),
+          "--turbo KDA FP16 shares NVMe entries with --turbo without it");
+    CHECK(!same_fingerprint_input(turbo_kda, def), "--turbo KDA FP16 shares NVMe entries with the default build");
+}
+
 // Every switch bit of config_flags, sched_ready and use_prefill_v7 (the fixed protocol bits of the default build
 // included) is its own: no two entries of one field share a bit. Each switch also keeps its NVMe fingerprint property:
 // `kept` entries change the fingerprint input, the others do not. sched_ready bit 30 is not a live bit: only the
@@ -465,6 +487,7 @@ void test_switch_bit_table() {
         {"KIMI_TURBO_BATCH_EDV", 0, kimi::kStartupConfigTurboBatchEdv, 0},
         {"KIMI_MOE_DOWN_Q1417", 0, kimi::kStartupConfigMoeDownQ1417, 1},
         {"KIMI_TURBO_PREFILL_FP8 compiled", 0, kimi::kStartupConfigTurboPrefillFp8Mask, 0},
+        {"KIMI_TURBO_KDA_FP16 compiled", 0, kimi::kStartupConfigTurboKdaFp16, 0},
         {"sched_ready fixed (sched, batch budget, repack, KDA inter48, MoE WHT)", 1,
          1u | (1u << 2) | (1u << 11) | (1u << 12) | (1u << 13) | (1u << 14), -1},
         {"--turbo", 1, 1u << 15, 1},
@@ -483,6 +506,7 @@ void test_switch_bit_table() {
          -1},
         {"KIMI_PREFILL_ONE_PASS", 2, 1u << 1, 0},
         {"KIMI_TURBO_PREFILL_FP8 effective", 2, kimi::kStartupPrefillTurboFp8Mask, 1},
+        {"KIMI_TURBO_KDA_FP16 effective", 2, kimi::kStartupPrefillTurboKdaFp16, 1},
     };
     constexpr size_t n = sizeof(table) / sizeof(table[0]);
     for (size_t i = 0; i < n; i++) {
@@ -570,6 +594,7 @@ int main() {
     test_cache_pool_tokens_transport_only();
     test_default_vs_variant_builds();
     test_turbo_prefill_fp8();
+    test_turbo_kda_fp16();
     test_switch_bit_table();
     test_mismatch_report();
     if (g_fail) {

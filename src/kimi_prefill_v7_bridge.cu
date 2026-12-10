@@ -4239,7 +4239,7 @@ struct PrefillChunk {
                     L.conv_q, L.conv_k, L.conv_v, L.dt_bias, L.a_log, L.o_norm,
                     ch, ch + 3u * 2048u, ch + 6u * 2048u,
                     args.kda_states[kda_idx], ws.attn_out, ws.attn_fp8, ws.attn_sc,
-                    sub_m, ws.kda_sc, st, kda_inter48_ovr, ckpts.n > 0u ? &ckpts : nullptr);
+                    sub_m, ws.kda_sc, st, kda_inter48_ovr, ckpts.n > 0u ? &ckpts : nullptr, args.kda_turbo_fp16);
             });
             if (!ok) return fail_cuda("kda_wy", l);
             return KIMI_FAST_OK;

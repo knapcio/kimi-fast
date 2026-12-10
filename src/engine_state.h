@@ -1029,6 +1029,14 @@ struct KimiEngine {
         return 0u;
 #endif
     }
+    // Single-pass FP16 KDA WY prefill (KIMI_TURBO_KDA_FP16): active only with --turbo and prefill_v7; 0 (exact) otherwise.
+    uint32_t turbo_kda_fp16() const {
+#ifdef KIMI_HAS_PREFILL_V7
+        return (turbo && use_prefill_v7) ? kimi_v7::kda_wy_v7_turbo_fp16_variant() : 0u;
+#else
+        return 0u;
+#endif
+    }
     bool has_dspark_ctx() const { return dspark_ctx != nullptr; }
     // The DSpark fc projection runs TP6 row-sharded (each rank its fc rows + fc_allgather).
     bool dspark_fc_tp6_sharded() const {
