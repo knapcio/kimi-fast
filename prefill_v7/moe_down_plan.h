@@ -7,6 +7,10 @@
 #ifndef KIMI_PREFILL_DOWN_TWO_PASS
 #define KIMI_PREFILL_DOWN_TWO_PASS 0
 #endif
+// Also split a local Down with no ReduceScatter pack to overlap.
+#ifndef KIMI_PREFILL_DOWN_TWO_PASS_LOCAL
+#define KIMI_PREFILL_DOWN_TWO_PASS_LOCAL 0
+#endif
 // Compare each split Down with the original 28-block pass on the same FC1 tiles.
 #ifndef KIMI_PREFILL_DOWN_TWO_PASS_CHECK
 #define KIMI_PREFILL_DOWN_TWO_PASS_CHECK 0

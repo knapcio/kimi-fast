@@ -41,9 +41,10 @@ LDFLAGS   := -L$(CUDA_LIB) -lcuda -libverbs -lpthread -lgomp
 #        pass is redone with the chunk plan; outputs must equal the chunk-plan build; default 0 = compiled out)
 #   make EXTRA_CXXFLAGS=-DKIMI_WIDE_COPY_GATE=0     (wide 17..64-row copy verify: 0 = bet on every proposal; default 1 =
 #        only once the tail follows the source for 16 tokens; spec_boost_v7/copy_index.hpp; decision policy 6 vs 7)
-#   make EXTRA_CXXFLAGS=-DKIMI_PREFILL_DOWN_TWO_PASS=1 (two 14-block post-WHT Down slices at 512..1170 rows;
+#   make EXTRA_CXXFLAGS=-DKIMI_PREFILL_DOWN_TWO_PASS=1 (two 14-block post-WHT Down slices for ReduceScatter at 512..1170 rows;
 #        default 0. Bit-exact; ranks agree on the ReduceScatter wire layout, outside the NVMe fingerprint.)
 #   Add -DKIMI_PREFILL_DOWN_TWO_PASS_CHECK=1 to compare both Down schedules and report [down-check] counters.
+#   Add -DKIMI_PREFILL_DOWN_TWO_PASS_LOCAL=1 to also split standalone Down (slower on GB10).
 # A change of EXTRA_CXXFLAGS rebuilds the objects (build/extra_cxxflags.stamp).
 EXTRA_CXXFLAGS ?=
 NVCCFLAGS += $(EXTRA_CXXFLAGS)

@@ -2357,10 +2357,10 @@ static uint32_t select_moe_fc1_bm(uint32_t M) {
     return M < 512u ? MOE_V7_FC1_BM : 40u;
 }
 
-static uint32_t select_moe_down_ob_step(uint32_t M, bool use_postwht_4pass) {
+static uint32_t select_moe_down_ob_step(uint32_t M, bool use_postwht_4pass, bool pack_postwht) {
     static constexpr uint32_t kDivs[6] = {28u, 14u, 7u, 4u, 2u, 1u};
     if (use_postwht_4pass) {
-        return postwht_down_ob_step(M, KIMI_PREFILL_DOWN_TWO_PASS != 0);
+        return postwht_down_ob_step(M, KIMI_PREFILL_DOWN_TWO_PASS && (pack_postwht || KIMI_PREFILL_DOWN_TWO_PASS_LOCAL));
     }
     for (uint32_t d : kDivs) {
         if (uint64_t(M) * uint64_t(d) * 128ull * sizeof(float) <= L2_ACC_F32_BUDGET) {
@@ -2432,7 +2432,7 @@ bool launch_moe_v7_verify_signs(
 uint32_t moe_prefill_v7_query_down_ob_step(uint32_t M, int* out_scatter_mode, int postwht_override) {
     if (out_scatter_mode) *out_scatter_mode = 3;
     if (M == 0u || M > MOE_V7_MAX_M) return 0u;
-    return select_moe_down_ob_step(M, postwht_override != 0);
+    return select_moe_down_ob_step(M, postwht_override != 0, true);
 }
 
 // Copies a launch's (sign_in_ok, sign_out_ok) into `trace` (nullable) on the stream: once after the flags are set up
@@ -2531,7 +2531,8 @@ static bool moe_prefill_v7_run(
         return false;
     }
     const bool use_postwht_4pass = postwht_override != 0;
-    uint32_t fused_ob_step = select_moe_down_ob_step(M, use_postwht_4pass);
+    const bool fused_pack = use_postwht_4pass && pass_cb && pass_cb->pack_postwht;
+    uint32_t fused_ob_step = select_moe_down_ob_step(M, use_postwht_4pass, fused_pack);
     if (pass_cb != nullptr && pass_cb->ob_step_override != 0u) {
         fused_ob_step = pass_cb->ob_step_override;
     }
@@ -2659,7 +2660,6 @@ static bool moe_prefill_v7_run(
     if (split && !reference_down<COMPACT>(moe_blobs, M, sc, sign_meta, tiles_down, stream)) return false;
 #endif
     const uint32_t* const fb_guard = use_postwht_4pass ? &sign_meta->sign_out_ok : nullptr;
-    const bool fused_pack = use_postwht_4pass && pass_cb && pass_cb->pack_postwht;
 
     for (uint32_t pass = 0u; pass < pass_sched.n_passes; pass++) {
         const uint32_t ob0    = pass_sched.ob0[pass];

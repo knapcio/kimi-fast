@@ -24,7 +24,7 @@ static __global__ void store_down_failure(float* vote, bool failed) {
 }
 
 template<class Slots>
-void vote_down_check(Slots& slots, const CommV5DevMem* mem, float* vote, bool local_ok, cudaStream_t st) {
+uint32_t send_down_check_vote(Slots& slots, const CommV5DevMem* mem, float* vote, bool local_ok, cudaStream_t st) {
     uint32_t slot = 0u;
     if (!slots.collect_clean_slots(slots.sc_live_mask, 1u, &slot)) {
         slots.fire_pf_barrier(st);
@@ -32,11 +32,22 @@ void vote_down_check(Slots& slots, const CommV5DevMem* mem, float* vote, bool lo
     }
     store_down_failure<<<1, 1, 0, st>>>(vote, !local_ok);
     kimi_comm_v5_prefill_scatter_send_f32(mem, vote, 1u, 1u, slot, st);
-    kimi_comm_v5_prefill_owner_reduce_send_f32(mem, nullptr, 1u, 1u, slot, st);
+    return slot;
+}
+
+template<class Slots>
+void finish_down_check_vote(Slots& slots, const CommV5DevMem* mem, float* vote, uint32_t slot, cudaStream_t st) {
     kimi_comm_v5_prefill_gather_wait_f32(mem, vote, 1u, 1u, slot, st);
     slots.sc_live_mask = 0u;
     slots.ga_live_mask = 1u << slot;
     slots.pf_slot_cur = (slot + 1u) & (COMM_V5_PREFILL_SLOTS - 1u);
+}
+
+template<class Slots>
+void vote_down_check(Slots& slots, const CommV5DevMem* mem, float* vote, bool local_ok, cudaStream_t st) {
+    const uint32_t slot = send_down_check_vote(slots, mem, vote, local_ok, st);
+    kimi_comm_v5_prefill_owner_reduce_send_f32(mem, nullptr, 1u, 1u, slot, st);
+    finish_down_check_vote(slots, mem, vote, slot, st);
 }
 #endif
 
@@ -192,8 +203,8 @@ struct MoeRsOverlapState {
         return cb;
     }
 
-    void finish(const __nv_bfloat16* norm, uint8_t* owner_fp8, uint8_t* owner_sc, uint8_t* routed_fp8,
-                uint8_t* routed_sc, uint32_t max_owner_rows, cudaStream_t st) {
+    uint32_t send_gather(const __nv_bfloat16* norm, uint8_t* owner_fp8, uint8_t* owner_sc,
+                         uint32_t max_owner_rows, cudaStream_t st) {
         kimi_comm_v5_prefill_row_col_owner_reduce_f32(
             comm_mem,
             my_rt_rows ? owner_rt : nullptr,
@@ -218,6 +229,11 @@ struct MoeRsOverlapState {
             my_rt_rows ? owner_fp8 : nullptr,
             my_rt_rows ? owner_sc  : nullptr,
             M, KIMI_ROUTED_HIDDEN, 0u, max_owner_rows, ag_slot, st);
+        return ag_slot;
+    }
+
+    void wait_gather(uint8_t* routed_fp8, uint8_t* routed_sc, uint32_t max_owner_rows,
+                     uint32_t ag_slot, cudaStream_t st) {
         kimi_comm_v5_prefill_sp_ag_mxfp8_wait(
             comm_mem,
             routed_fp8, routed_sc,
@@ -225,6 +241,12 @@ struct MoeRsOverlapState {
         *sc_live_mask = 0u;
         *ga_live_mask = (1u << ag_slot);
         *pf_slot_cur  = (ag_slot + 1u) & (COMM_V5_PREFILL_SLOTS - 1u);
+    }
+
+    void finish(const __nv_bfloat16* norm, uint8_t* owner_fp8, uint8_t* owner_sc, uint8_t* routed_fp8,
+                uint8_t* routed_sc, uint32_t max_owner_rows, cudaStream_t st) {
+        const uint32_t slot = send_gather(norm, owner_fp8, owner_sc, max_owner_rows, st);
+        wait_gather(routed_fp8, routed_sc, max_owner_rows, slot, st);
     }
 };
 
