@@ -294,6 +294,9 @@ struct BatchSeqMeta {
     uint32_t              max_tokens = 0u;
     uint32_t              generated = 0u;
     uint32_t              prefix_hit_tokens = 0u;
+#if KIMI_DSPARK_CTX_WITH_TIP
+    uint64_t              previous_draft_tip = 0u;
+#endif
     uint32_t              prefill_pos = 0u;
     // Concurrent prefill slices granted to other sequences since this sequence's last prefill slice (identical on
     // every rank; sched_v7/prefill_pick.h).
@@ -752,11 +755,29 @@ struct KimiEngine {
     // C=1 decode, wide and isolated copies, the concurrent prefill slice, decode bursts and batched steps. These run
     // in lockstep, so whether the stamp moved since a run paused is the same on every rank.
     uint64_t c1_work_gen = 0u;
+#if KIMI_DSPARK_CTX_WITH_TIP
+    // The live single-slot ring and its pending taps survive writes to target-only scratch.
+    uint32_t draft_tip_owner = SCHED_INVALID_SEQ;
+    uint32_t draft_tip_pos = 0;
+    bool holds_draft_tip(uint32_t sid, uint32_t pos) const {
+        return draft_tip_owner == sid && draft_tip_pos == pos;
+    }
+    void note_draft_tip(uint32_t sid, uint32_t pos) {
+        draft_tip_owner = sid;
+        draft_tip_pos = pos;
+    }
+#endif
 #if KIMI_REMOTE_KV_CACHE
     // C=1 sharded pass KV cache: continues only across consecutive C=1 decode steps of one sequence with no other
     // writer of the working state in between (remote_kv_cache.h).
     rkv::Ticket rkv_ticket;
 #endif
+    void touch_c1_draft_work() {
+#if KIMI_DSPARK_CTX_WITH_TIP
+        draft_tip_owner = SCHED_INVALID_SEQ;
+#endif
+        touch_c1_work();
+    }
     void touch_c1_work() {
         ++c1_work_gen;
         c1_pf_run = C1PrefillRun{};
@@ -1150,7 +1171,7 @@ struct KimiEngine {
 
     // Called on every C=1 session start / prefix switch.
     void reset_dspark_ctx() {
-        touch_c1_work();
+        touch_c1_draft_work();
         if (dspark_ctx) dspark_tree_reset(dspark_ctx);
         // Scheduler sequences carry their own estimator; the context's serves single-session API callers.
         if (dspark_ctx && kIrlsPerSeq) dspark_tree_reset_acceptance_estimator(dspark_ctx);
@@ -1403,11 +1424,17 @@ struct KimiEngine {
     KimiFastStatus finish_prefill_chunk_v5(uint32_t M, uint32_t start_pos, uint32_t bank_cnt,
                                            bool is_last_chunk, bool need_head, uint32_t* out_next_token,
                                            uint32_t top_logprobs);
+#if KIMI_DSPARK_CTX_WITH_TIP
+    enum ShardedDraftCapture { kSkipDraft, kCaptureC1, kCaptureConcurrentTip };
+#else
+    using ShardedDraftCapture = bool;
+    static constexpr bool kSkipDraft = false, kCaptureC1 = true;
+#endif
     KimiFastStatus exec_prefill_sharded_v8(uint32_t sid, const uint32_t* tokens, uint32_t M,
                                            uint32_t start_pos, bool is_last_chunk,
                                            bool need_head, uint32_t* out_next_token,
                                            uint32_t top_logprobs = 0u,
-                                           bool capture_dspark = true,
+                                           ShardedDraftCapture draft_capture = kCaptureC1,
                                            const PrefillKdaCkpts* kda_ckpts = nullptr);
 
     // Continuous batching, sched_v7 sync & sharded KV decode (src/engine_batch.cu)

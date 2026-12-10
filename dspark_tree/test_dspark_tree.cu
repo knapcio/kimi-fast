@@ -8,6 +8,9 @@
 //   4. Live GB10 Hardware Latency Benchmark (TP1 single-GPU AND TP6 per-rank production slice!)
 //   6. Draft-only W6A8 layers: quantizer / GEMV exactness, caller-storage independence, TP6 slice latency
 #include "kimi_dspark_tree.h"
+#if KIMI_DSPARK_CTX_WITH_TIP
+#include "tip_window_copy.hpp"
+#endif
 #include "dspark_kernels.cuh"
 #include "dspark_margin_math.cuh"
 #include "kimi_kernels.cuh"
@@ -1270,6 +1273,178 @@ struct DeviceArray {
     DeviceArray(const DeviceArray&) = delete;
 };
 
+#if KIMI_DSPARK_CTX_WITH_TIP
+template<class Operation>
+static float median_tip_us(Operation op) {
+    cudaEvent_t begin{}, end{};
+    if (cudaEventCreate(&begin) != cudaSuccess) return -1;
+    if (cudaEventCreate(&end) != cudaSuccess) { cudaEventDestroy(begin); return -1; }
+    float ms[15]{};
+    bool ok = true;
+    for (int i = -3; ok && i < 15; ++i) {
+        ok = cudaEventRecord(begin) == cudaSuccess && op() == cudaSuccess &&
+             cudaEventRecord(end) == cudaSuccess && cudaEventSynchronize(end) == cudaSuccess;
+        if (ok && i >= 0) ok = cudaEventElapsedTime(&ms[i], begin, end) == cudaSuccess;
+    }
+    cudaEventDestroy(end);
+    cudaEventDestroy(begin);
+    std::sort(ms, ms + 15);
+    return ok ? ms[7] * 1000.f : -1.f;
+}
+
+static bool test_tip_shape(uint32_t heads, uint32_t first, uint32_t tip, uint32_t suffix) {
+    using namespace kimi::dspark;
+    constexpr uint32_t win = DSPARK_SLIDING_WINDOW, cap = win + 256, layers = DSPARK_NUM_LAYERS;
+    constexpr uint32_t planes = 2 * layers, m = DSPARK_BLOCK_SIZE;
+    const uint32_t dim = heads * DSPARK_HEAD_DIM, qdim = dim * 6, end = tip + suffix;
+    const size_t stride = size_t(cap) * dim, out_stride = size_t(m) * qdim;
+    const size_t out_bytes = layers * (out_stride + out_stride / 32);
+    DeviceArray<__nv_bfloat16> live(planes * stride), packed(planes * size_t(win) * dim);
+    DeviceArray<__nv_bfloat16> q(m * qdim), block(m * dim);
+    DeviceArray<uint32_t> pos(m);
+    DeviceArray<uint8_t> out(out_bytes);
+    if (!live.p || !packed.p || !q.p || !block.p || !pos.p || !out.p) return false;
+    __nv_bfloat16* keys[layers], *values[layers];
+    for (unsigned l = 0; l < layers; ++l) {
+        keys[l] = live.p + 2 * l * stride;
+        values[l] = keys[l] + stride;
+    }
+    std::vector<uint16_t> ring(planes * stride, 0x7fc0u);
+    auto fill = [&](uint32_t lo, uint32_t hi) {
+        for (unsigned p = 0; p < planes; ++p) {
+            for (uint32_t t = lo; t < hi; ++t) {
+                for (uint32_t d = 0; d < dim; ++d) {
+                    const uint32_t bits = 1664525u * (t + 17u * p) + 1013904223u * (d + 1u);
+                    const float x = float(int(bits >> 24) - 128) / 128.f + (t >= tip ? 2.f : 0.f);
+                    ring[p * stride + size_t(t % cap) * dim + d] = f32_to_bf16_cpu(
+                        (p % 2 && t == tip - 1) ? 4096.f : x);
+                }
+            }
+        }
+    };
+    fill(first, tip);
+    auto upload = [&] { return cudaMemcpy(live.p, ring.data(), ring.size() * 2, cudaMemcpyHostToDevice); };
+    if (upload() != cudaSuccess) return false;
+    const TipRange rows{first, tip};
+    auto copy = [&](bool restore) {
+        return copy_tip_planes(keys, values, cap, dim, rows, packed.p, restore, nullptr);
+    };
+    const float save_us = median_tip_us([&] { return copy(false); });
+    if (save_us < 0 || cudaMemset(live.p, 0, ring.size() * 2) != cudaSuccess) return false;
+    const float restore_us = median_tip_us([&] { return copy(true); });
+    if (restore_us < 0) return false;
+    std::vector<uint16_t> got(ring.size());
+    if (cudaMemcpy(got.data(), live.p, got.size() * 2, cudaMemcpyDeviceToHost) != cudaSuccess) return false;
+    for (size_t i = 0; i < got.size(); ++i)
+        if (got[i] != (ring[i] == 0x7fc0u ? 0u : ring[i])) return false;
+
+    uint32_t positions[m];
+    for (unsigned i = 0; i < m; ++i) positions[i] = end + i;
+    if (cudaMemcpy(pos.p, positions, sizeof(positions), cudaMemcpyHostToDevice) != cudaSuccess ||
+        cudaMemset(q.p, 0, out_stride * 2) != cudaSuccess ||
+        cudaMemset(block.p, 0, size_t(m) * dim * 2) != cudaSuccess) return false;
+    auto attend = [&](uint32_t floor, uint32_t capacity) {
+        for (unsigned l = 0; l < layers; ++l) {
+            auto* dst = out.p + l * (out_stride + out_stride / 32);
+            launch_dspark_gqa_causal_quant(q.p, block.p, block.p, keys[l], values[l], pos.p,
+                end, capacity, 1, m, heads * 6, heads, dst, dst + out_stride, nullptr, floor);
+        }
+        return cudaGetLastError();
+    };
+    std::vector<uint8_t> cold(out_bytes), result(out_bytes);
+    auto read = [&](std::vector<uint8_t>& host) {
+        return cudaMemcpy(host.data(), out.p, host.size(), cudaMemcpyDeviceToHost) == cudaSuccess;
+    };
+    fill(tip, end);
+    if (upload() != cudaSuccess || attend(first, cap) != cudaSuccess || !read(cold)) return false;
+    auto append_suffix = [&](uint32_t capacity) {
+        for (unsigned p = 0; p < planes; ++p) {
+            uint32_t t = tip;
+            while (t < end) {
+                const uint32_t n = std::min({cap - t % cap, capacity - t % capacity, end - t});
+                const size_t src = p * stride + size_t(t % cap) * dim;
+                const size_t dst = p * stride + size_t(t % capacity) * dim;
+                if (cudaMemcpy(live.p + dst, ring.data() + src, size_t(n) * dim * 2, cudaMemcpyHostToDevice)
+                    != cudaSuccess) return false;
+                t += n;
+            }
+        }
+        return true;
+    };
+    if (cudaMemset(live.p, 0, ring.size() * 2) != cudaSuccess || !append_suffix(win)) return false;
+    const float old_us = median_tip_us([&] { return attend(tip, win); });
+    if (old_us < 0 || !read(result) || (result == cold) != (suffix >= win - 1)) return false;
+    // The suffix can wrap over the oldest tip rows. Append it after restoring the page boundary.
+    if (cudaMemset(live.p, 0, ring.size() * 2) != cudaSuccess || copy(true) != cudaSuccess || !append_suffix(cap))
+        return false;
+    const float new_us = median_tip_us([&] { return attend(first, cap); });
+    if (new_us < 0 || !read(result) || result != cold) return false;
+    std::printf("[tip] heads=%u first=%u tip=%u suffix=%u bytes=%zu save_us=%.2f restore_us=%.2f "
+                "suffix_gqa_us=%.2f restored_gqa_us=%.2f PASS\n", heads, first, tip, suffix,
+                size_t(tip - first) * planes * dim * 2, save_us, restore_us, old_us, new_us);
+    return true;
+}
+
+static bool test_tip_windows() {
+    for (uint32_t heads : {2u, 3u, 16u}) {
+        struct Shape { uint32_t first, tip, suffix; };
+        for (auto shape : {Shape{0, 256, 1}, Shape{0, 2048, 255}, Shape{27648, 29696, 300},
+                           Shape{28160, 30208, 300}, Shape{29681, 29696, 7}, Shape{0, 2048, 2046},
+                           Shape{0, 2048, 2047}, Shape{0, 2048, 2048}}) {
+            if (!test_tip_shape(heads, shape.first, shape.tip, shape.suffix)) {
+                std::fprintf(stderr, "[tip] heads=%u first=%u tip=%u suffix=%u FAIL (%s)\n",
+                             heads, shape.first, shape.tip, shape.suffix, cudaGetErrorString(cudaPeekAtLastError()));
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
+// Compare the first production draft after a hit with an uninterrupted
+// history, including a different conversation overwriting every live slot.
+static bool test_tip_tree(DSparkWeightsRef w) {
+    w.draft_w6a8_layers = 1u;
+    constexpr uint32_t cap = DSPARK_SLIDING_WINDOW + 256, tip = 30208, suffix = 300;
+    constexpr uint32_t first = tip - DSPARK_SLIDING_WINDOW;
+    DSparkTreeCtx* ctx = nullptr;
+    cudaStream_t st{};
+    if (cudaStreamCreateWithFlags(&st, cudaStreamNonBlocking) != cudaSuccess) return false;
+    if (dspark_tree_init(&w, cap, &ctx) != KIMI_FAST_OK) {
+        cudaStreamDestroy(st);
+        return false;
+    }
+    auto ingest = [&](unsigned pos, unsigned n, unsigned source) {
+        return dspark_tree_ingest_ctx_bf16(ctx, w.embed_tokens + size_t(source) * DSPARK_HIDDEN, n, pos, st)
+            == KIMI_FAST_OK;
+    };
+    auto cfg = dspark_tree_default_config();
+    auto draft = [&](DSparkDraftTree& tree) {
+        return dspark_tree_draft_step_ctx_bf16(ctx, w.embed_tokens + size_t(8192 + suffix - 1) * DSPARK_HIDDEN,
+                                              1, tip + suffix, 100, &cfg, nullptr,
+                                              &tree, nullptr, st) == KIMI_FAST_OK;
+    };
+    DSparkDraftTree cold{}, warm{}, miss{}, legacy{};
+    uint64_t previous = 0;
+    bool ok = dspark_tree_reserve_tips(ctx) == KIMI_FAST_OK && ingest(first, DSPARK_SLIDING_WINDOW + 37, 256)
+              && dspark_tree_save_tip(ctx, &previous, 71, tip, 0, st) == KIMI_FAST_OK && ingest(tip, suffix - 1, 8192) && draft(cold);
+    auto hit = [&](uint64_t node, DSparkDraftTree& tree) {
+        dspark_tree_reset(ctx);
+        dspark_tree_set_kv_min_pos(ctx, tip);
+        return dspark_tree_restore_tip(ctx, node, tip, st) == KIMI_FAST_OK && ingest(tip, suffix - 1, 8192) && draft(tree);
+    };
+    dspark_tree_reset(ctx);
+    dspark_tree_set_kv_min_pos(ctx, tip);
+    ok = ok && ingest(tip, suffix - 1, 8192) && draft(legacy) && ingest(first, cap, 16384) &&
+         hit(72, miss) && hit(71, warm) && !std::memcmp(&miss, &legacy, sizeof(miss)) &&
+         !std::memcmp(&warm, &cold, sizeof(warm)) && std::memcmp(&cold, &legacy, sizeof(cold));
+    dspark_tree_free(ctx);
+    cudaStreamDestroy(st);
+    std::printf("[tip-tree] tip=%u suffix=%u %s\n", tip, suffix, ok ? "PASS" : "FAIL");
+    return ok;
+}
+#endif
+
 template<class Launch>
 static float median_head_ms(Launch launch, cudaStream_t stream) {
     cudaEvent_t start{}, end{};
@@ -2123,12 +2298,7 @@ static bool test_batched_dspark_slots(const DSparkWeightsRef& w) {
     return true;
 }
 
-}  // namespace
-
-int main(int argc, char** argv) {
-    const char* dspark_path = (argc > 1) ? argv[1] : "/path/to/models/Kimi-K3.1-Pro-DSpark/model.safetensors";
-    const char* vocab_path  = (argc > 2) ? argv[2] : "/path/to/models/Kimi-K3.1-Pro-exlr8-k1p5/dense/exlr8-vocab.safetensors";
-
+static bool test_device_verifiers() {
     cudaDeviceProp prop{};
     cudaGetDeviceProperties(&prop, 0);
     std::printf("Device 0: %s (sm_%d%d, %d SMs, %.1f GB)\n",
@@ -2136,20 +2306,51 @@ int main(int argc, char** argv) {
                 double(prop.totalGlobalMem) / double(1ull << 30));
 
     // 1. Run exact KL=0.0 verifier proofs first
-    if (!test_lossless_verifiers()) return 1;
+    return test_lossless_verifiers();
+}
+
+static bool valid_weight_args(int argc, char** argv, bool& tip_weights) {
+    tip_weights = false;
+#if KIMI_DSPARK_CTX_WITH_TIP
+    tip_weights = argc == 4 && !std::strcmp(argv[3], "--tip-window");
+#endif
+    if ((argc > 3 && !tip_weights) || (argc > 1 && argv[1][0] == '-') || (argc > 2 && argv[2][0] == '-')) {
+        std::fprintf(stderr, "Unsupported test arguments or feature disabled in this build\n");
+        return false;
+    }
+    return true;
+}
+
+static bool open_test_weights(MiniSt& ds, MiniSt& vocab, const char* ds_path, const char* vocab_path) {
+    if (!ds.open(ds_path)) {
+        std::fprintf(stderr, "ERROR: Cannot open %s\n", ds_path);
+        return false;
+    }
+    if (!vocab.open(vocab_path)) {
+        std::fprintf(stderr, "ERROR: Cannot open %s\n", vocab_path);
+        ds.close();
+        return false;
+    }
+    return true;
+}
+
+}  // namespace
+
+int main(int argc, char** argv) {
+#if KIMI_DSPARK_CTX_WITH_TIP
+    if (argc == 2 && !std::strcmp(argv[1], "--tip-window")) return test_tip_windows() ? 0 : 1;
+#endif
+    bool tip_weights;
+    if (!valid_weight_args(argc, argv, tip_weights)) return 2;
+    const char* dspark_path = (argc > 1) ? argv[1] : "/path/to/models/Kimi-K3.1-Pro-DSpark/model.safetensors";
+    const char* vocab_path  = (argc > 2) ? argv[2] : "/path/to/models/Kimi-K3.1-Pro-exlr8-k1p5/dense/exlr8-vocab.safetensors";
+
+    if (!test_device_verifiers()) return 1;
 
     // 2. Load REAL Kimi-K3.1-Pro-DSpark + exlr8-vocab weights
     std::printf("\n=== [TEST 2] Real Kimi-K3.1-Pro-DSpark Weight Load & GPU vs CPU Parity ===\n");
     MiniSt sf_ds, sf_voc;
-    if (!sf_ds.open(dspark_path)) {
-        std::fprintf(stderr, "ERROR: Cannot open %s\n", dspark_path);
-        return 1;
-    }
-    if (!sf_voc.open(vocab_path)) {
-        std::fprintf(stderr, "ERROR: Cannot open %s\n", vocab_path);
-        sf_ds.close();
-        return 1;
-    }
+    if (!open_test_weights(sf_ds, sf_voc, dspark_path, vocab_path)) return 1;
 
     DSparkWeightsRef w{};
     w.local_q_heads  = DSPARK_Q_HEADS;
@@ -2227,6 +2428,10 @@ int main(int argc, char** argv) {
         return 1;
     }
 
+#if KIMI_DSPARK_CTX_WITH_TIP
+    if (!test_tip_tree(w)) return 1;
+    if (tip_weights) return 0;
+#endif
     // Create DSparkTreeCtx
     DSparkTreeCtx* ctx = nullptr;
     if (dspark_tree_init(&w, 2048u, &ctx) != KIMI_FAST_OK) {

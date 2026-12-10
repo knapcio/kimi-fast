@@ -10,6 +10,7 @@
 #include <stddef.h>
 #include <stdint.h>
 #include "../include/kimi_fast.h"
+#include "../include/kimi_dspark_tip.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -295,6 +296,18 @@ void dspark_tree_reset(DSparkTreeCtx* ctx);
 // Sets the earliest valid KV position (inclusive) in DSpark's sliding-window ring buffer.
 // Allows lossless speculative drafting after a prefix-cache hit without reading stale KV below min_pos.
 void dspark_tree_set_kv_min_pos(DSparkTreeCtx* ctx, uint32_t min_pos);
+#if KIMI_DSPARK_CTX_WITH_TIP
+// Reserve once at boot. Save the resident suffix ending at the exact radix node;
+// previous starts at the matched ancestor and advances on publication. Protect
+// incoming if another sequence is about to restore that node.
+KimiFastStatus dspark_tree_reserve_tips(DSparkTreeCtx* ctx);
+KimiFastStatus dspark_tree_save_tip(DSparkTreeCtx* ctx, uint64_t* previous, uint64_t node,
+                                    uint32_t end, uint64_t incoming, cudaStream_t stream);
+// After reset and set_kv_min_pos(end), a miss leaves the suffix-only floor in place.
+KimiFastStatus dspark_tree_restore_tip(DSparkTreeCtx* ctx, uint64_t node, uint32_t end, cudaStream_t stream);
+uint32_t dspark_tree_has_tip(const DSparkTreeCtx* ctx, uint64_t node, uint32_t end);
+void dspark_tree_rewind_tip_range(DSparkTreeCtx* ctx, uint32_t pos);
+#endif
 
 // Frees all GPU & pinned host resources owned by ctx (does NOT free attached weights).
 void dspark_tree_free(DSparkTreeCtx* ctx);
