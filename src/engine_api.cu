@@ -1260,6 +1260,11 @@ struct EngineInit {
 #if KIMI_MOE_DOWN_Q1417
         local_d.config_flags |= kimi::kStartupConfigMoeDownQ1417;
 #endif
+#if KIMI_WIDE_DECODE_FAST
+        // Wide decode forms (KIMI_WIDE_DECODE_FAST): other arithmetic for 17..64-row steps, so ranks must agree and
+        // the NVMe fingerprint keeps the bit.
+        local_d.use_prefill_v7 |= kimi::kStartupPrefillWideDecodeFast;
+#endif
         if (KIMI_PREFILL_ONE_PASS_FORCE_REDO) {
             local_d.config_flags |= kimi::kStartupConfigOnePassForceRedo |
                                     (uint32_t(KIMI_PREFILL_ONE_PASS_FORCE_REDO) << kimi::kStartupConfigOnePassForceRedoShift);

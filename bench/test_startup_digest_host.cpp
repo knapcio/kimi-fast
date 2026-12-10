@@ -482,6 +482,7 @@ void test_switch_bit_table() {
          1u | (1u << 31) | (7u << 5) | (0xFFu << 8) | (1u << 16) | (3u << 17) | (7u << 19) | (15u << 25) | (1u << 30),
          -1},
         {"KIMI_PREFILL_ONE_PASS", 2, 1u << 1, 0},
+        {"KIMI_WIDE_DECODE_FAST", 2, kimi::kStartupPrefillWideDecodeFast, 1},
         {"KIMI_TURBO_PREFILL_FP8 effective", 2, kimi::kStartupPrefillTurboFp8Mask, 1},
     };
     constexpr size_t n = sizeof(table) / sizeof(table[0]);
@@ -508,6 +509,16 @@ void test_switch_bit_table() {
     CHECK((base.sched_ready & (1u << kimi::kStartupFingerprintMoeDownQ1417Bit)) == 0u &&
               (fq.sched_ready & (1u << kimi::kStartupFingerprintMoeDownQ1417Bit)) != 0u,
           "Q14.17 fingerprint bit");
+    // KIMI_WIDE_DECODE_FAST: off in the default build, on it changes only use_prefill_v7 and a different NVMe key.
+    StartupDigest w = base;
+    w.use_prefill_v7 |= kimi::kStartupPrefillWideDecodeFast;
+    CHECK((base.use_prefill_v7 & kimi::kStartupPrefillWideDecodeFast) == 0u, "wide decode bit set in the default build");
+    CHECK(fingerprint_crc(w) != kDefaultFingerprintCrc && fingerprint_crc(base) == kDefaultFingerprintCrc,
+          "wide decode NVMe key");
+    // The bits other p151 packages assign in use_prefill_v7 (2: prefill alpha, 3: short-suffix decode / partial tip /
+    // dynamic-k fingerprint copy, 24: --turbo FP16 KDA) stay clear of it.
+    CHECK((kimi::kStartupPrefillWideDecodeFast & ((1u << 2) | (1u << 3) | (1u << 24))) == 0u,
+          "wide decode bit aliases a p151 package bit");
 }
 
 // The KV pool the fingerprint records on a RAM-clipped boot ignores the C=1 KV cache arena (transport only): the same
