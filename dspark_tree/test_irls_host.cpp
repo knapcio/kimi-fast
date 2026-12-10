@@ -306,7 +306,7 @@ void test_engine_table() {
         DSparkAcceptanceEstimator stale = *reused;
         stale_steps = run_request(kTarget, stale);
     }
-    table.reset(3u, kLongPrompt);
+    table.reset(3u, kLongPrompt, false);
     CHECK(same(*reused, warm), "acquire did not restore the prior");
     CHECK(run_request(kTarget, *reused) == want, "a reused slot gives different steps than a fresh one");
     CHECK(same(*reused, solo), "a reused slot ends with different estimator bits than a fresh one");
@@ -364,13 +364,25 @@ void test_prior_selection() {
     }
     // The table seeds a slot from the prompt length of each acquire, whatever the slot held before.
     kimi::spec_boost::SeqIrlsTable<4u> table;
-    table.reset(1u, kLimit);
+    table.reset(1u, kLimit, false);
     CHECK(same(*table.select(true, true, 1u), at_limit), "acquire with %u tokens seeds another prior", kLimit);
-    table.reset(1u, kLimit + 1u);
+    table.reset(1u, kLimit + 1u, false);
     CHECK(same(*table.select(true, true, 1u), above), "acquire with %u tokens seeds another prior", kLimit + 1u);
-    table.reset(1u, kLimit);
+    table.reset(1u, kLimit, false);
     CHECK(same(*table.select(true, true, 1u), at_limit), "a slot keeps the prior of its previous occupant");
     CHECK(same(*table.select(true, true, 0u), warm), "resetting slot 1 touched slot 0");
+
+    // A turbo acquire must restore every byte of the long prior with early refitting disabled.
+    DSparkAcceptanceEstimator regular = warm;
+    regular.first_refit = 0u;
+    for (uint32_t length : {1u, kLimit, kLimit + 1u}) {
+        table.reset(1u, length, true);
+        auto& turbo = *table.select(true, true, 1u);
+        CHECK(same(turbo, regular), "turbo acquire at %u tokens differs from the regular long prior", length);
+        DSparkAcceptanceEstimator reference = regular;
+        CHECK(run_request(kTarget, turbo) == run_request(kTarget, reference) && same(turbo, reference),
+              "turbo refit behaviour differs at %u tokens", length);
+    }
 
     // Same request, same prompt length: identical steps and estimator bits.
     DSparkAcceptanceEstimator r1 = at_limit, r2 = kimi::spec_boost::margin_irls_prior_for_prompt(kLimit);

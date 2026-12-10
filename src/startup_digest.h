@@ -283,7 +283,8 @@ static_assert(startup_bits_disjoint(kStartupSwitchBits, sizeof(kStartupSwitchBit
 constexpr uint32_t kStartupIrlsFirstRefitMask = 0xFFFFu;   // KIMI_IRLS_FIRST_REFIT (steps; 0 = none)
 constexpr uint32_t kStartupIrlsShortPrior     = 1u << 16;  // KIMI_IRLS_SHORT_PRIOR=1
 
-constexpr uint32_t startup_digest_irls_variant(uint32_t first_refit, uint32_t short_prior) {
+constexpr uint32_t startup_digest_irls_variant(uint32_t first_refit, uint32_t short_prior, bool turbo = false) {
+    if (turbo) return 0u;
     return (first_refit & kStartupIrlsFirstRefitMask) | (short_prior != 0u ? kStartupIrlsShortPrior : 0u);
 }
 

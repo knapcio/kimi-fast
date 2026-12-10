@@ -147,8 +147,6 @@ uint32_t refit(Fit* est) {
 
 }  // namespace
 
-extern "C" {
-
 void dspark_acceptance_estimator_build_prior(DSparkEstimatorBuildPrior* out) {
     if (!out) return;
     out->margin_slope = DSPARK_WARM_MARGIN_SLOPE;
@@ -163,15 +161,16 @@ void dspark_acceptance_estimator_build_prior(DSparkEstimatorBuildPrior* out) {
     for (uint32_t k = 0u; k < DSPARK_IRLS_NUM_BINS; k++) out->short_margin_intercepts[k] = kWarmMarginShortIntercepts[k];
 }
 
-void dspark_acceptance_estimator_init(
+void kimi::dspark::init_estimator(
     DSparkAcceptanceEstimator* est,
     uint32_t warm_start,
-    uint32_t with_margin)
+    uint32_t with_margin,
+    bool turbo)
 {
     if (!est) return;
     std::memset(est, 0, sizeof(*est));
     est->refit_interval = DSPARK_IRLS_REFIT_INTERVAL;
-    est->first_refit    = kFirstRefit;
+    est->first_refit    = turbo ? 0u : kFirstRefit;
     est->warm_started   = warm_start ? 1u : 0u;
     est->with_margin    = with_margin ? 1u : 0u;
 
@@ -193,15 +192,28 @@ void dspark_acceptance_estimator_init(
     }
 }
 
+void kimi::dspark::init_estimator_for_prompt(DSparkAcceptanceEstimator* est, uint32_t prompt_tokens, bool turbo) {
+    init_estimator(est, 1u, 1u, turbo);
+    if (!est || !dspark_warm_prior_is_short(prompt_tokens, !turbo && kShortPrior)) return;
+    est->slope = DSPARK_WARM_MARGIN_SHORT_SLOPE;
+    for (uint32_t k = 0u; k < DSPARK_IRLS_NUM_BINS; k++) est->intercepts[k] = kWarmMarginShortIntercepts[k];
+}
+
+extern "C" {
+
+void dspark_acceptance_estimator_init(
+    DSparkAcceptanceEstimator* est,
+    uint32_t warm_start,
+    uint32_t with_margin)
+{
+    kimi::dspark::init_estimator(est, warm_start, with_margin, false);
+}
+
 void dspark_acceptance_estimator_init_for_prompt(
     DSparkAcceptanceEstimator* est,
     uint32_t prompt_tokens)
 {
-    dspark_acceptance_estimator_init(est, 1u, 1u);
-    if (!est || !dspark_warm_prior_is_short(prompt_tokens, kShortPrior)) return;
-    // Same curvature and counts as the default prior; only the starting point differs.
-    est->slope = DSPARK_WARM_MARGIN_SHORT_SLOPE;
-    for (uint32_t k = 0u; k < DSPARK_IRLS_NUM_BINS; k++) est->intercepts[k] = kWarmMarginShortIntercepts[k];
+    kimi::dspark::init_estimator_for_prompt(est, prompt_tokens, false);
 }
 
 float dspark_acceptance_estimator_predict(

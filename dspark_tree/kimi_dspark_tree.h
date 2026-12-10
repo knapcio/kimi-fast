@@ -135,7 +135,7 @@ static_assert(KIMI_TREE_DEEP_CHAIN_CONT_Q >= 0 && KIMI_TREE_DEEP_CHAIN_CONT_Q <=
 #endif
 #endif
 
-// Short-prompt warm prior (compile time, `-DKIMI_IRLS_SHORT_PRIOR=0|1`, default 1). 1: a per-sequence estimator whose
+// Lossless-mode short-prompt warm prior (compile time, `-DKIMI_IRLS_SHORT_PRIOR=0|1`, default 1). 1: a per-sequence estimator whose
 // prompt has at most DSPARK_WARM_SHORT_PROMPT_TOKENS tokens (the full prompt, including a prefix-cache hit) starts
 // from the prior below; longer prompts and the DSpark context's own estimator keep the prior above. The prior is
 // chosen once, when the sequence is created. Short prompts accept deeper drafts than long contexts at the same
@@ -158,7 +158,7 @@ static_assert(KIMI_TREE_DEEP_CHAIN_CONT_Q >= 0 && KIMI_TREE_DEEP_CHAIN_CONT_Q <=
 #define DSPARK_WARM_MARGIN_SHORT_B3     -1.730f
 #define DSPARK_WARM_MARGIN_SHORT_B4     -1.854f
 #endif
-// Early first refit (compile time, `-DKIMI_IRLS_FIRST_REFIT=<steps>`, default 24, 0 = none): an estimator refits for the
+// Lossless-mode early first refit (compile time, `-DKIMI_IRLS_FIRST_REFIT=<steps>`, default 24, 0 = none): an estimator refits for the
 // first time after this many of its own observed steps, then every refit interval after that refit. A step counts
 // only if it produced an observation, and the early refit also waits for DSPARK_IRLS_FIRST_REFIT_MIN_OBS
 // observations (one per fitted parameter), so it never solves from fewer. Valid values: 0, or
@@ -748,6 +748,10 @@ namespace kimi {
 struct LoadedDSpark;
 }
 namespace kimi::dspark {
+// Turbo uses the long prior and the regular refit interval at every prompt length.
+void init_estimator(DSparkAcceptanceEstimator* est, uint32_t warm_start, uint32_t with_margin, bool turbo);
+void init_estimator_for_prompt(DSparkAcceptanceEstimator* est, uint32_t prompt_tokens, bool turbo);
+void enable_margin_irls(DSparkTreeCtx* ctx, uint32_t enable, uint32_t warm_start, bool turbo);
 void fill_weights_from_loaded(
     const kimi::LoadedDSpark& loaded,
     const __nv_bfloat16* embed_tokens,

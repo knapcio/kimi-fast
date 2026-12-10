@@ -1685,7 +1685,8 @@ struct EngineInit {
         local_d.dspark_irls_refit_interval      = prior.refit_interval;
         local_d.dspark_irls_warm_counts_bits    = kimi::startup_digest_float_bits(prior.warm_counts);
         local_d.dspark_irls_warm_curvature_bits = kimi::startup_digest_float_bits(prior.warm_curvature);
-        local_d.dspark_irls_variant             = kimi::startup_digest_irls_variant(prior.first_refit, prior.short_prior);
+        local_d.dspark_irls_variant =
+            kimi::startup_digest_irls_variant(prior.first_refit, prior.short_prior, eng->turbo != nullptr);
         local_short_prior.magic               = kimi::KIMI_SHORT_PRIOR_DIGEST_MAGIC;
         local_short_prior.short_prompt_tokens = prior.short_prompt_tokens;
         local_short_prior.slope_bits          = kimi::startup_digest_float_bits(prior.short_margin_slope);
@@ -2044,7 +2045,7 @@ struct EngineInit {
                 return init_status;
             }
             if (eng->dspark.conf_w != nullptr) {
-                dspark_tree_enable_margin_irls(eng->dspark_ctx, 1u, 1u);
+                kimi::dspark::enable_margin_irls(eng->dspark_ctx, 1u, 1u, eng->turbo != nullptr);
             }
             eng->dspark_cfg = dspark_tree_default_config();
             eng->dspark_cfg.budget_B    = spec_B;
@@ -4062,7 +4063,7 @@ static kimi::BatchSeqMeta& reset_batch_seq(kimi::KimiEngine* eng, uint32_t sid, 
 #if KIMI_SHORT_SUFFIX_DECODE_PASS || KIMI_LONE_DECODER_FAST_PATH
     m.last_logprobs = std::move(result_storage);
 #endif
-    eng->irls_table.reset(sid, n_prompt);
+    eng->irls_table.reset(sid, n_prompt, eng->turbo != nullptr);
 #if KIMI_TREE_DEEP_CHAIN
     kimi::dspark::init_deep_fit(eng->deep_fits[sid], n_prompt);
 #endif

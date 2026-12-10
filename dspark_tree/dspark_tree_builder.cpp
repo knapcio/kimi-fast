@@ -277,6 +277,7 @@ struct DSparkTreeCtx {
     // Warm-started 6-parameter Damped Newton-IRLS acceptance estimator (rank-identical, lossless)
     DSparkAcceptanceEstimator acceptance_est{};
     bool margin_irls_enabled = false;
+    bool turbo = false;
 
     struct GraphEntry {
         uint32_t rows, requests, taps;
@@ -1225,6 +1226,12 @@ static KimiFastStatus draft_step_impl(
     return KIMI_FAST_OK;
 }
 
+void kimi::dspark::enable_margin_irls(DSparkTreeCtx* ctx, uint32_t enable, uint32_t warm_start, bool turbo) {
+    if (!ctx) return;
+    ctx->turbo = turbo;
+    dspark_tree_enable_margin_irls(ctx, enable, warm_start);
+}
+
 // ============================================================================
 // Public C API Definitions
 // ============================================================================
@@ -1762,7 +1769,7 @@ void dspark_tree_enable_margin_irls(
     DSparkTreeCtx* ctx, uint32_t enable, uint32_t warm_start)
 {
     if (!ctx) return;
-    dspark_acceptance_estimator_init(&ctx->acceptance_est, warm_start, 1u);
+    kimi::dspark::init_estimator(&ctx->acceptance_est, warm_start, 1u, ctx->turbo);
     ctx->margin_irls_enabled = (enable != 0u);
 }
 
@@ -1819,8 +1826,8 @@ uint32_t dspark_tree_observe_step(
 void dspark_tree_reset_acceptance_estimator(DSparkTreeCtx* ctx)
 {
     if (!ctx) return;
-    dspark_acceptance_estimator_init(&ctx->acceptance_est, ctx->acceptance_est.warm_started,
-                                     ctx->acceptance_est.with_margin);
+    kimi::dspark::init_estimator(&ctx->acceptance_est, ctx->acceptance_est.warm_started,
+                                 ctx->acceptance_est.with_margin, ctx->turbo);
 }
 
 KimiFastStatus dspark_tree_init_multi_slots(

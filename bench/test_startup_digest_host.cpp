@@ -150,6 +150,7 @@ StartupDigest default_build_digest() {
 // selects the all-off build.
 StartupDigest turbo_build_digest(bool all_off) {
     StartupDigest d = all_off ? all_off_build_digest() : default_build_digest();
+    d.dspark_irls_variant = kimi::startup_digest_irls_variant(all_off ? 0u : 24u, all_off ? 0u : 1u, true);
     d.sched_ready |= (1u << 15) | (2u << 22) | (36u << 3) | (1u << 26) | (1u << 27);
     if (!all_off) {
         d.sched_ready |= kimi::kStartupSchedTurboMlaTc | kimi::kStartupSchedTurboDsaTc;
@@ -1102,6 +1103,8 @@ void test_v151_default_build() {
     CHECK(same_fingerprint_input(def, off_wide), "the default NVMe key holds more than the wide-decode bit");
     // With --turbo the default build keys its own entries too.
     const StartupDigest t_def = turbo_build_digest(false), t_off = turbo_build_digest(true);
+    CHECK(t_def.dspark_irls_variant == 0u && t_def.dspark_irls_variant == t_off.dspark_irls_variant,
+          "--turbo must agree on regular refits and skip the short-prior record in either build");
     CHECK(!same_fingerprint_input(t_def, t_off) && fingerprint_crc(t_def) != fingerprint_crc(t_off),
           "--turbo: the default build reuses the all-off NVMe entries");
     CHECK(!same_fingerprint_input(t_def, def), "--turbo shares NVMe entries with default mode");
