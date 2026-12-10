@@ -165,9 +165,9 @@ void dsa_build_page_bounds_v7_kernel(
     uint32_t p_start = pg << DSA_V7_PAGE_SHIFT;
     uint32_t valid   = (kv_len > p_start) ? min(DSA_V7_PAGE_TOKENS, kv_len - p_start) : 0u;
 
+#if KIMI_DSA_PERSIST_BOUNDS
     const __nv_bfloat16* base;
     DsaPageBoundsV7* dst;
-#if KIMI_DSA_PERSIST_BOUNDS
     if (layer.cache) {
         const uint32_t lp = lps[pg / 4u];
         p_start = pg * 64u;
@@ -181,18 +181,22 @@ void dsa_build_page_bounds_v7_kernel(
         dst = sub_record(layer, pg);
         base = physical_page(k_idx, layer.keys, lp);
         if (base) base += (pg % 4u) * 64u * DSA_V7_DIM;
-    } else
-#endif
-    {
+    } else {
         dst = out_bounds + pg;
         base = k_idx + uint64_t(p_start) * DSA_V7_DIM;
     }
+#else
+    DsaPageBoundsV7* dst = out_bounds + pg;
+#endif
     if (valid == 0u) {
         dst->k_min[tid] = dst->k_max[tid] = dst->center[tid] = 0.0f;
         if (tid == 0u) { dst->center_norm = dst->radius = 0.0f; dst->valid_count = 0u; }
         return;
     }
 
+#if !KIMI_DSA_PERSIST_BOUNDS
+    const __nv_bfloat16* base = k_idx + uint64_t(p_start) * DSA_V7_DIM;
+#endif
     float mn = FLT_MAX, mx = -FLT_MAX, sum = 0.0f;
     for (uint32_t t = 0u; t < valid; t++) {
         float v =
@@ -225,12 +229,12 @@ void dsa_build_page_bounds_v7_kernel(
     __syncthreads();
 
     for (uint32_t t = 0u; t < valid; t++) {
-        float key =
 #if KIMI_DSA_PERSIST_BOUNDS
-            !base ? 0.0f :
-#endif
-            __bfloat162float(base[uint64_t(t) * DSA_V7_DIM + tid]);
+        float key = !base ? 0.0f : __bfloat162float(base[uint64_t(t) * DSA_V7_DIM + tid]);
         float diff = key - mu;
+#else
+        float diff = __bfloat162float(base[uint64_t(t) * DSA_V7_DIM + tid]) - mu;
+#endif
         float wsq  = kimi::warp_sum_f32(diff * diff);
         if (lane == 0u) sm_red[warp] = wsq;
         __syncthreads();
@@ -345,22 +349,31 @@ void dsa_qblock_page_ub_kernel(
     if (qb >= num_qblocks || pg >= num_pages) return;
 
     uint32_t q_last_pos = q_start_pos + min(M, (qb + 1u) * DSA_V7_BQ) - 1u;
+#if KIMI_DSA_PERSIST_BOUNDS
     const DsaPageBoundsV7* kb;
     uint32_t page = pg;
-#if KIMI_DSA_PERSIST_BOUNDS
     if (layer.cache) {
         kb = sub_record(layer, pg);
         page = pg / 4u;
-    } else
-#endif
-    kb = pbounds + pg;
+    } else {
+        kb = pbounds + pg;
+    }
     uint32_t lp         = page_lps ? page_lps[page] : page;
     uint32_t p_first    = lp << DSA_V7_PAGE_SHIFT;
     if (p_first > q_last_pos || kb->valid_count == 0u) {
         if (lane == 0u) out_page_ub[uint64_t(qb) * num_pages + pg] = -FLT_MAX;
         return;
     }
+#else
+    uint32_t lp         = page_lps ? page_lps[pg] : pg;
+    uint32_t p_first    = lp << DSA_V7_PAGE_SHIFT;
+    if (p_first > q_last_pos || pbounds[pg].valid_count == 0u) {
+        if (lane == 0u) out_page_ub[uint64_t(qb) * num_pages + pg] = -FLT_MAX;
+        return;
+    }
 
+    const DsaPageBoundsV7* kb = pbounds + pg;
+#endif
     const DsaQBlockEnv*    qe = qenv + qb;
 
     uint32_t d0 = lane * 4u;
