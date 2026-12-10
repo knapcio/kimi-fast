@@ -3329,6 +3329,51 @@ static bool verify_drafts(const kimi::KimiEngine* eng, const KimiStepState* host
            host_state->active_rows == 1u && spec_cap >= 2u;
 }
 
+// Per-step C=1 verify state: drafter work stamp, pending estimator / SAM updates and the step's IRLS (and deep-chain)
+// fit.
+static void begin_c1_verify(kimi::KimiEngine* eng, const KimiStepState* host_state, bool scheduler_backed) {
+    eng->touch_c1_draft_work();
+    if (eng->cfg.rank == 0u) eng->last_step_logprobs.clear();
+    eng->last_verify_edv = false;
+    eng->pending_c1_irls.valid = false;
+    eng->pending_c1_sam.valid = false;
+    eng->c1_irls = eng->irls_table.select(kimi::kIrlsPerSeq, scheduler_backed, host_state->seq_id);
+#if KIMI_TREE_DEEP_CHAIN
+    eng->deep_verify = false;
+    eng->deep_fit = eng->deep_rows && !eng->turbo && eng->sampling_temp == 0.f
+        ? &eng->deep_fits[eng->c1_irls ? host_state->seq_id : SCHED_MAX_SEQS] : nullptr;
+#endif
+    if (!scheduler_backed) eng->c1_sam_sid = SCHED_INVALID_SEQ;
+}
+
+struct C1DraftArgs {
+    const KimiStepState* host_state;
+    bool scheduler_backed;
+    uint32_t pos_cap, max_accept_cap, spec_cap;
+    bool is_gumbel;
+    double* out_draft_ms;
+};
+
+// The C=1 speculative draft of one verify step (tree switches set up first), timed as the profile's draft stage.
+static KimiFastStatus c1_verify_draft(kimi::KimiEngine* eng, const C1DraftArgs& a, kimi::ProfileAcc* prof,
+                                      KimiStepState& eff_state, DSparkDraftTree& draft_tree, SamFuseStats& sam_stats,
+                                      uint32_t& sam_bypassed) {
+#if KIMI_TREE_D2_SIBLING
+    // A later scheduler call can supply a wide result buffer for this same request.
+    const bool can_copy = a.scheduler_backed && eng->sam_enabled && eng->sam_bypass_enabled;
+    dspark_tree_enable_d2_sibling(eng->dspark_ctx, !eng->edv_max_u && !can_copy);
+#endif
+    auto draft_start = prof ? prof->mark(eng->stream_main) : nullptr;
+    const KimiFastStatus drc = c1_build_spec_draft(eng, a.host_state,
+#if KIMI_TREE_DEEP_CHAIN
+        eng->deep_allowed(a.scheduler_backed, a.host_state->seq_id) ? kimi::spec_boost::spec_horizon_row_cap(
+            eng->deep_rows, a.host_state->kv_len, a.pos_cap, KIMI_IDX_KEEP, a.max_accept_cap) : 0u,
+#endif
+        a.spec_cap, a.is_gumbel, eff_state, draft_tree, sam_stats, sam_bypassed, a.out_draft_ms);
+    if (drc == KIMI_FAST_OK) kimi::ProfileAcc::cut(prof, draft_start, eng->stream_main, kimi::ProfileAcc::B_DRAFT);
+    return drc;
+}
+
 KimiFastStatus exec_verify_local(kimi::KimiEngine* eng, const KimiStepState* host_state,
                                  uint32_t* out_accepted_tokens, uint32_t* out_num_accepted,
                                  double* out_draft_ms = nullptr,
@@ -3345,19 +3390,8 @@ KimiFastStatus exec_verify_local(kimi::KimiEngine* eng, const KimiStepState* hos
 #if KIMI_PARTIAL_TIP_CACHE
     if (!scheduler_backed && yield_batch_mirror(eng) != KIMI_FAST_OK) return KIMI_FAST_ERR_CUDA;
 #endif
-    eng->touch_c1_draft_work();
-    if (eng->cfg.rank == 0u) eng->last_step_logprobs.clear();
+    begin_c1_verify(eng, host_state, scheduler_backed);
     if (out_used_sharded_dyn) *out_used_sharded_dyn = false;
-    eng->last_verify_edv = false;
-    eng->pending_c1_irls.valid = false;
-    eng->pending_c1_sam.valid = false;
-    eng->c1_irls = eng->irls_table.select(kimi::kIrlsPerSeq, scheduler_backed, host_state->seq_id);
-#if KIMI_TREE_DEEP_CHAIN
-    eng->deep_verify = false;
-    eng->deep_fit = eng->deep_rows && !eng->turbo && eng->sampling_temp == 0.f
-        ? &eng->deep_fits[eng->c1_irls ? host_state->seq_id : SCHED_MAX_SEQS] : nullptr;
-#endif
-    if (!scheduler_backed) eng->c1_sam_sid = SCHED_INVALID_SEQ;
     const uint32_t pos_cap = (scheduler_backed && eng->sharded_kv) ? eng->max_context_tokens : eng->kv_cap;
     const uint32_t spec_cap = kimi::spec_boost::spec_horizon_row_cap(
         eng->dspark_budget_B(), host_state->kv_len, pos_cap, KIMI_IDX_KEEP, max_accept_cap);
@@ -3376,20 +3410,9 @@ KimiFastStatus exec_verify_local(kimi::KimiEngine* eng, const KimiStepState* hos
         prof->begin("c1");
     }
     if (run_dspark_spec) {
-#if KIMI_TREE_D2_SIBLING
-        // A later scheduler call can supply a wide result buffer for this same request.
-        const bool can_copy = scheduler_backed && eng->sam_enabled && eng->sam_bypass_enabled;
-        dspark_tree_enable_d2_sibling(eng->dspark_ctx, !eng->edv_max_u && !can_copy);
-#endif
-        auto draft_start = prof ? prof->mark(eng->stream_main) : nullptr;
-        KimiFastStatus drc = c1_build_spec_draft(eng, host_state,
-#if KIMI_TREE_DEEP_CHAIN
-            eng->deep_allowed(scheduler_backed, host_state->seq_id) ? kimi::spec_boost::spec_horizon_row_cap(
-                eng->deep_rows, host_state->kv_len, pos_cap, KIMI_IDX_KEEP, max_accept_cap) : 0u,
-#endif
-            spec_cap, is_gumbel, eff_state, draft_tree, sam_stats, sam_bypassed, out_draft_ms);
+        const C1DraftArgs args{host_state, scheduler_backed, pos_cap, max_accept_cap, spec_cap, is_gumbel, out_draft_ms};
+        const KimiFastStatus drc = c1_verify_draft(eng, args, prof, eff_state, draft_tree, sam_stats, sam_bypassed);
         if (drc != KIMI_FAST_OK) return drc;
-        kimi::ProfileAcc::cut(prof, draft_start, eng->stream_main, kimi::ProfileAcc::B_DRAFT);
     }
 
     if (!validate_tree_topology(eff_state)) {
@@ -4027,6 +4050,26 @@ int32_t agree_acquire_fence(kimi::KimiEngine* eng, bool ready, bool host_ok) {
     return (global_b & 2u) ? KIMI_BATCH_OK : KIMI_BATCH_ERR_HOST_OOM;
 }
 
+// A fresh scheduler slot's metadata, estimator fits and SAM context.
+static kimi::BatchSeqMeta& reset_batch_seq(kimi::KimiEngine* eng, uint32_t sid, uint32_t n_prompt) {
+    auto& m = eng->batch_seqs[sid];
+#if KIMI_SHORT_SUFFIX_DECODE_PASS || KIMI_LONE_DECODER_FAST_PATH
+    // Keep the slot's reserved head result storage across release/reacquire.
+    auto result_storage = std::move(m.last_logprobs);
+    result_storage.clear();
+#endif
+    m = kimi::BatchSeqMeta{};
+#if KIMI_SHORT_SUFFIX_DECODE_PASS || KIMI_LONE_DECODER_FAST_PATH
+    m.last_logprobs = std::move(result_storage);
+#endif
+    eng->irls_table.reset(sid, n_prompt);
+#if KIMI_TREE_DEEP_CHAIN
+    kimi::dspark::init_deep_fit(eng->deep_fits[sid], n_prompt);
+#endif
+    eng->seq_sams.attach(sid);
+    return m;
+}
+
 int32_t exec_batch_acquire_local(
     kimi::KimiEngine* eng,
     const uint32_t* prompt_tokens, uint32_t n_prompt,
@@ -4290,21 +4333,7 @@ int32_t exec_batch_acquire_local(
 #endif
     if (local_rc != KIMI_BATCH_OK) return local_rc;
 
-    auto& m = eng->batch_seqs[sid];
-#if KIMI_SHORT_SUFFIX_DECODE_PASS || KIMI_LONE_DECODER_FAST_PATH
-    // Keep the slot's reserved head result storage across release/reacquire.
-    auto result_storage = std::move(m.last_logprobs);
-    result_storage.clear();
-#endif
-    m = kimi::BatchSeqMeta{};
-#if KIMI_SHORT_SUFFIX_DECODE_PASS || KIMI_LONE_DECODER_FAST_PATH
-    m.last_logprobs = std::move(result_storage);
-#endif
-    eng->irls_table.reset(sid, n_prompt);
-#if KIMI_TREE_DEEP_CHAIN
-    kimi::dspark::init_deep_fit(eng->deep_fits[sid], n_prompt);
-#endif
-    eng->seq_sams.attach(sid);
+    auto& m = reset_batch_seq(eng, sid, n_prompt);
     m.active            = true;
     m.seq_id            = sid;
     m.temp              = temp;

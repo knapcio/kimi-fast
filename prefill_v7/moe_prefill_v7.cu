@@ -3852,6 +3852,62 @@ static bool reference_down(const uint8_t* blobs, uint32_t rows, MoeV7Scratch& sc
 }
 #endif
 
+// Pre-WHT routed FC1 of moe_prefill_v7_run: the 128-point WHT of the inputs, the FC1 (FP8 with --turbo
+// KIMI_TURBO_PREFILL_FP8, alpha-on-weights with KIMI_PREFILL_ALPHA_ON_WEIGHTS and its scale accumulator, else exact)
+// and the shx fallback that exits at once when the input signs verified.
+template <bool COMPACT>
+static bool launch_prewht_fc1(const __nv_bfloat16* x_latent, MoeV7SignMeta* sign_meta, const uint8_t* moe_blobs,
+                              float* out_accum, uint32_t M, MoeV7Scratch& sc, uint32_t fc1_blocks, uint32_t turbo_fp8,
+                              cudaStream_t stream) {
+    constexpr size_t smem_pre = sizeof(MoeFc1PreWhtBm80Smem);
+    constexpr size_t smem_fb  = sizeof(MoeFc1Bm80Smem);
+    const void* pre_kernel = reinterpret_cast<const void*>(moe_v7_fc1_2xc_prewht_bm80_kernel<COMPACT>);
+#if KIMI_PREFILL_ALPHA_ON_WEIGHTS
+    if (sc.scale_block_accum) {
+        pre_kernel = reinterpret_cast<const void*>(moe_v7_fc1_2xc_prewht_bm80_kernel<COMPACT, true>);
+    }
+#endif
+    if (!ensure_moe_smem_optin(pre_kernel, smem_pre) ||
+        !ensure_moe_smem_optin(reinterpret_cast<const void*>(moe_v7_fc1_2xc_shx_bm80_kernel<COMPACT>), smem_fb)) {
+        return false;
+    }
+    __half* x_wht_f16 = reinterpret_cast<__half*>(out_accum);
+    const uint32_t pre_blocks = (M * 28u + 7u) >> 3u;
+    moe_v7_pre_wht128_kernel<<<pre_blocks, 256, 0, stream>>>(x_latent, sign_meta, x_wht_f16, M);
+    if (turbo_fp8 != 0u) {
+#if KIMI_TURBO_PREFILL_FP8
+        // x_wht fills the first half of out_accum's bytes; the E4M3 rows and their scales use the second half,
+        // which nothing reads before Down zeroes its slices.
+        uint8_t* xq = reinterpret_cast<uint8_t*>(out_accum) + size_t(M) * KIMI_ROUTED_HIDDEN * sizeof(__half);
+        uint8_t* xs = xq + size_t(M) * KIMI_ROUTED_HIDDEN;
+        constexpr size_t smem_f8 = sizeof(MoeFc1Fp8Bm80Smem);
+        const void* fc1_f8 = reinterpret_cast<const void*>(moe_v7_fc1_2xc_fp8_bm80_kernel<COMPACT>);
+        if (!ensure_moe_smem_optin(fc1_f8, smem_f8)) return false;
+        moe_v7_quant_xwht_e4m3_kernel<<<pre_blocks, 256, 0, stream>>>(x_wht_f16, sign_meta, xq, xs, M);
+        moe_v7_fc1_2xc_fp8_bm80_kernel<COMPACT><<<fc1_blocks, 512, smem_f8, stream>>>(
+            xq, xs, sign_meta, moe_blobs, sc.sorted_tok, sc.tiles_fc1, sc.d_num_tiles,
+            sc.d_work_ctrs, sc.down_pre_btab, MOE_V7_SUB_STRIDE_U32);
+#endif
+    } else
+#if KIMI_PREFILL_ALPHA_ON_WEIGHTS
+    if (sc.scale_block_accum) {
+        moe_v7_fc1_2xc_prewht_bm80_kernel<COMPACT, true><<<fc1_blocks, 512, smem_pre, stream>>>(
+            x_wht_f16, sign_meta, moe_blobs, sc.sorted_tok, sc.tiles_fc1, sc.d_num_tiles,
+            sc.d_work_ctrs, sc.down_pre_btab, MOE_V7_SUB_STRIDE_U32);
+    } else
+#endif
+    {
+        moe_v7_fc1_2xc_prewht_bm80_kernel<COMPACT><<<fc1_blocks, 512, smem_pre, stream>>>(
+            x_wht_f16, sign_meta, moe_blobs, sc.sorted_tok, sc.tiles_fc1, sc.d_num_tiles,
+            sc.d_work_ctrs, sc.down_pre_btab, MOE_V7_SUB_STRIDE_U32);
+    }
+    // Zero-host-sync fail-closed fallback (exits on instruction 1 when sign_in_ok != 0):
+    moe_v7_fc1_2xc_shx_bm80_kernel<COMPACT><<<fc1_blocks, 512, smem_fb, stream>>>(
+        x_latent, moe_blobs, sc.sorted_tok, sc.tiles_fc1, sc.d_num_tiles,
+        sc.d_work_ctrs, sc.down_pre_btab, MOE_V7_SUB_STRIDE_U32, &sign_meta->sign_in_ok);
+    return true;
+}
+
 template <bool COMPACT>
 static bool moe_prefill_v7_run(
     const __nv_bfloat16* x_latent,
@@ -3964,52 +4020,8 @@ static bool moe_prefill_v7_run(
 
     uint32_t fc1_blocks = (M < 64u) ? 24u : 48u;
     if (use_prewht_fc1) {
-        constexpr size_t smem_pre = sizeof(MoeFc1PreWhtBm80Smem);
-        constexpr size_t smem_fb  = sizeof(MoeFc1Bm80Smem);
-        const void* pre_kernel = reinterpret_cast<const void*>(moe_v7_fc1_2xc_prewht_bm80_kernel<COMPACT>);
-#if KIMI_PREFILL_ALPHA_ON_WEIGHTS
-        if (sc.scale_block_accum) {
-            pre_kernel = reinterpret_cast<const void*>(moe_v7_fc1_2xc_prewht_bm80_kernel<COMPACT, true>);
-        }
-#endif
-        if (!ensure_moe_smem_optin(pre_kernel, smem_pre) ||
-            !ensure_moe_smem_optin(reinterpret_cast<const void*>(moe_v7_fc1_2xc_shx_bm80_kernel<COMPACT>), smem_fb)) {
+        if (!launch_prewht_fc1<COMPACT>(x_latent, sign_meta, moe_blobs, out_accum, M, sc, fc1_blocks, turbo_fp8, stream))
             return false;
-        }
-        __half* x_wht_f16 = reinterpret_cast<__half*>(out_accum);
-        const uint32_t pre_blocks = (M * 28u + 7u) >> 3u;
-        moe_v7_pre_wht128_kernel<<<pre_blocks, 256, 0, stream>>>(x_latent, sign_meta, x_wht_f16, M);
-        if (turbo_fp8 != 0u) {
-#if KIMI_TURBO_PREFILL_FP8
-            // x_wht fills the first half of out_accum's bytes; the E4M3 rows and their scales use the second half,
-            // which nothing reads before Down zeroes its slices.
-            uint8_t* xq = reinterpret_cast<uint8_t*>(out_accum) + size_t(M) * KIMI_ROUTED_HIDDEN * sizeof(__half);
-            uint8_t* xs = xq + size_t(M) * KIMI_ROUTED_HIDDEN;
-            constexpr size_t smem_f8 = sizeof(MoeFc1Fp8Bm80Smem);
-            const void* fc1_f8 = reinterpret_cast<const void*>(moe_v7_fc1_2xc_fp8_bm80_kernel<COMPACT>);
-            if (!ensure_moe_smem_optin(fc1_f8, smem_f8)) return false;
-            moe_v7_quant_xwht_e4m3_kernel<<<pre_blocks, 256, 0, stream>>>(x_wht_f16, sign_meta, xq, xs, M);
-            moe_v7_fc1_2xc_fp8_bm80_kernel<COMPACT><<<fc1_blocks, 512, smem_f8, stream>>>(
-                xq, xs, sign_meta, moe_blobs, sc.sorted_tok, sc.tiles_fc1, sc.d_num_tiles,
-                sc.d_work_ctrs, sc.down_pre_btab, MOE_V7_SUB_STRIDE_U32);
-#endif
-        } else
-#if KIMI_PREFILL_ALPHA_ON_WEIGHTS
-        if (sc.scale_block_accum) {
-            moe_v7_fc1_2xc_prewht_bm80_kernel<COMPACT, true><<<fc1_blocks, 512, smem_pre, stream>>>(
-                x_wht_f16, sign_meta, moe_blobs, sc.sorted_tok, sc.tiles_fc1, sc.d_num_tiles,
-                sc.d_work_ctrs, sc.down_pre_btab, MOE_V7_SUB_STRIDE_U32);
-        } else
-#endif
-        {
-            moe_v7_fc1_2xc_prewht_bm80_kernel<COMPACT><<<fc1_blocks, 512, smem_pre, stream>>>(
-                x_wht_f16, sign_meta, moe_blobs, sc.sorted_tok, sc.tiles_fc1, sc.d_num_tiles,
-                sc.d_work_ctrs, sc.down_pre_btab, MOE_V7_SUB_STRIDE_U32);
-        }
-        // Zero-host-sync fail-closed fallback (exits on instruction 1 when sign_in_ok != 0):
-        moe_v7_fc1_2xc_shx_bm80_kernel<COMPACT><<<fc1_blocks, 512, smem_fb, stream>>>(
-            x_latent, moe_blobs, sc.sorted_tok, sc.tiles_fc1, sc.d_num_tiles,
-            sc.d_work_ctrs, sc.down_pre_btab, MOE_V7_SUB_STRIDE_U32, &sign_meta->sign_in_ok);
     } else if (fc1_bm == 40u) {
         constexpr size_t smem_b = sizeof(MoeFc1Bm40Smem);
         if (!ensure_moe_smem_optin(reinterpret_cast<const void*>(moe_v7_fc1_4xc_shx_bm40_kernel<COMPACT>), smem_b)) return false;

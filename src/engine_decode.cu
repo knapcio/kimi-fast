@@ -271,6 +271,37 @@ KimiEngine::record_moe_ffn_tail(const LoadedLayer& L, uint32_t l, cudaStream_t s
 #endif
 }
 
+// DSpark target taps of 1-based layer l + 1 (layers {76, 80, 84, 88, 92}): with the tap overlap, quantize the row
+// state and run this tap's w_fc k-slice on the side stream; otherwise copy the rows into the tap slab.
+static void record_dspark_taps(KimiEngine& e, uint32_t l, __nv_bfloat16* prefix_ptr, uint32_t rows, bool opt_tap_ov,
+                               bool fc_sharded, const uint8_t* w_fc_sl, const uint8_t* s_fc_sl, uint32_t fc_cnt,
+                               cudaStream_t st) {
+    const uint32_t layer_1b = l + 1u;
+    for (uint32_t ti = 0; ti < 5u; ti++) {
+        if (layer_1b != e.dspark_tap_layer(ti)) continue;
+        if (opt_tap_ov) {
+            // Incremental side-stream overlap of DSpark tap w_fc slices across target layers
+            // {76, 80, 84, 88, 92} (design inspired by kindlingai/tessera PR #2367 by mmastrac).
+            // fc_tap_q is reused per tap: the previous tap's k-slice must have read it first.
+            if (ti) cudaStreamWaitEvent(st, e.ev_tap_join, 0);
+            dspark_tree_quant_single_tap_state(
+                prefix_ptr, e.dspark_fc_tap_q, e.dspark_fc_tap_s, e.d_state, rows, st);
+            cudaEventRecord(e.ev_tap_split, st);
+            cudaStreamWaitEvent(e.stream_side, e.ev_tap_split, 0);
+            dspark_fc_kslice_fn(e.dspark)(
+                e.dspark_fc_tap_q, e.dspark_fc_tap_s, w_fc_sl, s_fc_sl,
+                e.dspark_fc_acc_f32,
+                fc_sharded ? e.dspark_fc_local_bf16 : e.dspark_ctx_all_bf16,
+                e.d_state, rows, fc_cnt, ti, e.stream_side);
+            cudaEventRecord(e.ev_tap_join, e.stream_side);
+        } else {
+            cudaMemcpyAsync(e.dspark_taps + uint64_t(ti) * 16ull * KIMI_HIDDEN,
+                            prefix_ptr, uint64_t(rows) * KIMI_HIDDEN * 2ull,
+                            cudaMemcpyDeviceToDevice, st);
+        }
+    }
+}
+
 // Record exact 93-layer forward pass into a static CUDA Graph (kv_len + M <= 2048)!
 // Uses comm_v5 split-phase 0-SM decode RDMA + coalesced W_uv MLA (331x faster) + DSA key staging!
 void KimiEngine::record_pass(cudaStream_t st, uint32_t max_m, uint32_t max_groups,
@@ -497,31 +528,7 @@ void KimiEngine::record_pass(cudaStream_t st, uint32_t max_m, uint32_t max_group
 
         // Capture DSpark target taps at 1-based layers {76, 80, 84, 88, 92}
         if (has_dspark_loaded()) {
-            uint32_t layer_1b = l + 1u;
-            for (uint32_t ti = 0; ti < 5u; ti++) {
-                if (layer_1b == dspark_tap_layer(ti)) {
-                    if (opt_tap_ov) {
-                        // Incremental side-stream overlap of DSpark tap w_fc slices across target layers
-                        // {76, 80, 84, 88, 92} (design inspired by kindlingai/tessera PR #2367 by mmastrac).
-                        // fc_tap_q is reused per tap: the previous tap's k-slice must have read it first.
-                        if (ti) cudaStreamWaitEvent(st, ev_tap_join, 0);
-                        dspark_tree_quant_single_tap_state(
-                            prefix_ptr, dspark_fc_tap_q, dspark_fc_tap_s, d_state, max_m, st);
-                        cudaEventRecord(ev_tap_split, st);
-                        cudaStreamWaitEvent(stream_side, ev_tap_split, 0);
-                        dspark_fc_kslice_fn(dspark)(
-                            dspark_fc_tap_q, dspark_fc_tap_s, w_fc_sl, s_fc_sl,
-                            dspark_fc_acc_f32,
-                            fc_sharded ? dspark_fc_local_bf16 : dspark_ctx_all_bf16,
-                            d_state, max_m, fc_cnt, ti, stream_side);
-                        cudaEventRecord(ev_tap_join, stream_side);
-                    } else {
-                        cudaMemcpyAsync(dspark_taps + uint64_t(ti) * 16ull * KIMI_HIDDEN,
-                                        prefix_ptr, uint64_t(max_m) * KIMI_HIDDEN * 2ull,
-                                        cudaMemcpyDeviceToDevice, st);
-                    }
-                }
-            }
+            record_dspark_taps(*this, l, prefix_ptr, max_m, opt_tap_ov, fc_sharded, w_fc_sl, s_fc_sl, fc_cnt, st);
             { cudaEvent_t e_nxt = mk(st); ad(e_cur, e_nxt, ProfileAcc::B_OTHER); e_cur = e_nxt; }
         }
     }
@@ -1122,31 +1129,7 @@ KimiFastStatus KimiEngine::run_dynamic_ctx_v6_pass(const KimiStepState& eff_stat
         }
 
         if (has_dspark_loaded()) {
-            uint32_t layer_1b = l + 1u;
-            for (uint32_t ti = 0; ti < 5u; ti++) {
-                if (layer_1b == dspark_tap_layer(ti)) {
-                    if (opt_tap_ov) {
-                        // Incremental side-stream overlap of DSpark tap w_fc slices across target layers
-                        // {76, 80, 84, 88, 92} (design inspired by kindlingai/tessera PR #2367 by mmastrac).
-                        // fc_tap_q is reused per tap: the previous tap's k-slice must have read it first.
-                        if (ti) cudaStreamWaitEvent(st, ev_tap_join, 0);
-                        dspark_tree_quant_single_tap_state(
-                            prefix_ptr, dspark_fc_tap_q, dspark_fc_tap_s, d_state, M, st);
-                        cudaEventRecord(ev_tap_split, st);
-                        cudaStreamWaitEvent(stream_side, ev_tap_split, 0);
-                        dspark_fc_kslice_fn(dspark)(
-                            dspark_fc_tap_q, dspark_fc_tap_s, w_fc_sl, s_fc_sl,
-                            dspark_fc_acc_f32,
-                            fc_sharded ? dspark_fc_local_bf16 : dspark_ctx_all_bf16,
-                            d_state, M, fc_cnt, ti, stream_side);
-                        cudaEventRecord(ev_tap_join, stream_side);
-                    } else {
-                        cudaMemcpyAsync(dspark_taps + uint64_t(ti) * 16ull * KIMI_HIDDEN,
-                                        prefix_ptr, uint64_t(M) * KIMI_HIDDEN * 2ull,
-                                        cudaMemcpyDeviceToDevice, st);
-                    }
-                }
-            }
+            record_dspark_taps(*this, l, prefix_ptr, M, opt_tap_ov, fc_sharded, w_fc_sl, s_fc_sl, fc_cnt, st);
             stages.cut(ProfileAcc::B_OTHER);
         }
     }
