@@ -88,15 +88,22 @@ LDFLAGS   := -L$(CUDA_LIB) -lcuda -libverbs -lpthread -lgomp
 #   make EXTRA_CXXFLAGS="-DKIMI_PREFILL_TILE_REUSE=1 -DKIMI_PREFILL_DOWN_TRANSPOSED=1" (prefill MoE: FC1 scales the
 #        x_wht tile once per kb in SMEM / Down issues Q14.17 updates as 128 B token-row segments; byte-identical
 #        outputs, so no StartupDigest bit; default 0 each; prefill_v7/Makefile, test_prefill_v7 tests 12-14)
-# Stack s151, every byte-identical switch at 1 (the LOSSLESS-ON A/B arm; KIMI_MOE_DOWN_Q1417, KIMI_DSPARK_GQA_TILED=2
-# and KIMI_DSPARK_FC_W6A8 change arithmetic and are not in it):
+# Stack s151 (single quotes: make, not the shell, expands the variables):
 #   make 'EXTRA_CXXFLAGS=$(STACK151_LOSSLESS_FLAGS)' build/libkimi_fast.so
-#   make 'EXTRA_CXXFLAGS=$(STACK151_LOSSLESS_FLAGS) -DKIMI_MOE_DOWN_Q1417=1' build/libkimi_fast.so
-# (single quotes: make, not the shell, expands the variable).
+#   make 'EXTRA_CXXFLAGS=$(STACK151_SIEVED_FLAGS)' build/libkimi_fast.so
+#   make 'EXTRA_CXXFLAGS=$(STACK151_SIEVED_FLAGS) -DKIMI_MOE_DOWN_Q1417=1' build/libkimi_fast.so
+# STACK151_LOSSLESS_FLAGS: the byte-identical switches of the stack (the LOSSLESS-ON A/B arm). KIMI_MOE_DOWN_Q1417,
+# KIMI_DSPARK_GQA_TILED=2 and KIMI_DSPARK_FC_W6A8 change arithmetic and are not in it; KIMI_PREFILL_TILE_REUSE is
+# byte-identical but was not faster in the single-GPU sieve, so it is left out (the code stays).
+# STACK151_SIEVED_FLAGS: the switches that passed the single-GPU sieve (bit-identical and faster). Not in it yet:
+# KIMI_MOE_FC1_DBUF (not judged) and KIMI_PREFILL_GROUP_PARALLEL (GPU test pending).
 STACK151_LOSSLESS_FLAGS := -DKIMI_MLA_SMEM_PITCH17=1 -DKIMI_MLA_KEY_TILES=1 -DKIMI_DSA_KEY_REGS=1 -DKIMI_DSA_SCORE_TREE=1 \
                            -DKIMI_UNION_BITMAP=1 -DKIMI_KDA_LINEAR_FAST=1 -DKIMI_DSPARK_KV_ONE_CALL=1 \
                            -DKIMI_DSPARK_GQA_TILED=1 -DKIMI_DSPARK_EPILOGUE_FUSED=1 -DKIMI_MOE_FC1_DBUF=1 \
-                           -DKIMI_PREFILL_GROUP_PARALLEL=1 -DKIMI_PREFILL_TILE_REUSE=1 -DKIMI_PREFILL_DOWN_TRANSPOSED=1
+                           -DKIMI_PREFILL_GROUP_PARALLEL=1 -DKIMI_PREFILL_DOWN_TRANSPOSED=1
+STACK151_SIEVED_FLAGS   := -DKIMI_MLA_SMEM_PITCH17=1 -DKIMI_MLA_KEY_TILES=1 -DKIMI_DSA_KEY_REGS=1 -DKIMI_DSA_SCORE_TREE=1 \
+                           -DKIMI_UNION_BITMAP=1 -DKIMI_KDA_LINEAR_FAST=1 -DKIMI_DSPARK_KV_ONE_CALL=1 \
+                           -DKIMI_DSPARK_GQA_TILED=1 -DKIMI_DSPARK_EPILOGUE_FUSED=1 -DKIMI_PREFILL_DOWN_TRANSPOSED=1
 # A change of EXTRA_CXXFLAGS rebuilds the objects (build/extra_cxxflags.stamp).
 EXTRA_CXXFLAGS ?=
 NVCCFLAGS += $(EXTRA_CXXFLAGS)
