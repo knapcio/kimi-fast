@@ -306,6 +306,13 @@ void KimiEngine::record_pass(cudaStream_t st, uint32_t max_m, uint32_t max_group
                 launch_dsa_k_norm_append(dsa_k_out, L.idx_knorm_w, L.idx_knorm_b, pool.d_dsa_pages,
                                          0u, kv_cap, d_state, max_m, st, tdsa);
             }
+#if defined(KIMI_TURBO_MLA_TC) && KIMI_TURBO_MLA_TC
+            if (turbo_mla_tc()) {
+                launch_mla_dsa_decode_tc(mla_q_nope, mla_q_rope, pool.d_mla_pages, qkvg_out,
+                                         nullptr, kv_cap, KIMI_IDX_KEEP, mla_out_lat, d_state, max_m, st,
+                                         mla_part_acc, mla_part_ml, tkv);
+            } else
+#endif
             launch_mla_dsa_decode(mla_q_nope, mla_q_rope, pool.d_mla_pages, qkvg_out,
                                   nullptr, kv_cap, KIMI_IDX_KEEP, mla_out_lat, d_state, max_m, st,
                                   mla_part_acc, mla_part_ml, tkv);
@@ -893,6 +900,13 @@ KimiFastStatus KimiEngine::run_dynamic_ctx_v6_pass(const KimiStepState& eff_stat
                 d_amask, d_node_depths, M, KIMI_IDX_KEEP, 1u, 1u,
                 dsa_topk_slots, dsa_topk_pos, dsa_topk_scores, dsa_topk_counts, nullptr, st);
             if (rc != KIMI_FAST_OK) return rc;
+#if defined(KIMI_TURBO_MLA_TC) && KIMI_TURBO_MLA_TC
+            if (turbo_mla_tc()) {
+                rc = ctx_v6_tree_mla_attend_tc(
+                    &pool, &mla_scratch, mla_q_nope, mla_q_rope, d_amask,
+                    dsa_topk_slots, dsa_topk_counts, KIMI_IDX_KEEP, M, mla_out_lat, st);
+            } else
+#endif
             rc = ctx_v6_tree_mla_attend(
                 &pool, &mla_scratch, mla_q_nope, mla_q_rope, d_amask,
                 dsa_topk_slots, dsa_topk_counts, KIMI_IDX_KEEP, M, mla_out_lat, st);

@@ -497,6 +497,101 @@ KimiFastStatus ctx_v6_mla_attend_gathered_batched(
     __nv_bfloat16* d_out_latent,                 // [total_rows, 16, 512] BF16
     cudaStream_t stream);
 
+// Returns 1 if libkimi_ctx_v6.a was compiled with KIMI_TURBO_MLA_TC=1, else 0.
+uint32_t ctx_v6_mla_tc_compiled(void);
+
+#if defined(KIMI_TURBO_MLA_TC) && KIMI_TURBO_MLA_TC
+KimiFastStatus ctx_v6_tree_mla_attend_tc(
+    const CtxV6LayerPool* pool,
+    CtxV6MlaScratch* scratch,
+    const __nv_bfloat16* d_q_abs,
+    const __nv_bfloat16* d_q_pe,
+    const uint32_t* d_ancestor_mask,
+    const uint32_t* d_topk_slots,
+    const uint32_t* d_topk_counts,
+    uint32_t keep_k,
+    uint32_t M,
+    __nv_bfloat16* d_out_latent,
+    cudaStream_t stream);
+
+KimiFastStatus ctx_v6_mla_attend_gathered_tc(
+    CtxV6MlaScratch* scratch,
+    const __nv_bfloat16* d_q_abs,
+    const __nv_bfloat16* d_q_pe,
+    const __nv_bfloat16* d_gathered_kv,
+    const uint32_t* d_counts,
+    uint32_t keep_k,
+    uint32_t M,
+    __nv_bfloat16* d_out_latent,
+    cudaStream_t stream);
+
+KimiFastStatus ctx_v6_tree_mla_attend_partial_tc(
+    const CtxV6LayerPool* pool,
+    CtxV6MlaScratch* scratch,
+    const __nv_bfloat16* d_q_abs,
+    const __nv_bfloat16* d_q_pe,
+    const uint32_t* d_ancestor_mask,
+    const uint32_t* d_topk_slots,
+    const uint32_t* d_topk_counts,
+    uint32_t keep_k,
+    uint32_t M,
+    uint32_t include_staged,
+    float* d_out_acc,
+    float* d_out_ml,
+    cudaStream_t stream);
+
+KimiFastStatus ctx_v6_tree_mla_attend_partial_strided_tc(
+    const __nv_bfloat16* d_mla_layer_base,
+    uint64_t kv_page_stride_elems,
+    const uint32_t* d_local_page_table,
+    uint32_t max_logical_pages,
+    const uint32_t* d_owned_logical_pages,
+    uint32_t num_owned_pages,
+    uint32_t committed_kv_len,
+    const __nv_bfloat16* d_stage_mla,
+    uint32_t staged_mla_count,
+    CtxV6MlaScratch* scratch,
+    const __nv_bfloat16* d_q_abs,
+    const __nv_bfloat16* d_q_pe,
+    const uint32_t* d_ancestor_mask,
+    const uint32_t* d_topk_slots,
+    const uint32_t* d_topk_counts,
+    uint32_t keep_k,
+    uint32_t M,
+    uint32_t include_staged,
+    float* d_out_acc,
+    float* d_out_ml,
+    cudaStream_t stream);
+
+KimiFastStatus ctx_v6_tree_mla_attend_partial_batched_tc(
+    const __nv_bfloat16* d_mla_layer_base,
+    uint64_t kv_page_stride_elems,
+    const CtxV6BatchSeqMlaDesc* d_seq_descs,
+    const uint32_t* d_row_seq_map,
+    uint32_t num_seqs,
+    uint32_t total_rows,
+    uint32_t max_eff_keys,
+    CtxV6MlaScratch* scratch,
+    const __nv_bfloat16* d_q_abs,
+    const __nv_bfloat16* d_q_pe,
+    __nv_bfloat16* d_out_latent,
+    float* d_out_acc,
+    float* d_out_ml,
+    cudaStream_t stream);
+
+KimiFastStatus ctx_v6_mla_attend_gathered_batched_tc(
+    const CtxV6BatchGatheredSeqDesc* d_seq_descs,
+    const uint32_t* d_row_seq_map,
+    uint32_t num_seqs,
+    uint32_t total_rows,
+    uint32_t max_eff_keys,
+    CtxV6MlaScratch* scratch,
+    const __nv_bfloat16* d_q_abs,
+    const __nv_bfloat16* d_q_pe,
+    __nv_bfloat16* d_out_latent,
+    cudaStream_t stream);
+#endif
+
 // ============================================================================
 // 6. Strided Single-Sequence & Multi-Sequence Batched DSA Top-2048 Selector
 //    Operates zero-copy on sched_v7 multi-layer DSA slabs with full
