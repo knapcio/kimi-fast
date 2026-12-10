@@ -87,6 +87,37 @@ extern "C" {
 #endif
 #define DSPARK_WARM_HEAD_SLOPE       1.0f    // warm-start shared slope for logit(p) alone
 
+// Short-prompt warm prior (compile time, `-DKIMI_IRLS_SHORT_PRIOR=0|1`, default 0). 1: a per-sequence estimator whose
+// prompt has at most DSPARK_WARM_SHORT_PROMPT_TOKENS tokens (the full prompt, including a prefix-cache hit) starts
+// from the prior below; longer prompts and the DSpark context's own estimator keep the prior above. The prior is
+// chosen once, when the sequence is created. Short prompts accept deeper drafts than long contexts at the same
+// feature, so the long-context prior underestimates them. Changes draft trees and verify widths: every rank must
+// build the same values (StartupDigest dspark_irls_variant and the short-prior record).
+#ifndef KIMI_IRLS_SHORT_PRIOR
+#define KIMI_IRLS_SHORT_PRIOR 0
+#endif
+#define DSPARK_WARM_SHORT_PROMPT_TOKENS 2048u
+#ifndef DSPARK_WARM_MARGIN_SHORT_SLOPE
+#define DSPARK_WARM_MARGIN_SHORT_SLOPE  0.67f
+#endif
+#ifndef DSPARK_WARM_MARGIN_SHORT_B0
+#define DSPARK_WARM_MARGIN_SHORT_B0     -1.30f
+#define DSPARK_WARM_MARGIN_SHORT_B1     -1.20f
+#define DSPARK_WARM_MARGIN_SHORT_B2     -1.18f
+#define DSPARK_WARM_MARGIN_SHORT_B3     -0.95f
+#define DSPARK_WARM_MARGIN_SHORT_B4     -1.71f
+#endif
+// Early first refit (compile time, `-DKIMI_IRLS_FIRST_REFIT=<steps>`, default 0 = none): an estimator refits for the
+// first time after this many of its own observed steps, then every refit interval after that refit. A step counts
+// only if it produced an observation, and the early refit also waits for DSPARK_IRLS_FIRST_REFIT_MIN_OBS
+// observations (one per fitted parameter), so it never solves from fewer. Valid values: 0, or
+// DSPARK_IRLS_FIRST_REFIT_MIN_OBS .. DSPARK_IRLS_REFIT_INTERVAL - 1. Changes draft trees and verify widths
+// (StartupDigest dspark_irls_variant).
+#ifndef KIMI_IRLS_FIRST_REFIT
+#define KIMI_IRLS_FIRST_REFIT 0
+#endif
+#define DSPARK_IRLS_FIRST_REFIT_MIN_OBS (DSPARK_IRLS_NUM_BINS + 1u)  // 1 shared slope + 5 intercepts
+
 // ============================================================================
 // Lossless Verification Modes (all mathematically KL = 0.0)
 // ============================================================================
@@ -254,6 +285,7 @@ struct DSparkAcceptanceEstimator {
     uint32_t warm_started;                        // 1 if initialized with warm prior
     uint32_t with_margin;                         // 1 if feature includes 2 * log1p(margin)
     uint32_t total_observations;                  // Cumulative observed parent decisions
+    uint32_t first_refit;                         // Steps before an early first refit (0 = none; KIMI_IRLS_FIRST_REFIT)
 };
 
 typedef struct DSparkBatchSeqReq {
@@ -459,14 +491,31 @@ typedef struct DSparkEstimatorBuildPrior {
     uint32_t refit_interval;
     float    warm_counts;
     float    warm_curvature;
+    uint32_t first_refit;                     // KIMI_IRLS_FIRST_REFIT (0 = none)
+    uint32_t short_prior;                     // KIMI_IRLS_SHORT_PRIOR (the short-prompt fields below apply only if 1)
+    uint32_t short_prompt_tokens;             // DSPARK_WARM_SHORT_PROMPT_TOKENS
+    float    short_margin_slope;
+    float    short_margin_intercepts[DSPARK_IRLS_NUM_BINS];
 } DSparkEstimatorBuildPrior;
 void dspark_acceptance_estimator_build_prior(DSparkEstimatorBuildPrior* out);
+
+// 1 if a sequence with a prompt of prompt_tokens tokens starts from the short-prompt prior when it is enabled.
+static inline uint32_t dspark_warm_prior_is_short(uint32_t prompt_tokens, uint32_t short_prior_enabled) {
+    return (short_prior_enabled != 0u && prompt_tokens <= DSPARK_WARM_SHORT_PROMPT_TOKENS) ? 1u : 0u;
+}
 
 // Initializes the 6-parameter acceptance estimator (warm_start=1 seeds calibrated prior + Fisher curvature).
 void dspark_acceptance_estimator_init(
     DSparkAcceptanceEstimator* est,
     uint32_t warm_start,
     uint32_t with_margin);
+
+// Initializes the warm-started margin estimator of a sequence whose prompt has prompt_tokens tokens: the short-prompt
+// prior when this library is built with KIMI_IRLS_SHORT_PRIOR=1 and dspark_warm_prior_is_short() holds, otherwise
+// exactly dspark_acceptance_estimator_init(est, 1, 1).
+void dspark_acceptance_estimator_init_for_prompt(
+    DSparkAcceptanceEstimator* est,
+    uint32_t prompt_tokens);
 
 // Predicts calibrated P(accept top1 | feature, depth) = sigmoid(slope * feature + intercepts[min(depth, 4)]).
 float dspark_acceptance_estimator_predict(
@@ -496,7 +545,9 @@ uint32_t dspark_acceptance_estimator_observe_tree(
     uint32_t bonus_token,
     uint32_t sam_node_mask);
 
-// Marks the end of one decode step and triggers refit when steps_since_refit >= refit_interval.
+// Marks the end of one decode step and triggers refit when steps_since_refit >= refit_interval, or, before the first
+// refit, when steps_since_refit >= first_refit (if 0 < first_refit < refit_interval) and the estimator holds at least
+// DSPARK_IRLS_FIRST_REFIT_MIN_OBS observations.
 uint32_t dspark_acceptance_estimator_step_end(DSparkAcceptanceEstimator* est);
 
 // One verified step of one estimator: observe_tree, then step_end if the step produced an observation.

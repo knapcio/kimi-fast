@@ -15,14 +15,14 @@ OpenAI API.
 ## ✨ What you get
 
 - **~33 tok/s** lossless on a single stream with thinking on (**41 tok/s** with `--turbo`), first token in **0.48 s**
-- **64–72 tok/s** in total when 8 to 16 requests run at once (up to **96–98 tok/s** steady-state decode)
-- Prompts are read at **810–880 tok/s**, and a follow-up turn on a cached 128K prompt starts in about **1 s**
-- **1M tokens** of context per request (`2M` shared BF16 KV pool) with **~8 GiB** free RAM per Spark
+- **63–71 tok/s** in total when 8 to 16 requests run at once (about **95 tok/s** steady-state decode)
+- Prompts are read at **810–910 tok/s**, and a follow-up turn on a cached 128K prompt starts in about **1 s**
+- **1M tokens** of context per request (`2M` shared BF16 KV pool) with **~7 GiB** free RAM per Spark
 - OpenAI-compatible API with streaming, reasoning and tool calls
 - A long prompt is read in chunks, so short requests, cancellations and health checks are served while it runs
 - Reproducible greedy output for a request that runs alone, under the conditions in
   [docs/quality.md](docs/quality.md#4-reproducibility)
-- The whole cluster boots in **16–19 s**
+- The whole cluster boots in **15–19 s**
 
 ## 🎛️ Two modes
 
@@ -30,22 +30,23 @@ OpenAI API.
 |---|---|---|
 | **What it does** | Runs the model as is | Stores part of the weights in 4 and 6 bits, skips minor experts on draft tokens, uses BF16 wire for MoE all-reduce |
 | **Output** | Unchanged | Can differ from the default mode |
-| **Speed, one stream** | 32.9 tok/s | 41.0 tok/s |
-| **Speed, 16 streams** | 67.5 tok/s | 72.3 tok/s |
+| **Speed, one stream** | 33.3 tok/s | 41.1 tok/s |
+| **Speed, 16 streams** | 65.9 tok/s | 71.4 tok/s |
 
 **Default** never changes what the model would say. Draft tokens are always checked by the full model, and the
 compressed weights decode to exactly the same bytes. The precision the engine runs at is written down in the
 [precision contract](docs/quality.md).
 
-**`--turbo`** is opt-in and lossy. It passed both the 30-question `speedbench` guard and all 48 long-context
-[RealMark](docs/realmark.md) tasks (`100% A+`), but it is not a full benchmark suite, so try it on your own tasks
-before you rely on it.
+**`--turbo`** is opt-in and lossy. It passes the 30-question `speedbench` guard, and it passed all 48 long-context
+[RealMark](docs/realmark.md) tasks (`100% A+`) when RealMark was last run, on `v1.4.0`. That is not a full benchmark
+suite, so try it on your own tasks before you rely on it.
 
 ## 📊 Numbers
 
 Measured on 6× DGX Spark with [`knapcio/speedbench`](https://github.com/knapcio/speedbench). Raw results are in
 [`results/`](results/), full tables and method are in [docs/benchmarks.md](docs/benchmarks.md), and long-context
-agentic RealMark runs (`898.6 A+` default, `874.3 A+` `--turbo`) are in [docs/realmark.md](docs/realmark.md).
+agentic RealMark runs (`898.6 A+` default, `874.3 A+` `--turbo`, measured on `v1.4.0` and not re-run for this
+release) are in [docs/realmark.md](docs/realmark.md).
 
 ### One stream
 
@@ -53,10 +54,10 @@ Median tok/s over 30 prompts, thinking on, 160 tokens each.
 
 | | prose | code | structured | agentic | multilingual | long context | **all** |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| **Default** | 32.7 | 33.0 | 37.1 | 39.0 | 31.8 | 27.9 | **32.9** |
-| **`--turbo`** *(lossy)* | 39.6 | 41.6 | 43.5 | 46.0 | 36.9 | 30.1 | **41.0** |
+| **Default** | 31.3 | 33.6 | 39.9 | 36.4 | 32.3 | 28.5 | **33.3** |
+| **`--turbo`** *(lossy)* | 38.1 | 42.5 | 47.6 | 45.1 | 37.4 | 34.1 | **41.1** |
 
-Median time to first token: 0.48 s default, 0.47 s with `--turbo`.
+Median time to first token: 0.48 s in both modes.
 
 ### Many streams
 
@@ -64,9 +65,9 @@ Requests arrive one after another for 60 s per level, 256 tokens each. Total tok
 
 | streams | 1 | 2 | 4 | 8 | 16 |
 |---|---:|---:|---:|---:|---:|
-| **Default** | 30.2 | 36.4 | 47.2 | 64.1 | 67.5 |
-| **`--turbo`** *(lossy)* | 37.3 | 38.9 | 49.7 | 63.2 | 72.3 |
-| Default, first token | 0.5 s | 1.7 s | 1.9 s | 4.0 s | 11.4 s |
+| **Default** | 30.8 | 36.6 | 47.2 | 63.2 | 65.9 |
+| **`--turbo`** *(lossy)* | 36.6 | 40.6 | 51.3 | 63.8 | 71.4 |
+| Default, first token | 0.5 s | 1.7 s | 1.8 s | 4.4 s | 10.9 s |
 
 ### Long prompts
 
@@ -74,12 +75,14 @@ Default mode. "Cached" is the second turn on the same prompt.
 
 | prompt | read speed | first token, cold | first token, cached |
 |---|---:|---:|---:|
-| 4K | 843 tok/s | 5.0 s | 0.5 s |
-| 8K | 877 tok/s | 10.4 s | 0.6 s |
-| 16K | 856 tok/s | 21 s | 0.7 s |
-| 32K | 876 tok/s | 41 s | 0.6 s |
-| 64K | 863 tok/s | 83 s | 1.1 s |
-| 128K | 812 tok/s | 177 s | 1.3 s |
+| 4K | 879 tok/s | 4.8 s | 2.5 s * |
+| 8K | 914 tok/s | 10.0 s | 0.6 s |
+| 16K | 876 tok/s | 21 s | 0.7 s |
+| 32K | 895 tok/s | 40 s | 0.6 s |
+| 64K | 872 tok/s | 82 s | 1.0 s |
+| 128K | 814 tok/s | 177 s | 1.1 s |
+
+\* The mean of two repeats: one missed the prompt cache (4.3 s), the other took 0.7 s.
 
 ## 🚀 Quick start
 

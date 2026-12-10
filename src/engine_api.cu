@@ -449,6 +449,7 @@ struct EngineInit {
     const char* nvme_dir_env{};
     bool nvme_dir_set{};
     kimi::StartupDigest local_d{};
+    kimi::StartupDigestShortPrior local_short_prior{};  // exchanged only if local_d advertises the short prior
     // Node RAM plan from init_scheduler (rank-uniform inputs), consumed by the prefill replica headroom check.
     bool     ram_plan_ok{};
     uint64_t ram_plan_total{};    // planned resident bytes (== ceiling once the KV pool was trimmed to fit)
@@ -1262,35 +1263,53 @@ struct EngineInit {
         local_d.dspark_irls_refit_interval      = prior.refit_interval;
         local_d.dspark_irls_warm_counts_bits    = kimi::startup_digest_float_bits(prior.warm_counts);
         local_d.dspark_irls_warm_curvature_bits = kimi::startup_digest_float_bits(prior.warm_curvature);
-        local_d.reserved_zero                   = 0u;
+        local_d.dspark_irls_variant             = kimi::startup_digest_irls_variant(prior.first_refit, prior.short_prior);
+        local_short_prior.magic               = kimi::KIMI_SHORT_PRIOR_DIGEST_MAGIC;
+        local_short_prior.short_prompt_tokens = prior.short_prompt_tokens;
+        local_short_prior.slope_bits          = kimi::startup_digest_float_bits(prior.short_margin_slope);
+        for (uint32_t k = 0u; k < DSPARK_IRLS_NUM_BINS; k++) {
+            local_short_prior.intercept_bits[k] = kimi::startup_digest_float_bits(prior.short_margin_intercepts[k]);
+        }
+        local_short_prior.reserved_zero = 0u;
     }
 
     KimiFastStatus exchange_startup_digest() {
         if (!eng->has_ctrl) return KIMI_FAST_OK;
+        KimiFastStatus st = exchange_startup_record("digest", local_d, kimi::startup_digest_print_diff);
+        // The digest just agreed on dspark_irls_variant, so either every rank sends the short prior or none does.
+        if (st == KIMI_FAST_OK && (local_d.dspark_irls_variant & kimi::kStartupIrlsShortPrior) != 0u) {
+            st = exchange_startup_record("short-prompt prior", local_short_prior,
+                                         kimi::startup_short_prior_print_diff);
+        }
+        if (st != KIMI_FAST_OK) delete eng;
+        return st;
+    }
+
+    // Rank 0 sends `local`; every follower compares it byte for byte with its own and acks; any mismatch fails all.
+    template <typename Record, typename PrintDiff>
+    KimiFastStatus exchange_startup_record(const char* what, const Record& local, PrintDiff print_diff) {
         if (cfg->rank == 0u) {
-            if (kimi_comm_v5_bcast_ctrl(eng->comm, &local_d, sizeof(local_d)) == 0 ||
+            if (kimi_comm_v5_bcast_ctrl(eng->comm, &local, sizeof(local)) == 0 ||
                 kimi_comm_v5_ctrl_ack(eng->comm, 0u) == 0) {
-                std::fprintf(stderr, "[kimi_fast r0] Startup config digest rejected by follower rank! "
-                             "(the rejecting rank logs the differing fields)\n");
-                delete eng;
+                std::fprintf(stderr, "[kimi_fast r0] Startup config %s rejected by follower rank! "
+                             "(the rejecting rank logs the differing fields)\n", what);
                 return KIMI_FAST_ERR_INVALID_ARG;
             }
             return KIMI_FAST_OK;
         }
-        kimi::StartupDigest r0_d{};
-        const bool received = kimi_comm_v5_recv_ctrl(eng->comm, &r0_d, sizeof(r0_d)) != 0;
-        const bool ok = received && std::memcmp(&r0_d, &local_d, sizeof(local_d)) == 0;
+        Record r0{};
+        const bool received = kimi_comm_v5_recv_ctrl(eng->comm, &r0, sizeof(r0)) != 0;
+        const bool ok = received && std::memcmp(&r0, &local, sizeof(local)) == 0;
         kimi_comm_v5_ctrl_ack(eng->comm, ok ? 0u : 1u);
         if (!ok) {
             if (!received) {
-                std::fprintf(stderr, "[kimi_fast r%u] Startup config digest not received from rank 0\n", cfg->rank);
+                std::fprintf(stderr, "[kimi_fast r%u] Startup config %s not received from rank 0\n", cfg->rank, what);
             } else {
                 char prefix[32];
                 std::snprintf(prefix, sizeof(prefix), "[kimi_fast r%u]", cfg->rank);
-                std::fprintf(stderr, "%s Startup config digest MISMATCH vs rank 0, differing fields:\n", prefix);
-                kimi::startup_digest_print_diff(stderr, prefix, local_d, r0_d);
+                std::fprintf(stderr, "%s Startup config %s MISMATCH vs rank 0, differing fields:\n", prefix, what);
+                print_diff(stderr, prefix, local, r0);
             }
-            delete eng;
             return KIMI_FAST_ERR_INVALID_ARG;
         }
         return KIMI_FAST_OK;
@@ -3308,7 +3327,7 @@ int32_t exec_batch_acquire_local(
 
     auto& m = eng->batch_seqs[sid];
     m = kimi::BatchSeqMeta{};
-    eng->irls_table.reset(sid);
+    eng->irls_table.reset(sid, n_prompt);
     eng->seq_sams.attach(sid);
     m.active            = true;
     m.seq_id            = sid;

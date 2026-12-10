@@ -88,6 +88,10 @@ LDFLAGS   := -L$(CUDA_LIB) -lcuda -libverbs -lpthread -lgomp
 #   make EXTRA_CXXFLAGS="-DKIMI_PREFILL_TILE_REUSE=1 -DKIMI_PREFILL_DOWN_TRANSPOSED=1" (prefill MoE: FC1 scales the
 #        x_wht tile once per kb in SMEM / Down issues Q14.17 updates as 128 B token-row segments; byte-identical
 #        outputs, so no StartupDigest bit; default 0 each; prefill_v7/Makefile, test_prefill_v7 tests 12-14)
+#   make EXTRA_CXXFLAGS=-DKIMI_IRLS_SHORT_PRIOR=1   (acceptance estimator: a sequence whose prompt has at most 2,048
+#        tokens starts from the short-prompt prior DSPARK_WARM_MARGIN_SHORT_*; default 0; dspark_tree/kimi_dspark_tree.h)
+#   make EXTRA_CXXFLAGS=-DKIMI_IRLS_FIRST_REFIT=24  (acceptance estimator: first refit after 24 observed steps, then every
+#        100; default 0 = first refit after 100; both switches are part of the startup agreement)
 # Stack s151 (single quotes: make, not the shell, expands the variables):
 #   make 'EXTRA_CXXFLAGS=$(STACK151_LOSSLESS_FLAGS)' build/libkimi_fast.so
 #   make 'EXTRA_CXXFLAGS=$(STACK151_SIEVED_FLAGS)' build/libkimi_fast.so

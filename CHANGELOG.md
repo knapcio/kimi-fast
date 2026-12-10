@@ -4,6 +4,7 @@ All notable milestones for `kimi-fast` are recorded here. Component measurements
 
 | Release | Date | Cold Boot (6× Spark) | 6× Spark `speedbench` (`ALL` med / geo) | Highlights |
 |---|---|---:|---:|---|
+| [v1.5.0](#v150-2026-12-10) | 2026-12-10 | `18–19 s` cluster to healthy (`15 s` `--turbo`) | **`33.25` / `33.50`** *(opt-in `--turbo`: **`41.06` / `40.83`**)* | Per-sequence drafter state (same-boot `T=0` A/A `30/30`), prefill that yields between chunks with shortest-remaining-first slices, one prefill pass per follow-up turn (first token after a cache hit `2.10 → 1.30 s` at `78K` cached + `522` fresh), remote-KV row cache (`5.9–7.6%` shorter long-context steps), wide-copy gate, replicated head pages kept for short requests, agreed recoverable failures, exact startup agreement (`KIMIV818`); steady `C=1..16` `36.7 / 53.5 / 67.2 / 87.3 / 95.3 tok/s`, load `C=16` `65.88 tok/s`, long-context decode `24.0 / 24.5 / 23.7 tok/s` at `32K / 64K / 128K`; `--turbo` `41.06 tok/s` `quick`, load `C=16` `71.43 tok/s`; `30/30` guard in both modes, `0/6` rank errors |
 | [v1.4.0](#v140-2026-12-09) | 2026-12-09 | `18–19 s` cluster to healthy (`16 s` `--turbo`) | **`32.90` / `32.85`** *(opt-in `--turbo`: **`41.02` / `40.11`**)* | Lossless `sm_121a` PDL on `M <= 16` graphed decode, HBM `comm_v5` control/credits + wider decode collectives (`c_ms` `16` CTAs / `50` rows, `c_attn` `12` CTAs, `c_aux` `25` rows), GB10 display carve-out arenas (`~11.2 GiB` cluster RAM reclaimed, `7.80–8.28 GiB`/node free), per-node priority captured graphs, DSpark Top-2 margin damped Newton-IRLS acceptance estimator, optional `CompactExpertScales` packs (`-1.63 GiB`/rank); `80.89 ms`/step (`-8.61 ms`, `+11.6%` lossless `quick`, faster than `v1.2.0 --turbo`), steady `C=1..16` `37.0 / 52.0 / 63.9 / 88.1 / 96.0 tok/s`, load `C=16` `67.48 tok/s` (`+8.9%`); `--turbo` wide W4A8/W6A8 verify + BF16-wire `c_ms` + EDV-aware horizon + `cudaMalloc` arenas (`41.02 tok/s` `quick`, `67.13 ms`/step, `97.7 tok/s` steady `C=16`, `72.30 tok/s` load `C=16`, `+27.2%`); `30/30` guard in both modes, `0/6` rank errors, `0` RoCE retrans |
 | [v1.3.0](#v130-2026-12-09) | 2026-12-09 | `20.8 s` cluster to healthy (`19.4 s` `--turbo`) | **`29.47` / `29.88`** *(opt-in `--turbo`: **`35.23` / `35.23`**)* | Lossless Z2B-MXFP8 dense decode weights (`490` tensors, `0`-ULP), on-chip prefill rebuild of compressed weights, draft-only `W6A8` DSpark layers (`-0.45 ms`/step), DSpark `w_fc` head compaction (`+550 MiB`/rank), adaptive `C=1` verify horizon, certified 64-token sub-page DSA pruning; `89.50 ms`/step (`-6.19 ms`), median TTFT `494.5 ms` (`-15.7 ms`), `128K` prefill within `0.3%` of `v1.2.0`, `speedbench load` ahead of `v1.2.0` at all `5` levels, steady-state `C=1..16` `-0.5%` to `+6.9%`, MemAvailable `6.66–7.55 GiB`/node; `--turbo` HYBRID `W4A8` / `W6A8` + Foveated-EDV MoE (`71.6 ms`/step at `C=1`); `30/30` guard in both modes, `0/6` rank errors |
 | [v1.2.0](#v120-2026-12-08) | 2026-12-08 | **`11.0–14.7 s` VMM / `19.3 s` cluster** | **`28.12` / `28.53`** *(opt-in `--turbo`: **`32.74` / `32.84`**)* | **`+16.9%`–`+22.8%` prefill (`879.4 tok/s` @ `8K`, `861.0` @ `64K`, `812.0 tok/s` / `176.68 s` @ `128K` — `3.56×` vs `v1.0.0`)**, **`speedbench load` (`60 s`/`256` tok, `62/62` OK) `C=8` `59.37`, `C=16` `59.94 tok/s` `block_tok_s`**, **steady-state `C=2: 45.0 (+30.5%)`, `C=4: 57.2 (+19.9%)`, `C=8: 81.9 (+32.0%)`, `C=16: 85.4 tok/s` (`results/kimi_fast_v120_steady_state.json`)**, **opt-in `--turbo` Blackwell TC `W4A8` (`32.74 tok/s`, `81.7 ms`/step, `30/30` guard, `+3.3 GiB` RAM, default OFF)**, **`C=1` wide copy `81.3 tok/s`**, **decode MoE WHT factoring (`92/92`)**, **coupled Gumbel-Max `T>0` drafting**, **Skeleton SAM**, **`/health_generate` & incremental SSE `tool_calls.arguments`**, **64-bit `2M/2.5M` KV tail-page verified**, `30/30` guard, `0/6` rank errors, `0` warnings / `0 B` spills |
@@ -32,6 +33,8 @@ All notable milestones for `kimi-fast` are recorded here. Component measurements
 | `kimi-fast` `v1.3.0 --turbo` *(opt-in, lossy W4A8 / W6A8 + EDV)* | `19.4 s` (to healthy) | `35.23` / `35.23` | `34.55` | `37.29` | `40.71` | `42.25` | `547.1 ms` / `724.2 ms` | `30/30` (`2/2` sent.) | [`kimi_fast_v130_turbo_quick.json`](results/kimi_fast_v130_turbo_quick.json) |
 | **`kimi-fast` `v1.4.0`** | **`18–19 s`** | **`32.90` / `32.85`** | **`32.69`** | **`33.03`** | **`39.00`** | **`37.10`** | **`479.2 ms` / `632.7 ms`** | **`30/30`** (`2/2` sent.) | [`kimi_fast_v140_quick.json`](results/kimi_fast_v140_quick.json) |
 | **`kimi-fast` `v1.4.0 --turbo`** *(opt-in, lossy)* | **`16 s`** | **`41.02` / `40.11`** | **`39.62`** | **`41.62`** | **`46.02`** | **`43.48`** | **`474.6 ms` / `625.5 ms`** | **`30/30`** (`1/2` sent.) | [`kimi_fast_v140_turbo_quick.json`](results/kimi_fast_v140_turbo_quick.json) |
+| **`kimi-fast` `v1.5.0`** | **`18–19 s`** | **`33.25` / `33.50`** | `31.31` | **`33.62`** | `36.44` | **`39.94`** | `480.3 ms` / `633.3 ms` | **`30/30`** (`2/2` sent.) | [`kimi_fast_v150_quick.json`](results/kimi_fast_v150_quick.json) |
+| **`kimi-fast` `v1.5.0 --turbo`** *(opt-in, lossy)* | **`15 s`** | **`41.06` / `40.83`** | `38.13` | **`42.45`** | `45.11` | **`47.62`** | `480.0 ms` / **`624.3 ms`** | **`30/30`** (`2/2` sent.) | [`kimi_fast_v150_turbo_quick.json`](results/kimi_fast_v150_turbo_quick.json) |
 
 ---
 
@@ -42,9 +45,16 @@ it, a long prompt no longer blocks every other request, and recoverable failures
 the cluster. Default-mode outputs stay lossless. `0` new `KIMI_*` env vars (still `39`); every new switch is a
 compile-time flag, and all of them default to the behaviour described here.
 
+Every end-to-end number in "End-to-End Results" below was measured on the same unified 6× DGX Spark cluster as
+`v1.4.0` from commit `33ae757` (one `libkimi_fast.so` and one `kimi-serve` staged to all 6 nodes, sha256 verified),
+with `speedbench` `0.3.0` at `e95a638`. The measurements quoted with individual changes were taken during development,
+each against the same build with that change switched off. Raw JSON: `results/kimi_fast_v150_*.json`; full tables:
+[docs/benchmarks.md](docs/benchmarks.md). RealMark was not re-run for this release;
+[docs/realmark.md](docs/realmark.md) shows the `v1.4.0` cards.
+
 **Upgrade requirement:** `v1.5.0` changes the startup agreement. The `StartupDigest` wire magic goes from `KIMIV817`
 to `KIMIV818`, the digest grows from `136` to `232` bytes (`src/startup_digest.h`) and it now carries a scheduler
-decision-policy version (`7` in the default build). A `v1.4.0` rank and a `v1.5.0` rank refuse to start together, and
+decision-policy version (`8` in the default build). A `v1.4.0` rank and a `v1.5.0` rank refuse to start together, and
 so do two `v1.5.0` builds that differ in any decision-changing setting; the rejecting rank logs every differing field
 by name instead of a bare mismatch. Upgrade all 6 ranks and `kimi-serve` together. The `KIMIV807` NVMe prefix-cache
 key and the default build's fingerprint input are unchanged (pinned by `bench/test_startup_digest_host`), so an
@@ -54,6 +64,50 @@ fingerprint does not change even when the RAM plan clips the KV pool. Three laun
 `v1.4.0` tolerated now stop a rank or a request: a `rank{r}.kimi` that is present but fails to load or validate fails
 `init` instead of falling back to the safetensors; `--verbs` needs exactly two `<dev>[:<gid>]` entries; and a request
 whose `model` is not the served id (`--model-id`, default: the model directory name) gets `404`.
+
+### End-to-End Results (6× DGX Spark, `33ae757`, vs `v1.4.0`)
+
+- **`speedbench quick`** (`30` prompts + `2` sentinels, `160` tok, thinking on, `effort=low`, `T=0`):
+  - Default (lossless): **`33.25`** median / **`33.50`** geomean tok/s (`v1.4.0`: `32.90` / `32.85`, `+1.1%` / `+2.0%`).
+    Median TTFT `480.3 ms` (`v1.4.0`: `479.2 ms`). `30/30` guard PASS, `2/2` identical sentinels (`0.301%` drift), `0`
+    failed requests, `0/6` rank errors. `21/30` output hashes are identical to `v1.4.0`: drafting changed, and a row
+    verified in a wide step can resolve a near-tie differently ([docs/quality.md](docs/quality.md#4-reproducibility)).
+    Step time and tokens per step from this run are not comparable with `v1.4.0`, because `usage.step_stats.steps`
+    now counts differently (see API and Front Changes).
+  - `--turbo` (opt-in, lossy): **`41.06`** median / **`40.83`** geomean tok/s (`v1.4.0 --turbo`: `41.02` / `40.11`,
+    `+0.1%` / `+1.8%`; `+23.5%` over the `v1.5.0` default). Median TTFT `480.0 ms` (`v1.4.0 --turbo`: `474.6 ms`).
+    `30/30` guard PASS, `2/2` identical sentinels (`0.069%` drift), `0/6` rank errors.
+  - Same-boot `T=0` A/A on this commit: two default-mode runs gave identical outputs and identical draft-token counts
+    on `30/30` prompts (medians `33.52` and `33.47 tok/s`).
+- **`probe_steady_state`** (`256` tok, no-think, `T=0`, `C=1..16`):
+  - Default: **`36.7 / 53.5 / 67.2 / 87.3 / 95.3`** tok/s (`v1.4.0`: `37.0 / 52.0 / 63.9 / 88.1 / 96.0`;
+    `-0.7 / +2.8 / +5.1 / -1.0 / -0.7%`), `5/5` valid windows; `C=1` median step `76.97 ms`, `C=16` `353.25 ms`.
+  - `--turbo`: `41.1 / 57.4 / 71.7 / 85.2† / 95.6` tok/s (`v1.4.0 --turbo`: `41.3 / 51.6 / 73.0 / 86.3† / 97.7`;
+    `-0.5 / +11.3 / -1.8 / -1.4 / -2.2%`). † As in `v1.4.0`, the `C=8` window holds only `4` steps and is flagged;
+    its full-run aggregate is `70.3 tok/s` (`v1.4.0 --turbo`: `71.6`).
+- **`speedbench load`** (`60 s`/level, `256` tok, `C=1..16`, `block_tok_s`):
+  - Default: `30.75 / 36.63 / 47.22 / 63.19 / 65.88` (`v1.4.0`: `30.15 / 36.36 / 47.19 / 64.06 / 67.48`;
+    `+2.0 / +0.7 / +0.1 / -1.4 / -2.4%`), `69/69` OK. Median TTFT `477 ms` / `1.69 s` / `1.76 s` / `4.37 s` /
+    `10.91 s`.
+  - `--turbo`: `36.64 / 40.60 / 51.29 / 63.82 / 71.43` (`v1.4.0 --turbo`: `37.30 / 38.87 / 49.67 / 63.21 / 72.30`;
+    `-1.8 / +4.5 / +3.3 / +1.0 / -1.2%`), `76/76` OK. Median TTFT at `C=16` `7.65 s` (`v1.4.0 --turbo`: `8.42 s`).
+  - The `v1.4.0` load figures were measured on a freshly started server, before its replicated page pool ran out (see
+    "Replicated head pages" below); this run came after the steady-state and `quick` suites in the same boot. In a
+    separate boot of the same commit, `speedbench load --conc 8,16` three times in a row gave `63.91 / 63.93 /
+    63.84 tok/s` at `C=8` and `66.78 / 66.54 / 66.76 tok/s` at `C=16`.
+- **`speedbench longctx`** (`4K..128K`, `2` reps, default mode): cold prefill `879.1 / 914.3 / 876.0 / 895.2 / 871.8 /
+  813.6` tok/s (`v1.4.0`: `842.7 / 876.7 / 856.0 / 875.7 / 862.6 / 811.8`; `128K`: `176.58 s` cold). Cached TTFT
+  `0.63 / 0.66 / 0.56 / 0.98 / 1.06 s` at `8K..128K`. At `4K` the file reports `2.50 s`: one of the two cached
+  repeats missed the prefix cache (`4.34 s`, no cached tokens); the other hit (`4,352` cached tokens, `0.66 s`).
+  Decode after the long prompt: `24.0 / 24.5 / 23.7 tok/s` at `32K / 64K / 128K` (`v1.4.0`: `21.2 / 22.6 / 22.8`).
+  The tool draws new prompt text for every run, so tokens per step differ between runs; the step times it reports
+  (`99.6 / 103.5 / 107.0 ms`) come from `usage.step_stats.steps` and are not comparable with `v1.4.0` either.
+- **Memory and boot** (live cluster logs, not the JSON files): post-boot `MemAvailable` **`6.79–7.46 GiB`/node**
+  default and **`6.69–7.24 GiB`/node** `--turbo` (`v1.4.0`: `7.80–8.28` / `7.45–7.79`). Part of the difference is
+  memory now reserved at boot instead of on first use (the batch arena, the batched drafter's buffers) and the remote-KV
+  row cache (about `174 MB`). Cluster start to healthy **`18 s`** and **`19 s`** in two default-mode boots, **`15 s`**
+  `--turbo`. `0` error lines on all 6 ranks in both measurement boots.
+- **RealMark** was not re-run for this release ([docs/realmark.md](docs/realmark.md) shows the `v1.4.0` cards).
 
 ### Reproducibility
 
@@ -65,8 +119,9 @@ whose `model` is not the served id (`--model-id`, default: the model directory n
   that index is a pure function of those tokens: a cold run and a run after a prefix-cache hit draft from identical
   index contents. The batch arena that wide copies run on is reserved at boot, so whether a copy runs wide no longer
   depends on earlier traffic either.
-- **Measured:** two `speedbench quick` runs in the same boot at `T=0` gave identical outputs on `30/30` prompts; the
-  `main` before these changes (`v1.4.0` plus front and packing fixes) gave `25/30`.
+- **Measured:** two `speedbench quick` runs in the same boot at `T=0` gave identical outputs on `30/30` prompts (on
+  development builds and on `33ae757`); the `main` before these changes (`v1.4.0` plus front and packing fixes) gave
+  `25/30`.
 - **What is guaranteed, and what is not ([docs/quality.md](docs/quality.md#4-reproducibility)):** at `T=0`, a request
   that runs alone from admission to its last token gives the same tokens on the same build when it finds the same
   prefix-cache state (no hit, or a hit of the same length, `usage.prompt_tokens_details.cached_tokens`, on blocks the
@@ -89,7 +144,7 @@ whose `model` is not the served id (`--model-id`, default: the model directory n
   next slice goes to the shortest remaining prompt, a prompt that has watched `8` slices go elsewhere goes first, and
   ties go to the lower sequence id, independent of arrival order. A paused prefill resumes only if no other path
   touched the single-sequence working state in between. Measured: a cold `2.9K`-token prompt sent `20 s` into a cold
-  `92K`-token prefill got its first token after `14.9 s`; a request sent right after a client abandoned a cold
+  `92K`-token prefill got its first token after `12.4 s`; a request sent right after a client abandoned a cold
   `92K`-token prefill started within `3.8 s`; a `/health_generate` probe during a long prefill answered `200` in
   `9.2 s`.
 - **One prefill pass per follow-up turn (`sched_v7/prefill_plan.h`):** behind a prefix-cache hit the fresh tokens of a
@@ -156,6 +211,27 @@ whose `model` is not the served id (`--model-id`, default: the model directory n
   streams were unchanged (about `70-71 tok/s`) and a prose load showed no measurable change.
 - **Committed-only session history:** the `C=1` SAM history holds exactly the committed tokens. Before, a query whose
   history ended with a token equal to the pending root (newlines, brackets) ran one token short.
+- **Replicated head pages (`sched_v7/prefix_cache.cpp`, `sched_v7/seq_pool.cpp`):** a sequence's first `2,048`
+  tokens live on KV pages replicated on every rank while the `64`-page replicated pool has free pages, and a batch whose
+  sequences are all on replicated pages runs attention locally. Finished requests left those pages in the prefix cache,
+  which was trimmed only when the whole pool ran short, so after about `32` short requests every later sequence got
+  sharded head pages and every batched step took the slower sharded path until a restart (also in `v1.4.0`). Measured on
+  the same process before and after the replicated pool ran out: `63.5 → 59.2 tok/s` at `8` streams and
+  `64.1 → 60.6 tok/s` at `16` (`speedbench load`). Now:
+  - when a head page is needed and the replicated pool is short, admission evicts the oldest prefix-cache leaves whose
+    page is replicated, unpinned and referenced only by the cache (never an entry with sharded pages, never a page a
+    live sequence shares);
+  - a prompt longer than `2,048` tokens takes its head pages from the sharded pool (it runs the sparse attention path
+    and never read its replicated pages locally);
+  - rank 0 logs `replicated head pages: cache evictions=N sharded head pages=M long-prompt head pages=K` when a counter
+    changes.
+
+  With the fix, `speedbench load --conc 8,16` three times in a row in one boot gave `63.9 / 63.9 / 63.8 tok/s` at `8`
+  streams and `66.8 / 66.5 / 66.8 tok/s` at `16`. Known limit: a conversation that starts under `2,048` tokens and
+  later grows past it keeps its `8` replicated head pages while it stays cached, so many such cached conversations can
+  still use up the pool (`sharded head pages` in the log line counts it); requests that start above `2,048` tokens,
+  such as typical agent sessions, are not affected. Scheduler decision-policy version `8` (`9` with the wide-copy gate
+  off).
 - **KDA checkpoints where conversations branch (`sched_v7/prefix_cache.cpp`):** under slot pressure, reclaim used to
   thin the checkpoint where several conversations diverge early, so a follow-up on the shared history could
   re-prefill it. Thinning now skips branch checkpoints and takes them only when nothing else is left, and a reclaim
@@ -344,7 +420,7 @@ unchanged in default mode, and existing full `pack_v6` files keep working.
   fail on any missing or different file.
 - **Pinned build and tools:** build `v1.3.0`; `speedbench` `0.3.0` at `e95a638`; packing and `--verify` are now
   required steps for repeating the benchmarks. The full per-boot protocol is in
-  [docs/benchmarks.md, section 7](docs/benchmarks.md#7-reproduce-the-v140-runs).
+  [docs/benchmarks.md, section 7](docs/benchmarks.md#7-reproduce-the-v150-runs).
 - **`scripts/cluster_6x.sh`:** `start [--turbo]`, `stop`, `status` and `logs` for the 6 ranks over SSH, with
   pre-flight checks, safe pid handling, a readiness deadline, cleanup of a failed start and `--dry-run`.
 - **`scripts/probe_steady_state.py`:** the steady-state concurrency probe behind the `probe_steady_state` tables,
