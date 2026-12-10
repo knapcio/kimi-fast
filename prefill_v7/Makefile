@@ -58,6 +58,8 @@ $(FLAGS_STAMP): FORCE | build
 	@printf '%s\n' '$(EXTRA_CXXFLAGS)' | cmp -s - $@ || printf '%s\n' '$(EXTRA_CXXFLAGS)' > $@
 FORCE:
 
+build/dsa_tc_prefill_v7.o: dsa_threshold.h
+
 MOE_LAYOUT_HDRS := ../include/kimi_moe_layout.cuh ../include/kimi_moe_compact_scales.h
 
 build/%.o: %.cu %.cuh ../include/kimi_fast.h ../include/kimi_ptx.cuh ../include/kimi_kernels.cuh ../include/kimi_turbo.cuh ../include/kimi_z2b_hooks.cuh $(MOE_LAYOUT_HDRS) $(FLAGS_STAMP) | build
@@ -87,11 +89,18 @@ build/ref_v5_kda_mla.o: ../kernels_v5/kda_mla_v5.cu ../kernels_v5/kda_mla_v5.cuh
 build/ref_loader.o: ../src/kimi_loader.cpp $(REF_HDRS) | build
 	$(CXX) $(CXXFLAGS) -ffunction-sections -fdata-sections -c $< -o $@
 
+# KIMI_DSA_GLOBAL_THRESHOLD=1 builds: test 15 replays the serving bridge over six simulated ranks, so the binary is
+# linked by the top-level Makefile against the engine objects (with this directory's archive and switch objects).
+ifeq ($(filter -DKIMI_DSA_GLOBAL_THRESHOLD=1,$(EXTRA_CXXFLAGS)),)
 build/test_prefill_v7: test_prefill_v7.cu test_moe_ab.cuh dense_mxfp8_v7.cuh kda_wy_v7.cuh dsa_tc_prefill_v7.cuh flash_mla_unabsorbed_v7.cuh ../include/kimi_postwht_pack.cuh \
-                       build/libkimi_prefill_v7.a $(MOE_AB_OBJS) $(REF_CU_OBJS) $(REF_CPP_OBJS) $(FLAGS_STAMP) | build
+                       dsa_threshold.h build/libkimi_prefill_v7.a $(MOE_AB_OBJS) $(REF_CU_OBJS) $(REF_CPP_OBJS) $(FLAGS_STAMP) | build
 	$(NVCC) -O3 -std=c++17 -gencode arch=$(ARCH),code=$(CODE) -I. -I../include -I../kernels_v5 --expt-relaxed-constexpr \
 		-Xcompiler "-Wall -Wextra" -Xlinker --gc-sections $(EXTRA_CXXFLAGS) \
 		test_prefill_v7.cu build/libkimi_prefill_v7.a $(MOE_AB_OBJS) $(REF_CU_OBJS) $(REF_CPP_OBJS) $(LDFLAGS) -o $@
+else
+build/test_prefill_v7: FORCE
+	$(MAKE) -C .. EXTRA_CXXFLAGS="$(EXTRA_CXXFLAGS)" prefill_v7/build/test_prefill_v7
+endif
 
 test: build/test_prefill_v7
 	./build/test_prefill_v7

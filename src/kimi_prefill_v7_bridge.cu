@@ -960,6 +960,19 @@ struct MoeRsOverlapState {
 
 }  // namespace
 
+#if KIMI_DSA_GLOBAL_THRESHOLD_CHECK
+__global__ void dsa_check_positions_kernel(const unsigned* a, const unsigned* b, unsigned n, unsigned* count) {
+    unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
+    unsigned mask = __ballot_sync(0xffffffffu, i < n && a[i] != b[i]);
+    if ((threadIdx.x & 31u) == 0 && mask) atomicAdd(count, __popc(mask));
+}
+
+void PrefillV7Workspace::report_dsa_check(const char* where) const {
+    std::fprintf(stderr, "[dsa-threshold-check] r0 %s steps=%llu slabs=%llu entries=%llu mismatches=%llu\n",
+                 where, dsa_check_steps, dsa_check_slabs, dsa_check_entries, dsa_check_bad);
+}
+#endif
+
 static inline size_t calc_dsa_tc_bytes(uint32_t slab_m, uint32_t max_kv_len, uint32_t wave_pages) {
     if (wave_pages < 20u) wave_pages = 20u;
     size_t qb = (size_t(slab_m) + kimi_v7::DSA_V7_BQ - 1u) / kimi_v7::DSA_V7_BQ;
@@ -2199,7 +2212,14 @@ struct PrefillCollectives {
     // Bit-identical to the all-gather + per-rank merge; local_pos may alias out_global_pos.
     bool comm_dsa_owner_merge(const float* local_scores, const uint32_t* local_pos,
                               uint32_t qm, uint32_t keep_k, uint32_t chunk_m,
-                              uint32_t* out_global_pos, cudaStream_t cst) {
+                              uint32_t* out_global_pos, cudaStream_t cst
+#if KIMI_DSA_GLOBAL_THRESHOLD
+                              , uint32_t result_k
+#endif
+                              ) {
+#if !KIMI_DSA_GLOBAL_THRESHOLD
+        const uint32_t result_k = keep_k;
+#endif
         const uint32_t rk        = args.comm_mem->ranks;
         const uint32_t me        = args.comm_mem->rank;
         constexpr uint32_t W_MAX = PF_W_MAX;
@@ -2234,17 +2254,21 @@ struct PrefillCollectives {
                 kimi_comm_v5_prefill_dsa_owner_scatter_wait(
                     args.comm_mem, (my_r > 0u) ? static_cast<void*>(pairs_buf) : nullptr, crm, keep_k, sl_arr[j], cst);
                 if (my_r > 0u &&
-                    !kimi_v7::launch_dsa_merge_ranks_topk_v7(pairs_buf, rk, my_r, keep_k, owner_pos, nullptr, cst)) {
+                    !kimi_v7::launch_dsa_merge_ranks_topk_v7(pairs_buf, rk, my_r, keep_k, owner_pos, nullptr, cst
+#if KIMI_DSA_GLOBAL_THRESHOLD
+                                                               , result_k
+#endif
+                                                               )) {
                     return false;
                 }
-                kimi_comm_v5_prefill_dsa_pos_gather_send(args.comm_mem, owner_pos, crm, keep_k, sl_arr[j], cst);
+                kimi_comm_v5_prefill_dsa_pos_gather_send(args.comm_mem, owner_pos, crm, result_k, sl_arr[j], cst);
             }
             // C (wait): identical [crm, keep_k] positions on every rank.
             for (uint32_t j = 0u; j < w; j++) {
                 const uint32_t cr0 = (c_idx + j) * chunk_m;
                 const uint32_t crm = std::min<uint32_t>(chunk_m, qm - cr0);
                 kimi_comm_v5_prefill_dsa_pos_gather_wait(
-                    args.comm_mem, out_global_pos + uint64_t(cr0) * keep_k, crm, keep_k, sl_arr[j], cst);
+                    args.comm_mem, out_global_pos + uint64_t(cr0) * result_k, crm, result_k, sl_arr[j], cst);
             }
             // C completion proves every peer finished its A reads; the C banks stay live for the next gather.
             sc_live_mask = 0u;
@@ -2261,9 +2285,22 @@ struct PrefillCollectives {
                                           const uint32_t* local_pos,
                                           uint32_t qm, uint32_t keep_k,
                                           uint32_t* out_global_pos,
-                                          cudaStream_t cst) {
-        if (const uint32_t owner_m = dsa_owner_chunk_rows(qm, keep_k); owner_m > 0u) {
-            return comm_dsa_owner_merge(local_scores, local_pos, qm, keep_k, owner_m, out_global_pos, cst);
+                                          cudaStream_t cst
+#if KIMI_DSA_GLOBAL_THRESHOLD
+                                          , uint32_t result_k = 0
+#endif
+                                          ) {
+#if KIMI_DSA_GLOBAL_THRESHOLD
+        if (!result_k) result_k = keep_k;
+#else
+        const uint32_t result_k = keep_k;
+#endif
+        if (const uint32_t owner_m = dsa_owner_chunk_rows(qm, result_k); owner_m > 0u) {
+            return comm_dsa_owner_merge(local_scores, local_pos, qm, keep_k, owner_m, out_global_pos, cst
+#if KIMI_DSA_GLOBAL_THRESHOLD
+                                        , result_k
+#endif
+                                        );
         }
         const uint32_t rk         = args.comm_mem->ranks;
         const size_t sh_dsa_bytes = size_t(ws.sh_tmp_dsa_cap) * KIMI_IDX_DIM * sizeof(__nv_bfloat16);
@@ -2306,7 +2343,11 @@ struct PrefillCollectives {
                     *args.comm_mem, crm, keep_k, rank_pairs_buf, sl_arr[j]);
                 if (!kimi_v7::launch_dsa_merge_ranks_topk_v7(
                         rank_pairs_buf, rk, crm, keep_k,
-                        out_global_pos + uint64_t(cr0) * keep_k, nullptr, cst)) {
+                        out_global_pos + uint64_t(cr0) * result_k, nullptr, cst
+#if KIMI_DSA_GLOBAL_THRESHOLD
+                        , result_k
+#endif
+                        )) {
                     return false;
                 }
             }
@@ -2317,6 +2358,64 @@ struct PrefillCollectives {
         }
         return cudaGetLastError() == cudaSuccess;
     }
+
+#if KIMI_DSA_GLOBAL_THRESHOLD
+    // The BF16-only SP gather copies raw row bytes. Give each rank exactly rows
+    // rows of 32-bit words. Both the entire input and each peer slice fit one slot.
+    bool gather_dsa_words(const void* local, void* gathered, uint32_t rows, uint32_t words, cudaStream_t st) {
+        uint32_t slot = 0;
+        if (!collect_clean_slots(ga_live_mask, 1, &slot)) {
+            fire_pf_barrier(st);
+            collect_clean_slots(ga_live_mask, 1, &slot);
+        }
+        const unsigned total = rows * args.comm_mem->ranks;
+        kimi_comm_v5_prefill_sp_ag_bf16_send(args.comm_mem, static_cast<const __nv_bfloat16*>(local),
+            nullptr, nullptr, total, words * 2, 0, rows, slot, st);
+        kimi_comm_v5_prefill_sp_ag_bf16_wait(args.comm_mem, static_cast<__nv_bfloat16*>(gathered),
+            nullptr, nullptr, total, words * 2, 0, rows, slot, st);
+        sc_live_mask = 0;
+        ga_live_mask = 1u << slot;
+        pf_slot_cur = (slot + 1) & PF_SLOT_MASK;
+        return cudaGetLastError() == cudaSuccess;
+    }
+
+    KimiFastStatus read_dsa_rank_words(const unsigned* local, cudaStream_t st) {
+        const auto* mem = args.comm_mem;
+        if (!gather_dsa_words(local, ws.sh_tmp_dsa, 1, 1, st) ||
+            cudaMemcpyAsync(ws.h_act_cnts_pinned, ws.sh_tmp_dsa, mem->ranks * sizeof(unsigned),
+                            cudaMemcpyDeviceToHost, st) != cudaSuccess || cudaStreamSynchronize(st) != cudaSuccess)
+            return KIMI_FAST_ERR_CUDA;
+        // A comm wait can retire without unpacking when the proxy or GPU latched a fault.
+        if (args.comm) return kimi_comm_v5_get_error(args.comm) == COMM_V5_OK ? KIMI_FAST_OK : KIMI_FAST_ERR_RDMA;
+        const auto* ctl = mem->ctl;
+        if (!ctl || __atomic_load_n(&ctl->first_err, __ATOMIC_ACQUIRE) ||
+            __atomic_load_n(&ctl->err, __ATOMIC_ACQUIRE) || __atomic_load_n(&ctl->gpu_err, __ATOMIC_ACQUIRE) ||
+            __atomic_load_n(&ctl->stop, __ATOMIC_ACQUIRE)) return KIMI_FAST_ERR_RDMA;
+        return KIMI_FAST_OK;
+    }
+
+    KimiFastStatus merge_dsa_above_floor(const float* scores, uint32_t* pos, unsigned rows, cudaStream_t st) {
+        auto& sc = ws.dsa_sc;
+        if (!kimi_v7::launch_dsa_wire_width(scores, sc.d_tau_q, rows, sc.d_wave_pos, st)) return KIMI_FAST_ERR_CUDA;
+        auto rc = read_dsa_rank_words(sc.d_wave_pos, st);
+        if (rc != KIMI_FAST_OK) return rc;
+        const unsigned ranks = args.comm_mem->ranks;
+        const unsigned width = *std::max_element(ws.h_act_cnts_pinned, ws.h_act_cnts_pinned + ranks);
+        if (!width || width > KIMI_IDX_KEEP) return KIMI_FAST_ERR_RDMA;
+        const unsigned* wire_pos = pos;
+        if (width < KIMI_IDX_KEEP) {
+            const size_t bytes = size_t(width) * sizeof(unsigned);
+            const size_t pitch = size_t(KIMI_IDX_KEEP) * sizeof(unsigned);
+            if (cudaMemcpy2DAsync(sc.d_wave_scores, bytes, scores, pitch, bytes, rows, cudaMemcpyDeviceToDevice, st) != cudaSuccess ||
+                cudaMemcpy2DAsync(sc.d_wave_pos, bytes, pos, pitch, bytes, rows, cudaMemcpyDeviceToDevice, st) != cudaSuccess)
+                return KIMI_FAST_ERR_CUDA;
+            scores = sc.d_wave_scores;
+            wire_pos = sc.d_wave_pos;
+        }
+        return comm_sharded_dsa_topk_bulk_merge(scores, wire_pos, rows, width, pos, st, KIMI_IDX_KEEP)
+            ? KIMI_FAST_OK : KIMI_FAST_ERR_CUDA;
+    }
+#endif
 
     // Stage 2 (>64K..1M): Pipelined ALLGATHER_BULK of Sparse-Union Selected MLA KV into compact ws.sh_tmp_mla!
     bool comm_sharded_selected_mla_kv_bulk(const __nv_bfloat16* mla_base, uint64_t mla_stride,
@@ -3833,6 +3932,87 @@ struct PrefillChunk {
         return KIMI_FAST_OK;
     }
 
+#if KIMI_DSA_GLOBAL_THRESHOLD
+#if KIMI_DSA_GLOBAL_THRESHOLD_CHECK
+    KimiFastStatus check_global_positions(const unsigned* reference, const unsigned* pos, unsigned rows) {
+        unsigned n = rows * KIMI_IDX_KEEP;
+        auto* count = ws.dsa_sc.d_wave_pos;
+        if (cudaMemsetAsync(count, 0, sizeof(unsigned), st) != cudaSuccess) return KIMI_FAST_ERR_CUDA;
+        dsa_check_positions_kernel<<<(n + 255) / 256, 256, 0, st>>>(reference, pos, n, count);
+        if (cudaGetLastError() != cudaSuccess) return KIMI_FAST_ERR_CUDA;
+        auto rc = collectives.read_dsa_rank_words(count, st);
+        if (rc != KIMI_FAST_OK) return rc;
+        if (args.comm_mem->rank == 0) {
+            ++ws.dsa_check_slabs;
+            ws.dsa_check_entries += uint64_t(n) * args.comm_mem->ranks;
+            for (unsigned r = 0; r < args.comm_mem->ranks; ++r)
+                ws.dsa_check_bad += ws.h_act_cnts_pinned[r];
+        }
+        return KIMI_FAST_OK;
+    }
+#endif
+    KimiFastStatus run_global_dsa(unsigned layer, unsigned chunk_rows, unsigned first_pos,
+                                  const __nv_bfloat16* keys, unsigned local_n, const unsigned* lps) {
+        auto& sc = ws.dsa_sc;
+        const unsigned cap = args.sharded_bulk_kv->max_own_pages;
+        for (unsigned q0 = 0; q0 < chunk_rows; q0 += ws.cfg.dsa_slab_m) {
+            unsigned rows = std::min(ws.cfg.dsa_slab_m, chunk_rows - q0);
+            auto* pos = ws.dsa_topk_pos + size_t(q0) * KIMI_IDX_KEEP;
+            auto* scores = ws.dsa_topk_scores;
+            auto select = [&](kimi_v7::DsaSeedPhase phase, unsigned* out, kimi_v7::DsaPruneStats* stats) {
+                return kimi_v7::launch_dsa_tc_pruned_topk_v7(
+                    ws.idx_q + size_t(q0) * KIMI_IDX_HEADS * KIMI_IDX_DIM, ws.idx_w_f32 + size_t(q0) * KIMI_IDX_HEADS,
+                    keys, ws.d_dsa_bounds, first_pos + q0, rows, local_n, KIMI_IDX_KEEP, 1, out, scores,
+                    sc, stats, st, lps, phase, cap);
+            };
+#if KIMI_DSA_GLOBAL_THRESHOLD_CHECK
+            // proj_out is dead until the attention output projection ([M,7168] BF16).
+            auto* reference = reinterpret_cast<unsigned*>(ws.proj_out);
+            if ((ws.dsa_threshold_vote & kimi_v7::dsa_check_bit) &&
+                (!select(kimi_v7::DsaSeedPhase::reference, reference, nullptr) ||
+                 !collectives.comm_sharded_dsa_topk_bulk_merge(scores, reference, rows, KIMI_IDX_KEEP, reference, st)))
+                return fail_cuda("dsa_reference", layer);
+#endif
+            bool ok = true;
+            tmr->record(prof ? prof->ms_dsa_tc : dummy_ms, [&]() {
+                ok = select(kimi_v7::DsaSeedPhase::seed, pos, nullptr) &&
+                     kimi_v7::launch_dsa_seed_samples(scores, rows, sc.d_wave_scores, st);
+            });
+            if (!ok) return fail_cuda("dsa_global_seed", layer);
+            tmr->record(prof ? prof->ms_comm : dummy_ms, [&]() {
+                ok = collectives.gather_dsa_words(sc.d_wave_scores, ws.sh_tmp_dsa, rows, kimi_v7::dsa_sample_count, st);
+            });
+            if (!ok) return fail_cuda("dsa_seed_gather", layer);
+            kimi_v7::DsaPruneStats stats{};
+            tmr->record(prof ? prof->ms_dsa_tc : dummy_ms, [&]() {
+                ok = kimi_v7::launch_dsa_seed_floor(reinterpret_cast<const float*>(ws.sh_tmp_dsa), rows, sc.d_tau_q, st) &&
+                     select(kimi_v7::DsaSeedPhase::finish, pos, prof ? &stats : nullptr);
+            });
+            if (!ok) return fail_cuda("dsa_global_filter", layer);
+            if (prof) {
+                prof->dsa_total_bp += stats.total_block_pages;
+                prof->dsa_pruned_bp += stats.pruned_block_pages;
+            }
+            KimiFastStatus rc;
+            tmr->record(prof ? prof->ms_comm : dummy_ms, [&]() {
+                rc = collectives.merge_dsa_above_floor(scores, pos, rows, st);
+            });
+            if (rc == KIMI_FAST_ERR_CUDA) return fail_cuda("dsa_global_merge", layer);
+#if KIMI_DSA_GLOBAL_THRESHOLD_CHECK
+            if (rc == KIMI_FAST_OK && (ws.dsa_threshold_vote & kimi_v7::dsa_check_bit)) {
+                rc = check_global_positions(reference, pos, rows);
+                if (rc == KIMI_FAST_ERR_CUDA) return fail_cuda("dsa_global_check", layer);
+            }
+#endif
+            if (rc != KIMI_FAST_OK) {
+                drain_all();
+                return rc;
+            }
+        }
+        return KIMI_FAST_OK;
+    }
+#endif
+
     KimiFastStatus run_two_stage_mla(const MlaTile& tile) {
         const auto& L = tile.L;
         const uint32_t l = tile.l;
@@ -3904,6 +4084,15 @@ struct PrefillChunk {
         const bool s1_ov_full = s1_ov_base && (tile.sub_m > dsa_slab) && (ws.dsa_topk_scores_alt != nullptr);
         const bool s1_ov_half = s1_ov_base && (tile.sub_m <= dsa_slab) && (tile.sub_m >= 512u);
 
+#if KIMI_DSA_GLOBAL_THRESHOLD
+        // All shards must reach seed selection. The minimum uses the shared page table;
+        // even a one-key tail in the 33rd page puts that shard above 8192.
+        if ((ws.dsa_threshold_vote & kimi_v7::dsa_threshold_bit) && world == kimi_v7::dsa_threshold_ranks &&
+            ws.cfg.enable_dsa_pruning && sb.min_own_pages > 32u) {
+            const auto rc = run_global_dsa(l, tile.sub_m, tile.kv_start_pos, local_dsa, my_n_keys, my_lps_dev);
+            if (rc != KIMI_FAST_OK) return rc;
+        } else
+#endif
         if (s1_ov_full || s1_ov_half) {
             // Double-buffered Stage 1 overlap:
             //  - sub_m > dsa_slab (with alt buf): FULL dsa_slab chunks (ZERO slab halving, ZERO extra syncs;
@@ -5733,6 +5922,33 @@ struct PrefillChunk {
 
 }  // namespace
 
+#if KIMI_DSA_GLOBAL_THRESHOLD
+// Run stage one in isolation on a packed key shard with a fresh set of collective slots.
+KimiFastStatus replay_dsa_stage(PrefillV7Workspace& ws, const PrefillV7RunArgs& args,
+                                unsigned rows, unsigned first_pos, const __nv_bfloat16* keys,
+                                unsigned local_keys, const unsigned* pages, bool global_floor) {
+    PrefillChunk chunk{ws, args, nullptr, rows, first_pos, false, false, nullptr};
+    chunk.rdma = true;
+    chunk.st = args.stream_main;
+    chunk.collectives.dsa_owner_merge = args.opt_dsa_owner_merge != 0;
+    chunk.tmr.emplace(false, chunk.st);
+    if (global_floor) return chunk.run_global_dsa(0, rows, first_pos, keys, local_keys, pages);
+
+    // Replay the serial local-floor schedule and the full-width serving merge.
+    for (unsigned q0 = 0; q0 < rows; q0 += ws.cfg.dsa_slab_m) {
+        unsigned n = std::min(ws.cfg.dsa_slab_m, rows - q0);
+        auto* pos = ws.dsa_topk_pos + size_t(q0) * KIMI_IDX_KEEP;
+        if (!kimi_v7::launch_dsa_tc_pruned_topk_v7(
+                ws.idx_q + size_t(q0) * KIMI_IDX_HEADS * KIMI_IDX_DIM, ws.idx_w_f32 + size_t(q0) * KIMI_IDX_HEADS,
+                keys, ws.d_dsa_bounds, first_pos + q0, n, local_keys, KIMI_IDX_KEEP, 1, pos, ws.dsa_topk_scores,
+                ws.dsa_sc, nullptr, chunk.st, pages) ||
+            !chunk.collectives.comm_sharded_dsa_topk_bulk_merge(ws.dsa_topk_scores, pos, n, KIMI_IDX_KEEP, pos, chunk.st))
+            return chunk.fail_cuda("dsa_local_replay", 0);
+    }
+    return KIMI_FAST_OK;
+}
+#endif
+
 KimiFastStatus exec_prefill_chunk_v7(
                                      PrefillV7Workspace& ws,
                                      const PrefillV7RunArgs& args,
@@ -5752,6 +5968,10 @@ KimiFastStatus exec_prefill_chunk_v7(
     chunk.prepare_ffn_workspace();
     rc = chunk.gather_embeddings();
     if (rc != KIMI_FAST_OK) return rc;
+#if KIMI_DSA_GLOBAL_THRESHOLD_CHECK
+    const auto previous_slabs = ws.dsa_check_slabs;
+    const auto previous_bad = ws.dsa_check_bad;
+#endif
     rc = chunk.run_layers();
     if (args.out_row_coupled) *args.out_row_coupled += chunk.row_coupled_paths;
     if (rc != KIMI_FAST_OK) return rc;
@@ -5761,6 +5981,13 @@ KimiFastStatus exec_prefill_chunk_v7(
     if (rc != KIMI_FAST_OK) return rc;
     // A failed AttnRes launch must never publish committed_kv_len or the next token.
     if (kimi::attn_res_take_launch_error() != cudaSuccess) return chunk.fail_cuda("attn_res", args.num_layers);
+#if KIMI_DSA_GLOBAL_THRESHOLD_CHECK
+    if (ws.dsa_check_slabs != previous_slabs) {
+        ++ws.dsa_check_steps;
+        if (ws.dsa_check_steps == 1 || ws.dsa_check_steps % 64 == 0 || ws.dsa_check_bad != previous_bad)
+            ws.report_dsa_check("prefill");
+    }
+#endif
 #if KIMI_PREFILL_GROUP_PARALLEL_CHECK
     rc = chunk.retire_slots_and_commit(copied_next_tok, h_otok_used);
     if (rc == KIMI_FAST_OK &&

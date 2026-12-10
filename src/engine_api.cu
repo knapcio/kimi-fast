@@ -1671,6 +1671,13 @@ struct EngineInit {
         }
         uint8_t ready = (host_ok && (!reserve_arena || (eng->ensure_batch_arena_ready(false) &&
                                                         reserve_batch_draft()))) ? 1u : 0u;
+#if defined(KIMI_HAS_PREFILL_V7) && KIMI_DSA_GLOBAL_THRESHOLD
+        // Legacy peers vote 1 on success. An allocation failure must always vote
+        // zero, including capability bits. The wire transaction stays one byte.
+        if (ready && eng->tp6_sharded_moe_dense && eng->use_prefill_v7 && eng->sharded_kv) {
+            ready |= kimi_v7::dsa_threshold_vote;
+        }
+#endif
         uint8_t all_ready = ready;
         if (eng->has_ctrl && !kimi_comm_v5_ctrl_allreduce_and_bytes(eng->comm, &ready, &all_ready, 1u)) {
             delete eng;
@@ -1681,6 +1688,9 @@ struct EngineInit {
             delete eng;
             return KIMI_FAST_ERR_OOM;
         }
+#if defined(KIMI_HAS_PREFILL_V7) && KIMI_DSA_GLOBAL_THRESHOLD
+        eng->pf_v7_ws.dsa_threshold_vote = all_ready;
+#endif
         return KIMI_FAST_OK;
     }
 };
@@ -5253,6 +5263,10 @@ int32_t exec_batch_release_local(kimi::KimiEngine* eng, uint32_t seq_id) {
 #endif
 #if KIMI_C1_SHORT_UNFUSED_CHECK
     if (!eng->short_check_report(true)) return KIMI_BATCH_ERR_CUDA;
+#endif
+#if defined(KIMI_HAS_PREFILL_V7) && KIMI_DSA_GLOBAL_THRESHOLD_CHECK
+    if (eng->cfg.rank == 0 && (eng->pf_v7_ws.dsa_threshold_vote & kimi_v7::dsa_check_bit))
+        eng->pf_v7_ws.report_dsa_check("release");
 #endif
 #if KIMI_REMOTE_KV_CACHE_CHECK
     if (eng->rkv_check_report("release", true) != KIMI_FAST_OK) return KIMI_BATCH_ERR_CUDA;

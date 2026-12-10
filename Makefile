@@ -108,6 +108,10 @@ STACK151_LOSSLESS_FLAGS := -DKIMI_MLA_SMEM_PITCH17=1 -DKIMI_MLA_KEY_TILES=1 -DKI
 STACK151_SIEVED_FLAGS   := -DKIMI_MLA_SMEM_PITCH17=1 -DKIMI_MLA_KEY_TILES=1 -DKIMI_DSA_KEY_REGS=1 -DKIMI_DSA_SCORE_TREE=1 \
                            -DKIMI_UNION_BITMAP=1 -DKIMI_KDA_LINEAR_FAST=1 -DKIMI_DSPARK_KV_ONE_CALL=1 \
                            -DKIMI_DSPARK_GQA_TILED=1 -DKIMI_DSPARK_EPILOGUE_FUSED=1 -DKIMI_PREFILL_DOWN_TRANSPOSED=1
+#   make EXTRA_CXXFLAGS=-DKIMI_DSA_GLOBAL_THRESHOLD=1 (two-stage sharded DSA prefill: certified seed floor and compact
+#        top-k exchange; byte-identical selection, default 0; mixed builds use their common startup capabilities;
+#        prefill_v7/dsa_threshold.h, test_prefill_v7 15. Add -DKIMI_DSA_GLOBAL_THRESHOLD_CHECK=1 for rank-0 totals of
+#        merged-position mismatches across all ranks every 64 checked prefill steps and on sequence release)
 # A change of EXTRA_CXXFLAGS rebuilds the objects (build/extra_cxxflags.stamp).
 EXTRA_CXXFLAGS ?=
 NVCCFLAGS += $(EXTRA_CXXFLAGS)
@@ -241,12 +245,22 @@ $(PREFILL_V7_LIB): FORCE $(wildcard prefill_v7/*.cu prefill_v7/*.h prefill_v7/*.
 	$(MAKE) -C prefill_v7 CUDA_HOME="$(CUDA_HOME)" NVCC="$(NVCC)" $(SUB_EXTRA) build/libkimi_prefill_v7.a
 endif
 
+ifneq ($(KIMI_PREFILL_V7),0)
+# KIMI_DSA_GLOBAL_THRESHOLD=1 builds link test_prefill_v7 here (prefill_v7/Makefile hands it over): test 15 calls the
+# serving bridge, so the engine objects take the place of the directory's reference objects.
+PREFILL_V7_AB_OBJS := prefill_v7/build/moe_ab_off.o prefill_v7/build/moe_ab_reuse.o prefill_v7/build/moe_ab_rowt.o \
+                      prefill_v7/build/moe_ab_both.o
+prefill_v7/build/test_prefill_v7: prefill_v7/test_prefill_v7.cu prefill_v7/test_moe_ab.cuh $(LIB_OBJS) $(ALL_LIBS) $(FLAGS_STAMP)
+	$(MAKE) -C prefill_v7 CUDA_HOME="$(CUDA_HOME)" NVCC="$(NVCC)" $(SUB_EXTRA) $(PREFILL_V7_AB_OBJS:prefill_v7/%=%)
+	$(NVCC) $(NVCCFLAGS) $< $(LIB_OBJS) $(ALL_LIBS) $(PREFILL_V7_AB_OBJS) $(LDFLAGS) -o $@
+endif
+
 src/kernels_kda_mla.o: include/kimi_kda_tree.cuh include/kimi_kda_tree_dfs.cuh include/kimi_mla_smem.cuh include/kimi_mla_key_tiles.cuh
 src/kimi_loader.o: kernels_v5/kda_mla_v5.cuh
 
 Z2B_HDRS := include/kimi_z2b_mxfp8.h include/kimi_z2b_mxfp8_cuda.h include/kimi_z2b_hooks.cuh include/kimi_l1_gemm_fused.cuh src/gb10_carveout.h src/z2b_boot.h src/dense_slab_plan.h
 
-src/%.o: src/%.cu sched_v7/sched_page.h src/engine_state.h src/turbo_boot.h include/kimi_turbo.cuh include/kimi_turbo_w6a8.cuh $(Z2B_HDRS) src/kimi_prefill_v7_bridge.h include/kimi_fast.h include/kimi_fast_batch.h include/kimi_ptx.cuh include/kimi_kernels.cuh include/kimi_moe_layout.cuh include/kimi_moe_compact_scales.h include/kimi_moe_decode_wht.h include/kimi_loader.h include/kimi_comm_v5_ext.h include/kimi_pack_bridge.h kernels_v5/kda_mla_v5.cuh kernels_v5/moe_prefill_full.cuh ctx_v6/kimi_ctx_v6.h dspark_tree/kimi_dspark_tree.h spec_boost_v7/kimi_spec_boost_v7.h comm_v5/kimi_comm_v5.h comm_v5/comm_ptx_v5.cuh comm_v5/comm_decode_v5.cuh comm_v5/comm_prefill_v5.cuh sched_v7/sched_v7.h nvme_cache_v8/kimi_nvme_cache.h dspark_tree/dspark_step_variants.h $(wildcard prefill_v7/*.cuh) $(FLAGS_STAMP)
+src/%.o: src/%.cu sched_v7/sched_page.h src/engine_state.h src/turbo_boot.h include/kimi_turbo.cuh include/kimi_turbo_w6a8.cuh $(Z2B_HDRS) src/kimi_prefill_v7_bridge.h include/kimi_fast.h include/kimi_fast_batch.h include/kimi_ptx.cuh include/kimi_kernels.cuh include/kimi_moe_layout.cuh include/kimi_moe_compact_scales.h include/kimi_moe_decode_wht.h include/kimi_loader.h include/kimi_comm_v5_ext.h include/kimi_pack_bridge.h kernels_v5/kda_mla_v5.cuh kernels_v5/moe_prefill_full.cuh ctx_v6/kimi_ctx_v6.h dspark_tree/kimi_dspark_tree.h spec_boost_v7/kimi_spec_boost_v7.h comm_v5/kimi_comm_v5.h comm_v5/comm_ptx_v5.cuh comm_v5/comm_decode_v5.cuh comm_v5/comm_prefill_v5.cuh sched_v7/sched_v7.h nvme_cache_v8/kimi_nvme_cache.h dspark_tree/dspark_step_variants.h $(wildcard prefill_v7/*.cuh) prefill_v7/dsa_threshold.h $(FLAGS_STAMP)
 	$(NVCC) $(NVCCFLAGS) -c $< -o $@
 
 src/%.o: src/%.cpp src/gb10_carveout.h include/kimi_fast.h include/kimi_loader.h include/kimi_pack_bridge.h include/kimi_z2b_mxfp8.h include/kimi_moe_compact_scales.h pack_v6/kimi_pack_v6.h $(FLAGS_STAMP)
@@ -424,6 +438,12 @@ test-unit: test-unit-build
 			exit $${rc}; \
 		fi; \
 	}; \
+	if [ "$(KIMI_PREFILL_V7)" != "0" ]; then \
+		case "$$(./prefill_v7/build/test_prefill_v7 --has-test-15)" in \
+			1) run_step "prefill_v7/build/test_prefill_v7 15" env CUDA_MODULE_LOADING=EAGER CUDA_DEVICE_MAX_CONNECTIONS=32 ./prefill_v7/build/test_prefill_v7 15 ;; \
+			0) ;; *) exit 1 ;; \
+		esac; \
+	fi; \
 	run_step "build/test_gumbel_golden" ./build/test_gumbel_golden; \
 	run_step "build/test_kda_ares_parity" ./build/test_kda_ares_parity; \
 	run_step "build/test_uu_union" ./build/test_uu_union; \
@@ -533,6 +553,14 @@ test-host-horizon-variant: | build
 		echo "=== [HOST, $(HORIZON_VARIANT_FLAGS)] $$t ==="; ./$(HOST_VARIANT_DIR)/$$t; \
 	done
 	@echo "[NOT RUN] test_spec_horizon_host with $(HORIZON_VARIANT_FLAGS): built only (default-model goldens)"
+
+build/host/test_dsa_threshold: prefill_v7/test_dsa_threshold_host.cpp prefill_v7/dsa_threshold.h
+	@mkdir -p $(@D)
+	$(CXX) -O2 -std=c++17 -Wall -Wextra -DKIMI_DSA_GLOBAL_THRESHOLD=1 $< -o $@
+
+.PHONY: test-host-dsa-threshold
+test-host-dsa-threshold: build/host/test_dsa_threshold
+	./build/host/test_dsa_threshold
 
 test-host: build/host/test_short_routed build/test_z2b_mxfp8_codec_host build/host/test_wide_copy build/host/test_remote_kv_cache
 	$(MAKE) -C spec_boost_v7 test_host HOST_STUBS=1

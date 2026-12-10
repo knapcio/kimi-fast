@@ -12,6 +12,7 @@
 //     skips all pages with U_block(B, P) < tau_B (0 DRAM reads, 0 TC ops, 0/2048 diff!).
 
 #include "../include/kimi_fast.h"
+#include "dsa_threshold.h"
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
 #include <cstdint>
@@ -73,6 +74,13 @@ struct DsaTcScratch {
     uint32_t*      d_wave_pos    = nullptr; // [max_qblocks * 64, wave_keys]
     uint32_t       wave_cap_keys = 0u;
 
+#if KIMI_DSA_GLOBAL_THRESHOLD
+    // 4096 logical pages and 64 query blocks cover every two-stage serving slab.
+    static constexpr size_t host_count_capacity = 4096 + 2 * 64;
+    uint32_t h_counts[host_count_capacity];
+    uint32_t* h_large_counts = nullptr;  // standalone callers with larger contexts
+#endif
+
     bool alloc(uint32_t max_m, uint32_t max_kv_len, uint32_t wave_pages = 256u);
     void free();
 };
@@ -96,6 +104,15 @@ bool launch_dsa_tc_score_exhaustive_v7(
     float* out_scores,             // [M, kv_len] FP32 (causal masked to -FLT_MAX)
     cudaStream_t stream = nullptr);
 
+#if KIMI_DSA_GLOBAL_THRESHOLD
+// Two calls on the same slab and scratch. Between them all owners exchange the
+// sorted seed endpoints and write the shared row floors into sc.d_tau_q.
+enum class DsaSeedPhase { local, seed, finish, reference };
+bool launch_dsa_seed_samples(const float* sorted, uint32_t rows, float* samples, cudaStream_t stream);
+bool launch_dsa_wire_width(const float* scores, const float* floor, unsigned rows, unsigned* out, cudaStream_t st);
+bool launch_dsa_seed_floor(const float* rank_samples, uint32_t rows, float* floor, cudaStream_t stream);
+#endif
+
 // 3. Complete Query-Block (B_q=64) Certified Lossless Page Pruning + TC Scoring + Exact Top-K!
 //    Guarantees 0/keep_k index diff vs exhaustive scoring while pruning dead pages before TC compute!
 //    Optional `page_lps` ([ceil(kv_len / 256)], strictly ascending logical page IDs):
@@ -118,7 +135,11 @@ bool launch_dsa_tc_pruned_topk_v7(
     DsaTcScratch& sc,
     DsaPruneStats* out_stats_host = nullptr,
     cudaStream_t stream = nullptr,
-    const uint32_t* page_lps = nullptr);
+    const uint32_t* page_lps = nullptr
+#if KIMI_DSA_GLOBAL_THRESHOLD
+    , DsaSeedPhase phase = DsaSeedPhase::local, uint32_t max_shard_pages = 0
+#endif
+    );
 
 // Packed 8-byte (score, global_pos) pair for pipelined multi-rank Top-K AllGather & merge
 struct alignas(8) DsaScorePosV7 {
@@ -138,6 +159,10 @@ bool launch_dsa_merge_ranks_topk_v7(
     uint32_t keep_k,                    // <= DSA_V7_KEEP (2048)
     uint32_t* out_pos,                  // [M, keep_k]
     float* out_scores = nullptr,        // optional [M, keep_k]
-    cudaStream_t stream = nullptr);
+    cudaStream_t stream = nullptr
+#if KIMI_DSA_GLOBAL_THRESHOLD
+    , uint32_t result_k = 0  // 0 uses keep_k; a compact wire row can produce a full 2048-entry result
+#endif
+    );
 
 }  // namespace kimi_v7
