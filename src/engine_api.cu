@@ -1328,6 +1328,9 @@ struct EngineInit {
                 return rc;
             }
         }
+#if KIMI_LONGCTX_CTRL_SLIM_CHECK
+        if (eng->pf_replicas.shared) ram_plan_total += need[eng->pf_replicas.router ? 0 : 1];
+#endif
         if (cfg->rank == 0u) {
             const int t = eng->pf_replicas.router ? 0 : 1;
             std::fprintf(stderr, "[kimi_fast r0] prefill replicas: shared_k2=%d router=%d (+%.2f GiB/rank; "
@@ -1588,6 +1591,20 @@ struct EngineInit {
         }
         uint8_t ready = (host_ok && (!reserve_arena || (eng->ensure_batch_arena_ready(false) &&
                                                         reserve_batch_draft()))) ? 1u : 0u;
+#if KIMI_LONGCTX_CTRL_SLIM
+        const bool mesh = reserve_arena && eng->sharded_kv && eng->has_ctrl && cfg->world_size > 1u;
+        bool check = false;
+#if KIMI_LONGCTX_CTRL_SLIM_CHECK
+        if (ready && mesh && ram_plan_ok &&
+            ram_plan_total + kimi::BatchExecArena::ctrl_check_bytes <= ram_plan_ceiling) {
+            const cudaError_t rc = eng->batch_arena.reserve_ctrl_check(eng->stream_main);
+            check = rc == cudaSuccess;
+            if (rc == cudaErrorMemoryAllocation) (void)cudaGetLastError();
+            else if (!check) ready = 0u;
+        }
+#endif
+        ready = kimi::longctx::ready_vote(ready, mesh, check);
+#endif
         uint8_t all_ready = ready;
         if (eng->has_ctrl && !kimi_comm_v5_ctrl_allreduce_and_bytes(eng->comm, &ready, &all_ready, 1u)) {
             delete eng;
@@ -1598,6 +1615,12 @@ struct EngineInit {
             delete eng;
             return KIMI_FAST_ERR_OOM;
         }
+#if KIMI_LONGCTX_CTRL_SLIM
+        eng->longctx_mode = all_ready;
+#if KIMI_LONGCTX_CTRL_SLIM_CHECK
+        if (!(all_ready & kimi::longctx::check_bit)) eng->batch_arena.free_ctrl_check();
+#endif
+#endif
         return KIMI_FAST_OK;
     }
 };
@@ -5153,6 +5176,9 @@ int32_t exec_batch_release_local(kimi::KimiEngine* eng, uint32_t seq_id) {
     if (!eng || !eng->sched) return KIMI_BATCH_ERR_STATE;
 #if KIMI_REMOTE_KV_CACHE
     eng->rkv_ticket.release(seq_id);  // its pages and its id may come back with other rows
+#endif
+#if KIMI_LONGCTX_CTRL_SLIM_CHECK
+    if (eng->ctrl_check_report(true) != KIMI_FAST_OK) return KIMI_BATCH_ERR_CUDA;
 #endif
 #if KIMI_REMOTE_KV_CACHE_CHECK
     if (eng->rkv_check_report("release", true) != KIMI_FAST_OK) return KIMI_BATCH_ERR_CUDA;

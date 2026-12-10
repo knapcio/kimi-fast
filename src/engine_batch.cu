@@ -1,5 +1,6 @@
 // engine_batch.cu — Continuous batching, sched_v7 sync, sharded KV & Unique-Union compact RDMA
 #include "engine_state.h"
+#include "longctx_collectives.cuh"
 #include "../comm_v5/comm_decode_v5.cuh"
 
 #include <cuda.h>
@@ -1836,6 +1837,87 @@ void comm_v5_compact_kv_ag_aux_rows_kernel(
 
 #endif
 
+#if KIMI_LONGCTX_CTRL_SLIM
+// The C=1 gather always uses the ordinary (non-warp-credit) AUX claim. Keep the same work item,
+// tag and parity banks as an ordinary round. Only the single CTA that owns the tail uses this path.
+__device__ __forceinline__ void publish_kv_tail(const CommV5DevMem& mem, uint64_t idx, uint64_t seq,
+                                                uint32_t bytes, uint64_t tag) {
+    using namespace kimi_comm_v5;
+    constexpr uint32_t slot = COMM_V5_SLOT_AUX;
+    const uint32_t gslot = decode_gslot(slot, seq);
+    fence_sys();
+    CommV5WorkItem& wi = mem.ctl->ring[idx % COMM_V5_RING_CAP];
+    wi.epoch = mem.epoch;
+    wi.seq = seq;
+    wi.layout_tag = tag;
+    wi.op = COMM_V5_OP_ALLREDUCE;
+    wi.slot = slot;
+    wi.bytes = bytes;
+    wi.aux0 = bytes;
+    wi.flags = COMM_V5_WFLAG_DEC_PARITY_SEND;
+    wi.aux1 = 2u;
+    *ptr_slot_last_seq(mem, gslot) = seq;
+    *ptr_slot_has_sent(mem, gslot) = 1u;
+    mem.ctl->decode_last_send_seq[slot] = seq;
+    mem.ctl->decode_has_sent[slot] = 1u;
+    *shkv_comm::shkv_ptr_mask(mem, slot) = 0ull;
+    *shkv_comm::shkv_ptr_grid(mem, slot) = 1u;
+    *shkv_comm::shkv_ptr_bytes(mem, slot) = bytes;
+    *shkv_comm::shkv_ptr_seq(mem, slot) = seq;
+    st_rel_gpu_u32(shkv_comm::shkv_ptr_valid(mem, slot), shkv_comm::SHKV_SLOT_WAITING);
+    st_rel_sys_u64(&wi.tag, idx);
+}
+
+__global__ __launch_bounds__(256)
+void compact_kv_tail_kernel(CommV5DevMem mem, longctx::KvGather a, uint32_t upper) {
+    using namespace kimi_comm_v5;
+    constexpr uint32_t slot = COMM_V5_SLOT_AUX;
+    constexpr uint32_t vectors = 72u;  // 576 BF16
+    static_assert(longctx::round_rows * vectors * sizeof(uint4) <= COMM_V5_DECODE_SLOT_BYTES);
+    const uint32_t max_owner = a.meta[1];
+    const uint32_t end = min(max_owner, upper);
+    const uint32_t tid = threadIdx.x;
+    __shared__ uint64_t idx, seq;
+    __shared__ uint32_t ok;
+    for (uint32_t c0 = longctx::tail_start; c0 < end; c0 += longctx::round_rows) {
+        const uint32_t rows = min(max_owner - c0, longctx::round_rows);
+        const uint32_t bytes = rows * vectors * sizeof(uint4);
+        const uint64_t tag = (0xE500ull << 48u) | (17ull << 32u) | bytes;
+        if (!shkv_comm::shkv_begin_slot(mem, slot, tid, idx, seq, ok)) return;
+        uint4* send = reinterpret_cast<uint4*>(decode_send_ptr(mem, slot, seq));
+        const uint32_t mine = min(rows, a.counts[mem.rank] - min(c0, a.counts[mem.rank]));
+        for (uint32_t i = tid; i < mine * vectors; i += blockDim.x) {
+            const uint64_t key = a.keys[a.offs[mem.rank] + c0 + i / vectors];
+            const uint32_t page = sched_page_local_index(uint32_t(key >> 8u), mem.ranks);
+            if (page >= a.pages) {
+                if (i % vectors == 0u) set_gpu_err(mem, COMM_V5_ERR_GPU_OVERFLOW);
+                continue;
+            }
+            const auto* src = a.slab + uint64_t(page) * a.page_stride + (key & 255ull) * 576u;
+            send[i] = reinterpret_cast<const uint4*>(src)[i % vectors];
+        }
+        __syncthreads();
+        if (tid == 0u) publish_kv_tail(mem, idx, seq, bytes, tag);
+        __syncthreads();
+        if (!multi_cta_wait_peers(mem, decode_gslot(slot, seq), seq, tag,
+                                  active_rails_for(mem, bytes), nullptr, 0u)) return;
+        for (uint32_t rk = 0; rk < mem.ranks; ++rk) {
+            const uint32_t take = min(rows, a.counts[rk] - min(c0, a.counts[rk]));
+            const uint4* src = rk == mem.rank ? send : reinterpret_cast<const uint4*>(
+                shkv_comm::shkv_recv_ptr(mem, slot, seq & 1u, rk));
+            for (uint32_t i = tid; i < take * vectors; i += blockDim.x) {
+                const uint32_t u = a.offs[rk] + c0 + i / vectors;
+                const uint32_t dst = a.out_rows ? a.out_rows[u] : u;
+                reinterpret_cast<uint4*>(a.out)[uint64_t(dst) * vectors + i % vectors] = src[i];
+            }
+        }
+        // All readers have finished before the IDLE release. No follower can enter a stale generation.
+        shkv_comm::shkv_end_slot_multi(mem, slot, seq, tid);
+        __syncthreads();
+    }
+}
+#endif
+
 // Compact Owner-Packed KV ALLGATHER_BULK (<= 3,640 keys/rank/chunk, ZERO padding under skew!)
 // Matches comm_proxy_v5.cpp:935, 1060-1091 (`pf_phase = 1`, `gslot = DECODE_GSLOTS + pslot*2 + 1`).
 __global__ __launch_bounds__(256, 2)
@@ -2310,6 +2392,23 @@ bool BatchExecArena::ensure_batch_dspark_taps() {
     return true;
 }
 
+#if KIMI_LONGCTX_CTRL_SLIM_CHECK
+cudaError_t BatchExecArena::reserve_ctrl_check(cudaStream_t stream) {
+    cudaError_t rc = cudaMalloc(&ctrl_ref, ctrl_check_bytes);
+    if (rc != cudaSuccess) return rc;
+    ctrl_counts = reinterpret_cast<longctx::CheckCounts*>(reinterpret_cast<char*>(ctrl_ref) + ctrl_row_bytes);
+    rc = cudaMemsetAsync(ctrl_counts, 0, sizeof(*ctrl_counts), stream);
+    return rc == cudaSuccess ? cudaStreamSynchronize(stream) : rc;
+}
+
+void BatchExecArena::free_ctrl_check() {
+    if (ctrl_ref) cudaFree(ctrl_ref);
+    ctrl_ref = nullptr;
+    ctrl_counts = nullptr;
+    ctrl_passes = 0;
+}
+#endif
+
 void BatchExecArena::free() {
     wait_h2d_dma();
     reset_synced_dsa_scr(this);
@@ -2327,6 +2426,9 @@ void BatchExecArena::free() {
     moe_sc_ready = false;
 #if KIMI_REMOTE_KV_CACHE
     rkv = rkv::ArenaView{};
+#endif
+#if KIMI_LONGCTX_CTRL_SLIM_CHECK
+    free_ctrl_check();
 #endif
     initialized = false;
 }
@@ -2372,20 +2474,23 @@ bool KimiEngine::ensure_batch_arena_ready(bool need_moe_sc) {
 // `offs` / `cnts`, meta[1] = busiest owner's rows; rounds past it exit at once). With `out_rows`, row i of the key list
 // lands at out_kv row out_rows[i], otherwise at row i.
 static void launch_compact_kv_rounds(
-    const KimiEngine& e, const __nv_bfloat16* mla_base, uint64_t page_stride, uint32_t max_local_pages,
+    const CommV5DevMem& mem, const __nv_bfloat16* mla_base, uint64_t page_stride, uint32_t max_local_pages,
     const uint64_t* keys, const uint32_t* offs, const uint32_t* cnts, const uint32_t* meta, const uint32_t* out_rows,
     uint32_t upper_keys_bound, uint32_t kv_world, uint32_t use_credit_fast, __nv_bfloat16* out_kv, cudaStream_t st)
 {
     const uint32_t cap = std::min<uint32_t>(
-        8u, (e.comm_mem.max_wait_ctas > 0u) ? e.comm_mem.max_wait_ctas : 8u);
+        8u, (mem.max_wait_ctas > 0u) ? mem.max_wait_ctas : 8u);
     constexpr uint32_t AUX_CAP = 608u;  // 608 * 1152 = 700,416 B <= 704 KiB!
+#if KIMI_LONGCTX_CTRL_SLIM
+    static_assert(AUX_CAP == longctx::round_rows);
+#endif
     const uint32_t per_rk_est = std::max<uint32_t>(1u, (upper_keys_bound + kv_world - 1u) / kv_world);
     const uint32_t grid = std::min<uint32_t>(cap, per_rk_est);
     for (uint32_t c0 = 0u; c0 < upper_keys_bound; c0 += AUX_CAP) {
 #if KIMI_REMOTE_KV_CACHE
         if (out_rows != nullptr) {
             comm_v5_compact_kv_ag_aux_rows_kernel<<<grid, 256, 0, st>>>(
-                e.comm_mem, mla_base, page_stride, max_local_pages,
+                mem, mla_base, page_stride, max_local_pages,
                 keys, offs, cnts, meta, c0, AUX_CAP, out_kv, out_rows, COMM_V5_SLOT_AUX, use_credit_fast);
             continue;
         }
@@ -2393,10 +2498,19 @@ static void launch_compact_kv_rounds(
         (void)out_rows;
 #endif
         comm_v5_compact_kv_ag_aux_kernel<<<grid, 256, 0, st>>>(
-            e.comm_mem, mla_base, page_stride, max_local_pages,
+            mem, mla_base, page_stride, max_local_pages,
             keys, offs, cnts, meta, c0, AUX_CAP, out_kv, COMM_V5_SLOT_AUX, use_credit_fast);
     }
 }
+
+#if KIMI_LONGCTX_CTRL_SLIM
+void longctx::gather_kv(const CommV5DevMem& mem, KvGather a, uint32_t upper, bool slim, cudaStream_t st) {
+    const uint32_t ordinary = slim ? std::min(upper, tail_start) : upper;
+    launch_compact_kv_rounds(mem, a.slab, a.page_stride, a.pages, a.keys, a.offs, a.counts, a.meta, a.out_rows,
+                             ordinary, mem.ranks, 0u, a.out, st);
+    if (ordinary < upper) compact_kv_tail_kernel<<<1, 256, 0, st>>>(mem, a, upper);
+}
+#endif
 
 // Unique-Union of the rows' selections: sorted unique keys, owner partition, uu_meta and the per-row remap
 // (uu_remap_slots[r0..r0+n_rows-1] index uu_unique_keys; uu_row_out_cnts[r0..r0+n_rows-1]).
@@ -2455,7 +2569,7 @@ void KimiEngine::launch_uu_and_compact_kv(
     auto& ba = batch_arena;
     const uint32_t kv_world = sharded_kv ? cfg.world_size : 1u;
     launch_uu_union(r0, n_rows, row_base, d_in_slots, d_in_counts, d_seq_row_starts, st, d_ancestor_mask);
-    launch_compact_kv_rounds(*this, mla_base, page_stride, max_local_pages,
+    launch_compact_kv_rounds(comm_mem, mla_base, page_stride, max_local_pages,
                              ba.uu_unique_keys, ba.uu_owner_offs, ba.uu_owner_cnts, ba.uu_meta, nullptr,
                              upper_keys_bound, kv_world, d_seq_row_starts != nullptr, out_unique_kv, st);
 }
@@ -2627,9 +2741,15 @@ cudaError_t KimiEngine::launch_uu_delta_kv(
         reinterpret_cast<const uint32_t*>(reinterpret_cast<const char*>(ba.d_step_meta) +
                                           offsetof(BatchStepGpuMeta, c1_kv_epoch)),
         ba.gathered_kv, kv_world));
-    launch_compact_kv_rounds(*this, mla_base, page_stride, max_local_pages,
+#if KIMI_LONGCTX_CTRL_SLIM
+    longctx::KvGather misses{mla_base, page_stride, max_local_pages, c.miss_keys, c.miss_offs,
+                             c.miss_cnts, c.miss_meta, c.miss_rows, ba.gathered_kv};
+    longctx::gather_kv(comm_mem, misses, upper_keys_bound, longctx_mode & longctx::slim_bit, st);
+#else
+    launch_compact_kv_rounds(comm_mem, mla_base, page_stride, max_local_pages,
                              c.miss_keys, c.miss_offs, c.miss_cnts, c.miss_meta, c.miss_rows,
                              upper_keys_bound, kv_world, 0u, ba.gathered_kv, st);
+#endif
 #if KIMI_REMOTE_KV_CACHE_CHECK
     const cudaError_t ref_rc = rkv_check_reference(*this, mla_base, page_stride, max_local_pages, n_rows,
                                                    upper_keys_bound, kv_world, st);
@@ -2649,7 +2769,7 @@ static cudaError_t rkv_check_reference(KimiEngine& e, const __nv_bfloat16* mla_b
                                        uint32_t kv_world, cudaStream_t st) {
     auto& ba = e.batch_arena;
     const rkv::ArenaView& c = ba.rkv;
-    launch_compact_kv_rounds(e, mla_base, page_stride, max_local_pages,
+    launch_compact_kv_rounds(e.comm_mem, mla_base, page_stride, max_local_pages,
                              ba.uu_unique_keys, ba.uu_owner_offs, ba.uu_owner_cnts, ba.uu_meta, nullptr,
                              upper_keys_bound, kv_world, 0u, static_cast<__nv_bfloat16*>(c.check_ref), st);
     const cudaError_t rc = cudaMemcpyAsync(c.check_remap, ba.uu_remap_slots, uint64_t(n_rows) * KIMI_IDX_KEEP * 4ull,
@@ -3073,6 +3193,39 @@ void uu_overlap_probe_shutdown(uint32_t rank) {
 // Includes Fast-30 92-layer MoE/Comm overlap + 4 MiB L2 prefetch, tight DSA/compact-KV bounds,
 // optional skip of redundant ctrl sync when caller pre-validated scratch, and bucketed CUDA Graph!
 namespace {
+#if KIMI_LONGCTX_CTRL_SLIM_CHECK
+__global__ void ctrl_check_keys(longctx::DsaOutput out, longctx::DsaOutput ref, uint32_t send,
+                                longctx::CheckCounts* counters) {
+    const uint32_t row = blockIdx.x;
+    const uint32_t base = row * KIMI_IDX_KEEP;
+    unsigned bad = threadIdx.x == 0 && out.counts[row] != ref.counts[row];
+    for (uint32_t j = threadIdx.x; j < send; j += blockDim.x) {
+        const uint32_t i = base + j;
+        bad += (__float_as_uint(out.scores[i]) != __float_as_uint(ref.scores[i]) ||
+                out.pos[i] != ref.pos[i] || out.slots[i] != ref.slots[i]);
+    }
+    if (bad) atomicAdd(&counters->key_mismatches, (unsigned long long)bad);
+    if (!threadIdx.x) atomicAdd(&counters->keys, (unsigned long long)send);
+}
+
+__global__ void ctrl_check_kv(const uint32_t* meta, const uint32_t* miss_meta, const uint32_t* row_of_u,
+                              const __nv_bfloat16* out, const __nv_bfloat16* ref, uint32_t pool_lo,
+                              longctx::CheckCounts* counters) {
+    const bool pool = miss_meta && !miss_meta[rkv::kMetaIdentity];
+    for (uint32_t u = blockIdx.x; u < meta[0]; u += gridDim.x) {
+        const uint32_t row = pool ? row_of_u[u] : u;
+        bool bad = pool && (row < pool_lo || row - pool_lo >= rkv::kPoolRows);
+        for (uint32_t j = threadIdx.x; !bad && j < rkv::kRowBytes / 4; j += blockDim.x) {
+            bad = reinterpret_cast<const uint32_t*>(out)[uint64_t(row) * (rkv::kRowBytes / 4) + j] !=
+                  reinterpret_cast<const uint32_t*>(ref)[uint64_t(u) * (rkv::kRowBytes / 4) + j];
+        }
+        const int diffs = __syncthreads_count(bad);
+        if (!threadIdx.x && diffs) atomicAdd(&counters->row_mismatches, 1ull);
+    }
+    if (!blockIdx.x && !threadIdx.x) atomicAdd(&counters->rows, (unsigned long long)meta[0]);
+}
+#endif
+
 struct C1ShardedPass {
     KimiEngine& e;
     uint32_t sid;
@@ -3354,11 +3507,15 @@ struct C1ShardedPass {
                 ba.dsa_loc_slots, ba.dsa_loc_pos, ba.dsa_loc_scores, ba.dsa_loc_counts, st);
             if (rc != KIMI_FAST_OK) return rc;
 
+#if KIMI_LONGCTX_CTRL_SLIM
+            gather_dsa_keys(d_dd);
+#else
             launch_comm_v5_dsa_topk_allgather_capped(
                 e.comm_mem, ba.dsa_loc_scores, ba.dsa_loc_pos, ba.dsa_loc_slots, ba.dsa_loc_counts,
                 M, KIMI_IDX_KEEP, dsa_send_k,
                 ba.dsa_rk_scores, ba.dsa_rk_pos, ba.dsa_rk_slots, ba.dsa_rk_counts,
                 COMM_V5_SLOT_AUX, st);
+#endif
             rc = ctx_v6_dsa_merge_ranks_topk(
                 ba.dsa_rk_scores, ba.dsa_rk_pos, ba.dsa_rk_slots, ba.dsa_rk_counts,
                 M, kv_world, KIMI_IDX_KEEP,
@@ -3367,6 +3524,9 @@ struct C1ShardedPass {
 
             rc = launch_union_kv(mla_base, page_stride, mla_idx, own_upper_arg, in_graph);
             if (rc != KIMI_FAST_OK) return rc;
+#if KIMI_LONGCTX_CTRL_SLIM_CHECK
+            if (e.longctx_mode & longctx::check_bit) check_gather(mla_base, page_stride, mla_idx, own_upper_arg);
+#endif
 #if KIMI_UU_OVERLAP_PROBE
             uu_probe_copy(ba, kv_rank, mla_idx, M, st);
 #endif
@@ -3387,6 +3547,39 @@ struct C1ShardedPass {
         return KIMI_FAST_OK;
     }
 
+#if KIMI_LONGCTX_CTRL_SLIM
+    void gather_dsa_keys(const CtxV6BatchDsaSeqDesc* desc) {
+        longctx::DsaOutput out{ba.dsa_rk_scores, ba.dsa_rk_pos, ba.dsa_rk_slots, ba.dsa_rk_counts};
+        longctx::gather_dsa(e.comm_mem, ba.dsa_loc_scores, ba.dsa_loc_pos, ba.dsa_loc_slots, ba.dsa_loc_counts,
+                            M, KIMI_IDX_KEEP, dsa_send_k, out, (e.longctx_mode & longctx::slim_bit) ? desc : nullptr, st);
+#if KIMI_LONGCTX_CTRL_SLIM_CHECK
+        if (!(e.longctx_mode & longctx::check_bit)) return;
+        // C=1 uses at most 16 of the arena's 64 rows. Replay into the next M disjoint rows.
+        static_assert(2u * CTX_V6_MAX_TREE_M <= BatchExecArena::MAX_B);
+        const uint32_t n = M * kv_world;
+        const uint32_t off = n * KIMI_IDX_KEEP;
+        longctx::DsaOutput ref{out.scores + off, out.pos + off, out.slots + off, out.counts + n};
+        longctx::gather_dsa(e.comm_mem, ba.dsa_loc_scores, ba.dsa_loc_pos, ba.dsa_loc_slots, ba.dsa_loc_counts,
+                            M, KIMI_IDX_KEEP, dsa_send_k, ref, nullptr, st);
+        ctrl_check_keys<<<n, 256, 0, st>>>(out, ref, dsa_send_k, ba.ctrl_counts);
+#endif
+    }
+#endif
+#if KIMI_LONGCTX_CTRL_SLIM_CHECK
+    void check_gather(const __nv_bfloat16* slab, uint64_t stride, uint32_t layer, uint32_t upper) {
+        longctx::KvGather ref{slab, stride, max_local_kv_pages, ba.uu_unique_keys, ba.uu_owner_offs,
+                              ba.uu_owner_cnts, ba.uu_meta, nullptr, ba.ctrl_ref};
+        longctx::gather_kv(e.comm_mem, ref, upper, false, st);
+        const uint32_t* miss_meta = nullptr;
+        const uint32_t* row_of_u = nullptr;
+#if KIMI_REMOTE_KV_CACHE
+        if (rkv_on) { miss_meta = ba.rkv.miss_meta; row_of_u = ba.rkv.row_of_u; }
+#endif
+        ctrl_check_kv<<<128, 256, 0, st>>>(ba.uu_meta, miss_meta, row_of_u, ba.gathered_kv, ba.ctrl_ref,
+                                            rkv::kUniqueRows + layer * rkv::kPoolRows, ba.ctrl_counts);
+    }
+#endif
+
     // Union of the rows' selections and the gather of its KV rows; with the KV cache only the misses travel.
     KimiFastStatus launch_union_kv(const __nv_bfloat16* mla_base, uint64_t page_stride, uint32_t mla_idx,
                                    uint32_t own_upper, bool in_graph) {
@@ -3397,10 +3590,17 @@ struct C1ShardedPass {
                 ? KIMI_FAST_OK : KIMI_FAST_ERR_CUDA;
         }
 #endif
+#if KIMI_LONGCTX_CTRL_SLIM
+        e.launch_uu_union(0u, M, 0u, ba.dsa_glb_slots, ba.dsa_glb_counts, nullptr, st, nullptr);
+        longctx::KvGather full{mla_base, page_stride, max_local_kv_pages, ba.uu_unique_keys, ba.uu_owner_offs,
+                               ba.uu_owner_cnts, ba.uu_meta, nullptr, ba.gathered_kv};
+        longctx::gather_kv(e.comm_mem, full, own_upper, e.longctx_mode & longctx::slim_bit, st);
+#else
         e.launch_uu_and_compact_kv(
             mla_base, page_stride, max_local_kv_pages,
             0u, M, 0u, ba.dsa_glb_slots, ba.dsa_glb_counts, nullptr,
             own_upper, in_graph, ba.gathered_kv, st);
+#endif
         return KIMI_FAST_OK;
     }
 
@@ -3767,6 +3967,40 @@ KimiFastStatus KimiEngine::rkv_check_report(const char* why, bool force) {
 }
 #endif
 
+#if KIMI_LONGCTX_CTRL_SLIM_CHECK
+KimiFastStatus KimiEngine::ctrl_check_report(bool release) {
+    auto& ba = batch_arena;
+    if (!(longctx_mode & longctx::check_bit) || !ba.ctrl_counts) return KIMI_FAST_OK;
+    if (!release && ++ba.ctrl_passes != 1 && ba.ctrl_passes % rkv::kCheckReportEvery) return KIMI_FAST_OK;
+    longctx::CheckCounts h{};
+    if (cudaStreamSynchronize(stream_main) != cudaSuccess ||
+        cudaMemcpy(&h, ba.ctrl_counts, sizeof(h), cudaMemcpyDeviceToHost) != cudaSuccess) {
+        if (has_ctrl && comm) kimi_comm_v5_inject_error(comm, COMM_V5_ERR_STOPPED);
+        return KIMI_FAST_ERR_CUDA;
+    }
+    if (has_ctrl) {
+        // Each rank supplies one lane of the AND exchange. Ones leave the other ranks' lanes intact.
+        longctx::CheckCounts local[COMM_V5_MAX_RANKS], all[COMM_V5_MAX_RANKS];
+        std::memset(local, 0xff, sizeof(local));
+        local[cfg.rank] = h;
+        if (!kimi_comm_v5_ctrl_allreduce_and_bytes(comm, reinterpret_cast<uint8_t*>(local),
+                reinterpret_cast<uint8_t*>(all), cfg.world_size * sizeof(h))) return KIMI_FAST_ERR_RDMA;
+        h = {};
+        for (uint32_t r = 0; r < cfg.world_size; ++r) {
+            h.keys += all[r].keys;
+            h.rows += all[r].rows;
+            h.key_mismatches += all[r].key_mismatches;
+            h.row_mismatches += all[r].row_mismatches;
+        }
+    }
+    if (cfg.rank != 0u) return KIMI_FAST_OK;
+    std::fprintf(stderr, "[longctx-check] %s passes=%llu keys=%llu key_mismatches=%llu rows=%llu row_mismatches=%llu\n",
+                 release ? "release" : "pass", (unsigned long long)ba.ctrl_passes, h.keys, h.key_mismatches,
+                 h.rows, h.row_mismatches);
+    return KIMI_FAST_OK;
+}
+#endif
+
 KimiFastStatus run_dynamic_ctx_v6_sharded_pass_ex(
     KimiEngine* eng, uint32_t sid, const KimiStepState& eff_state, bool with_head,
     bool scratch_already_synced)
@@ -3781,6 +4015,9 @@ KimiFastStatus run_dynamic_ctx_v6_sharded_pass_ex(
     auto rc = pass.prepare();
     if (rc != KIMI_FAST_OK) return rc;
     rc = pass.launch();
+#if KIMI_LONGCTX_CTRL_SLIM_CHECK
+    if (rc == KIMI_FAST_OK) rc = eng->ctrl_check_report(false);
+#endif
 #if KIMI_UU_OVERLAP_PROBE
     if (rc == KIMI_FAST_OK) uu_probe_observe(*eng, sid, eff_state, eng->stream_main);
 #endif
