@@ -9,6 +9,8 @@
 //   6. 64-bit KV tail pages: last rank-local MLA + DSA page of the 2M / 2.5M six-rank pools,
 //      written by the real sched_v7 writers and read back through the ctx_v6 strided readers.
 #include "sched_v7.h"
+#include "prefill_plan.h"
+#include "../prefill_v7/kda_wy_v7.cuh"
 #include "kimi_kernels.cuh"
 #include "sched_internal.h"
 
@@ -2782,6 +2784,174 @@ static bool test_head_demotion() {
     return true;
 }
 #endif
+
+// Run one full-width KDA layer into the slots reserved by the scheduler.
+namespace near_tail {
+constexpr uint32_t max_length = 32768u;
+constexpr uint32_t width = KIMI_KDA_OUT_TP6;
+constexpr size_t state_bytes = SCHED_KDA_STATE_FLOATS * sizeof(float);
+constexpr size_t conv_bytes = SCHED_KDA_CONV_ELEMS * sizeof(__nv_bfloat16);
+
+struct KdaReplay {
+    SyntheticKdaLayerWeights weights;
+    kimi_v7::KdaWyScratch scratch;
+    TestDeviceBuffer<__nv_bfloat16> raw{size_t(max_length + 2u) * width};
+    TestDeviceBuffer<__nv_bfloat16> out{4096u * width};
+    TestDeviceBuffer<float> state{SCHED_KDA_STATE_FLOATS};
+    TestDeviceBuffer<__nv_bfloat16> hist{SCHED_KDA_CONV_ELEMS};
+
+    bool init() {
+        weights.init(1907u);
+        std::vector<uint16_t> inputs(size_t(max_length + 2u) * width);
+        for (size_t i = 0; i < inputs.size(); ++i) inputs[i] = f32_to_bf16(det_val(47u, i));
+        return cudaMemcpy(raw.data, inputs.data(), inputs.size() * sizeof(uint16_t), cudaMemcpyHostToDevice)
+                   == cudaSuccess && scratch.alloc();
+    }
+    ~KdaReplay() { scratch.free(); weights.free(); }
+
+    bool reset() {
+        return cudaMemsetAsync(state.data, 0, state_bytes, 0) == cudaSuccess &&
+               cudaMemsetAsync(hist.data, 0, conv_bytes, 0) == cudaSuccess;
+    }
+    bool forward(uint32_t pos, uint32_t rows, const kimi_v7::KdaWyCheckpoints* ck) {
+        const auto* q = raw.data + size_t(pos) * width;
+        return kimi_v7::launch_kda_wy_prefill_v7(q, q + width, q + 2u * width, q, q + width,
+            raw.data + size_t(pos) * KIMI_HEADS_TP6, weights.d_conv_q, weights.d_conv_k, weights.d_conv_v,
+            weights.d_dt_bias, weights.d_a_log, weights.d_o_norm, hist.data, hist.data + 3u * width,
+            hist.data + 6u * width, state.data, out.data, nullptr, nullptr, rows, scratch, 0, -1, ck);
+    }
+    bool save_root(SchedEngine* e, uint32_t slot) {
+        return cudaMemcpyAsync(sched_v7_get_kda_state_slab(e) + size_t(slot) * SCHED_KDA_STATE_FLOATS,
+                               state.data, state_bytes, cudaMemcpyDeviceToDevice, 0) == cudaSuccess &&
+               cudaMemcpyAsync(sched_v7_get_kda_conv_slab(e) + size_t(slot) * SCHED_KDA_CONV_ELEMS,
+                               hist.data, conv_bytes, cudaMemcpyDeviceToDevice, 0) == cudaSuccess;
+    }
+};
+
+template<bool extended>
+bool check_root(SchedEngine* e, uint32_t sid, KdaReplay& kda, uint32_t n, uint32_t max_chunk, uint32_t hit) {
+    SchedSeqInfo info{};
+    if (sched_v7_seq_info(e, sid, &info) != SCHED_OK || info.committed_pos != hit || !kda.reset()) return false;
+    // Independent split forwards stop at every unmerged chunk boundary and carry state and history.
+    for (uint32_t pos = 0; pos < hit;) {
+        const bool replicated = pos < 4096u;
+        const auto len = sched_v7_c1_prefill_chunk<extended>(pos, n, replicated ? std::min(n, 4096u) : n,
+                                                            max_chunk, replicated);
+        if (!len || len > hit - pos || !kda.forward(pos, len, nullptr)) return false;
+        pos += len;
+    }
+    const size_t slot = info.kda_root_slot;
+    const auto state = read_device_bytes(sched_v7_get_kda_state_slab(e) + slot * SCHED_KDA_STATE_FLOATS, state_bytes);
+    const auto hist = read_device_bytes(sched_v7_get_kda_conv_slab(e) + slot * SCHED_KDA_CONV_ELEMS, conv_bytes);
+    return state == read_device_bytes(kda.state.data, state_bytes) && hist == read_device_bytes(kda.hist.data, conv_bytes);
+}
+
+bool publish(SchedEngine* e, uint32_t sid, uint32_t pos, const SchedV7C1PrefillPass& pass, KdaReplay& kda,
+             bool poison_slots) {
+    uint32_t root = 0, need = 0;
+    uint32_t slots[SCHED_V7_C1_MAX_KDA_CKPTS]{};
+    const uint32_t end = pos + pass.len;
+    if (pass.n_ckpt) {
+        uint32_t merged = 0, before = 0;
+        if (sched_v7_c1_prepare_prefill_pass(e, sid, pos + pass.chunk, end, pass.n_ckpt, &root, &need,
+                                            slots, &merged, &before, 0) != SCHED_OK || !merged) return false;
+    } else if (sched_v7_c1_prepare_step(e, sid, end, 1u, 1u, &root, &need, 0) != SCHED_OK) {
+        return false;
+    }
+    kimi_v7::KdaWyCheckpoints ck{};
+    ck.n = pass.n_ckpt;
+    for (uint32_t i = 0; i < ck.n; ++i) {
+        ck.rows[i] = pass.ckpt[i] - pos;
+        ck.state[i] = sched_v7_get_kda_state_slab(e) + size_t(slots[i]) * SCHED_KDA_STATE_FLOATS;
+        ck.conv[i] = sched_v7_get_kda_conv_slab(e) + size_t(slots[i]) * SCHED_KDA_CONV_ELEMS;
+        if (poison_slots && (cudaMemsetAsync(ck.state[i], 0xff, state_bytes, 0) != cudaSuccess ||
+                             cudaMemsetAsync(ck.conv[i], 0xff, conv_bytes, 0) != cudaSuccess)) return false;
+    }
+    if (ck.n && !kda.save_root(e, root)) return false;  // redo snapshot before merged forward
+    if (!kda.forward(pos, pass.len, ck.n ? &ck : nullptr) ||
+        (end % SCHED_PAGE_TOKENS == 0 && !kda.save_root(e, root)) || cudaStreamSynchronize(0) != cudaSuccess) return false;
+    for (uint32_t i = 0; i < pass.n_ckpt; ++i) {
+        if (sched_v7_c1_finalize_prefill_ckpt(e, sid, pass.ckpt[i] - pos, slots[i]) != SCHED_OK) return false;
+        sched_v7_c1_release_kda_ckpts(e, &slots[i], 1u);
+        pos = pass.ckpt[i];
+    }
+    return sched_v7_c1_finalize_step(e, sid, nullptr, end - pos, 1u, end % SCHED_PAGE_TOKENS == 0, root, 0) == SCHED_OK;
+}
+
+struct Result { uint32_t passes = 0, hit = 0; double median_us = 0; };
+
+template<bool extended>
+bool replay(SchedEngine* e, KdaReplay& kda, uint32_t n,
+            uint32_t max_chunk, uint32_t expected_hit, uint32_t expected_passes, Result& r) {
+    constexpr SchedV7C1MergeLimits limits{2048u, 16384u, 262144u};
+    std::vector<uint32_t> cold(n);
+    for (uint32_t i = 0; i < n; ++i) cold[i] = i;
+    auto follow_up = cold;
+    for (uint32_t i = n - 40u; i < n; ++i) follow_up[i] += n;
+    std::array<double, 15> samples{};
+    for (int run = -3; run < int(samples.size()); ++run) {
+        uint32_t sid = 0;
+        SchedPrefixMatch pm{};
+        if (sched_v7_seq_create(e, cold.data(), n, 1u, 0, 1u, &sid, &pm) != SCHED_OK || pm.matched_tokens ||
+            !kda.reset() || cudaStreamSynchronize(0) != cudaSuccess) return false;
+        const auto start = std::chrono::steady_clock::now();
+        r.passes = 0;
+        for (uint32_t pos = 0; pos < n;) {
+            const bool replicated = pos < 4096u;
+            const auto pass = sched_v7_c1_prefill_pass<extended>(pos, n, replicated ? std::min(n, 4096u) : n,
+                                                                 max_chunk, replicated, &limits);
+            if (!pass.len || !publish(e, sid, pos, pass, kda, run == -3)) return false;
+            pos += pass.len;
+            ++r.passes;
+        }
+        const auto elapsed = std::chrono::steady_clock::now() - start;
+        if (run >= 0) samples[run] = std::chrono::duration<double, std::micro>(elapsed).count();
+        if (sched_v7_seq_release(e, sid, 0) != SCHED_OK ||
+            sched_v7_seq_create(e, follow_up.data(), n, 1u, 0, 1u, &sid, &pm) != SCHED_OK) return false;
+        r.hit = pm.matched_tokens;
+        if (r.passes != expected_passes || r.hit != expected_hit ||
+            (run == -3 && !check_root<extended>(e, sid, kda, n, max_chunk, r.hit))) {
+            std::fprintf(stderr, "near-tail n=%u extended=%d passes=%u expected=%u hit=%u expected=%u\n",
+                         n, int(extended), r.passes, expected_passes, r.hit, expected_hit);
+            return false;
+        }
+        if (sched_v7_seq_release(e, sid, 0) != SCHED_OK || cudaStreamSynchronize(0) != cudaSuccess) return false;
+        sched_v7_reclaim_retired_slots(e, sched_v7_current_epoch(e));
+        sched_v7_prefix_cache_evict_lru(e, UINT64_MAX);
+    }
+    std::sort(samples.begin(), samples.end());
+    r.median_us = samples[samples.size() / 2];
+    return true;
+}
+
+bool test() {
+    SchedConfig cfg = sched_v7_default_config(SCHED_KV_BF16_EXACT);
+    cfg.world_size = 1u;
+    cfg.max_seqs = 2u;
+    cfg.num_kda_layers = 1u;
+    cfg.num_mla_layers = 1u;
+    cfg.max_seq_pages = cfg.kv_phys_pages = max_length / SCHED_PAGE_TOKENS + 1u;
+    cfg.kda_slab_slots = 22u;
+    SchedEngine* raw = nullptr;
+    if (sched_v7_init(&cfg, &raw) != SCHED_OK) return false;
+    std::unique_ptr<SchedEngine, decltype(&sched_v7_free)> engine(raw, sched_v7_free);
+    KdaReplay kda;
+    if (!kda.init()) return false;
+    struct Shape { uint32_t n, max_chunk, off_hit, on_hit, off_passes, on_passes; };
+    const Shape shapes[] = {
+        {2048, 4096, 0, 1792, 1, 2}, {3872, 4096, 0, 3584, 2, 3}, {3872, 1536, 3072, 3584, 4, 5},
+        {7968, 4096, 4096, 7680, 2, 2}, {16416, 4096, 12288, 16128, 5, 5}, {32768, 4096, 32512, 32512, 8, 8}
+    };
+    for (const auto& s : shapes) {
+        Result off{}, on{};
+        if (!replay<false>(raw, kda, s.n, s.max_chunk, s.off_hit, s.off_passes, off) ||
+            !replay<true>(raw, kda, s.n, s.max_chunk, s.on_hit, s.on_passes, on)) return false;
+        std::printf("[near-tail] n=%u max_chunk=%u hits(off/on)=%u/%u passes=%u/%u cold_sched_one_kda_layer_us=%.1f/%.1f\n",
+                    s.n, s.max_chunk, off.hit, on.hit, off.passes, on.passes, off.median_us, on.median_us);
+    }
+    return true;
+}
+}  // namespace near_tail
 
 template<uint32_t rows, bool last_shard = false>
 static bool test_logged_branching_commit() {
@@ -5834,13 +6004,14 @@ int main(int argc, char** argv) {
 #if KIMI_PARTIAL_TIP_CACHE
     if (!test_partial_tip_gpu()) return 1;
 #endif
+    if (argc == 2 && std::strcmp(argv[1], "--near-tail-ckpt") == 0) return near_tail::test() ? 0 : 1;
     // --require-tail-pages: Test 6 must execute both pool sizes; a skip for lack of GPU memory fails.
     bool require_tail_pages = false;
     for (int i = 1; i < argc; i++) {
         if (std::strcmp(argv[i], "--require-tail-pages") == 0) {
             require_tail_pages = true;
         } else {
-            std::fprintf(stderr, "usage: %s [--require-tail-pages]\n", argv[0]);
+            std::fprintf(stderr, "usage: %s [--require-tail-pages | --near-tail-ckpt]\n", argv[0]);
             return 2;
         }
     }
@@ -5865,6 +6036,7 @@ int main(int argc, char** argv) {
 #if KIMI_COALESCE_COLD_PREFIX
     if (!test_cold_prefix_pairs(false)) return 1;
 #endif
+    if (!near_tail::test()) return 1;
     if (!test_physical_slabs_and_retirement()) return 1;
     if (!test_admission_and_stress_soak()) return 1;
     if (!test_inplace_kda_splitv_and_fast_c1_commit()) return 1;

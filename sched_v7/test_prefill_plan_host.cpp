@@ -59,7 +59,8 @@ static uint32_t original_chunk(uint32_t pos, uint32_t n_prompt, uint32_t limit, 
         }
     }
     const uint32_t end_aligned = n_prompt & ~(kPage - 1u);
-    if (n_prompt >= 32768u && end_aligned >= 32768u && pos < end_aligned - kPage && pos + chunk >= end_aligned) {
+    const uint32_t min_pages = KIMI_PREFILL_NEAR_TAIL_CKPT ? 2u : 128u;
+    if (n_prompt / kPage >= min_pages && pos < end_aligned - kPage && pos + chunk >= end_aligned) {
         chunk = (end_aligned - kPage) - pos;
     }
     return chunk;
@@ -111,10 +112,12 @@ static bool registers_every_block(const std::vector<uint32_t>& ends, uint32_t st
 }
 
 static const Config kConfigs[] = {
-    {true, 2048u, 4096u, 4096u},   // default sharded KV
+    {true, 2048u, 4096u, 4096u},   // smaller replicated head
     {true, 4096u, 4096u, 256u},    // sharded without prefill_v7
     {false, 0u, 4096u, 4096u},     // replicated KV
     {true, 2048u, 2048u, 4096u},
+    {true, 4096u, 4096u, 4096u},
+    {true, 4096u, 1536u, 1536u},
 };
 
 static void test_aligned_starts_unchanged() {
@@ -238,14 +241,20 @@ static void test_one_pass_follow_ups() {
     CHECK(p.len == 1500u && p.n_ckpt == 2u && p.ckpt[0] == hit + 1024u && p.ckpt[1] == hit + 1280u);
 }
 
-// A cold prompt keeps its 4,096-token chunks; only the chunks after the rest of the prompt fits in one chunk merge.
+// A cold prompt keeps its early chunks. A bounded merge can end on the final full page.
 static void test_one_pass_cold_prompts() {
     for (const Config& cfg : kConfigs) {
         for (uint32_t n = 1u; n <= 160000u; n += (n < 9000u ? 3u : 1009u)) {
             const std::vector<uint32_t> chunks = run_ends(cfg, 0u, 0u, n, new_plan);
             const PassRun on = run_passes(cfg, 0u, 0u, n, true);
             CHECK(on.ends.size() >= 1u && on.ends.size() <= chunks.size());
-            for (size_t i = 0; i + 1u < on.ends.size(); i++) CHECK(on.ends[i] == chunks[i]);
+            size_t unchanged = on.ends.size() - 1u;
+            // A bounded merge can also consume the two chunks immediately before an unaligned tail.
+            if (KIMI_PREFILL_NEAR_TAIL_CKPT && unchanged && on.ends[unchanged - 1u] != chunks[unchanged - 1u]) {
+                CHECK(on.ends[unchanged - 1u] == (n / kPage) * kPage && n % kPage != 0u);
+                --unchanged;
+            }
+            for (size_t i = 0; i < unchanged; i++) CHECK(on.ends[i] == chunks[i]);
         }
     }
     // 33,000 tokens: [2048, 4096 x 7, 1792, 256 (near-tail), 232]. From 30,720 the rest (2,280) fits in one chunk,
@@ -269,7 +278,7 @@ static void test_one_pass_limits() {
             const uint32_t first_end = hit + p.chunk;
             const bool crosses = first_end <= 16384u && n > 16384u;
             if (p.n_ckpt > 0u) {
-                CHECK(hit >= 2048u && n <= 262144u && !crosses);
+                CHECK(hit >= 2048u && hit + p.len <= 262144u && (first_end > 16384u || hit + p.len <= 16384u));
             } else if (hit >= 2048u && n <= 262144u && !crosses && fresh <= cfg.sh_max) {
                 CHECK(p.len == p.chunk && hit + p.len == n);  // nothing to merge: one chunk already
             }
@@ -463,6 +472,33 @@ static void test_short_suffix() {
     }
 }
 
+// Exact prefix reuse requires every token through a checkpoint to match.
+static void test_near_tail_replay() {
+    const Config cfg = {true, 4096u, 4096u, 4096u};
+    const uint32_t n = 3872u;
+    std::vector<uint32_t> cold(n);
+    for (uint32_t i = 0; i < n; ++i) cold[i] = i;
+    auto follow_up = cold;
+    for (uint32_t i = n - 40u; i < n; ++i) follow_up[i] += n;
+    const PassRun run = run_passes(cfg, 0u, 0u, n, true, &kEngineLimits);
+    uint32_t hit = 0;
+    for (uint32_t end : run.ckpts) {
+        if (std::equal(cold.begin(), cold.begin() + end, follow_up.begin())) hit = end;
+    }
+    CHECK(hit == (KIMI_PREFILL_NEAR_TAIL_CKPT ? 3584u : 0u));
+    CHECK(run.ends.size() == (KIMI_PREFILL_NEAR_TAIL_CKPT ? 3u : 2u));
+    const auto bounded = sched_v7_c1_prefill_pass(12288u, 16416u, 16416u, 4096u, false, &kEngineLimits);
+    CHECK(bounded.len == 4096u && bounded.n_ckpt == (KIMI_PREFILL_NEAR_TAIL_CKPT ? 1u : 0u));
+    if (bounded.n_ckpt) CHECK(bounded.chunk == 3840u && bounded.ckpt[0] == 16128u);
+    CHECK((run_passes(cfg, 0u, 0u, 16416u, true, &kEngineLimits).ends ==
+           std::vector<uint32_t>{4096u, 8192u, 12288u, 16384u, 16416u}));
+    // The same tail one 4K chunk later is sharded and fits in a single final pass.
+    const PassRun sh = run_passes(cfg, 0u, 0u, n + 4096u, true, &kEngineLimits);
+    CHECK((sh.ends == std::vector<uint32_t>{4096u, 7968u}));
+    CHECK(sh.ckpts == (KIMI_PREFILL_NEAR_TAIL_CKPT ? std::vector<uint32_t>{4096u, 7680u, 7936u}
+                                                  : std::vector<uint32_t>{4096u, 7936u}));
+}
+
 int main() {
 #if KIMI_DSA_PERSIST_BOUNDS
     test_selected_waves();
@@ -473,6 +509,7 @@ int main() {
     test_packed_page_map();
 #endif
     test_short_suffix();
+    test_near_tail_replay();
     test_aligned_starts_unchanged();
     test_unaligned_restarts_register_every_block();
     test_review_example();

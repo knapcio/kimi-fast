@@ -996,6 +996,9 @@ struct KimiEngine {
     NvmeCacheHandle*     nvme_cache           = nullptr;
     uint64_t             nvme_env_fingerprint = 0ull;
     uint32_t             nvme_min_prompt_toks = 2048u;
+#if defined(KIMI_PREFILL_NEAR_TAIL_CKPT) && KIMI_PREFILL_NEAR_TAIL_CKPT
+    std::vector<uint32_t> nvme_spill_pages;
+#endif
     std::vector<uint8_t> nvme_stage_kv;
     std::vector<uint8_t> nvme_stage_kda;
 

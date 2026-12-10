@@ -39,7 +39,7 @@ $(OBJS): $(FLAGS_STAMP)
 all: lib test
 
 # sched_v7.h includes cold_prefix.h and sched_policy_version.h.
-$(OBJS) test_sched_v7 test_onepass_sched_host test_repl_head_sched_host: cold_prefix.h sched_policy_version.h
+$(OBJS) test_sched_v7 test_onepass_sched_host test_onepass_sched_near_tail_host test_repl_head_sched_host: cold_prefix.h sched_policy_version.h
 
 lib: libkimi_sched_v7.a
 
@@ -68,8 +68,13 @@ CTX_LIB   := ../ctx_v6/libkimi_ctx_v6.a
 $(CTX_LIB): FORCE ../ctx_v6/kimi_ctx_v6.h ../ctx_v6/dsa_indexer.cu ../ctx_v6/tree_mla_paged.cu
 	$(MAKE) -C ../ctx_v6 CUDA_HOME="$(CUDA_HOME)" NVCC="$(NVCC)" CUDA_LIB="$(CUDA_LIB)" EXTRA_CXXFLAGS="$(EXTRA_CXXFLAGS)" libkimi_ctx_v6.a
 
-test_sched_v7: test_sched_v7.cu libkimi_sched_v7.a $(CTX_LIB) $(FLAGS_STAMP)
-	$(NVCC) $(NVCCFLAGS) test_sched_v7.cu libkimi_sched_v7.a $(CTX_LIB) $(LDFLAGS) -o $@
+# test_sched_v7 runs the WY KDA prefill kernel for the near-tail checkpoint check (same EXTRA_CXXFLAGS).
+KDA_WY_OBJ := ../prefill_v7/build/kda_wy_v7.o
+$(KDA_WY_OBJ): ../prefill_v7/kda_wy_v7.cu ../prefill_v7/kda_wy_v7.cuh ../include/kimi_fast.h ../include/kimi_ptx.cuh FORCE
+	$(MAKE) -C ../prefill_v7 CUDA_HOME="$(CUDA_HOME)" NVCC="$(NVCC)" EXTRA_CXXFLAGS="$(EXTRA_CXXFLAGS)" build/kda_wy_v7.o
+
+test_sched_v7: test_sched_v7.cu prefill_plan.h libkimi_sched_v7.a $(CTX_LIB) $(KDA_WY_OBJ) $(FLAGS_STAMP)
+	$(NVCC) $(NVCCFLAGS) test_sched_v7.cu libkimi_sched_v7.a $(CTX_LIB) $(KDA_WY_OBJ) $(LDFLAGS) -o $@
 
 # Host-only unit tests of the concurrent prefill slice choice (prefill_pick.h) and the C=1 prefill chunk plan
 # (prefill_plan.h); they need no CUDA toolkit.
@@ -85,10 +90,16 @@ PACKED_HOST_FLAGS := $(if $(filter -DKIMI_PACKED_PREFILL=1,$(EXTRA_CXXFLAGS)),-I
 test_prefill_plan_host: test_prefill_plan_host.cpp prefill_plan.h ../comm_v5/prefill_reservation.h ../src/packed_prefill.h ../src/short_suffix.h ../include/kimi_fast.h packed_roots.h $(FLAGS_STAMP)
 	$(HOST_CXX) $(HOST_CXXFLAGS) $(PACKED_HOST_FLAGS) $< -o $@
 
+test_prefill_plan_near_tail_host: test_prefill_plan_host.cpp prefill_plan.h
+	$(HOST_CXX) $(HOST_CXXFLAGS) -DKIMI_PREFILL_NEAR_TAIL_CKPT=1 $< -o $@
+
 # Scheduler test of the one-pass prefill plan on the metadata-only scheduler: needs the CUDA toolkit (headers,
 # cudart) but no GPU.
 test_onepass_sched_host: test_onepass_sched_host.cpp prefill_plan.h libkimi_sched_v7.a $(FLAGS_STAMP)
 	$(CXX) $(CXXFLAGS) $< libkimi_sched_v7.a $(LDFLAGS) -o $@
+
+test_onepass_sched_near_tail_host: test_onepass_sched_host.cpp prefill_plan.h libkimi_sched_v7.a $(FLAGS_STAMP)
+	$(CXX) $(CXXFLAGS) -DKIMI_PREFILL_NEAR_TAIL_CKPT=1 $< libkimi_sched_v7.a $(LDFLAGS) -o $@
 
 # Scheduler test of replicated head pages (eviction of cached replicated leaves at admission) on the metadata-only
 # scheduler: needs the CUDA toolkit (headers, cudart) but no GPU.
@@ -105,14 +116,16 @@ test_kv_admission_cpu: test_repl_head_sched_host.cpp seq_pool.cpp prefix_cache.c
 test_host: test_kv_admission_cpu
 endif
 
-test_host: test_prefill_pick_host test_prefill_plan_host
+test_host: test_prefill_pick_host test_prefill_plan_host test_prefill_plan_near_tail_host
 	./test_prefill_pick_host
 	./test_prefill_plan_host
+	./test_prefill_plan_near_tail_host
 ifeq ($(HOST_STUBS),1)
 	./test_kv_admission_cpu --kv-admission
 endif
 
 
 clean:
-	rm -f $(OBJS) libkimi_sched_v7.a test_sched_v7 test_prefill_pick_host test_prefill_plan_host test_onepass_sched_host \
+	rm -f $(OBJS) libkimi_sched_v7.a test_sched_v7 test_prefill_pick_host test_prefill_plan_host \
+	      test_prefill_plan_near_tail_host test_onepass_sched_host test_onepass_sched_near_tail_host \
 	      test_repl_head_sched_host test_kv_admission_cpu $(FLAGS_STAMP)

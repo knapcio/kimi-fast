@@ -71,7 +71,10 @@ LDFLAGS   := -L$(CUDA_LIB) -lcuda -libverbs -lpthread -lgomp
 #        decision-policy bit 9; default 0; build/test_kda_ares_parity --short-suffix, build/test_v8_batch --short-suffix-mesh)
 #   make EXTRA_CXXFLAGS=-DKIMI_PREFILL_ALPHA_ON_WEIGHTS=1 (--turbo only, other arithmetic: the pre-WHT MoE FC1 scales
 #        each FP32 K-block partial by alpha instead of the FP16 token fragments; StartupDigest use_prefill_v7 bit 2,
-#        inside the NVMe fingerprint; default 0; not with KIMI_PREFILL_TILE_REUSE (#error); test_prefill_v7 test 23)#   make EXTRA_CXXFLAGS=-DKIMI_PREFILL_ONE_PASS=0   (one C=1 prefill pass per follow-up turn, KDA checkpoints taken
+#        inside the NVMe fingerprint; default 0; not with KIMI_PREFILL_TILE_REUSE (#error); test_prefill_v7 test 23)#   make EXTRA_CXXFLAGS=-DKIMI_PREFILL_NEAR_TAIL_CKPT=1 (checkpoint the penultimate full 256-token page from two
+#        full pages onward; default 0 starts at 32K. Eligible sharded C=1 passes take the checkpoint inside the pass;
+#        StartupDigest switch_flags bit 14, in the NVMe fingerprint; decision-policy bit 30)
+#   make EXTRA_CXXFLAGS=-DKIMI_PREFILL_ONE_PASS=0   (one C=1 prefill pass per follow-up turn, KDA checkpoints taken
 #        inside the pass: 0 = the chunk plan for every pass; default 1; sched_v7/prefill_plan.h)
 #   make EXTRA_CXXFLAGS=-DKIMI_PREFILL_ONE_PASS_FORCE_REDO=1 (test only: every N-th merged
 #        pass is redone with the chunk plan; outputs must equal the chunk-plan build; default 0 = compiled out)
@@ -685,7 +688,7 @@ endif
 		test_irls_host_variant test_batch_trim_host test_tip_window_host
 	$(MAKE) -C dspark_tree CUDA_HOME="$(CUDA_HOME)" NVCC="$(NVCC)" $(SUB_EXTRA) test_build_config
 	$(MAKE) -C sched_v7 CUDA_HOME="$(CUDA_HOME)" NVCC="$(NVCC)" CUDA_INC="$(CUDA_INC)" CUDA_LIB="$(CUDA_LIB)" $(SUB_EXTRA) test_sched_v7 \
-		test_repl_head_sched_host test_onepass_sched_host
+		test_repl_head_sched_host test_onepass_sched_host test_onepass_sched_near_tail_host
 	$(MAKE) -C nvme_cache_v8 test_nvme_cache
 	$(MAKE) -C ctx_v6 CUDA_HOME="$(CUDA_HOME)" NVCC="$(NVCC)" CUDA_LIB="$(CUDA_LIB)" $(SUB_EXTRA) test_ctx_v6
 	$(MAKE) -C dspark_tree CUDA_HOME="$(CUDA_HOME)" NVCC="$(NVCC)" $(SUB_EXTRA) test_dspark_tree
@@ -750,6 +753,7 @@ test-unit: test-unit-build
 	run_step "dspark_tree/test_build_config" ./dspark_tree/test_build_config; \
 	run_step "sched_v7/test_repl_head_sched_host" ./sched_v7/test_repl_head_sched_host; \
 	run_step "sched_v7/test_onepass_sched_host" ./sched_v7/test_onepass_sched_host; \
+	run_step "sched_v7/test_onepass_sched_near_tail_host" ./sched_v7/test_onepass_sched_near_tail_host; \
 	run_step "sched_v7/test_sched_v7" ./sched_v7/test_sched_v7 $(if $(filter 1,$(REQUIRE_TAIL_PAGES)),--require-tail-pages,); \
 	$(if $(filter -DKIMI_COALESCE_COLD_PREFIX=1,$(EXTRA_CXXFLAGS)),run_step "engine cold prefix" env KIMI_FAST_MODEL="$(MODEL_DIR)" ./build/test_v8_batch --cold-prefix;) \
 	run_step "nvme_cache_v8/test_nvme_cache" ./nvme_cache_v8/test_nvme_cache; \

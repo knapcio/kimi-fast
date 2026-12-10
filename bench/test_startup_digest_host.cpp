@@ -483,6 +483,9 @@ void test_fingerprint_invariance() {
     StartupDigest tips = base;
     tips.switch_flags |= kimi::kStartupSwitchPartialTip;
     CHECK(!same_fingerprint_input(tips, base), "partial-tip builds must use a separate NVMe cache key");
+    StartupDigest short_tail = base;
+    short_tail.switch_flags |= kimi::kStartupSwitchNearTailCkpt;
+    CHECK(fingerprint_crc(short_tail) != kDefaultFingerprintCrc, "near-tail policy reused the default NVMe key");
     StartupDigest no_prewht = base;
     no_prewht.sched_ready &= ~(1u << 13u);
     CHECK(!same_fingerprint_input(no_prewht, base), "MoE pre-WHT FC1 (sched_ready bit 13) left the fingerprint");
@@ -1140,7 +1143,7 @@ static void test_switch_bits() {
         ((KIMI_WIDE_COPY_MIN_MATCH) == 16 ? 0u : (uint32_t(KIMI_WIDE_COPY_MIN_MATCH) << 16)) |
         ((KIMI_PREFILL_SUPERCHUNK) ? (1u << 24) : 0u) | ((KIMI_PACKED_PREFILL) ? (1u << 25) : 0u) |
         ((KIMI_REPL_HEAD_DEMOTE) ? (1u << 26) : 0u) | ((KIMI_PARTIAL_TIP_CACHE) ? (1u << 27) : 0u) |
-        ((KIMI_COALESCE_COLD_PREFIX) ? (1u << 28) : 0u);
+        ((KIMI_COALESCE_COLD_PREFIX) ? (1u << 28) : 0u) | ((KIMI_PREFILL_NEAR_TAIL_CKPT) ? (1u << 30) : 0u);
     const uint32_t expect = ((KIMI_WIDE_COPY_GATE) ? 8u : 9u) + expect_bits;
     CHECK(v == expect, "this build's decision-policy version %u, expected %u", v, expect);
     std::printf("  decision-policy version of this build: %u (0x%x)\n", v, v);

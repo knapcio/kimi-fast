@@ -168,7 +168,8 @@ void read_chain(SchedEngine* e, uint32_t sid, RunResult& r) {
 }
 
 // Prefills `prompt` (hit from the prefix cache when one exists) with the chunk plan or the one-pass plan.
-RunResult prefill(SchedEngine* e, const std::vector<uint32_t>& prompt, bool one_pass, uint32_t* out_sid = nullptr, [[maybe_unused]] bool super = false) {
+RunResult prefill(SchedEngine* e, const std::vector<uint32_t>& prompt, bool one_pass, uint32_t* out_sid = nullptr,
+                  [[maybe_unused]] bool super = false, uint32_t kv_cap = kKvCap) {
     RunResult r;
     const uint32_t n = uint32_t(prompt.size());
     uint32_t sid = 0;
@@ -177,8 +178,8 @@ RunResult prefill(SchedEngine* e, const std::vector<uint32_t>& prompt, bool one_
     const uint32_t origin = e->seqs[sid].prefill_done;
     uint32_t pos = origin;
     while (pos < n && r.passes < 1000u) {
-        const bool replicated = (origin == 0u && pos < kKvCap) || n <= 2048u;
-        const uint32_t limit = replicated ? (n < kKvCap ? n : kKvCap) : n;
+        const bool replicated = (origin == 0u && pos < kv_cap) || n <= 2048u;
+        const uint32_t limit = replicated ? std::min(n, kv_cap) : n;
         uint32_t len = 0;
         if (replicated || !one_pass) {
             len = sched_v7_c1_prefill_chunk(pos, n, limit, kMaxChunk, replicated);
@@ -213,7 +214,7 @@ bool same_outcome(const RunResult& a, const RunResult& b) {
 void test_tight_pools() {
     struct Pool { uint32_t total, hogs; };
     const Pool pools[] = {{2u, 1u}, {2u, 0u}, {3u, 0u}};
-    const uint32_t lengths[] = {33000u, 32868u, 40000u, 24700u};
+    const uint32_t lengths[] = {33000u, 32868u, 40000u, 24700u, 3872u};
     for (const Pool& pool : pools) {
         for (uint32_t n : lengths) {
             auto a = make_engine(pool.total), b = make_engine(pool.total);
@@ -269,6 +270,58 @@ void test_follow_ups() {
                     size_t(std::count_if(new_r.chain.begin(), new_r.chain.end(),
                                          [](const std::pair<uint32_t, bool>& c) { return c.second; })),
                     same_outcome(old_r, new_r) ? 1 : 0);
+    }
+}
+
+void test_concurrent_near_tail() {
+    auto e = make_engine(22u);
+    CHECK(e != nullptr);
+    if (!e) return;
+    auto prompt = make_prompt(3872u, 13u);
+    const uint32_t n = uint32_t(prompt.size());
+    uint32_t sid = 0u;
+    SchedPrefixMatch pm{};
+    CHECK(sched_v7_seq_create(e.get(), prompt.data(), n, 64u, 0, 1u, &sid, &pm) == SCHED_OK);
+    std::vector<uint32_t> ends;
+    for (uint32_t pos = 0u; pos < n;) {
+        const uint32_t len = sched_v7_concurrent_prefill_chunk(pos, n, 2048u);
+        if (!len || !chunk_step(e.get(), sid, pos, len)) {
+            CHECK(false);
+            return;
+        }
+        pos += len;
+        ends.push_back(pos);
+    }
+    CHECK(ends == (KIMI_PREFILL_NEAR_TAIL_CKPT ? std::vector<uint32_t>{2048u, 3584u, 3840u, n}
+                                               : std::vector<uint32_t>{2048u, 3840u, n}));
+    CHECK(sched_v7_seq_release(e.get(), sid, 0) == SCHED_OK);
+    for (auto it = prompt.end() - 40; it != prompt.end(); ++it) ++*it;
+    CHECK(sched_v7_seq_create(e.get(), prompt.data(), n, 64u, 0, 1u, &sid, &pm) == SCHED_OK);
+    CHECK(pm.matched_tokens == (KIMI_PREFILL_NEAR_TAIL_CKPT ? 3584u : 2048u));
+    CHECK(sched_v7_seq_release(e.get(), sid, 0) == SCHED_OK);
+}
+
+// A single live sequence leaves four working slots in a pool of 22. Fill all 18 cache slots
+// with unrelated documents, then replay each newest document with its last 40 tokens changed.
+void test_near_tail_slot_budget() {
+    auto e = make_engine(22u);
+    CHECK(e != nullptr);
+    if (!e) return;
+    for (uint32_t doc = 0; doc < 20u; ++doc) {
+        auto prompt = make_prompt(3872u, doc);
+        uint32_t sid = 0;
+        const RunResult r = prefill(e.get(), prompt, true, &sid, false, 4096u);
+        CHECK(r.done);
+        CHECK(sched_v7_seq_release(e.get(), sid, 0) == SCHED_OK);
+        sched_v7_reclaim_retired_slots(e.get(), sched_v7_current_epoch(e.get()));
+        const uint32_t per_doc = KIMI_PREFILL_NEAR_TAIL_CKPT ? 2u : 1u;
+        CHECK(e->kda_pool.used_slots == std::min(18u, (doc + 1u) * per_doc));
+        for (auto it = prompt.end() - 40; it != prompt.end(); ++it) ++*it;
+        SchedPrefixMatch pm{};
+        CHECK(sched_v7_seq_create(e.get(), prompt.data(), uint32_t(prompt.size()), 64u, 0, 1u, &sid, &pm) == SCHED_OK);
+        CHECK(pm.matched_tokens == (KIMI_PREFILL_NEAR_TAIL_CKPT ? 3584u : 0u));
+        CHECK(sched_v7_seq_release(e.get(), sid, 0) == SCHED_OK);
+        sched_v7_reclaim_retired_slots(e.get(), sched_v7_current_epoch(e.get()));
     }
 }
 
@@ -620,6 +673,8 @@ int main() {
     test_long_tip_destination();
     test_concurrent_tip_crossing();
 #endif
+    test_concurrent_near_tail();
+    test_near_tail_slot_budget();
     test_tight_pools();
     test_follow_ups();
     test_unprepare();

@@ -253,8 +253,14 @@ constexpr uint32_t kStartupSwitchPartialTip          = 1u << 12;
 //   bit 13 KIMI_LONE_DECODER_FAST_PATH            the static C=1 MLA uses the paged kernel's softmax sentinel, so stored
 //                                                 decode state can differ: fingerprint
 constexpr uint32_t kStartupSwitchLoneDecoder         = 1u << 13;
+// work/a151-near-tail-ckpt:
+//   bit 14 KIMI_PREFILL_NEAR_TAIL_CKPT            the near-tail cut from two full pages on changes the rows sharing a
+//                                                 chunk-wide MoE fallback, also at checkpoints common to both policies:
+//                                                 fingerprint
+constexpr uint32_t kStartupSwitchNearTailCkpt        = 1u << 14;
 constexpr uint32_t kStartupSwitchFingerprintMask     = kStartupSwitchMlaRankPartialLse | kStartupSwitchShortSuffixDecode |
-                                                       kStartupSwitchPartialTip | kStartupSwitchLoneDecoder;
+                                                       kStartupSwitchPartialTip | kStartupSwitchLoneDecoder |
+                                                       kStartupSwitchNearTailCkpt;
 
 constexpr uint32_t startup_router_row_flags(bool compact, bool check) {
     return (compact ? kStartupSwitchCompactRouterRows : 0u) | (check ? kStartupSwitchRouterRowsCheck : 0u);
@@ -268,7 +274,8 @@ constexpr uint32_t kStartupSwitchBits[] = {
     kStartupSwitchShortUnfusedCheck, kStartupSwitchMlaMirror, kStartupSwitchMlaMirrorCheck,
     kStartupSwitchDecodePipeline, kStartupSwitchDecodePipelineCheck, kStartupSwitchMlaRankPartialLse,
     kStartupSwitchPackedPrefill, kStartupSwitchDownTwoPass, kStartupSwitchDownCheck, kStartupSwitchCompactRouterRows,
-    kStartupSwitchRouterRowsCheck, kStartupSwitchShortSuffixDecode, kStartupSwitchPartialTip, kStartupSwitchLoneDecoder};
+    kStartupSwitchRouterRowsCheck, kStartupSwitchShortSuffixDecode, kStartupSwitchPartialTip, kStartupSwitchLoneDecoder,
+    kStartupSwitchNearTailCkpt};
 static_assert(startup_bits_disjoint(kStartupSwitchBits, sizeof(kStartupSwitchBits) / sizeof(kStartupSwitchBits[0])),
               "two switch_flags switches share a bit");
 

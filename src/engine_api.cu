@@ -1554,6 +1554,10 @@ struct EngineInit {
         // RAM-only tips: their caches never key the entries of a build without them (NVMe fingerprint).
         local_d.switch_flags |= kimi::kStartupSwitchPartialTip;
 #endif
+#if KIMI_PREFILL_NEAR_TAIL_CKPT
+        // Near-tail cut from two full pages on: other rows share a chunk-wide MoE fallback (NVMe fingerprint).
+        local_d.switch_flags |= kimi::kStartupSwitchNearTailCkpt;
+#endif
 #if defined(KIMI_HAS_PREFILL_V7) && KIMI_PREFILL_ALPHA_ON_WEIGHTS
         kimi::startup_digest_prefill_alpha(local_d, eng->pf_v7_ws.moe_sc.scale_block_accum);
 #endif
@@ -1853,6 +1857,19 @@ struct EngineInit {
                              cfg->rank, nvme_dir_env);
             }
             uint8_t local_open = eng->nvme_cache ? 1u : 0u;
+#if KIMI_PREFILL_NEAR_TAIL_CKPT
+            if (local_open) {
+                SchedPhysicalPlan plan{};
+                sched_v7_get_physical_plan(eng->sched, &plan);
+                try {
+                    eng->nvme_spill_pages.resize(eng->max_seq_pages);
+                    eng->nvme_stage_kv.resize(plan.local_total_page_bytes);
+                    eng->nvme_stage_kda.resize(plan.kda_slot_bytes);
+                } catch (const std::bad_alloc&) {
+                    local_open = 0u;
+                }
+            }
+#endif
             uint8_t all_open   = local_open;
             if (eng->has_ctrl && kimi_comm_v5_ctrl_allreduce_and_bytes(eng->comm, &local_open, &all_open, 1u) == 0) {
                 delete eng;
@@ -3885,15 +3902,22 @@ void spill_prefill_blocks_to_nvme(
     const size_t cv_b = size_t(eng->kda_states.size()) * SCHED_KDA_CONV_ELEMS * sizeof(__nv_bfloat16);
     if (st_b + cv_b != plan.kda_slot_bytes) return;
 
+#if KIMI_PREFILL_NEAR_TAIL_CKPT
+    auto& host_pages = eng->nvme_spill_pages;
+    if (new_blocks > host_pages.size()) return;
+#else
     std::vector<uint32_t> host_pages(new_blocks, SCHED_INVALID_SLOT);
+#endif
     uint32_t np = 0u;
     if (sched_v7_get_seq_pages_host(eng->sched, sid, host_pages.data(), new_blocks, &np) != SCHED_OK ||
         np < new_blocks) {
         return;
     }
 
+#if !KIMI_PREFILL_NEAR_TAIL_CKPT
     eng->nvme_stage_kv.resize(plan.local_total_page_bytes);
     eng->nvme_stage_kda.resize(plan.kda_slot_bytes);
+#endif
 
     NvmeBlockKey parent{0ull, 0ull};
     for (uint32_t b = 0u; b < new_blocks; b++) {
@@ -3940,6 +3964,32 @@ void spill_prefill_blocks_to_nvme(
         }
         parent = key;
     }
+}
+
+// The short near-tail policy commits metadata before queueing an optional NVMe payload.
+// An interior slot stays reserved until its spill has finished reading it. (A template: C++ linkage inside the
+// surrounding extern "C" block.)
+extern "C++" template<bool concurrent = false>
+void finish_finalized_prefill(kimi::KimiEngine* eng, uint32_t sid, kimi::BatchSeqMeta& m, uint32_t count,
+                             uint32_t spill_slot, uint32_t* held_slot = nullptr) {
+    const uint32_t end = m.prefill_pos + count;
+    if constexpr (KIMI_PREFILL_NEAR_TAIL_CKPT) eng->prefill_chunk_committed(m, count);
+    if (spill_slot != SCHED_INVALID_SLOT) {
+        if constexpr (concurrent || KIMI_PREFILL_NEAR_TAIL_CKPT) {
+            try {
+                spill_prefill_blocks_to_nvme(eng, sid, m, end, spill_slot);
+            } catch (...) {
+                // A failed best-effort write must never escape a finalized step.
+            }
+        } else {
+            spill_prefill_blocks_to_nvme(eng, sid, m, end, spill_slot);
+        }
+    }
+    if (held_slot) {
+        sched_v7_c1_release_kda_ckpts(eng->sched, held_slot, 1u);
+        *held_slot = SCHED_INVALID_SLOT;
+    }
+    if constexpr (!KIMI_PREFILL_NEAR_TAIL_CKPT) eng->prefill_chunk_committed(m, count);
 }
 
 // Acquire fence: one bitwise AND over {stream ready, host buffers allocated}. A CUDA failure on any
@@ -4576,7 +4626,6 @@ int32_t c1_prefill_commit_chunk(kimi::KimiEngine* eng, uint32_t sid, kimi::Batch
                                 , bool defer_spill = false
 #endif
                                 ) {
-    const uint32_t end_pos = m.prefill_pos + chunk;
     if (replicated && !eng->sync_ctx_pools_range_to_sched(sid, m.prefill_pos, chunk, eng->stream_main)) {
         return KIMI_BATCH_ERR_CUDA;
     }
@@ -4594,13 +4643,11 @@ int32_t c1_prefill_commit_chunk(kimi::KimiEngine* eng, uint32_t sid, kimi::Batch
     SchedStatus fst = sched_v7_c1_finalize_step(
         eng->sched, sid, nullptr, chunk, 1u, reg_prefix, kda_sync_slot, eng->stream_main);
     if (fst != SCHED_OK) return c1_map_sched_err(fst);
+    uint32_t spill_slot = reg_prefix != 0u ? kda_sync_slot : SCHED_INVALID_SLOT;
 #if defined(KIMI_HAS_PREFILL_V7) && KIMI_PREFILL_SUPERCHUNK
-    if (!defer_spill)
+    if (defer_spill) spill_slot = SCHED_INVALID_SLOT;
 #endif
-    if (reg_prefix != 0u) {
-        spill_prefill_blocks_to_nvme(eng, sid, m, end_pos, kda_sync_slot);
-    }
-    eng->prefill_chunk_committed(m, chunk);
+    finish_finalized_prefill(eng, sid, m, chunk, spill_slot);
     return KIMI_BATCH_OK;
 }
 
@@ -4867,13 +4914,11 @@ int32_t c1_prefill_commit_ckpts(kimi::KimiEngine* eng, uint32_t sid, kimi::Batch
         const uint32_t count = start + ck.rows[i] - m.prefill_pos;
         const SchedStatus fst = sched_v7_c1_finalize_prefill_ckpt(eng->sched, sid, count, ck.slots[i]);
         if (fst != SCHED_OK) return c1_map_sched_err(fst);
+        uint32_t spill_slot = ck.slots[i];
 #if defined(KIMI_HAS_PREFILL_V7) && KIMI_PREFILL_SUPERCHUNK
-        if (!defer_spill)
+        if (defer_spill) spill_slot = SCHED_INVALID_SLOT;
 #endif
-        spill_prefill_blocks_to_nvme(eng, sid, m, start + ck.rows[i], ck.slots[i]);
-        sched_v7_c1_release_kda_ckpts(eng->sched, &ck.slots[i], 1u);
-        ck.slots[i] = SCHED_INVALID_SLOT;
-        eng->prefill_chunk_committed(m, count);
+        finish_finalized_prefill(eng, sid, m, count, spill_slot, &ck.slots[i]);
     }
     ck.n = 0u;
     return KIMI_BATCH_OK;
@@ -6213,16 +6258,8 @@ int32_t exec_batch_conc_pf_v7_chunk(
         if (eng->comm) kimi_comm_v5_inject_error(eng->comm, COMM_V5_ERR_STOPPED);
         return fin_rc;
     }
-    if (reg_prefix != 0u) {
-        try {
-            spill_prefill_blocks_to_nvme(eng, sid_pf, m, end_pos, kda_sync_slot);
-        } catch (...) {
-            // Best-effort L2 spill must never propagate bad_alloc after finalize and diverge ranks.
-        }
-    }
-
     // 7. Commit sid_pf metadata, out_results[0..n_active-1], and burst budget ONLY AFTER finalize succeeds!
-    eng->prefill_chunk_committed(m, chunk);
+    finish_finalized_prefill<true>(eng, sid_pf, m, chunk, reg_prefix ? kda_sync_slot : SCHED_INVALID_SLOT);
 #if KIMI_DSPARK_CTX_WITH_TIP
     if (capture == kimi::KimiEngine::kCaptureConcurrentTip) eng->note_draft_tip(sid_pf, end_pos);
 #endif
