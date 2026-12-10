@@ -58,6 +58,8 @@ extern "C" {
 //   bit 8:  KIMI_BATCH_SAM_SKELETON_FLOOR=1, batched copy drafting takes a skeleton (identifier-renaming) match only
 //           over the longest skeleton window (spec_boost_v7/seq_sam.hpp), which changes the draft trees every rank
 //           verifies.
+//   bit 9:  KIMI_BATCH_DRAFT_TRIM=1, batched steps trim weak fused draft-tree tails before verification
+//           (dspark_tree/batch_draft_trim.h), which changes the rows every rank verifies.
 //   bits 16..23: KIMI_WIDE_COPY_MIN_MATCH when it is not 16 (spec_boost_v7/copy_index.hpp, 8..64): the wide-copy
 //           gate's threshold.
 #ifndef KIMI_WIDE_COPY_GATE
@@ -72,8 +74,14 @@ extern "C" {
 #if KIMI_BATCH_SAM_SKELETON_FLOOR != 0 && KIMI_BATCH_SAM_SKELETON_FLOOR != 1
 #error "KIMI_BATCH_SAM_SKELETON_FLOOR must be 0 or 1"
 #endif
+#ifndef KIMI_BATCH_DRAFT_TRIM
+#define KIMI_BATCH_DRAFT_TRIM 0
+#endif
+#if KIMI_BATCH_DRAFT_TRIM != 0 && KIMI_BATCH_DRAFT_TRIM != 1
+#error "KIMI_BATCH_DRAFT_TRIM must be 0 or 1"
+#endif
 #define SCHED_V7_POLICY_SWITCH_BITS \
-    (((KIMI_BATCH_SAM_SKELETON_FLOOR) ? (1u << 8) : 0u) | \
+    (((KIMI_BATCH_SAM_SKELETON_FLOOR) ? (1u << 8) : 0u) | ((KIMI_BATCH_DRAFT_TRIM) ? (1u << 9) : 0u) | \
      ((KIMI_WIDE_COPY_MIN_MATCH) == 16 ? 0u : ((unsigned)(KIMI_WIDE_COPY_MIN_MATCH) & 0xFFu) << 16))
 #define SCHED_V7_DECISION_POLICY_VERSION (((KIMI_WIDE_COPY_GATE) ? 8u : 9u) + SCHED_V7_POLICY_SWITCH_BITS)
 //
