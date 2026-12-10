@@ -3,14 +3,17 @@
 //          <false, false> (default) vs <true, false> (padded latent pitch, include/kimi_mla_smem.cuh) or
 //          <false, true> (16-key tiles, include/kimi_mla_key_tiles.cuh): the five kernels of
 //          ctx_v6/tree_mla_paged.cu and the static decode and causal prefill kernels of src/kernels_kda_mla.cu
-//   KIMI_DSA_KEY_REGS: dsa_strided_batched_score_kernel<true, false> (shared key tile) vs <true, true> (registers)
+//   KIMI_DSA_KEY_REGS / KIMI_DSA_SCORE_TREE: dsa_strided_batched_score_kernel<Batched, KeyRegs, Tree> = <true, false,
+//          false> (default) vs <true, true, false> (key in registers) or <true, false, true> (reduce-scatter tree;
+//          <true, true, true> is byte-checked too). The tree mode adds NaN / inf / -0 / subnormal data, data whose
+//          scores change under any other summation order, and a host reference of the butterfly tree.
 // The kernel sources are compiled into this binary, so every variant of each kernel runs in one process on the
 // same inputs. For every serving shape the program checks that the two variants write identical bytes and
 // reports the per-launch time of each (median of interleaved runs, warm and cold L2). It also checks on the
 // device that expf(+-0) is exactly 1.0f and prints registers, shared memory and resident blocks per SM of every
 // variant. Synthetic inputs; no model weights are needed. Exit code 0 only when every shape matches bit for bit.
 //
-// Usage: ./test_ctx_v6_smem_ab [runs (default 15)] [all|pitch|tiles|dsa (default all)]
+// Usage: ./test_ctx_v6_smem_ab [runs (default 15)] [all|pitch|tiles|dsa|tree (default all)]
 #include "kimi_ctx_v6.h"
 #include "ctx_v6_bounds.cuh"
 #include "kimi_mla_smem.cuh"
@@ -21,6 +24,7 @@
 #include <float.h>
 #include <math.h>
 #include <algorithm>
+#include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -348,12 +352,20 @@ constexpr uint32_t DSA_WORLD = 6u, DSA_RANK = 0u, DSA_LAYERS = 24u;
 constexpr uint64_t DSA_PAGE_ELEMS = uint64_t(CTX_V6_PAGE_TOKENS) * CTX_V6_DSA_DIM;
 
 // kv_len values put the partial last page on rank 0; hole = one owned page without a physical page.
-struct DsaSeqSpec { uint32_t rows; uint32_t kv_len; uint32_t need_dsa; bool tree; bool hole; };
+// fill: DSA_FILL_RANDOM, DSA_FILL_ADVERSARIAL (NaN / inf / -0 / subnormal keys and queries) or
+// DSA_FILL_CANCEL (8-dim partials of mixed sign and magnitudes up to 2^20, so the summation tree matters).
+enum : uint32_t { DSA_FILL_RANDOM = 0u, DSA_FILL_ADVERSARIAL = 1u, DSA_FILL_CANCEL = 2u };
+struct DsaSeqSpec { uint32_t rows; uint32_t kv_len; uint32_t need_dsa; bool tree; bool hole; uint32_t fill = 0u; };
 
 struct DsaCase { const char* name; std::vector<DsaSeqSpec> seqs; };
 
 struct DsaBuffers {
     std::vector<void*> owned;
+    // Host copies for the reference scores.
+    std::vector<uint16_t> h_slab, h_q, h_w;
+    std::vector<std::vector<uint32_t>> h_lpt, h_own, h_mask, h_depth;
+    std::vector<std::vector<uint16_t>> h_stage;
+    std::vector<CtxV6BatchDsaSeqDesc> h_descs;
     __nv_bfloat16 *d_slab = nullptr, *d_q = nullptr, *d_w = nullptr;
     CtxV6BatchDsaSeqDesc* d_descs = nullptr;
     uint32_t* d_rmap = nullptr;
@@ -362,6 +374,32 @@ struct DsaBuffers {
     uint32_t total_rows = 0u, num_seqs = 0u, max_blks = 0u, max_keys_cap = 0u, n_phys = 0u;
     ~DsaBuffers() { for (void* p : owned) cudaFree(p); }
 };
+
+// One 128-dim BF16 key or query head. Adversarial: 1 in 16 vectors holds a NaN with a payload, 1 in 16 an
+// infinity, 1 in 8 is mostly -0 and subnormals. Cancel: dim 8j is +-2^e (e in 4..20; +-1 for queries), the
+// other 7 dims of the chunk are small.
+void fill_dsa_vec(uint16_t* v, Rng& rng, uint32_t fill, bool query) {
+    for (uint32_t d = 0u; d < CTX_V6_DSA_DIM; d++) v[d] = f32_to_bf16(rng.uniform_signed(0.25f));
+    if (fill == DSA_FILL_ADVERSARIAL) {
+        const uint32_t kind = rng.next() % 16u;
+        const uint32_t at = rng.next() % CTX_V6_DSA_DIM;
+        if (kind == 0u) v[at] = uint16_t(0x7FC0u | (rng.next() & 0x3Fu));
+        if (kind == 1u) v[at] = (rng.next() & 1u) ? 0x7F80u : 0xFF80u;
+        if (kind >= 2u && kind < 4u) {
+            for (uint32_t d = 0u; d < CTX_V6_DSA_DIM; d++) {
+                const uint32_t r = rng.next() % 4u;
+                if (r == 0u) v[d] = 0x8000u;
+                else if (r != 3u) v[d] = uint16_t(((rng.next() & 1u) << 15) | (1u + rng.next() % 0x7Fu));
+            }
+        }
+    } else if (fill == DSA_FILL_CANCEL) {
+        for (uint32_t j = 0u; j < CTX_V6_DSA_DIM / 8u; j++) {
+            const float sign = (rng.next() & 1u) ? -1.0f : 1.0f;
+            const float mag = query ? 1.0f : float(1u << (4u + rng.next() % 17u));
+            v[8u * j] = f32_to_bf16(sign * mag);
+        }
+    }
+}
 
 void dsa_setup(const DsaCase& c, Rng& rng, DsaBuffers& b) {
     std::vector<CtxV6BatchDsaSeqDesc> descs;
@@ -388,7 +426,9 @@ void dsa_setup(const DsaCase& c, Rng& rng, DsaBuffers& b) {
             const bool hole = c.seqs[si].hole && owns[si].size() > 2u && lp == owns[si][1];
             lpts[si][lp] = hole ? CTX_V6_INVALID_SLOT : phys;
             uint16_t* page = slab.data() + uint64_t(phys) * stride + DSA_PAGE_ELEMS;   // layer 1 of the slab
-            for (uint64_t i = 0; i < DSA_PAGE_ELEMS; i++) page[i] = f32_to_bf16(rng.uniform_signed(0.25f));
+            for (uint32_t k = 0u; k < CTX_V6_PAGE_TOKENS; k++) {
+                fill_dsa_vec(page + uint64_t(k) * CTX_V6_DSA_DIM, rng, c.seqs[si].fill, false);
+            }
         }
     }
     b.d_slab = reinterpret_cast<__nv_bfloat16*>(dev_upload(slab));
@@ -396,7 +436,7 @@ void dsa_setup(const DsaCase& c, Rng& rng, DsaBuffers& b) {
     for (size_t si = 0; si < c.seqs.size(); si++) {
         const DsaSeqSpec& s = c.seqs[si];
         std::vector<uint16_t> st(size_t(s.rows) * CTX_V6_DSA_DIM);
-        fill_bf16(st, rng, 0.25f);
+        for (uint32_t r = 0u; r < s.rows; r++) fill_dsa_vec(st.data() + size_t(r) * CTX_V6_DSA_DIM, rng, s.fill, false);
         std::vector<uint32_t> mask(s.rows), depth(s.rows);
         for (uint32_t r = 0u; r < s.rows; r++) {
             // Tree: node r hangs under node (r - 1) / 2; its mask holds itself and every ancestor.
@@ -429,6 +469,9 @@ void dsa_setup(const DsaCase& c, Rng& rng, DsaBuffers& b) {
         d.include_staged = 1u;
         d.need_dsa = s.need_dsa;
         descs.push_back(d);
+        b.h_stage.push_back(st);
+        b.h_mask.push_back(s.tree ? mask : std::vector<uint32_t>{});
+        b.h_depth.push_back(s.tree ? depth : std::vector<uint32_t>{});
         const uint32_t blks = d.num_owned_pages + (s.rows + CTX_V6_PAGE_TOKENS - 1u) / CTX_V6_PAGE_TOKENS;
         if (s.need_dsa) b.max_blks = std::max(b.max_blks, blks);
         for (uint32_t r = 0u; r < s.rows; r++) rmap.push_back(uint32_t(si));
@@ -439,10 +482,20 @@ void dsa_setup(const DsaCase& c, Rng& rng, DsaBuffers& b) {
     b.d_descs = dev_upload(descs);
     b.d_rmap = dev_upload(rmap);
     std::vector<uint16_t> q(size_t(b.total_rows) * CTX_V6_DSA_HEADS * CTX_V6_DSA_DIM), w(size_t(b.total_rows) * CTX_V6_DSA_HEADS);
-    fill_bf16(q, rng, 0.25f);
+    for (size_t si = 0, r0 = 0; si < c.seqs.size(); r0 += c.seqs[si].rows, si++) {
+        for (uint32_t h = 0u; h < c.seqs[si].rows * CTX_V6_DSA_HEADS; h++) {
+            fill_dsa_vec(q.data() + (r0 * CTX_V6_DSA_HEADS + h) * CTX_V6_DSA_DIM, rng, c.seqs[si].fill, true);
+        }
+    }
     fill_bf16(w, rng, 0.5f);
     b.d_q = reinterpret_cast<__nv_bfloat16*>(dev_upload(q));
     b.d_w = reinterpret_cast<__nv_bfloat16*>(dev_upload(w));
+    b.h_slab = std::move(slab);
+    b.h_q = std::move(q);
+    b.h_w = std::move(w);
+    b.h_lpt = lpts;
+    b.h_own = owns;
+    b.h_descs = descs;
     const size_t n = size_t(b.total_rows) * b.max_keys_cap;
     CK(cudaMalloc(&b.d_sc, n * 4u));
     CK(cudaMalloc(&b.d_pos, n * 4u));
@@ -450,20 +503,25 @@ void dsa_setup(const DsaCase& c, Rng& rng, DsaBuffers& b) {
     b.owned.insert(b.owned.end(), {b.d_descs, b.d_rmap, b.d_q, b.d_w, b.d_sc, b.d_pos, b.d_sl});
 }
 
+// Scorer variants <Batched, KeyRegs, Tree>: 0 = default <true, false, false>; 1 = the switch under test
+// (KEY_REGS <true, true, false>, TREE <true, false, true>); 2 = both <true, true, true>.
+enum class DsaSwitch { KeyRegs, Tree };
+DsaSwitch g_dsa_switch = DsaSwitch::KeyRegs;
+
 void dsa_launch(const DsaBuffers& b, int variant) {
     CtxV6BatchDsaSeqDesc wave{};
     dim3 g(b.max_blks, b.total_rows);
     const __nv_bfloat16* base = b.d_slab + DSA_PAGE_ELEMS;
     const uint64_t stride = uint64_t(DSA_LAYERS) * DSA_PAGE_ELEMS;
-    if (variant == 0) {
-        ab_dsa::dsa_strided_batched_score_kernel<true, false><<<g, 256, 0, 0>>>(
-            base, stride, b.n_phys, b.d_descs, b.d_rmap, b.num_seqs, wave, b.d_q, b.d_w, nullptr,
-            b.total_rows, b.max_keys_cap, b.d_sc, b.d_pos, b.d_sl);
-    } else {
-        ab_dsa::dsa_strided_batched_score_kernel<true, true><<<g, 256, 0, 0>>>(
-            base, stride, b.n_phys, b.d_descs, b.d_rmap, b.num_seqs, wave, b.d_q, b.d_w, nullptr,
-            b.total_rows, b.max_keys_cap, b.d_sc, b.d_pos, b.d_sl);
-    }
+#define DSA_LAUNCH(KR, TR)                                                                                   \
+    ab_dsa::dsa_strided_batched_score_kernel<true, KR, TR><<<g, 256, 0, 0>>>(                                \
+        base, stride, b.n_phys, b.d_descs, b.d_rmap, b.num_seqs, wave, b.d_q, b.d_w, nullptr, b.total_rows,  \
+        b.max_keys_cap, b.d_sc, b.d_pos, b.d_sl)
+    if (variant == 0) DSA_LAUNCH(false, false);
+    else if (variant == 2) DSA_LAUNCH(true, true);
+    else if (g_dsa_switch == DsaSwitch::KeyRegs) DSA_LAUNCH(true, false);
+    else DSA_LAUNCH(false, true);
+#undef DSA_LAUNCH
 }
 
 std::vector<uint8_t> dsa_run_bytes(const DsaBuffers& b, int variant) {
@@ -481,9 +539,92 @@ std::vector<uint8_t> dsa_run_bytes(const DsaBuffers& b, int variant) {
     return h;
 }
 
+float bf(uint16_t v) {
+    const uint32_t u = uint32_t(v) << 16;
+    float f;
+    std::memcpy(&f, &u, 4);
+    return f;
+}
+
+// Host score of one key for one row: per head the 16 partials (1 multiply + 7 fmaf over dims 8j..8j+7), summed
+// by the half-warp butterfly tree (tree = true) or left to right (tree = false), then sum_h fmaf(max(dot, 0), w).
+float host_dsa_score(const uint16_t* q, const uint16_t* w, const uint16_t* key, bool tree) {
+    float total = 0.0f;
+    for (uint32_t h = 0u; h < CTX_V6_DSA_HEADS; h++) {
+        const uint16_t* qh = q + size_t(h) * CTX_V6_DSA_DIM;
+        float p[16];
+        for (uint32_t j = 0u; j < 16u; j++) {
+            float dot = bf(qh[8u * j]) * bf(key[8u * j]);
+            for (uint32_t i = 1u; i < 8u; i++) dot = std::fmaf(bf(qh[8u * j + i]), bf(key[8u * j + i]), dot);
+            p[j] = dot;
+        }
+        float sum;
+        if (tree) {
+            sum = (((p[0] + p[8]) + (p[4] + p[12])) + ((p[2] + p[10]) + (p[6] + p[14]))) +
+                  (((p[1] + p[9]) + (p[5] + p[13])) + ((p[3] + p[11]) + (p[7] + p[15])));
+        } else {
+            sum = p[0];
+            for (uint32_t j = 1u; j < 16u; j++) sum = sum + p[j];
+        }
+        total = std::fmaf(std::fmax(sum, 0.0f), bf(w[h]), total);
+    }
+    return total;
+}
+
+bool same_float(float a, float b) {
+    uint32_t x, y;
+    std::memcpy(&x, &a, 4);
+    std::memcpy(&y, &b, 4);
+    return (x == y) || (std::isnan(a) && std::isnan(b));
+}
+
+struct RefCheck { uint64_t keys = 0u, mismatches = 0u, tree_sensitive = 0u; };
+
+// Compares the device scores of every live key with host_dsa_score(tree) and counts the keys whose score would
+// change if the 16 partials were summed left to right.
+RefCheck dsa_reference_check(const DsaBuffers& b, const std::vector<uint8_t>& dev) {
+    RefCheck rc;
+    const float* dev_scores = reinterpret_cast<const float*>(dev.data());
+    const uint64_t stride = uint64_t(DSA_LAYERS) * DSA_PAGE_ELEMS;
+    for (size_t si = 0; si < b.h_descs.size(); si++) {
+        const CtxV6BatchDsaSeqDesc& d = b.h_descs[si];
+        if (!d.need_dsa) continue;
+        for (uint32_t r = 0u; r < d.row_count; r++) {
+            const uint32_t row = d.row_start + r;
+            const uint16_t* q = b.h_q.data() + size_t(row) * CTX_V6_DSA_HEADS * CTX_V6_DSA_DIM;
+            const uint16_t* w = b.h_w.data() + size_t(row) * CTX_V6_DSA_HEADS;
+            auto check = [&](const uint16_t* key, uint32_t key_idx) {
+                if (key_idx >= b.max_keys_cap) return;
+                const float ref = host_dsa_score(q, w, key, true);
+                rc.keys++;
+                if (!same_float(ref, dev_scores[size_t(row) * b.max_keys_cap + key_idx])) rc.mismatches++;
+                if (!same_float(ref, host_dsa_score(q, w, key, false))) rc.tree_sensitive++;
+            };
+            for (uint32_t blk = 0u; blk < d.num_owned_pages; blk++) {
+                const uint32_t lp = b.h_own[si][blk];
+                const uint32_t phys = b.h_lpt[si][lp];
+                if (phys == CTX_V6_INVALID_SLOT) continue;
+                const uint32_t page_start = lp * CTX_V6_PAGE_TOKENS;
+                for (uint32_t k = 0u; k < CTX_V6_PAGE_TOKENS && page_start + k < d.committed_kv_len; k++) {
+                    check(b.h_slab.data() + uint64_t(phys) * stride + DSA_PAGE_ELEMS + uint64_t(k) * CTX_V6_DSA_DIM,
+                          blk * CTX_V6_PAGE_TOKENS + k);
+                }
+            }
+            for (uint32_t k = 0u; k < d.staged_count; k++) {
+                const bool ok = b.h_mask[si].empty() ? (k <= r) : (k < 32u && ((b.h_mask[si][r] >> k) & 1u));
+                if (ok) check(b.h_stage[si].data() + size_t(k) * CTX_V6_DSA_DIM, d.num_owned_pages * CTX_V6_PAGE_TOKENS + k);
+            }
+        }
+    }
+    return rc;
+}
+
 void run_dsa(uint32_t runs, L2Flusher& fl, Verdict& v) {
-    std::printf("\n[dsa] strided DSA scorer, rank %u of %u, shared key tile (off) vs key in registers (on)\n",
-                DSA_RANK, DSA_WORLD);
+    const bool tree = (g_dsa_switch == DsaSwitch::Tree);
+    std::printf("\n[dsa] strided DSA scorer, rank %u of %u, %s\n", DSA_RANK, DSA_WORLD,
+                tree ? "16-lane butterfly (off) vs reduce-scatter tree, 64 keys per step (on); "
+                       "KEY_REGS + TREE checked against off too"
+                     : "shared key tile (off) vs key in registers (on)");
     std::vector<DsaCase> cases = {
         {"C=1 rows=1  kv=4700 causal",                 {{1u, 4700u, 1u, false, false}}},
         {"C=1 rows=6  kv=4700 tree",                   {{6u, 4700u, 1u, true, false}}},
@@ -494,18 +635,46 @@ void run_dsa(uint32_t runs, L2Flusher& fl, Verdict& v) {
         {"C=4 4x4 kv=32333,2000,64600,1500 DSA/no-DSA", {{4u, 32333u, 1u, true, true}, {4u, 2000u, 0u, true, false},
                                                         {4u, 64600u, 1u, true, false}, {4u, 1500u, 0u, false, false}}},
     };
+    if (tree) {
+        cases.push_back({"C=1 rows=6  kv=4700 tree, adversarial",   {{6u, 4700u, 1u, true, false, DSA_FILL_ADVERSARIAL}}});
+        cases.push_back({"C=1 rows=6  kv=4700 causal, cancellation", {{6u, 4700u, 1u, false, false, DSA_FILL_CANCEL}}});
+        cases.push_back({"C=2 rows=3+3 kv=3100,4700 mixed fills",     {{3u, 3100u, 1u, true, true, DSA_FILL_CANCEL},
+                                                                      {3u, 4700u, 1u, false, false, DSA_FILL_ADVERSARIAL}}});
+    }
+    RefCheck total_ref;
     Rng rng(0xD5A1u);
     for (const DsaCase& c : cases) {
         DsaBuffers b;
         dsa_setup(c, rng, b);
         const std::vector<uint8_t> h0 = dsa_run_bytes(b, 0);
         const std::vector<uint8_t> h1 = dsa_run_bytes(b, 1);
-        const uint64_t diff = count_diff_bytes(h0.data(), h1.data(), h0.size());
+        uint64_t diff = count_diff_bytes(h0.data(), h1.data(), h0.size());
+        if (tree) {
+            const std::vector<uint8_t> h2 = dsa_run_bytes(b, 2);
+            diff += count_diff_bytes(h0.data(), h2.data(), h0.size());
+            if (b.total_rows <= 6u && b.max_blks <= 8u) {
+                const RefCheck rc = dsa_reference_check(b, h0);
+                std::printf("  dsa      %-46s host tree reference: %llu keys, %llu mismatches; %llu keys change if "
+                            "summed left to right\n", c.name, (unsigned long long)rc.keys,
+                            (unsigned long long)rc.mismatches, (unsigned long long)rc.tree_sensitive);
+                total_ref.keys += rc.keys;
+                total_ref.mismatches += rc.mismatches;
+                total_ref.tree_sensitive += rc.tree_sensitive;
+                diff += rc.mismatches;
+            }
+        }
         Stats warm[2], cold[2];
         auto launch = [&](int var) { dsa_launch(b, var); };
         time_ab(launch, runs, false, fl, warm);
         time_ab(launch, runs, true, fl, cold);
         report("dsa", c.name, diff, warm, cold, v);
+    }
+    if (tree) {
+        std::printf("  dsa      host tree reference total: %llu keys, %llu mismatches, %llu tree-sensitive keys%s\n",
+                    (unsigned long long)total_ref.keys, (unsigned long long)total_ref.mismatches,
+                    (unsigned long long)total_ref.tree_sensitive,
+                    total_ref.tree_sensitive == 0u ? " (INSENSITIVE DATA: counted as a failure)" : "");
+        if (total_ref.tree_sensitive == 0u) v.diff_bytes += 1u;
     }
 }
 
@@ -1017,9 +1186,12 @@ void print_occupancy() {
     OCC_MLA(ab_mla::mla_tree_paged_local_partial_splitk_kernel);
     OCC_MLA(ab_mla::mla_tree_paged_batched_splitk_kernel);
     OCC_MLA(ab_mla::mla_gathered_batched_splitk_kernel);
-    occupancy_line("ab_dsa::dsa_strided_batched_score_kernel off", ab_dsa::dsa_strided_batched_score_kernel<true, false>);
+    occupancy_line("ab_dsa::dsa_strided_batched_score_kernel off",
+                   ab_dsa::dsa_strided_batched_score_kernel<true, false, false>);
     occupancy_line("ab_dsa::dsa_strided_batched_score_kernel KEY_REGS",
-                   ab_dsa::dsa_strided_batched_score_kernel<true, true>);
+                   ab_dsa::dsa_strided_batched_score_kernel<true, true, false>);
+    occupancy_line("ab_dsa::dsa_strided_batched_score_kernel TREE",
+                   ab_dsa::dsa_strided_batched_score_kernel<true, false, true>);
 }
 
 }  // namespace
@@ -1027,8 +1199,8 @@ void print_occupancy() {
 int main(int argc, char** argv) {
     const uint32_t runs = (argc > 1) ? uint32_t(std::max(9, std::atoi(argv[1]))) : 15u;
     const std::string which = (argc > 2) ? argv[2] : "all";
-    if (which != "all" && which != "pitch" && which != "tiles" && which != "dsa") {
-        std::fprintf(stderr, "usage: %s [runs] [all|pitch|tiles|dsa]\n", argv[0]);
+    if (which != "all" && which != "pitch" && which != "tiles" && which != "dsa" && which != "tree") {
+        std::fprintf(stderr, "usage: %s [runs] [all|pitch|tiles|dsa|tree]\n", argv[0]);
         return 2;
     }
     cudaDeviceProp prop{};
@@ -1051,8 +1223,10 @@ int main(int argc, char** argv) {
         run_mla(runs, fl, fams.back().v);
         run_other_mla(runs, fl, fams);
     }
-    if (which == "all" || which == "dsa") {
-        fams.push_back({"dsa", "KEY_REGS", {}});
+    for (DsaSwitch sw : {DsaSwitch::KeyRegs, DsaSwitch::Tree}) {
+        if (which != "all" && which != (sw == DsaSwitch::KeyRegs ? "dsa" : "tree")) continue;
+        g_dsa_switch = sw;
+        fams.push_back({"dsa", sw == DsaSwitch::KeyRegs ? "KEY_REGS" : "TREE", {}});
         run_dsa(runs, fl, fams.back().v);
     }
     std::printf("\n");

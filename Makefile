@@ -52,8 +52,12 @@ LDFLAGS   := -L$(CUDA_LIB) -lcuda -libverbs -lpthread -lgomp
 #        with double-buffered 16-byte cp.async copies and skip the softmax rescale while the running maximum is
 #        unchanged; default 0 = one key per barrier pair; bit-identical outputs, no config_flags bit;
 #        include/kimi_mla_key_tiles.cuh)
+#   make EXTRA_CXXFLAGS=-DKIMI_DSA_SCORE_TREE=1     (strided DSA scorer scores 64 keys per step: FP32 Q in shared memory and
+#        a half-warp reduce-scatter that adds every node of the 16-lane butterfly tree once instead of 16 times;
+#        default 0; bit-identical scores, no config_flags bit; supersedes KIMI_DSA_KEY_REGS in that kernel;
+#        ctx_v6/dsa_indexer.cu)
 #   A/B of each switch against the default build: make -C ctx_v6 test_ctx_v6_smem_ab &&
-#        ./ctx_v6/test_ctx_v6_smem_ab 15 [all|pitch|tiles|dsa]
+#        ./ctx_v6/test_ctx_v6_smem_ab 15 [all|pitch|tiles|dsa|tree]
 # A change of EXTRA_CXXFLAGS rebuilds the objects (build/extra_cxxflags.stamp).
 EXTRA_CXXFLAGS ?=
 NVCCFLAGS += $(EXTRA_CXXFLAGS)
