@@ -23,10 +23,14 @@
 
 // Compile-time switch, off by default. make EXTRA_CXXFLAGS=-DKIMI_PREFILL_GROUP_PARALLEL=1 groups the chunk's
 // (row, slot) pairs by expert with three multi-CTA kernels (count, scan, scatter) instead of the single-CTA
-// moe_v7_group_hybrid_kernel. Every output is byte-identical (pair lists in ascending pair order within each expert,
-// tiles, super-batches, counts), so ranks built with and without it produce the same bytes.
+// moe_v7_group_hybrid_kernel. Counts, tiles and super-batches are byte-identical and every expert's list holds the
+// same (row, gate) pairs; only the order inside one expert's list can differ (ascending pair order here; the
+// single-CTA kernel ranks the lanes of one 32-pair visit with a shared-memory atomic). No consumer depends on that
+// order: FC1 and Down compute each list slot from its own row alone and read it back from the same slot, and Down
+// accumulates exact Q14.17 integers, so the layer output and the fallback flags are byte-identical and ranks built
+// with and without the switch produce the same bytes.
 // KIMI_PREFILL_GROUP_PARALLEL_CHECK=1 (requires the switch) also runs the single-CTA kernel into separate buffers on
-// every launch and compares all outputs on the device; "[group-check]" lines on stderr.
+// every launch and checks both forms on the device (order-free); "[group-check]" lines on stderr.
 #ifndef KIMI_PREFILL_GROUP_PARALLEL
 #define KIMI_PREFILL_GROUP_PARALLEL 0
 #endif
@@ -95,6 +99,7 @@ struct MoeV7Scratch {
     MoeV7Tile*   ref_tiles_fc1   = nullptr;  // [2944]
     MoeV7SbDesc* ref_sbs         = nullptr;  // [1408]
     uint32_t*    ref_num_tiles   = nullptr;  // [4]
+    uint32_t*    ref_mark        = nullptr;  // [65536 + 4] claim bits of the list check, then one launch's results
 #endif
     uint32_t     tile_out_rows = 0u;
     size_t       total_bytes   = 0u;

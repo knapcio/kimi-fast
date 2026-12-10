@@ -42,9 +42,10 @@ LDFLAGS   := -L$(CUDA_LIB) -lcuda -libverbs -lpthread -lgomp
 #   make EXTRA_CXXFLAGS=-DKIMI_WIDE_COPY_GATE=0     (wide 17..64-row copy verify: 0 = bet on every proposal; default 1 =
 #        only once the tail follows the source for 16 tokens; spec_boost_v7/copy_index.hpp; decision policy 6 vs 7)
 #   make EXTRA_CXXFLAGS=-DKIMI_PREFILL_GROUP_PARALLEL=1 (routed MoE prefill: group the chunk's pairs by expert with three
-#        multi-CTA kernels instead of one CTA; byte-identical outputs, so no StartupDigest bit; default 0;
-#        prefill_v7/moe_prefill_v7.cuh. Add -DKIMI_PREFILL_GROUP_PARALLEL_CHECK=1 for the debug build that also runs the
-#        single-CTA kernel on every launch and compares all outputs on the device: "[group-check]" lines on stderr)
+#        multi-CTA kernels instead of one CTA; byte-identical layer outputs (only the row order inside an expert's
+#        list differs, which no consumer reads), so no StartupDigest bit; default 0; prefill_v7/moe_prefill_v7.cuh.
+#        Add -DKIMI_PREFILL_GROUP_PARALLEL_CHECK=1 for the debug build that also runs the single-CTA kernel on every
+#        launch and checks both forms on the device, order-free: "[group-check]" lines on stderr)
 # A change of EXTRA_CXXFLAGS rebuilds the objects (build/extra_cxxflags.stamp).
 EXTRA_CXXFLAGS ?=
 NVCCFLAGS += $(EXTRA_CXXFLAGS)
