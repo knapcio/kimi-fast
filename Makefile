@@ -127,6 +127,9 @@ STACK151_SIEVED_FLAGS   := -DKIMI_MLA_SMEM_PITCH17=1 -DKIMI_MLA_KEY_TILES=1 -DKI
 #        default 0. The boot readiness vote enables adaptive selected-key gathers on supporting meshes.
 #        Add -DKIMI_DSA_PERSIST_BOUNDS_CHECK=1 to compare score/position pairs and adaptive MLA output bytes;
 #        test_prefill_v7 test 20)
+#   make EXTRA_CXXFLAGS=-DKIMI_PREFILL_KDA_L2=1 (192-row inter48 WY slabs and chunk-aligned KDA half overlap, default 0;
+#        test_prefill_v7 test 21, which links the engine objects: build/libkimi_engine_test.a)
+#   Add -DKIMI_PREFILL_KDA_L2_CHECK=1 for a 384-row reference replay and periodic/release byte counts on rank 0 and on any rank with mismatches.
 # A change of EXTRA_CXXFLAGS rebuilds the objects (build/extra_cxxflags.stamp).
 EXTRA_CXXFLAGS ?=
 # $(call kimi_switch_on,NAME) is 1 when EXTRA_CXXFLAGS turns switch NAME on: the last -DNAME, -DNAME=<v> or -UNAME
@@ -188,8 +191,12 @@ ifeq ($(call kimi_switch_on,KIMI_PREFILL_DOWN_OWNER_ROWS),1)
 OWNER_HOST := build/test_prefill_down_owner_host
 SWITCH_TEST_BINS += $(OWNER_HOST)
 endif
-ifeq ($(call kimi_switch_on,KIMI_PREFILL_SUPERCHUNK),1)
+ifeq ($(call kimi_switch_on,KIMI_PREFILL_SUPERCHUNK_CHECK),1)
 SWITCH_TEST_BINS += build/test_superchunk_tp6
+endif
+ifeq ($(call kimi_switch_on,KIMI_PREFILL_KDA_L2),1)
+SWITCH_TEST_BINS += build/libkimi_engine_test.a
+PREFILL_TEST_ENGINE = ENGINE_TEST_LINK="$(ENGINE_TEST_LINK)"
 endif
 PREFILL_V7_LIB := prefill_v7/build/libkimi_prefill_v7.a
 ALL_LIBS       += $(PREFILL_V7_LIB)
@@ -287,6 +294,12 @@ src/%.o: src/%.cpp src/gb10_carveout.h include/kimi_fast.h include/kimi_loader.h
 
 build/libkimi_fast.so: $(LIB_OBJS) $(ALL_LIBS) | build
 	$(NVCC) $(LINKARCH) -shared $(LIB_OBJS) $(ALL_LIBS) $(LDFLAGS) -o $@
+
+# The engine's objects as an archive for test programs that run the production bridge (test_prefill_v7 test 21,
+# KIMI_PREFILL_KDA_L2): the linker takes only the members that resolve symbols the test's own objects leave open.
+build/libkimi_engine_test.a: $(LIB_OBJS) | build
+	rm -f $@ && ar rcs $@ $(LIB_OBJS)
+ENGINE_TEST_LINK = $(abspath build/libkimi_engine_test.a) $(abspath $(ALL_LIBS)) $(LDFLAGS)
 
 build/bench_layer1: bench/bench_layer1.cu $(LIB_OBJS) $(ALL_LIBS) | build
 	$(NVCC) $(NVCCFLAGS) bench/bench_layer1.cu $(LIB_OBJS) $(ALL_LIBS) $(LDFLAGS) -o $@
@@ -437,7 +450,7 @@ test-unit-build: build/test_gumbel_golden build/test_kda_ares_parity build/test_
 	$(MAKE) -C ctx_v6 CUDA_HOME="$(CUDA_HOME)" NVCC="$(NVCC)" CUDA_LIB="$(CUDA_LIB)" $(SUB_EXTRA) test_ctx_v6
 	$(MAKE) -C dspark_tree CUDA_HOME="$(CUDA_HOME)" NVCC="$(NVCC)" $(SUB_EXTRA) test_dspark_tree
 ifneq ($(KIMI_PREFILL_V7),0)
-	$(MAKE) -C prefill_v7 CUDA_HOME="$(CUDA_HOME)" NVCC="$(NVCC)" $(SUB_EXTRA) build/test_prefill_v7
+	$(MAKE) -C prefill_v7 CUDA_HOME="$(CUDA_HOME)" NVCC="$(NVCC)" $(SUB_EXTRA) $(PREFILL_TEST_ENGINE) build/test_prefill_v7
 	$(MAKE) build/test_decode_moe_wht
 	$(MAKE) build/test_edv_moe
 	$(MAKE) build/test_compact_expert_scales
@@ -571,6 +584,7 @@ test-host-horizon-variant: | build
 	@echo "[NOT RUN] test_spec_horizon_host with $(HORIZON_VARIANT_FLAGS): built only (default-model goldens)"
 
 test-host: build/host/test_router_rows build/test_z2b_mxfp8_codec_host build/host/test_wide_copy build/host/test_remote_kv_cache
+	$(CXX) $(HOST_TEST_CXXFLAGS) -DKIMI_PREFILL_KDA_L2=1 -DKIMI_PREFILL_KDA_L2_CHECK=1 $(EXTRA_CXXFLAGS) -fsyntax-only bench/test_kda_wy_range_host.cpp
 	$(MAKE) -C spec_boost_v7 test_host HOST_STUBS=1
 	$(MAKE) -C dspark_tree test_host HOST_STUBS=1
 	$(MAKE) -C sched_v7 test_host

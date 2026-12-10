@@ -883,6 +883,11 @@ static size_t calc_v7_fixed_scratch_bytes(const PrefillV7Config& cfg, uint32_t m
          + est_moe_sign_bytes
          + shk2_bytes
          + kimi_v7::KdaWyScratch::total_bytes()
+#if KIMI_PREFILL_KDA_L2_CHECK && KIMI_PREFILL_SUPERCHUNK
+         + kimi_v7::KdaWyCheck::bytes(cfg.capacity())  // super-chunk passes replay up to capacity() rows
+#elif KIMI_PREFILL_KDA_L2_CHECK
+         + kimi_v7::KdaWyCheck::bytes(cfg.max_chunk_m)
+#endif
          + est_mla_bytes
          + est_bounds_bytes
          + est_su_bytes
@@ -1317,6 +1322,9 @@ bool PrefillV7Workspace::alloc_scratches(uint32_t mla_hgrp, size_t est_moe_sign_
 #endif
         !shk2_sc.alloc() ||
         !kda_sc.alloc() ||
+#if KIMI_PREFILL_KDA_L2_CHECK
+        !kda_check.alloc(capacity, cfg.check_rank) ||
+#endif
         !kimi_v7::alloc_flash_mla_v7_scratch(mla_sc, capacity, mla_hgrp) ||
         !dsa_sc.alloc(cfg.dsa_slab_m, cfg.max_kv_len, cfg.dsa_wave_pages) ||
         cudaMalloc(&d_dsa_bounds, dsa_bounds_bytes) != cudaSuccess ||
@@ -1336,6 +1344,16 @@ bool PrefillV7Workspace::alloc_scratches(uint32_t mla_hgrp, size_t est_moe_sign_
         free();
         return false;
     }
+
+#if KIMI_PREFILL_KDA_L2
+    if (seq_parallel_bank) {
+        for (auto& pair : kda_h1_time) {
+            for (auto& event : pair) {
+                if (cudaEventCreate(&event) != cudaSuccess) { free(); return false; }
+            }
+        }
+    }
+#endif
 
     // Required, not optional: whether a pass may merge (one-pass C=1 prefill) depends on it, and every rank must
     // decide that alike, so a rank without it fails the workspace (an agreed failure) instead of planning alone.
@@ -1437,6 +1455,14 @@ void PrefillV7Workspace::free() {
     std::memset(moe_sign_cache_mask,  0, sizeof(moe_sign_cache_mask));
     shk2_sc.free();
     kda_sc.free();
+#if KIMI_PREFILL_KDA_L2
+    for (auto& pair : kda_h1_time)
+        for (auto& event : pair)
+            if (event) { cudaEventDestroy(event); event = nullptr; }
+#endif
+#if KIMI_PREFILL_KDA_L2_CHECK
+    kda_check.free();
+#endif
     kimi_v7::free_flash_mla_v7_scratch(mla_sc);
     dsa_sc.free();
     if (d_dsa_bounds)        { cudaFree(d_dsa_bounds);        d_dsa_bounds        = nullptr; }
@@ -1487,6 +1513,11 @@ size_t PrefillV7Workspace::total_bytes() const {
          + moe_sign_cache_bytes
          + shk2_sc.total_bytes
          + kimi_v7::KdaWyScratch::total_bytes()
+#if KIMI_PREFILL_KDA_L2_CHECK && KIMI_PREFILL_SUPERCHUNK
+         + kimi_v7::KdaWyCheck::bytes(cfg.capacity())  // super-chunk passes replay up to capacity() rows
+#elif KIMI_PREFILL_KDA_L2_CHECK
+         + kimi_v7::KdaWyCheck::bytes(cfg.max_chunk_m)
+#endif
          + mla_sc.total_bytes
          + dsa_bytes
          + dsa_bounds_bytes
@@ -2561,6 +2592,9 @@ struct PrefillChunk {
     // Construction records the first profiling event after chunk setup.
     std::optional<StageTimer> tmr{};
     uint32_t bank_cnt = 0u;
+#if KIMI_PREFILL_KDA_L2
+    uint32_t timed_h1_count = 0;
+#endif
     uint32_t kda_idx  = 0u;
     uint32_t mla_idx  = 0u;
     bool               pp_next_preloaded = false;
@@ -4418,8 +4452,57 @@ struct PrefillChunk {
         return ck;
     }
 
+#if KIMI_PREFILL_KDA_L2
+    bool run_kda_range(const kimi::LoadedLayer& L, uint32_t idx, uint32_t rows,
+                       const kimi_v7::KdaWyCheckpoints& ck, kimi_v7::KdaWyRange range) {
+        constexpr size_t hist = 3u * KIMI_KDA_OUT_TP6;
+        auto launch = [&](float* state, __nv_bfloat16* ch, __nv_bfloat16* out, uint8_t* fp8,
+                          uint8_t* scales, const kimi_v7::KdaWyCheckpoints& cps, kimi_v7::KdaWyRange r) {
+            return kimi_v7::launch_kda_wy_prefill_v7(
+                ws.q_raw, ws.k_raw, ws.v_raw, ws.g_raw, ws.fb_out, ws.b_out,
+                L.conv_q, L.conv_k, L.conv_v, L.dt_bias, L.a_log, L.o_norm, ch, ch + hist, ch + 2 * hist,
+                state, out, fp8, scales, rows, ws.kda_sc, st, kda_inter48_ovr, cps.n ? &cps : nullptr, r);
+        };
+        float* state = args.kda_states[idx];
+        auto* ch = args.conv_hist[idx];
+#if KIMI_PREFILL_KDA_L2_CHECK
+        constexpr size_t state_bytes = KIMI_HEADS_TP6 * KIMI_HEAD_DIM * KIMI_HEAD_DIM * sizeof(float);
+        auto& ref = ws.kda_check;
+        if (range.begin == 0) {
+            ref.ck.n = ck.n;
+            for (uint32_t i = 0; i < ck.n; ++i) ref.ck.rows[i] = ck.rows[i];
+            if (cudaMemcpyAsync(ref.state, state, state_bytes, cudaMemcpyDeviceToDevice, st) != cudaSuccess ||
+                cudaMemcpyAsync(ref.hist, ch, 3 * hist * 2, cudaMemcpyDeviceToDevice, st) != cudaSuccess ||
+                !launch(ref.state, ref.hist, ref.out, ref.fp8, ref.scales, ref.ck,
+                        {0, 0, kimi_v7::KDA_WY_MAX_SUB})) return false;
+        }
+#endif
+        if (args.kda_wy_reference) range.slab = kimi_v7::KDA_WY_MAX_SUB;
+        if (!launch(state, ch, ws.attn_out, ws.attn_fp8, ws.attn_sc, ck, range)) return false;
+#if KIMI_PREFILL_KDA_L2_CHECK
+        uint32_t end = range.end ? range.end : rows;
+        size_t off = size_t(range.begin) * KIMI_KDA_OUT_TP6;
+        size_t n = size_t(end - range.begin) * KIMI_KDA_OUT_TP6;
+        if (!ref.compare(ref.out + off, ws.attn_out + off, n * 2, st) ||
+            !ref.compare(ref.fp8 + off, ws.attn_fp8 + off, n, st) ||
+            !ref.compare(ref.scales + off / 32, ws.attn_sc + off / 32, n / 32, st)) return false;
+        if (end == rows) {
+            for (uint32_t i = 0; i < ck.n; ++i)
+                if (!ref.compare(ref.ck.state[i], ck.state[i], state_bytes, st) ||
+                    !ref.compare(ref.ck.conv[i], ck.conv[i], 3 * hist * 2, st)) return false;
+            return ref.compare(ref.state, state, state_bytes, st) && ref.compare(ref.hist, ch, 3 * hist * 2, st);
+        }
+#endif
+        return true;
+    }
+#endif
+
     KimiFastStatus run_attn_core(const kimi::LoadedLayer& L, uint32_t l, uint32_t sub_m,
-                                 uint32_t kv_start_pos, uint32_t kda_idx, uint32_t mla_idx) {
+                                 uint32_t kv_start_pos, uint32_t kda_idx, uint32_t mla_idx
+#if KIMI_PREFILL_KDA_L2
+                                 , kimi_v7::KdaWyRange range = {}
+#endif
+                                 ) {
         const uint32_t sub_tot_kv = kv_start_pos + sub_m;
         bool ok = true;
         if (!L.is_mla) {
@@ -4427,15 +4510,21 @@ struct PrefillChunk {
                 drain_all();
                 return KIMI_FAST_ERR_INVALID_ARG;
             }
+#if !KIMI_PREFILL_KDA_L2
             __nv_bfloat16* ch = args.conv_hist[kda_idx];
+#endif
             const kimi_v7::KdaWyCheckpoints ckpts = layer_kda_ckpts(kda_idx);
             tmr->record(prof ? prof->ms_kda_core : dummy_ms, [&]() {
+#if KIMI_PREFILL_KDA_L2
+                ok = run_kda_range(L, kda_idx, sub_m, ckpts, range);
+#else
                 ok = kimi_v7::launch_kda_wy_prefill_v7(
                     ws.q_raw, ws.k_raw, ws.v_raw, ws.g_raw, ws.fb_out, ws.b_out,
                     L.conv_q, L.conv_k, L.conv_v, L.dt_bias, L.a_log, L.o_norm,
                     ch, ch + 3u * 2048u, ch + 6u * 2048u,
                     args.kda_states[kda_idx], ws.attn_out, ws.attn_fp8, ws.attn_sc,
                     sub_m, ws.kda_sc, st, kda_inter48_ovr, ckpts.n > 0u ? &ckpts : nullptr);
+#endif
             });
             if (!ok) return fail_cuda("kda_wy", l);
             return KIMI_FAST_OK;
@@ -4862,7 +4951,14 @@ struct PrefillChunk {
                 pp_proj_cache = {};
             }
 
+#if KIMI_PREFILL_KDA_L2
+            const bool split_kda = !args.kda_wy_reference && !L.is_mla && kda_inter48_ovr && kda_idx < KIMI_NUM_KDA_LAYERS &&
+                kimi_v7::kda_wy_cut_valid(pp_M0, args.kda_ckpt_rows, args.kda_ckpt_count);
+            KimiFastStatus cst = run_attn_core(L, l, M, start_pos, kda_idx, mla_idx,
+                                              {0, split_kda ? pp_M0 : M});
+#else
             KimiFastStatus cst = run_attn_core(L, l, M, start_pos, kda_idx, mla_idx);
+#endif
             if (cst != KIMI_FAST_OK) return cst;
             if (!L.is_mla) kda_idx++; else mla_idx++;
 
@@ -4900,6 +4996,19 @@ struct PrefillChunk {
             });
             if (!normalize_pp_mlp_half(layer, 0u, rt_local)) return fail_cuda("pp_mlp_norm_h0", l);
 
+#if KIMI_PREFILL_KDA_L2
+            // H0 uses the dedicated projection and norm buffers while H1 consumes raw KDA inputs.
+            if (split_kda) {
+                const uint32_t idx = kda_idx - 1;
+                const auto& events = ws.kda_h1_time[idx];
+                if (prof && cudaEventRecord(events[0], st) != cudaSuccess) return fail_cuda("kda_h1_begin", l);
+                if (!run_kda_range(L, idx, M, layer_kda_ckpts(idx), {pp_M0, M})) return fail_cuda("kda_h1", l);
+                if (prof) {
+                    if (cudaEventRecord(events[1], st) != cudaSuccess) return fail_cuda("kda_h1_end", l);
+                    ++timed_h1_count;
+                }
+            }
+#endif
             // Step 3 (st, concurrent with Step 2!): o_proj(H1) -> ev_pp_c
             tmr->record(prof ? prof->ms_oproj : dummy_ms, [&]() {
                 const uint8_t* a_f8_h1 = ws.attn_fp8 + uint64_t(pp_M0) * 2048ull;
@@ -6031,6 +6140,20 @@ struct PrefillChunk {
             if (args.comm_mem->rank == 0u)
                 std::fprintf(stderr, "[down-check] chunk rejected by %.0f ranks\n", failed_ranks);
             return KIMI_FAST_ERR_CUDA;
+        }
+#endif
+#if KIMI_PREFILL_KDA_L2_CHECK
+        if (++ws.kda_check.steps % 64 == 0 && !ws.kda_check.report("periodic"))
+            return fail_cuda("kda_check_read", args.num_layers);
+#endif
+#if KIMI_PREFILL_KDA_L2
+        for (uint32_t i = 0; i < timed_h1_count; ++i) {
+            float ms = 0;
+            const auto& events = ws.kda_h1_time[i];
+            if (cudaEventElapsedTime(&ms, events[0], events[1]) != cudaSuccess)
+                return fail_cuda("kda_h1_time", args.num_layers);
+            prof->ms_kda_core += ms;
+            ++prof->kda_split_layers;
         }
 #endif
         const double total_prof_ms = tmr->collect_all_ms();

@@ -4,6 +4,12 @@
 #include "kda_wy_v7.cuh"
 #include "../include/kimi_ptx.cuh"
 #include <math.h>
+#if KIMI_PREFILL_KDA_L2
+#include <algorithm>
+#endif
+#if KIMI_PREFILL_KDA_L2_CHECK
+#include <cstdio>
+#endif
 
 namespace kimi_v7 {
 
@@ -41,6 +47,67 @@ void KdaWyScratch::free() {
     fr(q_prep); fr(k_prep); fr(v_prep); fr(g_log); fr(rate_prep);
     fr(w_buf); fr(u_buf); fr(p_buf); fr(k_dec); fr(q_dec); fr(exp_g63); fr(y_tmp);
 }
+
+#if KIMI_PREFILL_KDA_L2_CHECK
+static constexpr size_t state_elems = KIMI_HEADS_TP6 * KIMI_HEAD_DIM * KIMI_HEAD_DIM;
+static constexpr size_t hist_elems = 9u * KIMI_KDA_OUT_TP6;
+
+static constexpr size_t counter_bytes = sizeof(float4);  // The inter64 state uses float4 loads and stores.
+
+size_t KdaWyCheck::bytes(uint32_t rows) {
+    return counter_bytes + (1 + KDA_WY_MAX_CKPTS) * (state_elems * 4 + hist_elems * 2)
+         + size_t(rows) * KIMI_KDA_OUT_TP6 * 3 + size_t(rows) * (KIMI_KDA_OUT_TP6 / 32);
+}
+
+bool KdaWyCheck::alloc(uint32_t rows, uint32_t rank_id) {
+    free();
+    if (cudaMalloc(&diff, bytes(rows)) != cudaSuccess) return false;
+    rank = rank_id;
+    state = reinterpret_cast<float*>(reinterpret_cast<uint8_t*>(diff) + counter_bytes);
+    hist = reinterpret_cast<__nv_bfloat16*>(state + (1 + KDA_WY_MAX_CKPTS) * state_elems);
+    for (uint32_t i = 0; i < KDA_WY_MAX_CKPTS; ++i) {
+        ck.state[i] = state + (1 + i) * state_elems;
+        ck.conv[i] = hist + (1 + i) * hist_elems;
+    }
+    out = hist + (1 + KDA_WY_MAX_CKPTS) * hist_elems;
+    fp8 = reinterpret_cast<uint8_t*>(out + size_t(rows) * KIMI_KDA_OUT_TP6);
+    scales = fp8 + size_t(rows) * KIMI_KDA_OUT_TP6;
+    return cudaMemset(diff, 0, sizeof(*diff)) == cudaSuccess && cudaDeviceSynchronize() == cudaSuccess;
+}
+
+static __global__ void count_wy_diff(const uint8_t* a, const uint8_t* b, size_t n,
+                                     unsigned long long* total) {
+    unsigned count = 0;
+    for (size_t i = blockIdx.x * blockDim.x + threadIdx.x; i < n; i += gridDim.x * blockDim.x)
+        count += a[i] != b[i];
+    for (int delta = 16; delta; delta /= 2)
+        count += __shfl_down_sync(0xffffffffu, count, delta);
+    if ((threadIdx.x & 31u) == 0 && count) atomicAdd(total, (unsigned long long)count);
+}
+
+bool KdaWyCheck::compare(const void* ref, const void* got, size_t n, cudaStream_t stream) {
+    count_wy_diff<<<128, 256, 0, stream>>>(static_cast<const uint8_t*>(ref),
+        static_cast<const uint8_t*>(got), n, diff);
+    return cudaGetLastError() == cudaSuccess;
+}
+
+bool KdaWyCheck::report(const char* phase) const {
+    unsigned long long count = 0;
+    bool ok = cudaMemcpy(&count, diff, sizeof(count), cudaMemcpyDeviceToHost) == cudaSuccess;
+    if (rank == 0 || count || !ok)
+        std::fprintf(stderr, "[kda-l2-check] rank=%u %s steps=%llu byte_mismatches=%llu read_ok=%d\n",
+                     rank, phase, steps, count, int(ok));
+    return ok;
+}
+
+void KdaWyCheck::free() {
+    if (diff) {
+        if (steps) report("teardown");
+        cudaFree(diff);
+    }
+    *this = {};
+}
+#endif
 
 namespace {
 
@@ -1745,9 +1812,25 @@ bool launch_kda_wy_prefill_v7(
     __nv_bfloat16* conv_hist_q, __nv_bfloat16* conv_hist_k, __nv_bfloat16* conv_hist_v,
     float* kda_state,
     __nv_bfloat16* out_bf16, uint8_t* out_fp8, uint8_t* out_fp8_scales,
-    uint32_t M, KdaWyScratch& sc, cudaStream_t stream,
-    int inter48_override, const KdaWyCheckpoints* ckpts)
+    uint32_t M,
+#if KIMI_PREFILL_KDA_L2
+    KdaWyScratch& storage,
+#else
+    KdaWyScratch& sc,
+#endif
+    cudaStream_t stream,
+    int inter48_override, const KdaWyCheckpoints* ckpts
+#if KIMI_PREFILL_KDA_L2
+    , KdaWyRange range
+#endif
+    )
 {
+#if KIMI_PREFILL_KDA_L2
+    // Intra finishes reading normalized Q before inter writes Y on the same stream.
+    // Reuse its cache lines in the smaller slabs. Keep the 384-row reference layout.
+    KdaWyScratch sc = storage;
+    if (inter48_override != 0 && range.slab < KDA_WY_MAX_SUB) sc.y_tmp = sc.q_prep;
+#endif
     if (M == 0u || !sc.q_prep || !sc.w_buf || !kda_wy_ckpts_valid(ckpts, M)) return false;
     const bool want_inter48 = inter48_override != 0;
     const bool use_inter48  = want_inter48 && (KIMI_HEADS_TP6 == 16u) && (KIMI_HEAD_DIM == 128u);
@@ -1755,9 +1838,18 @@ bool launch_kda_wy_prefill_v7(
 
     const uint32_t n_ckpt = ckpts ? ckpts->n : 0u;
     uint32_t next_ckpt = 0u;
+#if KIMI_PREFILL_KDA_L2
+    const uint32_t stop = range.end ? range.end : M;
+    const uint32_t slab = use_inter48 ? range.slab : KDA_WY_MAX_SUB;
+    if (!kda_wy_range_valid(range, M, use_inter48, ckpts)) return false;
+    while (next_ckpt < n_ckpt && ckpts->rows[next_ckpt] <= range.begin) ++next_ckpt;
+    for (uint32_t off = range.begin, M_sub = 0; off < stop; off += M_sub) {
+        uint32_t end = off + std::min(slab, stop - off);
+#else
     for (uint32_t off = 0u, M_sub = 0u; off < M; off += M_sub) {
         // A slab ends at KDA_WY_MAX_SUB rows, at the call end, or at the next interior checkpoint.
         uint32_t end = (off + KDA_WY_MAX_SUB <= M) ? off + KDA_WY_MAX_SUB : M;
+#endif
         if (next_ckpt < n_ckpt && ckpts->rows[next_ckpt] < end) end = ckpts->rows[next_ckpt];
         M_sub = end - off;
         uint32_t n_chk = (M_sub + KDA_WY_CHUNK - 1u) / KDA_WY_CHUNK;
@@ -1806,6 +1898,9 @@ bool launch_kda_wy_prefill_v7(
         }
     }
 
+#if KIMI_PREFILL_KDA_L2
+    if (stop < M) return true;
+#endif
     kda_wy_update_conv_hist_kernel<<<KIMI_KDA_OUT_TP6 / 256u, 256, 0, stream>>>(
         q_raw, k_raw, v_raw, conv_hist_q, conv_hist_k, conv_hist_v, M);
     return cudaGetLastError() == cudaSuccess;

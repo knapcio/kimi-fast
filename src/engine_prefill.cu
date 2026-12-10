@@ -246,6 +246,9 @@ bool KimiEngine::ensure_pf_v7_ws() {
     pcfg.rdma_enabled          = rdma_enabled;
     pcfg.tp6_sharded_moe_dense = tp6_sharded_moe_dense;
     pcfg.need_dspark_taps      = has_dspark_loaded();
+#if KIMI_PREFILL_KDA_L2_CHECK
+    pcfg.check_rank = cfg.rank;
+#endif
     pcfg.world_size            = cfg.world_size;
     pcfg.sharded_kv_bulk_tmp   = sharded_kv;
 #if KIMI_PREFILL_SUPERCHUNK
