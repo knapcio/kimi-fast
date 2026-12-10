@@ -453,8 +453,7 @@ uint32_t& switch_field(StartupDigest& d, int f) {
 }
 
 void test_switch_bit_table() {
-    std::printf("[TEST] StartupDigest bit table: every switch has its own bits and its fingerprint property
-");
+    std::printf("[TEST] StartupDigest bit table: every switch has its own bits and its fingerprint property\n");
     const SwitchBits table[] = {
         {"enable_dspark", 0, kimi::kStartupConfigEnableDspark, 0},
         {"KIMI_REMOTE_KV_CACHE", 0, kimi::kStartupConfigRemoteKvCache, 0},
