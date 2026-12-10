@@ -7,6 +7,7 @@
 #pragma once
 
 #include "cold_prefix.h"
+#include "sched_policy.h"
 #include "sched_page.h"
 #include "../include/kimi_fast.h"
 #include "../ctx_v6/kimi_ctx_v6.h"
@@ -58,26 +59,27 @@ extern "C" {
 #define KIMI_WIDE_COPY_GATE 1
 #endif
 // Scheduler policy switches (compile time, default 0). Each sets its own bit of SCHED_V7_POLICY_SWITCH_MASK, which
-// enters the version above bit 8, so every combination of switches has its own version and the all-off build keeps 8 / 9.
-// Bit 0, KIMI_REPL_HEAD_DEMOTE: migrate cached replicated heads after release and require owner-local capacity for
+// enters the version above bit 8 (sched_policy.h), so every combination of switches has its own version and the
+// all-off build keeps 8 / 9.
+// KIMI_REPL_HEAD_DEMOTE (bit 0): migrate cached replicated heads after release and require owner-local capacity for
 // long heads.
 #ifndef KIMI_REPL_HEAD_DEMOTE
 #define KIMI_REPL_HEAD_DEMOTE 0
 #endif
-// Bit 1, KIMI_PARTIAL_TIP_CACHE: retain up to four released partial pages and their exact recurrent state for
+// KIMI_PARTIAL_TIP_CACHE (bit 1): retain up to four released partial pages and their exact recurrent state for
 // follow-up requests.
 #ifndef KIMI_PARTIAL_TIP_CACHE
 #define KIMI_PARTIAL_TIP_CACHE 0
 #endif
-// Bit 2, KIMI_COALESCE_COLD_PREFIX (default in cold_prefix.h): acquire deferral and requested interior KDA checkpoints
-// are collective decisions.
-#define SCHED_V7_POLICY_SWITCH_MASK (((KIMI_REPL_HEAD_DEMOTE) ? 1u : 0u) | ((KIMI_PARTIAL_TIP_CACHE) ? 2u : 0u) | \
-                                     ((KIMI_COALESCE_COLD_PREFIX) ? 4u : 0u))
-// Bit 3, the run-time KV admission cap (KimiFastInitOptions.kv_admission_cap, kimi-serve --kv-admission-cap; default
-// off): native acquire guarantees KV growth through the request budget, including restore peaks. The engine reports
-// sched_v7_decision_policy_version(cap), which adds this bit to the compiled mask.
-#define SCHED_V7_POLICY_KV_ADMISSION_CAP 8u
-#define SCHED_V7_DECISION_POLICY_VERSION_MASK(mask) (((KIMI_WIDE_COPY_GATE) ? 8u : 9u) + ((mask) << 8u))
+// KIMI_COALESCE_COLD_PREFIX (bit 2, default in cold_prefix.h): acquire deferral and requested interior KDA
+// checkpoints are collective decisions.
+#define SCHED_V7_POLICY_SWITCH_MASK (((KIMI_REPL_HEAD_DEMOTE) ? SCHED_V7_POLICY_REPL_HEAD_DEMOTE : 0u) |       \
+                                     ((KIMI_PARTIAL_TIP_CACHE) ? SCHED_V7_POLICY_PARTIAL_TIP_CACHE : 0u) |     \
+                                     ((KIMI_COALESCE_COLD_PREFIX) ? SCHED_V7_POLICY_COALESCE_COLD_PREFIX : 0u))
+// Bit 3 (SCHED_V7_POLICY_KV_ADMISSION_CAP) is the run-time KV admission cap (KimiFastInitOptions.kv_admission_cap,
+// kimi-serve --kv-admission-cap; default off): native acquire guarantees KV growth through the request budget,
+// including restore peaks. The engine reports sched_v7_decision_policy_version(cap), which adds it to the mask.
+#define SCHED_V7_DECISION_POLICY_VERSION_MASK(mask) SCHED_V7_POLICY_VERSION(KIMI_WIDE_COPY_GATE, (mask))
 #define SCHED_V7_DECISION_POLICY_VERSION SCHED_V7_DECISION_POLICY_VERSION_MASK(SCHED_V7_POLICY_SWITCH_MASK)
 //
 // One prefill pass per follow-up turn (compile time, `-DKIMI_PREFILL_ONE_PASS=0|1`, default 1; prefill_plan.h).

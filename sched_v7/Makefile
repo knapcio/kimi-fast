@@ -33,8 +33,8 @@ FORCE:
 
 all: lib test
 
-# sched_v7.h includes cold_prefix.h.
-$(OBJS) test_sched_v7: cold_prefix.h
+# sched_v7.h includes cold_prefix.h and sched_policy.h.
+$(OBJS) test_sched_v7 test_onepass_sched_host test_repl_head_sched_host: cold_prefix.h sched_policy.h
 
 lib: libkimi_sched_v7.a
 
@@ -88,7 +88,7 @@ test_repl_head_sched_host: test_repl_head_sched_host.cpp libkimi_sched_v7.a $(FL
 ifeq ($(HOST_STUBS),1)
 # Compile the production page allocator, radix cache and scheduler with device calls trapped.
 test_kv_admission_cpu: test_repl_head_sched_host.cpp seq_pool.cpp prefix_cache.cpp batch_sched.cpp \
-                       test_cuda_stubs.h sched_internal.h sched_v7.h sched_page.h cold_prefix.h $(FLAGS_STAMP)
+                       test_cuda_stubs.h sched_internal.h sched_v7.h sched_page.h cold_prefix.h sched_policy.h $(FLAGS_STAMP)
 	$(HOST_CXX) $(HOST_CXXFLAGS) -I../spec_boost_v7/host_stubs -D__host__= -D__device__= \
 	    -include test_cuda_stubs.h $(filter %.cpp,$^) -o $@
 

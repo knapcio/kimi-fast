@@ -12,11 +12,15 @@
 //      KIMIV807 input of the previous layout), and pass count / band, horizon model and every startup-only field leave
 //      it unchanged; the Q14.17 decode MoE Down build switch (config_flags bit 7) changes it.
 //   5. Mismatch report: names exactly the differing fields.
+//   6. Serving switches: every scheduler policy switch has its own bit of the decision-policy version, every
+//      combination of them and of the wide-copy gate gives its own version, the all-off build keeps 8 / 9, and the
+//      partial-tip cache's use_prefill_v7 bit is free in the release digest and enters the NVMe fingerprint.
 //
 // Build: make build/test_startup_digest_host (no CUDA toolkit required).
 #include "startup_digest.h"
 #include "remote_kv_cache.h"
 #include "kimi_nvme_cache.h"
+#include "sched_policy.h"
 
 #include <cmath>
 #include <cstdint>
@@ -294,8 +298,16 @@ void test_fingerprint_invariance() {
              d.horizon_turbo_step_ms_bits = fbits(69.4f);
              d.horizon_turbo_row_ms_bits = fbits(3.3f);
          }},
-        {"cold-prefix admission", [](StartupDigest& d) { d.sched_policy_version = 112u; }},
-        {"cold-prefix admission without wide copy gate", [](StartupDigest& d) { d.sched_policy_version = 113u; }},
+        {"cold-prefix admission", [](StartupDigest& d) {
+             d.sched_policy_version = SCHED_V7_POLICY_VERSION(1u, SCHED_V7_POLICY_COALESCE_COLD_PREFIX);
+         }},
+        {"cold-prefix admission without wide copy gate", [](StartupDigest& d) {
+             d.sched_policy_version = SCHED_V7_POLICY_VERSION(0u, SCHED_V7_POLICY_COALESCE_COLD_PREFIX);
+         }},
+        {"head demotion and KV admission cap", [](StartupDigest& d) {
+             d.sched_policy_version = SCHED_V7_POLICY_VERSION(
+                 1u, SCHED_V7_POLICY_REPL_HEAD_DEMOTE | SCHED_V7_POLICY_KV_ADMISSION_CAP);
+         }},
         {"scheduler policy 2", [](StartupDigest& d) { d.sched_policy_version = 2u; }},
         {"logical context 1M", [](StartupDigest& d) {
              d.max_context_tokens = 1048576u;
@@ -453,6 +465,48 @@ void test_mismatch_report() {
 
 }  // namespace
 
+// The use_prefill_v7 bits a release engine can set (agree_startup_digest): bit 0 prefill v7, bit 1 one-pass plan,
+// bits 5..7, the peer-buffer MiB in bits 8..15, bits 16..21, 25..28, 30 and 31.
+constexpr uint32_t kReleasePrefillV7Bits = 1u | (1u << 1) | (7u << 5) | (0xFFu << 8) | (0x3Fu << 16) | (15u << 25) |
+                                           (1u << 30) | (1u << 31);
+
+void test_serving_switch_bits() {
+    std::printf("[TEST] Serving switches: own policy bits, distinct versions, all-off build unchanged\n");
+    const uint32_t bits[] = {SCHED_V7_POLICY_REPL_HEAD_DEMOTE, SCHED_V7_POLICY_PARTIAL_TIP_CACHE,
+                             SCHED_V7_POLICY_COALESCE_COLD_PREFIX, SCHED_V7_POLICY_KV_ADMISSION_CAP};
+    uint32_t seen = 0u;
+    for (uint32_t b : bits) {
+        CHECK(b != 0u && (b & (b - 1u)) == 0u, "policy bit 0x%x is not a single bit", b);
+        CHECK((seen & b) == 0u, "policy bit 0x%x is shared by two switches", b);
+        seen |= b;
+    }
+    CHECK(seen == SCHED_V7_POLICY_ALL_BITS, "SCHED_V7_POLICY_ALL_BITS 0x%x != union 0x%x", SCHED_V7_POLICY_ALL_BITS,
+          seen);
+    CHECK(SCHED_V7_POLICY_VERSION(1u, 0u) == 8u && SCHED_V7_POLICY_VERSION(0u, 0u) == 9u,
+          "the all-off build must keep decision policy 8 (wide-copy gate on) / 9 (off)");
+    uint32_t versions[2u * (SCHED_V7_POLICY_ALL_BITS + 1u)] = {};
+    uint32_t n = 0u;
+    for (uint32_t gate = 0u; gate < 2u; gate++) {
+        for (uint32_t mask = 0u; mask <= SCHED_V7_POLICY_ALL_BITS; mask++) {
+            const uint32_t v = SCHED_V7_POLICY_VERSION(gate, mask);
+            CHECK(mask == 0u || v > 9u, "gate=%u mask=0x%x reuses an earlier policy version %u", gate, mask, v);
+            for (uint32_t i = 0u; i < n; i++) {
+                CHECK(versions[i] != v, "gate=%u mask=0x%x shares policy version %u", gate, mask, v);
+            }
+            versions[n++] = v;
+        }
+    }
+    const uint32_t tip = kimi::kStartupPrefillPartialTip;
+    CHECK(tip != 0u && (tip & (tip - 1u)) == 0u && (tip & kReleasePrefillV7Bits) == 0u,
+          "KIMI_PARTIAL_TIP_CACHE use_prefill_v7 bit 0x%x collides with a release bit", tip);
+    StartupDigest d = default_build_digest();
+    CHECK((d.use_prefill_v7 & ~kReleasePrefillV7Bits) == 0u, "the release digest sets an unlisted use_prefill_v7 bit");
+    const StartupDigest all_off = d;
+    d.use_prefill_v7 |= tip;
+    CHECK(!same_fingerprint_input(d, all_off), "the partial-tip bit must enter the NVMe fingerprint");
+    CHECK(fingerprint_crc(all_off) == kDefaultFingerprintCrc, "the all-off fingerprint moved");
+}
+
 int main() {
     test_layout();
     test_pass_band_encoding();
@@ -463,6 +517,7 @@ int main() {
     test_cache_pool_tokens_transport_only();
     test_default_vs_variant_builds();
     test_mismatch_report();
+    test_serving_switch_bits();
     if (g_fail) {
         std::printf("test_startup_digest_host: %d check(s) FAILED\n", g_fail);
         return 1;
