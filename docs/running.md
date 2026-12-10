@@ -292,8 +292,8 @@ done
 
 ### Which commit was measured
 
-- The `v1.5.1` numbers were measured on commit `TBD-commit`. Build the `v1.5.1` tag with a plain `make`.
-- The commits between `TBD-commit` and the tag change documentation and the archived results only.
+- The `v1.5.1` numbers were measured on commit `9527655`. Build the `v1.5.1` tag with a plain `make`.
+- The commits between `9527655` and the tag change documentation and the archived results only.
 - The build switches of the release configuration are on by default in their own headers; nothing has to be passed
   to `make`. The opt-in `KIMI_WIDE_DECODE_FAST` is off by default and was off in the release measurement.
   `make 'EXTRA_CXXFLAGS=$(KIMI_ALL_OFF_FLAGS)'` builds the `v1.5.0` configuration of the same switches for A/B
@@ -370,7 +370,7 @@ scripts/cluster_6x.sh --config ~/kimi-cluster.conf start --turbo     # opt-in lo
 ```
 
 The API stays on rank 0's loopback. From another machine, use `ssh -L 8199:127.0.0.1:8199 node-0`.
-Our packed `v1.5.1` runs were healthy about `21–25 s` (default) and `TBD-boot-turbo-v151` (`--turbo`) after `start`.
+Our packed `v1.5.1` runs were healthy about `21–25 s` (default) and `about 23 s` (`--turbo`) after `start`.
 
 **Before it starts anything**, `start` checks all 6 nodes. Nothing starts if a check fails:
 
@@ -581,13 +581,13 @@ boot are in [benchmarks.md, section 7](benchmarks.md#7-reproduce-the-v151-runs).
 | Prefix caches | every request publishes | requests that commit a filtered draft row stop publishing |
 | Attention in prefill and decode | exact kernels | MLA on BF16 tensor cores; DSA scoring on tensor cores up to `65,536` local keys per rank |
 | `speedbench quick` (6× Spark, `v1.5.1`) | `35.21` tok/s, TTFT `479.5 ms` | `44.03` tok/s, TTFT `487.7 ms` |
-| Free RAM per node after boot | `5,846–7,177 MiB` (rank 0 lowest) | `TBD-memavail-turbo-v151` |
+| Free RAM per node after boot | `5,846–7,177 MiB` (rank 0 lowest) | `5,683-6,863 MiB per rank` |
 
 Where these numbers come from:
 
 - `speedbench quick`: `results/kimi_fast_v151_quick.json` and `results/kimi_fast_v151_turbo_quick.json`.
 - Free RAM after boot (`MemAvailable`), cluster time-to-healthy and the rank error counts: the live 6-node boot and
-  run logs of the `v1.5.1` (`TBD-commit`) benchmark runs. They are not stored in the `speedbench` JSON files.
+  run logs of the `v1.5.1` (`9527655`) benchmark runs. They are not stored in the `speedbench` JSON files.
 - Every protocol is described in [benchmarks.md](benchmarks.md).
 
 ### Default mode
@@ -665,12 +665,12 @@ On NVIDIA GB10, the Linux page cache and GPU memory share the same 128 GB LPDDR5
 - Keep a per-node `MemAvailable` watchdog floor (`>= 1.5–3.5 GiB`) so no Spark hits the kernel OOM killer.
 
 **What to expect after boot** with the recommended `v1.5.1` profile
-(`--max-model-len 1048576 --kv-cache-tokens 2097152 --max-batch-rows 4096 --spec-len 8`, 6× Spark, `TBD-commit`):
+(`--max-model-len 1048576 --kv-cache-tokens 2097152 --max-batch-rows 4096 --spec-len 8`, 6× Spark, `9527655`):
 
 | Mode | Free unified RAM per node |
 |---|---|
 | Default | **`5,846–7,177 MiB`** (rank 0: `5,846`; ranks 1 to 5: `6,901–7,177`) |
-| `--turbo` | **`TBD-memavail-turbo-v151`** |
+| `--turbo` | **`5,683-6,863 MiB per rank`** |
 
 These figures include the prefill replicas (`+3.30 GiB`/rank) and `92/92` decode MoE sign factoring
 (`15.39 MiB`/rank).

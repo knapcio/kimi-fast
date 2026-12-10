@@ -20,14 +20,14 @@ OpenAI API.
 - **35.2 tok/s** lossless on a single stream with thinking on (**44.0 tok/s** with `--turbo`), first token in
   **0.48 s**
 - **97.2 tok/s** steady-state decode in total when 16 requests run at once
-- Prompts are read at about **TBD-prefill-32k-v151 tok/s** (32K tokens), and a follow-up turn on a cached 128K prompt
+- Prompts are read at about **907.0 tok/s** (32K tokens), and a follow-up turn on a cached 128K prompt
   starts in about **1 s**
 - **1M tokens** of context per request (`2M` shared BF16 KV pool) with **5.7–7.0 GiB** free RAM per Spark
 - OpenAI-compatible API with streaming, reasoning and tool calls
 - A long prompt is read in chunks, so short requests, cancellations and health checks are served while it runs
 - Reproducible greedy output for a request that runs alone, under the conditions in
   [docs/quality.md](docs/quality.md#4-reproducibility)
-- The whole cluster boots in about **21–25 s** (**TBD-boot-turbo-v151** with `--turbo`)
+- The whole cluster boots in about **21–25 s** (**about 23 s** with `--turbo`)
 
 ## 🎛️ Two modes
 
@@ -36,14 +36,14 @@ OpenAI API.
 | **What it does** | Runs the model as is | Stores part of the weights in 4 and 6 bits, skips minor experts on draft tokens, uses BF16 wire for MoE all-reduce, runs attention on tensor cores and the prompt's KDA layers in FP16 |
 | **Output** | Unchanged | Can differ from the default mode |
 | **Speed, one stream** | 35.2 tok/s | 44.0 tok/s |
-| **Speed, 16 streams (steady state)** | 97.2 tok/s | TBD-turbo-ss-c16-v151 tok/s |
+| **Speed, 16 streams (steady state)** | 97.2 tok/s | 108.6 tok/s |
 
 **Default** never changes what the model would say. Draft tokens are always checked by the full model, and the
 compressed weights decode to exactly the same bytes. The precision the engine runs at is written down in the
 [precision contract](docs/quality.md).
 
-**`--turbo`** is opt-in and lossy. It passes the 30-question `speedbench` guard, finds the needle in `TBD-turbo-needle-v151`
-retrieval tests at 25K and 98K tokens, and matched `TBD-turbo-realmark-v151` of a long-context agentic
+**`--turbo`** is opt-in and lossy. It passes the 30-question `speedbench` guard, finds the needle in `5/5`
+retrieval tests at 32K and 127K tokens, and matched `100%` (at `41.1 tok/s`) of a long-context agentic
 [RealMark](docs/realmark.md) lane. That is
 not a full benchmark suite, so try it on your own tasks before you rely on it.
 
@@ -78,9 +78,9 @@ Default mode, one stream. The step is one verify of the draft tree; it produces 
 
 | context | 2.3K | 16K | 64K | 128K |
 |---|---:|---:|---:|---:|
-| **Step time** | TBD-step-2k3-v151 | TBD-step-16k-v151 | TBD-step-64k-v151 | TBD-step-128k-v151 |
+| **Step time** | 80.4 ms | 83.9 ms | 86.4 ms | 87.0 ms |
 
-A cold 32K-token prompt is read at TBD-prefill-32k-v151 tok/s. A follow-up turn on a cached prompt starts in about
+A cold 32K-token prompt is read at 907.0 tok/s. A follow-up turn on a cached prompt starts in about
 1 s.
 
 ## 🚀 Quick start

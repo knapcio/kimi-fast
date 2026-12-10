@@ -4,7 +4,7 @@ All notable milestones for `kimi-fast` are recorded here. Component measurements
 
 | Release | Date | Cold Boot (6× Spark) | 6× Spark `speedbench` (`ALL` med / geo) | Highlights |
 |---|---|---:|---:|---|
-| [v1.5.1](#v151-2026-12-10) | 2026-12-10 | `21–25 s` cluster to healthy (`TBD-boot-turbo-v151` `--turbo`) | **`35.21` / `35.63`** *(opt-in `--turbo`: **`44.03` / `44.43`**)* | First announced release after `v1.4.0` (includes `v1.5.0`). Faster lossless kernels as the default build (MLA key tiles and padded pitch, DSA key registers and score tree, union bitmap, KDA linear chain, exact decode / prefill KDA kernels, fused residual epilogues, drafter K/V in one call, tiled drafter attention, fused epilogues), local MLA mirror and slimmer collectives on the long-context path, short-prompt estimator prior up to `16,384` tokens, recommended k1p5-tuned public drafter, `--turbo` tensor-core MLA / DSA and FP16 prefill KDA; `quick` `+7.0%` over `v1.4.0` (`--turbo` `+7.3%`), steady `C=1..16` `40.9 / 55.6 / 68.8 / 89.1 / 97.2 tok/s`, RealMark lane 1 score `940.8` at `33.9 tok/s`; `30/30` guard in both modes; default-mode outputs identical to `v1.5.0` with the same drafter; startup agreement `KIMIV819` |
+| [v1.5.1](#v151-2026-12-10) | 2026-12-10 | `21–25 s` cluster to healthy (`about 23 s` `--turbo`) | **`35.21` / `35.63`** *(opt-in `--turbo`: **`44.03` / `44.43`**)* | First announced release after `v1.4.0` (includes `v1.5.0`). Faster lossless kernels as the default build (MLA key tiles and padded pitch, DSA key registers and score tree, union bitmap, KDA linear chain, exact decode / prefill KDA kernels, fused residual epilogues, drafter K/V in one call, tiled drafter attention, fused epilogues), local MLA mirror and slimmer collectives on the long-context path, short-prompt estimator prior up to `16,384` tokens, recommended k1p5-tuned public drafter, `--turbo` tensor-core MLA / DSA and FP16 prefill KDA; `quick` `+7.0%` over `v1.4.0` (`--turbo` `+7.3%`), steady `C=1..16` `40.9 / 55.6 / 68.8 / 89.1 / 97.2 tok/s`, RealMark lane 1 score `940.8` at `33.9 tok/s`; `30/30` guard in both modes; default-mode outputs identical to `v1.5.0` with the same drafter; startup agreement `KIMIV819` |
 | [v1.5.0](#v150-2026-12-10) | 2026-12-10 | `18–19 s` cluster to healthy (`15 s` `--turbo`) | **`33.25` / `33.50`** *(opt-in `--turbo`: **`41.06` / `40.83`**)* | Per-sequence drafter state (same-boot `T=0` A/A `30/30`), prefill that yields between chunks with shortest-remaining-first slices, one prefill pass per follow-up turn (first token after a cache hit `2.10 → 1.30 s` at `78K` cached + `522` fresh), remote-KV row cache (`5.9–7.6%` shorter long-context steps), wide-copy gate, replicated head pages kept for short requests, agreed recoverable failures, exact startup agreement (`KIMIV818`); steady `C=1..16` `36.7 / 53.5 / 67.2 / 87.3 / 95.3 tok/s`, load `C=16` `65.88 tok/s`, long-context decode `24.0 / 24.5 / 23.7 tok/s` at `32K / 64K / 128K`; `--turbo` `41.06 tok/s` `quick`, load `C=16` `71.43 tok/s`; `30/30` guard in both modes, `0/6` rank errors |
 | [v1.4.0](#v140-2026-12-09) | 2026-12-09 | `18–19 s` cluster to healthy (`16 s` `--turbo`) | **`32.90` / `32.85`** *(opt-in `--turbo`: **`41.02` / `40.11`**)* | Lossless `sm_121a` PDL on `M <= 16` graphed decode, HBM `comm_v5` control/credits + wider decode collectives (`c_ms` `16` CTAs / `50` rows, `c_attn` `12` CTAs, `c_aux` `25` rows), GB10 display carve-out arenas (`~11.2 GiB` cluster RAM reclaimed, `7.80–8.28 GiB`/node free), per-node priority captured graphs, DSpark Top-2 margin damped Newton-IRLS acceptance estimator, optional `CompactExpertScales` packs (`-1.63 GiB`/rank); `80.89 ms`/step (`-8.61 ms`, `+11.6%` lossless `quick`, faster than `v1.2.0 --turbo`), steady `C=1..16` `37.0 / 52.0 / 63.9 / 88.1 / 96.0 tok/s`, load `C=16` `67.48 tok/s` (`+8.9%`); `--turbo` wide W4A8/W6A8 verify + BF16-wire `c_ms` + EDV-aware horizon + `cudaMalloc` arenas (`41.02 tok/s` `quick`, `67.13 ms`/step, `97.7 tok/s` steady `C=16`, `72.30 tok/s` load `C=16`, `+27.2%`); `30/30` guard in both modes, `0/6` rank errors, `0` RoCE retrans |
 | [v1.3.0](#v130-2026-12-09) | 2026-12-09 | `20.8 s` cluster to healthy (`19.4 s` `--turbo`) | **`29.47` / `29.88`** *(opt-in `--turbo`: **`35.23` / `35.23`**)* | Lossless Z2B-MXFP8 dense decode weights (`490` tensors, `0`-ULP), on-chip prefill rebuild of compressed weights, draft-only `W6A8` DSpark layers (`-0.45 ms`/step), DSpark `w_fc` head compaction (`+550 MiB`/rank), adaptive `C=1` verify horizon, certified 64-token sub-page DSA pruning; `89.50 ms`/step (`-6.19 ms`), median TTFT `494.5 ms` (`-15.7 ms`), `128K` prefill within `0.3%` of `v1.2.0`, `speedbench load` ahead of `v1.2.0` at all `5` levels, steady-state `C=1..16` `-0.5%` to `+6.9%`, MemAvailable `6.66–7.55 GiB`/node; `--turbo` HYBRID `W4A8` / `W6A8` + Foveated-EDV MoE (`71.6 ms`/step at `C=1`); `30/30` guard in both modes, `0/6` rank errors |
@@ -37,7 +37,7 @@ All notable milestones for `kimi-fast` are recorded here. Component measurements
 | **`kimi-fast` `v1.5.0`** | **`18–19 s`** | **`33.25` / `33.50`** | `31.31` | **`33.62`** | `36.44` | **`39.94`** | `480.3 ms` / `633.3 ms` | **`30/30`** (`2/2` sent.) | [`kimi_fast_v150_quick.json`](results/kimi_fast_v150_quick.json) |
 | **`kimi-fast` `v1.5.0 --turbo`** *(opt-in, lossy)* | **`15 s`** | **`41.06` / `40.83`** | `38.13` | **`42.45`** | `45.11` | **`47.62`** | `480.0 ms` / **`624.3 ms`** | **`30/30`** (`2/2` sent.) | [`kimi_fast_v150_turbo_quick.json`](results/kimi_fast_v150_turbo_quick.json) |
 | **`kimi-fast` `v1.5.1`** | **`21–25 s`** | **`35.21` / `35.63`** | `33.53` | **`36.08`** | `39.90` | **`43.83`** | `479.5 ms` / `632.7 ms` | **`30/30`** (`2/2` sent.) | [`kimi_fast_v151_quick.json`](results/kimi_fast_v151_quick.json) |
-| **`kimi-fast` `v1.5.1 --turbo`** *(opt-in, lossy)* | **`TBD-boot-turbo-v151`** | **`44.03` / `44.43`** | **`41.21`** | **`47.51`** | **`49.12`** | **`48.09`** | `487.7 ms` / `634.6 ms` | **`30/30`** (`2/2` sent.) | [`kimi_fast_v151_turbo_quick.json`](results/kimi_fast_v151_turbo_quick.json) |
+| **`kimi-fast` `v1.5.1 --turbo`** *(opt-in, lossy)* | **`about 23 s`** | **`44.03` / `44.43`** | **`41.21`** | **`47.51`** | **`49.12`** | **`48.09`** | `487.7 ms` / `634.6 ms` | **`30/30`** (`2/2` sent.) | [`kimi_fast_v151_turbo_quick.json`](results/kimi_fast_v151_turbo_quick.json) |
 
 ---
 
@@ -53,7 +53,7 @@ Every other change is a compile-time switch: the switches listed below are on by
 with `-D<NAME>=0`; every other switch of the `v1.5.1` packages stays off ([docs/v151-switches.md](docs/v151-switches.md)).
 
 Every end-to-end number in "End-to-End Results" below was measured on `2026-12-10` on the same 6× DGX Spark cluster as
-`v1.4.0` and `v1.5.0`, from commit `TBD-commit`, with `Kimi-K3.1-Pro` `exlr8-k1p5`, the k1p5-tuned drafter for
+`v1.4.0` and `v1.5.0`, from commit `9527655`, with `Kimi-K3.1-Pro` `exlr8-k1p5`, the k1p5-tuned drafter for
 `v1.5.1` and the original drafter for the older builds. The numbers quoted with individual changes were measured on the
 same cluster on `2026-12-10` during development, each against a build without that change. Raw JSON:
 `results/kimi_fast_v151_*.json`; full tables: [docs/benchmarks.md](docs/benchmarks.md).
@@ -72,7 +72,7 @@ that `v1.4.0` tolerated now stop a rank or a request (from `v1.5.0`): a `rank{r}
 or validate fails `init`; `--verbs` needs exactly two `<dev>[:<gid>]` entries; a request whose `model` is not the served
 id gets `404`.
 
-### End-to-End Results (6× DGX Spark, `TBD-commit`)
+### End-to-End Results (6× DGX Spark, `9527655`)
 
 Against `v1.4.0`:
 
@@ -81,8 +81,8 @@ Against `v1.4.0`:
 | `speedbench quick` median / geomean, default | `32.90` / `32.85` tok/s | **`35.21` / `35.63` tok/s** | `+7.0%` / `+8.5%` |
 | `speedbench quick` first token, median | `479.2 ms` | **`479.5 ms`** | `+0.1%` |
 | `speedbench quick` median / geomean, `--turbo` | `41.02` / `40.11` tok/s | **`44.03` / `44.43` tok/s** | `+7.3%` / `+10.8%` |
-| Cold prefill at `32K` (`speedbench longctx`) | `875.7 tok/s` | **`TBD-prefill-32k-v151`** | `TBD-prefill-32k-diff` |
-| Decode after a cold `32K` prompt | `21.2 tok/s` | **`TBD-decode-32k-v151`** | `TBD-decode-32k-diff` |
+| Cold prefill at `32K` (`speedbench longctx`) | `875.7 tok/s` | **`907.0`** | `+3.6%` |
+| Decode after a cold `32K` prompt | `21.2 tok/s` | **`31.5 tok/s`** | `+48.6%` |
 
 Against the previous build (`v1.5.0`), measured the same day (no `v1.4.0` number with the same method):
 
@@ -96,12 +96,12 @@ Against the previous build (`v1.5.0`), measured the same day (no `v1.4.0` number
 | RealMark lane 1 (`16` agentic tasks, context up to `105K`): score | `854.3` | **`940.8`** | `+10.1%` |
 | RealMark lane 1: decode | `29.7 tok/s` | **`33.9 tok/s`** | `+14.1%` |
 | RealMark lane 1: wall time | `552.5 s` | **`492.1 s`** | `-10.9%` |
-| One-stream step at `2.3K` context | `TBD-step-2k3-v150` | **`TBD-step-2k3-v151`** | `TBD-step-2k3-diff` |
-| One-stream step at `16K` context | `TBD-step-16k-v150` | **`TBD-step-16k-v151`** | `TBD-step-16k-diff` |
-| One-stream step at `64K` context | `TBD-step-64k-v150` | **`TBD-step-64k-v151`** | `TBD-step-64k-diff` |
-| One-stream step at `128K` context | `TBD-step-128k-v150` | **`TBD-step-128k-v151`** | `TBD-step-128k-diff` |
-| Copy task (verbatim copy, one stream) | `TBD-copy-v150` | **`TBD-copy-v151`** | `TBD-copy-diff` |
-| Needle retrieval | `TBD-needle-v150` | **`TBD-needle-v151`** | |
+| One-stream step at `2.3K` context | `87.6 ms` | **`80.4 ms`** | `-8.2%` |
+| One-stream step at `16K` context | `94.3 ms` | **`83.9 ms`** | `-11.0%` |
+| One-stream step at `64K` context | `96.5 ms` | **`86.4 ms`** | `-10.5%` |
+| One-stream step at `128K` context | `97.7 ms` | **`87.0 ms`** | `-11.0%` |
+| Copy task (verbatim copy, one stream) | `89.5-93.4 tok/s` | **`95.1-100.8 tok/s`** | `+7%` |
+| Needle retrieval | `5/5 at 31.9K and 126.9K tokens` | **`5/5 at 31.9K and 126.9K tokens`** | |
 | `MemAvailable` after boot, default mode | `6,353 MiB` (rank 0), `7,405–7,709 MiB` (ranks 1 to 5) | **`5,846 MiB` (rank 0), `6,901–7,177 MiB` (ranks 1 to 5)** | |
 
 - `speedbench quick` (`30` prompts + `2` sentinels, `160` tok, thinking on, `T=0`), default mode, `v1.5.1` per
@@ -111,9 +111,9 @@ Against the previous build (`v1.5.0`), measured the same day (no `v1.4.0` number
   previous build (`v1.5.0`) gave `41.06 tok/s`.
 - Quality guard: `30/30` for every build, in both modes. RealMark lane 1: `16/16` tasks and `100%` match for both
   builds.
-- `--turbo` on the final library: RealMark `TBD-turbo-realmark-v151`, cold prefill at `32K` `TBD-turbo-prefill-32k-v151`,
-  needle retrieval `TBD-turbo-needle-v151`.
-- Boot: about `21–25 s` from start to a healthy cluster in default mode (`TBD-boot-turbo-v151` with `--turbo`).
+- `--turbo` on the final library: RealMark `970.9, 41.1 tok/s, 473.4 s, 16/16, 100% match`, cold prefill at `32K` `917.9 tok/s`,
+  needle retrieval `5/5`.
+- Boot: about `21–25 s` from start to a healthy cluster in default mode (`about 23 s` with `--turbo`).
   Rank 0 has `5,846 MiB` available after boot, which is close to the engine's memory floor.
 - Steady-state decode (`probe_steady_state`) is the load metric of this release. The `speedbench load` figure
   (`block_tok_s` over a `60 s` window) ends with a tail in which the last requests run with fewer streams than the
