@@ -6,6 +6,7 @@
 // take identically has to appear here exactly: as a named field or a fixed bit, never as a hash that can collide.
 // The NVMe prefix-cache fingerprint hashes a canonicalised copy of the first kStartupDigestFingerprintBytes bytes
 // (the KIMIV807 layout) so settings that never change stored prefill state keep existing disk entries valid.
+#include "profile_schedule.h"
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
@@ -71,8 +72,13 @@ struct StartupDigest {
     uint32_t dspark_irls_refit_interval;
     uint32_t dspark_irls_warm_counts_bits;
     uint32_t dspark_irls_warm_curvature_bits;
-    uint32_t reserved_zero;  // always 0; keeps the size a multiple of 8 so the struct has no padding
+    uint32_t profile_every;  // periodic eager decode cadence; zero for normal replay and the legacy one-shot
 };
+
+// Only periodic samples change follower launches. The legacy one-shot is local to rank zero.
+inline void startup_digest_set_profile(StartupDigest& d, const ProfileSchedule* schedule) {
+    d.profile_every = schedule ? schedule->every : 0u;
+}
 
 // config_flags bits.
 constexpr uint32_t kStartupConfigEnableDspark = 1u << 0;  // KimiFastConfig.enable_dspark != 0
@@ -216,7 +222,7 @@ inline constexpr StartupDigestField kStartupDigestFields[] = {
     KIMI_STARTUP_DIGEST_FIELD(moe_wht_out_layers),  KIMI_STARTUP_DIGEST_FIELD(dspark_warm_margin_slope_bits),
     KIMI_STARTUP_DIGEST_FIELD(dspark_warm_margin_intercept_bits), KIMI_STARTUP_DIGEST_FIELD(dspark_irls_refit_interval),
     KIMI_STARTUP_DIGEST_FIELD(dspark_irls_warm_counts_bits), KIMI_STARTUP_DIGEST_FIELD(dspark_irls_warm_curvature_bits),
-    KIMI_STARTUP_DIGEST_FIELD(reserved_zero),
+    KIMI_STARTUP_DIGEST_FIELD(profile_every),
 };
 #undef KIMI_STARTUP_DIGEST_FIELD
 

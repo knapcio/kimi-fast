@@ -734,7 +734,7 @@ static bool moe_prefill_full_run(
     uint32_t M,
     MoePrefillScratch& sc,
     cudaStream_t stream,
-    uint32_t* out_num_tiles)
+    uint32_t* out_num_tiles, cudaEvent_t grouped)
 {
     if (M == 0u || M > MOE_PF_MAX_M || !x_latent || !topk_ids || !topk_gates || !moe_blobs || !out_f32 ||
         !sc.tiles || !sc.xpre_gate || !sc.xpre_up || !sc.gate_raw || !sc.down_pre_btab ||
@@ -749,6 +749,7 @@ static bool moe_prefill_full_run(
         topk_ids, topk_gates, sc.sorted_tok, sc.sorted_gate, sc.pair_loc, sc.tiles, sc.d_num_tiles, M);
     if (cudaGetLastError() != cudaSuccess) return false;
 
+    if (grouped && cudaEventRecord(grouped, stream) != cudaSuccess) return false;
     uint32_t num_tiles = 0u;
     if (cudaMemcpyAsync(&num_tiles, sc.d_num_tiles, sizeof(uint32_t), cudaMemcpyDeviceToHost, stream) != cudaSuccess)
         return false;
@@ -798,14 +799,14 @@ bool launch_moe_prefill_full(
     MoePrefillScratch& sc,
     cudaStream_t stream,
     uint32_t* out_num_tiles,
-    kimi::MoeLayout layout)
+    kimi::MoeLayout layout, cudaEvent_t grouped)
 {
     if (layout == kimi::MoeLayout::Compact) {
         return moe_prefill_full_run<true>(x_latent, topk_ids, topk_gates, moe_blobs, out_f32, M, sc, stream,
-                                          out_num_tiles);
+                                          out_num_tiles, grouped);
     }
     return moe_prefill_full_run<false>(x_latent, topk_ids, topk_gates, moe_blobs, out_f32, M, sc, stream,
-                                       out_num_tiles);
+                                       out_num_tiles, grouped);
 }
 
 }  // namespace kimi_v5

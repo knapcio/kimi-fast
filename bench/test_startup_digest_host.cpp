@@ -15,6 +15,7 @@
 //
 // Build: make build/test_startup_digest_host (no CUDA toolkit required).
 #include "startup_digest.h"
+#include "profile_schedule.h"
 #include "remote_kv_cache.h"
 #include "kimi_nvme_cache.h"
 
@@ -186,6 +187,37 @@ bool decode_passes(uint32_t v, uint32_t& passes, uint32_t& lo, uint32_t& hi) {
     if (((v >> 28u) & 1u) == 0u || (v >> 29u) != 0u) return false;
     passes = v & 0xFFu, lo = (v >> 8u) & 0x3FFu, hi = (v >> 18u) & 0x3FFu;
     return true;
+}
+
+void test_profile_schedule() {
+    uint32_t every = 1u;
+    CHECK(kimi::parse_profile_every(nullptr, every) && every == 0u, "unset cadence");
+    for (auto v : {"", "0", "-1", "+1", " 2", "2 ", "2x", "1.5", "4294967296"})
+        CHECK(!kimi::parse_profile_every(v, every), "invalid cadence '%s' accepted", v);
+    for (auto v : {"1", "02", "4294967295"})
+        CHECK(kimi::parse_profile_every(v, every), "valid cadence '%s' refused", v);
+    CHECK(every == UINT32_MAX, "maximum cadence truncated");
+    kimi::ProfileSchedule legacy, periodic;
+    periodic.every = 2;
+    for (unsigned step = 1; step <= 16; ++step) {
+        CHECK(legacy.advance() == (step == 4), "one-shot at %u", step);
+        CHECK(periodic.advance() == (step % 2 == 0), "periodic at %u", step);
+    }
+    periodic.every = 1;
+    CHECK(periodic.advance() && periodic.advance(), "every step");
+    auto base = default_build_digest(), encoded = base;
+    kimi::startup_digest_set_profile(encoded, nullptr);
+    CHECK(std::memcmp(&base, &encoded, sizeof(base)) == 0, "disabled digest changed");
+    kimi::startup_digest_set_profile(encoded, &legacy);
+    CHECK(std::memcmp(&base, &encoded, sizeof(base)) == 0, "one-shot depends on follower environment");
+    kimi::startup_digest_set_profile(encoded, &periodic);
+    auto other = encoded;
+    periodic.every = 2;
+    kimi::startup_digest_set_profile(other, &periodic);
+    CHECK(encoded.profile_every == 1 && other.profile_every == 2, "wrong startup cadence");
+    CHECK(std::memcmp(&base, &encoded, sizeof(base)) && std::memcmp(&encoded, &other, sizeof(base)),
+          "periodic configurations agree");
+    CHECK(same_fingerprint_input(base, other), "profiling changed the NVMe fingerprint");
 }
 
 void test_pass_band_encoding() {
@@ -447,6 +479,7 @@ void test_mismatch_report() {
 
 int main() {
     test_layout();
+    test_profile_schedule();
     test_pass_band_encoding();
     test_horizon_collision();
     test_dspark_prior();

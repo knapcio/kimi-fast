@@ -696,6 +696,26 @@ The token sequences were identical.
 
 ## Step log
 
+`KIMI_FAST_PROFILE=1` prints a CUDA-event budget on rank zero for the fourth static C=1 verify.
+Adding `KIMI_FAST_PROFILE_EVERY=N` selects every N-th decode forward across paths on the same engine,
+including long-context verifies and batches with both decode and prefill rows. Pure prefill does not advance
+the counter. Periodic samples run eagerly on every rank with the serving launch dimensions. Graph lookup,
+capture on a miss, and cache recency updates follow the normal schedule. For a one-shot sample only rank zero
+runs eagerly and followers replay their graphs.
+Rank zero reuses timing events reserved at startup. Unsampled steps add no timing events or synchronizations.
+
+In a `[kimi_fast r0 v7 profile M=…(cap=…)]` line, `M` is the active row count and `cap` is the launch capacity.
+`path` identifies the C=1 recorder (`c1`), the batched recorder through 16 rows (`batch`), or a 17–64-row
+batched forward (`wide`). `streams` counts participating sequences. `ctx` is their largest committed length
+before the step. `wall_ms` starts in the public step call before dispatch and control broadcast and ends after
+rank zero waits for the final work on its main and side streams, including commits and accepted-tap copies.
+`sum` adds elapsed CUDA-event intervals in milliseconds. These intervals can include host submission gaps on
+an eager step. The overlapping shared-expert interval `sh_side` is shown separately and excluded from the sum.
+Batched `dispatch` measures routed-expert grouping and `kv_kda_commit` measures the staged scheduler commit.
+`sample` includes Gumbel sampling, winner selection and token readback at positive temperature.
+`draft` measures a profiled C=1 candidate-tree build. Batch drafting and C=1 mirror flushes precede admission.
+Their host durations appear separately as `draft_host_ms` and `mirror_host_ms`, outside the CUDA-event sum.
+
 Builds with `make EXTRA_CXXFLAGS=-DKIMI_SPEC_STEP_LOG=N` print a trace of the first `N` speculative steps on rank 0's
 stderr, for offline analysis of drafting and verify widths. The default build (`0`) compiles none of it.
 
