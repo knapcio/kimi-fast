@@ -1473,19 +1473,13 @@ struct KimiEngine {
 #if KIMI_MOE_DOWN_PIPELINED
     bool record_moe_ffn_tail(const LoadedLayer& L, uint32_t l, cudaStream_t st, uint32_t rows, uint32_t max_groups,
                              __nv_bfloat16* prefix_ptr, const void* pf_next_attn, uint32_t pf_next_attn_b,
-                             ProfileAcc* prof, cudaEvent_t& e_cur, bool allow_routed_fuse = true, bool in_graph = false
-#if KIMI_C1_SHORT_UNFUSED
-                             , bool short_decode = false
-#endif
-                             );
+                             ProfileAcc* prof, cudaEvent_t& e_cur, bool allow_routed_fuse = true, bool in_graph = false,
+                             bool short_decode = false);
 #else
     void record_moe_ffn_tail(const LoadedLayer& L, uint32_t l, cudaStream_t st, uint32_t rows, uint32_t max_groups,
                              __nv_bfloat16* prefix_ptr, const void* pf_next_attn, uint32_t pf_next_attn_b,
-                             ProfileAcc* prof, cudaEvent_t& e_cur, bool allow_routed_fuse = true
-#if KIMI_C1_SHORT_UNFUSED
-                             , bool short_decode = false
-#endif
-                             );
+                             ProfileAcc* prof, cudaEvent_t& e_cur, bool allow_routed_fuse = true,
+                             bool short_decode = false);  // short_decode: KIMI_C1_SHORT_UNFUSED
 #endif
 #if KIMI_C1_SHORT_UNFUSED_CHECK
     uint8_t* short_ref = nullptr;  // [12, 3584] quantized bytes followed by [12, 112] scales

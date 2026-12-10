@@ -110,11 +110,11 @@ KimiEngine::record_moe_ffn_tail(const LoadedLayer& L, uint32_t l, cudaStream_t s
 #if KIMI_MOE_DOWN_PIPELINED
                                 , bool in_graph
 #endif
-#if KIMI_C1_SHORT_UNFUSED
-                                , bool short_decode
-#endif
-                                )
+                                , bool short_decode)
 {
+#if !KIMI_C1_SHORT_UNFUSED
+    (void)short_decode;  // only the KIMI_C1_SHORT_UNFUSED path reads it
+#endif
     auto mk = [&](cudaStream_t s) -> cudaEvent_t { return prof ? prof->mark(s) : nullptr; };
     auto ad = [&](cudaEvent_t a, cudaEvent_t b, ProfileAcc::Bucket bk, bool side = false) {
         if (prof && a && b) prof->add(a, b, bk, side);
@@ -490,19 +490,11 @@ void KimiEngine::record_pass(cudaStream_t st, uint32_t max_m, uint32_t max_group
             }
 
 #if KIMI_MOE_DOWN_PIPELINED
-            if (!record_moe_ffn_tail(L, l, st, max_m, max_groups, prefix_ptr,
-                                     pf_next_attn, pf_next_attn_b, prof, e_cur, true, prof == nullptr
-#if KIMI_C1_SHORT_UNFUSED
-                                     , short_decode
-#endif
-                                     ))
-                return;
+            if (!record_moe_ffn_tail(L, l, st, max_m, max_groups, prefix_ptr, pf_next_attn, pf_next_attn_b, prof, e_cur,
+                                     true, prof == nullptr, short_decode)) return;
 #else
-            record_moe_ffn_tail(L, l, st, max_m, max_groups, prefix_ptr, pf_next_attn, pf_next_attn_b, prof, e_cur
-#if KIMI_C1_SHORT_UNFUSED
-                                , true, short_decode
-#endif
-                                );
+            record_moe_ffn_tail(L, l, st, max_m, max_groups, prefix_ptr, pf_next_attn, pf_next_attn_b, prof, e_cur, true,
+                                short_decode);
 #endif
         }
 
