@@ -14,6 +14,7 @@ This page is the reference for what the two modes do under the hood. If you only
 - [Per-sequence drafter state](#per-sequence-drafter-state)
 - [Prefill in chunks and the prefill slice](#prefill-in-chunks-and-the-prefill-slice)
 - [Remote-KV row cache](#remote-kv-row-cache)
+- [Replicated head pages](#replicated-head-pages)
 - [Step log](#step-log)
 
 ---
@@ -505,7 +506,9 @@ when the stored KV and KDA formats are unchanged:
 | `4` | Prefill slice by shortest remaining prompt with aging; a `C=1` prefill returns after every page-aligned chunk |
 | `5` | After a prefix-cache hit the copy index holds the cached prefix from the first decode step |
 | `6` | The copy index is a pure function of the committed tokens |
-| `7` | Wide-copy gate (`KIMI_WIDE_COPY_GATE=1`, the default; a build with the gate off stays at `6`) |
+| `7` | Wide-copy gate (`KIMI_WIDE_COPY_GATE=1`) |
+| `8` | Replicated head pages: admission evicts old all-replicated cache leaves when the replicated pool is short, and a prompt longer than `2,048` tokens takes sharded head pages ([Replicated head pages](#replicated-head-pages)). The default build |
+| `9` | The same as `8` with the wide-copy gate off (`KIMI_WIDE_COPY_GATE=0`) |
 
 ### When ranks disagree
 
@@ -573,7 +576,7 @@ forward pass.
   candidate refused before the forward pass (no pages or KDA root) is skipped for this step and ranks last for the
   next `8` served slices.
 - Measured on six ranks: a cold `2.9K`-token prompt sent `20 s` into a cold `92K`-token prefill got its first token
-  after `14.9 s`; a request sent right after a client abandoned a cold `92K`-token prefill started within `3.8 s`; a
+  after `12.4 s`; a request sent right after a client abandoned a cold `92K`-token prefill started within `3.8 s`; a
   `/health_generate` probe during the long prefill answered `200` in `9.2 s`.
 
 ### One pass per follow-up turn
@@ -691,6 +694,59 @@ The token sequences were identical.
   control, which the check must report (`config_flags` bit `3`).
 - **Validation:** the check build found `0` differing rows in `125` million across long-context, overlapped and copy
   workloads, and detects injected faults.
+
+---
+
+## Replicated head pages
+
+**In short:** the replicated page pool is kept for the short sequences that can use it, so many short requests no
+longer push every later batch onto the slower sharded attention path.
+
+### Why head pages are replicated
+
+- A sequence's first `2,048` tokens (its first `8` pages of `256` tokens) live on KV pages replicated on every rank
+  while the `64`-page replicated pool has free pages; later pages are sharded across the ranks.
+- A batch whose sequences are all on replicated pages runs attention locally on every rank. One sequence with
+  sharded head pages makes the whole batched step take the sharded path.
+
+### What went wrong
+
+Finished requests left their replicated head pages in the prefix cache, and the cache was trimmed only when the whole
+KV pool ran short. After about `32` short requests the replicated pool was full of cached pages, every later sequence
+got sharded head pages, and every batched step took the sharded path until the process restarted (also in `v1.4.0`).
+Measured on the same process before and after the pool ran out: `63.5 → 59.2 tok/s` at `8` streams and
+`64.1 → 60.6 tok/s` at `16` (`speedbench load`).
+
+### What the scheduler does now
+
+- **Eviction for head pages.** When a head page is needed and the replicated pool is short, admission evicts the
+  oldest prefix-cache leaves whose page is replicated, unpinned and referenced only by the cache, as many as needed.
+  It never evicts an entry with sharded pages or a page that a live sequence shares; with nothing eligible the page is
+  sharded and counted. Victims come from one pass over the cache, ordered by recency and node id (the same order on
+  every rank), and the eviction runs again after every ordinary LRU eviction, so a replicated parent exposed by
+  evicting its sharded tail is used. An eviction queues its retirements before it changes anything, so a failed
+  allocation leaves the cache untouched and sets the scheduler fault.
+- **Long prompts take sharded head pages.** A sequence whose prompt is known at acquire to exceed `2,048` tokens runs
+  the sparse attention path and never reads replicated head pages locally, so it gets sharded head pages (pages shared
+  from a cache hit keep their kind). Once cached, its pages would otherwise sit in the replicated pool as interior
+  nodes that this eviction never takes.
+- **Counters.** Rank 0 logs `replicated head pages: cache evictions=N sharded head pages=M long-prompt head pages=K`
+  whenever a counter changes. `sharded head pages` counts head pages that had to be sharded for lack of replicated
+  pages, including pages restored from the NVMe cache.
+- Scheduler decision-policy version `8` (`9` with the wide-copy gate off). `sched_v7/test_repl_head_sched_host.cpp`
+  runs the scheduler in metadata-only mode on the host: short requests, eviction order against a reference scan, and
+  rank-identical results after a mixed load.
+
+### Measured
+
+`speedbench load --conc 8,16` three times in a row in one boot of the release build: `63.9 / 63.9 / 63.8 tok/s` at
+`8` streams and `66.8 / 66.5 / 66.8 tok/s` at `16`.
+
+### Known limit
+
+A conversation that starts under `2,048` tokens and later grows past it keeps its `8` replicated head pages while it
+stays cached, so many such cached conversations can still use up the replicated pool; `sharded head pages` in the log
+line shows it. Requests that start above `2,048` tokens, such as typical agent sessions, are not affected.
 
 ---
 

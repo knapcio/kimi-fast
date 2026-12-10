@@ -19,7 +19,7 @@ walk through that. Everything after is reference.
 14. [System settings](#14-system-settings)
 
 For what the modes do under the hood, see [internals.md](internals.md). To repeat our numbers, also match
-sections 12 to 14 and follow [benchmarks.md, section 7](benchmarks.md#7-reproduce-the-v140-runs).
+sections 12 to 14 and follow [benchmarks.md, section 7](benchmarks.md#7-reproduce-the-v150-runs).
 
 ---
 
@@ -219,7 +219,7 @@ Build on one ARM64 DGX Spark. Set `CUDA_HOME=/path/to/cuda` if your CUDA Toolkit
 ```bash
 git clone https://github.com/knapcio/kimi-fast.git ~/kimi-fast-src
 cd ~/kimi-fast-src
-git checkout v1.3.0
+git checkout v1.5.0
 export PATH=/usr/local/cuda/bin:$HOME/.cargo/bin:$PATH
 
 # Core CUDA/C++ engine (build/libkimi_fast.so)
@@ -247,21 +247,18 @@ done
 
 ### Which commit was measured
 
-- The `v1.3.0` numbers were measured on commit `4621a66`. Build the `v1.3.0` tag.
-- The tag adds host-side argument checks, tests and docs, and clamps an L2 prefetch hint in the `--turbo` W4 / W6
-  prefill path.
-- `cuobjdump -sass` of the two libraries matches on `438` of `442` device functions. The `4` that differ are
-  `--turbo` prefill kernels; every default-mode and decode kernel is identical.
+- The `v1.5.0` numbers were measured on commit `33ae757`. Build the `v1.5.0` tag.
+- The commits between `33ae757` and the tag change documentation and the archived results only.
 
 ### Helper scripts
 
-`scripts/cluster_6x.sh` and `scripts/probe_steady_state.py` were added after `v1.3.0`, so the tag does not have
-them. They do not depend on the engine build. Take them from a checkout of `main`, on the machine you run
+`scripts/cluster_6x.sh` and `scripts/probe_steady_state.py` are part of the tag and do not depend on the engine
+build. The commands in this guide run them from a checkout at `~/kimi-fast-tools`, on the machine you run
 `cluster_6x.sh` from and on rank 0's node:
 
 ```bash
-git -C ~/kimi-fast-src worktree add ~/kimi-fast-tools main            # next to the v1.3.0 checkout
-git clone https://github.com/knapcio/kimi-fast.git ~/kimi-fast-tools  # anywhere else
+git -C ~/kimi-fast-src worktree add ~/kimi-fast-tools v1.5.0                    # next to the build checkout
+git clone --branch v1.5.0 https://github.com/knapcio/kimi-fast.git ~/kimi-fast-tools  # anywhere else
 ```
 
 ---
@@ -322,7 +319,7 @@ scripts/cluster_6x.sh --config ~/kimi-cluster.conf start --turbo     # opt-in lo
 ```
 
 The API stays on rank 0's loopback. From another machine, use `ssh -L 8199:127.0.0.1:8199 node-0`.
-Our packed `v1.4.0` runs were healthy `18–19 s` (default) and `16 s` (`--turbo`) after `start`.
+Our packed `v1.5.0` runs were healthy `18–19 s` (default) and `15 s` (`--turbo`) after `start`.
 
 **Before it starts anything**, `start` checks all 6 nodes. Nothing starts if a check fails:
 
@@ -419,6 +416,14 @@ Follow-up turns behind a prefix-cache hit get their first token sooner: their fr
 instead of one per chunk ([internals.md](internals.md#one-pass-per-follow-up-turn)). There is nothing to configure,
 and the outputs are those of the previous prefill plan.
 
+Many short requests no longer slow down later batches. In `v1.4.0`, finished short requests kept the replicated KV
+pages of their first `2,048` tokens in the prefix cache, so after about `32` of them every new sequence got sharded
+head pages and batched steps stayed on the slower sharded path until a restart. Admission now evicts such cache
+entries when the replicated pool runs short, and prompts longer than `2,048` tokens take sharded head pages from the
+start ([internals.md](internals.md#replicated-head-pages)). Rank 0 logs
+`replicated head pages: cache evictions=N sharded head pages=M long-prompt head pages=K` whenever a counter changes;
+a growing `sharded head pages` count means the replicated pool is still running out (see the known limit there).
+
 ---
 
 ## 5. Check and benchmark
@@ -512,7 +517,7 @@ python3 ~/kimi-fast-tools/scripts/probe_steady_state.py --url http://127.0.0.1:8
 ```
 
 Our own results and the method are in [benchmarks.md](benchmarks.md). The exact order and commands we ran on each
-boot are in [benchmarks.md, section 7](benchmarks.md#7-reproduce-the-v140-runs).
+boot are in [benchmarks.md, section 7](benchmarks.md#7-reproduce-the-v150-runs).
 
 ---
 
@@ -525,14 +530,14 @@ boot are in [benchmarks.md, section 7](benchmarks.md#7-reproduce-the-v140-runs).
 | MoE in `C=1` tree verify | full top-16 per row | Foveated-EDV, `<= 36` unique experts per layer, row 0 exact |
 | DSpark drafter | draft-only `W6A8` layers + compact `w_fc` head + per-sequence Top-2 margin IRLS | same + EDV-aware verify horizon |
 | Prefix caches | every request publishes | requests that commit a filtered draft row stop publishing |
-| `speedbench quick` (6× Spark, `v1.4.0`) | `32.90` tok/s, `80.89 ms`/step, TTFT `479.2 ms` | `41.02` tok/s, `67.13 ms`/step, TTFT `474.6 ms` |
-| Free RAM per node after boot | `7.80–8.28 GiB` | `7.45–7.79 GiB` |
+| `speedbench quick` (6× Spark, `v1.5.0`) | `33.25` tok/s, `79.06 ms`/step, TTFT `480.3 ms` | `41.06` tok/s, `64.99 ms`/step, TTFT `480.0 ms` |
+| Free RAM per node after boot | `6.79–7.46 GiB` | `6.69–7.24 GiB` |
 
 Where these numbers come from:
 
-- `speedbench quick`: `results/kimi_fast_v140_quick.json` and `results/kimi_fast_v140_turbo_quick.json`.
+- `speedbench quick`: `results/kimi_fast_v150_quick.json` and `results/kimi_fast_v150_turbo_quick.json`.
 - Free RAM after boot (`MemAvailable`), cluster time-to-healthy and the `0/6` rank error counts: the live 6-node
-  boot and run logs of the `v1.4.0` (`362bee1`) benchmark runs. They are not stored in the `speedbench` JSON files.
+  boot and run logs of the `v1.5.0` (`33ae757`) benchmark runs. They are not stored in the `speedbench` JSON files.
 - Every protocol is described in [benchmarks.md](benchmarks.md).
 
 ### Default mode
@@ -609,20 +614,20 @@ On NVIDIA GB10, the Linux page cache and GPU memory share the same 128 GB LPDDR5
 - **Never** launch the cluster while a large checkpoint download, `rsync` or `tar` is running.
 - Keep a per-node `MemAvailable` watchdog floor (`>= 1.5–3.5 GiB`) so no Spark hits the kernel OOM killer.
 
-**What to expect after boot** with the recommended `v1.3.0` profile
-(`--max-model-len 1048576 --kv-cache-tokens 2097152 --max-batch-rows 4096 --spec-len 8`, 6× Spark, `4621a66`):
+**What to expect after boot** with the recommended `v1.5.0` profile
+(`--max-model-len 1048576 --kv-cache-tokens 2097152 --max-batch-rows 4096 --spec-len 8`, 6× Spark, `33ae757`):
 
 | Mode | Free unified RAM per node |
 |---|---|
-| Default | **`6.66–7.55 GiB`** |
-| `--turbo` | **`8.12–9.07 GiB`** |
+| Default | **`6.79–7.46 GiB`** |
+| `--turbo` | **`6.69–7.24 GiB`** |
 
 These figures include the prefill replicas (`+3.30 GiB`/rank) and `92/92` decode MoE sign factoring
 (`15.39 MiB`/rank).
 
 **Remote-KV row cache.** The default build reserves about `174 MB` per rank at boot for the cache of gathered remote
 KV rows on the long-context single-sequence path ([internals.md](internals.md#remote-kv-row-cache)). The free-RAM
-figures above were measured before it existed. `make EXTRA_CXXFLAGS=-DKIMI_REMOTE_KV_CACHE=0` builds without it; all
+figures above include it. `make EXTRA_CXXFLAGS=-DKIMI_REMOTE_KV_CACHE=0` builds without it; all
 6 ranks must use the same setting.
 
 **Prefill replicas.** To speed up prompt reading, each rank keeps a copy of its peers' `shared_k2` and router shards
@@ -835,11 +840,12 @@ kernel test.
 
 ## 12. Reference environment
 
-Every published `v1.4.0` number in [benchmarks.md](benchmarks.md) comes from this
-unified 6-node cluster (unified and verified on `2026-12-09`; earlier `v1.3.0` runs used mixed `580.173` / `580.178` /
-`595.99` drivers and `6.17.0-1031` / `1032` kernels without `SCHED_FIFO`).
+Every published `v1.5.0` and `v1.4.0` number in [benchmarks.md](benchmarks.md) comes from this unified 6-node
+cluster. We read the versions below on `2026-12-09` (earlier `v1.3.0` runs used mixed `580.173` / `580.178` / `595.99`
+drivers and `6.17.0-1031` / `1032` kernels without `SCHED_FIFO`); the `v1.5.0` runs on `2026-12-10` used the same nodes,
+and their results files record the `6.17.0-1032-nvidia` kernel.
 
-| Component | What all 6 nodes ran (`v1.4.0`) | Check with |
+| Component | What all 6 nodes ran | Check with |
 |---|---|---|
 | DGX OS | `7.5.0` on 5 nodes, `7.2.3` on 1; Ubuntu `24.04` LTS | `cat /etc/dgx-release /etc/os-release` |
 | Linux kernel | `6.17.0-1032-nvidia` on all 6 nodes, held with `apt-mark hold` | `uname -r`, `apt-mark showhold` |
@@ -979,7 +985,7 @@ What each one does, and what changes without it:
 - **Persistence mode.** Without it the driver can tear down GPU state when no process holds it. The first CUDA start
   gets slower and the clock cap is lost.
 - **Headless boot.** A desktop session takes memory from the same 128 GB pool and uses GPU time. Even with the
-  GB10 display carve-out freeing `+11 GiB` cluster-wide in `v1.4.0` (`7.80–8.28 GiB` free per node), a desktop can
+  GB10 display carve-out freeing about `11 GiB` cluster-wide (`6.79–7.46 GiB` free per node in `v1.5.0`), a desktop can
   still contend for GPU time or push a node toward the watchdog floor. Switch with
   `sudo systemctl set-default multi-user.target` and reboot.
 - **`memlock`.** RDMA memory registration counts against it for normal users. With a small limit, registering the
