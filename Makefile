@@ -84,6 +84,9 @@ LDFLAGS   := -L$(CUDA_LIB) -lcuda -libverbs -lpthread -lgomp
 #        multi-CTA kernels instead of one CTA; byte-identical outputs, so no StartupDigest bit; default 0;
 #        prefill_v7/moe_prefill_v7.cuh. Add -DKIMI_PREFILL_GROUP_PARALLEL_CHECK=1 for the debug build that also runs the
 #        single-CTA kernel on every launch and compares all outputs on the device: "[group-check]" lines on stderr)
+#   make EXTRA_CXXFLAGS="-DKIMI_PREFILL_TILE_REUSE=1 -DKIMI_PREFILL_DOWN_TRANSPOSED=1" (prefill MoE: FC1 scales the
+#        x_wht tile once per kb in SMEM / Down issues Q14.17 updates as 128 B token-row segments; byte-identical
+#        outputs, so no StartupDigest bit; default 0 each; prefill_v7/Makefile, test_prefill_v7 tests 12-14)
 # A change of EXTRA_CXXFLAGS rebuilds the objects (build/extra_cxxflags.stamp).
 EXTRA_CXXFLAGS ?=
 NVCCFLAGS += $(EXTRA_CXXFLAGS)
