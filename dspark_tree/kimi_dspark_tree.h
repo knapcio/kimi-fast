@@ -144,7 +144,10 @@ static_assert(KIMI_TREE_DEEP_CHAIN_CONT_Q >= 0 && KIMI_TREE_DEEP_CHAIN_CONT_Q <=
 #ifndef KIMI_IRLS_SHORT_PRIOR
 #define KIMI_IRLS_SHORT_PRIOR 0
 #endif
+// Build-time overridable for calibration A/Bs like the intercepts (all ranks must use the same value).
+#ifndef DSPARK_WARM_SHORT_PROMPT_TOKENS
 #define DSPARK_WARM_SHORT_PROMPT_TOKENS 2048u
+#endif
 #ifndef DSPARK_WARM_MARGIN_SHORT_SLOPE
 #define DSPARK_WARM_MARGIN_SHORT_SLOPE  0.67f
 #endif
