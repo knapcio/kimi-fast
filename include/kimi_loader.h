@@ -11,6 +11,7 @@
 #include <vector>
 #include "kimi_fast.h"
 #include "kimi_moe_compact_scales.h"
+#include "../dspark_tree/dspark_step_variants.h"
 
 namespace kimi {
 
@@ -171,16 +172,29 @@ struct LoadedDSpark {
     uint32_t fc_rows = 7168u;
     void*    head_dev = nullptr;        // compact_head: cudaMalloc arena holding every live head tensor
     uint64_t head_dev_bytes = 0ull;
+#if KIMI_DSPARK_FC_W6A8
+    // compact_head stored w_fc / s_fc as draft-only W6 tiles [fc_rows/8][560][384 B] + UE8M0 [fc_rows][1120].
+    bool     fc_w6 = false;
+#endif
 
     bool fc_sliced() const { return fc_rows != 7168u; }
-    // w_fc / s_fc rows starting at global row `row` (fc_row0 <= row < fc_row0 + fc_rows).
+    // w_fc / s_fc rows starting at global row `row` (fc_row0 <= row < fc_row0 + fc_rows; for W6 tiles row - fc_row0
+    // is a multiple of 8).
+#if KIMI_DSPARK_FC_W6A8
+    const uint8_t* fc_w_rows(uint32_t row) const {
+        return w_fc + uint64_t(row - fc_row0) * (fc_w6 ? 35840u / 4u * 3u : 35840u);
+    }
+#else
     const uint8_t* fc_w_rows(uint32_t row) const { return w_fc + uint64_t(row - fc_row0) * 35840u; }
+#endif
     const uint8_t* fc_s_rows(uint32_t row) const { return s_fc + uint64_t(row - fc_row0) * (35840u / 32u); }
     // Copies global rows [row0, row0 + rows) of w_fc / s_fc, both norms, the confidence head and both Markov
     // matrices byte for byte into one cudaMalloc arena and repoints them there, so the original head storage (the
     // safetensors head arena `buf` or the pack's SEC_DSPARK slabs) can be released. The TP6-sharded projection
     // reads only those rows, so drafts stay bit-identical. Returns false with nothing changed on invalid rows, an
-    // already compacted head or an allocation / copy failure.
+    // already compacted head or an allocation / copy failure. With KIMI_DSPARK_FC_W6A8 the w_fc / s_fc rows are
+    // requantized to draft-only W6 tiles instead (launch_dspark_quant_w6: deterministic, so every rank holds the same
+    // bytes for the same rows) and fc_w6 is set; E4M3 NaN bytes or reserved scales fail the compaction.
     bool compact_head(uint32_t row0, uint32_t rows);
 
     void free();

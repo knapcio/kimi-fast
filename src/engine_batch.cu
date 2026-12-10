@@ -3535,7 +3535,7 @@ struct C1ShardedPass {
                                 prefix_ptr, e.dspark_fc_tap_q, e.dspark_fc_tap_s, e.d_state, M, st);
                             cudaEventRecord(e.ev_tap_split, st);
                             cudaStreamWaitEvent(e.stream_side, e.ev_tap_split, 0);
-                            dspark_tree_fc_kslice_state(
+                            dspark_fc_kslice_fn(e.dspark)(
                                 e.dspark_fc_tap_q, e.dspark_fc_tap_s, w_fc_sl, s_fc_sl,
                                 e.dspark_fc_acc_f32,
                                 fc_sharded ? e.dspark_fc_local_bf16 : e.dspark_ctx_all_bf16,
@@ -6156,7 +6156,7 @@ struct BatchStep::Recorder {
         dspark_tree_quant_single_tap_state(prefix, engine.dspark_fc_tap_q, engine.dspark_fc_tap_s, d_bs, B_grid, st);
         if (cudaEventRecord(engine.ev_tap_split, st) != cudaSuccess ||
             cudaStreamWaitEvent(engine.stream_side, engine.ev_tap_split, 0) != cudaSuccess) return false;
-        dspark_tree_fc_kslice_state(engine.dspark_fc_tap_q, engine.dspark_fc_tap_s,
+        dspark_fc_kslice_fn(engine.dspark)(engine.dspark_fc_tap_q, engine.dspark_fc_tap_s,
             engine.dspark.fc_w_rows(off), engine.dspark.fc_s_rows(off), engine.dspark_fc_acc_f32,
             sharded_fc() ? engine.dspark_fc_local_bf16 : engine.dspark_ctx_all_bf16,
             d_bs, B_grid, fc_count(), ti, engine.stream_side);

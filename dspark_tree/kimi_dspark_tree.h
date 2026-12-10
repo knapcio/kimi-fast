@@ -10,6 +10,7 @@
 #include <stddef.h>
 #include <stdint.h>
 #include "../include/kimi_fast.h"
+#include "dspark_step_variants.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -191,6 +192,11 @@ typedef struct DSparkWeightsRef {
     // KIMI_FAST_ERR_INVALID_ARG otherwise); a projection that cannot run sharded then fails instead of reading the
     // missing rows. Bit-identical to the full tensor (the sharded path reads only these rows). 0 = all 7168 rows.
     uint32_t               fc_rows_sliced;
+#if KIMI_DSPARK_FC_W6A8
+    // 1 = w_fc / s_fc are draft-only W6 tiles [rows/8][local_fc_in/64][384 B] + UE8M0 [rows][local_fc_in/32]
+    // (launch_dspark_quant_w6 of the MXFP8 rows); requires fc_rows_sliced. 0 = L1 MXFP8.
+    uint32_t               fc_w6;
+#endif
 } DSparkWeightsRef;
 
 typedef struct DSparkAcceptanceEstimator DSparkAcceptanceEstimator;
@@ -299,6 +305,23 @@ void dspark_tree_set_kv_min_pos(DSparkTreeCtx* ctx, uint32_t min_pos);
 // Frees all GPU & pinned host resources owned by ctx (does NOT free attached weights).
 void dspark_tree_free(DSparkTreeCtx* ctx);
 
+// Step-variant bits of dspark_tree_set_step_variants.
+#define DSPARK_STEP_KV_ONE_CALL 1u
+#define DSPARK_STEP_GQA_TILED   2u
+#define DSPARK_STEP_EPILOGUE    4u
+#if KIMI_DSPARK_STEP_VARIANTS
+// Single-GPU A/B hooks of the compiled-in step variants (dspark_step_variants.h). A context starts with every
+// compiled-in variant on; clearing a bit runs the original path for that stage. Changing the mask drops the cached
+// draft graphs.
+void dspark_tree_set_step_variants(DSparkTreeCtx* ctx, uint32_t mask);
+// Copies the last C=1 step's first `rows` draft rows to host (synchronizes `stream`): BF16 local logits
+// [rows, local_vocab], shortlist ids / base logits [rows, 256], full-vocab LSE [rows], base confidence [rows]
+// (any pointer may be null).
+KimiFastStatus dspark_tree_read_step_outputs(DSparkTreeCtx* ctx, uint32_t rows, uint16_t* logits,
+                                             uint32_t* short_ids, float* short_vals, float* short_lse,
+                                             float* base_conf, cudaStream_t stream);
+#endif
+
 // Returns a default DSparkDraftConfig (B=12, W=4, D=7, beam_passes=1, greedy).
 DSparkDraftConfig dspark_tree_default_config(void);
 
@@ -377,6 +400,22 @@ void dspark_tree_fc_kslice_state(
     uint32_t N_rows,
     uint32_t tap_idx,
     cudaStream_t stream);
+
+#if KIMI_DSPARK_FC_W6A8
+// dspark_tree_fc_kslice_state on draft-only W6 w_fc rows (DSparkWeightsRef::fc_w6 layout, row stride 26880 B).
+void dspark_tree_fc_w6_kslice_state(
+    const uint8_t* xq,
+    const uint8_t* xs,
+    const uint8_t* w6_fc_slice,
+    const uint8_t* s_fc_slice,
+    float* acc_f32,
+    __nv_bfloat16* out_bf16,
+    const KimiStepState* d_state,
+    uint32_t max_m,
+    uint32_t N_rows,
+    uint32_t tap_idx,
+    cudaStream_t stream);
+#endif
 
 // Ingests pre-projected context states [num_taps, 7168] BF16 directly into DSpark's
 // 5-layer sliding-window KV cache (skipping taps5_quant, w_fc, and fc_allgather).

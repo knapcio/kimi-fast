@@ -418,7 +418,7 @@ void KimiEngine::record_pass(cudaStream_t st, uint32_t max_m, uint32_t max_group
                             prefix_ptr, dspark_fc_tap_q, dspark_fc_tap_s, d_state, max_m, st);
                         cudaEventRecord(ev_tap_split, st);
                         cudaStreamWaitEvent(stream_side, ev_tap_split, 0);
-                        dspark_tree_fc_kslice_state(
+                        dspark_fc_kslice_fn(dspark)(
                             dspark_fc_tap_q, dspark_fc_tap_s, w_fc_sl, s_fc_sl,
                             dspark_fc_acc_f32,
                             fc_sharded ? dspark_fc_local_bf16 : dspark_ctx_all_bf16,
@@ -988,7 +988,7 @@ KimiFastStatus KimiEngine::run_dynamic_ctx_v6_pass(const KimiStepState& eff_stat
                             prefix_ptr, dspark_fc_tap_q, dspark_fc_tap_s, d_state, M, st);
                         cudaEventRecord(ev_tap_split, st);
                         cudaStreamWaitEvent(stream_side, ev_tap_split, 0);
-                        dspark_tree_fc_kslice_state(
+                        dspark_fc_kslice_fn(dspark)(
                             dspark_fc_tap_q, dspark_fc_tap_s, w_fc_sl, s_fc_sl,
                             dspark_fc_acc_f32,
                             fc_sharded ? dspark_fc_local_bf16 : dspark_ctx_all_bf16,

@@ -10,10 +10,15 @@
 //      same drafts must be bit-identical to step 1. The released VAs must read back as zeros (zero page).
 // Reports the released SEC_DSPARK bytes, the MemAvailable delta and the median C=1 draft step (one new tap, eager,
 // CUDA-event total) before / after (reported, not asserted). Exit code is non-zero on any parity or release failure.
+// With KIMI_DSPARK_FC_W6A8 the compacted w_fc / s_fc are the W6 requantization of the pack rows: step 1 then drafts
+// on a W6 copy of those rows made here (launch_dspark_quant_w6) and step 2 compares the arena with that copy.
 //
 // Usage: test_dspark_head_compact --pack-dir <dir with rank{R}.kimi> --rank R
 #include "kimi_pack_bridge.h"
 #include "kimi_dspark_tree.h"
+#if KIMI_DSPARK_FC_W6A8
+#include "dspark_kernels.cuh"
+#endif
 
 #include <algorithm>
 #include <cstdio>
@@ -153,6 +158,22 @@ int main(int argc, char** argv) {
         w.fc_allgather_fn = &mock_fc_allgather;
         w.draft_w6a8_layers = 1u;
     };
+#if KIMI_DSPARK_FC_W6A8
+    // The W6 rows every rank derives from the pack's MXFP8 rows (what compact_head stores).
+    uint8_t *w6_rows = nullptr, *s6_rows = nullptr;
+    uint32_t* d_bad = nullptr;
+    uint32_t h_bad = 1u;
+    const bool w6_ok =
+        cudaMalloc(reinterpret_cast<void**>(&w6_rows), uint64_t(rows) * DSPARK_TAP_CONCAT / 4u * 3u) == cudaSuccess &&
+        cudaMalloc(reinterpret_cast<void**>(&s6_rows), uint64_t(rows) * (DSPARK_TAP_CONCAT / 32u)) == cudaSuccess &&
+        cudaMalloc(reinterpret_cast<void**>(&d_bad), 4u) == cudaSuccess && cudaMemset(d_bad, 0, 4u) == cudaSuccess &&
+        kimi::dspark::launch_dspark_quant_w6(ds.w_fc + uint64_t(row0) * DSPARK_TAP_CONCAT,
+                                             ds.s_fc + uint64_t(row0) * (DSPARK_TAP_CONCAT / 32u), w6_rows, s6_rows,
+                                             rows, DSPARK_TAP_CONCAT, d_bad, nullptr) &&
+        cudaDeviceSynchronize() == cudaSuccess && cudaMemcpy(&h_bad, d_bad, 4u, cudaMemcpyDeviceToHost) == cudaSuccess &&
+        h_bad == 0u;
+    check(w6_ok, "W6 requantization of the pack's w_fc rows", "");
+#endif
 
     // 1. Reference drafts on the pack tensors.
     std::vector<DSparkDraftTree> ref, got;
@@ -160,18 +181,29 @@ int main(int argc, char** argv) {
     {
         DSparkWeightsRef w{};
         make_ref(w);
+#if KIMI_DSPARK_FC_W6A8
+        w.w_fc = w6_rows;
+        w.s_fc = s6_rows;
+        w.fc_rows_sliced = 1u;
+        w.fc_w6 = 1u;
+        const bool sliced_ok = w6_ok;
+#else
+        const bool sliced_ok = w.fc_rows_sliced == 0u;
+#endif
         DSparkTreeCtx* c = nullptr;
         const bool ok = dspark_tree_init(&w, DSPARK_SLIDING_WINDOW, &c) == KIMI_FAST_OK && draft_trees(c, emb, st, ref);
         us_ref = ok ? median_step_us(c, emb) : -1.0;
         if (c) dspark_tree_free(c);
-        check(ok && w.fc_rows_sliced == 0u, "reference drafts on the full pack w_fc", "");
+        check(ok && sliced_ok, "reference drafts on the full pack w_fc", "");
     }
 
     // 2. Compaction (byte-exact) and head slab release.
     const void* old[] = {ds.w_fc, ds.s_fc, ds.hidden_norm, ds.final_norm, ds.conf_w, ds.conf_b, ds.markov_w1,
                          ds.markov_w2};
+#if !KIMI_DSPARK_FC_W6A8
     const uint8_t* old_fc_rows = ds.w_fc + uint64_t(row0) * DSPARK_TAP_CONCAT;
     const uint8_t* old_fc_srows = ds.s_fc + uint64_t(row0) * (DSPARK_TAP_CONCAT / 32u);
+#endif
     const double mem0 = mem_available_mib();
     bool ok = ds.compact_head(row0, rows);
     const double mem_arena = mem_available_mib();
@@ -179,8 +211,13 @@ int main(int argc, char** argv) {
     std::snprintf(det, sizeof(det), "(rows [%u, %u), arena %.1f MiB; MemAvailable %+.1f MiB)", row0, row0 + rows,
                   double(ds.head_dev_bytes) / 1048576.0, mem_arena - mem0);
     check(ok && ds.fc_sliced() && ds.fc_row0 == row0 && ds.fc_rows == rows, "compact_head", det);
+#if KIMI_DSPARK_FC_W6A8
+    ok = ok && ds.fc_w6 && same_bytes(ds.w_fc, w6_rows, uint64_t(rows) * DSPARK_TAP_CONCAT / 4u * 3u) &&
+         same_bytes(ds.s_fc, s6_rows, uint64_t(rows) * (DSPARK_TAP_CONCAT / 32u)) &&
+#else
     ok = ok && same_bytes(ds.w_fc, old_fc_rows, uint64_t(rows) * DSPARK_TAP_CONCAT) &&
          same_bytes(ds.s_fc, old_fc_srows, uint64_t(rows) * (DSPARK_TAP_CONCAT / 32u)) &&
+#endif
          same_bytes(ds.hidden_norm, old[2], DSPARK_HIDDEN * 2u) && same_bytes(ds.final_norm, old[3], DSPARK_HIDDEN * 2u) &&
          (!ds.conf_w || same_bytes(ds.conf_w, old[4], 7680u * 2u)) && (!ds.conf_b || same_bytes(ds.conf_b, old[5], 2u)) &&
          same_bytes(ds.markov_w1, old[6], 163840ull * 1024u) && same_bytes(ds.markov_w2, old[7], 163840ull * 1024u);
@@ -229,6 +266,11 @@ int main(int argc, char** argv) {
           det);
 
     if (c) dspark_tree_free(c);
+#if KIMI_DSPARK_FC_W6A8
+    cudaFree(w6_rows);
+    cudaFree(s6_rows);
+    cudaFree(d_bad);
+#endif
     cudaStreamDestroy(st);
     ds.free();
     for (auto& L : layers) L.moe_tp6_buf.ptr = nullptr;

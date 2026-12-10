@@ -131,7 +131,8 @@ struct StartupDigestCacheKey {
 // pass plan) and keeps the persistent magic at KIMIV807 so upgrades and 0-ULP toggles preserve the on-disk L2 cache.
 // Retains bit 28 (absorbed sparse MLA), sharded_kv bits 18..28 (SH_TMP_MLA_CAP), and sched_ready bits 12..14 (KDA
 // inter48, MoE pre-WHT FC1 and post-WHT Down) because they can alter arithmetic/state. sched_ready bit 24 (draft-only
-// W6A8 DSpark layers) is masked: the draft format never changes the KV cache. Bit 25 (--turbo EDV without draft-row
+// W6A8 DSpark layers) is masked: the draft format never changes the KV cache; so are bits 28 / 29 (split-window draft
+// attention, W6 w_fc: dspark_step_variants.h). Bit 25 (--turbo EDV without draft-row
 // gate renormalization) is kept: it changes committed draft rows. Bit 26 (--turbo EDV-aware verify horizon) is masked
 // like the other horizon knobs (spec_dyn_m): it only changes how many rows are verified, and a request that commits
 // an EDV-filtered draft row never publishes. Bit 27 (--turbo BF16-wire c_ms) is kept: it changes every MoE layer's

@@ -1143,6 +1143,10 @@ struct EngineInit {
                                   (eng->cms_bf16 ? (1u << 27) : 0u) |
                                   // startup-only: draft-only W6A8 DSpark layers (no KV / output change)
                                   (kimi::KIMI_DSPARK_DRAFT_W6A8 ? (1u << 24) : 0u) |
+                                  // draft arithmetic of the DSpark step variants (dspark_step_variants.h): split
+                                  // window attention, W6 w_fc (no KV / output change)
+                                  ((KIMI_DSPARK_GQA_TILED == 2) ? (1u << 28) : 0u) |
+                                  (KIMI_DSPARK_FC_W6A8 ? (1u << 29) : 0u) |
                                   pf_wire_cut_bits;
             local_d.max_concurrency       = eng->max_concurrency;
             constexpr uint32_t tmp_mla_code = (262144u - 81920u) >> 8u;
@@ -1400,9 +1404,15 @@ struct EngineInit {
         const void* old[] = {d.w_fc, d.s_fc, d.hidden_norm, d.final_norm, d.conf_w, d.conf_b, d.markov_w1, d.markov_w2};
         const uint32_t row0 = kimi::dspark_fc_tp6_offset(cfg->rank), rows = kimi::dspark_fc_tp6_count(cfg->rank);
         if (!d.compact_head(row0, rows)) {
+#if KIMI_DSPARK_FC_W6A8
+            // The W6 w_fc is part of the draft arithmetic: a rank must not fall back to the MXFP8 rows alone.
+            std::fprintf(stderr, "[kimi_fast r%u] DSpark head compaction to W6 w_fc failed\n", cfg->rank);
+            return KIMI_FAST_ERR_CUDA;
+#else
             std::fprintf(stderr, "[kimi_fast r%u] DSpark head compaction skipped (allocation or copy failed); the "
                          "full w_fc stays in place\n", cfg->rank);
             return KIMI_FAST_OK;
+#endif
         }
         uint64_t released = 0ull;
         if (d.buf.ptr) {
