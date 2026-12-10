@@ -14,9 +14,19 @@ NVCCFLAGS := -O3 -std=c++17 $(ARCH) -I. -I../include -I../ctx_v6 --expt-relaxed-
 CXXFLAGS  := -O3 -std=c++17 -I. -I../include -I../ctx_v6 -I$(CUDA_INC) -fPIC -Wall -Wextra
 LDFLAGS   := -L$(CUDA_LIB) -lcudart -lpthread
 
+# Tree-DFS schedule switches from the top-level EXTRA_CXXFLAGS (-DKIMI_KDA_LINEAR_FAST*, ../include/kimi_kda_tree_dfs.cuh).
+# The stamp is rewritten only when they differ from the last build, so batched_kda_swap.o rebuilds exactly then.
+SCHED_EXTRA_FLAGS ?=
+NVCCFLAGS += $(SCHED_EXTRA_FLAGS)
+FLAGS_STAMP := extra_cxxflags.stamp
+
 OBJS      := seq_pool.o prefix_cache.o batch_sched.o batched_kda_swap.o
 
-.PHONY: all lib test test_host clean
+.PHONY: all lib test test_host clean FORCE
+
+$(FLAGS_STAMP): FORCE
+	@printf '%s\n' '$(SCHED_EXTRA_FLAGS)' | cmp -s - $@ || printf '%s\n' '$(SCHED_EXTRA_FLAGS)' > $@
+FORCE:
 
 all: lib test
 
@@ -34,7 +44,7 @@ prefix_cache.o: prefix_cache.cpp sched_internal.h sched_v7.h sched_page.h
 batch_sched.o: batch_sched.cpp sched_internal.h sched_v7.h sched_page.h
 	$(CXX) $(CXXFLAGS) -c $< -o $@
 
-batched_kda_swap.o: batched_kda_swap.cu sched_internal.h sched_v7.h sched_page.h ../include/kimi_ptx.cuh ../include/kimi_kda_tree.cuh ../include/kimi_kda_tree_dfs.cuh ../include/kimi_kernels.cuh ../include/kimi_fast.h
+batched_kda_swap.o: batched_kda_swap.cu sched_internal.h sched_v7.h sched_page.h ../include/kimi_ptx.cuh ../include/kimi_kda_tree.cuh ../include/kimi_kda_tree_dfs.cuh ../include/kimi_kernels.cuh ../include/kimi_fast.h $(FLAGS_STAMP)
 	$(NVCC) $(NVCCFLAGS) -c $< -o $@
 
 test: test_sched_v7
@@ -75,4 +85,4 @@ test_host: test_prefill_pick_host test_prefill_plan_host
 
 clean:
 	rm -f $(OBJS) libkimi_sched_v7.a test_sched_v7 test_prefill_pick_host test_prefill_plan_host test_onepass_sched_host \
-	      test_repl_head_sched_host
+	      test_repl_head_sched_host $(FLAGS_STAMP)

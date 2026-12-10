@@ -792,358 +792,9 @@ void batch_gather_sample_banks_kernel(
     }
 }
 
-// ============================================================================
-// Self-Contained 0-Spill CUDA-Graph-Safe Unique-Union + Compact Selected-KV
-// Key64 = (owner << 40) | (gp << 8) | off   -> global sort+dedup+owner partition!
-// ============================================================================
-__global__ __launch_bounds__(1024, 1)
-void uu_build_and_sort_rows_kernel(
-    const uint32_t* const* __restrict__ seq_gpages_ptrs,
-    const uint32_t* __restrict__ seq_n_gp,
-    const uint32_t* __restrict__ uu_row_seq,
-    const uint32_t* __restrict__ uu_row_mode,   // 0 = DSA slots, 1 = contiguous [0..comm_len)
-    const uint32_t* __restrict__ uu_row_comm,
-    const uint32_t* __restrict__ d_in_slots,    // [num_uu_rows, slots_stride]
-    const uint32_t* __restrict__ d_in_counts,   // [num_uu_rows]
-    uint32_t slots_stride,
-    uint32_t world_size,
-    uint64_t* __restrict__ out_buf,             // [num_uu_rows, 2048]
-    uint32_t* __restrict__ out_cnts,            // [num_uu_rows]
-    uint32_t seq_dedup = 0u)
-{
-    uint32_t r   = blockIdx.x;
-    uint32_t tid = threadIdx.x;  // 0..1023 (2 keys/thread = 2048!)
-    __shared__ uint64_t sm_keys[2048];
-    __shared__ uint32_t sm_wtot[64];
-    __shared__ uint32_t sm_wbase[64];
-    __shared__ uint32_t sm_row_total;
-
-    uint32_t si        = uu_row_seq[r];
-    uint32_t mode      = uu_row_mode[r];
-    if (mode >= 2u) {
-        if (tid == 0u) out_cnts[r] = 0u;
-        return;
-    }
-    uint32_t comm_len  = uu_row_comm[r];
-    if (seq_dedup != 0u && mode == 1u && r > 0u &&
-        uu_row_seq[r - 1u] == si && uu_row_mode[r - 1u] == 1u && uu_row_comm[r - 1u] == comm_len) {
-        // Non-leader row of the same mode==1 sequence emits the exact same committed [0..comm_len) keys;
-        // skipping its bitonic sort + merge + dedup preserves unique_keys bit-for-bit with zero graph recapture.
-        if (tid == 0u) out_cnts[r] = 0u;
-        return;
-    }
-    const uint32_t* gp_tbl = seq_gpages_ptrs[si];
-    uint32_t n_gp      = seq_n_gp[si];
-    uint32_t raw_cnt   = (mode == 0u) ? (d_in_counts ? d_in_counts[r] : slots_stride) : comm_len;
-    if (raw_cnt > KIMI_IDX_KEEP) raw_cnt = KIMI_IDX_KEEP;
-
-#pragma unroll
-    for (uint32_t h = 0u; h < 2u; h++) {
-        uint32_t k = h * 1024u + tid;
-        uint64_t key = 0xFFFFFFFFFFFFFFFFull;
-        if (k < raw_cnt && gp_tbl) {
-            uint32_t lp = 0u, off = 0u;
-            bool ok = false;
-            if (mode == 0u) {
-                uint32_t sv = d_in_slots[uint64_t(r) * slots_stride + k];
-                if (sv != CTX_V6_INVALID_SLOT && (sv & CTX_V6_STAGED_BIT) == 0u) {
-                    lp  = sv >> 8u;
-                    off = sv & 255u;
-                    ok  = true;
-                }
-            } else {
-                lp  = k >> 8u;
-                off = k & 255u;
-                ok  = true;
-            }
-            if (ok && lp < n_gp) {
-                uint32_t gp = gp_tbl[lp];
-                if (gp != SCHED_INVALID_SLOT) {
-                    uint32_t own = sched_page_owner(gp, lp, world_size);
-                    key = (uint64_t(own) << 40u) | (uint64_t(gp) << 8u) | uint64_t(off);
-                }
-            }
-        }
-        sm_keys[k] = key;
-    }
-    __syncthreads();
-
-    // Exact 2048-element SMEM Bitonic Sort (11 outer stages, 1024 compare-exchange pairs/step)
-    for (uint32_t k = 2u; k <= 2048u; k <<= 1u) {
-        for (uint32_t j = k >> 1u; j > 0u; j >>= 1u) {
-            uint32_t low  = ((tid & ~(j - 1u)) << 1u) | (tid & (j - 1u));
-            uint32_t high = low | j;
-            bool asc      = ((low & k) == 0u);
-            uint64_t a = sm_keys[low], b = sm_keys[high];
-            if ((a > b) == asc) {
-                sm_keys[low]  = b;
-                sm_keys[high] = a;
-            }
-            __syncthreads();
-        }
-    }
-
-    uint32_t warp = tid >> 5u;
-    uint32_t lane = tid & 31u;
-    bool     keep_arr[2];
-    uint32_t loff_arr[2];
-    uint64_t val_arr[2];
-#pragma unroll
-    for (uint32_t h = 0u; h < 2u; h++) {
-        uint32_t i = h * 1024u + tid;
-        uint64_t v = sm_keys[i];
-        bool kp    = (v != 0xFFFFFFFFFFFFFFFFull) && (i == 0u || v != sm_keys[i - 1u]);
-        uint32_t m = __ballot_sync(0xFFFFFFFFu, kp);
-        uint32_t l = __popc(m & ((1u << lane) - 1u));
-        if (lane == 31u) sm_wtot[h * 32u + warp] = l + (kp ? 1u : 0u);
-        keep_arr[h] = kp;
-        loff_arr[h] = l;
-        val_arr[h]  = v;
-    }
-    __syncthreads();
-    if (tid == 0u) {
-        uint32_t s = 0u;
-        for (uint32_t w = 0u; w < 64u; w++) {
-            sm_wbase[w] = s;
-            s += sm_wtot[w];
-        }
-        sm_row_total = s;
-    }
-    __syncthreads();
-
-    uint64_t* dst = out_buf + uint64_t(r) * KIMI_IDX_KEEP;
-#pragma unroll
-    for (uint32_t h = 0u; h < 2u; h++) {
-        if (keep_arr[h]) {
-            dst[sm_wbase[h * 32u + warp] + loff_arr[h]] = val_arr[h];
-        }
-    }
-    if (tid == 0u) out_cnts[r] = sm_row_total;
-}
-
-__global__ __launch_bounds__(256, 4)
-void uu_merge_pairs_kernel(
-    const uint64_t* __restrict__ buf_in,
-    const uint32_t* __restrict__ cnt_in,
-    uint64_t* __restrict__ buf_out,
-    uint32_t* __restrict__ cnt_out,
-    uint32_t num_rows,
-    uint32_t stride)
-{
-    uint32_t p    = blockIdx.y;
-    uint32_t idxA = p * 2u * stride;
-    if (idxA >= num_rows) return;
-    uint32_t idxB = idxA + stride;
-    uint32_t nA   = cnt_in[idxA];
-    uint32_t nB   = (idxB < num_rows) ? cnt_in[idxB] : 0u;
-    uint32_t nTot = nA + nB;
-    uint32_t k    = blockIdx.x * 256u + threadIdx.x;
-    if (k == 0u) cnt_out[idxA] = nTot;
-    if (k >= nTot) return;
-
-    const uint64_t* A = buf_in  + uint64_t(idxA) * KIMI_IDX_KEEP;
-    const uint64_t* B = buf_in  + uint64_t(idxB) * KIMI_IDX_KEEP;
-    uint64_t*       O = buf_out + uint64_t(idxA) * KIMI_IDX_KEEP;
-    if (nB == 0u) {
-        O[k] = A[k];
-        return;
-    }
-    if (nA == 0u) {
-        O[k] = B[k];
-        return;
-    }
-
-    uint32_t lo = (k > nB) ? (k - nB) : 0u;
-    uint32_t hi = (k < nA) ? k : nA;
-    uint32_t ia = lo;
-    while (lo <= hi) {
-        uint32_t mid = (lo + hi) >> 1u;
-        uint32_t ib  = k - mid;
-        if (mid > 0u && ib < nB && A[mid - 1u] > B[ib]) {
-            hi = mid - 1u;
-        } else if (ib > 0u && mid < nA && B[ib - 1u] > A[mid]) {
-            lo = mid + 1u;
-        } else {
-            ia = mid;
-            break;
-        }
-    }
-    uint32_t ib = k - ia;
-    bool pickA  = (ib >= nB) || (ia < nA && A[ia] <= B[ib]);
-    O[k]        = pickA ? A[ia] : B[ib];
-}
-
-__global__ __launch_bounds__(256, 1)
-void uu_dedup_owner_partition_kernel(
-    const uint64_t* __restrict__ sorted_in,
-    const uint32_t* __restrict__ total_cnt_ptr,
-    uint32_t world_size,
-    uint64_t* __restrict__ out_unique_keys,
-    uint32_t* __restrict__ out_owner_offs,
-    uint32_t* __restrict__ out_owner_cnts,
-    uint32_t* __restrict__ out_meta)  // [0]=U, [1]=max_owner_cnt
-{
-    uint32_t tid  = threadIdx.x;
-    uint32_t warp = tid >> 5u;
-    uint32_t lane = tid & 31u;
-    uint32_t N    = *total_cnt_ptr;
-
-    __shared__ uint32_t sm_wtot[8];
-    __shared__ uint32_t sm_wbase[8];
-    __shared__ uint32_t sm_running_u;
-    __shared__ uint32_t sm_offs[8];
-    __shared__ uint32_t sm_ends[8];
-    if (tid == 0u) sm_running_u = 0u;
-    if (tid < 8u) { sm_offs[tid] = 0xFFFFFFFFu; sm_ends[tid] = 0u; }
-    __syncthreads();
-
-    for (uint32_t base = 0u; base < N; base += 256u) {
-        uint32_t idx  = base + tid;
-        bool valid    = (idx < N);
-        uint64_t val  = valid ? sorted_in[idx] : 0ull;
-        bool keep     = valid && (idx == 0u || val != sorted_in[idx - 1u]);
-        uint32_t m    = __ballot_sync(0xFFFFFFFFu, keep);
-        uint32_t loff = __popc(m & ((1u << lane) - 1u));
-        if (lane == 31u) sm_wtot[warp] = loff + (keep ? 1u : 0u);
-        __syncthreads();
-        if (tid == 0u) {
-            uint32_t s = sm_running_u;
-            for (uint32_t w = 0u; w < 8u; w++) { sm_wbase[w] = s; s += sm_wtot[w]; }
-            sm_running_u = s;
-        }
-        __syncthreads();
-        if (keep) out_unique_keys[sm_wbase[warp] + loff] = val;
-        __syncthreads();
-    }
-
-    uint32_t U = sm_running_u;
-    for (uint32_t u = tid; u < U; u += 256u) {
-        uint32_t own = uint32_t(out_unique_keys[u] >> 40u);
-        if (own < world_size) {
-            if (u == 0u || uint32_t(out_unique_keys[u - 1u] >> 40u) != own) sm_offs[own] = u;
-            if (u + 1u == U || uint32_t(out_unique_keys[u + 1u] >> 40u) != own) sm_ends[own] = u + 1u;
-        }
-    }
-    __syncthreads();
-    if (tid == 0u) {
-        uint32_t max_own = 0u;
-        for (uint32_t r = 0u; r < world_size; r++) {
-            uint32_t cnt = (sm_offs[r] != 0xFFFFFFFFu && sm_ends[r] > sm_offs[r])
-                ? (sm_ends[r] - sm_offs[r]) : 0u;
-            out_owner_offs[r] = (cnt > 0u) ? sm_offs[r] : U;
-            out_owner_cnts[r] = cnt;
-            if (cnt > max_own) max_own = cnt;
-        }
-        for (uint32_t r = world_size; r < 8u; r++) {
-            out_owner_offs[r] = U;
-            out_owner_cnts[r] = 0u;
-        }
-        out_meta[0] = U;
-        out_meta[1] = max_own;
-    }
-}
-
-__global__ __launch_bounds__(256, 4)
-void uu_remap_rows_kernel(
-    const uint64_t* __restrict__ unique_keys,
-    const uint32_t* __restrict__ uu_meta,
-    const uint32_t* const* __restrict__ seq_gpages_ptrs,
-    const uint32_t* __restrict__ seq_n_gp,
-    const uint32_t* __restrict__ uu_row_seq,
-    const uint32_t* __restrict__ uu_row_mode,
-    const uint32_t* __restrict__ uu_row_comm,
-    const uint32_t* __restrict__ row_start_per_seq, // nullable -> append causal staged [0..r_in_seq] for mode==1
-    const uint32_t* __restrict__ d_in_slots,
-    const uint32_t* __restrict__ d_in_counts,
-    uint32_t in_stride,
-    uint32_t world_size,
-    uint32_t* __restrict__ out_remap_slots,        // [num_uu_rows, KIMI_IDX_KEEP]
-    uint32_t* __restrict__ out_row_counts,         // [num_uu_rows]
-    uint32_t row_base = 0u,
-    const uint32_t* __restrict__ d_ancestor_mask = nullptr)
-{
-    uint32_t r        = blockIdx.x;
-    uint32_t tid      = threadIdx.x;
-    uint32_t si       = uu_row_seq[r];
-    uint32_t mode     = uu_row_mode[r];
-    if (mode >= 2u) {
-        if (tid == 0u && out_row_counts) out_row_counts[r] = 0u;
-        return;
-    }
-    uint32_t comm_len = uu_row_comm[r];
-    const uint32_t* gp_tbl = seq_gpages_ptrs[si];
-    uint32_t n_gp     = seq_n_gp[si];
-    uint32_t U        = uu_meta[0];
-
-    uint32_t r_in_seq   = (row_start_per_seq != nullptr) ? ((row_base + r) - row_start_per_seq[si]) : 0u;
-    uint32_t amask      = (mode == 1u && d_ancestor_mask != nullptr) ? d_ancestor_mask[row_base + r] : 0u;
-    uint32_t staged_add = 0u;
-    if (mode == 1u && row_start_per_seq != nullptr) {
-        staged_add = (amask != 0u) ? uint32_t(__popc(amask)) : (r_in_seq + 1u);
-    }
-    uint32_t raw_cnt  = (mode == 0u) ? (d_in_counts ? d_in_counts[r] : in_stride) : comm_len;
-    if (raw_cnt + staged_add > KIMI_IDX_KEEP) raw_cnt = (KIMI_IDX_KEEP > staged_add) ? (KIMI_IDX_KEEP - staged_add) : 0u;
-    uint32_t total_out = raw_cnt + staged_add;
-    if (tid == 0u && out_row_counts) out_row_counts[r] = total_out;
-
-    for (uint32_t k = tid; k < total_out; k += 256u) {
-        uint32_t out_v = CTX_V6_INVALID_SLOT;
-        if (k < raw_cnt) {
-            if (mode == 0u) {
-                uint32_t sv = d_in_slots[uint64_t(r) * in_stride + k];
-                if (sv == CTX_V6_INVALID_SLOT || (sv & CTX_V6_STAGED_BIT) != 0u) {
-                    out_v = sv;
-                } else {
-                    uint32_t lp  = sv >> 8u;
-                    uint32_t off = sv & 255u;
-                    if (lp < n_gp && gp_tbl && gp_tbl[lp] != SCHED_INVALID_SLOT && U > 0u) {
-                        uint32_t gp   = gp_tbl[lp];
-                        uint64_t key  = (uint64_t(sched_page_owner(gp, lp, world_size)) << 40u) | (uint64_t(gp) << 8u) | uint64_t(off);
-                        uint32_t lo = 0u, hi = U;
-                        while (lo < hi) {
-                            uint32_t mid = (lo + hi) >> 1u;
-                            uint64_t mv  = unique_keys[mid];
-                            if (mv < key) lo = mid + 1u;
-                            else hi = mid;
-                        }
-                        if (lo < U && unique_keys[lo] == key) out_v = lo;
-                    }
-                }
-            } else {
-                uint32_t lp  = k >> 8u;
-                uint32_t off = k & 255u;
-                if (lp < n_gp && gp_tbl && gp_tbl[lp] != SCHED_INVALID_SLOT && U > 0u) {
-                    uint32_t gp   = gp_tbl[lp];
-                    uint64_t key  = (uint64_t(sched_page_owner(gp, lp, world_size)) << 40u) | (uint64_t(gp) << 8u) | uint64_t(off);
-                    uint32_t lo = 0u, hi = U;
-                    while (lo < hi) {
-                        uint32_t mid = (lo + hi) >> 1u;
-                        uint64_t mv  = unique_keys[mid];
-                        if (mv < key) lo = mid + 1u;
-                        else hi = mid;
-                    }
-                    if (lo < U && unique_keys[lo] == key) out_v = lo;
-                }
-            }
-        } else {
-            if (amask != 0u) {
-                uint32_t target_idx = k - raw_cnt;
-                uint32_t m = amask;
-                uint32_t bit = 0u;
-                while (m != 0u) {
-                    uint32_t b = uint32_t(__ffs(int(m)) - 1);
-                    if (target_idx == 0u) { bit = b; break; }
-                    m &= (m - 1u);
-                    target_idx--;
-                }
-                out_v = CTX_V6_STAGED_BIT | bit;
-            } else {
-                out_v = CTX_V6_STAGED_BIT | (k - raw_cnt);
-            }
-        }
-        out_remap_slots[uint64_t(r) * KIMI_IDX_KEEP + k] = out_v;
-    }
-}
+}  // namespace kimi
+#include "uu_union.cuh"
+namespace kimi {
 
 // Scatter U gathered unique BF16 vectors (plus STAGED_BIT entries) back to sequential order via uu_remap_slots
 __global__ __launch_bounds__(256, 4)
@@ -2261,6 +1912,13 @@ bool BatchExecArena::alloc(uint32_t ws_ranks, uint32_t n_mla, uint32_t max_seq_p
         free();
         return false;
     }
+#if KIMI_UNION_BITMAP
+    // Without it (borrowed storage, no pool layout, failed allocation) the union takes the default form: same bytes.
+    if (storage == nullptr && uu_bm_local_pages > 0u) {
+        (void)uu_bm.alloc(world_size, uu_bm_local_pages, uu_bm_repl_base, uint32_t(M), uint32_t(KK),
+                          uint32_t(TM * KK), stream);
+    }
+#endif
     initialized = true;
     return true;
 }
@@ -2328,6 +1986,9 @@ void BatchExecArena::free() {
 #if KIMI_REMOTE_KV_CACHE
     rkv = rkv::ArenaView{};
 #endif
+#if KIMI_UNION_BITMAP
+    uu_bm.release();
+#endif
     initialized = false;
 }
 
@@ -2338,6 +1999,14 @@ bool KimiEngine::ensure_batch_arena_ready(bool need_moe_sc) {
 #if KIMI_REMOTE_KV_CACHE
     // Same condition as the RAM plan's est_rkv (the scheduler's world size > 1).
     batch_arena.rkv_wanted = sharded_kv && rdma_enabled && comm_mem.loopback_mode == 0u;
+#endif
+#if KIMI_UNION_BITMAP
+    if (sched && !batch_arena.initialized) {
+        SchedPhysicalPlan plan{};
+        sched_v7_get_physical_plan(sched, &plan);
+        batch_arena.uu_bm_local_pages = plan.gpu_kv_pages_allocated;
+        batch_arena.uu_bm_repl_base   = plan.local_phys_pages;
+    }
 #endif
     if (!batch_arena.alloc(cfg.world_size, uint32_t(ctx_pools.size()), enforced_pages,
                            need_moe_sc)) {
@@ -2408,6 +2077,13 @@ void KimiEngine::launch_uu_union(
 {
     auto& ba = batch_arena;
     const uint32_t kv_world = sharded_kv ? cfg.world_size : 1u;
+#if KIMI_UNION_BITMAP
+    if (ba.uu_bm.ready(kv_world)) {
+        launch_uu_union_bitmap_rows(r0, n_rows, row_base, d_in_slots, d_in_counts, d_seq_row_starts, st,
+                                    d_ancestor_mask);
+        return;
+    }
+#endif
     uu_build_and_sort_rows_kernel<<<n_rows, 1024, 0, st>>>(
         ba.uu_seq_gpages_ptrs, ba.uu_seq_n_gp,
         ba.uu_row_seq + r0, ba.uu_row_mode + r0, ba.uu_row_comm + r0,
@@ -2440,6 +2116,41 @@ void KimiEngine::launch_uu_union(
         ba.uu_remap_slots + uint64_t(r0) * KIMI_IDX_KEEP,
         ba.uu_row_out_cnts + r0, row_base, d_ancestor_mask);
 }
+
+#if KIMI_UNION_BITMAP
+// launch_uu_union with the bitmap (uu_union.cuh); the check build also builds the default form and compares.
+void KimiEngine::launch_uu_union_bitmap_rows(
+    uint32_t r0, uint32_t n_rows, uint32_t row_base,
+    const uint32_t* d_in_slots, const uint32_t* d_in_counts,
+    const uint32_t* d_seq_row_starts, cudaStream_t st,
+    const uint32_t* d_ancestor_mask)
+{
+    auto& ba = batch_arena;
+    UuUnionIo io{};
+    io.seq_gpages     = ba.uu_seq_gpages_ptrs;
+    io.seq_n_gp       = ba.uu_seq_n_gp;
+    io.row_seq        = ba.uu_row_seq + r0;
+    io.row_mode       = ba.uu_row_mode + r0;
+    io.row_comm       = ba.uu_row_comm + r0;
+    io.seq_row_starts = d_seq_row_starts;
+    io.in_slots       = d_in_slots;
+    io.in_counts      = d_in_counts;
+    io.ancestor_mask  = d_ancestor_mask;
+    io.n_rows         = n_rows;
+    io.row_base       = row_base;
+    io.world          = sharded_kv ? cfg.world_size : 1u;
+    io.keys           = ba.uu_unique_keys;
+    io.offs           = ba.uu_owner_offs;
+    io.cnts           = ba.uu_owner_cnts;
+    io.meta           = ba.uu_meta;
+    io.remap          = ba.uu_remap_slots + uint64_t(r0) * KIMI_IDX_KEEP;
+    io.row_cnts       = ba.uu_row_out_cnts + r0;
+    launch_uu_union_bitmap(ba.uu_bm, io, st);
+#if KIMI_UNION_BITMAP_CHECK
+    launch_uu_union_check(ba.uu_bm, io, ba.uu_buf_A, ba.uu_cnt_A, ba.uu_buf_B, ba.uu_cnt_B, r0, st);
+#endif
+}
+#endif
 
 // Unique-Union + Owner-Packed Compact Selected-KV RDMA Collective (SLOT_AUX + ALLGATHER_BULK)
 // Produces gathered_kv[0..U-1] + uu_remap_slots[r0..r0+n_rows-1] + uu_row_out_cnts[r0..r0+n_rows-1]!
@@ -3762,6 +3473,60 @@ KimiFastStatus KimiEngine::rkv_check_report(const char* why, bool force) {
         std::fprintf(stderr, " first: layer=%u row=%u key=0x%llx", h.first_layer, h.first_row, h.first_key);
     }
     std::fprintf(stderr, "\n");
+    last_bad = bad;
+    return KIMI_FAST_OK;
+}
+#endif
+
+#if KIMI_KDA_LINEAR_FAST_CHECK
+bool kda_linear_check_read_decode(unsigned long long* out);   // src/kernels_kda_mla.cu
+bool kda_linear_check_read_batched(unsigned long long* out);  // sched_v7/batched_kda_swap.cu
+#endif
+
+#if KIMI_UNION_BITMAP_CHECK || KIMI_KDA_LINEAR_FAST_CHECK
+// Check builds: one "[ubm-check]" and / or "[kda-linear-check]" line after the first step, every 64 steps, whenever
+// a mismatch count changed and when `force` is set (sequence release). Counters that cannot be read fail the step
+// like a failed launch: the mesh is stopped so that no rank serves on unchecked.
+KimiFastStatus KimiEngine::decode_check_report(const char* why, bool force) {
+    static unsigned long long steps = 0ull, last_bad = ~0ull;
+    bool ok = cudaStreamSynchronize(stream_main) == cudaSuccess;
+    unsigned long long bad = 0ull;
+#if KIMI_UNION_BITMAP_CHECK
+    const ubm::State& u = batch_arena.uu_bm;
+    ubm::CheckCounters h{};
+    uint32_t bad_keys = 0u;
+    if (ok && u.check != nullptr) {
+        ok = cudaMemcpy(&h, u.check, sizeof(h), cudaMemcpyDeviceToHost) == cudaSuccess &&
+             cudaMemcpy(&bad_keys, u.v.bad, sizeof(bad_keys), cudaMemcpyDeviceToHost) == cudaSuccess;
+    }
+    bad += h.mismatches + bad_keys;
+#endif
+#if KIMI_KDA_LINEAR_FAST_CHECK
+    unsigned long long kd[4] = {}, kb[4] = {};
+    ok = ok && kda_linear_check_read_decode(kd) && kda_linear_check_read_batched(kb);
+    bad += kd[2] + kb[2];
+#endif
+    if (!ok) {
+        std::fprintf(stderr, "[decode-check] r%u %s: counters unavailable, failing the step\n", cfg.rank, why);
+        if (has_ctrl && comm) kimi_comm_v5_inject_error(comm, COMM_V5_ERR_STOPPED);
+        return KIMI_FAST_ERR_CUDA;
+    }
+    if (!force) steps++;
+    if (!force && steps != 1ull && bad == last_bad && (steps % 64ull) != 0ull) return KIMI_FAST_OK;
+#if KIMI_UNION_BITMAP_CHECK
+    std::fprintf(stderr,
+                 "[ubm-check] r%u %s steps=%llu bitmap=%s unions=%llu keys=%llu entries=%llu mismatches=%llu "
+                 "bad_keys=%u first_what=%u first_index=%u\n",
+                 cfg.rank, why, steps, u.check != nullptr ? "on" : "off", h.unions, h.keys, h.entries,
+                 h.mismatches, bad_keys, h.first_what, h.first_index);
+#endif
+#if KIMI_KDA_LINEAR_FAST_CHECK
+    std::fprintf(stderr,
+                 "[kda-linear-check] r%u %s steps=%llu schedules=%llu chains=%llu mismatches=%llu "
+                 "(decode %llu/%llu/%llu, batched %llu/%llu/%llu)\n",
+                 cfg.rank, why, steps, kd[0] + kb[0], kd[1] + kb[1], kd[2] + kb[2],
+                 kd[0], kd[1], kd[2], kb[0], kb[1], kb[2]);
+#endif
     last_bad = bad;
     return KIMI_FAST_OK;
 }

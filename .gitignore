@@ -19,6 +19,7 @@ nvme_cache_v8/test_nvme_cache
 pack_v6/kimi_pack_v6
 pack_v6/test_pack_v6
 sched_v7/test_sched_v7
+sched_v7/extra_cxxflags.stamp
 sched_v7/test_prefill_pick_host
 sched_v7/test_prefill_plan_host
 sched_v7/test_onepass_sched_host

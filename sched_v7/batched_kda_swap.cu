@@ -1749,3 +1749,10 @@ SchedStatus sched_v7_launch_batched_kda_step_quant_linear(
 }
 
 }  // extern "C"
+
+#if KIMI_KDA_LINEAR_FAST_CHECK
+namespace kimi {
+// Check build: this translation unit's linear-schedule counters (kimi_kda_tree_dfs.cuh).
+bool kda_linear_check_read_batched(unsigned long long* out) { return kda_detail::dfs_linear_check_read(out); }
+}  // namespace kimi
+#endif
