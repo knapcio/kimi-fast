@@ -59,10 +59,23 @@ build/ref_v5_kda_mla.o: ../kernels_v5/kda_mla_v5.cu ../kernels_v5/kda_mla_v5.cuh
 build/ref_loader.o: ../src/kimi_loader.cpp $(REF_HDRS) | build
 	$(CXX) $(CXXFLAGS) -ffunction-sections -fdata-sections -c $< -o $@
 
-build/test_prefill_v7: test_prefill_v7.cu dense_mxfp8_v7.cuh kda_wy_v7.cuh dsa_tc_prefill_v7.cuh flash_mla_unabsorbed_v7.cuh ../include/kimi_postwht_pack.cuh \
+DYNK_TEST_FLAG := $(filter -DKIMI_TURBO_PREFILL_DYNK -DKIMI_TURBO_PREFILL_DYNK=%,$(EXTRA_CXXFLAGS))
+# Only Test 11 dispatches the v5 routed MoE.
+ifneq ($(filter-out -DKIMI_TURBO_PREFILL_DYNK=0,$(DYNK_TEST_FLAG)),)
+REF_CU_OBJS += build/ref_v5_moe.o
+endif
+
+build/ref_v5_moe.o: ../kernels_v5/moe_prefill_full.cu ../kernels_v5/moe_prefill_full.cuh $(REF_HDRS) $(MOE_LAYOUT_HDRS) | build
+	$(NVCC) $(NVCCFLAGS) -c $< -o $@
+
+.PHONY: FORCE
+build/dynk_test_flag.stamp: FORCE | build
+	@printf '%s\n' '$(DYNK_TEST_FLAG)' | cmp -s - $@ || printf '%s\n' '$(DYNK_TEST_FLAG)' > $@
+
+build/test_prefill_v7: build/dynk_test_flag.stamp ../src/prefill_moe_dispatch.cuh ../include/kimi_prefill_dynk.cuh ../include/kimi_prefill_dynk.h test_prefill_v7.cu dense_mxfp8_v7.cuh kda_wy_v7.cuh dsa_tc_prefill_v7.cuh flash_mla_unabsorbed_v7.cuh ../include/kimi_postwht_pack.cuh \
                        build/libkimi_prefill_v7.a $(REF_CU_OBJS) $(REF_CPP_OBJS) | build
 	$(NVCC) -O3 -std=c++17 -gencode arch=$(ARCH),code=$(CODE) -I. -I../include -I../kernels_v5 --expt-relaxed-constexpr \
-		-Xcompiler "-Wall -Wextra" -Xlinker --gc-sections \
+		$(DYNK_TEST_FLAG) -Xcompiler "-Wall -Wextra" -Xlinker --gc-sections \
 		test_prefill_v7.cu build/libkimi_prefill_v7.a $(REF_CU_OBJS) $(REF_CPP_OBJS) $(LDFLAGS) -o $@
 
 test: build/test_prefill_v7

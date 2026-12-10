@@ -273,6 +273,40 @@ void test_fingerprint_pinned() {
           fingerprint_crc(d), kDefaultFingerprintCrc);
 }
 
+void test_turbo_prefill_dynk() {
+    using namespace kimi::prefill_dynk;
+    const bool enabled = KIMI_TURBO_PREFILL_DYNK != 0;
+    const StartupDigest base = default_build_digest();
+    StartupDigest plain = base;
+    plain.config_flags |= kimi::startup_prefill_dynk_flag(false);
+    CHECK(!std::memcmp(&base, &plain, sizeof(base)), "default-mode agreement bytes changed");
+    StartupDigest turbo = base;
+    turbo.sched_ready |= 1u << 15;
+    StartupDigest variant = turbo;
+    variant.config_flags |= kimi::startup_prefill_dynk_flag(true);
+    CHECK((variant.config_flags ^ turbo.config_flags) == (enabled ? kimi::kStartupConfigTurboPrefillDynK : 0u),
+          "incorrect turbo agreement bit");
+    CHECK(same_fingerprint_input(turbo, variant) == !enabled &&
+          (fingerprint_crc(turbo) != fingerprint_crc(variant)) == enabled, "incorrect turbo cache key");
+    CHECK(!eligible_rows(false, 4096u, 8192u) && !eligible_rows(true, 256u, 256u) &&
+          eligible_rows(true, 256u, 257u) == (enabled ? 1u : 0u) &&
+          eligible_rows(true, 4096u, 4113u) == (enabled ? 3857u : 0u) &&
+          eligible_rows(true, 1024u, 8192u) == (enabled ? 1024u : 0u), "incorrect eligible prefix");
+    CHECK(sequence_rows(true, 64u, 3808u, 4096u) == (enabled ? 32u : 0u) &&
+          !sequence_rows(false, 8u, 64u, 4096u) && !sequence_rows(true, 8u, 4096u, 3072u),
+          "incorrect mixed prefill/decode eligibility");
+    CHECK(cache_limit(true, 4097u) == (enabled ? 3841u : UINT32_MAX) &&
+          cache_limit(true, 8192u) == (enabled ? 7936u : UINT32_MAX) &&
+          cache_limit(true, 256u) == (enabled ? 0u : UINT32_MAX) &&
+          cache_limit(false, 4097u) == UINT32_MAX, "incorrect prefix cache limit");
+    CHECK(!eligible_layer(8u) && eligible_layer(9u) && eligible_layer(84u) && !eligible_layer(85u),
+          "incorrect edge layer guard");
+    const float lower = std::nextafter(0.875f, 0.0f);
+    CHECK(keep_count(0.875f, 1.0f, 1.0f) == 4u && keep_count(lower, 0.875f, 1.0f) == 8u &&
+          keep_count(0.5f, lower, 1.0f) == 16u && keep_count(0.0f, 0.0f, 0.0f) == 16u,
+          "incorrect retained mass boundary");
+}
+
 void test_fingerprint_invariance() {
     std::printf("[TEST] NVMe fingerprint ignores decode-only and startup-only settings\n");
     const StartupDigest base = default_build_digest();
@@ -429,6 +463,7 @@ int main() {
     test_horizon_collision();
     test_dspark_prior();
     test_fingerprint_pinned();
+    test_turbo_prefill_dynk();
     test_fingerprint_invariance();
     test_cache_pool_tokens_transport_only();
     test_default_vs_variant_builds();

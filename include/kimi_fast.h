@@ -177,6 +177,13 @@ KimiFastStatus kimi_fast_prefill_chunk(KimiFastHandle* h, uint32_t seq_id, const
                                        uint32_t num_tokens, uint32_t start_pos,
                                        uint32_t* out_next_token);
 
+#if KIMI_TURBO_PREFILL_DYNK
+// Like kimi_fast_prefill_chunk, with the number of prompt tokens from start_pos through the final chunk.
+KimiFastStatus kimi_fast_prefill_chunk_remaining(KimiFastHandle* h, uint32_t seq_id, const uint32_t* tokens,
+                                                uint32_t num_tokens, uint32_t start_pos, uint32_t prompt_remaining,
+                                                uint32_t* out_next_token);
+#endif
+
 // Commits the accepted branch of Tree-KDA / Conv / MLA KV state on device.
 KimiFastStatus kimi_fast_commit(KimiFastHandle* h, uint32_t seq_id,
                                 const uint32_t* accepted_node_indices, uint32_t count);

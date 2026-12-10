@@ -1,5 +1,6 @@
 // engine_prefill.cu — PrefillWorkspace, chunked v5/v7 prefill & sharded v8 prefill
 #include "engine_state.h"
+#include "prefill_moe_dispatch.cuh"
 
 namespace kimi {
 
@@ -228,6 +229,9 @@ bool KimiEngine::ensure_pf_v7_ws() {
 // High-throughput v7 Chunked Prefill (M <= 4096) via kimi_prefill_v7::exec_prefill_chunk_v7!
 KimiFastStatus KimiEngine::exec_prefill_v7_all(const uint32_t* tokens, uint32_t num_tokens, uint32_t start_pos,
                                                bool need_head_last, uint32_t* out_next_token,
+#if KIMI_TURBO_PREFILL_DYNK
+                                               uint32_t prompt_remaining,
+#endif
                                                uint32_t top_logprobs) {
     auto abort_dist_v7 = [&]() {
         if (rdma_enabled && comm) {
@@ -295,7 +299,11 @@ KimiFastStatus KimiEngine::exec_prefill_v7_all(const uint32_t* tokens, uint32_t 
         pargs.capture_dspark_taps = has_dspark_loaded() && chunk_in_dspark_win;
         KimiFastStatus rc = kimi_prefill_v7::exec_prefill_chunk_v7(
             pf_v7_ws, pargs, tokens + off, m, pos, is_last, need_head,
-            (is_last && want_pred_r0) ? &last_pred : nullptr);
+            (is_last && want_pred_r0) ? &last_pred : nullptr
+#if KIMI_TURBO_PREFILL_DYNK
+            , prefill_dynk::eligible_rows(turbo != nullptr, m, prompt_remaining - off)
+#endif
+            );
         if (rc != KIMI_FAST_OK) {
             abort_dist_v7();
             return rc;
@@ -389,11 +397,27 @@ KimiFastStatus KimiEngine::exec_prefill_v7_all(const uint32_t* tokens, uint32_t 
 }
 #endif
 
+static inline bool run_prefill_moe_v5(const LoadedLayer& layer, PrefillWorkspace& pf, uint32_t M,
+#if KIMI_TURBO_PREFILL_DYNK
+                                      uint32_t l, uint32_t eligible_rows,
+#endif
+                                      cudaStream_t stream) {
+    return kimi_v5::launch_moe_prefill_full(
+#if KIMI_TURBO_PREFILL_DYNK
+        l, eligible_rows,
+#endif
+        pf.down_lat, pf.topk_ids, pf.topk_gates, static_cast<const uint8_t*>(layer.moe_tp6_buf.ptr),
+        pf.moe_f32, M, pf.moe_sc, stream, nullptr, layer.moe_layout);
+}
+
 // High-throughput v5 Chunked Prefill (M <= 1024):
 //   128x128 MXFP8 GEMM + chronological KDA prefill + coalesced W_uv MLA + exact ctx_v6 DSA (>2048)
 //   + bm=64 deterministic MoE prefill + comm_v5 3x-lighter Owner-Reduce + single-row lm_head!
 KimiFastStatus KimiEngine::exec_prefill_chunk_v5(const uint32_t* tokens, uint32_t M, uint32_t start_pos,
                                                  bool is_last_chunk, bool need_head, uint32_t* out_next_token,
+#if KIMI_TURBO_PREFILL_DYNK
+                                                 uint32_t dynk_rows,
+#endif
                                                  uint32_t top_logprobs) {
     if (!pf_ws.alloc(has_dspark_loaded())) return KIMI_FAST_ERR_OOM;
     (void)attn_res_take_launch_error();  // drop errors latched before this chunk
@@ -631,10 +655,11 @@ KimiFastStatus KimiEngine::exec_prefill_chunk_v5(const uint32_t* tokens, uint32_
 
             // Complete deterministic bm=64 Trellis k1p5 MoE prefill (kernels_v5!)
             if (L.moe_tp6_buf.ptr) {
-                if (!kimi_v5::launch_moe_prefill_full(
-                        pf.down_lat, pf.topk_ids, pf.topk_gates,
-                        static_cast<const uint8_t*>(L.moe_tp6_buf.ptr),
-                        pf.moe_f32, M, pf.moe_sc, st, nullptr, L.moe_layout)) {
+                if (!run_prefill_moe_v5(L, pf, M,
+#if KIMI_TURBO_PREFILL_DYNK
+                                        l, dynk_rows,
+#endif
+                                        st)) {
                     return fail_v5_gemm("moe_prefill_full", l);
                 }
             } else {
@@ -1116,6 +1141,11 @@ struct ShardedPrefillStep {
     __nv_bfloat16* dsa_slab = sched_v7_get_dsa_kv_slab(engine.sched);
 
     const uint32_t end_pos = start_pos + M;
+    uint32_t prompt_end() const {
+        return (sid < SCHED_MAX_SEQS && engine.batch_seqs[sid].prompt_tokens.size() >= end_pos)
+            ? static_cast<uint32_t>(engine.batch_seqs[sid].prompt_tokens.size()) : end_pos;
+    }
+
     const uint32_t n_lp    = (end_pos + SCHED_PAGE_TOKENS - 1u) >> SCHED_PAGE_SHIFT;
 
     uint32_t pf_wave_req_used = CTX_V6_MAX_TREE_M;
@@ -1509,10 +1539,7 @@ struct ShardedPrefillStep {
             bulk_kv.user = &mla_ctx;
         }
 
-        const uint32_t final_prompt_end =
-            (sid < SCHED_MAX_SEQS && engine.batch_seqs[sid].prompt_tokens.size() >= end_pos)
-            ? static_cast<uint32_t>(engine.batch_seqs[sid].prompt_tokens.size())
-            : end_pos;
+        const uint32_t final_prompt_end = prompt_end();
         const uint32_t dspark_win_start =
             (final_prompt_end > DSPARK_SLIDING_WINDOW) ? (final_prompt_end - DSPARK_SLIDING_WINDOW) : 0u;
         const bool chunk_in_dspark_win = is_last_chunk || (end_pos > dspark_win_start);
@@ -1562,7 +1589,11 @@ struct ShardedPrefillStep {
         const bool do_head = (is_last_chunk && need_head && engine.w_lm_head && engine.final_norm);
         KimiFastStatus rc = kimi_prefill_v7::exec_prefill_chunk_v7(
             engine.pf_v7_ws, pargs, tokens, M, start_pos, is_last_chunk, do_head,
-            custom_head ? nullptr : out_next_token);
+            custom_head ? nullptr : out_next_token
+#if KIMI_TURBO_PREFILL_DYNK
+            , prefill_dynk::eligible_rows(engine.turbo != nullptr, M, final_prompt_end - start_pos)
+#endif
+            );
         if (rc != KIMI_FAST_OK) {
             if (engine.rdma_enabled && engine.comm) {
                 kimi_comm_v5_inject_error(engine.comm, COMM_V5_ERR_STOPPED);
@@ -1927,10 +1958,11 @@ struct ShardedPrefillStep {
                 }
 
                 if (L.moe_tp6_buf.ptr) {
-                    if (!kimi_v5::launch_moe_prefill_full(
-                            pf.down_lat, pf.topk_ids, pf.topk_gates,
-                            static_cast<const uint8_t*>(L.moe_tp6_buf.ptr),
-                            pf.moe_f32, M, pf.moe_sc, st, nullptr, L.moe_layout)) {
+                    if (!run_prefill_moe_v5(L, pf, M,
+#if KIMI_TURBO_PREFILL_DYNK
+                                            l, prefill_dynk::eligible_rows(engine.turbo != nullptr, M, prompt_end() - start_pos),
+#endif
+                                            st)) {
                         return fail_sh_gemm("moe_prefill_full", l);
                     }
                 } else {

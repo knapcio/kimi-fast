@@ -307,6 +307,8 @@ type FnVerify =
     unsafe extern "C" fn(*mut KimiFastHandle, *const KimiStepState, *mut u32, *mut u32) -> c_int;
 type FnPrefill =
     unsafe extern "C" fn(*mut KimiFastHandle, u32, *const u32, u32, u32, *mut u32) -> c_int;
+type FnPrefillRemaining =
+    unsafe extern "C" fn(*mut KimiFastHandle, u32, *const u32, u32, u32, u32, *mut u32) -> c_int;
 type FnCommit = unsafe extern "C" fn(*mut KimiFastHandle, u32, *const u32, u32) -> c_int;
 type FnFollower = unsafe extern "C" fn(*mut KimiFastHandle) -> c_int;
 type FnFree = unsafe extern "C" fn(*mut KimiFastHandle);
@@ -400,6 +402,7 @@ pub struct KimiFastLib {
     resolve_init_v2: InitV2Resolver,
     step_verify: FnVerify,
     prefill_chunk: FnPrefill,
+    prefill_remaining: Option<FnPrefillRemaining>,
     commit: FnCommit,
     run_follower: FnFollower,
     free: FnFree,
@@ -522,6 +525,9 @@ impl KimiFastLib {
                         }),
                         _ => None,
                     };
+                    let prefill_remaining = opt_sym("kimi_fast_prefill_chunk_remaining").map(|p| unsafe {
+                        std::mem::transmute::<*mut c_void, FnPrefillRemaining>(p)
+                    });
                     let query_caps = opt_sym("kimi_fast_query_caps")
                         .map(|p| unsafe { std::mem::transmute::<*mut c_void, FnQueryCaps>(p) });
                     let set_sampling = opt_sym("kimi_fast_set_sampling")
@@ -572,6 +578,7 @@ impl KimiFastLib {
                         resolve_init_v2: dl_resolve_init_v2,
                         step_verify,
                         prefill_chunk,
+                        prefill_remaining,
                         commit,
                         run_follower,
                         free,
@@ -734,6 +741,17 @@ struct HandleGuard {
 }
 
 impl HandleGuard {
+    fn prefill(&self, chunk: &[u32], pos: u32, remaining: u32, out: &mut u32) -> c_int {
+        let n = chunk.len() as u32;
+        // Safety: the worker holds the engine lock, and the slice and output live through the call.
+        unsafe {
+            match self.lib.prefill_remaining {
+                Some(run) => run(self.handle, 0, chunk.as_ptr(), n, pos, remaining, out),
+                None => (self.lib.prefill_chunk)(self.handle, 0, chunk.as_ptr(), n, pos, out),
+            }
+        }
+    }
+
     /// Puts the single-stream path in greedy mode once, whatever temperature the engine booted
     /// with: every single-stream request is greedy.
     fn ensure_greedy_sampling(&mut self, healthy: &AtomicBool) -> Result<(), String> {
@@ -2226,6 +2244,7 @@ impl FastEngine {
 
         let mut next_tok: u32 = *prompt.last().unwrap_or(&0);
         let mut pos: u32 = 0;
+        let prompt_len = u32::try_from(prompt.len()).map_err(|_| "prompt length exceeds u32")?;
         let chunks: Vec<&[u32]> = prompt.chunks(self.max_batch_rows).collect();
         let last_chunk_idx = chunks.len().saturating_sub(1);
         for (cidx, chunk) in chunks.into_iter().enumerate() {
@@ -2248,17 +2267,7 @@ impl FastEngine {
                 }
             }
             let mut out_tok: u32 = 0;
-            // Safety: valid handle and contiguous slice of token IDs.
-            let rc = unsafe {
-                (lp_guard.eng.lib.prefill_chunk)(
-                    lp_guard.eng.handle,
-                    0,
-                    chunk.as_ptr(),
-                    chunk.len() as u32,
-                    pos,
-                    &mut out_tok,
-                )
-            };
+            let rc = lp_guard.eng.prefill(chunk, pos, prompt_len - pos, &mut out_tok);
             if rc != 0 {
                 if rc <= -2 {
                     self.healthy.store(false, Ordering::Release);
@@ -2740,6 +2749,7 @@ mod tests {
                 resolve_init_v2,
                 step_verify: verify,
                 prefill_chunk: prefill,
+                prefill_remaining: None,
                 commit,
                 run_follower: follower,
                 free,
@@ -3360,6 +3370,25 @@ mod tests {
         }
         thread_local! {
             static VERIFY_COUNT: Cell<u32> = const { Cell::new(1) };
+        }
+
+        #[test]
+        fn single_stream_prefill_passes_whole_prompt_remaining() {
+            thread_local! {
+                static CHUNKS: std::cell::RefCell<Vec<(u32, u32, u32)>> = Default::default();
+            }
+            unsafe extern "C" fn record(
+                _: *mut KimiFastHandle, _: u32, _: *const u32, rows: u32, pos: u32,
+                remaining: u32, out: *mut u32,
+            ) -> c_int {
+                CHUNKS.with(|v| v.borrow_mut().push((pos, rows, remaining)));
+                unsafe { *out = 5 };
+                0
+            }
+            let lib = KimiFastLib { prefill_remaining: Some(record), ..mock_lib(resolve_present) };
+            let engine = open(lib, true).unwrap();
+            engine.generate_tokens(&vec![1; 3072], 1, &[], |_, _| {}, |_| true).unwrap();
+            CHUNKS.with(|v| assert_eq!(*v.borrow(), [(0, 1536, 3072), (1536, 1536, 1536)]));
         }
 
         #[test]

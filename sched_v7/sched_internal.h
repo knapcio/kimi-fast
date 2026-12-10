@@ -552,6 +552,7 @@ struct SchedEngine {
     // Admission evicts cached replicated leaves to give head pages a replicated page (ensure_admission). Off only
     // in host tests that reproduce the allocation without that eviction.
     bool              repl_head_evict = true;
+    bool              dynk_prefill = false;
     uint64_t          repl_head_evictions = 0;  // leaves evicted for that purpose
 
     kimi::sched::KvPagePool      kv_pool;

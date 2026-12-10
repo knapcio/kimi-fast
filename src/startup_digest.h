@@ -6,6 +6,7 @@
 // take identically has to appear here exactly: as a named field or a fixed bit, never as a hash that can collide.
 // The NVMe prefix-cache fingerprint hashes a canonicalised copy of the first kStartupDigestFingerprintBytes bytes
 // (the KIMIV807 layout) so settings that never change stored prefill state keep existing disk entries valid.
+#include "../include/kimi_prefill_dynk.h"
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
@@ -51,7 +52,7 @@ struct StartupDigest {
     int32_t  decode_split_shared;
     uint32_t batch_digest_interval;
     uint32_t batch_spec_cfg;
-    // ---- Fields below are compared at startup but never enter the NVMe fingerprint. ----
+    // ---- Fields below the hashed prefix are compared at startup. ----
     // C=1 verify-horizon cost model (spec_horizon.hpp), exact IEEE-754 bit patterns.
     uint32_t horizon_step_ms_bits;
     uint32_t horizon_row_ms_bits;
@@ -85,6 +86,11 @@ constexpr uint32_t kStartupConfigRemoteKvCacheCorrupt = 1u << 3;  // KIMI_REMOTE
 // other passes and collectives, but publishes the chunk plan's states, so it stays out of the NVMe fingerprint.
 constexpr uint32_t kStartupConfigOnePassForceRedo = 1u << 4;
 constexpr uint32_t kStartupConfigOnePassForceRedoShift = 16u;  // bits 16..31: its period N (1..65535)
+
+constexpr uint32_t kStartupConfigTurboPrefillDynK = 1u << 5;
+constexpr uint32_t startup_prefill_dynk_flag(bool turbo) {
+    return ((KIMI_TURBO_PREFILL_DYNK) && turbo) ? kStartupConfigTurboPrefillDynK : 0u;
+}
 
 constexpr size_t kStartupDigestFingerprintBytes = offsetof(StartupDigest, horizon_step_ms_bits);
 static_assert(kStartupDigestFingerprintBytes == 136u, "the NVMe fingerprint covers exactly the KIMIV807 layout");
@@ -142,6 +148,10 @@ inline StartupDigest startup_digest_fingerprint_input(const StartupDigest& d, co
     StartupDigest fp = d;
     fp.magic          = KIMI_V8_NVME_FP_MAGIC;
     fp.use_prefill_v7 &= ~((1u << 1u) | (1u << 26u) | (1u << 27u) | (1u << 29u) | (1u << 30u) | (1u << 31u));
+#if KIMI_TURBO_PREFILL_DYNK
+    // Mirror the effective arithmetic bit into the hashed prefix (use_prefill_v7 bit 3, pre-tail checkpoints only).
+    if (d.config_flags & kStartupConfigTurboPrefillDynK) fp.use_prefill_v7 |= 1u << 3;
+#endif
     fp.dspark_loaded  &= 1u;  // preserves the H-2 fingerprint for the same environment overrides
     fp.kv_pool_tokens = k.kv_pool_tokens;
     fp.spec_budget_B  = k.spec_budget_B;

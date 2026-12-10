@@ -17,6 +17,7 @@
 #include "flash_mla_unabsorbed_v7.cuh"
 #include "shared_k2_prefill_v7.cuh"
 #include "moe_prefill_v7.cuh"
+#include "../src/prefill_moe_dispatch.cuh"
 #include "../include/kimi_postwht_pack.cuh"
 
 #include "../include/kimi_kernels.cuh"
@@ -4117,7 +4118,8 @@ static bool t10_dense_all(const kimi::LoadedLayer& l1, cudaStream_t stream) {
     return ok;
 }
 
-static bool t10_moe_all(const kimi::LoadedLayer& l1, cudaStream_t stream) {
+template <typename Run>
+static bool with_moe_test_buffers(const kimi::LoadedLayer& l1, cudaStream_t stream, Run run) {
     const uint32_t MAX_M = 4096u;
     std::vector<__nv_bfloat16> h_lat(size_t(MAX_M) * KIMI_ROUTED_HIDDEN);
     fill_rand_bf16(h_lat, 10201u, 0.25f);
@@ -4135,6 +4137,14 @@ static bool t10_moe_all(const kimi::LoadedLayer& l1, cudaStream_t stream) {
     CHECK_CUDA(cudaMalloc(&b.d_ext, 6500ull * KIMI_ROUTED_HIDDEN * 4));
     CHECK_CUDA(cudaMemcpy(b.d_lat, h_lat.data(), n_max * 2, cudaMemcpyHostToDevice));
     CHECK_CUDA(sc.alloc(false) ? cudaSuccess : cudaErrorUnknown);
+    const bool ok = run(b);
+    sc.free();
+    cudaFree(b.d_lat); cudaFree(b.d_tids); cudaFree(b.d_tg); cudaFree(b.d_out1); cudaFree(b.d_out2);
+    cudaFree(b.d_ext);
+    return ok;
+}
+
+static bool t10_moe_all(const MoeTestBufs& b) {
     uint32_t* d_trace = nullptr;
     CHECK_CUDA(cudaMalloc(&d_trace, 4u * sizeof(uint32_t)));
     bool ok = true;
@@ -4156,9 +4166,6 @@ static bool t10_moe_all(const kimi::LoadedLayer& l1, cudaStream_t stream) {
         ok &= launch_ok && traced;
     }
     cudaFree(d_trace);
-    sc.free();
-    cudaFree(b.d_lat); cudaFree(b.d_tids); cudaFree(b.d_tg); cudaFree(b.d_out1); cudaFree(b.d_out2);
-    cudaFree(b.d_ext);
     return ok;
 }
 
@@ -4173,11 +4180,190 @@ static bool test_one_pass_ckpt_v7(const kimi::LoadedLayer& l1, cudaStream_t stre
         for (const T10Split& sp : kT10Splits) ok &= t10_kda_case(l1, sp, inter48, sc, stream);
     }
     sc.free();
-    ok &= t10_moe_all(l1, stream);
+    ok &= with_moe_test_buffers(l1, stream, t10_moe_all);
     ok &= t10_dense_all(l1, stream);
     printf("  [10] verdict: %s\n", ok ? "PASS (bit-identical without fallback events; fallback traced)" : "FAIL");
     return ok;
 }
+
+#if KIMI_TURBO_PREFILL_DYNK
+// Test 11: synthetic merged routes with real TP expert weights. Rotate the slot order so
+// the biased router's early slots need not be the experts carrying the most gate mass.
+static float dynk_test_gate(uint32_t row, uint32_t slot) {
+    const uint32_t i = (slot + row * 7u) & 15u;
+    switch (row % 4u) {
+    case 0: return i < 4u ? 7.0f / 32.0f : i < 12u ? 1.0f / 64.0f : 0x1p-30f;
+    case 1: return (i < 8u ? 7.0f : 1.0f) / 64.0f;
+    case 2: return 1.0f / 16.0f;
+    default: return i < 3u ? 0.25f : i < 5u ? 0.125f : 0.0f;
+    }
+}
+
+static uint32_t dynk_reference(uint32_t* ids, float* gates) {
+    uint32_t order[16];
+    for (uint32_t k = 0; k < 16; ++k) order[k] = k;
+    std::stable_sort(order, order + 16, [&](uint32_t a, uint32_t b) {
+        return gates[a] == gates[b] ? ids[a] < ids[b] : gates[a] > gates[b];
+    });
+    auto sum = [&](uint32_t n) {
+        float values[16]{};
+        for (uint32_t i = 0; i < n; ++i) values[order[i]] = gates[order[i]];
+        for (uint32_t d = 8; d; d /= 2)
+            for (uint32_t i = 0; i < d; ++i) values[i] += values[i + d];
+        return values[0];
+    };
+    const float total = sum(16);
+    if (!std::isfinite(total) || total == 0.0f) return 16u;
+    for (uint32_t k : {4u, 8u}) {
+        const float kept = sum(k);
+        if (kept < 0.875f * total) continue;
+        for (uint32_t j = 0; j < k; ++j) {
+            float& g = gates[order[j]];
+            if (kept != total) g = (g / kept) * total;
+        }
+        for (uint32_t j = k; j < 16; ++j) {
+            ids[order[j]] = UINT32_MAX;
+            gates[order[j]] = 0.0f;
+        }
+        return k;
+    }
+    return 16u;
+}
+
+static bool dynk_invalid_rows(const MoeTestBufs& b) {
+    constexpr uint32_t rows = 5u;
+    std::vector<uint32_t> ids(rows * 16);
+    std::vector<float> gates(rows * 16);
+    for (uint32_t p = 0u; p < ids.size(); ++p) {
+        ids[p] = p;
+        gates[p] = p % 16u ? 0.0f : 1.0f;
+    }
+    gates[1] = NAN;
+    gates[17] = INFINITY;
+    gates[33] = -1.0f;
+    ids[49] = UINT32_MAX;
+    gates[64] = 0.0f;
+    CHECK_CUDA(cudaMemcpy(b.d_tids, ids.data(), ids.size() * 4, cudaMemcpyHostToDevice));
+    CHECK_CUDA(cudaMemcpy(b.d_tg, gates.data(), gates.size() * 4, cudaMemcpyHostToDevice));
+    if (!kimi::prefill_dynk::filter(b.d_tids, b.d_tg, rows, 9u, b.stream)) return false;
+    CHECK_CUDA(cudaStreamSynchronize(b.stream));
+    return ids == t10_d2h(b.d_tids, ids.size()) &&
+           !memcmp(gates.data(), t10_d2h(b.d_tg, gates.size()).data(), gates.size() * 4);
+}
+
+static bool dynk_shape(const MoeTestBufs& b, kimi::MoeLayout layout, const kimi_v7::MoeV7SignMeta* meta,
+                       kimi_v5::MoePrefillScratch* v5, uint32_t M, uint32_t start_pos, uint32_t prompt_len,
+                       uint32_t layer, uint32_t& retained) {
+    const uint32_t remaining = prompt_len - start_pos;
+    const uint32_t eligible = std::min(M, remaining > 256u ? remaining - 256u : 0u);
+    const size_t pairs = size_t(M) * 16, nout = size_t(M) * KIMI_ROUTED_HIDDEN;
+    std::vector<uint32_t> ids(pairs);
+    std::vector<float> gates(pairs);
+    for (uint32_t p = 0u; p < pairs; ++p) {
+        const uint32_t row = start_pos + p / 16u;
+        ids[p] = (row * 37u + (p % 16u) * 53u) % KIMI_EXPERTS;
+        gates[p] = dynk_test_gate(row, p % 16u);
+    }
+    auto ref_ids = ids;
+    auto ref_gates = gates;
+    uint32_t kept = uint32_t(pairs);
+    if (layer >= 9u && layer <= 84u) {
+        for (uint32_t r = 0u; r < eligible; ++r)
+            kept -= 16u - dynk_reference(&ref_ids[16u * r], &ref_gates[16u * r]);
+    }
+    auto upload = [&](const std::vector<uint32_t>& ii, const std::vector<float>& gg) {
+        CHECK_CUDA(cudaMemcpyAsync(b.d_tids, ii.data(), pairs * 4, cudaMemcpyHostToDevice, b.stream));
+        CHECK_CUDA(cudaMemcpyAsync(b.d_tg, gg.data(), pairs * 4, cudaMemcpyHostToDevice, b.stream));
+    };
+    auto moe = [&](float* out, bool turbo) {
+        const uint32_t rows = kimi::prefill_dynk::eligible_rows(turbo, M, remaining);
+        if (v5) return kimi_v5::launch_moe_prefill_full(layer, rows, b.d_lat, b.d_tids, b.d_tg, b.blobs,
+                                                        out, M, *v5, b.stream, nullptr, layout);
+        return kimi_v7::launch_moe_prefill_v7(layer, rows, b.d_lat, b.d_tids, b.d_tg, b.blobs, out, M, *b.sc_ext,
+            b.stream, b.d_ext, 6500u, nullptr, 1, 1, meta, layout);
+    };
+    cudaEvent_t start, end;
+    CHECK_CUDA(cudaEventCreate(&start));
+    CHECK_CUDA(cudaEventCreate(&end));
+    bool ok = true;
+    float times[2][15]{};
+    uint32_t tiles[2]{};
+    for (int rep = -3; rep < 15; ++rep) {
+        for (uint32_t arm = 0; arm < 2; ++arm) {
+            upload(ids, gates);
+            CHECK_CUDA(cudaEventRecord(start, b.stream));
+            ok &= moe(arm ? b.d_out2 : b.d_out1, arm != 0u);
+            CHECK_CUDA(cudaEventRecord(end, b.stream));
+            CHECK_CUDA(cudaEventSynchronize(end));
+            if (rep >= 0) CHECK_CUDA(cudaEventElapsedTime(&times[arm][rep], start, end));
+            if (rep == 14) {
+                tiles[arm] = t10_d2h(v5 ? v5->d_num_tiles : b.sc_ext->d_num_tiles, 1u)[0];
+                uint32_t grouped = 0u;
+                if (v5 && tiles[arm] <= kimi_v5::MOE_PF_MAX_TILES) {
+                    for (const auto& tile : t10_d2h(v5->tiles, tiles[arm])) grouped += tile.nr;
+                } else if (!v5 && tiles[arm] <= kimi_v7::MOE_V7_MAX_TILES_32) {
+                    for (const auto& tile : t10_d2h(b.sc_ext->tiles_fc1, tiles[arm])) grouped += tile.nr;
+                }
+                if (arm) retained = grouped;
+                ok &= grouped == (arm ? kept : pairs);
+            }
+        }
+    }
+    CHECK_CUDA(cudaEventDestroy(start));
+    CHECK_CUDA(cudaEventDestroy(end));
+    for (auto& arm : times) std::sort(arm, arm + 15);
+    const auto dyn_out = t10_d2h(b.d_out2, nout);
+    const auto old_out = t10_d2h(b.d_out1, nout);
+    const ErrStats err = compare_f32(old_out.data(), dyn_out.data(), nout);
+    const bool routes_ok = t10_d2h(b.d_tids, pairs) == ref_ids &&
+        !memcmp(t10_d2h(b.d_tg, pairs).data(), ref_gates.data(), pairs * 4);
+    upload(ref_ids, ref_gates);
+    ok &= moe(b.d_out1, false);
+    CHECK_CUDA(cudaStreamSynchronize(b.stream));
+    const auto ref_out = t10_d2h(b.d_out1, nout);
+    const uint64_t diff = t10_bytes_diff(ref_out.data(), dyn_out.data(), nout * sizeof(float));
+    ok &= routes_ok && !diff && !err.nonfin;
+    if (kept == pairs) ok &= !memcmp(old_out.data(), dyn_out.data(), nout * sizeof(float));
+    else ok &= err.max_abs > 0.0;
+    printf("[dynk v%u] pos=%u M=%u L=%u eligible=%u pairs=%u/%zu FC1_tiles=%u/%u full_us=%.1f dynk_us=%.1f "
+           "rel_L2=%.5g ref_diff_bytes=%llu %s\n", v5 ? 5u : 7u, start_pos, M, layer, eligible, retained, pairs, tiles[1], tiles[0],
+           1000.0f * times[0][7], 1000.0f * times[1][7], err.rel_l2, (unsigned long long)diff, ok ? "PASS" : "FAIL");
+    return ok;
+}
+
+static bool test_dynk(const kimi::LoadedLayer& l1, cudaStream_t stream) {
+    return with_moe_test_buffers(l1, stream, [&](const MoeTestBufs& b) {
+        kimi_v7::MoeV7SignMeta* meta = nullptr;
+        CHECK_CUDA(cudaMalloc(&meta, sizeof(*meta)));
+        bool ok = kimi_v7::launch_moe_v7_verify_signs(b.blobs, meta, true, true, stream, l1.moe_layout);
+        ok &= dynk_invalid_rows(b);
+        kimi_v5::MoePrefillScratch scratch{};
+        CHECK_CUDA(scratch.alloc() ? cudaSuccess : cudaErrorMemoryAllocation);
+        for (unsigned version : {5u, 7u}) {
+            auto* v5 = version == 5u ? &scratch : nullptr;
+            uint32_t retained = 0;
+            for (uint32_t M : {1u, 19u, 256u, 257u, 1024u, 2048u, 4096u}) {
+                ok &= dynk_shape(b, l1.moe_layout, meta, v5, M, 0u, M, 9u, retained);
+                if (M == 4096u) ok &= retained == 34816u;
+            }
+            ok &= dynk_shape(b, l1.moe_layout, meta, v5, 513u, 0u, 4096u, 85u, retained);
+            // The protected tail starts inside a chunk, and continues into the final chunk.
+            uint32_t pos = 0u, split_pairs = 0u;
+            for (uint32_t M : {1024u, 1024u, 1024u, 896u, 128u}) {
+                ok &= dynk_shape(b, l1.moe_layout, meta, v5, M, pos, 4096u, 84u, retained);
+                split_pairs += retained;
+                pos += M;
+            }
+            printf("[dynk v%u] split pairs=%u/65536 %s\n", version, split_pairs,
+                   split_pairs == 34816u ? "PASS" : "FAIL");
+            ok &= split_pairs == 34816u;
+        }
+        scratch.free();
+        cudaFree(meta);
+        return ok;
+    });
+}
+#endif
 
 }  // namespace
 
@@ -4208,6 +4394,13 @@ int main(int argc, char** argv) {
     cudaStream_t stream = nullptr;
     CHECK_CUDA(cudaStreamCreate(&stream));
 
+#if KIMI_TURBO_PREFILL_DYNK
+    if (argc > 2 && std::string(argv[2]) == "11") {
+        const bool ok = test_dynk(l1, stream);
+        CHECK_CUDA(cudaStreamDestroy(stream));
+        return ok ? 0 : 1;
+    }
+#endif
     // `test_prefill_v7 <model_dir> 10` runs only test 10.
     if (argc > 2 && std::string(argv[2]) == "10") {
         const bool ok10 = test_one_pass_ckpt_v7(l1, stream);

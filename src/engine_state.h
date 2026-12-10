@@ -1396,9 +1396,15 @@ struct KimiEngine {
     bool ensure_pf_v7_ws();
     KimiFastStatus exec_prefill_v7_all(const uint32_t* tokens, uint32_t num_tokens, uint32_t start_pos,
                                        bool need_head_last, uint32_t* out_next_token,
+#if KIMI_TURBO_PREFILL_DYNK
+                                       uint32_t prompt_remaining,
+#endif
                                        uint32_t top_logprobs = 0u);
     KimiFastStatus exec_prefill_chunk_v5(const uint32_t* tokens, uint32_t M, uint32_t start_pos,
                                          bool is_last_chunk, bool need_head, uint32_t* out_next_token,
+#if KIMI_TURBO_PREFILL_DYNK
+                                         uint32_t dynk_rows,
+#endif
                                          uint32_t top_logprobs = 0u);
     KimiFastStatus finish_prefill_chunk_v5(uint32_t M, uint32_t start_pos, uint32_t bank_cnt,
                                            bool is_last_chunk, bool need_head, uint32_t* out_next_token,

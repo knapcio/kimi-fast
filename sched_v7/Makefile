@@ -28,8 +28,14 @@ libkimi_sched_v7.a: $(OBJS)
 seq_pool.o: seq_pool.cpp sched_internal.h sched_v7.h sched_page.h
 	$(CXX) $(CXXFLAGS) -c $< -o $@
 
-prefix_cache.o: prefix_cache.cpp sched_internal.h sched_v7.h sched_page.h
-	$(CXX) $(CXXFLAGS) -c $< -o $@
+DYNK_FLAG := $(filter -DKIMI_TURBO_PREFILL_DYNK -DKIMI_TURBO_PREFILL_DYNK=%,$(EXTRA_CXXFLAGS))
+.PHONY: FORCE
+build/dynk_flag.stamp: FORCE
+	@mkdir -p build
+	@printf '%s\n' '$(DYNK_FLAG)' | cmp -s - $@ || printf '%s\n' '$(DYNK_FLAG)' > $@
+
+prefix_cache.o: prefix_cache.cpp sched_internal.h sched_v7.h sched_page.h ../include/kimi_prefill_dynk.h build/dynk_flag.stamp
+	$(CXX) $(CXXFLAGS) $(DYNK_FLAG) -c $< -o $@
 
 batch_sched.o: batch_sched.cpp sched_internal.h sched_v7.h sched_page.h
 	$(CXX) $(CXXFLAGS) -c $< -o $@
@@ -74,5 +80,5 @@ test_host: test_prefill_pick_host test_prefill_plan_host
 	./test_prefill_plan_host
 
 clean:
-	rm -f $(OBJS) libkimi_sched_v7.a test_sched_v7 test_prefill_pick_host test_prefill_plan_host test_onepass_sched_host \
+	rm -f build/dynk_flag.stamp $(OBJS) libkimi_sched_v7.a test_sched_v7 test_prefill_pick_host test_prefill_plan_host test_onepass_sched_host \
 	      test_repl_head_sched_host

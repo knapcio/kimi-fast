@@ -288,6 +288,11 @@ uint64_t    sched_v7_kda_slot_bytes(uint32_t num_kda_layers);
 // 2. Sequence Lifecycle, Admission Control & Independent Philox4x32 RNG
 // ============================================================================
 
+#if KIMI_TURBO_PREFILL_DYNK
+// Set once on an empty scheduler, before the first acquire or restore.
+void sched_v7_enable_dynk_prefill(SchedEngine* eng);
+#endif
+
 // Admits a new sequence (with optional exact prefix-tree cache lookup!).
 // Returns SCHED_ERR_ADMISSION cleanly if memory admission cannot be satisfied even after LRU eviction.
 SchedStatus sched_v7_seq_create(
