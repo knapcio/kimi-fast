@@ -30,6 +30,27 @@
 #include <string>
 #include <vector>
 
+#if KIMI_MOE_DOWN_PIPELINED
+static bool g_env_max_conn_set = false;
+static uint32_t g_env_max_connections = 0u;
+#if defined(__GNUC__)
+__attribute__((constructor))
+static void kimi_pipeline_sim_set_max_connections() {
+    if (const char* v = std::getenv("CUDA_DEVICE_MAX_CONNECTIONS")) {
+        g_env_max_conn_set = true;
+        char* end = nullptr;
+        const long parsed = std::strtol(v, &end, 10);
+        if (end && end != v && *end == '\0' && parsed > 0 && parsed <= 32) {
+            g_env_max_connections = static_cast<uint32_t>(parsed);
+        }
+    }
+    // Six simulated ranks use 18 streams (main + wire + side); widen the HW queue
+    // pool before primary context creation when unset.
+    setenv("CUDA_DEVICE_MAX_CONNECTIONS", "32", 0);
+}
+#endif
+#endif
+
 using namespace kimi;
 
 #define CK(x) do { cudaError_t e_ = (x); if (e_ != cudaSuccess) { \
@@ -344,19 +365,25 @@ void test_shared() {
 }  // namespace
 
 int main(int argc, char** argv) {
-    const bool pipeline_only = argc == 2 && std::strcmp(argv[1], "--pipeline") == 0;
+    const bool pipeline_eager = argc == 2 && std::strcmp(argv[1], "--pipeline-eager") == 0;
+    const bool pipeline_only = pipeline_eager || (argc == 2 && std::strcmp(argv[1], "--pipeline") == 0);
 #if KIMI_MOE_DOWN_PIPELINED
+    if (pipeline_eager && g_env_max_conn_set && (g_env_max_connections < 16u || g_env_max_connections > 32u)) {
+        std::fprintf(stderr, "--pipeline-eager requires CUDA_DEVICE_MAX_CONNECTIONS in 16..32 (got '%s')\n",
+                     std::getenv("CUDA_DEVICE_MAX_CONNECTIONS"));
+        return 2;
+    }
     if (pipeline_only || (argc == 2 && std::strcmp(argv[1], "--unit") == 0)) {
         PipelineMesh mesh;
-        test_down_pipeline(mesh);
-        test_mla_pipeline(mesh, false, false);
-        test_mla_pipeline(mesh, true, false);
-        test_mla_pipeline(mesh, false, true);
+        test_down_pipeline(mesh, pipeline_eager);
+        test_mla_pipeline(mesh, false, false, pipeline_eager);
+        test_mla_pipeline(mesh, true, false, pipeline_eager);
+        test_mla_pipeline(mesh, false, true, pipeline_eager);
         if (pipeline_only) return g_fail ? 1 : 0;
     }
 #else
     if (pipeline_only) {
-        std::fprintf(stderr, "--pipeline requires -DKIMI_MOE_DOWN_PIPELINED=1\n");
+        std::fprintf(stderr, "%s requires -DKIMI_MOE_DOWN_PIPELINED=1\n", argv[1]);
         return 2;
     }
 #endif

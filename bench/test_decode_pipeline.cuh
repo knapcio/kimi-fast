@@ -11,6 +11,10 @@ struct PipelineMesh {
             mem[r] = kimi_comm_v5_sim_dev_mem(mesh, r);
             mem[r].max_wait_ctas = 1u;
             CK(cudaStreamCreateWithFlags(st + r, cudaStreamNonBlocking));
+        }
+        // Initialize wire streams after all six main streams so st[0..5] never alias
+        // even when CUDA_DEVICE_MAX_CONNECTIONS is left at the default of 8.
+        for (int r = 0; r < 6; ++r) {
             if (!pipe[r].init()) std::exit(2);
         }
     }
@@ -39,7 +43,8 @@ struct PipelineMesh {
             for (int r = 0; r < 6; ++r) {
                 auto status = kimi_comm_v5_sim_get_error(mesh, r);
                 if (status != COMM_V5_OK) {
-                    std::fprintf(stderr, "rank %d simulated collective error %d\n", r, int(status));
+                    std::fprintf(stderr, "rank %d simulated collective error %d (mode=%d capture=%d)\n",
+                                 r, int(status), mode, int(capture));
                     std::exit(2);
                 }
             }
@@ -190,7 +195,7 @@ void reference_down(const DownInputs& d, DownVariant& v, const CommV5DevMem& mem
     }
 }
 
-void test_down_pipeline(PipelineMesh& mesh) {
+void test_down_pipeline(PipelineMesh& mesh, bool eager_wide = false) {
     constexpr uint32_t W = KIMI_ROUTED_HIDDEN, K = KIMI_TOP_K;
     MoeRig rig;
     std::vector<uint32_t> mask(W/32u);
@@ -270,10 +275,23 @@ void test_down_pipeline(PipelineMesh& mesh) {
                         return ok;
                     };
                     double us[2];
-                    bool ok = mesh.measure(ds != nullptr, run, compare, us);
-                    std::printf("down M=%u active=%u compact=%d postwht=%d fused=%d old_us=%.1f pipe_us=%.1f %s\n",
+                    // Replay via captured graphs by default on 1-GPU SimMesh (eager multi-stream launches across
+                    // 12 streams false-serialize under CUDA_DEVICE_MAX_CONNECTIONS=8); pass --pipeline-eager with
+                    // CUDA_DEVICE_MAX_CONNECTIONS=32 to time eager M=17..64 launches directly.
+                    const bool use_capture = (ds != nullptr) || !eager_wide;
+                    bool ok = mesh.measure(use_capture, run, compare, us);
+                    std::printf("down M=%u active=%u compact=%d postwht=%d fused=%d eager=%d old_us=%.1f pipe_us=%.1f %s\n",
                                 m, active, int(layout == MoeLayout::Compact), int(post), int(fused),
-                                us[0], us[1], ok ? "PASS" : "FAIL");
+                                int(!use_capture), us[0], us[1], ok ? "PASS" : "FAIL");
+                    if (use_capture && !ds && m == 17u && g_env_max_connections >= 16u && g_env_max_connections <= 32u) {
+                        for (auto& rank : ranks) for (int mode = 0; mode < 2; ++mode)
+                            rank.variant[mode].poison(m, mode);
+                        double eager_us[2];
+                        const bool eager_ok = mesh.measure(false, run, compare, eager_us);
+                        std::printf("down M=%u active=%u compact=%d postwht=%d fused=%d eager=1 old_us=%.1f pipe_us=%.1f %s\n",
+                                    m, active, int(layout == MoeLayout::Compact), int(post), int(fused),
+                                    eager_us[0], eager_us[1], eager_ok ? "PASS" : "FAIL");
+                    }
                 }
             }
         }
@@ -281,7 +299,7 @@ void test_down_pipeline(PipelineMesh& mesh) {
     cudaFree(compact); cudaFree(mags); cudaFree(signs); cudaFree(state); cudaFree(norm);
 }
 
-void test_mla_pipeline(PipelineMesh& mesh, bool v7, bool z2b) {
+void test_mla_pipeline(PipelineMesh& mesh, bool v7, bool z2b, bool eager_wide = false) {
     constexpr uint32_t N[] = {1536, 576, 2048, 128, 32};
     constexpr uint32_t M = KIMI_MOE_WIDE_ROWS, K = KIMI_HIDDEN;
     Fp8Seg raw[5]{}, seg[5]{};
@@ -348,8 +366,17 @@ void test_mla_pipeline(PipelineMesh& mesh, bool v7, bool z2b) {
             return ok;
         };
         double us[2];
-        bool ok = mesh.measure(ds != nullptr, run, compare, us);
-        std::printf("mla v7=%d z2b=%d M=%u active=%u old_us=%.1f shard_us=%.1f %s\n", int(v7), int(z2b), m, active, us[0], us[1], ok ? "PASS" : "FAIL");
+        const bool use_capture = (ds != nullptr) || !eager_wide;
+        bool ok = mesh.measure(use_capture, run, compare, us);
+        std::printf("mla v7=%d z2b=%d M=%u active=%u eager=%d old_us=%.1f shard_us=%.1f %s\n",
+                    int(v7), int(z2b), m, active, int(!use_capture), us[0], us[1], ok ? "PASS" : "FAIL");
+        if (use_capture && !ds && m == 17u && g_env_max_connections >= 16u && g_env_max_connections <= 32u) {
+            for (auto& variant : out) for (auto* p : variant) CK(cudaMemset(p, 0xbc, m*width*2u));
+            double eager_us[2];
+            const bool eager_ok = mesh.measure(false, run, compare, eager_us);
+            std::printf("mla v7=%d z2b=%d M=%u active=%u eager=1 old_us=%.1f shard_us=%.1f %s\n",
+                        int(v7), int(z2b), m, active, eager_us[0], eager_us[1], eager_ok ? "PASS" : "FAIL");
+        }
     }
     if (z2b) {
         CK(cudaFree(raw_output));
