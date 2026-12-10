@@ -15,4 +15,18 @@ uint32_t prefill_reservation_mib(const HelloTable& peers) {
     }
     return largest;
 }
+
+// Second-rail self-QPs are unused even on a single rail. A legacy peer sends zero, an engine supporting
+// the plan vote sends one, and a custom-window engine requests it with two.
+template<class HelloTable>
+int mirror_plan_vote(const HelloTable& peers) {
+    bool requested = false, supported = true;
+    for (std::size_t rank = 0; rank < peers.size(); ++rank) {
+        const uint32_t capability = peers[rank].qpn[1][rank];
+        requested |= capability == 2u;
+        supported &= capability == 1u || capability == 2u;
+    }
+    if (requested && !supported) return -1;
+    return requested;
+}
 }  // namespace kimi::comm

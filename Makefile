@@ -843,7 +843,7 @@ build/host/test_wide_copy: spec_boost_v7/test_wide_copy.cpp spec_boost_v7/copy_i
 	$(CXX) $(HOST_TEST_CXXFLAGS) $(EXTRA_CXXFLAGS) spec_boost_v7/test_wide_copy.cpp $(SAM_HOST_SRCS) -o $@
 
 # C=1 remote-KV cache: the device plan's steps run on the host for every thread, against a scheduler / gather model.
-build/host/test_remote_kv_cache: bench/test_remote_kv_cache_host.cpp src/remote_kv_cache.h src/longctx_ctrl.h src/mla_local_mirror.h build/remote_kv_host_flags.stamp | build
+build/host/test_remote_kv_cache: bench/test_remote_kv_cache_host.cpp src/remote_kv_cache.h src/longctx_ctrl.h src/mla_local_mirror.h include/kimi_fast.h comm_v5/prefill_reservation.h build/remote_kv_host_flags.stamp | build
 	mkdir -p $(@D)
 	$(CXX) -O2 -std=c++17 -Wall -Wextra $(EXTRA_CXXFLAGS) -Isrc bench/test_remote_kv_cache_host.cpp -o $@
 

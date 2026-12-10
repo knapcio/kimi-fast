@@ -16,8 +16,10 @@
 #include "remote_kv_cache.h"
 #include "longctx_ctrl.h"
 #include "mla_local_mirror.h"
+#include "../comm_v5/prefill_reservation.h"
 
 #include <algorithm>
+#include <array>
 #include <cstdio>
 #include <cstdlib>
 #include <map>
@@ -706,6 +708,54 @@ void test_script_family(const char* name) {
                 name, steps, (unsigned long long)entries, flushes, ident);
 }
 
+void test_mirror_startup() {
+    namespace mirror = kimi::mla_mirror;
+    struct Hello { uint32_t qpn[2][kWorld]{}; };
+    std::array<Hello, kWorld> peers{};
+    for (unsigned r = 0; r < kWorld; ++r) peers[r].qpn[1][r] = 1u;
+    CHECK(kimi::comm::mirror_plan_vote(peers) == 0, "default window changed startup protocol");
+    peers[0].qpn[1][0] = 0u;
+    CHECK(kimi::comm::mirror_plan_vote(peers) == 0, "legacy/default mesh changed startup protocol");
+    peers[5].qpn[1][5] = 2u;
+    CHECK(kimi::comm::mirror_plan_vote(peers) < 0, "legacy rank admitted to custom plan vote");
+    peers[0].qpn[1][0] = 1u;
+    const int vote = kimi::comm::mirror_plan_vote(peers);
+    CHECK(vote == 1, "one custom follower must request the vote for the whole mesh");
+    // Inject plan failure on any subset of the six ranks, including a failed leader or follower alone.
+    for (unsigned failures = 0; failures < (1u << kWorld); ++failures) {
+        for (unsigned rank = 0; rank < kWorld; ++rank) {
+            const bool local_fit = !(failures & (1u << rank));
+            unsigned votes = 0;
+            const auto rc = mirror::agree_plan(vote, local_fit, [&](const uint8_t* local, uint8_t* all) {
+                ++votes;
+                CHECK(*local == local_fit, "failed plan lost on rank %u", rank);
+                *all = *local && !(failures & ~(1u << rank));
+                return true;
+            });
+            CHECK(votes == 1 && rc == (failures ? KIMI_FAST_ERR_OOM : KIMI_FAST_OK),
+                  "rank %u disagreed on plan failures 0x%x", rank, failures);
+        }
+    }
+    const auto broken_link = [](const uint8_t*, uint8_t*) { return false; };
+    CHECK(mirror::agree_plan(false, true, broken_link) == KIMI_FAST_OK &&
+          mirror::agree_plan(false, false, broken_link) == KIMI_FAST_ERR_OOM, "default plan takes no vote");
+    CHECK(mirror::agree_plan(true, true, broken_link) == KIMI_FAST_ERR_RDMA, "plan vote transport failure");
+
+    constexpr uint64_t v7 = 5ull << 30, legacy = 210ull << 20;
+    constexpr mirror::PrefillBudget budget{v7, legacy};
+    for (bool v7_ready : {false, true}) {
+        for (bool legacy_ready : {false, true}) {
+            const uint64_t want = (v7_ready ? 0u : v7) + (legacy_ready ? 0u : legacy);
+            CHECK(budget.outstanding(v7_ready, legacy_ready) == want, "outstanding prefill bytes");
+            unsigned queries = 0;
+            CHECK(budget.fits(v7_ready, legacy_ready, [&] { ++queries; return want; }), "exact prefill fit");
+            CHECK(queries == unsigned(want != 0u), "queried headroom with fully reserved workspaces");
+            if (want) CHECK(!budget.fits(v7_ready, legacy_ready, [&] { return want - 1; }),
+                            "rank one byte short passed startup");
+        }
+    }
+}
+
 void test_mirror_plan() {
     namespace mirror = kimi::mla_mirror;
     const uint32_t first = mirror::first_length, cap = mirror::capacity;
@@ -789,6 +839,7 @@ int main() {
     std::printf("[TEST] six-rank format agreement and DSA position reconstruction\n");
     test_longctx_ctrl();
 #endif
+    test_mirror_startup();
     test_mirror_plan();
     std::printf("[TEST] ticket rules\n");
     test_ticket();

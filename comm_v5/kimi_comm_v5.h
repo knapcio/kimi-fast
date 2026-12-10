@@ -342,6 +342,9 @@ typedef struct CommV5Handle CommV5Handle;
 
 // Lifecycle & control plane C ABI
 CommV5Status kimi_comm_v5_init(const CommV5Config* cfg, CommV5Handle** out_handle);
+// Engine bootstrap. plan_vote is a local request on entry and the mesh-wide request on return.
+CommV5Status kimi_comm_v5_init_engine(const CommV5Config* cfg, CommV5Handle** out_handle,
+                                     uint32_t local_mib, uint32_t* mesh_mib, int* plan_vote);
 #if KIMI_PREFILL_SUPERCHUNK
 // Returns zero for a mixed mesh, otherwise the largest requested reservation (including checked scratch).
 CommV5Status kimi_comm_v5_init_prefill_reservation(const CommV5Config* cfg, CommV5Handle** out_handle,

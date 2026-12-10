@@ -1,5 +1,6 @@
 #pragma once
 #include <cstdint>
+#include "../include/kimi_fast.h"
 
 // Replicate the committed MLA rows of one sharded decode sequence inside a fixed window.
 #ifndef KIMI_MLA_LOCAL_MIRROR
@@ -34,6 +35,31 @@ static_assert(KIMI_MLA_MIRROR_FIRST_TOKENS == 2049 ||
 constexpr uint32_t chunk_rows = capacity < 32768u ? capacity : 32768u;
 constexpr uint32_t width = 576u;
 constexpr uint64_t layer_elems = uint64_t(capacity) * width;
+
+constexpr bool custom_window = first_length != 8192u || capacity != 16384u;
+
+// Every rank in a mesh that requested the plan vote participates, including the failing rank.
+template<class Reduce>
+KimiFastStatus agree_plan(bool vote, bool local_fit, Reduce reduce) {
+    const uint8_t local = local_fit;
+    uint8_t all = local;
+    if (vote && !reduce(&local, &all)) return KIMI_FAST_ERR_RDMA;
+    return all ? KIMI_FAST_OK : KIMI_FAST_ERR_OOM;
+}
+
+struct PrefillBudget {
+    uint64_t v7{}, legacy{};
+
+    constexpr uint64_t outstanding(bool v7_ready, bool legacy_ready) const {
+        return (v7_ready ? 0u : v7) + (legacy_ready ? 0u : legacy);
+    }
+
+    template<class Available>
+    bool fits(bool v7_ready, bool legacy_ready, Available available) const {
+        const uint64_t need = outstanding(v7_ready, legacy_ready);
+        return !need || available() >= need;
+    }
+};
 
 // Keep the scheduler's 16-page floor and room for the first decode token at window entry.
 constexpr uint32_t min_local_kv_pages(uint32_t first, uint32_t ranks) {

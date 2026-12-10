@@ -57,6 +57,11 @@ Readiness vote (one byte, AND over ranks, `src/engine_api.cu`): bit 0 ready; 1 /
 (+ `_CHECK`); 3 / 4 `KIMI_LONGCTX_CTRL_SLIM` (+ `_CHECK`); 5 / 6 / 7 `KIMI_DSA_PERSIST_BOUNDS` pool (+ `_CHECK`,
 + `KIMI_DSA_ADAPTIVE_STAGE2`). A failed reservation clears the whole byte.
 
+A custom MLA mirror window requests a RAM-plan vote through the second rail’s unused self-QP in the bootstrap
+hello. All ranks must support that vote and pass it before scheduler allocation and digest exchange. On these
+boots the final readiness vote includes a second byte for outstanding prefill workspace headroom. A shortfall on
+any rank clears both bytes.
+
 Startup records exchanged after the digest: `KIMISP01` short prior (`KIMI_IRLS_SHORT_PRIOR`), depth-2 sibling
 thresholds (`KIMI_TREE_D2_SIBLING`), deep-chain limits and priors (`KIMI_TREE_DEEP_CHAIN`).
 
