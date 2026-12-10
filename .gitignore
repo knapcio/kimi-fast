@@ -8,6 +8,8 @@ build/
 *.cubin
 *.ptx
 ctx_v6/test_ctx_v6
+ctx_v6/test_ctx_v6_smem_ab
+ctx_v6/extra_cxxflags.stamp
 dspark_tree/test_dspark_tree
 dspark_tree/test_coupled_gumbel_gpu
 dspark_tree/test_irls_host
