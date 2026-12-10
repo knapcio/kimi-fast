@@ -11,7 +11,9 @@
 //   9. Fused MoE Down finalize + ReduceScatter staging: 6-rank fold parity
 //  10. One prefill pass with interior KDA checkpoints == consecutive passes (KDA, routed MoE, dense MXFP8);
 //      not in the default set: `test_prefill_v7 <model_dir> 10` runs it alone
+//  11. TP6 owner Down projection and gather on a single-GPU mesh (test_prefill_v7_owner only)
 #include "dense_mxfp8_v7.cuh"
+#include "../src/prefill_down_owner.h"
 #include "kda_wy_v7.cuh"
 #include "dsa_tc_prefill_v7.cuh"
 #include "flash_mla_unabsorbed_v7.cuh"
@@ -46,6 +48,10 @@
         std::exit(1);                                                                         \
     }                                                                                         \
 } while (0)
+
+#if KIMI_PREFILL_DOWN_OWNER_ROWS
+bool test_owner_down(const std::string& model_dir);
+#endif
 
 namespace {
 
@@ -4185,6 +4191,14 @@ int main(int argc, char** argv) {
     std::string model_dir = "/path/to/models/Kimi-K3.1-Pro-exlr8-k1p5";
     if (argc > 1) model_dir = argv[1];
 
+    if (argc > 3 || (argc == 3 && std::string(argv[2]) != "10"
+#if KIMI_PREFILL_DOWN_OWNER_ROWS
+                     && std::string(argv[2]) != "11"
+#endif
+                     )) {
+        std::fprintf(stderr, "Unavailable prefill test selector: %s\n", argv[2]);
+        return 2;
+    }
     cudaDeviceProp prop{};
     CHECK_CUDA(cudaGetDeviceProperties(&prop, 0));
     int max_smem = 0;
@@ -4195,6 +4209,12 @@ int main(int argc, char** argv) {
            prop.name, prop.major, prop.minor, prop.multiProcessorCount, max_smem);
     printf("Model: %s\n", model_dir.c_str());
     printf("===========================================================================\n");
+
+#if KIMI_PREFILL_DOWN_OWNER_ROWS
+    if (argc > 2 && std::string(argv[2]) == "11") {
+        return test_owner_down(model_dir) ? 0 : 1;
+    }
+#endif
 
     kimi::Exlr8Loader loader(model_dir, /*rank=*/0u, /*world_size=*/6u);
     kimi::LoadedLayer l1{}, l3{};

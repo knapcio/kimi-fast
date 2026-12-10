@@ -41,6 +41,9 @@ LDFLAGS   := -L$(CUDA_LIB) -lcuda -libverbs -lpthread -lgomp
 #        pass is redone with the chunk plan; outputs must equal the chunk-plan build; default 0 = compiled out)
 #   make EXTRA_CXXFLAGS=-DKIMI_WIDE_COPY_GATE=0     (wide 17..64-row copy verify: 0 = bet on every proposal; default 1 =
 #        only once the tail follows the source for 16 tokens; spec_boost_v7/copy_index.hpp; decision policy 6 vs 7)
+#   make EXTRA_CXXFLAGS=-DKIMI_PREFILL_DOWN_OWNER_ROWS=1 (TP6 prefill, default 0: keep five repacked peer
+#     Down shards per MoE layer, 1.93 GiB/rank at 92 layers, and gather owner latents + final routing).
+#     Add -DKIMI_PREFILL_DOWN_OWNER_ROWS_CHECK=1 for the full column-sharded reference and rank-0 mismatch log.
 # A change of EXTRA_CXXFLAGS rebuilds the objects (build/extra_cxxflags.stamp).
 EXTRA_CXXFLAGS ?=
 NVCCFLAGS += $(EXTRA_CXXFLAGS)
@@ -90,7 +93,11 @@ ALL_LIBS         := $(DSPARK_LIB) $(SPEC_BOOST_LIB) $(V5K_LIB) $(CTX_LIB) $(COMM
 
 ifneq ($(KIMI_PREFILL_V7),0)
 CU_SRCS        += src/kimi_prefill_v7_bridge.cu src/kimi_prefill_v7_replica.cu
-PREFILL_V7_LIB := prefill_v7/build/libkimi_prefill_v7.a
+ifneq ($(filter -DKIMI_PREFILL_DOWN_OWNER_ROWS=1,$(EXTRA_CXXFLAGS)),)
+OWNER_HOST := build/test_prefill_down_owner_host$(if $(filter -DKIMI_PREFILL_DOWN_OWNER_ROWS_CHECK=1,$(EXTRA_CXXFLAGS)),_check)
+OWNER_GPU := build/test_prefill_v7_owner
+endif
+PREFILL_V7_LIB := prefill_v7/build/libkimi_prefill_v7$(if $(OWNER_GPU),_owner).a
 ALL_LIBS       += $(PREFILL_V7_LIB)
 endif
 
@@ -156,7 +163,7 @@ $(NVME_CACHE_LIB): nvme_cache_v8/kimi_nvme_cache.h nvme_cache_v8/nvme_cache.cpp
 
 ifneq ($(KIMI_PREFILL_V7),0)
 $(PREFILL_V7_LIB): $(wildcard prefill_v7/*.cu prefill_v7/*.h prefill_v7/*.cuh) include/kimi_fast.h include/kimi_ptx.cuh include/kimi_turbo.cuh include/kimi_z2b_hooks.cuh include/kimi_moe_layout.cuh include/kimi_moe_compact_scales.h
-	$(MAKE) -C prefill_v7 CUDA_HOME="$(CUDA_HOME)" NVCC="$(NVCC)" build/libkimi_prefill_v7.a
+	$(MAKE) -C prefill_v7 CUDA_HOME="$(CUDA_HOME)" NVCC="$(NVCC)" $(@:prefill_v7/%=%)
 endif
 
 src/kernels_kda_mla.o: include/kimi_kda_tree.cuh include/kimi_kda_tree_dfs.cuh
@@ -164,7 +171,7 @@ src/kimi_loader.o: kernels_v5/kda_mla_v5.cuh
 
 Z2B_HDRS := include/kimi_z2b_mxfp8.h include/kimi_z2b_mxfp8_cuda.h include/kimi_z2b_hooks.cuh include/kimi_l1_gemm_fused.cuh src/gb10_carveout.h src/z2b_boot.h src/dense_slab_plan.h
 
-src/%.o: src/%.cu sched_v7/sched_page.h src/engine_state.h src/turbo_boot.h include/kimi_turbo.cuh include/kimi_turbo_w6a8.cuh $(Z2B_HDRS) src/kimi_prefill_v7_bridge.h include/kimi_fast.h include/kimi_fast_batch.h include/kimi_ptx.cuh include/kimi_kernels.cuh include/kimi_moe_layout.cuh include/kimi_moe_compact_scales.h include/kimi_moe_decode_wht.h include/kimi_loader.h include/kimi_comm_v5_ext.h include/kimi_pack_bridge.h kernels_v5/kda_mla_v5.cuh kernels_v5/moe_prefill_full.cuh ctx_v6/kimi_ctx_v6.h dspark_tree/kimi_dspark_tree.h spec_boost_v7/kimi_spec_boost_v7.h comm_v5/kimi_comm_v5.h comm_v5/comm_ptx_v5.cuh comm_v5/comm_decode_v5.cuh comm_v5/comm_prefill_v5.cuh sched_v7/sched_v7.h nvme_cache_v8/kimi_nvme_cache.h $(wildcard prefill_v7/*.cuh) $(FLAGS_STAMP)
+src/%.o: src/%.cu sched_v7/sched_page.h src/engine_state.h src/turbo_boot.h include/kimi_turbo.cuh include/kimi_turbo_w6a8.cuh $(Z2B_HDRS) src/kimi_prefill_v7_bridge.h src/prefill_down_owner.h include/kimi_fast.h include/kimi_fast_batch.h include/kimi_ptx.cuh include/kimi_kernels.cuh include/kimi_moe_layout.cuh include/kimi_moe_compact_scales.h include/kimi_moe_decode_wht.h include/kimi_loader.h include/kimi_comm_v5_ext.h include/kimi_pack_bridge.h kernels_v5/kda_mla_v5.cuh kernels_v5/moe_prefill_full.cuh ctx_v6/kimi_ctx_v6.h dspark_tree/kimi_dspark_tree.h spec_boost_v7/kimi_spec_boost_v7.h comm_v5/kimi_comm_v5.h comm_v5/comm_ptx_v5.cuh comm_v5/comm_decode_v5.cuh comm_v5/comm_prefill_v5.cuh sched_v7/sched_v7.h nvme_cache_v8/kimi_nvme_cache.h $(wildcard prefill_v7/*.cuh) $(FLAGS_STAMP)
 	$(NVCC) $(NVCCFLAGS) -c $< -o $@
 
 src/%.o: src/%.cpp src/gb10_carveout.h include/kimi_fast.h include/kimi_loader.h include/kimi_pack_bridge.h include/kimi_z2b_mxfp8.h include/kimi_moe_compact_scales.h pack_v6/kimi_pack_v6.h $(FLAGS_STAMP)
@@ -226,6 +233,10 @@ build/test_z2b_mxfp8_parity: bench/test_z2b_mxfp8_parity.cu bench/z2b_mxfp8_synt
 
 build/test_z2b_engine_wire: bench/test_z2b_engine_wire.cu $(Z2B_HDRS) $(LIB_OBJS) $(ALL_LIBS) | build
 	$(NVCC) $(NVCCFLAGS) -Ipack_v6 bench/test_z2b_engine_wire.cu $(LIB_OBJS) $(ALL_LIBS) $(LDFLAGS) -o $@
+
+build/test_prefill_down_owner_host_check: OWNER_CHECK := -DKIMI_PREFILL_DOWN_OWNER_ROWS_CHECK=1
+build/test_prefill_down_owner_host build/test_prefill_down_owner_host_check: bench/test_prefill_down_owner_host.cpp src/prefill_down_owner.h include/kimi_fast.h comm_v5/kimi_comm_v5.h | build
+	$(CXX) -O2 -std=c++17 -Wall -Wextra -DKIMI_PREFILL_DOWN_OWNER_ROWS=1 $(OWNER_CHECK) -Ispec_boost_v7/host_stubs $< -o $@
 
 # StartupDigest layout, pass-band / horizon encodings and the pinned default NVMe fingerprint input (no GPU).
 build/test_startup_digest_host: bench/test_startup_digest_host.cpp src/startup_digest.h nvme_cache_v8/nvme_cache.cpp nvme_cache_v8/kimi_nvme_cache.h | build
@@ -298,7 +309,7 @@ CHECK_CMD = python3 scripts/check_invariants.py \
 test-unit-build: build/test_gumbel_golden build/test_kda_ares_parity build/test_wide_single_read build/test_turbo_nvfp4 \
 		build/probe_turbo_w6a8_layout build/test_turbo_w6a8 \
 		build/test_z2b_mxfp8_codec_host build/test_z2b_mxfp8_parity build/test_gb10_carveout build/test_v8_batch \
-		build/test_startup_digest_host $(FLAGS_STAMP)
+		build/test_startup_digest_host $(OWNER_HOST) $(FLAGS_STAMP)
 	$(MAKE) -C comm_v5 CUDA_HOME="$(CUDA_HOME)" check-c17
 	$(MAKE) -C spec_boost_v7 CUDA_HOME="$(CUDA_HOME)" NVCC="$(NVCC)" test_spec_boost_v7 test_wave_l2_host test_wide_copy test_spec_horizon_host \
 		test_c1_prime_host test_sam_history_host test_batch_sam_host
@@ -310,7 +321,7 @@ test-unit-build: build/test_gumbel_golden build/test_kda_ares_parity build/test_
 	$(MAKE) -C ctx_v6 CUDA_HOME="$(CUDA_HOME)" NVCC="$(NVCC)" CUDA_LIB="$(CUDA_LIB)" test_ctx_v6
 	$(MAKE) -C dspark_tree CUDA_HOME="$(CUDA_HOME)" NVCC="$(NVCC)" test_dspark_tree
 ifneq ($(KIMI_PREFILL_V7),0)
-	$(MAKE) -C prefill_v7 CUDA_HOME="$(CUDA_HOME)" NVCC="$(NVCC)" build/test_prefill_v7
+	$(MAKE) -C prefill_v7 CUDA_HOME="$(CUDA_HOME)" NVCC="$(NVCC)" build/test_prefill_v7 $(OWNER_GPU)
 	$(MAKE) build/test_decode_moe_wht
 	$(MAKE) build/test_edv_moe
 	$(MAKE) build/test_compact_expert_scales
@@ -348,6 +359,7 @@ test-unit: test-unit-build
 	run_step "spec_boost_v7/test_wave_l2_host" ./spec_boost_v7/test_wave_l2_host; \
 	run_step "spec_boost_v7/test_spec_horizon_host" ./spec_boost_v7/test_spec_horizon_host; \
 	run_step "spec_boost_v7/test_spec_horizon_selected_host" ./spec_boost_v7/test_spec_horizon_selected_host; \
+	$(if $(OWNER_HOST),run_step "$(OWNER_HOST)" ./$(OWNER_HOST);) \
 	run_step "build/test_startup_digest_host" ./build/test_startup_digest_host; \
 	run_step "spec_boost_v7/test_c1_prime_host" ./spec_boost_v7/test_c1_prime_host; \
 	run_step "spec_boost_v7/test_sam_history_host" ./spec_boost_v7/test_sam_history_host; \
@@ -370,6 +382,7 @@ test-unit: test-unit-build
 		add_row "  [SKIP] dspark_tree/test_dspark_tree (DRAFT_DIR/MODEL_DIR weights unavailable)"; \
 	fi; \
 	if [ "$(KIMI_PREFILL_V7)" != "0" ]; then \
+		$(if $(OWNER_GPU),run_step "prefill_v7/$(OWNER_GPU) 11" ./prefill_v7/$(OWNER_GPU) "$(MODEL_DIR)" 11;) \
 		run_step "build/test_decode_moe_wht" ./build/test_decode_moe_wht; \
 		run_step "build/test_edv_moe" ./build/test_edv_moe; \
 		run_step "build/test_compact_expert_scales" ./build/test_compact_expert_scales; \

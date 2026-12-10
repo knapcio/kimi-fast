@@ -1309,6 +1309,14 @@ struct EngineInit {
             fits[t] = (need[t] > 0ull && ram_plan_ok && ram_plan_total + need[t] <= ram_plan_ceiling &&
                        avail >= need[t] + ram_plan_lazy + margin) ? 1u : 0u;
         }
+#if KIMI_PREFILL_DOWN_OWNER_ROWS
+        layout.down = true;
+        layout.weights_v7 = eng->weights_v7_repacked;
+        const uint64_t down_need = layout.peer_bytes(rk, true);
+        const bool down_fits = !eng->turbo && ram_plan_total + down_need <= ram_plan_ceiling &&
+                               avail >= down_need + ram_plan_lazy + margin;
+        fits[0] = kimi_prefill_v7::owner_down::router_vote(fits[0], down_fits);
+#endif
         if (kimi_comm_v5_ctrl_allreduce_and_bytes(eng->comm, fits, all_fit, sizeof(fits)) == 0) {
             delete eng;
             return KIMI_FAST_ERR_RDMA;
@@ -1317,6 +1325,21 @@ struct EngineInit {
             delete eng;
             return KIMI_FAST_ERR_CUDA;
         }
+#if KIMI_PREFILL_DOWN_OWNER_ROWS
+        if (all_fit[0] & kimi_prefill_v7::owner_down::tier_bit) {
+            const auto rc = kimi_prefill_v7::build_prefill_replicas(
+                eng->comm, &eng->comm_mem, eng->layers.data(), layout, true, eng->stream_main, eng->pf_replicas);
+            if (rc != KIMI_FAST_OK && rc != KIMI_FAST_ERR_OOM) {
+                delete eng;
+                return rc;
+            }
+        }
+        layout.down = false;
+        if (cfg->rank == 0u) {
+            std::fprintf(stderr, "[prefill] owner Down enabled=%d extra=%.3f GiB/rank\n", int(eng->pf_replicas.down),
+                         eng->pf_replicas.down ? double(down_need - need[0]) / double(1ull << 30) : 0.0);
+        }
+#endif
         for (int t = 0; t < 2 && !eng->pf_replicas.shared; t++) {
             if (all_fit[t] == 0u) continue;
             const KimiFastStatus rc = kimi_prefill_v7::build_prefill_replicas(
@@ -5153,6 +5176,10 @@ int32_t exec_batch_release_local(kimi::KimiEngine* eng, uint32_t seq_id) {
     if (!eng || !eng->sched) return KIMI_BATCH_ERR_STATE;
 #if KIMI_REMOTE_KV_CACHE
     eng->rkv_ticket.release(seq_id);  // its pages and its id may come back with other rows
+#endif
+#if defined(KIMI_HAS_PREFILL_V7) && KIMI_PREFILL_DOWN_OWNER_ROWS_CHECK
+    const auto report = eng->pf_replicas.report_down(eng->comm, eng->cfg.rank, true);
+    if (report != KIMI_FAST_OK) return report == KIMI_FAST_ERR_RDMA ? KIMI_BATCH_ERR_RDMA : KIMI_BATCH_ERR_CUDA;
 #endif
 #if KIMI_REMOTE_KV_CACHE_CHECK
     if (eng->rkv_check_report("release", true) != KIMI_FAST_OK) return KIMI_BATCH_ERR_CUDA;
