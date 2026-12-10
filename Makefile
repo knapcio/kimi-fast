@@ -74,6 +74,10 @@ LDFLAGS   := -L$(CUDA_LIB) -lcuda -libverbs -lpthread -lgomp
 #        include/kimi_kda_tree_dfs.cuh, also passed to sched_v7; build/test_kda_ares_parity)
 #   make EXTRA_CXXFLAGS="-DKIMI_KDA_LINEAR_FAST=1 -DKIMI_KDA_LINEAR_FAST_CHECK=1" (debug: chains also run the
 #        scheduler and compare the op lists on the device, "[kda-linear-check]" lines on stderr)
+#   make EXTRA_CXXFLAGS=-DKIMI_KDA_DECODE_OPT=1     (exact 0-ULP decode KDA: 256-thread Split-Chain 48-CTA Tree-DFS
+#        with 48/48/32 aligned slices, float4 LDS.128, double-buffered barriers, 2x parallel Phase 1 + o_norm, and
+#        double-buffered full-unroll commit-log/split-V; byte-identical, no StartupDigest bit; default 0;
+#        include/kimi_kda_tree_dfs_opt.cuh, build/test_kda_decode_ab)
 #   make EXTRA_CXXFLAGS=-DKIMI_MOE_FC1_DBUF=1       (decode MoE 2-chunk FC1 with double-buffered B tables: 57 instead of
 #        84 barriers per task, +4 KB shared memory per CTA, bit-identical outputs; default 0)
 #   make EXTRA_CXXFLAGS=-DKIMI_MOE_DOWN_Q1417=1     (decode MoE Down adds each pick into per-row Q14.17 accumulators, the
@@ -236,7 +240,7 @@ $(PACK_LIB): pack_v6/kimi_pack_v6.h pack_v6/kimi_packer_v6.cpp pack_v6/kimi_fast
 	$(MAKE) -C pack_v6 CUDA_HOME="$(CUDA_HOME)" NVCC="$(NVCC)" CUDA_INC="$(CUDA_INC)" CUDA_LIB="$(CUDA_LIB)" libkimi_pack_v6.a
 
 # The Tree-DFS schedule switches also reach the batched Tree-KDA in sched_v7, which keeps its own flag stamp.
-$(SCHED_LIB): FORCE include/kimi_ptx.cuh include/kimi_fast.h include/kimi_kda_tree.cuh include/kimi_kda_tree_dfs.cuh include/kimi_kernels.cuh sched_v7/sched_page.h sched_v7/sched_v7.h sched_v7/sched_internal.h sched_v7/seq_pool.cpp sched_v7/prefix_cache.cpp sched_v7/batch_sched.cpp sched_v7/batched_kda_swap.cu
+$(SCHED_LIB): FORCE include/kimi_ptx.cuh include/kimi_fast.h include/kimi_kda_tree.cuh include/kimi_kda_tree_dfs.cuh include/kimi_kda_tree_dfs_opt.cuh include/kimi_kernels.cuh sched_v7/sched_page.h sched_v7/sched_v7.h sched_v7/sched_internal.h sched_v7/seq_pool.cpp sched_v7/prefix_cache.cpp sched_v7/batch_sched.cpp sched_v7/batched_kda_swap.cu
 	$(MAKE) -C sched_v7 CUDA_HOME="$(CUDA_HOME)" NVCC="$(NVCC)" CUDA_INC="$(CUDA_INC)" CUDA_LIB="$(CUDA_LIB)" $(SUB_EXTRA) libkimi_sched_v7.a
 
 $(NVME_CACHE_LIB): nvme_cache_v8/kimi_nvme_cache.h nvme_cache_v8/nvme_cache.cpp
@@ -248,7 +252,7 @@ $(PREFILL_V7_LIB): FORCE $(wildcard prefill_v7/*.cu prefill_v7/*.h prefill_v7/*.
 	$(MAKE) -C prefill_v7 CUDA_HOME="$(CUDA_HOME)" NVCC="$(NVCC)" $(SUB_EXTRA) build/libkimi_prefill_v7.a
 endif
 
-src/kernels_kda_mla.o: include/kimi_kda_tree.cuh include/kimi_kda_tree_dfs.cuh include/kimi_mla_smem.cuh include/kimi_mla_key_tiles.cuh
+src/kernels_kda_mla.o: include/kimi_kda_tree.cuh include/kimi_kda_tree_dfs.cuh include/kimi_kda_tree_dfs_opt.cuh include/kimi_mla_smem.cuh include/kimi_mla_key_tiles.cuh
 src/kimi_loader.o: kernels_v5/kda_mla_v5.cuh
 
 Z2B_HDRS := include/kimi_z2b_mxfp8.h include/kimi_z2b_mxfp8_cuda.h include/kimi_z2b_hooks.cuh include/kimi_l1_gemm_fused.cuh src/gb10_carveout.h src/z2b_boot.h src/dense_slab_plan.h
@@ -366,8 +370,11 @@ build/test_wide_single_read: bench/test_wide_single_read.cu $(LIB_OBJS) $(ALL_LI
 build/test_gumbel_golden: bench/test_gumbel_golden.cu src/kernels_extra_dspark.o src/kernels_attnres_router.o | build
 	$(NVCC) $(NVCCFLAGS) bench/test_gumbel_golden.cu src/kernels_extra_dspark.o src/kernels_attnres_router.o $(LDFLAGS) -o $@
 
-build/test_kda_ares_parity: bench/test_kda_ares_parity.cu src/kernels_kda_mla.o src/kernels_attnres_router.o include/kimi_kda_tree.cuh include/kimi_kda_tree_dfs.cuh $(FLAGS_STAMP) | build
+build/test_kda_ares_parity: bench/test_kda_ares_parity.cu src/kernels_kda_mla.o src/kernels_attnres_router.o include/kimi_kda_tree.cuh include/kimi_kda_tree_dfs.cuh include/kimi_kda_tree_dfs_opt.cuh $(FLAGS_STAMP) | build
 	$(NVCC) $(NVCCFLAGS) bench/test_kda_ares_parity.cu src/kernels_kda_mla.o src/kernels_attnres_router.o $(LDFLAGS) -o $@
+
+build/test_kda_decode_ab: bench/test_kda_decode_ab.cu include/kimi_kda_tree.cuh include/kimi_kda_tree_dfs.cuh include/kimi_kda_tree_dfs_opt.cuh include/kimi_kernels.cuh include/kimi_ptx.cuh $(FLAGS_STAMP) | build
+	$(NVCC) $(NVCCFLAGS) bench/test_kda_decode_ab.cu $(LDFLAGS) -o $@
 
 # Committed-key union, bitmap form against the default form: byte equality on randomized / degenerate / batched
 # unions and graph timing of both forms (one GPU, no model files; --no-timing skips the timing).

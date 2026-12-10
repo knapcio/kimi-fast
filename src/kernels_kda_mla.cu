@@ -603,6 +603,28 @@ void kimi_kda_commit_log_kernel(
     uint32_t vcol  = vs * 32u + lane;
     uint32_t kbase = warp * 32u;
 
+#if KIMI_KDA_DECODE_OPT
+    __shared__ kda_detail::KdaCommitOptShared sm;
+    float* s_ptr = kda_committed_state + uint64_t(h) * 16384u;
+    float s_cur[32];
+#pragma unroll
+    for (uint32_t i = 0u; i < 32u; i++) {
+        s_cur[i] = s_ptr[(kbase + i) * KIMI_HEAD_DIM + vcol];
+    }
+
+    if (cnt > KIMI_MAX_DECODE_M) cnt = KIMI_MAX_DECODE_M;
+    for (uint32_t step = 0u; step < cnt; step++) {
+        uint32_t node = d_state->accepted_path[step];
+        if (node >= KIMI_MAX_DECODE_M) break;
+        const float* lp = kda_tree_log + (uint64_t(node) * KIMI_HEADS_TP6 + h) * KIMI_KDA_LOG_STRIDE;
+        kda_detail::kda_commit_opt_step(sm, step & 1u, lp, s_cur, tid, warp, lane, vcol);
+    }
+
+#pragma unroll
+    for (uint32_t i = 0u; i < 32u; i++) {
+        s_ptr[(kbase + i) * KIMI_HEAD_DIM + vcol] = s_cur[i];
+    }
+#else
     __shared__ float sm_k[KIMI_HEAD_DIM];
     __shared__ float sm_v[KIMI_HEAD_DIM];
     __shared__ float sm_dec[KIMI_HEAD_DIM];
@@ -651,6 +673,7 @@ void kimi_kda_commit_log_kernel(
     for (uint32_t i = 0u; i < 32u; i++) {
         s_ptr[(kbase + i) * KIMI_HEAD_DIM + vcol] = s_cur[i];
     }
+#endif
 
     if (vs == 0u && conv_tree && conv_committed) {
         uint32_t leaf = d_state->accepted_path[cnt - 1u];
@@ -667,6 +690,23 @@ void kimi_kda_commit_log_kernel(
 
 // Wave K-2a: 48-CTA depth-first Tree-KDA with the o_norm epilogue fused into the last-arriving
 // value slice of each head. Each workspace owns its self-resetting arrival counters.
+#if KIMI_KDA_DECODE_OPT
+__global__ __launch_bounds__(256, 2)
+void kimi_kda_tree_dfs_decode_kernel(kda_detail::KdaTreeIo io, kda_detail::KdaTreeOut out,
+                                     const KimiStepState* __restrict__ d_state,
+                                     uint32_t explicit_m, uint32_t ck_slots, uint32_t* arrivals)
+{
+    extern __shared__ float4 kda_dfs_ckpt[];
+    __shared__ kda_detail::DfsOptShared sm;
+    uint32_t M = d_state ? d_state->active_rows : explicit_m;
+    if (M > KIMI_MAX_DECODE_M) M = KIMI_MAX_DECODE_M;
+    if (M == 0u) return;
+    if (d_state) io.parents = d_state->tree_parent;
+    kda_detail::tree_dfs_opt_forward(sm, reinterpret_cast<float*>(kda_dfs_ckpt), ck_slots, io, M,
+                                     blockIdx.x, blockIdx.y);
+    kda_detail::tree_dfs_opt_finish(sm, arrivals + blockIdx.y, io.y_f32, out, M, blockIdx.y);
+}
+#else
 __global__ __launch_bounds__(128, 2)
 void kimi_kda_tree_dfs_decode_kernel(kda_detail::KdaTreeIo io, kda_detail::KdaTreeOut out,
                                      const KimiStepState* __restrict__ d_state,
@@ -682,6 +722,7 @@ void kimi_kda_tree_dfs_decode_kernel(kda_detail::KdaTreeIo io, kda_detail::KdaTr
                                  blockIdx.x, blockIdx.y);
     kda_detail::tree_dfs_finish(sm, arrivals + blockIdx.y, io.y_f32, out, M, blockIdx.y);
 }
+#endif
 
 void launch_kda_tree_log_decode(
     const __nv_bfloat16* q_raw, const __nv_bfloat16* k_raw,
@@ -722,7 +763,8 @@ void launch_kda_tree_log_decode(
     const uint32_t slots = (impl == KdaTreeImpl::Dfs48)
         ? kda_detail::dfs_checkpoint_slots(kimi_kda_tree_dfs_decode_kernel) : 0u;
     dim3 g(kda_detail::DFS_VSLICES, KIMI_HEADS_TP6);
-    (void)launch_pdl(g, dim3(128u), kda_detail::dfs_smem_bytes(slots), stream,
+    constexpr uint32_t kDfsThreads = KIMI_KDA_DECODE_OPT ? 256u : 128u;
+    (void)launch_pdl(g, dim3(kDfsThreads), kda_detail::dfs_smem_bytes(slots), stream,
                      kimi_kda_tree_dfs_decode_kernel,
                      io, out, d_state, explicit_m, slots, scratch.arrivals);
 }
@@ -763,6 +805,28 @@ void kimi_kda_commit_log_multi_kernel(
     uint32_t vcol  = vs * 32u + lane;
     uint32_t kbase = warp * 32u;
 
+#if KIMI_KDA_DECODE_OPT
+    __shared__ kda_detail::KdaCommitOptShared sm;
+
+    float* s_ptr = kda_committed_state + uint64_t(h) * 16384u;
+    float s_cur[32];
+#pragma unroll
+    for (uint32_t i = 0u; i < 32u; i++) {
+        s_cur[i] = s_ptr[(kbase + i) * KIMI_HEAD_DIM + vcol];
+    }
+
+    for (uint32_t step = 0u; step < cnt; step++) {
+        uint32_t node = d_state->accepted_path[step];
+        if (node >= KIMI_MAX_DECODE_M) break;
+        const float* lp = kda_tree_log + (uint64_t(node) * KIMI_HEADS_TP6 + h) * KIMI_KDA_LOG_STRIDE;
+        kda_detail::kda_commit_opt_step(sm, step & 1u, lp, s_cur, tid, warp, lane, vcol);
+    }
+
+#pragma unroll
+    for (uint32_t i = 0u; i < 32u; i++) {
+        s_ptr[(kbase + i) * KIMI_HEAD_DIM + vcol] = s_cur[i];
+    }
+#else
     __shared__ float sm_k[KIMI_HEAD_DIM];
     __shared__ float sm_v[KIMI_HEAD_DIM];
     __shared__ float sm_dec[KIMI_HEAD_DIM];
@@ -810,6 +874,7 @@ void kimi_kda_commit_log_multi_kernel(
     for (uint32_t i = 0u; i < 32u; i++) {
         s_ptr[(kbase + i) * KIMI_HEAD_DIM + vcol] = s_cur[i];
     }
+#endif
 
     if (vs == 0u && conv_tree && conv_committed) {
         uint32_t leaf = d_state->accepted_path[cnt - 1u];
