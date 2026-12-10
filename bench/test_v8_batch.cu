@@ -1148,7 +1148,17 @@ struct ProfileTestRun {
         for (uint32_t i = 0; i < streams; ++i) {
             const auto& r = results[i];
             if (r.status || r.num_tokens > KIMI_MAX_VERIFY_ROWS) return false;
-            if (decode) ok &= r.num_tokens == (streams == 1 && shape.rows > 16 ? shape.rows : 1u);
+            if (decode) {
+                const uint32_t drafts = streams == 1 ? shape.rows - 1u : 0u;
+                if (r.drafted_tokens != drafts || r.accepted_draft_tokens > drafts ||
+                    r.num_tokens != r.accepted_draft_tokens + 1u ||
+                    (streams == 1 && r.kv_pos != shape.context + r.num_tokens)) {
+                    std::fprintf(stderr, "profile step %u seq %u: ctx=%u drafted=%u expected=%u accepted=%u emitted=%u kv_pos=%u\n",
+                                 step, ids[i], shape.context, r.drafted_tokens, drafts,
+                                 r.accepted_draft_tokens, r.num_tokens, r.kv_pos);
+                    return false;
+                }
+            }
             auto& out = emitted.emplace_back();
             for (uint32_t k = 0; k < r.num_tokens; ++k)
                 out.push_back(k < KIMI_BATCH_MAX_STEP_TOKENS ? r.tokens[k] : tail[i][k - KIMI_BATCH_MAX_STEP_TOKENS]);
@@ -1213,15 +1223,19 @@ struct ProfileTestRun {
         if (kimi_fast_seq_release(h, ids[0])) return false;
 
         if (!acquire(short_prompt, ids[0], 0.7f) || !prefill(ids, 1)) return false;
-        // Supply the same proposal a follower receives in CTRL_BATCH_STEP. All 24 target rows run,
-        // including the bonus beyond the 23 known children and the tokens returned in the ABI tail.
+        // Supply a 24-row proposal as in CTRL_BATCH_STEP. Verification can reject a scalar
+        // prediction. Only the matching children and one target token advance the context.
         auto& m = h->eng->batch_seqs[ids[0]];
         m.copy_history_len = uint32_t(m.all_tokens.size());
         m.copy_count = 24;
         std::copy_n(scalar.data(), 23, m.copy_tokens);
-        if (!run_step(ids, 1, {24, 24, 3, "wide", true}) ||
-            !std::equal(emitted.back().begin(), emitted.back().end(), scalar.begin())) return false;
-        if (!run_step(ids, 1, {1, 1, 27, "c1", true}) || emitted.back()[0] != scalar[24] ||
+        if (!run_step(ids, 1, {24, 24, 3, "wide", true})) return false;
+        const auto& wide = emitted.back();
+        const uint32_t accepted = uint32_t(wide.size()) - 1u;
+        if (!std::equal(wide.begin(), wide.end() - 1, scalar.begin()) ||
+            (accepted < 23u && wide.back() == scalar[accepted])) return false;
+        const uint32_t next_context = uint32_t(short_prompt.size() + wide.size());
+        if (!run_step(ids, 1, {1, 1, next_context, "c1", true}) ||
             kimi_fast_seq_release(h, ids[0])) return false;
 
         // A 16-token prefill alongside one decoder uses tiled MoE and the narrow Gumbel readback.
@@ -1249,6 +1263,8 @@ static bool run_profile_cases(bool enabled, uint32_t every, ProfileTokens& token
 static int test_profile_steps() {
     setenv("KIMI_FAST_LAYERS", "4", 1);
     setenv("KIMI_FAST_BATCH_SPEC", "0", 1);
+    setenv("KIMI_FAST_SAM", "1", 1);
+    setenv("KIMI_FAST_SAM_BYPASS", "1", 1);  // copy_rows must admit the injected proposal
     setenv("KIMI_FAST_SPEC_BUDGET", "1", 1);  // scalar reference for the wide proposal
     const char* flag = std::getenv("KIMI_FAST_PROFILE");
     const bool enabled = flag && flag[0] == '1';
