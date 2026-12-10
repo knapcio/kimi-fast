@@ -13,6 +13,7 @@
 
 #include "kimi_ctx_v6.h"
 #include "ctx_v6_bounds.cuh"
+#include "../include/kimi_ptx.cuh"
 
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
@@ -170,6 +171,7 @@ struct SeqCase {
     uint32_t committed_kv_len;
     bool with_staged;
     bool with_mask;
+    bool with_dead_page = false;
 };
 
 struct DsaCase {
@@ -208,15 +210,23 @@ void run_case(const DsaCase& c, uint32_t runs, L2Flusher& fl, Rng& rng, Summary&
 
     std::vector<CtxV6BatchDsaSeqDesc> h_descs;
     std::vector<uint32_t> h_rmap(total_rows);
+    std::vector<uint32_t> row_valid_keys(total_rows, 0u);
+    std::vector<int32_t>  row_dead_blk(total_rows, -1);
     uint32_t row_cur = 0u, phys_cur = 0u;
     for (uint32_t si = 0u; si < c.seqs.size(); si++) {
         const auto& s = c.seqs[si];
         const uint32_t np = (s.committed_kv_len + CTX_V6_PAGE_TOKENS - 1u) / CTX_V6_PAGE_TOKENS;
+        const uint32_t st_b = s.with_staged ? ((s.rows + CTX_V6_PAGE_TOKENS - 1u) / CTX_V6_PAGE_TOKENS) : 0u;
         std::vector<uint32_t> pt(std::max(np, 1u), CTX_V6_INVALID_SLOT);
         std::vector<uint32_t> own(np);
         for (uint32_t i = 0u; i < np; i++) {
             pt[i]  = phys_cur + (np - 1u - i);
             own[i] = i;
+        }
+        int32_t dead_blk = -1;
+        if (s.with_dead_page && np >= 2u) {
+            pt[1] = CTX_V6_INVALID_SLOT;  // Exercises whole-page live_end == 0 path
+            dead_blk = 1;
         }
         phys_cur += np;
         CtxV6BatchDsaSeqDesc d{};
@@ -245,7 +255,11 @@ void run_case(const DsaCase& c, uint32_t runs, L2Flusher& fl, Rng& rng, Summary&
             }
         }
         h_descs.push_back(d);
-        for (uint32_t r = 0u; r < s.rows; r++) h_rmap[row_cur + r] = si;
+        for (uint32_t r = 0u; r < s.rows; r++) {
+            h_rmap[row_cur + r]         = si;
+            row_valid_keys[row_cur + r] = (np + st_b) * CTX_V6_PAGE_TOKENS;
+            row_dead_blk[row_cur + r]   = dead_blk;
+        }
         row_cur += s.rows;
     }
 
@@ -258,6 +272,12 @@ void run_case(const DsaCase& c, uint32_t runs, L2Flusher& fl, Rng& rng, Summary&
     auto* d_sc1  = a.alloc<float>(n_out);
     auto* d_pos1 = a.alloc<uint32_t>(n_out);
     auto* d_sl1  = a.alloc<uint32_t>(n_out);
+    CK(cudaMemset(d_sc0,  0x7F, n_out * 4u));
+    CK(cudaMemset(d_pos0, 0xCC, n_out * 4u));
+    CK(cudaMemset(d_sl0,  0xCC, n_out * 4u));
+    CK(cudaMemset(d_sc1,  0x7F, n_out * 4u));
+    CK(cudaMemset(d_pos1, 0xAA, n_out * 4u));
+    CK(cudaMemset(d_sl1,  0xAA, n_out * 4u));
 
     CtxV6BatchDsaSeqDesc dummy{};
     dim3 g(max_blks, total_rows);
@@ -280,37 +300,54 @@ void run_case(const DsaCase& c, uint32_t runs, L2Flusher& fl, Rng& rng, Summary&
 
     uint64_t meta_diffs = 0u, nonfin = 0u;
     double num = 0.0, den = 0.0, max_abs = 0.0;
-    for (size_t i = 0; i < n_out; i++) {
-        if (pos0[i] != pos1[i] || sl0[i] != sl1[i]) meta_diffs++;
-        if (sl0[i] == CTX_V6_INVALID_SLOT) {
-            if (sc0[i] != -FLT_MAX || sc1[i] != -FLT_MAX) meta_diffs++;
-            continue;
+    for (uint32_t r = 0u; r < total_rows; r++) {
+        const size_t off = size_t(r) * cap;
+        const uint32_t lim = std::min(row_valid_keys[r], cap);
+        for (uint32_t k = 0u; k < lim; k++) {
+            const size_t i = off + k;
+            if (pos0[i] != pos1[i] || sl0[i] != sl1[i]) meta_diffs++;
+            if (sl0[i] == CTX_V6_INVALID_SLOT) {
+                if (sc0[i] != -FLT_MAX || sc1[i] != -FLT_MAX) meta_diffs++;
+                continue;
+            }
+            if (!std::isfinite(sc0[i]) || !std::isfinite(sc1[i])) {
+                nonfin++;
+                continue;
+            }
+            const double d = double(sc1[i]) - double(sc0[i]);
+            num += d * d;
+            den += double(sc0[i]) * double(sc0[i]);
+            max_abs = std::max(max_abs, std::fabs(d));
         }
-        if (!std::isfinite(sc0[i]) || !std::isfinite(sc1[i])) {
-            nonfin++;
-            continue;
+        if (row_dead_blk[r] >= 0) {
+            const uint32_t k0 = uint32_t(row_dead_blk[r]) * CTX_V6_PAGE_TOKENS;
+            for (uint32_t k = k0; k < k0 + CTX_V6_PAGE_TOKENS && k < lim; k++) {
+                const size_t i = off + k;
+                if (sc1[i] != -FLT_MAX || pos1[i] != CTX_V6_INVALID_SLOT || sl1[i] != CTX_V6_INVALID_SLOT) {
+                    meta_diffs++;
+                }
+            }
         }
-        const double d = double(sc1[i]) - double(sc0[i]);
-        num += d * d;
-        den += double(sc0[i]) * double(sc0[i]);
-        max_abs = std::max(max_abs, std::fabs(d));
     }
     const double rel_l2 = (den > 0.0) ? std::sqrt(num / den) : std::sqrt(num);
 
-    // Measure exact Top-2048 set changes per row.
+    // Measure exact Top-2048 set changes per row (only over each row's active blocks, and only when finite).
     uint32_t rows_changed = 0u, max_symdiff = 0u;
     double sum_symdiff = 0.0;
-    for (uint32_t r = 0u; r < total_rows; r++) {
-        const size_t off = size_t(r) * cap;
-        auto t0 = select_topk_slots(sc0.data() + off, pos0.data() + off, sl0.data() + off, cap, CTX_V6_DSA_KEEP);
-        auto t1 = select_topk_slots(sc1.data() + off, pos1.data() + off, sl1.data() + off, cap, CTX_V6_DSA_KEEP);
-        std::unordered_set<uint32_t> s0(t0.begin(), t0.end());
-        uint32_t overlap = 0u;
-        for (uint32_t x : t1) overlap += s0.count(x) ? 1u : 0u;
-        const uint32_t diff = uint32_t(t0.size()) - overlap;
-        if (diff > 0u) rows_changed++;
-        sum_symdiff += double(diff);
-        max_symdiff = std::max(max_symdiff, diff);
+    if (nonfin == 0u) {
+        for (uint32_t r = 0u; r < total_rows; r++) {
+            const size_t off = size_t(r) * cap;
+            const uint32_t lim = std::min(row_valid_keys[r], cap);
+            auto t0 = select_topk_slots(sc0.data() + off, pos0.data() + off, sl0.data() + off, lim, CTX_V6_DSA_KEEP);
+            auto t1 = select_topk_slots(sc1.data() + off, pos1.data() + off, sl1.data() + off, lim, CTX_V6_DSA_KEEP);
+            std::unordered_set<uint32_t> s0(t0.begin(), t0.end());
+            uint32_t overlap = 0u;
+            for (uint32_t x : t1) overlap += s0.count(x) ? 1u : 0u;
+            const uint32_t diff = uint32_t(t0.size()) - overlap;
+            if (diff > 0u) rows_changed++;
+            sum_symdiff += double(diff);
+            max_symdiff = std::max(max_symdiff, diff);
+        }
     }
 
     auto launch = [&](int v) {
@@ -367,8 +404,8 @@ int main(int argc, char** argv) {
         {"rows=6  kv=32768  (ref 40 us)",   {{6u, 32768u, true, true}}},
         {"rows=6  kv=131072 (ref 115 us)",  {{6u, 131072u, true, true}}},
         {"rows=16 kv=32768",                {{16u, 32768u, true, false}}},
-        {"C=4 4x4 mixed + partial tail",    {{4u, 4096u, true, true}, {4u, 16421u, true, false},
-                                             {4u, 32768u, false, false}, {4u, 37u, true, true}}},
+        {"C=4 4x4 mixed + dead page + tail", {{4u, 4096u, true, true, true}, {4u, 16421u, true, false, false},
+                                              {4u, 32768u, false, false, false}, {4u, 37u, true, true, false}}},
     };
     Summary sum{};
     for (const auto& c : cases) run_case(c, runs, fl, rng, sum);
