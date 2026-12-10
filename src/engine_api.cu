@@ -1764,7 +1764,9 @@ struct EngineInit {
             }
         }
         return KIMI_FAST_OK;
+    }
 #endif
+
 #if KIMI_SHORT_SUFFIX_DECODE_PASS
     // The full local pool bounds a skewed page table. The prefill workspace also uses
     // a padded mean ownership bound before it reads that table.
