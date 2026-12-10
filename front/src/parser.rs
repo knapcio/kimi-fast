@@ -236,45 +236,44 @@ pub struct TrackedParseEvent {
     pub content_tokens: Vec<usize>,
 }
 
-#[derive(Default)]
-struct SpanItem {
+pub(crate) struct SpannedParseEvent {
+    pub event: ParseEvent,
+    pub spans: Vec<ByteSpan>,
+}
+
+impl From<SpannedParseEvent> for TrackedParseEvent {
+    fn from(ev: SpannedParseEvent) -> Self {
+        Self {
+            event: ev.event,
+            content_tokens: span_ids(ev.spans),
+        }
+    }
+}
+
+pub(crate) struct ByteSpan {
     rem_bytes: usize,
     ids: Vec<usize>,
+}
+
+pub(crate) fn span_ids(spans: impl IntoIterator<Item = ByteSpan>) -> Vec<usize> {
+    let mut groups = spans.into_iter().map(|span| span.ids);
+    let mut ids = groups.next().unwrap_or_default();
+    ids.extend(groups.flatten());
+    ids
 }
 
 /// Byte-aligned FIFO tracker preserving token provenance across parser/stop buffers.
 #[derive(Default)]
 pub(crate) struct ByteSpanQueue {
-    enabled: bool,
-    queue: VecDeque<SpanItem>,
+    queue: VecDeque<ByteSpan>,
 }
 
 impl ByteSpanQueue {
-    pub(crate) fn new(enabled: bool) -> Self {
-        Self {
-            enabled,
-            queue: VecDeque::new(),
-        }
-    }
-
-    pub(crate) fn enable(&mut self) {
-        self.enabled = true;
-    }
-
-    pub(crate) fn push_span(&mut self, nbytes: usize, ids: Vec<usize>) {
-        if !self.enabled || nbytes == 0 {
-            return;
-        }
-        self.queue.push_back(SpanItem {
-            rem_bytes: nbytes,
-            ids,
-        });
+    pub(crate) fn extend(&mut self, spans: Vec<ByteSpan>) {
+        self.queue.extend(spans);
     }
 
     pub(crate) fn discard_front(&mut self, mut nbytes: usize) {
-        if !self.enabled {
-            return;
-        }
         while nbytes > 0 {
             let Some(front) = self.queue.front_mut() else {
                 break;
@@ -289,27 +288,24 @@ impl ByteSpanQueue {
         }
     }
 
-    pub(crate) fn take_front(&mut self, mut nbytes: usize) -> Vec<usize> {
-        if !self.enabled || nbytes == 0 {
-            return Vec::new();
-        }
-        let mut out = Vec::new();
-        while nbytes > 0 {
-            let Some(front) = self.queue.front_mut() else {
-                break;
-            };
-            if !front.ids.is_empty() {
-                out.append(&mut front.ids);
+    pub(crate) fn take_front(&mut self, mut nbytes: usize) -> impl Iterator<Item = ByteSpan> + '_ {
+        std::iter::from_fn(move || {
+            if nbytes == 0 {
+                return None;
             }
-            if front.rem_bytes <= nbytes {
+            let front = self.queue.front_mut()?;
+            if nbytes >= front.rem_bytes {
                 nbytes -= front.rem_bytes;
-                self.queue.pop_front();
-            } else {
-                front.rem_bytes -= nbytes;
-                nbytes = 0;
+                return self.queue.pop_front();
             }
-        }
-        out
+            // The first visible byte claims this group's logprobs. Keep the remaining
+            // byte length so later groups retain their offsets.
+            front.rem_bytes -= nbytes;
+            Some(ByteSpan {
+                rem_bytes: std::mem::take(&mut nbytes),
+                ids: std::mem::take(&mut front.ids),
+            })
+        })
     }
 
     pub(crate) fn clear(&mut self) {
@@ -349,7 +345,7 @@ impl ResponseParser {
                 State::Content
             },
             buf: String::new(),
-            spans: ByteSpanQueue::new(false),
+            spans: ByteSpanQueue::default(),
             next_call_id: 1,
             tools: ToolsState::Idle,
         }
@@ -373,17 +369,32 @@ impl ResponseParser {
         content_tokens: Vec<usize>,
         out: &mut Vec<TrackedParseEvent>,
     ) {
+        self.push_spanned(chunk, content_tokens, |ev| out.push(ev.into()));
+    }
+
+    pub(crate) fn push_spanned(
+        &mut self,
+        chunk: &str,
+        ids: Vec<usize>,
+        emit: impl FnMut(SpannedParseEvent),
+    ) {
         if chunk.is_empty() || self.state == State::Done {
             return;
         }
-        self.spans.enable();
-        self.spans.push_span(chunk.len(), content_tokens);
+        self.spans.queue.push_back(ByteSpan {
+            rem_bytes: chunk.len(),
+            ids,
+        });
         self.buf.push_str(chunk);
-        self.drain_into(false, |tev| out.push(tev));
+        self.drain_into(false, emit);
     }
 
     pub fn finish_tracked(&mut self, out: &mut Vec<TrackedParseEvent>) {
-        self.drain_into(true, |tev| out.push(tev));
+        self.finish_spanned(|ev| out.push(ev.into()));
+    }
+
+    pub(crate) fn finish_spanned(&mut self, emit: impl FnMut(SpannedParseEvent)) {
+        self.drain_into(true, emit);
     }
 
     /// Smallest token id whose bytes are still buffered and may yet be emitted as content.
@@ -391,7 +402,7 @@ impl ResponseParser {
         self.spans.first_id()
     }
 
-    fn drain_into(&mut self, eof: bool, mut emit: impl FnMut(TrackedParseEvent)) {
+    fn drain_into(&mut self, eof: bool, mut emit: impl FnMut(SpannedParseEvent)) {
         loop {
             match self.state {
                 State::Done => {
@@ -404,9 +415,9 @@ impl ResponseParser {
                         find_earliest(&self.buf, &[CLOSE_THINK_XTML, CLOSE_THINK_HTML])
                     {
                         if pos > 0 {
-                            emit(TrackedParseEvent {
+                            emit(SpannedParseEvent {
                                 event: ParseEvent::Reasoning(self.buf[..pos].to_string()),
-                                content_tokens: Vec::new(),
+                                spans: Vec::new(),
                             });
                         }
                         self.buf.drain(..pos + len);
@@ -420,9 +431,9 @@ impl ResponseParser {
                         safe_prefix_len(&self.buf, &[CLOSE_THINK_XTML, CLOSE_THINK_HTML])
                     };
                     if emit_len > 0 {
-                        emit(TrackedParseEvent {
+                        emit(SpannedParseEvent {
                             event: ParseEvent::Reasoning(self.buf[..emit_len].to_string()),
-                            content_tokens: Vec::new(),
+                            spans: Vec::new(),
                         });
                         self.buf.drain(..emit_len);
                         self.spans.discard_front(emit_len);
@@ -491,10 +502,10 @@ impl ResponseParser {
                     ];
                     if let Some((pos, len)) = find_earliest(&self.buf, &markers) {
                         if pos > 0 {
-                            let content_tokens = self.spans.take_front(pos);
-                            emit(TrackedParseEvent {
+                            let spans = self.spans.take_front(pos).collect();
+                            emit(SpannedParseEvent {
                                 event: ParseEvent::Content(self.buf[..pos].to_string()),
-                                content_tokens,
+                                spans,
                             });
                         }
                         let matched = self.buf[pos..pos + len].to_string();
@@ -516,10 +527,10 @@ impl ResponseParser {
                         safe_prefix_len(&self.buf, &markers)
                     };
                     if emit_len > 0 {
-                        let content_tokens = self.spans.take_front(emit_len);
-                        emit(TrackedParseEvent {
+                        let spans = self.spans.take_front(emit_len).collect();
+                        emit(SpannedParseEvent {
                             event: ParseEvent::Content(self.buf[..emit_len].to_string()),
-                            content_tokens,
+                            spans,
                         });
                         self.buf.drain(..emit_len);
                     }
@@ -529,9 +540,9 @@ impl ResponseParser {
                     let mut evs = Vec::new();
                     let next = self.drain_tools(eof, &mut evs);
                     for event in evs {
-                        emit(TrackedParseEvent {
+                        emit(SpannedParseEvent {
                             event,
-                            content_tokens: Vec::new(),
+                            spans: Vec::new(),
                         });
                     }
                     match next {

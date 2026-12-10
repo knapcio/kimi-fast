@@ -5,7 +5,7 @@ use crate::ffi::{
 };
 use crate::metrics::Metrics;
 use crate::parser::{
-    ByteSpanQueue, ParseEvent, ResponseParser, ToolCallAccumulator, TrackedParseEvent,
+    ByteSpan, ByteSpanQueue, ParseEvent, ResponseParser, SpannedParseEvent, ToolCallAccumulator, span_ids,
 };
 use crate::tokenizer::{KimiTokenizer, StreamDecoder};
 use bytes::Bytes;
@@ -795,6 +795,12 @@ struct StepStats {
 #[derive(Serialize)]
 struct Usage {
     prompt_tokens: usize,
+    /// Ordinary generation counts IDs consumed up to max_tokens, including lookahead needed
+    /// to decode and recognize a stop string. The FFI excludes the tokenizer stop ID and later
+    /// accepted rows. Chat usage includes reasoning, tools and XTML. Closing response and
+    /// message takes three IDs per tag (close, name, separator). Only tokens contributing to
+    /// visible content receive content logprobs. Diagnostic forced_tokens counts each supplied
+    /// ID consumed, including stop IDs, and reports the model prediction at each position.
     completion_tokens: usize,
     total_tokens: usize,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -940,7 +946,7 @@ impl StopFilter {
         Self {
             stops,
             pending: String::new(),
-            spans: ByteSpanQueue::new(false),
+            spans: ByteSpanQueue::default(),
             matched: false,
         }
     }
@@ -953,27 +959,31 @@ impl StopFilter {
         self.push_inner(piece, Vec::new(), false).0
     }
 
-    fn push_tracked(&mut self, piece: &str, ids: Vec<usize>) -> (String, Vec<usize>) {
-        self.push_inner(piece, ids, true)
+    fn push_tracked(&mut self, piece: &str, spans: Vec<ByteSpan>) -> (String, Vec<usize>) {
+        self.push_inner(piece, spans, true)
     }
 
-    fn push_inner(&mut self, piece: &str, ids: Vec<usize>, tracked: bool) -> (String, Vec<usize>) {
+    fn push_inner(
+        &mut self,
+        piece: &str,
+        spans: Vec<ByteSpan>,
+        tracked: bool,
+    ) -> (String, Vec<usize>) {
         if self.matched || piece.is_empty() {
             return (String::new(), Vec::new());
         }
         if self.stops.is_empty() {
-            return (piece.to_string(), if tracked { ids } else { Vec::new() });
+            return (piece.to_string(), span_ids(spans));
         }
         if tracked {
-            self.spans.enable();
-            self.spans.push_span(piece.len(), ids);
+            self.spans.extend(spans);
         }
         self.pending.push_str(piece);
         if let Some(cut) = find_stop(&self.pending, &self.stops) {
             self.matched = true;
             let emit = self.pending[..cut].to_string();
             let emit_ids = if tracked {
-                self.spans.take_front(cut)
+                span_ids(self.spans.take_front(cut))
             } else {
                 Vec::new()
             };
@@ -987,7 +997,7 @@ impl StopFilter {
         }
         let emit = self.pending[..safe].to_string();
         let emit_ids = if tracked {
-            self.spans.take_front(safe)
+            span_ids(self.spans.take_front(safe))
         } else {
             Vec::new()
         };
@@ -1020,7 +1030,7 @@ impl StopFilter {
             self.matched = true;
             let emit = self.pending[..cut].to_string();
             let emit_ids = if tracked {
-                self.spans.take_front(cut)
+                span_ids(self.spans.take_front(cut))
             } else {
                 Vec::new()
             };
@@ -1030,7 +1040,7 @@ impl StopFilter {
         }
         let emit = std::mem::take(&mut self.pending);
         let emit_ids = if tracked {
-            self.spans.take_front(emit.len())
+            span_ids(self.spans.take_front(emit.len()))
         } else {
             Vec::new()
         };
@@ -1973,7 +1983,7 @@ struct ChatOutputPipeline<'a> {
     decoder: StreamDecoder<'a>,
     parser: ResponseParser,
     stop_filter: StopFilter,
-    events: Vec<TrackedParseEvent>,
+    events: Vec<SpannedParseEvent>,
     legacy_events: Vec<ParseEvent>,
     collect_lps: bool,
     next_seq: usize,
@@ -2037,7 +2047,7 @@ impl<'a> ChatOutputPipeline<'a> {
         }
         if !self.stop_filter.matched() {
             if self.collect_lps {
-                self.parser.finish_tracked(&mut self.events);
+                self.parser.finish_spanned(|ev| self.events.push(ev));
                 self.drain_tracked(out);
             } else {
                 self.parser.finish(&mut self.legacy_events);
@@ -2063,7 +2073,7 @@ impl<'a> ChatOutputPipeline<'a> {
     fn feed_piece(&mut self, piece: &str, out: &mut Vec<TrackedChatEvent>) {
         if self.collect_lps {
             let ids = std::mem::take(&mut self.pending_dec_ids);
-            self.parser.push_tracked(piece, ids, &mut self.events);
+            self.parser.push_spanned(piece, ids, |ev| self.events.push(ev));
             self.drain_tracked(out);
             self.retire_logprobs();
         } else {
@@ -2146,9 +2156,9 @@ impl<'a> ChatOutputPipeline<'a> {
         for idx in 0..self.events.len() {
             let tev = std::mem::replace(
                 &mut self.events[idx],
-                TrackedParseEvent {
+                SpannedParseEvent {
                     event: ParseEvent::Reasoning(String::new()),
-                    content_tokens: Vec::new(),
+                    spans: Vec::new(),
                 },
             );
             match tev.event {
@@ -2157,7 +2167,7 @@ impl<'a> ChatOutputPipeline<'a> {
                     out.push(TrackedChatEvent::Reasoning(r));
                 }
                 ParseEvent::Content(c) if !c.is_empty() => {
-                    let (emit, emit_ids) = self.stop_filter.push_tracked(&c, tev.content_tokens);
+                    let (emit, emit_ids) = self.stop_filter.push_tracked(&c, tev.spans);
                     if !emit.is_empty() {
                         let logprobs = self.take_entries(&emit_ids);
                         out.push(TrackedChatEvent::Content {

@@ -650,8 +650,9 @@ typedef struct {
     uint32_t  stochastic_acquires;
 } MockBatchHandle;
 
-static const uint32_t SCRIPT[] = { 10, 1, 11, 2, 0, 12, 2, 13, 14, 1, 12, 2, 3 };
+static const uint32_t SCRIPT[] = { REPLY_TOKENS };
 static const uint32_t SCRIPT_LEN = (uint32_t)(sizeof(SCRIPT) / sizeof(SCRIPT[0]));
+_Static_assert(STEP_WIDTH > 0 && STEP_WIDTH <= KIMI_BATCH_MAX_STEP_TOKENS, "invalid step width");
 
 static void write_stats(const MockBatchHandle* h) {
     if (!h->stats_path[0]) return;
@@ -822,10 +823,10 @@ int32_t kimi_fast_batch_step(
             continue;
         }
 
-        // Emit 2 speculative tokens per step; vary content token deterministically with (seed, temp)
+        // Vary the content token deterministically with (seed, temp).
         uint32_t n = 0u;
         s->last_lp_count = 0u;
-        while (n < 2u && s->cursor < SCRIPT_LEN) {
+        while (n < STEP_WIDTH && s->cursor < SCRIPT_LEN) {
             uint32_t tok = SCRIPT[s->cursor];
             if (s->cursor == 7u && s->temp > 0.0f && (s->seed & 1ull) == 1ull) {
                 tok = 15u; // "Hi" instead of "Hello" for odd seed under stochastic sampling
@@ -898,6 +899,10 @@ int32_t kimi_fast_seq_step_logprobs(
 "#;
 
 fn build_mock_batch_lib(dir: &Path) -> PathBuf {
+    compile_mock_batch_lib(dir, &[10, 1, 11, 2, 0, 12, 2, 13, 14, 1, 12, 2, 3], 2)
+}
+
+fn compile_mock_batch_lib(dir: &Path, reply: &[u32], step_width: u32) -> PathBuf {
     let c_path = dir.join("mock_kimi_batch.c");
     std::fs::write(&c_path, MOCK_BATCH_C_SRC).expect("write mock_kimi_batch.c");
 
@@ -911,7 +916,10 @@ fn build_mock_batch_lib(dir: &Path) -> PathBuf {
         .expect("repo root")
         .join("include");
     let lib_path = dir.join(lib_name);
+    let tokens = reply.iter().map(u32::to_string).collect::<Vec<_>>().join(",");
     let status = Command::new("cc")
+        .arg(format!("-DREPLY_TOKENS={tokens}"))
+        .arg(format!("-DSTEP_WIDTH={step_width}"))
         .args([
             "-std=c17",
             "-Wall",
@@ -971,7 +979,10 @@ fn mock_batch_tokenizer() -> KimiTokenizer {
                 "response": 12,
                 "Hello": 13,
                 "!": 14,
-                "Hi": 15
+                "Hi": 15,
+                "message": 16,
+                "<": 17,
+                "x": 18
             }
         }
     });
@@ -980,6 +991,309 @@ fn mock_batch_tokenizer() -> KimiTokenizer {
         vocab.insert(format!("t{i}"), json!(20 + i));
     }
     KimiTokenizer::from_bytes(&serde_json::to_vec(&tok_json).unwrap()).unwrap()
+}
+
+fn usage_test_state(lib: KimiFastLib, model: &Path, tokenizer: KimiTokenizer) -> Arc<AppState> {
+    let engine = FastEngine::open(
+        lib,
+        &InitParams {
+            rank: 0,
+            world_size: 1,
+            max_context: 2048,
+            max_batch_rows: 16,
+            enable_ec_mxfp8: false,
+            enable_dspark: false,
+            enable_l2_prefetch: false,
+            pack_path: model,
+            rdma_devs: "",
+            peers: "",
+            spec_len: 1,
+            tree_budget: None,
+        },
+    )
+    .unwrap();
+    Arc::new(AppState::new("kimi".into(), 2048, 2048, engine, tokenizer))
+}
+
+#[derive(Debug, Default, PartialEq)]
+struct UsageReply {
+    completion: usize,
+    finish: String,
+    content: String,
+    entries: Vec<Value>,
+}
+
+const USAGE_QUESTION: &str = "Reply with just the word hello.";
+
+async fn usage_reply(
+    state: &Arc<AppState>,
+    cap: usize,
+    stream: bool,
+    stop: Option<&str>,
+) -> UsageReply {
+    let req = json!({
+        "messages": [{"role": "user", "content": USAGE_QUESTION}], "enable_thinking": false,
+        "temperature": 0, "max_tokens": cap, "logprobs": true, "top_logprobs": 1,
+        "stream": stream, "stream_options": {"include_usage": true}, "stop": stop
+    });
+    let (status, body) = read_body(
+        dispatch(
+            Method::POST,
+            "/v1/chat/completions",
+            &serde_json::to_vec(&req).unwrap(),
+            state.clone(),
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let frames: Vec<Value> = if stream {
+        let mut frames: Vec<_> = body
+            .lines()
+            .filter_map(|s| s.strip_prefix("data: "))
+            .collect();
+        assert_eq!(frames.pop(), Some("[DONE]"));
+        frames
+            .into_iter()
+            .map(|s| serde_json::from_str(s).unwrap())
+            .collect()
+    } else {
+        vec![serde_json::from_str(&body).unwrap()]
+    };
+    let mut reply = UsageReply::default();
+    let usage = &frames.last().unwrap()["usage"];
+    reply.completion = usage["completion_tokens"].as_u64().unwrap() as usize;
+    assert_eq!(
+        usage["total_tokens"].as_u64().unwrap(),
+        usage["prompt_tokens"].as_u64().unwrap() + reply.completion as u64
+    );
+    for frame in frames {
+        let choice = &frame["choices"][0];
+        if let Some(reason) = choice["finish_reason"].as_str() {
+            reply.finish = reason.to_owned();
+        }
+        let message = &choice[if stream { "delta" } else { "message" }];
+        reply
+            .content
+            .push_str(message["content"].as_str().unwrap_or_default());
+        if let Some(entries) = choice["logprobs"]["content"].as_array() {
+            reply.entries.extend_from_slice(entries);
+        }
+    }
+    reply
+}
+
+#[tokio::test]
+async fn chat_usage_xtml_boundaries() {
+    let tmp = std::env::temp_dir().join(format!("kimi_usage_{}", std::process::id()));
+    std::fs::create_dir_all(&tmp).unwrap();
+    let tokenizer = mock_batch_tokenizer();
+    let visible = [13, 14, 13, 14, 13, 14, 13, 14, 13];
+    let mut tokens = visible.to_vec();
+    tokens.extend(
+        tokenizer
+            .encode("<|close|>response<|sep|><|close|>message<|sep|>")
+            .unwrap(),
+    );
+    assert_eq!(tokens.len(), 15);
+    tokens.extend_from_slice(&[tokenizer.stop_ids()[0], 15]); // EOS and another accepted row in one step
+    let path = compile_mock_batch_lib(&tmp, &tokens, 3);
+    let state = usage_test_state(KimiFastLib::load(Some(&path)).unwrap(), &tmp, tokenizer);
+    for (cap, used, finish) in [
+        (8, 8, "length"),
+        (9, 9, "length"),
+        (12, 12, "length"),
+        (32, 15, "stop"),
+    ] {
+        let content_ids = &visible[..cap.min(visible.len())];
+        for stream in [false, true] {
+            let reply = usage_reply(&state, cap, stream, None).await;
+            assert_eq!((reply.completion, reply.finish.as_str()), (used, finish));
+            assert_eq!(reply.content, state.tokenizer.decode_raw(content_ids));
+            assert_eq!(reply.entries.len(), content_ids.len());
+            for (i, (entry, &id)) in reply.entries.iter().zip(content_ids).enumerate() {
+                let (piece, bytes) = state.tokenizer.token_piece_and_bytes(id);
+                assert_eq!(entry["token"], piece);
+                assert_eq!(entry["bytes"], json!(bytes));
+                let score = -0.05_f32 - 0.01 * i as f32;
+                assert!((entry["logprob"].as_f64().unwrap() as f32 - score).abs() < 1e-6);
+            }
+        }
+    }
+    drop(state);
+    std::fs::remove_dir_all(tmp).unwrap();
+}
+
+#[tokio::test]
+async fn chat_usage_stop_in_buffered_content() {
+    let tmp = std::env::temp_dir().join(format!("kimi_usage_stop_{}", std::process::id()));
+    std::fs::create_dir_all(&tmp).unwrap();
+    let path = compile_mock_batch_lib(&tmp, &[17, 18, 15], 3);
+    let state = usage_test_state(
+        KimiFastLib::load(Some(&path)).unwrap(),
+        &tmp,
+        mock_batch_tokenizer(),
+    );
+    for (stop, visible) in [("x", "<"), ("<", "")] {
+        for stream in [false, true] {
+            let reply = usage_reply(&state, 8, stream, Some(stop)).await;
+            assert_eq!(reply.completion, 2);
+            assert_eq!(reply.finish, "stop");
+            assert_eq!(reply.content, visible);
+            let tokens: Vec<_> = reply.entries.iter()
+                .map(|lp| lp["token"].as_str().unwrap())
+                .collect();
+            if visible.is_empty() {
+                assert!(tokens.is_empty());
+            } else {
+                assert_eq!(tokens, ["<"]);
+                assert_eq!(reply.entries[0]["bytes"], json!([60]));
+            }
+        }
+    }
+    drop(state);
+    std::fs::remove_dir_all(tmp).unwrap();
+}
+
+// Read the target's IDs without a tokenizer stop list so the first EOS position is an
+// independent reference for HTTP usage, including when a step also returns later rows.
+async fn raw_usage_steps(state: &AppState, cap: usize) -> Vec<(Vec<u32>, u64)> {
+    use kimi_serve::chat::{ChatMessage, RenderOptions, render_kimi_k3};
+    use kimi_serve::ffi::{BatchEvent, BatchGenParams};
+    let prompt = render_kimi_k3(
+        &[ChatMessage::text("user", USAGE_QUESTION)],
+        &RenderOptions {
+            think: Some(false),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let mut rx = state
+        .engine
+        .submit_batch(
+            BatchGenParams {
+                prompt: state.tokenizer.encode(&prompt.text).unwrap(),
+                max_tokens: cap,
+                stop_ids: vec![],
+                seed: 0,
+                temperature: 0.0,
+                top_p: 1.0,
+                top_logprobs: Some(1),
+            },
+            Default::default(),
+        )
+        .unwrap();
+    let mut steps = Vec::new();
+    while let Some(event) = rx.recv().await {
+        match event {
+            BatchEvent::Tokens { tokens, accepted, .. } => steps.push((tokens, accepted)),
+            BatchEvent::Done { generated, .. } => {
+                assert_eq!(generated, cap);
+                return steps;
+            }
+            BatchEvent::Error(e) => panic!("{e}"),
+            BatchEvent::Admitted { .. } => {}
+        }
+    }
+    panic!("raw reference stream closed before Done");
+}
+
+// Rank zero owns only the first vocabulary shard. Replay the terminal verify with the
+// tokenizer under test so the EOS and the accepted rows on either side are reproducible.
+async fn replay_terminal_step(tokenizer: KimiTokenizer) {
+    let [visible, eos, trailing] = ["!", "<|end_of_msg|>", "Hello"].map(|s| {
+        let ids = tokenizer.encode(s).unwrap();
+        assert_eq!(ids.len(), 1, "{s}");
+        ids[0]
+    });
+    let rows = [visible, eos, trailing];
+    assert_eq!(rows.iter().position(|id| tokenizer.stop_ids().contains(id)), Some(1));
+    let tmp = std::env::temp_dir().join(format!("kimi_usage_terminal_{}_{eos}", std::process::id()));
+    std::fs::create_dir_all(&tmp).unwrap();
+    let path = compile_mock_batch_lib(&tmp, &rows, 3);
+    let state = usage_test_state(KimiFastLib::load(Some(&path)).unwrap(), &tmp, tokenizer);
+    assert_eq!(raw_usage_steps(&state, 3).await, [(rows.to_vec(), 2)]);
+    for stream in [false, true] {
+        let reply = usage_reply(&state, 8, stream, None).await;
+        assert_eq!((reply.completion, reply.finish.as_str()), (1, "stop"));
+        assert_eq!(reply.content, "!");
+        assert_eq!(reply.entries.len(), 1);
+        assert_eq!(reply.entries[0]["token"], "!");
+    }
+    drop(state);
+    std::fs::remove_dir_all(tmp).unwrap();
+}
+
+#[tokio::test]
+async fn chat_usage_speculative_eos() {
+    replay_terminal_step(mock_batch_tokenizer()).await;
+}
+
+#[tokio::test]
+#[ignore = "requires a single GPU, libkimi_fast.so and model weights"]
+async fn chat_usage_single_gpu() {
+    let model = PathBuf::from(std::env::var_os("KIMI_FAST_MODEL").unwrap());
+    let tokenizer = KimiTokenizer::open_dir(&model).unwrap();
+    let close_tags = ["message", "response"].map(|tag| {
+        let ids = tokenizer.encode(&format!("<|close|>{tag}<|sep|>")).unwrap();
+        assert_eq!(ids.len(), 3);
+        ids
+    });
+    let library = PathBuf::from(std::env::var_os("KIMI_FAST_LIB").expect("set KIMI_FAST_LIB"));
+    let lib = KimiFastLib::load(Some(&library)).unwrap();
+    replay_terminal_step(KimiTokenizer::open_dir(&model).unwrap()).await;
+    let state = usage_test_state(lib, &model, tokenizer);
+    for cap in [9, 12, 32] {
+        let steps = raw_usage_steps(&state, cap).await;
+        let ids: Vec<_> = steps.into_iter().flat_map(|(tokens, _)| tokens).collect();
+        assert_eq!(ids.len(), cap);
+        let end = ids
+            .iter()
+            .position(|t| state.tokenizer.stop_ids().contains(t));
+        let used = end.unwrap_or(cap);
+        let raw = state.tokenizer.decode_raw(&ids[..used]);
+        let (reasoning, content, calls) = kimi_serve::parser::parse_full(&raw, false);
+        let mut plain_ids = &ids[..used];
+        for tag in &close_tags {
+            plain_ids = plain_ids.strip_suffix(tag.as_slice()).unwrap_or(plain_ids);
+        }
+        let reference = usage_reply(&state, cap, false, None).await;
+        assert_eq!(reference.completion, used);
+        assert_eq!(reference.content, content);
+        assert!(
+            reasoning.is_empty() && calls.is_empty() && !content.is_empty(),
+            "expected a plain reply: {raw:?}"
+        );
+        assert_eq!(state.tokenizer.decode_raw(plain_ids), content, "unexpected markup: {raw:?}");
+        assert_eq!(reference.finish, if end.is_some() { "stop" } else { "length" });
+        assert_eq!(reference.entries.len(), plain_ids.len());
+        for (entry, &id) in reference.entries.iter().zip(plain_ids) {
+            let (piece, bytes) = state.tokenizer.token_piece_and_bytes(id);
+            assert_eq!(entry["token"], piece);
+            assert_eq!(entry["bytes"], json!(bytes));
+        }
+        let mut medians = [0; 2];
+        for stream in [false, true] {
+            let mut timings = Vec::new();
+            for run in 0..18 {
+                let start = std::time::Instant::now();
+                let reply = usage_reply(&state, cap, stream, None).await;
+                let elapsed = start.elapsed().as_micros();
+                assert_eq!(reply, reference);
+                if run >= 3 {
+                    timings.push(elapsed);
+                }
+            }
+            timings.sort_unstable();
+            medians[usize::from(stream)] = timings[7];
+        }
+        println!(
+            "cap={cap} completion={used} content_logprobs={} json_us={} sse_us={}",
+            reference.entries.len(),
+            medians[0],
+            medians[1]
+        );
+    }
 }
 
 #[tokio::test]
@@ -1625,7 +1939,7 @@ typedef struct {
     char     stats_path[512];
     KimiTokenLogprob last_lps[16];
 } SingleLpMock;
-static const uint32_t SCRIPT[] = { 10, 1, 11, 2, 0, 12, 2, 13, 14, 1, 12, 2, 3 };
+static const uint32_t SCRIPT[] = { 10, 1, 11, 2, 0, 12, 2, 13, 14, 1, 12, 2, 1, 16, 2, 3, 15 };
 static void write_single_stats(const SingleLpMock* m) {
     if (!m->stats_path[0]) return;
     FILE* f = fopen(m->stats_path, "w");
@@ -1671,7 +1985,9 @@ KimiFastStatus kimi_fast_step_verify(KimiFastHandle* h, const KimiStepState* st,
     SingleLpMock* m = (SingleLpMock*)h;
     uint32_t n = 0u;
     m->last_n = 0u;
-    while (n < 2u && m->cursor < 13u) {
+    // After prefill, a one-row step then three-row verifies end with [separator, EOS, Hi].
+    uint32_t width = m->cursor == 1u ? 1u : 3u;
+    while (n < width && m->cursor < sizeof(SCRIPT) / sizeof(SCRIPT[0])) {
         uint32_t tok = SCRIPT[m->cursor];
         if (m->top_k > 0u) fill_lp(&m->last_lps[n], tok, m->top_k, m->cursor);
         out[n++] = tok;
@@ -1807,9 +2123,9 @@ void kimi_fast_free(KimiFastHandle* h) { free(h); }
     let ss_json: Value = serde_json::from_str(&ss_body).unwrap();
     assert_eq!(ss_json["choices"][0]["message"]["reasoning_content"], "plan");
     assert_eq!(ss_json["choices"][0]["message"]["content"], "Hello!");
-    let ss_lps = ss_json["choices"][0]["logprobs"]["content"]
-        .as_array()
-        .unwrap();
+    assert_eq!(ss_json["usage"]["completion_tokens"], 15);
+    assert_eq!(ss_json["choices"][0]["finish_reason"], "stop");
+    let ss_lps = ss_json["choices"][0]["logprobs"]["content"].as_array().unwrap();
     let ss_toks: Vec<&str> = ss_lps.iter().map(|i| i["token"].as_str().unwrap()).collect();
     assert_eq!(ss_toks, vec!["Hello", "!"]);
     assert_eq!(ss_lps[0]["top_logprobs"].as_array().unwrap().len(), 20);
@@ -1847,35 +2163,37 @@ void kimi_fast_free(KimiFastHandle* h) { free(h); }
     );
     assert_eq!(calls_after, calls_before);
 
-    // Diagnostic forced_tokens: rejected on batched engine (400), succeeds on single-stream with full logprobs!
+    check_forced_usage(state, sstate).await;
+    std::fs::remove_dir_all(tmp).unwrap();
+}
+
+async fn check_forced_usage(batch: Arc<AppState>, single: Arc<AppState>) {
     let forced_req = serde_json::to_vec(&json!({
         "messages": [{"role": "user", "content": "Hi"}],
         "reasoning_effort": "none",
         "max_tokens": 16,
         "logprobs": true,
         "top_logprobs": 20,
-        "forced_tokens": [13, 14, 13],
+        "forced_tokens": [13, 3, 14],
         "stream": false
     }))
     .unwrap();
     let (st_f_batch, _) =
-        read_body(dispatch(Method::POST, "/v1/chat/completions", &forced_req, state.clone()).await)
+        read_body(dispatch(Method::POST, "/v1/chat/completions", &forced_req, batch).await)
             .await;
     assert_eq!(st_f_batch, StatusCode::BAD_REQUEST);
     let (st_f_ss, f_ss_body) =
-        read_body(dispatch(Method::POST, "/v1/chat/completions", &forced_req, sstate.clone()).await)
+        read_body(dispatch(Method::POST, "/v1/chat/completions", &forced_req, single).await)
             .await;
     assert_eq!(st_f_ss, StatusCode::OK);
     let f_json: Value = serde_json::from_str(&f_ss_body).unwrap();
-    assert_eq!(f_json["choices"][0]["message"]["content"], "Hello!Hello");
+    assert_eq!(f_json["choices"][0]["message"]["content"], "Hello<|end_of_msg|>!");
+    assert_eq!(f_json["usage"]["completion_tokens"], 3);
     let f_lps = f_json["choices"][0]["logprobs"]["content"]
         .as_array()
         .unwrap();
-    assert_eq!(f_lps.len(), 3);
+    let predictions: Vec<_> = f_lps.iter().map(|lp| lp["token"].as_str().unwrap()).collect();
+    assert_eq!(predictions, ["plan", "<|close|>", "think"]);
     assert_eq!(f_lps[0]["top_logprobs"].as_array().unwrap().len(), 20);
     assert_eq!(f_lps[2]["top_logprobs"].as_array().unwrap().len(), 20);
-
-    drop(sstate);
-    drop(state);
-    let _ = std::fs::remove_dir_all(&tmp);
 }
