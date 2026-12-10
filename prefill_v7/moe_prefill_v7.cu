@@ -4206,7 +4206,7 @@ bool run_super(const __nv_bfloat16* x, const uint32_t* ids, const float* gates, 
     moe_v7_fc1_2xc_shx_bm80_kernel<COMPACT><<<48, 512, fb, st>>>(
         x, blobs, w.sorted_tok, w.fc1 + kClassTiles, w.counts + 4, w.counters + 1, w.btab, kSuperSubStride);
     MoeDownPassSchedule plan{};
-    if (!build_down_pass_schedule(select_moe_down_ob_step(MOE_V7_MAX_M, true), true, MOE_DOWN_PLAN_AUTO, plan))
+    if (!build_down_pass_schedule(select_moe_down_ob_step(MOE_V7_MAX_M, true, false), true, MOE_DOWN_PLAN_AUTO, plan))
         return false;
     for (uint32_t pass = 0; pass < plan.n_passes; ++pass) {
         const uint32_t ob = plan.ob0[pass], n = plan.ob_cnt[pass], blocks = m * n / 8u;
@@ -4341,7 +4341,7 @@ bool launch_moe_v7_group_only(const uint32_t* topk_ids, const float* topk_gates,
     if ((!use_ext && !sc.tile_out) || cap_rows_512 < uint64_t(MOE_V7_BM)) return false;
     const bool use_postwht_4pass = postwht_override != 0;
     MoeDownPassSchedule pass_sched{};
-    if (!build_down_pass_schedule(select_moe_down_ob_step(M, use_postwht_4pass), use_postwht_4pass,
+    if (!build_down_pass_schedule(select_moe_down_ob_step(M, use_postwht_4pass, false), use_postwht_4pass,
                                   MOE_DOWN_PLAN_AUTO, pass_sched)) {
         return false;
     }

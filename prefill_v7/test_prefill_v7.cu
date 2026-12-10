@@ -5465,7 +5465,7 @@ struct T18MeshRank {
 
     static void pack(void* user, uint32_t pass, uint32_t count, uint32_t ob0, uint32_t width,
                      const kimi_v7::MoeV7SignMeta* meta, cudaStream_t st) {
-        auto* rank = static_cast<T11MeshRank*>(user);
+        auto* rank = static_cast<T18MeshRank*>(user);
         CHECK_CUDA(count == 2u && pass == uint32_t(rank->overlap.has_prev) && !rank->last_pack &&
                    ob0 == pass * 14u && width == 14u
                    ? cudaSuccess : cudaErrorInvalidValue);
@@ -5480,7 +5480,7 @@ struct T18MeshRank {
 
     bool comm_ok(CommV5SimMesh* mesh) const {
         const auto err = kimi_comm_v5_sim_get_error(mesh, mem.rank);
-        if (err != COMM_V5_OK) std::fprintf(stderr, "[11] SimMesh rank=%u comm_error=%d\n", mem.rank, int(err));
+        if (err != COMM_V5_OK) std::fprintf(stderr, "[18] SimMesh rank=%u comm_error=%d\n", mem.rank, int(err));
         return err == COMM_V5_OK;
     }
 
@@ -5524,7 +5524,7 @@ static bool t18_mesh(const MoeTestBufs& b, const __nv_bfloat16* norm) {
         rank.rs_callbacks = rank.overlap.callbacks(rank, kimi_v7::moe_prefill_v7_query_down_ob_step(rows));
         kimi_v7::MoeDownPassCallbacks phased = rank.rs_callbacks;
         phased.user = &rank;
-        phased.pack_postwht = &T11MeshRank::pack;
+        phased.pack_postwht = &T18MeshRank::pack;
         phased.on_pass_done = nullptr;
         rank.launch(phased);
         CHECK_CUDA(rank.last_pack ? cudaSuccess : cudaErrorInvalidValue);
