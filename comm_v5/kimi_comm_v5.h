@@ -326,6 +326,11 @@ typedef struct CommV5Handle CommV5Handle;
 
 // Lifecycle & control plane C ABI
 CommV5Status kimi_comm_v5_init(const CommV5Config* cfg, CommV5Handle** out_handle);
+#if KIMI_PREFILL_SUPERCHUNK
+// Returns zero for a mixed mesh, otherwise the largest requested reservation (including checked scratch).
+CommV5Status kimi_comm_v5_init_prefill_reservation(const CommV5Config* cfg, CommV5Handle** out_handle,
+                                                   uint32_t local_mib, uint32_t* mesh_mib);
+#endif
 void         kimi_comm_v5_shutdown(CommV5Handle* handle);
 CommV5DevMem kimi_comm_v5_dev_mem(const CommV5Handle* handle);
 CommV5Status kimi_comm_v5_get_error(const CommV5Handle* handle);

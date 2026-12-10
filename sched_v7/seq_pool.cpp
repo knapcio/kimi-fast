@@ -815,6 +815,9 @@ SchedStatus sched_v7_seq_release(SchedEngine* eng, uint32_t seq_id, cudaStream_t
     }
     const SchedStatus rst = release_retire(eng, seq, retire_ep);
     if (rst != SCHED_OK) return rst;  // nothing retired
+#if KIMI_PREFILL_SUPERCHUNK
+    if (eng->prefix_cache.staged_seq == seq_id) sched_v7_discard_staged_prefix(eng);
+#endif
     eng->current_epoch = retire_ep;
     return SCHED_OK;
 }

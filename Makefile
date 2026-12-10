@@ -41,8 +41,13 @@ LDFLAGS   := -L$(CUDA_LIB) -lcuda -libverbs -lpthread -lgomp
 #        pass is redone with the chunk plan; outputs must equal the chunk-plan build; default 0 = compiled out)
 #   make EXTRA_CXXFLAGS=-DKIMI_WIDE_COPY_GATE=0     (wide 17..64-row copy verify: 0 = bet on every proposal; default 1 =
 #        only once the tail follows the source for 16 tokens; spec_boost_v7/copy_index.hpp; decision policy 6 vs 7)
+#   make EXTRA_CXXFLAGS=-DKIMI_PREFILL_SUPERCHUNK=1 (default 0: combine 2..4 complete 4096-row sharded C=1
+#        chunks on a common attention path; reserve the largest mesh workspace before sizing the KV pool)
+#   Add -DKIMI_PREFILL_SUPERCHUNK_CHECK=1 for per-layer comparison to the individual 4K MoEs. Rank 0 reports
+#        [superchunk-check] on the first and every 64th wide step, on a mismatch and at release.
 # A change of EXTRA_CXXFLAGS rebuilds the objects (build/extra_cxxflags.stamp).
 EXTRA_CXXFLAGS ?=
+SUPERCHUNK_FLAG := $(lastword $(filter -DKIMI_PREFILL_SUPERCHUNK -DKIMI_PREFILL_SUPERCHUNK=%,$(EXTRA_CXXFLAGS)))
 NVCCFLAGS += $(EXTRA_CXXFLAGS)
 CXXFLAGS  += $(EXTRA_CXXFLAGS)
 FLAGS_STAMP := build/extra_cxxflags.stamp
@@ -125,7 +130,7 @@ FORCE:
 src/engine_api.o src/engine_batch.o src/engine_decode.o src/engine_prefill.o: spec_boost_v7/copy_index.hpp spec_boost_v7/seq_irls.hpp \
 	spec_boost_v7/c1_draft_prime.hpp spec_boost_v7/session_history.hpp spec_boost_v7/seq_sam.hpp src/engine_state.h \
 	src/startup_digest.h src/remote_kv_cache.h
-src/engine_api.o: spec_boost_v7/spec_horizon.hpp dspark_tree/dspark_passes.h
+src/engine_api.o: sched_v7/prefill_plan.h spec_boost_v7/spec_horizon.hpp dspark_tree/dspark_passes.h
 src/engine_batch.o: src/uu_overlap_probe.h
 
 # Always recurses: dspark_tree keeps its own flag stamp, so an archive built standalone with other EXTRA_CXXFLAGS is
@@ -142,21 +147,21 @@ $(V5K_LIB): kernels_v5/kda_mla_v5.cu kernels_v5/kda_mla_v5.cuh kernels_v5/moe_pr
 $(CTX_LIB): ctx_v6/kimi_ctx_v6.h ctx_v6/ctx_v6_bounds.cuh ctx_v6/dsa_indexer.cu ctx_v6/tree_mla_paged.cu
 	$(MAKE) -C ctx_v6 CUDA_HOME="$(CUDA_HOME)" NVCC="$(NVCC)" CUDA_LIB="$(CUDA_LIB)" libkimi_ctx_v6.a
 
-$(COMM_LIB): sched_v7/sched_page.h comm_v5/kimi_comm_v5.h comm_v5/comm_ptx_v5.cuh comm_v5/comm_prefill_v5.cuh comm_v5/comm_proxy_v5.cpp comm_v5/comm_decode_v5.cu comm_v5/comm_prefill_v5.cu include/kimi_ptx.cuh include/kimi_postwht_pack.cuh
-	$(MAKE) -C comm_v5 build/libkimi_comm_v5.a
+$(COMM_LIB): FORCE sched_v7/sched_page.h comm_v5/kimi_comm_v5.h comm_v5/comm_ptx_v5.cuh comm_v5/comm_prefill_v5.cuh comm_v5/comm_proxy_v5.cpp comm_v5/comm_decode_v5.cu comm_v5/comm_prefill_v5.cu include/kimi_ptx.cuh include/kimi_postwht_pack.cuh
+	$(MAKE) -C comm_v5 EXTRA_CXXFLAGS="$(EXTRA_CXXFLAGS)" build/libkimi_comm_v5.a
 
 $(PACK_LIB): pack_v6/kimi_pack_v6.h pack_v6/kimi_packer_v6.cpp pack_v6/kimi_fast_load_v6.cpp pack_v6/kimi_pack_compact.cpp include/kimi_moe_compact_scales.h
 	$(MAKE) -C pack_v6 CUDA_HOME="$(CUDA_HOME)" NVCC="$(NVCC)" CUDA_INC="$(CUDA_INC)" CUDA_LIB="$(CUDA_LIB)" libkimi_pack_v6.a
 
-$(SCHED_LIB): include/kimi_ptx.cuh include/kimi_fast.h include/kimi_kda_tree.cuh include/kimi_kda_tree_dfs.cuh include/kimi_kernels.cuh sched_v7/sched_page.h sched_v7/sched_v7.h sched_v7/sched_internal.h sched_v7/seq_pool.cpp sched_v7/prefix_cache.cpp sched_v7/batch_sched.cpp sched_v7/batched_kda_swap.cu
-	$(MAKE) -C sched_v7 CUDA_HOME="$(CUDA_HOME)" NVCC="$(NVCC)" CUDA_INC="$(CUDA_INC)" CUDA_LIB="$(CUDA_LIB)" libkimi_sched_v7.a
+$(SCHED_LIB): FORCE include/kimi_ptx.cuh include/kimi_fast.h include/kimi_kda_tree.cuh include/kimi_kda_tree_dfs.cuh include/kimi_kernels.cuh sched_v7/sched_page.h sched_v7/sched_v7.h sched_v7/sched_internal.h sched_v7/seq_pool.cpp sched_v7/prefix_cache.cpp sched_v7/batch_sched.cpp sched_v7/batched_kda_swap.cu
+	$(MAKE) -C sched_v7 CUDA_HOME="$(CUDA_HOME)" NVCC="$(NVCC)" CUDA_INC="$(CUDA_INC)" CUDA_LIB="$(CUDA_LIB)" EXTRA_CXXFLAGS="$(EXTRA_CXXFLAGS)" libkimi_sched_v7.a
 
 $(NVME_CACHE_LIB): nvme_cache_v8/kimi_nvme_cache.h nvme_cache_v8/nvme_cache.cpp
 	$(MAKE) -C nvme_cache_v8 libkimi_nvme_cache_v8.a
 
 ifneq ($(KIMI_PREFILL_V7),0)
-$(PREFILL_V7_LIB): $(wildcard prefill_v7/*.cu prefill_v7/*.h prefill_v7/*.cuh) include/kimi_fast.h include/kimi_ptx.cuh include/kimi_turbo.cuh include/kimi_z2b_hooks.cuh include/kimi_moe_layout.cuh include/kimi_moe_compact_scales.h
-	$(MAKE) -C prefill_v7 CUDA_HOME="$(CUDA_HOME)" NVCC="$(NVCC)" build/libkimi_prefill_v7.a
+$(PREFILL_V7_LIB): FORCE $(wildcard prefill_v7/*.cu prefill_v7/*.h prefill_v7/*.cuh) include/kimi_fast.h include/kimi_ptx.cuh include/kimi_turbo.cuh include/kimi_z2b_hooks.cuh include/kimi_moe_layout.cuh include/kimi_moe_compact_scales.h
+	$(MAKE) -C prefill_v7 CUDA_HOME="$(CUDA_HOME)" NVCC="$(NVCC)" EXTRA_CXXFLAGS="$(EXTRA_CXXFLAGS)" build/libkimi_prefill_v7.a
 endif
 
 src/kernels_kda_mla.o: include/kimi_kda_tree.cuh include/kimi_kda_tree_dfs.cuh
@@ -200,6 +205,9 @@ build/test_decode_moe_wht: bench/test_decode_moe_wht.cu src/kernels_moe_trellis.
 # renorm on / off, at verify widths M = 6..12 on real layers.
 build/test_edv_moe: bench/test_edv_moe.cu src/kernels_moe_trellis.o src/moe_decode_wht.o $(PREFILL_V7_LIB) | build
 	$(NVCC) $(NVCCFLAGS) bench/test_edv_moe.cu src/kernels_moe_trellis.o src/moe_decode_wht.o $(PREFILL_V7_LIB) $(LDFLAGS) -o $@
+
+build/test_superchunk_tp6: bench/test_superchunk_tp6.cu sched_v7/sched_internal.h $(LIB_OBJS) $(ALL_LIBS) | build
+	$(NVCC) $(NVCCFLAGS) $< $(LIB_OBJS) $(ALL_LIBS) $(LDFLAGS) -o $@
 
 build/test_v8_batch: bench/test_v8_batch.cu $(LIB_OBJS) $(ALL_LIBS) | build
 	$(NVCC) $(NVCCFLAGS) bench/test_v8_batch.cu $(LIB_OBJS) $(ALL_LIBS) $(LDFLAGS) -o $@
@@ -310,7 +318,7 @@ test-unit-build: build/test_gumbel_golden build/test_kda_ares_parity build/test_
 	$(MAKE) -C ctx_v6 CUDA_HOME="$(CUDA_HOME)" NVCC="$(NVCC)" CUDA_LIB="$(CUDA_LIB)" test_ctx_v6
 	$(MAKE) -C dspark_tree CUDA_HOME="$(CUDA_HOME)" NVCC="$(NVCC)" test_dspark_tree
 ifneq ($(KIMI_PREFILL_V7),0)
-	$(MAKE) -C prefill_v7 CUDA_HOME="$(CUDA_HOME)" NVCC="$(NVCC)" build/test_prefill_v7
+	$(MAKE) -C prefill_v7 CUDA_HOME="$(CUDA_HOME)" NVCC="$(NVCC)" EXTRA_CXXFLAGS="$(EXTRA_CXXFLAGS)" build/test_prefill_v7
 	$(MAKE) build/test_decode_moe_wht
 	$(MAKE) build/test_edv_moe
 	$(MAKE) build/test_compact_expert_scales
@@ -378,6 +386,9 @@ test-unit: test-unit-build
 		else \
 			echo ""; echo "[SKIP] prefill_v7/build/test_prefill_v7 (MODEL_DIR weights not found at $(MODEL_DIR))"; \
 			add_row "  [SKIP] prefill_v7/build/test_prefill_v7 (MODEL_DIR weights unavailable)"; \
+		fi; \
+		if [ -n "$(filter -DKIMI_PREFILL_SUPERCHUNK -DKIMI_PREFILL_SUPERCHUNK=1,$(SUPERCHUNK_FLAG))" ]; then \
+			run_step "prefill_v7 superchunk" ./prefill_v7/build/test_prefill_v7 "$(MODEL_DIR)" 11; \
 		fi; \
 	else \
 		echo ""; echo "[SKIP] prefill_v7/build/test_prefill_v7 (KIMI_PREFILL_V7=0)"; \

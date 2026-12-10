@@ -734,6 +734,12 @@ struct KimiEngine {
     // MLA layers of the last pass with interior KDA checkpoints that ran a row-coupled path (PrefillV7RunArgs::
     // out_row_coupled); reset by that pass.
     uint32_t pf_row_coupled = 0u;
+#if defined(KIMI_HAS_PREFILL_V7) && KIMI_PREFILL_SUPERCHUNK
+    bool pf_super_enabled = false;
+    bool pf_segmented_flags = false;
+    // The row/page maps live through the sharded forward's asynchronous copies.
+    std::vector<uint32_t> pf_super_sr, pf_super_pg, pf_super_off, pf_super_lps;
+#endif
     // Scheduler replicated head-page counters last seen by the rank-0 release log, and the number of changes seen.
     uint64_t repl_logged_evictions = 0u;
     uint64_t repl_logged_fallbacks = 0u;

@@ -35,7 +35,15 @@ namespace kimi_prefill_v7 {
 
 inline constexpr uint32_t SH_TMP_MLA_CAP = 262144u;
 
+#if KIMI_PREFILL_SUPERCHUNK
+size_t superchunk_reservation(bool taps);
+#endif
+
 struct PrefillV7Config {
+#if KIMI_PREFILL_SUPERCHUNK
+    bool superchunk = false;
+    uint32_t capacity() const { return superchunk ? kimi_v7::MOE_V7_SUPER_M : max_chunk_m; }
+#endif
     uint32_t max_chunk_m           = 4096u;   // Up to 4096 tokens per chunk (MOE_V7_MAX_M)
     uint32_t max_kv_len            = 65536u;  // Max MLA/DSA context length
     uint32_t dsa_slab_m            = 1024u;   // Query slab size for >2048 DSA scoring (multiple of 64)
@@ -126,6 +134,12 @@ KimiFastStatus build_prefill_replicas(CommV5Handle* comm, const CommV5DevMem* me
 
 // Reusable GPU-local prefill workspace (pure cudaMalloc, lifetime-aliased, <= 1.50 GiB @ M=4096!)
 struct PrefillV7Workspace {
+#if KIMI_PREFILL_SUPERCHUNK_CHECK
+    // Test observer of the ordered FP32 sum, before routed normalization and FP8 quantization.
+    void* routed_observer = nullptr;
+    void (*observe_routed)(void*, uint32_t layer, uint32_t pos, uint32_t pass_rows, bool fused,
+                           const float*, uint32_t owner_rows, cudaStream_t) = nullptr;
+#endif
     bool            initialized = false;
     PrefillV7Config cfg{};
     void*           dev_arena   = nullptr;
@@ -246,6 +260,11 @@ struct PrefillV7Workspace {
     const PrefillReplicaSet* replicas = nullptr;
 
     bool   alloc(const PrefillV7Config& c);
+    bool   layout_arena(size_t rows, size_t bank_rows, bool allocate);
+#if KIMI_PREFILL_SUPERCHUNK
+    uint32_t arena_rows = 0;
+    bool select_arena_rows(uint32_t rows);
+#endif
     bool   alloc_scratches(uint32_t mla_hgrp, size_t est_moe_sign_bytes, bool want_s1_ov,
                            uint32_t req_sh_mla, uint32_t req_sh_dsa);
     void   free();
@@ -385,7 +404,8 @@ struct PrefillV7RunArgs {
     // Row-coupling report of this chunk (both nullable). moe_sign_trace: device [num_layers][4], the routed MoE's
     // chunk-wide fallback flags of layer l at [4l..4l+3] (kimi_v7::launch_moe_prefill_v7 sign_trace); entries of layers
     // without routed MoE are left as they were. out_row_coupled (host): incremented once per MLA layer that ran a path
-    // whose result for a row can depend on the chunk's other rows.
+    // whose result for a row can depend on the chunk's other rows. For a superchunk each trace word
+    // has one bit per original 4096-row slice, in ascending row order.
     uint32_t*                    moe_sign_trace               = nullptr;
     uint32_t*                    out_row_coupled              = nullptr;
 };

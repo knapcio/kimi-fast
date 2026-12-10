@@ -827,6 +827,31 @@ struct EngineInit {
         return KIMI_FAST_OK;
     }
 
+#if defined(KIMI_HAS_PREFILL_V7) && KIMI_PREFILL_SUPERCHUNK
+    uint32_t mesh_super_mib = 0;
+
+    // All participants learn the largest requested reservation in the transport bootstrap.
+    // A zero entry (including older ranks) keeps ordinary geometry without another control round.
+    uint32_t local_super_mib() const {
+        if (!KIMI_PREFILL_ONE_PASS || !eng->use_prefill_v7 || !eng->sharded_kv || enable_turbo ||
+            cfg->world_size != 6u || eng->pf_v7_chunk_m != kimi_v7::MOE_V7_MAX_M ||
+            !eng->sam_enabled || !eng->has_dspark_loaded() || !kimi::kBatchSamDraft) return 0;
+        const uint32_t pages = ((eng->kv_pool_tokens + SCHED_PAGE_TOKENS - 1u) >> SCHED_PAGE_SHIFT) + 64u;
+        const uint64_t bytes = kimi_prefill_v7::superchunk_reservation(eng->has_dspark_loaded()) +
+                               sched_v7_prefix_reservation_bytes(pages);
+        return uint32_t((bytes + (1u << 20) - 1u) >> 20);
+    }
+
+    bool agree_super_plan(bool fits) {
+        if (!mesh_super_mib) return true;
+        const uint8_t ready = fits && wants_superchunk() && eng->seq_sams.enabled();
+        uint8_t all_ready = 0;
+        if (!kimi_comm_v5_ctrl_allreduce_and_bytes(eng->comm, &ready, &all_ready, 1)) return false;
+        eng->pf_super_enabled = all_ready != 0;
+        return true;
+    }
+#endif
+
     KimiFastStatus init_communication() {
         // 3. Initialize comm_v5 Dual-Rail CX-7 Mesh!
         // Real peers need --verbs (empty fails the two-entry check); native loopback without devices skips comm.
@@ -864,7 +889,12 @@ struct EngineInit {
                 ccfg.proxy_cores[0] = -1;
                 ccfg.proxy_cores[1] = -1;
             }
-            if (kimi_comm_v5_init(&ccfg, &eng->comm) != COMM_V5_OK || !eng->comm) {
+#if defined(KIMI_HAS_PREFILL_V7) && KIMI_PREFILL_SUPERCHUNK
+            const auto status = kimi_comm_v5_init_prefill_reservation(&ccfg, &eng->comm, local_super_mib(), &mesh_super_mib);
+#else
+            const auto status = kimi_comm_v5_init(&ccfg, &eng->comm);
+#endif
+            if (status != COMM_V5_OK || !eng->comm) {
                 delete eng;
                 return KIMI_FAST_ERR_RDMA;
             }
@@ -963,7 +993,7 @@ struct EngineInit {
                     }
                 }
 #endif
-                const uint64_t est_pf_v7   = eng->use_prefill_v7
+                uint64_t est_pf_v7   = eng->use_prefill_v7
                     ? (((eng->pf_v7_chunk_m <= 1536u)
                            ? ((sh_bulk_tmp ? 760ull : 660ull) << 20)
                            : (1536ull << 20)) + est_pf_v7_extra)
@@ -1004,20 +1034,31 @@ struct EngineInit {
                 const uint64_t est_sched   = plan.mla_kv_slab_bytes + plan.dsa_kv_slab_bytes +
                                              plan.kda_slab_bytes + plan.arena_and_tables_bytes +
                                              uint64_t(plan.gpu_kv_pages_allocated) * plan.local_bounds_page_bytes;
-                const uint64_t est_total   = est_weights + draft_growth + est_graphs + est_pf_v7 + est_pf_ws +
-                                             est_legacy + est_batch + est_sched;
+                uint64_t est_total = est_weights + draft_growth + est_graphs + est_pf_v7 + est_pf_ws +
+                                     est_legacy + est_batch + est_sched;
                 const uint64_t ceiling_gib = std::max<uint32_t>(kimi::engine_env_u32("KIMI_FAST_NODE_RAM_CEILING_GIB", 116u), 16u);
                 const uint64_t NODE_RAM_CEILING = ceiling_gib << 30;
+                uint64_t base_fixed = est_weights + draft_growth + est_graphs + est_pf_v7 + est_pf_ws +
+                                      est_legacy + est_batch + plan.kda_slab_bytes + plan.arena_and_tables_bytes +
+                                      sc.repl_kv_pages * plan.local_total_page_bytes;
+                const uint64_t per_local_page = plan.local_total_page_bytes;
+#if defined(KIMI_HAS_PREFILL_V7) && KIMI_PREFILL_SUPERCHUNK
+                uint64_t super_growth = uint64_t(mesh_super_mib) << 20;
+                const uint64_t min_local_pages = (16u + sc.world_size - 1u) / sc.world_size;
+                const bool fits = est_total + super_growth <= NODE_RAM_CEILING ||
+                    (!env_pool_toks && per_local_page &&
+                     base_fixed + super_growth + min_local_pages * per_local_page <= NODE_RAM_CEILING);
+                if (!agree_super_plan(fits)) { delete eng; return KIMI_FAST_ERR_RDMA; }
+                if (!eng->pf_super_enabled) super_growth = 0;
+                est_total += super_growth;
+                base_fixed += super_growth;
+                est_pf_v7 += super_growth;
+#endif
                 ram_plan_ok      = true;
                 ram_plan_total   = std::min<uint64_t>(est_total, NODE_RAM_CEILING);
                 ram_plan_lazy    = est_graphs + est_pf_v7 + est_pf_ws + est_batch + draft_growth;
                 ram_plan_ceiling = NODE_RAM_CEILING;
                 if (est_total > NODE_RAM_CEILING) {
-                    const uint64_t base_fixed = est_weights + draft_growth + est_graphs + est_pf_v7 + est_pf_ws +
-                                                est_legacy + est_batch +
-                                                plan.kda_slab_bytes + plan.arena_and_tables_bytes +
-                                                sc.repl_kv_pages * plan.local_total_page_bytes;
-                    const uint64_t per_local_page = plan.local_total_page_bytes;
                     if (env_pool_toks > 0ull || base_fixed >= NODE_RAM_CEILING || per_local_page == 0ull) {
                         std::fprintf(stderr, "[kimi_fast r%u] Pool OOM guard triggered: est_total=%.2f GiB > %llu GiB "
                                      "(kv_pool=%u, sharded=%d, world=%u, kda_slots=%u)\n",
@@ -1036,7 +1077,12 @@ struct EngineInit {
                     // Reproduce H-2 admission for the disk key, including TP page rounding.
                     // The live pool and startup agreement still use the full draft (and KV cache) reservation.
                     cache_pool_tokens = kimi::startup_digest_cache_pool_tokens(
-                        cache_pool_tokens, NODE_RAM_CEILING, est_total, base_fixed, draft_growth, est_rkv,
+                        cache_pool_tokens, NODE_RAM_CEILING, est_total, base_fixed, draft_growth,
+#if defined(KIMI_HAS_PREFILL_V7) && KIMI_PREFILL_SUPERCHUNK
+                        est_rkv + super_growth,
+#else
+                        est_rkv,
+#endif
                         per_local_page, sc.world_size, SCHED_PAGE_TOKENS);
                     sc.kv_phys_pages    = max_fit_pages;
                     eng->kv_pool_tokens = max_fit_pages * SCHED_PAGE_TOKENS;
@@ -1048,6 +1094,9 @@ struct EngineInit {
                     sc.max_seq_pages   = eng->max_seq_pages;
                 }
             }
+#if defined(KIMI_HAS_PREFILL_V7) && KIMI_PREFILL_SUPERCHUNK
+            else if (!agree_super_plan(false)) { delete eng; return KIMI_FAST_ERR_RDMA; }
+#endif
             if (sched_v7_init(&sc, &eng->sched) != SCHED_OK) {
                 std::fprintf(stderr, "[kimi_fast r%u] sched_v7_init failed (pages=%u, kda_slots=%u, world=%u); batch ABI disabled\n",
                              cfg->rank, sc.kv_phys_pages, sc.kda_slab_slots, sc.world_size);
@@ -1557,6 +1606,53 @@ struct EngineInit {
                    KIMI_FAST_OK;
     }
 
+#if defined(KIMI_HAS_PREFILL_V7) && KIMI_PREFILL_SUPERCHUNK
+    bool wants_superchunk() const {
+        return KIMI_PREFILL_ONE_PASS && eng->use_prefill_v7 && eng->sharded_kv &&
+            eng->has_ctrl && eng->rdma_enabled && eng->tp6_sharded_moe_dense && cfg->world_size == 6u &&
+            !enable_turbo && eng->opt_moe_prewht_fc1 && eng->opt_moe_postwht_4pass &&
+            eng->pf_v7_chunk_m == kimi_v7::MOE_V7_MAX_M && eng->comm_mem.loopback_mode == 0u;
+    }
+
+    bool reserve_superchunk() {
+        eng->pf_super_sr.reserve(kimi_v7::MOE_V7_SUPER_M);
+        eng->pf_super_pg.reserve(kimi_v7::MOE_V7_SUPER_M);
+        eng->pf_super_off.reserve(kimi_v7::MOE_V7_SUPER_M);
+        eng->pf_super_lps.reserve(COMM_V5_MAX_RANKS * 4096u);
+        eng->batch_arena.tmp_pages_buf.reserve(size_t(eng->max_seq_pages) + 2u);
+        return sched_v7_reserve_prefill_prefix(eng->sched) == SCHED_OK &&
+               eng->ensure_pf_v7_ws() && eng->pf_v7_ws.cfg.superchunk;
+    }
+
+    // Only peers which agreed on spare headroom participate in this vote.
+    KimiFastStatus agree_super_workspace(uint8_t& base_ready) {
+        uint8_t wide = 0u, all_wide = 0u;
+        try {
+            wide = base_ready && eng->sched && reserve_superchunk();
+        } catch (const std::bad_alloc&) {
+            wide = 0u;
+        }
+        if (!kimi_comm_v5_ctrl_allreduce_and_bytes(eng->comm, &wide, &all_wide, 1u))
+            return KIMI_FAST_ERR_RDMA;
+        if (!all_wide) {
+            eng->pf_super_enabled = false;
+            eng->pf_v7_ws.free();
+            sched_v7_release_prefill_prefix(eng->sched);
+            std::vector<uint32_t>().swap(eng->pf_super_sr);
+            std::vector<uint32_t>().swap(eng->pf_super_pg);
+            std::vector<uint32_t>().swap(eng->pf_super_off);
+            std::vector<uint32_t>().swap(eng->pf_super_lps);
+            (void)cudaGetLastError();  // consume the optional allocation's error before the retry
+            try {
+                base_ready = base_ready && (!eng->sched || eng->ensure_pf_v7_ws());
+            } catch (const std::bad_alloc&) {
+                base_ready = 0u;
+            }
+        }
+        return KIMI_FAST_OK;
+    }
+#endif
+
     // A C=1 wide copy runs only on an existing batch arena and otherwise falls back to narrow decode, whose MoE
     // arithmetic differs. Allocated lazily, the arena would exist only after an earlier concurrent request (or a
     // sharded-KV C=1 one), so the same request could take either path. It also must exist on every rank or on none:
@@ -1588,6 +1684,12 @@ struct EngineInit {
         }
         uint8_t ready = (host_ok && (!reserve_arena || (eng->ensure_batch_arena_ready(false) &&
                                                         reserve_batch_draft()))) ? 1u : 0u;
+#if defined(KIMI_HAS_PREFILL_V7) && KIMI_PREFILL_SUPERCHUNK
+        if (eng->pf_super_enabled) {
+            const auto rc = agree_super_workspace(ready);
+            if (rc != KIMI_FAST_OK) { delete eng; return rc; }
+        }
+#endif
         uint8_t all_ready = ready;
         if (eng->has_ctrl && !kimi_comm_v5_ctrl_allreduce_and_bytes(eng->comm, &ready, &all_ready, 1u)) {
             delete eng;
@@ -3504,7 +3606,11 @@ int32_t c1_ensure_sharded_ws(kimi::KimiEngine* eng, uint32_t end_pos, bool sh_us
 // KDA state into the root at a page boundary (stream synchronized there), and the scheduler finalize, which registers
 // the completed blocks at a page boundary. Returns the local status; the caller agrees it on every rank.
 int32_t c1_prefill_commit_chunk(kimi::KimiEngine* eng, uint32_t sid, kimi::BatchSeqMeta& m, uint32_t chunk,
-                                uint32_t reg_prefix, uint32_t kda_sync_slot, bool replicated) {
+                                uint32_t reg_prefix, uint32_t kda_sync_slot, bool replicated
+#if defined(KIMI_HAS_PREFILL_V7) && KIMI_PREFILL_SUPERCHUNK
+                                , bool defer_spill = false
+#endif
+                                ) {
     const uint32_t end_pos = m.prefill_pos + chunk;
     if (replicated && !eng->sync_ctx_pools_range_to_sched(sid, m.prefill_pos, chunk, eng->stream_main)) {
         return KIMI_BATCH_ERR_CUDA;
@@ -3523,6 +3629,9 @@ int32_t c1_prefill_commit_chunk(kimi::KimiEngine* eng, uint32_t sid, kimi::Batch
     SchedStatus fst = sched_v7_c1_finalize_step(
         eng->sched, sid, nullptr, chunk, 1u, reg_prefix, kda_sync_slot, eng->stream_main);
     if (fst != SCHED_OK) return c1_map_sched_err(fst);
+#if defined(KIMI_HAS_PREFILL_V7) && KIMI_PREFILL_SUPERCHUNK
+    if (!defer_spill)
+#endif
     if (reg_prefix != 0u) {
         spill_prefill_blocks_to_nvme(eng, sid, m, end_pos, kda_sync_slot);
     }
@@ -3572,7 +3681,15 @@ struct C1MergedPass {
     C1MergedPass(kimi::KimiEngine* e, uint32_t s) : eng(e), sid(s) {}
     C1MergedPass(const C1MergedPass&) = delete;
     C1MergedPass& operator=(const C1MergedPass&) = delete;
-    ~C1MergedPass() { release(); }
+#if defined(KIMI_HAS_PREFILL_V7) && KIMI_PREFILL_SUPERCHUNK
+    bool staged_prefix = false;
+#endif
+    ~C1MergedPass() {
+#if defined(KIMI_HAS_PREFILL_V7) && KIMI_PREFILL_SUPERCHUNK
+        if (staged_prefix) sched_v7_discard_staged_prefix(eng->sched);
+#endif
+        release();
+    }
     void release() {
         if (ck.n == 0u) return;
         (void)cudaStreamSynchronize(eng->stream_main);
@@ -3640,6 +3757,13 @@ SchedStatus c1_prepare_merged_pass(kimi::KimiEngine* eng, SchedV7C1PrefillPass& 
         held.ck.rows[i]  = pass.ckpt[i] - pos;
         held.ck.slots[i] = slots[i];
     }
+#if defined(KIMI_HAS_PREFILL_V7) && KIMI_PREFILL_SUPERCHUNK
+    if (pass.len > kimi_v7::MOE_V7_MAX_M) {
+        const auto status = sched_v7_stage_prefill_prefix(eng->sched, held.sid, pos + pass.len);
+        held.staged_prefix = status == SCHED_OK;
+        return status;
+    }
+#endif
     return SCHED_OK;
 }
 
@@ -3656,6 +3780,12 @@ bool c1_merged_pass_row_local(kimi::KimiEngine* eng, bool& read_ok) {
     }
     for (uint32_t l = 0u; l < KIMI_NUM_LAYERS; l++) {
         const uint32_t* t = tr + 4u * l;
+#if KIMI_PREFILL_SUPERCHUNK
+        if (eng->pf_segmented_flags) {
+            if ((t[2] & ~t[0]) || (t[3] & ~t[1])) return false;
+            continue;  // Cleared bits recomputed only their own original slice.
+        }
+#endif
         if ((t[0] != 0u && t[2] == 0u) || (t[1] != 0u && t[3] == 0u)) return false;
     }
     return true;
@@ -3694,6 +3824,12 @@ int32_t c1_merged_pass_vote(kimi::KimiEngine* eng, KimiFastStatus frc, bool& row
     if (local == KIMI_BATCH_OK && eng->comm && kimi_comm_v5_get_error(eng->comm) != COMM_V5_OK) {
         local = KIMI_BATCH_ERR_RDMA;
     }
+#if defined(KIMI_HAS_PREFILL_V7) && KIMI_PREFILL_SUPERCHUNK
+    if (eng->pf_segmented_flags && local == KIMI_BATCH_OK) {
+        sched_v7_reclaim_retired_slots(eng->sched, sched_v7_current_epoch(eng->sched));
+        local = eng->with_sched_fault(local);
+    }
+#endif
     bool read_ok = true;
 #if KIMI_PREFILL_ONE_PASS_FORCE_REDO
     const bool forced = c1_force_redo_due(eng);
@@ -3703,11 +3839,23 @@ int32_t c1_merged_pass_vote(kimi::KimiEngine* eng, KimiFastStatus frc, bool& row
 #endif
     if (!read_ok) local = KIMI_BATCH_ERR_CUDA;
     uint8_t local_b = uint8_t((local == KIMI_BATCH_OK ? 1u : 0u) | (row_local ? 2u : 0u));
+#if defined(KIMI_HAS_PREFILL_V7) && KIMI_PREFILL_SUPERCHUNK
+    // Bit 2 reports byte parity on debug ranks. Release ranks have no comparison to fail.
+    local_b |= 4u;
+#if KIMI_PREFILL_SUPERCHUNK_CHECK
+    auto& check = eng->pf_v7_ws.moe_sc;
+    if (eng->pf_segmented_flags && check.super_diffs != check.reported_diffs)
+        local_b &= uint8_t(~6u);  // Redo on every rank through the usual row-local vote.
+#endif
+#endif
     uint8_t global_b = local_b;
     if (eng->has_ctrl && kimi_comm_v5_ctrl_allreduce_and_bytes(eng->comm, &local_b, &global_b, 1u) == 0) {
         return (local != KIMI_BATCH_OK) ? local : KIMI_BATCH_ERR_RDMA;
     }
     if ((global_b & 1u) == 0u) return (local != KIMI_BATCH_OK) ? local : KIMI_BATCH_ERR_STATE;
+#if defined(KIMI_HAS_PREFILL_V7) && KIMI_PREFILL_SUPERCHUNK_CHECK
+    if (eng->pf_segmented_flags) check.finish_super_step((global_b & 4u) != 0u);
+#endif
     row_local_all = (global_b & 2u) != 0u;
 #if KIMI_PREFILL_ONE_PASS_FORCE_REDO
     c1_force_redo_count(eng, forced);
@@ -3738,13 +3886,20 @@ int32_t c1_redo_merged_pass(kimi::KimiEngine* eng, kimi::BatchSeqMeta& m, uint32
 // Interior checkpoints of an agreed merged pass, in order: the prefill advances to the checkpoint's page boundary and
 // registers the blocks it completed with the checkpoint's slot, exactly as a chunk ending there does with the root
 // (c1_prefill_commit_chunk: finalize, NVMe spill, SAM sync), then the pass drops its reference to the slot.
-int32_t c1_prefill_commit_ckpts(kimi::KimiEngine* eng, uint32_t sid, kimi::BatchSeqMeta& m, kimi::PrefillKdaCkpts& ck) {
+int32_t c1_prefill_commit_ckpts(kimi::KimiEngine* eng, uint32_t sid, kimi::BatchSeqMeta& m, kimi::PrefillKdaCkpts& ck
+#if defined(KIMI_HAS_PREFILL_V7) && KIMI_PREFILL_SUPERCHUNK
+                                , bool defer_spill = false
+#endif
+                                ) {
     sched_v7_reclaim_retired_slots(eng->sched, sched_v7_current_epoch(eng->sched));
     const uint32_t start = m.prefill_pos;
     for (uint32_t i = 0u; i < ck.n; i++) {
         const uint32_t count = start + ck.rows[i] - m.prefill_pos;
         const SchedStatus fst = sched_v7_c1_finalize_prefill_ckpt(eng->sched, sid, count, ck.slots[i]);
         if (fst != SCHED_OK) return c1_map_sched_err(fst);
+#if defined(KIMI_HAS_PREFILL_V7) && KIMI_PREFILL_SUPERCHUNK
+        if (!defer_spill)
+#endif
         spill_prefill_blocks_to_nvme(eng, sid, m, start + ck.rows[i], ck.slots[i]);
         sched_v7_c1_release_kda_ckpts(eng->sched, &ck.slots[i], 1u);
         ck.slots[i] = SCHED_INVALID_SLOT;
@@ -3771,6 +3926,26 @@ int32_t c1_commit_merged_pass(kimi::KimiEngine* eng, kimi::BatchSeqMeta& m, Kimi
         return c1_redo_merged_pass(eng, m, kda_sync_slot, m.prefill_pos + chunk, held);
     }
     const uint32_t start = m.prefill_pos;
+#if defined(KIMI_HAS_PREFILL_V7) && KIMI_PREFILL_SUPERCHUNK
+    if (held.staged_prefix) {
+        const auto ck = held.ck;
+        int32_t rc = c1_prefill_commit_ckpts(eng, held.sid, m, held.ck, true);
+        if (rc != KIMI_BATCH_OK) return rc;
+        rc = c1_prefill_commit_chunk(eng, held.sid, m, len - (m.prefill_pos - start), reg_prefix,
+                                     kda_sync_slot, false, true);
+        if (rc != KIMI_BATCH_OK) return rc;
+        // Finalization can release a checkpoint reference. Its slab contents remain intact
+        // until another step allocates a slot, so all disk I/O can follow the scheduler commit.
+        try {
+            for (uint32_t i = 0; i < ck.n; ++i)
+                spill_prefill_blocks_to_nvme(eng, held.sid, m, start + ck.rows[i], ck.slots[i]);
+            spill_prefill_blocks_to_nvme(eng, held.sid, m, start + len, kda_sync_slot);
+        } catch (const std::bad_alloc&) {
+            // The cache write is optional. The committed step still owns its result.
+        }
+        return KIMI_BATCH_OK;
+    }
+#endif
     const int32_t crc = c1_prefill_commit_ckpts(eng, held.sid, m, held.ck);
     if (crc != KIMI_BATCH_OK) return crc;
     return c1_prefill_commit_chunk(eng, held.sid, m, len - (m.prefill_pos - start), reg_prefix, kda_sync_slot, false);
@@ -3875,6 +4050,13 @@ int32_t exec_batch_c1_fast_prefill(kimi::KimiEngine* eng, uint32_t sid, const ki
             : sched_v7_c1_prefill_pass(m.prefill_pos, n_prompt, n_prompt, sh_max_chunk, false,
                                        may_merge ? &lim : nullptr);
 
+#if defined(KIMI_HAS_PREFILL_V7) && KIMI_PREFILL_SUPERCHUNK
+        if (may_merge && eng->pf_super_enabled && m.prefill_pos < lim.max_end) {
+            // The two-stage MLA path also needs space for all new DSA rows.
+            lim.max_end = m.prefill_pos + std::min(lim.max_end - m.prefill_pos, eng->pf_v7_ws.sh_tmp_dsa_cap);
+            pass = sched_v7_c1_superchunk(pass, m.prefill_pos, n_prompt, sh_max_chunk, lim);
+        }
+#endif
         // P0 #4: Pre-ensure workspace (and batch_arena + DSA scratch on the sharded path) + cross-rank agreement
         // BEFORE scheduler reserve/forward!
         const int32_t ws_rc = can_ctx_pf ? c1_ensure_replicated_ws(eng, pass.len)
@@ -3900,6 +4082,12 @@ int32_t exec_batch_c1_fast_prefill(kimi::KimiEngine* eng, uint32_t sid, const ki
                 : agree_recoverable_status(eng, c1_map_sched_err(pst));
             if (prep_rc == KIMI_BATCH_OK && held.ck.n > 0u && !merged_all) {
                 held.shrink_to(m.prefill_pos + pass.chunk);
+#if defined(KIMI_HAS_PREFILL_V7) && KIMI_PREFILL_SUPERCHUNK
+                if (held.staged_prefix) {
+                    sched_v7_discard_staged_prefix(eng->sched);
+                    held.staged_prefix = false;
+                }
+#endif
                 pass = SchedV7C1PrefillPass{pass.chunk, pass.chunk, 0u, {0u}};
             }
             if (prep_rc != KIMI_BATCH_OK) {
@@ -5221,6 +5409,38 @@ void log_repl_head_pages(kimi::KimiEngine* eng) {
 }
 
 }  // namespace
+
+#if defined(KIMI_HAS_PREFILL_V7) && KIMI_PREFILL_SUPERCHUNK_CHECK
+// The TP6 parity fixture drives the same C=1 handlers on all six ranks and inspects
+// the published pages before releasing the sequence. Each arm starts from a cold cache.
+bool kimi_test_superchunk_prompt(kimi::KimiEngine* eng, const uint32_t* tokens, uint32_t n,
+                                 uint32_t start, uint32_t rows, bool wide,
+                                 bool (*inspect)(void*, kimi::KimiEngine*, uint32_t), void* user) {
+    uint32_t sid = SCHED_INVALID_SEQ, hit = 0;
+    auto agree = [&](bool ok) {
+        const uint8_t in = ok;
+        uint8_t out = 0;
+        return kimi_comm_v5_ctrl_allreduce_and_bytes(eng->comm, &in, &out, 1) && out != 0;
+    };
+    eng->pf_super_enabled = false;
+    if (!agree(exec_batch_acquire_local(eng, tokens, n, 42, 0.f, 1.f, 2, &sid, &hit) == KIMI_BATCH_OK && !hit))
+        return false;
+    uint32_t pos = 0;
+    while (pos < start + rows) {
+        eng->pf_super_enabled = wide && pos == start;
+        KimiBatchSeqResult result{};
+        if (!agree(exec_batch_step_local(eng, &sid, 1u, &result) == KIMI_BATCH_OK)) return false;
+        const uint32_t next = eng->batch_seqs[sid].prefill_pos;
+        if (!agree(next > pos && (pos < start ? next <= start : next - pos == (wide ? rows : 4096u))))
+            return false;
+        pos = next;
+    }
+    const bool ok = inspect(user, eng, sid);
+    if (exec_batch_release_local(eng, sid) != KIMI_BATCH_OK) return false;
+    sched_v7_prefix_cache_evict_lru(eng->sched, UINT64_MAX);
+    return ok && sched_v7_prefix_cache_num_blocks(eng->sched) == 0;
+}
+#endif
 
 static int32_t acquire_exception_status(KimiFastHandle* h, int32_t local_rc);
 

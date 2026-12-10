@@ -18,6 +18,17 @@ OBJS      := seq_pool.o prefix_cache.o batch_sched.o batched_kda_swap.o
 
 .PHONY: all lib test test_host clean
 
+.DEFAULT_GOAL := all
+SUPER_FLAGS := $(filter -DKIMI_PREFILL_SUPERCHUNK -DKIMI_PREFILL_SUPERCHUNK=%,$(EXTRA_CXXFLAGS))
+CXXFLAGS += $(SUPER_FLAGS)
+NVCCFLAGS += $(SUPER_FLAGS)
+.PHONY: FORCE
+build/superchunk_flags.stamp: FORCE
+	@mkdir -p $(@D)
+	@printf '%s\n' '$(SUPER_FLAGS)' | cmp -s - $@ || printf '%s\n' '$(SUPER_FLAGS)' > $@
+
+$(OBJS): build/superchunk_flags.stamp
+
 all: lib test
 
 lib: libkimi_sched_v7.a
@@ -54,10 +65,10 @@ HOST_CXX      ?= $(CXX)
 HOST_CXXFLAGS := -O2 -std=c++17 -I. -Wall -Wextra -Werror
 
 test_prefill_pick_host: test_prefill_pick_host.cpp prefill_pick.h
-	$(HOST_CXX) $(HOST_CXXFLAGS) $< -o $@
+	$(HOST_CXX) $(HOST_CXXFLAGS) $(SUPER_FLAGS) $< -o $@
 
-test_prefill_plan_host: test_prefill_plan_host.cpp prefill_plan.h
-	$(HOST_CXX) $(HOST_CXXFLAGS) $< -o $@
+test_prefill_plan_host: test_prefill_plan_host.cpp prefill_plan.h ../comm_v5/prefill_reservation.h build/superchunk_flags.stamp
+	$(HOST_CXX) $(HOST_CXXFLAGS) $(SUPER_FLAGS) $< -o $@
 
 # Scheduler test of the one-pass prefill plan on the metadata-only scheduler: needs the CUDA toolkit (headers,
 # cudart) but no GPU.
@@ -74,5 +85,5 @@ test_host: test_prefill_pick_host test_prefill_plan_host
 	./test_prefill_plan_host
 
 clean:
-	rm -f $(OBJS) libkimi_sched_v7.a test_sched_v7 test_prefill_pick_host test_prefill_plan_host test_onepass_sched_host \
+	rm -f build/superchunk_flags.stamp $(OBJS) libkimi_sched_v7.a test_sched_v7 test_prefill_pick_host test_prefill_plan_host test_onepass_sched_host \
 	      test_repl_head_sched_host

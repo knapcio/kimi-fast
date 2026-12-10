@@ -445,7 +445,7 @@ Snapshot snapshot(const SchedEngine* e) {
     for (const auto& kv : e->prefix_cache.nodes) {
         const auto& n = *kv.second;
         s.nodes[kv.first] = std::make_tuple(n.parent_id, n.kv_phys_page, n.kda_ckpt_slot, n.pin_count, n.lru_tick,
-                                            n.children);
+                                            std::vector<uint64_t>(n.children.begin(), n.children.end()));
     }
     for (const auto& q : e->seqs) {
         s.seq_pages.push_back(q.kv_pages);

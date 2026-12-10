@@ -20,6 +20,17 @@
 #include <cstddef>
 #include <cstdint>
 
+// Combine full 4096-row MoE slices, retaining their independent WHT fallback decisions.
+#ifndef KIMI_PREFILL_SUPERCHUNK
+#define KIMI_PREFILL_SUPERCHUNK 0
+#endif
+// Compare each super-chunk with consecutive original launches in separate output storage.
+#ifndef KIMI_PREFILL_SUPERCHUNK_CHECK
+#define KIMI_PREFILL_SUPERCHUNK_CHECK 0
+#endif
+static_assert(!KIMI_PREFILL_SUPERCHUNK_CHECK || KIMI_PREFILL_SUPERCHUNK,
+              "super-chunk checking requires super-chunks");
+
 namespace kimi_v7 {
 
 static constexpr uint32_t MOE_V7_BM              = 128u;
@@ -50,7 +61,22 @@ struct MoeV7SbDesc {
     uint32_t sub1;
 };
 
+#if KIMI_PREFILL_SUPERCHUNK
+constexpr uint32_t MOE_V7_SUPER_M = 4u * MOE_V7_MAX_M;
+#endif
+
 struct MoeV7Scratch {
+#if KIMI_PREFILL_SUPERCHUNK
+    void* super_storage = nullptr;
+    static size_t super_bytes();
+    bool reserve_super();
+#if KIMI_PREFILL_SUPERCHUNK_CHECK
+    unsigned long long super_checks = 0, super_diffs = 0, reported_diffs = 0;
+    unsigned long long super_steps = 0, bad_steps = 0;
+    void finish_super_step(bool matched);
+    uint32_t check_rank = 0;
+#endif
+#endif
     uint32_t*    sorted_tok    = nullptr;  // [65536]
     float*       sorted_gate   = nullptr;  // [65536]
     uint32_t*    pair_loc      = nullptr;  // [65536] exact global sorted pair index in [0..total_pairs)
@@ -129,6 +155,7 @@ bool launch_moe_prefill_v7(
     kimi::MoeLayout layout = kimi::MoeLayout::Full,  // bit-identical results for both layouts
     // Optional [4] device trace of the chunk-wide fallback flags: (sign_in_ok, sign_out_ok) after setup, then after
     // the last Down pass. A flag set in [0..1] and clear in [2..3] means its fallback fired for this launch.
+    // Super-chunks (2..4 full slices) use one bit per slice in each of the same four words.
     uint32_t* sign_trace = nullptr);
 
 }  // namespace kimi_v7

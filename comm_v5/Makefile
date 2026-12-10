@@ -23,8 +23,13 @@ all: $(TARGET_LIB) $(TARGET_TST)
 build:
 	mkdir -p build
 
-build/comm_proxy_v5.o: comm_proxy_v5.cpp kimi_comm_v5.h | build
-	$(HOST_CXX) $(CXXFLAGS) -c $< -o $@
+SUPERCHUNK_FLAG := $(lastword $(filter -DKIMI_PREFILL_SUPERCHUNK -DKIMI_PREFILL_SUPERCHUNK=%,$(EXTRA_CXXFLAGS)))
+.PHONY: FORCE
+build/prefill_flags.stamp: FORCE | build
+	@printf '%s\n' '$(SUPERCHUNK_FLAG)' | cmp -s - $@ || printf '%s\n' '$(SUPERCHUNK_FLAG)' > $@
+
+build/comm_proxy_v5.o: comm_proxy_v5.cpp kimi_comm_v5.h prefill_reservation.h build/prefill_flags.stamp | build
+	$(HOST_CXX) $(CXXFLAGS) $(SUPERCHUNK_FLAG) -c $< -o $@
 
 build/comm_decode_v5.o: comm_decode_v5.cu comm_decode_v5.cuh kimi_comm_v5.h comm_ptx_v5.cuh ../include/kimi_ptx.cuh | build
 	$(NVCC) $(NVCCFLAGS) -c $< -o $@

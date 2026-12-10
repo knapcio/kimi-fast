@@ -10,6 +10,9 @@ CODE      ?= sm_121a
 NVCCFLAGS := -O3 -std=c++17 -gencode arch=$(ARCH),code=$(CODE) -I. -I../include -I../kernels_v5 \
              --expt-relaxed-constexpr --ptxas-options=-v -Xcompiler "-fPIC -Wall -Wextra" -lineinfo
 CXXFLAGS  := -O3 -std=c++17 -I. -I../include -I$(CUDA_HOME)/include -fPIC -Wall -Wextra
+SUPERCHUNK_FLAG := $(lastword $(filter -DKIMI_PREFILL_SUPERCHUNK -DKIMI_PREFILL_SUPERCHUNK=%,$(EXTRA_CXXFLAGS)))
+SUPER_FLAGS := $(SUPERCHUNK_FLAG) $(filter -DKIMI_PREFILL_SUPERCHUNK_CHECK -DKIMI_PREFILL_SUPERCHUNK_CHECK=%,$(EXTRA_CXXFLAGS))
+NVCCFLAGS += $(SUPER_FLAGS)
 LDFLAGS   := -L$(CUDA_HOME)/lib64 -L$(CUDA_HOME)/lib64/stubs -L$(CUDA_HOME)/lib -L$(CUDA_HOME)/lib/stubs -lcuda -lpthread
 
 V7_SRCS := \
@@ -32,7 +35,12 @@ REF_CPP_OBJS := build/ref_loader.o
 
 REF_HDRS := ../include/kimi_fast.h ../include/kimi_ptx.cuh ../include/kimi_kernels.cuh ../include/kimi_loader.h ../include/kimi_turbo.cuh ../include/kimi_z2b_hooks.cuh
 
+.DEFAULT_GOAL := all
 .PHONY: all clean test
+
+.PHONY: FORCE
+build/extra_cxxflags.stamp: FORCE | build
+	@printf '%s\n' '$(SUPER_FLAGS)' | cmp -s - $@ || printf '%s\n' '$(SUPER_FLAGS)' > $@
 
 all: build/libkimi_prefill_v7.a build/test_prefill_v7
 
@@ -41,7 +49,7 @@ build:
 
 MOE_LAYOUT_HDRS := ../include/kimi_moe_layout.cuh ../include/kimi_moe_compact_scales.h
 
-build/%.o: %.cu %.cuh ../include/kimi_fast.h ../include/kimi_ptx.cuh ../include/kimi_kernels.cuh ../include/kimi_turbo.cuh ../include/kimi_z2b_hooks.cuh $(MOE_LAYOUT_HDRS) | build
+build/%.o: %.cu %.cuh ../include/kimi_fast.h ../include/kimi_ptx.cuh ../include/kimi_kernels.cuh ../include/kimi_turbo.cuh ../include/kimi_z2b_hooks.cuh $(MOE_LAYOUT_HDRS) build/extra_cxxflags.stamp | build
 	$(NVCC) $(NVCCFLAGS) -c $< -o $@
 
 build/libkimi_prefill_v7.a: $(V7_OBJS) | build
@@ -63,10 +71,13 @@ build/test_prefill_v7: test_prefill_v7.cu dense_mxfp8_v7.cuh kda_wy_v7.cuh dsa_t
                        build/libkimi_prefill_v7.a $(REF_CU_OBJS) $(REF_CPP_OBJS) | build
 	$(NVCC) -O3 -std=c++17 -gencode arch=$(ARCH),code=$(CODE) -I. -I../include -I../kernels_v5 --expt-relaxed-constexpr \
 		-Xcompiler "-Wall -Wextra" -Xlinker --gc-sections \
-		test_prefill_v7.cu build/libkimi_prefill_v7.a $(REF_CU_OBJS) $(REF_CPP_OBJS) $(LDFLAGS) -o $@
+		$(SUPER_FLAGS) test_prefill_v7.cu build/libkimi_prefill_v7.a $(REF_CU_OBJS) $(REF_CPP_OBJS) $(LDFLAGS) -o $@
 
 test: build/test_prefill_v7
-	./build/test_prefill_v7
+	./build/test_prefill_v7 $(if $(MODEL_DIR),"$(MODEL_DIR)")
+ifneq ($(filter -DKIMI_PREFILL_SUPERCHUNK -DKIMI_PREFILL_SUPERCHUNK=1,$(SUPERCHUNK_FLAG)),)
+	./build/test_prefill_v7 "$(or $(MODEL_DIR),/path/to/models/Kimi-K3.1-Pro-exlr8-k1p5)" 11
+endif
 
 clean:
 	rm -rf build
