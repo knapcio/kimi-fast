@@ -771,7 +771,7 @@ void kda_wy_intra_chunk_kernel(
     }
 }
 
-#if KIMI_PREFILL_KDA_SMEM_OPT || defined(KIMI_PREFILL_KDA_SMEM_OPT_AB)
+#if KIMI_PREFILL_KDA_SMEM_OPT
 #include "kda_wy_intra_exact_opt.cuh"
 #endif
 

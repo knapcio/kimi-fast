@@ -96,8 +96,14 @@ build/test_prefill_v7: test_prefill_v7.cu test_moe_ab.cuh dense_mxfp8_v7.cuh kda
 		-Xcompiler "-Wall -Wextra" -Xlinker --gc-sections $(EXTRA_CXXFLAGS) \
 		test_prefill_v7.cu build/libkimi_prefill_v7.a $(MOE_AB_OBJS) $(REF_CU_OBJS) $(REF_CPP_OBJS) $(LDFLAGS) -o $@
 
-build/test_kda_prefill_exact_ab: test_kda_prefill_exact_ab.cu kda_wy_v7.cu kda_wy_v7.cuh kda_wy_intra_exact_opt.cuh ../include/kimi_fast.h ../include/kimi_ptx.cuh | build
-	$(NVCC) $(NVCCFLAGS_AB) test_kda_prefill_exact_ab.cu $(LDFLAGS) -o $@
+KDA_AB_OBJS := build/kda_ab_off.o build/kda_ab_opt.o
+build/kda_ab_off.o: KDA_AB_FLAGS := -DKIMI_KDA_AB_NS=kda_ab_off -DKIMI_PREFILL_KDA_SMEM_OPT=0
+build/kda_ab_opt.o: KDA_AB_FLAGS := -DKIMI_KDA_AB_NS=kda_ab_opt -DKIMI_PREFILL_KDA_SMEM_OPT=1
+$(KDA_AB_OBJS): build/kda_ab_%.o: test_kda_ab_inst.cu test_kda_ab_inst.cuh kda_wy_v7.cu kda_wy_v7.cuh kda_wy_intra_exact_opt.cuh ../include/kimi_fast.h ../include/kimi_ptx.cuh | build
+	$(NVCC) $(NVCCFLAGS_AB) $(KDA_AB_FLAGS) -c $< -o $@
+
+build/test_kda_prefill_exact_ab: test_kda_prefill_exact_ab.cu test_kda_ab_inst.cuh $(KDA_AB_OBJS) | build
+	$(NVCC) $(NVCCFLAGS_AB) test_kda_prefill_exact_ab.cu $(KDA_AB_OBJS) $(LDFLAGS) -o $@
 
 test: build/test_prefill_v7
 	./build/test_prefill_v7

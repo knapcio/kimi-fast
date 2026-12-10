@@ -1,15 +1,14 @@
 // prefill_v7/test_kda_prefill_exact_ab.cu — Single-binary 1-GPU A/B test for KIMI_PREFILL_KDA_SMEM_OPT.
-// Compares exact 93,440 B (1 CTA/SM) kda_wy_intra_chunk_kernel against exact 49,152 B (2 CTAs/SM)
-// kda_wy_intra_chunk_opt_kernel on isolated intra-chunk outputs AND full E2E prefill KDA.
+// Links both compiled production builds of kda_wy_v7.cu (KIMI_PREFILL_KDA_SMEM_OPT=0 at 93,440 B / 1 CTA/SM
+// vs KIMI_PREFILL_KDA_SMEM_OPT=1 at 49,152 B / 2 CTAs/SM) side by side in one binary.
 //
-// Byte-for-byte (0 ULP) equality + occupancy report + interleaved warm/cold timing (3 warmups,
-// median of N runs). Needs 1 GPU; no model files.
+// Byte-for-byte (0 ULP) equality on isolated intra-chunk outputs (M_sub <= KDA_WY_MAX_SUB = 384)
+// AND full slabbed E2E launch_kda_wy_prefill_v7 (M = 193, 384, 1024, 2048), plus occupancy report
+// and interleaved warm/cold timing (3 warmups, median of N runs). Needs 1 GPU; no model files.
 //
 // Usage:
 //   make -C prefill_v7 build/test_kda_prefill_exact_ab && ./prefill_v7/build/test_kda_prefill_exact_ab [runs=15]
-#define KIMI_PREFILL_KDA_SMEM_OPT 0
-#define KIMI_PREFILL_KDA_SMEM_OPT_AB 1
-#include "kda_wy_v7.cu"
+#include "test_kda_ab_inst.cuh"
 
 #include <algorithm>
 #include <cstdint>
@@ -62,11 +61,6 @@ struct Dev {
         CK(cudaStreamSynchronize(st));
     }
     void poison(uint8_t byte, cudaStream_t st) { CK(cudaMemsetAsync(p, int(byte), n * sizeof(T), st)); }
-    std::vector<T> down(size_t count) const {
-        std::vector<T> h(count);
-        CK(cudaMemcpy(h.data(), p, count * sizeof(T), cudaMemcpyDeviceToHost));
-        return h;
-    }
     ~Dev() { if (p) cudaFree(p); }
 };
 
@@ -155,56 +149,6 @@ void time_ab(Fn fn, int runs, bool cold, L2Flusher& fl, cudaStream_t st, Stats o
     out[1] = summarize(t[1]);
 }
 
-bool launch_prefill_e2e_variant(
-    bool opt_intra,
-    const __nv_bfloat16* q_raw, const __nv_bfloat16* k_raw,
-    const __nv_bfloat16* v_raw, const __nv_bfloat16* g_raw,
-    const __nv_bfloat16* fb_raw, const __nv_bfloat16* b_raw,
-    const __nv_bfloat16* conv_q, const __nv_bfloat16* conv_k, const __nv_bfloat16* conv_v,
-    const float* dt_bias, const float* a_log, const __nv_bfloat16* o_norm,
-    __nv_bfloat16* hist_q, __nv_bfloat16* hist_k, __nv_bfloat16* hist_v,
-    float* kda_state, __nv_bfloat16* out_bf16, uint8_t* out_fp8, uint8_t* out_sc,
-    uint32_t M, KdaWyScratch& sc, cudaStream_t st)
-{
-    for (uint32_t off = 0u, M_sub = 0u; off < M; off += M_sub) {
-        M_sub = (off + KDA_WY_MAX_SUB <= M) ? KDA_WY_MAX_SUB : (M - off);
-        uint32_t n_chk = (M_sub + KDA_WY_CHUNK - 1u) / KDA_WY_CHUNK;
-        uint64_t row_off = uint64_t(off) * W;
-        uint32_t prep_y = (M_sub + 7u) / 8u;
-        kda_wy_prep_kernel<<<dim3(KIMI_HEADS_TP6, prep_y), 128, 0, st>>>(
-            q_raw, k_raw, v_raw, fb_raw + row_off, b_raw + uint64_t(off) * KIMI_HEADS_TP6,
-            conv_q, conv_k, conv_v, dt_bias, a_log, hist_q, hist_k, hist_v,
-            sc.q_prep, sc.k_prep, sc.v_prep, sc.g_log, sc.rate_prep, off, M_sub);
-        if (opt_intra) {
-            kda_wy_intra_chunk_opt_kernel<<<dim3(n_chk, KIMI_HEADS_TP6), 256, sizeof(WyIntraSmemOpt), st>>>(
-                sc.q_prep, sc.k_prep, sc.v_prep, sc.g_log, sc.rate_prep,
-                sc.w_buf, sc.u_buf, sc.p_buf, sc.k_dec, sc.q_dec, sc.exp_g63, M_sub, n_chk);
-        } else {
-            kda_wy_intra_chunk_kernel<<<dim3(n_chk, KIMI_HEADS_TP6), 256, sizeof(WyIntraSmem), st>>>(
-                sc.q_prep, sc.k_prep, sc.v_prep, sc.g_log, sc.rate_prep,
-                sc.w_buf, sc.u_buf, sc.p_buf, sc.k_dec, sc.q_dec, sc.exp_g63, M_sub, n_chk);
-        }
-        kda_wy_inter_chunk_state_48cta_kernel<<<dim3(3u, KIMI_HEADS_TP6), 256, sizeof(WyInterSmem48), st>>>(
-            sc.w_buf, sc.u_buf, sc.k_dec, sc.q_dec, sc.exp_g63,
-            kda_state, sc.y_tmp, M_sub, n_chk);
-        kda_wy_final_y_kernel<true><<<dim3(n_chk, KIMI_HEADS_TP6), 256, 0, st>>>(
-            sc.p_buf, sc.u_buf, sc.y_tmp, g_raw + row_off, o_norm,
-            out_bf16 + row_off, out_fp8 + row_off, out_sc + uint64_t(off) * (W / 32u), M_sub, n_chk);
-        if (cudaGetLastError() != cudaSuccess) return false;
-    }
-    kda_wy_update_conv_hist_kernel<<<W / 256u, 256, 0, st>>>(q_raw, k_raw, v_raw, hist_q, hist_k, hist_v, M);
-    return cudaGetLastError() == cudaSuccess;
-}
-
-void report_kernel(const char* name, const void* fn, size_t dyn_smem) {
-    cudaFuncAttributes attr{};
-    CK(cudaFuncGetAttributes(&attr, fn));
-    int active_blocks = 0;
-    CK(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&active_blocks, fn, 256, dyn_smem));
-    std::printf("  %-32s dyn_smem=%5zu B  regs=%3d  local=%4zu B  active_ctas/SM=%d\n",
-                name, dyn_smem, attr.numRegs, attr.localSizeBytes, active_blocks);
-}
-
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -214,15 +158,13 @@ int main(int argc, char** argv) {
     std::printf("Device: %s (SM %d.%d, %d SMs)  runs=%d\n",
                 prop.name, prop.major, prop.minor, prop.multiProcessorCount, runs);
 
-    if (!ensure_smem_optin(reinterpret_cast<const void*>(kda_wy_intra_chunk_kernel), sizeof(WyIntraSmem)) ||
-        !ensure_smem_optin(reinterpret_cast<const void*>(kda_wy_intra_chunk_opt_kernel), sizeof(WyIntraSmemOpt)) ||
-        !ensure_smem_optin(reinterpret_cast<const void*>(kda_wy_inter_chunk_state_48cta_kernel), sizeof(WyInterSmem48))) {
-        std::fprintf(stderr, "FAIL: ensure_smem_optin failed\n");
+    const KdaPrefillAbOps& off_ops = kda_prefill_ab_off();
+    const KdaPrefillAbOps& opt_ops = kda_prefill_ab_opt();
+    std::printf("Kernel occupancy & attributes:\n");
+    if (!off_ops.report_and_init() || !opt_ops.report_and_init()) {
+        std::fprintf(stderr, "FAIL: report_and_init failed\n");
         return 2;
     }
-    std::printf("Kernel occupancy & attributes:\n");
-    report_kernel("kda_wy_intra_chunk_kernel",     reinterpret_cast<const void*>(kda_wy_intra_chunk_kernel),     sizeof(WyIntraSmem));
-    report_kernel("kda_wy_intra_chunk_opt_kernel", reinterpret_cast<const void*>(kda_wy_intra_chunk_opt_kernel), sizeof(WyIntraSmemOpt));
 
     cudaStream_t st;
     CK(cudaStreamCreate(&st));
@@ -246,25 +188,18 @@ int main(int argc, char** argv) {
     fill_f32(a_log, KIMI_HEADS_TP6, rng, -1.0f, 1.0f, st);
     fill_f32(state_init, size_t(KIMI_HEADS_TP6) * 16384u, rng, -0.2f, 0.2f, st);
 
-    KdaWyScratch sc0, sc1;
-    if (!sc0.alloc() || !sc1.alloc()) {
+    KdaWyScratch sc0{}, sc1{};
+    if (!off_ops.alloc_sc(sc0) || !opt_ops.alloc_sc(sc1)) {
         std::fprintf(stderr, "FAIL: KdaWyScratch::alloc failed\n");
         return 2;
     }
 
-    auto bf = [](const uint16_t* p) { return reinterpret_cast<const __nv_bfloat16*>(p); };
+    auto bf  = [](const uint16_t* p) { return reinterpret_cast<const __nv_bfloat16*>(p); };
     auto bfm = [](uint16_t* p) { return reinterpret_cast<__nv_bfloat16*>(p); };
 
-    // 1. Isolated intra-chunk 0-ULP parity across partial and full chunk sizes
-    for (uint32_t M_sub : {17u, 64u, 193u, 512u, 1024u}) {
+    // 1. Isolated intra-chunk 0-ULP parity (strictly within KDA_WY_MAX_SUB = 384)
+    for (uint32_t M_sub : {17u, 64u, 193u, 256u, KDA_WY_MAX_SUB}) {
         const uint32_t n_chk = (M_sub + KDA_WY_CHUNK - 1u) / KDA_WY_CHUNK;
-        const uint32_t prep_y = (M_sub + 7u) / 8u;
-        kda_wy_prep_kernel<<<dim3(KIMI_HEADS_TP6, prep_y), 128, 0, st>>>(
-            bf(q_raw.p), bf(k_raw.p), bf(v_raw.p), bf(fb_raw.p), bf(b_raw.p),
-            bf(cq.p), bf(ck.p), bf(cv.p), dt_bias.p, a_log.p,
-            bf(hist_init.p), bf(hist_init.p + 3u * W), bf(hist_init.p + 6u * W),
-            sc0.q_prep, sc0.k_prep, sc0.v_prep, sc0.g_log, sc0.rate_prep, 0u, M_sub);
-
         const size_t n_tok = size_t(n_chk) * KIMI_HEADS_TP6 * 64u * 128u;
         const size_t n_p   = size_t(n_chk) * KIMI_HEADS_TP6 * 64u * 64u;
         const size_t n_eg  = size_t(n_chk) * KIMI_HEADS_TP6 * 128u;
@@ -281,12 +216,17 @@ int main(int argc, char** argv) {
         CK(cudaMemsetAsync(sc0.exp_g63, 0x7F, n_eg * 4u, st));
         CK(cudaMemsetAsync(sc1.exp_g63, 0xFF, n_eg * 4u, st));
 
-        kda_wy_intra_chunk_kernel<<<dim3(n_chk, KIMI_HEADS_TP6), 256, sizeof(WyIntraSmem), st>>>(
-            sc0.q_prep, sc0.k_prep, sc0.v_prep, sc0.g_log, sc0.rate_prep,
-            sc0.w_buf, sc0.u_buf, sc0.p_buf, sc0.k_dec, sc0.q_dec, sc0.exp_g63, M_sub, n_chk);
-        kda_wy_intra_chunk_opt_kernel<<<dim3(n_chk, KIMI_HEADS_TP6), 256, sizeof(WyIntraSmemOpt), st>>>(
-            sc0.q_prep, sc0.k_prep, sc0.v_prep, sc0.g_log, sc0.rate_prep,
-            sc1.w_buf, sc1.u_buf, sc1.p_buf, sc1.k_dec, sc1.q_dec, sc1.exp_g63, M_sub, n_chk);
+        if (!off_ops.run_prep_and_intra(bf(q_raw.p), bf(k_raw.p), bf(v_raw.p), bf(fb_raw.p), bf(b_raw.p),
+                                        bf(cq.p), bf(ck.p), bf(cv.p), dt_bias.p, a_log.p,
+                                        bf(hist_init.p), bf(hist_init.p + 3u * W), bf(hist_init.p + 6u * W),
+                                        sc0, M_sub, true, st) ||
+            !opt_ops.run_prep_and_intra(bf(q_raw.p), bf(k_raw.p), bf(v_raw.p), bf(fb_raw.p), bf(b_raw.p),
+                                        bf(cq.p), bf(ck.p), bf(cv.p), dt_bias.p, a_log.p,
+                                        bf(hist_init.p), bf(hist_init.p + 3u * W), bf(hist_init.p + 6u * W),
+                                        sc1, M_sub, true, st)) {
+            std::fprintf(stderr, "FAIL intra launch at M_sub=%u\n", M_sub);
+            return 2;
+        }
         CK(cudaStreamSynchronize(st));
 
         bool ok = same_buf("w_buf", sc0.w_buf, sc1.w_buf, n_tok) &&
@@ -300,9 +240,9 @@ int main(int argc, char** argv) {
             return 1;
         }
     }
-    std::printf("[PASS] Intra-chunk exact 0-ULP parity (M=17, 64, 193, 512, 1024; all 6 outputs)\n");
+    std::printf("[PASS] Intra-chunk exact 0-ULP parity (M_sub=17, 64, 193, 256, 384; all 6 outputs)\n");
 
-    // 2. Full E2E 0-ULP parity (out_bf16, out_fp8, out_fp8_scales, kda_state, conv_hist)
+    // 2. Full production E2E launch_kda_wy_prefill_v7 0-ULP parity (multi-slab up to M=2048)
     Dev<uint16_t> out0, out1, hist0, hist1;
     Dev<uint8_t> fp8_0, fp8_1, sc_0, sc_1;
     Dev<float> st0, st1;
@@ -312,7 +252,7 @@ int main(int argc, char** argv) {
     hist0.alloc(9ull * W); hist1.alloc(9ull * W);
     st0.alloc(state_init.n); st1.alloc(state_init.n);
 
-    for (uint32_t M : {193u, 1024u, 2048u}) {
+    for (uint32_t M : {193u, KDA_WY_MAX_SUB, 1024u, 2048u}) {
         CK(cudaMemcpyAsync(st0.p, state_init.p, state_init.n * 4u, cudaMemcpyDeviceToDevice, st));
         CK(cudaMemcpyAsync(st1.p, state_init.p, state_init.n * 4u, cudaMemcpyDeviceToDevice, st));
         CK(cudaMemcpyAsync(hist0.p, hist_init.p, hist_init.n * 2u, cudaMemcpyDeviceToDevice, st));
@@ -321,17 +261,17 @@ int main(int argc, char** argv) {
         fp8_0.poison(0x7F, st); fp8_1.poison(0xFF, st);
         sc_0.poison(0x7F, st); sc_1.poison(0xFF, st);
 
-        if (!launch_prefill_e2e_variant(false, bf(q_raw.p), bf(k_raw.p), bf(v_raw.p), bf(g_raw.p),
-                                        bf(fb_raw.p), bf(b_raw.p), bf(cq.p), bf(ck.p), bf(cv.p),
-                                        dt_bias.p, a_log.p, bf(onorm.p),
-                                        bfm(hist0.p), bfm(hist0.p + 3u * W), bfm(hist0.p + 6u * W),
-                                        st0.p, bfm(out0.p), fp8_0.p, sc_0.p, M, sc0, st) ||
-            !launch_prefill_e2e_variant(true, bf(q_raw.p), bf(k_raw.p), bf(v_raw.p), bf(g_raw.p),
-                                        bf(fb_raw.p), bf(b_raw.p), bf(cq.p), bf(ck.p), bf(cv.p),
-                                        dt_bias.p, a_log.p, bf(onorm.p),
-                                        bfm(hist1.p), bfm(hist1.p + 3u * W), bfm(hist1.p + 6u * W),
-                                        st1.p, bfm(out1.p), fp8_1.p, sc_1.p, M, sc1, st)) {
-            std::fprintf(stderr, "FAIL E2E launch at M=%u\n", M);
+        if (!off_ops.run_prefill_e2e(bf(q_raw.p), bf(k_raw.p), bf(v_raw.p), bf(g_raw.p),
+                                     bf(fb_raw.p), bf(b_raw.p), bf(cq.p), bf(ck.p), bf(cv.p),
+                                     dt_bias.p, a_log.p, bf(onorm.p),
+                                     bfm(hist0.p), bfm(hist0.p + 3u * W), bfm(hist0.p + 6u * W),
+                                     st0.p, bfm(out0.p), fp8_0.p, sc_0.p, M, sc0, st) ||
+            !opt_ops.run_prefill_e2e(bf(q_raw.p), bf(k_raw.p), bf(v_raw.p), bf(g_raw.p),
+                                     bf(fb_raw.p), bf(b_raw.p), bf(cq.p), bf(ck.p), bf(cv.p),
+                                     dt_bias.p, a_log.p, bf(onorm.p),
+                                     bfm(hist1.p), bfm(hist1.p + 3u * W), bfm(hist1.p + 6u * W),
+                                     st1.p, bfm(out1.p), fp8_1.p, sc_1.p, M, sc1, st)) {
+            std::fprintf(stderr, "FAIL E2E production launch at M=%u\n", M);
             return 2;
         }
         CK(cudaStreamSynchronize(st));
@@ -345,32 +285,36 @@ int main(int argc, char** argv) {
             return 1;
         }
     }
-    std::printf("[PASS] End-to-end prefill KDA exact 0-ULP parity (M=193, 1024, 2048)\n");
+    std::printf("[PASS] Production launch_kda_wy_prefill_v7 exact 0-ULP parity (M=193, 384, 1024, 2048)\n");
 
-    // 3. Interleaved A/B timing (isolated intra-chunk & full E2E)
+    // 3. Interleaved A/B timing (isolated intra-chunk <= KDA_WY_MAX_SUB & full production E2E)
     L2Flusher fl;
     fl.init();
 
     std::printf("\nIsolated intra-chunk A/B (base 93 KB 1-CTA/SM vs opt 48 KB 2-CTA/SM):\n");
-    for (uint32_t M_sub : {256u, 512u, 1024u}) {
-        const uint32_t n_chk = M_sub / KDA_WY_CHUNK;
-        kda_wy_prep_kernel<<<dim3(KIMI_HEADS_TP6, (M_sub + 7u) / 8u), 128, 0, st>>>(
-            bf(q_raw.p), bf(k_raw.p), bf(v_raw.p), bf(fb_raw.p), bf(b_raw.p),
-            bf(cq.p), bf(ck.p), bf(cv.p), dt_bias.p, a_log.p,
-            bf(hist_init.p), bf(hist_init.p + 3u * W), bf(hist_init.p + 6u * W),
-            sc0.q_prep, sc0.k_prep, sc0.v_prep, sc0.g_log, sc0.rate_prep, 0u, M_sub);
+    for (uint32_t M_sub : {128u, 256u, KDA_WY_MAX_SUB}) {
+        if (!off_ops.run_prep_and_intra(bf(q_raw.p), bf(k_raw.p), bf(v_raw.p), bf(fb_raw.p), bf(b_raw.p),
+                                        bf(cq.p), bf(ck.p), bf(cv.p), dt_bias.p, a_log.p,
+                                        bf(hist_init.p), bf(hist_init.p + 3u * W), bf(hist_init.p + 6u * W),
+                                        sc0, M_sub, true, st) ||
+            !opt_ops.run_prep_and_intra(bf(q_raw.p), bf(k_raw.p), bf(v_raw.p), bf(fb_raw.p), bf(b_raw.p),
+                                        bf(cq.p), bf(ck.p), bf(cv.p), dt_bias.p, a_log.p,
+                                        bf(hist_init.p), bf(hist_init.p + 3u * W), bf(hist_init.p + 6u * W),
+                                        sc1, M_sub, true, st)) {
+            std::fprintf(stderr, "FAIL prep before intra bench\n");
+            return 2;
+        }
         CK(cudaStreamSynchronize(st));
 
         auto launch_intra = [&](int v) {
-            if (v == 0) {
-                kda_wy_intra_chunk_kernel<<<dim3(n_chk, KIMI_HEADS_TP6), 256, sizeof(WyIntraSmem), st>>>(
-                    sc0.q_prep, sc0.k_prep, sc0.v_prep, sc0.g_log, sc0.rate_prep,
-                    sc0.w_buf, sc0.u_buf, sc0.p_buf, sc0.k_dec, sc0.q_dec, sc0.exp_g63, M_sub, n_chk);
-            } else {
-                kda_wy_intra_chunk_opt_kernel<<<dim3(n_chk, KIMI_HEADS_TP6), 256, sizeof(WyIntraSmemOpt), st>>>(
-                    sc0.q_prep, sc0.k_prep, sc0.v_prep, sc0.g_log, sc0.rate_prep,
-                    sc1.w_buf, sc1.u_buf, sc1.p_buf, sc1.k_dec, sc1.q_dec, sc1.exp_g63, M_sub, n_chk);
-            }
+            bool ok = (v == 0)
+                ? off_ops.run_prep_and_intra(nullptr, nullptr, nullptr, nullptr, nullptr,
+                                             nullptr, nullptr, nullptr, nullptr, nullptr,
+                                             nullptr, nullptr, nullptr, sc0, M_sub, false, st)
+                : opt_ops.run_prep_and_intra(nullptr, nullptr, nullptr, nullptr, nullptr,
+                                             nullptr, nullptr, nullptr, nullptr, nullptr,
+                                             nullptr, nullptr, nullptr, sc1, M_sub, false, st);
+            if (!ok) { std::fprintf(stderr, "FAIL timed intra launch\n"); std::exit(2); }
         };
         Stats warm[2], cold[2];
         time_ab(launch_intra, runs, false, fl, st, warm);
@@ -383,11 +327,12 @@ int main(int argc, char** argv) {
                     100.0 * (cold[1].med - cold[0].med) / std::max(cold[0].med, 1e-3f));
     }
 
-    std::printf("\nEnd-to-end prefill KDA A/B (prep + intra + inter48 + final_y + conv_hist):\n");
-    for (uint32_t M : {512u, 1024u, 2048u}) {
+    std::printf("\nProduction launch_kda_wy_prefill_v7 E2E A/B (multi-slab):\n");
+    for (uint32_t M : {KDA_WY_MAX_SUB, 1024u, 2048u}) {
         auto launch_e2e = [&](int v) {
-            bool ok = launch_prefill_e2e_variant(
-                v != 0, bf(q_raw.p), bf(k_raw.p), bf(v_raw.p), bf(g_raw.p),
+            const KdaPrefillAbOps& ops = v ? opt_ops : off_ops;
+            bool ok = ops.run_prefill_e2e(
+                bf(q_raw.p), bf(k_raw.p), bf(v_raw.p), bf(g_raw.p),
                 bf(fb_raw.p), bf(b_raw.p), bf(cq.p), bf(ck.p), bf(cv.p),
                 dt_bias.p, a_log.p, bf(onorm.p),
                 v ? bfm(hist1.p) : bfm(hist0.p),
@@ -398,7 +343,7 @@ int main(int argc, char** argv) {
                 v ? fp8_1.p : fp8_0.p,
                 v ? sc_1.p : sc_0.p,
                 M, v ? sc1 : sc0, st);
-            if (!ok) { std::fprintf(stderr, "FAIL timed launch\n"); std::exit(2); }
+            if (!ok) { std::fprintf(stderr, "FAIL timed E2E launch\n"); std::exit(2); }
         };
         Stats warm[2], cold[2];
         time_ab(launch_e2e, runs, false, fl, st, warm);
@@ -411,7 +356,8 @@ int main(int argc, char** argv) {
                     100.0 * (cold[1].med - cold[0].med) / std::max(cold[0].med, 1e-3f));
     }
 
-    sc0.free(); sc1.free();
+    off_ops.free_sc(sc0);
+    opt_ops.free_sc(sc1);
     CK(cudaStreamDestroy(st));
     return 0;
 }
