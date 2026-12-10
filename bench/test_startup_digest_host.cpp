@@ -298,6 +298,10 @@ void test_fingerprint_invariance() {
              d.max_seq_pages = 4096u;
          }},
         {"enable_dspark off", [](StartupDigest& d) { d.config_flags &= ~kimi::kStartupConfigEnableDspark; }},
+        {"MLA mirror", [](StartupDigest& d) { d.config_flags |= kimi::kStartupConfigMlaMirror; }},
+        {"MLA mirror check", [](StartupDigest& d) {
+             d.config_flags |= kimi::kStartupConfigMlaMirror | kimi::kStartupConfigMlaMirrorCheck;
+         }},
         {"remote KV cache off", [](StartupDigest& d) { d.config_flags &= ~kimi::kStartupConfigRemoteKvCache; }},
         {"remote KV cache check", [](StartupDigest& d) {
              d.config_flags |= kimi::kStartupConfigRemoteKvCache | kimi::kStartupConfigRemoteKvCacheCheck;

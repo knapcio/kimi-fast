@@ -1090,7 +1090,19 @@ static int test_wide_verify() {
     return 0;
 }
 
+#if KIMI_MLA_LOCAL_MIRROR
+#include "test_mla_local_mirror.cuh"
+#endif
+
 int main(int argc, char** argv) {
+    if (argc == 2 && std::strcmp(argv[1], "--mla-mirror") == 0) {
+#if KIMI_MLA_LOCAL_MIRROR
+        return mirror_test::test();
+#else
+        std::fprintf(stderr, "--mla-mirror requires -DKIMI_MLA_LOCAL_MIRROR=1\n");
+        return 1;
+#endif
+    }
     if (argc == 2 && std::strcmp(argv[1], "--wide") == 0) return test_wide_verify();
     setvbuf(stdout, nullptr, _IONBF, 0);
     printf("=== libkimi_fast.so v8 Continuous Batching + Prefix Cache + 1M-3M Sharded KV Gate ===\n");

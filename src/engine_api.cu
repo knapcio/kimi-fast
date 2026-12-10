@@ -993,10 +993,13 @@ struct EngineInit {
                 }
                 // Additional draft memory since KIMIV807, including the larger batched workspace.
                 const uint64_t draft_growth = draft_head_bytes + (est_batch_spec ? (1ull << 20) : 0ull);
-                // KIMI_REMOTE_KV_CACHE: the C=1 KV cache pool and state live in the batch arena of a sharded mesh
-                // (BatchExecArena::rkv_wanted).
-                const uint64_t est_rkv     = (kimi::rkv::kEnabled && sc.world_size > 1u)
+                // Transport-only arena reservations count toward RAM clipping and are excluded from the NVMe key.
+                uint64_t est_rkv = (kimi::rkv::kEnabled && sc.world_size > 1u)
                     ? kimi::rkv::ArenaView::arena_bytes(uint32_t(eng->ctx_pools.size())) : 0ull;
+#if KIMI_MLA_LOCAL_MIRROR
+                if (sc.world_size > 1u && eng->max_context_tokens > kimi::mla_mirror::first_length)
+                    est_rkv += kimi::mla_mirror::bytes(uint32_t(eng->ctx_pools.size()));
+#endif
                 const uint64_t est_batch   = ((eng->sharded_kv || eng->max_concurrency > 1u) ? (280ull << 20) : (150ull << 20)) +
                                              (128ull << 20) +
                                              est_dsa_scr + est_batch_spec + sc.num_kda_layers * eng->wide_kda_extra_per_layer +
@@ -1215,6 +1218,10 @@ struct EngineInit {
         // wide-copy dispatch (copy_rows) even on ranks without a loaded drafter.
         local_d.config_flags = (cfg->enable_dspark != 0u) ? kimi::kStartupConfigEnableDspark : 0u;
         // Build switches that change the C=1 sharded pass's KV gather payloads (remote_kv_cache.h).
+#if KIMI_MLA_LOCAL_MIRROR
+        local_d.config_flags |= kimi::kStartupConfigMlaMirror;
+        if (KIMI_MLA_LOCAL_MIRROR_CHECK) local_d.config_flags |= kimi::kStartupConfigMlaMirrorCheck;
+#endif
         if (kimi::rkv::kEnabled) local_d.config_flags |= kimi::kStartupConfigRemoteKvCache;
         if (kimi::rkv::kCheck) local_d.config_flags |= kimi::kStartupConfigRemoteKvCacheCheck;
         if (kimi::rkv::kCheckCorrupt) local_d.config_flags |= kimi::kStartupConfigRemoteKvCacheCorrupt;
@@ -1583,6 +1590,10 @@ struct EngineInit {
                 session_cap = std::max<size_t>(session_cap, size_t(eng->seq_token_bound(0u)) + KIMI_MAX_DECODE_M);
             }
             if (host_ok) eng->session.reserve(session_cap);
+#if KIMI_MLA_LOCAL_MIRROR
+            if (host_ok && reserve_arena && eng->sharded_kv && eng->max_context_tokens > kimi::mla_mirror::first_length)
+                eng->reserve_mirror_host_state();
+#endif
         } catch (const std::bad_alloc&) {
             host_ok = false;
         }
@@ -4343,12 +4354,23 @@ struct C1DecodeStep {
                 !eng->mark_h2d_pinned(st)) {
                 return false;
             }
+#if KIMI_MLA_LOCAL_MIRROR
+            auto& ba = eng->batch_arena;
+            const bool append = kimi::mla_mirror::append_slice(ba.mirror_len, slice_pos, slice_cnt);
+#endif
             kimi::launch_c1_commit_staged_kv_to_sched(
                 eng->d_ctx_stage_mla_ptrs, eng->d_ctx_stage_dsa_ptrs,
                 eng->d_acc_path, sched_pt,
                 slice_pos, slice_cnt, n_mla,
                 eng->cfg.world_size, eng->cfg.rank, max_lp,
+#if KIMI_MLA_LOCAL_MIRROR
+                append ? ba.mirror : nullptr,
+#endif
                 mla_slab, dsa_slab, st);
+#if KIMI_MLA_LOCAL_MIRROR_CHECK
+            if (append && ba.mirror_len && eng->check_mirror_append(sched_pt, slice_pos, slice_cnt, st) != cudaSuccess)
+                return false;
+#endif
             return cudaGetLastError() == cudaSuccess;
         };
 
@@ -4531,7 +4553,7 @@ struct C1DecodeStep {
 // at most the C=1 mirror now holds this sequence's committed state, identically everywhere) and stays active. It may
 // be stepped again later, which repeats the reservation (it succeeds once pages or KDA slots are free), or released.
 // When the sequence has reached its context capacity the rejection repeats forever: release it.
-#if KIMI_REMOTE_KV_CACHE
+#if KIMI_REMOTE_KV_CACHE || KIMI_MLA_LOCAL_MIRROR
 // A C=1 decode step that failed after its sharded pass was launched may have failed on this rank only: stop the mesh
 // (as fail_c1_post_verify does) so that no later step runs with KV cache tickets that differ between ranks.
 static void c1_rkv_stop_mesh(void* ctx) {
@@ -4542,12 +4564,23 @@ static void c1_rkv_stop_mesh(void* ctx) {
 
 int32_t exec_batch_c1_fast_decode(kimi::KimiEngine* eng, uint32_t sid, KimiBatchSeqResult* out_res) {
     C1DecodeStep step{eng, sid, out_res};
-#if KIMI_REMOTE_KV_CACHE
-    // The sharded pass's KV cache continues only from this sequence's previous C=1 decode step (remote_kv_cache.h).
+#if KIMI_MLA_LOCAL_MIRROR
+    auto rkv_step = eng->begin_mirror_step(sid, c1_rkv_stop_mesh);
+#elif KIMI_REMOTE_KV_CACHE
     kimi::rkv::TicketStep rkv_step(eng->rkv_ticket, sid, &eng->c1_work_gen, c1_rkv_stop_mesh, eng);
+#endif
+#if KIMI_REMOTE_KV_CACHE || KIMI_MLA_LOCAL_MIRROR
     int32_t rc = step.prepare();
     if (rc == KIMI_BATCH_OK) rc = step.reserve();
+#if KIMI_MLA_LOCAL_MIRROR
+    // A peer may proceed from its metadata uploads straight to the first fill collective.
+    const bool mirrored = rc == KIMI_BATCH_OK && step.sharded_dyn_step && eng->mirror_active(sid, step.prev_pos);
+    if (mirrored) eng->rkv_ticket.arm_stop();
+#endif
     if (rc == KIMI_BATCH_OK) rc = step.verify_and_commit();
+#if KIMI_MLA_LOCAL_MIRROR_CHECK
+    if (rc == KIMI_BATCH_OK && mirrored && eng->mirror_report(false) != KIMI_FAST_OK) rc = KIMI_BATCH_ERR_CUDA;
+#endif
     rkv_step.finish(rc == KIMI_BATCH_OK);
     return rc;
 #else
@@ -4938,10 +4971,16 @@ int32_t exec_isolated_copy(kimi::KimiEngine* eng, uint32_t sid, uint32_t pos, Ki
     const uint32_t rows = eng->copy_rows(sid, SCHED_MAX_BATCH_ROWS);
     const auto t0 = std::chrono::steady_clock::now();
 #endif
+#if KIMI_MLA_LOCAL_MIRROR
+    auto ticket = eng->begin_mirror_step(sid, c1_rkv_stop_mesh);
+#endif
     int32_t rc = eng->exec_batched_forward_v8(&sid, 1, res);
     unwind.armed = false;
     // An asynchronous commit failure must never surface as accepted tokens.
     if (!release_borrowed_arena(eng) && rc == KIMI_BATCH_OK) rc = KIMI_BATCH_ERR_CUDA;
+#if KIMI_MLA_LOCAL_MIRROR
+    ticket.finish(rc == KIMI_BATCH_OK);
+#endif
     if (rc != KIMI_BATCH_OK) res->num_tokens = 0;
 #if KIMI_SPEC_STEP_LOG > 0
     if (eng->cfg.rank == 0u) {
@@ -5151,7 +5190,10 @@ int32_t exec_batch_step_local(
 // ownership state the others do not share.
 int32_t exec_batch_release_local(kimi::KimiEngine* eng, uint32_t seq_id) {
     if (!eng || !eng->sched) return KIMI_BATCH_ERR_STATE;
-#if KIMI_REMOTE_KV_CACHE
+#if KIMI_MLA_LOCAL_MIRROR_CHECK
+    if (eng->mirror_report(true) != KIMI_FAST_OK) return KIMI_BATCH_ERR_CUDA;
+#endif
+#if KIMI_REMOTE_KV_CACHE || KIMI_MLA_LOCAL_MIRROR
     eng->rkv_ticket.release(seq_id);  // its pages and its id may come back with other rows
 #endif
 #if KIMI_REMOTE_KV_CACHE_CHECK
