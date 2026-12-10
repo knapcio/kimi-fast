@@ -7,6 +7,10 @@
 #include "../comm_v5/prefill_reservation.h"
 #include <array>
 #endif
+#include "../src/packed_prefill.h"
+#if KIMI_PACKED_PREFILL
+#include "packed_roots.h"
+#endif
 
 #include <cstdio>
 #include <vector>
@@ -335,6 +339,81 @@ static void test_selected_waves() {
         for (uint32_t b = 0u; b <= 512u; b += 5u) {
             uint32_t bound = sched_v7_selected_wave_bound(a + b, 2u, 2u, peer);
             if (bound) CHECK((bound - 1u) / 256u == ((a > b ? a : b) - 1u) / 256u);
+}
+#endif
+
+#if KIMI_PACKED_PREFILL
+static void test_packed_roots() {
+    kimi::sched::KdaSlabPool pool;
+    pool.init(4);
+    uint32_t shared = pool.alloc_slot(), other = pool.alloc_slot();
+    pool.retain(shared, true);
+    pool.retain(shared);
+    uint32_t src[2] = {shared, shared}, dst[2]{}, clones;
+    auto plan = [&] { return kimi::sched::plan_packed_roots(pool, src, dst, clones); };
+    CHECK(plan() == SCHED_OK && clones == 2 && dst[0] == 2 && dst[1] == 3);
+    uint32_t held = pool.alloc_slot();
+    auto free = pool.free_list;
+    auto refs = pool.refcount;
+    CHECK(plan() == SCHED_ERR_ADMISSION && pool.free_list == free && pool.refcount == refs);
+    src[1] = other;
+    CHECK(plan() == SCHED_OK && clones == 1 && dst[0] == 3 && dst[1] == other);
+    src[0] = held;
+    CHECK(plan() == SCHED_OK && clones == 0 && dst[0] == held && dst[1] == other);
+}
+
+static void test_packed_page_map() {
+    kimi_prefill_v7::PackedPageMap<6, 256> map;
+    for (uint32_t i = 0; i < map.max_pages; ++i) map.pages[i] = 1001u + 19u * i;
+    auto owner = [](uint32_t page, uint32_t) { return page % 6u; };
+    for (uint32_t np : {128u, 65u, 1u}) {
+        const uint32_t start = (np - 1u) * 256u;
+        const uint32_t stride = map.partition(start, 255u, owner);
+        CHECK(stride == (np + 5u) / 6u);
+        uint32_t seen[6]{};
+        for (uint32_t lp = 0; lp < np; ++lp) {
+            const uint32_t rank = owner(map.pages[lp], lp);
+            CHECK(map.logical[rank * stride + seen[rank]++] == lp);
+        }
+        for (unsigned r = 0; r < 6; ++r) CHECK(map.counts[r] == seen[r]);
+        for (uint32_t i = 0; i < 255; ++i) {
+            CHECK(map.rows[i] == i && map.offsets[i] == i && map.dest[i] == map.pages[np - 1u]);
+        }
+    }
+    CHECK(map.partition(0, 0, owner) == 0);
+    CHECK(map.partition(32768, 1, owner) == 0);
+    CHECK(map.partition(0, 9, [](uint32_t, uint32_t) { return 6u; }) == 0);
+}
+
+static void test_packed_plan() {
+    using namespace kimi_prefill_v7;
+    CHECK(packed_pair_fits(1, 511, 512));
+    CHECK(packed_pair_fits(255, 255, 510));
+    CHECK(!packed_pair_fits(255, 255, 509));
+    CHECK(!packed_pair_fits(0, 9, 512));
+    CHECK(!packed_pair_fits(10, 0, 512));
+    CHECK(!packed_pair_fits(512, 10, 1024));
+    CHECK(!packed_pair_fits(10, UINT32_MAX, 512));
+    for (uint32_t n = 0; n <= 512; ++n) {
+        CHECK(packed_fresh_member(0, n, 256, 4096, 0, 0) == (n > 8 && n < 256));
+    }
+    CHECK(!packed_fresh_member(1, 9, 256, 4096, 0, 0));
+    CHECK(!packed_fresh_member(0, 9, 256, 8, 0, 0));
+    CHECK(!packed_fresh_member(0, 9, 256, 4096, 0.1f, 0));
+    CHECK(!packed_fresh_member(0, 9, 256, 4096, 0, 1));
+    CHECK(packed_cached_member(31744, 31744, 1, 256, 32768, 0, 0));
+    CHECK(packed_cached_member(32512, 32512, 255, 256, 32768, 0, 0));
+    CHECK(!packed_cached_member(31744, 31744, 256, 256, 32768, 0, 0));
+    CHECK(!packed_cached_member(31744, 31744, 25, 256, 31745, 0, 0));
+    CHECK(!packed_cached_member(31744, 30976, 25, 256, 32768, 0, 0));
+    CHECK(!packed_cached_member(31745, 31745, 25, 256, 32768, 0, 0));
+    CHECK(!packed_cached_member(16128, 16128, 25, 256, 32768, 0, 0));
+    CHECK(!packed_cached_member(32768, 32768, 1, 256, 65536, 0, 0));
+    CHECK(!packed_cached_member(UINT32_MAX, UINT32_MAX, 1, 256, UINT32_MAX, 0, 0));
+    for (uint32_t i = 0; i < 4; ++i) {
+        for (uint32_t j = 0; j < 4; ++j) {
+            uint32_t trace[4] = {i & 1u, i >> 1u, j & 1u, j >> 1u};
+            CHECK(packed_moe_needs_replay(trace) == ((i & ~j) != 0u));
         }
     }
 }
@@ -343,6 +422,12 @@ static void test_selected_waves() {
 int main() {
 #if KIMI_DSA_PERSIST_BOUNDS
     test_selected_waves();
+
+#endif
+#if KIMI_PACKED_PREFILL
+    test_packed_roots();
+    test_packed_plan();
+    test_packed_page_map();
 #endif
     test_aligned_starts_unchanged();
     test_unaligned_restarts_register_every_block();

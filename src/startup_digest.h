@@ -87,6 +87,9 @@ constexpr uint32_t kStartupConfigRemoteKvCacheCorrupt = 1u << 3;  // KIMI_REMOTE
 // other passes and collectives, but publishes the chunk plan's states, so it stays out of the NVMe fingerprint.
 constexpr uint32_t kStartupConfigOnePassForceRedo = 1u << 4;
 constexpr uint32_t kStartupConfigOnePassForceRedoShift = 16u;  // bits 16..31: its period N (1..65535)
+// KIMI_PACKED_PREFILL: paired expert pass and its control votes; the published states are those of separate
+// prefills (fallback replay), so it stays out of the NVMe fingerprint.
+constexpr uint32_t kStartupConfigPackedPrefill = 1u << 11;
 // Build switch KIMI_MOE_DOWN_Q1417: decode MoE Down sums in Q14.17 fixed point instead of FP32 partials. It changes
 // every MoE layer's decode output and so the committed KV / KDA states, so it also enters the NVMe fingerprint (as
 // sched_ready bit kStartupFingerprintMoeDownQ1417Bit of the fingerprint copy; no live sched_ready field uses it:

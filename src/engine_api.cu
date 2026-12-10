@@ -1,5 +1,6 @@
 // engine_api.cu — KimiEngine lifecycle/allocation, single-stream/batch dispatch & C ABI entrypoints
 #include "engine_state.h"
+#include "engine_ctrl.h"
 #include "spec_horizon.hpp"
 #include "dspark_passes.h"
 #include "../sched_v7/prefill_pick.h"
@@ -8,6 +9,9 @@
 static_assert(SCHED_V7_PLAN_PAGE_TOKENS == SCHED_PAGE_TOKENS, "prefill_plan.h assumes the scheduler page size");
 
 #include <memory>
+#if defined(KIMI_HAS_PREFILL_V7) && KIMI_PACKED_PREFILL
+#include "../sched_v7/packed_roots.h"
+#endif
 
 // Rank-0 trace of the first N speculative steps for draft A/Bs (`-DKIMI_SPEC_STEP_LOG=N`, default 0 = off): C=1
 // steps here (P2STEP / P2TREE), batched steps in engine_batch.cu (P2BSTEP / P2BTREE).
@@ -70,6 +74,9 @@ KimiEngine::~KimiEngine() {
     moe_dec_wht.release();
 #ifdef KIMI_HAS_PREFILL_V7
     pf_v7_ws.free();
+#if KIMI_PACKED_PREFILL
+    packed_pf_ws.free();
+#endif
     pf_replicas.free();
 #endif
     if (ctx_scratch_ok) {
@@ -1047,14 +1054,18 @@ struct EngineInit {
                 }
                 // Additional draft memory since KIMIV807, including the larger batched workspace.
                 const uint64_t draft_growth = draft_head_bytes + (est_batch_spec ? (1ull << 20) : 0ull);
-                // KIMI_REMOTE_KV_CACHE: the C=1 KV cache pool and state live in the batch arena of a sharded mesh
-                // (BatchExecArena::rkv_wanted).
-                const uint64_t est_rkv     = (kimi::rkv::kEnabled && sc.world_size > 1u)
-                    ? kimi::rkv::ArenaView::arena_bytes(uint32_t(eng->ctx_pools.size())) : 0ull;
+                // These reservations count against live admission. Exclude both
+                // from the historical pool size used in the disk fingerprint.
+                const uint64_t est_transport =
+#if defined(KIMI_HAS_PREFILL_V7) && KIMI_PACKED_PREFILL
+                    (eng->packed_prefill_enabled() ? (1544ull << 20) : 0ull) +
+#endif
+                    ((kimi::rkv::kEnabled && sc.world_size > 1u)
+                    ? kimi::rkv::ArenaView::arena_bytes(uint32_t(eng->ctx_pools.size())) : 0ull);
                 const uint64_t est_batch   = ((eng->sharded_kv || eng->max_concurrency > 1u) ? (280ull << 20) : (150ull << 20)) +
                                              (128ull << 20) +
                                              est_dsa_scr + est_batch_spec + sc.num_kda_layers * eng->wide_kda_extra_per_layer +
-                                             est_rkv
+                                             est_transport
 #if KIMI_UNION_BITMAP
                                              // the union bitmap's own allocation (BatchExecArena::uu_bm)
                                              + kimi::ubm::State::bytes(cfg->world_size, plan.gpu_kv_pages_allocated,
@@ -1110,9 +1121,9 @@ struct EngineInit {
                     cache_pool_tokens = kimi::startup_digest_cache_pool_tokens(
                         cache_pool_tokens, NODE_RAM_CEILING, est_total, base_fixed, draft_growth,
 #if defined(KIMI_HAS_PREFILL_V7) && KIMI_PREFILL_SUPERCHUNK
-                        est_rkv + est_down_check + super_growth,
+                        est_transport + est_down_check + super_growth,
 #else
-                        est_rkv + est_down_check,
+                        est_transport + est_down_check,
 #endif
                         per_local_page, sc.world_size, SCHED_PAGE_TOKENS);
                     sc.kv_phys_pages    = max_fit_pages;
@@ -1309,7 +1320,10 @@ struct EngineInit {
 #if defined(KIMI_HAS_PREFILL_V7) && KIMI_PREFILL_SKIP_PLACEHOLDER_ROWS
         local_d.config_flags |= kimi::startup_router_row_flags(KIMI_PREFILL_SKIP_PLACEHOLDER_ROWS,
                                                                KIMI_PREFILL_SKIP_PLACEHOLDER_ROWS_CHECK);
+
 #endif
+#if defined(KIMI_HAS_PREFILL_V7) && KIMI_PACKED_PREFILL
+        local_d.config_flags |= kimi::kStartupConfigPackedPrefill;#endif
         // Build switches that change the C=1 sharded pass's KV gather payloads (remote_kv_cache.h).
         if (kimi::rkv::kEnabled) local_d.config_flags |= kimi::kStartupConfigRemoteKvCache;
         if (kimi::rkv::kCheck) local_d.config_flags |= kimi::kStartupConfigRemoteKvCacheCheck;
@@ -1774,6 +1788,10 @@ struct EngineInit {
             if (rc != KIMI_FAST_OK) { delete eng; return rc; }
         }
 #endif
+#if defined(KIMI_HAS_PREFILL_V7) && KIMI_PACKED_PREFILL
+        // Votes 0 / 1 like the arena, before the optional DSA bounds widen the vote to 3 / 7.
+        if (ready && reserve_arena) ready = eng->reserve_packed_prefill();
+#endif
 #if defined(KIMI_HAS_PREFILL_V7) && KIMI_DSA_PERSIST_BOUNDS
         if (ready && bounds_fit && reserve_arena) {
             const cudaError_t rc = eng->pf_bounds.emplace().reserve(bound_page_capacity(), KIMI_NUM_MLA_LAYERS,
@@ -1903,25 +1921,7 @@ KimiFastStatus kimi_fast_init_v2(const KimiFastConfig* cfg, const KimiFastInitOp
 
 namespace {
 
-enum CtrlOp : uint32_t {
-    CTRL_PREFILL            = 1u,
-    CTRL_VERIFY             = 2u,
-    CTRL_COMMIT             = 3u,
-    CTRL_SHUTDOWN           = 4u,
-    CTRL_SET_SAMPLING       = 5u,
-    CTRL_BATCH_ACQUIRE      = 6u,
-    CTRL_BATCH_STEP         = 7u,
-    CTRL_BATCH_RELEASE      = 8u,
-    CTRL_SET_LOGPROBS       = 9u,
-    CTRL_BATCH_SET_LOGPROBS = 10u,
-};
-
-struct CtrlCmd {
-    uint32_t op;
-    uint32_t seq_id;
-    uint32_t count;
-    uint32_t start_pos;
-};
+using namespace kimi::ctrl;
 
 // Rank zero owns the copy proposal. All ranks enter the same target path even
 // when only rank zero has a corpus match. The small no-copy packet stays fixed.
@@ -5286,6 +5286,223 @@ int32_t run_prefill_slice(kimi::KimiEngine* eng, const uint32_t* active_seqs, ui
     return rc;
 }
 
+#if defined(KIMI_HAS_PREFILL_V7) && KIMI_PACKED_PREFILL
+struct PackedBatchMember {
+    kimi_prefill_v7::PrefillV7RunArgs args{};
+    CtxV6LayerPool pools[KIMI_NUM_MLA_LAYERS]{};
+    float* recurrent[KIMI_NUM_KDA_LAYERS]{};
+    __nv_bfloat16* conv[KIMI_NUM_KDA_LAYERS]{};
+    uint32_t root = SCHED_INVALID_SLOT;
+    uint32_t page = SCHED_INVALID_SLOT;
+    uint32_t token = 0u;
+
+    kimi::ShardedMlaV7Ctx ctx{};
+    kimi_prefill_v7::ShardedBulkKvArgs bulk{};
+    uint32_t rows{}, start{};
+
+    int32_t bind(kimi::KimiEngine& e, unsigned index, uint32_t sid) {
+        SchedSeqInfo info{};
+        uint32_t np = 0u;
+        auto& map = e.packed_maps[index];
+        const auto& m = e.batch_seqs[sid];
+        const uint32_t end = uint32_t(m.prompt_tokens.size());
+        start = m.prefill_pos;
+        rows = end - start;
+        if (sched_v7_seq_info(e.sched, sid, &info) != SCHED_OK || info.state != SCHED_SEQ_PREFILL ||
+            info.committed_pos != start || info.prefill_done != start || info.prompt_len != end ||
+            info.num_kv_pages != (end + SCHED_PAGE_TOKENS - 1u) / SCHED_PAGE_TOKENS ||
+            info.kda_root_slot == SCHED_INVALID_SLOT || info.num_kv_pages > map.max_pages ||
+            sched_v7_get_seq_pages_host(e.sched, sid, map.pages, map.max_pages, &np) != SCHED_OK ||
+            np != info.num_kv_pages) return KIMI_BATCH_ERR_STATE;
+        page = map.pages[np - 1u];  // global id of the private, as yet unwritten tail
+        if (page == SCHED_INVALID_SLOT) return KIMI_BATCH_ERR_STATE;
+        if (!start && !(page & SCHED_PAGE_REPL_BIT)) return KIMI_BATCH_ERR_ADMISSION;
+        const uint32_t local = sched_page_local_index(page, e.cfg.world_size);
+        if (local >= sched_v7_get_gpu_kv_pages_allocated(e.sched)) return KIMI_BATCH_ERR_STATE;
+        auto* mla = sched_v7_get_mla_kv_slab(e.sched);
+        auto* dsa = sched_v7_get_dsa_kv_slab(e.sched);
+        auto* kda = sched_v7_get_kda_state_slab(e.sched);
+        auto* hist = sched_v7_get_kda_conv_slab(e.sched);
+        if (!mla || !dsa || !kda || !hist || e.ctx_pools.size() > KIMI_NUM_MLA_LAYERS ||
+            e.kda_states.size() > KIMI_NUM_KDA_LAYERS) return KIMI_BATCH_ERR_STATE;
+        root = info.kda_root_slot;
+        if (!e.sched->seqs[sid].pending_spec_kda_slots.empty()) return KIMI_BATCH_ERR_STATE;
+        if (start) {
+            if (!e.bind_packed_bulk(sid, start, rows, map, index ? e.packed_pf_ws : e.pf_v7_ws, ctx, bulk, args))
+                return KIMI_BATCH_ERR_STATE;
+        } else {
+            for (size_t l = 0; l < e.ctx_pools.size(); ++l) {
+                const size_t row = (size_t(local) * e.ctx_pools.size() + l) * SCHED_PAGE_TOKENS;
+                pools[l].cfg.world_size = 1u;
+                pools[l].cfg.max_context = SCHED_PAGE_TOKENS;
+                pools[l].d_mla_pages = mla + row * 576u;
+                pools[l].d_dsa_pages = dsa + row * KIMI_IDX_DIM;
+            }
+            args.ctx_pools = pools;
+        }
+        args.layers = e.layers.data();
+        args.num_layers = e.num_layers;
+        args.embed_table = static_cast<const __nv_bfloat16*>(e.embed_buf.ptr);
+        args.w_lm_head = e.w_lm_head;
+        args.s_lm_head = e.s_lm_head;
+        args.final_norm = e.final_norm;
+        args.out_res_norm = e.out_res_norm;
+        args.out_res_proj = e.out_res_proj;
+        args.vocab_offset = e.vocab_offset;
+        args.vocab_count = e.vocab_count;
+        args.logits_local = e.logits_local;  // head scratch on main; each workspace owns its token readback
+        args.comm = e.comm;
+        args.comm_mem = &e.comm_mem;
+        args.dr_desc = &e.dr_desc;
+        args.decode_split_shared = e.opt_decode_split_shared;
+        args.stream_main = e.stream_main;
+        args.weights_v7_repacked = e.weights_v7_repacked;
+        args.opt_kda_inter48 = e.opt_kda_inter48 ? 1 : 0;
+        return KIMI_BATCH_OK;
+    }
+    void bind_root(kimi::KimiEngine& e) {
+        auto* kda = sched_v7_get_kda_state_slab(e.sched);
+        auto* hist = sched_v7_get_kda_conv_slab(e.sched);
+        for (size_t l = 0; l < e.kda_states.size(); ++l) {
+            const size_t slot = size_t(root) * e.kda_states.size() + l;
+            recurrent[l] = kda + slot * SCHED_KDA_STATE_FLOATS;
+            conv[l] = hist + slot * SCHED_KDA_CONV_ELEMS;
+        }
+        args.kda_states = recurrent;
+        args.conv_hist = conv;
+    }
+};
+
+bool can_pack_prefills(kimi::KimiEngine& e, const uint32_t* ids) {
+    if (!e.packed_prefill_enabled() || e.c1_mirror_seq_id != SCHED_INVALID_SEQ) return false;
+    uint32_t rows[2];
+    for (uint32_t i = 0; i < 2; ++i) {
+        const auto& m = e.batch_seqs[ids[i]];
+        rows[i] = uint32_t(m.prompt_tokens.size()) - m.prefill_pos;
+        if (m.in_decode) return false;
+        if (kimi_prefill_v7::packed_fresh_member(m.prefill_pos, rows[i], SCHED_PAGE_TOKENS, e.kv_cap,
+                                                 m.temp, m.top_logprobs)) continue;
+        // Both members must stay on the standalone full-prefix two-stage MLA
+        // path, including the original DSA slab and attention weight staging.
+        const uint32_t cap = std::min(e.pf_v7_ws.sh_tmp_cap, e.packed_pf_ws.sh_tmp_cap);
+        if (!kimi_prefill_v7::packed_cached_member(m.prefill_pos, m.prefix_hit_tokens, rows[i], SCHED_PAGE_TOKENS,
+                                                   cap, m.temp, m.top_logprobs)) return false;
+        if (e.comm_mem.prefill_peer_bytes < 256u * 1408u || e.pf_v7_ws.sh_tmp_dsa_cap < 4096u ||
+            e.packed_pf_ws.sh_tmp_dsa_cap < 4096u) return false;
+    }
+    return kimi_prefill_v7::packed_pair_fits(rows[0], rows[1], e.pf_v7_ws.cfg.max_chunk_m);
+}
+
+// The scheduler is single-threaded through publication. Stage copies in the next free
+// slots, leaving the free list and both sequence roots untouched on a declined forward.
+int32_t stage_packed_roots(kimi::KimiEngine& e, PackedBatchMember (&s)[2]) {
+    const uint32_t src[2] = {s[0].root, s[1].root};
+    uint32_t dst[2], clones;
+    auto rc = kimi::sched::plan_packed_roots(e.sched->kda_pool, src, dst, clones);
+    if (rc != SCHED_OK) return c1_map_sched_err(rc);
+    if (!e.sched->admission_fits(0u, clones)) return KIMI_BATCH_ERR_ADMISSION;
+    for (unsigned i = 0; i < 2; ++i) {
+        if (src[i] != dst[i] &&
+            sched_v7_launch_kda_slot_copy(e.sched, dst[i], src[i], e.stream_main) != SCHED_OK)
+            return KIMI_BATCH_ERR_CUDA;
+        s[i].root = dst[i];
+        s[i].bind_root(e);
+    }
+    return KIMI_BATCH_OK;
+}
+
+int32_t publish_packed_roots(kimi::KimiEngine& e, const uint32_t* ids, const PackedBatchMember (&s)[2]) {
+    uint32_t changed[2], slots[2], n = 0;
+    for (unsigned i = 0; i < 2; ++i) {
+        if (e.sched->seqs[ids[i]].kda_root_slot != s[i].root) {
+            changed[n] = ids[i];
+            slots[n++] = s[i].root;
+        }
+    }
+    if (!n) return KIMI_BATCH_OK;
+    bool ok = sched_v7_launch_pointer_swap_commit(e.sched, changed, slots, n, e.stream_main) == SCHED_OK;
+    ok = cudaStreamSynchronize(e.stream_main) == cudaSuccess && ok;
+    int32_t rc = agree_recoverable_status(&e, ok ? KIMI_BATCH_OK : KIMI_BATCH_ERR_CUDA);
+    if (rc != KIMI_BATCH_OK) return rc;
+    auto& pool = e.sched->kda_pool;
+    for (unsigned i = 0; i < n; ++i) {
+        auto& seq = e.sched->seqs[changed[i]];
+        // The stream fence covers the source read. The cached reference stays live.
+        pool.release_safe(seq.kda_root_slot, e.sched->completed_epoch);
+        seq.kda_root_slot = pool.alloc_slot(&seq.kda_root_gen);
+    }
+    return KIMI_BATCH_OK;
+}
+
+int32_t exec_packed_prefills(kimi::KimiEngine& e, const uint32_t* ids, KimiBatchSeqResult* results) {
+    PackedBatchMember s[2];
+    int32_t rc = e.wait_pending_side_commit(e.stream_main, true) ? KIMI_BATCH_OK : KIMI_BATCH_ERR_CUDA;
+    for (unsigned i = 0; i < 2 && rc == KIMI_BATCH_OK; ++i) {
+        const auto& m = e.batch_seqs[ids[i]];
+        rc = m.all_tokens.size() < m.all_tokens.capacity() ? s[i].bind(e, i, ids[i]) : KIMI_BATCH_ERR_STATE;
+    }
+    if (rc == KIMI_BATCH_OK && s[0].page == s[1].page) rc = KIMI_BATCH_ERR_STATE;
+    if (rc == KIMI_BATCH_OK) rc = stage_packed_roots(e, s);
+    if (cudaStreamSynchronize(e.stream_main) != cudaSuccess) rc = KIMI_BATCH_ERR_CUDA;
+    rc = agree_recoverable_status(&e, rc);
+    if (rc != KIMI_BATCH_OK) return rc;
+    auto member = [&](uint32_t i) -> kimi_prefill_v7::PackedPrefillMember {
+        const auto& tokens = e.batch_seqs[ids[i]].prompt_tokens;
+        return {i ? e.packed_pf_ws : e.pf_v7_ws, s[i].args, tokens.data() + s[i].start, s[i].rows,
+                s[i].start, true, &s[i].token};
+    };
+    bool unsupported = false;
+    auto status = kimi_prefill_v7::exec_packed_prefill_pair_v7(member(0), member(1), &unsupported);
+    if (unsupported) return KIMI_BATCH_ERR_ADMISSION;
+    if (status != KIMI_FAST_OK) {
+        // The private roots may already contain partial layers. Fail the mesh
+        // before any future step can reuse those roots.
+        kimi_comm_v5_inject_error(e.comm, COMM_V5_ERR_STOPPED);
+        return status == KIMI_FAST_ERR_RDMA ? KIMI_BATCH_ERR_RDMA : KIMI_BATCH_ERR_CUDA;
+    }
+    e.touch_c1_work();
+    e.invalidate_dspark_prime();
+    rc = publish_packed_roots(e, ids, s);
+    if (rc != KIMI_BATCH_OK) {
+        // A device indirection may have changed before a peer's swap failed.
+        kimi_comm_v5_inject_error(e.comm, COMM_V5_ERR_STOPPED);
+        kimi_comm_v5_close_ctrl(e.comm);
+        return rc;
+    }
+    // Both page maps cover these non-boundary advances. A partial page
+    // neither registers a prefix nor appends scheduler token storage.
+    for (unsigned i = 0; i < 2; ++i) {
+        if (sched_v7_c1_finalize_step(e.sched, ids[i], nullptr, s[i].rows, 1u, 0u, s[i].root, e.stream_main) != SCHED_OK) {
+            kimi_comm_v5_inject_error(e.comm, COMM_V5_ERR_STOPPED);
+            return KIMI_BATCH_ERR_STATE;
+        }
+    }
+    for (unsigned i = 0; i < 2; ++i) {
+        auto& m = e.batch_seqs[ids[i]];
+        e.prefill_chunk_committed(m, s[i].rows);
+        m.pf_waited = m.pf_deferred = 0u;
+        m.in_decode = true;
+        m.next_input_token = s[i].token;
+        ++m.generated;
+        m.all_tokens.push_back(s[i].token);
+        m.last_logprobs.clear();
+        if (results) {
+            auto& r = results[i];
+            r = {};
+            r.status = KIMI_BATCH_OK;
+            r.seq_id = ids[i];
+            r.num_tokens = 1u;
+            r.tokens[0] = s[i].token;
+            r.kv_pos = m.prefill_pos;
+            if (m.prefix_hit_tokens) r.flags |= KIMI_BATCH_RES_PREFIX_HIT;
+            if (m.max_tokens && m.generated >= m.max_tokens) r.flags |= KIMI_BATCH_RES_FINISHED;
+        }
+    }
+    e.conc_pf_dec_budget = e.conc_pf_short_rr = 0u;
+    return KIMI_BATCH_OK;
+}
+#endif
+
 int32_t exec_batch_step_local(
     kimi::KimiEngine* eng,
     const uint32_t* active_seqs, uint32_t n_active,
@@ -5368,6 +5585,12 @@ int32_t exec_batch_step_local(
                 }
             }
         }
+#if defined(KIMI_HAS_PREFILL_V7) && KIMI_PACKED_PREFILL
+        if (n_active == 2u && total_active == 2u && n_pf + n_short_pf == 2u && can_pack_prefills(*eng, active_seqs)) {
+            int32_t rc = exec_packed_prefills(*eng, active_seqs, out_results);
+            if (rc != KIMI_BATCH_ERR_ADMISSION) return rc;
+        }
+#endif
         // The prefill slice goes to the shortest remaining prompt unless one is overdue (sched_v7/prefill_pick.h): a
         // pure function of per-sequence state that is identical on every rank, whatever order active_seqs lists.
         const bool any_long_pf = n_pf > 0u;

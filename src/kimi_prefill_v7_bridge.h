@@ -13,6 +13,7 @@
 #pragma once
 
 #include "prefill_down_owner.h"
+#include "packed_prefill.h"
 #include "../include/kimi_fast.h"
 #include "../include/kimi_kernels.cuh"
 #include "../include/kimi_loader.h"
@@ -155,12 +156,26 @@ KimiFastStatus build_prefill_replicas(CommV5Handle* comm, const CommV5DevMem* me
                                       bool with_router, cudaStream_t st, PrefillReplicaSet& out);
 
 // Reusable GPU-local prefill workspace (pure cudaMalloc, lifetime-aliased, <= 1.50 GiB @ M=4096!)
+#if KIMI_PACKED_PREFILL
+// The clean trial selects a layer where every rank accepted the packed result.
+struct PackedMoeProbe {
+    uint32_t first_clean_layer = UINT32_MAX;
+    uint32_t target_layer = UINT32_MAX;
+    bool request_replay = false;
+    bool local_replay = false;
+    bool replayed = false;
+    uint32_t layers = 0;
+};
+#endif
 struct PrefillV7Workspace {
 #if KIMI_PREFILL_SUPERCHUNK_CHECK
     // Test observer of the ordered FP32 sum, before routed normalization and FP8 quantization.
     void* routed_observer = nullptr;
     void (*observe_routed)(void*, uint32_t layer, uint32_t pos, uint32_t pass_rows, bool fused,
                            const float*, uint32_t owner_rows, cudaStream_t) = nullptr;
+#endif
+#if KIMI_PACKED_PREFILL
+    PackedMoeProbe* packed_probe = nullptr;
 #endif
     bool            initialized = false;
     PrefillV7Config cfg{};
@@ -473,5 +488,34 @@ KimiFastStatus exec_prefill_chunk_v7(
     bool is_last_chunk,
     bool need_head,
     uint32_t* out_next_token);
+
+#if KIMI_PACKED_PREFILL
+// Each member owns a disjoint, preallocated workspace, writable state, KV pool
+// and output buffers. Both use the same model and main stream. On error discard
+// the private state of both members. The pair publishes lengths and tokens together.
+struct PackedPrefillMember {
+    PrefillV7Workspace& ws;
+    const PrefillV7RunArgs& args;
+    const uint32_t* tokens;
+    uint32_t rows;
+    uint32_t start;
+    bool need_head;
+    uint32_t* next_token;
+};
+
+// Each member uses either contiguous KV or a disjoint two-stage bulk sharded view.
+// An unsupported MLA dispatch sets unsupported before any sequence state is written.
+// The first workspace must fit both members' rows.
+KimiFastStatus exec_packed_prefill_pair_v7(const PackedPrefillMember& first,
+                                          const PackedPrefillMember& second, bool* unsupported = nullptr);
+
+// Both members' routed inputs are contiguous in ws.down_lat/topk_ids/topk_gates.
+// Output is ws.moe_f32 in the same row order. Call after routing and before any
+// consumer or ReduceScatter. All TP ranks must enter with the same row counts
+// and a live control handle. A local workspace uses a null control handle.
+KimiFastStatus exec_packed_moe_pair_v7(PrefillV7Workspace& ws, const kimi::LoadedLayer& layer,
+                                      uint32_t first, uint32_t second, cudaStream_t stream,
+                                      CommV5Handle* comm, bool* replayed = nullptr);
+#endif
 
 }  // namespace kimi_prefill_v7

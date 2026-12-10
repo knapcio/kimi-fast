@@ -126,9 +126,16 @@ NEED_BRIDGE := 1
 NEED_MESH := 1
 endif
 # KIMI_PREFILL_KDA_L2: test 21 runs whole layers through the production bridge, so the test also links the engine:
-# ENGINE_TEST_LINK, passed by ../Makefile test-unit-build (an archive of libkimi_fast's objects, then its libraries).
+# ENGINE_TEST_LINK, passed by ../Makefile test-unit-build (an archive of libkimi_fast's objects, then its libraries;
+# the reference objects above come first, so the archive only supplies what they leave undefined).
 ifeq ($(call kimi_switch_on,KIMI_PREFILL_KDA_L2),1)
 MESH_TEST_DEPS += ../src/kimi_prefill_v7_bridge.h $(firstword $(ENGINE_TEST_LINK))
+NEED_ENGINE := 1
+NEED_MESH := 1
+endif
+# KIMI_PACKED_PREFILL: test 22 (test_packed_prefill.cuh) runs packed and serial prefills through the engine bridge.
+ifeq ($(call kimi_switch_on,KIMI_PACKED_PREFILL),1)
+MESH_TEST_DEPS += test_packed_prefill.cuh ../src/kimi_prefill_v7_bridge.h $(firstword $(ENGINE_TEST_LINK))
 NEED_ENGINE := 1
 NEED_MESH := 1
 endif
@@ -164,7 +171,7 @@ endif
 build/test_prefill_v7: test_prefill_v7.cu test_moe_ab.cuh dense_mxfp8_v7.cuh kda_wy_v7.cuh dsa_tc_prefill_v7.cuh flash_mla_unabsorbed_v7.cuh ../include/kimi_postwht_pack.cuh \
                        build/libkimi_prefill_v7.a $(MOE_AB_OBJS) $(REF_CU_OBJS) $(REF_CPP_OBJS) $(MESH_TEST_OBJS) $(MESH_TEST_DEPS) $(FLAGS_STAMP) | build
 	@if [ "$(NEED_ENGINE)" = "1" ] && [ -z "$(strip $(ENGINE_TEST_LINK))" ]; then \
-		echo "test_prefill_v7 with KIMI_PREFILL_KDA_L2=1 links the engine: make 'EXTRA_CXXFLAGS=...' test-unit-build at the top level" >&2; \
+		echo "test_prefill_v7 with KIMI_PREFILL_KDA_L2=1 or KIMI_PACKED_PREFILL=1 links the engine: make 'EXTRA_CXXFLAGS=...' test-unit-build at the top level" >&2; \
 		exit 1; \
 	fi
 	$(NVCC) -O3 -std=c++17 -gencode arch=$(ARCH),code=$(CODE) -I. -I../include -I../kernels_v5 --expt-relaxed-constexpr \

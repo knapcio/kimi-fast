@@ -260,6 +260,23 @@ bool KimiEngine::ensure_pf_v7_ws() {
     return pf_v7_ws.alloc(pcfg);
 }
 
+#if KIMI_PACKED_PREFILL
+bool KimiEngine::reserve_packed_prefill() {
+    if (!packed_prefill_enabled()) return true;
+    if (!ensure_pf_v7_ws()) return false;
+    auto config = pf_v7_ws.cfg;
+    // Keep the GEMM staging capacity, MLA head grouping, and replica schedule
+    // of a standalone pass. The second member has its own sharded KV staging.
+    config.max_kv_len = std::min(config.max_kv_len, kimi_prefill_v7::packed_context_cap);
+    config.need_dspark_taps = false;
+    if (!packed_pf_ws.alloc(config)) return false;
+    packed_pf_ws.replicas = pf_v7_ws.replicas;
+    return packed_pf_ws.cfg.dsa_slab_m == config.dsa_slab_m &&
+           packed_pf_ws.dsa_sc.wave_cap_keys == pf_v7_ws.dsa_sc.wave_cap_keys &&
+           packed_pf_ws.w_stage_attn_bytes == pf_v7_ws.w_stage_attn_bytes;
+}
+#endif
+
 // High-throughput v7 Chunked Prefill (M <= 4096) via kimi_prefill_v7::exec_prefill_chunk_v7!
 KimiFastStatus KimiEngine::exec_prefill_v7_all(const uint32_t* tokens, uint32_t num_tokens, uint32_t start_pos,
                                                bool need_head_last, uint32_t* out_next_token,
@@ -849,21 +866,6 @@ KimiFastStatus KimiEngine::finish_prefill_chunk_v5(uint32_t M, uint32_t start_po
 // v8 Continuous Batching (C=1..16) + 1M-3M 6-Way Sharded BF16 KV + Prefix Cache
 
 #ifdef KIMI_HAS_PREFILL_V7
-struct ShardedMlaV7Ctx {
-    KimiEngine*     eng;
-    const uint32_t* seq_pages;
-    uint32_t        kv_world;
-    uint32_t        kv_rank;
-    uint32_t        include_staged;
-    uint32_t        n_mla_total;
-    uint32_t        max_local_kv_pages;
-    uint32_t        wave_m;
-    __nv_bfloat16*  dsa_slab;
-    const uint32_t* d_sh_pf_sr;
-    const uint32_t* d_sh_pf_pg;
-    const uint32_t* d_sh_pf_off;
-};
-
 static KimiFastStatus sharded_mla_v7_cb(
     void* user,
     uint32_t mla_idx,
@@ -1115,6 +1117,49 @@ static KimiFastStatus sharded_bulk_commit_cb(
     }
     return (cudaGetLastError() == cudaSuccess) ? KIMI_FAST_OK : KIMI_FAST_ERR_CUDA;
 }
+#if KIMI_PACKED_PREFILL
+bool KimiEngine::bind_packed_bulk(uint32_t sid, uint32_t start, uint32_t rows, PackedPageMap& map,
+                                  kimi_prefill_v7::PrefillV7Workspace& ws, ShardedMlaV7Ctx& ctx,
+                                  kimi_prefill_v7::ShardedBulkKvArgs& bulk, kimi_prefill_v7::PrefillV7RunArgs& args) {
+    const uint32_t world = cfg.world_size;
+    if (world != KIMI_TP_RANKS || !ws.d_sh_bulk_rank_lps || !ws.d_sh_bulk_rank_cnts) return false;
+    const uint32_t local_cap = sched_v7_get_gpu_kv_pages_allocated(sched);
+    const uint32_t stride = map.partition(start, rows, [&](uint32_t gp, uint32_t lp) {
+        return gp == SCHED_INVALID_SLOT || sched_page_local_index(gp, world) >= local_cap
+            ? world : sched_page_owner(gp, lp, world);
+    });
+    if (!stride) return false;
+    auto upload = [&](uint32_t* dst, const uint32_t* src, uint32_t n) {
+        return cudaMemcpyAsync(dst, src, size_t(n) * sizeof(uint32_t), cudaMemcpyHostToDevice, stream_main) == cudaSuccess;
+    };
+    if (!upload(ws.d_sh_bulk_rank_lps, map.logical, world * stride) ||
+        !upload(ws.d_sh_bulk_rank_cnts, map.counts, world) || !upload(ws.d_sh_pf_sr, map.rows, rows) ||
+        !upload(ws.d_sh_pf_pg, map.dest, rows) || !upload(ws.d_sh_pf_off, map.offsets, rows)) return false;
+    ctx.eng = this;
+    ctx.kv_world = world;
+    ctx.kv_rank = cfg.rank;
+    ctx.max_local_kv_pages = sched_v7_get_gpu_kv_pages_allocated(sched);
+    ctx.n_mla_total = uint32_t(ctx_pools.size());
+    ctx.dsa_slab = sched_v7_get_dsa_kv_slab(sched);
+    ctx.d_sh_pf_sr = ws.d_sh_pf_sr;
+    ctx.d_sh_pf_pg = ws.d_sh_pf_pg;
+    ctx.d_sh_pf_off = ws.d_sh_pf_off;
+    bulk.user = &ctx;
+    bulk.layer_view_fn = sharded_bulk_layer_view_cb;
+    bulk.commit_fn = sharded_bulk_commit_cb;
+    bulk.seq_gpages_dev = sched_v7_get_seq_page_table_dev(sched, sid);
+    bulk.rank_lps_dev = ws.d_sh_bulk_rank_lps;
+    bulk.rank_own_cnts_dev = ws.d_sh_bulk_rank_cnts;
+    bulk.max_own_stride = bulk.max_own_pages = stride;
+    bulk.max_local_pages = ctx.max_local_kv_pages;
+    // The pair checks two-stage dispatch for every MLA layer before entering
+    // any forward. The callback's single-sequence batch arena is never used.
+    args.sharded_mla_fn = sharded_mla_v7_cb;
+    args.sharded_mla_user = &ctx;
+    args.sharded_bulk_kv = &bulk;
+    return bulk.seq_gpages_dev != nullptr;
+}
+#endif
 #endif
 
 // High-Speed Chunked Sharded Prefill Directly Over 6-Way Sharded sched_v7 KV!

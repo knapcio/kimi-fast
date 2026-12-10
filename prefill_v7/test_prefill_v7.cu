@@ -28,6 +28,8 @@
 //  20. Persistent DSA bounds: paged TC scoring vs packed shards and the stage-2 MLA gathers on a single-GPU mesh
 //      (KIMI_DSA_PERSIST_BOUNDS=1 builds only; no model files): `test_prefill_v7 [<model_dir>] 20`; the default
 //      suite of such a build runs it first
+//  22. Two packed prefill tails vs two standalone forwards (KDA, MLA, DSA, conv state, outputs, fallback replay;
+//      KIMI_PACKED_PREFILL=1 builds only): `test_prefill_v7 <model_dir> 22 [full]` (full = all 93 layers)
 #include "dense_mxfp8_v7.cuh"
 #include "../src/prefill_down_owner.h"
 #include "kda_wy_v7.cuh"
@@ -6360,6 +6362,9 @@ static bool prefill_selector_known(int argc, char** argv) {
     if (argc <= 2) return true;
     const std::string s = argv[2];
     if (s == "11") return argc <= 4;  // 11 [routes.u32]
+#if KIMI_PACKED_PREFILL
+    if (s == "22") return argc <= 3 || std::string(argv[3]) == "full";  // 22 [full]
+#endif
     if (argc > 3) return false;
     if (s == "10" || s == "12" || s == "13" || s == "14" || s == "16" || s == "ab") return true;
 #if KIMI_PREFILL_DOWN_OWNER_ROWS
@@ -6382,14 +6387,22 @@ static bool prefill_selector_known(int argc, char** argv) {
 
 }  // namespace
 
+#if KIMI_PACKED_PREFILL
+#include "test_packed_prefill.cuh"
+#endif
+
 int main(int argc, char** argv) {
     std::string model_dir = "/path/to/models/Kimi-K3.1-Pro-exlr8-k1p5";
     if (argc > 1) model_dir = argv[1];
-
     if (!prefill_selector_known(argc, argv)) {
         std::fprintf(stderr, "Unavailable prefill test selector: %s\n", argv[2]);
         return 2;
     }
+#if KIMI_PACKED_PREFILL
+    if (argc > 2 && std::strcmp(argv[2], "22") == 0) {
+        return test_packed_prefill(model_dir, argc > 3 && std::strcmp(argv[3], "full") == 0) ? 0 : 1;
+    }
+#endif
 #if KIMI_DSA_PERSIST_BOUNDS
     // Test 20 needs no model files: `test_prefill_v7 20` or `test_prefill_v7 <model_dir> 20`; the default suite of
     // this build runs it first.
