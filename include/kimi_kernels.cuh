@@ -642,7 +642,7 @@ void launch_moe_decode_extract_mags(const uint8_t* moe_blobs, __half* mags, cuda
 // Changes wide-step MoE arithmetic to match narrow factored MoE, so it sets StartupDigest use_prefill_v7 bit 4,
 // which the NVMe fingerprint keeps.
 #ifndef KIMI_WIDE_DECODE_FAST
-#define KIMI_WIDE_DECODE_FAST 1
+#define KIMI_WIDE_DECODE_FAST 0
 #endif
 #if !(KIMI_WIDE_DECODE_FAST == 0 || KIMI_WIDE_DECODE_FAST == 1)
 #error "KIMI_WIDE_DECODE_FAST must be 0 or 1"
