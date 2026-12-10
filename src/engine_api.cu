@@ -1000,7 +1000,14 @@ struct EngineInit {
                 const uint64_t est_batch   = ((eng->sharded_kv || eng->max_concurrency > 1u) ? (280ull << 20) : (150ull << 20)) +
                                              (128ull << 20) +
                                              est_dsa_scr + est_batch_spec + sc.num_kda_layers * eng->wide_kda_extra_per_layer +
-                                             est_rkv;
+                                             est_rkv
+#if KIMI_UNION_BITMAP
+                                             // the union bitmap's own allocation (BatchExecArena::uu_bm)
+                                             + kimi::ubm::State::bytes(cfg->world_size, plan.gpu_kv_pages_allocated,
+                                                                       kimi::BatchExecArena::MAX_B, KIMI_IDX_KEEP,
+                                                                       CTX_V6_MAX_TREE_M * KIMI_IDX_KEEP)
+#endif
+                                             ;
                 const uint64_t est_sched   = plan.mla_kv_slab_bytes + plan.dsa_kv_slab_bytes +
                                              plan.kda_slab_bytes + plan.arena_and_tables_bytes +
                                              uint64_t(plan.gpu_kv_pages_allocated) * plan.local_bounds_page_bytes;
@@ -5157,6 +5164,9 @@ int32_t exec_batch_release_local(kimi::KimiEngine* eng, uint32_t seq_id) {
 #if KIMI_REMOTE_KV_CACHE_CHECK
     if (eng->rkv_check_report("release", true) != KIMI_FAST_OK) return KIMI_BATCH_ERR_CUDA;
 #endif
+#if KIMI_UNION_BITMAP_CHECK || KIMI_KDA_LINEAR_FAST_CHECK
+    if (eng->decode_check_report("release", true) != KIMI_FAST_OK) return KIMI_BATCH_ERR_CUDA;
+#endif
     if (seq_id >= SCHED_MAX_SEQS || !eng->batch_seqs[seq_id].active) return KIMI_BATCH_ERR_NOT_FOUND;
 #if KIMI_UU_OVERLAP_PROBE
     kimi::uu_overlap_probe_release(eng->cfg.rank, seq_id);
@@ -5474,6 +5484,9 @@ KimiFastStatus kimi_fast_run_follower(KimiFastHandle* h) {
                 return KIMI_FAST_ERR_RDMA;
             }
             int32_t brc = step_status_after_fault(eng, exec_batch_step_local(eng, sids, n_act, nullptr));
+#if KIMI_UNION_BITMAP_CHECK || KIMI_KDA_LINEAR_FAST_CHECK
+            if (brc == KIMI_BATCH_OK && eng->decode_check_report("step", false) != KIMI_FAST_OK) brc = KIMI_BATCH_ERR_CUDA;
+#endif
             if (brc != KIMI_BATCH_OK && brc != KIMI_BATCH_ERR_ADMISSION) {
                 std::fprintf(stderr, "[kimi_fast r%u] follower CTRL_BATCH_STEP failed: brc=%d (n_act=%u s0=%u cuda=%s)\n",
                              eng->cfg.rank, brc, n_act, sids[0], cudaGetErrorString(cudaPeekAtLastError()));
@@ -5647,6 +5660,9 @@ int32_t kimi_fast_batch_step_wide(
     if (eng->cfg.rank == 0u && eng->has_ctrl && !broadcast_batch_step(*eng, active_seqs, n_active))
         return KIMI_BATCH_ERR_RDMA;
     int32_t rc = step_status_after_fault(eng, exec_batch_step_local(eng, active_seqs, n_active, out_results));
+#if KIMI_UNION_BITMAP_CHECK || KIMI_KDA_LINEAR_FAST_CHECK
+    if (rc == KIMI_BATCH_OK && eng->decode_check_report("step", false) != KIMI_FAST_OK) rc = KIMI_BATCH_ERR_CUDA;
+#endif
     if (rc == KIMI_BATCH_OK && tail) {
         for (uint32_t i = 0; i < n_active; ++i) {
             uint32_t count = out_results[i].num_tokens;

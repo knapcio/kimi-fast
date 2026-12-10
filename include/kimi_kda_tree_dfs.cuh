@@ -21,6 +21,23 @@
 // Phase 1 (conv + SiLU + L2 norm + decay) batches the per-node block reductions: one barrier
 // pair for all nodes instead of five barriers per node, with every reduction kept in the same
 // lane/warp order as tree_forward.
+//
+// Linear chains (KIMI_KDA_LINEAR_FAST=1, default 0): when every row's parent is the previous row,
+// warp 0 detects it with one vote and writes the op list the scheduler produces for a chain
+// (EMIT 0, ..., EMIT M-1) instead of running the scheduler. Same ops, so the same bits.
+// KIMI_KDA_LINEAR_FAST_CHECK=1 (requires the switch) also runs the scheduler on chains and counts
+// differing op lists ("[kda-linear-check]" lines, src/engine_batch.cu).
+#ifndef KIMI_KDA_LINEAR_FAST
+#define KIMI_KDA_LINEAR_FAST 0
+#endif
+#ifndef KIMI_KDA_LINEAR_FAST_CHECK
+#define KIMI_KDA_LINEAR_FAST_CHECK 0
+#endif
+static_assert((KIMI_KDA_LINEAR_FAST) == 0 || (KIMI_KDA_LINEAR_FAST) == 1, "KIMI_KDA_LINEAR_FAST must be 0 or 1");
+static_assert((KIMI_KDA_LINEAR_FAST_CHECK) == 0 || (KIMI_KDA_LINEAR_FAST_CHECK) == 1,
+              "KIMI_KDA_LINEAR_FAST_CHECK must be 0 or 1");
+static_assert((KIMI_KDA_LINEAR_FAST_CHECK) == 0 || (KIMI_KDA_LINEAR_FAST) == 1,
+              "KIMI_KDA_LINEAR_FAST_CHECK requires KIMI_KDA_LINEAR_FAST=1");
 
 namespace kimi::kda_detail {
 
@@ -211,6 +228,59 @@ __device__ __forceinline__ void dfs_build_schedule(DfsShared& sm, uint32_t M, ui
         }
     }
     sm.n_ops = (n < DFS_MAX_OPS) ? n : DFS_MAX_OPS;
+}
+
+// Schedule forms: the scheduler on thread 0, the chain fast path, or both with a comparison.
+enum : uint32_t { DFS_SCHED_BUILD = 0u, DFS_SCHED_LINEAR = 1u, DFS_SCHED_CHECK = 2u };
+static constexpr uint32_t DFS_SCHED_DEFAULT =
+    KIMI_KDA_LINEAR_FAST_CHECK ? DFS_SCHED_CHECK : (KIMI_KDA_LINEAR_FAST ? DFS_SCHED_LINEAR : DFS_SCHED_BUILD);
+
+// Warp 0: true when rows 1..M-1 each hang off the previous row (row 0 always hangs off the root).
+__device__ __forceinline__ bool dfs_is_chain(const DfsShared& sm, uint32_t M) {
+    const uint32_t lane = threadIdx.x & 31u;
+    const bool link = (lane == 0u) || (lane >= M) || (sm.par[lane] == int32_t(lane) - 1);
+    return __all_sync(0xFFFFFFFFu, link);
+}
+
+// Warp 0: the scheduler's op list for a chain. Each node is its parent's only (last) child, so the
+// scheduler emits every node destructively in row order and never saves, restores or replays.
+__device__ __forceinline__ void dfs_emit_chain(DfsShared& sm, uint32_t M) {
+    const uint32_t lane = threadIdx.x & 31u;
+    if (lane < M) sm.ops[lane] = static_cast<uint8_t>((DFS_OP_EMIT << 4u) | lane);
+    if (lane == 0u) sm.n_ops = M;
+}
+
+#if KIMI_KDA_LINEAR_FAST_CHECK
+// Check build counters ([0] schedules (CTA 0 of each launch), [1] chains among them, [2] CTAs whose
+// scheduler output differs from the chain op list), one set per translation unit.
+static __device__ unsigned long long g_dfs_linear_check[4];
+
+static inline bool dfs_linear_check_read(unsigned long long* out) {
+    return cudaMemcpyFromSymbol(out, g_dfs_linear_check, sizeof(g_dfs_linear_check)) == cudaSuccess;
+}
+#endif
+
+// Warp 0: the scheduler, then on a chain the comparison with the chain op list, which is then used.
+__device__ __forceinline__ void dfs_schedule_checked(DfsShared& sm, uint32_t M, uint32_t nslots) {
+    const uint32_t lane = threadIdx.x & 31u;
+    const bool chain = dfs_is_chain(sm, M);
+    if (lane == 0u) dfs_build_schedule(sm, M, nslots);
+    __syncwarp();
+    bool differs = chain && lane < M && sm.ops[lane] != static_cast<uint8_t>((DFS_OP_EMIT << 4u) | lane);
+    differs = __any_sync(0xFFFFFFFFu, differs || (chain && lane == 0u && sm.n_ops != M));
+    __syncwarp();
+    if (chain) dfs_emit_chain(sm, M);
+#if KIMI_KDA_LINEAR_FAST_CHECK
+    if (lane == 0u) {
+        if (blockIdx.x == 0u && blockIdx.y == 0u) {
+            atomicAdd(&g_dfs_linear_check[0], 1ull);
+            if (chain) atomicAdd(&g_dfs_linear_check[1], 1ull);
+        }
+        if (differs) atomicAdd(&g_dfs_linear_check[2], 1ull);
+    }
+#else
+    (void)differs;
+#endif
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -450,8 +520,10 @@ __device__ __forceinline__ void dfs_run(DfsShared& sm, float* ck_base, const flo
 // Full forward for one (value slice, head) CTA. Requires 1 <= M <= KIMI_MAX_DECODE_M and
 // blockDim.x == 128. Valid parents satisfy 0 <= p < r; anything else attaches to the root
 // (identical to tree_forward's conv-history and path rules for topologically ordered trees).
-__device__ __forceinline__ void tree_dfs_forward(DfsShared& sm, float* ck_base, uint32_t nslots,
-                                                 const KdaTreeIo& io, uint32_t M, uint32_t vs, uint32_t h) {
+// Sched selects the schedule form (DFS_SCHED_*); every form yields the same op list.
+template <uint32_t Sched>
+__device__ __forceinline__ void tree_dfs_forward_with(DfsShared& sm, float* ck_base, uint32_t nslots,
+                                                      const KdaTreeIo& io, uint32_t M, uint32_t vs, uint32_t h) {
     const uint32_t tid = threadIdx.x;
     const uint32_t v0 = vs * DFS_VW;
     const uint32_t vw = (KIMI_HEAD_DIM - v0 < DFS_VW) ? (KIMI_HEAD_DIM - v0) : DFS_VW;
@@ -461,9 +533,23 @@ __device__ __forceinline__ void tree_dfs_forward(DfsShared& sm, float* ck_base, 
         sm.par[tid] = (p >= 0 && p < int32_t(tid)) ? p : -1;
     }
     __syncthreads();
-    if (tid == 0u) dfs_build_schedule(sm, M, nslots);  // overlaps with warps 1..3 starting phase 1
+    if constexpr (Sched == DFS_SCHED_BUILD) {
+        if (tid == 0u) dfs_build_schedule(sm, M, nslots);  // overlaps with warps 1..3 starting phase 1
+    } else if constexpr (Sched == DFS_SCHED_LINEAR) {
+        if (tid < 32u) {
+            if (dfs_is_chain(sm, M)) dfs_emit_chain(sm, M);
+            else if (tid == 0u) dfs_build_schedule(sm, M, nslots);
+        }
+    } else {
+        if (tid < 32u) dfs_schedule_checked(sm, M, nslots);
+    }
     dfs_prepare_nodes(sm, io, M, h, v0, vw, vs == 0u);
     dfs_run(sm, ck_base, io.state + uint64_t(h) * 16384u, io.y_f32, h, v0, vw);
+}
+
+__device__ __forceinline__ void tree_dfs_forward(DfsShared& sm, float* ck_base, uint32_t nslots,
+                                                 const KdaTreeIo& io, uint32_t M, uint32_t vs, uint32_t h) {
+    tree_dfs_forward_with<DFS_SCHED_DEFAULT>(sm, ck_base, nslots, io, M, vs, h);
 }
 
 // ---------------------------------------------------------------------------------------------

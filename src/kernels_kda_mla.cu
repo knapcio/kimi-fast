@@ -2648,4 +2648,9 @@ void launch_broadcast_shared_kv_with_staged(
         d_out_gathered_kv, d_out_counts);
 }
 
+#if KIMI_KDA_LINEAR_FAST_CHECK
+// Check build: this translation unit's linear-schedule counters (kimi_kda_tree_dfs.cuh).
+bool kda_linear_check_read_decode(unsigned long long* out) { return kda_detail::dfs_linear_check_read(out); }
+#endif
+
 }  // namespace kimi

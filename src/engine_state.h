@@ -11,6 +11,7 @@
 #include "z2b_boot.h"
 #include "startup_digest.h"
 #include "remote_kv_cache.h"
+#include "uu_bitmap.h"
 #include "kimi_turbo.cuh"
 #include "kimi_dspark_tree.h"
 #include "kimi_spec_boost_v7.h"
@@ -520,6 +521,13 @@ struct BatchExecArena {
     // rkv_wanted is set by the engine before alloc (a sharded multi-rank mesh, where the C=1 sharded pass runs).
     rkv::ArenaView rkv;
     bool           rkv_wanted = false;
+#endif
+#if KIMI_UNION_BITMAP
+    // Bitmap form of the union (uu_bitmap.h): its own allocation, only in an arena of its own. The engine sets the
+    // pool's local pages per owner and first replicated local index before alloc (0 = no bitmap).
+    ubm::State uu_bm;
+    uint32_t   uu_bm_local_pages = 0u;
+    uint32_t   uu_bm_repl_base   = 0u;
 #endif
     void*          dspark_taps_ptr = nullptr;     // 13.1 MiB slab, reserved at startup (0 B when KIMI_FAST_BATCH_SPEC=0)
     __nv_bfloat16* dspark_taps     = nullptr;     // [5, 16, 7168] BF16 (1.09 MiB)
@@ -1427,6 +1435,14 @@ struct KimiEngine {
         const uint32_t* d_in_slots, const uint32_t* d_in_counts,
         const uint32_t* d_seq_row_starts, cudaStream_t st,
         const uint32_t* d_ancestor_mask);
+#if KIMI_UNION_BITMAP
+    // launch_uu_union's bitmap form (uu_union.cuh), taken when the arena holds the bitmap.
+    void launch_uu_union_bitmap_rows(
+        uint32_t r0, uint32_t n_rows, uint32_t row_base,
+        const uint32_t* d_in_slots, const uint32_t* d_in_counts,
+        const uint32_t* d_seq_row_starts, cudaStream_t st,
+        const uint32_t* d_ancestor_mask);
+#endif
 #if KIMI_REMOTE_KV_CACHE
     // C=1 sharded pass: union, cache plan, gather of the misses into the pool and remap translation (one MLA layer).
     cudaError_t launch_uu_delta_kv(
@@ -1438,6 +1454,12 @@ struct KimiEngine {
     // Check build: waits for the stream and prints the device check counters (src/engine_batch.cu). Fails (and
     // stops the mesh) when the counters cannot be read.
     KimiFastStatus rkv_check_report(const char* why, bool force);
+#endif
+#if KIMI_UNION_BITMAP_CHECK || KIMI_KDA_LINEAR_FAST_CHECK
+    // Check builds of the union bitmap / linear KDA schedule: waits for the stream and prints the device counters
+    // after the first step, every 64 steps, on every new mismatch and when `force` is set. Fails (and stops the
+    // mesh) when the counters cannot be read.
+    KimiFastStatus decode_check_report(const char* why, bool force);
 #endif
     bool sync_kda_slot_to_engine(uint32_t slot, cudaStream_t st);
     bool sync_engine_to_kda_slot(uint32_t slot, cudaStream_t st);

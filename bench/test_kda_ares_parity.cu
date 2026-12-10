@@ -3,7 +3,11 @@
 //      pre-K-2a 64-CTA per-path kernel + separate o_norm launch (KdaTreeImpl::Paths64).
 //   2. 7-CTA cluster AttnRes (AttnResImpl::Auto) against the 448-thread kernel (Legacy). Auto
 //      selects the cluster only for <= 6 launched rows (42 CTAs, one wave on 48 SMs).
+//   3. Tree-DFS schedule forms (KIMI_KDA_LINEAR_FAST): the chain op list against the scheduler's
+//      on every topology, and the whole kernel with either form on every topology; then graph timing
+//      of both forms (median of 11 replays after 3 warm-ups) on chains and one branched tree.
 // Every comparison is byte-for-byte (0 ULP). Needs one GPU; no model weights.
+#include <algorithm>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -11,6 +15,7 @@
 #include <vector>
 #include <cuda_runtime.h>
 #include "kimi_kernels.cuh"
+#include "kimi_kda_tree.cuh"
 
 using namespace kimi;
 
@@ -276,6 +281,217 @@ bool test_kda_parity(cudaStream_t st) {
 }
 
 // ------------------------------------------------------------------------------------------
+// Tree-DFS schedule forms (KIMI_KDA_LINEAR_FAST)
+// ------------------------------------------------------------------------------------------
+constexpr uint32_t OPS_REC = 1u + kda_detail::DFS_MAX_OPS;  // n_ops, ops
+
+// One warp: the scheduler's op list into out[0], the chain op list (when the vote finds a chain)
+// into out[OPS_REC]; out[2 * OPS_REC] = 1 for a chain. parents == nullptr is the explicit-M chain.
+__global__ void dfs_schedule_forms_kernel(const int32_t* parents, uint32_t M, uint32_t nslots, uint8_t* out) {
+    __shared__ kda_detail::DfsShared sm;
+    const uint32_t lane = threadIdx.x;
+    if (lane < M) {
+        const int32_t p = parents ? parents[lane] : (int32_t(lane) - 1);
+        sm.par[lane] = (p >= 0 && p < int32_t(lane)) ? p : -1;
+    }
+    __syncwarp();
+    if (lane == 0u) kda_detail::dfs_build_schedule(sm, M, nslots);
+    __syncwarp();
+    for (uint32_t i = lane; i < OPS_REC; i += 32u) out[i] = i ? sm.ops[i - 1u] : uint8_t(sm.n_ops);
+    __syncwarp();
+    for (uint32_t i = lane; i < kda_detail::DFS_MAX_OPS; i += 32u) sm.ops[i] = 0xEEu;
+    if (lane == 0u) sm.n_ops = 0xEEu;
+    __syncwarp();
+    const bool chain = kda_detail::dfs_is_chain(sm, M);
+    if (chain) kda_detail::dfs_emit_chain(sm, M);
+    __syncwarp();
+    for (uint32_t i = lane; i < OPS_REC; i += 32u) out[OPS_REC + i] = i ? sm.ops[i - 1u] : uint8_t(sm.n_ops);
+    if (lane == 0u) out[2u * OPS_REC] = chain ? 1u : 0u;
+}
+
+bool host_is_chain(const std::vector<int32_t>& par) {
+    for (size_t r = 1; r < par.size(); r++) {
+        if (par[r] != int32_t(r) - 1) return false;
+    }
+    return true;
+}
+
+// Every topology (and the explicit-M chains), 0 and 2 checkpoint slots: the vote finds exactly the
+// chains, and on a chain the two op lists are equal byte for byte.
+bool test_dfs_schedule_ops(cudaStream_t st) {
+    auto topo = kda_topologies();
+    for (uint32_t m = 2; m <= R; m++) {  // one broken link per chain position
+        for (uint32_t bad = 1; bad < m; bad++) {
+            std::vector<int32_t> p(m);
+            for (uint32_t r = 0; r < m; r++) p[r] = int32_t(r) - 1;
+            p[bad] = (bad >= 2u) ? int32_t(bad) - 2 : -1;
+            topo.push_back(p);
+        }
+    }
+    Dev<int32_t> par;
+    par.alloc(R);
+    Dev<uint8_t> out;
+    out.alloc(2u * OPS_REC + 1u);
+    uint32_t cases = 0, chains = 0;
+    for (size_t t = 0; t <= topo.size(); t++) {
+        const bool explicit_m = (t == topo.size());
+        for (uint32_t m = explicit_m ? 1u : uint32_t(topo[t].size()); m <= (explicit_m ? R : topo[t].size()); m++) {
+            std::vector<int32_t> p = explicit_m ? std::vector<int32_t>() : topo[t];
+            if (!explicit_m) {
+                std::vector<int32_t> padded(R, -1);
+                std::copy(p.begin(), p.end(), padded.begin());
+                par.up(padded, st);
+            }
+            for (uint32_t slots : {0u, 2u}) {
+                dfs_schedule_forms_kernel<<<1, 32, 0, st>>>(explicit_m ? nullptr : par.p, m, slots, out.p);
+                CK(cudaGetLastError());
+                CK(cudaStreamSynchronize(st));
+                const auto h = out.down(2u * OPS_REC + 1u);
+                const bool want_chain = explicit_m || host_is_chain(p);
+                const bool chain = h[2u * OPS_REC] != 0u;
+                const size_t n = 1u + h[0];
+                if (chain != want_chain || (chain && std::memcmp(h.data(), h.data() + OPS_REC, n) != 0)) {
+                    std::fprintf(stderr, "  [FAIL] DFS schedule forms: M=%u slots=%u chain=%d want=%d\n", m, slots,
+                                 int(chain), int(want_chain));
+                    return false;
+                }
+                cases++;
+                chains += chain ? 1u : 0u;
+            }
+        }
+    }
+    std::printf("  [PASS] DFS chain op list == scheduler op list: %u schedules (%u chains, the rest not taken)\n",
+                cases, chains);
+    return true;
+}
+
+template <uint32_t Sched>
+__global__ __launch_bounds__(128, 2)
+void dfs_form_kernel(kda_detail::KdaTreeIo io, kda_detail::KdaTreeOut out, const KimiStepState* __restrict__ d_state,
+                     uint32_t ck_slots, uint32_t* arrivals) {
+    extern __shared__ float4 form_ckpt[];
+    __shared__ kda_detail::DfsShared sm;
+    uint32_t M = d_state->active_rows;
+    if (M > KIMI_MAX_DECODE_M) M = KIMI_MAX_DECODE_M;
+    if (M == 0u) return;
+    io.parents = d_state->tree_parent;
+    kda_detail::tree_dfs_forward_with<Sched>(sm, reinterpret_cast<float*>(form_ckpt), ck_slots, io, M, blockIdx.x,
+                                             blockIdx.y);
+    kda_detail::tree_dfs_finish(sm, arrivals + blockIdx.y, io.y_f32, out, M, blockIdx.y);
+}
+
+// The production launch (launch_kda_tree_log_decode, Dfs48) with the schedule form `Sched`.
+template <uint32_t Sched>
+void launch_form(const KdaInputs& in, KdaOutputs& o, const KimiStepState* d_state, cudaStream_t st) {
+    const uint16_t* q = in.qkvg.p;
+    __nv_bfloat16* h = const_cast<__nv_bfloat16*>(bf(in.hist.p));
+    const kda_detail::KdaTreeIo io{
+        bf(q), bf(q + R * W), bf(q + 2u * R * W), bf(in.fb.p), bf(in.b.p), bf(in.conv_q.p), bf(in.conv_k.p),
+        bf(in.conv_v.p), in.dt_bias.p, in.a_log.p, h, h + 3u * W, h + 6u * W, in.state.p, o.log.p,
+        bf(o.conv_tree.p), o.y.p, nullptr};
+    const kda_detail::KdaTreeOut out{bf(q + 3u * R * W), bf(in.o_norm.p), bf(o.out.p), o.fp8.p, o.sc.p};
+    const uint32_t slots = kda_detail::dfs_checkpoint_slots(dfs_form_kernel<Sched>);
+    CK(launch_pdl(dim3(kda_detail::DFS_VSLICES, KIMI_HEADS_TP6), dim3(128u), kda_detail::dfs_smem_bytes(slots), st,
+                  dfs_form_kernel<Sched>, io, out, d_state, slots, o.arrivals.p));
+}
+
+// Whole kernel, scheduler form against chain form, on every topology.
+bool test_dfs_kernel_forms(cudaStream_t st) {
+    KdaInputs in;
+    in.init(0xF0F0ull, st);
+    KdaOutputs a, b;
+    a.alloc(st);
+    b.alloc(st);
+    KimiStepState* d_state = nullptr;
+    CK(cudaMalloc(&d_state, sizeof(KimiStepState)));
+    uint32_t cases = 0;
+    for (const auto& par : kda_topologies()) {
+        KimiStepState hs{};
+        hs.active_rows = uint32_t(par.size());
+        for (size_t r = 0; r < par.size(); r++) hs.tree_parent[r] = par[r];
+        CK(cudaMemcpyAsync(d_state, &hs, sizeof(hs), cudaMemcpyHostToDevice, st));
+        a.poison(st);
+        b.poison(st);
+        launch_form<kda_detail::DFS_SCHED_BUILD>(in, a, d_state, st);
+        launch_form<kda_detail::DFS_SCHED_LINEAR>(in, b, d_state, st);
+        CK(cudaStreamSynchronize(st));
+        if (!same_kda(a, b, hs.active_rows, "DFS schedule forms")) { cudaFree(d_state); return false; }
+        cases++;
+    }
+    cudaFree(d_state);
+    std::printf("  [PASS] Tree-DFS KDA, chain form == scheduler form: %u topologies (y, BF16, MXFP8, scales, log, conv)\n",
+                cases);
+    return true;
+}
+
+template <typename F>
+cudaGraphExec_t capture_100(cudaStream_t st, F&& body) {
+    cudaGraph_t g;
+    cudaGraphExec_t ge;
+    CK(cudaStreamBeginCapture(st, cudaStreamCaptureModeGlobal));
+    for (int i = 0; i < 100; i++) body();
+    CK(cudaStreamEndCapture(st, &g));
+    CK(cudaGraphInstantiate(&ge, g, 0));
+    CK(cudaGraphDestroy(g));
+    return ge;
+}
+
+float replay_us(cudaGraphExec_t ge, cudaStream_t st, cudaEvent_t a, cudaEvent_t b) {
+    CK(cudaEventRecord(a, st));
+    CK(cudaGraphLaunch(ge, st));
+    CK(cudaEventRecord(b, st));
+    CK(cudaEventSynchronize(b));
+    float ms = 0.0f;
+    CK(cudaEventElapsedTime(&ms, a, b));
+    return ms * 1000.0f / 100.0f;
+}
+
+// Per-launch time of each form: 100 launches per graph, 3 warm-up replays, median of 11 (forms
+// interleaved), on chains of 1..16 rows and the DSpark main chain + root sibling.
+void time_dfs_forms(cudaStream_t st) {
+    KdaInputs in;
+    in.init(0xABCDull, st);
+    KdaOutputs o;
+    o.alloc(st);
+    KimiStepState* d_state = nullptr;
+    CK(cudaMalloc(&d_state, sizeof(KimiStepState)));
+    cudaEvent_t ea, eb;
+    CK(cudaEventCreate(&ea));
+    CK(cudaEventCreate(&eb));
+    std::vector<std::vector<int32_t>> trees;
+    for (int32_t m = 1; m <= int32_t(R); m++) {
+        std::vector<int32_t> c(m);
+        for (int32_t r = 0; r < m; r++) c[r] = r - 1;
+        trees.push_back(c);
+    }
+    trees.push_back({-1, 0, 1, 2, 3, 0});
+    for (const auto& par : trees) {
+        KimiStepState hs{};
+        hs.active_rows = uint32_t(par.size());
+        for (size_t r = 0; r < par.size(); r++) hs.tree_parent[r] = par[r];
+        CK(cudaMemcpyAsync(d_state, &hs, sizeof(hs), cudaMemcpyHostToDevice, st));
+        CK(cudaStreamSynchronize(st));
+        cudaGraphExec_t gb = capture_100(st, [&] { launch_form<kda_detail::DFS_SCHED_BUILD>(in, o, d_state, st); });
+        cudaGraphExec_t gl = capture_100(st, [&] { launch_form<kda_detail::DFS_SCHED_LINEAR>(in, o, d_state, st); });
+        for (int i = 0; i < 3; i++) { replay_us(gb, st, ea, eb); replay_us(gl, st, ea, eb); }
+        std::vector<float> tb, tl;
+        for (int i = 0; i < 11; i++) { tb.push_back(replay_us(gb, st, ea, eb)); tl.push_back(replay_us(gl, st, ea, eb)); }
+        std::sort(tb.begin(), tb.end());
+        std::sort(tl.begin(), tl.end());
+        const float mb = tb[5], ml = tl[5];
+        std::printf("  [TIME] KDA DFS M=%2u %s: scheduler %7.2f us | chain form %7.2f us | %+.2f us/layer, x%u KDA "
+                    "layers = %+.3f ms/step\n",
+                    hs.active_rows, host_is_chain(par) ? "chain " : "branch", mb, ml, ml - mb, KIMI_NUM_KDA_LAYERS,
+                    (ml - mb) * KIMI_NUM_KDA_LAYERS / 1000.0f);
+        CK(cudaGraphExecDestroy(gb));
+        CK(cudaGraphExecDestroy(gl));
+    }
+    CK(cudaEventDestroy(ea));
+    CK(cudaEventDestroy(eb));
+    cudaFree(d_state);
+}
+
+// ------------------------------------------------------------------------------------------
 // AttnRes
 // ------------------------------------------------------------------------------------------
 constexpr uint32_t AR_ROWS = 64u;
@@ -445,8 +661,11 @@ int main() {
     CK(cudaPeekAtLastError());
     cudaStream_t st;
     CK(cudaStreamCreateWithFlags(&st, cudaStreamNonBlocking));
-    if (!test_kda_parity(st) || !test_ares_parity(st)) return 1;
+    if (!test_kda_parity(st) || !test_dfs_schedule_ops(st) || !test_dfs_kernel_forms(st) || !test_ares_parity(st)) {
+        return 1;
+    }
     time_kernels(st);
+    time_dfs_forms(st);
     CK(cudaStreamDestroy(st));
     std::printf("\nALL WAVE K-2a PARITY TESTS PASSED!\n");
     return 0;
