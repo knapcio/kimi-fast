@@ -9,6 +9,7 @@
 //   4. Coupling: when the shortlist holds the target's own logits, the perturbed argmax equals the
 //      target's Gumbel-Max sample (the draft proposes exactly the token the target will emit).
 #include "dspark_kernels.cuh"
+#include "kimi_dspark_shortlist.h"
 #include "kimi_dspark_tree.h"
 
 #include <cmath>
@@ -82,7 +83,25 @@ uint32_t compare_rows(const std::vector<float>& got, const std::vector<float>& r
 
 }  // namespace
 
-int main() {
+#if KIMI_DSPARK_SHORTLIST_MERGE
+#include "test_shortlist_merge.cuh"
+#endif
+
+int main(int argc, char** argv) {
+    const bool merge_only = argc == 2 && std::strcmp(argv[1], "--shortlist-merge") == 0;
+    if (argc != 1 && !merge_only) {
+        std::fprintf(stderr, "usage: %s [--shortlist-merge]\n", argv[0]);
+        return 2;
+    }
+#if KIMI_DSPARK_SHORTLIST_MERGE
+    const int rc = shortlist_test::run();
+    if (rc || merge_only) return rc;
+#else
+    if (merge_only) {
+        std::fprintf(stderr, "--shortlist-merge requires -DKIMI_DSPARK_SHORTLIST_MERGE=1\n");
+        return 2;
+    }
+#endif
     std::vector<uint32_t> ids(kRows * kK);
     std::vector<float> vals(kRows * kK), out(kRows * kK), ref(kRows * kK);
     fill_shortlist(ids, vals);

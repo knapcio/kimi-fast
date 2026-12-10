@@ -14,6 +14,8 @@
 //      rows on the same script (the checks above can see the failure they guard against).
 // Build: make build/host/test_remote_kv_cache (g++, no CUDA).
 #include "remote_kv_cache.h"
+#include "longctx_ctrl.h"
+#include "mla_local_mirror.h"
 
 #include <algorithm>
 #include <cstdio>
@@ -602,6 +604,20 @@ void test_check_model() {
 }
 
 // ---- Ticket rules alone. ----
+void test_partial_pass_failure() {
+    C1PassState state;
+    uint64_t gen = 0;
+    uint32_t stops = 0;
+    { TicketStep step(state, 1u, &gen, count_stop, &stops); step.finish(false); }
+    CHECK(stops == 0u, "failure before launch");
+    { TicketStep step(state, 1u, &gen, count_stop, &stops); state.launched = true; step.finish(true); }
+    CHECK(stops == 0u, "successful partial step");
+    { TicketStep step(state, 1u, &gen, count_stop, &stops); state.launched = true; step.finish(false); }
+    CHECK(stops == 1u, "readback failure after partial launch must stop the mesh");
+    { TicketStep step(state, 1u, &gen, count_stop, &stops); state.launched = true; }
+    CHECK(stops == 2u, "unwinding after partial launch must stop the mesh");
+}
+
 void test_ticket() {
     Ticket t;
     uint32_t stops = 0u;
@@ -659,6 +675,15 @@ void test_ticket() {
           "rank-local post-pass failure: tickets differ (%d/%d) and only a mesh stop (%u) keeps them apart",
           int(r0.valid), int(r1.valid), stop0);
 
+#if KIMI_MLA_LOCAL_MIRROR
+    {
+        TicketStep step(t, 4u, &gen, count_stop, &stops);
+        t.arm_stop();
+        step.finish(false);  // metadata upload failed before pass_launched
+    }
+    CHECK(stops == 3u && !t.valid, "cold-fill preparation failure must stop peers");
+#endif
+
     Ticket w;
     w.epoch = 0xFFFFFFFFu;
     w.next_epoch();
@@ -681,11 +706,86 @@ void test_script_family(const char* name) {
                 name, steps, (unsigned long long)entries, flushes, ident);
 }
 
+void test_mirror_plan() {
+    namespace mirror = kimi::mla_mirror;
+    CHECK(!mirror::in_window(8191) && mirror::in_window(8192) && mirror::in_window(16384) &&
+          !mirror::in_window(16385), "mirror window");
+    CHECK(mirror::bytes(0u) == 0u &&
+          mirror::bytes(24u) == (432ull << 20u) + (KIMI_MLA_LOCAL_MIRROR_CHECK ? 256u : 0u),
+          "mirror arena size");
+    uint32_t valid = 8192;
+    CHECK(mirror::append_slice(valid, 8192, 1) && mirror::append_slice(valid, 8193, 5) && valid == 8198,
+          "split accepted path");
+    CHECK(!mirror::append_slice(valid, 8199, 1) && !valid && !mirror::append_slice(valid, 0, 1),
+          "discontinuous or cold append");
+    valid = 16382;
+    CHECK(mirror::append_slice(valid, 16382, 2) && valid == 16384 &&
+          mirror::append_slice(valid, 16384, 1) && !valid, "capacity crossing");
+    auto owner = [](uint32_t gp, uint32_t lp, uint32_t world) { return ((gp & (1u << 30)) ? lp : gp) % world; };
+    for (uint32_t n : {8192u, 8193u, 12289u, 16383u, 16384u}) {
+        for (bool skew : {false, true}) {
+            uint32_t table[64]{};
+            for (uint32_t p = 0; p < 64; ++p)
+                table[p] = skew ? 5u : ((p % 3 == 0) ? (1u << 30 | 7u) : p % 17u);
+            mirror::FillPlan plan{};
+            plan.build(table, n, 6, owner);
+            uint32_t cursor = 0, peak = 0;
+            for (uint32_t r = 0; r < 6; ++r) {
+                uint32_t base = cursor;
+                CHECK(plan.offsets[r] == cursor, "owner offset");
+                for (uint32_t pos = 0; pos < n; ++pos) {
+                    const uint32_t p = pos / 256u;
+                    if (owner(table[p], p, 6) != r) continue;
+                    CHECK(plan.gp[p] == table[p] && plan.packed[p] + pos % 256u == cursor, "packed row");
+                    ++cursor;
+                }
+                CHECK(plan.counts[r] == cursor - base, "owner count");
+                peak = std::max(peak, cursor - base);
+            }
+            CHECK(cursor == n && plan.peak == peak && plan.pages == (n + 255u) / 256u, "fill bounds");
+        }
+    }
+}
+
 }  // namespace
 
+#if KIMI_LONGCTX_CTRL_SLIM
+static void test_longctx_ctrl() {
+    using namespace kimi::longctx;
+    for (unsigned config = 0; config < 4096; ++config) {
+        uint8_t result = 0xff;
+        unsigned lowest = 3;
+        for (unsigned r = 0; r < 6; ++r) {
+            unsigned mode = (config >> (2 * r)) & 3u;
+            // 0 failed, 1 legacy succeeds, 2 compact, 3 compact + check.
+            result &= ready_vote(mode != 0, mode >= 2, mode == 3);
+            lowest = std::min(lowest, mode);
+        }
+        const unsigned expected[4] = {0u, 1u, 1u | slim_bit, 1u | slim_bit | check_bit};
+        CHECK(result == expected[lowest], "six-rank readiness mask %u: got %u", config, result);
+    }
+    const uint32_t depths[] = {0, 1, 1, 2};
+    for (uint32_t base : {2049u, 32768u, 131072u, 2097151u}) {
+        CHECK(position(base - 1, base, depths, 4) == base - 1, "committed position");
+        CHECK(position(0xffffffffu, base, depths, 4) == 0xffffffffu, "padding position");
+        CHECK(position(0x80000004u, base, depths, 4) == 0xffffffffu, "out-of-range staged position");
+        for (uint32_t j = 0; j < 4; ++j) {
+            CHECK(position(0x80000000u | j, base, depths, 4) == base + depths[j], "tree position");
+            CHECK(position(0x80000000u | j, base, nullptr, 4) == base + j, "linear position");
+        }
+    }
+}
+#endif
+
 int main() {
+#if KIMI_LONGCTX_CTRL_SLIM
+    std::printf("[TEST] six-rank format agreement and DSA position reconstruction\n");
+    test_longctx_ctrl();
+#endif
+    test_mirror_plan();
     std::printf("[TEST] ticket rules\n");
     test_ticket();
+    test_partial_pass_failure();
     std::printf("[TEST] plan versus the sequential policy reference\n");
     test_reference<1u, 1024u>(11u);
     test_reference<2u, 1024u>(12u);

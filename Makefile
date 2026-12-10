@@ -16,6 +16,19 @@ LDFLAGS   := -L$(CUDA_LIB) -lcuda -libverbs -lpthread -lgomp
 #   make EXTRA_CXXFLAGS=-DKIMI_TURBO_PROFILE=1     (0 = W4, 1 = W6, 2 = HYBRID W4 qkvg + W6 rest; default 2)
 #   make EXTRA_CXXFLAGS=-DKIMI_GRAPH_CACHE_LEGACY=1 (decode graph cache: 1 = old shared 3/4-entry LRU; default 0)
 #   make EXTRA_CXXFLAGS=-DKIMI_UU_OVERLAP_PROBE=1   (measurement: rank-0 "[i1ovl]" union-overlap log; default 0)
+#   make EXTRA_CXXFLAGS=-DKIMI_LONGCTX_CTRL_SLIM=1 (default 0. C=1 sharded DSA sends scores and slots. KV uses up
+#        to two ordinary AUX rounds and one tail launch. The startup readiness vote selects the common wire format.)
+#   Add -DKIMI_LONGCTX_CTRL_SLIM_CHECK=1 on every rank to replay the original DSA and KV gathers and report
+#        [longctx-check] cumulative mismatches after the first pass, every 64 passes and on sequence release
+#        when all ranks can reserve the reference rows within the RAM ceiling.
+#   make EXTRA_CXXFLAGS=-DKIMI_MLA_LOCAL_MIRROR=1   (default 0; C=1 sharded MLA, 432 MiB/rank for 8K–16K)
+#        Add -DKIMI_MLA_LOCAL_MIRROR_CHECK=1 to check descriptors, selections and accepted rows against canonical owners.
+#   make EXTRA_CXXFLAGS=-DKIMI_MLA_RANK_PARTIAL_LSE=1 (TP6 sharded C=1, 1..16-row long-context decode: each rank attends
+#        over the selected keys it owns for every query head (BF16 queries exchanged) and the FP32 partials are merged by
+#        log-sum-exp (6,159,360 B/rank/row over 24 layers); wide copies keep the batched KV gather. Other softmax
+#        reduction order: StartupDigest config_flags bit 11 and a distinct NVMe fingerprint; default 0. Where it runs it
+#        replaces the remote-KV gather, so on the full TP mesh the remote-KV row cache (except its check build) and the
+#        KIMI_MLA_LOCAL_MIRROR mirror are not reserved, and KIMI_LONGCTX_CTRL_SLIM only slims the DSA records there)
 #   make EXTRA_CXXFLAGS=-DKIMI_REMOTE_KV_CACHE=0    (C=1 sharded pass without the remote-KV cache. Default 1: each rank
 #        keeps the KV rows gathered by earlier steps in a 6,144-row pool per MLA layer (+174 MB) and gathers only the
 #        missing rows; bit-identical outputs, other collective payloads, so StartupDigest config_flags bit 1;
@@ -26,10 +39,14 @@ LDFLAGS   := -L$(CUDA_LIB) -lcuda -libverbs -lpthread -lgomp
 #        that flips one bit of an attention input row every 64 layer plans, which must be reported; bit 3)
 #   make EXTRA_CXXFLAGS="-DKIMI_HORIZON_STEP_MS=84.6 -DKIMI_HORIZON_ROW_MS=5.39" (C=1 horizon cost model, also
 #        KIMI_HORIZON_TURBO_STEP_MS / _ROW_MS; STEP_MS = step at 6 rows; spec_boost_v7/spec_horizon.hpp)
+#   make EXTRA_CXXFLAGS=-DKIMI_C1_SHORT_UNFUSED=1  (C1 FP32 decode up to 12 rows and 2048 tokens: standalone fold, AR, norm; default 0)
+#   Add -DKIMI_C1_SHORT_UNFUSED_CHECK=1 for a second fused AR and cumulative byte comparison (debug agreement bit 5).
 #   make EXTRA_CXXFLAGS=-DKIMI_C1_FUSION_LEGACY=0   (C1 sharded pass: 0 = fused c_attn residual / routed c_ms; default 1 = unfused)
 #   make EXTRA_CXXFLAGS=-DKIMI_C1_RESIDUAL_FUSED=1 (C1 sharded pass: fuse c_attn and dense residuals only,
 #        overriding KIMI_C1_FUSION_LEGACY; default 0. Add -DKIMI_C1_RESIDUAL_FUSED_CHECK=1 to report local
 #        mismatch counts on rank 0 and affected ranks after the first pass, every 64 passes and on release.)
+#   make EXTRA_CXXFLAGS=-DKIMI_DSPARK_SHORTLIST_MERGE=1 (merge sorted rank lists after the DSpark allgather, default 0)
+#        Add -DKIMI_DSPARK_SHORTLIST_MERGE_CHECK=1 to check all ranks on step 1, every 64 steps and at release. Rank 0 reports counts; a mismatch faults the mesh.
 #   make EXTRA_CXXFLAGS=-DKIMI_SPEC_PASSES=2        (C=1 draft passes, default 1; pass-2 root band: dspark_passes.h)
 #   make EXTRA_CXXFLAGS="-DKIMI_DSPARK_KV_ONE_CALL=1 -DKIMI_DSPARK_GQA_TILED=1 -DKIMI_DSPARK_EPILOGUE_FUSED=1"
 #                                                  (DSpark step variants, each default 0, bit-identical drafts;
@@ -133,6 +150,15 @@ LDFLAGS   := -L$(CUDA_LIB) -lcuda -libverbs -lpthread -lgomp
 #        and NVMe share only blocks before that tail; default 0 = not compiled; StartupDigest config_flags bit 15 (with
 #        --turbo), use_prefill_v7 bit 3 of the NVMe fingerprint copy; include/kimi_prefill_dynk.h,
 #        test_prefill_v7 test 16)
+#   make EXTRA_CXXFLAGS=-DKIMI_DSA_GLOBAL_THRESHOLD=1 (two-stage sharded DSA prefill: certified seed floor and compact
+#        top-k exchange; byte-identical selection, default 0; mixed builds use their common startup capabilities;
+#        prefill_v7/dsa_threshold.h, test_prefill_v7 24. Add -DKIMI_DSA_GLOBAL_THRESHOLD_CHECK=1 for rank-0 totals of
+#        merged-position mismatches across all ranks every 64 checked prefill steps and on sequence release)
+#   make EXTRA_CXXFLAGS=-DKIMI_MOE_DOWN_PIPELINED=1 (decode routed Down in two pieces whose c_ms starts while the second
+#        piece computes, and sharded MLA q_a / kv_a with a BF16 all-gather; byte-identical, default 0; with
+#        KIMI_MOE_DOWN_Q1417 the pieces add into the Q14.17 accumulators and fold them; with KIMI_C1_SHORT_UNFUSED the
+#        short single-sequence path uses the pipeline's unfused form; src/decode_pipeline.h, test_wide_single_read
+#        --pipeline. Add -DKIMI_MOE_DOWN_PIPELINED_CHECK=1 to compare Down partials, routed outputs and MLA BF16 words)
 # Stack s151 (single quotes: make, not the shell, expands the variables):
 #   make 'EXTRA_CXXFLAGS=$(STACK151_LOSSLESS_FLAGS)' build/libkimi_fast.so
 #   make 'EXTRA_CXXFLAGS=$(STACK151_SIEVED_FLAGS)' build/libkimi_fast.so
@@ -166,6 +192,17 @@ P151_TURBO_FLAGS        := $(STACK151_TURBO_FLAGS) -DKIMI_TURBO_MLA_TC=1 -DKIMI_
 # NVMe fingerprint); the other three need no bit (same bits, same collectives).
 P151_EXACT2_FLAGS       := -DKIMI_KDA_DECODE_OPT=1 -DKIMI_WIDE_DECODE_FAST=1 -DKIMI_PREFILL_KDA_SMEM_OPT=1 \
                            -DKIMI_C1_RESIDUAL_FUSED=1
+# Package p151-longctx (long-context and decode-path kernels and collectives), on top of the s151 stack:
+#   make 'EXTRA_CXXFLAGS=$(P151_LONGCTX_FLAGS)' build/libkimi_fast.so
+#   make 'EXTRA_CXXFLAGS=$(P151_LONGCTX_FLAGS) $(P151_LONGCTX_ARITH_FLAGS)' build/libkimi_fast.so
+# P151_LONGCTX_FLAGS: the package's byte-identical switches (KIMI_C1_SHORT_UNFUSED, KIMI_DSPARK_SHORTLIST_MERGE,
+# KIMI_DSA_GLOBAL_THRESHOLD, KIMI_LONGCTX_CTRL_SLIM, KIMI_MLA_LOCAL_MIRROR, KIMI_MOE_DOWN_PIPELINED).
+# P151_LONGCTX_ARITH_FLAGS: its arithmetic-changing switch, KIMI_MLA_RANK_PARTIAL_LSE (StartupDigest config_flags bit 11);
+# with it, on the six-rank mesh the C=1 sharded MLA layers attend by per-rank partials, so the local mirror and the
+# remote-KV row cache are not reserved and the control-plane slimming applies to the DSA records only.
+P151_LONGCTX_FLAGS       := -DKIMI_C1_SHORT_UNFUSED=1 -DKIMI_DSPARK_SHORTLIST_MERGE=1 -DKIMI_DSA_GLOBAL_THRESHOLD=1 \
+                            -DKIMI_LONGCTX_CTRL_SLIM=1 -DKIMI_MLA_LOCAL_MIRROR=1 -DKIMI_MOE_DOWN_PIPELINED=1
+P151_LONGCTX_ARITH_FLAGS := -DKIMI_MLA_RANK_PARTIAL_LSE=1
 # A change of EXTRA_CXXFLAGS rebuilds the objects (build/extra_cxxflags.stamp).
 EXTRA_CXXFLAGS ?=
 NVCCFLAGS += $(EXTRA_CXXFLAGS)
@@ -243,7 +280,7 @@ build:
 	mkdir -p build
 
 # Rewritten only when EXTRA_CXXFLAGS differs from the last build, so objects rebuild exactly on a flag change.
-$(FLAGS_STAMP): FORCE | build
+$(FLAGS_STAMP) build/remote_kv_host_flags.stamp: FORCE | build
 	@printf '%s\n' '$(EXTRA_CXXFLAGS)' | cmp -s - $@ || printf '%s\n' '$(EXTRA_CXXFLAGS)' > $@
 FORCE:
 
@@ -256,12 +293,16 @@ SUB_EXTRA = EXTRA_CXXFLAGS="$(EXTRA_CXXFLAGS)"
 
 src/engine_api.o src/engine_batch.o src/engine_decode.o src/engine_prefill.o: spec_boost_v7/copy_index.hpp spec_boost_v7/seq_irls.hpp \
 	spec_boost_v7/c1_draft_prime.hpp spec_boost_v7/session_history.hpp spec_boost_v7/seq_sam.hpp src/engine_state.h \
-	src/startup_digest.h src/remote_kv_cache.h src/uu_bitmap.h include/kimi_prefill_dynk.h src/c1_residual_fusion.h
+	src/startup_digest.h src/remote_kv_cache.h src/uu_bitmap.h include/kimi_prefill_dynk.h src/c1_residual_fusion.h \
+	src/longctx_ctrl.h src/mla_local_mirror.h
 src/kimi_prefill_v7_bridge.o src/kimi_prefill_v7_replica.o: include/kimi_prefill_dynk.h
 src/engine_prefill.o src/kimi_prefill_v7_bridge.o: src/prefill_moe_dispatch.cuh
 src/engine_batch.o src/engine_prefill.o src/kimi_prefill_v7_bridge.o: include/kimi_prefill_dynk.cuh
+$(CU_SRCS:.cu=.o): include/kimi_dspark_shortlist.h
+src/kimi_comm_v5_ext.o: src/dspark_shortlist.cuh
 src/engine_api.o: spec_boost_v7/spec_horizon.hpp dspark_tree/dspark_passes.h
 src/engine_batch.o: src/uu_overlap_probe.h src/uu_union.cuh
+src/engine_batch.o src/kimi_comm_v5_ext.o: src/longctx_collectives.cuh src/longctx_ctrl.h
 
 # Always recurses: dspark_tree keeps its own flag stamp, so an archive built standalone with other EXTRA_CXXFLAGS is
 # rebuilt with this build's flags (the engine also rejects a drafter whose pass count differs at init).
@@ -301,12 +342,24 @@ $(PREFILL_V7_LIB): FORCE $(wildcard prefill_v7/*.cu prefill_v7/*.h prefill_v7/*.
 	$(MAKE) -C prefill_v7 CUDA_HOME="$(CUDA_HOME)" NVCC="$(NVCC)" $(SUB_EXTRA) build/libkimi_prefill_v7.a
 endif
 
+ifneq ($(KIMI_PREFILL_V7),0)
+# KIMI_DSA_GLOBAL_THRESHOLD=1 builds link test_prefill_v7 here (prefill_v7/Makefile hands it over): test 24 calls the
+# serving bridge, so the engine objects take the place of the directory's reference objects.
+PREFILL_V7_AB_OBJS := prefill_v7/build/moe_ab_off.o prefill_v7/build/moe_ab_reuse.o prefill_v7/build/moe_ab_rowt.o \
+                      prefill_v7/build/moe_ab_both.o
+prefill_v7/build/test_prefill_v7: prefill_v7/test_prefill_v7.cu prefill_v7/test_moe_ab.cuh $(LIB_OBJS) $(ALL_LIBS) $(FLAGS_STAMP)
+	$(MAKE) -C prefill_v7 CUDA_HOME="$(CUDA_HOME)" NVCC="$(NVCC)" $(SUB_EXTRA) $(PREFILL_V7_AB_OBJS:prefill_v7/%=%)
+	$(NVCC) $(NVCCFLAGS) $< $(LIB_OBJS) $(ALL_LIBS) $(PREFILL_V7_AB_OBJS) $(LDFLAGS) -o $@
+endif
+
 src/kernels_kda_mla.o: include/kimi_kda_tree.cuh include/kimi_kda_tree_dfs.cuh include/kimi_kda_tree_dfs_opt.cuh include/kimi_mla_smem.cuh include/kimi_mla_key_tiles.cuh include/kimi_mla_tc.cuh
+src/engine_decode.o: src/decode_pipeline.cuh
+src/engine_decode.o src/engine_batch.o src/engine_api.o src/engine_prefill.o: src/decode_pipeline.h src/decode_pipeline_layout.h
 src/kimi_loader.o: kernels_v5/kda_mla_v5.cuh
 
 Z2B_HDRS := include/kimi_z2b_mxfp8.h include/kimi_z2b_mxfp8_cuda.h include/kimi_z2b_hooks.cuh include/kimi_l1_gemm_fused.cuh src/gb10_carveout.h src/z2b_boot.h src/dense_slab_plan.h
 
-src/%.o: src/%.cu sched_v7/sched_page.h src/engine_state.h src/moe_fc1_btab.cuh src/turbo_boot.h include/kimi_turbo.cuh include/kimi_turbo_w6a8.cuh $(Z2B_HDRS) src/kimi_prefill_v7_bridge.h include/kimi_fast.h include/kimi_fast_batch.h include/kimi_ptx.cuh include/kimi_kernels.cuh include/kimi_moe_layout.cuh include/kimi_moe_compact_scales.h include/kimi_moe_decode_wht.h include/kimi_loader.h include/kimi_comm_v5_ext.h include/kimi_pack_bridge.h kernels_v5/kda_mla_v5.cuh kernels_v5/moe_prefill_full.cuh ctx_v6/kimi_ctx_v6.h dspark_tree/kimi_dspark_tree.h spec_boost_v7/kimi_spec_boost_v7.h comm_v5/kimi_comm_v5.h comm_v5/comm_ptx_v5.cuh comm_v5/comm_decode_v5.cuh comm_v5/comm_prefill_v5.cuh sched_v7/sched_v7.h nvme_cache_v8/kimi_nvme_cache.h dspark_tree/dspark_step_variants.h $(wildcard prefill_v7/*.cuh) $(FLAGS_STAMP)
+src/%.o: src/%.cu sched_v7/sched_page.h src/engine_state.h src/moe_fc1_btab.cuh src/turbo_boot.h include/kimi_turbo.cuh include/kimi_turbo_w6a8.cuh $(Z2B_HDRS) src/kimi_prefill_v7_bridge.h include/kimi_fast.h include/kimi_fast_batch.h include/kimi_ptx.cuh include/kimi_kernels.cuh include/kimi_moe_layout.cuh include/kimi_moe_compact_scales.h include/kimi_moe_decode_wht.h include/kimi_loader.h include/kimi_comm_v5_ext.h include/kimi_pack_bridge.h kernels_v5/kda_mla_v5.cuh kernels_v5/moe_prefill_full.cuh ctx_v6/kimi_ctx_v6.h dspark_tree/kimi_dspark_tree.h spec_boost_v7/kimi_spec_boost_v7.h comm_v5/kimi_comm_v5.h comm_v5/comm_ptx_v5.cuh comm_v5/comm_decode_v5.cuh comm_v5/comm_prefill_v5.cuh sched_v7/sched_v7.h nvme_cache_v8/kimi_nvme_cache.h dspark_tree/dspark_step_variants.h $(wildcard prefill_v7/*.cuh) prefill_v7/dsa_threshold.h $(FLAGS_STAMP)
 	$(NVCC) $(NVCCFLAGS) -c $< -o $@
 
 src/%.o: src/%.cpp src/gb10_carveout.h include/kimi_fast.h include/kimi_loader.h include/kimi_pack_bridge.h include/kimi_z2b_mxfp8.h include/kimi_moe_compact_scales.h pack_v6/kimi_pack_v6.h $(FLAGS_STAMP)
@@ -334,8 +387,11 @@ build/kimi_pack_compact: pack_v6/kimi_pack_compact_main.cpp $(PACK_LIB) | build
 build/test_compact_expert_scales: bench/test_compact_expert_scales.cu $(LIB_OBJS) $(ALL_LIBS) | build
 	$(NVCC) $(NVCCFLAGS) bench/test_compact_expert_scales.cu $(LIB_OBJS) $(ALL_LIBS) $(LDFLAGS) -o $@
 
-build/test_decode_moe_wht: bench/test_decode_moe_wht.cu src/kernels_moe_trellis.o src/moe_decode_wht.o $(PREFILL_V7_LIB) $(COMM_LIB) | build
-	$(NVCC) $(NVCCFLAGS) bench/test_decode_moe_wht.cu src/kernels_moe_trellis.o src/moe_decode_wht.o $(PREFILL_V7_LIB) $(COMM_LIB) $(LDFLAGS) -o $@
+# The short unfused C=1 parity test (--short-unfused) also needs the routed norm / quant and comm_v5 objects.
+SHORT_FOLD_TEST_DEPS := src/kernels_extra_dspark.o src/kernels_attnres_router.o $(COMM_LIB)
+src/engine_api.o src/engine_batch.o src/engine_decode.o build/test_decode_moe_wht: src/short_routed.cuh
+build/test_decode_moe_wht: bench/test_decode_moe_wht.cu src/kernels_moe_trellis.o src/moe_decode_wht.o $(PREFILL_V7_LIB) $(SHORT_FOLD_TEST_DEPS) | build
+	$(NVCC) $(NVCCFLAGS) bench/test_decode_moe_wht.cu src/kernels_moe_trellis.o src/moe_decode_wht.o $(PREFILL_V7_LIB) $(SHORT_FOLD_TEST_DEPS) $(LDFLAGS) -o $@
 
 build/test_fc1_btab_ab: bench/test_fc1_btab_ab.cu src/kernels_moe_trellis.cu src/moe_fc1_btab.cuh src/moe_decode_wht.o $(PREFILL_V7_LIB) $(FLAGS_STAMP) | build
 	$(NVCC) $(NVCCFLAGS) -Isrc bench/test_fc1_btab_ab.cu src/moe_decode_wht.o $(PREFILL_V7_LIB) $(LDFLAGS) -o $@
@@ -346,7 +402,7 @@ build/test_fc1_btab_ab: bench/test_fc1_btab_ab.cu src/kernels_moe_trellis.cu src
 build/test_edv_moe: bench/test_edv_moe.cu src/kernels_moe_trellis.o src/moe_decode_wht.o $(PREFILL_V7_LIB) | build
 	$(NVCC) $(NVCCFLAGS) bench/test_edv_moe.cu src/kernels_moe_trellis.o src/moe_decode_wht.o $(PREFILL_V7_LIB) $(LDFLAGS) -o $@
 
-build/test_v8_batch: bench/test_v8_batch.cu $(LIB_OBJS) $(ALL_LIBS) | build
+build/test_v8_batch: bench/test_v8_batch.cu bench/longctx_collectives_test.cuh bench/test_mla_local_mirror.cuh bench/test_rank_partial_lse.cuh $(LIB_OBJS) $(ALL_LIBS) | build
 	$(NVCC) $(NVCCFLAGS) bench/test_v8_batch.cu $(LIB_OBJS) $(ALL_LIBS) $(LDFLAGS) -o $@
 
 # Opt-in --turbo W4A8: quantizer/expansion/GEMV/GEMM exactness, accuracy vs BF16 and cold-L2 speed vs MXFP8.
@@ -373,7 +429,7 @@ build/test_z2b_engine_wire: bench/test_z2b_engine_wire.cu $(Z2B_HDRS) $(LIB_OBJS
 	$(NVCC) $(NVCCFLAGS) -Ipack_v6 bench/test_z2b_engine_wire.cu $(LIB_OBJS) $(ALL_LIBS) $(LDFLAGS) -o $@
 
 # StartupDigest layout, pass-band / horizon encodings and the pinned default NVMe fingerprint input (no GPU).
-build/test_startup_digest_host: bench/test_startup_digest_host.cpp src/startup_digest.h include/kimi_prefill_dynk.h $(FLAGS_STAMP) nvme_cache_v8/nvme_cache.cpp nvme_cache_v8/kimi_nvme_cache.h | build
+build/test_startup_digest_host: bench/test_startup_digest_host.cpp src/startup_digest.h include/kimi_prefill_dynk.h src/decode_pipeline_layout.h src/remote_kv_cache.h $(FLAGS_STAMP) nvme_cache_v8/nvme_cache.cpp nvme_cache_v8/kimi_nvme_cache.h | build
 	$(CXX) -O2 -std=c++17 -Wall -Wextra $(EXTRA_CXXFLAGS) -Isrc -Invme_cache_v8 bench/test_startup_digest_host.cpp nvme_cache_v8/nvme_cache.cpp -lpthread -o $@
 
 # Check the selected build and the complete C1 policy matrix independently of the pinned digest.
@@ -427,7 +483,7 @@ z2b-spill-check: build/z2b_ptxas.log
 	fi; \
 	echo "[PASS] Z2B kernels ($$n_entry entry functions): 0 B stack frame, 0 B spills, 0 warnings"
 
-build/test_wide_single_read: bench/test_wide_single_read.cu src/c1_residual_fusion.h $(LIB_OBJS) $(ALL_LIBS) $(FLAGS_STAMP) | build
+build/test_wide_single_read: bench/test_wide_single_read.cu bench/test_decode_pipeline.cuh src/c1_residual_fusion.h $(LIB_OBJS) $(ALL_LIBS) $(FLAGS_STAMP) | build
 	$(NVCC) $(NVCCFLAGS) bench/test_wide_single_read.cu $(LIB_OBJS) $(ALL_LIBS) $(LDFLAGS) -o $@
 
 build/test_wide_decode_ab: bench/test_wide_decode_ab.cu $(LIB_OBJS) $(ALL_LIBS) $(FLAGS_STAMP) | build
@@ -479,10 +535,10 @@ endif
 	$(MAKE) -C nvme_cache_v8 test_nvme_cache
 	$(MAKE) -C ctx_v6 CUDA_HOME="$(CUDA_HOME)" NVCC="$(NVCC)" CUDA_LIB="$(CUDA_LIB)" $(SUB_EXTRA) test_ctx_v6
 	$(MAKE) -C dspark_tree CUDA_HOME="$(CUDA_HOME)" NVCC="$(NVCC)" $(SUB_EXTRA) test_dspark_tree
+	$(MAKE) build/test_decode_moe_wht
 ifneq ($(KIMI_PREFILL_V7),0)
 	$(MAKE) -C prefill_v7 CUDA_HOME="$(CUDA_HOME)" NVCC="$(NVCC)" $(SUB_EXTRA) build/test_prefill_v7 \
 		build/test_kda_prefill_exact_ab
-	$(MAKE) build/test_decode_moe_wht
 	$(MAKE) build/test_edv_moe
 	$(MAKE) build/test_compact_expert_scales
 endif
@@ -505,10 +561,16 @@ test-unit: test-unit-build
 			exit $${rc}; \
 		fi; \
 	}; \
+	if [ "$(KIMI_PREFILL_V7)" != "0" ]; then \
+		case "$$(./prefill_v7/build/test_prefill_v7 --has-test-24)" in \
+			1) run_step "prefill_v7/build/test_prefill_v7 24" env CUDA_MODULE_LOADING=EAGER CUDA_DEVICE_MAX_CONNECTIONS=32 ./prefill_v7/build/test_prefill_v7 24 ;; \
+			0) ;; *) exit 1 ;; \
+		esac; \
+	fi; \
 	run_step "build/test_gumbel_golden" ./build/test_gumbel_golden; \
 	run_step "build/test_kda_ares_parity" ./build/test_kda_ares_parity; \
 	run_step "build/test_uu_union" ./build/test_uu_union; \
-	run_step "build/test_wide_single_read" ./build/test_wide_single_read; \
+	run_step "build/test_wide_single_read" ./build/test_wide_single_read --unit; \
 	run_step "spec_boost_v7/test_wide_copy" ./spec_boost_v7/test_wide_copy; \
 	run_step "build/test_turbo_nvfp4" ./build/test_turbo_nvfp4 --model-dir "$(MODEL_DIR)" --iters 5; \
 	run_step "build/probe_turbo_w6a8_layout" ./build/probe_turbo_w6a8_layout; \
@@ -540,6 +602,12 @@ test-unit: test-unit-build
 	else \
 		echo ""; echo "[SKIP] dspark_tree/test_dspark_tree (DRAFT_DIR or MODEL_DIR vocab weights not found)"; \
 		add_row "  [SKIP] dspark_tree/test_dspark_tree (DRAFT_DIR/MODEL_DIR weights unavailable)"; \
+	fi; \
+	if ./build/test_decode_moe_wht --short-unfused; then \
+		add_row "  [PASS] short routed parity"; \
+	else \
+		rc=$$?; [ "$$rc" = 77 ] || exit "$$rc"; \
+		add_row "  [SKIP] short routed parity (switch disabled)"; \
 	fi; \
 	if [ "$(KIMI_PREFILL_V7)" != "0" ]; then \
 		run_step "build/test_decode_moe_wht" ./build/test_decode_moe_wht; \
@@ -575,14 +643,18 @@ HORIZON_VARIANT_FLAGS ?= -DKIMI_HORIZON_STEP_MS=84.6 -DKIMI_HORIZON_ROW_MS=5.39
 HOST_VARIANT_DIR      := build/host-horizon-variant
 SAM_HOST_SRCS         := spec_boost_v7/sam_grace.cpp spec_boost_v7/skeleton_sam.cpp
 
+build/host/test_short_routed: bench/test_short_routed_host.cpp src/short_routed.cuh include/kimi_fast.h | build
+	mkdir -p $(@D)
+	$(CXX) $(HOST_TEST_CXXFLAGS) -Isrc $< -o $@
+
 build/host/test_wide_copy: spec_boost_v7/test_wide_copy.cpp spec_boost_v7/copy_index.hpp $(SAM_HOST_SRCS) | build
 	mkdir -p $(@D)
 	$(CXX) $(HOST_TEST_CXXFLAGS) spec_boost_v7/test_wide_copy.cpp $(SAM_HOST_SRCS) -o $@
 
 # C=1 remote-KV cache: the device plan's steps run on the host for every thread, against a scheduler / gather model.
-build/host/test_remote_kv_cache: bench/test_remote_kv_cache_host.cpp src/remote_kv_cache.h | build
+build/host/test_remote_kv_cache: bench/test_remote_kv_cache_host.cpp src/remote_kv_cache.h src/longctx_ctrl.h src/mla_local_mirror.h build/remote_kv_host_flags.stamp | build
 	mkdir -p $(@D)
-	$(CXX) -O2 -std=c++17 -Wall -Wextra -Isrc bench/test_remote_kv_cache_host.cpp -o $@
+	$(CXX) -O2 -std=c++17 -Wall -Wextra $(EXTRA_CXXFLAGS) -Isrc bench/test_remote_kv_cache_host.cpp -o $@
 
 # The variant binaries rebuild on every run (their flags are not stamped). Source lists follow spec_boost_v7/Makefile
 # and dspark_tree/Makefile. test_spec_horizon_host is compiled but not run: its decision-table goldens describe
@@ -605,12 +677,21 @@ test-host-horizon-variant: | build
 	done
 	@echo "[NOT RUN] test_spec_horizon_host with $(HORIZON_VARIANT_FLAGS): built only (default-model goldens)"
 
-test-host: test-host-c1-fusion build/test_z2b_mxfp8_codec_host build/host/test_wide_copy build/host/test_remote_kv_cache
+build/host/test_dsa_threshold: prefill_v7/test_dsa_threshold_host.cpp prefill_v7/dsa_threshold.h
+	@mkdir -p $(@D)
+	$(CXX) -O2 -std=c++17 -Wall -Wextra -DKIMI_DSA_GLOBAL_THRESHOLD=1 $< -o $@
+
+.PHONY: test-host-dsa-threshold
+test-host-dsa-threshold: build/host/test_dsa_threshold
+	./build/host/test_dsa_threshold
+
+test-host: test-host-c1-fusion build/host/test_short_routed build/test_z2b_mxfp8_codec_host build/host/test_wide_copy build/host/test_remote_kv_cache
 	$(MAKE) -C spec_boost_v7 test_host HOST_STUBS=1
 	$(MAKE) -C dspark_tree test_host HOST_STUBS=1
 	$(MAKE) -C sched_v7 test_host
 	$(MAKE) -C nvme_cache_v8 test
 	./build/test_z2b_mxfp8_codec_host
+	./build/host/test_short_routed
 	./build/host/test_wide_copy
 	./build/host/test_remote_kv_cache
 	$(MAKE) test-host-horizon-variant

@@ -1356,6 +1356,9 @@ struct ShardedPrefillStep {
                                         cudaMemcpyHostToDevice, st) != cudaSuccess) {
                         prep_rc = KIMI_BATCH_ERR_CUDA;
                     } else {
+#if KIMI_DSA_GLOBAL_THRESHOLD
+                        bulk_kv.min_own_pages = *std::min_element(h_rank_cnts, h_rank_cnts + kv_world);
+#endif
                         bulk_kv.layer_view_fn     = sharded_bulk_layer_view_cb;
                         bulk_kv.commit_fn         = sharded_bulk_commit_cb;
                         bulk_kv.seq_gpages_dev    = ba.d_gpages;

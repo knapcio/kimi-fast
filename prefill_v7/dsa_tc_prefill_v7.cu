@@ -3,6 +3,9 @@
 #include "dsa_tc_prefill_v7.cuh"
 #include "../include/kimi_ptx.cuh"
 #include <float.h>
+#if KIMI_DSA_GLOBAL_THRESHOLD
+#include <algorithm>
+#endif
 #include <math.h>
 #include <vector>
 
@@ -26,11 +29,21 @@ bool DsaTcScratch::alloc(uint32_t max_m, uint32_t max_kv_len, uint32_t wave_page
     if (cudaMalloc(&d_tau_b,       size_t(max_qblocks) * sizeof(float)) != cudaSuccess) { free(); return false; }
     if (cudaMalloc(&d_wave_scores, size_t(max_qblocks) * DSA_V7_BQ * wave_cap_keys * sizeof(float)) != cudaSuccess) { free(); return false; }
     if (cudaMalloc(&d_wave_pos,    size_t(max_qblocks) * DSA_V7_BQ * wave_cap_keys * sizeof(uint32_t)) != cudaSuccess) { free(); return false; }
+#if KIMI_DSA_GLOBAL_THRESHOLD
+    size_t words = size_t(max_qblocks) * 2 + max_pages;
+    if (words > host_count_capacity && cudaMallocHost(&h_large_counts, words * sizeof(uint32_t)) != cudaSuccess) {
+        free();
+        return false;
+    }
+#endif
     return true;
 }
 
 void DsaTcScratch::free() {
     auto fr = [](auto*& p) { if (p) { cudaFree(p); p = nullptr; } };
+#if KIMI_DSA_GLOBAL_THRESHOLD
+    if (h_large_counts) { cudaFreeHost(h_large_counts); h_large_counts = nullptr; }
+#endif
     fr(d_qenv); fr(d_page_ub); fr(d_seed_ids); fr(d_seed_cnt);
     fr(d_surv_ids); fr(d_surv_cnt); fr(d_tot_surv); fr(d_tau_q); fr(d_tau_b);
     fr(d_wave_scores); fr(d_wave_pos);
@@ -633,11 +646,18 @@ void dsa_copy_incumbent_to_wave_kernel(
     uint32_t keep_k,
     uint32_t wave_stride,
     uint32_t* __restrict__ dst_wave_pos,
-    float* __restrict__ dst_wave_scores)
+    float* __restrict__ dst_wave_scores
+#if KIMI_DSA_GLOBAL_THRESHOLD
+    , const uint32_t* counts = nullptr, uint32_t offset = 0
+#endif
+    )
 {
     uint32_t row = blockIdx.x;
     uint32_t tid = threadIdx.x;
     if (row >= M) return;
+#if KIMI_DSA_GLOBAL_THRESHOLD
+    if (counts && offset >= counts[row / DSA_V7_BQ]) return;
+#endif
     for (uint32_t k = tid; k < keep_k; k += 256u) {
         dst_wave_pos[uint64_t(row) * wave_stride + k]    = src_pos[uint64_t(row) * keep_k + k];
         dst_wave_scores[uint64_t(row) * wave_stride + k] = src_scores[uint64_t(row) * keep_k + k];
@@ -665,13 +685,21 @@ void dsa_exact_radix_topk_row_kernel(
     uint32_t keep_k,                        // <= DSA_V7_KEEP (2048)
     uint32_t* __restrict__ out_pos,         // [M, keep_k] (nullable if only computing tau_q!)
     float* __restrict__ out_scores,         // [M, keep_k] (nullable)
-    float* __restrict__ out_tau_q)          // [M] (nullable)
+    float* __restrict__ out_tau_q           // [M] (nullable)
+#if KIMI_DSA_GLOBAL_THRESHOLD
+    , bool skip_empty_wave = false
+#endif
+    )
 {
     uint32_t row = blockIdx.x;
     uint32_t tid = threadIdx.x;
     if (row >= M) return;
 
     uint32_t qb = row / DSA_V7_BQ;
+#if KIMI_DSA_GLOBAL_THRESHOLD
+    // An empty continuation wave leaves the sorted incumbent in its output buffers.
+    if (skip_empty_wave && page_offset >= row_cnt[qb]) return;
+#endif
     uint32_t n  = fixed_n;
     if (row_cnt != nullptr) {
         uint32_t tot_pg = row_cnt[qb];
@@ -989,7 +1017,11 @@ void dsa_filter_surviving_pages_kernel(
     __syncthreads();
     if (tid == 0u) {
         out_extra_cnt[qb]  = sm_extra_cnt;
+#if KIMI_DSA_GLOBAL_THRESHOLD
+        out_total_surv[qb] = sm_nseed + sm_extra_cnt;  // a seed was scored even if its bound falls below the global floor
+#else
         out_total_surv[qb] = sm_total_cnt;
+#endif
     }
 }
 
@@ -1013,7 +1045,11 @@ void dsa_merge_ranks_topk2048_v7_kernel(
     uint32_t M,
     uint32_t keep_k,
     uint32_t* __restrict__ out_pos,                // [M, keep_k]
-    float* __restrict__ out_scores)                // optional [M, keep_k]
+    float* __restrict__ out_scores
+#if KIMI_DSA_GLOBAL_THRESHOLD
+    , uint32_t output_k
+#endif
+    )
 {
     const uint32_t row = blockIdx.x;
     const uint32_t tid = threadIdx.x;  // 0..1023
@@ -1082,10 +1118,18 @@ void dsa_merge_ranks_topk2048_v7_kernel(
 
     for (uint32_t k = 0u; k < 2u; k++) {
         const uint32_t i = tid + k * 1024u;
+#if KIMI_DSA_GLOBAL_THRESHOLD
+        if (i < output_k) {
+            const size_t dst = size_t(row) * output_k + i;
+            out_pos[dst] = sm_p[i];
+            if (out_scores) out_scores[dst] = sm_s[i];
+        }
+#else
         if (i < keep_k) {
             out_pos[row_off + i] = sm_p[i];
             if (out_scores) out_scores[row_off + i] = sm_s[i];
         }
+#endif
     }
 }
 
@@ -1130,6 +1174,69 @@ bool launch_dsa_tc_score_exhaustive_v7(
     return cudaGetLastError() == cudaSuccess;
 }
 
+#if KIMI_DSA_GLOBAL_THRESHOLD
+static_assert(dsa_sample_count * dsa_group_size == DSA_V7_KEEP);
+
+__global__ void dsa_sample_seed_kernel(const float* sorted, uint32_t n, float* samples) {
+    unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) samples[i] = sorted[(size_t(i) + 1) * dsa_group_size - 1];
+}
+
+// The sorted prefix through the last tie at the certified floor contains every
+// possible global winner from this shard. One CTA reduces the row lengths.
+__global__ void dsa_wire_width_kernel(const float* scores, const float* floor, unsigned rows, unsigned* out) {
+    unsigned width = 0;
+    for (unsigned r = threadIdx.x; r < rows; r += blockDim.x) {
+        width = max(width, dsa_prefix_width(scores + size_t(r) * DSA_V7_KEEP, floor[r]));
+    }
+    __shared__ unsigned widths[128];
+    widths[threadIdx.x] = width;
+    __syncthreads();
+    for (unsigned stride = 64; stride; stride >>= 1) {
+        if (threadIdx.x < stride) widths[threadIdx.x] = max(widths[threadIdx.x], widths[threadIdx.x + stride]);
+        __syncthreads();
+    }
+    if (threadIdx.x == 0) *out = widths[0];
+}
+
+bool launch_dsa_wire_width(const float* scores, const float* floor, unsigned rows, unsigned* out, cudaStream_t st) {
+    if (!scores || !floor || !out || !rows) return false;
+    dsa_wire_width_kernel<<<1, 128, 0, st>>>(scores, floor, rows, out);
+    return cudaGetLastError() == cudaSuccess;
+}
+
+bool launch_dsa_seed_samples(const float* sorted, uint32_t rows, float* samples, cudaStream_t stream) {
+    if (!sorted || !samples || !rows || rows > UINT32_MAX / dsa_sample_count) return false;
+    unsigned n = rows * dsa_sample_count;
+    dsa_sample_seed_kernel<<<(n - 1) / 128 + 1, 128, 0, stream>>>(sorted, n, samples);
+    return cudaGetLastError() == cudaSuccess;
+}
+
+__global__ void dsa_seed_floor_kernel(const float* samples, unsigned rows, float* floor) {
+    unsigned row = blockIdx.x * blockDim.x + threadIdx.x;
+    if (row < rows) floor[row] = dsa_seed_floor(samples + row * dsa_sample_count, rows * dsa_sample_count);
+}
+
+bool launch_dsa_seed_floor(const float* samples, uint32_t rows, float* floor, cudaStream_t stream) {
+    if (!samples || !floor || !rows || rows > UINT32_MAX / (dsa_threshold_ranks * dsa_sample_count)) return false;
+    dsa_seed_floor_kernel<<<(rows + 63) / 64, 64, 0, stream>>>(samples, rows, floor);
+    return cudaGetLastError() == cudaSuccess;
+}
+
+static bool read_dsa_counts(const DsaTcScratch& sc, uint32_t* extra, uint32_t* total, uint32_t* pages,
+                            uint32_t num_qb, uint32_t num_pages, const uint32_t* page_lps,
+                            bool need_stats, cudaStream_t stream) {
+    if (cudaMemcpyAsync(extra, sc.d_surv_cnt, num_qb * sizeof(uint32_t), cudaMemcpyDeviceToHost, stream) != cudaSuccess)
+        return false;
+    if (need_stats && cudaMemcpyAsync(total, sc.d_tot_surv, num_qb * sizeof(uint32_t), cudaMemcpyDeviceToHost, stream) != cudaSuccess)
+        return false;
+    if (need_stats && page_lps &&
+        cudaMemcpyAsync(pages, page_lps, num_pages * sizeof(uint32_t), cudaMemcpyDeviceToHost, stream) != cudaSuccess)
+        return false;
+    return cudaStreamSynchronize(stream) == cudaSuccess;
+}
+#endif
+
 bool launch_dsa_tc_pruned_topk_v7(
     const __nv_bfloat16* q_idx, const float* head_w, const __nv_bfloat16* k_idx,
     const DsaPageBoundsV7* page_bounds,
@@ -1137,12 +1244,21 @@ bool launch_dsa_tc_pruned_topk_v7(
     uint32_t enable_pruning,
     uint32_t* out_topk_pos, float* out_topk_scores,
     DsaTcScratch& sc, DsaPruneStats* out_stats_host, cudaStream_t stream,
-    const uint32_t* page_lps)
+    const uint32_t* page_lps
+#if KIMI_DSA_GLOBAL_THRESHOLD
+    , DsaSeedPhase phase, uint32_t max_shard_pages
+#endif
+    )
 {
     if (M == 0u || keep_k == 0u || keep_k > DSA_V7_KEEP ||
         !q_idx || !head_w || !out_topk_pos || !out_topk_scores) {
         return false;
     }
+#if KIMI_DSA_GLOBAL_THRESHOLD
+    if (phase != DsaSeedPhase::local &&
+        (!enable_pruning || !page_bounds || !page_lps || keep_k != DSA_V7_KEEP || kv_len <= keep_k ||
+         M > sc.max_qblocks * DSA_V7_BQ || (kv_len + 255u) / 256u > max_shard_pages)) return false;
+#endif
     if (kv_len == 0u) {
         if (!page_lps) return false;
         dsa_exact_radix_topk_row_kernel<<<M, 256, 0, stream>>>(
@@ -1270,6 +1386,10 @@ bool launch_dsa_tc_pruned_topk_v7(
         return true;
     }
 
+#if KIMI_DSA_GLOBAL_THRESHOLD
+    uint32_t seed_stride = DSA_V7_SEED_PAGES + 4u;
+    if (phase != DsaSeedPhase::finish) {
+#endif
     // --- Certified Lossless B_q = 64 Page Pruning Pipeline ---
     // 1. Build 64-query block envelopes (q_min, q_max, q_cen, q_rad, w_min, w_max)
     dsa_qblock_envelope_kernel<<<dim3(DSA_V7_HEADS, num_qb), 128, 0, stream>>>(
@@ -1282,7 +1402,9 @@ bool launch_dsa_tc_pruned_topk_v7(
     if (cudaGetLastError() != cudaSuccess) return false;
 
     // 3. Select top-16 seed pages (>= 4096 keys) per query block
+#if !KIMI_DSA_GLOBAL_THRESHOLD
     uint32_t seed_stride = DSA_V7_SEED_PAGES + 4u;
+#endif
     dsa_select_seed_pages_kernel<<<num_qb, 256, 0, stream>>>(
         sc.d_page_ub, page_lps, q_start_pos, M, num_pages, num_qb, seed_stride, sc.d_seed_ids, sc.d_seed_cnt);
     if (cudaGetLastError() != cudaSuccess) return false;
@@ -1300,6 +1422,11 @@ bool launch_dsa_tc_pruned_topk_v7(
         out_topk_pos, out_topk_scores, sc.d_tau_q);
     if (cudaGetLastError() != cudaSuccess) return false;
 
+#if KIMI_DSA_GLOBAL_THRESHOLD
+        if (phase == DsaSeedPhase::seed) return true;
+    }
+#endif
+
     // 5. Seed-deduplicated certified whole-block filter: keep ONLY causal NON-SEED pages with U_block >= tau_B!
     dsa_filter_surviving_pages_kernel<<<num_qb, 256, 0, stream>>>(
         sc.d_page_ub, sc.d_tau_q, sc.d_seed_ids, sc.d_seed_cnt, page_lps, seed_stride,
@@ -1308,6 +1435,16 @@ bool launch_dsa_tc_pruned_topk_v7(
     if (cudaGetLastError() != cudaSuccess) return false;
 
     // Read extra (non-seed) surviving counts (and total surviving counts + page_lps if stats requested)
+#if KIMI_DSA_GLOBAL_THRESHOLD
+    uint32_t max_extra = 0u;
+    const bool shared_waves = phase == DsaSeedPhase::finish || phase == DsaSeedPhase::reference;
+    if (!shared_waves || out_stats_host) {
+        auto* h_extra = sc.h_large_counts ? sc.h_large_counts : sc.h_counts;
+        auto* h_tot_surv = h_extra + sc.max_qblocks;
+        auto* h_page_lps = h_tot_surv + sc.max_qblocks;
+        if (!read_dsa_counts(sc, h_extra, h_tot_surv, h_page_lps, num_qb, num_pages, page_lps, out_stats_host != nullptr, stream))
+            return false;
+#else
     std::vector<uint32_t> h_extra(num_qb), h_tot_surv(num_qb), h_page_lps;
     if (cudaMemcpyAsync(h_extra.data(), sc.d_surv_cnt, num_qb * sizeof(uint32_t), cudaMemcpyDeviceToHost, stream) != cudaSuccess)
         return false;
@@ -1323,6 +1460,7 @@ bool launch_dsa_tc_pruned_topk_v7(
     if (cudaStreamSynchronize(stream) != cudaSuccess) return false;
 
     uint32_t max_extra = 0u;
+#endif
     uint64_t sum_surv = 0ull;
     uint64_t sum_causal = 0ull;
     for (uint32_t qb = 0u; qb < num_qb; qb++) {
@@ -1354,6 +1492,11 @@ bool launch_dsa_tc_pruned_topk_v7(
             ? double(out_stats_host->pruned_block_pages) / double(sum_causal) : 0.0;
     }
 
+#if KIMI_DSA_GLOBAL_THRESHOLD
+    }
+    if (shared_waves) max_extra = max_shard_pages - std::min(max_shard_pages, DSA_V7_SEED_PAGES);
+#endif
+
     // Fast path: ALL surviving pages were ALREADY scored in Step 4! Zero duplicate TC scoring!
     if (max_extra == 0u) return true;
 
@@ -1363,7 +1506,11 @@ bool launch_dsa_tc_pruned_topk_v7(
         uint32_t wave_stride = keep_k + cur_pg * DSA_V7_PAGE_TOKENS;
 
         dsa_copy_incumbent_to_wave_kernel<<<M, 256, 0, stream>>>(
-            out_topk_pos, out_topk_scores, M, keep_k, wave_stride, sc.d_wave_pos, sc.d_wave_scores);
+            out_topk_pos, out_topk_scores, M, keep_k, wave_stride, sc.d_wave_pos, sc.d_wave_scores
+#if KIMI_DSA_GLOBAL_THRESHOLD
+            , shared_waves ? sc.d_surv_cnt : nullptr, p_off
+#endif
+            );
         if (cudaGetLastError() != cudaSuccess) return false;
 
         dsa_tc_score_64x64_kernel<<<dim3(cur_pg * 4u, num_qb), 256, sizeof(DsaTcSmem), stream>>>(
@@ -1373,7 +1520,11 @@ bool launch_dsa_tc_pruned_topk_v7(
 
         dsa_exact_radix_topk_row_kernel<<<M, 256, 0, stream>>>(
             sc.d_wave_scores, sc.d_wave_pos, sc.d_surv_cnt, p_off, cur_pg, keep_k,
-            wave_stride, 0u, M, keep_k, out_topk_pos, out_topk_scores, nullptr);
+            wave_stride, 0u, M, keep_k, out_topk_pos, out_topk_scores, nullptr
+#if KIMI_DSA_GLOBAL_THRESHOLD
+            , shared_waves
+#endif
+            );
         if (cudaGetLastError() != cudaSuccess) return false;
 
         p_off += cur_pg;
@@ -1388,13 +1539,25 @@ bool launch_dsa_merge_ranks_topk_v7(
     uint32_t keep_k,
     uint32_t* out_pos,
     float* out_scores,
-    cudaStream_t stream)
+    cudaStream_t stream
+#if KIMI_DSA_GLOBAL_THRESHOLD
+    , uint32_t result_k
+#endif
+    )
 {
     if (!rank_pairs || !out_pos || num_ranks == 0u || M == 0u || keep_k == 0u || keep_k > DSA_V7_KEEP) {
         return false;
     }
+#if KIMI_DSA_GLOBAL_THRESHOLD
+    if (!result_k) result_k = keep_k;
+    if (result_k > DSA_V7_KEEP || result_k < keep_k) return false;
+#endif
     dsa_merge_ranks_topk2048_v7_kernel<<<M, 1024, 0, stream>>>(
-        rank_pairs, num_ranks, M, keep_k, out_pos, out_scores);
+        rank_pairs, num_ranks, M, keep_k, out_pos, out_scores
+#if KIMI_DSA_GLOBAL_THRESHOLD
+        , result_k
+#endif
+        );
     return cudaGetLastError() == cudaSuccess;
 }
 

@@ -16,6 +16,12 @@
 #if KIMI_C1_RESIDUAL_FUSED
 #include <array>
 #endif
+#if KIMI_MOE_DOWN_PIPELINED
+#include "../src/decode_pipeline.h"
+#include "comm_decode_v5.cuh"
+#include "kimi_z2b_mxfp8_cuda.h"
+#include <chrono>
+#endif
 #include <cuda_runtime.h>
 #include <cuda_fp16.h>
 #include <algorithm>
@@ -574,20 +580,42 @@ void test_c1_residual_fusion() {
 }
 #endif
 
+#if KIMI_MOE_DOWN_PIPELINED
+#include "test_decode_pipeline.cuh"
+#endif
 }  // namespace
 
 int main(int argc, char** argv) {
     const bool residual_only = argc == 2 && std::strcmp(argv[1], "--c1-residual") == 0;
-    if (argc != 1 && !residual_only) {
-        std::fprintf(stderr, "usage: %s [--c1-residual]\n", argv[0]);
+    const bool pipeline_only = argc == 2 && std::strcmp(argv[1], "--pipeline") == 0;
+    const bool unit = argc == 2 && std::strcmp(argv[1], "--unit") == 0;
+    if (argc != 1 && !residual_only && !pipeline_only && !unit) {
+        std::fprintf(stderr, "usage: %s [--c1-residual | --pipeline | --unit]\n", argv[0]);
         return 2;
     }
 #if KIMI_C1_RESIDUAL_FUSED
-    test_c1_residual_fusion();
-    if (residual_only) return 0;
+    if (!pipeline_only) {
+        test_c1_residual_fusion();
+        if (residual_only) return 0;
+    }
 #else
     if (residual_only) {
         std::fprintf(stderr, "--c1-residual requires a build with -DKIMI_C1_RESIDUAL_FUSED=1\n");
+        return 2;
+    }
+#endif
+#if KIMI_MOE_DOWN_PIPELINED
+    if (pipeline_only || unit) {
+        PipelineMesh mesh;
+        test_down_pipeline(mesh);
+        test_mla_pipeline(mesh, false, false);
+        test_mla_pipeline(mesh, true, false);
+        test_mla_pipeline(mesh, false, true);
+        if (pipeline_only) return g_fail ? 1 : 0;
+    }
+#else
+    if (pipeline_only) {
+        std::fprintf(stderr, "--pipeline requires -DKIMI_MOE_DOWN_PIPELINED=1\n");
         return 2;
     }
 #endif

@@ -15,10 +15,13 @@
 //      --turbo its effective bits give NVMe entries of their own.
 //   4c. Bit table: every switch bit of config_flags, sched_ready and use_prefill_v7 is its own (no two switches share
 //      a bit) and keeps its fingerprint property.
+//   4d. switch_flags: every package switch outside config_flags has its own bit; the wire-only switches keep the
+//      fingerprint, the arithmetic ones (kStartupSwitchFingerprintMask) each move it, also together.
 //   5. Mismatch report: names exactly the differing fields.
 //
 // Build: make build/test_startup_digest_host (no CUDA toolkit required).
 #include "startup_digest.h"
+#include "decode_pipeline_layout.h"
 #include "remote_kv_cache.h"
 #include "kimi_nvme_cache.h"
 
@@ -178,7 +181,7 @@ void test_layout() {
         CHECK(std::strcmp(f.name, legacy[i]) == 0 && f.offset == 8u + 4u * i, "legacy field %u is %s at %u", i,
               f.name, f.offset);
     }
-    CHECK(kimi::KIMI_V8_DIGEST_MAGIC == 0x4B494D4956383138ull, "wire magic is not KIMIV818");
+    CHECK(kimi::KIMI_V8_DIGEST_MAGIC == 0x4B494D4956383139ull, "wire magic is not KIMIV819");
     CHECK(kimi::KIMI_V8_NVME_FP_MAGIC == 0x4B494D4956383037ull, "NVMe magic is not KIMIV807");
 }
 
@@ -340,6 +343,13 @@ void test_fingerprint_invariance() {
              d.max_seq_pages = 4096u;
          }},
         {"enable_dspark off", [](StartupDigest& d) { d.config_flags &= ~kimi::kStartupConfigEnableDspark; }},
+        {"short unfused shadow collective", [](StartupDigest& d) { d.switch_flags |= kimi::kStartupSwitchShortUnfusedCheck; }},
+        {"MLA mirror", [](StartupDigest& d) { d.switch_flags |= kimi::kStartupSwitchMlaMirror; }},
+        {"MLA mirror check", [](StartupDigest& d) {
+             d.switch_flags |= kimi::kStartupSwitchMlaMirror | kimi::kStartupSwitchMlaMirrorCheck;
+         }},
+        {"decode pipeline", [](StartupDigest& d) { d.switch_flags |= kimi::kStartupSwitchDecodePipeline; }},
+        {"decode pipeline check", [](StartupDigest& d) { d.switch_flags |= kimi::kStartupSwitchDecodePipelineCheck; }},
         {"remote KV cache off", [](StartupDigest& d) { d.config_flags &= ~kimi::kStartupConfigRemoteKvCache; }},
         {"remote KV cache check", [](StartupDigest& d) {
              d.config_flags |= kimi::kStartupConfigRemoteKvCache | kimi::kStartupConfigRemoteKvCacheCheck;
@@ -415,6 +425,52 @@ void expect_startup_only_diff(const char* what, const StartupDigest& other, cons
     }
     CHECK(same_fingerprint_input(other, def) && fingerprint_crc(other) == kDefaultFingerprintCrc,
           "%s: changes the NVMe fingerprint", what);
+}
+
+// Every package switch outside config_flags has its own switch_flags bit, the all-off build keeps the pinned bytes,
+// the wire-only switches leave the NVMe fingerprint alone and every arithmetic switch moves it to a value of its own
+// (also together with the others and with the Q14.17 config_flags switch).
+void test_switch_flags_bits() {
+    std::printf("[TEST] switch_flags: one bit per package switch, all-off bytes pinned, fingerprint per arithmetic\n");
+    uint32_t seen = 0u;
+    for (uint32_t b : kimi::kStartupSwitchBits) {
+        CHECK(b != 0u && (b & (b - 1u)) == 0u, "switch value 0x%08x is not one bit", b);
+        CHECK((seen & b) == 0u, "two switches share switch_flags bit 0x%08x", b);
+        seen |= b;
+    }
+    CHECK((kimi::kStartupSwitchFingerprintMask & ~seen) == 0u, "fingerprint mask names an unassigned bit");
+    const StartupDigest def = default_build_digest();
+    CHECK(def.switch_flags == 0u && def.dspark_dinkelbach == 0u, "all-off switch_flags 0x%08x", def.switch_flags);
+    CHECK(fingerprint_crc(def) == kDefaultFingerprintCrc, "all-off fingerprint moved");
+    std::vector<uint32_t> crcs = {fingerprint_crc(def)};
+    StartupDigest q1417 = def;
+    q1417.config_flags |= kimi::kStartupConfigMoeDownQ1417;
+    crcs.push_back(fingerprint_crc(q1417));
+    for (uint32_t b : kimi::kStartupSwitchBits) {
+        StartupDigest d = def;
+        d.switch_flags |= b;
+        uint32_t n = 0u;
+        const std::string out = capture_diff(d, def, n);
+        CHECK(n == 1u && out.find("[t]  switch_flags:") != std::string::npos,
+              "switch_flags bit 0x%08x differs in other fields:\n%s", b, out.c_str());
+        const bool fp = (b & kimi::kStartupSwitchFingerprintMask) != 0u;
+        CHECK(same_fingerprint_input(d, def) == !fp, "switch_flags bit 0x%08x: NVMe fingerprint property", b);
+        if (!fp) continue;
+        const StartupDigest got = kimi::startup_digest_fingerprint_input(d, default_cache_key());
+        StartupDigest want = kimi::startup_digest_fingerprint_input(def, default_cache_key());
+        want.dspark_dinkelbach |= b;
+        CHECK(std::memcmp(&got, &want, sizeof(got)) == 0, "switch_flags bit 0x%08x fingerprint encoding", b);
+        crcs.push_back(fingerprint_crc(d));
+        StartupDigest dq = d;
+        dq.config_flags |= kimi::kStartupConfigMoeDownQ1417;
+        crcs.push_back(fingerprint_crc(dq));
+    }
+    StartupDigest all = def;
+    all.switch_flags = seen;
+    crcs.push_back(fingerprint_crc(all));
+    for (uint32_t i = 0u; i < crcs.size(); i++) {
+        for (uint32_t j = 0u; j < i; j++) CHECK(crcs[i] != crcs[j], "arithmetic variants %u and %u share a fingerprint", i, j);
+    }
 }
 
 void test_default_vs_variant_builds() {
@@ -752,7 +808,48 @@ void test_mismatch_report() {
 
 }  // namespace
 
+static void test_pipeline_wire_layout() {
+    for (bool v7 : {false, true}) {
+        unsigned owners[576]{};
+        for (uint32_t r = 0; r < 6; ++r) {
+            const auto part = kimi::MlaInputShard::for_rank(r, v7);
+            CHECK(part.packet_cols == kimi::MlaInputShard::for_rank(0, v7).packet_cols,
+                  "MLA gather payload differs on rank %u", r);
+            CHECK(part.kv_begin + part.kv_cols <= 576u && part.qa_cols + part.kv_cols <= part.packet_cols,
+                  "MLA shard exceeds weights or packet");
+            CHECK(part.copy_begin + part.copy_count <= part.kv_cols, "MLA ownership exceeds GEMV output");
+            CHECK(!v7 || part.kv_begin % 128u == 0u, "V7 shard must start on a panel");
+            for (uint32_t i = 0; i < part.copy_count; ++i) {
+                const uint32_t col = part.kv_begin + part.copy_begin + i;
+                if (col < 576u) ++owners[col];
+            }
+        }
+        for (unsigned count : owners) CHECK(count == 1, "MLA output column needs exactly one owner");
+    }
+}
+
+static void test_pipeline_check_vote() {
+    kimi::PipelineCheckVote votes[6]{};
+    for (auto& v : votes) v.valid = 1;
+    unsigned long long totals[3]{};
+    CHECK(kimi::PipelineCheckVote::summarize(votes, 6, totals), "clean mesh rejected");
+    for (auto& v : votes) {
+        v.valid = 0;
+        CHECK(!kimi::PipelineCheckVote::summarize(votes, 6, totals), "failed rank accepted");
+        v.valid = 1;
+        for (unsigned i = 0; i < 3; ++i) {
+            unsigned long long mismatch_totals[3]{};
+            v.mismatches[i] = 7;
+            CHECK(!kimi::PipelineCheckVote::summarize(votes, 6, mismatch_totals), "parity mismatch accepted");
+            CHECK(mismatch_totals[i] == 7, "incorrect mismatch total");
+            v.mismatches[i] = 0;
+        }
+    }
+}
+
 int main() {
+    test_pipeline_wire_layout();
+    test_pipeline_check_vote();
     test_layout();
     test_pass_band_encoding();
     test_horizon_collision();
@@ -769,6 +866,7 @@ int main() {
     test_turbo_fc1_btab();
     test_switch_bit_table();
     test_p151_turbo_switch_sets();
+    test_switch_flags_bits();
     test_mismatch_report();
     if (g_fail) {
         std::printf("test_startup_digest_host: %d check(s) FAILED\n", g_fail);

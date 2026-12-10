@@ -4,6 +4,7 @@
 #include "kimi_fast_batch.h"
 #include "kimi_kernels.cuh"
 #include "moe_fc1_btab.cuh"
+#include "decode_pipeline.h"
 #include "kimi_moe_decode_wht.h"
 #include "kimi_loader.h"
 #include "kimi_comm_v5_ext.h"
@@ -14,6 +15,8 @@
 #include "remote_kv_cache.h"
 #include "uu_bitmap.h"
 #include "c1_residual_fusion.h"
+#include "longctx_ctrl.h"
+#include "mla_local_mirror.h"
 #include "kimi_turbo.cuh"
 #include "kimi_dspark_tree.h"
 #include "kimi_spec_boost_v7.h"
@@ -380,6 +383,13 @@ static inline uint32_t dsa_blks_bucket(uint32_t blks) {
     return (blks + 31u) & ~31u;
 }
 
+struct C1OwnerCounts {
+    uint32_t pages[8]{}, lengths[8]{};
+    uint32_t peak_pages{}, peak_tokens{};
+    uint32_t graph_bound(uint32_t rows) const;
+    void add(uint32_t gp, uint32_t lp, uint32_t tokens, uint32_t world);
+};
+
 // Lazily allocated continuous-batching GPU scratch (B <= 64 rows, lazy moe_sc saves 124.8 MiB!)
 struct BatchExecArena {
     static constexpr uint32_t MAX_B = SCHED_MAX_BATCH_ROWS;  // 64
@@ -446,6 +456,15 @@ struct BatchExecArena {
     uint32_t*      dsa_loc_pos    = nullptr;      // [64, 2048]
     float*         dsa_loc_scores = nullptr;      // [64, 2048]
     uint32_t*      dsa_loc_counts = nullptr;      // [64]
+#if KIMI_LONGCTX_CTRL_SLIM_CHECK
+    static constexpr size_t ctrl_row_bytes = size_t(rkv::kUniqueRows) * rkv::kRowBytes;
+    static constexpr size_t ctrl_check_bytes = ctrl_row_bytes + sizeof(longctx::CheckCounts);
+    cudaError_t reserve_ctrl_check(cudaStream_t stream);
+    void free_ctrl_check();
+    __nv_bfloat16* ctrl_ref = nullptr;
+    longctx::CheckCounts* ctrl_counts = nullptr;
+    uint64_t ctrl_passes = 0;
+#endif
     uint32_t*      dsa_rk_slots   = nullptr;      // [64, world, 2048]
     uint32_t*      dsa_rk_pos     = nullptr;      // [64, world, 2048]
     float*         dsa_rk_scores  = nullptr;      // [64, world, 2048]
@@ -531,6 +550,15 @@ struct BatchExecArena {
     uint32_t* d_tap_src_row       = nullptr;      // [16]
     uint32_t* d_tap_dst_slot      = nullptr;      // [16]
     uint32_t* d_tap_dst_pos       = nullptr;      // [16]
+#if KIMI_MLA_LOCAL_MIRROR
+    bool mirror_wanted = false;
+    __nv_bfloat16* mirror = nullptr;
+    uint32_t mirror_len = 0u;
+#if KIMI_MLA_LOCAL_MIRROR_CHECK
+    unsigned long long* mirror_counts = nullptr;
+    uint64_t mirror_passes = 0;
+#endif
+#endif
 #if KIMI_REMOTE_KV_CACHE
     // C=1 sharded pass KV cache: pool rows follow the unique rows in gathered_kv, state block after the above.
     // rkv_wanted is set by the engine before alloc (a sharded multi-rank mesh, where the C=1 sharded pass runs).
@@ -590,7 +618,11 @@ struct ProfileAcc {
     enum Bucket : uint32_t {
         B_EMBED = 0, B_ATTN_RES, B_KDA_DENSE, B_KDA_CORE, B_MLA_DENSE, B_MLA_ATTN,
         B_O_PROJ, B_COMM_ATTN, B_DENSE_FFN, B_RTR_DOWN, B_COMM_DR, B_MOE,
-        B_COMM_MS, B_UP_PROJ, B_COMM_UP, B_LM_HEAD, B_OTHER, B_COUNT
+        B_COMM_MS, B_UP_PROJ, B_COMM_UP, B_LM_HEAD, B_OTHER,
+#if KIMI_MOE_DOWN_PIPELINED
+        B_DOWN_CMS,
+#endif
+        B_COUNT
     };
     struct Span { cudaEvent_t a; cudaEvent_t b; Bucket bucket; };
     std::vector<cudaEvent_t> pool;
@@ -623,11 +655,18 @@ struct ProfileAcc {
         for (uint32_t i = 0; i < B_COUNT; i++) tot += ms[i];
         std::fprintf(stderr,
             "[kimi_fast r%u v7 profile M=%u(cap=%u)] sum=%.2f ms | ares=%.2f kda_d=%.2f kda=%.2f mla_d=%.2f mla=%.2f o=%.2f c_attn=%.2f | "
-            "rtr_dn=%.2f c_dr=%.2f moe=%.2f (sh_side=%.2f) c_ms=%.2f up=%.2f c_up=%.2f dffn=%.2f | lm=%.2f emb=%.2f oth=%.2f\n",
+            "rtr_dn=%.2f c_dr=%.2f moe=%.2f (sh_side=%.2f) c_ms=%.2f "
+#if KIMI_MOE_DOWN_PIPELINED
+            "down+c_ms_wall=%.2f "
+#endif
+            "up=%.2f c_up=%.2f dffn=%.2f | lm=%.2f emb=%.2f oth=%.2f\n",
             rank, active_m, max_m, tot,
             ms[B_ATTN_RES], ms[B_KDA_DENSE], ms[B_KDA_CORE], ms[B_MLA_DENSE], ms[B_MLA_ATTN],
             ms[B_O_PROJ], ms[B_COMM_ATTN],
             ms[B_RTR_DOWN], ms[B_COMM_DR], ms[B_MOE], side_ms, ms[B_COMM_MS],
+#if KIMI_MOE_DOWN_PIPELINED
+            ms[B_DOWN_CMS],
+#endif
             ms[B_UP_PROJ], ms[B_COMM_UP], ms[B_DENSE_FFN],
             ms[B_LM_HEAD], ms[B_EMBED], ms[B_OTHER]);
         for (auto e : pool) cudaEventDestroy(e);
@@ -668,6 +707,9 @@ void launch_c1_commit_staged_kv_to_sched(
     const uint32_t* accepted_path, const uint32_t* seq_page_table,
     uint32_t start_pos, uint32_t count, uint32_t num_mla_layers,
     uint32_t world_size, uint32_t rank, uint32_t max_local_pages,
+#if KIMI_MLA_LOCAL_MIRROR
+    __nv_bfloat16* mirror,
+#endif
     __nv_bfloat16* mla_slab, __nv_bfloat16* dsa_slab, cudaStream_t st);
 
 // Interior KDA checkpoints of one C=1 prefill pass (sched_v7_c1_prefill_pass, sched_v7/prefill_plan.h): after `rows[i]`
@@ -775,10 +817,11 @@ struct KimiEngine {
     // C=1 decode, wide and isolated copies, the concurrent prefill slice, decode bursts and batched steps. These run
     // in lockstep, so whether the stamp moved since a run paused is the same on every rank.
     uint64_t c1_work_gen = 0u;
-#if KIMI_REMOTE_KV_CACHE
-    // C=1 sharded pass KV cache: continues only across consecutive C=1 decode steps of one sequence with no other
-    // writer of the working state in between (remote_kv_cache.h).
-    rkv::Ticket rkv_ticket;
+#if KIMI_REMOTE_KV_CACHE || KIMI_MLA_LOCAL_MIRROR || KIMI_MLA_RANK_PARTIAL_LSE
+    // C=1 sharded pass state across consecutive C=1 decode steps of one sequence with no other writer of the working
+    // state in between (remote_kv_cache.h): the KV cache ticket (which also keys the KIMI_MLA_LOCAL_MIRROR contents),
+    // or only the post-launch failure fence of a KIMI_MLA_RANK_PARTIAL_LSE build without either.
+    rkv::C1PassState c1_pass_state;
 #endif
     void touch_c1_work() {
         ++c1_work_gen;
@@ -787,6 +830,9 @@ struct KimiEngine {
 
     // v8 Continuous Batching (C=1..16) + 1M-3M 6-Way Sharded BF16 KV + 256-Tok Radix Prefix Cache!
     SchedEngine*   sched = nullptr;
+#if KIMI_LONGCTX_CTRL_SLIM
+    uint8_t longctx_mode = 0u;  // common capabilities from the boot reservation vote
+#endif
     BatchExecArena batch_arena;
     bool           batch_arena_ptrs_bound = false;
     BatchSeqMeta   batch_seqs[SCHED_MAX_SEQS];
@@ -818,7 +864,7 @@ struct KimiEngine {
         uint32_t max_own_bkt  = 0u;
         uint32_t dsa_scr_cap  = 0u;
         uint32_t dsa_scr_rows = 0u;
-        uint32_t flags_bits   = 0u;  // bit0=kda_splitv, bit1=rtr_overlap, bit2=bucket_b, bit3..4=decode_split_shared, bit5=tree_spec, bit6=capture_taps, bit9=tree_log_decode
+        uint32_t flags_bits   = 0u;  // bit0=kda_splitv, bit1=rtr_overlap, bit2=bucket_b, bit3..4=decode_split_shared, bit5=tree_spec, bit6=capture_taps, bit7=short routed decode, bit9=tree_log_decode
         bool operator==(const BatchGraphKey& o) const {
             return all_pages_replicated == o.all_pages_replicated &&
                    s_cap == o.s_cap && b_cap == o.b_cap && any_dsa == o.any_dsa &&
@@ -914,6 +960,39 @@ struct KimiEngine {
         slot = -1;
     }
 
+#if KIMI_MOE_DOWN_PIPELINED
+    DecodePipeline pipeline;
+#if KIMI_MOE_DOWN_PIPELINED_CHECK
+    bool report_pipeline(bool release, bool local_ok = true) {
+        if (pipeline.report(cfg.rank, cfg.world_size, has_ctrl ? comm : nullptr, stream_main, release, local_ok)) return true;
+        if (has_ctrl && comm) {
+            kimi_comm_v5_inject_error(comm, COMM_V5_ERR_STOPPED);
+            kimi_comm_v5_close_ctrl(comm);
+        }
+        return false;
+    }
+#endif
+    bool pipeline_failure(bool in_graph) {
+        latch_launch_error(cudaErrorLaunchFailure);
+        if (!in_graph) {
+            if (comm) {
+                kimi_comm_v5_inject_error(comm, COMM_V5_ERR_STOPPED);
+                kimi_comm_v5_close_ctrl(comm);
+            }
+            cudaStreamSynchronize(pipeline.wire);
+        }
+        return false;
+    }
+    bool mla_input(const uint8_t* x, const uint8_t* xs, const Fp8Seg* segs, uint32_t n,
+                   const KimiStepState* state, uint32_t rows, cudaStream_t st, bool in_graph) {
+        bool ok;
+        if (tp6_sharded_moe_dense && !turbo && comm_mem.prefill_peer_bytes >= rows * MlaInputShard::max_packet_cols * 2u)
+            ok = pipeline.mla(comm_mem, x, xs, segs, n, state, rows, st, weights_v7_repacked);
+        else
+            ok = launch_mxfp8_gemv_multi(x, xs, segs, n, KIMI_HIDDEN, state, rows, nullptr, st, weights_v7_repacked);
+        return ok || pipeline_failure(in_graph);
+    }
+#endif
     cudaStream_t stream_main  = nullptr;
     cudaStream_t stream_side  = nullptr;
     cudaEvent_t  ev_split     = nullptr;
@@ -938,6 +1017,11 @@ struct KimiEngine {
     unsigned long long* h_residual_mismatches = nullptr;
     unsigned long long residual_check_passes = 0;
     KimiFastStatus residual_check_report(bool release);
+#endif
+#if KIMI_DSPARK_SHORTLIST_MERGE_CHECK
+    shortlist::CheckCounters* d_shortlist_check = nullptr;
+    unsigned long long shortlist_check_steps = 0;
+    KimiFastStatus shortlist_check_report(bool release);
 #endif
     KimiStepState* d_state = nullptr;
     KimiStepState* h_pinned_state = nullptr;
@@ -1397,6 +1481,9 @@ struct KimiEngine {
 
     // Cached Static CUDA Graphs (for kv_len + M <= 2048!) + Lazy T>0 Gumbel Graphs (1 LM-head collective!)
     struct StaticGraph {
+#if KIMI_C1_SHORT_UNFUSED
+        cudaGraphExec_t short_exec = nullptr;
+#endif
         cudaGraph_t graph = nullptr;
         cudaGraphExec_t exec = nullptr;
     };
@@ -1440,12 +1527,28 @@ struct KimiEngine {
     // their W4 / W6 tiles (turbo_l2_prefetch_target); bytes == 0 means no prefetch.
     void next_attn_prefetch(uint32_t l, bool with_head, uint32_t pf_cap, const void*& p, uint32_t& bytes) const;
     void post_attn_prefetch(const LoadedLayer& L, uint32_t pf_cap, const void*& p, uint32_t& bytes) const;
+#if KIMI_MOE_DOWN_PIPELINED
+    bool record_moe_ffn_tail(const LoadedLayer& L, uint32_t l, cudaStream_t st, uint32_t rows, uint32_t max_groups,
+                             __nv_bfloat16* prefix_ptr, const void* pf_next_attn, uint32_t pf_next_attn_b,
+                             ProfileAcc* prof, cudaEvent_t& e_cur, C1Fusion policy = c1_fusion(false, false),
+                             bool in_graph = false,
+                             bool short_decode = false);
+#else
     void record_moe_ffn_tail(const LoadedLayer& L, uint32_t l, cudaStream_t st, uint32_t rows, uint32_t max_groups,
                              __nv_bfloat16* prefix_ptr, const void* pf_next_attn, uint32_t pf_next_attn_b,
-                             ProfileAcc* prof, cudaEvent_t& e_cur, C1Fusion policy = c1_fusion(false, false));
+                             ProfileAcc* prof, cudaEvent_t& e_cur, C1Fusion policy = c1_fusion(false, false),
+                             bool short_decode = false);  // short_decode: KIMI_C1_SHORT_UNFUSED
+#endif
+#if KIMI_C1_SHORT_UNFUSED_CHECK
+    uint8_t* short_ref = nullptr;  // [12, 3584] quantized bytes followed by [12, 112] scales
+    unsigned long long* short_counts = nullptr;  // bytes checked, differing bytes
+    unsigned long long short_last_bytes = 0;
+    unsigned long long short_steps = 0;
+    bool short_check_report(bool release, bool launched = true);
+#endif
     void record_pass(cudaStream_t st, uint32_t max_m, uint32_t max_groups,
                      bool inplace_kda, bool tree_mla, bool with_head,
-                     ProfileAcc* prof = nullptr, bool with_greedy_argmax = true);
+                     ProfileAcc* prof = nullptr, bool with_greedy_argmax = true, bool short_decode = false);
     KimiFastStatus apply_gumbel_sampling_if_needed(const uint64_t* abs_positions, uint32_t M, cudaStream_t st);
     KimiFastStatus enqueue_extract_logprobs(
         const uint32_t* row_indices, const uint32_t* d_winners, uint32_t count, uint32_t top_k, cudaStream_t st);
@@ -1459,12 +1562,13 @@ struct KimiEngine {
     KimiFastStatus finalize_logprobs_synced(
         uint32_t count, const uint32_t* row_top_ks, const uint32_t* chosen_tokens,
         std::vector<KimiTokenLogprob>* out_vec);
-    KimiFastStatus run_profiled_pass(uint32_t active_m, bool inplace_kda, bool tree_mla, bool with_greedy_argmax);
+    KimiFastStatus run_profiled_pass(uint32_t active_m, bool inplace_kda, bool tree_mla, bool with_greedy_argmax, bool short_decode = false);
     bool capture_one(cudaGraph_t& g, cudaGraphExec_t& ge, uint32_t max_m, uint32_t max_groups,
-                     bool inplace_kda, bool tree_mla, bool with_head, bool with_greedy_argmax = true);
+                     bool inplace_kda, bool tree_mla, bool with_head, bool with_greedy_argmax = true, bool short_decode = false);
+    bool capture_verify_bucket(StaticGraph& slot, uint32_t cap, bool inplace, bool gumbel);
     bool capture_graphs();
     bool ensure_prefill_graph_synced();
-    bool ensure_static_graph_synced(uint32_t active_rows, bool inplace_m1, bool is_gumbel, cudaGraphExec_t* out_ge);
+    bool ensure_static_graph_synced(uint32_t active_rows, bool inplace_m1, bool is_gumbel, cudaGraphExec_t* out_ge, bool short_decode = false);
     KimiFastStatus run_dynamic_ctx_v6_pass(const KimiStepState& eff_state, bool with_head);
 
     // Chunked & sharded prefill (src/engine_prefill.cu)
@@ -1492,10 +1596,52 @@ struct KimiEngine {
                                            const PrefillKdaCkpts* kda_ckpts = nullptr);
 
     // Continuous batching, sched_v7 sync & sharded KV decode (src/engine_batch.cu)
+#if KIMI_LONGCTX_CTRL_SLIM_CHECK
+    KimiFastStatus ctrl_check_report(bool release);
+#endif
     bool ensure_batch_arena_ready(bool need_moe_sc = false);
     uint32_t sched_v7_max_seqs_bound() const {
         return std::min<uint32_t>(SCHED_MAX_SEQS, std::max<uint32_t>(max_concurrency * 2u, 16u));
     }
+#if KIMI_MLA_LOCAL_MIRROR
+    rkv::TicketStep<rkv::C1PassState> begin_mirror_step(uint32_t sid,
+                                                        rkv::TicketStep<rkv::C1PassState>::StopFn stop) {
+        if (!c1_pass_state.continues(sid, c1_work_gen)) batch_arena.mirror_len = 0;
+        return rkv::TicketStep<rkv::C1PassState>(c1_pass_state, sid, &c1_work_gen, stop, this);
+    }
+    bool mirror_active(uint32_t sid, uint32_t rows) const {
+        return batch_arena.mirror_wanted && mla_mirror::in_window(rows) && c1_pass_state.open &&
+               c1_pass_state.sid == sid;
+    }
+    KimiFastStatus prepare_mirror(uint32_t rows);
+    cudaError_t append_copy_mirror(uint32_t pos, uint32_t count, uint32_t layers, cudaStream_t st);
+    void patch_copy_wave(uint32_t layer, uint32_t first, uint32_t n, uint32_t total, bool direct);
+    KimiFastStatus attend_copy_mirror(uint32_t layer, uint32_t rows, const __nv_bfloat16* base,
+                                     uint64_t stride, uint32_t max_pages, uint32_t owner_bound);
+#if KIMI_MLA_LOCAL_MIRROR_CHECK
+    cudaError_t check_mirror_append(const uint32_t* pages, uint32_t start, uint32_t count, cudaStream_t st);
+    void check_mirror_selection(uint32_t layer, uint32_t first, uint32_t rows, cudaStream_t st);
+#endif
+    void reserve_mirror_host_state();
+    uint32_t plan_mirror_fill(const uint32_t* pages, uint32_t rows, cudaStream_t st);
+    void fill_mirror_layer(const __nv_bfloat16* base, uint64_t stride, uint32_t max_pages,
+                           uint32_t layer, uint32_t peak, cudaStream_t st);
+#endif
+    KimiFastStatus attend_wide_gathered_mla(const __nv_bfloat16* pages, uint64_t stride,
+        uint32_t local_pages, CtxV6BatchGatheredSeqDesc* descs, uint32_t seq, uint32_t seqs,
+        uint32_t first_row, uint32_t rows, uint32_t committed, uint32_t peak_tokens, bool dsa, cudaStream_t st);
+    KimiFastStatus attend_c1_selected_mla(const __nv_bfloat16* pages, uint64_t stride, uint32_t layer,
+                                         uint32_t rows, cudaStream_t st);
+    void build_c1_sharded_descs(const uint32_t* ancestor_mask, uint32_t layers, cudaStream_t st
+#if KIMI_MLA_LOCAL_MIRROR
+                                , const __nv_bfloat16* mirror = nullptr
+#endif
+                                );
+#if KIMI_MLA_RANK_PARTIAL_LSE
+    bool uses_rank_partial_lse(uint32_t rows) const;
+    KimiFastStatus launch_rank_partial_lse(const __nv_bfloat16* pages, uint64_t page_stride,
+                                          uint32_t mla_idx, uint32_t rows, cudaStream_t st);
+#endif
     void launch_uu_and_compact_kv(
         const __nv_bfloat16* mla_base, uint64_t page_stride, uint32_t max_local_pages,
         uint32_t r0, uint32_t n_rows, uint32_t row_base,
@@ -1534,6 +1680,9 @@ struct KimiEngine {
     // after the first step, every 64 steps, on every new mismatch and when `force` is set. Fails (and stops the
     // mesh) when the counters cannot be read.
     KimiFastStatus decode_check_report(const char* why, bool force);
+#endif
+#if KIMI_MLA_LOCAL_MIRROR_CHECK
+    KimiFastStatus mirror_report(bool release);
 #endif
     bool sync_kda_slot_to_engine(uint32_t slot, cudaStream_t st);
     bool sync_engine_to_kda_slot(uint32_t slot, cudaStream_t st);

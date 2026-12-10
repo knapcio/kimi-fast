@@ -178,6 +178,13 @@ struct PrefillV7Workspace {
     float*         idx_w_f32  = nullptr;           // [M_max, 32]
     uint32_t*      dsa_topk_pos    = nullptr;      // [M_max, 2048]
     float*         dsa_topk_scores = nullptr;      // [dsa_slab_m, 2048]
+#if KIMI_DSA_GLOBAL_THRESHOLD
+    uint8_t        dsa_threshold_vote = 0;  // intersection of all ranks' startup capabilities
+#endif
+#if KIMI_DSA_GLOBAL_THRESHOLD_CHECK
+    unsigned long long dsa_check_steps = 0, dsa_check_slabs = 0, dsa_check_entries = 0, dsa_check_bad = 0;
+    void report_dsa_check(const char* where) const;
+#endif
     float*         dsa_topk_scores_alt       = nullptr; // optional [dsa_slab_m, 2048] (8 MiB for stage-one overlap)
     size_t         dsa_topk_scores_alt_bytes = 0u;
 
@@ -280,6 +287,9 @@ struct ShardedBulkKvArgs {
     uint32_t               max_own_stride    = 0u;
     uint32_t               max_own_pages     = 0u;
     uint32_t               max_local_pages   = 0u;
+#if KIMI_DSA_GLOBAL_THRESHOLD
+    uint32_t               min_own_pages     = 0u;
+#endif
 };
 
 typedef KimiFastStatus (*ShardedMlaPrefillFn)(
@@ -396,6 +406,13 @@ struct PrefillV7RunArgs {
     uint32_t*                    moe_sign_trace               = nullptr;
     uint32_t*                    out_row_coupled              = nullptr;
 };
+
+#if KIMI_DSA_GLOBAL_THRESHOLD
+// Run stage one in isolation on a packed key shard with a fresh set of collective slots.
+KimiFastStatus replay_dsa_stage(PrefillV7Workspace& ws, const PrefillV7RunArgs& args,
+                                unsigned rows, unsigned first_pos, const __nv_bfloat16* keys,
+                                unsigned local_keys, const unsigned* pages, bool global_floor);
+#endif
 
 // Executes one full prefill chunk of M tokens (1 <= M <= ws.cfg.max_chunk_m) across all args.num_layers!
 KimiFastStatus exec_prefill_chunk_v7(

@@ -8,6 +8,17 @@
 #include "kimi_fast.h"
 #include "kimi_moe_layout.cuh"
 
+// Short single-sequence FP32 decode can stage its top-16 fold before the routed all-reduce.
+#ifndef KIMI_C1_SHORT_UNFUSED
+#define KIMI_C1_SHORT_UNFUSED 0
+#endif
+#ifndef KIMI_C1_SHORT_UNFUSED_CHECK
+#define KIMI_C1_SHORT_UNFUSED_CHECK 0
+#endif
+static_assert(KIMI_C1_SHORT_UNFUSED == 0 || KIMI_C1_SHORT_UNFUSED == 1);
+static_assert(KIMI_C1_SHORT_UNFUSED_CHECK == 0 ||
+              (KIMI_C1_SHORT_UNFUSED_CHECK == 1 && KIMI_C1_SHORT_UNFUSED == 1));
+
 struct CommV5DevMem;
 
 namespace kimi {
@@ -710,6 +721,19 @@ void launch_moe_tp6_k1p5_fc1_fused(
     float* moe_partials = nullptr,   // KIMI_MOE_DOWN_Q1417 builds: the partials slab the following Down launch
     uint32_t partial_rows = 0u);     // accumulates into; rows [0, partial_rows) are cleared (ignored otherwise)
 
+#if KIMI_C1_SHORT_UNFUSED_CHECK
+constexpr uint32_t kShortRefScaleOffset = 12u * KIMI_ROUTED_HIDDEN;
+constexpr uint32_t kShortRefBytes = kShortRefScaleOffset + kShortRefScaleOffset / 32u;
+void launch_compare_short_routed(const uint8_t* ref, const uint8_t* quant, const uint8_t* scales,
+                                 const KimiStepState* state, uint32_t rows, unsigned long long* counts,
+                                 cudaStream_t stream);
+#endif
+
+#if KIMI_C1_SHORT_UNFUSED
+void launch_short_routed_fold(const float* partials, const uint32_t* ids, float* out, const KimiStepState* state,
+                              uint32_t rows, uint32_t max_groups, const uint32_t* signs, cudaStream_t stream);
+#endif
+
 // QUAD-ob (4 output blocks = 512 cols/CTA) TP6 k1p5 Down with L2::evict_first
 // When moe_partials != nullptr ([M, 16, 3584] L2-resident), writes non-atomic float4 partials
 // and reduces k=0..15 in exact fixed order (100% deterministic, zero atomicAdd, zero memset!).
@@ -749,6 +773,41 @@ void launch_moe_tp6_k1p5_down_quadob_f32ref(
 void launch_moe_reduce_topk16_f32(const float* partials, const uint32_t* ids, float* accum,
                                  const KimiStepState* state, uint32_t rows, const uint32_t* mask,
                                  uint32_t max_groups, cudaStream_t stream);
+
+// Partition deterministic Down groups by their earliest output row, then reduce each ready row range.
+#ifndef KIMI_MOE_DOWN_PIPELINED
+#define KIMI_MOE_DOWN_PIPELINED 0
+#endif
+#ifndef KIMI_MOE_DOWN_PIPELINED_CHECK
+#define KIMI_MOE_DOWN_PIPELINED_CHECK 0
+#endif
+static_assert(!KIMI_MOE_DOWN_PIPELINED_CHECK || KIMI_MOE_DOWN_PIPELINED, "pipeline check requires pipeline");
+// With KIMI_MOE_DOWN_PIPELINED the short single-sequence path runs inside the pipeline (its unfused form), where the
+// short-path check has no fused reference to compare with; KIMI_MOE_DOWN_PIPELINED_CHECK checks that combination.
+static_assert(!(KIMI_C1_SHORT_UNFUSED_CHECK && KIMI_MOE_DOWN_PIPELINED),
+              "KIMI_C1_SHORT_UNFUSED_CHECK does not cover KIMI_MOE_DOWN_PIPELINED builds: use KIMI_MOE_DOWN_PIPELINED_CHECK");
+
+#if KIMI_MOE_DOWN_PIPELINED
+struct DownPiece {
+    uint32_t slots[1u + KIMI_MOE_WIDE_MAX_GROUPS];  // count, followed by original FC1 group indices
+    KimiStepState state;                            // only active_rows is consumed
+};
+struct DownInputs {
+    const uint32_t* btab;
+    const uint8_t* blobs;
+    const ActiveExpertGroup* groups;
+    const uint32_t* ng;
+    uint32_t max_groups;
+    float* partials;
+    const uint32_t* ids;
+    const MoeDecodeWht* wht;
+    MoeLayout layout;
+};
+void launch_down_partition(const DownInputs&, DownPiece*, const KimiStepState*, uint32_t rows, cudaStream_t);
+void launch_down_piece(const DownInputs&, const DownPiece*, cudaStream_t);
+void launch_down_half_fold(const DownInputs&, uint32_t half, float*, const KimiStepState*, cudaStream_t);
+void launch_down_piece_fold(const DownInputs&, const DownPiece*, uint32_t off, uint32_t rows, float*, cudaStream_t);
+#endif
 
 // Fast trellis_k2 (K2=4) Shared MLP (FFN_TP6 = 1024, HIDDEN = 7168, supports M=1..16!)
 void launch_shared_k2_mlp(

@@ -59,6 +59,8 @@ $(FLAGS_STAMP): FORCE | build
 	@printf '%s\n' '$(EXTRA_CXXFLAGS)' | cmp -s - $@ || printf '%s\n' '$(EXTRA_CXXFLAGS)' > $@
 FORCE:
 
+build/dsa_tc_prefill_v7.o: dsa_threshold.h
+
 MOE_LAYOUT_HDRS := ../include/kimi_moe_layout.cuh ../include/kimi_moe_compact_scales.h
 
 build/kda_wy_v7.o: kda_wy_intra_exact_opt.cuh
@@ -100,12 +102,19 @@ endif
 build/ref_v5_moe.o: ../kernels_v5/moe_prefill_full.cu ../kernels_v5/moe_prefill_full.cuh $(REF_HDRS) $(MOE_LAYOUT_HDRS) $(FLAGS_STAMP) | build
 	$(NVCC) $(NVCCFLAGS) -c $< -o $@
 
+# KIMI_DSA_GLOBAL_THRESHOLD=1 builds: test 24 replays the serving bridge over six simulated ranks, so the binary is
+# linked by the top-level Makefile against the engine objects (with this directory's archive and switch objects).
+ifeq ($(filter -DKIMI_DSA_GLOBAL_THRESHOLD=1,$(EXTRA_CXXFLAGS)),)
 build/test_prefill_v7: test_prefill_v7.cu test_moe_ab.cuh dense_mxfp8_v7.cuh kda_wy_v7.cuh dsa_tc_prefill_v7.cuh flash_mla_unabsorbed_v7.cuh ../include/kimi_postwht_pack.cuh \
                        ../src/prefill_moe_dispatch.cuh ../include/kimi_prefill_dynk.cuh ../include/kimi_prefill_dynk.h \
-                       build/libkimi_prefill_v7.a $(MOE_AB_OBJS) $(REF_CU_OBJS) $(REF_CPP_OBJS) $(FLAGS_STAMP) | build
+                       dsa_threshold.h build/libkimi_prefill_v7.a $(MOE_AB_OBJS) $(REF_CU_OBJS) $(REF_CPP_OBJS) $(FLAGS_STAMP) | build
 	$(NVCC) -O3 -std=c++17 -gencode arch=$(ARCH),code=$(CODE) -I. -I../include -I../kernels_v5 --expt-relaxed-constexpr \
 		-Xcompiler "-Wall -Wextra" -Xlinker --gc-sections $(EXTRA_CXXFLAGS) \
 		test_prefill_v7.cu build/libkimi_prefill_v7.a $(MOE_AB_OBJS) $(REF_CU_OBJS) $(REF_CPP_OBJS) $(LDFLAGS) -o $@
+else
+build/test_prefill_v7: FORCE
+	$(MAKE) -C .. EXTRA_CXXFLAGS="$(EXTRA_CXXFLAGS)" prefill_v7/build/test_prefill_v7
+endif
 
 # The test forces KIMI_TURBO_KDA_FP16=1 itself; the other switches come from EXTRA_CXXFLAGS like every test here.
 build/test_kda_fp16_ab: test_kda_fp16_ab.cu kda_wy_v7.cu kda_wy_v7.cuh kda_wy_fp16.cuh ../include/kimi_fast.h ../include/kimi_ptx.cuh \
