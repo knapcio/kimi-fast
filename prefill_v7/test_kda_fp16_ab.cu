@@ -219,8 +219,11 @@ int main(int argc, char** argv) {
                     M, ey.rel_l2, ey.max_abs, ey.cos_sim, es.rel_l2, es.max_abs, es.cos_sim, ok ? "OK" : "FAIL");
 
         auto launch_full = [&](int v) {
-            kimi_v7::launch_kda_wy_recurrence_only_v7(
-                d_q, d_k, d_v, d_g, d_rate, v ? d_s1 : d_s0, v ? d_y1 : d_y0, M, sc, 0, 1, uint32_t(v));
+            if (!kimi_v7::launch_kda_wy_recurrence_only_v7(
+                    d_q, d_k, d_v, d_g, d_rate, v ? d_s1 : d_s0, v ? d_y1 : d_y0, M, sc, 0, 1, uint32_t(v))) {
+                std::fprintf(stderr, "FAIL: timed launch failed (v=%d, M=%u)\n", v, M);
+                std::exit(2);
+            }
         };
         Stats w_full[2], c_full[2];
         time_ab(launch_full, runs, false, fl, w_full);
@@ -231,6 +234,118 @@ int main(int argc, char** argv) {
         std::printf("  M=%-4u full  cold split %8.1f us [%7.1f..%7.1f]  fp16 %8.1f us [%7.1f..%7.1f]  delta %+6.2f%%\n",
                     M, c_full[0].med, c_full[0].p25, c_full[0].p75, c_full[1].med, c_full[1].p25, c_full[1].p75,
                     100.0 * (c_full[1].med - c_full[0].med) / std::max(c_full[0].med, 1e-3f));
+    }
+
+    // Also test the production fused <true> output path (launch_kda_wy_prefill_v7: BF16 + MXFP8 + state).
+    {
+        auto to_bf16 = [](float f) -> __nv_bfloat16 { return __float2bfloat16_rn(f); };
+        auto from_bf16 = [](uint16_t b) -> float {
+            uint32_t u = uint32_t(b) << 16u;
+            float f = 0.0f;
+            std::memcpy(&f, &u, 4u);
+            return f;
+        };
+        auto decode_e4m3_ue8m0 = [](uint8_t q, uint8_t sc_byte) -> float {
+            const float sign = (q & 0x80u) ? -1.0f : 1.0f;
+            const int exp = int((q >> 3u) & 0xFu);
+            const int man = int(q & 0x7u);
+            float val = (exp == 0) ? (std::ldexp(float(man), -9)) : std::ldexp(1.0f + float(man) * 0.125f, exp - 7);
+            const float scale = (sc_byte == 0u) ? 0.0f : std::ldexp(1.0f, int(sc_byte) - 127);
+            return sign * val * scale;
+        };
+
+        constexpr uint32_t FM_MAX = 1024u;
+        std::vector<__nv_bfloat16> h_qr(size_t(FM_MAX) * KIMI_KDA_OUT_TP6), h_kr(h_qr.size()),
+            h_vr(h_qr.size()), h_gr(h_qr.size()), h_fb(h_qr.size());
+        std::vector<__nv_bfloat16> h_br(size_t(FM_MAX) * KIMI_HEADS_TP6);
+        std::vector<__nv_bfloat16> h_cq(KIMI_KDA_OUT_TP6 * 4u), h_ck(h_cq.size()), h_cv(h_cq.size());
+        std::vector<__nv_bfloat16> h_on(KIMI_HEAD_DIM);
+        std::vector<__nv_bfloat16> h_hist(3u * KIMI_KDA_OUT_TP6);
+        std::vector<float> h_dtb(KIMI_KDA_OUT_TP6), h_alog(KIMI_HEADS_TP6);
+        for (auto& x : h_qr) x = to_bf16(rng.uniform_signed(0.5f));
+        for (auto& x : h_kr) x = to_bf16(rng.uniform_signed(0.5f));
+        for (auto& x : h_vr) x = to_bf16(rng.uniform_signed(0.5f));
+        for (auto& x : h_gr) x = to_bf16(rng.uniform_signed(1.0f));
+        for (auto& x : h_fb) x = to_bf16(rng.uniform_signed(1.0f));
+        for (auto& x : h_br) x = to_bf16(rng.uniform_signed(1.0f));
+        for (auto& x : h_cq) x = to_bf16(rng.uniform_signed(0.3f));
+        for (auto& x : h_ck) x = to_bf16(rng.uniform_signed(0.3f));
+        for (auto& x : h_cv) x = to_bf16(rng.uniform_signed(0.3f));
+        for (auto& x : h_on) x = to_bf16(rng.uniform_pos(0.5f, 1.5f));
+        for (auto& x : h_hist) x = to_bf16(rng.uniform_signed(0.2f));
+        for (auto& x : h_dtb) x = rng.uniform_signed(0.5f);
+        for (auto& x : h_alog) x = rng.uniform_pos(-1.0f, 0.5f);
+
+        __nv_bfloat16 *d_qr, *d_kr, *d_vr, *d_gr, *d_fb, *d_br, *d_cq, *d_ck, *d_cv, *d_on;
+        __nv_bfloat16 *d_hq0, *d_hk0, *d_hv0, *d_hq1, *d_hk1, *d_hv1, *d_ob0, *d_ob1;
+        float *d_dtb, *d_alog;
+        uint8_t *d_fq0, *d_fs0, *d_fq1, *d_fs1;
+        auto up = [](const auto& v, auto*& p) {
+            CK(cudaMalloc(&p, v.size() * sizeof(v[0])));
+            CK(cudaMemcpy(p, v.data(), v.size() * sizeof(v[0]), cudaMemcpyHostToDevice));
+        };
+        up(h_qr, d_qr); up(h_kr, d_kr); up(h_vr, d_vr); up(h_gr, d_gr); up(h_fb, d_fb); up(h_br, d_br);
+        up(h_cq, d_cq); up(h_ck, d_ck); up(h_cv, d_cv); up(h_on, d_on);
+        up(h_dtb, d_dtb); up(h_alog, d_alog);
+        CK(cudaMalloc(&d_hq0, h_hist.size() * 2u)); CK(cudaMalloc(&d_hk0, h_hist.size() * 2u)); CK(cudaMalloc(&d_hv0, h_hist.size() * 2u));
+        CK(cudaMalloc(&d_hq1, h_hist.size() * 2u)); CK(cudaMalloc(&d_hk1, h_hist.size() * 2u)); CK(cudaMalloc(&d_hv1, h_hist.size() * 2u));
+        CK(cudaMalloc(&d_ob0, h_qr.size() * 2u));   CK(cudaMalloc(&d_ob1, h_qr.size() * 2u));
+        CK(cudaMalloc(&d_fq0, h_qr.size()));        CK(cudaMalloc(&d_fq1, h_qr.size()));
+        CK(cudaMalloc(&d_fs0, size_t(FM_MAX) * 64u)); CK(cudaMalloc(&d_fs1, size_t(FM_MAX) * 64u));
+
+        for (uint32_t M : {137u, 1024u}) {
+            CK(cudaMemcpy(d_s0, h_s0.data(), kStateN * 4u, cudaMemcpyHostToDevice));
+            CK(cudaMemcpy(d_s1, h_s0.data(), kStateN * 4u, cudaMemcpyHostToDevice));
+            CK(cudaMemcpy(d_hq0, h_hist.data(), h_hist.size() * 2u, cudaMemcpyHostToDevice));
+            CK(cudaMemcpy(d_hk0, h_hist.data(), h_hist.size() * 2u, cudaMemcpyHostToDevice));
+            CK(cudaMemcpy(d_hv0, h_hist.data(), h_hist.size() * 2u, cudaMemcpyHostToDevice));
+            CK(cudaMemcpy(d_hq1, h_hist.data(), h_hist.size() * 2u, cudaMemcpyHostToDevice));
+            CK(cudaMemcpy(d_hk1, h_hist.data(), h_hist.size() * 2u, cudaMemcpyHostToDevice));
+            CK(cudaMemcpy(d_hv1, h_hist.data(), h_hist.size() * 2u, cudaMemcpyHostToDevice));
+            CK(cudaMemset(d_ob0, 0x7F, size_t(M) * KIMI_KDA_OUT_TP6 * 2u));
+            CK(cudaMemset(d_ob1, 0xFF, size_t(M) * KIMI_KDA_OUT_TP6 * 2u));
+            CK(cudaMemset(d_fq0, 0x7F, size_t(M) * KIMI_KDA_OUT_TP6));
+            CK(cudaMemset(d_fq1, 0xFF, size_t(M) * KIMI_KDA_OUT_TP6));
+            CK(cudaMemset(d_fs0, 0x7F, size_t(M) * 64u));
+            CK(cudaMemset(d_fs1, 0xFF, size_t(M) * 64u));
+
+            if (!kimi_v7::launch_kda_wy_prefill_v7(d_qr, d_kr, d_vr, d_gr, d_fb, d_br, d_cq, d_ck, d_cv,
+                    d_dtb, d_alog, d_on, d_hq0, d_hk0, d_hv0, d_s0, d_ob0, d_fq0, d_fs0, M, sc, 0, 1, nullptr, 0u) ||
+                !kimi_v7::launch_kda_wy_prefill_v7(d_qr, d_kr, d_vr, d_gr, d_fb, d_br, d_cq, d_ck, d_cv,
+                    d_dtb, d_alog, d_on, d_hq1, d_hk1, d_hv1, d_s1, d_ob1, d_fq1, d_fs1, M, sc, 0, 1, nullptr, 1u)) {
+                std::fprintf(stderr, "FAIL: fused launch_kda_wy_prefill_v7 failed at M=%u\n", M);
+                return 1;
+            }
+            CK(cudaDeviceSynchronize());
+            const size_t n = size_t(M) * KIMI_KDA_OUT_TP6;
+            std::vector<uint16_t> hb0(n), hb1(n);
+            std::vector<uint8_t> hq0(n), hq1(n), hs0(size_t(M) * 64u), hs1(size_t(M) * 64u);
+            std::vector<float> fb0(n), fb1(n), ff0(n), ff1(n), s0(kStateN), s1(kStateN);
+            CK(cudaMemcpy(hb0.data(), d_ob0, n * 2u, cudaMemcpyDeviceToHost));
+            CK(cudaMemcpy(hb1.data(), d_ob1, n * 2u, cudaMemcpyDeviceToHost));
+            CK(cudaMemcpy(hq0.data(), d_fq0, n, cudaMemcpyDeviceToHost));
+            CK(cudaMemcpy(hq1.data(), d_fq1, n, cudaMemcpyDeviceToHost));
+            CK(cudaMemcpy(hs0.data(), d_fs0, size_t(M) * 64u, cudaMemcpyDeviceToHost));
+            CK(cudaMemcpy(hs1.data(), d_fs1, size_t(M) * 64u, cudaMemcpyDeviceToHost));
+            CK(cudaMemcpy(s0.data(), d_s0, kStateN * 4u, cudaMemcpyDeviceToHost));
+            CK(cudaMemcpy(s1.data(), d_s1, kStateN * 4u, cudaMemcpyDeviceToHost));
+            for (size_t i = 0; i < n; i++) {
+                fb0[i] = from_bf16(hb0[i]);
+                fb1[i] = from_bf16(hb1[i]);
+                ff0[i] = decode_e4m3_ue8m0(hq0[i], hs0[i >> 5u]);
+                ff1[i] = decode_e4m3_ue8m0(hq1[i], hs1[i >> 5u]);
+            }
+            Err eb = compare_f32(fb0, fb1), ef = compare_f32(ff0, ff1), es = compare_f32(s0, s1);
+            const bool ok = (eb.nonfin == 0u && ef.nonfin == 0u && es.nonfin == 0u &&
+                             eb.rel_l2 <= 0.02 && ef.rel_l2 <= 0.03 && es.rel_l2 <= 0.02);
+            if (!ok) fails++;
+            std::printf("  M=%-4u fused<true> BF16 rel_l2=%.5f | FP8 rel_l2=%.5f | S rel_l2=%.5f %s\n",
+                        M, eb.rel_l2, ef.rel_l2, es.rel_l2, ok ? "OK" : "FAIL");
+        }
+        cudaFree(d_qr); cudaFree(d_kr); cudaFree(d_vr); cudaFree(d_gr); cudaFree(d_fb); cudaFree(d_br);
+        cudaFree(d_cq); cudaFree(d_ck); cudaFree(d_cv); cudaFree(d_on); cudaFree(d_dtb); cudaFree(d_alog);
+        cudaFree(d_hq0); cudaFree(d_hk0); cudaFree(d_hv0); cudaFree(d_hq1); cudaFree(d_hk1); cudaFree(d_hv1);
+        cudaFree(d_ob0); cudaFree(d_ob1); cudaFree(d_fq0); cudaFree(d_fq1); cudaFree(d_fs0); cudaFree(d_fs1);
     }
 
     sc.free();

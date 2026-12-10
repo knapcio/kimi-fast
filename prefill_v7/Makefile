@@ -64,6 +64,8 @@ MOE_LAYOUT_HDRS := ../include/kimi_moe_layout.cuh ../include/kimi_moe_compact_sc
 build/%.o: %.cu %.cuh ../include/kimi_fast.h ../include/kimi_ptx.cuh ../include/kimi_kernels.cuh ../include/kimi_turbo.cuh ../include/kimi_z2b_hooks.cuh $(MOE_LAYOUT_HDRS) $(FLAGS_STAMP) | build
 	$(NVCC) $(NVCCFLAGS) -c $< -o $@
 
+build/kda_wy_v7.o: kda_wy_fp16.cuh
+
 # moe_prefill_v7.cu once per switch setting, each in its own namespace (test_moe_ab.cu), for tests 12-14.
 MOE_AB_OBJS := build/moe_ab_off.o build/moe_ab_reuse.o build/moe_ab_rowt.o build/moe_ab_both.o
 build/moe_ab_off.o:   AB_FLAGS := -DKIMI_MOE_AB_NS=moe_ab_off   -DKIMI_PREFILL_TILE_REUSE=0 -DKIMI_PREFILL_DOWN_TRANSPOSED=0

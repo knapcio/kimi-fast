@@ -19,6 +19,9 @@
 #ifndef KIMI_TURBO_KDA_FP16
 #define KIMI_TURBO_KDA_FP16 0
 #endif
+#if KIMI_TURBO_KDA_FP16 != 0 && KIMI_TURBO_KDA_FP16 != 1
+#error "KIMI_TURBO_KDA_FP16 must be 0 or 1"
+#endif
 
 namespace kimi_v7 {
 
