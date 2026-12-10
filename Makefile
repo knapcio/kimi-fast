@@ -15,7 +15,8 @@ LDFLAGS   := -L$(CUDA_LIB) -lcuda -libverbs -lpthread -lgomp
 # Extra compiler flags for every libkimi_fast object and test binary, e.g. the --turbo weight profile A/B.
 # Since v1.5.1 the switches of KIMI_DEFAULT_ON_SWITCHES (kimi_switches.mk) default to 1 in their own headers, so a
 # plain `make` builds the measured release configuration; each one is turned off with -D<NAME>=0, all of them with
-# make 'EXTRA_CXXFLAGS=$(KIMI_ALL_OFF_FLAGS)' (the v1.5.0 configuration). Their entries below give the =0 form.
+# make 'EXTRA_CXXFLAGS=$(KIMI_ALL_OFF_FLAGS)' (the v1.5.0 configuration). Their entries below give the =0 form;
+# KIMI_WIDE_DECODE_FAST is not among them (opt-in, -DKIMI_WIDE_DECODE_FAST=1).
 #   make EXTRA_CXXFLAGS=-DKIMI_TURBO_PROFILE=1     (0 = W4, 1 = W6, 2 = HYBRID W4 qkvg + W6 rest; default 2)
 #   make EXTRA_CXXFLAGS=-DKIMI_W6A8_REG80=1        (bit-exact narrow W6 GEMV in DSpark and turbo, default 0; no
 #        StartupDigest bit)
@@ -126,10 +127,10 @@ LDFLAGS   := -L$(CUDA_LIB) -lcuda -libverbs -lpthread -lgomp
 #        include/kimi_kda_tree_dfs_opt.cuh, build/test_kda_decode_ab)
 #   make EXTRA_CXXFLAGS=-DKIMI_MOE_FC1_DBUF=1       (decode MoE 2-chunk FC1 with double-buffered B tables: 57 instead of
 #        84 barriers per task, +4 KB shared memory per CTA, bit-identical outputs; default 0)
-#   make EXTRA_CXXFLAGS=-DKIMI_WIDE_DECODE_FAST=0   (lossless 17..64-row wide decode: fused Dispatch+Pre-WHT + factored
-#        Pre/Post-WHT MoE matching narrow <=16-row bits, single-pass ks=4 Z2B multi-tile for small-N segments, and
-#        decode forms for wide batched steps; StartupDigest use_prefill_v7 bit 4, kept by the NVMe fingerprint;
-#        default 1; build/test_wide_decode_ab)
+#   make EXTRA_CXXFLAGS=-DKIMI_WIDE_DECODE_FAST=1   (opt-in, default 0: lossless 17..64-row wide decode: fused Dispatch+
+#        Pre-WHT + factored Pre/Post-WHT MoE matching narrow <=16-row bits, single-pass ks=4 Z2B multi-tile for small-N
+#        segments, and decode forms for wide batched steps; StartupDigest use_prefill_v7 bit 4, kept by the NVMe
+#        fingerprint; build/test_wide_decode_ab. Off by default: tokens per step fell at 2, 4 and 8 streams)
 #   make EXTRA_CXXFLAGS=-DKIMI_MOE_DOWN_Q1417=1     (decode MoE Down adds each pick into per-row Q14.17 accumulators, the
 #        prefill Down scatter's fixed point, instead of FP32 partials per top-k slot; the top-16 reduce and the routed
 #        c_ms read one value per column. Other arithmetic: StartupDigest config_flags bit 7 and the NVMe fingerprint;

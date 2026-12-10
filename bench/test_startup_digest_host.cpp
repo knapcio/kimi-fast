@@ -26,9 +26,9 @@
 //      fingerprint, and every decision-policy switch has its own bit, so any two settings give different versions.
 //   7. v1.5.1 default build (the switches of kimi_switches.mk KIMI_DEFAULT_ON_SWITCHES at their header default 1): its
 //      wire bytes, NVMe fingerprint input and short-prompt prior record are pinned; it differs from the all-off build
-//      in exactly use_prefill_v7, config_flags, dspark_irls_variant and switch_flags; its NVMe fingerprint differs
-//      from the all-off one (KIMI_WIDE_DECODE_FAST, use_prefill_v7 bit 4), so it never reads entries written by
-//      v1.5.0 or by an all-off build, in default mode or with --turbo.
+//      in exactly config_flags, dspark_irls_variant and switch_flags; in default mode its NVMe fingerprint equals the
+//      all-off (v1.5.0) one, so it reads entries written by v1.5.0, while the opt-in KIMI_WIDE_DECODE_FAST
+//      (use_prefill_v7 bit 4) and --turbo key entries of their own.
 //
 // Most checks start from the all-off build (every switch of KIMI_DEFAULT_ON_SWITCHES at 0, the v1.5.0 configuration)
 // and toggle one setting; check 7 relates it to the default build.
@@ -136,9 +136,9 @@ StartupDigest all_off_build_digest(kimi_v7::DownBuild down = kimi_v7::DownBuild:
 // header default 1, without --turbo. Field values as agree_startup_digest / fill_digest_dspark_prior compute them;
 // the other default-on switches have no StartupDigest bit (bit-identical kernels, or agreed by the readiness vote:
 // KIMI_DSA_GLOBAL_THRESHOLD, KIMI_LONGCTX_CTRL_SLIM), and the --turbo-only bits stay 0 without --turbo.
+// KIMI_WIDE_DECODE_FAST (use_prefill_v7 bit 4) is opt-in and not part of it.
 StartupDigest default_build_digest() {
     StartupDigest d = all_off_build_digest();
-    d.use_prefill_v7 |= kimi::kStartupPrefillWideDecodeFast;        // KIMI_WIDE_DECODE_FAST (fingerprint)
     d.switch_flags |= kimi::kStartupSwitchMlaMirror;                // KIMI_MLA_LOCAL_MIRROR (wire only)
     d.config_flags |= (1u << kimi::kStartupConfigTurboPrefillFp8Shift) |  // compiled --turbo switches (startup only)
                       kimi::kStartupConfigTurboKdaFp16 | kimi::kStartupConfigTurboMlaTc | kimi::kStartupConfigTurboDsaTc;
@@ -189,19 +189,9 @@ constexpr uint32_t kAllOffFingerprintWords[34] = {
     0x3f800000u, 0x00000001u, 0x00000040u, 0x04001006u,
 };
 constexpr uint32_t kAllOffFingerprintCrc = 0x06a76a15u;  // crc32c(fingerprint input, 136 B, 0x517CC1B7)
-// v1.5.1 default build (default_build_digest): crc32c of all 240 wire bytes, its NVMe fingerprint input (136 B) and
-// the crc32c of that input, and the crc32c of its 40-byte short-prompt prior record.
-// The fingerprint words equal the all-off ones except word 19 (use_prefill_v7 bit 4, KIMI_WIDE_DECODE_FAST).
-constexpr uint32_t kDefaultWireCrc = 0x825892d4u;
-constexpr uint32_t kDefaultFingerprintWords[34] = {
-    0x56383037u, 0x4b494d49u, 0x00000006u, 0x0000005du, 0x00000001u, 0x00000001u,
-    0x00001000u, 0x00000006u, 0x00000004u, 0x00000005u, 0x00000001u, 0x3ee66666u,
-    0x00000000u, 0x00000001u, 0x00000001u, 0x00000001u, 0x00000000u, 0x0000002au,
-    0x00000000u, 0x123f04f1u, 0x00007001u, 0x00000010u, 0x0b000001u, 0x00200000u,
-    0x4010872eu, 0xbffffbffu, 0x00001000u, 0x00000016u, 0x00000001u, 0x3eb33333u,
-    0x3f800000u, 0x00000001u, 0x00000040u, 0x04001006u,
-};
-constexpr uint32_t kDefaultFingerprintCrc = 0x44986f72u;
+// v1.5.1 default build (default_build_digest): crc32c of all 240 wire bytes and of its 40-byte short-prompt prior
+// record. Its NVMe fingerprint input is the all-off one above (kAllOffFingerprintWords, kAllOffFingerprintCrc).
+constexpr uint32_t kDefaultWireCrc = 0xac174627u;
 constexpr uint32_t kDefaultShortPriorCrc = 0x55ac4362u;
 // crc32c of all 240 wire bytes of the all-off build above (KIMIV819 layout; switch_flags and profile_every 0).
 constexpr uint32_t kAllOffWireCrc = 0x2b5ab2c8u;
@@ -1067,7 +1057,7 @@ void test_cache_pool_tokens_transport_only() {
 }
 
 void test_v151_default_build() {
-    std::printf("[TEST] v1.5.1 default build: pinned bytes, fields against the all-off build, new NVMe key\n");
+    std::printf("[TEST] v1.5.1 default build: pinned bytes, fields against the all-off build, the v1.5.0 NVMe key\n");
     const StartupDigest def = default_build_digest();
     const StartupDigest off = all_off_build_digest();
     const uint32_t wire = nvme_cache_crc32c(&def, sizeof(def), 0x517CC1B7u);
@@ -1076,31 +1066,32 @@ void test_v151_default_build() {
     uint32_t words[34];
     std::memcpy(words, &fp, sizeof(words));
     for (uint32_t i = 0u; i < 34u; i++) {
-        CHECK(words[i] == kDefaultFingerprintWords[i], "default fingerprint word %u = 0x%08x, pinned 0x%08x", i,
-              words[i], kDefaultFingerprintWords[i]);
+        CHECK(words[i] == kAllOffFingerprintWords[i], "default fingerprint word %u = 0x%08x, pinned 0x%08x", i,
+              words[i], kAllOffFingerprintWords[i]);
     }
-    CHECK(fingerprint_crc(def) == kDefaultFingerprintCrc, "default fingerprint crc 0x%08x, pinned 0x%08x",
-          fingerprint_crc(def), kDefaultFingerprintCrc);
+    CHECK(fingerprint_crc(def) == kAllOffFingerprintCrc, "default fingerprint crc 0x%08x, pinned 0x%08x",
+          fingerprint_crc(def), kAllOffFingerprintCrc);
     const kimi::StartupDigestShortPrior sp = default_short_prior();
     const uint32_t sp_crc = nvme_cache_crc32c(&sp, sizeof(sp), 0x517CC1B7u);
     CHECK(sp_crc == kDefaultShortPriorCrc, "default short-prior record crc 0x%08x, pinned 0x%08x", sp_crc,
           kDefaultShortPriorCrc);
 
-    // Against the all-off build: exactly four fields differ, so the two refuse to start together.
+    // Against the all-off build: exactly three fields differ, so the two refuse to start together.
     uint32_t n = 0u;
     const std::string out = capture_diff(def, off, n);
-    CHECK(n == 4u, "default vs all-off: %u differing fields, want 4:\n%s", n, out.c_str());
-    for (const char* f : {"use_prefill_v7", "config_flags", "dspark_irls_variant", "switch_flags"}) {
+    CHECK(n == 3u, "default vs all-off: %u differing fields, want 3:\n%s", n, out.c_str());
+    for (const char* f : {"config_flags", "dspark_irls_variant", "switch_flags"}) {
         CHECK(out.find(std::string("[t]  ") + f + ":") != std::string::npos, "default vs all-off: %s not named:\n%s",
               f, out.c_str());
     }
-    // The NVMe key moves only by the wide-decode arithmetic bit: the mirror, the compiled --turbo switches and the
-    // estimator variants are startup-only.
-    StartupDigest off_wide = off;
-    off_wide.use_prefill_v7 |= kimi::kStartupPrefillWideDecodeFast;
-    CHECK(!same_fingerprint_input(def, off) && fingerprint_crc(def) != kAllOffFingerprintCrc,
-          "the default build reuses the all-off (v1.5.0) NVMe entries");
-    CHECK(same_fingerprint_input(def, off_wide), "the default NVMe key holds more than the wide-decode bit");
+    // In default mode the NVMe key stays the all-off (v1.5.0) one: the mirror, the compiled --turbo switches and the
+    // estimator variants are startup-only. The opt-in wide-decode arithmetic bit moves it.
+    CHECK(same_fingerprint_input(def, off) && fingerprint_crc(def) == kAllOffFingerprintCrc,
+          "the default build does not reuse the all-off (v1.5.0) NVMe entries");
+    StartupDigest def_wide = def;
+    def_wide.use_prefill_v7 |= kimi::kStartupPrefillWideDecodeFast;
+    CHECK(!same_fingerprint_input(def_wide, def) && fingerprint_crc(def_wide) != kAllOffFingerprintCrc,
+          "-DKIMI_WIDE_DECODE_FAST=1 shares NVMe entries with the default build");
     // With --turbo the default build keys its own entries too.
     const StartupDigest t_def = turbo_build_digest(false), t_off = turbo_build_digest(true);
     CHECK(t_def.dspark_irls_variant == 0u && t_def.dspark_irls_variant == t_off.dspark_irls_variant,

@@ -633,7 +633,7 @@ void launch_moe_group_dispatch(
 void launch_moe_decode_extract_mags(const uint8_t* moe_blobs, __half* mags, cudaStream_t stream,
                                     MoeLayout layout = MoeLayout::Full);
 
-// Lossless wide-decode acceleration (compile time, default 1; make EXTRA_CXXFLAGS=-DKIMI_WIDE_DECODE_FAST=0 turns it off).
+// Lossless wide-decode acceleration (compile time, opt-in, default 0; make EXTRA_CXXFLAGS=-DKIMI_WIDE_DECODE_FAST=1).
 // For 17..64-row decode/verify steps:
 //   1. Fused single-launch wide dispatch + Pre-WHT (CTA 0 dispatches groups while CTAs 1..N run moe_dec_prewht_warp
 //      in parallel) + factored Pre-WHT FC1 / Post-WHT Down / Post-WHT routed c_ms (matches narrow <= 16-row bits).
