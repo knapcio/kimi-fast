@@ -491,6 +491,7 @@ void test_fingerprint_invariance() {
              d.switch_flags |= kimi::kStartupSwitchMlaMirror | kimi::kStartupSwitchMlaMirrorCheck;
          }},
         {"decode pipeline", [](StartupDigest& d) { d.switch_flags |= kimi::kStartupSwitchDecodePipeline; }},
+        {"decode L2 prefetch check", [](StartupDigest& d) { d.switch_flags |= kimi::kStartupSwitchL2PrefetchCheck; }},
         {"decode pipeline check", [](StartupDigest& d) { d.switch_flags |= kimi::kStartupSwitchDecodePipelineCheck; }},
         {"packed prefill on", [](StartupDigest& d) { d.switch_flags |= kimi::kStartupSwitchPackedPrefill; }},
         {"remote KV cache off", [](StartupDigest& d) { d.config_flags &= ~kimi::kStartupConfigRemoteKvCache; }},

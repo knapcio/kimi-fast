@@ -17,6 +17,9 @@ LDFLAGS   := -L$(CUDA_LIB) -lcuda -libverbs -lpthread -lgomp
 # plain `make` builds the measured release configuration; each one is turned off with -D<NAME>=0, all of them with
 # make 'EXTRA_CXXFLAGS=$(KIMI_ALL_OFF_FLAGS)' (the v1.5.0 configuration). Their entries below give the =0 form;
 # KIMI_WIDE_DECODE_FAST is not among them (opt-in, -DKIMI_WIDE_DECODE_FAST=1).
+#   make EXTRA_CXXFLAGS=-DKIMI_L2_PF_WIDE=1 (exact decode lookahead in c_ms and c_up, default 0)
+#        KIMI_L2_PF_BYTES sets the window ceiling in bytes (8 MiB default, 128-byte multiples up to 12 MiB).
+#        Add -DKIMI_L2_PF_WIDE_CHECK=1 for a cross-rank vote on attention projection parity (startup-only switch_flags bit 15).
 #   make EXTRA_CXXFLAGS=-DKIMI_TURBO_PROFILE=1     (0 = W4, 1 = W6, 2 = HYBRID W4 qkvg + W6 rest; default 2)
 #   make EXTRA_CXXFLAGS=-DKIMI_W6A8_REG80=1        (bit-exact narrow W6 GEMV in DSpark and turbo, default 0; no
 #        StartupDigest bit)
@@ -439,6 +442,7 @@ src/engine_batch.o src/engine_prefill.o src/kimi_prefill_v7_bridge.o: include/ki
 $(CU_SRCS:.cu=.o): include/kimi_dspark_shortlist.h src/packed_prefill.h
 src/kimi_comm_v5_ext.o: src/dspark_shortlist.cuh
 src/engine_api.o: src/engine_ctrl.h dspark_tree/d2_sibling.h sched_v7/prefill_pick.h sched_v7/draft_tip.hpp dspark_tree/tip_window.hpp sched_v7/sched_internal.h sched_v7/packed_roots.h sched_v7/prefill_plan.h sched_v7/cold_prefix.h spec_boost_v7/spec_horizon.hpp dspark_tree/dspark_passes.h
+src/engine_decode.o: src/decode_l2_weights.cuh src/decode_pipeline_layout.h src/decode_l2_check.cuh src/decode_l2_replay.cuh
 src/engine_batch.o: src/uu_overlap_probe.h src/uu_union.cuh
 src/engine_batch.o src/kimi_comm_v5_ext.o: src/longctx_collectives.cuh src/longctx_ctrl.h
 src/kimi_prefill_v7_bridge.o: src/moe_rs_overlap.cuh sched_v7/prefill_plan.h prefill_v7/dsa_pack_shard.cuh
@@ -491,7 +495,7 @@ Z2B_HDRS := include/kimi_z2b_mxfp8.h include/kimi_z2b_mxfp8_cuda.h include/kimi_
 
 src/engine_batch.o: dspark_tree/batch_draft_trim.h
 
-src/%.o: src/%.cu include/kimi_turbo_tc.h include/kimi_w6a8_reg80.cuh dspark_tree/deep_chain.hpp include/kimi_dspark_tip.h comm_v5/router_rows.h sched_v7/sched_page.h src/engine_state.h src/moe_fc1_btab.cuh src/turbo_boot.h include/kimi_turbo.cuh include/kimi_turbo_w6a8.cuh $(Z2B_HDRS) src/kimi_prefill_v7_bridge.h src/prefill_down_owner.h include/kimi_fast.h include/kimi_fast_batch.h include/kimi_ptx.cuh include/kimi_kernels.cuh include/kimi_moe_layout.cuh include/kimi_moe_compact_scales.h include/kimi_moe_decode_wht.h include/kimi_loader.h include/kimi_comm_v5_ext.h include/kimi_pack_bridge.h kernels_v5/kda_mla_v5.cuh kernels_v5/moe_prefill_full.cuh ctx_v6/kimi_ctx_v6.h dspark_tree/kimi_dspark_tree.h spec_boost_v7/kimi_spec_boost_v7.h comm_v5/kimi_comm_v5.h comm_v5/comm_ptx_v5.cuh comm_v5/comm_decode_v5.cuh comm_v5/comm_prefill_v5.cuh sched_v7/sched_v7.h sched_v7/sched_policy_version.h sched_v7/cold_prefix.h nvme_cache_v8/kimi_nvme_cache.h dspark_tree/dspark_step_variants.h $(wildcard prefill_v7/*.cuh) prefill_v7/dsa_threshold.h prefill_v7/moe_down_plan.h $(FLAGS_STAMP)
+src/%.o: src/%.cu include/kimi_turbo_tc.h include/kimi_w6a8_reg80.cuh dspark_tree/deep_chain.hpp include/kimi_dspark_tip.h comm_v5/router_rows.h sched_v7/sched_page.h src/engine_state.h src/decode_l2_prefetch.h src/moe_fc1_btab.cuh src/turbo_boot.h include/kimi_turbo.cuh include/kimi_turbo_w6a8.cuh $(Z2B_HDRS) src/kimi_prefill_v7_bridge.h src/prefill_down_owner.h include/kimi_fast.h include/kimi_fast_batch.h include/kimi_ptx.cuh include/kimi_kernels.cuh include/kimi_moe_layout.cuh include/kimi_moe_compact_scales.h include/kimi_moe_decode_wht.h include/kimi_loader.h include/kimi_comm_v5_ext.h include/kimi_pack_bridge.h kernels_v5/kda_mla_v5.cuh kernels_v5/moe_prefill_full.cuh ctx_v6/kimi_ctx_v6.h dspark_tree/kimi_dspark_tree.h spec_boost_v7/kimi_spec_boost_v7.h comm_v5/kimi_comm_v5.h comm_v5/comm_ptx_v5.cuh comm_v5/comm_decode_v5.cuh comm_v5/comm_prefill_v5.cuh sched_v7/sched_v7.h sched_v7/sched_policy_version.h sched_v7/cold_prefix.h nvme_cache_v8/kimi_nvme_cache.h dspark_tree/dspark_step_variants.h $(wildcard prefill_v7/*.cuh) prefill_v7/dsa_threshold.h prefill_v7/moe_down_plan.h $(FLAGS_STAMP)
 	$(NVCC) $(NVCCFLAGS) -c $< -o $@
 
 src/%.o: src/%.cpp src/gb10_carveout.h include/kimi_fast.h include/kimi_loader.h include/kimi_pack_bridge.h include/kimi_z2b_mxfp8.h include/kimi_moe_compact_scales.h pack_v6/kimi_pack_v6.h $(FLAGS_STAMP)
@@ -590,7 +594,7 @@ build/test_z2b_mxfp8_codec_host: bench/test_z2b_mxfp8_codec_host.cpp bench/z2b_m
 build/test_z2b_mxfp8_parity: bench/test_z2b_mxfp8_parity.cu bench/z2b_mxfp8_synth.h $(Z2B_HDRS) $(LIB_OBJS) $(ALL_LIBS) | build
 	$(NVCC) $(NVCCFLAGS) -Ibench bench/test_z2b_mxfp8_parity.cu $(LIB_OBJS) $(ALL_LIBS) $(LDFLAGS) -o $@
 
-build/test_z2b_engine_wire: bench/test_z2b_engine_wire.cu $(Z2B_HDRS) $(LIB_OBJS) $(ALL_LIBS) | build
+build/test_z2b_engine_wire: bench/test_z2b_engine_wire.cu src/decode_l2_replay.cuh src/decode_l2_weights.cuh src/decode_l2_prefetch.h $(Z2B_HDRS) $(LIB_OBJS) $(ALL_LIBS) | build
 	$(NVCC) $(NVCCFLAGS) -Ipack_v6 bench/test_z2b_engine_wire.cu $(LIB_OBJS) $(ALL_LIBS) $(LDFLAGS) -o $@
 
 # Built and run by test-unit only when EXTRA_CXXFLAGS turns KIMI_PREFILL_DOWN_OWNER_ROWS on (it carries the switch).
@@ -833,6 +837,17 @@ SAM_HOST_SRCS         := spec_boost_v7/sam_grace.cpp spec_boost_v7/skeleton_sam.
 build/host/test_uu_bitmap_alloc: bench/test_uu_bitmap_alloc_host.cpp src/uu_bitmap.h spec_boost_v7/host_stubs/cuda_runtime.h | build
 	mkdir -p $(@D)
 	$(CXX) $(HOST_TEST_CXXFLAGS) -DKIMI_UNION_BITMAP=1 -Isrc $< -o $@
+
+build/host/test_l2_prefetch: bench/test_l2_prefetch_host.cpp src/decode_l2_prefetch.h $(FLAGS_STAMP) | build
+	mkdir -p $(@D)
+	$(CXX) $(HOST_TEST_CXXFLAGS) $(filter-out -DKIMI_L2_PF_WIDE=%,$(EXTRA_CXXFLAGS)) -DKIMI_L2_PF_WIDE=1 -Isrc $< -o $@
+
+.PHONY: test-host-l2-prefetch
+test-host-l2-prefetch: build/host/test_l2_prefetch
+	./build/host/test_l2_prefetch
+ifneq ($(filter -DKIMI_L2_PF_WIDE=1,$(EXTRA_CXXFLAGS)),)
+test-host: test-host-l2-prefetch
+endif
 
 build/host/test_short_routed: bench/test_short_routed_host.cpp src/short_routed.cuh include/kimi_fast.h | build
 	mkdir -p $(@D)
