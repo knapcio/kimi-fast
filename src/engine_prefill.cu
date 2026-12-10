@@ -399,6 +399,35 @@ KimiFastStatus KimiEngine::exec_prefill_v7_all(const uint32_t* tokens, uint32_t 
 }
 #endif
 
+// MLA attention of the v5 prefill chunk: the --turbo tensor-core kernels when KIMI_TURBO_MLA_TC is compiled in and the
+// engine runs with --turbo, otherwise the exact kernels with the same arguments.
+static void v5_mla_prefill_causal(const KimiEngine& e, const __nv_bfloat16* q_abs, const __nv_bfloat16* q_pe,
+                                  const __nv_bfloat16* kv_pages, uint32_t start_pos, uint32_t M, __nv_bfloat16* out,
+                                  cudaStream_t st) {
+#if defined(KIMI_TURBO_MLA_TC) && KIMI_TURBO_MLA_TC
+    if (e.turbo_mla_tc()) {
+        launch_mla_prefill_causal_tc(q_abs, q_pe, kv_pages, start_pos, M, out, st);
+        return;
+    }
+#else
+    (void)e;
+#endif
+    launch_mla_prefill_causal(q_abs, q_pe, kv_pages, start_pos, M, out, st);
+}
+
+static KimiFastStatus v5_tree_mla_attend(KimiEngine& e, const CtxV6LayerPool* pool, const __nv_bfloat16* q_abs,
+                                         const __nv_bfloat16* q_pe, const uint32_t* topk_slots,
+                                         const uint32_t* topk_counts, uint32_t M, __nv_bfloat16* out, cudaStream_t st) {
+#if defined(KIMI_TURBO_MLA_TC) && KIMI_TURBO_MLA_TC
+    if (e.turbo_mla_tc()) {
+        return ctx_v6_tree_mla_attend_tc(pool, &e.mla_scratch, q_abs, q_pe, nullptr, topk_slots, topk_counts,
+                                         KIMI_IDX_KEEP, M, out, st);
+    }
+#endif
+    return ctx_v6_tree_mla_attend(pool, &e.mla_scratch, q_abs, q_pe, nullptr, topk_slots, topk_counts, KIMI_IDX_KEEP,
+                                  M, out, st);
+}
+
 static inline bool run_prefill_moe_v5(const LoadedLayer& layer, PrefillWorkspace& pf, uint32_t M,
 #if KIMI_TURBO_PREFILL_DYNK
                                       uint32_t l, uint32_t eligible_rows,
@@ -528,12 +557,7 @@ KimiFastStatus KimiEngine::exec_prefill_chunk_v5(const uint32_t* tokens, uint32_
                 }
                 pool.committed_kv_len = start_pos + M;
                 dsa_bounds_dirty[mla_idx] = true;
-#if defined(KIMI_TURBO_MLA_TC) && KIMI_TURBO_MLA_TC
-                if (turbo_mla_tc()) {
-                    launch_mla_prefill_causal_tc(pf.mla_q_abs, pf.mla_q_pe, pool.d_mla_pages, start_pos, M, pf.mla_out, st);
-                } else
-#endif
-                launch_mla_prefill_causal(pf.mla_q_abs, pf.mla_q_pe, pool.d_mla_pages, start_pos, M, pf.mla_out, st);
+                v5_mla_prefill_causal(*this, pf.mla_q_abs, pf.mla_q_pe, pool.d_mla_pages, start_pos, M, pf.mla_out, st);
             } else {
                 // Long-context (> 2048) EXACT causal Top-2048 DSA + certified page pruning via ctx_v6!
                 if (L.w_idx_wq) {
@@ -556,18 +580,9 @@ KimiFastStatus KimiEngine::exec_prefill_chunk_v5(const uint32_t* tokens, uint32_
                         if (rc != KIMI_FAST_OK) return rc;
                     }
                     if (pool.committed_kv_len + bm <= KIMI_IDX_KEEP) {
-#if defined(KIMI_TURBO_MLA_TC) && KIMI_TURBO_MLA_TC
-                        if (turbo_mla_tc()) {
-                            rc = ctx_v6_tree_mla_attend_tc(
-                                &pool, &mla_scratch, pf.mla_q_abs + uint64_t(b0) * 16u * 512u,
-                                pf.mla_q_pe + uint64_t(b0) * 16u * 64u, nullptr, nullptr, nullptr,
-                                KIMI_IDX_KEEP, bm, pf.mla_out + uint64_t(b0) * 16u * 512u, st);
-                        } else
-#endif
-                        rc = ctx_v6_tree_mla_attend(
-                            &pool, &mla_scratch, pf.mla_q_abs + uint64_t(b0) * 16u * 512u,
-                            pf.mla_q_pe + uint64_t(b0) * 16u * 64u, nullptr, nullptr, nullptr,
-                            KIMI_IDX_KEEP, bm, pf.mla_out + uint64_t(b0) * 16u * 512u, st);
+                        rc = v5_tree_mla_attend(*this, &pool, pf.mla_q_abs + uint64_t(b0) * 16u * 512u,
+                                                pf.mla_q_pe + uint64_t(b0) * 16u * 64u, nullptr, nullptr, bm,
+                                                pf.mla_out + uint64_t(b0) * 16u * 512u, st);
                     } else {
                         rc = ctx_v6_dsa_select_topk(
                             &pool, &dsa_scratch, pf.idx_q + uint64_t(b0) * 4096u,
@@ -575,20 +590,9 @@ KimiFastStatus KimiEngine::exec_prefill_chunk_v5(const uint32_t* tokens, uint32_
                             bm, KIMI_IDX_KEEP, 1u, 1u,
                             dsa_topk_slots, dsa_topk_pos, dsa_topk_scores, dsa_topk_counts, nullptr, st);
                         if (rc != KIMI_FAST_OK) return rc;
-#if defined(KIMI_TURBO_MLA_TC) && KIMI_TURBO_MLA_TC
-                        if (turbo_mla_tc()) {
-                            rc = ctx_v6_tree_mla_attend_tc(
-                                &pool, &mla_scratch, pf.mla_q_abs + uint64_t(b0) * 16u * 512u,
-                                pf.mla_q_pe + uint64_t(b0) * 16u * 64u, nullptr,
-                                dsa_topk_slots, dsa_topk_counts, KIMI_IDX_KEEP, bm,
-                                pf.mla_out + uint64_t(b0) * 16u * 512u, st);
-                        } else
-#endif
-                        rc = ctx_v6_tree_mla_attend(
-                            &pool, &mla_scratch, pf.mla_q_abs + uint64_t(b0) * 16u * 512u,
-                            pf.mla_q_pe + uint64_t(b0) * 16u * 64u, nullptr,
-                            dsa_topk_slots, dsa_topk_counts, KIMI_IDX_KEEP, bm,
-                            pf.mla_out + uint64_t(b0) * 16u * 512u, st);
+                        rc = v5_tree_mla_attend(*this, &pool, pf.mla_q_abs + uint64_t(b0) * 16u * 512u,
+                                                pf.mla_q_pe + uint64_t(b0) * 16u * 64u, dsa_topk_slots,
+                                                dsa_topk_counts, bm, pf.mla_out + uint64_t(b0) * 16u * 512u, st);
                     }
                     if (rc != KIMI_FAST_OK) return rc;
                     rc = ctx_v6_commit_tree_path(&pool, seq_path, bm, 0u, st);
