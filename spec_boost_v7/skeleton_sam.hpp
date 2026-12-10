@@ -82,6 +82,11 @@ private:
     void     push_token(uint32_t token);
     void     rebuild();
     void     rebase_keep_recent_half();
+    // Empty every slot / every per-token entry. Both visit only what was written since the last clear when that is
+    // small (used_slots_; the tokens of hist_, the only ones with a last position or count), so a reset after a short
+    // sequence does not sweep the vocabulary-sized tables. Same state as a full fill.
+    void     clear_slots();
+    void     clear_token_stats();
     bool     verify_window(const uint32_t* tail, uint32_t tail_len, uint32_t end, uint32_t win) const;
     uint32_t map_beyond_window(const uint32_t* tail, uint32_t tail_len, uint32_t end,
                                uint32_t pp) const;
@@ -101,6 +106,8 @@ private:
     std::vector<uint8_t>  override_;   // [vocab] optional explicit class
     std::vector<Slot>     slots_;
     std::vector<uint32_t> rebase_buf_;  // Recent half kept by rebase_keep_recent_half (reserved: never allocates)
+    std::vector<uint32_t> used_slots_;  // Slots filled since the last clear (reserved: never allocates)
+    bool                  used_slots_overflow_ = false;
 };
 
 }  // namespace kimi::spec_boost

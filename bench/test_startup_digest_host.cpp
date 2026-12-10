@@ -6,6 +6,9 @@
 //   3. Horizon cost model: two models whose old 32-bit tag collided give different digests; the default (94.6 / 7.0)
 //      and a -DKIMI_HORIZON_STEP_MS=84.6 -DKIMI_HORIZON_ROW_MS=5.39 build differ in exactly the two cost fields; every
 //      DSpark warm-prior value (slope, five intercepts, refit interval, counts, curvature) is compared exactly.
+//   3c. Estimator variants: an early first refit and the short-prompt prior each change only dspark_irls_variant
+//      (and not the NVMe fingerprint); the default build's complete wire bytes are pinned; every short-prompt prior
+//      value is compared exactly in its own record, and the record's report names the differing fields.
 //   3b. Remote-KV cache: the default build sets config_flags bit 1 (src/remote_kv_cache.h), a build without the cache
 //      differs from it in exactly config_flags, and both have the same NVMe fingerprint.
 //   4. NVMe fingerprint: the canonical input of a default production build is pinned byte for byte (it equals the
@@ -34,6 +37,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <set>
 #include <string>
 #include <utility>
 #include <vector>
@@ -149,6 +153,8 @@ constexpr uint32_t kDefaultFingerprintWords[34] = {
     0x3f800000u, 0x00000001u, 0x00000040u, 0x04001006u,
 };
 constexpr uint32_t kDefaultFingerprintCrc = 0x06a76a15u;  // crc32c(fingerprint input, 136 B, 0x517CC1B7)
+// crc32c of all 232 wire bytes of the default build above, as the layout before the estimator variants gave them.
+constexpr uint32_t kDefaultWireCrc = 0xae73e02fu;
 
 uint32_t fingerprint_crc(const StartupDigest& d) {
     const StartupDigest fp = kimi::startup_digest_fingerprint_input(d, default_cache_key());
@@ -438,6 +444,9 @@ void test_fingerprint_invariance() {
         CHECK(same_fingerprint_input(d, base) && fingerprint_crc(d) == kDefaultFingerprintCrc,
               "%s: variant changes the NVMe fingerprint", v.name);
     }
+    StartupDigest lone = base;
+    lone.switch_flags |= kimi::kStartupSwitchLoneDecoder;
+    CHECK(!same_fingerprint_input(lone, base), "static MLA softmax change must separate cached state");
     // Arithmetic that changes stored prefill state still separates fingerprints.
     StartupDigest tips = base;
     tips.switch_flags |= kimi::kStartupSwitchPartialTip;
@@ -862,6 +871,83 @@ void test_router_row_modes() {
     CHECK(std::memcmp(&compact, &checked, sizeof(compact)) != 0, "compact and checked router modes agree");
 }
 
+// Short-prompt prior record of a KIMI_IRLS_SHORT_PRIOR=1 build with the default short values (kimi_dspark_tree.h).
+kimi::StartupDigestShortPrior default_short_prior() {
+    kimi::StartupDigestShortPrior r{};
+    r.magic = kimi::KIMI_SHORT_PRIOR_DIGEST_MAGIC;
+    r.short_prompt_tokens = 2048u;
+    r.slope_bits = fbits(0.67f);
+    const float b[5] = {-1.30f, -1.20f, -1.18f, -0.95f, -1.71f};
+    for (uint32_t k = 0u; k < 5u; k++) r.intercept_bits[k] = fbits(b[k]);
+    return r;
+}
+
+void test_irls_variants() {
+    std::printf("[TEST] Estimator variants: early first refit and short-prompt prior\n");
+    const StartupDigest def = default_build_digest();
+    CHECK(def.dspark_irls_variant == 0u && kimi::startup_digest_irls_variant(0u, 0u) == 0u,
+          "a build without the variants must keep the reserved word 0");
+    CHECK(offsetof(StartupDigest, dspark_irls_variant) == 228u, "the variant word moved from the reserved slot");
+    CHECK(nvme_cache_crc32c(&def, sizeof(def), 0x517CC1B7u) == kDefaultWireCrc,
+          "default build wire bytes changed: crc 0x%08x, pinned 0x%08x",
+          nvme_cache_crc32c(&def, sizeof(def), 0x517CC1B7u), kDefaultWireCrc);
+
+    StartupDigest refit24 = def, refit20 = def, shortp = def, both = def;
+    refit24.dspark_irls_variant = kimi::startup_digest_irls_variant(24u, 0u);
+    refit20.dspark_irls_variant = kimi::startup_digest_irls_variant(20u, 0u);
+    shortp.dspark_irls_variant = kimi::startup_digest_irls_variant(0u, 1u);
+    both.dspark_irls_variant = kimi::startup_digest_irls_variant(24u, 1u);
+    CHECK(refit24.dspark_irls_variant == 24u && shortp.dspark_irls_variant == kimi::kStartupIrlsShortPrior &&
+              both.dspark_irls_variant == (24u | kimi::kStartupIrlsShortPrior),
+          "variant encoding 0x%08x 0x%08x 0x%08x", refit24.dspark_irls_variant, shortp.dspark_irls_variant,
+          both.dspark_irls_variant);
+    const char* fields[] = {"dspark_irls_variant"};
+    expect_startup_only_diff("first refit 24", refit24, fields, 1u);
+    expect_startup_only_diff("short-prompt prior", shortp, fields, 1u);
+    expect_startup_only_diff("short-prompt prior + first refit 24", both, fields, 1u);
+    const StartupDigest all[] = {def, refit24, refit20, shortp, both};
+    for (uint32_t i = 0u; i < 5u; i++) {
+        for (uint32_t j = 0u; j < i; j++) {
+            CHECK(std::memcmp(&all[i], &all[j], sizeof(def)) != 0, "estimator variants %u and %u collide", i, j);
+        }
+    }
+
+    // The short-prompt record: layout, and every value compared exactly.
+    uint32_t next = 0u;
+    for (const auto& f : kimi::kStartupShortPriorFields) {
+        CHECK(f.offset == next, "short-prior field %s at offset %u, expected %u", f.name, f.offset, next);
+        next = f.offset + f.size;
+    }
+    CHECK(next == sizeof(kimi::StartupDigestShortPrior), "short-prior field table covers %u of %zu bytes", next,
+          sizeof(kimi::StartupDigestShortPrior));
+    CHECK(kimi::KIMI_SHORT_PRIOR_DIGEST_MAGIC == 0x4B494D4953503031ull, "short-prior magic is not KIMISP01");
+    const kimi::StartupDigestShortPrior base = default_short_prior();
+    kimi::StartupDigestShortPrior v[7];
+    for (auto& x : v) x = base;
+    v[0].slope_bits = fbits(std::nextafter(0.67f, 1.0f));
+    for (uint32_t k = 0u; k < 5u; k++) v[1u + k].intercept_bits[k] = fbits(-0.65f);
+    v[6].short_prompt_tokens = 4096u;
+    for (uint32_t i = 0u; i < 7u; i++) {
+        CHECK(std::memcmp(&v[i], &base, sizeof(base)) != 0, "short-prior variant %u has the default record", i);
+        for (uint32_t j = 0u; j < i; j++) {
+            CHECK(std::memcmp(&v[i], &v[j], sizeof(base)) != 0, "short-prior variants %u and %u collide", i, j);
+        }
+    }
+    FILE* f = std::tmpfile();
+    if (f) {
+        const uint32_t n0 = kimi::startup_short_prior_print_diff(f, "[t]", base, base);
+        const uint32_t n = kimi::startup_short_prior_print_diff(f, "[t]", v[3], base);
+        std::fflush(f);
+        std::rewind(f);
+        std::string out;
+        char buf[256];
+        while (std::fgets(buf, sizeof(buf), f)) out += buf;
+        std::fclose(f);
+        CHECK(n0 == 0u && n == 1u && out.find("[t]  intercept_bits[2]:") != std::string::npos,
+              "short-prior report (%u, %u):\n%s", n0, n, out.c_str());
+    }
+}
+
 // The KV pool the fingerprint records on a RAM-clipped boot ignores the C=1 KV cache arena (transport only): the same
 // boot with KIMI_REMOTE_KV_CACHE 0 and 1 keys the same NVMe entries, clipped or not.
 void test_cache_pool_tokens_transport_only() {
@@ -951,6 +1037,65 @@ static void test_pipeline_check_vote() {
     }
 }
 
+static void test_switch_bits() {
+    // config_flags: every switch (and the force-redo period field) owns its bits.
+    const std::pair<const char*, uint32_t> config_bits[] = {
+        {"enable_dspark", kimi::kStartupConfigEnableDspark},
+        {"KIMI_REMOTE_KV_CACHE", kimi::kStartupConfigRemoteKvCache},
+        {"KIMI_REMOTE_KV_CACHE_CHECK", kimi::kStartupConfigRemoteKvCacheCheck},
+        {"KIMI_REMOTE_KV_CACHE_CHECK=2", kimi::kStartupConfigRemoteKvCacheCorrupt},
+        {"KIMI_PREFILL_ONE_PASS_FORCE_REDO", kimi::kStartupConfigOnePassForceRedo},
+        {"KIMI_PREFILL_ONE_PASS_FORCE_REDO period", 0xFFFFu << kimi::kStartupConfigOnePassForceRedoShift},
+        {"KIMI_MOE_DOWN_Q1417", kimi::kStartupConfigMoeDownQ1417},
+    };
+    uint32_t used = 0u;
+    for (const auto& b : config_bits) {
+        CHECK(b.second != 0u && (used & b.second) == 0u, "config_flags bits of %s (0x%08x) overlap 0x%08x", b.first,
+              b.second, used);
+        used |= b.second;
+    }
+    // dspark_irls_variant: first-refit field and short-prior bit are disjoint; a build without them keeps 0.
+    CHECK((kimi::kStartupIrlsFirstRefitMask & kimi::kStartupIrlsShortPrior) == 0u, "dspark_irls_variant bits overlap");
+    CHECK(kimi::startup_digest_irls_variant(0u, 0u) == 0u, "dspark_irls_variant of a default build is not 0");
+
+    // Decision-policy version: 8 / 9 with every policy switch off.
+    CHECK(SCHED_V7_POLICY_VERSION_OF(1, 16, 0, 0, 0, 0, 0) == 8u, "all-off policy version with the wide-copy gate");
+    CHECK(SCHED_V7_POLICY_VERSION_OF(0, 16, 0, 0, 0, 0, 0) == 9u, "all-off policy version without the wide-copy gate");
+    // One bit per switch, above bit 7, none shared.
+    const uint32_t single[5] = {
+        SCHED_V7_POLICY_VERSION_OF(1, 16, 1, 0, 0, 0, 0) - 8u, SCHED_V7_POLICY_VERSION_OF(1, 16, 0, 1, 0, 0, 0) - 8u,
+        SCHED_V7_POLICY_VERSION_OF(1, 16, 0, 0, 1, 0, 0) - 8u, SCHED_V7_POLICY_VERSION_OF(1, 16, 0, 0, 0, 1, 0) - 8u,
+        SCHED_V7_POLICY_VERSION_OF(1, 16, 0, 0, 0, 0, 1) - 8u};
+    uint32_t policy_used = 0u;
+    for (uint32_t i = 0u; i < 5u; i++) {
+        CHECK(single[i] >= 256u && (single[i] & (single[i] - 1u)) == 0u && (policy_used & single[i]) == 0u,
+              "policy switch %u adds 0x%x (not a bit of its own above bit 7)", i, single[i]);
+        policy_used |= single[i];
+    }
+    // Every setting gives its own version.
+    std::set<uint32_t> versions;
+    uint32_t settings = 0u;
+    for (uint32_t gate = 0u; gate < 2u; gate++) {
+        for (uint32_t mm = 8u; mm <= 64u; mm++) {
+            for (uint32_t bits = 0u; bits < 32u; bits++) {
+                versions.insert(SCHED_V7_POLICY_VERSION_OF(gate, mm, bits & 1u, bits & 2u, bits & 4u, bits & 8u,
+                                                           bits & 16u));
+                settings++;
+            }
+        }
+    }
+    CHECK(versions.size() == settings, "%zu policy versions for %u switch settings", versions.size(), settings);
+    // This build's value is the composition of the switches it was compiled with.
+    const uint32_t v = SCHED_V7_DECISION_POLICY_VERSION;
+    const uint32_t expect = ((KIMI_WIDE_COPY_GATE) ? 8u : 9u) + ((KIMI_BATCH_SAM_SKELETON_FLOOR) ? single[0] : 0u) +
+                            ((KIMI_BATCH_DRAFT_TRIM) ? single[1] : 0u) + ((KIMI_HORIZON_CONF_FLOOR) ? single[2] : 0u) +
+                            ((KIMI_DSPARK_CTX_WITH_TIP) ? single[3] : 0u) +
+                            ((KIMI_LONE_DECODER_FAST_PATH) ? single[4] : 0u) +
+                            ((KIMI_WIDE_COPY_MIN_MATCH) == 16 ? 0u : (uint32_t(KIMI_WIDE_COPY_MIN_MATCH) << 16));
+    CHECK(v == expect, "this build's decision-policy version %u, expected %u", v, expect);
+    std::printf("  decision-policy version of this build: %u (0x%x)\n", v, v);
+}
+
 int main() {
     test_pipeline_wire_layout();
     test_pipeline_check_vote();
@@ -975,7 +1120,9 @@ int main() {
     test_p151_turbo_switch_sets();
     test_switch_flags_bits();
     test_router_row_modes();
+    test_irls_variants();
     test_mismatch_report();
+    test_switch_bits();
     if (g_fail) {
         std::printf("test_startup_digest_host: %d check(s) FAILED\n", g_fail);
         return 1;

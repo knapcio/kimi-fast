@@ -256,6 +256,7 @@ uint32_t legacy_budget(const DSparkDraftTree& tree, bool has_confidence) {
 // Best-first-ordered tree from a list of path probabilities (row 0 = root).
 DSparkDraftTree tree_from_paths(const std::vector<float>& paths, float c0, float c1, float c2) {
     DSparkDraftTree t{};
+    t.beam_passes_used = 1u;
     t.num_nodes = uint32_t(paths.size());
     for (uint32_t i = 0u; i < t.num_nodes; i++) {
         t.tokens[i] = 1000u + i;
@@ -268,6 +269,52 @@ DSparkDraftTree tree_from_paths(const std::vector<float>& paths, float c0, float
     t.step_conf[2] = c2;
     for (uint32_t d = 3u; d < DSPARK_BLOCK_SIZE; d++) t.step_conf[d] = c2;
     return t;
+}
+
+void test_horizon_conf_floor() {
+    // Use fixed costs so the boundary cases also run in alternative cost-model builds.
+    auto p = spec_horizon_policy_for_cost(94.6f, 7.0f);
+    p.static_buckets = false;
+    DSparkDraftTree chain{};
+    chain.beam_passes_used = 1u;
+    chain.step_conf[0] = .2f;
+    add_node(chain, 1000u, -1, 1.f);
+    add_node(chain, 1001u, 0, .04f);
+    add_node(chain, 1002u, 1, .05f);
+    const auto chain_rows = [&] { return spec_horizon_rows(chain, true, 12u, p); };
+    CHECK(chain_rows() == (KIMI_HORIZON_CONF_FLOOR ? 1u : 4u), "short weak chain chose %u", chain_rows());
+    chain.path_prob[2] = std::numeric_limits<float>::quiet_NaN();
+    CHECK(chain_rows() == 4u, "short chain with unknown suffix chose %u", chain_rows());
+    auto t = tree_from_paths({1.f, .04f, .02f, .01f}, .2f, .8f, .8f);
+    const auto rows = [&] { return spec_horizon_rows(t, true, 4u, p); };
+    const uint32_t root_only = KIMI_HORIZON_CONF_FLOOR ? 1u : 3u;
+    CHECK(rows() == root_only, "weak root chose %u", rows());
+    for (uint32_t cap = 1u; cap <= 4u; ++cap)
+        CHECK(spec_horizon_rows(t, true, cap, p) == std::min(cap, root_only), "weak root cap %u", cap);
+    p.static_buckets = true;
+    CHECK(rows() == 4u, "static tree root uses the four-row bucket");
+    p.static_buckets = false;
+    t.beam_passes_used = 0u;
+    CHECK(rows() == 3u, "SAM bypass has no DSpark root probability");
+    t.beam_passes_used = 2u;
+    CHECK(spec_horizon_rows(t, false, 4u, p) == 4u, "missing confidence head");
+    t.step_conf[0] = std::numeric_limits<float>::quiet_NaN();
+    CHECK(rows() == 4u, "invalid confidence head");
+    t.step_conf[0] = .2f;
+    // A likely grandchild behind a weak root still has low cumulative survival.
+    t.parents[2] = 1;
+    t.draft_prob[2] = .5f;
+    CHECK(rows() == root_only, "grandchild counted as a root proposal");
+    t.path_prob[1] = t.draft_prob[1] = std::nextafter(.30f, 0.f);
+    t.draft_prob[2] = t.path_prob[2] / t.path_prob[1];
+    CHECK(rows() == (KIMI_HORIZON_CONF_FLOOR ? 2u : 3u), "retain useful first child");
+    for (float q : {.30f, .31f, -1.f, std::numeric_limits<float>::quiet_NaN()}) {
+        // This root sibling lies beyond the capped verify prefix.
+        t.parents[4] = 0;
+        t.draft_prob[4] = t.path_prob[4] = q;
+        t.num_nodes = 5u;
+        CHECK(rows() == 3u, "strong or invalid root sibling ignored (q=%g)", double(q));
+    }
 }
 
 void test_horizon_early_exit() {
@@ -314,10 +361,10 @@ void test_horizon_early_exit() {
     CHECK(spec_horizon_rows(t, true, 5u, dyn) == 4u, "capped 5-row dyn tree must drop weak 5th row -> M=4, got %u",
           spec_horizon_rows(t, true, 5u, dyn));
 
-    // Floor: M=4 on static buckets, M=3 on dynamic DSA even when every draft row is negligible.
+    // Static tree graphs still launch four rows. Exact DSA rows can reach the weak-root floor.
     t = tree_from_paths({1.f, .05f, .04f, .03f, .02f, .01f}, .6f, .6f, .6f);
     CHECK(spec_horizon_rows(t, true, 16u) == 4u, "static floor M=4, got %u", spec_horizon_rows(t, true, 16u));
-    CHECK(spec_horizon_rows(t, true, 16u, dyn) == 3u, "dynamic floor M=3, got %u", spec_horizon_rows(t, true, 16u, dyn));
+    CHECK(spec_horizon_rows(t, true, 16u, dyn) == (KIMI_HORIZON_CONF_FLOOR ? 1u : 3u), "dynamic weak-root floor");
     // A strong later row blocks the exit (only a suffix of weak rows may be dropped).
     t = tree_from_paths({1.f, .6f, .5f, .4f, .05f, .30f}, .6f, .6f, .6f);
     CHECK(spec_horizon_rows(t, true, 16u) == 6u, "strong last row must keep M=6");
@@ -606,7 +653,7 @@ uint64_t horizon_fingerprint(const std::vector<HorizonCase>& cases, const SpecHo
 
 // Decision table of the v1.4 default build (step 94.6 / row 7.0, --turbo 75.3 / 4.05), recorded before the cost
 // constants became compile-time parameters.
-constexpr uint64_t kHorizonGoldenFingerprint = 0x68f336560c09cf19ull;
+constexpr uint64_t kHorizonGoldenFingerprint = KIMI_HORIZON_CONF_FLOOR ? 0x41d1a9c7d87f6299ull : 0x68f336560c09cf19ull;
 
 void test_horizon_cost_model() {
     std::printf("[TEST] Horizon: default cost model decision table and ratio invariance\n");
@@ -789,6 +836,7 @@ int main(int argc, char** argv) {
     test_sam_bypass_mask();
     test_sam_path_attribution();
     test_horizon_selected_model();
+    test_horizon_conf_floor();
     // The remaining horizon tests encode the default model's widths. The frozen build always runs them (and fails on a
     // non-default model); the flag-stamped build runs them only when the selected model is the default.
     const bool default_model_tests =

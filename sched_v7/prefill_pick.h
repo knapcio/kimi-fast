@@ -43,6 +43,20 @@
 // follow-ups of up to 16K uncached tokens finish first.
 #define SCHED_V7_PREFILL_AGE_SLICES 8u
 
+#if KIMI_LONE_DECODER_FAST_PATH
+// Inspect the final subset, including any short prefill admitted to a burst. Turbo's C=1
+// verifier can filter draft rows. The strict context headroom matches the isolated C=1 route.
+// Leave publication of a new radix node to the existing batch commit. Its allocation can
+// otherwise fall between the two commits of a straddling C=1 tree.
+static inline bool sched_v7_lone_decode_eligible(uint32_t selected, bool in_decode, bool turbo,
+                                                uint32_t pos, uint32_t cap, uint32_t verify_rows,
+                                                uint32_t remaining, uint32_t page_tokens) {
+    const uint32_t max_commit = remaining < verify_rows ? remaining : verify_rows;
+    return selected == 1u && in_decode && !turbo && pos < cap && cap - pos > verify_rows &&
+           max_commit > 0u && max_commit < page_tokens - pos % page_tokens;
+}
+#endif
+
 typedef struct SchedPrefillCand {
     uint32_t seq_id;
     uint32_t remaining;  // prompt tokens not yet prefilled

@@ -82,7 +82,10 @@ struct StartupDigest {
     uint32_t dspark_irls_refit_interval;
     uint32_t dspark_irls_warm_counts_bits;
     uint32_t dspark_irls_warm_curvature_bits;
-    uint32_t reserved_zero;  // always 0
+    // Estimator variants (startup_digest_irls_variant): bits 0..15 the early first refit KIMI_IRLS_FIRST_REFIT, bit 16
+    // the short-prompt prior KIMI_IRLS_SHORT_PRIOR, whose exact values follow in a StartupDigestShortPrior exchange.
+    // 0 in a build without them (the word was reserved and always 0).
+    uint32_t dspark_irls_variant;
     uint32_t switch_flags;   // Package build switches (kStartupSwitch*); 0 in a build without them.
     uint32_t reserved_pad;   // always 0; keeps the size a multiple of 8 so the struct has no padding
 };
@@ -239,8 +242,12 @@ constexpr uint32_t kStartupSwitchShortSuffixDecode   = 1u << 11;
 //   bit 12 KIMI_PARTIAL_TIP_CACHE                 separates the RAM-only tip policy from ordinary builds and from caches
 //                                                 that admitted tip-derived shards: fingerprint
 constexpr uint32_t kStartupSwitchPartialTip          = 1u << 12;
+// Package p151-heur:
+//   bit 13 KIMI_LONE_DECODER_FAST_PATH            the static C=1 MLA uses the paged kernel's softmax sentinel, so stored
+//                                                 decode state can differ: fingerprint
+constexpr uint32_t kStartupSwitchLoneDecoder         = 1u << 13;
 constexpr uint32_t kStartupSwitchFingerprintMask     = kStartupSwitchMlaRankPartialLse | kStartupSwitchShortSuffixDecode |
-                                                       kStartupSwitchPartialTip;
+                                                       kStartupSwitchPartialTip | kStartupSwitchLoneDecoder;
 
 constexpr uint32_t startup_router_row_flags(bool compact, bool check) {
     return (compact ? kStartupSwitchCompactRouterRows : 0u) | (check ? kStartupSwitchRouterRowsCheck : 0u);
@@ -254,9 +261,17 @@ constexpr uint32_t kStartupSwitchBits[] = {
     kStartupSwitchShortUnfusedCheck, kStartupSwitchMlaMirror, kStartupSwitchMlaMirrorCheck,
     kStartupSwitchDecodePipeline, kStartupSwitchDecodePipelineCheck, kStartupSwitchMlaRankPartialLse,
     kStartupSwitchPackedPrefill, kStartupSwitchDownTwoPass, kStartupSwitchDownCheck, kStartupSwitchCompactRouterRows,
-    kStartupSwitchRouterRowsCheck, kStartupSwitchShortSuffixDecode, kStartupSwitchPartialTip};
+    kStartupSwitchRouterRowsCheck, kStartupSwitchShortSuffixDecode, kStartupSwitchPartialTip, kStartupSwitchLoneDecoder};
 static_assert(startup_bits_disjoint(kStartupSwitchBits, sizeof(kStartupSwitchBits) / sizeof(kStartupSwitchBits[0])),
               "two switch_flags switches share a bit");
+
+// dspark_irls_variant bits.
+constexpr uint32_t kStartupIrlsFirstRefitMask = 0xFFFFu;   // KIMI_IRLS_FIRST_REFIT (steps; 0 = none)
+constexpr uint32_t kStartupIrlsShortPrior     = 1u << 16;  // KIMI_IRLS_SHORT_PRIOR=1
+
+constexpr uint32_t startup_digest_irls_variant(uint32_t first_refit, uint32_t short_prior) {
+    return (first_refit & kStartupIrlsFirstRefitMask) | (short_prior != 0u ? kStartupIrlsShortPrior : 0u);
+}
 
 constexpr size_t kStartupDigestFingerprintBytes = offsetof(StartupDigest, horizon_step_ms_bits);
 static_assert(kStartupDigestFingerprintBytes == 136u, "the NVMe fingerprint covers exactly the KIMIV807 layout");
@@ -269,8 +284,26 @@ static_assert(std::is_trivially_copyable<StartupDigest>::value && std::is_standa
 static_assert(std::has_unique_object_representations<StartupDigest>::value,
               "StartupDigest must have no padding bytes (memcmp compares every byte)");
 
+// Short-prompt warm prior of the margin estimator (kimi_dspark_tree.h, KIMI_IRLS_SHORT_PRIOR=1). Sent by rank 0 and
+// compared byte for byte right after an agreed StartupDigest whose dspark_irls_variant has kStartupIrlsShortPrior, so
+// every rank has already agreed that the record follows; builds without the short prior never send it. Exact
+// IEEE-754 bit patterns, like the default prior in StartupDigest.
+struct StartupDigestShortPrior {
+    uint64_t magic;                // KIMI_SHORT_PRIOR_DIGEST_MAGIC
+    uint32_t short_prompt_tokens;  // DSPARK_WARM_SHORT_PROMPT_TOKENS: prompts up to this length use the record
+    uint32_t slope_bits;
+    uint32_t intercept_bits[kStartupDigestPriorBins];
+    uint32_t reserved_zero;        // always 0; keeps the size a multiple of 8 so the struct has no padding
+};
+static_assert(sizeof(StartupDigestShortPrior) == 40u, "StartupDigestShortPrior wire size is 40 bytes");
+static_assert(std::is_trivially_copyable<StartupDigestShortPrior>::value &&
+                  std::is_standard_layout<StartupDigestShortPrior>::value &&
+                  std::has_unique_object_representations<StartupDigestShortPrior>::value,
+              "StartupDigestShortPrior is sent and compared as raw bytes without padding");
+
 static constexpr uint64_t KIMI_V8_DIGEST_MAGIC  = 0x4B494D4956383139ull;  // "KIMIV819" (wire handshake)
 static constexpr uint64_t KIMI_V8_NVME_FP_MAGIC = 0x4B494D4956383037ull;  // "KIMIV807" (persistent L2 cache compat)
+static constexpr uint64_t KIMI_SHORT_PRIOR_DIGEST_MAGIC = 0x4B494D4953503031ull;  // "KIMISP01"
 
 // spec_beam_passes: the one-pass default (pass-2 band fixed to [0, 1000]) keeps its historical value 1. Every other
 // combination stores the pass count in bits 0..7, the pass-2 root band [LO, HI] permille in bits 8..17 and 18..27
@@ -404,18 +437,28 @@ inline constexpr StartupDigestField kStartupDigestFields[] = {
     KIMI_STARTUP_DIGEST_FIELD(moe_wht_out_layers),  KIMI_STARTUP_DIGEST_FIELD(dspark_warm_margin_slope_bits),
     KIMI_STARTUP_DIGEST_FIELD(dspark_warm_margin_intercept_bits), KIMI_STARTUP_DIGEST_FIELD(dspark_irls_refit_interval),
     KIMI_STARTUP_DIGEST_FIELD(dspark_irls_warm_counts_bits), KIMI_STARTUP_DIGEST_FIELD(dspark_irls_warm_curvature_bits),
-    KIMI_STARTUP_DIGEST_FIELD(reserved_zero),       KIMI_STARTUP_DIGEST_FIELD(switch_flags),
+    KIMI_STARTUP_DIGEST_FIELD(dspark_irls_variant), KIMI_STARTUP_DIGEST_FIELD(switch_flags),
     KIMI_STARTUP_DIGEST_FIELD(reserved_pad),
 };
 #undef KIMI_STARTUP_DIGEST_FIELD
+#define KIMI_SHORT_PRIOR_FIELD(f)                                                       \
+    StartupDigestField{#f, uint32_t(offsetof(StartupDigestShortPrior, f)),             \
+                       uint32_t(sizeof(StartupDigestShortPrior::f))}
+inline constexpr StartupDigestField kStartupShortPriorFields[] = {
+    KIMI_SHORT_PRIOR_FIELD(magic),          KIMI_SHORT_PRIOR_FIELD(short_prompt_tokens),
+    KIMI_SHORT_PRIOR_FIELD(slope_bits),     KIMI_SHORT_PRIOR_FIELD(intercept_bits),
+    KIMI_SHORT_PRIOR_FIELD(reserved_zero),
+};
+#undef KIMI_SHORT_PRIOR_FIELD
 
-// Prints one line per differing field (array fields per word) and returns how many fields differ.
-inline uint32_t startup_digest_print_diff(FILE* out, const char* prefix, const StartupDigest& local,
-                                          const StartupDigest& r0) {
-    const auto* a = reinterpret_cast<const unsigned char*>(&local);
-    const auto* b = reinterpret_cast<const unsigned char*>(&r0);
+// Prints one line per differing field of a field table (array fields per word) and returns how many fields differ.
+template <size_t NFields>
+inline uint32_t startup_record_print_diff(FILE* out, const char* prefix, const void* local, const void* r0,
+                                          const StartupDigestField (&fields)[NFields]) {
+    const auto* a = static_cast<const unsigned char*>(local);
+    const auto* b = static_cast<const unsigned char*>(r0);
     uint32_t n_diff = 0u;
-    for (const StartupDigestField& f : kStartupDigestFields) {
+    for (const StartupDigestField& f : fields) {
         if (std::memcmp(a + f.offset, b + f.offset, f.size) == 0) continue;
         n_diff++;
         if (f.size == 8u) {
@@ -439,6 +482,16 @@ inline uint32_t startup_digest_print_diff(FILE* out, const char* prefix, const S
         }
     }
     return n_diff;
+}
+
+inline uint32_t startup_digest_print_diff(FILE* out, const char* prefix, const StartupDigest& local,
+                                          const StartupDigest& r0) {
+    return startup_record_print_diff(out, prefix, &local, &r0, kStartupDigestFields);
+}
+
+inline uint32_t startup_short_prior_print_diff(FILE* out, const char* prefix, const StartupDigestShortPrior& local,
+                                               const StartupDigestShortPrior& r0) {
+    return startup_record_print_diff(out, prefix, &local, &r0, kStartupShortPriorFields);
 }
 
 }  // namespace kimi

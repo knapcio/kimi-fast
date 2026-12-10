@@ -16,12 +16,29 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <type_traits>
 
 namespace {
 
 constexpr float kWarmMarginIntercepts[DSPARK_IRLS_NUM_BINS] = {
     DSPARK_WARM_MARGIN_B0, DSPARK_WARM_MARGIN_B1, DSPARK_WARM_MARGIN_B2, DSPARK_WARM_MARGIN_B3, DSPARK_WARM_MARGIN_B4
 };
+
+constexpr float kWarmMarginShortIntercepts[DSPARK_IRLS_NUM_BINS] = {
+    DSPARK_WARM_MARGIN_SHORT_B0, DSPARK_WARM_MARGIN_SHORT_B1, DSPARK_WARM_MARGIN_SHORT_B2,
+    DSPARK_WARM_MARGIN_SHORT_B3, DSPARK_WARM_MARGIN_SHORT_B4
+};
+
+constexpr auto kRawShortPrior = (KIMI_IRLS_SHORT_PRIOR);
+static_assert(std::is_integral<decltype(kRawShortPrior)>::value && (kRawShortPrior == 0 || kRawShortPrior == 1),
+              "KIMI_IRLS_SHORT_PRIOR must be the integer constant 0 or 1");
+constexpr auto kRawFirstRefit = (KIMI_IRLS_FIRST_REFIT);
+static_assert(std::is_integral<decltype(kRawFirstRefit)>::value &&
+                  (kRawFirstRefit == 0 || (kRawFirstRefit >= int64_t(DSPARK_IRLS_FIRST_REFIT_MIN_OBS) &&
+                                           kRawFirstRefit < int64_t(DSPARK_IRLS_REFIT_INTERVAL))),
+              "KIMI_IRLS_FIRST_REFIT must be 0 or within DSPARK_IRLS_FIRST_REFIT_MIN_OBS .. DSPARK_IRLS_REFIT_INTERVAL - 1");
+constexpr uint32_t kShortPrior = uint32_t(kRawShortPrior);
+constexpr uint32_t kFirstRefit = uint32_t(kRawFirstRefit);
 
 constexpr float kWarmHeadIntercepts[DSPARK_IRLS_NUM_BINS] = {
     -0.52f, -0.64f, -0.96f, -0.85f, -0.74f
@@ -60,6 +77,11 @@ void dspark_acceptance_estimator_build_prior(DSparkEstimatorBuildPrior* out) {
     out->refit_interval = DSPARK_IRLS_REFIT_INTERVAL;
     out->warm_counts    = DSPARK_IRLS_WARM_COUNTS;
     out->warm_curvature = DSPARK_IRLS_WARM_CURVATURE;
+    out->first_refit    = kFirstRefit;
+    out->short_prior    = kShortPrior;
+    out->short_prompt_tokens = DSPARK_WARM_SHORT_PROMPT_TOKENS;
+    out->short_margin_slope  = DSPARK_WARM_MARGIN_SHORT_SLOPE;
+    for (uint32_t k = 0u; k < DSPARK_IRLS_NUM_BINS; k++) out->short_margin_intercepts[k] = kWarmMarginShortIntercepts[k];
 }
 
 void dspark_acceptance_estimator_init(
@@ -70,6 +92,7 @@ void dspark_acceptance_estimator_init(
     if (!est) return;
     std::memset(est, 0, sizeof(*est));
     est->refit_interval = DSPARK_IRLS_REFIT_INTERVAL;
+    est->first_refit    = kFirstRefit;
     est->warm_started   = warm_start ? 1u : 0u;
     est->with_margin    = with_margin ? 1u : 0u;
 
@@ -89,6 +112,17 @@ void dspark_acceptance_estimator_init(
     } else {
         est->slope = DSPARK_WARM_HEAD_SLOPE;
     }
+}
+
+void dspark_acceptance_estimator_init_for_prompt(
+    DSparkAcceptanceEstimator* est,
+    uint32_t prompt_tokens)
+{
+    dspark_acceptance_estimator_init(est, 1u, 1u);
+    if (!est || !dspark_warm_prior_is_short(prompt_tokens, kShortPrior)) return;
+    // Same curvature and counts as the default prior; only the starting point differs.
+    est->slope = DSPARK_WARM_MARGIN_SHORT_SLOPE;
+    for (uint32_t k = 0u; k < DSPARK_IRLS_NUM_BINS; k++) est->intercepts[k] = kWarmMarginShortIntercepts[k];
 }
 
 float dspark_acceptance_estimator_predict(
@@ -251,7 +285,10 @@ uint32_t dspark_acceptance_estimator_step_end(DSparkAcceptanceEstimator* est) {
     if (!est) return 0u;
     const uint32_t interval = (est->refit_interval > 0u) ? est->refit_interval : DSPARK_IRLS_REFIT_INTERVAL;
     est->steps_since_refit++;
-    if (est->steps_since_refit < interval) return 0u;
+    const bool early = est->refits == 0u && est->first_refit > 0u && est->first_refit < interval &&
+                       est->steps_since_refit >= est->first_refit &&
+                       est->total_observations >= DSPARK_IRLS_FIRST_REFIT_MIN_OBS;
+    if (!early && est->steps_since_refit < interval) return 0u;
     return dspark_acceptance_estimator_refit(est);
 }
 

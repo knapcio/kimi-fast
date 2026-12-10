@@ -37,7 +37,14 @@ inline uint32_t copy_back_match(const uint32_t* history, uint32_t n, uint32_t sr
 // match against their source (copy_back_match), SAM fallback copies use the SAM's longest-suffix length.
 // The decision is a function of the committed tokens alone, so it needs no state of its own: rank 0 decides and
 // broadcasts the bet as before.
-constexpr uint32_t copy_gate_min_match = 16;
+// The threshold is a build constant (-DKIMI_WIDE_COPY_MIN_MATCH=<8..64>, default 16); builds with different values
+// propose different steps, so the scheduler's decision-policy version depends on it (sched_v7/sched_v7.h).
+#ifndef KIMI_WIDE_COPY_MIN_MATCH
+#define KIMI_WIDE_COPY_MIN_MATCH 16
+#endif
+static_assert((KIMI_WIDE_COPY_MIN_MATCH) >= 8 && (KIMI_WIDE_COPY_MIN_MATCH) <= 64,
+              "KIMI_WIDE_COPY_MIN_MATCH must be within 8..64");
+constexpr uint32_t copy_gate_min_match = (KIMI_WIDE_COPY_MIN_MATCH);
 
 // One root position's copy proposal and the gate's verdict on it (kept for the step log).
 struct CopyBet {

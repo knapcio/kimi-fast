@@ -300,9 +300,28 @@ static void test_shared_checkpoint() {
 }
 #endif
 
+#if KIMI_LONE_DECODER_FAST_PATH
+static void test_lone_decode_subset() {
+    // Both a one-ID request and a decode-only burst can have many resident peers.
+    for (uint32_t count = 1u; count <= 16u; ++count) {
+        CHECK(sched_v7_lone_decode_eligible(count, true, false, 2031u, 2048u, 16u, UINT32_MAX, 256u) == (count == 1u));
+        CHECK(!sched_v7_lone_decode_eligible(count, false, false, 2031u, 2048u, 16u, 4u, 256u));
+        CHECK(!sched_v7_lone_decode_eligible(count, true, true, 2031u, 2048u, 16u, 4u, 256u));
+    }
+    for (uint32_t pos : {2032u, 2048u, UINT32_MAX})
+        CHECK(!sched_v7_lone_decode_eligible(1u, true, false, pos, 2048u, 16u, 1u, 256u));
+    CHECK(sched_v7_lone_decode_eligible(1u, true, false, 254u, 2048u, 16u, 1u, 256u));
+    CHECK(!sched_v7_lone_decode_eligible(1u, true, false, 254u, 2048u, 16u, 2u, 256u));
+    CHECK(!sched_v7_lone_decode_eligible(1u, true, false, 256u, 2048u, 16u, 0u, 256u));
+}
+#endif
+
 int main() {
 #if KIMI_COALESCE_COLD_PREFIX
     test_shared_checkpoint();
+#endif
+#if KIMI_LONE_DECODER_FAST_PATH
+    test_lone_decode_subset();
 #endif
     test_empty_and_single();
     test_short_first();

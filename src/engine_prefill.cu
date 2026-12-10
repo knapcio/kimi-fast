@@ -386,7 +386,10 @@ KimiFastStatus KimiEngine::exec_prefill_v7_all(const uint32_t* tokens, uint32_t 
 
     uint32_t pos = start_pos;
     const uint32_t end_pos = start_pos + num_tokens;
-    const uint32_t dspark_win_start = (end_pos > DSPARK_SLIDING_WINDOW) ? (end_pos - DSPARK_SLIDING_WINDOW) : 0u;
+    uint32_t dspark_win_start = (end_pos > DSPARK_SLIDING_WINDOW) ? (end_pos - DSPARK_SLIDING_WINDOW) : 0u;
+#if KIMI_DSPARK_CTX_WITH_TIP
+    if (sched && cfg.enable_dspark) dspark_win_start -= dspark_win_start % SCHED_PAGE_TOKENS;
+#endif
     uint32_t last_pred = tokens[num_tokens - 1u];
     const uint32_t max_c = pf_v7_ws.cfg.max_chunk_m;
     const bool want_pred_r0 = (out_next_token != nullptr) || (top_logprobs > 0u && cfg.rank == 0u);
@@ -1322,8 +1325,10 @@ struct ShardedPrefillStep {
     bool is_last_chunk, need_head;
     uint32_t* out_next_token;
     uint32_t top_logprobs;
-    bool capture_dspark, sh_use_v7;
+    KimiEngine::ShardedDraftCapture draft_capture;
+    bool sh_use_v7;
     const PrefillKdaCkpts* kda_ckpts;  // nullable: interior KDA checkpoints of this pass (v7 path only)
+    const bool capture_dspark = draft_capture != KimiEngine::kSkipDraft;
     const uint32_t* seq_pages{};
     bool agreed{};  // every rank passed prepare()'s status agreement
     cudaStream_t st = engine.stream_main;
@@ -1697,7 +1702,8 @@ struct ShardedPrefillStep {
                 KimiFastStatus frc = engine.flush_pending_dspark_taps(flush_pos, st);
                 if (frc != KIMI_FAST_OK) return frc;
             }
-            if (!engine.c1_has_seq_sam()) engine.session.append(engine.sam_ctx, tokens, M);
+            if (draft_capture == KimiEngine::kCaptureC1 && !engine.c1_has_seq_sam())
+                engine.session.append(engine.sam_ctx, tokens, M);
         }
         return KIMI_FAST_OK;
     }
@@ -1741,8 +1747,11 @@ struct ShardedPrefillStep {
         }
 
         const uint32_t final_prompt_end = prompt_end();
-        const uint32_t dspark_win_start =
+        uint32_t dspark_win_start =
             (final_prompt_end > DSPARK_SLIDING_WINDOW) ? (final_prompt_end - DSPARK_SLIDING_WINDOW) : 0u;
+#if KIMI_DSPARK_CTX_WITH_TIP
+        if (engine.cfg.enable_dspark) dspark_win_start -= dspark_win_start % SCHED_PAGE_TOKENS;
+#endif
         const bool chunk_in_dspark_win = is_last_chunk || (end_pos > dspark_win_start);
 
         kimi_prefill_v7::PrefillV7RunArgs pargs{};
@@ -2321,9 +2330,14 @@ KimiFastStatus KimiEngine::exec_prefill_sharded_v8(uint32_t sid, const uint32_t*
                                                    uint32_t start_pos, bool is_last_chunk,
                                                    bool need_head, uint32_t* out_next_token,
                                                    uint32_t top_logprobs,
-                                                   bool capture_dspark,
+                                                   ShardedDraftCapture draft_capture,
                                                    const PrefillKdaCkpts* kda_ckpts) {
+#if KIMI_DSPARK_CTX_WITH_TIP
+    if (draft_capture != kSkipDraft) touch_c1_draft_work();
+    else touch_c1_work();
+#else
     touch_c1_work();
+#endif
 #ifdef KIMI_HAS_PREFILL_V7
     const bool sh_use_v7 = use_prefill_v7;
 #else
@@ -2341,7 +2355,7 @@ KimiFastStatus KimiEngine::exec_prefill_sharded_v8(uint32_t sid, const uint32_t*
         return KIMI_FAST_ERR_INVALID_ARG;
     }
     ShardedPrefillStep step{*this, sid, tokens, M, start_pos, is_last_chunk, need_head,
-                            out_next_token, top_logprobs, capture_dspark, sh_use_v7, kda_ckpts};
+                            out_next_token, top_logprobs, draft_capture, sh_use_v7, kda_ckpts};
     auto rc = step.prepare();
 #ifdef KIMI_HAS_PREFILL_V7
     if (sh_use_v7) {

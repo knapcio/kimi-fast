@@ -8,11 +8,19 @@
 //   4. Live GB10 Hardware Latency Benchmark (TP1 single-GPU AND TP6 per-rank production slice!)
 //   6. Draft-only W6A8 layers: quantizer / GEMV exactness, caller-storage independence, TP6 slice latency
 #include "kimi_dspark_tree.h"
+#if KIMI_DSPARK_CTX_WITH_TIP
+#include "tip_window_copy.hpp"
+#endif
 #include "dspark_kernels.cuh"
 #include "dspark_margin_math.cuh"
 #include "kimi_kernels.cuh"
 #include "kimi_turbo_w6a8.cuh"
 #include "spec_horizon.hpp"
+#if KIMI_BATCH_DRAFT_TRIM
+#include "batch_draft_trim.h"
+#include "kimi_z2b_mxfp8_cuda.h"
+#include <memory>
+#endif
 
 #include <cuda_bf16.h>
 #include <cuda_fp8.h>
@@ -1272,6 +1280,384 @@ struct DeviceArray {
     DeviceArray(const DeviceArray&) = delete;
 };
 
+#if KIMI_BATCH_DRAFT_TRIM
+struct TrimShape {
+    std::vector<uint32_t> lengths, expected;
+    bool graph;
+    bool defer_last = false;
+    bool one_weak = false;
+};
+
+// Build the untrimmed plan with scheduler admission enabled. Token IDs index the original activations.
+static bool trim_sources(const TrimShape& shape, std::vector<uint32_t> (&source)[2]) {
+    const uint32_t streams = uint32_t(shape.lengths.size());
+    auto cfg = sched_v7_default_config(SCHED_KV_BF16_EXACT);
+    cfg.world_size = 1;
+    cfg.allocate_gpu_slabs = 0;
+    cfg.tree_log_decode = 1;
+    cfg.repl_kv_pages = 0;
+    cfg.kv_phys_pages = streams;
+    SchedEngine* raw = nullptr;
+    if (sched_v7_init(&cfg, &raw) != SCHED_OK) return false;
+    std::unique_ptr<SchedEngine, decltype(&sched_v7_free)> sched(raw, sched_v7_free);
+    if (sched_v7_set_inplace_non_speculative(raw, 1) != SCHED_OK) return false;
+    DSparkDraftTree trees[DSPARK_MULTI_KV_SLOTS]{};
+    uint32_t ids[SCHED_MAX_SEQS]{}, masks[SCHED_MAX_SEQS]{}, lengths[SCHED_MAX_SEQS]{};
+    int32_t idx[SCHED_MAX_SEQS]{};
+    const int32_t* parents[SCHED_MAX_SEQS]{};
+    const uint32_t* tokens[SCHED_MAX_SEQS]{};
+    uint32_t base = 0;
+    for (uint32_t i = 0; i < streams; ++i) {
+        uint32_t prompt[SCHED_PAGE_TOKENS]{};
+        const uint32_t len = shape.defer_last && i + 1 == streams ? SCHED_PAGE_TOKENS : 1;
+        if (sched_v7_seq_create(raw, prompt, len, 16, 0, 0, &ids[i], nullptr) != SCHED_OK ||
+            sched_v7_fast_c1_commit(raw, ids[i], nullptr, len, 1, 0, nullptr, nullptr, nullptr) != SCHED_OK)
+            return false;
+        const uint32_t sid = ids[i];
+        auto& t = trees[i];
+        idx[sid] = shape.lengths[i] > 1 ? int32_t(i) : -1;
+        t.num_nodes = lengths[sid] = shape.lengths[i];
+        masks[sid] = (1u << t.num_nodes) - 2;
+        parents[sid] = t.parents;
+        tokens[sid] = t.tokens;
+        for (uint32_t j = 0; j < t.num_nodes; ++j) {
+            t.parents[j] = int32_t(j) - 1;
+            t.tokens[j] = base++;
+            t.path_prob[j] = j < 2 || (shape.one_weak && (i != 0 || j != 3)) ? 0.8f : 0.08f - 0.002f * i;
+        }
+    }
+    BatchedStepDescriptor batch{};
+    if (sched_v7_build_batch_active(raw, ids, streams, lengths, parents, tokens, 1, 0.7f, &batch, nullptr) != SCHED_OK ||
+        batch.num_seqs != shape.expected.size() || !batch.tree_log_decode) return false;
+    for (uint32_t r = 0; r < batch.num_rows; ++r) {
+        if (batch.rows[r].token_id != r) return false;
+        source[0].push_back(r);
+    }
+    kimi::trim_admitted_drafts(batch, trees, idx, masks, shape.graph);
+    for (uint32_t i = 0; i < batch.num_seqs; ++i) {
+        const auto& slice = batch.seqs[i];
+        const uint32_t n = shape.expected[i], sid = ids[i];
+        if (slice.seq_id != sid || slice.row_count != n || slice.draft_budget != n || slice.row_start != source[1].size() ||
+            trees[i].num_nodes != n || masks[sid] != (1u << n) - 2) return false;
+        for (uint32_t j = 0; j < n; ++j) {
+            const auto& row = batch.rows[slice.row_start + j];
+            if (row.seq_id != sid || row.node_id != j || row.token_id != trees[i].tokens[j] ||
+                row.parent_row != (j ? int32_t(slice.row_start + j - 1) : -1)) return false;
+            source[1].push_back(row.token_id);
+        }
+    }
+    return source[1].size() == batch.num_rows;
+}
+
+static uint16_t trim_expected_logit(uint32_t row, uint32_t col) {
+    // Eight equal panels have multipliers 1,1,1,1,1/2,1/2,2,1/4 (mean 29/32).
+    // E4M3 activation byte 16 + row is normal for every source row.
+    const uint32_t x = 16 + row;
+    const float activation = std::ldexp(1.f + (x % 8) / 8.f, int(x / 8) - 7);
+    const float weight = (col & 8 ? -1.f : 1.f) * (1.f + (col % 8) / 8.f);
+    const float y = std::ldexp((DSPARK_HIDDEN * (29.f / 32.f)) * activation * weight, int((col / 16) % 4) - 1);
+    uint32_t bits;
+    std::memcpy(&bits, &y, sizeof(bits));
+    return uint16_t((bits + 0x7fffu + ((bits >> 16) & 1u)) >> 16);
+}
+
+static bool test_batch_trim_shape(const TrimShape& shape, const kimi::Fp8Seg& seg, uint8_t* x,
+                                  const uint8_t* xs, bool packed) {
+    constexpr uint32_t K = DSPARK_HIDDEN;
+    std::vector<uint32_t> source[2];
+    if (!trim_sources(shape, source)) {
+        std::fprintf(stderr, "batch-trim scheduler fixture failed, streams=%zu\n", shape.lengths.size());
+        return false;
+    }
+    auto launch_rows = [&](uint32_t n) {
+        return !shape.graph ? n : n > 12 ? 16u : n > 10 ? 12u : n > 8 ? 10u : 8u;
+    };
+    DeviceArray<KimiStepState> state(2);
+    if (!state.p) return false;
+    constexpr uint32_t arm_stride = 48 * K;
+    uint32_t m[2];
+    for (int arm = 0; arm < 2; ++arm) {
+        const uint32_t active = uint32_t(source[arm].size());
+        m[arm] = launch_rows(active);
+        std::vector<uint8_t> activations(m[arm] * K, 0);
+        for (size_t r = 0; r < active; ++r)
+            std::fill_n(activations.data() + r * K, K, uint8_t(16 + source[arm][r]));
+        KimiStepState step{};
+        step.active_rows = active;
+        if (cudaMemcpy(state.p + arm, &step, sizeof(step), cudaMemcpyHostToDevice) != cudaSuccess ||
+            cudaMemcpy(x + arm * arm_stride, activations.data(), activations.size(),
+                       cudaMemcpyHostToDevice) != cudaSuccess) return false;
+    }
+    float samples[2][15]{};
+    std::vector<uint16_t> logits[2];
+    cudaEvent_t start, stop;
+    if (cudaEventCreate(&start) != cudaSuccess) return false;
+    if (cudaEventCreate(&stop) != cudaSuccess) { cudaEventDestroy(start); return false; }
+    bool ok = true;
+    for (int it = 0; it < 18 && ok; ++it) {
+        for (int q = 0; q < 2 && ok; ++q) {
+            const int arm = q ^ (it & 1);
+            const auto* ds = shape.graph ? state.p + arm : nullptr;
+            float ms = 0;
+            ok = cudaEventRecord(start) == cudaSuccess &&
+                 kimi::launch_mxfp8_gemv_multi(x + arm * arm_stride, xs, &seg, 1, K, ds, m[arm], nullptr, nullptr) &&
+                 cudaEventRecord(stop) == cudaSuccess && cudaEventSynchronize(stop) == cudaSuccess &&
+                 cudaEventElapsedTime(&ms, start, stop) == cudaSuccess;
+            if (it >= 3) samples[arm][it - 3] = 1000.f * ms;
+            if (ok && it == 17) {
+                logits[arm].resize(source[arm].size() * seg.N);
+                ok = cudaMemcpy(logits[arm].data(), seg.out, logits[arm].size() * 2,
+                                cudaMemcpyDeviceToHost) == cudaSuccess;
+            }
+        }
+    }
+    cudaEventDestroy(start);
+    cudaEventDestroy(stop);
+    if (!ok) return false;
+    for (uint32_t r = 0; r < source[1].size(); ++r) {
+        const uint32_t src = source[1][r];
+        const auto* ref = logits[0].data() + src * seg.N;
+        const auto* got = logits[1].data() + r * seg.N;
+        for (uint32_t col = 0; col < seg.N; ++col) {
+            const uint16_t expected = trim_expected_logit(src, col);
+            if (ref[col] != expected || got[col] != expected) {
+                std::fprintf(stderr, "N=%u row=%u col=%u expected=%04x before=%04x after=%04x\n",
+                             seg.N, src, col, expected, ref[col], got[col]);
+                return false;
+            }
+        }
+    }
+    for (auto& arm : samples) std::sort(arm, arm + 15);
+    std::printf("batch-trim %s N=%u %s C=%zu rows=%zu->%zu launch=%u->%u head_us=%.2f->%.2f\n",
+                packed ? "Z2B" : "MXFP8", seg.N, shape.graph ? "bucket" : "eager", shape.lengths.size(),
+                source[0].size(), source[1].size(), m[0], m[1], samples[0][7], samples[1][7]);
+    return true;
+}
+
+static bool test_trim_shard(uint32_t N, const std::vector<TrimShape>& shapes) {
+    constexpr uint32_t K = DSPARK_HIDDEN, M = 48;
+    DeviceArray<uint8_t> w(N * K), ws(N * (K / 32)), x(2 * M * K), xs(M * (K / 32));
+    DeviceArray<__nv_bfloat16> logits(M * N);
+    std::vector<uint8_t> weights(N * K), scales(N * (K / 32));
+    for (uint32_t col = 0; col < N; ++col) {
+        const uint8_t value = uint8_t(0x38 + col % 8 + ((col & 8) ? 128 : 0));
+        for (uint32_t panel = 0; panel < K / 64; ++panel) {
+            const size_t offset = ((col / 8 * (K / 64) + panel) * 8 + col % 8) * 64;
+            constexpr int panel_exponents[] = {0, 0, 0, 0, -1, -1, 1, -2};
+            std::fill_n(weights.data() + offset, 64, uint8_t(value + 8 * panel_exponents[panel % 8]));
+        }
+        std::fill_n(scales.data() + col * (K / 32), K / 32, uint8_t(126 + (col / 16) % 4));
+    }
+    if (!w.p || !ws.p || !x.p || !xs.p || !logits.p ||
+        cudaMemcpy(w.p, weights.data(), weights.size(), cudaMemcpyHostToDevice) != cudaSuccess ||
+        cudaMemcpy(ws.p, scales.data(), scales.size(), cudaMemcpyHostToDevice) != cudaSuccess ||
+        cudaMemset(xs.p, 127, M * (K / 32)) != cudaSuccess) return false;
+    const kimi::Fp8Seg seg{w.p, ws.p, logits.p, N};
+    for (const auto& shape : shapes)
+        if (!test_batch_trim_shape(shape, seg, x.p, xs.p, false)) return false;
+
+    kimi::Z2bDeviceTensor z{};
+    std::vector<uint8_t> blob;
+    if (!kimi_z2b::z2b_encode(weights.data(), scales.data(), N, K, 4, blob, nullptr) ||
+        !kimi::z2b_upload(blob, z)) return false;
+    bool ok = kimi::z2b_claim(&z) && kimi::z2b_register(&z, w.p, ws.p, z.view);
+    // The original allocation is only a registry key in packed serving. Detect accidental raw fallback.
+    ok = ok && cudaMemset(w.p, 0, weights.size()) == cudaSuccess;
+    for (const auto& shape : shapes)
+        if (ok) ok = test_batch_trim_shape(shape, seg, x.p, xs.p, true);
+    kimi::z2b_unregister_all(&z);
+    kimi::z2b_free_device_tensor(z);
+    return ok;
+}
+
+static bool test_batch_trim() {
+    std::vector<TrimShape> shapes{
+        {{5,5}, {5,5}, true}, {{8,8}, {8,4}, true}, {{3,3,3}, {3,3,2}, true},
+        {{3,3,3,2}, {3,3,2,2}, true}, {{4,3,3,3}, {4,3,3,2}, true},
+        {{4,4,4,4}, {4,4,2,2}, true}, {{3,3,3,3,3}, {3,3,2,2,2}, true},
+        {{3,3,3,3,2,2}, {2,2,2,2,2,2}, true}, {{3,3,2,2,2,2,2}, {3,3,2,2,2,2,2}, true},
+        {{2,2,2,2,2,2,2,2}, {2,2,2,2,2,2,2,2}, true},
+        {{4,4,3,3}, {4,4,3,3}, true, false, true}, {{4,4,3,3}, {3,4,3,3}, false, false, true},
+        {{3,3,3,3,3,3,3,3,1}, {3,2,2,2,2,2,2,2}, false, true}
+    };
+    for (uint32_t c = 9; c <= 16; ++c)
+        shapes.push_back({std::vector<uint32_t>(c, 3), std::vector<uint32_t>(c, 2), false});
+    return test_trim_shard(27312, shapes) && test_trim_shard(27296, shapes);
+}
+#endif
+
+#if KIMI_DSPARK_CTX_WITH_TIP
+template<class Operation>
+static float median_tip_us(Operation op) {
+    cudaEvent_t begin{}, end{};
+    if (cudaEventCreate(&begin) != cudaSuccess) return -1;
+    if (cudaEventCreate(&end) != cudaSuccess) { cudaEventDestroy(begin); return -1; }
+    float ms[15]{};
+    bool ok = true;
+    for (int i = -3; ok && i < 15; ++i) {
+        ok = cudaEventRecord(begin) == cudaSuccess && op() == cudaSuccess &&
+             cudaEventRecord(end) == cudaSuccess && cudaEventSynchronize(end) == cudaSuccess;
+        if (ok && i >= 0) ok = cudaEventElapsedTime(&ms[i], begin, end) == cudaSuccess;
+    }
+    cudaEventDestroy(end);
+    cudaEventDestroy(begin);
+    std::sort(ms, ms + 15);
+    return ok ? ms[7] * 1000.f : -1.f;
+}
+
+static bool test_tip_shape(uint32_t heads, uint32_t first, uint32_t tip, uint32_t suffix) {
+    using namespace kimi::dspark;
+    constexpr uint32_t win = DSPARK_SLIDING_WINDOW, cap = win + 256, layers = DSPARK_NUM_LAYERS;
+    constexpr uint32_t planes = 2 * layers, m = DSPARK_BLOCK_SIZE;
+    const uint32_t dim = heads * DSPARK_HEAD_DIM, qdim = dim * 6, end = tip + suffix;
+    const size_t stride = size_t(cap) * dim, out_stride = size_t(m) * qdim;
+    const size_t out_bytes = layers * (out_stride + out_stride / 32);
+    DeviceArray<__nv_bfloat16> live(planes * stride), packed(planes * size_t(win) * dim);
+    DeviceArray<__nv_bfloat16> q(m * qdim), block(m * dim);
+    DeviceArray<uint32_t> pos(m);
+    DeviceArray<uint8_t> out(out_bytes);
+    if (!live.p || !packed.p || !q.p || !block.p || !pos.p || !out.p) return false;
+    __nv_bfloat16* keys[layers], *values[layers];
+    for (unsigned l = 0; l < layers; ++l) {
+        keys[l] = live.p + 2 * l * stride;
+        values[l] = keys[l] + stride;
+    }
+    std::vector<uint16_t> ring(planes * stride, 0x7fc0u);
+    auto fill = [&](uint32_t lo, uint32_t hi) {
+        for (unsigned p = 0; p < planes; ++p) {
+            for (uint32_t t = lo; t < hi; ++t) {
+                for (uint32_t d = 0; d < dim; ++d) {
+                    const uint32_t bits = 1664525u * (t + 17u * p) + 1013904223u * (d + 1u);
+                    const float x = float(int(bits >> 24) - 128) / 128.f + (t >= tip ? 2.f : 0.f);
+                    ring[p * stride + size_t(t % cap) * dim + d] = f32_to_bf16_cpu(
+                        (p % 2 && t == tip - 1) ? 4096.f : x);
+                }
+            }
+        }
+    };
+    fill(first, tip);
+    auto upload = [&] { return cudaMemcpy(live.p, ring.data(), ring.size() * 2, cudaMemcpyHostToDevice); };
+    if (upload() != cudaSuccess) return false;
+    const TipRange rows{first, tip};
+    auto copy = [&](bool restore) {
+        return copy_tip_planes(keys, values, cap, dim, rows, packed.p, restore, nullptr);
+    };
+    const float save_us = median_tip_us([&] { return copy(false); });
+    if (save_us < 0 || cudaMemset(live.p, 0, ring.size() * 2) != cudaSuccess) return false;
+    const float restore_us = median_tip_us([&] { return copy(true); });
+    if (restore_us < 0) return false;
+    std::vector<uint16_t> got(ring.size());
+    if (cudaMemcpy(got.data(), live.p, got.size() * 2, cudaMemcpyDeviceToHost) != cudaSuccess) return false;
+    for (size_t i = 0; i < got.size(); ++i)
+        if (got[i] != (ring[i] == 0x7fc0u ? 0u : ring[i])) return false;
+
+    uint32_t positions[m];
+    for (unsigned i = 0; i < m; ++i) positions[i] = end + i;
+    if (cudaMemcpy(pos.p, positions, sizeof(positions), cudaMemcpyHostToDevice) != cudaSuccess ||
+        cudaMemset(q.p, 0, out_stride * 2) != cudaSuccess ||
+        cudaMemset(block.p, 0, size_t(m) * dim * 2) != cudaSuccess) return false;
+    auto attend = [&](uint32_t floor, uint32_t capacity) {
+        for (unsigned l = 0; l < layers; ++l) {
+            auto* dst = out.p + l * (out_stride + out_stride / 32);
+            launch_dspark_gqa_causal_quant(q.p, block.p, block.p, keys[l], values[l], pos.p,
+                end, capacity, 1, m, heads * 6, heads, dst, dst + out_stride, nullptr, floor);
+        }
+        return cudaGetLastError();
+    };
+    std::vector<uint8_t> cold(out_bytes), result(out_bytes);
+    auto read = [&](std::vector<uint8_t>& host) {
+        return cudaMemcpy(host.data(), out.p, host.size(), cudaMemcpyDeviceToHost) == cudaSuccess;
+    };
+    fill(tip, end);
+    if (upload() != cudaSuccess || attend(first, cap) != cudaSuccess || !read(cold)) return false;
+    auto append_suffix = [&](uint32_t capacity) {
+        for (unsigned p = 0; p < planes; ++p) {
+            uint32_t t = tip;
+            while (t < end) {
+                const uint32_t n = std::min({cap - t % cap, capacity - t % capacity, end - t});
+                const size_t src = p * stride + size_t(t % cap) * dim;
+                const size_t dst = p * stride + size_t(t % capacity) * dim;
+                if (cudaMemcpy(live.p + dst, ring.data() + src, size_t(n) * dim * 2, cudaMemcpyHostToDevice)
+                    != cudaSuccess) return false;
+                t += n;
+            }
+        }
+        return true;
+    };
+    if (cudaMemset(live.p, 0, ring.size() * 2) != cudaSuccess || !append_suffix(win)) return false;
+    const float old_us = median_tip_us([&] { return attend(tip, win); });
+    if (old_us < 0 || !read(result) || (result == cold) != (suffix >= win - 1)) return false;
+    // The suffix can wrap over the oldest tip rows. Append it after restoring the page boundary.
+    if (cudaMemset(live.p, 0, ring.size() * 2) != cudaSuccess || copy(true) != cudaSuccess || !append_suffix(cap))
+        return false;
+    const float new_us = median_tip_us([&] { return attend(first, cap); });
+    if (new_us < 0 || !read(result) || result != cold) return false;
+    std::printf("[tip] heads=%u first=%u tip=%u suffix=%u bytes=%zu save_us=%.2f restore_us=%.2f "
+                "suffix_gqa_us=%.2f restored_gqa_us=%.2f PASS\n", heads, first, tip, suffix,
+                size_t(tip - first) * planes * dim * 2, save_us, restore_us, old_us, new_us);
+    return true;
+}
+
+static bool test_tip_windows() {
+    for (uint32_t heads : {2u, 3u, 16u}) {
+        struct Shape { uint32_t first, tip, suffix; };
+        for (auto shape : {Shape{0, 256, 1}, Shape{0, 2048, 255}, Shape{27648, 29696, 300},
+                           Shape{28160, 30208, 300}, Shape{29681, 29696, 7}, Shape{0, 2048, 2046},
+                           Shape{0, 2048, 2047}, Shape{0, 2048, 2048}}) {
+            if (!test_tip_shape(heads, shape.first, shape.tip, shape.suffix)) {
+                std::fprintf(stderr, "[tip] heads=%u first=%u tip=%u suffix=%u FAIL (%s)\n",
+                             heads, shape.first, shape.tip, shape.suffix, cudaGetErrorString(cudaPeekAtLastError()));
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
+// Compare the first production draft after a hit with an uninterrupted
+// history, including a different conversation overwriting every live slot.
+static bool test_tip_tree(DSparkWeightsRef w) {
+    w.draft_w6a8_layers = 1u;
+    constexpr uint32_t cap = DSPARK_SLIDING_WINDOW + 256, tip = 30208, suffix = 300;
+    constexpr uint32_t first = tip - DSPARK_SLIDING_WINDOW;
+    DSparkTreeCtx* ctx = nullptr;
+    cudaStream_t st{};
+    if (cudaStreamCreateWithFlags(&st, cudaStreamNonBlocking) != cudaSuccess) return false;
+    if (dspark_tree_init(&w, cap, &ctx) != KIMI_FAST_OK) {
+        cudaStreamDestroy(st);
+        return false;
+    }
+    auto ingest = [&](unsigned pos, unsigned n, unsigned source) {
+        return dspark_tree_ingest_ctx_bf16(ctx, w.embed_tokens + size_t(source) * DSPARK_HIDDEN, n, pos, st)
+            == KIMI_FAST_OK;
+    };
+    auto cfg = dspark_tree_default_config();
+    auto draft = [&](DSparkDraftTree& tree) {
+        return dspark_tree_draft_step_ctx_bf16(ctx, w.embed_tokens + size_t(8192 + suffix - 1) * DSPARK_HIDDEN,
+                                              1, tip + suffix, 100, &cfg, nullptr,
+                                              &tree, nullptr, st) == KIMI_FAST_OK;
+    };
+    DSparkDraftTree cold{}, warm{}, miss{}, legacy{};
+    uint64_t previous = 0;
+    bool ok = dspark_tree_reserve_tips(ctx) == KIMI_FAST_OK && ingest(first, DSPARK_SLIDING_WINDOW + 37, 256)
+              && dspark_tree_save_tip(ctx, &previous, 71, tip, 0, st) == KIMI_FAST_OK && ingest(tip, suffix - 1, 8192) && draft(cold);
+    auto hit = [&](uint64_t node, DSparkDraftTree& tree) {
+        dspark_tree_reset(ctx);
+        dspark_tree_set_kv_min_pos(ctx, tip);
+        return dspark_tree_restore_tip(ctx, node, tip, st) == KIMI_FAST_OK && ingest(tip, suffix - 1, 8192) && draft(tree);
+    };
+    dspark_tree_reset(ctx);
+    dspark_tree_set_kv_min_pos(ctx, tip);
+    ok = ok && ingest(tip, suffix - 1, 8192) && draft(legacy) && ingest(first, cap, 16384) &&
+         hit(72, miss) && hit(71, warm) && !std::memcmp(&miss, &legacy, sizeof(miss)) &&
+         !std::memcmp(&warm, &cold, sizeof(warm)) && std::memcmp(&cold, &legacy, sizeof(cold));
+    dspark_tree_free(ctx);
+    cudaStreamDestroy(st);
+    std::printf("[tip-tree] tip=%u suffix=%u %s\n", tip, suffix, ok ? "PASS" : "FAIL");
+    return ok;
+}
+#endif
+
 template<class Launch>
 static float median_head_ms(Launch launch, cudaStream_t stream) {
     cudaEvent_t start{}, end{};
@@ -2487,10 +2873,9 @@ static bool test_step_variants_ab(const DSparkWeightsRef&) {
 }
 #endif  // KIMI_DSPARK_STEP_VARIANTS
 
-int main(int argc, char** argv) {
-    const char* dspark_path = (argc > 1) ? argv[1] : "/path/to/models/Kimi-K3.1-Pro-DSpark/model.safetensors";
-    const char* vocab_path  = (argc > 2) ? argv[2] : "/path/to/models/Kimi-K3.1-Pro-exlr8-k1p5/dense/exlr8-vocab.safetensors";
+namespace {
 
+static bool test_device_verifiers() {
     cudaDeviceProp prop{};
     cudaGetDeviceProperties(&prop, 0);
     std::printf("Device 0: %s (sm_%d%d, %d SMs, %.1f GB)\n",
@@ -2498,20 +2883,57 @@ int main(int argc, char** argv) {
                 double(prop.totalGlobalMem) / double(1ull << 30));
 
     // 1. Run exact KL=0.0 verifier proofs first
-    if (!test_lossless_verifiers()) return 1;
+    return test_lossless_verifiers();
+}
+
+// Weight arguments: <dspark> <vocab> [ab | --tip-window]. "ab" is the step-variant A/B (KIMI_DSPARK_STEP_VARIANTS
+// builds), "--tip-window" the real-weight tip test (KIMI_DSPARK_CTX_WITH_TIP builds).
+static bool valid_weight_args(int argc, char** argv, bool& tip_weights) {
+    tip_weights = false;
+#if KIMI_DSPARK_CTX_WITH_TIP
+    tip_weights = argc == 4 && !std::strcmp(argv[3], "--tip-window");
+#endif
+    const bool ab = argc == 4 && !std::strcmp(argv[3], "ab");
+    if ((argc > 3 && !tip_weights && !ab) || (argc > 1 && argv[1][0] == '-') || (argc > 2 && argv[2][0] == '-')) {
+        std::fprintf(stderr, "Unsupported test arguments or feature disabled in this build\n");
+        return false;
+    }
+    return true;
+}
+
+static bool open_test_weights(MiniSt& ds, MiniSt& vocab, const char* ds_path, const char* vocab_path) {
+    if (!ds.open(ds_path)) {
+        std::fprintf(stderr, "ERROR: Cannot open %s\n", ds_path);
+        return false;
+    }
+    if (!vocab.open(vocab_path)) {
+        std::fprintf(stderr, "ERROR: Cannot open %s\n", vocab_path);
+        ds.close();
+        return false;
+    }
+    return true;
+}
+
+}  // namespace
+
+int main(int argc, char** argv) {
+#if KIMI_BATCH_DRAFT_TRIM
+    if (argc == 2 && std::strcmp(argv[1], "--batch-trim") == 0) return test_batch_trim() ? 0 : 1;
+#endif
+#if KIMI_DSPARK_CTX_WITH_TIP
+    if (argc == 2 && !std::strcmp(argv[1], "--tip-window")) return test_tip_windows() ? 0 : 1;
+#endif
+    bool tip_weights;
+    if (!valid_weight_args(argc, argv, tip_weights)) return 2;
+    const char* dspark_path = (argc > 1) ? argv[1] : "/path/to/models/Kimi-K3.1-Pro-DSpark/model.safetensors";
+    const char* vocab_path  = (argc > 2) ? argv[2] : "/path/to/models/Kimi-K3.1-Pro-exlr8-k1p5/dense/exlr8-vocab.safetensors";
+
+    if (!test_device_verifiers()) return 1;
 
     // 2. Load REAL Kimi-K3.1-Pro-DSpark + exlr8-vocab weights
     std::printf("\n=== [TEST 2] Real Kimi-K3.1-Pro-DSpark Weight Load & GPU vs CPU Parity ===\n");
     MiniSt sf_ds, sf_voc;
-    if (!sf_ds.open(dspark_path)) {
-        std::fprintf(stderr, "ERROR: Cannot open %s\n", dspark_path);
-        return 1;
-    }
-    if (!sf_voc.open(vocab_path)) {
-        std::fprintf(stderr, "ERROR: Cannot open %s\n", vocab_path);
-        sf_ds.close();
-        return 1;
-    }
+    if (!open_test_weights(sf_ds, sf_voc, dspark_path, vocab_path)) return 1;
 
     DSparkWeightsRef w{};
     w.local_q_heads  = DSPARK_Q_HEADS;
@@ -2588,6 +3010,10 @@ int main(int argc, char** argv) {
         return 1;
     }
     if (argc > 3 && !std::strcmp(argv[3], "ab")) return test_step_variants_ab(w) ? 0 : 1;
+#if KIMI_DSPARK_CTX_WITH_TIP
+    if (!test_tip_tree(w)) return 1;
+    if (tip_weights) return 0;
+#endif
 
     // Create DSparkTreeCtx
     DSparkTreeCtx* ctx = nullptr;

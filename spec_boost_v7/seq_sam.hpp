@@ -186,12 +186,29 @@ inline bool seq_sam_c1_commit(SeqSam& s, SeqSamObs& obs, const std::vector<uint3
     return s.sync(all_tokens, committed, seq_sam_c1_allowance(s.lag(committed)));
 }
 
+// Batched fusion takes a skeleton (identifier-renaming) branch only from a match over the longest skeleton window
+// (compile time, `-DKIMI_BATCH_SAM_SKELETON_FLOOR=0|1`, default 0; its default lives here and in sched_v7/sched_v7.h,
+// whose decision-policy version follows it). Over shorter windows its rows enter the best-first selection at 0.55 /
+// 0.70 and on mixed batched load were accepted at 1-2 % (0.55-rooted chains: 6 of 885 root rows, 0 of 419
+// continuation rows), displacing DSpark rows or filling rows the DSpark tree had pruned. Below the floor a skeleton
+// match proposes nothing, so it neither displaces nor adds rows; at the floor it is a 16-token structural match.
+// Exact-token branches (verbatim copies, short exact matches included) and the leaf stitch are unchanged, so they
+// still fill the rows the step allotted. 0: every window, as before. The C=1 path keeps every window.
+#ifndef KIMI_BATCH_SAM_SKELETON_FLOOR
+#define KIMI_BATCH_SAM_SKELETON_FLOOR 0
+#endif
+#if KIMI_BATCH_SAM_SKELETON_FLOOR != 0 && KIMI_BATCH_SAM_SKELETON_FLOOR != 1
+#error "KIMI_BATCH_SAM_SKELETON_FLOOR must be 0 or 1"
+#endif
+static constexpr uint32_t kSeqSamSkeletonMinWindow = (KIMI_BATCH_SAM_SKELETON_FLOOR) ? 16u : 0u;
+
 // Fuses the sequence's SAM / skeleton-SAM continuations into its drafted tree with the C=1 scoring
 // (sam_grace_fuse_tree: best-first selection over the DSpark nodes plus the SAM branches and the leaf stitch), keeping
 // at most `rows` nodes, then restores the DSpark nodes' IRLS metadata. `rows` is a cap: the fused tree may hold fewer
 // nodes than the drafted one (a SAM chain that wins, with no DSpark siblings left to fill the rows) or more (a
-// drafted tree below the cap). `committed` is the step's anchor position; an index that does not hold exactly the
-// committed tokens proposes nothing. Returns the SAM-only node mask (0: the tree is unchanged).
+// drafted tree below the cap). Skeleton branches need kSeqSamSkeletonMinWindow. `committed` is the step's anchor
+// position; an index that does not hold exactly the committed tokens proposes nothing. Returns the SAM-only node mask
+// (0: the tree is unchanged).
 inline uint32_t fuse_seq_draft(const SeqSam* s, uint32_t committed, uint32_t rows, DSparkDraftTree& tree) {
     if (!s || !s->sam || rows < 2u || tree.num_nodes == 0u || tree.num_nodes > rows || !s->caught_up(committed)) {
         return 0u;
@@ -201,7 +218,8 @@ inline uint32_t fuse_seq_draft(const SeqSam* s, uint32_t committed, uint32_t row
     if (h_len == 0u) return 0u;
     const DSparkDraftTree pre_fuse = tree;
     SamFuseStats stats{};
-    if (sam_grace_fuse_tree(s->sam, h_tail, h_len, rows, 1u, &tree, nullptr, &stats) != KIMI_FAST_OK) {
+    if (sam_grace_fuse_tree_skeleton_floor(s->sam, h_tail, h_len, rows, 1u, &tree, nullptr, &stats,
+                                           kSeqSamSkeletonMinWindow) != KIMI_FAST_OK) {
         tree = pre_fuse;
         return 0u;
     }
@@ -250,7 +268,16 @@ SamGraceCtx* seq_sam_c1_query(SeqSamTable<N>& table, uint32_t sid, bool in_decod
     return (s && size_t(s->size()) + 1u == all_tokens_size) ? s->sam : nullptr;
 }
 
+// A released index keeps its reserved history storage for the next sequence (only written pages are resident) unless
+// it held more than this many tokens: the storage of a long sequence is freed so its pages do not stay resident.
+static constexpr size_t kSeqSamKeptHistoryTokens = size_t(1) << 16;
+
 // Indexes of the scheduler slots plus one spare. Disabled (get() always null) unless enable() ran at boot.
+//
+// Contexts are never freed while the table lives: a released index goes back to a free pool with its context and
+// (unless it held more than kSeqSamKeptHistoryTokens tokens) its history storage, and the next acquire takes it from
+// there, so once the pool has reached the highest number of concurrent sequences an acquire allocates nothing. A
+// context is reset when it is attached; the reset clears only what its previous sequence wrote.
 //
 // Prefix-cache hits are ingested on one helper thread per table (start_worker): ingest_prefix_async() queues the
 // cached prefix of a just-acquired sequence and returns. Every access to that sequence's index through the table
@@ -274,6 +301,7 @@ public:
         cv_job_.notify_all();
         if (worker_.joinable()) worker_.join();  // finishes the queued jobs first
         for (auto& s : slots_) sam_grace_free(s.sam);
+        for (uint32_t i = 0u; i < n_free_; i++) sam_grace_free(free_[i].sam);
         sam_grace_free(spare_.sam);
     }
 
@@ -306,13 +334,19 @@ public:
     }
 
     // Called before an acquire's all-rank fence: makes sure the spare has a context and history storage for
-    // `limit` tokens. False only when that could not be allocated; the fence then rejects the request on every rank.
+    // `limit` tokens, from the free pool when it has one. False only when that could not be allocated; the fence then
+    // rejects the request on every rank. An acquire that ends without attach() calls release_spare().
     bool reserve_spare(uint32_t limit) {
         if (!enabled_) return true;
         try {
-            if (!spare_.sam && sam_grace_init_session(&cfg_, &spare_.sam) != KIMI_FAST_OK) {
-                spare_.sam = nullptr;
-                return false;
+            if (!spare_.sam && n_free_ > 0u) std::swap(spare_, free_[--n_free_]);
+            if (!spare_.sam) {
+                if (sam_grace_init_session(&cfg_, &spare_.sam) != KIMI_FAST_OK) {
+                    spare_.sam = nullptr;
+                    return false;
+                }
+                spare_fresh_ = true;
+                if (++contexts_ > N + 1u) fatal("more contexts than sequence slots plus one");
             }
             spare_.history.reserve(limit);
         } catch (const std::bad_alloc&) {
@@ -327,7 +361,21 @@ public:
         if (!enabled_ || sid >= N || !spare_.sam) return;
         detach(sid);
         std::swap(slots_[sid], spare_);  // the spare now holds the detached (empty) slot
+        spare_fresh_ = false;
         slots_[sid].history.reset(slots_[sid].sam);
+    }
+
+    // An acquire that reserved the spare and ends without attach() (rejected at its fence or admission): a context
+    // constructed for it is freed, so retained contexts never exceed the most sequences attached at once. A spare
+    // taken from the free pool stays (it is part of the pool).
+    void release_spare() {
+        if (!spare_fresh_) return;
+        spare_fresh_ = false;
+        sam_grace_free(spare_.sam);
+        spare_.sam = nullptr;
+        spare_.history.release();
+        spare_.limit = 0u;
+        contexts_--;
     }
 
     // Hands the just-attached `sid` its cached prefix tokens[0, n) (a prefix-cache hit). `tokens` must stay valid
@@ -372,21 +420,22 @@ public:
         cv_done_.wait(lk, [&]() { return !pending_[sid].load(std::memory_order_acquire); });
     }
 
-    // Release: the history storage is freed and the context becomes the spare (reset when it is attached again),
-    // or is freed when a spare exists, so memory follows the active sequences plus one context.
+    // Release: the context becomes the spare, or joins the free pool when a spare exists (reset when it is attached
+    // again). The history storage stays with the context unless it held more than kSeqSamKeptHistoryTokens tokens.
     void detach(uint32_t sid) {
         if (sid >= N) return;
         cancel(sid);
         if (!slots_[sid].sam) return;
         SeqSam& s = slots_[sid];
-        s.history.release();
-        if (!spare_.sam) {
-            spare_.sam = s.sam;
-        } else {
-            sam_grace_free(s.sam);
-        }
-        s.sam = nullptr;
+        if (s.size() > kSeqSamKeptHistoryTokens) s.history.release();
         s.limit = 0u;
+        if (!spare_.sam) {
+            std::swap(spare_, s);
+        } else {
+            // At most N + 1 contexts exist and one of them is the spare, so the pool never holds more than N.
+            if (n_free_ >= N) fatal("free pool full");
+            std::swap(free_[n_free_++], s);
+        }
     }
 
     SeqSam* get(uint32_t sid) {
@@ -400,9 +449,14 @@ public:
     bool worker_running() const { return worker_.joinable(); }
     bool has_spare() const { return spare_.sam != nullptr; }
     size_t spare_capacity() const { return spare_.history.capacity(); }
-    // History storage held by all slots and the spare, in tokens.
+    // Released contexts waiting in the free pool (besides the spare).
+    uint32_t pooled() const { return n_free_; }
+    // Contexts that exist (attached, spare and pooled).
+    uint32_t contexts() const { return contexts_; }
+    // History storage held by all slots, the spare and the free pool, in tokens.
     size_t retained_tokens() {
         size_t n = spare_.history.capacity();
+        for (uint32_t i = 0u; i < n_free_; i++) n += free_[i].history.capacity();
         for (uint32_t i = 0u; i < N; i++) {
             join(i);
             n += slots_[i].history.capacity();
@@ -411,6 +465,11 @@ public:
     }
 
 private:
+    [[noreturn]] static void fatal(const char* what) {
+        std::fprintf(stderr, "[kimi_fast] per-sequence SAM table: %s\n", what);
+        std::abort();
+    }
+
     struct Job {
         const uint32_t* tokens;
         uint32_t        n;
@@ -485,6 +544,10 @@ private:
     bool enabled_ = false;
     SeqSam slots_[N];
     SeqSam spare_;
+    SeqSam free_[N];  // released contexts beyond the spare: free_[0, n_free_)
+    uint32_t n_free_ = 0u;
+    uint32_t contexts_ = 0u;    // contexts constructed and not freed
+    bool     spare_fresh_ = false;  // the spare was constructed by the acquire in flight
     // Helper thread and its job queue (guarded by mu_; pending_ is also read without it).
     mutable std::mutex mu_;
     mutable std::condition_variable cv_done_;

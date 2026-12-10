@@ -7,6 +7,7 @@
 #include "kimi_mla_tc.cuh"
 #include <atomic>
 #include <cstdint>
+#include <float.h>
 #include <math.h>
 
 namespace kimi {
@@ -1065,8 +1066,13 @@ void kimi_mla_shared_kv_splitk_kernel(
     q1_rp[0] = __bfloat162float(r1.x); q1_rp[1] = __bfloat162float(r1.y);
 
     float acc0[16] = {}, acc1[16] = {};
+#if KIMI_LONE_DECODER_FAST_PATH
+    float m0 = -INFINITY, l0 = 0.0f;
+    float m1 = -INFINITY, l1 = 0.0f;
+#else
     float m0 = -1e30f, l0 = 0.0f;
     float m1 = -1e30f, l1 = 0.0f;
+#endif
 
     uint32_t n_comm     = topk_idx ? min(committed_len, keep_k) : committed_len;
     uint32_t n_anc      = sm_n_anc;
@@ -1100,8 +1106,13 @@ void kimi_mla_shared_kv_splitk_kernel(
         d0 = warp_sum_f32(d0) * SCALE;
         d1 = warp_sum_f32(d1) * SCALE;
 
+#if KIMI_LONE_DECODER_FAST_PATH
+        float nm0 = fmaxf(m0, d0), a0 = l0 > 0.0f ? expf(m0 - nm0) : 0.0f, p0 = expf(d0 - nm0);
+        float nm1 = fmaxf(m1, d1), a1 = l1 > 0.0f ? expf(m1 - nm1) : 0.0f, p1 = expf(d1 - nm1);
+#else
         float nm0 = fmaxf(m0, d0), a0 = expf(m0 - nm0), p0 = expf(d0 - nm0);
         float nm1 = fmaxf(m1, d1), a1 = expf(m1 - nm1), p1 = expf(d1 - nm1);
+#endif
 #pragma unroll
         for (int i = 0; i < 16; i++) {
             acc0[i] = fmaf(p0, kv_reg[i], acc0[i] * a0);
@@ -1261,11 +1272,19 @@ void kimi_mla_splitk_merge_kernel(
     pdl_launch_dependents();
     uint32_t tid = threadIdx.x;  // 256 threads x 2 dims = 512 latent!
 
+#if KIMI_LONE_DECODER_FAST_PATH
+    float g_m = -FLT_MAX;
+    for (uint32_t s = 0u; s < splits; s++) {
+        uint64_t i = ((uint64_t(row) * splits + s) * KIMI_HEADS_TP6 + h) * 2u;
+        if (partial_ml[i + 1u] > 0.0f) g_m = fmaxf(g_m, partial_ml[i]);
+    }
+#else
     float g_m = -1e30f;
     for (uint32_t s = 0u; s < splits; s++) {
         float ms = partial_ml[((uint64_t(row) * splits + s) * KIMI_HEADS_TP6 + h) * 2u];
         g_m = fmaxf(g_m, ms);
     }
+#endif
     float g_l = 0.0f, v0 = 0.0f, v1 = 0.0f;
     for (uint32_t s = 0u; s < splits; s++) {
         uint64_t ml_i = ((uint64_t(row) * splits + s) * KIMI_HEADS_TP6 + h) * 2u;

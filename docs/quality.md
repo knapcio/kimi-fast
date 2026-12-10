@@ -75,7 +75,7 @@ Measured directly on the 6× DGX Spark cluster (separate from the `results/` `sp
 | **1M Sharded Top-2048 + Tree MLA** | 6-way sharded `1,048,576`-token pool + 12-node branching SpecTree | `2048/2048` bit-exact (`0` diffs), dense tree `0` bit-diffs, strided slab bit-exact, `NaN` propagation verified | `ctx_v6/test_ctx_v6` |
 | **Batched KDA + Prefix Cache + Soak** | 8-session interleaved batch, 4-agent 4K prefix cache, 32K single-seq 16-slot soak, 100-cycle soak | `0` bit-diffs across KDA/conv/MLA/Philox (same kernel path), `0` stalls, `0` leaked pages/slots | `sched_v7/test_sched_v7` |
 | **DSpark + Speculative Verifiers** | Real `DSpark` + `exlr8-vocab` weights on GB10 | Top-256 Top-1 `dz = 0.0000`, Gumbel-Max `500/500` bit-exact vs one-node runs of the same verifier, SpecInfer `KL = 0.000002` | `dspark_tree/test_dspark_tree` |
-| **Standalone Frontend (`kimi-serve 1.0.0`)** | Rust `clippy -D warnings`, XTML parser, C17/C++17 ABI, `C=8` concurrent HTTP/SSE, independent `--max-model-len` cap, overload `503`, terminal-event validation, Prometheus `/metrics` | **`28 / 28` PASS** (`24` lib + `1` bin + `3` mock-FFI), `0` warnings | `cargo test --locked` (`front/`) |
+| **Standalone Frontend (`kimi-serve 1.0.0`)** | XTML parser and renderer, C17/C++17 ABI, `C=8` concurrent HTTP/SSE, independent `--max-model-len` cap, overload `503`, terminal-event validation, Prometheus `/metrics`, tool-call render round trips | **`125 / 125` PASS** (`88` library + `1` binary + `28` + `4` + `4` integration: health and tool streams, mock FFI, render round trip) | `cargo test --locked` (`front/`) |
 
 ---
 

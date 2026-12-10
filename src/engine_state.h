@@ -146,6 +146,10 @@ static_assert(std::is_integral<std::remove_cv_t<decltype(kRawBatchSamDraft)>>::v
                   (kRawBatchSamDraft == 0 || kRawBatchSamDraft == 1),
               "KIMI_BATCH_SAM_DRAFT must be the integer constant 0 or 1");
 static constexpr bool kBatchSamDraft = kRawBatchSamDraft != 0 && kSamCommittedHistory;
+// The skeleton floor of batched copy drafting (`-DKIMI_BATCH_SAM_SKELETON_FLOOR=0|1`) has its default in two headers;
+// the decision-policy version (sched_v7.h) and the fusion (seq_sam.hpp) must see the same setting.
+static_assert((spec_boost::kSeqSamSkeletonMinWindow != 0u) == (KIMI_BATCH_SAM_SKELETON_FLOOR != 0),
+              "KIMI_BATCH_SAM_SKELETON_FLOOR differs between sched_v7.h and seq_sam.hpp");
 
 // Wide-copy gate (compile time, `-DKIMI_WIDE_COPY_GATE=0|1`, default in sched_v7/sched_v7.h): 1 verifies a copy as
 // a wide 17..64-row step only once the committed tail follows its source for spec_boost::copy_gate_min_match tokens
@@ -312,6 +316,9 @@ struct BatchSeqMeta {
     uint32_t              max_tokens = 0u;
     uint32_t              generated = 0u;
     uint32_t              prefix_hit_tokens = 0u;
+#if KIMI_DSPARK_CTX_WITH_TIP
+    uint64_t              previous_draft_tip = 0u;
+#endif
     uint32_t              prefill_pos = 0u;
 #if KIMI_COALESCE_COLD_PREFIX
     uint64_t              c1_prefill_rows = 0u;  // rows dispatched, including any redone pass
@@ -340,6 +347,9 @@ struct BatchSeqMeta {
     // Proposal and gate verdict at copy_history_len (rank 0; the step log prints it). Derived from all_tokens like
     // copy_count, so nothing here needs carrying across the C=1 / batched paths.
     spec_boost::CopyBet copy_bet{};
+#if KIMI_LONE_DECODER_FAST_PATH
+    uint32_t lone_writeback_pos = UINT32_MAX;  // Position with a private root after a multi-resident C=1 commit.
+#endif
     bool resume_c1 = false;
     bool     projected_taps = false;
     int32_t  dspark_slot        = -1;   // -1 = unallocated; 0..DSPARK_MULTI_KV_SLOTS-1
@@ -410,6 +420,9 @@ struct BatchExecArena {
     bool     h2d_dma_pending = false;
     void*    dev_ptr     = nullptr;
     void*    dsa_scr_ptr = nullptr;
+#if KIMI_LONE_DECODER_FAST_PATH
+    mutable uint32_t synced_keys = 0u, synced_rows = 0u;  // Watermarks published at rank agreement.
+#endif
     uint32_t dsa_scr_cap = 0u;
     uint32_t dsa_scr_rows = 0u;
     uint32_t max_lpt_pages = 0u;
@@ -858,6 +871,24 @@ struct KimiEngine {
     // or only the post-launch failure fence of a KIMI_MLA_RANK_PARTIAL_LSE build without either.
     rkv::C1PassState c1_pass_state;
 #endif
+#if KIMI_DSPARK_CTX_WITH_TIP
+    // The live single-slot ring and its pending taps survive writes to target-only scratch.
+    uint32_t draft_tip_owner = SCHED_INVALID_SEQ;
+    uint32_t draft_tip_pos = 0;
+    bool holds_draft_tip(uint32_t sid, uint32_t pos) const {
+        return draft_tip_owner == sid && draft_tip_pos == pos;
+    }
+    void note_draft_tip(uint32_t sid, uint32_t pos) {
+        draft_tip_owner = sid;
+        draft_tip_pos = pos;
+    }
+#endif
+    void touch_c1_draft_work() {
+#if KIMI_DSPARK_CTX_WITH_TIP
+        draft_tip_owner = SCHED_INVALID_SEQ;
+#endif
+        touch_c1_work();
+    }
     void touch_c1_work() {
         ++c1_work_gen;
         c1_pf_run = C1PrefillRun{};
@@ -964,10 +995,18 @@ struct KimiEngine {
                 m.copy_bet.match = spec_boost::copy_back_match(m.all_tokens.data(), m.copy_history_len, src,
                                                                spec_boost::CopyIndex::max_rows);
             } else {
-                // The session is read only when it is this sequence's (the C=1 mirror); otherwise only the (empty)
-                // corpus is, so no other sequence's index is touched.
+#if KIMI_LONE_DECODER_FAST_PATH
+                // With peers, retain the shared batch policy (index and corpus). In isolation a
+                // caught-up sequence index can supply the session independently of the last verifier.
+                auto* session_sam = active_seq_count() == 1u
+                    ? spec_boost::seq_sam_c1_query(seq_sams, sid, m.in_decode, m.all_tokens.size()) : nullptr;
+                const bool own = session_sam != nullptr;
+                const auto* source = own ? session_sam : sam_ctx;
+#else
                 const bool own = c1_mirror_seq_id == sid;
-                const uint32_t n = sam_grace_wide_copy(own ? c1_sam() : sam_ctx, m.all_tokens.data(),
+                const auto* source = own ? c1_sam() : sam_ctx;
+#endif
+                const uint32_t n = sam_grace_wide_copy(source, m.all_tokens.data(),
                                                       m.copy_history_len, m.copy_tokens, SCHED_MAX_BATCH_ROWS - 1u, own,
                                                       &m.copy_bet.match);
                 if (n) m.copy_bet = {n + 1u, m.copy_bet.match, spec_boost::CopyBet::sam, false};
@@ -1349,7 +1388,7 @@ struct KimiEngine {
 
     // Called on every C=1 session start / prefix switch.
     void reset_dspark_ctx() {
-        touch_c1_work();
+        touch_c1_draft_work();
         if (dspark_ctx) dspark_tree_reset(dspark_ctx);
         // Scheduler sequences carry their own estimator; the context's serves single-session API callers.
         if (dspark_ctx && kIrlsPerSeq) dspark_tree_reset_acceptance_estimator(dspark_ctx);
@@ -1653,11 +1692,17 @@ struct KimiEngine {
     KimiFastStatus finish_prefill_chunk_v5(uint32_t M, uint32_t start_pos, uint32_t bank_cnt,
                                            bool is_last_chunk, bool need_head, uint32_t* out_next_token,
                                            uint32_t top_logprobs);
+#if KIMI_DSPARK_CTX_WITH_TIP
+    enum ShardedDraftCapture { kSkipDraft, kCaptureC1, kCaptureConcurrentTip };
+#else
+    using ShardedDraftCapture = bool;
+    static constexpr bool kSkipDraft = false, kCaptureC1 = true;
+#endif
     KimiFastStatus exec_prefill_sharded_v8(uint32_t sid, const uint32_t* tokens, uint32_t M,
                                            uint32_t start_pos, bool is_last_chunk,
                                            bool need_head, uint32_t* out_next_token,
                                            uint32_t top_logprobs = 0u,
-                                           bool capture_dspark = true,
+                                           ShardedDraftCapture draft_capture = kCaptureC1,
                                            const PrefillKdaCkpts* kda_ckpts = nullptr);
 
     // Continuous batching, sched_v7 sync & sharded KV decode (src/engine_batch.cu)

@@ -16,9 +16,10 @@ LDFLAGS   := -L$(CUDA_LIB) -lcudart -lpthread
 
 # The top-level EXTRA_CXXFLAGS reach every object and every test binary of this directory: the Tree-DFS schedule
 # switches (-DKIMI_KDA_LINEAR_FAST*, ../include/kimi_kda_tree_dfs.cuh) change batched_kda_swap.o,
-# KIMI_TURBO_PREFILL_DYNK (../include/kimi_prefill_dynk.h) changes prefix_cache.o, the scheduler switches
-# (sched_v7.h, sched_policy_version.h) change the host objects and the host tests. The stamp is rewritten only when the
-# flags differ from the last build, so everything that reads them rebuilds exactly then.
+# KIMI_TURBO_PREFILL_DYNK (../include/kimi_prefill_dynk.h) changes prefix_cache.o, the scheduler and decision-policy
+# switches (sched_v7.h, sched_policy_version.h) and the lone-decoder switch (prefill_pick.h) change the host objects
+# and the host tests. The stamp is rewritten only when the flags differ from the last build, so everything that reads
+# them rebuilds exactly then.
 EXTRA_CXXFLAGS ?=
 NVCCFLAGS += $(EXTRA_CXXFLAGS)
 CXXFLAGS  += $(EXTRA_CXXFLAGS)
@@ -45,16 +46,18 @@ lib: libkimi_sched_v7.a
 libkimi_sched_v7.a: $(OBJS)
 	$(AR) rcs $@ $(OBJS)
 
-seq_pool.o: seq_pool.cpp sched_internal.h sched_v7.h sched_page.h $(FLAGS_STAMP)
+SCHED_HDRS := sched_internal.h sched_v7.h sched_policy_version.h cold_prefix.h sched_page.h ../include/kimi_dspark_tip.h
+
+seq_pool.o: seq_pool.cpp $(SCHED_HDRS) $(FLAGS_STAMP)
 	$(CXX) $(CXXFLAGS) -c $< -o $@
 
-prefix_cache.o: prefix_cache.cpp sched_internal.h sched_v7.h sched_page.h ../include/kimi_prefill_dynk.h $(FLAGS_STAMP)
+prefix_cache.o: prefix_cache.cpp $(SCHED_HDRS) ../include/kimi_prefill_dynk.h $(FLAGS_STAMP)
 	$(CXX) $(CXXFLAGS) -c $< -o $@
 
-batch_sched.o: batch_sched.cpp sched_internal.h sched_v7.h sched_page.h $(FLAGS_STAMP)
+batch_sched.o: batch_sched.cpp $(SCHED_HDRS) $(FLAGS_STAMP)
 	$(CXX) $(CXXFLAGS) -c $< -o $@
 
-batched_kda_swap.o: batched_kda_swap.cu sched_internal.h sched_v7.h sched_page.h ../include/kimi_ptx.cuh ../include/kimi_kda_tree.cuh ../include/kimi_kda_tree_dfs.cuh ../include/kimi_kda_tree_dfs_opt.cuh ../include/kimi_kernels.cuh ../include/kimi_fast.h $(FLAGS_STAMP)
+batched_kda_swap.o: batched_kda_swap.cu $(SCHED_HDRS) ../include/kimi_ptx.cuh ../include/kimi_kda_tree.cuh ../include/kimi_kda_tree_dfs.cuh ../include/kimi_kda_tree_dfs_opt.cuh ../include/kimi_kernels.cuh ../include/kimi_fast.h $(FLAGS_STAMP)
 	$(NVCC) $(NVCCFLAGS) -c $< -o $@
 
 test: test_sched_v7
@@ -62,7 +65,7 @@ test: test_sched_v7
 # The unit test reads sched_v7 KV slabs back through the ctx_v6 strided readers.
 CTX_LIB   := ../ctx_v6/libkimi_ctx_v6.a
 
-$(CTX_LIB): ../ctx_v6/kimi_ctx_v6.h ../ctx_v6/dsa_indexer.cu ../ctx_v6/tree_mla_paged.cu
+$(CTX_LIB): FORCE ../ctx_v6/kimi_ctx_v6.h ../ctx_v6/dsa_indexer.cu ../ctx_v6/tree_mla_paged.cu
 	$(MAKE) -C ../ctx_v6 CUDA_HOME="$(CUDA_HOME)" NVCC="$(NVCC)" CUDA_LIB="$(CUDA_LIB)" EXTRA_CXXFLAGS="$(EXTRA_CXXFLAGS)" libkimi_ctx_v6.a
 
 test_sched_v7: test_sched_v7.cu libkimi_sched_v7.a $(CTX_LIB) $(FLAGS_STAMP)
