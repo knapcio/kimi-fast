@@ -61,6 +61,8 @@ FORCE:
 
 MOE_LAYOUT_HDRS := ../include/kimi_moe_layout.cuh ../include/kimi_moe_compact_scales.h
 
+build/kda_wy_v7.o: kda_wy_intra_exact_opt.cuh
+
 build/%.o: %.cu %.cuh ../include/kimi_fast.h ../include/kimi_ptx.cuh ../include/kimi_kernels.cuh ../include/kimi_turbo.cuh ../include/kimi_z2b_hooks.cuh $(MOE_LAYOUT_HDRS) $(FLAGS_STAMP) | build
 	$(NVCC) $(NVCCFLAGS) -c $< -o $@
 
@@ -93,6 +95,9 @@ build/test_prefill_v7: test_prefill_v7.cu test_moe_ab.cuh dense_mxfp8_v7.cuh kda
 	$(NVCC) -O3 -std=c++17 -gencode arch=$(ARCH),code=$(CODE) -I. -I../include -I../kernels_v5 --expt-relaxed-constexpr \
 		-Xcompiler "-Wall -Wextra" -Xlinker --gc-sections $(EXTRA_CXXFLAGS) \
 		test_prefill_v7.cu build/libkimi_prefill_v7.a $(MOE_AB_OBJS) $(REF_CU_OBJS) $(REF_CPP_OBJS) $(LDFLAGS) -o $@
+
+build/test_kda_prefill_exact_ab: test_kda_prefill_exact_ab.cu kda_wy_v7.cu kda_wy_v7.cuh kda_wy_intra_exact_opt.cuh ../include/kimi_fast.h ../include/kimi_ptx.cuh | build
+	$(NVCC) $(NVCCFLAGS_AB) test_kda_prefill_exact_ab.cu $(LDFLAGS) -o $@
 
 test: build/test_prefill_v7
 	./build/test_prefill_v7

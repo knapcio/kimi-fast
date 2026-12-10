@@ -88,6 +88,10 @@ LDFLAGS   := -L$(CUDA_LIB) -lcuda -libverbs -lpthread -lgomp
 #   make EXTRA_CXXFLAGS="-DKIMI_PREFILL_TILE_REUSE=1 -DKIMI_PREFILL_DOWN_TRANSPOSED=1" (prefill MoE: FC1 scales the
 #        x_wht tile once per kb in SMEM / Down issues Q14.17 updates as 128 B token-row segments; byte-identical
 #        outputs, so no StartupDigest bit; default 0 each; prefill_v7/Makefile, test_prefill_v7 tests 12-14)
+#   make EXTRA_CXXFLAGS=-DKIMI_PREFILL_KDA_SMEM_OPT=1 (exact 0-ULP prefill KDA intra-chunk kernel with 49,152 B SMEM
+#        instead of 93,440 B so 2 CTAs/SM fit instead of 1; stages G in CTA-private w_dst and removes bk_reg[32];
+#        byte-identical outputs, no StartupDigest bit; default 0; prefill_v7/kda_wy_intra_exact_opt.cuh,
+#        prefill_v7/build/test_kda_prefill_exact_ab)
 #   make EXTRA_CXXFLAGS=-DKIMI_TURBO_CMS_WIDE=1     (--turbo BF16-wire routed c_ms: one call of up to 100 rows on the
 #        FP32 routed c_ms grid instead of 16-row calls on min(rows, 4) CTAs; same output bits; default 0;
 #        comm_v5/kimi_comm_v5.h; StartupDigest config_flags bit 5)
