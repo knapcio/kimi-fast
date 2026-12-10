@@ -16,6 +16,10 @@
 #include "kimi_kernels.cuh"
 #include "sched_v7.h"
 #include "spec_horizon.hpp"
+#if KIMI_TREE_D2_SIBLING
+#include "d2_sibling.h"
+#include "dspark_kernels.cuh"
+#endif
 #include <memory>
 
 #include <algorithm>
@@ -1254,6 +1258,382 @@ static int test_wide_verify(bool trim_only = false) {
     return 0;
 }
 
+#if KIMI_TREE_D2_SIBLING
+// Supply the production tree kernel with a deterministic depth-2 rejection. The
+// runner-up is the real target's second greedy token at this committed prefix.
+struct D2Fixture {
+    __nv_bfloat16 markov[DSPARK_VOCAB * DSPARK_MARKOV_RANK];
+    __nv_bfloat16 conf_w[DSPARK_CONF_IN_DIM];
+    uint32_t ids[DSPARK_BLOCK_SIZE * DSPARK_SHORTLIST_K];
+    float logits[DSPARK_BLOCK_SIZE * DSPARK_SHORTLIST_K];
+    float base_conf[DSPARK_BLOCK_SIZE];
+    DSparkDraftTree tree;
+    uint32_t sibling_plus_one;
+    uint32_t inject;
+};
+
+static KimiStepState d2_root_step(uint32_t kv, uint32_t root) {
+    KimiStepState step{};
+    step.active_rows = 1u;
+    step.flags = 1u;
+    step.kv_len = step.positions[0] = kv;
+    step.tree_parent[0] = -1;
+    step.ancestor_mask[0] = 1u;
+    step.tokens[0] = root;
+    return step;
+}
+
+static bool d2_greedy_step(KimiFastHandle* h, uint32_t kv, uint32_t root, uint32_t& next) {
+    const auto step = d2_root_step(kv, root);
+    uint32_t count = 0u;
+    return kimi_fast_step_verify(h, &step, &next, &count) == KIMI_FAST_OK && count == 1u && next < KIMI_VOCAB;
+}
+
+// A high-window build also exercises a confidence above the .9999 proposal-weight ceiling.
+static float fixture_root_logit() {
+    return kimi::dspark::kD2MinP1 > .9f ? std::log(.99998f / .00002f) : std::log(9.f);
+}
+
+static void set_d2_shortlist(D2Fixture& f, const uint32_t* ref) {
+    std::fill_n(f.ids, DSPARK_BLOCK_SIZE * DSPARK_SHORTLIST_K, 0xFFFFFFFFu);
+    std::fill_n(f.logits, DSPARK_BLOCK_SIZE * DSPARK_SHORTLIST_K, -1e38f);
+    for (uint32_t d = 0; d < DSPARK_BLOCK_SIZE; ++d) {
+        const uint32_t off = d * DSPARK_SHORTLIST_K;
+        f.ids[off] = d == 0 ? ref[1] : (ref[2] + 1u) % DSPARK_VOCAB;
+        f.logits[off] = 0.f;
+        f.base_conf[d] = d ? std::log(9.f) : fixture_root_logit();
+    }
+    f.ids[DSPARK_SHORTLIST_K + 1u] = ref[2];
+    f.logits[DSPARK_SHORTLIST_K + 1u] = -1.f;
+    f.base_conf[1] = 0.f;  // p2 = 0.50
+}
+
+static bool build_d2_fixture(D2Fixture& f, uint32_t kv, uint32_t cap, const uint32_t* ref,
+                             bool enabled, DSparkDraftTree& tree, double& median_us, cudaStream_t stream) {
+    using namespace kimi::dspark;
+    set_d2_shortlist(f, ref);
+    GpuTreeBuildParams p{};
+    p.root_token = ref[0];
+    p.root_kv_len = kv;
+    p.budget_B = cap;
+    p.width_W = 2u;
+    p.block_size = p.depth_D = DSPARK_BLOCK_SIZE;
+    p.full_vocab = DSPARK_VOCAB;
+    p.use_conf = p.adaptive = 1u;
+    f.sibling_plus_one = 0u;
+    p.reserve_d2_sibling = enabled ? &f.sibling_plus_one : nullptr;
+    double samples[15]{};
+    for (unsigned it = 0; it < 18; ++it) {
+        const auto start = std::chrono::steady_clock::now();
+        launch_dspark_build_spectree_gpu(p, f.ids, f.logits, f.markov, f.markov, f.conf_w, f.base_conf, &f.tree, stream);
+        if (cudaStreamSynchronize(stream) != cudaSuccess) return false;
+        if (it >= 3) samples[it - 3] = std::chrono::duration<double, std::micro>(
+            std::chrono::steady_clock::now() - start).count();
+    }
+    std::sort(samples, samples + 15);
+    median_us = samples[7];
+    tree = f.tree;
+    const bool reserve = enabled && d2_in_window(tree.step_conf[0], tree.step_conf[1]);
+    return tree.beam_passes_used == 1u && tree.num_nodes == cap &&
+           tree.parent_top1_tok[0] == ref[1] && tree.parent_top1_tok[1] != ref[2] &&
+           (d2_verified_row(tree, f.sibling_plus_one) != 0u) == reserve;
+}
+
+// With four rows the root alternative outranks either depth-2 child. With six
+// rows and one root child, both depth-2 children should have a depth-3 child.
+static bool check_d2_frontier(D2Fixture& f, cudaStream_t stream) {
+    using namespace kimi::dspark;
+    const uint32_t ref[] = {7, 11, 13};
+    for (uint32_t cap : {4u, 6u}) {
+        set_d2_shortlist(f, ref);
+        GpuTreeBuildParams p{};
+        p.root_token = ref[0];
+        p.budget_B = cap;
+        p.width_W = 2;
+        p.depth_D = p.block_size = 3;
+        p.full_vocab = DSPARK_VOCAB;
+        p.use_conf = p.use_margin_irls = 1;
+        p.adaptive = cap == 4;
+        p.reserve_d2_sibling = &f.sibling_plus_one;
+        // IRLS slope zero makes each intercept the effective parent log-odds.
+        p.irls_intercepts[0] = cap == 4 ? std::log(.701f / .299f) : std::log(.99998f / .00002f);
+        p.irls_intercepts[1] = cap == 4 ? std::log(.251f / .749f) : 0.f;
+        if (cap == 4) {
+            f.ids[1] = 15;
+            f.logits[1] = -1.f;
+        }
+        launch_dspark_build_spectree_gpu(p, f.ids, f.logits, f.markov, f.markov, f.conf_w, f.base_conf, &f.tree, stream);
+        if (cudaStreamSynchronize(stream) != cudaSuccess) return false;
+        const auto& t = f.tree;
+        const bool eligible = d2_in_window(t.parent_cal_prob[0], t.parent_cal_prob[1]);
+        if (eligible != bool(f.sibling_plus_one) || t.num_nodes != cap) return false;
+        if (eligible && (t.parents[2] != 1 || t.parents[3] != 1 || t.tokens[3] != ref[2])) return false;
+        if (cap == 6 && (t.draft_prob[1] != .9999f || t.parent_cal_prob[0] <= .99995f ||
+            std::count(t.parents + 1, t.parents + cap, 2) != 1 ||
+            std::count(t.parents + 1, t.parents + cap, 3) != 1)) return false;
+    }
+    return true;
+}
+
+// Check the same lossless child walk used by C=1, commit exactly those KV/KDA
+// rows and compare the following greedy predictions with the single-row oracle.
+static bool commit_d2_fixture(KimiFastHandle* h, const DSparkDraftTree& t, const uint32_t* ref, uint32_t sibling_row) {
+    const bool enabled = sibling_row != 0u;
+    uint32_t draft[KIMI_MAX_DECODE_M], path[KIMI_MAX_DECODE_M], accepted, bonus;
+    if (dspark_tree_verify_lossless(nullptr, h->eng->h_pinned_tokens, KIMI_VOCAB, &t, DSPARK_VERIFY_GREEDY,
+            0.f, 1.f, 0u, 0u, t.root_kv_len, draft, path, &accepted, &bonus) != KIMI_FAST_OK ||
+        accepted != 1u + enabled || !std::equal(draft, draft + accepted, ref + 1) ||
+        bonus != ref[accepted + 1u] || (enabled && path[2] != sibling_row) ||
+        kimi_fast_commit(h, 0u, path, accepted + 1u) != KIMI_FAST_OK) return false;
+    for (uint32_t pos = accepted + 1u; pos < 4u; ++pos) {
+        uint32_t next;
+        if (!d2_greedy_step(h, t.root_kv_len + pos, ref[pos], next) || next != ref[pos + 1u]) return false;
+    }
+    return true;
+}
+
+static bool time_d2_shape(KimiFastHandle* h, D2Fixture& f, uint32_t kv, uint32_t cap) {
+    auto& e = *h->eng;
+    std::vector<uint32_t> prompt(kv);
+    for (uint32_t i = 0; i < kv; ++i) prompt[i] = 1000u + (i * 257u) % 25000u;
+    uint32_t ref[5]{};
+    if (kimi_fast_prefill_chunk(h, 0u, prompt.data(), kv, 0u, ref) != KIMI_FAST_OK || ref[0] >= KIMI_VOCAB) return false;
+    for (uint32_t i = 1; i < 5; ++i) {
+        if (!d2_greedy_step(h, kv + i - 1u, ref[i - 1u], ref[i])) return false;
+    }
+    double us[2][15]{}, tree_us[2]{};
+    uint32_t rows[2]{}, rescues[2]{};
+    for (unsigned v = 0; v < 2; ++v) {
+        uint32_t root;
+        if (kimi_fast_prefill_chunk(h, 0u, prompt.data(), kv, 0u, &root) != KIMI_FAST_OK || root != ref[0]) return false;
+        DSparkDraftTree t{};
+        if (!build_d2_fixture(f, kv, cap, ref, v != 0, t, tree_us[v], e.stream_main)) return false;
+        t.num_nodes = std::min(t.num_nodes, e.choose_verify_budget(t, true, cap, kv < KIMI_IDX_KEEP, false));
+        rows[v] = t.num_nodes;
+        const uint32_t alt = kimi::dspark::d2_verified_row(t, f.sibling_plus_one);
+        const uint32_t expected_count = alt ? 3u : 2u;
+        if (v && kimi::spec_boost::spec_horizon_cost_is_default() &&
+            kimi::dspark::d2_in_window(t.step_conf[0], t.step_conf[1]) && !alt) return false;
+        KimiStepState step{};
+        if (spec_boost_sync_step_state(&t, 1u, &step) != KIMI_FAST_OK) return false;
+        // A multi-row external tree stages state until explicit commit, so every replay sees the same prefix.
+        for (unsigned it = 0; it < 18; ++it) {
+            uint32_t tokens[KIMI_MAX_DECODE_M], count = 0;
+            if (cudaMemsetAsync(e.d_out_tokens, 0xff, rows[v] * sizeof(uint32_t), e.stream_main) != cudaSuccess ||
+                cudaStreamSynchronize(e.stream_main) != cudaSuccess) return false;
+            const auto start = std::chrono::steady_clock::now();
+            if (kimi_fast_step_verify(h, &step, tokens, &count) != KIMI_FAST_OK) return false;
+            const auto elapsed = std::chrono::steady_clock::now() - start;
+            if (count != expected_count || !std::equal(tokens, tokens + count, ref + 1)) return false;
+            if (it >= 3) {
+                us[v][it - 3] = std::chrono::duration<double, std::micro>(elapsed).count();
+                if (alt && count >= 3 && tokens[1] == t.tokens[alt]) ++rescues[v];
+            }
+        }
+        if (rescues[v] != (alt ? 15u : 0u) || !commit_d2_fixture(h, t, ref, alt)) return false;
+        std::sort(us[v], us[v] + 15);
+    }
+    std::printf("C=1 kv=%u cap=%u rows=%u/%u tree_us=%.1f/%.1f verify_us=%.1f/%.1f d2_rescues=%u/%u token_diffs=0\n",
+                kv, cap, rows[0], rows[1], tree_us[0], tree_us[1], us[0][7], us[1][7], rescues[0], rescues[1]);
+    return true;
+}
+
+// The deterministic shortlist enters at the drafter's normal graph-safe merge callback.
+// Graph parameters (including reservation), selection, verification and commit come from the engine.
+static D2Fixture* d2_probe = nullptr;
+static bool d2_captured = false;
+
+__global__ void replace_d2_shortlist(const D2Fixture* f, uint32_t* ids, float* scores) {
+    const unsigned i = blockIdx.x * DSPARK_SHORTLIST_K + threadIdx.x;
+    if (f->inject) {
+        ids[i] = f->ids[i];
+        scores[i] = f->logits[i];
+    }
+}
+
+extern "C" decltype(dspark_tree_init) __real_dspark_tree_init;
+extern "C" KimiFastStatus __wrap_dspark_tree_init(const DSparkWeightsRef* weights, uint32_t rows, DSparkTreeCtx** ctx) {
+    if (!d2_probe) return __real_dspark_tree_init(weights, rows, ctx);
+    DSparkWeightsRef w = *weights;
+    w.markov_w2 = d2_probe->markov;
+    w.shortlist_merge_user = d2_probe;
+    w.shortlist_merge_fn = [](void* data, uint32_t* ids, float* scores, float*, uint32_t n, cudaStream_t stream) {
+        cudaStreamCaptureStatus capture{};
+        if (n > DSPARK_BLOCK_SIZE || cudaStreamIsCapturing(stream, &capture) != cudaSuccess) return -1;
+        d2_captured = capture == cudaStreamCaptureStatusActive;
+        replace_d2_shortlist<<<n, DSPARK_SHORTLIST_K, 0, stream>>>(static_cast<D2Fixture*>(data), ids, scores);
+        return cudaGetLastError() == cudaSuccess ? 0 : -1;
+    };
+    w.callbacks_graph_safe = 1u;
+    w.agree_batch_launch = [](void*, KimiFastStatus rc, uint8_t*) { return rc; };
+    w.check_draft_status = [](void*, KimiFastStatus rc) { return rc; };
+    return __real_dspark_tree_init(&w, rows, ctx);
+}
+
+static bool capture_d2_taps(kimi::KimiEngine& e) {
+    if (!e.has_dspark_ctx() || !e.graphs_captured || e.num_layers != DSPARK_NUM_TAPS) return false;
+    for (uint32_t i = 0; i < DSPARK_NUM_TAPS; ++i) e.dspark.tap_layers[i] = i + 1;
+    // Init records only the scalar graph. Re-record it before the first prefill or decode.
+    auto& scalar = e.verify_graphs[0][0];
+    if (cudaGraphExecDestroy(scalar.exec) != cudaSuccess) return false;
+    scalar.exec = nullptr;
+    e.graphs_captured = false;
+    return e.capture_graphs();
+}
+
+// Compare the five inputs passed to the next draft with the target's rescued row.
+struct D2TapCheck {
+    uint16_t expected[DSPARK_NUM_TAPS][KIMI_HIDDEN];
+    uint32_t pos;
+    bool consumed;
+};
+static D2TapCheck* d2_tap_check = nullptr;
+
+extern "C" decltype(dspark_tree_draft_step_5ptrs) __real_dspark_tree_draft_step_5ptrs;
+extern "C" KimiFastStatus __wrap_dspark_tree_draft_step_5ptrs(DSparkTreeCtx* ctx, const __nv_bfloat16* const taps[],
+        uint32_t n, uint32_t pos, uint32_t root, const DSparkDraftConfig* cfg, KimiStepState* state,
+        DSparkDraftTree* tree, DSparkStepTiming* timing, cudaStream_t stream) {
+#if KIMI_SHORT_SUFFIX_DECODE_PASS
+    suffix_probe_check(taps, n, pos, root, stream);
+#endif
+    if (auto* check = d2_tap_check) {
+        if (n != 3 || pos != check->pos) return KIMI_FAST_ERR_INVALID_ARG;
+        uint16_t actual[KIMI_HIDDEN];
+        for (unsigned i = 0; i < DSPARK_NUM_TAPS; ++i) {
+            if (cudaMemcpy(actual, taps[i] + 2 * KIMI_HIDDEN, sizeof(actual), cudaMemcpyDeviceToHost) != cudaSuccess ||
+                std::memcmp(actual, check->expected[i], sizeof(actual))) return KIMI_FAST_ERR_CUDA;
+        }
+        check->consumed = true;
+        d2_tap_check = nullptr;
+    }
+    return __real_dspark_tree_draft_step_5ptrs(ctx, taps, n, pos, root, cfg, state, tree, timing, stream);
+}
+
+static bool snapshot_d2_taps(kimi::KimiEngine& e, unsigned row, D2TapCheck& check) {
+    if (e.pending_dspark_ctx_preproj || e.pending_dspark_taps != 3) return false;
+    for (unsigned i = 0; i < DSPARK_NUM_TAPS; ++i) {
+        const auto* src = e.dspark_taps + (16 * i + row) * KIMI_HIDDEN;
+        auto& tap = check.expected[i];
+        if (cudaMemcpy(tap, src, sizeof(tap), cudaMemcpyDeviceToHost) != cudaSuccess ||
+            std::none_of(std::begin(tap), std::end(tap), [](uint16_t v) { return v && v != 0xffffu; })) return false;
+    }
+    return true;
+}
+
+static void set_d2_estimator(kimi::KimiEngine& e, uint32_t sid) {
+    auto est = kimi::spec_boost::margin_irls_prior();
+    est.slope = 0.f;
+    est.intercepts[0] = fixture_root_logit();
+    est.intercepts[1] = 0.f;
+    dspark_tree_set_acceptance_estimator(e.dspark_ctx, &est, 1u);
+    if (auto* seq = e.seq_irls(sid)) *seq = est;
+}
+
+// Give the copy index a prior occurrence of the last 15 tokens and of the next greedy token.
+// The target, scheduler positions and DSpark/SAM history keep their real prefilled state.
+static void seed_d2_wide_transition(std::vector<uint32_t>& history, uint32_t next) {
+    std::copy(history.end() - 15, history.end(), history.begin() + 4);
+    history[19] = next;
+}
+
+static bool replay_d2_scheduler(KimiFastConfig cfg, D2Fixture& f, const std::vector<uint32_t>& prompt,
+                                const std::vector<uint32_t>& ref, bool wide) {
+    cfg.enable_dspark = 1u;
+    d2_probe = &f;
+    KimiFastHandle* raw = nullptr;
+    if (kimi_fast_init(&cfg, &raw) != KIMI_FAST_OK || !raw) return false;
+    std::unique_ptr<KimiFastHandle, decltype(&kimi_fast_free)> h(raw, kimi_fast_free);
+    auto& e = *raw->eng;
+    if (!capture_d2_taps(e) || e.sampling_temp != 0.f || !e.sam_enabled || !e.sam_bypass_enabled) return false;
+    e.sam_bypass_enabled = wide;
+    e.dspark_cfg.budget_B = 4;
+    uint32_t sid, hit;
+    if (kimi_fast_seq_acquire(raw, prompt.data(), prompt.size(), 42, 0, 1, ref.size(), &sid, &hit)) return false;
+    KimiBatchSeqResult r{};
+    do {
+        if (kimi_fast_batch_step(raw, &sid, 1, &r) || r.status) return false;
+    } while (r.flags & KIMI_BATCH_RES_PREFILLING);
+    if (r.num_tokens != 1 || r.tokens[0] != ref[0]) return false;
+    set_d2_estimator(e, sid);
+    set_d2_shortlist(f, ref.data());
+    if (wide) {
+        f.ids[0] = (ref[1] + 1) % DSPARK_VOCAB;
+        seed_d2_wide_transition(e.batch_seqs[sid].all_tokens, ref[1]);
+    }
+    f.inject = 1;
+    d2_captured = false;
+    uint32_t tail[1][KIMI_BATCH_TAIL_TOKENS]{};
+    if (cudaMemsetAsync(e.dspark_taps, 0xff, DSPARK_NUM_TAPS * 16 * KIMI_HIDDEN * 2, e.stream_main) != cudaSuccess ||
+        kimi_fast_batch_step_wide(raw, &sid, 1, &r, tail) || r.status || !d2_captured ||
+        cudaDeviceSynchronize() != cudaSuccess) return false;
+    f.inject = 0;
+    const auto& t = e.prev_draft_tree;
+    const uint32_t reserved = dspark_tree_reserved_d2_token(e.dspark_ctx);
+    const uint32_t row = kimi::dspark::d2_verified_row(t, reserved);
+    if (!e.has_prev_draft_tree || t.root_kv_len != prompt.size() || t.beam_passes_used != 1 ||
+        r.num_tokens != (wide ? 1u : 3u) || !std::equal(r.tokens, r.tokens + r.num_tokens, ref.begin() + 1)) return false;
+    if (wide) {
+        auto& bet = e.batch_seqs[sid].copy_bet;
+        if (reserved || bet.match != 15 || !bet.held ||
+            kimi_fast_batch_step_wide(raw, &sid, 1, &r, tail) || r.status || bet.held || bet.match != 16 ||
+            r.drafted_tokens < 16 || !r.num_tokens) return false;
+        std::puts("scheduler wide match=15/16 d2_reserved=0");
+    } else {
+        D2TapCheck check{};
+        check.pos = prompt.size() + 3;
+        SchedSeqInfo info{};
+        if (!row || t.tokens[row] != ref[2] || sched_v7_seq_info(e.sched, sid, &info) ||
+            info.committed_pos != check.pos || !snapshot_d2_taps(e, row, check)) return false;
+        // Continue with the model's real Markov head and the ordinary acceptance prior.
+        if (cudaMemcpy(f.markov, e.dspark.markov_w2, sizeof(f.markov), cudaMemcpyDefault) != cudaSuccess) return false;
+        const auto prior = kimi::spec_boost::margin_irls_prior_for_prompt(prompt.size());
+        dspark_tree_set_acceptance_estimator(e.dspark_ctx, &prior, 1u);
+        if (auto* seq = e.seq_irls(sid)) *seq = prior;
+        d2_tap_check = &check;
+        for (size_t seen = 4; seen < ref.size(); seen += r.num_tokens) {
+            if (kimi_fast_batch_step(raw, &sid, 1, &r) || r.status || !r.num_tokens || r.num_tokens > ref.size() - seen ||
+                !std::equal(r.tokens, r.tokens + r.num_tokens, ref.begin() + seen)) return false;
+        }
+        if (!check.consumed) return false;
+        std::printf("scheduler greedy tokens=%zu token_diffs=0 d2_rescues=1 committed_row=%u taps=5\n", ref.size(), row);
+    }
+    return kimi_fast_seq_release(raw, sid) == KIMI_BATCH_OK;
+}
+
+static int test_d2_sibling() {
+    KimiFastConfig cfg{};
+    cfg.pack_path = get_model_dir();
+    cfg.world_size = 1;
+    cfg.max_context = 4096;
+    KimiFastHandle* raw = nullptr;
+    if (kimi_fast_init(&cfg, &raw) != KIMI_FAST_OK || !raw) return 1;
+    std::unique_ptr<KimiFastHandle, decltype(&kimi_fast_free)> h(raw, kimi_fast_free);
+    if (!raw->eng->graphs_captured || raw->eng->ctx_pools.empty() || raw->eng->kda_states.empty() ||
+        !raw->eng->w_lm_head || !raw->eng->final_norm || raw->eng->sampling_temp != 0.f) return 1;
+    D2Fixture* f = nullptr;
+    if (cudaMallocManaged(&f, sizeof(*f)) != cudaSuccess) return 1;
+    const auto release = [](D2Fixture* ptr) { cudaFree(ptr); };
+    std::unique_ptr<D2Fixture, decltype(release)> storage(f, release);
+    if (cudaMemset(f, 0, sizeof(*f)) != cudaSuccess || cudaDeviceSynchronize() != cudaSuccess) return 1;
+    if (!check_d2_frontier(*f, raw->eng->stream_main)) return 1;
+    for (const uint32_t kv : {64u, 2560u}) {
+        for (const uint32_t cap : {4u, 6u}) {
+            if (!time_d2_shape(raw, *f, kv, cap)) {
+                std::fprintf(stderr, "depth-2 sibling parity failed at kv=%u cap=%u\n", kv, cap);
+                return 1;
+            }
+        }
+    }
+    std::vector<uint32_t> prompt(96), reference;
+    for (uint32_t i = 0; i < prompt.size(); ++i) prompt[i] = 1000u + i * 7u;
+    uint32_t hit;
+    if (!run_single_seq(raw, prompt, 42, 0, 64, reference, hit)) return 1;
+    h.reset();
+    return replay_d2_scheduler(cfg, *f, prompt, reference, true) &&
+           replay_d2_scheduler(cfg, *f, prompt, reference, false) ? 0 : 1;
+}
+#endif
+
 #if KIMI_HORIZON_CONF_FLOOR
 // Replay a target tree pass against the same committed prefix each time. The dynamic pass
 // overwrites staged KV and KDA tree logs, so neither variant advances the starting state.
@@ -2250,6 +2630,14 @@ static bool test_native_kv_admission() {
 }
 
 int main(int argc, char** argv) {
+    if (argc == 2 && std::strcmp(argv[1], "--d2-sibling") == 0) {
+#if KIMI_TREE_D2_SIBLING
+        return test_d2_sibling();
+#else
+        std::fputs("Rebuild with EXTRA_CXXFLAGS=-DKIMI_TREE_D2_SIBLING=1\n", stderr);
+        return 1;
+#endif
+    }
 #if KIMI_BATCH_DRAFT_TRIM
     if (argc == 2 && std::strcmp(argv[1], "--batch-trim") == 0) return test_wide_verify(true);
 #endif

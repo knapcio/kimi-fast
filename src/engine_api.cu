@@ -3,6 +3,7 @@
 #include "short_routed.cuh"
 #include "engine_ctrl.h"
 #include "spec_horizon.hpp"
+#include "d2_sibling.h"
 #include "dspark_passes.h"
 #include "../sched_v7/prefill_pick.h"
 #include "../sched_v7/prefill_plan.h"
@@ -550,6 +551,7 @@ struct EngineInit {
     uint32_t cache_budget = 6u, cache_depth = 5u, cache_pool_tokens{};
     static constexpr uint32_t spec_passes = KIMI_SPEC_PASSES;
     uint32_t lib_passes{}, lib_band_lo{}, lib_band_hi{};  // dspark_tree_build_config() of the linked drafter
+    uint32_t lib_d2_policy[4]{};
     const char* nvme_dir_env{};
     bool nvme_dir_set{};
     kimi::StartupDigest local_d{};
@@ -734,6 +736,14 @@ struct EngineInit {
     // standalone build) would run a mixed configuration, so it is rejected; the digest advertises the library's values.
     KimiFastStatus check_dspark_build_config() {
         dspark_tree_build_config(&lib_passes, &lib_band_lo, &lib_band_hi);
+        uint32_t local[4];
+        kimi::dspark::d2_build_config(local);
+        dspark_tree_d2_build_config(lib_d2_policy);
+        if (std::memcmp(local, lib_d2_policy, sizeof(local)) != 0) {
+            std::fprintf(stderr, "[kimi_fast r%u] engine and drafter depth-2 sibling policies differ\n", cfg->rank);
+            delete eng;
+            return KIMI_FAST_ERR_INVALID_ARG;
+        }
         if (lib_passes == spec_passes) return KIMI_FAST_OK;
         std::fprintf(stderr, "[kimi_fast r%u] libdspark_tree was built with KIMI_SPEC_PASSES=%u (band [%u, %u]) but the "
                      "engine with KIMI_SPEC_PASSES=%u; rebuild both with the same EXTRA_CXXFLAGS\n",
@@ -1640,6 +1650,15 @@ struct EngineInit {
             st = exchange_startup_record("short-prompt prior", local_short_prior,
                                          kimi::startup_short_prior_print_diff);
         }
+#if KIMI_TREE_D2_SIBLING
+        if (st == KIMI_FAST_OK) {
+            st = exchange_startup_record("depth-2 sibling policy", lib_d2_policy,
+                [](FILE* f, const char* prefix, const auto& local, const auto& root) {
+                    std::fprintf(f, "%s switch/p1/p2_lo/p2_hi bits %u/%08x/%08x/%08x vs %u/%08x/%08x/%08x\n",
+                                 prefix, local[0], local[1], local[2], local[3], root[0], root[1], root[2], root[3]);
+                });
+        }
+#endif
         if (st != KIMI_FAST_OK) delete eng;
         return st;
     }
@@ -2741,19 +2760,35 @@ int32_t exec_batched_traced(kimi::KimiEngine* eng, uint32_t sid, KimiBatchSeqRes
     return rc;
 }
 
-void trace_spec_step(const KimiStepState* hs, const DSparkDraftTree& t, const uint32_t* acc_draft,
+void trace_spec_step(
+#if KIMI_TREE_D2_SIBLING
+                     uint32_t sibling_plus_one,
+#endif
+                     const KimiStepState* hs, const DSparkDraftTree& t, const uint32_t* acc_draft,
                      const uint32_t* acc_path, uint32_t n_draft, uint32_t total_out, uint32_t bonus,
                      uint32_t sam_bypassed, const SamFuseStats& sam) {
     auto& tr = g_spec_trace;
     if (kimi::g_spec_step_log_steps < uint64_t(KIMI_SPEC_STEP_LOG)) {
+#if KIMI_TREE_D2_SIBLING
+        const uint32_t d2_row = kimi::dspark::d2_verified_row(t, sibling_plus_one);
+#endif
         const unsigned long long n = kimi::g_spec_step_log_steps++;
         const long long t_us = std::chrono::duration_cast<std::chrono::microseconds>(
             std::chrono::steady_clock::now().time_since_epoch()).count();
         std::fprintf(stderr,
                      "P2STEP n=%llu seq=%u kv=%u t_us=%lld passes=%u p1=%.4f p2=%.4f cand=%u rows=%u nacc=%u out=%u "
-                     "bypass=%u sam=%u draft_us=%.0f\n",
+                     "bypass=%u sam=%u draft_us=%.0f"
+#if KIMI_TREE_D2_SIBLING
+                     " d2_reserved=%u d2_verified=%u d2_rescue=%u"
+#endif
+                     "\n",
                      n, hs->seq_id, hs->kv_len, t_us, tr.cand_passes, tr.root_p1, tr.root_p2, tr.cand_nodes,
-                     t.num_nodes, n_draft, total_out, sam_bypassed, sam.sam_nodes_added, tr.draft_us);
+                     t.num_nodes, n_draft, total_out, sam_bypassed, sam.sam_nodes_added, tr.draft_us
+#if KIMI_TREE_D2_SIBLING
+                     , unsigned(sibling_plus_one != 0u), unsigned(d2_row != 0u),
+                     unsigned(d2_row != 0u && n_draft >= 2u && acc_path[2] == d2_row)
+#endif
+                     );
         const uint32_t nodes = std::min<uint32_t>(t.num_nodes, DSPARK_MAX_TREE_NODES);
         char buf[2048];
         int len = std::snprintf(buf, sizeof(buf), "P2TREE n=%llu seq=%u kv=%u sammask=0x%x", n, hs->seq_id,
@@ -3154,6 +3189,11 @@ KimiFastStatus exec_verify_local(kimi::KimiEngine* eng, const KimiStepState* hos
     const bool is_gumbel = (eng->sampling_temp > 0.0f);
 
     if (run_dspark_spec) {
+#if KIMI_TREE_D2_SIBLING
+        // A later scheduler call can supply a wide result buffer for this same request.
+        const bool can_copy = scheduler_backed && eng->sam_enabled && eng->sam_bypass_enabled;
+        dspark_tree_enable_d2_sibling(eng->dspark_ctx, !eng->edv_max_u && !can_copy);
+#endif
         KimiFastStatus drc = c1_build_spec_draft(eng, host_state, spec_cap, is_gumbel,
                                                  eff_state, draft_tree, sam_stats, sam_bypassed, out_draft_ms);
         if (drc != KIMI_FAST_OK) return drc;
@@ -3317,7 +3357,11 @@ KimiFastStatus exec_verify_local(kimi::KimiEngine* eng, const KimiStepState* hos
                 est = &ctx_est;
             }
             trace_spec_estimator(host_state, est);
-            trace_spec_step(host_state, draft_tree, acc_draft, acc_path, n_draft, total_out, bonus, sam_bypassed,
+            trace_spec_step(
+#if KIMI_TREE_D2_SIBLING
+                            sam_bypassed ? 0u : dspark_tree_reserved_d2_token(eng->dspark_ctx),
+#endif
+                            host_state, draft_tree, acc_draft, acc_path, n_draft, total_out, bonus, sam_bypassed,
                             sam_stats);
         }
 #endif

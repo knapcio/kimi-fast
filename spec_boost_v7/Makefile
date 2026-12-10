@@ -74,7 +74,7 @@ test_wave_l2_host: $(WAVE_L2_HOST_SRCS) skeleton_sam.hpp $(HDRS)
 test_spec_horizon_host: $(HORIZON_HOST_SRCS) spec_horizon.hpp sam_grace.hpp skeleton_sam.hpp $(HDRS)
 	$(CXX) $(HOST_CXXFLAGS) $(HORIZON_HOST_SRCS) -o $@
 
-test_spec_horizon_selected_host: $(HORIZON_HOST_SRCS) spec_horizon.hpp sam_grace.hpp skeleton_sam.hpp $(HDRS) $(FLAGS_STAMP)
+test_spec_horizon_selected_host: ../dspark_tree/d2_sibling.h $(HORIZON_HOST_SRCS) spec_horizon.hpp sam_grace.hpp skeleton_sam.hpp $(HDRS) $(FLAGS_STAMP)
 	$(CXX) $(HOST_SEL_CXXFLAGS) -DKIMI_HORIZON_TEST_SELECTED_MODEL=1 $(HORIZON_HOST_SRCS) -o $@
 
 test_c1_prime_host: test_c1_prime_host.cpp c1_draft_prime.hpp $(FLAGS_STAMP)

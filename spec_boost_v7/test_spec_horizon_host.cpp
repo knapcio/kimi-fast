@@ -18,6 +18,9 @@
 //        ./test_spec_horizon_host --table STEP_MS ROW_MS [TURBO_STEP_MS TURBO_ROW_MS]
 #include "kimi_spec_boost_v7.h"
 #include "spec_horizon.hpp"
+#if KIMI_TREE_D2_SIBLING
+#include "../dspark_tree/d2_sibling.h"
+#endif
 
 #ifndef KIMI_HORIZON_TEST_SELECTED_MODEL
 #define KIMI_HORIZON_TEST_SELECTED_MODEL 0
@@ -76,6 +79,50 @@ int32_t find_child(const DSparkDraftTree& t, int32_t parent, uint32_t token) {
     }
     return -1;
 }
+
+#if KIMI_TREE_D2_SIBLING
+void test_d2_sibling() {
+    static_assert(sizeof(DSparkDraftTree) == 684, "C ABI tree size");
+    static_assert(sizeof(void*) != 8 || sizeof(DSparkDraftConfig) == 80, "64-bit C ABI config size");
+    using namespace kimi::dspark;
+    const auto run = [](float p1, float p2, uint32_t cap, bool want_leaf) {
+        DSparkDraftTree t{};
+        add_node(t, 11u, -1, 1.f);
+        add_node(t, 13u, 0, std::min(p1, .9999f));
+        t.expected_accepted = t.path_prob[1];
+        t.parent_top1_tok[0] = 13u;
+        t.step_conf[0] = p1;
+        const float alt_path = t.path_prob[1] * .001f;
+        const uint32_t tokens[] = {17u, 0u};
+        const float probs[] = {std::min(p2, .9999f), .001f};
+        const bool added = reserve_d2_pair(t, cap, 1u, p1, p2, tokens, probs);
+        CHECK(added == want_leaf && t.num_nodes == (want_leaf ? 4u : 2u), "p1=%g p2=%g cap=%u rows=%u", p1, p2, cap, t.num_nodes);
+        if (!added) {
+            return;
+        }
+        CHECK(d2_verified_row(t, 1u) == 3u && t.parents[3] == 1 && t.depths[3] == 2u && t.ancestor_mask[3] == 11u &&
+              t.tokens[3] == 0u && t.path_prob[3] == alt_path && t.draft_prob[3] == .001f &&
+              t.expected_accepted == (t.path_prob[1] + t.path_prob[2]) + alt_path, "invalid sibling metadata");
+        SpecHorizonPolicy policy{};
+        policy.default_rows = 4;
+        policy.low_conf = 0.f;
+        policy.static_buckets = false;
+        CHECK(spec_horizon_rows(t, true, cap, policy) == 3u, "dynamic verify should save one paid row");
+        policy.static_buckets = true;
+        CHECK(spec_horizon_rows(t, true, cap, policy) == 4u, "static verify should keep the sibling in its paid bucket");
+        t.num_nodes = 3u;
+        CHECK(d2_verified_row(t, 1u) == 0u, "trimmed sibling reported as verified");
+    };
+    run(.99998f, kD2P2Lo, 4u, .99998f >= kD2MinP1);
+    run(kD2MinP1, kD2P2Lo, 4u, true);
+    run(1.f, kD2P2Hi, 4u, true);
+    run(std::nextafter(kD2MinP1, -1.f), kD2P2Lo, 4u, false);
+    run(1.f, std::nextafter(kD2P2Lo, -1.f), 4u, false);
+    run(1.f, std::nextafter(kD2P2Hi, 2.f), 4u, false);
+    run(1.f, kD2P2Hi, 3u, false);
+    run(1.f, std::numeric_limits<float>::quiet_NaN(), 4u, false);
+}
+#endif
 
 // ---------------------------------------------------------------------------------------------
 // 1. SAM fusion: parent boost re-scores descendants; sam_node_mask marks SAM-only rows.
@@ -837,6 +884,9 @@ int main(int argc, char** argv) {
     test_sam_path_attribution();
     test_horizon_selected_model();
     test_horizon_conf_floor();
+#if KIMI_TREE_D2_SIBLING
+    test_d2_sibling();
+#endif
     // The remaining horizon tests encode the default model's widths. The frozen build always runs them (and fails on a
     // non-default model); the flag-stamped build runs them only when the selected model is the default.
     const bool default_model_tests =

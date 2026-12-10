@@ -4,6 +4,7 @@
 #include "dspark_kernels.cuh"
 #include "dspark_margin_math.cuh"
 #include "dspark_passes.h"
+#include "d2_sibling.h"
 #if KIMI_DSPARK_CTX_WITH_TIP
 #include "tip_window_copy.hpp"
 #endif
@@ -141,7 +142,17 @@ static inline bool pass2_root_in_band(float root_top1) {
 // ============================================================================
 // Context Struct Holding GPU Scratch, Sliding-Window KV Cache, & Pinned Staging
 // ============================================================================
+struct SingleDraftResult {
+    DSparkDraftTree tree;
+#if KIMI_TREE_D2_SIBLING
+    uint32_t sibling_plus_one;
+#endif
+};
+
 struct DSparkTreeCtx {
+#if KIMI_TREE_D2_SIBLING
+    bool reserve_d2_sibling = true;
+#endif
     DSparkWeightsRef w{};
     uint32_t max_kv_len = DSPARK_SLIDING_WINDOW;
     uint32_t kv_committed = 0u;
@@ -228,7 +239,7 @@ struct DSparkTreeCtx {
     float*         d_mk_logits = nullptr;         // [MAX_MK_QUERIES, 8]
     float*         d_mk_probs = nullptr;          // [MAX_MK_QUERIES, 8]
     float*         d_mk_conf = nullptr;           // [MAX_MK_QUERIES]
-    DSparkDraftTree* d_out_tree = nullptr;        // [1] GPU Best-First SpecTree output
+    SingleDraftResult* d_out_tree = nullptr;        // [1] GPU Best-First SpecTree output
     kimi::dspark::DSparkGraphState* d_gstate = nullptr;  // [1] dynamic per-step graph params
 
     // Pinned host staging (zero page-fault overhead!)
@@ -240,7 +251,7 @@ struct DSparkTreeCtx {
     float*         h_mk_logits = nullptr;
     float*         h_mk_probs = nullptr;
     float*         h_mk_conf = nullptr;
-    DSparkDraftTree* h_out_tree = nullptr;
+    SingleDraftResult* h_out_tree = nullptr;
     kimi::dspark::DSparkGraphState* h_gstate = nullptr;
 
     // Lazy multi-sequence KV pool + batched 1-pass staging (0 B when unused)
@@ -782,7 +793,7 @@ KimiFastStatus dspark_tree_ingest_taps_5ptrs(
 }
 
 static KimiFastStatus read_single_draft_tree(DSparkTreeCtx* ctx, cudaStream_t stream, bool do_time) {
-    auto err = cudaMemcpyAsync(ctx->h_out_tree, ctx->d_out_tree, sizeof(DSparkDraftTree),
+    auto err = cudaMemcpyAsync(ctx->h_out_tree, ctx->d_out_tree, sizeof(SingleDraftResult),
                                cudaMemcpyDeviceToHost, stream);
     if (err == cudaSuccess) {
         if (do_time) cudaEventRecord(ctx->ev[6], stream);
@@ -831,8 +842,9 @@ static KimiFastStatus draft_step_impl(
     gp.block_size  = active_M;
     gp.full_vocab  = ctx->w.full_vocab;
     gp.use_conf    = use_conf ? 1u : 0u;
-    gp.ran_beam2   = 0u;
-    gp.num_forks   = 0u;
+#if KIMI_TREE_D2_SIBLING
+    gp.reserve_d2_sibling = ctx->reserve_d2_sibling ? &ctx->d_out_tree->sibling_plus_one : nullptr;
+#endif
     gp.adaptive    = cfg.adaptive ? 1u : 0u;
     if (cfg.verify_mode != DSPARK_VERIFY_GREEDY && cfg.temperature > 0.0f && std::isfinite(cfg.temperature)) {
         gp.gumbel_temp    = cfg.temperature;
@@ -951,7 +963,7 @@ static KimiFastStatus draft_step_impl(
                 ctx->d_short_ids, ctx->d_short_vals, stream);
             launch_dspark_build_spectree_gpu_dev(&ctx->d_gstate->tree_params, ctx->d_short_ids,
                 ctx->d_short_vals, ctx->w.markov_w1, ctx->w.markov_w2, ctx->w.conf_w,
-                ctx->w.conf_w ? ctx->d_base_conf : nullptr, ctx->d_out_tree, stream);
+                ctx->w.conf_w ? ctx->d_base_conf : nullptr, &ctx->d_out_tree->tree, stream);
             return KIMI_FAST_OK;
         };
         st = launch_draft_graph(ctx, ctx->single_graphs, {active_M, 1, num_new_taps, projected, nullptr},
@@ -1028,14 +1040,14 @@ static KimiFastStatus draft_step_impl(
             ctx->d_short_ids, ctx->d_short_vals, stream);
         launch_dspark_build_spectree_gpu(gp, ctx->d_short_ids, ctx->d_short_vals,
             ctx->w.markov_w1, ctx->w.markov_w2, ctx->w.conf_w,
-            ctx->w.conf_w ? ctx->d_base_conf : nullptr, ctx->d_out_tree, stream);
+            ctx->w.conf_w ? ctx->d_base_conf : nullptr, &ctx->d_out_tree->tree, stream);
     }
 
     st = read_single_draft_tree(ctx, stream, do_time);
     if (st != KIMI_FAST_OK) return st;
 
     ctx->record_ingest(ctx_pos0, kv_len);
-    tree = *ctx->h_out_tree;
+    tree = ctx->h_out_tree->tree;
     if (do_time) {
         float t_fc = 0.f, t_layers = 0.f, t_lm = 0.f, t_short = 0.f, t_rest = 0.f, t_tot = 0.f;
         cudaEventElapsedTime(&t_fc,     ctx->ev[0], ctx->ev[1]);
@@ -1096,6 +1108,16 @@ static KimiFastStatus draft_step_impl(
 // Public C API Definitions
 // ============================================================================
 extern "C" {
+
+#if KIMI_TREE_D2_SIBLING
+void dspark_tree_enable_d2_sibling(DSparkTreeCtx* ctx, bool enabled) {
+    ctx->reserve_d2_sibling = enabled;
+}
+
+uint32_t dspark_tree_reserved_d2_token(const DSparkTreeCtx* ctx) {
+    return ctx->reserve_d2_sibling ? ctx->h_out_tree->sibling_plus_one : 0u;
+}
+#endif
 
 DSparkDraftConfig dspark_tree_default_config(void) {
     DSparkDraftConfig c{};

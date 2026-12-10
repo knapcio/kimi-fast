@@ -17,6 +17,8 @@
 //                                              tip (dspark_tree/tip_window.hpp; default in include/kimi_dspark_tip.h)
 //   bit 12      KIMI_LONE_DECODER_FAST_PATH    a lone decoder with resident peers (or a decode-only burst of one) runs
 //                                              the C=1 path (its arithmetic difference: StartupDigest switch_flags)
+//   bit 13      KIMI_TREE_D2_SIBLING           C=1 verify trees reserve a calibrated depth-2 runner-up
+//                                              (dspark_tree/d2_sibling.h)
 //   bit 15      KIMI_SHORT_SUFFIX_DECODE_PASS  C=1 sharded tails of 1..16 tokens run as decode passes (chunk planning)
 //   bits 16..23 KIMI_WIDE_COPY_MIN_MATCH       when it is not 16 (8..64, spec_boost_v7/copy_index.hpp): the wide-copy
 //                                              gate's threshold
@@ -83,12 +85,19 @@
 #ifndef KIMI_PARTIAL_TIP_CACHE
 #define KIMI_PARTIAL_TIP_CACHE 0
 #endif
+#ifndef KIMI_TREE_D2_SIBLING
+#define KIMI_TREE_D2_SIBLING 0  // default also in dspark_tree/kimi_dspark_tree.h
+#endif
+#if KIMI_TREE_D2_SIBLING != 0 && KIMI_TREE_D2_SIBLING != 1
+#error "KIMI_TREE_D2_SIBLING must be 0 or 1"
+#endif
 
 #define SCHED_V7_POLICY_BIT_SKELETON_FLOOR       (1u << 8)
 #define SCHED_V7_POLICY_BIT_DRAFT_TRIM           (1u << 9)
 #define SCHED_V7_POLICY_BIT_CONF_FLOOR           (1u << 10)
 #define SCHED_V7_POLICY_BIT_CTX_WITH_TIP         (1u << 11)
 #define SCHED_V7_POLICY_BIT_LONE_DECODER         (1u << 12)
+#define SCHED_V7_POLICY_BIT_TREE_D2_SIBLING      (1u << 13)
 #define SCHED_V7_POLICY_BIT_SHORT_SUFFIX         (1u << 15)
 #define SCHED_V7_POLICY_MIN_MATCH_SHIFT          16u
 #define SCHED_V7_POLICY_MIN_MATCH_MASK           (0xFFu << SCHED_V7_POLICY_MIN_MATCH_SHIFT)
@@ -110,6 +119,7 @@
      ((KIMI_HORIZON_CONF_FLOOR) ? SCHED_V7_POLICY_BIT_CONF_FLOOR : 0u) |                                              \
      ((KIMI_DSPARK_CTX_WITH_TIP) ? SCHED_V7_POLICY_BIT_CTX_WITH_TIP : 0u) |                                           \
      ((KIMI_LONE_DECODER_FAST_PATH) ? SCHED_V7_POLICY_BIT_LONE_DECODER : 0u) |                                        \
+     ((KIMI_TREE_D2_SIBLING) ? SCHED_V7_POLICY_BIT_TREE_D2_SIBLING : 0u) |                                            \
      ((KIMI_SHORT_SUFFIX_DECODE_PASS) ? SCHED_V7_POLICY_BIT_SHORT_SUFFIX : 0u) |                                      \
      SCHED_V7_POLICY_MIN_MATCH_BITS(KIMI_WIDE_COPY_MIN_MATCH) |                                                       \
      ((KIMI_PREFILL_SUPERCHUNK) ? SCHED_V7_POLICY_BIT_SUPERCHUNK : 0u) |                                              \
@@ -127,7 +137,8 @@
 // host tests: each a single bit above bit 7, no two equal, none inside the threshold field.
 constexpr uint32_t kSchedV7PolicySwitchBitTable[] = {
     SCHED_V7_POLICY_BIT_SKELETON_FLOOR,   SCHED_V7_POLICY_BIT_DRAFT_TRIM,           SCHED_V7_POLICY_BIT_CONF_FLOOR,
-    SCHED_V7_POLICY_BIT_CTX_WITH_TIP,     SCHED_V7_POLICY_BIT_LONE_DECODER,         SCHED_V7_POLICY_BIT_SHORT_SUFFIX,
+    SCHED_V7_POLICY_BIT_CTX_WITH_TIP,     SCHED_V7_POLICY_BIT_LONE_DECODER,         SCHED_V7_POLICY_BIT_TREE_D2_SIBLING,
+    SCHED_V7_POLICY_BIT_SHORT_SUFFIX,
     SCHED_V7_POLICY_BIT_SUPERCHUNK,       SCHED_V7_POLICY_BIT_PACKED_PREFILL,       SCHED_V7_POLICY_BIT_REPL_HEAD_DEMOTE,
     SCHED_V7_POLICY_BIT_PARTIAL_TIP_CACHE, SCHED_V7_POLICY_BIT_COALESCE_COLD_PREFIX, SCHED_V7_POLICY_BIT_KV_ADMISSION_CAP,
 };
@@ -144,12 +155,3 @@ static_assert(KIMI_WIDE_COPY_MIN_MATCH == 16 || (KIMI_WIDE_COPY_MIN_MATCH >= 8 &
               "KIMI_WIDE_COPY_MIN_MATCH is 8..64");
 #endif
 
-// The heuristics package's name for the version of an explicit setting (tests and SCHED_V7_DECISION_POLICY_VERSION
-// of its own branch): the same value as SCHED_V7_POLICY_VERSION with the other packages' switches off.
-#define SCHED_V7_POLICY_VERSION_OF(gate, min_match, skeleton_floor, draft_trim, conf_floor, ctx_with_tip, lone)      \
-    SCHED_V7_POLICY_VERSION(gate, ((skeleton_floor) ? SCHED_V7_POLICY_BIT_SKELETON_FLOOR : 0u) |                      \
-                                      ((draft_trim) ? SCHED_V7_POLICY_BIT_DRAFT_TRIM : 0u) |                          \
-                                      ((conf_floor) ? SCHED_V7_POLICY_BIT_CONF_FLOOR : 0u) |                          \
-                                      ((ctx_with_tip) ? SCHED_V7_POLICY_BIT_CTX_WITH_TIP : 0u) |                      \
-                                      ((lone) ? SCHED_V7_POLICY_BIT_LONE_DECODER : 0u) |                              \
-                                      SCHED_V7_POLICY_MIN_MATCH_BITS(min_match))

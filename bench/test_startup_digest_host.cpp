@@ -1058,28 +1058,40 @@ static void test_switch_bits() {
     CHECK((kimi::kStartupIrlsFirstRefitMask & kimi::kStartupIrlsShortPrior) == 0u, "dspark_irls_variant bits overlap");
     CHECK(kimi::startup_digest_irls_variant(0u, 0u) == 0u, "dspark_irls_variant of a default build is not 0");
 
-    // Decision-policy version: 8 / 9 with every policy switch off.
-    CHECK(SCHED_V7_POLICY_VERSION_OF(1, 16, 0, 0, 0, 0, 0) == 8u, "all-off policy version with the wide-copy gate");
-    CHECK(SCHED_V7_POLICY_VERSION_OF(0, 16, 0, 0, 0, 0, 0) == 9u, "all-off policy version without the wide-copy gate");
-    // One bit per switch, above bit 7, none shared.
-    const uint32_t single[5] = {
-        SCHED_V7_POLICY_VERSION_OF(1, 16, 1, 0, 0, 0, 0) - 8u, SCHED_V7_POLICY_VERSION_OF(1, 16, 0, 1, 0, 0, 0) - 8u,
-        SCHED_V7_POLICY_VERSION_OF(1, 16, 0, 0, 1, 0, 0) - 8u, SCHED_V7_POLICY_VERSION_OF(1, 16, 0, 0, 0, 1, 0) - 8u,
-        SCHED_V7_POLICY_VERSION_OF(1, 16, 0, 0, 0, 0, 1) - 8u};
-    uint32_t policy_used = 0u;
-    for (uint32_t i = 0u; i < 5u; i++) {
-        CHECK(single[i] >= 256u && (single[i] & (single[i] - 1u)) == 0u && (policy_used & single[i]) == 0u,
-              "policy switch %u adds 0x%x (not a bit of its own above bit 7)", i, single[i]);
-        policy_used |= single[i];
+    // Decision-policy version: one table for every package (sched_v7/sched_policy_version.h). 8 / 9 with every
+    // policy switch off.
+    CHECK(SCHED_V7_POLICY_VERSION(1, 0u) == 8u, "all-off policy version with the wide-copy gate");
+    CHECK(SCHED_V7_POLICY_VERSION(0, 0u) == 9u, "all-off policy version without the wide-copy gate");
+    CHECK(SCHED_V7_POLICY_MIN_MATCH_BITS(16) == 0u, "the default wide-copy threshold adds a bit");
+    // Each switch: a single bit above bit 7, none shared, none inside the threshold field (bits 16..23).
+    std::vector<uint32_t> options;  // every non-default value of every policy switch
+    uint32_t policy_used = SCHED_V7_POLICY_MIN_MATCH_MASK;
+    for (uint32_t bit : kSchedV7PolicySwitchBitTable) {
+        CHECK(bit >= 256u && (bit & (bit - 1u)) == 0u && (policy_used & bit) == 0u,
+              "policy switch bit 0x%x is not a bit of its own above bit 7", bit);
+        policy_used |= bit;
+        options.push_back(bit);
     }
-    // Every setting gives its own version.
+    for (uint32_t mm = 8u; mm <= 64u; mm++) {
+        if (mm == 16u) continue;
+        const uint32_t field = SCHED_V7_POLICY_MIN_MATCH_BITS(mm);
+        CHECK(field != 0u && (field & ~SCHED_V7_POLICY_MIN_MATCH_MASK) == 0u, "threshold %u leaves bits 16..23", mm);
+        options.push_back(field);
+    }
+    // Every switch off, every single switch and every pair of switches (two thresholds are one switch, not a pair),
+    // with and without the wide-copy gate: all versions distinct.
     std::set<uint32_t> versions;
     uint32_t settings = 0u;
     for (uint32_t gate = 0u; gate < 2u; gate++) {
-        for (uint32_t mm = 8u; mm <= 64u; mm++) {
-            for (uint32_t bits = 0u; bits < 32u; bits++) {
-                versions.insert(SCHED_V7_POLICY_VERSION_OF(gate, mm, bits & 1u, bits & 2u, bits & 4u, bits & 8u,
-                                                           bits & 16u));
+        versions.insert(SCHED_V7_POLICY_VERSION(gate, 0u));
+        settings++;
+        for (size_t i = 0u; i < options.size(); i++) {
+            versions.insert(SCHED_V7_POLICY_VERSION(gate, options[i]));
+            settings++;
+            for (size_t j = i + 1u; j < options.size(); j++) {
+                if ((options[i] & SCHED_V7_POLICY_MIN_MATCH_MASK) && (options[j] & SCHED_V7_POLICY_MIN_MATCH_MASK))
+                    continue;
+                versions.insert(SCHED_V7_POLICY_VERSION(gate, options[i] | options[j]));
                 settings++;
             }
         }
@@ -1087,11 +1099,16 @@ static void test_switch_bits() {
     CHECK(versions.size() == settings, "%zu policy versions for %u switch settings", versions.size(), settings);
     // This build's value is the composition of the switches it was compiled with.
     const uint32_t v = SCHED_V7_DECISION_POLICY_VERSION;
-    const uint32_t expect = ((KIMI_WIDE_COPY_GATE) ? 8u : 9u) + ((KIMI_BATCH_SAM_SKELETON_FLOOR) ? single[0] : 0u) +
-                            ((KIMI_BATCH_DRAFT_TRIM) ? single[1] : 0u) + ((KIMI_HORIZON_CONF_FLOOR) ? single[2] : 0u) +
-                            ((KIMI_DSPARK_CTX_WITH_TIP) ? single[3] : 0u) +
-                            ((KIMI_LONE_DECODER_FAST_PATH) ? single[4] : 0u) +
-                            ((KIMI_WIDE_COPY_MIN_MATCH) == 16 ? 0u : (uint32_t(KIMI_WIDE_COPY_MIN_MATCH) << 16));
+    const uint32_t expect_bits =
+        ((KIMI_BATCH_SAM_SKELETON_FLOOR) ? (1u << 8) : 0u) | ((KIMI_BATCH_DRAFT_TRIM) ? (1u << 9) : 0u) |
+        ((KIMI_HORIZON_CONF_FLOOR) ? (1u << 10) : 0u) | ((KIMI_DSPARK_CTX_WITH_TIP) ? (1u << 11) : 0u) |
+        ((KIMI_LONE_DECODER_FAST_PATH) ? (1u << 12) : 0u) | ((KIMI_TREE_D2_SIBLING) ? (1u << 13) : 0u) |
+        ((KIMI_SHORT_SUFFIX_DECODE_PASS) ? (1u << 15) : 0u) |
+        ((KIMI_WIDE_COPY_MIN_MATCH) == 16 ? 0u : (uint32_t(KIMI_WIDE_COPY_MIN_MATCH) << 16)) |
+        ((KIMI_PREFILL_SUPERCHUNK) ? (1u << 24) : 0u) | ((KIMI_PACKED_PREFILL) ? (1u << 25) : 0u) |
+        ((KIMI_REPL_HEAD_DEMOTE) ? (1u << 26) : 0u) | ((KIMI_PARTIAL_TIP_CACHE) ? (1u << 27) : 0u) |
+        ((KIMI_COALESCE_COLD_PREFIX) ? (1u << 28) : 0u);
+    const uint32_t expect = ((KIMI_WIDE_COPY_GATE) ? 8u : 9u) + expect_bits;
     CHECK(v == expect, "this build's decision-policy version %u, expected %u", v, expect);
     std::printf("  decision-policy version of this build: %u (0x%x)\n", v, v);
 }

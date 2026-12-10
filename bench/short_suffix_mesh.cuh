@@ -1,7 +1,8 @@
 #pragma once
 
-// The mesh checks run between rank-local batch calls so each rank can inspect its own shard. The draft-step wrapper
-// exists only in KIMI_SHORT_SUFFIX_DECODE_PASS builds, which link with -Xlinker --wrap=dspark_tree_draft_step_5ptrs.
+// The mesh checks run between rank-local batch calls so each rank can inspect its own shard. The draft-step probe
+// exists only in KIMI_SHORT_SUFFIX_DECODE_PASS builds, which link with -Xlinker --wrap=dspark_tree_draft_step_5ptrs;
+// a KIMI_TREE_D2_SIBLING build defines the one wrapper in test_v8_batch.cu and calls suffix_probe_check from it.
 #if KIMI_SHORT_SUFFIX_DECODE_PASS
 extern "C" decltype(dspark_tree_draft_step_5ptrs) __real_dspark_tree_draft_step_5ptrs;
 
@@ -12,10 +13,8 @@ struct SuffixDraftProbe {
 };
 static SuffixDraftProbe suffix_probe;
 
-extern "C" KimiFastStatus __wrap_dspark_tree_draft_step_5ptrs(
-    DSparkTreeCtx* ctx, const __nv_bfloat16* const taps[DSPARK_NUM_TAPS], uint32_t count,
-    uint32_t pos, uint32_t token, const DSparkDraftConfig* cfg, KimiStepState* state,
-    DSparkDraftTree* tree, DSparkStepTiming* timing, cudaStream_t st) {
+static void suffix_probe_check(const __nv_bfloat16* const taps[DSPARK_NUM_TAPS], uint32_t count, uint32_t pos,
+                               uint32_t token, cudaStream_t st) {
     if (suffix_probe.pos) {
         bool ok = count == 1 && pos == suffix_probe.pos && token == suffix_probe.token;
         uint16_t actual[KIMI_HIDDEN];
@@ -27,8 +26,17 @@ extern "C" KimiFastStatus __wrap_dspark_tree_draft_step_5ptrs(
         suffix_probe.consumed = ok;
         suffix_probe.pos = 0;
     }
+}
+
+#if !KIMI_TREE_D2_SIBLING
+extern "C" KimiFastStatus __wrap_dspark_tree_draft_step_5ptrs(
+    DSparkTreeCtx* ctx, const __nv_bfloat16* const taps[DSPARK_NUM_TAPS], uint32_t count,
+    uint32_t pos, uint32_t token, const DSparkDraftConfig* cfg, KimiStepState* state,
+    DSparkDraftTree* tree, DSparkStepTiming* timing, cudaStream_t st) {
+    suffix_probe_check(taps, count, pos, token, st);
     return __real_dspark_tree_draft_step_5ptrs(ctx, taps, count, pos, token, cfg, state, tree, timing, st);
 }
+#endif
 
 namespace {
 using kimi::KimiEngine;
