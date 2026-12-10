@@ -12,6 +12,7 @@
 #include "moe_prefill_v7.cuh"
 #include "../include/kimi_fast.h"
 #include "../include/kimi_moe_layout.cuh"
+#include "../include/kimi_moe_compact_scales.h"
 
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
@@ -85,22 +86,18 @@ void make_synth_blobs(std::vector<uint8_t>& h_blobs) {
             codes[i] = x;
         }
         uint16_t* sc = reinterpret_cast<uint16_t*>(blob + 3ull * KIMI_EXPERT_CODES_BYTES);
-        // gate_su, up_su (3584 each), gate_sv, up_sv, down_su (512 each), down_sv (3584)
+        // Full layout offsets: gate_su[3584], gate_sv[512], up_su[3584], up_sv[512], down_su[512], down_sv[3584].
         const uint16_t e_flip_in  = (e & 1u) ? 0x8000u : 0u;
         const uint16_t e_flip_out = ((e >> 1u) & 1u) ? 0x8000u : 0u;
         for (uint32_t c = 0u; c < KIMI_ROUTED_HIDDEN; c++) {
-            sc[0u * KIMI_ROUTED_HIDDEN + c] = mag_su | (in_sign[c] ^ e_flip_in);      // gate_su
-            sc[1u * KIMI_ROUTED_HIDDEN + c] = mag_su | (in_sign[c] ^ e_flip_in);      // up_su
+            sc[kimi::moe_cs::kFullGateSu + c] = mag_su  | (in_sign[c] ^ e_flip_in);
+            sc[kimi::moe_cs::kFullUpSu   + c] = mag_su  | (in_sign[c] ^ e_flip_in);
+            sc[kimi::moe_cs::kFullDownSv + c] = mag_dsv | (out_sign[c] ^ e_flip_out);
         }
-        const size_t off_gsv = 2ull * KIMI_ROUTED_HIDDEN;
         for (uint32_t c = 0u; c < 512u; c++) {
-            sc[off_gsv + c]         = mag_sv;   // gate_sv
-            sc[off_gsv + 512u + c]  = mag_sv;   // up_sv
-            sc[off_gsv + 1024u + c] = mag_sv;   // down_su
-        }
-        const size_t off_dsv = off_gsv + 1536ull;
-        for (uint32_t c = 0u; c < KIMI_ROUTED_HIDDEN; c++) {
-            sc[off_dsv + c] = mag_dsv | (out_sign[c] ^ e_flip_out);                   // down_sv
+            sc[kimi::moe_cs::kFullGateSv + c] = mag_sv;
+            sc[kimi::moe_cs::kFullUpSv   + c] = mag_sv;
+            sc[kimi::moe_cs::kFullDownSu + c] = mag_sv;
         }
     }
 }
@@ -180,7 +177,7 @@ int main(int argc, char** argv) {
     uint32_t* d_ids = nullptr;
     float *d_gates = nullptr, *d_ext = nullptr, *d_out0 = nullptr, *d_out1 = nullptr;
     int32_t *d_q0 = nullptr, *d_q1 = nullptr;
-    uint32_t *d_ok0 = nullptr, *d_ok1 = nullptr;
+    uint32_t *d_ok0 = nullptr, *d_ok1 = nullptr, *d_tr0 = nullptr, *d_tr1 = nullptr;
     CK(cudaMalloc(&d_x, h_x.size() * 2u));
     CK(cudaMemcpy(d_x, h_x.data(), h_x.size() * 2u, cudaMemcpyHostToDevice));
     CK(cudaMalloc(&d_ids, size_t(MAX_M) * KIMI_TOP_K * 4u));
@@ -192,6 +189,8 @@ int main(int argc, char** argv) {
     CK(cudaMalloc(&d_q1, size_t(MAX_M) * KIMI_ROUTED_HIDDEN * 4u));
     CK(cudaMalloc(&d_ok0, 28u * 4u));
     CK(cudaMalloc(&d_ok1, 28u * 4u));
+    CK(cudaMalloc(&d_tr0, 4u * 4u));
+    CK(cudaMalloc(&d_tr1, 4u * 4u));
 
     cudaStream_t st = nullptr;
     CK(cudaStreamCreate(&st));
@@ -222,6 +221,10 @@ int main(int argc, char** argv) {
         CK(cudaMemset(d_out1, 0xA5, nbytes));
         CK(cudaMemset(d_q0, 0x3C, nbytes));
         CK(cudaMemset(d_q1, 0x5A, nbytes));
+        CK(cudaMemset(d_ok0, 0xEE, 28u * 4u));
+        CK(cudaMemset(d_ok1, 0xEE, 28u * 4u));
+        CK(cudaMemset(d_tr0, 0xEE, 4u * 4u));
+        CK(cudaMemset(d_tr1, 0xEE, 4u * 4u));
 
         MoeAbCall c0{}, c1{};
         c0.x = c1.x = d_x;
@@ -234,6 +237,7 @@ int main(int argc, char** argv) {
         c0.prewht = c1.prewht = 1;
         c0.postwht = c1.postwht = 1;
         c0.out = d_out0; c1.out = d_out1;
+        c0.sign_trace = d_tr0; c1.sign_trace = d_tr1;
         if (c.fused) { c0.q14 = d_q0; c0.pass_ok = d_ok0; c1.q14 = d_q1; c1.pass_ok = d_ok1; }
         if (!a_rowt.run(c0, st) || !a_lagg.run(c1, st)) {
             std::fprintf(stderr, "FAIL: launch failed on %s\n", c.name);
@@ -243,9 +247,23 @@ int main(int argc, char** argv) {
         std::vector<uint8_t> b0(nbytes), b1(nbytes);
         CK(cudaMemcpy(b0.data(), c.fused ? static_cast<void*>(d_q0) : static_cast<void*>(d_out0), nbytes, cudaMemcpyDeviceToHost));
         CK(cudaMemcpy(b1.data(), c.fused ? static_cast<void*>(d_q1) : static_cast<void*>(d_out1), nbytes, cudaMemcpyDeviceToHost));
-        const uint64_t d = diff_bytes(b0.data(), b1.data(), nbytes);
+        uint64_t d = diff_bytes(b0.data(), b1.data(), nbytes);
+        uint32_t tr0[4] = {}, tr1[4] = {};
+        CK(cudaMemcpy(tr0, d_tr0, sizeof(tr0), cudaMemcpyDeviceToHost));
+        CK(cudaMemcpy(tr1, d_tr1, sizeof(tr1), cudaMemcpyDeviceToHost));
+        const uint32_t exp_out_ok = (c.fb_row == UINT32_MAX) ? 1u : 0u;
+        const bool trace_ok = (std::memcmp(tr0, tr1, sizeof(tr0)) == 0) &&
+                              (tr0[0] == 1u && tr0[2] == 1u && tr0[1] == 1u && tr0[3] == exp_out_ok);
+        if (!trace_ok) d++;
+        if (c.fused) {
+            uint32_t ok0[28], ok1[28];
+            CK(cudaMemcpy(ok0, d_ok0, sizeof(ok0), cudaMemcpyDeviceToHost));
+            CK(cudaMemcpy(ok1, d_ok1, sizeof(ok1), cudaMemcpyDeviceToHost));
+            d += diff_bytes(ok0, ok1, sizeof(ok0));
+        }
         total_diff += d;
-        std::printf("  [BYTE] %-28s diff_bytes=%llu %s\n", c.name, (unsigned long long)d, d == 0u ? "OK" : "FAIL");
+        std::printf("  [BYTE] %-28s diff=%llu trace=[%u,%u->%u,%u] %s\n",
+                    c.name, (unsigned long long)d, tr0[0], tr0[1], tr0[2], tr0[3], (d == 0u) ? "OK" : "FAIL");
     }
 
     // Timing at M=4096 (Down stage: ev_fc1 -> ev_end, ABBA order, median of 15 after 3 warm-ups).
@@ -291,8 +309,8 @@ int main(int argc, char** argv) {
             }
             Stats sd0 = stats_of(dn[0]), sd1 = stats_of(dn[1]);
             Stats st0 = stats_of(tot[0]), st1 = stats_of(tot[1]);
-            std::printf("  [TIME M=4096 %-7s %s] Down: rowt %.3f ms [%.3f..%.3f]  lagg %.3f ms [%.3f..%.3f]  delta %+.2f%% (x92: %+.1f ms) | Total: %.3f vs %.3f ms\n",
-                        rnames[kind], cold ? "cold" : "warm",
+            std::printf("  [TIME M=4096 %-7s %-9s] Down: rowt %.3f ms [%.3f..%.3f]  lagg %.3f ms [%.3f..%.3f]  delta %+.2f%% (x92: %+.1f ms) | Total: %.3f vs %.3f ms\n",
+                        rnames[kind], cold ? "cold-call" : "warm",
                         sd0.med, sd0.p25, sd0.p75, sd1.med, sd1.p25, sd1.p75,
                         100.0 * (sd1.med - sd0.med) / std::max(sd0.med, 1e-4f),
                         (sd1.med - sd0.med) * float(KIMI_NUM_MOE_LAYERS), st0.med, st1.med);
@@ -303,6 +321,7 @@ int main(int argc, char** argv) {
     CK(cudaStreamDestroy(st));
     cudaFree(d_blobs); cudaFree(d_x); cudaFree(d_ids); cudaFree(d_gates); cudaFree(d_ext);
     cudaFree(d_out0); cudaFree(d_out1); cudaFree(d_q0); cudaFree(d_q1); cudaFree(d_ok0); cudaFree(d_ok1);
+    cudaFree(d_tr0); cudaFree(d_tr1);
     a_rowt.free(); a_lagg.free();
     std::printf("\nSUMMARY KIMI_PREFILL_DOWN_LOCAL_AGG: total_diff_bytes=%llu -> %s\n",
                 (unsigned long long)total_diff, total_diff == 0u ? "PASS" : "FAIL");

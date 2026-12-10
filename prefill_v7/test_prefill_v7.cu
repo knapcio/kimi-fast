@@ -5126,15 +5126,19 @@ static bool run_moe_switch_tests(const std::string& which, const std::string& mo
     bool ok = ab_setup(c, model_dir, l1, stream);
     if (!ok) fprintf(stderr, "  [FAIL] tests 12-14/16 setup failed\n");
     const bool all = (which == "ab");
+    const bool r12 = all || which == "12";
+    const bool r13 = all || which == "13";
+    const bool r14 = all || which == "14";
+    const bool r16 = all || which == "16";
     bool ok12 = true, ok13 = true, ok14 = true, ok16 = true;
-    if (ok && (all || which == "12")) ok12 = test_moe_switch_ab(c, 12u, 1u, 0u, "KIMI_PREFILL_TILE_REUSE=1");
-    if (ok && (all || which == "13")) ok13 = test_moe_switch_ab(c, 13u, 2u, 1u, "KIMI_PREFILL_DOWN_TRANSPOSED=1");
-    if (ok && (all || which == "14")) ok14 = test_moe_switch_ab(c, 14u, 3u, 2u, "both switches (stacked)");
-    if (ok && (all || which == "16")) ok16 = test_moe_switch_ab(c, 16u, 4u, 1u, "KIMI_PREFILL_DOWN_LOCAL_AGG=1");
+    if (ok && r12) ok12 = test_moe_switch_ab(c, 12u, 1u, 0u, "KIMI_PREFILL_TILE_REUSE=1");
+    if (ok && r13) ok13 = test_moe_switch_ab(c, 13u, 2u, 1u, "KIMI_PREFILL_DOWN_TRANSPOSED=1");
+    if (ok && r14) ok14 = test_moe_switch_ab(c, 14u, 3u, 2u, "both switches (stacked)");
+    if (ok && r16) ok16 = test_moe_switch_ab(c, 16u, 4u, 1u, "KIMI_PREFILL_DOWN_LOCAL_AGG=1");
     ab_teardown(c);
+    auto lbl = [&](bool ran, bool pass) { return !ran ? "SKIP" : ((ok && pass) ? "PASS" : "FAIL"); };
     printf("\nSUMMARY: [12] tile_reuse=%s  [13] down_transposed=%s  [14] stacked=%s  [16] down_local_agg=%s (byte equality; speed above)\n",
-           ok && ok12 ? "PASS" : "FAIL", ok && ok13 ? "PASS" : "FAIL", ok && ok14 ? "PASS" : "FAIL",
-           ok && ok16 ? "PASS" : "FAIL");
+           lbl(r12, ok12), lbl(r13, ok13), lbl(r14, ok14), lbl(r16, ok16));
     return ok && ok12 && ok13 && ok14 && ok16;
 }
 

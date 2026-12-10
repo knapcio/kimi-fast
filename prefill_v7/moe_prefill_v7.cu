@@ -2942,11 +2942,12 @@ void moe_v7_down_bm80_local_agg_kernel(
                     }
                     const uint32_t word_idx = tok >> 5u;
                     const uint32_t bit_mask = 1u << (tok & 31u);
-                    const bool first = ((sm.touched[word_idx] & bit_mask) == 0u);
+                    uint32_t old_word = 0u;
+                    if (lane == 0u) old_word = atomicOr(&sm.touched[word_idx], bit_mask);
+                    const bool first = ((__shfl_sync(0xFFFFFFFFu, old_word, 0) & bit_mask) == 0u);
                     int4* dst4 = reinterpret_cast<int4*>(shard_base + uint64_t(tok) * 128u) + lane;
                     if (first) {
                         *dst4 = v;
-                        if (lane == 0u) atomicOr(&sm.touched[word_idx], bit_mask);
                     } else {
                         const int4 prev = *dst4;
                         *dst4 = make_int4(prev.x + v.x, prev.y + v.y, prev.z + v.z, prev.w + v.w);
